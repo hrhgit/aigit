@@ -4,7 +4,7 @@
 
 use crate::manifest::{self, Manifest, ParsedManifest};
 use crate::refs;
-use crate::remote::RemoteError;
+use crate::remote::SyncError;
 use crate::state::{AppliedPeer, PeerError};
 use crate::theirs_receive::{self, PendingVersion};
 use crate::{CenterConn, Repo, Result, change_owner, now, short_id};
@@ -44,6 +44,15 @@ pub(crate) struct OpenInfo {
 pub(crate) struct PeerStepFlags {
     pub(crate) waiting_main: bool,
     pub(crate) retry_next: bool,
+}
+
+/// 一次 `theirs::apply` 内共用的只读上下文，避免把同一组参数层层传给每个辅助函数。
+pub(crate) struct PeerApplyCtx<'a> {
+    pub(crate) repo: &'a Repo,
+    pub(crate) remote_name: &'a str,
+    pub(crate) local_main: &'a str,
+    pub(crate) open_map: BTreeMap<String, OpenInfo>,
+    pub(crate) staging: BTreeMap<String, String>,
 }
 
 /// 唯一一处关闭对端改动的函数（对面关了、被注销、`forget` 本机先关都调它）。
@@ -106,34 +115,34 @@ enum PeerWork {
     },
 }
 
+/// 调用 `theirs::apply` 所需的本轮输入（减少位置参数并复用已解析的现状单缓存）。
+pub struct TheirsInput<'a> {
+    pub remote_name: &'a str,
+    pub self_machine: &'a str,
+    pub local_main: &'a str,
+    pub open_changes: &'a [Value],
+    pub targets: &'a [(String, String)],
+    pub all_accepted: &'a BTreeMap<String, String>,
+    pub timeout: Option<Duration>,
+}
+
 /// 按机器隔离处理本轮需要核对的对端机器：先把各台缺失版本合并成一次 `git fetch`，再逐台记入中心与关改动。
-#[allow(clippy::too_many_arguments)]
 pub fn apply(
     repo: &Repo,
-    remote_name: &str,
     center: &mut CenterConn,
-    self_machine: &str,
-    local_main: &str,
-    open_changes: &[Value],
-    targets: &[(String, String)],
-    all_accepted: &BTreeMap<String, String>,
-    timeout: Option<Duration>,
-) -> std::result::Result<TheirsResult, RemoteError> {
+    input: &TheirsInput<'_>,
+    parsed_cache: &mut BTreeMap<String, ParsedManifest>,
+) -> std::result::Result<TheirsResult, SyncError> {
     let mut out = TheirsResult::default();
-    let open_map = build_open_map(open_changes, self_machine);
-    let staging = repo
-        .list_refs(&refs::local_remote_versions_prefix(remote_name))
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
-
-    let planned = plan_peer_works(
+    let pctx = PeerApplyCtx {
         repo,
-        remote_name,
-        center,
-        targets,
-        &open_map,
-        &staging,
-        &mut out,
-    )?;
+        remote_name: input.remote_name,
+        local_main: input.local_main,
+        open_map: build_open_map(input.open_changes, input.self_machine),
+        staging: repo.list_refs(&refs::local_remote_versions_prefix(input.remote_name))?,
+    };
+
+    let planned = plan_peer_works(&pctx, center, input.targets, parsed_cache, &mut out)?;
 
     let fetch_items: Vec<(&str, &str)> = planned
         .iter()
@@ -144,91 +153,99 @@ pub fn apply(
         .flatten()
         .map(|item| (item.cid.as_str(), item.ver.as_str()))
         .collect();
-    theirs_receive::fetch_missing_versions(repo, remote_name, &fetch_items, timeout)?;
+    theirs_receive::fetch_missing_versions(repo, input.remote_name, &fetch_items, input.timeout)?;
 
     for (machine_id, acc_oid, work) in planned {
         let update = match work {
             PeerWork::Unsupported => Some(AppliedPeer {
                 oid: acc_oid.to_string(),
-                main: local_main.to_string(),
+                main: input.local_main.to_string(),
                 complete: true,
             }),
-            PeerWork::Forgotten => apply_forgotten(
-                repo,
-                remote_name,
-                center,
-                machine_id,
-                acc_oid,
-                local_main,
-                &open_map,
-                &staging,
-                &mut out,
-            )?,
+            PeerWork::Forgotten => apply_forgotten(&pctx, center, machine_id, acc_oid, &mut out)?,
             PeerWork::Active {
                 manifest: m,
                 to_receive,
             } => apply_active(
-                repo,
-                remote_name,
+                &pctx,
                 center,
-                local_main,
                 machine_id,
                 acc_oid,
                 &m,
                 &to_receive,
-                &open_map,
-                &staging,
                 &mut out,
             )?,
         };
         out.applied_updates.push((machine_id.to_string(), update));
     }
 
-    theirs_receive::cleanup_orphan_staging_refs(repo, remote_name, self_machine, all_accepted)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    theirs_receive::cleanup_orphan_staging_refs(
+        repo,
+        input.remote_name,
+        input.self_machine,
+        input.all_accepted,
+        parsed_cache,
+    )?;
 
     Ok(out)
 }
 
 fn plan_peer_works<'a>(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
     targets: &'a [(String, String)],
-    open_map: &BTreeMap<String, OpenInfo>,
-    staging: &BTreeMap<String, String>,
+    parsed_cache: &mut BTreeMap<String, ParsedManifest>,
     out: &mut TheirsResult,
-) -> std::result::Result<Vec<(&'a str, &'a str, PeerWork)>, RemoteError> {
+) -> Result<Vec<(&'a str, &'a str, PeerWork)>> {
+    // 批量读出尚未进缓存的目标对端现状单，避免每台起一次 cat-file。
+    let uncached: Vec<&str> = targets
+        .iter()
+        .map(|(_, oid)| oid.as_str())
+        .filter(|oid| !parsed_cache.contains_key(*oid))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut read_errs: BTreeMap<String, String> = BTreeMap::new();
+    if !uncached.is_empty() {
+        for (oid, res) in uncached
+            .iter()
+            .zip(manifest::read_commits_batch(pctx.repo, &uncached)?)
+        {
+            match res {
+                Ok(parsed) => {
+                    parsed_cache.insert((*oid).to_string(), parsed);
+                }
+                Err(e) => {
+                    read_errs.insert((*oid).to_string(), e.message);
+                }
+            }
+        }
+    }
+
     let mut planned = Vec::with_capacity(targets.len());
     for (machine_id, acc_oid) in targets {
-        let parsed = match manifest::read_commit(repo, acc_oid) {
-            Ok(p) => p,
-            Err(e) => {
-                out.peer_errors.push(PeerError {
-                    machine: machine_id.clone(),
-                    text: format!(
-                        "读取机器 {} 已收下的现状单失败：{}",
-                        short_id(machine_id),
-                        e.message
-                    ),
-                    since: now(),
-                });
-                out.applied_updates.push((machine_id.clone(), None));
-                continue;
-            }
+        let Some(parsed) = parsed_cache.get(acc_oid).cloned() else {
+            let err_msg = read_errs
+                .get(acc_oid)
+                .cloned()
+                .unwrap_or_else(|| "现状单缺失".to_string());
+            out.peer_errors.push(PeerError {
+                machine: machine_id.clone(),
+                text: format!(
+                    "读取机器 {} 已收下的现状单失败：{}",
+                    short_id(machine_id),
+                    err_msg
+                ),
+                since: now(),
+            });
+            out.applied_updates.push((machine_id.clone(), None));
+            continue;
         };
         let work = match parsed {
             ParsedManifest::UnsupportedFormat { .. } => PeerWork::Unsupported,
             ParsedManifest::Forgotten(_) => PeerWork::Forgotten,
             ParsedManifest::Active(m) => {
-                let to_receive = theirs_receive::collect_to_receive(
-                    repo,
-                    remote_name,
-                    center,
-                    &m,
-                    open_map,
-                    staging,
-                )?;
+                let to_receive = theirs_receive::collect_to_receive(pctx, center, &m)?;
                 PeerWork::Active {
                     manifest: Box::new(m),
                     to_receive,
@@ -258,25 +275,20 @@ fn build_open_map(open_changes: &[Value], self_machine: &str) -> BTreeMap<String
     map
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_forgotten(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
     machine_id: &str,
     acc_oid: &str,
-    local_main: &str,
-    open_map: &BTreeMap<String, OpenInfo>,
-    staging: &BTreeMap<String, String>,
     out: &mut TheirsResult,
-) -> std::result::Result<Option<AppliedPeer>, RemoteError> {
-    let targets: Vec<(String, &'static str)> = open_map
+) -> Result<Option<AppliedPeer>> {
+    let targets: Vec<(String, &'static str)> = pctx
+        .open_map
         .iter()
         .filter(|(_, info)| info.owner == machine_id)
         .map(|(cid, _)| (cid.clone(), "closed"))
         .collect();
-    let res = close_changes(repo, remote_name, center, &targets, staging)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    let res = close_changes(pctx.repo, pctx.remote_name, center, &targets, &pctx.staging)?;
     out.closed.extend(res.closed);
     for msg in &res.errors {
         out.peer_errors.push(PeerError {
@@ -290,55 +302,32 @@ fn apply_forgotten(
     } else {
         Ok(Some(AppliedPeer {
             oid: acc_oid.to_string(),
-            main: local_main.to_string(),
+            main: pctx.local_main.to_string(),
             complete: true,
         }))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_active(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
-    local_main: &str,
     machine_id: &str,
     acc_oid: &str,
     manifest: &Manifest,
     to_receive: &[PendingVersion],
-    open_map: &BTreeMap<String, OpenInfo>,
-    staging: &BTreeMap<String, String>,
     out: &mut TheirsResult,
-) -> std::result::Result<Option<AppliedPeer>, RemoteError> {
+) -> Result<Option<AppliedPeer>> {
     let mut waiting_main = false;
     let mut retry_next = false;
 
     if !to_receive.is_empty() {
-        let recv = theirs_receive::apply_received_versions(
-            repo,
-            remote_name,
-            center,
-            local_main,
-            machine_id,
-            to_receive,
-            staging,
-            out,
-        )?;
+        let recv =
+            theirs_receive::apply_received_versions(pctx, center, machine_id, to_receive, out)?;
         waiting_main |= recv.waiting_main;
         retry_next |= recv.retry_next;
     }
 
-    let close_st = close_gone_changes(
-        repo,
-        remote_name,
-        center,
-        local_main,
-        machine_id,
-        manifest,
-        open_map,
-        staging,
-        out,
-    )?;
+    let close_st = close_gone_changes(pctx, center, machine_id, manifest, out)?;
     waiting_main |= close_st.waiting_main;
     retry_next |= close_st.retry_next;
 
@@ -347,26 +336,22 @@ fn apply_active(
     } else {
         Ok(Some(AppliedPeer {
             oid: acc_oid.to_string(),
-            main: local_main.to_string(),
+            main: pctx.local_main.to_string(),
             complete: !waiting_main,
         }))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn close_gone_changes(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
-    local_main: &str,
     machine_id: &str,
     manifest: &Manifest,
-    open_map: &BTreeMap<String, OpenInfo>,
-    staging: &BTreeMap<String, String>,
     out: &mut TheirsResult,
-) -> std::result::Result<PeerStepFlags, RemoteError> {
+) -> Result<PeerStepFlags> {
     let mut flags = PeerStepFlags::default();
-    let gone: Vec<(&String, &OpenInfo)> = open_map
+    let gone: Vec<(&String, &OpenInfo)> = pctx
+        .open_map
         .iter()
         .filter(|(cid, info)| info.owner == machine_id && !manifest.changes.contains_key(*cid))
         .collect();
@@ -375,24 +360,20 @@ fn close_gone_changes(
     }
 
     // 等 1：本机主干还没包含那张现状单的 synced_shared，先等。
-    if let Some(peer_synced) = manifest.synced_shared.as_deref() {
-        let synced_in_local = repo
-            .has_commit(peer_synced)
-            .map_err(|e| RemoteError::RemoteError(e.message))?
-            && repo
-                .is_ancestor(peer_synced, local_main)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
-        if !synced_in_local {
-            flags.waiting_main = true;
-            return Ok(flags);
-        }
+    if let Some(peer_synced) = manifest.synced_shared.as_deref()
+        && !pctx
+            .repo
+            .is_reachable_ancestor(peer_synced, pctx.local_main)?
+    {
+        flags.waiting_main = true;
+        return Ok(flags);
     }
 
     let gone_ids: Vec<String> = gone.iter().map(|(cid, _)| (*cid).clone()).collect();
     let reverts_by_change = load_reverted_commits(center, &gone_ids)?;
     let reverted_after_synced = match manifest.synced_shared.as_deref() {
-        Some(ps) if ps != local_main && !manifest.landed.is_empty() => {
-            collect_reverted_landings_since(repo, ps, local_main)?
+        Some(ps) if ps != pctx.local_main && !manifest.landed.is_empty() => {
+            collect_reverted_landings_since(pctx.repo, ps, pctx.local_main)?
         }
         _ => BTreeSet::new(),
     };
@@ -400,14 +381,14 @@ fn close_gone_changes(
     let mut targets: Vec<(String, &'static str)> = Vec::new();
     for (cid, info) in gone {
         // 等 2：对面现状单的 landed 里有一条落地提交还不在本机主干历史里，先等。
-        if has_unseen_landing(repo, local_main, manifest, cid)? {
+        if has_unseen_landing(pctx.repo, pctx.local_main, manifest, cid)? {
             flags.waiting_main = true;
             continue;
         }
         // 等 3：本机主干上有它的撤回提交、而这个撤回还不在 synced_shared 历史里，先等。
         if has_unseen_revert(
-            repo,
-            local_main,
+            pctx.repo,
+            pctx.local_main,
             manifest,
             cid,
             reverts_by_change.get(cid),
@@ -424,8 +405,7 @@ fn close_gone_changes(
         };
         targets.push((cid.clone(), reason));
     }
-    let res = close_changes(repo, remote_name, center, &targets, staging)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    let res = close_changes(pctx.repo, pctx.remote_name, center, &targets, &pctx.staging)?;
     out.closed.extend(res.closed);
     if res.had_queued {
         flags.retry_next = true;
@@ -444,12 +424,9 @@ fn close_gone_changes(
 fn load_reverted_commits(
     center: &mut CenterConn,
     change_ids: &[String],
-) -> std::result::Result<BTreeMap<String, Vec<String>>, RemoteError> {
+) -> Result<BTreeMap<String, Vec<String>>> {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let items = center
-        .changes_by_ids(change_ids, &["landings"], false)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
-    for item in items {
+    for item in center.changes_by_ids(change_ids, &["landings"], false)? {
         if item["ok"] != true {
             continue;
         }
@@ -473,20 +450,15 @@ fn collect_reverted_landings_since(
     repo: &Repo,
     peer_synced: &str,
     local_main: &str,
-) -> std::result::Result<BTreeSet<String>, RemoteError> {
+) -> Result<BTreeSet<String>> {
     let range = format!("{peer_synced}..{local_main}");
-    let out = repo
-        .run(&["log", "--format=%B%x1e", &range])
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
-    if out.code != 0 {
-        return Err(RemoteError::RemoteError(format!(
-            "读取撤回历史 {range} 失败：{}",
-            out.stderr.trim()
-        )));
-    }
+    let records = repo.log_records(
+        &["log", "--format=%B%x1e", &range],
+        &format!("读取撤回历史 {range}"),
+    )?;
     let mut reverted = BTreeSet::new();
-    for msg in String::from_utf8_lossy(&out.stdout).split('\x1e') {
-        for sha in trailers(msg, "Aigit-Revert") {
+    for msg in records {
+        for sha in trailers(&msg, "Aigit-Revert") {
             if !sha.is_empty() {
                 reverted.insert(sha);
             }
@@ -502,19 +474,13 @@ fn has_unseen_revert(
     cid: &str,
     known_reverts: Option<&Vec<String>>,
     reverted_after_synced: &BTreeSet<String>,
-) -> std::result::Result<bool, RemoteError> {
+) -> Result<bool> {
     if let Some(revs) = known_reverts {
         match manifest.synced_shared.as_deref() {
             None if !revs.is_empty() => return Ok(true),
             Some(peer_synced) if peer_synced != local_main => {
                 for rev_sha in revs {
-                    let in_peer = repo
-                        .has_commit(rev_sha)
-                        .map_err(|e| RemoteError::RemoteError(e.message))?
-                        && repo
-                            .is_ancestor(rev_sha, peer_synced)
-                            .map_err(|e| RemoteError::RemoteError(e.message))?;
-                    if !in_peer {
+                    if !repo.is_reachable_ancestor(rev_sha, peer_synced)? {
                         return Ok(true);
                     }
                 }
@@ -535,18 +501,12 @@ fn has_unseen_landing(
     local_main: &str,
     manifest: &Manifest,
     cid: &str,
-) -> std::result::Result<bool, RemoteError> {
+) -> Result<bool> {
     for (landing_sha, entry) in &manifest.landed {
         if entry.change != cid {
             continue;
         }
-        let in_local = repo
-            .has_commit(landing_sha)
-            .map_err(|e| RemoteError::RemoteError(e.message))?
-            && repo
-                .is_ancestor(landing_sha, local_main)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
-        if !in_local {
+        if !repo.is_reachable_ancestor(landing_sha, local_main)? {
             return Ok(true);
         }
     }

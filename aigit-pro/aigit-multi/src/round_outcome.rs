@@ -2,10 +2,13 @@
 
 use crate::manifest::{self, ParsedManifest};
 use crate::refs;
+use crate::remote::RemoteError;
+use crate::state::State;
 use crate::trunk::Relation;
-use crate::{Repo, Result};
+use crate::{Error, Repo, Result};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 /// 一轮的运行选项。
 #[derive(Debug, Clone, Copy, Default)]
@@ -102,31 +105,91 @@ pub(crate) fn count_remote_machines(
     repo: &Repo,
     remote_name: &str,
     versions: bool,
+    parsed_cache: Option<&BTreeMap<String, ParsedManifest>>,
 ) -> Result<(usize, usize)> {
     if !versions {
         return Ok((0, 0));
     }
     let seen_prefix = refs::local_seen_machines_prefix(remote_name);
-    let seen: BTreeSet<String> = repo
-        .list_refs(&seen_prefix)?
-        .into_keys()
-        .filter_map(|r| refs::parse_prefixed_machine(&seen_prefix, &r).map(str::to_string))
-        .collect();
     let acc_prefix = refs::local_remote_machines_prefix(remote_name);
+    let raw = repo.list_refs_many(&[&seen_prefix, &acc_prefix])?;
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut accepted: Vec<(String, String)> = Vec::new();
+    for (refname, oid) in raw {
+        if let Some(mid) = refs::parse_prefixed_machine(&seen_prefix, &refname) {
+            seen.insert(mid.to_string());
+        } else if let Some(mid) = refs::parse_prefixed_machine(&acc_prefix, &refname) {
+            accepted.push((mid.to_string(), oid));
+        }
+    }
+
+    let present_oids: Vec<String> = accepted
+        .into_iter()
+        .filter(|(mid, _)| seen.contains(mid))
+        .map(|(_, oid)| oid)
+        .collect();
+    let uncached: Vec<String> = present_oids
+        .iter()
+        .filter(|oid| !parsed_cache.is_some_and(|c| c.contains_key(*oid)))
+        .cloned()
+        .collect();
+    let freshly_read = manifest::read_commits_map(repo, &uncached)?;
+
     let mut active = 0usize;
     let mut forgotten = 0usize;
-    for (refname, oid) in repo.list_refs(&acc_prefix)? {
-        let Some(mid) = refs::parse_prefixed_machine(&acc_prefix, &refname) else {
-            continue;
-        };
-        if !seen.contains(mid) {
-            continue;
-        }
-        match manifest::read_commit(repo, &oid) {
-            Ok(ParsedManifest::Forgotten(_)) => forgotten += 1,
-            Ok(_) => active += 1,
-            Err(_) => {}
+    for oid in &present_oids {
+        let parsed = parsed_cache
+            .and_then(|c| c.get(oid))
+            .or_else(|| freshly_read.get(oid).and_then(|r| r.as_ref().ok()));
+        match parsed {
+            Some(ParsedManifest::Forgotten(_)) => forgotten += 1,
+            Some(_) => active += 1,
+            None => {}
         }
     }
     Ok((active, forgotten))
+}
+
+/// 记录远端通信错误并按分类返回（优先把原远端错误返给调用方，写盘失败不掩盖真实错误）。
+pub(crate) fn record_remote_error<T>(
+    repo: &Repo,
+    remote_name: &str,
+    st: &mut State,
+    started_at: i64,
+    started: Instant,
+    err: RemoteError,
+) -> Result<T> {
+    let ms = started.elapsed().as_millis() as u64;
+    match &err {
+        RemoteError::Offline(msg) => st.record_offline(remote_name, started_at, ms, msg.clone()),
+        RemoteError::Timeout(msg) => {
+            st.record_unreachable(remote_name, started_at, ms, "timeout", msg.clone())
+        }
+        RemoteError::Auth(msg) => st.record_error(remote_name, started_at, ms, "auth", msg.clone()),
+        RemoteError::RefsRefused(msg) => {
+            st.record_error(remote_name, started_at, ms, "refs_refused", msg.clone())
+        }
+        RemoteError::RemoteError(msg) | RemoteError::MissingRef(msg) => {
+            st.record_error(remote_name, started_at, ms, "remote_error", msg.clone())
+        }
+    }
+    let _ = st.write(&repo.state_path());
+    Err(err.into_error())
+}
+
+/// 记录非远端通信类的阻断错误并写入 `state.json` 后返回。
+pub(crate) fn record_round_error<T>(
+    repo: &Repo,
+    remote_name: &str,
+    st: &mut State,
+    started_at: i64,
+    started: Instant,
+    code: &'static str,
+    msg: String,
+) -> Result<T> {
+    let ms = started.elapsed().as_millis() as u64;
+    st.record_error(remote_name, started_at, ms, code, msg.clone());
+    let _ = st.write(&repo.state_path());
+    Err(Error::new(code, msg))
 }

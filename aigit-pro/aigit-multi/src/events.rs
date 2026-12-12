@@ -4,26 +4,22 @@
 
 use crate::daemon_support::spawn_background_daemon;
 use crate::{Repo, Result};
-use aigit_plugin_kit::{fsutil, git::parse_bool};
 
 /// 处理 `aigit-multi on-event`：`daemon.lock` 没被拿着且未停用时脱开拉起 `aigit-multi run`。
 pub fn handle(repo: &Repo) -> Result<()> {
     if !repo.data_dir.is_dir() {
         return Ok(());
     }
-    if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+    if repo.is_daemon_running()? {
         return Ok(());
     }
-    if is_paused(repo) {
+    // 使用 git 的 --type=bool 口径（无值配置项也视为 true），与 Config::load 保持一致。
+    if repo
+        .config_bool("aigit-multi.paused", false)
+        .unwrap_or(false)
+    {
         return Ok(());
     }
     spawn_background_daemon(repo, true, false)?;
     Ok(())
-}
-
-fn is_paused(repo: &Repo) -> bool {
-    match repo.config("aigit-multi.paused") {
-        Ok(Some(v)) => parse_bool("aigit-multi.paused", Some(&v)) == Ok(true),
-        _ => false,
-    }
 }

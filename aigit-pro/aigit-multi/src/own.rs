@@ -1,13 +1,13 @@
 //! 本机的改动：按唯一归属规则与现算 `landed` 拼出本机新现状单，
 //! 并拆出“加版本 / 换现状单 / 删旧引用”三步推送计划。
 
-use crate::config::Config;
 use crate::identity::{SelfManifestState, SelfSync};
-use crate::landed;
+use crate::landed::{self, LandedQuery};
 use crate::manifest::{self, ChangeEntry, Manifest, ManifestDir};
 use crate::refs;
 use crate::remote::PushOp;
-use crate::{CenterConn, MANIFEST_FORMAT, MainInfo, Repo, Result, is_own_change};
+use crate::round::{RoundCtx, RoundOpts};
+use crate::{CenterConn, MANIFEST_FORMAT, Result, is_own_change};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +18,45 @@ pub struct PendingManifest {
     pub lease: Option<String>,
 }
 
+/// 第 2 步换单策略：直接换单、仅在主干第 1 步变化时补换、或不换。
+#[derive(Debug, Clone, Default)]
+pub enum ManifestPlan {
+    #[default]
+    None,
+    /// 本身已有内容变化（或远端缺失/回拨/重装接回/搬家），必须换单。
+    Always(PendingManifest),
+    /// 原内容与远端一致；若第 1 步推进了本机主干或 `synced_shared`，带新值补换单。
+    IfTrunkChanges(PendingManifest),
+}
+
+impl ManifestPlan {
+    /// 第 1 步主干推送结束后，决定第 2 步是否需要换单并写入最新的 `main` 与 `synced_shared`。
+    pub fn resolve_after_step1(
+        &self,
+        new_local_main: Option<&str>,
+        new_synced_shared: Option<&str>,
+    ) -> Option<PendingManifest> {
+        let (mut pending, must_push) = match self {
+            Self::None => return None,
+            Self::Always(p) => (p.clone(), true),
+            Self::IfTrunkChanges(p) => (p.clone(), false),
+        };
+        let main_changed = new_local_main.is_some_and(|m| m != pending.manifest.main);
+        let synced_changed = new_synced_shared
+            .is_some_and(|ss| pending.manifest.synced_shared.as_deref() != Some(ss));
+        if !must_push && !main_changed && !synced_changed {
+            return None;
+        }
+        if let Some(m) = new_local_main {
+            pending.manifest.main = m.to_string();
+        }
+        if let Some(ss) = new_synced_shared {
+            pending.manifest.synced_shared = Some(ss.to_string());
+        }
+        Some(pending)
+    }
+}
+
 /// 本机改动这一步的规划结果。
 #[derive(Debug, Default)]
 pub struct OwnPlan {
@@ -25,12 +64,10 @@ pub struct OwnPlan {
     pub blocked: Option<(&'static str, String)>,
     /// 推第 1 步：要新增到远端的本机版本引用。
     pub add_version_ops: Vec<PushOp>,
-    /// 推第 2 步：带条件替换的本机新现状单。
-    pub pending_manifest: Option<PendingManifest>,
-    /// 若内容原与远端一致但第 1 步推进了主干或 `synced_shared`，用它直接补换现状单。
-    pub fallback_manifest: Option<PendingManifest>,
+    /// 推第 2 步：带条件替换本机现状单的计划。
+    pub manifest: ManifestPlan,
     /// 推第 3 步：上一份在远端、新一份不再需要的本机版本引用（已核对归属本机）。
-    pub delete_version_ops: Vec<PushOp>,
+    pub delete_version_refs: Vec<String>,
     /// 推完之后本机远端现状单所列的版本引用集合（供每日清扫保留）。
     pub current_remote_refs: BTreeSet<String>,
 }
@@ -38,120 +75,144 @@ pub struct OwnPlan {
 impl OwnPlan {
     pub fn has_push(&self) -> bool {
         !self.add_version_ops.is_empty()
-            || self.pending_manifest.is_some()
-            || !self.delete_version_ops.is_empty()
+            || matches!(self.manifest, ManifestPlan::Always(_))
+            || !self.delete_version_refs.is_empty()
     }
 }
 
-/// 计算本机改动这一步的三步推送计划。
-#[allow(clippy::too_many_arguments)]
-pub fn plan(
-    repo: &Repo,
-    cfg: &Config,
-    remote_name: &str,
-    center: &mut CenterConn,
-    main_info: &MainInfo,
-    local_main: &str,
-    open_changes: &[Value],
-    shared_main: Option<&str>,
-    synced_shared: Option<&str>,
-    self_sync: &SelfSync,
-    allow_rejoin: bool,
-    allow_moved: bool,
-    now_secs: i64,
-) -> Result<OwnPlan> {
-    let (prev_remote, lease, force_push_all, force_rewrite) =
-        match resolve_self_policy(self_sync, remote_name, allow_rejoin, allow_moved) {
-            Ok(v) => v,
-            Err(blocked) => {
-                return Ok(OwnPlan {
-                    blocked: Some(blocked),
-                    ..OwnPlan::default()
-                });
-            }
-        };
+/// `own::plan` 的本轮输入（减少位置参数）。
+pub(crate) struct OwnInput<'a> {
+    pub local_main: &'a str,
+    pub shared_main: Option<&'a str>,
+    pub synced_shared: Option<&'a str>,
+    pub open_changes: &'a [Value],
+    pub self_sync: &'a SelfSync,
+    pub opts: RoundOpts,
+}
 
-    let changes = build_open_changes(open_changes, &main_info.machine);
+/// 计算本机改动这一步的三步推送计划。
+pub(crate) fn plan(
+    ctx: &RoundCtx<'_>,
+    center: &mut CenterConn,
+    input: &OwnInput<'_>,
+) -> Result<OwnPlan> {
+    let policy = match resolve_self_policy(
+        input.self_sync,
+        ctx.remote_name,
+        input.opts.allow_rejoin,
+        input.opts.allow_moved,
+    ) {
+        Ok(v) => v,
+        Err(blocked) => {
+            return Ok(OwnPlan {
+                blocked: Some(blocked),
+                ..OwnPlan::default()
+            });
+        }
+    };
+
+    let changes = build_open_changes(input.open_changes, &ctx.main_info.machine);
     let landed_calc = landed::compute(
-        repo,
+        ctx.repo,
         center,
-        &main_info.machine,
-        local_main,
-        shared_main,
-        cfg.keep_days,
-        now_secs,
-        false,
+        &LandedQuery {
+            self_machine: &ctx.main_info.machine,
+            local_main: input.local_main,
+            shared_main: input.shared_main,
+            keep_days: ctx.cfg.keep_days,
+            now_secs: ctx.started_at,
+            on_disk: false,
+        },
     )?;
 
     let desired = Manifest {
         format: MANIFEST_FORMAT,
-        machine: main_info.machine.clone(),
-        name: cfg.effective_machine_name(&main_info.machine),
-        site: repo.site(),
-        written: now_secs,
-        seq: manifest::next_seq(now_secs, self_sync.prev_seq),
-        branch: Some(main_info.branch.clone()),
-        main: local_main.to_string(),
-        synced_shared: synced_shared.map(str::to_string),
-        merge_rules: main_info.merge_rules.clone(),
+        machine: ctx.main_info.machine.clone(),
+        name: ctx.machine_name.clone(),
+        site: ctx.self_site.clone(),
+        written: ctx.started_at,
+        seq: manifest::next_seq(ctx.started_at, input.self_sync.prev_seq),
+        branch: Some(ctx.main_info.branch.clone()),
+        main: input.local_main.to_string(),
+        synced_shared: input.synced_shared.map(str::to_string),
+        merge_rules: ctx.main_info.merge_rules.clone(),
         changes,
         landed: landed_calc.entries,
     };
     let desired_refs = desired.desired_version_refs();
 
-    if !force_rewrite
-        && let Some(rm) = prev_remote
+    if !policy.force_rewrite
+        && let Some(rm) = policy.prev_remote
         && rm.same_content(&desired)
     {
         return Ok(OwnPlan {
-            fallback_manifest: Some(PendingManifest {
+            manifest: ManifestPlan::IfTrunkChanges(PendingManifest {
                 manifest: desired,
-                lease,
+                lease: policy.lease,
             }),
             current_remote_refs: desired_refs,
             ..OwnPlan::default()
         });
     }
 
-    let on_remote_refs = prev_remote
+    let on_remote_refs = policy
+        .prev_remote
         .map(Manifest::desired_version_refs)
         .unwrap_or_default();
-    let add_version_ops = build_add_ops(&desired_refs, &on_remote_refs, force_push_all);
-    let delete_version_ops =
-        build_delete_ops(center, &main_info.machine, &desired_refs, &on_remote_refs)?;
+    let add_version_ops = build_add_ops(&desired_refs, &on_remote_refs, policy.force_push_all);
+    let delete_version_refs = build_delete_refs(
+        center,
+        &ctx.main_info.machine,
+        &desired_refs,
+        &on_remote_refs,
+    )?;
 
     Ok(OwnPlan {
         blocked: None,
         add_version_ops,
-        pending_manifest: Some(PendingManifest {
+        manifest: ManifestPlan::Always(PendingManifest {
             manifest: desired,
-            lease,
+            lease: policy.lease,
         }),
-        fallback_manifest: None,
-        delete_version_ops,
+        delete_version_refs,
         current_remote_refs: desired_refs,
     })
 }
 
-#[allow(clippy::type_complexity)]
+struct SelfPolicy<'a> {
+    prev_remote: Option<&'a Manifest>,
+    lease: Option<String>,
+    force_push_all: bool,
+    force_rewrite: bool,
+}
+
 fn resolve_self_policy<'a>(
     self_sync: &'a SelfSync,
     remote_name: &str,
     allow_rejoin: bool,
     allow_moved: bool,
-) -> std::result::Result<(Option<&'a Manifest>, Option<String>, bool, bool), (&'static str, String)>
-{
+) -> std::result::Result<SelfPolicy<'a>, (&'static str, String)> {
     match &self_sync.state {
-        SelfManifestState::Missing => Ok((None, None, true, false)),
-        SelfManifestState::Own(m) => Ok((
-            Some(m.as_ref()),
-            self_sync.remote_oid.clone(),
-            self_sync.rolled_back,
-            self_sync.rolled_back,
-        )),
+        SelfManifestState::Missing => Ok(SelfPolicy {
+            prev_remote: None,
+            lease: None,
+            force_push_all: true,
+            force_rewrite: false,
+        }),
+        SelfManifestState::Own(m) => Ok(SelfPolicy {
+            prev_remote: Some(m.as_ref()),
+            lease: self_sync.remote_oid.clone(),
+            force_push_all: self_sync.rolled_back,
+            force_rewrite: self_sync.rolled_back,
+        }),
         SelfManifestState::Forgotten { .. } => {
             if allow_rejoin {
-                Ok((None, self_sync.remote_oid.clone(), true, true))
+                Ok(SelfPolicy {
+                    prev_remote: None,
+                    lease: self_sync.remote_oid.clone(),
+                    force_push_all: true,
+                    force_rewrite: true,
+                })
             } else {
                 let (k, t, _) = self_sync.state.alarm(remote_name).expect("forgotten alarm");
                 Err((k, t))
@@ -159,7 +220,12 @@ fn resolve_self_policy<'a>(
         }
         SelfManifestState::DuplicateMachine { .. } => {
             if allow_moved {
-                Ok((None, self_sync.remote_oid.clone(), true, true))
+                Ok(SelfPolicy {
+                    prev_remote: None,
+                    lease: self_sync.remote_oid.clone(),
+                    force_push_all: true,
+                    force_rewrite: true,
+                })
             } else {
                 let (k, t, _) = self_sync.state.alarm(remote_name).expect("dup alarm");
                 Err((k, t))
@@ -226,12 +292,12 @@ fn build_add_ops(
 }
 
 /// 只删归本机的改动名下的远端引用（核对中心 `dir.machine`，绝不误删对端改动）。
-fn build_delete_ops(
+fn build_delete_refs(
     center: &mut CenterConn,
     self_machine: &str,
     desired_refs: &BTreeSet<String>,
     on_remote_refs: &BTreeSet<String>,
-) -> Result<Vec<PushOp>> {
+) -> Result<Vec<String>> {
     let mut candidates: Vec<(String, String)> = Vec::new();
     let mut change_ids: BTreeSet<String> = BTreeSet::new();
     for refname in on_remote_refs.difference(desired_refs) {
@@ -257,7 +323,7 @@ fn build_delete_ops(
     Ok(candidates
         .into_iter()
         .filter(|(_, cid)| own_ids.contains(cid))
-        .map(|(remote_ref, _)| PushOp::Delete { remote_ref })
+        .map(|(remote_ref, _)| remote_ref)
         .collect())
 }
 

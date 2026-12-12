@@ -1,4 +1,4 @@
-//! 注销机器：`forget` 别人和 `uninstall` 自己共用同一个 `forget_machine` 函数。
+//! 注销机器：`forget` 别人和 `uninstall` 自己共用同一个 `forget_machine` 与 `forget_and_sweep_machine`。
 //!
 //! 顺序固定：先带条件地把现状单换成已注销的，换成了才删它名下的版本引用；没换成什么都不删。
 //! `forget` 还走统一的对端拉单校验（不覆写旧单），每次（含已注销时）都做一次孤儿引用清扫。
@@ -25,41 +25,49 @@ pub struct ForgetPushOutcome {
     pub failed_deletes: usize,
 }
 
+/// 注销一台机器的入参（供 `forget` 与 `uninstall` 共用）。
+pub struct ForgetMachineTarget<'a> {
+    pub remote_name: &'a str,
+    pub target_id: &'a str,
+    pub target_oid: &'a str,
+    pub target_manifest: &'a Manifest,
+    pub prev_seq: i64,
+    pub now_secs: i64,
+    pub timeout: Option<Duration>,
+}
+
+/// 注销并清扫一台机器后的合并计数。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ForgetSweepSummary {
+    pub deleted_refs: usize,
+    pub remaining_failed: usize,
+}
+
 /// 注销一台机器的唯一实现（`forget` 别人与 `uninstall` 自己共用）：
 /// 1. 带条件地把现状单换成已注销的；
 /// 2. 换成了再删它现状单里列出的版本引用；没换成什么都不删。
-#[allow(clippy::too_many_arguments)]
-pub fn forget_machine(
-    repo: &Repo,
-    remote_name: &str,
-    target_id: &str,
-    target_oid: &str,
-    target_manifest: &Manifest,
-    prev_seq: i64,
-    now_secs: i64,
-    timeout: Option<Duration>,
-) -> Result<ForgetPushOutcome> {
-    let seq = manifest::next_seq(now_secs, Some(prev_seq));
+pub fn forget_machine(repo: &Repo, target: &ForgetMachineTarget<'_>) -> Result<ForgetPushOutcome> {
+    let seq = manifest::next_seq(target.now_secs, Some(target.prev_seq));
     let forgotten = ForgottenManifest::new(
-        target_id.to_string(),
-        Some(target_manifest.name.clone()),
-        now_secs,
+        target.target_id.to_string(),
+        Some(target.target_manifest.name.clone()),
+        target.now_secs,
         seq,
     );
     let forgotten_oid = manifest::write_forgotten_commit(repo, &forgotten)?;
-    let target_ref = refs::machine_ref(target_id);
+    let target_ref = refs::machine_ref(target.target_id);
 
     // 第 1 步：只推现状单（CAS），没换成绝不删任何版本引用。
     let cas_report = remote::push(
         repo,
-        remote_name,
+        target.remote_name,
         &[PushOp::ReplaceWithLease {
             commit: forgotten_oid.clone(),
             remote_ref: target_ref.clone(),
-            expect_oid: Some(target_oid.to_string()),
+            expect_oid: Some(target.target_oid.to_string()),
         }],
         true,
-        timeout,
+        target.timeout,
     )
     .map_err(|e| e.into_error())?;
 
@@ -88,18 +96,26 @@ pub fn forget_machine(
     }
 
     repo.update_ref(
-        &refs::local_remote_machine_ref(remote_name, target_id),
+        &refs::local_remote_machine_ref(target.remote_name, target.target_id),
         &forgotten_oid,
     )?;
     repo.update_ref(
-        &refs::local_seen_machine_ref(remote_name, target_id),
+        &refs::local_seen_machine_ref(target.remote_name, target.target_id),
         &forgotten_oid,
     )?;
 
     // 第 2 步：换单已成功，删除其现状单里列出的版本引用；只统计实际删成的条数。
-    let ver_refs = target_manifest.desired_version_refs();
+    // 已注销现状单已写入远端；删除阶段遇远端错误不回滚，由后续 sweep / 重跑 forget 补清。
+    let ver_refs: Vec<String> = target
+        .target_manifest
+        .desired_version_refs()
+        .into_iter()
+        .collect();
     let (deleted_refs, failed_deletes) =
-        delete_version_refs_counted(repo, remote_name, &ver_refs, timeout);
+        match remote::delete_refs(repo, target.remote_name, &ver_refs, target.timeout) {
+            Ok(counts) => counts,
+            Err(_) => (0, ver_refs.len()),
+        };
 
     Ok(ForgetPushOutcome {
         forgotten_oid,
@@ -108,37 +124,32 @@ pub fn forget_machine(
     })
 }
 
-fn delete_version_refs_counted(
+/// 注销一台机器并顺带清扫其远端孤儿版本引用，合并汇总删掉与残余失败条数（`forget` 与 `uninstall` 共用）。
+pub(crate) fn forget_and_sweep_machine(
     repo: &Repo,
-    remote_name: &str,
-    ver_refs: &BTreeSet<String>,
-    timeout: Option<Duration>,
-) -> (usize, usize) {
-    if ver_refs.is_empty() {
-        return (0, 0);
-    }
-    let ops: Vec<PushOp> = ver_refs
-        .iter()
-        .map(|r| PushOp::Delete {
-            remote_ref: r.clone(),
-        })
-        .collect();
-    match remote::push(repo, remote_name, &ops, false, timeout) {
-        Ok(report) => {
-            let mut deleted = 0usize;
-            let mut failed = 0usize;
-            for r in ver_refs {
-                if report.status_of(r).is_some_and(PushItemStatus::is_ok) {
-                    deleted += 1;
-                } else {
-                    failed += 1;
-                }
-            }
-            (deleted, failed)
-        }
-        // 已注销现状单已写入远端；删除阶段遇远端错误不回滚，由后续 sweep / 重跑 forget 补清。
-        Err(_) => (0, ver_refs.len()),
-    }
+    center: &mut CenterConn,
+    self_machine: &str,
+    target: &ForgetMachineTarget<'_>,
+) -> Result<ForgetSweepSummary> {
+    let pushed = forget_machine(repo, target)?;
+    let swept = sweep::sweep_machine(
+        repo,
+        target.remote_name,
+        center,
+        self_machine,
+        target.target_id,
+        &BTreeSet::new(),
+        target.timeout,
+    )
+    .map_err(|e| e.into_error())?;
+    let deleted_refs = pushed.deleted_refs + swept.deleted;
+    let remaining_failed = swept
+        .failed
+        .max(pushed.failed_deletes.saturating_sub(swept.deleted));
+    Ok(ForgetSweepSummary {
+        deleted_refs,
+        remaining_failed,
+    })
 }
 
 /// 执行 `aigit multi forget <机器>`。
@@ -168,6 +179,16 @@ pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
         peer_sync::sync_peers(repo, remote_name, &main_info.machine, &remote_refs, timeout)
             .map_err(|e| e.into_error())?;
 
+    let uncached: Vec<String> = remote_refs
+        .machines
+        .keys()
+        .filter(|m| m.as_str() != main_info.machine)
+        .filter_map(|m| synced.accepted.get(m))
+        .filter(|oid| !synced.parsed_cache.contains_key(*oid))
+        .cloned()
+        .collect();
+    let extra = manifest::read_commits_map(repo, &uncached)?;
+
     let mut peers: BTreeMap<String, (String, ParsedManifest)> = BTreeMap::new();
     for (m, r_oid) in &remote_refs.machines {
         if m == &main_info.machine {
@@ -177,7 +198,12 @@ pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
         let Some(use_oid) = synced.accepted.get(m) else {
             continue;
         };
-        if let Ok(parsed) = manifest::read_commit(repo, use_oid) {
+        let parsed = synced
+            .parsed_cache
+            .get(use_oid)
+            .cloned()
+            .or_else(|| extra.get(use_oid).and_then(|r| r.as_ref().ok()).cloned());
+        if let Some(parsed) = parsed {
             peers.insert(m.clone(), (r_oid.clone(), parsed));
         }
     }
@@ -189,141 +215,106 @@ pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
 
     forget_peer(
         repo,
-        remote_name,
         &mut center,
-        &main_info.machine,
-        &target_id,
-        remote_oid,
+        &ForgetPeerCtx {
+            remote_name,
+            self_machine: &main_info.machine,
+            target_id: &target_id,
+            remote_oid,
+            open_changes: &open_changes,
+            timeout,
+        },
         accepted_parsed,
-        &open_changes,
-        timeout,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ForgetPeerCtx<'a> {
+    remote_name: &'a str,
+    self_machine: &'a str,
+    target_id: &'a str,
+    remote_oid: &'a str,
+    open_changes: &'a [Value],
+    timeout: Option<Duration>,
+}
+
 fn forget_peer(
     repo: &Repo,
-    remote_name: &str,
     center: &mut CenterConn,
-    self_machine: &str,
-    target_id: &str,
-    remote_oid: &str,
+    ctx: &ForgetPeerCtx<'_>,
     accepted_parsed: &ParsedManifest,
-    open_changes: &[Value],
-    timeout: Option<Duration>,
 ) -> Result<(Value, String)> {
-    match accepted_parsed {
-        ParsedManifest::UnsupportedFormat { format, .. } => err(
-            "format",
-            format!(
-                "机器 {} 的现状单格式（第 {format} 版）比本机认得的新，无法安全注销：请先升级同步程序",
-                short_id(target_id)
-            ),
-        ),
+    let (name, already_forgotten, summary) = match accepted_parsed {
+        ParsedManifest::UnsupportedFormat { format, .. } => {
+            return err(
+                "format",
+                format!(
+                    "机器 {} 的现状单格式（第 {format} 版）比本机认得的新，无法安全注销：请先升级同步程序",
+                    short_id(ctx.target_id)
+                ),
+            );
+        }
         ParsedManifest::Forgotten(f) => {
             let swept = sweep::sweep_machine(
                 repo,
-                remote_name,
+                ctx.remote_name,
                 center,
-                self_machine,
-                target_id,
+                ctx.self_machine,
+                ctx.target_id,
                 &BTreeSet::new(),
-                timeout,
+                ctx.timeout,
             )
             .map_err(|e| e.into_error())?;
-            let closed = close_peer_open(
-                repo,
-                remote_name,
-                center,
-                self_machine,
-                target_id,
-                open_changes,
-            )?;
-            let warning = (swept.failed > 0).then(|| {
-                format!(
-                    "仍有 {} 个远端版本引用未能删除，可重跑 aigit multi forget 补清",
-                    swept.failed
-                )
-            });
-            format_forget_result(
-                target_id,
+            (
                 f.name.as_deref(),
                 true,
-                swept.deleted,
-                closed,
-                warning,
+                ForgetSweepSummary {
+                    deleted_refs: swept.deleted,
+                    remaining_failed: swept.failed,
+                },
             )
         }
-        ParsedManifest::Active(m) => forget_active_peer(
-            repo,
-            remote_name,
-            center,
-            self_machine,
-            target_id,
-            remote_oid,
-            m,
-            open_changes,
-            timeout,
-        ),
-    }
-}
+        ParsedManifest::Active(m) => {
+            let remote_seq = manifest::read_commit(repo, ctx.remote_oid)
+                .ok()
+                .and_then(|p| p.seq());
+            let prev_seq = remote_seq.map_or(m.seq, |rs| rs.max(m.seq));
+            let summary = forget_and_sweep_machine(
+                repo,
+                center,
+                ctx.self_machine,
+                &ForgetMachineTarget {
+                    remote_name: ctx.remote_name,
+                    target_id: ctx.target_id,
+                    target_oid: ctx.remote_oid,
+                    target_manifest: m,
+                    prev_seq,
+                    now_secs: now(),
+                    timeout: ctx.timeout,
+                },
+            )?;
+            (Some(m.name.as_str()), false, summary)
+        }
+    };
 
-#[allow(clippy::too_many_arguments)]
-fn forget_active_peer(
-    repo: &Repo,
-    remote_name: &str,
-    center: &mut CenterConn,
-    self_machine: &str,
-    target_id: &str,
-    remote_oid: &str,
-    m: &Manifest,
-    open_changes: &[Value],
-    timeout: Option<Duration>,
-) -> Result<(Value, String)> {
-    let remote_seq = manifest::read_commit(repo, remote_oid)
-        .ok()
-        .and_then(|p| p.seq());
-    let prev_seq = remote_seq.map_or(m.seq, |rs| rs.max(m.seq));
-    let push_out = forget_machine(
-        repo,
-        remote_name,
-        target_id,
-        remote_oid,
-        m,
-        prev_seq,
-        now(),
-        timeout,
-    )?;
-    let swept = sweep::sweep_machine(
-        repo,
-        remote_name,
-        center,
-        self_machine,
-        target_id,
-        &BTreeSet::new(),
-        timeout,
-    )
-    .map_err(|e| e.into_error())?;
     let closed = close_peer_open(
         repo,
-        remote_name,
+        ctx.remote_name,
         center,
-        self_machine,
-        target_id,
-        open_changes,
+        ctx.self_machine,
+        ctx.target_id,
+        ctx.open_changes,
     )?;
-    let total_deleted = push_out.deleted_refs + swept.deleted;
-    let remaining_failed = swept
-        .failed
-        .max(push_out.failed_deletes.saturating_sub(swept.deleted));
-    let warning = (remaining_failed > 0).then(|| {
-        format!("仍有 {remaining_failed} 个远端版本引用未能删除，可重跑 aigit multi forget 补清")
+    let warning = (summary.remaining_failed > 0).then(|| {
+        format!(
+            "仍有 {} 个远端版本引用未能删除，可重跑 aigit multi forget 补清",
+            summary.remaining_failed
+        )
     });
     format_forget_result(
-        target_id,
-        Some(m.name.as_str()),
-        false,
-        total_deleted,
+        ctx.target_id,
+        name,
+        already_forgotten,
+        summary.deleted_refs,
         closed,
         warning,
     )

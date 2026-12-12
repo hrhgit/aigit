@@ -10,11 +10,11 @@
 
 pub use crate::daemon_support::{DAEMON_LOG_MAX, trim_log_if_large};
 
-use crate::config::Config;
+use crate::config::{Config, NOT_INSTALLED_REMOTE_MSG};
 use crate::daemon_support::{
     DaemonSchedule, ENV_AFTER_INSTALL, ENV_BACKGROUND, ENV_FROM_EVENT, MIN_WAKE_STEP, NextAction,
-    compute_next_action, ensure_daemon_meta_unlocked, log_daemon, read_daemon_pid_with_retry,
-    record_center_error, record_config_alarm, record_error_unlocked, set_daemon_meta,
+    compute_next_action, ensure_daemon_meta_unlocked, format_already_running, log_daemon,
+    read_daemon_pid_with_retry, record_daemon_error, record_error_unlocked, set_daemon_meta,
     write_daemon_pid,
 };
 use crate::round::{self, RoundOpts, RoundOutcome};
@@ -66,6 +66,22 @@ struct DaemonCtx {
     skip_initial_round: bool,
 }
 
+impl DaemonCtx {
+    fn note_center_error(&mut self, repo: &Repo, msg: &str, record_state: bool) {
+        if self.last_center_error.as_deref() != Some(msg) {
+            log_daemon(repo, &format!("连不上本机中心：{msg}"));
+            self.last_center_error = Some(msg.to_string());
+            if record_state {
+                record_daemon_error(repo, &self.cfg, "center", msg, &self.version);
+            }
+        }
+    }
+}
+
+fn can_keep_running(installed: bool, cfg: &Config) -> bool {
+    installed && cfg.remote.is_some() && !cfg.paused
+}
+
 /// 执行常驻 `aigit multi run`：未安装或已停用不建锁直接退；已有常驻在跑时前台说明 PID 并退出 0；
 /// 前台跑时在标准错误先印一行启动信息；`on-event` 拉起遇 `daemon.lock` 忙等 1 秒再看一次。
 pub fn run_daemon(repo: &Repo) -> Result<()> {
@@ -78,10 +94,7 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
     let (initial_cfg, installed) = Config::load_with_installed(repo)?;
     if !installed || initial_cfg.remote.is_none() {
         if is_foreground {
-            return err(
-                "not_installed",
-                "还没有配置远端（aigit-multi.remote）：先运行 aigit multi install <远端>",
-            );
+            return err("not_installed", NOT_INSTALLED_REMOTE_MSG);
         }
         return Ok(());
     }
@@ -92,12 +105,12 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
         return Ok(());
     }
 
-    let Some(mut daemon_lock) = acquire_daemon_lock(repo, from_event)? else {
+    let Some(daemon_lock) = acquire_daemon_lock(repo, from_event)? else {
         if is_foreground {
-            match read_daemon_pid_with_retry(repo) {
-                Some(pid) => eprintln!("aigit-multi：同步程序已在运行（PID {pid}）"),
-                None => eprintln!("aigit-multi：同步程序已在运行"),
-            }
+            eprintln!(
+                "{}",
+                format_already_running(read_daemon_pid_with_retry(repo))
+            );
         }
         return Ok(());
     };
@@ -122,8 +135,12 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
         }
     }
 
+    run_daemon_loop(repo, daemon_lock, &mut ctx)
+}
+
+fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) -> Result<()> {
     loop {
-        match wait_for_next(repo, &mut ctx) {
+        match wait_for_next(repo, ctx) {
             WaitEvent::ConfigStop => {
                 set_daemon_meta(repo, None, None);
                 return Ok(());
@@ -135,7 +152,7 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
                 if woke_by_local {
                     ctx.last_local_activity = Instant::now();
                 }
-                run_daemon_round(repo, &mut ctx);
+                run_daemon_round(repo, ctx);
                 if exe_changed(&ctx.exe_watch) {
                     return exit_for_upgrade(repo);
                 }
@@ -146,7 +163,7 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
                 }
                 // 放 daemon.lock 后复查一次中心事件，堵住退锁与 on-event 间的极短窗口（F-16）。
                 drop(daemon_lock);
-                if has_unseen_event(&mut ctx)
+                if has_unseen_event(ctx)
                     && let Ok(Some(reacquired)) =
                         fsutil::try_lock_exclusive_checked(&repo.daemon_lock_path())
                 {
@@ -156,7 +173,7 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
                         return exit_for_upgrade(repo);
                     }
                     ctx.last_local_activity = Instant::now();
-                    run_daemon_round(repo, &mut ctx);
+                    run_daemon_round(repo, ctx);
                     continue;
                 }
                 set_daemon_meta(repo, None, None);
@@ -172,9 +189,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
     let Ok(reloaded) = cfg_watch
         .get_or_load(|| Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo)));
     let cfg = match reloaded.clone() {
-        Ok((new_cfg, installed)) if installed && new_cfg.remote.is_some() && !new_cfg.paused => {
-            new_cfg
-        }
+        Ok((new_cfg, installed)) if can_keep_running(installed, &new_cfg) => new_cfg,
         Ok(_) => return None,
         Err(_) => initial_cfg,
     };
@@ -196,7 +211,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
             }
             Err(e) => {
                 log_daemon(repo, &format!("连不上本机中心：{}", e.message));
-                record_center_error(repo, &cfg, &e.message, &version);
+                record_daemon_error(repo, &cfg, "center", &e.message, &version);
                 let wait = Duration::from_millis(200);
                 (0, Some(e.message), wait, now_inst + wait)
             }
@@ -234,9 +249,8 @@ fn check_after_install_skip(repo: &Repo, cfg: &Config, after_install: bool) -> (
         return (false, None);
     };
     let ok_last = st
-        .last_round
-        .as_ref()
-        .is_some_and(|lr| lr.remote == remote && lr.ok && lr.peer_errors.is_empty());
+        .last_round_for(remote)
+        .is_some_and(|lr| lr.ok && lr.peer_errors.is_empty());
     let Some(fp) = st.fingerprint.as_ref().filter(|fp| fp.remote == remote) else {
         return (false, None);
     };
@@ -350,7 +364,7 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
         Ok((new_cfg, installed)) => {
             ctx.config_error = None;
             ctx.cfg = new_cfg;
-            if !installed || ctx.cfg.remote.is_none() || ctx.cfg.paused {
+            if !can_keep_running(installed, &ctx.cfg) {
                 ConfigCheck::Stop
             } else {
                 ConfigCheck::Reloaded
@@ -360,7 +374,7 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
             // 配置读不出来：留用上一份好配置，只记一次日志与 config 警报，直到配置文件再变。
             log_daemon(repo, &format!("配置读取失败（留用旧配置）：{}", e.message));
             ctx.config_error = Some(e.message.clone());
-            record_config_alarm(repo, &ctx.cfg, &e.message, &ctx.version);
+            record_daemon_error(repo, &ctx.cfg, "config", &e.message, &ctx.version);
             ConfigCheck::Unchanged
         }
     }
@@ -383,11 +397,7 @@ fn poll_center_for_events(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
             }
         }
         Err(e) => {
-            if ctx.last_center_error.as_deref() != Some(e.message.as_str()) {
-                log_daemon(repo, &format!("连不上本机中心：{}", e.message));
-                ctx.last_center_error = Some(e.message.clone());
-                record_center_error(repo, &ctx.cfg, &e.message, &ctx.version);
-            }
+            ctx.note_center_error(repo, &e.message, true);
             // 中心流断了退避着重开（200ms -> 400ms -> ... -> 30s），不每 100ms 狂刷。
             let next_wait = if ctx.stream_backoff.is_zero() {
                 Duration::from_millis(200)
@@ -453,10 +463,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
         }
         Err(e) => {
             if e.code == "center" {
-                if ctx.last_center_error.as_deref() != Some(e.message.as_str()) {
-                    log_daemon(repo, &format!("连不上本机中心：{}", e.message));
-                    ctx.last_center_error = Some(e.message.clone());
-                }
+                ctx.note_center_error(repo, &e.message, false);
             } else {
                 log_daemon(repo, &format!("{} ({})", e.message, e.code));
             }

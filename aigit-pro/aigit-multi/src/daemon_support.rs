@@ -127,24 +127,32 @@ pub(crate) fn spawn_background_daemon(
     Ok(pid)
 }
 
+/// 全包统一的“同步程序已在运行”提示（`daemon` 前台与 `control::start` 共用）。
+pub(crate) fn format_already_running(pid: Option<u32>) -> String {
+    match pid {
+        Some(p) => format!("aigit-multi：同步程序已在运行（PID {p}）"),
+        None => "aigit-multi：同步程序已在运行".to_string(),
+    }
+}
+
 /// 确保后台常驻在跑：若已在跑直接返回 `(false, pid)`；否则脱开拉起并等到 `daemon.lock` 被拿住。
 pub(crate) fn ensure_daemon_started(
     repo: &Repo,
     after_install: bool,
 ) -> Result<(bool, Option<u32>)> {
-    if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+    if repo.is_daemon_running()? {
         return Ok((false, read_daemon_pid_with_retry(repo)));
     }
     let spawned_pid = spawn_background_daemon(repo, false, after_install)?;
     let deadline = Instant::now() + START_WAIT_LIMIT;
     loop {
-        if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+        if repo.is_daemon_running()? {
             let pid = read_daemon_pid_with_retry(repo).or(Some(spawned_pid));
             return Ok((true, pid));
         }
         if !platform::is_process_alive(spawned_pid) {
             // 再复查一次锁：可能刚被并发进程抢先拉起而本次进程正常退出。
-            if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+            if repo.is_daemon_running()? {
                 return Ok((false, read_daemon_pid_with_retry(repo)));
             }
             let tail = read_log_tail(&repo.daemon_log_path());
@@ -173,7 +181,7 @@ pub(crate) fn ensure_daemon_started(
 pub(crate) fn wait_daemon_stopped(repo: &Repo, limit: Duration) -> Result<bool> {
     let deadline = Instant::now() + limit;
     loop {
-        if !fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+        if !repo.is_daemon_running()? {
             return Ok(true);
         }
         if Instant::now() >= deadline {
@@ -240,19 +248,12 @@ pub(crate) fn ensure_daemon_meta_unlocked(repo: &Repo, version: &str, pid: Optio
     }
 }
 
-pub(crate) fn record_config_alarm(repo: &Repo, cfg: &Config, msg: &str, version: &str) {
+/// 尽力拿 `round.lock` 把常驻层的错误（`config` / `center`）记入 `state.json`。
+pub(crate) fn record_daemon_error(repo: &Repo, cfg: &Config, code: &str, msg: &str, version: &str) {
     if let Ok(Some(_lock)) =
         fsutil::try_lock_exclusive_checked_within(&repo.round_lock_path(), Duration::from_secs(2))
     {
-        record_error_unlocked(repo, cfg, "config", msg, version);
-    }
-}
-
-pub(crate) fn record_center_error(repo: &Repo, cfg: &Config, msg: &str, version: &str) {
-    if let Ok(Some(_lock)) =
-        fsutil::try_lock_exclusive_checked_within(&repo.round_lock_path(), Duration::from_secs(2))
-    {
-        record_error_unlocked(repo, cfg, "center", msg, version);
+        record_error_unlocked(repo, cfg, code, msg, version);
     }
 }
 

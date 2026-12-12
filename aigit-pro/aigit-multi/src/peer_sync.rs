@@ -8,10 +8,10 @@
 
 use crate::manifest::{self, ParsedManifest};
 use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteError, RemoteRefs};
+use crate::remote::{self, FetchSpec, RemoteRefs, SyncError};
 use crate::state::PeerError;
-use crate::{Repo, now, short_id};
-use std::collections::BTreeMap;
+use crate::{Repo, Result, now, short_id};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// 规划对端现状单拉取的结果（供单次合并 `git fetch` 与本地校验两阶段使用）。
@@ -29,6 +29,8 @@ pub struct PeerFetchPlan {
 pub struct PeerSyncOutcome {
     /// 已收下的对端现状单提交号映射（`machine_id -> accepted_oid`）。
     pub accepted: BTreeMap<String, String>,
+    /// 本步已解析的现状单对象缓存（`oid -> ParsedManifest`），供后续步骤复用、避免重复 `cat-file`。
+    pub parsed_cache: BTreeMap<String, ParsedManifest>,
     /// 远端现状单解析失败的机器错误（不挡其它机器）。
     pub peer_errors: Vec<PeerError>,
 }
@@ -40,25 +42,17 @@ pub fn plan_peer_fetches(
     self_machine: &str,
     remote_refs: &RemoteRefs,
     reuse_fetched_objects: bool,
-) -> std::result::Result<PeerFetchPlan, RemoteError> {
+) -> Result<PeerFetchPlan> {
     let seen_prefix = refs::local_seen_machines_prefix(remote_name);
     let acc_prefix = refs::local_remote_machines_prefix(remote_name);
-    let seen_raw = repo
-        .list_refs(&seen_prefix)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
-    let acc_raw = repo
-        .list_refs(&acc_prefix)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    let raw = repo.list_refs_many(&[&seen_prefix, &acc_prefix])?;
 
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    for (refname, oid) in seen_raw {
+    let mut accepted: BTreeMap<String, String> = BTreeMap::new();
+    for (refname, oid) in raw {
         if let Some(m) = refs::parse_prefixed_machine(&seen_prefix, &refname) {
             seen.insert(m.to_string(), oid);
-        }
-    }
-    let mut accepted: BTreeMap<String, String> = BTreeMap::new();
-    for (refname, oid) in acc_raw {
-        if let Some(m) = refs::parse_prefixed_machine(&acc_prefix, &refname) {
+        } else if let Some(m) = refs::parse_prefixed_machine(&acc_prefix, &refname) {
             accepted.insert(m.to_string(), oid);
         }
     }
@@ -69,6 +63,18 @@ pub fn plan_peer_fetches(
         .cloned()
         .collect();
 
+    let check_oids: Vec<String> = remote_refs
+        .machines
+        .iter()
+        .filter(|(m, r_oid)| {
+            m.as_str() != self_machine
+                && (reuse_fetched_objects
+                    || seen.get(*m).map(String::as_str) == Some(r_oid.as_str()))
+        })
+        .map(|(_, oid)| oid.clone())
+        .collect();
+    let missing: BTreeSet<String> = repo.missing_commits(&check_oids)?.into_iter().collect();
+
     let mut specs = Vec::new();
     let mut local_seen_updates = Vec::new();
     for (m, r_oid) in &remote_refs.machines {
@@ -76,10 +82,7 @@ pub fn plan_peer_fetches(
             continue;
         }
         let same_seen = seen.get(m).map(String::as_str) == Some(r_oid.as_str());
-        let has_commit = (same_seen || reuse_fetched_objects)
-            && repo
-                .has_commit(r_oid)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
+        let has_commit = (same_seen || reuse_fetched_objects) && !missing.contains(r_oid);
         if same_seen && has_commit {
             continue;
         }
@@ -107,26 +110,27 @@ pub fn finish_peers(
     self_machine: &str,
     remote_refs: &RemoteRefs,
     mut plan: PeerFetchPlan,
-) -> std::result::Result<PeerSyncOutcome, RemoteError> {
+) -> Result<PeerSyncOutcome> {
     for (m, oid) in &plan.local_seen_updates {
         let sref = refs::local_seen_machine_ref(remote_name, m);
-        repo.update_ref(&sref, oid)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
+        repo.update_ref(&sref, oid)?;
     }
     for m in &plan.vanished {
         let sref = refs::local_seen_machine_ref(remote_name, m);
-        repo.delete_ref(&sref)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
+        repo.delete_ref(&sref)?;
     }
+    let mut parsed_cache = BTreeMap::new();
     let peer_errors = promote_seen_peers(
         repo,
         remote_name,
         self_machine,
         remote_refs,
         &mut plan.accepted,
+        &mut parsed_cache,
     )?;
     Ok(PeerSyncOutcome {
         accepted: plan.accepted,
+        parsed_cache,
         peer_errors,
     })
 }
@@ -138,10 +142,16 @@ pub fn sync_peers(
     self_machine: &str,
     remote_refs: &RemoteRefs,
     timeout: Option<Duration>,
-) -> std::result::Result<PeerSyncOutcome, RemoteError> {
+) -> std::result::Result<PeerSyncOutcome, SyncError> {
     let plan = plan_peer_fetches(repo, remote_name, self_machine, remote_refs, false)?;
     remote::fetch(repo, remote_name, &plan.specs, timeout)?;
-    finish_peers(repo, remote_name, self_machine, remote_refs, plan)
+    Ok(finish_peers(
+        repo,
+        remote_name,
+        self_machine,
+        remote_refs,
+        plan,
+    )?)
 }
 
 fn promote_seen_peers(
@@ -150,16 +160,46 @@ fn promote_seen_peers(
     self_machine: &str,
     remote_refs: &RemoteRefs,
     accepted: &mut BTreeMap<String, String>,
-) -> std::result::Result<Vec<PeerError>, RemoteError> {
+    parsed_cache: &mut BTreeMap<String, ParsedManifest>,
+) -> Result<Vec<PeerError>> {
+    let changed: Vec<(&String, &String)> = remote_refs
+        .machines
+        .iter()
+        .filter(|(m, r_oid)| {
+            m.as_str() != self_machine
+                && accepted.get(*m).map(String::as_str) != Some(r_oid.as_str())
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 批量读出本轮变了的对端新单和旧抄本，避免多台同时变化时逐台起 cat-file。
+    let mut oids_to_read: Vec<&str> = Vec::new();
+    let mut seen_oids: BTreeSet<&str> = BTreeSet::new();
+    for (m, r_oid) in &changed {
+        if seen_oids.insert(r_oid.as_str()) {
+            oids_to_read.push(r_oid.as_str());
+        }
+        if let Some(cur_oid) = accepted.get(*m)
+            && seen_oids.insert(cur_oid.as_str())
+        {
+            oids_to_read.push(cur_oid.as_str());
+        }
+    }
+    let batch = manifest::read_commits_batch(repo, &oids_to_read)?;
+    let read_results: BTreeMap<String, Result<ParsedManifest>> = oids_to_read
+        .into_iter()
+        .map(str::to_string)
+        .zip(batch)
+        .collect();
+
     let mut peer_errors = Vec::new();
     let ts = now();
-    for (m, r_oid) in &remote_refs.machines {
-        if m == self_machine || accepted.get(m).map(String::as_str) == Some(r_oid.as_str()) {
-            continue;
-        }
-        let incoming = match manifest::read_commit(repo, r_oid) {
-            Ok(p) => p,
-            Err(e) => {
+    for (m, r_oid) in changed {
+        let incoming = match read_results.get(r_oid) {
+            Some(Ok(p)) => p.clone(),
+            Some(Err(e)) => {
                 peer_errors.push(PeerError {
                     machine: m.clone(),
                     text: format!(
@@ -171,16 +211,21 @@ fn promote_seen_peers(
                 });
                 continue;
             }
+            None => continue,
         };
         // 本地旧抄本损坏时允许合法新单替换，不永久卡死。
-        let current: Option<ParsedManifest> = accepted
+        let current = accepted
             .get(m)
-            .and_then(|cur_oid| manifest::read_commit(repo, cur_oid).ok());
+            .and_then(|cur_oid| read_results.get(cur_oid)?.as_ref().ok().cloned());
         if manifest::is_newer(&incoming, current.as_ref()) {
             let acc_ref = refs::local_remote_machine_ref(remote_name, m);
-            repo.update_ref(&acc_ref, r_oid)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
+            repo.update_ref(&acc_ref, r_oid)?;
             accepted.insert(m.clone(), r_oid.clone());
+            parsed_cache.insert(r_oid.clone(), incoming);
+        } else if let Some(cur_oid) = accepted.get(m)
+            && let Some(cur) = current
+        {
+            parsed_cache.insert(cur_oid.clone(), cur);
         }
     }
     Ok(peer_errors)

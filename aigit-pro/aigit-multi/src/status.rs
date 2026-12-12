@@ -3,18 +3,18 @@
 
 pub use crate::status_render::render;
 
-use crate::alarms::{self, UnsharedInfo};
+use crate::alarms::{self, AlarmInput, UnsharedInfo};
 use crate::config::Config;
-use crate::landed;
+use crate::landed::{self, LandedQuery};
 use crate::manifest::{self, ParsedManifest};
 use crate::recent_yields;
 use crate::refs;
 use crate::state::{LastRound, State};
 use crate::theirs;
+use crate::theirs_receive;
 use crate::trunk::{self, Relation};
 use crate::trunk_segment;
 use crate::{CenterConn, MainInfo, Repo, Result, now};
-use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,9 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn collect(repo: &Repo) -> Result<Value> {
     let (cfg, installed) = Config::load_with_installed(repo)?;
     let now_secs = now();
-    let running = fsutil::probe_lock_busy(&repo.daemon_lock_path())?;
+    let running = repo.is_daemon_running()?;
     if !installed {
-        let round_busy = fsutil::probe_lock_busy(&repo.round_lock_path())?;
+        let round_busy = repo.is_round_running()?;
         let state = State::read(&repo.state_path())?;
         return collect_uninstalled(repo, &cfg, running, round_busy, state.as_ref(), now_secs);
     }
@@ -55,11 +55,11 @@ fn collect_uninstalled(
     let last_round = cfg
         .remote
         .as_deref()
-        .and_then(|r| state_last_round_for(state, r));
+        .and_then(|r| state.and_then(|s| s.last_round_for(r)));
     let offline_since = cfg
         .remote
         .as_deref()
-        .and_then(|r| state_offline_for(state, r));
+        .and_then(|r| state.and_then(|s| s.offline_since_for(r)));
     let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
     Ok(json!({
         "ok": true,
@@ -120,13 +120,13 @@ fn read_consistent_snapshot(
     now_secs: i64,
 ) -> Result<ConsistentSnapshot> {
     for attempt in 0..2 {
-        let busy_before = fsutil::probe_lock_busy(&repo.round_lock_path())?;
+        let busy_before = repo.is_round_running()?;
         let state_before = State::read(&repo.state_path())?;
         let main_info = center.main_info(true)?;
         let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
         let shared_main = repo.read_ref(&shared_ref)?;
         let view = collect_versions_view(repo, cfg, remote_name, center, &main_info, now_secs)?;
-        let busy_after = fsutil::probe_lock_busy(&repo.round_lock_path())?;
+        let busy_after = repo.is_round_running()?;
         let state_after = State::read(&repo.state_path())?;
 
         let round_busy = busy_before || busy_after;
@@ -152,67 +152,50 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
 
     let snap = read_consistent_snapshot(repo, cfg, remote_name, &mut center, now_secs)?;
     let state = snap.state.as_ref();
-    let round_busy = snap.round_busy;
     let main_info = &snap.main_info;
     let view = &snap.view;
+    let last_round = state.and_then(|s| s.last_round_for(remote_name));
 
-    let last_round = state_last_round_for(state, remote_name);
-    let (shared_main, synced_shared) =
-        resolve_trunk_snapshot(repo, remote_name, &snap, last_round)?;
-    let rel = trunk::relation(repo, &main_info.main, shared_main.as_deref())?;
-    let landed_calc = landed::compute(
+    let (trunk_json, unshared) = build_trunk_json(
         repo,
-        &mut center,
-        &main_info.machine,
-        &main_info.main,
-        shared_main.as_deref(),
-        cfg.keep_days,
-        now_secs,
-        true,
-    )?;
-    let pending_yield = if main_info.wanted > 0 {
-        trunk_segment::pending_yield_rollbacks(&mut center, &main_info.machine, true)?
-    } else {
-        Vec::new()
-    };
-    let pending_yield_json: Vec<Value> = pending_yield
-        .iter()
-        .map(trunk_segment::PendingYieldRollback::to_json)
-        .collect();
-    let recent_yield_list = recent_yields::collect(
-        repo,
-        &mut center,
-        &main_info.machine,
-        &main_info.main,
-        now_secs,
-        true,
-    )?;
-    let recent_yields_json: Vec<Value> = recent_yield_list
-        .iter()
-        .map(recent_yields::RecentYield::to_json)
-        .collect();
-
-    let alarm_list = alarms::compute(
+        cfg,
         remote_name,
-        cfg.versions,
-        running,
-        cfg.paused,
-        &main_info.branch,
-        &main_info.machine,
-        &self_site,
-        &main_info.merge_rules,
-        &view.accepted,
-        &view.corrupt_accepted,
-        &view.seen_machines,
-        state,
-        UnsharedInfo {
-            count: landed_calc.unshared_count,
-            oldest_at: landed_calc.oldest_unshared_at,
-            alarm_after: cfg.alarm_after,
-        },
+        &mut center,
+        &snap,
+        last_round,
         now_secs,
-    );
-    let alarms_json: Vec<Value> = alarm_list.iter().map(alarms::Alarm::to_json).collect();
+    )?;
+    let recent_yields_json: Vec<Value> = recent_yields::collect(
+        repo,
+        &mut center,
+        &main_info.machine,
+        &main_info.main,
+        now_secs,
+        true,
+    )?
+    .iter()
+    .map(recent_yields::RecentYield::to_json)
+    .collect();
+
+    let alarms_json: Vec<Value> = alarms::compute(&AlarmInput {
+        remote: remote_name,
+        versions: cfg.versions,
+        running,
+        paused: cfg.paused,
+        local_branch: &main_info.branch,
+        self_machine: &main_info.machine,
+        self_site: &self_site,
+        local_merge_rules: &main_info.merge_rules,
+        accepted_manifests: &view.accepted,
+        corrupt_accepted: &view.corrupt_accepted,
+        seen_machines: &view.seen_machines,
+        state,
+        unshared,
+        now_secs,
+    })
+    .iter()
+    .map(alarms::Alarm::to_json)
+    .collect();
 
     let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
     Ok(json!({
@@ -226,16 +209,9 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         "daemon_version": daemon_version,
         "daemon_outdated": daemon_outdated,
         "last_round": last_round.map(last_round_json),
-        "current_round": current_round_json(state, round_busy, cfg.remote_timeout, now_secs),
-        "offline_since": state_offline_for(state, remote_name),
-        "trunk": {
-            "local": main_info.main,
-            "shared": shared_main,
-            "synced_shared": synced_shared,
-            "relation": rel.as_str(),
-            "unshared_landings": landed_calc.unshared_count,
-            "pending_yield_rollbacks": pending_yield_json,
-        },
+        "current_round": current_round_json(state, snap.round_busy, cfg.remote_timeout, now_secs),
+        "offline_since": state.and_then(|s| s.offline_since_for(remote_name)),
+        "trunk": trunk_json,
         "machines": view.machines,
         "waiting": view.waiting,
         "closed_here": view.closed_here,
@@ -243,6 +219,54 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         "alarms": alarms_json,
         "held": [],
     }))
+}
+
+fn build_trunk_json(
+    repo: &Repo,
+    cfg: &Config,
+    remote_name: &str,
+    center: &mut CenterConn,
+    snap: &ConsistentSnapshot,
+    last_round: Option<&LastRound>,
+    now_secs: i64,
+) -> Result<(Value, UnsharedInfo)> {
+    let main_info = &snap.main_info;
+    let (shared_main, synced_shared) = resolve_trunk_snapshot(repo, remote_name, snap, last_round)?;
+    let rel = trunk::relation(repo, &main_info.main, shared_main.as_deref())?;
+    let landed_calc = landed::compute(
+        repo,
+        center,
+        &LandedQuery {
+            self_machine: &main_info.machine,
+            local_main: &main_info.main,
+            shared_main: shared_main.as_deref(),
+            keep_days: cfg.keep_days,
+            now_secs,
+            on_disk: true,
+        },
+    )?;
+    let pending_yield_json: Vec<Value> = if main_info.wanted > 0 {
+        trunk_segment::pending_yield_rollbacks(center, &main_info.machine, true)?
+            .iter()
+            .map(trunk_segment::PendingYieldRollback::to_json)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let trunk_json = json!({
+        "local": main_info.main,
+        "shared": shared_main,
+        "synced_shared": synced_shared,
+        "relation": rel.as_str(),
+        "unshared_landings": landed_calc.unshared_count,
+        "pending_yield_rollbacks": pending_yield_json,
+    });
+    let unshared = UnsharedInfo {
+        count: landed_calc.unshared_count,
+        oldest_at: landed_calc.oldest_unshared_at,
+        alarm_after: cfg.alarm_after,
+    };
+    Ok((trunk_json, unshared))
 }
 
 /// 一轮进行中时，“上一轮 / 共有 / 上次合上”统一取上一轮写完时落盘的那份快照，避免一屏内字段打架。
@@ -299,9 +323,8 @@ fn collect_versions_view(
             closed_here: Vec::new(),
         });
     }
-    let loaded = load_accepted_manifests(repo, remote_name)?;
-    let (accepted, corrupt_accepted) = (loaded.ok, loaded.corrupt);
-    let seen_machines = load_seen_machines(repo, remote_name)?;
+    let loaded = load_remote_manifests(repo, remote_name)?;
+    let (accepted, corrupt_accepted, seen_machines) = (loaded.ok, loaded.corrupt, loaded.seen);
     let machines = build_machines_json(
         &main_info.machine,
         &accepted,
@@ -327,39 +350,42 @@ fn collect_versions_view(
     })
 }
 
-struct LoadedManifests {
+struct LoadedRemoteManifests {
     ok: BTreeMap<String, ParsedManifest>,
     corrupt: Vec<(String, String)>,
+    seen: BTreeSet<String>,
 }
 
-fn load_accepted_manifests(repo: &Repo, remote_name: &str) -> Result<LoadedManifests> {
-    let prefix = refs::local_remote_machines_prefix(remote_name);
-    let list = repo.list_refs(&prefix)?;
+/// 一次 `for-each-ref` + 一次 `cat-file --batch` 读完本机已收下现状单与 `seen` 机器集合。
+fn load_remote_manifests(repo: &Repo, remote_name: &str) -> Result<LoadedRemoteManifests> {
+    let acc_prefix = refs::local_remote_machines_prefix(remote_name);
+    let seen_prefix = refs::local_seen_machines_prefix(remote_name);
+    let raw = repo.list_refs_many(&[&acc_prefix, &seen_prefix])?;
+
+    let mut accepted_refs: Vec<(String, String)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (refname, oid) in raw {
+        if let Some(m) = refs::parse_prefixed_machine(&acc_prefix, &refname) {
+            accepted_refs.push((m.to_string(), oid));
+        } else if let Some(m) = refs::parse_prefixed_machine(&seen_prefix, &refname) {
+            seen.insert(m.to_string());
+        }
+    }
+
+    let oids: Vec<String> = accepted_refs.iter().map(|(_, oid)| oid.clone()).collect();
+    let batch = manifest::read_commits_map(repo, &oids)?;
     let mut ok = BTreeMap::new();
     let mut corrupt = Vec::new();
-    for (refname, oid) in list {
-        if let Some(m) = refs::parse_prefixed_machine(&prefix, &refname) {
-            match manifest::read_commit(repo, &oid) {
-                Ok(parsed) => {
-                    ok.insert(m.to_string(), parsed);
-                }
-                Err(e) => corrupt.push((m.to_string(), e.message)),
+    for (m, oid) in accepted_refs {
+        match batch.get(&oid) {
+            Some(Ok(parsed)) => {
+                ok.insert(m, parsed.clone());
             }
+            Some(Err(e)) => corrupt.push((m, e.message.clone())),
+            None => corrupt.push((m, format!("现状单提交 {oid} 不存在"))),
         }
     }
-    Ok(LoadedManifests { ok, corrupt })
-}
-
-fn load_seen_machines(repo: &Repo, remote_name: &str) -> Result<BTreeSet<String>> {
-    let prefix = refs::local_seen_machines_prefix(remote_name);
-    let list = repo.list_refs(&prefix)?;
-    let mut out = BTreeSet::new();
-    for refname in list.keys() {
-        if let Some(m) = refs::parse_prefixed_machine(&prefix, refname) {
-            out.insert(m.to_string());
-        }
-    }
-    Ok(out)
+    Ok(LoadedRemoteManifests { ok, corrupt, seen })
 }
 
 fn build_machines_json(
@@ -486,34 +512,18 @@ fn compute_waiting_and_closed_here(
             if !exists {
                 continue;
             }
-            let parents = repo.commit_parents(commit)?;
-            if parents.len() == 1 {
-                let base_in_main =
-                    repo.has_commit(&parents[0])? && repo.is_ancestor(&parents[0], local_main)?;
-                if !base_in_main {
-                    waiting.push(json!({
-                        "change": cid,
-                        "machine": mid,
-                        "commit": commit,
-                        "base": parents[0],
-                    }));
-                }
+            if let Some(base) = theirs_receive::waiting_base_on_main(repo, local_main, commit)? {
+                waiting.push(json!({
+                    "change": cid,
+                    "machine": mid,
+                    "commit": commit,
+                    "base": base,
+                }));
             }
         }
     }
 
     Ok((waiting, closed_here))
-}
-
-fn state_last_round_for<'a>(state: Option<&'a State>, remote: &str) -> Option<&'a LastRound> {
-    let lr = state?.last_round.as_ref()?;
-    (lr.remote == remote).then_some(lr)
-}
-
-fn state_offline_for(state: Option<&State>, remote: &str) -> Option<i64> {
-    let st = state?;
-    let lr = st.last_round.as_ref()?;
-    (lr.remote == remote).then_some(st.offline_since).flatten()
 }
 
 fn last_round_json(lr: &LastRound) -> Value {

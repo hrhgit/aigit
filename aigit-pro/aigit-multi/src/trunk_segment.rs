@@ -6,10 +6,10 @@
 pub use crate::yield_msg::{
     YIELD_TRAILER_KEY, format_file_list, format_yield_message, is_own_yield_message, yield_machine,
 };
-use crate::{CenterConn, Error, Repo, Result, err, is_own_change, short_id};
+use crate::{CenterConn, Error, MainInfo, Repo, Result, err, short_id};
 use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// 队列里排着的一条本机让路退回条目（供冲突判断与 `status` 共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +150,8 @@ pub fn classify_local_segment(
         parsed_landings.push(lp);
     }
 
-    let own_landings = load_own_landings_map(center, self_machine, &change_ids, on_disk)?;
+    let ids: Vec<String> = change_ids.into_iter().collect();
+    let own_landings = center.own_landings_map(self_machine, &ids, on_disk)?;
 
     let mut commits = Vec::with_capacity(raw.len());
     for (c, lp) in raw.into_iter().zip(parsed_landings) {
@@ -161,13 +162,13 @@ pub fn classify_local_segment(
         {
             SegmentCommitKind::OwnYield
         } else if let Some((cid, ver)) = lp
-            && let Some((recorded_ver, live)) = own_landings.get(&(cid.clone(), c.sha.clone()))
-            && recorded_ver == &ver
+            && let Some(rec) = own_landings.get(&(cid.clone(), c.sha.clone()))
+            && rec.version == ver
         {
             SegmentCommitKind::OwnLanding {
                 change: cid,
                 version: ver,
-                live: *live,
+                live: rec.live,
             }
         } else {
             SegmentCommitKind::Other
@@ -196,16 +197,16 @@ pub enum ConflictResolution {
 }
 
 /// 处理分叉冲突（先看整段 -> 检查排着的让路退回 -> 选目标退回）。
-#[allow(clippy::too_many_arguments)]
 pub fn handle_conflict(
     repo: &Repo,
     center: &mut CenterConn,
-    self_machine: &str,
-    branch: &str,
-    local_main: &str,
+    main_info: &MainInfo,
     base: &str,
     conflicts: &[String],
 ) -> Result<ConflictResolution> {
+    let self_machine = main_info.machine.as_str();
+    let branch = main_info.branch.as_str();
+    let local_main = main_info.main.as_str();
     let segment = classify_local_segment(repo, center, self_machine, local_main, base, false)?;
     let others = segment.other_commits();
     if !others.is_empty() {
@@ -298,26 +299,18 @@ fn choose_rollback_target(
 
 fn read_first_parent_segment(repo: &Repo, base: &str, local_main: &str) -> Result<Vec<RawCommit>> {
     let range = format!("{base}..{local_main}");
-    let out = repo.run(&[
-        "log",
-        "--first-parent",
-        "--reverse",
-        "--format=%H%x1f%P%x1f%s%x1f%B%x1e",
-        &range,
-    ])?;
-    if out.code != 0 {
-        return err(
-            "git",
-            format!("读取本机主干段 {range} 失败：{}", out.stderr.trim()),
-        );
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut commits = Vec::new();
-    for rec in text.split('\x1e') {
-        let rec = rec.trim_start_matches(['\n', '\r']);
-        if rec.is_empty() {
-            continue;
-        }
+    let records = repo.log_records(
+        &[
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--format=%H%x1f%P%x1f%s%x1f%B%x1e",
+            &range,
+        ],
+        &format!("读取本机主干段 {range}"),
+    )?;
+    let mut commits = Vec::with_capacity(records.len());
+    for rec in records {
         let mut parts = rec.splitn(4, '\x1f');
         let (Some(sha), Some(parents_s), Some(subject), Some(msg)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -336,34 +329,6 @@ fn read_first_parent_segment(repo: &Repo, base: &str, local_main: &str) -> Resul
         });
     }
     Ok(commits)
-}
-
-fn load_own_landings_map(
-    center: &mut CenterConn,
-    self_machine: &str,
-    change_ids: &BTreeSet<String>,
-    on_disk: bool,
-) -> Result<BTreeMap<(String, String), (String, bool)>> {
-    let mut map = BTreeMap::new();
-    if change_ids.is_empty() {
-        return Ok(map);
-    }
-    let ids: Vec<String> = change_ids.iter().cloned().collect();
-    for item in center.changes_by_ids(&ids, &["dir", "landings"], on_disk)? {
-        if item["ok"] != true || !is_own_change(&item, self_machine) {
-            continue;
-        }
-        let Some(cid) = item["id"].as_str() else {
-            continue;
-        };
-        for l in item["landings"].as_array().into_iter().flatten() {
-            if let (Some(ver), Some(mc)) = (l["version"].as_str(), l["main_commit"].as_str()) {
-                let live = l["reverted"].is_null();
-                map.insert((cid.to_string(), mc.to_string()), (ver.to_string(), live));
-            }
-        }
-    }
-    Ok(map)
 }
 
 /// 严格按内核规则识别退回提交的末段说明行。

@@ -6,7 +6,7 @@
 //! 只删中心明确归属目标机器、且目标机器现状单没提到的 `refs/aigit/v/*`；中心不认识的改动不动。
 
 use crate::refs;
-use crate::remote::{self, PushOp, RemoteError};
+use crate::remote::{self, SyncError};
 use crate::{CenterConn, Repo, change_owner};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -19,7 +19,6 @@ pub struct SweepOutcome {
 }
 
 /// 列出远端 `refs/aigit/v/*`，按改动号问中心归谁；归 `target_machine` 且不在 `keep_refs` 里的删掉。
-#[allow(clippy::too_many_arguments)]
 pub fn sweep_machine(
     repo: &Repo,
     remote_name: &str,
@@ -28,7 +27,7 @@ pub fn sweep_machine(
     target_machine: &str,
     keep_refs: &BTreeSet<String>,
     timeout: Option<Duration>,
-) -> std::result::Result<SweepOutcome, RemoteError> {
+) -> std::result::Result<SweepOutcome, SyncError> {
     let all_remote = remote::list_version_refs(repo, remote_name, timeout)?;
     let mut candidates: Vec<(String, String)> = Vec::new();
     let mut change_ids: BTreeSet<String> = BTreeSet::new();
@@ -47,9 +46,7 @@ pub fn sweep_machine(
     }
 
     let ids: Vec<String> = change_ids.into_iter().collect();
-    let items = center
-        .changes_by_ids(&ids, &["dir"], false)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    let items = center.changes_by_ids(&ids, &["dir"], false)?;
 
     let mut owned_by_target: BTreeSet<String> = BTreeSet::new();
     for item in items {
@@ -65,27 +62,11 @@ pub fn sweep_machine(
         }
     }
 
-    let ops: Vec<PushOp> = candidates
+    let delete_refs: Vec<String> = candidates
         .into_iter()
         .filter(|(_, cid)| owned_by_target.contains(cid))
-        .map(|(remote_ref, _)| PushOp::Delete { remote_ref })
+        .map(|(remote_ref, _)| remote_ref)
         .collect();
-    if ops.is_empty() {
-        return Ok(SweepOutcome::default());
-    }
-
-    let report = remote::push(repo, remote_name, &ops, false, timeout)?;
-    let mut deleted = 0usize;
-    let mut failed = 0usize;
-    for op in &ops {
-        let PushOp::Delete { remote_ref } = op else {
-            continue;
-        };
-        if report.status_of(remote_ref).is_some_and(|st| st.is_ok()) {
-            deleted += 1;
-        } else {
-            failed += 1;
-        }
-    }
+    let (deleted, failed) = remote::delete_refs(repo, remote_name, &delete_refs, timeout)?;
     Ok(SweepOutcome { deleted, failed })
 }

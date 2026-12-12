@@ -4,7 +4,7 @@
 
 use crate::trunk_segment::is_rollback_commit;
 use crate::yield_msg::{YIELD_TRAILER_KEY, is_own_yield_message};
-use crate::{CenterConn, Repo, Result, err};
+use crate::{CenterConn, Repo, Result};
 use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,31 +119,23 @@ fn scan_recent_yield_landings(
     let since_arg = format!("--since={cutoff}");
     let grep_arg = format!("--grep={YIELD_TRAILER_KEY}: {self_machine}");
     let limit_arg = MAX_YIELD_COMMITS.to_string();
-    let out = repo.run(&[
-        "log",
-        &since_arg,
-        &grep_arg,
-        "--fixed-strings",
-        "-n",
-        &limit_arg,
-        "--format=%H%x1f%ct%x1f%B%x1e",
-        local_main,
-    ])?;
-    if out.code != 0 {
-        return err(
-            "git",
-            format!("扫描近期让路提交失败：{}", out.stderr.trim()),
-        );
-    }
+    let records = repo.log_records(
+        &[
+            "log",
+            &since_arg,
+            &grep_arg,
+            "--fixed-strings",
+            "-n",
+            &limit_arg,
+            "--format=%H%x1f%ct%x1f%B%x1e",
+            local_main,
+        ],
+        "扫描近期让路提交",
+    )?;
 
-    let text = String::from_utf8_lossy(&out.stdout);
     let mut seen_landings = BTreeSet::new();
     let mut items = Vec::new();
-    for rec in text.split('\x1e') {
-        let rec = rec.trim_start_matches(['\n', '\r']);
-        if rec.is_empty() {
-            continue;
-        }
+    for rec in records {
         let mut parts = rec.splitn(3, '\x1f');
         let (Some(sha), Some(ct_s), Some(msg)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
@@ -187,20 +179,9 @@ fn read_landing_metadata(
     }
     let mut args = vec!["log", "--no-walk=unsorted", "--format=%H%x1f%s%x1f%B%x1e"];
     args.extend(present);
-    let out = repo.run(&args)?;
-    if out.code != 0 {
-        return err(
-            "git",
-            format!("读取被让路落地提交失败：{}", out.stderr.trim()),
-        );
-    }
+    let records = repo.log_records(&args, "读取被让路落地提交")?;
     let mut map = BTreeMap::new();
-    let text = String::from_utf8_lossy(&out.stdout);
-    for rec in text.split('\x1e') {
-        let rec = rec.trim_start_matches(['\n', '\r']);
-        if rec.is_empty() {
-            continue;
-        }
+    for rec in records {
         let mut parts = rec.splitn(3, '\x1f');
         let (Some(sha), Some(subject), Some(msg)) = (parts.next(), parts.next(), parts.next())
         else {

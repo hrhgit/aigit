@@ -12,6 +12,10 @@ use crate::{format_duration, short_id};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// 未运行警报与 `status_render` 共用的同一句说明（不含插件名）。
+pub(crate) const NOT_RUNNING_TEXT: &str =
+    "同步程序没在跑，收不到别的机器的新内容；运行 aigit multi start";
+
 /// 未进共有主干的本机落地汇总（供 `not_shared` 警报判定）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnsharedInfo {
@@ -38,99 +42,81 @@ impl Alarm {
     }
 }
 
+/// 现算全部警报所需的只读快照输入。
+pub struct AlarmInput<'a> {
+    pub remote: &'a str,
+    pub versions: bool,
+    pub running: bool,
+    pub paused: bool,
+    pub local_branch: &'a str,
+    pub self_machine: &'a str,
+    pub self_site: &'a str,
+    pub local_merge_rules: &'a str,
+    pub accepted_manifests: &'a BTreeMap<String, ParsedManifest>,
+    pub corrupt_accepted: &'a [(String, String)],
+    pub seen_machines: &'a BTreeSet<String>,
+    pub state: Option<&'a State>,
+    pub unshared: UnsharedInfo,
+    pub now_secs: i64,
+}
+
 /// 按本机抄本、本机中心信息和同远端的上一轮记录现算全部警报（严格只读、不碰远端）。
-#[allow(clippy::too_many_arguments)]
-pub fn compute(
-    remote: &str,
-    versions: bool,
-    running: bool,
-    paused: bool,
-    local_branch: &str,
-    self_machine: &str,
-    self_site: &str,
-    local_merge_rules: &str,
-    accepted_manifests: &BTreeMap<String, ParsedManifest>,
-    corrupt_accepted: &[(String, String)],
-    seen_machines: &BTreeSet<String>,
-    state: Option<&State>,
-    unshared: UnsharedInfo,
-    now_secs: i64,
-) -> Vec<Alarm> {
+pub fn compute(input: &AlarmInput<'_>) -> Vec<Alarm> {
     let mut alarms = Vec::new();
-    push_state_alarms(
-        remote,
-        versions,
-        running,
-        paused,
-        state,
-        unshared,
-        now_secs,
-        &mut alarms,
-    );
-    if !versions {
+    push_state_alarms(input, &mut alarms);
+    if !input.versions {
         return alarms;
     }
 
     // 1. 本机名下那份现状单：走全包唯一的判定函数，不从 state.json 读。
     let self_state = identity::classify_self_manifest(
-        accepted_manifests.get(self_machine),
-        self_machine,
-        self_site,
+        input.accepted_manifests.get(input.self_machine),
+        input.self_machine,
+        input.self_site,
     );
-    if let Some((kind, text, since)) = self_state.alarm(remote) {
+    if let Some((kind, text, since)) = self_state.alarm(input.remote) {
         alarms.push(Alarm { kind, text, since });
     }
 
     // 2. 对端仍在远端上（seen 中存在）的现状单：报 format、merge_rules 与 branch_mismatch。
     push_other_manifest_alarms(
-        self_machine,
-        local_merge_rules,
-        accepted_manifests,
-        seen_machines,
+        input.self_machine,
+        input.local_merge_rules,
+        input.accepted_manifests,
+        input.seen_machines,
         &mut alarms,
     );
     alarms.extend(branch_check::peer_branch_alarms(
-        local_branch,
-        self_machine,
-        accepted_manifests,
-        seen_machines,
+        input.local_branch,
+        input.self_machine,
+        input.accepted_manifests,
+        input.seen_machines,
     ));
 
     // 3. 本机已收下抄本里损坏的单子：照实报出来，不静默隐藏。
-    for (mid, err_msg) in corrupt_accepted {
+    for (mid, err_msg) in input.corrupt_accepted {
         alarms.push(Alarm {
             kind: "peer_error",
             text: format!("机器 {} 的本地现状单抄本损坏：{err_msg}", short_id(mid)),
-            since: now_secs,
+            since: input.now_secs,
         });
     }
 
     alarms
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_state_alarms(
-    remote: &str,
-    versions: bool,
-    running: bool,
-    paused: bool,
-    state: Option<&State>,
-    unshared: UnsharedInfo,
-    now_secs: i64,
-    alarms: &mut Vec<Alarm>,
-) {
-    if !running && !paused {
-        let since = state
-            .and_then(|s| s.last_round.as_ref().filter(|lr| lr.remote == remote))
-            .map_or(now_secs, |lr| lr.at);
+fn push_state_alarms(input: &AlarmInput<'_>, alarms: &mut Vec<Alarm>) {
+    let last = input.state.and_then(|s| s.last_round_for(input.remote));
+    if !input.running && !input.paused {
+        let since = last.map_or(input.now_secs, |lr| lr.at);
         alarms.push(Alarm {
             kind: "not_running",
-            text: "同步程序没在跑，收不到别的机器的新内容；运行 aigit multi start".to_string(),
+            text: NOT_RUNNING_TEXT.to_string(),
             since,
         });
     }
 
-    if let Some(ta) = state.and_then(|s| s.trunk_alarm_for(remote)) {
+    if let Some(ta) = input.state.and_then(|s| s.trunk_alarm_for(input.remote)) {
         let kind = match ta.kind.as_str() {
             "main_conflict" => Some("main_conflict"),
             "remote_rewritten" => Some("remote_rewritten"),
@@ -145,21 +131,20 @@ fn push_state_alarms(
         }
     }
 
-    if !paused {
-        push_not_shared_alarm(remote, state, unshared, now_secs, alarms);
+    if !input.paused {
+        push_not_shared_alarm(input, alarms);
     }
 
-    let Some(last) = state.and_then(|s| s.last_round.as_ref()) else {
+    // 切换远端后，旧远端的错误绝不归到新远端（F-32）：last 已按 input.remote 过滤。
+    let Some(last) = last else {
         return;
     };
-    // 切换远端后，旧远端的错误绝不归到新远端（F-32）。
-    if last.remote != remote {
-        return;
-    }
     if let Some(code) = last.error_code.as_deref() {
         let since = last.error_since.unwrap_or(last.at);
         let detail = last.error.as_deref().unwrap_or("");
-        if let Some(alarm) = last_round_error_alarm(remote, versions, code, detail, since) {
+        if let Some(alarm) =
+            last_round_error_alarm(input.remote, input.versions, code, detail, since)
+        {
             alarms.push(alarm);
         }
     }
@@ -168,7 +153,11 @@ fn push_state_alarms(
         alarms.push(Alarm {
             kind: "peer_error",
             text: pe.text.clone(),
-            since: if pe.since > 0 { pe.since } else { now_secs },
+            since: if pe.since > 0 {
+                pe.since
+            } else {
+                input.now_secs
+            },
         });
     }
 }
@@ -228,31 +217,26 @@ fn last_round_error_alarm(
 }
 
 /// 远端连得上、本机落地过了 `aigit-multi.alarmAfter` 还没进共有主干才报 `not_shared`；正常的“还没进”不报。
-fn push_not_shared_alarm(
-    remote: &str,
-    state: Option<&State>,
-    unshared: UnsharedInfo,
-    now_secs: i64,
-    alarms: &mut Vec<Alarm>,
-) {
+fn push_not_shared_alarm(input: &AlarmInput<'_>, alarms: &mut Vec<Alarm>) {
+    let unshared = input.unshared;
     if unshared.alarm_after == 0 || unshared.count == 0 {
         return;
     }
     let Some(oldest_at) = unshared.oldest_at else {
         return;
     };
-    let Some(st) = state else {
+    let Some(st) = input.state else {
         return;
     };
-    let Some(last) = st.last_round.as_ref().filter(|lr| lr.remote == remote) else {
+    let Some(last) = st.last_round_for(input.remote) else {
         return;
     };
-    if st.offline_since.is_some()
+    if st.offline_since_for(input.remote).is_some()
         || matches!(last.error_code.as_deref(), Some("offline" | "timeout"))
     {
         return;
     }
-    let age = now_secs.saturating_sub(oldest_at);
+    let age = input.now_secs.saturating_sub(oldest_at);
     let threshold = i64::try_from(unshared.alarm_after).unwrap_or(i64::MAX);
     if age < threshold {
         return;

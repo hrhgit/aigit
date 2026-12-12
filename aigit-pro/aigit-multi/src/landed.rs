@@ -7,9 +7,20 @@
 //! 起算时间：落地提交自己在共有主干第一父提交线上用它自己的时间；被合并提交带进去的用那个合并提交的时间。
 
 use crate::manifest::LandedEntry;
-use crate::{CenterConn, Repo, Result, err, is_own_change};
+use crate::{CenterConn, Repo, Result, err};
 use aigit_plugin_kit::git::trailers;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// 现算 `landed` 所需的输入参数。
+#[derive(Debug, Clone, Copy)]
+pub struct LandedQuery<'a> {
+    pub self_machine: &'a str,
+    pub local_main: &'a str,
+    pub shared_main: Option<&'a str>,
+    pub keep_days: u64,
+    pub now_secs: i64,
+    pub on_disk: bool,
+}
 
 /// 现算出来的本机 `landed` 映射与未进共有主干的本机有效落地数。
 #[derive(Debug, Default)]
@@ -31,18 +42,8 @@ struct LandingCandidates {
 }
 
 /// 从主干历史现算 `landed` 与 `unshared_count`。
-#[allow(clippy::too_many_arguments)]
-pub fn compute(
-    repo: &Repo,
-    center: &mut CenterConn,
-    self_machine: &str,
-    local_main: &str,
-    shared_main: Option<&str>,
-    keep_days: u64,
-    now_secs: i64,
-    on_disk: bool,
-) -> Result<LandedCalc> {
-    let cands = collect_candidates(repo, local_main, shared_main, keep_days, now_secs)?;
+pub fn compute(repo: &Repo, center: &mut CenterConn, q: &LandedQuery<'_>) -> Result<LandedCalc> {
+    let cands = collect_candidates(repo, q.local_main, q.shared_main, q.keep_days, q.now_secs)?;
     if cands.by_commit.is_empty() {
         return Ok(LandedCalc::default());
     }
@@ -54,37 +55,19 @@ pub fn compute(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let items = center.changes_by_ids(&unique_ids, &["dir", "landings"], on_disk)?;
-
-    // `(change_id, main_commit) -> (version_commit, reverted)`，只收归本机的改动。
-    let mut own_landings: BTreeMap<(String, String), (String, bool)> = BTreeMap::new();
-    for item in items {
-        if item["ok"] != true || !is_own_change(&item, self_machine) {
-            continue;
-        }
-        let Some(cid) = item["id"].as_str() else {
-            continue;
-        };
-        let Some(arr) = item["landings"].as_array() else {
-            continue;
-        };
-        for l in arr {
-            if let (Some(ver), Some(mc)) = (l["version"].as_str(), l["main_commit"].as_str()) {
-                let reverted = !l["reverted"].is_null();
-                own_landings.insert(
-                    (cid.to_string(), mc.to_string()),
-                    (ver.to_string(), reverted),
-                );
-            }
-        }
-    }
+    let own_landings = center.own_landings_map(q.self_machine, &unique_ids, q.on_disk)?;
 
     let mut matched: Vec<(String, String, String, bool)> = Vec::new();
     let mut version_oids: BTreeSet<String> = BTreeSet::new();
     for (landing_sha, cid) in &cands.by_commit {
-        if let Some((ver, reverted)) = own_landings.get(&(cid.clone(), landing_sha.clone())) {
-            version_oids.insert(ver.clone());
-            matched.push((landing_sha.clone(), cid.clone(), ver.clone(), *reverted));
+        if let Some(rec) = own_landings.get(&(cid.clone(), landing_sha.clone())) {
+            version_oids.insert(rec.version.clone());
+            matched.push((
+                landing_sha.clone(),
+                cid.clone(),
+                rec.version.clone(),
+                rec.live,
+            ));
         }
     }
     if matched.is_empty() {
@@ -95,11 +78,11 @@ pub fn compute(
     let missing: BTreeSet<String> = repo.missing_commits(&all_vers)?.into_iter().collect();
 
     let mut out = LandedCalc::default();
-    for (landing_sha, cid, ver, reverted) in matched {
+    for (landing_sha, cid, ver, live) in matched {
         if missing.contains(&ver) {
             continue;
         }
-        if !reverted && (shared_main.is_none() || cands.unshared_shas.contains(&landing_sha)) {
+        if live && (q.shared_main.is_none() || cands.unshared_shas.contains(&landing_sha)) {
             out.unshared_count += 1;
             if let Some(&ts) = cands.commit_times.get(&landing_sha) {
                 out.oldest_unshared_at = Some(match out.oldest_unshared_at {
@@ -177,23 +160,13 @@ fn log_first_parent(repo: &Repo, revspec: &str, since: Option<i64>) -> Result<Ve
     }
     args.push(revspec.into());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = repo.run(&arg_refs)?;
-    if out.code != 0 {
-        return err(
-            "git",
-            format!("读取主干落地历史（{revspec}）失败：{}", out.stderr.trim()),
-        );
-    }
-    parse_first_parent_log(&String::from_utf8_lossy(&out.stdout))
+    let records = repo.log_records(&arg_refs, &format!("读取主干落地历史（{revspec}）"))?;
+    parse_first_parent_log(&records)
 }
 
-fn parse_first_parent_log(raw: &str) -> Result<Vec<LogCommit>> {
+fn parse_first_parent_log(records: &[String]) -> Result<Vec<LogCommit>> {
     let mut out = Vec::new();
-    for rec in raw.split('\x1e') {
-        let rec = rec.trim_start_matches(['\n', '\r']);
-        if rec.is_empty() {
-            continue;
-        }
+    for rec in records {
         let mut parts = rec.splitn(4, '\x1f');
         let (Some(sha), Some(parents_s), Some(ct_s), Some(msg)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -237,23 +210,11 @@ fn record_commit_and_side_branch(
     // 被合并提交带进第一父提交线的侧枝提交：起算时间就是这个合并提交的时间（已在调用处校验）。
     if c.parents.len() >= 2 {
         let range = format!("{}..{}", c.parents[0], c.sha);
-        let out = repo.run(&["log", "--format=%H%x1f%B%x1e", &range])?;
-        if out.code != 0 {
-            return err(
-                "git",
-                format!(
-                    "读取合并提交 {} 带入的历史失败：{}",
-                    c.sha,
-                    out.stderr.trim()
-                ),
-            );
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for rec in text.split('\x1e') {
-            let rec = rec.trim_start_matches(['\n', '\r']);
-            if rec.is_empty() {
-                continue;
-            }
+        let records = repo.log_records(
+            &["log", "--format=%H%x1f%B%x1e", &range],
+            &format!("读取合并提交 {} 带入的历史", c.sha),
+        )?;
+        for rec in records {
             let Some((sha, msg)) = rec.split_once('\x1f') else {
                 continue;
             };

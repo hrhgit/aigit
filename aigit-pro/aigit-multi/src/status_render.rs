@@ -1,5 +1,7 @@
 //! 渲染给人看的 `aigit multi status` 文字输出及统一的机器数量格式。
 
+use crate::alarms::NOT_RUNNING_TEXT;
+use crate::trunk::Relation;
 use crate::{format_age, format_duration, now, short_id};
 use serde_json::Value;
 
@@ -18,19 +20,28 @@ pub fn render(report: &Value) -> String {
         return "aigit-multi：未接上远端（运行 aigit multi install <远端> 启用）".to_string();
     }
     let now_secs = now();
+    let mut lines = vec![render_headline(report, now_secs)];
+    render_daemon_section(report, now_secs, &mut lines);
+    render_trunk_section(report, &mut lines);
+    render_recent_yields_line(report, now_secs, &mut lines);
+    render_machines_section(report, now_secs, &mut lines);
+    render_lists_and_alarms(report, &mut lines);
+    lines.join("\n")
+}
+
+fn render_daemon_section(report: &Value, now_secs: i64, lines: &mut Vec<String>) {
     let paused = report["paused"] == true;
     let running = report["running"] == true;
     let in_progress = report["current_round"].is_object();
-    let mut lines = vec![render_headline(report, now_secs)];
 
     let daemon_state = if paused {
-        "已停（aigit multi start 恢复）"
+        "已停（aigit multi start 恢复）".to_string()
     } else if running && in_progress {
-        "运行中（这一轮进行中）"
+        "运行中（这一轮进行中）".to_string()
     } else if running {
-        "运行中"
+        "运行中".to_string()
     } else {
-        "未运行（同步程序没在跑，收不到别的机器的新内容；运行 aigit multi start）"
+        format!("未运行（{NOT_RUNNING_TEXT}）")
     };
     let round_desc = if let Some(lr) = report["last_round"].as_object() {
         let ms = lr["ms"].as_u64().unwrap_or(0);
@@ -78,40 +89,39 @@ pub fn render(report: &Value) -> String {
             format_duration(now_secs - since)
         ));
     }
+}
 
-    if let Some(trunk) = report["trunk"].as_object() {
-        let local = short_id(trunk["local"].as_str().unwrap_or(""));
-        let shared = trunk["shared"].as_str().map(short_id).unwrap_or("<无>");
-        let synced = trunk["synced_shared"]
-            .as_str()
-            .map(short_id)
-            .unwrap_or("<无>");
-        let raw_rel = trunk["relation"].as_str().unwrap_or("");
-        let rel = if raw_rel == "same" && !running {
-            "上次同步时一样"
-        } else {
-            relation_label(raw_rel)
-        };
-        lines.push(format!(
-            "主干：本机 {local}，共有 {shared}（{rel}），上次合上 {synced}"
-        ));
-        if let Some(pending) = trunk["pending_yield_rollbacks"].as_array()
-            && !pending.is_empty()
-        {
-            lines.push(format!("排着的让路退回（{} 条）：", pending.len()));
-            for item in pending {
-                let entry = item["entry"].as_i64().unwrap_or(0);
-                let to = short_id(item["to"].as_str().unwrap_or(""));
-                let st = item["state"].as_str().unwrap_or("");
-                lines.push(format!("  - 条目 #{entry}（退回到 {to}，{st}）"));
-            }
+fn render_trunk_section(report: &Value, lines: &mut Vec<String>) {
+    let Some(trunk) = report["trunk"].as_object() else {
+        return;
+    };
+    let running = report["running"] == true;
+    let local = short_id(trunk["local"].as_str().unwrap_or(""));
+    let shared = trunk["shared"].as_str().map(short_id).unwrap_or("<无>");
+    let synced = trunk["synced_shared"]
+        .as_str()
+        .map(short_id)
+        .unwrap_or("<无>");
+    let raw_rel = trunk["relation"].as_str().unwrap_or("");
+    let rel = if raw_rel == "same" && !running {
+        "上次同步时一样"
+    } else {
+        Relation::label_zh(raw_rel)
+    };
+    lines.push(format!(
+        "主干：本机 {local}，共有 {shared}（{rel}），上次合上 {synced}"
+    ));
+    if let Some(pending) = trunk["pending_yield_rollbacks"].as_array()
+        && !pending.is_empty()
+    {
+        lines.push(format!("排着的让路退回（{} 条）：", pending.len()));
+        for item in pending {
+            let entry = item["entry"].as_i64().unwrap_or(0);
+            let to = short_id(item["to"].as_str().unwrap_or(""));
+            let st = item["state"].as_str().unwrap_or("");
+            lines.push(format!("  - 条目 #{entry}（退回到 {to}，{st}）"));
         }
     }
-
-    render_recent_yields_line(report, now_secs, &mut lines);
-    render_machines_section(report, now_secs, &mut lines);
-    render_lists_and_alarms(report, &mut lines);
-    lines.join("\n")
 }
 
 fn render_headline(report: &Value, now_secs: i64) -> String {
@@ -203,17 +213,6 @@ fn count_status_machines(report: &Value) -> (usize, usize) {
         }
     }
     (active, forgotten)
-}
-
-fn relation_label(rel: &str) -> &str {
-    match rel {
-        "same" => "一样",
-        "ahead" => "本机在前",
-        "behind" => "本机在后",
-        "diverged" => "分叉",
-        "none" => "远端暂无主干",
-        other => other,
-    }
 }
 
 fn render_recent_yields_line(report: &Value, now_secs: i64, lines: &mut Vec<String>) {

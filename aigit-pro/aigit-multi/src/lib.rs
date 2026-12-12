@@ -43,7 +43,6 @@ use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::{Git, normalize_repo_path};
 use aigit_plugin_kit::platform;
 pub use aigit_plugin_kit::{Error, Result, err, now, short_id};
-pub(crate) use center::OwnLandingRecord;
 pub use center::{CenterConn, MainInfo};
 use serde_json::Value;
 use std::collections::BTreeMap;

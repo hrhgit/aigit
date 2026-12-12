@@ -4,10 +4,10 @@
 use crate::branch_check;
 use crate::config::{self, Config, GITHUB_PUSH_INTERVAL, is_github_url};
 use crate::daemon_support;
-use crate::install_report::{dry_run_report, render_install_text};
+use crate::install_report::{DryRunInput, InstallSummary, dry_run_report, render_install_text};
 use crate::manifest::{self, ParsedManifest};
 use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteError, RemoteRefs};
+use crate::remote::{self, FetchSpec, RemoteRefs};
 use crate::round::{self, RoundOpts};
 use crate::trunk::Relation;
 use crate::{
@@ -19,7 +19,7 @@ use aigit_plugin_kit::aigit::{
 };
 use aigit_plugin_kit::fsutil::FileLock;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -33,6 +33,12 @@ pub struct InstallOpts {
     pub dry_run: bool,
     pub moved: bool,
     pub main_only: bool,
+}
+
+struct Step4Result {
+    cfg: Config,
+    changed: bool,
+    set_github_interval: bool,
 }
 
 fn step_err(step: u8, title: &str, e: Error) -> Error {
@@ -72,14 +78,16 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
         let notices = build_notices(effective_versions, &opts.remote, &remote_url, &repo.site());
         return dry_run_report(
             repo,
-            opts,
-            &main_info,
-            &remote_url,
-            &remote_refs,
-            &notices,
-            already_installed,
-            effective_versions,
-            will_set_github_interval,
+            &DryRunInput {
+                opts,
+                main_info: &main_info,
+                remote_url: &remote_url,
+                remote_refs: &remote_refs,
+                notices: &notices,
+                already_installed,
+                effective_versions,
+                will_set_github_interval,
+            },
         );
     }
 
@@ -90,35 +98,28 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     let round_lock = acquire_round_lock(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
 
     // 第 4 步：写配置与登记插件，重读生效配置（全局 versions=false 时照实反映）。
-    let (cfg, changed, set_github_interval) =
-        step4_configure_and_register(repo, opts, will_set_github_interval)?;
+    let step4 = step4_configure_and_register(repo, opts, will_set_github_interval)?;
 
     // 第 5 步：跑第一轮，复用第 2 步已问到的远端引用，第一份主干与现状单按三步顺序写出，完成后拉起常驻。
     step5_finish_install(
         repo,
         opts,
         &mut center,
-        &cfg,
-        &remote_url,
-        remote_refs,
-        changed,
-        set_github_interval,
+        &step4,
+        (&remote_url, remote_refs),
         round_lock,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn step5_finish_install(
     repo: &Repo,
     opts: &InstallOpts,
     center: &mut CenterConn,
-    cfg: &Config,
-    remote_url: &str,
-    remote_refs: RemoteRefs,
-    changed: bool,
-    set_github_interval: bool,
+    step4: &Step4Result,
+    (remote_url, remote_refs): (&str, RemoteRefs),
     round_lock: FileLock,
 ) -> Result<(Value, String)> {
+    let cfg = &step4.cfg;
     let outcome = round::run_one_with_refs(
         repo,
         cfg,
@@ -151,13 +152,13 @@ fn step5_finish_install(
     let out = json!({
         "ok": true,
         "installed": true,
-        "changed": changed,
+        "changed": step4.changed,
         "dry_run": false,
         "running": running,
         "remote": opts.remote,
         "url": remote_url,
         "versions": cfg.versions,
-        "github_push_interval": set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
+        "github_push_interval": step4.set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
         "notices": notices,
         "actions": [],
         "trunk_relation": final_rel.as_str(),
@@ -168,22 +169,22 @@ fn step5_finish_install(
         "pushed_main": outcome.pushed_main,
         "pushed_versions": outcome.pushed_versions,
     });
-    let text = render_install_text(
+    let text = render_install_text(&InstallSummary {
         opts,
         remote_url,
-        cfg.versions,
+        effective_versions: cfg.versions,
         global_versions_off,
-        cfg.poll_interval,
+        poll_interval: cfg.poll_interval,
         running,
-        &notices,
-        set_github_interval,
-        final_rel,
-        outcome.active_machines,
-        outcome.forgotten_machines,
-        outcome.received,
-        outcome.pushed_main,
-        outcome.pushed_versions,
-    );
+        notices: &notices,
+        set_github_interval: step4.set_github_interval,
+        rel: final_rel,
+        active_machines: outcome.active_machines,
+        forgotten_machines: outcome.forgotten_machines,
+        received: outcome.received,
+        pushed_main: outcome.pushed_main,
+        pushed_versions: outcome.pushed_versions,
+    });
     Ok((out, text))
 }
 
@@ -310,6 +311,36 @@ fn step3_check_history(
     Ok(())
 }
 
+/// 批量读取本地对象库中已存在的对端现状单（`install` 步骤 3 与 `--dry-run` 预检共用）。
+pub(crate) fn read_local_peer_manifests(
+    repo: &Repo,
+    self_machine: &str,
+    remote_refs: &RemoteRefs,
+) -> Result<BTreeMap<String, ParsedManifest>> {
+    let peers: Vec<(&String, &String)> = remote_refs
+        .machines
+        .iter()
+        .filter(|(mid, _)| mid.as_str() != self_machine)
+        .collect();
+    if peers.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let oids: Vec<String> = peers.iter().map(|(_, oid)| (*oid).clone()).collect();
+    let missing: BTreeSet<String> = repo.missing_commits(&oids)?.into_iter().collect();
+    let present: Vec<String> = oids
+        .into_iter()
+        .filter(|oid| !missing.contains(oid))
+        .collect();
+    let batch = manifest::read_commits_map(repo, &present)?;
+    let mut out = BTreeMap::new();
+    for (mid, oid) in peers {
+        if let Some(Ok(parsed)) = batch.get(oid) {
+            out.insert(mid.clone(), parsed.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// 仅把缺失的对端现状单对象拉进对象库（不写本机引用与 `FETCH_HEAD`），供 `install` 步骤 3 核对主分支名。
 fn load_peer_manifests_for_install(
     repo: &Repo,
@@ -318,84 +349,52 @@ fn load_peer_manifests_for_install(
     remote_refs: &RemoteRefs,
     timeout: Option<Duration>,
 ) -> Result<BTreeMap<String, ParsedManifest>> {
-    let mut missing_refs = Vec::new();
-    for (mid, oid) in &remote_refs.machines {
-        if mid == self_machine {
-            continue;
-        }
-        if !repo
-            .has_commit(oid)
-            .map_err(|e| step_err(3, "核对历史", e))?
-        {
-            missing_refs.push(refs::machine_ref(mid));
-        }
-    }
+    let peers: Vec<(&String, &String)> = remote_refs
+        .machines
+        .iter()
+        .filter(|(mid, _)| mid.as_str() != self_machine)
+        .collect();
+    let oids: Vec<String> = peers.iter().map(|(_, oid)| (*oid).clone()).collect();
+    let missing: BTreeSet<String> = repo
+        .missing_commits(&oids)
+        .map_err(|e| step_err(3, "核对历史", e))?
+        .into_iter()
+        .collect();
+    let missing_refs: Vec<String> = peers
+        .iter()
+        .filter(|(_, oid)| missing.contains(*oid))
+        .map(|(mid, _)| refs::machine_ref(mid))
+        .collect();
     if !missing_refs.is_empty() {
-        match remote::fetch_objects(repo, remote_name, &missing_refs, timeout) {
-            Ok(()) => {}
-            Err(RemoteError::MissingRef(_)) => {
-                for r in &missing_refs {
-                    match remote::fetch_objects(repo, remote_name, std::slice::from_ref(r), timeout)
-                    {
-                        Ok(()) | Err(RemoteError::MissingRef(_)) => {}
-                        Err(e) => {
-                            return Err(Error::new(
-                                e.code(),
-                                format!(
-                                    "步骤 3（核对历史）失败：拉取对端现状单失败：{}",
-                                    e.message()
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                return Err(Error::new(
+        remote::fetch_objects_resilient(repo, remote_name, &missing_refs, timeout).map_err(
+            |e| {
+                Error::new(
                     e.code(),
                     format!(
                         "步骤 3（核对历史）失败：拉取对端现状单失败：{}",
                         e.message()
                     ),
-                ));
-            }
-        }
+                )
+            },
+        )?;
     }
-    let mut out = BTreeMap::new();
-    for (mid, oid) in &remote_refs.machines {
-        if mid == self_machine {
-            continue;
-        }
-        if repo
-            .has_commit(oid)
-            .map_err(|e| step_err(3, "核对历史", e))?
-            && let Ok(parsed) = manifest::read_commit(repo, oid)
-        {
-            out.insert(mid.clone(), parsed);
-        }
-    }
-    Ok(out)
+    read_local_peer_manifests(repo, self_machine, remote_refs)
+        .map_err(|e| step_err(3, "核对历史", e))
 }
 
 fn step4_configure_and_register(
     repo: &Repo,
     opts: &InstallOpts,
     set_github_interval: bool,
-) -> Result<(Config, bool, bool)> {
+) -> Result<Step4Result> {
     let mut changed = false;
 
     let prev_remote = repo
         .config_local_all("aigit-multi.remote")
         .map_err(|e| step_err(4, "写配置与登记", e))?;
     if prev_remote != [opts.remote.as_str()] {
-        repo.checked(&[
-            "config",
-            "--local",
-            "--replace-all",
-            "aigit-multi.remote",
-            &opts.remote,
-        ])
-        .map_err(|e| step_err(4, "写配置与登记", e))?;
+        repo.set_local_config("aigit-multi.remote", &opts.remote)
+            .map_err(|e| step_err(4, "写配置与登记", e))?;
         changed = true;
     }
 
@@ -404,18 +403,12 @@ fn step4_configure_and_register(
         .map_err(|e| step_err(4, "写配置与登记", e))?;
     if opts.main_only {
         if prev_versions != ["false"] {
-            repo.checked(&[
-                "config",
-                "--local",
-                "--replace-all",
-                "aigit-multi.versions",
-                "false",
-            ])
-            .map_err(|e| step_err(4, "写配置与登记", e))?;
+            repo.set_local_config("aigit-multi.versions", "false")
+                .map_err(|e| step_err(4, "写配置与登记", e))?;
             changed = true;
         }
     } else if !prev_versions.is_empty() {
-        unset_local_key(repo, "aigit-multi.versions")
+        repo.unset_local_config("aigit-multi.versions")
             .map_err(|e| step_err(4, "写配置与登记", e))?;
         changed = true;
     }
@@ -426,14 +419,8 @@ fn step4_configure_and_register(
 
     if set_github_interval {
         let val = GITHUB_PUSH_INTERVAL.to_string();
-        repo.checked(&[
-            "config",
-            "--local",
-            "--replace-all",
-            "aigit-multi.pushInterval",
-            &val,
-        ])
-        .map_err(|e| step_err(4, "写配置与登记", e))?;
+        repo.set_local_config("aigit-multi.pushInterval", &val)
+            .map_err(|e| step_err(4, "写配置与登记", e))?;
         changed = true;
     }
 
@@ -449,7 +436,11 @@ fn step4_configure_and_register(
     changed |= ensure_program_config(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
 
     let cfg = Config::load(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
-    Ok((cfg, changed, set_github_interval))
+    Ok(Step4Result {
+        cfg,
+        changed,
+        set_github_interval,
+    })
 }
 
 /// 若 `aigit plugin add` 未能在 `aigit.pluginPath` / `PATH` 上找到并修正登记路径，
@@ -467,25 +458,8 @@ fn ensure_program_config(repo: &Repo) -> Result<bool> {
     if after_program.as_deref() == Some(exe_str.as_ref()) {
         return Ok(false);
     }
-    repo.checked(&[
-        "config",
-        "--local",
-        "--replace-all",
-        "aigit.multi.program",
-        exe_str.as_ref(),
-    ])?;
+    repo.set_local_config("aigit.multi.program", exe_str.as_ref())?;
     Ok(true)
-}
-
-fn unset_local_key(repo: &Repo, key: &str) -> Result<()> {
-    let out = repo.run(&["config", "--local", "--unset-all", key])?;
-    match out.code {
-        0 | 5 => Ok(()),
-        _ => err(
-            "config",
-            format!("清除配置 {key} 失败：{}", out.stderr.trim()),
-        ),
-    }
 }
 
 fn check_git_version(repo: &Repo) -> Result<()> {

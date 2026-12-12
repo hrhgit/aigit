@@ -2,10 +2,10 @@
 //!
 //! 每轮开头、`StaleLease` 之后、`status` 现算警报，都走这里的同一个函数；文案不写插件名。
 
-use crate::Repo;
 use crate::manifest::{self, Manifest, ParsedManifest};
 use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteError};
+use crate::remote::{self, FetchSpec, RemoteError, SyncError};
+use crate::{Repo, Result};
 use std::time::Duration;
 
 /// 本机名下远端现状单的五种状态。
@@ -93,28 +93,37 @@ pub struct SelfSync {
     pub rolled_back: bool,
 }
 
+/// 本机现状单拉取规划（把 `copy_ref` 的读取结果交给 `finish_self_manifest` 复用，避免读两遍）。
+#[derive(Debug, Clone)]
+pub struct SelfFetchPlan {
+    pub spec: Option<FetchSpec>,
+    pub prev_copy_oid: Option<String>,
+}
+
 /// 规划是否需要从远端拉取本机名下的现状单（便于和主干、对端现状单合并成一次 `git fetch`）。
 pub fn plan_self_fetch(
     repo: &Repo,
     remote_name: &str,
     self_machine: &str,
     remote_oid: Option<&str>,
-) -> std::result::Result<Option<FetchSpec>, RemoteError> {
-    let Some(r_oid) = remote_oid else {
-        return Ok(None);
-    };
+) -> Result<SelfFetchPlan> {
     let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
-    let prev_copy_oid = repo
-        .read_ref(&copy_ref)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
-    let need_fetch = prev_copy_oid.as_deref() != Some(r_oid)
-        || !repo
-            .has_commit(r_oid)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
-    Ok(need_fetch.then(|| FetchSpec {
+    let prev_copy_oid = repo.read_ref(&copy_ref)?;
+    let Some(r_oid) = remote_oid else {
+        return Ok(SelfFetchPlan {
+            spec: None,
+            prev_copy_oid,
+        });
+    };
+    let need_fetch = prev_copy_oid.as_deref() != Some(r_oid) || !repo.has_commit(r_oid)?;
+    let spec = need_fetch.then(|| FetchSpec {
         remote_ref: refs::machine_ref(self_machine),
         local_ref: refs::local_seen_machine_ref(remote_name, self_machine),
-    }))
+    });
+    Ok(SelfFetchPlan {
+        spec,
+        prev_copy_oid,
+    })
 }
 
 /// 在所需拉取完成后，本地解析并判定本机现状单状态（不发任何远端命令）。
@@ -124,35 +133,32 @@ pub fn finish_self_manifest(
     self_machine: &str,
     self_site: &str,
     remote_oid: Option<&str>,
-) -> std::result::Result<SelfSync, RemoteError> {
+    plan: SelfFetchPlan,
+) -> std::result::Result<SelfSync, SyncError> {
     let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
     let seen_ref = refs::local_seen_machine_ref(remote_name, self_machine);
 
-    let prev_copy_oid = repo
-        .read_ref(&copy_ref)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
-    let prev_copy_seq = match &prev_copy_oid {
-        Some(oid) => manifest::read_commit(repo, oid)
-            .map_err(|e| RemoteError::RemoteError(e.message))?
-            .seq(),
+    let prev_copy_oid = plan.prev_copy_oid;
+    let prev_copy_parsed = match &prev_copy_oid {
+        Some(oid) => Some(
+            manifest::read_commit(repo, oid)
+                .map_err(|e| SyncError::Remote(RemoteError::RemoteError(e.message)))?,
+        ),
         None => None,
     };
+    let prev_copy_seq = prev_copy_parsed.as_ref().and_then(ParsedManifest::seq);
 
     let Some(r_oid) = remote_oid else {
         // 远端上已没有本机名下的现状单：若是阻塞态（注销/重号/高格式）则清掉抄本消警报；
         // 若是本机自己的旧抄本则先留着（推成了再替换），避免推前被杀丢掉 prev_copy_seq。
-        repo.delete_ref(&seen_ref)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
-        if let Some(oid) = &prev_copy_oid {
-            let prev_parsed = manifest::read_commit(repo, oid)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
-            if !matches!(
-                classify_self_manifest(Some(&prev_parsed), self_machine, self_site),
+        repo.delete_ref(&seen_ref)?;
+        if let Some(prev_parsed) = &prev_copy_parsed
+            && !matches!(
+                classify_self_manifest(Some(prev_parsed), self_machine, self_site),
                 SelfManifestState::Own(_)
-            ) {
-                repo.delete_ref(&copy_ref)
-                    .map_err(|e| RemoteError::RemoteError(e.message))?;
-            }
+            )
+        {
+            repo.delete_ref(&copy_ref)?;
         }
         return Ok(SelfSync {
             state: SelfManifestState::Missing,
@@ -162,8 +168,8 @@ pub fn finish_self_manifest(
         });
     };
 
-    let parsed =
-        manifest::read_commit(repo, r_oid).map_err(|e| RemoteError::RemoteError(e.message))?;
+    let parsed = manifest::read_commit(repo, r_oid)
+        .map_err(|e| SyncError::Remote(RemoteError::RemoteError(e.message)))?;
     let state = classify_self_manifest(Some(&parsed), self_machine, self_site);
     let r_seq = parsed.seq();
     let prev_seq = match (prev_copy_seq, r_seq) {
@@ -175,8 +181,7 @@ pub fn finish_self_manifest(
 
     // 非同位旧单回拨时，把抄本同步到远端最新（包括 forgotten / duplicate_machine / format 以便 status 现算）。
     if !rolled_back && prev_copy_oid.as_deref() != Some(r_oid) {
-        repo.update_ref(&copy_ref, r_oid)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
+        repo.update_ref(&copy_ref, r_oid)?;
     }
 
     Ok(SelfSync {
@@ -187,7 +192,7 @@ pub fn finish_self_manifest(
     })
 }
 
-/// 按 `ls-remote` 看到的本机远端 OID 拉取并判定本机现状单；拉不下来直接返 `RemoteError`。
+/// 按 `ls-remote` 看到的本机远端 OID 拉取并判定本机现状单；拉不下来直接返 `SyncError`。
 pub fn sync_self_manifest(
     repo: &Repo,
     remote_name: &str,
@@ -195,22 +200,23 @@ pub fn sync_self_manifest(
     self_site: &str,
     remote_oid: Option<&str>,
     timeout: Option<Duration>,
-) -> std::result::Result<SelfSync, RemoteError> {
-    if let Some(spec) = plan_self_fetch(repo, remote_name, self_machine, remote_oid)? {
-        remote::fetch(repo, remote_name, &[spec], timeout)?;
+) -> std::result::Result<SelfSync, SyncError> {
+    let plan = plan_self_fetch(repo, remote_name, self_machine, remote_oid)?;
+    if let Some(spec) = &plan.spec {
+        remote::fetch(repo, remote_name, std::slice::from_ref(spec), timeout)?;
     }
-    finish_self_manifest(repo, remote_name, self_machine, self_site, remote_oid)
+    finish_self_manifest(repo, remote_name, self_machine, self_site, remote_oid, plan)
 }
 
 /// 换本机现状单遇到 `StaleLease` 后：重新拉取远端那一份并交给同一个判定函数；
-/// 拉不下来照实报 `RemoteError`，不吞错。
+/// 拉不下来照实报 `SyncError`，不吞错。
 pub fn refresh_self_after_stale_lease(
     repo: &Repo,
     remote_name: &str,
     self_machine: &str,
     self_site: &str,
     timeout: Option<Duration>,
-) -> std::result::Result<SelfManifestState, RemoteError> {
+) -> std::result::Result<SelfManifestState, SyncError> {
     let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
     let seen_ref = refs::local_seen_machine_ref(remote_name, self_machine);
     match remote::fetch(
@@ -224,28 +230,22 @@ pub fn refresh_self_after_stale_lease(
     ) {
         Ok(()) => {}
         Err(RemoteError::MissingRef(_)) => {
-            repo.delete_ref(&seen_ref)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
-            repo.delete_ref(&copy_ref)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
+            repo.delete_ref(&seen_ref)?;
+            repo.delete_ref(&copy_ref)?;
             return Ok(SelfManifestState::Missing);
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(SyncError::Remote(e)),
     }
 
-    let Some(r_oid) = repo
-        .read_ref(&seen_ref)
-        .map_err(|e| RemoteError::RemoteError(e.message))?
-    else {
-        return Err(RemoteError::RemoteError(
+    let Some(r_oid) = repo.read_ref(&seen_ref)? else {
+        return Err(SyncError::Remote(RemoteError::RemoteError(
             "拉取远端本机现状单后本地引用缺失".to_string(),
-        ));
+        )));
     };
-    let parsed =
-        manifest::read_commit(repo, &r_oid).map_err(|e| RemoteError::RemoteError(e.message))?;
+    let parsed = manifest::read_commit(repo, &r_oid)
+        .map_err(|e| SyncError::Remote(RemoteError::RemoteError(e.message)))?;
     let state = classify_self_manifest(Some(&parsed), self_machine, self_site);
-    repo.update_ref(&copy_ref, &r_oid)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    repo.update_ref(&copy_ref, &r_oid)?;
     Ok(state)
 }
 

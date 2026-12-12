@@ -328,6 +328,20 @@ pub fn read_commits_batch(repo: &Repo, oids: &[&str]) -> Result<Vec<Result<Parse
     Ok(out)
 }
 
+/// 批量去重读取多个现状单提交，返回 `oid -> Result<ParsedManifest>` 映射。
+pub fn read_commits_map(
+    repo: &Repo,
+    oids: &[String],
+) -> Result<BTreeMap<String, Result<ParsedManifest>>> {
+    let unique: BTreeSet<&str> = oids.iter().map(String::as_str).collect();
+    if unique.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let list: Vec<&str> = unique.into_iter().collect();
+    let results = read_commits_batch(repo, &list)?;
+    Ok(list.into_iter().map(str::to_string).zip(results).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

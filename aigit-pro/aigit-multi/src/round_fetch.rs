@@ -1,148 +1,139 @@
 //! 一轮里的第 2 步：把共有主干、本机现状单与全部有变化的对端现状单合并成一次 `git fetch`，
 //! 拉取成功后再本地解析本机身份与对端现状单。
 
-use crate::config::Config;
-use crate::identity::{self, SelfSync};
+use crate::Result;
+use crate::identity::{self, SelfFetchPlan, SelfSync};
 use crate::peer_sync::{self, PeerFetchPlan, PeerSyncOutcome};
 use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteRefs};
-use crate::round_push::fail_remote;
+use crate::remote::{self, FetchSpec};
+use crate::round::RoundCtx;
 use crate::state::State;
-use crate::{MainInfo, Repo, Result};
-use std::time::Instant;
+
+pub(crate) struct Step2Outcome {
+    pub shared_main: Option<String>,
+    pub self_sync: Option<SelfSync>,
+    pub peer_sync: PeerSyncOutcome,
+}
 
 struct Step2Plan {
     shared_ref: String,
+    local_shared: Option<String>,
+    fetched_shared: bool,
     specs: Vec<FetchSpec>,
+    self_plan: Option<SelfFetchPlan>,
     peer_plan: Option<PeerFetchPlan>,
 }
 
 /// 合并拉取共有主干、本机现状单和对端现状单（拉入 `seen` 校验后才收下）。
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
-    repo: &Repo,
-    cfg: &Config,
-    remote_name: &str,
-    main_info: &MainInfo,
-    remote_refs: &RemoteRefs,
+    ctx: &RoundCtx<'_>,
     reuse_fetched_peers: bool,
-    started_at: i64,
-    started: Instant,
     st: &mut State,
-) -> Result<(Option<String>, Option<SelfSync>, PeerSyncOutcome)> {
-    let self_remote_oid = remote_refs
+) -> Result<Step2Outcome> {
+    let self_remote_oid = ctx
+        .remote_refs
         .machines
-        .get(&main_info.machine)
+        .get(&ctx.main_info.machine)
         .map(String::as_str);
-    let plan = plan_fetches(
-        repo,
-        cfg,
-        remote_name,
-        main_info,
-        remote_refs,
-        self_remote_oid,
-        reuse_fetched_peers,
-        started_at,
-        started,
-        st,
-    )?;
+    let plan = plan_fetches(ctx, self_remote_oid, reuse_fetched_peers)?;
 
-    if let Err(e) = remote::fetch(
-        repo,
-        remote_name,
-        &plan.specs,
-        cfg.remote_timeout_duration(),
-    ) {
-        return fail_remote(repo, remote_name, st, started_at, started, e);
+    if let Err(e) = remote::fetch(ctx.repo, ctx.remote_name, &plan.specs, ctx.timeout()) {
+        return ctx.fail_remote(st, e);
     }
 
-    let shared_main = if remote_refs.main.is_some() {
-        repo.read_ref(&plan.shared_ref)?
+    let shared_main = if plan.fetched_shared {
+        ctx.repo.read_ref(&plan.shared_ref)?
     } else {
-        None
+        plan.local_shared
     };
-    let Some(peer_plan) = plan.peer_plan else {
-        return Ok((shared_main, None, PeerSyncOutcome::default()));
+    let (Some(self_plan), Some(peer_plan)) = (plan.self_plan, plan.peer_plan) else {
+        return Ok(Step2Outcome {
+            shared_main,
+            self_sync: None,
+            peer_sync: PeerSyncOutcome::default(),
+        });
     };
 
-    let self_site = repo.site();
     let self_sync = match identity::finish_self_manifest(
-        repo,
-        remote_name,
-        &main_info.machine,
-        &self_site,
+        ctx.repo,
+        ctx.remote_name,
+        &ctx.main_info.machine,
+        &ctx.self_site,
         self_remote_oid,
+        self_plan,
     ) {
         Ok(s) => s,
-        Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
+        Err(e) => return ctx.fail_sync(st, e),
     };
-    let peer_sync = match peer_sync::finish_peers(
-        repo,
-        remote_name,
-        &main_info.machine,
-        remote_refs,
+    let peer_sync = peer_sync::finish_peers(
+        ctx.repo,
+        ctx.remote_name,
+        &ctx.main_info.machine,
+        ctx.remote_refs,
         peer_plan,
-    ) {
-        Ok(p) => p,
-        Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
-    };
-    Ok((shared_main, Some(self_sync), peer_sync))
+    )?;
+    Ok(Step2Outcome {
+        shared_main,
+        self_sync: Some(self_sync),
+        peer_sync,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_fetches(
-    repo: &Repo,
-    cfg: &Config,
-    remote_name: &str,
-    main_info: &MainInfo,
-    remote_refs: &RemoteRefs,
+    ctx: &RoundCtx<'_>,
     self_remote_oid: Option<&str>,
     reuse_fetched_peers: bool,
-    started_at: i64,
-    started: Instant,
-    st: &mut State,
 ) -> Result<Step2Plan> {
-    let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
+    let shared_ref = refs::local_shared_main_ref(ctx.remote_name, &ctx.main_info.branch);
     let mut specs = Vec::new();
-    if let Some(rm) = &remote_refs.main {
-        let local_shared = repo.read_ref(&shared_ref)?;
-        let need = local_shared.as_deref() != Some(rm.as_str()) || !repo.has_commit(rm)?;
+    let mut local_shared = None;
+    let mut fetched_shared = false;
+
+    if let Some(rm) = &ctx.remote_refs.main {
+        let cur = ctx.repo.read_ref(&shared_ref)?;
+        let need = cur.as_deref() != Some(rm.as_str()) || !ctx.repo.has_commit(rm)?;
         if need {
+            fetched_shared = true;
             specs.push(FetchSpec {
-                remote_ref: refs::remote_main_ref(&main_info.branch),
+                remote_ref: refs::remote_main_ref(&ctx.main_info.branch),
                 local_ref: shared_ref.clone(),
             });
+        } else {
+            local_shared = cur;
         }
     } else {
-        repo.delete_ref(&shared_ref)?;
+        ctx.repo.delete_ref(&shared_ref)?;
     }
 
-    let peer_plan = if cfg.versions {
-        match identity::plan_self_fetch(repo, remote_name, &main_info.machine, self_remote_oid) {
-            Ok(Some(spec)) => specs.push(spec),
-            Ok(None) => {}
-            Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
+    let (self_plan, peer_plan) = if ctx.cfg.versions {
+        let mut sp = identity::plan_self_fetch(
+            ctx.repo,
+            ctx.remote_name,
+            &ctx.main_info.machine,
+            self_remote_oid,
+        )?;
+        if let Some(spec) = sp.spec.take() {
+            specs.push(spec);
         }
-        match peer_sync::plan_peer_fetches(
-            repo,
-            remote_name,
-            &main_info.machine,
-            remote_refs,
+        let mut pp = peer_sync::plan_peer_fetches(
+            ctx.repo,
+            ctx.remote_name,
+            &ctx.main_info.machine,
+            ctx.remote_refs,
             reuse_fetched_peers,
-        ) {
-            Ok(mut p) => {
-                specs.append(&mut p.specs);
-                Some(p)
-            }
-            Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
-        }
+        )?;
+        specs.append(&mut pp.specs);
+        (Some(sp), Some(pp))
     } else {
-        None
+        (None, None)
     };
 
     Ok(Step2Plan {
         shared_ref,
+        local_shared,
+        fetched_shared,
         specs,
+        self_plan,
         peer_plan,
     })
 }

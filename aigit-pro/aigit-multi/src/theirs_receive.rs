@@ -2,9 +2,9 @@
 
 use crate::manifest::{self, ChangeEntry, Manifest, ManifestDir, ParsedManifest};
 use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteError};
+use crate::remote::{self, FetchSpec, SyncError};
 use crate::state::PeerError;
-use crate::theirs::{OpenInfo, PeerStepFlags, TheirsResult, find_closed_locally};
+use crate::theirs::{PeerApplyCtx, PeerStepFlags, TheirsResult, find_closed_locally};
 use crate::{CenterConn, Repo, Result, now, short_id};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,25 +17,41 @@ pub(crate) struct PendingVersion {
     pub(crate) entry: ChangeEntry,
 }
 
+/// 核对版本提交的唯一基线是否已在本机主干历史里（`theirs_receive` 与 `status` 共用）：
+/// - `Ok(Some(base))`：是单父提交但基线 `base` 尚未进入 `local_main`（即 `waiting`）；
+/// - `Ok(None)`：基线已在主干里，或非单父提交。
+pub(crate) fn waiting_base_on_main(
+    repo: &Repo,
+    local_main: &str,
+    commit: &str,
+) -> Result<Option<String>> {
+    let parents = repo.commit_parents(commit)?;
+    if parents.len() != 1 {
+        return Ok(None);
+    }
+    let base = parents.into_iter().next().expect("single parent");
+    if repo.is_reachable_ancestor(&base, local_main)? {
+        Ok(None)
+    } else {
+        Ok(Some(base))
+    }
+}
+
 /// 挑出对端现状单里需要拉取与接收的改动，跳过已最新和本机手动关闭的改动。
 pub(crate) fn collect_to_receive(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
     manifest: &Manifest,
-    open_map: &BTreeMap<String, OpenInfo>,
-    staging: &BTreeMap<String, String>,
-) -> std::result::Result<Vec<PendingVersion>, RemoteError> {
+) -> Result<Vec<PendingVersion>> {
     let mut candidates: Vec<PendingVersion> = Vec::new();
     let mut check_closed: Vec<String> = Vec::new();
     for (cid, entry) in &manifest.changes {
         let Some(ver) = &entry.latest else {
             continue;
         };
-        if let Some(info) = open_map.get(cid) {
+        if let Some(info) = pctx.open_map.get(cid) {
             if info.latest.as_deref() == Some(ver.as_str()) {
-                delete_staging_for_change(repo, remote_name, cid, None, staging)
-                    .map_err(|e| RemoteError::RemoteError(e.message))?;
+                delete_staging_for_change(pctx.repo, pctx.remote_name, cid, None, &pctx.staging)?;
                 continue;
             }
             candidates.push(PendingVersion {
@@ -52,13 +68,11 @@ pub(crate) fn collect_to_receive(
             });
         }
     }
-    let closed_locally = find_closed_locally(center, &check_closed, false)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    let closed_locally = find_closed_locally(center, &check_closed, false)?;
     let mut to_receive = Vec::new();
     for item in candidates {
         if closed_locally.contains(&item.cid) {
-            delete_staging_for_change(repo, remote_name, &item.cid, None, staging)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
+            delete_staging_for_change(pctx.repo, pctx.remote_name, &item.cid, None, &pctx.staging)?;
             continue;
         }
         to_receive.push(item);
@@ -72,16 +86,12 @@ pub(crate) fn fetch_missing_versions(
     remote_name: &str,
     items: &[(&str, &str)],
     timeout: Option<Duration>,
-) -> std::result::Result<(), RemoteError> {
+) -> std::result::Result<(), SyncError> {
     if items.is_empty() {
         return Ok(());
     }
     let all_commits: Vec<String> = items.iter().map(|(_, v)| (*v).to_string()).collect();
-    let missing: BTreeSet<String> = repo
-        .missing_commits(&all_commits)
-        .map_err(|e| RemoteError::RemoteError(e.message))?
-        .into_iter()
-        .collect();
+    let missing: BTreeSet<String> = repo.missing_commits(&all_commits)?.into_iter().collect();
     let mut seen_refs: BTreeSet<String> = BTreeSet::new();
     let mut specs = Vec::new();
     for &(cid, ver) in items {
@@ -96,96 +106,51 @@ pub(crate) fn fetch_missing_versions(
             });
         }
     }
-    if !specs.is_empty() {
-        fetch_versions_resilient(repo, remote_name, &specs, timeout)?;
-    }
+    remote::fetch_resilient(repo, remote_name, &specs, timeout)?;
     Ok(())
 }
 
 /// 逐条核对已拉取版本的基线并记进本机中心；单条异常记为 `peer_errors` 不挡其它条目。
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_received_versions(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
-    local_main: &str,
     machine_id: &str,
     to_receive: &[PendingVersion],
-    staging: &BTreeMap<String, String>,
     out: &mut TheirsResult,
-) -> std::result::Result<PeerStepFlags, RemoteError> {
+) -> Result<PeerStepFlags> {
     let mut flags = PeerStepFlags::default();
     for item in to_receive {
-        receive_one_version(
-            repo,
-            remote_name,
-            center,
-            local_main,
-            machine_id,
-            &item.cid,
-            &item.ver,
-            &item.entry,
-            staging,
-            out,
-            &mut flags,
-        )?;
+        receive_one_version(pctx, center, machine_id, item, out, &mut flags)?;
     }
     Ok(flags)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn receive_one_version(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
-    local_main: &str,
     machine_id: &str,
-    cid: &str,
-    ver: &str,
-    entry: &ChangeEntry,
-    staging: &BTreeMap<String, String>,
+    item: &PendingVersion,
     out: &mut TheirsResult,
     flags: &mut PeerStepFlags,
-) -> std::result::Result<(), RemoteError> {
-    if !repo
-        .has_commit(ver)
-        .map_err(|e| RemoteError::RemoteError(e.message))?
-    {
+) -> Result<()> {
+    let cid = item.cid.as_str();
+    let ver = item.ver.as_str();
+    if !pctx.repo.has_commit(ver)? {
         flags.retry_next = true;
         return Ok(());
     }
-    let st_ref = refs::local_remote_version_ref(remote_name, cid, ver);
-    let Some(base) = read_single_parent(repo, machine_id, cid, ver, out, flags) else {
+    let st_ref = refs::local_remote_version_ref(pctx.remote_name, cid, ver);
+    let Some(base) = read_single_parent(pctx.repo, machine_id, cid, ver, out, flags) else {
         return Ok(());
     };
-    let base_ok = repo
-        .has_commit(&base)
-        .map_err(|e| RemoteError::RemoteError(e.message))?
-        && repo
-            .is_ancestor(&base, local_main)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
-    if !base_ok {
-        repo.update_ref(&st_ref, ver)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
-        delete_staging_for_change(repo, remote_name, cid, Some(ver), staging)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
+    if !pctx.repo.is_reachable_ancestor(&base, pctx.local_main)? {
+        pctx.repo.update_ref(&st_ref, ver)?;
+        delete_staging_for_change(pctx.repo, pctx.remote_name, cid, Some(ver), &pctx.staging)?;
         out.waiting += 1;
         flags.waiting_main = true;
         return Ok(());
     }
-    publish_to_center(
-        repo,
-        remote_name,
-        center,
-        machine_id,
-        cid,
-        ver,
-        entry,
-        &st_ref,
-        staging,
-        out,
-        flags,
-    )
+    publish_to_center(pctx, center, machine_id, item, &st_ref, out, flags)
 }
 
 fn read_single_parent(
@@ -231,49 +196,38 @@ fn read_single_parent(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn publish_to_center(
-    repo: &Repo,
-    remote_name: &str,
+    pctx: &PeerApplyCtx<'_>,
     center: &mut CenterConn,
     machine_id: &str,
-    cid: &str,
-    ver: &str,
-    entry: &ChangeEntry,
+    item: &PendingVersion,
     st_ref: &str,
-    staging: &BTreeMap<String, String>,
     out: &mut TheirsResult,
     flags: &mut PeerStepFlags,
-) -> std::result::Result<(), RemoteError> {
+) -> Result<()> {
+    let cid = item.cid.as_str();
+    let ver = item.ver.as_str();
     let mut req = json!({
         "op": "publish",
         "change": cid,
         "commit": ver,
-        "dir": ManifestDir::to_publish_dir(entry.dir.as_ref(), machine_id),
+        "dir": ManifestDir::to_publish_dir(item.entry.dir.as_ref(), machine_id),
     });
-    if let Some(head) = &entry.head {
+    if let Some(head) = &item.entry.head {
         req["head"] = json!(head);
     }
-    match center
-        .answer(&req)
-        .map_err(|e| RemoteError::RemoteError(e.message))?
-    {
+    match center.answer(&req)? {
         Ok(_) => {
             out.published.push((cid.to_string(), ver.to_string()));
-            repo.delete_ref(st_ref)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
-            delete_staging_for_change(repo, remote_name, cid, None, staging)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
+            pctx.repo.delete_ref(st_ref)?;
+            delete_staging_for_change(pctx.repo, pctx.remote_name, cid, None, &pctx.staging)?;
         }
         Err(r) if r.code == "closed" => {
-            repo.delete_ref(st_ref)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
-            delete_staging_for_change(repo, remote_name, cid, None, staging)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
+            pctx.repo.delete_ref(st_ref)?;
+            delete_staging_for_change(pctx.repo, pctx.remote_name, cid, None, &pctx.staging)?;
         }
         Err(r) if r.code == "invalid" && r.data["base"].is_string() => {
-            repo.update_ref(st_ref, ver)
-                .map_err(|e| RemoteError::RemoteError(e.message))?;
+            pctx.repo.update_ref(st_ref, ver)?;
             out.waiting += 1;
             flags.waiting_main = true;
         }
@@ -293,31 +247,6 @@ fn publish_to_center(
         }
     }
     Ok(())
-}
-
-/// 优先整批拉取；只有遇到“远端某个引用已消失（`MissingRef`）”且批量大于 1 时才退回逐条跳过。
-fn fetch_versions_resilient(
-    repo: &Repo,
-    remote_name: &str,
-    specs: &[FetchSpec],
-    timeout: Option<Duration>,
-) -> std::result::Result<(), RemoteError> {
-    match remote::fetch(repo, remote_name, specs, timeout) {
-        Ok(()) => Ok(()),
-        Err(RemoteError::MissingRef(_)) => {
-            if specs.len() <= 1 {
-                return Ok(());
-            }
-            for spec in specs {
-                match remote::fetch(repo, remote_name, std::slice::from_ref(spec), timeout) {
-                    Ok(()) | Err(RemoteError::MissingRef(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
 }
 
 pub(crate) fn delete_staging_for_change(
@@ -344,18 +273,40 @@ pub(crate) fn cleanup_orphan_staging_refs(
     remote_name: &str,
     self_machine: &str,
     all_accepted: &BTreeMap<String, String>,
+    parsed_cache: &mut BTreeMap<String, ParsedManifest>,
 ) -> Result<()> {
     let staging = repo.list_refs(&refs::local_remote_versions_prefix(remote_name))?;
     if staging.is_empty() {
         return Ok(());
     }
+    let uncached: Vec<&str> = all_accepted
+        .iter()
+        .filter(|(mid, oid)| mid.as_str() != self_machine && !parsed_cache.contains_key(*oid))
+        .map(|(_, oid)| oid.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !uncached.is_empty() {
+        for (oid, res) in uncached
+            .iter()
+            .zip(manifest::read_commits_batch(repo, &uncached)?)
+        {
+            match res {
+                Ok(parsed) => {
+                    parsed_cache.insert((*oid).to_string(), parsed);
+                }
+                // 已收下抄本损坏时保守不误删暂存。
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
     let mut keep: BTreeSet<String> = BTreeSet::new();
     for (mid, oid) in all_accepted {
         if mid == self_machine {
             continue;
         }
-        // 已收下抄本损坏时保守不误删暂存。
-        let Ok(parsed) = manifest::read_commit(repo, oid) else {
+        let Some(parsed) = parsed_cache.get(oid) else {
             return Ok(());
         };
         if let ParsedManifest::Active(m) = parsed {

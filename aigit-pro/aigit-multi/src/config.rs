@@ -61,6 +61,10 @@ impl Default for Config {
     }
 }
 
+/// 未配置远端时的统一提示（`Config::require_remote` 与 `daemon::run_daemon` 共用）。
+pub(crate) const NOT_INSTALLED_REMOTE_MSG: &str =
+    "还没有配置远端（aigit-multi.remote）：先运行 aigit multi install <远端>";
+
 impl Config {
     /// 一次 `git config --get-regexp` 读完 `aigit-multi.*` 与 `aigit.machineName`。
     pub fn load(repo: &Repo) -> Result<Self> {
@@ -182,12 +186,9 @@ impl Config {
 
     /// 要求已配置 `aigit-multi.remote`，否则报 `not_installed`。
     pub fn require_remote(&self) -> Result<&str> {
-        self.remote.as_deref().ok_or_else(|| {
-            Error::new(
-                "not_installed",
-                "还没有配置远端（aigit-multi.remote）：先运行 aigit multi install <远端>",
-            )
-        })
+        self.remote
+            .as_deref()
+            .ok_or_else(|| Error::new("not_installed", NOT_INSTALLED_REMOTE_MSG))
     }
 
     /// 本机给人看的名字：先取配置里的 `aigit.machineName`，再退回主机名，再退回机器号前 8 位。

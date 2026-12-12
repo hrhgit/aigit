@@ -2,14 +2,14 @@
 //! 清理本机追踪引用、配置与整个 `<数据目录>/multi/` 目录。
 
 use crate::config::Config;
-use crate::forget;
+use crate::daemon_support;
+use crate::forget::{self, ForgetMachineTarget};
 use crate::identity::{self, SelfManifestState};
 use crate::refs;
 use crate::remote;
-use crate::sweep;
 use crate::{
     CenterConn, MainInfo, NAME, REGISTER_POINTS, Repo, Result, SUBSCRIBED_EVENTS,
-    acquire_round_lock, err, now,
+    acquire_round_lock, now,
 };
 use aigit_plugin_kit::aigit::set_registered_points_with_events;
 use aigit_plugin_kit::fsutil;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 执行 `aigit multi uninstall`：本机的中心、主干、改动都不动。
 pub fn uninstall(repo: &Repo) -> Result<(Value, String)> {
@@ -160,34 +160,28 @@ fn cleanup_remote_self(
     let r_oid = self_sync.remote_oid.expect("Own implies remote_oid");
     let prev_seq = self_sync.prev_seq.unwrap_or(m.seq);
 
-    // 共用 forget_machine：先 CAS 换成已注销，换成了才删版本引用。
-    let pushed = forget::forget_machine(
+    // 共用 forget_and_sweep_machine：先 CAS 换成已注销，换成了才删版本引用并补清孤儿引用。
+    let summary = forget::forget_and_sweep_machine(
         repo,
-        remote_name,
-        &main_info.machine,
-        &r_oid,
-        &m,
-        prev_seq,
-        now(),
-        timeout,
-    )?;
-    let swept = sweep::sweep_machine(
-        repo,
-        remote_name,
         center,
         &main_info.machine,
-        &main_info.machine,
-        &BTreeSet::new(),
-        timeout,
-    )
-    .map_err(|e| e.into_error())?;
-    let total_deleted = pushed.deleted_refs + swept.deleted;
-    let remaining_failed = swept
-        .failed
-        .max(pushed.failed_deletes.saturating_sub(swept.deleted));
-    let warn = (remaining_failed > 0)
-        .then(|| format!("远端现状单已注销，但仍有 {remaining_failed} 个远端版本引用未能删除"));
-    Ok((true, total_deleted, warn))
+        &ForgetMachineTarget {
+            remote_name,
+            target_id: &main_info.machine,
+            target_oid: &r_oid,
+            target_manifest: &m,
+            prev_seq,
+            now_secs: now(),
+            timeout,
+        },
+    )?;
+    let warn = (summary.remaining_failed > 0).then(|| {
+        format!(
+            "远端现状单已注销，但仍有 {} 个远端版本引用未能删除",
+            summary.remaining_failed
+        )
+    });
+    Ok((true, summary.deleted_refs, warn))
 }
 
 fn delete_local_remote_refs(repo: &Repo, remote_name: &str) -> Result<()> {
@@ -207,13 +201,7 @@ fn unset_local_multi_config(repo: &Repo) -> Result<bool> {
     let mut seen = BTreeSet::new();
     for (k, _) in pairs {
         if seen.insert(k.clone()) {
-            let out = repo.run(&["config", "--local", "--unset-all", &k])?;
-            if out.code != 0 && out.code != 5 {
-                return err(
-                    "config",
-                    format!("清除本地配置 {k} 失败：{}", out.stderr.trim()),
-                );
-            }
+            repo.unset_local_config(&k)?;
         }
     }
     Ok(true)
@@ -221,13 +209,7 @@ fn unset_local_multi_config(repo: &Repo) -> Result<bool> {
 
 fn cleanup_multi_dir(repo: &Repo) {
     // 若常驻刚收到撤登记，等它退出释放 daemon.lock（跨平台尤其是 Windows 需要先放锁再删文件）。
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        match fsutil::probe_lock_busy(&repo.daemon_lock_path()) {
-            Ok(true) => std::thread::sleep(Duration::from_millis(25)),
-            _ => break,
-        }
-    }
+    let _ = daemon_support::wait_daemon_stopped(repo, Duration::from_secs(5));
     for path in [
         repo.state_path(),
         repo.daemon_log_path(),

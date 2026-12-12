@@ -38,6 +38,25 @@ impl Relation {
             Self::None => "远端暂无主干",
         }
     }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "same" => Some(Self::Same),
+            "ahead" => Some(Self::Ahead),
+            "behind" => Some(Self::Behind),
+            "diverged" => Some(Self::Diverged),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// 把 JSON 里的关系名映射为中文标签（全包唯一映射，供 `status_render` 共用）。
+    pub fn label_zh(s: &str) -> &str {
+        match Self::from_str_name(s) {
+            Some(r) => r.as_zh(),
+            None => s,
+        }
+    }
 }
 
 /// 待在三步推送第 1 步推出的主干推送条目。
@@ -164,23 +183,29 @@ pub fn advance_shared(
     }
 }
 
+/// 执行一轮里的主干步骤所需的上下文信息。
+pub struct TrunkInput<'a> {
+    pub remote_name: &'a str,
+    pub main_info: &'a MainInfo,
+    pub machine_name: &'a str,
+    pub shared_main: Option<&'a str>,
+    pub state: &'a State,
+    pub self_manifest: Option<&'a Manifest>,
+}
+
 /// 执行一轮里的主干步骤：改写核对 -> 落后快进 / 领先规划推 / 分叉算合并或抢输让路。
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_step(
     repo: &Repo,
     center: &mut CenterConn,
-    remote_name: &str,
-    main_info: &MainInfo,
-    machine_name: &str,
-    shared_main: Option<&str>,
-    state: &State,
-    self_manifest: Option<&Manifest>,
+    input: &TrunkInput<'_>,
 ) -> Result<TrunkStep> {
+    let main_info = input.main_info;
+    let shared_main = input.shared_main;
     let known_synced = resolve_synced_shared(
         repo,
-        remote_name,
-        Some(state),
-        self_manifest,
+        input.remote_name,
+        Some(input.state),
+        input.self_manifest,
         &main_info.main,
         shared_main,
     )?;
@@ -188,19 +213,17 @@ pub fn prepare_step(
     // 1. 共有主干被改写核对：拉下来的共有主干必须是 synced_shared 的后代。
     if let Some(sm) = shared_main
         && let Some(ss) = known_synced.as_deref()
+        && !repo.is_reachable_ancestor(ss, sm)?
     {
-        let valid = repo.has_commit(ss)? && repo.is_ancestor(ss, sm)?;
-        if !valid {
-            return rewritten_step(
-                repo,
-                &main_info.main,
-                sm,
-                Some(ss.to_string()),
-                format!(
-                    "共有主干被改写：上次合上的共有主干提交 {ss} 不在当前远端主干 {sm} 的历史里；主干同步已停下（处理办法还没定，先别动远端，叫负责人看）"
-                ),
-            );
-        }
+        return rewritten_step(
+            repo,
+            &main_info.main,
+            sm,
+            Some(ss.to_string()),
+            format!(
+                "共有主干被改写：上次合上的共有主干提交 {ss} 不在当前远端主干 {sm} 的历史里；主干同步已停下（处理办法还没定，先别动远端，叫负责人看）"
+            ),
+        );
     }
 
     let rel = relation(repo, &main_info.main, shared_main)?;
@@ -240,8 +263,7 @@ pub fn prepare_step(
         Relation::Diverged => step_diverged(
             repo,
             center,
-            main_info,
-            machine_name,
+            input,
             shared_main.expect("Diverged implies shared_main"),
             known_synced,
         ),
@@ -304,11 +326,11 @@ fn step_behind(
 fn step_diverged(
     repo: &Repo,
     center: &mut CenterConn,
-    main_info: &MainInfo,
-    machine_name: &str,
+    input: &TrunkInput<'_>,
     shared_main: &str,
     known_synced: Option<String>,
 ) -> Result<TrunkStep> {
+    let main_info = input.main_info;
     let Some(base) = repo.merge_base(&main_info.main, shared_main)? else {
         return rewritten_step(
             repo,
@@ -344,34 +366,11 @@ fn step_diverged(
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::new("aigit", "内核 merge 回答缺少 tree"))?;
-        let segment = trunk_segment::classify_local_segment(
-            repo,
-            center,
-            &main_info.machine,
-            &main_info.main,
-            &base,
-            false,
-        )?;
-        let landing_count = segment.live_own_landings_count();
-        let has_own_yield = segment.has_own_yield();
-        let merge_commit = create_merge_commit(
-            repo,
-            tree,
-            shared_main,
-            &main_info.main,
-            machine_name,
-            landing_count,
-            has_own_yield,
-        )?;
+        let push = build_clean_merge_push(repo, center, input, shared_main, &base, tree)?;
         return Ok(TrunkStep {
             local_main: main_info.main.clone(),
             relation: Relation::Diverged,
-            push: Some(TrunkPush {
-                commit: merge_commit,
-                remote_ref: refs::remote_main_ref(&main_info.branch),
-                is_merge: true,
-                expect_local_main: main_info.main.clone(),
-            }),
+            push: Some(push),
             synced_shared: known_synced,
             alarm: None,
             needs_retry: false,
@@ -381,20 +380,46 @@ fn step_diverged(
     }
 
     // 3. 有冲突：抢输让路（先看整段 -> 检查排队 -> 退回最早冲突落地或 merge-base）。
-    let res = trunk_segment::handle_conflict(
-        repo,
-        center,
-        &main_info.machine,
-        &main_info.branch,
-        &main_info.main,
-        &base,
-        &conflicts,
-    )?;
+    let res = trunk_segment::handle_conflict(repo, center, main_info, &base, &conflicts)?;
     Ok(conflict_resolution_to_step(
         res,
         &main_info.main,
         known_synced,
     ))
+}
+
+fn build_clean_merge_push(
+    repo: &Repo,
+    center: &mut CenterConn,
+    input: &TrunkInput<'_>,
+    shared_main: &str,
+    base: &str,
+    tree: &str,
+) -> Result<TrunkPush> {
+    let main_info = input.main_info;
+    let segment = trunk_segment::classify_local_segment(
+        repo,
+        center,
+        &main_info.machine,
+        &main_info.main,
+        base,
+        false,
+    )?;
+    let merge_commit = create_merge_commit(
+        repo,
+        tree,
+        shared_main,
+        &main_info.main,
+        input.machine_name,
+        segment.live_own_landings_count(),
+        segment.has_own_yield(),
+    )?;
+    Ok(TrunkPush {
+        commit: merge_commit,
+        remote_ref: refs::remote_main_ref(&main_info.branch),
+        is_merge: true,
+        expect_local_main: main_info.main.clone(),
+    })
 }
 
 fn conflict_resolution_to_step(
