@@ -3,9 +3,10 @@
 
 use crate::config::Config;
 use crate::state::State;
-use crate::{Repo, now};
+use crate::{Repo, Result, err, now};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::platform;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -16,6 +17,10 @@ pub const DAEMON_LOG_MAX: u64 = 1 << 20;
 const DAEMON_LOG_KEEP: usize = 512 * 1024;
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub(crate) const MIN_WAKE_STEP: Duration = Duration::from_millis(100);
+pub(crate) const START_WAIT_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const ENV_BACKGROUND: &str = "AIGIT_MULTI_BACKGROUND";
+pub(crate) const ENV_FROM_EVENT: &str = "AIGIT_MULTI_FROM_EVENT";
+pub(crate) const ENV_AFTER_INSTALL: &str = "AIGIT_MULTI_AFTER_INSTALL";
 
 /// 决定常驻循环下一次唤醒时刻的输入快照（纯函数可单测）。
 #[derive(Debug, Clone)]
@@ -69,16 +74,137 @@ pub(crate) fn write_daemon_pid(lock: &FileLock) {
     }
 }
 
-/// 写入常驻程序版本号（启动拿锁后写入，或正常退出时尽力清空）。
+/// 读取当前常驻同步程序的 PID：优先读 `daemon.lock`（Unix 上立即可读），
+/// 读不到（如 Windows 上排他锁拒绝并发读）时回退 `state.json` 的 `daemon_pid`。
+pub(crate) fn read_daemon_pid(repo: &Repo) -> Option<u32> {
+    if let Ok(text) = fs::read_to_string(repo.daemon_lock_path())
+        && let Ok(pid) = text.trim().parse::<u32>()
+        && pid > 0
+    {
+        return Some(pid);
+    }
+    State::read(&repo.state_path())
+        .ok()
+        .flatten()
+        .and_then(|st| st.daemon_pid)
+        .filter(|&pid| pid > 0)
+}
+
+/// 短暂重试读取常驻 PID（兜住刚拿到 `daemon.lock`、尚未写完 PID 的极短窗口）。
+pub(crate) fn read_daemon_pid_with_retry(repo: &Repo) -> Option<u32> {
+    for i in 0..10 {
+        if let Some(pid) = read_daemon_pid(repo) {
+            return Some(pid);
+        }
+        if i + 1 < 10 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    None
+}
+
+/// 脱开拉起后台常驻 `aigit-multi run`（`on-event`、`install`、`start` 共用）。
+pub(crate) fn spawn_background_daemon(
+    repo: &Repo,
+    from_event: bool,
+    after_install: bool,
+) -> Result<u32> {
+    let exe = platform::invoked_exe()?;
+    let mut envs: Vec<(&str, &OsStr)> = vec![(ENV_BACKGROUND, OsStr::new("1"))];
+    if from_event {
+        envs.push((ENV_FROM_EVENT, OsStr::new("1")));
+    }
+    if after_install {
+        envs.push((ENV_AFTER_INSTALL, OsStr::new("1")));
+    }
+    let pid = platform::spawn_detached(
+        &exe,
+        &["run"],
+        &repo.common_dir,
+        &repo.daemon_log_path(),
+        &envs,
+    )?;
+    Ok(pid)
+}
+
+/// 确保后台常驻在跑：若已在跑直接返回 `(false, pid)`；否则脱开拉起并等到 `daemon.lock` 被拿住。
+pub(crate) fn ensure_daemon_started(
+    repo: &Repo,
+    after_install: bool,
+) -> Result<(bool, Option<u32>)> {
+    if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+        return Ok((false, read_daemon_pid_with_retry(repo)));
+    }
+    let spawned_pid = spawn_background_daemon(repo, false, after_install)?;
+    let deadline = Instant::now() + START_WAIT_LIMIT;
+    loop {
+        if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+            let pid = read_daemon_pid_with_retry(repo).or(Some(spawned_pid));
+            return Ok((true, pid));
+        }
+        if !platform::is_process_alive(spawned_pid) {
+            // 再复查一次锁：可能刚被并发进程抢先拉起而本次进程正常退出。
+            if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+                return Ok((false, read_daemon_pid_with_retry(repo)));
+            }
+            let tail = read_log_tail(&repo.daemon_log_path());
+            let detail = if tail.is_empty() {
+                "后台同步程序启动后立即退出".to_string()
+            } else {
+                format!("后台同步程序启动后立即退出（见 daemon.log）：{tail}")
+            };
+            return err("daemon_start", detail);
+        }
+        if Instant::now() >= deadline {
+            return err(
+                "timeout",
+                format!(
+                    "等待后台同步程序启动超过 {} 秒（可查看 {}）",
+                    START_WAIT_LIMIT.as_secs(),
+                    repo.daemon_log_path().display()
+                ),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 等待常驻同步程序释放 `daemon.lock`；在 `limit` 内放开返回 `Ok(true)`，超时返回 `Ok(false)`。
+pub(crate) fn wait_daemon_stopped(repo: &Repo, limit: Duration) -> Result<bool> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if !fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn read_log_tail(path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 写入常驻程序版本号与 PID（启动拿锁后写入，或正常退出时尽力清空）。
 /// 清空时仅在 `state.json` 仍存在且立即拿到 `round.lock` 时更新，避免阻塞退出或复活已卸载目录。
-pub(crate) fn set_daemon_version(repo: &Repo, version: Option<&str>) {
+pub(crate) fn set_daemon_meta(repo: &Repo, version: Option<&str>, pid: Option<u32>) {
     match version {
         Some(ver) => {
             if let Ok(Some(_lock)) = fsutil::try_lock_exclusive_checked_within(
                 &repo.round_lock_path(),
                 Duration::from_secs(2),
             ) {
-                ensure_daemon_version_unlocked(repo, ver);
+                ensure_daemon_meta_unlocked(repo, ver, pid);
             }
         }
         None => {
@@ -87,16 +213,19 @@ pub(crate) fn set_daemon_version(repo: &Repo, version: Option<&str>) {
             }
             if let Ok(Some(_lock)) = fsutil::try_lock_exclusive_checked(&repo.round_lock_path())
                 && let Ok(Some(mut st)) = State::read(&repo.state_path())
-                && st.daemon_version.take().is_some()
             {
-                let _ = st.write(&repo.state_path());
+                let v_cleared = st.daemon_version.take().is_some();
+                let p_cleared = st.daemon_pid.take().is_some();
+                if v_cleared || p_cleared {
+                    let _ = st.write(&repo.state_path());
+                }
             }
         }
     }
 }
 
-/// 持有 `round.lock` 时确保 `state.json` 里记着当前常驻程序版本（仅在缺失或不同才写盘）。
-pub(crate) fn ensure_daemon_version_unlocked(repo: &Repo, version: &str) {
+/// 持有 `round.lock` 时确保 `state.json` 里记着当前常驻程序版本与 PID（仅在缺失或不同才写盘）。
+pub(crate) fn ensure_daemon_meta_unlocked(repo: &Repo, version: &str, pid: Option<u32>) {
     if !repo.state_dir.is_dir() {
         return;
     }
@@ -104,8 +233,9 @@ pub(crate) fn ensure_daemon_version_unlocked(repo: &Repo, version: &str) {
         Ok(Some(s)) => s,
         _ => State::default(),
     };
-    if st.daemon_version.as_deref() != Some(version) {
+    if st.daemon_version.as_deref() != Some(version) || st.daemon_pid != pid {
         st.daemon_version = Some(version.to_string());
+        st.daemon_pid = pid;
         let _ = st.write(&repo.state_path());
     }
 }
@@ -139,6 +269,7 @@ pub(crate) fn record_error_unlocked(
         _ => State::default(),
     };
     st.daemon_version = Some(version.to_string());
+    st.daemon_pid = Some(std::process::id());
     st.record_error(remote, now(), 0, code, msg.to_string());
     // 尽力写入状态文件，写盘失败不影响常驻主循环继续运行。
     let _ = st.write(&repo.state_path());

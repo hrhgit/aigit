@@ -12,7 +12,7 @@ pub const DEFAULT_PUSH_INTERVAL: u64 = 2;
 /// 远端是 github.com 时 `install` 写入的推送间隔（秒）。
 pub const GITHUB_PUSH_INTERVAL: u64 = 30;
 /// 默认本机多久没有事件同步程序自己退出（秒；0 是不退）。
-pub const DEFAULT_IDLE_EXIT: u64 = 600;
+pub const DEFAULT_IDLE_EXIT: u64 = 0;
 /// 默认落过地的版本进了共有主干后再留几天（0 是进了共有主干就不留）。
 pub const DEFAULT_KEEP_DAYS: u64 = 14;
 /// 默认一台机器多少天没来在状态里标为过期（0 是不标过期）。
@@ -26,6 +26,7 @@ pub const DEFAULT_REMOTE_TIMEOUT: u64 = 120;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub remote: Option<String>,
+    pub paused: bool,
     pub versions: bool,
     pub poll_interval: u64,
     pub push_interval: u64,
@@ -44,6 +45,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             remote: None,
+            paused: false,
             versions: true,
             poll_interval: DEFAULT_POLL_INTERVAL,
             push_interval: DEFAULT_PUSH_INTERVAL,
@@ -98,6 +100,7 @@ impl Config {
     /// 从配置键值对解析 `Config`（单值项取最后一个）。
     pub fn from_pairs(pairs: &[(String, Option<String>)]) -> Result<Self> {
         let mut remote_val: Option<Option<&str>> = None;
+        let mut paused_val: Option<Option<&str>> = None;
         let mut versions_val: Option<Option<&str>> = None;
         let mut poll_val: Option<Option<&str>> = None;
         let mut push_val: Option<Option<&str>> = None;
@@ -111,6 +114,7 @@ impl Config {
         for (key, val) in pairs {
             match key.to_ascii_lowercase().as_str() {
                 "aigit-multi.remote" => remote_val = Some(val.as_deref()),
+                "aigit-multi.paused" => paused_val = Some(val.as_deref()),
                 "aigit-multi.versions" => versions_val = Some(val.as_deref()),
                 "aigit-multi.pollinterval" => poll_val = Some(val.as_deref()),
                 "aigit-multi.pushinterval" => push_val = Some(val.as_deref()),
@@ -133,6 +137,10 @@ impl Config {
         let remote = match remote_val {
             Some(v) => Some(parse_remote("aigit-multi.remote", v)?),
             None => None,
+        };
+        let paused = match paused_val {
+            Some(v) => parse_bool("aigit-multi.paused", v)?,
+            None => false,
         };
         let versions = match versions_val {
             Some(v) => parse_bool("aigit-multi.versions", v)?,
@@ -184,6 +192,7 @@ impl Config {
 
         Ok(Self {
             remote,
+            paused,
             versions,
             poll_interval,
             push_interval,
@@ -322,12 +331,15 @@ mod tests {
     #[test]
     fn defaults_and_overrides() {
         assert_eq!(Config::from_pairs(&[]).unwrap(), Config::default());
+        assert_eq!(Config::default().idle_exit, 0);
+        assert!(!Config::default().paused);
         let cfg = Config::from_pairs(&pairs(&[
             ("aigit-multi.remote", Some("origin")),
+            ("aigit-multi.paused", Some("true")),
             ("aigit-multi.versions", Some("false")),
             ("aigit-multi.pollinterval", Some("1")),
             ("aigit-multi.pushinterval", Some("30")),
-            ("aigit-multi.idleexit", Some("0")),
+            ("aigit-multi.idleexit", Some("60")),
             ("aigit-multi.keepdays", Some("7")),
             ("aigit-multi.staledays", Some("60")),
             ("aigit-multi.alarmafter", Some("120")),
@@ -336,11 +348,12 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(cfg.remote.as_deref(), Some("origin"));
+        assert!(cfg.paused);
         assert!(!cfg.versions);
         assert_eq!(cfg.poll_interval, 1);
         assert_eq!(cfg.push_interval, 30);
         assert!(cfg.has_explicit_push_interval);
-        assert_eq!(cfg.idle_exit, 0);
+        assert_eq!(cfg.idle_exit, 60);
         assert_eq!(cfg.keep_days, 7);
         assert_eq!(cfg.stale_days, 60);
         assert_eq!(cfg.alarm_after, 120);
@@ -358,6 +371,7 @@ mod tests {
             ("aigit-multi.remote", Some("")),
             ("aigit-multi.remote", None),
             ("aigit-multi.remote", Some("bad remote")),
+            ("aigit-multi.paused", Some("maybe")),
             ("aigit-multi.versions", Some("maybe")),
             ("aigit-multi.pollInterval", Some("-1")),
             ("aigit-multi.pollInterval", Some("5s")),

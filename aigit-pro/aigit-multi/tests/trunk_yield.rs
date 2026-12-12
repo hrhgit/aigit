@@ -194,6 +194,15 @@ fn assert_yield_history_and_contents(
         yield_msg.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）"),
         "{yield_msg}"
     );
+    let beta_short = &beta_landing[..8];
+    assert!(
+        yield_msg.contains(&format!("git show {beta_short}")),
+        "{yield_msg}"
+    );
+    let merge_subject = b
+        .inner
+        .git(b.repo(), &["show", "-s", "--format=%s", final_main]);
+    assert_eq!(merge_subject, "并入 beta 的让路退回");
     assert!(yield_msg.contains("Aigit-Rollback:"), "{yield_msg}");
     assert!(
         yield_msg.contains(&format!("Aigit-Revert: {beta_landing}")),

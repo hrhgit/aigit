@@ -4,6 +4,7 @@
 
 pub mod alarms;
 pub mod config;
+pub mod control;
 pub mod daemon;
 mod daemon_support;
 pub mod events;
@@ -32,6 +33,7 @@ pub mod theirs_receive;
 pub mod trunk;
 pub mod trunk_segment;
 pub mod uninstall;
+pub mod yield_msg;
 
 pub use aigit_plugin_kit::aigit::Point;
 use aigit_plugin_kit::center::{self, CHANGES_BATCH_SIZE, Refused, Stream, StreamBreak};

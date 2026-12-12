@@ -247,8 +247,9 @@ fn install_main_only_and_then_enable_versions() {
 
     let st = a.status_json();
     assert_eq!(st["versions"], false);
-    assert!(!aigit_multi::status::render(&st).contains("台机器"));
+    assert!(!aigit_multi::status::render(&st).contains("台"));
 
+    a.stop_sync();
     a.config("aigit-multi.versions", "true");
     let r = a.run_once_ok();
     assert_eq!(r["pushed_manifest"], true);
@@ -323,6 +324,7 @@ fn invalid_config_fails_with_config_error_code() {
     for (key, val) in [
         ("aigit-multi.remote", ""),
         ("aigit-multi.remote", "has space"),
+        ("aigit-multi.paused", "maybe"),
         ("aigit-multi.versions", "sometimes"),
         ("aigit-multi.pollInterval", "-1"),
         ("aigit-multi.pushInterval", "2s"),
@@ -472,6 +474,7 @@ fn assert_usage_doc_matches(hook_added: &BTreeSet<String>) {
     let usage = fs::read_to_string(root.join("docs/multi/usage.md")).unwrap();
     for key in [
         "aigit-multi.remote",
+        "aigit-multi.paused",
         "aigit-multi.versions",
         "aigit-multi.pollInterval",
         "aigit-multi.pushInterval",

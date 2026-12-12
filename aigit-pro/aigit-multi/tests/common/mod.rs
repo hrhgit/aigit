@@ -284,7 +284,9 @@ impl Machine {
         );
         let s = self.inner.aigit_raw(wt, &["sync"], &env, None);
         assert_eq!(s.code, 0, "{} sync failed: {} {}", self.name, s.out, s.err);
-        self.inner.settle();
+        // 只等内核队列与中心锁空闲，不等长期运行的常驻 daemon.lock。
+        self.inner
+            .settle_at(&self.inner.repo, &self.inner.data_dir(), &[]);
     }
 
     /// 跑 `aigit multi <args>`（不自动加 `--json`，不触发后台事件 runner）。
@@ -301,8 +303,8 @@ impl Machine {
             .aigit_plain(&self.inner.repo, &full, &all_envs, None)
     }
 
-    /// 跑 `aigit multi install origin --json` 并设置小间隔以便测试。
-    pub fn install_origin(&self) -> Value {
+    /// 跑 `aigit multi install origin --json` 并保持后台常驻运行（真实上手行为）。
+    pub fn install_origin_live(&self) -> Value {
         let r = self.multi(&["install", "origin", "--json"]);
         assert_eq!(
             r.code, 0,
@@ -310,8 +312,30 @@ impl Machine {
             self.name, r.out, r.err
         );
         assert_eq!(r.json["ok"], true, "{}", r.out);
+        assert_eq!(r.json["running"], true, "{}", r.out);
         self.config("aigit-multi.pushInterval", "0");
         self.config("aigit-multi.pollInterval", "1");
+        r.json
+    }
+
+    /// 跑 `aigit multi install origin --json` 后立即 `stop` 停掉常驻，供确定性单步测试使用。
+    pub fn install_origin(&self) -> Value {
+        let v = self.install_origin_live();
+        self.stop_sync();
+        v
+    }
+
+    pub fn stop_sync(&self) -> Value {
+        let r = self.multi(&["stop", "--json"]);
+        assert_eq!(r.code, 0, "{} stop failed: {} {}", self.name, r.out, r.err);
+        assert_eq!(r.json["ok"], true, "{}", r.out);
+        r.json
+    }
+
+    pub fn start_sync(&self) -> Value {
+        let r = self.multi(&["start", "--json"]);
+        assert_eq!(r.code, 0, "{} start failed: {} {}", self.name, r.out, r.err);
+        assert_eq!(r.json["ok"], true, "{}", r.out);
         r.json
     }
 
@@ -381,7 +405,9 @@ impl Machine {
             "{} sync after land failed: {} {}",
             self.name, s.out, s.err
         );
-        self.inner.settle();
+        // 只等内核队列与中心锁空闲，不等长期运行的常驻 daemon.lock。
+        self.inner
+            .settle_at(&self.inner.repo, &self.inner.data_dir(), &[]);
         r.json
     }
 

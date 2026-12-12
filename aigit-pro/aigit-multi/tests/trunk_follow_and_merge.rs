@@ -73,6 +73,8 @@ fn scenario1_main_only_advances_when_behind() {
             .code,
         0
     );
+    a.stop_sync();
+    b.stop_sync();
     a.config("aigit-multi.pushInterval", "0");
     b.config("aigit-multi.pushInterval", "0");
 

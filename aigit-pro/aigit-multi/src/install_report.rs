@@ -3,8 +3,10 @@
 use crate::config::GITHUB_PUSH_INTERVAL;
 use crate::install::InstallOpts;
 use crate::remote::RemoteRefs;
+use crate::status_render::format_machine_counts;
 use crate::trunk::Relation;
 use crate::{MainInfo, Repo, Result, err, short_id};
+use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
 
 #[allow(clippy::too_many_arguments)]
@@ -19,32 +21,27 @@ pub(crate) fn dry_run_report(
     effective_versions: bool,
     will_set_github_interval: bool,
 ) -> Result<(Value, String)> {
+    // 顺序与实际执行（步骤 3 核对历史 -> 步骤 4 写配置与登记 -> 步骤 5 第一轮同步并拉起常驻）严格一致。
     let mut actions = Vec::new();
-    match &remote_refs.main {
-        None => actions.push(format!(
-            "推送本机主干 {} 到远端 refs/heads/{}",
-            short_id(&main_info.main),
-            main_info.branch
-        )),
-        Some(rm) => {
-            if repo.has_commit(rm)? && !repo.merge_base_exists(&main_info.main, rm)? {
-                return err(
-                    "unrelated",
-                    format!(
-                        "步骤 3（核对历史）预检失败：本机主干（{}）与远端 {}（{}）没有共同的提交",
-                        short_id(&main_info.main),
-                        main_info.branch,
-                        short_id(rm)
-                    ),
-                );
-            }
-            actions.push(format!(
-                "拉取远端 refs/heads/{}（{}）并核对共同历史",
-                main_info.branch,
-                short_id(rm)
-            ));
+    if let Some(rm) = &remote_refs.main {
+        if repo.has_commit(rm)? && !repo.merge_base_exists(&main_info.main, rm)? {
+            return err(
+                "unrelated",
+                format!(
+                    "步骤 3（核对历史）预检失败：本机主干（{}）与远端 {}（{}）没有共同的提交",
+                    short_id(&main_info.main),
+                    main_info.branch,
+                    short_id(rm)
+                ),
+            );
         }
+        actions.push(format!(
+            "拉取远端 refs/heads/{}（{}）并核对共同历史",
+            main_info.branch,
+            short_id(rm)
+        ));
     }
+
     let mut config_writes = vec![format!("aigit-multi.remote = {}", opts.remote)];
     if opts.main_only {
         config_writes.push("aigit-multi.versions = false".to_string());
@@ -55,18 +52,30 @@ pub(crate) fn dry_run_report(
         ));
     }
     actions.push(format!("写入 git 配置：{}", config_writes.join("；")));
-    let round_desc = if effective_versions {
-        "登记到 aigit.onEvent 和 aigit.status，并执行第一轮同步（含现状单与版本）"
-    } else {
-        "登记到 aigit.onEvent 和 aigit.status，并执行第一轮同步（仅共用主干）"
-    };
-    actions.push(round_desc.to_string());
+    actions.push("登记到 aigit.onEvent 和 aigit.status".to_string());
 
+    let mode_desc = if effective_versions {
+        "含现状单与版本"
+    } else {
+        "仅共用主干"
+    };
+    let step5_desc = match &remote_refs.main {
+        None => format!(
+            "执行第一轮同步（推送本机主干 {} 到远端 refs/heads/{}，{mode_desc}），并在后台启动同步程序",
+            short_id(&main_info.main),
+            main_info.branch
+        ),
+        Some(_) => format!("执行第一轮同步（{mode_desc}），并在后台启动同步程序"),
+    };
+    actions.push(step5_desc);
+
+    let running = fsutil::probe_lock_busy(&repo.daemon_lock_path())?;
     let out = json!({
         "ok": true,
         "installed": already_installed,
         "changed": false,
         "dry_run": true,
+        "running": running,
         "remote": opts.remote,
         "url": remote_url,
         "versions": effective_versions,
@@ -75,6 +84,8 @@ pub(crate) fn dry_run_report(
         "actions": actions,
         "trunk_relation": Value::Null,
         "remote_machines": remote_refs.machines.len(),
+        "active_machines": 0,
+        "forgotten_machines": 0,
         "received": 0,
         "pushed_main": false,
         "pushed_versions": 0,
@@ -102,10 +113,13 @@ pub(crate) fn render_install_text(
     remote_url: &str,
     effective_versions: bool,
     global_versions_off: bool,
+    poll_interval: u64,
+    running: bool,
     notices: &[String],
     set_github_interval: bool,
     rel: Relation,
-    remote_machines: usize,
+    active_machines: usize,
+    forgotten_machines: usize,
     received: usize,
     pushed_main: bool,
     pushed_versions: usize,
@@ -144,10 +158,21 @@ pub(crate) fn render_install_text(
             if pushed_main { "是" } else { "否" }
         ));
     } else {
+        let counts = format_machine_counts(active_machines, forgotten_machines);
         lines.push(format!(
-            "第一轮完成：远端 {remote_machines} 台机器，拿到 {received} 个改动，推主干={}，推版本={pushed_versions}",
+            "第一轮完成：{counts}，拿到 {received} 个改动，推主干={}，推版本={pushed_versions}",
             if pushed_main { "是" } else { "否" }
         ));
+    }
+    if running {
+        lines.push(format!(
+            "后台同步程序已启动（每 {poll_interval} 秒问一次远端；停用请运行 aigit multi stop）"
+        ));
+    } else {
+        lines.push(
+            "提示：当前配置已设 aigit-multi.paused=true，未启动后台同步程序（运行 aigit multi start 启动）"
+                .into(),
+        );
     }
     lines.join("\n")
 }

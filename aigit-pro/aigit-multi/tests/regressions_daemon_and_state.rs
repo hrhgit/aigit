@@ -124,6 +124,7 @@ fn f14_daemon_all_rejected_does_not_busy_spin() {
     let cluster = Cluster::new("f14", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.versions", "false");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "1");
@@ -176,6 +177,7 @@ fn f15_daemon_with_deferred_push_does_not_exit_after_idle_exit() {
     let cluster = Cluster::new("f15", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "4");
     a.config("aigit-multi.idleExit", "2");
@@ -226,6 +228,7 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
     let cluster = Cluster::new("f17", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "30");

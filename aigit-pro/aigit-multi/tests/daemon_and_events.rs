@@ -55,6 +55,7 @@ fn event_driven_sync_across_two_machines_and_locks() {
 
     // idleExit 远大于 WAIT_LIMIT，避免高负载下测试还没跑完常驻进程就提前退出（F-30）。
     for m in [a, b] {
+        m.config_unset("aigit-multi.paused");
         m.config("aigit-multi.pollInterval", "1");
         m.config("aigit-multi.pushInterval", "0");
         m.config("aigit-multi.idleExit", "180");
@@ -123,6 +124,7 @@ fn daemon_exits_automatically_after_idle_exit() {
     let cluster = Cluster::new("idle-exit", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "3");

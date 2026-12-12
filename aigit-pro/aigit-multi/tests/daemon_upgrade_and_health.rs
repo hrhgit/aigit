@@ -66,6 +66,7 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
     let cluster = Cluster::new("upgrade-self-exit", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "180");
@@ -147,6 +148,7 @@ fn daemon_does_not_exit_when_binary_is_unreadable_then_exits_when_replaced() {
     let cluster = Cluster::new("upgrade-unreadable", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "180");
@@ -201,6 +203,7 @@ fn status_reports_outdated_daemon_version_and_handles_missing_state() {
     let cluster = Cluster::new("status-version", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "60");
     a.config("aigit-multi.idleExit", "180");
 
@@ -265,6 +268,7 @@ fn daemon_reports_unreachable_center_without_spam() {
     let cluster = Cluster::new("center-unreachable", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "180");
@@ -324,6 +328,7 @@ fn daemon_finds_aigit_via_sibling_or_aigit_exe_without_path() {
     let cluster = Cluster::new("center-aigit-lookup", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "180");
@@ -461,6 +466,7 @@ fn daemon_leaves_no_zombie_children_after_multiple_rounds() {
     let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
     a.install_origin();
     b.install_origin();
+    a.config_unset("aigit-multi.paused");
     a.config("aigit-multi.pollInterval", "1");
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "180");

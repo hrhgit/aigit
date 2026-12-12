@@ -42,6 +42,8 @@ impl Alarm {
 pub fn compute(
     remote: &str,
     versions: bool,
+    running: bool,
+    paused: bool,
     self_machine: &str,
     self_site: &str,
     local_merge_rules: &str,
@@ -53,7 +55,16 @@ pub fn compute(
     now_secs: i64,
 ) -> Vec<Alarm> {
     let mut alarms = Vec::new();
-    push_state_alarms(remote, versions, state, unshared, now_secs, &mut alarms);
+    push_state_alarms(
+        remote,
+        versions,
+        running,
+        paused,
+        state,
+        unshared,
+        now_secs,
+        &mut alarms,
+    );
     if !versions {
         return alarms;
     }
@@ -89,14 +100,28 @@ pub fn compute(
     alarms
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_state_alarms(
     remote: &str,
     versions: bool,
+    running: bool,
+    paused: bool,
     state: Option<&State>,
     unshared: UnsharedInfo,
     now_secs: i64,
     alarms: &mut Vec<Alarm>,
 ) {
+    if !running && !paused {
+        let since = state
+            .and_then(|s| s.last_round.as_ref().filter(|lr| lr.remote == remote))
+            .map_or(now_secs, |lr| lr.at);
+        alarms.push(Alarm {
+            kind: "not_running",
+            text: "同步程序没在跑，收不到别的机器的新内容；运行 aigit multi start".to_string(),
+            since,
+        });
+    }
+
     if let Some(ta) = state.and_then(|s| s.trunk_alarm_for(remote)) {
         let kind = match ta.kind.as_str() {
             "main_conflict" => Some("main_conflict"),
@@ -112,7 +137,9 @@ fn push_state_alarms(
         }
     }
 
-    push_not_shared_alarm(remote, state, unshared, now_secs, alarms);
+    if !paused {
+        push_not_shared_alarm(remote, state, unshared, now_secs, alarms);
+    }
 
     let Some(last) = state.and_then(|s| s.last_round.as_ref()) else {
         return;
@@ -267,7 +294,7 @@ fn push_other_manifest_alarms(
                 alarms.push(Alarm {
                     kind: "merge_rules",
                     text: format!(
-                        "机器 {}（{}）的合并规则指纹（{}）与本机（{}）不一致：把合并驱动和有关配置装成一样",
+                        "机器 {}（{}）的合并规则指纹（{}）与本机（{}）不一致：两台装的插件或合并配置不一样（比如只有一台装了 aigit-mergedriver），在两台各跑一次 aigit setup",
                         m.name,
                         short_id(machine_id),
                         m.merge_rules,

@@ -353,6 +353,7 @@ fn step_diverged(
             false,
         )?;
         let landing_count = segment.live_own_landings_count();
+        let has_own_yield = segment.has_own_yield();
         let merge_commit = create_merge_commit(
             repo,
             tree,
@@ -360,6 +361,7 @@ fn step_diverged(
             &main_info.main,
             machine_name,
             landing_count,
+            has_own_yield,
         )?;
         return Ok(TrunkStep {
             local_main: main_info.main.clone(),
@@ -430,9 +432,10 @@ fn create_merge_commit(
     local_main: &str,
     machine_name: &str,
     landing_count: usize,
+    has_own_yield: bool,
 ) -> Result<String> {
     let (author_name, author_email) = repo.local_ident()?;
-    let msg = format!("并入 {machine_name} 的 {landing_count} 次落地\n");
+    let msg = format_merge_commit_message(machine_name, landing_count, has_own_yield);
     let mut cmd = repo.command();
     cmd.args(["commit-tree", tree, "-p", shared_main, "-p", local_main])
         .env("GIT_AUTHOR_NAME", &author_name)
@@ -442,4 +445,19 @@ fn create_merge_commit(
     let out = aigit_plugin_kit::git::output(&mut cmd, Some(msg.as_bytes()))?
         .checked(|| "git commit-tree 创建合并提交".into())?;
     Ok(out.text())
+}
+
+/// 生成分叉合并提交的说明：有生效落地写落地数，仅带进让路退回时写“并入 <机器> 的让路退回”，绝不写“0 次落地”。
+pub fn format_merge_commit_message(
+    machine_name: &str,
+    landing_count: usize,
+    has_own_yield: bool,
+) -> String {
+    if landing_count > 0 {
+        format!("并入 {machine_name} 的 {landing_count} 次落地\n")
+    } else if has_own_yield {
+        format!("并入 {machine_name} 的让路退回\n")
+    } else {
+        format!("并入 {machine_name} 的主干提交\n")
+    }
 }

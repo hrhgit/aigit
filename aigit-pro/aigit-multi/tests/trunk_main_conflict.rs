@@ -189,6 +189,13 @@ fn not_shared_alarm_respects_alarm_after_and_offline() {
     let cluster = Cluster::new("s4-alarm-after", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
+    // 占住 daemon.lock 模拟常驻在跑（避免报 not_running），同时由本测试手工推进以确定性验证 not_shared。
+    let _fake_daemon = aigit_plugin_kit::fsutil::try_lock_exclusive(
+        &a.data_dir().join("multi").join("daemon.lock"),
+    )
+    .unwrap()
+    .expect("lock daemon.lock");
 
     let wa = a.connect("wa");
     a.write(&wa, "unshared.txt", "hello\n");

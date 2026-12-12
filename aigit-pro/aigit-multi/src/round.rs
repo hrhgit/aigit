@@ -7,8 +7,10 @@ use crate::config::Config;
 use crate::identity::{SelfManifestState, SelfSync};
 use crate::own::{self, OwnPlan};
 use crate::peer_sync::PeerSyncOutcome;
+use crate::refs;
 use crate::remote::{self, RemoteRefs};
 use crate::round_fetch;
+use crate::round_outcome::count_remote_machines;
 use crate::round_push::{self, Step5Outcome, fail_remote, record_and_err};
 use crate::state::{PeerError, RoundFingerprint, State};
 use crate::sweep;
@@ -179,12 +181,26 @@ fn can_skip_idle(ctx: &RoundCtx<'_>, st: &State) -> bool {
 
 fn finish_idle(ctx: &RoundCtx<'_>, st: &mut State) -> Result<RoundOutcome> {
     let ms = ctx.started.elapsed().as_millis() as u64;
-    // 空转的轮不动 last_expire_check_at、last_sweep_at 与 fingerprint。
-    st.record_ok(ctx.remote_name, ctx.started_at, ms, Vec::new());
+    let shared_ref = refs::local_shared_main_ref(ctx.remote_name, &ctx.main_info.branch);
+    let shared_main = ctx.repo.read_ref(&shared_ref)?;
+    let synced_shared = st.synced_shared_for(ctx.remote_name).map(str::to_string);
+    // 空转的轮不动 last_expire_check_at、last_sweep_at 与 fingerprint，同步记下主干快照。
+    st.record_ok_with_snapshot(
+        ctx.remote_name,
+        ctx.started_at,
+        ms,
+        Vec::new(),
+        shared_main,
+        synced_shared,
+    );
     st.write(&ctx.repo.state_path())?;
+    let (active_machines, forgotten_machines) =
+        count_remote_machines(ctx.repo, ctx.remote_name, ctx.cfg.versions)?;
     Ok(RoundOutcome {
         noop: true,
-        remote_machines: ctx.remote_refs.machines.len(),
+        remote_machines: active_machines,
+        active_machines,
+        forgotten_machines,
         ms,
         start_event: ctx.main_info.last_event,
         ..RoundOutcome::default()
@@ -507,8 +523,20 @@ fn finish_round(
     }
 
     let ms = ctx.started.elapsed().as_millis() as u64;
-    st.record_ok(ctx.remote_name, ctx.started_at, ms, peer_errors);
+    let shared_ref = refs::local_shared_main_ref(ctx.remote_name, &ctx.main_info.branch);
+    let shared_main = ctx.repo.read_ref(&shared_ref)?;
+    let synced_shared = st.synced_shared_for(ctx.remote_name).map(str::to_string);
+    st.record_ok_with_snapshot(
+        ctx.remote_name,
+        ctx.started_at,
+        ms,
+        peer_errors,
+        shared_main,
+        synced_shared,
+    );
     st.write(&ctx.repo.state_path())?;
+    let (active_machines, forgotten_machines) =
+        count_remote_machines(ctx.repo, ctx.remote_name, ctx.cfg.versions)?;
 
     Ok(RoundOutcome {
         noop: false,
@@ -521,7 +549,9 @@ fn finish_round(
         deleted_refs: push_res.deleted_refs,
         push_deferred: push_res.deferred,
         trunk_relation: Some(rel),
-        remote_machines: ctx.remote_refs.machines.len(),
+        remote_machines: active_machines,
+        active_machines,
+        forgotten_machines,
         received: theirs_res.published.len(),
         closed: theirs_res.closed.len(),
         waiting: theirs_res.waiting,

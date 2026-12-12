@@ -22,12 +22,12 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     let (cfg, installed) = Config::load_with_installed(repo)?;
     let now_secs = now();
     let running = fsutil::probe_lock_busy(&repo.daemon_lock_path())?;
-    let round_busy = fsutil::probe_lock_busy(&repo.round_lock_path())?;
-    let state = State::read(&repo.state_path())?;
     if !installed {
+        let round_busy = fsutil::probe_lock_busy(&repo.round_lock_path())?;
+        let state = State::read(&repo.state_path())?;
         return collect_uninstalled(repo, &cfg, running, round_busy, state.as_ref(), now_secs);
     }
-    collect_installed(repo, &cfg, running, round_busy, state.as_ref(), now_secs)
+    collect_installed(repo, &cfg, running, now_secs)
 }
 
 fn collect_uninstalled(
@@ -63,6 +63,7 @@ fn collect_uninstalled(
     Ok(json!({
         "ok": true,
         "installed": false,
+        "paused": cfg.paused,
         "remote": cfg.remote,
         "versions": cfg.versions,
         "running": running,
@@ -90,21 +91,79 @@ struct VersionsView {
     closed_here: Vec<Value>,
 }
 
-fn collect_installed(
+struct ConsistentSnapshot {
+    main_info: MainInfo,
+    shared_main: Option<String>,
+    view: VersionsView,
+    state: Option<State>,
+    round_busy: bool,
+}
+
+fn state_round_key(st: Option<&State>) -> (Option<i64>, Option<u64>, Option<i64>) {
+    let lr = st.and_then(|s| s.last_round.as_ref());
+    (
+        lr.map(|r| r.at),
+        lr.map(|r| r.ms),
+        st.and_then(|s| s.round_started_at),
+    )
+}
+
+/// 在不拿 `round.lock` 的前提下读取一份前后自洽的只读快照：
+/// 空闲时读前读后 `state.json` 发生变化则重读一次；若一轮正在进行中，由上层改用上一轮写完时的主干快照并标进行中。
+fn read_consistent_snapshot(
     repo: &Repo,
     cfg: &Config,
-    running: bool,
-    round_busy: bool,
-    state: Option<&State>,
+    remote_name: &str,
+    center: &mut CenterConn,
     now_secs: i64,
-) -> Result<Value> {
+) -> Result<ConsistentSnapshot> {
+    for attempt in 0..2 {
+        let busy_before = fsutil::probe_lock_busy(&repo.round_lock_path())?;
+        let state_before = State::read(&repo.state_path())?;
+        let main_info = center.main_info(true)?;
+        let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
+        let shared_main = repo.read_ref(&shared_ref)?;
+        let view = collect_versions_view(repo, cfg, remote_name, center, &main_info, now_secs)?;
+        let busy_after = fsutil::probe_lock_busy(&repo.round_lock_path())?;
+        let state_after = State::read(&repo.state_path())?;
+
+        let round_busy = busy_before || busy_after;
+        let state_changed =
+            state_round_key(state_before.as_ref()) != state_round_key(state_after.as_ref());
+        if round_busy || !state_changed || attempt == 1 {
+            return Ok(ConsistentSnapshot {
+                main_info,
+                shared_main,
+                view,
+                state: state_after,
+                round_busy,
+            });
+        }
+    }
+    unreachable!("loop always returns on attempt 1")
+}
+
+fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) -> Result<Value> {
     let remote_name = cfg.remote.as_deref().unwrap_or("");
     let mut center = CenterConn::new(&repo.common_dir);
-    let main_info = center.main_info(true)?;
     let self_site = repo.site();
 
-    let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
-    let shared_main = repo.read_ref(&shared_ref)?;
+    let snap = read_consistent_snapshot(repo, cfg, remote_name, &mut center, now_secs)?;
+    let state = snap.state.as_ref();
+    let round_busy = snap.round_busy;
+    let main_info = &snap.main_info;
+    let view = &snap.view;
+
+    // 一轮进行中时，“上一轮 / 共有 / 上次合上”统一取上一轮写完时落盘的那份快照，避免一屏内字段打架。
+    let last_round = state_last_round_for(state, remote_name);
+    let use_last_snapshot = round_busy
+        && last_round.is_some_and(|lr| lr.shared_main.is_some() || lr.synced_shared.is_some());
+
+    let shared_main = if use_last_snapshot {
+        last_round.and_then(|lr| lr.shared_main.clone())
+    } else {
+        snap.shared_main
+    };
     let rel = trunk::relation(repo, &main_info.main, shared_main.as_deref())?;
     let landed_calc = landed::compute(
         repo,
@@ -117,19 +176,24 @@ fn collect_installed(
         true,
     )?;
 
-    let view = collect_versions_view(repo, cfg, remote_name, &mut center, &main_info, now_secs)?;
     let self_manifest = view.accepted.get(&main_info.machine).and_then(|p| match p {
         ParsedManifest::Active(m) => Some(m),
         _ => None,
     });
-    let synced_shared = trunk::resolve_synced_shared(
-        repo,
-        remote_name,
-        state,
-        self_manifest,
-        &main_info.main,
-        shared_main.as_deref(),
-    )?;
+    let synced_shared = if use_last_snapshot {
+        last_round
+            .and_then(|lr| lr.synced_shared.clone())
+            .or_else(|| state.and_then(|s| s.synced_shared_for(remote_name).map(str::to_string)))
+    } else {
+        trunk::resolve_synced_shared(
+            repo,
+            remote_name,
+            state,
+            self_manifest,
+            &main_info.main,
+            shared_main.as_deref(),
+        )?
+    };
     let pending_yield = if main_info.wanted > 0 {
         trunk_segment::pending_yield_rollbacks(&mut center, &main_info.machine, true)?
     } else {
@@ -143,6 +207,8 @@ fn collect_installed(
     let alarm_list = alarms::compute(
         remote_name,
         cfg.versions,
+        running,
+        cfg.paused,
         &main_info.machine,
         &self_site,
         &main_info.merge_rules,
@@ -163,13 +229,14 @@ fn collect_installed(
     Ok(json!({
         "ok": true,
         "installed": true,
+        "paused": cfg.paused,
         "remote": remote_name,
         "versions": cfg.versions,
         "running": running,
         "version": version,
         "daemon_version": daemon_version,
         "daemon_outdated": daemon_outdated,
-        "last_round": state_last_round_for(state, remote_name).map(last_round_json),
+        "last_round": last_round.map(last_round_json),
         "current_round": current_round_json(state, round_busy, cfg.remote_timeout, now_secs),
         "offline_since": state_offline_for(state, remote_name),
         "trunk": {
@@ -448,9 +515,7 @@ fn current_round_json(
     if !round_busy {
         return Value::Null;
     }
-    let Some(started_at) = state.and_then(|s| s.round_started_at) else {
-        return Value::Null;
-    };
+    let started_at = state.and_then(|s| s.round_started_at).unwrap_or(now_secs);
     let elapsed_secs = u64::try_from(now_secs.saturating_sub(started_at).max(0)).unwrap_or(0);
     let stuck = remote_timeout > 0 && elapsed_secs > remote_timeout;
     json!({

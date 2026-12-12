@@ -220,8 +220,8 @@ fn unset_local_multi_config(repo: &Repo) -> Result<bool> {
 }
 
 fn cleanup_multi_dir(repo: &Repo) {
-    // 若常驻刚收到撤登记，短暂等它退出释放 daemon.lock（跨平台尤其是 Windows 需要先放锁再删文件）。
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // 若常驻刚收到撤登记，等它退出释放 daemon.lock（跨平台尤其是 Windows 需要先放锁再删文件）。
+    let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         match fsutil::probe_lock_busy(&repo.daemon_lock_path()) {
             Ok(true) => std::thread::sleep(Duration::from_millis(25)),

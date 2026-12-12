@@ -2,6 +2,7 @@
 //! 走第一轮），每步不成就停在该步并标出步骤号；不再单独推空现状单试写。
 
 use crate::config::{self, Config, GITHUB_PUSH_INTERVAL, is_github_url};
+use crate::daemon_support;
 use crate::install_report::{dry_run_report, render_install_text};
 use crate::refs;
 use crate::remote::{self, FetchSpec, RemoteRefs};
@@ -14,6 +15,7 @@ use crate::{
 use aigit_plugin_kit::aigit::{
     find_plugin_in_dirs, plugin_paths, set_registered_points_with_events,
 };
+use aigit_plugin_kit::fsutil::FileLock;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -81,14 +83,14 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     // 第 3 步：核对历史（有远端主干且本机缺提交时才拉取，无共同提交停下报 unrelated）。
     step3_check_history(repo, &opts.remote, &main_info, &remote_refs, timeout)?;
 
-    // 写配置、登记和第一轮同步都在 round.lock 下串行执行。
-    let _round_lock = acquire_round_lock(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
+    // 写配置、登记和第一轮同步都在 round.lock 下串行执行；第一轮结束后放锁再拉起常驻。
+    let round_lock = acquire_round_lock(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
 
     // 第 4 步：写配置与登记插件，重读生效配置（全局 versions=false 时照实反映）。
     let (cfg, changed, set_github_interval) =
         step4_configure_and_register(repo, opts, will_set_github_interval)?;
 
-    // 第 5 步：跑第一轮，复用第 2 步已问到的远端引用，第一份主干与现状单按三步顺序写出。
+    // 第 5 步：跑第一轮，复用第 2 步已问到的远端引用，第一份主干与现状单按三步顺序写出，完成后拉起常驻。
     step5_finish_install(
         repo,
         opts,
@@ -98,6 +100,7 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
         remote_refs,
         changed,
         set_github_interval,
+        round_lock,
     )
 }
 
@@ -111,6 +114,7 @@ fn step5_finish_install(
     remote_refs: RemoteRefs,
     changed: bool,
     set_github_interval: bool,
+    round_lock: FileLock,
 ) -> Result<(Value, String)> {
     let outcome = round::run_one_with_refs(
         repo,
@@ -126,6 +130,16 @@ fn step5_finish_install(
     )
     .map_err(|e| step_err(5, "第一轮同步", e))?;
 
+    // 第一轮已写完并落盘，释放 round.lock 再后台拉起常驻，避免新常驻等待本进程放锁。
+    drop(round_lock);
+    let running = if cfg.paused {
+        false
+    } else {
+        daemon_support::ensure_daemon_started(repo, true)
+            .map_err(|e| step_err(5, "第一轮同步", e))?;
+        true
+    };
+
     let notices = build_notices(cfg.versions, &opts.remote, remote_url, &repo.site());
     let final_rel = outcome.trunk_relation.unwrap_or(Relation::Same);
     let global_versions_off = !opts.main_only && !cfg.versions;
@@ -135,6 +149,7 @@ fn step5_finish_install(
         "installed": true,
         "changed": changed,
         "dry_run": false,
+        "running": running,
         "remote": opts.remote,
         "url": remote_url,
         "versions": cfg.versions,
@@ -143,6 +158,8 @@ fn step5_finish_install(
         "actions": [],
         "trunk_relation": final_rel.as_str(),
         "remote_machines": outcome.remote_machines,
+        "active_machines": outcome.active_machines,
+        "forgotten_machines": outcome.forgotten_machines,
         "received": outcome.received,
         "pushed_main": outcome.pushed_main,
         "pushed_versions": outcome.pushed_versions,
@@ -152,10 +169,13 @@ fn step5_finish_install(
         remote_url,
         cfg.versions,
         global_versions_off,
+        cfg.poll_interval,
+        running,
         &notices,
         set_github_interval,
         final_rel,
-        outcome.remote_machines,
+        outcome.active_machines,
+        outcome.forgotten_machines,
         outcome.received,
         outcome.pushed_main,
         outcome.pushed_versions,
@@ -169,7 +189,7 @@ fn step1_check_local(repo: &Repo, center: &mut CenterConn, on_disk: bool) -> Res
         if e.code == "not_initialized" {
             Error::new(
                 "not_initialized",
-                "步骤 1（核对本机）失败：这里还不是 aigit 中心，先运行 aigit init",
+                "步骤 1（核对本机）失败：这里还不是 aigit 中心，先运行 aigit setup",
             )
         } else {
             step_err(1, "核对本机", e)
@@ -310,6 +330,14 @@ fn step4_configure_and_register(
     } else if !prev_versions.is_empty() {
         unset_local_key(repo, "aigit-multi.versions")
             .map_err(|e| step_err(4, "写配置与登记", e))?;
+        changed = true;
+    }
+
+    let prev_paused = repo
+        .config_local_all("aigit-multi.paused")
+        .map_err(|e| step_err(4, "写配置与登记", e))?;
+    if !prev_paused.is_empty() {
+        unset_local_key(repo, "aigit-multi.paused").map_err(|e| step_err(4, "写配置与登记", e))?;
         changed = true;
     }
 

@@ -1,7 +1,16 @@
-//! 渲染给人看的 `aigit multi status` 文字输出。
+//! 渲染给人看的 `aigit multi status` 文字输出及统一的机器数量格式。
 
 use crate::{format_age, format_duration, now, short_id};
 use serde_json::Value;
+
+/// 全包唯一的机器数量格式化：`共 N 台（含本机）`，有已注销时另列 `已注销 M 台`。
+pub(crate) fn format_machine_counts(active: usize, forgotten: usize) -> String {
+    if forgotten > 0 {
+        format!("共 {active} 台（含本机），已注销 {forgotten} 台")
+    } else {
+        format!("共 {active} 台（含本机）")
+    }
+}
 
 /// 把 `status::collect` 返回的 JSON 渲染成人可读文本。
 pub fn render(report: &Value) -> String {
@@ -9,12 +18,19 @@ pub fn render(report: &Value) -> String {
         return "aigit-multi：未接上远端（运行 aigit multi install <远端> 启用）".to_string();
     }
     let now_secs = now();
+    let paused = report["paused"] == true;
+    let running = report["running"] == true;
+    let in_progress = report["current_round"].is_object();
     let mut lines = vec![render_headline(report, now_secs)];
 
-    let running = if report["running"] == true {
+    let daemon_state = if paused {
+        "已停（aigit multi start 恢复）"
+    } else if running && in_progress {
+        "运行中（这一轮进行中）"
+    } else if running {
         "运行中"
     } else {
-        "未运行"
+        "未运行（同步程序没在跑，收不到别的机器的新内容；运行 aigit multi start）"
     };
     let round_desc = if let Some(lr) = report["last_round"].as_object() {
         let ms = lr["ms"].as_u64().unwrap_or(0);
@@ -35,7 +51,7 @@ pub fn render(report: &Value) -> String {
     } else {
         "上一轮：还没跑过".to_string()
     };
-    lines.push(format!("同步程序：{running}；{round_desc}"));
+    lines.push(format!("同步程序：{daemon_state}；{round_desc}"));
 
     if report["daemon_outdated"] == true {
         let running_ver = report["daemon_version"].as_str().unwrap_or("");
@@ -70,7 +86,12 @@ pub fn render(report: &Value) -> String {
             .as_str()
             .map(short_id)
             .unwrap_or("<无>");
-        let rel = relation_label(trunk["relation"].as_str().unwrap_or(""));
+        let raw_rel = trunk["relation"].as_str().unwrap_or("");
+        let rel = if raw_rel == "same" && !running {
+            "上次同步时一样"
+        } else {
+            relation_label(raw_rel)
+        };
         lines.push(format!(
             "主干：本机 {local}，共有 {shared}（{rel}），上次合上 {synced}"
         ));
@@ -95,19 +116,16 @@ pub fn render(report: &Value) -> String {
 fn render_headline(report: &Value, now_secs: i64) -> String {
     let remote = report["remote"].as_str().unwrap_or("");
     let versions = report["versions"] == true;
+    let paused = report["paused"] == true;
+    let running = report["running"] == true;
     let mut head = vec![format!("多机：{remote}")];
     if versions {
-        let active = report["machines"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter(|m| m["forgotten"] != true && m["missing_on_remote"] != true)
-                    .count()
-            })
-            .unwrap_or(0);
-        head.push(format!("{active} 台机器"));
+        let (active, forgotten) = count_status_machines(report);
+        head.push(format_machine_counts(active, forgotten));
     }
-    if let Some(since) = report["offline_since"].as_i64() {
+    if paused {
+        head.push("已停（aigit multi start 恢复）".to_string());
+    } else if let Some(since) = report["offline_since"].as_i64() {
         head.push(format!("离线 {}", format_duration(now_secs - since)));
     } else if let Some(lr) = report["last_round"].as_object() {
         if lr["ok"] == true {
@@ -123,15 +141,31 @@ fn render_headline(report: &Value, now_secs: i64) -> String {
     }
 
     let mut parts = vec![head.join("，")];
-    if let Some(cr) = report["current_round"].as_object()
-        && cr["stuck"] == true
-    {
-        let elapsed = cr["elapsed_secs"].as_i64().unwrap_or(0);
-        parts.push(format!("本轮已卡住 {}", format_duration(elapsed)));
+    if let Some(cr) = report["current_round"].as_object() {
+        if cr["stuck"] == true {
+            let elapsed = cr["elapsed_secs"].as_i64().unwrap_or(0);
+            parts.push(format!("本轮已卡住 {}", format_duration(elapsed)));
+        } else {
+            parts.push("这一轮进行中".to_string());
+        }
     }
     let unshared = report["trunk"]["unshared_landings"].as_u64().unwrap_or(0);
     if unshared > 0 {
-        parts.push(format!("本机有 {unshared} 次落地还没进共有主干"));
+        let has_trunk_alarm = report["alarms"].as_array().is_some_and(|arr| {
+            arr.iter().any(|a| {
+                matches!(
+                    a["kind"].as_str(),
+                    Some("main_conflict" | "remote_rewritten")
+                )
+            })
+        });
+        if running && !paused && report["offline_since"].is_null() && !has_trunk_alarm {
+            parts.push(format!(
+                "本机有 {unshared} 次落地还没进共有主干（等下一轮推上去）"
+            ));
+        } else {
+            parts.push(format!("本机有 {unshared} 次落地还没进共有主干"));
+        }
     }
     match report["trunk"]["relation"].as_str() {
         Some("behind") => parts.push("主干本机在后".to_string()),
@@ -149,6 +183,25 @@ fn render_headline(report: &Value, now_secs: i64) -> String {
         parts.push(format!("{waiting_n} 个别的机器的改动在等主干"));
     }
     parts.join("；")
+}
+
+fn count_status_machines(report: &Value) -> (usize, usize) {
+    let Some(arr) = report["machines"].as_array() else {
+        return (0, 0);
+    };
+    let mut active = 0usize;
+    let mut forgotten = 0usize;
+    for m in arr {
+        if m["missing_on_remote"] == true {
+            continue;
+        }
+        if m["forgotten"] == true {
+            forgotten += 1;
+        } else {
+            active += 1;
+        }
+    }
+    (active, forgotten)
 }
 
 fn relation_label(rel: &str) -> &str {

@@ -12,13 +12,14 @@ pub use crate::daemon_support::{DAEMON_LOG_MAX, trim_log_if_large};
 
 use crate::config::Config;
 use crate::daemon_support::{
-    DaemonSchedule, MIN_WAKE_STEP, NextAction, compute_next_action, ensure_daemon_version_unlocked,
-    log_daemon, record_center_error, record_config_alarm, record_error_unlocked,
-    set_daemon_version, write_daemon_pid,
+    DaemonSchedule, ENV_AFTER_INSTALL, ENV_BACKGROUND, ENV_FROM_EVENT, MIN_WAKE_STEP, NextAction,
+    compute_next_action, ensure_daemon_meta_unlocked, log_daemon, read_daemon_pid_with_retry,
+    record_center_error, record_config_alarm, record_error_unlocked, set_daemon_meta,
+    write_daemon_pid,
 };
 use crate::round::{self, RoundOpts, RoundOutcome};
 use crate::state::State;
-use crate::{CenterConn, Error, Repo, Result, acquire_round_lock};
+use crate::{CenterConn, Error, Repo, Result, acquire_round_lock, err};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::ConfigWatch;
 use aigit_plugin_kit::platform::{self, ExeWatch};
@@ -61,35 +62,71 @@ struct DaemonCtx {
     consecutive_errors: u32,
     push_deferred: bool,
     last_local_activity: Instant,
+    skip_initial_round: bool,
 }
 
-/// 执行常驻 `aigit multi run`：未安装不建锁直接退；`on-event` 拉起遇 `daemon.lock` 忙等 1 秒再看一次。
+/// 执行常驻 `aigit multi run`：未安装或已停用不建锁直接退；已有常驻在跑时前台说明 PID 并退出 0；
+/// 前台跑时在标准错误先印一行启动信息；`on-event` 拉起遇 `daemon.lock` 忙等 1 秒再看一次。
 pub fn run_daemon(repo: &Repo) -> Result<()> {
-    let from_event = std::env::var_os("AIGIT_MULTI_FROM_EVENT").is_some();
+    let background = std::env::var_os(ENV_BACKGROUND).is_some();
+    let from_event = std::env::var_os(ENV_FROM_EVENT).is_some();
+    let after_install = std::env::var_os(ENV_AFTER_INSTALL).is_some();
+    let is_foreground = !background && !from_event;
 
-    // 先检查是否已安装，避免未安装仓库空建 multi/ 和 daemon.lock。
+    // 先检查是否已安装及是否停用，避免未安装/停用仓库空建 multi/ 和 daemon.lock。
     let (initial_cfg, installed) = Config::load_with_installed(repo)?;
     if !installed || initial_cfg.remote.is_none() {
+        if is_foreground {
+            return err(
+                "not_installed",
+                "还没有配置远端（aigit-multi.remote）：先运行 aigit multi install <远端>",
+            );
+        }
+        return Ok(());
+    }
+    if initial_cfg.paused {
+        if is_foreground {
+            return err("paused", "多机同步已停用；要恢复请运行 aigit multi start");
+        }
         return Ok(());
     }
 
     let Some(mut daemon_lock) = acquire_daemon_lock(repo, from_event)? else {
+        if is_foreground {
+            match read_daemon_pid_with_retry(repo) {
+                Some(pid) => eprintln!("aigit-multi：同步程序已在运行（PID {pid}）"),
+                None => eprintln!("aigit-multi：同步程序已在运行"),
+            }
+        }
         return Ok(());
     };
     write_daemon_pid(&daemon_lock);
 
-    let Some(mut ctx) = init_daemon_ctx(repo, initial_cfg) else {
+    let Some(mut ctx) = init_daemon_ctx(repo, initial_cfg, after_install) else {
         return Ok(());
     };
 
-    run_daemon_round(repo, &mut ctx);
-    if exe_changed(&ctx.exe_watch) {
-        return exit_for_upgrade(repo);
+    if is_foreground {
+        let remote = ctx.cfg.remote.as_deref().unwrap_or("");
+        eprintln!(
+            "aigit-multi：同步程序已启动（远端 {remote}，每 {} 秒问一次远端，按 Ctrl-C 退出）",
+            ctx.cfg.poll_interval
+        );
+    }
+
+    if !ctx.skip_initial_round {
+        run_daemon_round(repo, &mut ctx);
+        if exe_changed(&ctx.exe_watch) {
+            return exit_for_upgrade(repo);
+        }
     }
 
     loop {
         match wait_for_next(repo, &mut ctx) {
-            WaitEvent::ConfigStop => return Ok(()),
+            WaitEvent::ConfigStop => {
+                set_daemon_meta(repo, None, None);
+                return Ok(());
+            }
             WaitEvent::Run { woke_by_local } => {
                 if exe_changed(&ctx.exe_watch) {
                     return exit_for_upgrade(repo);
@@ -121,32 +158,41 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
                     run_daemon_round(repo, &mut ctx);
                     continue;
                 }
-                set_daemon_version(repo, None);
+                set_daemon_meta(repo, None, None);
                 return Ok(());
             }
         }
     }
 }
 
-fn init_daemon_ctx(repo: &Repo, initial_cfg: Config) -> Option<DaemonCtx> {
-    // 拿锁后用 ConfigWatch 重新读取，防止拿锁期间配置已被卸载/删掉却把旧配置缓成新戳。
+fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Option<DaemonCtx> {
+    // 拿锁后用 ConfigWatch 重新读取，防止拿锁期间配置已被卸载/停用却把旧配置缓成新戳。
     let mut cfg_watch = ConfigWatch::new(&repo.common_dir);
     let Ok(reloaded) = cfg_watch
         .get_or_load(|| Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo)));
     let cfg = match reloaded.clone() {
-        Ok((new_cfg, installed)) if installed && new_cfg.remote.is_some() => new_cfg,
+        Ok((new_cfg, installed)) if installed && new_cfg.remote.is_some() && !new_cfg.paused => {
+            new_cfg
+        }
         Ok(_) => return None,
         Err(_) => initial_cfg,
     };
     let version = crate::current_version();
-    set_daemon_version(repo, Some(&version));
+    set_daemon_meta(repo, Some(&version), Some(std::process::id()));
     let exe_watch = platform::ExeWatch::for_current_exe();
+
+    let (skip_initial_round, installed_cursor) =
+        check_after_install_skip(repo, &cfg, after_install);
 
     let now_inst = Instant::now();
     let mut poll_center = CenterConn::new_no_runner(&repo.common_dir);
     let (cursor, last_center_error, stream_backoff, next_center_check) =
         match poll_center.main_info(true) {
-            Ok(m) => (m.last_event, None, Duration::ZERO, now_inst),
+            Ok(m) => {
+                // 刚装完跳过首轮时保留安装第一轮开头时的事件游标，避免安装后瞬间的并发事件被漏掉。
+                let cur = installed_cursor.map_or(m.last_event, |c| c.min(m.last_event));
+                (cur, None, Duration::ZERO, now_inst)
+            }
             Err(e) => {
                 log_daemon(repo, &format!("连不上本机中心：{}", e.message));
                 record_center_error(repo, &cfg, &e.message, &version);
@@ -171,7 +217,33 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config) -> Option<DaemonCtx> {
         consecutive_errors: 0,
         push_deferred: false,
         last_local_activity: now_inst,
+        skip_initial_round,
     })
+}
+
+/// 刚由 `install` 完成第一轮同步后拉起常驻时，若上一轮已完整成功且无欠推，跳过启动瞬间的冗余首轮。
+fn check_after_install_skip(repo: &Repo, cfg: &Config, after_install: bool) -> (bool, Option<i64>) {
+    if !after_install {
+        return (false, None);
+    }
+    let Some(remote) = cfg.remote.as_deref() else {
+        return (false, None);
+    };
+    let Ok(Some(st)) = State::read(&repo.state_path()) else {
+        return (false, None);
+    };
+    let ok_last = st
+        .last_round
+        .as_ref()
+        .is_some_and(|lr| lr.remote == remote && lr.ok && lr.peer_errors.is_empty());
+    let Some(fp) = st.fingerprint.as_ref().filter(|fp| fp.remote == remote) else {
+        return (false, None);
+    };
+    if ok_last && !st.push_deferred {
+        (true, Some(fp.last_event))
+    } else {
+        (false, None)
+    }
 }
 
 fn exe_changed(watch: &Option<ExeWatch>) -> bool {
@@ -180,7 +252,7 @@ fn exe_changed(watch: &Option<ExeWatch>) -> bool {
 
 fn exit_for_upgrade(repo: &Repo) -> Result<()> {
     log_daemon(repo, EXE_CHANGED_LOG);
-    set_daemon_version(repo, None);
+    set_daemon_meta(repo, None, None);
     Ok(())
 }
 
@@ -277,7 +349,7 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
         Ok((new_cfg, installed)) => {
             ctx.config_error = None;
             ctx.cfg = new_cfg;
-            if !installed || ctx.cfg.remote.is_none() {
+            if !installed || ctx.cfg.remote.is_none() || ctx.cfg.paused {
                 ConfigCheck::Stop
             } else {
                 ConfigCheck::Reloaded
@@ -374,7 +446,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
             if let Some(msg) = &ctx.config_error {
                 record_error_unlocked(repo, &ctx.cfg, "config", msg, &ctx.version);
             } else {
-                ensure_daemon_version_unlocked(repo, &ctx.version);
+                ensure_daemon_meta_unlocked(repo, &ctx.version, Some(std::process::id()));
             }
         }
         Err(e) => {
@@ -392,7 +464,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
             if let Ok(Some(st)) = State::read(&repo.state_path()) {
                 ctx.push_deferred |= st.push_deferred;
             }
-            ensure_daemon_version_unlocked(repo, &ctx.version);
+            ensure_daemon_meta_unlocked(repo, &ctx.version, Some(std::process::id()));
         }
     }
 }

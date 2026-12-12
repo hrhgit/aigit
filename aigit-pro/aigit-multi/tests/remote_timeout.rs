@@ -374,6 +374,7 @@ fn daemon_backs_off_on_timeout_and_recovers_when_remote_returns() {
     let cluster = Cluster::new("daemon-timeout", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    a.config_unset("aigit-multi.paused");
     let ssh = FakeSsh::create(&cluster.root);
     let ssh_url = FakeSsh::remote_url(&cluster.remote);
     a.inner
@@ -435,6 +436,8 @@ fn panic_cleanup_stops_detached_and_direct_daemons_with_zero_residuals() {
         let (ma, mb) = (&c.machines[0], &c.machines[1]);
         ma.install_origin();
         mb.install_origin();
+        ma.config_unset("aigit-multi.paused");
+        mb.config_unset("aigit-multi.paused");
         ma.config("aigit-multi.idleExit", "180");
         mb.config("aigit-multi.idleExit", "180");
         captured_roots = c.all_roots();
@@ -504,6 +507,7 @@ fn remote_command_counts_merge_fetches_and_avoid_duplicate_ask() {
         vec!["ls-remote", "push", "ls-remote"],
         "1st install should skip redundant fetch main and 2nd ask: {inst_a:?}"
     );
+    a.stop_sync();
     a.config("aigit-multi.pushInterval", "0");
     let inst_b = trace_remote_cmds(b, &cluster.root, "inst-b", &["install", "origin", "--json"]);
     assert_eq!(
@@ -511,6 +515,7 @@ fn remote_command_counts_merge_fetches_and_avoid_duplicate_ask() {
         vec!["ls-remote", "fetch", "push", "ls-remote"],
         "2nd install should fetch peer manifest once without duplicate ask: {inst_b:?}"
     );
+    b.stop_sync();
     b.config("aigit-multi.pushInterval", "0");
     g.install_origin();
 

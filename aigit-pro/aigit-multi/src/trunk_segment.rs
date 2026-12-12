@@ -3,54 +3,13 @@
 //! 归属规则复用 `crate::is_own_change`；本文件是全包唯一一处识别
 //! `Aigit-Multi-Yield: <机器号>` 与分类 `merge-base..local_main` 第一父提交线的地方。
 
+pub use crate::yield_msg::{
+    YIELD_TRAILER_KEY, format_file_list, format_yield_message, is_own_yield_message, yield_machine,
+};
 use crate::{CenterConn, Error, Repo, Result, err, is_own_change, short_id};
 use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// 同步程序让路退回的识别行键名。
-pub const YIELD_TRAILER_KEY: &str = "Aigit-Multi-Yield";
-
-/// 从排队说明或提交说明里识别 `Aigit-Multi-Yield: <机器号>`（全包唯一一处）。
-pub fn yield_machine(message: &str) -> Option<&str> {
-    let prefix = "Aigit-Multi-Yield: ";
-    message.lines().map(str::trim_end).find_map(|line| {
-        let val = line.strip_prefix(prefix)?.trim();
-        (!val.is_empty()).then_some(val)
-    })
-}
-
-/// 判断一段说明文字是否带有本机的让路退回标记。
-pub fn is_own_yield_message(message: &str, self_machine: &str) -> bool {
-    yield_machine(message) == Some(self_machine)
-}
-
-/// 格式化文件名列表（去重排序，最多列 `max` 个，超出写 `等 N 个`）。
-pub fn format_file_list(files: &[String], max: usize) -> String {
-    let unique: Vec<&str> = files
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    if unique.is_empty() {
-        return "相关文件".to_string();
-    }
-    let shown = unique[..unique.len().min(max)].join("、");
-    if unique.len() > max {
-        format!("{shown} 等 {} 个", unique.len())
-    } else {
-        shown
-    }
-}
-
-/// 构造抢输让路退回的提交说明（第一行给人看，最后一行给同步程序认）。
-pub fn format_yield_message(conflicts: &[String], self_machine: &str) -> String {
-    let files = format_file_list(conflicts, 5);
-    format!(
-        "让路：和共有主干上先到的落地改了同一处（{files}），本机这几次落地先撤下\n内容没丢，在原来的落地提交里，要的话在新主干上重做。\n{YIELD_TRAILER_KEY}: {self_machine}"
-    )
-}
 
 /// 队列里排着的一条本机让路退回条目（供冲突判断与 `status` 共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,7 +241,8 @@ pub fn handle_conflict(
         )));
     };
 
-    let msg = format_yield_message(conflicts, self_machine);
+    let landings = rolled_back_landings(&segment, &target, base);
+    let msg = format_yield_message(conflicts, &landings, self_machine);
     let req = json!({
         "op": "enqueue",
         "to": target,
@@ -301,6 +261,29 @@ pub fn handle_conflict(
         ))),
         Err(r) => Err(Error::new(r.code, r.message)),
     }
+}
+
+fn rolled_back_landings(segment: &LocalSegment, target: &str, base: &str) -> Vec<String> {
+    let slice = if target == base {
+        &segment.commits[..]
+    } else if let Some(idx) = segment.commits.iter().position(|c| c.sha == target) {
+        &segment.commits[idx + 1..]
+    } else {
+        &segment.commits[..]
+    };
+    let live: Vec<String> = slice
+        .iter()
+        .filter(|c| matches!(c.kind, SegmentCommitKind::OwnLanding { live: true, .. }))
+        .map(|c| c.sha.clone())
+        .collect();
+    if !live.is_empty() {
+        return live;
+    }
+    slice
+        .iter()
+        .filter(|c| matches!(c.kind, SegmentCommitKind::OwnLanding { .. }))
+        .map(|c| c.sha.clone())
+        .collect()
 }
 
 fn choose_rollback_target(
@@ -513,37 +496,6 @@ fn format_main_conflict(branch: &str, conflicts: &[String], others: &[&SegmentCo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn yield_message_format_and_recognition() {
-        let conflicts = vec!["b.txt".into(), "a.txt".into(), "a.txt".into()];
-        let msg = format_yield_message(&conflicts, "m-123");
-        assert_eq!(
-            msg,
-            "让路：和共有主干上先到的落地改了同一处（a.txt、b.txt），本机这几次落地先撤下\n\
-             内容没丢，在原来的落地提交里，要的话在新主干上重做。\n\
-             Aigit-Multi-Yield: m-123"
-        );
-        assert!(is_own_yield_message(&msg, "m-123"));
-        assert!(!is_own_yield_message(&msg, "m-other"));
-
-        // 内核拼上 Aigit-Rollback 末段后仍能被同一函数认出。
-        let committed = format!(
-            "{msg}\n\nAigit-Rollback: 11111111\nAigit-Rollback-Upto: 22222222\nAigit-Revert: 33333333\n"
-        );
-        assert!(is_rollback_commit(&committed));
-        assert!(is_own_yield_message(&committed, "m-123"));
-        assert!(!is_rollback_commit(&msg));
-    }
-
-    #[test]
-    fn file_list_truncates_past_five() {
-        let many: Vec<String> = (1..=7).map(|i| format!("f{i}.txt")).collect();
-        assert_eq!(
-            format_file_list(&many, 5),
-            "f1.txt、f2.txt、f3.txt、f4.txt、f5.txt 等 7 个"
-        );
-    }
 
     #[test]
     fn path_overlap_handles_exact_and_dir_file_conflicts() {

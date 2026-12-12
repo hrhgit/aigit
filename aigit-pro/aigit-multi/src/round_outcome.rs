@@ -1,7 +1,11 @@
 //! 一轮同步的选项与结果输出（JSON 与人类可读文字）。
 
+use crate::manifest::{self, ParsedManifest};
+use crate::refs;
 use crate::trunk::Relation;
+use crate::{Repo, Result};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// 一轮的运行选项。
 #[derive(Debug, Clone, Copy, Default)]
@@ -30,6 +34,8 @@ pub struct RoundOutcome {
     pub push_deferred: bool,
     pub trunk_relation: Option<Relation>,
     pub remote_machines: usize,
+    pub active_machines: usize,
+    pub forgotten_machines: usize,
     pub received: usize,
     pub closed: usize,
     pub waiting: usize,
@@ -56,6 +62,8 @@ impl RoundOutcome {
             "push_deferred": self.push_deferred,
             "trunk_relation": self.trunk_relation.map(Relation::as_str),
             "remote_machines": self.remote_machines,
+            "active_machines": self.active_machines,
+            "forgotten_machines": self.forgotten_machines,
             "received": self.received,
             "closed": self.closed,
             "waiting": self.waiting,
@@ -85,4 +93,38 @@ impl RoundOutcome {
             )
         }
     }
+}
+
+/// 统计远端当前在场（`seen`）机器里的 `(活跃台数含本机, 已注销台数)`，与 `status` 口径完全一致。
+pub(crate) fn count_remote_machines(
+    repo: &Repo,
+    remote_name: &str,
+    versions: bool,
+) -> Result<(usize, usize)> {
+    if !versions {
+        return Ok((0, 0));
+    }
+    let seen_prefix = refs::local_seen_machines_prefix(remote_name);
+    let seen: BTreeSet<String> = repo
+        .list_refs(&seen_prefix)?
+        .into_keys()
+        .filter_map(|r| refs::parse_prefixed_machine(&seen_prefix, &r).map(str::to_string))
+        .collect();
+    let acc_prefix = refs::local_remote_machines_prefix(remote_name);
+    let mut active = 0usize;
+    let mut forgotten = 0usize;
+    for (refname, oid) in repo.list_refs(&acc_prefix)? {
+        let Some(mid) = refs::parse_prefixed_machine(&acc_prefix, &refname) else {
+            continue;
+        };
+        if !seen.contains(mid) {
+            continue;
+        }
+        match manifest::read_commit(repo, &oid) {
+            Ok(ParsedManifest::Forgotten(_)) => forgotten += 1,
+            Ok(_) => active += 1,
+            Err(_) => {}
+        }
+    }
+    Ok((active, forgotten))
 }

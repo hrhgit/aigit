@@ -1,7 +1,7 @@
 //! `aigit-multi`：多机同步插件命令行入口（命令分发）。
 
 use aigit_multi::{
-    REGISTER_POINTS, Repo, Result, daemon, err, events, forget,
+    REGISTER_POINTS, Repo, Result, control, daemon, err, events, forget,
     install::{self, InstallOpts},
     status, uninstall,
 };
@@ -56,7 +56,11 @@ enum Cmd {
     },
     #[command(about = uninstall_about())]
     Uninstall,
-    /// 运行同步程序（默认常驻并在闲置 idleExit 秒后退出；加 --once 走一轮即退）
+    /// 暂停多机同步并等常驻同步程序退出（保留配置与远端身份，运行 start 恢复）
+    Stop,
+    /// 恢复多机同步并启动后台常驻同步程序
+    Start,
+    /// 运行同步程序（默认前台常驻；加 --once 走一轮即退）
     Run {
         /// 只走一轮就退出
         #[arg(long)]
@@ -106,6 +110,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         Cmd::Uninstall => {
             let (val, text) = uninstall::uninstall(&repo)?;
+            cli.global.say(val, text);
+        }
+        Cmd::Stop => {
+            let (val, text) = control::stop(&repo)?;
+            cli.global.say(val, text);
+        }
+        Cmd::Start => {
+            let (val, text) = control::start(&repo)?;
             cli.global.say(val, text);
         }
         Cmd::Run { once } => {

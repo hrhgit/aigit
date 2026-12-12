@@ -48,6 +48,12 @@ pub struct LastRound {
     pub error_since: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_errors: Vec<PeerError>,
+    /// 本轮写完时的共有主干提交号快照（供 `status` 在一轮进行中展示自洽的上一轮快照）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_main: Option<String>,
+    /// 本轮写完时的 `synced_shared` 提交号快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_shared: Option<String>,
 }
 
 /// 对端机器“上次把哪份现状单用到中心里”的记录。
@@ -109,6 +115,9 @@ pub struct State {
     /// 当前在跑的常驻同步程序的版本串（`aigit-multi --version`）；启动拿锁后写入，退出时清空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
+    /// 当前在跑的常驻同步程序的进程号（Windows 无法读被排他锁住的 `daemon.lock` 时的跨平台回退）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
 }
 
 impl State {
@@ -132,8 +141,17 @@ impl State {
         Ok(())
     }
 
-    /// 记录一次成功的一轮：清掉离线、进行中标记与远端错误（保留对端机器单独出错列表）。
-    pub fn record_ok(&mut self, remote: &str, at: i64, ms: u64, peer_errors: Vec<PeerError>) {
+    /// 记录一次成功的一轮：清掉离线、进行中标记与远端错误（保留对端机器单独出错列表），
+    /// 并同步写入本轮结束时的主干快照（`shared_main` 与 `synced_shared`）。
+    pub fn record_ok_with_snapshot(
+        &mut self,
+        remote: &str,
+        at: i64,
+        ms: u64,
+        peer_errors: Vec<PeerError>,
+        shared_main: Option<String>,
+        synced_shared: Option<String>,
+    ) {
         self.last_round = Some(LastRound {
             remote: remote.to_string(),
             at,
@@ -143,9 +161,22 @@ impl State {
             error: None,
             error_since: None,
             peer_errors,
+            shared_main,
+            synced_shared,
         });
         self.offline_since = None;
         self.round_started_at = None;
+    }
+
+    /// 记录一次成功的一轮：清掉离线、进行中标记与远端错误（保留对端机器单独出错列表）。
+    pub fn record_ok(&mut self, remote: &str, at: i64, ms: u64, peer_errors: Vec<PeerError>) {
+        let synced = self.synced_shared_for(remote).map(str::to_string);
+        let prev_shared = self
+            .last_round
+            .as_ref()
+            .filter(|lr| lr.remote == remote)
+            .and_then(|lr| lr.shared_main.clone());
+        self.record_ok_with_snapshot(remote, at, ms, peer_errors, prev_shared, synced);
     }
 
     /// 记录一次连不上或超时的失败：按 `code`（`offline` / `timeout`）记错码，同远端保留 `offline_since`。
@@ -158,6 +189,12 @@ impl State {
         message: String,
     ) {
         let same_remote = self.last_round.as_ref().is_some_and(|r| r.remote == remote);
+        let (prev_shared, prev_synced) = if same_remote {
+            let lr = self.last_round.as_ref().expect("checked");
+            (lr.shared_main.clone(), lr.synced_shared.clone())
+        } else {
+            (None, None)
+        };
         if !same_remote || self.offline_since.is_none() {
             self.offline_since = Some(at);
         }
@@ -171,6 +208,9 @@ impl State {
             error: Some(message),
             error_since: Some(prev_since),
             peer_errors: Vec::new(),
+            shared_main: prev_shared,
+            synced_shared: prev_synced
+                .or_else(|| self.synced_shared_for(remote).map(str::to_string)),
         });
         self.round_started_at = None;
     }
@@ -182,6 +222,13 @@ impl State {
 
     /// 记录一次非离线的失败（如 `auth`、`refs_refused`、`remote_error`、`config`、`changed`）。
     pub fn record_error(&mut self, remote: &str, at: i64, ms: u64, code: &str, message: String) {
+        let same_remote = self.last_round.as_ref().is_some_and(|r| r.remote == remote);
+        let (prev_shared, prev_synced) = if same_remote {
+            let lr = self.last_round.as_ref().expect("checked");
+            (lr.shared_main.clone(), lr.synced_shared.clone())
+        } else {
+            (None, None)
+        };
         let prev_since = self.same_error_since(remote, code).unwrap_or(at);
         self.offline_since = None;
         self.last_round = Some(LastRound {
@@ -193,6 +240,9 @@ impl State {
             error: Some(message),
             error_since: Some(prev_since),
             peer_errors: Vec::new(),
+            shared_main: prev_shared,
+            synced_shared: prev_synced
+                .or_else(|| self.synced_shared_for(remote).map(str::to_string)),
         });
         self.round_started_at = None;
     }
