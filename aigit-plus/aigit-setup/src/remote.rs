@@ -238,57 +238,48 @@ pub(crate) fn plan_remote(ctx: &RepoContext, raw: &str) -> Result<RemotePlan> {
     }
 
     // 3. 是地址：目标远端名固定为 origin；已存在且地址不同则停下不覆盖。
+    plan_origin_address(ctx, trimmed)
+}
+
+fn plan_origin_address(ctx: &RepoContext, url: &str) -> Result<RemotePlan> {
     let existing_origin = match &ctx.git {
         Some(git) => get_remote_url(git, "origin")?,
         None => None,
     };
-    let cmd = format!("git remote add origin {trimmed}");
-    match existing_origin {
-        None => {
-            let rec = StepRecord::simple("remote", "remote", "origin", StepStatus::Planned, cmd)
-                .with_affects(vec![".git/config (remote.origin)".into()]);
-            Ok(RemotePlan {
-                remote_name: "origin".into(),
-                step: Some(PlannedStep {
-                    record: rec,
-                    action: Some(Action::AddOriginRemote(trimmed.to_string())),
-                    disclose_global: false,
-                }),
-            })
-        }
-        Some(existing) if same_remote_url(&existing, trimmed) => {
-            let rec = StepRecord::simple("remote", "remote", "origin", StepStatus::Skip, cmd)
-                .with_note(Some("远端 origin 已指向同一地址，跳过".into()));
-            Ok(RemotePlan {
-                remote_name: "origin".into(),
-                step: Some(PlannedStep {
-                    record: rec,
-                    action: None,
-                    disclose_global: false,
-                }),
-            })
-        }
-        Some(existing) => {
-            let rec = StepRecord::simple("remote", "remote", "origin", StepStatus::Blocked, cmd)
+    let cmd = format!("git remote add origin {url}");
+    let (rec, action) = match existing_origin {
+        None => (
+            StepRecord::simple("remote", "remote", "origin", StepStatus::Planned, cmd)
+                .with_affects(vec![".git/config (remote.origin)".into()]),
+            Some(Action::AddOriginRemote(url.to_string())),
+        ),
+        Some(existing) if same_remote_url(&existing, url) => (
+            StepRecord::simple("remote", "remote", "origin", StepStatus::Skip, cmd)
+                .with_note(Some("远端 origin 已指向同一地址，跳过".into())),
+            None,
+        ),
+        Some(existing) => (
+            StepRecord::simple("remote", "remote", "origin", StepStatus::Blocked, cmd)
                 .with_error(
                     Some("remote_conflict".into()),
                     Some(format!(
-                        "远端 origin 已存在且地址为 `{existing}`，与 `{trimmed}` 不同；已停止，未覆盖"
+                        "远端 origin 已存在且地址为 `{existing}`，与 `{url}` 不同；已停止，未覆盖"
                     )),
                     Some(format!(
-                        "如要沿用现有 origin，请运行 aigit setup --remote origin；如要换地址，请先运行 git remote set-url origin {trimmed}，或用 git remote add <新远端名> {trimmed} 后再传 --remote <新远端名>"
+                        "如要沿用现有 origin，请运行 aigit setup --remote origin；如要换地址，请先运行 git remote set-url origin {url}，或用 git remote add <新远端名> {url} 后再传 --remote <新远端名>"
                     )),
-                );
-            Ok(RemotePlan {
-                remote_name: "origin".into(),
-                step: Some(PlannedStep {
-                    record: rec,
-                    action: None,
-                    disclose_global: false,
-                }),
-            })
-        }
-    }
+                ),
+            None,
+        ),
+    };
+    Ok(RemotePlan {
+        remote_name: "origin".into(),
+        step: Some(PlannedStep {
+            record: rec,
+            action,
+            disclose_global: false,
+        }),
+    })
 }
 
 /// 执行 `git remote add origin <url>`（幂等；若已存在不同地址则报 `remote_conflict`）。
