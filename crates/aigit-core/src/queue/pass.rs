@@ -6,7 +6,7 @@
 //! 3. If every required check said `pass` on the candidate or version, atomically
 //!    advance `refs/aigit/main`, reconcile, and restart from the head of the queue.
 //! 4. Otherwise leave the entry in line.
-use super::candidate::{self, ActiveEntry, BuildOutcome};
+use super::candidate::{self, BuildOutcome, Entry};
 use super::state::{End, end_entry};
 use super::{Kind, required_checks, verdicts};
 use crate::error::{Error, Result};
@@ -15,7 +15,7 @@ use crate::store::{MAIN, Store, event, failpoint, parsed, rows, test_pause};
 use rusqlite::params;
 use serde_json::json;
 
-type RawActiveRow = (
+type RawRow = (
     i64,
     String,
     String,
@@ -30,16 +30,22 @@ type RawActiveRow = (
     Option<String>,
 );
 
-fn load_active(store: &Store) -> Result<Vec<ActiveEntry>> {
-    let sql = "SELECT id, kind, change_id, version, reverts, target, upto, who,
+pub(super) fn entries(
+    store: &Store,
+    filter: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<Entry>> {
+    let sql = format!(
+        "SELECT id, kind, change_id, version, reverts, target, upto, who,
                       message, files, candidate, main_at
-               FROM queue WHERE outcome IS NULL ORDER BY id";
-    let raw: Vec<RawActiveRow> = rows(&store.db, sql, [])?;
+               FROM queue WHERE {filter} ORDER BY id"
+    );
+    let raw: Vec<RawRow> = rows(&store.db, &sql, args)?;
     let mut out = Vec::with_capacity(raw.len());
     for (id, kind, change, version, reverts, target, upto, who, message, files, cand, main_at) in
         raw
     {
-        out.push(ActiveEntry {
+        out.push(Entry {
             id,
             kind: Kind::parse(&kind)?,
             change,
@@ -51,10 +57,43 @@ fn load_active(store: &Store) -> Result<Vec<ActiveEntry>> {
             message,
             files,
             candidate: cand,
+            verified: None,
             main_at,
         });
     }
     Ok(out)
+}
+
+/// Ask Git about all the waiting commits in one batch on this main.
+fn verify_tips(store: &Store, active: &mut [Entry], main: &str) -> Result<()> {
+    const PREFIX: &str = "refs/aigit/cand/";
+    let names: Vec<_> = active
+        .iter()
+        .filter(|e| e.main_at.as_deref() == Some(main) && e.candidate.is_some())
+        .map(|e| format!("{PREFIX}{}", e.id))
+        .collect();
+    let mut tips = store.git.commit_tips(PREFIX, &names)?;
+    for entry in active {
+        if let Some(cand) = &entry.candidate {
+            entry.verified = tips
+                .remove(&format!("{PREFIX}{}", entry.id))
+                .filter(|c| &c.sha == cand);
+        }
+    }
+    Ok(())
+}
+
+/// Revalidate only the addressed candidate before interpreting a verdict.
+/// Running a full pass here could land with a vote being withdrawn.
+pub(super) fn recheck_target(store: &Store, commit: &str, main: &str) -> Result<()> {
+    let filter = "outcome IS NULL AND (candidate=?1 OR (kind='land' AND version=?1))";
+    let mut tree = None;
+    let mut active = entries(store, filter, [commit])?;
+    verify_tips(store, &mut active, main)?;
+    for mut entry in active {
+        ensure_candidate(store, &mut entry, main, &mut tree)?;
+    }
+    Ok(())
 }
 
 /// Run the pass loop while the caller holds `queue.lock`.
@@ -70,16 +109,18 @@ pub(crate) fn pass_locked(
     // long-lived `Store` (e.g. `aigit events --wait` exiting into `finish()` or
     // `aigit queue wait`) must never bypass a newly added `pre-land` check.
     store.git.rest();
+    store.sync_merge_rules()?;
     let required = required_checks(store)?;
     let mut cur_main = main.to_string();
     let mut main_moved = false;
     let mut land_idx: usize = 0;
 
     loop {
-        let active = load_active(store)?;
+        let mut active = entries(store, "outcome IS NULL", [])?;
         if active.is_empty() {
             break;
         }
+        verify_tips(store, &mut active, &cur_main)?;
         let mut main_tree: Option<String> = None;
         let mut restart = false;
 
@@ -131,12 +172,7 @@ pub(crate) fn pass_locked(
 /// and `record_main`). If a landed revert left its target commit still live, or
 /// a landed candidate failed to settle its own queue entry, end the entry with
 /// error and stop immediately instead of spinning.
-fn guard_landed_progress(
-    store: &Store,
-    entry: &ActiveEntry,
-    cand: &str,
-    cur_main: &str,
-) -> Result<()> {
+fn guard_landed_progress(store: &Store, entry: &Entry, cand: &str, cur_main: &str) -> Result<()> {
     if cur_main != cand {
         return Ok(());
     }
@@ -196,18 +232,13 @@ enum LandStep {
     Errored,
 }
 
-/// Step 1: keep existing candidate if built on `cur_main`, else rebuild it (or end entry).
+/// Step 1: keep an existing candidate only if its complete material still agrees.
 fn ensure_candidate(
     store: &Store,
-    entry: &mut ActiveEntry,
+    entry: &mut Entry,
     cur_main: &str,
     main_tree: &mut Option<String>,
 ) -> Result<Option<String>> {
-    if let Some(cand) = &entry.candidate
-        && entry.main_at.as_deref() == Some(cur_main)
-    {
-        return Ok(Some(cand.clone()));
-    }
     let old_cand = entry.candidate.clone();
     let tree = match main_tree {
         Some(t) => t.as_str(),
@@ -216,7 +247,7 @@ fn ensure_candidate(
             main_tree.insert(t).as_str()
         }
     };
-    let outcome = match candidate::build(store, entry, cur_main, tree) {
+    let outcome = match candidate::evaluate(store, entry, cur_main, tree) {
         Ok(outcome) => outcome,
         Err(error) => {
             end_with_error(store, entry, cur_main, &error)?;
@@ -224,8 +255,36 @@ fn ensure_candidate(
         }
     };
     match outcome {
-        BuildOutcome::Ready(candidate) => {
+        BuildOutcome::Ready(made) => {
             let cand_ref = format!("refs/aigit/cand/{}", entry.id);
+            let verified = entry.verified.take();
+            let ref_checked = verified.is_some();
+            if let Some(cand) = old_cand.as_ref()
+                && entry.main_at.as_deref() == Some(cur_main)
+                && let Some(info) = verified.or_else(|| store.git.commit_info(cand).ok())
+                && info.parents == [cur_main]
+                && info.tree == made.merged.tree
+                && info.author == made.who.ident()
+                && info.message == made.message
+            {
+                // A missing ref can be repaired without changing the commit
+                // or asking for verdicts a second time.
+                if !ref_checked && store.git.ref_commit(&cand_ref)?.as_ref() != Some(cand) {
+                    store
+                        .git
+                        .update_ref(&cand_ref, cand, None, None)?
+                        .require_moved(&cand_ref)?;
+                }
+                return Ok(Some(cand.clone()));
+            }
+            let candidate = match candidate::commit_unique_candidate(store, entry, cur_main, &made)
+            {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    end_with_error(store, entry, cur_main, &error)?;
+                    return Ok(None);
+                }
+            };
             store
                 .git
                 .update_ref(&cand_ref, &candidate, None, None)?
@@ -276,7 +335,7 @@ fn ensure_candidate(
 /// Step 2: reject entry (`reason = "hook"`) if any required check says `fail`.
 fn reject_if_failed(
     store: &Store,
-    entry: &ActiveEntry,
+    entry: &Entry,
     required: &[String],
     cand: &str,
     cur_main: &str,
@@ -303,7 +362,7 @@ fn reject_if_failed(
 /// Step 3: atomically update `refs/aigit/main` to `cand` (dropping `refs/aigit/cand/<id>`).
 fn land_candidate(
     store: &Store,
-    entry: &ActiveEntry,
+    entry: &Entry,
     cand: &str,
     cur_main: &str,
     failpoint_prefix: &str,
@@ -334,7 +393,7 @@ fn land_candidate(
     Ok(LandStep::Landed)
 }
 
-fn end_with_error(store: &Store, entry: &ActiveEntry, cur_main: &str, error: &Error) -> Result<()> {
+fn end_with_error(store: &Store, entry: &Entry, cur_main: &str, error: &Error) -> Result<()> {
     let mut detail = json!({"message": error.message, "code": error.code, "infra": true});
     if !error.data.is_null() {
         detail["data"] = error.data.clone();

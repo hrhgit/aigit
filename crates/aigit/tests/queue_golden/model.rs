@@ -13,6 +13,8 @@ pub struct Scenario {
     pub seed: u64,
     pub name: String,
     pub required: Vec<String>,
+    pub file: Option<String>,
+    pub empty_change: Option<usize>,
     pub merge_rules: Vec<MergeRule>,
     pub steps: Vec<Value>,
     pub obs: Vec<Obs>,
@@ -87,6 +89,21 @@ pub struct Obs {
     pub reverted: Vec<String>,
     pub step_note: String,
     pub used: Option<bool>,
+    #[serde(flatten)]
+    pub rules: Option<RuleObs>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RuleObs {
+    pub union: bool,
+    pub attempts: Vec<i64>,
+    pub built: Vec<Build>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Build {
+    pub commit: String,
+    pub f: Vec<usize>,
 }
 
 pub fn load_scenarios() -> Vec<Scenario> {
@@ -99,5 +116,19 @@ pub fn load_scenarios() -> Vec<Scenario> {
         .map(|(i, l)| serde_json::from_str(l).unwrap_or_else(|e| panic!("line {}: {e}", i + 1)))
         .collect();
     assert!(!out.is_empty(), "{GOLDEN_PATH} is empty");
+    for sc in &out {
+        if let Some(file) = &sc.file {
+            assert_eq!(file, "f", "{}: unknown file fixture", sc.name);
+            assert!(sc.merge_rules.is_empty(), "{}: mixed fixtures", sc.name);
+        }
+        for obs in &sc.obs {
+            assert_eq!(
+                sc.file.is_some(),
+                obs.rules.is_some(),
+                "{}: missing or unexpected rule observations",
+                sc.name
+            );
+        }
+    }
     out
 }

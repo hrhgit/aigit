@@ -14,6 +14,8 @@ Recomputes every trace from scratch using a per-file 3-way merge content model
      `changed_expect` without mutating state.
   5. Every crash annotation actually leaves `ref_main != main`, and every post-step
      observation and mainline commit order match the independent simulation exactly.
+  6. Changes to info/attributes are independent of checks. Recompute candidates and
+     historical outcomes, including candidate contents, attempts and verdict use.
 """
 
 from __future__ import annotations
@@ -23,18 +25,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
-def merge3_tree(base: dict[str, int], ours: dict[str, int], theirs: dict[str, int]) -> dict[str, int] | None:
-    """Per-file 3-way merge; returns None on conflict, merged file map otherwise."""
-    out: dict[str, int] = {}
-    for k in set(base) | set(ours) | set(theirs):
-        b, o, t = base.get(k), ours.get(k), theirs.get(k)
-        v = t if o == b else (o if t == b or o == t else None)
-        if v is None and not (o == b or t == b or o == t):
-            return None
-        if v is not None:
-            out[k] = v
-    return out
+from queue_v3_content import Files, Tree
 
 
 def kind_of_enqueue(st: dict[str, Any]) -> dict[str, Any]:
@@ -65,14 +56,11 @@ def crash_idx(crash: str | None, prefix: str) -> int | None:
 class ContentSim:
     """Independent QueueV3 simulator driven by the concrete file-content 3-way merge model."""
 
-    def __init__(self, required: list[str], rules: list[dict[str, Any]]) -> None:
-        self.rules = rules
-        self.init_tree: dict[str, int] = {}
-        for r in rules:
-            if r["outcome"] == "conflict" and r["kind"] == "land":
-                self.init_tree[f"conflict:{r['change']}"] = 1 if r["main"] is None else 0
-
-        self.trees: dict[str, dict[str, int]] = {"init": dict(self.init_tree)}
+    def __init__(self, required: list[str], files: Files) -> None:
+        self.files = files
+        self.trees: dict[str, Tree] = {"init": dict(self.files.initial)}
+        self.attempts: list[int] = []
+        self.built: list[dict[str, Any]] = []
         self.parents: dict[str, str | None] = {"init": None}
         self.depths: dict[str, int] = {"init": 0}
         self.trailers: dict[str, dict[str, Any] | None] = {"init": None}
@@ -113,23 +101,10 @@ class ContentSim:
             {"entry": self.next_id, "kind": kind, "enqueued": at_, "candidate": None, "main": None}
         )
         self.next_id += 1
+        self.attempts.append(0)
         return "enqueued"
 
-    def version_base_ours(self, ch: int, ver: int) -> tuple[dict[str, int], dict[str, int]]:
-        t0 = dict(self.init_tree)
-        for r in self.rules:
-            if r["kind"] == "land" and r["change"] == ch and r["version"] == ver:
-                if r["outcome"] == "conflict" and r["main"] is None:
-                    vb = {**t0, f"conflict:{ch}": 0}
-                    return vb, {**vb, f"c:{ch}": ver, f"conflict:{ch}": 2}
-                if r["outcome"] == "conflict" and r["main"] is not None:
-                    return t0, {**t0, f"c:{ch}": ver, f"conflict:{ch}": 2}
-                if r["outcome"] == "noop":
-                    return t0, dict(t0)
-                break
-        return t0, {**t0, f"c:{ch}": ver}
-
-    def effective_base(self, ch: int, ver: int, v_base: dict[str, int]) -> dict[str, int]:
+    def effective_base(self, ch: int, ver: int, v_base: Tree) -> Tree:
         rev = set(self.reverted)
         live_prev = [
             l for l in self.landings if l["change"] == ch and l["version"] <= ver and l["commit"] not in rev
@@ -137,10 +112,10 @@ class ContentSim:
         if not live_prev:
             return v_base
         prev = live_prev[-1]
-        lb, lo = self.version_base_ours(prev["change"], prev["version"])
+        lb, lo = self.files.version(prev["change"], prev["version"])
         if lb == v_base:
             return lo
-        moved = merge3_tree(lb, lo, v_base)
+        moved = self.files.merge(lb, lo, v_base)
         return moved if moved is not None else v_base
 
     def commits_between(self, to_c: str, upto_c: str) -> list[str]:
@@ -151,11 +126,11 @@ class ContentSim:
             out.append(c)
         return out
 
-    def merge_kind(self, main_c: str, kind: dict[str, Any]) -> tuple[str, dict[str, int] | None]:
+    def merge_kind(self, main_c: str, kind: dict[str, Any]) -> tuple[str, Tree | None]:
         t_main = self.trees[main_c]
         if kind["kind"] == "land":
-            vb, vo = self.version_base_ours(kind["change"], kind["version"])
-            merged = merge3_tree(self.effective_base(kind["change"], kind["version"], vb), vo, t_main)
+            vb, vo = self.files.version(kind["change"], kind["version"])
+            merged = self.files.merge(self.effective_base(kind["change"], kind["version"], vb), vo, t_main)
             if merged is None:
                 return "conflict", None
             return ("noop" if merged == t_main else "ok"), merged
@@ -164,11 +139,11 @@ class ContentSim:
             if lc in self.reverted:
                 return "noop", t_main
             par = self.parents[lc]
-            t_before = self.trees[par] if par is not None else dict(self.init_tree)
-            merged = merge3_tree(self.trees[lc], t_before, t_main)
+            t_before = self.trees[par] if par is not None else dict(self.files.initial)
+            merged = self.files.merge(self.trees[lc], t_before, t_main)
             return ("conflict", None) if merged is None else ("ok", merged)
         to_c, up_c = kind["to"], kind["upto"]
-        merged = merge3_tree(self.trees[up_c], self.trees[to_c], t_main)
+        merged = self.files.merge(self.trees[up_c], self.trees[to_c], t_main)
         if merged is None:
             return "conflict", None
         seg, rev = set(self.commits_between(to_c, up_c)), set(self.reverted)
@@ -216,7 +191,10 @@ class ContentSim:
     def has_matching_ended(self, kind: dict[str, Any]) -> bool:
         for o in self.ended:
             if o["kind"] == kind and o["main"] == self.db_main:
-                if o["state"] == "noop" or (o["state"] == "rejected" and o["reason"] == "conflict"):
+                outcome, _ = self.merge_kind(self.db_main, kind)
+                if o["state"] == "noop" and outcome == "noop":
+                    return True
+                if o["reason"] == "conflict" and outcome == "conflict":
                     return True
                 if o["state"] == "rejected" and o["reason"] == "hook" and self.has_version_fail(kind):
                     return True
@@ -267,13 +245,11 @@ class ContentSim:
         self.run_pass()
 
     def _ensure_cand(self, e: dict[str, Any], cur_main: str) -> dict[str, Any] | None:
-        if e["candidate"] is not None and e["main"] == cur_main:
+        outcome, merged_tree = self.merge_kind(cur_main, e["kind"])
+        if (e["candidate"] is not None and e["main"] == cur_main and outcome == "ok"
+                and self.trees[e["candidate"]] == merged_tree):
             return e
         self.del_commit_verdicts(e["candidate"])
-        if e["kind"]["kind"] == "revert" and e["kind"]["reverts"] in self.reverted:
-            self._record_ended(e, "noop", cur_main)
-            return None
-        outcome, merged_tree = self.merge_kind(cur_main, e["kind"])
         if outcome == "conflict":
             self._record_ended(e, "rejected", cur_main, reason="conflict")
             return None
@@ -282,6 +258,10 @@ class ContentSim:
             return None
         assert merged_tree is not None
         cand = mk_cand_label(self.depths[cur_main], e["entry"], e["kind"], self.depths)
+        assert cand not in self.trees, f"symbolic candidate reused for another build: {cand}"
+        self.attempts[e["entry"] - 1] += 1
+        if self.files.shared:
+            self.built.append({"commit": cand, "f": list(merged_tree["f"])})
         self.trees[cand] = merged_tree
         self.parents[cand] = cur_main
         self.depths[cand] = self.depths[cur_main] + 1
@@ -354,11 +334,7 @@ class ContentSim:
 
     def _make_ext_commit(self, eid: int, base: str) -> str:
         ext_c = f"ext:{eid}"
-        t = {**self.trees[base], f"ext:{eid}": eid}
-        for r in self.rules:
-            if r["outcome"] == "conflict" and r["kind"] == "land" and r["main"] == ext_c:
-                t[f"conflict:{r['change']}"] = 1
-        self.trees[ext_c] = t
+        self.trees[ext_c] = self.files.external(self.trees[base], eid)
         self.parents[ext_c] = base
         self.depths[ext_c] = self.depths[base] + 1
         self.trailers[ext_c] = None
@@ -375,8 +351,11 @@ class ContentSim:
         if (cb := crash_idx(crash, "pass_before_at:")) is not None:
             self.run_pass(cb)
             return "crashed:" + ("closed" if kind["kind"] == "land" and kind["change"] in self.closed else "enqueued")
-        self.run_pass()
+        if not self.files.shared:
+            self.run_pass()
         note = self.mutate_enqueue(kind, st["at"])
+        if self.files.shared and note not in ("enqueued", "already_queued", "replaced"):
+            return note
         if (ca := crash_idx(crash, "pass_at:")) is not None:
             self.run_pass(ca)
             return "crashed:" + note
@@ -419,7 +398,16 @@ class ContentSim:
         if (cb := crash_idx(crash, "pass_before_at:")) is not None:
             self.run_pass(cb)
             return "crashed:verdict", self.is_active_verdict_target(commit)
-        self.run_pass()
+        if self.files.shared:
+            for i, e in enumerate(self.wanted):
+                if e["candidate"] == commit:
+                    self.wanted.pop(i)
+                    refreshed = self._ensure_cand(e, self.db_main)
+                    if refreshed is not None:
+                        self.wanted.insert(i, refreshed)
+                    break
+        else:
+            self.run_pass()
         used = self.is_active_verdict_target(commit)
         if self.is_verdict_target(commit):
             if dec is None:
@@ -452,6 +440,7 @@ class ContentSim:
     def step(self, st: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         """Execute one step, returning (expected_obs, replayability_warnings)."""
         warnings: list[str] = []
+        self.built = []
         before_cands = {e["entry"]: (e["candidate"], e["main"]) for e in self.wanted}
         op, crash, used = st["op"], st.get("crash"), None
         if op == "enqueue":
@@ -466,7 +455,13 @@ class ContentSim:
             note = self._step_advance(st)
         elif op == "set_checks":
             self.required, note = list(st["required"]), "ok"
-        elif op == "reconcile":
+        elif op == "set_union" and self.files.shared:
+            self.files.union, note = st["on"], "ok"
+        elif op == "queue":
+            self.reconcile()
+            self.run_pass()
+            note = "ok"
+        elif op in ("reconcile", "main"):
             if self.ref_chain == self.db_chain:
                 note = "noop"
             else:
@@ -500,13 +495,16 @@ class ContentSim:
             })
         ended_obs = [{**{k: v for k, v in o.items() if k != "kind"}, **o["kind"]} for o in self.ended]
         rev = set(self.reverted)
-        return {
+        obs = {
             "main": self.db_main, "ref_main": self.ref_main,
             "required": list(self.required), "closed": list(self.closed),
             "queue": q_obs, "ended": ended_obs,
             "landings": [{**l, "reverted": l["commit"] in rev} for l in self.landings],
             "reverted": list(self.reverted), "step_note": note, "used": used,
         }
+        if self.files.shared:
+            obs.update(union=self.files.union, attempts=list(self.attempts), built=self.built)
+        return obs
 
 
 def check_invariants(sim: ContentSim, ctx: str, errors: list[str]) -> None:
@@ -547,7 +545,8 @@ def verify_file(path: Path) -> tuple[int, int, list[str]]:
             if len(steps) != len(obs_list):
                 errors.append(f"{name} (line {lineno}): steps/obs length mismatch")
                 continue
-            sim = ContentSim(sc["required"], sc["merge_rules"])
+            files = Files(sc["merge_rules"], sc.get("file"), sc.get("empty_change"))
+            sim = ContentSim(sc["required"], files)
             closed_lands: dict[int, set[str]] = {}
             for idx, (st, recorded) in enumerate(zip(steps, obs_list)):
                 total_steps += 1

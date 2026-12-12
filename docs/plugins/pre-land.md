@@ -32,7 +32,7 @@
 | `entry` | 这条条目在队列里的号 |
 | `machine` | 这个中心的机器号 |
 | `kind` | 条目种类：`land`、`revert` 或 `rollback` |
-| `attempt` | 这条条目做过几次候选（主干变动重做候选才加一，重问不加） |
+| `attempt` | 这条条目做过几次候选（主干、版本或合并规则变化导致重做候选时加一，沿用原候选或重问不加） |
 | `stage` | 固定为 `"land"` |
 | `tree` | 候选的树 |
 | `to`、`landings` | 只在退回到某个提交（`rollback`）时有：`to` 是要退到的提交，`landings` 是这次撤回的各次落地。这时条目不属于哪个改动：`change.id`、`version` 是空的，`labels` 是 `{}`，`base` 是入队时的主干（`upto`），`who` 和 `change.who` 是发起退回的一方 |
@@ -58,6 +58,8 @@
 - 标准输出是带 `decision` 的 JSON 对象时，按 `decision` 算：只认 `allow`、`deny`、`pending` 三个值，别的值、非法 `about` 或答 `allow`/`pending` 却退出非 0，一律按环境故障（`bad_answer`）不放行。
 
 ## 规则与故障
+
+检查以收到的候选提交或版本提交为准。即使主干没有前进，改合并规则也会使候选失效。回话时只认原提交，原候选已被替换或结束时，迟到的放行、拒绝和等待均不能控制新候选。只改了无关规则且提交材料没变时，保留候选和已有结论。
 
 - **检查程序标识（`by`）**：在所有 JSON（队列的 `checks`、`detail`、`waiting`/`rejected` 事件、`queue_alarms`、`hook_infra`）里，`hooks/pre-land` 的 `by` 都是 `"pre-land"`，登记的插件的 `by` 是插件名（如 `"bigfile"`）。
 - 登记了几个检查程序时按配置顺序一个一个问（`hooks/pre-land` 最先），前一个放行才问下一个。重问（`aigit.reaskAfter`）和 `aigit queue retry` 只撤/重问说了 `pending` 的检查程序（`queue retry` 只撤每条 `pending` 结论各自所指对象上的 `pending`，不动同一检查程序在另一对象上或别的检查程序已有的 `pass`/`fail`）。

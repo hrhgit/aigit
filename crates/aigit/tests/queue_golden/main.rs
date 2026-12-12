@@ -6,6 +6,7 @@ mod common;
 mod model;
 mod observe;
 mod replay;
+mod rules;
 
 use model::{Scenario, load_scenarios};
 use replay::Replay;
@@ -23,7 +24,7 @@ fn replay_scenario(idx: usize, sc: &Scenario) {
             "scenario #{idx} ({}, seed={}) step {step_idx} st={st}",
             sc.name, sc.seed
         );
-        replay.exec_step(st, expected, &ctx);
+        replay.exec_step(st, &ctx);
         replay.verify_step(st, expected, &ctx);
     }
     if let Some(last) = sc.obs.last() {
@@ -34,27 +35,45 @@ fn replay_scenario(idx: usize, sc: &Scenario) {
 // 162. Lean QueueV3 模型生成的对照轨迹在真程序上逐步重放，每步队列、候选、结论、结局与主干次序完全一致。
 #[test]
 fn queue_v3_golden_traces_match_kernel() {
-    let scenarios = load_scenarios();
-    let total_steps: usize = scenarios.iter().map(|s| s.steps.len()).sum();
+    replay_traces(false, 31, 273);
+}
+
+#[test]
+fn queue_v3_changing_rules_match_kernel() {
+    replay_traces(true, 20, 185);
+}
+
+fn replay_traces(shared: bool, min_traces: usize, min_steps: usize) {
+    let scenarios: Vec<_> = load_scenarios()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, sc)| sc.file.is_some() == shared)
+        .collect();
+    let total_steps: usize = scenarios.iter().map(|(_, sc)| sc.steps.len()).sum();
     assert!(
-        scenarios.len() >= 31,
-        "expected at least 31 traces, got {}",
-        scenarios.len()
+        scenarios.len() >= min_traces,
+        "expected at least {min_traces} traces"
     );
     assert!(
-        total_steps >= 273,
-        "expected at least 273 steps, got {total_steps}"
+        total_steps >= min_steps,
+        "expected at least {min_steps} steps, got {total_steps}"
     );
 
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
-    std::thread::scope(|scope| {
-        for w in 0..workers {
-            let list = &scenarios;
-            scope.spawn(move || {
-                for (idx, sc) in list.iter().enumerate().filter(|(i, _)| i % workers == w) {
-                    replay_scenario(idx, sc);
+    // Finish independent traces even when several expose different divergences.
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(4));
+    let mut failed = Vec::new();
+    for batch in scenarios.chunks(workers) {
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = batch
+                .iter()
+                .map(|(idx, sc)| (&sc.name, scope.spawn(move || replay_scenario(*idx, sc))))
+                .collect();
+            for (name, run) in runs {
+                if run.join().is_err() {
+                    failed.push(name);
                 }
-            });
-        }
-    });
+            }
+        });
+    }
+    assert!(failed.is_empty(), "divergent traces: {failed:?}");
 }

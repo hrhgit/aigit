@@ -1,10 +1,9 @@
-import AigitFormal.QueueV3.GoldenJson
+import AigitFormal.QueueV3.RulesGolden
 
 /-!
-Writes `queue-v3-golden.jsonl`: 19 targeted scenarios covering every QueueV3 rule plus 12
+Writes `queue-v3-golden.jsonl`: the fixed-rule traces (19 targeted scenarios plus 12
 fixed-seed random scenarios, each driven by the concrete file-content 3-way merge model
-(`contentMergeFn`) and recording every action and post-step observation (`queue`, `ended`,
-`landings`, `reverted`, `closed`, `checks`, `rebuilt`, `main`, `ref_main`, `step_note`, `used`).
+`contentMergeFn`) followed by the changing-rule traces from `RulesGolden`.
 -/
 
 open QueueV3
@@ -445,3 +444,5 @@ def main : IO Unit := do
     IO.println line
   for seed in [100:112] do
     IO.println (seededScenario seed)
+  for line in Rules.scenarios do
+    IO.println line

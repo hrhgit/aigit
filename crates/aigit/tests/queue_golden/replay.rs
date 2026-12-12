@@ -1,6 +1,6 @@
 //! Driving the real `aigit` program through one `QueueV3` model trace.
 use crate::common::{Lab, MAIN, Run};
-use crate::model::{MergeRule, Obs, Scenario};
+use crate::model::{MergeRule, Scenario};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -14,6 +14,8 @@ pub struct Replay {
     pub sym_to_sha: HashMap<String, String>,
     pub sha_to_sym: HashMap<String, String>,
     pub rules: Vec<MergeRule>,
+    pub shared_file: bool,
+    empty_change: Option<usize>,
     pub init_tree: BTreeMap<String, i64>,
     pub pre_init_tree: BTreeMap<String, i64>,
     pub pre_init_sha: Option<String>,
@@ -62,6 +64,8 @@ impl Replay {
             sym_to_sha: HashMap::new(),
             sha_to_sym: HashMap::new(),
             rules: Vec::new(),
+            shared_file: sc.file.is_some(),
+            empty_change: sc.empty_change,
             init_tree,
             pre_init_tree,
             pre_init_sha: None,
@@ -120,10 +124,14 @@ impl Replay {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    fn make_tree(&self, files: &BTreeMap<String, i64>) -> String {
+    fn make_tree(&self, files: &BTreeMap<String, i64>, f: &str) -> String {
         let mut entries = Vec::with_capacity(files.len() + 1);
         let base_blob = self.git_stdin(&["hash-object", "-w", "--stdin"], "base\n");
         entries.push(format!("100644 blob {base_blob}\tbase.txt"));
+        if self.shared_file {
+            let blob = self.git_stdin(&["hash-object", "-w", "--stdin"], f);
+            entries.push(format!("100644 blob {blob}\tf"));
+        }
         for (name, val) in files {
             let blob = self.git_stdin(&["hash-object", "-w", "--stdin"], &format!("{val}\n"));
             entries.push(format!("100644 blob {blob}\t{name}"));
@@ -140,14 +148,14 @@ impl Replay {
         let repo = self.lab.repo();
         let seed_parent = self.lab.main();
         let init_parent = if need_pre_init {
-            let pre_tree = self.make_tree(&self.pre_init_tree);
+            let pre_tree = self.make_tree(&self.pre_init_tree, "0\n");
             let pre = self.commit_tree(&pre_tree, &seed_parent, "pre_init\n");
             self.pre_init_sha = Some(pre.clone());
             pre
         } else {
             seed_parent
         };
-        let tree = self.make_tree(&self.init_tree);
+        let tree = self.make_tree(&self.init_tree, "0\n");
         let init = self.commit_tree(&tree, &init_parent, "init\n");
         self.lab.git(&repo, &["update-ref", MAIN, &init]);
         self.lab
@@ -262,10 +270,15 @@ impl Replay {
                 break;
             }
         }
-        if !matched {
+        if !matched && !self.shared_file {
             files.insert(format!("c_{ch}.txt"), ver as i64);
         }
-        let tree = self.make_tree(&files);
+        let f = if self.empty_change == Some(ch) {
+            String::new()
+        } else {
+            format!("{ver}\n")
+        };
+        let tree = self.make_tree(&files, &f);
         let change = Self::change_id(ch);
         let msg = format!("c{ch} v{ver}\n\nAigit-Change: {change}\n");
         let sha = self.commit_tree(&tree, &parent, &msg);
@@ -333,7 +346,7 @@ impl Replay {
             .collect()
     }
 
-    pub fn exec_step(&mut self, st: &Value, obs: &Obs, ctx: &str) {
+    pub fn exec_step(&mut self, st: &Value, ctx: &str) {
         self.before_cands = self.snapshot_active();
         let op = st["op"].as_str().unwrap();
         let crash = st.get("crash").and_then(Value::as_str);
@@ -353,10 +366,20 @@ impl Replay {
                 self.set_checks(&reqs);
                 None
             }
-            "reconcile" => Some(self.send_req(json!({"op": "main"}), crash)),
+            "set_union" => {
+                let attrs = if st["on"].as_bool().unwrap() {
+                    "f merge=union\n"
+                } else {
+                    ""
+                };
+                self.lab
+                    .write(&self.lab.repo(), ".git/info/attributes", attrs);
+                None
+            }
+            "main" | "reconcile" => Some(self.send_req(json!({"op": "main"}), crash)),
+            "queue" => Some(self.send_req(json!({"op": "queue"}), crash)),
             other => panic!("{ctx}: unknown op {other}"),
         };
-        self.capture_new_candidates(obs);
     }
 
     fn step_enqueue(&self, st: &Value, crash: Option<&str>, ctx: &str) -> Run {
@@ -452,42 +475,5 @@ impl Replay {
             self.record_sym(&sym, &sha);
         }
         run
-    }
-
-    /// Capture newly created candidate SHAs from SQLite rows and `refs/aigit/main`.
-    fn capture_new_candidates(&mut self, obs: &Obs) {
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for e in &obs.queue {
-            if let Some(sym) = &e.candidate {
-                let sha: Option<String> = self
-                    .db
-                    .query_row("SELECT candidate FROM queue WHERE id=?1", [e.entry], |r| {
-                        r.get(0)
-                    })
-                    .unwrap();
-                if let Some(sha) = sha {
-                    pairs.push((sym.clone(), sha));
-                }
-            }
-        }
-        for e in &obs.ended {
-            if let Some(sym) = &e.candidate {
-                let sha: Option<String> = self
-                    .db
-                    .query_row("SELECT candidate FROM queue WHERE id=?1", [e.entry], |r| {
-                        r.get(0)
-                    })
-                    .unwrap();
-                if let Some(sha) = sha {
-                    pairs.push((sym.clone(), sha));
-                }
-            }
-        }
-        for (sym, sha) in pairs {
-            self.record_sym(&sym, &sha);
-            if !self.tracked_cands.contains(&sha) {
-                self.tracked_cands.push(sha);
-            }
-        }
     }
 }

@@ -48,32 +48,34 @@ def computeRebuiltIds (before after : State) : List EntryId :=
       | _, _ => none
     | none => none
 
+/-- Disposition at the instant the request is matched against the queue and eligible history. -/
+def enqueueNote (s : State) : EnqReq → String
+  | .land c v =>
+    if s.closed.contains c then "closed"
+    else if s.wanted.any (fun e => e.kind == .land c v) then "already_queued"
+    else if isLiveLanded s c v then "already_landed"
+    else if hasNewerActiveOrLive s c v then "rejected_older"
+    else if (replaceInPlace c v s.verdicts s.wanted).1 then "replaced"
+    else if hasMatchingEnded s (.land c v) then "already_ended"
+    else "enqueued"
+  | .revert l =>
+    if !(s.landings.any fun r => r.commit == l) || s.reverted.contains l then "invalid_target"
+    else if s.wanted.any (fun e => e.kind == .revert l) then "already_queued"
+    else if hasMatchingEnded s (.revert l) then "already_ended"
+    else "enqueued"
+  | .rollback to expMain =>
+    if dbMain s != expMain then "changed_expect"
+    else if to == dbMain s || !s.dbChain.contains to then "invalid_target"
+    else if s.wanted.any (fun e => e.kind == .rollback to expMain) then "already_queued"
+    else if hasMatchingEnded s (.rollback to expMain) then "already_ended"
+    else "enqueued"
+
 /-- Compute the human/protocol disposition note for `act` starting from `s`. -/
 def computeStepNote (mf : MergeFn) (s : State) (act : Act) (cp? : Option CrashPoint) :
     String × Option Bool :=
   match act with
   | .enqueue req _ =>
-    let s1 := pass mf (reconcile mf s)
-    let note := match req with
-      | .land c v =>
-        if s1.closed.contains c then "closed"
-        else if s1.wanted.any (fun e => e.kind == .land c v) then "already_queued"
-        else if isLiveLanded s1 c v then "already_landed"
-        else if hasNewerActiveOrLive s1 c v then "rejected_older"
-        else if (replaceInPlace c v s1.verdicts s1.wanted).1 then "replaced"
-        else if hasMatchingEnded s1 (.land c v) then "already_ended"
-        else "enqueued"
-      | .revert l =>
-        if !(s1.landings.any fun r => r.commit == l) || s1.reverted.contains l then "invalid_target"
-        else if s1.wanted.any (fun e => e.kind == .revert l) then "already_queued"
-        else if hasMatchingEnded s1 (.revert l) then "already_ended"
-        else "enqueued"
-      | .rollback to expMain =>
-        if dbMain s1 != expMain then "changed_expect"
-        else if to == dbMain s1 || !s1.dbChain.contains to then "invalid_target"
-        else if s1.wanted.any (fun e => e.kind == .rollback to expMain) then "already_queued"
-        else if hasMatchingEnded s1 (.rollback to expMain) then "already_ended"
-        else "enqueued"
+    let note := enqueueNote (pass mf (reconcile mf s)) req
     let note' := match cp? with | some _ => "crashed:" ++ note | none => note
     (note', none)
   | .cancel id expectVer =>

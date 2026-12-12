@@ -54,7 +54,7 @@
 
 ### 3. 排队和落地
 
-内核围绕三样东西运转：**条目**（`queue`）、**候选**（`candidate`）和**结论**（`verdicts`）。内核不起检查程序、不看钟；检查程序由排队的后台程序（`aigit queue run`）拉起，或由外部程序自己发 `verdict` 写回结论。状态转换写在一处（`queue/state.rs`）：排着的条目在库里统一是 `outcome IS NULL`（没有 `asking`/`landing`），结局是 `landed`、`rejected`、`noop`、`canceled` 之一；`queued` 与 `waiting` 是读队列时按当前结论现算的。每种写都是“摆成某个样子”，按内容幂等，不用请求号，断电后重来走同一条路。Lean 模型与 31 条轨迹 / 273 步重放见 `formal/README.md`（验收 #162）。
+内核围绕三样东西运转：**条目**（`queue`）、**候选**（`candidate`）和**结论**（`verdicts`）。内核不起检查程序、不看钟；检查程序由排队的后台程序（`aigit queue run`）拉起，或由外部程序自己发 `verdict` 写回结论。状态转换写在一处（`queue/state.rs`）：排着的条目在库里统一是 `outcome IS NULL`（没有 `asking`/`landing`），结局是 `landed`、`rejected`、`noop`、`canceled` 之一；`queued` 与 `waiting` 是读队列时按当前结论现算的。每种写都是“摆成某个样子”，按内容幂等，不用请求号，断电后重来走同一条路。Lean 模型与 51 条轨迹 / 458 步重放见 `formal/README.md`（验收 #162）。
 
 **一个改动一条排着的 `land` 条目。** 同一个改动的几版按发的先后（版本号 `seq`）落，一个改动在队列里最多只有一条排着的 `land` 条目。再发 `enqueue` 落一版时：
 
@@ -63,12 +63,12 @@
 - 这一版已经落了且没被撤回：回答已落的那条（若外部直接落地无队列行，返回 `entry: null` 的合成 `landed` 条目：`candidate` 为该落地提交、`main` 为落地提交的第一父即落地前主干、`who` 取 `trunk_landings` 表所记作者），不另排。
 - 比排着的、或已经落了没被撤回的那一版旧：不排，错误码 `replaced`，`data` 里写着更新的那一版（`version`）和它在哪（`by` 或 `landed`）。要落旧的内容，请把它发成新的一版。
 - 这个改动另有一条排着的 `land` 条目：原位换成新版本，清掉旧候选和旧候选上的结论（号、位置与 `enqueued` 不变，`attempts` 不清零；随即 `pass` 立刻重做新候选，`attempts` 加一），记 `enqueued` 事件（带 `replaces`）。
-- 这个版本（或同撤回、同退回）在当前主干上刚以 `noop`、`rejected/conflict` 结束过，或 `land` 刚以 `rejected/hook` 结束且当前仍有必需检查程序对该版本记着 `fail` 结论：回答原来那条，不另排。仅对候选说 `fail` 时再次 `enqueue` 照常新排。
+- 同一个版本、撤回或退回在当前主干上曾以 `noop` 或 `rejected/conflict` 结束，按现行规则重算仍得出相同结局、原因和明细时，回答原条目。若合并结果已变，重新排队，原结局保留。对 `rejected/hook`，仅当仍有必需检查对该版本记着 `fail` 时复用。仅对候选说 `fail` 时再次 `enqueue` 照常新排。
 - 否则：排在最后，记 `enqueued` 事件。
 
 **看一遍（`queue::pass`）。** 拿着 `queue.lock`，先刷掉缓存的 git 配置快照再按当前主干和配置（存在时的 `hooks/pre-land` 排最先记 `"pre-land"`，后接 `aigit.preLand`，每次现读不缓存）扫一遍全部排着的条目。触发时机统一走三条规则（见 `../plugins/kernel-interface/README.md`）：全部 12 个请求开头核对主干，主干动了且有排着的条目时跑一趟开场 `pass`；`queue` 每次读之前先尝试跑一趟 `pass`（队列为空不拿锁，锁忙跳过照读）；`enqueue`（新增、换版或命中排着的条目）、`verdict`、`advance` 在锁内写完后再跑一趟 `pass`。步骤：
 
-1. **确保候选**：没有候选、或候选不是基于当前主干时，按同一条三方合并规则重做候选（删掉旧候选上的结论）：冲突记 `rejected/conflict`，没变化记 `noop/empty`，版本/落地/退回边界缺失记 `rejected/missing`（`detail.infra: true`），发现已有更新版本在排或已落记 `canceled/replaced`，其他出错记 `rejected/error`（`detail.infra: true`）；非落地结局一律清空 `queue.candidate`、删旧候选结论与 `refs/aigit/cand/<号>`；做成新候选则记 `candidate` 事件、`attempts` 加一。
+1. **核对候选。** 按当前主干、条目和合并规则算出提交材料。对还在排的候选批量核对引用、提交和树。父提交、树、作者和完整提交说明一致时，保留提交号、结论和 `attempts`，缺的引用可补回。其余重做，清掉旧候选的结论。重做时也查已经发出的 `candidate` 事件，避免取消重排或规则往返在同一秒产生相同提交号。冲突记 `rejected/conflict`，没变化记 `noop/empty`，版本/落地/退回边界缺失记 `rejected/missing`（`detail.infra: true`），发现已有更新版本在排或已落记 `canceled/replaced`，其他出错记 `rejected/error`（`detail.infra: true`）；非落地结局一律清空 `queue.candidate`、删旧候选结论与 `refs/aigit/cand/<号>`；做成新候选则记 `candidate` 事件、`attempts` 加一。
 2. **有 `fail` 就被拒**：任意一个必需检查程序对候选或版本说了 `fail`（优先级：`cand fail > ver fail > cand pass > ver pass > cand pending > ver pending`），记 `rejected/hook`，把结论（含 `by`，`hooks/pre-land` 为 `"pre-land"`）和被拒候选提交号（`detail.candidate`）写进 `detail`，同时清空 `queue.candidate`、删候选上的结论与 `refs/aigit/cand/<号>`。
 3. **全 `pass` 就落地**：必需检查程序都对候选或版本说了 `pass`（一个检查程序都不要时直接满足），用“主干还是候选父提交才更新”原子移动 `refs/aigit/main`、记录主干，候选上的结论留在库里，然后**回到队首从头再看**，直到没有能落的（若一次落地/撤回落下去之后该条目仍未结算或目标仍算生效，立刻报错停下，绝不空转造重复提交）。不保证排在前面的先落，后排的先收齐结论且并得上可以先落。
 4. **其余留着**：继续等结论。没有“最多试 20 次”（`MAX_ATTEMPTS`）上限。
@@ -89,7 +89,7 @@
 
 ### 4. 落地前看结论与排队的后台程序
 
-**结论只认提交。** 落地前的检查和落地后的测试是同一种东西，都是对一个提交的结论。任何程序都能发 `{"op":"verdict","by":<名>,"commit":<提交>,"decision":"pass"|"fail"|"pending"|null,…}` 写下或撤掉自己的结论。内核只把结论记在版本、主干第一父线上的提交或 `trunk_landings` 记录里的落地或排着的条目的候选上（别的收下不记，`used` 回答该提交是不是排着的条目的候选或 `land` 版本；主干提交上的结论落库记着且 `used: false`，内核只拿候选和版本上的结论定落不落）。对版本说的结论在主干前进、候选重做后继续算数（`fail` 一直算数，直到改口或出新版）；对候选说的结论只在那个候选上算数，候选重做、被拒、取消、`noop` 或原位换版时删除，落地后留在已落提交上。写 `pending` 时给匹配的排着的条目记 `waiting` 事件。
+**结论只认提交。** 主干未动时，写入或撤掉结论前先单独核对它指向的在排候选，确认它现在是否还能使用。写完才跑完整一轮，避免检查名单缩短时用即将撤掉的放行落地。 落地前的检查和落地后的测试是同一种东西，都是对一个提交的结论。任何程序都能发 `{"op":"verdict","by":<名>,"commit":<提交>,"decision":"pass"|"fail"|"pending"|null,…}` 写下或撤掉自己的结论。内核只把结论记在版本、主干第一父线上的提交或 `trunk_landings` 记录里的落地或排着的条目的候选上（别的收下不记，`used` 回答该提交是不是排着的条目的候选或 `land` 版本；主干提交上的结论落库记着且 `used: false`，内核只拿候选和版本上的结论定落不落）。对版本说的结论在主干前进、候选重做后继续算数（`fail` 一直算数，直到改口或出新版）；对候选说的结论只在那个候选上算数，候选重做、被拒、取消、`noop` 或原位换版时删除，落地后留在已落提交上。写 `pending` 时给匹配的排着的条目记 `waiting` 事件。
 
 **排队的后台程序（`aigit queue run`）。** 一次只跑一个（命令行自己的 `runner.lock`，不拿内核任何锁）：
 

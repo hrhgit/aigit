@@ -8,6 +8,7 @@ pub(crate) mod history;
 mod merge;
 mod policy;
 mod read;
+mod tips;
 pub(crate) mod tree_edit;
 mod write;
 

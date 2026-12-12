@@ -5,13 +5,14 @@
 use super::state::{End, end_entry};
 use super::verdicts::{self, VerdictWrite};
 use super::{
-    EntryFields, Kind, delete_cand_ref, entry_json, format_entry, order, required_checks, rollback,
+    EntryFields, Kind, candidate, delete_cand_ref, entry_json, format_entry, order, pass,
+    required_checks, rollback,
 };
 use crate::error::{Error, Result, err};
 use crate::names::{self, Who};
 use crate::request::{LockedOutcome, PostPassReply, expect};
 use crate::store::{Store, event, now, one, row, rows};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 
 /// Safely resolve a commit name to a full commit SHA (`None` when invalid or missing).
@@ -28,59 +29,63 @@ pub(crate) struct Asked<'a> {
     pub files: i64,
 }
 
-/// Check if an ended entry already recorded `noop`, `rejected/conflict`, or
-/// (when a version-level `fail` verdict exists) `rejected/hook` on `cur_main`.
-fn matching_ended_land(
-    db: &Connection,
-    required: &[String],
-    change: &str,
-    version: &str,
-    cur_main: &str,
+/// Reuse a terminal merge result only if the same inputs evaluated now
+/// still yield that outcome, reason and detail. Check refusals are valid
+/// only for a still-required check that rejected this exact version.
+fn matching_end(
+    store: &Store,
+    filter: &str,
+    args: impl rusqlite::Params,
+    main: &str,
+    checks: &[String],
 ) -> Result<Option<i64>> {
-    let cand: Vec<(i64, String, String)> = rows(
-        db,
-        "SELECT id, outcome, reason FROM queue
-         WHERE kind='land' AND change_id=?1 AND version=?2 AND main_at=?3
-           AND (outcome='noop' OR (outcome='rejected' AND reason IN ('conflict', 'hook')))
-         ORDER BY id DESC",
-        params![change, version, cur_main],
-    )?;
-    for (id, outcome, reason) in cand {
-        if outcome == "noop" || reason == "conflict" {
-            return Ok(Some(id));
+    let sql = format!(
+        "SELECT id, outcome, reason, detail FROM queue WHERE {filter}
+         AND (outcome='noop' OR (outcome='rejected' AND reason IN ('conflict','hook')))
+         ORDER BY id DESC"
+    );
+    let ends: Vec<(i64, String, String, String)> = rows(&store.db, &sql, args)?;
+    let Some(&(last, ..)) = ends.first() else {
+        return Ok(None);
+    };
+    // Each filter selects one logical request. All its terminal rows share
+    // the version (or revert target and range), regardless of the message.
+    let Some(entry) = pass::entries(store, "id=?1", [last])?.pop() else {
+        return Ok(None);
+    };
+    let mut evaluated = None;
+    let mut hook_failed = None;
+    for (id, outcome, reason, detail) in ends {
+        if reason == "hook" {
+            if hook_failed.is_none() {
+                hook_failed = Some(verdicts::has_version_fail(
+                    &store.db,
+                    checks,
+                    &entry.version,
+                )?);
+            }
+            if hook_failed == Some(true) {
+                return Ok(Some(id));
+            }
+            continue;
         }
-        if reason == "hook" && verdicts::has_version_fail(db, required, version)? {
+        if evaluated.is_none() {
+            let tree = store.git.tree_of(main)?;
+            evaluated = Some(candidate::evaluate(store, &entry, main, &tree)?);
+        }
+        if let Some(candidate::BuildOutcome::Ended {
+            outcome: o,
+            reason: r,
+            detail: d,
+        }) = &evaluated
+            && outcome == *o
+            && reason == *r
+            && crate::store::parsed(detail) == *d
+        {
             return Ok(Some(id));
         }
     }
     Ok(None)
-}
-
-fn matching_ended_revert(db: &Connection, landing: &str, cur_main: &str) -> Result<Option<i64>> {
-    one(
-        db,
-        "SELECT id FROM queue
-         WHERE kind='revert' AND reverts=?1 AND main_at=?2
-           AND (outcome='noop' OR (outcome='rejected' AND reason='conflict'))
-         ORDER BY id DESC LIMIT 1",
-        params![landing, cur_main],
-    )
-}
-
-fn matching_ended_rollback(
-    db: &Connection,
-    target: &str,
-    upto: &str,
-    cur_main: &str,
-) -> Result<Option<i64>> {
-    one(
-        db,
-        "SELECT id FROM queue
-         WHERE kind='rollback' AND target=?1 AND upto=?2 AND main_at=?3
-           AND (outcome='noop' OR (outcome='rejected' AND reason='conflict'))
-         ORDER BY id DESC LIMIT 1",
-        params![target, upto, cur_main],
-    )
 }
 
 /// Format an external landing (recorded in `trunk_landings`, no `queue` row) via the
@@ -215,7 +220,13 @@ pub(crate) fn enqueue_land(
         delete_cand_ref(store, id);
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(id)));
     }
-    if let Some(id) = matching_ended_land(&store.db, &required, &change, version, cur_main)? {
+    if let Some(id) = matching_end(
+        store,
+        "kind='land' AND change_id=?1 AND version=?2 AND main_at=?3",
+        params![change, version, cur_main],
+        cur_main,
+        &required,
+    )? {
         return Ok(LockedOutcome::Done(read_entry(store, id)?));
     }
     let id = store.write(|db| {
@@ -265,7 +276,13 @@ pub(crate) fn enqueue_revert(
     )? {
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(id)));
     }
-    if let Some(id) = matching_ended_revert(&store.db, &landing, cur_main)? {
+    if let Some(id) = matching_end(
+        store,
+        "kind='revert' AND reverts=?1 AND main_at=?2",
+        params![landing, cur_main],
+        cur_main,
+        &[],
+    )? {
         return Ok(LockedOutcome::Done(read_entry(store, id)?));
     }
     let initiator = match who {
@@ -325,7 +342,13 @@ pub(crate) fn enqueue_rollback(
     )? {
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(id)));
     }
-    if let Some(id) = matching_ended_rollback(&store.db, &target, cur_main, cur_main)? {
+    if let Some(id) = matching_end(
+        store,
+        "kind='rollback' AND target=?1 AND upto=?2 AND main_at=?2",
+        params![target, cur_main],
+        cur_main,
+        &[],
+    )? {
         return Ok(LockedOutcome::Done(read_entry(store, id)?));
     }
     let initiator = match who {
@@ -407,6 +430,9 @@ pub(crate) fn verdict(
     cur_main: &str,
 ) -> Result<LockedOutcome> {
     let resolved = safe_rev(store, write.commit)?;
+    if let Some(sha) = resolved.as_deref() {
+        pass::recheck_target(store, sha, cur_main)?;
+    }
     let used = match resolved.as_deref() {
         Some(sha) => verdicts::is_active_verdict_target(&store.db, sha)?,
         None => false,

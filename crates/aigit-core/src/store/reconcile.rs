@@ -144,6 +144,8 @@ impl Store {
 
     /// Opening reconcile + opening `pass` while the caller already holds `queue.lock`.
     pub(crate) fn opening_reconcile_locked(&self) -> Result<(String, bool)> {
+        // The caller may have waited for queue.lock while settings changed.
+        self.git.rest();
         if self.sync_merge_rules()? {
             self.reconciled_main.take();
         }

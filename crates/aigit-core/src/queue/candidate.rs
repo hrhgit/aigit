@@ -14,9 +14,9 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// One active (`outcome IS NULL`) row from `queue`.
+/// The inputs from one queue row, including when evaluating a previous result.
 #[derive(Clone, Debug)]
-pub(super) struct ActiveEntry {
+pub(super) struct Entry {
     pub id: i64,
     pub kind: Kind,
     pub change: String,
@@ -28,10 +28,15 @@ pub(super) struct ActiveEntry {
     pub message: String,
     pub files: i64,
     pub candidate: Option<String>,
+    pub verified: Option<crate::git::CommitInfo>,
     pub main_at: Option<String>,
 }
 
-impl ActiveEntry {
+impl Entry {
+    pub(super) fn verified_tree(&self) -> Option<&str> {
+        self.verified.as_ref().map(|i| i.tree.as_str())
+    }
+
     pub(super) fn said_of(&self) -> Option<&str> {
         match self.kind {
             Kind::Rollback => None,
@@ -55,7 +60,7 @@ pub(crate) struct Made {
 
 /// Outcome of Step 1 (`ensureCand`) when building a new candidate on `main`.
 pub(super) enum BuildOutcome {
-    Ready(String),
+    Ready(Made),
     Ended {
         outcome: &'static str,
         reason: &'static str,
@@ -124,11 +129,11 @@ pub(super) fn initiator(store: &Store, said: Option<Who>) -> Who {
     })
 }
 
-/// Build a candidate commit for `entry` on `(main, main_tree)`, or decide that
+/// Work out what the candidate would contain without creating a commit, or decide that
 /// the entry ends immediately (`conflict`, `noop`, `missing`, `replaced`).
-pub(super) fn build(
+pub(super) fn evaluate(
     store: &Store,
-    entry: &ActiveEntry,
+    entry: &Entry,
     main: &str,
     main_tree: &str,
 ) -> Result<BuildOutcome> {
@@ -151,7 +156,14 @@ pub(super) fn build(
                 upto: upto.to_string(),
                 who: entry.who.clone(),
             };
-            match rollback::make(store, &entry.message, &back, main, main_tree)? {
+            match rollback::make(
+                store,
+                &entry.message,
+                &back,
+                main,
+                main_tree,
+                entry.verified_tree(),
+            )? {
                 Ok(m) => m,
                 Err((outcome, reason, detail)) => {
                     return Ok(BuildOutcome::Ended {
@@ -189,37 +201,43 @@ pub(super) fn build(
             detail,
         });
     }
-    let commit = commit_unique_candidate(store, entry.id, main, &made)?;
-    Ok(BuildOutcome::Ready(commit))
+    Ok(BuildOutcome::Ready(made))
 }
 
-/// Create the candidate commit on `main`, nudging timestamp by +1s if another
-/// queue entry already recorded the exact same commit SHA (same-second retry).
-fn commit_unique_candidate(store: &Store, id: i64, main: &str, made: &Made) -> Result<String> {
+/// A verdict names a commit, not an attempt. In the same second Git can
+/// recreate the exact commit after a cancel, or after A -> B -> A. The
+/// candidate column is cleared in both cases. The event handed out with
+/// that commit remains, indexed by change (NULL for rollback).
+pub(super) fn commit_unique_candidate(
+    store: &Store,
+    entry: &Entry,
+    main: &str,
+    made: &Made,
+) -> Result<String> {
     let ident = made.who.ident();
     let mut ts = now();
-    let mut candidate =
-        store
-            .git
-            .commit_tree(&made.merged.tree, &[main], &made.message, &ident, ts)?;
-    while one::<i64>(
-        &store.db,
-        "SELECT 1 FROM queue WHERE candidate=?1 AND id<>?2 LIMIT 1",
-        params![candidate, id],
-    )?
-    .is_some()
-    {
+    loop {
+        let candidate =
+            store
+                .git
+                .commit_tree(&made.merged.tree, &[main], &made.message, &ident, ts)?;
+        let issued = one::<i64>(
+            &store.db,
+            "SELECT 1 FROM queue WHERE candidate=?1
+             UNION ALL SELECT 1 FROM events WHERE change_id IS ?2 AND kind='candidate'
+             AND json_extract(data,'$.candidate')=?1 LIMIT 1",
+            params![candidate, entry.said_of()],
+        )?;
+        if issued.is_none() {
+            return Ok(candidate);
+        }
         ts += 1;
-        candidate = store
-            .git
-            .commit_tree(&made.merged.tree, &[main], &made.message, &ident, ts)?;
     }
-    Ok(candidate)
 }
 
 fn make_land(
     store: &Store,
-    entry: &ActiveEntry,
+    entry: &Entry,
     main: &str,
     main_tree: &str,
 ) -> Result<std::result::Result<Made, BuildOutcome>> {
@@ -239,7 +257,7 @@ fn make_land(
         }));
     }
     crate::store::test_pause("before_merge_onto");
-    let merged = merges::merge_onto(store, &v.latest, main_tree)?;
+    let merged = merges::merge_onto(store, &v.latest, main_tree, entry.verified_tree())?;
     let changed = if entry.files > 0 && merged.clean() {
         store.changed_paths(main_tree, &merged.tree)?
     } else {
@@ -270,7 +288,7 @@ fn make_land(
 
 fn make_revert(
     store: &Store,
-    entry: &ActiveEntry,
+    entry: &Entry,
     main: &str,
     main_tree: &str,
 ) -> Result<std::result::Result<Made, BuildOutcome>> {
@@ -305,7 +323,8 @@ fn make_revert(
         None => store.git.empty_tree()?,
     };
     let who = initiator(store, entry.who.clone());
-    let merged = store.merge3(&landed.tree, &before, main_tree)?;
+    let merged =
+        store.merge_with_known_tree(&landed.tree, &before, main_tree, entry.verified_tree())?;
     let text = message::revert(
         &entry.message,
         &entry.change,

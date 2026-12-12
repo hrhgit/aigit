@@ -37,13 +37,14 @@ pub(crate) struct Back {
 pub(crate) type Ended = (&'static str, &'static str, Value);
 
 /// Build the rollback candidate's tree and message on `main`.
-/// Conflict and `noop` checks are handled uniformly in `candidate::build`.
+/// Conflict and `noop` checks are handled uniformly in `candidate::evaluate`.
 pub(crate) fn make(
     store: &Store,
     message: &str,
     back: &Back,
     main: &str,
     main_tree: &str,
+    verified: Option<&str>,
 ) -> Result<std::result::Result<Made, Ended>> {
     let Some(landings) = rollback_landings(store, back, main)? else {
         let detail = json!({
@@ -54,7 +55,7 @@ pub(crate) fn make(
     };
     let upto_tree = store.git.tree_of(&back.upto)?;
     let target_tree = store.git.tree_of(&back.target)?;
-    let merged = store.merge3(&upto_tree, &target_tree, main_tree)?;
+    let merged = store.merge_with_known_tree(&upto_tree, &target_tree, main_tree, verified)?;
     let always = !landings.is_empty();
     let who = super::candidate::initiator(store, back.who.clone());
     let text = if merged.clean() && (merged.tree != main_tree || always) {

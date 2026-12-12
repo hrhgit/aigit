@@ -165,7 +165,9 @@ impl<'a> Context<'a> {
             .iter()
             .map(|&i| MergeAsk::new(&shapes[i].base_tree, &shapes[i].latest.tree, self.main_tree))
             .collect();
-        let answers = self.store.merge_batched(&asks, batch, MergeNeed::Tree);
+        let answers = self
+            .store
+            .merge_batched(&asks, batch, MergeNeed::Tree(None));
         for (i, answer) in pick.into_iter().zip(answers) {
             let s = &mut shapes[i];
             let was_lazy = matches!(s.onto, Onto::Lazy);

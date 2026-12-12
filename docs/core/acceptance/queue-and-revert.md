@@ -45,7 +45,7 @@
 159. 条目还排着时同一个改动再排新版本落地：原位换成新版本，`enqueued` 不变、`attempts` 不清零（随即重做新候选使 `attempts` 加一），旧候选上的结论清掉。
 160. `queue cancel` 没取消成（已经被拒、号不存在、已经落了）：退出码非 0，`ok` 为 false，有 `error` 和说清原因的 `message`。`queue retry` 遇到不在等的条目：退出码 0，`retried` 为 false，`message` 说为什么。
 161. 空队列（`main.wanted == 0`）命令出口只查一次内核库；只有没到时长的条目时，命令结束不写库、不拉起排队的后台程序；有条目到了报警时长时只读不写库。
-162. Lean `QueueV3` 模型生成的对照轨迹（`formal/queue-v3-golden.jsonl`，31 条轨迹 / 273 步）拿真 `aigit` 程序逐步重放，每步的排着的条目、候选是否重做、各检查结论、`queue` 请求算出的 `state`、结局与原因、死机恢复及最终主干次序都和模型一致。
+162. Lean `QueueV3` 模型生成的对照轨迹（`formal/queue-v3-golden.jsonl`，51 条轨迹 / 458 步）拿真 `aigit` 程序逐步重放，每步的排着的条目、候选是否重做、各检查结论、`queue` 请求算出的 `state`、结局与原因、死机恢复及最终主干次序都和模型一致。
 174. `pre-land` 的回答带 `paths`：不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里；`paths` 不是文件名列表时按不放行。
 175. 已去掉（排队换做法，2026-12-09）。
 176. 已去掉（排队换做法，2026-12-09）。
@@ -53,8 +53,8 @@
 182. 已去掉（排队换做法，2026-12-09）。
 183. `pre-land` 答还要等支持 `auto: true`：`land`/`revert` 退出码 0 并提示会自动收尾，`queue wait` 接着等到终结或超时；不带 `auto` 照旧退出码 2 并提示 `queue retry`；`queue wait` 在检查程序内立即报 `nested`（锁名为 `runner.lock`）。
 184. 队列事件字段对齐：`waiting` 带 `entry`/`kind`/`version`/`by`（`hooks/pre-land` 为 `"pre-land"`），`canceled` 统一带 `entry`/`kind`/`version`/`reason`（含 `close` 取消排着的条目），`reverted` 带 `entry`，`conflict`/`missing` 被拒带中文 `detail.message`；检查程序环境故障（`detail.infra: true`）进命令行现算的 `aigit status` 中心级警报（`hook_infra`，`by` 对 `hooks/pre-land` 为 `"pre-land"`），同一程序下次正常回答即撤掉。
-187. 对版本说的放行（`"about":"version"`）在主干前进、候选重做后继续算数，不重问该检查程序；对版本说的不放行在主干没动、没改口时再次 `enqueue` 返回原被拒条目，撤掉后再排新开条目；对候选说的不放行再次 `enqueue` 总是新开条目。
-188. 晚到的旧候选结论和不存在提交的结论不起作用（`used: false`、不落库）；已落地候选上的结论留在库里；主干提交上的结论可记且 `used: false`。
+187. 对版本说的放行（`"about":"version"`）在主干前进、候选重做后继续算数，不重问该检查程序；对版本说的不放行在主干没动、没改口时再次 `enqueue` 返回原被拒条目，撤掉后再排新开条目；对候选说的不放行再次 `enqueue` 总是新开条目。合并冲突和空改动在同一主干上再次请求时，重判结果和明细仍相同才复用。
+188. 晚到的旧候选结论和不存在提交的结论不起作用（`used: false`、不落库）；已落地候选上的结论留在库里；主干提交上的结论可记且 `used: false`。同秒取消再排也不能复用旧候选号。合并规则变化后，先读过普通请求再写结论，同样按新规则核对候选。材料未变保留原结论与尝试次数，已变的旧结论不能让新候选落地。
 189. 后排的条目先收齐结论时先于前面的落地，前面的留着并在新主干上重做候选。
 190. 不要检查程序时，`land`、`revert`、`rollback` 的 `enqueue` 回答里就已经是 `landed`，主干已更新。
 191. `verdict` 带 `decision: null` 撤掉自己说过的话，不影响别的检查的结论，若原为 `pending` 则条目 `state` 回到 `queued`。

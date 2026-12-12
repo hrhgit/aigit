@@ -165,8 +165,9 @@ def landingRecJson (reverted : List Commit) (r : LandingRec) : String :=
   s!",\"change\":{r.change},\"version\":{r.ver}" ++
   ",\"reverted\":" ++ boolJson (reverted.contains r.commit) ++ "}"
 
-def obsJson (s : State) (sm : StepMeta) : String :=
-  let q := "[" ++ ",".intercalate (s.wanted.map (activeEntryJson s sm.rebuiltIds)) ++ "]"
+def observationJson (s : State) (rebuiltIds : List EntryId) (note : String)
+    (used : Option Bool) (extra : String := "") : String :=
+  let q := "[" ++ ",".intercalate (s.wanted.map (activeEntryJson s rebuiltIds)) ++ "]"
   let ended := "[" ++ ",".intercalate (s.outcomes.map endedEntryJson) ++ "]"
   let lands := "[" ++ ",".intercalate (s.landings.map (landingRecJson s.reverted)) ++ "]"
   let revs := "[" ++ ",".intercalate (s.reverted.map (fun c => strJson (commitLabel c))) ++ "]"
@@ -178,8 +179,11 @@ def obsJson (s : State) (sm : StepMeta) : String :=
   ",\"ended\":" ++ ended ++
   ",\"landings\":" ++ lands ++
   ",\"reverted\":" ++ revs ++
-  ",\"step_note\":" ++ strJson sm.note ++
-  ",\"used\":" ++ optBoolJson sm.used ++ "}"
+  ",\"step_note\":" ++ strJson note ++
+  ",\"used\":" ++ optBoolJson used ++ extra ++ "}"
+
+def obsJson (s : State) (sm : StepMeta) : String :=
+  observationJson s sm.rebuiltIds sm.note sm.used
 
 /-- Run a static script of steps through `stepL` (using `contentMergeFn`) and format JSONL. -/
 def runScenario (name : String) (seed : Nat) (req0 : List CheckName)

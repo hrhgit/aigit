@@ -448,3 +448,6 @@ fn expect_guards_on_rollback_advance_and_cancel() {
     assert_eq!(ok_rb_c.json["state"], "canceled");
     let _ = MAIN;
 }
+
+#[path = "kernel_verdicts/rules.rs"]
+mod rules;

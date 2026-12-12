@@ -28,12 +28,13 @@ struct DbRow {
     outcome: Option<String>,
     reason: String,
     detail: Value,
+    attempts: i64,
 }
 
 impl Replay {
     fn all_queue_rows(&self) -> Vec<DbRow> {
         let sql = "SELECT id, kind, change_id, version, reverts, target, upto,
-                          candidate, main_at, outcome, reason, detail
+                          candidate, main_at, outcome, reason, detail, attempts
                    FROM queue ORDER BY id";
         let mut stmt = self.db.prepare(sql).unwrap();
         stmt.query_map([], |r| {
@@ -51,6 +52,7 @@ impl Replay {
                 outcome: r.get(9)?,
                 reason: r.get(10)?,
                 detail: serde_json::from_str(&detail_raw).unwrap_or(Value::Null),
+                attempts: r.get(12)?,
             })
         })
         .unwrap()
@@ -66,13 +68,21 @@ impl Replay {
             .unwrap()
     }
 
-    pub fn verify_step(&self, st: &Value, expected: &Obs, ctx: &str) {
+    pub fn verify_step(&mut self, st: &Value, expected: &Obs, ctx: &str) {
         self.verify_step_reply(st, expected, ctx);
-        self.verify_mains_and_closed(expected, ctx);
         self.verify_db_queue(expected, ctx);
+        self.verify_mains_and_closed(expected, ctx);
         self.verify_landings_and_reverted(expected, ctx);
         self.verify_verdict_cleanup(expected, ctx);
-        self.verify_queue_request(expected, ctx);
+        if let Some(rules) = &expected.rules {
+            self.verify_rules(st, expected, rules, ctx);
+            // Only an explicit queue action may drive a pass in changing-rule traces.
+            if st["op"] == "queue" {
+                self.verify_queue_reply(&self.last_run.as_ref().unwrap().json, expected, ctx);
+            }
+        } else {
+            self.verify_queue_request(expected, ctx);
+        }
     }
 
     fn verify_step_reply(&self, st: &Value, expected: &Obs, ctx: &str) {
@@ -172,7 +182,7 @@ impl Replay {
         check_eq(&actual_closed, &exp_closed, "closed changes", ctx);
     }
 
-    fn verify_db_queue(&self, expected: &Obs, ctx: &str) {
+    fn verify_db_queue(&mut self, expected: &Obs, ctx: &str) {
         let rows = self.all_queue_rows();
         let active: Vec<&DbRow> = rows.iter().filter(|r| r.outcome.is_none()).collect();
         let ended: Vec<&DbRow> = rows.iter().filter(|r| r.outcome.is_some()).collect();
@@ -180,16 +190,38 @@ impl Replay {
         let got_ids: Vec<i64> = active.iter().map(|r| r.id).collect();
         let exp_ids: Vec<i64> = expected.queue.iter().map(|e| e.entry).collect();
         check_eq(&got_ids, &exp_ids, "active queue order", ctx);
-        for (row, exp) in active.iter().zip(&expected.queue) {
-            self.verify_active_row(row, exp, ctx);
-        }
-
         let got_ended_ids: BTreeSet<i64> = ended.iter().map(|r| r.id).collect();
         let exp_ended_ids: BTreeSet<i64> = expected.ended.iter().map(|e| e.entry).collect();
         check_eq(&got_ended_ids, &exp_ended_ids, "ended entry ids", ctx);
+        if let Some(rules) = &expected.rules {
+            let attempts: Vec<_> = rows.iter().map(|r| r.attempts).collect();
+            check_eq(&attempts, &rules.attempts, "attempts by entry", ctx);
+        }
         let ended_map: BTreeMap<i64, &DbRow> = ended.into_iter().map(|r| (r.id, r)).collect();
+        for (row, exp) in active.iter().zip(&expected.queue) {
+            self.capture_candidate(row, exp.candidate.as_deref(), ctx);
+        }
+        for exp in &expected.ended {
+            self.capture_candidate(ended_map[&exp.entry], exp.landed_commit.as_deref(), ctx);
+        }
+        for (row, exp) in active.iter().zip(&expected.queue) {
+            self.verify_active_row(row, exp, ctx);
+        }
         for exp in &expected.ended {
             self.verify_ended_row(ended_map[&exp.entry], exp, ctx);
+        }
+    }
+
+    fn capture_candidate(&mut self, row: &DbRow, symbol: Option<&str>, ctx: &str) {
+        if let Some(sym) = symbol {
+            let sha = row
+                .candidate
+                .as_ref()
+                .unwrap_or_else(|| panic!("{ctx}: missing {sym}"));
+            self.record_sym(sym, sha);
+            if !self.tracked_cands.contains(sha) {
+                self.tracked_cands.push(sha.clone());
+            }
         }
     }
 
@@ -268,6 +300,9 @@ impl Replay {
             "rejected" => {
                 let exp_reason = exp.reason.as_deref().unwrap_or("");
                 check_eq(&row.reason.as_str(), &exp_reason, "reject reason", &ectx);
+                if self.shared_file && exp_reason == "conflict" {
+                    check_eq(&row.detail["paths"], &json!(["f"]), "conflict paths", &ectx);
+                }
                 if exp_reason == "hook" {
                     check_eq(
                         &row.detail["by"].as_str(),
@@ -421,16 +456,31 @@ impl Replay {
         }
         let res = self.lab.request(json!({"op": "queue"}));
         assert_eq!(res.code, 0, "{ctx}: op queue failed: {}", res.out);
-        let entries = res.json["entries"].as_array().unwrap();
+        self.verify_queue_reply(&res.json, expected, ctx);
+    }
+
+    fn verify_queue_reply(&self, reply: &Value, expected: &Obs, ctx: &str) {
+        let entries = reply["entries"].as_array().unwrap();
         assert_eq!(
             entries.len(),
             expected.queue.len(),
-            "{ctx}: queue len: {}",
-            res.out
+            "{ctx}: queue len: {reply}"
         );
         for (got, exp) in entries.iter().zip(&expected.queue) {
             let ectx = format!("{ctx} op:queue #{}", exp.entry);
             check_eq(&got["entry"].as_i64().unwrap(), &exp.entry, "entry", &ectx);
+            if let Some(rules) = &expected.rules {
+                assert_eq!(
+                    got["attempts"],
+                    rules.attempts[exp.entry as usize - 1],
+                    "{ectx}"
+                );
+                assert_eq!(
+                    got["candidate"],
+                    self.resolve_sym(exp.candidate.as_ref().unwrap()),
+                    "{ectx}"
+                );
+            }
             check_eq(
                 &got["state"].as_str().unwrap(),
                 &exp.state.as_str(),

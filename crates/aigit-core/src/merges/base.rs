@@ -115,7 +115,12 @@ pub(crate) fn effective_base(
 }
 
 /// Merge one version onto a tree (usually the tree of main).
-pub(crate) fn merge_onto(store: &Store, v: &VersionSnap, onto_tree: &str) -> Result<Merge> {
+pub(crate) fn merge_onto(
+    store: &Store,
+    v: &VersionSnap,
+    onto_tree: &str,
+    verified: Option<&str>,
+) -> Result<Merge> {
     let base_tree = effective_base(store, &v.change, Some(v.seq), &v.base, i64::MAX)?;
-    store.merge3(&base_tree, &v.tree, onto_tree)
+    store.merge_with_known_tree(&base_tree, &v.tree, onto_tree, verified)
 }

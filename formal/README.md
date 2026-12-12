@@ -22,7 +22,9 @@ cd formal && ./check.sh
 
 ## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `crates/aigit-core/src/queue/` 与 `docs/core/merge.md`）
 
-照 2026-12-09 定下的新排队做法建模（内核已按此落地，默认级测试 `crates/aigit/tests/queue_golden/` 拿真 `aigit` 程序逐步重放全部 31 条轨迹 / 273 步，验收 #162）：
+默认级测试 `crates/aigit/tests/queue_golden/` 用真 `aigit` 在临时仓库里重放 51 条轨迹、458 步（验收 #162）。前 31 条是 2026-12-09 的固定规则模型。后 20 条是[合并规则变化方案](../docs/plan-local/merge.md)的验收目标，内核与模型是否一致由 `cargo test -p aigit --test queue_golden` 单独检验。
+
+### 固定规则模型
 
 - `Types.lean`、`Model.lean`：主干拆成引用（`refChain`）和库记录（`dbChain`），建出“引用动了、库还没记就死机”的窗口；队列（`wanted`）按排上先后存三种想落（`land`/`revert`/`rollback`），各带编号、排上时刻和候选（候选提交 + 做它时的主干）；结论表（`verdicts`）按（检查名，提交）记 `pass`/`fail`/`pending`，后写盖先写，`verdict` 带 `none`（JSON `null`）撤掉自己说过的话；要的检查（`required`）是配置，可随时改；`closed` 记已关掉的改动，对关了的改动 `enqueue` 落一版不排、状态不变（说明 `closed`），`revert`/`rollback` 不看 `closed`；结束的想落记入 `outcomes`，主干上的落地与撤回记入 `landings`/`reverted`。合并是确定的纯函数 `MergeFn`（返回 `ok`/`conflict`/`noop`，不同（主干，想落）产不同候选、父提交是给定主干）。对手每步任选 `enqueue`、`cancel`、`cancelChange`（关改动）、`verdict`（写或撤掉结论）、`advance`、`setChecks`、`reconcile`，或在引用已动、库未记的节点死机（`CrashPoint`）；会引出落地的写后紧跟确定函数 `pass`（核对 1–4 步，落一条立即回到队首重扫直到不动）。没有时钟（重问和报警在内核外面）。
 - `Invariants.lean`、`MutHelpers.lean`、`Inv*.lean`、`Mono.lean`、`Recorded.lean`：状态不变式 `Inv`（含 `closed_no_active_land`，`reachable_inv`）、主干/结局/落地/已关改动单调性（`Steps_mono`）和已落候选补记不变式（`reachable_dbCandsRecorded`）。
@@ -58,6 +60,23 @@ cd formal && ./check.sh
 - 检查程序本身、超时、重问定时器与排队报警：新设计里这些全部移出内核、归命令行与外部程序管，不在内核状态机中，另由集成测试覆盖。
 - `verdict` 的展示字段（`message`/`paths`/`auto`/`infra`）、事件序号与 `request` 之外的 `changes` 视图：不影响内核排队转移，由协议与事件测试单独核对。
 - 非规则触发的 `git reset` 强行改写主干历史（`main_advanced.rewritten`）：模型前提主干只往前加；异常绕过 aigit 改引用属于告警/人工恢复路径，不进队列重放。
+
+### 合并规则变化（`QueueV3.Rules`）
+
+`Rules.lean` 复用 `State`、入队顺序、结论优先级和从主干补记的函数，另建带合并规则和候选内容的 `World`。`RulesGolden.lean` 在原轨迹后追加种子 200–219 的 20 条定向轨迹、185 步。`verify_queue_v3_golden.py` 和 `queue_v3_content.py` 从输入独立复算每步。单跑这组真程序重放用 `cargo test -p aigit --test queue_golden queue_v3_changing_rules_match_kernel`。
+
+- 顶层 `file: "f"` 表示所有改动都从 `init` 的 `0` 一行出发，版本 `v` 把这一行写成 `v`，`empty_change` 指定的改动把文件清空。生效的上一版可成为新基础。冲突时 union 把我方行放在主干行前。清空文件遇上主干改行时，开 union 得到主干原内容，关掉则冲突，可双向验证旧 `noop` 与旧冲突。撤回与退回读取原提交保存的内容。
+- `set_union` 只切换临时库 `.git/info/attributes` 的 `f merge=union` 与默认规则。`set_checks` 只改 `aigit.preLand`。`main` 是普通读，引用领先数据库时先补记。`queue` 显式跑一遍队列。重放器在这些新轨迹里只按脚本发请求，步间直接核对 SQLite 和 Git，避免观测偷偷推进队列。
+- 同一主干、同一请求重试时，用当前规则筛选仍适用的冲突或空结果，只在查询时过滤，原记录保留。重复命中在排条目、换版、新排都触发 `pass`。每次扫描按当前主干、条目与版本材料重新求值，同一候选保留提交号与已有结论。`verdict` 在主干已对齐时，先单独复核所指候选，再判 `used`、写结论，最后跑 `pass`。两项检查改成一项后立即改口拒绝或撤销放行，能检出抢先落地。先撤回再让后排条目合上的轨迹能检出提前拒掉后排条目。
+- 新观测 `union` 记录规则，`attempts` 按条目号从 1 起列出累计构建次数，`built` 按构建顺序列出本步新候选及 `f` 的各行。重放核对 Git 属性、候选引用、文件 blob、提交号、结论与冲突路径。`rules_crash` 在 `pass_at:0` 后关掉 union，验证先按已移动的引用补记。
+
+证明范围如下。
+
+- `RulesHistory.lean` 的 `terminal_immutable` 证明已分配编号且已离队的条目，在任意后续动作序列中，其结局列表和主干引用链上属于该编号的提交列表都保持原样。以原 `Inv` 为前提，`canceled_never_lands` 证明主干已对齐时成功取消的条目永不落地，`recover_after_crash` 证明引用领先数据库一笔候选时，核对后补记该候选的落地结局且之后始终可查。
+- `RulesSafety.lean` 的 `historical_match` 验证历史复用的必要条件。`retry_ended` 证明主干已对齐、队列空且旧冲突或空结果仍适用时，同版本重排保持状态。`reuse_current`、`queue_quiescent`、`retry_active` 覆盖材料一致时复核、静止等待队列的重复读取和同版本重排。`conflict_unused` 在 `Inv` 下证明候选已经合不来时，针对它的迟到结论在写入阶段返回 `used=false` 并清掉旧候选结论。
+- `scan_landing_sound` 证明扫描推进引用时，合并成功、候选基于当轮主干、每项必需检查对候选或版本有放行且两者均无拒绝。`ready_progress` 是局部活性结论，主干与规则稳定，前面的条目都在等，目标候选仍适用且必需检查已全部放行时，下一次扫描推进该候选。检查最终作答和调度继续扫描是环境前提。
+
+扩展只模拟单文件的一个差异块，冲突路径固定为 `f`，提交说明与身份由测试固定。`clean_unique` 证明给定三方内容时这两种规则若都产生候选，内容相同。候选实质变化由换版或父提交改变覆盖。一般多文件冲突明细、同输入产生不同干净树的自定义驱动、外部配置与引用并发写、对象回收、权限、数据库迁移和锁竞争留给真实仓库专项测试。固定模型的 `reachable_inv`、全动作幂等和崩溃重试等定理仍以原 `Step` 为范围，扩展没有证明所有可达状态都满足 `Inv` 或任意交错下最终落地。
 
 ## 多机（`AigitFormal/Multi/`，对的是 `docs/multi/` 与 `docs/plugins/multi-machine.md`，第二轮）
 

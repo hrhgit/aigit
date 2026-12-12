@@ -28,9 +28,10 @@ const WRITE_EVERY: usize = 1024;
 /// A pairwise comparison needs paths only. Intermediate results and
 /// public answers must name trees that are still in the object store.
 #[derive(Clone, Copy)]
-pub(crate) enum MergeNeed {
+pub(crate) enum MergeNeed<'a> {
     Paths,
-    Tree,
+    /// A particular tree already verified by this pass need not be checked twice.
+    Tree(Option<&'a str>),
 }
 
 /// Merges worked out during one conflict refresh, written in one SQLite
@@ -107,10 +108,24 @@ impl Store {
     /// The kernel's single merge, remembered: the same three trees give the
     /// same answer under the same rules.
     pub(crate) fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+        self.merge_with_known_tree(base, ours, theirs, None)
+    }
+
+    pub(crate) fn merge_with_known_tree(
+        &self,
+        base: &str,
+        ours: &str,
+        theirs: &str,
+        verified: Option<&str>,
+    ) -> Result<Merge> {
         let ask = MergeAsk::new(base, ours, theirs);
         let mut batch = MergeBatch::default();
         let answer = self
-            .merge_batched(std::slice::from_ref(&ask), &mut batch, MergeNeed::Tree)
+            .merge_batched(
+                std::slice::from_ref(&ask),
+                &mut batch,
+                MergeNeed::Tree(verified),
+            )
             .into_iter()
             .next()
             .unwrap_or_else(|| crate::error::err("git", "合并没有结果"))?;
@@ -139,7 +154,7 @@ impl Store {
         &self,
         asks: &[MergeAsk],
         batch: &mut MergeBatch,
-        need: MergeNeed,
+        need: MergeNeed<'_>,
     ) -> Vec<Result<Merge>> {
         let mut out: Vec<Option<Result<Merge>>> = asks
             .iter()
@@ -193,7 +208,7 @@ impl Store {
         asks: &[MergeAsk],
         out: &mut [Option<Result<Merge>>],
         batch: &mut MergeBatch,
-        need: MergeNeed,
+        need: MergeNeed<'_>,
     ) {
         let mut hits = Vec::new();
         for (i, ask) in asks.iter().enumerate() {
@@ -221,7 +236,9 @@ impl Store {
             } else {
                 continue;
             };
-            if matches!(need, MergeNeed::Tree) {
+            if let MergeNeed::Tree(verified) = need
+                && verified != Some(merged.tree.as_str())
+            {
                 hits.push((i, merged.tree.clone()));
             }
             out[i] = Some(Ok(merged));
