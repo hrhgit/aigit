@@ -36,6 +36,7 @@ mod state;
 mod state_slots;
 mod sync;
 mod tree_snap;
+mod unpublished;
 mod view;
 pub(crate) mod worktree;
 
@@ -51,6 +52,7 @@ pub use publish::publish_only;
 pub use queue_ops::retry_entry;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
+pub(crate) use reverted_status::split_reason_title_body;
 pub use runner::{
     RUNNER_LOCK, has_queue_work, kick_runner, kick_runner_with, probe_queue_work, run_queue,
 };

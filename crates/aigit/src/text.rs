@@ -407,20 +407,36 @@ pub(crate) fn show_text(r: &Value) -> String {
     let mut lines = vec![format!("改动 {id}  “{title}”  {who}  {state}")];
     for v in items(&r["all_versions"]) {
         let mut live = false;
-        let mut reverted = false;
+        let mut reverted_pairs: Vec<(String, String)> = Vec::new();
         for l in items(&r["landed"]).filter(|l| l["version"] == v["commit"]) {
             if l["reverted"].is_null() {
                 live = true;
             } else {
-                reverted = true;
+                reverted_pairs.push((short(&l["main"]), short(&l["reverted"])));
             }
         }
         let landed = if live {
-            "  [已落地]"
-        } else if reverted {
-            "  [已撤回]"
+            "  [已落地]".to_string()
+        } else if !reverted_pairs.is_empty() {
+            let details: Vec<String> = reverted_pairs
+                .iter()
+                .filter(|(land, rev)| !land.is_empty() && !rev.is_empty())
+                .map(|(land, rev)| format!("落地 {land}，被 {rev} 撤回"))
+                .collect();
+            let last_land = reverted_pairs
+                .iter()
+                .rev()
+                .find(|(land, _)| !land.is_empty())
+                .map(|(land, _)| land.as_str());
+            match (details.is_empty(), last_land) {
+                (false, Some(land)) => {
+                    format!("  [已撤回]（{}；git show {land}）", details.join("；"))
+                }
+                (false, None) => format!("  [已撤回]（{}）", details.join("；")),
+                (true, _) => "  [已撤回]".to_string(),
+            }
         } else {
-            ""
+            String::new()
         };
         let (commit, base, who) = (
             s(&v["commit"]),
@@ -509,6 +525,37 @@ mod tests {
         assert_eq!(
             lines[2],
             "和 Bob@dev 的改动冲突（目录 /tmp/other/w3，99887766 “same basename”）：x.rs"
+        );
+    }
+
+    #[test]
+    fn show_text_includes_landing_and_revert_commits_for_reverted_versions() {
+        let shown = json!({
+            "change": {
+                "id": "13d1b6228ca96958",
+                "title": "w1",
+                "name": "alice",
+                "who": {"name": "alice", "machine": "m2", "agent": null},
+                "state": "closed",
+            },
+            "all_versions": [{
+                "seq": 1,
+                "commit": "e15eb68a7bdef2ff41ba4a4ecf698cb00f4cc312",
+                "base": "5c4421c300000000",
+                "name": "alice",
+                "who": {"name": "alice", "machine": "m2", "agent": null},
+            }],
+            "landed": [{
+                "version": "e15eb68a7bdef2ff41ba4a4ecf698cb00f4cc312",
+                "main": "b814ee4a11111111",
+                "reverted": "b03ef83c22222222",
+            }],
+            "conflicts": [],
+        });
+        let text = show_text(&shown);
+        assert!(
+            text.contains("[已撤回]（落地 b814ee4a，被 b03ef83c 撤回；git show b814ee4a）"),
+            "{text}"
         );
     }
 }

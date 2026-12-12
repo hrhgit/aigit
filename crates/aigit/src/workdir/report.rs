@@ -5,7 +5,7 @@
 //! from a single `main` snapshot.
 use super::caught_steps::CaughtStepView;
 use super::queue_ops::queue_alarms;
-use super::{Outcome, WorkDir, ask, items, reverted_status, view};
+use super::{Outcome, WorkDir, ask, items, reverted_status, unpublished, view};
 use crate::center::Center;
 use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
@@ -64,6 +64,7 @@ pub fn status_command(
                 "mirror": mirror,
                 "queue": queue["entries"],
                 "status": Value::Null,
+                "unpublished": Value::Null,
                 "unfinished_write": false,
                 "reverted": [], "reverted_total": 0, "reverted_skipped": 0, "missed_landing": null,
                 "events": [],
@@ -436,7 +437,7 @@ fn report_listing(
     } else {
         commits_under_catch_up(center, &head, &main)?
     };
-    Ok(json!({
+    let mut report = json!({
         "workdir": wd.root.to_string_lossy(),
         "branch": branch,
         "main": main,
@@ -464,7 +465,13 @@ fn report_listing(
         "status": status,
         "reverted": rev.items, "reverted_total": rev.total, "reverted_skipped": rev.skipped,
         "events": events,
-    }))
+    });
+    if mode == ReportMode::Status {
+        let unpub =
+            unpublished::detect(center, wd, &head, &base, &main, &report["status"], &history)?;
+        report["unpublished"] = unpub.to_json();
+    }
+    Ok(report)
 }
 
 fn report_main_context(

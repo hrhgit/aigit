@@ -31,6 +31,13 @@ pub(super) fn history(center: &Center, gitdir: &Path) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// Decoded revert/rollback commit message cached per revert commit SHA.
+struct DecodedReason {
+    reason: String,
+    body: String,
+    default_rollback: bool,
+}
+
 /// Trunk order of every landing and revert commit involved. Only the interval
 /// spanned by them is read: the lower bound is their common ancestor, so
 /// neither commits before it nor later unrelated history are walked. All
@@ -41,7 +48,7 @@ pub(super) struct Reports {
     rank: HashMap<String, usize>,
     /// `None` when the revert commit or its `Aigit-Rollback` target commit is
     /// missing from git so the entry is skipped without failing `status` (W15).
-    reasons: HashMap<String, Option<(String, bool)>>,
+    reasons: HashMap<String, Option<DecodedReason>>,
 }
 
 pub(super) struct RevertedList {
@@ -99,6 +106,92 @@ fn lower_bounds(center: &Center, ids: &[&str]) -> Result<Vec<String>> {
         }
     }
     Ok(bounds)
+}
+
+/// Strip `Aigit-*` trailer lines from a revert/rollback commit message:
+/// drops `Aigit-*` lines from the final paragraph (git's trailer block), then
+/// trims trailing blank lines and caller-supplied `Aigit-*` trailers (such as
+/// `Aigit-Multi-Yield:` written before the kernel appended `Aigit-Rollback:`).
+fn strip_aigit_trailers(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let last_para_start = lines
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |blank| blank + 1);
+    let mut kept: Vec<&str> = lines[..last_para_start].to_vec();
+    let tail: Vec<&str> = lines[last_para_start..]
+        .iter()
+        .copied()
+        .filter(|l| !l.starts_with("Aigit-"))
+        .collect();
+    if !tail.is_empty() {
+        kept.extend(tail);
+    }
+    while kept
+        .last()
+        .is_some_and(|l| l.trim().is_empty() || l.starts_with("Aigit-"))
+    {
+        kept.pop();
+    }
+    let first = kept
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(kept.len());
+    kept[first..].join("\n")
+}
+
+/// Split a trailer-stripped revert reason into `(title, body)` following git's
+/// paragraph rule (first paragraph is the title, remaining paragraphs are the
+/// body). When a single-paragraph message has multiple lines (e.g. legacy
+/// multi-machine yield commits without blank lines), line 1 becomes the title
+/// and the following lines become the body so human text is never cut off.
+pub(crate) fn split_reason_title_body(reason: &str) -> (String, String) {
+    let lines: Vec<&str> = reason.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .map_or(start, |i| i + 1);
+    let lines = &lines[start..end];
+    if lines.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some(blank) = lines.iter().position(|l| l.trim().is_empty()) {
+        let title = lines[..blank]
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body_lines = &lines[blank + 1..];
+        let body_start = body_lines
+            .iter()
+            .position(|l| !l.trim().is_empty())
+            .unwrap_or(body_lines.len());
+        let body = body_lines[body_start..]
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (title, body)
+    } else {
+        let title = lines[0].trim().to_string();
+        let body = lines[1..]
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (title, body)
+    }
 }
 
 /// Whether `reason` is what the kernel writes for a rollback without `-m`
@@ -166,7 +259,7 @@ impl Reports {
         Ok(result)
     }
 
-    fn reason(&mut self, center: &Center, revert: &str) -> Result<Option<&(String, bool)>> {
+    fn reason(&mut self, center: &Center, revert: &str) -> Result<Option<&DecodedReason>> {
         if !self.reasons.contains_key(revert) {
             let undo = match center.git.commit_info(revert) {
                 Ok(info) => info,
@@ -176,18 +269,8 @@ impl Reports {
                 }
                 Err(e) => return Err(e),
             };
-            let message = undo.message.trim_end();
-            let (body, trailers) = message.rsplit_once("\n\n").unwrap_or(("", message));
-            let tail = trailers
-                .lines()
-                .filter(|l| !l.starts_with("Aigit-"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let reason = [body, &tail]
-                .into_iter()
-                .filter(|p| !p.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+            let reason = strip_aigit_trailers(&undo.message);
+            let (_, body) = split_reason_title_body(&reason);
             let default_rollback = if let Some(target) = undo
                 .trailers(aigit_core::trailers::ROLLBACK)
                 .into_iter()
@@ -205,8 +288,14 @@ impl Reports {
             } else {
                 false
             };
-            self.reasons
-                .insert(revert.into(), Some((reason, default_rollback)));
+            self.reasons.insert(
+                revert.into(),
+                Some(DecodedReason {
+                    reason,
+                    body,
+                    default_rollback,
+                }),
+            );
         }
         Ok(self.reasons[revert].as_ref())
     }
@@ -235,7 +324,7 @@ impl Reports {
                 }
                 Err(e) => return Err(e),
             };
-            let Some((reason, default_rollback)) = self.reason(center, revert)? else {
+            let Some(decoded) = self.reason(center, revert)? else {
                 skipped += 1;
                 continue;
             };
@@ -243,14 +332,19 @@ impl Reports {
             if limit.is_some_and(|n| list.len() >= n) {
                 continue;
             }
-            let default_reason = *default_rollback
+            let default_reason = decoded.default_rollback
                 || default_revert_reason(
-                    reason,
+                    &decoded.reason,
                     info.subject(),
                     change["id"].as_str().unwrap_or(""),
                     commit,
                 );
-            let reason = reason.clone();
+            let reason = decoded.reason.clone();
+            let reason_body = if default_reason {
+                String::new()
+            } else {
+                decoded.body.clone()
+            };
             let parent = match info.parents.first() {
                 Some(parent) => center.git.tree_of(parent)?,
                 None => center.git.empty_tree()?,
@@ -263,6 +357,7 @@ impl Reports {
                 "version": landing["version"],
                 "title": info.subject(),
                 "reason": reason,
+                "reason_body": reason_body,
                 "default_reason": default_reason,
                 "files": files,
             }));
@@ -277,7 +372,7 @@ impl Reports {
 
 #[cfg(test)]
 mod tests {
-    use super::default_revert_reason;
+    use super::{default_revert_reason, split_reason_title_body, strip_aigit_trailers};
 
     #[test]
     fn default_reason_names_landing_like_the_kernel() {
@@ -294,5 +389,48 @@ mod tests {
         assert!(default_revert_reason("撤回：01234567", "", change, landing));
         assert!(default_revert_reason("撤回：fedcba987654", "", "", landing));
         assert!(!default_revert_reason("撤回：", "", change, landing));
+    }
+
+    #[test]
+    fn strips_aigit_trailers_and_splits_single_and_multi_paragraph_messages() {
+        let legacy = "让路：冲突先撤下\n内容没丢，在原来的落地提交里。\nAigit-Multi-Yield: m-123\n\nAigit-Rollback: t1\nAigit-Revert: l1\n";
+        let cleaned = strip_aigit_trailers(legacy);
+        assert_eq!(cleaned, "让路：冲突先撤下\n内容没丢，在原来的落地提交里。");
+        assert_eq!(
+            split_reason_title_body(&cleaned),
+            (
+                "让路：冲突先撤下".to_string(),
+                "内容没丢，在原来的落地提交里。".to_string()
+            )
+        );
+
+        let multi = "让路：冲突先撤下\n\n内容没丢，在原来的落地提交里。\n第二行说明。\n\nAigit-Multi-Yield: m-123\n\nAigit-Rollback: t1\nAigit-Revert: l1\n";
+        let cleaned_multi = strip_aigit_trailers(multi);
+        assert_eq!(
+            cleaned_multi,
+            "让路：冲突先撤下\n\n内容没丢，在原来的落地提交里。\n第二行说明。"
+        );
+        assert_eq!(
+            split_reason_title_body(&cleaned_multi),
+            (
+                "让路：冲突先撤下".to_string(),
+                "内容没丢，在原来的落地提交里。\n第二行说明。".to_string()
+            )
+        );
+
+        let wrapped_subject = "第一行标题\n第二行续写\n\n正文第一行\n\nAigit-Revert: l1\n";
+        assert_eq!(
+            split_reason_title_body(&strip_aigit_trailers(wrapped_subject)),
+            (
+                "第一行标题 第二行续写".to_string(),
+                "正文第一行".to_string()
+            )
+        );
+
+        let single = "测试失败\n\nAigit-Revert: l1\n";
+        assert_eq!(
+            split_reason_title_body(&strip_aigit_trailers(single)),
+            ("测试失败".to_string(), String::new())
+        );
     }
 }

@@ -99,10 +99,73 @@ fn idle_last_landed_line(r: &Value) -> Option<String> {
     None
 }
 
+const MAX_REVERT_BODY_LINES: usize = 4;
+
+fn unpublished_counts(r: &Value) -> (u64, u64) {
+    let u = &r["unpublished"];
+    (
+        u["commits"].as_u64().unwrap_or(0),
+        u["files"].as_u64().unwrap_or(0),
+    )
+}
+
+fn blocks_unpublished_action(r: &Value) -> bool {
+    if r["unfinished_write"] == true
+        || !paths(&r["unresolved"]).is_empty()
+        || r["merging"].is_string()
+        || r["following"].is_string()
+        || !paths(&r["pending"]).is_empty()
+        || (r["behind"] == true && has_main_conflict(r))
+    {
+        return true;
+    }
+    let m = &r["mirror"];
+    let state = match s(&m["state"]) {
+        "" => s(&m["kind"]),
+        st => st,
+    };
+    if matches!(state, "conflict" | "unrelated" | "bad_ref") {
+        let branch_name = match s(&m["branch"]) {
+            "" => s(&m["name"]),
+            b => b,
+        };
+        if !branch_name.is_empty() && s(&r["branch"]) == format!("refs/heads/{branch_name}") {
+            return true;
+        }
+    }
+    false
+}
+
+fn unpublished_line(r: &Value, has_change: bool) -> Option<String> {
+    let (commits, files) = unpublished_counts(r);
+    if commits == 0 {
+        return None;
+    }
+    let prefix = if has_change {
+        format!("最新版本之后还有 {commits} 个提交还没发布")
+    } else {
+        format!("这个目录有 {commits} 个提交还没发布")
+    };
+    let detail = if files > 0 {
+        format!("{prefix}（改了 {files} 个文件）。")
+    } else {
+        format!("{prefix}。")
+    };
+    if blocks_unpublished_action(r) {
+        Some(detail)
+    } else {
+        Some(format!(
+            "{detail}运行 aigit land 落地到主干，或先运行 aigit publish 让别人看见。"
+        ))
+    }
+}
+
 fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
     let mut lines = vec![];
     if st.is_null() {
-        if paths(&r["unresolved"]).is_empty() {
+        if let Some(line) = unpublished_line(r, false) {
+            lines.push(line);
+        } else if paths(&r["unresolved"]).is_empty() {
             lines.push("这个目录没有进行中的改动。".to_string());
         }
         if let Some(line) = idle_last_landed_line(r) {
@@ -111,6 +174,9 @@ fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
     } else {
         let (id, title) = (short(&st["change"]["id"]), s(&st["change"]["title"]));
         lines.push(format!("改动 {id} “{title}”，共 {} 版", st["versions"]));
+        if let Some(line) = unpublished_line(r, true) {
+            lines.push(line);
+        }
     }
     if r["published"].is_string() {
         lines.push(format!("已记下新版本 {}。", short(&r["published"])));
@@ -265,21 +331,53 @@ fn reverted_lines(r: &Value) -> Vec<String> {
     if !listed.is_empty() {
         lines.push("这个目录被撤回的落地（最新的撤回在前）：".to_string());
         for row in &listed {
+            let landing = short(&row["landing"]);
+            let revert_commit = short(&row["revert_commit"]);
             let title = match s(&row["title"]).trim() {
-                "" => format!("落地 {}", short(&row["landing"])),
-                title => format!("“{title}”（落地 {}）", short(&row["landing"])),
+                "" => format!("落地 {landing}"),
+                title => format!("“{title}”（落地 {landing}）"),
             };
-            let reason = match s(&row["reason"]).lines().next() {
-                Some(said) if row["default_reason"] != true && !said.trim().is_empty() => {
-                    format!("：{said}")
-                }
-                _ => String::new(),
+            let (reason_title, reason_body) = if row["default_reason"] == true {
+                (String::new(), String::new())
+            } else {
+                let (parsed_title, parsed_body) =
+                    workdir::split_reason_title_body(s(&row["reason"]));
+                let body = match row.get("reason_body").and_then(Value::as_str) {
+                    Some(b) if !b.trim().is_empty() => b.to_string(),
+                    Some(_) => String::new(),
+                    None => parsed_body,
+                };
+                (parsed_title, body)
             };
+            let reason = if reason_title.is_empty() {
+                String::new()
+            } else {
+                format!("：{reason_title}")
+            };
+            let sep = if reason.ends_with('。') { "" } else { "。" };
             let files = paths(&row["files"]);
             lines.push(format!(
-                "  {title} 被 {} 撤回{reason}。改到的文件：{files}",
-                short(&row["revert_commit"])
+                "  {title} 被 {revert_commit} 撤回{reason}{sep}改到的文件：{files}"
             ));
+            let body_lines: Vec<&str> = reason_body
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty() && !l.starts_with("Aigit-"))
+                .collect();
+            for line in body_lines.iter().take(MAX_REVERT_BODY_LINES) {
+                lines.push(format!("    {line}"));
+            }
+            if body_lines.len() > MAX_REVERT_BODY_LINES {
+                let rest = body_lines.len() - MAX_REVERT_BODY_LINES;
+                lines.push(format!(
+                    "    ……（另有 {rest} 行，完整说明见 git show {revert_commit}）"
+                ));
+            }
+            if !landing.is_empty() {
+                lines.push(format!(
+                    "    原内容未丢：git show {landing} 看原改动（要的话在新主干上重做）"
+                ));
+            }
         }
         let more = r["reverted_total"]
             .as_u64()
