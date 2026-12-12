@@ -11,6 +11,7 @@ impl Git {
         &self,
         prefix: &str,
         names: &[String],
+        bases: &[String],
     ) -> Result<HashMap<String, CommitInfo>> {
         if names.is_empty() {
             return Ok(HashMap::new());
@@ -72,7 +73,7 @@ impl Git {
                 );
             }
         }
-        let missing = self.missing_trees(tips.values().map(|info| info.tree.as_str()))?;
+        let missing = self.check_trees(tips.values().map(|info| info.tree.as_str()), bases)?;
         tips.retain(|_, info| !missing.contains(&info.tree));
         Ok(tips)
     }

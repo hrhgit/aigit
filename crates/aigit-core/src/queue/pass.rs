@@ -72,7 +72,22 @@ fn verify_tips(store: &Store, active: &mut [Entry], main: &str) -> Result<()> {
         .filter(|e| e.main_at.as_deref() == Some(main) && e.candidate.is_some())
         .map(|e| format!("{PREFIX}{}", e.id))
         .collect();
-    let mut tips = store.git.commit_tips(PREFIX, &names)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    // Older bases may all differ. Include their immutable tree ids with
+    // the candidate tree check instead of spawning rev-parse per base.
+    let mut bases = Vec::new();
+    if !store.git.has_library() {
+        bases = crate::store::column(
+            &store.db,
+            "SELECT DISTINCT v.base FROM queue q JOIN versions v ON v.commit_sha=q.version
+             WHERE q.outcome IS NULL AND q.kind='land' AND q.main_at=?1",
+            [main],
+        )?;
+        bases.push(main.to_owned());
+    }
+    let mut tips = store.git.commit_tips(PREFIX, &names, &bases)?;
     for entry in active {
         if let Some(cand) = &entry.candidate {
             entry.verified = tips

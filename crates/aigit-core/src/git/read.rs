@@ -89,6 +89,17 @@ impl Git {
         &self,
         trees: impl IntoIterator<Item = &'a str>,
     ) -> Result<HashSet<String>> {
+        self.check_trees(trees, &[])
+    }
+
+    /// Check merge results and read base commit -> tree facts with the
+    /// same cat-file process. A failed prefetch never substitutes a value
+    /// for a missing input: its owner will report the usual tree_of error.
+    pub(super) fn check_trees<'a>(
+        &self,
+        trees: impl IntoIterator<Item = &'a str>,
+        commits: &[String],
+    ) -> Result<HashSet<String>> {
         let mut missing = HashSet::new();
         let mut query = String::new();
         for tree in trees.into_iter().collect::<HashSet<_>>() {
@@ -100,6 +111,10 @@ impl Git {
                 query.push('\n');
             }
         }
+        for commit in commits.iter().filter(|c| is_id(c)) {
+            query.push_str(commit);
+            query.push_str("^{tree}\n");
+        }
         if query.is_empty() {
             return Ok(missing);
         }
@@ -110,7 +125,16 @@ impl Git {
         }
         let mut lines = out.stdout.lines();
         for id in query.lines() {
-            match lines.next().and_then(|line| line.split_once(' ')) {
+            let item = lines.next().and_then(|line| line.split_once(' '));
+            if let Some(commit) = id.strip_suffix("^{tree}") {
+                if let Some((tree, "tree")) = item
+                    && is_id(tree)
+                {
+                    self.learn(format!("tree {commit}"), tree.to_string());
+                }
+                continue;
+            }
+            match item {
                 Some((got, "tree")) if got == id => {}
                 Some((got, "missing")) if got == id => {
                     // A read error (e.g. permission denied) can look like
