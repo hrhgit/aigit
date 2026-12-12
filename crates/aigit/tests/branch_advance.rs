@@ -342,7 +342,11 @@ fn external_main_rewrite_during_auto_finalize_clears_merging_without_spin() {
         fs::write(gate.join("go"), "").unwrap();
         let r = runner.join().unwrap();
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        // Only a guard against hanging: what follows the gate is the rest of
+        // `aigit status`, dozens of git processes under AIGIT_NO_LIB=1, which
+        // took 3 s on a loaded machine. The old spin (4×20 ms) is far below
+        // any wall-clock bound; the state checks below are what show it is gone.
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     });
 
     let wj: Value =
