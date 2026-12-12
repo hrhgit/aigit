@@ -345,7 +345,8 @@ fn step4_configure_and_register(
         .as_deref()
         .is_none_or(|p| !Path::new(p.trim()).is_file());
     if still_invalid {
-        let exe = std::env::current_exe().map_err(|e| step_err(4, "写配置与登记", e.into()))?;
+        let exe = aigit_plugin_kit::platform::invoked_exe()
+            .map_err(|e| step_err(4, "写配置与登记", e.into()))?;
         let exe_str = exe.to_string_lossy();
         if after_program.as_deref() != Some(exe_str.as_ref()) {
             repo.checked(&[

@@ -59,12 +59,16 @@ fn collect_uninstalled(
         .remote
         .as_deref()
         .and_then(|r| state_offline_for(state, r));
+    let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
     Ok(json!({
         "ok": true,
         "installed": false,
         "remote": cfg.remote,
         "versions": cfg.versions,
         "running": running,
+        "version": version,
+        "daemon_version": daemon_version,
+        "daemon_outdated": daemon_outdated,
         "last_round": last_round.map(last_round_json),
         "current_round": current_round_json(state, round_busy, cfg.remote_timeout, now_secs),
         "offline_since": offline_since,
@@ -155,12 +159,16 @@ fn collect_installed(
     );
     let alarms_json: Vec<Value> = alarm_list.iter().map(alarms::Alarm::to_json).collect();
 
+    let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
     Ok(json!({
         "ok": true,
         "installed": true,
         "remote": remote_name,
         "versions": cfg.versions,
         "running": running,
+        "version": version,
+        "daemon_version": daemon_version,
+        "daemon_outdated": daemon_outdated,
         "last_round": state_last_round_for(state, remote_name).map(last_round_json),
         "current_round": current_round_json(state, round_busy, cfg.remote_timeout, now_secs),
         "offline_since": state_offline_for(state, remote_name),
@@ -420,6 +428,15 @@ fn last_round_json(lr: &LastRound) -> Value {
         "error_code": lr.error_code,
         "error": lr.error,
     })
+}
+
+fn daemon_version_fields(running: bool, state: Option<&State>) -> (String, Option<String>, bool) {
+    let current = crate::current_version();
+    let daemon = running
+        .then(|| state.and_then(|s| s.daemon_version.clone()))
+        .flatten();
+    let outdated = daemon.as_deref().is_some_and(|v| v != current);
+    (current, daemon, outdated)
 }
 
 fn current_round_json(

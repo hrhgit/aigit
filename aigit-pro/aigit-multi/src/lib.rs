@@ -5,6 +5,7 @@
 pub mod alarms;
 pub mod config;
 pub mod daemon;
+mod daemon_support;
 pub mod events;
 pub mod forget;
 pub mod identity;
@@ -45,6 +46,12 @@ use std::time::Duration;
 
 /// 本插件在 aigit 里的名字。
 pub const NAME: &str = "multi";
+
+/// 当前程序版本串（与 `aigit-multi --version` 输出一致）。
+pub fn current_version() -> String {
+    aigit_plugin_kit::version::Info::current(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+        .text()
+}
 
 /// 现状单格式号。
 pub const MANIFEST_FORMAT: u32 = 1;
@@ -365,6 +372,7 @@ pub struct MainInfo {
 /// 复用同一条 `aigit request --stream` 和本机中心来往；断流时按 kit 幂等规则自动重开一次。
 pub struct CenterConn {
     cwd: PathBuf,
+    no_runner: bool,
     stream: Option<Stream>,
 }
 
@@ -372,7 +380,35 @@ impl CenterConn {
     pub fn new(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
+            no_runner: false,
             stream: None,
+        }
+    }
+
+    /// 构造不触发后台 runner / 事件投递的只读查询连接（设置 `AIGIT_NO_RUNNER=1`），
+    /// 供常驻循环等待期间轮询 `main` 而不让长驻 `aigit request --stream` 派生未回收子进程。
+    pub fn new_no_runner(cwd: &Path) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            no_runner: true,
+            stream: None,
+        }
+    }
+
+    /// 显式关闭底层流并回收 `aigit request --stream` 子进程。
+    pub fn close(&mut self) {
+        self.stream = None;
+    }
+
+    fn open_stream(&self) -> Result<Stream> {
+        if self.no_runner {
+            Stream::open_with(
+                &self.cwd,
+                None,
+                &[("AIGIT_NO_RUNNER", std::ffi::OsStr::new("1"))],
+            )
+        } else {
+            Stream::open(&self.cwd)
         }
     }
 
@@ -380,7 +416,7 @@ impl CenterConn {
     pub fn answer(&mut self, req: &Value) -> Result<std::result::Result<Value, Refused>> {
         for attempt in 0..2 {
             if self.stream.is_none() {
-                self.stream = Some(Stream::open(&self.cwd)?);
+                self.stream = Some(self.open_stream()?);
             }
             let raw = self.stream.as_mut().expect("opened").raw_ask(req);
             match raw {

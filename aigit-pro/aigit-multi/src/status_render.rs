@@ -23,12 +23,27 @@ pub fn render(report: &Value) -> String {
             format!("上一轮：{}，耗时 {ms} ms", format_age(now_secs, at))
         } else {
             let err = lr["error"].as_str().unwrap_or("未知错误");
-            format!("上一轮失败（{}，{ms} ms）：{err}", format_age(now_secs, at))
+            if lr["error_code"].as_str() == Some("center") {
+                format!(
+                    "同步程序连不上本机中心：{err}（{}）",
+                    format_age(now_secs, at)
+                )
+            } else {
+                format!("上一轮失败（{}，{ms} ms）：{err}", format_age(now_secs, at))
+            }
         }
     } else {
         "上一轮：还没跑过".to_string()
     };
     lines.push(format!("同步程序：{running}；{round_desc}"));
+
+    if report["daemon_outdated"] == true {
+        let running_ver = report["daemon_version"].as_str().unwrap_or("");
+        let current_ver = report["version"].as_str().unwrap_or("");
+        lines.push(format!(
+            "同步程序还在跑旧版本，下一轮会自己换（运行中：{running_ver}，当前：{current_ver}）"
+        ));
+    }
 
     if let Some(cr) = report["current_round"].as_object()
         && cr["stuck"] == true
@@ -98,6 +113,8 @@ fn render_headline(report: &Value, now_secs: i64) -> String {
         if lr["ok"] == true {
             let at = lr["at"].as_i64().unwrap_or(0);
             head.push(format!("{}同步过", format_age(now_secs, at)));
+        } else if lr["error_code"].as_str() == Some("center") {
+            head.push("连不上本机中心".to_string());
         } else {
             head.push("上一轮同步失败".to_string());
         }

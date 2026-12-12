@@ -173,6 +173,18 @@ fn push_state_alarms(
                     since,
                 });
             }
+            "center" => {
+                let text = if detail.is_empty() {
+                    "同步程序连不上本机中心".to_string()
+                } else {
+                    format!("同步程序连不上本机中心：{detail}")
+                };
+                alarms.push(Alarm {
+                    kind: "center",
+                    text,
+                    since,
+                });
+            }
             // duplicate_machine / forgotten / format 由抄本现算；offline / timeout / changed 不报警。
             _ => {}
         }

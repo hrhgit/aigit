@@ -106,6 +106,9 @@ pub struct State {
     /// 当前正在跑的一轮的开始时间（Unix 秒；本轮结束即清空，供 `status` 看出是否卡在一轮里）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_started_at: Option<i64>,
+    /// 当前在跑的常驻同步程序的版本串（`aigit-multi --version`）；启动拿锁后写入，退出时清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 impl State {

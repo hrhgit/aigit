@@ -14,7 +14,7 @@ pub fn handle(repo: &Repo) -> Result<()> {
     if fsutil::probe_lock_busy(&repo.daemon_lock_path())? {
         return Ok(());
     }
-    let exe = std::env::current_exe()?;
+    let exe = platform::invoked_exe()?;
     platform::spawn_detached(
         &exe,
         &["run"],

@@ -14,7 +14,7 @@ use crate::state::{PeerError, RoundFingerprint, State};
 use crate::sweep;
 use crate::theirs::{self, TheirsResult};
 use crate::trunk::{self, Relation};
-use crate::{CenterConn, MainInfo, Repo, Result, now};
+use crate::{CenterConn, Error, MainInfo, Repo, Result, now};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -72,11 +72,21 @@ pub fn run_one_with_refs(
         started,
         &mut st,
     );
-    if st.round_started_at.is_some() {
-        st.round_started_at = None;
-        let _ = st.write(&repo.state_path());
+    match res {
+        Err(e) if e.code == "aigit" => {
+            let ms = started.elapsed().as_millis() as u64;
+            st.record_error(remote_name, started_at, ms, "center", e.message.clone());
+            let _ = st.write(&repo.state_path());
+            Err(Error::new("center", e.message))
+        }
+        other => {
+            if st.round_started_at.is_some() {
+                st.round_started_at = None;
+                let _ = st.write(&repo.state_path());
+            }
+            other
+        }
     }
-    res
 }
 
 #[allow(clippy::too_many_arguments)]
