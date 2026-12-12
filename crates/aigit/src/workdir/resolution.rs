@@ -139,19 +139,53 @@ fn resolve_blob(
     git.write_blob_bytes(&output)
 }
 
+/// If `path` has `merge-ort`'s file/dir or type-collision suffix
+/// `<root>~<7+ hex>` or `<root>~<7+ hex>_<digits>`, return `<root>`.
+pub(super) fn collision_root(path: &str) -> Option<&str> {
+    let (root, suffix) = path.rsplit_once('~')?;
+    if root.is_empty() {
+        return None;
+    }
+    let hex = match suffix.rsplit_once('_') {
+        Some((h, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => suffix,
+    };
+    (hex.len() >= 7 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(root)
+}
+
+/// Whether `path` is a genuine `merge-ort` relocated collision sidecar (not a
+/// pre-existing file literally named `<dir>~<7+ hex>`): `merge-ort`'s
+/// `unique_path` guarantees the relocated name does not exist in either input.
+pub(super) fn is_relocated_sidecar<'a>(
+    editor: &mut TreeEditor<'_>,
+    ours_tree: &str,
+    theirs_tree: &str,
+    path: &'a str,
+) -> Result<Option<&'a str>> {
+    let Some(root) = collision_root(path) else {
+        return Ok(None);
+    };
+    if editor.lookup(ours_tree, path.as_bytes())?.is_some()
+        || editor.lookup(theirs_tree, path.as_bytes())?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(root))
+}
+
 /// Expand `merge-tree`'s `<path>~<object>` directory/file collision entries so
 /// both the relocated file and the colliding directory root are replaced together.
 fn expand_conflicts(
     editor: &mut TreeEditor<'_>,
     tree: &str,
+    ours_tree: &str,
+    theirs_tree: &str,
     raw: Vec<String>,
 ) -> Result<BTreeSet<String>> {
     let mut conflicts: BTreeSet<_> = raw.into_iter().collect();
     let mut roots = BTreeSet::new();
     for path in &conflicts {
-        if let Some((root, suffix)) = path.rsplit_once('~')
-            && suffix.len() >= 7
-            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        if let Some(root) = is_relocated_sidecar(editor, ours_tree, theirs_tree, path)?
             && matches!(
                 editor.lookup(tree, root.as_bytes())?,
                 Some(ExistingEntry::Dir { .. })
@@ -165,23 +199,38 @@ fn expand_conflicts(
     Ok(conflicts)
 }
 
-fn entry_edit(
-    center: &Center,
-    editor: &mut TreeEditor<'_>,
-    entry: Option<ExistingEntry>,
-) -> Result<TreeEdit> {
+/// Recursively list every file/symlink/submodule entry under `tree_oid` as raw
+/// byte paths so untouched non-UTF-8 files inside a directory never fail with `path`.
+fn list_tree_files(git: &Git, tree_oid: &str) -> Result<Vec<(Vec<u8>, TreeMode, String)>> {
+    let out = git.exec_bytes(&["ls-tree", "-r", "-z", tree_oid], &[], None)?;
+    if out.code != 0 {
+        return err("git", format!("git ls-tree 失败：{}", out.stderr.trim()));
+    }
+    let mut entries = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let Ok(meta) = std::str::from_utf8(&rec[..tab]) else {
+            continue;
+        };
+        let mut fields = meta.split(' ');
+        let (Some(mode_s), Some(_kind), Some(oid)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let Some(mode) = tree_mode_from_octal(mode_s) {
+            entries.push((rec[tab + 1..].to_vec(), mode, oid.to_string()));
+        }
+    }
+    Ok(entries)
+}
+
+fn entry_edit(center: &Center, entry: Option<ExistingEntry>) -> Result<TreeEdit> {
     Ok(match entry {
         Some(ExistingEntry::File { mode, oid }) => TreeEdit::Set { mode, oid },
         Some(ExistingEntry::Dir { oid }) => {
-            let mut entries = Vec::new();
-            for p in center.git.changed_paths(&center.git.empty_tree()?, &oid)? {
-                if let Some(ExistingEntry::File { mode, oid }) =
-                    editor.lookup(&oid, p.as_bytes())?
-                {
-                    entries.push((p.into_bytes(), mode, oid));
-                }
-            }
-            TreeEdit::ReplaceDir(entries)
+            TreeEdit::ReplaceDir(list_tree_files(&center.git, &oid)?)
         }
         None => TreeEdit::Remove,
     })
@@ -189,30 +238,60 @@ fn entry_edit(
 
 /// Keep every cleanly merged path in `merged.tree` and revert only conflicting
 /// paths (including relocated dir/file collisions) back to `fallback`.
-pub(super) fn keep_clean_paths(center: &Center, merged: Merge, fallback: &str) -> Result<String> {
+pub(super) fn keep_clean_paths(
+    center: &Center,
+    merged: Merge,
+    ours_tree: &str,
+    theirs_tree: &str,
+    fallback: &str,
+) -> Result<String> {
     if merged.clean() {
         return Ok(merged.tree);
     }
+    if merged.conflicts.iter().any(|p| p == ".") {
+        return Ok(fallback.to_string());
+    }
     let mut editor = TreeEditor::new(&center.git);
-    let conflicts = expand_conflicts(&mut editor, &merged.tree, merged.conflicts)?;
+    let conflicts = expand_conflicts(
+        &mut editor,
+        &merged.tree,
+        ours_tree,
+        theirs_tree,
+        merged.conflicts,
+    )?;
     let mut edits = Vec::new();
     for path in conflicts {
         let entry = editor.lookup(fallback, path.as_bytes())?;
-        let edit = entry_edit(center, &mut editor, entry)?;
+        let edit = entry_edit(center, entry)?;
         edits.push((path.into_bytes(), edit));
     }
     editor.apply(&merged.tree, &edits)
 }
 
-pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Result<String> {
+pub(super) fn resolved_tree(
+    center: &Center,
+    merged: Merge,
+    ours_tree: &str,
+    theirs_tree: &str,
+    work: &str,
+) -> Result<String> {
     if merged.clean() {
         return Ok(merged.tree);
+    }
+    if merged.conflicts.iter().any(|p| p == ".") {
+        return Ok(work.to_string());
     }
     let mut editor = TreeEditor::new(&center.git);
     let mut ids = BTreeSet::new();
     let mut edits = Vec::new();
     let mut paths = Vec::new();
-    let conflicts = expand_conflicts(&mut editor, &merged.tree, merged.conflicts)?;
+    let conflicts = expand_conflicts(
+        &mut editor,
+        &merged.tree,
+        ours_tree,
+        theirs_tree,
+        merged.conflicts,
+    )?;
     for path in conflicts {
         let file = |e| match e {
             Some(ExistingEntry::File {
@@ -225,7 +304,7 @@ pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Resul
         let entry = editor.lookup(work, path.as_bytes())?;
         let resolved = file(entry.clone());
         let (Some((_, marked)), Some((mode, resolved))) = (marked, resolved) else {
-            let edit = entry_edit(center, &mut editor, entry)?;
+            let edit = entry_edit(center, entry)?;
             edits.push((path.into_bytes(), edit));
             continue;
         };
@@ -401,4 +480,23 @@ pub(super) fn rollback_tree(
         }
     }
     apply_file_edits(&mut editor, now, &removals, sets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collision_root;
+
+    #[test]
+    fn collision_root_handles_hex_and_numbered_sidecars() {
+        assert_eq!(collision_root("d~1234567"), Some("d"));
+        assert_eq!(collision_root("a/b~abcdef012345"), Some("a/b"));
+        assert_eq!(collision_root("d~1234567_0"), Some("d"));
+        assert_eq!(collision_root("sub/d~deadbeef_42"), Some("sub/d"));
+        assert_eq!(collision_root("d~123456"), None);
+        assert_eq!(collision_root("~1234567"), None);
+        assert_eq!(collision_root("d~1234567_"), None);
+        assert_eq!(collision_root("d~1234567_abc"), None);
+        assert_eq!(collision_root("d~zzzzzzz"), None);
+        assert_eq!(collision_root("plain.txt"), None);
+    }
 }

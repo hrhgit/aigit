@@ -413,7 +413,7 @@ impl WorkDir {
         if let Some(main) = merging {
             self.merging_in(main, false)?;
         }
-        self.set_unresolved(center, to_tree, conflicts)?;
+        self.set_unresolved(center, to_tree, Some((from_tree, &taken.tree)), conflicts)?;
         self.note_taken(&taken)?;
         self.clear_write_step()
     }

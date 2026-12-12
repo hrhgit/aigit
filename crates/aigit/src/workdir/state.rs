@@ -5,6 +5,7 @@
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
 use super::origin::{dir_id, ensure_dir_id, newest_attached, open_for_dir, open_for_dir_fresh};
+pub use super::state_slots::{CatchUpErrorSlot, IndexTrustSlot};
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -55,14 +56,8 @@ pub struct State {
     pub unresolved_entries: BTreeMap<String, String>,
     /// Events up to here have been shown.
     pub cursor: i64,
-    /// Main was brought in here while no command was running here (`catch_up`),
-    /// and no writing command run here has cleared it yet.
-    pub caught_up_from: Option<String>,
-    /// Baseline `main` commit reached by the latest automatic catch-up before
-    /// a writing command clears it (`caught_up_from`..`caught_up_to`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caught_up_to: Option<String>,
     /// Actual worktree updates since the last writing report (base, main, optional snapshot commits).
+    /// `caught_up_from` and `caught_up_to` are computed from its first/last entries.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub caught_up_steps: Vec<super::caught_steps::CaughtStep>,
     /// A change closed automatically by `catch_up` after its landing reached
@@ -74,164 +69,6 @@ pub struct State {
     /// by `status`.
     #[serde(flatten, default)]
     pub catch_up_error: CatchUpErrorSlot,
-}
-
-/// Atomic triple recording when `aigit-index` can be trusted for `publish --path`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexTrust {
-    pub tree: String,
-    pub head: String,
-    pub base: String,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct RawIndexTrust {
-    index_tree: Option<String>,
-    index_head: Option<String>,
-    index_base: Option<String>,
-}
-
-/// Optional `IndexTrust` serialized as flat top-level keys `index_tree` /
-/// `index_head` / `index_base`. Any missing or partial triple loads as `None`.
-#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
-#[serde(from = "RawIndexTrust", into = "RawIndexTrust")]
-pub struct IndexTrustSlot(Option<IndexTrust>);
-
-impl From<RawIndexTrust> for IndexTrustSlot {
-    fn from(raw: RawIndexTrust) -> Self {
-        match (raw.index_tree, raw.index_head, raw.index_base) {
-            (Some(tree), Some(head), Some(base)) => Self(Some(IndexTrust { tree, head, base })),
-            _ => Self(None),
-        }
-    }
-}
-
-impl From<IndexTrustSlot> for RawIndexTrust {
-    fn from(slot: IndexTrustSlot) -> Self {
-        match slot.0 {
-            Some(IndexTrust { tree, head, base }) => Self {
-                index_tree: Some(tree),
-                index_head: Some(head),
-                index_base: Some(base),
-            },
-            None => Self::default(),
-        }
-    }
-}
-
-impl IndexTrustSlot {
-    pub fn get(&self) -> Option<&IndexTrust> {
-        self.0.as_ref()
-    }
-
-    pub fn is_some(&self) -> bool {
-        self.0.is_some()
-    }
-
-    /// Update the trust triple. Returns `true` when it changed.
-    pub fn set(&mut self, tree: &str, head: &str, base: &str) -> bool {
-        if let Some(cur) = &self.0
-            && cur.tree == tree
-            && cur.head == head
-            && cur.base == base
-        {
-            return false;
-        }
-        self.0 = Some(IndexTrust {
-            tree: tree.to_string(),
-            head: head.to_string(),
-            base: base.to_string(),
-        });
-        true
-    }
-
-    /// Clear the trust triple. Returns `true` if one was set.
-    pub fn clear(&mut self) -> bool {
-        self.0.take().is_some()
-    }
-}
-
-/// Automatic catch-up error recorded alongside the `main` commit it failed at.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CatchUpError {
-    pub message: String,
-    pub main: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct RawCatchUpError {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    catch_up_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    catch_up_error_main: Option<String>,
-}
-
-/// Optional `CatchUpError` serialized as flat keys `catch_up_error` and
-/// `catch_up_error_main`.
-#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
-#[serde(from = "RawCatchUpError", into = "RawCatchUpError")]
-pub struct CatchUpErrorSlot(Option<CatchUpError>);
-
-impl From<RawCatchUpError> for CatchUpErrorSlot {
-    fn from(raw: RawCatchUpError) -> Self {
-        match raw.catch_up_error {
-            Some(message) if !message.is_empty() => Self(Some(CatchUpError {
-                message,
-                main: raw.catch_up_error_main.filter(|m| !m.is_empty()),
-            })),
-            _ => Self(None),
-        }
-    }
-}
-
-impl From<CatchUpErrorSlot> for RawCatchUpError {
-    fn from(slot: CatchUpErrorSlot) -> Self {
-        match slot.0 {
-            Some(CatchUpError { message, main }) => Self {
-                catch_up_error: Some(message),
-                catch_up_error_main: main,
-            },
-            None => Self::default(),
-        }
-    }
-}
-
-impl CatchUpErrorSlot {
-    pub fn set(&mut self, message: impl Into<String>, main: impl Into<String>) {
-        self.0 = Some(CatchUpError {
-            message: message.into(),
-            main: Some(main.into()),
-        });
-    }
-
-    pub fn clear(&mut self) -> bool {
-        self.0.take().is_some()
-    }
-
-    pub fn message(&self) -> Option<&str> {
-        self.0.as_ref().map(|e| e.message.as_str())
-    }
-
-    pub fn matches_main(&self, main: &str) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|e| e.main.as_deref() == Some(main))
-    }
-
-    /// Computed display value: visible when `main` is still the commit where
-    /// catch-up failed and the directory has not yet reached `main`.
-    pub fn visible(&self, main: &str, at_main: bool, merging: bool) -> Option<&str> {
-        let err = self.0.as_ref()?;
-        if err.main.as_deref() != Some(main) {
-            return None;
-        }
-        if at_main && !merging {
-            return None;
-        }
-        Some(err.message.as_str())
-    }
 }
 
 fn is_false(v: &bool) -> bool {
@@ -290,6 +127,18 @@ impl WorkDir {
         serde_json::from_str(&text).ok()
     }
 
+    /// True when `aigit-work.json` is corrupt/unreadable or has unfinished
+    /// `applying`/`merging`/`following` state (X22). Returns `false` if absent.
+    pub fn blocks_readonly_align(gitdir: &Path) -> bool {
+        match fs::read_to_string(gitdir.join(STATE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(text) => !serde_json::from_str::<State>(&text).is_ok_and(|s| {
+                s.applying.is_none() && s.merging.is_none() && s.following.is_none()
+            }),
+            Err(_) => true,
+        }
+    }
+
     /// Whether this work directory has an `aigit-work.json` state file.
     pub(crate) fn is_enlisted(&self) -> bool {
         self.gitdir.join(STATE).is_file()
@@ -305,28 +154,37 @@ impl WorkDir {
     }
 
     /// Load `aigit-work.json` and align `state.change` against center
-    /// `changes.attached` once in memory (never writes `aigit-work.json` so
-    /// read-only commands such as `status` leave disk untouched).
-    pub(super) fn load(&mut self, center: &Center, quiet: bool) {
+    /// `changes.attached` once in memory. When `readonly` is true (`status`),
+    /// a corrupt state file is reported without renaming it on disk (X22).
+    pub(super) fn load(&mut self, center: &Center, quiet: bool, readonly: bool) {
         self.state_dirty.set(false);
         let read = fs::read_to_string(self.gitdir.join(STATE));
         match read.map(|text| serde_json::from_str::<State>(&text)) {
             Ok(Ok(state)) => self.state = state,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.state = State::default(),
-            Err(e) => self.mend(&e.to_string(), quiet),
-            Ok(Err(e)) => self.mend(&e.to_string(), quiet),
+            Err(e) => self.mend(&e.to_string(), quiet, readonly),
+            Ok(Err(e)) => self.mend(&e.to_string(), quiet, readonly),
         }
         self.align_binding(center, quiet);
     }
 
-    /// Move a corrupt `aigit-work.json` aside to `aigit-work.json.bad` and
-    /// start from empty state in memory (persisted on the next writing command).
-    fn mend(&mut self, why: &str, quiet: bool) {
+    /// Handle a corrupt `aigit-work.json`: start from empty state in memory,
+    /// renaming the corrupt file to `.bad` only for writing commands (X22).
+    fn mend(&mut self, why: &str, quiet: bool, readonly: bool) {
         let path = self.gitdir.join(STATE);
+        self.state = State::default();
+        self.state_dirty.set(!readonly);
+        if readonly {
+            if !quiet {
+                eprintln!(
+                    "aigit: 读不了 {}（{why}），未改名原文件，下次写入命令会将其改名留作 .bad",
+                    path.display()
+                );
+            }
+            return;
+        }
         let kept = self.gitdir.join(format!("{STATE}.bad"));
         let _ = fs::rename(&path, &kept);
-        self.state = State::default();
-        self.state_dirty.set(true);
         if !quiet {
             let (path, kept) = (path.display(), kept.display());
             eprintln!("aigit: 读不了 {path}（{why}），原文件改名留在 {kept}");
@@ -490,7 +348,7 @@ impl WorkDir {
     /// memory only (read-only on disk).
     pub(super) fn base_against(&mut self, center: &Center, main: &str) -> Result<String> {
         self.refresh_merging(center)?;
-        if let Some(last) = self.state.caught_up_to.as_deref()
+        if let Some(last) = self.state.caught_up_to()
             && !center.git.is_ancestor(last, &self.head()?)?
         {
             self.clear_steps();
@@ -499,29 +357,35 @@ impl WorkDir {
             return Ok(m.main.clone());
         }
         let head = self.head()?;
-        let mb = center
-            .git
-            .merge_base(&head, main)?
-            .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
-        // Criss-cross merge: when HEAD is a catch-up commit `[C, M]` and `main`
-        // merged `[M, C]`, `merge-base` may pick the non-trunk parent `C` over `M`.
-        if let Ok(info) = center.git.commit_info(&head)
-            && info.parents.len() == 2
-            && info
-                .trailers(aigit_core::trailers::CATCH_UP)
-                .iter()
-                .any(|v| v == &info.parents[1])
-        {
-            let caught = &info.parents[1];
-            if caught != &mb
-                && center.git.is_ancestor(caught, main)?
-                && !center.git.is_ancestor(caught, &mb)?
-            {
-                return Ok(caught.clone());
-            }
-        }
-        Ok(mb)
+        base_for_head(center, &head, main)?
+            .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))
     }
+}
+
+/// Shared trunk baseline calculation for `WorkDir::base_against` and
+/// `dirs --status`, including criss-cross `Aigit-Catch-Up` merge handling.
+pub(super) fn base_for_head(center: &Center, head: &str, main: &str) -> Result<Option<String>> {
+    let Some(mb) = center.git.merge_base(head, main)? else {
+        return Ok(None);
+    };
+    // Criss-cross merge: when HEAD is a catch-up commit `[C, M]` and `main`
+    // merged `[M, C]`, `merge-base` may pick the non-trunk parent `C` over `M`.
+    if let Ok(info) = center.git.commit_info(head)
+        && info.parents.len() == 2
+        && info
+            .trailers(aigit_core::trailers::CATCH_UP)
+            .iter()
+            .any(|v| v == &info.parents[1])
+    {
+        let caught = &info.parents[1];
+        if caught != &mb
+            && center.git.is_ancestor(caught, main)?
+            && !center.git.is_ancestor(caught, &mb)?
+        {
+            return Ok(Some(caught.clone()));
+        }
+    }
+    Ok(Some(mb))
 }
 
 #[cfg(test)]
@@ -545,14 +409,14 @@ mod tests {
 
     #[test]
     fn index_trust_preserves_flat_json_keys_and_rejects_partial_state() {
-        let empty: State = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty.index.get(), None);
-
+        assert_eq!(
+            serde_json::from_str::<State>("{}").unwrap().index.get(),
+            None
+        );
         let nulls: State =
             serde_json::from_str(r#"{"index_tree": null, "index_head": null, "index_base": null}"#)
                 .unwrap();
         assert_eq!(nulls.index.get(), None);
-
         let partial: State =
             serde_json::from_str(r#"{"index_tree": "t1", "index_head": null, "index_base": "b1"}"#)
                 .unwrap();
@@ -562,11 +426,11 @@ mod tests {
         assert!(st.index.set("t1", "h1", "b1"));
         assert!(!st.index.set("t1", "h1", "b1"));
         let raw = serde_json::to_value(&st).unwrap();
-        assert_eq!(raw["index_tree"], "t1");
-        assert_eq!(raw["index_head"], "h1");
-        assert_eq!(raw["index_base"], "b1");
-        assert!(raw.get("title").is_none());
-        assert!(raw.get("labels").is_none());
+        assert_eq!(
+            (&raw["index_tree"], &raw["index_head"], &raw["index_base"]),
+            (&json!("t1"), &json!("h1"), &json!("b1"))
+        );
+        assert!(raw.get("title").is_none() && raw.get("labels").is_none());
     }
 
     #[test]

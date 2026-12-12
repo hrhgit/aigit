@@ -262,22 +262,22 @@ fn staged_conflicts(center: &Center, wd: &WorkDir, from: &str, to: &str) -> Resu
     if incoming.is_empty() {
         return Ok(Vec::new());
     }
-    let diff_from = wd
-        .git
-        .run(&["diff-index", "--cached", "--name-only", "-z", from])?;
-    let staged_from: std::collections::BTreeSet<&str> =
-        diff_from.split('\0').filter(|p| !p.is_empty()).collect();
+    let staged_from: std::collections::BTreeSet<Vec<u8>> = wd
+        .diff_index_against(&from_tree)?
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
     if staged_from.is_empty() {
         return Ok(Vec::new());
     }
-    let diff_to = wd
-        .git
-        .run(&["diff-index", "--cached", "--name-only", "-z", to])?;
-    let staged_to: std::collections::BTreeSet<&str> =
-        diff_to.split('\0').filter(|p| !p.is_empty()).collect();
+    let staged_to: std::collections::BTreeSet<Vec<u8>> = wd
+        .diff_index_against(&to_tree)?
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
     Ok(incoming
         .into_iter()
-        .filter(|p| staged_from.contains(p.as_str()) && staged_to.contains(p.as_str()))
+        .filter(|p| staged_from.contains(p.as_bytes()) && staged_to.contains(p.as_bytes()))
         .collect())
 }
 

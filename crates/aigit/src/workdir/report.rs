@@ -1,7 +1,8 @@
 //! Reporting work-directory state for `aigit status`, `sync`, `land`, and `publish`.
 //!
-//! After worktree follow/recovery, `ReportMode::Status` reports
-//! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
+//! Without recovering interrupted writes or settling `merging`/`following`,
+//! `ReportMode::Status` reports `main`, `base`, `behind`, `status`, and `mirror`
+//! from a single `main` snapshot.
 use super::caught_steps::CaughtStepView;
 use super::queue_ops::queue_alarms;
 use super::{Outcome, WorkDir, ask, items, reverted_status, view};
@@ -91,8 +92,6 @@ pub fn status_command(
 }
 
 struct ReportNotes {
-    caught_up_from: Option<String>,
-    caught_up_to: Option<String>,
     catch_up_error: Option<String>,
     last_landed: Value,
 }
@@ -132,20 +131,12 @@ fn compute_notes(
 ) -> ReportNotes {
     let merging = wd.state.merging.is_some();
     if mode == ReportMode::Sync {
-        let caught_up_from = wd.state.caught_up_from.take();
-        let caught_up_to = wd.state.caught_up_to.take();
         let taken_landed = wd.state.last_landed.take();
         let cleared_err = wd.state.catch_up_error.clear();
-        if caught_up_from.is_some()
-            || caught_up_to.is_some()
-            || cleared_err
-            || taken_landed.is_some()
-        {
+        if cleared_err || taken_landed.is_some() {
             wd.state_dirty.set(true);
         }
         return ReportNotes {
-            caught_up_from,
-            caught_up_to,
             catch_up_error: None,
             last_landed: if has_change {
                 Value::Null
@@ -154,25 +145,12 @@ fn compute_notes(
             },
         };
     }
-    let (caught_up_from, caught_up_to) = if mode == ReportMode::Publish {
-        if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
-            && wd.state.catch_up_error.clear()
-        {
-            wd.state_dirty.set(true);
-        }
-
-        let from = wd.state.caught_up_from.take();
-        let to = wd.state.caught_up_to.take();
-        if from.is_some() || to.is_some() {
-            wd.state_dirty.set(true);
-        }
-        (from, to)
-    } else {
-        (
-            wd.state.caught_up_from.clone(),
-            wd.state.caught_up_to.clone(),
-        )
-    };
+    if mode == ReportMode::Publish
+        && ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
+        && wd.state.catch_up_error.clear()
+    {
+        wd.state_dirty.set(true);
+    }
     let last_landed = if has_change {
         Value::Null
     } else {
@@ -185,8 +163,6 @@ fn compute_notes(
         wd.state_dirty.set(true);
     }
     ReportNotes {
-        caught_up_from,
-        caught_up_to,
         catch_up_error: wd
             .state
             .catch_up_error
@@ -447,6 +423,8 @@ fn report_listing(
         reverted_limit,
     )?;
     let caught_up_steps = caught_steps(center, wd, mode)?;
+    let caught_up_from = caught_up_steps.first().map(|s| s.base.as_str());
+    let caught_up_to = caught_up_steps.last().map(|s| s.main.as_str());
     let notes = compute_notes(&history, wd, change.is_some(), &main, base == main, mode);
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
@@ -469,8 +447,8 @@ fn report_listing(
         "behind": base != main,
         "missed_landing": steps.missed(),
         "merged": out.merged,
-        "caught_up_from": notes.caught_up_from,
-        "caught_up_to": notes.caught_up_to,
+        "caught_up_from": caught_up_from,
+        "caught_up_to": caught_up_to,
         "caught_up_steps": super::compat::legacy_caught_step_rows(&caught_up_steps),
         "caught_up_step_list": caught_up_steps,
         "catch_up_error": notes.catch_up_error,

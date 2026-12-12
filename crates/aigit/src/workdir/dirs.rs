@@ -22,9 +22,7 @@ fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &st
     {
         return m.main.clone();
     }
-    center
-        .git
-        .merge_base(&head, main)
+    super::state::base_for_head(center, &head, main)
         .ok()
         .flatten()
         .unwrap_or_default()

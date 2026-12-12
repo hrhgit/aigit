@@ -33,6 +33,14 @@ pub(crate) enum CatchUpOutcome {
     },
 }
 
+/// Result of walking one or more automatic catch-up steps, keeping `progressed`
+/// even when a later step is blocked, busy, deferred, or fails (X21).
+pub(crate) struct CatchUpWalk {
+    pub progressed: bool,
+    pub outcome: CatchUpOutcome,
+    pub error: Option<aigit_core::error::Error>,
+}
+
 /// Restore private-index trust when a read-only `snapshot()` in `catch_up`
 /// did not apply anything and `tree`/`base` still match the last published version.
 fn restore_trust(
@@ -94,37 +102,40 @@ pub(crate) fn change_worked_on(center: &Center, wd: &WorkDir) -> Result<bool> {
     Ok(item["last_entry_state"].as_str() == Some("queued"))
 }
 
-/// Unified catch-up used by both `spread` and `mirror::align` (always runs
-/// outside `branch.lock`; moving `refs/heads/<main>` goes through `mirror::advance`).
-pub(crate) fn catch_up_outcome(
-    center: &Center,
-    wd: &mut WorkDir,
-    expected_main_branch: Option<&str>,
-) -> Result<CatchUpOutcome> {
+/// Unified catch-up used by `spread` (always runs outside `branch.lock`;
+/// moving `refs/heads/<main>` goes through `mirror::advance`).
+pub(crate) fn catch_up_outcome(center: &Center, wd: &mut WorkDir) -> Result<CatchUpWalk> {
     let main_ref = branch_ref(center);
     let (head, cur_branch) = wd.position()?;
-    if let Some(want) = expected_main_branch
-        && cur_branch.as_deref() != Some(want)
-    {
-        return Ok(CatchUpOutcome::Deferred);
-    }
     let on_main = cur_branch.as_deref() == Some(main_ref.as_str());
     if on_main && center.cli.get(&seen_key(center))?.as_deref() != Some(head.as_str()) {
-        return Ok(CatchUpOutcome::Deferred);
+        return Ok(CatchUpWalk {
+            progressed: false,
+            outcome: CatchUpOutcome::Deferred,
+            error: None,
+        });
     }
     let progressed = settle_in_progress(center, wd)?;
     wd.refresh_merging(center)?;
     wd.save_if_dirty()?;
     let Some(main) = center.git.ref_commit(MAIN)? else {
-        return Ok(CatchUpOutcome::Deferred);
+        return Ok(CatchUpWalk {
+            progressed,
+            outcome: CatchUpOutcome::Deferred,
+            error: None,
+        });
     };
     let base = wd.base_against(center, &main)?;
     if base == main {
         let _ = super::done::close_if_done_at_main(center, wd, &main)?;
-        return Ok(if progressed {
-            CatchUpOutcome::CaughtUp
-        } else {
-            CatchUpOutcome::Deferred
+        return Ok(CatchUpWalk {
+            progressed,
+            outcome: if progressed {
+                CatchUpOutcome::CaughtUp
+            } else {
+                CatchUpOutcome::Deferred
+            },
+            error: None,
         });
     }
     let steps = FollowSteps::for_dir(center, wd, &base, &main)?;
@@ -139,21 +150,31 @@ fn run_steps(
     base: &str,
     steps: &FollowSteps,
     mut progressed: bool,
-) -> Result<CatchUpOutcome> {
+) -> Result<CatchUpWalk> {
+    let mut error = None;
     let stop = steps.walk(base, |from, to| {
-        let result = catch_up_step(center, wd, main_ref, on_main, from, to)?;
-        Ok(if matches!(result, CatchUpOutcome::CaughtUp) {
-            progressed = true;
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(result)
-        })
+        match catch_up_step(center, wd, main_ref, on_main, from, to) {
+            Ok(CatchUpOutcome::CaughtUp) => {
+                progressed = true;
+                Ok(ControlFlow::Continue(()))
+            }
+            Ok(other) => Ok(ControlFlow::Break(other)),
+            Err(e) => {
+                error = Some(e);
+                Ok(ControlFlow::Break(CatchUpOutcome::Deferred))
+            }
+        }
     })?;
-    Ok(stop.unwrap_or(if progressed {
+    let outcome = stop.unwrap_or(if progressed {
         CatchUpOutcome::CaughtUp
     } else {
         CatchUpOutcome::Deferred
-    }))
+    });
+    Ok(CatchUpWalk {
+        progressed,
+        outcome,
+        error,
+    })
 }
 
 pub(crate) fn catch_up_step(
@@ -319,7 +340,10 @@ pub(crate) fn before_publish(center: &Center, wd: &mut WorkDir) -> Result<()> {
     if steps.missed().is_none() {
         return Ok(());
     }
-    let outcome = run_steps(center, wd, &main_ref, on_main, &base, &steps, progressed)?;
+    let walk = run_steps(center, wd, &main_ref, on_main, &base, &steps, progressed)?;
+    if let Some(e) = walk.error {
+        return Err(e);
+    }
     let now_base = wd.base_against(center, &main)?;
     if wd.state.merging.is_none()
         && wd.state.following.is_none()
@@ -328,7 +352,7 @@ pub(crate) fn before_publish(center: &Center, wd: &mut WorkDir) -> Result<()> {
     {
         return Ok(());
     }
-    let why = match outcome {
+    let why = match walk.outcome {
         CatchUpOutcome::Blocked {
             why: Some(reason), ..
         } => reason,

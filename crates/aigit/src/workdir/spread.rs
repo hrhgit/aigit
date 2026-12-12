@@ -247,15 +247,24 @@ pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
         {
             continue;
         }
-        match catch_up_outcome(center, &mut wd, None) {
-            Ok(CatchUpOutcome::CaughtUp) => {
-                brought.push(wt.root.to_string_lossy().into_owned());
+        match catch_up_outcome(center, &mut wd) {
+            Ok(walk) => {
+                if walk.progressed {
+                    brought.push(wt.root.to_string_lossy().into_owned());
+                }
+                if let Some(e) = walk.error {
+                    if e.code == "busy" {
+                        skipped_busy = true;
+                        busy_locks.push(BusyLock::detect(center, &wt_gitdir, wt_branch.as_deref()));
+                    } else {
+                        wd.state.catch_up_error.set(e.message, start_main.clone());
+                        let _ = wd.save();
+                    }
+                } else if matches!(walk.outcome, CatchUpOutcome::Busy) {
+                    skipped_busy = true;
+                    busy_locks.push(BusyLock::detect(center, &wt_gitdir, wt_branch.as_deref()));
+                }
             }
-            Ok(CatchUpOutcome::Busy) => {
-                skipped_busy = true;
-                busy_locks.push(BusyLock::detect(center, &wt_gitdir, wt_branch.as_deref()));
-            }
-            Ok(CatchUpOutcome::Deferred | CatchUpOutcome::Blocked { .. }) => {}
             Err(e) if e.code == "busy" => {
                 skipped_busy = true;
                 busy_locks.push(BusyLock::detect(center, &wt_gitdir, wt_branch.as_deref()));

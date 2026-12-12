@@ -21,6 +21,13 @@ pub enum CaughtStep {
     Legacy(super::compat::LegacyCaughtStep),
 }
 impl CaughtStep {
+    pub(super) fn main(&self) -> &str {
+        match self {
+            Self::Legacy(row) => row.main(),
+            Self::Current(s) => &s.main,
+        }
+    }
+
     pub(super) fn report(&self, center: &Center) -> Result<CaughtStepView> {
         match self {
             Self::Legacy(row) => Ok(row.to_view()),
@@ -50,12 +57,19 @@ pub(super) struct CaughtStepView {
     pub after_tree: String,
 }
 
+impl super::State {
+    /// Target main commit of the latest recorded catch-up step (computed, not persisted).
+    pub(super) fn caught_up_to(&self) -> Option<&str> {
+        self.caught_up_steps.last().map(CaughtStep::main)
+    }
+}
+
 impl WorkDir {
     pub(super) fn clear_steps(&mut self) {
-        self.state.caught_up_steps.clear();
-        self.state.caught_up_from = None;
-        self.state.caught_up_to = None;
-        self.state_dirty.set(true);
+        if !self.state.caught_up_steps.is_empty() {
+            self.state.caught_up_steps.clear();
+            self.state_dirty.set(true);
+        }
     }
     pub(super) fn record_follow(&mut self, center: &Center, m: &Merging) -> Result<()> {
         let Some([base, from, to]) = &m.follow_step else {
@@ -84,7 +98,7 @@ impl WorkDir {
         Ok(())
     }
     pub(super) fn record_step(&mut self, base: &str, main: &str, snapshots: Option<[String; 2]>) {
-        if self.state.caught_up_to.as_deref() == Some(main) {
+        if self.state.caught_up_to() == Some(main) {
             return;
         }
         let steps = &mut self.state.caught_up_steps;
@@ -96,11 +110,6 @@ impl WorkDir {
         if steps.len() > 20 {
             steps.drain(..steps.len() - 20);
         }
-        self.state.caught_up_from = steps.first().map(|s| match s {
-            CaughtStep::Legacy(row) => row.base().to_owned(),
-            CaughtStep::Current(row) => row.base.clone(),
-        });
-        self.state.caught_up_to = Some(main.into());
         self.state.catch_up_error.clear();
     }
 }

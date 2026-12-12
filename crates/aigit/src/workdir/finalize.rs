@@ -202,7 +202,7 @@ impl WorkDir {
         let ours = center.git.tree_of(head)?;
         let main_tree = center.git.tree_of(main)?;
         let committed = center.merge_trees(&base_tree, &ours, &main_tree)?;
-        let joined = super::resolution::resolved_tree(center, committed, tree)?;
+        let joined = super::resolution::resolved_tree(center, committed, &ours, &main_tree, tree)?;
         let message = format!(
             "aigit: 并入主干 {}\n\n{}: {main}\n",
             &main[..main.len().min(12)],

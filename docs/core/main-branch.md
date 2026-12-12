@@ -69,7 +69,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `spread` 与 `followCommand` | `runner.lock(E,T)`（已在 `queue run` 中持有）→ `spread.lock(E,B)` → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch.lock(E,T)`（仅主检出移动分支时）→ `cli/state.db` 写；调 `aigit.followCommand` 时叠持 `spread.lock` + 该目录 `aigit-work.lock`（从 `align` 调入时不持 `spread.lock`） |
 | `sync` / `merge` / `publish` / `land` / `new` / `close` / `abandon` | `aigit-work.lock(E,B)` → `branch.lock(E,B)`（仅主检出移动分支或补齐 intake 时）→ 经请求调内核 / 写 `cli/state.db`；`land` 等落地前先写进程号占位 `aigit-hold/<前缀>-<pid>-<序号>` 再放开 `aigit-work.lock`，等完重新拿锁并核对 |
 | `aigit hold` | 写/放占位时短持 `aigit-work.lock(E,B)`，不连中心；不带参数查看不拿锁 |
-| `status` | 准备阶段按需对齐 `main` 分支（`mirror::align`）；`aigit-work.lock(E,B)`（补完中断的 `WriteStep`、只读算状态、不写 `aigit-work.json`）→ 放锁 → 问 `status` 插件 |
+| `status` | 准备阶段按需对齐 `main` 分支（`mirror::align`，主检出存在中断写盘、`merging`/`following` 或损坏 `aigit-work.json` 时跳过）；`aigit-work.lock(E,B)`（不恢复中断写盘、不收尾 `merging`/`following`、不改名坏掉的 `aigit-work.json`，内存现算状态不写盘）→ 放锁 → 问 `status` 插件 |
 | `main-hook`（`post-commit`） | `aigit-work.lock(E,T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(E,T)` → 读状态并落盘 `mainhook.json` |
 | `plugin run` 送事件 | `event.lock(E,T)`（与 `queue run` 一样在 `session.prepare()` 之前先试拿，拿不到立即返回；跨越整个 `on-event` 调用）→ `cli/state.db` 写 |
 
@@ -100,7 +100,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 - `git config aigit.follow false`：落地不再带动 `main` 分支，检出它的目录不会自己变，别的工作目录也不会（见 `workdir.md` 的“工作目录跟上主干”）；要跟上时在那里跑 `aigit sync`。git 这一边进主干不受这个开关影响。
 - `git config aigit.mainHook false`：`main` 分支上的主检出钩子（`post-commit`）不再做事（钩子还在），提交照“谁动了，怎么办”处理。
-- 对齐是每条普通命令开始时做的，只看不改的普通命令（`status`、`ls`、`show`）也做（`aigit request` 原样转发，发请求前不顺手对齐）。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件。
+- 对齐是每条普通命令开始时做的，只看不改的普通命令（`status`、`ls`、`show`）也做（`aigit request` 原样转发，发请求前不顺手对齐；在主检出里运行 `aigit abandon` 时同样跳过对齐，避免顺手把未收编的普通提交收进主干）。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件；其中 `status` 遇到主检出存在中断写盘、`merging`/`following` 或损坏的 `aigit-work.json` 时跳过主检出对齐，不恢复、不收尾、不改名状态文件。
 - 对齐这一步出了错（比如引用被别的程序锁着）：命令在标准错误里说一句，然后按主干现在的样子接着做，不因此失败。
 - `status`、`sync`、`merge`、`publish`、`land` 以及经 `aigit request` 发的 `{"protocol":2,"op":"main"}`（命令行层补上）的 JSON 输出里有一项 `mirror`：`branch`（分支名）、`at`（分支在哪个提交）、`follow`（开关）、`state`、`reason`（结构化原因码，如被拒收时的 `landing_outside`）、`alarm`（是否真正卡住报警）、`behind_count`（落后主干几次落地）、`dir`（检出目录，受阻时给出）、`dirty`/`failed`、`paths`（冲突或被忽略的文件）、`why`（原因）、`since`（起始时间戳）。
 

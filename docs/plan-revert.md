@@ -21,7 +21,7 @@
 
 ## 实现
 
-工作目录、主检出（含 `post-commit`）和外部跟随共用 `FollowSteps`（仅在确有未跟过的本目录落地时才查 `rev-list`）。`workdir/dirs.rs` 的 `close_gone` 在命令起止、`queue run` 每条后、`mirror::intake` 及 `main-hook` 统一清理（含同一 `dir_id` 下多余的旧开改动按 `replaced` 关闭）；主检出 `post-commit` 与 `mirror::intake` 推进主干到清洁主检出后走同一个 `reached_main`。所有工作树写盘经 `workdir/recover_files.rs` 的两段 `WriteStep`（`writing`/`written`），只读 `aigit status` 不恢复写盘中断，只提示运行 `aigit sync` 接着做。过渡兼容集中在 `workdir/compat.rs` 与 `aigit-agent/src/core/compat.rs`。
+工作目录、主检出（含 `post-commit`）和外部跟随共用 `FollowSteps`（仅在确有未跟过的本目录落地时才查 `rev-list`）。`workdir/dirs.rs` 的 `close_gone` 在命令起止、`queue run` 每条后、`mirror::intake` 及 `main-hook` 统一清理（含同一 `dir_id` 下多余的旧开改动按 `replaced` 关闭）；主检出 `post-commit` 与 `mirror::intake` 推进主干到清洁主检出后走同一个 `reached_main`。所有工作树写盘经 `workdir/recover_files.rs` 的单路回退 `WriteStep`（已到落定点只做可重复收尾，否则按文件与暂存区回退），`aigit status` 不恢复中断的写盘、不收尾 `merging`/`following`、不改名坏掉的状态文件，只提示运行 `aigit sync` 接着做。过渡兼容集中在 `workdir/compat.rs` 与 `aigit-agent/src/core/compat.rs`。
 
 `workdir/reverted_status.rs` 生成 JSON 字段 `reverted`、`reverted_total` 和 `reverted_skipped`，按**撤回提交**在主干上的先后排（最新的撤回在前；同一撤回提交撤多笔时再按落地先后，新的在前），默认列 20 次，`aigit status` 文本也列出，`aigit status --all-reverted` 列全部；解析 `Aigit-Rollback:` 尾注去空白，目标提交找不到时跳过该条并在文字里提示一句，不让 `status` 整体失败。插件按撤回提交去重并从升级基线起跟踪 `reverted_total`，每批溢出用独立键（`reverted-overflow:<旧>:<新>`），指引 `aigit status --all-reverted`。取回的内容走普通自动落地时机。
 
@@ -36,7 +36,7 @@
 
 ## 场景测试
 
-`crates/aigit/tests/revert_back/`、`revert_follow.rs`、`revert_recovery.rs`、`reverted_history.rs` 用真实命令覆盖 `multi/revert-findings.md` 的第 1–7、9 种情形与多步跟随、中断恢复、状态清查。第 8 种在 `aigit-plus/aigit-agent/tests/landing_reverted.rs`，同时测试空闲叫醒及批量撤回。`reverted_hosts.rs` 核对各宿主能送话的时机。`catch_up_tail.rs` 核对目录还挂着原改动时能接着改。
+`crates/aigit/tests/revert_back/`、`revert_follow.rs`、`revert_recovery.rs`、`reverted_history.rs`、`write_step_recovery.rs`、`workdir_w04_w26.rs`、`merge_at_theirs.rs`、`recover_rollback.rs`、`workdir_carried_and_close.rs`、`wdrest_fixes.rs`、`wdrest_resolution.rs` 用真实命令覆盖 `multi/revert-findings.md` 的第 1–7、9 种情形与多步跟随、单路回退恢复、状态清查及复审回归。第 8 种在 `aigit-plus/aigit-agent/tests/landing_reverted.rs`，同时测试空闲叫醒及批量撤回。`reverted_hosts.rs` 与 `agent_w16_w21.rs` 核对各宿主送话时机与边界行为。`catch_up_tail.rs` 核对目录还挂着原改动时能接着改。
 
 ## 状态读取开销
 

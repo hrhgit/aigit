@@ -76,7 +76,7 @@
 **中断后怎么恢复与断电之后。** 主干的历史是唯一的依据：落地提交末尾写着它来自哪个版本。全部请求开头核对主干时发现主干上有库里没记的落地提交就补记，并把对应的排着的条目记成 `landed`；结算只认仍排着的条目（`outcome IS NULL`），已经取消或被拒的条目不会因为之前的候选被外部放上主干而改写为 `landed`。断电丢掉 SQLite 最后几次写入时：
 
 - 工作目录记着的版本中心没有了：顺着 `Aigit-Previous` 往回找中心还有的最新一版再记；帮手发的新版照常并入；一版也接不上报 `stale`。
-- 工作目录 `aigit-work.json` 读不了、没了或变旧：按中心 `changes.attached` 找回仍开着的改动接着做，损坏文件改名为 `aigit-work.json.bad` 并提示。
+- 工作目录 `aigit-work.json` 读不了、没了或变旧：按中心 `changes.attached` 找回仍开着的改动接着做；损坏文件由下一条会写的命令改名为 `aigit-work.json.bad` 并提示（`aigit status` 只提示、不改名）。
 - 回答交出去之前统一按事件水位落盘：除带 `on_disk: true` 的读请求外，只要 `MAX(events.seq) > events_durable` 就以 `PRAGMA synchronous=FULL` 刷盘并抬高 `events_durable`（含各版 `publish` 与产生 `waiting`/队列事件的 `verdict`）；未产生新事件的 `verdict` 写入（例如仍需等别的检查程序放行的 `pass` 或撤回结论）不单独刷盘（断电丢了由 `aigit queue run` 重问）。仅 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）接受 `on_disk: true`（写请求一律拒收）：跳过返回前刷盘，并对 `main`/`changes`/`events` 将返回的事件与序号截到 `events_durable`（命令行 `aigit publish` 事后另发带 `on_disk: true` 的 `events`）。
 - 核对主干先读后写、连续竞态 4 次后改先占库写锁再读；`meta.trunk_main`/`trunk_step` 记着 `trunk_landings` 算到的位置，水位可信时补算到现在，步号失效、旧库升级或水位缺失时全量重算；只要新主干仍是旧主干的后代（即使旧主干落在新主干合并提交的第二父一侧）就按往前走处理（`rewritten: false`，按索引撤销分叉步之后受影响的侧边记录再沿新第一父提交线按批重放）；仅当新主干不是旧主干的后代时才算被改写，按主干够得着的历史全量重算 `trunk_landings` 并发 `main_advanced`（`rewritten: true`）；事件与改动开关统一由核对前后两个状态的差算出。
 

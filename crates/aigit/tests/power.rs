@@ -116,13 +116,17 @@ fn a_state_file_cut_short_keeps_its_change() {
         "{}",
         r.out
     );
-    assert!(Path::new(&gitdir).join("aigit-work.json.bad").exists());
+    // X22: `status` reports corrupt `aigit-work.json` without renaming it on disk;
+    // the next writing command (`sync`) renames it to `.bad`.
+    assert!(file.exists(), "status must not rename corrupt state file");
+    assert!(!Path::new(&gitdir).join("aigit-work.json.bad").exists());
 
     // Found again, it takes the change's first version for its own (one of
     // its versions may be a helper's), and what came after is taken in.
     lab.set_line(&w, "f.txt", 8, "eight");
     let r = lab.ok(&w, &["sync"]);
     assert_eq!(r["pending"], serde_json::json!([]), "{r}");
+    assert!(Path::new(&gitdir).join("aigit-work.json.bad").exists());
     assert_eq!(lab.change(&w), change);
     let now = versions(&lab, &change);
     assert_eq!(now.len(), 3, "{now:?}");

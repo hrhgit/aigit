@@ -13,7 +13,7 @@ use std::time::Duration;
 /// `index.lock` (e.g. concurrent `git status` refreshing the stat cache).
 /// Total ~255ms: outlasts brief git readers under load without stalling long
 /// if a lock stays held.
-pub(crate) const INDEX_LOCK_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 100];
+const INDEX_LOCK_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 100];
 
 /// Result of resetting the worktree's real git index (`read-tree --reset`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,20 +162,21 @@ impl WorkDir {
         Ok((!paths.is_empty()).then_some(IgnoredInWay { paths, non_utf8 }))
     }
 
-    /// Single helper for every real-worktree `git read-tree` call (forward,
-    /// reset, and rollback): retries transiently on `<gitdir>/index.lock` using
-    /// `INDEX_LOCK_BACKOFF_MS` plus at most one immediate retry when a transient
-    /// lock vanished right before the on-disk check.
-    pub(crate) fn read_tree_with_retry(
+    /// Single helper for real-worktree git index commands (`read-tree`,
+    /// `reset`, `update-index`): retries transiently on `<gitdir>/index.lock`
+    /// using `INDEX_LOCK_BACKOFF_MS` plus at most one immediate retry when a
+    /// transient lock vanished right before the on-disk check.
+    pub(crate) fn run_index_cmd_with_retry(
         &self,
         args: &[&str],
+        input: Option<&[u8]>,
         mut abort_if: impl FnMut() -> Result<bool>,
     ) -> Result<ReadTreeOutcome> {
         let lock = self.gitdir.join("index.lock");
         let mut lock_tries = 0usize;
         let mut vanished_retried = false;
         loop {
-            let out = self.git.exec(args, &[], None)?;
+            let out = self.git.exec_input(args, &[], input)?;
             if out.code == 0 {
                 return Ok(ReadTreeOutcome::Done);
             }
@@ -202,6 +203,15 @@ impl WorkDir {
         }
     }
 
+    /// Run real-worktree `git read-tree` via [`Self::run_index_cmd_with_retry`].
+    pub(crate) fn read_tree_with_retry(
+        &self,
+        args: &[&str],
+        abort_if: impl FnMut() -> Result<bool>,
+    ) -> Result<ReadTreeOutcome> {
+        self.run_index_cmd_with_retry(args, None, abort_if)
+    }
+
     /// Advance the real worktree index from `from_tree` to `to_tree` while
     /// preserving non-conflicting staged index edits (`git read-tree -m -i`, F39),
     /// resetting only incoming paths when a staged path conflicts.
@@ -225,16 +235,15 @@ impl WorkDir {
                     "--pathspec-from-file=-",
                     "--pathspec-file-nul",
                 ];
-                let out = self.git.exec(&args, &[], Some(&pathspec))?;
-                if out.code == 0 {
-                    Ok(IndexReset::Done)
-                } else if self.gitdir.join("index.lock").exists() {
-                    Ok(IndexReset::LockBusy)
-                } else {
-                    err(
-                        "git",
-                        format!("无法更新暂存区：{stderr}；{}", out.stderr.trim()),
-                    )
+                match self
+                    .run_index_cmd_with_retry(&args, Some(pathspec.as_bytes()), || Ok(false))?
+                {
+                    ReadTreeOutcome::Done => Ok(IndexReset::Done),
+                    ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
+                    ReadTreeOutcome::Failed { stderr: reset_err } => {
+                        err("git", format!("无法更新暂存区：{stderr}；{reset_err}"))
+                    }
+                    ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
                 }
             }
             ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),

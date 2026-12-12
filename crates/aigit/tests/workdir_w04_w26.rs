@@ -236,7 +236,10 @@ fn w14_w26_dir_id_discovery_and_duplicate_attached() {
     assert!(gd1.join("aigit-dir-id").is_file());
     fs::write(gd1.join("aigit-work.json"), "{broken json").unwrap();
     let _ = lab.quiet(&w1, &["status", "--no-plugins"]);
-    assert!(!gd1.join("aigit-work.json").exists());
+    // X22: `status` leaves corrupt `aigit-work.json` un-renamed; the next
+    // writing command (`queue run` / `spread`) renames it to `.bad` and follows.
+    assert!(gd1.join("aigit-work.json").exists());
+    assert!(!gd1.join("aigit-work.json.bad").exists());
     let dirs = lab.quiet(&repo, &["dirs"]);
     let listed: Vec<&str> = dirs["dirs"]
         .as_array()
@@ -251,6 +254,7 @@ fn w14_w26_dir_id_discovery_and_duplicate_attached() {
     lab.set_line(&peer, "f.txt", 2, "peer-m1");
     lab.quiet(&peer, &["land", "-m", "M1", "--no-wait"]);
     lab.quiet(&repo, &["queue", "run"]);
+    assert!(gd1.join("aigit-work.json.bad").exists());
     let m1 = lab.main();
     assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), m1);
 

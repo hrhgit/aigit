@@ -101,6 +101,12 @@ fn lower_bounds(center: &Center, ids: &[&str]) -> Result<Vec<String>> {
     Ok(bounds)
 }
 
+/// Whether `reason` is what the kernel writes for a rollback without `-m`
+/// (`aigit_core::message::rollback`).
+fn default_rollback_reason(reason: &str, target: &str, subject: &str) -> bool {
+    reason == format!("退回到 {}：{}", &target[..target.len().min(12)], subject)
+}
+
 /// Whether `reason` is what the kernel writes for a revert without `-m`
 /// (`aigit_core::message::revert`): named after the landing's subject, or its
 /// change or commit when the subject is empty.
@@ -182,12 +188,12 @@ impl Reports {
                 .filter(|p| !p.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let default_rollback = if let Some(target) = trailers
-                .lines()
-                .find_map(|l| l.strip_prefix("Aigit-Rollback:").map(str::trim))
-                .filter(|s| !s.is_empty())
+            let default_rollback = if let Some(target) = undo
+                .trailers(aigit_core::trailers::ROLLBACK)
+                .into_iter()
+                .find(|s| !s.is_empty())
             {
-                let target_info = match center.git.commit_info(target) {
+                let target_info = match center.git.commit_info(&target) {
                     Ok(info) => info,
                     Err(e) if e.code == "not_found" => {
                         self.reasons.insert(revert.into(), None);
@@ -195,12 +201,7 @@ impl Reports {
                     }
                     Err(e) => return Err(e),
                 };
-                reason
-                    == format!(
-                        "退回到 {}：{}",
-                        &target[..target.len().min(12)],
-                        target_info.subject()
-                    )
+                default_rollback_reason(&reason, &target, target_info.subject())
             } else {
                 false
             };

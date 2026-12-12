@@ -38,11 +38,11 @@ pub(super) fn ensure_dir_id(gitdir: &Path) -> Result<String> {
 }
 
 /// Whether `gitdir` belongs to an aigit-managed work directory: checked
-/// primarily by `aigit-dir-id` (with `aigit-work.json` fallback for legacy
-/// directories) so deleting or corrupting `aigit-work.json` never drops it
-/// from `aigit dirs` or `spread` (W14, W26).
+/// by `aigit-dir-id` (plus the legacy fallback in `compat.rs`) so deleting or
+/// corrupting `aigit-work.json` never drops it from `aigit dirs` or `spread`
+/// (W14, W26).
 pub(super) fn is_tracked_dir(gitdir: &Path) -> bool {
-    dir_id(gitdir).is_some() || gitdir.join(super::state::STATE).is_file()
+    dir_id(gitdir).is_some() || super::compat::is_legacy_tracked_dir(gitdir)
 }
 
 /// Ordering key for open attached changes of the same directory: newest wins.
@@ -59,12 +59,10 @@ pub(super) fn newest_attached<'a>(items: &[&'a Value]) -> Option<&'a Value> {
     items.iter().copied().max_by_key(|c| attached_order_key(c))
 }
 
-/// Whether `item`'s recorded `dir.machine` belongs to this machine (missing or
-/// empty machine counts as local for legacy/minimal center records).
+/// Whether `item`'s recorded `dir.machine` belongs to this machine (plus the
+/// legacy missing/empty machine fallback in `compat.rs`).
 pub(super) fn is_local_machine(item: &Value, machine: &str) -> bool {
-    item["dir"]["machine"]
-        .as_str()
-        .is_none_or(|m| m.is_empty() || m == machine)
+    is_strict_local_machine(item, machine) || super::compat::is_legacy_missing_machine(item)
 }
 
 /// Whether `item`'s recorded `dir.machine` strictly equals `machine` (required

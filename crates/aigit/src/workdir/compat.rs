@@ -1,14 +1,23 @@
 //! Every piece of code that reads what an older aigit left in a work
 //! directory or the center lives here, with the condition for deleting it.
 //!
-//! - `aigit-work.json` fields that are gone (`absorbed_reverts` and others):
-//!   serde ignores unknown fields, and the next write drops them. Nothing to
-//!   delete; noted here so nobody adds an import for them.
+//! - `aigit-work.json` fields that are gone (`absorbed_reverts`,
+//!   `caught_up_from`, `caught_up_to`, and others): serde ignores unknown
+//!   fields, and the next write drops them. Nothing to delete; noted here so
+//!   nobody adds an import for them.
 //! - `parse_write_step`: tolerates legacy `WriteStep` fields removed when
 //!   two-phase recovery was replaced by single-path rollback (`phase`,
 //!   `trunk_main`, `staged`, `Action::Merge::{follow_base, commit_base}`,
 //!   `Action::Adopt::{conflicts, merging}`). Delete this helper and its compat
 //!   test two weeks after release (发版后两周).
+//! - `is_legacy_tracked_dir`: treats a worktree with `aigit-work.json` but no
+//!   `aigit-dir-id` as tracked (pre-0.4 directories created before `connect` /
+//!   `enlist` always wrote `aigit-dir-id`). Delete once every pre-0.4 worktree
+//!   has been re-connected or enlisted (发版后两周).
+//! - `is_legacy_missing_machine`: treats center change records with missing or
+//!   empty `dir.machine` as local (pre-0.4 / minimal records created before
+//!   `publish` always sent `dir.machine`). Delete one stable release after all
+//!   callers send `dir.machine` and no pre-0.4 center rows lack it.
 //! - `import_applying`: the 0.3 `applying` field of `aigit-work.json`, an
 //!   interrupted worktree write from before `aigit-apply.json`. Delete once
 //!   every worktree last opened by 0.3 has been opened again.
@@ -26,6 +35,8 @@ use super::recover_files::{Action, WriteStep};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
 
 /// 0.3 four-element `[base, main, before_tree, after_tree]` row in `caught_up_steps`.
 #[derive(Serialize, Deserialize, Clone)]
@@ -33,8 +44,8 @@ use serde::{Deserialize, Serialize};
 pub struct LegacyCaughtStep([String; 4]);
 
 impl LegacyCaughtStep {
-    pub(super) fn base(&self) -> &str {
-        &self.0[0]
+    pub(super) fn main(&self) -> &str {
+        &self.0[1]
     }
 
     pub(super) fn to_view(&self) -> CaughtStepView {
@@ -54,6 +65,20 @@ pub(super) fn legacy_caught_step_rows(steps: &[CaughtStepView]) -> Vec<[&str; 4]
         .iter()
         .map(|s| [&*s.base, &*s.main, &*s.before_tree, &*s.after_tree])
         .collect()
+}
+
+/// Fallback for pre-0.4 worktrees that have `aigit-work.json` without
+/// `aigit-dir-id` (delete once every pre-0.4 worktree has been re-connected or
+/// enlisted: 发版后两周).
+pub(super) fn is_legacy_tracked_dir(gitdir: &Path) -> bool {
+    gitdir.join(super::state::STATE).is_file()
+}
+
+/// Fallback treating missing or empty `dir.machine` on center records as local
+/// (delete one stable release after all callers send `dir.machine` and no
+/// pre-0.4 center rows lack it).
+pub(super) fn is_legacy_missing_machine(item: &Value) -> bool {
+    item["dir"]["machine"].as_str().is_none_or(str::is_empty)
 }
 
 /// Parse `aigit-apply.json` / `mainhook.json`, tolerating legacy `phase`,
@@ -152,5 +177,18 @@ mod tests {
         });
         let step2 = parse_write_step(&serde_json::to_vec(&adopt_raw).unwrap()).unwrap();
         assert!(matches!(step2.action, Action::Adopt { ref version } if version.commit == "vvvv"));
+    }
+
+    #[test]
+    fn legacy_origin_fallbacks_and_in_line_states() {
+        assert!(super::is_legacy_missing_machine(&json!({})));
+        assert!(super::is_legacy_missing_machine(
+            &json!({"dir": {"machine": ""}})
+        ));
+        assert!(!super::is_legacy_missing_machine(
+            &json!({"dir": {"machine": "m1"}})
+        ));
+        assert_eq!(crate::workdir::IN_LINE, &["queued", "waiting"]);
+        assert!(!crate::workdir::is_in_line("running"));
     }
 }

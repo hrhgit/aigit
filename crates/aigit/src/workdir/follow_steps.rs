@@ -213,7 +213,11 @@ impl Target {
         let fork_tree = center.git.tree_of(fork)?;
         let shared = center.merge_trees(&common, &v_head_tree, &fork_tree)?;
         Ok(Some(super::resolution::keep_clean_paths(
-            center, shared, &fork_tree,
+            center,
+            shared,
+            &v_head_tree,
+            &fork_tree,
+            &fork_tree,
         )?))
     }
 }

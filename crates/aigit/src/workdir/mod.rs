@@ -33,6 +33,7 @@ mod scan;
 mod snapshot;
 pub(crate) mod spread;
 mod state;
+mod state_slots;
 mod sync;
 mod tree_snap;
 mod view;
@@ -73,9 +74,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const LOCK: &str = "aigit-work.lock";
 
 /// Every read-time queue entry state that has not ended.
-pub const IN_LINE: &[&str] = &["queued", "waiting", "running"];
+pub const IN_LINE: &[&str] = &["queued", "waiting"];
 
-/// Whether read-time queue entry `state` is still active (`queued`, `waiting` or `running`).
+/// Whether read-time queue entry `state` is still active (`queued` or `waiting`).
 pub fn is_in_line(state: &str) -> bool {
     IN_LINE.contains(&state)
 }
@@ -330,7 +331,7 @@ impl WorkDir {
             at: RefCell::new(None),
             ident: OnceCell::new(),
         };
-        wd.load(center, quiet);
+        wd.load(center, quiet, !do_recover);
         if do_recover {
             wd.recover(center);
         }
@@ -373,7 +374,7 @@ impl WorkDir {
         center.clear_attached_cache();
         self.clear_position();
         self.closed_change = None;
-        self.load(center, false);
+        self.load(center, false, false);
         self.recover(center);
         let _ = self.refresh_merging(center);
         Ok(())

@@ -316,7 +316,13 @@ impl WorkDir {
                 .map(|base| [base.into(), step.files.from.clone(), step.files.to.clone()]),
             commit_base,
         });
-        self.set_unresolved(center, merged_tree, conflicts.to_vec())?;
+        let theirs_tree = (!conflicts.is_empty())
+            .then(|| center.git.tree_of(&step.to))
+            .transpose()?;
+        let sources = theirs_tree
+            .as_deref()
+            .map(|t| (step.files.from.as_str(), t));
+        self.set_unresolved(center, merged_tree, sources, conflicts.to_vec())?;
         self.save()
     }
 

@@ -21,6 +21,13 @@ use std::path::{Path, PathBuf};
 
 const KERNEL_DB: &str = "state.db";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareAlign {
+    Normal,
+    Readonly,
+    ForAbandon,
+}
+
 /// Whether `common` already contains an initialized aigit center.
 pub fn is_initialized(common: &Path) -> bool {
     common.join("aigit").join(KERNEL_DB).is_file()
@@ -97,32 +104,44 @@ impl CenterSession {
     /// unregistered `on-event` hooks/plugins, align `aigit.main`, and close
     /// gone worktree changes.
     pub fn prepare(&mut self) -> Result<&Center> {
-        self.prepare_inner(false)
+        self.prepare_inner(PrepareAlign::Normal)
     }
 
     /// Read-only prepare for `aigit status`: skips pending write-journal
-    /// recovery so `status` never writes worktree files or `aigit-work.json` (W22).
+    /// recovery, settling `merging`/`following`, and renaming corrupt state
+    /// files on the main checkout (X22).
     pub fn prepare_readonly(&mut self) -> Result<&Center> {
-        self.prepare_inner(true)
+        self.prepare_inner(PrepareAlign::Readonly)
     }
 
-    fn prepare_inner(&mut self, readonly: bool) -> Result<&Center> {
+    /// Prepare for `aigit abandon`: skips `mirror::align` when `self.dir` is
+    /// checked out on `aigit.main` so un-ingested commits there are never
+    /// silently ingested into `refs/aigit/main` before `abandon` checks them (X38).
+    pub fn prepare_for_abandon(&mut self) -> Result<&Center> {
+        self.prepare_inner(PrepareAlign::ForAbandon)
+    }
+
+    fn prepare_inner(&mut self, align: PrepareAlign) -> Result<&Center> {
         self.ordinary = true;
         self.open_center()?;
         let center = self.center.as_ref().expect("opened center");
         if let Err(e) = plugin::ensure_noticed(center, &self.on_event_names) {
             eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
-        let mode = if self.background {
-            mirror::AlignMode::Background
-        } else {
-            mirror::AlignMode::Foreground
-        };
-        match mirror::align_prepare_opts(center, mode, true, readonly) {
-            Ok(res) => self.align_result = res,
-            Err(e) => {
-                let name = &center.main_branch;
-                eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+        let skip_align = align == PrepareAlign::ForAbandon && is_dir_on_main(center, &self.dir);
+        if !skip_align {
+            let mode = if self.background {
+                mirror::AlignMode::Background
+            } else {
+                mirror::AlignMode::Foreground
+            };
+            let readonly = align == PrepareAlign::Readonly;
+            match mirror::align_prepare_opts(center, mode, true, readonly) {
+                Ok(res) => self.align_result = res,
+                Err(e) => {
+                    let name = &center.main_branch;
+                    eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+                }
             }
         }
         workdir::close_gone(center);
@@ -237,6 +256,16 @@ impl CenterSession {
         self.on_event_names.clear();
         self.align_result = mirror::AlignResult::default();
     }
+}
+
+fn is_dir_on_main(center: &Center, dir: &Path) -> bool {
+    let Ok((_, gitdir)) = workdir::WorkDir::find(center, dir) else {
+        return false;
+    };
+    let Ok((_, branch)) = center.git.head_position(&gitdir) else {
+        return false;
+    };
+    branch.as_deref() == Some(mirror::branch::branch_ref(center).as_str())
 }
 
 fn read_on_event_names(center: &Center) -> Vec<String> {

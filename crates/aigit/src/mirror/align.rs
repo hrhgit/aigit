@@ -46,6 +46,20 @@ pub struct AlignResult {
     pub(crate) busy: Option<BusyLock>,
 }
 
+impl AlignResult {
+    fn merge(&mut self, other: Self) {
+        if other.caught_up.is_some() {
+            self.caught_up = other.caught_up;
+        }
+        if other.failed.is_some() {
+            self.failed = other.failed;
+        }
+        if other.busy.is_some() {
+            self.busy = other.busy;
+        }
+    }
+}
+
 /// Whether `aigit.main` is behind `refs/aigit/main` and eligible for automatic
 /// alignment (fast path: returns `false` without SQL or worktree checks when
 /// `branch == main` or `aigit.follow` is off).
@@ -188,18 +202,22 @@ pub(crate) fn follow_main_checkout(
     main: &str,
     branch: &str,
 ) -> Result<AlignResult> {
+    let mut result = AlignResult::default();
     if wd.state.following.is_some() || wd.state.merging.is_some() {
-        crate::workdir::catch_up::settle_in_progress(center, wd)?;
+        let settled = crate::workdir::catch_up::settle_in_progress(center, wd)?;
+        if settled && (wd.is_enlisted() || wd.state.change.is_some()) {
+            result.caught_up = Some(wd.root.clone());
+        }
     }
     let head = wd.head()?;
     if head != branch && !center.git.is_ancestor(branch, &head)? {
-        return Ok(AlignResult::default());
+        return Ok(result);
     }
     let branch = head.as_str();
     let steps = FollowSteps::for_dir(center, wd, branch, main)?;
-    let mut result = AlignResult::default();
     steps.walk(branch, |from, to| {
-        result = follow_checkout_step(center, wd, main_ref, main, to, from)?;
+        let step = follow_checkout_step(center, wd, main_ref, main, to, from)?;
+        result.merge(step);
         Ok(if wd.head()? == to.commit {
             ControlFlow::Continue(())
         } else {
@@ -372,7 +390,7 @@ fn align_pass(
                     .gitdir
                     .join(crate::workdir::recover_files::WORK_JOURNAL)
                     .exists()
-                    || WorkDir::glance_gitdir(&wt.gitdir).is_some_and(|s| s.applying.is_some()))
+                    || WorkDir::blocks_readonly_align(&wt.gitdir))
             {
                 return Ok((None, AlignResult::default()));
             }
@@ -421,15 +439,7 @@ pub fn align_prepare_opts(
     for pass_idx in 0..max_passes {
         let (moved_main, pass) =
             align_pass(center, mode, fetch_attached && pass_idx == 0, readonly)?;
-        if pass.caught_up.is_some() {
-            result.caught_up = pass.caught_up;
-        }
-        if pass.failed.is_some() {
-            result.failed = pass.failed;
-        }
-        if pass.busy.is_some() {
-            result.busy = pass.busy;
-        }
+        result.merge(pass);
         let Some(main) = moved_main else {
             break;
         };

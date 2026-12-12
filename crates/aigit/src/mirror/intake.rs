@@ -156,6 +156,7 @@ fn run_core_advance(
     main: &str,
     branch: &str,
     seen: Option<&str>,
+    readonly: bool,
     wd: Option<&mut crate::workdir::WorkDir>,
 ) -> Result<Looked> {
     let msg = format!("aigit: 并入分支 {} 上的提交", center.main_branch);
@@ -195,7 +196,7 @@ fn run_core_advance(
             let behind = (still_on_branch && new_main != branch)
                 .then(|| (new_main.clone(), branch.to_string()));
             if still_on_branch && new_main == branch {
-                close_main_checkout_at_trunk(center, wd, &new_main);
+                close_main_checkout_at_trunk(center, wd, &new_main, readonly);
             }
             crate::workdir::close_gone(center);
             Ok(Looked { behind })
@@ -227,6 +228,7 @@ fn close_main_checkout_at_trunk(
     center: &Center,
     wd: Option<&mut crate::workdir::WorkDir>,
     new_main: &str,
+    readonly: bool,
 ) {
     if let Some(wd) = wd {
         let _ = crate::workdir::close_if_done_at_main(center, wd, new_main);
@@ -237,6 +239,15 @@ fn close_main_checkout_at_trunk(
     else {
         return;
     };
+    if readonly
+        && (wt
+            .gitdir
+            .join(crate::workdir::recover_files::WORK_JOURNAL)
+            .exists()
+            || crate::workdir::WorkDir::blocks_readonly_align(&wt.gitdir))
+    {
+        return;
+    }
     if let Ok(crate::workdir::TryOpen::Free(mut main_wd)) =
         crate::workdir::WorkDir::try_open_at(center, wt.root, wt.gitdir)
     {
@@ -294,7 +305,7 @@ pub(super) fn take_in(
             }
         }
         IntakeStep::Advance { main, branch, seen } => {
-            run_core_advance(center, &main, &branch, seen.as_deref(), wd)?
+            run_core_advance(center, &main, &branch, seen.as_deref(), readonly, wd)?
         }
     };
     Ok(Some(looked))

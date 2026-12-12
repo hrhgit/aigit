@@ -253,15 +253,33 @@ struct AbandonPlan {
 
 fn prepare_abandon(center: &Center, wd: &mut WorkDir) -> Result<AbandonPlan> {
     wd.check_idle()?;
-    if wd.branch()?.as_deref() == Some(branch_ref(center).as_str()) {
-        ensure_intake_synced(center, wd)?;
-    }
+    wd.check_no_pending_write(center)?;
     wd.settle_follow(center, Who::User)?;
     wd.ensure_worktree()?;
     let main = center.main_info(true)?.main;
+    let (head, branch) = wd.position()?;
+    let main_ref = branch_ref(center);
+    if branch.as_deref() == Some(main_ref.as_str())
+        && head != main
+        && !center.git.is_ancestor(&head, &main)?
+    {
+        let short_head = &head[..head.len().min(12)];
+        let short_main = &main[..main.len().min(12)];
+        let e = aigit_core::error::Error::new(
+            "apart",
+            format!(
+                "主分支 {}（{short_head}）上有还没收进主干（{short_main}）的提交，aigit abandon 不会替你把它们收进主干，也不会直接丢掉它们。想把这些提交收进主干再放弃未提交修改，先运行 aigit sync；想连这些提交一起丢掉回到主干，先运行 git reset --hard refs/aigit/main",
+                center.main_branch
+            ),
+        );
+        return Err(e.with(json!({
+            "branch": center.main_branch,
+            "head": head,
+            "main": main,
+        })));
+    }
     let tree = wd.snapshot(center)?;
     let main_tree = center.git.tree_of(&main)?;
-    let (head, branch) = wd.position()?;
     // Guard ignored files before closing or resetting so a blocked abandon leaves state untouched.
     if tree != main_tree
         && let Some(lost) = wd.ignored_in_the_way(&tree, &main_tree)?
@@ -329,7 +347,7 @@ impl WorkDir {
         self.state.last_landed = None;
         self.state.catch_up_error.clear();
         self.state.merging = None;
-        self.set_unresolved(center, merged_tree, unresolved)?;
+        self.set_unresolved(center, merged_tree, None, unresolved)?;
         self.save()
     }
 }

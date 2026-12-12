@@ -163,11 +163,17 @@ fn main() {
                 }
         ),
     };
+    let is_abandon = matches!(cli.cmd, Cmd::Abandon);
     let mut session: Option<CenterSession> = None;
     let result = run(cli, &mut session);
+    let skip_finish = is_abandon && result.is_err();
     let code = emit_result(result, is_external, as_json, requesting);
-    // A stream already runs `session.finish(...)` after every line.
-    if !streaming && let Some(mut session) = session {
+    // A stream already runs `session.finish(...)` after every line; a refused
+    // `abandon` skips `finish` so no background `queue run` ingests commits on `main` (X38).
+    if !streaming
+        && !skip_finish
+        && let Some(mut session) = session
+    {
         session.finish(finish_opts);
     }
     std::process::exit(code);
@@ -354,7 +360,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(r, text)
         }
         Cmd::Abandon => {
-            let center = session.prepare()?;
+            let center = session.prepare_for_abandon()?;
             let mut wd = WorkDir::open(center, &dir)?;
             let r = workdir::abandon(center, &mut wd)?;
             let backup = r["backup"].as_str().unwrap_or("").to_string();

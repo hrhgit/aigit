@@ -1,5 +1,6 @@
 //! Worktree file scanning utilities: conflict-marker inspection, subtree listing,
 //! and test-only concurrent edit hook.
+use super::resolution::{collision_root, is_relocated_sidecar};
 use aigit_core::Git;
 use aigit_core::error::{Result, err};
 use aigit_core::platform;
@@ -8,25 +9,16 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// Whether `path` is a relocated file/dir collision sidecar (`<prefix>~<hex>`).
-pub(super) fn is_collision_sidecar(path: &str) -> bool {
-    collision_prefix(path).is_some()
-}
+/// Sentinel stored in `State.unresolved_entries` for a verified `merge-ort`
+/// relocated collision sidecar (e.g. `d~<oid>` or `d~<oid>_0`), keeping it
+/// distinct from legitimate pre-existing files named `<dir>~<7+ hex>`.
+const SIDECAR: &str = "sidecar";
 
-fn collision_prefix(path: &str) -> Option<&str> {
-    let (prefix, hex) = path.rsplit_once('~')?;
-    (!prefix.is_empty() && hex.len() >= 7 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some(prefix)
-}
-
-/// If `path` is paired with a file/dir collision sidecar in `all`, return that sidecar path.
-pub(super) fn paired_sidecar<'a>(path: &str, all: &'a [String]) -> Option<&'a str> {
-    all.iter().find_map(|cand| {
-        let prefix = collision_prefix(cand)?;
-        (path == prefix
-            || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')))
-        .then_some(cand.as_str())
-    })
+fn sidecar_matches(path: &str, sidecar: &str) -> bool {
+    let Some(prefix) = collision_root(sidecar) else {
+        return false;
+    };
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
 /// Whether `path` on disk still matches the recorded non-text conflict entry
@@ -150,20 +142,47 @@ pub(super) fn files_below(
 }
 
 impl super::WorkDir {
-    /// Record unresolved conflict paths and snapshot `<mode>:<oid>` for non-marker
-    /// conflicts (symlinks, binary, modify-delete) so `check_resolved` does not
-    /// silently clear untouched non-text conflicts (W06).
+    fn is_recorded_sidecar(&self, path: &str) -> bool {
+        self.state
+            .unresolved_entries
+            .get(path)
+            .is_some_and(|v| v == SIDECAR)
+    }
+
+    fn paired_sidecar<'a>(&self, path: &str, all: &'a [String]) -> Option<&'a str> {
+        all.iter()
+            .find(|cand| self.is_recorded_sidecar(cand) && sidecar_matches(path, cand))
+            .map(String::as_str)
+    }
+
+    /// Record unresolved conflict paths, marking verified collision sidecars
+    /// (`"sidecar"`) and snapshotting `<mode>:<oid>` for non-marker conflicts
+    /// (symlinks, binary, modify-delete) so `check_resolved` neither silently
+    /// clears untouched non-text conflicts (W06) nor misclassifies legitimate
+    /// `<dir>~<7+ hex>` files (X16).
     pub(super) fn set_unresolved(
         &mut self,
         center: &crate::center::Center,
         merged_tree: &str,
+        source_trees: Option<(&str, &str)>,
         conflicts: Vec<String>,
     ) -> Result<()> {
         self.state.unresolved_entries.clear();
         if !conflicts.is_empty() {
             let mut editor = aigit_core::TreeEditor::new(&center.git);
+            let mut sidecars: BTreeSet<String> = BTreeSet::new();
+            if let Some((ours, theirs)) = source_trees {
+                for p in &conflicts {
+                    if is_relocated_sidecar(&mut editor, ours, theirs, p)?.is_some() {
+                        sidecars.insert(p.clone());
+                        self.state
+                            .unresolved_entries
+                            .insert(p.clone(), SIDECAR.to_string());
+                    }
+                }
+            }
             for p in &conflicts {
-                if is_collision_sidecar(p) || paired_sidecar(p, &conflicts).is_some() {
+                if sidecars.contains(p) || sidecars.iter().any(|sc| sidecar_matches(p, sc)) {
                     continue;
                 }
                 let Ok(Some(aigit_core::ExistingEntry::File { mode, oid })) =
@@ -197,10 +216,10 @@ impl super::WorkDir {
         all: &[String],
     ) -> Result<bool> {
         let full = self.root.join(path);
-        if is_collision_sidecar(path) {
+        if self.is_recorded_sidecar(path) {
             return path_exists_on_disk(&full);
         }
-        if let Some(sidecar) = paired_sidecar(path, all)
+        if let Some(sidecar) = self.paired_sidecar(path, all)
             && path_exists_on_disk(&self.root.join(sidecar))?
         {
             return Ok(true);

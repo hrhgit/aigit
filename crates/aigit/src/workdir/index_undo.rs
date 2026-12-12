@@ -7,12 +7,11 @@
 //! atomic `git update-index -z --index-info` transaction with `index.lock`
 //! backoff retry).
 use super::WorkDir;
-use super::apply::INDEX_LOCK_BACKOFF_MS;
+use super::apply::ReadTreeOutcome;
 use aigit_core::Git;
 use aigit_core::error::{Result, err};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 /// One file-level git index/tree entry (`mode` + object SHA).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -191,7 +190,7 @@ fn collides_with_surviving(
 }
 
 impl WorkDir {
-    fn diff_index_against(&self, to_tree: &str) -> Result<Vec<RawDiffEntry>> {
+    pub(crate) fn diff_index_against(&self, to_tree: &str) -> Result<Vec<RawDiffEntry>> {
         let out = self.git.exec_bytes(
             &[
                 "diff-index",
@@ -342,28 +341,21 @@ impl WorkDir {
     }
 
     fn apply_index_info(&self, payload: &[u8]) -> Result<()> {
-        let lock = self.gitdir.join("index.lock");
-        let mut tries = 0usize;
-        loop {
-            let out =
-                self.git
-                    .exec_input(&["update-index", "-z", "--index-info"], &[], Some(payload))?;
-            if out.code == 0 {
+        match self.run_index_cmd_with_retry(
+            &["update-index", "-z", "--index-info"],
+            Some(payload),
+            || Ok(false),
+        )? {
+            ReadTreeOutcome::Done => {
                 // Refresh stat cache for clean files; ignore exit code 1 (dirty worktree).
                 let _ = self
                     .git
                     .exec(&["update-index", "-q", "--refresh"], &[], None);
-                return Ok(());
+                Ok(())
             }
-            if lock.exists() {
-                if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(tries) {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(ms));
-                    continue;
-                }
-                return err("busy", "index.lock 被占用");
-            }
-            return err("busy", format!("恢复暂存区失败：{}", out.stderr.trim()));
+            ReadTreeOutcome::LockBusy { .. } => err("busy", "index.lock 被占用"),
+            ReadTreeOutcome::Failed { stderr } => err("busy", format!("恢复暂存区失败：{stderr}")),
+            ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
         }
     }
 }
