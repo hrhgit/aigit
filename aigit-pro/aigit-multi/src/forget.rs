@@ -15,6 +15,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// 换已注销现状单并删版本引用的结果。
 #[derive(Debug, Clone)]
@@ -36,6 +37,7 @@ pub fn forget_machine(
     target_manifest: &Manifest,
     prev_seq: i64,
     now_secs: i64,
+    timeout: Option<Duration>,
 ) -> Result<ForgetPushOutcome> {
     let seq = manifest::next_seq(now_secs, Some(prev_seq));
     let forgotten = ForgottenManifest::new(
@@ -57,6 +59,7 @@ pub fn forget_machine(
             expect_oid: Some(target_oid.to_string()),
         }],
         true,
+        timeout,
     )
     .map_err(|e| e.into_error())?;
 
@@ -95,7 +98,8 @@ pub fn forget_machine(
 
     // 第 2 步：换单已成功，删除其现状单里列出的版本引用；只统计实际删成的条数。
     let ver_refs = target_manifest.desired_version_refs();
-    let (deleted_refs, failed_deletes) = delete_version_refs_counted(repo, remote_name, &ver_refs);
+    let (deleted_refs, failed_deletes) =
+        delete_version_refs_counted(repo, remote_name, &ver_refs, timeout);
 
     Ok(ForgetPushOutcome {
         forgotten_oid,
@@ -108,6 +112,7 @@ fn delete_version_refs_counted(
     repo: &Repo,
     remote_name: &str,
     ver_refs: &BTreeSet<String>,
+    timeout: Option<Duration>,
 ) -> (usize, usize) {
     if ver_refs.is_empty() {
         return (0, 0);
@@ -118,7 +123,7 @@ fn delete_version_refs_counted(
             remote_ref: r.clone(),
         })
         .collect();
-    match remote::push(repo, remote_name, &ops, false) {
+    match remote::push(repo, remote_name, &ops, false, timeout) {
         Ok(report) => {
             let mut deleted = 0usize;
             let mut failed = 0usize;
@@ -151,15 +156,17 @@ pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
         );
     }
 
+    let timeout = cfg.remote_timeout_duration();
     let _round_lock = acquire_round_lock(repo)?;
     let mut center = CenterConn::new(&repo.common_dir);
     let main_info = center.main_info(false)?;
     let remote_refs =
-        remote::ask(repo, remote_name, &main_info.branch).map_err(|e| e.into_error())?;
+        remote::ask(repo, remote_name, &main_info.branch, timeout).map_err(|e| e.into_error())?;
 
     // 统一经 peer_sync 拉入 seen 并校验 seq 后才收下，绝不覆写旧单。
-    let synced = peer_sync::sync_peers(repo, remote_name, &main_info.machine, &remote_refs)
-        .map_err(|e| e.into_error())?;
+    let synced =
+        peer_sync::sync_peers(repo, remote_name, &main_info.machine, &remote_refs, timeout)
+            .map_err(|e| e.into_error())?;
 
     let mut peers: BTreeMap<String, (String, ParsedManifest)> = BTreeMap::new();
     for (m, r_oid) in &remote_refs.machines {
@@ -189,6 +196,7 @@ pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
         remote_oid,
         accepted_parsed,
         &open_changes,
+        timeout,
     )
 }
 
@@ -202,6 +210,7 @@ fn forget_peer(
     remote_oid: &str,
     accepted_parsed: &ParsedManifest,
     open_changes: &[Value],
+    timeout: Option<Duration>,
 ) -> Result<(Value, String)> {
     match accepted_parsed {
         ParsedManifest::UnsupportedFormat { format, .. } => err(
@@ -219,6 +228,7 @@ fn forget_peer(
                 self_machine,
                 target_id,
                 &BTreeSet::new(),
+                timeout,
             )
             .map_err(|e| e.into_error())?;
             let closed = close_peer_open(
@@ -249,8 +259,16 @@ fn forget_peer(
                 .ok()
                 .and_then(|p| p.seq());
             let prev_seq = remote_seq.map_or(m.seq, |rs| rs.max(m.seq));
-            let push_out =
-                forget_machine(repo, remote_name, target_id, remote_oid, m, prev_seq, now())?;
+            let push_out = forget_machine(
+                repo,
+                remote_name,
+                target_id,
+                remote_oid,
+                m,
+                prev_seq,
+                now(),
+                timeout,
+            )?;
             let swept = sweep::sweep_machine(
                 repo,
                 remote_name,
@@ -258,6 +276,7 @@ fn forget_peer(
                 self_machine,
                 target_id,
                 &BTreeSet::new(),
+                timeout,
             )
             .map_err(|e| e.into_error())?;
             let closed = close_peer_open(

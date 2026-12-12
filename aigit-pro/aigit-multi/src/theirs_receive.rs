@@ -1,26 +1,32 @@
 //! 收别的机器的新版本：筛选待拉列表、抗单条缺失批量拉取、验基线并记进本机中心。
 
-use crate::manifest::{ChangeEntry, Manifest, ManifestDir};
+use crate::manifest::{self, ChangeEntry, Manifest, ManifestDir, ParsedManifest};
 use crate::refs;
 use crate::remote::{self, FetchSpec, RemoteError};
 use crate::state::PeerError;
-use crate::theirs::{
-    OpenInfo, PeerStepFlags, TheirsResult, delete_staging_for_change, find_closed_locally,
-};
-use crate::{CenterConn, Repo, now, short_id};
+use crate::theirs::{OpenInfo, PeerStepFlags, TheirsResult, find_closed_locally};
+use crate::{CenterConn, Repo, Result, now, short_id};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+/// 待接收的一条对端版本（已拥有数据，便于跨多台对端合并成一次 `git fetch`）。
+pub(crate) struct PendingVersion {
+    pub(crate) cid: String,
+    pub(crate) ver: String,
+    pub(crate) entry: ChangeEntry,
+}
 
 /// 挑出对端现状单里需要拉取与接收的改动，跳过已最新和本机手动关闭的改动。
-pub(crate) fn collect_to_receive<'a>(
+pub(crate) fn collect_to_receive(
     repo: &Repo,
     remote_name: &str,
     center: &mut CenterConn,
-    manifest: &'a Manifest,
+    manifest: &Manifest,
     open_map: &BTreeMap<String, OpenInfo>,
     staging: &BTreeMap<String, String>,
-) -> std::result::Result<Vec<(&'a String, &'a String, &'a ChangeEntry)>, RemoteError> {
-    let mut candidates: Vec<(&'a String, &'a String, &'a ChangeEntry)> = Vec::new();
+) -> std::result::Result<Vec<PendingVersion>, RemoteError> {
+    let mut candidates: Vec<PendingVersion> = Vec::new();
     let mut check_closed: Vec<String> = Vec::new();
     for (cid, entry) in &manifest.changes {
         let Some(ver) = &entry.latest else {
@@ -32,67 +38,93 @@ pub(crate) fn collect_to_receive<'a>(
                     .map_err(|e| RemoteError::RemoteError(e.message))?;
                 continue;
             }
-            candidates.push((cid, ver, entry));
+            candidates.push(PendingVersion {
+                cid: cid.clone(),
+                ver: ver.clone(),
+                entry: entry.clone(),
+            });
         } else {
             check_closed.push(cid.clone());
-            candidates.push((cid, ver, entry));
+            candidates.push(PendingVersion {
+                cid: cid.clone(),
+                ver: ver.clone(),
+                entry: entry.clone(),
+            });
         }
     }
     let closed_locally = find_closed_locally(center, &check_closed, false)
         .map_err(|e| RemoteError::RemoteError(e.message))?;
     let mut to_receive = Vec::new();
-    for (cid, ver, entry) in candidates {
-        if closed_locally.contains(cid) {
-            delete_staging_for_change(repo, remote_name, cid, None, staging)
+    for item in candidates {
+        if closed_locally.contains(&item.cid) {
+            delete_staging_for_change(repo, remote_name, &item.cid, None, staging)
                 .map_err(|e| RemoteError::RemoteError(e.message))?;
             continue;
         }
-        to_receive.push((cid, ver, entry));
+        to_receive.push(item);
     }
     Ok(to_receive)
 }
 
-/// 批量拉取缺失版本对象并逐条核对基线、记进本机中心；单条异常记为 `peer_errors` 不挡其它条目。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn receive_versions(
+/// 把本轮所有对端机器缺失的版本合并成一次 `git fetch` 拉下来（遇 `MissingRef` 退回逐条跳过）。
+pub(crate) fn fetch_missing_versions(
     repo: &Repo,
     remote_name: &str,
-    center: &mut CenterConn,
-    local_main: &str,
-    machine_id: &str,
-    to_receive: &[(&String, &String, &ChangeEntry)],
-    staging: &BTreeMap<String, String>,
-    out: &mut TheirsResult,
-) -> std::result::Result<PeerStepFlags, RemoteError> {
-    let mut flags = PeerStepFlags::default();
-    let all_commits: Vec<String> = to_receive.iter().map(|(_, v, _)| (*v).clone()).collect();
+    items: &[(&str, &str)],
+    timeout: Option<Duration>,
+) -> std::result::Result<(), RemoteError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let all_commits: Vec<String> = items.iter().map(|(_, v)| (*v).to_string()).collect();
     let missing: BTreeSet<String> = repo
         .missing_commits(&all_commits)
         .map_err(|e| RemoteError::RemoteError(e.message))?
         .into_iter()
         .collect();
-    let specs: Vec<FetchSpec> = to_receive
-        .iter()
-        .filter(|(_, v, _)| missing.contains(*v))
-        .map(|(cid, v, _)| FetchSpec {
-            remote_ref: refs::version_ref(cid, v),
-            local_ref: refs::local_remote_version_ref(remote_name, cid, v),
-        })
-        .collect();
-    if !specs.is_empty() {
-        fetch_versions_resilient(repo, remote_name, &specs)?;
+    let mut seen_refs: BTreeSet<String> = BTreeSet::new();
+    let mut specs = Vec::new();
+    for &(cid, ver) in items {
+        if !missing.contains(ver) {
+            continue;
+        }
+        let remote_ref = refs::version_ref(cid, ver);
+        if seen_refs.insert(remote_ref.clone()) {
+            specs.push(FetchSpec {
+                remote_ref,
+                local_ref: refs::local_remote_version_ref(remote_name, cid, ver),
+            });
+        }
     }
+    if !specs.is_empty() {
+        fetch_versions_resilient(repo, remote_name, &specs, timeout)?;
+    }
+    Ok(())
+}
 
-    for &(cid, ver, entry) in to_receive {
+/// 逐条核对已拉取版本的基线并记进本机中心；单条异常记为 `peer_errors` 不挡其它条目。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_received_versions(
+    repo: &Repo,
+    remote_name: &str,
+    center: &mut CenterConn,
+    local_main: &str,
+    machine_id: &str,
+    to_receive: &[PendingVersion],
+    staging: &BTreeMap<String, String>,
+    out: &mut TheirsResult,
+) -> std::result::Result<PeerStepFlags, RemoteError> {
+    let mut flags = PeerStepFlags::default();
+    for item in to_receive {
         receive_one_version(
             repo,
             remote_name,
             center,
             local_main,
             machine_id,
-            cid,
-            ver,
-            entry,
+            &item.cid,
+            &item.ver,
+            &item.entry,
             staging,
             out,
             &mut flags,
@@ -268,15 +300,16 @@ fn fetch_versions_resilient(
     repo: &Repo,
     remote_name: &str,
     specs: &[FetchSpec],
+    timeout: Option<Duration>,
 ) -> std::result::Result<(), RemoteError> {
-    match remote::fetch(repo, remote_name, specs) {
+    match remote::fetch(repo, remote_name, specs, timeout) {
         Ok(()) => Ok(()),
         Err(RemoteError::MissingRef(_)) => {
             if specs.len() <= 1 {
                 return Ok(());
             }
             for spec in specs {
-                match remote::fetch(repo, remote_name, std::slice::from_ref(spec)) {
+                match remote::fetch(repo, remote_name, std::slice::from_ref(spec), timeout) {
                     Ok(()) | Err(RemoteError::MissingRef(_)) => {}
                     Err(e) => return Err(e),
                 }
@@ -285,4 +318,58 @@ fn fetch_versions_resilient(
         }
         Err(e) => Err(e),
     }
+}
+
+pub(crate) fn delete_staging_for_change(
+    repo: &Repo,
+    remote_name: &str,
+    change: &str,
+    keep_commit: Option<&str>,
+    staging: &BTreeMap<String, String>,
+) -> Result<()> {
+    let prefix = refs::local_remote_change_versions_prefix(remote_name, change);
+    for refname in staging.keys() {
+        if let Some(commit) = refname.strip_prefix(&prefix)
+            && keep_commit != Some(commit)
+        {
+            repo.delete_ref(refname)?;
+        }
+    }
+    Ok(())
+}
+
+/// 清理已不再被任何已收下活跃对端现状单引用的暂存版本引用（防止 waiting 改动被对面关或注销后泄露）。
+pub(crate) fn cleanup_orphan_staging_refs(
+    repo: &Repo,
+    remote_name: &str,
+    self_machine: &str,
+    all_accepted: &BTreeMap<String, String>,
+) -> Result<()> {
+    let staging = repo.list_refs(&refs::local_remote_versions_prefix(remote_name))?;
+    if staging.is_empty() {
+        return Ok(());
+    }
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    for (mid, oid) in all_accepted {
+        if mid == self_machine {
+            continue;
+        }
+        // 已收下抄本损坏时保守不误删暂存。
+        let Ok(parsed) = manifest::read_commit(repo, oid) else {
+            return Ok(());
+        };
+        if let ParsedManifest::Active(m) = parsed {
+            for (cid, entry) in &m.changes {
+                if let Some(ver) = &entry.latest {
+                    keep.insert(refs::local_remote_version_ref(remote_name, cid, ver));
+                }
+            }
+        }
+    }
+    for refname in staging.keys() {
+        if !keep.contains(refname) {
+            repo.delete_ref(refname)?;
+        }
+    }
+    Ok(())
 }

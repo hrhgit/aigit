@@ -3,6 +3,7 @@
 use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err, short_id};
 use aigit_plugin_kit::git::parse_bool;
 use aigit_plugin_kit::platform;
+use std::time::Duration;
 
 /// 默认没有通知时隔几秒问一次远端。
 pub const DEFAULT_POLL_INTERVAL: u64 = 5;
@@ -18,6 +19,8 @@ pub const DEFAULT_KEEP_DAYS: u64 = 14;
 pub const DEFAULT_STALE_DAYS: u64 = 30;
 /// 默认远端连得上时，本机落地多少秒还没进共有主干才报警（0 是不报警）。
 pub const DEFAULT_ALARM_AFTER: u64 = 600;
+/// 默认单条远端 git 命令的超时时间（秒；0 是不限）。
+pub const DEFAULT_REMOTE_TIMEOUT: u64 = 120;
 
 /// 读取的 `aigit-multi.*` 配置（附带 `aigit.machineName`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +35,7 @@ pub struct Config {
     pub keep_days: u64,
     pub stale_days: u64,
     pub alarm_after: u64,
+    pub remote_timeout: u64,
     /// `aigit.machineName`（随同一条 `git config --get-regexp` 顺带读出）。
     pub machine_name: Option<String>,
 }
@@ -48,6 +52,7 @@ impl Default for Config {
             keep_days: DEFAULT_KEEP_DAYS,
             stale_days: DEFAULT_STALE_DAYS,
             alarm_after: DEFAULT_ALARM_AFTER,
+            remote_timeout: DEFAULT_REMOTE_TIMEOUT,
             machine_name: None,
         }
     }
@@ -100,6 +105,7 @@ impl Config {
         let mut keep_val: Option<Option<&str>> = None;
         let mut stale_val: Option<Option<&str>> = None;
         let mut alarm_after_val: Option<Option<&str>> = None;
+        let mut remote_timeout_val: Option<Option<&str>> = None;
         let mut machine_name: Option<String> = None;
 
         for (key, val) in pairs {
@@ -112,6 +118,7 @@ impl Config {
                 "aigit-multi.keepdays" => keep_val = Some(val.as_deref()),
                 "aigit-multi.staledays" => stale_val = Some(val.as_deref()),
                 "aigit-multi.alarmafter" => alarm_after_val = Some(val.as_deref()),
+                "aigit-multi.remotetimeout" => remote_timeout_val = Some(val.as_deref()),
                 "aigit.machinename" => {
                     machine_name = val
                         .as_deref()
@@ -168,6 +175,14 @@ impl Config {
             )?,
             None => DEFAULT_ALARM_AFTER,
         };
+        let remote_timeout = match remote_timeout_val {
+            Some(v) => parse_u64(
+                "aigit-multi.remoteTimeout",
+                v,
+                "需要非负整数秒（0 表示不限）",
+            )?,
+            None => DEFAULT_REMOTE_TIMEOUT,
+        };
 
         Ok(Self {
             remote,
@@ -179,8 +194,14 @@ impl Config {
             keep_days,
             stale_days,
             alarm_after,
+            remote_timeout,
             machine_name,
         })
+    }
+
+    /// 单条远端 git 命令的超时时间；`0` 表示不限（返回 `None`）。
+    pub fn remote_timeout_duration(&self) -> Option<Duration> {
+        (self.remote_timeout > 0).then(|| Duration::from_secs(self.remote_timeout))
     }
 
     /// 要求已配置 `aigit-multi.remote`，否则报 `not_installed`。
@@ -305,6 +326,7 @@ mod tests {
             ("aigit-multi.keepdays", Some("7")),
             ("aigit-multi.staledays", Some("60")),
             ("aigit-multi.alarmafter", Some("120")),
+            ("aigit-multi.remotetimeout", Some("0")),
             ("aigit-multi.futurekey", Some("ignored")),
         ]))
         .unwrap();
@@ -317,6 +339,12 @@ mod tests {
         assert_eq!(cfg.keep_days, 7);
         assert_eq!(cfg.stale_days, 60);
         assert_eq!(cfg.alarm_after, 120);
+        assert_eq!(cfg.remote_timeout, 0);
+        assert_eq!(cfg.remote_timeout_duration(), None);
+        assert_eq!(
+            Config::default().remote_timeout_duration(),
+            Some(Duration::from_secs(DEFAULT_REMOTE_TIMEOUT))
+        );
     }
 
     #[test]
@@ -335,6 +363,9 @@ mod tests {
             ("aigit-multi.alarmAfter", Some("-5")),
             ("aigit-multi.alarmAfter", Some("10m")),
             ("aigit-multi.alarmAfter", None),
+            ("aigit-multi.remoteTimeout", Some("-1")),
+            ("aigit-multi.remoteTimeout", Some("120s")),
+            ("aigit-multi.remoteTimeout", None),
         ] {
             let err = Config::from_pairs(&pairs(&[(k, v)])).unwrap_err();
             assert_eq!(err.code, "config", "{k}={v:?}: {err}");

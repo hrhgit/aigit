@@ -19,6 +19,7 @@ pub mod remote;
 mod remote_fault;
 pub mod remote_parse;
 pub mod round;
+mod round_fetch;
 mod round_outcome;
 pub mod round_push;
 pub mod state;

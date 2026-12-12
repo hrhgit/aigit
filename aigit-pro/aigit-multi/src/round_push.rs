@@ -17,7 +17,7 @@ use crate::remote::{
 use crate::state::State;
 use crate::trunk::{self, AdvanceOutcome, Relation, TrunkPush};
 use crate::{CenterConn, Error, MainInfo, Repo, Result, now};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 推送步骤的结果摘要。
 #[derive(Debug, Default)]
@@ -71,6 +71,7 @@ pub fn execute(
     st.last_push_attempt_at = Some(now());
     st.push_deferred = false;
 
+    let timeout = cfg.remote_timeout_duration();
     let mut out = Step5Outcome::default();
 
     // 1. 加：主干（领先或合并提交）+ 本机新版本引用；合并提交推成后立即 advance 本机主干。
@@ -85,6 +86,7 @@ pub fn execute(
         st,
         started_at,
         started,
+        timeout,
         &mut out,
     )?;
 
@@ -98,13 +100,20 @@ pub fn execute(
             st,
             started_at,
             started,
+            timeout,
             &mut out,
         )?;
     }
 
     // 3. 删：仅在换单成功后删除旧版本引用；删不掉不算本轮失败（每日清扫会补）。
     if !own_plan.delete_version_ops.is_empty() {
-        step3_delete_old(repo, remote_name, &own_plan.delete_version_ops, &mut out);
+        step3_delete_old(
+            repo,
+            remote_name,
+            &own_plan.delete_version_ops,
+            timeout,
+            &mut out,
+        );
     }
 
     Ok(out)
@@ -162,6 +171,7 @@ fn step1_add(
     st: &mut State,
     started_at: i64,
     started: Instant,
+    timeout: Option<Duration>,
     out: &mut Step5Outcome,
 ) -> Result<()> {
     let mut ops = Vec::with_capacity(usize::from(trunk_push.is_some()) + add_version_ops.len());
@@ -173,7 +183,7 @@ fn step1_add(
         return Ok(());
     }
 
-    let report = match remote::push(repo, remote_name, &ops, true) {
+    let report = match remote::push(repo, remote_name, &ops, true, timeout) {
         Ok(r) => r,
         Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
     };
@@ -190,6 +200,7 @@ fn step1_add(
             st,
             started_at,
             started,
+            timeout,
             out,
         )?;
     }
@@ -232,6 +243,7 @@ fn check_main_push(
     st: &mut State,
     started_at: i64,
     started: Instant,
+    timeout: Option<Duration>,
     out: &mut Step5Outcome,
 ) -> Result<()> {
     let main_ref = refs::remote_main_ref(&main_info.branch);
@@ -283,6 +295,7 @@ fn check_main_push(
                     remote_ref: main_ref,
                     local_ref: shared_ref.clone(),
                 }],
+                timeout,
             ) {
                 return fail_remote(repo, remote_name, st, started_at, started, e);
             }
@@ -315,6 +328,7 @@ fn step2_replace_manifest(
     st: &mut State,
     started_at: i64,
     started: Instant,
+    timeout: Option<Duration>,
     out: &mut Step5Outcome,
 ) -> Result<()> {
     let oid = manifest::write_active_commit(repo, &pending.manifest)?;
@@ -325,7 +339,7 @@ fn step2_replace_manifest(
         expect_oid: pending.lease.clone(),
     };
 
-    let report = match remote::push(repo, remote_name, &[op], true) {
+    let report = match remote::push(repo, remote_name, &[op], true, timeout) {
         Ok(r) => r,
         Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
     };
@@ -353,6 +367,7 @@ fn step2_replace_manifest(
                 remote_name,
                 &main_info.machine,
                 &self_site,
+                timeout,
             ) {
                 Ok(s) => s,
                 Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
@@ -386,9 +401,15 @@ fn step2_replace_manifest(
     }
 }
 
-fn step3_delete_old(repo: &Repo, remote_name: &str, delete_ops: &[PushOp], out: &mut Step5Outcome) {
+fn step3_delete_old(
+    repo: &Repo,
+    remote_name: &str,
+    delete_ops: &[PushOp],
+    timeout: Option<Duration>,
+    out: &mut Step5Outcome,
+) {
     // 第 3 步删除旧引用失败不算本轮失败：新现状单已就位，删不掉的引用会由每日清扫补删。
-    if let Ok(report) = remote::push(repo, remote_name, delete_ops, false) {
+    if let Ok(report) = remote::push(repo, remote_name, delete_ops, false, timeout) {
         for op in delete_ops {
             if let PushOp::Delete { remote_ref } = op
                 && report
@@ -413,6 +434,9 @@ pub fn fail_remote<T>(
     let ms = started.elapsed().as_millis() as u64;
     match &err {
         RemoteError::Offline(msg) => st.record_offline(remote_name, started_at, ms, msg.clone()),
+        RemoteError::Timeout(msg) => {
+            st.record_unreachable(remote_name, started_at, ms, "timeout", msg.clone())
+        }
         RemoteError::Auth(msg) => st.record_error(remote_name, started_at, ms, "auth", msg.clone()),
         RemoteError::RefsRefused(msg) => {
             st.record_error(remote_name, started_at, ms, "refs_refused", msg.clone())

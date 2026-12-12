@@ -114,10 +114,17 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
     let Some(mut daemon_lock) = acquire_daemon_lock(repo, from_event)? else {
         return Ok(());
     };
+    write_daemon_pid(&daemon_lock);
 
+    // 拿锁后用 ConfigWatch 重新读取，防止拿锁期间配置已被卸载/删掉却把旧配置缓成新戳。
     let mut cfg_watch = ConfigWatch::new(&repo.common_dir);
-    let _ = cfg_watch
-        .get_or_load(|| Ok::<_, std::convert::Infallible>(Ok((initial_cfg.clone(), true))));
+    let Ok(reloaded) = cfg_watch
+        .get_or_load(|| Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo)));
+    let cfg = match reloaded.clone() {
+        Ok((new_cfg, installed)) if installed && new_cfg.remote.is_some() => new_cfg,
+        Ok(_) => return Ok(()),
+        Err(_) => initial_cfg,
+    };
     let mut center = CenterConn::new(&repo.common_dir);
     let cursor = match center.main_info(true) {
         Ok(m) => m.last_event,
@@ -128,7 +135,7 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
     let now_inst = Instant::now();
     let mut ctx = DaemonCtx {
         cfg_watch,
-        cfg: initial_cfg,
+        cfg,
         config_error: None,
         center,
         cursor,
@@ -160,6 +167,7 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
                         fsutil::try_lock_exclusive_checked(&repo.daemon_lock_path())
                 {
                     daemon_lock = reacquired;
+                    write_daemon_pid(&daemon_lock);
                     ctx.last_local_activity = Instant::now();
                     run_daemon_round(repo, &mut ctx);
                     continue;
@@ -167,6 +175,14 @@ pub fn run_daemon(repo: &Repo) -> Result<()> {
                 return Ok(());
             }
         }
+    }
+}
+
+fn write_daemon_pid(lock: &FileLock) {
+    let mut file = lock.file();
+    if file.set_len(0).is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
     }
 }
 
@@ -250,6 +266,9 @@ enum ConfigCheck {
 }
 
 fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
+    if !repo.common_dir.is_dir() {
+        return ConfigCheck::Stop;
+    }
     let Ok((res, changed)) = ctx.cfg_watch.get_or_load_changed(|| {
         Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo))
     });

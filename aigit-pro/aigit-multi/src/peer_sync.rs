@@ -12,6 +12,15 @@ use crate::remote::{self, FetchSpec, RemoteError, RemoteRefs};
 use crate::state::PeerError;
 use crate::{Repo, now, short_id};
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// 规划对端现状单拉取的结果（供单次合并 `git fetch` 与本地校验两阶段使用）。
+#[derive(Debug, Default)]
+pub struct PeerFetchPlan {
+    pub specs: Vec<FetchSpec>,
+    pub accepted: BTreeMap<String, String>,
+    pub vanished: Vec<String>,
+}
 
 /// 同步对端现状单后的结果。
 #[derive(Debug, Default)]
@@ -22,13 +31,13 @@ pub struct PeerSyncOutcome {
     pub peer_errors: Vec<PeerError>,
 }
 
-/// 同步全部对端机器的现状单：`round`、`forget` 等所有需要读对端现状单的路径统一调这一个函数。
-pub fn sync_peers(
+/// 第 1 阶段：找出需要拉入 `seen` 的对端现状单与远端上已消失的机器（不发远端命令、不删本地引用）。
+pub fn plan_peer_fetches(
     repo: &Repo,
     remote_name: &str,
     self_machine: &str,
     remote_refs: &RemoteRefs,
-) -> std::result::Result<PeerSyncOutcome, RemoteError> {
+) -> std::result::Result<PeerFetchPlan, RemoteError> {
     let seen_prefix = refs::local_seen_machines_prefix(remote_name);
     let acc_prefix = refs::local_remote_machines_prefix(remote_name);
     let seen_raw = repo
@@ -51,17 +60,12 @@ pub fn sync_peers(
         }
     }
 
-    // 1. 远端上没有了的机器：删掉 seen，收下的留着不动。
-    for m in seen.keys() {
-        if m == self_machine || remote_refs.machines.contains_key(m) {
-            continue;
-        }
-        let sref = refs::local_seen_machine_ref(remote_name, m);
-        repo.delete_ref(&sref)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
-    }
+    let vanished: Vec<String> = seen
+        .keys()
+        .filter(|m| m.as_str() != self_machine && !remote_refs.machines.contains_key(*m))
+        .cloned()
+        .collect();
 
-    // 2. 远端上的值与 seen 不一样的（或本地缺提交对象的），拉进 seen。
     let mut specs = Vec::new();
     for (m, r_oid) in &remote_refs.machines {
         if m == self_machine {
@@ -79,16 +83,50 @@ pub fn sync_peers(
             });
         }
     }
-    remote::fetch(repo, remote_name, &specs)?;
-
-    // 3. 逐台校验格式与 seq，只把合法且更新的挪进 accepted。
-    let peer_errors =
-        promote_seen_peers(repo, remote_name, self_machine, remote_refs, &mut accepted)?;
-
-    Ok(PeerSyncOutcome {
+    Ok(PeerFetchPlan {
+        specs,
         accepted,
+        vanished,
+    })
+}
+
+/// 第 2 阶段：在拉取成功后清理远端已消失机器的 `seen`，并逐台校验格式与 `seq` 挪进 `accepted`。
+pub fn finish_peers(
+    repo: &Repo,
+    remote_name: &str,
+    self_machine: &str,
+    remote_refs: &RemoteRefs,
+    mut plan: PeerFetchPlan,
+) -> std::result::Result<PeerSyncOutcome, RemoteError> {
+    for m in &plan.vanished {
+        let sref = refs::local_seen_machine_ref(remote_name, m);
+        repo.delete_ref(&sref)
+            .map_err(|e| RemoteError::RemoteError(e.message))?;
+    }
+    let peer_errors = promote_seen_peers(
+        repo,
+        remote_name,
+        self_machine,
+        remote_refs,
+        &mut plan.accepted,
+    )?;
+    Ok(PeerSyncOutcome {
+        accepted: plan.accepted,
         peer_errors,
     })
+}
+
+/// 同步全部对端机器的现状单：`forget` 等需要单独同步对端现状单的路径调用此封装。
+pub fn sync_peers(
+    repo: &Repo,
+    remote_name: &str,
+    self_machine: &str,
+    remote_refs: &RemoteRefs,
+    timeout: Option<Duration>,
+) -> std::result::Result<PeerSyncOutcome, RemoteError> {
+    let plan = plan_peer_fetches(repo, remote_name, self_machine, remote_refs)?;
+    remote::fetch(repo, remote_name, &plan.specs, timeout)?;
+    finish_peers(repo, remote_name, self_machine, remote_refs, plan)
 }
 
 fn promote_seen_peers(

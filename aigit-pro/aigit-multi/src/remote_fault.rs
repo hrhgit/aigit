@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum FaultMode {
     None,
     Offline,
+    Timeout,
     Auth,
     LostReply,
     KillBefore,
@@ -44,6 +45,7 @@ pub(crate) fn parse_errorpoint(spec: &str, action: &str, call_n: usize) -> Fault
         }
         return match rhs.trim() {
             "offline" | "fail" => FaultMode::Offline,
+            "timeout" => FaultMode::Timeout,
             "auth" => FaultMode::Auth,
             "lost_reply" => FaultMode::LostReply,
             "kill_before" => FaultMode::KillBefore,
@@ -62,6 +64,9 @@ pub(crate) fn apply_before_fault(
         FaultMode::Offline => Err(RemoteError::Offline(format!(
             "故障注入：{action} 失败（offline）"
         ))),
+        FaultMode::Timeout => Err(RemoteError::Timeout(format!(
+            "故障注入：远端命令 `{action}` 超时"
+        ))),
         FaultMode::Auth => Err(RemoteError::Auth(format!(
             "故障注入：{action} 被拒（auth）"
         ))),
@@ -79,7 +84,11 @@ pub(crate) fn apply_after_fault(
             "故障注入：{action} 已到达远端但回答丢失"
         ))),
         FaultMode::KillAfter => std::process::exit(86),
-        FaultMode::None | FaultMode::Offline | FaultMode::Auth | FaultMode::KillBefore => Ok(()),
+        FaultMode::None
+        | FaultMode::Offline
+        | FaultMode::Timeout
+        | FaultMode::Auth
+        | FaultMode::KillBefore => Ok(()),
     }
 }
 

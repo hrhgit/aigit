@@ -9,6 +9,7 @@ use crate::refs;
 use crate::remote::{self, PushOp, RemoteError};
 use crate::{CenterConn, Repo, change_owner};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 /// 清扫结果。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub struct SweepOutcome {
 }
 
 /// 列出远端 `refs/aigit/v/*`，按改动号问中心归谁；归 `target_machine` 且不在 `keep_refs` 里的删掉。
+#[allow(clippy::too_many_arguments)]
 pub fn sweep_machine(
     repo: &Repo,
     remote_name: &str,
@@ -25,8 +27,9 @@ pub fn sweep_machine(
     self_machine: &str,
     target_machine: &str,
     keep_refs: &BTreeSet<String>,
+    timeout: Option<Duration>,
 ) -> std::result::Result<SweepOutcome, RemoteError> {
-    let all_remote = remote::list_version_refs(repo, remote_name)?;
+    let all_remote = remote::list_version_refs(repo, remote_name, timeout)?;
     let mut candidates: Vec<(String, String)> = Vec::new();
     let mut change_ids: BTreeSet<String> = BTreeSet::new();
     for refname in all_remote {
@@ -71,7 +74,7 @@ pub fn sweep_machine(
         return Ok(SweepOutcome::default());
     }
 
-    let report = remote::push(repo, remote_name, &ops, false)?;
+    let report = remote::push(repo, remote_name, &ops, false, timeout)?;
     let mut deleted = 0usize;
     let mut failed = 0usize;
     for op in &ops {

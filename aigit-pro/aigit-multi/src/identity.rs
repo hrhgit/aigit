@@ -6,6 +6,7 @@ use crate::Repo;
 use crate::manifest::{self, Manifest, ParsedManifest};
 use crate::refs;
 use crate::remote::{self, FetchSpec, RemoteError};
+use std::time::Duration;
 
 /// 本机名下远端现状单的五种状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,8 +93,32 @@ pub struct SelfSync {
     pub rolled_back: bool,
 }
 
-/// 按 `ls-remote` 看到的本机远端 OID 拉取并判定本机现状单；拉不下来直接返 `RemoteError`。
-pub fn sync_self_manifest(
+/// 规划是否需要从远端拉取本机名下的现状单（便于和主干、对端现状单合并成一次 `git fetch`）。
+pub fn plan_self_fetch(
+    repo: &Repo,
+    remote_name: &str,
+    self_machine: &str,
+    remote_oid: Option<&str>,
+) -> std::result::Result<Option<FetchSpec>, RemoteError> {
+    let Some(r_oid) = remote_oid else {
+        return Ok(None);
+    };
+    let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
+    let prev_copy_oid = repo
+        .read_ref(&copy_ref)
+        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    let need_fetch = prev_copy_oid.as_deref() != Some(r_oid)
+        || !repo
+            .has_commit(r_oid)
+            .map_err(|e| RemoteError::RemoteError(e.message))?;
+    Ok(need_fetch.then(|| FetchSpec {
+        remote_ref: refs::machine_ref(self_machine),
+        local_ref: refs::local_seen_machine_ref(remote_name, self_machine),
+    }))
+}
+
+/// 在所需拉取完成后，本地解析并判定本机现状单状态（不发任何远端命令）。
+pub fn finish_self_manifest(
     repo: &Repo,
     remote_name: &str,
     self_machine: &str,
@@ -137,21 +162,6 @@ pub fn sync_self_manifest(
         });
     };
 
-    let need_fetch = prev_copy_oid.as_deref() != Some(r_oid)
-        || !repo
-            .has_commit(r_oid)
-            .map_err(|e| RemoteError::RemoteError(e.message))?;
-    if need_fetch {
-        remote::fetch(
-            repo,
-            remote_name,
-            &[FetchSpec {
-                remote_ref: refs::machine_ref(self_machine),
-                local_ref: seen_ref.clone(),
-            }],
-        )?;
-    }
-
     let parsed =
         manifest::read_commit(repo, r_oid).map_err(|e| RemoteError::RemoteError(e.message))?;
     let state = classify_self_manifest(Some(&parsed), self_machine, self_site);
@@ -177,6 +187,21 @@ pub fn sync_self_manifest(
     })
 }
 
+/// 按 `ls-remote` 看到的本机远端 OID 拉取并判定本机现状单；拉不下来直接返 `RemoteError`。
+pub fn sync_self_manifest(
+    repo: &Repo,
+    remote_name: &str,
+    self_machine: &str,
+    self_site: &str,
+    remote_oid: Option<&str>,
+    timeout: Option<Duration>,
+) -> std::result::Result<SelfSync, RemoteError> {
+    if let Some(spec) = plan_self_fetch(repo, remote_name, self_machine, remote_oid)? {
+        remote::fetch(repo, remote_name, &[spec], timeout)?;
+    }
+    finish_self_manifest(repo, remote_name, self_machine, self_site, remote_oid)
+}
+
 /// 换本机现状单遇到 `StaleLease` 后：重新拉取远端那一份并交给同一个判定函数；
 /// 拉不下来照实报 `RemoteError`，不吞错。
 pub fn refresh_self_after_stale_lease(
@@ -184,6 +209,7 @@ pub fn refresh_self_after_stale_lease(
     remote_name: &str,
     self_machine: &str,
     self_site: &str,
+    timeout: Option<Duration>,
 ) -> std::result::Result<SelfManifestState, RemoteError> {
     let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
     let seen_ref = refs::local_seen_machine_ref(remote_name, self_machine);
@@ -194,6 +220,7 @@ pub fn refresh_self_after_stale_lease(
             remote_ref: refs::machine_ref(self_machine),
             local_ref: seen_ref.clone(),
         }],
+        timeout,
     ) {
         Ok(()) => {}
         Err(RemoteError::MissingRef(_)) => {

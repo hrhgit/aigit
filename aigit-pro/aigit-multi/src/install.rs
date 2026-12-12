@@ -16,6 +16,7 @@ use aigit_plugin_kit::aigit::{
 };
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::Duration;
 
 /// 最低要求的 git 版本（与 `docs/core/platforms.md` 一致）。
 const MIN_GIT_VERSION: (u32, u32) = (2, 43);
@@ -47,7 +48,9 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     let main_info = step1_check_local(repo, &mut center, opts.dry_run)?;
 
     // 第 2 步：核对远端存在且可连。
-    let (remote_url, remote_refs) = step2_check_remote(repo, &opts.remote, &main_info.branch)?;
+    let timeout = existing_cfg.remote_timeout_duration();
+    let (remote_url, remote_refs) =
+        step2_check_remote(repo, &opts.remote, &main_info.branch, timeout)?;
     let raw_url = repo
         .config(&format!("remote.{}.url", opts.remote))
         .map_err(|e| step_err(2, "核对远端", e))?;
@@ -75,8 +78,8 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
         );
     }
 
-    // 第 3 步：核对历史（有远端主干时拉下来核对共同提交，无共同提交停下报 unrelated）。
-    step3_check_history(repo, &opts.remote, &main_info, &remote_refs)?;
+    // 第 3 步：核对历史（有远端主干且本机缺提交时才拉取，无共同提交停下报 unrelated）。
+    step3_check_history(repo, &opts.remote, &main_info, &remote_refs, timeout)?;
 
     // 写配置、登记和第一轮同步都在 round.lock 下串行执行。
     let _round_lock = acquire_round_lock(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
@@ -85,28 +88,31 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     let (cfg, changed, set_github_interval) =
         step4_configure_and_register(repo, opts, will_set_github_interval)?;
 
-    // 第 5 步：跑第一轮，第一份主干与现状单都由这一轮按三步顺序写出。
+    // 第 5 步：跑第一轮，复用第 2 步已问到的远端引用，第一份主干与现状单按三步顺序写出。
     step5_finish_install(
         repo,
         opts,
         &mut center,
         &cfg,
         &remote_url,
+        remote_refs,
         changed,
         set_github_interval,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step5_finish_install(
     repo: &Repo,
     opts: &InstallOpts,
     center: &mut CenterConn,
     cfg: &Config,
     remote_url: &str,
+    remote_refs: RemoteRefs,
     changed: bool,
     set_github_interval: bool,
 ) -> Result<(Value, String)> {
-    let outcome = round::run_one(
+    let outcome = round::run_one_with_refs(
         repo,
         cfg,
         center,
@@ -116,6 +122,7 @@ fn step5_finish_install(
             allow_rejoin: true,
             allow_moved: opts.moved,
         },
+        Some(remote_refs),
     )
     .map_err(|e| step_err(5, "第一轮同步", e))?;
 
@@ -190,9 +197,10 @@ fn step2_check_remote(
     repo: &Repo,
     remote_name: &str,
     branch: &str,
+    timeout: Option<Duration>,
 ) -> Result<(String, RemoteRefs)> {
     let remote_url = resolve_remote_url(repo, remote_name)?;
-    let remote_refs = remote::ask(repo, remote_name, branch).map_err(|e| {
+    let remote_refs = remote::ask(repo, remote_name, branch, timeout).map_err(|e| {
         Error::new(
             e.code(),
             format!(
@@ -209,26 +217,33 @@ fn step3_check_history(
     remote_name: &str,
     main_info: &MainInfo,
     remote_refs: &RemoteRefs,
+    timeout: Option<Duration>,
 ) -> Result<()> {
     let Some(remote_main) = &remote_refs.main else {
         return Ok(());
     };
-    let main_ref = refs::remote_main_ref(&main_info.branch);
     let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
-    remote::fetch(
-        repo,
-        remote_name,
-        &[FetchSpec {
-            remote_ref: main_ref,
-            local_ref: shared_ref,
-        }],
-    )
-    .map_err(|e| {
-        Error::new(
-            e.code(),
-            format!("步骤 3（核对历史）失败：拉取远端主干失败：{}", e.message()),
+    let already_has = repo
+        .has_commit(remote_main)
+        .map_err(|e| step_err(3, "核对历史", e))?;
+    if !already_has {
+        let main_ref = refs::remote_main_ref(&main_info.branch);
+        remote::fetch(
+            repo,
+            remote_name,
+            &[FetchSpec {
+                remote_ref: main_ref,
+                local_ref: shared_ref.clone(),
+            }],
+            timeout,
         )
-    })?;
+        .map_err(|e| {
+            Error::new(
+                e.code(),
+                format!("步骤 3（核对历史）失败：拉取远端主干失败：{}", e.message()),
+            )
+        })?;
+    }
     let related = repo
         .merge_base_exists(&main_info.main, remote_main)
         .map_err(|e| step_err(3, "核对历史", e))?;
@@ -242,6 +257,15 @@ fn step3_check_history(
                 short_id(remote_main)
             ),
         );
+    }
+    if already_has {
+        let local_shared = repo
+            .read_ref(&shared_ref)
+            .map_err(|e| step_err(3, "核对历史", e))?;
+        if local_shared.as_deref() != Some(remote_main.as_str()) {
+            repo.update_ref(&shared_ref, remote_main)
+                .map_err(|e| step_err(3, "核对历史", e))?;
+        }
     }
     Ok(())
 }

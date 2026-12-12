@@ -173,7 +173,7 @@ fn push_state_alarms(
                     since,
                 });
             }
-            // duplicate_machine / forgotten / format 由抄本现算；offline / changed 不报警。
+            // duplicate_machine / forgotten / format 由抄本现算；offline / timeout / changed 不报警。
             _ => {}
         }
     }
@@ -207,7 +207,9 @@ fn push_not_shared_alarm(
     let Some(last) = st.last_round.as_ref().filter(|lr| lr.remote == remote) else {
         return;
     };
-    if st.offline_since.is_some() || last.error_code.as_deref() == Some("offline") {
+    if st.offline_since.is_some()
+        || matches!(last.error_code.as_deref(), Some("offline" | "timeout"))
+    {
         return;
     }
     let age = now_secs.saturating_sub(oldest_at);

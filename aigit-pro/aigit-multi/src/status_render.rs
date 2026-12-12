@@ -30,6 +30,17 @@ pub fn render(report: &Value) -> String {
     };
     lines.push(format!("同步程序：{running}；{round_desc}"));
 
+    if let Some(cr) = report["current_round"].as_object()
+        && cr["stuck"] == true
+    {
+        let elapsed = cr["elapsed_secs"].as_i64().unwrap_or(0);
+        let limit = cr["timeout_secs"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "当前一轮：已运行 {}（超过超时上限 {limit} 秒，可能卡住）",
+            format_duration(elapsed)
+        ));
+    }
+
     if let Some(since) = report["offline_since"].as_i64() {
         lines.push(format!(
             "离线：已离线 {}",
@@ -95,6 +106,12 @@ fn render_headline(report: &Value, now_secs: i64) -> String {
     }
 
     let mut parts = vec![head.join("，")];
+    if let Some(cr) = report["current_round"].as_object()
+        && cr["stuck"] == true
+    {
+        let elapsed = cr["elapsed_secs"].as_i64().unwrap_or(0);
+        parts.push(format!("本轮已卡住 {}", format_duration(elapsed)));
+    }
     let unshared = report["trunk"]["unshared_landings"].as_u64().unwrap_or(0);
     if unshared > 0 {
         parts.push(format!("本机有 {unshared} 次落地还没进共有主干"));

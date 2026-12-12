@@ -110,7 +110,13 @@ fn cleanup_remote_if_needed(
     if !cfg.versions {
         return (false, 0, None, true);
     }
-    match cleanup_remote_self(repo, remote_name, center, info) {
+    match cleanup_remote_self(
+        repo,
+        remote_name,
+        center,
+        info,
+        cfg.remote_timeout_duration(),
+    ) {
         Ok((cleaned, del, partial_warn)) => (cleaned, del, partial_warn, true),
         Err(e) => (
             false,
@@ -129,9 +135,10 @@ fn cleanup_remote_self(
     remote_name: &str,
     center: &mut CenterConn,
     main_info: &MainInfo,
+    timeout: Option<Duration>,
 ) -> Result<(bool, usize, Option<String>)> {
     let remote_refs =
-        remote::ask(repo, remote_name, &main_info.branch).map_err(|e| e.into_error())?;
+        remote::ask(repo, remote_name, &main_info.branch, timeout).map_err(|e| e.into_error())?;
     let self_oid = remote_refs
         .machines
         .get(&main_info.machine)
@@ -142,6 +149,7 @@ fn cleanup_remote_self(
         &main_info.machine,
         &repo.site(),
         self_oid,
+        timeout,
     )
     .map_err(|e| e.into_error())?;
 
@@ -161,6 +169,7 @@ fn cleanup_remote_self(
         &m,
         prev_seq,
         now(),
+        timeout,
     )?;
     let swept = sweep::sweep_machine(
         repo,
@@ -169,6 +178,7 @@ fn cleanup_remote_self(
         &main_info.machine,
         &main_info.machine,
         &BTreeSet::new(),
+        timeout,
     )
     .map_err(|e| e.into_error())?;
     let total_deleted = pushed.deleted_refs + swept.deleted;

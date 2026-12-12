@@ -22,18 +22,21 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     let (cfg, installed) = Config::load_with_installed(repo)?;
     let now_secs = now();
     let running = fsutil::probe_lock_busy(&repo.daemon_lock_path())?;
+    let round_busy = fsutil::probe_lock_busy(&repo.round_lock_path())?;
     let state = State::read(&repo.state_path())?;
     if !installed {
-        return collect_uninstalled(repo, &cfg, running, state.as_ref());
+        return collect_uninstalled(repo, &cfg, running, round_busy, state.as_ref(), now_secs);
     }
-    collect_installed(repo, &cfg, running, state.as_ref(), now_secs)
+    collect_installed(repo, &cfg, running, round_busy, state.as_ref(), now_secs)
 }
 
 fn collect_uninstalled(
     repo: &Repo,
     cfg: &Config,
     running: bool,
+    round_busy: bool,
     state: Option<&State>,
+    now_secs: i64,
 ) -> Result<Value> {
     let mut center = CenterConn::new(&repo.common_dir);
     let trunk_val = match center.main_info(true) {
@@ -63,6 +66,7 @@ fn collect_uninstalled(
         "versions": cfg.versions,
         "running": running,
         "last_round": last_round.map(last_round_json),
+        "current_round": current_round_json(state, round_busy, cfg.remote_timeout, now_secs),
         "offline_since": offline_since,
         "trunk": trunk_val,
         "machines": [],
@@ -86,6 +90,7 @@ fn collect_installed(
     repo: &Repo,
     cfg: &Config,
     running: bool,
+    round_busy: bool,
     state: Option<&State>,
     now_secs: i64,
 ) -> Result<Value> {
@@ -157,6 +162,7 @@ fn collect_installed(
         "versions": cfg.versions,
         "running": running,
         "last_round": state_last_round_for(state, remote_name).map(last_round_json),
+        "current_round": current_round_json(state, round_busy, cfg.remote_timeout, now_secs),
         "offline_since": state_offline_for(state, remote_name),
         "trunk": {
             "local": main_info.main,
@@ -411,6 +417,29 @@ fn last_round_json(lr: &LastRound) -> Value {
         "at": lr.at,
         "ms": lr.ms,
         "ok": lr.ok,
+        "error_code": lr.error_code,
         "error": lr.error,
+    })
+}
+
+fn current_round_json(
+    state: Option<&State>,
+    round_busy: bool,
+    remote_timeout: u64,
+    now_secs: i64,
+) -> Value {
+    if !round_busy {
+        return Value::Null;
+    }
+    let Some(started_at) = state.and_then(|s| s.round_started_at) else {
+        return Value::Null;
+    };
+    let elapsed_secs = u64::try_from(now_secs.saturating_sub(started_at).max(0)).unwrap_or(0);
+    let stuck = remote_timeout > 0 && elapsed_secs > remote_timeout;
+    json!({
+        "started_at": started_at,
+        "elapsed_secs": elapsed_secs,
+        "timeout_secs": remote_timeout,
+        "stuck": stuck,
     })
 }

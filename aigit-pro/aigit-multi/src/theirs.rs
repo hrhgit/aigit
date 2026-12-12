@@ -6,11 +6,12 @@ use crate::manifest::{self, Manifest, ParsedManifest};
 use crate::refs;
 use crate::remote::RemoteError;
 use crate::state::{AppliedPeer, PeerError};
-use crate::theirs_receive;
+use crate::theirs_receive::{self, PendingVersion};
 use crate::{CenterConn, Repo, Result, change_owner, now, short_id};
 use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// 这一步执行完的结果摘要。
 #[derive(Debug, Default)]
@@ -64,7 +65,7 @@ pub fn close_changes(
         match center.answer(&req)? {
             Ok(_) => {
                 out.closed.push(cid.clone());
-                delete_staging_for_change(repo, remote_name, cid, None, staging)?;
+                theirs_receive::delete_staging_for_change(repo, remote_name, cid, None, staging)?;
             }
             Err(r) if r.code == "changed" => out.had_queued = true,
             Err(r) => out
@@ -96,7 +97,16 @@ pub fn find_closed_locally(
     Ok(closed)
 }
 
-/// 按机器一台台处理本轮需要核对的对端机器；单台出错记成 `peer_errors`，不挡别的机器。
+enum PeerWork {
+    Unsupported,
+    Forgotten,
+    Active {
+        manifest: Box<Manifest>,
+        to_receive: Vec<PendingVersion>,
+    },
+}
+
+/// 按机器隔离处理本轮需要核对的对端机器：先把各台缺失版本合并成一次 `git fetch`，再逐台记入中心与关改动。
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
     repo: &Repo,
@@ -107,6 +117,7 @@ pub fn apply(
     open_changes: &[Value],
     targets: &[(String, String)],
     all_accepted: &BTreeMap<String, String>,
+    timeout: Option<Duration>,
 ) -> std::result::Result<TheirsResult, RemoteError> {
     let mut out = TheirsResult::default();
     let open_map = build_open_map(open_changes, self_machine);
@@ -114,6 +125,81 @@ pub fn apply(
         .list_refs(&refs::local_remote_versions_prefix(remote_name))
         .map_err(|e| RemoteError::RemoteError(e.message))?;
 
+    let planned = plan_peer_works(
+        repo,
+        remote_name,
+        center,
+        targets,
+        &open_map,
+        &staging,
+        &mut out,
+    )?;
+
+    let fetch_items: Vec<(&str, &str)> = planned
+        .iter()
+        .filter_map(|(_, _, w)| match w {
+            PeerWork::Active { to_receive, .. } => Some(to_receive),
+            _ => None,
+        })
+        .flatten()
+        .map(|item| (item.cid.as_str(), item.ver.as_str()))
+        .collect();
+    theirs_receive::fetch_missing_versions(repo, remote_name, &fetch_items, timeout)?;
+
+    for (machine_id, acc_oid, work) in planned {
+        let update = match work {
+            PeerWork::Unsupported => Some(AppliedPeer {
+                oid: acc_oid.to_string(),
+                main: local_main.to_string(),
+                complete: true,
+            }),
+            PeerWork::Forgotten => apply_forgotten(
+                repo,
+                remote_name,
+                center,
+                machine_id,
+                acc_oid,
+                local_main,
+                &open_map,
+                &staging,
+                &mut out,
+            )?,
+            PeerWork::Active {
+                manifest: m,
+                to_receive,
+            } => apply_active(
+                repo,
+                remote_name,
+                center,
+                local_main,
+                machine_id,
+                acc_oid,
+                &m,
+                &to_receive,
+                &open_map,
+                &staging,
+                &mut out,
+            )?,
+        };
+        out.applied_updates.push((machine_id.to_string(), update));
+    }
+
+    theirs_receive::cleanup_orphan_staging_refs(repo, remote_name, self_machine, all_accepted)
+        .map_err(|e| RemoteError::RemoteError(e.message))?;
+
+    Ok(out)
+}
+
+fn plan_peer_works<'a>(
+    repo: &Repo,
+    remote_name: &str,
+    center: &mut CenterConn,
+    targets: &'a [(String, String)],
+    open_map: &BTreeMap<String, OpenInfo>,
+    staging: &BTreeMap<String, String>,
+    out: &mut TheirsResult,
+) -> std::result::Result<Vec<(&'a str, &'a str, PeerWork)>, RemoteError> {
+    let mut planned = Vec::with_capacity(targets.len());
     for (machine_id, acc_oid) in targets {
         let parsed = match manifest::read_commit(repo, acc_oid) {
             Ok(p) => p,
@@ -131,44 +217,27 @@ pub fn apply(
                 continue;
             }
         };
-
-        let update = match parsed {
-            ParsedManifest::UnsupportedFormat { .. } => Some(AppliedPeer {
-                oid: acc_oid.clone(),
-                main: local_main.to_string(),
-                complete: true,
-            }),
-            ParsedManifest::Forgotten(_) => apply_forgotten(
-                repo,
-                remote_name,
-                center,
-                machine_id,
-                acc_oid,
-                local_main,
-                &open_map,
-                &staging,
-                &mut out,
-            )?,
-            ParsedManifest::Active(m) => apply_active(
-                repo,
-                remote_name,
-                center,
-                local_main,
-                machine_id,
-                acc_oid,
-                &m,
-                &open_map,
-                &staging,
-                &mut out,
-            )?,
+        let work = match parsed {
+            ParsedManifest::UnsupportedFormat { .. } => PeerWork::Unsupported,
+            ParsedManifest::Forgotten(_) => PeerWork::Forgotten,
+            ParsedManifest::Active(m) => {
+                let to_receive = theirs_receive::collect_to_receive(
+                    repo,
+                    remote_name,
+                    center,
+                    &m,
+                    open_map,
+                    staging,
+                )?;
+                PeerWork::Active {
+                    manifest: Box::new(m),
+                    to_receive,
+                }
+            }
         };
-        out.applied_updates.push((machine_id.clone(), update));
+        planned.push((machine_id.as_str(), acc_oid.as_str(), work));
     }
-
-    cleanup_orphan_staging_refs(repo, remote_name, self_machine, all_accepted)
-        .map_err(|e| RemoteError::RemoteError(e.message))?;
-
-    Ok(out)
+    Ok(planned)
 }
 
 fn build_open_map(open_changes: &[Value], self_machine: &str) -> BTreeMap<String, OpenInfo> {
@@ -236,6 +305,7 @@ fn apply_active(
     machine_id: &str,
     acc_oid: &str,
     manifest: &Manifest,
+    to_receive: &[PendingVersion],
     open_map: &BTreeMap<String, OpenInfo>,
     staging: &BTreeMap<String, String>,
     out: &mut TheirsResult,
@@ -243,16 +313,14 @@ fn apply_active(
     let mut waiting_main = false;
     let mut retry_next = false;
 
-    let to_receive =
-        theirs_receive::collect_to_receive(repo, remote_name, center, manifest, open_map, staging)?;
     if !to_receive.is_empty() {
-        let recv = theirs_receive::receive_versions(
+        let recv = theirs_receive::apply_received_versions(
             repo,
             remote_name,
             center,
             local_main,
             machine_id,
-            &to_receive,
+            to_receive,
             staging,
             out,
         )?;
@@ -483,58 +551,4 @@ fn has_unseen_landing(
         }
     }
     Ok(false)
-}
-
-pub(crate) fn delete_staging_for_change(
-    repo: &Repo,
-    remote_name: &str,
-    change: &str,
-    keep_commit: Option<&str>,
-    staging: &BTreeMap<String, String>,
-) -> Result<()> {
-    let prefix = refs::local_remote_change_versions_prefix(remote_name, change);
-    for refname in staging.keys() {
-        if let Some(commit) = refname.strip_prefix(&prefix)
-            && keep_commit != Some(commit)
-        {
-            repo.delete_ref(refname)?;
-        }
-    }
-    Ok(())
-}
-
-/// 清理已不再被任何已收下活跃对端现状单引用的暂存版本引用（防止 waiting 改动被对面关或注销后泄露）。
-fn cleanup_orphan_staging_refs(
-    repo: &Repo,
-    remote_name: &str,
-    self_machine: &str,
-    all_accepted: &BTreeMap<String, String>,
-) -> Result<()> {
-    let staging = repo.list_refs(&refs::local_remote_versions_prefix(remote_name))?;
-    if staging.is_empty() {
-        return Ok(());
-    }
-    let mut keep: BTreeSet<String> = BTreeSet::new();
-    for (mid, oid) in all_accepted {
-        if mid == self_machine {
-            continue;
-        }
-        // 已收下抄本损坏时保守不误删暂存。
-        let Ok(parsed) = manifest::read_commit(repo, oid) else {
-            return Ok(());
-        };
-        if let ParsedManifest::Active(m) = parsed {
-            for (cid, entry) in &m.changes {
-                if let Some(ver) = &entry.latest {
-                    keep.insert(refs::local_remote_version_ref(remote_name, cid, ver));
-                }
-            }
-        }
-    }
-    for refname in staging.keys() {
-        if !keep.contains(refname) {
-            repo.delete_ref(refname)?;
-        }
-    }
-    Ok(())
 }

@@ -4,11 +4,11 @@
 pub use crate::round_outcome::{RoundOpts, RoundOutcome};
 
 use crate::config::Config;
-use crate::identity::{self, SelfManifestState, SelfSync};
+use crate::identity::{SelfManifestState, SelfSync};
 use crate::own::{self, OwnPlan};
-use crate::peer_sync::{self, PeerSyncOutcome};
-use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteRefs};
+use crate::peer_sync::PeerSyncOutcome;
+use crate::remote::{self, RemoteRefs};
+use crate::round_fetch;
 use crate::round_push::{self, Step5Outcome, fail_remote, record_and_err};
 use crate::state::{PeerError, RoundFingerprint, State};
 use crate::sweep;
@@ -42,17 +42,69 @@ pub fn run_one(
     center: &mut CenterConn,
     opts: RoundOpts,
 ) -> Result<RoundOutcome> {
+    run_one_with_refs(repo, cfg, center, opts, None)
+}
+
+/// 执行一轮同步，允许调用方（如 `install`）传入刚问到的远端引用快照，避免重复 `ls-remote`。
+pub fn run_one_with_refs(
+    repo: &Repo,
+    cfg: &Config,
+    center: &mut CenterConn,
+    opts: RoundOpts,
+    prefetched_refs: Option<RemoteRefs>,
+) -> Result<RoundOutcome> {
     let remote_name = cfg.require_remote()?;
     let started = Instant::now();
     let started_at = now();
     let mut st = State::read(&repo.state_path())?.unwrap_or_default();
+    st.round_started_at = Some(started_at);
+    // 尽力先把本轮开始时间落盘，让卡在一轮里时 status 看得出来；写盘失败不掩盖主流程。
+    let _ = st.write(&repo.state_path());
 
+    let res = run_one_body(
+        repo,
+        cfg,
+        remote_name,
+        center,
+        opts,
+        prefetched_refs,
+        started_at,
+        started,
+        &mut st,
+    );
+    if st.round_started_at.is_some() {
+        st.round_started_at = None;
+        let _ = st.write(&repo.state_path());
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_body(
+    repo: &Repo,
+    cfg: &Config,
+    remote_name: &str,
+    center: &mut CenterConn,
+    opts: RoundOpts,
+    prefetched_refs: Option<RemoteRefs>,
+    started_at: i64,
+    started: Instant,
+    st: &mut State,
+) -> Result<RoundOutcome> {
     let main_info = center.main_info(false)?;
 
-    // 1. 问远端（只问共有主干和现状单）。
-    let remote_refs = match remote::ask(repo, remote_name, &main_info.branch) {
-        Ok(r) => r,
-        Err(e) => return fail_remote(repo, remote_name, &mut st, started_at, started, e),
+    // 1. 问远端（只问共有主干和现状单；若调用方刚问过则直接复用）。
+    let remote_refs = match prefetched_refs {
+        Some(r) => r,
+        None => match remote::ask(
+            repo,
+            remote_name,
+            &main_info.branch,
+            cfg.remote_timeout_duration(),
+        ) {
+            Ok(r) => r,
+            Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
+        },
     };
 
     let fingerprint = RoundFingerprint {
@@ -78,10 +130,10 @@ pub fn run_one(
         started,
     };
 
-    if !opts.force_full && can_skip_idle(&ctx, &st) {
-        return finish_idle(&ctx, &mut st);
+    if !opts.force_full && can_skip_idle(&ctx, st) {
+        return finish_idle(&ctx, st);
     }
-    run_active_steps(&ctx, center, opts, &mut st)
+    run_active_steps(&ctx, center, opts, st)
 }
 
 fn can_skip_idle(ctx: &RoundCtx<'_>, st: &State) -> bool {
@@ -135,8 +187,17 @@ fn run_active_steps(
     opts: RoundOpts,
     st: &mut State,
 ) -> Result<RoundOutcome> {
-    // 2. 拉共有主干、本机现状单和对端现状单（拉入 seen 校验后才收下）。
-    let (shared_main, self_sync, peer_sync) = step2_fetch(ctx, st)?;
+    // 2. 拉共有主干、本机现状单和对端现状单（合并成一次 fetch，拉入 seen 校验后才收下）。
+    let (shared_main, self_sync, peer_sync) = round_fetch::run(
+        ctx.repo,
+        ctx.cfg,
+        ctx.remote_name,
+        ctx.main_info,
+        ctx.remote_refs,
+        ctx.started_at,
+        ctx.started,
+        st,
+    )?;
 
     // 3. 主干这一步（改写检查、落后快进、分叉合并或抢输让路）。
     let self_manifest = self_sync.as_ref().and_then(|s| match &s.state {
@@ -232,94 +293,6 @@ fn run_active_steps(
     )
 }
 
-fn step2_fetch(
-    ctx: &RoundCtx<'_>,
-    st: &mut State,
-) -> Result<(Option<String>, Option<SelfSync>, PeerSyncOutcome)> {
-    let shared_ref = refs::local_shared_main_ref(ctx.remote_name, &ctx.main_info.branch);
-    if let Some(rm) = &ctx.remote_refs.main {
-        let local_shared = ctx.repo.read_ref(&shared_ref)?;
-        let need = local_shared.as_deref() != Some(rm.as_str()) || !ctx.repo.has_commit(rm)?;
-        if need
-            && let Err(e) = remote::fetch(
-                ctx.repo,
-                ctx.remote_name,
-                &[FetchSpec {
-                    remote_ref: refs::remote_main_ref(&ctx.main_info.branch),
-                    local_ref: shared_ref.clone(),
-                }],
-            )
-        {
-            return fail_remote(
-                ctx.repo,
-                ctx.remote_name,
-                st,
-                ctx.started_at,
-                ctx.started,
-                e,
-            );
-        }
-    } else {
-        ctx.repo.delete_ref(&shared_ref)?;
-    }
-    let shared_main = if ctx.remote_refs.main.is_some() {
-        ctx.repo.read_ref(&shared_ref)?
-    } else {
-        None
-    };
-
-    if !ctx.cfg.versions {
-        return Ok((shared_main, None, PeerSyncOutcome::default()));
-    }
-
-    let self_site = ctx.repo.site();
-    let self_remote_oid = ctx
-        .remote_refs
-        .machines
-        .get(&ctx.main_info.machine)
-        .map(String::as_str);
-    let self_sync = match identity::sync_self_manifest(
-        ctx.repo,
-        ctx.remote_name,
-        &ctx.main_info.machine,
-        &self_site,
-        self_remote_oid,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            return fail_remote(
-                ctx.repo,
-                ctx.remote_name,
-                st,
-                ctx.started_at,
-                ctx.started,
-                e,
-            );
-        }
-    };
-
-    let peer_sync = match peer_sync::sync_peers(
-        ctx.repo,
-        ctx.remote_name,
-        &ctx.main_info.machine,
-        ctx.remote_refs,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            return fail_remote(
-                ctx.repo,
-                ctx.remote_name,
-                st,
-                ctx.started_at,
-                ctx.started,
-                e,
-            );
-        }
-    };
-
-    Ok((shared_main, Some(self_sync), peer_sync))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn step4_own(
     ctx: &RoundCtx<'_>,
@@ -395,6 +368,7 @@ fn step6_theirs(
         &open,
         &targets,
         &peer_sync.accepted,
+        ctx.cfg.remote_timeout_duration(),
     ) {
         Ok(r) => Ok(r),
         Err(e) => fail_remote(
@@ -460,6 +434,7 @@ fn step7_sweep(
         &ctx.main_info.machine,
         &ctx.main_info.machine,
         &own_plan.current_remote_refs,
+        ctx.cfg.remote_timeout_duration(),
     ) {
         Ok(sw) => {
             st.last_sweep_at = Some(ctx.started_at);

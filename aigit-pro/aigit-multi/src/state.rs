@@ -103,6 +103,9 @@ pub struct State {
     /// 主干这一步停下时挂出的警报（`main_conflict` / `remote_rewritten`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trunk_alarm: Option<TrunkAlarm>,
+    /// 当前正在跑的一轮的开始时间（Unix 秒；本轮结束即清空，供 `status` 看出是否卡在一轮里）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_started_at: Option<i64>,
 }
 
 impl State {
@@ -126,7 +129,7 @@ impl State {
         Ok(())
     }
 
-    /// 记录一次成功的一轮：清掉离线与远端错误（保留对端机器单独出错列表）。
+    /// 记录一次成功的一轮：清掉离线、进行中标记与远端错误（保留对端机器单独出错列表）。
     pub fn record_ok(&mut self, remote: &str, at: i64, ms: u64, peer_errors: Vec<PeerError>) {
         self.last_round = Some(LastRound {
             remote: remote.to_string(),
@@ -139,25 +142,39 @@ impl State {
             peer_errors,
         });
         self.offline_since = None;
+        self.round_started_at = None;
     }
 
-    /// 记录一次离线失败：只在同一远端保留原有 `offline_since`，切换远端则重新计时。
-    pub fn record_offline(&mut self, remote: &str, at: i64, ms: u64, message: String) {
+    /// 记录一次连不上或超时的失败：按 `code`（`offline` / `timeout`）记错码，同远端保留 `offline_since`。
+    pub fn record_unreachable(
+        &mut self,
+        remote: &str,
+        at: i64,
+        ms: u64,
+        code: &str,
+        message: String,
+    ) {
         let same_remote = self.last_round.as_ref().is_some_and(|r| r.remote == remote);
         if !same_remote || self.offline_since.is_none() {
             self.offline_since = Some(at);
         }
-        let prev_since = self.same_error_since(remote, "offline").unwrap_or(at);
+        let prev_since = self.same_error_since(remote, code).unwrap_or(at);
         self.last_round = Some(LastRound {
             remote: remote.to_string(),
             at,
             ms,
             ok: false,
-            error_code: Some("offline".to_string()),
+            error_code: Some(code.to_string()),
             error: Some(message),
             error_since: Some(prev_since),
             peer_errors: Vec::new(),
         });
+        self.round_started_at = None;
+    }
+
+    /// 记录一次离线失败：只在同一远端保留原有 `offline_since`，切换远端则重新计时。
+    pub fn record_offline(&mut self, remote: &str, at: i64, ms: u64, message: String) {
+        self.record_unreachable(remote, at, ms, "offline", message);
     }
 
     /// 记录一次非离线的失败（如 `auth`、`refs_refused`、`remote_error`、`config`、`changed`）。
@@ -174,6 +191,7 @@ impl State {
             error_since: Some(prev_since),
             peer_errors: Vec::new(),
         });
+        self.round_started_at = None;
     }
 
     fn same_error_since(&self, remote: &str, code: &str) -> Option<i64> {

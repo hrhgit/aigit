@@ -1,4 +1,4 @@
-//! 远端输出解析与四类错误分类（`offline` / `auth` / `refs_refused` / `remote_error`）
+//! 远端输出解析与错误分类（`offline` / `timeout` / `auth` / `refs_refused` / `remote_error`）
 //! 以及唯一一处 `PushItemStatus::Rejected` 错误映射。
 
 use crate::refs;
@@ -86,11 +86,13 @@ impl PushReport {
     }
 }
 
-/// 远端四类错误加上 `fetch` 专用的引用缺失分类。
+/// 远端错误分类加上 `fetch` 专用的引用缺失分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteError {
-    /// 连不上（断网、DNS 失败、超时、连接被拒、回答丢失、本地离线目录不存在）。
+    /// 连不上（断网、DNS 失败、连接被拒、回答丢失、本地离线目录不存在）。
     Offline(String),
+    /// 单条远端 git 命令超过 `aigit-multi.remoteTimeout`，已终止整棵进程树。
+    Timeout(String),
     /// 连上了但整件事不让做（没权限、认证失败、主机密钥不对、仓库不存在、只读）。
     Auth(String),
     /// 连接和别的引用都好，只是 `refs/aigit/*` 不收。
@@ -105,6 +107,7 @@ impl RemoteError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Offline(_) => "offline",
+            Self::Timeout(_) => "timeout",
             Self::Auth(_) => "auth",
             Self::RefsRefused(_) => "refs_refused",
             Self::RemoteError(_) | Self::MissingRef(_) => "remote_error",
@@ -114,6 +117,7 @@ impl RemoteError {
     pub fn message(&self) -> &str {
         match self {
             Self::Offline(m)
+            | Self::Timeout(m)
             | Self::Auth(m)
             | Self::RefsRefused(m)
             | Self::RemoteError(m)

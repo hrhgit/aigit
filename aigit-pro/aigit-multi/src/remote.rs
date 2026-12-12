@@ -19,7 +19,9 @@ use crate::refs::{REMOTE_MACHINES_GLOB, REMOTE_VERSIONS_GLOB};
 use crate::remote_fault::{apply_after_fault, apply_before_fault, check_errorpoint, maybe_pause};
 use crate::remote_parse::classify_remote_error;
 use aigit_plugin_kit::git::Out;
+use aigit_plugin_kit::platform::{self, TimedOutput};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 static ASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LIST_VER_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -29,13 +31,28 @@ static PUSH_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// 单次 `git fetch`/`git push` 携带的引用上限，避免 Windows 32 KiB 命令行限制。
 pub const REFSPEC_CHUNK: usize = 150;
 
-fn run_remote_git(repo: &Repo, args: &[&str]) -> std::result::Result<Out, RemoteError> {
+fn run_remote_git(
+    repo: &Repo,
+    label: &str,
+    args: &[&str],
+    timeout: Option<Duration>,
+) -> std::result::Result<Out, RemoteError> {
     let mut cmd = repo.command();
     cmd.env("LC_ALL", "C")
         .env("LANG", "C")
         .env_remove("LANGUAGE")
         .args(args);
-    aigit_plugin_kit::git::output(&mut cmd, None).map_err(|e| RemoteError::RemoteError(e.message))
+    match platform::run_with_timeout(&mut cmd, None, timeout) {
+        Ok(TimedOutput::Completed(out)) => Ok(Out::from_output(out)),
+        Ok(TimedOutput::TimedOut { elapsed }) => {
+            let limit_secs = timeout.map_or(0, |d| d.as_secs());
+            let waited_secs = elapsed.as_secs().max(limit_secs);
+            Err(RemoteError::Timeout(format!(
+                "远端命令 `{label}` 超时（已等 {waited_secs} 秒，上限 {limit_secs} 秒），已终止进程树"
+            )))
+        }
+        Err(e) => Err(RemoteError::RemoteError(format!("无法启动 git：{e}"))),
+    }
 }
 
 /// 动作 1（问）：只问 `refs/heads/<branch>` 与 `refs/aigit/machines/*`，不列版本引用。
@@ -43,6 +60,7 @@ pub fn ask(
     repo: &Repo,
     remote: &str,
     branch: &str,
+    timeout: Option<Duration>,
 ) -> std::result::Result<RemoteRefs, RemoteError> {
     let call_n = ASK_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     maybe_pause("before_ask", call_n);
@@ -50,9 +68,12 @@ pub fn ask(
     apply_before_fault(fault, "ask")?;
 
     let main_ref = remote_main_ref(branch);
+    let label = format!("git ls-remote {remote}");
     let out = run_remote_git(
         repo,
+        &label,
         &["ls-remote", remote, &main_ref, REMOTE_MACHINES_GLOB],
+        timeout,
     )?;
 
     apply_after_fault(fault, "ask")?;
@@ -73,13 +94,20 @@ pub fn ask(
 pub fn list_version_refs(
     repo: &Repo,
     remote: &str,
+    timeout: Option<Duration>,
 ) -> std::result::Result<Vec<String>, RemoteError> {
     let call_n = LIST_VER_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     maybe_pause("before_list_versions", call_n);
     let fault = check_errorpoint("list_versions", call_n);
     apply_before_fault(fault, "list_versions")?;
 
-    let out = run_remote_git(repo, &["ls-remote", remote, REMOTE_VERSIONS_GLOB])?;
+    let label = format!("git ls-remote {remote} {REMOTE_VERSIONS_GLOB}");
+    let out = run_remote_git(
+        repo,
+        &label,
+        &["ls-remote", remote, REMOTE_VERSIONS_GLOB],
+        timeout,
+    )?;
 
     apply_after_fault(fault, "list_versions")?;
     maybe_pause("after_list_versions", call_n);
@@ -100,10 +128,12 @@ pub fn fetch(
     repo: &Repo,
     remote: &str,
     specs: &[FetchSpec],
+    timeout: Option<Duration>,
 ) -> std::result::Result<(), RemoteError> {
     if specs.is_empty() {
         return Ok(());
     }
+    let label = format!("git fetch {remote}");
     for chunk in specs.chunks(REFSPEC_CHUNK) {
         let call_n = FETCH_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
         maybe_pause("before_fetch", call_n);
@@ -121,7 +151,7 @@ pub fn fetch(
             args.push(format!("+{}:{}", spec.remote_ref, spec.local_ref));
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_remote_git(repo, &refs)?;
+        let out = run_remote_git(repo, &label, &refs, timeout)?;
 
         apply_after_fault(fault, "fetch")?;
         maybe_pause("after_fetch", call_n);
@@ -140,6 +170,7 @@ pub fn push(
     remote: &str,
     ops: &[PushOp],
     stop_on_reject: bool,
+    timeout: Option<Duration>,
 ) -> std::result::Result<PushReport, RemoteError> {
     if ops.is_empty() {
         return Ok(PushReport::default());
@@ -151,7 +182,7 @@ pub fn push(
         let fault = check_errorpoint("push", call_n);
         apply_before_fault(fault, "push")?;
 
-        let out = run_push_chunk(repo, remote, chunk)?;
+        let out = run_push_chunk(repo, remote, chunk, timeout)?;
 
         apply_after_fault(fault, "push")?;
         maybe_pause("after_push", call_n);
@@ -187,8 +218,10 @@ fn run_push_chunk(
     repo: &Repo,
     remote: &str,
     ops: &[PushOp],
+    timeout: Option<Duration>,
 ) -> std::result::Result<Out, RemoteError> {
     let mut args: Vec<String> = vec!["push".into(), "--porcelain".into()];
+    let mut has_lease = false;
     for op in ops {
         if let PushOp::ReplaceWithLease {
             remote_ref,
@@ -196,6 +229,7 @@ fn run_push_chunk(
             ..
         } = op
         {
+            has_lease = true;
             let expect = expect_oid.as_deref().unwrap_or("");
             args.push(format!("--force-with-lease={remote_ref}:{expect}"));
         }
@@ -210,6 +244,11 @@ fn run_push_chunk(
             PushOp::Delete { remote_ref } => args.push(format!(":{remote_ref}")),
         }
     }
+    let label = if has_lease {
+        format!("git push --force-with-lease {remote}")
+    } else {
+        format!("git push {remote}")
+    };
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_remote_git(repo, &refs)
+    run_remote_git(repo, &label, &refs, timeout)
 }
