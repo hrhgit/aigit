@@ -57,6 +57,8 @@ pub struct AlarmInput<'a> {
     pub seen_machines: &'a BTreeSet<String>,
     pub state: Option<&'a State>,
     pub unshared: UnsharedInfo,
+    /// `status` 现算出的共有主干被改写警报说明（不再从 `state.json::trunk_alarm` 读）。
+    pub remote_rewritten: Option<&'a str>,
     pub now_secs: i64,
 }
 
@@ -116,19 +118,36 @@ fn push_state_alarms(input: &AlarmInput<'_>, alarms: &mut Vec<Alarm>) {
         });
     }
 
-    if let Some(ta) = input.state.and_then(|s| s.trunk_alarm_for(input.remote)) {
-        let kind = match ta.kind.as_str() {
-            "main_conflict" => Some("main_conflict"),
-            "remote_rewritten" => Some("remote_rewritten"),
-            _ => None,
+    if let Some(ce) = input.state.and_then(|s| s.config_error.as_ref()) {
+        let text = if ce.text.is_empty() {
+            "多机配置无法读取，同步程序正留用上一份配置".to_string()
+        } else {
+            format!("多机配置无法读取（正留用上一份配置）：{}", ce.text)
         };
-        if let Some(kind) = kind {
-            alarms.push(Alarm {
-                kind,
-                text: ta.text.clone(),
-                since: ta.since,
-            });
-        }
+        alarms.push(Alarm {
+            kind: "config",
+            text,
+            since: ce.since,
+        });
+    }
+
+    if let Some(text) = input.remote_rewritten {
+        let since = last.map_or(input.now_secs, |lr| lr.at);
+        alarms.push(Alarm {
+            kind: "remote_rewritten",
+            text: text.to_string(),
+            since,
+        });
+    }
+
+    if let Some(ta) = input.state.and_then(|s| s.trunk_alarm_for(input.remote))
+        && ta.kind == "main_conflict"
+    {
+        alarms.push(Alarm {
+            kind: "main_conflict",
+            text: ta.text.clone(),
+            since: ta.since,
+        });
     }
 
     if !input.paused {
@@ -194,14 +213,6 @@ fn last_round_error_alarm(
             };
             ("remote_error", text)
         }
-        "config" => {
-            let text = if detail.is_empty() {
-                "多机配置无法读取，同步程序正留用上一份配置".to_string()
-            } else {
-                format!("多机配置无法读取（正留用上一份配置）：{detail}")
-            };
-            ("config", text)
-        }
         "center" => {
             let text = if detail.is_empty() {
                 "同步程序连不上本机中心".to_string()
@@ -210,7 +221,7 @@ fn last_round_error_alarm(
             };
             ("center", text)
         }
-        // duplicate_machine / forgotten / format 由抄本现算；offline / timeout / changed 不报警。
+        // duplicate_machine / forgotten / format / remote_rewritten 现算；config 读独立字段；offline / timeout / changed 不报警。
         _ => return None,
     };
     Some(Alarm { kind, text, since })
@@ -297,5 +308,56 @@ fn push_other_manifest_alarms(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::State;
+
+    #[test]
+    fn computes_config_from_dedicated_field_and_remote_rewritten_live() {
+        let mut st = State::default();
+        st.record_ok("origin", 200, 15, Vec::new());
+        st.set_config_error("pollInterval 不合法".into(), 180);
+        // 旧版残留的 remote_rewritten trunk_alarm 必须被忽略（只从现算参数出）。
+        st.set_trunk_alarm("origin", "remote_rewritten", "stale".into(), 100);
+
+        let accepted = BTreeMap::new();
+        let seen = BTreeSet::new();
+        let run = |rewritten: Option<&str>, state: &State| {
+            compute(&AlarmInput {
+                remote: "origin",
+                versions: false,
+                running: true,
+                paused: false,
+                local_branch: "main",
+                self_machine: "m1",
+                self_site: "h:/r",
+                local_merge_rules: "r1",
+                accepted_manifests: &accepted,
+                corrupt_accepted: &[],
+                seen_machines: &seen,
+                state: Some(state),
+                unshared: UnsharedInfo::default(),
+                remote_rewritten: rewritten,
+                now_secs: 250,
+            })
+        };
+
+        let alarms = run(None, &st);
+        assert_eq!(alarms.len(), 1, "{alarms:?}");
+        assert_eq!(alarms[0].kind, "config");
+        assert_eq!(alarms[0].since, 180);
+        assert!(alarms[0].text.contains("pollInterval 不合法"));
+
+        // 现算传入 remote_rewritten + state 里的 main_conflict 同时生效。
+        st.set_trunk_alarm("origin", "main_conflict", "conflict text".into(), 190);
+        let alarms2 = run(Some("rewritten now"), &st);
+        let kinds: Vec<&str> = alarms2.iter().map(|a| a.kind).collect();
+        assert_eq!(kinds, vec!["config", "remote_rewritten", "main_conflict"]);
+        assert_eq!(alarms2[1].text, "rewritten now");
+        assert_eq!(alarms2[1].since, 200);
     }
 }

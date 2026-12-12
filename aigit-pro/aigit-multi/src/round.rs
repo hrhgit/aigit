@@ -120,12 +120,14 @@ fn run_one_body(
     };
 
     let machine_name = cfg.effective_machine_name(&main_info.machine);
+    let self_site = repo.site();
     let fingerprint = RoundFingerprint {
         last_event: main_info.last_event,
         branch: main_info.branch.clone(),
         main: main_info.main.clone(),
         merge_rules: main_info.merge_rules.clone(),
         machine_name: machine_name.clone(),
+        site: self_site.clone(),
         remote: run.remote_name.to_string(),
         versions: cfg.versions,
         keep_days: cfg.keep_days,
@@ -139,7 +141,7 @@ fn run_one_body(
         remote_name: run.remote_name,
         main_info: &main_info,
         machine_name,
-        self_site: repo.site(),
+        self_site,
         remote_refs: &remote_refs,
         fingerprint,
         started_at: run.started_at,
@@ -326,10 +328,19 @@ fn step3_trunk(
             self_manifest,
         },
     )?;
-    if let Some((kind, text)) = &trunk_step.alarm {
-        st.set_trunk_alarm(ctx.remote_name, kind, text.clone(), ctx.started_at);
-    } else {
-        st.clear_trunk_alarm(ctx.remote_name);
+    // remote_rewritten 改由 status 现算，不再落盘到 trunk_alarm；只留开销大的 main_conflict。
+    match &trunk_step.alarm {
+        Some(("main_conflict", text)) => {
+            st.set_trunk_alarm(
+                ctx.remote_name,
+                "main_conflict",
+                text.clone(),
+                ctx.started_at,
+            );
+        }
+        _ => {
+            st.clear_trunk_alarm(ctx.remote_name);
+        }
     }
     if let Some(ss) = &trunk_step.synced_shared {
         st.set_synced_shared(ctx.remote_name, ss.clone());

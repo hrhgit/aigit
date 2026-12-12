@@ -91,14 +91,9 @@ pub fn is_content_in_trunk(repo: &Repo, wt: &Path, main_commit: Option<&str>) ->
         return Ok(true);
     }
 
-    let base_out = repo.run(&["merge-base", &head, main])?;
-    if base_out.code != 0 {
+    let Ok(Some(base)) = repo.merge_base(&head, main) else {
         return Ok(false);
-    }
-    let base = base_out.text();
-    if base.is_empty() {
-        return Ok(false);
-    }
+    };
     if base == head {
         return Ok(true);
     }

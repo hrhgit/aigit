@@ -1,7 +1,7 @@
 //! 本机中心流式连接：`aigit request --stream` 复用、自动重开与常用只读查询。
 
-use crate::{Error, Result, err, is_own_change};
-use aigit_plugin_kit::center::{self, CHANGES_BATCH_SIZE, Refused, Stream, StreamBreak};
+use crate::{Error, Result, is_own_change};
+use aigit_plugin_kit::center::{CHANGES_BATCH_SIZE, Refused, Stream};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -55,66 +55,18 @@ impl CenterConn {
         self.stream = None;
     }
 
-    fn open_stream(&self) -> Result<Stream> {
-        if self.no_runner {
-            Stream::open_with(
-                &self.cwd,
-                None,
-                &[("AIGIT_NO_RUNNER", std::ffi::OsStr::new("1"))],
-            )
-        } else {
-            Stream::open(&self.cwd)
-        }
-    }
-
     /// 发一个请求，保留中心业务拒绝（`Refused`）。
     pub fn answer(&mut self, req: &Value) -> Result<std::result::Result<Value, Refused>> {
-        for attempt in 0..2 {
-            if self.stream.is_none() {
-                self.stream = Some(self.open_stream()?);
-            }
-            let raw = self.stream.as_mut().expect("opened").raw_ask(req);
-            match raw {
-                Ok(said) => {
-                    if said["ok"] == Value::Bool(false) && said["error"].is_string() {
-                        return Ok(Err(Refused {
-                            code: said["error"].as_str().unwrap_or("").to_string(),
-                            message: said["message"].as_str().unwrap_or("").to_string(),
-                            data: said["data"].clone(),
-                        }));
-                    }
-                    return center::checked(said, "aigit request --stream", &[]).map(Ok);
-                }
-                Err(StreamBreak::BeforeSend(why)) => {
-                    self.stream = None;
-                    if attempt == 1 {
-                        return err("aigit", why);
-                    }
-                }
-                Err(StreamBreak::AfterSend(why)) => {
-                    self.stream = None;
-                    if attempt == 0 && center::can_retry_after_send(req) {
-                        continue;
-                    }
-                    return err("aigit", why);
-                }
-            }
-        }
-        err("aigit", "aigit request --stream 重开后仍中断")
+        let cwd = &self.cwd;
+        let no_runner = self.no_runner;
+        Stream::answer_reopen(&mut self.stream, req, || open_stream(cwd, no_runner))
     }
 
     /// 发一个请求，中心拒绝折成 `Error`。
     pub fn ask(&mut self, req: &Value) -> Result<Value> {
         match self.answer(req)? {
             Ok(v) => Ok(v),
-            Err(r) => {
-                let code = if r.code.is_empty() {
-                    "aigit".to_string()
-                } else {
-                    r.code
-                };
-                Err(Error::new(code, r.message))
-            }
+            Err(r) => Err(r.into_error()),
         }
     }
 
@@ -222,5 +174,13 @@ impl CenterConn {
             }
         }
         Ok(map)
+    }
+}
+
+fn open_stream(cwd: &Path, no_runner: bool) -> Result<Stream> {
+    if no_runner {
+        Stream::open_with(cwd, None, &[("AIGIT_NO_RUNNER", std::ffi::OsStr::new("1"))])
+    } else {
+        Stream::open(cwd)
     }
 }

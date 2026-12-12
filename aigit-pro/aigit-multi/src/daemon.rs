@@ -13,9 +13,9 @@ pub use crate::daemon_support::{DAEMON_LOG_MAX, trim_log_if_large};
 use crate::config::{Config, NOT_INSTALLED_REMOTE_MSG};
 use crate::daemon_support::{
     DaemonSchedule, ENV_AFTER_INSTALL, ENV_BACKGROUND, ENV_FROM_EVENT, MIN_WAKE_STEP, NextAction,
-    compute_next_action, ensure_daemon_meta_unlocked, format_already_running, log_daemon,
-    read_daemon_pid_with_retry, record_daemon_error, record_error_unlocked, set_daemon_meta,
-    write_daemon_pid,
+    clear_config_error_unlocked, compute_next_action, ensure_daemon_meta_unlocked,
+    format_already_running, log_daemon, read_daemon_pid_with_retry, record_daemon_error,
+    set_config_error, set_daemon_meta, write_daemon_pid,
 };
 use crate::round::{self, RoundOpts, RoundOutcome};
 use crate::state::State;
@@ -32,6 +32,7 @@ pub fn run_once(repo: &Repo) -> Result<RoundOutcome> {
     let cfg = Config::load(repo)?;
     let _ = cfg.require_remote()?;
     let _round_lock = acquire_round_lock(repo)?;
+    clear_config_error_unlocked(repo);
     let mut center = CenterConn::new(&repo.common_dir);
     round::run_one(
         repo,
@@ -362,7 +363,9 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
     }
     match res.clone() {
         Ok((new_cfg, installed)) => {
-            ctx.config_error = None;
+            if ctx.config_error.take().is_some() {
+                set_config_error(repo, None, &ctx.version);
+            }
             ctx.cfg = new_cfg;
             if !can_keep_running(installed, &ctx.cfg) {
                 ConfigCheck::Stop
@@ -371,10 +374,10 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
             }
         }
         Err(e) => {
-            // 配置读不出来：留用上一份好配置，只记一次日志与 config 警报，直到配置文件再变。
+            // 配置读不出来：留用上一份好配置，只记一次日志与独立 config_error 字段，不覆盖 last_round。
             log_daemon(repo, &format!("配置读取失败（留用旧配置）：{}", e.message));
             ctx.config_error = Some(e.message.clone());
-            record_daemon_error(repo, &ctx.cfg, "config", &e.message, &ctx.version);
+            set_config_error(repo, Some(&e.message), &ctx.version);
             ConfigCheck::Unchanged
         }
     }
@@ -454,12 +457,13 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
             ctx.last_round_ok = true;
             ctx.consecutive_errors = 0;
             ctx.push_deferred = outcome.push_deferred;
-            // 若运行中配置仍处于损坏态，保持 state.json 中的 config 警报不被成功轮覆盖。
-            if let Some(msg) = &ctx.config_error {
-                record_error_unlocked(repo, &ctx.cfg, "config", msg, &ctx.version);
-            } else {
-                ensure_daemon_meta_unlocked(repo, &ctx.version, Some(std::process::id()));
-            }
+            // 同步常驻版本、PID 与独立 config_error（若配置仍损坏则保留警报而不覆盖真实 last_round）。
+            ensure_daemon_meta_unlocked(
+                repo,
+                &ctx.version,
+                Some(std::process::id()),
+                ctx.config_error.as_deref(),
+            );
         }
         Err(e) => {
             if e.code == "center" {
@@ -473,7 +477,12 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
             if let Ok(Some(st)) = State::read(&repo.state_path()) {
                 ctx.push_deferred |= st.push_deferred;
             }
-            ensure_daemon_meta_unlocked(repo, &ctx.version, Some(std::process::id()));
+            ensure_daemon_meta_unlocked(
+                repo,
+                &ctx.version,
+                Some(std::process::id()),
+                ctx.config_error.as_deref(),
+            );
         }
     }
 }

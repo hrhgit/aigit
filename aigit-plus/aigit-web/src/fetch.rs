@@ -381,8 +381,8 @@ fn parse_machine_trailer(raw: &str) -> (Option<&str>, Option<&str>) {
 
 fn parse_landings_with_parents(text: &str) -> Vec<(Value, Vec<String>)> {
     let mut list = vec![];
-    for rec in text.split('\x1e') {
-        let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
+    for rec in aigit_plugin_kit::git::split_log_records(text) {
+        let f: Vec<&str> = rec.split('\x1f').collect();
         if f.len() < 11 {
             continue;
         }

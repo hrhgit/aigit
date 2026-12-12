@@ -164,16 +164,8 @@ pub fn remove(git: &Git) -> Result<bool> {
             }
         }
     }
-    let out = git.run(&["config", "--local", "--unset-all", KEY_SETUP_GENERATED])?;
-    match out.code {
-        0 => changed = true,
-        5 => {}
-        _ => {
-            return err(
-                "git",
-                format!("清理配置 {KEY_SETUP_GENERATED} 失败：{}", out.stderr.trim()),
-            );
-        }
+    if git.unset_local_config(KEY_SETUP_GENERATED)? {
+        changed = true;
     }
     Ok(changed)
 }

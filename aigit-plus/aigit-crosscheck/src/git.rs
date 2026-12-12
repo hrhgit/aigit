@@ -395,9 +395,9 @@ const MAIN_LOG_FORMAT: &str =
     "--format=%H%x1f%P%x1f%ct%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)%x1f%N%x1e";
 
 fn parse_main_commits(text: &str) -> Vec<(MainCommit, Vec<String>)> {
-    text.split('\x1e')
+    aigit_plugin_kit::git::split_log_records(text)
         .filter_map(|rec| {
-            let mut f = rec.trim_start_matches('\n').splitn(5, '\x1f');
+            let mut f = rec.splitn(5, '\x1f');
             let commit = f.next()?.trim().to_string();
             if commit.is_empty() {
                 return None;

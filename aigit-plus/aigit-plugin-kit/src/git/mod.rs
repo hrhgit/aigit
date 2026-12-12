@@ -2,6 +2,7 @@
 
 mod diff;
 mod discover;
+mod ops;
 mod watch;
 
 pub use diff::{
@@ -12,6 +13,7 @@ pub use discover::{
     GIT_BUSY_MARKERS, RepoDirs, command_at, command_for, discover_dirs, git_busy, is_reftable,
     lookup_packed_ref, normalize_repo_path, resolve_ref_fast,
 };
+pub use ops::split_log_records;
 pub use watch::ConfigWatch;
 
 use crate::{Error, Result, err, platform};

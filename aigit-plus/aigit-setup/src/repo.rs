@@ -281,13 +281,11 @@ pub fn purge_center(g: &Git) -> Result<bool> {
             .map_err(|e| Error::new("io", format!("删除 {} 失败：{e}", g.data_dir.display())))?;
         changed = true;
     }
-    let refs = g.checked(&["for-each-ref", "--format=%(refname)", "refs/aigit/"])?;
-    for refname in refs.text().lines().map(str::trim).filter(|l| !l.is_empty()) {
-        g.checked(&["update-ref", "-d", refname])?;
+    for refname in g.list_refs("refs/aigit/")?.into_keys() {
+        g.delete_ref(&refname)?;
         changed = true;
     }
-    if !g.config_local_all("aigit.main")?.is_empty() {
-        g.checked(&["config", "--local", "--unset-all", "aigit.main"])?;
+    if g.unset_local_config("aigit.main")? {
         changed = true;
     }
     Ok(changed)

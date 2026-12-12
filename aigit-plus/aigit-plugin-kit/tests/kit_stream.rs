@@ -148,3 +148,57 @@ fn stream_ask_with_reopen_retries_retryable_and_honors_before_reopen_rejection()
         "before_reopen 拒绝后不得再次起流进程"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn stream_answer_reopen_distinguishes_refusal_retry_and_transport_error() {
+    // 1. 业务拒绝（ok: false）原样返回 Ok(Err(Refused))，不断流也不重开。
+    let opens = AtomicUsize::new(0);
+    let mut slot: Option<Stream> = None;
+    let refused = Stream::answer_reopen(&mut slot, &json!({"op": "advance"}), || {
+        opens.fetch_add(1, Ordering::SeqCst);
+        Stream::open_command(shell_script_command(
+            "while IFS= read -r _line; do printf '{\"ok\":false,\"error\":\"changed\",\"message\":\"moved\",\"data\":{\"main\":\"abc\"}}\\n'; done",
+        ))
+    })
+    .expect("transport ok")
+    .expect_err("expected Refused");
+    assert_eq!(refused.code, "changed");
+    assert_eq!(refused.message, "moved");
+    assert_eq!(refused.data["main"], "abc");
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert!(slot.is_some(), "业务拒绝不应关闭流");
+    drop(slot);
+
+    // 2. 只读请求发出后断流：自动重开并返回 Ok(Ok(val))。
+    let opens_r = AtomicUsize::new(0);
+    let mut slot_r: Option<Stream> = None;
+    let ok = Stream::answer_reopen(&mut slot_r, &json!({"op": "main"}), || {
+        let n = opens_r.fetch_add(1, Ordering::SeqCst);
+        let script = if n == 0 {
+            "IFS= read -r _line; exit 1"
+        } else {
+            "while IFS= read -r _line; do printf '{\"ok\":true,\"main\":\"123\"}\\n'; done"
+        };
+        Stream::open_command(shell_script_command(script))
+    })
+    .expect("retry ok")
+    .expect("not refused");
+    assert_eq!(ok["main"], "123");
+    assert_eq!(opens_r.load(Ordering::SeqCst), 2);
+    drop(slot_r);
+
+    // 3. 非幂等写发出后断流：直接返 Err("aigit")，不重开。
+    let opens_w = AtomicUsize::new(0);
+    let mut slot_w: Option<Stream> = None;
+    let err = Stream::answer_reopen(&mut slot_w, &json!({"op": "publish"}), || {
+        opens_w.fetch_add(1, Ordering::SeqCst);
+        Stream::open_command(shell_script_command(
+            "IFS= read -r _line; echo 'DEAD' >&2; exit 1",
+        ))
+    })
+    .expect_err("expected transport error");
+    assert_eq!(err.code, "aigit");
+    assert!(err.message.contains("DEAD"), "{err}");
+    assert_eq!(opens_w.load(Ordering::SeqCst), 1);
+}

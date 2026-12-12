@@ -182,42 +182,16 @@ impl Stream {
         slot: &mut Option<Self>,
         req: &Value,
         mut open: F,
-        mut before_reopen: C,
+        before_reopen: C,
     ) -> Value
     where
         F: FnMut() -> Command,
         C: FnMut() -> std::result::Result<(), Value>,
     {
-        for attempt in 0..2 {
-            if attempt > 0
-                && let Err(rejected) = before_reopen()
-            {
-                return rejected;
-            }
-            if slot.is_none() {
-                match Self::open_command(open()) {
-                    Ok(s) => *slot = Some(s),
-                    Err(e) => return e.to_json(),
-                }
-            }
-            match slot.as_mut().expect("opened").raw_ask(req) {
-                Ok(v) => return v,
-                Err(StreamBreak::BeforeSend(why)) => {
-                    *slot = None;
-                    if attempt == 1 {
-                        return Error::new("aigit", why).to_json();
-                    }
-                }
-                Err(StreamBreak::AfterSend(why)) => {
-                    *slot = None;
-                    if attempt == 0 && can_retry_after_send(req) {
-                        continue;
-                    }
-                    return Error::new("aigit", why).to_json();
-                }
-            }
+        match Self::raw_ask_reopen(slot, req, || Self::open_command(open()), before_reopen) {
+            Ok(v) | Err(ReopenError::Rejected(v)) => v,
+            Err(ReopenError::Transport(e)) => e.to_json(),
         }
-        Error::new("aigit", "aigit request --stream 重开后仍中断").to_json()
     }
 
     /// [`ask_with_reopen`](Self::ask_with_reopen) 的无回调简写（用于本机不需要重开校验的调用）。
@@ -227,6 +201,75 @@ impl Stream {
     {
         Self::ask_with_reopen(slot, req, open, || Ok(()))
     }
+
+    /// 在可复用的流槽位 `slot` 上发一句请求并按幂等规则自动重开重试一次：
+    /// 区分成功（`Ok(Ok(v))`）、中心业务拒绝（`Ok(Err(Refused))`，保留原始错误码与 `data`）
+    /// 与流中断/启动失败（`Err`）。
+    pub fn answer_reopen<F>(
+        slot: &mut Option<Self>,
+        req: &Value,
+        open: F,
+    ) -> Result<std::result::Result<Value, Refused>>
+    where
+        F: FnMut() -> Result<Self>,
+    {
+        let said = match Self::raw_ask_reopen(slot, req, open, || Ok(())) {
+            Ok(v) => v,
+            Err(ReopenError::Transport(e)) => return Err(e),
+            Err(ReopenError::Rejected(_)) => unreachable!("before_reopen always succeeds"),
+        };
+        if let Some(refused) = Refused::from_value(&said) {
+            return Ok(Err(refused));
+        }
+        checked(said, "aigit request --stream", &[]).map(Ok)
+    }
+
+    fn raw_ask_reopen<F, C>(
+        slot: &mut Option<Self>,
+        req: &Value,
+        mut open: F,
+        mut before_reopen: C,
+    ) -> std::result::Result<Value, ReopenError>
+    where
+        F: FnMut() -> Result<Self>,
+        C: FnMut() -> std::result::Result<(), Value>,
+    {
+        for attempt in 0..2 {
+            if attempt > 0
+                && let Err(rejected) = before_reopen()
+            {
+                return Err(ReopenError::Rejected(rejected));
+            }
+            if slot.is_none() {
+                *slot = Some(open().map_err(ReopenError::Transport)?);
+            }
+            match slot.as_mut().expect("opened").raw_ask(req) {
+                Ok(v) => return Ok(v),
+                Err(StreamBreak::BeforeSend(why)) => {
+                    *slot = None;
+                    if attempt == 1 {
+                        return Err(ReopenError::Transport(Error::new("aigit", why)));
+                    }
+                }
+                Err(StreamBreak::AfterSend(why)) => {
+                    *slot = None;
+                    if attempt == 0 && can_retry_after_send(req) {
+                        continue;
+                    }
+                    return Err(ReopenError::Transport(Error::new("aigit", why)));
+                }
+            }
+        }
+        Err(ReopenError::Transport(Error::new(
+            "aigit",
+            "aigit request --stream 重开后仍中断",
+        )))
+    }
+}
+
+enum ReopenError {
+    Transport(Error),
+    Rejected(Value),
 }
 
 impl Drop for Stream {

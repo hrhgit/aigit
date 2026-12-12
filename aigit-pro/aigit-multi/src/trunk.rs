@@ -150,6 +150,39 @@ pub fn resolve_synced_shared(
     Ok(None)
 }
 
+/// 核对共有主干是否被强推改写（全包唯一实现，供 `prepare_step` 与 `status` 现算共用）：
+/// 1. 存在 `shared_main` 与 `synced_shared`，且 `synced_shared` 不是 `shared_main` 的可达祖先；
+/// 2. 或两边已判定为分叉且与本机主干没有共同历史（`merge-base` 不存在）。
+pub fn check_remote_rewritten(
+    repo: &Repo,
+    local_main: &str,
+    shared_main: Option<&str>,
+    synced_shared: Option<&str>,
+    rel: Option<Relation>,
+) -> Result<Option<String>> {
+    let Some(sm) = shared_main else {
+        return Ok(None);
+    };
+    if let Some(ss) = synced_shared
+        && !(ss == sm && (rel.is_some() || sm == local_main))
+        && !repo.is_reachable_ancestor(ss, sm)?
+    {
+        return Ok(Some(format!(
+            "共有主干被改写：上次合上的共有主干提交 {ss} 不在当前远端主干 {sm} 的历史里；主干同步已停下（处理办法还没定，先别动远端，叫负责人看）"
+        )));
+    }
+    if rel == Some(Relation::Diverged) && !repo.merge_base_exists(local_main, sm)? {
+        return Ok(Some(no_common_history_msg(local_main, sm)));
+    }
+    Ok(None)
+}
+
+fn no_common_history_msg(local_main: &str, shared_main: &str) -> String {
+    format!(
+        "共有主干与本机主干没有共同历史（本机 {local_main}，远端 {shared_main}）；主干同步已停下（处理办法还没定，先别动远端，叫负责人看）"
+    )
+}
+
 /// 发送 `advance`（`shared: true`），把并发变动折成 `Retry` 交由下一轮重来。
 pub fn advance_shared(
     center: &mut CenterConn,
@@ -211,18 +244,19 @@ pub fn prepare_step(
     )?;
 
     // 1. 共有主干被改写核对：拉下来的共有主干必须是 synced_shared 的后代。
-    if let Some(sm) = shared_main
-        && let Some(ss) = known_synced.as_deref()
-        && !repo.is_reachable_ancestor(ss, sm)?
-    {
+    if let Some(text) = check_remote_rewritten(
+        repo,
+        &main_info.main,
+        shared_main,
+        known_synced.as_deref(),
+        None,
+    )? {
         return rewritten_step(
             repo,
             &main_info.main,
-            sm,
-            Some(ss.to_string()),
-            format!(
-                "共有主干被改写：上次合上的共有主干提交 {ss} 不在当前远端主干 {sm} 的历史里；主干同步已停下（处理办法还没定，先别动远端，叫负责人看）"
-            ),
+            shared_main.expect("rewritten implies shared_main"),
+            known_synced,
+            text,
         );
     }
 
@@ -337,10 +371,7 @@ fn step_diverged(
             &main_info.main,
             shared_main,
             known_synced,
-            format!(
-                "共有主干与本机主干没有共同历史（本机 {}，远端 {shared_main}）；主干同步已停下（处理办法还没定，先别动远端，叫负责人看）",
-                main_info.main
-            ),
+            no_common_history_msg(&main_info.main, shared_main),
         );
     };
 

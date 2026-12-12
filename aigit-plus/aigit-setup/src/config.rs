@@ -376,7 +376,7 @@ fn set_local(git: &Git, key: &str, value: &str) -> Result<bool> {
     if cur.len() == 1 && cur[0] == value {
         return Ok(false);
     }
-    git.checked(&["config", "--local", "--replace-all", key, value])?;
+    git.set_local_config(key, value)?;
     Ok(true)
 }
 
@@ -384,12 +384,7 @@ fn unset_local(git: &Git, key: &str) -> Result<bool> {
     if git.config_local_all(key)?.is_empty() {
         return Ok(false);
     }
-    let out = git.run(&["config", "--local", "--unset-all", key])?;
-    match out.code {
-        0 => Ok(true),
-        5 => Ok(false),
-        _ => err("git", format!("清理配置 {key} 失败：{}", out.stderr.trim())),
-    }
+    git.unset_local_config(key)
 }
 
 #[cfg(test)]

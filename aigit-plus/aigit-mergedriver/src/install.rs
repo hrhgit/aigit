@@ -131,13 +131,13 @@ pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
             NAME_KEY => {
                 let value = "aigit-mergedriver：两边在同一处各插了几行时两边都留";
                 if repo.config(key)?.as_deref() != Some(value) {
-                    repo.ok(&["config", "--local", "--replace-all", key, value])?;
+                    repo.set_local_config(key, value)?;
                     changed = true;
                 }
             }
             DRIVER_KEY => {
                 if repo.config(key)?.as_deref() != Some(driver_cmd.as_str()) {
-                    repo.ok(&["config", "--local", "--replace-all", key, &driver_cmd])?;
+                    repo.set_local_config(key, &driver_cmd)?;
                     changed = true;
                 }
             }
@@ -166,13 +166,13 @@ pub fn uninstall(repo: &Repo) -> Result<bool> {
         match key {
             DEFAULT_KEY => {
                 if repo.config_local(key)?.as_deref() == Some(NAME) {
-                    repo.ok(&["config", "--local", "--unset-all", key])?;
+                    repo.unset_local_config(key)?;
                     changed = true;
                 }
             }
             NAME_KEY | DRIVER_KEY => {
                 if repo.config_local(key)?.is_some() {
-                    repo.ok(&["config", "--local", "--unset-all", key])?;
+                    repo.unset_local_config(key)?;
                     changed = true;
                     section_touched = true;
                 }

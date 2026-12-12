@@ -87,7 +87,7 @@ fn clear_stale_self_program(git: &Git) -> Result<()> {
     if let Some(recorded) = git.config_local(&key)?.filter(|s| !s.trim().is_empty())
         && !Path::new(&recorded).is_file()
     {
-        let _ = git.run(&["config", "--local", "--unset-all", &key]);
+        let _ = git.unset_local_config(&key);
     }
     Ok(())
 }
