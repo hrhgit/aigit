@@ -1,6 +1,7 @@
 //! 一轮：按次序协调 问/指纹 -> 拉（主干、本机现状单、对端现状单）-> 主干 -> 本机改动 ->
 //! 三步推 -> 别的机器的改动 -> 每日清扫。
 
+pub(crate) use crate::round_outcome::RoundCtx;
 pub use crate::round_outcome::{RoundOpts, RoundOutcome};
 
 use crate::config::Config;
@@ -9,78 +10,23 @@ use crate::manifest::ParsedManifest;
 use crate::own::{self, OwnInput, OwnPlan};
 use crate::peer_sync::PeerSyncOutcome;
 use crate::refs;
-use crate::remote::{self, RemoteError, RemoteRefs, SyncError};
+use crate::remote::{self, RemoteRefs};
 use crate::round_fetch;
-use crate::round_outcome::{count_remote_machines, record_remote_error, record_round_error};
+use crate::round_outcome::{count_remote_machines, record_remote_error};
 use crate::round_push::{self, Step5Outcome};
 use crate::state::{PeerError, RoundFingerprint, State};
 use crate::sweep;
 use crate::theirs::{self, TheirsInput, TheirsResult};
 use crate::trunk::{self, Relation, TrunkInput, TrunkStep};
-use crate::{CenterConn, Error, MainInfo, Repo, Result, now};
+use crate::{CenterConn, Error, Repo, Result, now};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// 过期检查间隔（秒）：每小时一次。
 pub const EXPIRE_CHECK_INTERVAL_SECS: i64 = 3600;
 /// 远端孤儿引用清扫间隔（秒）：每天一次。
 pub const SWEEP_INTERVAL_SECS: i64 = 86_400;
-
-/// 一轮同步内各步骤共享的只读上下文（全轮只算一次机器显示名和 `site`）。
-pub(crate) struct RoundCtx<'a> {
-    pub repo: &'a Repo,
-    pub cfg: &'a Config,
-    pub remote_name: &'a str,
-    pub main_info: &'a MainInfo,
-    pub machine_name: String,
-    pub self_site: String,
-    pub remote_refs: &'a RemoteRefs,
-    pub fingerprint: RoundFingerprint,
-    pub started_at: i64,
-    pub started: Instant,
-}
-
-impl RoundCtx<'_> {
-    pub(crate) fn timeout(&self) -> Option<Duration> {
-        self.cfg.remote_timeout_duration()
-    }
-
-    pub(crate) fn fail_remote<T>(&self, st: &mut State, err: RemoteError) -> Result<T> {
-        record_remote_error(
-            self.repo,
-            self.remote_name,
-            st,
-            self.started_at,
-            self.started,
-            err,
-        )
-    }
-
-    pub(crate) fn fail_sync<T>(&self, st: &mut State, err: SyncError) -> Result<T> {
-        match err {
-            SyncError::Remote(e) => self.fail_remote(st, e),
-            SyncError::Local(e) => Err(e),
-        }
-    }
-
-    pub(crate) fn record_and_err<T>(
-        &self,
-        st: &mut State,
-        code: &'static str,
-        msg: String,
-    ) -> Result<T> {
-        record_round_error(
-            self.repo,
-            self.remote_name,
-            st,
-            self.started_at,
-            self.started,
-            code,
-            msg,
-        )
-    }
-}
 
 struct RoundRun<'a> {
     remote_name: &'a str,

@@ -1,14 +1,65 @@
 //! 一轮同步的选项与结果输出（JSON 与人类可读文字）。
 
+use crate::config::Config;
 use crate::manifest::{self, ParsedManifest};
 use crate::refs;
-use crate::remote::RemoteError;
-use crate::state::State;
+use crate::remote::{RemoteError, RemoteRefs, SyncError};
+use crate::state::{RoundFingerprint, State};
 use crate::trunk::Relation;
-use crate::{Error, Repo, Result};
+use crate::{Error, MainInfo, Repo, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// 一轮同步内各步骤共享的只读上下文（全轮只算一次机器显示名和 `site`）。
+pub(crate) struct RoundCtx<'a> {
+    pub repo: &'a Repo,
+    pub cfg: &'a Config,
+    pub remote_name: &'a str,
+    pub main_info: &'a MainInfo,
+    pub machine_name: String,
+    pub self_site: String,
+    pub remote_refs: &'a RemoteRefs,
+    pub fingerprint: RoundFingerprint,
+    pub started_at: i64,
+    pub started: Instant,
+}
+
+impl RoundCtx<'_> {
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        self.cfg.remote_timeout_duration()
+    }
+
+    pub(crate) fn fail_remote<T>(&self, st: &mut State, err: RemoteError) -> Result<T> {
+        record_remote_error(
+            self.repo,
+            self.remote_name,
+            st,
+            self.started_at,
+            self.started,
+            err,
+        )
+    }
+
+    pub(crate) fn fail_sync<T>(&self, st: &mut State, err: SyncError) -> Result<T> {
+        match err {
+            SyncError::Remote(e) => self.fail_remote(st, e),
+            SyncError::Local(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn record_and_err<T>(
+        &self,
+        st: &mut State,
+        code: &'static str,
+        msg: String,
+    ) -> Result<T> {
+        let ms = self.started.elapsed().as_millis() as u64;
+        st.record_error(self.remote_name, self.started_at, ms, code, msg.clone());
+        let _ = st.write(&self.repo.state_path());
+        Err(Error::new(code, msg))
+    }
+}
 
 /// 一轮的运行选项。
 #[derive(Debug, Clone, Copy, Default)]
@@ -176,20 +227,4 @@ pub(crate) fn record_remote_error<T>(
     }
     let _ = st.write(&repo.state_path());
     Err(err.into_error())
-}
-
-/// 记录非远端通信类的阻断错误并写入 `state.json` 后返回。
-pub(crate) fn record_round_error<T>(
-    repo: &Repo,
-    remote_name: &str,
-    st: &mut State,
-    started_at: i64,
-    started: Instant,
-    code: &'static str,
-    msg: String,
-) -> Result<T> {
-    let ms = started.elapsed().as_millis() as u64;
-    st.record_error(remote_name, started_at, ms, code, msg.clone());
-    let _ = st.write(&repo.state_path());
-    Err(Error::new(code, msg))
 }
