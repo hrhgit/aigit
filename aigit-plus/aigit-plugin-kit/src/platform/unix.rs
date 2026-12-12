@@ -64,6 +64,9 @@ pub fn detach(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
+/// 这里起的程序只拿到交给它的标准输入输出，没别的要做。
+pub fn keep_std_handles() {}
+
 pub struct ProcessGroup {
     pgid: libc::pid_t,
 }

@@ -27,6 +27,12 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitSta
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// 每个程序启动时第一件事：自己的标准输入输出不交给自己起的程序（Windows 上才有事做，
+/// 见 `windows.rs` 的同名函数）。插件经 [`crate::version::handle`] 调到。
+pub fn keep_std_handles() {
+    imp::keep_std_handles();
+}
+
 /// 要跑的 git 程序。
 pub fn git_program() -> &'static Path {
     static GIT: OnceLock<PathBuf> = OnceLock::new();

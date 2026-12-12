@@ -226,9 +226,18 @@ pub fn git_printed_path(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(super::normalize_windows_verbatim(text)))
 }
 
-/// 不让后台进程继承我们的标准输入输出：不然等我们输出的人要一直等到它退出。
+/// 后台进程自己一个没窗口的控制台；不拿我们的标准输入输出，见 [`keep_std_handles`]
+/// （每个插件启动时已调过，这里给没调的库调用方再做一次）。
 pub fn detach(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    keep_std_handles();
+}
+
+/// Windows 起程序时把所有“可交下去”的句柄都交给它，不只是指定给它的那几个；我们的标准
+/// 输入输出就是这样交下来的，所以也可交下去。不清掉的话，隔两三层起的后台进程仍拿着调用方
+/// 读我们输出的管道，调用方要一直等到它退出（`aigit setup` 的输出接进管道时，等的是多机
+/// 同步的常驻程序）。清掉不丢东西：标准库给要写到同一处的子进程另复制一份。
+pub fn keep_std_handles() {
     let ours = [
         std::io::stdin().as_raw_handle(),
         std::io::stdout().as_raw_handle(),

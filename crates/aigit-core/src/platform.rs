@@ -94,6 +94,20 @@ pub(crate) fn detach_command(cmd: &mut Command) {
     imp::detach(cmd);
 }
 
+/// Called first thing by every program: what we were given to read from
+/// and write to stays ours and is not handed on to the programs we start.
+/// Windows hands a started program every handle that may be handed on, not
+/// only the ones it is told to use; ours may be, that is how we got them.
+/// The standard library gives a program that is to write where we write a
+/// copy of its own, so nothing is lost; but without this a program started
+/// in the background, two or three programs down, still holds the pipe our
+/// caller reads, and the caller waits until it exits (`aigit setup` piped
+/// into a script waited for the multi-machine sync program). Nothing to do
+/// elsewhere: there a started program gets only what it is given.
+pub fn keep_std_handles() {
+    imp::keep_std_handles();
+}
+
 pub(crate) fn kill_group_id(pid: u32) {
     imp::kill_group(pid);
 }
@@ -178,6 +192,7 @@ mod imp {
     pub fn detach(cmd: &mut Command) {
         cmd.process_group(0);
     }
+    pub fn keep_std_handles() {}
     pub fn own_group(cmd: &mut Command) {
         cmd.process_group(0);
     }
@@ -398,16 +413,14 @@ mod imp {
     /// With no console at all (`DETACHED_PROCESS`), Windows would open a new
     /// console for every git it starts, which costs far more than git itself.
     ///
-    /// It must not hold what our caller reads our output from. Windows hands
-    /// a program every handle of the one that starts it that may be handed
-    /// on, whatever it is given to read from and write to; and ours may be,
-    /// that is how we got them. A caller that reads our output through a
-    /// pipe waits until everyone who holds the pipe is gone: it would wait
-    /// for the program in the background. So from here on ours are not
-    /// handed on. Programs started later that are to write where we write
-    /// still do: the standard library makes them a copy of their own.
+    /// It must not hold what our caller reads our output from: see
+    /// `keep_std_handles`, which every program calls when it starts; done
+    /// again here for a library caller that did not.
     pub fn detach(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        keep_std_handles();
+    }
+    pub fn keep_std_handles() {
         let ours = [
             std::io::stdin().as_raw_handle(),
             std::io::stdout().as_raw_handle(),
