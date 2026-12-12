@@ -25,6 +25,7 @@ pub(crate) fn run(
     remote_name: &str,
     main_info: &MainInfo,
     remote_refs: &RemoteRefs,
+    reuse_fetched_peers: bool,
     started_at: i64,
     started: Instant,
     st: &mut State,
@@ -40,6 +41,7 @@ pub(crate) fn run(
         main_info,
         remote_refs,
         self_remote_oid,
+        reuse_fetched_peers,
         started_at,
         started,
         st,
@@ -95,6 +97,7 @@ fn plan_fetches(
     main_info: &MainInfo,
     remote_refs: &RemoteRefs,
     self_remote_oid: Option<&str>,
+    reuse_fetched_peers: bool,
     started_at: i64,
     started: Instant,
     st: &mut State,
@@ -120,7 +123,13 @@ fn plan_fetches(
             Ok(None) => {}
             Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
         }
-        match peer_sync::plan_peer_fetches(repo, remote_name, &main_info.machine, remote_refs) {
+        match peer_sync::plan_peer_fetches(
+            repo,
+            remote_name,
+            &main_info.machine,
+            remote_refs,
+            reuse_fetched_peers,
+        ) {
             Ok(mut p) => {
                 specs.append(&mut p.specs);
                 Some(p)

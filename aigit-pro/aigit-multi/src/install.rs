@@ -128,6 +128,7 @@ fn step5_finish_install(
             force_full: true,
             allow_rejoin: true,
             allow_moved: opts.moved,
+            reuse_fetched_peers: true,
         },
         Some(remote_refs),
     )

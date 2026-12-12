@@ -20,6 +20,8 @@ pub struct PeerFetchPlan {
     pub specs: Vec<FetchSpec>,
     pub accepted: BTreeMap<String, String>,
     pub vanished: Vec<String>,
+    /// 对象已在本地对象库中、无需再拉取而只需补写 `seen` 引用的 `(machine_id, oid)`。
+    pub local_seen_updates: Vec<(String, String)>,
 }
 
 /// 同步对端现状单后的结果。
@@ -37,6 +39,7 @@ pub fn plan_peer_fetches(
     remote_name: &str,
     self_machine: &str,
     remote_refs: &RemoteRefs,
+    reuse_fetched_objects: bool,
 ) -> std::result::Result<PeerFetchPlan, RemoteError> {
     let seen_prefix = refs::local_seen_machines_prefix(remote_name);
     let acc_prefix = refs::local_remote_machines_prefix(remote_name);
@@ -67,16 +70,22 @@ pub fn plan_peer_fetches(
         .collect();
 
     let mut specs = Vec::new();
+    let mut local_seen_updates = Vec::new();
     for (m, r_oid) in &remote_refs.machines {
         if m == self_machine {
             continue;
         }
         let same_seen = seen.get(m).map(String::as_str) == Some(r_oid.as_str());
-        let has_obj = same_seen
+        let has_commit = (same_seen || reuse_fetched_objects)
             && repo
                 .has_commit(r_oid)
                 .map_err(|e| RemoteError::RemoteError(e.message))?;
-        if !has_obj {
+        if same_seen && has_commit {
+            continue;
+        }
+        if reuse_fetched_objects && has_commit {
+            local_seen_updates.push((m.clone(), r_oid.clone()));
+        } else {
             specs.push(FetchSpec {
                 remote_ref: refs::machine_ref(m),
                 local_ref: refs::local_seen_machine_ref(remote_name, m),
@@ -87,6 +96,7 @@ pub fn plan_peer_fetches(
         specs,
         accepted,
         vanished,
+        local_seen_updates,
     })
 }
 
@@ -98,6 +108,11 @@ pub fn finish_peers(
     remote_refs: &RemoteRefs,
     mut plan: PeerFetchPlan,
 ) -> std::result::Result<PeerSyncOutcome, RemoteError> {
+    for (m, oid) in &plan.local_seen_updates {
+        let sref = refs::local_seen_machine_ref(remote_name, m);
+        repo.update_ref(&sref, oid)
+            .map_err(|e| RemoteError::RemoteError(e.message))?;
+    }
     for m in &plan.vanished {
         let sref = refs::local_seen_machine_ref(remote_name, m);
         repo.delete_ref(&sref)
@@ -124,7 +139,7 @@ pub fn sync_peers(
     remote_refs: &RemoteRefs,
     timeout: Option<Duration>,
 ) -> std::result::Result<PeerSyncOutcome, RemoteError> {
-    let plan = plan_peer_fetches(repo, remote_name, self_machine, remote_refs)?;
+    let plan = plan_peer_fetches(repo, remote_name, self_machine, remote_refs, false)?;
     remote::fetch(repo, remote_name, &plan.specs, timeout)?;
     finish_peers(repo, remote_name, self_machine, remote_refs, plan)
 }

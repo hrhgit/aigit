@@ -221,6 +221,7 @@ fn run_active_steps(
         ctx.remote_name,
         ctx.main_info,
         ctx.remote_refs,
+        opts.reuse_fetched_peers,
         ctx.started_at,
         ctx.started,
         st,

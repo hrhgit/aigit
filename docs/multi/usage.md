@@ -123,7 +123,7 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 
 ## 警报
 
-警报字段统一为 `kind`、`text`、`since`（`text` 不写插件名）。`duplicate_machine`、`forgotten`、`format`、`merge_rules`、`not_running` 均现算；`last_round` 类警报只认当前 `remote`。
+警报字段统一为 `kind`、`text`、`since`（`text` 不写插件名）。`duplicate_machine`、`forgotten`、`format`、`merge_rules`、`branch_mismatch`、`not_running` 均现算；`last_round` 类警报只认当前 `remote`。
 
 | 警报 | 什么时候 | 办法 | 状态 |
 |---|---|---|---|

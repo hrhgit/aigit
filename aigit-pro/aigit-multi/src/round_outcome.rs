@@ -18,6 +18,8 @@ pub struct RoundOpts {
     pub allow_rejoin: bool,
     /// 允许远端本机现状单 `site` 不同时按新 `site` 覆盖（`install --moved` 传 `true`）。
     pub allow_moved: bool,
+    /// 复用调用方刚拉入对象库的对端现状单（`install` 步骤 3 核对完分支后传 `true`，避免步骤 5 重复 `git fetch`）。
+    pub reuse_fetched_peers: bool,
 }
 
 /// 一轮结束后的摘要（`aigit multi run --once --json` 的唯一输出形状）。

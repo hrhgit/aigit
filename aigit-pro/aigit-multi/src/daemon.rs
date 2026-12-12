@@ -42,6 +42,7 @@ pub fn run_once(repo: &Repo) -> Result<RoundOutcome> {
             force_full: false,
             allow_rejoin: false,
             allow_moved: false,
+            reuse_fetched_peers: false,
         },
     )
 }
@@ -430,6 +431,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
             force_full: false,
             allow_rejoin: false,
             allow_moved: false,
+            reuse_fetched_peers: false,
         },
     );
     drop(round_center);
