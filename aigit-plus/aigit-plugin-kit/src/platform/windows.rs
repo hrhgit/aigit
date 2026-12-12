@@ -283,19 +283,18 @@ fn create_kill_on_close_job() -> *mut c_void {
 
 pub fn spawn_in_group(cmd: &mut Command) -> io::Result<(Child, ProcessGroup)> {
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    let job = create_kill_on_close_job();
+    let group = ProcessGroup {
+        job: create_kill_on_close_job(),
+    };
     let child = cmd.spawn()?;
-    if !job.is_null() {
-        // SAFETY: `job` and `child.as_raw_handle()` are valid Win32 handles.
-        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) != 0 };
+    if !group.job.is_null() {
+        // SAFETY: `group.job` and `child.as_raw_handle()` are valid Win32 handles.
+        let assigned = unsafe { AssignProcessToJobObject(group.job, child.as_raw_handle()) != 0 };
         if !assigned {
-            unsafe {
-                CloseHandle(job);
-            }
             return Ok((child, ProcessGroup { job: null_mut() }));
         }
     }
-    Ok((child, ProcessGroup { job }))
+    Ok((child, group))
 }
 
 impl ProcessGroup {

@@ -10,16 +10,18 @@ mod imp;
 mod imp;
 
 mod procs;
+mod run;
 mod space;
 
 pub use procs::{ProcessInfo, ProcessTable, is_wsl, list_processes, supports_process_table};
+pub use run::{TimedOutput, run_with_timeout};
 pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -165,6 +167,10 @@ impl ProcessGroupChild {
 
     pub fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
     }
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {

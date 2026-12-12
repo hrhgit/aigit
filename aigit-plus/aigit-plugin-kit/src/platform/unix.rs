@@ -77,8 +77,8 @@ pub fn spawn_in_group(cmd: &mut Command) -> io::Result<(Child, ProcessGroup)> {
 
 impl ProcessGroup {
     pub fn kill_tree(&mut self, child: &mut Child) -> io::Result<()> {
-        if self.pgid > 0 {
-            // SAFETY: `self.pgid > 0` targets only the child's dedicated process group (`-pgid`).
+        if self.pgid > 1 {
+            // SAFETY: `self.pgid > 1`, so `-pgid < -1` targets only the child's process group.
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }

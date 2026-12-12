@@ -51,6 +51,15 @@ pub struct Out {
 }
 
 impl Out {
+    /// 从标准库 [`std::process::Output`] 构造 [`Out`]。
+    pub fn from_output(out: std::process::Output) -> Self {
+        Self {
+            code: out.status.code().unwrap_or(-1),
+            stdout: out.stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
     /// 标准输出，去掉末尾的空白。
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).trim_end().to_string()
