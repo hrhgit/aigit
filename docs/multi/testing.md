@@ -34,7 +34,7 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 
 | 测试文件 | 覆盖范围 |
 |---|---|
-| `src/*` 单元测试 | 配置解析与默认值（含 `alarmAfter`）、GitHub URL、现状单序列化（含 `synced_shared`）与 `next_seq`/`is_newer`、`identity` 五态分类、故障规则解析、`landed` 线性/合并带入时间与 `keepDays=0`、让路退回说明格式与识别、常驻调度与 `daemon.log` 截断 |
+| `src/*` 单元测试 | 配置解析与默认值（含 `alarmAfter`）、GitHub URL、现状单序列化（含 `synced_shared`）与 `next_seq`/`is_newer`、`identity` 五态分类、故障规则解析、`landed` 线性/合并带入时间与 `keepDays=0`、让路退回说明格式与识别、常驻调度/`read_daemon_pid` 存活核对与 `daemon.log` 截断、`state.json` 独立 `config_error`/按远端 `offline_since`/旧格式兼容、`alarms` 现算 |
 | `tests/remote_unit.rs` | `ls-remote`/`push --porcelain` 解析、全部远端错误分类（离线/权限/只读/`chmod 000`/钩子拒收） |
 | `tests/versions_sync.rs` | 双方改同文件算冲突（1）、换新版删旧引用、基线未到 `waiting`（9 前半）、对面关了与排队保护（11 前半）、`landed` 未进本机主干不关、本地手动关 `closed_here`、远端换空恢复（12） |
 | `tests/identity_and_faults.rs` | 重号停机与 `--moved`（13）、`forget` 与重装接回（14）、旧现状单不盖新单（20）、`format`/`merge_rules` 警报、每两步间被杀恢复（7）、推送成功回答丢失（8）、断网重连（6） |
@@ -44,11 +44,11 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 | `tests/regressions_f06_f09.rs` | F-06…F-09 回归（落地后再发新版关改动保留落地版、同改动多次落地均保留、无 `Aigit-Machine` 对端改动归属与卸载保护、手工 `git push main` 后补推 `landed`） |
 | `tests/regressions_push_and_sweep.rs` | 三步推每两步及超 150 条批间强杀/丢回复恢复、每日清扫（删本机孤儿、保留未知改动与他机引用） |
 | `tests/regressions_f21_f25.rs` | F-21…F-25 回归（回拨/重装 `seq` 不倒退、`StaleLease` 高格式与拉取错分类、空远端不复活过期落地、`forget` 分批失败与重跑补扫、中文 locale/只读裸仓/主干钩子拒收） |
-| `tests/regressions_daemon_and_state.rs` | F-11…F-20 与 F-26…F-33 回归（`keepDays` 变更与每小时计时、收对端时并发本机发布、全拒不空转计数、`push_deferred` 下 `idleExit` 不提前退、坏配置不刷屏、`state.json` 删除不丢 `forgotten` 警报、`versions` 切换恢复 `waiting`、`uninstall` 坏配置与离线重跑、坏对端隔离/切远端/消失机器/孤儿暂存清理） |
+| `tests/regressions_daemon_and_state.rs` | F-11…F-20 与 F-26…F-33 回归（`keepDays` 变更与每小时计时、收对端时并发本机发布、全拒不空转计数、`push_deferred` 下 `idleExit` 不提前退、坏配置不刷屏且独立 `config_error` 不盖成功轮、`state.json` 删除不丢 `forgotten` 警报、`versions` 切换恢复 `waiting`、`uninstall` 坏配置与离线重跑、坏对端隔离/切远端/消失机器/孤儿暂存清理） |
 | `tests/trunk_follow_and_merge.rs` | 落后跟上（含工作目录盘上内容与 `--main-only`）、并行无冲突分叉合并（父提交顺序与说明）及静默收敛 |
 | `tests/trunk_yield.rs` | 抢输让路（`Aigit-Multi-Yield` 退回提交、保留先到内容、`aigit-agent` 转述撤回）、多笔只退最早冲突落地、二次冲突退回 `merge-base` |
 | `tests/trunk_main_conflict.rs` | `main` 手工提交/人工 `aigit revert` 冲突停下报 `main_conflict`（版本照推照收、`git revert` 后恢复）、`alarmAfter`/`not_shared` 警报 |
-| `tests/trunk_rewritten.rs` | 远端强推改写报 `remote_rewritten`（含丢 `state.json` 后从现状单恢复识别）、收版本关闭等待 `synced_shared` 与未同步撤回（`model-findings.md` 第 3 处） |
+| `tests/trunk_rewritten.rs` | 远端强推改写 `status` 现算 `remote_rewritten`（含丢 `state.json` 后即刻从现状单识别）、收版本关闭等待 `synced_shared` 与未同步撤回（`model-findings.md` 第 3 处）、空转指纹含 `site` 与按远端 `offline_since` 跨切换保留 |
 | `tests/trunk_faults.rs` | 推合并提交后 `advance` 前强杀恢复无多余合并提交、并发新落地重并收敛、排着让路退回不重复排且 `status` 展示 |
 | `tests/trunk_three_machines.rs` | 3 台机器固定种子交错落地与同步随机场景：最终主干一致、收敛、每笔落地要么生效要么被本机 `Aigit-Multi-Yield` 退回 |
 | `tests/remote_timeout.rs` | 远端命令超时强杀进程树、记 `timeout` 与 `offline_since`（不另报警）、分批推中途超时恢复、`remoteTimeout=0`、`status` 报本轮卡住、常驻超时退避恢复与断言失败不留残留进程、每轮远端命令次数合并校验 |
