@@ -220,15 +220,29 @@ pub struct ResolvedConfig {
     pub config_changed: bool,
 }
 
+/// 命令行传入的 `--only` / `--skip` / `--no-only` / `--no-skip` 筛选参数。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FilterArgs<'a> {
+    pub only: Option<&'a [String]>,
+    pub skip: Option<&'a [String]>,
+    pub no_only: bool,
+    pub no_skip: bool,
+}
+
 /// 解析本次生效的角色和插件清单；规则覆盖不到的组合显式报错拒绝。
 pub fn resolve(
     saved: &SavedConfig,
     cli_role: Option<Role>,
-    cli_only: Option<&[String]>,
-    cli_skip: Option<&[String]>,
+    filters: FilterArgs<'_>,
 ) -> Result<ResolvedConfig> {
-    if cli_only.is_some() && cli_skip.is_some() {
+    if filters.only.is_some() && filters.skip.is_some() {
         return err("usage", "--only 和 --skip 不能同时使用");
+    }
+    if filters.only.is_some() && filters.no_only {
+        return err("usage", "--only 和 --no-only 不能同时使用");
+    }
+    if filters.skip.is_some() && filters.no_skip {
+        return err("usage", "--skip 和 --no-skip 不能同时使用");
     }
     let role = cli_role.or(saved.role).unwrap_or(Role::Local);
     if matches!(role, Role::Client | Role::Server) {
@@ -239,20 +253,31 @@ pub fn resolve(
     }
     let role_switched = cli_role.is_some() && saved.role.is_some_and(|prev| prev != role);
 
-    let (only, skip) = if let Some(raw) = cli_only {
+    let (only, skip) = if let Some(raw) = filters.only {
         (parse_cli_plugins(raw)?, None)
-    } else if let Some(raw) = cli_skip {
+    } else if let Some(raw) = filters.skip {
         (None, parse_cli_plugins(raw)?)
     } else if role_switched {
         // 显式切换角色且未重申 --only/--skip 时，清掉旧角色的筛选，按新角色默认走。
         (None, None)
-    } else if saved.only.is_some() && saved.skip.is_some() {
-        return err(
-            "config",
-            "git 配置里同时设置了 aigit-setup.only 和 aigit-setup.skip，请只留其中一个",
-        );
     } else {
-        (saved.only.clone(), saved.skip.clone())
+        let eff_only = if filters.no_only {
+            None
+        } else {
+            saved.only.clone()
+        };
+        let eff_skip = if filters.no_skip {
+            None
+        } else {
+            saved.skip.clone()
+        };
+        if eff_only.is_some() && eff_skip.is_some() {
+            return err(
+                "config",
+                "git 配置里同时设置了 aigit-setup.only 和 aigit-setup.skip，请只留其中一个（可用 --no-only 或 --no-skip 清除）",
+            );
+        }
+        (eff_only, eff_skip)
     };
 
     let plugins = compute_plugins(role, only.as_deref(), skip.as_deref());
@@ -399,25 +424,67 @@ mod tests {
             ],
             dsh_profiles: None,
         };
-        let rerun = resolve(&saved, None, None, None).unwrap();
+        let rerun = resolve(&saved, None, FilterArgs::default()).unwrap();
         assert_eq!(rerun.role, Role::Local);
         assert_eq!(rerun.skip, Some(vec![Plugin::Bigfile]));
         assert!(!rerun.plugins.contains(&Plugin::Bigfile));
         assert!(!rerun.config_changed);
 
-        let narrowed = resolve(&saved, None, Some(&["agent".into(), "web".into()]), None).unwrap();
+        let restored = resolve(
+            &saved,
+            None,
+            FilterArgs {
+                no_skip: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.skip, None);
+        assert!(restored.plugins.contains(&Plugin::Bigfile));
+        assert!(restored.config_changed);
+
+        let only_args = ["agent".into(), "web".into()];
+        let narrowed = resolve(
+            &saved,
+            None,
+            FilterArgs {
+                only: Some(&only_args),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(narrowed.role, Role::Local);
         assert_eq!(narrowed.skip, None);
         assert_eq!(narrowed.plugins, vec![Plugin::Agent, Plugin::Web]);
         assert!(narrowed.stale_plugins.contains(&Plugin::Test));
         assert!(narrowed.config_changed);
+
+        let saved_only = SavedConfig {
+            role: Some(Role::Local),
+            only: Some(vec![Plugin::Agent]),
+            skip: None,
+            managed: vec![Plugin::Agent],
+            dsh_profiles: None,
+        };
+        let cleared_only = resolve(
+            &saved_only,
+            None,
+            FilterArgs {
+                no_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_only.only, None);
+        assert_eq!(cleared_only.plugins, Role::Local.default_plugins());
+        assert!(cleared_only.config_changed);
     }
 
     #[test]
     fn rejects_disabled_roles_upstream_and_unknown_plugin() {
         let saved = SavedConfig::default();
         for role in [Role::Client, Role::Server] {
-            let err_role = resolve(&saved, Some(role), None, None).unwrap_err();
+            let err_role = resolve(&saved, Some(role), FilterArgs::default()).unwrap_err();
             assert_eq!(err_role.code, "disabled");
             assert!(err_role.message.contains("--remote"));
 
@@ -425,24 +492,59 @@ mod tests {
                 role: Some(role),
                 ..Default::default()
             };
-            let err_saved = resolve(&saved_role, None, None, None).unwrap_err();
+            let err_saved = resolve(&saved_role, None, FilterArgs::default()).unwrap_err();
             assert_eq!(err_saved.code, "disabled");
             assert!(err_saved.message.contains("--remote"));
         }
 
-        let err_only = resolve(&saved, None, Some(&["upstream".into()]), None).unwrap_err();
+        let up = ["upstream".into()];
+        let err_only = resolve(
+            &saved,
+            None,
+            FilterArgs {
+                only: Some(&up),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert_eq!(err_only.code, "disabled");
         assert!(err_only.message.contains("--remote"));
 
-        let err_skip = resolve(&saved, None, None, Some(&["upstream".into()])).unwrap_err();
+        let err_skip = resolve(
+            &saved,
+            None,
+            FilterArgs {
+                skip: Some(&up),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert_eq!(err_skip.code, "disabled");
         assert!(err_skip.message.contains("--remote"));
 
-        let err_multi = resolve(&saved, None, Some(&["multi".into()]), None).unwrap_err();
+        let multi = ["multi".into()];
+        let err_multi = resolve(
+            &saved,
+            None,
+            FilterArgs {
+                only: Some(&multi),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert_eq!(err_multi.code, "usage");
         assert!(err_multi.message.contains("--remote"));
 
-        let err_unknown = resolve(&saved, None, Some(&["bogus".into()]), None).unwrap_err();
+        let bogus = ["bogus".into()];
+        let err_unknown = resolve(
+            &saved,
+            None,
+            FilterArgs {
+                only: Some(&bogus),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert_eq!(err_unknown.code, "usage");
     }
 }

@@ -102,7 +102,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let changed = install::uninstall(&repo)?;
             let st = install::state(&repo)?;
             let keys = format_point_keys(REGISTER_POINTS);
-            let text = if !st.installed {
+            let text = if !st.installed && st.driver.is_none() {
                 format!("{NAME}：已拿掉并从 {keys} 撤掉登记，合并照 git 平常的做法")
             } else if changed {
                 format!(

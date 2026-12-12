@@ -57,13 +57,22 @@ fn appends_at_the_end_count_once_per_pair_and_again_with_main() {
     assert!(text.contains("撞上 2 次，多半撞在文件末尾"), "{text}");
     assert!(text.contains("正在改它的改动"), "{text}");
 
-    // b 的改动关掉了：没有在途的改动碰它，现在适合拆。
+    // b 的改动关掉了：没有在途的改动碰它（ready=true），但 2 行小文件不建议按主题拆。
     lab.aigit(&b, &["--json", "close"]);
     lab.deliver();
     let st = lab.status();
     let r = row(&st, "CHANGES.txt");
     assert_eq!(r["ready"], true, "{st}");
-    assert!(lab.bigfile(&["status"]).out.contains("现在适合拆"));
+    assert_eq!(r["suggest_split"], false, "2 行小文件不应推荐拆：{st}");
+    let text_after = lab.bigfile(&["status"]).out;
+    assert!(
+        !text_after.contains("现在适合拆"),
+        "小文件不应输出“现在适合拆”：\n{text_after}"
+    );
+    assert!(
+        text_after.contains("merge=union"),
+        "小清单文件仍应提示 merge=union：\n{text_after}"
+    );
 }
 
 #[test]
@@ -316,4 +325,65 @@ fn rst_heading_conflict_not_misclassified_as_inserts() {
         "含 7 个 `=` RST 下划线的修改冲突不能误判成纯插入：{st}"
     );
     assert_ne!(r["kind"], "tail", "{st}");
+}
+
+#[test]
+fn small_files_and_same_section_do_not_give_contradictory_split_advice() {
+    let lab = Lab::new("small-consistent");
+    // 1. 10 行文件反复撞在同一段（same）：说“拆文件没用”，且绝不再说“现在适合拆”。
+    base(&lab, "src/greet.py", CODE);
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| lab.connect(n)).collect();
+    for (i, d) in dirs.iter().enumerate() {
+        lab.publish(
+            d,
+            "src/greet.py",
+            &CODE.replace("    2\n", &format!("    2{i}\n")),
+        );
+    }
+    // 2. 11 行文件只撞过 1 次（单段单次）：不标“散在各处”，不建议“按主题拆文件”，也不说“现在适合拆”。
+    base(&lab, "src/app.py", CODE);
+    lab.publish(&dirs[0], "src/app.py", &CODE.replace("    1\n", "    1a\n"));
+    lab.publish(&dirs[1], "src/app.py", &CODE.replace("    1\n", "    1b\n"));
+
+    for d in &dirs {
+        lab.aigit(d, &["--json", "close"]);
+    }
+    lab.deliver();
+
+    let st = lab.status();
+    let greet = row(&st, "src/greet.py");
+    assert_eq!(greet["kind"], "same", "{st}");
+    assert_eq!(greet["suggest_split"], false, "{st}");
+    assert!(greet["advice"].as_str().unwrap().contains("拆文件没用"));
+
+    let app = row(&st, "src/app.py");
+    assert_eq!(app["conflicts"], 1, "{st}");
+    assert!(app["kind"].is_null(), "单段单次撞上不应标 scattered：{st}");
+    assert_eq!(app["suggest_split"], false, "{st}");
+    assert!(
+        !app["advice"].as_str().unwrap().contains("按主题拆文件"),
+        "小文件不应建议按主题拆文件：{app}"
+    );
+
+    let text = lab.bigfile(&["status"]).out;
+    assert!(
+        !text.contains("现在适合拆"),
+        "小文件与 same 都不应出现“现在适合拆”：\n{text}"
+    );
+
+    // 3. 真正需要拆的大文件（超过上限且无在途改动碰它）才显示“现在适合拆”。
+    lab.config("aigit-bigfile.warnLines", "5");
+    lab.config("aigit-bigfile.maxLines", "8");
+    let big_text = lab.bigfile(&["status"]).out;
+    let st_big = lab.status();
+    let app_big = row(&st_big, "src/app.py");
+    assert_eq!(app_big["over"], "max", "{st_big}");
+    assert_eq!(app_big["suggest_split"], true, "{st_big}");
+    assert!(
+        big_text.contains("现在适合拆"),
+        "超过必须拆上限且无在途改动时应显示“现在适合拆”：\n{big_text}"
+    );
+    // 而反复撞在同一段的 greet.py 即使过了 max，advice 仍说“拆文件没用”，suggest_split 仍为 false。
+    let greet_big = row(&st_big, "src/greet.py");
+    assert_eq!(greet_big["suggest_split"], false, "{st_big}");
 }

@@ -46,7 +46,11 @@ enum Cmd {
     #[command(about = uninstall_about())]
     Uninstall,
     /// 查看各工作目录、缓存与中心数据目录的占用
-    Du,
+    Du {
+        /// 显示附加诊断提示（如读取进程表时跳过的无权限进程数）
+        #[arg(short = 'v', long)]
+        verbose: bool,
+    },
     /// 清理没人用的缓存
     Clean {
         /// 预演，不实际删除、不拿锁、不写状态
@@ -66,6 +70,9 @@ enum Cmd {
         /// 多久没人碰才能删（支持 now、7d、24h 等；不给则用 aigit-disk.pruneExpire，默认 7d）
         #[arg(long)]
         expire: Option<String>,
+        /// 显示附加诊断提示（如读取进程表时跳过的无权限进程数）
+        #[arg(short = 'v', long)]
+        verbose: bool,
         /// 只检查指定工作目录（不给则看全部工作目录）
         dirs: Vec<PathBuf>,
     },
@@ -109,9 +116,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             };
             cli.global.say(res, text);
         }
-        Cmd::Du => {
+        Cmd::Du { verbose } => {
             let report = du::collect(&repo)?;
-            let text = du::render(&report);
+            let text = du::render_with_verbose(&report, *verbose);
             cli.global.say(report, text);
         }
         Cmd::Clean { dry_run, now, dirs } => {
@@ -141,6 +148,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Prune {
             dry_run,
             expire,
+            verbose,
             dirs,
         } => {
             let cfg = Config::load(&repo)?;
@@ -168,7 +176,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     start,
                 },
             )?;
-            cli.global.say(outcome.to_json(), outcome.render_text());
+            cli.global.say(
+                outcome.to_json(),
+                outcome.render_text_with_verbose(*verbose),
+            );
         }
         Cmd::Status => {
             let report = status::collect(&repo)?;

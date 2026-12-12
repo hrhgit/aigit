@@ -171,3 +171,26 @@ fn help_matches_install_config() {
         &["aigit."],
     );
 }
+
+#[test]
+fn partial_plugin_remove_is_reported_by_status() {
+    let lab = Lab::new("partial-reg");
+    assert_eq!(lab.status()["installed"], true);
+
+    lab.aigit(&lab.repo(), &["plugin", "remove", "bigfile", "--status"]);
+    let st = lab.status();
+    assert_eq!(st["installed"], false, "{st}");
+    assert_eq!(st["registration"]["any"], true, "{st}");
+    assert_eq!(
+        st["registration"]["missing"],
+        serde_json::json!(["aigit.status"]),
+        "{st}"
+    );
+    let text = lab.bigfile(&["status"]).out;
+    assert!(
+        text.contains("登记不全")
+            && text.contains("aigit.status")
+            && text.contains("aigit bigfile install"),
+        "{text}"
+    );
+}

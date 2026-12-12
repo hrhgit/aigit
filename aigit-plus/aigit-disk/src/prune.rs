@@ -134,13 +134,15 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
     }
 
     let mut notes = Vec::new();
-    if let Some(table) = live.procs.as_ref().and_then(Option::as_ref)
-        && table.skipped > 0
+    let skipped_procs = live
+        .procs
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|t| t.skipped);
+    if let Some(n) = skipped_procs
+        && n > 0
     {
-        notes.push(format!(
-            "读取进程表时跳过了 {} 个无权限访问的进程（通常是其他用户或内核进程）",
-            table.skipped
-        ));
+        notes.push(crate::du::format_skipped_procs_note(n));
     }
 
     Ok(PruneOutcome::Done(PruneReport {
@@ -149,6 +151,7 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         no_procs_notice: !has_procs,
         dirs: entries,
         freed: total_freed,
+        skipped_procs,
         notes,
     }))
 }

@@ -140,6 +140,12 @@ fn status_text(r: &Value) -> String {
     } else {
         lines.push("aigit-web：没在跑（aigit web start 起一个）".to_string());
     }
+    if r["installed"] != true
+        && let Some(reg) =
+            aigit_plugin_kit::aigit::format_registration_from_json(&r["registration"])
+    {
+        lines.push(format!("  登记：{reg}"));
+    }
     for a in r["alarms"].as_array().into_iter().flatten() {
         lines.push(format!("  [警报] {}", s(&a["text"])));
     }

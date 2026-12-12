@@ -7,6 +7,7 @@ use crate::engine::describe_problem;
 use crate::git::{Repo, short_id};
 use crate::notify::{GONE_TELL_PREFIX, TELL_KEY};
 use crate::state::{RunningInfo, StateDb, is_worker_locked};
+use aigit_plugin_kit::aigit::RegistrationReport;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -84,6 +85,7 @@ pub struct StatusReport {
     pub ok: bool,
     pub configured: bool,
     pub installed: bool,
+    pub registration: RegistrationReport,
     pub mode: String,
     pub main: Option<String>,
     pub last_tested: Option<String>,
@@ -159,10 +161,13 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         None
     };
 
+    let registration =
+        repo.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit test install")?;
     Ok(StatusReport {
         ok: true,
         configured,
-        installed: repo.on_event(crate::NAME)?,
+        installed: registration.complete,
+        registration,
         mode: config.mode.as_str().to_string(),
         main,
         last_tested,
@@ -348,12 +353,11 @@ fn uncovered_alarms(db: &StateDb, config: &Config) -> Result<Vec<AlarmInfo>> {
 
 /// Render human-readable Chinese status text.
 pub fn render_text(s: &StatusReport) -> String {
-    let inst = if s.installed {
-        "已登记"
-    } else {
-        "未登记"
-    };
-    let mut lines = vec![format!("aigit-test（模式：{}，onEvent：{}）", s.mode, inst)];
+    let mut lines = vec![format!(
+        "aigit-test（模式：{}，{}）",
+        s.mode,
+        s.registration.format_status()
+    )];
     if let Some(notice) = &s.notice {
         lines.push(format!("提示：{notice}"));
     }

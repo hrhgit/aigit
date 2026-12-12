@@ -79,6 +79,7 @@ pub fn row(
     since_day: i64,
 ) -> Value {
     let limits = cfg.limits(path);
+    let is_doc = cfg.is_doc(path);
     let over = lines.map_or(Over::None, |n| Over::of(n, limits));
     let heat = hot::heat(state, path, since_day);
     let touching: Vec<&String> = active
@@ -86,22 +87,18 @@ pub fn row(
         .filter(|(_, paths)| paths.contains(path))
         .map(|(id, _)| id)
         .collect();
-    let advice = match (heat.kind, over) {
-        (Some(kind), _) => hot::advice(kind),
-        (None, Over::Max) => "过了必须拆的上限，按事情拆成几个文件",
-        (None, _) if heat.conflicts > 0 => "撞上了但归不了类，看看是不是一个文件装了几件事",
-        (None, _) => "还没撞过，行数只当早期信号",
-    };
+    let small = hot::is_small(lines, limits, is_doc, over);
+    let (advice, suggest_split) = hot::decide_advice(heat.kind, over, lines, small, heat.conflicts);
     let regions: Vec<Value> = (heat.regions.iter())
         .map(|(r, n)| json!({"region": r, "conflicts": n}))
         .collect();
     json!({
-        "path": path, "lines": lines, "doc": cfg.is_doc(path),
+        "path": path, "lines": lines, "doc": is_doc,
         "over": over.name(), "warn": limits.warn, "max": limits.max,
         "busy": heat.busy, "conflicts": heat.conflicts,
         "with_main": heat.with_main, "inserts": heat.inserts,
-        "kind": heat.kind, "advice": advice, "regions": regions,
-        "ready": touching.is_empty(), "touching": touching,
+        "kind": heat.kind, "advice": advice, "suggest_split": suggest_split,
+        "regions": regions, "ready": touching.is_empty(), "touching": touching,
     })
 }
 
@@ -313,11 +310,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             }));
         }
     }
+    let reg = repo.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit bigfile install")?;
     let total: u64 = rows.iter().map(|r| number(r, "conflicts")).sum();
     let inserts: u64 = rows.iter().map(|r| number(r, "inserts")).sum();
     Ok(json!({
         "ok": true,
-        "installed": repo.on_event(crate::NAME)?,
+        "installed": reg.complete,
+        "registration": reg.to_json(),
         "main": main,
         "days": cfg.days,
         "limits": {"warnLines": cfg.code.warn, "maxLines": cfg.code.max,
@@ -332,11 +331,14 @@ pub fn collect(repo: &Repo) -> Result<Value> {
 }
 
 pub fn render(report: &Value) -> String {
-    let installed = if report["installed"] == true {
-        "已登记"
-    } else {
-        "没登记（aigit bigfile install）"
-    };
+    let installed = aigit_plugin_kit::aigit::format_registration_from_json(&report["registration"])
+        .unwrap_or_else(|| {
+            if report["installed"] == true {
+                "已登记".to_string()
+            } else {
+                "没登记（aigit bigfile install）".to_string()
+            }
+        });
     let mut out = vec![format!(
         "aigit-bigfile：{installed}，最近 {} 天",
         report["days"]
@@ -363,11 +365,11 @@ pub fn render(report: &Value) -> String {
         out.push(head);
         out.push(format!("  改法：{}", text(&f["advice"])));
         let touching = list(&f["touching"]);
-        if touching.is_empty() {
-            out.push("  现在适合拆：没有在途的改动碰它（aigit bigfile task 出任务）".into());
-        } else {
+        if !touching.is_empty() {
             let ids: Vec<&str> = touching.iter().map(text).map(short_id).collect();
             out.push(format!("  正在改它的改动：{}", ids.join("、")));
+        } else if f["suggest_split"] == true {
+            out.push("  现在适合拆：没有在途的改动碰它（aigit bigfile task 出任务）".into());
         }
     }
     let total = report["conflicts"].as_u64().unwrap_or(0);

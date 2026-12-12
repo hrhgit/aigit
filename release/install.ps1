@@ -299,7 +299,9 @@ function Ensure-UserPath {
     $binDir = Join-Path (Join-Path $Root "current") "bin"
     if ($NoModifyPath) {
         Write-Host "已指定 -NoModifyPath，未修改用户 PATH。"
-        Write-Host "如需加入 PATH，请手动添加目录：$binDir"
+        if ($DryRun) {
+            Write-Host "如需加入 PATH，请手动添加目录：$binDir"
+        }
         return
     }
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -330,7 +332,31 @@ function Ensure-UserPath {
     } catch {
         Fail-Step "配置 PATH" "写入用户环境变量 PATH 失败：$($_.Exception.Message)" "请手动把 $binDir 加入用户 PATH，或使用 -NoModifyPath"
     }
-    Write-Host "新开终端后生效；图形界面或 IDE 启动的宿主需重新登录或重启宿主。当前 PowerShell 可立即执行：`$env:PATH = `"$binDir;`$env:PATH`""
+}
+
+function Test-InCurrentPath {
+    param([string]$BinDir)
+    $norm = $BinDir.TrimEnd('\').ToLowerInvariant()
+    foreach ($e in ($env:PATH -split ';')) {
+        if ($e.Trim().TrimEnd('\').ToLowerInvariant() -eq $norm) { return $true }
+    }
+    return $false
+}
+
+function Write-NextSteps {
+    param([string]$Root)
+    $binDir = Join-Path (Join-Path $Root "current") "bin"
+    if (Test-InCurrentPath $binDir) {
+        Write-Host "下一步：在目标仓库目录里运行 aigit setup（初始化中心、安装插件并自动接入 hosts\ 里的宿主 hook）。"
+    } elseif ($NoModifyPath) {
+        Write-Host "下一步："
+        Write-Host "  1. 加入 PATH：当前 PowerShell 先执行 `$env:PATH = `"$binDir;`$env:PATH`"（持久生效请将 $binDir 加入用户环境变量 PATH）"
+        Write-Host "  2. 在目标仓库目录里运行 aigit setup（初始化中心、安装插件并自动接入 hosts\ 里的宿主 hook）。"
+    } else {
+        Write-Host "下一步："
+        Write-Host "  1. 生效 PATH：新开终端（图形界面或 IDE 启动的宿主需重新登录或重启宿主），或在当前 PowerShell 先执行：`$env:PATH = `"$binDir;`$env:PATH`""
+        Write-Host "  2. 在目标仓库目录里运行 aigit setup（初始化中心、安装插件并自动接入 hosts\ 里的宿主 hook）。"
+    }
 }
 
 function Download-ToFile {
@@ -403,7 +429,7 @@ if ($Rollback) {
 # 路径二：仅指定 -Version 且该版本已安装
 if (-not $From -and $ReqVersion -and -not $Force -and (Test-InstalledVersion $InstallDir $ReqVersion)) {
     $cur = Get-CurrentVersion $InstallDir
-    if ($cur -eq $ReqVersion) { Write-Host "版本 $ReqVersion 已是当前版本，无需改动。"; Ensure-UserPath $InstallDir; exit 0 }
+    if ($cur -eq $ReqVersion) { Write-Host "版本 $ReqVersion 已是当前版本，无需改动。"; Ensure-UserPath $InstallDir; Write-NextSteps $InstallDir; exit 0 }
     if ($DryRun) {
         Write-Host "[dry-run] 版本 $ReqVersion 已安装在 $InstallDir\$ReqVersion，将直接切换（不重新下载）"
         Switch-CurrentJunction $InstallDir $ReqVersion; Ensure-UserPath $InstallDir; exit 0
@@ -414,6 +440,7 @@ if (-not $From -and $ReqVersion -and -not $Force -and (Test-InstalledVersion $In
     Ensure-UserPath $InstallDir
     Write-Host "已切换到已安装版本 $ReqVersion。"
     Write-RemovedBinsNotice $cur $ReqVersion $removedBins
+    Write-NextSteps $InstallDir
     exit 0
 }
 
@@ -526,6 +553,7 @@ try {
         if (-not $Force -and $cur -eq $inferredVer -and (Test-InstalledVersion $InstallDir $inferredVer)) {
             Write-Host "版本 $inferredVer 已是当前版本，无需改动。"
             Ensure-UserPath $InstallDir
+            Write-NextSteps $InstallDir
             exit 0
         }
     }
@@ -569,6 +597,7 @@ try {
     if (-not $Force -and $cur -eq $finalVer -and (Test-InstalledVersion $InstallDir $finalVer)) {
         Write-Host "版本 $finalVer 已是当前版本，无需改动。"
         Ensure-UserPath $InstallDir
+        Write-NextSteps $InstallDir
         exit 0
     }
 
@@ -610,6 +639,7 @@ try {
     if (Test-Path -LiteralPath (Join-Path $destDir "hosts") -PathType Container) {
         Write-Host "各家宿主插件包位于：$InstallDir\current\hosts\"
     }
+    Write-NextSteps $InstallDir
 } finally {
     if ($tmpWork -and (Test-Path -LiteralPath $tmpWork)) { Remove-Item -LiteralPath $tmpWork -Recurse -Force -ErrorAction SilentlyContinue }
     if ($stageParent -and (Test-Path -LiteralPath $stageParent)) { Remove-Item -LiteralPath $stageParent -Recurse -Force -ErrorAction SilentlyContinue }

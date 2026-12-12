@@ -27,6 +27,8 @@ pub struct SetupOpts {
     pub role: Option<Role>,
     pub only: Option<Vec<String>>,
     pub skip: Option<Vec<String>>,
+    pub no_only: bool,
+    pub no_skip: bool,
     pub global: bool,
     pub dry_run: bool,
     pub main_branch: Option<String>,
@@ -37,6 +39,7 @@ pub struct SetupOpts {
 pub(crate) enum Action {
     Init {
         main_branch: Option<String>,
+        precheck: repo::InitPrecheck,
     },
     AddOriginRemote(String),
     SaveConfig,
@@ -88,8 +91,12 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
     let resolved = config::resolve(
         &saved,
         opts.role,
-        opts.only.as_deref(),
-        opts.skip.as_deref(),
+        config::FilterArgs {
+            only: opts.only.as_deref(),
+            skip: opts.skip.as_deref(),
+            no_only: opts.no_only,
+            no_skip: opts.no_skip,
+        },
     )?;
     let mode = if opts.dry_run {
         RunMode::DryRun
@@ -97,6 +104,8 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
         RunMode::Setup
     };
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
+    report.only = resolved.only.clone();
+    report.skip = resolved.skip.clone();
     let mut built = build_setup_plan(&ctx, &resolved, opts)?;
     report.remote = built.remote_name.clone();
     if opts.remote.is_some() || opts.machine_name.is_some() {
@@ -210,7 +219,12 @@ fn build_setup_plan(
     };
     let mut machine_name = remote::plan_machine_name(ctx, opts.machine_name.as_deref())?;
 
-    steps.push(make_init_step(&center, opts.main_branch.as_deref()));
+    let init_precheck = repo::inspect_init_precheck(ctx, opts.main_branch.as_deref());
+    steps.push(make_init_step(
+        &center,
+        &init_precheck,
+        opts.main_branch.as_deref(),
+    ));
     if let Some(rp) = &mut remote_plan
         && let Some(step) = rp.step.take()
     {
@@ -424,11 +438,22 @@ fn run_one_action(
     effects: &mut ExecutionEffects,
 ) -> std::result::Result<(bool, Option<String>), (Error, Option<String>)> {
     match action {
-        Action::Init { main_branch } => {
-            repo::run_init(&opts.start, main_branch.as_deref())
+        Action::Init {
+            main_branch,
+            precheck,
+        } => {
+            let val = repo::run_init(&opts.start, main_branch.as_deref())
                 .map_err(|e| (e.clone(), hint_for_error(&e.code, None, cfg.role)))?;
             *ctx = RepoContext::inspect(&opts.start).map_err(|e| (e, None))?;
-            Ok((true, None))
+            let head_commit = ctx.git.as_ref().and_then(|g| {
+                g.main_commit()
+                    .ok()
+                    .flatten()
+                    .or_else(|| g.commit("HEAD").ok().flatten())
+            });
+            let note =
+                repo::format_init_note(&precheck, val["main"].as_str(), head_commit.as_deref());
+            Ok((true, note))
         }
         Action::AddOriginRemote(url) => {
             let git = ctx

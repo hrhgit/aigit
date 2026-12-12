@@ -149,11 +149,11 @@ fn help_prints_usage_and_does_nothing() {
 #[test]
 fn uninstall_ignores_global_config_without_failing() {
     let lab = Lab::new("uninstall-global", "f.txt", BASE);
-    // 把 merge.default 和驱动段写进全局配置，本仓库 .git/config 里没有。
+    // 把 merge.default、驱动段和 aigit.status 写进全局配置，本仓库 .git/config 里没有。
     let global = lab.root.join("gitconfig");
     let mut text = std::fs::read_to_string(&global).unwrap();
     text.push_str(
-        "\n[merge]\n\tdefault = aigit-mergedriver\n[merge \"aigit-mergedriver\"]\n\tdriver = aigit-mergedriver driver %O %A %B %L %P\n",
+        "\n[merge]\n\tdefault = aigit-mergedriver\n[merge \"aigit-mergedriver\"]\n\tdriver = aigit-mergedriver driver %O %A %B %L %P\n[aigit]\n\tstatus = mergedriver\n",
     );
     std::fs::write(&global, text).unwrap();
 
@@ -447,4 +447,64 @@ fn rerun_install_upgrades_legacy_driver_command_without_label_placeholders() {
     let idempotent = lab.driver(&["install", "--json"]);
     assert_eq!(idempotent.code, 0, "{} {}", idempotent.out, idempotent.err);
     assert_eq!(idempotent.json["changed"], false, "{}", idempotent.out);
+}
+
+#[test]
+fn plugin_remove_and_partial_config_are_reported_by_status() {
+    let lab = Lab::new("partial-reg", "f.txt", BASE);
+    lab.install();
+
+    // 1. 只用 `aigit plugin remove mergedriver` 撤掉内核插件点：driver 与 merge.default 仍在，status 必须报登记不全而非已装上。
+    lab.aigit(&lab.repo(), &["plugin", "remove", "mergedriver"]);
+    let st = lab.status();
+    assert_eq!(st["installed"], false, "{st}");
+    assert_eq!(st["as_default"], true, "{st}");
+    assert_eq!(st["registration"]["complete"], false, "{st}");
+    assert_eq!(st["registration"]["any"], true, "{st}");
+    assert_eq!(
+        st["registration"]["missing"],
+        serde_json::json!(["aigit.status"]),
+        "{st}"
+    );
+    assert_eq!(st["registration"]["fix"], "aigit mergedriver install");
+    let text = lab.driver(&["status"]).out;
+    assert!(
+        text.contains("登记不全")
+            && text.contains("aigit.status")
+            && text.contains("aigit mergedriver install")
+            && text.contains("aigit mergedriver uninstall"),
+        "status 文本应报缺 aigit.status、给补齐命令并提醒驱动仍在生效：\n{text}"
+    );
+
+    // 2. 补齐后恢复正常；随后删掉 merge.default（且无 .gitattributes 启用）必须报缺。
+    lab.install();
+    assert_eq!(lab.status()["installed"], true);
+    lab.git(
+        &lab.repo(),
+        &["config", "--local", "--unset", "merge.default"],
+    );
+    let st_no_def = lab.status();
+    assert_eq!(st_no_def["installed"], false, "{st_no_def}");
+    assert_eq!(st_no_def["registration"]["any"], true, "{st_no_def}");
+    let missing = st_no_def["registration"]["missing"].as_array().unwrap();
+    assert_eq!(missing.len(), 1, "{st_no_def}");
+    assert!(
+        missing[0].as_str().unwrap().contains("merge.default"),
+        "{st_no_def}"
+    );
+    let text_no_def = lab.driver(&["status"]).out;
+    assert!(
+        text_no_def.contains("登记不全") && text_no_def.contains("merge.default"),
+        "{text_no_def}"
+    );
+
+    // 3. 在 info/attributes 写 merge=aigit-mergedriver 后，即使无 merge.default 也算到位。
+    std::fs::write(
+        lab.repo().join(".git/info/attributes"),
+        "f.txt merge=aigit-mergedriver\n",
+    )
+    .unwrap();
+    let st_attr = lab.status();
+    assert_eq!(st_attr["installed"], true, "{st_attr}");
+    assert_eq!(st_attr["as_default"], false, "{st_attr}");
 }

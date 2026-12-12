@@ -4,12 +4,14 @@
 
 ## 安装
 
-打包与安装流程见 [docs/release.md](docs/release.md)（直接跑 `release/package.sh` 就会自动编译，无需先跑 `cargo build --release`；需要多机同步时加上 `--with-multi`）：
+打包与安装流程见 [docs/release.md](docs/release.md)（直接跑 `release/package.sh` 就会自动编译，无需先跑 `cargo build --release`）：
 
 ```sh
-release/package.sh --with-multi
+release/package.sh
 sh release/install.sh
 ```
+
+需要多机同步时，打包命令加上 `--with-multi`（`release/package.sh --with-multi`），再运行 `sh release/install.sh`。
 
 ## 单机上手
 

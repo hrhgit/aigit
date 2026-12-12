@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 /// 收集只读状态（JSON 格式）。
 pub fn collect(repo: &Repo) -> Result<Value> {
-    let (cfg, installed) = Config::load_with_installed(repo)?;
+    let (cfg, reg) = Config::load_with_registration(repo)?;
     let st = state::read(&repo.state_path())?;
     let procs_ok = platform::supports_process_table();
 
@@ -18,7 +18,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         (false, Some("配置 aigit-disk.auto 已关闭"))
     } else if !procs_ok {
         (false, Some("当前系统看不到进程，无法自动清理"))
-    } else if !installed {
+    } else if !reg.has_present("aigit.onEvent") {
         (false, Some("未登记事件（运行 aigit disk install 启用）"))
     } else {
         (true, None)
@@ -66,7 +66,8 @@ pub fn collect(repo: &Repo) -> Result<Value> {
 
     Ok(json!({
         "ok": true,
-        "installed": installed,
+        "installed": reg.complete,
+        "registration": reg.to_json(),
         "auto": {
             "on": auto_on,
             "why": auto_why,
@@ -168,11 +169,14 @@ fn format_low_space_text(
 /// 渲染给人看的 `status` 文字版。
 pub fn render(report: &Value) -> String {
     let now_secs = now();
-    let installed = if report["installed"] == true {
-        "已登记"
-    } else {
-        "没登记（aigit disk install）"
-    };
+    let installed = aigit_plugin_kit::aigit::format_registration_from_json(&report["registration"])
+        .unwrap_or_else(|| {
+            if report["installed"] == true {
+                "已登记".to_string()
+            } else {
+                "没登记（aigit disk install）".to_string()
+            }
+        });
     let auto_str = if report["auto"]["on"] == true {
         "自动清：开".to_string()
     } else {

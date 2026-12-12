@@ -88,6 +88,13 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginInspect
         match query_status(ctx.aigit_cwd(), plugin) {
             StatusQuery::Ok(val) => {
                 insp.registered = val["installed"] == true;
+                if let Some(missing) = val["registration"]["missing"].as_array() {
+                    insp.missing_points = missing
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
                 insp.status = Some(val);
             }
             StatusQuery::NotInitialized => {
@@ -104,8 +111,22 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginInspect
     }
 
     if !insp.registered && insp.problem.is_none() {
-        insp.problem = Some("尚未安装".into());
-        insp.hint = Some("运行 aigit setup 自动补齐".into());
+        let partial = insp
+            .status
+            .as_ref()
+            .is_some_and(|v| v["registration"]["any"] == true);
+        if partial && !insp.missing_points.is_empty() {
+            insp.problem = Some(format!(
+                "登记不全（缺少 {}）",
+                insp.missing_points.join("、")
+            ));
+        } else {
+            insp.problem = Some("尚未安装".into());
+        }
+        insp.hint = Some(format!(
+            "运行 aigit setup 补齐；不想要就运行 aigit setup --skip {}",
+            plugin.as_str()
+        ));
     }
     Ok(insp)
 }
@@ -150,7 +171,7 @@ pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
         if !stale {
             match query_status(ctx.aigit_cwd(), plugin) {
                 StatusQuery::Ok(val) => {
-                    if val["installed"] == true {
+                    if val["installed"] == true || val["registration"]["any"] == true {
                         return Ok(true);
                     }
                 }

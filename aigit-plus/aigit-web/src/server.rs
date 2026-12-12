@@ -356,10 +356,11 @@ pub fn stop(git: &Git) -> Result<Value> {
 /// `aigit web status`：是否已登记、在不在跑、地址、推到第几个事件、几个页面连着。照插件的约定带
 /// `alarms` 和 `held`（这个插件不替人传话，`held` 总是空的）。
 pub fn status(git: &Git) -> Result<Value> {
-    let installed = git.has_all_points(crate::REGISTER_POINTS, crate::NAME)?;
+    let reg = git.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit web install")?;
     let paths = Paths::new(git);
     let mut out = json!({
-        "ok": true, "installed": installed, "running": false, "starting": false,
+        "ok": true, "installed": reg.complete, "registration": reg.to_json(),
+        "running": false, "starting": false,
         "url": null, "pid": null, "started": null, "seq": null, "clients": null,
         "alarms": [], "held": [],
     });

@@ -11,6 +11,10 @@ pub use crate::plugin_path::{
     PLUGIN_PATH_KEY, PluginLocator, find_plugin, find_plugin_in_dirs, parse_plugin_paths,
     plugin_paths,
 };
+pub use crate::registration::{
+    RegistrationItem, RegistrationReport, RegistrationSpec, check_points, check_points_from_pairs,
+    check_points_in_dirs, check_registration, format_registration_from_json,
+};
 pub use crate::tell::{
     TellAction, TellExec, TellOutcome, TellReport, TellReq, TellTarget, send_tell, send_tell_with,
 };

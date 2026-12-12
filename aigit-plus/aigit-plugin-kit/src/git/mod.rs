@@ -409,6 +409,24 @@ impl Git {
     pub fn set_points(&self, name: &str, points: &[&str], on: bool) -> Result<serde_json::Value> {
         crate::aigit::set_points(&self.common_dir, name, points, on)
     }
+
+    /// 核对插件 `name` 在 `points` 清单上的每一处登记，缺哪处报哪处并带上补齐命令。
+    pub fn check_points(
+        &self,
+        name: &str,
+        points: &[crate::aigit::Point],
+        fix: &str,
+    ) -> Result<crate::registration::RegistrationReport> {
+        crate::registration::check_points(self, name, points, fix)
+    }
+
+    /// 按统一规则核对插件的全部登记项（插件点、git 配置、属性文件等）。
+    pub fn check_registration(
+        &self,
+        spec: &crate::registration::RegistrationSpec<'_>,
+    ) -> Result<crate::registration::RegistrationReport> {
+        crate::registration::check_registration(self, spec)
+    }
 }
 
 /// 一条非裸、非可清理（`prunable`）的 git 工作树记录。

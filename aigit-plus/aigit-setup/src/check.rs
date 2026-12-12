@@ -27,6 +27,8 @@ pub struct CheckOpts {
     pub role: Option<Role>,
     pub only: Option<Vec<String>>,
     pub skip: Option<Vec<String>>,
+    pub no_only: bool,
+    pub no_skip: bool,
     pub global: bool,
 }
 
@@ -81,6 +83,10 @@ pub struct CheckReport {
     pub mode: &'static str,
     pub role: Role,
     pub configured_role: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<Plugin>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip: Option<Vec<Plugin>>,
     pub global: bool,
     pub center: CenterState,
     pub plugins: Vec<PluginCheck>,
@@ -104,8 +110,12 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     let resolved = config::resolve(
         &saved,
         opts.role,
-        opts.only.as_deref(),
-        opts.skip.as_deref(),
+        config::FilterArgs {
+            only: opts.only.as_deref(),
+            skip: opts.skip.as_deref(),
+            no_only: opts.no_only,
+            no_skip: opts.no_skip,
+        },
     )?;
 
     let center = repo::inspect_center(&ctx);
@@ -158,6 +168,8 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         mode: "check",
         role: resolved.role,
         configured_role: saved.role,
+        only: resolved.only,
+        skip: resolved.skip,
         global: opts.global,
         center,
         plugins: plugin_checks,
@@ -191,7 +203,7 @@ fn check_plugins(
         if insp.plugin == Plugin::Test {
             test_status = insp.status.clone();
         }
-        let check = build_plugin_check(&insp, &ver);
+        let check = build_plugin_check(&insp, &ver, resolved);
         if !check.ok
             && let Some(p) = &check.problem
         {
@@ -232,16 +244,21 @@ fn check_hosts_and_dir_hook(
     }
     let dir_hook_registered = if !ctx.bare {
         let reg = match &ctx.git {
-            Some(git) => on_event::is_registered(git)?,
-            None => false,
+            Some(git) => Some(on_event::check_registration(git)?),
+            None => None,
         };
-        if !reg {
+        let ok = reg.as_ref().is_some_and(|r| r.complete);
+        if !ok {
+            let detail = reg
+                .as_ref()
+                .filter(|r| !r.missing.is_empty())
+                .map(|r| format!("缺少 {}", r.missing.join("、")))
+                .unwrap_or_else(on_event::register_keys_text);
             problems.push(format!(
-                "aigit-setup 未登记到 {}（新建工作目录不会自动接入宿主 hook）",
-                on_event::register_keys_text()
+                "aigit-setup 未完整登记（{detail}；新建工作目录不会自动接入宿主 hook）"
             ));
         }
-        Some(reg)
+        Some(ok)
     } else {
         None
     };
@@ -393,8 +410,19 @@ fn check_one_host_from_probe(
     )
 }
 
-fn build_plugin_check(insp: &PluginInspection, ver: &ProgramVersion) -> PluginCheck {
+fn build_plugin_check(
+    insp: &PluginInspection,
+    ver: &ProgramVersion,
+    resolved: &config::ResolvedConfig,
+) -> PluginCheck {
     let ok = insp.on_path && insp.registered && !insp.needs_reinstall;
+    let hint = if ok {
+        None
+    } else if insp.on_path && !insp.needs_reinstall && !insp.registered {
+        Some(missing_plugin_hint(insp.plugin, resolved))
+    } else {
+        insp.hint.clone()
+    };
     PluginCheck {
         name: insp.plugin.as_str().into(),
         program: insp.program.into(),
@@ -406,8 +434,40 @@ fn build_plugin_check(insp: &PluginInspection, ver: &ProgramVersion) -> PluginCh
         version_status: ver.status,
         ok,
         problem: (!ok).then(|| insp.problem.clone()).flatten(),
-        hint: (!ok).then(|| insp.hint.clone()).flatten(),
+        hint,
     }
+}
+
+fn missing_plugin_hint(plugin: Plugin, resolved: &config::ResolvedConfig) -> String {
+    if let Some(only) = &resolved.only {
+        let rest: Vec<&str> = only
+            .iter()
+            .copied()
+            .filter(|&p| p != plugin)
+            .map(Plugin::as_str)
+            .collect();
+        if rest.is_empty() {
+            return "运行 aigit setup 补齐；不想要就运行 aigit setup --remove".into();
+        }
+        return format!(
+            "运行 aigit setup 补齐；不想要就运行 aigit setup --only {}",
+            rest.join(",")
+        );
+    }
+    let mut skips: Vec<&str> = resolved
+        .skip
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    if !skips.contains(&plugin.as_str()) {
+        skips.push(plugin.as_str());
+    }
+    format!(
+        "运行 aigit setup 补齐；不想要就运行 aigit setup --skip {}",
+        skips.join(",")
+    )
 }
 
 fn build_host_check(

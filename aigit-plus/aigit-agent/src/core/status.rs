@@ -37,10 +37,16 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         Ok(wanted) => wanted,
         Err(e) => return failure("usage", e),
     };
-    let installed = match is_installed(&place) {
-        Ok(installed) => installed,
-        Err(e) => return failure("config", e),
+    let registration = match aigit_plugin_kit::aigit::check_points_in_dirs(
+        &place.repo_dirs(),
+        super::NAME,
+        super::REGISTER_POINTS,
+        "aigit agent install",
+    ) {
+        Ok(reg) => reg,
+        Err(e) => return failure("config", e.message),
     };
+    let installed = registration.complete;
     let data = place.data();
     let read_at = now();
     let (states, corrupt, corrupt_since) = scan_states(&data);
@@ -102,7 +108,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         }));
     }
     let dirs: Vec<Value> = entries.into_iter().map(|e| e.json).collect();
-    json!({"ok": true, "installed": installed, "dirs": dirs, "alarms": all_alarms, "held": all_undelivered})
+    json!({"ok": true, "installed": installed, "registration": registration.to_json(), "dirs": dirs, "alarms": all_alarms, "held": all_undelivered})
 }
 
 fn scan_states(data: &Path) -> (Vec<DirState>, usize, Option<u64>) {
@@ -134,35 +140,6 @@ fn scan_states(data: &Path) -> (Vec<DirState>, usize, Option<u64>) {
     }
     states.sort_by(|a, b| a.dir.cmp(&b.dir));
     (states, corrupt, corrupt_since)
-}
-
-fn is_installed(place: &Place) -> Result<bool, String> {
-    let mut cmd = aigit_plugin_kit::git::command_for(&place.repo_dirs());
-    cmd.args([
-        "config",
-        "--null",
-        "--get-regexp",
-        r"^aigit\.(onevent|status)$",
-    ]);
-    let out = aigit_plugin_kit::git::output(&mut cmd, None).map_err(|e| e.message)?;
-    if out.code != 0 && out.code != 1 {
-        return Err(format!("读配置失败：{}", out.stderr.trim()));
-    }
-    let pairs: Vec<(String, String)> = out
-        .records()
-        .into_iter()
-        .map(|rec| match rec.split_once('\n') {
-            Some((k, v)) => (k.to_string(), v.to_string()),
-            None => (rec, String::new()),
-        })
-        .collect();
-    let has_on_event = pairs
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("aigit.onevent") && v.trim() == "agent");
-    let has_status = pairs
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("aigit.status") && v.trim() == "agent");
-    Ok(has_on_event && has_status)
 }
 
 /// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.
@@ -384,6 +361,13 @@ fn dir_json(
 /// The same, for people.
 pub fn text(value: &Value) -> String {
     let mut lines = Vec::new();
+    if value["installed"] != true
+        && let Some(reg) =
+            aigit_plugin_kit::aigit::format_registration_from_json(&value["registration"])
+    {
+        lines.push(format!("aigit-agent：{reg}"));
+    }
+    let body_start = lines.len();
     for dir in value["dirs"].as_array().into_iter().flatten() {
         let blocked = dir["blocked"].as_u64().unwrap_or(0);
         lines.push(format!(
@@ -449,9 +433,8 @@ pub fn text(value: &Value) -> String {
             lines.push(format!("警报：{text}"));
         }
     }
-    if lines.is_empty() {
-        "还没有 agent 在这个仓库里干过活".into()
-    } else {
-        lines.join("\n")
+    if lines.len() == body_start {
+        lines.push("还没有 agent 在这个仓库里干过活".into());
     }
+    lines.join("\n")
 }

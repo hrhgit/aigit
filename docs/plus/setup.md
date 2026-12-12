@@ -18,9 +18,13 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 不悄悄跳过，也不降级成单机。多机同步现由 `aigit-multi` 提供，通过 `--remote` 接入（见下节）。
 
 插件接口统一：本机插件均经 `aigit <插件> install`、`uninstall` 和 `status --json`
-顶层的 `installed` 字段管理。可用 `--only <插件…>` 或 `--skip <插件…>`（逗号分隔或重复传入，
-两者互斥；可选 `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test`、`web`）调整清单。
-选定的配置写入本仓库 `aigit-setup.*` git 配置；不再包含的旧托管插件自动卸载。
+顶层的 `installed` 字段（以及 `registration` 逐项核对结果）管理。
+
+**增删托管插件（`--skip` / `--only` 与 `--no-skip` / `--no-only`）**：
+- 去掉一个或多个插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选 `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test`、`web`）；只装某几个用 `--only <插件…>`（两者互斥）。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
+- 装回跳过的插件、恢复默认清单：照 git 列表选项的写法用 `aigit setup --no-skip` 清除记住的 `--skip`，用 `aigit setup --no-only` 清除记住的 `--only`。
+- 开头一行明示：`aigit setup` 与 `aigit setup --check` 开头一行会照实写出当前记住的 `--skip` / `--only` 清单（没有就不写）。
+- 与单独卸载的分工：各插件自己的 `aigit <插件> uninstall` 不改 `aigit-setup.*`；`aigit plugin remove <插件>` 只撤内核插件点而不卸插件自己的 git 配置。若单卸了清单里该有的插件，`aigit setup --check` 会报缺并同时给出两条路：运行 `aigit setup` 补齐，或不想要就运行 `aigit setup --skip <插件>`。
 
 ## 多机同步与机器名
 
@@ -75,11 +79,11 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit setup [--remote <远端>] [--machine-name <名>]` | 无中心先 `aigit init`，装本机插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；带 `--remote` 时最后接上多机同步；重跑幂等（旧的 `--role client`/`server` 已停用并提示改用 `--remote`） |
+| `aigit setup [--remote <远端>] [--machine-name <名>] [--skip/--only/--no-skip/--no-only]` | 无中心先 `aigit init`（在非 git 目录或空仓库里自动新建 git 仓库、空提交时会在输出里照实说明分支名与提交号），装本机插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；带 `--remote` 时最后接上多机同步；重跑幂等（旧的 `--role client`/`server` 已停用并提示改用 `--remote`） |
 | `aigit setup --dry-run [--remote <远端>]` | 只读预览计划与影响文件（含 `git remote add`、写机器名、`multi install`），前置条件不满足时标 `blocked` 并退出 1 |
 | `aigit setup --check` | 只读检查中心、插件（接了多机时含 `multi`）、事件登记、各工作目录宿主 hook 与版本一致性 |
 | `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心 |
-| `aigit setup status [--json]` | 只读报告 `setup` 的 `installed`、`alarms`、`held` |
+| `aigit setup status [--json]` | 只读报告 `setup` 的 `installed`、`registration`、`alarms`、`held` |
 | `aigit setup --version [--json]` | 打印版本号（`--json` 输出 `{"name","version","commit","dirty"}`） |
 
 **遇错即停、不回滚。** 任一步失败立刻停下，后续记为 `not_run`，修好后重跑同一命令补齐。
@@ -87,10 +91,10 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 **`--json` 固定字段**（只加不改）：
 
 - `setup` / `--dry-run` / `--remove`：`ok`、`mode`、`role`、`global`、`changed`、`plugins`、
-  `steps[]`、`failed_step`、`error`、`message`、`hint`、`notices`、`host_summary`（传 `--remote` / `--machine-name` 时另带 `remote`、`machine_name`）。
+  `steps[]`、`failed_step`、`error`、`message`、`hint`、`notices`、`host_summary`（有记住的筛选时另带 `only`/`skip`；传 `--remote` / `--machine-name` 时另带 `remote`、`machine_name`）。
 - `--check`：`ok`、`mode`、`role`、`configured_role`、`global`、`center`、`plugins[]`、
   `hosts[]`（含 `dirs[]`、`missing_dirs[]`）、`versions`、`problems[]`、`dir_hook_registered`、
-  `generated`（含 `ok`、`expected`、`missing`）、`host_summary`、`notices`。
+  `generated`（含 `ok`、`expected`、`missing`）、`host_summary`、`notices`（有记住的筛选时另带 `only`/`skip`）。
 
 ## 性能（多工作目录）
 

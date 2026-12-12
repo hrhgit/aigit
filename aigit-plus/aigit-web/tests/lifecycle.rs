@@ -368,6 +368,18 @@ fn install_uninstall_and_status_installed_field() {
     let after = lab.web(&["status"]);
     assert_eq!(after["installed"], false, "{after}");
     assert_eq!(after["running"], false, "{after}");
+    assert_eq!(
+        after["registration"]["missing"],
+        serde_json::json!(["aigit.status"]),
+        "{after}"
+    );
+    let after_txt = lab.exec(common::WEB, &lab.repo(), &["status"], &[], None);
+    assert_eq!(after_txt.code, 0, "{} {}", after_txt.out, after_txt.err);
+    assert!(
+        after_txt.out.contains("aigit.status") && after_txt.out.contains("aigit web install"),
+        "未登记时文字 status 必须报缺 aigit.status 并给补齐命令：\n{}",
+        after_txt.out
+    );
 
     let u2 = lab.web(&["uninstall"]);
     assert_eq!(u2["ok"], true, "{u2}");

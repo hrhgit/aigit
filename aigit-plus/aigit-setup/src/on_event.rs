@@ -49,9 +49,14 @@ fn alarms_path(data_dir: &Path) -> PathBuf {
     data_dir.join(ALARMS_DIR).join(ALARMS_FILE)
 }
 
+/// `aigit-setup` 的登记核对结果。
+pub fn check_registration(git: &Git) -> Result<aigit::RegistrationReport> {
+    git.check_points(NAME, REGISTER_POINTS, "aigit setup")
+}
+
 /// `aigit-setup` 是否已完整登记在 `REGISTER_POINTS` 清单上。
 pub fn is_registered(git: &Git) -> Result<bool> {
-    git.has_all_points(REGISTER_POINTS, NAME)
+    Ok(check_registration(git)?.complete)
 }
 
 /// `aigit-setup` 是否在 `REGISTER_POINTS` 清单的任一钩子点上有登记（供 `--remove` 判断）。
@@ -90,7 +95,7 @@ fn clear_stale_self_program(git: &Git) -> Result<()> {
 /// 只读返回 `aigit setup status --json`（符合插件统一约定：`ok`、`installed`、`alarms`、`held`）。
 pub fn run_status(start: &Path) -> Result<Value> {
     let git = Git::discover(start, false)?;
-    let installed = is_registered(&git)?;
+    let reg = check_registration(&git)?;
     let alarms: Vec<Value> = load_alarms_readonly(&git.data_dir)
         .into_iter()
         .filter(|a| Path::new(&a.dir).is_dir())
@@ -106,7 +111,8 @@ pub fn run_status(start: &Path) -> Result<Value> {
         .collect();
     Ok(json!({
         "ok": true,
-        "installed": installed,
+        "installed": reg.complete,
+        "registration": reg.to_json(),
         "alarms": alarms,
         "held": [],
     }))
@@ -116,7 +122,8 @@ pub fn render_status_text(val: &Value) -> String {
     let reg = if val["installed"] == true {
         format!("已登记（{}）", register_keys_text())
     } else {
-        "未登记".to_string()
+        aigit::format_registration_from_json(&val["registration"])
+            .unwrap_or_else(|| "未登记".to_string())
     };
     let mut lines = vec![format!("aigit-setup：{reg}")];
     for a in val["alarms"].as_array().into_iter().flatten() {
@@ -142,7 +149,7 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     }
     let git = Git::discover(start, false)?;
     let saved = SavedConfig::load(Some(&git))?;
-    let resolved = config::resolve(&saved, None, None, None)?;
+    let resolved = config::resolve(&saved, None, config::FilterArgs::default())?;
     if !resolved.plugins.contains(&Plugin::Agent) {
         return Ok(());
     }

@@ -7,6 +7,7 @@
 use crate::git::{MainCommit, Repo};
 use crate::state::{self, HeldNotice, Hit};
 use crate::{Result, check, short_id};
+use aigit_plugin_kit::aigit::RegistrationReport;
 use aigit_plugin_kit::notes;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -86,6 +87,7 @@ pub struct AlarmView {
 pub struct Status {
     pub ok: bool,
     pub installed: bool,
+    pub registration: RegistrationReport,
     /// 提示开关（`aigit-crosscheck.tell`，默认开）。
     pub tell: bool,
     pub checked_main: Option<String>,
@@ -155,9 +157,15 @@ pub fn collect(repo: &Repo) -> Result<Status> {
             since: st.problem_since.get(p).copied().unwrap_or(fallback_since),
         })
         .collect();
+    let registration = repo.check_points(
+        crate::NAME,
+        crate::REGISTER_POINTS,
+        "aigit crosscheck install",
+    )?;
     Ok(Status {
         ok: true,
-        installed: repo.on_event(crate::NAME)?,
+        installed: registration.complete,
+        registration,
         tell: repo.config_bool("aigit-crosscheck.tell", true)?,
         checked_main: st.checked_main,
         checked_at: st.checked_at,
@@ -254,11 +262,7 @@ fn resolve_commit(log: &[MainCommit], prefix: &str) -> Option<String> {
 pub fn render_text(s: &Status) -> String {
     let mut out = vec![format!(
         "aigit-crosscheck：{}，提示开关{}",
-        if s.installed {
-            "已登记"
-        } else {
-            "没有登记（aigit crosscheck install）"
-        },
+        s.registration.format_status(),
         if s.tell { "开" } else { "关" }
     )];
     match (&s.checked_main, s.checked_at) {

@@ -99,6 +99,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         "as_default": st.as_default,
         "default": st.default,
         "driver": st.driver,
+        "registration": st.registration.to_json(),
         "tool": tool,
         "calls": records.len(),
         "binary": binary,
@@ -138,7 +139,21 @@ pub fn render(report: &Value) -> String {
             out.push_str("已装上：属性里没写 merge 的文件，合并时有冲突交给 aigit-mergedriver\n");
         }
     } else {
-        out.push_str("没装上（aigit mergedriver install）\n");
+        let reg_line =
+            aigit_plugin_kit::aigit::format_registration_from_json(&report["registration"])
+                .unwrap_or_else(|| "没装上（aigit mergedriver install）".to_string());
+        out.push_str(&format!("{reg_line}\n"));
+        if report["driver"].is_string() {
+            if report["as_default"] == true {
+                out.push_str(
+                    "注意：git 合并驱动仍在生效（merge.default = aigit-mergedriver）；要整个卸载请运行 aigit mergedriver uninstall\n",
+                );
+            } else {
+                out.push_str(
+                    "注意：git 合并驱动配置仍在（merge.aigit-mergedriver.driver）；要整个卸载请运行 aigit mergedriver uninstall\n",
+                );
+            }
+        }
     }
     match report["tool"].as_str() {
         Some(t) => out.push_str(&format!("外部工具：{t}\n")),

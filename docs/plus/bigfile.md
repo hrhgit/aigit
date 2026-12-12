@@ -61,7 +61,7 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | 反复撞在同一段，多半是一张清单或一个大函数 | 拆文件没用。清单一项一行、按名字排，能按目录收集就不手写；大函数拆开 |
 | 散在各处 | 按主题拆文件 |
 
-**怎么再试合。** 两个改动撞上，拿两边最新的版本；和主干撞，拿这个改动最新的版本和现在的主干。基础是两边的 `git merge-base`，用 `git merge-file --diff3` 合，缺的一边当空文件。冲突标记全是两边只插了几行（基础那段是空的）、最后一段后面没别的了，算“末尾”；所有标记上面最近的一行提纲（见下面“出任务”）是同一行，这一次算撞在这一段，最近几天同一段撞过两次以上才算“反复撞在同一段”，只撞过一次的算散的；别的算“散在各处”。合不出冲突标记的（主干已经变了这类）只计数，不归类。“多半撞在哪”取次数最多的一类，一样多时按末尾、同一段、散的先后。
+**怎么再试合。** 两个改动撞上，拿两边最新的版本；和主干撞，拿这个改动最新的版本和现在的主干。基础是两边的 `git merge-base`，用 `git merge-file --diff3` 合，缺的一边当空文件。冲突标记全是两边只插了几行（基础那段是空的）、最后一段后面没别的了，算“末尾”；所有标记上面最近的一行提纲（见下面“出任务”）是同一行，这一次算撞在这一段，最近几天同一段撞过两次以上才算“反复撞在同一段”，不同段各撞一次（至少两处）或单次冲突跨多段才算“散在各处”，单段只撞过一次不标成“散在各处”。合不出冲突标记的（主干已经变了这类）只计数，不归类。“多半撞在哪”取次数最多的一类，一样多时按末尾、同一段、散的先后。未过提醒线且行数很小（默认源码少于 100 行、文档少于 50 行，若配置了更小的提醒/上限线则按该线）的文件不建议“按主题拆文件”：末尾追加类只提示 `merge=union`，其余按“文件不大、不用按主题拆”给出一致说法。
 
 另外单独数一类：两边都只是在同一处插了几行，没删也没改别的。git 的合并把这种当冲突。它要是占了大头，再商量改合并规则、让两段都留下。那要动内核唯一的合并规则，顺序要紧的地方（比如一串按先后判断的条件）还会悄悄合错，所以先数清楚。
 
@@ -73,7 +73,7 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 
 拆代码要懂代码：哪些放在一起，引用和可见性怎么改，测试还得全过。这是模型的事，这一层不另起 AI。拆本身又最容易撞：它重写整个文件，和所有正在改这个文件的改动撞上；落地以后，三方合并也跟不上挪进别的文件的代码，那些改动没法自动合过去。所以插件只做拆之外的事：
 
-- **挑时机。** 榜上的文件，此刻没有在途的改动碰它，就标“现在适合拆”；有的话，列出是哪几个改动。
+- **挑时机。** 榜上真正建议拆的文件（`suggest_split: true`；判“拆文件没用”、小文件或仅过了提醒线未撞过的不算），此刻没有在途的改动碰它，才标“现在适合拆”；有在途改动碰它时列出是哪几个改动。
 - **出任务。** `aigit bigfile task <文件>` 打印一份拆分任务：哪个文件、多少行、为什么热（撞上几次、多半撞在哪）、文件的提纲（文档的标题、代码里顶格写的定义）、撞得多的段落；要求只挪代码不改行为、测试数不变、单独做一次改动。怎么分由接任务的 agent 定，负责人交给哪个 agent 都行。
 - **拆完帮在途的改动跟上（以后再做）。** 拆的改动落地时，还有改动在碰旧文件，就告诉它原来那段现在在哪个新文件里。按文字找，不用 AI。
 
@@ -87,7 +87,7 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | `aigit bigfile task <文件>` | 主干上这个文件的拆分任务 |
 | `aigit-bigfile on-event` | 由 aigit 叫：认 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`landed`、`main_advanced`、`closed`，别的跳过 |
 
-都可以加 `--json`。`status --json` 的字段：`installed`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`alarms`（总是空数组）、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 为 `dir_gone`/`dir_unknown`/`no_agent`/`tell_failed`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
+都可以加 `--json`。`status --json` 的字段：`installed`、`registration`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`alarms`（总是空数组）、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 为 `dir_gone`/`dir_unknown`/`no_agent`/`tell_failed`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`suggest_split`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
 
 **提纲**：文档是 Markdown 的 `#` 标题、AsciiDoc 的 `=` 标题、下面画线的 reStructuredText 标题；代码是顶格写的行，去掉收尾的括号、注释、`#` 开头的、引用（`use`、`import`、`from`、`package`）。
 

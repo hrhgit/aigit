@@ -386,3 +386,202 @@ fn help_matches_setup_register_config() {
         .collect();
     assert!(leftover.is_empty(), "remove left setup keys: {leftover:?}");
 }
+
+#[test]
+fn skip_only_header_no_skip_no_only_and_check_missing_hint() {
+    let env = Env::new("skip-restore");
+
+    // 0. --help 写清 --no-skip / --no-only 与增删示例。
+    let help = env.setup_plain(&env.repo.repo, &["--help"]);
+    assert_eq!(help.code, 0, "{} {}", help.out, help.err);
+    assert!(help.out.contains("--no-skip"), "{}", help.out);
+    assert!(help.out.contains("--no-only"), "{}", help.out);
+
+    // 1. 首次装完，开头一行不含 --skip / --only。
+    let r1 = env.setup_plain(&env.repo.repo, &[]);
+    assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    let first_line = r1.out.lines().next().unwrap_or("");
+    assert!(
+        !first_line.contains("--skip") && !first_line.contains("--only"),
+        "{first_line}"
+    );
+
+    // 2. 单独卸载 bigfile（不改 aigit-setup.*），--check 失败并同时给出补齐与 --skip bigfile 两条路。
+    env.repo.aigit(&env.repo.repo, &["bigfile", "uninstall"]);
+    assert_ne!(
+        env.repo
+            .git_try(&env.repo.repo, &["config", "aigit-setup.skip"])
+            .code,
+        0,
+        "bigfile uninstall 不得改写 aigit-setup.skip"
+    );
+    let chk_plain = env.setup_plain(&env.repo.repo, &["--check"]);
+    assert_eq!(chk_plain.code, 1, "{}", chk_plain.out);
+    assert!(
+        chk_plain.out.contains("运行 aigit setup 补齐")
+            && chk_plain.out.contains("aigit setup --skip bigfile"),
+        "--check 缺少两条路提示：\n{}",
+        chk_plain.out
+    );
+
+    // 3. 用 --skip bigfile 跳过后，重跑 setup 与 --check 开头一行都照实写出 --skip bigfile。
+    assert_eq!(env.setup(&["--skip", "bigfile"]).code, 0);
+    let rerun_plain = env.setup_plain(&env.repo.repo, &[]);
+    assert_eq!(
+        rerun_plain.code, 0,
+        "{} {}",
+        rerun_plain.out, rerun_plain.err
+    );
+    assert!(
+        rerun_plain
+            .out
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("--skip bigfile"),
+        "setup 开头一行应显示 --skip bigfile：\n{}",
+        rerun_plain.out
+    );
+    let chk_skip = env.setup_plain(&env.repo.repo, &["--check"]);
+    assert_eq!(chk_skip.code, 0, "{}", chk_skip.out);
+    assert!(
+        chk_skip
+            .out
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("--skip bigfile"),
+        "--check 开头一行应显示 --skip bigfile：\n{}",
+        chk_skip.out
+    );
+
+    // 4. --no-skip 清除记住的 skip 并把 bigfile 装回来。
+    let restored = env.setup(&["--no-skip"]);
+    assert_eq!(restored.code, 0, "{} {}", restored.out, restored.err);
+    assert_eq!(step_status(&restored.json, "plugin:bigfile"), Some("done"));
+    assert!(restored.json.get("skip").is_none(), "{}", restored.out);
+    assert_ne!(
+        env.repo
+            .git_try(&env.repo.repo, &["config", "aigit-setup.skip"])
+            .code,
+        0
+    );
+
+    // 5. --only 写入后开头一行显示 --only，--no-only 恢复默认清单。
+    let only_run = env.setup_plain(&env.repo.repo, &["--only", "agent,test"]);
+    assert_eq!(only_run.code, 0, "{} {}", only_run.out, only_run.err);
+    assert!(
+        only_run
+            .out
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("--only agent,test"),
+        "{}",
+        only_run.out
+    );
+    let cleared_only = env.setup(&["--no-only"]);
+    assert_eq!(
+        cleared_only.code, 0,
+        "{} {}",
+        cleared_only.out, cleared_only.err
+    );
+    assert!(
+        cleared_only.json.get("only").is_none(),
+        "{}",
+        cleared_only.out
+    );
+    assert_eq!(env.setup(&["--check"]).code, 0);
+}
+
+#[test]
+fn plugin_remove_mergedriver_is_caught_by_check_and_cleaned_by_skip() {
+    let env = Env::new("mergedriver-partial");
+    assert_eq!(env.setup(&[]).code, 0);
+
+    // `aigit plugin remove mergedriver` 只撤内核插件点，留下 merge.* 配置。
+    env.repo
+        .aigit(&env.repo.repo, &["plugin", "remove", "mergedriver"]);
+
+    let chk_json = env.setup(&["--check"]);
+    assert_eq!(chk_json.code, 1, "{}", chk_json.out);
+    assert_eq!(chk_json.json["ok"], false);
+    let md = chk_json.json["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "mergedriver")
+        .unwrap();
+    assert_eq!(md["ok"], false, "{md}");
+    assert_eq!(md["registered"], false, "{md}");
+    assert_eq!(md["missing_points"], serde_json::json!(["aigit.status"]));
+
+    let chk_txt = env.setup_plain(&env.repo.repo, &["--check"]);
+    assert_eq!(chk_txt.code, 1);
+    assert!(
+        chk_txt.out.contains("aigit.status")
+            && chk_txt.out.contains("aigit setup --skip mergedriver"),
+        "{}",
+        chk_txt.out
+    );
+
+    // 按提示运行 `--skip mergedriver` 时必须彻底清掉残留的 merge.default / driver 配置。
+    let skip_md = env.setup(&["--skip", "mergedriver"]);
+    assert_eq!(skip_md.code, 0, "{} {}", skip_md.out, skip_md.err);
+    assert_eq!(
+        step_status(&skip_md.json, "uninstall:mergedriver"),
+        Some("done")
+    );
+    assert_ne!(
+        env.repo
+            .git_try(&env.repo.repo, &["config", "--get", "merge.default"])
+            .code,
+        0,
+        "残留 merge.default 应已清干净"
+    );
+    assert_eq!(env.setup(&["--check"]).code, 0);
+}
+
+#[test]
+fn init_in_non_git_and_empty_repo_discloses_git_init_and_empty_commit() {
+    let env = Env::empty("init-disclose");
+
+    // 1. 非 git 目录：dry-run 与实际 setup 都明说自动新建 git 仓库和初始空提交。
+    let nogit = env.repo.root.join("nogit");
+    std::fs::create_dir_all(&nogit).unwrap();
+    let dry_nogit = env.setup_plain(&nogit, &["--dry-run"]);
+    assert_eq!(dry_nogit.code, 0, "{} {}", dry_nogit.out, dry_nogit.err);
+    assert!(
+        dry_nogit.out.contains("新建 git 仓库") && dry_nogit.out.contains("初始空提交"),
+        "{}",
+        dry_nogit.out
+    );
+    let run_nogit = env.setup_plain(&nogit, &[]);
+    assert_eq!(run_nogit.code, 0, "{} {}", run_nogit.out, run_nogit.err);
+    assert!(
+        run_nogit.out.contains("已自动新建 git 仓库")
+            && run_nogit.out.contains("分支 ")
+            && run_nogit.out.contains("初始空提交"),
+        "{}",
+        run_nogit.out
+    );
+
+    // 2. 空 git 仓库（有 git 但尚无提交）：明说自动创建初始空提交和分支名。
+    let empty = env.repo.root.join("empty-git");
+    std::fs::create_dir_all(&empty).unwrap();
+    env.repo.git(&empty, &["init", "-q", "-b", "main"]);
+    let dry_empty = env.setup_plain(&empty, &["--dry-run"]);
+    assert_eq!(dry_empty.code, 0, "{} {}", dry_empty.out, dry_empty.err);
+    assert!(
+        dry_empty.out.contains("分支 main") && dry_empty.out.contains("初始空提交"),
+        "{}",
+        dry_empty.out
+    );
+    let run_empty = env.setup_plain(&empty, &[]);
+    assert_eq!(run_empty.code, 0, "{} {}", run_empty.out, run_empty.err);
+    assert!(
+        run_empty.out.contains("分支 main") && run_empty.out.contains("初始空提交"),
+        "{}",
+        run_empty.out
+    );
+}

@@ -20,6 +20,8 @@ pub struct RemoveOpts {
     pub role: Option<Role>,
     pub only: Option<Vec<String>>,
     pub skip: Option<Vec<String>>,
+    pub no_only: bool,
+    pub no_skip: bool,
     pub global: bool,
     pub dry_run: bool,
     pub purge: bool,
@@ -59,8 +61,12 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
     let resolved = config::resolve(
         &saved,
         opts.role,
-        opts.only.as_deref(),
-        opts.skip.as_deref(),
+        config::FilterArgs {
+            only: opts.only.as_deref(),
+            skip: opts.skip.as_deref(),
+            no_only: opts.no_only,
+            no_skip: opts.no_skip,
+        },
     )?;
     let partial = opts.only.is_some() || opts.skip.is_some();
     let mode = if opts.dry_run {
@@ -69,6 +75,8 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
         RunMode::Remove
     };
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
+    report.only = resolved.only.clone();
+    report.skip = resolved.skip.clone();
 
     let plan = build_remove_plan(&ctx, &saved, &resolved, opts, partial)?;
 

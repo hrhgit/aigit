@@ -13,7 +13,8 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "aigit-setup",
     version,
-    about = "一条命令把仓库的中心、插件和 agent 宿主 hook 配好"
+    about = "一条命令把仓库的中心、插件和 agent 宿主 hook 配好",
+    after_help = "管理托管插件清单：\n  去掉一个插件：aigit setup --skip <插件>（如 aigit setup --skip bigfile）\n  装回跳过的插件：aigit setup --no-skip（清除 --only 用 aigit setup --no-only）"
 )]
 struct Cli {
     #[command(flatten)]
@@ -31,13 +32,21 @@ struct Cli {
     #[arg(long = "machine-name", value_name = "名", conflicts_with_all = ["check", "remove"])]
     machine_name: Option<String>,
 
-    /// 只装这些插件（逗号分隔或重复传入；与 --skip 互斥）
-    #[arg(long, value_delimiter = ',', conflicts_with = "skip")]
+    /// 只装这些插件（逗号分隔或重复传入；与 --skip 互斥；清除用 --no-only）
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["skip", "no_only"])]
     only: Option<Vec<String>>,
 
-    /// 跳过这些插件（逗号分隔或重复传入；与 --only 互斥）
-    #[arg(long, value_delimiter = ',', conflicts_with = "only")]
+    /// 跳过这些插件（逗号分隔或重复传入；与 --only 互斥；装回用 --no-skip）
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["only", "no_skip"])]
     skip: Option<Vec<String>>,
+
+    /// 清除记住的 --only 清单，恢复默认插件列表
+    #[arg(long = "no-only", conflicts_with = "only")]
+    no_only: bool,
+
+    /// 清除记住的 --skip 清单，把之前跳过的插件装回来
+    #[arg(long = "no-skip", conflicts_with = "skip")]
+    no_skip: bool,
 
     /// 把 agent 宿主 hook 装到用户全局（或从用户全局卸掉）；默认只改本仓库
     #[arg(long = "global")]
@@ -122,6 +131,8 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             role: cli.role,
             only: cli.only.clone(),
             skip: cli.skip.clone(),
+            no_only: cli.no_only,
+            no_skip: cli.no_skip,
             global: cli.global_scope,
         })?;
         cli.global.say(
@@ -138,6 +149,8 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
                 role: cli.role,
                 only: cli.only.clone(),
                 skip: cli.skip.clone(),
+                no_only: cli.no_only,
+                no_skip: cli.no_skip,
                 global: cli.global_scope,
                 dry_run: cli.dry_run,
                 purge: cli.purge,
@@ -155,6 +168,8 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             role: cli.role,
             only: cli.only.clone(),
             skip: cli.skip.clone(),
+            no_only: cli.no_only,
+            no_skip: cli.no_skip,
             global: cli.global_scope,
             dry_run: cli.dry_run,
             main_branch: cli.main.clone(),

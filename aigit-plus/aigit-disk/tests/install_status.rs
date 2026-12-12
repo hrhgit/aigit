@@ -68,6 +68,24 @@ fn install_uninstall_idempotent_and_subscribes_events() {
     let r = lab.run(&lab.repo(), &["--json", "disk", "install"], None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(r.json["changed"], true);
+
+    // 只撤掉 aigit.status：status 必须报登记不全并指出缺少 aigit.status 与补齐命令。
+    lab.aigit(&lab.repo(), &["plugin", "remove", "disk", "--status"]);
+    let partial = lab.disk(&["status", "--json"]).json;
+    assert_eq!(partial["installed"], false, "{partial}");
+    assert_eq!(partial["registration"]["any"], true, "{partial}");
+    assert_eq!(
+        partial["registration"]["missing"],
+        json!(["aigit.status"]),
+        "{partial}"
+    );
+    let partial_txt = lab.disk(&["status"]).out;
+    assert!(
+        partial_txt.contains("登记不全")
+            && partial_txt.contains("aigit.status")
+            && partial_txt.contains("aigit disk install"),
+        "{partial_txt}"
+    );
 }
 
 #[test]
@@ -158,5 +176,41 @@ fn invalid_config_fails_with_config_error_code() {
             "error must name key and value: {msg}"
         );
         lab.config_unset(key);
+    }
+}
+
+#[test]
+fn du_hides_skipped_procs_note_by_default_and_keeps_it_in_verbose_and_json() {
+    let lab = Lab::new("du-verbose");
+    let plain = lab.disk(&["du"]);
+    assert_eq!(plain.code, 0, "{} {}", plain.out, plain.err);
+    assert!(
+        !plain.out.contains("无权限访问的进程"),
+        "默认 du 文本不应打印无权限进程提示：\n{}",
+        plain.out
+    );
+
+    let verbose = lab.disk(&["du", "--verbose"]);
+    assert_eq!(verbose.code, 0, "{} {}", verbose.out, verbose.err);
+    let json_res = lab.disk(&["du", "--json"]);
+    assert_eq!(json_res.code, 0, "{} {}", json_res.out, json_res.err);
+    assert!(json_res.json["notes"].is_array(), "{}", json_res.out);
+    if let Some(n) = json_res.json["skipped_procs"].as_u64()
+        && n > 0
+    {
+        assert!(
+            json_res.json["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains("无权限访问的进程"))),
+            "--json 的 notes 应照实带出跳过的无权限进程数：{}",
+            json_res.out
+        );
+        assert!(
+            verbose.out.contains("无权限访问的进程"),
+            "--verbose 文本应照实打印跳过的无权限进程数：\n{}",
+            verbose.out
+        );
     }
 }

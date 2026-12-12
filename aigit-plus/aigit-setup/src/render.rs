@@ -1,9 +1,21 @@
 //! 给人看的中文终端输出：清晰列出每一步、跳过原因、失败位置与修复方式。
 
 use crate::check::{CheckReport, VersionStatus};
-use crate::config::Role;
+use crate::config::{Plugin, Role};
 use crate::notices;
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus};
+
+fn format_filter_suffix(only: Option<&[Plugin]>, skip: Option<&[Plugin]>) -> String {
+    if let Some(list) = only.filter(|l| !l.is_empty()) {
+        let names: Vec<&str> = list.iter().map(|p| p.as_str()).collect();
+        format!("，--only {}", names.join(","))
+    } else if let Some(list) = skip.filter(|l| !l.is_empty()) {
+        let names: Vec<&str> = list.iter().map(|p| p.as_str()).collect();
+        format!("，--skip {}", names.join(","))
+    } else {
+        String::new()
+    }
+}
 
 /// 渲染 `aigit setup` / `--dry-run` / `--remove` 的终端文本。
 pub fn render_run(r: &RunReport) -> String {
@@ -13,25 +25,26 @@ pub fn render_run(r: &RunReport) -> String {
     } else {
         "本仓库"
     };
+    let filter_suffix = format_filter_suffix(r.only.as_deref(), r.skip.as_deref());
     let remote_suffix = match &r.remote {
         Some(rem) => format!("，远端：{rem}"),
         None => String::new(),
     };
     let title = match r.mode {
         RunMode::Setup => format!(
-            "aigit setup（角色：{}，宿主范围：{scope}{remote_suffix}）",
+            "aigit setup（角色：{}，宿主范围：{scope}{filter_suffix}{remote_suffix}）",
             r.role.as_str()
         ),
         RunMode::DryRun => format!(
-            "aigit setup --dry-run（预览，不动手；角色：{}，宿主范围：{scope}{remote_suffix}）",
+            "aigit setup --dry-run（预览，不动手；角色：{}，宿主范围：{scope}{filter_suffix}{remote_suffix}）",
             r.role.as_str()
         ),
         RunMode::Remove => format!(
-            "aigit setup --remove（角色：{}，宿主范围：{scope}）",
+            "aigit setup --remove（角色：{}，宿主范围：{scope}{filter_suffix}）",
             r.role.as_str()
         ),
         RunMode::RemoveDryRun => format!(
-            "aigit setup --remove --dry-run（预览，不动手；角色：{}，宿主范围：{scope}）",
+            "aigit setup --remove --dry-run（预览，不动手；角色：{}，宿主范围：{scope}{filter_suffix}）",
             r.role.as_str()
         ),
     };
@@ -166,8 +179,9 @@ pub fn render_check(r: &CheckReport) -> String {
         .configured_role
         .map(Role::as_str)
         .unwrap_or("未写入配置，按默认");
+    let filter_suffix = format_filter_suffix(r.only.as_deref(), r.skip.as_deref());
     lines.push(format!(
-        "aigit setup --check（角色：{}，配置：{cfg_role}，宿主范围：{scope}）",
+        "aigit setup --check（角色：{}，配置：{cfg_role}，宿主范围：{scope}{filter_suffix}）",
         r.role.as_str()
     ));
 

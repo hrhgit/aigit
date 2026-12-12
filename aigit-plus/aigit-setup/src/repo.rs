@@ -173,6 +173,81 @@ pub fn inspect_center(ctx: &RepoContext) -> CenterState {
     }
 }
 
+/// 运行 `aigit init` 之前的只读预检，用于判断 `aigit init` 是否会新建 git 仓库或补建初始空提交。
+#[derive(Debug, Clone)]
+pub struct InitPrecheck {
+    pub git_repo: bool,
+    pub has_target_commit: bool,
+    pub target_branch: Option<String>,
+}
+
+/// 探测运行 `aigit init` 之前是否已有 git 仓库、目标分支名以及目标分支是否已有提交。
+pub fn inspect_init_precheck(ctx: &RepoContext, main_branch: Option<&str>) -> InitPrecheck {
+    let Some(g) = &ctx.git else {
+        return InitPrecheck {
+            git_repo: false,
+            has_target_commit: false,
+            target_branch: main_branch.map(str::to_string),
+        };
+    };
+    let head_branch = g
+        .run(&["symbolic-ref", "--quiet", "HEAD"])
+        .ok()
+        .filter(|o| o.code == 0)
+        .and_then(|o| o.text().strip_prefix("refs/heads/").map(str::to_string));
+    let target_branch = main_branch
+        .map(str::to_string)
+        .or_else(|| {
+            g.config("aigit.main")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or(head_branch);
+    let has_target_commit = match &target_branch {
+        Some(b) => g
+            .commit(&format!("refs/heads/{b}"))
+            .ok()
+            .flatten()
+            .is_some(),
+        None => g.commit("HEAD").ok().flatten().is_some(),
+    };
+    InitPrecheck {
+        git_repo: true,
+        has_target_commit,
+        target_branch,
+    }
+}
+
+/// 生成 `aigit init` 完成后的补充说明（新建了 git 仓库或补建了初始空提交时照实说清）。
+pub fn format_init_note(
+    precheck: &InitPrecheck,
+    branch: Option<&str>,
+    commit: Option<&str>,
+) -> Option<String> {
+    let branch = branch
+        .filter(|s| !s.is_empty())
+        .or(precheck.target_branch.as_deref());
+    let short = commit.map(aigit_plugin_kit::short_id);
+    if !precheck.git_repo {
+        Some(match (branch, short) {
+            (Some(b), Some(c)) => format!("已自动新建 git 仓库（分支 {b}）并创建初始空提交 {c}"),
+            (Some(b), None) => format!("已自动新建 git 仓库（分支 {b}）并创建初始空提交"),
+            (None, Some(c)) => format!("已自动新建 git 仓库并创建初始空提交 {c}"),
+            (None, None) => "已自动新建 git 仓库并创建初始空提交".into(),
+        })
+    } else if !precheck.has_target_commit {
+        Some(match (branch, short) {
+            (Some(b), Some(c)) => format!("分支 {b} 尚无提交，已自动创建初始空提交 {c}"),
+            (Some(b), None) => format!("分支 {b} 尚无提交，已自动创建初始空提交"),
+            (None, Some(c)) => format!("当前分支尚无提交，已自动创建初始空提交 {c}"),
+            (None, None) => "当前分支尚无提交，已自动创建初始空提交".into(),
+        })
+    } else {
+        None
+    }
+}
+
 /// 运行 `aigit init [--main <分支>] --json`。
 pub fn run_init(dir: &Path, main_branch: Option<&str>) -> Result<Value> {
     let mut args = vec!["init"];

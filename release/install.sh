@@ -337,18 +337,34 @@ ensure_path() {
     if [ "$NO_MODIFY_PATH" -eq 1 ]; then
         if [ "$rc_file" = "$profile_file" ]; then printf '已指定 --no-modify-path，未修改 shell 启动文件（%s）。\n' "$profile_file"
         else printf '已指定 --no-modify-path，未修改 shell 启动文件（%s、%s）。\n' "$rc_file" "$profile_file"; fi
-        printf '如需加入 PATH，请手动添加：%s\n' "$rc_line"
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '如需加入 PATH，请手动添加：%s\n' "$rc_line"
+        fi
         return 0
     fi
     append_path_line "$rc_file" "$rc_line" "$bin_dir" "$display_bin"
     if [ "$rc_file" != "$profile_file" ]; then append_path_line "$profile_file" "$posix_line" "$bin_dir" "$display_bin"; fi
-    if [ "$DRY_RUN" -eq 0 ]; then
-        case ":${PATH:-}:" in
-            *":$bin_dir:"*) ;;
-            *)
-                printf '新开终端后生效；图形界面或 IDE 启动的宿主（Claude Code、agy 等）需重新登录或重启宿主。\n'
-                printf '当前终端可立即执行：%s\n' "$rc_line" ;;
-        esac
+}
+
+print_next_steps() {
+    bin_dir="$INSTALL_ROOT/current/bin"
+    if [ "$bin_dir" = "$HOME/.local/aigit/current/bin" ]; then display_bin='$HOME/.local/aigit/current/bin'; else display_bin="$bin_dir"; fi
+    rc_file="$(detect_shell_rc)"
+    profile_file="$HOME/.profile"
+    if [ "$(basename "${SHELL:-sh}")" = "fish" ]; then cur_cmd="fish_add_path \"$display_bin\""; else cur_cmd="export PATH=\"$display_bin:\$PATH\""; fi
+    in_path=0
+    case ":${PATH:-}:" in *":$bin_dir:"*) in_path=1 ;; esac
+    if [ "$in_path" -eq 1 ]; then
+        printf '下一步：在目标仓库目录里运行 aigit setup（初始化中心、安装插件并自动接入 hosts/ 里的宿主 hook）。\n'
+    elif [ "$NO_MODIFY_PATH" -eq 1 ]; then
+        if [ "$rc_file" = "$profile_file" ]; then files="$profile_file"; else files="$rc_file 和 $profile_file"; fi
+        printf '下一步：\n'
+        printf '  1. 加入 PATH：当前终端先执行 %s（持久生效请添加到 %s）\n' "$cur_cmd" "$files"
+        printf '  2. 在目标仓库目录里运行 aigit setup（初始化中心、安装插件并自动接入 hosts/ 里的宿主 hook）。\n'
+    else
+        printf '下一步：\n'
+        printf '  1. 生效 PATH：新开终端（图形界面或 IDE 启动的宿主需重新登录或重启宿主），或在当前终端先执行：%s\n' "$cur_cmd"
+        printf '  2. 在目标仓库目录里运行 aigit setup（初始化中心、安装插件并自动接入 hosts/ 里的宿主 hook）。\n'
     fi
 }
 
@@ -410,7 +426,7 @@ fi
 # 路径二：仅指定 --version 且该版本已安装（无 --from、无 --force）
 if [ -z "$FROM" ] && [ -n "$REQ_VERSION" ] && [ "$FORCE" -eq 0 ] && is_installed_ver "$REQ_VERSION"; then
     cur="$(current_version || true)"
-    if [ "$cur" = "$REQ_VERSION" ]; then printf '版本 %s 已是当前版本，无需改动。\n' "$REQ_VERSION"; ensure_path; exit 0; fi
+    if [ "$cur" = "$REQ_VERSION" ]; then printf '版本 %s 已是当前版本，无需改动。\n' "$REQ_VERSION"; ensure_path; print_next_steps; exit 0; fi
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] 版本 %s 已安装在 %s/%s，将直接切换（不重新下载）\n' "$REQ_VERSION" "$INSTALL_ROOT" "$REQ_VERSION"
         atomic_switch_current "$REQ_VERSION"; ensure_path; exit 0
@@ -421,6 +437,7 @@ if [ -z "$FROM" ] && [ -n "$REQ_VERSION" ] && [ "$FORCE" -eq 0 ] && is_installed
     ensure_path
     printf '已切换到已安装版本 %s。\n' "$REQ_VERSION"
     report_removed_bins "$cur" "$REQ_VERSION" "$removed_bins"
+    print_next_steps
     exit 0
 fi
 
@@ -524,7 +541,7 @@ if [ -n "$INFERRED_VER" ]; then
     cur="$(current_version || true)"
     if [ "$FORCE" -eq 0 ] && [ "$cur" = "$INFERRED_VER" ] && is_installed_ver "$INFERRED_VER"; then
         printf '版本 %s 已是当前版本，无需改动。\n' "$INFERRED_VER"
-        ensure_path; exit 0
+        ensure_path; print_next_steps; exit 0
     fi
 fi
 
@@ -555,7 +572,7 @@ validate_version "$VERSION"
 cur="$(current_version || true)"
 if [ "$FORCE" -eq 0 ] && [ "$cur" = "$VERSION" ] && is_installed_ver "$VERSION"; then
     printf '版本 %s 已是当前版本，无需改动。\n' "$VERSION"
-    ensure_path; exit 0
+    ensure_path; print_next_steps; exit 0
 fi
 
 for f in "$EXTRACTED_ROOT/bin"/*; do
@@ -593,3 +610,4 @@ ensure_path
 printf '已安装 aigit %s 到 %s（current -> %s）。\n' "$VERSION" "$DEST_DIR" "$VERSION"
 report_removed_bins "$PREV_VER" "$VERSION" "$REMOVED_BINS"
 if [ -d "$DEST_DIR/hosts" ]; then printf '各家宿主插件包位于：%s/current/hosts/\n' "$INSTALL_ROOT"; fi
+print_next_steps

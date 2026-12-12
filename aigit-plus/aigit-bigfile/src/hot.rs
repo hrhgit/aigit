@@ -1,8 +1,8 @@
 //! 热点：撞上时再试合一次，看冲突标记落在哪一段，归类；按文件数热度。
 
 use crate::aigit;
-use crate::config::Config;
-use crate::files::is_regular;
+use crate::config::{Config, Limits};
+use crate::files::{Over, is_regular};
 use crate::git::Repo;
 use crate::outline;
 use crate::state::{Hit, State, pair_key};
@@ -12,7 +12,11 @@ pub const TAIL: &str = "tail";
 pub const SAME: &str = "same";
 pub const SCATTERED: &str = "scattered";
 
-/// 每一类的改法。
+/// 默认口径下低于该行数的文件视为小文件，不给“按主题拆文件”建议（源码 100 行、文档 50 行）。
+pub const SMALL_CODE_LINES: u64 = 100;
+pub const SMALL_DOC_LINES: u64 = 50;
+
+/// 每一类的改法（非小文件口径）。
 pub fn advice(kind: &str) -> &'static str {
     match kind {
         TAIL => {
@@ -20,6 +24,52 @@ pub fn advice(kind: &str) -> &'static str {
         }
         SAME => "拆文件没用。清单一项一行、按名字排，能按目录收集就不手写；大函数拆开",
         _ => "按主题拆文件",
+    }
+}
+
+/// 文件是否属于不值得按主题拆的小文件（已过提醒/上限线时不算小文件；阈值随更小的自定义配置收窄）。
+pub fn is_small(lines: Option<u64>, limits: Limits, is_doc: bool, over: Over) -> bool {
+    if over != Over::None {
+        return false;
+    }
+    let Some(n) = lines else {
+        return false;
+    };
+    let cap = if is_doc {
+        SMALL_DOC_LINES
+    } else {
+        SMALL_CODE_LINES
+    };
+    let threshold = Config::min_limit(limits).map_or(cap, |lim| lim.min(cap));
+    n < threshold
+}
+
+/// 统一给出改法文字以及是否推荐拆文件，保证“改法”与“现在适合拆”说法前后一致。
+pub fn decide_advice(
+    kind: Option<&'static str>,
+    over: Over,
+    lines: Option<u64>,
+    small: bool,
+    conflicts: u32,
+) -> (&'static str, bool) {
+    let on_main = lines.is_some();
+    match (kind, over) {
+        (Some(SAME), _) if small => (
+            "文件不大，拆文件没用。清单一项一行、按名字排，能按目录收集就不手写",
+            false,
+        ),
+        (Some(SAME), _) => (advice(SAME), false),
+        (Some(TAIL), _) if small => (
+            "文件不大，不用按主题拆。只往末尾加的清单文件（更新记录这类），可以在 `.gitattributes` 里写 `merge=union`，aigit 合并时照用",
+            false,
+        ),
+        (Some(TAIL), _) => (advice(TAIL), on_main),
+        (Some(SCATTERED), _) if small => ("文件不大，不用按主题拆；常撞时再理清改动分工", false),
+        (Some(_), _) => (advice(SCATTERED), on_main),
+        (None, Over::Max) => ("过了必须拆的上限，按事情拆成几个文件", on_main),
+        (None, _) if conflicts > 0 && small => ("文件不大，不用按主题拆；偶发撞上先观察", false),
+        (None, _) if conflicts > 0 => ("撞上了但归不了类，看看是不是一个文件装了几件事", false),
+        (None, _) => ("还没撞过，行数只当早期信号", false),
     }
 }
 
@@ -220,9 +270,13 @@ pub fn heat(state: &State, path: &str, since_day: i64) -> Heat {
             _ => {}
         }
     }
-    // 同一段只撞过一次的不算“反复撞在同一段”，算散的。
+    // 同一段撞过两次以上才算“反复撞在同一段”；不同段各撞一次（至少 2 处）才算“散在各处”。
+    // 只有单段单次撞上时不标“散在各处”，由上层按偶发观察处理。
     let same: u32 = regions.values().filter(|&&n| n >= 2).sum();
-    scattered += regions.values().filter(|&&n| n < 2).sum::<u32>();
+    let single_region_hits: u32 = regions.values().filter(|&&n| n < 2).sum();
+    if single_region_hits >= 2 {
+        scattered += single_region_hits;
+    }
     let kind = [(TAIL, tail), (SAME, same), (SCATTERED, scattered)]
         .into_iter()
         .filter(|(_, n)| *n > 0)

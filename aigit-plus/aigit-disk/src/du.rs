@@ -208,11 +208,8 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             })
         })
         .collect();
-    let notes = build_notes(
-        platform::is_wsl(),
-        cfg.max_size.is_some(),
-        procs.as_ref().map(|p| p.skipped),
-    );
+    let procs_skipped = procs.as_ref().map(|p| p.skipped);
+    let notes = build_notes(platform::is_wsl(), cfg.max_size.is_some(), procs_skipped);
 
     Ok(json!({
         "ok": true,
@@ -231,8 +228,17 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "untracked": total_untracked,
             "cleanable": grouped.cleanable_bytes,
         },
+        "skipped_procs": procs_skipped,
         "notes": notes,
     }))
+}
+
+pub fn format_skipped_procs_note(n: usize) -> String {
+    format!("读取进程表时跳过了 {n} 个无权限访问的进程（通常是其他用户或内核进程）")
+}
+
+pub fn is_skipped_procs_note(note: &str) -> bool {
+    note.starts_with("读取进程表时跳过了 ") && note.contains("无权限访问的进程")
 }
 
 pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<String> {
@@ -244,9 +250,7 @@ pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize
     }
     match procs_skipped {
         Some(n) if n > 0 => {
-            notes.push(format!(
-                "读取进程表时跳过了 {n} 个无权限访问的进程（通常是其他用户或内核进程）"
-            ));
+            notes.push(format_skipped_procs_note(n));
         }
         Some(_) => {}
         None => {
@@ -321,8 +325,13 @@ fn measure_ignored(wt: &WorktreeScan, exclude_paths: &[PathBuf]) -> (TreeStats, 
     (total, top)
 }
 
-/// 渲染给人看的 `du` 文字版。
+/// 渲染给人看的 `du` 文字版（默认静默跳过无权限进程的正常提示）。
 pub fn render(report: &Value) -> String {
+    render_with_verbose(report, false)
+}
+
+/// 渲染给人看的 `du` 文字版；`verbose = true` 时照实输出读取进程表跳过的无权限进程数。
+pub fn render_with_verbose(report: &Value, verbose: bool) -> String {
     let now_secs = now();
     let mut lines = Vec::new();
 
@@ -414,6 +423,9 @@ pub fn render(report: &Value) -> String {
     if let Some(notes) = report["notes"].as_array() {
         for n in notes {
             if let Some(s) = n.as_str() {
+                if !verbose && is_skipped_procs_note(s) {
+                    continue;
+                }
                 lines.push(format!("提示：{s}"));
             }
         }
@@ -448,7 +460,8 @@ fn render_cache_line(c: &Value, now_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::build_notes;
+    use super::{build_notes, render, render_with_verbose};
+    use serde_json::json;
 
     #[test]
     fn notes_report_wsl_without_max_size_and_skipped_procs() {
@@ -463,5 +476,29 @@ mod tests {
         let n3 = build_notes(false, false, None);
         assert_eq!(n3.len(), 1);
         assert!(n3[0].contains("进程表"));
+    }
+
+    #[test]
+    fn render_hides_skipped_procs_by_default_and_shows_when_verbose() {
+        let report = json!({
+            "ok": true,
+            "dirs": [],
+            "center": {"dir": "/tmp/repo/.git/aigit", "bytes": 0, "caches": []},
+            "filesystems": [],
+            "totals": {"tracked": 0, "caches": 0, "generated": 0, "ignored": 0, "untracked": 0, "cleanable": 0},
+            "skipped_procs": 41,
+            "notes": build_notes(true, false, Some(41)),
+        });
+        let normal = render(&report);
+        assert!(normal.contains("WSL"), "非进程跳过提示应保留：\n{normal}");
+        assert!(
+            !normal.contains("无权限访问的进程"),
+            "默认文本输出不应打印跳过无权限进程提示：\n{normal}"
+        );
+        let verbose = render_with_verbose(&report, true);
+        assert!(
+            verbose.contains("跳过了 41 个无权限访问的进程"),
+            "--verbose 文本输出应照实打印：\n{verbose}"
+        );
     }
 }

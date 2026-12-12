@@ -41,6 +41,27 @@ fn install_uninstall_mode_off_and_jobs_env() {
     assert!(st["alarms"].is_array(), "{st}");
     assert!(st["held"].is_array(), "{st}");
 
+    // Removing only `aigit.status` leaves partial registration; status must report it clearly.
+    lab.aigit_ok(&lab.repo(), &["plugin", "remove", "test", "--status"]);
+    let partial = lab.test_status();
+    assert_eq!(partial["installed"], false, "{partial}");
+    assert_eq!(partial["registration"]["any"], true, "{partial}");
+    assert_eq!(
+        partial["registration"]["missing"],
+        serde_json::json!(["aigit.status"]),
+        "{partial}"
+    );
+    let partial_txt = lab.test_cmd(&["status"]).out;
+    assert!(
+        partial_txt.contains("登记不全")
+            && partial_txt.contains("aigit.status")
+            && partial_txt.contains("aigit test install"),
+        "{partial_txt}"
+    );
+    let reinstall = lab.test_cmd(&["install", "--json"]);
+    assert_eq!(reinstall.code, 0);
+    assert_eq!(reinstall.json["installed"], true, "{}", reinstall.out);
+
     // Idempotent second install does not duplicate `aigit.onEvent` and reports changed=false.
     let r2 = lab.test_cmd(&["install", "--json"]);
     assert_eq!(r2.code, 0);

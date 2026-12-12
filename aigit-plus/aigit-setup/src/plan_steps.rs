@@ -221,7 +221,11 @@ pub(crate) fn make_generated_step(
     }))
 }
 
-pub(crate) fn make_init_step(center: &repo::CenterState, main_branch: Option<&str>) -> PlannedStep {
+pub(crate) fn make_init_step(
+    center: &repo::CenterState,
+    precheck: &repo::InitPrecheck,
+    main_branch: Option<&str>,
+) -> PlannedStep {
     let command = match main_branch {
         Some(b) => format!("aigit init --main {b}"),
         None => "aigit init".into(),
@@ -239,6 +243,22 @@ pub(crate) fn make_init_step(center: &repo::CenterState, main_branch: Option<&st
         && std::env::var_os("AIGIT_EXE")
             .filter(|v| !v.is_empty())
             .is_none();
+    let mut affects = Vec::new();
+    if !precheck.git_repo {
+        affects.push(".git/".into());
+    }
+    affects.push(".git/aigit/".into());
+    affects.push(".git/hooks/".into());
+    let note = if !precheck.git_repo {
+        Some("当前目录不是 git 仓库，将自动新建 git 仓库并创建初始空提交".into())
+    } else if !precheck.has_target_commit {
+        Some(match &precheck.target_branch {
+            Some(b) => format!("分支 {b} 尚无提交，将自动创建初始空提交"),
+            None => "当前分支尚无提交，将自动创建初始空提交".into(),
+        })
+    } else {
+        None
+    };
     let rec = StepRecord::simple(
         "init",
         "init",
@@ -250,7 +270,8 @@ pub(crate) fn make_init_step(center: &repo::CenterState, main_branch: Option<&st
         },
         command,
     )
-    .with_affects(vec![".git/aigit/".into(), ".git/hooks/".into()])
+    .with_affects(affects)
+    .with_note(note)
     .with_error(
         blocked.then(|| "aigit_not_found".into()),
         blocked.then(|| "PATH 上找不到程序 aigit".into()),
@@ -260,6 +281,7 @@ pub(crate) fn make_init_step(center: &repo::CenterState, main_branch: Option<&st
         record: rec,
         action: Some(Action::Init {
             main_branch: main_branch.map(str::to_string),
+            precheck: precheck.clone(),
         }),
         disclose_global: false,
     }

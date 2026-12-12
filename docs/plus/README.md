@@ -12,7 +12,12 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 （`aigit <名字> …`）、自己的 `install` 和 `uninstall`，互不依赖，单装、单拿掉都行。
 它们只经 `docs/plugins/README.md` 的接口和 aigit 来往，不改内核。
 
-公用的仓库发现、读 git 配置、调 aigit、经 `aigit plugin add|remove` 登记 `aigit.onEvent`、
+**卸载与登记核对的区分**：
+- `aigit plugin remove <名字>` 只撤内核里的插件点登记（`aigit.preLand`、`aigit.onEvent`、`aigit.status`），不动插件自己写的 git 配置或后台服务（例如 `aigit-mergedriver` 的 `merge.*` 配置仍在生效）。
+- `aigit <插件> uninstall` 才把该插件整个卸掉（连同自己的 git 配置、后台服务与插件点登记一并撤掉），但不改 `aigit-setup.*`。在用 `aigit setup` 管着插件清单的仓库里，要去掉某个插件改用 `aigit setup --skip <插件>`（装回用 `aigit setup --no-skip`，见 `setup.md`）。
+- 各插件的 `status` 经 `aigit-plugin-kit` 统一核对它应有的每一处登记（插件点、git 配置、属性文件），全部到位才报 `installed: true`，缺哪处就报哪处并给一条补齐命令（`status --json` 另给 `registration` 对象：`complete`、`any`、`present`、`missing`、`fix`）。
+
+公用的仓库发现、读 git 配置、调 aigit、经 `aigit plugin add|remove` 登记并核对各插件点、
 跨平台进程/套接字原语、命令行选项和出错格式放在库 `aigit-plugin-kit` 里，编进各插件，
 插件仍各自运行、互不依赖。
 

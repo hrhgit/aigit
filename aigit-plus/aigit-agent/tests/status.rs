@@ -344,3 +344,32 @@ fn dormant_dir_landing_rejection_stays_in_top_level_held() {
         );
     }
 }
+
+#[test]
+fn partial_plugin_remove_reports_missing_point_and_fix_command() {
+    let scene = Scene::new("status-partial-reg", &["a"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    assert_eq!(
+        scene.agent(&scene.repo, &["status", "--json"])["installed"],
+        true
+    );
+
+    scene.aigit_quiet(&scene.repo, &["plugin", "remove", "agent", "--status"]);
+    let st = scene.agent(&scene.repo, &["status", "--json"]);
+    assert_eq!(st["installed"], false, "{st}");
+    assert_eq!(st["registration"]["any"], true, "{st}");
+    assert_eq!(
+        st["registration"]["missing"],
+        serde_json::json!(["aigit.status"]),
+        "{st}"
+    );
+    assert_eq!(st["registration"]["fix"], "aigit agent install");
+
+    let txt = run_status_text(&scene, "a");
+    assert!(
+        txt.contains("登记不全")
+            && txt.contains("aigit.status")
+            && txt.contains("aigit agent install"),
+        "{txt}"
+    );
+}

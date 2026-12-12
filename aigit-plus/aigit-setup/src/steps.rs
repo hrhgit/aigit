@@ -97,6 +97,10 @@ pub struct RunReport {
     pub global: bool,
     pub changed: bool,
     pub plugins: Vec<Plugin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<Plugin>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip: Option<Vec<Plugin>>,
     pub steps: Vec<StepRecord>,
     pub failed_step: Option<String>,
     pub error: Option<String>,
@@ -123,6 +127,8 @@ impl RunReport {
             global,
             changed: false,
             plugins,
+            only: None,
+            skip: None,
             steps: Vec::new(),
             failed_step: None,
             error: None,

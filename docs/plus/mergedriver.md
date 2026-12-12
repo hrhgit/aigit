@@ -17,7 +17,7 @@ merge.default                  = aigit-mergedriver
 aigit.status                   = mergedriver
 ```
 
-`install` 不管 git 版本统一写全 `%S %X %Y`（避免 git 2.43 与 2.44+ 机器算出的 `merge_rules` 指纹不一致）；旧版 git（< 2.44）原样传进来的 `%S`/`%X`/`%Y` 驱动当成未提供标签，改用平常的默认标签（`base`/`ours`/`theirs`）。已装过旧命令的仓库重跑 `aigit mergedriver install` 即可换成新命令。驱动按名字在 PATH 上找，和别的插件一样。`install` 一律写本仓库（`--local`）配置，并经 `aigit plugin add mergedriver --status` 登记到 `aigit.status`；`merge.default` 已经是别的驱动时不动它，按来源（本地或全局/外部）给出提示并报 `taken`。`install --no-default` 只写驱动定义并登记 `aigit.status`、不动 `merge.default`，供在 `.gitattributes` 里按文件启用。`uninstall` 只撤本仓库里的 `merge.default`（只在指着它时）、`name`/`driver` 与 `aigit.status` 登记（保留 `merge.aigit-mergedriver.tool` 和已记下的日志），返回当前实际生效的 `installed` / `as_default`（若全局配置仍启用会在文字里说明）。
+`install` 不管 git 版本统一写全 `%S %X %Y`（避免 git 2.43 与 2.44+ 机器算出的 `merge_rules` 指纹不一致）；旧版 git（< 2.44）原样传进来的 `%S`/`%X`/`%Y` 驱动当成未提供标签，改用平常的默认标签（`base`/`ours`/`theirs`）。已装过旧命令的仓库重跑 `aigit mergedriver install` 即可换成新命令。驱动按名字在 PATH 上找，和别的插件一样。`install` 一律写本仓库（`--local`）配置，并经 `aigit plugin add mergedriver --status` 登记到 `aigit.status`；`merge.default` 已经是别的驱动时不动它，按来源（本地或全局/外部）给出提示并报 `taken`。`install --no-default` 只写驱动定义并登记 `aigit.status`、不动 `merge.default`，供在 `.gitattributes` 或 `info/attributes` 里按文件启用。`uninstall` 撤掉本仓库里的 `merge.default`（只在指着它时）、`name`/`driver` 与 `aigit.status` 登记（保留 `merge.aigit-mergedriver.tool` 和已记下的日志），返回当前实际生效的 `installed` / `as_default`（若全局配置仍启用会在文字里说明）。注意：`aigit plugin remove mergedriver` 只撤内核里的 `aigit.status` 登记、不撤 `merge.*` 配置，此时合并驱动仍在生效，`aigit mergedriver status` 会报“登记不全（缺少 `aigit.status`）”；要整个卸掉请用 `aigit mergedriver uninstall`。
 
 在 git 2.56 上核实过：
 
@@ -93,9 +93,10 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 
 | 字段 | 意思 |
 |---|---|
-| `installed` | 驱动已配置好（含仅按 `.gitattributes` 启用的模式） |
+| `installed` | 全部登记到位：`aigit.status` 已登记、驱动命令已配置，且 `merge.default` 指着它或 `.gitattributes` / `info/attributes` 里写了 `merge=aigit-mergedriver` |
 | `as_default` | `merge.default` 指着它且驱动已配置好 |
 | `default`、`driver`、`tool` | 这三项配置现在的值 |
+| `registration` | 经 `aigit-plugin-kit` 核对的逐项登记结果（`complete`、`any`、`present`、`missing`、`fix`）；缺哪处就列哪处 |
 | `calls` | 记了几行（驱动被叫、有冲突块的次数） |
 | `merges` | 见过几份冲突（按 `key` 去重，不算二进制） |
 | `solved`、`by_tool`、`by_inserts` | 解掉了几份，其中工具解的、内置规则解的 |

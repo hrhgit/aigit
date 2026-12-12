@@ -9,6 +9,7 @@
 
 use crate::git::Repo;
 use crate::{NAME, PLUGIN_NAME, REGISTER_POINTS, Result, err};
+use aigit_plugin_kit::aigit::{Point, RegistrationItem, RegistrationReport, RegistrationSpec};
 
 /// 默认合并驱动的那一项配置。
 pub const DEFAULT_KEY: &str = "merge.default";
@@ -38,28 +39,58 @@ pub fn driver_command() -> String {
     format!("{NAME} driver %O %A %B %L %P %S %X %Y")
 }
 
-/// 当前仓库里驱动的生效状态（综合全局与本仓库配置）。
+/// 当前仓库里驱动的生效状态（综合全局与本仓库配置以及内核插件点登记）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
-    /// 驱动命令已配置（`merge.aigit-mergedriver.driver` 非空），含仅在 `.gitattributes` 按文件启用的模式。
+    /// 全部所需登记（`aigit.status`、驱动命令与 `merge.default`/属性启用）均已到位。
     pub installed: bool,
     /// `merge.default` 指着这个驱动，且驱动命令已配置。
     pub as_default: bool,
     pub default: Option<String>,
     pub driver: Option<String>,
+    /// 经 `aigit-plugin-kit` 统一核对的逐项登记结果。
+    pub registration: RegistrationReport,
+}
+
+const MERGE_TARGET_OPTIONS: &[RegistrationItem<'static>] = &[
+    RegistrationItem::ConfigEquals {
+        key: DEFAULT_KEY,
+        value: NAME,
+    },
+    RegistrationItem::GitAttr("merge=aigit-mergedriver"),
+];
+
+const REGISTRATION_ITEMS: &[RegistrationItem<'static>] = &[
+    RegistrationItem::Point(Point::Status),
+    RegistrationItem::ConfigNonEmpty(DRIVER_KEY),
+    RegistrationItem::AnyOf {
+        label: "merge.default 或 .gitattributes / info/attributes 中的 merge=aigit-mergedriver",
+        options: MERGE_TARGET_OPTIONS,
+    },
+];
+
+/// 按统一规则核对 `mergedriver` 的全部登记（插件点、驱动命令、默认驱动或属性文件）。
+pub fn registration(repo: &Repo) -> Result<RegistrationReport> {
+    repo.check_registration(&RegistrationSpec {
+        plugin: PLUGIN_NAME,
+        items: REGISTRATION_ITEMS,
+        fix: "aigit mergedriver install",
+    })
 }
 
 /// 读取当前生效的安装状态。
 pub fn state(repo: &Repo) -> Result<State> {
     let default = repo.config("merge.default")?;
     let driver = repo.config(&driver_key())?.filter(|s| !s.trim().is_empty());
-    let installed = driver.is_some();
-    let as_default = installed && default.as_deref() == Some(NAME);
+    let registration = registration(repo)?;
+    let installed = registration.complete;
+    let as_default = driver.is_some() && default.as_deref() == Some(NAME);
     Ok(State {
         installed,
         as_default,
         default,
         driver,
+        registration,
     })
 }
 

@@ -122,6 +122,7 @@ pub struct PruneReport {
     pub no_procs_notice: bool,
     pub dirs: Vec<PruneDirEntry>,
     pub freed: u64,
+    pub skipped_procs: Option<usize>,
     pub notes: Vec<String>,
 }
 
@@ -135,20 +136,29 @@ impl PruneOutcome {
                 "expire": r.expire,
                 "dirs": r.dirs,
                 "freed": r.freed,
+                "skipped_procs": r.skipped_procs,
                 "notes": r.notes,
             }),
         }
     }
 
     pub fn render_text(&self) -> String {
+        self.render_text_with_verbose(false)
+    }
+
+    pub fn render_text_with_verbose(&self, verbose: bool) -> String {
         match self {
             Self::Busy => "aigit-disk：另一圈正在清".into(),
-            Self::Done(r) => render_report(r),
+            Self::Done(r) => render_report_with_verbose(r, verbose),
         }
     }
 }
 
 pub fn render_report(r: &PruneReport) -> String {
+    render_report_with_verbose(r, false)
+}
+
+pub fn render_report_with_verbose(r: &PruneReport, verbose: bool) -> String {
     let mut lines = Vec::new();
     if r.no_procs_notice {
         lines.push("这个系统上看不到进程，只看了写入时间、占位和改动状态".into());
@@ -195,6 +205,9 @@ pub fn render_report(r: &PruneReport) -> String {
     }
 
     for note in &r.notes {
+        if !verbose && crate::du::is_skipped_procs_note(note) {
+            continue;
+        }
         lines.push(format!("提示：{note}"));
     }
 

@@ -34,9 +34,9 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 | 命令 | 做什么 |
 |---|---|
 | `aigit disk install` / `uninstall` | 登记、撤掉 `aigit.onEvent` 和 `aigit.status`（经 `aigit plugin add disk --on-event --events version --events landed --events closed --events dir_connected --status`），别的不改 |
-| `aigit disk du [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看” |
+| `aigit disk du [-v\|--verbose] [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看”（读取进程表跳过的无权限进程属于正常状态，默认文本不出声，`-v`/`--verbose` 与 `--json` 照实给） |
 | `aigit disk clean [-n] [--now] [<工作目录>…] [--json]` | 现在清一圈，规则和自动的一样。`-n`（`--dry-run`）不拿锁、不清空 `trash/`、不动手、不写状态，按“假如清掉了”往下算线；`--now` 不等 `idle`，此刻没人在用的都清；给 `<工作目录>…` 时只动这些目录里的缓存，别的照量、照报 |
-| `aigit disk prune [-n] [--expire <时间>] [<目录>…] [--json]` | 只手动：回收满足 6 条安全条件的整个工作目录（先清缓存再 `git worktree remove`，不加 `--force`，分支留着并提示可用 `git worktree add` 找回）。`-n` 只列会删哪些、为什么留哪些，不拿锁不动手；`--expire` 收 `now` 或 `7d`/`24h` 等，不给读 `aigit-disk.pruneExpire` |
+| `aigit disk prune [-n] [--expire <时间>] [-v\|--verbose] [<目录>…] [--json]` | 只手动：回收满足 6 条安全条件的整个工作目录（先清缓存再 `git worktree remove`，不加 `--force`，分支留着并提示可用 `git worktree add` 找回）。`-n` 只列会删哪些、为什么留哪些，不拿锁不动手；`--expire` 收 `now` 或 `7d`/`24h` 等，不给读 `aigit-disk.pruneExpire` |
 | `aigit disk status [--json]` | 严格只读：不扫目录、不建目录、不建锁、不写文件，读上一圈记下的数并现算警报与剩余空间 |
 
 `aigit-disk sweep` 是内部命令（`--help` 中隐藏），由 `on-event` 在通过门槛后脱开拉起执行一圈自动清理，跑完即退出。

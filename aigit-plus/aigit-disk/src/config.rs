@@ -1,6 +1,7 @@
 //! 配置：全部在 git 的配置里（`aigit-disk.*`），每一项都有默认值；写错的值显式报错。
 
 use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err};
+use aigit_plugin_kit::aigit::{RegistrationReport, check_points_from_pairs};
 use aigit_plugin_kit::git::parse_bool;
 
 /// 默认多久没被写过算没人用（3 小时）。
@@ -108,33 +109,18 @@ impl Config {
         Self::from_pairs(&pairs)
     }
 
-    /// 一次 `git config --get-regexp` 同时读出 `aigit-disk.*`、`aigit.generated` 与是否已登记到全部钩子点（给 `status` 用）。
-    pub fn load_with_installed(repo: &Repo) -> Result<(Self, bool)> {
+    /// 一次 `git config --get-regexp` 同时读出 `aigit-disk.*`、`aigit.generated` 与全部钩子点核对结果（给 `status` 用）。
+    pub fn load_with_registration(repo: &Repo) -> Result<(Self, RegistrationReport)> {
         let pairs =
             repo.config_regexp_opt(r"^(aigit\.(onevent|status|generated)$|aigit-disk\.)")?;
-        let mut disk_pairs = Vec::new();
-        let mut on_event = false;
-        let mut on_status = false;
-        for (k, v) in pairs {
-            if k == "aigit.onevent" {
-                if v.as_deref().is_some_and(|s| s.trim() == NAME) {
-                    on_event = true;
-                }
-            } else if k == "aigit.status" {
-                if v.as_deref().is_some_and(|s| s.trim() == NAME) {
-                    on_status = true;
-                }
-            } else if k == "aigit.generated" || k.starts_with("aigit-disk.") {
-                disk_pairs.push((k, v));
-            }
-        }
+        let registration =
+            check_points_from_pairs(NAME, REGISTER_POINTS, "aigit disk install", &pairs);
+        let disk_pairs: Vec<(String, Option<String>)> = pairs
+            .into_iter()
+            .filter(|(k, _)| k == "aigit.generated" || k.starts_with("aigit-disk."))
+            .collect();
         let cfg = Self::from_pairs(&disk_pairs)?;
-        let installed = REGISTER_POINTS.iter().all(|p| match p {
-            crate::Point::OnEvent => on_event,
-            crate::Point::Status => on_status,
-            crate::Point::PreLand => false,
-        });
-        Ok((cfg, installed))
+        Ok((cfg, registration))
     }
 
     /// 从配置键值对解析 `Config`（多值项保留顺序，单值项取最后一个）。
