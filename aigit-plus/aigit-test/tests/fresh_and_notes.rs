@@ -181,6 +181,15 @@ fn status_text(lab: &Lab, dir: &std::path::Path) -> String {
     out.out
 }
 
+/// `aigit status` 文字里说明的标题行（顶格、带结论的那行）。说明正文缩进在下面，会合理地
+/// 提到别的提交（失败“源自”哪个提交）；“主干已自动并进这个目录”一类提示也会带提交号。
+/// 判断“不再提某个提交上的说明”只看标题行。
+fn note_headers(txt: &str) -> Vec<&str> {
+    txt.lines()
+        .filter(|l| !l.starts_with(' ') && (l.contains("说明") || l.contains("tests: ")))
+        .collect()
+}
+
 /// Helper: advance `refs/aigit/main` by `count` untested commits without modifying the tree.
 fn advance_untested_commits(lab: &Lab, count: usize) -> String {
     let repo = lab.repo();
@@ -260,7 +269,9 @@ fn pass_after_fail_hides_earlier_failure_even_with_untested_commits_ahead() {
 
     let txt_lag = status_text(&lab, &w);
     assert!(
-        !txt_lag.contains(&c_pass[..8])
+        note_headers(&txt_lag)
+            .iter()
+            .all(|l| !l.contains(&c_pass[..8]))
             && !txt_lag.contains("tests: pass")
             && !txt_lag.contains("lint: ok")
             && !txt_lag.contains("较早的主干提交"),
@@ -347,9 +358,11 @@ fn consecutive_failures_show_only_latest_tested_commit() {
         )),
         "must report latest failing commit c3:\n{txt}"
     );
+    // c3 的说明正文写着失败源自 c1，那是该说的；不该有的是 c1/c2 自己那几条说明。
+    let headers = note_headers(&txt);
     assert!(
-        !txt.contains(&c1[..8]) && !txt.contains(&c2[..8]),
-        "must not mention earlier failing commits c1/c2:\n{txt}"
+        headers.len() == 1 && !headers[0].contains(&c1[..8]) && !headers[0].contains(&c2[..8]),
+        "must not mention notes on earlier failing commits c1/c2:\n{txt}"
     );
 }
 
