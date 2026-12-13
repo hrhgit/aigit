@@ -48,13 +48,13 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   `hook_seq` 未前进时翻回 `Busy`，记下 `woken = {at, ok: true, why: ""}`。
 - **明确失败（`Failed`）与 4 轮上限**：清在途锁，保留待办（`wake_unconfirmed: false`）与空闲状态（可重试），记下
   `woken = {at, ok: false, why}`（在 `aigit agent status` 可见）。外部宿主在调用前即被拒（未登记、程序路径或
-  `file_stamp` 已变更、检测到 `AIGIT_AGENT_HOST_CALL` 同层递归、请求超过 4 MiB 上限）时不启动适配器，直接归
+  `file_stamp` 已变更、检测到 `AIGIT_AGENT_HOST_CALL` 同层递归、请求超过 4 MiB 上限），或进程启动失败，均归
   `Failed`；适配器正常退出（退出码 `0`）并返回合法 v1 JSON 对象 `outcome: "failed"` 时亦归 `Failed`
   （`message` 为空时由底座补非空原因）。并发重标导致连续 4 轮（`MAX_WAKE_PASSES`）仍未收敛时，清掉
   `wake_dirty` 并挂 `wake_failed` 警报。叫醒失败不影响 `tell`/`on-event` 退出码。
-- **外部宿主未确认（`Unconfirmed`）**：外部适配器一旦进入调用，只要返回 `"uncertain"`，或发生 5 秒超时（杀整个进程组）、
-  非零/异常退出（即使标准输出已打印 JSON）、返回空输出/残缺 JSON/多值/非 JSON 对象（含位置数组）/缺必填字段/
-  `version` 或 `id` 不匹配/未知 `outcome`（以及通过 `file_stamp` 后极少数 `spawn` 失败，因底层 `invoke` 不区分启动前错误，保守归此类），
+- **外部宿主未确认（`Unconfirmed`）**：外部适配器启动后，只要返回 `"uncertain"`，或发生 5 秒超时（杀整个进程组）、
+  非零/异常退出（即使标准输出已打印 JSON）、返回空输出/残缺 JSON/多值/非 JSON 对象（含位置数组）/缺少或重复必填字段/
+  `version` 或 `id` 不匹配/未知 `outcome`，
   均按 `Unconfirmed` 处理——清在途锁、**留住待办**并置 `wake_unconfirmed: true` 与 `due_next_turn: true`，
   `hook_seq` 未前进时翻回 `Busy` 并记 `woken.ok = false`（理由非空）。系统不会盲目再次启动适配器（即使并发
   `wake_dirty` 或之后重新空闲也不再自动叫醒该待办），也不会改投其他宿主或转给其他会话（在途换会话/结束时旧结果按

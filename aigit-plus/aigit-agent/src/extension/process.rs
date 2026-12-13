@@ -2,10 +2,11 @@
 
 use crate::platform::ProcessGroupChild;
 use aigit_plugin_kit::{aigit, fsutil};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ const DIAGNOSTIC_BYTES: u64 = 4096;
 
 struct Response {
     status: ExitStatus,
-    reply: Result<Value, String>,
+    reply: Result<String, String>,
     stderr: Vec<u8>,
 }
 
@@ -33,42 +34,79 @@ pub(super) fn check_nested(op: &str) -> Result<(), String> {
 /// Invoke the selected absolute program outside directory locks. The caller
 /// validates the response according to the operation's protocol.
 pub fn invoke(program: &Path, op: &str, cwd: &Path, input: &Value) -> Result<Value, String> {
-    check_nested(op)?;
-    let call = format!("{} {op}", program.display());
-    let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
-    cmd.arg(op).env(PARENT, &call);
+    invoke_typed(program, op, cwd, input).map_err(|error| match error {
+        CallError::NotStarted(why) | CallError::Started(why) => why,
+    })
+}
+
+/// After spawn we cannot assume that a failed exchange had no side effects.
+#[derive(Debug)]
+pub(super) enum CallError {
+    NotStarted(String),
+    Started(String),
+}
+
+pub(super) fn encode(input: &impl Serialize) -> Result<Vec<u8>, String> {
     let mut bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     if bytes.len() > MAX_FRAME {
-        return Err(format!("{call} 请求超过 {MAX_FRAME} 字节，请分批执行"));
+        return Err(format!("请求超过 {MAX_FRAME} 字节，请分批执行"));
     }
-    super::check_program(program)?;
-    let out = exchange(&mut cmd, bytes).map_err(|e| format!("{call}：{e}"))?;
+    Ok(bytes)
+}
+
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    // Without an object check serde accepts positional arrays as structs,
+    // including [1, true] as an acknowledgement. Deserialize into the final
+    // type directly so repeated fields cannot silently replace each other.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("需要 JSON 对象".into());
+    }
+    serde_json::from_slice(bytes).map_err(|e| format!("JSON 格式错误：{e}"))
+}
+
+pub(super) fn invoke_typed<T: DeserializeOwned>(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+    input: &impl Serialize,
+) -> Result<T, CallError> {
+    use CallError::{NotStarted, Started};
+    check_nested(op).map_err(NotStarted)?;
+    let call = format!("{} {op}", program.display());
+    let bytes = encode(input).map_err(|why| NotStarted(format!("{call} {why}")))?;
+    super::check_program(program).map_err(NotStarted)?;
+    let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
+    cmd.arg(op)
+        .env(PARENT, &call)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ProcessGroupChild::spawn(&mut cmd)
+        .map_err(|e| NotStarted(format!("{call} 启动失败：{e}")))?;
+    let out = communicate(&mut child, bytes).map_err(|e| {
+        let _ = child.kill_tree();
+        Started(format!("{call}：{e}"))
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let message = out
+        let reply = out
             .reply
-            .as_ref()
             .ok()
+            .and_then(|s| decode::<Value>(s.as_bytes()).ok());
+        let message = reply
+            .as_ref()
             .and_then(|r| r["message"].as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| stderr.trim());
-        return Err(format!("{call} 退出失败（{}）{message}", out.status));
+        return Err(Started(format!(
+            "{call} 退出失败（{}）{message}",
+            out.status
+        )));
     }
     out.reply
-        .map_err(|e| format!("{call} 的标准输出不是单个 JSON 值：{e}"))
-}
-
-fn exchange(cmd: &mut Command, data: Vec<u8>) -> io::Result<Response> {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = ProcessGroupChild::spawn(cmd)?;
-    let result = communicate(&mut child, data);
-    if result.is_err() {
-        child.kill_tree()?;
-    }
-    result
+        .and_then(|s| decode(s.as_bytes()))
+        .map_err(|why| Started(format!("{call} 的标准输出无效：{why}")))
 }
 
 fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Response> {
@@ -78,8 +116,7 @@ fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Respo
     let writer = thread::Builder::new().spawn(move || stdin.write_all(&data))?;
     let reader = thread::Builder::new().spawn(move || {
         let mut pipe = stdout;
-        let reply = read_frame(&mut pipe)
-            .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()));
+        let reply = read_frame(&mut pipe);
         // Drain any excess without allocating; the peer may be blocked writing.
         if reply.is_err() {
             let _ = io::copy(&mut pipe, &mut io::sink());
@@ -154,6 +191,15 @@ pub(super) fn read_frame(input: impl Read) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_to_spawn_cannot_have_sent_the_request() {
+        let exe = std::env::current_exe().unwrap();
+        let missing_dir = exe.join("not-a-directory");
+        let request = serde_json::json!({});
+        let err = invoke_typed::<Value>(&exe, "wake", &missing_dir, &request).unwrap_err();
+        assert!(matches!(err, CallError::NotStarted(_)), "{err:?}");
+    }
 
     #[test]
     fn trailing_bytes_cannot_hide_behind_a_valid_maximum_size_frame() {

@@ -163,8 +163,8 @@ PY
    （`address` 为上次 `wake_witness.address`，无则为 `null`。）
 3. **响应与结果**（4 字段必填，退出 `0`）：`{"version":1,"id":"demo","outcome":"delivered"|"failed"|"uncertain","message":"..."}`
    - `"delivered"`：待办标完成，撤 `wake_failed`，`hook_seq` 未变时翻 `Busy`，`woken.ok = true`。
-   - `"failed"`：保留待办与空闲态（后续可重试），`woken = {at, ok: false, why: message}`。
-   - `"uncertain"`，或非零退出/超时/格式错/版本或 `id` 不符/未知 `outcome`：按未确认（`Unconfirmed`）处理——保留待办并置 `wake_unconfirmed:true` 与 `due_next_turn:true`（**不再自动重叫**，留待下次正常 hook 送出），`hook_seq` 未变时翻 `Busy`，记 `woken.ok = false`。
+   - `"failed"` 或适配器未能启动：保留待办与空闲态（后续可重试），`woken = {at, ok: false, why: message}`。
+   - `"uncertain"`，或非零退出/超时/格式错/必填字段重复/版本或 `id` 不符/未知 `outcome`：按未确认（`Unconfirmed`）处理——保留待办并置 `wake_unconfirmed:true` 与 `due_next_turn:true`（**不再自动重叫**，留待下次正常 hook 送出），`hook_seq` 未变时翻 `Busy`，记 `woken.ok = false`。
 4. **并发与代际**：在途待办挂 **30 秒** `waking_until` 租约；回写前核对 `session_gen`、`session.id`、`ended` 与待办指纹/租约。`on-event` 多目录唤醒总预算 10 秒，连续 4 轮未收敛挂 `wake_failed` 警报。
 
 ## 7. 诊断、边界与性能取舍

@@ -75,12 +75,7 @@ fn read<T: DeserializeOwned>(what: &'static str) -> Result<T, String> {
         }
         Ok(line)
     })?;
-    // Serde accepts positional arrays for structs, including [1, true] for
-    // Ack. Only named fields in a JSON object can confirm an actual delivery.
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(format!("{what}必须是 JSON 对象"));
-    }
-    serde_json::from_slice(&bytes).map_err(|e| format!("{what}格式错误：{e}"))
+    process::decode(&bytes).map_err(|e| format!("{what}：{e}"))
 }
 
 enum ExchangeError {

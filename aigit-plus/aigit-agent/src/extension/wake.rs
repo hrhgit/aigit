@@ -1,13 +1,15 @@
 //! Reverse calls use the program observed by the original session. Registry
 //! lookup is pure. Revalidation and process I/O happen outside the state lock.
 
-use super::{invoke, process, selected};
+use super::{
+    process::{self, CallError},
+    selected,
+};
 use crate::contract::{
     CONTRACT_VERSION, HostBinding, WakeAdapter, WakeCall, WakeCapabilities, WakeOutcome,
 };
 use aigit_plugin_kit::platform;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::path::Path;
 
 struct External {
@@ -40,27 +42,17 @@ struct Response {
     message: String,
 }
 
-fn build_input(id: &str, call: &WakeCall) -> Result<Value, String> {
+fn build_input<'a>(id: &'a str, call: &WakeCall<'a>) -> Request<'a> {
     // The external wire format deliberately contains neither the internal
     // token nor a path to the base's state directory.
-    let request = Request {
+    Request {
         version: CONTRACT_VERSION,
         id,
         session: call.session,
         dir: call.dir,
         address: call.address,
         text: call.text,
-    };
-    let input =
-        serde_json::to_value(&request).map_err(|e| format!("无法编码 {id} 的唤醒请求：{e}"))?;
-    let bytes = serde_json::to_vec(&input).map_err(|e| format!("无法编码 {id} 的唤醒请求：{e}"))?;
-    if bytes.len() + 1 > process::MAX_FRAME {
-        return Err(format!(
-            "{id} wake 请求超过 {} 字节，请拆分待办后重试",
-            process::MAX_FRAME
-        ));
     }
-    Ok(input)
 }
 
 fn non_empty_reason(message: String, fallback: impl FnOnce() -> String) -> String {
@@ -71,15 +63,7 @@ fn non_empty_reason(message: String, fallback: impl FnOnce() -> String) -> Strin
     }
 }
 
-fn parse_response(id: &str, raw: Value) -> WakeOutcome {
-    // Serde also deserializes structs from positional arrays; v1 requires a JSON object.
-    if !raw.is_object() {
-        return WakeOutcome::Unconfirmed(format!("未取得 {id} 的唤醒回执：回执必须是 JSON 对象"));
-    }
-    let answer: Response = match serde_json::from_value(raw) {
-        Ok(answer) => answer,
-        Err(e) => return WakeOutcome::Unconfirmed(format!("未取得 {id} 的唤醒回执：{e}")),
-    };
+fn classify(id: &str, answer: Response) -> WakeOutcome {
     if answer.version != CONTRACT_VERSION || answer.id != id {
         return WakeOutcome::Unconfirmed("唤醒回执的版本或宿主名不匹配".into());
     }
@@ -101,9 +85,6 @@ impl WakeAdapter for External {
     }
 
     fn wake(&self, call: &WakeCall) -> WakeOutcome {
-        if let Err(why) = process::check_nested("wake") {
-            return WakeOutcome::Failed(why);
-        }
         let program = match selected(call.dir, &self.id) {
             Ok(path) => path,
             Err(why) => return WakeOutcome::Failed(why),
@@ -116,13 +97,13 @@ impl WakeAdapter for External {
                 self.id
             ));
         }
-        let input = match build_input(&self.id, call) {
-            Ok(input) => input,
-            Err(why) => return WakeOutcome::Failed(why),
-        };
-        match invoke(&program, "wake", call.dir, &input) {
-            Ok(raw) => parse_response(&self.id, raw),
-            Err(e) => WakeOutcome::Unconfirmed(format!("未取得 {} 的唤醒回执：{e}", self.id)),
+        let input = build_input(&self.id, call);
+        match process::invoke_typed(&program, "wake", call.dir, &input) {
+            Ok(answer) => classify(&self.id, answer),
+            Err(CallError::NotStarted(why)) => WakeOutcome::Failed(why),
+            Err(CallError::Started(why)) => {
+                WakeOutcome::Unconfirmed(format!("未取得 {} 的唤醒回执：{why}", self.id))
+            }
         }
     }
 }
@@ -130,7 +111,14 @@ impl WakeAdapter for External {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn parse_response(id: &str, raw: Value) -> WakeOutcome {
+        match process::decode(raw.to_string().as_bytes()) {
+            Ok(answer) => classify(id, answer),
+            Err(why) => WakeOutcome::Unconfirmed(why),
+        }
+    }
 
     #[test]
     fn parse_response_requires_v1_object_and_classifies_outcomes() {
@@ -187,7 +175,7 @@ mod tests {
 
     #[test]
     fn build_input_omits_secrets_and_rejects_oversized_frame_before_spawn() {
-        let ok = build_input(
+        let ok = serde_json::to_value(build_input(
             "demo",
             &WakeCall {
                 session: "s1",
@@ -197,7 +185,7 @@ mod tests {
                 address: Some("endpoint/demo"),
                 text: "fix tests",
             },
-        )
+        ))
         .unwrap();
         assert_eq!(
             ok,
@@ -213,7 +201,7 @@ mod tests {
         assert!(ok.get("token").is_none() && ok.get("data").is_none());
 
         let huge = "x".repeat(process::MAX_FRAME);
-        let err = build_input(
+        let err = process::encode(&build_input(
             "demo",
             &WakeCall {
                 session: "s1",
@@ -223,7 +211,7 @@ mod tests {
                 address: None,
                 text: &huge,
             },
-        )
+        ))
         .unwrap_err();
         assert!(err.contains("超过"), "{err}");
     }

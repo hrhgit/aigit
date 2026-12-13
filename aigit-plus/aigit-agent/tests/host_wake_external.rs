@@ -269,7 +269,11 @@ fn abnormal_exit_is_unconfirmed_even_with_stdout_json_and_delivers_on_next_hook(
 
 #[test]
 fn malformed_or_truncated_json_replies_are_unconfirmed_and_never_relaunch() {
-    let cases: [(&str, &[u8]); 9] = [
+    let cases: [(&str, &[u8]); 10] = [
+        (
+            "duplicate-outcome",
+            br#"{"version":1,"id":"alpha","outcome":"failed","outcome":"delivered","message":"ok"}"#,
+        ),
         (
             "truncated",
             br#"{"version":1,"id":"alpha","outcome":"deliv"#,
