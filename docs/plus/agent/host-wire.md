@@ -38,6 +38,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 |---|---|---|---|
 | `version` | `u32` | **必填** | 须为 `1` |
 | `event` | object | **必填** | 见下表；`event.host` 须等于 `<id>`，`event.raw` 须省略或 `null` |
+| `caller_file` | `{a:u64,b:u64}` | 可省略 | 调用进程自己的程序文件标识，Unix 为设备号和 inode，Windows 为卷号和文件索引。Rust 客户端自动提供。底座在接收事件前与登记路径的当前文件核对，防止升级时旧进程被当成新程序。未提供时只核对登记路径和底座观察到的文件，无法识别启动与读取请求之间切换的旧调用者 |
 | `wake` | object | `{can_wake:false,checks_idle:false}` | 本会话反向叫醒能力，写入 `session.binding` |
 | `replies` | object | `{context:false,deny:false,continue:false}` | 本次 hook 能承接的回复种类（`nothing` 恒允许） |
 | `before_model` | `bool` | `false` | 宿主是否在工具批间发 `before_model`（影响占位回收/升格） |

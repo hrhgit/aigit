@@ -32,6 +32,33 @@ impl Host<'_> {
 }
 
 #[test]
+fn stale_caller_cannot_claim_a_replaced_programs_session() {
+    let scene = Scene::new("wire-replaced-caller", &["a"]);
+    let host = Host::new(&scene, "a", "alpha");
+    let file = || json!(aigit_plugin_kit::platform::file_identity(&host.program).unwrap());
+    let mut start = host.request("session_start");
+    start["caller_file"] = file();
+    host.response(&start, true);
+    fs::rename(&host.program, host.program.with_extension("old")).unwrap();
+    fs::copy(host.program.with_extension("old"), &host.program).unwrap();
+    let mut current = start.clone();
+    current["caller_file"] = file();
+    assert_ne!(current["caller_file"], start["caller_file"]);
+    host.response(&current, true);
+    host.send("new", "only for the new program");
+    let state = fs::read(scene.state_file("a")).unwrap();
+    let mut stop = host.request("turn_end");
+    stop["caller_file"] = start["caller_file"].clone();
+    assert!(
+        host.response(&stop, false)["message"]
+            .as_str()
+            .unwrap()
+            .contains("切换")
+    );
+    assert_eq!(fs::read(scene.state_file("a")).unwrap(), state);
+}
+
+#[test]
 fn rejects_wrong_version_program_host_cwd_raw_and_nested_dispatch_before_state() {
     let scene = Scene::new("wire-invalid", &["a", "b"]);
     let host = Host::new(&scene, "a", "alpha");

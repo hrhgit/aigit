@@ -26,6 +26,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 struct Event {
     // Explicit on the wire even if an in-process HookInput has a default.
     version: u32,
+    caller_file: Option<platform::FileIdentity>,
     #[serde(default)]
     wake: WakeCapabilities,
     #[serde(default)]
@@ -142,6 +143,11 @@ fn exchange(args: &[String]) -> Result<(), ExchangeError> {
     }
     let stamp = platform::file_stamp(&program)
         .ok_or_else(|| format!("无法确认宿主程序 {}", program.display()))?;
+    if frame.caller_file.is_some_and(|file| file != stamp.id) {
+        return Err(ExchangeError::Report(format!(
+            "{id} 调用期间宿主程序已切换，待办已保留，请从当前版本重新开始会话"
+        )));
+    }
     let binding = HostBinding {
         program,
         stamp,

@@ -6,6 +6,7 @@ use crate::contract::{
 };
 use crate::frame;
 use crate::wire::{Ack, Lookup};
+use aigit_plugin_kit::platform;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, Write};
@@ -24,6 +25,7 @@ struct Response {
 
 #[derive(Serialize)]
 struct Request {
+    caller_file: platform::FileIdentity,
     #[serde(flatten)]
     facts: HookInput,
     wake: WakeCapabilities,
@@ -61,6 +63,12 @@ pub fn exchange(
         &[]
     };
     let request = Request {
+        // The registered path may go through `current`. Observe this process's
+        // executable, not the file that the moving alias now resolves to.
+        caller_file: std::env::current_exe()
+            .ok()
+            .and_then(|exe| platform::file_identity(&exe))
+            .ok_or("无法核对当前适配器程序，未发送事件")?,
         facts,
         wake: host.wake_capabilities(),
         lookups,

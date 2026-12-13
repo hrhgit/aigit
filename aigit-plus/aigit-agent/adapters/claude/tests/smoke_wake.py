@@ -15,6 +15,8 @@ Git modes (`lib` and `AIGIT_NO_LIB=1`) without touching real Claude sessions:
   4. Dead socket + custom `CLAUDE_CONFIG_DIR` persisted across processes: fails cleanly
      when socket is dead, then wakes via real `on-event` (`main_advanced` from sibling
      worktree landing) once socket is listening and session is idle.
+  5. Switch `current` while an old Stop is starting the base. Only the new
+     program can take a todo queued after reopening the same session ID.
 
 Usage:
   python3 smoke_wake.py --bin-dir /path/to/target/debug [--git-mode auto|lib|no-lib|both] [--json] [--keep-temp]
@@ -26,10 +28,12 @@ import os
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -347,6 +351,61 @@ def case_config_dir_dead_socket_then_on_event_wake(bin_dir: Path, adapter: Path,
     return "config_dir_dead_socket_then_on_event_wake"
 
 
+def case_switch_during_stop(bin_dir: Path, adapter: Path, root: Path, env: dict) -> str:
+    case = root / "c5"
+    case.mkdir()
+    current, new = case / "current", case / "v2"
+    current.symlink_to(adapter)
+    shutil.copy2(adapter, new)
+    check(not current.samefile(new), "切换测试需要两份不同的程序文件")
+    _, wt, _ = setup_workspace(bin_dir, current, case / "ws", env)
+    start = dict(hook_event_name="SessionStart", session_id="s1", cwd=str(wt), source="startup")
+    stop = dict(hook_event_name="Stop", session_id="s1", cwd=str(wt),
+                stop_hook_active=False, background_tasks=[])
+    call_hook(current, "SessionStart", start, wt, env)
+
+    # Stop has resolved argv[0] but the base has not yet looked up the registration.
+    gate = case / "wait"
+    gate.write_text(f"#!{sys.executable}\n" + """\
+import os, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+(root / "ready").touch()
+deadline = time.monotonic() + 20
+while not (root / "go").exists():
+    if time.monotonic() >= deadline:
+        sys.exit(124)
+    time.sleep(0.01)
+base = os.environ["AIGIT_AGENT_BIN"] = os.environ["REAL_AGENT_BIN"]
+os.execv(base, [base, *sys.argv[1:]])
+""", encoding="utf-8")
+    gate.chmod(0o755)
+    delayed = dict(env, REAL_AGENT_BIN=env["AIGIT_AGENT_BIN"], AIGIT_AGENT_BIN=str(gate))
+    text = "仅供新版领取的待办"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(subprocess.run, [str(current), "hook", "Stop"], cwd=wt,
+                          env=delayed, input=json.dumps(stop), text=True, capture_output=True, timeout=30)
+        try:
+            deadline = time.monotonic() + 10
+            while not (case / "ready").exists():
+                check(not old.done() and time.monotonic() < deadline, "未能暂停旧版 Stop")
+                time.sleep(0.01)
+            (case / "next").symlink_to(new)
+            os.replace(case / "next", current)
+            call_hook(current, "SessionStart", start, wt, env)
+            tell_todo(bin_dir, wt, env, "v2", text)
+        finally:
+            (case / "go").touch()
+        result = old.result()
+    check(result.returncode != 0 and "切换" in result.stderr and text not in result.stdout,
+          f"切换前的 Stop 应被拒绝，实际收到 {result!r}")
+    check(held_info(bin_dir, wt, env)[1] == {"v2"}, "旧版调用误结算了待办")
+    reply = json.loads(call_hook(current, "Stop", stop, wt, env).stdout)
+    check(reply.get("decision") == "block" and text in reply["reason"], f"新版未接到待办 {reply}")
+    check(not held_info(bin_dir, wt, env)[1], "新版确认后待办未结清")
+    return "switch_during_stop"
+
+
 def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str) -> list[str]:
     mode_dir = root / f"m-{git_mode[0]}"
     home = mode_dir / "home"
@@ -357,6 +416,7 @@ def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str) -> list[st
         case_busy_then_hook_delivery(bin_dir, adapter, mode_dir, home, env),
         case_session_mismatch_then_hook_delivery(bin_dir, adapter, mode_dir, home, env),
         case_config_dir_dead_socket_then_on_event_wake(bin_dir, adapter, mode_dir, env),
+        case_switch_during_stop(bin_dir, adapter, mode_dir, env),
     ]
 
 
