@@ -4,6 +4,7 @@
 
 pub mod before_tool_peek;
 mod bundled;
+pub mod client;
 pub mod contract;
 pub mod fields;
 pub mod files;

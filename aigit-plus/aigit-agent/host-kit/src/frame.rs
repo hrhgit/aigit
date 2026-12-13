@@ -1,9 +1,16 @@
 //! Bounded single-line JSON object framing shared by the base and Rust host adapters.
 
 use serde::{Serialize, de::DeserializeOwned};
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Write};
 
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+pub fn send(output: &mut impl Write, msg: &impl Serialize) -> Result<(), String> {
+    output
+        .write_all(&encode(msg)?)
+        .and_then(|()| output.flush())
+        .map_err(|e| e.to_string())
+}
 
 pub fn encode(input: &impl Serialize) -> Result<Vec<u8>, String> {
     encode_with_limit_error(input, || format!("请求超过 {MAX_FRAME} 字节，请分批执行"))

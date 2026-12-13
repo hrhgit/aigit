@@ -6,6 +6,56 @@ use crate::contract::WakeCapabilities;
 use aigit_plugin_kit::git;
 use std::path::Path;
 
+#[test]
+fn rust_client_uses_agys_deferred_address_and_keeps_native_allow_separate_from_delivery() {
+    use crate::contract::Reply;
+    use aigit_host_kit::{client, frame};
+    use serde_json::{Value, json};
+
+    let agy = by_name("agy").unwrap();
+    let event = agy
+        .parse(
+            Some("PreToolUse"),
+            &json!({
+                "conversationId":"s", "artifactDirectoryPath":"test-app/brain/s/task",
+                "toolCall":{"name":"run_command","args":{"CommandLine":"pwd"}},
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let (noop, delivered) = agy.render_for_delivery(&event, &Reply::Nothing);
+    assert!(!delivered);
+    assert_eq!(noop.stdout, "{\"decision\":\"allow\"}\n");
+    let mut replies = concat!(
+        "{\"version\":1,\"ok\":true,\"lookup\":\"wake_address\",\"previous\":\"test-app\"}\n",
+        "{\"version\":1,\"ok\":true,\"reply\":{\"kind\":\"nothing\"},\"ack\":false}\n"
+    )
+    .as_bytes();
+    let mut wire = Vec::new();
+    let mut native = Vec::new();
+    let code = client::exchange(
+        &*agy,
+        "sample",
+        &event,
+        &mut replies,
+        &mut wire,
+        &mut native,
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(native, noop.stdout.as_bytes());
+    let mut lines = wire.as_slice();
+    let request: Value = frame::read_line(&mut lines, "request").unwrap();
+    assert_eq!(request["lookups"], json!(["wake_address"]));
+    assert_eq!(request["wake_witness"]["hint"], "test-app");
+    let answer: Value = frame::read_line(&mut lines, "answer").unwrap();
+    assert_eq!(
+        answer,
+        json!({"version":1,"lookup":"wake_address","result":null})
+    );
+    assert!(lines.is_empty() && replies.is_empty());
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let mut cmd = git::command(dir);
     cmd.args(args);

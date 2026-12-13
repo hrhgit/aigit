@@ -2,7 +2,7 @@
 
 use super::event::{HookEvent, Moment, Tool};
 use super::forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
-use super::wake::{WakeCall, WakeOutcome, WakeWitness};
+use super::wake::{WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
 use serde_json::Value;
 
 /// What the adapter prints and the exit code.
@@ -257,10 +257,19 @@ pub trait Host {
         self.body(event, reply)
     }
 
+    /// Only a rendered reply carries a receipt. Some hosts also require
+    /// nonempty JSON to say nothing, for example to let a tool proceed.
+    fn render_for_delivery(&self, event: &HookEvent, reply: &Reply) -> (Output, bool) {
+        match self.reply_body(event, reply) {
+            Some(body) => (Output::json(&body), true),
+            None => (self.noop(Some(event), Some(&event.hook_name)), false),
+        }
+    }
+
     fn render_hook(&self, event: Option<&HookEvent>, hook: Option<&str>, reply: &Reply) -> Output {
-        match event.and_then(|ev| self.reply_body(ev, reply)) {
-            Some(body) => Output::json(&body),
-            None => self.noop(event, hook),
+        match event {
+            Some(event) => self.render_for_delivery(event, reply).0,
+            None => self.noop(None, hook),
         }
     }
 
@@ -280,6 +289,13 @@ pub trait Host {
     /// woken only after a `TurnDisposition::Complete` turn end.
     fn wake_checks_idle(&self) -> bool {
         false
+    }
+
+    fn wake_capabilities(&self) -> WakeCapabilities {
+        WakeCapabilities {
+            can_wake: self.can_wake(),
+            checks_idle: self.wake_checks_idle(),
+        }
     }
 
     /// Where to reach this session later to wake it, read from the main

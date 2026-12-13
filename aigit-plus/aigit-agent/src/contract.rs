@@ -118,10 +118,7 @@ pub(crate) struct HostWakeAdapter(pub(crate) Box<dyn Host>);
 
 impl WakeAdapter for HostWakeAdapter {
     fn wake_capabilities(&self) -> WakeCapabilities {
-        WakeCapabilities {
-            can_wake: self.0.can_wake(),
-            checks_idle: self.0.wake_checks_idle(),
-        }
+        self.0.wake_capabilities()
     }
 
     fn wake(&self, call: &WakeCall) -> WakeOutcome {

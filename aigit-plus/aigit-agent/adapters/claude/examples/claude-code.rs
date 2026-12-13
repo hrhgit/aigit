@@ -3,138 +3,17 @@
 
 use aigit_host_claude::Claude;
 use aigit_host_kit::{
-    contract::{
-        CONTRACT_VERSION, HookEvent, HookInput, Host, Lineage, Output, Reply, WakeCapabilities,
-    },
+    client,
+    contract::{CONTRACT_VERSION, Output},
     frame, native,
-    wire::{Ack, Lookup, WakeRequest, WakeResponse},
+    wire::{WakeRequest, WakeResponse},
 };
 use aigit_plugin_kit::platform;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const ID: &str = "claude-code";
-
-fn send(output: &mut impl Write, msg: &impl Serialize) -> Result<(), String> {
-    output
-        .write_all(&frame::encode(msg)?)
-        .and_then(|()| output.flush())
-        .map_err(|e| e.to_string())
-}
-
-#[derive(Deserialize)]
-struct Response {
-    version: u32,
-    ok: bool,
-    lookup: Option<Lookup>,
-    reply: Option<Reply>,
-    ack: Option<bool>,
-    confirmed: Option<bool>,
-    message: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Request {
-    #[serde(flatten)]
-    facts: HookInput,
-    wake: WakeCapabilities,
-    lookups: &'static [Lookup],
-}
-
-fn receive(input: &mut impl BufRead) -> Result<Response, String> {
-    let frame: Response = frame::read_line(input, "读取底座回复")?;
-    if frame.version != CONTRACT_VERSION {
-        return Err("底座协议版本不匹配".into());
-    }
-    if !frame.ok {
-        return Err(frame.message.unwrap_or_else(|| "底座拒绝了请求".into()));
-    }
-    Ok(frame)
-}
-
-fn exchange(
-    event: &HookEvent,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-    native_out: &mut impl Write,
-) -> Result<(), String> {
-    let mut facts = Claude.normalize(event);
-    facts.event.host = ID.into();
-    let request = Request {
-        facts,
-        wake: WakeCapabilities {
-            can_wake: Claude.can_wake(),
-            checks_idle: Claude.wake_checks_idle(),
-        },
-        lookups: if event.subagent.is_some() {
-            &[Lookup::Lineage]
-        } else {
-            &[]
-        },
-    };
-    send(output, &request)?;
-    let mut message = receive(input)?;
-    if let Some(lookup) = message.lookup {
-        if !request.lookups.contains(&lookup)
-            || message.reply.is_some()
-            || message.ack.is_some()
-            || message.confirmed.is_some()
-        {
-            return Err("底座请求了本次未提供的查询或混入回复".into());
-        }
-        let result = Claude
-            .resolve_lineage(event)
-            .and_then(|(parent, parent_is_root)| {
-                (parent.is_some() || parent_is_root).then_some(Lineage {
-                    parent,
-                    parent_is_root,
-                })
-            });
-        send(
-            output,
-            &json!({"version": CONTRACT_VERSION, "lookup": lookup, "result": result}),
-        )?;
-        message = receive(input)?;
-    }
-    let (None, None, Some(reply), Some(ack)) = (
-        message.lookup,
-        message.confirmed,
-        message.reply,
-        message.ack,
-    ) else {
-        return Err("底座没有返回完整的回复".into());
-    };
-    if !request.facts.replies.allows(&reply) || (ack && matches!(reply.non_empty(), Reply::Nothing))
-    {
-        return Err("本次调用无法交付底座回复".into());
-    }
-    let rendered = Claude.render(event, &reply);
-    let written = native_out
-        .write_all(rendered.stdout.as_bytes())
-        .and_then(|()| native_out.flush());
-    if ack {
-        send(
-            output,
-            &Ack {
-                version: CONTRACT_VERSION,
-                written: written.is_ok() && !rendered.stdout.is_empty(),
-            },
-        )?;
-        let result = receive(input)?;
-        if result.confirmed.is_none()
-            || result.lookup.is_some()
-            || result.reply.is_some()
-            || result.ack.is_some()
-        {
-            return Err("无法核对写出回执".into());
-        }
-        // A newer session or a replacement note can legitimately invalidate this receipt.
-    }
-    written.map_err(|e| format!("原生输出写入失败：{e}"))
-}
 
 fn hook(name: Option<&str>, raw: &[u8]) -> Result<i32, String> {
     let event = match native::parse(&Claude, name, raw, true) {
@@ -172,18 +51,20 @@ fn hook(name: Option<&str>, raw: &[u8]) -> Result<i32, String> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动底座失败：{e}"))?;
-    let result = exchange(
+    let result = client::exchange(
+        &Claude,
+        ID,
         &event,
         &mut BufReader::new(child.stdout.take().unwrap()),
         &mut child.stdin.take().unwrap(),
         &mut io::stdout().lock(),
     );
     let status = child.wait().map_err(|e| e.to_string())?;
-    result?;
+    let code = result?;
     if !status.success() {
         return Err(format!("底座异常退出：{status}"));
     }
-    Ok(0)
+    Ok(code)
 }
 
 fn run() -> Result<i32, String> {
@@ -206,7 +87,7 @@ fn run() -> Result<i32, String> {
                 request.address.as_deref(),
                 &request.text,
             );
-            send(
+            frame::send(
                 &mut io::stdout().lock(),
                 &WakeResponse::new(ID, result.into()),
             )?;
@@ -226,7 +107,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use aigit_host_kit::{
+        contract::{HookEvent, Host},
+        wire::Ack,
+    };
+    use serde_json::{Value, json};
 
     fn prompt() -> HookEvent {
         Claude
@@ -257,9 +142,16 @@ mod tests {
             let mut wire = Vec::new();
             let mut native = Vec::new();
             let result = if written {
-                exchange(&prompt(), &mut input, &mut wire, &mut native)
+                client::exchange(&Claude, ID, &prompt(), &mut input, &mut wire, &mut native)
             } else {
-                exchange(&prompt(), &mut input, &mut wire, &mut BrokenFlush)
+                client::exchange(
+                    &Claude,
+                    ID,
+                    &prompt(),
+                    &mut input,
+                    &mut wire,
+                    &mut BrokenFlush,
+                )
             };
             assert_eq!(result.is_ok(), written);
             let mut frames = wire.as_slice();
@@ -283,7 +175,17 @@ mod tests {
             let mut output = Vec::new();
             let mut wire = Vec::new();
             let bytes = frame::encode(&response).unwrap();
-            assert!(exchange(&prompt(), &mut bytes.as_slice(), &mut wire, &mut output).is_err());
+            assert!(
+                client::exchange(
+                    &Claude,
+                    ID,
+                    &prompt(),
+                    &mut bytes.as_slice(),
+                    &mut wire,
+                    &mut output
+                )
+                .is_err()
+            );
             assert!(output.is_empty());
             assert_eq!(wire.iter().filter(|&&b| b == b'\n').count(), 1);
         }

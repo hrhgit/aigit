@@ -104,9 +104,6 @@ fn hook(args: &[String]) -> i32 {
         Err(out) => return write_output(out, None),
     };
     let (reply, receipt) = decide::decide(&*host, &event);
-    if let Some(body) = host.reply_body(&event, &reply) {
-        return write_output(Output::json(&body), receipt);
-    }
-    // A native no-op (including agy's nonempty JSON) carries no notes.
-    write_output(host.noop(Some(&event), Some(&event.hook_name)), None)
+    let (output, carries_reply) = host.render_for_delivery(&event, &reply);
+    write_output(output, if carries_reply { receipt } else { None })
 }
