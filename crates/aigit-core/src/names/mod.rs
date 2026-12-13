@@ -21,7 +21,7 @@ pub(crate) const MACHINE_TRAILER: &str = key::MACHINE;
 pub(crate) const AGENT_TRAILER: &str = key::AGENT;
 pub(crate) const AGENT_ENV: &str = "AIGIT_AGENT";
 pub(crate) const MACHINE_NAME_KEY: &str = "aigit.machineName";
-pub const MACHINE_META: &str = "machine";
+pub(crate) const MACHINE_META: &str = "machine";
 
 /// The three-part name attached to a version, change, or landing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl Who {
         }
     }
 
-    pub fn ident(&self) -> Ident {
+    pub(crate) fn ident(&self) -> Ident {
         Ident {
             name: self.name.clone(),
             email: self.email.clone(),
@@ -159,7 +159,8 @@ impl Who {
         }))
     }
 
-    pub fn display(&self) -> String {
+    #[cfg(test)]
+    fn display(&self) -> String {
         format_parts(&self.name, self.machine.as_deref(), self.agent.as_deref())
     }
 

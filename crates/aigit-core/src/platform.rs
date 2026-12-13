@@ -5,10 +5,10 @@
 pub use crate::platform_locks::{ENV, LockGuard, check_not_held, export_env, lock_at, try_take};
 pub use crate::platform_util::{
     FileIdentity, FileStamp, failpoint, file_identity, file_stamp, find_hook, find_program_with,
-    hostname, kill_tree, lock_timeout, now, shell_command, shell_path, spawn_detached, test_pause,
+    kill_tree, lock_timeout, now, shell_command, shell_path, spawn_detached, test_pause,
     usable_dir,
 };
-pub(crate) use crate::platform_util::{program_identity, username};
+pub(crate) use crate::platform_util::{hostname, program_identity, username};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};

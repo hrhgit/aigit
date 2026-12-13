@@ -20,7 +20,7 @@ pub(crate) fn username() -> Option<String> {
 }
 
 /// This machine's hostname, if the operating system gives a usable one.
-pub fn hostname() -> Option<String> {
+pub(crate) fn hostname() -> Option<String> {
     platform::raw_hostname()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))

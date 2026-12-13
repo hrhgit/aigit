@@ -32,7 +32,7 @@ fn policy_pattern() -> String {
 
 /// One reading of everything that can change a merge's result.
 #[derive(Debug)]
-pub struct MergePolicy {
+pub(crate) struct MergePolicy {
     /// All of it, as one canonical text: the same under the library and git.
     pub(crate) rules: String,
     /// 16 hex digits of the part of `rules` that changes merge results and
