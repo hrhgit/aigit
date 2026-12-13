@@ -4,9 +4,11 @@
 //!
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
-use super::origin::{dir_id, ensure_dir_id, newest_attached, open_for_dir, open_for_dir_fresh};
+use super::origin::{
+    dir_id, ensure_dir_id, newest_attached, open_for_dir, open_for_dir_fresh, read_dir_id,
+};
 pub use super::state_slots::{CatchUpBlockedSlot, CatchUpErrorSlot, IndexTrustSlot};
-use crate::center::Center;
+use crate::center::{Center, is_local_dir};
 use aigit_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,9 +19,8 @@ use std::path::Path;
 pub(super) const STATE: &str = "aigit-work.json";
 
 /// What a work directory remembers between commands. Lives in its git directory.
-/// Obsolete fields from older formats are documented in `compat.rs`.
 #[derive(Serialize, Deserialize, Default, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct State {
     /// Cache of center `changes.attached`: the change being worked on here.
     pub change: Option<String>,
@@ -42,9 +43,6 @@ pub struct State {
     pub real_index_stamp: Option<String>,
     /// The files already contain `main`, but HEAD does not say so yet.
     pub merging: Option<Merging>,
-    /// Compatibility field for 0.3 worktrees (see `compat::import_applying`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub applying: Option<TreeMove>,
     /// A program from outside was asked to bring main in
     /// (`aigit.followCommand`), and nobody has looked yet whether it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,8 +113,7 @@ pub struct Following {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_base: Option<String>,
     /// Paths checked against `to`: those given to the program plus the
-    /// directory's own edits it must keep. Empty (and absent in records
-    /// written before it) means checking the whole tree (`follow::examine`).
+    /// directory's own edits it must keep. Empty means checking the whole tree (`follow::examine`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// The program said no (or ran out of time) on its last run: files that
@@ -150,20 +147,19 @@ impl WorkDir {
     }
 
     /// True when `aigit-work.json` is corrupt/unreadable or has unfinished
-    /// `applying`/`merging`/`following` state (X22). Returns `false` if absent.
+    /// `merging`/`following` state (X22). Returns `false` if absent.
     pub fn blocks_readonly_align(gitdir: &Path) -> bool {
         match fs::read_to_string(gitdir.join(STATE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Ok(text) => !serde_json::from_str::<State>(&text).is_ok_and(|s| {
-                s.applying.is_none() && s.merging.is_none() && s.following.is_none()
-            }),
+            Ok(text) => !serde_json::from_str::<State>(&text)
+                .is_ok_and(|s| s.merging.is_none() && s.following.is_none()),
             Err(_) => true,
         }
     }
 
-    /// Whether this work directory has an `aigit-work.json` state file.
+    /// Local cached state can be lost. Only the stable identity proves enlistment.
     pub(crate) fn is_enlisted(&self) -> bool {
-        self.gitdir.join(STATE).is_file()
+        dir_id(&self.gitdir).is_some()
     }
 
     /// From now on this is a work directory of ours.
@@ -178,21 +174,46 @@ impl WorkDir {
     /// Load `aigit-work.json` and align `state.change` against center
     /// `changes.attached` once in memory. When `readonly` is true (`status`),
     /// a corrupt state file is reported without renaming it on disk (X22).
-    pub(super) fn load(&mut self, center: &Center, quiet: bool, readonly: bool) {
+    pub(super) fn load(&mut self, center: &Center, quiet: bool, readonly: bool) -> Result<()> {
         self.state_dirty.set(false);
-        let read = fs::read_to_string(self.gitdir.join(STATE));
-        match read.map(|text| serde_json::from_str::<State>(&text)) {
-            Ok(Ok(state)) => self.state = state,
+        let path = self.gitdir.join(STATE);
+        let Some(me) = read_dir_id(&self.gitdir)? else {
+            // read_dir_id has verified that neither state nor a worktree
+            // journal exists. This is a plain git checkout.
+            self.state = State::default();
+            return Ok(());
+        };
+        let refuse = |why: &str| {
+            Error::new(
+                "unfinished_write",
+                format!(
+                    "不能接管工作目录记录 {}（{why}）。已保留现场，请先核对原目录和未完成的写入",
+                    path.display()
+                ),
+            )
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                match serde_json::from_str::<State>(&text) {
+                    Ok(state) => self.state = state,
+                    // Recover a broken cache as before. A syntactically valid
+                    // but unrecognized journal or state must never be replaced.
+                    Err(e) if e.is_syntax() || e.is_eof() => {
+                        self.mend(&e.to_string(), quiet, readonly)?
+                    }
+                    Err(e) => return Err(refuse(&e.to_string())),
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.state = State::default(),
-            Err(e) => self.mend(&e.to_string(), quiet, readonly),
-            Ok(Err(e)) => self.mend(&e.to_string(), quiet, readonly),
+            Err(e) => return Err(refuse(&e.to_string())),
         }
-        self.align_binding(center, quiet);
+        self.align_binding(center, quiet, &me);
+        Ok(())
     }
 
     /// Handle a corrupt `aigit-work.json`: start from empty state in memory,
     /// renaming the corrupt file to `.bad` only for writing commands (X22).
-    fn mend(&mut self, why: &str, quiet: bool, readonly: bool) {
+    fn mend(&mut self, why: &str, quiet: bool, readonly: bool) -> Result<()> {
         let path = self.gitdir.join(STATE);
         self.state = State::default();
         self.state_dirty.set(!readonly);
@@ -203,31 +224,28 @@ impl WorkDir {
                     path.display()
                 );
             }
-            return;
+            return Ok(());
         }
         let kept = self.gitdir.join(format!("{STATE}.bad"));
-        let _ = fs::rename(&path, &kept);
+        fs::rename(&path, &kept)?;
         if !quiet {
             let (path, kept) = (path.display(), kept.display());
             eprintln!("aigit: 读不了 {path}（{why}），原文件改名留在 {kept}");
         }
+        Ok(())
     }
 
     /// Recover the local binding from the attached change in the center.
-    fn align_binding(&mut self, center: &Center, quiet: bool) {
-        let Some(me) = dir_id(&self.gitdir) else {
-            self.verify_local_change(center);
-            return;
-        };
+    fn align_binding(&mut self, center: &Center, quiet: bool, me: &str) {
         // F31: spread may have prefetched a binding before `new` closed it.
         // Even an empty local binding must agree before we trust the snapshot.
-        let mut open = open_for_dir(center, &me);
+        let mut open = open_for_dir(center, me);
         if let Ok(items) = &open {
             let attached = attached_binding(items).and_then(|item| item["id"].as_str());
             if attached == self.state.change.as_deref() {
                 return;
             }
-            open = open_for_dir_fresh(center, &me);
+            open = open_for_dir_fresh(center, me);
         }
         let open = match open {
             Ok(open) => open,
@@ -235,7 +253,7 @@ impl WorkDir {
                 if !quiet {
                     eprintln!("aigit: 没能查中心记着这个目录在做哪个改动：{}", e.message);
                 }
-                self.verify_local_change(center);
+                self.verify_local_change(center, me);
                 return;
             }
         };
@@ -263,11 +281,11 @@ impl WorkDir {
                 self.state_dirty.set(true);
             }
         } else if binding.is_none() {
-            self.verify_local_change(center);
+            self.verify_local_change(center, me);
         }
     }
 
-    fn verify_local_change(&mut self, center: &Center) {
+    fn verify_local_change(&mut self, center: &Center, me: &str) {
         let Some(local) = self.state.change.clone() else {
             return;
         };
@@ -276,10 +294,15 @@ impl WorkDir {
         let state = match resp {
             Ok(v) => {
                 let item = &v["changes"][0];
-                if item["ok"] == true && item["dir"]["attached"] == false {
-                    Some("detached".to_string())
-                } else if item["ok"] == true {
-                    Some(item["state"].as_str().unwrap_or("").to_string())
+                if item["ok"] == true {
+                    let Ok(machine) = center.machine_id() else {
+                        return;
+                    };
+                    if !is_local_dir(item, me, &machine) || item["dir"]["attached"] != true {
+                        Some("detached".to_string())
+                    } else {
+                        Some(item["state"].as_str().unwrap_or("").to_string())
+                    }
                 } else if item["error"] == "not_found" {
                     None
                 } else {
@@ -305,6 +328,8 @@ impl WorkDir {
     }
 
     pub fn save(&self) -> Result<()> {
+        // `new` and the first publish may persist state before `connect`.
+        ensure_dir_id(&self.gitdir)?;
         let tmp = self.gitdir.join(format!("{STATE}.tmp"));
         fs::write(&tmp, serde_json::to_string_pretty(&self.state)?)?;
         fs::rename(&tmp, self.gitdir.join(STATE))?;
@@ -434,18 +459,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn previous_worktree_state_ignores_obsolete_revert_list() {
-        let old: State = serde_json::from_value(serde_json::json!({
-            "change": "current", "absorbed_reverts": ["previous"]
-        }))
-        .unwrap();
-        assert_eq!(old.change.as_deref(), Some("current"));
-        assert!(
-            serde_json::to_value(old)
-                .unwrap()
-                .get("absorbed_reverts")
-                .is_none()
-        );
+    fn rejects_unrecognized_worktree_records() {
+        for raw in [
+            r#"{"applying":{"from":"a","to":"b"}}"#,
+            r#"{"caught_up_steps":[["a","b","c","d"]]}"#,
+        ] {
+            assert!(serde_json::from_str::<State>(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

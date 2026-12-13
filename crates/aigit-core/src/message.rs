@@ -37,7 +37,7 @@ pub enum CommitKind {
 }
 
 /// Parsed landing/revert/rollback trailers from one commit message's trailing
-/// paragraph. Single parser shared by reconcile, upgrade verification,
+/// paragraph. Single parser shared by reconcile,
 /// `advance::outside_only`, `rollback::make`, and tests.
 ///
 /// A commit can belong to at most one kind (landing, revert, rollback, or

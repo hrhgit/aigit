@@ -505,7 +505,7 @@ fn land_prints_dirty_mirror_once_and_never_mentions_unconfigured_follow_command(
     );
 }
 
-// L3 hot path: when `main == branch && spread_seen == main`, `mirror::align` reuses
+// L3 hot path: when `main == branch` and no directory is due, `mirror::align` reuses
 // the `refs/aigit/main` commit read by `take_in` (`op: "main"` = 1 read). A pure-read
 // command (`ls`, `op: "changes"`) reuses the `close_gone` cache at exit (2 reads total);
 // `queue ls` issues `op: "queue"` (which may land entries, W12), so exit re-runs

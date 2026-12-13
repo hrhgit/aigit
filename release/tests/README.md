@@ -28,7 +28,7 @@ python3 release/tests/offline_walkthrough.py --bin-dir "$CARGO_TARGET_DIR/debug"
 
 ## 走查覆盖的五个阶段
 
-1. **离线本地打包与安装器校验**：模拟本地 `0.2.9`（9 个程序，不含 `aigit-web`）与 `0.3.0`（10 个程序，含 `aigit-web`）压缩包及 `.sha256`；先验证缺发行目录、缺 `.sha256`、摘要不符、未安装先 `--rollback` 均拒绝且零写入；再走通 `--dry-run`、`--version 0.2.9 --no-modify-path` 与默认按 SemVer 升级到 `0.3.0`，核对 `current` 符号链接、`hosts/` 及隔离 `.bashrc`/`.profile`。
+1. **离线本地打包与安装器校验**：模拟本地 `0.2.9`（9 个程序，不含 `aigit-web`）与 `0.3.0`（10 个程序，含 `aigit-web`）压缩包及 `.sha256`；先验证缺发行目录、缺 `.sha256`、摘要不符、未安装先 `--rollback` 均拒绝且零写入；再走通 `--dry-run`、`--version 0.2.9 --no-modify-path` 与默认按 SemVer 升级到 `0.3.0`，核对 `current` 符号链接、`hosts/` 及隔离 `.bashrc`/`.profile`。另备一个未知格式的临时中心，用已装程序核对 `init`、`setup`、预演、检查、单宿主安装和 `--remove --purge` 都报 `format`，逐文件比对拒绝前后的仓库内容。
 2. **两目录协作与无宿主技能可见**：在不含任何宿主 CLI 的隔离 `PATH` 中，经已装程序跑通 `aigit setup`（预演/安装/幂等/检查）、`aigit connect` 接入 `wt1`/`wt2` 两工作目录；验证 `.agents/skills/demo/SKILL.md` 不被 Git 忽略且进入 `aigit publish` 快照；再完整走过两目录并行编辑、冲突早发现、`aigit land` 落地与 `aigit revert` 撤回。
 3. **挂载独立 `demo` 适配器与单家装卸**：将 `aigit-agent-demo` 复制到隔离外部路径，验证未登记时 `--host demo` 拒绝、登记后经已装 `aigit setup` 预演/安装/幂等/检查及最小 `session_start` 连通；手改 `.demo-host/aigit-agent.json` 与放置用户文件，核对覆盖拒绝、`--remove --host demo` 保留手编配置/用户文件/本地登记及仓库级 `agent` 插件。
 4. **安装包 `hosts/`、手编配置保护与 `disk prune`**：在独立临时仓库中用仅限沙箱的本地假 `claude`/`agy` 验证已装 `aigit-setup` 正确定位 `<prefix>/current/hosts/` 及 `dir_connected` 自动补装；手改 `.claude/settings.json` 并放置额外用户文件，验证精确忽略下技能仍可见、`aigit disk prune -n` 与实跑 `prune`（Linux）均保留手编目录同时回收纯生成目录，`aigit setup --remove` 保留手编用户键并清理纯生成空壳。
@@ -37,4 +37,4 @@ python3 release/tests/offline_walkthrough.py --bin-dir "$CARGO_TARGET_DIR/debug"
 ## 隔离与证明边界
 
 - **隔离措施**：全部文件位于 `mktemp` 临时目录；显式覆盖 `HOME`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_NOSYSTEM=1`、`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`DSH_HOME`、`AIGIT_INSTALL_ROOT`、`AIGIT_RELEASE_DIR`；`PATH` 仅暴露白名单系统工具软链接目录（不含 `curl`/`wget`、`aigit*` 及真实 `claude`/`codex`/`agy`/`dsh`）。
-- **程序退回证明边界**：`0.2.9` 与 `0.3.0` 压缩包由同一批离线编译二进制打包（`0.2.9` 仅少打包 `aigit-web`）。因此本次严格证明 `release/install.sh` 的版本目录隔离、校验、原子切换、`.history` 退回、换下程序清理报告以及退回后已装程序对既有中心的正常操作；**不**宣称覆盖不同编译期旧版本二进制行为差异、旧版中心存储格式数据降级、网络下载或 Windows `install.ps1` / `zigbuild` glibc 限制。
+- **程序退回证明边界**：`0.2.9` 与 `0.3.0` 压缩包由同一批离线编译二进制打包（`0.2.9` 仅少打包 `aigit-web`）。因此本次严格证明 `release/install.sh` 的版本目录隔离、校验、原子切换、`.history` 退回、换下程序清理报告以及退回后已装程序对既有中心的正常操作；**不**宣称覆盖不同编译期旧版本二进制行为差异、网络下载或 Windows `install.ps1` / `zigbuild` glibc 限制。

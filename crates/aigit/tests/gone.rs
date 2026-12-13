@@ -59,6 +59,40 @@ fn a_change_whose_directory_was_removed_is_ended() {
 }
 
 #[test]
+fn new_in_a_plain_checkout_creates_a_stable_identity_before_saving_state() {
+    let lab = Lab::new("new-identity");
+    let repo = lab.repo();
+    let id = repo.join(".git/aigit-dir-id");
+    assert!(!id.exists());
+    lab.quiet(&repo, &["new", "first"]);
+    let before = fs::read_to_string(&id).unwrap();
+    assert!(!before.trim().is_empty());
+    assert!(repo.join(".git/aigit-work.json").exists());
+    lab.quiet(&repo, &["new", "second"]);
+    assert_eq!(fs::read_to_string(id).unwrap(), before);
+}
+
+#[test]
+fn missing_identity_with_worktree_records_is_not_evidence_of_deletion() {
+    let lab = Lab::new("gone-missing-id");
+    let wt = lab.connect("w");
+    lab.set_line(&wt, "f.txt", 2, "one");
+    lab.ok(&wt, &["publish"]);
+    let change = lab.change(&wt);
+    let gd = std::path::PathBuf::from(lab.git(&wt, &["rev-parse", "--absolute-git-dir"]));
+    let id = gd.join("aigit-dir-id");
+    let saved = fs::read(&id).unwrap();
+    fs::remove_file(&id).unwrap();
+    let r = lab.run(&lab.repo(), &["ls"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.err.contains("aigit-dir-id"), "{}", r.err);
+    assert_eq!(state(&lab, &change).0, "open");
+    assert!(!id.exists());
+    fs::write(id, saved).unwrap();
+    assert_eq!(lab.change(&wt), change);
+}
+
+#[test]
 fn a_directory_deleted_without_git_is_gone_unless_locked() {
     // Unlocked `rm -rf`: unified `worktree::locate` returns `Gone` immediately.
     let lab = Lab::new("gone-rm");
@@ -149,9 +183,14 @@ fn a_new_directory_under_the_old_name_does_not_keep_the_change() {
             "main",
         ],
     );
-    // The new directory already keeps a record of its own, with no change in it.
+    // A new, plain git worktree has neither an identity nor local aigit records.
     let gitdir = lab.git(&w2, &["rev-parse", "--absolute-git-dir"]);
-    fs::write(std::path::Path::new(&gitdir).join("aigit-work.json"), "{}").unwrap();
+    assert!(!std::path::Path::new(&gitdir).join("aigit-dir-id").exists());
+    assert!(
+        !std::path::Path::new(&gitdir)
+            .join("aigit-work.json")
+            .exists()
+    );
     lab.quiet(&repo, &["ls"]);
     assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
 }

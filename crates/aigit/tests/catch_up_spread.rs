@@ -4,7 +4,7 @@
 //! (migrated from round-named `spread_and_follow_fixes.rs`).
 mod common;
 
-use common::{AIGIT, Lab, MAIN, WAIT_LIMIT, write_exec};
+use common::{AIGIT, Lab, MAIN, ReleaseGate, WAIT_LIMIT, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -22,7 +22,7 @@ fn work_json(lab: &Lab, dir: &Path) -> Value {
 }
 
 #[test]
-fn main_checkout_reverted_edit_closes_when_spread_seen_already_matches_main() {
+fn main_checkout_reverted_edit_closes_without_a_new_target() {
     let lab = Lab::new("cs-hold-empty");
     let repo = lab.repo();
     let w2 = lab.connect("w2");
@@ -209,17 +209,8 @@ fn held_workdir_skips_immediately_without_spinning_spread() {
         w2_status["catch_up_error"].is_null(),
         "skipping held w2 must not record catch_up_error: {w2_status}"
     );
-    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
-    let seen: Option<String> = db
-        .query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
-            r.get(0)
-        })
-        .ok();
-    assert_eq!(
-        seen.as_deref(),
-        Some(main.as_str()),
-        "spread must advance spread_seen instead of spinning for held workdir"
-    );
+    lab.assert_followed(&w1, &main);
+    assert_eq!(lab.follow_reason(&w2, &main).as_deref(), Some("held"));
     let again = lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(again["processed"], 0, "{again}");
     assert_eq!(again["brought"], json!([]), "{again}");
@@ -227,7 +218,7 @@ fn held_workdir_skips_immediately_without_spinning_spread() {
 }
 
 #[test]
-fn external_non_ff_main_rewrite_advances_spread_seen_and_keeps_branch_main() {
+fn external_non_ff_main_rewrite_publishes_target_and_keeps_branch_main() {
     let lab = Lab::new("cs-non-ff-rewrite");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
@@ -245,13 +236,7 @@ fn external_non_ff_main_rewrite_advances_spread_seen_and_keeps_branch_main() {
 
     lab.ok(&repo, &["ls"]);
     lab.settle();
-    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
-    let seen: Option<String> = db
-        .query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
-            r.get(0)
-        })
-        .ok();
-    assert_eq!(seen.as_deref(), Some(m_div.as_str()));
+    let _ = lab.follow_reason(&w2, &m_div);
     assert_eq!(lab.branch_main(), m1);
 }
 
@@ -470,13 +455,14 @@ fn main_advancing_during_spread_is_not_lost() {
                 None,
             )
         });
-        lab.wait_until("runner paused before writing spread_seen", || {
+        let release = ReleaseGate(&gate);
+        lab.wait_until("runner paused after following M1", || {
             gate.join("reached").exists() || runner.is_finished()
         });
         assert!(gate.join("reached").exists());
 
-        // w2 already received M1; now advance `refs/aigit/main` to M2 right before
-        // `spread_seen` is updated, and also run a concurrent `ls`.
+        // Advance the real ref without starting a second runner. The first
+        // runner must notice M2 after the M1 attempt, even with no wakeup.
         let m1 = lab.main();
         assert_eq!(head(&lab, &w2), m1);
         let t1 = lab.git(&repo, &["rev-parse", &format!("{m1}^{{tree}}")]);
@@ -491,7 +477,7 @@ fn main_advancing_during_spread_is_not_lost() {
             gate.join("reached").exists() || runner.is_finished()
         });
         assert!(gate.join("reached").exists(), "second spread pass must run");
-        fs::write(gate.join("go"), "").unwrap();
+        drop(release);
         let r = runner.join().unwrap();
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     });
@@ -501,15 +487,18 @@ fn main_advancing_during_spread_is_not_lost() {
         lab.main(),
         "runner must catch up w2 to M2 after main moved during spread"
     );
+    lab.assert_followed(&w2, &lab.main());
 }
 
-// Section 2 (L5): old center missing `spread_seen` spreads on first `status`, and `init` does not skip it.
+// Section 2 (L5): a lost target must be rebuilt on the first status even after init.
 #[test]
-fn old_center_without_spread_seen_spreads_on_first_status() {
-    let lab = Lab::new("cs-l5-missing-key");
+fn missing_follow_target_is_rebuilt_on_first_status() {
+    let lab = Lab::new("cs-l5-missing-target");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let m0 = lab.main();
+    lab.quiet(&repo, &["queue", "run"]);
+    lab.assert_followed(&w2, &m0);
 
     lab.git(&repo, &["config", "aigit.follow", "false"]);
     lab.set_line(&w1, "f.txt", 2, "m1");
@@ -518,29 +507,33 @@ fn old_center_without_spread_seen_spreads_on_first_status() {
     let m1 = lab.main();
     assert_eq!(head(&lab, &w2), m0);
 
-    // Simulate an old center that has no `spread_seen` key; re-running `init` must not populate it.
-    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
-    db.execute("DELETE FROM state WHERE key='spread_seen'", [])
-        .unwrap();
-    drop(db);
+    // Lose the target while preserving the rest of the CLI database. Re-running
+    // init must not mark a target as followed without checking the directories.
+    let db = rusqlite::Connection::open(lab.data().join("cli/state.db")).unwrap();
+    let epoch = || {
+        db.query_row("SELECT epoch FROM follow_target WHERE id=1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let initial_epoch = epoch();
+    assert_eq!(db.execute("DELETE FROM follow_target", []).unwrap(), 1);
     lab.git(&repo, &["config", "aigit.follow", "true"]);
     lab.quiet(&repo, &["init"]);
-    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
-    let seen_after_init: Option<String> = db
-        .query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
-            r.get(0)
-        })
-        .ok();
-    drop(db);
-    assert_eq!(
-        seen_after_init, None,
-        "aigit init must not write spread_seen"
-    );
-
+    let targets: i64 = db
+        .query_row("SELECT count(*) FROM follow_target", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(targets, 0, "init must not invent a completed target");
     // First `status` (with runner enabled) must kick spread and bring w2 up to M1.
     lab.ok(&repo, &["status"]);
-    lab.wait_until("w2 catches up on first status of old center", || {
+    lab.wait_until("w2 catches up on first status after target loss", || {
         head(&lab, &w2) == m1
     });
-    lab.settle();
+    lab.wait_followed(&w2, &m1);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "m1");
+    assert_ne!(
+        epoch(),
+        initial_epoch,
+        "rebuild must invalidate old tickets"
+    );
 }

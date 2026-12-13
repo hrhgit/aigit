@@ -1,5 +1,6 @@
 //! Pruning deleted work directories, stale temp files,
-//! and corrupt/wrong-format state files belonging to inactive worktrees.
+//! and corrupt state files belonging to inactive worktrees.
+//! Unsupported-format state files (and their sidecars/logs) are always preserved untouched.
 
 use super::state::DirState;
 use super::store::{ReadResult, home, key, read_path, scan_all};
@@ -9,8 +10,9 @@ use std::fs;
 use std::path::Path;
 
 /// Prune stale temps, files belonging to deleted work directories, and
-/// corrupt/wrong-format state files of other worktrees (skipping `skip_key` so
+/// corrupt state files of other worktrees (skipping `skip_key` so
 /// the current directory's own hook rebuilds it with `recovered = true`).
+/// Unsupported-format state files and their auxiliary files are always preserved.
 /// Returns live [`DirState`] entries sorted by directory path.
 pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
     let agent_home = home(data);
@@ -34,6 +36,10 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
                 } else {
                     dead_keys.push((entry.key, Some(st.dir)));
                 }
+            }
+            Ok(ReadResult::UnsupportedFormat { .. }) => {
+                // Never delete unsupported-format state files or their sidecars/logs.
+                live_keys.insert(entry.key);
             }
             Ok(ReadResult::Corrupt { dir, .. }) => {
                 let is_live = dir.as_deref().is_some_and(|d| Path::new(d).is_dir())
@@ -150,7 +156,7 @@ fn prune_orphan_aux_files(data: &Path, live_keys: &HashSet<String>) {
     }
 }
 
-/// Remove a corrupt/wrong-format state file (and its stale sidecar/log/temps)
+/// Remove a corrupt state file (and its stale sidecar/log/temps)
 /// belonging to an inactive live worktree while holding its lock, re-checking
 /// under the lock so concurrent hooks rebuilding that worktree are never disturbed.
 fn remove_corrupt_key(data: &Path, target_key: &str) {
@@ -208,6 +214,12 @@ fn remove_dead_key(data: &Path, dead_key: &str, expected_dir: Option<&str>) {
         None
     };
 
+    if matches!(
+        read_path(&state_file, None),
+        Ok(ReadResult::UnsupportedFormat { .. })
+    ) {
+        return;
+    }
     if expected_dir.is_some_and(|d| Path::new(d).is_dir()) {
         return;
     }

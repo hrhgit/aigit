@@ -9,6 +9,7 @@
 use crate::center::Center;
 use crate::plugin::exec;
 use aigit_core::error::Result;
+use aigit_core::platform::LockContext;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -89,11 +90,18 @@ pub fn collect(center: &Center, cwd: &Path) -> Result<Value> {
         return Ok(Value::Array(vec![one]));
     }
 
+    let lock_ctx = LockContext::capture();
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = programs
             .iter()
             .enumerate()
-            .map(|(idx, program)| scope.spawn(move || query_one(program, idx, cwd, at, limit, pid)))
+            .map(|(idx, program)| {
+                let lock_ctx = &lock_ctx;
+                scope.spawn(move || {
+                    let _locks = lock_ctx.enter();
+                    query_one(program, idx, cwd, at, limit, pid)
+                })
+            })
             .collect();
         handles
             .into_iter()
@@ -224,4 +232,149 @@ fn fail_entry(name: &str, error: String) -> Value {
         "held_count": 0,
         "held": [],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect;
+    use crate::center::Center;
+    use crate::workdir::WorkDir;
+    use aigit_core::platform::{self, LockGuard};
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Barrier;
+
+    fn run_git(root: &Path, dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join(".config"))
+            .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write_lock_dump_plugin(bin_dir: &Path, name: &str, out_file: &Path) {
+        let script = format!(
+            "printf '%s' \"${{AIGIT_LOCKS:-}}\" > '{}'\nprintf '{{\"ok\":true,\"alarms\":[],\"held\":[]}}\\n'\n",
+            out_file.display()
+        );
+        platform::write_shell_script(&bin_dir.join(format!("aigit-{name}")), &script).unwrap();
+    }
+
+    #[test]
+    fn parallel_status_plugins_inherit_caller_locks_without_leaking_sibling_locks() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-test-plugin-status-locks-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let w1 = root.join("w1");
+        let w2 = root.join("w2");
+        let bin = root.join("bin");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+
+        run_git(&root, &repo, &["init", "-q", "-b", "main"]);
+        run_git(&root, &repo, &["config", "user.name", "tester"]);
+        run_git(
+            &root,
+            &repo,
+            &["config", "user.email", "tester@example.invalid"],
+        );
+        fs::write(repo.join("f.txt"), "base\n").unwrap();
+        run_git(&root, &repo, &["add", "f.txt"]);
+        run_git(&root, &repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &root,
+            &repo,
+            &["worktree", "add", "-q", "-b", "b1", w1.to_str().unwrap()],
+        );
+        run_git(
+            &root,
+            &repo,
+            &["worktree", "add", "-q", "-b", "b2", w2.to_str().unwrap()],
+        );
+
+        let common = Center::common_dir(&repo).unwrap();
+        let center = Center::init(&common, &repo, Some("main")).unwrap();
+        let out_a = root.join("locks-a.txt");
+        let out_b = root.join("locks-b.txt");
+        write_lock_dump_plugin(&bin, "alpha", &out_a);
+        write_lock_dump_plugin(&bin, "beta", &out_b);
+        run_git(
+            &root,
+            &repo,
+            &["config", "aigit.pluginPath", bin.to_str().unwrap()],
+        );
+        run_git(&root, &repo, &["config", "--add", "aigit.status", "alpha"]);
+        run_git(&root, &repo, &["config", "--add", "aigit.status", "beta"]);
+        drop(center);
+
+        // Part 1: Sibling thread holds `w1`'s workdir lock + an extra lock while
+        // another thread runs `collect` (2 plugins -> `std::thread::scope`).
+        // Neither plugin may inherit any lock held by the sibling thread.
+        let sibling_lock = root.join("sibling.lock");
+        let held = Barrier::new(2);
+        let done = Barrier::new(2);
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                let c1 = Center::open(&common).unwrap();
+                let _wd = WorkDir::open(&c1, &w1).unwrap();
+                let _extra = LockGuard::take(&sibling_lock).unwrap();
+                held.wait();
+                done.wait();
+            });
+            let h2 = s.spawn(|| {
+                let c2 = Center::open(&common).unwrap();
+                held.wait();
+                let res = collect(&c2, &w2).unwrap();
+                done.wait();
+                let arr = res.as_array().unwrap();
+                assert_eq!(arr.len(), 2, "{res}");
+                assert!(arr.iter().all(|v| v["ok"] == Value::Bool(true)), "{res}");
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        assert_eq!(
+            fs::read_to_string(&out_a).unwrap(),
+            "",
+            "alpha leaked sibling lock"
+        );
+        assert_eq!(
+            fs::read_to_string(&out_b).unwrap(),
+            "",
+            "beta leaked sibling lock"
+        );
+
+        // Part 2: Caller thread holds a lock and calls `collect` (2 plugins ->
+        // `std::thread::scope`). Both plugins must inherit the caller's lock.
+        let caller_lock = root.join("caller.lock");
+        let _guard = LockGuard::take(&caller_lock).unwrap();
+        let c = Center::open(&common).unwrap();
+        let res = collect(&c, &w2).unwrap();
+        let arr = res.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "{res}");
+        assert!(arr.iter().all(|v| v["ok"] == Value::Bool(true)), "{res}");
+        for (name, path) in [("alpha", &out_a), ("beta", &out_b)] {
+            let raw = fs::read_to_string(path).unwrap();
+            assert!(
+                raw.contains("caller.lock"),
+                "{name} missed caller lock across thread::scope: `{raw}`"
+            );
+        }
+        drop(_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

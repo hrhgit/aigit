@@ -202,10 +202,10 @@ fn deleted_cli_db_clears_event_failed_backoff_and_retries_immediately() {
     assert!(cli_val(&lab, "event_failed:flaky").is_none());
 }
 
-// 1e. `spread_seen` 缺失：当成没铺过，按当前主干重铺一遍。
+// 1e. 跟随目标和目录进度缺失时，从当前主干和各目录重建。
 #[test]
 fn deleted_cli_db_respreads_idle_workdirs() {
-    let lab = Lab::new("cli-db-spread-seen");
+    let lab = Lab::new("cli-db-follow");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let m0 = lab.main();
@@ -221,7 +221,38 @@ fn deleted_cli_db_respreads_idle_workdirs() {
     lab.git(&repo, &["config", "aigit.follow", "true"]);
     lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(head(&lab, &w2), m1);
-    assert_eq!(cli_val(&lab, "spread_seen").as_deref(), Some(m1.as_str()));
+    assert_eq!(lab.line(&w2, "f.txt", 2), "m1");
+    lab.assert_followed(&w2, &m1);
+}
+
+// 主干没再变时，单独丢失目录表也要重新发现，保留同库里的订阅游标。
+#[test]
+fn lost_directory_table_rebuilds_at_the_same_main_without_resetting_event_cursors() {
+    let lab = Lab::new("cli-db-follow-inventory");
+    let repo = lab.repo();
+    let (a, b) = (lab.connect("a"), lab.connect("b"));
+    lab.plugin("watch", "cat >/dev/null");
+    lab.quiet(&repo, &["plugin", "add", "watch", "--on-event"]);
+    lab.quiet(&b, &["hold", "build"]);
+    lab.write(&a, "peer.txt", "published\n");
+    lab.quiet(&a, &["land", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+    let target = lab.main();
+    assert_eq!(lab.follow_reason(&b, &target).as_deref(), Some("held"));
+    lab.quiet(&repo, &["plugin", "run"]);
+    // Stop deliveries without asking `plugin remove` to delete its own cursor.
+    lab.git(&repo, &["config", "--unset-all", "aigit.onEvent"]);
+    let seen = cli_val(&lab, "event_seen:watch").unwrap();
+    lab.quiet(&b, &["hold", "--release", "build"]);
+    let db = rusqlite::Connection::open(lab.data().join("cli/state.db")).unwrap();
+    db.execute("DROP TABLE follow_dir", []).unwrap();
+    drop(db);
+    assert_ne!(head(&lab, &b), target);
+    lab.ok(&repo, &["ls"]);
+    lab.wait_followed(&b, &target);
+    assert_eq!(head(&lab, &b), target);
+    assert_eq!(lab.read(&b, "peer.txt"), "published\n");
+    assert_eq!(cli_val(&lab, "event_seen:watch"), Some(seen));
 }
 
 // 1f. `hook_health:<program>` 缺失：当成没有故障，下次问检查程序时仍坏会重新发现。

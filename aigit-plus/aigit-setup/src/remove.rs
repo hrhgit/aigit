@@ -208,6 +208,7 @@ fn build_remove_plan(
     partial: bool,
 ) -> Result<Vec<PlannedRemove>> {
     let git = ctx.git.as_ref().expect("checked above");
+    let center = repo::center_for_update(ctx)?;
     let mut steps = Vec::new();
     let touches_agent = cfg.plugins.contains(&Plugin::Agent)
         || (!partial && saved.managed.contains(&Plugin::Agent));
@@ -273,7 +274,7 @@ fn build_remove_plan(
     }
 
     // 4. 中心：默认保留，加 --purge 才删。
-    steps.push(make_purge_step(ctx, opts.purge));
+    steps.push(make_purge_step(ctx, center.initialized, opts.purge));
     Ok(steps)
 }
 
@@ -442,8 +443,7 @@ fn make_plugin_remove_step(
     })
 }
 
-fn make_purge_step(ctx: &RepoContext, purge: bool) -> PlannedRemove {
-    let center = repo::inspect_center(ctx);
+fn make_purge_step(ctx: &RepoContext, initialized: bool, purge: bool) -> PlannedRemove {
     let data_exists = ctx.git.as_ref().is_some_and(|g| g.data_dir.exists());
     if !purge {
         return skip_remove(
@@ -454,7 +454,7 @@ fn make_purge_step(ctx: &RepoContext, purge: bool) -> PlannedRemove {
             "中心已保留；如需一并删除中心请运行 aigit setup --remove --purge",
         );
     }
-    if !center.initialized && !data_exists {
+    if !initialized && !data_exists {
         return skip_remove(
             "purge",
             "purge",

@@ -13,6 +13,7 @@ import json
 import os
 import platform
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -44,7 +45,7 @@ FORBIDDEN_IN_SYSBIN = ("aigit", "claude", "codex", "agy", "dsh", "curl", "wget")
 PROOF_BOUNDARIES = [
     "旧包 0.2.9 与当前包 0.3.0 使用同一批离线编译程序打包（仅 0.2.9 省略 aigit-web 以验证换下程序清理与提示）。",
     "本次程序退回严格证明：install.sh 的 SemVer 发现、SHA256 校验、版本目录隔离、current 原子切换、.history 退回、换下程序移除及退回后对既有中心的操作。",
-    "本次不证明：跨编译期旧版二进制行为差异、旧版中心存储格式升级/数据降级、网络下载与跨平台打包（Windows install.ps1 / zigbuild glibc 约束）。",
+    "本次不证明：跨编译期旧版二进制行为差异、网络下载与跨平台打包（Windows install.ps1 / zigbuild glibc 约束）。",
 ]
 
 
@@ -228,6 +229,32 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     _, ver_json = run_json(["aigit", "--version", "--json"], root, installed_env)
     check(ver_json.get("ok") is True and ver_json.get("name") == "aigit", f"已装 aigit --version 异常：{ver_json}")
     return installed_env, cur_archive
+
+
+def check_unsupported_center(root: Path, env: dict[str, str]) -> None:
+    repo = root / "unsupported"
+    run(["git", "init", "-q", "-b", "main", str(repo)], root, env)
+    run(["git", "config", "aigit-setup.role", "local"], repo, env)
+    data = repo / ".git" / "aigit"
+    data.mkdir()
+    db = sqlite3.connect(data / "state.db")
+    try:
+        db.executescript("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"
+                         "INSERT INTO meta VALUES ('format', 'future');")
+    finally:
+        db.close()
+    (repo / "uncommitted.txt").write_text("keep\n", encoding="utf-8")
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    for args in (["init"], ["setup", "--dry-run"], ["setup"], ["setup", "--check"],
+                 ["setup", "--host", "demo"], ["setup", "--remove", "--purge"]):
+        code, response = run_json(["aigit", "--json", *args], repo, env, ok=False)
+        error = response.get("center", response).get("error")
+        check(code != 0 and error == "format", f"{args} 应明确拒绝未知格式：{response}")
+        check(snapshot() == before, f"{args} 拒绝格式后不应改动仓库")
 
 
 def stage_two_workdirs_and_skills(root: Path, env: dict[str, str]) -> tuple[Path, Path, Path]:
@@ -527,6 +554,7 @@ def main() -> int:
     try:
         home, prefix, releases, sysbin, base_env = build_sandbox(root)
         installed_env, cur_archive = stage_install_and_failures(root, home, prefix, releases, sysbin, bin_dir, target, base_env)
+        check_unsupported_center(root, installed_env)
         steps.append("install_failures_dry_run_upgrade_path")
         repo_a, wt1, wt2 = stage_two_workdirs_and_skills(root, installed_env)
         steps.append("two_workdirs_no_host_skills_conflict_land_revert")

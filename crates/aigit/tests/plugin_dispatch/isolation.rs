@@ -1,8 +1,8 @@
 //! Scratch-file isolation, `hooks/on-event` vs `aigit-hook` identity encoding,
-//! callback recursion / `AIGIT_LOCKS` isolation, and upgrade compatibility.
+//! callback recursion, and `AIGIT_LOCKS` isolation.
 use crate::common::{AIGIT, Lab};
 use crate::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
@@ -233,8 +233,8 @@ fn callback_exports_only_own_lock_and_nested_run_serves_idle_peer() {
 }
 
 #[test]
-fn legacy_event_lock_blocks_during_upgrade_and_preserves_cursors() {
-    let lab = Lab::new("dispatch-upgrade-legacy-lock");
+fn global_event_lock_does_not_gate_deliveries_or_reset_backoff() {
+    let lab = Lab::new("dispatch-ignore-global-lock");
     let repo = lab.repo();
     lab.git(&repo, &["config", "aigit.eventRetry", "3600"]);
     let dir = work(&lab, "a", 2);
@@ -242,7 +242,7 @@ fn legacy_event_lock_blocks_during_upgrade_and_preserves_cursors() {
     lab.plugin("flaky", "exit 2");
     lab.quiet(&repo, &["plugin", "add", "flaky", "--on-event"]);
 
-    // Establish real `event_seen:watch` and `event_failed:flaky` cursors before simulated upgrade.
+    // Establish real `event_seen:watch` and `event_failed:flaky` cursors.
     let v1 = lab.quiet(&dir, &["publish"])["published"]
         .as_str()
         .unwrap()
@@ -251,7 +251,8 @@ fn legacy_event_lock_blocks_during_upgrade_and_preserves_cursors() {
     assert!(has_version(&kept(&lab, "watch"), &v1));
     assert_eq!(listed(&lab, "flaky")["failed"]["tries"], 1);
 
-    // Hold legacy `event.lock` as a pre-upgrade `plugin run` would.
+    // A stale file at the retired path cannot gate either automatic or manual delivery.
+    assert!(!lab.data().join("event.lock").exists());
     let legacy = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -260,139 +261,25 @@ fn legacy_event_lock_blocks_during_upgrade_and_preserves_cursors() {
         .unwrap();
     legacy.lock().unwrap();
 
-    // Publish v2 with runner enabled: kick must NOT spawn while legacy event.lock is held.
-    lab.set_line(&dir, "f.txt", 3, "v2-during-upgrade");
-    let v2 = lab.ok(&dir, &["publish"])["published"]
+    lab.set_line(&dir, "f.txt", 3, "v2");
+    let v2 = lab.quiet(&dir, &["publish"])["published"]
         .as_str()
         .unwrap()
         .to_string();
-    let blocked = lab.quiet(&repo, &["plugin", "run"]);
-    assert_eq!(blocked["running"], true, "{blocked}");
-    assert_eq!(blocked["told"], json!({}), "{blocked}");
-    assert!(
-        !has_version(&kept(&lab, "watch"), &v2),
-        "new plugin run must wait while legacy event.lock is held"
-    );
-    assert!(
-        !lab.data().join("plugin.log").exists(),
-        "kick must not spawn while legacy event.lock is held"
-    );
-
-    // Release legacy lock: new delivery seamlessly continues from existing cursors & backoff.
-    drop(legacy);
-    let resumed = lab.quiet(&repo, &["plugin", "run"]);
-    assert_eq!(resumed["running"], false, "{resumed}");
+    let res = lab.quiet(&repo, &["plugin", "run"]);
+    assert_eq!(res["running"], false, "{res}");
     assert!(has_version(&kept(&lab, "watch"), &v2));
-    assert_eq!(
-        listed(&lab, "flaky")["failed"]["tries"],
-        1,
-        "existing backoff record must be preserved across upgrade"
-    );
-    wait_all_event_locks_free(&lab);
-}
-
-#[test]
-fn new_delivery_blocks_concurrent_legacy_exclusive_event_lock() {
-    let lab = Lab::new("dispatch-new-blocks-legacy");
-    let repo = lab.repo();
-    let dir = work(&lab, "a", 2);
-    let entered = lab.root.join("slow-entered");
-    let go = lab.root.join("slow-go");
-    let done = lab.root.join("slow-done");
-    let out = lab.root.join("slow");
-    lab.plugin("slow", &barrier_script(&entered, &go, &done, &out, 0));
-    lab.quiet(&repo, &["plugin", "add", "slow", "--on-event"]);
-
-    lab.quiet(&dir, &["publish"]);
-    std::thread::scope(|scope| {
-        let h = scope.spawn(|| lab.quiet(&repo, &["plugin", "run"]));
-        lab.wait_until("new plugin run pauses inside slow callback", || {
-            entered.exists()
-        });
-
-        let legacy_file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lab.data().join("event.lock"))
-            .unwrap();
-        let blocked = legacy_file.try_lock().is_err();
-        drop(legacy_file);
-
-        fs::write(&go, "").unwrap();
-        let _ = h.join().unwrap();
-        assert!(
-            blocked,
-            "legacy exclusive event.lock must NOT succeed while new delivery is active"
-        );
+    lab.set_line(&dir, "f.txt", 4, "v3");
+    let v3 = lab.ok(&dir, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lab.wait_until("automatic delivery while retired lock is held", || {
+        has_version(&kept(&lab, "watch"), &v3)
     });
+    assert_eq!(listed(&lab, "flaky")["failed"]["tries"], 1);
+    drop(legacy);
     wait_all_event_locks_free(&lab);
-}
-
-#[test]
-fn upgrade_dry_run_is_readonly_and_refuses_held_subscriber_lock() {
-    let lab = Lab::new("dispatch-upgrade-dynamic-lock");
-    let repo = lab.repo();
-    // Dress minimal format-2 schema so `init --upgrade --dry-run` succeeds when idle.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute_batch(
-        "CREATE TABLE landings(
-           main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
-           created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
-         CREATE TABLE reverted(landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
-         ALTER TABLE queue ADD COLUMN intent TEXT;
-         ALTER TABLE trunk_landings ADD COLUMN reverted_intent TEXT;
-         UPDATE meta SET value='2' WHERE key='format';",
-    )
-    .unwrap();
-    drop(db);
-
-    // Control: `--dry-run` with absent `event-locks/` stays strictly read-only.
-    let dry_ok = lab.run(
-        &repo,
-        &["init", "--upgrade", "--dry-run"],
-        &[("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
-    assert_eq!(dry_ok.code, 0, "{} {}", dry_ok.out, dry_ok.err);
-    assert!(
-        !lab.data().join("event-locks").exists(),
-        "--dry-run must never create event-locks/"
-    );
-
-    // Create and hold a per-subscriber lock under `event-locks/`: BOTH `--dry-run`
-    // and real `--upgrade` must fail with `error == "locked"` naming the lock cleanly.
-    let locks_dir = lab.data().join("event-locks");
-    fs::create_dir_all(&locks_dir).unwrap();
-    let sub_lock_path = locks_dir.join("p-watch-7761746368.event.lock");
-    let held = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&sub_lock_path)
-        .unwrap();
-    held.lock().unwrap();
-
-    for args in [
-        &["init", "--upgrade", "--dry-run"][..],
-        &["init", "--upgrade"][..],
-    ] {
-        let res = lab.run(&repo, args, &[("AIGIT_NO_RUNNER", "1")], None);
-        assert_ne!(
-            res.code, 0,
-            "expected locked error for {args:?}: {}",
-            res.out
-        );
-        assert_eq!(res.json["error"], "locked", "{}", res.out);
-        assert_eq!(
-            res.json["data"]["lock"], "event-locks/p-watch-7761746368.event.lock",
-            "{}",
-            res.out
-        );
-    }
-    drop(held);
 }
 
 #[test]

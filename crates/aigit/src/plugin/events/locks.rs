@@ -1,19 +1,14 @@
-//! Per-subscriber locking, safe identity encoding, isolated scratch naming,
-//! and shared/exclusive upgrade coordination on `event.lock`.
+//! Per-subscriber locking, safe identity encoding and isolated scratch naming.
 use super::{KEY, POINT};
 use crate::center::Center;
 use crate::plugin::exec;
 use aigit_core::Git;
 use aigit_core::error::Result;
-use aigit_core::platform::{self, LockGuard};
+use aigit_core::platform::{self, LockGuard, LockTransfer};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Whole-center event lock: held shared (`LOCK_SH`) by new per-subscriber
-/// `plugin run` processes so they run concurrently, while pre-upgrade
-/// `plugin run` and `aigit init --upgrade` hold it exclusively (`LOCK_EX`).
-const LEGACY_LOCK: &str = "event.lock";
 const LOCKS_DIR: &str = "event-locks";
 
 fn fnv1a_128(bytes: &[u8]) -> u128 {
@@ -76,38 +71,11 @@ pub(super) fn scratch_name(name: &str) -> String {
     format!("{}{}", scratch_prefix(name), std::process::id())
 }
 
-/// Shared lock on `<data_dir>/event.lock` held by new `plugin run` processes
-/// (and brief filtered-cursor updates) so concurrent new deliveries never block
-/// one another while remaining strictly mutually exclusive with pre-upgrade
-/// `plugin run` processes and `aigit init --upgrade` (which take `event.lock`
-/// exclusively). Not exported into `AIGIT_LOCKS` because shared locks do not
-/// self-deadlock across new `plugin run` calls.
-pub(super) struct SharedEventLock {
-    _file: File,
-}
-
-impl SharedEventLock {
-    pub(super) fn try_take(data_dir: &Path) -> Result<Option<Self>> {
-        let path = data_dir.join(LEGACY_LOCK);
-        if platform::check_not_held(&path).is_err() {
-            return Ok(None);
-        }
-        let file = File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
-        match file.try_lock_shared() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-        }
-    }
-}
-
 /// Only this subscriber's callback inherits this exclusive lock.
 pub(super) struct SubscriberLock(LockGuard);
+
+/// Detached subscriber lock transferred across a thread boundary.
+pub(super) struct DetachedSubscriberLock(LockTransfer);
 
 impl SubscriberLock {
     pub(super) fn try_take(data_dir: &Path, name: &str) -> Result<Option<Self>> {
@@ -117,6 +85,16 @@ impl SubscriberLock {
 
     pub(super) fn child_env(&self) -> Option<String> {
         self.0.child_env()
+    }
+
+    pub(super) fn detach(self) -> DetachedSubscriberLock {
+        DetachedSubscriberLock(self.0.detach())
+    }
+}
+
+impl DetachedSubscriberLock {
+    pub(super) fn attach(self) -> SubscriberLock {
+        SubscriberLock(self.0.attach())
     }
 }
 
@@ -145,16 +123,7 @@ pub(super) fn is_busy(data_dir: &Path, name: &str) -> bool {
     exclusive_locked(&lock_path(data_dir, name))
 }
 
-/// Whether `<data_dir>/event.lock` exists and is held exclusively (e.g. by a
-/// pre-upgrade `plugin run` or `aigit init --upgrade`), without creating files.
-/// Returns `false` when other new `plugin run` processes only hold shared locks.
-pub(super) fn legacy_exclusive_busy(data_dir: &Path) -> bool {
-    exclusive_locked(&data_dir.join(LEGACY_LOCK))
-}
-
-/// Fast pre-`prepare()` busy check for `aigit plugin run`: returns `true` when
-/// legacy `event.lock` is held exclusively or when every configured `on-event`
-/// subscriber is already being delivered by another process.
+/// Skip `prepare()` only when all configured subscribers are already busy.
 pub(crate) fn run_busy_before_prepare(dir: &Path) -> bool {
     let Ok(common) = Center::common_dir(dir) else {
         return false;
@@ -163,9 +132,6 @@ pub(crate) fn run_busy_before_prepare(dir: &Path) -> bool {
         return false;
     }
     let data = common.join("aigit");
-    if legacy_exclusive_busy(&data) {
-        return true;
-    }
     let git = Git::new(&common);
     let Ok(names) = exec::names_at(&data, &git, POINT, KEY) else {
         return false;
@@ -185,9 +151,6 @@ pub(in crate::plugin) fn cleanup_removed_scratch(data_dir: &Path, name: &str) {
     if !has_any {
         return;
     }
-    let Ok(Some(_shared)) = SharedEventLock::try_take(data_dir) else {
-        return;
-    };
     if let Ok(Some(_lock)) = SubscriberLock::try_take(data_dir, name) {
         exec::sweep(data_dir, &prefix, Duration::ZERO);
     }
@@ -235,38 +198,21 @@ mod tests {
     }
 
     #[test]
-    fn shared_event_lock_allows_concurrent_new_runs_and_excludes_legacy_exclusive() {
+    fn independent_subscribers_only_exclude_their_own_reentry() {
         let dir = std::env::temp_dir().join(format!(
-            "aigit-shared-evlock-{}-{}",
+            "aigit-sub-locks-{}-{}",
             std::process::id(),
             platform::now()
         ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        // Missing file is not busy and not created by probe.
-        assert!(!legacy_exclusive_busy(&dir));
-        assert!(!dir.join(LEGACY_LOCK).exists());
-
-        // Two shared locks succeed concurrently, while exclusive lock is blocked.
-        let s1 = SharedEventLock::try_take(&dir).unwrap().expect("shared 1");
-        let s2 = SharedEventLock::try_take(&dir).unwrap().expect("shared 2");
-        assert!(!legacy_exclusive_busy(&dir));
-        let probe_ex = File::options()
-            .read(true)
-            .write(true)
-            .open(dir.join(LEGACY_LOCK))
-            .unwrap();
-        assert!(probe_ex.try_lock().is_err(), "shared must block exclusive");
-        drop((s1, s2));
-
-        // Exclusive lock blocks shared lock and flips `legacy_exclusive_busy`.
-        probe_ex.lock().unwrap();
-        assert!(legacy_exclusive_busy(&dir));
-        assert!(SharedEventLock::try_take(&dir).unwrap().is_none());
-        drop(probe_ex);
-
-        let _ = fs::remove_dir_all(&dir);
+        let watch = SubscriberLock::try_take(&dir, "watch").unwrap().unwrap();
+        let hook = SubscriberLock::try_take(&dir, "").unwrap().unwrap();
+        assert!(SubscriberLock::try_take(&dir, "watch").unwrap().is_none());
+        assert!(!dir.join("event.lock").exists());
+        drop(watch);
+        assert!(!is_busy(&dir, "watch"));
+        assert!(is_busy(&dir, ""));
+        drop(hook);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

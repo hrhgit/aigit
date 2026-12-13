@@ -1,9 +1,10 @@
 //! A throw-away repository and helpers to drive the real `aigit` program on it.
 #![allow(dead_code, unused_imports)]
+mod follow;
 mod path;
 mod wait;
 pub use path::test_path;
-pub use wait::{WAIT_LIMIT, next_second, wait_child_output, wait_locks_free};
+pub use wait::{ReleaseGate, WAIT_LIMIT, next_second, wait_child_output, wait_locks_free};
 
 use serde_json::Value;
 use std::fmt;
@@ -18,17 +19,10 @@ pub const AIGIT: &str = env!("CARGO_BIN_EXE_aigit");
 pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
 /// Main: a ref of the center's own, not a branch.
 pub const MAIN: &str = "refs/aigit/main";
-/// Static center locks a background runner / event delivery / conflict refresh may hold.
+/// Static center locks the queue, branch mirror and conflict refresh may hold.
 /// Dynamic per-subscriber locks under `event-locks/*.event.lock` are also checked by
 /// `wait::wait_locks_free` whenever `event-locks/` exists.
-pub const CENTER_LOCKS: &[&str] = &[
-    "runner.lock",
-    "queue.lock",
-    "branch.lock",
-    "spread.lock",
-    "event.lock",
-    "refresh.lock",
-];
+pub const CENTER_LOCKS: &[&str] = &["runner.lock", "queue.lock", "branch.lock", "refresh.lock"];
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Lab {
@@ -401,18 +395,15 @@ impl Lab {
         wait::wait_until_ok(what, check)
     }
 
-    /// Wait until no queue runner is working and nothing is left to do.
-    ///
-    /// Also waits for any background runner that finished its batch to release
-    /// `runner.lock`, so it cannot loop back on `has_work` and pick up work
-    /// enqueued later with `AIGIT_NO_RUNNER=1`.
+    /// Drive an explicit queue pass and drain active writers, including
+    /// worktree writers that have already dropped the check dispatch lock.
     pub fn settle(&self) {
         self.settle_at(&self.repo(), &self.data());
     }
 
     /// Wait until background runners/plugins on an arbitrary center directory
     /// (`dir` inside the repo, `data_dir` = `<common>/aigit`) have drained and
-    /// released all center locks.
+    /// released their center and worktree locks.
     pub fn settle_at(&self, dir: &Path, data_dir: &Path) {
         self.wait_until_ok("the queue to drain", || {
             let r = self.quiet(dir, &["queue", "run"]);
@@ -425,14 +416,14 @@ impl Lab {
         self.wait_idle_at(data_dir);
     }
 
-    /// Wait until all center locks are free without starting a new `queue run`.
+    /// Wait for active center, subscriber and worktree writers without starting `queue run`.
     pub fn wait_idle(&self) {
         self.wait_idle_at(&self.data());
     }
 
-    /// Wait until all center locks under `data_dir` are free without starting a new `queue run`.
+    /// As `wait_idle`, for an arbitrary center.
     pub fn wait_idle_at(&self, data_dir: &Path) {
-        if let Err(held) = wait::wait_locks_free(data_dir, CENTER_LOCKS, WAIT_LIMIT) {
+        if let Err(held) = wait::drain_locks(data_dir, CENTER_LOCKS, WAIT_LIMIT, true) {
             panic!(
                 "timed out after {WAIT_LIMIT:?} waiting for background runner locks to clear; still held: {held:?}"
             );
@@ -456,14 +447,10 @@ impl Drop for Lab {
         if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
             return;
         }
-        // A queue runner started by the last command may still be at work. It
-        // holds one lock for as long as it lives, and others on the way: the
-        // queue's while it works the queue, then the branch's while it brings
-        // the branch along, then another while it goes through the work
-        // directories; removed under it, the directory would come back half
-        // made. Free twice running: a command holds none for a moment in
-        // between.
-        let _ = wait::wait_locks_free(&self.data(), CENTER_LOCKS, Duration::from_secs(30));
+        // Give queue, worktree and event writers a chance to finish. An idle
+        // center cannot prove a directory has caught up. Tests that depend
+        // on that must wait for the directory's own state before teardown.
+        let _ = wait::drain_locks(&self.data(), CENTER_LOCKS, Duration::from_secs(30), true);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

@@ -190,7 +190,7 @@ fn base_clearing_merging_also_clears_resolved_unresolved_list() {
     lab.git(&lab.repo(), &["config", "--unset", "aigit.follow"]);
     lab.write(&w2, "after.txt", "after\n");
     lab.ok(&w2, &["land"]);
-    lab.settle();
+    lab.wait_followed(&w1, &lab.main());
     assert_eq!(
         lab.git(&w1, &["rev-parse", "HEAD"]),
         lab.main(),
@@ -353,7 +353,7 @@ fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
     lab.git(&repo, &["config", "--unset", "aigit.follow"]);
     lab.write(&w2, "extra.txt", "extra\n");
     assert!(landed(&lab.ok(&w2, &["land"])));
-    lab.settle();
+    lab.wait_followed(&w1, &lab.main());
     assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), lab.main());
     assert!(lab.ok(&w1, &["status", "--no-plugins"])["merging"].is_null());
 }

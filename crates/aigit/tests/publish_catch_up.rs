@@ -504,12 +504,14 @@ fn run_paused_before_catch_up<T>(
                 None,
             )
         });
+        let release = common::ReleaseGate(&gate);
         lab.wait_until("paused before catch-up", || {
             gate.join("reached").exists() || h.is_finished()
         });
         assert!(gate.join("reached").exists());
         let extra = on_pause();
-        fs::write(gate.join("go"), "").unwrap();
+        assert!(!h.is_finished(), "publish must remain paused during {tag}");
+        drop(release);
         (h.join().unwrap(), extra)
     })
 }
@@ -551,7 +553,8 @@ fn publish_catch_up_rechecks_concurrent_edits_main_snapshot_and_follow_error() {
         &["publish", "--release-hold", "h1", "--catch-up"],
         || {
             lab2.write(&b2, "h.txt", "peer-m2\n");
-            land(&lab2, &b2);
+            // A still owns its lock. Only wait for B's checkless landing.
+            assert!(landed(&lab2.quiet(&b2, &["land", "--no-wait"])));
             lab2.main()
         },
     );
@@ -619,8 +622,8 @@ fn normal_path_publish_and_skipped_catch_up_add_zero_git_processes() {
 }
 
 #[test]
-fn peer_catch_up_preserves_local_commit_closes_same_content_and_keeps_spread_seen() {
-    // (a) Local commit H1 + peer landing M1 -> Aigit-Catch-Up merge, keeps H1 published & spread_seen.
+fn peer_catch_up_preserves_local_commit_closes_same_content_and_respects_peer_holds() {
+    // (a) Local commit H1 + peer landing M1 -> Aigit-Catch-Up merge, keeps H1 published while C remains held.
     let lab = Lab::new("pcu-commit-and-seen");
     let (a, b, c) = (lab.connect("a"), lab.connect("b"), lab.connect("c"));
     let start = lab.main();
@@ -633,7 +636,6 @@ fn peer_catch_up_preserves_local_commit_closes_same_content_and_keeps_spread_see
     lab.set_line(&b, "f.txt", 2, "peer-c");
     land(&lab, &b);
     let m1 = lab.main();
-    lab.quiet(&c, &["hold", "--release", "hc"]);
     let pub_a = lab.ok(&a, &["publish", "--release-hold", "h1", "--catch-up"]);
     lab.wait_idle();
     assert!(
@@ -644,11 +646,11 @@ fn peer_catch_up_preserves_local_commit_closes_same_content_and_keeps_spread_see
         (lab.line(&a, "f.txt", 2), lab.read(&a, "local.txt")),
         ("peer-c".into(), "from-commit\n".into())
     );
-    assert_eq!(
-        head(&lab, &c),
-        start,
-        "must not reset global spread_seen for C"
-    );
+    assert_eq!(head(&lab, &c), start, "C still holds its own directory");
+    lab.quiet(&c, &["hold", "--release", "hc"]);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(head(&lab, &c), m1);
+    assert_eq!(lab.line(&c, "f.txt", 2), "peer-c");
     let st_a = lab.quiet(&a, &["status", "--no-plugins"]);
     assert_eq!(
         (

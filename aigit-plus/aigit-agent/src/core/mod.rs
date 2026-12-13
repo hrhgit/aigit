@@ -13,7 +13,6 @@ pub mod area;
 mod caught_up;
 mod caught_up_diff;
 mod check_cmd;
-mod compat;
 mod config;
 mod config_cache;
 mod conflict;

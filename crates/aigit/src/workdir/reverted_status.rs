@@ -5,8 +5,8 @@
 //! landings taken back by one `revert --to`) by where the landing sits, newer
 //! first. `reverted_total` counts them all.
 use super::items;
-use super::origin::{is_local_machine, read_dir_id};
-use crate::center::Center;
+use super::origin::read_dir_id;
+use crate::center::{Center, is_local_machine};
 use aigit_core::error::{Result, err};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};

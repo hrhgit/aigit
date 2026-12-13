@@ -1,14 +1,7 @@
-//! The walk phase of `aigit queue run`: aligning the branch `main` and
-//! spreading main to idle work directories, under `spread.lock` only.
-//!
-//! The walk lock is taken without waiting. Whoever finds it held leaves the
-//! walk to its holder, which looks at the real state again after letting go
-//! (`Walker::recheck`). `runner.lock` is never held here, so a slow
-//! `followCommand` never keeps a new check from being asked.
-use super::progress::{
-    self, BusyLock, WalkNeed, WalkTurn, needs_spread, needs_spread_at, walk_need,
-};
-use super::spread::{self, enlisted_gitdirs};
+//! One queue invocation accumulates its own results. Neither directory
+//! selection nor rechecking depends on another invocation completing a pass.
+use super::progress::BusyLock;
+use super::{scheduler, spread};
 use crate::center::Center;
 use crate::mirror::{self, AlignMode, AlignResult};
 use crate::workdir;
@@ -26,28 +19,15 @@ fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
     }
 }
 
-/// Opaque record of one walk under `spread.lock`: passed back to
-/// [`Walker::recheck`] after the lock is released.
 pub(crate) struct WalkPass {
-    start_main: Option<String>,
-    brought_any: bool,
-    errored: bool,
-    busy_locks: Vec<BusyLock>,
-    enlisted: Vec<PathBuf>,
-    aligned_main: Option<String>,
-    aligned_branch: Option<String>,
-    align_busy: Option<BusyLock>,
+    aligned: Aligned,
+    main: Option<String>,
     close_busy: Vec<BusyLock>,
-}
-
-impl WalkPass {
-    fn skipped_busy(&self) -> bool {
-        !self.busy_locks.is_empty()
-    }
+    progressed: bool,
 }
 
 /// Multi-round walk state owned by `follow` for one `aigit queue run`.
-pub(crate) struct Walker {
+pub(crate) struct FollowRun {
     /// Directories main was brought into (`brought` in the reply).
     brought: Vec<String>,
     /// Main checkouts whose `followCommand` already failed in the current round.
@@ -58,17 +38,17 @@ pub(crate) struct Walker {
     first_round: bool,
 }
 
-impl Walker {
+impl FollowRun {
     pub(crate) fn new(initial: AlignResult) -> Self {
-        let mut walker = Self {
+        let mut run = Self {
             brought: Vec::new(),
             skip: Vec::new(),
             initial_busy: None,
             busy_reloops: 0,
             first_round: true,
         };
-        walker.initial_busy = walker.record_align(initial);
-        walker
+        run.initial_busy = run.record_align(initial);
+        run
     }
 
     pub(crate) fn into_brought(self) -> Vec<String> {
@@ -85,53 +65,63 @@ impl Walker {
         res.busy
     }
 
-    /// Take the walk lock and walk. `None`: another process is walking; it
-    /// looks again after letting go. On the first round (`recheck`) the
-    /// directories are looked at even when main has not moved since the last
-    /// walk, so one that was held or busy then follows now; if another process
-    /// is walking, its next look is made to cover them.
-    pub(crate) fn step(&mut self, center: &Center) -> Result<Option<WalkPass>> {
-        let recheck = self.first_round;
-        if self.first_round {
-            self.first_round = false;
-        } else {
+    pub(crate) fn step(&mut self, center: &Center) -> Result<WalkPass> {
+        let first = std::mem::take(&mut self.first_round);
+        if !first {
             self.skip.clear();
         }
-        let Some(turn) = progress::try_walk(center)? else {
-            if recheck {
-                progress::hand_over(center);
-            }
-            return Ok(None);
-        };
         let aligned = self.first_align(center);
-        let mut pass = self.spread_loop(center, &turn, recheck, aligned);
-        pass.close_busy = workdir::close_done_at_main(center, true).unwrap_or_default();
-        Ok(Some(pass))
+        let pass = spread::run_pass(center, &self.skip, first)?;
+        let progressed = !pass.brought.is_empty();
+        for dir in pass.brought {
+            push_unique(&mut self.brought, dir);
+        }
+        let close_busy = workdir::close_done_at_main(center, true)?;
+        Ok(WalkPass {
+            aligned,
+            main: pass.start_main,
+            close_busy,
+            progressed,
+        })
     }
 
-    /// After releasing `spread.lock`, decide whether another walk round is
-    /// needed (main moved, a directory was connected, a skipped transient lock
-    /// was freed, or `aigit.main` still needs aligning).
     pub(crate) fn recheck(
         &mut self,
         center: &Center,
         pass: Option<&WalkPass>,
         external_progress: bool,
-    ) -> bool {
-        if external_progress || pass.is_some_and(|p| p.brought_any) {
+    ) -> Result<bool> {
+        if external_progress || pass.is_some_and(|p| p.progressed) {
             self.busy_reloops = 0;
         }
-        match recheck_walk(center, pass, self.busy_reloops) {
-            Recheck::Done => false,
-            Recheck::Work => {
-                self.busy_reloops = 0;
-                true
-            }
-            Recheck::BusyFreed => {
-                self.busy_reloops += 1;
-                true
-            }
+        let Some(main) = center.git.ref_commit(MAIN)? else {
+            return Ok(false);
+        };
+        if !mirror::branch::follows(center) {
+            return Ok(false);
         }
+        if pass.is_some_and(|p| p.main.as_ref().is_some_and(|m| m != &main))
+            || scheduler::pending(center, &main, false)?
+        {
+            return Ok(true);
+        }
+        let align = mirror::needs_align(center, Some(&main))?;
+        let Some(pass) = pass else { return Ok(align) };
+        if align
+            && (pass.aligned.main.as_ref() != Some(&main)
+                || pass.aligned.branch != mirror::state::branch_at(center)?)
+        {
+            return Ok(true);
+        }
+        if self.busy_reloops < MAX_BUSY_RELOOPS
+            && (scheduler::wake_ready(center)?
+                || (align && pass.aligned.busy.as_ref().is_some_and(BusyLock::is_free))
+                || pass.close_busy.iter().any(BusyLock::is_free))
+        {
+            self.busy_reloops += 1;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn align(&mut self, center: &Center) -> Aligned {
@@ -158,62 +148,6 @@ impl Walker {
         res.busy = res.busy.or_else(|| self.initial_busy.take());
         res
     }
-
-    /// Run up to 8 `spread` rounds while main advances, keeping `aigit.main`
-    /// aligned if main moved during a round.
-    fn spread_loop(
-        &mut self,
-        center: &Center,
-        turn: &WalkTurn,
-        recheck: bool,
-        mut aligned: Aligned,
-    ) -> WalkPass {
-        let mut pass = WalkPass {
-            start_main: None,
-            brought_any: false,
-            errored: false,
-            busy_locks: Vec::new(),
-            enlisted: Vec::new(),
-            aligned_main: None,
-            aligned_branch: None,
-            align_busy: None,
-            close_busy: Vec::new(),
-        };
-        for round in 0..8 {
-            let outcome = match spread::run_pass(center, turn, &self.skip, recheck && round == 0) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
-                    pass.errored = true;
-                    break;
-                }
-            };
-            let skipped_busy = outcome.skipped_busy();
-            pass.brought_any |= !outcome.brought.is_empty();
-            for dir in outcome.brought {
-                push_unique(&mut self.brought, dir);
-            }
-            if outcome.start_main.is_some() {
-                pass.start_main = outcome.start_main.clone();
-                pass.busy_locks = outcome.busy_locks;
-                pass.enlisted = outcome.enlisted;
-            }
-            let cur_main = center.git.ref_commit(MAIN).ok().flatten();
-            if cur_main != aligned.main {
-                aligned = self.align(center);
-            }
-            if skipped_busy && cur_main == outcome.start_main {
-                break;
-            }
-            if !needs_spread(center).unwrap_or(false) {
-                break;
-            }
-        }
-        pass.aligned_main = aligned.main;
-        pass.aligned_branch = aligned.branch;
-        pass.align_busy = aligned.busy;
-        pass
-    }
 }
 
 /// Where the branch `main` stood after an alignment.
@@ -235,85 +169,31 @@ fn align_after_batch(center: &Center) -> AlignResult {
     }
 }
 
-/// What the post-release recheck found for the walk.
-enum Recheck {
-    Done,
-    Work,
-    BusyFreed,
-}
-
-/// After letting go of the walk lock: walk again if main moved, a directory
-/// was connected, a skipped transient lock was freed, or the branch `main`
-/// still needs aligning. Without a walk of its own this round (`pass` is
-/// `None`), a process only walks for what it changed itself.
-fn recheck_walk(center: &Center, pass: Option<&WalkPass>, busy_reloops: u8) -> Recheck {
-    let cur_main = center.git.ref_commit(MAIN).ok().flatten();
-    let Some(pass) = pass else {
-        return match walk_need(center, cur_main.as_deref()) {
-            WalkNeed::None => Recheck::Done,
-            WalkNeed::Spread | WalkNeed::AlignOnly => Recheck::Work,
-        };
-    };
-    let busy_freed =
-        |locks: &[BusyLock]| busy_reloops < MAX_BUSY_RELOOPS && locks.iter().any(BusyLock::is_free);
-    if !pass.errored && mirror::branch::follows(center) {
-        if pass.start_main.is_some()
-            && enlisted_gitdirs(center)
-                .ok()
-                .is_some_and(|now_dirs| now_dirs.iter().any(|d| !pass.enlisted.contains(d)))
-        {
-            let _ = progress::reset_seen(center);
-            return Recheck::Work;
-        }
-        if needs_spread_at(center, cur_main.as_deref()).unwrap_or(false) {
-            if !pass.skipped_busy() || cur_main != pass.start_main {
-                return Recheck::Work;
-            }
-            if busy_freed(&pass.busy_locks) {
-                return Recheck::BusyFreed;
-            }
-        }
-    }
-    if mirror::needs_align(center, cur_main.as_deref()).unwrap_or(false) {
-        let cur_branch = mirror::state::branch_at(center).ok().flatten();
-        if cur_main != pass.aligned_main || cur_branch != pass.aligned_branch {
-            return Recheck::Work;
-        }
-        if busy_freed(pass.align_busy.as_slice()) {
-            return Recheck::BusyFreed;
-        }
-    }
-    if busy_freed(&pass.close_busy) {
-        return Recheck::BusyFreed;
-    }
-    Recheck::Done
-}
-
 #[cfg(test)]
 mod tests {
-    use super::Walker;
+    use super::FollowRun;
     use crate::follow::BusyLock;
     use crate::mirror::AlignResult;
     use std::path::PathBuf;
 
     #[test]
-    fn walker_records_initial_align_and_deduplicates_brought_and_skip() {
-        let mut walker = Walker::new(AlignResult {
+    fn run_records_initial_align_and_deduplicates_brought_and_skip() {
+        let mut run = FollowRun::new(AlignResult {
             caught_up: Some(PathBuf::from("/repo")),
             failed: Some(PathBuf::from("/repo")),
             busy: Some(BusyLock::AlreadyFreed),
         });
-        assert_eq!(walker.initial_busy, Some(BusyLock::AlreadyFreed));
-        assert_eq!(walker.skip, vec![PathBuf::from("/repo")]);
+        assert_eq!(run.initial_busy, Some(BusyLock::AlreadyFreed));
+        assert_eq!(run.skip, vec![PathBuf::from("/repo")]);
 
         // Recording the same caught_up/failed path again does not duplicate entries.
-        let busy = walker.record_align(AlignResult {
+        let busy = run.record_align(AlignResult {
             caught_up: Some(PathBuf::from("/repo")),
             failed: Some(PathBuf::from("/repo")),
             busy: None,
         });
         assert_eq!(busy, None);
-        assert_eq!(walker.skip, vec![PathBuf::from("/repo")]);
-        assert_eq!(walker.into_brought(), vec!["/repo"]);
+        assert_eq!(run.skip, vec![PathBuf::from("/repo")]);
+        assert_eq!(run.into_brought(), vec!["/repo"]);
     }
 }

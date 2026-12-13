@@ -14,8 +14,7 @@
 //!   newest event sequence (no historical replay).
 //! - `event_failed:<plugin>`: JSON failure/backoff state for `<plugin>`.
 //!   Missing -> treat as healthy and retry delivery immediately.
-//! - `spread_seen`: last `refs/aigit/main` commit spread to connected work
-//!   directories. Missing -> treat as not spread yet and re-spread current main.
+//! - Follow scheduling tables are owned by `follow` and can be rebuilt.
 //! - `hook_health:<program>`: JSON center-wide infrastructure alarm for a
 //!   `pre-land` check program. Missing -> treat as healthy; re-detected on the
 //!   next check if the failure persists.
@@ -30,11 +29,11 @@ use std::time::Duration;
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 const LOG_PAGES: u32 = 64;
 
-fn db_err(e: rusqlite::Error) -> Error {
+pub(crate) fn db_err(e: rusqlite::Error) -> Error {
     Error::new("db", format!("命令行状态库出错：{e}"))
 }
 
-fn is_missing_table(e: &rusqlite::Error) -> bool {
+pub(crate) fn is_missing_table(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table"))
 }
 
@@ -70,7 +69,10 @@ impl CliDb {
 
     /// Open `cli/state.db` for reading if it already exists on disk; returns
     /// `Ok(None)` without creating the file when absent.
-    fn with_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
+    pub(crate) fn with_read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
         let mut slot = self.conn.borrow_mut();
         if slot.is_none() {
             if !self.path.is_file() {
@@ -85,7 +87,7 @@ impl CliDb {
 
     /// Open (creating if missing) and configure WAL + schema for writes, then
     /// run `f` inside one `IMMEDIATE` transaction.
-    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut slot = self.conn.borrow_mut();
         if slot.is_none() {
             if let Some(parent) = self.path.parent() {

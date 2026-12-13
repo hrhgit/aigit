@@ -21,7 +21,7 @@ pub(crate) use locks::run_busy_before_prepare;
 pub(crate) use state::{ensure_noticed, has_unfiltered, notice, on_event_names};
 pub(in crate::plugin) use state::{on_registered, state_keys, subscriber_status};
 
-use self::locks::{SharedEventLock, SubscriberLock};
+use self::locks::SubscriberLock;
 use self::state::Failure;
 use super::exec;
 use crate::center::{Center, MainInfo};
@@ -103,9 +103,6 @@ fn advance_unmatched_locked(
     if next <= at {
         return Ok(());
     }
-    let Some(_shared) = SharedEventLock::try_take(&center.dir)? else {
-        return Ok(());
-    };
     let Some(_lock) = SubscriberLock::try_take(&center.dir, name)? else {
         return Ok(());
     };
@@ -248,7 +245,7 @@ pub(crate) fn kick(
     if !events_due_for_kick(center, names, known_main, main_exact).unwrap_or(false) {
         return;
     }
-    if defer_spawn || locks::legacy_exclusive_busy(&center.dir) {
+    if defer_spawn {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -430,16 +427,11 @@ fn deliver_subscriber(center: &Center, name: &str, initial_lock: SubscriberLock)
 /// Deliver owed events to every currently idle subscriber in parallel, skipping
 /// busy subscribers (each busy subscriber's active worker rechecks on unlock).
 pub(crate) fn run(center: &Center) -> Result<Value> {
-    if locks::legacy_exclusive_busy(&center.dir) {
-        return Ok(json!({"running": true, "told": {}}));
-    }
     let names = exec::names(center, POINT, KEY)?;
     if names.is_empty() {
         return Ok(json!({"running": false, "told": {}}));
     }
-    let Some(_shared) = SharedEventLock::try_take(&center.dir)? else {
-        return Ok(json!({"running": true, "told": {}}));
-    };
+    let parent_ctx = platform::LockContext::capture();
     let mut acquired: Vec<(String, SubscriberLock)> = Vec::new();
     let mut any_busy = false;
     for name in names {
@@ -458,13 +450,20 @@ pub(crate) fn run(center: &Center) -> Result<Value> {
         vec![(shown, deliver_subscriber(center, &name, lock))]
     } else {
         let common = &center.git.common;
+        let detached: Vec<_> = acquired
+            .into_iter()
+            .map(|(name, lock)| (name, lock.detach()))
+            .collect();
         center.done();
         std::thread::scope(|scope| {
-            let handles: Vec<_> = acquired
+            let handles: Vec<_> = detached
                 .into_iter()
                 .map(|(name, lock)| {
                     let shown = exec::shown_name(&name, POINT);
+                    let parent_ctx = &parent_ctx;
                     let handle = scope.spawn(move || {
+                        let _locks = parent_ctx.enter();
+                        let lock = lock.attach();
                         let sub_center = Center::open(common)?;
                         deliver_subscriber(&sub_center, &name, lock)
                     });

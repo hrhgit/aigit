@@ -16,7 +16,7 @@
 use super::super::WorkDir;
 use super::index_undo::{diff_tree_entries, path_to_utf8};
 use super::recover_files::{MAIN_JOURNAL, WriteStep};
-use super::step_verdict::{Position, STEP_FORMAT, Verdict};
+use super::step_verdict::{Position, Verdict};
 use crate::center::Center;
 use crate::mirror::branch::branch_lock;
 use aigit_core::error::{Error, Result, err};
@@ -90,17 +90,17 @@ impl WorkDir {
             return Value::Null;
         };
         let step = fs::read(&path)
-            .ok()
-            .and_then(|b| super::super::compat::parse_write_step(&b).ok());
+            .map_err(Error::from)
+            .and_then(|bytes| WriteStep::parse(&path, &bytes));
         let mut found = match step.map(|s| (s.verdict(center, self), s)) {
-            None => json!({"verdict": "unreadable"}),
-            Some((Ok(Verdict::Unknown { why, at }), s)) => s.diagnosis(center, &why, at.as_deref()),
-            Some((Ok(v), _)) => json!({"verdict": match v {
+            Err(e) => json!({"verdict": "unreadable", "why": e.message}),
+            Ok((Ok(Verdict::Unknown { why, at }), s)) => s.diagnosis(center, &why, at.as_deref()),
+            Ok((Ok(v), _)) => json!({"verdict": match v {
                 Verdict::Done => "done",
                 Verdict::NotStarted => "not_started",
                 _ => "undone",
             }}),
-            Some((Err(e), _)) => json!({"verdict": "error", "why": e.message}),
+            Ok((Err(e), _)) => json!({"verdict": "error", "why": e.message}),
         };
         found["journal"] = path.to_string_lossy().into();
         found
@@ -109,21 +109,7 @@ impl WorkDir {
 
 fn look(center: &Center, wd: &mut WorkDir, path: PathBuf) -> Result<Scene> {
     let bytes = fs::read(&path)?;
-    let step = super::super::compat::parse_write_step(&bytes).map_err(|_| {
-        Error::new(
-            "unfinished_write",
-            format!(
-                "读不懂记录 {}，多半是更新版本的 aigit 写的：用那个版本处理",
-                path.display()
-            ),
-        )
-    })?;
-    if step.format > STEP_FORMAT {
-        return err(
-            "unfinished_write",
-            "记录来自更新版本的 aigit，请用能读取该记录的版本恢复",
-        );
-    }
+    let step = WriteStep::parse(&path, &bytes)?;
     let (why, at) = match step.verdict(center, wd)? {
         Verdict::Unknown { why, at } => (why, at),
         _ => return err("nothing", "这一步能自动处理，直接运行 aigit sync"),

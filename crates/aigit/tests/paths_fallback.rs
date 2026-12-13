@@ -136,10 +136,11 @@ fn path_publish_falls_back_when_saved_change_is_missing() {
     let gitdir = PathBuf::from(lab.git(&work, &["rev-parse", "--absolute-git-dir"]));
     let state_path = gitdir.join("aigit-work.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    state["change"] = Value::Null;
+    let id = state["change"].take();
     fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
-    // Without its id it is treated as another directory of the same name.
-    fs::remove_file(gitdir.join("aigit-dir-id")).unwrap();
+    // End the original binding. There is no attached change to restore.
+    let closed = lab.request(serde_json::json!({"op":"close", "change":id, "reason":"abandoned"}));
+    assert_eq!(closed.code, 0, "{}", closed.out);
     lab.write(&work, "f.txt", "second\n");
     let result = lab.run(
         &work,

@@ -260,6 +260,10 @@ fn peer_activity(
     let peer_state = match read_peer_state(&place.data(), peer_dir) {
         Ok(ReadResult::Ok(st)) => st,
         Ok(ReadResult::Missing | ReadResult::Corrupt { .. }) => return PeerActivity::Active,
+        Ok(ReadResult::UnsupportedFormat { reason, .. }) => {
+            eprintln!("aigit-agent: 读取对方目录状态失败：{reason}");
+            return PeerActivity::Active;
+        }
         Err(e) => {
             eprintln!("aigit-agent: 读取对方目录状态失败：{e}");
             return PeerActivity::Active;

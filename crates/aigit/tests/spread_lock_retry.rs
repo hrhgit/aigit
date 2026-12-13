@@ -1,10 +1,9 @@
-//! `spread` skipping a directory due to a transient lock (`aigit-work.lock` held
-//! by read-only `status` or a git ref lock) must NOT advance `spread_seen`, so the
-//! next runner kick catches the directory up without waiting for main to advance
-//! again — and must NOT busy-spin while the lock stays held (docs/core/workdir.md).
+//! A transient worktree or Git lock delays only the affected directory. The
+//! next wakeup must suffice without advancing main, with no busy loop while
+//! the lock is held (docs/core/workdir.md).
 mod common;
 
-use common::{Lab, WAIT_LIMIT, landed, strings};
+use common::{Lab, ReleaseGate, WAIT_LIMIT, landed, strings};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -14,30 +13,13 @@ fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
 }
 
-fn spread_seen(lab: &Lab) -> Option<String> {
-    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).ok()?;
-    db.query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
-        r.get(0)
-    })
-    .ok()
-}
-
 fn brought(run: &Value) -> Vec<String> {
     let name = |dir: String| dir.rsplit(['/', '\\']).next().unwrap_or("").to_string();
     strings(&run["brought"]).into_iter().map(name).collect()
 }
 
-/// Ensures a paused child process is released even if an assertion panics.
-struct ReleaseGate<'a>(&'a Path);
-
-impl Drop for ReleaseGate<'_> {
-    fn drop(&mut self) {
-        let _ = fs::write(self.0.join("go"), "");
-    }
-}
-
 #[test]
-fn spread_skipped_by_status_lock_keeps_spread_seen_and_catches_up_on_next_kick() {
+fn busy_directory_records_wait_and_catches_up_on_next_kick() {
     let lab = Lab::new("spread-status-lock");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
@@ -74,14 +56,8 @@ fn spread_skipped_by_status_lock_keeps_spread_seen_and_catches_up_on_next_kick()
         assert_eq!(head(&lab, &w1), m1);
         assert_eq!(head(&lab, &w2), start, "w2 skipped while status holds lock");
 
-        // Key invariant: because w2 was skipped for a lock, `spread_seen` must NOT
-        // have advanced to `m1`.
-        let seen = spread_seen(&lab);
-        assert_ne!(
-            seen.as_deref(),
-            Some(m1.as_str()),
-            "spread must not advance spread_seen when a workdir was skipped due to lock"
-        );
+        lab.assert_followed(&w1, &m1);
+        assert_eq!(lab.follow_reason(&w2, &m1).as_deref(), Some("busy"));
 
         // Release `status`: it drops `aigit-work.lock` and kicks the runner on exit.
         drop(_release);
@@ -94,17 +70,12 @@ fn spread_skipped_by_status_lock_keeps_spread_seen_and_catches_up_on_next_kick()
     lab.wait_until("w2 catches up to m1 after status finishes", || {
         head(&lab, &w2) == m1
     });
-    lab.settle();
+    lab.wait_followed(&w2, &m1);
     assert_eq!(lab.main(), m1, "main did not advance again");
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
     assert!(
         lab.quiet(&w2, &["status"])["catch_up_error"].is_null(),
         "lock skip must not write catch_up_error"
-    );
-    assert_eq!(
-        spread_seen(&lab).as_deref(),
-        Some(m1.as_str()),
-        "spread_seen advances once no directory is skipped for lock"
     );
     let again = lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(brought(&again), [""; 0], "{again}");
@@ -183,11 +154,7 @@ fn spread_does_not_busy_spin_while_workdir_lock_stays_held() {
             passes, 1,
             "single queue run must execute exactly 1 spread pass when only a lock is busy"
         );
-        assert_ne!(
-            spread_seen(&lab).as_deref(),
-            Some(m1.as_str()),
-            "spread_seen must remain behind while w2 was skipped for lock"
-        );
+        assert_eq!(lab.follow_reason(&w2, &m1).as_deref(), Some("busy"));
 
         // 2. Measure wall-clock time of an unpaused `queue run` while lock stays held:
         //    must finish immediately without spinning on the lock.
@@ -211,7 +178,9 @@ fn spread_does_not_busy_spin_while_workdir_lock_stays_held() {
         //    also settle promptly (background runner runs once and exits; no self-kick).
         let bg_started = Instant::now();
         lab.ok(&repo, &["ls"]);
-        lab.settle();
+        // Only observe center activity. The test intentionally holds w2's
+        // worktree lock, and another explicit queue pass could mask a lost wakeup.
+        common::wait_locks_free(&lab.data(), common::CENTER_LOCKS, WAIT_LIMIT).unwrap();
         let bg_elapsed = bg_started.elapsed();
         assert!(
             bg_elapsed < Duration::from_secs(5),
@@ -224,20 +193,18 @@ fn spread_does_not_busy_spin_while_workdir_lock_stays_held() {
         assert_eq!(holder.join().unwrap().code, 0);
     });
 
-    // Once the lock is gone, the next runner pass brings w2 up to m1 and advances spread_seen.
+    // Once the lock is gone, an explicit run clears the wait and catches up w2.
     let run3 = lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(brought(&run3), ["w2"], "{run3}");
     assert_eq!(head(&lab, &w2), m1);
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
-    assert_eq!(spread_seen(&lab).as_deref(), Some(m1.as_str()));
+    lab.assert_followed(&w2, &m1);
 }
 
-/// While a runner already skipped `w2` (`CommandBusy`) and is about to exit
-/// holding `runner.lock`, `w2`'s `status` finishes, releases `aigit-work.lock`,
-/// and calls `kick_runner()`. The kick must NOT be lost: the runner re-checks
-/// after releasing `runner.lock` and catches `w2` up to `m1`.
+/// A runner has already registered that w2 is busy. Releasing the lock
+/// must wake another consumer before the first runner can recheck w2.
 #[test]
-fn spread_skipped_lock_unlock_while_runner_holds_lock_is_not_lost() {
+fn status_unlock_wakes_the_directory_before_the_first_runner_exits() {
     let lab = Lab::new("spread-kick-race");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
@@ -290,35 +257,38 @@ fn spread_skipped_lock_unlock_while_runner_holds_lock_is_not_lost() {
             "pause point spread_before_seen was never reached"
         );
         assert_eq!(head(&lab, &w2), start, "w2 was skipped by pass 1");
+        assert_eq!(lab.follow_reason(&w2, &m1).as_deref(), Some("busy"));
 
-        // Release `status` while runner STILL holds `runner.lock`: `status` drops
-        // `aigit-work.lock` and calls `kick_runner()`, leaving `runner.kick`.
+        // No query command or explicit runner is allowed to provide the wakeup.
         drop(_rel_status);
         let st = looking.join().unwrap();
         assert_eq!(st.code, 0, "{} {}", st.out, st.err);
-
-        // Release pass 1 and let pass 2 (triggered by `runner.kick`) pass the gate too.
-        let _ = fs::remove_file(spread_gate.join("reached"));
-        fs::write(spread_gate.join("go"), "").unwrap();
-        lab.wait_until("runner re-entered spread pass 2 after kick", || {
-            spread_gate.join("reached").exists() || runner.is_finished()
+        lab.wait_until("w2 follows on status unlock", || {
+            head(&lab, &w2) == m1 || runner.is_finished()
         });
         assert!(
-            spread_gate.join("reached").exists(),
-            "runner must loop for pass 2 after kick while holding runner.lock"
+            !runner.is_finished(),
+            "release must not wait for another directory pass"
         );
+        assert_eq!(head(&lab, &w2), m1);
+        lab.wait_followed(&w2, &m1);
+        assert!(!runner.is_finished());
+        lab.wait_until("first runner finishes without overwriting w2", || {
+            if fs::remove_file(spread_gate.join("reached")).is_ok() {
+                fs::write(spread_gate.join("go"), "").unwrap();
+            }
+            runner.is_finished()
+        });
         drop(_rel_spread);
         let run = runner.join().unwrap();
         assert_eq!(run.code, 0, "{} {}", run.out, run.err);
-        let mut dirs = brought(&run.json);
-        dirs.sort();
-        assert_eq!(dirs, ["w1", "w2"], "{}", run.out);
+        assert_eq!(brought(&run.json), ["w1"], "{}", run.out);
         m1
     });
 
     assert_eq!(head(&lab, &w2), m1);
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
-    assert_eq!(spread_seen(&lab).as_deref(), Some(m1.as_str()));
+    lab.assert_followed(&w2, &m1);
 }
 
 /// A new `pre-land`-gated landing enqueued (with runner kicking enabled) while
@@ -431,10 +401,19 @@ fn transient_index_lock_during_spread_finalize_retries_and_clears_merging() {
             "pause point catch_up_before_finalize was never reached"
         );
 
-        // Hold `index.lock` briefly across the start of `reset_index`, then release.
+        // IndexLock creates its witness before trying to acquire index.lock.
+        // Wait for that concrete attempt instead of guessing a delay.
+        let witness = w2_gitdir.join("aigit-index.owner");
+        assert!(!witness.exists());
         fs::write(&idx_lock, "").unwrap();
         drop(_rel);
-        std::thread::sleep(Duration::from_millis(40));
+        lab.wait_until("index write attempts to acquire index.lock", || {
+            witness.exists() || runner.is_finished()
+        });
+        assert!(
+            witness.exists(),
+            "runner exited without attempting the index write"
+        );
         fs::remove_file(&idx_lock).unwrap();
 
         let run = runner.join().unwrap();
@@ -448,5 +427,5 @@ fn transient_index_lock_during_spread_finalize_retries_and_clears_merging() {
     let st = lab.quiet(&w2, &["status"]);
     assert!(st["catch_up_error"].is_null(), "{st}");
     assert!(st["merging"].is_null(), "{st}");
-    assert_eq!(spread_seen(&lab).as_deref(), Some(m1.as_str()));
+    lab.assert_followed(&w2, &m1);
 }

@@ -9,18 +9,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `aigit init` 现在只装 `post-commit` 一个钩子；`reference-transaction` 是旧版装过的，
-/// 留在这里供 `--remove --purge` 清理旧仓库（过渡代码，删除条件与格式升级代码相同：
-/// `/srv/aigit` 换上格式 3、之后出过一个稳定包后删除）。
-const HOOK_PAIRS: [(&str, &str, &str); 2] = [
-    ("post-commit", "post-commit.aigit-orig", "# aigit-main-hook"),
-    (
-        "reference-transaction",
-        "reference-transaction.aigit-orig",
-        "# aigit-moved-hook",
-    ),
-];
-
 /// 当前运行目录所处的仓库上下文（只读探测，绝不建仓库或建中心）。
 #[derive(Debug, Clone)]
 pub struct RepoContext {
@@ -91,7 +79,7 @@ fn is_bare(g: &Git) -> bool {
 }
 
 /// 中心状态（`--check` 与规划共用）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CenterState {
     pub ok: bool,
     pub git_repo: bool,
@@ -100,24 +88,24 @@ pub struct CenterState {
     pub main: Option<String>,
     pub branch: Option<String>,
     pub machine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
     pub problem: Option<String>,
     pub hint: Option<String>,
 }
 
 /// 只读检查中心是否已初始化：经 `aigit request {"op":"main"}`，不探内核私有文件名。
 pub fn inspect_center(ctx: &RepoContext) -> CenterState {
+    let mut state = CenterState {
+        git_repo: ctx.git.is_some(),
+        bare: ctx.bare,
+        ..Default::default()
+    };
     let Some(g) = &ctx.git else {
-        return CenterState {
-            ok: false,
-            git_repo: false,
-            initialized: false,
-            bare: false,
-            main: None,
-            branch: None,
-            machine: None,
-            problem: Some("当前目录还不是 git 仓库，也没有 aigit 中心".into()),
-            hint: Some("运行 aigit setup 会自动初始化 git 仓库并建立中心".into()),
-        };
+        state.error = Some("not_a_repo");
+        state.problem = Some("当前目录还不是 git 仓库，也没有 aigit 中心".into());
+        state.hint = Some("运行 aigit setup 会自动初始化 git 仓库并建立中心".into());
+        return state;
     };
     let out = aigit::run(
         &g.common_dir,
@@ -125,57 +113,44 @@ pub fn inspect_center(ctx: &RepoContext) -> CenterState {
         Some(br#"{"protocol":2,"op":"main"}"#),
     );
     let Some(out) = out else {
-        return CenterState {
-            ok: false,
-            git_repo: true,
-            initialized: false,
-            bare: ctx.bare,
-            main: None,
-            branch: None,
-            machine: None,
-            problem: Some("无法运行 aigit（未在 PATH 或 AIGIT_EXE 找到）".into()),
-            hint: Some("请先安装 aigit 并将其所在目录加入 PATH".into()),
-        };
+        state.error = Some("aigit_not_found");
+        state.problem = Some("无法运行 aigit（未在 PATH 或 AIGIT_EXE 找到）".into());
+        state.hint = Some("请先安装 aigit 并将其所在目录加入 PATH".into());
+        return state;
     };
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     if out.status.success() && val["ok"] == true {
-        return CenterState {
-            ok: true,
-            git_repo: true,
-            initialized: true,
-            bare: ctx.bare,
-            main: val["main"].as_str().map(str::to_string),
-            branch: val["branch"].as_str().map(str::to_string),
-            machine: val["machine"].as_str().map(str::to_string),
-            problem: None,
-            hint: None,
-        };
+        state.ok = true;
+        state.initialized = true;
+        state.main = val["main"].as_str().map(str::to_string);
+        state.branch = val["branch"].as_str().map(str::to_string);
+        state.machine = val["machine"].as_str().map(str::to_string);
+        return state;
     }
-    if val["error"].as_str() == Some("not_initialized") {
-        return CenterState {
-            ok: false,
-            git_repo: true,
-            initialized: false,
-            bare: ctx.bare,
-            main: None,
-            branch: None,
-            machine: None,
-            problem: Some("这个仓库还没有 aigit 中心".into()),
-            hint: Some("运行 aigit setup（或 aigit init）建立中心".into()),
-        };
+    let code = map_error_code(val["error"].as_str());
+    state.error = Some(code);
+    state.problem = Some(extract_error_message(&val, &out.stderr, "查询中心状态失败"));
+    state.hint = Some(
+        match code {
+            "not_initialized" => "运行 aigit setup（或 aigit init）建立中心",
+            "format" => "保留原仓库，在新的 Git 克隆中运行 aigit setup 建立独立中心",
+            _ => "请先检查仓库状态并重新运行 aigit init",
+        }
+        .into(),
+    );
+    state
+}
+
+/// 在规划写操作前拒绝不支持的中心，避免把它当作未初始化的仓库重建或清除。
+pub(crate) fn center_for_update(ctx: &RepoContext) -> Result<CenterState> {
+    let state = inspect_center(ctx);
+    if state.error == Some("format") {
+        return err(
+            "format",
+            state.problem.unwrap_or_else(|| "不支持的中心格式".into()),
+        );
     }
-    let msg = extract_error_message(&val, &out.stderr, "查询中心状态失败");
-    CenterState {
-        ok: false,
-        git_repo: true,
-        initialized: false,
-        bare: ctx.bare,
-        main: None,
-        branch: None,
-        machine: None,
-        problem: Some(msg),
-        hint: Some("请先检查仓库状态并重新运行 aigit init".into()),
-    }
+    Ok(state)
 }
 
 /// 运行 `aigit init` 之前的只读预检，用于判断 `aigit init` 是否会新建 git 仓库或补建初始空提交。
@@ -279,8 +254,7 @@ pub fn run_init(dir: &Path, main_branch: Option<&str>) -> Result<Value> {
 /// 删除中心（仅 `--remove --purge` 调用）：恢复/删除 aigit 安装的 git 钩子、删 `<common>/aigit/`、
 /// 删 `refs/aigit/*` 引用、清本地 `aigit.main`。返回是否实际改动了内容。
 pub fn purge_center(g: &Git) -> Result<bool> {
-    let mut changed = false;
-    changed |= remove_aigit_githooks(g)?;
+    let mut changed = remove_post_commit(g)?;
     if g.data_dir.exists() {
         fs::remove_dir_all(&g.data_dir)
             .map_err(|e| Error::new("io", format!("删除 {} 失败：{e}", g.data_dir.display())))?;
@@ -296,33 +270,44 @@ pub fn purge_center(g: &Git) -> Result<bool> {
     Ok(changed)
 }
 
-fn remove_aigit_githooks(g: &Git) -> Result<bool> {
-    let hooks_dir = g.common_dir.join("hooks");
-    let mut changed = false;
-    for (hook_name, orig_name, marker) in HOOK_PAIRS {
-        let hook_path = hooks_dir.join(hook_name);
-        let Ok(bytes) = fs::read(&hook_path) else {
-            continue;
-        };
-        if !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()) {
-            continue;
-        }
-        let orig_path = hooks_dir.join(orig_name);
-        if orig_path.exists() {
-            fs::rename(&orig_path, &hook_path).map_err(|e| {
-                Error::new(
-                    "io",
-                    format!("恢复原钩子 {} 失败：{e}", hook_path.display()),
-                )
-            })?;
-        } else {
-            fs::remove_file(&hook_path).map_err(|e| {
-                Error::new("io", format!("删除钩子 {} 失败：{e}", hook_path.display()))
-            })?;
-        }
-        changed = true;
+fn remove_post_commit(g: &Git) -> Result<bool> {
+    let hooks = g.common_dir.join("hooks");
+    let hook = hooks.join("post-commit");
+    let bytes = match fs::read(&hook) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let script = String::from_utf8_lossy(&bytes);
+    if !script.starts_with("#!/bin/sh\n# aigit-main-hook\n") {
+        return Ok(false);
     }
-    Ok(changed)
+    // Only the wrapper knows which backup it created. Other files with the
+    // same prefix may predate this installation and must be left alone.
+    if let Some(line) = script.lines().find(|line| line.starts_with("orig=")) {
+        let name = line
+            .strip_prefix("orig=\"$hook_dir/\"'")
+            .and_then(|name| name.strip_suffix('\''))
+            .filter(|name| {
+                *name == "post-commit.aigit-orig"
+                    || name
+                        .strip_prefix("post-commit.aigit-orig.")
+                        .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+            })
+            .ok_or_else(|| Error::new("hook", "post-commit 未指明有效的原钩子文件名"))?;
+        let orig = hooks.join(name);
+        fs::rename(&orig, &hook)
+            .map_err(|e| Error::new("io", format!("恢复原钩子 {} 失败：{e}", hook.display())))?;
+    } else if g.config_local("aigit.mainHookChained")?.as_deref() == Some("post-commit") {
+        return err(
+            "hook",
+            "post-commit 串联了原钩子但未指明原文件名，请先核对钩子",
+        );
+    } else {
+        fs::remove_file(&hook)
+            .map_err(|e| Error::new("io", format!("删除钩子 {} 失败：{e}", hook.display())))?;
+    }
+    Ok(true)
 }
 
 /// 检查 `aigit` 主程序是否在 `PATH` 上。
@@ -420,6 +405,7 @@ pub fn map_error_code(raw: Option<&str>) -> &'static str {
     match raw {
         Some("not_a_repo") => "not_a_repo",
         Some("not_initialized") => "not_initialized",
+        Some("format") => "format",
         Some("no_branch") => "no_branch",
         Some("plugin_not_found") => "plugin_not_found",
         Some("taken") => "taken",

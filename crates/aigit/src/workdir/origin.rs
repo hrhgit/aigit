@@ -1,15 +1,15 @@
 //! Work-directory identity (`aigit-dir-id`), center attachment queries, and
 //! `dir.gone` enrichment for `show`/`latest`.
 use super::WorkDir;
-use crate::center::Center;
-use aigit_core::error::Result;
+use crate::center::{Center, is_local_dir};
+use aigit_core::error::{Error, Result};
 use aigit_core::names;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-/// In a work directory's git directory: an id of its own, made when it first
-/// publishes. A directory made later under the same name has another one.
+/// A stable id created before the first local record or publish. A directory
+/// made later under the same name has another one.
 pub(super) const DIR_ID: &str = "aigit-dir-id";
 
 /// The id of the work directory whose git directory is `gitdir`, if it has one.
@@ -19,10 +19,24 @@ pub(crate) fn dir_id(gitdir: &Path) -> Option<String> {
 
 pub(super) fn read_dir_id(gitdir: &Path) -> Result<Option<String>> {
     match fs::read_to_string(gitdir.join(DIR_ID)) {
-        Ok(text) => Ok(Some(text.trim().to_string()).filter(|id| !id.is_empty())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Ok(text) if !text.trim().is_empty() => return Ok(Some(text.trim().to_string())),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !gitdir.join(super::state::STATE).try_exists()?
+                && !gitdir.join(super::write::WORK_JOURNAL).try_exists()?
+            {
+                return Ok(None);
+            }
+        }
+        Err(e) => return Err(e.into()),
     }
+    Err(Error::new(
+        "unfinished_write",
+        format!(
+            "{} 缺少有效的 {DIR_ID}，保留现场，不自动接管",
+            gitdir.display()
+        ),
+    ))
 }
 
 /// Create `aigit-dir-id` if absent and return the directory's persistent id.
@@ -40,29 +54,19 @@ pub(super) fn ensure_dir_id(gitdir: &Path) -> Result<String> {
 /// Directory identity captured at scan time and re-verified inside
 /// `aigit-work.lock` before entering recovery (`WorkDir::with_lock`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DirIdentity {
-    /// Worktree with a stable `aigit-dir-id`.
-    Id(String),
-    /// Pre-0.4 tracked worktree (`aigit-work.json` without `aigit-dir-id`).
-    Legacy,
-}
+pub(crate) struct DirIdentity(pub String);
 
-/// Identify a tracked work directory without modifying it (neither assigning
-/// `aigit-dir-id` to legacy directories nor touching plain worktrees).
+/// Only a stable id identifies a managed directory. An old state file by
+/// itself never authorizes discovery, recovery or writing.
 pub(crate) fn tracked_identity(gitdir: &Path) -> Option<DirIdentity> {
     match read_dir_id(gitdir) {
-        Ok(Some(id)) => Some(DirIdentity::Id(id)),
-        Ok(None) if super::compat::is_legacy_tracked_dir(gitdir) => Some(DirIdentity::Legacy),
-        Ok(None) | Err(_) => None,
+        Ok(Some(id)) => Some(DirIdentity(id)),
+        Ok(None) => None,
+        Err(e) => {
+            super::worktree::warn_unreachable_once(gitdir, &e.message);
+            None
+        }
     }
-}
-
-/// Whether `gitdir` belongs to an aigit-managed work directory: checked
-/// by `aigit-dir-id` (plus the legacy fallback in `compat.rs`) so deleting or
-/// corrupting `aigit-work.json` never drops it from `aigit dirs` or `spread`
-/// (W14, W26).
-pub(super) fn is_tracked_dir(gitdir: &Path) -> bool {
-    dir_id(gitdir).is_some() || super::compat::is_legacy_tracked_dir(gitdir)
 }
 
 /// Ordering key for open attached changes of the same directory: newest wins.
@@ -79,28 +83,9 @@ pub(super) fn newest_attached<'a>(items: &[&'a Value]) -> Option<&'a Value> {
     items.iter().copied().max_by_key(|c| attached_order_key(c))
 }
 
-/// Whether `item`'s recorded `dir.machine` belongs to this machine (plus the
-/// legacy missing/empty machine fallback in `compat.rs`).
-pub(super) fn is_local_machine(item: &Value, machine: &str) -> bool {
-    is_strict_local_machine(item, machine) || super::compat::is_legacy_missing_machine(item)
-}
-
-/// Whether `item`'s recorded `dir.machine` strictly equals `machine` (required
-/// before closing a change as `gone`).
-pub(super) fn is_strict_local_machine(item: &Value, machine: &str) -> bool {
-    item["dir"]["machine"].as_str() == Some(machine)
-}
-
-/// Whether `item` is an `ok` change belonging to `dir_id` on this machine.
-pub(super) fn is_local_dir(item: &Value, dir_id: &str, machine: &str) -> bool {
-    item["ok"] == true
-        && item["dir"]["id"].as_str() == Some(dir_id)
-        && is_local_machine(item, machine)
-}
-
 /// All open changes on this machine whose recorded `dir.id` matches `dir_id`
-/// (both `dir.attached == true` and detached reopened changes), together with
-/// the snapshot `main` commit. Reuses the fresh same-command cache when available.
+/// (both `dir.attached == true` and detached reopened changes). Reuses the
+/// fresh same-command cache when available.
 pub(super) fn open_for_dir(center: &Center, dir_id: &str) -> Result<Vec<Value>> {
     if let Some(hit) = center.cached_open_for_dir(dir_id) {
         return Ok(hit);
@@ -118,16 +103,13 @@ pub(super) fn open_for_dir_fresh(center: &Center, dir_id: &str) -> Result<Vec<Va
         "with": ["dir"],
         "on_disk": true,
     }))?;
-    let raw = resp["changes"].as_array().cloned().unwrap_or_default();
+    let mut raw = resp["changes"].as_array().cloned().unwrap_or_default();
     if raw.is_empty() {
-        return Ok(Vec::new());
+        return Ok(raw);
     }
     let ours = center.machine_id()?;
-    let items = raw
-        .into_iter()
-        .filter(|c| is_local_dir(c, dir_id, &ours))
-        .collect();
-    Ok(items)
+    raw.retain(|c| is_local_dir(c, dir_id, &ours));
+    Ok(raw)
 }
 
 /// Whether the work directory a change was published from (`dir` of `show`) is
@@ -266,7 +248,38 @@ mod tests {
     }
 
     #[test]
-    fn verify_dir_identity_checks_center_worktree_link_id_and_legacy() {
+    fn cached_directory_matches_require_the_local_machine() {
+        let tmp = TempRepo::new("machine");
+        let ours = tmp.center.machine_id().unwrap();
+        let rows = vec![
+            serde_json::json!({"ok":true, "dir":{"id":"same"}}),
+            serde_json::json!({"ok":true, "dir":{"id":"same","machine":""}}),
+            serde_json::json!({"ok":true, "dir":{"id":"same","machine":"another"}}),
+            serde_json::json!({"ok":true, "dir":{"id":"different","machine":ours}}),
+            serde_json::json!({"ok":false, "dir":{"id":"same","machine":ours}}),
+            serde_json::json!({"ok":true, "dir":{"id":"same","machine":ours}}),
+        ];
+        tmp.center.seed_attached_snap(String::new(), rows);
+        let items = tmp.center.cached_open_for_dir("same").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["dir"]["machine"], ours);
+        assert_eq!(items[0]["dir"]["id"], "same");
+        assert_eq!(items[0]["ok"], true);
+        assert_eq!(super::open_for_dir(&tmp.center, "same").unwrap(), items);
+    }
+
+    #[test]
+    fn first_machine_lookup_drops_a_snapshot_for_a_different_main() {
+        let tmp = TempRepo::new("stale-main");
+        tmp.center.seed_attached_snap(
+            "outdated".into(),
+            vec![serde_json::json!({"ok":true,"dir":{"id":"same"}})],
+        );
+        assert!(tmp.center.cached_open_for_dir("same").is_none());
+    }
+
+    #[test]
+    fn verify_dir_identity_checks_center_worktree_link_id_and_missing_id() {
         let tmp = TempRepo::new("verify");
         let other = TempRepo::new("other");
         let (wt, gd) = tmp.add_worktree("w1");
@@ -278,7 +291,7 @@ mod tests {
                 &tmp.center,
                 wt.clone(),
                 gd.clone(),
-                &DirIdentity::Id("any".into()),
+                &DirIdentity("any".into()),
             )
             .unwrap(),
             TryOpenChecked::IdentityMismatch
@@ -292,7 +305,7 @@ mod tests {
         // Enlisted worktree matches its own center, root/gitdir, and ID.
         fs::write(gd.join(DIR_ID), "id-1\n").unwrap();
         let expected = tracked_identity(&gd).unwrap();
-        assert_eq!(expected, DirIdentity::Id("id-1".into()));
+        assert_eq!(expected, DirIdentity("id-1".into()));
         assert!(worktree::verify_dir_identity(
             &tmp.center,
             &wt,
@@ -338,36 +351,18 @@ mod tests {
             &expected
         ));
 
-        // Legacy tracked worktree (`aigit-work.json` without `aigit-dir-id`)
-        // matches `Legacy` without forcing an ID, and rejects ID appearance or untracking.
+        // A state file without an id is not a tracked worktree.
         fs::remove_file(gd.join(DIR_ID)).unwrap();
         fs::write(gd.join(STATE), "{}\n").unwrap();
-        assert_eq!(tracked_identity(&gd), Some(DirIdentity::Legacy));
-        assert!(worktree::verify_dir_identity(
-            &tmp.center,
-            &wt,
-            &gd,
-            &DirIdentity::Legacy
-        ));
-        assert!(
-            !gd.join(DIR_ID).exists(),
-            "legacy verification must not write dir id"
-        );
-        fs::write(gd.join(DIR_ID), "id-new\n").unwrap();
+        assert_eq!(tracked_identity(&gd), None);
         assert!(!worktree::verify_dir_identity(
             &tmp.center,
             &wt,
             &gd,
-            &DirIdentity::Legacy
+            &expected
         ));
-        fs::remove_file(gd.join(DIR_ID)).unwrap();
+        assert!(!gd.join(DIR_ID).exists());
         fs::remove_file(gd.join(STATE)).unwrap();
-        assert!(!worktree::verify_dir_identity(
-            &tmp.center,
-            &wt,
-            &gd,
-            &DirIdentity::Legacy
-        ));
 
         // Moving the worktree invalidates the old root pairing even with the same ID.
         fs::write(gd.join(DIR_ID), "id-1\n").unwrap();

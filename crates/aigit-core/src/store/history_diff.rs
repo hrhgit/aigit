@@ -141,7 +141,7 @@ fn ordered_events<'a>(
     for (mc, before_row) in before_known {
         if !after_known.contains_key(mc) {
             // The landing's place comes from the rebuilt trunk when it is
-            // still there: the before-state of an upgrade has none (M-15).
+            // still there (M-15).
             let (rev_main, ev_step, ev_ord, at) = match landings::commit_revert_info(db, mc)? {
                 Some(info) => (
                     info.reverted_by,

@@ -324,7 +324,7 @@ fn last_hold_release_publish_catch_up_follows_without_new_landing() {
         lab.quiet(&a, &["hold", "h2", "--for", "600"]);
         lab.quiet(&c, &["hold", "other", "--for", "600"]);
 
-        // B lands f=peer; background spread passes A and advances spread_seen to M1.
+        // B lands f=peer; A and C observe M1 but retain their own holds.
         lab.set_line(&b, "f.txt", 2, "peer");
         land(&lab, &b);
         let m1 = lab.main();

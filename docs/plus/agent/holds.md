@@ -11,7 +11,7 @@
   配置 `backgroundHold = 0` 或 `foregroundHold = 0` 时立即放掉对应占位。
 - **后台来源跟踪（`BgState`）与按来源独立到期（`source_until`）**：后台占位按
   `tool_id -> Pending | Confirmed` 记录来源，并按来源独立记录到期时间 `source_until`
-  （缺省回退 `Hold::until`，兼容旧格式）。新开任务或按 `task_id` 刷新的
+  （缺省回退 `Hold::until`）。新开任务或按 `task_id` 刷新的
   `TaskUpdate(Running)` 不会延长其他旧任务的到期时间；释放较晚到期的来源后若仅余
   更早到期或已过期的来源，会同步收紧或释放内核占位。无 id 的 `BeforeTool` 按
   `call:<seq>` 记，防止无关 `AfterTool` 误放。

@@ -5,7 +5,7 @@
 //! - [`test_path`]：构造剥离宿主机已装 `aigit`/`aigit-*` 目录的隔离 `PATH`。
 //! - [`TestRepo`] / [`RunOut`]：建临时隔离仓库、硬链接测试二进制、统一隔离调用者的仓库和会话、
 //!   `Drop` 时统一等中心后台锁释放再删目录。
-//! - [`wait_center_idle`]：把内核 `.git/aigit/*.lock` 的释放等待集中在一处。
+//! - [`wait_center_idle`]：等待中心、订阅者和各工作目录的后台锁释放。
 
 mod build;
 mod repo;
@@ -14,8 +14,8 @@ mod wait;
 pub use build::{aigit_bin, build_bin, is_bin_fresh, use_built_aigit};
 pub use repo::{MAIN_REF, RunOut, TestRepo};
 pub use wait::{
-    WAIT_LIMIT, run_output_timeout, wait_center_idle, wait_child_output, wait_for, wait_for_ok,
-    wait_locks_free, wait_until, wait_until_ok,
+    WAIT_LIMIT, run_output_timeout, wait_center_idle, wait_centers_idle, wait_child_output,
+    wait_for, wait_for_ok, wait_locks_free, wait_until, wait_until_ok,
 };
 
 use std::ffi::OsString;

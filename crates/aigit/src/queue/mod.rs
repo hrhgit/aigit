@@ -1,13 +1,8 @@
 //! Repository-wide queue execution (`aigit queue run`), check dispatch,
 //! background wakeup, `queue retry`, and `queue_alarms`.
 //!
-//! `queue run` runs two phases, each under its own lock taken without waiting:
-//! asking `pre-land` checks under `runner.lock` ([`checks`]), then releasing
-//! that lock before aligning `aigit.main` and walking connected work
-//! directories under `spread.lock` ([`crate::follow::Walker`]). Git
-//! maintenance runs outside both locks after any round that asked checks.
-//! A phase whose lock is held is left to its holder, which re-checks real
-//! state after releasing its lock; so does this run.
+//! `runner.lock` serializes check dispatch. Each invocation can service
+//! independent worktrees after releasing it, even during a slow callback.
 mod checks;
 mod kick;
 mod ops;
@@ -17,7 +12,7 @@ pub(crate) use kick::{kick, kick_with, probe_work};
 pub(crate) use ops::{alarms, retry_entry};
 
 use crate::center::Center;
-use crate::follow::Walker;
+use crate::follow::FollowRun;
 use crate::mirror::AlignResult;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
@@ -52,7 +47,7 @@ struct Want {
 /// workdir unlock never loses its wakeup. `running` in the reply says another
 /// process held a lock this run wanted.
 pub(crate) fn run(center: &Center, initial: AlignResult) -> Result<(Value, String)> {
-    let mut walker = Walker::new(initial);
+    let mut walker = FollowRun::new(initial);
     let mut reasked = checks::Reasked::new();
     let (mut processed, mut running) = (0u64, false);
     let mut want = Want {
@@ -68,11 +63,10 @@ pub(crate) fn run(center: &Center, initial: AlignResult) -> Result<(Value, Strin
         running |= want.checks && asked.is_none();
         center.done();
         let pass = if want.walk {
-            walker.step(center)?
+            Some(walker.step(center)?)
         } else {
             None
         };
-        running |= want.walk && pass.is_none();
         let asked_now = asked.unwrap_or(0);
         processed += asked_now;
         if asked_now > 0 {
@@ -84,7 +78,7 @@ pub(crate) fn run(center: &Center, initial: AlignResult) -> Result<(Value, Strin
         center.done();
         want = Want {
             checks: checks::has_work_with(center, &reasked)?,
-            walk: walker.recheck(center, pass.as_ref(), asked_now > 0),
+            walk: walker.recheck(center, pass.as_ref(), asked_now > 0)?,
         };
         if !want.checks && !want.walk {
             break;

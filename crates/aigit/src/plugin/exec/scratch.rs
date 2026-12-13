@@ -43,7 +43,7 @@ pub(crate) fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
     }
 }
 
-/// Remove orphaned `<tag>-<pid>-<seq>.(in|out|err)` (and legacy `<tag>-<pid>.(in|out|err)`)
+/// Remove orphaned `<tag>-<pid>-<seq>.(in|out|err)`
 /// files in `<data_dir>/tmp/` whose owning process is no longer alive.
 /// Files owned by live processes (including this process) and unrelated files are kept.
 pub(crate) fn sweep_dead(data_dir: &Path, tag: &str) {
@@ -77,8 +77,7 @@ fn sweep_dead_with(data_dir: &Path, tag: &str, mut is_alive: impl FnMut(u32) -> 
     }
 }
 
-/// Parse the owner PID from `<prefix><pid>-<seq>.(in|out|err)` or legacy
-/// `<prefix><pid>.(in|out|err)`.
+/// Parse the owner PID from `<prefix><pid>-<seq>.(in|out|err)`.
 fn scratch_pid(file_name: &str, prefix: &str) -> Option<u32> {
     let rest = file_name.strip_prefix(prefix)?;
     let stem = [".in", ".out", ".err"]
@@ -86,8 +85,7 @@ fn scratch_pid(file_name: &str, prefix: &str) -> Option<u32> {
         .find_map(|ext| rest.strip_suffix(ext))?;
     let pid_str = match stem.split_once('-') {
         Some((pid, seq)) if !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()) => pid,
-        Some(_) => return None,
-        None => stem,
+        _ => return None,
     };
     if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -184,6 +182,8 @@ mod tests {
         let dead_pid = if me == 42_009 { 42_010 } else { 42_009 };
 
         let keep = [
+            format!("follow-{dead_pid}.in"),
+            format!("follow-{dead_pid}.out"),
             format!("follow-{me}-1.in"),
             format!("follow-{me}-1.out"),
             format!("follow-{live_other}-7.in"),
@@ -201,8 +201,6 @@ mod tests {
             format!("follow-{dead_pid}-1.in"),
             format!("follow-{dead_pid}-1.out"),
             format!("follow-{dead_pid}-1.err"),
-            format!("follow-{dead_pid}.in"),
-            format!("follow-{dead_pid}.out"),
         ];
 
         for name in keep.iter().chain(remove.iter()) {

@@ -24,7 +24,7 @@ pub(crate) use ops::{
     Asked, cancel, enqueue_land, enqueue_revert, enqueue_rollback, read_entry, safe_rev, verdict,
 };
 pub(crate) use pass::pass_locked;
-pub(crate) use state::{End, LandMatch, end_entry_in, is_known_outcome_reason, settle_landed};
+pub(crate) use state::{End, LandMatch, end_entry_in, settle_landed};
 
 /// Check name for `<data-dir>/hooks/pre-land`.
 pub(crate) const PRE_LAND_HOOK: &str = "pre-land";

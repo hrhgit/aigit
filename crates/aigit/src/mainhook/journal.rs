@@ -7,8 +7,8 @@
 use crate::{
     center::Center,
     workdir::{
-        TryOpen, WorkDir, compat,
-        worktree::{self, CheckedOut, Location},
+        TryOpen, WorkDir,
+        worktree::{self, Location},
         write::{MAIN_JOURNAL, WriteStep},
     },
 };
@@ -39,45 +39,15 @@ pub(crate) fn recover(center: &Center, locked: Option<&mut WorkDir>) -> Result<(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let entry = match compat::parse_write_step(&bytes) {
-        Ok(step) => step,
-        Err(_) => match compat::import_main_journal(center, &bytes)? {
-            Some(step) => step,
-            None => {
-                eprintln!("aigit: 已清除损坏的 mainhook.json");
-                return WriteStep::clear(&path);
-            }
-        },
-    };
-    if let Some(git_dir) = entry.git_dir() {
-        let wt_gitdir = worktree::resolve_gitdir(&center.git.common, git_dir);
-        return match worktree::locate_gitdir(center, git_dir, None) {
-            Location::Live { root } => {
-                run_on_worktree(center, &entry, &path, root, wt_gitdir, locked)
-            }
-            Location::Unreachable { why } => err("busy", why),
-            Location::Gone => {
-                eprintln!("aigit: 写入未完成的工作目录已不在，已清理恢复日志");
-                WriteStep::clear(&path)
-            }
-        };
-    }
-    // Legacy `mainhook.json` without `git_dir`: locate by branch, falling back
-    // to main checkout (".") if the branch was switched away.
-    let branch = entry.branch().unwrap_or("");
-    match worktree::checked_out(center, branch)? {
-        CheckedOut::Live(wt) => run_on_worktree(center, &entry, &path, wt.root, wt.gitdir, locked),
-        CheckedOut::Unreachable { why, .. } => err("busy", why),
-        CheckedOut::Nowhere => match worktree::locate_gitdir(center, ".", None) {
-            Location::Live { root } => {
-                let wt_gitdir = worktree::resolve_gitdir(&center.git.common, ".");
-                run_on_worktree(center, &entry, &path, root, wt_gitdir, locked)
-            }
-            Location::Unreachable { why } => err("busy", why),
-            Location::Gone => {
-                eprintln!("aigit: 分支已不在任何目录检出，已清理恢复日志");
-                WriteStep::clear(&path)
-            }
-        },
+    let entry = WriteStep::parse(&path, &bytes)?;
+    let git_dir = entry.git_dir();
+    let wt_gitdir = worktree::resolve_gitdir(&center.git.common, git_dir);
+    match worktree::locate_gitdir(center, git_dir, None) {
+        Location::Live { root } => run_on_worktree(center, &entry, &path, root, wt_gitdir, locked),
+        Location::Unreachable { why } => err("busy", why),
+        Location::Gone => {
+            eprintln!("aigit: 写入未完成的工作目录已不在，已清理恢复日志");
+            WriteStep::clear(&path)
+        }
     }
 }

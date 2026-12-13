@@ -99,24 +99,52 @@ fn a_cut_short_state_file_is_recognized_and_started_again() {
 }
 
 #[test]
-fn an_older_format_state_file_is_recovered_cleanly() {
+fn an_older_format_state_file_is_rejected_and_preserved() {
     let scene = Scene::new("old-format", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    fs::write(
-        scene.state_file("a"),
-        format!(
-            "{{\"format\":3,\"dir\":{:?},\"session\":\"s1\",\"batch\":[\"src/lib.rs\"]}}",
-            scene.dir("a")
-        ),
-    )
-    .unwrap();
-    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
-    let st = scene.state("a");
-    assert_eq!(st["format"], aigit_agent::core::state::FORMAT, "{st}");
-    assert_eq!(st["recovered"], true, "{st}");
-    let answer = scene.stop("a", "s1", Some(0), false);
-    assert!(answer.is_null(), "{answer}");
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
+    let state_path = scene.state_file("a");
+    let legacy = format!(
+        "{{\"format\":3,\"dir\":{:?},\"session\":\"s1\",\"batch\":[\"src/lib.rs\"]}}",
+        scene.dir("a")
+    );
+    fs::write(&state_path, &legacy).unwrap();
+
+    let path = scene.write("a", "src/lib.rs", "pub fn x() { 2; }\n");
+    let out = scene.hook_raw(&common::post_tool(
+        &scene.dir("a"),
+        "s1",
+        "Edit",
+        serde_json::json!({"file_path": path}),
+    ));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("格式是 3")
+            && stderr.contains(&format!("格式 {}", aigit_agent::core::state::FORMAT))
+            && stderr.contains("已保留原文件"),
+        "hook must reject older format explicitly: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        legacy,
+        "older format state file must not be overwritten or cleared"
+    );
+
+    let tell_out = scene.agent(
+        &scene.dir("a"),
+        &["tell", "--key", "k1", "--todo", "--text", "fix"],
+    );
+    assert_eq!(tell_out["ok"], false, "{tell_out}");
+    assert_eq!(fs::read_to_string(&state_path).unwrap(), legacy);
+
+    let status = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        status["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "unsupported_format"),
+        "{status}"
+    );
 }
 
 #[test]

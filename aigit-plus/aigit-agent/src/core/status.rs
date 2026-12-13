@@ -21,6 +21,7 @@ use super::tell::failure;
 use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Set by `aigit status` when collecting plugin alarms and held words
@@ -49,7 +50,8 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let installed = registration.complete;
     let data = place.data();
     let read_at = now();
-    let (states, corrupt, corrupt_since) = scan_states(&data);
+    let scanned = scan_states(&data);
+    let states = scanned.states;
     let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
     let views = fetch_kernel_views(&place, &states, fast_plugin, read_at);
     let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
@@ -100,27 +102,57 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         }
         all_undelivered.extend(entry.top_held.iter().cloned());
     }
-    if corrupt > 0 {
+    if scanned.unsupported_count > 0 {
+        let formats: Vec<String> = scanned
+            .unsupported_formats
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        all_alarms.push(json!({
+            "kind": "unsupported_format",
+            "text": format!(
+                "{} 个状态文件格式不受支持（文件格式 {}，当前只接受格式 {}），已保留原文件，不会自动清空或重建",
+                scanned.unsupported_count,
+                formats.join("、"),
+                state::FORMAT
+            ),
+            "since": scanned.unsupported_since.unwrap_or(read_at),
+        }));
+    }
+    if scanned.corrupt > 0 {
         all_alarms.push(json!({
             "kind": "corrupt_state",
-            "text": format!("{corrupt} 个状态文件损坏，下次 hook 会自动重建"),
-            "since": corrupt_since.unwrap_or(read_at),
+            "text": format!("{} 个状态文件损坏，下次 hook 会自动重建", scanned.corrupt),
+            "since": scanned.corrupt_since.unwrap_or(read_at),
         }));
     }
     let dirs: Vec<Value> = entries.into_iter().map(|e| e.json).collect();
     json!({"ok": true, "installed": installed, "registration": registration.to_json(), "dirs": dirs, "alarms": all_alarms, "held": all_undelivered})
 }
 
-fn scan_states(data: &Path) -> (Vec<DirState>, usize, Option<u64>) {
+struct ScannedStates {
+    states: Vec<DirState>,
+    corrupt: usize,
+    corrupt_since: Option<u64>,
+    unsupported_count: usize,
+    unsupported_formats: BTreeSet<u64>,
+    unsupported_since: Option<u64>,
+}
+
+fn scan_states(data: &Path) -> ScannedStates {
     // Read-only: event updates (`main`, conflicts, finished landings, queue
     // alarms) are already persisted by `on-event` and hooks, so `status` never
     // spawns per-directory refreshes. Uses the single `scan_all` read path:
-    // concurrent removals are skipped, non-current formats and unparseable or
-    // unreadable files count as corrupt, and deleted directories are omitted
-    // (their unlanded work belongs to kernel `aigit status`).
+    // concurrent removals are skipped, non-current formats are surfaced under
+    // `unsupported_format` (preserved untouched), unparseable or unreadable
+    // files count as corrupt, and deleted directories are omitted (their
+    // unlanded work belongs to kernel `aigit status`).
     let mut states = Vec::new();
     let mut corrupt = 0usize;
     let mut corrupt_since: Option<u64> = None;
+    let mut unsupported_count = 0usize;
+    let mut unsupported_formats = BTreeSet::new();
+    let mut unsupported_since: Option<u64> = None;
     for entry in state::scan_all(data) {
         match entry.result {
             Ok(ReadResult::Ok(st)) => {
@@ -129,6 +161,13 @@ fn scan_states(data: &Path) -> (Vec<DirState>, usize, Option<u64>) {
                 }
             }
             Ok(ReadResult::Missing) => {}
+            Ok(ReadResult::UnsupportedFormat { format, mtime, .. }) => {
+                unsupported_count += 1;
+                unsupported_formats.insert(format);
+                if let Some(t) = mtime {
+                    unsupported_since = Some(unsupported_since.map_or(t, |cur| cur.min(t)));
+                }
+            }
             Ok(ReadResult::Corrupt { mtime, .. }) => {
                 corrupt += 1;
                 if let Some(t) = mtime {
@@ -139,7 +178,14 @@ fn scan_states(data: &Path) -> (Vec<DirState>, usize, Option<u64>) {
         }
     }
     states.sort_by(|a, b| a.dir.cmp(&b.dir));
-    (states, corrupt, corrupt_since)
+    ScannedStates {
+        states,
+        corrupt,
+        corrupt_since,
+        unsupported_count,
+        unsupported_formats,
+        unsupported_since,
+    }
 }
 
 /// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.

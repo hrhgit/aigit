@@ -1,10 +1,8 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
-use super::origin::{
-    is_local_machine, is_strict_local_machine, is_tracked_dir, newest_attached, read_dir_id,
-};
+use super::origin::newest_attached;
 use super::worktree::{self, Location};
 use super::{WorkDir, is_in_line, reverted_status, view};
-use crate::center::Center;
+use crate::center::{Center, is_local_machine};
 use aigit_core::error::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -19,7 +17,6 @@ fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &st
     };
     if let Some(m) = &state.merging
         && !m.auto
-        && state.applying.is_none()
         && !gitdir.join(super::write::WORK_JOURNAL).exists()
         && center.git.is_ancestor(&m.head, &head).unwrap_or(false)
     {
@@ -57,11 +54,7 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     }
     let mut reports = reverted_status::Reports::new(center, by_dir.values().map(Vec::as_slice))?;
     let mut found = vec![];
-    for wt in worktree::list(center)? {
-        if !is_tracked_dir(&wt.gitdir) {
-            continue;
-        }
-        let id = read_dir_id(&wt.gitdir)?;
+    for (wt, id) in worktree::unique_tracked(center)? {
         let state = WorkDir::glance_gitdir(&wt.gitdir).unwrap_or_default();
         let dir = wt.root.to_string_lossy().into_owned();
         let branch = wt.branch.map(|name| {
@@ -69,10 +62,7 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
                 .unwrap_or(&name)
                 .to_string()
         });
-        let history = id
-            .as_ref()
-            .and_then(|id| by_dir.get(id))
-            .map_or(&[][..], Vec::as_slice);
+        let history = by_dir.get(&id.0).map_or(&[][..], Vec::as_slice);
         let open_attached: Vec<&Value> = history
             .iter()
             .filter(|c| c["state"] == "open" && c["dir"]["attached"] == true)
@@ -130,7 +120,7 @@ fn duplicate_attached_winners<'a>(open: &'a [Value], ours: &str) -> HashMap<&'a 
     let mut attached_by_dir: HashMap<&str, Vec<&Value>> = HashMap::new();
     for item in open {
         if item["ok"] == true
-            && is_strict_local_machine(item, ours)
+            && is_local_machine(item, ours)
             && item["dir"]["attached"] == true
             && let Some(did) = item["dir"]["id"].as_str()
         {
@@ -223,7 +213,7 @@ fn close_detached(center: &Center) -> Result<()> {
         let Some(change) = item["id"].as_str() else {
             continue;
         };
-        if !is_strict_local_machine(item, &ours) {
+        if !is_local_machine(item, &ours) {
             continue;
         }
         let Some(reason) = close_reason_for(center, item, change, &winners, &mut checked) else {

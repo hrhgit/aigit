@@ -83,9 +83,7 @@ fn connect_existing(center: &Center, wt: Worktree) -> Result<(Value, String)> {
         format!("工作目录 {target} 已接上")
     } else {
         wd.enlist()?;
-        // Clear `spread_seen` so an existing worktree whose HEAD lags behind
-        // main is picked up by the next background spread pass (A.3-6).
-        crate::follow::reset_seen(center)?;
+        crate::follow::connected(center, &wd.gitdir, &head)?;
         let did = super::origin::dir_id(&wd.gitdir);
         center.ask(json!({
             "op": "connect",
@@ -146,9 +144,7 @@ pub fn connect_command(
     let target = root.to_string_lossy().into_owned();
     let wd = WorkDir::open_at(center, root, gitdir)?;
     wd.enlist()?;
-    if center.git.ref_commit(MAIN)?.as_deref() != Some(main.as_str()) {
-        crate::follow::reset_seen(center)?;
-    }
+    crate::follow::connected(center, &wd.gitdir, &main)?;
     let did = super::origin::dir_id(&wd.gitdir);
     ensure_maintenance_auto_off(&center.git)?;
     center.ask(json!({

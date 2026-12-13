@@ -33,7 +33,15 @@ pub enum ReadResult {
     Ok(Box<DirState>),
     /// File does not exist (including concurrent deletion).
     Missing,
-    /// Unparseable JSON, wrong format version, invalid fields, or mismatched directory.
+    /// Valid JSON carrying a `format` other than [`FORMAT`]. Rejected loudly
+    /// and preserved untouched on disk (never auto-cleared or overwritten).
+    UnsupportedFormat {
+        format: u64,
+        reason: String,
+        dir: Option<String>,
+        mtime: Option<u64>,
+    },
+    /// Unparseable JSON, invalid fields, missing `format`/`dir`, or mismatched directory.
     Corrupt {
         reason: String,
         dir: Option<String>,
@@ -174,7 +182,11 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
             .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?
             .ok_or_else(|| format!("没能锁上 {}：等待文件锁超时", lock_path.display()))?;
         let read = read_path(&path, Some(dir))?;
-        if matches!(read, ReadResult::Ok(_)) || inspected {
+        if matches!(
+            read,
+            ReadResult::Ok(_) | ReadResult::UnsupportedFormat { .. }
+        ) || inspected
+        {
             break (lock, read);
         }
         drop(lock);
@@ -207,6 +219,9 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
                 s.session.looklog_reset = true;
             }
             (s, true)
+        }
+        ReadResult::UnsupportedFormat { reason, .. } => {
+            return Err(reason);
         }
         ReadResult::Corrupt { reason, .. } => {
             eprintln!("aigit-agent: 重建状态文件 {}：{reason}", path.display());
@@ -255,18 +270,26 @@ fn file_mtime(path: &Path) -> Option<u64> {
 /// Single read path for a `<hash>.json` file at `path`.
 ///
 /// Only non-`NotFound` IO errors return `Err`. Missing files (including
-/// concurrent removal) return [`ReadResult::Missing`]; formats 9 and 10 migrate
-/// transparently via `compat::parse_and_migrate`; anything unparseable, any
-/// other non-current `format`, invalid fields, missing `dir`, or mismatched
-/// `expected_dir` returns [`ReadResult::Corrupt`].
+/// concurrent removal) return [`ReadResult::Missing`]; valid JSON carrying any
+/// `format` other than [`FORMAT`] returns [`ReadResult::UnsupportedFormat`] so
+/// callers reject it explicitly and preserve the file untouched; unparseable
+/// JSON, invalid fields, missing `format`/`dir`, or mismatched `expected_dir`
+/// return [`ReadResult::Corrupt`].
 pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadResult::Missing),
         Err(e) => return Err(format!("没能读 {}：{e}", path.display())),
     };
-    let (reason, parsed_dir) = match super::compat::parse_and_migrate(&bytes) {
-        Ok(state) if state.format == FORMAT && !state.dir.is_empty() => {
+    match serde_json::from_slice::<DirState>(&bytes) {
+        Ok(state) if state.format == FORMAT => {
+            if state.dir.is_empty() {
+                return Ok(ReadResult::Corrupt {
+                    reason: "缺少有效的 dir 字段".into(),
+                    dir: None,
+                    mtime: file_mtime(path),
+                });
+            }
             if let Some(dir) = expected_dir
                 && state.dir != dir
             {
@@ -288,28 +311,56 @@ pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, 
                     mtime: file_mtime(path),
                 });
             }
-            return Ok(ReadResult::Ok(Box::new(state)));
+            Ok(ReadResult::Ok(Box::new(state)))
         }
-        Ok(state) if state.format != FORMAT => (
+        Ok(state) => Ok(inspect_unsupported_or_corrupt(
+            path,
+            &bytes,
             format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", state.format),
-            (!state.dir.is_empty()).then_some(state.dir),
-        ),
-        Ok(_) => ("缺少有效的 dir 字段".into(), None),
-        Err(err) => {
-            let dir = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
-                v.get("dir")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-            (err.to_string(), dir)
-        }
+        )),
+        Err(err) => Ok(inspect_unsupported_or_corrupt(
+            path,
+            &bytes,
+            err.to_string(),
+        )),
+    }
+}
+
+fn inspect_unsupported_or_corrupt(path: &Path, bytes: &[u8], default_reason: String) -> ReadResult {
+    let mtime = file_mtime(path);
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return ReadResult::Corrupt {
+            reason: default_reason,
+            dir: None,
+            mtime,
+        };
     };
-    Ok(ReadResult::Corrupt {
-        reason,
-        dir: parsed_dir,
-        mtime: file_mtime(path),
-    })
+    let dir = val
+        .get("dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(found) = val
+        .as_object()
+        .and_then(|o| o.get("format"))
+        .and_then(Value::as_u64)
+        && found != u64::from(FORMAT)
+    {
+        return ReadResult::UnsupportedFormat {
+            format: found,
+            reason: format!(
+                "状态文件 {} 的格式是 {found}，当前只接受格式 {FORMAT}；已保留原文件，不能自动清空或覆盖",
+                path.display()
+            ),
+            dir,
+            mtime,
+        };
+    }
+    ReadResult::Corrupt {
+        reason: default_reason,
+        dir,
+        mtime,
+    }
 }
 
 /// Scan every `<hash>.json` state file under `<data>/agent/dirs/` using the
@@ -420,17 +471,31 @@ mod tests {
             ReadResult::Corrupt { .. }
         ));
 
-        let prev_fmt = root.join("prev.json");
-        let prev = crate::core::state::MIN_FORMAT - 1;
-        fs::write(
-            &prev_fmt,
-            format!(r#"{{"format":{prev},"dir":"/wt","session":{{}}}}"#),
-        )
-        .unwrap();
-        assert!(matches!(
-            read_path(&prev_fmt, Some("/wt")).unwrap(),
-            ReadResult::Corrupt { dir: Some(ref d), .. } if d == "/wt"
-        ));
+        for (name, body, want_fmt) in [
+            (
+                "fmt3.json",
+                r#"{"format":3,"dir":"/wt","session":"s1"}"#,
+                3u64,
+            ),
+            ("fmt8.json", r#"{"format":8,"dir":"/wt","session":{}}"#, 8),
+            ("fmt9.json", r#"{"format":9,"dir":"/wt","inbox":{}}"#, 9),
+            (
+                "fmt10.json",
+                r#"{"format":10,"dir":"/wt","repo":{"recorded":"abc"}}"#,
+                10,
+            ),
+        ] {
+            let p = root.join(name);
+            fs::write(&p, body).unwrap();
+            assert!(
+                matches!(
+                    read_path(&p, Some("/wt")).unwrap(),
+                    ReadResult::UnsupportedFormat { format, dir: Some(ref d), .. }
+                        if format == want_fmt && d == "/wt"
+                ),
+                "expected UnsupportedFormat({want_fmt}) for {name}"
+            );
+        }
 
         let missing_peer = root.join("missing_peer.json");
         fs::write(
@@ -453,7 +518,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             read_path(&future_fmt, None).unwrap(),
-            ReadResult::Corrupt { .. }
+            ReadResult::UnsupportedFormat { format, .. } if format == u64::from(FORMAT + 1)
         ));
 
         let empty_obj = root.join("empty.json");
@@ -469,6 +534,59 @@ mod tests {
             read_path(&bad_json, None).unwrap(),
             ReadResult::Corrupt { .. }
         ));
+
+        let truncated_json = root.join("truncated.json");
+        fs::write(&truncated_json, r#"{"format":9,"dir":"#).unwrap();
+        assert!(matches!(
+            read_path(&truncated_json, None).unwrap(),
+            ReadResult::Corrupt { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_rejects_unsupported_format_and_preserves_state_and_sidecars() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-agent-lock-unsupported-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let dir = "/tmp/demo-unsupported";
+        let path = state_path(&data, dir);
+        let sidecar = seen_store::sidecar_path(&path);
+        let log = looklog::log_path_for_state(&path).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+
+        for legacy_fmt in [9u32, 10, FORMAT + 1] {
+            let state_bytes = format!(
+                r#"{{"format":{legacy_fmt},"dir":"{dir}","inbox":{{"reverted_seen":["reverted:l1"]}}}}"#
+            )
+            .into_bytes();
+            let sidecar_bytes = br#"{"session":"s1","heads":["abc"]}"#.to_vec();
+            let log_bytes = b"#session 1 s1\nf.txt\n".to_vec();
+            fs::write(&path, &state_bytes).unwrap();
+            fs::write(&sidecar, &sidecar_bytes).unwrap();
+            fs::write(&log, &log_bytes).unwrap();
+
+            let err_light = lock_light(&data, dir)
+                .err()
+                .expect("lock_light must reject unsupported format");
+            assert!(err_light.contains(&legacy_fmt.to_string()), "{err_light}");
+            assert!(err_light.contains(&FORMAT.to_string()), "{err_light}");
+            assert!(err_light.contains("已保留原文件"), "{err_light}");
+
+            let err_full = lock(&data, dir)
+                .err()
+                .expect("lock must reject unsupported format");
+            assert!(err_full.contains(&legacy_fmt.to_string()), "{err_full}");
+
+            assert_eq!(fs::read(&path).unwrap(), state_bytes);
+            assert_eq!(fs::read(&sidecar).unwrap(), sidecar_bytes);
+            assert_eq!(fs::read(&log).unwrap(), log_bytes);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

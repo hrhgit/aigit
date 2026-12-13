@@ -1,13 +1,10 @@
-//! Repository-wide work-directory traversal (`spread`), walk progress
-//! (`spread_seen` and transient `BusyLock` probing), and multi-round walk
-//! coordination under `spread.lock`.
-//!
-//! Single-directory follow rules live in [`crate::workdir`] and
-//! [`crate::mirror`]; this module coordinates walking across connected
-//! directories without holding `runner.lock`.
+//! Per-directory consumers of the Git main ref. Only worktree locks authorize writes.
+mod db;
 mod progress;
+mod scheduler;
 mod spread;
 mod walk;
 
-pub(crate) use progress::{BusyLock, LOCK, WalkNeed, reset_seen, walk_need};
-pub(crate) use walk::Walker;
+pub(crate) use progress::BusyLock;
+pub(crate) use scheduler::{WalkNeed, connected, walk_need};
+pub(crate) use walk::FollowRun;

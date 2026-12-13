@@ -331,6 +331,7 @@ pub fn run_single(
             format!("{} 不在 git 仓库里，没有额外宿主可处理", start.display()),
         );
     };
+    repo::center_for_update(&ctx)?;
     let saved = SavedConfig::load(Some(git))?;
     let resolved = config::resolve(&saved, None, config::FilterArgs::default())?;
     let mode = match (remove, dry_run) {

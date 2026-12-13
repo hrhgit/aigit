@@ -10,10 +10,11 @@
 //! whose success is told to someone outside (`tell`, `on-event`) do.
 //!
 //! After a power cut a file may be missing its last few writes, or be
-//! empty or cut short. A file that fails to parse or has another format
-//! version is taken as lost (`recovered` is set) and what it held is worked
-//! out again from aigit; non-`NotFound` IO errors propagate so a transient
-//! read error never overwrites live state with a blank file.
+//! empty or cut short. A file that fails to parse as JSON (or fails current
+//! schema checks) is taken as lost (`recovered` is set) and what it held is
+//! worked out again from aigit; a file carrying another `format` version is
+//! rejected loudly and preserved untouched on disk, and non-`NotFound` IO
+//! errors propagate so a transient read error never overwrites live state.
 
 use super::alarms;
 use super::conflict;
@@ -31,11 +32,9 @@ pub use super::store::{
     temp_path, try_lock_wake,
 };
 
-/// The format of the files. Formats 9 and 10 migrate transparently in `compat.rs`;
-/// any other format is treated as unrecognized and rebuilt on the next hook.
+/// The only accepted on-disk format for per-directory state files.
+/// Any other format version is rejected explicitly and preserved untouched.
 pub const FORMAT: u32 = 11;
-/// Lowest state-file format transparently migrated to [`FORMAT`] in `compat.rs`.
-pub const MIN_FORMAT: u32 = 9;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -401,9 +400,6 @@ pub struct Inbox {
     pub reverted_total: Option<usize>,
     /// Highest kernel event sequence number already applied by `on-event`.
     pub event_seq: i64,
-    /// Transitional format-9 landing keys awaiting first refresh (accessed only in `compat.rs`).
-    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub legacy_landings: std::collections::BTreeSet<String>,
     /// When the event reader first noticed something for this directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stirred: Option<u64>,

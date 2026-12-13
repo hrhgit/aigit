@@ -2,8 +2,8 @@
 //! `followCommand` is paused: both direct landing completion and exact
 //! `landed` event delivery must happen before `followCommand` returns, without
 //! any query command or manual `plugin run` kicking event delivery.
-use super::common::{Lab, Run, wait_locks_free};
-use super::{before_follow_returns, head, lock_free, slow_follow};
+use super::common::{Lab, ReleaseGate, Run, wait_locks_free};
+use super::{before_follow_returns, head, slow_follow};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -13,18 +13,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 const LAND_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNNER_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Release the callback even when an assertion panics in a scoped thread.
-pub(super) struct ReleaseGate<'a>(pub(super) &'a Path);
-
-impl Drop for ReleaseGate<'_> {
-    fn drop(&mut self) {
-        let _ = fs::write(self.0.join("go"), "");
-    }
-}
-
-/// Observe the shared lock and per-subscriber locks without kicking delivery.
+/// Observe the per-subscriber locks without kicking delivery.
 pub(super) fn event_locks_free(lab: &Lab) -> bool {
-    wait_locks_free(&lab.data(), &["event.lock"], Duration::from_millis(100)).is_ok()
+    wait_locks_free(&lab.data(), &[], Duration::from_millis(100)).is_ok()
 }
 
 /// True when `got` contains a delivered `landed` event matching both `entry`
@@ -92,7 +83,7 @@ fn landed_entry(lab: &Lab, report: &Value, what: &str) -> (i64, String) {
     (entry, commit)
 }
 
-// 反例 1：无 pre-land 时，第一个 followCommand 已持 spread.lock 暂停；
+// 反例 1：无 pre-land 时，第一个 followCommand 在屏障上暂停。
 // 第二笔无需检查的直接落地应在放行前既完成也投递对应提交的 landed 事件，
 // 期间禁止调用查询命令或手动 `plugin run` 触发投递。
 #[test]
@@ -121,8 +112,8 @@ fn a_slow_follow_command_does_not_hold_up_a_checkless_second_landing_or_its_even
             || gate.join("started").exists(),
         );
         assert!(
-            !lock_free(&lab, "spread.lock"),
-            "first followCommand must hold spread.lock while paused"
+            !lab.data().join("spread.lock").exists(),
+            "a paused callback must not create a repository-wide walk lock"
         );
         before_follow_returns(
             &lab,

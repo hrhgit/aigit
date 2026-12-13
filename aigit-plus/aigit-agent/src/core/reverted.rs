@@ -46,9 +46,6 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
         .iter()
         .filter(|r| !previous.contains(&r.revert_commit))
     {
-        if super::compat::already_queued(state, rev) {
-            continue;
-        }
         let text = texts::reverted_landing(&rev.title, &rev.reason, &rev.files, &rev.landing);
         let mut note = Note::new(
             CORE,
@@ -63,8 +60,7 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
         overflow_files.extend(rev.files.iter().cloned());
         new_count += 1;
     }
-    // Start overflow counting from the migration baseline (`prev_total == None`
-    // after upgrading from format 9 emits no false overflow, W21). Each overflow
+    // Start overflow counting once a baseline `prev_total` is recorded. Each overflow
     // batch uses its own key so consecutive batches do not overwrite each other.
     if let Some(base_total) = prev_total {
         let delta = total.saturating_sub(base_total);
@@ -84,5 +80,4 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
             put_without_last_files_due(state, note);
         }
     }
-    super::compat::clear_legacy_landings(state);
 }

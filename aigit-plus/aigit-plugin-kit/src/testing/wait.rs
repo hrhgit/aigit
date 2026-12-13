@@ -14,24 +14,12 @@ use std::time::{Duration, Instant};
 /// 整个测试树共用的条件等待截止时间（防卡死，按高负载机器定）。
 pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
 
-/// 内核后台辅助进程可能持有的静态中心锁文件名。
+/// 中心后台进程可能持有的静态锁文件名。
 ///
 /// 集中保留在此一处的原因（`#42`）：
-/// 1. 现有内核命令（`aigit queue ls`、`aigit plugin ls` 等）只报告状态，不提供阻塞等待
-///    已脱离后台进程（`runner` 持 `runner.lock`、`spread` 持 `spread.lock`/`branch.lock`、
-///    `plugin run` 持 `event.lock` 共享锁及 `event-locks/*.event.lock`、`refresh` 持 `refresh.lock`）
-///    释放句柄的命令；
-/// 2. `Drop` 清理临时仓库时，测试可能已故意损坏或删掉 `.git/aigit`，此时再起 `aigit` 子进程会失败。
-///
-/// 若日后内核新增 `wait-idle` 等排空命令，只需改这里一处即可让所有插件测试一起切换。
-const KERNEL_LOCKS: [&str; 6] = [
-    "runner.lock",
-    "queue.lock",
-    "branch.lock",
-    "spread.lock",
-    "event.lock",
-    "refresh.lock",
-];
+/// 1. 现有命令没有等待脱离的后台进程释放句柄的接口。
+/// 2. 清理前测试可能已故意损坏或删掉 `.git/aigit`，此时再起 `aigit` 子进程会失败。
+const CENTER_LOCKS: [&str; 4] = ["runner.lock", "queue.lock", "branch.lock", "refresh.lock"];
 
 fn lock_is_free(path: &Path) -> bool {
     File::options()
@@ -55,32 +43,51 @@ fn dynamic_event_locks_free(data_dir: &Path) -> bool {
     })
 }
 
-/// 等待指定锁文件列表全部连续两次可无阻塞加锁（已释放），最多等 `limit`。
-pub fn wait_locks_free(locks: &[PathBuf], limit: Duration) {
-    let until = Instant::now() + limit;
-    let mut quiet = 0;
-    while quiet < 2 && Instant::now() < until {
-        let all = locks.iter().all(|p| lock_is_free(p));
-        quiet = if all { quiet + 1 } else { 0 };
-        std::thread::sleep(Duration::from_millis(5));
+/// 主检出和每个关联工作树都可能独立写入。每次复查时重新枚举，覆盖刚接入的目录。
+fn workdir_locks_free(data_dir: &Path) -> bool {
+    let Some(common) = data_dir.parent() else {
+        return true;
+    };
+    if !lock_is_free(&common.join("aigit-work.lock")) {
+        return false;
     }
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
+        return true;
+    };
+    entries
+        .flatten()
+        .all(|entry| lock_is_free(&entry.path().join("aigit-work.lock")))
 }
 
-/// 等待中心数据目录 `data_dir` 下的内核后台锁、动态订阅者事件锁（`event-locks/*.event.lock`）
-/// 以及调用方追加的插件锁（如 `worker.lock`）全部释放，防止后台辅助进程在临时目录删除时继续写入或留下竞态。
+fn center_locks_free(data_dir: &Path) -> bool {
+    CENTER_LOCKS
+        .iter()
+        .all(|name| lock_is_free(&data_dir.join(name)))
+        && dynamic_event_locks_free(data_dir)
+        && workdir_locks_free(data_dir)
+}
+
+/// 等待指定锁文件列表全部连续两次可无阻塞加锁（已释放），最多等 `limit`。
+pub fn wait_locks_free(locks: &[PathBuf], limit: Duration) {
+    wait_centers_idle(&[], locks, limit);
+}
+
+/// 等待一个中心的后台写入和调用方追加的插件锁（如 `worker.lock`）释放。
 pub fn wait_center_idle(data_dir: &Path, extra_locks: &[PathBuf], limit: Duration) {
     if !data_dir.is_dir() && extra_locks.is_empty() {
         return;
     }
-    let mut locks: Vec<PathBuf> = KERNEL_LOCKS
-        .iter()
-        .map(|name| data_dir.join(name))
-        .collect();
-    locks.extend(extra_locks.iter().cloned());
+    wait_centers_idle(&[data_dir.to_path_buf()], extra_locks, limit);
+}
+
+/// 各中心共用同一个截止时间，连续两次检查中心、订阅者、工作目录及额外的锁。
+/// 供临时仓库收尾使用。业务验收仍须核对提交、目录内容或投递结果。
+pub fn wait_centers_idle(data_dirs: &[PathBuf], extra_locks: &[PathBuf], limit: Duration) {
     let until = Instant::now() + limit;
     let mut quiet = 0;
     while quiet < 2 && Instant::now() < until {
-        let all = locks.iter().all(|p| lock_is_free(p)) && dynamic_event_locks_free(data_dir);
+        let all = extra_locks.iter().all(|p| lock_is_free(p))
+            && data_dirs.iter().all(|dir| center_locks_free(dir));
         quiet = if all { quiet + 1 } else { 0 };
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -259,6 +266,34 @@ mod tests {
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(elapsed >= Duration::from_millis(40), "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn center_probe_tracks_main_and_new_linked_worktrees_but_ignores_retired_locks() {
+        let common = std::env::temp_dir().join(format!(
+            "aigit-kit-worklocks-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let data = common.join("aigit");
+        std::fs::create_dir_all(&data).unwrap();
+        let retired = ["spread.lock", "event.lock"].map(|name| {
+            let file = File::create(data.join(name)).unwrap();
+            file.lock().unwrap();
+            file
+        });
+        assert!(super::center_locks_free(&data));
+        assert!(!common.join("aigit-work.lock").exists());
+        for gitdir in [common.clone(), common.join("worktrees").join(".linked")] {
+            std::fs::create_dir_all(&gitdir).unwrap();
+            let held = File::create(gitdir.join("aigit-work.lock")).unwrap();
+            held.lock().unwrap();
+            assert!(!super::center_locks_free(&data));
+            drop(held);
+            assert!(super::center_locks_free(&data));
+        }
+        drop(retired);
+        std::fs::remove_dir_all(common).unwrap();
     }
 
     #[test]

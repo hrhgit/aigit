@@ -115,7 +115,8 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 | `session_ended` | `session.ended` 非空，且仍有未完成待办（不含撤回附注）、未落地改动、在途落地或主干冲突 |
 | `waiting` | 最早的未完成待办（不含撤回附注）距今和距 `last_hook` 均达到 `alarmAfter` |
 | `unlanded` | 会话未结束、已空闲且有未落地改动（无在途落地与冲突），静默达到 `alarmAfter` |
-| `corrupt_state` | 仓库级警报：存在坏 JSON、不可迁移的旧格式号（格式 9、10 透明迁移到格式 11）或字段无效的状态文件（必填 `since`，见 [state.md](state.md)） |
+| `unsupported_format` | 仓库级警报：存在格式号不等于当前格式 `11` 的状态文件（原文件保留、不会自动清空或重建，必填 `since`，见 [state.md](state.md)） |
+| `corrupt_state` | 仓库级警报：存在坏 JSON、缺少 `format`/`dir` 或当前格式字段无效的状态文件（必填 `since`，见 [state.md](state.md)） |
 
 ## 措辞与宿主回话能力
 

@@ -15,9 +15,6 @@ mod revert;
 mod reverted_text;
 mod session;
 mod text;
-// Transitional format 1/2 -> 3 upgrade module (removed once `/srv/aigit` is on
-// format 3 + one stable release).
-mod upgrade;
 mod version;
 mod wait;
 mod work_text;
@@ -196,18 +193,8 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
     let session = session_slot.insert(CenterSession::new(dir.clone(), background));
     let markers = matches!(cli.cmd, Cmd::Merge(_));
     match cli.cmd {
-        Cmd::Init {
-            main,
-            upgrade,
-            dry_run,
-        } => {
-            // Transitional format 1/2 -> 3 upgrade entry (removed together with `upgrade/`
-            // once `/srv/aigit` is on format 3 + one stable release).
-            let (value, text) = if upgrade {
-                upgrade::run(&dir, main.as_deref(), dry_run, session)?
-            } else {
-                workdir::init_command(&dir, main.as_deref(), session)?
-            };
+        Cmd::Init { main } => {
+            let (value, text) = workdir::init_command(&dir, main.as_deref(), session)?;
             out(value, text)
         }
         Cmd::Connect { path, name } => {

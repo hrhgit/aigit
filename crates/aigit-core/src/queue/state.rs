@@ -11,9 +11,8 @@ use crate::store::{Store, column, event, now, one, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-/// Every valid `(outcome, reason)` pair the kernel writes (the format-1
-/// upgrade checks old rows against it, `store/upgrade/inspect.rs`).
-pub(crate) const KNOWN_OUTCOME_REASONS: &[(&str, &str)] = &[
+/// Every valid `(outcome, reason)` pair the kernel writes.
+const KNOWN_OUTCOME_REASONS: &[(&str, &str)] = &[
     ("landed", ""),
     ("rejected", "hook"),
     ("rejected", "conflict"),
@@ -25,7 +24,7 @@ pub(crate) const KNOWN_OUTCOME_REASONS: &[(&str, &str)] = &[
     ("noop", "empty"),
 ];
 
-pub(crate) fn is_known_outcome_reason(outcome: &str, reason: &str) -> bool {
+fn is_known_outcome_reason(outcome: &str, reason: &str) -> bool {
     KNOWN_OUTCOME_REASONS.contains(&(outcome, reason))
 }
 

@@ -231,7 +231,7 @@ fn on_event_exports_subscriber_lock_and_allows_status_publish_and_plugin_run() {
         !paths
             .iter()
             .any(|p| Path::new(p).file_name() == Some("event.lock".as_ref())),
-        "shared event.lock must not be exported as an exclusive lock: {locks_env}"
+        "callback inherited an unexpected global event.lock: {locks_env}"
     );
     let st = read_json(&st_out);
     assert_eq!(st["ok"], true, "status in on-event must succeed: {st}");
@@ -303,4 +303,36 @@ fn on_event_nested_plugin_run_serves_idle_peer_without_exporting_peer_lock() {
         "nested plugin run must deliver to idle peer: {pr}"
     );
     lab.wait_idle();
+}
+
+#[test]
+fn corrupt_aigit_locks_env_fails_fast_with_nested() {
+    let lab = Lab::new("nested-corrupt-env");
+    let repo = lab.repo();
+    let w = lab.connect("w");
+    lab.set_line(&w, "f.txt", 2, "edit-with-corrupt-env");
+
+    let start = Instant::now();
+    let pub_res = lab.run(
+        &w,
+        &["publish"],
+        &[("AIGIT_LOCKS", "not-valid-json"), ("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_ne!(pub_res.code, 0, "{}", pub_res.out);
+    assert_eq!(pub_res.json["error"], "nested", "{}", pub_res.out);
+
+    let wait_res = lab.run(
+        &repo,
+        &["queue", "wait", "1", "--timeout", "10"],
+        &[("AIGIT_LOCKS", "{truncated"), ("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_ne!(wait_res.code, 0, "{}", wait_res.out);
+    assert_eq!(wait_res.json["error"], "nested", "{}", wait_res.out);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "corrupt AIGIT_LOCKS must fail fast, not wait for timeout (took {:?})",
+        start.elapsed()
+    );
 }

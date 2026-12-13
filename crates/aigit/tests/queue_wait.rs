@@ -172,7 +172,7 @@ fn queue_wait_keeps_waiting_for_auto_pending_until_settled_or_timeout() {
 
 #[test]
 fn overdue_waiting_entry_crash_after_land_still_triggers_spread() {
-    let mut lab = Lab::new("overdue-spread-seen");
+    let mut lab = Lab::new("overdue-follow-target");
     lab.env
         .push(("AIGIT_NO_RUNNER".to_string(), "1".to_string()));
     lab.git(&lab.repo(), &["config", "aigit.reaskAfter", "5"]);
@@ -198,7 +198,7 @@ fn overdue_waiting_entry_crash_after_land_still_triggers_spread() {
     drop(db);
     fs::write(&reply, json!({"decision": "allow"}).to_string()).unwrap();
 
-    // Crash right after advancing main: `spread_seen` still trails `main`, so
+    // Crash right after advancing main: the published follow target still trails `main`, so
     // the next normal command kicks a runner and brings `w2` up to `main`.
     let crashed = lab.run(
         &lab.repo(),

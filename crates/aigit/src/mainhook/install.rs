@@ -95,25 +95,13 @@ fn chained_original(
     if !chained {
         return Ok(None);
     }
-    // Older chained scripts did not always name their backup. Upgrade only
-    // when the saved original can be identified without ambiguity.
-    let mut found = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        if let Some(n) = name.to_str().filter(|n| valid(n)) {
-            found.push(n.to_owned());
-        }
-    }
-    match found.as_slice() {
-        [name] => Ok(Some(name.clone())),
-        _ => err(
-            "hook",
-            format!(
-                "无法确定原钩子，请检查 {} 中的 {prefix} 备份",
-                dir.display()
-            ),
+    err(
+        "hook",
+        format!(
+            "串联的钩子未指明原文件名，请检查 {} 中的 {prefix} 备份",
+            dir.display()
         ),
-    }
+    )
 }
 
 /// Install one hook: returns `(state, backup_name, is_chained)`.

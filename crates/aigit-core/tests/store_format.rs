@@ -10,9 +10,7 @@ use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
 
-// Transitional format-1 hint: remove together with `store/upgrade/mod.rs` once
-// `/srv/aigit` has switched to format 3 and one stable release has been cut afterward.
-const FORMAT_1_MSG: &str = "这个中心是旧格式（1），这一版 aigit 只认格式 3。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。";
+const FORMAT_1_MSG: &str = "数据目录的格式是 1，这个程序只认 3。";
 
 fn make_raw_db(common: &Path, sql: &str) -> std::path::PathBuf {
     let dir = common.join("aigit");
@@ -51,7 +49,7 @@ fn format_value(common: &Path) -> Option<String> {
 
 #[test]
 fn init_writes_format_3_and_reinit_succeeds() {
-    let repo = Repo::new("format2-init");
+    let repo = Repo::new("format3-init");
     let _ = repo.commit("base");
     let common = repo.dir().join(".git");
 
@@ -157,7 +155,7 @@ fn unknown_format_value_is_refused_by_open_and_init_without_modifying_db() {
     for (val, expected_msg) in [
         ("4", "数据目录的格式是 4，这个程序只认 3。".to_string()),
         ("", "数据目录的格式是 空，这个程序只认 3。".to_string()),
-        ("2", FORMAT_1_MSG.replace("（1）", "（2）")),
+        ("2", "数据目录的格式是 2，这个程序只认 3。".to_string()),
     ] {
         let repo = Repo::new(&format!("format-other-{val}"));
         let _ = repo.commit("base");

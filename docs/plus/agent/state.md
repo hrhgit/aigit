@@ -4,7 +4,7 @@
 
 状态存在仓库数据目录 `<data>/agent/` 下，文件名按规范工作目录路径散列（`<hash>`）：
 
-1. **`dirs/<hash>.json`**（格式号 `11`，格式 `9`、`10` 经 `compat.rs` 透明迁移）：唯一的 `DirState` 类型，分 `session`、`repo`、
+1. **`dirs/<hash>.json`**（仅接受当前格式号 `11`，不做旧格式迁移）：唯一的 `DirState` 类型，分 `session`、`repo`、
    `landing`、`inbox` 四组。`session.holds` 统一保存本目录与访客占位（每条唯一到期时间
    `until`，后台来源记 `tool_id -> Pending | Confirmed`）；`inbox.notes` 存全部待说的话。
    不持久化警报列表或 `stale_since`。
@@ -19,7 +19,7 @@
 重置；`Session::clear_on_end` 同步清零 `wake_to`，`DirState::close_session` 与 `switch_session` 统一经 `landing::on_session_reset` 重置会话级落地跟踪；写主状态前先同步更新或删掉侧车与
 `looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。`landing.check_failed`
 （按检查种类记失败集合）与 `check_failed_landed` 属于目录当前未落地改动的持久状态，换会话不清零，
-在全部失败种类通过、后续落地、改动关闭或回到与主干一致时清零。格式 10 起按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
+在全部失败种类通过、后续落地、改动关闭或回到与主干一致时清零。按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
 限 256 条（未说完和支撑警报的条目另外保留）；`agents` 限 512；`opened` 限 64。
@@ -33,18 +33,18 @@
 核实失败原因和边界是否已报告。确认、失效或被新意图取代时清掉，见[重试条件](landing.md)。
 没有队列条目的明确拒绝用 `landing.request_error` 留下改动、版本、错误码和原因。
 
-这两个字段沿用格式 11，缺省为空，空时省略。格式 9、10 走原迁移路径。旧程序读取后再保存
-会丢掉它不认识的字段，退回前应先核实未决请求。无需单独的旧字段转换代码。
+这两个字段属于格式 11，缺省为空，空时省略。旧程序读取后再保存
+会丢掉它不认识的字段，退回前应先核实未决请求。
 
-## 一条读路径与损坏重建
+## 一条读路径、格式校验与损坏重建
 
 hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `scan_all`，
-返回三种结果：
+返回四种结果：
 
 - **`Ok(Box<DirState>)`**：当前格式有效状态；
 - **`Missing`**：文件不存在或并发被删，不算损坏；
-- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON、无法迁移的非当前格式号（格式 `9`、`10` 透明迁移到 `FORMAT`，其余不等于 `FORMAT` 均算损坏）、
-  字段不匹配或目录不匹配，均算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
+- **`UnsupportedFormat { format, reason, dir, mtime }`**：有效 JSON 但 `format` 不等于当前格式号 `FORMAT`（含旧格式 `9`/`10` 及未来格式）。不兼容、不迁移、不自动清空或覆盖：`lock`/`lock_light` 明确报错返回并保全 `<hash>.json`、侧车 `.seen.json` 与 `reads/<hash>.log`；`prune_missing` 同样保全原文件与配套文件；`aigit agent status` 上报仓库级 `unsupported_format` 警报（必填 `since`），明确说明原文件已保留、不会自动重建；
+- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON（如断电半写）、缺少 `format`/`dir`、当前格式字段无效或目录不匹配，均算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
 
 **`corrupt_state` 警报与自动重建**：
 - 存在损坏文件时，`aigit agent status` 在 `--json` 与文字输出里都报仓库级
@@ -57,8 +57,9 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 `store::prune_missing` 在 `on-event` 和 `SessionStart` 时都执行（未装 `on-event` 也能清）：
 
-- 对工作目录已不存在的条目，无条件删除其主状态、侧车 `.seen.json`、`looklog`、
+- 对工作目录已不存在的当前格式或损坏条目，删除其主状态、侧车 `.seen.json`、`looklog`、
   锁文件 `.lock` 与残留 `*.tmp`；
+- 格式号不受支持的状态文件（`UnsupportedFormat`）一律保留，连同其侧车、读日志与锁文件都不删除；
 - 活工作目录通过 `<common>/worktrees/*/gitdir` 核对保护，超过 1 小时的残留 `*.tmp` 一并清理；
 - 已删目录的未落地改动归内核 `aigit status` 管，本插件省略该目录也不报 `session_ended`。
 
@@ -69,8 +70,8 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
   普通 hook 收尾不等落盘，`tell`、`on-event` 返回前落盘。新落地意图在首次发送前多走一次
   `Locked::save(true)`，同步主文件和父目录，脏侧车按原顺序先写。相同意图重试复用已写的记录。
   直接落成的轮末主文件共写两次（发送前、收尾），需要放锁等待的多一次放锁前保存。
-- **读写错误不吞**：主文件与侧车的非 `NotFound` 磁盘错误一律向上报错，不拿空白状态覆盖活文件；
-  仅 JSON 损坏或不可迁移的格式号不匹配时重建并置 `recovered = true`。
+- **读写错误与格式不匹配不吞**：主文件与侧车的非 `NotFound` 磁盘错误一律向上报错，不支持的格式号明确报错并保留原文件与配套侧车，绝不拿空白状态覆盖；
+  仅当前格式的 JSON 损坏或截断时重建并置 `recovered = true`。
 
 ## 配置
 
@@ -109,7 +110,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     文字模式显示版本和原因。这两项复用 `dirs --status` 批量现状过滤已解决的记录，
     查询不会补发请求。传输故障不进入 `held`。
   - 目录警报带 `dir`，插件**不再**给 `text` 拼 `目录 <名>：` 前缀（由内核 `aigit status`
-    统一按目录分组显示）；仓库级 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
+    统一按目录分组显示）；仓库级 `unsupported_format` 与 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
 - `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`

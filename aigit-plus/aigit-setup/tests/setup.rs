@@ -242,6 +242,12 @@ fn only_skip_persist_in_config_and_reconcile_removed_plugins() {
 #[test]
 fn remove_keeps_center_and_purge_deletes_center() {
     let env = Env::new("remove");
+    let hooks = env.repo.repo.join(".git/hooks");
+    let original = "#!/bin/sh\nexit 0\n";
+    let other_hook = "#!/bin/sh\n# aigit-moved-hook\nexit 0\n";
+    std::fs::write(hooks.join("post-commit"), original).unwrap();
+    std::fs::write(hooks.join("post-commit.aigit-orig"), "unrelated").unwrap();
+    std::fs::write(hooks.join("reference-transaction"), other_hook).unwrap();
     assert_eq!(env.setup(&[]).code, 0);
 
     // 1. --remove 卸掉全部插件和配置，但保留中心。
@@ -282,6 +288,13 @@ fn remove_keeps_center_and_purge_deletes_center() {
         !env.repo.data_dir().exists(),
         "purge did not delete .git/aigit"
     );
+    for (name, expected) in [
+        ("post-commit", original),
+        ("post-commit.aigit-orig", "unrelated"),
+        ("reference-transaction", other_hook),
+    ] {
+        assert_eq!(std::fs::read_to_string(hooks.join(name)).unwrap(), expected);
+    }
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 1);
     assert_eq!(chk.json["center"]["initialized"], false);

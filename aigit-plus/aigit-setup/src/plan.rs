@@ -230,7 +230,7 @@ fn build_setup_plan(
     opts: &SetupOpts,
 ) -> Result<SetupPlan> {
     let mut steps = Vec::new();
-    let center = repo::inspect_center(ctx);
+    let center = repo::center_for_update(ctx)?;
     let mut remote_plan = match opts.remote.as_deref() {
         Some(raw) => Some(remote::plan_remote(ctx, raw)?),
         None => None,

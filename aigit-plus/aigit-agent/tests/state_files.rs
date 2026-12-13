@@ -34,8 +34,8 @@ fn run_on_event(scene: &Scene, jsonl: &str) {
 }
 
 #[test]
-fn wrong_format_bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
-    let scene = Scene::new("wrong-fmt-corrupt", &["a"]);
+fn bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
+    let scene = Scene::new("bad-json-corrupt", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "f.txt", "edited by main\n");
 
@@ -46,28 +46,25 @@ fn wrong_format_bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
     assert!(raw_state["session"].get("writers").is_none());
 
     let dirs_home = scene.data().join("agent/dirs");
-    let prev_fmt = aigit_agent::core::state::MIN_FORMAT - 1;
-    let mut wrong_fmt = raw_state;
-    wrong_fmt["format"] = json!(prev_fmt);
-    fs::write(&state_path, serde_json::to_vec(&wrong_fmt).unwrap()).unwrap();
+    // Truncated JSON (power cut) counts as corrupt and rebuilds cleanly.
+    fs::write(&state_path, br#"{"format":11,"dir":"#).unwrap();
 
-    // Any unmigrated non-current format counts as corrupt.
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let alarm = st["alarms"]
         .as_array()
         .unwrap()
         .iter()
         .find(|a| a["kind"] == "corrupt_state")
-        .expect("wrong format must raise corrupt_state alarm");
+        .expect("truncated JSON must raise corrupt_state alarm");
     assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
     assert!(status_text(&scene).contains("警报：1 个状态文件损坏"));
 
-    // Next lock/hook rebuilds the state file to current FORMAT with recovered=true.
+    // Next lock/hook rebuilds the corrupt state file to current FORMAT with recovered=true.
     fs::remove_file(&sidecar_path).unwrap();
     let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     {
         let mut locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
-        assert!(locked.state.recovered, "wrong format state must rebuild");
+        assert!(locked.state.recovered, "corrupt state must rebuild");
         locked.save(true).unwrap();
     }
     let rebuilt: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -95,17 +92,18 @@ fn wrong_format_bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
 
 #[test]
 fn corrupt_state_has_since_and_clears_for_inactive_worktrees_on_next_hook() {
-    let scene = Scene::new("corrupt-wrong-fmt-clear", &["a", "b"]);
+    let scene = Scene::new("corrupt-clear", &["a", "b"]);
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");
 
     let state_b = scene.state_file("b");
     let dir_b = scene.git(&scene.dir("b"), &["rev-parse", "--show-toplevel"]);
-    // Unsupported future format still counts as corrupt.
-    let future = aigit_agent::core::state::FORMAT + 1;
     fs::write(
         &state_b,
-        format!(r#"{{"format":{future},"dir":"{dir_b}"}}"#),
+        format!(
+            r#"{{"format":{},"dir":"{dir_b}","session":"not-an-object"}}"#,
+            aigit_agent::core::state::FORMAT
+        ),
     )
     .unwrap();
 
@@ -116,7 +114,7 @@ fn corrupt_state_has_since_and_clears_for_inactive_worktrees_on_next_hook() {
         .iter()
         .find(|a| a["kind"] == "corrupt_state")
         .cloned()
-        .expect("unsupported future format must raise corrupt_state alarm");
+        .expect("invalid current-format schema must raise corrupt_state alarm");
     assert!(corrupt_alarm["since"].as_u64().is_some_and(|t| t > 0));
     assert!(status_text(&scene).contains("警报：1 个状态文件损坏"));
 
@@ -189,9 +187,10 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
         fs::create_dir_all(extra.parent().unwrap()).unwrap();
         fs::write(extra, b"residue").unwrap();
     }
-    let wrong_fmt_orphan = dirs_home.join("0000000000000003.json");
+    let unsupported_orphan = dirs_home.join("0000000000000003.json");
+    let unsupported_bytes = br#"{"format":3,"dir":"/deleted/old"}"#.to_vec();
     let corrupt_orphan = dirs_home.join("0000000000000bad.json");
-    fs::write(&wrong_fmt_orphan, r#"{"format":3,"dir":"/deleted/old"}"#).unwrap();
+    fs::write(&unsupported_orphan, &unsupported_bytes).unwrap();
     fs::write(&corrupt_orphan, b"{bad").unwrap();
 
     fs::remove_dir_all(scene.dir("b")).unwrap();
@@ -217,7 +216,12 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
     for p in &files_b {
         assert!(!p.exists(), "SessionStart prune must remove {p:?}");
     }
-    assert!(!wrong_fmt_orphan.exists() && !corrupt_orphan.exists());
+    assert!(!corrupt_orphan.exists());
+    assert_eq!(
+        fs::read(&unsupported_orphan).unwrap(),
+        unsupported_bytes,
+        "prune must preserve unsupported-format state files untouched"
+    );
     assert!(scene.state_file("a").is_file(), "live dir a must remain");
 
     fs::write(&corrupt_orphan, b"{bad2").unwrap();
@@ -229,6 +233,11 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
         ),
     );
     assert!(!corrupt_orphan.exists());
+    assert_eq!(
+        fs::read(&unsupported_orphan).unwrap(),
+        unsupported_bytes,
+        "on-event prune must preserve unsupported-format state files untouched"
+    );
 }
 
 #[test]
@@ -364,89 +373,174 @@ fn ask_git_symlink_normalizes_to_same_state_key() {
     assert_eq!(state_files.len(), 1, "{state_files:?}");
 }
 
-fn write_format10_fixture(path: &std::path::Path) {
+fn write_legacy_format_fixture(path: &std::path::Path, format: u32) -> Vec<u8> {
     let mut st: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    st["format"] = json!(10);
+    st["format"] = json!(format);
     st["repo"]["recorded"] = json!("deadbeef");
     st["repo"]["main_conflict"] = json!({"paths": ["f.txt"], "count": 2, "since": 100});
-    st["inbox"]["notes"] = json!([
-        {
-            "key": "main-conflict", "from": "aigit-agent", "todo": true,
-            "paths": ["f.txt"], "owner": "", "text": "主干冲突",
-            "since": 100, "said": 120, "keep": true, "blocked": 3
-        },
-        {
-            "key": "peer:abcd12345678", "from": "aigit-agent", "todo": false,
-            "paths": ["g.txt"], "due": ["g.txt"], "text": "legacy peer",
-            "since": 100, "keep": true
-        }
-    ]);
-    fs::write(path, serde_json::to_vec(&st).unwrap()).unwrap();
+    if format == 9 {
+        st["inbox"]["reverted_seen"] = json!(["reverted:l1"]);
+        st["inbox"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reverted_total");
+        st["inbox"]["notes"] = json!([
+            {
+                "key": "catch-up-blocked", "from": "aigit-agent", "todo": false,
+                "paths": ["f.txt"], "text": "legacy catch-up-blocked"
+            },
+            {
+                "key": "reverted:l2", "from": "aigit-agent", "todo": true,
+                "paths": ["f.txt"], "due": ["f.txt"], "text": "legacy reverted",
+                "since": 100, "keep": true
+            }
+        ]);
+    } else {
+        st["inbox"]["notes"] = json!([
+            {
+                "key": "main-conflict", "from": "aigit-agent", "todo": true,
+                "paths": ["f.txt"], "owner": "", "text": "主干冲突",
+                "since": 100, "said": 120, "keep": true, "blocked": 3
+            },
+            {
+                "key": "peer:abcd12345678", "from": "aigit-agent", "todo": false,
+                "paths": ["g.txt"], "due": ["g.txt"], "text": "legacy peer",
+                "since": 100, "keep": true
+            }
+        ]);
+    }
+    let bytes = serde_json::to_vec(&st).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
 }
 
 #[test]
-fn format10_state_upgrades_to_current_preserving_conflict_alarm_and_legacy_peer() {
-    let scene = Scene::new("fmt10-upgrade", &["a"]);
-    let a = scene.dir("a");
-    let start = json!({
-        "hookEventName": "SessionStart", "conversationId": "ag-upg",
-        "rootConversationId": "ag-upg", "cwd": a, "workspacePaths": [a],
-    });
-    assert!(
-        scene
-            .host_hook("agy", "SessionStart", &start)
-            .status
-            .success()
-    );
-    let state_path = scene.state_file("a");
-    write_format10_fixture(&state_path);
+fn format9_format10_and_future_states_are_rejected_and_preserved_without_auto_clear() {
+    let fmt_cur = aigit_agent::core::state::FORMAT;
+    for legacy_fmt in [9u32, 10, fmt_cur + 1] {
+        let scene = Scene::new(&format!("reject-fmt-{legacy_fmt}"), &["a", "b"]);
+        let a = scene.dir("a");
+        let start = json!({
+            "hookEventName": "SessionStart", "conversationId": "ag-old",
+            "rootConversationId": "ag-old", "cwd": a, "workspacePaths": [a],
+        });
+        assert!(
+            scene
+                .host_hook("agy", "SessionStart", &start)
+                .status
+                .success()
+        );
+        scene.read_file("a", "ag-old", "f.txt");
+        scene.edit("a", "ag-old", "f.txt", "edited before legacy fixture\n");
+        scene.session_start("b", "sb");
 
-    let status = scene.agent(&scene.repo, &["status", "--json"]);
-    let alarms = status["alarms"].as_array().unwrap();
-    assert!(
-        !alarms.iter().any(|a| a["kind"] == "corrupt_state"),
-        "{status}"
-    );
-    assert!(alarms.iter().any(|a| a["kind"] == "conflict"), "{status}");
-    let dir_a = scene.agent_status("a");
-    assert_eq!(dir_a["main_conflict"]["count"], 3, "{dir_a}");
-    assert!(
-        dir_a["held"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["key"] == "peer:abcd12345678"),
-        "{dir_a}"
-    );
+        let state_path = scene.state_file("a");
+        let sidecar_path = state_path.with_extension("seen.json");
+        let root_a = scene.git(&a, &["rev-parse", "--show-toplevel"]);
+        let key_a = aigit_agent::core::state::key(&root_a);
+        let look_log = scene
+            .data()
+            .join("agent/reads")
+            .join(format!("{key_a}.log"));
+        assert!(sidecar_path.is_file());
+        assert!(look_log.is_file());
 
-    let pre = json!({
-        "hookEventName": "PreInvocation", "conversationId": "ag-upg",
-        "rootConversationId": "ag-upg", "cwd": a, "workspacePaths": [a], "invocationNum": 2,
-    });
-    let out = scene.host_hook("agy", "PreInvocation", &pre);
-    assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("另一个工作目录（abcd1234）") && stdout.contains("`g.txt`"),
-        "backfilled peer note must deliver cleanly: {stdout}"
-    );
-    let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(saved["format"], aigit_agent::core::state::FORMAT);
-    assert!(saved["repo"].get("recorded").is_none());
-    assert_eq!(saved["repo"]["main_conflict"]["count"], 3);
-    assert!(
-        !saved["inbox"]["notes"]
-            .as_array()
-            .unwrap()
+        let orig_state = write_legacy_format_fixture(&state_path, legacy_fmt);
+        let orig_sidecar = fs::read(&sidecar_path).unwrap();
+        let orig_log = fs::read(&look_log).unwrap();
+
+        // `status` raises `unsupported_format` (never `corrupt_state`), and mentions preservation.
+        let status = scene.agent(&scene.repo, &["status", "--json"]);
+        let alarms = status["alarms"].as_array().unwrap();
+        assert!(
+            !alarms.iter().any(|al| al["kind"] == "corrupt_state"),
+            "format {legacy_fmt} must not be reported as corrupt_state: {status}"
+        );
+        let alarm = alarms
             .iter()
-            .any(|n| n["key"] == "main-conflict"),
-        "{saved}"
-    );
-    let peer_note = saved["inbox"]["notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|n| n["key"] == "peer:abcd12345678")
-        .expect("kept peer note saved in format 11");
-    assert_eq!(peer_note["peer"]["change"], "abcd12345678");
+            .find(|al| al["kind"] == "unsupported_format")
+            .expect("unsupported format must raise unsupported_format alarm");
+        assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
+        let alarm_text = alarm["text"].as_str().unwrap_or("");
+        assert!(
+            alarm_text.contains(&legacy_fmt.to_string())
+                && alarm_text.contains(&fmt_cur.to_string())
+                && alarm_text.contains("已保留原文件"),
+            "{alarm}"
+        );
+        let text_out = status_text(&scene);
+        assert!(
+            text_out.contains("格式不受支持") && text_out.contains("已保留原文件"),
+            "{text_out}"
+        );
+
+        // `tell` fails explicitly and preserves state + sidecars untouched.
+        let tell_out = scene.agent(
+            &a,
+            &["tell", "--key", "k1", "--todo", "--text", "must fail"],
+        );
+        assert_eq!(tell_out["ok"], false, "{tell_out}");
+        let tell_msg = tell_out["message"].as_str().unwrap_or("");
+        assert!(
+            tell_msg.contains(&legacy_fmt.to_string())
+                && tell_msg.contains(&fmt_cur.to_string())
+                && tell_msg.contains("已保留原文件"),
+            "{tell_out}"
+        );
+
+        // Hook on worktree `a` logs explicit error to stderr and emits no migrated delivery.
+        let pre = json!({
+            "hookEventName": "PreInvocation", "conversationId": "ag-old",
+            "rootConversationId": "ag-old", "cwd": a, "workspacePaths": [a], "invocationNum": 2,
+        });
+        let out = scene.host_hook("agy", "PreInvocation", &pre);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&legacy_fmt.to_string())
+                && stderr.contains(&fmt_cur.to_string())
+                && stderr.contains("已保留原文件"),
+            "hook stderr must explicitly reject format {legacy_fmt}: {stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("abcd1234"),
+            "must not migrate legacy peer note: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        // Sibling `SessionStart` prune and `on-event` must NOT delete or overwrite `a`'s files.
+        scene.session_start("b", "sb2");
+        run_on_event(
+            &scene,
+            &format!(
+                "{}\n",
+                json!({"seq": 1, "kind": "main_advanced", "to": "abc"})
+            ),
+        );
+        assert_eq!(
+            fs::read(&state_path).unwrap(),
+            orig_state,
+            "format {legacy_fmt} state file must be preserved byte-for-byte"
+        );
+        assert_eq!(
+            fs::read(&sidecar_path).unwrap(),
+            orig_sidecar,
+            "sidecar for format {legacy_fmt} must be preserved byte-for-byte"
+        );
+        assert_eq!(
+            fs::read(&look_log).unwrap(),
+            orig_log,
+            "looklog for format {legacy_fmt} must be preserved byte-for-byte"
+        );
+
+        // Alarm remains until user handles the unsupported-format file.
+        let st_after = scene.agent(&scene.repo, &["status", "--json"]);
+        assert!(
+            st_after["alarms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|al| al["kind"] == "unsupported_format"),
+            "unsupported_format alarm must stay until resolved: {st_after}"
+        );
+    }
 }

@@ -1,5 +1,5 @@
 //! Main-ref exactness, odd HEAD refusal, `dir_connected` events, and
-//! transitional format-1 refusal.
+//! refusal of unsupported center formats.
 use super::*;
 
 // 主干就是叫这个名字的那个引用：git 会顺着猜到的同名标签不算，分支名只当名字用，
@@ -155,33 +155,58 @@ fn connect_emits_dir_connected_event_with_fields() {
     assert!(ev_text.contains("aigit/custom"), "{ev_text}");
 }
 
-// Transitional format 1 refusal check (removed together with `upgrade/`
-// once `/srv/aigit` is on format 3 + one stable release).
 #[test]
-fn cli_status_and_init_refuse_format_1_without_touching_db() {
-    let lab = Lab::empty("cli-format-1");
+fn unsupported_format_leaves_the_repo_untouched() {
+    let lab = Lab::empty("cli-format");
     let repo = lab.repo();
-    std::fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&repo).unwrap();
     lab.git(&repo, &["init", "-q", "-b", "main"]);
-    lab.write(&repo, "f.txt", "a\n");
-    lab.git(&repo, &["add", "."]);
-    lab.git(&repo, &["commit", "-q", "-m", "init"]);
+    lab.write(&repo, "f.txt", "uncommitted\n");
     let data = repo.join(".git/aigit");
-    std::fs::create_dir_all(&data).unwrap();
+    let hook = repo.join(".git/hooks/post-commit");
+    let config = repo.join(".git/config");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(&hook, "user hook\n").unwrap();
+    let config_before = fs::read(&config).unwrap();
     let db_path = data.join("state.db");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         INSERT INTO meta(key, value) VALUES('format', '1');",
-    )
-    .unwrap();
-    drop(conn);
-    let before = std::fs::read(&db_path).unwrap();
-    for args in [&["status", "--no-plugins"][..], &["init"][..]] {
-        let r = lab.run(&repo, args, &[], None);
-        assert_eq!(r.code, 1, "{args:?}: {}", r.out);
-        assert_eq!(r.json["error"], "format", "{args:?}: {}", r.out);
-        assert!(r.json["message"].as_str().unwrap().contains("旧格式（1）"));
-        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        .unwrap();
+    for format in ["1", "2", "future"] {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('format', ?1)",
+            [format],
+        )
+        .unwrap();
+        let before = fs::read(&db_path).unwrap();
+        for args in [
+            &["status", "--no-plugins"][..],
+            &["init"],
+            &["plugin", "run"],
+        ] {
+            let r = lab.run(&repo, args, &[], None);
+            assert_eq!(r.code, 1, "{args:?}: {}", r.out);
+            assert_eq!(r.json["error"], "format", "{args:?}: {}", r.out);
+            assert!(r.json["message"].as_str().unwrap().contains(format));
+            assert_eq!(fs::read(&db_path).unwrap(), before);
+            assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
+            assert_eq!(fs::read(&config).unwrap(), config_before);
+            assert_eq!(fs::read_to_string(&hook).unwrap(), "user hook\n");
+            assert_eq!(lab.read(&repo, "f.txt"), "uncommitted\n");
+            assert!(lab.git(&repo, &["for-each-ref"]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn init_rejects_unknown_options_before_creating_a_repo() {
+    let lab = Lab::empty("init-options");
+    let repo = lab.repo();
+    fs::create_dir_all(&repo).unwrap();
+    for arg in ["--upgrade", "--dry-run"] {
+        let result = lab.run(&repo, &["init", arg], &[], None);
+        assert_ne!(result.code, 0, "{}", result.out);
+        assert_eq!(result.json["error"], "usage", "{}", result.out);
+        assert!(!repo.join(".git").exists());
     }
 }

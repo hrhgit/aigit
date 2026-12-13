@@ -359,47 +359,6 @@ fn store_done_clears_reconcile_rules_and_git_config_cache() {
 }
 
 #[test]
-fn upgrade_accepts_canceled_closed_pair() {
-    let repo = Repo::new("upgrade-canceled-closed");
-    let main = repo.commit("base");
-    let common = repo.dir().join(".git");
-    let store = Store::init(&common, &repo.dir(), Some("main")).unwrap();
-    drop(store);
-
-    // Construct a minimal format-1 DB containing a `("canceled", "closed")` queue row.
-    let db_path = common.join("aigit/state.db");
-    let _ = std::fs::remove_file(&db_path);
-    let _ = std::fs::remove_file(common.join("aigit/state.db-wal"));
-    let _ = std::fs::remove_file(common.join("aigit/state.db-shm"));
-    let db = Connection::open(&db_path).unwrap();
-    db.execute_batch(&format!(
-        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         INSERT INTO meta(key, value) VALUES('format', '1'), ('last_main', '{main}');
-         CREATE TABLE changes(id TEXT PRIMARY KEY, title TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL, closed INTEGER, close_reason TEXT);
-         CREATE TABLE versions(commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL, base TEXT NOT NULL, tree TEXT NOT NULL, title TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL, labels TEXT NOT NULL, created INTEGER NOT NULL, machine TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '', head TEXT);
-         CREATE TABLE landings(main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL, created INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', machine TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '');
-         CREATE TABLE reverted(landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
-         CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL, change_id TEXT, data TEXT NOT NULL);
-         CREATE TABLE conflicts(a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(a, b));
-         CREATE TABLE queue(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL, message TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL, request_id TEXT);
-         CREATE TABLE merges(rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(rules, base, ours, theirs));
-         CREATE TABLE diffs(a TEXT NOT NULL, b TEXT NOT NULL, kinds TEXT NOT NULL, paths TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(a, b));
-         CREATE TABLE stale(change_id TEXT PRIMARY KEY);
-         INSERT INTO queue(id, change_id, version, message, state, reason, detail, enqueued, updated)
-         VALUES(1, '0123456789abcdef0123456789abcdef', '{main}', '', 'canceled', 'closed', 'null', 100, 101);"
-    ))
-    .unwrap();
-    drop(db);
-
-    let report = aigit_core::upgrade::run(&common, true).unwrap();
-    assert_eq!(
-        report["unmapped"],
-        json!([]),
-        "format-1 ('canceled','closed') must be recognized as a valid current pair: {report}"
-    );
-}
-
-#[test]
 fn pass_reads_fresh_pre_land_config_even_on_long_lived_store() {
     let repo = Repo::new("pass-fresh-preland");
     let main = repo.commit("base");

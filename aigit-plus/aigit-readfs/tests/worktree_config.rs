@@ -380,7 +380,7 @@ fn connect_commit_validation_and_large_sync_output_no_deadlock() {
     assert_eq!(main_now, c1);
     let mut cleanup = MountCleanup::new(lab.root.clone());
     // 关掉自动跟主干，测 `cow connect --commit <非主干>` 本身不快进、不开改动，由手动 `sync` 追平
-    // （开启 `aigit.follow` 时 `aigit connect` 清 `spread_seen` 后后台会立即帮空闲目录跟上主干）。
+    // （开启 `aigit.follow` 时 `aigit connect` 会触发后台补查这个目录，空闲时会跟上主干）。
     git(&lab, &repo, &["config", "aigit.follow", "false"]);
     let wt_old = lab.path("wt-old");
     let mut cmd_old = readfs();

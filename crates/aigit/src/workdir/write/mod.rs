@@ -6,9 +6,7 @@
 //! through this narrow entry rather than internal index copies, journal
 //! fields, or raw rollback primitives.
 //!
-//! Legacy record parsing and format-0 verdicts stay centralized in
-//! `workdir::compat`; snapshot-side real-index reading stays in
-//! `workdir::real_index`.
+//! Snapshot-side real-index reading stays in `workdir::real_index`.
 
 mod apply;
 mod finalize;
@@ -27,8 +25,8 @@ pub(crate) use recover_files::{MAIN_JOURNAL, WORK_JOURNAL, WriteStep, raced_past
 // Workdir-internal entry (invisible outside `crate::workdir`).
 pub(super) use finalize::FinalizeOutcome;
 pub(super) use index_undo::{IndexEntry, diff_tree_entries};
-pub(super) use recover_files::{Action, Taken};
-pub(super) use step_verdict::{Position, Verdict};
+use recover_files::Action;
+pub(super) use recover_files::Taken;
 
 use super::TreeMove;
 
@@ -80,62 +78,12 @@ impl WriteStep {
         )
     }
 
-    pub(super) fn legacy(
-        branch: Option<String>,
-        from: String,
-        to: String,
-        files: TreeMove,
-        action: Action,
-    ) -> Self {
-        WriteStep {
-            git_dir: None,
-            branch,
-            from,
-            to,
-            files,
-            action,
-            index: None,
-            format: 0,
-            ref_to: None,
-        }
-    }
-
-    pub(crate) fn git_dir(&self) -> Option<&str> {
-        self.git_dir.as_deref()
-    }
-
-    pub(crate) fn branch(&self) -> Option<&str> {
-        self.branch.as_deref()
+    pub(crate) fn git_dir(&self) -> &str {
+        &self.git_dir
     }
 
     pub(crate) fn files(&self) -> &TreeMove {
         &self.files
-    }
-
-    pub(super) fn from(&self) -> &str {
-        &self.from
-    }
-
-    pub(super) fn to(&self) -> &str {
-        &self.to
-    }
-
-    pub(super) fn action(&self) -> &Action {
-        &self.action
-    }
-
-    pub(super) fn has_index(&self) -> bool {
-        self.index.is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn format(&self) -> u32 {
-        self.format
-    }
-
-    #[cfg(test)]
-    pub(super) fn ref_to(&self) -> Option<&str> {
-        self.ref_to.as_deref()
     }
 }
 
@@ -143,7 +91,6 @@ impl WriteStep {
 mod tests {
     use super::step_verdict::STEP_FORMAT;
     use super::{Action, Taken, TreeMove, WriteStep};
-    use crate::workdir::compat::parse_write_step;
     use serde_json::Value;
 
     fn sample_files() -> TreeMove {
@@ -169,13 +116,19 @@ mod tests {
         assert_eq!(raw["format"], STEP_FORMAT);
         assert!(raw.get("index").is_none());
         assert!(raw.get("ref_to").is_none());
-        let parsed = parse_write_step(&serde_json::to_vec(&follow).unwrap()).unwrap();
-        assert_eq!(parsed.git_dir(), Some("."));
-        assert_eq!(parsed.branch(), Some("refs/heads/main"));
+        let path = std::path::Path::new("mainhook.json");
+        let parsed = WriteStep::parse(path, &serde_json::to_vec(&follow).unwrap()).unwrap();
+        assert_eq!(parsed.git_dir(), ".");
+        assert_eq!(parsed.branch.as_deref(), Some("refs/heads/main"));
         assert_eq!(parsed.files().from, sample_files().from);
         assert_eq!(parsed.files().to, sample_files().to);
-        assert!(matches!(parsed.action(), Action::Follow));
-        assert!(!parsed.has_index());
+        assert!(matches!(parsed.action, Action::Follow));
+        assert!(parsed.index.is_none());
+        for invalid in ["", "..", "/elsewhere", "worktrees/../x", "worktrees/a/b"] {
+            let mut record = raw.clone();
+            record["git_dir"] = invalid.into();
+            assert!(WriteStep::parse(path, &serde_json::to_vec(&record).unwrap()).is_err());
+        }
 
         let replay = WriteStep::replay(
             ".".into(),
@@ -207,21 +160,11 @@ mod tests {
                 head: None,
             },
         );
-        assert_eq!(adopt.from(), "aaaa");
-        assert_eq!(adopt.to(), "aaaa");
+        assert_eq!(adopt.from, "aaaa");
+        assert_eq!(adopt.to, "aaaa");
         assert_eq!(
             serde_json::to_value(&adopt).unwrap()["action"]["adopt"]["version"]["commit"],
             "v1"
         );
-
-        let legacy = WriteStep::legacy(
-            Some("refs/heads/main".into()),
-            "aaaa".into(),
-            "bbbb".into(),
-            sample_files(),
-            Action::Replay,
-        );
-        assert_eq!(legacy.format(), 0);
-        assert_eq!(legacy.git_dir(), None);
     }
 }

@@ -173,8 +173,7 @@ proptest! {
     // 1. 名字第一段是保留词时 connect 拒绝；
     // 2. 带着 AIGIT_NESTED 的命令报 nested；
     // 3. aigit.main 换到更早提交上的另一个分支，主干不退回；
-    // 4. 再跑 aigit init：只是自家的旧钩子换成新的（upgraded）；aigit.mainHookChained 记着串联了
-    //    原钩子的，原样留着（existing）。
+    // 4. 再跑 aigit init 刷新自己的脚本，保留脚本中指定的原钩子。
     #[test]
     fn b13_connect_names_mirror_branch_switch_nested_and_hook_upgrade(
         reserved in prop::sample::select(vec!["main", "v", "cand", "abandoned"]),
@@ -360,23 +359,19 @@ fn run_b13(
         "switching aigit.main to an older branch must not move refs/aigit/main back"
     );
 
-    // 串不串联由 aigit.mainHookChained 说了算，不看钩子正文。
+    // Refresh a current wrapper while preserving an explicitly chained user hook.
     let hook_path = repo.join(".git").join("hooks").join("post-commit");
-    let script = "#!/bin/sh\n# aigit-main-hook\n# old version\nexit 0\n";
-    fs::write(&hook_path, script).unwrap();
-    let said = if chained { "post-commit" } else { "none" };
-    lab.git(&repo, &["config", "aigit.mainHookChained", said]);
     if chained {
-        fs::write(
-            hook_path.with_file_name("post-commit.aigit-orig"),
-            "#!/bin/sh\nexit 0\n",
-        )
-        .unwrap();
+        fs::write(&hook_path, "#!/bin/sh\nexit 0\n").unwrap();
+        lab.quiet(&repo, &["init"]);
     }
+    let current = fs::read_to_string(&hook_path).unwrap();
+    fs::write(&hook_path, format!("{current}# refresh me\n")).unwrap();
     let reinit = lab.ok(&repo, &["init"]);
     prop_assert_eq!(&reinit["main_hook"]["state"], "upgraded", "{}", reinit);
     let upgraded = fs::read_to_string(&hook_path).unwrap();
     prop_assert_eq!(upgraded.contains("post-commit.aigit-orig"), chained);
+    prop_assert_eq!(upgraded, current);
     Ok(())
 }
 

@@ -5,7 +5,7 @@
 //! before entering recovery (`WorkDir::with_lock`).
 mod common;
 
-use common::{Lab, strings};
+use common::{Lab, ReleaseGate, strings};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,15 +21,6 @@ fn gitdir_of(lab: &Lab, dir: &Path) -> PathBuf {
 fn brought(run: &Value) -> Vec<String> {
     let name = |dir: String| dir.rsplit(['/', '\\']).next().unwrap_or("").to_string();
     strings(&run["brought"]).into_iter().map(name).collect()
-}
-
-/// Ensures a paused child process is released even if an assertion panics.
-struct ReleaseGate<'a>(&'a Path);
-
-impl Drop for ReleaseGate<'_> {
-    fn drop(&mut self) {
-        let _ = fs::write(self.0.join("go"), "");
-    }
 }
 
 /// Advance `repo` (and `refs/aigit/main`) by one commit while `held_dirs` stay
@@ -74,6 +65,7 @@ fn plant_recoverable_journal(
     let to_tree = lab.git(&lab.repo(), &["rev-parse", &format!("{to}^{{tree}}")]);
     lab.write(wt, staged_file, staged_content);
     let journal = json!({
+        "git_dir": gitdir.strip_prefix(lab.repo().join(".git")).unwrap(),
         "branch": branch,
         "from": from,
         "to": to,
@@ -403,73 +395,62 @@ fn worktree_moved_after_lock_preserves_moved_dir_and_decoy() {
 }
 
 #[test]
-fn legacy_tracked_dir_follows_without_forcing_id_and_rejects_id_or_plain_replacement() {
-    let lab = Lab::new("f1-legacy");
+fn state_without_identity_never_authorizes_follow_or_recovery() {
+    let lab = Lab::new("f1-missing-identity");
     let repo = lab.repo();
-    let legacy = lab.connect("legacy");
-    let legacy_gd = gitdir_of(&lab, &legacy);
-
-    // Simulate pre-0.4 legacy directory: has `aigit-work.json`, no `aigit-dir-id`.
-    fs::remove_file(legacy_gd.join("aigit-dir-id")).unwrap();
-    assert!(legacy_gd.join("aigit-work.json").is_file());
-    assert!(!legacy_gd.join("aigit-dir-id").exists());
-
-    // Normal spread catches legacy directory up WITHOUT creating `aigit-dir-id`.
-    let m1 = advance_main_via_repo(&lab, &[&legacy], "step1.txt", "one\n", "two");
-    let r1 = lab.run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None);
-    assert_eq!(r1.code, 0, "out={} err={}", r1.out, r1.err);
-    assert_eq!(brought(&r1.json), ["legacy"], "{}", r1.out);
-    assert_eq!(head(&lab, &legacy), m1);
-    assert_eq!(lab.read(&legacy, "step1.txt"), "one\n");
-    assert!(
-        !legacy_gd.join("aigit-dir-id").exists(),
-        "spread must not force legacy directory to assign aigit-dir-id"
-    );
-
-    // If a new `aigit-dir-id` appears after lock on a scanned legacy dir,
-    // treat as identity change and preserve scene without recovering.
-    let m2 = advance_main_via_repo(&lab, &[&legacy], "step2.txt", "two\n", "three");
+    let wt = lab.connect("orphan");
+    let gd = gitdir_of(&lab, &wt);
+    let m0 = lab.main();
+    let m1 = advance_main_via_repo(&lab, &[&wt], "step.txt", "one\n", "two");
     plant_recoverable_journal(
         &lab,
-        &legacy,
-        &legacy_gd,
-        "refs/heads/aigit/legacy",
+        &wt,
+        &gd,
+        "refs/heads/aigit/orphan",
+        &m0,
         &m1,
-        &m2,
-        "step2.txt",
-        "two\n",
+        "step.txt",
+        "one\n",
     );
-    let gate = lab.root.join("gate-legacy-upgrade");
-    fs::create_dir_all(&gate).unwrap();
-    let pause = format!("open_if_free_after_lock={}", gate.display());
+    let state = fs::read(gd.join("aigit-work.json")).unwrap();
+    let journal = fs::read(gd.join("aigit-apply.json")).unwrap();
+    fs::remove_file(gd.join("aigit-dir-id")).unwrap();
+    let r = lab.run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(r.code, 0, "out={} err={}", r.out, r.err);
+    assert!(r.err.contains("aigit-dir-id"), "{}", r.err);
+    assert!(brought(&r.json).is_empty(), "{}", r.out);
+    let publish = lab.run(&wt, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(publish.json["error"], "unfinished_write", "{}", publish.out);
+    assert_eq!(head(&lab, &wt), m0);
+    assert_eq!(lab.read(&wt, "step.txt"), "one\n");
+    assert!(!gd.join("aigit-dir-id").exists());
+    assert_eq!(fs::read(gd.join("aigit-work.json")).unwrap(), state);
+    assert_eq!(fs::read(gd.join("aigit-apply.json")).unwrap(), journal);
+}
 
-    std::thread::scope(|s| {
-        let running = s.spawn(|| {
-            lab.run(
-                &repo,
-                &["queue", "run"],
-                &[
-                    ("AIGIT_TEST_PAUSE", pause.as_str()),
-                    ("AIGIT_NO_RUNNER", "1"),
-                ],
-                None,
-            )
-        });
-        let _release = ReleaseGate(&gate);
-        lab.wait_until("spread locks legacy dir before identity recheck", || {
-            gate.join("reached").exists() || running.is_finished()
-        });
-        assert!(gate.join("reached").exists());
-
-        fs::write(legacy_gd.join("aigit-dir-id"), "new-id-replaced-legacy\n").unwrap();
-
-        drop(_release);
-        let r = running.join().unwrap();
-        assert_eq!(r.code, 0, "out={} err={}", r.out, r.err);
-        assert_eq!(brought(&r.json), [""; 0], "{}", r.out);
-    });
-
-    assert!(legacy_gd.join("aigit-apply.json").is_file());
-    assert_eq!(head(&lab, &legacy), m1);
-    assert_eq!(lab.line(&legacy, "f.txt", 2), "two");
+#[test]
+fn duplicate_identity_pauses_all_copies_but_not_other_directories() {
+    let lab = Lab::new("f1-duplicate-id");
+    let (a, b, c) = (lab.connect("a"), lab.connect("b"), lab.connect("c"));
+    let m0 = lab.main();
+    let m1 = advance_main_via_repo(&lab, &[&a, &b, &c], "step.txt", "new\n", "two");
+    let identity = |wt: &Path| gitdir_of(&lab, wt).join("aigit-dir-id");
+    let original_b = fs::read(identity(&b)).unwrap();
+    fs::copy(identity(&a), identity(&b)).unwrap();
+    let r = lab.run(
+        &lab.repo(),
+        &["queue", "run"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(r.code, 0, "out={} err={}", r.out, r.err);
+    assert!(r.err.contains("aigit-dir-id 重复"), "{}", r.err);
+    assert_eq!(head(&lab, &a), m0);
+    assert_eq!(head(&lab, &b), m0);
+    assert_eq!(head(&lab, &c), m1);
+    assert_eq!(lab.read(&c, "step.txt"), "new\n");
+    fs::write(identity(&b), original_b).unwrap();
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(head(&lab, &a), m1);
+    assert_eq!(head(&lab, &b), m1);
 }

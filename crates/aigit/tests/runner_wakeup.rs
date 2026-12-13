@@ -2,7 +2,7 @@ mod common;
 #[path = "runner_wakeup/slow_follow_events.rs"]
 mod slow_follow_events;
 
-use common::{Lab, write_exec};
+use common::{Lab, ReleaseGate, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -143,11 +143,10 @@ fn concurrent_command_and_runner_exit_200_rounds_no_lost_wakeup() {
     });
 }
 
-// A.3-6: `spread_seen` 已等于当前主干时，接入一个落后于主干的已有工作目录，
-// `connect` 会清掉 `spread_seen`，下一次后台处理自动把它带到主干。
+// A.3-6: 主干未变，接入一个落后的已有工作目录后，后台只需补跟该目录。
 #[test]
-fn connect_existing_behind_main_clears_spread_seen_and_catches_up() {
-    let lab = Lab::new("connect-clears-spread");
+fn connect_existing_behind_main_wakes_the_new_directory() {
+    let lab = Lab::new("connect-wakes-directory");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
 
@@ -167,7 +166,7 @@ fn connect_existing_behind_main_clears_spread_seen_and_catches_up() {
         ],
     );
 
-    // Advance main and settle so `spread_seen == m1`.
+    // Advance main while w2 is still an ordinary Git worktree.
     lab.write(&w1, "ahead.txt", "ahead\n");
     lab.ok(&w1, &["land"]);
     lab.settle();
@@ -180,16 +179,19 @@ fn connect_existing_behind_main_clears_spread_seen_and_catches_up() {
     lab.wait_until("newly connected workdir catches up to main", || {
         head(&lab, &w2) == m1
     });
+    lab.wait_followed(&w2, &m1);
     assert_eq!(lab.read(&w2, "ahead.txt"), "ahead\n");
 }
 
-// A.2-4: `plugin run` 在 `prepare()` 前先核对旧版/升级排他 `event.lock` 以及全部已登记订阅者锁；
+// A.2-4: `plugin run` 在 `prepare()` 前先核对全部已登记订阅者锁；
 // 全忙时直接退出，不做 `prepare()`（不对齐 `main` 分支，也不关已消失目录的改动）；
 // 但只要有空闲订阅者，就正常执行并向空闲订阅者投递。
 #[test]
 fn plugin_run_takes_lock_before_prepare() {
     let lab = Lab::new("plugin-run-lock-first");
     let repo = lab.repo();
+    lab.plugin("watch", "cat >/dev/null");
+    lab.quiet(&repo, &["plugin", "add", "watch", "--on-event"]);
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");
     lab.write(&w2, "gone.txt", "gone\n");
@@ -208,33 +210,7 @@ fn plugin_run_takes_lock_before_prepare() {
     let b_before = lab.branch_main();
     assert_ne!(m_after, b_before);
 
-    // 1. Exclusive `event.lock` held (pre-upgrade `plugin run` / `init --upgrade`):
-    //    exits before `prepare()`.
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lab.data().join("event.lock"))
-        .unwrap();
-    lock.lock().unwrap();
-
-    let run = lab.quiet(&repo, &["plugin", "run"]);
-    assert_eq!(run["running"], true, "{run}");
-    assert_eq!(run["told"], json!({}), "{run}");
-    assert_eq!(
-        lab.branch_main(),
-        b_before,
-        "plugin run aligned main while exclusive event.lock was held"
-    );
-    let ch = lab.request(json!({"op": "changes", "ids": [gone_change]}));
-    assert_eq!(ch.code, 0, "{}", ch.out);
-    assert_eq!(ch.json["changes"][0]["state"], "open", "{}", ch.out);
-    drop(lock);
-
-    // 2. All configured subscribers busy (only `watch` registered, its per-subscriber lock held):
-    //    also exits before `prepare()` without aligning `main` or closing gone changes.
-    lab.plugin("watch", "cat >/dev/null");
-    lab.quiet(&repo, &["plugin", "add", "watch", "--on-event"]);
+    // The only registered subscriber is busy, so skip main alignment and close_gone.
     let locks_dir = lab.data().join("event-locks");
     fs::create_dir_all(&locks_dir).unwrap();
     let sub_lock = fs::OpenOptions::new()
@@ -255,9 +231,10 @@ fn plugin_run_takes_lock_before_prepare() {
         "plugin run aligned main while all subscriber locks were held"
     );
     let ch2 = lab.request(json!({"op": "changes", "ids": [gone_change]}));
+    assert_eq!(ch2.code, 0, "{}", ch2.out);
     assert_eq!(ch2.json["changes"][0]["state"], "open", "{}", ch2.out);
 
-    // 3. Adding an idle peer while `watch` is still busy lets `plugin run` proceed and deliver.
+    // Adding an idle peer while `watch` is still busy lets `plugin run` proceed and deliver.
     let fast_log = lab.root.join("fast.log");
     lab.plugin("fast", &format!("cat >> '{}'", fast_log.display()));
     lab.quiet(&repo, &["plugin", "add", "fast", "--on-event"]);
@@ -387,7 +364,7 @@ fn a_slow_follow_command_holds_up_neither_the_next_check_nor_events() {
 
     std::thread::scope(|s| {
         let runner = s.spawn(|| lab.run(&repo, &["queue", "run"], &[], None));
-        let release = slow_follow_events::ReleaseGate(&gate);
+        let release = ReleaseGate(&gate);
         lab.wait_until("the walk to stop in w3's followCommand", || {
             gate.join("started").exists()
         });
@@ -459,11 +436,15 @@ fn a_follow_command_can_wait_for_a_landing_that_needs_a_check() {
     let run = lab.ok(&repo, &["queue", "run"]);
     let read = |name: &str| fs::read_to_string(gate.join(name)).unwrap_or_default();
     let enq: Value = serde_json::from_str(read("enq").trim()).unwrap_or(Value::Null);
-    // Only the locks really held are handed down: the walk's and w3's own.
-    let locks = read("locks");
-    assert!(locks.contains("spread.lock"), "{locks}");
-    assert!(locks.contains("aigit-work.lock"), "{locks}");
-    assert!(!locks.contains("runner.lock"), "{locks}");
+    // w3's callback cannot inherit a global walk lock or a sibling's work lock.
+    let locks: Vec<Value> = serde_json::from_str(&read("locks")).unwrap();
+    let gitdir = lab.git(&w3, &["rev-parse", "--absolute-git-dir"]);
+    let own = fs::canonicalize(Path::new(&gitdir).join("aigit-work.lock")).unwrap();
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(
+        fs::canonicalize(locks[0]["path"].as_str().unwrap()).unwrap(),
+        own
+    );
     assert_eq!(enq["entry"]["entry"], 2, "{}", read("enq"));
     let waited: Value = serde_json::from_str(read("waited").trim()).unwrap_or(Value::Null);
     assert_eq!(
@@ -478,10 +459,10 @@ fn a_follow_command_can_wait_for_a_landing_that_needs_a_check() {
     assert_eq!(lab.commits_on_main(), 3);
 }
 
-// 55. 占位放开后主动跑 queue run，主干没再动也补看这个目录。这时另一个处理程序正在
-//     走访（停在别的目录的外部跟随里）：这次 queue run 交给它，它放开走访权后再走一遍。
+// 55. 占位放开后主动跑 queue run，主干没再动也补看这个目录。
+//     另一个处理程序停在别的目录的外部跟随里，不能挡住这次补跟。
 #[test]
-fn queue_run_while_another_walks_hands_a_released_directory_to_it() {
+fn queue_run_follows_a_released_directory_while_another_callback_is_paused() {
     let lab = Lab::new("release-while-walking");
     let repo = lab.repo();
     let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
@@ -490,26 +471,36 @@ fn queue_run_while_another_walks_hands_a_released_directory_to_it() {
     lab.ok(&w2, &["hold", "build"]);
     lab.set_line(&w1, "f.txt", 2, "two");
     lab.quiet(&w1, &["land", "--no-wait"]);
+    let main = lab.main();
 
     std::thread::scope(|s| {
         let runner = s.spawn(|| lab.run(&repo, &["queue", "run"], &[], None));
+        let release = ReleaseGate(&gate);
         lab.wait_until("the walk to stop in w3's followCommand", || {
             gate.join("started").exists()
         });
-        assert_ne!(head(&lab, &w2), lab.main(), "a held directory is skipped");
-        lab.ok(&w2, &["hold", "--release", "build"]);
-        let again = lab.ok(&repo, &["queue", "run"]);
-        assert_eq!(again["running"], true, "{again}");
-        assert_ne!(
-            head(&lab, &w2),
-            lab.main(),
-            "nobody walks while it is walked"
+        // Force the second runner to recheck an already deferred directory.
+        // Otherwise a late first attempt at w2 could accidentally satisfy the test.
+        before_follow_returns(
+            &lab,
+            &gate,
+            "w2 recorded its hold",
+            || matches!(lab.checked_follow(&w2, &main), Ok(Some(why)) if why == "held"),
         );
-        fs::write(gate.join("go"), "").unwrap();
+        assert_ne!(head(&lab, &w2), main, "a held directory is skipped");
+        lab.quiet(&w2, &["hold", "--release", "build"]);
+        lab.quiet(&repo, &["queue", "run"]);
+        before_follow_returns(&lab, &gate, "the released w2 catches up", || {
+            head(&lab, &w2) == main && lab.line(&w2, "f.txt", 2) == "two"
+        });
+        lab.assert_followed(&w2, &main);
+        assert!(!runner.is_finished());
+        drop(release);
         let r = runner.join().unwrap();
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     });
-    assert_eq!(head(&lab, &w2), lab.main(), "the walker walked once more");
+    assert_eq!(head(&lab, &w2), lab.main());
+    assert_eq!(head(&lab, &w3), lab.main());
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
     assert_eq!(lab.commits_on_main(), 2);
 }

@@ -4,8 +4,7 @@
 //! reverted queue landing and an external re-landing answers with the
 //! re-landing (R-04); an entry left without a candidate is settled by an
 //! external landing without breaking the center (R-11); the git program is
-//! found the same way inside and outside a git hook (R-06/R-25/R-26). The
-//! upgrade fixes (R-01/R-13/R-17) are in `tests/upgrade/format2_review.rs`.
+//! found the same way inside and outside a git hook (R-06/R-25/R-26).
 #[path = "../common/mod.rs"]
 mod common;
 mod git_program;

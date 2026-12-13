@@ -7,43 +7,25 @@ use aigit_core::{error::Result, platform::now};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct CaughtStepRecord {
+pub struct CaughtStep {
     pub base: String,
     pub main: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<[String; 2]>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(untagged)]
-pub enum CaughtStep {
-    Current(CaughtStepRecord),
-    Legacy(super::compat::LegacyCaughtStep),
-}
 impl CaughtStep {
-    pub(super) fn main(&self) -> &str {
-        match self {
-            Self::Legacy(row) => row.main(),
-            Self::Current(s) => &s.main,
-        }
-    }
-
     pub(super) fn report(&self, center: &Center) -> Result<CaughtStepView> {
-        match self {
-            Self::Legacy(row) => Ok(row.to_view()),
-            Self::Current(s) => {
-                let (from, to) = s
-                    .snapshots
-                    .as_ref()
-                    .map_or((&s.base, &s.main), |[a, b]| (a, b));
-                Ok(CaughtStepView {
-                    base: s.base.clone(),
-                    main: s.main.clone(),
-                    before_tree: center.git.tree_of(from)?,
-                    after_tree: center.git.tree_of(to)?,
-                })
-            }
-        }
+        let (from, to) = self
+            .snapshots
+            .as_ref()
+            .map_or((&self.base, &self.main), |[a, b]| (a, b));
+        Ok(CaughtStepView {
+            base: self.base.clone(),
+            main: self.main.clone(),
+            before_tree: center.git.tree_of(from)?,
+            after_tree: center.git.tree_of(to)?,
+        })
     }
 }
 
@@ -60,7 +42,7 @@ pub(super) struct CaughtStepView {
 impl super::State {
     /// Target main commit of the latest recorded catch-up step (computed, not persisted).
     pub(super) fn caught_up_to(&self) -> Option<&str> {
-        self.caught_up_steps.last().map(CaughtStep::main)
+        self.caught_up_steps.last().map(|step| step.main.as_str())
     }
 }
 
@@ -102,11 +84,11 @@ impl WorkDir {
             return;
         }
         let steps = &mut self.state.caught_up_steps;
-        steps.push(CaughtStep::Current(CaughtStepRecord {
+        steps.push(CaughtStep {
             base: base.into(),
             main: main.into(),
             snapshots,
-        }));
+        });
         if steps.len() > 20 {
             steps.drain(..steps.len() - 20);
         }

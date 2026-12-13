@@ -73,7 +73,7 @@ fn what_conflicts_with_main_is_left_to_whoever_works_there() {
     assert_eq!(strings(&blocked.json["pending"]), ["g.txt"]);
 }
 
-// 55. 那里正有命令在跑：不持全局锁空等，立刻跳过且不推进 spread_seen；命令放开锁后下一次铺主干即跟上，铺完后不再反复试。
+// 55. 那里正有命令在跑：只暂缓该目录，其他目录照常追平。锁释放后下一次尝试即跟上。
 #[test]
 fn a_directory_is_not_moved_under_a_command_running_in_it() {
     let lab = Lab::new("s-busy");
@@ -109,7 +109,7 @@ fn a_directory_is_not_moved_under_a_command_running_in_it() {
         assert_eq!(brought(&run), ["w1"], "{run}");
         assert!(
             waited.elapsed() < Duration::from_secs(2),
-            "spread must not hold spread.lock spinning 2s (took {:?})",
+            "follow must not spin on a busy directory for 2s (took {:?})",
             waited.elapsed()
         );
         assert_eq!(head(&lab, &w2), start);
@@ -122,13 +122,13 @@ fn a_directory_is_not_moved_under_a_command_running_in_it() {
     assert_eq!(
         brought(&again),
         ["w2"],
-        "spread_seen stayed behind after lock skip so next run catches w2 up: {again}"
+        "the next run must retry the directory that was busy: {again}"
     );
     let settled = lab.ok(&repo, &["queue", "run"]);
     assert_eq!(
         brought(&settled),
         [""; 0],
-        "not tried again once spread_seen caught up"
+        "an already caught-up directory must not be counted again"
     );
     let st = lab.ok(&w2, &["status"]);
     assert_eq!(st["behind"], false);
@@ -224,79 +224,58 @@ fn a_directory_half_way_through_something_is_left_alone() {
     assert_eq!(lab.line(&w3, "f.txt", 5), "five settled");
 }
 
-// 55. 这个目录自己的落地请求还在队列里等：不动它，等落地的那条命令（或者下一条）自己并。
+// 55. 目录自己的落地请求仍在检查（queued），这时不能自动跟随。
+//     检查程序给出 pending 后则是 waiting，另见 #84。
 #[test]
-fn a_directory_whose_landing_is_waiting_is_left_alone() {
+fn a_directory_whose_landing_is_queued_is_left_alone() {
     let lab = Lab::new("s-queued");
-    let hold = lab.root.join("hold-w2");
-    lab.hook(&format!(
-        "cat > /dev/null\nif [ -f '{}' ]; then echo '{{\"decision\":\"pending\",\"note\":\"waiting\"}}'; exit 0; fi\nexit 0",
-        hold.display()
-    ));
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
-    lab.set_line(&w1, "f.txt", 2, "two");
-    lab.quiet(&w1, &["land", "--no-wait"]);
     let gate = lab.root.join("gate");
     fs::create_dir_all(&gate).unwrap();
-    let pause = format!("spread={}", gate.display());
-    let based = std::thread::scope(|s| {
-        let running = s.spawn(|| {
-            lab.run(
-                &repo,
-                &["queue", "run"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
-                None,
-            )
-        });
-        lab.wait_until("the runner to come to the directories", || {
+    lab.hook(&format!(
+        "cat >/dev/null\ng='{}'\n: > \"$g/reached\"\nwhile [ ! -f \"$g/go\" ]; do sleep 0.02; done",
+        gate.display()
+    ));
+    lab.write(&w2, "mine.txt", "mine\n");
+    let queued = lab.quiet(&w2, &["land", "--no-wait"]);
+    let change = queued["entry"]["change"].as_str().unwrap();
+    let entry_id = queued["entry"]["entry"].as_i64().unwrap();
+    let recorded = versions(&lab, &w2);
+    let at = head(&lab, &w2);
+
+    // Import an external commit, keeping all background runners disabled.
+    lab.git(&repo, &["config", "aigit.mainHook", "false"]);
+    lab.write(&repo, "outside.txt", "by hand\n");
+    lab.git(&repo, &["add", "-A"]);
+    lab.git(&repo, &["commit", "-q", "-m", "by hand"]);
+    lab.quiet(&repo, &["status"]);
+    assert_eq!(lab.main(), lab.branch_main());
+    assert_ne!(lab.main(), at);
+
+    std::thread::scope(|s| {
+        let running = s.spawn(|| lab.quiet(&repo, &["queue", "run"]));
+        let release = common::ReleaseGate(&gate);
+        lab.wait_until("w2 check in flight", || {
             gate.join("reached").exists() || running.is_finished()
         });
-        assert!(
-            gate.join("reached").exists(),
-            "pause point spread was never reached"
-        );
-        // Keep w2's landing genuinely waiting in the queue after spread so the
-        // runner's post-unlock queue recheck leaves w2 waiting instead of landing it.
-        fs::write(&hold, "").unwrap();
-        lab.write(&w2, "mine.txt", "mine\n");
-        let queued = lab.quiet(&w2, &["land", "--no-wait"]);
-        let change = queued["entry"]["change"].as_str().unwrap().to_string();
-        let entry_id = queued["entry"]["entry"].as_i64().unwrap();
-        let based = (head(&lab, &w2), versions(&lab, &w2), change, entry_id);
-        lab.write(&repo, "outside.txt", "by hand\n");
-        lab.git(&repo, &["add", "-A"]);
-        lab.git(&repo, &["commit", "-q", "-m", "by hand"]);
-        lab.quiet(&repo, &["status"]);
-        assert_eq!(lab.main(), lab.branch_main());
-        assert_ne!(lab.main(), based.0);
-        let _ = fs::remove_file(gate.join("reached"));
-        fs::write(gate.join("go"), "").unwrap();
-        // Main moved while Round 1 paused at `spread`, so `run_queue` loops for
-        // a second `spread` round; let that round pass the pause point too.
-        lab.wait_until("second spread round or completion", || {
-            gate.join("reached").exists() || running.is_finished()
-        });
-        if gate.join("reached").exists() {
-            let _ = fs::remove_file(gate.join("reached"));
-            fs::write(gate.join("go"), "").unwrap();
-        }
-        let r = running.join().unwrap();
-        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-        assert_eq!(brought(&r.json), ["w1"], "{}", r.out);
-        based
+        assert!(gate.join("reached").exists());
+        assert_eq!(lab.entry(entry_id)["state"], "queued");
+        let run = lab.quiet(&repo, &["queue", "run"]);
+        assert_eq!(brought(&run), ["w1"], "{run}");
+        assert_eq!(head(&lab, &w1), lab.main());
+        assert_eq!(head(&lab, &w2), at, "left alone while its check runs");
+        assert!(!w2.join("outside.txt").exists());
+        assert_eq!(versions(&lab, &w2), recorded);
+        assert_eq!(lab.entry(entry_id)["state"], "queued");
+        drop(release);
+        let run = running.join().unwrap();
+        assert_eq!(brought(&run), ["w1", "w2"], "{run}");
     });
-    let (at, recorded, change, entry_id) = based;
-    assert_eq!(head(&lab, &w2), at, "left alone while its landing waits");
-    assert!(!w2.join("outside.txt").exists());
-    assert_eq!(versions(&lab, &w2), recorded);
-    fs::remove_file(&hold).unwrap();
-    lab.quiet(&repo, &["queue", "retry", &entry_id.to_string()]);
-    let run = lab.ok(&repo, &["queue", "run"]);
-    assert_eq!(brought(&run), ["w1", "w2"], "{run}");
+    assert_eq!(lab.entry(entry_id)["state"], "landed");
     assert_eq!(head(&lab, &w2), lab.main());
     assert_eq!(lab.read(&w2, "outside.txt"), "by hand\n");
-    let shown = lab.ok(&repo, &["show", &change]);
+    let shown = lab.ok(&repo, &["show", change]);
     assert_eq!(shown["versions"], recorded, "nothing was recorded for it");
     assert_eq!(shown["change"]["state"], "closed", "{shown}");
 }

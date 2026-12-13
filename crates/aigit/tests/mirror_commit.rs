@@ -451,7 +451,7 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     assert_eq!(r3["main_hook"]["state"], "installed", "{r3}");
     assert!(hook_path.is_file());
 
-    // Re-init upgrades both generated wrappers.
+    // Re-init refreshes the generated wrapper.
     let current = fs::read_to_string(&hook_path).unwrap();
     fs::write(
         &hook_path,
@@ -462,7 +462,7 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     assert_eq!(r4["main_hook"]["state"], "upgraded", "{r4}");
     assert_eq!(fs::read_to_string(&hook_path).unwrap(), current);
 
-    // An old wrapper without the original name can recover its sole backup.
+    // A missing backup name is ambiguous, even with one candidate on disk.
     write_exec(
         &repo.join(".git/hooks/post-commit.aigit-orig"),
         "#!/bin/sh\nexit 0\n",
@@ -473,9 +473,10 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     );
     let chained_no_body = "#!/bin/sh\n# aigit-main-hook\n# custom chained wrapper\nexit 0\n";
     fs::write(&hook_path, chained_no_body).unwrap();
-    let r6 = lab.ok(&repo, &["init"]);
-    assert_eq!(r6["main_hook"]["state"], "upgraded", "{r6}");
-    assert_eq!(fs::read_to_string(&hook_path).unwrap(), snapshot);
+    let refused = lab.run(&repo, &["init"], &[], None);
+    assert_eq!(refused.json["error"], "hook", "{}", refused.out);
+    assert_eq!(fs::read_to_string(&hook_path).unwrap(), chained_no_body);
+    assert!(repo.join(".git/hooks/post-commit.aigit-orig").is_file());
 }
 
 // 137. 设了 core.hooksPath 的仓库不装钩子，不改那个目录里的文件，init 和 status 都说明原因。

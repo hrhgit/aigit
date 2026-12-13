@@ -231,22 +231,80 @@ fn rewrite_record(lab: &Lab, dir: &Path, format: Option<u64>) {
     fs::write(&path, serde_json::to_vec(&step).unwrap()).unwrap();
 }
 
-// A record without `format` whose ref is at `from` is not rolled back on
-// ancestry: with the step still on disk it waits; once HEAD, index and files
-// are verifiably back, the record goes. A newer format is never guessed.
+// A foreign layout is never input to recovery, even if HEAD and all affected
+// files match the pre-step state exactly.
 #[test]
-fn older_and_newer_records_are_handled_safely() {
-    let (lab, a, _b, from) = crashed("unsettled-legacy", "merge_index");
-    rewrite_record(&lab, &a, None);
-    assert_kept(&lab, &a, "recover");
-    lab.git(&a, &["reset", "-q", "--hard", &from]);
-    lab.quiet(&a, &["sync"]);
-    assert!(!journal(&lab, &a).exists());
-    assert_eq!(lab.line(&a, "f.txt", 1), "peer");
+fn unsupported_journals_are_never_settled_or_archived() {
+    let (lab, a, _b, from) = crashed("unsettled-unsupported", "merge_index");
+    let path = journal(&lab, &a);
+    for format in [None, Some(0), Some(1), Some(99)] {
+        rewrite_record(&lab, &a, format);
+        let before = scene(&lab, &a);
+        let record = fs::read(&path).unwrap();
+        for args in [
+            &["new", "another"][..],
+            &["publish"],
+            &["sync"],
+            &["sync", "--recover"],
+        ] {
+            let r = lab.run(&a, args, &[NR], None);
+            assert_eq!(r.json["error"], "unfinished_write", "{} {}", r.out, r.err);
+            assert_eq!(fs::read(&path).unwrap(), record);
+            assert_eq!(scene(&lab, &a), before);
+        }
+        let st = lab.quiet(&a, &["status", "--no-plugins"]);
+        assert_eq!(
+            st["unfinished_write_detail"]["verdict"], "unreadable",
+            "{st}"
+        );
+        lab.git(&a, &["reset", "-q", "--hard", &from]);
+    }
+}
 
-    let (lab2, a2, _b2, _) = crashed("unsettled-newer", "merge_files");
-    rewrite_record(&lab2, &a2, Some(99));
-    assert_kept(&lab2, &a2, "upgrade");
+#[test]
+fn an_unknown_main_journal_cannot_be_erased_or_replayed() {
+    let lab = Lab::new("unsettled-main-unsupported");
+    let repo = lab.repo();
+    let peer = lab.connect("peer");
+    lab.no_follow();
+    lab.set_line(&peer, "f.txt", 1, "peer");
+    lab.quiet(&peer, &["land"]);
+    let path = lab.data().join("mainhook.json");
+    let before = scene(&lab, &repo);
+    let old = json!({"branch":"refs/heads/main", "from":before.0, "to":lab.main(), "follow":true})
+        .to_string();
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    for record in [old.as_str(), "{broken"] {
+        fs::write(&path, record).unwrap();
+        let run = lab.run(&repo, &["queue", "run"], &[NR], None);
+        assert!(run.err.contains("mainhook.json"), "{} {}", run.out, run.err);
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+        assert_eq!(scene(&lab, &repo), before);
+    }
+}
+
+#[test]
+fn unknown_worktree_states_are_not_used_or_rewritten() {
+    let lab = Lab::new("unsettled-state-unsupported");
+    let dir = lab.connect("a");
+    let gd = journal(&lab, &dir).parent().unwrap().to_owned();
+    let path = gd.join("aigit-work.json");
+    let before = scene(&lab, &dir);
+    for record in [
+        json!({"applying": {"from":"a", "to":"b"}}),
+        json!({"caught_up_steps":[["a","b","c","d"]]}),
+    ] {
+        let bytes = serde_json::to_vec(&record).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        for args in [&["publish"][..], &["sync"], &["status", "--no-plugins"]] {
+            let r = lab.run(&dir, args, &[NR], None);
+            assert_eq!(r.json["error"], "unfinished_write", "{} {}", r.out, r.err);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!gd.join("aigit-work.json.bad").exists());
+            assert!(!journal(&lab, &dir).exists());
+            assert_eq!(scene(&lab, &dir), before);
+        }
+    }
 }
 
 /// Even when an ordinary command could undo this step, preview must not do so.

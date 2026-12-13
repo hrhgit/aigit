@@ -4,7 +4,7 @@
 //! Every caller that asks whether a worktree exists, where its root lives,
 //! whether `<root>/.git` still points back to its gitdir, or whether git is
 //! halfway through an operation goes through this module.
-use super::origin::{DIR_ID, DirIdentity, read_dir_id};
+use super::origin::{DIR_ID, DirIdentity, read_dir_id, tracked_identity};
 use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::Git;
@@ -220,10 +220,9 @@ fn locate_gitdir_detail(center: &Center, gitdir: &Path, id: Option<&str>) -> (Lo
         );
     }
     if let Some(expected_id) = id {
-        match fs::read_to_string(gitdir.join(DIR_ID)) {
-            Ok(found) if !expected_id.is_empty() && found.trim() == expected_id => {}
+        match read_dir_id(gitdir) {
+            Ok(Some(found)) if found == expected_id => {}
             Ok(_) => return (Location::Gone, false),
-            Err(e) if e.kind() == ErrorKind::NotFound => return (Location::Gone, false),
             Err(e) => {
                 return (
                     Location::Unreachable {
@@ -332,19 +331,8 @@ pub(crate) fn verify_dir_identity(
     if !is_main && !linked_belongs_to_center(center, gitdir, &gitdir_real, &common_real) {
         return false;
     }
-    let expected_id = match expected {
-        DirIdentity::Id(id) => Some(id.as_str()),
-        DirIdentity::Legacy => {
-            if !matches!(read_dir_id(gitdir), Ok(None))
-                || !super::compat::is_legacy_tracked_dir(gitdir)
-            {
-                return false;
-            }
-            None
-        }
-    };
     let (Location::Live { root: live_root }, explicit_wt) =
-        locate_gitdir_detail(center, gitdir, expected_id)
+        locate_gitdir_detail(center, gitdir, Some(&expected.0))
     else {
         return false;
     };
@@ -421,6 +409,40 @@ pub(crate) fn locate_from_root(center: &Center, root: &Path) -> Result<(PathBuf,
         Location::Gone => err("not_a_workdir", format!("{} 不是工作目录", root.display())),
         Location::Unreachable { why } => err("worktree_missing", why),
     }
+}
+
+/// Never choose a winner for an ambiguous identity. Both automatic follow and
+/// closing finished work must exclude every copy, including the first seen.
+pub(crate) fn unique_tracked(center: &Center) -> Result<Vec<(Worktree, DirIdentity)>> {
+    let mut dirs: Vec<_> = list(center)?
+        .into_iter()
+        .filter_map(|wt| {
+            let id = tracked_identity(&wt.gitdir)?;
+            Some((wt, id))
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for (_, id) in &dirs {
+        if !seen.insert(&id.0) {
+            duplicates.insert(id.0.clone());
+        }
+    }
+    dirs.retain(|(wt, id)| {
+        if duplicates.contains(&id.0) {
+            warn_unreachable_once(
+                &wt.gitdir,
+                &format!(
+                    "{} 的 {DIR_ID} 重复（{}），暂停自动处理",
+                    wt.root.display(),
+                    id.0
+                ),
+            );
+            return false;
+        }
+        true
+    });
+    Ok(dirs)
 }
 
 /// Enumerate every live worktree registered under `center.git.common`.

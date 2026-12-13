@@ -8,12 +8,8 @@ mod history_diff;
 pub(crate) mod landings;
 mod origins;
 mod reconcile;
-mod reconcile_verify;
 mod schema;
 mod trunk_step;
-// Transitional format 1/2 -> 3 upgrade module: remove once /srv/aigit has
-// switched to format 3 and one stable release has been cut afterward.
-pub(crate) mod upgrade;
 
 pub(crate) use crate::git::MAIN;
 pub(crate) use crate::platform::{failpoint, now, test_pause, usable_dir};

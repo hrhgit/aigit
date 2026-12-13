@@ -36,21 +36,14 @@ fn schema_mark_is_nonzero_and_matches_schema_hash() {
 fn check_format_messages_cover_format_one_and_unknown_values() {
     assert!(check_format(Some(FORMAT)).is_ok());
 
-    // Transitional upgrade hints, removed together with `store/upgrade/`.
-    for old in ["1", "2"] {
-        let e = check_format(Some(old)).unwrap_err();
+    for value in ["1", "2", "4"] {
+        let e = check_format(Some(value)).unwrap_err();
         assert_eq!(e.code, "format");
         assert_eq!(
             e.message,
-            format!(
-                "这个中心是旧格式（{old}），这一版 aigit 只认格式 3。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
-            )
+            format!("数据目录的格式是 {value}，这个程序只认 {FORMAT}。")
         );
     }
-
-    let e4 = check_format(Some("4")).unwrap_err();
-    assert_eq!(e4.code, "format");
-    assert_eq!(e4.message, "数据目录的格式是 4，这个程序只认 3。");
 
     let e_empty = check_format(Some("")).unwrap_err();
     assert_eq!(e_empty.code, "format");

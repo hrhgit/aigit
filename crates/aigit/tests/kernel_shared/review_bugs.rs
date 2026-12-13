@@ -1,5 +1,5 @@
 //! End-to-end regression tests for K-11 (lost trunk facts once caused a pass_locked
-//! infinite loop on revert) and K-16 (format-1 upgrade with side-branch landing).
+//! infinite loop on revert).
 use crate::common::{AIGIT, Lab, MAIN};
 use crate::land_line;
 use rusqlite::Connection;

@@ -471,7 +471,7 @@ fn report_listing(
         "merged": out.merged,
         "caught_up_from": caught_up_from,
         "caught_up_to": caught_up_to,
-        "caught_up_steps": super::compat::legacy_caught_step_rows(&caught_up_steps),
+        "caught_up_steps": caught_up_steps.iter().map(|s| [&s.base, &s.main, &s.before_tree, &s.after_tree]).collect::<Vec<_>>(),
         "caught_up_step_list": caught_up_steps,
         "catch_up_error": notes.catch_up_error,
         "catch_up_blocked": notes.catch_up_blocked.as_ref().map(|b| &b.files[..]).unwrap_or(&[]),

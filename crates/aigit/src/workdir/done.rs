@@ -207,10 +207,7 @@ pub(crate) fn close_done_at_main(
     };
     let main_journal = center.dir.join(MAIN_JOURNAL).exists();
     let mut busy = Vec::new();
-    for wt in super::worktree::list(center)? {
-        let Some(identity) = super::origin::tracked_identity(&wt.gitdir) else {
-            continue;
-        };
+    for (wt, identity) in super::worktree::unique_tracked(center)? {
         let (candidate, same_base) = match WorkDir::glance_gitdir(&wt.gitdir) {
             Some(st) => {
                 let same = st.last_base.as_deref() == Some(main.as_str());
@@ -220,9 +217,9 @@ pub(crate) fn close_done_at_main(
             }
             None => {
                 let ok = check_same_base
-                    || matches!(&identity, super::DirIdentity::Id(id) if center
-                        .cached_open_for_dir(id)
-                        .is_some_and(|list| list.iter().any(|c| c["dir"]["attached"] == true)));
+                    || center
+                        .cached_open_for_dir(&identity.0)
+                        .is_some_and(|list| list.iter().any(|c| c["dir"]["attached"] == true));
                 (ok, false)
             }
         };

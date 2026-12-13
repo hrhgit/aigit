@@ -492,15 +492,17 @@ fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
     assert!(!held(&scene, "a"));
 }
 
-/// Wrong-format state rebuilds cleanly; `backgroundHold` clamps to 86400s.
+/// Unsupported format is rejected and preserved; truncated current state rebuilds cleanly;
+/// `backgroundHold` clamps to 86400s.
 #[test]
-fn wrong_format_rebuilt_and_background_hold_clamped() {
+fn unsupported_format_preserved_corrupt_rebuilt_and_background_hold_clamped() {
     let scene = Scene::new("m22-l07", &["a"]);
     scene.session_start("a", "s1");
     let state_path = scene.state_file("a");
     let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
-    let wrong_fmt = json!({
-        "format": aigit_agent::core::state::FORMAT + 1,
+    let future_fmt = aigit_agent::core::state::FORMAT + 1;
+    let wrong_fmt = serde_json::to_vec(&json!({
+        "format": future_fmt,
         "dir": dir_a,
         "recovered": false,
         "session": {
@@ -509,9 +511,26 @@ fn wrong_format_rebuilt_and_background_hold_clamped() {
             "hook_seq": 2,
             "last_hook": 1
         }
-    });
-    fs::write(&state_path, serde_json::to_vec(&wrong_fmt).unwrap()).unwrap();
+    }))
+    .unwrap();
+    fs::write(&state_path, &wrong_fmt).unwrap();
 
+    let path = scene.write("a", "src/lib.rs", "pub fn ok() {}\n");
+    let out = scene.hook_raw(&post_tool(
+        &scene.dir("a"),
+        "s1",
+        "Edit",
+        json!({"file_path": path}),
+    ));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&future_fmt.to_string()) && stderr.contains("已保留原文件"),
+        "future format must error and preserve file: {stderr}"
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), wrong_fmt);
+
+    // Truncated JSON (power cut) still recovers cleanly with `recovered = true`.
+    fs::write(&state_path, br#"{"format":11,"dir":"#).unwrap();
     scene.edit("a", "s1", "src/lib.rs", "pub fn ok() {}\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(

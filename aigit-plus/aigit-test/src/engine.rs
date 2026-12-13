@@ -97,12 +97,8 @@ pub fn test_commit(
         .cloned()
         .collect();
     let mut ev = Evidence::load(db, config)?;
-    // `part` selects against the last round that settled every named block,
-    // falling back to `last_tested` for legacy databases without `part_tested`.
-    let part_base = ev
-        .part_tested()
-        .or(last_tested.as_deref())
-        .map(str::to_string);
+    // A suite-only run cannot establish the baseline of the named blocks.
+    let part_base = ev.part_tested().map(str::to_string);
     let part_unsettled = ev.part_unsettled(config, main_commit, opts.force_all);
     let base = RoundBase {
         existing,

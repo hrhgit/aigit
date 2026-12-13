@@ -106,7 +106,7 @@ impl Center {
     }
 
     /// Path of a CLI-owned lock file under the center data directory
-    /// (`branch.lock`, `runner.lock`, `spread.lock`, `event.lock`).
+    /// (`branch.lock`, `runner.lock`).
     pub fn lock_path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
@@ -327,28 +327,19 @@ impl Center {
     /// Look up all open changes on this machine matching `dir_id` from the fresh
     /// same-command snapshot.
     pub fn cached_open_for_dir(&self, dir_id: &str) -> Option<Vec<Value>> {
-        let (raw, needs_machine_filter) = {
-            let slot = self.attached_snap.borrow();
-            let snap = slot.as_ref()?;
-            let items: Vec<Value> = snap
-                .changes
-                .iter()
-                .filter(|c| c["ok"] == true && c["dir"]["id"].as_str() == Some(dir_id))
-                .cloned()
-                .collect();
-            (items, !snap.close_gone_done)
-        };
-        if raw.is_empty() || !needs_machine_filter {
-            return Some(raw);
+        if self.attached_snap.borrow().as_ref()?.changes.is_empty() {
+            return Some(Vec::new());
         }
+        // The first machine lookup may observe a new main and invalidate the
+        // snapshot. Borrow it again afterwards, including in seeded workers.
         let ours = self.machine_id().ok()?;
-        let items = raw
-            .into_iter()
-            .filter(|c| {
-                c["dir"]["machine"]
-                    .as_str()
-                    .is_none_or(|m| m.is_empty() || m == ours.as_str())
-            })
+        let slot = self.attached_snap.borrow();
+        let items = slot
+            .as_ref()?
+            .changes
+            .iter()
+            .filter(|c| super::is_local_dir(c, dir_id, &ours))
+            .cloned()
             .collect();
         Some(items)
     }
@@ -401,4 +392,137 @@ fn common_of(git: &Git, start: &Path) -> Result<PathBuf> {
 
 fn read_main_branch(git: &Git) -> Result<String> {
     Ok(git.config("aigit.main")?.unwrap_or_else(|| "main".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Center;
+    use crate::workdir::{Describe, WorkDir, publish_only};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn run_git(root: &Path, dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join(".config"))
+            .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn same_process_sibling_centers_read_write_and_wait_without_nested() {
+        let root =
+            std::env::temp_dir().join(format!("aigit-test-center-siblings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let w1 = root.join("w1");
+        let w2 = root.join("w2");
+        fs::create_dir_all(&repo).unwrap();
+
+        run_git(&root, &repo, &["init", "-q", "-b", "main"]);
+        run_git(&root, &repo, &["config", "user.name", "tester"]);
+        run_git(
+            &root,
+            &repo,
+            &["config", "user.email", "tester@example.invalid"],
+        );
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        run_git(&root, &repo, &["add", "base.txt"]);
+        run_git(&root, &repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &root,
+            &repo,
+            &["worktree", "add", "-q", "-b", "b1", w1.to_str().unwrap()],
+        );
+        run_git(
+            &root,
+            &repo,
+            &["worktree", "add", "-q", "-b", "b2", w2.to_str().unwrap()],
+        );
+
+        let common = Center::common_dir(&repo).unwrap();
+        let init = Center::init(&common, &repo, Some("main")).unwrap();
+        let base_main = init.main_info(true).unwrap().main;
+        WorkDir::open(&init, &w1).unwrap().enlist().unwrap();
+        WorkDir::open(&init, &w2).unwrap().enlist().unwrap();
+        drop(init);
+
+        // 1. Independent same-process reads + parallel writes across two workdirs.
+        fs::write(w1.join("a.txt"), "from-w1\n").unwrap();
+        fs::write(w2.join("b.txt"), "from-w2\n").unwrap();
+        let read_b = Barrier::new(2);
+        let write_b = Barrier::new(2);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = [&w1, &w2]
+                .into_iter()
+                .map(|dir| {
+                    let common = &common;
+                    let base_main = &base_main;
+                    let read_b = &read_b;
+                    let write_b = &write_b;
+                    s.spawn(move || {
+                        let c = Center::open(common).unwrap();
+                        read_b.wait();
+                        assert_eq!(c.main_info(true).unwrap().main, *base_main);
+
+                        write_b.wait();
+                        let mut wd = WorkDir::open(&c, dir).unwrap();
+                        let pub_res =
+                            publish_only(&c, &mut wd, &Describe::default(), &[], &[], false, dir)
+                                .unwrap();
+                        assert!(pub_res["published"].as_str().is_some(), "{pub_res}");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        // 2. Sibling threads contending on the SAME workdir's lock wait instead of `nested`.
+        let held = Barrier::new(2);
+        let stage = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                let c1 = Center::open(&common).unwrap();
+                let wd = WorkDir::open(&c1, &w1).unwrap();
+                stage.store(1, Ordering::SeqCst);
+                held.wait();
+                std::thread::yield_now();
+                stage.store(2, Ordering::SeqCst);
+                drop(wd);
+            });
+            let h2 = s.spawn(|| {
+                let c2 = Center::open(&common).unwrap();
+                held.wait();
+                let wd = WorkDir::open(&c2, &w1)
+                    .expect("sibling waiting on same workdir lock must not fail with nested");
+                assert_eq!(stage.load(Ordering::SeqCst), 2);
+                drop(wd);
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+
+        let check = Center::open(&common).unwrap();
+        let (_, changes) = check.fetch_attached().unwrap();
+        assert_eq!(
+            changes.len(),
+            2,
+            "both parallel publishes must be recorded: {changes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -31,12 +31,17 @@ fn the_directory_is_not_moved_under_a_command_running_in_it() {
         lab.wait_until("the command to be in the directory", || {
             gate.join("reached").exists() || looking.is_finished()
         });
+        let release = common::ReleaseGate(&gate);
+        assert!(gate.join("reached").exists());
         lab.set_line(&w1, "f.txt", 2, "two");
-        assert!(landed(&lab.ok(&w1, &["land"])));
-        lab.settle();
+        assert!(landed(&lab.quiet(&w1, &["land", "--no-wait"])));
+        // Drive one alignment attempt while status still owns the checkout.
+        lab.quiet(&repo, &["queue", "run"]);
+        assert!(!looking.is_finished());
+        assert_ne!(lab.main(), start);
         assert_eq!(lab.branch_main(), start);
         assert_eq!(lab.line(&repo, "f.txt", 2), "2");
-        fs::write(gate.join("go"), "").unwrap();
+        drop(release);
         let r = looking.join().unwrap();
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     });

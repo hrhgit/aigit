@@ -17,11 +17,7 @@ use super::{
     index_undo::IndexPathRecord,
     step_verdict::{STEP_FORMAT, Verdict},
 };
-use crate::{
-    center::Center,
-    mainhook::journal,
-    mirror::branch::{branch_lock, branch_ref},
-};
+use crate::{center::Center, mainhook::journal, mirror::branch::branch_lock};
 use aigit_core::{
     Git, RefUpdate,
     error::{Error, Result, err},
@@ -31,17 +27,17 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub(crate) const MAIN_JOURNAL: &str = "mainhook.json";
 pub(crate) const WORK_JOURNAL: &str = "aigit-apply.json";
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct WriteStep {
     /// Worktree gitdir relative to `center.git.common` (`"."` or `"worktrees/<name>"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) git_dir: Option<String>,
+    pub(super) git_dir: String,
     pub(super) branch: Option<String>,
     pub(super) from: String,
     pub(super) to: String,
@@ -51,8 +47,7 @@ pub(crate) struct WriteStep {
     /// `None` means this step has not touched the real index yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) index: Option<Vec<IndexPathRecord>>,
-    /// Record layout (`step_verdict::STEP_FORMAT`); `0` for older records.
-    #[serde(default)]
+    /// Record layout (`step_verdict::STEP_FORMAT`).
     pub(super) format: u32,
     /// The exact commit the ref is being moved to, persisted right before
     /// `update-ref` and cleared when git reports it did not write.
@@ -72,7 +67,7 @@ pub(in crate::workdir) struct Taken {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::workdir) enum Action {
     Follow,
     Replay,
@@ -87,6 +82,37 @@ pub(in crate::workdir) enum Action {
 }
 
 impl WriteStep {
+    /// Every entry point, including journal edits and explicit recovery, must
+    /// reject a different layout before drawing any conclusions from its data.
+    pub(crate) fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let refuse = |why: String| {
+            Error::new(
+                "unfinished_write",
+                format!(
+                    "无法识别写盘记录 {}（{why}），已保留现场，不自动恢复",
+                    path.display()
+                ),
+            )
+        };
+        let step: Self = serde_json::from_slice(bytes).map_err(|e| refuse(e.to_string()))?;
+        if step.format != STEP_FORMAT {
+            return Err(refuse(format!(
+                "不支持格式 {}，当前格式为 {STEP_FORMAT}",
+                step.format
+            )));
+        }
+        if step.git_dir != "." {
+            let mut parts = Path::new(&step.git_dir).components();
+            if !matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(Component::Normal(parent)), Some(Component::Normal(_)), None) if parent == "worktrees"
+            ) {
+                return Err(refuse("工作目录标识无效".into()));
+            }
+        }
+        Ok(step)
+    }
+
     pub(crate) fn save(&self, path: &Path) -> Result<()> {
         let tmp = path.with_extension("json.tmp");
         let mut file = fs::File::create(&tmp)?;
@@ -133,7 +159,7 @@ impl WriteStep {
         action: Action,
     ) -> Self {
         WriteStep {
-            git_dir: Some(git_dir),
+            git_dir,
             branch,
             from,
             to,
@@ -147,7 +173,7 @@ impl WriteStep {
 
     fn edit(path: &Path, change: impl FnOnce(&mut WriteStep)) -> Result<()> {
         let bytes = fs::read(path)?;
-        let mut step = super::super::compat::parse_write_step(&bytes)?;
+        let mut step = WriteStep::parse(path, &bytes)?;
         change(&mut step);
         step.save(path)
     }
@@ -223,7 +249,7 @@ impl WriteStep {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        let step = super::super::compat::parse_write_step(&bytes)?;
+        let step = WriteStep::parse(path, &bytes)?;
         step.rollback_and_clear(center, wd, path)
     }
 
@@ -372,6 +398,8 @@ impl WorkDir {
         failpoint_name: &str,
     ) -> Result<()> {
         let path = self.pending_write();
+        // `abandon` can be the first writing command in a plain worktree.
+        super::super::origin::ensure_dir_id(&self.gitdir)?;
         step.save(&path)?;
         failpoint(failpoint_name);
         if let Err(e) = self.apply(&step.files.from, &step.files.to) {
@@ -431,7 +459,7 @@ impl WorkDir {
         self.clear_index_install()
     }
 
-    /// Whether a write journal for this workdir (or a legacy/unreadable
+    /// Whether a write journal for this workdir (or an unreadable
     /// `mainhook.json` whose target workdir cannot be ruled out) is on disk.
     fn may_have_pending_journal(&self, center: &Center) -> Result<bool> {
         match fs::symlink_metadata(self.pending_write()) {
@@ -439,24 +467,10 @@ impl WorkDir {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        if self.state.applying.is_some() {
-            return Ok(true);
+        match self.main_journal_here(center) {
+            Err(e) if e.code == "unfinished_write" => Ok(true),
+            result => result,
         }
-        let main = center.dir.join(MAIN_JOURNAL);
-        let bytes = match fs::read(&main) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        if let Ok(step) = super::super::compat::parse_write_step(&bytes)
-            && let Some(git_dir) = step.git_dir.as_deref()
-        {
-            return Ok(worktree::same_gitdir(
-                &self.gitdir,
-                &worktree::resolve_gitdir(&center.git.common, git_dir),
-            ));
-        }
-        Ok(true)
     }
 
     /// Clear any prepared `aigit-index.install` regular file once no pending
@@ -469,8 +483,7 @@ impl WorkDir {
     }
 
     /// Whether `mainhook.json` exists and belongs to this work directory
-    /// (by recorded `git_dir`, even if HEAD switched branches or detached;
-    /// falling back to `aigit.main` branch check for legacy records).
+    /// (by recorded `git_dir`, even if HEAD switched branches or detached).
     pub(super) fn main_journal_here(&self, center: &Center) -> Result<bool> {
         let path = center.dir.join(MAIN_JOURNAL);
         let bytes = match fs::read(&path) {
@@ -478,19 +491,15 @@ impl WorkDir {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        if let Ok(step) = super::super::compat::parse_write_step(&bytes)
-            && let Some(git_dir) = step.git_dir.as_deref()
-        {
-            return Ok(worktree::same_gitdir(
-                &self.gitdir,
-                &worktree::resolve_gitdir(&center.git.common, git_dir),
-            ));
-        }
-        Ok(self.branch()?.as_deref() == Some(branch_ref(center).as_str()))
+        let step = WriteStep::parse(&path, &bytes)?;
+        Ok(worktree::same_gitdir(
+            &self.gitdir,
+            &worktree::resolve_gitdir(&center.git.common, step.git_dir()),
+        ))
     }
 
     pub(in crate::workdir) fn has_pending_write(&self, center: &Center) -> Result<bool> {
-        if self.pending_write().exists() || self.state.applying.is_some() {
+        if self.pending_write().exists() {
             return Ok(true);
         }
         self.main_journal_here(center)
@@ -499,12 +508,9 @@ impl WorkDir {
     pub(in crate::workdir) fn recover_files(&mut self, center: &Center) -> Result<()> {
         let path = self.pending_write();
         let step = match fs::read(&path) {
-            Ok(bytes) => super::super::compat::parse_write_step(&bytes)?,
+            Ok(bytes) => WriteStep::parse(&path, &bytes)?,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                match super::super::compat::import_applying(self)? {
-                    Some(step) => step,
-                    None => return self.clear_settled_index_install(center),
-                }
+                return self.clear_settled_index_install(center);
             }
             Err(e) => return Err(e.into()),
         };

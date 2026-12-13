@@ -7,7 +7,7 @@
 ## 隔离与无额外查询边界
 
 - 每次运行在独立 `tempfile.TemporaryDirectory` 内建立真实临时仓库、独立 `HOME`、`XDG_CONFIG_HOME`、`TMPDIR` 与空 `GIT_CONFIG_GLOBAL`（配 `GIT_CONFIG_NOSYSTEM=1`、`GIT_TERMINAL_PROMPT=0`），清空外层 `AIGIT_*` / `GIT_*`；从 `--bin-dir`（及可选 `--compare-bin-dir`）解析 `aigit` 并写入 `PATH` 头部与 `AIGIT_EXE`，不连接任何真实宿主、远端或用户配置。
-- **占位期间同伴落地，最后释放后不再落地**：目标目录 `w00` 同时持两个占位（`bench-a`、`bench-b`）。同伴在占位期间落地并经前台 `queue run` 推进 `spread_seen`；`count=1` 时真实仅接 1 个工作目录（`aigit dirs` 核验为 1），同伴改动经中心 `publish` + `enqueue` 落地；`count>=2`（如 `8`）由 `w01` 执行真实 `aigit land`，并核验其余空闲目录（`w02..`）全部追平。先释放 `bench-a` 并过边界核验仍落后，再释放 `bench-b`，此后不再发起任何新落地。
+- **占位期间同伴落地，最后释放后不再落地**：目标目录 `w00` 同时持两个占位（`bench-a`、`bench-b`）。同伴在占位期间落地，再由前台 `queue run` 处理空闲目录，核对占位目录仍停在原位；`count=1` 时真实仅接 1 个工作目录（`aigit dirs` 核验为 1），同伴改动经中心 `publish` + `enqueue` 落地；`count>=2`（如 `8`）由 `w01` 执行真实 `aigit land`，并核验其余空闲目录（`w02..`）全部追平。先释放 `bench-a` 并过边界核验仍落后，再释放 `bench-b`，此后不再发起任何新落地。
 - **无额外查询触发追平**：计时的单次安全边界（默认 `--release-mode separate` 的 `aigit publish --catch-up --json`，可选 `--release-mode combined` 的 `aigit publish --release-hold bench-b --catch-up --json`）强制设置 `AIGIT_NO_RUNNER=1` 并核验不产生 `queue.log`。追平前后只用纯 `git` 命令（`rev-parse`、`write-tree`、`diff`、`status --porcelain`、`show`）采集 Git 树、真实索引与工作树状态，不调用额外 `aigit status` / `queue run` / `sync` 触发或补救追平。仅在记录全部结果并完成判定后，于计时外复位目录供下一轮复用。
 
 ## 四个场景（未受阻对照与 dirty/暂存受阻）

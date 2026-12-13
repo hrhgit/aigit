@@ -204,7 +204,7 @@ fn w20_caught_up_shift_handles_chmod_adjacent_deletions_and_symlink_type_change(
     scene.aigit_quiet(&b, &["land", "-m", "step2", "--no-wait"]);
     scene.settle();
 
-    // A concurrent walker can own spread.lock when `queue run` returns.
+    // Another worker may still be following in this directory when `queue run` returns.
     // Check the second step is visible before testing the position mapping.
     let a = scene.dir("a");
     assert_eq!(fs::read_to_string(a.join("del.txt")).unwrap(), del2);
@@ -236,44 +236,32 @@ fn w20_caught_up_shift_handles_chmod_adjacent_deletions_and_symlink_type_change(
 }
 
 #[test]
-fn w21_format9_migration_clears_due_and_avoids_false_overflow() {
-    let scene = Scene::new("w21-mig-f9", &["a"]);
+fn w21_format9_state_is_rejected_and_preserved_without_migration() {
+    let scene = Scene::new("w21-reject-f9", &["a"]);
     scene.config("aigit-agent.wake", "false");
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.session_start("a", "s1");
     let a = scene.dir("a");
 
-    // Create 25 historical reverts, simulate format-9 state with 20 in reverted_seen + legacy due note.
-    let base0 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
-    let mut old_landings = Vec::new();
-    for i in 0..25 {
-        scene.write("a", "f.txt", &format!("old-{i}\n"));
-        let l = scene.aigit_quiet(&a, &["land", "-m", &format!("old-{i}")])["entry"]["candidate"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        old_landings.push(l);
-        scene.aigit_quiet(&a, &["sync"]);
-    }
-    scene.aigit_quiet(
-        &scene.repo,
-        &["revert", "--to", &base0, "-m", "undo-old-25"],
-    );
+    scene.write("a", "f.txt", "old-0\n");
+    let l0 = scene.aigit_quiet(&a, &["land", "-m", "old-0"])["entry"]["candidate"]
+        .as_str()
+        .unwrap()
+        .to_string();
     scene.aigit_quiet(&a, &["sync"]);
+    scene.aigit_quiet(&scene.repo, &["revert", &l0, "-m", "undo-old-0"]);
+    scene.aigit_quiet(&a, &["sync"]);
+
     let sf = state_file(&scene);
     let mut st: Value = serde_json::from_str(&fs::read_to_string(&sf).unwrap()).unwrap();
     st["format"] = json!(9);
-    let seen20: Vec<String> = old_landings[5..]
-        .iter()
-        .map(|l| format!("reverted:{l}"))
-        .collect();
-    st["inbox"]["reverted_seen"] = json!(seen20);
+    st["inbox"]["reverted_seen"] = json!([format!("reverted:{l0}")]);
     st["inbox"]
         .as_object_mut()
         .unwrap()
         .remove("reverted_total");
     st["inbox"]["notes"] = json!([{
-        "key": format!("reverted:{}", old_landings[24]),
+        "key": format!("reverted:{l0}"),
         "from": "aigit-agent",
         "todo": true,
         "paths": ["f.txt"],
@@ -283,40 +271,35 @@ fn w21_format9_migration_clears_due_and_avoids_false_overflow() {
         "due": ["f.txt"],
         "keep": true
     }]);
-    fs::write(&sf, serde_json::to_string(&st).unwrap()).unwrap();
+    let legacy = serde_json::to_string(&st).unwrap();
+    fs::write(&sf, &legacy).unwrap();
 
-    // Unrelated Read g.txt must NOT interrupt (compat::migrate cleared legacy `due`).
-    let read_g = scene.read_file("a", "s1", "g.txt");
+    // Hook must reject format 9 explicitly and keep the file untouched.
+    let read_out = scene.hook_raw(&common::post_tool(
+        &a,
+        "s1",
+        "Read",
+        json!({"file_path": a.join("g.txt")}),
+    ));
+    let stderr = String::from_utf8_lossy(&read_out.stderr);
     assert!(
-        Scene::said(&read_g).is_empty(),
-        "format-9 legacy due must be cleared on migration: {read_g}"
+        stderr.contains("格式是 9") && stderr.contains("已保留原文件"),
+        "format-9 state must be rejected explicitly: {stderr}"
     );
+    assert_eq!(fs::read_to_string(&sf).unwrap(), legacy);
 
-    // Add 20 new reverts -> 0 overflow (must NOT emit false "另有 5 次" overflow).
-    let base1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
-    for i in 0..20 {
-        scene.write("a", "f.txt", &format!("new-{i}\n"));
-        scene.aigit_quiet(&a, &["land", "-m", &format!("new-{i}")]);
-        scene.aigit_quiet(&a, &["sync"]);
-    }
-    scene.aigit_quiet(
-        &scene.repo,
-        &["revert", "--to", &base1, "-m", "undo-new-20"],
-    );
-    scene.aigit_quiet(&a, &["sync"]);
+    // Plugin on-event must also leave format-9 state untouched.
     run_plugins(&scene);
-    let has_false_overflow = scene.state("a")["inbox"]["notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| {
-            n["key"]
-                .as_str()
-                .is_some_and(|k| k.starts_with("reverted-overflow"))
-        });
+    assert_eq!(fs::read_to_string(&sf).unwrap(), legacy);
+
+    let status = scene.agent(&scene.repo, &["status", "--json"]);
     assert!(
-        !has_false_overflow,
-        "must not emit false overflow on upgrade"
+        status["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|al| al["kind"] == "unsupported_format"),
+        "{status}"
     );
 }
 

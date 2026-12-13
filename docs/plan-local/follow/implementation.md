@@ -6,7 +6,7 @@
 
 ## 设计模型
 
-`model.py` 抽象一个目录、一次无通知的主干前进、一次本地请求、目录锁释放和处理中断。新版模型不保存领取槽，运行结果为 1,305 个状态、3,185 次转换和 1 个终态。去掉读取主干或条件确认后均能得到反例。模型没有模拟真实 Git、SQLite 崩溃和宿主回调，这些由下列集成场景覆盖。
+`model.py` 抽象一个目录、一次无通知的主干前进、一次本地请求、目录锁释放和处理中断。新版模型不保存领取槽，当前模型遍历得到 2,824 个状态、6,918 次转换和 4 个终态。去掉读取主干或条件确认后均能得到反例。模型没有模拟真实 Git、SQLite 崩溃和宿主回调，这些由下列集成场景覆盖。
 
 ## 实施分工
 
@@ -36,10 +36,17 @@ CREATE TABLE follow_dir(
     wait_id TEXT
 );
 
+-- 两个互斥的部分索引查询，合并时去重并补足批次
 SELECT dir_id
 FROM follow_dir
-WHERE poke IS NOT NULL OR checked < :round
-ORDER BY CASE WHEN poke IS NULL THEN 1 ELSE 0 END, checked, dir_id
+WHERE poke IS NOT NULL
+ORDER BY checked, dir_id
+LIMIT :batch;
+
+SELECT dir_id
+FROM follow_dir
+WHERE poke IS NULL AND checked < :round
+ORDER BY checked, dir_id
 LIMIT :batch;
 ```
 
@@ -69,6 +76,6 @@ LIMIT :batch;
 
 ## 切换和删除
 
-切换前停止旧后台执行者，保留真实写盘日志、本地绑定、事件游标和 agent 回执。首次启动从 Git 和目录事实校准。禁止用移动主干、删调度库或重置工作树回退。
+切换前停止旧后台执行者，保留真实写盘日志、本地绑定、事件游标和 agent 回执。首次启动只从 Git 和目录事实重建新调度状态。旧调度数据不迁移，旧入口不与新入口并行运行。禁止用移动主干、删调度库或重置工作树回退。
 
 验收通过后删除 `Walker` 的整轮串行协调、`spread.lock`、`spread_seen`、`reset_seen`、`hand_over`、持久化 `slot` 和 `claim`、回调整批串行分支及只为它们存在的清理逻辑。把测试从“其他目录没有动”改成“其他目录可以独立完成”。

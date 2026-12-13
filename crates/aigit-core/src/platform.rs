@@ -2,7 +2,10 @@
 //!
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
-pub use crate::platform_locks::{ENV, LockGuard, check_not_held, export_env, lock_at, try_take};
+pub use crate::platform_locks::{
+    ENV, LockContext, LockContextGuard, LockGuard, LockTransfer, check_not_held, export_env,
+    lock_at, try_take,
+};
 pub use crate::platform_util::{
     FileIdentity, FileStamp, failpoint, file_identity, file_stamp, find_hook, find_program_with,
     kill_tree, lock_timeout, now, shell_command, shell_path, spawn_detached, test_pause,
@@ -137,7 +140,7 @@ pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
 }
 
 /// Convert raw git path bytes back into an `OsString` (lossless on Unix, UTF-8 on Windows).
-pub(crate) fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+pub fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
     imp::os_str_from_bytes(bytes)
 }
 

@@ -9,6 +9,15 @@ use std::time::{Duration, Instant};
 /// Shared deadline across the test tree (prevents hangs under heavy load).
 pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
 
+/// Release a paused child before joining the scoped thread, even on panic.
+pub struct ReleaseGate<'a>(pub &'a Path);
+
+impl Drop for ReleaseGate<'_> {
+    fn drop(&mut self) {
+        let _ = fs::write(self.0.join("go"), "");
+    }
+}
+
 /// Poll until `done()` returns true, panicking after `WAIT_LIMIT`.
 pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -46,10 +55,6 @@ fn path_lock_free(path: &Path) -> bool {
     lock.map_or(true, |lock| lock.try_lock().is_ok())
 }
 
-fn lock_free(data_dir: &Path, name: &str) -> bool {
-    path_lock_free(&data_dir.join(name))
-}
-
 /// Dynamic per-subscriber locks under `<data_dir>/event-locks/*.event.lock`.
 /// Returns empty immediately when `event-locks/` does not exist (no scan overhead).
 fn dynamic_event_locks(data_dir: &Path) -> Vec<(String, std::path::PathBuf)> {
@@ -67,6 +72,25 @@ fn dynamic_event_locks(data_dir: &Path) -> Vec<(String, std::path::PathBuf)> {
         .collect()
 }
 
+/// A worker can outlive the queue and branch phases. Probe the actual
+/// worktree writers when a test explicitly asks the whole lab to settle.
+fn work_locks(data_dir: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let Some(git) = data_dir.parent() else {
+        return Vec::new();
+    };
+    let mut locks = vec![("main/aigit-work.lock".into(), git.join("aigit-work.lock"))];
+    if let Ok(entries) = fs::read_dir(git.join("worktrees")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            locks.push((
+                format!("worktrees/{}/aigit-work.lock", name.to_string_lossy()),
+                entry.path().join("aigit-work.lock"),
+            ));
+        }
+    }
+    locks
+}
+
 /// Wait until every named lock file in `data_dir` (plus any dynamic
 /// `event-locks/*.event.lock` files when present) is free twice running.
 /// Returns the names of any locks still held if `limit` expires.
@@ -75,32 +99,35 @@ pub fn wait_locks_free(
     locks: &[&str],
     limit: Duration,
 ) -> Result<(), Vec<String>> {
+    drain_locks(data_dir, locks, limit, false)
+}
+
+pub(super) fn drain_locks(
+    data_dir: &Path,
+    locks: &[&str],
+    limit: Duration,
+    include_worktrees: bool,
+) -> Result<(), Vec<String>> {
     let until = Instant::now() + limit;
     let mut quiet = 0;
+    let mut held = Vec::new();
     while quiet < 2 && Instant::now() < until {
-        let all = locks.iter().all(|name| lock_free(data_dir, name))
-            && dynamic_event_locks(data_dir)
-                .iter()
-                .all(|(_, path)| path_lock_free(path));
-        quiet = if all { quiet + 1 } else { 0 };
+        let writers = if include_worktrees {
+            work_locks(data_dir)
+        } else {
+            Vec::new()
+        };
+        held = locks
+            .iter()
+            .map(|name| (name.to_string(), data_dir.join(name)))
+            .chain(dynamic_event_locks(data_dir))
+            .chain(writers)
+            .filter_map(|(name, path)| (!path_lock_free(&path)).then_some(name))
+            .collect();
+        quiet = if held.is_empty() { quiet + 1 } else { 0 };
         std::thread::sleep(Duration::from_millis(5));
     }
-    if quiet >= 2 {
-        Ok(())
-    } else {
-        let mut held: Vec<String> = locks
-            .iter()
-            .filter(|name| !lock_free(data_dir, name))
-            .map(|name| (*name).to_string())
-            .collect();
-        held.extend(
-            dynamic_event_locks(data_dir)
-                .into_iter()
-                .filter(|(_, path)| !path_lock_free(path))
-                .map(|(name, _)| name),
-        );
-        Err(held)
-    }
+    if quiet >= 2 { Ok(()) } else { Err(held) }
 }
 
 /// Wait until the wall-clock Unix second advances past now.

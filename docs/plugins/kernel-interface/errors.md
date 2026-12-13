@@ -54,6 +54,5 @@
 | `name` | 仓库已有叫 `aigit/main` 的分支，与主干简写重名 | `null` |
 | `format` | `state.db` 格式号不是 `3`（格式 1、2 提示升级）或缺少 `meta` 表（`Store::open_with` 与 `Store::init` 统一报 `format`；`init` 对无任何表的空库仍放行重建） | `null` |
 | `active_queue` | 格式 1→3 升级时队列仍有未结束条目（过渡；格式 2 的队列不用排空） | `{"active_count","entries":[…]}` |
-| `upgrade` | 格式 1 或 2→3 升级检查或迁移失败（过渡） | `null` |
 
 命令行自己的错码（如 `aigit queue cancel` 的 `cannot_cancel`、找不到插件的 `plugin_not_found`、工作目录层的 `not_a_workdir`/`odd_head`/`worktree_missing`/`unresolved`/`stale`）不在上表内，内核不返回它们。

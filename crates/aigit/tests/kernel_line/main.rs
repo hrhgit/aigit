@@ -24,18 +24,11 @@ const FIXED_BOUNDARY: &[(&str, usize)] = &[
     ("request::handle", 1),
     ("store.done", 1),
     ("store::Store", 4),
-    // Transitional format 1/2 -> 3 upgrade (removed once /srv/aigit is on format 3 + one stable release).
-    ("upgrade::run", 1),
 ];
 /// Existing CLI references to kernel-owned data files (`state.db`, `queue.lock`,
 /// `refresh.lock`). Monotonic cap: counts may shrink, never grow or appear in new files.
-const KNOWN_KERNEL_PATHS: &[(&str, &str, usize)] = &[
-    ("crates/aigit/src/center/mod.rs", "state.db", 1),
-    // Transitional format 1/2 -> 3 upgrade (removed together with `crates/aigit/src/upgrade/`).
-    ("crates/aigit/src/upgrade/mod.rs", "queue.lock", 1),
-    ("crates/aigit/src/upgrade/mod.rs", "refresh.lock", 1),
-    ("crates/aigit/src/upgrade/mod.rs", "state.db", 2),
-];
+const KNOWN_KERNEL_PATHS: &[(&str, &str, usize)] =
+    &[("crates/aigit/src/center/mod.rs", "state.db", 1)];
 
 fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String, String)> {
     let mut rows = BTreeMap::new();

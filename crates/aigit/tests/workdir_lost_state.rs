@@ -133,7 +133,9 @@ fn lost_state_preserves_center_title_and_labels_without_status_write() {
     let w1 = lab.connect("w1");
 
     lab.set_line(&w1, "f.txt", 2, "w1-v1");
-    lab.ok(
+    // Keep setup synchronous. A publish worker writing the missing cache
+    // would be indistinguishable from `status` writing it.
+    lab.quiet(
         &w1,
         &[
             "publish",
@@ -143,6 +145,7 @@ fn lost_state_preserves_center_title_and_labels_without_status_write() {
             "env=prod",
         ],
     );
+    lab.quiet(&repo, &["queue", "run"]);
     let wf = work_json(&lab, &w1);
     fs::remove_file(&wf).unwrap();
 

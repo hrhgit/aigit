@@ -7,7 +7,6 @@
 mod adopt;
 pub(crate) mod catch_up;
 mod caught_steps;
-pub(crate) mod compat;
 mod connect;
 mod dirs;
 mod done;
@@ -39,7 +38,6 @@ pub use dirs::{close_gone, dirs};
 pub(crate) use done::{
     after_main_checkout_ff, close_done_at_main, close_if_done_at_main, reached_main,
 };
-pub(crate) use follow::KEY as FOLLOW_COMMAND_KEY;
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
 pub(crate) use origin::{DirIdentity, tracked_identity};
@@ -208,10 +206,6 @@ pub struct WorkDir {
     ident: OnceCell<Ident>,
 }
 
-pub(crate) fn is_tracked_dir(gitdir: &Path) -> bool {
-    origin::is_tracked_dir(gitdir)
-}
-
 /// The items of a JSON array; none when it is not one.
 pub(crate) fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
@@ -378,25 +372,29 @@ impl WorkDir {
             checked_index: RefCell::new(None),
             ident: OnceCell::new(),
         };
-        wd.load(center, quiet, !do_recover);
+        wd.load(center, quiet, !do_recover)?;
         if do_recover {
             wd.recover_index_lock()?;
-            wd.recover(center);
+            wd.recover(center)?;
         }
         let _ = wd.refresh_merging(center);
         Ok(wd)
     }
 
-    /// Finish an interrupted write left by an earlier command. When it cannot
-    /// be finished now, say why; commands that take a snapshot refuse until it is.
-    fn recover(&mut self, center: &Center) {
+    /// Refuse unrecognized records even for commands that take no snapshot.
+    /// A known step that is still blocked can be retried before the snapshot.
+    fn recover(&mut self, center: &Center) -> Result<()> {
         if let Err(e) = self.recover_files(center) {
+            if e.code == "unfinished_write" {
+                return Err(e);
+            }
             eprintln!(
                 "aigit: 恢复工作目录 {} 时受阻，下次重试：{}",
                 self.root.display(),
                 e.message
             );
         }
+        Ok(())
     }
 
     /// Let other commands use this directory while we wait for something
@@ -423,9 +421,9 @@ impl WorkDir {
         center.clear_attached_cache();
         self.clear_position();
         self.closed_change = None;
-        self.load(center, false, false);
+        self.load(center, false, false)?;
         self.recover_index_lock()?;
-        self.recover(center);
+        self.recover(center)?;
         let _ = self.refresh_merging(center);
         Ok(())
     }
@@ -611,6 +609,12 @@ impl WorkDir {
 mod tests {
     use super::Describe;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_queued_and_waiting_are_in_line() {
+        assert_eq!(super::IN_LINE, &["queued", "waiting"]);
+        assert!(!super::is_in_line("running"));
+    }
 
     #[test]
     fn describe_parse_normalizes_empty_title_and_applies_cleanly() {

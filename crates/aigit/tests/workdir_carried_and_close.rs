@@ -467,7 +467,7 @@ fn x39_sync_reports_recovered_closed_and_queue_run_closes_after_manual_reset() {
     assert_eq!(change_view(&lab, &c1)["close_reason"], "empty");
 
     // Part 2: manual `git reset --hard refs/aigit/main` after landing while held;
-    // `spread_seen` is already at main, yet `queue run` closes the change as `landed`.
+    // the current target was already checked while held, yet `queue run` closes the change as `landed`.
     let lab2 = Lab::new("x39-manual-reset-hard");
     let repo2 = lab2.repo();
     let w2 = lab2.connect("w1");

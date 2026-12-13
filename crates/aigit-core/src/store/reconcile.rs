@@ -8,9 +8,6 @@
 //! git history.
 use super::db::{event, mark_stale, meta_get, meta_set};
 use super::history::{ReconcileMode, apply_reconcile};
-pub(super) use super::reconcile_verify::{
-    MainCheck, rebuild_trunk_in_tx, verify_format1_main_history,
-};
 use super::{MAIN, Store, failpoint, test_pause};
 use crate::error::{Error, Result, err};
 use crate::git::history::build_step_batches;
@@ -406,7 +403,7 @@ impl Store {
                     &self.git,
                     db,
                     batches,
-                    ReconcileMode::FullRebuild { upgrade: None },
+                    ReconcileMode::FullRebuild,
                     ids.as_deref(),
                     &seen.main,
                 )?;

@@ -116,10 +116,6 @@ pub(super) fn check_format(format: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let text = match format {
-        // Transitional upgrade hint, removed together with `store/upgrade/`.
-        Some(old @ ("1" | "2")) => format!(
-            "这个中心是旧格式（{old}），这一版 aigit 只认格式 {FORMAT}。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
-        ),
         Some(v) if !v.is_empty() => format!("数据目录的格式是 {v}，这个程序只认 {FORMAT}。"),
         Some(_) => format!("数据目录的格式是 空，这个程序只认 {FORMAT}。"),
         None => format!("数据目录的格式是 无，这个程序只认 {FORMAT}。"),

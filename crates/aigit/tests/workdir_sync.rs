@@ -147,7 +147,7 @@ fn a_main_that_keeps_moving_is_taken_in_once() {
                 stops += 1;
                 lab.set_line(&w2, "f.txt", 9, &format!("nine {stops}"));
                 assert!(landed(&lab.ok(&w2, &["land"])));
-                lab.settle();
+                assert!(!syncing.is_finished(), "w1 must still be merging");
                 fs::write(gate.join("go"), "").unwrap();
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -412,7 +412,7 @@ fn a_main_that_moved_after_the_merge_is_reported_as_ahead() {
         });
         lab.set_line(&w2, "f.txt", 9, "nine 1");
         assert!(landed(&lab.ok(&w2, &["land"])));
-        lab.settle();
+        assert!(!syncing.is_finished(), "w1 must still be reporting");
         fs::write(gate.join("go"), "").unwrap();
         syncing.join().unwrap()
     });

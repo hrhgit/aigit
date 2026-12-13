@@ -2,7 +2,7 @@
 //! (docs/core/workdir.md; docs/core/acceptance/README.md #53, #56, #84, #126).
 mod common;
 
-use common::{Lab, landed, strings};
+use common::{Lab, ReleaseGate, landed, strings};
 use serde_json::Value;
 use std::path::Path;
 
@@ -249,19 +249,21 @@ fn a_landing_whose_runner_died_still_reaches_the_directories() {
     });
 }
 
-// spread 进行中又有新的主干提交时，`spread_seen` 只 CAS 写成开始时读到的主干，
-// 后续新一轮自动补铺，不会漏掉新主干。
+// 第一个执行者已读 M1 的目录任务，第二个执行者按 M2 追平。迟到的 M1 任务不能覆盖 M2。
 #[test]
-fn spread_seen_cas_does_not_overwrite_newer_main_during_spread() {
-    let lab = Lab::new("s-seen-race");
+fn stale_follow_pass_cannot_overwrite_a_newer_target() {
+    let lab = Lab::new("s-target-race");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let m0 = lab.main();
     lab.set_line(&w1, "f.txt", 2, "two");
     lab.quiet(&w1, &["land", "--no-wait"]);
+    let m1 = lab.main();
+    assert_ne!(m1, m0);
 
     let gate = lab.root.join("spread-gate");
     std::fs::create_dir_all(&gate).unwrap();
-    let pause = format!("spread_before_seen={}", gate.display());
+    let pause = format!("spread_before_open={}", gate.display());
 
     std::thread::scope(|s| {
         let runner1 = s.spawn(|| {
@@ -275,31 +277,43 @@ fn spread_seen_cas_does_not_overwrite_newer_main_during_spread() {
                 None,
             )
         });
-        lab.wait_until("runner1 before spread_seen CAS", || {
+        let _release = ReleaseGate(&gate);
+        lab.wait_until("runner1 selected work for M1", || {
             gate.join("reached").exists() || runner1.is_finished()
         });
         assert!(gate.join("reached").exists());
+        assert_eq!(head(&lab, &w2), m0);
 
-        // External git commit M2 on main arrives while runner1 is finishing M1.
+        // Only the explicit second runner should get a chance to follow M2.
+        lab.git(&repo, &["config", "aigit.mainHook", "false"]);
         lab.write(&repo, "m2.txt", "m2\n");
         lab.git(&repo, &["add", "m2.txt"]);
         lab.git(&repo, &["commit", "-q", "-m", "m2"]);
         lab.quiet(&repo, &["status"]);
 
-        std::fs::remove_file(gate.join("reached")).unwrap();
-        std::fs::write(gate.join("go"), "").unwrap();
-        // Second pass for M2 hits `spread_before_seen` again: verify and release it.
-        lab.wait_until("runner1 reached second spread pass for M2", || {
-            gate.join("reached").exists() || runner1.is_finished()
+        let m2 = lab.main();
+        assert_ne!(m2, m1);
+        let r2 = lab.quiet(&repo, &["queue", "run"]);
+        assert_eq!(head(&lab, &w2), m2, "{r2}");
+        lab.assert_followed(&w2, &m2);
+        assert!(!runner1.is_finished(), "runner1 must still be paused");
+
+        // If the first worker observes the new round it may visit it, but
+        // it must also be safe to exit if the second worker settled it.
+        lab.wait_until("first runner finishes after its stale round", || {
+            if std::fs::remove_file(gate.join("reached")).is_ok() {
+                std::fs::write(gate.join("go"), "").unwrap();
+            }
+            runner1.is_finished()
         });
-        assert!(gate.join("reached").exists(), "second spread pass must run");
-        std::fs::write(gate.join("go"), "").unwrap();
         let r1 = runner1.join().unwrap();
         assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+        assert_eq!(lab.main(), m2);
     });
 
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
-    assert!(w2.join("m2.txt").exists(), "runner1 must also spread M2");
+    assert_eq!(head(&lab, &w2), lab.main());
+    lab.assert_followed(&w2, &lab.main());
     assert_eq!(lab.read(&w2, "m2.txt"), "m2\n");
 }
 
@@ -378,7 +392,7 @@ fn status_distinguishes_caught_up_range_and_subsequent_behind() {
     assert!(!t4.contains("在那之后"), "{t4}");
 }
 
-// 55. 被占着的目录跳过，水位照常前进；放开占位（纯本地，不叫醒谁）以后一直没有新的落地，
+// 55. 被占着的目录暂缓，其他目录照常跟进。关掉后台唤醒，放开占位后一直没有新的落地，
 //     主动跑一次 queue run 就补看已接入目录的基线，把它带到主干，不另做提交。没在占位的
 //     目录和放开前一样，没被这次补看多动一下。
 #[test]
@@ -394,8 +408,8 @@ fn queue_run_brings_a_directory_released_after_the_last_landing() {
     assert_ne!(head(&lab, &w2), main, "a held directory is skipped");
     let w3_reflog = lab.git(&w3, &["reflog", "--format=%H"]);
 
-    lab.ok(&w2, &["hold", "--release", "build"]);
-    assert_ne!(head(&lab, &w2), main, "releasing a hold wakes nobody");
+    lab.quiet(&w2, &["hold", "--release", "build"]);
+    assert_ne!(head(&lab, &w2), main, "background runners are disabled");
     let run = lab.ok(&repo, &["queue", "run"]);
     assert_eq!(run["running"], false, "{run}");
     assert_eq!(brought(&run), ["w2"], "{run}");

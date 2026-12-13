@@ -11,14 +11,6 @@ use std::time::{Duration, Instant};
 
 const GRACEFUL_STOP_LIMIT: Duration = Duration::from_secs(5);
 const FORCE_KILL_WAIT: Duration = Duration::from_secs(5);
-const KERNEL_LOCKS: [&str; 6] = [
-    "runner.lock",
-    "queue.lock",
-    "branch.lock",
-    "spread.lock",
-    "event.lock",
-    "refresh.lock",
-];
 
 /// 受管的测试子进程（独立进程组 / Job Object）：
 /// 未显式等待回收时，`Drop`（含断言失败 unwind）自动强杀整棵进程树并回收句柄。
@@ -203,16 +195,8 @@ pub fn stop_cluster_daemons(machines: &[Machine], roots: &[PathBuf], multi_locks
         }
     }
 
-    let mut all_locks = multi_locks.to_vec();
-    for m in machines {
-        let data = m.data_dir();
-        if data.is_dir() {
-            for name in KERNEL_LOCKS {
-                all_locks.push(data.join(name));
-            }
-        }
-    }
-    aigit_plugin_kit::testing::wait_locks_free(&all_locks, GRACEFUL_STOP_LIMIT);
+    let data_dirs: Vec<_> = machines.iter().map(Machine::data_dir).collect();
+    aigit_plugin_kit::testing::wait_centers_idle(&data_dirs, multi_locks, GRACEFUL_STOP_LIMIT);
 
     // 锁释放后给刚退出的进程极短窗口完成内核态收尾，再核对是否还有残留进程。
     let settle_until = Instant::now() + Duration::from_millis(500);

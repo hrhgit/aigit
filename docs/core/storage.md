@@ -70,13 +70,12 @@ Aigit-Label: task=login
 | `state.db`（及 `-wal`/`-shm`） | 内核 | 内核 SQLite 库（12 张表，见下节） |
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
-| `runner.lock`、`spread.lock`、`branch.lock`、`event.lock`、`event-locks/<编码>.event.lock` | 命令行 | 排队后台程序、铺主干、`main` 分支对齐的排他锁；事件投递由新版 `plugin run` 对 `event.lock` 持共享锁（与旧版 `plugin run` 和格式升级持排他锁互斥），各订阅者（含 `hooks/on-event`）在 `event-locks/<编码>.event.lock` 下各自排他 |
+| `runner.lock`、`branch.lock`、`event-locks/<编码>.event.lock` | 命令行 | 检查派发、`main` 分支对齐和每个订阅者各自的投递锁。自动跟随按工作目录使用各自的 `aigit-work.lock` |
 | `queue.log`、`plugin.log` | 命令行 | 排队的后台程序（含 `git maintenance`）与投递事件的后台程序日志（超 1 MB 从头写） |
 | `mainhook.json`（及 `.tmp`） | 命令行 | 主检出提交重放和自动跟随的写入记录。分支目录在自己的 git 目录用同格式的 `aigit-apply.json` |
 | `tmp/` | 命令行 | 外调程序标准输入/输出/错误暂存（`hook-*`/`event-<编码>-<pid>`/`status-*`/`follow-*` 各带 `.in`/`.out`/`.err`，事件临时文件按订阅者隔离） |
 | `hooks/pre-land`、`hooks/on-event`、`hooks/status` | 仓库 | 三个数据目录 hook 程序（不在工作目录里，改动碰不到） |
 | `<插件名>/`（含 `<插件名>/status.json`） | 各插件 | 各插件状态目录与 `aigit status` 原子状态文件 |
-| `state.db.format1`、`state.db.format2`（及 `.tmp`） | 过渡升级 | 从格式 1 或 2 升级前的在线留底（满足删除条件后连同升级代码一起删） |
 
 ## 内核 SQLite（`.git/aigit/state.db`）
 
@@ -101,7 +100,7 @@ Aigit-Label: task=login
 
 ## 命令行 SQLite（`.git/aigit/cli/state.db`）
 
-只有一张键值表 `state(key TEXT PRIMARY KEY, value TEXT NOT NULL)`，存命令行自己的记号。删掉或断电丢了最后几次写，命令行都能接着干，不靠它做事实依据：
+命令行在键值表 `state(key TEXT PRIMARY KEY, value TEXT NOT NULL)` 中记录分支、投递和检查状态。记录缺失时按下表处理。
 
 | 键 | 记什么 | 没有或为空串时当什么 |
 |---|---|---|
@@ -109,14 +108,15 @@ Aigit-Label: task=login
 | `branch_note` | `main` 分支和主干对不上时的状态 JSON | 当成没有警报；下次对齐若仍对不上再记一遍 |
 | `event_seen:<插件>` | 已经交给 `<插件>` 的最后一条事件序号 | 当成刚登记的插件，从当前最新事件序号算起（不补历史） |
 | `event_failed:<插件>` | `<插件>` 上次投递失败与退避重试状态 JSON | 当成没有失败，立刻照常尝试投递 |
-| `spread_seen` | 最近一次已铺到空闲工作目录的主干提交 | 当成没铺过，按当前主干重铺一遍 |
 | `hook_health:<程序>` | `pre-land` 检查程序的环境故障中心警报 JSON（`hooks/pre-land` 用 `hook_health:pre-land`；旧空名 `hook_health:` 视作没有） | 当成没有故障，下次问该检查程序时若仍坏会重新发现 |
 
 清除 `branch_note`、`event_failed:<插件>`、`hook_health:<程序>` 时一律删行，不再写空字符串 `""`；`aigit plugin remove` 卸掉对应点（且仓库外不再配置）时同步删除 `event_seen:<插件>`、`event_failed:<插件>` 与 `hook_health:<程序>` 行。
 
+目录跟随另用两张表，内容从 Git 和已接入的目录重新核对。`follow_target` 保存中心当前观察到的主干和轮次。`follow_dir` 按 `dir_id` 记录管理目录、已检查的轮次 `checked`、待处理的定向请求 `poke` 和暂缓原因。已检查可能表示受阻，是否真正追平仍要核对目录基线。确认时须匹配目标代数、轮次、目录身份及先前的 `checked` 和 `poke`。迟到的结果不能确认下一轮或清掉后来请求。表丢失时按现状重建，不能用调度记录裁定未完成的写盘操作。
+
 ## 格式号、WAL 与配置
 
-**格式号与兼容。** 数据目录的格式号记在 `meta["format"]` 里，现在是 `"3"`（2026-12-10 定的：去掉了给格式 2 旧程序投影的 `landings`、`reverted` 两张表、行数计数器和 `trunk_guard`，格式 2 的程序打不开格式 3 的中心；以后再有旧程序不能读的改动才提）。打开中心和 `aigit init`（不带 `--upgrade`）遇到已有的 `state.db` 时，先在不改日志方式的前提下核对格式号，不是 `"3"` 或缺少 `meta` 表就拒绝（错误码 `format`，`Store::open_with` 与 `Store::init` 统一报 `format`，`init` 仍对无任何表的空库放行重建；真正损坏的非 SQLite 文件仍报 `db`）：是 `"1"` 或 `"2"` 时提示用 `aigit init --upgrade` 升级（预演加 `--dry-run`）。升级的过渡代码放在 `crates/aigit-core/src/store/upgrade/` 与 `crates/aigit/src/upgrade/`，两种起点共用最后一段（建新表、按 git 主干全量重算落地事实、落地时间从旧 `landings` 表带过来、写格式号）。重算对着旧表给读者看过的样子补发差出来的 `landed`/`reverted` 事件（可能重开改动），冲突全标成要重算，`events_durable` 跟着推进；提交后删掉它结算了的队列条目的候选引用。从格式 1 起拿全锁确认队列无排着的条目、在线留底到 `state.db.format1`、抄命令行记号进 `cli/state.db`、单事务改内核库并逐笔核对主干；从格式 2 起拿全锁、留底到 `state.db.format2`、单事务删格式 2 自己的 `rows_*` 触发器和挂在删掉的表上的触发器（别的留着）、删 `rows_*`/`trunk_guard` 记号、去掉 `queue.intent`、删旧表后在库里记的 `last_main` 上重算（格式 2 的事实本来每次打开都从 git 重算，旧表不是依据），主干在那之后又挪过的不拒绝，升级收尾时照普通核对跟上去（和别的命令一样，可能顺带落下排队里的条目），`last_main` 已被 git 清掉的从主干引用重算；两种都撤旧 `reference-transaction` 钩子并清废弃配置。`--dry-run` 在内存里的库副本上真跑一遍升级再扔掉，真升级会失败的地方它也失败，且在动留底、钩子和配置之前。删除条件：`/srv/aigit` 换上格式 3、之后出过一个稳定包，连同测试和样本一起删。以后确需加兼容旧格式的过渡代码时，集中放在对应包的 `compat.rs` 里并在注释里写明删除条件。
+**格式号。** 中心只接受 `meta["format"]` 为 `"3"` 的数据库。打开和 `aigit init` 都在切换日志模式、补表或写数据前检查格式。缺少 `meta` 表、缺少格式号或格式不符时返回 `format`，保留原文件，不读取旧表或迁移。`init` 可以继续初始化还没有任何表的空库，损坏的非 SQLite 文件返回 `db`。
 
 **WAL 与表结构号。** 库用 WAL 模式打开，最后一个关库的进程不并日志、不删日志；日志攒到 64 页时由写的进程并进去。`init` 把 `SCHEMA` 的结构号记入 `PRAGMA user_version`。打开中心时若结构号不同，就检查所需的表和索引，按需补齐；补建了缺的 `trunk_landings`/`trunk_positions` 时同时清掉 `trunk_main`/`trunk_step` 水位，下次从 git 全量重算。只读请求保留库中原有的 `user_version`。
 

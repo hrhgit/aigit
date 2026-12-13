@@ -20,7 +20,7 @@ if BENCH_DIR not in sys.path:
 import codex_bg_replay, hookbench  # noqa: E402
 
 TIMING_SCOPE = 'end_to_end_trigger_hook_with_wrapper_and_git_trace2'
-KERNEL_LOCKS = ('runner.lock', 'queue.lock', 'branch.lock', 'spread.lock', 'event.lock', 'refresh.lock')
+CENTER_LOCKS = ('runner.lock', 'queue.lock', 'branch.lock', 'refresh.lock')
 STRIP_ENV = ('AIGIT_', 'CODEX_', 'CLAUDE', 'AGY_', 'DSH_', 'ANTIGRAVITY_', 'ANTHROPIC_', 'OPENAI_')
 OBSERVABILITY = {
     'observed': [
@@ -160,13 +160,19 @@ def lock_busy(path):
     finally:
         os.close(fd)
 
+def center_locks(data):
+    yield from (data / name for name in CENTER_LOCKS)
+    yield from (data / 'event-locks').glob('*.event.lock')
+    yield data.parent / 'aigit-work.lock'
+    yield from (data.parent / 'worktrees').glob('*/aigit-work.lock')
+
 def wait_center_idle(data_dir, timeout=30.0):
     if not os.path.isdir(data_dir) or fcntl is None:
         return
+    data = Path(data_dir)
     deadline, quiet = time.monotonic() + timeout, 0
     while quiet < 2 and time.monotonic() < deadline:
-        locks = [os.path.join(data_dir, n) for n in KERNEL_LOCKS] + glob.glob(os.path.join(data_dir, 'event-locks', '*.event.lock'))
-        quiet = quiet + 1 if not any(os.path.exists(p) and lock_busy(p) for p in locks) else 0
+        quiet = quiet + 1 if not any(lock_busy(p) for p in center_locks(data)) else 0
         time.sleep(0.005)
 
 def claude_said(reply): return ((reply.get('hookSpecificOutput') or {}).get('additionalContext') or reply.get('reason') or '') if isinstance(reply, dict) else ''

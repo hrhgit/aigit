@@ -56,7 +56,7 @@ fn relative_gitdir_and_bare_repo_resolve_worktree_roots_consistently() {
     // `spread` still reaches `w1` cleanly through the relative gitdir.
     lab.write(&w2, "from_w2.txt", "hi\n");
     assert!(landed(&lab.ok(&w2, &["land"])));
-    lab.settle();
+    lab.wait_followed(&w1, &lab.main());
     assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), lab.main());
     assert_eq!(lab.read(&w1, "from_w2.txt"), "hi\n");
 

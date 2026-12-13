@@ -17,24 +17,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// How `apply_reconcile` updates `trunk_landings`: either incremental from a
 /// trusted trunk watermark or the single unified full-rebuild path.
 #[derive(Clone, Copy)]
-pub(super) enum ReconcileMode<'a> {
-    Incremental {
-        fork_step: i64,
-        undo: bool,
-    },
-    /// `upgrade`: rebuilding while a data directory is upgraded; see `OldRecords`.
-    FullRebuild {
-        upgrade: Option<&'a OldRecords>,
-    },
-}
-
-/// What an upgraded data directory's old tables had told readers: each
-/// landing's time, and the known landings still live. The rebuild keeps the
-/// times and diffs against `live`, so readers get `landed`/`reverted` only
-/// where the facts from git differ from what they were told.
-pub(super) struct OldRecords {
-    pub(super) created: HashMap<String, i64>,
-    pub(super) live: LiveMap,
+pub(super) enum ReconcileMode {
+    Incremental { fork_step: i64, undo: bool },
+    FullRebuild,
 }
 
 /// Summary returned to `store/reconcile.rs` after applying batches inside a write tx.
@@ -69,7 +54,7 @@ pub(super) fn apply_reconcile(
     git: &crate::git::Git,
     db: &Connection,
     batches: &[StepBatch],
-    mode: ReconcileMode<'_>,
+    mode: ReconcileMode,
     new_commits: Option<&[String]>,
     new_main: &str,
 ) -> Result<ApplyOutcome> {
@@ -168,34 +153,30 @@ fn apply_transition(
     batches: &[StepBatch],
     parsed_batches: &[Vec<CommitKind>],
     retracted: (&HashMap<&str, usize>, usize),
-    mode: ReconcileMode<'_>,
+    mode: ReconcileMode,
     new_set: Option<&HashSet<&str>>,
     new_main: &str,
 ) -> Result<ApplyOutcome> {
-    let (is_full, upgrade, start_step) = match mode {
-        ReconcileMode::Incremental { fork_step, .. } => (false, None, fork_step),
-        ReconcileMode::FullRebuild { upgrade } => (true, upgrade, 0),
+    let (is_full, start_step) = match mode {
+        ReconcileMode::Incremental { fork_step, .. } => (false, fork_step),
+        ReconcileMode::FullRebuild => (true, 0),
     };
 
     let before = capture_before(db, batches, parsed_batches, &mode)?;
     let mut scope_commits = before.scope_commits;
 
-    // A landing found again keeps the time it was first recorded (M-17):
-    // the rows about to go, or what the old tables said on an upgrade.
-    let mut created = match mode {
+    // A landing found again keeps the time it was first recorded (M-17).
+    let created = match mode {
         ReconcileMode::Incremental { undo: false, .. } => HashMap::new(),
         _ => landing_times_above(db, start_step)?,
     };
-    if let Some(old) = upgrade {
-        created.extend(old.created.iter().map(|(k, v)| (k.clone(), *v)));
-    }
 
     match mode {
         ReconcileMode::Incremental {
             fork_step,
             undo: true,
         } => undo_above_step(db, fork_step)?,
-        ReconcileMode::FullRebuild { .. } => {
+        ReconcileMode::FullRebuild => {
             db.execute("DELETE FROM trunk_landings", [])?;
             db.execute("DELETE FROM trunk_positions", [])?;
         }
@@ -269,19 +250,10 @@ fn capture_before(
     db: &Connection,
     batches: &[StepBatch],
     parsed_batches: &[Vec<CommitKind>],
-    mode: &ReconcileMode<'_>,
+    mode: &ReconcileMode,
 ) -> Result<BeforeSnapshot> {
     match mode {
-        ReconcileMode::FullRebuild { upgrade: Some(old) } => Ok(BeforeSnapshot {
-            known_live: old.live.clone(),
-            all_live: old
-                .live
-                .iter()
-                .map(|(mc, row)| (mc.clone(), row.change_id.clone()))
-                .collect(),
-            scope_commits: BTreeSet::new(),
-        }),
-        ReconcileMode::FullRebuild { upgrade: None } => {
+        ReconcileMode::FullRebuild => {
             let (known_live, all_live) = landings::all_live_from_trunk(db)?;
             Ok(BeforeSnapshot {
                 known_live,

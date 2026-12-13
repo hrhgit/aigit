@@ -45,14 +45,6 @@ pub(crate) enum Cmd {
         /// 主干从哪个分支现在的提交开始，默认是当前分支
         #[arg(long)]
         main: Option<String>,
-        // Transitional format 1/2 -> 3 upgrade options (removed together with
-        // `upgrade/` once `/srv/aigit` is on format 3 + one stable release).
-        /// 将旧格式中心升级到当前格式
-        #[arg(long)]
-        upgrade: bool,
-        /// 配合 --upgrade：只说明要做什么，不动任何文件
-        #[arg(long, requires = "upgrade")]
-        dry_run: bool,
     },
     /// 新建工作目录，或接上这个仓库已有的工作树
     Connect {
