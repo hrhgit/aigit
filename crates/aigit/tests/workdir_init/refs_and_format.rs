@@ -210,3 +210,22 @@ fn init_rejects_unknown_options_before_creating_a_repo() {
         assert!(!repo.join(".git").exists());
     }
 }
+
+#[test]
+fn init_completes_an_interrupted_empty_database() {
+    let lab = Lab::empty("init-empty-db");
+    let repo = lab.repo();
+    lab.git(
+        &lab.root,
+        &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+    );
+    fs::create_dir_all(lab.data()).unwrap();
+    fs::write(lab.data().join("state.db"), []).unwrap();
+    lab.write(&repo, "untracked", "keep me\n");
+    lab.quiet(&repo, &["init"]);
+    let main = lab.main();
+    lab.quiet(&repo, &["init"]);
+    assert_eq!(lab.main(), main);
+    assert_eq!(lab.read(&repo, "untracked"), "keep me\n");
+    assert!(repo.join(".git/hooks/post-commit").is_file());
+}

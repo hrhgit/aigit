@@ -9,12 +9,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-fn has_marker(bytes: &[u8], marker: &str) -> bool {
-    bytes
-        .windows(marker.len())
-        .any(|window| window == marker.as_bytes())
-}
-
 /// `orig_name`, or `orig_name.<n>` for the first n that is not taken.
 fn pick_backup_name(hooks_dir: &Path, orig_name: &str) -> String {
     let name = |n: u64| match n {
@@ -46,14 +40,7 @@ pub fn install(center: &Center, dir: &Path) -> Result<Value> {
     }
     let _turn = branch::branch_lock(center, true)?;
     let configured = center.git.config(git::MAIN_HOOK_CHAINED)?;
-    let (state, orig, post_chained) = install_one(
-        center,
-        post_commit::HOOK_NAME,
-        post_commit::ORIG_NAME,
-        post_commit::MARKER,
-        post_commit::build_script,
-        configured.as_deref(),
-    )?;
+    let (state, orig, post_chained) = install_post_commit(center, configured.as_deref())?;
     let chained_value = format_chained(post_chained);
     if configured.as_deref() != Some(chained_value) {
         center
@@ -66,8 +53,6 @@ pub fn install(center: &Center, dir: &Path) -> Result<Value> {
     }
     Ok(said)
 }
-
-type Build = fn(Option<&str>, Option<&str>) -> String;
 
 /// Original hooks may have numbered backups if an earlier install already occupied a name.
 fn chained_original(
@@ -82,15 +67,15 @@ fn chained_original(
                 .and_then(|s| s.strip_prefix('.'))
                 .is_some_and(|s| s.parse::<u64>().is_ok())
     };
-    if let Some(n) = script
-        .lines()
-        .find_map(|line| line.strip_prefix("orig=\"$hook_dir/\""))
-    {
-        let name = n.trim_matches('\'');
-        if valid(name) {
+    if let Some(line) = script.lines().find(|line| line.starts_with("orig=")) {
+        if let Some(name) = line
+            .strip_prefix("orig=\"$hook_dir/\"'")
+            .and_then(|name| name.strip_suffix('\''))
+            .filter(|name| valid(name))
+        {
             return Ok(Some(name.into()));
         }
-        return err("hook", format!("原钩子名称无效：{name}"));
+        return err("hook", "post-commit 未指明有效的原钩子文件名");
     }
     if !chained {
         return Ok(None);
@@ -105,14 +90,12 @@ fn chained_original(
 }
 
 /// Install one hook: returns `(state, backup_name, is_chained)`.
-fn install_one(
+fn install_post_commit(
     center: &Center,
-    name: &str,
-    orig_name: &str,
-    marker: &str,
-    build: Build,
     configured_chained: Option<&str>,
 ) -> Result<(&'static str, Option<String>, bool)> {
+    let (name, orig_name) = (post_commit::HOOK_NAME, post_commit::ORIG_NAME);
+    let header = platform::shell_script(&format!("{}\n", post_commit::MARKER));
     let hooks_dir = center.git.common.join("hooks");
     let hook_path = hooks_dir.join(name);
     let exe = std::env::current_exe()
@@ -128,7 +111,7 @@ fn install_one(
                 return err("hook", text);
             }
             match fs::read(&hook_path) {
-                Ok(bytes) if has_marker(&bytes, marker) => {
+                Ok(bytes) if bytes.starts_with(header.as_bytes()) => {
                     let script = String::from_utf8_lossy(&bytes);
                     let original = chained_original(
                         &hooks_dir,
@@ -136,7 +119,10 @@ fn install_one(
                         orig_name,
                         configured_chained.is_some_and(|cfg| git::hook_is_chained(cfg, name)),
                     )?;
-                    let now = platform::shell_script(&build(exe.as_deref(), original.as_deref()));
+                    let now = platform::shell_script(&post_commit::build_script(
+                        exe.as_deref(),
+                        original.as_deref(),
+                    ));
                     if bytes == now.as_bytes() {
                         return Ok(("existing", None, original.is_some()));
                     }
@@ -148,7 +134,7 @@ fn install_one(
         }
     };
     fs::create_dir_all(&hooks_dir)?;
-    let body = build(exe.as_deref(), orig.as_deref());
+    let body = post_commit::build_script(exe.as_deref(), orig.as_deref());
     let tmp = hooks_dir.join(format!("{name}.aigit-tmp.{}", std::process::id()));
     platform::write_shell_script(&tmp, &body)?;
     // The one that was there steps aside first, and comes back if ours

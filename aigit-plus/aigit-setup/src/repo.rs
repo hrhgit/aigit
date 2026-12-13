@@ -144,10 +144,10 @@ pub fn inspect_center(ctx: &RepoContext) -> CenterState {
 /// 在规划写操作前拒绝不支持的中心，避免把它当作未初始化的仓库重建或清除。
 pub(crate) fn center_for_update(ctx: &RepoContext) -> Result<CenterState> {
     let state = inspect_center(ctx);
-    if state.error == Some("format") {
+    if let Some(code @ ("format" | "db")) = state.error {
         return err(
-            "format",
-            state.problem.unwrap_or_else(|| "不支持的中心格式".into()),
+            code,
+            state.problem.unwrap_or_else(|| "无法读取中心数据".into()),
         );
     }
     Ok(state)
@@ -406,6 +406,7 @@ pub fn map_error_code(raw: Option<&str>) -> &'static str {
         Some("not_a_repo") => "not_a_repo",
         Some("not_initialized") => "not_initialized",
         Some("format") => "format",
+        Some("db") => "db",
         Some("no_branch") => "no_branch",
         Some("plugin_not_found") => "plugin_not_found",
         Some("taken") => "taken",
