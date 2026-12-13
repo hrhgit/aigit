@@ -107,6 +107,14 @@ impl WriteStep {
         }
     }
 
+    /// Remove `path` first so a crash before removing `aigit-index.install`
+    /// never drops the install-pending proof while the journal still exists;
+    /// any orphan left by such a crash is cleared on the next write open.
+    pub(crate) fn clear_for(center: &Center, wd: &WorkDir, path: &Path) -> Result<()> {
+        Self::clear(path)?;
+        wd.clear_settled_index_install(center)
+    }
+
     /// Persist real-index rollback entries onto an existing journal before
     /// modifying `<gitdir>/index`.
     pub(crate) fn record_index(path: &Path, entries: Vec<IndexPathRecord>) -> Result<()> {
@@ -186,7 +194,7 @@ impl WriteStep {
                 return Err(self.unsettled(center, path, &why, at.as_deref()));
             }
         }
-        Self::clear(path)
+        Self::clear_for(center, wd, path)
     }
 
     /// Roll back this step's worktree/index/state writes and clear `path` only
@@ -201,7 +209,7 @@ impl WriteStep {
         let result = self.rollback_inner(center, wd);
         wd.in_step.set(outer);
         result?;
-        Self::clear(path)
+        Self::clear_for(center, wd, path)
     }
 
     /// Reload the latest journal from `path` (including any `index` entries
@@ -291,7 +299,7 @@ impl WriteStep {
     /// change when files match main, and only then clear `mainhook.json`.
     pub(crate) fn finish_checkout(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
         self.finish_checkout_body(center, wd)?;
-        Self::clear(&center.dir.join(MAIN_JOURNAL))
+        Self::clear_for(center, wd, &center.dir.join(MAIN_JOURNAL))
     }
 }
 
@@ -397,7 +405,45 @@ impl WorkDir {
     }
 
     pub(super) fn clear_write_step(&self) -> Result<()> {
-        WriteStep::clear(&self.pending_write())
+        WriteStep::clear(&self.pending_write())?;
+        self.clear_index_install()
+    }
+
+    /// Whether a write journal for this workdir (or a legacy/unreadable
+    /// `mainhook.json` whose target workdir cannot be ruled out) is on disk.
+    fn may_have_pending_journal(&self, center: &Center) -> Result<bool> {
+        match fs::symlink_metadata(self.pending_write()) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if self.state.applying.is_some() {
+            return Ok(true);
+        }
+        let main = center.dir.join(MAIN_JOURNAL);
+        let bytes = match fs::read(&main) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if let Ok(step) = super::compat::parse_write_step(&bytes)
+            && let Some(git_dir) = step.git_dir.as_deref()
+        {
+            return Ok(worktree::same_gitdir(
+                &self.gitdir,
+                &worktree::resolve_gitdir(&center.git.common, git_dir),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Clear any prepared `aigit-index.install` regular file once no pending
+    /// write journal remains for this workdir.
+    pub(super) fn clear_settled_index_install(&self, center: &Center) -> Result<()> {
+        if !self.may_have_pending_journal(center)? {
+            self.clear_index_install()?;
+        }
+        Ok(())
     }
 
     /// Whether `mainhook.json` exists and belongs to this work directory
@@ -435,7 +481,7 @@ impl WorkDir {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 match super::compat::import_applying(self)? {
                     Some(step) => step,
-                    None => return Ok(()),
+                    None => return self.clear_settled_index_install(center),
                 }
             }
             Err(e) => return Err(e.into()),

@@ -1,6 +1,6 @@
 //! Real Git writers on both sides of the snapshot and installation boundary.
 use super::{head, peer_lands, pending_sync, staged};
-use crate::common::{LINES, Lab, Run};
+use crate::common::{LINES, Lab, MAIN, Run};
 use std::fs;
 use std::path::Path;
 
@@ -273,8 +273,274 @@ fn interrupted_install_recovers_only_its_own_lock_and_preserves_an_equal_add() {
         }
         assert!(!gd.join("aigit-index.owner").exists());
         assert!(!gd.join("aigit-apply.json").exists());
+        assert!(
+            !gd.join("aigit-index.install").exists(),
+            "publish-only recovery must clear stale aigit-index.install"
+        );
         lab.quiet(&a, &["sync"]);
         assert_eq!(head(&lab, &a), lab.main());
         assert_eq!(lab.status(&a), "");
     }
+}
+
+#[test]
+fn git_add_lock_race_and_foreign_names_stay_untouched() {
+    let (lab, a, gd) = pending_sync("foreign-names-and-lock");
+    let lock = gd.join("index.lock");
+    let install = gd.join("aigit-index.install");
+
+    // 1) Foreign index.lock without aigit-index.owner + foreign dirs/symlink for our names.
+    fs::write(&lock, "foreign-git-lock").unwrap();
+    fs::create_dir(&install).unwrap();
+    fs::write(install.join("keep.txt"), "foreign-dir-entry").unwrap();
+    let owner = gd.join("aigit-index.owner");
+    fs::create_dir(&owner).unwrap();
+    fs::write(owner.join("keep.txt"), "foreign-owner-dir").unwrap();
+    lab.quiet(&a, &["publish"]);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "foreign-git-lock");
+    assert_eq!(
+        fs::read_to_string(install.join("keep.txt")).unwrap(),
+        "foreign-dir-entry"
+    );
+    assert_eq!(
+        fs::read_to_string(owner.join("keep.txt")).unwrap(),
+        "foreign-owner-dir"
+    );
+    fs::remove_dir_all(&owner).unwrap();
+    fs::remove_dir_all(&install).unwrap();
+    #[cfg(unix)]
+    {
+        let target = lab.root.join("foreign-target.txt");
+        fs::write(&target, "foreign-link-target").unwrap();
+        std::os::unix::fs::symlink(&target, &install).unwrap();
+        lab.quiet(&a, &["publish"]);
+        assert!(
+            fs::symlink_metadata(&install)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "foreign-link-target");
+        fs::remove_file(&lock).unwrap();
+        let blocked = lab.run(&a, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+        assert_eq!(blocked.code, 1, "{}", blocked.out);
+        assert!(
+            fs::symlink_metadata(&install)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "foreign-link-target");
+        fs::remove_file(&install).unwrap();
+        lab.quiet(&a, &["publish"]);
+    }
+    #[cfg(not(unix))]
+    fs::remove_file(&lock).unwrap();
+
+    // 2) After index_before_install, real `git add` takes the index and leaves a foreign lock.
+    let crash = lab.run(
+        &a,
+        &["sync"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_FAILPOINT", "index_before_install"),
+        ],
+        None,
+    );
+    assert_eq!(crash.code, 86);
+    assert!(install.is_file());
+    fs::remove_file(&lock).unwrap();
+    lab.git(&a, &["add", "f.txt"]);
+    fs::write(&lock, "real-git-add").unwrap();
+
+    lab.quiet(&a, &["publish"]);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "real-git-add");
+    assert!(!gd.join("aigit-index.owner").exists());
+    assert!(!gd.join("aigit-apply.json").exists());
+    assert!(!install.exists());
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(staged(&lab, &a, "f.txt").lines().next(), Some("peer"));
+
+    // Subsequent sync where staged f.txt already matches main (empty index records) stays clean.
+    lab.quiet(&a, &["sync"]);
+    assert_eq!(head(&lab, &a), lab.main());
+    assert!(!install.exists());
+    assert!(!lock.exists());
+}
+
+#[test]
+fn interrupted_install_recovery_retry_keeps_proof_until_cleared() {
+    let lab = Lab::new("install-recovery-retry");
+    let repo = lab.repo();
+    lab.write(&repo, ".gitignore", "old.txt\n");
+    lab.write(&repo, "old.txt", "tracked-old\n");
+    lab.git(&repo, &["add", ".gitignore"]);
+    lab.git(&repo, &["add", "-f", "old.txt"]);
+    lab.git(&repo, &["commit", "-qm", "track ignored old.txt"]);
+    lab.quiet(&repo, &["status", "--no-plugins"]);
+    lab.no_follow();
+
+    let (a, b) = (lab.connect("a"), lab.connect("b"));
+    let gd = std::path::PathBuf::from(lab.git(&a, &["rev-parse", "--absolute-git-dir"]));
+    fs::remove_file(b.join("old.txt")).unwrap();
+    peer_lands(&lab, &b, "f.txt", 1);
+
+    let crash = lab.run(
+        &a,
+        &["sync"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_FAILPOINT", "index_before_install"),
+        ],
+        None,
+    );
+    assert_eq!(crash.code, 86);
+    assert!(gd.join("aigit-index.install").is_file());
+
+    // Simulate user taking index after crash and blocking worktree rollback with ignored old.txt.
+    fs::remove_file(gd.join("index.lock")).unwrap();
+    lab.git(&a, &["add", "f.txt"]);
+    lab.git(&a, &["rm", "--cached", "-q", "old.txt"]);
+    lab.write(&a, "old.txt", "keep-ignored\n");
+
+    let blocked = lab.run(&a, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(blocked.code, 1, "{}", blocked.out);
+    assert_eq!(blocked.json["error"], "unfinished_write", "{}", blocked.out);
+    assert!(gd.join("aigit-apply.json").is_file());
+    assert!(
+        gd.join("aigit-index.install").is_file(),
+        "failed recovery retry must keep aigit-index.install proof"
+    );
+    assert_eq!(lab.read(&a, "old.txt"), "keep-ignored\n");
+    assert_eq!(staged(&lab, &a, "f.txt").lines().next(), Some("peer"));
+
+    // Remove the blocker: retry succeeds, preserves user's staged f.txt, and clears install proof.
+    fs::remove_file(a.join("old.txt")).unwrap();
+    lab.quiet(&a, &["publish"]);
+    assert!(!gd.join("aigit-apply.json").exists());
+    assert!(!gd.join("aigit-index.install").exists());
+    assert!(!gd.join("aigit-index.owner").exists());
+    assert_eq!(lab.read(&a, "old.txt"), "tracked-old\n");
+    assert_eq!(staged(&lab, &a, "f.txt").lines().next(), Some("peer"));
+    let st = lab.quiet(&a, &["status", "--no-plugins"]);
+    assert_eq!(st["unfinished_write"], false, "{st}");
+}
+
+#[test]
+fn mainhook_index_before_install_publish_clears_install_and_keeps_foreign_lock() {
+    let lab = Lab::new("mainhook-index-install");
+    let repo = lab.repo();
+    lab.no_follow();
+    peer_lands(&lab, &lab.connect("peer"), "f.txt", 1);
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    let crash = lab.run(
+        &repo,
+        &["status"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_FAILPOINT", "index_before_install"),
+        ],
+        None,
+    );
+    assert_eq!(crash.code, 86);
+    lab.no_follow();
+    let main_gd = repo.join(".git");
+    assert!(lab.data().join("mainhook.json").is_file());
+    assert!(main_gd.join("aigit-index.install").is_file());
+    fs::remove_file(main_gd.join("index.lock")).unwrap();
+    lab.git(&repo, &["add", "f.txt"]);
+    fs::write(main_gd.join("index.lock"), "foreign-main-lock").unwrap();
+
+    lab.quiet(&repo, &["publish"]);
+    assert_eq!(
+        fs::read_to_string(main_gd.join("index.lock")).unwrap(),
+        "foreign-main-lock"
+    );
+    assert!(!lab.data().join("mainhook.json").exists());
+    assert!(!main_gd.join("aigit-index.owner").exists());
+    assert!(!main_gd.join("aigit-index.install").exists());
+    fs::remove_file(main_gd.join("index.lock")).unwrap();
+    assert_eq!(staged(&lab, &repo, "f.txt").lines().next(), Some("peer"));
+}
+
+#[test]
+fn unsettled_recover_and_orphan_install_preserve_commits_and_foreign_lock() {
+    let (lab, a, gd) = pending_sync("unsettled-index-install");
+    let crash = lab.run(
+        &a,
+        &["sync"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_FAILPOINT", "index_before_install"),
+        ],
+        None,
+    );
+    assert_eq!(crash.code, 86);
+    fs::remove_file(gd.join("index.lock")).unwrap();
+    lab.git(&a, &["checkout", "--", "f.txt"]);
+    lab.git(&a, &["merge", "-q", "--no-ff", "-m", "manual merge", MAIN]);
+    lab.write(&a, "committed.txt", "keep-commit\n");
+    lab.git(&a, &["add", "committed.txt"]);
+    lab.git(&a, &["commit", "-qm", "user commit"]);
+    let committed_head = head(&lab, &a);
+    fs::write(gd.join("index.lock"), "foreign-recover-lock").unwrap();
+
+    // Preview before any write command stays read-only: keeps owner, install, journal, foreign lock.
+    let preview = lab.quiet(&a, &["sync", "--recover"]);
+    assert_eq!(preview["executed"], false, "{preview}");
+    assert!(gd.join("aigit-apply.json").is_file());
+    assert!(gd.join("aigit-index.owner").is_file());
+    assert!(gd.join("aigit-index.install").is_file());
+    assert_eq!(
+        fs::read_to_string(gd.join("index.lock")).unwrap(),
+        "foreign-recover-lock"
+    );
+
+    // Direct confirmation clears journal, owner, and install without touching commits or foreign lock.
+    let code = preview["recover"]["code"].as_str().unwrap().to_string();
+    let done = lab.quiet(&a, &["sync", "--recover", &code]);
+    assert_eq!(done["executed"], true, "{done}");
+    assert!(!gd.join("aigit-apply.json").exists());
+    assert!(!gd.join("aigit-index.owner").exists());
+    assert!(!gd.join("aigit-index.install").exists());
+    assert_eq!(
+        fs::read_to_string(gd.join("index.lock")).unwrap(),
+        "foreign-recover-lock"
+    );
+    fs::remove_file(gd.join("index.lock")).unwrap();
+    assert_eq!(head(&lab, &a), committed_head);
+    assert_eq!(lab.read(&a, "committed.txt"), "keep-commit\n");
+
+    // Refused publish on unsettled keeps aigit-index.install until confirmed recover.
+    let (lab2, a2, gd2) = pending_sync("unsettled-publish-keeps-install");
+    assert_eq!(
+        lab2.run(
+            &a2,
+            &["sync"],
+            &[
+                ("AIGIT_NO_RUNNER", "1"),
+                ("AIGIT_FAILPOINT", "index_before_install"),
+            ],
+            None,
+        )
+        .code,
+        86
+    );
+    fs::remove_file(gd2.join("index.lock")).unwrap();
+    lab2.git(&a2, &["checkout", "--", "f.txt"]);
+    lab2.git(&a2, &["merge", "-q", "--no-ff", "-m", "manual merge", MAIN]);
+    let refused = lab2.run(&a2, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(refused.code, 1, "{}", refused.out);
+    assert_eq!(refused.json["error"], "unfinished_write", "{}", refused.out);
+    assert!(gd2.join("aigit-apply.json").is_file());
+    assert!(gd2.join("aigit-index.install").is_file());
+
+    // Orphaned regular aigit-index.install with no journal stays on read-only status,
+    // and is cleared on writing publish.
+    fs::write(gd.join("aigit-index.install"), "orphan").unwrap();
+    let st = lab.quiet(&a, &["status", "--no-plugins"]);
+    assert_eq!(st["unfinished_write"], false, "{st}");
+    assert!(gd.join("aigit-index.install").is_file());
+    lab.quiet(&a, &["publish"]);
+    assert!(!gd.join("aigit-index.install").exists());
 }

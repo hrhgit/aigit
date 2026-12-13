@@ -37,7 +37,7 @@ python3 bench/workdir_upgrade.py \
 | `old_branch_continue_and_rewrite` | 旧版 `merge_head` 中断后：原分支继续提交 `g.txt`；`reset --soft`/`--mixed` 加本地编辑与暂存；分支改写加反向覆盖陷阱；删除原分支 | 原分支续提交与 `reset --soft/--mixed` 下新版拒绝回退并保全现场；预演后再改文件令旧确认码报 `changed`；反向覆盖陷阱下 `reverts` 检出并报 `blocked` 阻止确认，按指引 `git restore --source=<base>` 后才放行并保住主干同伴改动；删分支时 `next=restore_branch` 给出精确提交号 |
 | `new_staged_and_format2_continue` | 旧版初始化仓库升级新版后的暂存保护与格式 2 证据 | `HEAD=base`、索引 `mine`、工作区 `base` 时同伴落同路径，自动跟随与 `sync` 均阻挡且 `:f.txt` 仍可读出 `mine`；新版 `format=2`（带 `ref_to`）在 `merge_head`+续提交下自动按第一父证为 `done`，直接 `reset --hard` + `--no-ff` 手动合并的反向陷阱被 `sync --recover` 拦截 |
 | `new_to_old_rollback_and_return` | 新版同时存在 4 类未结现场（`ref_recorded`、`index_before_install`、`following(failed)`、`mainhook.json(ref_recorded)`）→ 退回前审计阻挡 → 新版结清 → 旧版再接/发布/落地/主检出提交 → 换回新版 | 未结日志期间**绝不调用旧版写命令**；审计列出全部 `main_journal`/`work_journal`/`index_lock_owner`/`stale_index_install`/`following`/`merging` 证据；用新版结清且复审 `rollback_ready=true` 后，旧版可安全 `connect`/`sync`/`publish`/`land` 与主检出提交，换回新版后主干保留各阶段全部文件且无反向覆盖 |
-| `stale_index_install_gate` | 新版 `index_before_install` 仅靠 `publish` 恢复后的退回门禁反例 | 验证 `status` 已显示 `unfinished_write=false` 但 `<gitdir>/aigit-index.install` 仍残留时，退回前审计仍拦截（`stale_index_install`）；经新版 `sync` 消耗并清除后再退回旧版与换回新版均正常 |
+| `stale_index_install_gate` | 新版 `index_before_install` 中断后仅用 `publish` 恢复 | 确认准备文件已清、重复发布仍可退回，旧版随后落地、新版接回，主干内容正确 |
 
 ## 实测发现的不安全切换边界（仅报告，不改产品/旧版）
 
@@ -51,9 +51,7 @@ python3 bench/workdir_upgrade.py \
 2. **新版未结 `aigit.followCommand`（`following`）时直接退回旧版**：
    - 新版半写失败后保留 `following`（带 `failed=true`）并拒绝 `publish`（`stale_follow`）。若未先用新版 `sync` 结清就切回旧版，旧版 `publish` 忽略 `failed` 字段、清掉 `following` 并直接把已半写入的同伴文件当作本目录改动发布出去。
    - **规避**：退回前审计必须要求所有工作树 `status` 中 `following` 与 `merging` 均为 `null`。
-3. **新版 `index_before_install` 仅经 `publish` 恢复后残留 `aigit-index.install`**：
-   - `WriteStep::clear` 只删 `aigit-apply.json`，不删 `<gitdir>/aigit-index.install`。此时新版 `status` 报 `unfinished_write=false`，若此时退回旧版并由旧版执行同 HEAD `abandon` 且在 `abandon_after_ref` 中断，再升回新版时 `index_entries_settled` 会因旧残留的 `aigit-index.install` 误判 `not_started`，回退工作区把已放弃编辑重新写回并使改动保持打开。
-   - **规避**：退回前审计必须检查每个工作树 `<gitdir>/aigit-index.install` 与 `aigit-index.owner` 不存在；若存在，用新版执行一次落盘索引的 `sync`（或在确认无任何未结日志后清理该残留文件）再退回。
+3. **索引安装准备文件**。旧实现只清写盘记录，`status` 显示已完成时仍可能留下 `aigit-index.install`。新版用 `publish` 恢复也会收尾。演练仍检查每个工作树的交接文件，以免带未完成的操作退回旧版。
 4. **旧版格式-0 记录遇 `reset --hard <from>` 后直接 `git merge --no-ff refs/aigit/main` 且改回 `f.txt`**：
    - 因旧版 `aigit-apply.json` 无 `ref_to`，新版 `compat::legacy_verdict` 对 `parents == [step.from, step.to]` 放行 `Done`（未核对 `Aigit-Catch-Up` trailer 或 `from` 是否本应快进），会把手工 `--no-ff` 合并误判为已完成并允许后续发布反向覆盖 `f.txt`。格式-2 记录无此问题（`ref_verdict` 严格验 `ref_to` 的第一父链）。
 5. **跨路径切换时的 `.git/hooks/post-commit` 硬编码路径**：

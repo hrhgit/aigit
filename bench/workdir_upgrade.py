@@ -511,27 +511,26 @@ def case_new_to_old_rollback_and_return(ctx: Ctx) -> dict[str, Any]:
 
 
 def case_stale_index_install_gate(ctx: Ctx) -> dict[str, Any]:
-    """Negative control: `index_before_install` + `publish` leaves `aigit-index.install`."""
+    """`index_before_install` + `publish` must retire `aigit-index.install`."""
     repo, a, b = init_repo(ctx, "s5_inst", ctx.new_bin)
     peer_land_f(ctx, ctx.new_bin, b, "peer")
     ctx.new(a, ["sync"], {"AIGIT_FAILPOINT": "index_before_install"}, 86)
     ctx.new(a, ["publish"])
     st = ctx.new(a, ["status", "--no-plugins"])
     install_file = ctx.gitdir(a) / "aigit-index.install"
-    check(st.get("unfinished_write") is False and install_file.is_file(),
-          f"expected clean status with stale aigit-index.install: {st}")
+    check(st.get("unfinished_write") is False and not install_file.exists(),
+          f"publish did not retire the prepared index: {st}")
     audit1 = audit_pre_rollback(ctx, repo)
-    check(not audit1["rollback_ready"] and [x["kind"] for x in audit1["blockers"]] == ["stale_index_install"],
-          f"audit did not catch stale_index_install: {audit1}")
-    ctx.new(a, ["sync"])
+    check(audit1["rollback_ready"], f"publish left rollback blockers: {audit1}")
+    ctx.new(a, ["publish"])
     audit2 = audit_pre_rollback(ctx, repo)
-    check(audit2["rollback_ready"] and not install_file.exists(), f"NEW sync did not clear install: {audit2}")
+    check(audit2["rollback_ready"], f"repeated recovery changed readiness: {audit2}")
     ctx.write_and_land(ctx.old_bin, a, "old_after_inst.txt", "ok-old\n")
     ctx.new(a, ["sync"])
     ctx.assert_main(repo, {"f.txt": "peer", "old_after_inst.txt": "ok-old"})
-    return {"steps": ["index_before_install+publish:caught_stale_index_install",
-                      "new_sync:cleared->old_land->new_sync"],
-            "evidence": {"blocked_audit": audit1, "cleared_audit": audit2}}
+    return {"steps": ["index_before_install+publish:ready",
+                      "repeat_publish->old_land->new_sync"],
+            "evidence": {"first_audit": audit1, "repeat_audit": audit2}}
 
 
 ALL_CASES: list[tuple[str, Callable[[Ctx], dict[str, Any]]]] = [

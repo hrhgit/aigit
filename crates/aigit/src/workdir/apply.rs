@@ -148,8 +148,13 @@ impl WorkDir {
     /// An interrupted git command may have left an unrelated index.lock.
     pub(super) fn recover_index_lock(&self) -> Result<()> {
         let witness = self.gitdir.join(WITNESS);
-        if witness.try_exists()? {
-            IndexLock::identify(&witness)?.release()?;
+        if let Some(id) = regular_id(&witness) {
+            IndexLock {
+                path: witness.with_file_name("index.lock"),
+                witness,
+                id,
+            }
+            .release()?;
         }
         Ok(())
     }
@@ -158,7 +163,17 @@ impl WorkDir {
     /// journaled index. If it is still here, not even a matching entry can
     /// have come from that operation. Keep this proof across rollback retries.
     pub(super) fn index_install_pending(&self) -> Result<bool> {
-        Ok(self.gitdir.join(INSTALL).try_exists()?)
+        is_regular_file(&self.gitdir.join(INSTALL))
+    }
+
+    /// Remove our prepared index copy when it is a regular file. Never deletes
+    /// a foreign directory or symlink that happens to share the name.
+    pub(super) fn clear_index_install(&self) -> Result<()> {
+        let prepared = self.gitdir.join(INSTALL);
+        if !is_regular_file(&prepared)? {
+            return Ok(());
+        }
+        remove_if_exists(&prepared)
     }
 }
 
@@ -174,6 +189,33 @@ struct IndexLock {
     witness: PathBuf,
     path: PathBuf,
     id: FileIdentity,
+}
+
+fn is_regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn ensure_replaceable_regular(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => err(
+            "git",
+            format!("{} 不是普通文件，无法安全替换", path.display()),
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
 }
 
 fn regular_id(path: &Path) -> Option<FileIdentity> {
@@ -222,10 +264,9 @@ impl IndexLock {
             return Ok(());
         }
         if regular_id(&self.path) == Some(self.id) {
-            fs::remove_file(&self.path)?;
+            remove_if_exists(&self.path)?;
         }
-        fs::remove_file(&self.witness)?;
-        Ok(())
+        remove_if_exists(&self.witness)
     }
 }
 
@@ -435,10 +476,10 @@ impl IndexCopy {
         hash_len: usize,
         journal: Option<&Path>,
     ) -> Result<()> {
-        if journal.is_none() && wd.index_install_pending()? {
+        if journal.is_none() {
             // A previous aborted step has been settled; this forward move
             // has no journal and must not inherit its unused preparation.
-            fs::remove_file(wd.gitdir.join(INSTALL))?;
+            wd.clear_index_install()?;
         }
         self.update(wd, records, hash_len)?;
         test_pause("before_index_write");
@@ -478,6 +519,7 @@ impl IndexCopy {
             // Under aigit-work.lock the previous step has been settled before
             // a new forward write. Replace its unused preparation, if any.
             let prepared = wd.gitdir.join(INSTALL);
+            ensure_replaceable_regular(&prepared)?;
             fs::rename(&self.path, &prepared)?;
             WriteStep::record_index(path, records.to_vec())?;
             failpoint("index_before_install");

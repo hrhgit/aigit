@@ -302,7 +302,8 @@ fn execute(center: &Center, wd: &mut WorkDir, s: &Scene, code: &str) -> Result<(
     s.step.drop_stale_merging(wd)?;
     wd.state.index.clear();
     wd.save()?;
-    WriteStep::clear(&s.path)?;
+    wd.recover_index_lock()?;
+    WriteStep::clear_for(center, wd, &s.path)?;
     let mut done = scene_json(s);
     done["backup"] = dir.to_string_lossy().into();
     Ok(executed(done, false))
