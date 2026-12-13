@@ -170,7 +170,7 @@ fn w20_caught_up_shift_handles_chmod_adjacent_deletions_and_symlink_type_change(
     scene.write("b", "sym.txt", &lines20);
     scene.write("b", "target.txt", "tgt\n");
     scene.aigit_quiet(&b, &["land", "-m", "base20", "--no-wait"]);
-    scene.aigit_quiet(&scene.repo, &["queue", "run"]);
+    scene.settle();
     scene.aigit_quiet(&b, &["sync"]);
     scene.aigit_quiet(&scene.dir("a"), &["sync"]);
     scene.session_start("a", "s1");
@@ -187,7 +187,7 @@ fn w20_caught_up_shift_handles_chmod_adjacent_deletions_and_symlink_type_change(
     scene.write("b", "del.txt", &del1);
     scene.write("b", "sym.txt", &lines20.replace("line-18\n", "sym-18\n"));
     scene.aigit_quiet(&b, &["land", "-m", "step1", "--no-wait"]);
-    scene.aigit_quiet(&scene.repo, &["queue", "run"]);
+    scene.settle();
     scene.aigit_quiet(&b, &["sync"]);
 
     // Step 2: chmod +x f.txt only, delete line 5 of del.txt, turn sym.txt into symlink.
@@ -202,8 +202,16 @@ fn w20_caught_up_shift_handles_chmod_adjacent_deletions_and_symlink_type_change(
     fs::remove_file(b.join("sym.txt")).unwrap();
     std::os::unix::fs::symlink("target.txt", b.join("sym.txt")).unwrap();
     scene.aigit_quiet(&b, &["land", "-m", "step2", "--no-wait"]);
-    scene.aigit_quiet(&scene.repo, &["queue", "run"]);
+    scene.settle();
 
+    // A concurrent walker can own spread.lock when `queue run` returns.
+    // Check the second step is visible before testing the position mapping.
+    let a = scene.dir("a");
+    assert_eq!(fs::read_to_string(a.join("del.txt")).unwrap(), del2);
+    assert_eq!(
+        fs::read_link(a.join("sym.txt")).unwrap(),
+        PathBuf::from("target.txt")
+    );
     scene.prompt("a", "s1");
     let st = scene.state("a");
     let note = st["inbox"]["notes"]
