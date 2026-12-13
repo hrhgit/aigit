@@ -4,7 +4,7 @@
 
 use super::config::Config;
 use super::conflict;
-use super::deliver::{self, refresh};
+use super::delivery;
 use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::landing;
@@ -188,7 +188,7 @@ fn deliver_after_tool(
     for warn in main_warnings {
         state.queue_unattached_note(agent, warn.clone());
     }
-    deliver::say_read(
+    delivery::hook::say_read(
         state,
         call.carry(),
         call.event,
@@ -235,7 +235,7 @@ fn resolve_after_tool_snapshot(
         snap = call.aigit.status().ok().map(|v| Snapshot::from(&v));
     }
     if let Some(snap) = &snap {
-        refresh(state, &call.place, &call.aigit, snap);
+        delivery::refresh::refresh(state, &call.place, &call.aigit, snap);
         conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
     }
     (snap, fast_head)

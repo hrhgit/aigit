@@ -1,0 +1,356 @@
+use super::*;
+use crate::contract::{HookEvent, Moment, TurnEnd, TurnOutcome};
+use crate::core::delivery::hook::{say, say_visitor};
+use crate::core::delivery::note::{CORE, MAIN, TELL};
+use crate::core::delivery::premise::Wait;
+use crate::core::delivery::{turn, wake};
+use crate::core::peer::{PeerActivity, PeerMeta};
+use serde_json::Value;
+
+fn event() -> HookEvent {
+    HookEvent {
+        host: "demo".into(),
+        moment: Moment::AfterTool,
+        hook_name: "demo".into(),
+        session: Some("s1".into()),
+        subagent: None,
+        cwd: None,
+        tool: None,
+        turn_end: None,
+        raw: Value::Null,
+    }
+}
+
+fn loud(ticket: Option<&Ticket>) -> Carry<'_> {
+    Carry {
+        replies: ReplyCapabilities {
+            context: true,
+            ..ReplyCapabilities::default()
+        },
+        ticket,
+    }
+}
+
+fn peer(id: &str, dir: &str) -> Note {
+    let mut w = Note::new(
+        CORE,
+        &format!("peer:{id}"),
+        false,
+        vec!["f.txt".into()],
+        "".into(),
+    );
+    w.keep = true;
+    w.peer = Some(PeerMeta {
+        change: id.into(),
+        dir: Some(dir.into()),
+        dir_gone: false,
+        activity: PeerActivity::Active,
+    });
+    w
+}
+
+fn edit(s: &mut DirState, carry: Carry<'_>) -> Reply {
+    say(s, carry, &event(), MAIN, &["f.txt".into()], Wait::default)
+}
+
+/// What `Receipt::confirm` does to each note it finds, in memory.
+fn confirm_all(s: &mut DirState, ticket: &Ticket) {
+    let session_gen = s.session.session_gen;
+    for w in &mut s.inbox.notes {
+        if let Some(p) = w.pending.take_if(|p| p.id == ticket.id) {
+            assert!(p.can_confirm(w, session_gen));
+            w.apply_delivered(&p.told, p.whole, 1);
+        }
+    }
+    s.tidy();
+}
+
+#[test]
+fn merged_peer_notes_wait_for_the_receipt_and_are_not_said_twice_in_flight() {
+    let mut s = DirState::fresh("/wt/me");
+    s.put(peer("11111111aaaa", "/wt/a"), false);
+    s.put(peer("22222222bbbb", "/wt/b"), false);
+    let ticket = Ticket::new();
+    let got = edit(&mut s, loud(Some(&ticket)));
+    assert!(matches!(&got, Reply::Context { text } if text.contains("a、b")));
+    for w in &s.inbox.notes {
+        assert!(!w.finished() && w.due == ["f.txt"], "{w:?}");
+        assert_eq!(
+            w.pending.as_ref().map(|p| p.told.clone()),
+            Some(vec!["f.txt".to_string()])
+        );
+    }
+    assert_eq!(ticket.marked.borrow().len(), 2);
+    let other = Ticket::new();
+    assert_eq!(edit(&mut s, loud(Some(&other))), Reply::Nothing);
+    confirm_all(&mut s, &ticket);
+    for w in &s.inbox.notes {
+        assert!(
+            w.told == ["f.txt"] && w.due.is_empty() && w.said.is_some(),
+            "{w:?}"
+        );
+    }
+    assert_eq!(edit(&mut s, loud(None)), Reply::Nothing);
+}
+
+#[test]
+fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
+    let mut s = DirState::fresh("/w");
+    s.put(
+        Note::new(CORE, "k", false, vec!["f.txt".into()], "话".into()),
+        false,
+    );
+    let ticket = Ticket::new();
+    assert_ne!(edit(&mut s, loud(Some(&ticket))), Reply::Nothing);
+    assert!(s.inbox.notes[0].in_flight(now()));
+    s.inbox.notes[0].pending.as_mut().unwrap().pid = 0;
+    assert!(!s.inbox.notes[0].in_flight(now()), "nobody left to confirm");
+    s.inbox.notes[0].pending.as_mut().unwrap().pid = std::process::id();
+    s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
+    assert!(!s.inbox.notes[0].in_flight(now()), "overdue");
+    // Said again from `due`, now directly.
+    let again = say(&mut s, loud(None), &event(), MAIN, &[], Wait::default);
+    assert!(matches!(&again, Reply::Context { text } if text.contains("话")));
+    // Said in full: a finished core note is tidied away.
+    assert!(s.note(CORE, "k").is_none(), "{:?}", s.inbox.notes);
+}
+
+#[test]
+fn a_changed_note_does_not_match_its_receipt() {
+    let mut s = DirState::fresh("/w");
+    s.put(Note::new(CORE, "k", true, vec![], "办这件".into()), false);
+    s.inbox.notes[0].due_next_turn = true;
+    let ticket = Ticket::new();
+    let mut ev = event();
+    ev.moment = Moment::TurnStart;
+    assert_ne!(
+        say(&mut s, loud(Some(&ticket)), &ev, MAIN, &[], Wait::default),
+        Reply::Nothing
+    );
+    let pending = s.inbox.notes[0].pending.clone().unwrap();
+    assert!(pending.whole && !s.inbox.notes[0].finished());
+    s.inbox.notes[0].text = "办另一件".into();
+    assert_ne!(pending.of, fingerprint(&s.inbox.notes[0]));
+    assert!(!s.inbox.notes[0].in_flight(now()));
+}
+
+#[test]
+fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
+    let mut s = DirState::fresh("/wt/me");
+    let mut w = peer("11111111aaaa", "/wt/a");
+    w.paths = vec!["f.txt".into(), "g.txt".into()];
+    s.put(w, false);
+
+    // Control: live external receipt keeps f.txt in flight and blocks duplicate delivery.
+    let ticket = Ticket::new();
+    let got = edit(&mut s, loud(Some(&ticket)));
+    assert!(matches!(&got, Reply::Context { text } if text.contains("f.txt")));
+    assert!(s.inbox.notes[0].in_flight(now()));
+    assert_eq!(edit(&mut s, loud(None)), Reply::Nothing);
+
+    // Simulate expired receipt, then native delivery of f.txt while g.txt remains untold.
+    s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
+    let native = edit(&mut s, loud(None));
+    assert!(matches!(&native, Reply::Context { text } if text.contains("f.txt")));
+    let note = s.note(CORE, "peer:11111111aaaa").expect("peer note kept");
+    assert_eq!(note.told, vec!["f.txt"]);
+    assert!(note.due.is_empty());
+    assert!(
+        note.pending.is_none(),
+        "native peer delivery must clear expired pending receipt: {note:?}"
+    );
+    // Remaining file g.txt still delivers normally.
+    let next = say(
+        &mut s,
+        loud(None),
+        &event(),
+        MAIN,
+        &["g.txt".into()],
+        Wait::default,
+    );
+    assert!(matches!(&next, Reply::Context { text } if text.contains("g.txt")));
+}
+
+#[test]
+fn premise_move_invalidates_inflight_receipt_and_same_premise_preserves_it() {
+    let mut s = DirState::fresh("/w");
+    s.repo.main = Some("m1".into());
+    let mut w = Note::new(TELL, "tests", true, vec![], "请修测试".into());
+    w.since = now();
+    w.due_next_turn = true;
+    w.premise_mut().main = Some("m1".into());
+    s.inbox.notes.push(w);
+
+    let mut turn_start = event();
+    turn_start.moment = Moment::TurnStart;
+    let ticket = Ticket::new();
+    assert_ne!(
+        say(
+            &mut s,
+            loud(Some(&ticket)),
+            &turn_start,
+            MAIN,
+            &[],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+    assert!(s.inbox.notes[0].pending.is_some());
+
+    // Control: re-confirming the SAME premise (moved == false) preserves the live in-flight receipt.
+    assert_eq!(
+        s.confirm(TELL, "tests", None, Some("m1".into())),
+        Some(true)
+    );
+    assert!(s.inbox.notes[0].pending.is_some());
+    assert!(s.inbox.notes[0].in_flight(now()));
+    assert_eq!(
+        say(&mut s, loud(None), &turn_start, MAIN, &[], Wait::default),
+        Reply::Nothing
+    );
+
+    // Moving premise to m2 changes fingerprint, so the old receipt can never confirm:
+    // in-flight state must clear immediately so the updated todo can be delivered.
+    s.repo.main = Some("m2".into());
+    assert_eq!(
+        s.confirm(TELL, "tests", None, Some("m2".into())),
+        Some(true)
+    );
+    assert!(
+        s.inbox.notes[0].pending.is_none(),
+        "obsolete pending receipt must be cleared when premise moves"
+    );
+    assert!(!s.inbox.notes[0].in_flight(now()));
+    let delivered = say(&mut s, loud(None), &turn_start, MAIN, &[], Wait::default);
+    assert!(matches!(&delivered, Reply::Context { text } if text.contains("请修测试")));
+}
+
+#[test]
+fn stale_session_gen_pending_does_not_block_current_session_delivery() {
+    let mut s = DirState::fresh("/w");
+    s.session.session_gen = 1;
+    let mut w = Note::new(CORE, "k", true, vec![], "办这件".into());
+    w.due_next_turn = true;
+    s.inbox.notes.push(w);
+
+    let mut turn_start = event();
+    turn_start.moment = Moment::TurnStart;
+    let ticket = Ticket::new();
+    assert_ne!(
+        say(
+            &mut s,
+            loud(Some(&ticket)),
+            &turn_start,
+            MAIN,
+            &[],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+
+    // Control: same session generation keeps the todo in flight across hook, turn, and wake.
+    assert_eq!(
+        say(&mut s, loud(None), &turn_start, MAIN, &[], Wait::default),
+        Reply::Nothing
+    );
+    assert!(wake::pick_todos(&s, |_| true, Wait::default(), now()).is_none());
+
+    // If session_gen advances, the old receipt can never confirm and must not block delivery.
+    s.session.session_gen = 2;
+    assert!(wake::pick_todos(&s, |_| true, Wait::default(), now()).is_some());
+
+    let mut stop = event();
+    stop.moment = Moment::TurnEnd;
+    stop.turn_end = Some(TurnEnd {
+        outcome: TurnOutcome::Normal,
+        background: Some(false),
+        can_continue: true,
+        continued: false,
+    });
+    let mut s_turn = s.clone();
+    let cont_caps = ReplyCapabilities {
+        continue_turn: true,
+        ..ReplyCapabilities::default()
+    };
+    assert!(matches!(
+        turn::hand_over(&mut s_turn, cont_caps, &stop, |_| true, Wait::default()),
+        Reply::Continue { reason } if reason.contains("办这件")
+    ));
+
+    let delivered = say(&mut s, loud(None), &turn_start, MAIN, &[], Wait::default);
+    assert!(
+        matches!(&delivered, Reply::Context { text } if text.contains("办这件")),
+        "stale session_gen pending must not block current session: {delivered:?}"
+    );
+}
+
+#[test]
+fn premise_move_invalidates_wake_lease_while_same_premise_preserves_it() {
+    let mut s = DirState::fresh("/w");
+    s.repo.main = Some("m1".into());
+    let mut w = Note::new(TELL, "tests", true, vec![], "请修测试".into());
+    w.since = now();
+    w.premise_mut().main = Some("m1".into());
+    s.inbox.notes.push(w);
+
+    let at = now();
+    let (idx, _) = wake::pick_todos(&s, |_| true, Wait::default(), at).expect("picked");
+    wake::mark_waking(&mut s, &idx, at + 30);
+    let picked = wake::snapshot_picked(&s, &idx);
+
+    // Control: confirming the same premise (moved == false) keeps the live wake lease
+    // so concurrent wake skips it and the lease still settles it.
+    let mut same = s.clone();
+    assert_eq!(
+        same.confirm(TELL, "tests", None, Some("m1".into())),
+        Some(true)
+    );
+    assert!(same.inbox.notes[0].is_waking(at));
+    assert!(wake::pick_todos(&same, |_| true, Wait::default(), at).is_none());
+    wake::finish_picked(&mut same, &picked, at);
+    assert!(same.note(TELL, "tests").unwrap().finished());
+
+    // Premise moved to m2: old wake lease cannot match new fingerprint, so it clears
+    // immediately, stale wake settlement ignores it, and wake can pick it again.
+    s.repo.main = Some("m2".into());
+    assert_eq!(
+        s.confirm(TELL, "tests", None, Some("m2".into())),
+        Some(true)
+    );
+    assert!(s.inbox.notes[0].waking_until.is_none());
+    wake::finish_picked(&mut s, &picked, at);
+    wake::defer_picked(&mut s, &picked);
+    let note = s.note(TELL, "tests").unwrap();
+    assert!(!note.finished() && !note.wake_unconfirmed);
+    assert!(wake::pick_todos(&s, |_| true, Wait::default(), at).is_some());
+}
+
+#[test]
+fn say_visitor_respects_live_receipt_and_ignores_stale_session_gen() {
+    let mut s = DirState::fresh("/w");
+    s.session.session_gen = 1;
+    s.put(
+        Note::new(TELL, "k", false, vec!["f.txt".into()], "注意 f".into()),
+        false,
+    );
+    let ticket = Ticket::new();
+    assert_ne!(edit(&mut s, loud(Some(&ticket))), Reply::Nothing);
+
+    let ctx = ReplyCapabilities {
+        context: true,
+        ..ReplyCapabilities::default()
+    };
+    // Control: live receipt in the current session_gen suppresses duplicate visitor delivery.
+    assert_eq!(
+        say_visitor(&s, ctx, &["f.txt".into()], Wait::default),
+        Reply::Nothing
+    );
+
+    // After session_gen moves on, the stale receipt cannot confirm and does not block visitor delivery.
+    s.session.session_gen = 2;
+    let got = say_visitor(&s, ctx, &["f.txt".into()], Wait::default);
+    assert!(
+        matches!(&got, Reply::Context { text } if text.contains("注意 f")),
+        "stale session_gen receipt must not block visitor delivery: {got:?}"
+    );
+}

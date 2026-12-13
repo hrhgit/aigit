@@ -1,6 +1,14 @@
-use super::*;
-use crate::contract::{Moment, ReplyCapabilities};
-use crate::core::note::{CORE, MAIN, PerFile};
+use super::hook::{say, say_read, say_visitor};
+use super::note::{CORE, MAIN, Note, PerFile, TELL};
+use super::premise::{Wait, stale_suffix};
+use super::refresh::is_publish_settled;
+use super::select;
+use super::wake;
+use crate::contract::{HookEvent, Moment, Reply, ReplyCapabilities};
+use crate::core::run::now;
+use crate::core::snapshot::Snapshot;
+use crate::core::state::DirState;
+use crate::core::texts;
 use serde_json::json;
 
 fn caps(can_carry: bool) -> ReplyCapabilities {
@@ -42,7 +50,7 @@ fn per_file_note_names_only_touched_and_due_files() {
         "k",
         false,
         paths.clone(),
-        super::super::texts::fill_at(template, &paths, &Default::default()),
+        texts::fill_at(template, &paths, &Default::default()),
     );
     w.per_file = Some(PerFile {
         template: template.into(),
@@ -280,7 +288,7 @@ fn once_plain_note_finishes_all_paths_on_first_delivery() {
 
 #[test]
 fn truncated_handover_only_finishes_notices_in_the_message() {
-    use crate::core::{handover, reverted, snapshot::RevertedItem};
+    use crate::core::{reverted, snapshot::RevertedItem};
     let mut state = DirState::fresh("work");
     reverted::notify(&mut state, &[], 0);
     let items = (0..20)
@@ -294,7 +302,8 @@ fn truncated_handover_only_finishes_notices_in_the_message() {
         .collect::<Vec<_>>();
     reverted::notify(&mut state, &items, items.len());
     let mut told = std::collections::BTreeSet::new();
-    while let Some((indices, text)) = handover::pick_todos(&state, |_| true, Default::default(), 1)
+    while let Some((indices, text)) =
+        select::pick_todos(&state, |_| true, Default::default(), 1, false)
     {
         assert!(indices.len() < 20);
         for i in &indices {
@@ -302,8 +311,8 @@ fn truncated_handover_only_finishes_notices_in_the_message() {
             assert!(text.contains(&format!("git show {}", key.rsplit(':').next().unwrap())));
             assert!(told.insert(key.clone()));
         }
-        let picked = handover::snapshot_picked(&state, &indices);
-        handover::finish_picked(&mut state, &picked, 1);
+        let picked = wake::snapshot_picked(&state, &indices);
+        wake::finish_picked(&mut state, &picked, 1);
     }
     assert_eq!(told.len(), 20);
     assert!(state.inbox.notes.is_empty());
@@ -482,4 +491,84 @@ fn idle_without_work_is_false_while_task_hold_is_open() {
         until: 10_000,
     });
     assert!(!s.is_idle_without_work(None, 5000, || 1800));
+}
+
+#[test]
+fn due_next_turn_todo_waits_while_premise_unconfirmed_and_delivers_once_confirmed() {
+    let mut s = DirState::fresh("/w");
+    s.repo.main = Some("m2".into());
+    let mut w = Note::new(TELL, "tests", true, vec!["f.txt".into()], "请修测试".into());
+    w.since = now();
+    w.due_next_turn = true;
+    w.premise_mut().main = Some("m1".into());
+    w.premise_mut().checking = Some(now());
+    s.inbox.notes.push(w);
+
+    let wait = || Wait {
+        confirm: 60,
+        check: 600,
+    };
+    let mut turn_start = event();
+    turn_start.moment = Moment::TurnStart;
+
+    // While `--checking` (and within `checkWait`), TurnStart must NOT deliver it prematurely.
+    assert_eq!(
+        say(&mut s, caps(true), &turn_start, MAIN, &[], wait),
+        Reply::Nothing
+    );
+    let held = s.note(TELL, "tests").expect("todo remains held");
+    assert!(!held.finished() && held.due_next_turn);
+
+    // Control: once the teller confirms the new main, TurnStart delivers it cleanly without stale suffix.
+    assert_eq!(
+        s.confirm(TELL, "tests", None, Some("m2".into())),
+        Some(true)
+    );
+    let got = text(say(&mut s, caps(true), &turn_start, MAIN, &[], wait));
+    assert_eq!(got, "aigit 转交：请修测试");
+    assert!(s.note(TELL, "tests").unwrap().finished());
+}
+
+#[test]
+fn say_visitor_checks_premise_lazily_only_on_matching_files() {
+    let mut s = DirState::fresh("/w");
+    s.repo.main = Some("m2".into());
+    let mut w = Note::new(TELL, "n", false, vec!["a.rs".into()], "注意 a".into());
+    w.since = now();
+    w.premise_mut().main = Some("m1".into());
+    s.inbox.notes.push(w);
+
+    let mut wait_calls = 0usize;
+    assert_eq!(
+        say_visitor(&s, caps(true), &["unrelated.rs".into()], || {
+            wait_calls += 1;
+            Wait {
+                confirm: 60,
+                check: 600,
+            }
+        }),
+        Reply::Nothing
+    );
+    assert_eq!(
+        wait_calls, 0,
+        "unrelated visitor write must not load wait config"
+    );
+
+    // Matching file while unconfirmed waits; with zero wait delivers with stale suffix.
+    assert_eq!(
+        say_visitor(&s, caps(true), &["a.rs".into()], || {
+            wait_calls += 1;
+            Wait {
+                confirm: 60,
+                check: 600,
+            }
+        }),
+        Reply::Nothing
+    );
+    assert_eq!(wait_calls, 1);
+    let got = text(say_visitor(&s, caps(true), &["a.rs".into()], Wait::default));
+    assert!(
+        got.contains("注意 a") && got.contains(texts::MAYBE_STALE_MAIN),
+        "{got}"
+    );
 }

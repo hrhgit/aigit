@@ -38,7 +38,7 @@ fn is_active_alarm_todo(
         && !w.finished()
         && !super::reverted::is_note(w)
         && !landing::is_stale_landing_note(w, view)
-        && !super::deliver::is_stale_publish_failed(w, publish_settled)
+        && !super::delivery::refresh::is_stale_publish_failed(w, publish_settled)
         && !landing::is_suppressed_by_main_conflict(state, w)
 }
 

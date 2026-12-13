@@ -4,7 +4,7 @@
 
 use super::alarms;
 use super::config::Config;
-use super::deliver;
+use super::delivery;
 use super::hold;
 use super::hook::{Call, record_agent_head, snapshot_now};
 use super::landing;
@@ -375,7 +375,7 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
     state.session.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
     if state.session.reminded.as_deref() == Some(session.as_str()) {
-        return Ok(deliver::say(
+        return Ok(delivery::hook::say(
             state,
             call.carry(),
             call.event,
@@ -391,7 +391,7 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
         return Ok(Reply::Nothing);
     }
     if let Reply::Context { text } =
-        deliver::say(state, call.carry(), call.event, &agent, &[], || {
+        delivery::hook::say(state, call.carry(), call.event, &agent, &[], || {
             Config::load_for(&call.place).wait
         })
     {

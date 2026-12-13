@@ -8,7 +8,7 @@
 use super::alarms;
 use super::caught_up;
 use super::config::Config;
-use super::deliver;
+use super::delivery::refresh;
 use super::footprint::{self, Footprint};
 use super::hold;
 use super::landing;
@@ -54,7 +54,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let views = fetch_kernel_views(&place, &states, fast_plugin, read_at);
     let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
     let settled_of = |s: &DirState| {
-        s.has_publish_failed() && deliver::probe_dir_publish_settled(Path::new(&s.dir))
+        s.has_publish_failed() && refresh::probe_dir_publish_settled(Path::new(&s.dir))
     };
     let entries: Vec<DirReport> = if fast_plugin {
         states
@@ -239,7 +239,7 @@ fn undelivered(
     for w in &s.inbox.notes {
         if w.finished()
             || landing::is_stale_landing_note(w, view)
-            || deliver::is_stale_publish_failed(w, publish_settled)
+            || refresh::is_stale_publish_failed(w, publish_settled)
         {
             continue;
         }

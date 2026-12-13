@@ -92,7 +92,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 ## `aigit agent status`、`install`、`uninstall`
 
-- `status` 只读状态文件，不逐目录起 `aigit status`（仅对仍挂着 `publish-failed` 的目录用 `deliver::probe_dir_publish_settled` 现查一次，人手修好且无事件时立即不再报出或触发 `session_ended`）；沉默时长统一按开始读状态那一刻的时间（`read_at`）计算，不把 `status` 自己跑的时间算进去。`AIGIT_IN_PLUGIN_STATUS=1` 下跳过
+- `status` 只读状态文件，不逐目录起 `aigit status`（仅对仍挂着 `publish-failed` 的目录用 `delivery::refresh::probe_dir_publish_settled` 现查一次，人手修好且无事件时立即不再报出或触发 `session_ended`）；沉默时长统一按开始读状态那一刻的时间（`read_at`）计算，不把 `status` 自己跑的时间算进去。`AIGIT_IN_PLUGIN_STATUS=1` 下跳过
   `read`/`wrote` 计算，仅在存在待核对目录时调一次 `aigit dirs --status --json`。
 - `--json` 顶层输出 `ok`、`installed`、`dirs`、`alarms`、`held`（当前目录优先）。
   - JSON 字段 **`"held"`** 表示还没交出去的话（代码里叫 `undelivered`，与内核目录占锁

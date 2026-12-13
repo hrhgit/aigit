@@ -17,7 +17,7 @@ use crate::core::agents::ActorRole;
 use crate::core::area::{self, is_new_area};
 use crate::core::check_cmd::{self, CheckRun};
 use crate::core::config::Config;
-use crate::core::deliver::refresh;
+use crate::core::delivery::refresh::refresh;
 use crate::core::hold;
 use crate::core::hook::Call;
 use crate::core::note::CORE;

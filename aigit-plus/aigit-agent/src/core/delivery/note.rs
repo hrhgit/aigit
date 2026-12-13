@@ -4,15 +4,18 @@
 //!
 //! A note hangs on files (`paths`) and belongs to the agent that changed
 //! them (`owner`). It is delivered when that agent, or one above it, changes
-//! one of the files (`deliver.rs`); a note to act on (`todo`) that was never
-//! delivered is handed over when its owner's turn is over (`turn.rs`). A note
-//! with no files can only be a todo (`tell` refuses plain notes without files).
+//! one of the files (`delivery/hook.rs`); a note to act on (`todo`) that was
+//! never delivered is handed over when its owner's turn is over (`turn.rs`).
+//! A note with no files can only be a todo (`tell` refuses plain notes without files).
 
-use super::peer::PeerMeta;
-use super::run::now;
-use super::state::DirState;
-use super::texts;
+use super::receipt::Pending;
 use crate::contract::HookEvent;
+use crate::core::alarms;
+use crate::core::peer::PeerMeta;
+use crate::core::reverted;
+use crate::core::run::now;
+use crate::core::state::DirState;
+use crate::core::texts;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -132,9 +135,9 @@ pub struct Note {
     /// No confirmation of a reverse call: deliver in context, don't wake again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake_unconfirmed: bool,
-    /// Handed to an external adapter, not yet confirmed written (`receipt.rs`).
+    /// Handed to an external adapter, not yet confirmed written (`delivery/receipt.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending: Option<super::receipt::Pending>,
+    pub pending: Option<Pending>,
     /// Unfinished todo whose `TurnEnd` could not deliver; deliver on next turn start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub due_next_turn: bool,
@@ -221,6 +224,11 @@ impl Note {
         self.waking_until.is_some_and(|until| at < until)
     }
 
+    /// Unattached one-shot core plain note (e.g. main-checkout write warning).
+    pub(super) fn is_unattached_core_note(&self) -> bool {
+        self.from == CORE && !self.todo && self.paths.is_empty()
+    }
+
     /// Text to deliver when `paths` triggered this note: rendered from
     /// `per_file` for just those files if set, otherwise the whole `text`.
     pub fn text_for(&self, paths: &[String]) -> String {
@@ -239,8 +247,8 @@ impl Note {
         if self.told.len() < self.paths.len() {
             return false;
         }
-        // Fast O(P) zero-allocation check: `Word::finish` sets `told = paths.clone()`,
-        // so finished `keep=true` words avoid building a `HashSet` on every hook.
+        // Fast O(P) zero-allocation check: `Note::finish` sets `told = paths.clone()`,
+        // so finished `keep=true` notes avoid building a `HashSet` on every hook.
         if self.told == self.paths {
             return true;
         }
@@ -269,7 +277,7 @@ impl Note {
     /// Reverted landings legitimately delete newly added files, so reverted
     /// notices stay attached to those paths until touched or recreated.
     pub fn prunes_missing_paths(&self) -> bool {
-        self.from == CORE && !self.todo && !super::reverted::is_note(self)
+        self.from == CORE && !self.todo && !reverted::is_note(self)
     }
 
     /// Drop missing workdir paths from a core plain note; returns `false` if
@@ -353,36 +361,10 @@ impl DirState {
     pub fn put(&mut self, mut note: Note, carry: bool) -> bool {
         let at = now();
         let old = self.find(&note.from, &note.key);
-        if let Some(i) = old {
-            let o = &mut self.inbox.notes[i];
-            let same_template = o.per_file.as_ref().map(|p| &p.template)
-                == note.per_file.as_ref().map(|p| &p.template);
-            if o.text == note.text
-                && o.todo == note.todo
-                && o.paths == note.paths
-                && same_template
-                && o.read_clears == note.read_clears
-                && o.once == note.once
-                && o.peer == note.peer
-            {
-                // The same note for another version or main: it still holds.
-                let new_ver = note.version().map(str::to_string);
-                let new_tree = note.version_tree().map(str::to_string);
-                let new_main = note.main().map(str::to_string);
-                let moved = o.version() != new_ver.as_deref() || o.main() != new_main.as_deref();
-                if new_ver.is_some()
-                    || new_tree.is_some()
-                    || new_main.is_some()
-                    || o.premise.is_some()
-                {
-                    let p = o.premise_mut();
-                    p.version = new_ver;
-                    p.version_tree = new_tree;
-                    p.main = new_main;
-                }
-                self.settle(i, moved);
-                return !self.inbox.notes[i].finished();
-            }
+        if let Some(i) = old
+            && self.update_existing_premise(i, &note)
+        {
+            return !self.inbox.notes[i].finished();
         }
         let old = old.map(|i| self.inbox.notes.remove(i));
         note.since = at;
@@ -402,7 +384,7 @@ impl DirState {
         // Changed by the step just before by this note's owner (or any agent if
         // unowned): delivered at the next step.
         self.apply_last_files_due(&mut note);
-        if self.session.ended.is_some() && !note.todo && !super::reverted::is_note(&note) {
+        if self.session.ended.is_some() && !note.todo && !reverted::is_note(&note) {
             if note.from == CORE {
                 return false;
             }
@@ -416,9 +398,40 @@ impl DirState {
         waits
     }
 
+    fn update_existing_premise(&mut self, i: usize, note: &Note) -> bool {
+        let o = &mut self.inbox.notes[i];
+        let same_template =
+            o.per_file.as_ref().map(|p| &p.template) == note.per_file.as_ref().map(|p| &p.template);
+        if !(o.text == note.text
+            && o.todo == note.todo
+            && o.paths == note.paths
+            && same_template
+            && o.read_clears == note.read_clears
+            && o.once == note.once
+            && o.peer == note.peer)
+        {
+            return false;
+        }
+        // The same note for another version or main: it still holds.
+        let new_ver = note.version().map(str::to_string);
+        let new_tree = note.version_tree().map(str::to_string);
+        let new_main = note.main().map(str::to_string);
+        let moved = o.version() != new_ver.as_deref()
+            || o.version_tree() != new_tree.as_deref()
+            || o.main() != new_main.as_deref();
+        if new_ver.is_some() || new_tree.is_some() || new_main.is_some() || o.premise.is_some() {
+            let p = o.premise_mut();
+            p.version = new_ver;
+            p.version_tree = new_tree;
+            p.main = new_main;
+        }
+        self.settle(i, moved);
+        true
+    }
+
     /// Queue any path of `note` that its owner changed on the immediately
     /// preceding step into `note.due` (shared by `put` and direct `caught_up` updates).
-    pub(crate) fn apply_last_files_due(&self, note: &mut Note) {
+    pub(in crate::core) fn apply_last_files_due(&self, note: &mut Note) {
         let last_files: Vec<&String> = match note.owner.as_deref() {
             Some(owner) => self
                 .session
@@ -449,9 +462,7 @@ impl DirState {
     /// for `agent`'s next hook that can carry `Context` (and dropped at turn end).
     pub fn queue_unattached_note(&mut self, agent: &str, text: String) {
         let already = self.inbox.notes.iter().any(|w| {
-            w.from == CORE
-                && !w.todo
-                && w.paths.is_empty()
+            w.is_unattached_core_note()
                 && !w.finished()
                 && w.owner.as_deref() == Some(agent)
                 && w.text == text
@@ -526,7 +537,7 @@ impl DirState {
             .notes
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.keep && w.finished() && !super::alarms::is_alarm_backing_note(w))
+            .filter(|(_, w)| w.keep && w.finished() && !alarms::is_alarm_backing_note(w))
             .map(|(i, w)| (i, w.said.unwrap_or(w.since)))
             .collect();
         if done_kept.len() <= MAX_KEPT_DONE {
@@ -552,7 +563,7 @@ impl DirState {
 /// Drop a note: the core's is forgotten; another plugin's is kept as delivered,
 /// so `tell` answers `waiting: false` and the same note is not delivered again
 /// until `--clear`. Returns whether it stays.
-pub(super) fn drop_note(note: &mut Note, at: u64) -> bool {
+pub(in crate::core) fn drop_note(note: &mut Note, at: u64) -> bool {
     if note.from == TELL {
         note.finish(at);
         true

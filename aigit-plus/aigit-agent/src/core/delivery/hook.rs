@@ -1,0 +1,337 @@
+//! Hook-role delivery entry points: per-hook delivery (`say`, `say_read`),
+//! read-only visitor cross-directory delivery (`say_visitor`), and unified
+//! one-shot core note delivery (`deliver_notes`).
+//!
+//! The cost of a call does not grow with what is held: one pass over the
+//! notes, no aigit command.
+
+use super::note::{CORE, Note};
+use super::premise::{PremiseDelivery, Wait, check_premise};
+use super::receipt::{Carry, Ticket};
+use super::select::{
+    Audience, add_note, collect_mentioned, compose, is_deliverable, matching_untold_paths,
+    queue_due,
+};
+use crate::contract::{HookEvent, Moment, Reply, ReplyCapabilities};
+use crate::core::caught_up::{clear_read_paths, clear_read_ranges};
+use crate::core::peer;
+use crate::core::place::Place;
+use crate::core::run::now;
+use crate::core::state::{self, DirState};
+use crate::core::texts::Message;
+use std::path::Path;
+
+/// At a moment that can carry words (after a tool, before a model call, at
+/// the start of a turn): the words `agent` hears whose files `changed`
+/// touched, and those due. When the host cannot carry words at this moment,
+/// or a word waits for its teller to confirm it (`premise.rs`), the touched
+/// files wait as due. `wait` is evaluated lazily only when a word actually
+/// awaits confirmation (M-08).
+pub(in crate::core) fn say<'t>(
+    state: &mut DirState,
+    carry: impl Into<Carry<'t>>,
+    event: &HookEvent,
+    agent: &str,
+    changed: &[String],
+    wait: impl FnMut() -> Wait,
+) -> Reply {
+    say_read(state, carry, event, agent, changed, &[], &[], false, wait)
+}
+
+/// The same, after a call that also read `read` whole or `read_ranges` partially:
+/// words with `read_clears` (`caught-up`) silently clear files the owning agent
+/// just read whole, and exclude hunks covered by partial reads (clearing the file
+/// when all hunks are covered). What goes out is settled through
+/// `DirState::mark_said`: said now, or held for an external receipt.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::core) fn say_read<'t>(
+    state: &mut DirState,
+    carry: impl Into<Carry<'t>>,
+    event: &HookEvent,
+    agent: &str,
+    changed: &[String],
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
+    commit: bool,
+    mut wait: impl FnMut() -> Wait,
+) -> Reply {
+    state.prune_missing_note_paths();
+    let carry: Carry = carry.into();
+    let can = carry.replies.context;
+    let at = now();
+    let audience = Audience::of(state, event, agent, at);
+    let mut message = Message::default();
+    let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
+    for i in 0..state.inbox.notes.len() {
+        let w = &state.inbox.notes[i];
+        if !is_deliverable(state, w, at) || !audience.hears(state, w) {
+            continue;
+        }
+        let at_boundary =
+            (commit || event.moment == Moment::SessionStart) && w.from == CORE && w.todo;
+        if event.moment == Moment::SessionStart && !(w.todo && (w.due_next_turn || at_boundary)) {
+            continue;
+        }
+        if w.is_unattached_core_note() {
+            if can && add_note(&mut message, w, &[], "") {
+                state.mark_said(i, carry.ticket, &[], true, at);
+            }
+            continue;
+        }
+        if w.todo
+            && (w.due_next_turn || at_boundary)
+            && (at_boundary
+                || matches!(
+                    event.moment,
+                    Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
+                ))
+        {
+            deliver_boundary_todo(state, i, carry, at, &mut wait, &mut message);
+            continue;
+        }
+        if peer::is_peer_note(w) {
+            collect_peer_hit(state, i, agent, changed, can, &mut peer_hits);
+            continue;
+        }
+        deliver_path_note(
+            state,
+            i,
+            agent,
+            changed,
+            read,
+            read_ranges,
+            carry,
+            at,
+            &mut wait,
+            &mut message,
+        );
+    }
+    flush_peer_hits(state, &peer_hits, carry.ticket, at, &mut message);
+    state.tidy();
+    if message.is_empty() {
+        Reply::Nothing
+    } else {
+        Reply::Context {
+            text: message.text(),
+        }
+    }
+}
+
+fn deliver_boundary_todo(
+    state: &mut DirState,
+    i: usize,
+    carry: Carry<'_>,
+    at: u64,
+    wait: &mut impl FnMut() -> Wait,
+    message: &mut Message,
+) {
+    if !carry.replies.context {
+        return;
+    }
+    let PremiseDelivery::Ready(suffix) = check_premise(state, &state.inbox.notes[i], wait, at)
+    else {
+        return;
+    };
+    if add_note(message, &state.inbox.notes[i], &[], suffix) {
+        state.mark_said(i, carry.ticket, &[], true, at);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_path_note(
+    state: &mut DirState,
+    i: usize,
+    agent: &str,
+    changed: &[String],
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
+    carry: Carry<'_>,
+    at: u64,
+    wait: &mut impl FnMut() -> Wait,
+    message: &mut Message,
+) {
+    let read_clears = state.inbox.notes[i].read_clears;
+    if read_clears && !read.is_empty() {
+        clear_read_paths(&mut state.inbox.notes[i], read, changed);
+    }
+    if read_clears && !read_ranges.is_empty() {
+        clear_read_ranges(&mut state.inbox.notes[i], read_ranges, changed);
+    }
+    let hit_changed = matching_untold_paths(&state.inbox.notes[i], changed);
+    if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
+        return;
+    }
+    if !hit_changed.is_empty() {
+        let tree = state.repo.version_tree.clone();
+        if state.inbox.notes[i].premise.is_some() || tree.is_some() {
+            state.inbox.notes[i].set_due_tree(tree);
+        }
+    }
+    state.inbox.notes[i]
+        .owner
+        .get_or_insert_with(|| agent.to_string());
+    if !carry.replies.context {
+        queue_due(&mut state.inbox.notes[i], hit_changed);
+        return;
+    }
+    let PremiseDelivery::Ready(suffix) = check_premise(state, &state.inbox.notes[i], wait, at)
+    else {
+        queue_due(&mut state.inbox.notes[i], hit_changed);
+        return;
+    };
+    let mentioned = collect_mentioned(&state.inbox.notes[i], &hit_changed);
+    if mentioned.is_empty() || !add_note(message, &state.inbox.notes[i], &mentioned, suffix) {
+        return;
+    }
+    let whole = state.inbox.notes[i].todo || state.inbox.notes[i].once;
+    state.mark_said(i, carry.ticket, &mentioned, whole, at);
+}
+
+fn collect_peer_hit(
+    state: &mut DirState,
+    i: usize,
+    agent: &str,
+    changed: &[String],
+    carry: bool,
+    peer_hits: &mut Vec<(usize, Vec<String>)>,
+) {
+    let hit_changed = matching_untold_paths(&state.inbox.notes[i], changed);
+    if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
+        return;
+    }
+    let w = &mut state.inbox.notes[i];
+    w.owner.get_or_insert_with(|| agent.to_string());
+    if !carry {
+        queue_due(w, hit_changed);
+        return;
+    }
+    let mentioned = collect_mentioned(w, &hit_changed);
+    if !mentioned.is_empty() {
+        peer_hits.push((i, mentioned));
+    }
+}
+
+fn flush_peer_hits(
+    state: &mut DirState,
+    peer_hits: &[(usize, Vec<String>)],
+    ticket: Option<&Ticket>,
+    at: u64,
+    message: &mut Message,
+) {
+    if peer_hits.is_empty() {
+        return;
+    }
+    let groups = peer::group_peer_hits(&state.dir, &state.inbox.notes, peer_hits);
+    for group in groups {
+        if !message.add(false, false, &group.text) {
+            break;
+        }
+        for idx in group.note_indices {
+            state.mark_said(idx, ticket, &group.files, false, at);
+        }
+    }
+}
+
+/// Read-only delivery for a visitor cross-directory write: report active
+/// notes directly hung on `changed` files when the host can carry `Context`,
+/// without mutating target-directory session, `told`, `said`, `due`, or `owner`.
+pub(in crate::core) fn say_visitor(
+    state: &DirState,
+    replies: ReplyCapabilities,
+    changed: &[String],
+    mut wait: impl FnMut() -> Wait,
+) -> Reply {
+    if changed.is_empty() || !replies.context {
+        return Reply::Nothing;
+    }
+    let at = now();
+    let workdir = Path::new(&state.dir);
+    let check_exists = workdir.is_dir();
+    let mut matched: Vec<(&Note, Vec<String>, &'static str)> = Vec::new();
+    let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
+    for (idx, w) in state.inbox.notes.iter().enumerate() {
+        if w.read_clears || !is_deliverable(state, w, at) {
+            continue;
+        }
+        let mut hit = matching_untold_paths(w, changed);
+        if w.prunes_missing_paths() && check_exists {
+            hit.retain(|target| std::fs::symlink_metadata(workdir.join(target)).is_ok());
+        }
+        if hit.is_empty() {
+            continue;
+        }
+        let PremiseDelivery::Ready(suffix) = check_premise(state, w, &mut wait, at) else {
+            continue;
+        };
+        if peer::is_peer_note(w) {
+            peer_hits.push((idx, hit));
+        } else {
+            matched.push((w, hit, suffix));
+        }
+    }
+    let mut message = compose(
+        matched
+            .iter()
+            .map(|(w, files, suffix)| (*w, files.as_slice(), *suffix)),
+    );
+    for group in peer::group_peer_hits(&state.dir, &state.inbox.notes, &peer_hits) {
+        if !message.add(false, false, &group.text) {
+            break;
+        }
+    }
+    if message.is_empty() {
+        Reply::Nothing
+    } else {
+        Reply::Context {
+            text: message.text(),
+        }
+    }
+}
+
+/// Unified delivery for one-shot core notes (`main_warnings`) on `Visitor` and
+/// `OutsideMainWrite` calls: renders through `Note` + `compose` immediately when
+/// `replies` can carry `Context`, otherwise persists them as unattached `Note`s
+/// in `origin_place`'s `inbox.notes` so `agent` hears them on its next hook that
+/// can carry `Context` (e.g. `agy` `BeforeModel` / `TurnStart`).
+pub(in crate::core) fn deliver_notes(
+    replies: ReplyCapabilities,
+    reply: Reply,
+    origin_place: Option<&Place>,
+    agent: &str,
+    notes: &[String],
+) -> Reply {
+    if notes.is_empty() {
+        return reply;
+    }
+    if replies.context {
+        let items: Vec<Note> = notes
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Note::new(CORE, &format!("note:{i}"), false, Vec::new(), text.clone()))
+            .collect();
+        let formatted = compose(items.iter().map(|w| (w, [].as_slice(), ""))).text();
+        return match reply {
+            Reply::Nothing => Reply::Context { text: formatted },
+            Reply::Context { mut text } => {
+                text.push('\n');
+                text.push_str(&formatted);
+                Reply::Context { text }
+            }
+            other => other,
+        };
+    }
+    if let Some(origin) = origin_place {
+        let dir = origin.root.to_string_lossy().into_owned();
+        if let Ok(mut locked) = state::lock_light(&origin.data(), &dir)
+            && locked.state.session.ended.is_none()
+        {
+            for note in notes {
+                locked.state.queue_unattached_note(agent, note.clone());
+            }
+            if let Err(e) = locked.save(false) {
+                eprintln!("aigit-agent: {e}");
+            }
+        }
+    }
+    reply
+}

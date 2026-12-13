@@ -3,7 +3,7 @@
 
 use super::alarms;
 use super::config::Config;
-use super::deliver::{self, PreparedRefresh};
+use super::delivery::wake::{self as delivery_wake, PickedNote, PreparedRefresh};
 use super::note::{CORE, mains};
 use super::place::Place;
 use super::run::now;
@@ -238,7 +238,7 @@ fn run_wake_pass(
     }
     let fetched = snap_state
         .as_ref()
-        .and_then(|st| deliver::prepare_stirred(&dir, st, config.alarm_after));
+        .and_then(|st| delivery_wake::prepare_stirred(&dir, st, config.alarm_after));
 
     locked = state::lock(data, dir_str)?;
     if let Some(refresh_data) = fetched {
@@ -256,7 +256,7 @@ fn run_wake_pass(
         return Ok(PassOutcome::Done(locked));
     };
     let at = now();
-    let Some((picked_idx, text)) = deliver::pick_wake_todos(&locked.state, mains, config.wait, at)
+    let Some((picked_idx, text)) = delivery_wake::pick_todos(&locked.state, mains, config.wait, at)
     else {
         let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
         if locked.state.inbox.wake_dirty || newly_stirred {
@@ -268,14 +268,14 @@ fn run_wake_pass(
     let address = locked.state.session.wake_to.clone();
     let hook_seq_before = locked.state.session.hook_seq;
     let generation = locked.state.session.session_gen;
-    deliver::mark_waking(
+    delivery_wake::mark_waking(
         &mut locked.state,
         &picked_idx,
         at.saturating_add(WAKE_INFLIGHT_SECS),
     );
     // Capture the lease too. Clear + reissue of identical text within a
     // second has the same fingerprint, but does not own this wake.
-    let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
+    let picked = delivery_wake::snapshot_picked(&locked.state, &picked_idx);
     locked.save(true)?;
     drop(locked);
 
@@ -336,7 +336,7 @@ fn apply_refresh(
     }
     if is_refresh_fresh(state, snap) {
         // Pure in-memory update: all `aigit` / `git` work was precomputed outside the lock.
-        deliver::apply_prepared_refresh(state, prepared);
+        delivery_wake::apply_prepared_refresh(state, prepared);
         RefreshOutcome::Applied
     } else if state.inbox.stirred.is_some() {
         RefreshOutcome::Retry
@@ -353,17 +353,17 @@ fn record_wake_outcome(
     state: &mut DirState,
     session: &str,
     hook_seq_before: u64,
-    picked: &[deliver::PickedNote],
+    picked: &[PickedNote],
     at: u64,
     wake_res: WakeOutcome,
 ) {
     if state.session.id.as_deref() != Some(session) || state.session.ended.is_some() {
-        deliver::clear_waking(state, picked);
+        delivery_wake::clear_waking(state, picked);
         return;
     }
     match wake_res {
         WakeOutcome::Delivered => {
-            deliver::finish_picked(state, picked, at);
+            delivery_wake::finish_picked(state, picked, at);
             state.withdraw(CORE, alarms::WAKE_FAILED);
             if state.session.hook_seq == hook_seq_before {
                 state.session.idle = IdleState::Busy;
@@ -380,14 +380,14 @@ fn record_wake_outcome(
             // clear idle (when `hook_seq` has not moved) so neither `wake_dirty`
             // retries nor a subsequent `tell`/`Stop` runs the same work twice,
             // while still recording the unconfirmed timeout in `woken`.
-            deliver::finish_picked(state, picked, at);
+            delivery_wake::finish_picked(state, picked, at);
             if state.session.hook_seq == hook_seq_before {
                 state.session.idle = IdleState::Busy;
             }
             state.session.woken = Some(Woken { at, ok: false, why });
         }
         WakeOutcome::Unconfirmed(why) => {
-            super::handover::defer_picked(state, picked);
+            delivery_wake::defer_picked(state, picked);
             if state.session.hook_seq == hook_seq_before {
                 state.session.idle = IdleState::Busy;
             }
@@ -397,7 +397,7 @@ fn record_wake_outcome(
             state.session.woken = Some(Woken { at, ok: false, why });
         }
     }
-    deliver::clear_waking(state, picked);
+    delivery_wake::clear_waking(state, picked);
 }
 
 /// Lock and attempt to wake one directory (used by `on-event` after durable marking).
@@ -468,7 +468,7 @@ mod tests {
         };
         st.session.hook_seq = 10;
         st.put(Note::new(TELL, "k", true, vec![], "do it".into()), false);
-        let picked = deliver::snapshot_picked(&st, &[0]);
+        let picked = delivery_wake::snapshot_picked(&st, &[0]);
 
         record_wake_outcome(&mut st, "s1", 10, &picked, 205, WakeOutcome::Delivered);
         assert!(st.session.woken.is_none());
@@ -502,8 +502,8 @@ mod tests {
         state.session.id = Some("s".into());
         let note = Note::new(TELL, "test", true, vec![], "same".into());
         state.put(note.clone(), false);
-        deliver::mark_waking(&mut state, &[0], 120);
-        let picked = deliver::snapshot_picked(&state, &[0]);
+        delivery_wake::mark_waking(&mut state, &[0], 120);
+        let picked = delivery_wake::snapshot_picked(&state, &[0]);
         state.withdraw(TELL, "test");
         state.put(note, false);
         record_wake_outcome(&mut state, "s", 0, &picked, 104, WakeOutcome::Delivered);
@@ -520,7 +520,7 @@ mod tests {
         };
         st.session.hook_seq = 10;
         st.put(Note::new(TELL, "k1", true, vec![], "sent".into()), false);
-        let picked = deliver::snapshot_picked(&st, &[0]);
+        let picked = delivery_wake::snapshot_picked(&st, &[0]);
         st.put(Note::new(TELL, "k2", true, vec![], "later".into()), false);
 
         record_wake_outcome(

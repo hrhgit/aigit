@@ -5,7 +5,7 @@
 use super::caught_up;
 use super::config::Config;
 use super::conflict;
-use super::deliver::{self, refresh};
+use super::delivery;
 use super::hold::{self, BgSource};
 use super::hook::{Call, record_agent_head, snapshot_now_at};
 use super::note::{CORE, agent_of, path_matches};
@@ -274,11 +274,11 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
     );
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
     if let Some(snap) = &step.snapshot {
-        refresh(state, &call.place, &call.aigit, snap);
+        delivery::refresh::refresh(state, &call.place, &call.aigit, snap);
         conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
         record::observe(state, snap, snap.head.clone());
     }
-    deliver::say_visitor(state, call.replies, &step.files, || {
+    delivery::hook::say_visitor(state, call.replies, &step.files, || {
         Config::load_for(&call.place).wait
     })
 }

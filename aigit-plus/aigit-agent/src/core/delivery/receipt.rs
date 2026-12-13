@@ -14,12 +14,12 @@
 //! [`IN_FLIGHT_SECS`] passed) and the next hook that can carry the note says
 //! it again; confirming never decides anything again.
 
-use super::hook;
 use super::note::Note;
-use super::place::Place;
-use super::run::now;
-use super::state::{self, DirState};
 use crate::contract::{CONTRACT_VERSION, HookInput, NoResolvers, Reply, ReplyCapabilities};
+use crate::core::hook;
+use crate::core::place::Place;
+use crate::core::run::now;
+use crate::core::state::{self, DirState};
 use aigit_plugin_kit::util::Fnv1a64;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -52,6 +52,29 @@ pub struct Pending {
     pub whole: bool,
 }
 
+impl Pending {
+    fn is_process_live(&self, at: u64) -> bool {
+        at < self.until
+            && (self.pid == std::process::id() || crate::platform::is_process_alive(self.pid))
+    }
+
+    pub(super) fn matches_note(&self, note: &Note) -> bool {
+        matches_fingerprint(note, self.of)
+    }
+
+    pub(super) fn is_live(&self, note: &Note, at: u64) -> bool {
+        self.is_process_live(at) && self.matches_note(note)
+    }
+
+    pub(super) fn is_live_for(&self, note: &Note, session_gen: u64, at: u64) -> bool {
+        self.session_gen == session_gen && self.is_live(note, at)
+    }
+
+    pub(super) fn can_confirm(&self, note: &Note, session_gen: u64) -> bool {
+        self.session_gen == session_gen && self.matches_note(note)
+    }
+}
+
 /// One external hook call's claim on the notes its reply carries.
 pub struct Ticket {
     id: String,
@@ -79,7 +102,7 @@ impl Ticket {
     }
 
     /// The directory the hook resolved to; notes are marked only there.
-    pub(super) fn bind(&self, place: &Place) {
+    pub(in crate::core) fn bind(&self, place: &Place) {
         let dir = place.root.to_string_lossy().into_owned();
         *self.place.borrow_mut() = Some((place.data(), dir));
     }
@@ -104,7 +127,7 @@ impl From<ReplyCapabilities> for Carry<'static> {
 
 impl<'a> hook::Call<'a> {
     /// What this call's reply can carry, and how its notes count as said.
-    pub fn carry(&self) -> Carry<'a> {
+    pub(in crate::core) fn carry(&self) -> Carry<'a> {
         Carry {
             replies: self.replies,
             ticket: self.ticket,
@@ -112,7 +135,8 @@ impl<'a> hook::Call<'a> {
     }
 }
 
-/// What a note says as handed out: its text, files and kind.
+/// What a note says as handed out: its text, files, premise, owner and creation time.
+/// Shared by external receipts ([`Pending`]) and wake leases (`delivery::wake::PickedNote`).
 pub(super) fn fingerprint(note: &Note) -> u64 {
     let mut h = Fnv1a64::new();
     h.update(note.text.as_bytes())
@@ -140,28 +164,36 @@ pub(super) fn fingerprint(note: &Note) -> u64 {
     h.finish()
 }
 
+pub(super) fn matches_fingerprint(note: &Note, expected: u64) -> bool {
+    fingerprint(note) == expected
+}
+
 impl Note {
-    /// Waiting for a receipt that may still come.
+    /// Waiting for a receipt or wake lease that may still confirm this note.
     pub fn in_flight(&self, at: u64) -> bool {
-        self.is_waking(at)
-            || self.pending.as_ref().is_some_and(|p| {
-                at < p.until
-                    && (p.pid == std::process::id() || crate::platform::is_process_alive(p.pid))
-            })
+        self.is_waking(at) || self.pending.as_ref().is_some_and(|p| p.is_live(self, at))
     }
 
-    /// The receipt came: count what was handed out as said.
-    fn confirm_said(&mut self, pending: Pending, at: u64) {
-        for p in &pending.told {
+    /// Clear any in-flight receipt or wake lease once the note's identity changed.
+    pub(super) fn invalidate_inflight(&mut self) {
+        self.pending = None;
+        self.waking_until = None;
+    }
+
+    /// Single delivery-settlement path shared by direct native delivery, merged
+    /// peer delivery, and confirmed external write receipts.
+    pub(super) fn apply_delivered(&mut self, mentioned: &[String], whole: bool, at: u64) {
+        self.invalidate_inflight();
+        for p in mentioned {
             if !self.told.contains(p) {
                 self.told.push(p.clone());
             }
         }
-        self.due.retain(|p| !pending.told.contains(p));
+        self.due.retain(|p| !self.told.contains(p));
         if self.due.is_empty() {
             self.set_due_tree(None);
         }
-        if pending.whole {
+        if whole {
             self.finish(at);
         } else {
             self.said.get_or_insert(at);
@@ -170,8 +202,8 @@ impl Note {
 }
 
 impl DirState {
-    /// Note `i` was put in a reply: said now (`ticket: None`), or held for the
-    /// receipt with the `mentioned` files kept due and `whole` remembered.
+    /// Note `i` was put in a reply: settled immediately (`ticket: None`), or
+    /// held for the receipt with `mentioned` files kept due and `whole` remembered.
     pub(super) fn mark_said(
         &mut self,
         i: usize,
@@ -181,13 +213,7 @@ impl DirState {
         at: u64,
     ) {
         let Some(ticket) = ticket else {
-            let w = &mut self.inbox.notes[i];
-            w.pending = None;
-            if whole {
-                w.finish(at);
-            } else {
-                w.said.get_or_insert(at);
-            }
+            self.inbox.notes[i].apply_delivered(mentioned, whole, at);
             return;
         };
         let session_gen = self.session.session_gen;
@@ -257,8 +283,8 @@ impl Receipt {
                 all = false;
                 continue;
             };
-            if pending.session_gen == session_gen && pending.of == fingerprint(w) {
-                w.confirm_said(pending, at);
+            if pending.can_confirm(w, session_gen) {
+                w.apply_delivered(&pending.told, pending.whole, at);
             } else {
                 all = false;
             }

@@ -19,9 +19,16 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   例如 `agy` 跨目录写入同时误改主检出时，警告会存入原工作目录的 `inbox.notes`
   并在下一次 `PreInvocation` 送出。
 
+- **模块与角色入口（`core/delivery/`）**：消息交付收拢在 `core/delivery/`，对外只保留既有公开
+  Rust 接口（`core::{note, premise, receipt, Receipt, decide_external}`），内核内部按角色提供
+  `delivery::hook`、`delivery::turn`、`delivery::wake`、`delivery::refresh` 四个窄入口；
+  可投递与在途判断（含 `session_gen` 与指纹）、受众判断、路径匹配、待办挑选、前提核对和结算
+  （本地直投、同伴合并、回执确认共用 `Note::apply_delivered`）集中在 `delivery/` 内部，不向
+  外部暴露 `mark_said` 或中间快照/租约内部字段。
+
 ## 统一的“说完没有”：`Note::finished()`
 
-所有读方（`events` 的 `has_todo`、`status`、`tell` 的 `waiting`、清理、`handover`、
+所有读方（`events` 的 `has_todo`、`status`、`tell` 的 `waiting`、清理、回合移交（`delivery::turn`）、
 回合结束、`wake`）共用唯一的完成判断 `Note::finished()`：
 
 - **要它办的事（`todo: true`）**：全文说出过一次（`said.is_some()`）就算说完。
@@ -41,9 +48,10 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 - **晚一步**：按 agent 各自记着上次工具调用改过的文件（`last_files`），话挂上时若刚
   改过其中文件，进入 `due` 在下一次能带话的时刻说。回合结束、会话开始/结束时清掉 `due`
   和未送出的一次性附注。
-- **前提与过时标注**：带 `--version`/`--main`/`--checking` 的话统一用纯函数
-  `is_unconfirmed` 判断（见 [premise.md](premise.md)），普通投递、访客投递与回合结束
-  移交共用纯函数 `stale_suffix`。
+- **前提与过时标注**：带 `--version`/`--main`/`--checking` 的话统一用 `PremiseCheck` 与纯函数
+  `is_unconfirmed` 判断（见 [premise.md](premise.md)），普通投递、边界/`due_next_turn` 待办、
+  访客投递、回合结束移交与叫醒共用 `check_premise`（惰性加载等待配置、未确认时暂缓、到期附过时
+  标注）。前提发生变更时立即清掉旧指纹对应的在途回执与叫醒租约；同前提重确认保留原在途状态。
 - **主干并入附注（`caught-up`）**：按 `(agent, 路径)` 跟踪 `seen`，仅对读过或写过之后
   才被主干改到的文件挂附注（只列本次改到与到期的文件），按 `caught_up_step_list` 两端的树计算每步改到的行，跨步骤与跨刷新按后续增删平移旧未读行号再取并集（只改权限的空 hunks 步骤不影响前后步的行号，相邻删除合算总删行数，文件变成符号链接直接报“变成了符号链接”而不报行号）。该 agent 完整成功重读（`Tool::reads` 且
   `ok == Some(true)`）静默清掉该文件；部分成功重读（`Tool::read_ranges`）从 `PerFile::hunks`
@@ -54,7 +62,7 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   文件删除或会话结束），但目录休眠时不收进顶层 `held`（不交给 `aigit status` 转述）。
 - **和另一个未落地改动冲突（`peer:*`）**：按对方改动记录目录与会话状态（`PeerMeta`）并用 `told` 按文件去重，同一对方改动、同一文件只说一次，新重叠的文件只说新的；对方落地、不再重叠，或对方该版无未提交改动且提交已全部在当前 `HEAD` 里（是当前 `HEAD` 的祖先，或 `git cherry` 确认每笔提交都已存在）时撤掉、不说这句话。同一次投递里同一个文件碰到多个对方时合成一句话，点出各对方目录名（同名路径给完整路径，目录已不在或未知时给改动短号）；对方目录已不在、本机会话已结束或超过 `aigit-agent.alarmAfter` 没动静时，不再说“也在改”，改为说明停工状态（如 `已不在的目录（<短号>，会话已结束）`）并只给 `aigit close <短号>` 一种做法。
 - **落地被撤回**：从命令行的 `reverted`（按撤回提交从新到旧）取详情，按撤回提交去重。撤回附注是“看看就行”的话：活动会话中挂为一次性文件提醒（`todo: true, once: true`，挂在被撤的文件上，不经 `last_files` 在无关工具调用插话），碰到被撤文件就说，后台任务挂着时（含宿主省略后台字段而本地仍有已确认后台占位）等回合结束再交，其余在提交或回合边界交付，空闲时叫醒；`SessionEnd` 时先关会话（同时将本会话未进入下一轮延迟队列的未送撤回提醒降成普通附注）再结算，因此会话结束时及之后到达的撤回都挂为普通文件附注（`todo: false, once: true`），留到下个会话碰到相关文件时说。撤回附注不建 `session_ended`/`waiting` 警报、不出 `aigit-web` 决策卡，`aigit agent status` 文字输出会印出 `[<key>]` 供 `aigit agent tell --key <键> --clear` 清理。溢出计数从升级后的基线起算，每批用独立键（`reverted-overflow:<旧>:<新>`），指引 `aigit status --all-reverted`。
-- **发版失败（`publish-failed`）**：外层只给一种收尾做法（“修好下面说的问题后提交一次，或照常结束这一轮，就会重新记下”），转述的外部原因照旧放在后面；`deliver`、`events`、`status`、`alarms` 共用唯一判断 `deliver::is_publish_settled`：仅在 git 不忙（清单集中在 `aigit-plugin-kit`，与命令行 7 项一致）、没有未跟自身落地（`missed_landing`），且快照有正面证据表明内容已记下（本次刚发成，或无进行中改动、无未完写入/合并/跟进/冲突、`base == main` 且工作区相对主干干净）时才算已好并撤回/不再报警。
+- **发版失败（`publish-failed`）**：外层只给一种收尾做法（“修好下面说的问题后提交一次，或照常结束这一轮，就会重新记下”），转述的外部原因照旧放在后面；`delivery::refresh`、`delivery::wake`、`events`、`status`、`alarms` 共用唯一判断 `delivery::refresh::is_publish_settled`（经 `probe_dir_publish_settled`、`is_stale_publish_failed`、`maybe_withdraw_publish_failed` 窄入口暴露）：仅在 git 不忙（清单集中在 `aigit-plugin-kit`，与命令行 7 项一致）、没有未跟自身落地（`missed_landing`），且快照有正面证据表明内容已记下（本次刚发成，或无进行中改动、无未完写入/合并/跟进/冲突、`base == main` 且工作区相对主干干净）时才算已好并撤回/不再报警。
 - **和主干冲突**：挂 `main-conflict` 待办，全文说一次即完成；回合结束冲突仍在且未续行时挂 `main-conflict-again`。冲突文件变多算新冲突，从头计数。`main-conflict` 还在时，同因为主干冲突被拒的 `land-failed` 先暂压不送也不计警报（只交 `main-conflict` 的一种并入做法），留在状态里等冲突解完若再落失败才说。
 - **已不在的路径不再提醒**：送话前与 `status` 列 `held` 前，对核心自己挂文件的附注
   （`Note::prunes_missing_paths`：`from == CORE && !todo` 且豁免撤回附注，如 `caught-up`、`peer:*`）按当前工作目录核对路径；工作目录里
@@ -65,7 +73,7 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 ## 外部宿主的回执
 
 内置四家在决定回话的同一个进程里写出原生回复，回话一产生就算说过。外部宿主的适配程序是另一个
-进程，底座经 `core::decide_external` 决定回话，适配器写出原生回复后再确认（`receipt.rs`）：
+进程，底座经 `core::decide_external` 决定回话，适配器写出原生回复后再确认（`core/delivery/receipt.rs`）：
 
 - **先落盘，后交话**：这次 hook 做的记版本、占位、请求落地和会话记录，在返回回话前照常存好，
   之后不论回执来不来都不撤；确认只结算话，不再调 `decide`，不再发布或入队。
@@ -74,7 +82,9 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   主检出写入警告这类当场现算、不进队列的附注不等回执。
 - **未确认就是没说**：这些话不当场标成说过，各自保持没说的样子（本次点到的文件留在 `due`），
   挂上可选字段 `Note::pending`（回执号、持回执的进程、最晚时限 30 秒、会话代际、所交内容的指纹、
-  确认后算说过的文件、是否整条说完）。在途期间别的 hook、回合结束、叫醒都跳过它，不重复交。
+  确认后算说过的文件、是否整条说完）。在途判断统一核对进程存活、时限、内容指纹与当前 `session_gen`：
+  有效在途期间别的 hook、访客投递、回合结束、叫醒都跳过它，不重复交；已过期、换过代际或内容已变的
+  旧回执不再挡住当前会话。
   回合结束交出的待办同时记 `due_next_turn`。`aigit agent status` 的 `held` 里照常列出，`sent: true`
   表示已经交出去、还没等到写出回执。
 - **确认按会话和内容核对**：`Receipt::confirm` 只结算仍挂着本回执号、会话代际没变、内容指纹没变的话，

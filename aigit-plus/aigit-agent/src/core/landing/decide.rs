@@ -7,7 +7,7 @@ use super::outcome;
 use super::request;
 use super::state::{self, CHECK_FAILED_NOTE};
 use crate::core::conflict;
-use crate::core::deliver::refresh;
+use crate::core::delivery::refresh::refresh;
 use crate::core::hold;
 use crate::core::hook::Call;
 use crate::core::note::{CORE, Note};

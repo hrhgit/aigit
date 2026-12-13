@@ -1,7 +1,7 @@
 //! What the core does at each moment a host calls.
 
 use super::config::Config;
-use super::deliver::{self, refresh};
+use super::delivery;
 use super::hold;
 use super::hook_after::after_tool;
 use super::hook_before::{before_tool, visitor_after_tool};
@@ -72,7 +72,7 @@ pub(super) fn decide_with(
         Target::Visitor(place) => (place, true),
         Target::OutsideMainWrite => {
             let agent = agent_of(event);
-            return Ok(deliver::deliver_notes(
+            return Ok(delivery::hook::deliver_notes(
                 input.replies,
                 Reply::Nothing,
                 None,
@@ -139,7 +139,7 @@ fn decide_visitor(
     }
     drop(locked);
     let agent = agent_of(call.event);
-    deliver::deliver_notes(call.replies, reply, cwd_place, &agent, main_warnings)
+    delivery::hook::deliver_notes(call.replies, reply, cwd_place, &agent, main_warnings)
 }
 
 fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {
@@ -221,7 +221,7 @@ pub(super) fn snapshot_now_at(
     state: &mut DirState,
 ) -> Option<Snapshot> {
     let snap = Snapshot::from(&aigit.status().ok()?);
-    refresh(state, place, aigit, &snap);
+    delivery::refresh::refresh(state, place, aigit, &snap);
     record::observe(state, &snap, snap.head.clone());
     Some(snap)
 }
@@ -261,7 +261,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
             record_agent_head(&mut locked.state, &agent, Some(h));
         }
     }
-    Ok(deliver::say(
+    Ok(delivery::hook::say(
         &mut locked.state,
         call.carry(),
         call.event,

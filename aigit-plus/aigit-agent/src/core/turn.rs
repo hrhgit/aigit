@@ -8,7 +8,7 @@
 use super::agents::ActorRole;
 use super::config::Config;
 use super::conflict;
-use super::deliver::{hand_over, refresh};
+use super::delivery::{refresh::refresh, turn as delivery_turn};
 use super::hold;
 use super::hook::{Call, confirm_wait, record_agent_head};
 use super::landing::{self, SettleAt};
@@ -178,7 +178,13 @@ fn finish_helper(
             main_after_landing(&call.place, &mut locked.state);
             let wait = confirm_wait(call, &locked.state);
             let its_own = |owner: Option<&str>| owner == Some(agent);
-            let reply = hand_over(&mut locked.state, call.carry(), call.event, its_own, wait);
+            let reply = delivery_turn::hand_over(
+                &mut locked.state,
+                call.carry(),
+                call.event,
+                its_own,
+                wait,
+            );
             if reply != Reply::Nothing {
                 record_agent_head(&mut locked.state, agent, call.place.head_fast().as_deref());
                 if let Err(e) = locked.save(false) {
@@ -334,7 +340,7 @@ fn hand_over_turn<'a>(
             )
         });
     if !plan.can_continue {
-        super::handover::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
+        delivery_turn::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
         return Some((locked, Reply::Nothing));
     }
     // On `continued == true`, `hand_over` will not block again: do not put
@@ -356,9 +362,9 @@ fn hand_over_turn<'a>(
     if wait != Wait::default() {
         locked = wait_confirmed(call, locked, &mine, wait, snap_session, snap_seq)?;
     }
-    let reply = hand_over(&mut locked.state, call.carry(), call.event, mine, wait);
+    let reply = delivery_turn::hand_over(&mut locked.state, call.carry(), call.event, mine, wait);
     if reply == Reply::Nothing {
-        super::handover::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
+        delivery_turn::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
     }
     Some((locked, reply))
 }

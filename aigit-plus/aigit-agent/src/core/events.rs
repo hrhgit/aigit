@@ -385,7 +385,7 @@ fn apply_events(
         && let Ok(raw) = center::Client::new(&place.root).status()
     {
         let snap = Snapshot::from(&raw);
-        super::deliver::maybe_withdraw_publish_failed(state, &place, &snap);
+        super::delivery::refresh::maybe_withdraw_publish_failed(state, &place, &snap);
     }
     state.inbox.event_seq = max_seq;
     Ok(())
