@@ -175,6 +175,24 @@ impl WorkDir {
         }
         remove_if_exists(&prepared)
     }
+
+    /// Best-effort stat-only refresh of `<gitdir>/index` through the same
+    /// copy-and-verify path when worktree files were written without an index
+    /// entry move (file-only rollback, adopt, or conflict-marker merge). Never
+    /// waits on or touches another process's `index.lock`, and never overwrites
+    /// a concurrent index edit.
+    pub(super) fn try_refresh_index_stat(&self) {
+        let Ok(copy) = IndexCopy::new(self) else {
+            return;
+        };
+        let Ok(true) = copy.refresh_copy(self, false) else {
+            return;
+        };
+        let Ok(Some(lock)) = IndexLock::try_take(&self.gitdir) else {
+            return;
+        };
+        let _ = copy.install(self, lock, None, &[], true);
+    }
 }
 
 // Git uses existence (exclusive creation) of index.lock, not an advisory lock.
@@ -240,23 +258,32 @@ impl IndexLock {
         })
     }
 
-    fn take(gitdir: &Path) -> Result<Self> {
+    fn acquire(gitdir: &Path, backoff_ms: &[u64]) -> Result<Option<Self>> {
         let witness = gitdir.join(WITNESS);
         File::create_new(&witness)?;
         let lock = Self::identify(&witness)?;
-        let mut delays = INDEX_LOCK_BACKOFF_MS.iter();
+        let mut delays = backoff_ms.iter();
         loop {
             match fs::hard_link(&lock.witness, &lock.path) {
-                Ok(()) => return Ok(lock),
+                Ok(()) => return Ok(Some(lock)),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     let Some(&ms) = delays.next() else {
-                        return err("busy", "index.lock 被占用");
+                        return Ok(None);
                     };
                     std::thread::sleep(Duration::from_millis(ms));
                 }
                 Err(e) => return err("git", format!("无法创建 index.lock 硬链接：{e}")),
             }
         }
+    }
+
+    fn take(gitdir: &Path) -> Result<Self> {
+        Self::acquire(gitdir, INDEX_LOCK_BACKOFF_MS)?
+            .ok_or_else(|| Error::new("busy", "index.lock 被占用"))
+    }
+
+    fn try_take(gitdir: &Path) -> Result<Option<Self>> {
+        Self::acquire(gitdir, &[])
     }
 
     fn release(&self) -> Result<()> {
@@ -411,35 +438,17 @@ impl IndexCopy {
         if out.code != 0 {
             return err("changed", out.stderr.trim());
         }
-        self.update(wd, records, to.len())?;
-        self.install(wd, lock, Some(journal), records)
+        let changed = self.update(wd, records, to.len())?;
+        self.install(wd, lock, Some(journal), records, changed)
     }
 
-    /// Both directions use a single NUL-delimited update, with deletions
-    /// first so file/directory swaps never depend on the order of the diff.
-    fn update(&self, wd: &WorkDir, records: &[IndexPathRecord], hash_len: usize) -> Result<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let zero = "0".repeat(hash_len.max(40));
-        let mut payload = Vec::new();
-        for r in records.iter().filter(|r| r.after.is_none()) {
-            write!(payload, "0 {zero}\t{}\0", r.path)?;
-        }
-        for r in records {
-            if let Some(entry) = &r.after {
-                write!(payload, "{} {}\t{}\0", entry.mode, entry.oid, r.path)?;
-            }
+    /// Refresh stat cache on this copy and keep split-index layout when active.
+    /// Returns whether `self.path` has changes to install onto `<gitdir>/index`.
+    fn refresh_copy(&self, wd: &WorkDir, entries_written: bool) -> Result<bool> {
+        if !entries_written && self.original.is_none() {
+            return Ok(false);
         }
         let env = self.env()?;
-        let out = wd.git.exec_input(
-            &["update-index", "-z", "--index-info"],
-            &env,
-            Some(&payload),
-        )?;
-        if out.code != 0 {
-            return err("git", format!("无法更新暂存区副本：{}", out.stderr.trim()));
-        }
         // Fill stat data as in git checkout. Dirty files may fail to refresh.
         let refresh = wd.git.exec(
             &[
@@ -458,6 +467,12 @@ impl IndexCopy {
                 format!("无法刷新暂存区副本：{}", refresh.stderr.trim()),
             );
         }
+        if !entries_written
+            && let Some(orig) = &self.original
+            && fs::read(&self.path)? == *orig
+        {
+            return Ok(false);
+        }
         // Refreshing a split index can make git write a full index instead.
         if self.split && wd.git.run_env(SHARED_PATH, &env, None)?.is_empty() {
             wd.git
@@ -466,7 +481,36 @@ impl IndexCopy {
                 return err("git", "无法保留 Git 分离索引，已停止更新暂存区");
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Both directions use a single NUL-delimited update, with deletions
+    /// first so file/directory swaps never depend on the order of the diff.
+    /// Even when no entry OIDs changed (`records` is empty), still refresh stat
+    /// data so rewritten clean files never false-positive in `git diff-files`.
+    fn update(&self, wd: &WorkDir, records: &[IndexPathRecord], hash_len: usize) -> Result<bool> {
+        if !records.is_empty() {
+            let zero = "0".repeat(hash_len.max(40));
+            let mut payload = Vec::new();
+            for r in records.iter().filter(|r| r.after.is_none()) {
+                write!(payload, "0 {zero}\t{}\0", r.path)?;
+            }
+            for r in records {
+                if let Some(entry) = &r.after {
+                    write!(payload, "{} {}\t{}\0", entry.mode, entry.oid, r.path)?;
+                }
+            }
+            let env = self.env()?;
+            let out = wd.git.exec_input(
+                &["update-index", "-z", "--index-info"],
+                &env,
+                Some(&payload),
+            )?;
+            if out.code != 0 {
+                return err("git", format!("无法更新暂存区副本：{}", out.stderr.trim()));
+            }
+        }
+        self.refresh_copy(wd, !records.is_empty())
     }
 
     pub(super) fn edit(
@@ -481,9 +525,9 @@ impl IndexCopy {
             // has no journal and must not inherit its unused preparation.
             wd.clear_index_install()?;
         }
-        self.update(wd, records, hash_len)?;
+        let changed = self.update(wd, records, hash_len)?;
         test_pause("before_index_write");
-        self.install(wd, IndexLock::take(&wd.gitdir)?, journal, records)
+        self.install(wd, IndexLock::take(&wd.gitdir)?, journal, records, changed)
     }
 
     pub(super) fn rollback(
@@ -492,9 +536,9 @@ impl IndexCopy {
         undo: &[IndexPathRecord],
         hash_len: usize,
     ) -> Result<()> {
-        self.update(wd, undo, hash_len)?;
+        let changed = self.update(wd, undo, hash_len)?;
         test_pause("before_index_rollback");
-        self.install(wd, IndexLock::take(&wd.gitdir)?, None, undo)
+        self.install(wd, IndexLock::take(&wd.gitdir)?, None, undo, changed)
     }
 
     fn install(
@@ -503,11 +547,12 @@ impl IndexCopy {
         lock: IndexLock,
         journal: Option<&Path>,
         records: &[IndexPathRecord],
+        changed: bool,
     ) -> Result<()> {
         wd.ensure_worktree()?;
         self.check_original()?;
-        if records.is_empty() {
-            return Ok(());
+        if !changed {
+            return lock.release();
         }
         if !self.path.symlink_metadata()?.is_file() || regular_id(&lock.path) != Some(lock.id) {
             return Err(index_changed());
@@ -515,7 +560,9 @@ impl IndexCopy {
         if let Some(mode) = &self.permissions {
             fs::set_permissions(&self.path, mode.clone())?;
         }
-        if let Some(path) = journal {
+        if let Some(path) = journal
+            && !records.is_empty()
+        {
             // Under aigit-work.lock the previous step has been settled before
             // a new forward write. Replace its unused preparation, if any.
             let prepared = wd.gitdir.join(INSTALL);

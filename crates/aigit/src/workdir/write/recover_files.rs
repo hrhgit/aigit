@@ -228,6 +228,7 @@ impl WriteStep {
     }
 
     fn rollback_inner(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
+        let mut files_written = false;
         if self.files.from != self.files.to {
             let now = wd.snapshot(center)?;
             let target = super::super::resolution::rollback_tree(
@@ -236,17 +237,22 @@ impl WriteStep {
                 &self.files.from,
                 &self.files.to,
             )?;
-            if target != now
-                && let Err(e) = wd.apply(&now, &target)
-            {
-                if e.code == "changed" && !e.data["ignored"].is_array() {
-                    return Err(Error::new("busy", e.message).with(e.data));
+            if target != now {
+                if let Err(e) = wd.apply(&now, &target) {
+                    if e.code == "changed" && !e.data["ignored"].is_array() {
+                        return Err(Error::new("busy", e.message).with(e.data));
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+                files_written = true;
             }
         }
-        if let Some(entries) = self.index.as_deref() {
-            wd.rollback_index_entries(entries, self.from.len())?;
+        let index_updated = match self.index.as_deref() {
+            Some(entries) => wd.rollback_index_entries(entries, self.from.len())?,
+            None => false,
+        };
+        if files_written && !index_updated {
+            wd.try_refresh_index_stat();
         }
         self.drop_stale_merging(wd)
     }
@@ -376,6 +382,9 @@ impl WorkDir {
         }
         if step.files.from != step.files.to {
             failpoint("merge_files");
+            if matches!(step.action, Action::Adopt { .. }) {
+                self.try_refresh_index_stat();
+            }
         }
         Ok(())
     }
@@ -409,6 +418,9 @@ impl WorkDir {
             &conflicts,
         )?;
         if !conflicts.is_empty() {
+            if step.files.from != step.files.to {
+                self.try_refresh_index_stat();
+            }
             self.clear_write_step()?;
         }
         Ok(())

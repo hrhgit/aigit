@@ -575,6 +575,7 @@ fn item12_13_index_stat_refreshed_and_parallel_spread() {
     // `aigit abandon` also leaves real stat on reset files.
     lab.set_line(&w3, "f.txt", 3, "to-abandon");
     lab.ok(&w3, &["publish"]);
+    common::next_second();
     lab.ok(&w3, &["abandon"]);
     assert_nonzero_stat(&lab, &w3, "f.txt");
     assert_eq!(

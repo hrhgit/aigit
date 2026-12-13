@@ -313,13 +313,14 @@ impl WorkDir {
 
     /// Undo matching entries only. Plan deletions before checking for surviving
     /// parents/children, then install the edit against that exact snapshot.
+    /// Returns `true` when `<gitdir>/index` was rewritten (and stat-refreshed).
     pub(super) fn rollback_index_entries(
         &self,
         records: &[IndexPathRecord],
         hash_len: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if records.is_empty() || self.index_install_pending()? {
-            return Ok(());
+            return Ok(false);
         }
         self.ensure_worktree()?;
         let copy = IndexCopy::new(self)?;
@@ -340,8 +341,9 @@ impl WorkDir {
         }
         undo.retain(|r| r.after.is_none() || !overlaps(&present, r.path.as_bytes()));
         if undo.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        copy.rollback(self, &undo, hash_len)
+        copy.rollback(self, &undo, hash_len)?;
+        Ok(true)
     }
 }
