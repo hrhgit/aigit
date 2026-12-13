@@ -1,7 +1,7 @@
 //! Lifecycle, stop, unrelated, and validation parse tests for the Claude Code host adapter.
 
-use aigit_agent::contract::{Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
-use aigit_agent::hosts::claude::Claude;
+use aigit_host_claude::Claude;
+use aigit_host_kit::contract::{Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
 use serde_json::json;
 use std::path::Path;
 

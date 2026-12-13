@@ -1,6 +1,7 @@
 use aigit_agent::contract::{Output, Reply};
 use aigit_agent::core::delivery::receipt::Receipt;
 use aigit_agent::{core, decide, extension, hosts, usage};
+use aigit_host_kit::before_tool_peek;
 use aigit_plugin_kit::out::line;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -99,18 +100,18 @@ fn hook(args: &[String]) -> i32 {
     let side_channel = std::env::var_os("AIGIT_AGENT_LOG").is_some()
         || std::env::var_os("AIGIT_AGENT_REPLY").is_some();
     if !side_channel {
-        match hosts::before_tool_peek::check(&*host, hook_name, &raw) {
-            hosts::before_tool_peek::Peek::Skip(resolved) => {
+        match before_tool_peek::check(&*host, hook_name, &raw) {
+            before_tool_peek::Peek::Skip(resolved) => {
                 return write_output(
                     host.render_hook(None, Some(&resolved), &Reply::Nothing),
                     None,
                 );
             }
-            hosts::before_tool_peek::Peek::UsageError(e) => {
+            before_tool_peek::Peek::UsageError(e) => {
                 eprintln!("aigit-agent: {}: {e}", host.name());
                 return 2;
             }
-            hosts::before_tool_peek::Peek::FullParse => {}
+            before_tool_peek::Peek::FullParse => {}
         }
     }
     let out = match serde_json::from_slice::<Value>(&raw) {
@@ -136,7 +137,7 @@ fn hook(args: &[String]) -> i32 {
                     host.noop(Some(&event), Some(&event.hook_name))
                 }
                 Ok(None) => host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing),
-                Err(e) if e.starts_with(hosts::USAGE_ERR_PREFIX) => {
+                Err(e) if e.starts_with(aigit_host_kit::fields::USAGE_ERR_PREFIX) => {
                     eprintln!("aigit-agent: {}: {e}", host.name());
                     return 2;
                 }

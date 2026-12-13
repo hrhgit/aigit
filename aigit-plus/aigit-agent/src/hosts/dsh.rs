@@ -6,11 +6,11 @@
 //! forwards each moment as JSON on stdin to `aigit-agent hook dsh <hook>` and
 //! applies the JSON action printed on stdout.
 
-use super::{Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
     HookEvent, Host, HostCapabilities, Moment, Reply, Subagent, SubagentMoment, ToolHoldSpec,
     TurnEnd, WakeCall, WakeOutcome,
 };
+use aigit_host_kit::fields::{self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -108,8 +108,8 @@ fn parse_payload(
     payload: &Value,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
-    let body = super::hook_field(obj.get("hook").or_else(|| obj.get("event")), "hook")?;
-    let hook_name = super::resolve_hook_name(hook, body, |a, b| family(a) == family(b))?;
+    let body = fields::hook_field(obj.get("hook").or_else(|| obj.get("event")), "hook")?;
+    let hook_name = fields::resolve_hook_name(hook, body, |a, b| family(a) == family(b))?;
     let Some(moment) = resolve_moment(hook_name, obj)? else {
         return Ok(None);
     };
@@ -123,7 +123,7 @@ fn parse_payload(
             let id = opt_str(actor, "id")?;
             let kind = opt_str(actor, "kind")?;
             // Single four-host subagent-end rule: end unless active background work.
-            let end = super::is_subagent_end(&moment, turn_end.as_ref());
+            let end = fields::is_subagent_end(&moment, turn_end.as_ref());
             if end && id.is_none() {
                 return Err("subagent end requires id".into());
             }
@@ -226,7 +226,7 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
         }
         Some(_) => return Err("stop_reason must be a string or JSON object".into()),
     };
-    let has_error = obj.get("error").is_some_and(super::has_non_empty_value);
+    let has_error = obj.get("error").is_some_and(fields::has_non_empty_value);
     let bg_active = has_bg == Some(true)
         || active_jobs.is_some_and(|count| count > 0)
         || active_subagents.is_some_and(|count| count > 0);
@@ -245,7 +245,7 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
                 || obj.get("hook").and_then(Value::as_str) == Some("agent/turn-stopping")
         }
     };
-    Ok(super::build_turn_end(RawTurnEnd {
+    Ok(fields::build_turn_end(RawTurnEnd {
         failed: reason_settled == Some(false) || aborted == Some(true) || has_error,
         normal: reason_settled == Some(true),
         background,
@@ -257,7 +257,7 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
 fn stop_reason_settled(reason: &str) -> Option<bool> {
     if reason == "completed" {
         Some(true)
-    } else if super::is_failed_stop_reason(reason) {
+    } else if fields::is_failed_stop_reason(reason) {
         Some(false)
     } else {
         None

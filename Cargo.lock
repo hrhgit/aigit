@@ -27,6 +27,7 @@ dependencies = [
 name = "aigit-agent"
 version = "0.3.0"
 dependencies = [
+ "aigit-host-claude",
  "aigit-host-kit",
  "aigit-plugin-kit",
  "getrandom",
@@ -93,6 +94,17 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "aigit-host-claude"
+version = "0.3.0"
+dependencies = [
+ "aigit-host-kit",
+ "aigit-plugin-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

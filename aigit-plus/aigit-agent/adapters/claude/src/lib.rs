@@ -3,17 +3,18 @@
 //! Translates Claude Code hook payloads (`SessionStart`, `SessionEnd`,
 //! `UserPromptSubmit`, `PostToolBatch`, `PreToolUse`, `PostToolUse`,
 //! `PostToolUseFailure`, `SubagentStop`, `Stop`, `StopFailure`) to and from the
-//! unified `aigit-agent` contract (`crate::contract`).
+//! unified `aigit-agent` contract (`aigit_host_kit::contract`).
 
 mod wake;
 
-use super::{Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
-use crate::contract::{
-    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
-    WakeCall, WakeOutcome,
+use aigit_host_kit::contract::{
+    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Subagent, Tool, ToolHoldSpec,
+    TurnEnd, WakeCall, WakeOutcome,
 };
+use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
+use aigit_host_kit::files::read_json;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Claude;
 
@@ -32,7 +33,7 @@ impl Host for Claude {
 
     fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
         let mut actor = event.subagent.clone()?;
-        super::lineage::claude(&mut actor, &event.raw)?;
+        lookup_parent(&mut actor, &event.raw)?;
         Some((actor.parent, actor.parent_is_root))
     }
 
@@ -53,7 +54,7 @@ impl Host for Claude {
 
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
         let failure = event.hook_name == "PostToolUseFailure";
-        super::hook_output(&event.moment, reply, failure)
+        fields::hook_output(&event.moment, reply, failure)
     }
 
     fn can_wake(&self) -> bool {
@@ -73,6 +74,35 @@ impl Host for Claude {
     }
 }
 
+fn lookup_parent(actor: &mut Subagent, payload: &Value) -> Option<()> {
+    let id = actor.id.as_deref()?;
+    if !id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return None;
+    }
+    let transcript = Path::new(payload["transcript_path"].as_str()?);
+    if transcript.extension()? != "jsonl"
+        || transcript.file_stem()?.to_str()? != payload["session_id"].as_str()?
+    {
+        return None;
+    }
+    let meta = read_json(
+        &transcript
+            .with_extension("")
+            .join("subagents")
+            .join(format!("agent-{id}.meta.json")),
+        false,
+    )?;
+    actor.parent = meta["parentAgentId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    actor.parent_is_root = actor.parent.is_none() && meta["spawnDepth"] == 1;
+    Some(())
+}
+
 /// Single-source `BeforeTool` hold table maintained right beside [`parse_tool`] (L-12).
 const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     foreground_tools: &["Bash", "PowerShell", "MultiEdit", "REPL"],
@@ -87,8 +117,8 @@ fn parse_payload(
     payload: &Value,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
-    let body = super::hook_field(obj.get("hook_event_name"), "hook_event_name")?;
-    let event_name = super::resolve_hook_name(hook, body, |a, b| a == b)?;
+    let body = fields::hook_field(obj.get("hook_event_name"), "hook_event_name")?;
+    let event_name = fields::resolve_hook_name(hook, body, |a, b| a == b)?;
     // For a tool hook: whether the call is over, and whether it failed.
     let (moment, phase) = match event_name {
         "SessionStart" => (Moment::SessionStart, None),
@@ -104,8 +134,8 @@ fn parse_payload(
     let turn_end = (moment == Moment::TurnEnd)
         .then(|| parse_turn_end(obj, event_name))
         .transpose()?;
-    let end = super::is_subagent_end(&moment, turn_end.as_ref());
-    let subagent = super::agent_field(obj, event_name == "SubagentStop", end)?;
+    let end = fields::is_subagent_end(&moment, turn_end.as_ref());
+    let subagent = fields::agent_field(obj, event_name == "SubagentStop", end)?;
     Ok(Some(HookEvent {
         host: host_name.into(),
         moment,
@@ -121,8 +151,8 @@ fn parse_payload(
 
 /// `after`: `None` before the call, else whether it failed.
 fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
-    let name = super::tool_name(obj)?.to_string();
-    let input = super::opt(obj, "tool_input", "a JSON object", Value::as_object)?;
+    let name = fields::tool_name(obj)?.to_string();
+    let input = fields::opt(obj, "tool_input", "a JSON object", Value::as_object)?;
     let field = |key| input.map_or(Ok(None), |input| opt_str(input, key));
     let file = |key| Ok::<_, String>(field(key)?.map(|p| vec![PathBuf::from(p)]));
     let writes = match name.as_str() {
@@ -199,7 +229,7 @@ fn classify_claude_read(
     let Some(path) = paths.and_then(|mut v| v.pop()) else {
         return (Vec::new(), Vec::new());
     };
-    let has_pages = input.is_some_and(|m| super::has_range_arg(m, &["pages"]));
+    let has_pages = input.is_some_and(|m| fields::has_range_arg(m, &["pages"]));
     if has_pages {
         return (Vec::new(), Vec::new());
     }
@@ -231,10 +261,10 @@ fn classify_claude_read(
         }
         return (Vec::new(), Vec::new());
     }
-    let has_range = input.is_some_and(|m| super::has_range_arg(m, &["offset", "limit", "pages"]));
+    let has_range = input.is_some_and(|m| fields::has_range_arg(m, &["offset", "limit", "pages"]));
     if !has_range {
         (vec![path], Vec::new())
-    } else if let Some((start, end)) = input.and_then(super::range_from_args) {
+    } else if let Some((start, end)) = input.and_then(fields::range_from_args) {
         (Vec::new(), vec![ReadRange { path, start, end }])
     } else {
         (Vec::new(), Vec::new())
@@ -249,13 +279,13 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
         Some(_) => return Err("background_tasks must be an array".into()),
     };
     let failed = event_name == "StopFailure"
-        || obj.get("error").is_some_and(super::has_non_empty_value)
-        || super::any_bool(obj, &["is_error", "interrupted", "aborted"]) == Some(true)
+        || obj.get("error").is_some_and(fields::has_non_empty_value)
+        || fields::any_bool(obj, &["is_error", "interrupted", "aborted"]) == Some(true)
         || obj
             .get("stop_reason")
             .and_then(Value::as_str)
-            .is_some_and(super::is_failed_stop_reason);
-    Ok(super::build_turn_end(RawTurnEnd {
+            .is_some_and(fields::is_failed_stop_reason);
+    Ok(fields::build_turn_end(RawTurnEnd {
         failed,
         normal: true,
         background,

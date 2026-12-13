@@ -1,11 +1,12 @@
-//! Shared host adapter utilities: bounded sorted directory scanning, local
-//! loopback TCP client, and test temporary directories.
+//! Local loopback TCP and test directories for built-in hosts.
 
+#[cfg(test)]
 use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(test)]
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Default connect/read/write timeout for local loopback wake endpoints.
 pub(crate) const LOCAL_TCP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,39 +31,6 @@ pub(crate) fn send_local_tcp(port: u16, payload: &[u8]) -> Result<TcpStream, Loc
         .and_then(|()| stream.flush())
         .map_err(LocalTcpError::Write)?;
     Ok(stream)
-}
-
-/// Scan regular files in `dir` matching `accept(file_name, &metadata)`, sorted
-/// by `(mtime, name)` newest-first (`newest_first = true`) or oldest-first,
-/// optionally truncated to `limit`.
-pub(crate) fn scan_dir_sorted(
-    dir: &Path,
-    newest_first: bool,
-    limit: Option<usize>,
-    mut accept: impl FnMut(&str, &fs::Metadata) -> bool,
-) -> io::Result<Vec<PathBuf>> {
-    let entries = fs::read_dir(dir)?;
-    let mut files: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() || !accept(&name, &meta) {
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((modified, name, entry.path()));
-    }
-    if newest_first {
-        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    } else {
-        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    }
-    if let Some(cap) = limit {
-        files.truncate(cap);
-    }
-    Ok(files.into_iter().map(|(_, _, p)| p).collect())
 }
 
 #[cfg(test)]

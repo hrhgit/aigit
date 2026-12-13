@@ -8,8 +8,8 @@
 //! that `status` is `"idle"`, then send two newline-terminated JSON lines
 //! (`auth` + `user`) and close the socket.
 
-use crate::hosts::util::scan_dir_sorted;
-use crate::platform;
+use aigit_host_kit::files::scan_dir_sorted;
+use aigit_plugin_kit::platform;
 use serde::Deserialize;
 use serde_json::json;
 use std::ffi::OsStr;
@@ -243,7 +243,6 @@ pub(crate) fn format_wire_messages(token: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hosts::util::TestTempDir;
     use serde_json::Value;
     use std::fs;
 
@@ -314,7 +313,7 @@ mod tests {
 
     #[test]
     fn verify_session_idle_matches_idle_and_rejects_busy_or_mismatch() {
-        let dir = TestTempDir::new("claude-wake-verify");
+        let dir = tempfile::tempdir().unwrap();
         // Unrelated non-json and corrupt json files must be skipped gracefully.
         fs::write(dir.path().join("notes.txt"), "ignore me").unwrap();
         fs::write(dir.path().join("broken.json"), "{not json").unwrap();
@@ -391,7 +390,7 @@ mod tests {
 
     #[test]
     fn verify_session_idle_prefers_newest_file_for_same_socket() {
-        let dir = TestTempDir::new("claude-wake-newest");
+        let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("100.json"),
             json!({
@@ -436,7 +435,7 @@ mod tests {
 
     #[test]
     fn verify_uses_direct_pid_lookup_skips_oversized_and_scans_past_128_files() {
-        let dir = TestTempDir::new("claude-wake-direct-and-unbounded");
+        let dir = tempfile::tempdir().unwrap();
         // Write an oversized 100 KiB file matching the socket (must be skipped).
         let huge = format!(
             "{{\"sessionId\":\"sess-huge\",\"messagingSocketPath\":\"/tmp/huge.sock\",\"status\":\"idle\",\"pad\":\"{}\"}}",

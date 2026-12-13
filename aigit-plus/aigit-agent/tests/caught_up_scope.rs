@@ -5,9 +5,9 @@ mod common;
 
 use aigit_agent::contract::Host;
 use aigit_agent::hosts::agy::Agy;
-use aigit_agent::hosts::claude::Claude;
 use aigit_agent::hosts::codex::Codex;
 use aigit_agent::hosts::dsh::Dsh;
+use aigit_host_claude::Claude;
 use common::{Scene, Sub, post_tool, wait_caught_up};
 use serde_json::json;
 use std::path::PathBuf;

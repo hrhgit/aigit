@@ -9,8 +9,9 @@
 //! via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
 
 use crate::contract::{HookEvent, Moment, WakeOutcome};
-use crate::hosts::util::{LocalTcpError, scan_dir_sorted, send_local_tcp};
+use crate::hosts::util::{LocalTcpError, send_local_tcp};
 use crate::platform;
+use aigit_host_kit::files::scan_dir_sorted;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;

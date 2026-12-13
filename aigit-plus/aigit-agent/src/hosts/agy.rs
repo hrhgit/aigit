@@ -11,10 +11,12 @@ mod wake;
 use self::bg::{
     HOLD_SPEC, detect_background, determine_tool_ok, has_non_empty_error, parse_manage_task_update,
 };
-use super::{Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64, trim_non_empty};
 use crate::contract::{
     HookEvent, Host, HostCapabilities, Moment, Output, ReadRange, Reply, Tool, ToolHoldSpec,
     TurnEnd, WakeCall, WakeOutcome, WakeWitness,
+};
+use aigit_host_kit::fields::{
+    self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64, trim_non_empty,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -111,8 +113,8 @@ fn parse_payload(
     payload: &Value,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
-    let body = super::hook_field(obj.get("hookEventName"), "hookEventName")?;
-    let event_name = super::resolve_hook_name(hook, body, |a, b| a == b)?;
+    let body = fields::hook_field(obj.get("hookEventName"), "hookEventName")?;
+    let event_name = fields::resolve_hook_name(hook, body, |a, b| a == b)?;
     let moment = match event_name {
         "SessionStart" => Moment::SessionStart,
         "PreInvocation" => Moment::BeforeModel,
@@ -148,8 +150,8 @@ fn parse_payload(
         .transpose()?;
     let subagent = match (session.as_deref(), root_session) {
         (Some(session_id), Some(root_id)) if session_id != root_id => {
-            let end = super::is_subagent_end(&moment, turn_end.as_ref());
-            Some(super::lineage::actor(session_id.to_owned(), None, end))
+            let end = fields::is_subagent_end(&moment, turn_end.as_ref());
+            Some(fields::actor(session_id.to_owned(), None, end))
         }
         _ => None,
     };
@@ -312,7 +314,7 @@ fn read_paths(name: &str, args: &Obj, obj: &Obj, after: bool) -> (Vec<PathBuf>, 
         }
         Some(AgyReadResult::Truncated) => (Vec::new(), Vec::new()),
         None => {
-            let has_range = super::has_range_arg(
+            let has_range = fields::has_range_arg(
                 args,
                 &[
                     "StartLine",
@@ -327,8 +329,8 @@ fn read_paths(name: &str, args: &Obj, obj: &Obj, after: bool) -> (Vec<PathBuf>, 
             );
             if !has_range {
                 (vec![path], Vec::new())
-            } else if !super::has_range_arg(args, &["ByteOffset", "byte_offset"])
-                && let Some((start, end)) = super::range_from_args(args)
+            } else if !fields::has_range_arg(args, &["ByteOffset", "byte_offset"])
+                && let Some((start, end)) = fields::range_from_args(args)
             {
                 (Vec::new(), vec![ReadRange { path, start, end }])
             } else {
@@ -365,7 +367,7 @@ const READ_ONLY_TOOLS: &str = "read_file view_file view_file_outline view_code_i
     read_board post_message swarm_wait search_marketplace list_plugin_accounts";
 
 fn classify_tool_writes(name: &str, args: &Obj) -> Option<Vec<PathBuf>> {
-    if super::listed(WRITE_TOOLS, name) {
+    if fields::listed(WRITE_TOOLS, name) {
         // Known file-modifying tool without an extractable path: return None
         // so the core falls back to a full workspace scan instead of assuming
         // zero files were modified.
@@ -373,7 +375,7 @@ fn classify_tool_writes(name: &str, args: &Obj) -> Option<Vec<PathBuf>> {
         return (!paths.is_empty()).then_some(paths);
     }
     let action = args.get("Action").and_then(Value::as_str);
-    let read_only = super::listed(READ_ONLY_TOOLS, name)
+    let read_only = fields::listed(READ_ONLY_TOOLS, name)
         || (name == "manage_task" && matches!(action, Some("list" | "status")))
         || (name == "manage_subagents" && action == Some("list"));
     read_only.then(Vec::new)
@@ -412,7 +414,7 @@ fn parse_turn_end(obj: &Obj) -> Result<TurnEnd, String> {
     let continued = opt_bool(obj, "continuationActive")?.unwrap_or(false);
     let normal_reason = opt_str(obj, "terminationReason")?.map(|r| r == "NO_TOOL_CALL");
     let fully_idle = opt_bool(obj, "fullyIdle")?;
-    Ok(super::build_turn_end(RawTurnEnd {
+    Ok(fields::build_turn_end(RawTurnEnd {
         failed: normal_reason == Some(false) || has_non_empty_error(obj),
         normal: normal_reason == Some(true),
         background: fully_idle.map(|idle| !idle),

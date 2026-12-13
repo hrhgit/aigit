@@ -1,8 +1,8 @@
 //! Antigravity (`agy`) background tool classification, `manage_task` progress
 //! parsing, and `run_command` exit-status extraction.
 
-use super::super::Obj;
 use crate::contract::{TaskState, ToolHoldSpec};
+use aigit_host_kit::fields::{self, Obj};
 use serde_json::Value;
 
 /// Single-source `BeforeTool` hold table maintained right beside `parse_tool` (L-12).
@@ -266,8 +266,7 @@ pub(super) fn determine_tool_ok(name: &str, obj: &Obj, background: Option<bool>)
 }
 
 pub(super) fn has_non_empty_error(obj: &Obj) -> bool {
-    obj.get("error")
-        .is_some_and(super::super::has_non_empty_value)
+    obj.get("error").is_some_and(fields::has_non_empty_value)
 }
 
 /// Lines in a `run_command` string result before the `Command output:` / `Log output:` body.

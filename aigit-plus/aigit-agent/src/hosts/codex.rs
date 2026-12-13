@@ -2,10 +2,12 @@
 
 mod wake;
 
-use super::{Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty};
 use crate::contract::{
     HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
     WakeCall, WakeOutcome,
+};
+use aigit_host_kit::fields::{
+    self, Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -60,7 +62,7 @@ impl Host for Codex {
     }
 
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
-        super::hook_output(&event.moment, reply, false)
+        fields::hook_output(&event.moment, reply, false)
     }
 
     fn can_wake(&self) -> bool {
@@ -105,8 +107,8 @@ fn parse_payload(
     payload: &Value,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
-    let body = super::hook_field(obj.get("hook_event_name"), "hook_event_name")?;
-    let event_name = super::resolve_hook_name(hook, body, |a, b| a == b)?;
+    let body = fields::hook_field(obj.get("hook_event_name"), "hook_event_name")?;
+    let event_name = fields::resolve_hook_name(hook, body, |a, b| a == b)?;
     let moment = match event_name {
         "SessionStart" => Moment::SessionStart,
         "SessionEnd" => Moment::SessionEnd,
@@ -123,8 +125,8 @@ fn parse_payload(
     let turn_end = (moment == Moment::TurnEnd)
         .then(|| parse_turn_end(obj, event_name))
         .transpose()?;
-    let end = super::is_subagent_end(&moment, turn_end.as_ref());
-    let subagent = super::agent_field(obj, event_name == "SubagentStop", end)?;
+    let end = fields::is_subagent_end(&moment, turn_end.as_ref());
+    let subagent = fields::agent_field(obj, event_name == "SubagentStop", end)?;
     Ok(Some(HookEvent {
         host: host_name.to_string(),
         moment,
@@ -139,7 +141,7 @@ fn parse_payload(
 }
 
 fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
-    let name = super::tool_name(obj)?.trim().to_string();
+    let name = fields::tool_name(obj)?.trim().to_string();
     let input = match obj.get("tool_input") {
         None | Some(Value::Null) => None,
         Some(v @ (Value::Object(_) | Value::String(_))) => Some(v),
@@ -214,7 +216,7 @@ fn read_paths(name: &str, input: Option<&Value>) -> (Vec<PathBuf>, Vec<ReadRange
         return (Vec::new(), Vec::new());
     };
     if obj.get("mode").and_then(Value::as_str) == Some("indentation")
-        || super::has_range_arg(obj, &["pages", "indentation"])
+        || fields::has_range_arg(obj, &["pages", "indentation"])
     {
         return (Vec::new(), Vec::new());
     }
@@ -226,13 +228,13 @@ fn read_paths(name: &str, input: Option<&Value>) -> (Vec<PathBuf>, Vec<ReadRange
         return (Vec::new(), Vec::new());
     };
     let path = PathBuf::from(raw);
-    let has_range = super::has_range_arg(
+    let has_range = fields::has_range_arg(
         obj,
         &["offset", "limit", "start_line", "end_line", "view_range"],
     );
     if !has_range {
         (vec![path], Vec::new())
-    } else if let Some((start, end)) = super::range_from_args(obj) {
+    } else if let Some((start, end)) = fields::range_from_args(obj) {
         (Vec::new(), vec![ReadRange { path, start, end }])
     } else {
         (Vec::new(), Vec::new())
@@ -303,12 +305,12 @@ fn apply_patch_text(input: Option<&Value>) -> Option<&str> {
 }
 
 fn apply_patch_paths(input: Option<&Value>) -> Option<Vec<PathBuf>> {
-    super::parse_apply_patch_paths(apply_patch_text(input)?)
+    fields::parse_apply_patch_paths(apply_patch_text(input)?)
 }
 
 fn apply_patch_add_paths(input: Option<&Value>) -> Vec<PathBuf> {
     apply_patch_text(input)
-        .map(super::parse_apply_patch_add_paths)
+        .map(fields::parse_apply_patch_add_paths)
         .unwrap_or_default()
 }
 
@@ -418,13 +420,13 @@ fn is_background_tool(moment: &Moment, input: Option<&Value>, response: Option<&
 }
 
 fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
-    let continued = super::opt_bool(obj, "stop_hook_active")?.unwrap_or(false);
+    let continued = fields::opt_bool(obj, "stop_hook_active")?.unwrap_or(false);
     // Whether one of the space-separated `keys` holds the boolean `value`.
     let any = |keys: &str, value: bool| {
         let mut keys = keys.split_whitespace();
         keys.any(|key| obj.get(key).and_then(Value::as_bool) == Some(value))
     };
-    let error = obj.get("error").is_some_and(super::has_non_empty_value);
+    let error = obj.get("error").is_some_and(fields::has_non_empty_value);
     let failed = event_name == "Interrupt"
         || any("interrupted aborted is_error", true)
         || error
@@ -433,7 +435,7 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
             .get("stop_reason")
             .or_else(|| obj.get("reason"))
             .and_then(Value::as_str)
-            .is_some_and(super::is_failed_stop_reason);
+            .is_some_and(fields::is_failed_stop_reason);
     let tasks = obj.get("background_tasks").and_then(Value::as_array);
     let mut counts = ["active_jobs", "active_subagents"].iter();
     let active = any("fully_idle fullyIdle", false)
@@ -454,7 +456,7 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
         None
     };
     // Both Stop and SubagentStop are Normal when not failed (matching Claude).
-    Ok(super::build_turn_end(RawTurnEnd {
+    Ok(fields::build_turn_end(RawTurnEnd {
         failed,
         normal: matches!(event_name, "Stop" | "SubagentStop"),
         background,

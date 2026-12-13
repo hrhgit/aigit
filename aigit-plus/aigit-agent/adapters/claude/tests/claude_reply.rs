@@ -1,8 +1,8 @@
 //! Reply capability (`can_reply`) and rendering (`render`) tests
 //! for the Claude Code host adapter.
 
-use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
-use aigit_agent::hosts::claude::Claude;
+use aigit_host_claude::Claude;
+use aigit_host_kit::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 

@@ -15,7 +15,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 
 ### 第四批的依据和进展
 
-- **P3 首家迁移核对。** 先验证复用 Claude Code 原有适配逻辑的方案。随包 [hooks.json](../../aigit-plus/aigit-agent/hosts/claude/hooks/hooks.json) 有十个事件，独立样例只有九个，缺少用于分隔工具批次的 `PostToolBatch`。现有 [Rust 适配器](../../aigit-plus/aigit-agent/src/hosts/claude.rs)还支持空闲核对与反向叫醒。保留 Python 样例验证跨语言协议，避免维护两套完整的生产适配器。
+- **P3 首家迁移核对。** 先验证复用 Claude Code 原有适配逻辑的方案。随包 [hooks.json](../../aigit-plus/aigit-agent/hosts/claude/hooks/hooks.json) 有十个事件，独立样例只有九个，缺少用于分隔工具批次的 `PostToolBatch`。现有 [Rust 适配器](../../aigit-plus/aigit-agent/adapters/claude/src/lib.rs)还支持空闲核对与反向叫醒。保留 Python 样例验证跨语言协议，避免维护两套完整的生产适配器。
 - **P4 测量与自用。** 冲突、补跟共用 [协作测量工具](../../bench/collaboration.py)的程序定位和环境隔离。`e7014111b` 对应的运行代码在 WSL 上用同一批 debug 程序核对流程，1、2 个工作目录及两种 Git 模式，协作 16 组、补跟 16 组、冲突 4 组通过。对照两侧用相同程序，验证的是路径和断言，不能据此判断性能改善。
 - **隔离副本走查。** 将 `e7014111b` 的项目文件在临时目录重新建库，接入 A、B、C。A 占位，主检出执行普通 `git commit`，提交刚结束时中心仍在原提交。B 下一次查询及队列处理后主干包含该提交。B 独立落地，C 跟上，A 保持原位。A 释放占位后执行 `publish --catch-up` 即追平。两种 Git 模式下四个检出目录都干净，两份内容都在。该场景保留实际钩子，未手动移动引用。尚未验证原有自用中心的升级。
 

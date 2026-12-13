@@ -4,7 +4,8 @@
 mod common;
 
 use aigit_agent::contract::Host;
-use aigit_agent::hosts::{self, agy::Agy, claude::Claude, codex::Codex, dsh::Dsh};
+use aigit_agent::hosts::{self, agy::Agy, codex::Codex, dsh::Dsh};
+use aigit_host_claude::Claude;
 use common::{Scene, base, kernel_holds};
 use serde_json::{Value, json};
 use std::fs;
@@ -119,7 +120,7 @@ fn hook_name_conflict_fails_with_usage_error_across_all_hosts() {
             .parse(Some(cli_hook), &payload)
             .expect_err("conflicting hook names must fail parse");
         assert!(
-            err.starts_with(hosts::USAGE_ERR_PREFIX),
+            err.starts_with(aigit_host_kit::fields::USAGE_ERR_PREFIX),
             "{host_name}: expected usage prefix, got {err:?}"
         );
 

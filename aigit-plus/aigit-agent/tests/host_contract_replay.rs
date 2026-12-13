@@ -9,7 +9,7 @@ use aigit_agent::contract::{
     ReplyCapabilities, Subagent, Tool, ToolHoldSpec, TurnEnd, TurnOutcome, WakeWitness,
 };
 use aigit_agent::core;
-use aigit_agent::hosts::claude::Claude;
+use aigit_host_claude::Claude;
 use common::replay::decide;
 use common::{Scene, kernel_holds, tell, undelivered, wait_caught_up};
 use serde_json::{Value, json};

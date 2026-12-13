@@ -2,8 +2,11 @@
 //! Native Rust adapters may also share the contract. Looking up a registration
 //! never invokes a host.
 
+pub mod before_tool_peek;
 mod bundled;
 pub mod contract;
+pub mod fields;
+pub mod files;
 pub use bundled::Bundled;
 
 use aigit_plugin_kit::{Error, git, platform};

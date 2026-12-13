@@ -1,3 +1,5 @@
+mod peek;
+
 use super::util::TestTempDir;
 use super::{all, by_name, wake_adapter};
 use crate::contract::WakeCapabilities;

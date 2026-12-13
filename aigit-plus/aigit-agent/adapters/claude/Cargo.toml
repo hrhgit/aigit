@@ -1,0 +1,13 @@
+[package]
+name = "aigit-host-claude"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-host-kit = { path = "../../host-kit" }
+aigit-plugin-kit = { path = "../../../aigit-plugin-kit", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

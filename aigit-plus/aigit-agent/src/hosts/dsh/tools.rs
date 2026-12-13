@@ -1,5 +1,5 @@
-use super::{Obj, opt_bool, opt_str};
 use crate::contract::{ReadRange, Tool, ToolHoldSpec};
+use aigit_host_kit::fields::{self, Obj, opt_bool, opt_str};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -47,7 +47,7 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         match args {
             Some(args) => path(args, ["input", "patch"])?
                 .as_deref()
-                .map(super::super::parse_apply_patch_add_paths)
+                .map(fields::parse_apply_patch_add_paths)
                 .unwrap_or_default(),
             None => Vec::new(),
         }
@@ -102,18 +102,18 @@ fn read_paths(
     let Some(path) = targets.into_iter().next() else {
         return Ok((Vec::new(), Vec::new()));
     };
-    if args.is_some_and(|a| super::super::has_range_arg(a, &["pages"])) {
+    if args.is_some_and(|a| fields::has_range_arg(a, &["pages"])) {
         return Ok((Vec::new(), Vec::new()));
     }
     let has_range = args.is_some_and(|a| {
-        super::super::has_range_arg(
+        fields::has_range_arg(
             a,
             &["offset", "limit", "view_range", "start_line", "end_line"],
         )
     });
     if !has_range {
         Ok((vec![path], Vec::new()))
-    } else if let Some((start, end)) = args.and_then(super::super::range_from_args) {
+    } else if let Some((start, end)) = args.and_then(fields::range_from_args) {
         Ok((Vec::new(), vec![ReadRange { path, start, end }]))
     } else {
         Ok((Vec::new(), Vec::new()))
@@ -135,7 +135,7 @@ fn look_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, Strin
 fn classify_writes(tool_name: &str, args: Option<&Obj>) -> Result<Option<Vec<PathBuf>>, String> {
     let one = |p: Option<String>| p.map(|p| vec![PathBuf::from(p)]);
     let args = match (tool_name, args) {
-        (name, _) if super::super::listed(NON_WRITING, name) => return Ok(Some(vec![])),
+        (name, _) if fields::listed(NON_WRITING, name) => return Ok(Some(vec![])),
         ("write" | "edit" | "str_replace_editor" | "apply_patch", Some(args)) => args,
         _ => return Ok(None),
     };
@@ -143,7 +143,7 @@ fn classify_writes(tool_name: &str, args: Option<&Obj>) -> Result<Option<Vec<Pat
         "write" | "edit" => one(path(args, ["file_path", "path"])?),
         "apply_patch" => path(args, ["input", "patch"])?
             .as_deref()
-            .and_then(super::super::parse_apply_patch_paths),
+            .and_then(fields::parse_apply_patch_paths),
         _ => match opt_str(args, "command")?.as_deref() {
             Some("view") => Some(vec![]),
             Some("create" | "str_replace" | "insert") => one(path(args, ["path", "file_path"])?),

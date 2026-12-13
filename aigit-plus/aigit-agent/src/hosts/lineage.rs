@@ -1,68 +1,8 @@
-use super::util::scan_dir_sorted;
-use crate::contract::{Subagent, SubagentMoment};
+use crate::contract::Subagent;
+use aigit_host_kit::files::{read_json, scan_dir_sorted};
 use serde_json::Value;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-
-const LIMIT: u64 = 64 * 1024;
-const HEADER_LIMIT: u64 = 1024 * 1024;
 const MAX_AGY_MESSAGES: usize = 256;
-
-fn json(path: &Path, first_line: bool) -> Option<Value> {
-    let limit = if first_line { HEADER_LIMIT } else { LIMIT };
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut reader = BufReader::new(file.take(limit + 1));
-    let mut bytes = Vec::new();
-    if first_line {
-        reader.read_until(b'\n', &mut bytes).ok()?;
-    } else {
-        reader.read_to_end(&mut bytes).ok()?;
-    }
-    (bytes.len() <= limit as usize).then(|| serde_json::from_slice(&bytes).ok())?
-}
-
-pub(super) fn actor(id: String, kind: Option<String>, end: bool) -> Subagent {
-    Subagent {
-        id: Some(id),
-        kind,
-        parent: None,
-        parent_is_root: false,
-        moment: end.then_some(SubagentMoment::End),
-    }
-}
-
-pub(super) fn claude(actor: &mut Subagent, payload: &Value) -> Option<()> {
-    let id = actor.id.as_deref()?;
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
-        return None;
-    }
-    let transcript = Path::new(payload["transcript_path"].as_str()?);
-    if transcript.extension()? != "jsonl"
-        || transcript.file_stem()?.to_str()? != payload["session_id"].as_str()?
-    {
-        return None;
-    }
-    let meta = json(
-        &transcript
-            .with_extension("")
-            .join("subagents")
-            .join(format!("agent-{id}.meta.json")),
-        false,
-    )?;
-    actor.parent = meta["parentAgentId"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
-    actor.parent_is_root = actor.parent.is_none() && meta["spawnDepth"] == 1;
-    Some(())
-}
 
 pub(super) fn codex(actor: &mut Subagent, payload: &Value, end: bool) -> Option<()> {
     let path = payload[if end {
@@ -71,7 +11,7 @@ pub(super) fn codex(actor: &mut Subagent, payload: &Value, end: bool) -> Option<
         "transcript_path"
     }]
     .as_str()?;
-    let header = json(Path::new(path), true)?;
+    let header = read_json(Path::new(path), true)?;
     if header["type"] != "session_meta"
         || header["payload"]["id"].as_str()? != actor.id.as_deref()?
     {
@@ -105,7 +45,7 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
     .ok()?;
 
     for path in candidates {
-        let Some(msg) = json(&path, false) else {
+        let Some(msg) = read_json(&path, false) else {
             continue;
         };
         let Some("invoke_subagent" | "swarm" | "run_workflow") = msg
@@ -139,6 +79,7 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
 mod tests {
     use super::super::util::TestTempDir;
     use super::*;
+    use aigit_host_kit::fields::actor;
     use serde_json::json;
     use std::fs;
 

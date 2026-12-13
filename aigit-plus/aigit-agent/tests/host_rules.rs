@@ -4,7 +4,8 @@
 use aigit_agent::contract::{
     Host, Moment, Output, Reply, SubagentMoment, TurnDisposition, TurnOutcome,
 };
-use aigit_agent::hosts::{agy::Agy, claude::Claude, codex::Codex, dsh::Dsh};
+use aigit_agent::hosts::{agy::Agy, codex::Codex, dsh::Dsh};
+use aigit_host_claude::Claude;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
