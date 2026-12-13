@@ -10,7 +10,7 @@
 use crate::hosts::{Host, agy, claude};
 use crate::{Error, Result};
 use aigit_plugin_kit::git;
-use aigit_plugin_kit::owned::{self, FileState, Manifest, OwnedFile};
+use aigit_plugin_kit::owned::{self, FileState, Manifest, OwnedFile, Proof};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,13 +87,10 @@ pub fn baseline(wt: &Path, rels: &[String]) -> Baseline {
     let manifest = owned::load_bound(wt);
     let may_claim = rels
         .iter()
-        .filter(|rel| match owned::probe(wt, rel) {
-            FileState::Missing => manifest
-                .as_ref()
-                .and_then(|m| m.get(rel))
-                .is_none_or(|f| f.owner == OWNER),
-            FileState::File(_) => proof(manifest.as_ref(), wt, rel).is_ok(),
-            FileState::Other => false,
+        .filter(|rel| {
+            let rec = manifest.as_ref().and_then(|m| m.get(rel));
+            rec.is_none_or(|r| r.owner == OWNER)
+                && matches!(Proof::check(wt, rel, rec), Proof::Missing | Proof::Owned)
         })
         .cloned()
         .collect();
@@ -229,12 +226,12 @@ fn proof(
     rel: &str,
 ) -> std::result::Result<OwnedFile, &'static str> {
     let rec = manifest.and_then(|m| m.get(rel));
-    match (owned::probe(wt, rel), rec) {
-        (FileState::Other, _) => Err("not_file"),
-        (FileState::Missing, _) | (_, None) => Err("unrecorded"),
-        (_, Some(r)) if r.owner != OWNER => Err("other_owner"),
-        (FileState::File(d), Some(r)) if r.kind == "file" && d == r.digest => Ok(r.clone()),
-        (FileState::File(_), Some(_)) => Err("changed"),
+    let mine = rec.filter(|r| r.owner == OWNER);
+    match Proof::check(wt, rel, mine) {
+        Proof::Missing => Err("unrecorded"),
+        Proof::Unrecorded if rec.is_some() => Err("other_owner"),
+        Proof::Owned => mine.cloned().ok_or("unrecorded"),
+        reason => Err(reason.as_str()),
     }
 }
 
@@ -256,5 +253,40 @@ fn walk(wt: &Path, rel: &str, out: &mut Vec<String>) {
     names.sort();
     for name in names {
         walk(wt, &format!("{rel}/{name}"), out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_owner_keeps_the_path_even_when_missing_or_changed() {
+        let dir = std::env::temp_dir().join(format!("aigit-setup-other-{}", std::process::id()));
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let rel = "settings.json";
+        let rec = OwnedFile {
+            owner: "other".into(),
+            path: rel.into(),
+            root: rel.into(),
+            kind: "file".into(),
+            digest: owned::bytes_digest(b"original"),
+        };
+        owned::save(&dir, "other", vec![rec]).unwrap();
+        let m = owned::load_bound(&dir).unwrap();
+        let check = |reason| {
+            assert_eq!(proof(Some(&m), &dir, rel), Err(reason));
+            assert!(!baseline(&dir, &[rel.to_owned()]).may_claim(rel));
+        };
+        check("unrecorded");
+        fs::write(dir.join(rel), b"original").unwrap();
+        check("other_owner");
+        fs::write(dir.join(rel), b"edited").unwrap();
+        check("other_owner");
+        fs::remove_file(dir.join(rel)).unwrap();
+        fs::create_dir(dir.join(rel)).unwrap();
+        check("not_file");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

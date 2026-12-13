@@ -60,6 +60,25 @@ pub enum Proof {
 }
 
 impl Proof {
+    /// 核对当前路径和调用方选出的记录。归属者和是否允许删除由调用方判断。
+    pub fn check(worktree: &Path, rel: &str, record: Option<&OwnedFile>) -> Self {
+        let file = match open_regular(worktree, rel) {
+            Ok(file) => file,
+            Err(reason) => return reason,
+        };
+        let Some(rec) = record.filter(|r| r.path == rel) else {
+            return Self::Unrecorded;
+        };
+        if rec.kind != "file" {
+            return Self::Changed;
+        }
+        match digest_reader(file) {
+            Ok(d) if d == rec.digest => Self::Owned,
+            Ok(_) => Self::Changed,
+            Err(_) => Self::NotFile,
+        }
+    }
+
     /// 固定原因码（给 JSON 用）。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -103,20 +122,7 @@ impl Manifest {
 
     /// 对照盘上的 `rel`：类型、内容都要和清单一致才是 [`Proof::Owned`]。
     pub fn prove(&self, worktree: &Path, rel: &str) -> Proof {
-        let state = probe(worktree, rel);
-        let Some(rec) = self.get(rel) else {
-            return match state {
-                FileState::Missing => Proof::Missing,
-                FileState::Other => Proof::NotFile,
-                FileState::File(_) => Proof::Unrecorded,
-            };
-        };
-        match state {
-            FileState::Missing => Proof::Missing,
-            FileState::Other => Proof::NotFile,
-            FileState::File(d) if rec.kind == "file" && d == rec.digest => Proof::Owned,
-            FileState::File(_) => Proof::Changed,
-        }
+        Proof::check(worktree, rel, self.get(rel))
     }
 }
 
@@ -140,7 +146,7 @@ pub fn parents_real(worktree: &Path, rel: &str) -> bool {
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_dir() => {}
             Ok(_) => return false,
-            Err(_) => return true,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
         }
     }
     true
@@ -148,17 +154,22 @@ pub fn parents_real(worktree: &Path, rel: &str) -> bool {
 
 /// 看 `<worktree>/<rel>` 现在是什么（读不出内容、或上层穿过软链接都按 [`FileState::Other`]）。
 pub fn probe(worktree: &Path, rel: &str) -> FileState {
-    let abs = worktree.join(rel);
-    if !parents_real(worktree, rel) {
-        return FileState::Other;
+    match open_regular(worktree, rel).and_then(|f| digest_reader(f).map_err(|_| Proof::NotFile)) {
+        Ok(digest) => FileState::File(digest),
+        Err(Proof::Missing) => FileState::Missing,
+        Err(_) => FileState::Other,
     }
+}
+
+fn open_regular(worktree: &Path, rel: &str) -> std::result::Result<fs::File, Proof> {
+    if !parents_real(worktree, rel) {
+        return Err(Proof::NotFile);
+    }
+    let abs = worktree.join(rel);
     match fs::symlink_metadata(&abs) {
-        Err(_) => FileState::Missing,
-        Ok(m) if !m.file_type().is_file() => FileState::Other,
-        Ok(_) => match file_digest(&abs) {
-            Ok(d) => FileState::File(d),
-            Err(_) => FileState::Other,
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Proof::Missing),
+        Ok(m) if m.file_type().is_file() => fs::File::open(&abs).map_err(|_| Proof::NotFile),
+        _ => Err(Proof::NotFile),
     }
 }
 
@@ -237,7 +248,10 @@ pub fn save(worktree: &Path, owner: &str, files: Vec<OwnedFile>) -> Result<bool>
 
 /// 文件内容摘要：`sha256:<十六进制>`。
 pub fn file_digest(path: &Path) -> std::io::Result<String> {
-    let mut f = fs::File::open(path)?;
+    digest_reader(fs::File::open(path)?)
+}
+
+fn digest_reader(mut f: fs::File) -> std::io::Result<String> {
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
     Ok(bytes_digest(&buf))
@@ -282,6 +296,14 @@ mod tests {
         assert_eq!(m.prove(&dir, "sub/none"), Proof::Missing);
         fs::write(dir.join("sub/b.json"), "{}").unwrap();
         assert_eq!(m.prove(&dir, "sub/b.json"), Proof::Unrecorded);
+        let mut rec = m.files[0].clone();
+        assert_eq!(
+            Proof::check(&dir, "sub/b.json", Some(&rec)),
+            Proof::Unrecorded
+        );
+        rec.kind = "symlink".into();
+        assert_eq!(Proof::check(&dir, "sub/a.json", Some(&rec)), Proof::Changed);
+        assert_eq!(Proof::check(&dir, "sub/a.json/x", None), Proof::NotFile);
         fs::write(dir.join("sub/a.json"), "{\"x\":1}").unwrap();
         assert_eq!(m.prove(&dir, "sub/a.json"), Proof::Changed);
         assert_eq!(m.roots(), vec!["sub/a.json".to_string()]);

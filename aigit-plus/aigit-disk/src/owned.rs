@@ -85,11 +85,8 @@ pub fn judge(wt: &Path, generated: &[GeneratedEntry]) -> GeneratedJudgement {
                 out.allowed.push(abs);
                 continue;
             }
-            let proof = match trusted {
-                Some(m) => m.prove(wt, &rel),
-                None => unrecorded_or_not_file(wt, &rel),
-            };
-            match (proof, trusted.and_then(|m| m.get(&rel))) {
+            let rec = trusted.and_then(|m| m.get(&rel));
+            match (Proof::check(wt, &rel, rec), rec) {
                 (Proof::Owned, Some(rec)) => {
                     out.allowed.push(abs.clone());
                     out.proven.push(ProvenFile {
@@ -108,14 +105,6 @@ pub fn judge(wt: &Path, generated: &[GeneratedEntry]) -> GeneratedJudgement {
     }
     out.unproven.sort_by(|a, b| a.path.cmp(&b.path));
     out
-}
-
-fn unrecorded_or_not_file(wt: &Path, rel: &str) -> Proof {
-    match owned::probe(wt, rel) {
-        owned::FileState::File(_) => Proof::Unrecorded,
-        owned::FileState::Other => Proof::NotFile,
-        owned::FileState::Missing => Proof::Missing,
-    }
 }
 
 fn proof_roots(manifest: Option<&Manifest>) -> Vec<String> {
