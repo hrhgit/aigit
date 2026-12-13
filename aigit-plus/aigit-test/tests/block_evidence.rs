@@ -585,3 +585,9 @@ fn named_block_recheck_timeout_reruns_on_next_round_and_preserves_failure() {
     assert_eq!(unit(&r_ok2, "b")["cached"], false, "{r_ok2}");
     assert!(note(&lab, &c4).starts_with("tests: pass"));
 }
+
+#[path = "block_evidence/notes_recovery.rs"]
+mod notes_recovery;
+
+#[path = "block_evidence/notes_config.rs"]
+mod notes_config;
