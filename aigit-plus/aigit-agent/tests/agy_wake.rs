@@ -1,6 +1,10 @@
 //! Waking an idle agy session from outside (docs/plus/agent/wake.md).
 
 mod common;
+#[path = "agy_wake/transport.rs"]
+mod transport;
+#[path = "common/wake_server.rs"]
+mod wake_server;
 
 use common::wake::{
     FakeAgy, WAKE_ENDPOINT, agy_edit, agy_hook, agy_session_start, agy_stop, tell_cmd,

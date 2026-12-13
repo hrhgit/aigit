@@ -1,6 +1,10 @@
 //! Waking an idle dsh session via its local TCP bridge endpoint.
 
 mod common;
+#[path = "dsh_wake/transport.rs"]
+mod transport;
+#[path = "common/wake_server.rs"]
+mod wake_server;
 
 use common::wake::tell_cmd;
 use common::{Scene, bin_dir};

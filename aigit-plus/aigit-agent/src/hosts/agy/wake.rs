@@ -9,13 +9,13 @@
 //! via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
 
 use crate::contract::{HookEvent, Moment, WakeOutcome};
-use crate::hosts::util::{LocalTcpError, is_io_timeout, scan_dir_sorted, send_local_tcp};
+use crate::hosts::util::{LocalTcpError, scan_dir_sorted, send_local_tcp};
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::net::TcpStream;
+use std::io::{Read, Seek, SeekFrom};
+mod response;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_LOGS: usize = 50;
@@ -26,7 +26,6 @@ const MAX_TAIL_BYTES: u64 = 1024 * 1024;
 /// Total byte budget across all log files scanned in one wake lookup (M-14).
 const MAX_TOTAL_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const NO_TOKEN_WHY: &str = "没有叫醒口令：启动 agy 时没带 aigit agent wake-token";
-const MAX_ERROR_BODY: usize = 512;
 const PORT_MARKER: &str = "Language server listening on random port at ";
 const ENDPOINT: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
 
@@ -137,23 +136,6 @@ pub(crate) fn app_data_dir_from_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-enum PostOutcome {
-    Delivered,
-    ConnectFailed(String),
-    Failed(String),
-    Uncertain(String),
-}
-
-impl PostOutcome {
-    fn into_wake(self) -> WakeOutcome {
-        match self {
-            PostOutcome::Delivered => WakeOutcome::Delivered,
-            PostOutcome::ConnectFailed(e) | PostOutcome::Failed(e) => WakeOutcome::Failed(e),
-            PostOutcome::Uncertain(e) => WakeOutcome::Uncertain(e),
-        }
-    }
-}
-
 /// Wake an idle agy session by posting `text` to its local HTTP server.
 /// Uses the cached port from `address` first; only rescans `log/` if the
 /// cached port is missing or unreachable before sending.
@@ -172,10 +154,8 @@ pub(super) fn wake(
     let addr = parse_address(address);
     if let Some(cached_port) = addr.port {
         match post_message_classified(cached_port, session, token, text) {
-            PostOutcome::Delivered => return WakeOutcome::Delivered,
-            PostOutcome::Failed(e) => return WakeOutcome::Failed(e),
-            PostOutcome::Uncertain(e) => return WakeOutcome::Uncertain(e),
-            PostOutcome::ConnectFailed(connect_err) => {
+            Ok(outcome) => return outcome,
+            Err(connect_err) => {
                 // Cached port is unreachable (e.g. agy restarted): fall back to log scan.
                 let Ok((log_dir, cli_only)) = resolve_log_dir(addr.app_dir.as_deref()) else {
                     return WakeOutcome::Failed(connect_err);
@@ -186,7 +166,8 @@ pub(super) fn wake(
                 if fresh_port == cached_port {
                     return WakeOutcome::Failed(connect_err);
                 }
-                return post_message_classified(fresh_port, session, token, text).into_wake();
+                return post_message_classified(fresh_port, session, token, text)
+                    .unwrap_or_else(WakeOutcome::Failed);
             }
         }
     }
@@ -198,7 +179,7 @@ pub(super) fn wake(
         Ok(p) => p,
         Err(e) => return WakeOutcome::Failed(e),
     };
-    post_message_classified(port, session, token, text).into_wake()
+    post_message_classified(port, session, token, text).unwrap_or_else(WakeOutcome::Failed)
 }
 
 fn resolve_log_dir(address: Option<&str>) -> Result<(PathBuf, bool), String> {
@@ -332,7 +313,13 @@ fn scan_log_bounded(path: &Path, session: &str, budget: &mut u64) -> Option<u16>
     if found_session { port } else { None }
 }
 
-fn post_message_classified(port: u16, session: &str, token: &str, text: &str) -> PostOutcome {
+/// Only a connection failure is safe to retry against another port.
+fn post_message_classified(
+    port: u16,
+    session: &str,
+    token: &str,
+    text: &str,
+) -> Result<WakeOutcome, String> {
     let body = json!({
         "cascadeId": session,
         "items": [{"text": text}],
@@ -354,77 +341,14 @@ fn post_message_classified(port: u16, session: &str, token: &str, text: &str) ->
     let stream = match send_local_tcp(port, request.as_bytes()) {
         Ok(stream) => stream,
         Err(LocalTcpError::Connect(err)) => {
-            return PostOutcome::ConnectFailed(format!("连不上本机 agy 端口 {port}：{err}"));
+            return Err(format!("连不上本机 agy 端口 {port}：{err}"));
         }
         Err(LocalTcpError::Write(err)) => {
-            return PostOutcome::Failed(format!("往 agy 发消息失败：{err}"));
+            return Ok(WakeOutcome::Failed(format!("往 agy 发消息失败：{err}")));
         }
     };
 
-    read_status(stream)
-}
-
-fn read_status(stream: TcpStream) -> PostOutcome {
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = match reader.read_line(&mut status_line) {
-        Ok(n) => n,
-        Err(e) if is_io_timeout(&e) => {
-            return PostOutcome::Uncertain(format!("没读到 agy 的回复：{e}"));
-        }
-        Err(e) => return PostOutcome::Failed(format!("没读到 agy 的回复：{e}")),
-    };
-    if n == 0 {
-        return PostOutcome::Failed("agy 关闭了连接，没有返回状态行".into());
-    }
-    let Some(code) = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-    else {
-        return PostOutcome::Failed(format!("看不懂 agy 的 HTTP 状态行：{}", status_line.trim()));
-    };
-
-    let mut content_length: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let read = match reader.read_line(&mut line) {
-            Ok(read) => read,
-            Err(e) if is_io_timeout(&e) => {
-                return PostOutcome::Uncertain(format!("没读完 agy 的响应头：{e}"));
-            }
-            Err(e) => return PostOutcome::Failed(format!("没读完 agy 的响应头：{e}")),
-        };
-        if read == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().ok();
-        }
-    }
-
-    if code == 200 {
-        return PostOutcome::Delivered;
-    }
-
-    let detail = read_error_body(&mut reader, content_length);
-    if detail.is_empty() {
-        PostOutcome::Failed(format!("agy 拒绝了叫醒请求（HTTP {code}）"))
-    } else {
-        PostOutcome::Failed(format!("agy 拒绝了叫醒请求（HTTP {code}）：{detail}"))
-    }
-}
-
-fn read_error_body(reader: &mut BufReader<TcpStream>, content_length: Option<usize>) -> String {
-    let limit = content_length.unwrap_or(MAX_ERROR_BODY).min(MAX_ERROR_BODY);
-    if limit == 0 {
-        return String::new();
-    }
-    let mut buf = Vec::new();
-    let _ = reader.take(limit as u64).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).trim().to_string()
+    Ok(response::read_status(stream))
 }
 
 #[cfg(test)]

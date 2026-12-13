@@ -11,10 +11,10 @@ use crate::hosts::util::{LocalTcpError, is_io_timeout, send_local_tcp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
-use std::net::TcpStream;
 
 const NO_ADDRESS_WHY: &str = "没有 dsh 叫醒入口：dsh 桥接没开入口或者版本太旧";
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+const MAX_ERROR_SNIPPET: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WakeAddress {
@@ -95,7 +95,7 @@ fn send_request(addr: &WakeAddress, session: &str, text: &str) -> WakeOutcome {
     read_response(stream)
 }
 
-fn read_response(stream: TcpStream) -> WakeOutcome {
+fn read_response<R: Read>(stream: R) -> WakeOutcome {
     let mut reader = BufReader::new(stream).take(MAX_RESPONSE_BYTES);
     let mut line = String::new();
     let n = match reader.read_line(&mut line) {
@@ -103,15 +103,31 @@ fn read_response(stream: TcpStream) -> WakeOutcome {
         Err(e) if is_io_timeout(&e) => {
             return WakeOutcome::Uncertain(format!("没读到 dsh 叫醒入口的回复：{e}"));
         }
-        Err(e) => return WakeOutcome::Failed(format!("没读到 dsh 叫醒入口的回复：{e}")),
+        Err(e) => return WakeOutcome::Unconfirmed(format!("没读到 dsh 叫醒入口的回复：{e}")),
     };
     if n == 0 {
-        return WakeOutcome::Failed("dsh 叫醒入口关闭了连接，没有返回结果".into());
+        return WakeOutcome::Unconfirmed("dsh 叫醒入口关闭了连接，没有返回结果".into());
     }
+    if !line.ends_with('\n') {
+        return WakeOutcome::Unconfirmed("dsh 叫醒入口返回的回复不完整".into());
+    }
+    parse_response_line(&line)
+}
+
+fn parse_response_line(line: &str) -> WakeOutcome {
     let trimmed = line.trim();
-    let resp: WakeResponse = match serde_json::from_str(trimmed) {
-        Ok(resp) => resp,
-        Err(_) => return WakeOutcome::Failed(format!("看不懂 dsh 叫醒入口的回复：{trimmed}")),
+    let bad = || {
+        WakeOutcome::Unconfirmed(format!(
+            "看不懂 dsh 叫醒入口的回复：{}",
+            &trimmed[..trimmed.floor_char_boundary(MAX_ERROR_SNIPPET)]
+        ))
+    };
+    // Deserialize directly so that duplicate fields cannot overwrite a refusal.
+    if !trimmed.starts_with('{') {
+        return bad();
+    }
+    let Ok(resp) = serde_json::from_str::<WakeResponse>(trimmed) else {
+        return bad();
     };
     if resp.ok {
         return WakeOutcome::Delivered;
@@ -202,5 +218,60 @@ mod tests {
             wake("session-1", Some("   "), "hello"),
             WakeOutcome::Failed(NO_ADDRESS_WHY.into())
         );
+    }
+
+    struct ErrReader(std::io::ErrorKind);
+
+    impl Read for ErrReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "injected"))
+        }
+    }
+
+    #[test]
+    fn read_response_classifies_io_errors_framing_and_json_strictly() {
+        assert_eq!(
+            read_response(&b"{\"ok\":true}\n"[..]),
+            WakeOutcome::Delivered
+        );
+        assert_eq!(
+            read_response(&b"{\"ok\":false,\"why\":\"busy\"}\n"[..]),
+            WakeOutcome::Failed("dsh 拒绝了叫醒请求：busy".into())
+        );
+        assert_eq!(
+            read_response(&b"{\"ok\":false}\n"[..]),
+            WakeOutcome::Failed("dsh 拒绝了叫醒请求".into())
+        );
+        assert!(matches!(
+            read_response(ErrReader(std::io::ErrorKind::TimedOut)),
+            WakeOutcome::Uncertain(_)
+        ));
+        assert!(matches!(
+            read_response(ErrReader(std::io::ErrorKind::WouldBlock)),
+            WakeOutcome::Uncertain(_)
+        ));
+        assert!(matches!(
+            read_response(ErrReader(std::io::ErrorKind::ConnectionReset)),
+            WakeOutcome::Unconfirmed(_)
+        ));
+        let oversized = vec![b'x'; MAX_RESPONSE_BYTES as usize + 16];
+        for raw in [
+            &b""[..],
+            &b"{\"ok\":true}"[..],
+            &b"{\"ok\":false,\"why\":\"busy\"}"[..],
+            &b"{\"ok\":false,\"ok\":true}\n"[..],
+            &b"{\"ok\":true,\"ok\":false}\n"[..],
+            &b"[true,null]\n"[..],
+            &b"[false,\"busy\"]\n"[..],
+            &b"{\"ok\":true} {}\n"[..],
+            &b"\xff\xfe\n"[..],
+            &oversized[..],
+        ] {
+            assert!(
+                matches!(read_response(raw), WakeOutcome::Unconfirmed(_)),
+                "expected Unconfirmed for {:?}",
+                &raw[..raw.len().min(64)]
+            );
+        }
     }
 }

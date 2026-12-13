@@ -20,8 +20,15 @@
        回 `{"ok": false, "why": "<中文原因>"}\n` 后关连接。
      - 确认 `agent.status === 'idle'` 后，同步调 `agent.followup(...)` 开新一轮，
        回 `{"ok": true}\n` 后关连接。
-   - 未记下 `aigit_wake` 时直接返回失败原因；连接失败或 `ok: false` 时保留空闲状态和待办，
+   - 未记下 `aigit_wake`、地址格式错、连接失败、写出失败，或收到完整换行结尾的合法 JSON 对象
+     `{"ok": false, ...}\n` 明确拒绝时归 `Failed`，保留空闲状态和待办（允许重试），
      并在 `aigit agent status` 的 `woken.why` 里记下原因。
+   - 收到完整换行结尾的合法 JSON 对象 `{"ok": true}\n` 时归 `Delivered`。
+   - 完整写出请求后读回复超时（3 秒）维持 `Uncertain`；若对端读取后无回复关连接、发生非超时读错、
+     返回缺换行或超限的半截回复、非 JSON、非 JSON 对象（如数组）或字段重复、类型不合法的回复，归 `Unconfirmed`：
+     保留待办并置 `wake_unconfirmed`、`due_next_turn`、翻回 `Busy`（记 `woken.ok = false`），
+     后续 `tell`、并发 `wake_dirty` 或重新空闲均不再自动重发该待办，留待下一次正常 hook
+     （如 `turn-start` 或 `turn-end`）送出。
 
 ## 用户要做什么
 
