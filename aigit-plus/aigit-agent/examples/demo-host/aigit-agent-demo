@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Standalone mock external host adapter (`demo`) for aigit-agent protocol v1.
+
+Subcommands:
+  setup              Project-scope exclusive config (plan/install/check/remove_plan/remove)
+  hook [<hook_name>] Native hook bridge (`BeforeTool` fast short-circuit + bidirectional JSON + ack)
+  wake               Deliver wake text into the temporary JSONL inbox in `address`
+"""
+
+import json, os, re, shutil, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+PROTOCOL_VERSION = 1
+MANAGED_BY = "aigit-agent-demo"
+CONFIG_DIR_REL, CONFIG_FILE_REL = ".demo-host", ".demo-host/aigit-agent.json"
+EXCLUDE_LINE = "/.demo-host/aigit-agent.json"
+EXCLUDE_START, EXCLUDE_END = "# aigit-agent-demo start", "# aigit-agent-demo end"
+SCOPES = ["project"]
+WAKE_CAPS = {"can_wake": True, "checks_idle": True}
+BUILTIN_HOSTS = {"claude", "codex", "agy", "dsh"}
+HOST_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
+GIT_LOC_VARS = {
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
+}
+CONFIG_HOOKS = ("session_start", "session_end", "turn_start", "before_model", "before_tool", "after_tool", "turn_end")
+MOMENT_MAP = {k: k for k in CONFIG_HOOKS} | {"turn_end_final": "turn_end"}
+ORDINARY_BEFORE_TOOLS = {"edit", "read", "search"}
+FOREGROUND_HOLD_TOOLS = {"shell", "bash", "run"}
+WHOLE_FILE_WRITE_TOOLS = {"write"}
+NON_WRITING_TOOLS = {"read", "search"}
+
+
+def is_v1(val) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val == PROTOCOL_VERSION
+
+def write_json_line(stream, obj: dict) -> None:
+    stream.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    stream.flush()
+
+def read_stdin_json() -> tuple[dict | None, str | None]:
+    try:
+        data = json.loads(sys.stdin.read())
+    except json.JSONDecodeError as err:
+        return None, f"标准输入不是合法 JSON：{err}"
+    return (data, None) if isinstance(data, dict) else (None, "标准输入必须是 JSON 对象")
+
+def opt_str(obj: dict, *keys: str) -> str | None:
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+def run_git(cwd: str, args: list[str]) -> subprocess.CompletedProcess | None:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOC_VARS}
+    try:
+        return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# --- Item 3: setup ---
+
+def native_config(host_id: str, program: str) -> tuple[dict, bytes]:
+    cfg = {
+        "managed_by": MANAGED_BY, "schema_version": 1, "host": host_id, "program": program,
+        "hooks": {name: [program, "hook", name] for name in CONFIG_HOOKS},
+        "wake": {"command": [program, "wake"], **WAKE_CAPS},
+    }
+    return cfg, (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def setup_reply(host_id: str, ok: bool, message: str, items: list[dict]) -> int:
+    write_json_line(sys.stdout, {
+        "version": PROTOCOL_VERSION, "id": host_id, "ok": ok,
+        "message": message, "items": items, "scopes": SCOPES, "wake": WAKE_CAPS,
+    })
+    return 0 if ok else 1
+
+
+def inspect_dir(workdir: str, host_id: str, program: str) -> dict:
+    if not os.path.isdir(workdir):
+        return {"state": "missing_dir", "reason": f"目录不存在：{workdir}"}
+    cfg_dir, cfg_path = os.path.join(workdir, CONFIG_DIR_REL), os.path.join(workdir, CONFIG_FILE_REL)
+    if os.path.lexists(cfg_dir) and (stat.S_ISLNK(os.lstat(cfg_dir).st_mode) or not os.path.isdir(cfg_dir)):
+        return {"state": "conflict", "reason": f"{CONFIG_DIR_REL} 不是普通目录"}
+    if not os.path.lexists(cfg_path):
+        return {"state": "absent"}
+    st = os.lstat(cfg_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 是符号链接或非普通文件"}
+    tracked = run_git(workdir, ["ls-files", "--error-unmatch", "--", CONFIG_FILE_REL])
+    if tracked is not None and tracked.returncode == 0:
+        return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 已被 Git 跟踪"}
+    try:
+        raw = Path(cfg_path).read_bytes()
+    except OSError as err:
+        return {"state": "conflict", "reason": f"无法读取 {CONFIG_FILE_REL}：{err}"}
+    if raw == native_config(host_id, program)[1]:
+        return {"state": "installed"}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 不是有效的独占配置 JSON"}
+    old_prog = parsed.get("program") if isinstance(parsed, dict) else None
+    if isinstance(old_prog, str) and os.path.isabs(old_prog) and parsed == native_config(host_id, old_prog)[0]:
+        return {"state": "drifted", "old_program": old_prog}
+    return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 含有非本适配器独占内容或已被手改"}
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".aigit-demo-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_name, str(path))
+    except Exception:
+        if os.path.lexists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+def update_exclude_block(common_dir: Path, want_block: bool) -> None:
+    exclude_path = common_dir / "info" / "exclude"
+    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+    outside, in_block = [], False
+    for line in existing.splitlines():
+        if line == EXCLUDE_START:
+            in_block = True
+        elif in_block and line == EXCLUDE_END:
+            in_block = False
+        elif not in_block:
+            outside.append(line)
+    new_lines = list(outside)
+    if want_block and EXCLUDE_LINE not in outside and f"/{CONFIG_DIR_REL}/" not in outside:
+        if new_lines and new_lines[-1] != "":
+            new_lines.append("")
+        new_lines.extend([EXCLUDE_START, EXCLUDE_LINE, EXCLUDE_END])
+    while new_lines and new_lines[-1] == "":
+        new_lines.pop()
+    new_text = ("\n".join(new_lines) + "\n") if new_lines else ""
+    if new_text != existing:
+        atomic_write_bytes(exclude_path, new_text.encode("utf-8"))
+
+def sync_excludes(dirs: list[str], removing: bool) -> None:
+    seen: set[Path] = set()
+    for workdir in dirs:
+        if not os.path.isdir(workdir):
+            continue
+        res = run_git(workdir, ["rev-parse", "--git-common-dir"])
+        if res is None or res.returncode != 0 or not res.stdout.strip():
+            continue
+        common = Path(res.stdout.strip())
+        common = common if common.is_absolute() else (Path(workdir) / common).resolve()
+        if common in seen:
+            continue
+        seen.add(common)
+        want = True
+        if removing:
+            wt_res = run_git(workdir, ["worktree", "list", "--porcelain"])
+            lines = wt_res.stdout.splitlines() if wt_res and wt_res.returncode == 0 else []
+            wts = [ln[9:].strip() for ln in lines if ln.startswith("worktree ")] or [workdir]
+            want = any(os.path.lexists(os.path.join(wt, CONFIG_FILE_REL)) for wt in wts)
+        update_exclude_block(common, want_block=want)
+
+
+def validate_setup_request(req: dict, host_id: str) -> tuple[str, list[str], str] | str:
+    if not is_v1(req.get("version")):
+        return f"不支持的协议版本：{req.get('version')!r}（仅支持 {PROTOCOL_VERSION}）"
+    if req.get("id") != host_id:
+        return f"宿主标识不匹配：期望 {host_id!r}，收到 {req.get('id')!r}"
+    op = req.get("op")
+    if op not in ("plan", "install", "check", "remove_plan", "remove"):
+        return f"不支持的 setup 操作：{op!r}"
+    if req.get("scope") not in SCOPES:
+        return f"{host_id} 仅支持 project 范围，不支持 scope={req.get('scope')!r}"
+    dirs = req.get("dirs")
+    if not isinstance(dirs, list) or any(not isinstance(d, str) or not os.path.isabs(d) for d in dirs):
+        return "dirs 必须为绝对路径字符串数组"
+    prog = req.get("program")
+    if not isinstance(prog, str) or not os.path.isabs(prog) or not os.path.isfile(prog):
+        return f"program 必须指向存在的适配器绝对路径：{prog!r}"
+    return op, dirs, prog
+
+
+def plan_item(workdir: str, info: dict, op: str) -> dict:
+    st = info["state"]
+    if op == "plan":
+        if st == "installed":
+            return {"dir": workdir, "installed": True, "changed": False, "message": "已安装且路径一致"}
+        msg = f"将更新 {CONFIG_FILE_REL}（旧路径 {info['old_program']}）" if st == "drifted" else f"将写入 {CONFIG_FILE_REL}"
+        return {"dir": workdir, "installed": False, "changed": True, "message": msg}
+    if op == "check":
+        if st == "installed":
+            return {"dir": workdir, "installed": True, "changed": False, "message": "已安装且配置完整"}
+        msg = f"配置指向旧路径 {info['old_program']}" if st == "drifted" else info.get("reason", f"未安装 {CONFIG_FILE_REL}")
+        return {"dir": workdir, "installed": False, "changed": False, "message": msg}
+    if st in ("installed", "drifted"):
+        return {"dir": workdir, "installed": True, "changed": True, "message": f"将移除 {CONFIG_FILE_REL}"}
+    msg = f"保留非独占文件：{info['reason']}" if st == "conflict" else ("目录不存在，无需移除" if st == "missing_dir" else "未安装，无需移除")
+    return {"dir": workdir, "installed": False, "changed": False, "message": msg}
+
+
+def apply_setup(op: str, dirs: list[str], infos: list[dict], host_id: str, program: str) -> list[dict]:
+    items, done = [], set()
+    payload = native_config(host_id, program)[1] if op == "install" else b""
+    for workdir, info in zip(dirs, infos):
+        canon, st = os.path.realpath(workdir), info["state"]
+        if op == "install":
+            if st == "installed" or canon in done:
+                items.append({"dir": workdir, "installed": True, "changed": False, "message": "已安装，无需改动"})
+            else:
+                atomic_write_bytes(Path(workdir) / CONFIG_FILE_REL, payload)
+                done.add(canon)
+                msg = f"已更新 {CONFIG_FILE_REL}" if st == "drifted" else f"已安装 {CONFIG_FILE_REL}"
+                items.append({"dir": workdir, "installed": True, "changed": True, "message": msg})
+        elif st in ("installed", "drifted") and canon not in done:
+            cfg_path = Path(workdir) / CONFIG_FILE_REL
+            if os.path.lexists(cfg_path):
+                cfg_path.unlink()
+            cfg_dir = Path(workdir) / CONFIG_DIR_REL
+            if cfg_dir.is_dir() and not cfg_dir.is_symlink():
+                try:
+                    cfg_dir.rmdir()
+                except OSError:
+                    pass
+            done.add(canon)
+            items.append({"dir": workdir, "installed": False, "changed": True, "message": f"已移除 {CONFIG_FILE_REL}"})
+        else:
+            msg = f"已保留非独占文件：{info['reason']}" if st == "conflict" else ("目录不存在，无需移除" if st == "missing_dir" else "未安装，无需移除")
+            items.append({"dir": workdir, "installed": False, "changed": False, "message": msg})
+    sync_excludes(dirs, removing=(op == "remove"))
+    return items
+
+
+def cmd_setup(args: list[str], host_id: str) -> int:
+    if args:
+        return setup_reply(host_id, False, "setup 子命令不接受额外参数", [])
+    req, err = read_stdin_json()
+    if err or req is None:
+        return setup_reply(host_id, False, err or "无效请求", [])
+    validated = validate_setup_request(req, host_id)
+    if isinstance(validated, str):
+        return setup_reply(host_id, False, validated, [])
+    op, dirs, program = validated
+    infos = [inspect_dir(d, host_id, program) for d in dirs]
+    if op in ("plan", "install", "check"):
+        for d, info in zip(dirs, infos):
+            if info["state"] == "missing_dir":
+                return setup_reply(host_id, False, f"{info['reason']}，请确认目录路径后重试", [])
+            if op in ("plan", "install") and info["state"] == "conflict":
+                return setup_reply(host_id, False, f"{d} 存在冲突：{info['reason']}；拒绝覆盖，请先备份或手动移走该文件", [])
+    if op in ("plan", "check", "remove_plan"):
+        items = [plan_item(d, info, op) for d, info in zip(dirs, infos)]
+        return setup_reply(host_id, True, f"{op} 完成（{len(items)} 个目录）", items)
+    items = apply_setup(op, dirs, infos, host_id, program)
+    return setup_reply(host_id, True, f"{'安装' if op == 'install' else '移除'}完成（{len(items)} 个目录）", items)
+
+
+# --- Item 4: hook ---
+
+def resolve_hook_name(cli_hook: str | None, payload: dict) -> tuple[str | None, int]:
+    body = opt_str(payload, "hook", "event")
+    cli = cli_hook.strip() if isinstance(cli_hook, str) and cli_hook.strip() else None
+    if cli_hook is not None and cli is None:
+        sys.stderr.write("aigit-agent-demo: hook 参数不能为空\n")
+        return None, 2
+    if cli and body and cli != body:
+        sys.stderr.write(f"aigit-agent-demo: CLI hook '{cli}' 与输入 '{body}' 不一致\n")
+        return None, 2
+    if not (cli or body):
+        sys.stderr.write("aigit-agent-demo: 缺少 hook 名称\n")
+        return None, 1
+    return (cli or body), 0
+
+
+def can_short_circuit_before_tool(hook_name: str, payload: dict) -> bool:
+    if hook_name != "before_tool" or opt_str(payload, "tool_name", "name") not in ORDINARY_BEFORE_TOOLS:
+        return False
+    args = payload.get("tool_input")
+    if args is not None and not isinstance(args, dict):
+        return False
+    return all(box.get(k) in (None, False) for box in (payload, args or {}) for k in ("background", "run_in_background"))
+
+
+def parse_tool(payload: dict, after: bool) -> dict:
+    name = opt_str(payload, "tool_name", "name") or "unknown"
+    args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    path = opt_str(args, "path", "file_path")
+    bg_raw = next((v for v in (args.get("run_in_background"), args.get("background"), payload.get("run_in_background"), payload.get("background")) if v is not None), None)
+    bg = bg_raw if isinstance(bg_raw, bool) else (None if bg_raw is None and not after else False)
+    writes = [] if name in NON_WRITING_TOOLS else ([path] if name in ("edit", "write") and path else None)
+    reads, read_ranges, looks = [], [], ([path] if name in ("read", "search") and path else [])
+    if name == "read" and path:
+        s, e = args.get("start_line"), args.get("end_line")
+        if all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (s, e)) and e >= s:
+            read_ranges = [{"path": path, "start": s, "end": e}]
+        else:
+            reads = [path]
+    ok_val = None if not after else (
+        payload["ok"] if isinstance(payload.get("ok"), bool) else (
+            (not payload["is_error"]) if isinstance(payload.get("is_error"), bool) else True
+        )
+    )
+    tool = {
+        "name": name, "id": opt_str(payload, "call_id", "tool_call_id"), "writes": writes,
+        "whole_file_writes": [path] if name in WHOLE_FILE_WRITE_TOOLS and path else [],
+        "reads": reads, "read_ranges": read_ranges, "looks": looks,
+        "command": opt_str(args, "command") if name in FOREGROUND_HOLD_TOOLS else None,
+        "ok": ok_val, "background": bg,
+    }
+    if opt_str(payload, "task_id"):
+        tool["task_id"] = opt_str(payload, "task_id")
+    return tool
+
+
+def parse_turn_end(hook_name: str, payload: dict) -> dict:
+    raw = opt_str(payload, "outcome")
+    outcome = raw if raw in ("normal", "failed", "unknown") else ("failed" if payload.get("failed") is True or opt_str(payload, "error") else "unknown")
+    can_cont = False if (hook_name == "turn_end_final" or payload.get("can_reply") is False) else bool(payload.get("can_continue", True))
+    out: dict = {"outcome": outcome, "can_continue": can_cont, "continued": bool(payload.get("continued", False))}
+    if isinstance(payload.get("background"), bool):
+        out["background"] = payload["background"]
+    return out
+
+
+def build_wake_witness(moment, payload: dict, subagent: dict | None) -> dict:
+    if subagent is not None or moment == "session_end":
+        return {"kind": "keep"}
+    if opt_str(payload, "wake_address"):
+        return {"kind": "address", "address": opt_str(payload, "wake_address")}
+    inbox = opt_str(payload, "wake_inbox")
+    if not inbox:
+        return {"kind": "keep"}
+    if payload.get("wake_bind_session") or opt_str(payload, "wake_outcome"):
+        spec: dict = {"inbox": inbox}
+        if payload.get("wake_bind_session") and opt_str(payload, "session", "session_id"):
+            spec["session"] = opt_str(payload, "session", "session_id")
+        if opt_str(payload, "wake_outcome"):
+            spec["force_outcome"] = opt_str(payload, "wake_outcome")
+        return {"kind": "address", "address": json.dumps(spec, ensure_ascii=False, separators=(",", ":"))}
+    return {"kind": "address", "address": inbox}
+
+
+def build_replies(moment, payload: dict, turn_end: dict | None) -> dict:
+    if payload.get("can_reply") is False or moment == "session_end":
+        return {"context": False, "deny": False, "continue": False}
+    if isinstance(payload.get("replies"), dict):
+        r = payload["replies"]
+        return {"context": bool(r.get("context")), "deny": bool(r.get("deny")), "continue": bool(r.get("continue"))}
+    if moment == "turn_end":
+        return {"context": False, "deny": False, "continue": bool(turn_end and turn_end.get("can_continue"))}
+    if moment == "before_tool":
+        return {"context": True, "deny": bool(payload.get("can_deny", True)), "continue": False}
+    return {"context": moment in ("session_start", "turn_start", "before_model", "after_tool"), "deny": False, "continue": False}
+
+
+def build_hook_input(host_id: str, hook_name: str, payload: dict, workdir: str) -> dict | None:
+    if hook_name == "task_update":
+        st = opt_str(payload, "state")
+        tu: dict = {"state": st if st in ("running", "finished", "unknown") else "unknown"}
+        if opt_str(payload, "task_id"):
+            tu["task_id"] = opt_str(payload, "task_id")
+        moment: object = {"task_update": tu}
+    elif hook_name in MOMENT_MAP:
+        moment = MOMENT_MAP[hook_name]
+    else:
+        return None
+    turn_end = parse_turn_end(hook_name, payload) if moment == "turn_end" else None
+    tool = parse_tool(payload, moment == "after_tool") if moment in ("before_tool", "after_tool") else None
+    subagent = None
+    if isinstance(payload.get("subagent"), dict):
+        sa = payload["subagent"]
+        subagent = {"id": opt_str(sa, "id"), "kind": opt_str(sa, "kind"), "parent": opt_str(sa, "parent"), "parent_is_root": bool(sa.get("parent_is_root", False))}
+        if moment == "turn_end" and (turn_end is None or turn_end.get("background") is not True):
+            subagent["moment"] = "end"
+    fg_hold = moment == "before_tool" and tool is not None and tool["name"] in FOREGROUND_HOLD_TOOLS and tool.get("background") is not True
+    wake_cfg = payload.get("wake") if isinstance(payload.get("wake"), dict) else WAKE_CAPS
+    out: dict = {
+        "version": PROTOCOL_VERSION,
+        "event": {
+            "host": host_id, "moment": moment, "hook_name": hook_name,
+            "session": opt_str(payload, "session", "session_id"), "subagent": subagent,
+            "cwd": workdir, "tool": tool, "turn_end": turn_end, "raw": None,
+        },
+        "replies": build_replies(moment, payload, turn_end),
+        "before_model": True, "foreground_hold": fg_hold,
+        "wake_witness": build_wake_witness(moment, payload, subagent),
+        "wake": {"can_wake": bool(wake_cfg.get("can_wake", True)), "checks_idle": bool(wake_cfg.get("checks_idle", True))},
+    }
+    if moment == "session_start" and opt_str(payload, "source"):
+        out["session_source"] = opt_str(payload, "source")
+    return out
+
+
+def finish_proc(proc: subprocess.Popen, err_msg: str | None = None) -> tuple[int, str]:
+    if proc.stdin and not proc.stdin.closed:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    err_text = proc.stderr.read() if proc.stderr else ""
+    try:
+        code = proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        code = 1
+    if err_msg:
+        sys.stderr.write(f"aigit-agent-demo: {err_msg}\n")
+    return code, err_text
+
+def read_base_json(line: str) -> dict | None:
+    try:
+        obj = json.loads(line) if line else None
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) and is_v1(obj.get("version")) else None
+
+def exchange_with_base(agent_bin: str, host_id: str, program: str, workdir: str, hook_input: dict, drop_ack: str | None) -> int:
+    try:
+        proc = subprocess.Popen(
+            [agent_bin, "host", "hook", host_id, program], cwd=workdir,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", bufsize=1,
+        )
+    except OSError as err:
+        sys.stderr.write(f"aigit-agent-demo: 无法启动 {agent_bin}：{err}\n")
+        return 1
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        write_json_line(proc.stdin, hook_input)
+        resp1 = read_base_json(proc.stdout.readline())
+    except OSError as err:
+        finish_proc(proc, f"与底座通信失败：{err}")
+        return 1
+    if not resp1 or resp1.get("ok") is not True:
+        code, err_text = finish_proc(proc)
+        sys.stderr.write(f"aigit-agent-demo: {(resp1 or {}).get('message') or err_text.strip() or '底座返回失败或协议异常'}\n")
+        return code or 1
+    reply = resp1.get("reply") if isinstance(resp1.get("reply"), dict) else {}
+    kind = reply.get("kind")
+    key = "text" if kind == "context" else ("reason" if kind in ("deny", "continue") else None)
+    val = reply.get(key) if key else None
+    native_out = json.dumps({"action": kind, key: val}, ensure_ascii=False) + "\n" if key and isinstance(val, str) and val.strip() else ""
+    ack = bool(resp1.get("ack", False))
+    if ack and drop_ack == "before_write":
+        finish_proc(proc, "注入断开丢回执（写出前断开）")
+        return 1
+    if native_out:
+        try:
+            sys.stdout.write(native_out)
+            sys.stdout.flush()
+        except OSError as err:
+            finish_proc(proc, f"写出原生回复失败：{err}")
+            return 1
+    if not ack:
+        code, err_text = finish_proc(proc)
+        if code != 0:
+            sys.stderr.write(f"aigit-agent-demo: 底座退出非零（exit={code}）{err_text}\n")
+        return code
+    if drop_ack == "after_write":
+        finish_proc(proc, "注入断开丢回执（写出后未发回执）")
+        return 1
+    try:
+        write_json_line(proc.stdin, {"version": PROTOCOL_VERSION, "written": True})
+        resp2 = read_base_json(proc.stdout.readline())
+    except OSError as err:
+        finish_proc(proc, f"发送回执失败：{err}")
+        return 1
+    code, err_text = finish_proc(proc)
+    if not resp2 or resp2.get("ok") is not True or not isinstance(resp2.get("confirmed"), bool):
+        sys.stderr.write(f"aigit-agent-demo: 底座确认回复异常 {err_text}\n")
+        return code or 1
+    return code
+
+def cmd_hook(args: list[str], host_id: str) -> int:
+    if len(args) > 1:
+        sys.stderr.write("用法：aigit-agent-demo hook [<hook_name>]\n")
+        return 2
+    payload, err = read_stdin_json()
+    if err or payload is None:
+        sys.stderr.write(f"aigit-agent-demo: {err}\n")
+        return 1
+    hook_name, code = resolve_hook_name(args[0] if args else None, payload)
+    if code != 0 or hook_name is None or can_short_circuit_before_tool(hook_name, payload):
+        return code
+    workdir = opt_str(payload, "cwd") or os.getcwd()
+    if not os.path.isdir(workdir):
+        sys.stderr.write(f"aigit-agent-demo: 工作目录不存在：{workdir}\n")
+        return 1
+    hook_input = build_hook_input(host_id, hook_name, payload, workdir)
+    if hook_input is None:
+        return 0
+    aigit_exe = os.environ.get("AIGIT_EXE", "").strip()
+    sibling = os.path.join(os.path.dirname(os.path.abspath(aigit_exe)), "aigit-agent") if aigit_exe else ""
+    agent_bin = os.environ.get("AIGIT_AGENT_BIN", "").strip() or shutil.which("aigit-agent") or (sibling if os.path.isfile(sibling) else "")
+    if not agent_bin:
+        sys.stderr.write("aigit-agent-demo: 找不到 aigit-agent 可执行文件\n")
+        return 1
+    fault, env_drop = opt_str(payload, "fault"), os.environ.get("AIGIT_DEMO_DROP_ACK", "").strip().lower()
+    if fault in ("drop_ack", "drop_ack_before_write") or payload.get("inject_drop_ack") is True or env_drop in ("1", "true", "before_write", "drop_ack"):
+        drop_ack = "before_write"
+    elif fault == "drop_ack_after_write" or env_drop in ("after_write", "drop_ack_after_write"):
+        drop_ack = "after_write"
+    else:
+        drop_ack = None
+    return exchange_with_base(agent_bin, host_id, os.path.abspath(sys.argv[0]), workdir, hook_input, drop_ack)
+
+
+# --- Item 5: wake ---
+
+def wake_reply(host_id: str, outcome: str, message: str, exit_code: int = 0) -> int:
+    write_json_line(sys.stdout, {"version": PROTOCOL_VERSION, "id": host_id, "outcome": outcome, "message": message})
+    return exit_code
+
+def parse_wake_address(raw: str) -> tuple[str | None, str | None, str | None, str | None]:
+    trimmed = raw.strip()
+    if not trimmed.startswith("{"):
+        return trimmed, None, None, None
+    try:
+        obj = json.loads(trimmed)
+    except json.JSONDecodeError as err:
+        return None, None, None, f"wake address JSON 无效：{err}"
+    if not isinstance(obj, dict) or not opt_str(obj, "inbox"):
+        return None, None, None, "wake address 必须为包含 inbox 路径的 JSON 对象"
+    return opt_str(obj, "inbox"), opt_str(obj, "session"), opt_str(obj, "force_outcome"), None
+
+def cmd_wake(args: list[str], host_id: str) -> int:
+    if args:
+        return wake_reply(host_id, "failed", "wake 子命令不接受额外参数", exit_code=1)
+    req, err = read_stdin_json()
+    if err or req is None or not is_v1(req.get("version")) or req.get("id") != host_id:
+        return wake_reply(host_id, "failed", err or "wake 协议版本或宿主标识不匹配", exit_code=1)
+    session, workdir, text = opt_str(req, "session"), opt_str(req, "dir"), opt_str(req, "text")
+    if not session or not workdir or not os.path.isabs(workdir) or not text:
+        return wake_reply(host_id, "failed", "缺少有效的 session、dir（绝对路径）或 text", exit_code=1)
+    addr = req.get("address")
+    if not isinstance(addr, str) or not addr.strip():
+        return wake_reply(host_id, "failed", "缺少临时收件箱地址（address 为空）")
+    inbox, bound_session, force_outcome, addr_err = parse_wake_address(addr)
+    if addr_err or not inbox:
+        return wake_reply(host_id, "failed", addr_err or "无效的收件箱地址")
+    if bound_session is not None and bound_session != session:
+        return wake_reply(host_id, "failed", f"目标会话不匹配：绑定 {bound_session!r}，收到 {session!r}")
+    if not os.path.isabs(inbox) or not os.path.isdir(os.path.dirname(inbox)) or os.path.islink(inbox) or os.path.isdir(inbox):
+        return wake_reply(host_id, "failed", f"临时收件箱路径无效或父目录不存在：{inbox}")
+    forced = force_outcome or os.environ.get("AIGIT_DEMO_WAKE_OUTCOME", "").strip().lower()
+    if forced == "failed":
+        return wake_reply(host_id, "failed", "模拟 wake 明确失败（未写入收件箱）")
+    rec = {"version": PROTOCOL_VERSION, "id": host_id, "session": session, "dir": workdir, "text": text, "at": int(time.time())}
+    if forced == "uncertain":
+        rec["uncertain"] = True
+    try:
+        fd = os.open(inbox, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        return wake_reply(host_id, "failed", f"写入临时收件箱失败：{exc}")
+    if forced == "uncertain":
+        return wake_reply(host_id, "uncertain", f"已写出到 {inbox}，模拟回执超时结果未知")
+    return wake_reply(host_id, "delivered", f"已写入临时收件箱 {inbox}")
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        sys.stdout.write(
+            "用法：aigit-agent-demo <setup|hook|wake>\n"
+            "  setup              项目级独占配置 plan/install/check/remove_plan/remove（stdin/stdout JSON）\n"
+            "  hook [<hook_name>] 模拟宿主原生 hook，经 `aigit-agent host hook` 与底座双向通信\n"
+            "  wake               将反向唤醒文本写入 address 指定的临时收件箱\n"
+        )
+        return 0
+    host_id = os.environ.get("AIGIT_DEMO_HOST_ID", "demo").strip()
+    if not HOST_ID_RE.match(host_id) or host_id in BUILTIN_HOSTS:
+        sys.stderr.write(f"aigit-agent-demo: 非法宿主标识：{host_id!r}\n")
+        return 1
+    dispatch = {"setup": cmd_setup, "hook": cmd_hook, "wake": cmd_wake}
+    if args[0] not in dispatch:
+        sys.stderr.write(f"aigit-agent-demo: 不支持的子命令：{args[0]}\n")
+        return 2
+    return dispatch[args[0]](args[1:], host_id)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
