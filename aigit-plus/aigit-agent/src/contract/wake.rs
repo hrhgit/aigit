@@ -46,10 +46,6 @@ pub enum WakeOutcome {
     /// Definite failure before delivery or explicit refusal by the host: safe
     /// to keep the todos undelivered and retry later.
     Failed(String),
-    /// The complete request was already written to a live local endpoint, then
-    /// reading the reply timed out (`LOCAL_TCP_TIMEOUT`): the host may already
-    /// be acting on it, so retries must not deliver the same todos twice.
-    Uncertain(String),
     /// No proof of delivery. Retain for the next normal hook but do not
     /// issue another automatic wake for these same notes.
     Unconfirmed(String),

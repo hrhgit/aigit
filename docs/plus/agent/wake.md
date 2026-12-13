@@ -61,9 +61,8 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   `session_gen` 丢弃）；该待办留待原会话下一次正常 hook（如 `TurnStart`/`BeforeModel` 带 `context`，或
   `TurnEnd` 带 `continue`）送出并经回执确认。
 - **内置四家路径对照**：
-  - `agy`、`dsh`（本机 TCP）：完整写出请求后读回复超时（3 秒）按 `Uncertain` 处理——将本次挑中的待办标为完成并
-    （`hook_seq` 未前进时）翻回 `Busy`、记 `woken.ok = false`，防重复执行（并发新到待办保留）；连接失败、写出失败或明确拒收按 `Failed` 处理。
-    完整写出后连接关闭而没有完整回执、非超时读错或回执无法解析，按 `Unconfirmed` 处理，保留待办，等正常 hook 再交。
+  - `agy`、`dsh` 的本机 TCP 连接失败、写出失败或对端明确拒收时记为 `Failed`。
+    完整写出后，读回复超时（3 秒）、提前断开或回执解析失败都记为 `Unconfirmed`，保留待办等正常 hook 再交，禁止自动重叫。
   - `claude`（本机 Unix socket 单向写入）：核对会话空闲失败或写入出错按 `Failed` 处理，写完即 `Delivered`。
   - `codex`（子进程 `codex queue`，10 秒超时杀进程树）：退出码 `0` 为 `Delivered`，锁校验失败、找不到命令、超时或非零退出均按 `Failed` 保留待办与空闲态（不置 `wake_unconfirmed`）。
 

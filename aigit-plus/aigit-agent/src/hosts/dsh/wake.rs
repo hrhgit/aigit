@@ -7,7 +7,7 @@
 //! idle.
 
 use crate::contract::{HookEvent, WakeOutcome};
-use crate::hosts::util::{LocalTcpError, is_io_timeout, send_local_tcp};
+use crate::hosts::util::{LocalTcpError, send_local_tcp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
@@ -100,9 +100,6 @@ fn read_response<R: Read>(stream: R) -> WakeOutcome {
     let mut line = String::new();
     let n = match reader.read_line(&mut line) {
         Ok(n) => n,
-        Err(e) if is_io_timeout(&e) => {
-            return WakeOutcome::Uncertain(format!("没读到 dsh 叫醒入口的回复：{e}"));
-        }
         Err(e) => return WakeOutcome::Unconfirmed(format!("没读到 dsh 叫醒入口的回复：{e}")),
     };
     if n == 0 {
@@ -244,11 +241,11 @@ mod tests {
         );
         assert!(matches!(
             read_response(ErrReader(std::io::ErrorKind::TimedOut)),
-            WakeOutcome::Uncertain(_)
+            WakeOutcome::Unconfirmed(_)
         ));
         assert!(matches!(
             read_response(ErrReader(std::io::ErrorKind::WouldBlock)),
-            WakeOutcome::Uncertain(_)
+            WakeOutcome::Unconfirmed(_)
         ));
         assert!(matches!(
             read_response(ErrReader(std::io::ErrorKind::ConnectionReset)),

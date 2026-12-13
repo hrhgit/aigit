@@ -356,18 +356,6 @@ fn record_wake_outcome(
                 why: String::new(),
             });
         }
-        WakeOutcome::Uncertain(why) => {
-            // The wake request was already written to a live local endpoint
-            // before hitting `LOCAL_TCP_TIMEOUT`: finish the sent todos and
-            // clear idle (when `hook_seq` has not moved) so neither `wake_dirty`
-            // retries nor a subsequent `tell`/`Stop` runs the same work twice,
-            // while still recording the unconfirmed timeout in `woken`.
-            delivery_wake::finish_picked(state, picked, at);
-            if state.session.hook_seq == hook_seq_before {
-                state.session.idle = IdleState::Busy;
-            }
-            state.session.woken = Some(Woken { at, ok: false, why });
-        }
         WakeOutcome::Unconfirmed(why) => {
             delivery_wake::defer_picked(state, picked);
             if state.session.hook_seq == hook_seq_before {
@@ -493,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn record_wake_outcome_uncertain_finishes_sent_todos_and_preserves_unpicked() {
+    fn unconfirmed_wake_defers_sent_todos_and_preserves_unpicked() {
         let mut st = DirState::fresh("/tmp");
         st.session.id = Some("s1".into());
         st.session.idle = IdleState::Idle {
@@ -511,11 +499,13 @@ mod tests {
             10,
             &picked,
             205,
-            WakeOutcome::Uncertain("读回复超时".into()),
+            WakeOutcome::Unconfirmed("读回复超时".into()),
         );
         assert_eq!(st.session.idle, IdleState::Busy);
         assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(false));
-        assert!(st.note(TELL, "k1").unwrap().finished());
-        assert!(!st.note(TELL, "k2").unwrap().finished());
+        let pending = st.note(TELL, "k1").unwrap();
+        assert!(!pending.finished() && pending.wake_unconfirmed && pending.due_next_turn);
+        let later = st.note(TELL, "k2").unwrap();
+        assert!(!later.finished() && !later.wake_unconfirmed);
     }
 }

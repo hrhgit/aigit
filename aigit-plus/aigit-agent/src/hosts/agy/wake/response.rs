@@ -1,6 +1,5 @@
 //! A truncated HTTP response is not evidence of acceptance or refusal.
 use crate::contract::WakeOutcome;
-use crate::hosts::util::is_io_timeout;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 
@@ -88,7 +87,6 @@ fn read_http_line<R: BufRead>(
     let mut line = String::new();
     let n = match reader.by_ref().take(*budget as u64).read_line(&mut line) {
         Ok(n) => n,
-        Err(e) if is_io_timeout(&e) => return Err(WakeOutcome::Uncertain(format!("{ctx}：{e}"))),
         Err(e) => return Err(WakeOutcome::Unconfirmed(format!("{ctx}：{e}"))),
     };
     if n == 0 {
@@ -237,11 +235,7 @@ fn read_body<R: BufRead>(reader: &mut R, framing: &BodyFraming) -> Result<Vec<u8
 
 fn body_error(e: std::io::Error) -> WakeOutcome {
     let why = format!("没读完 agy 的响应体：{e}");
-    if is_io_timeout(&e) {
-        WakeOutcome::Uncertain(why)
-    } else {
-        WakeOutcome::Unconfirmed(why)
-    }
+    WakeOutcome::Unconfirmed(why)
 }
 
 // Both length-framed and chunked readers check MAX_BODY_BYTES before allocation.
@@ -373,7 +367,7 @@ mod tests {
                     offset: 0,
                     err: kind,
                 };
-                assert!(matches!(read_status(r), WakeOutcome::Uncertain(_)));
+                assert!(matches!(read_status(r), WakeOutcome::Unconfirmed(_)));
             }
         }
         for prefix in [

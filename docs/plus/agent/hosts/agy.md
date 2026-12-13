@@ -102,8 +102,7 @@
     `application/json` 响应体须为合法 JSON 对象）归 `Delivered`。
   - 缺口令、找端口失败、连接失败、写出失败，或完整合法的 HTTP/1.x `4xx`/`5xx` 明确拒绝归 `Failed`
     （保留空闲态与待办，允许后续 `tell` 重试）。
-  - 完整写出请求后读状态行、响应头或响应体超时（3 秒）维持 `Uncertain`。
-  - 完整写出请求后若对端读取并直接关连接、发生非超时读错、返回半截或畸形状态行/响应头/响应体/JSON，
+  - 完整写出请求后读回复超时（3 秒）、对端关闭连接、发生其他读错、返回半截或畸形状态行/响应头/响应体/JSON，
     或返回非 `200`/`4xx`/`5xx` 状态，归 `Unconfirmed`：保留待办并置 `wake_unconfirmed`、
     `due_next_turn`、翻回 `Busy`（记 `woken.ok = false`），后续 `tell` 与并发 `wake_dirty`
     均不再自动重发，留待下一次正常 hook（如 `PreInvocation` 或 `Stop`）送出。

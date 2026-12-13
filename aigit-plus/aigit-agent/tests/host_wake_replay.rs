@@ -203,7 +203,7 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
     assert!(undelivered(&scene, "a").is_empty());
 
     // Dir b (`fifth-checked`, checks_idle=true) with SAME session id and UNVERIFIED idle:
-    // Failed keeps todo and idle; Uncertain finishes sent todo and flips Busy.
+    // Failed keeps todo and idle; Unconfirmed preserves the todo for a normal hook and flips Busy.
     let (s_b, stop_b_unverified) = idle_turn(
         "fifth-checked",
         scene.dir("b"),
@@ -219,10 +219,27 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
     assert_eq!(undelivered(&scene, "b").len(), 1);
     assert_eq!(scene.agent_status("b")["woken"]["ok"], false);
 
-    *checked_out.lock().unwrap() = WakeOutcome::Uncertain("timeout".into());
+    *checked_out.lock().unwrap() = WakeOutcome::Unconfirmed("timeout".into());
     core::wake_dir_with(&scene.data(), &root_b, &registry).unwrap();
-    assert!(undelivered(&scene, "b").is_empty());
+    assert_eq!(undelivered(&scene, "b").len(), 1);
     assert!(scene.agent_status("b")["idle"].is_null());
+    let sent = log.lock().unwrap().len();
+    core::wake_dir_with(&scene.data(), &root_b, &registry).unwrap();
+    assert_eq!(log.lock().unwrap().len(), sent);
+    let next = make_input(
+        "fifth-checked",
+        Moment::TurnStart,
+        scene.dir("b"),
+        "shared-sess-42",
+        WakeWitness::Keep,
+        None,
+    );
+    let reply = core::decide_input(&next, &NoResolvers);
+    assert!(
+        matches!(reply, Reply::Context { text: ref s } if s.contains("todo-b")),
+        "{reply:?}"
+    );
+    assert!(undelivered(&scene, "b").is_empty());
 }
 
 #[test]
