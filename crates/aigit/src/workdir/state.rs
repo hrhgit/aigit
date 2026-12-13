@@ -367,13 +367,34 @@ impl WorkDir {
     /// already-known `main` commit. Updates stale `merging`/`unresolved` in
     /// memory only (read-only on disk).
     pub(super) fn base_against(&mut self, center: &Center, main: &str) -> Result<String> {
+        self.base_against_inner(center, main, true)
+    }
+
+    /// Trunk baseline for reports: ignores `merging` while an unsettled write
+    /// journal is on disk or an automatic catch-up has not moved HEAD yet.
+    pub(super) fn reported_base_against(
+        &mut self,
+        center: &Center,
+        main: &str,
+        unfinished_write: bool,
+    ) -> Result<String> {
+        let use_merging = !unfinished_write && !self.state.merging.as_ref().is_some_and(|m| m.auto);
+        self.base_against_inner(center, main, use_merging)
+    }
+
+    fn base_against_inner(
+        &mut self,
+        center: &Center,
+        main: &str,
+        use_merging: bool,
+    ) -> Result<String> {
         self.refresh_merging(center)?;
         if let Some(last) = self.state.caught_up_to()
             && !center.git.is_ancestor(last, &self.head()?)?
         {
             self.clear_steps();
         }
-        if let Some(m) = &self.state.merging {
+        if use_merging && let Some(m) = &self.state.merging {
             return Ok(m.main.clone());
         }
         let head = self.head()?;

@@ -3,9 +3,10 @@
 //! `aigit.followCommand`, main checkout, queued-entry guard, and git process cost.
 mod common;
 
-use common::{Lab, landed, write_exec};
+use common::{Lab, Run, landed, write_exec};
 use serde_json::{Value, json};
 use std::fs;
+use std::fs::OpenOptions;
 use std::path::Path;
 
 fn hold(lab: &Lab, dir: &Path, keys: &[&str]) {
@@ -37,6 +38,190 @@ fn show_line2(lab: &Lab, dir: &Path, rev: &str, file: &str) -> Option<String> {
 
 fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
+}
+
+fn publish_with_lock(lab: &Lab, dir: &Path, lock_path: &Path) -> Run {
+    let gate = lab.root.join("catch-up-lock-gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("catch_up_before_finalize={}", gate.display());
+    std::thread::scope(|s| {
+        let running = s.spawn(|| {
+            lab.run(
+                dir,
+                &["publish", "--release-hold", "h1", "--catch-up"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                None,
+            )
+        });
+        lab.wait_until("catch-up paused before finalize", || {
+            gate.join("reached").exists() || running.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        if lock_path.file_name().and_then(|n| n.to_str()) != Some("index.lock") {
+            lock.lock().unwrap();
+        }
+        lab.write(dir, "g.txt", "external edit\n");
+        fs::write(gate.join("go"), "").unwrap();
+        let result = running.join().unwrap();
+        drop(lock);
+        fs::remove_file(lock_path).unwrap();
+        result
+    })
+}
+
+fn assert_staged_index(lab: &Lab, dir: &Path, f_line2: &str) {
+    assert_eq!(show_line2(lab, dir, "", "f.txt").as_deref(), Some(f_line2));
+    assert_eq!(lab.git(dir, &["show", ":staged.txt"]), "staged-only");
+    assert_eq!(
+        lab.git(dir, &["diff", "--cached", "--name-only"]),
+        "staged.txt"
+    );
+}
+
+fn assert_report_flags(
+    report: &Value,
+    base: &str,
+    behind: bool,
+    merging: Option<&str>,
+    unfinished: bool,
+    ctx: &str,
+) {
+    assert_eq!(
+        (
+            report["base"].as_str(),
+            report["behind"].as_bool(),
+            report["merging"].as_str(),
+            report["unfinished_write"].as_bool(),
+            report["catch_up_error"].is_null(),
+        ),
+        (Some(base), Some(behind), merging, Some(unfinished), true),
+        "{ctx}: {report}"
+    );
+}
+
+#[test]
+fn catch_up_lock_busy_reports_behind_and_recovers_without_losing_edits() {
+    // Transient locks after file write defer catch-up without dropping the
+    // completed publish, journal/merging recovery state, staged entries, or edits.
+    for (name, main_checkout, lock_kind, follow_cmd) in [
+        ("branch", true, "branch", false),
+        ("ref", false, "ref", false),
+        ("index", false, "index", false),
+        ("follow-cmd-index", false, "index", true),
+    ] {
+        let lab = Lab::new(&format!("pcu-lock-{name}"));
+        let a = if main_checkout {
+            lab.repo()
+        } else {
+            lab.connect("a")
+        };
+        let peer = lab.connect("peer");
+        let m0 = head(&lab, &a);
+        hold(&lab, &a, &["h1"]);
+        if follow_cmd {
+            install_follow_cmd(&lab, &a, "ok");
+        }
+        lab.write(&a, "local.txt", "local-v1\n");
+        lab.write(&a, "staged.txt", "staged-only\n");
+        lab.git(&a, &["add", "staged.txt"]);
+        lab.set_line(&peer, "f.txt", 2, "peer-m1");
+        land(&lab, &peer);
+        let m1 = lab.main();
+        let gitdir = Path::new(&lab.git(&a, &["rev-parse", "--absolute-git-dir"])).to_path_buf();
+        let lock_path = match lock_kind {
+            "branch" => lab.data().join("branch.lock"),
+            "ref" => {
+                let branch = lab.git(&a, &["symbolic-ref", "HEAD"]);
+                lab.repo().join(".git").join(format!("{branch}.lock"))
+            }
+            "index" => gitdir.join("index.lock"),
+            _ => unreachable!(),
+        };
+
+        let run = publish_with_lock(&lab, &a, &lock_path);
+        assert_eq!(run.code, 0, "{name}: {} {}", run.out, run.err);
+        let v1 = run.json["published"].as_str().expect("publish preserved");
+        assert_eq!(
+            lab.git(&a, &["show", &format!("{v1}:local.txt")]),
+            "local-v1"
+        );
+        assert_eq!(show_line2(&lab, &a, v1, "f.txt").as_deref(), Some("2"));
+        assert_eq!(run.json["main"], m1, "{name}: {}", run.out);
+        assert_report_flags(&run.json, &m0, true, Some(&m1), !follow_cmd, name);
+        assert_eq!(gitdir.join("aigit-apply.json").exists(), !follow_cmd);
+        if !follow_cmd {
+            assert_eq!(
+                run.json["unfinished_write_detail"]["verdict"],
+                "not_started"
+            );
+        }
+        assert_eq!(head(&lab, &a), m0);
+        assert_staged_index(&lab, &a, "2");
+        assert_eq!(
+            (lab.line(&a, "f.txt", 2), lab.read(&a, "g.txt")),
+            ("peer-m1".into(), "external edit\n".into())
+        );
+
+        let st = lab.quiet(&a, &["status", "--no-plugins"]);
+        assert_report_flags(&st, &m0, true, Some(&m1), !follow_cmd, name);
+        assert_eq!(gitdir.join("aigit-apply.json").exists(), !follow_cmd);
+        if !main_checkout {
+            let dirs = lab.quiet(&lab.repo(), &["dirs", "--status"]);
+            let row = dirs["dirs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["dir"] == a.to_string_lossy().as_ref())
+                .unwrap();
+            assert_eq!(row["base"], m0, "{name}: {row}");
+        }
+
+        let recovered = lab.quiet(&a, &["publish", "--catch-up"]);
+        assert_eq!(head(&lab, &a), m1, "{name}: {recovered}");
+        if main_checkout {
+            assert_eq!(lab.branch_main(), m1);
+        }
+        assert_report_flags(&recovered, &m1, false, None, false, name);
+        let v2 = recovered["published"]
+            .as_str()
+            .expect("external edit published");
+        assert_eq!(
+            lab.git(&a, &["show", &format!("{v2}:g.txt")]),
+            "external edit"
+        );
+        assert_staged_index(&lab, &a, "peer-m1");
+        assert_eq!(
+            (
+                lab.line(&a, "f.txt", 2),
+                lab.read(&a, "g.txt"),
+                lab.read(&a, "local.txt")
+            ),
+            (
+                "peer-m1".into(),
+                "external edit\n".into(),
+                "local-v1\n".into()
+            )
+        );
+        assert!(!gitdir.join("aigit-apply.json").exists());
+        if follow_cmd {
+            assert_eq!(
+                fs::read_to_string(lab.root.join("fake").join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
 }
 
 fn land(lab: &Lab, dir: &Path) {

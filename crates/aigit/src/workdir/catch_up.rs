@@ -59,22 +59,31 @@ pub(crate) struct CatchUpWalk {
 /// Finish any in-progress `following` (from a killed `followCommand`) or
 /// resolved `merging` record, running `reached_main` on completion (W05 #2).
 pub(crate) fn settle_in_progress(center: &Center, wd: &mut WorkDir) -> Result<bool> {
-    let mut progressed = matches!(
-        wd.settle_follow(center, Who::Follow)?,
-        FollowOutcome::CaughtUp
-    );
-    if let Some(m) = wd.state.merging.clone()
+    Ok(settle_in_progress_detail(center, wd)?.0)
+}
+
+fn settle_in_progress_detail(center: &Center, wd: &mut WorkDir) -> Result<(bool, bool)> {
+    let had_following = wd.state.following.is_some();
+    let follow = wd.settle_follow(center, Who::Follow)?;
+    let mut progressed = matches!(follow, FollowOutcome::CaughtUp);
+    let mut busy = had_following && matches!(follow, FollowOutcome::Deferred);
+    if !busy
+        && let Some(m) = wd.state.merging.clone()
         && wd.state.unresolved.is_empty()
         && git_busy(&wd.gitdir).is_none()
     {
         let tree = wd.peek_tree(center)?;
-        if wd.finalize(center, &tree, Who::Follow)? == FinalizeOutcome::Done {
-            reached_main(center, wd, Some(&tree), &m.main, true)?;
-            wd.clear_write_step()?;
-            progressed = true;
+        match wd.finalize(center, &tree, Who::Follow)? {
+            FinalizeOutcome::Done => {
+                reached_main(center, wd, Some(&tree), &m.main, true)?;
+                wd.clear_write_step()?;
+                progressed = true;
+            }
+            FinalizeOutcome::Busy => busy = true,
+            FinalizeOutcome::Moved => {}
         }
     }
-    Ok(progressed)
+    Ok((progressed, busy))
 }
 
 /// Whether this directory's bound change has an actively queued entry
@@ -109,7 +118,14 @@ pub(crate) fn catch_up_outcome(center: &Center, wd: &mut WorkDir) -> Result<Catc
             error: None,
         });
     }
-    let progressed = settle_in_progress(center, wd)?;
+    let (progressed, busy) = settle_in_progress_detail(center, wd)?;
+    if busy {
+        return Ok(CatchUpWalk {
+            progressed,
+            outcome: CatchUpOutcome::Busy,
+            error: None,
+        });
+    }
     wd.refresh_merging(center)?;
     wd.save_if_dirty()?;
     let Some(main) = center.git.ref_commit(MAIN)? else {

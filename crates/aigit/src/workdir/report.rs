@@ -423,7 +423,13 @@ fn report_listing(
     let published_item = out.published_item.take();
     let (status, events, main, machine, merge_rules) =
         report_main_context(center, wd, change.as_deref(), published_item.as_ref(), mode)?;
-    let base = wd.base_against(center, &main)?;
+    let unfinished_write = wd.has_pending_write(center)?;
+    let unfinished_detail = if unfinished_write {
+        wd.pending_diagnosis(center)
+    } else {
+        Value::Null
+    };
+    let base = wd.reported_base_against(center, &main, unfinished_write)?;
     let history = reverted_status::history(center, &wd.gitdir)?;
     let steps = super::follow_steps::FollowSteps::from_history(center, &history, &base, &main)?;
     let rev = reverted_status::Reports::new(center, std::iter::once(history.as_slice()))?.list(
@@ -446,12 +452,6 @@ fn report_listing(
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
     }
-    let unfinished_write = wd.has_pending_write(center)?;
-    let unfinished_detail = if unfinished_write {
-        wd.pending_diagnosis(center)
-    } else {
-        Value::Null
-    };
     let (head, branch) = wd.position()?;
     let under_catch_up = if mode == ReportMode::Publish {
         Value::Null

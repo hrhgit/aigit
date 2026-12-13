@@ -18,6 +18,9 @@ fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &st
         return String::new();
     };
     if let Some(m) = &state.merging
+        && !m.auto
+        && state.applying.is_none()
+        && !gitdir.join(super::write::WORK_JOURNAL).exists()
         && center.git.is_ancestor(&m.head, &head).unwrap_or(false)
     {
         return m.main.clone();
