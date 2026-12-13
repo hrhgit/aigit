@@ -9,7 +9,7 @@
 //! `state.db`, `cli/state.db`, or git config/hooks stamps change) and then runs
 //! the same `finish()` after writing and flushing each answer.
 use crate::center::{self, Center};
-use crate::{mirror, plugin, workdir};
+use crate::{mirror, plugin, queue, workdir};
 use aigit_core::error::Result;
 use aigit_core::platform::{self, FileIdentity, FileStamp};
 use std::path::{Path, PathBuf};
@@ -200,7 +200,7 @@ impl CenterSession {
             center
                 .main_info(!exact_events)
                 .ok()
-                .is_some_and(|info| workdir::probe_queue_work(center, &info))
+                .is_some_and(|info| queue::probe_work(center, &info))
         } else {
             false
         };
@@ -223,7 +223,7 @@ impl CenterSession {
             && allow_runner
             && main
                 .as_ref()
-                .is_some_and(|info| workdir::kick_runner_with(center, info, queue_work));
+                .is_some_and(|info| queue::kick_with(center, info, queue_work));
         if need_events {
             plugin::kick(
                 center,

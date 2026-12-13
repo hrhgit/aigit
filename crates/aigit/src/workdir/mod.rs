@@ -18,24 +18,20 @@ pub(crate) mod follow_steps;
 pub mod hold;
 pub(crate) mod index_guard;
 pub(crate) mod index_undo;
-mod kick;
 mod land;
 mod markers;
-pub(crate) mod origin;
+mod origin;
 mod paths;
 mod peer_conflicts;
 mod publish;
-mod queue_ops;
 mod real_index;
 mod recover_exit;
 pub(crate) mod recover_files;
 mod report;
 pub(crate) mod resolution;
 mod reverted_status;
-mod runner;
 mod scan;
 mod snapshot;
-pub(crate) mod spread;
 mod state;
 mod state_slots;
 mod step_verdict;
@@ -50,17 +46,15 @@ pub use dirs::{close_gone, dirs};
 pub(crate) use done::{
     after_main_checkout_ff, close_done_at_main, close_if_done_at_main, reached_main,
 };
-pub use kick::{RUNNER_LOCK, has_queue_work, kick_runner, kick_runner_with, probe_queue_work};
+pub(crate) use follow::KEY as FOLLOW_COMMAND_KEY;
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
 pub use publish::publish_only;
-pub use queue_ops::retry_entry;
 pub use recover_exit::sync_recover;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
 pub(crate) use reverted_status::split_reason_title_body;
-pub use runner::run_queue;
 pub use scan::unresolved_on_disk;
 pub use state::State;
 pub(crate) use state::TreeMove;
@@ -206,6 +200,10 @@ pub struct WorkDir {
     /// This step's real index, retained across file writes until finalization.
     checked_index: RefCell<Option<index_guard::IndexWrite>>,
     ident: OnceCell<Ident>,
+}
+
+pub(crate) fn is_tracked_dir(gitdir: &Path) -> bool {
+    origin::is_tracked_dir(gitdir)
 }
 
 /// The items of a JSON array; none when it is not one.
@@ -429,7 +427,7 @@ impl WorkDir {
     /// The commit HEAD is at and the branch it is on, cached per `HeadStamp`
     /// so repeated queries in one command coalesce into one read while any
     /// external or internal ref move invalidates immediately.
-    fn position(&self) -> Result<(String, Option<String>)> {
+    pub(crate) fn position(&self) -> Result<(String, Option<String>)> {
         if let Some(cached) = self.at.borrow().as_ref()
             && cached.stamp == self.head_stamp(cached.branch.as_deref())
         {
@@ -460,6 +458,14 @@ impl WorkDir {
     /// The branch HEAD is on, as a full ref name; `None` when detached.
     pub(crate) fn branch(&self) -> Result<Option<String>> {
         Ok(self.position()?.1)
+    }
+
+    /// Clear stale automatic catch-up notes once at main, marking local state dirty.
+    pub(crate) fn clear_catch_up_notes(&mut self) {
+        let cleared = self.state.catch_up_error.clear() | self.state.catch_up_blocked.clear();
+        if cleared {
+            self.state_dirty.set(true);
+        }
     }
 
     /// The name versions made here are recorded under.

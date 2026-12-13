@@ -201,7 +201,7 @@ pub(crate) fn close_if_done_at_main(
 pub(crate) fn close_done_at_main(
     center: &Center,
     check_same_base: bool,
-) -> Result<Vec<super::spread::BusyLock>> {
+) -> Result<Vec<crate::follow::BusyLock>> {
     let Some(main) = center.git.ref_commit(MAIN)? else {
         return Ok(Vec::new());
     };
@@ -247,7 +247,7 @@ pub(crate) fn close_done_at_main(
             Ok(super::TryOpen::Free(wd)) => wd,
             Ok(super::TryOpen::CommandBusy) => {
                 if !same_base {
-                    busy.push(super::spread::BusyLock::Flock(wt_gitdir.join(super::LOCK)));
+                    busy.push(crate::follow::BusyLock::Flock(wt_gitdir.join(super::LOCK)));
                 }
                 continue;
             }

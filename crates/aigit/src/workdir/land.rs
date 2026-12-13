@@ -1,9 +1,9 @@
 //! Work-directory `aigit land`, plus shared formatting of rejected/unlanded
 //! queue entries (`not_landed`, `rejection`).
-use super::kick::RUNNER_LOCK;
 use super::sync::sync;
 use super::{Describe, WorkDir, strings, text, view};
 use crate::center::Center;
+use crate::queue::RUNNER_LOCK;
 use crate::wait::{self, WaitOpts, WaitOutcome};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{CommitInfo, Git};

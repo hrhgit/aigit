@@ -10,9 +10,10 @@ use super::state::{
     Note, branch_at, branch_ref, follows, note_for, raw_note_for, seen_and_note, set_note,
 };
 use crate::center::Center;
+use crate::follow::BusyLock;
+use crate::queue;
 use crate::workdir::catch_up::{CatchUpOutcome, catch_up_step, change_worked_on};
 use crate::workdir::follow_steps::{FollowSteps, Target as FollowTarget};
-use crate::workdir::spread::BusyLock;
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
 use crate::workdir::{LOCK as WORK_LOCK, TryOpen, WorkDir, hold};
 use aigit_core::error::Result;
@@ -41,7 +42,7 @@ pub enum AlignMode {
 }
 
 /// Result of `align`: reports any enlisted main checkout caught up to main, and any
-/// enlisted main checkout where catch-up already failed in this pass (so `run_queue`'s
+/// enlisted main checkout where catch-up already failed in this pass (so `follow`'s
 /// `spread` does not run `followCommand` a second time).
 #[derive(Default, Debug, Clone)]
 pub struct AlignResult {
@@ -204,7 +205,7 @@ fn follow_via_catch_up(
 }
 
 /// Single unified path to bring a checked-out `aigit.main` worktree forward
-/// from `branch` to `main`. Shared by `mirror::align` and `workdir::spread` so
+/// from `branch` to `main`. Shared by `mirror::align` and `follow::spread` so
 /// both preserve non-conflicting staged index edits (`read-tree -m -u`) and
 /// record `branch_note` identically when blocked.
 ///
@@ -352,9 +353,7 @@ fn align_pass(
     let Some((main, branch)) = looked.behind else {
         return Ok((None, AlignResult::default()));
     };
-    if !after_batch
-        && (crate::workdir::has_queue_work(center)? || note_for(center, &main, &branch).is_some())
-    {
+    if !after_batch && (queue::has_work(center)? || note_for(center, &main, &branch).is_some()) {
         return Ok((None, AlignResult::default()));
     }
     if !center.git.is_ancestor(&branch, &main)? {
@@ -497,7 +496,7 @@ pub fn wait_aligned(center: &Center, target: &str) {
     if aligned_or_settled(center, target) {
         return;
     }
-    crate::workdir::kick_runner(center, None);
+    queue::kick(center);
     let deadline = Instant::now() + ALIGN_WAIT_LIMIT;
     let mut last_kick = Instant::now();
     let mut step_idx = 0usize;
@@ -510,7 +509,7 @@ pub fn wait_aligned(center: &Center, target: &str) {
             return;
         }
         if last_kick.elapsed() >= ALIGN_REKICK {
-            crate::workdir::kick_runner(center, None);
+            queue::kick(center);
             last_kick = Instant::now();
         }
     }

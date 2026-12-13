@@ -2,11 +2,13 @@
 //! kernel's request interface and the work-directory side.
 mod center;
 mod cli;
+mod follow;
 mod mainhook;
 mod mirror;
 mod notes;
 mod plugin;
 mod plugin_status;
+mod queue;
 mod queue_text;
 mod request_cmd;
 mod revert;
@@ -423,7 +425,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         }
         Cmd::Queue { cmd } => {
             // `queue run` takes neither of its locks here: they are tried
-            // phase by phase in `run_queue`, and none is held through
+            // phase by phase in `queue::run`, and none is held through
             // `prepare()`, whose alignment may call a slow `followCommand`.
             let (center, initial) = session.prepare_with_align()?;
             match cmd {
@@ -434,23 +436,11 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                     out(r, text)
                 }
                 QueueCmd::Run => {
-                    // Landings are carried to the branch `main` when the
-                    // queue has been worked through: once for all of them.
-                    let after = |center: &Center| -> mirror::AlignResult {
-                        match mirror::align(center, mirror::AlignMode::AfterBatch) {
-                            Ok(res) => res,
-                            Err(e) => {
-                                let name = &center.main_branch;
-                                eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
-                                mirror::AlignResult::default()
-                            }
-                        }
-                    };
-                    let (r, text) = workdir::run_queue(center, initial, &after)?;
+                    let (r, text) = queue::run(center, initial)?;
                     out(r, text)
                 }
                 QueueCmd::Retry { entry } => {
-                    let r = workdir::retry_entry(center, entry)?;
+                    let r = queue::retry_entry(center, entry)?;
                     let (r, text) = queue_text::retried(r);
                     out(r, text)
                 }

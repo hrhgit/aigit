@@ -2,7 +2,8 @@
 //! and the single queue-entry wait loop (`entry`, shared by `land`, `revert`,
 //! and `queue wait`).
 use crate::center::Center;
-use crate::workdir::{self, RUNNER_LOCK, cli_entry, not_landed, rejection};
+use crate::queue::{self, RUNNER_LOCK};
+use crate::workdir::{cli_entry, not_landed, rejection};
 use aigit_core::error::Result;
 use aigit_core::platform;
 use serde_json::{Value, json};
@@ -79,7 +80,7 @@ fn keep_waiting(found: &Value, opts: WaitOpts) -> bool {
 /// advances.
 pub fn entry(center: &Center, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
     platform::check_not_held(&center.lock_path(RUNNER_LOCK))?;
-    workdir::kick_runner(center, None);
+    queue::kick(center);
     center.done();
     let until = opts
         .timeout
@@ -99,7 +100,7 @@ pub fn entry(center: &Center, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
             return Ok(WaitOutcome::TimedOut(last_found));
         }
         if kicked.elapsed() > Duration::from_secs(2) {
-            workdir::kick_runner(center, None);
+            queue::kick(center);
             kicked = Instant::now();
         }
         center.done();

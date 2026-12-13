@@ -1,8 +1,8 @@
 //! Queue user operations that do not belong in the background runner loop:
 //! `aigit queue retry` and on-read `queue_alarms` for `aigit status`.
-use super::view;
 use crate::center::Center;
 use crate::plugin::pre_land;
+use crate::workdir::cli_entry;
 use aigit_core::error::Result;
 use aigit_core::platform::now;
 use serde_json::{Value, json};
@@ -15,11 +15,11 @@ const DEFAULT_ALARM_SECS: u64 = 1800;
 /// verdict was recorded on; `pass` and `fail` verdicts are untouched.
 /// If the entry is not `waiting` or has no `pending` verdicts, does nothing and
 /// sets `retried: false`.
-pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
+pub(crate) fn retry_entry(center: &Center, id: i64) -> Result<Value> {
     let raw = center.ask(json!({"op": "queue", "entry": id}))?;
     let entry = raw["entries"][0].clone();
     if entry["state"].as_str() != Some("waiting") {
-        let mut out = view::cli_entry(&entry);
+        let mut out = cli_entry(&entry);
         out["retried"] = json!(false);
         return Ok(out);
     }
@@ -43,7 +43,7 @@ pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
         })
         .collect();
     if targets.is_empty() {
-        let mut out = view::cli_entry(&entry);
+        let mut out = cli_entry(&entry);
         out["retried"] = json!(false);
         return Ok(out);
     }
@@ -52,7 +52,7 @@ pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
             .ask(json!({"op": "verdict", "by": by, "commit": commit, "decision": Value::Null}))?;
     }
     let after = center.ask(json!({"op": "queue", "entry": id}))?;
-    let mut out = view::cli_entry(&after["entries"][0]);
+    let mut out = cli_entry(&after["entries"][0]);
     out["retried"] = json!(true);
     Ok(out)
 }
@@ -61,7 +61,7 @@ pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
 /// longer than `aigit.queueAlarm` seconds (0 disables) plus `hook_infra` alarms.
 /// Skips querying `op: "queue"` when `known_wanted == Some(0)` (just observed in
 /// the same read-only `status` call).
-pub fn queue_alarms(center: &Center, known_wanted: Option<i64>) -> Result<Vec<Value>> {
+pub(crate) fn alarms(center: &Center, known_wanted: Option<i64>) -> Result<Vec<Value>> {
     let alarm_after = center
         .git
         .config_secs("aigit.queueAlarm", DEFAULT_ALARM_SECS)

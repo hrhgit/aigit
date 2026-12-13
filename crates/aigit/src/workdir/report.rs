@@ -4,9 +4,9 @@
 //! `ReportMode::Status` reports `main`, `base`, `behind`, `status`, and `mirror`
 //! from a single `main` snapshot.
 use super::caught_steps::CaughtStepView;
-use super::queue_ops::queue_alarms;
 use super::{Outcome, WorkDir, items, reverted_status, unpublished, view};
 use crate::center::Center;
+use crate::queue::alarms as queue_alarms;
 use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
 use aigit_core::platform::test_pause;

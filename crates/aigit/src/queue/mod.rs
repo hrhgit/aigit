@@ -1,21 +1,26 @@
-//! CLI-side queue runner loop (`aigit queue run`).
+//! Repository-wide queue execution (`aigit queue run`), check dispatch,
+//! background wakeup, `queue retry`, and `queue_alarms`.
 //!
-//! A run has two phases, each under its own lock taken without waiting:
-//! asking `pre-land` checks under `runner.lock` (`checks`), then aligning the
-//! branch `main` and spreading main to idle work directories under
-//! `spread.lock` (`walk`). A phase whose lock is held is left to its holder,
-//! which looks at the real state again after letting go; so is this run's.
-//! A new check is therefore asked while another process sits in a slow
-//! `followCommand`, and no wakeup is lost in either exit window.
+//! `queue run` runs two phases, each under its own lock taken without waiting:
+//! asking `pre-land` checks under `runner.lock` ([`checks`]), then releasing
+//! that lock before aligning `aigit.main` and walking connected work
+//! directories under `spread.lock` ([`crate::follow::Walker`]). Git
+//! maintenance runs outside both locks after any round that asked checks.
+//! A phase whose lock is held is left to its holder, which re-checks real
+//! state after releasing its lock; so does this run.
 mod checks;
-mod walk;
+mod kick;
+mod ops;
 
-use super::kick::has_queue_work_with;
+pub(crate) use checks::{RUNNER_LOCK, has_work};
+pub(crate) use kick::{kick, kick_with, probe_work};
+pub(crate) use ops::{alarms, retry_entry};
+
 use crate::center::Center;
+use crate::follow::Walker;
 use crate::mirror::AlignResult;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
-use walk::{Gathered, Recheck};
 
 fn finish_run_reply(running: bool, processed: u64, all: Vec<String>) -> (Value, String) {
     let more = match all.len() {
@@ -46,24 +51,15 @@ struct Want {
 /// transient locks) says so, so a concurrent landing, enqueue, `connect`, or
 /// workdir unlock never loses its wakeup. `running` in the reply says another
 /// process held a lock this run wanted.
-pub fn run_queue(
-    center: &Center,
-    initial: AlignResult,
-    after_batch: &dyn Fn(&Center) -> AlignResult,
-) -> Result<(Value, String)> {
-    let mut got = Gathered::default();
-    got.initial_busy = got.record_align(initial);
+pub(crate) fn run(center: &Center, initial: AlignResult) -> Result<(Value, String)> {
+    let mut walker = Walker::new(initial);
     let mut reasked = checks::Reasked::new();
     let (mut processed, mut running) = (0u64, false);
-    let mut busy_reloops = 0u8;
     let mut want = Want {
         checks: true,
         walk: true,
     };
-    for round in 0.. {
-        if round > 0 {
-            got.skip.clear();
-        }
+    loop {
         let asked = if want.checks {
             checks::dispatch(center, &mut reasked)?
         } else {
@@ -72,7 +68,7 @@ pub fn run_queue(
         running |= want.checks && asked.is_none();
         center.done();
         let pass = if want.walk {
-            walk::walk(center, round == 0, after_batch, &mut got)?
+            walker.step(center)?
         } else {
             None
         };
@@ -85,30 +81,16 @@ pub fn run_queue(
         if asked.is_none() && pass.is_none() {
             break;
         }
-        if asked_now > 0 || pass.as_ref().is_some_and(|p| p.brought_any) {
-            busy_reloops = 0;
-        }
         center.done();
-        let walk_next = match walk::recheck(center, pass.as_ref(), busy_reloops) {
-            Recheck::Done => false,
-            Recheck::Work => {
-                busy_reloops = 0;
-                true
-            }
-            Recheck::BusyFreed => {
-                busy_reloops += 1;
-                true
-            }
-        };
         want = Want {
-            checks: has_queue_work_with(center, &reasked)?,
-            walk: walk_next,
+            checks: checks::has_work_with(center, &reasked)?,
+            walk: walker.recheck(center, pass.as_ref(), asked_now > 0),
         };
         if !want.checks && !want.walk {
             break;
         }
     }
-    Ok(finish_run_reply(running, processed, got.all))
+    Ok(finish_run_reply(running, processed, walker.into_brought()))
 }
 
 /// Run `git maintenance run --auto` once after a batch of work has finished.
@@ -152,5 +134,32 @@ fn run_maintenance(center: &Center) {
         for line in lines {
             let _ = writeln!(f, "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finish_run_reply;
+    use serde_json::json;
+
+    #[test]
+    fn finish_run_reply_formats_busy_idle_and_progress_cases() {
+        let (val, text) = finish_run_reply(true, 0, vec![]);
+        assert_eq!(val, json!({"running": true, "processed": 0, "brought": []}));
+        assert_eq!(text, "已经有一个处理程序在跑");
+
+        let (val, text) = finish_run_reply(false, 2, vec!["/w1".into(), "/w2".into()]);
+        assert_eq!(
+            val,
+            json!({"running": false, "processed": 2, "brought": ["/w1", "/w2"]})
+        );
+        assert_eq!(text, "处理了 2 个请求，把主干并进了 2 个工作目录");
+
+        let (val, text) = finish_run_reply(true, 0, vec!["/w1".into()]);
+        assert_eq!(
+            val,
+            json!({"running": true, "processed": 0, "brought": ["/w1"]})
+        );
+        assert_eq!(text, "处理了 0 个请求，把主干并进了 1 个工作目录");
     }
 }

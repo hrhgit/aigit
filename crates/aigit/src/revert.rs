@@ -1,9 +1,10 @@
 //! `aigit revert`: take a landing back, or put main back to a commit.
 //! Sends `op: "enqueue"` (`revert` or `to` with `expect.main`) and waits like `land`.
 use crate::center::Center;
+use crate::queue::RUNNER_LOCK;
 use crate::text::{s, short, waiting_text};
 use crate::wait::{self, WaitOpts, WaitOutcome};
-use crate::workdir::{RUNNER_LOCK, cli_entry, item_err, not_landed, rejection, strings};
+use crate::workdir::{cli_entry, item_err, not_landed, rejection, strings};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{self, Git, MAIN};
 use aigit_core::{names, platform, trailers};
