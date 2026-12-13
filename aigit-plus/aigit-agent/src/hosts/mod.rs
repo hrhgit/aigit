@@ -2,6 +2,7 @@
 //! reading the fields of a payload, one set of rules for every host.
 
 pub mod agy;
+pub mod before_tool_peek;
 pub mod claude;
 pub mod codex;
 pub mod dsh;
