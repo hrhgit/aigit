@@ -6,8 +6,8 @@
 //! state (`land_env` from `LandingView::last_entry` when `detail.infra == true`),
 //! and session/change state (`session_ended`, `waiting`, `unlanded`).
 
+use super::delivery::note::{CORE, Note};
 use super::landing;
-use super::note::{CORE, Note};
 use super::snapshot::LandingView;
 use super::state::DirState;
 use super::texts;

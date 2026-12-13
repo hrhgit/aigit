@@ -170,7 +170,7 @@ fn exchange(args: &[String]) -> Result<(), ExchangeError> {
         wake: frame.wake,
     };
     let resolvers = Resolvers::new(binding, &frame.lookups, id, &cwd);
-    let decision = core::receipt::decide_bound(&frame.input, &resolvers);
+    let decision = core::delivery::receipt::decide_bound(&frame.input, &resolvers);
     if resolvers.output_failed() {
         return Err(ExchangeError::StdoutFailed);
     }

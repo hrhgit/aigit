@@ -5,7 +5,7 @@
 //! On the hook hot path, a cache hit only `stat`s those files (0 `git` processes).
 
 use super::config::{Config, parse_bool};
-use super::premise::Wait;
+use super::delivery::premise::Wait;
 use super::state;
 use crate::platform;
 use aigit_plugin_kit::fsutil;

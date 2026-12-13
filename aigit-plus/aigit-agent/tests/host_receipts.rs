@@ -16,7 +16,8 @@ use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, Moment, NoResolvers, Reply, ReplyCapabilities, Tool,
     TurnEnd, TurnOutcome, WakeWitness,
 };
-use aigit_agent::core::{self, Receipt};
+use aigit_agent::core;
+use aigit_agent::core::delivery::receipt::{Receipt, decide_bound};
 use common::{Scene, tell, undelivered};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -66,7 +67,7 @@ fn edit_tool(id: &str, file: PathBuf) -> Tool {
 }
 
 fn ext(input: &HookInput) -> (Reply, Option<Receipt>) {
-    core::decide_external(input).expect("valid external input")
+    decide_bound(input, &NoResolvers).expect("valid external input")
 }
 
 fn text(reply: &Reply) -> String {
@@ -251,12 +252,12 @@ fn external_input_is_checked_before_deciding() {
     let scene = Scene::new("receipt-input", &["a"]);
     let mut raw = input(Moment::TurnStart, scene.dir("a"), "s1", CTX);
     raw.event.raw = json!({"native": true});
-    assert!(core::decide_external(&raw).is_err());
+    assert!(decide_bound(&raw, &NoResolvers).is_err());
     let mut newer = input(Moment::TurnStart, scene.dir("a"), "s1", CTX);
     newer.version = CONTRACT_VERSION + 1;
-    assert!(core::decide_external(&newer).is_err());
+    assert!(decide_bound(&newer, &NoResolvers).is_err());
     let mut nameless = input(Moment::TurnStart, scene.dir("a"), "s1", CTX);
     nameless.event.host = " ".into();
-    assert!(core::decide_external(&nameless).is_err());
+    assert!(decide_bound(&nameless, &NoResolvers).is_err());
     assert!(!scene.state_file("a").exists(), "nothing decided");
 }

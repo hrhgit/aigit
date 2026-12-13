@@ -1,8 +1,8 @@
 //! Lock-free deferred lookups for session admission (`resolve_lineage` and
 //! `resolve_wake_address`) with unified out-of-lock re-verification.
 
+use super::delivery::note::agent_of;
 use super::hold;
-use super::note::agent_of;
 use super::place::Place;
 use super::session::{BindingKey, binding_key, intercept_late_after_end, same_binding};
 use super::state::{self, DirState, Locked};

@@ -5,11 +5,11 @@
 use super::config::Config;
 use super::conflict;
 use super::delivery;
+use super::delivery::note::agent_of;
 use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::landing;
 use super::looklog;
-use super::note::agent_of;
 use super::record;
 use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};

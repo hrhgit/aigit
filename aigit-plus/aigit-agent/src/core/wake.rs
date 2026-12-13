@@ -3,8 +3,8 @@
 
 use super::alarms;
 use super::config::Config;
+use super::delivery::note::{CORE, mains};
 use super::delivery::wake::{self as delivery_wake, PickedNote, PreparedRefresh};
-use super::note::{CORE, mains};
 use super::place::Place;
 use super::run::now;
 use super::state::{self, DirState, IdleState, Locked, Woken};
@@ -397,7 +397,7 @@ pub fn wake_dir_with(data: &Path, dir: &str, registry: &dyn WakeRegistry) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::note::{Note, TELL};
+    use crate::core::delivery::note::{Note, TELL};
 
     #[test]
     fn refresh_freshness_rejects_any_concurrent_state_change() {

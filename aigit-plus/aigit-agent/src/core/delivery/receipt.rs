@@ -15,7 +15,7 @@
 //! it again; confirming never decides anything again.
 
 use super::note::Note;
-use crate::contract::{CONTRACT_VERSION, HookInput, NoResolvers, Reply, ReplyCapabilities};
+use crate::contract::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
 use crate::core::hook;
 use crate::core::place::Place;
 use crate::core::run::now;
@@ -328,11 +328,7 @@ impl Drop for Receipt {
 /// Versions, landing requests and holds are saved before this returns. When the
 /// reply carries notes, the returned [`Receipt`] must be confirmed after the
 /// native reply is written; with `None` there is nothing to confirm.
-pub fn decide_external(input: &HookInput) -> Result<(Reply, Option<Receipt>), String> {
-    decide_bound(input, &NoResolvers)
-}
-
-pub(crate) fn decide_bound(
+pub fn decide_bound(
     input: &HookInput,
     resolvers: &dyn crate::contract::HookResolvers,
 ) -> Result<(Reply, Option<Receipt>), String> {

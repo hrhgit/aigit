@@ -8,12 +8,12 @@
 use super::agents::ActorRole;
 use super::config::Config;
 use super::conflict;
+use super::delivery::note::{CORE, MAIN, Note, mains};
+use super::delivery::premise::Wait;
 use super::delivery::{refresh::refresh, turn as delivery_turn};
 use super::hold;
 use super::hook::{Call, confirm_wait, record_agent_head};
 use super::landing::{self, SettleAt};
-use super::note::{CORE, MAIN, Note, mains};
-use super::premise::Wait;
 use super::record;
 use super::run::now;
 use super::snapshot::{LandingView, Snapshot};

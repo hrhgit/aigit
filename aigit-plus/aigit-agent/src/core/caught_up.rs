@@ -8,7 +8,7 @@ use super::caught_up_diff::{
     FileSpot, StepSpot, caught_up_spots, subtract_read_range, where_text_for_file_hunks,
 };
 use super::config::Config;
-use super::note::{CORE, MAIN, Note, PerFile, path_matches};
+use super::delivery::note::{CORE, MAIN, Note, PerFile, path_matches};
 use super::place::Place;
 use super::run::now;
 use super::snapshot::Snapshot;
@@ -283,7 +283,7 @@ fn split_file_spots(
     file_spots: BTreeMap<String, FileSpot>,
 ) -> (
     BTreeMap<String, String>,
-    BTreeMap<String, Vec<super::note::FileHunk>>,
+    BTreeMap<String, Vec<super::delivery::note::FileHunk>>,
 ) {
     let mut spots = BTreeMap::new();
     let mut hunks = BTreeMap::new();

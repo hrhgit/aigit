@@ -7,7 +7,7 @@
 //! Other tables (`holds`, `last_files`, `writers`, `words.owner`) only reference
 //! agent ids and never participate in deciding liveness.
 
-use super::note::{MAIN, drop_note};
+use super::delivery::note::{MAIN, drop_note};
 use super::run::now;
 use super::state::DirState;
 use crate::contract::HookEvent;
@@ -365,7 +365,7 @@ impl DirState {
                 is_subagent: false,
             };
         }
-        let agent = super::note::agent_of(event);
+        let agent = super::delivery::note::agent_of(event);
         if self.session.id.is_some() && self.session.ended.is_none() {
             return ActorRole::Helper(agent);
         }
@@ -413,9 +413,9 @@ impl DirState {
     /// Drop one-step-late windows and unattached one-shot core notes when a
     /// turn or session ends.
     pub fn clear_due(&mut self) {
-        self.inbox
-            .notes
-            .retain(|w| !(w.from == super::note::CORE && !w.todo && w.paths.is_empty() && !w.keep));
+        self.inbox.notes.retain(|w| {
+            !(w.from == super::delivery::note::CORE && !w.todo && w.paths.is_empty() && !w.keep)
+        });
         for w in &mut self.inbox.notes {
             w.due.clear();
             w.set_due_tree(None);
@@ -457,7 +457,7 @@ impl DirState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::note::{Note, TELL};
+    use super::super::delivery::note::{Note, TELL};
     use super::*;
 
     #[test]

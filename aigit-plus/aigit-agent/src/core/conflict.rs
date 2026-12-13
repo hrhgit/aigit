@@ -9,7 +9,7 @@
 //! - With another change not landed yet: a note hung on the files both
 //!   change, only for the side that started later.
 
-use super::note::{CORE, MAIN, Note, PerFile};
+use super::delivery::note::{CORE, MAIN, Note, PerFile};
 use super::peer::{self, InspectResult, PeerMeta};
 use super::place::Place;
 use super::run::now;

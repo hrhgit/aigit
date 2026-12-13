@@ -2,7 +2,7 @@
 //! lookup, and combined per-file peer note delivery.
 
 use super::config::Config;
-use super::note::{CORE, Note};
+use super::delivery::note::{CORE, Note};
 use super::place::Place;
 use super::state::{self, ReadResult};
 use super::texts;

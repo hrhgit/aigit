@@ -2,11 +2,11 @@
 //! (`wait_for_landing`), waiting for external `tell` premises to be confirmed
 //! (`wait_confirmed`), and freshness checks after re-acquiring the lock.
 
+use super::delivery::note::Premise;
+use super::delivery::premise::{Wait, premise_unconfirmed};
 use super::hook::Call;
 use super::landing;
-use super::note::Premise;
 use super::place::Place;
-use super::premise::{Wait, premise_unconfirmed};
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::{self, DirState, Locked};
@@ -303,7 +303,7 @@ pub(super) fn wait_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::note::{Note, TELL};
+    use crate::core::delivery::note::{Note, TELL};
 
     #[test]
     fn turn_is_fresh_rejects_session_change_hook_seq_advance_and_session_end() {

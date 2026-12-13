@@ -4,14 +4,14 @@
 //! 依赖的公开纯计算函数：
 //! - `aigit_agent::core::area::{Kind, is_new_area, kind, parent}`
 //! - `aigit_agent::core::state::DirState`（`behind`、`awaits`、`confirm`、`checking`）
-//! - `aigit_agent::core::note::{Note, TELL}`
+//! - `aigit_agent::core::delivery::note::{Note, TELL}`
 //! - `aigit_agent::hosts::all`
 
 mod common;
 
 use aigit_agent::core::area::{Kind, is_new_area, kind, parent};
-use aigit_agent::core::note::{Note, TELL};
-use aigit_agent::core::premise::Wait;
+use aigit_agent::core::delivery::note::{Note, TELL};
+use aigit_agent::core::delivery::premise::Wait;
 use aigit_agent::core::state::DirState;
 use aigit_agent::hosts;
 use common::{Scene, tell, undelivered, wait_caught_up, wait_dir_caught_up};

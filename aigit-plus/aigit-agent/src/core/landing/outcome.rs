@@ -9,7 +9,7 @@
 
 use super::request;
 use super::state as landing_state;
-use crate::core::note::{CORE, Note};
+use crate::core::delivery::note::{CORE, Note};
 use crate::core::place::Place;
 use crate::core::reverted;
 use crate::core::snapshot::{LandingView, QueueAlarm, QueueEntry, Snapshot};

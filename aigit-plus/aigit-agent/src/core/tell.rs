@@ -1,7 +1,7 @@
 //! Commands for people and other plugins: `aigit agent tell`, `install`,
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
-use super::note::{CORE, Note, TELL};
+use super::delivery::note::{CORE, Note, TELL};
 use super::place::Place;
 use super::run::{MAIN_REF, now};
 use super::state;

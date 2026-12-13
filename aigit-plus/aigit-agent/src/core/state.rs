@@ -17,8 +17,8 @@
 
 use super::alarms;
 use super::conflict;
+use super::delivery::note::{CORE, Note};
 use super::landing::{self, LandingTrack};
-use super::note::{CORE, Note};
 use super::snapshot::LandingView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

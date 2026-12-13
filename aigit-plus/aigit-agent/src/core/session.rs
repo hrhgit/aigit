@@ -5,11 +5,11 @@
 use super::alarms;
 use super::config::Config;
 use super::delivery;
+use super::delivery::note::{CORE, agent_of};
 use super::hold;
 use super::hook::{Call, record_agent_head, snapshot_now};
 use super::landing;
 use super::looklog;
-use super::note::{CORE, agent_of};
 use super::place::Place;
 use super::session_deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
 use super::snapshot::Snapshot;

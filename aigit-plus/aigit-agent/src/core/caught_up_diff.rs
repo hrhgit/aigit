@@ -1,7 +1,7 @@
 //! What main caught up into the directory, file by file, and where in each
 //! file, using the two trees recorded by the worktree performing the follow.
 
-use super::note::FileHunk;
+use super::delivery::note::FileHunk;
 use super::place::Place;
 use aigit_plugin_kit::git as kit_git;
 use std::collections::BTreeMap;

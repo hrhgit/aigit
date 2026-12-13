@@ -2,14 +2,14 @@
 
 use super::config::Config;
 use super::delivery;
+use super::delivery::note::{CORE, agent_of};
+use super::delivery::premise::Wait;
+use super::delivery::receipt::Ticket;
 use super::hold;
 use super::hook_after::after_tool;
 use super::hook_before::{before_tool, visitor_after_tool};
 use super::landing;
-use super::note::{CORE, agent_of};
 use super::place::Place;
-use super::premise::Wait;
-use super::receipt::Ticket;
 use super::record;
 use super::run::now;
 use super::session;

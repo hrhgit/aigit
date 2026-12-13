@@ -8,7 +8,7 @@
 
 use super::outcome;
 use super::request::{Pending, RequestError};
-use crate::core::note::CORE;
+use crate::core::delivery::note::CORE;
 use crate::core::state::DirState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -252,7 +252,7 @@ fn insert_bounded(map: &mut BTreeMap<String, String>, key: String, val: String) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::note::Note;
+    use crate::core::delivery::note::Note;
 
     #[test]
     fn failed_kinds_clear_individually_and_reject_non_array() {

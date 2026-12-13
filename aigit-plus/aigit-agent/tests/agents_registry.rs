@@ -58,8 +58,8 @@ fn forget_agent_clears_all_tables_and_reparents_descendants() {
     st.session.agent_heads.insert("p".into(), "h1".into());
     st.queue_unattached_note("p", "note for p".into());
     st.put(
-        aigit_agent::core::note::Note::new(
-            aigit_agent::core::note::TELL,
+        aigit_agent::core::delivery::note::Note::new(
+            aigit_agent::core::delivery::note::TELL,
             "t1",
             true,
             vec!["a.rs".into()],
@@ -76,7 +76,7 @@ fn forget_agent_clears_all_tables_and_reparents_descendants() {
     assert!(!st.session.last_files.contains_key("p"));
     assert!(!st.session.agent_heads.contains_key("p"));
     assert_eq!(
-        st.note(aigit_agent::core::note::TELL, "t1")
+        st.note(aigit_agent::core::delivery::note::TELL, "t1")
             .unwrap()
             .owner
             .as_deref(),

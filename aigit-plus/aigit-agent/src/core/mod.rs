@@ -17,7 +17,7 @@ mod compat;
 mod config;
 mod config_cache;
 mod conflict;
-pub(crate) mod delivery;
+pub mod delivery;
 mod events;
 mod events_targets;
 mod footprint;
@@ -54,8 +54,6 @@ use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
-pub use delivery::receipt::{Receipt, decide_external};
-pub use delivery::{note, premise, receipt};
 pub use events::SUBSCRIBED_EVENTS;
 pub use hook::decide_input;
 pub use tell::{NAME, REGISTER_POINTS, TELL_USAGE};

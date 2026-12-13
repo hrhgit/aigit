@@ -10,8 +10,8 @@ mod request;
 mod state;
 mod triggers;
 
+use super::delivery::note::CORE;
 use super::hold;
-use super::note::CORE;
 use super::snapshot::LandingView;
 use super::state::DirState;
 use serde_json::Value;

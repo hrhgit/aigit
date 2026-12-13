@@ -1,7 +1,7 @@
 //! Convert newly observed CLI facts to once-only file notices. Queuing
 //! the notes and acknowledging their revert commit are one state-file update.
 use super::{
-    note::{CORE, MAIN, Note},
+    delivery::note::{CORE, MAIN, Note},
     snapshot::RevertedItem,
     state::DirState,
     texts,

@@ -26,7 +26,7 @@
 
 use super::{
     conflict,
-    note::{CORE, Note},
+    delivery::note::{CORE, Note},
     peer::{self, PeerActivity, PeerMeta},
     snapshot::RevertedItem,
     state::{DirState, FORMAT},

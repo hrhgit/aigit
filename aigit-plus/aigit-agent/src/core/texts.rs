@@ -5,7 +5,7 @@
 //! templates; anything quoted from elsewhere goes into a note marked as
 //! quoted material.
 
-use super::note::Note;
+use super::delivery::note::Note;
 use aigit_plugin_kit::aigit::MERGE_MAIN;
 use std::collections::BTreeMap;
 

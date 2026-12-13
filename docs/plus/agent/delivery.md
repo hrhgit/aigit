@@ -19,9 +19,9 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   例如 `agy` 跨目录写入同时误改主检出时，警告会存入原工作目录的 `inbox.notes`
   并在下一次 `PreInvocation` 送出。
 
-- **模块与角色入口（`core/delivery/`）**：消息交付收拢在 `core/delivery/`，对外只保留既有公开
-  Rust 接口（`core::{note, premise, receipt, Receipt, decide_external}`），内核内部按角色提供
-  `delivery::hook`、`delivery::turn`、`delivery::wake`、`delivery::refresh` 四个窄入口；
+- **模块与角色入口**。消息、前提和写出回执都在 `core/delivery/`，外部适配器和回放共用
+  `delivery::receipt::decide_bound`，无延迟查询时传 `NoResolvers`。底座内部按时机使用
+  `delivery::hook`、`delivery::turn`、`delivery::wake`、`delivery::refresh` 四个入口。
   可投递与在途判断（含 `session_gen` 与指纹）、受众判断、路径匹配、待办挑选、前提核对和结算
   （本地直投、同伴合并、回执确认共用 `Note::apply_delivered`）集中在 `delivery/` 内部，不向
   外部暴露 `mark_said` 或中间快照/租约内部字段。

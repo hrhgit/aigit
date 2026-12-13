@@ -8,8 +8,8 @@
 //! On the hook hot path, a cache hit only `stat`s those files (0 `git` processes).
 
 use super::config_cache::{build_cache_entry, cache_slot_key, read_disk_cache, write_disk_cache};
+use super::delivery::premise::Wait;
 use super::place::Place;
-use super::premise::Wait;
 use aigit_plugin_kit::git::{self as kit_git, RepoDirs};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

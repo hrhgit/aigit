@@ -8,11 +8,11 @@
 use super::alarms;
 use super::caught_up;
 use super::config::Config;
+use super::delivery::note::CORE;
 use super::delivery::refresh;
 use super::footprint::{self, Footprint};
 use super::hold;
 use super::landing;
-use super::note::CORE;
 use super::place::{self, Place};
 use super::run::now;
 use super::snapshot::LandingView;

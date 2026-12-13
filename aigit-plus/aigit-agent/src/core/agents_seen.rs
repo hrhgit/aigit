@@ -128,7 +128,7 @@ impl DirState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::note::MAIN;
+    use super::super::delivery::note::MAIN;
     use super::*;
 
     #[test]
