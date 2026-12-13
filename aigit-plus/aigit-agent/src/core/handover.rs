@@ -3,9 +3,10 @@
 
 use super::deliver::stale_suffix;
 use super::premise::Wait;
+use super::receipt::{Carry, Ticket};
 use super::run::now;
 use super::state::DirState;
-use crate::contract::{HookEvent, Reply, ReplyCapabilities};
+use crate::contract::{HookEvent, Reply};
 
 /// Identity snapshot of a picked todo so it can be matched safely after
 /// releasing and re-acquiring the directory state lock around external wake I/O.
@@ -33,7 +34,7 @@ pub fn pick_todos(
         if !w.todo
             || w.finished()
             || !mine(w.owner.as_deref())
-            || w.is_waking(at)
+            || w.in_flight(at)
             || super::outcome::is_suppressed_by_main_conflict(state, w)
             || state.is_unconfirmed(w, wait, at)
         {
@@ -86,9 +87,14 @@ pub fn clear_waking(state: &mut DirState, picked: &[PickedNote]) {
 }
 
 /// Mark the picked todos as handed over and drop finished non-kept notes.
-fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
+/// Held for an external receipt, each is also due at the next turn, so a
+/// reply that never got written is handed over again then.
+fn finish_todos(state: &mut DirState, picked: &[usize], ticket: Option<&Ticket>, at: u64) {
     for &i in picked {
-        state.inbox.notes[i].finish(at);
+        state.mark_said(i, ticket, &[], true, at);
+        if ticket.is_some() {
+            state.inbox.notes[i].due_next_turn = true;
+        }
     }
     state.tidy();
 }
@@ -115,9 +121,9 @@ pub fn finish_picked(state: &mut DirState, picked: &[PickedNote], at: u64) {
 /// teller to confirm them (see `premise.rs`). Not when the turn was
 /// itself kept going, or the host cannot keep it going: they wait for the
 /// next end.
-pub fn hand_over(
+pub fn hand_over<'t>(
     state: &mut DirState,
-    replies: ReplyCapabilities,
+    carry: impl Into<Carry<'t>>,
     event: &HookEvent,
     mine: impl Fn(Option<&str>) -> bool,
     wait: Wait,
@@ -130,10 +136,11 @@ pub fn hand_over(
         return Reply::Nothing;
     };
     let reply = Reply::Continue { reason };
-    if !replies.allows(&reply) {
+    let carry: Carry = carry.into();
+    if !carry.replies.allows(&reply) {
         return Reply::Nothing;
     }
-    finish_todos(state, &picked, at);
+    finish_todos(state, &picked, carry.ticket, at);
     reply
 }
 

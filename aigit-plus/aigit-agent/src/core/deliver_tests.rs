@@ -1,5 +1,5 @@
 use super::*;
-use crate::contract::Moment;
+use crate::contract::{Moment, ReplyCapabilities};
 use crate::core::note::{CORE, MAIN, PerFile};
 use serde_json::json;
 

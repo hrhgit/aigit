@@ -192,7 +192,7 @@ fn deliver_after_tool(
     }
     deliver::say_read(
         state,
-        call.replies,
+        call.carry(),
         call.event,
         agent,
         step_files,

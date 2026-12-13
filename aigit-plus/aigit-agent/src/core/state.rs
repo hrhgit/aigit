@@ -526,6 +526,7 @@ impl DirState {
             w.said = None;
             w.told.clear();
             w.waking_until = None;
+            w.pending = None;
         }
         self.clear_due();
         super::caught_up::withdraw_all(self);

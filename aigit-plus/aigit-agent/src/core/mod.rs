@@ -40,6 +40,7 @@ pub mod place;
 mod place_find;
 pub mod premise;
 mod prune;
+pub mod receipt;
 mod record;
 mod reverted;
 mod run;
@@ -62,6 +63,7 @@ use serde_json::Value;
 
 pub use events::SUBSCRIBED_EVENTS;
 pub use hook::{decide, decide_input};
+pub use receipt::{Receipt, decide_external};
 pub use tell::{NAME, REGISTER_POINTS, TELL_USAGE};
 pub use wake::{may_wake_with, wake_dir_with, wake_with};
 

@@ -20,12 +20,13 @@ use super::outcome::{self, SettleAt};
 use super::peer;
 use super::place::Place;
 use super::premise::Wait;
+use super::receipt::{Carry, Ticket};
 use super::record;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
 use super::texts::{self, Message};
-use crate::contract::{HookEvent, Moment, Reply, ReplyCapabilities};
+use crate::contract::{HookEvent, Moment, Reply};
 use aigit_plugin_kit::center::Client;
 use std::path::Path;
 
@@ -242,15 +243,15 @@ pub(super) fn stale_suffix(state: &DirState, note: &Note) -> &'static str {
 /// moment, or a word waits for its teller to confirm it (see `premise.rs`),
 /// the touched files wait as due. `wait` is evaluated lazily only when a
 /// word actually awaits confirmation (M-08).
-pub fn say(
+pub fn say<'t>(
     state: &mut DirState,
-    replies: ReplyCapabilities,
+    carry: impl Into<Carry<'t>>,
     event: &HookEvent,
     agent: &str,
     changed: &[String],
     wait: impl FnMut() -> Wait,
 ) -> Reply {
-    say_read(state, replies, event, agent, changed, &[], &[], false, wait)
+    say_read(state, carry, event, agent, changed, &[], &[], false, wait)
 }
 
 /// Whether `agent` (at `event`) is allowed to hear note `w`.
@@ -278,11 +279,12 @@ fn is_audible(state: &DirState, event: &HookEvent, agent: &str, w: &Note) -> boo
 /// The same, after a call that also read `read` whole or `read_ranges` partially:
 /// words with `read_clears` (`caught-up`) silently clear files the owning agent
 /// just read whole, and exclude hunks covered by partial reads (clearing the file
-/// when all hunks are covered).
+/// when all hunks are covered). What goes out is marked through
+/// `DirState::mark_said`: said now, or held for an external receipt.
 #[allow(clippy::too_many_arguments)]
-pub fn say_read(
+pub fn say_read<'t>(
     state: &mut DirState,
-    replies: ReplyCapabilities,
+    carry: impl Into<Carry<'t>>,
     event: &HookEvent,
     agent: &str,
     changed: &[String],
@@ -292,14 +294,16 @@ pub fn say_read(
     mut wait: impl FnMut() -> Wait,
 ) -> Reply {
     state.prune_missing_note_paths();
-    let carry = replies.context;
+    let carry: Carry = carry.into();
+    let ticket = carry.ticket;
+    let can = carry.replies.context;
     let at = now();
     let mut message = Message::default();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
         if w.finished()
-            || w.is_waking(at)
+            || w.in_flight(at)
             || outcome::is_suppressed_by_main_conflict(state, w)
             || !is_audible(state, event, agent, w)
         {
@@ -311,11 +315,11 @@ pub fn say_read(
             continue;
         }
         if w.from == CORE && !w.todo && w.paths.is_empty() {
-            if carry {
+            if can {
                 if !add_note(&mut message, w, &[], "") {
                     continue;
                 }
-                state.inbox.notes[i].finish(at);
+                state.mark_said(i, ticket, &[], true, at);
             }
             continue;
         }
@@ -327,17 +331,17 @@ pub fn say_read(
                     Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
                 ))
         {
-            if carry {
+            if can {
                 let suffix = stale_suffix(state, &state.inbox.notes[i]);
                 if !add_note(&mut message, w, &[], suffix) {
                     continue;
                 }
-                state.inbox.notes[i].finish(at);
+                state.mark_said(i, ticket, &[], true, at);
             }
             continue;
         }
         if peer::is_peer_note(w) {
-            collect_peer_hit(state, i, agent, changed, carry, &mut peer_hits);
+            collect_peer_hit(state, i, agent, changed, can, &mut peer_hits);
             continue;
         }
         deliver_path_note(
@@ -353,7 +357,7 @@ pub fn say_read(
             &mut message,
         );
     }
-    flush_peer_hits(state, &peer_hits, at, &mut message);
+    flush_peer_hits(state, &peer_hits, ticket, at, &mut message);
     state.tidy();
     if message.is_empty() {
         return Reply::Nothing;
@@ -371,7 +375,7 @@ fn deliver_path_note(
     changed: &[String],
     read: &[String],
     read_ranges: &[(String, usize, usize)],
-    carry: bool,
+    carry: Carry<'_>,
     at: u64,
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
@@ -406,21 +410,22 @@ fn deliver_path_note(
     let suffix = stale_suffix(state, &state.inbox.notes[i]);
     let w = &mut state.inbox.notes[i];
     w.owner.get_or_insert_with(|| agent.to_string());
-    if !carry || waiting_confirm {
+    if !carry.replies.context || waiting_confirm {
         queue_due(w, hit_changed);
         return;
     }
     let mut delivered = w.clone();
-    let mentioned = take_due(&mut delivered, hit_changed);
+    let mentioned = take_due(&mut delivered, hit_changed.clone());
     if mentioned.is_empty() || !add_note(message, w, &mentioned, suffix) {
         return;
     }
-    *w = delivered;
-    if w.todo || w.once {
-        w.finish(at);
+    let whole = w.todo || w.once;
+    if carry.ticket.is_some() {
+        queue_due(w, hit_changed);
     } else {
-        w.said.get_or_insert(at);
+        *w = delivered;
     }
+    state.mark_said(i, carry.ticket, &mentioned, whole, at);
 }
 
 fn queue_due(w: &mut Note, hit_changed: Vec<String>) {
@@ -486,6 +491,7 @@ fn collect_peer_hit(
 fn flush_peer_hits(
     state: &mut DirState,
     peer_hits: &[(usize, Vec<String>)],
+    ticket: Option<&Ticket>,
     at: u64,
     message: &mut Message,
 ) {
@@ -498,6 +504,10 @@ fn flush_peer_hits(
             break;
         }
         for idx in group.note_indices {
+            if ticket.is_some() {
+                state.mark_said(idx, ticket, &group.files, false, at);
+                continue;
+            }
             let w = &mut state.inbox.notes[idx];
             for p in &group.files {
                 if !w.told.contains(p) {

@@ -129,6 +129,9 @@ pub struct Note {
     /// runs outside the directory lock, preventing duplicate delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waking_until: Option<u64>,
+    /// Handed to an external adapter, not yet confirmed written (`receipt.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<super::receipt::Pending>,
     /// Unfinished todo whose `TurnEnd` could not deliver; deliver on next turn start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub due_next_turn: bool,
@@ -253,6 +256,7 @@ impl Note {
         self.due_next_turn = false;
         self.set_due_tree(None);
         self.waking_until = None;
+        self.pending = None;
         self.said.get_or_insert(at);
     }
 

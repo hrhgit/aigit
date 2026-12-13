@@ -11,6 +11,7 @@ use super::note::{CORE, agent_of};
 use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
+use super::receipt::Ticket;
 use super::record;
 use super::run::now;
 use super::snapshot::Snapshot;
@@ -31,6 +32,8 @@ pub use super::hook_land::{land_now, may_land};
 pub struct Call<'a> {
     pub event: &'a HookEvent,
     pub replies: ReplyCapabilities,
+    /// Set when an external adapter confirms the write (`receipt.rs`).
+    pub ticket: Option<&'a Ticket>,
     pub before_model: bool,
     pub place: Place,
     pub aigit: Client,
@@ -47,6 +50,15 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
 /// Core decision entry point taking normalized facts, per-call capabilities,
 /// and optional lazy resolvers without depending on native [`Host`].
 pub fn decide_input(input: &HookInput, resolvers: &dyn HookResolvers) -> Reply {
+    decide_with(input, resolvers, None)
+}
+
+/// [`decide_input`], with the notes of the reply held for `ticket` when given.
+pub(super) fn decide_with(
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
+    ticket: Option<&Ticket>,
+) -> Reply {
     let event = &input.event;
     if event.moment == Moment::BeforeTool {
         return match event.tool.as_ref() {
@@ -75,10 +87,14 @@ pub fn decide_input(input: &HookInput, resolvers: &dyn HookResolvers) -> Reply {
     let mut call = Call {
         event,
         replies: input.replies,
+        ticket,
         before_model: input.before_model,
         aigit: Client::new(&place.root),
         place,
     };
+    if let Some(ticket) = ticket {
+        ticket.bind(&call.place);
+    }
     let dir = call.place.root.to_string_lossy().into_owned();
     if event.moment == Moment::SessionStart {
         let cur_key = state::key(&dir);
@@ -566,7 +582,7 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
     state.session.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
     if state.session.reminded.as_deref() == Some(session.as_str()) {
-        return deliver::say(state, call.replies, call.event, &agent, &[], || {
+        return deliver::say(state, call.carry(), call.event, &agent, &[], || {
             Config::load_for(&call.place).wait
         });
     }
@@ -577,7 +593,7 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
         return Reply::Nothing;
     }
     if let Reply::Context { text } =
-        deliver::say(state, call.replies, call.event, &agent, &[], || {
+        deliver::say(state, call.carry(), call.event, &agent, &[], || {
             Config::load_for(&call.place).wait
         })
     {
@@ -625,7 +641,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     }
     Ok(deliver::say(
         &mut locked.state,
-        call.replies,
+        call.carry(),
         call.event,
         &agent,
         &[],

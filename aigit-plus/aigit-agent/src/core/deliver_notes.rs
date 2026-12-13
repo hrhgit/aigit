@@ -31,7 +31,7 @@ pub fn say_visitor(
     for (idx, w) in state.inbox.notes.iter().enumerate() {
         if w.finished()
             || w.read_clears
-            || w.is_waking(at)
+            || w.in_flight(at)
             || super::outcome::is_suppressed_by_main_conflict(state, w)
             || (state.awaits(w) && state.is_unconfirmed(w, wait(), at))
         {
