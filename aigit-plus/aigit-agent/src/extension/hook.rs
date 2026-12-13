@@ -3,22 +3,23 @@
 
 mod lookup;
 
-use self::lookup::{Lookup, Resolvers};
+use self::lookup::Resolvers;
 use super::{process, selected};
 use crate::contract::{
     CONTRACT_VERSION, HookInput, HostBinding, Moment, WakeCapabilities, WakeWitness,
 };
 use crate::core;
+use aigit_host_kit::frame;
+use aigit_host_kit::wire::{Ack, Lookup};
 use aigit_plugin_kit::{fsutil, platform};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::process::MAX_FRAME;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
@@ -31,12 +32,6 @@ struct Event {
     lookups: Vec<Lookup>,
     #[serde(flatten)]
     input: HookInput,
-}
-
-#[derive(Deserialize)]
-struct Ack {
-    version: u32,
-    written: bool,
 }
 
 /// The CLI exits after this single exchange. A peer may keep either pipe
@@ -59,23 +54,10 @@ fn timed<T: Send + 'static>(
     })?
 }
 
-fn read<T: DeserializeOwned>(what: &'static str) -> Result<T, String> {
-    let bytes = timed(what, move || {
-        let mut line = Vec::new();
-        io::stdin()
-            .lock()
-            .take((MAX_FRAME + 1) as u64)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| format!("{what}失败：{e}"))?;
-        if line.len() > MAX_FRAME {
-            return Err(format!("{what}超过 {MAX_FRAME} 字节"));
-        }
-        if !line.ends_with(b"\n") {
-            return Err(format!("{what}缺少完整的 JSON 行"));
-        }
-        Ok(line)
-    })?;
-    process::decode(&bytes).map_err(|e| format!("{what}：{e}"))
+fn read<T: DeserializeOwned + Send + 'static>(what: &'static str) -> Result<T, String> {
+    timed(what, move || {
+        frame::read_line(&mut io::stdin().lock(), what)
+    })
 }
 
 enum ExchangeError {
@@ -94,11 +76,7 @@ impl From<String> for ExchangeError {
 }
 
 fn write(value: Value) -> Result<(), ExchangeError> {
-    let mut line = serde_json::to_vec(&value).map_err(|e| ExchangeError::Report(e.to_string()))?;
-    line.push(b'\n');
-    if line.len() > MAX_FRAME {
-        return Err(ExchangeError::Report("答复过长，请拆分消息".into()));
-    }
+    let line = frame::encode_with_limit_error(&value, || "答复过长，请拆分消息".into())?;
     timed("向宿主写答复", move || {
         let mut output = io::stdout().lock();
         output
@@ -203,5 +181,20 @@ pub fn serve(args: &[String]) -> i32 {
             1
         }
         Err(ExchangeError::StdoutFailed) => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_reply_reports_error_before_touching_stdout() {
+        let huge = "x".repeat(frame::MAX_FRAME);
+        match write(json!({"text": huge})) {
+            Err(ExchangeError::Report(msg)) => assert_eq!(msg, "答复过长，请拆分消息"),
+            Err(ExchangeError::StdoutFailed) => panic!("oversized reply must report before stdout"),
+            Ok(()) => panic!("oversized reply must be rejected"),
+        }
     }
 }

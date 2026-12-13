@@ -1,6 +1,7 @@
 //! One request per process, including the full lifetime of all three pipes.
 
 use crate::platform::ProcessGroupChild;
+use aigit_host_kit::frame::{MAX_FRAME, decode, encode};
 use aigit_plugin_kit::{aigit, fsutil};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -10,7 +11,6 @@ use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
-pub(super) const MAX_FRAME: usize = 4 * 1024 * 1024;
 const PARENT: &str = "AIGIT_AGENT_HOST_CALL";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const DIAGNOSTIC_BYTES: u64 = 4096;
@@ -44,25 +44,6 @@ pub fn invoke(program: &Path, op: &str, cwd: &Path, input: &Value) -> Result<Val
 pub(super) enum CallError {
     NotStarted(String),
     Started(String),
-}
-
-pub(super) fn encode(input: &impl Serialize) -> Result<Vec<u8>, String> {
-    let mut bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_FRAME {
-        return Err(format!("请求超过 {MAX_FRAME} 字节，请分批执行"));
-    }
-    Ok(bytes)
-}
-
-pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    // Without an object check serde accepts positional arrays as structs,
-    // including [1, true] as an acknowledgement. Deserialize into the final
-    // type directly so repeated fields cannot silently replace each other.
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err("需要 JSON 对象".into());
-    }
-    serde_json::from_slice(bytes).map_err(|e| format!("JSON 格式错误：{e}"))
 }
 
 pub(super) fn invoke_typed<T: DeserializeOwned>(

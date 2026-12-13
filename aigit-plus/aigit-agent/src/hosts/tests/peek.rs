@@ -1,5 +1,26 @@
 use crate::hosts;
 use aigit_host_kit::before_tool_peek::{Peek, check};
+use aigit_host_kit::native;
+
+#[test]
+fn native_fast_path_preserves_actual_agy_noop_and_usage_errors() {
+    let agy = hosts::by_name("agy").unwrap();
+    let read =
+        br#"{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}"#;
+    let skip = native::parse(&*agy, None, read, true).unwrap_err();
+    assert_eq!(skip.stdout, "{\"decision\":\"allow\"}\n");
+    assert!(skip.stderr.is_empty());
+    assert!(native::parse(&*agy, None, read, false).is_ok());
+    for fast in [true, false] {
+        let error = native::parse(&*agy, Some("Stop"), read, fast).unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(error.stderr.contains("usage:"));
+        assert!(error.stdout.is_empty());
+    }
+    let invalid = native::parse(&*agy, Some("PreToolUse"), b"bad-json", true).unwrap_err();
+    assert_eq!(invalid.stdout, skip.stdout);
+    assert!(!invalid.stderr.is_empty());
+}
 
 #[test]
 fn serde_peek_skips_non_hold_and_catches_conflicts_and_escapes() {

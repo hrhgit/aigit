@@ -8,9 +8,8 @@ use super::{
 use crate::contract::{
     CONTRACT_VERSION, HostBinding, WakeAdapter, WakeCall, WakeCapabilities, WakeOutcome,
 };
+use aigit_host_kit::wire::{WakeRequest, WakeResponse};
 use aigit_plugin_kit::platform;
-use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 struct External {
     id: String,
@@ -24,37 +23,6 @@ pub(crate) fn adapter(id: &str, binding: &HostBinding) -> Box<dyn WakeAdapter> {
     })
 }
 
-#[derive(Serialize)]
-struct Request<'a> {
-    version: u32,
-    id: &'a str,
-    session: &'a str,
-    dir: &'a Path,
-    address: Option<&'a str>,
-    text: &'a str,
-}
-
-#[derive(Deserialize)]
-struct Response {
-    version: u32,
-    id: String,
-    outcome: String,
-    message: String,
-}
-
-fn build_input<'a>(id: &'a str, call: &WakeCall<'a>) -> Request<'a> {
-    // The external wire format deliberately contains neither the internal
-    // token nor a path to the base's state directory.
-    Request {
-        version: CONTRACT_VERSION,
-        id,
-        session: call.session,
-        dir: call.dir,
-        address: call.address,
-        text: call.text,
-    }
-}
-
 fn non_empty_reason(message: String, fallback: impl FnOnce() -> String) -> String {
     if message.trim().is_empty() {
         fallback()
@@ -63,7 +31,7 @@ fn non_empty_reason(message: String, fallback: impl FnOnce() -> String) -> Strin
     }
 }
 
-fn classify(id: &str, answer: Response) -> WakeOutcome {
+fn classify(id: &str, answer: WakeResponse) -> WakeOutcome {
     if answer.version != CONTRACT_VERSION || answer.id != id {
         return WakeOutcome::Unconfirmed("唤醒回执的版本或宿主名不匹配".into());
     }
@@ -97,7 +65,7 @@ impl WakeAdapter for External {
                 self.id
             ));
         }
-        let input = build_input(&self.id, call);
+        let input = WakeRequest::new(&self.id, call);
         match process::invoke_typed(&program, "wake", call.dir, &input) {
             Ok(answer) => classify(&self.id, answer),
             Err(CallError::NotStarted(why)) => WakeOutcome::Failed(why),
@@ -111,10 +79,12 @@ impl WakeAdapter for External {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aigit_host_kit::frame;
     use serde_json::{Value, json};
+    use std::path::Path;
 
     fn parse_response(id: &str, raw: Value) -> WakeOutcome {
-        match process::decode(raw.to_string().as_bytes()) {
+        match frame::decode(raw.to_string().as_bytes()) {
             Ok(answer) => classify(id, answer),
             Err(why) => WakeOutcome::Unconfirmed(why),
         }
@@ -175,7 +145,7 @@ mod tests {
 
     #[test]
     fn build_input_omits_secrets_and_rejects_oversized_frame_before_spawn() {
-        let ok = serde_json::to_value(build_input(
+        let ok = serde_json::to_value(WakeRequest::new(
             "demo",
             &WakeCall {
                 session: "s1",
@@ -200,8 +170,8 @@ mod tests {
         );
         assert!(ok.get("token").is_none() && ok.get("data").is_none());
 
-        let huge = "x".repeat(process::MAX_FRAME);
-        let err = process::encode(&build_input(
+        let huge = "x".repeat(frame::MAX_FRAME);
+        let err = frame::encode(&WakeRequest::new(
             "demo",
             &WakeCall {
                 session: "s1",

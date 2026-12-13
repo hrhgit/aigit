@@ -7,6 +7,9 @@ mod bundled;
 pub mod contract;
 pub mod fields;
 pub mod files;
+pub mod frame;
+pub mod native;
+pub mod wire;
 pub use bundled::Bundled;
 
 use aigit_plugin_kit::{Error, git, platform};

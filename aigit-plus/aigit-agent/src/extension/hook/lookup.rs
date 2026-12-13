@@ -2,18 +2,12 @@
 //! more facts. The session layer releases its lock before either query.
 use super::{ExchangeError, read, selected, write};
 use crate::contract::{CONTRACT_VERSION, HookResolvers, HostBinding, Lineage};
+use aigit_host_kit::wire::Lookup;
 use aigit_plugin_kit::platform;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::path::Path;
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Lookup {
-    Lineage,
-    WakeAddress,
-}
 
 #[derive(Deserialize)]
 struct Answer {

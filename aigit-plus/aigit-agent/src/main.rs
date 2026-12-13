@@ -1,9 +1,9 @@
-use aigit_agent::contract::{Output, Reply};
+use aigit_agent::contract::Output;
 use aigit_agent::core::delivery::receipt::Receipt;
 use aigit_agent::{core, decide, extension, hosts, usage};
-use aigit_host_kit::before_tool_peek;
+use aigit_host_kit::native;
 use aigit_plugin_kit::out::line;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::io::{Read, Write};
 
 fn main() {
@@ -99,58 +99,14 @@ fn hook(args: &[String]) -> i32 {
     let _ = std::io::stdin().lock().read_to_end(&mut raw);
     let side_channel = std::env::var_os("AIGIT_AGENT_LOG").is_some()
         || std::env::var_os("AIGIT_AGENT_REPLY").is_some();
-    if !side_channel {
-        match before_tool_peek::check(&*host, hook_name, &raw) {
-            before_tool_peek::Peek::Skip(resolved) => {
-                return write_output(
-                    host.render_hook(None, Some(&resolved), &Reply::Nothing),
-                    None,
-                );
-            }
-            before_tool_peek::Peek::UsageError(e) => {
-                eprintln!("aigit-agent: {}: {e}", host.name());
-                return 2;
-            }
-            before_tool_peek::Peek::FullParse => {}
-        }
-    }
-    let out = match serde_json::from_slice::<Value>(&raw) {
-        Ok(payload) => {
-            let noop_hook = hook_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    let obj = payload.as_object()?;
-                    host.hook_field_keys()
-                        .iter()
-                        .find_map(|key| obj.get(*key)?.as_str())
-                        .map(|s| s.trim().to_string())
-                });
-            match host.parse_owned(hook_name, payload) {
-                Ok(Some(event)) => {
-                    let (reply, receipt) = decide::decide(&*host, &event);
-                    if let Some(body) = host.reply_body(&event, &reply) {
-                        return write_output(Output::json(&body), receipt);
-                    }
-                    // A native no-op (including agy's nonempty JSON) carries no notes.
-                    host.noop(Some(&event), Some(&event.hook_name))
-                }
-                Ok(None) => host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing),
-                Err(e) if e.starts_with(aigit_host_kit::fields::USAGE_ERR_PREFIX) => {
-                    eprintln!("aigit-agent: {}: {e}", host.name());
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("aigit-agent: {}: {e}", host.name());
-                    host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing)
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("aigit-agent: cannot read JSON payload: {e}");
-            host.render_hook(None, hook_name, &Reply::Nothing)
-        }
+    let event = match native::parse(&*host, hook_name, &raw, !side_channel) {
+        Ok(event) => event,
+        Err(out) => return write_output(out, None),
     };
-    write_output(out, None)
+    let (reply, receipt) = decide::decide(&*host, &event);
+    if let Some(body) = host.reply_body(&event, &reply) {
+        return write_output(Output::json(&body), receipt);
+    }
+    // A native no-op (including agy's nonempty JSON) carries no notes.
+    write_output(host.noop(Some(&event), Some(&event.hook_name)), None)
 }
