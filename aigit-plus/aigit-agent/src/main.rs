@@ -1,5 +1,5 @@
 use aigit_agent::contract::{Output, Reply};
-use aigit_agent::{core, decide, hosts, usage};
+use aigit_agent::{core, decide, extension, hosts, usage};
 use aigit_plugin_kit::out::line;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -22,6 +22,12 @@ fn main() {
     }
     match args.first().map(String::as_str) {
         Some("hook") => std::process::exit(hook(&args[1..])),
+        Some("host") if args.get(1).is_some_and(|op| op == "setup") => {
+            let response = extension::setup(std::io::stdin().lock(), &args[2..]);
+            let success = response["ok"] == true;
+            line(response);
+            std::process::exit(i32::from(!success));
+        }
         Some("hosts") => {
             let json_mode = leading_json || args[1..].iter().any(|a| a == "--json");
             if args[1..].iter().any(|a| a == "--emit-matchers") {

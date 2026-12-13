@@ -1,0 +1,91 @@
+//! Standalone fake host. Every invocation records its actual input and consumes
+//! one scripted reply next to the executable. No dependency on the agent.
+
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+fn main() {
+    let mut args = env::args_os();
+    let program = PathBuf::from(args.next().unwrap());
+    let arg = args.next().unwrap();
+    assert!(args.next().is_none());
+    if arg == "sleep" {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    assert_eq!(arg, "setup");
+    let n = (0..)
+        .find(|n| !program.with_extension(format!("{n}.in")).exists())
+        .unwrap();
+    let file = |suffix: &str| program.with_extension(format!("{n}.{suffix}"));
+    let mode = fs::read_to_string(file("mode")).unwrap_or_default();
+    if mode == "early" {
+        eprintln!("cannot read settings");
+        std::process::exit(24);
+    }
+    if mode == "hold-stdin" {
+        let child = Command::new(&program)
+            .arg("sleep")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fs::write(file("pid"), child.id().to_string()).unwrap();
+        return;
+    }
+    if mode == "pipes" {
+        io::stdout().write_all(&vec![b' '; 1024 * 1024]).unwrap();
+        io::stderr().write_all(&vec![b'x'; 1024 * 1024]).unwrap();
+    }
+    let mut input = Vec::new();
+    io::stdin().read_to_end(&mut input).unwrap();
+    fs::write(file("in"), input).unwrap();
+    match mode.as_str() {
+        "recurse" => {
+            let mut child = Command::new(env::var_os("TEST_AGENT").unwrap())
+                .args(["host", "setup"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            let _ = pipe.write_all(&fs::read(file("out")).unwrap());
+            drop(pipe);
+            std::process::exit(child.wait().unwrap().code().unwrap());
+        }
+        "stall" => {
+            fs::write(file("pid"), std::process::id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "wait-for-peer" => {
+            let peer = program.with_file_name("aigit-agent-good.1.in");
+            while !peer.is_file() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        "reconfigure" => {
+            let replacement = env::var_os("TEST_REPLACEMENT").unwrap();
+            let status = Command::new("git")
+                .args(["config", "--local", "aigit-agent.host.demo.path"])
+                .arg(replacement)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        "replace" => {
+            fs::rename(&program, file("old")).unwrap();
+            fs::copy(file("old"), &program).unwrap();
+        }
+        _ => {}
+    }
+    io::stdout()
+        .write_all(&fs::read(file("out")).unwrap())
+        .unwrap();
+    io::stdout().flush().unwrap();
+    if mode == "error" {
+        std::process::exit(23);
+    }
+}

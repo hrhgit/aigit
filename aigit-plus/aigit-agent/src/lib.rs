@@ -4,6 +4,7 @@
 pub mod contract;
 pub mod core;
 pub mod decide;
+pub mod extension;
 pub mod hosts;
 pub(crate) mod platform;
 pub mod usage;
