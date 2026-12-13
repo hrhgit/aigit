@@ -12,7 +12,7 @@ use crate::mirror::{
     branch::{branch_ref, seen_key},
 };
 use crate::workdir::{
-    self, FOLLOW_COMMAND_KEY, LOCK as WORK_LOCK, TryOpen, WorkDir,
+    self, DirIdentity, FOLLOW_COMMAND_KEY, LOCK as WORK_LOCK, TryOpenChecked, WorkDir,
     catch_up::{CatchUpOutcome, catch_up_outcome},
     worktree::{self, Worktree},
     write::WORK_JOURNAL,
@@ -150,20 +150,29 @@ fn spread_main_checkout(
     }))
 }
 
+struct SpreadTarget {
+    wt: Worktree,
+    identity: DirIdentity,
+}
+
 /// One enlisted worktree checked out on `main_ref` when the walk listed it.
 fn spread_on_main_ref(
     center: &Center,
-    wt: Worktree,
+    target: SpreadTarget,
     main_ref: &str,
     start_main: &str,
 ) -> Result<DirResult> {
+    let wt = target.wt;
     let wt_gitdir = wt.gitdir.clone();
-    let mut wd = match WorkDir::open_if_free_at(center, wt.root, wt.gitdir)? {
-        TryOpen::Free(wd) => wd,
-        TryOpen::CommandBusy => {
+    let mut wd = match WorkDir::open_if_free_matching(center, wt.root, wt.gitdir, &target.identity)?
+    {
+        TryOpenChecked::Free(wd) => wd,
+        TryOpenChecked::CommandBusy => {
             return Ok(DirResult::busy(BusyLock::Flock(wt_gitdir.join(WORK_LOCK))));
         }
-        TryOpen::Occupied => return Ok(DirResult::default()),
+        TryOpenChecked::Occupied | TryOpenChecked::IdentityMismatch => {
+            return Ok(DirResult::default());
+        }
     };
     if let Some(res) = spread_main_checkout(center, &mut wd, main_ref, start_main)? {
         return Ok(res);
@@ -207,15 +216,23 @@ fn spread_opened_non_main(
     DirResult { brought, busy }
 }
 
-fn spread_one_non_main(center: &Center, wt: Worktree, start_main: &str) -> Result<DirResult> {
+fn spread_one_non_main(
+    center: &Center,
+    target: SpreadTarget,
+    start_main: &str,
+) -> Result<DirResult> {
+    let wt = target.wt;
     let wt_gitdir = wt.gitdir.clone();
     let wt_branch = wt.branch.clone();
-    let mut wd = match WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)? {
-        TryOpen::Free(wd) => wd,
-        TryOpen::CommandBusy => {
+    let mut wd = match WorkDir::open_if_free_matching(center, wt.root, wt.gitdir, &target.identity)?
+    {
+        TryOpenChecked::Free(wd) => wd,
+        TryOpenChecked::CommandBusy => {
             return Ok(DirResult::busy(BusyLock::Flock(wt_gitdir.join(WORK_LOCK))));
         }
-        TryOpen::Occupied => return Ok(DirResult::default()),
+        TryOpenChecked::Occupied | TryOpenChecked::IdentityMismatch => {
+            return Ok(DirResult::default());
+        }
     };
     Ok(spread_opened_non_main(
         center,
@@ -226,7 +243,7 @@ fn spread_one_non_main(center: &Center, wt: Worktree, start_main: &str) -> Resul
     ))
 }
 
-fn has_follow_command(center: &Center, targets: &[Worktree]) -> bool {
+fn has_follow_command(center: &Center, targets: &[SpreadTarget]) -> bool {
     if center
         .git
         .config(FOLLOW_COMMAND_KEY)
@@ -236,15 +253,15 @@ fn has_follow_command(center: &Center, targets: &[Worktree]) -> bool {
     {
         return true;
     }
-    targets.iter().any(|wt| {
-        std::fs::read_to_string(wt.gitdir.join("config.worktree"))
+    targets.iter().any(|target| {
+        std::fs::read_to_string(target.wt.gitdir.join("config.worktree"))
             .is_ok_and(|s| s.to_ascii_lowercase().contains("followcommand"))
     })
 }
 
 fn spread_non_main_batch(
     center: &Center,
-    targets: Vec<Worktree>,
+    targets: Vec<SpreadTarget>,
     start_main: &str,
     outcome: &mut SpreadOutcome,
 ) -> Result<()> {
@@ -254,15 +271,15 @@ fn spread_non_main_batch(
         || std::env::var_os("AIGIT_TEST_ERRORPOINT").is_some()
         || has_follow_command(center, &targets);
     if sequential {
-        for wt in targets {
-            outcome.record(spread_one_non_main(center, wt, start_main)?);
+        for target in targets {
+            outcome.record(spread_one_non_main(center, target, start_main)?);
         }
         return Ok(());
     }
     let count = targets.len();
     let workers = count.min(SPREAD_WORKERS);
     let snap = center.attached_snap_for(start_main);
-    let queue: Mutex<VecDeque<(usize, Worktree)>> =
+    let queue: Mutex<VecDeque<(usize, SpreadTarget)>> =
         Mutex::new(targets.into_iter().enumerate().collect());
     let slots: Vec<Mutex<Option<Result<DirResult>>>> =
         (0..count).map(|_| Mutex::new(None)).collect();
@@ -276,11 +293,11 @@ fn spread_non_main_batch(
                 }
                 loop {
                     let item = queue.lock().ok().and_then(|mut q| q.pop_front());
-                    let Some((idx, wt)) = item else {
+                    let Some((idx, target)) = item else {
                         break;
                     };
                     let res = match &opened {
-                        Ok(c) => spread_one_non_main(c, wt, start_main),
+                        Ok(c) => spread_one_non_main(c, target, start_main),
                         Err(e) => Err(aigit_core::error::Error::new(e.code, e.message.clone())),
                     };
                     if let Ok(mut slot) = slots[idx].lock() {
@@ -328,9 +345,9 @@ pub(super) fn run_pass(
     };
     let mut targets = Vec::new();
     for wt in worktree::list(center)? {
-        if !workdir::is_tracked_dir(&wt.gitdir) {
+        let Some(identity) = workdir::tracked_identity(&wt.gitdir) else {
             continue;
-        }
+        };
         outcome.enlisted.push(wt.gitdir.clone());
         // A recheck opens only directories that may have something to follow;
         // after a landing nearly all do, and opening them is the check itself.
@@ -339,7 +356,7 @@ pub(super) fn run_pass(
         {
             continue;
         }
-        targets.push(wt);
+        targets.push(SpreadTarget { wt, identity });
     }
     // Pre-fetch all open changes once for this spread pass (reusing a warm
     // snapshot from `prepare` when already at `start_main`) so every idle
@@ -347,13 +364,16 @@ pub(super) fn run_pass(
     if !targets.is_empty() && center.attached_snap_for(&start_main).is_none() {
         let _ = center.fetch_attached();
     }
+    if !targets.is_empty() {
+        test_pause("spread_before_open");
+    }
     let mut non_main = Vec::new();
-    for wt in targets {
-        if wt.branch.as_deref() == Some(main_ref.as_str()) {
-            outcome.record(spread_on_main_ref(center, wt, &main_ref, &start_main)?);
+    for target in targets {
+        if target.wt.branch.as_deref() == Some(main_ref.as_str()) {
+            outcome.record(spread_on_main_ref(center, target, &main_ref, &start_main)?);
             continue;
         }
-        non_main.push(wt);
+        non_main.push(target);
     }
     spread_non_main_batch(center, non_main, &start_main, &mut outcome)?;
     if moved {

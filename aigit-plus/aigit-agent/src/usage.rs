@@ -57,10 +57,7 @@ pub fn text(command: Option<&str>) -> String {
                 .into()
         }
         Some("tell") => crate::core::TELL_USAGE.into(),
-        Some("context") => {
-            "用法：aigit agent context [--show] | --key <键> --text <内容> | --key <键> --clear"
-                .into()
-        }
+        Some("context") => crate::core::CONTEXT_USAGE.into(),
         Some("status") => {
             "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录"
                 .into()
@@ -95,7 +92,8 @@ pub fn asked(args: &[String]) -> bool {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--help" | "-h" => return true,
-            "--key" | "--text" | "--path" | "--paths-from" | "--version" | "--main" => {
+            "--key" | "--text" | "--expect" | "--path" | "--paths-from" | "--version"
+            | "--main" => {
                 rest.next();
             }
             _ => {}

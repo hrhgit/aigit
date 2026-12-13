@@ -208,9 +208,9 @@ pub(crate) fn close_done_at_main(
     let main_journal = center.dir.join(MAIN_JOURNAL).exists();
     let mut busy = Vec::new();
     for wt in super::worktree::list(center)? {
-        if !super::origin::is_tracked_dir(&wt.gitdir) {
+        let Some(identity) = super::origin::tracked_identity(&wt.gitdir) else {
             continue;
-        }
+        };
         let (candidate, same_base) = match WorkDir::glance_gitdir(&wt.gitdir) {
             Some(st) => {
                 let same = st.last_base.as_deref() == Some(main.as_str());
@@ -220,11 +220,9 @@ pub(crate) fn close_done_at_main(
             }
             None => {
                 let ok = check_same_base
-                    || super::origin::dir_id(&wt.gitdir).is_some_and(|id| {
-                        center
-                            .cached_open_for_dir(&id)
-                            .is_some_and(|list| list.iter().any(|c| c["dir"]["attached"] == true))
-                    });
+                    || matches!(&identity, super::DirIdentity::Id(id) if center
+                        .cached_open_for_dir(id)
+                        .is_some_and(|list| list.iter().any(|c| c["dir"]["attached"] == true)));
                 (ok, false)
             }
         };
@@ -243,15 +241,16 @@ pub(crate) fn close_done_at_main(
             continue;
         }
         let wt_gitdir = wt.gitdir.clone();
-        let mut wd = match WorkDir::open_if_free_at(center, wt.root, wt.gitdir) {
-            Ok(super::TryOpen::Free(wd)) => wd,
-            Ok(super::TryOpen::CommandBusy) => {
+        let mut wd = match WorkDir::open_if_free_matching(center, wt.root, wt.gitdir, &identity) {
+            Ok(super::TryOpenChecked::Free(wd)) => wd,
+            Ok(super::TryOpenChecked::CommandBusy) => {
                 if !same_base {
                     busy.push(crate::follow::BusyLock::Flock(wt_gitdir.join(super::LOCK)));
                 }
                 continue;
             }
-            Ok(super::TryOpen::Occupied) | Err(_) => continue,
+            Ok(super::TryOpenChecked::Occupied | super::TryOpenChecked::IdentityMismatch)
+            | Err(_) => continue,
         };
         let _ = close_if_done_at_main(center, &mut wd, &main);
         let _ = wd.save_if_dirty();

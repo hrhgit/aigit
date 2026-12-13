@@ -15,13 +15,30 @@
 ```text
 aigit -C <工作目录> agent context
 aigit -C <工作目录> agent context --show
-aigit -C <工作目录> agent context --key <键> --text <内容>
-aigit -C <工作目录> agent context --key <键> --clear
+aigit -C <工作目录> agent context --key <键> --text <内容> [--expect <序号>]
+aigit -C <工作目录> agent context --key <键> --clear [--expect <序号>]
 ```
 
-不带参数等同于 `--show`。同一键的新内容替换旧内容。清除不存在的键是幂等操作。输出始终是固定 JSON，包含中心范围、最新序号和当前条目。
+不带参数等同于 `--show`。读结果中 `scope` 为 `center`，顶层 `seq` 是整个中心上下文的最新序号。每项有自己的 `seq`、`updated`（Unix 秒）、`text` 和可选的 `author`。写入和清除返回操作的键与序号。
 
-每条内容限制为 16 KiB，最多保留 64 个键。写入使用独立的共享上下文锁和原子替换，读取不需要持有锁。写入者退出时文件锁自动释放。序号只用于判断新旧，不代表主干提交号。
+`--expect` 比较所改键的序号。`0` 表示要求该键当前不存在。省略时直接设置或清除。条件不符时退出码非零，JSON 的 `error` 为 `stale`，`data` 给出 `key`、`expected` 和 `actual`。先重读再决定是否重新提交。其他键更新不影响本键的判断。
+
+例如两个任务分别在 A 和 B 工作，空中心第一次写入的序号为 1。
+
+```sh
+aigit -C A agent context --key plan --text '只改调用方' --expect 0
+aigit -C B agent context --show
+aigit -C B agent context --key result.parser --text '解析已通过' --expect 0
+aigit -C A agent context --key plan --text '可以联测' --expect 1
+# B 还拿着上次读到的 plan 序号。下面这次清除会返回 stale，保留新决定。
+aigit -C B agent context --key plan --clear --expect 1
+```
+
+条件通过后，重复设置相同内容保留原作者和序号。清除不存在的键返回 `cleared=false`、`seq=null`。两者都不改文件。删除后重建同名键会得到新序号。
+
+键最多 128 字节，内容最多 16 KiB，最多存 64 个键。满时新增返回 `full`，仍可更新和清除已有键。无法解析、格式号不支持或序号无效时返回 `corrupt`，原件保留。人工决策未必能从 Git 重建，重要结论应另写入项目文档。
+
+读者直接读取原子替换的快照。写者在 `shared-context.lock` 内复查旧值、分配序号和替换同一份文件。它只串行化这一个文件的写入，锁内不启动外部程序。一次更新仍要重写整份文件，适合少量决策和交接提示。高频进度沿用已有事件和版本查询。
 
 作者从 `AIGIT_AGENT` 读取，缺失时不填。这个字段只是诊断信息，不是身份认证。
 
@@ -40,5 +57,4 @@ aigit -C <工作目录> agent context --key <键> --clear
 2. 按 agent 保存已读序号，内容变化后在下一次可带上下文的边界交付。
 3. 用摘要和来源标记控制大小，超过预算只给出可继续查询的序号。
 4. 共享事实只作为提示，真正执行前仍需读取 aigit 和 Git 的当前状态。
-5. 多工作目录并行更新同一个键时保留最后一次条件写结果，并在输出里显示序号，避免旧写入覆盖新事实。
 

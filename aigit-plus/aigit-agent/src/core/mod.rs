@@ -53,6 +53,7 @@ use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
+pub use context::CONTEXT_USAGE;
 pub use events::SUBSCRIBED_EVENTS;
 pub use tell::{NAME, REGISTER_POINTS, TELL_USAGE};
 pub use wake::{may_wake_with, wake_dir_with, wake_with};

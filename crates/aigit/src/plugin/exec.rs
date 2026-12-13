@@ -1,10 +1,13 @@
 //! Running external hook and plugin programs for `pre-land`, `on-event`,
 //! `status`, and `followCommand`. Lives in the CLI layer; the kernel never
 //! spawns external programs other than `git`.
+mod scratch;
+
 use super::{events, locate, pre_land};
 use crate::center::Center;
 use aigit_core::error::Result;
 use aigit_core::{git, names as core_names, platform};
+use scratch::ScratchFiles;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -14,6 +17,7 @@ use core_names::bad_name_message;
 pub(super) use core_names::check_plain;
 pub(crate) use core_names::plain;
 pub(crate) use locate::plugin_paths;
+pub(crate) use scratch::{scratch, sweep, sweep_dead, unique_scratch};
 
 /// More output than this from a program, and it is stopped.
 pub(super) const OUTPUT_MAX: u64 = 4 << 20;
@@ -290,31 +294,6 @@ pub(super) fn run_on_event(
     Ok(run(cmd, scratch, input, limit, &|| Ok(false))?.failure(limit, 2000))
 }
 
-/// Where a run keeps what goes in and comes out in `<data_dir>/tmp/`.
-pub(crate) fn scratch(data_dir: &Path, name: &str) -> Result<PathBuf> {
-    let dir = data_dir.join("tmp");
-    fs::create_dir_all(&dir)?;
-    Ok(dir.join(name))
-}
-
-/// Remove orphaned scratch files matching `prefix` older than `older` from `<data_dir>/tmp/`.
-pub(crate) fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
-    let Ok(list) = fs::read_dir(data_dir.join("tmp")) else {
-        return;
-    };
-    for entry in list.flatten() {
-        let ours = entry.file_name().to_string_lossy().starts_with(prefix);
-        let age = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok());
-        if ours && age.is_some_and(|age| age >= older) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
 /// How an external program run ended.
 pub(crate) enum Ran {
     Exited {
@@ -331,40 +310,28 @@ pub(crate) enum Ran {
 /// Run `cmd` with `input` on stdin, bounded output (`OUTPUT_MAX`), timeout `limit`,
 /// and periodic cancellation poll `stop`.
 pub(crate) fn run(
-    mut cmd: Command,
+    cmd: Command,
     scratch: &Path,
     input: &str,
     limit: Duration,
     stop: &dyn Fn() -> Result<bool>,
 ) -> Result<Ran> {
-    let file = |ending: &str| {
-        let mut name = scratch.as_os_str().to_owned();
-        name.push(ending);
-        PathBuf::from(name)
-    };
-    let (inp, out, errf) = (file(".in"), file(".out"), file(".err"));
-    let cleanup = || {
-        for p in [&inp, &out, &errf] {
-            let _ = fs::remove_file(p);
-        }
-    };
-    fs::write(&inp, input)?;
-    cmd.stdin(File::open(&inp)?)
-        .stdout(File::create(&out)?)
-        .stderr(File::create(&errf)?);
+    let files = ScratchFiles::for_base(scratch);
+    let mut cmd = cmd;
+    fs::write(&files.inp, input)?;
+    cmd.stdin(File::open(&files.inp)?)
+        .stdout(File::create(&files.out)?)
+        .stderr(File::create(&files.errf)?);
     platform::own_group(&mut cmd);
     let spawned = cmd.spawn();
     drop(cmd);
     let mut child = match spawned {
         Ok(c) => c,
-        Err(err) => {
-            cleanup();
-            return Ok(Ran::NoStart(err.to_string()));
-        }
+        Err(err) => return Ok(Ran::NoStart(err.to_string())),
     };
     let too_much = || {
         let size = |p: &PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        size(&out) + size(&errf) > OUTPUT_MAX
+        size(&files.out) + size(&files.errf) > OUTPUT_MAX
     };
     let deadline = Instant::now() + limit;
     let mut nap = FIRST_LOOK;
@@ -392,22 +359,19 @@ pub(crate) fn run(
             Err(e) => Err(e.into()),
         };
         platform::kill_tree(&mut child);
-        cleanup();
         return early;
     };
     if too_much() {
-        cleanup();
         return Ok(Ran::Flood);
     }
     let read_lossy =
         |p: &Path| fs::read(p).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    let stdout = read_lossy(&out);
-    let stderr = read_lossy(&errf);
-    cleanup();
+    let stdout = read_lossy(&files.out)?;
+    let stderr = read_lossy(&files.errf)?;
     Ok(Ran::Exited {
         status,
-        stdout: stdout?,
-        stderr: stderr?,
+        stdout,
+        stderr,
     })
 }
 

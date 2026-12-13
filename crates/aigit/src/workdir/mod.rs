@@ -42,6 +42,7 @@ pub(crate) use done::{
 pub(crate) use follow::KEY as FOLLOW_COMMAND_KEY;
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
+pub(crate) use origin::{DirIdentity, tracked_identity};
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
 pub use publish::publish_only;
 pub(crate) use report::show_rejection;
@@ -61,7 +62,7 @@ use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
 use aigit_core::names;
-use aigit_core::platform::{self, FileStamp, LockGuard, usable_dir};
+use aigit_core::platform::{self, FileStamp, LockGuard, test_pause, usable_dir};
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -158,6 +159,16 @@ pub enum TryOpen {
     CommandBusy,
     /// Occupied for the long term by `aigit hold` (including `land` PID holds).
     Occupied,
+}
+
+/// Result of [`WorkDir::open_if_free_matching`]: like [`TryOpen`], plus
+/// [`IdentityMismatch`] when the directory's center, worktree/gitdir link, or
+/// expected identity changed before recovery could run.
+pub(crate) enum TryOpenChecked {
+    Free(Box<WorkDir>),
+    CommandBusy,
+    Occupied,
+    IdentityMismatch,
 }
 
 /// File stamps that determine `<gitdir>/HEAD`'s resolved commit and branch.
@@ -284,6 +295,41 @@ impl WorkDir {
             return Ok(TryOpen::Occupied);
         }
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
+            center, root, gitdir, lock, true, true,
+        )?)))
+    }
+
+    /// Like [`open_if_free_at`], but verifies center ownership, `(root, gitdir)`
+    /// correspondence, and `expected` identity both before taking
+    /// `aigit-work.lock` and again inside the lock before entering
+    /// `WorkDir::with_lock` recovery.
+    pub(crate) fn open_if_free_matching(
+        center: &Center,
+        root: PathBuf,
+        gitdir: PathBuf,
+        expected: &DirIdentity,
+    ) -> Result<TryOpenChecked> {
+        if !worktree::verify_dir_identity(center, &root, &gitdir, expected) {
+            return Ok(TryOpenChecked::IdentityMismatch);
+        }
+        let lock = match LockGuard::try_take(&gitdir.join(LOCK)) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(TryOpenChecked::CommandBusy),
+            Err(e) => {
+                if !worktree::verify_dir_identity(center, &root, &gitdir, expected) {
+                    return Ok(TryOpenChecked::IdentityMismatch);
+                }
+                return Err(e);
+            }
+        };
+        test_pause("open_if_free_after_lock");
+        if !worktree::verify_dir_identity(center, &root, &gitdir, expected) {
+            return Ok(TryOpenChecked::IdentityMismatch);
+        }
+        if hold::held(&gitdir) {
+            return Ok(TryOpenChecked::Occupied);
+        }
+        Ok(TryOpenChecked::Free(Box::new(WorkDir::with_lock(
             center, root, gitdir, lock, true, true,
         )?)))
     }

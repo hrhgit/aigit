@@ -4,7 +4,7 @@
 //! Every caller that asks whether a worktree exists, where its root lives,
 //! whether `<root>/.git` still points back to its gitdir, or whether git is
 //! halfway through an operation goes through this module.
-use super::origin::DIR_ID;
+use super::origin::{DIR_ID, DirIdentity, read_dir_id};
 use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::Git;
@@ -172,19 +172,24 @@ fn check_gitdir(gitdir: &Path) -> Option<Location> {
 
 /// Resolve the worktree root for `gitdir`, following git's rules for bare
 /// repositories, `core.worktree`, and relative `<gitdir>/gitdir` pointers.
-fn derive_root_at(center: &Center, gitdir: &Path, is_main: bool) -> Result<Option<PathBuf>> {
+/// The boolean is `true` when the main checkout uses an explicit `core.worktree`.
+fn derive_root_at(
+    center: &Center,
+    gitdir: &Path,
+    is_main: bool,
+) -> Result<Option<(PathBuf, bool)>> {
     if is_main {
         if center.git.config_bool("core.bare", false) {
             return Ok(None);
         }
         if let Some(wt) = center.git.config("core.worktree")? {
-            return Ok(Some(clean_path(&join_relative(
-                &center.git.common,
-                Path::new(wt.trim()),
-            ))));
+            return Ok(Some((
+                clean_path(&join_relative(&center.git.common, Path::new(wt.trim()))),
+                true,
+            )));
         }
         return Ok((center.git.common.file_name() == Some(OsStr::new(".git")))
-            .then(|| center.git.common.parent().map(clean_path))
+            .then(|| center.git.common.parent().map(|p| (clean_path(p), false)))
             .flatten());
     }
     let pointer = match fs::read_to_string(gitdir.join("gitdir")) {
@@ -193,59 +198,177 @@ fn derive_root_at(center: &Center, gitdir: &Path, is_main: bool) -> Result<Optio
         Err(e) => return Err(Error::from(e)),
     };
     let dot_git = join_relative(gitdir, Path::new(pointer.trim()));
-    Ok(clean_path(&dot_git).parent().map(Path::to_path_buf))
+    Ok(clean_path(&dot_git)
+        .parent()
+        .map(|p| (p.to_path_buf(), false)))
 }
 
-/// Locate a worktree by its `gitdir` path and optional `aigit-dir-id`.
+/// Locate a worktree by its `gitdir` path and optional `aigit-dir-id`,
+/// also reporting whether `core.worktree` explicitly set the main root.
 /// Non-UTF-8 `gitdir` or `root` paths are reported as `Location::Unreachable`
 /// (never silently treated as `Gone` or `Nowhere`).
-fn locate_gitdir_path(center: &Center, gitdir: &Path, id: Option<&str>) -> Location {
+fn locate_gitdir_detail(center: &Center, gitdir: &Path, id: Option<&str>) -> (Location, bool) {
     if let Some(early) = check_gitdir(gitdir) {
-        return early;
+        return (early, false);
     }
     if gitdir.to_str().is_none() {
-        return Location::Unreachable {
-            why: format!("工作目录元数据路径 {} 不是 UTF-8", gitdir.display()),
-        };
+        return (
+            Location::Unreachable {
+                why: format!("工作目录元数据路径 {} 不是 UTF-8", gitdir.display()),
+            },
+            false,
+        );
     }
     if let Some(expected_id) = id {
         match fs::read_to_string(gitdir.join(DIR_ID)) {
-            Ok(found) if found.trim() == expected_id => {}
-            Ok(_) => return Location::Gone,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Location::Gone,
+            Ok(found) if !expected_id.is_empty() && found.trim() == expected_id => {}
+            Ok(_) => return (Location::Gone, false),
+            Err(e) if e.kind() == ErrorKind::NotFound => return (Location::Gone, false),
             Err(e) => {
-                return Location::Unreachable {
-                    why: format!("无法读取 {}：{e}", gitdir.join(DIR_ID).display()),
-                };
+                return (
+                    Location::Unreachable {
+                        why: format!("无法读取 {}：{e}", gitdir.join(DIR_ID).display()),
+                    },
+                    false,
+                );
             }
         }
     }
     let is_main = same_dir(gitdir, &center.git.common);
     let locked = !is_main && gitdir.join("locked").exists();
-    let root = match derive_root_at(center, gitdir, is_main) {
-        Ok(Some(root)) => root,
+    let (root, explicit_wt) = match derive_root_at(center, gitdir, is_main) {
+        Ok(Some(found)) => found,
         Ok(None) => {
-            return if locked {
-                Location::Unreachable {
-                    why: format!("工作目录 {} 已锁定且找不到根目录", gitdir.display()),
-                }
-            } else {
-                Location::Gone
-            };
+            return (
+                if locked {
+                    Location::Unreachable {
+                        why: format!("工作目录 {} 已锁定且找不到根目录", gitdir.display()),
+                    }
+                } else {
+                    Location::Gone
+                },
+                false,
+            );
         }
         Err(e) => {
-            return Location::Unreachable {
-                why: format!("无法读取工作目录指针 {}：{}", gitdir.display(), e.message),
-            };
+            return (
+                Location::Unreachable {
+                    why: format!("无法读取工作目录指针 {}：{}", gitdir.display(), e.message),
+                },
+                false,
+            );
         }
     };
     if root.to_str().is_none() {
-        return Location::Unreachable {
-            why: format!("工作目录路径 {} 不是 UTF-8", root.display()),
-        };
+        return (
+            Location::Unreachable {
+                why: format!("工作目录路径 {} 不是 UTF-8", root.display()),
+            },
+            false,
+        );
     }
-    let explicit_wt = is_main && center.git.config("core.worktree").ok().flatten().is_some();
-    verify_live(&root, gitdir, locked, explicit_wt)
+    (verify_live(&root, gitdir, locked, explicit_wt), explicit_wt)
+}
+
+fn locate_gitdir_path(center: &Center, gitdir: &Path, id: Option<&str>) -> Location {
+    locate_gitdir_detail(center, gitdir, id).0
+}
+
+fn linked_belongs_to_center(
+    center: &Center,
+    gitdir: &Path,
+    gitdir_real: &Path,
+    common_real: &Path,
+) -> bool {
+    let Ok(worktrees_real) = fs::canonicalize(center.git.common.join("worktrees")) else {
+        return false;
+    };
+    if gitdir_real.parent() != Some(worktrees_real.as_path()) {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(gitdir.join("commondir")) else {
+        return false;
+    };
+    let trimmed = raw.trim_end_matches(['\n', '\r']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let pointed = join_relative(gitdir, Path::new(trimmed));
+    fs::canonicalize(&pointed).ok().as_deref() == Some(common_real)
+}
+
+fn dot_git_target(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        Some(dot_git)
+    } else if meta.is_file() {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        parse_dot_git_pointer(root, &text)
+    } else {
+        None
+    }
+}
+
+/// Re-verify that `gitdir` still belongs to `center`, corresponds both ways
+/// with `expected_root`, and still matches `expected` without mutating disk or
+/// spawning `git` for linked worktrees.
+pub(crate) fn verify_dir_identity(
+    center: &Center,
+    expected_root: &Path,
+    gitdir: &Path,
+    expected: &DirIdentity,
+) -> bool {
+    if !center.dir.is_dir() || check_gitdir(gitdir).is_some() {
+        return false;
+    }
+    let (Ok(common_real), Ok(gitdir_real)) = (
+        fs::canonicalize(&center.git.common),
+        fs::canonicalize(gitdir),
+    ) else {
+        return false;
+    };
+    let is_main = gitdir_real == common_real;
+    if !is_main && !linked_belongs_to_center(center, gitdir, &gitdir_real, &common_real) {
+        return false;
+    }
+    let expected_id = match expected {
+        DirIdentity::Id(id) => Some(id.as_str()),
+        DirIdentity::Legacy => {
+            if !matches!(read_dir_id(gitdir), Ok(None))
+                || !super::compat::is_legacy_tracked_dir(gitdir)
+            {
+                return false;
+            }
+            None
+        }
+    };
+    let (Location::Live { root: live_root }, explicit_wt) =
+        locate_gitdir_detail(center, gitdir, expected_id)
+    else {
+        return false;
+    };
+    if !same_dir(&live_root, expected_root) {
+        return false;
+    }
+    let (Ok(live_root_real), Ok(expected_root_real)) = (
+        fs::canonicalize(&live_root),
+        fs::canonicalize(expected_root),
+    ) else {
+        return false;
+    };
+    if live_root_real != expected_root_real {
+        return false;
+    }
+    if !explicit_wt {
+        let Some(target) = dot_git_target(&expected_root_real) else {
+            return false;
+        };
+        if fs::canonicalize(&target).ok().as_deref() != Some(gitdir_real.as_path()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Locate a worktree by its `git_dir` (relative to `center.git.common`) and

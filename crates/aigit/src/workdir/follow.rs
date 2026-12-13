@@ -22,7 +22,6 @@ use aigit_core::git::MAIN;
 use aigit_core::platform::{self, failpoint};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 /// The program, a command line run as git runs `core.editor`.
 pub const KEY: &str = "aigit.followCommand";
@@ -239,15 +238,11 @@ impl WorkDir {
         let names = plugin::on_event_names(center).unwrap_or_default();
         plugin::kick(center, &names, None, true, false);
         let limit = center.git.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
-        exec::sweep(
-            &center.dir,
-            "follow-",
-            Duration::from_secs(3600).max(limit * 2),
-        );
+        exec::sweep_dead(&center.dir, "follow");
         let mut cmd = platform::shell_command(line);
         cmd.current_dir(&self.root);
         Called::Follow.prepare(&mut cmd, &Places::of(center));
-        let scratch = exec::scratch(&center.dir, &format!("follow-{}", std::process::id()))?;
+        let scratch = exec::unique_scratch(&center.dir, "follow")?;
         let ran = exec::run(cmd, &scratch, &format!("{input}\n"), limit, &|| Ok(false))?;
         failpoint("follow_ran");
         Ok(ran.failure(limit, 400))

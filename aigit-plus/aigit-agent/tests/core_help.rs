@@ -27,6 +27,7 @@ fn help_prints_usage_and_runs_nothing() {
         "uninstall",
         "status",
         "tell",
+        "context",
         "wake-token",
         "on-event",
         "hook",

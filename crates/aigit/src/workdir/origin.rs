@@ -37,6 +37,26 @@ pub(super) fn ensure_dir_id(gitdir: &Path) -> Result<String> {
     Ok(id)
 }
 
+/// Directory identity captured at scan time and re-verified inside
+/// `aigit-work.lock` before entering recovery (`WorkDir::with_lock`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirIdentity {
+    /// Worktree with a stable `aigit-dir-id`.
+    Id(String),
+    /// Pre-0.4 tracked worktree (`aigit-work.json` without `aigit-dir-id`).
+    Legacy,
+}
+
+/// Identify a tracked work directory without modifying it (neither assigning
+/// `aigit-dir-id` to legacy directories nor touching plain worktrees).
+pub(crate) fn tracked_identity(gitdir: &Path) -> Option<DirIdentity> {
+    match read_dir_id(gitdir) {
+        Ok(Some(id)) => Some(DirIdentity::Id(id)),
+        Ok(None) if super::compat::is_legacy_tracked_dir(gitdir) => Some(DirIdentity::Legacy),
+        Ok(None) | Err(_) => None,
+    }
+}
+
 /// Whether `gitdir` belongs to an aigit-managed work directory: checked
 /// by `aigit-dir-id` (plus the legacy fallback in `compat.rs`) so deleting or
 /// corrupting `aigit-work.json` never drops it from `aigit dirs` or `spread`
@@ -157,5 +177,222 @@ impl WorkDir {
             "git_dir": dir,
             "id": id,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DIR_ID, DirIdentity, tracked_identity};
+    use crate::center::Center;
+    use crate::workdir::{LOCK, TryOpenChecked, WorkDir, state::STATE, worktree};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    struct TempRepo {
+        root: PathBuf,
+        repo: PathBuf,
+        center: Center,
+    }
+
+    impl TempRepo {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("aigit-test-identity-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let repo = root.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let mut this = Self {
+                root: root.clone(),
+                repo: repo.clone(),
+                center: {
+                    run_git(&root, &repo, &["init", "-q", "-b", "main"]);
+                    run_git(&root, &repo, &["config", "user.name", "tester"]);
+                    run_git(
+                        &root,
+                        &repo,
+                        &["config", "user.email", "tester@example.invalid"],
+                    );
+                    run_git(
+                        &root,
+                        &repo,
+                        &["commit", "--allow-empty", "-q", "-m", "init"],
+                    );
+                    let common = Center::common_dir(&repo).unwrap();
+                    Center::init(&common, &repo, Some("main")).unwrap()
+                },
+            };
+            let _ = &mut this;
+            this
+        }
+
+        fn add_worktree(&self, name: &str) -> (PathBuf, PathBuf) {
+            let wt = self.root.join(name);
+            run_git(
+                &self.root,
+                &self.repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("aigit/{name}"),
+                    wt.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            let gd = self.center.git.common.join("worktrees").join(name);
+            (wt, gd)
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn run_git(home: &Path, dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn verify_dir_identity_checks_center_worktree_link_id_and_legacy() {
+        let tmp = TempRepo::new("verify");
+        let other = TempRepo::new("other");
+        let (wt, gd) = tmp.add_worktree("w1");
+
+        // Plain untracked worktree is not identified and never modified.
+        assert_eq!(tracked_identity(&gd), None);
+        assert!(matches!(
+            WorkDir::open_if_free_matching(
+                &tmp.center,
+                wt.clone(),
+                gd.clone(),
+                &DirIdentity::Id("any".into()),
+            )
+            .unwrap(),
+            TryOpenChecked::IdentityMismatch
+        ));
+        assert!(
+            !gd.join(LOCK).exists(),
+            "precheck must not create lock in plain dir"
+        );
+        assert!(!gd.join(DIR_ID).exists());
+
+        // Enlisted worktree matches its own center, root/gitdir, and ID.
+        fs::write(gd.join(DIR_ID), "id-1\n").unwrap();
+        let expected = tracked_identity(&gd).unwrap();
+        assert_eq!(expected, DirIdentity::Id("id-1".into()));
+        assert!(worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &expected
+        ));
+
+        // Different center is rejected.
+        assert!(!worktree::verify_dir_identity(
+            &other.center,
+            &wt,
+            &gd,
+            &expected
+        ));
+
+        // Tampered `commondir` pointing to another center is rejected.
+        let orig_common = fs::read_to_string(gd.join("commondir")).unwrap();
+        fs::write(
+            gd.join("commondir"),
+            format!("{}\n", other.center.git.common.display()),
+        )
+        .unwrap();
+        assert!(!worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &expected
+        ));
+        fs::write(gd.join("commondir"), orig_common).unwrap();
+        assert!(worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &expected
+        ));
+
+        // Swapped ID is rejected.
+        fs::write(gd.join(DIR_ID), "id-2\n").unwrap();
+        assert!(!worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &expected
+        ));
+
+        // Legacy tracked worktree (`aigit-work.json` without `aigit-dir-id`)
+        // matches `Legacy` without forcing an ID, and rejects ID appearance or untracking.
+        fs::remove_file(gd.join(DIR_ID)).unwrap();
+        fs::write(gd.join(STATE), "{}\n").unwrap();
+        assert_eq!(tracked_identity(&gd), Some(DirIdentity::Legacy));
+        assert!(worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &DirIdentity::Legacy
+        ));
+        assert!(
+            !gd.join(DIR_ID).exists(),
+            "legacy verification must not write dir id"
+        );
+        fs::write(gd.join(DIR_ID), "id-new\n").unwrap();
+        assert!(!worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &DirIdentity::Legacy
+        ));
+        fs::remove_file(gd.join(DIR_ID)).unwrap();
+        fs::remove_file(gd.join(STATE)).unwrap();
+        assert!(!worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &DirIdentity::Legacy
+        ));
+
+        // Moving the worktree invalidates the old root pairing even with the same ID.
+        fs::write(gd.join(DIR_ID), "id-1\n").unwrap();
+        let moved = tmp.root.join("w1-moved");
+        run_git(
+            &tmp.root,
+            &tmp.repo,
+            &[
+                "worktree",
+                "move",
+                wt.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        );
+        assert!(!worktree::verify_dir_identity(
+            &tmp.center,
+            &wt,
+            &gd,
+            &expected
+        ));
+        assert!(worktree::verify_dir_identity(
+            &tmp.center,
+            &moved,
+            &gd,
+            &expected
+        ));
     }
 }

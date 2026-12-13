@@ -6,28 +6,30 @@
 //! is the stable command and storage boundary.
 
 use super::place::Place;
+use super::run::now;
+use super::tell::failure;
 use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const CONTEXT_USAGE: &str = "用法：aigit agent context [--show] | --key <键> (--text <内容> | --clear) [--expect <该键的序号，0 表示不存在>]";
 
 const FORMAT: u32 = 1;
 const MAX_ENTRIES: usize = 64;
 const MAX_KEY_BYTES: usize = 128;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ContextFile {
     format: u32,
     next_seq: u64,
     entries: BTreeMap<String, SharedEntry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize)]
 struct SharedEntry {
     seq: u64,
     updated: u64,
@@ -36,11 +38,15 @@ struct SharedEntry {
     text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Action {
     Show,
-    Set { key: String, text: String },
-    Clear { key: String },
+    Edit {
+        key: String,
+        /// None only for an explicit --clear.
+        text: Option<String>,
+        expect: Option<u64>,
+    },
 }
 
 fn context_path(data: &Path) -> PathBuf {
@@ -51,15 +57,12 @@ fn lock_path(data: &Path) -> PathBuf {
     data.join("agent").join("shared-context.lock")
 }
 
-fn failure(code: &'static str, message: impl Into<String>) -> Value {
-    aigit_plugin_kit::Error::new(code, message).to_json()
-}
-
 fn parse(args: &[String]) -> Result<Action, Value> {
     let mut show = false;
     let mut clear = false;
     let mut key = None;
     let mut text = None;
+    let mut expect = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -70,7 +73,7 @@ fn parse(args: &[String]) -> Result<Action, Value> {
             ("--json", None) => {}
             ("--show", None) => show = true,
             ("--clear", None) => clear = true,
-            ("--key" | "--text", _) => {
+            ("--key" | "--text" | "--expect", _) => {
                 let value = match inline {
                     Some(value) => value.to_string(),
                     None => iter
@@ -78,36 +81,38 @@ fn parse(args: &[String]) -> Result<Action, Value> {
                         .cloned()
                         .ok_or_else(|| failure("usage", format!("{name} 后面要给值")))?,
                 };
-                if name == "--key" {
-                    key = Some(value);
-                } else {
-                    text = Some(value);
+                match name {
+                    "--key" if key.is_none() => key = Some(value),
+                    "--text" if text.is_none() => text = Some(value),
+                    "--expect" if expect.is_none() => {
+                        expect = Some(
+                            value
+                                .parse::<u64>()
+                                .map_err(|_| failure("usage", "--expect 后面要给非负整数"))?,
+                        );
+                    }
+                    _ => return Err(failure("usage", format!("{name} 只能给一次"))),
                 }
             }
-            _ => {
-                return Err(failure(
-                    "usage",
-                    "用法：aigit agent context [--show] | --key <键> --text <内容> | --key <键> --clear",
-                ));
-            }
+            _ => return Err(failure("usage", CONTEXT_USAGE)),
         }
     }
-    if show && (clear || key.is_some() || text.is_some()) {
-        return Err(failure("usage", "--show 不能和写入参数一起用"));
+    if !clear && key.is_none() && text.is_none() && expect.is_none() {
+        return Ok(Action::Show);
     }
-    match (show, clear, key, text) {
-        (true, false, None, None) | (false, false, None, None) => Ok(Action::Show),
-        (false, true, Some(key), None) => Ok(Action::Clear { key }),
-        (false, false, Some(key), Some(text)) => Ok(Action::Set { key, text }),
-        _ => Err(failure(
-            "usage",
-            "设置要同时给 --key 和 --text，清除要给 --key --clear",
-        )),
+    let key = key.ok_or_else(|| failure("usage", CONTEXT_USAGE))?;
+    if show || clear == text.is_some() {
+        return Err(failure("usage", CONTEXT_USAGE));
     }
+    validate_key(&key)?;
+    if let Some(value) = &text {
+        validate_text(value)?;
+    }
+    Ok(Action::Edit { key, text, expect })
 }
 
 fn validate_key(key: &str) -> Result<(), Value> {
-    if key.trim().is_empty() || key.as_bytes().len() > MAX_KEY_BYTES {
+    if key.trim().is_empty() || key.len() > MAX_KEY_BYTES {
         return Err(failure(
             "usage",
             format!("共享上下文键不能为空，且不能超过 {MAX_KEY_BYTES} 字节"),
@@ -123,19 +128,13 @@ fn validate_text(text: &str) -> Result<(), Value> {
     if text.trim().is_empty() {
         return Err(failure("usage", "共享上下文内容不能为空"));
     }
-    if text.as_bytes().len() > MAX_TEXT_BYTES {
+    if text.len() > MAX_TEXT_BYTES {
         return Err(failure(
             "usage",
             format!("共享上下文内容不能超过 {MAX_TEXT_BYTES} 字节"),
         ));
     }
     Ok(())
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn author() -> Option<String> {
@@ -151,7 +150,7 @@ fn read_file(path: &Path) -> Result<ContextFile, Value> {
             return Ok(ContextFile {
                 format: FORMAT,
                 next_seq: 1,
-                ..ContextFile::default()
+                entries: BTreeMap::new(),
             });
         }
         Err(error) => {
@@ -167,6 +166,22 @@ fn read_file(path: &Path) -> Result<ContextFile, Value> {
         return Err(failure(
             "corrupt",
             format!("共享上下文格式号不支持：{}", file.format),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    if file.next_seq == 0
+        || file.entries.len() > MAX_ENTRIES
+        || file.entries.iter().any(|(k, v)| {
+            v.seq == 0
+                || v.seq >= file.next_seq
+                || !seen.insert(v.seq)
+                || validate_key(k).is_err()
+                || validate_text(&v.text).is_err()
+        })
+    {
+        return Err(failure(
+            "corrupt",
+            "共享上下文的序号或条目无效，已保留原文件",
         ));
     }
     Ok(file)
@@ -191,57 +206,56 @@ fn show(file: &ContextFile, data: &Path) -> Value {
 
 fn mutate(data: &Path, action: Action) -> Result<Value, Value> {
     let path = context_path(data);
-    if action == Action::Show {
+    let Action::Edit { key, text, expect } = action else {
         return Ok(show(&read_file(&path)?, data));
-    }
-    let lock = fsutil::lock_exclusive(&lock_path(data))
+    };
+    // One atomic file owns both the entries and their monotonically increasing
+    // sequence. Check the requested *entry* after acquiring its writer lock.
+    let _lock = fsutil::lock_exclusive_checked(&lock_path(data))
         .map_err(|error| failure("state", format!("没能锁住共享上下文：{error}")))?;
     let mut file = read_file(&path)?;
-    let result = match action {
-        Action::Set { key, text } => {
-            validate_key(&key)?;
-            validate_text(&text)?;
-            let seq = file.next_seq.max(1);
-            file.next_seq = seq.saturating_add(1);
-            file.entries.insert(
-                key.clone(),
-                SharedEntry {
-                    seq,
-                    updated: now(),
-                    author: author(),
-                    text,
-                },
-            );
-            while file.entries.len() > MAX_ENTRIES {
-                let victim = file
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.seq)
-                    .map(|(key, _)| key.clone());
-                if let Some(victim) = victim {
-                    file.entries.remove(&victim);
-                } else {
-                    break;
-                }
-            }
-            json!({"ok": true, "scope": "center", "key": key, "seq": seq})
-        }
-        Action::Clear { key } => {
-            validate_key(&key)?;
-            let cleared = file.entries.remove(&key).is_some();
-            let seq = if cleared {
-                let seq = file.next_seq.max(1);
-                file.next_seq = seq.saturating_add(1);
-                Some(seq)
-            } else {
-                None
-            };
-            json!({"ok": true, "scope": "center", "key": key, "cleared": cleared, "seq": seq})
-        }
-        Action::Show => unreachable!("handled before taking the lock"),
-    };
+    let current = file.entries.get(&key);
+    let actual = current.map_or(0, |entry| entry.seq);
+    if let Some(expected) = expect
+        && expected != actual
+    {
+        let mut error = failure("stale", "共享上下文已变，请重新读取该键后再决定是否修改");
+        error["data"] = json!({"key": key, "expected": expected, "actual": actual});
+        return Err(error);
+    }
+    if current.map(|entry| &entry.text) == text.as_ref() {
+        return Ok(if text.is_some() {
+            json!({"ok": true, "scope": "center", "key": key, "seq": actual})
+        } else {
+            json!({"ok": true, "scope": "center", "key": key, "cleared": false, "seq": null})
+        });
+    }
+    if current.is_none() && file.entries.len() == MAX_ENTRIES {
+        return Err(failure(
+            "full",
+            format!("共享上下文已满（{MAX_ENTRIES} 个键），请先清除不再需要的条目"),
+        ));
+    }
+    let seq = file.next_seq;
+    file.next_seq = seq
+        .checked_add(1)
+        .ok_or_else(|| failure("state", "共享上下文序号已用尽"))?;
+    let mut result = json!({"ok": true, "scope": "center", "key": key, "seq": seq});
+    if let Some(text) = text {
+        file.entries.insert(
+            key,
+            SharedEntry {
+                seq,
+                updated: now(),
+                author: author(),
+                text,
+            },
+        );
+    } else {
+        file.entries.remove(&key);
+        result["cleared"] = json!(true);
+    }
     write_file(&path, &file)?;
-    drop(lock);
     Ok(result)
 }
 
@@ -263,76 +277,126 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
 mod tests {
     use super::*;
 
+    fn action(args: &[&str]) -> Result<Action, Value> {
+        parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
     #[test]
     fn parse_show_and_mutations() {
-        assert_eq!(parse(&[]).unwrap(), Action::Show);
-        assert_eq!(parse(&["--show".into()]).unwrap(), Action::Show);
+        assert_eq!(action(&[]).unwrap(), Action::Show);
+        assert_eq!(action(&["--show", "--json"]).unwrap(), Action::Show);
         assert_eq!(
-            parse(&[
-                "--key".into(),
-                "build".into(),
-                "--text".into(),
-                "green".into()
-            ])
-            .unwrap(),
-            Action::Set {
+            action(&["--key", "build", "--text=green", "--expect=0"]).unwrap(),
+            Action::Edit {
                 key: "build".into(),
-                text: "green".into()
+                text: Some("green".into()),
+                expect: Some(0)
             }
         );
         assert_eq!(
-            parse(&["--key=build".into(), "--clear".into()]).unwrap(),
-            Action::Clear {
-                key: "build".into()
+            action(&["--key=build", "--clear"]).unwrap(),
+            Action::Edit {
+                key: "build".into(),
+                text: None,
+                expect: None
             }
         );
     }
 
     #[test]
     fn parse_rejects_mixed_or_incomplete_actions() {
-        assert!(parse(&["--show".into(), "--key".into(), "x".into()]).is_err());
-        assert!(parse(&["--key".into(), "x".into()]).is_err());
-        assert!(parse(&["--text".into(), "x".into()]).is_err());
+        for args in [
+            &["--show", "--key", "x"][..],
+            &["--key", "x"],
+            &["--text", "x"],
+            &["--expect=1"],
+            &["--key=x", "--clear", "--expect=-1"],
+            &["--key=x", "--text=y", "--clear"],
+            &["--key=x", "--clear", "--key=y"],
+            &["--key=x", "--clear", "--expect=0", "--expect=1"],
+            &["--key=x", "--text= "],
+            &["--key=\n", "--clear"],
+        ] {
+            assert_eq!(action(args).unwrap_err()["error"], "usage", "{args:?}");
+        }
+    }
+
+    fn with_context(test: impl FnOnce(&Path)) {
+        let data = std::env::temp_dir().join(format!(
+            "aigit-agent-context-{}-{:016x}",
+            std::process::id(),
+            getrandom::u64().unwrap()
+        ));
+        fs::create_dir(&data).unwrap();
+        test(&data);
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
-    fn mutation_replaces_and_bounds_entries() {
-        let root =
-            std::env::temp_dir().join(format!("aigit-agent-shared-context-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let data = root.join("data");
-        let first = mutate(
-            &data,
-            Action::Set {
-                key: "build".into(),
-                text: "green".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(first["seq"], 1);
-        let second = mutate(
-            &data,
-            Action::Set {
-                key: "build".into(),
-                text: "yellow".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(second["seq"], 2);
-        for i in 0..MAX_ENTRIES {
-            mutate(
-                &data,
-                Action::Set {
-                    key: format!("k{i}"),
-                    text: "x".into(),
-                },
-            )
-            .unwrap();
-        }
-        let shown = mutate(&data, Action::Show).unwrap();
-        assert_eq!(shown["entries"].as_object().unwrap().len(), MAX_ENTRIES);
-        assert!(!shown["entries"].as_object().unwrap().contains_key("build"));
-        let _ = fs::remove_dir_all(root);
+    fn compare_only_this_entry_and_never_reuse_sequences() {
+        with_context(|data| {
+            let run = |args: &[&str]| mutate(data, action(args).unwrap());
+            let create = ["--key=a", "--text=one", "--expect=0"];
+            assert_eq!(run(&create).unwrap()["seq"], 1);
+            assert_eq!(run(&create).unwrap_err()["error"], "stale");
+            assert_eq!(run(&["--key=b", "--text=two"]).unwrap()["seq"], 2);
+            assert_eq!(
+                run(&["--key=a", "--text=one", "--expect=1"]).unwrap()["seq"],
+                1
+            );
+            let clear = ["--key=a", "--clear", "--expect", "1"];
+            assert_eq!(run(&clear).unwrap()["seq"], 3);
+            assert_eq!(run(&clear).unwrap_err()["data"]["actual"], 0);
+            assert_eq!(run(&["--key=a", "--clear"]).unwrap()["cleared"], false);
+            assert_eq!(run(&create).unwrap()["seq"], 4);
+            assert_eq!(run(&clear).unwrap_err()["data"]["actual"], 4);
+            assert_eq!(run(&[]).unwrap()["entries"]["a"]["text"], "one");
+        });
+    }
+
+    #[test]
+    fn full_store_preserves_entries_and_allows_replacement() {
+        with_context(|data| {
+            let run = |args: &[&str]| mutate(data, action(args).unwrap());
+            for i in 0..MAX_ENTRIES {
+                run(&[&format!("--key=k{i}"), "--text=x"]).unwrap();
+            }
+            let before = run(&[]).unwrap();
+            let insert = ["--key=new", "--text=y"];
+            assert_eq!(run(&insert).unwrap_err()["error"], "full");
+            assert_eq!(run(&[]).unwrap(), before);
+            run(&["--key=k0", "--text=y", "--expect=1"]).unwrap();
+            run(&["--key=k1", "--clear"]).unwrap();
+            run(&insert).unwrap();
+            let shown = run(&[]).unwrap();
+            assert_eq!(shown["entries"].as_object().unwrap().len(), MAX_ENTRIES);
+            assert_eq!(shown["entries"]["k0"]["text"], "y");
+        });
+    }
+
+    #[test]
+    fn refuse_incomplete_or_invalid_sequence_state_without_overwriting() {
+        with_context(|data| {
+            let path = context_path(data);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            for file in [
+                json!({"format":1,"next_seq":1}),
+                json!({"format":1,"next_seq":1,"entries":{"a":{"text":"x","seq":1,"updated":0}}}),
+                json!({"format":1,"next_seq":u64::MAX,"entries":{}}),
+            ] {
+                let bytes = serde_json::to_vec(&file).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                let error = mutate(data, action(&["--key=x", "--text=y"]).unwrap()).unwrap_err();
+                assert_eq!(
+                    error["error"],
+                    if file["next_seq"] == u64::MAX {
+                        "state"
+                    } else {
+                        "corrupt"
+                    }
+                );
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+        });
     }
 }
