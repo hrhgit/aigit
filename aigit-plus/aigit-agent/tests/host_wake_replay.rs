@@ -175,8 +175,8 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
         "strict://a",
         false,
     );
-    core::decide_input(&s_a, &NoResolvers);
-    core::decide_input(&stop_a_unverified, &NoResolvers);
+    common::replay::input(&s_a, &NoResolvers);
+    common::replay::input(&stop_a_unverified, &NoResolvers);
     tell(&scene, "a", &["--key", "k1", "--todo", "--text", "todo-a"]);
     let root_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     core::wake_dir_with(&scene.data(), &root_a, &registry).unwrap();
@@ -192,7 +192,7 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
         true,
     );
     stop_a_complete.replies.continue_turn = false;
-    core::decide_input(&stop_a_complete, &NoResolvers);
+    common::replay::input(&stop_a_complete, &NoResolvers);
     core::wake_dir_with(&scene.data(), &root_a, &registry).unwrap();
     let calls = log.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
@@ -211,8 +211,8 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
         "checked://b",
         false,
     );
-    core::decide_input(&s_b, &NoResolvers);
-    core::decide_input(&stop_b_unverified, &NoResolvers);
+    common::replay::input(&s_b, &NoResolvers);
+    common::replay::input(&stop_b_unverified, &NoResolvers);
     tell(&scene, "b", &["--key", "kb", "--todo", "--text", "todo-b"]);
     let root_b = scene.git(&scene.dir("b"), &["rev-parse", "--show-toplevel"]);
     core::wake_dir_with(&scene.data(), &root_b, &registry).unwrap();
@@ -234,7 +234,7 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
         WakeWitness::Keep,
         None,
     );
-    let reply = core::decide_input(&next, &NoResolvers);
+    let reply = common::replay::input(&next, &NoResolvers);
     assert!(
         matches!(reply, Reply::Context { text: ref s } if s.contains("todo-b")),
         "{reply:?}"
@@ -264,8 +264,8 @@ fn fictional_fifth_host_reverse_wake_isolation_and_nowake() {
         "nowake://c",
         true,
     );
-    core::decide_input(&s_c, &NoResolvers);
-    core::decide_input(&stop_c, &NoResolvers);
+    common::replay::input(&s_c, &NoResolvers);
+    common::replay::input(&stop_c, &NoResolvers);
     tell(&scene, "c", &["--key", "kc", "--todo", "--text", "todo-c"]);
     let root_c = scene.git(&scene.dir("c"), &["rev-parse", "--show-toplevel"]);
     core::wake_dir_with(&scene.data(), &root_c, &registry).unwrap();
@@ -283,8 +283,8 @@ fn fictional_fifth_host_reverse_wake_isolation_and_nowake() {
         "strict://a",
         true,
     );
-    core::decide_input(&s_a, &NoResolvers);
-    core::decide_input(&stop_a, &NoResolvers);
+    common::replay::input(&s_a, &NoResolvers);
+    common::replay::input(&stop_a, &NoResolvers);
     tell(
         &scene,
         "a",
@@ -401,7 +401,7 @@ fn sub_read_input(cwd: PathBuf, session: &str, id: &str, parent: Option<&str>) -
 fn deferred_lineage_unknown_is_cached_and_inline_lineage_never_probes() {
     let scene = Scene::new("lineage-cache-and-inline", &["a"]);
     let a = scene.dir("a");
-    core::decide_input(
+    common::replay::input(
         &start_mock_session(a.clone(), "s1", WakeWitness::Keep),
         &NoResolvers,
     );
@@ -418,7 +418,7 @@ fn deferred_lineage_unknown_is_cached_and_inline_lineage_never_probes() {
         None,
     );
     let inline_ev = sub_read_input(a.clone(), "s1", "sub-inline", Some("p-inline"));
-    core::decide_input(&inline_ev, &inline_res);
+    common::replay::input(&inline_ev, &inline_res);
     assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         scene.state("a")["session"]["agents"]["sub-inline"]["parent"],
@@ -429,9 +429,9 @@ fn deferred_lineage_unknown_is_cached_and_inline_lineage_never_probes() {
     let unknown_calls = Arc::new(AtomicUsize::new(0));
     let unknown_res = lineage_resolver(Arc::clone(&unknown_calls), None, None, None);
     let unknown_ev = sub_read_input(a, "s1", "sub-unk", None);
-    core::decide_input(&unknown_ev, &unknown_res);
-    core::decide_input(&unknown_ev, &unknown_res);
-    core::decide_input(&unknown_ev, &unknown_res);
+    common::replay::input(&unknown_ev, &unknown_res);
+    common::replay::input(&unknown_ev, &unknown_res);
+    common::replay::input(&unknown_ev, &unknown_res);
     assert_eq!(unknown_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         scene.state("a")["session"]["agents"]["sub-unk"]["lineage_unknown"],
@@ -443,7 +443,7 @@ fn deferred_lineage_unknown_is_cached_and_inline_lineage_never_probes() {
 fn deferred_lineage_discards_stale_result_on_concurrent_session_switch() {
     let scene = Scene::new("lineage-stale-switch", &["a"]);
     let a = scene.dir("a");
-    core::decide_input(
+    common::replay::input(
         &start_mock_session(a.clone(), "s1", WakeWitness::Keep),
         &NoResolvers,
     );
@@ -462,13 +462,13 @@ fn deferred_lineage_discards_stale_result_on_concurrent_session_switch() {
     let sub_ev = sub_read_input(a.clone(), "s1", "sub-stale", None);
 
     std::thread::scope(|s| {
-        let handle = s.spawn(|| core::decide_input(&sub_ev, &resolver));
+        let handle = s.spawn(|| common::replay::input(&sub_ev, &resolver));
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("resolve_lineage entered");
 
         // Concurrent new session switches `session_gen` while lock is free.
-        core::decide_input(
+        common::replay::input(
             &start_mock_session(a.clone(), "s2", WakeWitness::Keep),
             &NoResolvers,
         );
@@ -528,7 +528,7 @@ fn deferred_wake_address_runs_outside_lock_and_persists() {
     let ok_res = wake_resolver("resolved://port-9999", entered_tx, release_rx);
     let start_s1 = start_mock_session(a, "s1", WakeWitness::Deferred { hint: None });
     std::thread::scope(|s| {
-        let handle = s.spawn(|| core::decide_input(&start_s1, &ok_res));
+        let handle = s.spawn(|| common::replay::input(&start_s1, &ok_res));
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("resolve_wake_address entered");
@@ -554,7 +554,7 @@ fn deferred_wake_address_runs_outside_lock_and_persists() {
 fn deferred_wake_address_rejects_stale_session_writeback() {
     let scene = Scene::new("wake-addr-stale", &["a"]);
     let a = scene.dir("a");
-    core::decide_input(
+    common::replay::input(
         &start_mock_session(
             a.clone(),
             "s1",
@@ -582,7 +582,7 @@ fn deferred_wake_address_rejects_stale_session_writeback() {
         }),
     );
     std::thread::scope(|s| {
-        let handle = s.spawn(|| core::decide_input(&stop_s1, &stale_res));
+        let handle = s.spawn(|| common::replay::input(&stop_s1, &stale_res));
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("stale wake resolution entered");
@@ -594,7 +594,7 @@ fn deferred_wake_address_rejects_stale_session_writeback() {
                 address: "fresh://s2".into(),
             },
         );
-        core::decide_input(&s2, &NoResolvers);
+        common::replay::input(&s2, &NoResolvers);
 
         let _ = release_tx.send(());
         assert_eq!(handle.join().unwrap(), Reply::Nothing);

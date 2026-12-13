@@ -9,8 +9,8 @@ use aigit_agent::contract::{
     ReplyCapabilities, Subagent, Tool, ToolHoldSpec, TurnEnd, TurnOutcome, WakeWitness,
 };
 use aigit_agent::core;
-use aigit_agent::decide::decide;
 use aigit_agent::hosts::claude::Claude;
+use common::replay::decide;
 use common::{Scene, kernel_holds, tell, undelivered, wait_caught_up};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -361,7 +361,7 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
         address: "pipe://fifth/s1".into(),
     };
     assert_eq!(
-        core::decide_input(&start_silent, &NoResolvers),
+        common::replay::input(&start_silent, &NoResolvers),
         Reply::Nothing
     );
     assert_eq!(scene.state("a")["session"]["host"], "mock-fifth");
@@ -379,7 +379,7 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
         false,
     );
     assert!(matches!(
-        core::decide_input(&start_loud, &NoResolvers),
+        common::replay::input(&start_loud, &NoResolvers),
         Reply::Context { .. }
     ));
     assert_eq!(scene.state("a")["session"]["wake_to"], "pipe://fifth/s1");
@@ -397,7 +397,7 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
         let mut tool = fifth_tool("fifth_shell", id.unwrap_or(""), None, None);
         tool.id = id.map(str::to_string);
         pre.event.tool = Some(tool);
-        assert_eq!(core::decide_input(&pre, &NoResolvers), Reply::Nothing);
+        assert_eq!(common::replay::input(&pre, &NoResolvers), Reply::Nothing);
     }
     assert_eq!(
         scene.state("a")["session"]["holds"]
@@ -418,7 +418,7 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
     read_tool.reads = vec![a.join("f.txt")];
     read_tool.looks = vec![a.join("f.txt")];
     after.event.tool = Some(read_tool);
-    assert_eq!(core::decide_input(&after, &NoResolvers), Reply::Nothing);
+    assert_eq!(common::replay::input(&after, &NoResolvers), Reply::Nothing);
     let st = scene.state("a");
     let remaining: Vec<_> = st["session"]["holds"]
         .as_array()
@@ -441,7 +441,7 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
         can_continue: true,
         continued: false,
     });
-    assert_eq!(core::decide_input(&end, &NoResolvers), Reply::Nothing);
+    assert_eq!(common::replay::input(&end, &NoResolvers), Reply::Nothing);
     assert!(!kernel_holds(&scene, "a"));
 }
 
@@ -453,7 +453,7 @@ fn fictional_fifth_host_defers_after_tool_note_to_before_model() {
         context: true,
         ..ReplyCapabilities::default()
     };
-    core::decide_input(
+    common::replay::input(
         &fifth_input(Moment::SessionStart, a.clone(), "fifth-s1", ctx_caps, true),
         &NoResolvers,
     );
@@ -485,12 +485,12 @@ fn fictional_fifth_host_defers_after_tool_note_to_before_model() {
         Some(true),
     ));
     assert_eq!(
-        core::decide_input(&after_edit, &NoResolvers),
+        common::replay::input(&after_edit, &NoResolvers),
         Reply::Nothing
     );
 
     let before_model = fifth_input(Moment::BeforeModel, a, "fifth-s1", ctx_caps, true);
-    let bm_reply = core::decide_input(&before_model, &NoResolvers);
+    let bm_reply = common::replay::input(&before_model, &NoResolvers);
     assert!(
         matches!(bm_reply, Reply::Context { ref text } if text.contains("检查 f.txt")),
         "deferred note must surface at BeforeModel: {bm_reply:?}"
@@ -506,7 +506,7 @@ fn fictional_fifth_host_gates_turn_end_continue_by_capability() {
         context: true,
         ..ReplyCapabilities::default()
     };
-    core::decide_input(
+    common::replay::input(
         &fifth_input(Moment::SessionStart, a.clone(), "fifth-s1", ctx_caps, true),
         &NoResolvers,
     );
@@ -525,7 +525,7 @@ fn fictional_fifth_host_gates_turn_end_continue_by_capability() {
         Some(true),
     ));
     assert_eq!(
-        core::decide_input(&after_edit, &NoResolvers),
+        common::replay::input(&after_edit, &NoResolvers),
         Reply::Nothing
     );
 
@@ -554,7 +554,7 @@ fn fictional_fifth_host_gates_turn_end_continue_by_capability() {
         continued: false,
     });
     assert_eq!(
-        core::decide_input(&stop_no_cont, &NoResolvers),
+        common::replay::input(&stop_no_cont, &NoResolvers),
         Reply::Nothing
     );
 
@@ -574,7 +574,7 @@ fn fictional_fifth_host_gates_turn_end_continue_by_capability() {
         can_continue: true,
         continued: false,
     });
-    let cont_reply = core::decide_input(&stop_cont, &NoResolvers);
+    let cont_reply = common::replay::input(&stop_cont, &NoResolvers);
     assert!(
         matches!(cont_reply, Reply::Continue { ref reason } if reason.contains("待办")),
         "TurnEnd with continue capability must hand over todo: {cont_reply:?}"

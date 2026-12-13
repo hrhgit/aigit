@@ -403,24 +403,30 @@ fn reply_capabilities_and_blank_reply_normalization_match_hosts() {
     assert!(all.allows(&Reply::Deny { reason: "a".into() }));
     assert!(all.allows(&Reply::Continue { reason: "a".into() }));
 
-    for reply in [
+    for blank in [
         Reply::Nothing,
         Reply::Context {
             text: " \t\n".into(),
         },
-        Reply::Context { text: "ok".into() },
-        Reply::Deny { reason: "".into() },
         Reply::Deny {
-            reason: "no".into(),
+            reason: String::new(),
         },
         Reply::Continue {
             reason: "   ".into(),
+        },
+    ] {
+        assert_eq!(blank.non_empty(), &Reply::Nothing);
+    }
+    for text in [
+        Reply::Context { text: "ok".into() },
+        Reply::Deny {
+            reason: "no".into(),
         },
         Reply::Continue {
             reason: "go".into(),
         },
     ] {
-        assert_eq!(reply.non_empty(), crate::hosts::non_empty_reply(&reply));
+        assert_eq!(text.non_empty(), &text);
     }
 
     let caps = HostCapabilities {

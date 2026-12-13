@@ -4,6 +4,7 @@
 #![allow(dead_code, unused_imports)]
 
 mod helpers;
+pub mod replay;
 mod subagent;
 pub mod wake;
 pub use aigit_plugin_kit::testing::{

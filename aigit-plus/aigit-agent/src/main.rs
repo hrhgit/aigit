@@ -1,4 +1,5 @@
 use aigit_agent::contract::{Output, Reply};
+use aigit_agent::core::delivery::receipt::Receipt;
 use aigit_agent::{core, decide, extension, hosts, usage};
 use aigit_plugin_kit::out::line;
 use serde_json::{Value, json};
@@ -293,9 +294,23 @@ mod before_tool_peek {
     }
 }
 
-fn write_output(out: Output) -> i32 {
-    let _ = std::io::stdout().write_all(out.stdout.as_bytes());
+fn write_output(out: Output, receipt: Option<Receipt>) -> i32 {
+    let written = {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(out.stdout.as_bytes())
+            .and_then(|()| stdout.flush())
+    };
     let _ = std::io::stderr().write_all(out.stderr.as_bytes());
+    if let Err(e) = written {
+        eprintln!("aigit-agent: stdout: {e}");
+        return 1;
+    }
+    if let Some(receipt) = receipt
+        && let Err(e) = receipt.confirm()
+    {
+        eprintln!("aigit-agent: {e}");
+    }
     out.code
 }
 
@@ -314,7 +329,10 @@ fn hook(args: &[String]) -> i32 {
     if !side_channel {
         match before_tool_peek::check(&*host, hook_name, &raw) {
             before_tool_peek::Peek::Skip(resolved) => {
-                return write_output(host.render_hook(None, Some(&resolved), &Reply::Nothing));
+                return write_output(
+                    host.render_hook(None, Some(&resolved), &Reply::Nothing),
+                    None,
+                );
             }
             before_tool_peek::Peek::UsageError(e) => {
                 eprintln!("aigit-agent: {}: {e}", host.name());
@@ -337,7 +355,14 @@ fn hook(args: &[String]) -> i32 {
                         .map(|s| s.trim().to_string())
                 });
             match host.parse_owned(hook_name, payload) {
-                Ok(Some(event)) => host.render(&event, &decide::decide(&*host, &event)),
+                Ok(Some(event)) => {
+                    let (reply, receipt) = decide::decide(&*host, &event);
+                    if let Some(body) = host.reply_body(&event, &reply) {
+                        return write_output(Output::json(&body), receipt);
+                    }
+                    // A native no-op (including agy's nonempty JSON) carries no notes.
+                    host.noop(Some(&event), Some(&event.hook_name))
+                }
                 Ok(None) => host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing),
                 Err(e) if e.starts_with(hosts::USAGE_ERR_PREFIX) => {
                     eprintln!("aigit-agent: {}: {e}", host.name());
@@ -354,7 +379,7 @@ fn hook(args: &[String]) -> i32 {
             host.render_hook(None, hook_name, &Reply::Nothing)
         }
     };
-    write_output(out)
+    write_output(out, None)
 }
 
 #[cfg(test)]

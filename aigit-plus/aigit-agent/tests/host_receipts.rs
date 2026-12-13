@@ -1,6 +1,5 @@
-//! External host replies counted as said only after the adapter's write
-//! receipt (docs/plus/agent/delivery.md, "外部宿主的回执"): real temporary
-//! repositories, the core called in process the way the external protocol does.
+//! Built-in and external hosts count notes as delivered after a native write.
+//! Exercise both the protocol receipt and real hook pipes in temporary repositories.
 
 mod common;
 #[allow(dead_code)]
@@ -16,7 +15,6 @@ use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, Moment, NoResolvers, Reply, ReplyCapabilities, Tool,
     TurnEnd, TurnOutcome, WakeWitness,
 };
-use aigit_agent::core;
 use aigit_agent::core::delivery::receipt::{Receipt, decide_bound};
 use common::{Scene, tell, undelivered};
 use serde_json::{Value, json};
@@ -237,12 +235,12 @@ fn a_receipt_after_the_session_changed_is_not_confirmed() {
 }
 
 #[test]
-fn native_replies_still_count_as_said_at_once() {
+fn replay_receiver_confirms_after_consuming_the_reply() {
     let scene = Scene::new("receipt-native", &["a"]);
     start(&scene, "s1");
     edit(&scene, 0, "f.txt", ReplyCapabilities::default());
     tell(&scene, "a", &["--key", "t", "--todo", "--text", "待办丙"]);
-    let reply = core::decide_input(&turn_end(&scene, "s1"), &NoResolvers);
+    let reply = common::replay::input(&turn_end(&scene, "s1"), &NoResolvers);
     assert!(text(&reply).contains("待办丙"), "{reply:?}");
     assert!(held(&scene, "t").is_none());
 }
@@ -260,4 +258,46 @@ fn external_input_is_checked_before_deciding() {
     nameless.event.host = " ".into();
     assert!(decide_bound(&nameless, &NoResolvers).is_err());
     assert!(!scene.state_file("a").exists(), "nothing decided");
+}
+
+#[test]
+fn broken_native_stdout_keeps_the_note_for_the_next_hook() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let scene = Scene::new("native-pipe", &["a"]);
+    scene.session_start("a", "sa");
+    tell(
+        &scene,
+        "a",
+        &["--key", "k", "--text", "retry-me", "--path", "f.txt"],
+    );
+    let path = scene.write("a", "f.txt", "one edit\n");
+    let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    scene.env(&mut cmd);
+    let mut child = cmd
+        .args(["hook", "claude", "PostToolUse"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the only reader before letting the hook parse its input.
+    drop(child.stdout.take());
+    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let note = held(&scene, "k").expect("a failed write must not consume the note");
+    assert_eq!(note["sent"], false, "{note}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("stdout"),
+        "{out:?}"
+    );
+    let before = scene.status("a")["status"]["version"]["commit"].clone();
+    assert!(before.is_string());
+    let retry = Scene::said(&scene.hook(&payload));
+    assert!(retry.contains("retry-me"), "{retry}");
+    assert!(held(&scene, "k").is_none());
+    assert!(!Scene::said(&scene.hook(&payload)).contains("retry-me"));
+    assert_eq!(scene.status("a")["status"]["version"]["commit"], before);
 }

@@ -28,7 +28,7 @@ pub enum Reply {
 
 impl Reply {
     /// Treat whitespace-only `Context`, `Deny`, or `Continue` as `Nothing`.
-    pub(super) fn non_empty(&self) -> &Self {
+    pub(crate) fn non_empty(&self) -> &Self {
         match self {
             Self::Context { text } if text.trim().is_empty() => &Self::Nothing,
             Self::Deny { reason } if reason.trim().is_empty() => &Self::Nothing,

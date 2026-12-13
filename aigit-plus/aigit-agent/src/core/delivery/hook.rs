@@ -42,7 +42,7 @@ pub(in crate::core) fn say<'t>(
 /// words with `read_clears` (`caught-up`) silently clear files the owning agent
 /// just read whole, and exclude hunks covered by partial reads (clearing the file
 /// when all hunks are covered). What goes out is settled through
-/// `DirState::mark_said`: said now, or held for an external receipt.
+/// `DirState::mark_said`: held until the native write is confirmed.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::core) fn say_read<'t>(
     state: &mut DirState,

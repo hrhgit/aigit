@@ -13,7 +13,7 @@
 - **规范化事实与能力边界**：四家内置适配器先把宿主原生载荷归约为显式数据结构 `HookInput`
   （带版本号 `CONTRACT_VERSION`、剥离 `raw` 的 `HookEvent`、`session_source`、本次调用的
   `ReplyCapabilities`、`before_model`、`foreground_hold` 与 `WakeWitness`），核心决策入口
-  `core::decide_input` 与反向叫醒入口 `core::wake_dir_with`（经 `WakeAdapter` / `WakeRegistry`）
+  `core::delivery::receipt::decide_bound` 与反向叫醒入口 `core::wake_dir_with`（经 `WakeAdapter` / `WakeRegistry`）
   均不依赖原生 `Host` 或四家名字。内置适配器经 `decide::decide` 规范化后再进入核心。命令 `aigit-agent hook <宿主> [<事件>]`、`hosts --json`、
   `hosts --emit-matchers` 继续服务内置宿主。未知事实保留未知。会话开始/结束、
   旧事件过滤（`SessionEnd` 后迟到事件与陈旧 `SessionEnd`）、身份与宿主程序绑定、以及

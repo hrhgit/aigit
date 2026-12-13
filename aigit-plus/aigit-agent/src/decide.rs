@@ -8,19 +8,23 @@
 //!   renders it.
 
 use crate::contract::{HookEvent, Host, HostHookResolvers, Reply};
+use crate::core::delivery::receipt::{Receipt, decide_bound};
 use std::io::Write;
 use std::path::Path;
 
-pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
+pub fn decide(host: &dyn Host, event: &HookEvent) -> (Reply, Option<Receipt>) {
     if let Some(path) = std::env::var_os("AIGIT_AGENT_LOG") {
         append_log(Path::new(&path), event);
     }
     if let Some(reply) = override_reply() {
-        return reply;
+        return (reply, None);
     }
     let input = host.normalize(event);
     let resolvers = HostHookResolvers::new(host, event);
-    crate::core::decide_input(&input, &resolvers)
+    decide_bound(&input, &resolvers).unwrap_or_else(|e| {
+        eprintln!("aigit-agent: {e}");
+        (Reply::Nothing, None)
+    })
 }
 
 fn override_reply() -> Option<Reply> {

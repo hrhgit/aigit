@@ -11,7 +11,6 @@ use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, Moment, NoResolvers, Reply, ReplyCapabilities,
     TaskState, Tool, TurnEnd, TurnOutcome, WakeWitness,
 };
-use aigit_agent::core;
 use common::{Scene, hold_keys, kernel_holds as held, post_tool};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -142,7 +141,7 @@ fn task_update_isolates_retained_async_tasks_and_selectively_refreshes() {
             true,
             Some(make_tool("shell", Some(call_id), None, Some(task_id))),
         );
-        assert_eq!(core::decide_input(&pre, &NoResolvers), Reply::Nothing);
+        assert_eq!(common::replay::input(&pre, &NoResolvers), Reply::Nothing);
     }
     assert_eq!(hold_tool_ids(&scene, "a"), vec!["c1", "c2"]);
 
@@ -166,7 +165,7 @@ fn task_update_isolates_retained_async_tasks_and_selectively_refreshes() {
         false,
         None,
     );
-    assert_eq!(core::decide_input(&run_t1, &NoResolvers), Reply::Nothing);
+    assert_eq!(common::replay::input(&run_t1, &NoResolvers), Reply::Nothing);
     let c2_after = scene.state("a")["session"]["holds"]
         .as_array()
         .unwrap()
@@ -192,7 +191,10 @@ fn task_update_isolates_retained_async_tasks_and_selectively_refreshes() {
         false,
         None,
     );
-    assert_eq!(core::decide_input(&done_t1, &NoResolvers), Reply::Nothing);
+    assert_eq!(
+        common::replay::input(&done_t1, &NoResolvers),
+        Reply::Nothing
+    );
     assert_eq!(hold_tool_ids(&scene, "a"), vec!["c2"]);
 
     let done_t2 = mock_input(
@@ -206,7 +208,10 @@ fn task_update_isolates_retained_async_tasks_and_selectively_refreshes() {
         false,
         None,
     );
-    assert_eq!(core::decide_input(&done_t2, &NoResolvers), Reply::Nothing);
+    assert_eq!(
+        common::replay::input(&done_t2, &NoResolvers),
+        Reply::Nothing
+    );
     assert!(!held(&scene, "a"));
 }
 
@@ -276,7 +281,7 @@ fn m06_reclaims_only_unidentified_holds_and_excludes_them_from_promotion() {
             true,
             Some(tool),
         );
-        assert_eq!(core::decide_input(&pre, &NoResolvers), Reply::Nothing);
+        assert_eq!(common::replay::input(&pre, &NoResolvers), Reply::Nothing);
     }
     assert_eq!(hold_keys(&scene, "a").len(), 3);
 
@@ -289,7 +294,7 @@ fn m06_reclaims_only_unidentified_holds_and_excludes_them_from_promotion() {
         Some(make_tool("read", Some("r-3"), Some(false), None)),
     );
     assert_eq!(
-        core::decide_input(&after_read, &NoResolvers),
+        common::replay::input(&after_read, &NoResolvers),
         Reply::Nothing
     );
     assert_eq!(hold_tool_ids(&scene, "a"), vec!["keep-1", "p-1"]);
@@ -302,7 +307,7 @@ fn m06_reclaims_only_unidentified_holds_and_excludes_them_from_promotion() {
         continued: false,
     });
     assert_eq!(
-        core::decide_input(&stop_unverified, &NoResolvers),
+        common::replay::input(&stop_unverified, &NoResolvers),
         Reply::Nothing
     );
     assert_eq!(hold_tool_ids(&scene, "a"), vec!["keep-1"]);
@@ -322,7 +327,7 @@ fn promotion_target_excludes_unidentified_async_holds_and_promotes_identified() 
             true,
             Some(make_tool("shell", id, None, None)),
         );
-        assert_eq!(core::decide_input(&pre, &NoResolvers), Reply::Nothing);
+        assert_eq!(common::replay::input(&pre, &NoResolvers), Reply::Nothing);
     }
     assert_eq!(hold_keys(&scene, "a").len(), 2);
 
@@ -330,7 +335,7 @@ fn promotion_target_excludes_unidentified_async_holds_and_promotes_identified() 
     // Background::sources; identified `keep-1` promotes as Confirmed.
     let before_model = mock_input(Moment::BeforeModel, a, "s-prom", true, false, None);
     assert_eq!(
-        core::decide_input(&before_model, &NoResolvers),
+        common::replay::input(&before_model, &NoResolvers),
         Reply::Nothing
     );
     assert_eq!(hold_tool_ids(&scene, "a"), vec!["keep-1"]);

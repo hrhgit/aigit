@@ -244,17 +244,24 @@ pub trait Host {
     /// falls back to the host's empty/no-op rendering in [`Self::render_hook`].
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value>;
 
-    /// Render any hook outcome — including quiet replies, unused hooks,
-    /// short-circuited `BeforeTool`, and malformed-input no-ops (`event: None`).
-    fn render_hook(&self, event: Option<&HookEvent>, _hook: Option<&str>, reply: &Reply) -> Output {
-        let reply = reply.non_empty();
-        if let Some(ev) = event
-            && self.can_reply(ev, reply)
-            && let Some(body) = self.body(ev, reply)
-        {
-            return Output::json(&body);
-        }
+    /// A host-specific no-op may have a nonempty body. It never acknowledges notes.
+    fn noop(&self, _event: Option<&HookEvent>, _hook: Option<&str>) -> Output {
         Output::quiet()
+    }
+
+    fn reply_body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
+        let reply = reply.non_empty();
+        if matches!(reply, Reply::Nothing) || !self.can_reply(event, reply) {
+            return None;
+        }
+        self.body(event, reply)
+    }
+
+    fn render_hook(&self, event: Option<&HookEvent>, hook: Option<&str>, reply: &Reply) -> Output {
+        match event.and_then(|ev| self.reply_body(ev, reply)) {
+            Some(body) => Output::json(&body),
+            None => self.noop(event, hook),
+        }
     }
 
     /// Convenience wrapper for rendering a parsed `event` and `reply`.

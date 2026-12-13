@@ -4,8 +4,8 @@
 mod common;
 
 use aigit_agent::contract::{CONTRACT_VERSION, HookInput, Host, Output, Reply, WakeWitness};
-use aigit_agent::decide::decide;
 use aigit_agent::hosts::{agy::Agy, claude::Claude, codex::Codex, dsh::Dsh};
+use common::replay::decide;
 use common::{Scene, tell, undelivered};
 use serde_json::{Value, json};
 use std::path::Path;

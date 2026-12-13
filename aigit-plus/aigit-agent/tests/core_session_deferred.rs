@@ -8,7 +8,6 @@ use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, HookResolvers, Lineage, Moment, NoResolvers, Reply,
     ReplyCapabilities, Subagent, Tool, WakeWitness,
 };
-use aigit_agent::core;
 use common::Scene;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -115,9 +114,12 @@ fn run_paused_race(
         release: Mutex::new(Some(release_rx)),
     };
     std::thread::scope(|s| {
-        let h = s.spawn(|| core::decide_input(first, &resolver));
+        let h = s.spawn(|| common::replay::input(first, &resolver));
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(core::decide_input(concurrent, &NoResolvers), Reply::Nothing);
+        assert_eq!(
+            common::replay::input(concurrent, &NoResolvers),
+            Reply::Nothing
+        );
         let _ = release_tx.send(());
         assert_eq!(h.join().unwrap(), Reply::Nothing);
     });
@@ -128,7 +130,7 @@ fn deferred_wake_address_does_not_write_back_after_concurrent_host_takeover() {
     let scene = Scene::new("deferred-wake-host-race", &["a", "b"]);
     let (a, b) = (scene.dir("a"), scene.dir("b"));
     for dir in [&a, &b] {
-        core::decide_input(
+        common::replay::input(
             &hook_input(
                 "agy",
                 Moment::SessionStart,

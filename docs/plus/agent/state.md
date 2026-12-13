@@ -100,8 +100,8 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     工作目录里已不存在的路径去掉，路径全没了的核心附注整条省略；文字输出在每条话前印出 `[<key>]` 供 `tell --clear` 使用。`dirs[].held`（及文字
     输出里的“N 条话没送”）如实列出状态文件里全部待送的话；顶层 `held`（供 `aigit status`
     转述）只收还有人会来听的话，跳过休眠目录（会话已结束或 `is_idle_without_work`，其中有开着的任务占位 `hold::has_open_task` 不算闲着）里的
-    `caught-up` 附注，其余待办与 `tell` 附注照旧收入。每条话带 `sent`：已交给外部宿主、还没等到写出回执时为 `true`
-    （见 [delivery.md](delivery.md) 的“外部宿主的回执”）。
+    `caught-up` 附注，其余待办与 `tell` 附注照旧收入。每条话带 `sent`：回复已在途、还没等到写出回执时为 `true`
+    （见 [delivery.md](delivery.md) 的“宿主的写出回执”）。
   - 每目录新增 **`"rejected"`** 字段（`{entry, version, reason, infra}` 或 `null`），
     直接展示最新版本的当前被拒（含尚未到边界挂入 `held` 的中途被拒）；文字模式同样输出。
   - `dirs[].unconfirmed` 给出 `{change, version, message, files, reason}`，

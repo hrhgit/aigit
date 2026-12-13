@@ -58,7 +58,7 @@ impl Host for Agy {
     }
 
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
-        match super::non_empty_reply(reply) {
+        match reply.non_empty() {
             Reply::Nothing => None,
             Reply::Context { text } => Some(json!({
                 "injectSteps": [{"systemMessage": {"systemMessage": text}}]
@@ -68,14 +68,7 @@ impl Host for Agy {
         }
     }
 
-    fn render_hook(&self, event: Option<&HookEvent>, hook: Option<&str>, reply: &Reply) -> Output {
-        let reply = super::non_empty_reply(reply);
-        if let Some(ev) = event
-            && self.can_reply(ev, reply)
-            && let Some(body) = self.body(ev, reply)
-        {
-            return Output::json(&body);
-        }
+    fn noop(&self, event: Option<&HookEvent>, hook: Option<&str>) -> Output {
         let is_pre_tool = event
             .map(|e| e.moment == Moment::BeforeTool)
             .unwrap_or_else(|| hook.map(str::trim) == Some("PreToolUse"));

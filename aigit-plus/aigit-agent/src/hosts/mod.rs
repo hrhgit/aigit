@@ -51,17 +51,6 @@ fn opt_str(obj: &Obj, key: &str) -> Result<Option<String>, String> {
     Ok(s.and_then(trim_non_empty))
 }
 
-/// Single empty-reply rule for all four hosts: whitespace-only `Context`,
-/// `Deny`, or `Continue` becomes `Reply::Nothing` so no host emits empty JSON text.
-pub fn non_empty_reply(reply: &Reply) -> &Reply {
-    match reply {
-        Reply::Context { text } if text.trim().is_empty() => &Reply::Nothing,
-        Reply::Deny { reason } if reason.trim().is_empty() => &Reply::Nothing,
-        Reply::Continue { reason } if reason.trim().is_empty() => &Reply::Nothing,
-        other => other,
-    }
-}
-
 /// Raw turn-end facts supplied by one host adapter.
 pub(super) struct RawTurnEnd {
     pub failed: bool,
@@ -219,7 +208,7 @@ fn agent_field(obj: &Obj, require_id: bool, end: bool) -> Result<Option<Subagent
 /// Claude Code's and Codex's answer: context for the hook of the moment,
 /// or a request to go on at the end of a turn.
 fn hook_output(moment: &Moment, reply: &Reply, failure: bool) -> Option<Value> {
-    let text = match non_empty_reply(reply) {
+    let text = match reply.non_empty() {
         Reply::Nothing => return None,
         Reply::Deny { reason } => {
             return Some(json!({

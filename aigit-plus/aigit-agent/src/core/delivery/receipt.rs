@@ -1,10 +1,6 @@
-//! Replies an external host adapter confirms after writing them out
-//! (docs/plus/agent/delivery.md, "外部宿主的回执").
-//!
-//! A native adapter renders the reply in the process that decided it. An
-//! external adapter is another program: the core decides, the adapter writes
-//! the native reply, and only then says it was written. So notes carried by
-//! such a reply are not taken as said when decided. Each keeps its undelivered
+//! Replies are confirmed only after writing and flushing the native output.
+//! Built-in adapters do this locally. External adapters report it over the wire.
+//! Each note carried by a reply keeps its undelivered
 //! state (the files it mentions wait in `due`), is marked in flight under the
 //! receipt (`Note::pending`), and counts as said only when the receipt is
 //! confirmed. Everything else the call did (versions, landing requests, holds,
@@ -29,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Longest time a reply may stay unconfirmed while its process lives.
 pub const IN_FLIGHT_SECS: u64 = 30;
 
-/// A note handed to an external adapter, waiting for the write receipt.
+/// A note handed to an adapter, waiting for the write receipt.
 /// Absent in older state files: nothing is in flight.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -75,7 +71,7 @@ impl Pending {
     }
 }
 
-/// One external hook call's claim on the notes its reply carries.
+/// One hook call's claim on the notes its reply carries.
 pub struct Ticket {
     id: String,
     pid: u32,
@@ -108,14 +104,15 @@ impl Ticket {
     }
 }
 
-/// How a reply reaches the agent: written by this process (`ticket: None`), or
-/// handed to an external adapter that confirms the write later.
+/// Every hook carries a write ticket. Only in-memory selection tests can
+/// simulate a synchronous receiver without a state file.
 #[derive(Clone, Copy)]
 pub struct Carry<'a> {
     pub replies: ReplyCapabilities,
-    pub ticket: Option<&'a Ticket>,
+    pub(super) ticket: Option<&'a Ticket>,
 }
 
+#[cfg(test)]
 impl From<ReplyCapabilities> for Carry<'static> {
     fn from(replies: ReplyCapabilities) -> Self {
         Carry {
@@ -130,7 +127,7 @@ impl<'a> hook::Call<'a> {
     pub(in crate::core) fn carry(&self) -> Carry<'a> {
         Carry {
             replies: self.replies,
-            ticket: self.ticket,
+            ticket: Some(self.ticket),
         }
     }
 }
@@ -202,8 +199,8 @@ impl Note {
 }
 
 impl DirState {
-    /// Note `i` was put in a reply: settled immediately (`ticket: None`), or
-    /// held for the receipt with retry triggers preserved (`due` for path
+    /// Note `i` was put in a reply: waiting for a successful write,
+    /// with retry triggers preserved (`due` for path
     /// deliveries, `due_next_turn` for whole-todo boundary/turn deliveries)
     /// and `whole` remembered.
     pub(super) fn mark_said(
@@ -257,7 +254,7 @@ impl DirState {
     }
 }
 
-/// The write receipt for one external reply. Confirm it once the adapter has
+/// The write receipt for one reply. Confirm it once the adapter has
 /// written the native reply; dropping it unconfirmed lets the notes go back
 /// to waiting at once.
 pub struct Receipt {
@@ -324,7 +321,7 @@ impl Drop for Receipt {
     }
 }
 
-/// One hook from an external host adapter (normalized facts, no native `raw`).
+/// One hook from a host adapter (normalized facts, no native `raw`).
 /// Versions, landing requests and holds are saved before this returns. When the
 /// reply carries notes, the returned [`Receipt`] must be confirmed after the
 /// native reply is written; with `None` there is nothing to confirm.
@@ -345,7 +342,7 @@ pub fn decide_bound(
         return Err("事件缺少宿主标识（event.host）".into());
     }
     let ticket = Ticket::new();
-    let reply = hook::decide_with(input, resolvers, Some(&ticket))?;
+    let reply = hook::decide_with(input, resolvers, &ticket)?;
     let notes = ticket.marked.take();
     let receipt = match ticket.place.take() {
         Some((data, dir)) if !notes.is_empty() => Some(Receipt {

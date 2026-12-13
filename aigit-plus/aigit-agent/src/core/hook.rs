@@ -24,27 +24,18 @@ use aigit_plugin_kit::center::Client;
 pub struct Call<'a> {
     pub event: &'a HookEvent,
     pub replies: ReplyCapabilities,
-    /// Set when an external adapter confirms the write (`receipt.rs`).
-    pub ticket: Option<&'a Ticket>,
+    /// Only a successful native write may settle the notes on this ticket.
+    pub ticket: &'a Ticket,
     pub before_model: bool,
     pub place: Place,
     pub aigit: Client,
 }
 
-/// Core decision entry point taking normalized facts, per-call capabilities,
-/// and optional lazy resolvers without depending on a native host.
-pub fn decide_input(input: &HookInput, resolvers: &dyn HookResolvers) -> Reply {
-    decide_with(input, resolvers, None).unwrap_or_else(|e| {
-        eprintln!("aigit-agent: {e}");
-        Reply::Nothing
-    })
-}
-
-/// [`decide_input`], with the notes of the reply held for `ticket` when given.
+/// Decide once, retaining every note on the caller's write ticket.
 pub(super) fn decide_with(
     input: &HookInput,
     resolvers: &dyn HookResolvers,
-    ticket: Option<&Ticket>,
+    ticket: &Ticket,
 ) -> Result<Reply, String> {
     let event = &input.event;
     if event.moment == Moment::BeforeTool {
@@ -79,9 +70,7 @@ pub(super) fn decide_with(
         aigit: Client::new(&place.root),
         place,
     };
-    if let Some(ticket) = ticket {
-        ticket.bind(&call.place);
-    }
+    ticket.bind(&call.place);
     let dir = call.place.root.to_string_lossy().into_owned();
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers`.

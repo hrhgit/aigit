@@ -76,7 +76,7 @@ impl Host for Dsh {
     }
 
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
-        match super::non_empty_reply(reply) {
+        match reply.non_empty() {
             Reply::Nothing => None,
             Reply::Context { text } => Some(json!({"action": "context", "text": text})),
             Reply::Deny { reason } => Some(json!({"action": "deny", "reason": reason})),
