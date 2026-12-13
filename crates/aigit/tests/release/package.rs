@@ -237,8 +237,15 @@ fn install_script_with_multi_dispatches_help_and_follows_upgrade_rollback() {
 
     let run_aigit_multi = |args: &[&str]| {
         let bin_dir = root.join("current/bin");
-        let base_path = std::env::var("PATH").unwrap_or_default();
-        let path_env = format!("{}:{base_path}", bin_dir.display());
+        // The caller may have a working aigit-multi on PATH. Only the
+        // current installation should be able to supply it for this test.
+        let path_env = std::env::join_paths(
+            std::iter::once(bin_dir.clone()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .filter(|dir| !dir.join("aigit-multi").is_file()),
+            ),
+        )
+        .unwrap();
         let out = Command::new(bin_dir.join("aigit"))
             .current_dir(&lab.root)
             .env("HOME", &home)
