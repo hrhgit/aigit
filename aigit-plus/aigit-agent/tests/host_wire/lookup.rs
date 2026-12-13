@@ -184,7 +184,7 @@ fn wake_address_lookup_passes_previous_allows_null_and_preserves_ack_and_wake() 
     Hook::wake(&alpha, &turn, Some("ep/v1")).reply(Value::Null);
     assert_eq!(sess(&scene)["wake_to"], "ep/v1");
 
-    alpha.send("after lookup todo");
+    alpha.send("work", "after lookup todo");
     let end_req = wake_req(&alpha, "turn_end", Some(WAKE));
     let mut end = Hook::wake(&alpha, &end_req, Some("ep/v1"));
     let msg = end.reply(json!("ep/v2"));
@@ -194,12 +194,12 @@ fn wake_address_lookup_passes_previous_allows_null_and_preserves_ack_and_wake() 
     assert!(reason.contains("after lookup todo"), "{msg}");
     assert_eq!(send_ack(&mut end.0, 1, true)["confirmed"], true);
     assert!(end.wait_ok(6));
-    assert!(alpha.pending().is_none() && sess(&scene)["wake_to"] == "ep/v2");
+    assert!(alpha.pending("work").is_none() && sess(&scene)["wake_to"] == "ep/v2");
 
     alpha.quiet("turn_end");
     alpha.reply("", "delivered");
-    alpha.send("wake resolved");
-    assert!(alpha.pending().is_none());
+    alpha.send("work", "wake resolved");
+    assert!(alpha.pending("work").is_none());
     assert_eq!(recorded(&alpha.program, 0)["address"], "ep/v2");
 }
 

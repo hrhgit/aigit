@@ -4,88 +4,29 @@ mod common;
 #[allow(dead_code)]
 #[path = "host_extensions/fixture.rs"]
 mod fixture;
+#[path = "host_extensions/wire.rs"]
+mod wire;
 
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::{isolate_test_env, wait_until};
-use common::{Scene, tell, undelivered, wait_for};
-use fixture::adapter;
+use common::{Scene, wait_for};
 use serde_json::{Value, json};
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use wire::{Host, read_json, read_line};
 
 /// Single `IO_TIMEOUT` (5 s) plus generous scheduling headroom, still strictly
 /// below double timeout (10 s).
 const SINGLE_TIMEOUT_BOUND: Duration = Duration::from_secs(8);
 const PROMPT_BOUND: Duration = Duration::from_secs(3);
 
-struct Host<'a> {
-    scene: &'a Scene,
-    dir: &'a str,
-    id: &'a str,
-    program: PathBuf,
-}
-
-impl<'a> Host<'a> {
-    fn new(scene: &'a Scene, dir: &'a str, id: &'a str) -> Self {
-        let program = adapter(&scene.root, id);
-        Self::with_program(scene, dir, id, program)
-    }
-
-    fn with_program(scene: &'a Scene, dir: &'a str, id: &'a str, program: PathBuf) -> Self {
-        scene.config(
-            &format!("aigit-agent.host.{id}.path"),
-            program.to_str().unwrap(),
-        );
-        Self {
-            scene,
-            dir,
-            id,
-            program,
-        }
-    }
-
-    fn request(&self, moment: &str) -> Value {
-        let mut input = json!({
-            "version": 1,
-            "event": {"host": self.id, "moment": moment, "session": "shared"},
-            "wake": {"can_wake": true, "checks_idle": true},
-            "replies": {"context": true, "continue": true}
-        });
-        if moment == "turn_end" {
-            input["event"]["turn_end"] =
-                json!({"outcome": "normal", "background": false, "can_continue": true});
-        }
-        if moment == "session_start" {
-            input["wake_witness"] =
-                json!({"kind": "address", "address": format!("endpoint/{}", self.id)});
-        }
-        input
-    }
-
-    fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        self.scene.env(&mut cmd);
-        cmd.current_dir(self.scene.dir(self.dir))
-            .args(["host", "hook", self.id])
-            .arg(&self.program)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
-    }
-
-    fn start(&self, frame: &Value) -> Child {
-        let mut child = self.command().spawn().unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{frame}").unwrap();
-        child
-    }
-
+impl Host<'_> {
     fn quiet(&self, moment: &str) {
         let mut child = self.start(&self.request(moment));
         let reply = read_json(&mut child);
@@ -94,52 +35,11 @@ impl<'a> Host<'a> {
         assert!(wait_bounded(&mut child, PROMPT_BOUND).success());
     }
 
-    fn send(&self, key: &str, text: &str) {
-        tell(
-            self.scene,
-            self.dir,
-            &["--key", key, "--text", text, "--todo"],
-        );
-    }
-
-    fn pending(&self, key: &str) -> Option<Value> {
-        undelivered(self.scene, self.dir)
-            .into_iter()
-            .find(|v| v["key"] == key)
-    }
-
     fn deliver_and_confirm(&self, moment: &str, key: &str, expected: &str) {
-        let mut child = self.start(&self.request(moment));
-        let msg = read_json(&mut child);
-        assert_eq!(msg["ok"], true, "{msg}");
-        assert_eq!(msg["ack"], true, "{msg}");
-        let body = msg["reply"]["reason"]
-            .as_str()
-            .or_else(|| msg["reply"]["text"].as_str())
-            .unwrap_or("");
-        assert!(body.contains(expected), "{msg}");
-        writeln!(
-            child.stdin.as_mut().unwrap(),
-            "{}",
-            json!({"version": 1, "written": true})
-        )
-        .unwrap();
-        let done = read_json(&mut child);
-        assert_eq!(done["confirmed"], true, "{done}");
+        let mut child = self.confirm_frame(&self.request(moment), expected);
         assert!(wait_bounded(&mut child, PROMPT_BOUND).success());
         assert!(self.pending(key).is_none());
     }
-}
-
-fn read_line(reader: &mut impl Read) -> String {
-    let mut buf = String::new();
-    BufReader::new(reader).read_line(&mut buf).unwrap();
-    buf
-}
-
-fn read_json(child: &mut Child) -> Value {
-    let line = read_line(child.stdout.as_mut().unwrap());
-    serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON line ({e}): {line:?}"))
 }
 
 fn send_raw(child: &mut Child, bytes: &[u8]) {

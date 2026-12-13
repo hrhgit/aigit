@@ -2,138 +2,33 @@
 mod common;
 #[path = "host_extensions/fixture.rs"]
 mod fixture;
+#[path = "host_extensions/wire.rs"]
+mod wire;
 
-use common::{Scene, tell, undelivered, wait_for};
-use fixture::{adapter, recorded, script};
+use common::{Scene, tell, wait_for};
+use fixture::{adapter, recorded};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::io::Write;
+use wire::{Host, read_json as receive, send_ack};
 
-struct Host<'a> {
-    scene: &'a Scene,
-    dir: &'a str,
-    id: &'a str,
-    program: PathBuf,
-}
-
-impl<'a> Host<'a> {
-    fn new(scene: &'a Scene, dir: &'a str, id: &'a str) -> Self {
-        let program = adapter(&scene.root, id);
-        scene.config(
-            &format!("aigit-agent.host.{id}.path"),
-            program.to_str().unwrap(),
-        );
-        Self {
-            scene,
-            dir,
-            id,
-            program,
-        }
-    }
-
-    fn request(&self, moment: &str) -> Value {
-        let mut input = json!({
-            "version":1,
-            "event":{"host":self.id,"moment":moment,"session":"shared"},
-            "wake":{"can_wake":true,"checks_idle":true},
-            "replies":{"context":true,"continue":true}
-        });
-        if moment == "turn_end" {
-            input["event"]["turn_end"] =
-                json!({"outcome":"normal","background":false,"can_continue":true});
-        }
-        if moment == "session_start" {
-            input["wake_witness"] =
-                json!({"kind":"address","address":format!("endpoint/{}", self.id)});
-        }
-        input
-    }
-
-    fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        self.scene.env(&mut cmd);
-        cmd.current_dir(self.scene.dir(self.dir))
-            .args(["host", "hook", self.id])
-            .arg(&self.program)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
-    }
-
-    fn start(&self, frame: &Value) -> Child {
-        let mut child = self.command().spawn().unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{frame}").unwrap();
-        child
-    }
-
-    fn response(&self, frame: &Value, success: bool) -> Value {
-        let output = self.start(frame).wait_with_output().unwrap();
-        assert_eq!(output.status.success(), success, "{output:?}");
-        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(reply["version"], 1, "{reply}");
-        assert_eq!(reply["ok"], success, "{reply}");
-        reply
-    }
-
+impl Host<'_> {
     fn quiet(&self, moment: &str) {
         let r = self.response(&self.request(moment), true);
         assert_eq!(r["ack"], false, "{r}");
     }
 
     fn idle(&self) {
-        self.quiet("session_start");
-        self.quiet("turn_end");
-        assert!(!self.scene.agent_status(self.dir)["idle"].is_null());
+        self.idle_for("shared");
     }
 
     fn reply(&self, mode: &str, outcome: &str) {
-        script(
-            &self.program,
-            0,
-            mode,
-            &json!({
-                "version":1, "id":self.id, "outcome":outcome, "message":format!("test {outcome}")
-            }),
-        );
-    }
-
-    fn send(&self, text: &str) {
-        tell(
-            self.scene,
-            self.dir,
-            &["--key", "work", "--text", text, "--todo"],
-        );
+        self.script_reply(0, mode, outcome, &format!("test {outcome}"));
     }
 
     fn clear(&self) {
         tell(self.scene, self.dir, &["--key", "work", "--clear"]);
     }
-
-    fn note_state(&self) -> Option<Value> {
-        self.scene.state(self.dir)["inbox"]["notes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|n| n["key"] == "work")
-            .cloned()
-    }
-
-    fn pending(&self) -> Option<Value> {
-        undelivered(self.scene, self.dir)
-            .into_iter()
-            .find(|v| v["key"] == "work")
-    }
-}
-
-fn receive(child: &mut Child) -> Value {
-    let mut buf = String::new();
-    BufReader::new(child.stdout.as_mut().unwrap())
-        .read_line(&mut buf)
-        .unwrap();
-    serde_json::from_str(&buf).unwrap_or_else(|e| panic!("{e}: {buf}"))
 }
 
 #[test]
@@ -182,14 +77,14 @@ fn positional_array_cannot_confirm_an_unwritten_reply() {
     let scene = Scene::new("wire-positional-ack", &["a"]);
     let host = Host::new(&scene, "a", "alpha");
     host.quiet("session_start");
-    host.send("still pending");
+    host.send("work", "still pending");
     let mut child = host.start(&host.request("turn_end"));
     assert_eq!(receive(&mut child)["ack"], true);
     writeln!(child.stdin.as_mut().unwrap(), "[1,true]").unwrap();
     let reply = receive(&mut child);
     assert!(!child.wait().unwrap().success(), "{reply}");
     assert_eq!(reply["ok"], false);
-    assert_eq!(host.pending().unwrap()["text"], "still pending");
+    assert_eq!(host.pending("work").unwrap()["text"], "still pending");
 }
 
 #[test]
@@ -197,39 +92,27 @@ fn dropped_ack_retries_the_message_and_a_late_ack_cannot_finish_its_replacement(
     let scene = Scene::new("wire-receipt", &["a"]);
     let host = Host::new(&scene, "a", "alpha");
     host.quiet("session_start");
-    host.send("old");
+    host.send("work", "old");
     let mut child = host.start(&host.request("turn_end"));
     let msg = receive(&mut child);
     assert_eq!(msg["ack"], true, "{msg}");
     assert!(msg["reply"]["reason"].as_str().unwrap().contains("old"));
     // Closing stdin before writing is an unconfirmed delivery.
     assert!(!child.wait_with_output().unwrap().status.success());
-    assert!(host.pending().is_some());
+    assert!(host.pending("work").is_some());
 
     let mut child = host.start(&host.request("turn_end"));
     assert_eq!(receive(&mut child)["ack"], true);
-    host.send("replacement"); // directory lock cannot be held awaiting a receipt
-    writeln!(
-        child.stdin.as_mut().unwrap(),
-        "{}",
-        json!({"version":1,"written":true})
-    )
-    .unwrap();
-    assert_eq!(receive(&mut child)["confirmed"], false);
+    host.send("work", "replacement"); // directory lock cannot be held awaiting a receipt
+    assert_eq!(send_ack(&mut child, 1, true)["confirmed"], false);
     assert!(child.wait().unwrap().success());
-    assert_eq!(host.pending().unwrap()["text"], "replacement");
+    assert_eq!(host.pending("work").unwrap()["text"], "replacement");
 
     let mut child = host.start(&host.request("turn_end"));
     assert_eq!(receive(&mut child)["ack"], true);
-    writeln!(
-        child.stdin.as_mut().unwrap(),
-        "{}",
-        json!({"version":1,"written":true})
-    )
-    .unwrap();
-    assert_eq!(receive(&mut child)["confirmed"], true);
+    assert_eq!(send_ack(&mut child, 1, true)["confirmed"], true);
     assert!(child.wait().unwrap().success());
-    assert!(host.pending().is_none());
+    assert!(host.pending("work").is_none());
 }
 
 #[test]
@@ -242,22 +125,22 @@ fn slow_wake_does_not_block_another_host_or_clear_a_new_session_with_the_same_id
     a.reply("pause", "delivered");
     b.reply("", "delivered");
     std::thread::scope(|scope| {
-        let slow = scope.spawn(|| a.send("from a"));
+        let slow = scope.spawn(|| a.send("work", "from a"));
         wait_for("first host in wake", || {
             a.program.with_extension("0.ready").is_file()
         });
-        b.send("from b");
-        assert!(b.pending().is_none());
+        b.send("work", "from b");
+        assert!(b.pending("work").is_none());
         assert!(!slow.is_finished());
         // A new host reuses both the old session number and the todo key.
         let c = Host::new(&scene, "a", "gamma");
         c.quiet("session_start");
-        c.send("from c");
+        c.send("work", "from c");
         a.quiet("session_end"); // stale end from alpha cannot close gamma
-        assert_eq!(c.pending().unwrap()["text"], "from c");
+        assert_eq!(c.pending("work").unwrap()["text"], "from c");
         fs::write(a.program.with_extension("0.go"), b"").unwrap();
         slow.join().unwrap();
-        assert_eq!(c.pending().unwrap()["text"], "from c");
+        assert_eq!(c.pending("work").unwrap()["text"], "from c");
         assert_eq!(scene.state("a")["session"]["host"], "gamma");
     });
     for host in [&a, &b] {
@@ -284,9 +167,9 @@ fn replaced_program_cannot_receive_the_previous_sessions_message() {
     let replacement = adapter(&scene.root, "replacement");
     fs::rename(&host.program, host.program.with_extension("old")).unwrap();
     fs::rename(replacement, &host.program).unwrap();
-    host.send("do not redirect");
-    assert!(!host.program.with_extension("0.in").exists());
-    assert!(host.pending().is_some());
+    host.send("work", "do not redirect");
+    assert!(!host.called(0));
+    assert!(host.pending("work").is_some());
     let state = scene.state("a");
     assert_eq!(state["session"]["woken"]["ok"], false, "{state}");
     host.response(&host.request("turn_start"), false);
@@ -298,8 +181,8 @@ fn uncertain_wake_is_held_for_a_hook_without_automatic_resend() {
     let host = Host::new(&scene, "a", "alpha");
     host.idle();
     host.reply("", "uncertain");
-    host.send("keep for hook");
-    let note = host.pending().unwrap();
+    host.send("work", "keep for hook");
+    let note = host.pending("work").unwrap();
     assert_eq!(note["wake_unconfirmed"], true, "{note}");
     let mut event = host.request("turn_start");
     event["replies"] = json!({});
@@ -307,16 +190,10 @@ fn uncertain_wake_is_held_for_a_hook_without_automatic_resend() {
     let mut child = host.start(&host.request("turn_end"));
     let msg = receive(&mut child);
     assert_eq!(msg["ack"], true, "{msg}");
-    writeln!(
-        child.stdin.as_mut().unwrap(),
-        "{}",
-        json!({"version":1,"written":true})
-    )
-    .unwrap();
-    assert_eq!(receive(&mut child)["confirmed"], true);
+    assert_eq!(send_ack(&mut child, 1, true)["confirmed"], true);
     assert!(child.wait().unwrap().success());
-    assert!(!host.program.with_extension("1.in").exists());
-    assert!(host.pending().is_none());
+    assert!(!host.called(1));
+    assert!(host.pending("work").is_none());
 }
 
 #[test]
@@ -334,28 +211,8 @@ fn late_event_from_previous_session_cannot_replace_the_new_owner() {
     assert_eq!(scene.state("a")["session"], snapshot["session"]);
 }
 
-fn send_ack(child: &mut Child, version: u32, written: bool) -> Value {
-    writeln!(
-        child.stdin.as_mut().unwrap(),
-        "{}",
-        json!({"version": version, "written": written})
-    )
-    .unwrap();
-    receive(child)
-}
-
 fn deliver_and_confirm(host: &Host<'_>, moment: &str, expected: &str) {
-    let mut child = host.start(&host.request(moment));
-    let msg = receive(&mut child);
-    assert_eq!(msg["ok"], true, "{msg}");
-    assert_eq!(msg["ack"], true, "{msg}");
-    let body = msg["reply"]["reason"]
-        .as_str()
-        .or_else(|| msg["reply"]["text"].as_str())
-        .unwrap_or("");
-    assert!(body.contains(expected), "{msg}");
-    let done = send_ack(&mut child, 1, true);
-    assert_eq!(done["confirmed"], true, "{done}");
+    let mut child = host.confirm_frame(&host.request(moment), expected);
     assert!(child.wait().unwrap().success());
 }
 
@@ -367,7 +224,7 @@ fn late_subagent_event_from_old_session_must_not_steal_or_finish_new_sessions_to
     old["event"]["session"] = json!("s1");
     s2.response(&old, true);
     s2.quiet("session_start");
-    s2.send("for s2 only");
+    s2.send("work", "for s2 only");
 
     // End s2's turn without continue capability so the todo waits for s2's next turn_start.
     let mut end_no_reply = s2.request("turn_end");
@@ -400,11 +257,12 @@ fn late_subagent_event_from_old_session_must_not_steal_or_finish_new_sessions_to
     assert!(
         msg["ok"] == false || (msg["ack"] == false && msg["reply"]["kind"] == "nothing"),
         "late subagent from old session s1 must not receive s2's todo: reply={msg}, ack={ack_resp:?}, pending={:?}, session={}",
-        s2.pending(),
+        s2.pending("work"),
         scene.state("a")["session"]
     );
     assert_eq!(
-        s2.pending().expect("s2's todo must remain undelivered")["text"],
+        s2.pending("work")
+            .expect("s2's todo must remain undelivered")["text"],
         "for s2 only"
     );
     let session = &scene.state("a")["session"];
@@ -415,7 +273,7 @@ fn late_subagent_event_from_old_session_must_not_steal_or_finish_new_sessions_to
     );
 
     deliver_and_confirm(&s2, "turn_start", "for s2 only");
-    assert!(s2.pending().is_none());
+    assert!(s2.pending("work").is_none());
 }
 
 /// If `session_end` arrives while an external wake is in flight, the late wake
@@ -431,7 +289,7 @@ fn session_end_during_wake_releases_waking_lock_and_keeps_todo_for_next_host() {
     alpha.reply("pause", "delivered");
 
     std::thread::scope(|scope| {
-        let waking = scope.spawn(|| alpha.send("keep across end"));
+        let waking = scope.spawn(|| alpha.send("work", "keep across end"));
         wait_for("alpha wake in flight", || {
             alpha.program.with_extension("0.ready").is_file()
         });
@@ -443,7 +301,9 @@ fn session_end_during_wake_releases_waking_lock_and_keeps_todo_for_next_host() {
     let st = scene.state("a");
     assert!(st["session"]["ended"].is_u64(), "{st}");
     assert!(st["session"]["woken"].is_null(), "{st}");
-    let note = alpha.note_state().expect("todo kept after session_end");
+    let note = alpha
+        .note_state("work")
+        .expect("todo kept after session_end");
     assert!(note["said"].is_null(), "{note}");
     assert!(
         note["waking_until"].is_null(),
@@ -453,12 +313,12 @@ fn session_end_during_wake_releases_waking_lock_and_keeps_todo_for_next_host() {
     // Late turn_end from the already-ended session must not finish or resurrect it.
     alpha.quiet("turn_end");
     assert!(scene.state("a")["session"]["ended"].is_u64());
-    assert_eq!(alpha.pending().unwrap()["text"], "keep across end");
+    assert_eq!(alpha.pending("work").unwrap()["text"], "keep across end");
 
     // A different host reusing the same session name takes over cleanly.
     beta.quiet("session_start");
     deliver_and_confirm(&beta, "turn_end", "keep across end");
-    assert!(beta.pending().is_none());
+    assert!(beta.pending("work").is_none());
 }
 
 /// An in-flight hook receipt across a real landing cannot be confirmed after
@@ -484,7 +344,7 @@ fn in_flight_receipt_survives_replace_host_switch_rejected_acks_and_same_text_re
     });
     assert_eq!(alpha.response(&after, true)["ack"], false);
 
-    alpha.send("deliver once");
+    alpha.send("work", "deliver once");
     let mut alpha_end = alpha.start(&alpha.request("turn_end"));
     let first = receive(&mut alpha_end);
     assert_eq!(first["ack"], true, "{first}");
@@ -514,38 +374,38 @@ fn in_flight_receipt_survives_replace_host_switch_rejected_acks_and_same_text_re
     // Old alpha's late confirmation cannot finish beta's todo.
     assert_eq!(send_ack(&mut alpha_end, 1, true)["confirmed"], false);
     assert!(alpha_end.wait().unwrap().success());
-    assert_eq!(beta.pending().unwrap()["text"], "deliver once");
+    assert_eq!(beta.pending("work").unwrap()["text"], "deliver once");
 
     // Explicit written:false and bad ack version both keep the todo pending.
     let mut beta_end = beta.start(&beta.request("turn_end"));
     assert_eq!(receive(&mut beta_end)["ack"], true);
     assert_eq!(send_ack(&mut beta_end, 1, false)["confirmed"], false);
     assert!(beta_end.wait().unwrap().success());
-    assert_eq!(beta.pending().unwrap()["text"], "deliver once");
+    assert_eq!(beta.pending("work").unwrap()["text"], "deliver once");
 
     let mut bad_ack = beta.start(&beta.request("turn_start"));
     assert_eq!(receive(&mut bad_ack)["ack"], true);
     assert_eq!(send_ack(&mut bad_ack, 2, true)["ok"], false);
     assert!(!bad_ack.wait().unwrap().success());
-    assert_eq!(beta.pending().unwrap()["text"], "deliver once");
+    assert_eq!(beta.pending("work").unwrap()["text"], "deliver once");
 
     // Same-text withdraw and re-hang while a hook receipt is in flight.
 
     beta.clear();
-    beta.send("deliver once");
+    beta.send("work", "deliver once");
 
     let mut rehang_hook = beta.start(&beta.request("turn_end"));
     assert_eq!(receive(&mut rehang_hook)["ack"], true);
     beta.clear();
-    beta.send("deliver once");
+    beta.send("work", "deliver once");
 
     assert_eq!(send_ack(&mut rehang_hook, 1, true)["confirmed"], false);
     assert!(rehang_hook.wait().unwrap().success());
-    assert_eq!(beta.pending().unwrap()["text"], "deliver once");
+    assert_eq!(beta.pending("work").unwrap()["text"], "deliver once");
 
     // Clean delivery confirms the rebuilt todo without creating a second landing.
     deliver_and_confirm(&beta, "turn_end", "deliver once");
-    assert!(beta.pending().is_none());
+    assert!(beta.pending("work").is_none());
     scene.settle();
     assert_eq!(scene.queue().len(), landed_entries);
 }
