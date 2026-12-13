@@ -1,16 +1,17 @@
 //! Event-driven hold transitions (`BeforeModel`, `TurnStart`, `AfterTool`,
 //! `TaskUpdate`, and `TurnEnd` background confirmation).
 
-use super::config::Config;
-use super::hold::{
+use super::background::{promote_to_background, refresh_background, strip_pending_bg};
+use super::{
     BgSource, acquire_background, clean_opt, drain_agent_async_foreground, drain_agent_foreground,
     drain_agent_non_promotable_foreground, drain_unidentified_agent_foreground,
-    expire_stale_with_place, is_promotable_async_fg, promote_to_background, refresh_background,
-    release_agent_background, release_by_tool_or_task, release_matching_fg, strip_pending_bg,
+    expire_stale_with_place, is_promotable_async_fg, release_agent_background,
+    release_by_tool_or_task, release_matching_fg,
 };
-use super::place::Place;
-use super::state::{DirState, HoldKind};
 use crate::contract::{TaskState, Tool};
+use crate::core::config::Config;
+use crate::core::place::Place;
+use crate::core::state::{DirState, HoldKind};
 
 /// Collect `ForegroundTool` holds of `agent` eligible for async promotion:
 /// `may_promote_async: true` AND carrying a reliable `tool_id` or `task_id`.

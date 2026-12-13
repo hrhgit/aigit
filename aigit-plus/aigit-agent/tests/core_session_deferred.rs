@@ -1,4 +1,4 @@
-//! Concurrent deferred-lookup re-verification tests (`session_deferred.rs`):
+//! Concurrent deferred-lookup re-verification tests (`core/session/deferred.rs`):
 //! host takeover during deferred wake discovery and foreign mid-session attach
 //! during deferred lineage resolution, paired with same-host controls.
 

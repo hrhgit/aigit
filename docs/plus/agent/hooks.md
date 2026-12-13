@@ -18,7 +18,7 @@
   `hosts --emit-matchers` 继续服务内置宿主。未知事实保留未知。会话开始/结束、
   旧事件过滤（`SessionEnd` 后迟到事件与陈旧 `SessionEnd`）、身份与宿主程序绑定、以及
   子 agent 谱系（`resolve_lineage`）和延迟叫醒地址发现（如 `agy` 扫日志缓存端口）的
-  锁外解析与再核验集中在 `core/session.rs` 与 `core/session_deferred.rs`（经
+  锁外解析与再核验集中在 `core/session/mod.rs` 与 `core/session/deferred.rs`（经
   `session::preflight`、`session::enter`、`session::on_start` 隔离入口接入）：
   锁外解析重拿锁后统一核对会话代数、结束状态、会话号、宿主与程序绑定（延迟叫醒地址要求
   精确一致，防止并发换宿主写串 `wake_to`；无主目录上的延迟谱系仅放行同宿主同绑定的

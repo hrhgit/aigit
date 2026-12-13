@@ -23,8 +23,8 @@
 //!   in the target directory's `DirState` under `"visitor:..."` and share the
 //!   exact same release and expiry functions.
 
-#[path = "hold_bg.rs"]
-mod hold_bg;
+mod background;
+mod events;
 
 use super::place::Place;
 use super::run::now;
@@ -33,11 +33,10 @@ use aigit_plugin_kit::util::{fnv1a64, fnv1a64_pair};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub use super::hold_events::{
+pub(super) use background::{BgSource, acquire_background};
+pub(super) use events::{
     confirm_turn_background, on_after_tool, on_before_model, on_task_update, on_turn_start,
 };
-pub use hold_bg::{BgSource, acquire_background};
-pub(super) use hold_bg::{promote_to_background, refresh_background, strip_pending_bg};
 
 const BG_KEY_PREFIX: &str = "aigit-agent-bg";
 const TOOL_KEY_PREFIX: &str = "aigit-agent-tool";
@@ -68,11 +67,11 @@ pub fn tool_key(agent: &str, tool_id: Option<&str>) -> String {
     }
 }
 
-pub(super) fn clean_opt(s: Option<&str>) -> Option<&str> {
+fn clean_opt(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|v| !v.is_empty())
 }
 
-pub(super) fn kernel_acquire(dir: &Path, key: &str, secs: u64) -> Option<u64> {
+fn kernel_acquire(dir: &Path, key: &str, secs: u64) -> Option<u64> {
     if secs == 0 {
         return None;
     }
@@ -94,7 +93,7 @@ pub(super) fn kernel_acquire(dir: &Path, key: &str, secs: u64) -> Option<u64> {
     }
 }
 
-pub(super) fn kernel_release(dir: &Path, key: &str) -> bool {
+fn kernel_release(dir: &Path, key: &str) -> bool {
     match aigit_plugin_kit::aigit::hold(dir, key, None) {
         Ok(_) => true,
         Err(e) => {
@@ -106,7 +105,7 @@ pub(super) fn kernel_release(dir: &Path, key: &str) -> bool {
 
 /// Whether `h` is a `ForegroundTool` carrying a reliable call or task identity
 /// (`tool_id` or `task_id`) that can be matched individually on completion.
-pub(super) fn has_reliable_identity(h: &Hold) -> bool {
+fn has_reliable_identity(h: &Hold) -> bool {
     matches!(
         &h.kind,
         HoldKind::ForegroundTool {
@@ -120,7 +119,7 @@ pub(super) fn has_reliable_identity(h: &Hold) -> bool {
 /// Whether `h` is an async-capable `ForegroundTool` with a reliable identity:
 /// eligible for background promotion on `BeforeModel`/`TurnEnd(bg: true)` and
 /// retained across unverified `TurnEnd(bg: None)` / `TurnStart`.
-pub(super) fn is_promotable_async_fg(h: &Hold) -> bool {
+fn is_promotable_async_fg(h: &Hold) -> bool {
     matches!(
         &h.kind,
         HoldKind::ForegroundTool {
@@ -130,12 +129,7 @@ pub(super) fn is_promotable_async_fg(h: &Hold) -> bool {
     )
 }
 
-pub(super) fn fg_matches(
-    h: &Hold,
-    agent: &str,
-    tool_id: Option<&str>,
-    task_id: Option<&str>,
-) -> bool {
+fn fg_matches(h: &Hold, agent: &str, tool_id: Option<&str>, task_id: Option<&str>) -> bool {
     if h.agent != agent {
         return false;
     }
@@ -172,7 +166,7 @@ pub fn expire_stale(state: &mut DirState, at: u64) {
             return false;
         }
         if matches!(h.kind, HoldKind::Background { .. }) {
-            let _ = hold_bg::prune_bg_sources(h, at);
+            let _ = background::prune_bg_sources(h, at);
         }
         true
     });
@@ -180,7 +174,7 @@ pub fn expire_stale(state: &mut DirState, at: u64) {
 
 /// Drop expired holds/sources and release any kernel background hold whose
 /// sources have all expired while its shared kernel `until` is still ahead.
-pub(super) fn expire_stale_with_place(state: &mut DirState, place: &Place, at: u64) {
+fn expire_stale_with_place(state: &mut DirState, place: &Place, at: u64) {
     expire_stale(state, at);
     let has_empty_bg = state
         .session
@@ -249,7 +243,7 @@ fn subtree_hold_agents(state: &DirState, actor: &str) -> BTreeSet<String> {
 
 /// Release every hold matching `pred`. Holds whose kernel `--release` fails stay
 /// in `state.session.holds` so a later hook retries cleanly (S-01).
-pub(super) fn release_matching(
+fn release_matching(
     state: &mut DirState,
     place: &Place,
     at: u64,
@@ -313,7 +307,7 @@ pub fn acquire_foreground(
 }
 
 /// Release only the foreground hold(s) matching `(agent, tool_id, task_id)`.
-pub(super) fn release_matching_fg(
+fn release_matching_fg(
     state: &mut DirState,
     place: &Place,
     agent: &str,
@@ -327,7 +321,7 @@ pub(super) fn release_matching_fg(
 /// Release matching `(tool_id, task_id)` for `agent` across BOTH foreground and
 /// background holds without touching any sibling task. Returns `true` if any
 /// foreground hold or background source matched.
-pub(super) fn release_by_tool_or_task(
+fn release_by_tool_or_task(
     state: &mut DirState,
     place: &Place,
     agent: &str,
@@ -343,7 +337,8 @@ pub(super) fn release_by_tool_or_task(
     if matched_fg {
         release_matching_fg(state, place, agent, tool_id, task_id, at);
     }
-    let matched_bg = hold_bg::remove_bg_by_tool_or_task(state, place, agent, tool_id, task_id, at);
+    let matched_bg =
+        background::remove_bg_by_tool_or_task(state, place, agent, tool_id, task_id, at);
     matched_fg || matched_bg
 }
 
@@ -361,12 +356,7 @@ pub fn drain_agent_foreground(state: &mut DirState, place: &Place, agent: &str, 
 
 /// Scoped M-06 reclaim: release only foreground holds of `agent` that carry no
 /// reliable `tool_id` or `task_id`, never touching identified tasks.
-pub(super) fn drain_unidentified_agent_foreground(
-    state: &mut DirState,
-    place: &Place,
-    agent: &str,
-    at: u64,
-) {
+fn drain_unidentified_agent_foreground(state: &mut DirState, place: &Place, agent: &str, at: u64) {
     release_matching(state, place, at, |h| {
         h.agent == agent
             && matches!(h.kind, HoldKind::ForegroundTool { .. })
@@ -376,7 +366,7 @@ pub(super) fn drain_unidentified_agent_foreground(
 
 /// Release strictly foreground or unidentified holds of `agent`, retaining
 /// identified async-capable holds across `TurnStart`.
-pub(super) fn drain_agent_non_promotable_foreground(
+fn drain_agent_non_promotable_foreground(
     state: &mut DirState,
     place: &Place,
     agent: &str,
@@ -391,12 +381,7 @@ pub(super) fn drain_agent_non_promotable_foreground(
 
 /// Release retained async-capable foreground holds of `agent` when the host
 /// explicitly reports zero running background tasks (`TaskUpdate(None, Finished)`).
-pub(super) fn drain_agent_async_foreground(
-    state: &mut DirState,
-    place: &Place,
-    agent: &str,
-    at: u64,
-) {
+fn drain_agent_async_foreground(state: &mut DirState, place: &Place, agent: &str, at: u64) {
     release_matching(state, place, at, |h| {
         h.agent == agent && is_promotable_async_fg(h)
     });
@@ -428,7 +413,7 @@ pub fn drain_subtree_non_confirmed_bg(state: &mut DirState, place: &Place, actor
             && matches!(h.kind, HoldKind::ForegroundTool { .. })
             && !is_promotable_async_fg(h)
     });
-    strip_pending_bg(state, place, at, |agent| agents.contains(agent));
+    background::strip_pending_bg(state, place, at, |agent| agents.contains(agent));
 }
 
 /// Release all local (non-visitor) holds in this directory (session end / switch).

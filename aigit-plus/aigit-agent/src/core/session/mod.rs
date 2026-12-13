@@ -1,7 +1,10 @@
 //! Session lifecycle, stale/late-event filtering, host & binding ownership,
 //! and subagent identity registration. Out-of-lock deferred resolution lives
-//! in [`super::session_deferred`].
+//! in [`deferred`].
 
+mod deferred;
+
+use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
 use super::alarms;
 use super::config::Config;
 use super::delivery;
@@ -11,7 +14,6 @@ use super::hook::{Call, record_agent_head, snapshot_now};
 use super::landing;
 use super::looklog;
 use super::place::Place;
-use super::session_deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
 use super::snapshot::Snapshot;
 use super::state::{self, DirState, IdleState, Locked, Session};
 use super::texts;
@@ -20,7 +22,7 @@ use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::platform::FileStamp;
 use std::path::PathBuf;
 
-pub(super) type BindingKey = (PathBuf, FileStamp);
+type BindingKey = (PathBuf, FileStamp);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ownership {
@@ -94,7 +96,7 @@ fn is_late_after_end(state: &DirState, event: &HookEvent) -> bool {
         )
 }
 
-pub(super) fn intercept_late_after_end(
+fn intercept_late_after_end(
     locked: &mut Locked,
     place: &Place,
     event: &HookEvent,
@@ -111,11 +113,11 @@ pub(super) fn intercept_late_after_end(
     true
 }
 
-pub(super) fn binding_key(binding: Option<&HostBinding>) -> Option<BindingKey> {
+fn binding_key(binding: Option<&HostBinding>) -> Option<BindingKey> {
     binding.map(|b| (b.program.clone(), b.stamp))
 }
 
-pub(super) fn same_binding(a: Option<&HostBinding>, b: Option<&HostBinding>) -> bool {
+fn same_binding(a: Option<&HostBinding>, b: Option<&HostBinding>) -> bool {
     a.map(|x| (&x.program, x.stamp)) == b.map(|x| (&x.program, x.stamp))
 }
 
@@ -424,5 +426,4 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
 }
 
 #[cfg(test)]
-#[path = "session_tests.rs"]
 mod tests;

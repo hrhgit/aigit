@@ -132,7 +132,7 @@ pub fn acquire_background(
 /// (at `TurnEnd(background: true)`), any existing `Pending` sources on that
 /// hold are also upgraded to `Confirmed` in the same call. `secs == 0` releases
 /// instead.
-pub(in super::super) fn promote_to_background(
+pub(super) fn promote_to_background(
     state: &mut DirState,
     place: &Place,
     agent: &str,
@@ -186,7 +186,7 @@ pub(in super::super) fn promote_to_background(
 /// Refresh an existing task or background hold for `agent`. When `task_id` is
 /// given, refreshes only the matching task/source without extending unrelated
 /// tasks. `secs == 0` releases the target hold instead.
-pub(in super::super) fn refresh_background(
+pub(super) fn refresh_background(
     state: &mut DirState,
     place: &Place,
     agent: &str,
@@ -538,7 +538,7 @@ pub(super) fn sync_bg_hold_ttl(state: &mut DirState, place: &Place, agent: &str,
 
 /// Strip `BgState::Pending` entries from matching agents' background holds,
 /// tightening or releasing any affected background hold.
-pub(in super::super) fn strip_pending_bg(
+pub(super) fn strip_pending_bg(
     state: &mut DirState,
     place: &Place,
     at: u64,

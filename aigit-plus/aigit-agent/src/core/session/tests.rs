@@ -1,4 +1,4 @@
-use super::super::session_deferred::SessionGuard;
+use super::deferred::SessionGuard;
 use super::*;
 use crate::contract::{Subagent, SubagentMoment, WakeCapabilities};
 use serde_json::{Value, json};

@@ -1,12 +1,12 @@
 //! Lock-free deferred lookups for session admission (`resolve_lineage` and
 //! `resolve_wake_address`) with unified out-of-lock re-verification.
 
-use super::delivery::note::agent_of;
-use super::hold;
-use super::place::Place;
-use super::session::{BindingKey, binding_key, intercept_late_after_end, same_binding};
-use super::state::{self, DirState, Locked};
+use super::{BindingKey, binding_key, intercept_late_after_end, same_binding};
 use crate::contract::{HookEvent, HookInput, HookResolvers, HostBinding, Lineage, WakeWitness};
+use crate::core::delivery::note::agent_of;
+use crate::core::hold;
+use crate::core::place::Place;
+use crate::core::state::{self, DirState, Locked};
 use std::path::Path;
 
 /// Snapshot of session ownership captured before releasing the directory lock.
