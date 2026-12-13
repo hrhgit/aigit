@@ -378,22 +378,31 @@ fn external_plugin_does_not_open_center_while_ls_updates_schema_and_kicks_runner
 #[test]
 fn one_runner_asks_again_what_came_due_while_it_worked() {
     let lab = Lab::new("reask-in-batch");
-    set(&lab, "aigit.reaskAfter", "1");
-    let seen = lab.root.join("entry1.seen");
+    // A one-second deadline can expire before the second hook even starts.
+    // Age the first verdict only while that hook is still in progress.
+    set(&lab, "aigit.reaskAfter", "600");
     lab.hook(&format!(
-        r#"input=$(cat)
+        r#"gate='{}'
+input=$(cat)
 case "$input" in
   *'"entry":1,'*)
-    if [ ! -f '{}' ]; then
-      touch '{}'
+    if [ ! -f "$gate/entry1.seen" ]; then
+      touch "$gate/entry1.seen"
       echo '{{"decision":"pending","about":"version","reason":"wait"}}'
     fi
     ;;
-  *) sleep 2.5 ;;
+  *'"entry":2,'*)
+    touch "$gate/entry2.started"
+    i=0
+    while [ ! -f "$gate/go" ]; do
+      [ "$i" -lt 1500 ] || exit 1
+      sleep 0.02
+      i=$((i+1))
+    done
+    ;;
 esac
 exit 0"#,
-        seen.display(),
-        seen.display()
+        lab.root.display()
     ));
     let (_w, _, first) = queued(&lab, "w1", 2, "two");
     let (_w2, _, second) = queued(&lab, "w2", 8, "eight");
@@ -401,12 +410,26 @@ exit 0"#,
         (first["entry"].as_i64(), second["entry"].as_i64()),
         (Some(1), Some(2))
     );
-    let r = lab.run(
-        &lab.repo(),
-        &["queue", "run"],
-        &[("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
+    let r = std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["queue", "run"],
+                &[("AIGIT_NO_RUNNER", "1")],
+                None,
+            )
+        });
+        lab.wait_until("entry 2's pre-land hook", || {
+            lab.root.join("entry2.started").exists() || runner.is_finished()
+        });
+        assert!(lab.root.join("entry2.started").exists());
+        let waiting = lab.entry(1);
+        assert_eq!(waiting["state"], "waiting", "{waiting}");
+        assert_eq!(waiting["checks"][0]["about"], "version", "{waiting}");
+        age_verdict(&lab, 1, "pre-land", 601);
+        fs::write(lab.root.join("go"), "").unwrap();
+        runner.join().unwrap()
+    });
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     let q = lab
         .request(serde_json::json!({"op": "queue", "entry": 1}))
