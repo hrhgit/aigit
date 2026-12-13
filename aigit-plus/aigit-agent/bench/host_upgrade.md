@@ -54,7 +54,7 @@ python3 aigit-plus/aigit-agent/bench/host_upgrade_project_hosts.py \
 |---|---|---|
 | `builtin_compat` | 无宿主 CLI 时内置入口（`claude`/`codex`/`agy`/`dsh`）旧 → 新 → 旧切换 | 名单与 matchers 一致；旧会话/附注续接并经 `Stop` 落主干，退回无 `corrupt_state`，`version` 精确 `1 → 2 → 3` |
 | `unregistered_demo` | 未登记 `aigit-agent.host.demo.path` 时新旧行为 | 新版 `--host demo` 报 `host_not_registered`、旧版报 `usage`（rc=2），均 **0 发布**；内置 `claude` 精确 `+1` |
-| `registered_mixed_versions` | 登记 `demo` 后的三组旧/混用组合 | 全旧版 `demo` 普通 `before_tool` 0 底座短路、`after_tool` 零发布；新 setup + 旧底座报 `host_setup_unsupported` 零写盘；旧 CLI + 新底座可经 `demo` 精确 `+1` |
+| `registered_mixed_versions` | 登记 `demo` 后的三组旧/混用组合 | 全旧版 `demo` 普通 `before_tool` 0 底座短路、`after_tool` 零发布；新 setup + 旧底座报 `host_setup_unsupported` 零写盘；旧 CLI 缺少 `--agent-on-change`，轮末报告失败，保留原文件且零发布。切回配套版本后重复观察只补发一次 |
 | `upgrade_demo_and_no_double_publish` | 完整升级、`dir_connected`、跨宿主拦截、`drop_ack` 重试与反向 `wake` | 预演零写、安装幂等、新接目录自动补装；跨宿主越权拒之门外（**+0 发布**）；`drop_ack` 重试 **+0 额外发布**；空闲 `wake` 写临时收件箱且不泄 `token` |
 | `rollback_order_and_return` | 仅外置 `demo`（无项目级 `agy`/`claude`）过早退回 → 有序退回 → 升回 | 过早退回下旧 `tell` 会丢 `session.binding`；按序撤 `demo` 后旧 `--check` 通过、保留用户文件与登记，升回重装可用 |
 | `project_hosts_clean_rollback_guard` | 干净仓库含项目级 `agy` / `agy`+`claude`：直接退回失败 vs 安全退回对照 | 仅 `agy` 新装或旧装升新对齐后直接切旧版，旧 `--check` 必报 `aigit.generated 缺少：...`；干净新装先跑新版 `--remove` 再切旧版重跑旧 `setup`，旧 `--check` 通过，再升回新版仍干净对齐 |

@@ -36,6 +36,8 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 | `remove_plan` | 只读 `remove_plan` | 当前状态 | 移除会否改变 |
 | `remove` | `remove_plan` 通过后 `remove` | 执行后应为 `false` | 实际是否改变 |
 
+同一仓库里，同一宿主的装卸从预演到写入完成串行执行。这样，新目录自动接入和手动安装同时发生时，后来的操作能看到前一次写下的归属记录。等待超过 10 秒报错，可稍后重试。不同宿主仍能并行。单独预演和检查不创建锁文件。跨仓库共享的全局配置由适配器自行协调。
+
 一次成功预演的返回示例
 
 ```json

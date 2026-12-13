@@ -191,8 +191,19 @@ def case_registered_mixed_versions(sb: Sandbox) -> dict[str, Any]:
     check(json.loads(sb.run([str(sb.active / exe("aigit-agent")), "hosts", "--json"], repo).stdout).get("hosts") == BUILTIN_HOSTS, "登记 demo 后 hosts --json 不应混入外置")
     check(sb.aigit(repo, ["setup", "--only", "agent"]).get("ok") is True and not (repo / ".demo-host").exists(), "旧 setup 配新底座应保持原入口")
     sb.demo("session_start", wt_d, source="startup", wake_inbox=str(sb.root / "c3_inbox.jsonl")); sb.demo_edit(wt_d, "src/a.txt")
-    v2 = sb.versions(repo); check(v2 == 2 and sb.git(repo, ["config", "--local", "--get", "aigit-agent.host.demo.path"]) == str(sb.adapter), f"旧 CLI 配新底座异常：v={v2}")
-    return {"new_setup_old_agent_error": mix_dry["error"], "old_setup_new_agent_versions": [v1, v2], "registration_preserved": True}
+    failure = json.loads(sb.demo_turn(wt_d).stdout)
+    check(failure.get("action") == "continue" and "--agent-on-change" in failure.get("reason", ""),
+          f"旧 CLI 缺少自动发布能力，轮末应说明原因：{failure}")
+    check(sb.versions(repo) == v1 and (wt_d / "src/a.txt").read_text() == "a1-demo-old\n",
+          "混装不能产生版本或丢失工作目录中的修改")
+    sb.use("new")
+    sb.demo_edit(wt_d, "src/a.txt")
+    sb.demo_edit(wt_d, "src/a.txt")
+    v2 = sb.versions(repo)
+    check(v2 == 2 and sb.git(repo, ["config", "--local", "--get", "aigit-agent.host.demo.path"]) == str(sb.adapter),
+          f"切回新版后应恰好补发一次并保留登记：v={v2}")
+    return {"new_setup_old_agent_error": mix_dry["error"], "old_cli_blocked": True,
+            "versions_after_retry": [v1, v2], "registration_preserved": True}
 
 def case_upgrade_demo_and_no_double_publish(sb: Sandbox) -> dict[str, Any]:
     repo, [wt_b, wt_d] = sb.init_repo("c4", "old", ("wt_b", "wt_d"))

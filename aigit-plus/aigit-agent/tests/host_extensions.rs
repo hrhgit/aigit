@@ -478,6 +478,40 @@ fn recursion_is_reported_without_starting_another_adapter() {
 }
 
 #[test]
+fn setup_and_connect_serialize_the_same_hosts_preflight_and_write() {
+    let repo = repository();
+    let demo = adapter(&repo, "demo");
+    let req = request(&repo, "install", &["demo"]);
+    let lock = repo.repo.join(".git/aigit-agent-host-demo.lock");
+    script(&demo, 0, "", &reply(&req, "demo", false, true));
+    assert_eq!(setup(&repo, request(&repo, "plan", &["demo"])).code, 0);
+    assert!(!lock.exists(), "read-only setup wrote a lock file");
+    script(&demo, 1, "pause", &reply(&req, "demo", false, true));
+    script(&demo, 2, "", &reply(&req, "demo", true, true));
+    for i in 3..=4 {
+        script(&demo, i, "", &reply(&req, "demo", true, false));
+    }
+    std::thread::scope(|s| {
+        let first = s.spawn(|| setup(&repo, req.clone()));
+        aigit_plugin_kit::testing::wait_until("first preflight", Duration::from_secs(4), || {
+            demo.with_extension("1.ready").exists()
+        });
+        let busy = aigit_plugin_kit::fsutil::probe_lock_busy(&lock).unwrap();
+        let second = s.spawn(|| setup(&repo, req.clone()));
+        fs::write(demo.with_extension("1.go"), b"").unwrap();
+        assert!(busy, "the preflight must already hold the host lock");
+        for job in [first, second] {
+            let result = job.join().unwrap();
+            assert_eq!(result.code, 0, "{result:?}");
+        }
+    });
+    for (i, op) in ["plan", "install", "plan", "install"].iter().enumerate() {
+        assert_eq!(recorded(&demo, i + 1)["op"], *op);
+    }
+    assert!(!aigit_plugin_kit::fsutil::probe_lock_busy(&lock).unwrap());
+}
+
+#[test]
 fn a_slow_preflight_can_wait_for_another_hosts_install() {
     let repo = repository();
     let req = request(&repo, "install", &["slow", "good"]);

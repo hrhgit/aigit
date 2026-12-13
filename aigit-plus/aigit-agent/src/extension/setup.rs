@@ -3,13 +3,14 @@
 
 use super::{Registry, invoke, process, selected};
 use crate::contract::WakeCapabilities;
-use aigit_plugin_kit::{platform, util::for_each_parallel};
+use aigit_plugin_kit::{fsutil, git, platform, util::for_each_parallel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::contract::CONTRACT_VERSION as VERSION;
 
@@ -150,6 +151,19 @@ impl Request {
             "remove" => ("remove_plan", false),
             op => return call(op),
         };
+        // An on-event install and an explicit setup can target the same
+        // worktree. Take a host-specific lock before observing ownership so
+        // neither operation can roll back the other's evidence or excludes.
+        let common = git::discover_dirs(cwd, false)
+            .map_err(|e| e.message)?
+            .common_dir;
+        let path = common.join(format!("aigit-agent-host-{id}.lock"));
+        let _guard = fsutil::try_lock_exclusive_checked_within(&path, Duration::from_secs(10))
+            .map_err(|e| format!("无法锁定 {id} 的装卸操作：{e}"))?
+            .ok_or_else(|| format!("{id} 的另一项装卸仍在进行，请稍后重试"))?;
+        if selected(cwd, id)?.as_os_str() != program.as_os_str() {
+            return Err(format!("{id} 的登记在等待装卸时发生变化，请重试"));
+        }
         let stamp = platform::file_stamp(&program)
             .ok_or_else(|| format!("无法确认程序身份，请检查 {}", program.display()))?;
         let before = call(plan)?;
