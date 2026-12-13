@@ -1,15 +1,18 @@
-//! 识别公共配置 `aigit.generated` 对应的生成物，并找出挡住 `prune` 的其它被忽略文件。
+//! 识别生成物（公共配置 `aigit.generated` 与工作目录自己的生成物清单 `aigit-generated.json`），
+//! 并找出挡住 `prune` 的其它被忽略文件。
 
 use crate::Result;
 use crate::find::{self, CacheCandidate, IgnoredEntry};
+use crate::owned as disk_owned;
 use aigit_plugin_kit::git;
+use aigit_plugin_kit::owned as kit_owned;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const PATHSPEC_CHUNK: usize = 256;
 
-/// 工作目录里一条匹配 `aigit.generated` 且被 git 忽略的生成物条目。
+/// 工作目录里一条被 git 忽略的生成物条目（来自 `aigit.generated` 或本目录的生成物清单）。
 #[derive(Debug, Clone)]
 pub struct GeneratedEntry {
     pub rel: String,
@@ -19,30 +22,51 @@ pub struct GeneratedEntry {
     pub pattern: String,
 }
 
-/// 在工作目录的被忽略项中找出匹配 `aigit.generated` 的生成物（跳过已认成缓存的目录）。
+/// 在工作目录的被忽略项中找出生成物（跳过已认成缓存的目录）：
+/// 同时识别公共配置 `aigit.generated` 和本工作目录绑定清单（`aigit-generated.json`）登记的路径。
 pub fn find_generated(
     wt: &Path,
     patterns: &[String],
     ignored_entries: &[IgnoredEntry],
     caches: &[CacheCandidate],
 ) -> Result<Vec<GeneratedEntry>> {
-    if patterns.is_empty() || ignored_entries.is_empty() {
+    if ignored_entries.is_empty() {
         return Ok(Vec::new());
     }
     let cache_paths: Vec<&Path> = caches.iter().map(|c| c.path.as_path()).collect();
-    let scope_rels: Vec<&str> = ignored_entries
+    let scope_entries: Vec<&IgnoredEntry> = ignored_entries
         .iter()
-        .filter(|e| {
-            !cache_paths
-                .iter()
-                .any(|cp| e.abs == *cp || e.abs.starts_with(cp))
-        })
-        .map(|e| e.rel.as_str())
+        .filter(|e| !is_under_any(&e.abs, &cache_paths))
         .collect();
-    if scope_rels.is_empty() {
+    if scope_entries.is_empty() {
         return Ok(Vec::new());
     }
 
+    let mut items: Vec<(String, GeneratedEntry)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if !patterns.is_empty() {
+        collect_config_generated(
+            wt,
+            patterns,
+            &scope_entries,
+            &cache_paths,
+            &mut seen,
+            &mut items,
+        )?;
+    }
+    collect_manifest_generated(wt, &scope_entries, &cache_paths, &mut seen, &mut items);
+    Ok(dedup_nested_generated(items))
+}
+
+fn collect_config_generated(
+    wt: &Path,
+    patterns: &[String],
+    scope_entries: &[&IgnoredEntry],
+    cache_paths: &[&Path],
+    seen: &mut HashSet<String>,
+    items: &mut Vec<(String, GeneratedEntry)>,
+) -> Result<()> {
+    let scope_rels: Vec<&str> = scope_entries.iter().map(|e| e.rel.as_str()).collect();
     let mut raw_records = Vec::new();
     for chunk in scope_rels.chunks(PATHSPEC_CHUNK) {
         let mut cmd = git::command(wt);
@@ -68,20 +92,14 @@ pub fn find_generated(
         raw_records.extend(out.records());
     }
 
-    let leaves = find::filter_leaf_entries(raw_records);
-    let mut items: Vec<(String, GeneratedEntry)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for raw in leaves {
+    for raw in find::filter_leaf_entries(raw_records) {
         let is_slash = raw.ends_with('/');
         let rel = raw.trim_end_matches('/').to_string();
         if rel.is_empty() || !seen.insert(rel.clone()) {
             continue;
         }
         let abs = wt.join(&rel);
-        if cache_paths
-            .iter()
-            .any(|cp| abs == *cp || abs.starts_with(cp))
-        {
+        if is_under_any(&abs, cache_paths) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&abs) else {
@@ -101,7 +119,98 @@ pub fn find_generated(
             },
         ));
     }
-    Ok(dedup_nested_generated(items))
+    Ok(())
+}
+
+/// 从本工作目录绑定的 `aigit-generated.json` 汇集被忽略的生成物候选（不展开通配符、不跟软链接）。
+fn collect_manifest_generated(
+    wt: &Path,
+    scope_entries: &[&IgnoredEntry],
+    cache_paths: &[&Path],
+    seen: &mut HashSet<String>,
+    items: &mut Vec<(String, GeneratedEntry)>,
+) {
+    let Some(manifest) = kit_owned::load_bound(wt) else {
+        return;
+    };
+    for raw_root in manifest.roots() {
+        let norm = disk_owned::norm_rel(&raw_root);
+        if !is_safe_rel(&norm) {
+            continue;
+        }
+        let covered = scope_entries.iter().any(|e| {
+            e.rel == norm || (e.is_dir && !e.is_symlink && disk_owned::within(&norm, &e.rel))
+        });
+        if covered {
+            push_manifest_root(wt, &norm, &raw_root, cache_paths, seen, items);
+            continue;
+        }
+        for e in scope_entries {
+            if !disk_owned::within(&e.rel, &norm) || e.rel == norm {
+                continue;
+            }
+            if !kit_owned::parents_real(wt, &e.rel) || !seen.insert(e.rel.clone()) {
+                continue;
+            }
+            items.push((
+                e.rel.clone(),
+                GeneratedEntry {
+                    rel: e.rel.clone(),
+                    abs: e.abs.clone(),
+                    is_dir: e.is_dir,
+                    is_symlink: e.is_symlink,
+                    pattern: raw_root.clone(),
+                },
+            ));
+        }
+    }
+}
+
+fn push_manifest_root(
+    wt: &Path,
+    norm: &str,
+    raw_root: &str,
+    cache_paths: &[&Path],
+    seen: &mut HashSet<String>,
+    items: &mut Vec<(String, GeneratedEntry)>,
+) {
+    if !kit_owned::parents_real(wt, norm) {
+        return;
+    }
+    let abs = wt.join(norm);
+    if is_under_any(&abs, cache_paths) {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(&abs) else {
+        return;
+    };
+    if !seen.insert(norm.to_string()) {
+        return;
+    }
+    let is_symlink = meta.file_type().is_symlink();
+    let is_dir = meta.file_type().is_dir() || (is_symlink && abs.is_dir());
+    items.push((
+        norm.to_string(),
+        GeneratedEntry {
+            rel: norm.to_string(),
+            abs,
+            is_dir,
+            is_symlink,
+            pattern: raw_root.to_string(),
+        },
+    ));
+}
+
+fn is_under_any(path: &Path, parents: &[&Path]) -> bool {
+    parents.iter().any(|p| path == *p || path.starts_with(p))
+}
+
+fn is_safe_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.contains('\\')
+        && rel
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 fn dedup_nested_generated(mut items: Vec<(String, GeneratedEntry)>) -> Vec<GeneratedEntry> {
@@ -323,6 +432,84 @@ mod tests {
             find_blocking_ignored(&wt, &ignored, &[], &allowed, &[]),
             vec![".claude/local.json"]
         );
+
+        let _ = fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn find_generated_reads_bound_manifest_without_config_and_stays_anchored() {
+        let wt = tmp_wt("manifest-cand");
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::create_dir_all(wt.join(".claude")).unwrap();
+        fs::write(wt.join(".claude/settings.json"), "{}").unwrap();
+        fs::create_dir_all(wt.join("gen")).unwrap();
+        fs::write(wt.join("gen/a.txt"), "ok").unwrap();
+        fs::create_dir_all(wt.join("sub/gen")).unwrap();
+        fs::write(wt.join("sub/gen/secret.txt"), "keep").unwrap();
+
+        let files = vec![
+            kit_owned::OwnedFile {
+                path: ".claude/settings.json".into(),
+                kind: "file".into(),
+                digest: kit_owned::bytes_digest(b"{}"),
+                root: ".claude/settings.json".into(),
+                owner: "setup".into(),
+            },
+            kit_owned::OwnedFile {
+                path: "gen/a.txt".into(),
+                kind: "file".into(),
+                digest: kit_owned::bytes_digest(b"ok"),
+                root: "gen/".into(),
+                owner: "other".into(),
+            },
+            kit_owned::OwnedFile {
+                path: "../escape".into(),
+                kind: "file".into(),
+                digest: kit_owned::bytes_digest(b"x"),
+                root: "../escape".into(),
+                owner: "other".into(),
+            },
+        ];
+        kit_owned::save(&wt, "setup", files).unwrap();
+
+        let ignored = vec![
+            IgnoredEntry {
+                rel: ".claude".into(),
+                abs: wt.join(".claude"),
+                is_dir: true,
+                is_symlink: false,
+            },
+            IgnoredEntry {
+                rel: "gen".into(),
+                abs: wt.join("gen"),
+                is_dir: true,
+                is_symlink: false,
+            },
+            IgnoredEntry {
+                rel: "sub/gen".into(),
+                abs: wt.join("sub/gen"),
+                is_dir: true,
+                is_symlink: false,
+            },
+        ];
+
+        // aigit.generated 为空时仍能从绑定清单识别，且不会误匹配 sub/gen 或 ../escape。
+        let found = find_generated(&wt, &[], &ignored, &[]).unwrap();
+        let rels: Vec<&str> = found.iter().map(|g| g.rel.as_str()).collect();
+        assert_eq!(rels, vec![".claude/settings.json", "gen"]);
+
+        // 换成绑定到其它路径的清单 -> 不识别。
+        let wrong = kit_owned::Manifest::new(&wt.join("elsewhere"), vec![]);
+        let manifest_path = kit_owned::manifest_path(&wt).unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(find_generated(&wt, &[], &ignored, &[]).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&wt);
     }

@@ -306,18 +306,31 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
             lines.push(format!("    怎么修：{hint}"));
         }
     }
+    render_check_generated_and_exclude(r, lines);
+}
+
+fn render_check_generated_and_exclude(r: &CheckReport, lines: &mut Vec<String>) {
     if let Some(gc) = &r.generated {
-        if gc.ok {
+        if !gc.ok {
+            let list = if !gc.legacy_managed.is_empty() {
+                gc.legacy_managed.join("、")
+            } else {
+                gc.missing.join("、")
+            };
             lines.push(format!(
-                "  [正常] 生成物配置（aigit.generated）：{}",
-                gc.expected.join("、")
+                "  [待清理] 生成物配置（aigit.generated）：仍有旧版 setup 写入的 {list}"
+            ));
+            lines.push("    怎么修：运行 aigit setup 撤回旧条目".into());
+        } else if !gc.unowned.is_empty() {
+            lines.push(format!(
+                "  [提示] 生成物配置（aigit.generated）：保留归属不明的 {}（不由 setup 自动写入）",
+                gc.unowned.join("、")
             ));
         } else {
-            lines.push(format!(
-                "  [缺失] 生成物配置（aigit.generated）：缺少 {}",
-                gc.missing.join("、")
-            ));
-            lines.push("    怎么修：运行 aigit setup 补齐".into());
+            lines.push(
+                "  [正常] 生成物配置（aigit.generated）：不由 setup 自动写入（改由各工作目录生成物清单识别）"
+                    .into(),
+            );
         }
     }
     if let Some(ex) = &r.exclude {

@@ -88,7 +88,7 @@
    - 否则 `git merge-tree --write-tree --merge-base base main HEAD` 无冲突且结果树等于 `main^{tree}` → 是；
    - 否则余下不一致的每个路径，都在主干可达历史 `base..main`（含合并提交侧边）上出现过与 `HEAD` 完全一致的 `(mode, oid)`（说明已进主干、主干后来又改过）→ 是；
    - 其余一律留下（`not_in_trunk`），不误删未进主干的本地提交。
-5. **被忽略文件只能是缓存或有依据的生成物**：缓存（`CACHEDIR.TAG` 或 `aigit-disk.cache`，且不得是软链接 `link`、跨挂载点 `mount` 或含工作目录 `worktree`）允许跟着删；匹配 `aigit.generated`（见 `../../plugins/conventions.md`）的被忽略路径按下面“生成物的依据”分别放行。还有任何其它被忽略文件（如 `.env`，或 `.claude/` 里非生成物文件）就留下并列出这些路径（`other_ignored`）；挡住的全是缺依据的生成物时原因为 `generated_unproven`，`unproven` 逐个给出路径和原因。
+5. **被忽略文件只能是缓存或有依据的生成物**：缓存（`CACHEDIR.TAG` 或 `aigit-disk.cache`，且不得是软链接 `link`、跨挂载点 `mount` 或含工作目录 `worktree`）允许跟着删；来自工作目录绑定清单（`aigit-generated.json`）或匹配 `aigit.generated`（见 `../../plugins/conventions.md`）的被忽略路径按下面“生成物的依据”分别放行。还有任何其它被忽略文件（如 `.env`，或未进清单且未写进 `aigit.generated` 的文件）就留下并列出这些路径（`other_ignored`）；挡住的全是缺依据的生成物时原因为 `generated_unproven`，`unproven` 逐个给出路径和原因。
 6. **超过 `--expire` 没人碰**：目录里非缓存、非生成物文件（不含目录自身 mtime，避免清缓存抬高父目录时间）与该工作目录 git 管理目录里 `index`、`HEAD`、`logs/HEAD` 最近一次写入时间早于 `--expire`（`--expire now` 或 `0` 跳过此项；否则 `recent`）。
 
 全都满足时（非 `-n`）：拿排他锁 `disk/lock`（忙则退出 0 报 `busy: true`）、清空 `trash/`、动手前当场复核改动/占位/进程/工作区干净；把有清单作证的生成物挪进 `trash/` 下的暂存处并再核一次摘要（对不上就全部挪回、留下目录，原因 `generated_unproven`；跨文件系统挪不动时在原处核对），再用第 5 条同一个判断重扫一遍被忽略文件（挪走之后外面又写出的文件会被看见并挡住）；然后按上节办法把缓存改名进 `trash/` 再删掉，再跑 `git worktree remove -- <目录>`（**不加 `--force`**；git 拒绝就照原话报出并标 `remove_failed`，留下该目录）。任一步没做成都把暂存的生成物挪回原处（原处已有新文件的留在暂存处并在说明里写出位置）。**分支留着不删**，删完提示分支名及 `git worktree add` 找回方式。`-n` 不拿锁、不清空 `trash/`、不动任何文件，判断与实跑相同；预演之后又改过的文件，实跑时重新判断会挡住。普通 git 删除不能和任意外部编辑器原子互斥：重扫到 `git worktree remove` 之间新写出的被忽略文件仍会随目录删掉，这个窗口只缩到最短。在问不出进程的系统上，普通 `--expire` 照常运行并给出提示，`--expire now` 报 `unsupported` 拒绝。
@@ -97,11 +97,11 @@
 
 安装过、被忽略、删后能复原是三个独立判断。`aigit.generated` 只说明“这些路径可能是生成物”，不证明工作目录里的那个文件就是：
 
-- **生成物清单**：装文件的插件在该工作目录自己的 git 目录里（主检出是 `.git/`，其它是 `.git/worktrees/<名字>/`）写 `aigit-generated.json`，逐个记下它在安装当刻从零创建（写之前那个路径不存在，或仍是它记过的那份）的文件，不凭内容像不像自己写的来认领：相对路径、类型（只记普通文件）、内容摘要（`sha256:`）、所属生成物路径和写入者，并记下工作目录路径。每个写入者只改自己名下的条目，不接管别人已记的路径。格式与读写在 `aigit-plugin-kit::owned`。清单随工作目录被删而消失；同一路径重建的工作目录拿不到旧清单，路径对不上（挪过位置、拷来的清单）也不认。
+- **候选来源与生成物清单**：装文件的插件在该工作目录自己的 git 目录里（主检出是 `.git/`，其它是 `.git/worktrees/<名字>/`）写 `aigit-generated.json`，逐个记下它在安装当刻从零创建（写之前那个路径不存在，或仍是它记过的那份）的文件，不凭内容像不像自己写的来认领：相对路径、类型（只记普通文件）、内容摘要（`sha256:`）、所属生成物路径和写入者，并记下工作目录路径。每个写入者只改自己名下的条目，不接管别人已记的路径。格式与读写在 `aigit-plugin-kit::owned`。新版 `aigit-disk` 直接读取绑定到本工作目录的清单与 `aigit.generated` 两处汇集被忽略的生成物候选（不展开清单里的通配符、不跟软链接），不要求 `aigit-setup` 再把宿主路径写进 `aigit.generated`。清单随工作目录被删而消失；同一路径重建的工作目录拿不到旧清单，路径对不上（挪过位置、拷来的清单）也不认。
 - **证据根**：清单里认领的生成物路径，加上旧版 `aigit-setup` 写过的 `.claude/settings.json`、`.agents/plugins/aigit-agent/` 两处（过渡：旧版只写 `aigit.generated` 不写清单，还可能在两次写配置之间中断；安装包不再支持从未写过清单的 `aigit-setup` 升级时删去这两条）。证据根里的每个文件都要有清单作证：清单绑定本目录、是普通文件、摘要一致，才随目录删；否则留下，原因为 `unrecorded`（清单没记，含旧安装和用户自己放的文件）、`changed`（装好后被改过，含混写的配置）或 `not_file`（被软链接等替换，或上层目录是软链接：这种路径不往里走，只按那一条留下）。
 - **证据根以外**：用户或别的程序自己写进 `aigit.generated` 的条目照旧按声明放行，不要求清单。
-- 清单丢失或损坏时只会让回收更保守。`du` 的“生成物”一块仍按 `aigit.generated` 匹配报大小，不代表能删。
-- **和只凭路径的旧版 `prune` 混装的风险**：旧版 `aigit-disk` 不看清单，凡匹配 `aigit.generated` 的被忽略路径都跟着目录删。新版 `aigit-setup` 仍往 `aigit.generated` 写 `.claude/settings.json`、`.agents/plugins/aigit-agent/`，并且不再认领用户预先放的配置；这样的配置如果被忽略（用户自己的规则、旧版整棵规则保护下来的精确行），旧版 `prune` 照样会把它连同目录删掉。所以先升级 `aigit-disk` 再升级 `aigit-setup`，同一台机器上不要让旧版 `prune` 和新版 `setup` 并存；`aigit-setup` 自己没法从外面阻止旧版 `prune`。
+- 清单丢失或损坏时只会让回收更保守（若 `aigit.generated` 里也没有对应路径，按 `other_ignored` 保留；有则按 `generated_unproven` 保留）。`du` 的“生成物”一块同样合并清单与 `aigit.generated` 报大小，不代表能删。
+- **和只凭路径的旧版 `prune` 混装或退回**：旧版 `aigit-disk` 不看清单，凡匹配 `aigit.generated` 的被忽略路径都跟着目录删。新版 `aigit-setup` 已停止向 `aigit.generated` 自动添加宿主路径，并在运行时撤回 `aigit-setup.generated` 能证明由自己写入的旧条目，使新装仓库和完成升级的仓库不再暴露宿主路径给旧版 `prune`（退回旧版 `prune` 时最多按 `other_ignored` 保守保留目录，不会误删混写配置）。但若 `aigit.generated` 里仍留有用户显式登记或旧版中断留下的归属不明宿主条目，旧版 `prune` 本身无法从外面被限制，仍可能按路径误删匹配的被忽略混写配置；因此仍建议先升级 `aigit-disk` 再升级 `aigit-setup`，并按 `aigit setup` / `--check` 提示核对残留的归属不明条目。
 
 ## 尚未实现
 

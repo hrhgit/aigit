@@ -1,10 +1,11 @@
 //! 生成物要有独立的安全依据才跟着整个工作目录删（`prune` 第 5 条，预演、实跑和删前复核共用）。
 //!
-//! 安装程序装进工作目录的文件，要由该工作目录自己的生成物清单（`aigit_plugin_kit::owned`）作证：
-//! 清单绑定在这个工作目录上，文件是普通文件，内容摘要和清单一致。作证的范围（“证据根”）是
-//! 清单里认领的生成物路径，加上旧版 `aigit-setup` 写过的两条宿主路径。证据根以外、由用户或别的
-//! 程序写进 `aigit.generated` 的条目照旧按声明放行。证据根里任何没有依据的文件（手改过、清单没记、
-//! 软链接替换、旧安装没清单、多出来的文件）都挡住回收，并逐个给出原因。
+//! 安装程序装进工作目录的文件，由该工作目录自己的生成物清单（`aigit_plugin_kit::owned`）作证：
+//! 清单绑定在这个工作目录上，文件是普通文件，内容摘要和清单一致。新版 `aigit-setup` 不再把
+//! 宿主路径写进公共配置 `aigit.generated`，回收方直接从清单和 `aigit.generated` 两处汇集候选。
+//! 作证的范围（“证据根”）是清单里认领的生成物路径，加上旧版 `aigit-setup` 写过的两条宿主路径。
+//! 证据根以外、由用户或别的程序写进 `aigit.generated` 的条目照旧按声明放行。证据根里任何没有
+//! 依据的文件（手改过、清单没记、软链接替换、旧安装没清单、多出来的文件）都挡住回收，并逐个给出原因。
 
 use crate::generated::GeneratedEntry;
 use aigit_plugin_kit::owned::{self, Manifest, Proof};
@@ -104,7 +105,7 @@ fn proof_roots(manifest: Option<&Manifest>) -> Vec<String> {
     roots
 }
 
-fn norm_rel(p: &str) -> String {
+pub(crate) fn norm_rel(p: &str) -> String {
     p.trim()
         .trim_start_matches('/')
         .trim_end_matches('/')
@@ -112,7 +113,7 @@ fn norm_rel(p: &str) -> String {
 }
 
 /// `rel` 是 `root` 本身或在它下面。
-fn within(rel: &str, root: &str) -> bool {
+pub(crate) fn within(rel: &str, root: &str) -> bool {
     rel == root || (rel.starts_with(root) && rel.as_bytes().get(root.len()) == Some(&b'/'))
 }
 

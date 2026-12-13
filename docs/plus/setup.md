@@ -86,14 +86,17 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
   不往里写也不往里走。卸载只删清单证明归属、没改过且未被 git 跟踪的文件，目录空了才删目录；`claude` 的配置
   由宿主自己去掉本插件的键，卸载前归本程序、卸载后只剩空壳的才删。没有清单依据的旧安装一律保留并报原因，
   重新认领要用户先删掉那份文件再装。`aigit disk prune` 只凭清单删这些文件。
-- **登记生成物（`aigit.generated`）**：安装项目级宿主 hook 时，把实际安装的路径
-  （`claude` 写 `.claude/settings.json`，`agy` 写 `.agents/plugins/aigit-agent/`）写入本仓库
-  `aigit.generated`（公共约定，见 `../plugins/conventions.md`），让 `aigit disk prune` 知道到哪里核对清单；
-  先在 `aigit-setup.generated` 记下自己要加的条目，再写 `aigit.generated`，中途停下重跑能补齐。`--remove`
-  只撤 `aigit-setup.generated` 记过的；`aigit.generated` 里有、却没记过的宿主路径（用户写的，或旧版在两步
-  之间中断留下的）归属不明，保留并在附注里说明。`--check` 核查这些条目在不在；`dir_connected` 补装新宿主时一并补写。
+- **不再自动写 `aigit.generated`，仅撤回旧版可证明条目**：`aigit-setup` 不再往本仓库 `aigit.generated`
+  （公共约定，见 `../plugins/conventions.md`）自动添加宿主配置路径（`.claude/settings.json`、
+  `.agents/plugins/aigit-agent/`），改由各工作目录自己的 `aigit-generated.json` 清单交给新版
+  `aigit-disk` 独立识别，免得与未升级的旧版 `aigit-disk` 混装或退回时按公共路径误删混写配置。
+  运行 `aigit setup`、`dir_connected` 或 `--remove` 时，只撤回 `aigit-setup.generated` 能证明由本程序
+  写入的旧条目并清掉 `aigit-setup.generated`；用户自己登记的其它条目、以及 `aigit.generated` 里
+  没有 `aigit-setup.generated` 证明的宿主条目（用户显式登记，或旧版在两步之间中断留下的）一律保留，
+  并对后者在步骤附注和 `--check` 里提示风险（未升级的旧版 `aigit-disk` 仍可能按路径删掉被忽略的混写配置）。
+  `--check` 检出尚未撤回的 `aigit-setup.generated` 旧条目时报错并指引运行 `aigit setup` 撤回。
 - **安装、重跑、`dir_connected`、`--check`、`--dry-run` 与 `--remove` 共用一份路径计划**：由一次真实宿主探测得出
-  要忽略、要登记、要认领的路径；预演与实跑走同一个判断，实跑时按当时的盘面重算（`--remove` 的预演在撤
+  要忽略和要认领的路径；预演与实跑走同一个判断，实跑时按当时的盘面重算（`--remove` 的预演在撤
   宿主之前，实跑在撤完之后重新盘点要保护的文件）。
 
 ## 汇总与提示
@@ -122,15 +125,18 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
   `steps[]`、`failed_step`、`error`、`message`、`hint`、`notices`、`host_summary`（有记住的筛选时另带 `only`/`skip`；传 `--remote` / `--machine-name` 时另带 `remote`、`machine_name`）。
 - `--check`：`ok`、`mode`、`role`、`configured_role`、`global`、`center`、`plugins[]`、
   `hosts[]`（含 `dirs[]`、`missing_dirs[]`）、`versions`、`problems[]`、`dir_hook_registered`、
-  `generated`（含 `ok`、`expected`、`missing`）、`exclude`（含 `ok`、`expected`、`protect`，盘点不了时另带
+  `generated`（含 `ok`、`expected`、`missing`、`legacy_managed`、`unowned`：仍有旧版
+  `aigit-setup.generated` 待撤回时 `ok` 为假并计入 `problems`；仅有归属不明的 `unowned` 时只进
+  `notices` 提示风险不算失败）、`exclude`（含 `ok`、`expected`、`protect`，盘点不了时另带
   `held`；块与路径计划不一致时 `ok` 为假并计入 `problems`）、`unclaimed[]`（没被认领的宿主文件，每项
   `dir`、`path`、`why`：`unrecorded`（没有本程序创建它的记录）/ `changed`（装好后改过）/ `not_file`
   （软链接或路径经过软链接）/ `other_owner`（别的生成者记的），只提示不算失败）、`host_summary`、
   `notices`（有记住的筛选时另带 `only`/`skip`）。
 - 有额外宿主时多一步 `extra-hosts`（带 `extra_hosts[]` 逐家结果），`--check` 的 `hosts[]` 里每家多带 `external: true`；没有登记时都不出现。
 - `steps[]` 里与文件归属有关的步骤：`exclude`（附注列出要保护的已有文件或保持原规则的原因）、
-  `owned`（核对生成物清单、去掉不再相符的条目，附注列出未认领文件）、`generated`；`--remove` 的 `generated` 附注列出归属不明而保留的条目，项目级宿主步骤（`host:*`）附注列出撤完后
-  留下、没有本程序创建依据的宿主文件。
+  `owned`（核对生成物清单、去掉不再相符的条目，附注列出未认领文件）、`generated`（仅在有旧版可证明条目
+  待撤回或归属不明宿主条目需提示风险时出现，预演、实跑与 `--remove` 一致）；项目级宿主步骤（`host:*`）
+  附注列出撤完后留下、没有本程序创建依据的宿主文件。
 
 ## 性能（多工作目录）
 
@@ -156,7 +162,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 配置均存在本地 git 配置（`--local`），均有默认值：`aigit-setup.role`（`local`）、
 `aigit-setup.only`、`aigit-setup.skip`、`aigit-setup.plugins`（自动维护）、
-`aigit-setup.generated`（自动记录本程序写入 `aigit.generated` 的条目）、
+`aigit-setup.generated`（历史过渡键，记录旧版 `aigit-setup` 写入 `aigit.generated` 的条目，新版遇之撤回并清除）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
 集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`）。
@@ -164,5 +170,6 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 改过的，重跑、检查、卸载都不认领、不删、不强行忽略；别的生成者的清单条目不碰；软链接的插件目录不写不走）、
 `exclude.rs`（无宿主时技能可见并能发布、只忽略精确路径、替换旧整棵规则前跨工作树保护私密文件、盘点有歧义时
 保持原规则）、`hosts.rs`（用户原有的 `claude` 配置只增删自己的键、保持可见，本次从零创建的空壳删掉；`agy` 插件
-目录里的未知文件留下、改过的先备份）、`generated.rs`（新旧两种只写一半的安装：能证明的补齐和撤掉，归属不明的
-保留）；回收一侧见 `aigit-plus/aigit-disk/tests/prune_setup.rs`。
+目录里的未知文件留下、改过的先备份）、`generated.rs`（新版不再向 `aigit.generated` 写入宿主路径，撤回可证明的
+旧版条目，保留用户显式登记与归属不明项并提示风险，覆盖无宿主、旧版半装、`--global`、`dir_connected`、卸载与
+`--check`）；回收一侧见 `aigit-plus/aigit-disk/tests/prune_setup.rs`。

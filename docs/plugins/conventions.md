@@ -16,7 +16,7 @@
   - `tell_failed`：调 `aigit agent tell` 发生其他失败；
   - `external_commit`：回归来自主干上非 aigit 落地的外部提交，没有对应工作目录。
 - **把话交给 agent**：统一走 `aigit-plugin-kit::aigit::send_tell`（`TellReq`），不各自扫 `PATH` 或接宿主（用法见 `../plus/agent/README.md`）。本机目录运行 `aigit -C <工作目录> agent tell --key <键> … --json`，路径统一经 `--paths-from -` 从标准输入传入。话是看了某样东西的某一版才得出的，就写明前提：看的是目录的某一版（比如查的是改动最新的一版）带 `--version <版本提交>`，看的是主干的某个提交（比如测的那个主干）带 `--main <主干提交>`。那样东西有了新的一版时先不说，等你确认：同一个键带着新的前提再说一次，或者不带 `--text`、只给新的 `--version` / `--main`；不成立了就 `--clear` 撤掉。重新核对要很久（比如跑测试）时先说 `--checking`，话一直等到你确认或撤掉，最多等 `aigit-agent.checkWait`。一直不来确认，过一会儿照常说并注明可能过时。说的事和这两样都无关，不带。规则见 `../plus/agent/premise.md`。
-- **生成物声明（`aigit.generated`）**：多值 git 配置，每条写法和 `.gitignore` 的一行一样，相对于工作目录根（例如 `.claude/settings.json`、`.agents/plugins/aigit-agent/`）。意思是“被 git 忽略、由程序生成、删了能重新生成的路径”。这是插件之间的公共约定，**不是内核接口**，内核不读它。
-  - **谁写**：往工作目录里放被忽略、可重生成的配置或文件的插件或脚本都可以写（例如 `aigit setup` 装项目级宿主 hook 时写进自己装的那几条，并另记哪些是自己加的；`--remove` 时只撤自己加的，不动用户或其它程序写的）。
-  - **谁读**：`aigit disk du` 单列匹配的生成物。回收目录时，用户或脚本独立声明的可重建目录沿用原规则。安装程序维护的路径和旧版两条宿主路径还要逐文件核对该工作树的 `<gitdir>/aigit-generated.json`、文件类型与内容摘要。未登记、被替换、改过或混入别的文件时保留整个目录。忽略规则本身不授予删除权限。详见[回收条件](../plus/disk/rules.md)。
+- **生成物声明（`aigit.generated`）与目录生成物清单（`aigit-generated.json`）**：`aigit.generated` 是多值 git 配置，每条写法和 `.gitignore` 的一行一样，相对于工作目录根。意思是“被 git 忽略、由程序生成、删了能重新生成的路径”。这是插件之间的公共约定，**不是内核接口**，内核不读它。
+  - **谁写**：用户或其它脚本可自行登记非混写的纯生成路径进 `aigit.generated`。可能和用户配置混写的宿主文件（如 `.claude/settings.json`、`.agents/plugins/aigit-agent/`）不由 `aigit setup` 自动写入 `aigit.generated`，而是按工作目录记进该目录 git 目录里的 `aigit-generated.json`（`aigit-plugin-kit::owned`），免得旧版只凭路径删除的回收程序误删；`aigit setup` 运行或卸载时只撤回 `aigit-setup.generated` 能证明由自己写入的旧条目，保留用户显式登记和归属不明项并提示风险。
+  - **谁读**：`aigit disk prune` 同时从各工作目录绑定的 `aigit-generated.json` 与 `aigit.generated` 汇集被忽略的生成物候选，在证据根内必须有清单作证才随目录删（见 `../plus/disk/rules.md`）；`aigit disk du` 同样把这两处单列成“生成物”一块报出来。
   - **和 `aigit-disk.cache` 的区别**：缓存（`CACHEDIR.TAG` 或 `aigit-disk.cache`）在目录没人用时随时可以清，工作目录还留着；生成物只在整个工作目录被删时才跟着删，平时绝不清（工作目录还在用时删掉宿主 hook 配置会坏事）。

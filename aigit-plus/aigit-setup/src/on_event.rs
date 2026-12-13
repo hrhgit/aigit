@@ -207,25 +207,23 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     clear_alarm(&git.data_dir, &dirs[0], "exclude");
 
     let mut failures = Vec::new();
-    let mut generated_patterns: Vec<String> = Vec::new();
-    apply_hosts_to_dirs(
-        &git.data_dir,
-        &dirs,
-        &scan,
-        &mut generated_patterns,
-        &mut failures,
-    );
-
-    if !generated_patterns.is_empty() {
-        match generated::apply(&git, &generated_patterns) {
-            Ok(_) => clear_alarm(&git.data_dir, &dirs[0], "generated"),
-            Err(e) => {
-                let msg = format!("写入 aigit.generated 失败：{}", e.message);
-                record_alarm(&git.data_dir, &dirs[0], "generated", msg.clone());
-                failures.push(msg);
-            }
+    // 撤回旧版 setup 记在 aigit-setup.generated 里的可证明旧条目；不再向 aigit.generated 自动添加。
+    match generated::managed_patterns(&git).and_then(|managed| {
+        if managed.is_empty() {
+            Ok(false)
+        } else {
+            generated::remove(&git)
+        }
+    }) {
+        Ok(_) => clear_alarm(&git.data_dir, &dirs[0], "generated"),
+        Err(e) => {
+            let msg = format!("撤回旧版 aigit.generated 失败：{}", e.message);
+            record_alarm(&git.data_dir, &dirs[0], "generated", msg.clone());
+            failures.push(msg);
         }
     }
+
+    apply_hosts_to_dirs(&git.data_dir, &dirs, &scan, &mut failures);
 
     if let Err(e) = owned_step::run(&dirs) {
         let msg = format!("记生成物清单失败：{}", e.message);
@@ -247,7 +245,6 @@ fn apply_hosts_to_dirs(
     data_dir: &Path,
     dirs: &[PathBuf],
     scan: &[hosts::HostReport],
-    generated_patterns: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) {
     for (idx, dir_path) in dirs.iter().enumerate() {
@@ -263,17 +260,11 @@ fn apply_hosts_to_dirs(
             };
             let host_name = insp.host.as_str();
             if insp.is_ready(false) {
-                if insp.project_installed {
-                    push_host_generated(insp.host, generated_patterns);
-                }
                 clear_alarm(data_dir, dir_path, host_name);
                 continue;
             }
             match hosts::install_host(insp, Some(dir_path), dir_path, false) {
-                Ok(_) => {
-                    push_host_generated(insp.host, generated_patterns);
-                    clear_alarm(data_dir, dir_path, host_name);
-                }
+                Ok(_) => clear_alarm(data_dir, dir_path, host_name),
                 Err(e) => {
                     let msg = format!("给新工作目录装 {host_name} hook 失败：{}", e.message);
                     record_alarm(data_dir, dir_path, host_name, msg.clone());
@@ -297,16 +288,6 @@ fn connect_extra_hosts(git: &Git, dirs: &[PathBuf], failures: &mut Vec<String>) 
         failures.extend(msg);
     }
     Ok(())
-}
-
-fn push_host_generated(host: hosts::Host, generated_patterns: &mut Vec<String>) {
-    if let Some(pat) = host.generated_pattern()
-        && !generated_patterns
-            .iter()
-            .any(|p| generated::same_pattern(p, pat))
-    {
-        generated_patterns.push(pat.to_string());
-    }
 }
 
 fn parse_dir_connected_events(input: &str) -> Vec<(String, Option<String>)> {

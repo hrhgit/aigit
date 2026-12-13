@@ -269,10 +269,11 @@ fn check_hosts_and_dir_hook(
         unclaimed: Vec::new(),
     };
     if !resolved.plugins.contains(&Plugin::Agent) {
+        let generated_check = check_generated(ctx, false, problems, notices)?;
         return Ok(HostBundle {
             hosts: Vec::new(),
             dir_hook_registered: None,
-            generated: None,
+            generated: generated_check,
             host_summary: None,
             paths: no_paths(),
         });
@@ -286,20 +287,11 @@ fn check_hosts_and_dir_hook(
         !global,
     );
     let mut host_checks = Vec::new();
-    let mut expected_generated: Vec<String> = Vec::new();
     for report in &scan {
         let Some(probed) = &report.probe else {
             continue;
         };
-        let (hc, has_project) = check_one_host_from_probe(probed, &workdirs, global);
-        if has_project
-            && let Some(pat) = report.host.generated_pattern()
-            && !expected_generated
-                .iter()
-                .any(|p| generated::same_pattern(p, pat))
-        {
-            expected_generated.push(pat.to_string());
-        }
+        let hc = check_one_host_from_probe(probed, &workdirs, global);
         if !hc.ok
             && let Some(p) = &hc.problem
         {
@@ -309,33 +301,7 @@ fn check_hosts_and_dir_hook(
     }
     let extra = crate::ext_hosts_steps::check(ctx, &workdirs, global, None)?;
     crate::check_extra::note_problems(&extra, problems);
-    if !global
-        && !ctx.bare
-        && let Some(git) = &ctx.git
-    {
-        for pat in generated::managed_patterns(git)? {
-            if !expected_generated
-                .iter()
-                .any(|p| generated::same_pattern(p, &pat))
-            {
-                expected_generated.push(pat);
-            }
-        }
-    }
-    let generated_check = if !global && !ctx.bare {
-        let gc = generated::check(ctx.git.as_ref(), &expected_generated)?;
-        if let Some(ref c) = gc
-            && !c.ok
-        {
-            problems.push(format!(
-                "aigit.generated 缺少：{}（运行 aigit setup 补齐）",
-                c.missing.join("、")
-            ));
-        }
-        gc
-    } else {
-        None
-    };
+    let generated_check = check_generated(ctx, !global && !ctx.bare, problems, notices)?;
     let mut summary = notices::summarize_hosts_from_scan(&scan, &workdirs, global);
     crate::check_extra::add_to_summary(&extra, &mut summary);
     host_checks.extend(extra);
@@ -352,6 +318,27 @@ fn check_hosts_and_dir_hook(
         host_summary,
         paths,
     })
+}
+
+fn check_generated(
+    ctx: &RepoContext,
+    include_clean: bool,
+    problems: &mut Vec<String>,
+    notices: &mut Vec<String>,
+) -> Result<Option<GeneratedCheck>> {
+    let Some(git) = ctx.git.as_ref().filter(|_| !ctx.bare) else {
+        return Ok(None);
+    };
+    let gc = generated::check(Some(git), include_clean)?;
+    if let Some(ref c) = gc {
+        if !c.legacy_managed.is_empty() {
+            problems.push(generated::legacy_problem(&c.legacy_managed));
+        }
+        if let Some(note) = generated::unowned_note(&c.unowned) {
+            notices.push(note);
+        }
+    }
+    Ok(gc)
 }
 
 /// 非裸仓库时核对 `setup` 自己的 `dir_connected` 登记是否完整。
@@ -377,25 +364,15 @@ fn check_dir_hook(ctx: &RepoContext, problems: &mut Vec<String>) -> Result<Optio
     Ok(Some(ok))
 }
 
-fn check_one_host_from_probe(
-    probed: &HostProbed,
-    workdirs: &[PathBuf],
-    global: bool,
-) -> (HostCheck, bool) {
+fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: bool) -> HostCheck {
     let host = probed.single.host;
     if global || !host.supports_project() || workdirs.is_empty() {
-        let has_project = !global && probed.single.project_installed;
-        return (
-            build_host_check(&probed.single, global, Vec::new(), Vec::new()),
-            has_project,
-        );
+        return build_host_check(&probed.single, global, Vec::new(), Vec::new());
     }
     let mut dirs = Vec::with_capacity(workdirs.len());
     let mut missing = Vec::new();
     let mut outdated_dirs = Vec::new();
-    let mut any_project = false;
     for (dir, insp) in workdirs.iter().zip(&probed.per_dir) {
-        any_project |= insp.project_installed;
         let ready = insp.is_ready(false);
         let dir_str = dir.display().to_string();
         if !ready {
@@ -416,10 +393,7 @@ fn check_one_host_from_probe(
     let mut missing_all = missing.clone();
     missing_all.extend(outdated_dirs.iter().cloned());
     if workdirs.len() == 1 {
-        return (
-            build_host_check(insp, false, dirs, missing_all),
-            any_project,
-        );
+        return build_host_check(insp, false, dirs, missing_all);
     }
     let all_ok = missing_all.is_empty();
     let scope = if all_ok {
@@ -441,24 +415,21 @@ fn check_one_host_from_probe(
         }
         (Some(parts.join("；")), Some("运行 aigit setup 补齐".into()))
     };
-    (
-        HostCheck {
-            name: insp.host.as_str().into(),
-            program: insp.program.display().to_string(),
-            package: insp.package.as_ref().map(|p| p.display().to_string()),
-            supports_project: true,
-            installed: all_ok,
-            scope,
-            ok: all_ok,
-            note: None,
-            problem,
-            hint,
-            dirs,
-            missing_dirs: missing_all,
-            external: false,
-        },
-        any_project,
-    )
+    HostCheck {
+        name: insp.host.as_str().into(),
+        program: insp.program.display().to_string(),
+        package: insp.package.as_ref().map(|p| p.display().to_string()),
+        supports_project: true,
+        installed: all_ok,
+        scope,
+        ok: all_ok,
+        note: None,
+        problem,
+        hint,
+        dirs,
+        missing_dirs: missing_all,
+        external: false,
+    }
 }
 
 fn build_plugin_check(

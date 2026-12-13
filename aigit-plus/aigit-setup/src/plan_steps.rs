@@ -56,21 +56,14 @@ pub(crate) fn append_stale_steps(
                 disclose_global: false,
             });
         }
-        if !generated::managed_patterns(git)?.is_empty() {
-            let rec = StepRecord::simple(
-                "uninstall:generated",
-                "generated_remove",
-                generated::KEY_GENERATED,
-                StepStatus::Planned,
-                "从 aigit.generated 撤掉本程序写入的宿主 hook 条目",
-            )
-            .with_affects(vec![".git/config (aigit.generated)".into()]);
-            steps.push(PlannedStep {
-                record: rec,
-                action: Some(Action::RemoveGenerated),
-                disclose_global: false,
-            });
+        if let Some(step) = make_stale_generated_step(git, true)? {
+            steps.push(step);
         }
+    } else if !cfg.plugins.contains(&Plugin::Agent)
+        && !ctx.bare
+        && let Some(step) = make_stale_generated_step(git, false)?
+    {
+        steps.push(step);
     }
     for &stale in &cfg.stale_plugins {
         if plugins::is_installed_any(ctx, stale)? {
@@ -78,6 +71,50 @@ pub(crate) fn append_stale_steps(
         }
     }
     Ok(())
+}
+
+fn make_stale_generated_step(
+    git: &aigit_plugin_kit::git::Git,
+    warn_unowned: bool,
+) -> Result<Option<PlannedStep>> {
+    let gen_insp = generated::inspect(git)?;
+    let gen_note = generated::unowned_note(&gen_insp.unowned);
+    if !gen_insp.managed.is_empty() {
+        let cmd = format!(
+            "从 aigit.generated 撤回旧版 setup 写入的 {}",
+            gen_insp.managed.join("、")
+        );
+        let rec = StepRecord::simple(
+            "uninstall:generated",
+            "generated_remove",
+            generated::KEY_GENERATED,
+            StepStatus::Planned,
+            cmd,
+        )
+        .with_affects(vec![".git/config (aigit.generated)".into()])
+        .with_note(gen_note);
+        return Ok(Some(PlannedStep {
+            record: rec,
+            action: Some(Action::RemoveGenerated),
+            disclose_global: false,
+        }));
+    }
+    if warn_unowned && let Some(note) = gen_note {
+        let rec = StepRecord::simple(
+            "uninstall:generated",
+            "generated_remove",
+            generated::KEY_GENERATED,
+            StepStatus::Skip,
+            "检查 aigit.generated 旧宿主条目",
+        )
+        .with_note(Some(note));
+        return Ok(Some(PlannedStep {
+            record: rec,
+            action: None,
+            disclose_global: false,
+        }));
+    }
+    Ok(None)
 }
 
 pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
@@ -175,59 +212,54 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext, roots: Vec<String>) -> Result
     })
 }
 
-pub(crate) fn make_generated_step(
-    ctx: &RepoContext,
-    cfg: &ResolvedConfig,
-    scan: &[HostReport],
-) -> Result<Option<PlannedStep>> {
-    let desired = generated::desired_patterns_from_scan(ctx, &cfg.plugins, scan, false);
-    if desired.is_empty() {
+/// 清理旧版 `aigit-setup` 写进 `aigit.generated` 的可证明条目，并对保留的归属不明宿主条目提示风险。
+/// 新版不再向 `aigit.generated` 自动添加宿主路径，改由各工作目录生成物清单交新版 `aigit-disk` 识别。
+pub(crate) fn make_generated_step(ctx: &RepoContext) -> Result<Option<PlannedStep>> {
+    if ctx.bare {
         return Ok(None);
     }
-    let cmd = format!("写入 aigit.generated（{}）", desired.join("、"));
     let Some(git) = &ctx.git else {
-        let rec = StepRecord::simple(
-            "generated",
-            "generated",
-            generated::KEY_GENERATED,
-            StepStatus::Planned,
-            cmd,
-        )
-        .with_affects(vec![".git/config (aigit.generated)".into()]);
-        return Ok(Some(PlannedStep {
-            record: rec,
-            action: Some(Action::ApplyGenerated(desired)),
-            disclose_global: false,
-        }));
+        return Ok(None);
     };
-    let insp = generated::inspect(git, &desired)?;
-    if insp.up_to_date {
-        let rec = StepRecord::simple(
-            "generated",
-            "generated",
-            generated::KEY_GENERATED,
-            StepStatus::Skip,
-            cmd,
-        )
-        .with_affects(vec![".git/config (aigit.generated)".into()])
-        .with_note(Some("已写入，跳过".into()));
-        return Ok(Some(PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
+    let insp = generated::inspect(git)?;
+    let unowned_note = generated::unowned_note(&insp.unowned);
+    if insp.managed.is_empty() {
+        return Ok(unowned_note.map(|note| {
+            let rec = StepRecord::simple(
+                "generated",
+                "generated_remove",
+                generated::KEY_GENERATED,
+                StepStatus::Skip,
+                "检查 aigit.generated 旧宿主条目",
+            )
+            .with_affects(vec![".git/config (aigit.generated)".into()])
+            .with_note(Some(note));
+            PlannedStep {
+                record: rec,
+                action: None,
+                disclose_global: false,
+            }
         }));
     }
+    let cmd = format!(
+        "从 aigit.generated 撤回旧版 setup 写入的 {}",
+        insp.managed.join("、")
+    );
+    let note = unowned_note.or_else(|| {
+        Some("新版改由各工作目录生成物清单识别，撤回旧项免被旧版 aigit-disk 按路径误删".into())
+    });
     let rec = StepRecord::simple(
         "generated",
-        "generated",
+        "generated_remove",
         generated::KEY_GENERATED,
         StepStatus::Planned,
         cmd,
     )
-    .with_affects(vec![".git/config (aigit.generated)".into()]);
+    .with_affects(vec![".git/config (aigit.generated)".into()])
+    .with_note(note);
     Ok(Some(PlannedStep {
         record: rec,
-        action: Some(Action::ApplyGenerated(desired)),
+        action: Some(Action::RemoveGenerated),
         disclose_global: false,
     }))
 }

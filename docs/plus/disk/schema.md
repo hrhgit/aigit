@@ -64,7 +64,7 @@
 ```
 
 - `dirs[].change` 来自 `aigit dirs --json`（没接进 aigit 是 `null`）；`clean` 是 `git --no-optional-locks status --porcelain` 为空；`in_trunk` 与 `prune` 共用“内容是否全在主干里”判定（含“并入主干”合并提交与主干后来再改的场景）。
-- `dirs[].generated` 单列匹配 `aigit.generated` 的被忽略条目（不含已认成缓存的部分）；`dirs[].ignored.top` 给最大的 5 项其它被忽略条目（不含缓存与生成物）。
+- `dirs[].generated` 单列匹配 `aigit.generated` 或本工作目录绑定清单 `aigit-generated.json` 的被忽略条目（不含已认成缓存的部分）；`dirs[].ignored.top` 给最大的 5 项其它被忽略条目（不含缓存与生成物）。
 - `skipped_procs`：读取进程表时因无权限跳过的进程数（系统不支持进程表时为 `null`）。
 - `notes`：给人看的提示，例如 WSL 且未设 `aigit-disk.maxSize` 时提醒设置，或读取进程表跳过了多少个无权限进程（后者在普通文本输出中默认不出声，加 `--verbose` 或 `--json` 时照实给）。
 

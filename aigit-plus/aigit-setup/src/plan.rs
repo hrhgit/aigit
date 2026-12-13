@@ -56,7 +56,6 @@ pub(crate) enum Action {
     RegisterDirHook,
     /// 按路径计划重写 `info/exclude` 标记块（为空即撤掉，已有文件照样保护）。
     ApplyExclude(Vec<String>),
-    ApplyGenerated(Vec<String>),
     /// 重算这些工作目录的生成物清单。
     RefreshOwned(Vec<PathBuf>),
     InstallHost {
@@ -306,8 +305,8 @@ fn build_setup_plan(
     })
 }
 
-/// 管 `agent` 时的宿主相关步骤：一次扫描得出路径计划，先写精确忽略行、再装宿主 hook，
-/// 最后补 `aigit.generated` 与生成物清单。返回本次的工作目录与扫描结果。
+/// 管 `agent` 时的宿主相关步骤：一次扫描得出路径计划，先写精确忽略行、撤回旧版
+/// `aigit.generated` 可证明条目、再装宿主 hook，最后核对生成物清单。返回本次的工作目录与扫描结果。
 fn add_agent_steps(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
@@ -326,11 +325,11 @@ fn add_agent_steps(
         let roots = generated::project_roots(ctx, &cfg.plugins, &scan, &workdirs);
         steps.push(make_exclude_step(ctx, roots)?);
     }
+    if let Some(step) = make_generated_step(ctx)? {
+        steps.push(step);
+    }
     add_host_install_steps(ctx, &workdirs, &scan, global, steps);
     if project {
-        if let Some(step) = make_generated_step(ctx, cfg, &scan)? {
-            steps.push(step);
-        }
         let installing = steps
             .iter()
             .any(|s| s.record.kind == "host_install" && s.record.status == StepStatus::Planned);
@@ -534,7 +533,8 @@ fn run_one_action(
                 .as_ref()
                 .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
             let changed = generated::remove(git).map_err(|e| (e, None))?;
-            Ok((changed, None))
+            let unowned = generated::unowned_host_patterns(git).map_err(|e| (e, None))?;
+            Ok((changed, generated::unowned_note(&unowned)))
         }
         Action::InstallPlugin(plugin) => {
             let insp = plugins::inspect_plugin(ctx, plugin).map_err(|e| (e, None))?;
@@ -559,14 +559,6 @@ fn run_one_action(
             Ok((changed, plan.note()))
         }
         Action::RefreshOwned(dirs) => owned_step::run(&dirs).map_err(|e| (e, None)),
-        Action::ApplyGenerated(desired) => {
-            let git = ctx
-                .git
-                .as_ref()
-                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
-            let changed = generated::apply(git, &desired).map_err(|e| (e, None))?;
-            Ok((changed, None))
-        }
         Action::InstallHost { insp, target_dir } => {
             let host_name = insp.host.as_str();
             let dir = target_dir.as_deref().or(ctx.project_dir());

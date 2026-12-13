@@ -270,15 +270,9 @@ pub(crate) fn skip_remove(
 }
 
 fn make_generated_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Option<PlannedRemove>> {
-    let managed = generated::managed_patterns(git)?;
-    let unowned = generated::unowned_host_patterns(git)?;
-    let note = (!unowned.is_empty()).then(|| {
-        format!(
-            "aigit.generated 里的 {} 不是本程序记下加的（用户写的，或旧版安装中途停下留下的），归属不明，保留不撤",
-            unowned.join("、")
-        )
-    });
-    if managed.is_empty() {
+    let insp = generated::inspect(git)?;
+    let note = generated::unowned_note(&insp.unowned);
+    if insp.managed.is_empty() {
         return Ok(note.map(|n| {
             skip_remove(
                 "generated",
@@ -289,7 +283,7 @@ fn make_generated_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Option
             )
         }));
     }
-    let cmd = format!("从 aigit.generated 撤掉 {}", managed.join("、"));
+    let cmd = format!("从 aigit.generated 撤掉 {}", insp.managed.join("、"));
     let rec = StepRecord::simple(
         "generated",
         "generated_remove",

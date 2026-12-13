@@ -1,7 +1,13 @@
-//! 管理公共配置 `aigit.generated`（被忽略、由程序生成、删整个目录时可跟着删的路径）。
+//! 管理历史公共配置 `aigit.generated` 中旧版 `aigit-setup` 写入的宿主路径，以及路径计划复用。
 //!
-//! `aigit-setup` 装项目级宿主 hook 时把对应路径写进本地 `aigit.generated`，并把**自己新加的**
-//! 条目记在 `aigit-setup.generated` 里；`--remove` 时只撤自己加过的那几条，不动用户或别的工具写的。
+//! 新版 `aigit-setup` **不再**往公共配置 `aigit.generated` 自动添加宿主配置路径（`.claude/settings.json`、
+//! `.agents/plugins/aigit-agent/`），改由各工作目录自己的生成物清单（`aigit-generated.json`）交给
+//! 新版 `aigit-disk` 独立识别，避免与未升级的旧版 `aigit-disk` 混装时按公共路径误删混写配置。
+//!
+//! 对仓库里已有的旧配置：
+//! - 记在 `aigit-setup.generated` 里、可证明由本程序写入的条目，在 `setup`、`dir_connected` 和 `--remove` 时撤回；
+//! - 用户自己登记的其它条目，以及没记在 `aigit-setup.generated` 里、不能证明产权的宿主条目一律保留，
+//!   对后者明确提示风险（混用未升级的旧版 `aigit-disk` 仍可能按路径误删）。
 
 use crate::config::Plugin;
 use crate::hosts::{Host, HostReport};
@@ -10,32 +16,33 @@ use crate::repo::RepoContext;
 use crate::{Result, err};
 use aigit_plugin_kit::git::Git;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// 公共约定配置键：被忽略、由程序生成、删整个工作目录时可一并删除的路径。
 pub const KEY_GENERATED: &str = "aigit.generated";
-/// `aigit-setup` 内部记录：哪些 `aigit.generated` 条目是由 `aigit-setup` 自己写入的。
+/// `aigit-setup` 历史内部记录：哪些 `aigit.generated` 条目曾由 `aigit-setup` 自己写入。
 pub const KEY_SETUP_GENERATED: &str = "aigit-setup.generated";
 
-/// `aigit.generated` 的只读检查结果（供 `setup` / `--dry-run` / `--remove` 使用）。
+/// `aigit.generated` 旧条目清理的只读检查结果（供 `setup` / `--dry-run` / `--remove` / `--check` 共用）。
 #[derive(Debug, Clone)]
 pub struct GeneratedInspection {
-    /// 期望存在于 `aigit.generated` 中的条目。
-    pub desired: Vec<String>,
-    /// 尚未出现在 `aigit.generated` 中的条目。
-    pub missing: Vec<String>,
-    /// 目前记在 `aigit-setup.generated` 里、由 `aigit-setup` 自己写入过的条目。
+    /// 目前记在 `aigit-setup.generated` 里、可证明由本程序写入、应撤回的条目。
     pub managed: Vec<String>,
-    /// 所有期望条目是否均已存在。
-    pub up_to_date: bool,
+    /// 撤回 `managed` 后仍留在 `aigit.generated` 里、不能证明由本程序写入的宿主路径（保留并提示风险）。
+    pub unowned: Vec<String>,
 }
 
-/// `--check` 对 `aigit.generated` 的只读核查结果（固定 JSON 字段）。
+/// `--check` 对 `aigit.generated` 的只读核查结果（固定 JSON 字段，只加不改）。
 #[derive(Debug, Clone, Serialize)]
 pub struct GeneratedCheck {
     pub ok: bool,
     pub expected: Vec<String>,
     pub missing: Vec<String>,
+    /// 仍记在 `aigit-setup.generated` 里、可证明由旧版 setup 写入并应撤回的条目。
+    pub legacy_managed: Vec<String>,
+    /// 撤回 `legacy_managed` 后仍留在 `aigit.generated` 里、不能证明产权的宿主路径（保留并提示风险）。
+    pub unowned: Vec<String>,
 }
 
 /// 比较两条 `.gitignore` 风格路径是否等价（忽略首尾空白与开头可选的 `/`）。
@@ -43,7 +50,7 @@ pub fn same_pattern(a: &str, b: &str) -> bool {
     a.trim().trim_start_matches('/') == b.trim().trim_start_matches('/')
 }
 
-/// 从已完成的宿主扫描结果算出本次 `aigit setup` 需要写进 `aigit.generated` 的条目（不再重查宿主）。
+/// 从已完成的宿主扫描结果算出项目级宿主生成物路径（不再重查宿主）。
 pub fn desired_patterns_from_scan(
     ctx: &RepoContext,
     plugins: &[Plugin],
@@ -109,70 +116,73 @@ pub fn project_roots(
     out
 }
 
-/// 当前 `aigit.generated` 里有、却不在 `aigit-setup.generated` 记录里的宿主路径：可能是用户写的，
-/// 也可能是旧版安装在两步之间中断留下的。归属不明，本程序不撤，只报出来。
-pub fn unowned_host_patterns(git: &Git) -> Result<Vec<String>> {
-    let existing = git.config_all(KEY_GENERATED)?;
-    let managed = managed_patterns(git)?;
-    Ok(Host::ALL
-        .iter()
-        .filter_map(|h| h.generated_pattern())
-        .filter(|pat| existing.iter().any(|e| same_pattern(e, pat)))
-        .filter(|pat| !managed.iter().any(|m| same_pattern(m, pat)))
-        .map(str::to_string)
-        .collect())
-}
-
-/// 读取当前 `aigit-setup.generated` 中由本程序写入的条目。
+/// 读取当前 `aigit-setup.generated` 中由本程序写入的条目（去重、保序）。
 pub fn managed_patterns(git: &Git) -> Result<Vec<String>> {
-    Ok(git
-        .config_local_all(KEY_SETUP_GENERATED)?
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect())
+    let mut out = Vec::new();
+    for raw in git.config_local_all(KEY_SETUP_GENERATED)? {
+        let s = raw.trim().to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    Ok(out)
 }
 
-/// 只读检查 `aigit.generated` 是否已涵盖 `desired`。
-pub fn inspect(git: &Git, desired: &[String]) -> Result<GeneratedInspection> {
-    let existing = git.config_all(KEY_GENERATED)?;
+/// 撤回本地 `aigit-setup.generated` 记过的条目后，仍会留在 `aigit.generated` 里且覆盖项目级宿主路径的条目：
+/// 可能是用户显式登记（本地或全局配置），也可能是旧版安装在两步之间中断留下的。归属不明，本程序不撤，只提示风险。
+pub fn unowned_host_patterns(git: &Git) -> Result<Vec<String>> {
+    let all = git.config_all(KEY_GENERATED)?;
+    let local = git.config_local_all(KEY_GENERATED)?;
     let managed = managed_patterns(git)?;
-    let missing: Vec<String> = desired
-        .iter()
-        .filter(|pat| !existing.iter().any(|e| same_pattern(e, pat)))
-        .cloned()
-        .collect();
-    let up_to_date = missing.is_empty();
+    let mut local_removed: HashMap<&str, usize> = HashMap::new();
+    for entry in &local {
+        if managed.iter().any(|m| m == entry) {
+            *local_removed.entry(entry.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for entry in &all {
+        if let Some(cnt) = local_removed.get_mut(entry.as_str())
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        let trimmed = entry.trim();
+        if overlaps_host_pattern(trimmed) && !out.iter().any(|prev| prev == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// 只读检查：哪些旧条目可证明由本程序写入并应撤回，以及撤回后还有哪些归属不明的宿主条目。
+pub fn inspect(git: &Git) -> Result<GeneratedInspection> {
     Ok(GeneratedInspection {
-        desired: desired.to_vec(),
-        missing,
-        managed,
-        up_to_date,
+        managed: managed_patterns(git)?,
+        unowned: unowned_host_patterns(git)?,
     })
 }
 
-/// 幂等补齐 `aigit.generated`：只追加缺失的条目，并只把本次新加的条目记入 `aigit-setup.generated`。
-/// 之前已由用户或其他工具写进 `aigit.generated` 的条目不会重复写入，也不会记为自己托管。
-pub fn apply(git: &Git, desired: &[String]) -> Result<bool> {
-    let insp = inspect(git, desired)?;
-    if insp.missing.is_empty() {
-        return Ok(false);
-    }
-    let mut managed = insp.managed;
-    let mut changed = false;
-    for pat in &insp.missing {
-        // 先记下“这条是本程序加的”，再加进公共配置：中间中断时重跑能补上，卸载也认得出。
-        if !managed.iter().any(|m| m == pat) {
-            git.checked(&["config", "--local", "--add", KEY_SETUP_GENERATED, pat])?;
-            managed.push(pat.clone());
-        }
-        git.checked(&["config", "--local", "--add", KEY_GENERATED, pat])?;
-        changed = true;
-    }
-    Ok(changed)
+/// 对归属不明而保留在 `aigit.generated` 里的宿主路径给出统一风险提示（不假称旧版程序已被限制）。
+pub fn unowned_note(unowned: &[String]) -> Option<String> {
+    (!unowned.is_empty()).then(|| {
+        format!(
+            "aigit.generated 里仍有不能证明由本程序写入的宿主路径（{}），归属不明，保留不撤；若混用未升级的旧版 aigit-disk，旧版仍可能按路径删掉被忽略的混写配置（如不再需要可手动用 git config --unset-all aigit.generated 撤掉）",
+            unowned.join("、")
+        )
+    })
 }
 
-/// 只撤掉 `aigit-setup` 自己写进 `aigit.generated` 的条目，保留用户或其他工具加的。
+/// `--check` 检出旧版 setup 写入的 `aigit.generated` 条目时的问题说明。
+pub fn legacy_problem(managed: &[String]) -> String {
+    format!(
+        "aigit.generated 仍有旧版 setup 写入的宿主路径：{}（若混用旧版 aigit-disk 可能按路径误删混写配置；运行 aigit setup 撤回）",
+        managed.join("、")
+    )
+}
+
+/// 只撤掉 `aigit-setup.generated` 证明由本程序写进 `aigit.generated` 的条目，保留用户或其他工具加的。
 pub fn remove(git: &Git) -> Result<bool> {
     let managed = managed_patterns(git)?;
     if managed.is_empty() {
@@ -205,25 +215,45 @@ pub fn remove(git: &Git) -> Result<bool> {
     Ok(changed)
 }
 
-/// 供 `--check` 核查：给定的期望条目是否全在 `aigit.generated` 里。
-pub fn check(git: Option<&Git>, expected: &[String]) -> Result<Option<GeneratedCheck>> {
-    if expected.is_empty() {
+/// 供 `--check` 核查：是否还有旧版 `aigit-setup.generated` 待撤回，以及是否留有归属不明的宿主条目。
+/// `include_clean` 为真时，即使没有待清理和归属不明项也返回 `ok: true` 的对象（保持既有 JSON 结构）。
+pub fn check(git: Option<&Git>, include_clean: bool) -> Result<Option<GeneratedCheck>> {
+    let Some(g) = git else {
+        return Ok(None);
+    };
+    let insp = inspect(g)?;
+    if !include_clean && insp.managed.is_empty() && insp.unowned.is_empty() {
         return Ok(None);
     }
-    let existing = match git {
-        Some(g) => g.config_all(KEY_GENERATED)?,
-        None => Vec::new(),
-    };
-    let missing: Vec<String> = expected
-        .iter()
-        .filter(|pat| !existing.iter().any(|e| same_pattern(e, pat)))
-        .cloned()
-        .collect();
     Ok(Some(GeneratedCheck {
-        ok: missing.is_empty(),
-        expected: expected.to_vec(),
-        missing,
+        ok: insp.managed.is_empty(),
+        expected: Vec::new(),
+        missing: Vec::new(),
+        legacy_managed: insp.managed,
+        unowned: insp.unowned,
     }))
+}
+
+fn norm_pattern(p: &str) -> &str {
+    p.trim().trim_start_matches('/').trim_end_matches('/')
+}
+
+fn within(rel: &str, root: &str) -> bool {
+    rel == root || (rel.starts_with(root) && rel.as_bytes().get(root.len()) == Some(&b'/'))
+}
+
+fn overlaps_host_pattern(entry: &str) -> bool {
+    let e = norm_pattern(entry);
+    if e.is_empty() {
+        return false;
+    }
+    Host::ALL
+        .iter()
+        .filter_map(|h| h.generated_pattern())
+        .any(|pat| {
+            let h = norm_pattern(pat);
+            within(e, h) || within(h, e)
+        })
 }
 
 #[cfg(test)]
@@ -265,11 +295,11 @@ mod tests {
     }
 
     #[test]
-    fn apply_remove_and_check_preserve_user_entries() {
-        let tmp = TmpRepo::new("basic");
+    fn remove_withdraws_only_proven_legacy_entries_and_reports_unowned_host_entries() {
+        let tmp = TmpRepo::new("withdraw");
         let g = Git::discover(&tmp.0, false).unwrap();
 
-        // 用户预先配置了一条自定义生成物和一条与 claude 相同的条目。
+        // 用户自定义项、用户显式登记的 claude 项、旧版 setup 可证明写入的 agy 项。
         g.checked(&["config", "--local", "--add", KEY_GENERATED, "custom.gen"])
             .unwrap();
         g.checked(&[
@@ -280,35 +310,30 @@ mod tests {
             ".claude/settings.json",
         ])
         .unwrap();
+        g.checked(&[
+            "config",
+            "--local",
+            "--add",
+            KEY_GENERATED,
+            ".agents/plugins/aigit-agent/",
+        ])
+        .unwrap();
+        g.checked(&[
+            "config",
+            "--local",
+            "--add",
+            KEY_SETUP_GENERATED,
+            ".agents/plugins/aigit-agent/",
+        ])
+        .unwrap();
 
-        let desired = vec![
-            ".claude/settings.json".to_string(),
-            ".agents/plugins/aigit-agent/".to_string(),
-        ];
-        // 只应新加 .agents/plugins/aigit-agent/，并只把它记入 aigit-setup.generated。
-        assert!(apply(&g, &desired).unwrap());
-        assert_eq!(
-            g.config_local_all(KEY_GENERATED).unwrap(),
-            vec![
-                "custom.gen",
-                ".claude/settings.json",
-                ".agents/plugins/aigit-agent/",
-            ]
-        );
-        assert_eq!(
-            managed_patterns(&g).unwrap(),
-            vec![".agents/plugins/aigit-agent/"]
-        );
+        let before = check(Some(&g), true).unwrap().unwrap();
+        assert!(!before.ok);
+        assert!(before.expected.is_empty() && before.missing.is_empty());
+        assert_eq!(before.legacy_managed, vec![".agents/plugins/aigit-agent/"]);
+        assert_eq!(before.unowned, vec![".claude/settings.json"]);
 
-        // 幂等重跑无改动。
-        assert!(!apply(&g, &desired).unwrap());
-
-        // --check 通过。
-        let chk = check(Some(&g), &desired).unwrap().unwrap();
-        assert!(chk.ok);
-        assert!(chk.missing.is_empty());
-
-        // remove 只撤自己加的 .agents/plugins/aigit-agent/，用户原来的两条完整保留。
+        // remove 只撤可证明写入的 .agents/plugins/aigit-agent/，保留 custom.gen 和归属不明的 claude 项。
         assert!(remove(&g).unwrap());
         assert_eq!(
             g.config_local_all(KEY_GENERATED).unwrap(),
@@ -317,9 +342,26 @@ mod tests {
         assert!(managed_patterns(&g).unwrap().is_empty());
         assert!(!remove(&g).unwrap());
 
-        // 撤完后再 check 发现缺失 .agents/plugins/aigit-agent/。
-        let chk2 = check(Some(&g), &desired).unwrap().unwrap();
-        assert!(!chk2.ok);
-        assert_eq!(chk2.missing, vec![".agents/plugins/aigit-agent/"]);
+        let after = check(Some(&g), true).unwrap().unwrap();
+        assert!(after.ok);
+        assert!(after.legacy_managed.is_empty());
+        assert_eq!(after.unowned, vec![".claude/settings.json"]);
+        assert!(
+            unowned_note(&after.unowned)
+                .unwrap()
+                .contains("旧版 aigit-disk")
+        );
+    }
+
+    #[test]
+    fn overlaps_host_pattern_detects_parent_dirs_and_ignores_unrelated() {
+        assert!(overlaps_host_pattern(".claude/settings.json"));
+        assert!(overlaps_host_pattern("/.claude/settings.json"));
+        assert!(overlaps_host_pattern(".claude/"));
+        assert!(overlaps_host_pattern(".agents/plugins/aigit-agent/"));
+        assert!(overlaps_host_pattern(".agents/"));
+        assert!(!overlaps_host_pattern("custom.gen"));
+        assert!(!overlaps_host_pattern(".agents/skills/"));
+        assert!(!overlaps_host_pattern(".claude-other/settings.json"));
     }
 }
