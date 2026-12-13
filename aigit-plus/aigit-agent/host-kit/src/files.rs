@@ -1,6 +1,7 @@
 //! Bounded metadata reads and deterministic file ordering for host adapters.
 
-use serde_json::Value;
+use aigit_plugin_kit::platform;
+use serde::de::DeserializeOwned;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -10,10 +11,14 @@ const LIMIT: u64 = 64 * 1024;
 const HEADER_LIMIT: u64 = 1024 * 1024;
 
 /// Read a bounded metadata file or just the header of a JSONL transcript.
-pub fn read_json(path: &Path, first_line: bool) -> Option<Value> {
+pub fn read_json<T: DeserializeOwned>(path: &Path, first_line: bool) -> Option<T> {
     let limit = if first_line { HEADER_LIMIT } else { LIMIT };
+    // Reject links and special files before opening (opening a FIFO can block).
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
     let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    if !file.metadata().ok()?.is_file() || !platform::same_inode(&file, path).ok()? {
         return None;
     }
     let mut reader = BufReader::new(file.take(limit + 1));

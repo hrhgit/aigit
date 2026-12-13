@@ -11,7 +11,7 @@ pub(super) fn codex(actor: &mut Subagent, payload: &Value, end: bool) -> Option<
         "transcript_path"
     }]
     .as_str()?;
-    let header = read_json(Path::new(path), true)?;
+    let header: Value = read_json(Path::new(path), true)?;
     if header["type"] != "session_meta"
         || header["payload"]["id"].as_str()? != actor.id.as_deref()?
     {
@@ -45,7 +45,7 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
     .ok()?;
 
     for path in candidates {
-        let Some(msg) = read_json(&path, false) else {
+        let Some(msg) = read_json::<Value>(&path, false) else {
             continue;
         };
         let Some("invoke_subagent" | "swarm" | "run_workflow") = msg

@@ -9,11 +9,13 @@ mod wake;
 pub use wake::wake;
 
 use aigit_host_kit::contract::{
-    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Subagent, Tool, ToolHoldSpec,
-    TurnEnd, WakeCall, WakeOutcome,
+    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
+    WakeCall, WakeOutcome,
 };
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use aigit_host_kit::files::read_json;
+use aigit_plugin_kit::owned::parents_real;
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -33,9 +35,7 @@ impl Host for Claude {
     }
 
     fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
-        let mut actor = event.subagent.clone()?;
-        lookup_parent(&mut actor, &event.raw)?;
-        Some((actor.parent, actor.parent_is_root))
+        lookup_parent(event.subagent.as_ref()?.id.as_deref()?, &event.raw)
     }
 
     fn before_tool_spec(&self) -> ToolHoldSpec {
@@ -75,33 +75,53 @@ impl Host for Claude {
     }
 }
 
-fn lookup_parent(actor: &mut Subagent, payload: &Value) -> Option<()> {
-    let id = actor.id.as_deref()?;
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParentEvidence {
+    parent_agent_id: Option<String>,
+    spawn_depth: Option<u64>,
+}
+
+fn lookup_parent(id: &str, payload: &Value) -> Option<(Option<String>, bool)> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         return None;
     }
-    let transcript = Path::new(payload["transcript_path"].as_str()?);
-    if transcript.extension()? != "jsonl"
-        || transcript.file_stem()?.to_str()? != payload["session_id"].as_str()?
+    let session = payload["session_id"].as_str()?;
+    let raw_path = payload["transcript_path"].as_str()?;
+    let transcript = Path::new(raw_path);
+    if !transcript.is_absolute()
+        || !raw_path.ends_with(".jsonl")
+        || session.trim() != session
+        || matches!(session, "" | "." | "..")
+        || session.contains(['/', '\\', ':', '\r', '\n', '\0'])
+        || transcript.file_stem()?.to_str()? != session
     {
         return None;
     }
-    let meta = read_json(
-        &transcript
-            .with_extension("")
-            .join("subagents")
-            .join(format!("agent-{id}.meta.json")),
-        false,
-    )?;
-    actor.parent = meta["parentAgentId"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
-    actor.parent_is_root = actor.parent.is_none() && meta["spawnDepth"] == 1;
-    Some(())
+    let root = transcript.parent()?;
+    let rel = format!("{session}/subagents/agent-{id}.meta.json");
+    if !parents_real(root, &rel) {
+        return None;
+    }
+    let meta: ParentEvidence = read_json(&root.join(&rel), false)?;
+    // Depth one denotes a direct child of the root. A named parent on the
+    // same record contradicts it. Unknown ancestry must not redirect notes.
+    match meta.parent_agent_id.filter(|p| !p.is_empty()) {
+        Some(parent)
+            if parent != id
+                && parent.trim() == parent
+                && !parent.contains(['\r', '\n', '\0'])
+                && meta.spawn_depth.is_none_or(|depth| depth > 1) =>
+        {
+            Some((Some(parent), false))
+        }
+        None if meta.spawn_depth == Some(1) => Some((None, true)),
+        _ => None,
+    }
 }
 
 /// Single-source `BeforeTool` hold table maintained right beside [`parse_tool`] (L-12).
