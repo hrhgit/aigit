@@ -101,6 +101,7 @@ version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

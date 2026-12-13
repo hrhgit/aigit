@@ -1,7 +1,7 @@
 //! Reverse-wake contract between the host-agnostic core and host wake adapters.
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Wake-address witness extracted from a hook event without expensive I/O.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,15 +27,6 @@ pub struct WakeCapabilities {
     pub can_wake: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub checks_idle: bool,
-}
-
-/// The program that opened a session. This evidence lives inside the base,
-/// separately from the public HookInput wire format.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostBinding {
-    pub(crate) program: PathBuf,
-    pub(crate) stamp: aigit_plugin_kit::platform::FileStamp,
-    pub(crate) wake: WakeCapabilities,
 }
 
 /// Outcome of asking a host to wake an idle session from outside.
@@ -76,23 +67,4 @@ pub struct WakeCall<'a> {
     pub address: Option<&'a str>,
     /// The words to hand over, the same text turn end would give.
     pub text: &'a str,
-}
-
-/// Minimal reverse-wake interface consumed by `core/wake.rs`.
-pub trait WakeAdapter {
-    fn wake_capabilities(&self) -> WakeCapabilities;
-    fn wake(&self, call: &WakeCall) -> WakeOutcome;
-}
-
-/// Lookup table resolving a stored `session.host` id to its [`WakeAdapter`].
-pub trait WakeRegistry {
-    /// This is a pure lookup. Any filesystem or adapter work belongs in wake().
-    fn bound(&self, host: &str, binding: Option<&HostBinding>) -> Option<Box<dyn WakeAdapter>> {
-        if binding.is_some() {
-            return None;
-        }
-        self.get(host)
-    }
-
-    fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>>;
 }

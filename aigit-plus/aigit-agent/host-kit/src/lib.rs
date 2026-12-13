@@ -1,7 +1,9 @@
 //! Host identities and repository registrations shared by the base and installer.
-//! Looking up a registration never invokes a host.
+//! Native Rust adapters may also share the contract. Looking up a registration
+//! never invokes a host.
 
 mod bundled;
+pub mod contract;
 pub use bundled::Bundled;
 
 use aigit_plugin_kit::{Error, git, platform};

@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 aigit-plugin-kit = { path = "../../aigit-plugin-kit", default-features = false }
 serde.workspace = true
+serde_json.workspace = true

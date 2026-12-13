@@ -1,8 +1,8 @@
-//! Built-in in-process host adapter trait, rendering output, and core bridges.
+//! Native adapter trait and rendering output.
 
-use super::event::{HookEvent, Lineage, Moment, Tool};
-use super::forward::{CONTRACT_VERSION, HookInput, HookResolvers, Reply, ReplyCapabilities};
-use super::wake::{WakeAdapter, WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
+use super::event::{HookEvent, Moment, Tool};
+use super::forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
+use super::wake::{WakeCall, WakeOutcome, WakeWitness};
 use serde_json::Value;
 
 /// What the adapter prints and the exit code.
@@ -301,56 +301,5 @@ pub trait Host {
     /// over as a user message.
     fn wake(&self, _call: &WakeCall) -> WakeOutcome {
         WakeOutcome::Failed("这个宿主不能从外面开一轮".into())
-    }
-}
-
-/// Thin bridge adapting a native [`Host`] + [`HookEvent`] into [`HookResolvers`].
-pub(crate) struct HostHookResolvers<'a> {
-    host: &'a dyn Host,
-    event: &'a HookEvent,
-}
-
-impl<'a> HostHookResolvers<'a> {
-    pub(crate) fn new(host: &'a dyn Host, event: &'a HookEvent) -> Self {
-        Self { host, event }
-    }
-}
-
-impl HookResolvers for HostHookResolvers<'_> {
-    fn can_resolve_lineage(&self) -> bool {
-        self.host.can_resolve_lineage()
-    }
-
-    fn resolve_lineage(&self) -> Option<Lineage> {
-        self.host
-            .resolve_lineage(self.event)
-            .map(|(parent, parent_is_root)| Lineage {
-                parent,
-                parent_is_root,
-            })
-    }
-
-    fn needs_wake_resolve(&self, prev: Option<&str>) -> bool {
-        self.host.needs_wake_resolve(self.event, prev)
-    }
-
-    fn resolve_wake_address(&self, prev: Option<&str>) -> Option<String> {
-        self.host.wake_address_with_prev(self.event, prev)
-    }
-}
-
-/// Adapts a boxed native [`Host`] into [`WakeAdapter`].
-pub(crate) struct HostWakeAdapter(pub(crate) Box<dyn Host>);
-
-impl WakeAdapter for HostWakeAdapter {
-    fn wake_capabilities(&self) -> WakeCapabilities {
-        WakeCapabilities {
-            can_wake: self.0.can_wake(),
-            checks_idle: self.0.wake_checks_idle(),
-        }
-    }
-
-    fn wake(&self, call: &WakeCall) -> WakeOutcome {
-        self.0.wake(call)
     }
 }

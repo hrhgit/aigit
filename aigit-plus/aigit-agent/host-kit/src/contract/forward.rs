@@ -1,7 +1,7 @@
-//! Forward hook exchange contract: normalized input, replies, capabilities, and lazy resolvers.
+//! Forward hook exchange contract: normalized input, replies and capabilities.
 
-use super::event::{HookEvent, Lineage};
-use super::wake::{HostBinding, WakeWitness};
+use super::event::HookEvent;
+use super::wake::WakeWitness;
 use serde::{Deserialize, Serialize};
 
 /// Schema version for normalized [`HookInput`] passed across the adapter/core boundary.
@@ -28,7 +28,7 @@ pub enum Reply {
 
 impl Reply {
     /// Treat whitespace-only `Context`, `Deny`, or `Continue` as `Nothing`.
-    pub(crate) fn non_empty(&self) -> &Self {
+    pub fn non_empty(&self) -> &Self {
         match self {
             Self::Context { text } if text.trim().is_empty() => &Self::Nothing,
             Self::Deny { reason } if reason.trim().is_empty() => &Self::Nothing,
@@ -81,45 +81,3 @@ pub struct HookInput {
     #[serde(default)]
     pub wake_witness: WakeWitness,
 }
-
-/// Lazy lookups invoked by the core ONLY when directory state proves an
-/// expensive host query is needed (always called outside the directory lock).
-pub trait HookResolvers {
-    /// Trusted selection made by the base, never deserialized from an event.
-    fn binding(&self) -> Option<&HostBinding> {
-        None
-    }
-
-    fn can_resolve_lineage(&self) -> bool {
-        false
-    }
-
-    fn resolve_lineage(&self) -> Option<Lineage> {
-        None
-    }
-
-    /// `None` is a successful lookup with an unknown parent. A transport
-    /// failure must not register an unknown parent and suppress later lookups.
-    fn try_resolve_lineage(&self) -> Result<Option<Lineage>, String> {
-        Ok(self.resolve_lineage())
-    }
-
-    fn needs_wake_resolve(&self, _prev: Option<&str>) -> bool {
-        false
-    }
-
-    fn resolve_wake_address(&self, _prev: Option<&str>) -> Option<String> {
-        None
-    }
-
-    /// Like `try_resolve_lineage`, distinguish no new evidence from a broken exchange.
-    fn try_resolve_wake_address(&self, prev: Option<&str>) -> Result<Option<String>, String> {
-        Ok(self.resolve_wake_address(prev))
-    }
-}
-
-/// Zero-cost resolver for adapters with no deferred lookups.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoResolvers;
-
-impl HookResolvers for NoResolvers {}
