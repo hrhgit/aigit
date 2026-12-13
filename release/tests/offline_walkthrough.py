@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Offline new-user release walkthrough for aigit (Linux / macOS POSIX).
+
+Simulates local packaged archives from prebuilt binaries (e.g. offline debug builds)
+and walks through install, two-workdir setup & collaboration, no-host agent skills
+visibility, mounting standalone `demo`, hand-edited config preservation & `disk prune`,
+idempotent/--force reinstall, and program rollback in a strictly isolated temp sandbox.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+INSTALL_SH = REPO_ROOT / "release" / "install.sh"
+HOSTS_SRC = REPO_ROOT / "aigit-plus" / "aigit-agent" / "hosts"
+DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-host" / "aigit-agent-demo"
+
+OLD_VER = "0.2.9"
+CUR_VER = "0.3.0"
+BASE_BINS = (
+    "aigit", "aigit-agent", "aigit-bigfile", "aigit-crosscheck",
+    "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-setup", "aigit-test",
+)
+EXTRA_CUR_BIN = "aigit-web"
+ALL_CUR_BINS = BASE_BINS + (EXTRA_CUR_BIN,)
+
+SYS_TOOLS = (
+    "sh", "bash", "env", "git", "python3", "tar", "gzip", "sha256sum", "shasum",
+    "awk", "sed", "grep", "cut", "tr", "basename", "dirname", "readlink", "mktemp",
+    "mkdir", "rm", "mv", "cp", "ln", "chmod", "tail", "uname", "cat", "sort",
+    "head", "wc", "true", "false", "sleep",
+)
+FORBIDDEN_IN_SYSBIN = ("aigit", "claude", "codex", "agy", "dsh", "curl", "wget")
+PROOF_BOUNDARIES = [
+    "旧包 0.2.9 与当前包 0.3.0 使用同一批离线编译程序打包（仅 0.2.9 省略 aigit-web 以验证换下程序清理与提示）。",
+    "本次程序退回严格证明：install.sh 的 SemVer 发现、SHA256 校验、版本目录隔离、current 原子切换、.history 退回、换下程序移除及退回后对既有中心的操作。",
+    "本次不证明：跨编译期旧版二进制行为差异、旧版中心存储格式升级/数据降级、网络下载与跨平台打包（Windows install.ps1 / zigbuild glibc 约束）。",
+]
+
+
+class WalkthroughError(RuntimeError):
+    pass
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise WalkthroughError(msg)
+
+
+def detect_target() -> str:
+    sys_name, machine = platform.system(), platform.machine()
+    arch_map = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
+    arch = arch_map.get(machine)
+    check(arch is not None, f"不支持的 CPU 架构：{machine}")
+    if sys_name == "Linux":
+        return f"{arch}-unknown-linux-gnu"
+    if sys_name == "Darwin":
+        return f"{arch}-apple-darwin"
+    raise WalkthroughError(f"release/install.sh 仅用于 Linux/macOS，当前系统为 {sys_name}")
+
+
+def run(args: list[str], cwd: Path, env: dict[str, str], inp: str | None = None, ok: bool = True) -> subprocess.CompletedProcess:
+    res = subprocess.run(
+        args, cwd=str(cwd), env=env, input=inp,
+        capture_output=True, text=True, encoding="utf-8", timeout=45,
+    )
+    if ok and res.returncode != 0:
+        raise WalkthroughError(
+            f"命令失败（exit={res.returncode}）：{' '.join(args)}\n"
+            f"stdout: {res.stdout.strip()}\nstderr: {res.stderr.strip()}"
+        )
+    return res
+
+
+def run_json(args: list[str], cwd: Path, env: dict[str, str], inp: str | None = None, ok: bool = True) -> tuple[int, dict]:
+    res = run(args, cwd, env, inp=inp, ok=ok)
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError as err:
+        raise WalkthroughError(
+            f"输出不是合法 JSON（exit={res.returncode}，{' '.join(args)}）：{err}\n"
+            f"stdout: {res.stdout.strip()}\nstderr: {res.stderr.strip()}"
+        ) from err
+    check(isinstance(data, dict), f"JSON 顶层不是对象（{' '.join(args)}）")
+    return res.returncode, data
+
+
+def build_sandbox(root: Path) -> tuple[Path, Path, Path, Path, dict[str, str]]:
+    home, prefix, releases, sysbin = root / "home", root / "prefix", root / "releases", root / "sysbin"
+    for d in (home, releases, sysbin):
+        d.mkdir(parents=True)
+    for name in SYS_TOOLS:
+        target = sys.executable if name == "python3" else shutil.which(name)
+        if target and not (sysbin / name).exists():
+            os.symlink(target, sysbin / name)
+    for blocked in FORBIDDEN_IN_SYSBIN:
+        check(shutil.which(blocked, path=str(sysbin)) is None, f"隔离 sysbin 意外包含 {blocked}")
+    (home / ".gitconfig").write_text(
+        "[user]\n\tname = offline-user\n\temail = offline-user@example.invalid\n[init]\n\tdefaultBranch = main\n",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": str(sysbin),
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+        "CODEX_HOME": str(home / ".codex"),
+        "DSH_HOME": str(home / ".dsh"),
+        "SHELL": "/bin/bash",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "AIGIT_INSTALL_ROOT": str(prefix),
+        "AIGIT_RELEASE_DIR": str(releases),
+        "TMPDIR": str(root / "tmp"),
+    }
+    (root / "tmp").mkdir()
+    return home, prefix, releases, sysbin, env
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_local_archive(bin_dir: Path, out_dir: Path, ver: str, target: str, bins: tuple[str, ...], write_sha: bool = True) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pkg_root = f"aigit-{ver}-{target}"
+    archive = out_dir / f"{pkg_root}.tar.gz"
+    stage = Path(tempfile.mkdtemp(prefix=f"stage-{ver}-", dir=str(out_dir.parent)))
+    try:
+        pkg_dir = stage / pkg_root
+        (pkg_dir / "bin").mkdir(parents=True)
+        for name in bins:
+            dst = pkg_dir / "bin" / name
+            shutil.copy2(bin_dir / name, dst)
+            dst.chmod(0o755)
+        shutil.copytree(HOSTS_SRC, pkg_dir / "hosts")
+        lines = [f"aigit {ver}", f"target: {target}", "mode: simulated-local-offline", "", f"binaries ({len(bins)}):"]
+        lines.extend(f"  - {b}" for b in bins)
+        (pkg_dir / "RELEASE.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with tarfile.open(archive, "w:gz", compresslevel=1) as tf:
+            tf.add(pkg_dir, arcname=pkg_root)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    if write_sha:
+        digest = sha256_file(archive)
+        (out_dir / f"{archive.name}.sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+    return archive
+
+
+def wait_setup_events(repo: Path, env: dict[str, str]) -> None:
+    deadline = time.monotonic() + 20.0
+    while True:
+        _, pr = run_json(["aigit", "-C", str(repo), "plugin", "run", "--json"], repo, env, ok=False)
+        _, ls = run_json(["aigit", "-C", str(repo), "plugin", "ls", "--json"], repo, env)
+        setup_sub = next(
+            (p for p in ls.get("plugins", []) if p.get("name") == "setup" and p.get("point") == "on-event"),
+            None,
+        )
+        if not pr.get("running") and (setup_sub is None or setup_sub.get("behind") == 0 or setup_sub.get("failed") is not None):
+            return
+        check(time.monotonic() < deadline, f"等待 setup on-event 超时：{setup_sub}")
+        time.sleep(0.1)
+
+
+def init_sample_repo(repo: Path, env: dict[str, str], files: dict[str, str]) -> None:
+    repo.mkdir(parents=True)
+    run(["git", "init", "-q", "-b", "main"], repo, env)
+    for rel, text in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    run(["git", "add", "."], repo, env)
+    run(["git", "commit", "-qm", "initial commit"], repo, env)
+
+
+def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: Path, sysbin: Path, bin_dir: Path, target: str, base_env: dict[str, str]) -> tuple[dict[str, str], Path]:
+    build_local_archive(bin_dir, releases / OLD_VER, OLD_VER, target, BASE_BINS)
+    cur_archive = build_local_archive(bin_dir, releases / CUR_VER, CUR_VER, target, ALL_CUR_BINS)
+    bad_archive = build_local_archive(bin_dir, root / "bad-archives", CUR_VER, target, BASE_BINS, write_sha=False)
+
+    # 真实失败对照（绝不绕过 install.sh）：目录不存在、缺校验文件、摘要不符、未安装先退回
+    no_rel_env = dict(base_env, AIGIT_RELEASE_DIR=str(root / "missing-releases"))
+    r_miss = run(["sh", str(INSTALL_SH), "--install-dir", str(prefix)], root, no_rel_env, ok=False)
+    check(r_miss.returncode != 0 and "package.sh" in r_miss.stderr, f"缺少发行目录应明确报错：{r_miss.stderr}")
+    r_nosha = run(["sh", str(INSTALL_SH), "--from", str(bad_archive), "--install-dir", str(prefix)], root, base_env, ok=False)
+    check(r_nosha.returncode != 0 and "sha256" in r_nosha.stderr.lower(), f"缺少 .sha256 应拒绝安装：{r_nosha.stderr}")
+    r_badsha = run(["sh", str(INSTALL_SH), "--from", str(cur_archive), "--sha256", "0" * 64, "--install-dir", str(prefix)], root, base_env, ok=False)
+    check(r_badsha.returncode != 0 and "校验不通过" in r_badsha.stderr, f"SHA256 不符应拒绝安装：{r_badsha.stderr}")
+    r_rb0 = run(["sh", str(INSTALL_SH), "--rollback", "--install-dir", str(prefix)], root, base_env, ok=False)
+    check(r_rb0.returncode != 0, f"未安装前 --rollback 必须失败：{r_rb0.stdout}{r_rb0.stderr}")
+    check(not prefix.exists(), f"失败对照不应创建安装目录：{prefix}")
+
+    # 预演只读 -> 首次安装旧版 0.2.9（--no-modify-path） -> 默认按 SemVer 自动升级到 0.3.0
+    r_dry = run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--dry-run"], root, base_env)
+    check("[dry-run]" in r_dry.stdout and not prefix.exists(), f"--dry-run 不应写入磁盘：{r_dry.stdout}")
+    run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--no-modify-path"], root, base_env)
+    check(os.readlink(prefix / "current") == OLD_VER, "首次安装 current 应指向 0.2.9")
+    check(not (prefix / "current" / "bin" / EXTRA_CUR_BIN).exists(), "0.2.9 包不应含 aigit-web")
+    check(not (home / ".bashrc").exists() and not (home / ".profile").exists(), "--no-modify-path 不应改写启动文件")
+    for h in ("agy", "claude", "codex", "dsh"):
+        check((prefix / "current" / "hosts" / h).is_dir(), f"安装包缺少 hosts/{h}")
+
+    run(["sh", str(INSTALL_SH), "--install-dir", str(prefix)], root, base_env)
+    check(os.readlink(prefix / "current") == CUR_VER, "无参重跑应按 SemVer 升级到 0.3.0")
+    check((prefix / "current" / "bin" / EXTRA_CUR_BIN).is_file(), "升级到 0.3.0 后应出现 aigit-web")
+    bin_marker = str(prefix / "current" / "bin")
+    for rc in (home / ".bashrc", home / ".profile"):
+        lines = [ln for ln in rc.read_text(encoding="utf-8").splitlines() if bin_marker in ln]
+        check(len(lines) == 1, f"{rc.name} 应只写 1 行 PATH，实际 {len(lines)} 行")
+
+    installed_env = dict(base_env, PATH=f"{prefix / 'current' / 'bin'}{os.pathsep}{sysbin}")
+    _, ver_json = run_json(["aigit", "--version", "--json"], root, installed_env)
+    check(ver_json.get("ok") is True and ver_json.get("name") == "aigit", f"已装 aigit --version 异常：{ver_json}")
+    return installed_env, cur_archive
+
+
+def stage_two_workdirs_and_skills(root: Path, env: dict[str, str]) -> tuple[Path, Path, Path]:
+    repo, wt1, wt2 = root / "repo-a", root / "wt1", root / "wt2"
+    init_sample_repo(repo, env, {"README.md": "hello\n", "app.txt": "line 1\nline 2\n"})
+
+    # 无宿主环境下 setup 预演、安装、幂等重跑与检查
+    _, dry = run_json(["aigit", "-C", str(repo), "setup", "--dry-run", "--json"], repo, env)
+    check(dry.get("ok") is True and not (repo / ".git" / "aigit").exists(), f"setup --dry-run 不应建中心：{dry}")
+    _, ins1 = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, env)
+    check(ins1.get("ok") is True and ins1.get("role") == "local" and ins1.get("changed") is True, f"首次 setup 失败：{ins1}")
+    _, ins2 = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, env)
+    check(ins2.get("ok") is True and ins2.get("changed") is False, f"二次 setup 应幂等：{ins2}")
+    _, chk = run_json(["aigit", "-C", str(repo), "setup", "--check", "--json"], repo, env)
+    check(chk.get("ok") is True and chk.get("versions", {}).get("consistent") is True, f"setup --check 失败：{chk}")
+    exclude_text = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8") if (repo / ".git" / "info" / "exclude").is_file() else ""
+    check("# aigit-setup start" not in exclude_text, f"无宿主不应写入 setup 忽略块：{exclude_text}")
+
+    # 接入两个工作目录 wt1 与 wt2
+    for wt in (wt1, wt2):
+        _, conn = run_json(["aigit", "-C", str(repo), "connect", str(wt), "--json"], repo, env)
+        check(conn.get("ok") is True and wt.is_dir(), f"connect {wt.name} 失败：{conn}")
+    wait_setup_events(repo, env)
+    _, dirs = run_json(["aigit", "-C", str(repo), "dirs", "--json"], repo, env)
+    dir_set = {os.path.realpath(d["dir"]) for d in dirs.get("dirs", []) if "dir" in d}
+    check({os.path.realpath(wt1), os.path.realpath(wt2)}.issubset(dir_set), f"dirs 未包含两工作目录：{dirs}")
+
+    # 无宿主下新建 .agents/skills/demo/SKILL.md：Git 与 publish 均可见
+    skill_rel = ".agents/skills/demo/SKILL.md"
+    (wt2 / skill_rel).parent.mkdir(parents=True, exist_ok=True)
+    (wt2 / skill_rel).write_text("# Demo Skill\n", encoding="utf-8")
+    ign = run(["git", "-C", str(wt2), "check-ignore", "-q", "--", skill_rel], wt2, env, ok=False)
+    check(ign.returncode != 0, f"无宿主时 {skill_rel} 不应被 git 忽略")
+    gst = run(["git", "-C", str(wt2), "status", "--porcelain", "--untracked-files=all"], wt2, env).stdout
+    check(skill_rel in gst, f"git status 应看见 {skill_rel}：{gst}")
+
+    # 两工作目录并行编辑、冲突早发现、落地与撤回
+    (wt2 / "app.txt").write_text("from wt2\nline 2\n", encoding="utf-8")
+    _, pub_w = run_json(["aigit", "-C", str(wt2), "publish", "--json"], wt2, env)
+    pub_oid = pub_w.get("published")
+    check(pub_w.get("ok") is True and isinstance(pub_oid, str), f"wt2 publish 失败：{pub_w}")
+    tree_files = run(["git", "-C", str(wt2), "ls-tree", "-r", "--name-only", pub_oid], wt2, env).stdout.splitlines()
+    check(skill_rel in tree_files, f"publish 快照应包含 {skill_rel}：{tree_files}")
+
+    (wt1 / "app.txt").write_text("from wt1\nline 2\n", encoding="utf-8")
+    run_json(["aigit", "-C", str(wt1), "publish", "--json"], wt1, env)
+    _, st = run_json(["aigit", "-C", str(wt1), "status", "--no-plugins", "--json"], wt1, env)
+    conflicts = st.get("status", {}).get("conflicts", [])
+    check(any("app.txt" in c.get("paths", []) for c in conflicts), f"两目录同改 app.txt 应早发现冲突：{conflicts}")
+
+    _, landed = run_json(["aigit", "-C", str(wt2), "land", "-m", "land wt2 skill and app", "--json"], wt2, env)
+    land_oid = landed.get("entry", {}).get("candidate")
+    check(landed.get("ok") is True and landed.get("entry", {}).get("state") == "landed" and land_oid, f"wt2 落地失败：{landed}")
+    check("from wt2" in run(["git", "-C", str(repo), "show", f"{land_oid}:app.txt"], repo, env).stdout, "主干未含 wt2 修改")
+    check("from wt2" in (repo / "app.txt").read_text(encoding="utf-8"), "主检出 main 分支未随落地对齐")
+
+    _, rev = run_json(["aigit", "-C", str(wt2), "revert", land_oid, "--json"], wt2, env)
+    rev_oid = rev.get("entry", {}).get("candidate")
+    check(rev.get("ok") is True and rev.get("entry", {}).get("state") == "landed" and rev_oid, f"撤回落地失败：{rev}")
+    check("line 1" in run(["git", "-C", str(repo), "show", f"{rev_oid}:app.txt"], repo, env).stdout, "撤回后主干应恢复 app.txt")
+    check("line 1" in (repo / "app.txt").read_text(encoding="utf-8"), "撤回后主检出 main 应恢复 app.txt")
+    run_json(["aigit", "-C", str(wt1), "abandon", "--json"], wt1, env)
+    run_json(["aigit", "-C", str(wt1), "sync", "--json"], wt1, env)
+    return repo, wt1, wt2
+
+
+def stage_mount_standalone_demo(root: Path, repo: Path, wt1: Path, wt2: Path, adapter_src: Path, env: dict[str, str]) -> Path:
+    ext_dir = root / "ext-hosts"
+    ext_dir.mkdir()
+    demo_bin = ext_dir / "aigit-agent-demo"
+    shutil.copy2(adapter_src, demo_bin)
+    demo_bin.chmod(0o755)
+
+    # 失败对照：未登记时 --host demo 必须明确拒绝
+    rc_unreg, unreg = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env, ok=False)
+    check(rc_unreg != 0 and unreg.get("error") == "host_not_registered", f"未登记 demo 应报 host_not_registered：{unreg}")
+
+    # 显式登记独立适配器 -> 单家预演 -> 整套 setup 安装 -> 幂等检查 -> 最小 hook 连通
+    run(["git", "-C", str(repo), "config", "--local", "aigit-agent.host.demo.path", str(demo_bin)], repo, env)
+    _, dry = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--dry-run", "--json"], repo, env)
+    check(dry.get("ok") is True and all(not (d / ".demo-host").exists() for d in (repo, wt1, wt2)), f"demo 预演不应写盘：{dry}")
+    _, ins = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, env)
+    check(ins.get("ok") is True, f"接入 demo 后 setup 失败：{ins}")
+    for d in (repo, wt1, wt2):
+        cfg = json.loads((d / ".demo-host" / "aigit-agent.json").read_text(encoding="utf-8"))
+        check(cfg.get("program") == str(demo_bin), f"{d} 的 demo 配置未指向绝对路径：{cfg}")
+    _, rerun = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env)
+    check(rerun.get("ok") is True and rerun.get("changed") is False, f"demo 重跑应幂等：{rerun}")
+    _, chk = run_json(["aigit", "-C", str(repo), "setup", "--check", "--json"], repo, env)
+    demo_entry = next((h for h in chk.get("hosts", []) if h.get("name") == "demo"), None)
+    check(chk.get("ok") is True and demo_entry and demo_entry.get("external") is True and demo_entry.get("installed") is True, f"check 未报出外部 demo：{chk}")
+
+    # 最小真实连通确认（不重复 demo 自身单测矩阵）
+    run([str(demo_bin), "hook", "session_start"], wt2, env, inp=json.dumps({
+        "hook": "session_start", "session": "walk-s1", "cwd": str(wt2), "source": "startup",
+    }))
+    _, ag_st = run_json(["aigit", "-C", str(wt2), "agent", "status", "--json"], wt2, env)
+    wt2_real = os.path.realpath(wt2)
+    matched = [d for d in ag_st.get("dirs", []) if os.path.realpath(d.get("dir", "")) == wt2_real]
+    check(matched and matched[0].get("session") == "walk-s1", f"已装 aigit-agent 未记录 demo 会话：{ag_st}")
+
+    # 保留手编配置与用户文件 + 单家卸载对照
+    user_note = wt2 / ".demo-host" / "user-note.txt"
+    user_note.write_text("keep-demo-note\n", encoding="utf-8")
+    edited_cfg = wt1 / ".demo-host" / "aigit-agent.json"
+    edited_text = '{"managed_by":"aigit-agent-demo","user_custom":true}\n'
+    edited_cfg.write_text(edited_text, encoding="utf-8")
+    rc_ow, ow = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env, ok=False)
+    check(rc_ow != 0 and edited_cfg.read_text(encoding="utf-8") == edited_text, f"demo 不得覆盖手编配置：{ow}")
+    _, rm_dry = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--host", "demo", "--dry-run", "--json"], repo, env)
+    check(rm_dry.get("ok") is True and (wt2 / ".demo-host" / "aigit-agent.json").is_file(), f"卸载预演不应删除文件：{rm_dry}")
+    _, rm = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--host", "demo", "--json"], repo, env)
+    check(rm.get("ok") is True and not (wt2 / ".demo-host" / "aigit-agent.json").exists(), f"单家卸载未清理 wt2 独占文件：{rm}")
+    check(user_note.read_text(encoding="utf-8") == "keep-demo-note\n", "单家卸载不应删同目录用户文件")
+    check(edited_cfg.read_text(encoding="utf-8") == edited_text, "单家卸载必须保留手编配置")
+    reg = run(["git", "-C", str(repo), "config", "--local", "--get", "aigit-agent.host.demo.path"], repo, env).stdout.strip()
+    check(reg == str(demo_bin), f"单家卸载不应清除用户登记：{reg}")
+    _, ag_after = run_json(["aigit", "-C", str(repo), "agent", "status", "--json"], repo, env)
+    check(ag_after.get("installed") is True, f"单家卸载不应撤掉仓库级 agent 插件：{ag_after}")
+
+    # 清理手编冲突后重新装回 demo，供后续退回阶段验证 --check
+    edited_cfg.unlink()
+    _, reinstall_demo = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env)
+    check(reinstall_demo.get("ok") is True, f"重新接入 demo 失败：{reinstall_demo}")
+    return demo_bin
+
+
+def write_offline_mock_hosts(fakehost: Path, expected_hosts_dir: Path, log_file: Path) -> None:
+    fakehost.mkdir(parents=True)
+    claude = fakehost / "claude"
+    claude.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+f = Path(".claude/settings.json")
+if args[:2] == ["plugin", "list"]:
+    if f.is_file():
+        d = json.loads(f.read_text(encoding="utf-8"))
+        if d.get("enabledPlugins", {{}}).get("aigit-agent@aigit") is True:
+            print(json.dumps([{{"id": "aigit-agent@aigit", "scope": "project", "enabled": True, "projectPath": os.getcwd()}}]))
+            sys.exit(0)
+    print("[]")
+elif args[:2] == ["plugin", "install"]:
+    mp = args[args.index("--marketplace") + 1] if "--marketplace" in args else ""
+    Path({str(log_file)!r}).write_text(mp + "\\n", encoding="utf-8")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    d = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {{}}
+    d.setdefault("enabledPlugins", {{}})["aigit-agent@aigit"] = True
+    f.write_text(json.dumps(d, separators=(",", ":")) + "\\n", encoding="utf-8")
+    print('{{"outcome":"ok"}}')
+elif args[:2] == ["plugin", "uninstall"]:
+    if f.is_file():
+        d = json.loads(f.read_text(encoding="utf-8"))
+        ep = d.get("enabledPlugins")
+        if isinstance(ep, dict):
+            ep.pop("aigit-agent@aigit", None)
+        f.write_text(json.dumps(d, separators=(",", ":")) + "\\n", encoding="utf-8")
+    print('{{"outcome":"ok"}}')
+else:
+    sys.exit(1)
+""", encoding="utf-8")
+    claude.chmod(0o755)
+    agy = fakehost / "agy"
+    agy.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+    agy.chmod(0o755)
+    check(expected_hosts_dir.is_dir(), f"缺少安装包宿主目录：{expected_hosts_dir}")
+
+
+def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, base_env: dict[str, str]) -> None:
+    fakehost, mp_log = root / "fakehost", root / "claude-marketplace.log"
+    write_offline_mock_hosts(fakehost, prefix / "current" / "hosts", mp_log)
+    host_env = dict(base_env, PATH=f"{prefix / 'current' / 'bin'}{os.pathsep}{fakehost}{os.pathsep}{sysbin}")
+    repo, wt_pure, wt_edited = root / "repo-hosts", root / "wt-pure", root / "wt-edited"
+    init_sample_repo(repo, host_env, {"README.md": "hosts\n"})
+
+    _, ins = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, host_env)
+    check(ins.get("ok") is True, f"隔离假宿主下 setup 失败：{ins}")
+    used_mp = os.path.realpath(mp_log.read_text(encoding="utf-8").strip())
+    want_mp = os.path.realpath(prefix / "current" / "hosts" / "claude")
+    check(used_mp == want_mp, f"setup 未使用安装包内 hosts/claude：实际 {used_mp}，期望 {want_mp}")
+
+    for wt in (wt_pure, wt_edited):
+        run_json(["aigit", "-C", str(repo), "connect", str(wt), "--json"], repo, host_env)
+    wait_setup_events(repo, host_env)
+    for wt in (wt_pure, wt_edited):
+        check((wt / ".claude" / "settings.json").is_file(), f"dir_connected 应自动装好 {wt}/.claude/settings.json")
+        check((wt / ".agents" / "plugins" / "aigit-agent" / "hooks.json").is_file(), f"dir_connected 应自动装好 {wt} agy 插件")
+
+    # 即使有精确宿主忽略规则，用户技能仍可见
+    skill = ".agents/skills/demo/SKILL.md"
+    (repo / skill).parent.mkdir(parents=True, exist_ok=True)
+    (repo / skill).write_text("# skill with hosts\n", encoding="utf-8")
+    check(run(["git", "-C", str(repo), "check-ignore", "-q", "--", skill], repo, host_env, ok=False).returncode != 0, "精确忽略规则下技能仍应可见")
+
+    # 在 wt-edited 手改配置并放置用户文件，wt-pure 保持纯生成
+    mixed = '{"enabledPlugins":{"aigit-agent@aigit":true},"permissions":{"allow":["Bash(ls)"]}}\n'
+    (wt_edited / ".claude" / "settings.json").write_text(mixed, encoding="utf-8")
+    user_md = wt_edited / ".agents" / "plugins" / "aigit-agent" / "user-notes.md"
+    user_md.write_text("keep-me\n", encoding="utf-8")
+
+    expire = "now" if sys.platform.startswith("linux") else "0s"
+    if sys.platform.startswith("linux"):
+        _, pr_dry = run_json(["aigit", "-C", str(repo), "disk", "prune", "-n", "--expire", expire, "--json"], repo, host_env)
+        by_name = {Path(d["dir"]).name: d for d in pr_dry.get("dirs", []) if "dir" in d}
+        check("wt-pure" in by_name and "wt-edited" in by_name, f"prune -n 缺少目标目录：{pr_dry}")
+        check(by_name["wt-pure"]["verdict"] == "prune", f"纯生成目录预演应可回收：{by_name['wt-pure']}")
+        check(by_name["wt-edited"]["verdict"] == "keep" and by_name["wt-edited"]["reason"] == "generated_unproven", f"手改配置预演应保留：{by_name['wt-edited']}")
+        unproven = {u.get("path"): u.get("why") for u in by_name["wt-edited"].get("unproven", []) if isinstance(u, dict)}
+        check(unproven.get(".claude/settings.json") == "changed", f"手改配置应标为 changed：{by_name['wt-edited']}")
+        check(unproven.get(".agents/plugins/aigit-agent/user-notes.md") == "unrecorded", f"额外用户文件应标为 unrecorded：{by_name['wt-edited']}")
+        _, pr_real = run_json(["aigit", "-C", str(repo), "disk", "prune", "--expire", expire, "--json"], repo, host_env)
+        by_real = {Path(d["dir"]).name: d for d in pr_real.get("dirs", []) if "dir" in d}
+        check(by_real["wt-pure"]["pruned"] is True and not wt_pure.exists(), f"纯生成目录实跑应回收：{by_real['wt-pure']}")
+        check(by_real["wt-edited"]["verdict"] == "keep" and wt_edited.exists(), f"手改配置实跑应保留：{by_real['wt-edited']}")
+        check((wt_edited / ".claude" / "settings.json").read_text(encoding="utf-8") == mixed, "prune 不得改动或删掉手编配置")
+
+    # 卸载：保留手编配置里的用户键和用户文件，清理从零创建的纯生成物
+    _, rm = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--json"], repo, host_env)
+    check(rm.get("ok") is True, f"repo-hosts setup --remove 失败：{rm}")
+    after_cfg = json.loads((wt_edited / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    check(after_cfg.get("permissions") == {"allow": ["Bash(ls)"]}, f"卸载后手编配置用户键丢失：{after_cfg}")
+    check("aigit-agent@aigit" not in after_cfg.get("enabledPlugins", {}), f"卸载应去掉插件键：{after_cfg}")
+    check(user_md.read_text(encoding="utf-8") == "keep-me\n", "卸载不应删掉插件目录里的用户文件")
+    check(not (repo / ".claude").exists(), "未改动且从零创建的 repo-hosts/.claude 应已清理")
+
+
+def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archive: Path, repo_a: Path, demo_bin: Path, env: dict[str, str]) -> None:
+    bin_marker = str(prefix / "current" / "bin")
+    # 1. 同版本幂等重装 & --from + --force 覆盖重装
+    r_same = run(["sh", str(INSTALL_SH)], root, env)
+    check("已是当前版本" in r_same.stdout and os.readlink(prefix / "current") == CUR_VER, f"同版本重装应幂等：{r_same.stdout}")
+    r_force = run(["sh", str(INSTALL_SH), "--from", str(cur_archive), "--force"], root, env)
+    check(os.readlink(prefix / "current") == CUR_VER and (prefix / "current" / "bin" / EXTRA_CUR_BIN).is_file(), f"--from --force 重装失败：{r_force.stdout}")
+
+    # 2. --rollback 预演与实跑（从 0.3.0 退回 0.2.9，换下 aigit-web，不删 0.3.0 目录）
+    r_rb_dry = run(["sh", str(INSTALL_SH), "--rollback", "--dry-run"], root, env)
+    check("[dry-run]" in r_rb_dry.stdout and os.readlink(prefix / "current") == CUR_VER, f"--rollback --dry-run 不应切换：{r_rb_dry.stdout}")
+    r_rb = run(["sh", str(INSTALL_SH), "--rollback"], root, env)
+    check(os.readlink(prefix / "current") == OLD_VER, f"退回后 current 应指向 {OLD_VER}：{r_rb.stdout}")
+    check((prefix / "current" / "RELEASE.txt").read_text(encoding="utf-8").splitlines()[0] == f"aigit {OLD_VER}", "退回后 RELEASE.txt 不符")
+    check(not (prefix / "current" / "bin" / EXTRA_CUR_BIN).exists(), "退回 0.2.9 后 current/bin 不应残留 aigit-web")
+    check(EXTRA_CUR_BIN in r_rb.stdout and "未留在 current/bin" in r_rb.stdout, f"退回应报告已换下 {EXTRA_CUR_BIN}：{r_rb.stdout}")
+    check((prefix / CUR_VER / "bin" / "aigit").is_file(), "退回不应删除 0.3.0 版本目录")
+
+    # 3. 退回后程序仍能正常检查并操作既有中心与 demo 登记
+    _, chk_old = run_json(["aigit", "-C", str(repo_a), "setup", "--check", "--json"], repo_a, env)
+    check(chk_old.get("ok") is True, f"退回 0.2.9 后既有仓库 setup --check 失败：{chk_old}")
+    _, st_old = run_json(["aigit", "-C", str(repo_a), "status", "--no-plugins", "--json"], repo_a, env)
+    check(st_old.get("ok") is True, f"退回 0.2.9 后 aigit status 失败：{st_old}")
+
+    # 4. 失败对照：没有更早版本时再次 --rollback 报错；随后 --version 0.3.0 直接切回
+    r_rb2 = run(["sh", str(INSTALL_SH), "--rollback"], root, env, ok=False)
+    check(r_rb2.returncode != 0 and os.readlink(prefix / "current") == OLD_VER, f"无更早版本时 --rollback 应失败：{r_rb2.stderr}")
+    r_back = run(["sh", str(INSTALL_SH), "--version", CUR_VER], root, env)
+    check("已切换到已安装版本" in r_back.stdout and os.readlink(prefix / "current") == CUR_VER, f"切回 0.3.0 失败：{r_back.stdout}")
+    check((prefix / "current" / "bin" / EXTRA_CUR_BIN).is_file(), "切回 0.3.0 后 aigit-web 应恢复")
+
+    # 5. --keep 1 清理多余旧版、PATH 启动文件无重复行、全套卸载保留 demo 登记与中心
+    r_keep = run(["sh", str(INSTALL_SH), "--version", CUR_VER, "--force", "--keep", "1"], root, env)
+    check(not (prefix / OLD_VER).exists() and os.readlink(prefix / "current") == CUR_VER, f"--keep 1 未清理旧版目录：{r_keep.stdout}")
+    for rc in (home / ".bashrc", home / ".profile"):
+        lines = [ln for ln in rc.read_text(encoding="utf-8").splitlines() if bin_marker in ln]
+        check(len(lines) == 1, f"重装与退回后 {rc.name} PATH 行重复：{lines}")
+    _, full_rm = run_json(["aigit", "-C", str(repo_a), "setup", "--remove", "--json"], repo_a, env)
+    check(full_rm.get("ok") is True and (repo_a / ".git" / "aigit").is_dir(), f"setup --remove 应成功且默认保留中心：{full_rm}")
+    reg = run(["git", "-C", str(repo_a), "config", "--local", "--get", "aigit-agent.host.demo.path"], repo_a, env).stdout.strip()
+    check(reg == str(demo_bin), f"全套 setup --remove 仍应保留用户登记：{reg}")
+
+
+def resolve_bin_dir(opt: str | None) -> Path:
+    if opt:
+        return Path(opt).resolve()
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    return (Path(target_dir) / "debug" if target_dir else REPO_ROOT / "target" / "debug").resolve()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Offline new-user release walkthrough for aigit.")
+    ap.add_argument("--bin-dir", help="Prebuilt binary directory (default: $CARGO_TARGET_DIR/debug or target/debug)")
+    ap.add_argument("--adapter", default=str(DEFAULT_ADAPTER), help="Path to standalone aigit-agent-demo")
+    ap.add_argument("--keep-temp", action="store_true", help="Keep temporary sandbox directory on exit")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON report")
+    opts = ap.parse_args()
+
+    bin_dir, adapter = resolve_bin_dir(opts.bin_dir), Path(opts.adapter).resolve()
+    missing = [b for b in ALL_CUR_BINS if not ((bin_dir / b).is_file() and os.access(bin_dir / b, os.X_OK))]
+    if missing:
+        sys.stderr.write(f"walkthrough: {bin_dir} 缺少可执行文件：{', '.join(missing)}\n")
+        return 2
+    if not (adapter.is_file() and os.access(adapter, os.X_OK)):
+        sys.stderr.write(f"walkthrough: 独立适配器不可执行或不存在：{adapter}\n")
+        return 2
+
+    target = detect_target()
+    root = Path(tempfile.mkdtemp(prefix="aigit-release-walkthrough-")).resolve()
+    steps: list[str] = []
+    try:
+        home, prefix, releases, sysbin, base_env = build_sandbox(root)
+        installed_env, cur_archive = stage_install_and_failures(root, home, prefix, releases, sysbin, bin_dir, target, base_env)
+        steps.append("install_failures_dry_run_upgrade_path")
+        repo_a, wt1, wt2 = stage_two_workdirs_and_skills(root, installed_env)
+        steps.append("two_workdirs_no_host_skills_conflict_land_revert")
+        demo_bin = stage_mount_standalone_demo(root, repo_a, wt1, wt2, adapter, installed_env)
+        steps.append("mount_standalone_demo_protect_hand_edited_and_uninstall")
+        stage_hand_edited_config_and_prune(root, prefix, sysbin, base_env)
+        steps.append("packaged_hosts_hand_edited_config_prune_and_remove")
+        stage_reinstall_and_rollback(root, home, prefix, cur_archive, repo_a, demo_bin, installed_env)
+        steps.append("reinstall_force_rollback_switch_back_and_full_remove")
+    except WalkthroughError as err:
+        report = {
+            "ok": False, "target": target, "bin_dir": str(bin_dir), "steps": steps,
+            "error": str(err), "proof_boundaries": PROOF_BOUNDARIES,
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2) if opts.as_json else f"walkthrough FAILED: {err}",
+              file=sys.stdout if opts.as_json else sys.stderr)
+        return 1
+    finally:
+        if opts.keep_temp:
+            sys.stderr.write(f"walkthrough kept temp dir: {root}\n")
+        else:
+            shutil.rmtree(root, ignore_errors=True)
+
+    report = {
+        "ok": True, "target": target, "bin_dir": str(bin_dir),
+        "versions": {"old": OLD_VER, "current": CUR_VER},
+        "steps": steps, "proof_boundaries": PROOF_BOUNDARIES,
+    }
+    if opts.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"walkthrough OK ({len(steps)} stages, target={target}): {', '.join(steps)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
