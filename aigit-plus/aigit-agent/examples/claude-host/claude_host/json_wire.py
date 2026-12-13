@@ -5,6 +5,7 @@ import math
 import os
 import queue
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -56,6 +57,39 @@ def encode_json_line(obj: dict) -> bytes:
     if len(raw) > MAX_FRAME:
         raise OSError(f"JSON 帧超过 {MAX_FRAME} 字节上限")
     return raw
+
+
+def read_regular_bytes(path: str, max_bytes: int = 1024 * 1024) -> tuple[bytes | None, str | None]:
+    if "\0" in path:
+        return None, "路径含非法空字符"
+    try:
+        st = os.lstat(path)
+    except OSError as err:
+        return None, str(err)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, "不是普通文件（符号链接或非普通文件）"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as err:
+        return None, str(err)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, "不是普通文件"
+        if fst.st_size > max_bytes:
+            return None, f"超过只读核对上限（{max_bytes} 字节）"
+        chunks, total = [], 0
+        while chunk := os.read(fd, min(65536, max_bytes - total + 1)):
+            total += len(chunk)
+            if total > max_bytes:
+                return None, f"超过只读核对上限（{max_bytes} 字节）"
+            chunks.append(chunk)
+        return b"".join(chunks), None
+    except OSError as err:
+        return None, str(err)
+    finally:
+        os.close(fd)
 
 
 def read_stdin_json(stream=None) -> tuple[dict | None, str | None]:
@@ -268,15 +302,75 @@ def _confirm_receipt(proc, reader, stderr_th, ack_timeout: float) -> int:
     return code
 
 
+def _read_final_reply(
+    proc,
+    reader: BoundedLineReader,
+    stderr_box: list[bytes],
+    stderr_th: threading.Thread,
+    w_th: threading.Thread | None,
+    resp_timeout: float,
+    ack_timeout: float,
+    declared_lookups: set[str],
+    lookup_handlers: dict,
+) -> tuple[dict | None, threading.Thread | None, int]:
+    seen_lookups: set[str] = set()
+    while True:
+        resp, err, kill_flag = reader.read_v1_object(resp_timeout, "读取底座回复")
+        if err or resp is None:
+            finish_proc(proc, reader, stderr_th, w_th, kill_tree=kill_flag, wait_secs=1.0)
+            sys.stderr.write(f"{HOST_ID}: {err}\n")
+            return None, w_th, 1
+        if resp["ok"] is not True:
+            code = finish_proc(proc, reader, stderr_th, w_th, wait_secs=2.0)
+            raw_msg = resp.get("message")
+            detail = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else (b"".join(stderr_box).decode("utf-8", errors="replace").strip() or "底座返回失败")
+            sys.stderr.write(f"{HOST_ID}: {detail}\n")
+            return None, w_th, code if code != 0 else 1
+        if "lookup" not in resp:
+            return resp, w_th, 0
+        kind = resp.get("lookup")
+        if "reply" in resp or "ack" in resp or not isinstance(kind, str):
+            finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
+            sys.stderr.write(f"{HOST_ID}: 底座查询帧格式异常：{resp}\n")
+            return None, w_th, 1
+        if kind not in declared_lookups or kind not in lookup_handlers:
+            finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
+            sys.stderr.write(f"{HOST_ID}: 底座发起未声明或未知的查询：{kind!r}\n")
+            return None, w_th, 1
+        if kind in seen_lookups:
+            finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
+            sys.stderr.write(f"{HOST_ID}: 底座重复发起查询：{kind!r}\n")
+            return None, w_th, 1
+        seen_lookups.add(kind)
+        try:
+            answer_bytes = encode_json_line({
+                "version": PROTOCOL_VERSION,
+                "lookup": kind,
+                "result": lookup_handlers[kind](resp),
+            })
+        except OSError as enc_err:
+            finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
+            sys.stderr.write(f"{HOST_ID}: 编码查询 {kind!r} 答复失败：{enc_err}\n")
+            return None, w_th, 1
+        w_err, w_to, w_th = write_frame_bounded(proc.stdin, answer_bytes, ack_timeout)
+        if w_err or w_to:
+            finish_proc(proc, reader, stderr_th, w_th, kill_tree=True)
+            sys.stderr.write(f"{HOST_ID}: 发送查询 {kind!r} 答复失败：{w_err}\n")
+            return None, w_th, 1
+
+
 def exchange_with_base(
     agent_bin: str, self_program: str, workdir: str, hook_name: str, hook_input: dict,
-    render_fn, out_stream=None,
+    render_fn, out_stream=None, lookup_handlers=None,
 ) -> int:
     timeouts = resolve_timeouts(hook_input["event"]["moment"])
     if isinstance(timeouts, str):
         sys.stderr.write(f"{HOST_ID}: {timeouts}\n")
         return 1
     resp1_timeout, ack_timeout = timeouts
+    raw_lookups = hook_input.get("lookups")
+    declared_lookups = {x for x in raw_lookups if isinstance(x, str)} if isinstance(raw_lookups, list) else set()
+    handlers = lookup_handlers or {}
     try:
         req_bytes = encode_json_line(hook_input)
         popen_kw = {"start_new_session": True} if os.name == "posix" else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
@@ -294,17 +388,12 @@ def exchange_with_base(
         sys.stderr.write(f"{HOST_ID}: 向底座发送事件失败：{w_err}\n")
         return 1
 
-    resp1, err, kill1 = reader.read_v1_object(resp1_timeout, "读取底座回复")
-    if err or resp1 is None:
-        finish_proc(proc, reader, stderr_th, w_th, kill_tree=kill1, wait_secs=1.0)
-        sys.stderr.write(f"{HOST_ID}: {err}\n")
-        return 1
-    if resp1["ok"] is not True:
-        code = finish_proc(proc, reader, stderr_th, w_th, wait_secs=2.0)
-        raw_msg = resp1.get("message")
-        detail = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else (b"".join(stderr_box).decode("utf-8", errors="replace").strip() or "底座返回失败")
-        sys.stderr.write(f"{HOST_ID}: {detail}\n")
-        return code if code != 0 else 1
+    resp1, w_th, err_code = _read_final_reply(
+        proc, reader, stderr_box, stderr_th, w_th,
+        resp1_timeout, ack_timeout, declared_lookups, handlers,
+    )
+    if resp1 is None:
+        return err_code
 
     native_bytes, ack, render_err = render_fn(hook_name, resp1, hook_input["replies"])
     if render_err is not None or native_bytes is None:

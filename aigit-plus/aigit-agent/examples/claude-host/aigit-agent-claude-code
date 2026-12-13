@@ -3,7 +3,7 @@
 
 Distribute this executable together with its sibling `claude_host/` package.
 Subcommands:
-  setup              Read-only `.claude/settings.json` verifier (scope=project, wake=false, zero writes)
+  setup              Read-only project settings verifier (scope=project, wake=false, zero writes)
   hook [<HookName>]  Claude Code 9-hook JSON <-> aigit-agent host hook v1 bridge with receipt safety
   wake               Explicitly reports wake=false (no real host connections)
 """
@@ -12,13 +12,13 @@ import os
 import shutil
 import sys
 
+sys.dont_write_bytecode = True
 _LIB_DIR = os.path.dirname(os.path.realpath(__file__))
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 from claude_host import HOST_ID
-from claude_host.hooks import cmd_hook, render_claude_reply
-from claude_host.json_wire import exchange_with_base as _exchange_with_base
+from claude_host.hooks import cmd_hook
 from claude_host.setup_check import cmd_setup, cmd_wake
 
 
@@ -30,10 +30,6 @@ def resolve_self_path() -> str:
         return os.path.abspath(argv0)
     found = shutil.which(argv0)
     return os.path.abspath(found) if found else os.path.abspath(argv0)
-
-
-def exchange_with_base(agent_bin: str, self_program: str, workdir: str, hook_name: str, hook_input: dict, out_stream=None) -> int:
-    return _exchange_with_base(agent_bin, self_program, workdir, hook_name, hook_input, render_claude_reply, out_stream=out_stream)
 
 
 def main() -> int:

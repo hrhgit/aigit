@@ -15,11 +15,12 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 | 路径 | 用途 |
 |---|---|
 | `aigit-agent-claude-code` | 可执行入口（`chmod +x`），调度 `setup`、`hook`、`wake` |
-| `claude_host/json_wire.py` | 严格 JSON（拒重复键与 `NaN`/`Infinity`）、限时读写管道、进程组强杀与回执确认 |
-| `claude_host/hooks.py` | 9 个 Claude Code hook 译为 v1 单帧请求、普通 `PreToolUse` 短路与原生回复渲染 |
+| `claude_host/json_wire.py` | 严格 JSON（拒重复键与 `NaN`/`Infinity`）、普通文件限时安全读取、双向查询循环、进程组强杀与回执确认 |
+| `claude_host/lineage.py` | 按需读取同会话子任务 `agent-<id>.meta.json`（上限 64 KiB、拒软链与特殊文件、不上传原始元数据） |
+| `claude_host/hooks.py` | 9 个 Claude Code hook 译为 v1 请求（有子任务时声明 `lookups:["lineage"]`）、普通 `PreToolUse` 短路与原生回复渲染 |
 | `claude_host/setup_check.py` | 合并核对项目与本地设置，只读 `setup` 与 `wake=false` |
 | `claude_host/hook_command.py` | 识别直接调用适配器的命令与参数，不执行配置中的命令 |
-| `test_claude_host.py` / `test_claude_setup.py` / `test_claude_wire_safety.py` | 不连接真实宿主的离线 Python 单元测试 |
+| `test_claude_*.py` | 不连接真实宿主的离线 Python 单元测试（含 `test_claude_lineage.py` 按需父子查询测试） |
 | `smoke.py` | 复制独立运行包到临时目录，对预构建二进制做双模式端到端烟测 |
 
 ## 边界与能力声明
@@ -30,6 +31,7 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
   - 9 个事件仍存在或有残留条目时：`remove_plan` 报 `installed: true`，`remove` 返回 `ok: false`（绝不谎报已卸载），须先手动清理后再执行 `--remove`。
   - 符号链接、损坏 JSON、重复键、`NaN` 或畸形 `hooks` 结构时：所有 `setup` 操作均返回 `ok: false` 并给手动修复提示。
 - **严格 9 个 Hook**：仅覆盖 `SessionStart`、`SessionEnd`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`、`StopFailure`、`SubagentStop`；未知 hook（如 `PostToolBatch`、`Notification`、`SubagentStart`）或参数冲突明确报错退出，绝不静默当 `nothing`。普通非占位 `PreToolUse`（`Read`/`Edit`/`Grep`/`Glob` 等）在严格 JSON 与字段校验后零底座进程短路退出 `0`。
+- **按需子任务父子关系查询（`lookups: ["lineage"]`）**：仅在带 `agent_id` 的 hook 上声明 `lookups: ["lineage"]`，主会话和短路 `PreToolUse` 保持原状、不声明也不读盘。仅当底座在同一管道发起 `{"version":1,"ok":true,"lookup":"lineage"}` 时，才校验 `transcript_path` 与当前 `session_id` 一致并只读 `<session_id>/subagents/agent-<agent_id>.meta.json`（上限 64 KiB，拒绝软链、目录、FIFO 等非普通文件）；证据明确时仅回 `{"parent":"..."}` 或 `{"parent_is_root":true}`，其余缺失、跨会话、畸形或不明确情形一律回 `result: null`（不猜测、不上传原始元数据）。遇到未知/未声明查询、重复查询或查询版本不匹配时明确报错且不确认回执。
 - **帧安全与先写出后回执**：读写管道均限时且以独立进程组启动，写大帧底座不读或子进程后代继承管道超时时直接杀整组进程并快速退出；拒绝重复键、`NaN`/`Infinity`、超 4 MiB、错误类型及缺 `\n` 残缺帧；`ack: true` 时先完整写出 Claude Code 原生 JSON 并 `flush`，再发 `{"version":1,"written":true}\n`，未能写全或异常时绝不确认并返回非零。
 
 ## 独立安装、升级与卸载（临时隔离仓库示例）

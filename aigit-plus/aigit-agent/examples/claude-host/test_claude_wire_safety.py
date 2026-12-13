@@ -11,8 +11,6 @@ Covers:
 All tests use isolated temp directories and mock base processes (no real host).
 """
 
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -26,6 +24,8 @@ import time
 import unittest
 from pathlib import Path
 
+from claude_host.hooks import render_claude_reply
+from claude_host.json_wire import exchange_with_base
 from test_claude_host import ADAPTER, make_env, run_cmd, write_exec
 
 WIRE_MOCK = """#!/usr/bin/env python3
@@ -120,15 +120,6 @@ if cfg.get("read_ack"):
     record("sent_resp2")
 sys.exit(cfg.get("exit_code", 0))
 """
-
-
-def load_adapter_module():
-    loader = importlib.machinery.SourceFileLoader("aigit_agent_claude_code_mod", str(ADAPTER))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
 
 
 class PartialFailStream:
@@ -271,7 +262,6 @@ class ClaudeHostWireSafetyTests(unittest.TestCase):
                 self.assertIs(ev["msg"]["written"], False, f"must never confirm written:true on broken pipe: {ev}")
 
     def test_partial_short_write_never_confirms_in_process(self):
-        mod = load_adapter_module()
         env, ev_log = self._wire_env({
             "mode": "normal",
             "resp1": {"version": 1, "ok": True, "ack": True, "reply": {"kind": "continue", "reason": "短写测试"}},
@@ -290,8 +280,8 @@ class ClaudeHostWireSafetyTests(unittest.TestCase):
                 "wake_witness": {"kind": "keep"},
             }
             partial = PartialFailStream()
-            code = mod.exchange_with_base(
-                env["AIGIT_AGENT_BIN"], str(ADAPTER), str(self.wd), "Stop", hook_input, out_stream=partial,
+            code = exchange_with_base(
+                env["AIGIT_AGENT_BIN"], str(ADAPTER), str(self.wd), "Stop", hook_input, render_claude_reply, out_stream=partial,
             )
             self.assertNotEqual(code, 0)
             self.assertGreaterEqual(partial.calls, 2)

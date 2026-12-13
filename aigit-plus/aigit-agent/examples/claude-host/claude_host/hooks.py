@@ -6,6 +6,7 @@ import sys
 
 from . import HOOK_MOMENTS, HOST_ID, PROTOCOL_VERSION, WAKE_CAPS
 from .json_wire import encode_json_line, exchange_with_base, is_strict_int, read_stdin_json
+from .lineage import resolve_claude_lineage
 
 FOREGROUND_HOLD_TOOLS = frozenset({"Bash", "PowerShell", "MultiEdit", "REPL"})
 BACKGROUND_TOOLS = frozenset({"Monitor"})
@@ -408,6 +409,8 @@ def build_hook_request(hook_name: str, payload: dict) -> tuple[dict | None, str 
         "wake": WAKE_CAPS,
         "wake_witness": {"kind": "keep"},
     }
+    if subagent is not None:
+        req["lookups"] = ["lineage"]
     if hook_name == "SessionStart":
         raw_src = payload.get("source")
         if isinstance(raw_src, str) and raw_src.strip():
@@ -480,4 +483,12 @@ def cmd_hook(args: list[str], self_program: str) -> int:
     if not agent_bin:
         sys.stderr.write(f"{HOST_ID}: 找不到 aigit-agent 可执行文件\n")
         return 1
-    return exchange_with_base(agent_bin, self_program, workdir, hook_name, req, render_claude_reply)
+    lookup_handlers = (
+        {"lineage": lambda _query: resolve_claude_lineage(payload)}
+        if "lineage" in req.get("lookups", ())
+        else None
+    )
+    return exchange_with_base(
+        agent_bin, self_program, workdir, hook_name, req,
+        render_claude_reply, lookup_handlers=lookup_handlers,
+    )

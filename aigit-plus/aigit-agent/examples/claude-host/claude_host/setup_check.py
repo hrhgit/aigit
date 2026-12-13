@@ -6,7 +6,7 @@ import sys
 
 from . import HOST_ID, PROTOCOL_VERSION, SCOPES, SUPPORTED_HOOKS, WAKE_CAPS
 from .hook_command import classify_command
-from .json_wire import encode_json_line, is_v1, read_stdin_json, strict_json_loads, write_all_bytes
+from .json_wire import encode_json_line, is_v1, read_regular_bytes, read_stdin_json, strict_json_loads, write_all_bytes
 
 SETTINGS_REL = os.path.join(".claude", "settings.json")
 LOCAL_SETTINGS_REL = os.path.join(".claude", "settings.local.json")
@@ -17,37 +17,6 @@ PROJECT_SETTINGS_RELS = (
 MAX_SETTINGS_BYTES = 1024 * 1024
 SUPPORTED_SET = frozenset(SUPPORTED_HOOKS)
 CATCH_ALL_MATCHERS = frozenset({"", "*", ".*", "^.*$"})
-
-
-def read_regular_bytes(path: str, max_bytes: int = MAX_SETTINGS_BYTES) -> tuple[bytes | None, str | None]:
-    try:
-        st = os.lstat(path)
-    except OSError as err:
-        return None, str(err)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return None, "不是普通文件（符号链接或非普通文件）"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as err:
-        return None, str(err)
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            return None, "不是普通文件"
-        if fst.st_size > max_bytes:
-            return None, f"超过只读核对上限（{max_bytes} 字节）"
-        chunks, total = [], 0
-        while chunk := os.read(fd, 65536):
-            total += len(chunk)
-            if total > max_bytes:
-                return None, f"超过只读核对上限（{max_bytes} 字节）"
-            chunks.append(chunk)
-        return b"".join(chunks), None
-    except OSError as err:
-        return None, str(err)
-    finally:
-        os.close(fd)
 
 
 def _empty_event_stats() -> dict:
@@ -113,7 +82,7 @@ def _load_project_settings_file(workdir: str, label: str, rel_path: str) -> tupl
     cfg_path = os.path.join(workdir, rel_path)
     if not os.path.lexists(cfg_path):
         return None, None
-    raw, read_err = read_regular_bytes(cfg_path)
+    raw, read_err = read_regular_bytes(cfg_path, MAX_SETTINGS_BYTES)
     if read_err is not None or raw is None:
         return None, f"{label} 不可安全读取：{read_err}"
     try:
