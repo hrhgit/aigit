@@ -282,6 +282,7 @@ fn undelivered(
             "main": note.main(),
             "checking": note.checking(),
             "sent": note.pending.is_some(),
+            "wake_unconfirmed": note.wake_unconfirmed,
         });
         if !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key)) {
             top.push(item.clone());

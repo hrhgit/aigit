@@ -1,10 +1,14 @@
 //! Repository-local host adapters. Selection never starts the selected program.
 
+mod hook;
 mod process;
 mod setup;
+mod wake;
 
+pub use hook::serve;
 pub use process::invoke;
 pub use setup::setup;
+pub(crate) use wake::adapter;
 
 use crate::hosts;
 use aigit_plugin_kit::{git, platform};

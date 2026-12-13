@@ -3,19 +3,20 @@
 use crate::platform::ProcessGroupChild;
 use aigit_plugin_kit::{aigit, fsutil};
 use serde_json::Value;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
+pub(super) const MAX_FRAME: usize = 4 * 1024 * 1024;
 const PARENT: &str = "AIGIT_AGENT_HOST_CALL";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const DIAGNOSTIC_BYTES: u64 = 4096;
 
 struct Response {
     status: ExitStatus,
-    reply: serde_json::Result<Value>,
+    reply: Result<Value, String>,
     stderr: Vec<u8>,
 }
 
@@ -38,6 +39,9 @@ pub fn invoke(program: &Path, op: &str, cwd: &Path, input: &Value) -> Result<Val
     cmd.arg(op).env(PARENT, &call);
     let mut bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
+    if bytes.len() > MAX_FRAME {
+        return Err(format!("{call} 请求超过 {MAX_FRAME} 字节，请分批执行"));
+    }
     super::check_program(program)?;
     let out = exchange(&mut cmd, bytes).map_err(|e| format!("{call}：{e}"))?;
     if !out.status.success() {
@@ -73,9 +77,10 @@ fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Respo
     let mut stderr = child.take_stderr().expect("piped stderr");
     let writer = thread::Builder::new().spawn(move || stdin.write_all(&data))?;
     let reader = thread::Builder::new().spawn(move || {
-        let mut pipe = BufReader::new(stdout);
-        let reply = serde_json::from_reader(&mut pipe);
-        // Even on malformed output, keep draining so the adapter can exit.
+        let mut pipe = stdout;
+        let reply = read_frame(&mut pipe)
+            .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()));
+        // Drain any excess without allocating; the peer may be blocked writing.
         if reply.is_err() {
             let _ = io::copy(&mut pipe, &mut io::sink());
         }
@@ -130,4 +135,32 @@ fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Respo
         reply,
         stderr,
     })
+}
+
+/// Bound the whole stream, including whitespace after the JSON. A limited
+/// deserializer alone would accept valid JSON followed by a truncated suffix.
+pub(super) fn read_frame(input: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    input
+        .take((MAX_FRAME + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_FRAME {
+        return Err(format!("消息超过 {MAX_FRAME} 字节"));
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_bytes_cannot_hide_behind_a_valid_maximum_size_frame() {
+        let mut message = b"{}".to_vec();
+        message.resize(MAX_FRAME, b' ');
+        assert!(read_frame(message.as_slice()).is_ok());
+        message.push(b'!');
+        assert!(read_frame(message.as_slice()).unwrap_err().contains("超过"));
+    }
 }

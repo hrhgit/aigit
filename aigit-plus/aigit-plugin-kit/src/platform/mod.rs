@@ -244,7 +244,7 @@ pub fn file_inode(meta: &Metadata) -> u64 {
 
 /// 现有文件或目录在系统上的稳定身份（Unix 为设备号与 inode，Windows 为卷序列号与文件索引）；
 /// 文件被原子替换时会变化。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     a: u64,
     b: u64,
@@ -257,7 +257,7 @@ impl FileIdentity {
 }
 
 /// 文件或目录的身份、字节长度与修改时间戳，用于零子进程感知配置文件变化。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileStamp {
     pub id: FileIdentity,
     pub len: u64,

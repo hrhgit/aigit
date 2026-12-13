@@ -60,7 +60,7 @@ pub enum Moment {
 /// One call from a host, in the same shape for every host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookEvent {
-    /// "claude", "codex", "agy" or "dsh".
+    /// Host id, either built in or selected in this repository.
     pub host: String,
     pub moment: Moment,
     /// Resolved hook name, including when the host only supplies it via argv.
@@ -79,6 +79,7 @@ pub struct HookEvent {
     /// For `TurnEnd`.
     pub turn_end: Option<TurnEnd>,
     /// The payload as the host sent it.
+    #[serde(default)]
     pub raw: Value,
 }
 
@@ -412,6 +413,15 @@ pub struct WakeCapabilities {
     pub checks_idle: bool,
 }
 
+/// The program that opened a session. This evidence lives inside the base,
+/// separately from the public HookInput wire format.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBinding {
+    pub program: PathBuf,
+    pub stamp: aigit_plugin_kit::platform::FileStamp,
+    pub wake: WakeCapabilities,
+}
+
 /// Normalized, host-neutral facts and per-call capabilities consumed by the core.
 /// Native `raw` payloads stay inside the host adapter (`event.raw == Value::Null`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -434,6 +444,11 @@ pub struct HookInput {
 /// Lazy lookups invoked by the core ONLY when directory state proves an
 /// expensive host query is needed (always called outside the directory lock).
 pub trait HookResolvers {
+    /// Trusted selection made by the base, never deserialized from an event.
+    fn binding(&self) -> Option<&HostBinding> {
+        None
+    }
+
     fn can_resolve_lineage(&self) -> bool {
         false
     }
@@ -500,6 +515,14 @@ pub trait WakeAdapter {
 
 /// Lookup table resolving a stored `session.host` id to its [`WakeAdapter`].
 pub trait WakeRegistry {
+    /// This is a pure lookup. Any filesystem or adapter work belongs in wake().
+    fn bound(&self, host: &str, binding: Option<&HostBinding>) -> Option<Box<dyn WakeAdapter>> {
+        if binding.is_some() {
+            return None;
+        }
+        self.get(host)
+    }
+
     fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>>;
 }
 
@@ -526,7 +549,7 @@ pub fn normalize_reply(reply: &Reply) -> &Reply {
 
 /// One host's adapter.
 pub trait Host {
-    /// "claude", "codex", "agy" or "dsh".
+    /// Host id, either built in or selected in this repository.
     fn name(&self) -> &'static str;
 
     /// Extract structured fields from `payload` without cloning `payload` into
@@ -749,6 +772,9 @@ pub enum WakeOutcome {
     /// reading the reply timed out (`LOCAL_TCP_TIMEOUT`): the host may already
     /// be acting on it, so retries must not deliver the same todos twice.
     Uncertain(String),
+    /// No proof of delivery. Retain for the next normal hook but do not
+    /// issue another automatic wake for these same notes.
+    Unconfirmed(String),
 }
 
 impl From<Result<(), String>> for WakeOutcome {

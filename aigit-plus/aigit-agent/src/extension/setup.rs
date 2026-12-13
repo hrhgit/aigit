@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
-const VERSION: u32 = 1;
+use crate::contract::CONTRACT_VERSION as VERSION;
 
 #[derive(Deserialize)]
 struct Request {
@@ -51,7 +51,7 @@ pub fn setup(input: impl Read, args: &[String]) -> Value {
 fn read_request(input: impl Read) -> Result<Request, String> {
     // Serde also deserializes structs from positional arrays. v1 requires
     // named fields, and parsing directly into Request rejects duplicate keys.
-    let text = std::io::read_to_string(input).map_err(|e| format!("无法读取宿主请求：{e}"))?;
+    let text = process::read_frame(input).map_err(|e| format!("无法读取宿主请求：{e}"))?;
     if !text.trim_start().starts_with('{') {
         return Err("请向 host setup 传入一个 JSON 对象".into());
     }

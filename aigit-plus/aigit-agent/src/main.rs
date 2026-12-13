@@ -22,6 +22,9 @@ fn main() {
     }
     match args.first().map(String::as_str) {
         Some("hook") => std::process::exit(hook(&args[1..])),
+        Some("host") if args.get(1).is_some_and(|op| op == "hook") => {
+            std::process::exit(extension::serve(&args[2..]));
+        }
         Some("host") if args.get(1).is_some_and(|op| op == "setup") => {
             let response = extension::setup(std::io::stdin().lock(), &args[2..]);
             let success = response["ok"] == true;

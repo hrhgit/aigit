@@ -79,6 +79,16 @@ fn generate_token() -> Result<String, String> {
 struct BuiltinWakeRegistry;
 
 impl WakeRegistry for BuiltinWakeRegistry {
+    fn bound(
+        &self,
+        host: &str,
+        binding: Option<&crate::contract::HostBinding>,
+    ) -> Option<Box<dyn WakeAdapter>> {
+        match binding {
+            Some(b) => Some(crate::extension::adapter(host, b)),
+            None => self.get(host),
+        }
+    }
     fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>> {
         hosts::wake_adapter(host)
     }
@@ -111,7 +121,7 @@ fn wake_candidate(
         .session
         .host
         .as_deref()
-        .and_then(|h| registry.get(h))?;
+        .and_then(|h| registry.bound(h, state.session.binding.as_ref()))?;
     let caps = adapter.wake_capabilities();
     if !caps.can_wake || (state.session.idle.is_unconfirmed() && !caps.checks_idle) {
         return None;
@@ -246,7 +256,7 @@ fn run_wake_pass(
         return Ok(PassOutcome::Done(locked));
     };
     let at = now();
-    let Some((picked_idx, text)) = deliver::pick_todos(&locked.state, mains, config.wait, at)
+    let Some((picked_idx, text)) = deliver::pick_wake_todos(&locked.state, mains, config.wait, at)
     else {
         let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
         if locked.state.inbox.wake_dirty || newly_stirred {
@@ -255,14 +265,17 @@ fn run_wake_pass(
         locked.save(true)?;
         return Ok(PassOutcome::Done(locked));
     };
-    let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
     let address = locked.state.session.wake_to.clone();
     let hook_seq_before = locked.state.session.hook_seq;
+    let generation = locked.state.session.session_gen;
     deliver::mark_waking(
         &mut locked.state,
         &picked_idx,
         at.saturating_add(WAKE_INFLIGHT_SECS),
     );
+    // Capture the lease too. Clear + reissue of identical text within a
+    // second has the same fingerprint, but does not own this wake.
+    let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
     locked.save(true)?;
     drop(locked);
 
@@ -278,6 +291,10 @@ fn run_wake_pass(
     });
 
     locked = state::lock(data, dir_str)?;
+    if locked.state.session.session_gen != generation {
+        // An old reply, even for a reused id, proves nothing about a new session.
+        return Ok(PassOutcome::Continue(locked));
+    }
     record_wake_outcome(
         &mut locked.state,
         &session,
@@ -340,8 +357,8 @@ fn record_wake_outcome(
     at: u64,
     wake_res: WakeOutcome,
 ) {
-    deliver::clear_waking(state, picked);
     if state.session.id.as_deref() != Some(session) || state.session.ended.is_some() {
+        deliver::clear_waking(state, picked);
         return;
     }
     match wake_res {
@@ -369,10 +386,18 @@ fn record_wake_outcome(
             }
             state.session.woken = Some(Woken { at, ok: false, why });
         }
+        WakeOutcome::Unconfirmed(why) => {
+            super::handover::defer_picked(state, picked);
+            if state.session.hook_seq == hook_seq_before {
+                state.session.idle = IdleState::Busy;
+            }
+            state.session.woken = Some(Woken { at, ok: false, why });
+        }
         WakeOutcome::Failed(why) => {
             state.session.woken = Some(Woken { at, ok: false, why });
         }
     }
+    deliver::clear_waking(state, picked);
 }
 
 /// Lock and attempt to wake one directory (used by `on-event` after durable marking).
@@ -469,6 +494,20 @@ mod tests {
         assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(true));
         assert_eq!(st.session.idle, IdleState::Busy);
         assert!(st.note(TELL, "k").unwrap().finished());
+    }
+
+    #[test]
+    fn identical_todo_reissued_during_wake_does_not_inherit_the_old_receipt() {
+        let mut state = DirState::fresh("/tmp");
+        state.session.id = Some("s".into());
+        let note = Note::new(TELL, "test", true, vec![], "same".into());
+        state.put(note.clone(), false);
+        deliver::mark_waking(&mut state, &[0], 120);
+        let picked = deliver::snapshot_picked(&state, &[0]);
+        state.withdraw(TELL, "test");
+        state.put(note, false);
+        record_wake_outcome(&mut state, "s", 0, &picked, 104, WakeOutcome::Delivered);
+        assert!(!state.note(TELL, "test").unwrap().finished());
     }
 
     #[test]

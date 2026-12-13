@@ -13,7 +13,8 @@ use super::caught_up::{
 use super::conflict;
 pub use super::deliver_notes::{deliver_notes, say_visitor};
 pub use super::handover::{
-    PickedNote, clear_waking, finish_picked, hand_over, mark_waking, pick_todos, snapshot_picked,
+    PickedNote, clear_waking, finish_picked, hand_over, mark_waking, pick_wake_todos,
+    snapshot_picked,
 };
 use super::note::{CORE, MAIN, Note, TELL, path_matches};
 use super::outcome::{self, SettleAt};

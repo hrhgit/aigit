@@ -129,6 +129,9 @@ pub struct Note {
     /// runs outside the directory lock, preventing duplicate delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waking_until: Option<u64>,
+    /// No confirmation of a reverse call: deliver in context, don't wake again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake_unconfirmed: bool,
     /// Handed to an external adapter, not yet confirmed written (`receipt.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<super::receipt::Pending>,
@@ -256,6 +259,7 @@ impl Note {
         self.due_next_turn = false;
         self.set_due_tree(None);
         self.waking_until = None;
+        self.wake_unconfirmed = false;
         self.pending = None;
         self.said.get_or_insert(at);
     }

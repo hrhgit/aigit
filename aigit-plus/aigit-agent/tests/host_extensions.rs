@@ -2,12 +2,13 @@
 
 use aigit_agent::extension::{invoke, selected};
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{RunOut, TestRepo, isolate_test_env};
+use aigit_plugin_kit::testing::{RunOut, TestRepo};
 use serde_json::{Value, json};
-use std::env::consts::EXE_SUFFIX;
+#[path = "host_extensions/fixture.rs"]
+mod fixture;
+use fixture::{recorded, script};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_aigit-agent");
@@ -19,27 +20,7 @@ fn repository() -> TestRepo {
 }
 
 fn adapter(repo: &TestRepo, id: &str) -> PathBuf {
-    let binary = repo.root.join(format!("fake adapter{EXE_SUFFIX}"));
-    if !binary.exists() {
-        let mut cmd = Command::new("rustc");
-        isolate_test_env(&mut cmd);
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host_extensions/adapter.rs");
-        let status = cmd
-            .current_dir(&repo.root)
-            .arg("--edition=2024")
-            .arg(source)
-            .arg("-o")
-            .arg(&binary)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    let program = repo
-        .root
-        .join("host bin")
-        .join(format!("aigit-agent-{id}{EXE_SUFFIX}"));
-    fs::create_dir_all(program.parent().unwrap()).unwrap();
-    fs::copy(binary, &program).unwrap();
+    let program = fixture::adapter(&repo.root, id);
     register(repo, id, &program);
     program
 }
@@ -55,20 +36,6 @@ fn reply(req: &Value, id: &str, installed: bool, changed: bool) -> Value {
         "version":1, "id":id, "ok":true, "message":"done", "items":items,
         "scopes":["project"], "wake":{"can_wake":false,"checks_idle":false}
     })
-}
-
-fn script(program: &Path, n: usize, mode: &str, response: &Value) {
-    fs::write(
-        program.with_extension(format!("{n}.out")),
-        response.to_string(),
-    )
-    .unwrap();
-    fs::write(program.with_extension(format!("{n}.mode")), mode).unwrap();
-}
-
-fn recorded(program: &Path, n: usize) -> Value {
-    let path = program.with_extension(format!("{n}.in"));
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
 fn request(repo: &TestRepo, op: &str, hosts: &[&str]) -> Value {

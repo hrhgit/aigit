@@ -428,6 +428,10 @@ impl DirState {
         self.end_subagents();
         let at = now();
         self.inbox.notes.retain_mut(|w| {
+            // No receipt from the ended generation can still be confirmed.
+            w.pending = None;
+            w.waking_until = None;
+            w.wake_unconfirmed = false;
             if super::reverted::is_note(w) {
                 if w.finished() {
                     return drop_note(w, at);

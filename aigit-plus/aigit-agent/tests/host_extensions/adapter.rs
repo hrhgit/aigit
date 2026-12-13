@@ -17,7 +17,7 @@ fn main() {
         std::thread::sleep(Duration::from_secs(30));
         return;
     }
-    assert_eq!(arg, "setup");
+    assert!(arg == "setup" || arg == "wake");
     let n = (0..)
         .find(|n| !program.with_extension(format!("{n}.in")).exists())
         .unwrap();
@@ -59,6 +59,12 @@ fn main() {
         "stall" => {
             fs::write(file("pid"), std::process::id().to_string()).unwrap();
             std::thread::sleep(Duration::from_secs(30));
+        }
+        "pause" => {
+            fs::write(file("ready"), b"").unwrap();
+            while !file("go").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         "wait-for-peer" => {
             let peer = program.with_file_name("aigit-agent-good.1.in");

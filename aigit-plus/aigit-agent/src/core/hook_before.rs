@@ -46,22 +46,26 @@ pub(super) fn visitor_agent(event: &HookEvent) -> String {
 /// 2. Pre-acquire kernel `aigit hold` before a background, async-capable, or
 ///    foreground shell/multi-file tool starts executing, and snapshot the
 ///    current version for local foreground shell commands.
-pub(super) fn before_tool(input: &HookInput, resolvers: &dyn HookResolvers, tool: &Tool) -> Reply {
+pub(super) fn before_tool(
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
+    tool: &Tool,
+) -> Result<Reply, String> {
     let event = &input.event;
     let needs_hold = tool.background != Some(false) || input.foreground_hold;
     let has_whole_write = input.replies.deny && !tool.whole_file_writes.is_empty();
     if !needs_hold && !has_whole_write {
-        return Reply::Nothing;
+        return Ok(Reply::Nothing);
     }
 
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(resolved) = where_dir::resolve(event, cwd) else {
-        return Reply::Nothing;
+        return Ok(Reply::Nothing);
     };
     let (place, visitor) = match resolved.target {
         Target::Local(place) => (place, false),
         Target::Visitor(target_place) => (target_place, true),
-        Target::OutsideMainWrite => return Reply::Nothing,
+        Target::OutsideMainWrite => return Ok(Reply::Nothing),
     };
 
     let existing_writes = if !visitor && has_whole_write {
@@ -70,7 +74,7 @@ pub(super) fn before_tool(input: &HookInput, resolvers: &dyn HookResolvers, tool
         Vec::new()
     };
     if existing_writes.is_empty() && !needs_hold {
-        return Reply::Nothing;
+        return Ok(Reply::Nothing);
     }
 
     prepare_tool(
@@ -82,10 +86,6 @@ pub(super) fn before_tool(input: &HookInput, resolvers: &dyn HookResolvers, tool
         needs_hold,
         &existing_writes,
     )
-    .unwrap_or_else(|e| {
-        eprintln!("aigit-agent: {e}");
-        Reply::Nothing
-    })
 }
 
 /// If an existing file needs a new snapshot, record this hook before

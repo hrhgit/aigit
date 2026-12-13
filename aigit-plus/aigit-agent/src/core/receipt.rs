@@ -113,12 +113,29 @@ impl<'a> hook::Call<'a> {
 }
 
 /// What a note says as handed out: its text, files and kind.
-fn fingerprint(note: &Note) -> u64 {
+pub(super) fn fingerprint(note: &Note) -> u64 {
     let mut h = Fnv1a64::new();
     h.update(note.text.as_bytes())
         .update(&[u8::from(note.todo), u8::from(note.once)]);
     for p in &note.paths {
         h.update(b"\0").update(p.as_bytes());
+    }
+    // Equal words can be a new instruction for a different version, main
+    // commit or owner. Ignore transient delivery bookkeeping itself.
+    h.update(&note.since.to_be_bytes());
+    for field in [
+        note.owner.as_deref(),
+        note.premise.as_ref().and_then(|p| p.version.as_deref()),
+        note.premise
+            .as_ref()
+            .and_then(|p| p.version_tree.as_deref()),
+        note.premise.as_ref().and_then(|p| p.main.as_deref()),
+    ] {
+        h.update(&[u8::from(field.is_some())]);
+        if let Some(value) = field {
+            h.update(&(value.len() as u64).to_be_bytes())
+                .update(value.as_bytes());
+        }
     }
     h.finish()
 }
@@ -281,6 +298,13 @@ impl Drop for Receipt {
 /// reply carries notes, the returned [`Receipt`] must be confirmed after the
 /// native reply is written; with `None` there is nothing to confirm.
 pub fn decide_external(input: &HookInput) -> Result<(Reply, Option<Receipt>), String> {
+    decide_bound(input, &NoResolvers)
+}
+
+pub(crate) fn decide_bound(
+    input: &HookInput,
+    resolvers: &dyn crate::contract::HookResolvers,
+) -> Result<(Reply, Option<Receipt>), String> {
     if input.version != CONTRACT_VERSION {
         return Err(format!(
             "不支持的事件版本 {}（只认 {CONTRACT_VERSION}）",
@@ -294,7 +318,7 @@ pub fn decide_external(input: &HookInput) -> Result<(Reply, Option<Receipt>), St
         return Err("事件缺少宿主标识（event.host）".into());
     }
     let ticket = Ticket::new();
-    let reply = hook::decide_with(input, &NoResolvers, Some(&ticket));
+    let reply = hook::decide_with(input, resolvers, Some(&ticket))?;
     let notes = ticket.marked.take();
     let receipt = match ticket.place.take() {
         Some((data, dir)) if !notes.is_empty() => Some(Receipt {

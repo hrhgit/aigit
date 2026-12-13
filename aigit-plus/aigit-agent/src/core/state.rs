@@ -198,9 +198,12 @@ pub struct Session {
     /// When that session ended (`SessionEnd`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<u64>,
-    /// The host of the last hook seen here (`event.host`).
+    /// Host of the owning session. A subagent must never redirect its wake.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Absent for built-ins and old state. Never fall back to a name search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::contract::HostBinding>,
     /// Monotonic counter incremented on every hook call in this directory,
     /// used for exact freshness checks across lock releases in `turn.rs` and `wake.rs`.
     pub hook_seq: u64,
@@ -274,6 +277,7 @@ impl Session {
     /// (`<key>.seen.json`), and read log (`reads/<key>.log`).
     pub(crate) fn reset_session_generation(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
+        self.binding = None;
         self.look_log = 0;
         self.look_agent = None;
         self.looklog_reset = true;
@@ -526,6 +530,7 @@ impl DirState {
             w.said = None;
             w.told.clear();
             w.waking_until = None;
+            w.wake_unconfirmed = false;
             w.pending = None;
         }
         self.clear_due();

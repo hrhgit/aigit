@@ -50,7 +50,10 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
 /// Core decision entry point taking normalized facts, per-call capabilities,
 /// and optional lazy resolvers without depending on native [`Host`].
 pub fn decide_input(input: &HookInput, resolvers: &dyn HookResolvers) -> Reply {
-    decide_with(input, resolvers, None)
+    decide_with(input, resolvers, None).unwrap_or_else(|e| {
+        eprintln!("aigit-agent: {e}");
+        Reply::Nothing
+    })
 }
 
 /// [`decide_input`], with the notes of the reply held for `ticket` when given.
@@ -58,30 +61,30 @@ pub(super) fn decide_with(
     input: &HookInput,
     resolvers: &dyn HookResolvers,
     ticket: Option<&Ticket>,
-) -> Reply {
+) -> Result<Reply, String> {
     let event = &input.event;
     if event.moment == Moment::BeforeTool {
         return match event.tool.as_ref() {
             Some(tool) => before_tool(input, resolvers, tool),
-            None => Reply::Nothing,
+            None => Ok(Reply::Nothing),
         };
     }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(resolved) = where_dir::resolve(event, cwd) else {
-        return Reply::Nothing;
+        return Ok(Reply::Nothing);
     };
     let (place, visitor) = match resolved.target {
         Target::Local(place) => (place, false),
         Target::Visitor(place) => (place, true),
         Target::OutsideMainWrite => {
             let agent = agent_of(event);
-            return deliver::deliver_notes(
+            return Ok(deliver::deliver_notes(
                 input.replies,
                 Reply::Nothing,
                 None,
                 &agent,
                 &resolved.main_warnings,
-            );
+            ));
         }
     };
     let mut call = Call {
@@ -102,35 +105,24 @@ pub(super) fn decide_with(
     }
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers`.
-    let mut locked = match state::lock_light(&call.place.data(), &dir) {
-        Ok(locked) => locked,
-        Err(e) => {
-            eprintln!("aigit-agent: {e}");
-            return Reply::Nothing;
-        }
-    };
+    let mut locked = state::lock_light(&call.place.data(), &dir)?;
     let at = now();
     if visitor {
-        return decide_visitor(
+        return Ok(decide_visitor(
             &mut call,
             locked,
             at,
             resolved.cwd_place.as_ref(),
             &resolved.main_warnings,
-        );
+        ));
     }
     hold::expire_stale(&mut locked.state, at);
     if is_late_after_end(&locked.state, event) {
         handle_late_after_end(&mut locked, &call.place, event, at);
-        return Reply::Nothing;
+        return Ok(Reply::Nothing);
     }
-    locked = match seen(locked, &call.place, input, resolvers, at, false) {
-        Ok(Some(locked)) => locked,
-        Ok(None) => return Reply::Nothing,
-        Err(e) => {
-            eprintln!("aigit-agent: {e}");
-            return Reply::Nothing;
-        }
+    let Some(locked) = seen(locked, &call.place, input, resolvers, at, false)? else {
+        return Ok(Reply::Nothing);
     };
     let session_id = locked
         .state
@@ -139,7 +131,7 @@ pub(super) fn decide_with(
         .as_deref()
         .or(event.session.as_deref());
     call.aigit.set_agent(agent_env(event, session_id));
-    dispatch_moment(&call, locked, at, &resolved.main_warnings)
+    Ok(dispatch_moment(&call, locked, at, &resolved.main_warnings))
 }
 
 fn decide_visitor(
@@ -226,7 +218,13 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
 /// at hook entry (`decide` and `before_tool_hold`): releases only this actor's
 /// holds without landing, resurrecting `session.ended`, or mutating other state.
 pub(super) fn is_late_after_end(state: &DirState, event: &HookEvent) -> bool {
-    if state.session.ended.is_none() {
+    if state.session.ended.is_none()
+        || state
+            .session
+            .host
+            .as_ref()
+            .is_some_and(|h| h != &event.host)
+    {
         return false;
     }
     if event.subagent.is_some() {
@@ -413,18 +411,20 @@ fn sync_session_id(
     place: &Place,
     event: &HookEvent,
     at: u64,
+    changed: bool,
 ) -> Result<(), String> {
     let Some(new_id) = &event.session else {
         return Ok(());
     };
-    if locked.state.session.id.as_deref() == Some(new_id.as_str()) {
+    if !changed && locked.state.session.id.as_deref() == Some(new_id.as_str()) {
         return Ok(());
     }
     // A mid-session main-agent hook arriving before any `SessionStart` (e.g.
     // a shared-dir subagent hook arrived first) attaches `session.id` without
     // ending live subagents; an explicit `SessionStart`, post-`SessionEnd`
     // restart, or genuine session change runs full `switch_session` (S-19).
-    let is_attach = locked.state.session.id.is_none()
+    let is_attach = !changed
+        && locked.state.session.id.is_none()
         && locked.state.session.ended.is_none()
         && event.moment != Moment::SessionStart;
     if is_attach {
@@ -509,6 +509,39 @@ pub(super) fn seen(
     keep_seen_loaded: bool,
 ) -> Result<Option<Locked>, String> {
     let event = &input.event;
+    let session = &locked.state.session;
+    let binding = resolvers.binding();
+    // Session ids are local to a host. A delayed tool, child or end from a
+    // different host cannot replace the active owner or its wake address.
+    let different = session.host.as_ref().is_some_and(|host| {
+        host != &event.host
+            || session.binding.as_ref().map(|b| (&b.program, b.stamp))
+                != binding.map(|b| (&b.program, b.stamp))
+    });
+    // Existing native callers can report the same session through different
+    // tool shims. A new SessionStart, or either side being an independently
+    // installed program, establishes a distinct session boundary.
+    let changed = different
+        && (event.moment == Moment::SessionStart || binding.is_some() || session.binding.is_some());
+    if event.moment == Moment::SessionEnd
+        && (different || (event.session.is_some() && event.session != session.id))
+    {
+        return Ok(None);
+    }
+    if binding.is_some()
+        && event.moment != Moment::SessionStart
+        && session.id.is_some()
+        && session.id != event.session
+    {
+        return Err("宿主会话号已变化，请从当前会话发出 session_start".into());
+    }
+    if changed
+        && (event.subagent.is_some()
+            || event.session.is_none()
+            || (session.ended.is_none() && event.moment != Moment::SessionStart))
+    {
+        return Err("该目录已有其他宿主或版本的会话，请由当前宿主重新发出 session_start".into());
+    }
     let Some((mut locked, lineage)) =
         resolve_deferred_lineage(locked, place, event, resolvers, at, keep_seen_loaded)?
     else {
@@ -517,7 +550,6 @@ pub(super) fn seen(
     let state = &mut locked.state;
     state.session.hook_seq = state.session.hook_seq.saturating_add(1);
     state.session.last_hook = at;
-    state.session.host = Some(event.host.clone());
     state.session.idle = IdleState::Busy;
     state.withdraw(CORE, alarms::WAKE_FAILED);
     register_subagent(state, event, lineage, at);
@@ -544,7 +576,14 @@ pub(super) fn seen(
         handle_session_end(state, place, event, at);
         return Ok(Some(locked));
     }
-    sync_session_id(&mut locked, place, event, at)?;
+    sync_session_id(&mut locked, place, event, at, changed)?;
+    // Persist selection together with the hook. Session switches clear any
+    // old endpoint before the new host contributes its own witness.
+    if different {
+        locked.state.session.wake_to = None;
+    }
+    locked.state.session.host = Some(event.host.clone());
+    locked.state.session.binding = binding.cloned();
     locked.state.session.ended = None;
     apply_wake_witness(locked, place, input, resolvers, at, keep_seen_loaded)
 }

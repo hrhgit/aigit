@@ -14,8 +14,8 @@ use crate::contract::{HookEvent, Reply};
 pub struct PickedNote {
     pub from: String,
     pub key: String,
-    pub text: String,
-    pub paths: Vec<String>,
+    of: u64,
+    waking_until: Option<u64>,
 }
 
 /// Pick the undelivered todos owned by `mine` that are not waiting for their
@@ -28,10 +28,30 @@ pub fn pick_todos(
     wait: Wait,
     at: u64,
 ) -> Option<(Vec<usize>, String)> {
+    pick(state, mine, wait, at, false)
+}
+
+pub fn pick_wake_todos(
+    state: &DirState,
+    mine: impl Fn(Option<&str>) -> bool,
+    wait: Wait,
+    at: u64,
+) -> Option<(Vec<usize>, String)> {
+    pick(state, mine, wait, at, true)
+}
+
+fn pick(
+    state: &DirState,
+    mine: impl Fn(Option<&str>) -> bool,
+    wait: Wait,
+    at: u64,
+    waking: bool,
+) -> Option<(Vec<usize>, String)> {
     let mut picked = Vec::new();
     let mut message = super::texts::Message::default();
     for (i, w) in state.inbox.notes.iter().enumerate() {
-        if !w.todo
+        if (waking && w.wake_unconfirmed)
+            || !w.todo
             || w.finished()
             || !mine(w.owner.as_deref())
             || w.in_flight(at)
@@ -60,8 +80,8 @@ pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedNote> {
         .map(|w| PickedNote {
             from: w.from.clone(),
             key: w.key.clone(),
-            text: w.text.clone(),
-            paths: w.paths.clone(),
+            of: super::receipt::fingerprint(w),
+            waking_until: w.waking_until,
         })
         .collect()
 }
@@ -78,10 +98,30 @@ pub fn mark_waking(state: &mut DirState, indices: &[usize], until: u64) {
 /// Clear in-flight waking markers on notes matching `picked`.
 pub fn clear_waking(state: &mut DirState, picked: &[PickedNote]) {
     for item in picked {
-        if let Some(w) = state.inbox.notes.iter_mut().find(|w| {
-            w.from == item.from && w.key == item.key && w.text == item.text && w.paths == item.paths
-        }) {
+        if let Some(w) = item.current(state) {
             w.waking_until = None;
+        }
+    }
+}
+
+impl PickedNote {
+    fn current<'a>(&self, state: &'a mut DirState) -> Option<&'a mut super::note::Note> {
+        state.inbox.notes.iter_mut().find(|w| {
+            w.from == self.from
+                && w.key == self.key
+                && w.waking_until == self.waking_until
+                && super::receipt::fingerprint(w) == self.of
+        })
+    }
+}
+
+pub(super) fn defer_picked(state: &mut DirState, picked: &[PickedNote]) {
+    for item in picked {
+        if let Some(w) = item.current(state)
+            && !w.finished()
+        {
+            w.wake_unconfirmed = true;
+            w.due_next_turn = true;
         }
     }
 }
@@ -103,13 +143,9 @@ fn finish_todos(state: &mut DirState, picked: &[usize], ticket: Option<&Ticket>,
 /// If a note was replaced with new text/paths or cleared meanwhile, it is left alone.
 pub fn finish_picked(state: &mut DirState, picked: &[PickedNote], at: u64) {
     for item in picked {
-        if let Some(w) = state.inbox.notes.iter_mut().find(|w| {
-            w.from == item.from
-                && w.key == item.key
-                && w.text == item.text
-                && w.paths == item.paths
-                && !w.finished()
-        }) {
+        if let Some(w) = item.current(state)
+            && !w.finished()
+        {
             w.finish(at);
         }
     }

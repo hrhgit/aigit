@@ -18,7 +18,8 @@ fn program_help() -> String {
   status      查看各目录没送的话、警报、读过和改过的路径
   tell        给工作目录里的 agent 挂话、确认前提或撤回
   wake-token  打印叫醒闲着会话用的口令（没有就新建）
-  hosts       列出支持的 agent 宿主
+  hosts       列出内置 agent 宿主
+  host        独立宿主子插件的安装和事件入口
   hook        由宿主 hook 调用，从标准输入读事件 JSON
   on-event    由 aigit 调用：标准输入一行一个事件
   help        显示帮助信息或指定子命令的用法
@@ -46,6 +47,9 @@ pub fn text(command: Option<&str>) -> String {
     match command {
         Some("hook") => {
             "aigit-agent hook <宿主> [<hook 名>]：宿主的 hook 调用，标准输入是宿主给的 JSON".into()
+        }
+        Some("host") => {
+            "aigit-agent host setup 或 aigit-agent host hook <宿主名> <登记的绝对路径>，标准输入和输出使用 v1 JSON".into()
         }
         Some("hosts") => {
             "aigit-agent hosts [--emit-matchers] [--json]：列出认得的宿主或输出宿主包工具匹配表"
