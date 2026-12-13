@@ -17,6 +17,7 @@ mod compat;
 mod config;
 mod config_cache;
 mod conflict;
+mod context;
 pub mod delivery;
 mod events;
 mod events_targets;
@@ -78,6 +79,10 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
         "on-event" => Some(events::on_event()),
         "tell" => {
             let value = tell::tell(&cwd, rest).unwrap_or_else(|refused| refused);
+            Some(print_json(&value))
+        }
+        "context" => {
+            let value = context::command(&cwd, rest);
             Some(print_json(&value))
         }
         "install" => {

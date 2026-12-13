@@ -17,6 +17,7 @@
 | [delivery.md](delivery.md) | 不插话原则、唯一队列 `inbox.notes`、`Note::finished()` 与动态警报 |
 | [premise.md](premise.md) | 话看的是哪一版：`--version`、`--main`、`--checking` 与前提判断 |
 | [state.md](state.md) | 状态文件、侧车、单条读路径、损坏重建、锁、配置与 `status` |
+| [context.md](context.md) | 中心级共用上下文的第一阶段命令、边界和后续注入建议 |
 | [subagents.md](subagents.md) | 子 agent 唯一登记表 `session.agents`、遗忘淘汰与单遍目录定位 |
 | [wake.md](wake.md) | 叫醒闲着的会话：触发、新鲜度、4 轮警报、口令与局限 |
 | [hosts/README.md](hosts/README.md) | 四家内置宿主唯一对照表（回话能力、回合判定、叫醒、前端与子 agent） |

@@ -17,6 +17,7 @@ fn program_help() -> String {
   uninstall   从 {keys} 撤掉登记
   status      查看各目录没送的话、警报、读过和改过的路径
   tell        给工作目录里的 agent 挂话、确认前提或撤回
+  context     读写同一中心各 agent 共用的上下文
   wake-token  打印叫醒闲着会话用的口令（没有就新建）
   hosts       列出内置 agent 宿主
   host        独立宿主子插件的安装和事件入口
@@ -56,6 +57,10 @@ pub fn text(command: Option<&str>) -> String {
                 .into()
         }
         Some("tell") => crate::core::TELL_USAGE.into(),
+        Some("context") => {
+            "用法：aigit agent context [--show] | --key <键> --text <内容> | --key <键> --clear"
+                .into()
+        }
         Some("status") => {
             "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录"
                 .into()
