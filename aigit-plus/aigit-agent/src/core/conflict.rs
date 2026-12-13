@@ -37,6 +37,7 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
         state.repo.main_conflict = None;
         state.withdraw(CORE, FIRST);
         state.withdraw(CORE, AGAIN);
+        super::landing::withdraw_conflict_land_failed(state);
         return;
     }
     let text = texts::main_conflict(&paths);

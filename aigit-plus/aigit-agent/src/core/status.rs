@@ -239,6 +239,7 @@ fn undelivered(
     for w in &s.inbox.notes {
         if w.finished()
             || landing::is_stale_landing_note(w, view)
+            || landing::is_suppressed_by_main_conflict(s, w)
             || refresh::is_stale_publish_failed(w, publish_settled)
         {
             continue;

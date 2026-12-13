@@ -72,6 +72,11 @@ pub(in crate::core) struct Settled {
     env_fault: Option<EnvFault>,
 }
 
+/// Remove every conflict-caused `land-failed:*` note once the main conflict clears.
+pub(in crate::core) fn withdraw_conflict_land_failed(state: &mut DirState) {
+    state.inbox.notes.retain(|w| !is_conflict_land_failed(w));
+}
+
 /// Remove every `land-failed*` and `land-env*` note held for this directory.
 pub(super) fn withdraw_landing_notes(state: &mut DirState) {
     state
@@ -111,6 +116,9 @@ pub(in crate::core) fn active_rejection(view: &LandingView) -> Option<&QueueEntr
     }
     let entry = view.last_entry.as_ref()?;
     if entry.kind != "land" || entry.state != "rejected" || entry.version != cur_version {
+        return None;
+    }
+    if entry.reason == "conflict" && view.main_conflict_clear {
         return None;
     }
     Some(entry)

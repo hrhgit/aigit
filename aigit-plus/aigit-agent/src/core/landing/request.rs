@@ -293,6 +293,7 @@ fn receipt(snap: &mut Snapshot, pending: &Pending, raw: &Value) -> Result<Landin
             main: raw["candidate"].as_str().unwrap_or_default().to_owned(),
             head: raw["head"].as_str().map(str::to_owned),
         });
+        snap.has_conflicts = false;
         snap.last_entry = QueueEntry::from_value(raw);
         return Ok(Landing::Done);
     }
@@ -306,6 +307,7 @@ fn receipt(snap: &mut Snapshot, pending: &Pending, raw: &Value) -> Result<Landin
         "rejected" | "canceled" => Landing::Refused,
         _ => return Err("回执里的条目状态无法识别"),
     };
+    snap.has_conflicts = false;
     snap.last_entry = Some(entry);
     Ok(result)
 }
@@ -394,14 +396,16 @@ fn check_queue(
         // A row that predates the current intent cannot be a receipt
         // for its re-evaluation. Re-submit idempotently to the center.
         let previous = pending.previous_entry(&entry);
-        if entry.version == pending.version && !(previous && entry.needs_recheck(Some(main))) {
+        let recheck = (previous || initial) && entry.needs_recheck(Some(main));
+        if entry.version == pending.version && !recheck {
             return receipt(snap, pending, queue)
                 .map(Some)
                 .map_err(String::from);
         }
-        // An older enqueue made between publish and the first send should not
-        // consume the opportunity to submit the latest version.
+        // An older enqueue (or a conflict/noop awaiting rule recheck) made
+        // before the first send should not consume the opportunity to submit.
         if previous
+            || recheck
             || (initial && entry.version != pending.version && pending.version == pending.latest)
         {
             pending.previous = Some(Observed::from(&entry));

@@ -246,3 +246,48 @@ fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report()
     assert!(st.note(CORE, "land-env:8").is_none());
     assert_eq!(st.landing.reported_env_entry, Some(8));
 }
+
+#[test]
+fn main_conflict_clear_retires_stale_conflict_rejection_without_affecting_hook_denial() {
+    let place = dummy_place();
+    let mut st = DirState::fresh("/tmp/demo");
+    let conflict_entry = QueueEntry {
+        reason: "conflict".into(),
+        ..rejected_entry(9, "v1", json!({"message": "conflict", "paths": ["f.txt"]}))
+    };
+    let active_conflict = LandingView {
+        change: Some("c1".into()),
+        version: Some("v1".into()),
+        main: Some("m1".into()),
+        last_entry: Some(conflict_entry.clone()),
+        main_conflict_clear: false,
+        ..LandingView::default()
+    };
+    settle(&mut st, &place, &active_conflict, SettleAt::Boundary);
+    assert!(st.note(CORE, "land-failed:9").is_some());
+
+    let cleared = LandingView {
+        main_conflict_clear: true,
+        ..active_conflict
+    };
+    assert!(active_rejection(&cleared).is_none());
+    assert!(is_stale_landing_note(
+        st.note(CORE, "land-failed:9").unwrap(),
+        Some(&cleared)
+    ));
+    settle(&mut st, &place, &cleared, SettleAt::Boundary);
+    assert!(st.note(CORE, "land-failed:9").is_none());
+
+    // Positive control: a `hook` denial remains active even when main conflicts are empty.
+    let hook_denial = LandingView {
+        last_entry: Some(rejected_entry(
+            10,
+            "v1",
+            json!({"message": "lint failed", "paths": ["f.txt"]}),
+        )),
+        ..cleared
+    };
+    assert_eq!(active_rejection(&hook_denial).map(|e| e.entry), Some(10));
+    settle(&mut st, &place, &hook_denial, SettleAt::Boundary);
+    assert!(st.note(CORE, "land-failed:10").is_some());
+}

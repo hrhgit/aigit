@@ -56,8 +56,12 @@ pub(super) fn wait_for_landing(
         Ok(raw) => {
             // The number we waited on can now hold another version. A plain
             // CLI publish or external landing also need not advance hook_seq.
-            // Settle only the change, version and entry read together now.
-            let view = Snapshot::from(&raw).landing_view();
+            // Sync main conflicts and settle only the change, version and entry
+            // read together now.
+            let snap = Snapshot::from(&raw);
+            super::record::switch(&mut locked.state, &snap);
+            super::conflict::track_main(&mut locked.state, &snap);
+            let view = snap.landing_view();
             landing::settle_waited(
                 &mut locked.state,
                 &call.place,

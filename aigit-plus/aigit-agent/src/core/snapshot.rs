@@ -206,6 +206,10 @@ pub struct LandingView {
     /// Reverted landings for this directory computed by CLI (`reverted`).
     pub reverted: Vec<RevertedItem>,
     pub reverted_total: Option<usize>,
+    /// True when the kernel snapshot that produced this view also reported
+    /// `status.conflicts` with zero conflicts against main (`with: null`),
+    /// and `last_entry` was not mutated locally afterward.
+    pub main_conflict_clear: bool,
 }
 
 impl LandingView {
@@ -242,8 +246,12 @@ impl LandingView {
                 last_landed: None,
                 reverted_total,
                 reverted,
+                main_conflict_clear: false,
             };
         }
+        let main_conflict_clear = status["conflicts"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(|c| !c["with"].is_null()));
         LandingView {
             change,
             version: text(&status["version"]["commit"]),
@@ -253,6 +261,7 @@ impl LandingView {
             last_landed: LastLanded::from_value(&status["last_landed"]),
             reverted_total,
             reverted,
+            main_conflict_clear,
         }
     }
 
@@ -299,6 +308,8 @@ pub struct Snapshot {
     pub missed_landing: Option<String>,
     /// Files in conflict with main.
     pub main_conflict: Vec<String>,
+    /// Whether `status.conflicts` came from the same kernel snapshot as `last_entry`.
+    pub has_conflicts: bool,
     /// Unresolved merge conflict paths from CLI (`unresolved`).
     pub unresolved: Vec<String>,
     /// Pending merge target (`merging`).
@@ -397,6 +408,7 @@ impl Snapshot {
         snap.main_conflict.sort();
         snap.main_conflict.dedup();
         if snap.change.is_some() {
+            snap.has_conflicts = status["conflicts"].is_array();
             snap.last_entry = QueueEntry::from_value(&status["queue"]);
             snap.last_landed = LastLanded::from_value(&status["last_landed"]);
         }
@@ -423,6 +435,7 @@ impl Snapshot {
             last_landed: self.last_landed.clone(),
             reverted: self.reverted.clone(),
             reverted_total: self.reverted_total,
+            main_conflict_clear: self.has_conflicts && self.main_conflict.is_empty(),
         }
     }
 }

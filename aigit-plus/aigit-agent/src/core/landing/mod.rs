@@ -21,7 +21,7 @@ pub(in crate::core) use outcome::{
     SettleAt, active_env_fault, active_rejection, is_stale_landing_note,
     is_suppressed_by_main_conflict, prefetch_failure_files, prefetch_queue_alarm_files,
     queue_alarm_key, settle, settle_boundary, settle_precomputed, settle_waited, sync_queue_alarms,
-    sync_queue_alarms_precomputed, why_entry,
+    sync_queue_alarms_precomputed, why_entry, withdraw_conflict_land_failed,
 };
 pub(in crate::core) use request::report_boundary;
 pub(in crate::core) use state::LandingTrack;
