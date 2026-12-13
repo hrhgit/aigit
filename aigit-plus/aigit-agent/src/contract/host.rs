@@ -1,0 +1,349 @@
+//! Built-in in-process host adapter trait, rendering output, and core bridges.
+
+use super::event::{HookEvent, Lineage, Moment, Tool};
+use super::forward::{CONTRACT_VERSION, HookInput, HookResolvers, Reply, ReplyCapabilities};
+use super::wake::{WakeAdapter, WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
+use serde_json::Value;
+
+/// What the adapter prints and the exit code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: i32,
+}
+
+impl Output {
+    /// Nothing on stdout, exit 0: the host goes on as usual.
+    pub fn quiet() -> Output {
+        Output::default()
+    }
+
+    /// One line of JSON on stdout, exit 0.
+    pub fn json(value: &Value) -> Output {
+        Output {
+            stdout: format!("{value}\n"),
+            ..Output::default()
+        }
+    }
+}
+
+/// Single-source declaration of which `BeforeTool` calls need parsing / holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolHoldSpec {
+    /// Foreground shell / multi-file edit tool names held from `BeforeTool` to `AfterTool`.
+    pub foreground_tools: &'static [&'static str],
+    /// Exact tool names that declare background work at `BeforeTool`.
+    pub background_tools: &'static [&'static str],
+    /// Boolean `tool_input` / `args` keys that declare background work when `true`.
+    pub background_bool_keys: &'static [&'static str],
+    /// Tool names that overwrite whole files and must be checked against unread
+    /// `caught-up` notes at `BeforeTool` (without acquiring a foreground hold).
+    pub whole_file_write_tools: &'static [&'static str],
+}
+
+impl ToolHoldSpec {
+    pub fn matches_tool_name(&self, name: &str) -> bool {
+        self.foreground_tools.contains(&name)
+            || self.background_tools.contains(&name)
+            || self.whole_file_write_tools.contains(&name)
+    }
+
+    fn needs_foreground_hold(&self, name: &str) -> bool {
+        self.foreground_tools.contains(&name)
+    }
+}
+
+/// Host-declared lifecycle and reply capabilities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostCapabilities {
+    /// Whether this host emits `BeforeModel` hooks between tool batches in
+    /// normal operation (Codex omits `PreModelRequest`, so denied foreground
+    /// holds are reclaimed on subsequent `AfterTool` progress, M-06).
+    pub before_model: bool,
+    /// Per-moment capability to return `Reply::Context` directly to the agent.
+    pub context_session_start: bool,
+    pub context_turn_start: bool,
+    pub context_before_model: bool,
+    pub context_before_tool: bool,
+    pub context_after_tool: bool,
+    pub context_task_update: bool,
+}
+
+impl HostCapabilities {
+    pub fn can_context(&self, moment: &Moment) -> bool {
+        match moment {
+            Moment::SessionStart => self.context_session_start,
+            Moment::TurnStart => self.context_turn_start,
+            Moment::BeforeModel => self.context_before_model,
+            Moment::BeforeTool => self.context_before_tool,
+            Moment::AfterTool => self.context_after_tool,
+            Moment::TaskUpdate { .. } => self.context_task_update,
+            Moment::SessionEnd | Moment::TurnEnd => false,
+        }
+    }
+}
+
+/// One host's adapter.
+pub trait Host {
+    /// Host id, either built in or selected in this repository.
+    fn name(&self) -> &'static str;
+
+    /// Extract structured fields from `payload` without cloning `payload` into
+    /// `raw`. `hook` is the hook name given on the command line.
+    /// `Ok(None)`: a hook this adapter does not use.
+    fn parse_fields(
+        &self,
+        hook: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<HookEvent>, String>;
+
+    /// Turn the host's payload into an event, moving a clone into `HookEvent::raw`.
+    /// Shares the exact same single parse path as [`Self::parse_owned`].
+    fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
+        self.parse_owned(hook, payload.clone())
+    }
+
+    /// Same as [`Self::parse`], taking ownership of `payload` so hook calls move
+    /// it into `HookEvent::raw` without deep-cloning. Disk-based subagent
+    /// lineage resolution is always deferred to [`Self::resolve_lineage`].
+    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
+        let Some(mut ev) = self.parse_fields(hook, &payload)? else {
+            return Ok(None);
+        };
+        ev.raw = payload;
+        Ok(Some(ev))
+    }
+
+    /// Payload keys carrying the hook name for this host (checked in order).
+    fn hook_field_keys(&self) -> &'static [&'static str] {
+        &["hook_event_name"]
+    }
+
+    /// Whether two hook names refer to the same hook for this host.
+    fn same_hook_name(&self, cli: &str, payload: &str) -> bool {
+        cli == payload
+    }
+
+    /// Whether `hook_name` is this host's `BeforeTool` hook.
+    fn is_before_tool_hook(&self, hook_name: &str) -> bool {
+        hook_name == "PreToolUse"
+    }
+
+    /// Whether this host supports lazy disk-based lineage resolution when
+    /// subagent parent fields are absent.
+    fn can_resolve_lineage(&self) -> bool {
+        true
+    }
+
+    /// Lazily resolve a subagent's `(parent, parent_is_root)` from host disk
+    /// logs only when the core has not yet recorded that subagent in state (L-11).
+    fn resolve_lineage(&self, _event: &HookEvent) -> Option<(Option<String>, bool)> {
+        None
+    }
+
+    /// Explicit normalized session start source extracted from native payload.
+    fn session_source(&self, event: &HookEvent) -> Option<String> {
+        event.session_source().map(str::to_string)
+    }
+
+    /// Single-source `BeforeTool` hold table used by both the stdin fast-path
+    /// scanner and `needs_foreground_hold`.
+    fn before_tool_spec(&self) -> ToolHoldSpec {
+        ToolHoldSpec::default()
+    }
+
+    /// Whether a foreground `BeforeTool` call should acquire a short-lived
+    /// kernel `aigit hold` until `AfterTool` (shell commands and multi-file
+    /// edits whose execution would be disrupted by a background catch-up merge).
+    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
+        self.before_tool_spec().needs_foreground_hold(&tool.name)
+    }
+
+    /// Lifecycle and per-moment reply capabilities declared by this host.
+    fn capabilities(&self) -> HostCapabilities;
+
+    /// Explicit reply variants available for this specific hook call.
+    fn reply_capabilities(&self, event: &HookEvent) -> ReplyCapabilities {
+        ReplyCapabilities {
+            context: self.can_reply(
+                event,
+                &Reply::Context {
+                    text: String::new(),
+                },
+            ),
+            deny: self.can_reply(
+                event,
+                &Reply::Deny {
+                    reason: String::new(),
+                },
+            ),
+            continue_turn: self.can_reply(
+                event,
+                &Reply::Continue {
+                    reason: String::new(),
+                },
+            ),
+        }
+    }
+
+    /// Can this particular hook call carry this reply? When it cannot, the
+    /// core keeps the note in `inbox.notes` for a later moment.
+    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
+        match reply {
+            Reply::Nothing => true,
+            Reply::Context { .. } => self.capabilities().can_context(&event.moment),
+            Reply::Deny { .. } => event.moment == Moment::BeforeTool,
+            Reply::Continue { .. } => {
+                event.moment == Moment::TurnEnd
+                    && event.turn_end.as_ref().is_some_and(|t| t.can_continue)
+            }
+        }
+    }
+
+    /// Cheap wake-address witness extracted from `event` without expensive I/O.
+    fn wake_witness(&self, event: &HookEvent) -> WakeWitness {
+        if event.subagent.is_some() || event.moment == Moment::SessionEnd {
+            return WakeWitness::Keep;
+        }
+        match self.wake_address(event) {
+            Some(address) if !address.is_empty() => WakeWitness::Address { address },
+            _ => WakeWitness::Keep,
+        }
+    }
+
+    /// Whether resolving `WakeWitness::Deferred` requires I/O outside the directory lock.
+    fn needs_wake_resolve(&self, _event: &HookEvent, _prev: Option<&str>) -> bool {
+        false
+    }
+
+    /// Convert a parsed native [`HookEvent`] into normalized [`HookInput`] with
+    /// explicit capabilities and without leaking `raw` into the core.
+    fn normalize(&self, event: &HookEvent) -> HookInput {
+        let mut clean = event.without_raw();
+        if clean.host.is_empty() {
+            clean.host = self.name().to_string();
+        }
+        let foreground_hold = event.moment == Moment::BeforeTool
+            && event
+                .tool
+                .as_ref()
+                .is_some_and(|tool| self.needs_foreground_hold(tool));
+        HookInput {
+            version: CONTRACT_VERSION,
+            event: clean,
+            session_source: self.session_source(event),
+            replies: self.reply_capabilities(event),
+            before_model: self.capabilities().before_model,
+            foreground_hold,
+            wake_witness: self.wake_witness(event),
+        }
+    }
+
+    /// The JSON to print for a non-empty reply this call can carry; `None`
+    /// falls back to the host's empty/no-op rendering in [`Self::render_hook`].
+    fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value>;
+
+    /// Render any hook outcome — including quiet replies, unused hooks,
+    /// short-circuited `BeforeTool`, and malformed-input no-ops (`event: None`).
+    fn render_hook(&self, event: Option<&HookEvent>, _hook: Option<&str>, reply: &Reply) -> Output {
+        let reply = reply.non_empty();
+        if let Some(ev) = event
+            && self.can_reply(ev, reply)
+            && let Some(body) = self.body(ev, reply)
+        {
+            return Output::json(&body);
+        }
+        Output::quiet()
+    }
+
+    /// Convenience wrapper for rendering a parsed `event` and `reply`.
+    fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
+        self.render_hook(Some(event), Some(&event.hook_name), reply)
+    }
+
+    /// Whether this host can start a new turn for an idle session from outside.
+    fn can_wake(&self) -> bool {
+        false
+    }
+
+    /// Whether `wake` itself makes sure the session is idle (or holds the notes
+    /// until the running turn is over), so the core may wake after an unverified
+    /// turn end. Hosts that would cut into a busy session say `false` and are
+    /// woken only after a `TurnDisposition::Complete` turn end.
+    fn wake_checks_idle(&self) -> bool {
+        false
+    }
+
+    /// Where to reach this session later to wake it, read from the main
+    /// agent's hook payload (a socket, a home directory, ...). The core keeps
+    /// the latest one per directory and hands it back in `WakeCall::address`.
+    /// Opaque to the core; `None` keeps what was recorded before.
+    fn wake_address(&self, _event: &HookEvent) -> Option<String> {
+        None
+    }
+
+    /// Update the stored `wake_to` address given the previous value (allows
+    /// hosts like `agy` to merge/cache discovered port info without rescanning
+    /// logs on hot tool hooks). Defaults to [`Self::wake_address`].
+    fn wake_address_with_prev(&self, event: &HookEvent, _prev: Option<&str>) -> Option<String> {
+        self.wake_address(event)
+    }
+
+    /// Start a new turn for an idle session from outside, handing `call.text`
+    /// over as a user message.
+    fn wake(&self, _call: &WakeCall) -> WakeOutcome {
+        WakeOutcome::Failed("这个宿主不能从外面开一轮".into())
+    }
+}
+
+/// Thin bridge adapting a native [`Host`] + [`HookEvent`] into [`HookResolvers`].
+pub(crate) struct HostHookResolvers<'a> {
+    host: &'a dyn Host,
+    event: &'a HookEvent,
+}
+
+impl<'a> HostHookResolvers<'a> {
+    pub(crate) fn new(host: &'a dyn Host, event: &'a HookEvent) -> Self {
+        Self { host, event }
+    }
+}
+
+impl HookResolvers for HostHookResolvers<'_> {
+    fn can_resolve_lineage(&self) -> bool {
+        self.host.can_resolve_lineage()
+    }
+
+    fn resolve_lineage(&self) -> Option<Lineage> {
+        self.host
+            .resolve_lineage(self.event)
+            .map(|(parent, parent_is_root)| Lineage {
+                parent,
+                parent_is_root,
+            })
+    }
+
+    fn needs_wake_resolve(&self, prev: Option<&str>) -> bool {
+        self.host.needs_wake_resolve(self.event, prev)
+    }
+
+    fn resolve_wake_address(&self, prev: Option<&str>) -> Option<String> {
+        self.host.wake_address_with_prev(self.event, prev)
+    }
+}
+
+/// Adapts a boxed native [`Host`] into [`WakeAdapter`].
+pub(crate) struct HostWakeAdapter(pub(crate) Box<dyn Host>);
+
+impl WakeAdapter for HostWakeAdapter {
+    fn wake_capabilities(&self) -> WakeCapabilities {
+        WakeCapabilities {
+            can_wake: self.0.can_wake(),
+            checks_idle: self.0.wake_checks_idle(),
+        }
+    }
+
+    fn wake(&self, call: &WakeCall) -> WakeOutcome {
+        self.0.wake(call)
+    }
+}
