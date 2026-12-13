@@ -488,3 +488,6 @@ fn installation_defaults_leave_the_machine_fingerprint_alone() {
         "core.autocrlf counts under merge.renormalize"
     );
 }
+
+#[path = "kernel_merge_rules/version_noop.rs"]
+mod version_noop;
