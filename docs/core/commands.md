@@ -13,7 +13,7 @@
 | `init` / `connect` | `init [--main <分支>] [--upgrade [--dry-run]]`（`--upgrade` 为格式 1 或 2→3 过渡，删除条件见 `storage.md`）；`connect <路径> [--name <名字>]`（路径已是本仓库工作树含主检出时直接登记、不快进不开改动、重跑提示已接上；非本仓库工作树已有路径报 `not_a_workdir`） | 0 成功，1 失败 |
 | `sync` | `[--title <标题>] [--label <键=值>…]` 或 `--recover [<确认码>]` | 0 成功（无阻断并入的冲突），1 遇冲突并不进来（输出与 JSON 字段照旧，`pending` 非空）或失败（如已有未解冲突标记 `unresolved`） |
 | `merge` | `[--title <标题>] [--label <键=值>…]` | 0 成功（含将冲突标记写进文件供解决，与 `git merge` 遇冲突返回 1 不同，因本命令专为写出冲突标记），1 失败（如已有未解冲突标记 `unresolved`） |
-| `publish` | `[--title <标题>] [--label <键=值>…] [--path <路径>…] [--release-hold <键>…] [--catch-up]` | 0 成功（默认只记版本；`--catch-up` 先释放指定的占位，有错过的自身落地时先跟随，忙或受阻时报 `busy` 或 `blocked`。已有冲突在 `status.conflicts` 中报告），1 失败（如已有未解冲突标记 `unresolved`） |
+| `publish` | `[--title <标题>] [--label <键=值>…] [--path <路径>…] [--release-hold <键>…] [--catch-up]` | 0 成功（默认只记版本；`--catch-up` 先释放指定的占位，有错过的自身落地时先跟随，忙或受阻时报 `busy` 或 `blocked`。仅有同伴更新时先记本地版本，再尝试安全跟随，跟随受阻不否定已经完成的发布。已有冲突在 `status.conflicts` 中报告），1 失败（如已有未解冲突标记 `unresolved`） |
 | `land` / `revert` | `[-m <说明>] [--no-wait]`；`land` 可带标题和标签（未给 `-m` 且未给 `--title` 时，若待落地版本的树与 HEAD 一致，默认取基线和主干之外最新的非合并提交完整说明并去 git 注释行，否则用改动标题）；`revert` 接 `<落地\|改动>` 或 `--to <提交>` | 0 落地、排上队或已交给带 `auto: true` 的插件，1 被拒或失败，2 需人工处理的还要等 |
 | `status` | `[--no-plugins] [--all-reverted \| --all]` | 0 成功，1 失败 |
 | `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒] [--kind 种类…] [--exclude 种类…]`；`ls --all` 列出全部改动并按关闭原因标出 `[已落地]`/`[已撤回]`/`[已放弃]`/`[已关闭]`（`--json` 带 `close_reason`）；`queue ls` 可加 `--all` | 0 成功，1 失败 |

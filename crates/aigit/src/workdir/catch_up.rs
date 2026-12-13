@@ -16,6 +16,20 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+/// Deferred peer-only catch-up returned by `before_publish` and run by
+/// `publish_only` after recording the local version, under the same `aigit-work.lock`.
+pub(super) struct PeerCatchUp {
+    main: String,
+    base: String,
+    steps: FollowSteps,
+}
+
+impl PeerCatchUp {
+    pub(super) fn main(&self) -> &str {
+        &self.main
+    }
+}
+
 /// Detailed result of `catch_up_outcome` so `mirror::align` can distinguish
 /// transient busy/deferral from a genuine block (normal dirty vs failure).
 pub(crate) enum CatchUpOutcome {
@@ -392,17 +406,41 @@ fn apply_catch_up(
 }
 
 /// A turn boundary shares spread's file, hold and conflict checks while holding
-/// the same worktree lock as the subsequent publish.
-pub(crate) fn before_publish(center: &Center, wd: &mut WorkDir) -> Result<()> {
+/// the same worktree lock as `publish_only`.
+///
+/// Two consequences from the same `FollowSteps`:
+/// - Missed own landings must be followed before publishing so reverted or
+///   already-landed changes are never published backwards (existing strict
+///   semantics for `aigit.follow=false`, holds, and blocking errors).
+/// - Peer-only trunk advances return `Some(PeerCatchUp)` so `publish_only`
+///   records the local version first and then attempts a safe catch-up without
+///   letting a block or failure cancel the completed publish.
+pub(super) fn before_publish(center: &Center, wd: &mut WorkDir) -> Result<Option<PeerCatchUp>> {
     let main = center.main_info(true)?.main;
     let initial_base = wd.base_against(center, &main)?;
-    let initial_steps = FollowSteps::for_dir(center, wd, &initial_base, &main)?;
-    if initial_steps.missed().is_none()
-        && wd.state.following.is_none()
-        && wd.state.merging.is_none()
-    {
-        return Ok(());
+    if initial_base == main && wd.state.following.is_none() && wd.state.merging.is_none() {
+        return Ok(None);
     }
+    let initial_steps = FollowSteps::for_dir(center, wd, &initial_base, &main)?;
+    if initial_steps.missed().is_none() {
+        let peer = (initial_base != main
+            && !super::hold::held(&wd.gitdir)
+            && crate::mirror::branch::follows(center))
+        .then_some(PeerCatchUp {
+            main,
+            base: initial_base,
+            steps: initial_steps,
+        });
+        return Ok(peer);
+    }
+    follow_missed_before_publish(center, wd, &main)
+}
+
+fn follow_missed_before_publish(
+    center: &Center,
+    wd: &mut WorkDir,
+    main: &str,
+) -> Result<Option<PeerCatchUp>> {
     if !crate::mirror::branch::follows(center) {
         return aigit_core::error::err(
             "blocked",
@@ -421,22 +459,26 @@ pub(crate) fn before_publish(center: &Center, wd: &mut WorkDir) -> Result<()> {
     let progressed = settle_in_progress(center, wd)?;
     wd.refresh_merging(center)?;
     wd.save_if_dirty()?;
-    let base = wd.base_against(center, &main)?;
-    let steps = FollowSteps::for_dir(center, wd, &base, &main)?;
+    let base = wd.base_against(center, main)?;
+    let steps = FollowSteps::for_dir(center, wd, &base, main)?;
     if steps.missed().is_none() {
-        return Ok(());
+        return Ok((base != main).then(|| PeerCatchUp {
+            main: main.to_string(),
+            base,
+            steps,
+        }));
     }
     let walk = run_steps(center, wd, &main_ref, on_main, &base, &steps, progressed)?;
     if let Some(e) = walk.error {
         return Err(e);
     }
-    let now_base = wd.base_against(center, &main)?;
+    let now_base = wd.base_against(center, main)?;
     if wd.state.merging.is_none()
         && wd.state.following.is_none()
         && wd.state.unresolved.is_empty()
         && steps.all_own_followed(center, &now_base)?
     {
-        return Ok(());
+        return Ok(None);
     }
     let why = match walk.outcome {
         CatchUpOutcome::Blocked {
@@ -451,4 +493,72 @@ pub(crate) fn before_publish(center: &Center, wd: &mut WorkDir) -> Result<()> {
             .to_string(),
     };
     aigit_core::error::err("blocked", why)
+}
+
+/// Safe peer-only catch-up after `publish_only` has recorded any local version,
+/// still under `aigit-work.lock`. Follows only the starting trunk (`pending.main`),
+/// always re-snapshots inside `catch_up_step` so concurrent local edits are never
+/// overwritten from an earlier snapshot, and never reports a completed publish as
+/// failed (recording non-transient reasons in `catch_up_error`).
+pub(super) fn after_publish(center: &Center, wd: &mut WorkDir, pending: PeerCatchUp) -> bool {
+    if super::hold::held(&wd.gitdir) || !crate::mirror::branch::follows(center) {
+        return false;
+    }
+    match try_after_publish(center, wd, &pending) {
+        Ok(progressed) => progressed,
+        Err(e) if e.code == "busy" => false,
+        Err(e) => {
+            record_after_publish_error(center, wd, &pending.main, e.message);
+            false
+        }
+    }
+}
+
+fn record_after_publish_error(center: &Center, wd: &mut WorkDir, fallback_main: &str, msg: String) {
+    let err_main = center
+        .git
+        .ref_commit(MAIN)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| fallback_main.to_string());
+    if !wd.state.catch_up_error.matches_main(&err_main) {
+        wd.state.catch_up_error.set(msg, err_main);
+        let _ = wd.save();
+    }
+}
+
+fn try_after_publish(center: &Center, wd: &mut WorkDir, pending: &PeerCatchUp) -> Result<bool> {
+    let base = wd.base_against(center, &pending.main)?;
+    if base == pending.main {
+        return Ok(false);
+    }
+    let fresh;
+    let steps = if base == pending.base {
+        &pending.steps
+    } else {
+        fresh = FollowSteps::for_dir(center, wd, &base, &pending.main)?;
+        if fresh.missed().is_some() {
+            return Ok(false);
+        }
+        &fresh
+    };
+    let main_ref = branch_ref(center);
+    let (head, cur_branch) = wd.position()?;
+    let on_main = cur_branch.as_deref() == Some(main_ref.as_str());
+    if on_main && center.cli.get(&seen_key(center))?.as_deref() != Some(head.as_str()) {
+        return Ok(false);
+    }
+    let walk = run_steps(center, wd, &main_ref, on_main, &base, steps, false)?;
+    if let Some(e) = walk.error {
+        return Err(e);
+    }
+    if let CatchUpOutcome::Blocked {
+        why: Some(reason),
+        failed: true,
+        ..
+    } = walk.outcome
+    {
+        record_after_publish_error(center, wd, &pending.main, reason);
+    }
+    Ok(walk.progressed)
 }

@@ -309,3 +309,197 @@ fn publish_release_hold_releases_hold_in_same_command() {
     lab.quiet(&w, &["publish", "--release-hold", "keep-me"]);
     assert_eq!(lab.ok(&w, &["hold"])["held"], false);
 }
+
+#[test]
+fn last_hold_release_publish_catch_up_follows_without_new_landing() {
+    for combined_release in [false, true] {
+        let lab = Lab::new("hold-last-catch-up");
+        let a = lab.connect("a");
+        let b = lab.connect("b");
+        let c = lab.connect("c");
+        let start = lab.main();
+
+        // A holds two keys; C also holds one so we verify releasing A does not disturb C.
+        lab.quiet(&a, &["hold", "h1", "--for", "600"]);
+        lab.quiet(&a, &["hold", "h2", "--for", "600"]);
+        lab.quiet(&c, &["hold", "other", "--for", "600"]);
+
+        // B lands f=peer; background spread passes A and advances spread_seen to M1.
+        lab.set_line(&b, "f.txt", 2, "peer");
+        land(&lab, &b);
+        let m1 = lab.main();
+        assert_ne!(m1, start);
+        assert_eq!(
+            head(&lab, &a),
+            start,
+            "held A must not follow during spread"
+        );
+        assert_eq!(
+            head(&lab, &c),
+            start,
+            "held C must not follow during spread"
+        );
+
+        // Releasing only the first hold must NOT follow A yet.
+        let r1 = if combined_release {
+            lab.quiet(&a, &["publish", "--release-hold", "h1", "--catch-up"])
+        } else {
+            lab.quiet(&a, &["hold", "--release", "h1"]);
+            lab.quiet(&a, &["publish", "--catch-up"])
+        };
+        assert_eq!(head(&lab, &a), start, "second hold still active: {r1}");
+        assert_eq!(lab.line(&a, "f.txt", 2), "2");
+        assert_eq!(r1["behind"], true, "{r1}");
+
+        // Releasing the last hold and crossing `publish --catch-up` with NO later
+        // landing must bring A up to M1 while leaving held C untouched.
+        let r2 = if combined_release {
+            lab.quiet(&a, &["publish", "--release-hold", "h2", "--catch-up"])
+        } else {
+            lab.quiet(&a, &["hold", "--release", "h2"]);
+            lab.quiet(&a, &["publish", "--catch-up"])
+        };
+        assert_eq!(head(&lab, &a), m1, "A must catch up after last hold: {r2}");
+        assert_eq!(r2["base"], m1, "{r2}");
+        assert_eq!(r2["behind"], false, "{r2}");
+        assert_eq!(r2["caught_up_from"], start, "{r2}");
+        assert_eq!(r2["caught_up_to"], m1, "{r2}");
+        assert!(
+            r2["published"].is_null(),
+            "clean dir publishes nothing: {r2}"
+        );
+        assert_eq!(lab.line(&a, "f.txt", 2), "peer");
+        assert_eq!(
+            head(&lab, &c),
+            start,
+            "unrelated held C must stay untouched"
+        );
+        assert_eq!(lab.main(), m1, "no third commit on main");
+    }
+}
+
+#[test]
+fn peer_catch_up_keeps_local_version_and_advances_disjoint_edit() {
+    let lab = Lab::new("hold-peer-keep-ver");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    let start = lab.main();
+    lab.quiet(&a, &["hold", "h1", "--for", "600"]);
+    lab.quiet(&a, &["hold", "h2", "--for", "600"]);
+
+    lab.set_line(&b, "f.txt", 2, "peer");
+    land(&lab, &b);
+    let m1 = lab.main();
+
+    lab.write(&a, "g.txt", "mine-v1\n");
+    let r1 = lab.quiet(&a, &["publish", "--release-hold", "h1", "--catch-up"]);
+    assert!(
+        r1["published"].is_string(),
+        "must still publish while held: {r1}"
+    );
+    assert_eq!(head(&lab, &a), start, "still held by h2: {r1}");
+    assert_eq!(lab.line(&a, "f.txt", 2), "2");
+
+    lab.write(&a, "g.txt", "mine-v2\n");
+    let r2 = lab.quiet(&a, &["publish", "--release-hold", "h2", "--catch-up"]);
+    let v2 = r2["published"]
+        .as_str()
+        .expect("local version published")
+        .to_string();
+    let cid = r2["status"]["change"]["id"]
+        .as_str()
+        .expect("change id")
+        .to_string();
+    assert_eq!(head(&lab, &a), m1, "A must catch up to M1: {r2}");
+    assert_eq!(r2["base"], m1, "{r2}");
+    assert_eq!(r2["behind"], false, "{r2}");
+    assert_eq!(r2["caught_up_from"], start, "{r2}");
+    assert_eq!(r2["caught_up_to"], m1, "{r2}");
+    assert_eq!(lab.line(&a, "f.txt", 2), "peer");
+    assert_eq!(lab.read(&a, "g.txt"), "mine-v2\n");
+    // The published version itself is A's local version (based on `start`, never swapped).
+    assert_eq!(r2["status"]["version"]["commit"], v2, "{r2}");
+    assert_eq!(r2["status"]["version"]["base"], start, "{r2}");
+    assert_eq!(lab.git(&a, &["show", &format!("{v2}:g.txt")]), "mine-v2");
+    assert_eq!(
+        lab.git(&a, &["show", &format!("{v2}:f.txt")])
+            .lines()
+            .nth(1),
+        Some("2")
+    );
+    // Enqueuing that exact published version lands cleanly on top of M1.
+    let enq = lab.request(serde_json::json!({"op": "enqueue", "change": cid, "version": v2}));
+    assert_eq!(enq.code, 0, "{}", enq.out);
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "peer");
+    assert_eq!(lab.on_main("g.txt"), "mine-v2");
+}
+
+#[test]
+fn peer_catch_up_conflict_and_same_file_block_do_not_swallow_publish() {
+    let lab = Lab::new("hold-peer-conflict");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    let m0 = lab.main();
+
+    // (a) True conflict on f.txt line 2: catch-up is blocked, but publish still succeeds.
+    lab.quiet(&a, &["hold", "h1", "--for", "600"]);
+    lab.set_line(&b, "f.txt", 2, "peer-conflict");
+    land(&lab, &b);
+    let m1 = lab.main();
+    lab.set_line(&a, "f.txt", 2, "mine-conflict");
+    let rc = lab.quiet(&a, &["publish", "--release-hold", "h1", "--catch-up"]);
+    let vc = rc["published"]
+        .as_str()
+        .expect("conflict must not swallow publish");
+    assert_eq!(
+        head(&lab, &a),
+        m0,
+        "conflicting catch-up must not move HEAD: {rc}"
+    );
+    assert_eq!(rc["behind"], true, "{rc}");
+    assert_eq!(rc["catch_up_blocked"], serde_json::json!(["f.txt"]), "{rc}");
+    assert_eq!(rc["catch_up_blocked_conflict"], true, "{rc}");
+    assert_eq!(lab.line(&a, "f.txt", 2), "mine-conflict");
+    assert_eq!(
+        lab.git(&a, &["show", &format!("{vc}:f.txt")])
+            .lines()
+            .nth(1),
+        Some("mine-conflict")
+    );
+    assert_eq!(
+        rc["status"]["conflicts"][0]["paths"],
+        serde_json::json!(["f.txt"]),
+        "{rc}"
+    );
+
+    // (b) Same-file disjoint edit (f.txt line 8 vs peer's line 2): auto catch-up steps aside,
+    // publish succeeds, and the published version still lands cleanly by line merge.
+    lab.set_line(&a, "f.txt", 2, "peer-conflict");
+    lab.quiet(&a, &["sync"]);
+    lab.quiet(&b, &["sync"]);
+    assert_eq!(lab.main(), m1);
+    lab.quiet(&a, &["hold", "h1", "--for", "600"]);
+    lab.set_line(&b, "f.txt", 2, "peer-disjoint");
+    land(&lab, &b);
+    lab.set_line(&a, "f.txt", 8, "mine-line8");
+    let rd = lab.quiet(&a, &["publish", "--release-hold", "h1", "--catch-up"]);
+    let vd = rd["published"]
+        .as_str()
+        .expect("same-file block must not swallow publish");
+    let cid_d = rd["status"]["change"]["id"].as_str().unwrap();
+    assert_eq!(
+        head(&lab, &a),
+        m1,
+        "same-file local edit must stay untouched: {rd}"
+    );
+    assert_eq!(rd["catch_up_blocked"], serde_json::json!(["f.txt"]), "{rd}");
+    assert_eq!(rd["catch_up_blocked_conflict"], false, "{rd}");
+    assert_eq!(lab.line(&a, "f.txt", 2), "peer-conflict");
+    assert_eq!(lab.line(&a, "f.txt", 8), "mine-line8");
+    let enq_d = lab.request(serde_json::json!({"op": "enqueue", "change": cid_d, "version": vd}));
+    assert_eq!(enq_d.code, 0, "{}", enq_d.out);
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "peer-disjoint");
+    assert_eq!(lab.main_line("f.txt", 8), "mine-line8");
+}

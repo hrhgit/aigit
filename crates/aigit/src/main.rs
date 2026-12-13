@@ -388,21 +388,13 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let center = session.prepare()?;
             let mut wd = WorkDir::open(center, &dir)?;
-            if catch_up {
-                for key in &release_holds {
-                    aigit_core::names::check_plain("占位键", key)?;
-                }
-                for key in &release_holds {
-                    workdir::hold::release_locked(&wd.gitdir, key)?;
-                }
-                workdir::catch_up::before_publish(center, &mut wd)?;
-            }
             let mut r = workdir::publish_only(
                 center,
                 &mut wd,
                 &desc,
                 &paths,
-                if catch_up { &[] } else { &release_holds },
+                &release_holds,
+                catch_up,
                 &dir,
             )?;
             let main = r["main"].as_str().map(str::to_string);

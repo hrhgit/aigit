@@ -8,7 +8,7 @@ use crate::center::Center;
 use crate::mirror::Who;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::names;
-use aigit_core::platform::now;
+use aigit_core::platform::{now, test_pause};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -309,25 +309,38 @@ impl WorkDir {
 }
 
 /// `aigit publish`: record the current version after any requested catch-up or interrupted merge.
-/// Any `--release-hold <key>` keys are released under `aigit-work.lock` once publishing finishes.
+/// Any `--release-hold <key>` keys are released under `aigit-work.lock` (before catch-up when
+/// `catch_up` is true, otherwise once publishing finishes).
 pub fn publish_only(
     center: &Center,
     wd: &mut WorkDir,
     describe: &Describe,
     paths: &[PathBuf],
     release_holds: &[String],
+    catch_up: bool,
     current_dir: &Path,
 ) -> Result<Value> {
     const STALE_FOLLOW: &str = "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布";
     for key in release_holds {
         names::check_plain("占位键", key)?;
     }
+    let peer_catch_up = if catch_up {
+        for key in release_holds {
+            super::hold::release_locked(&wd.gitdir, key)?;
+        }
+        super::catch_up::before_publish(center, wd)?
+    } else {
+        None
+    };
     wd.check_idle()?;
     wd.settle_follow(center, Who::User)?;
     wd.check_follow_settled(center)?;
     wd.check_resolved(center)?;
     wd.save_if_dirty()?;
-    let main = center.main_info(true)?.main;
+    let main = match peer_catch_up.as_ref() {
+        Some(peer) => peer.main().to_string(),
+        None => center.main_info(true)?.main,
+    };
     let base = wd.base_against(center, &main)?;
     let head = wd.head()?;
     let snap = if paths.is_empty() {
@@ -372,10 +385,33 @@ pub fn publish_only(
         out.published_item = Some(fresh);
     }
     wd.remember_index_snapshot(&tree, &head, &base)?;
-    for key in release_holds {
-        super::hold::release_locked(&wd.gitdir, key)?;
+    if !catch_up {
+        for key in release_holds {
+            super::hold::release_locked(&wd.gitdir, key)?;
+        }
     }
+    finish_peer_catch_up(center, wd, &mut out, peer_catch_up);
     let mut result = report_with(center, wd, out, ReportMode::Publish)?;
     result["snapshot"] = json!(scan);
     Ok(result)
+}
+
+fn finish_peer_catch_up(
+    center: &Center,
+    wd: &mut WorkDir,
+    out: &mut Outcome,
+    peer: Option<super::catch_up::PeerCatchUp>,
+) {
+    let Some(peer) = peer.filter(|_| out.closed.is_none()) else {
+        return;
+    };
+    test_pause("publish_before_catch_up");
+    if super::catch_up::after_publish(center, wd, peer) {
+        if out.closed.is_none() {
+            out.closed = wd.closed_change.take();
+        }
+        if wd.state.change.is_none() {
+            out.published_item = None;
+        }
+    }
 }
