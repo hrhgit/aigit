@@ -86,6 +86,8 @@ pub struct Describe {
     /// `--title ""` (clear title back to default); `None`: unchanged.
     pub title: Option<Option<String>>,
     pub labels: BTreeMap<String, String>,
+    /// Attribution policy, not a request to change metadata.
+    pub agent_on_change: bool,
 }
 
 impl Describe {
@@ -95,7 +97,7 @@ impl Describe {
                 let t = clean(t);
                 (!t.is_empty()).then_some(t)
             }),
-            labels: BTreeMap::new(),
+            ..Self::default()
         };
         for label in labels {
             // Kept as written. It becomes one line of a commit message, so it has to be one line.

@@ -44,7 +44,7 @@ pub fn after_tool(state: &DirState, place: &Place, aigit: &Client, tool: &Tool) 
             return step;
         }
     }
-    let Ok(out) = aigit.publish(paths.as_deref().unwrap_or(&[])) else {
+    let Ok(out) = aigit.publish_snapshot(paths.as_deref().unwrap_or(&[]), false) else {
         // In the middle of a git merge and the like: nothing recorded now.
         if tool.ok != Some(false) {
             step.touched = paths.is_none() || !step.writes.is_empty();

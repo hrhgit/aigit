@@ -301,8 +301,14 @@ impl Client {
         changes_with(&self.dir, self.agent.as_deref(), ids, conflicts)
     }
 
-    pub fn publish(&self, paths: &[PathBuf]) -> Result<Value> {
-        match command_json_answer(&self.dir, self.agent.as_deref(), &["publish"], paths)? {
+    /// Publish an observed snapshot. A different observer alone does not create a version.
+    pub fn publish_snapshot(&self, paths: &[PathBuf], catch_up: bool) -> Result<Value> {
+        let args: &[&str] = if catch_up {
+            &["publish", "--catch-up", "--agent-on-change"]
+        } else {
+            &["publish", "--agent-on-change"]
+        };
+        match command_json_answer(&self.dir, self.agent.as_deref(), args, paths)? {
             Ok(val) => Ok(val),
             Err(refused) => Err(refused.into_error()),
         }

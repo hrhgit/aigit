@@ -56,6 +56,13 @@ impl WorkDir {
     ) -> Result<Option<(String, Value)>> {
         let (configured_machine, agent) = names::validate_local(&self.git)?;
         let head = self.head()?;
+        // Only explicit re-attribution can require a new version by itself.
+        // Use the same comparison on a racing publish and the ordinary fast path.
+        let required_agent = if describe.agent_on_change {
+            None
+        } else {
+            agent.as_deref()
+        };
         let force = !describe.is_empty();
         for _ in 0..MAX_PUBLISH_ROUNDS {
             let reused = match prefetched.take() {
@@ -65,7 +72,7 @@ impl WorkDir {
             if self.state.last_tree.as_deref() == Some(tree)
                 && self.state.last_base.as_deref() == Some(base)
                 && !force
-                && self.center_matches_version(center, agent.as_deref(), reused.as_ref())?
+                && self.center_matches_version(center, required_agent, reused.as_ref())?
             {
                 if self.sync_head_only(center, &head)? {
                     return Ok(None);
@@ -123,7 +130,7 @@ impl WorkDir {
                         tree,
                         base,
                         describe,
-                        agent.as_deref(),
+                        required_agent,
                         index_head,
                     )? {
                         return Ok(done);

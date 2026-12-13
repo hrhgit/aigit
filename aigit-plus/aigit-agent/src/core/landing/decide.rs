@@ -106,7 +106,7 @@ pub(super) fn land_version(
         // longer the directory's content, and landing it would bring back what
         // the followed landing removed.
         let earlier = snap.version.as_deref() != Some(version.as_str());
-        let Ok(value) = call.aigit.json(&["publish", "--catch-up"]) else {
+        let Ok(value) = call.aigit.publish_snapshot(&[], true) else {
             return Landing::Missed;
         };
         *snap = Snapshot::from(&value);

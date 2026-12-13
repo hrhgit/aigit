@@ -162,3 +162,40 @@ fn version_dedup_matrix_for_agent_combinations() {
     assert!(p3_same.json["published"].is_null(), "{}", p3_same.out);
     assert_eq!(p3_same.json["status"]["versions"], 3, "{}", p3_same.out);
 }
+
+#[test]
+fn observer_identity_only_stamps_new_versions() {
+    let lab = Lab::new("observer-identity");
+    let w = lab.connect("w");
+    let observe = |agent: &str, extra: &[&str]| {
+        let mut args = vec!["publish", "--agent-on-change"];
+        args.extend_from_slice(extra);
+        lab.run(
+            &w,
+            &args,
+            &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_AGENT", agent)],
+            None,
+        )
+    };
+    lab.set_line(&w, "f.txt", 3, "written by a person");
+    let original = lab.quiet(&w, &["publish"]);
+    for args in [&[][..], &["--path", "f.txt"], &["--catch-up"]] {
+        let view = observe("agy/one", args);
+        assert_eq!(view.code, 0, "{} {}", view.out, view.err);
+        assert!(view.json["published"].is_null());
+        assert_eq!(
+            view.json["status"]["version"]["commit"],
+            original["published"]
+        );
+    }
+    assert_eq!(observe("invalid", &[]).json["error"], "bad_name");
+    lab.set_line(&w, "f.txt", 3, "actual edit");
+    let edit = observe("agy/one", &["--path", "f.txt"]);
+    assert_eq!(edit.json["status"]["version"]["who"]["agent"], "agy/one");
+    let renamed = observe("codex/two", &["--title", "new title"]);
+    assert_eq!(renamed.json["status"]["versions"], 3, "{}", renamed.out);
+    assert_eq!(
+        renamed.json["status"]["version"]["who"]["agent"],
+        "codex/two"
+    );
+}

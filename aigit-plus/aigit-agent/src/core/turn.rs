@@ -444,12 +444,7 @@ fn publish_and_land_at_turn_end(
 ) -> (Option<i64>, Option<LandingView>, Option<String>) {
     let state = &mut locked.state;
     let catch_up = !hold::has_open_task(state, now());
-    let publish = if catch_up {
-        call.aigit.json(&["publish", "--catch-up"])
-    } else {
-        call.aigit.publish(&[])
-    };
-    let out = match publish {
+    let out = match call.aigit.publish_snapshot(&[], catch_up) {
         Ok(out) => out,
         Err(e) => {
             eprintln!("aigit-agent: 回合结束时没能记下版本：{e}");

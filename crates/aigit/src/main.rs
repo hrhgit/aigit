@@ -359,9 +359,11 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             paths,
             release_holds,
             catch_up,
+            agent_on_change,
             describe: d,
         } => {
-            let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
+            let mut desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
+            desc.agent_on_change = agent_on_change;
             let center = session.prepare()?;
             let mut wd = WorkDir::open(center, &dir)?;
             let mut r = workdir::publish_only(

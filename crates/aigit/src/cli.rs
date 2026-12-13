@@ -123,6 +123,9 @@ pub(crate) enum Cmd {
         /// 先按空闲目录的规则跟上主干，不能跟上时报出原因
         #[arg(long)]
         catch_up: bool,
+        /// 仅在需要记新版本时写入当前 agent，单换身份沿用已有版本
+        #[arg(long)]
+        agent_on_change: bool,
         #[command(flatten)]
         describe: Describe,
     },
