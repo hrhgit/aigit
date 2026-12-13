@@ -11,7 +11,7 @@ use super::state::{self, DirState, IdleState, Locked, Woken};
 use super::tell::failure;
 use super::texts;
 use crate::contract::{WakeAdapter, WakeCall, WakeOutcome, WakeRegistry};
-use crate::hosts;
+use crate::wake_registry::InstalledHosts;
 use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
 use std::fs;
@@ -76,27 +76,9 @@ fn generate_token() -> Result<String, String> {
     Ok(hex)
 }
 
-struct BuiltinWakeRegistry;
-
-impl WakeRegistry for BuiltinWakeRegistry {
-    fn bound(
-        &self,
-        host: &str,
-        binding: Option<&crate::contract::HostBinding>,
-    ) -> Option<Box<dyn WakeAdapter>> {
-        match binding {
-            Some(b) => Some(crate::extension::adapter(host, b)),
-            None => self.get(host),
-        }
-    }
-    fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>> {
-        hosts::wake_adapter(host)
-    }
-}
-
 /// Fast in-memory eligibility check: whether this directory could be woken.
 pub fn may_wake(state: &DirState) -> bool {
-    may_wake_with(state, &BuiltinWakeRegistry)
+    may_wake_with(state, &InstalledHosts)
 }
 
 /// Host-agnostic eligibility check against an arbitrary [`WakeRegistry`].
@@ -147,7 +129,7 @@ const WAKE_INFLIGHT_SECS: u64 = 30;
 /// wake lock while holding the directory state lock cannot deadlock, and
 /// linearizes `wake_dirty` handoffs against concurrent callers.
 pub fn wake(data: &Path, locked: Locked) -> Result<Locked, String> {
-    wake_with(data, locked, &BuiltinWakeRegistry)
+    wake_with(data, locked, &InstalledHosts)
 }
 
 /// Host-agnostic wake entry point taking a [`WakeRegistry`] so tests and future
@@ -402,7 +384,7 @@ fn record_wake_outcome(
 
 /// Lock and attempt to wake one directory (used by `on-event` after durable marking).
 pub fn wake_dir(data: &Path, dir: &str) -> Result<(), String> {
-    wake_dir_with(data, dir, &BuiltinWakeRegistry)
+    wake_dir_with(data, dir, &InstalledHosts)
 }
 
 /// Host-agnostic version of [`wake_dir`] taking a [`WakeRegistry`].

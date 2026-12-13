@@ -8,3 +8,4 @@ pub mod extension;
 pub mod hosts;
 pub(crate) mod platform;
 pub mod usage;
+mod wake_registry;
