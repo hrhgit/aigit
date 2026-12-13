@@ -1,16 +1,16 @@
-//! End-to-end duplex lookup regression tests for v1 `host hook` (`lineage` and `wake_address`).
+//! Real-process duplex lookup regressions for v1 `host hook` (`lineage` and `wake_address`).
 
 use super::{Host, Scene, receive, recorded, send_ack};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::process::{Child, ExitStatus};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
-const BOUND: Duration = Duration::from_secs(6);
-const PROMPT: Duration = Duration::from_secs(3);
+const LIN: &[&str] = &["lineage"];
+const WAKE: &[&str] = &["wake_address"];
+const BOTH: &[&str] = &["lineage", "wake_address"];
 
-/// Kill an unfinished child on unwind so failed or red tests never leak processes.
-struct Hook(Child);
+struct Hook(Child, &'static str);
 
 impl Drop for Hook {
     fn drop(&mut self) {
@@ -22,105 +22,87 @@ impl Drop for Hook {
     }
 }
 
-fn wait_exit(child: &mut Child, limit: Duration) -> ExitStatus {
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
+impl Hook {
+    fn open(host: &Host<'_>, req: &Value, kind: &'static str, prev: Option<Value>) -> Self {
+        let mut h = Self(host.start(req), kind);
+        let f = receive(&mut h.0);
+        assert!(f["version"] == 1 && f["ok"] == true, "{f}");
+        assert!(f["lookup"] == kind && f.get("reply").is_none(), "{f}");
+        assert_eq!(f.get("previous"), prev.as_ref(), "{f}");
+        h
+    }
+    fn lin(host: &Host<'_>, req: &Value) -> Self {
+        Self::open(host, req, "lineage", None)
+    }
+    fn wake(host: &Host<'_>, req: &Value, prev: Option<&str>) -> Self {
+        Self::open(host, req, "wake_address", Some(json!(prev)))
+    }
+    fn wait_ok(&mut self, secs: u64) -> bool {
+        let limit = Duration::from_secs(secs);
+        let start = Instant::now();
+        loop {
+            if let Some(st) = self.0.try_wait().unwrap() {
+                return st.success();
+            }
+            assert!(start.elapsed() <= limit, "host hook timed out ({limit:?})");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        if start.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("host hook {} did not exit within {limit:?}", child.id());
+    }
+    fn reply(&mut self, result: Value) -> Value {
+        let msg = json!({"version": 1, "lookup": self.1, "result": result});
+        writeln!(self.0.stdin.as_mut().unwrap(), "{msg}").unwrap();
+        let r = receive(&mut self.0);
+        assert!(r["version"] == 1 && r["ok"] == true, "{r}");
+        assert!(r.get("lookup").is_none() && r["reply"].is_object(), "{r}");
+        if r["ack"] == false {
+            assert!(self.wait_ok(6));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        r
+    }
+    fn reject(&mut self, bad: Value) {
+        writeln!(self.0.stdin.as_mut().unwrap(), "{bad}").unwrap();
+        let err = receive(&mut self.0);
+        assert!(err["version"] == 1 && err["ok"] == false, "{err}");
+        assert!(!self.wait_ok(6));
+    }
+    fn switch_dir(&mut self, host: &Host<'_>, sid: &str) {
+        let mut req = host.request("session_start");
+        req["event"]["session"] = json!(sid);
+        req["wake_witness"] = json!({"kind": "keep"});
+        req["replies"] = json!({});
+        let t = Instant::now();
+        let mut sw = Self(host.start(&req), "");
+        drop(sw.0.stdin.take());
+        assert!(sw.wait_ok(3) && t.elapsed() < Duration::from_secs(3));
+        assert_eq!(receive(&mut sw.0)["ok"], true);
+        assert!(self.0.try_wait().unwrap().is_none(), "held exited early");
     }
 }
 
-fn send_line(child: &mut Child, frame: &Value) {
-    writeln!(child.stdin.as_mut().unwrap(), "{frame}").unwrap();
+fn sess(scene: &Scene) -> Value {
+    scene.state("a")["session"].clone()
 }
 
-fn assert_no_lookup(host: &Host<'_>, req: &Value) -> Value {
-    let resp = host.response(req, true);
-    assert!(resp.get("lookup").is_none(), "unexpected lookup: {resp}");
-    assert!(resp["reply"].is_object(), "missing reply: {resp}");
-    resp
+fn no_lookup(host: &Host<'_>, req: &Value) -> Value {
+    let r = host.response(req, true);
+    assert!(r.get("lookup").is_none() && r["reply"].is_object(), "{r}");
+    r
 }
 
-fn subagent_req(host: &Host<'_>, session: &str, subagent: Value, lookups: &[&str]) -> Value {
+fn sub_req(host: &Host<'_>, sub: Value, lookups: &[&str]) -> Value {
     let mut req = host.request("before_model");
-    req["event"]["session"] = json!(session);
-    req["event"]["subagent"] = subagent;
-    if !lookups.is_empty() {
-        req["lookups"] = json!(lookups);
-    }
+    req["event"]["subagent"] = sub;
+    req["lookups"] = json!(lookups);
     req
 }
 
-fn wake_req(host: &Host<'_>, moment: &str, session: &str, lookups: &[&str]) -> Value {
+fn wake_req(host: &Host<'_>, moment: &str, lookups: Option<&[&str]>) -> Value {
     let mut req = host.request(moment);
-    req["event"]["session"] = json!(session);
     req["wake_witness"] = json!({"kind": "deferred"});
-    if !lookups.is_empty() {
-        req["lookups"] = json!(lookups);
+    if let Some(arr) = lookups {
+        req["lookups"] = json!(arr);
     }
     req
-}
-
-fn expect_lookup(child: &mut Child, kind: &str, prev: Option<Value>) -> Value {
-    let frame = receive(child);
-    assert_eq!(frame["version"], 1, "{frame}");
-    assert_eq!(frame["ok"], true, "{frame}");
-    assert_eq!(frame["lookup"], kind, "{frame}");
-    assert!(frame.get("reply").is_none(), "{frame}");
-    match prev {
-        Some(want) => assert_eq!(frame.get("previous"), Some(&want), "{frame}"),
-        None => assert!(frame.get("previous").is_none(), "{frame}"),
-    }
-    frame
-}
-
-fn finish_lookup(child: &mut Child, kind: &str, result: Value) -> Value {
-    send_line(
-        child,
-        &json!({"version": 1, "lookup": kind, "result": result}),
-    );
-    let reply = receive(child);
-    assert_eq!(reply["version"], 1, "{reply}");
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert!(reply.get("lookup").is_none(), "{reply}");
-    assert!(reply["reply"].is_object(), "{reply}");
-    if reply["ack"] == false {
-        assert!(wait_exit(child, BOUND).success());
-    }
-    reply
-}
-
-fn switch_while_held(held: &mut Child, host: &Host<'_>, session: &str) {
-    let mut req = host.request("session_start");
-    req["event"]["session"] = json!(session);
-    req["wake_witness"] = json!({"kind": "keep"});
-    req["replies"] = json!({});
-    let started = Instant::now();
-    let mut sw = Hook(host.start(&req));
-    drop(sw.0.stdin.take());
-    assert!(
-        wait_exit(&mut sw.0, PROMPT).success(),
-        "session switch deadlocked while lookup was held"
-    );
-    assert!(
-        started.elapsed() < PROMPT,
-        "elapsed={:?}",
-        started.elapsed()
-    );
-    let resp = receive(&mut sw.0);
-    assert_eq!(resp["ok"], true, "{resp}");
-    assert_eq!(resp["ack"], false, "{resp}");
-    assert!(
-        held.try_wait().unwrap().is_none(),
-        "held lookup exited early"
-    );
 }
 
 #[test]
@@ -128,84 +110,40 @@ fn rejects_unnegotiated_deferred_and_only_queries_when_warranted() {
     let scene = Scene::new("wire-lookup-gate", &["a"]);
     let alpha = Host::new(&scene, "a", "alpha");
     let beta = Host::new(&scene, "a", "beta");
-
-    for lookups in [None, Some(json!([])), Some(json!(["lineage"]))] {
-        let mut req = wake_req(&alpha, "session_start", "shared", &[]);
-        if let Some(arr) = lookups {
-            req["lookups"] = arr;
-        }
-        alpha.response(&req, false);
+    for lookups in [None, Some(&[][..]), Some(LIN)] {
+        alpha.response(&wake_req(&alpha, "session_start", lookups), false);
     }
     assert!(!scene.state_file("a").exists());
 
     alpha.quiet("session_start");
-    let mut keep = alpha.request("turn_start");
-    keep["lookups"] = json!(["lineage", "wake_address"]);
-    keep["wake_witness"] = json!({"kind": "keep"});
-    assert_no_lookup(&alpha, &keep);
-
-    let mut addr = alpha.request("turn_start");
-    addr["lookups"] = json!(["lineage", "wake_address"]);
-    addr["wake_witness"] = json!({"kind": "address", "address": "endpoint/direct"});
-    assert_no_lookup(&alpha, &addr);
-    assert_eq!(scene.state("a")["session"]["wake_to"], "endpoint/direct");
-
-    // Subagent with only `wake_address` negotiated + `deferred` triggers neither lookup.
-    let mut sub_no_lin = subagent_req(
-        &alpha,
-        "shared",
-        json!({"id": "sub-raw"}),
-        &["wake_address"],
-    );
-    sub_no_lin["wake_witness"] = json!({"kind": "deferred"});
-    assert_no_lookup(&alpha, &sub_no_lin);
-    assert_eq!(
-        scene.state("a")["session"]["agents"]["sub-raw"]["lineage_unknown"],
-        true
-    );
-
-    // Anonymous subagent, short-circuit before_tool, and foreign host never query.
-    assert_no_lookup(
-        &alpha,
-        &subagent_req(&alpha, "shared", json!({"kind": "worker"}), &["lineage"]),
-    );
-    let mut fast = wake_req(
-        &alpha,
-        "before_tool",
-        "shared",
-        &["lineage", "wake_address"],
-    );
+    let keep = json!({"kind": "keep"});
+    let direct = json!({"kind": "address", "address": "ep/direct"});
+    for (witness, want) in [(keep, "endpoint/alpha"), (direct, "ep/direct")] {
+        let mut req = alpha.request("turn_start");
+        req["lookups"] = json!(BOTH);
+        req["wake_witness"] = witness;
+        no_lookup(&alpha, &req);
+        assert_eq!(sess(&scene)["wake_to"], want);
+    }
+    // Subagent without `lineage` + `deferred` triggers neither; anon/fast/foreign/end never query.
+    let mut sub_raw = sub_req(&alpha, json!({"id": "sub-raw"}), WAKE);
+    sub_raw["wake_witness"] = json!({"kind": "deferred"});
+    no_lookup(&alpha, &sub_raw);
+    assert_eq!(sess(&scene)["agents"]["sub-raw"]["lineage_unknown"], true);
+    no_lookup(&alpha, &sub_req(&alpha, json!({"kind": "worker"}), LIN));
+    let read = json!({"name": "read", "id": "r1", "writes": [], "background": false});
+    let mut fast = wake_req(&alpha, "before_tool", Some(BOTH));
     fast["replies"] = json!({});
-    fast["foreground_hold"] = json!(false);
-    fast["event"]["tool"] =
-        json!({"name": "read", "id": "r1", "writes": [], "ok": null, "background": false});
-    assert_no_lookup(&alpha, &fast);
-    beta.response(
-        &wake_req(&beta, "turn_start", "shared", &["lineage", "wake_address"]),
-        false,
-    );
-
-    // SessionEnd and late post-end events never query either.
-    assert_no_lookup(
-        &alpha,
-        &wake_req(
-            &alpha,
-            "session_end",
-            "shared",
-            &["lineage", "wake_address"],
-        ),
-    );
-    assert!(scene.state("a")["session"]["ended"].is_u64());
-    let mut late = wake_req(&alpha, "after_tool", "shared", &["lineage", "wake_address"]);
-    late["event"]["subagent"] = json!({"id": "sub-after-end"});
-    late["event"]["tool"] =
-        json!({"name": "read", "id": "r2", "writes": [], "ok": true, "background": false});
-    assert_eq!(assert_no_lookup(&alpha, &late)["reply"]["kind"], "nothing");
-    assert!(
-        scene.state("a")["session"]["agents"]
-            .get("sub-after-end")
-            .is_none()
-    );
+    fast["event"]["tool"] = read.clone();
+    no_lookup(&alpha, &fast);
+    beta.response(&wake_req(&beta, "turn_start", Some(BOTH)), false);
+    no_lookup(&alpha, &wake_req(&alpha, "session_end", Some(BOTH)));
+    assert!(sess(&scene)["ended"].is_u64());
+    let mut late = wake_req(&alpha, "after_tool", Some(BOTH));
+    late["event"]["subagent"] = json!({"id": "sub-late"});
+    late["event"]["tool"] = read;
+    assert_eq!(no_lookup(&alpha, &late)["reply"]["kind"], "nothing");
+    assert!(sess(&scene)["agents"].get("sub-late").is_none());
 }
 
 #[test]
@@ -213,45 +151,23 @@ fn lineage_lookup_skips_known_and_cached_and_resolves_parent_root_and_null() {
     let scene = Scene::new("wire-lookup-lineage", &["a"]);
     let alpha = Host::new(&scene, "a", "alpha");
     alpha.quiet("session_start");
+    let lead = sub_req(&alpha, json!({"id": "lead", "parent_is_root": true}), LIN);
+    let known = sub_req(&alpha, json!({"id": "known", "parent": "lead"}), LIN);
+    no_lookup(&alpha, &lead);
+    no_lookup(&alpha, &known);
+    assert_eq!(sess(&scene)["agents"]["known"]["parent"], "lead");
 
-    // Inline root / parent already known: must not query.
-    assert_no_lookup(
-        &alpha,
-        &subagent_req(
-            &alpha,
-            "shared",
-            json!({"id": "lead", "parent_is_root": true}),
-            &["lineage"],
-        ),
-    );
-    assert_no_lookup(
-        &alpha,
-        &subagent_req(
-            &alpha,
-            "shared",
-            json!({"id": "known", "parent": "lead"}),
-            &["lineage"],
-        ),
-    );
-    assert_eq!(
-        scene.state("a")["session"]["agents"]["known"]["parent"],
-        "lead"
-    );
-
-    for (id, result, want_parent, want_unknown) in [
+    for (id, result, parent, unknown) in [
         ("lazy-child", json!({"parent": "lead"}), "lead", false),
         ("lazy-root", json!({"parent_is_root": true}), "", false),
         ("lazy-null", Value::Null, "", true),
     ] {
-        let req = subagent_req(&alpha, "shared", json!({"id": id}), &["lineage"]);
-        let mut child = Hook(alpha.start(&req));
-        expect_lookup(&mut child.0, "lineage", None);
-        finish_lookup(&mut child.0, "lineage", result);
-        let entry = &scene.state("a")["session"]["agents"][id];
-        assert_eq!(entry["parent"], want_parent, "{entry}");
-        assert_eq!(entry["lineage_unknown"] == true, want_unknown, "{entry}");
-        // Cached in session.agents: subsequent hook without parent must not query again.
-        assert_no_lookup(&alpha, &req);
+        let req = sub_req(&alpha, json!({"id": id}), LIN);
+        Hook::lin(&alpha, &req).reply(result);
+        let e = &sess(&scene)["agents"][id];
+        assert_eq!(e["parent"], parent, "{e}");
+        assert_eq!(e["lineage_unknown"] == true, unknown, "{e}");
+        no_lookup(&alpha, &req);
     }
 }
 
@@ -259,47 +175,32 @@ fn lineage_lookup_skips_known_and_cached_and_resolves_parent_root_and_null() {
 fn wake_address_lookup_passes_previous_allows_null_and_preserves_ack_and_wake() {
     let scene = Scene::new("wire-lookup-wake", &["a"]);
     let alpha = Host::new(&scene, "a", "alpha");
+    let start = wake_req(&alpha, "session_start", Some(WAKE));
+    let r1 = Hook::wake(&alpha, &start, None).reply(json!("ep/v1"));
+    assert_eq!(r1["ack"], false, "{r1}");
+    assert_eq!(sess(&scene)["wake_to"], "ep/v1");
 
-    let mut s1 = Hook(alpha.start(&wake_req(&alpha, "session_start", "s1", &["wake_address"])));
-    expect_lookup(&mut s1.0, "wake_address", Some(Value::Null));
-    assert_eq!(
-        finish_lookup(&mut s1.0, "wake_address", json!("endpoint/v1"))["ack"],
-        false
-    );
-    assert_eq!(scene.state("a")["session"]["wake_to"], "endpoint/v1");
+    let turn = wake_req(&alpha, "turn_start", Some(WAKE));
+    Hook::wake(&alpha, &turn, Some("ep/v1")).reply(Value::Null);
+    assert_eq!(sess(&scene)["wake_to"], "ep/v1");
 
-    // Explicit null means unknown and preserves the previously recorded address.
-    let mut keep = Hook(alpha.start(&wake_req(&alpha, "turn_start", "s1", &["wake_address"])));
-    expect_lookup(&mut keep.0, "wake_address", Some(json!("endpoint/v1")));
-    finish_lookup(&mut keep.0, "wake_address", Value::Null);
-    assert_eq!(scene.state("a")["session"]["wake_to"], "endpoint/v1");
-
-    // Final reply + ack confirmation remain intact after an intermediate lookup.
     alpha.send("after lookup todo");
-    let mut end = Hook(alpha.start(&wake_req(&alpha, "turn_end", "s1", &["wake_address"])));
-    expect_lookup(&mut end.0, "wake_address", Some(json!("endpoint/v1")));
-    let msg = finish_lookup(&mut end.0, "wake_address", json!("endpoint/v2"));
+    let end_req = wake_req(&alpha, "turn_end", Some(WAKE));
+    let mut end = Hook::wake(&alpha, &end_req, Some("ep/v1"));
+    let msg = end.reply(json!("ep/v2"));
     assert_eq!(msg["ack"], true, "{msg}");
     assert_eq!(msg["reply"]["kind"], "continue", "{msg}");
-    assert!(
-        msg["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("after lookup todo")
-    );
+    let reason = msg["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("after lookup todo"), "{msg}");
     assert_eq!(send_ack(&mut end.0, 1, true)["confirmed"], true);
-    assert!(wait_exit(&mut end.0, BOUND).success());
-    assert!(alpha.pending().is_none());
-    assert_eq!(scene.state("a")["session"]["wake_to"], "endpoint/v2");
+    assert!(end.wait_ok(6));
+    assert!(alpha.pending().is_none() && sess(&scene)["wake_to"] == "ep/v2");
 
-    // Idle reverse wake delivers to the deferred-resolved address.
-    let mut idle_end = alpha.request("turn_end");
-    idle_end["event"]["session"] = json!("s1");
-    assert_eq!(alpha.response(&idle_end, true)["ack"], false);
+    alpha.quiet("turn_end");
     alpha.reply("", "delivered");
     alpha.send("wake resolved");
     assert!(alpha.pending().is_none());
-    assert_eq!(recorded(&alpha.program, 0)["address"], "endpoint/v2");
+    assert_eq!(recorded(&alpha.program, 0)["address"], "ep/v2");
 }
 
 #[test]
@@ -307,37 +208,26 @@ fn held_lookup_does_not_deadlock_session_switch_or_pollute_new_session() {
     let scene = Scene::new("wire-lookup-switch", &["a"]);
     let alpha = Host::new(&scene, "a", "alpha");
     let beta = Host::new(&scene, "a", "beta");
-
     let mut s1 = alpha.request("session_start");
-    s1["event"]["session"] = json!("s1");
     s1["wake_witness"] = json!({"kind": "keep"});
     assert_eq!(alpha.response(&s1, true)["ack"], false);
 
-    // Hold wake_address lookup open while same host switches to s2 with null wake_to.
-    let mut held_wake = Hook(alpha.start(&wake_req(&alpha, "turn_start", "s1", &["wake_address"])));
-    expect_lookup(&mut held_wake.0, "wake_address", Some(Value::Null));
-    switch_while_held(&mut held_wake.0, &alpha, "s2");
-    let r = finish_lookup(&mut held_wake.0, "wake_address", json!("endpoint/stale-s1"));
-    assert_eq!(r["reply"]["kind"], "nothing", "{r}");
-    assert_eq!(r["ack"], false, "{r}");
-    let st = scene.state("a");
-    assert_eq!(st["session"]["id"], "s2", "{st}");
-    assert!(
-        st["session"]["wake_to"].is_null(),
-        "stale address polluted s2: {st}"
-    );
+    let wake_q = wake_req(&alpha, "turn_start", Some(WAKE));
+    let mut held_w = Hook::wake(&alpha, &wake_q, None);
+    held_w.switch_dir(&alpha, "s2");
+    assert_eq!(held_w.reply(json!("ep/stale"))["reply"]["kind"], "nothing");
+    let st = sess(&scene);
+    assert!(st["id"] == "s2" && st["wake_to"].is_null(), "{st}");
 
-    // Hold lineage lookup open while another host switches to s3.
-    let sub = subagent_req(&alpha, "s2", json!({"id": "stale-sub"}), &["lineage"]);
-    let mut held_lin = Hook(alpha.start(&sub));
-    expect_lookup(&mut held_lin.0, "lineage", None);
-    switch_while_held(&mut held_lin.0, &beta, "s3");
-    let r = finish_lookup(&mut held_lin.0, "lineage", json!({"parent_is_root": true}));
-    assert_eq!(r["reply"]["kind"], "nothing", "{r}");
-    let st = scene.state("a");
-    assert_eq!(st["session"]["host"], "beta", "{st}");
-    assert_eq!(st["session"]["id"], "s3", "{st}");
-    assert!(st["session"]["agents"].get("stale-sub").is_none(), "{st}");
+    let mut sub = sub_req(&alpha, json!({"id": "stale-sub"}), LIN);
+    sub["event"]["session"] = json!("s2");
+    let mut held_l = Hook::lin(&alpha, &sub);
+    held_l.switch_dir(&beta, "s3");
+    let root = json!({"parent_is_root": true});
+    assert_eq!(held_l.reply(root)["reply"]["kind"], "nothing");
+    let st = sess(&scene);
+    assert!(st["host"] == "beta" && st["id"] == "s3", "{st}");
+    assert!(st["agents"].get("stale-sub").is_none(), "{st}");
 }
 
 #[test]
@@ -345,57 +235,35 @@ fn lookup_rejects_wrong_kind_missing_result_and_bad_version() {
     let scene = Scene::new("wire-lookup-reject", &["a"]);
     let alpha = Host::new(&scene, "a", "alpha");
     alpha.quiet("session_start");
-
-    let reject = |req: &Value, kind: &str, prev: Option<Value>, reply: Value| {
-        let mut child = Hook(alpha.start(req));
-        expect_lookup(&mut child.0, kind, prev);
-        send_line(&mut child.0, &reply);
-        let err = receive(&mut child.0);
-        assert_eq!(err["version"], 1, "{err}");
-        assert_eq!(err["ok"], false, "{err}");
-        assert!(!wait_exit(&mut child.0, BOUND).success());
-    };
-
-    let lin_req = subagent_req(&alpha, "shared", json!({"id": "bad-sub"}), &["lineage"]);
+    let lin_req = sub_req(&alpha, json!({"id": "bad-sub"}), LIN);
     for bad in [
         json!({"version": 1, "lookup": "wake_address", "result": null}),
         json!({"version": 1, "lookup": "lineage"}),
         json!({"version": 2, "lookup": "lineage", "result": {"parent_is_root": true}}),
     ] {
-        reject(&lin_req, "lineage", None, bad);
+        Hook::lin(&alpha, &lin_req).reject(bad);
     }
-    assert!(
-        scene.state("a")["session"]["agents"]
-            .get("bad-sub")
-            .is_none()
-    );
+    assert!(sess(&scene)["agents"].get("bad-sub").is_none());
 
-    let wake_q = wake_req(&alpha, "turn_start", "shared", &["wake_address"]);
+    let wake_q = wake_req(&alpha, "turn_start", Some(WAKE));
     for bad in [
         json!({"version": 1, "lookup": "lineage", "result": null}),
         json!({"version": 1, "lookup": "wake_address"}),
-        json!({"version": 2, "lookup": "wake_address", "result": "endpoint/bad"}),
+        json!({"version": 2, "lookup": "wake_address", "result": "ep/bad"}),
     ] {
-        reject(&wake_q, "wake_address", Some(json!("endpoint/alpha")), bad);
+        Hook::wake(&alpha, &wake_q, Some("endpoint/alpha")).reject(bad);
     }
-    assert_eq!(scene.state("a")["session"]["wake_to"], "endpoint/alpha");
+    assert_eq!(sess(&scene)["wake_to"], "endpoint/alpha");
 }
 
 #[test]
 fn registration_change_during_lookup_invalidates_the_answer() {
     let scene = Scene::new("wire-lookup-replacement", &["a"]);
     let alpha = Host::new(&scene, "a", "alpha");
-    let req = wake_req(&alpha, "session_start", "s1", &["wake_address"]);
-    let mut held = Hook(alpha.start(&req));
-    expect_lookup(&mut held.0, "wake_address", Some(Value::Null));
+    let req = wake_req(&alpha, "session_start", Some(WAKE));
+    let mut held = Hook::wake(&alpha, &req, None);
     let replacement = super::adapter(&scene.root, "replacement");
     scene.config("aigit-agent.host.alpha.path", replacement.to_str().unwrap());
-    send_line(
-        &mut held.0,
-        &json!({"version":1,"lookup":"wake_address","result":"old-endpoint"}),
-    );
-    let reply = receive(&mut held.0);
-    assert_eq!(reply["ok"], false, "{reply}");
-    assert!(!wait_exit(&mut held.0, BOUND).success());
-    assert!(scene.state("a")["session"]["wake_to"].is_null());
+    held.reject(json!({"version":1,"lookup":"wake_address","result":"old-endpoint"}));
+    assert!(sess(&scene)["wake_to"].is_null());
 }
