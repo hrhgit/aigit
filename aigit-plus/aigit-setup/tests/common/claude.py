@@ -37,7 +37,8 @@ log = Path(__file__).with_suffix(".log")
 with log.open("a", encoding="utf-8") as out:
     print(json.dumps(args), file=out)
 fail = log.with_suffix(".fail")
-if fail.exists() and fail.read_text() == op:
+failure = fail.read_text() if fail.exists() else ""
+if failure == op:
     sys.exit(f"simulated claude {op} failure")
 
 scope = args[args.index("--scope") + 1] if "--scope" in args else "user"
@@ -51,4 +52,6 @@ if op == "install" or path.is_file():
     else:
         enabled.pop(plugin, None)
     path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    if failure == f"after-{op}":
+        sys.exit(f"simulated claude failure after {op}")
 print('{"outcome":"ok"}')

@@ -13,6 +13,45 @@ fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn failed_install_restoring_original_bytes_does_not_revive_a_claim() {
+    let lab = LifecycleLab::claude_only("reinstall-after-write");
+    let wt = lab.repo.connect("wt-reinstall");
+    lab.finish_worktree_with_commit(&wt, "src/done.txt", "done\n", "done");
+    let install = ["--only", "agent"];
+    assert_eq!(lab.setup(&install).code, 0);
+    let config = wt.join(CLAUDE_CFG);
+    let original = fs::read(&config).unwrap();
+    let manifest = lab.manifest_of(&wt);
+    assert!(manifest.is_file());
+    assert_eq!(
+        find_dir(&lab.prune_ready(&[&wt], true).json, "wt-reinstall")["verdict"],
+        "prune"
+    );
+
+    // 用户移除开关。重装时宿主恰好恢复了原字节，但在 setup 记新清单之前报错。
+    lab.repo.write(&wt, CLAUDE_CFG, "{\"enabledPlugins\":{}}\n");
+    let fail = lab.repo.bin_dir.join("claude.fail");
+    fs::write(&fail, "after-install").unwrap();
+    let failed = lab.setup(&install);
+    assert_eq!(failed.code, 1, "{}", failed.out);
+    assert_eq!(failed.json["failed_step"], "host:claude:wt-reinstall");
+    assert_eq!(step_status(&failed.json, "owned"), Some("not_run"));
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(!manifest.exists());
+
+    for retry in [false, true] {
+        if retry {
+            fs::remove_file(&fail).unwrap();
+            assert_eq!(lab.setup(&install).code, 0);
+            assert!(!manifest.exists());
+        }
+        let prune = lab.prune_ready(&[&wt], false);
+        assert_kept(&prune.json, "wt-reinstall", "other_ignored");
+        assert_eq!(fs::read(&config).unwrap(), original);
+    }
+}
+
+#[test]
 fn changed_market_invalidates_an_existing_claim_before_prune() {
     for remove in [false, true] {
         let lab = LifecycleLab::claude_only(if remove {
