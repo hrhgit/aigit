@@ -60,7 +60,7 @@ pub(crate) fn purge(db: &Connection) -> Result<()> {
 /// new version may have arrived without a matching comparison. A full
 /// invalidation (main or rules) retires all rows until the writeback.
 pub(crate) const CURRENT: &str = "(SELECT * FROM conflicts x
-    WHERE x.a_version<>'' AND (NOT EXISTS (SELECT 1 FROM stale) OR (
+    WHERE x.a_version<>'' AND ((SELECT MAX(id) FROM stale) IS NULL OR (
         NOT EXISTS (SELECT 1 FROM stale WHERE change_id='')
         AND x.a_version=(SELECT commit_sha FROM versions WHERE change_id=x.a ORDER BY seq DESC LIMIT 1)
         AND (x.b='' OR x.b_version=(SELECT commit_sha FROM versions WHERE change_id=x.b ORDER BY seq DESC LIMIT 1))

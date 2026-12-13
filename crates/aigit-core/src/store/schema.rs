@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS merges(
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
   PRIMARY KEY(rules, base, ours, theirs));
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS stale_change ON stale(change_id);
 CREATE TABLE IF NOT EXISTS diffs(
   a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
   kinds TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(a, b));
@@ -205,6 +206,7 @@ const REQUIRED_INDEXES: &[&str] = &[
     "queue_rollback",
     "verdicts_commit",
     "merges_time",
+    "stale_change",
     "diffs_time",
 ];
 

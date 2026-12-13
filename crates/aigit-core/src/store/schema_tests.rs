@@ -85,6 +85,7 @@ fn schema_has_expected_tables_and_indexes() {
         "queue_rollback",
         "verdicts_commit",
         "conflicts_b",
+        "stale_change",
         "origins_attached",
         "versions_head",
         "trunk_positions_step",
@@ -409,4 +410,19 @@ fn store_caches_machine_id_and_changed_in_memory_before_sqlite() {
     drop(db2);
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn existing_format_three_adds_stale_index_without_losing_pending_work() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch("DROP INDEX stale_change; INSERT INTO stale(change_id) VALUES(''),('a');")
+        .unwrap();
+    assert!(!schema_is_current(&db).unwrap());
+    ensure_schema(&db, false).unwrap();
+    assert!(schema_is_current(&db).unwrap());
+    let pending: i64 = db
+        .query_row("SELECT count(*) FROM stale", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pending, 2);
 }
