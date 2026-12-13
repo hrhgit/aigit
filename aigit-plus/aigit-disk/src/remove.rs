@@ -34,20 +34,34 @@ pub fn empty_trash(trash_dir: &Path) {
     }
 }
 
-/// 删掉一块缓存：先改名挪进 `trash_dir` 再立刻删掉；跨文件系统（`CrossesDevices`）时原地删。
+/// 删掉一块缓存：先确认目标仍是真实目录（不是软链接），再改名挪进 `trash_dir` 并立刻删掉；
+/// 跨文件系统（`CrossesDevices`）时原地删。
 pub fn remove_cache(cache_path: &Path, trash_dir: &Path) -> io::Result<RemoveMethod> {
+    let clean = crate::prune_guard::strip_trailing_sep(cache_path);
+    match fs::symlink_metadata(&clean) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "缓存目标已不是真实目录，拒绝删除",
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RemoveMethod::AlreadyGone),
+        Err(e) => return Err(e),
+    }
+
     fs::create_dir_all(trash_dir)?;
     let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = format!("{}-{}-{seq}", now(), std::process::id());
     let trashed = trash_dir.join(name);
 
-    match fs::rename(cache_path, &trashed) {
+    match fs::rename(&clean, &trashed) {
         Ok(()) => {
             fs::remove_dir_all(&trashed)?;
             Ok(RemoveMethod::ViaTrash)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(RemoveMethod::AlreadyGone),
-        Err(e) if e.kind() == ErrorKind::CrossesDevices => match fs::remove_dir_all(cache_path) {
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => match fs::remove_dir_all(&clean) {
             Ok(()) => Ok(RemoveMethod::InPlace),
             Err(e2) if e2.kind() == ErrorKind::NotFound => Ok(RemoveMethod::AlreadyGone),
             Err(e2) => Err(e2),

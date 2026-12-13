@@ -61,7 +61,7 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 
 ## 要内核知道的
 
-没有。用到的都是现成的：`git worktree list --porcelain -z`，`git ls-files --others --ignored --exclude-standard --directory -z`，`aigit dirs --json`，`aigit -C <目录> hold --list --json`，事件订阅，`status` 的警报出口，外部命令。插件数据放在 `<数据目录>/disk/`：`state.json`、`lock`、`trash/`、`sweep.log`。
+没有。用到的都是现成的：`git worktree list --porcelain -z`，`git ls-files --others --ignored --exclude-standard --directory -z`，`aigit dirs --json`，`aigit -C <目录> hold --list --json`，事件订阅，`status` 的警报出口，外部命令。插件数据放在 `<数据目录>/disk/`：`state.json`、`lock`、`trash/`、`prune-stage/`、`preserved/`、`sweep.log`（其中 `prune-stage/` 存回收中途的生成物暂存，`preserved/` 存无法安全放回原处的持久保留副本，均不随 `trash/` 清空）。
 
 以后要是想在新目录建好时给它备好依赖（从别的目录复制一份，文件系统支持时不占空间），才会碰到缺口：事件是留下它的那条命令结束以后才送的，赶不上 agent 自己开始装依赖，两边会同时写一个目录。那需要“目录建好时当场叫到”的一个时机，是给命令行加接口的事，到时候过 `AGENTS.md` 的三问；现在不提。
 

@@ -43,13 +43,37 @@ pub struct GeneratedJudgement {
     pub unproven: Vec<Unproven>,
 }
 
+enum ManifestState {
+    Bound(Manifest),
+    /// 清单格式合法但未绑定到当前工作目录（例如检出被移到新目录、或从别处拷来）：
+    /// 其中的根仍必须受证据保护，但清单本身不作数。
+    Unbound(Manifest),
+    /// 清单损坏、不可读或格式号不认识：对全部生成物按缺依据保守保留。
+    CorruptOrUnknown,
+    Missing,
+}
+
+fn load_manifest_state(wt: &Path) -> ManifestState {
+    match owned::load(wt) {
+        Ok(Some(m)) if m.bound_to(wt) => ManifestState::Bound(m),
+        Ok(Some(m)) if m.format == owned::FORMAT => ManifestState::Unbound(m),
+        Ok(Some(_)) | Err(_) => ManifestState::CorruptOrUnknown,
+        Ok(None) => ManifestState::Missing,
+    }
+}
+
 /// 判断 `generated` 里哪些路径有依据可删（只读，不改任何文件）。
 pub fn judge(wt: &Path, generated: &[GeneratedEntry]) -> GeneratedJudgement {
-    let manifest = owned::load_bound(wt);
-    let roots = proof_roots(manifest.as_ref());
+    let state = load_manifest_state(wt);
+    let (trusted, roots, require_all) = match &state {
+        ManifestState::Bound(m) => (Some(m), proof_roots(Some(m)), false),
+        ManifestState::Unbound(m) => (None, proof_roots(Some(m)), false),
+        ManifestState::CorruptOrUnknown => (None, proof_roots(None), true),
+        ManifestState::Missing => (None, proof_roots(None), false),
+    };
     let mut out = GeneratedJudgement::default();
     for entry in generated {
-        if !roots.iter().any(|r| overlaps(&entry.rel, r)) {
+        if !require_all && !roots.iter().any(|r| overlaps(&entry.rel, r)) {
             out.allowed.push(entry.abs.clone());
             continue;
         }
@@ -57,15 +81,15 @@ pub fn judge(wt: &Path, generated: &[GeneratedEntry]) -> GeneratedJudgement {
         walk(wt, &entry.rel, &mut files);
         for rel in files {
             let abs = wt.join(&rel);
-            if !roots.iter().any(|r| within(&rel, r)) {
+            if !require_all && !roots.iter().any(|r| within(&rel, r)) {
                 out.allowed.push(abs);
                 continue;
             }
-            let proof = match &manifest {
+            let proof = match trusted {
                 Some(m) => m.prove(wt, &rel),
                 None => unrecorded_or_not_file(wt, &rel),
             };
-            match (proof, manifest.as_ref().and_then(|m| m.get(&rel))) {
+            match (proof, trusted.and_then(|m| m.get(&rel))) {
                 (Proof::Owned, Some(rec)) => {
                     out.allowed.push(abs.clone());
                     out.proven.push(ProvenFile {

@@ -113,7 +113,7 @@ pub fn has_cachedir_tag(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(&tag) else {
         return false;
     };
-    if meta.is_dir() {
+    if !meta.file_type().is_file() {
         return false;
     }
     let Ok(mut f) = File::open(&tag) else {

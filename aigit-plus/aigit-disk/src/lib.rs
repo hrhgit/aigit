@@ -11,7 +11,10 @@ pub mod inuse;
 pub mod measure;
 pub mod owned;
 pub mod prune;
+mod prune_exec;
+pub(crate) mod prune_guard;
 pub mod prune_ignored;
+mod prune_recover;
 pub mod prune_report;
 pub mod prune_stage;
 pub mod remove;
@@ -20,6 +23,7 @@ pub mod space;
 pub mod state;
 pub mod status;
 pub mod sweep;
+pub(crate) mod testhook;
 pub mod trunk;
 
 pub use aigit_plugin_kit::aigit::Point;
@@ -66,6 +70,14 @@ impl Repo {
 
     pub fn trash_dir(&self) -> PathBuf {
         self.state_dir.join("trash")
+    }
+
+    pub fn prune_stage_dir(&self) -> PathBuf {
+        self.state_dir.join("prune-stage")
+    }
+
+    pub fn preserved_dir(&self) -> PathBuf {
+        self.state_dir.join("preserved")
     }
 
     pub fn state_path(&self) -> PathBuf {

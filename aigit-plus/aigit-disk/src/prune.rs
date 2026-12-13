@@ -3,17 +3,23 @@
 use crate::config::{Config, PruneExpire};
 use crate::inuse::{self, REASON_CWD, REASON_HELD, REASON_WORKTREE, Verdict};
 use crate::measure;
+use crate::prune_exec::{
+    check_clean_and_not_busy, not_in_trunk_entry, recheck_before_remove, remove_worktree,
+};
+use crate::prune_guard::{
+    VerifiedWorktree, is_symlink_path, lexical_with_canon_parent, verify_linked_worktree,
+};
 use crate::prune_ignored::{IgnoredOk, check_ignored_and_caches};
 use crate::prune_report::{
-    PruneDirEntry, PruneOutcome, PruneReport, REASON_DIRTY, REASON_GENERATED_UNPROVEN,
-    REASON_LOCKED, REASON_MAIN, REASON_NOT_IN_TRUNK, REASON_OPEN_CHANGE, format_prune_message,
+    PruneDirEntry, PruneOutcome, PruneReport, REASON_GENERATED_UNPROVEN, REASON_LOCKED,
+    REASON_MAIN, REASON_OPEN_CHANGE, format_prune_message,
 };
 use crate::prune_stage;
 use crate::remove;
 use crate::trunk;
 use crate::{Repo, Result, err, format_age, now};
 use aigit_plugin_kit::fsutil::{self, DirMap, normalize_path};
-use aigit_plugin_kit::git::WorktreeInfo;
+use aigit_plugin_kit::git::{self, WorktreeInfo};
 use aigit_plugin_kit::platform::{self, ProcessTable};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -31,6 +37,8 @@ pub struct PruneOptions {
 
 enum EvalResult {
     Eligible {
+        verified: VerifiedWorktree,
+        head_oid: Option<String>,
         ignored: IgnoredOk,
         written: i64,
         freed: u64,
@@ -38,7 +46,7 @@ enum EvalResult {
     Keep(PruneDirEntry),
 }
 
-struct LivePruneState {
+pub(crate) struct LivePruneState {
     procs: Option<Option<ProcessTable>>,
     ignored_pids: HashSet<u32>,
     changes: Option<DirMap<Option<String>>>,
@@ -55,7 +63,7 @@ impl LivePruneState {
         }
     }
 
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.procs = None;
         self.changes = None;
     }
@@ -94,9 +102,12 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         }
     };
 
-    if !opts.dry_run {
+    let mut notes = if opts.dry_run {
+        Vec::new()
+    } else {
         remove::empty_trash(&repo.trash_dir());
-    }
+        prune_stage::recover_interrupted(&repo.state_dir, &repo.common_dir)
+    };
 
     let all_wts = repo.worktrees()?;
     let existing_wts: Vec<WorktreeInfo> = all_wts
@@ -130,7 +141,6 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         entries.push(entry);
     }
 
-    let mut notes = Vec::new();
     let skipped_procs = live
         .procs
         .as_ref()
@@ -161,14 +171,33 @@ fn resolve_targets(
         return Ok(existing_wts.to_vec());
     }
     let mut out: Vec<WorktreeInfo> = Vec::with_capacity(raw_dirs.len());
+    let mut seen_keys: Vec<PathBuf> = Vec::with_capacity(raw_dirs.len());
     for d in raw_dirs {
-        let Some(matched) = existing_wts.iter().find(|wt| fsutil::same_dir(&wt.path, d)) else {
-            return err("no_dir", format!("{} 不是本仓库的工作目录", d.display()));
-        };
-        if !out
+        let key = lexical_with_canon_parent(d);
+        let direct = existing_wts
             .iter()
-            .any(|prev| fsutil::same_dir(&prev.path, &matched.path))
-        {
+            .find(|wt| lexical_with_canon_parent(&wt.path) == key);
+        let matched = match direct {
+            Some(wt) => wt,
+            None if is_symlink_path(d) => {
+                return err(
+                    "no_dir",
+                    format!("{} 是软链接，不是本仓库的工作目录", d.display()),
+                );
+            }
+            None => {
+                let Some(wt) = existing_wts
+                    .iter()
+                    .find(|wt| !is_symlink_path(&wt.path) && fsutil::same_dir(&wt.path, d))
+                else {
+                    return err("no_dir", format!("{} 不是本仓库的工作目录", d.display()));
+                };
+                wt
+            }
+        };
+        let matched_key = lexical_with_canon_parent(&matched.path);
+        if !seen_keys.contains(&matched_key) {
+            seen_keys.push(matched_key);
             out.push(matched.clone());
         }
     }
@@ -188,7 +217,7 @@ fn process_worktree(
 ) -> Result<PruneDirEntry> {
     let branch = short_branch(wt.branch.as_deref());
     let dir_str = wt.path.to_string_lossy().into_owned();
-    let (ignored, written, freed) = match evaluate_worktree(
+    let (verified, mut head_oid, mut ignored, written, freed) = match evaluate_worktree(
         repo,
         cfg,
         opts,
@@ -200,10 +229,12 @@ fn process_worktree(
         live,
     )? {
         EvalResult::Eligible {
+            verified,
+            head_oid,
             ignored,
             written,
             freed,
-        } => (ignored, written, freed),
+        } => (verified, head_oid, ignored, written, freed),
         EvalResult::Keep(entry) => return Ok(entry),
     };
 
@@ -218,11 +249,32 @@ fn process_worktree(
         ));
     }
 
-    // 真实动手前当场复核易变状态（改动、占位、进程、工作区干净），避免前面删除耗时引入竞态。
-    if let Some(keep) = recheck_live_before_remove(repo, wt, branch.as_deref(), start_norm, live)? {
+    if let Some(keep) = recheck_before_remove(
+        repo,
+        cfg,
+        wt,
+        &verified,
+        &mut head_oid,
+        &mut ignored,
+        &branch,
+        all_wt_norms,
+        main_commit,
+        start_norm,
+        live,
+    )? {
         return Ok(keep);
     }
-    let removed = remove_worktree(repo, cfg, wt, &branch, all_wt_norms, ignored)?;
+    let removed = remove_worktree(
+        repo,
+        cfg,
+        wt,
+        &verified,
+        head_oid.as_deref(),
+        main_commit,
+        &branch,
+        all_wt_norms,
+        ignored,
+    )?;
     if let Err(mut entry) = removed {
         entry.written.get_or_insert(written);
         return Ok(entry);
@@ -237,80 +289,6 @@ fn process_worktree(
         freed,
         format_prune_message(branch.as_deref(), false),
     ))
-}
-
-/// 动手删一个已判定可删的工作目录：有依据的生成物先挪到可恢复位置并再核一次摘要，
-/// 再用同一套判断重扫被忽略文件；缓存改名进 trash 再删，最后 `git worktree remove`（不加 --force）。
-/// 任一步不成就把生成物挪回并给出保留或失败记录。
-fn remove_worktree(
-    repo: &Repo,
-    cfg: &Config,
-    wt: &WorktreeInfo,
-    branch: &Option<String>,
-    all_wt_norms: &[PathBuf],
-    ignored: IgnoredOk,
-) -> Result<std::result::Result<(), PruneDirEntry>> {
-    let dir_str = wt.path.to_string_lossy().into_owned();
-    let staged = match prune_stage::stage(&repo.trash_dir(), &ignored.generated.proven) {
-        Ok(s) => s,
-        Err(msg) => {
-            let keep =
-                PruneDirEntry::keep(&dir_str, branch.clone(), REASON_GENERATED_UNPROVEN, msg);
-            return Ok(Err(keep));
-        }
-    };
-    let rescan = match check_ignored_and_caches(wt, cfg, &dir_str, branch, all_wt_norms) {
-        Ok(Ok(rescan)) => rescan,
-        Ok(Err(keep)) => return Ok(Err(with_restore(keep, staged))),
-        Err(e) => {
-            restore_quietly(staged);
-            return Err(e);
-        }
-    };
-    for cache in &rescan.scan.caches {
-        if let Err(e) = remove::remove_cache(&cache.path, &repo.trash_dir()) {
-            let msg = format!("清理缓存 {} 失败：{e}", cache.path.display());
-            let failed = PruneDirEntry::failed(&dir_str, branch.clone(), None, msg);
-            return Ok(Err(with_restore(failed, staged)));
-        }
-    }
-    let rm_out = match repo.run(&["worktree", "remove", "--", &dir_str]) {
-        Ok(out) => out,
-        Err(e) => {
-            restore_quietly(staged);
-            return Err(e);
-        }
-    };
-    if rm_out.code != 0 {
-        let detail = rm_out.stderr.trim();
-        let msg = if detail.is_empty() {
-            format!("git worktree remove 拒绝（退出码 {}）", rm_out.code)
-        } else {
-            format!("git worktree remove 拒绝：{detail}")
-        };
-        let failed = PruneDirEntry::failed(&dir_str, branch.clone(), None, msg);
-        return Ok(Err(with_restore(failed, staged)));
-    }
-    staged.discard();
-    Ok(Ok(()))
-}
-
-/// 把挪走的生成物放回原处；放不回的（原处已有新文件）在说明里写出暂存路径。
-fn with_restore(mut entry: PruneDirEntry, staged: prune_stage::Staged) -> PruneDirEntry {
-    let left = staged.restore();
-    if !left.is_empty() {
-        let list: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
-        entry.message = format!(
-            "{}；生成物原处已有新文件，留在 {}",
-            entry.message,
-            list.join("、")
-        );
-    }
-    entry
-}
-
-fn restore_quietly(staged: prune_stage::Staged) {
-    let _ = staged.restore();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,38 +306,40 @@ fn evaluate_worktree(
     let dir_str = wt.path.to_string_lossy().into_owned();
     let branch_owned = branch.map(str::to_string);
 
-    // 条件 1：不是主检出，没被锁住，里面也不包含其它工作目录。
-    if let Some(keep) = check_static_guards(wt, &dir_str, &branch_owned, all_wt_norms) {
-        return Ok(EvalResult::Keep(keep));
+    // 条件 1：不是主检出，没被锁住，身份双向核实无软链接替换，且不包含其它工作目录。
+    let verified = match check_static_guards(repo, wt, &dir_str, &branch_owned, all_wt_norms) {
+        Ok(v) => v,
+        Err(keep) => return Ok(EvalResult::Keep(*keep)),
+    };
+    if opts.dry_run && prune_stage::has_pending_for(&repo.state_dir, &wt.path, &verified.admin_dir)
+    {
+        return Ok(EvalResult::Keep(PruneDirEntry::keep(
+            dir_str,
+            branch_owned,
+            REASON_GENERATED_UNPROVEN,
+            "上次回收在移出生成物后中断，尚有未恢复的暂存文件，请先运行不带 -n 的 prune 自动恢复并重判",
+        )));
     }
     // 条件 2：没有开着的改动、没被 hold 占着、没有进程在里面。
     if let Some(keep) = check_active_signals(repo, wt, branch, start_norm, live)? {
         return Ok(EvalResult::Keep(keep));
     }
-    // 条件 3：工作区干净。
-    if !trunk::is_worktree_clean(&wt.path)? {
-        return Ok(EvalResult::Keep(PruneDirEntry::keep(
-            dir_str,
-            branch_owned,
-            REASON_DIRTY,
-            "工作区不干净，有未提交修改或未跟踪文件",
-        )));
+    // 条件 3：没有进行中的 git 操作，且工作区干净（含索引暂存与跳过标记检查）。
+    if let Some(keep) =
+        check_clean_and_not_busy(&wt.path, &verified.admin_dir, &dir_str, &branch_owned)?
+    {
+        return Ok(EvalResult::Keep(keep));
     }
     // 条件 4：内容全在主干里（与 du 共用同一判断）。
+    let head_oid = git::resolve_ref_fast(&verified.admin_dir, &repo.common_dir, "HEAD");
     if !trunk::is_content_in_trunk(repo, &wt.path, main_commit)? {
-        let msg = if main_commit.is_none() {
-            "仓库尚未建立主干（refs/aigit/main），无法确认内容已进主干"
-        } else {
-            "目录里有尚未进入主干的提交或内容"
-        };
-        return Ok(EvalResult::Keep(PruneDirEntry::keep(
-            dir_str,
-            branch_owned,
-            REASON_NOT_IN_TRUNK,
-            msg,
+        return Ok(EvalResult::Keep(not_in_trunk_entry(
+            &dir_str,
+            &branch_owned,
+            main_commit,
         )));
     }
-    // 条件 5：被忽略文件只能是可清缓存或生成物。
+    // 条件 5：被忽略文件只能是可清缓存或有依据的生成物。
     let ignored = match check_ignored_and_caches(wt, cfg, &dir_str, &branch_owned, all_wt_norms)? {
         Ok(ignored) => ignored,
         Err(keep) => return Ok(EvalResult::Keep(keep)),
@@ -387,6 +367,8 @@ fn evaluate_worktree(
 
     let freed = measure::measure_path_excluding(&wt.path, &[]).bytes;
     Ok(EvalResult::Eligible {
+        verified,
+        head_oid,
         ignored,
         written,
         freed,
@@ -394,47 +376,52 @@ fn evaluate_worktree(
 }
 
 fn check_static_guards(
+    repo: &Repo,
     wt: &WorktreeInfo,
     dir_str: &str,
     branch: &Option<String>,
     all_wt_norms: &[PathBuf],
-) -> Option<PruneDirEntry> {
+) -> std::result::Result<VerifiedWorktree, Box<PruneDirEntry>> {
     if wt.is_main {
-        return Some(PruneDirEntry::keep(
+        return Err(Box::new(PruneDirEntry::keep(
             dir_str,
             branch.clone(),
             REASON_MAIN,
             "主检出目录不能删除",
-        ));
+        )));
     }
     if wt.locked {
         let msg = match &wt.lock_reason {
             Some(r) => format!("已被 git worktree lock 锁住（{r}）"),
             None => "已被 git worktree lock 锁住".into(),
         };
-        return Some(PruneDirEntry::keep(
+        return Err(Box::new(PruneDirEntry::keep(
             dir_str,
             branch.clone(),
             REASON_LOCKED,
             msg,
-        ));
+        )));
     }
+    let verified =
+        verify_linked_worktree(&repo.common_dir, &wt.path).map_err(|(reason, msg)| {
+            Box::new(PruneDirEntry::keep(dir_str, branch.clone(), reason, msg))
+        })?;
     let wt_norm = normalize_path(&wt.path);
     if all_wt_norms
         .iter()
         .any(|other| other != &wt_norm && other.starts_with(&wt_norm))
     {
-        return Some(PruneDirEntry::keep(
+        return Err(Box::new(PruneDirEntry::keep(
             dir_str,
             branch.clone(),
             REASON_WORKTREE,
             "里面包含本仓库的另一个工作目录，不动",
-        ));
+        )));
     }
-    None
+    Ok(verified)
 }
 
-fn check_active_signals(
+pub(crate) fn check_active_signals(
     repo: &Repo,
     wt: &WorktreeInfo,
     branch: Option<&str>,
@@ -489,28 +476,6 @@ fn check_active_signals(
         let mut entry = PruneDirEntry::keep(dir_str, branch_owned, reason, msg);
         entry.pids = pids;
         return Ok(Some(entry));
-    }
-    Ok(None)
-}
-
-fn recheck_live_before_remove(
-    repo: &Repo,
-    wt: &WorktreeInfo,
-    branch: Option<&str>,
-    start_norm: &Path,
-    live: &mut LivePruneState,
-) -> Result<Option<PruneDirEntry>> {
-    live.invalidate();
-    if let Some(entry) = check_active_signals(repo, wt, branch, start_norm, live)? {
-        return Ok(Some(entry));
-    }
-    if !trunk::is_worktree_clean(&wt.path)? {
-        return Ok(Some(PruneDirEntry::keep(
-            wt.path.to_string_lossy(),
-            branch.map(str::to_string),
-            REASON_DIRTY,
-            "工作区不干净，有未提交修改或未跟踪文件",
-        )));
     }
     Ok(None)
 }

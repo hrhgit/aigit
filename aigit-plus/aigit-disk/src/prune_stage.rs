@@ -1,116 +1,397 @@
-//! `prune` 删整个工作目录前，先把有清单作证的生成物挪到 `<数据目录>/disk/trash/` 下的暂存处并再核一次摘要：
-//! 挪走之后外面的编辑器再写原路径，会在工作目录里留下新文件，紧接着的复核扫描能看到并挡住删除；
-//! 删除没做成时原样挪回。跨文件系统挪不动时不挪，只在原处核对（由紧接着的同一套判断兜底）。
+//! `prune` 删整个工作目录前，先把有清单作证的生成物挪到 `<数据目录>/disk/prune-stage/`
+//! （独立于 `trash/`，绝不被 `clean`/`sweep`/`prune` 开头的清空误删）并记录元数据、再核摘要；
+//! 挪走之后外面的编辑器再写原路径，紧接着的复核扫描能看到并挡住删除。
+//! 删除没做成或中途被杀时，优先按非覆盖方式挪回原处；无法安全放回的移入持久目录
+//! `<数据目录>/disk/preserved/`（保留原相对路径与来源元数据），供用户找回。
 
-use crate::now;
+pub use crate::prune_recover::{has_pending_for, recover_interrupted};
+
 use crate::owned::ProvenFile;
-use aigit_plugin_kit::owned::file_digest;
+use crate::prune_guard::verify_exact_worktree_dir;
+use crate::{now, testhook};
+use aigit_plugin_kit::fsutil;
+use aigit_plugin_kit::owned::{file_digest, parents_real};
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+const STAGE_FORMAT: u32 = 1;
+pub(crate) const STAGE_SUBDIR: &str = "prune-stage";
+pub(crate) const PRESERVED_SUBDIR: &str = "preserved";
+const META_NAME: &str = "meta.json";
+pub(crate) const FILES_SUBDIR: &str = "files";
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 已挪进暂存处的生成物（原路径 → 暂存路径）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StageFileMeta {
+    pub(crate) rel: String,
+    pub(crate) digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StageMeta {
+    pub(crate) format: u32,
+    pub(crate) worktree: String,
+    pub(crate) git_dir: String,
+    pub(crate) files: Vec<StageFileMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PreservedMeta {
+    format: u32,
+    worktree: String,
+    git_dir: String,
+    reason: String,
+    files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct MovedFile {
+    rel: String,
+    orig: PathBuf,
+    staged: PathBuf,
+}
+
+/// 已挪进独立暂存区的生成物。
 #[derive(Debug, Default)]
 pub struct Staged {
-    dir: Option<PathBuf>,
-    moved: Vec<(PathBuf, PathBuf)>,
+    state_dir: PathBuf,
+    run_id: String,
+    stage_dir: Option<PathBuf>,
+    worktree: PathBuf,
+    git_dir: PathBuf,
+    moved: Vec<MovedFile>,
 }
 
 impl Staged {
-    /// 删目录成功后丢掉暂存。
+    /// 删工作目录成功后丢掉已作证的暂存副本。
     pub fn discard(self) {
-        if let Some(dir) = &self.dir {
+        if let Some(dir) = &self.stage_dir {
             let _ = fs::remove_dir_all(dir);
         }
     }
 
-    /// 删目录没做成：原样挪回；原处已被别人重新写了的留在暂存处，返回这些暂存路径。
+    /// 删目录没做成：核验工作目录与上层真实目录后非覆盖放回；无法安全放回的移入持久 `preserved/`，
+    /// 返回这些持久保留路径。
     pub fn restore(self) -> Vec<PathBuf> {
-        let mut left = Vec::new();
-        for (orig, staged) in self.moved.iter().rev() {
-            if fs::symlink_metadata(orig).is_ok() {
-                left.push(staged.clone());
+        let Some(stage_dir) = &self.stage_dir else {
+            return Vec::new();
+        };
+        let mut preserved = Vec::new();
+        let mut preserved_rels = Vec::new();
+        let mut all_drained = true;
+        let wt_ok = verify_exact_worktree_dir(&self.worktree, &self.git_dir);
+
+        for item in self.moved.iter().rev() {
+            if wt_ok && try_restore_one(&self.worktree, &item.rel, &item.staged, &item.orig) {
                 continue;
             }
-            if let Some(parent) = orig.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::rename(staged, orig).is_err() {
-                left.push(staged.clone());
+            match move_to_preserved(
+                &self.state_dir,
+                &self.run_id,
+                &self.worktree,
+                &item.rel,
+                &item.staged,
+            ) {
+                Ok(dst) => {
+                    preserved.push(dst);
+                    preserved_rels.push(item.rel.clone());
+                }
+                Err(_) => {
+                    all_drained = false;
+                    preserved.push(item.staged.clone());
+                }
             }
         }
-        if left.is_empty()
-            && let Some(dir) = &self.dir
-        {
-            let _ = fs::remove_dir_all(dir);
+        if !preserved_rels.is_empty() {
+            write_preserved_meta(
+                &self.state_dir,
+                &self.run_id,
+                &self.worktree,
+                &self.git_dir,
+                "原处已有新文件或目录已变更，保留暂存副本供找回",
+                &preserved_rels,
+            );
         }
-        left
+        if all_drained {
+            let _ = fs::remove_dir_all(stage_dir);
+        }
+        preserved
     }
 }
 
-/// 把作证过的生成物挪进暂存处并核对摘要；有一个对不上就全部挪回并返回说明。
-pub fn stage(trash: &Path, proven: &[ProvenFile]) -> Result<Staged, String> {
+/// 把作证过的生成物挪进 `<state_dir>/prune-stage/<run-id>/files/<rel>` 并前后两次核对类型与摘要；
+/// 任一项不符就全部放回（放不回的进持久 `preserved/`）并返回说明。
+pub fn stage(
+    state_dir: &Path,
+    wt: &Path,
+    git_dir: &Path,
+    proven: &[ProvenFile],
+) -> Result<Staged, String> {
     if proven.is_empty() {
         return Ok(Staged::default());
     }
+    for f in proven {
+        if !is_safe_rel(&f.rel) {
+            return Err(format!("生成物相对路径非法：{}", f.rel));
+        }
+    }
+    if !verify_exact_worktree_dir(wt, git_dir) {
+        return Err("工作目录在移出生成物前已变动，不动".to_string());
+    }
+
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = trash.join(format!("generated-{}-{}-{seq}", now(), std::process::id()));
+    let run_id = format!("{}-{}-{seq}", now(), std::process::id());
+    let stage_dir = state_dir.join(STAGE_SUBDIR).join(&run_id);
+    if let Err(e) = write_stage_meta(&stage_dir, wt, git_dir, proven) {
+        return Err(format!("写暂存记录失败：{e}"));
+    }
+
     let mut staged = Staged {
-        dir: Some(dir.clone()),
+        state_dir: state_dir.to_path_buf(),
+        run_id,
+        stage_dir: Some(stage_dir.clone()),
+        worktree: wt.to_path_buf(),
+        git_dir: git_dir.to_path_buf(),
         moved: Vec::new(),
     };
-    for (idx, f) in proven.iter().enumerate() {
-        let target = dir.join(idx.to_string());
-        if let Err(e) = fs::create_dir_all(&dir) {
+    for f in proven {
+        if let Err(why) = precheck_file(wt, git_dir, f) {
+            return Err(fail(staged, why));
+        }
+        testhook::pause("before_stage_rename");
+        let target = stage_dir.join(FILES_SUBDIR).join(&f.rel);
+        if let Some(parent) = target.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
             return Err(fail(staged, format!("建暂存目录失败：{e}")));
         }
-        if !parents_real_abs(f) {
-            return Err(fail(staged, format!("{} 的上层目录已换成软链接", f.rel)));
-        }
         match fs::rename(&f.abs, &target) {
-            Ok(()) => staged.moved.push((f.abs.clone(), target.clone())),
+            Ok(()) => {
+                staged.moved.push(MovedFile {
+                    rel: f.rel.clone(),
+                    orig: f.abs.clone(),
+                    staged: target.clone(),
+                });
+                testhook::failpoint("after_stage_rename");
+            }
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
-                // 挪不动：放回已挪的，改在原处核对。
                 let left = staged.restore();
                 if !left.is_empty() {
                     return Err(left_msg(&left));
                 }
-                return verify_in_place(proven).map(|()| Staged::default());
+                return verify_in_place(wt, git_dir, proven).map(|()| Staged::default());
             }
             Err(e) => return Err(fail(staged, format!("挪走 {} 失败：{e}", f.rel))),
         }
-        match fs::symlink_metadata(&target) {
-            Ok(m) if m.file_type().is_file() => {}
-            _ => return Err(fail(staged, format!("{} 已不是普通文件", f.rel))),
-        }
-        if file_digest(&target).ok().as_deref() != Some(f.digest.as_str()) {
-            return Err(fail(staged, format!("{} 在核对后又被改过", f.rel)));
+        if let Err(why) = postcheck_staged_file(&target, f) {
+            return Err(fail(staged, why));
         }
     }
     Ok(staged)
 }
 
-/// 复核时上层目录仍不是软链接（挪走前再看一次，免得挪的是软链接那头的文件）。
-fn parents_real_abs(f: &ProvenFile) -> bool {
-    let depth = f.rel.split('/').filter(|p| !p.is_empty()).count();
-    f.abs
-        .ancestors()
-        .nth(depth)
-        .is_some_and(|wt| aigit_plugin_kit::owned::parents_real(wt, &f.rel))
-}
-
-fn verify_in_place(proven: &[ProvenFile]) -> Result<(), String> {
-    for f in proven {
-        let regular = parents_real_abs(f)
-            && fs::symlink_metadata(&f.abs).is_ok_and(|m| m.file_type().is_file());
-        if !regular || file_digest(&f.abs).ok().as_deref() != Some(f.digest.as_str()) {
-            return Err(format!("{} 在核对后又被改过", f.rel));
-        }
+fn precheck_file(wt: &Path, git_dir: &Path, f: &ProvenFile) -> Result<(), String> {
+    if !verify_exact_worktree_dir(wt, git_dir) {
+        return Err("工作目录在移出生成物前已变动".to_string());
+    }
+    if !parents_real(wt, &f.rel) {
+        return Err(format!("{} 的上层目录已换成软链接", f.rel));
+    }
+    match fs::symlink_metadata(&f.abs) {
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(_) => return Err(format!("{} 已不是普通文件", f.rel)),
+        Err(_) => return Err(format!("{} 在核对后已消失或不可访问", f.rel)),
+    }
+    if file_digest(&f.abs).ok().as_deref() != Some(f.digest.as_str()) {
+        return Err(format!("{} 在核对后又被改过", f.rel));
     }
     Ok(())
+}
+
+fn postcheck_staged_file(target: &Path, f: &ProvenFile) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Ok(m) if m.file_type().is_file() => {}
+        _ => return Err(format!("{} 已不是普通文件", f.rel)),
+    }
+    if file_digest(target).ok().as_deref() != Some(f.digest.as_str()) {
+        return Err(format!("{} 在核对后又被改过", f.rel));
+    }
+    Ok(())
+}
+
+fn verify_in_place(wt: &Path, git_dir: &Path, proven: &[ProvenFile]) -> Result<(), String> {
+    for f in proven {
+        precheck_file(wt, git_dir, f)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn try_restore_one(wt: &Path, rel: &str, staged: &Path, orig: &Path) -> bool {
+    if !parents_real(wt, rel) || fs::symlink_metadata(orig).is_ok() {
+        return false;
+    }
+    if let Some(parent) = orig.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    if !parents_real(wt, rel) {
+        return false;
+    }
+    move_no_overwrite(staged, orig).is_ok()
+}
+
+fn move_no_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(ErrorKind::AlreadyExists, "target exists"));
+    }
+    let is_regular = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_file());
+    if is_regular {
+        match fs::hard_link(src, dst) {
+            Ok(()) => {
+                let _ = fs::remove_file(src);
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+            Err(e) if e.kind() == ErrorKind::Unsupported => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(ErrorKind::AlreadyExists, "target exists"));
+    }
+    fs::rename(src, dst)
+}
+
+pub(crate) fn move_to_preserved(
+    state_dir: &Path,
+    run_id: &str,
+    wt: &Path,
+    rel: &str,
+    staged: &Path,
+) -> io::Result<PathBuf> {
+    let base = state_dir
+        .join(PRESERVED_SUBDIR)
+        .join(run_id)
+        .join(wt_label(wt));
+    let mut dst = base.join(rel);
+    if fs::symlink_metadata(&dst).is_ok() {
+        let mut n = 1u32;
+        loop {
+            let candidate = base.join(format!("{rel}.{n}"));
+            if fs::symlink_metadata(&candidate).is_err() {
+                dst = candidate;
+                break;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(staged, &dst)?;
+    Ok(dst)
+}
+
+fn write_stage_meta(
+    stage_dir: &Path,
+    wt: &Path,
+    git_dir: &Path,
+    proven: &[ProvenFile],
+) -> io::Result<()> {
+    let meta = StageMeta {
+        format: STAGE_FORMAT,
+        worktree: wt.to_string_lossy().into_owned(),
+        git_dir: git_dir.to_string_lossy().into_owned(),
+        files: proven
+            .iter()
+            .map(|f| StageFileMeta {
+                rel: f.rel.clone(),
+                digest: f.digest.clone(),
+            })
+            .collect(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    fsutil::write_atomic(&stage_dir.join(META_NAME), &bytes, true, false)
+}
+
+pub(crate) fn read_stage_meta(run_dir: &Path) -> Result<StageMeta, ()> {
+    let text = fs::read_to_string(run_dir.join(META_NAME)).map_err(|_| ())?;
+    let meta: StageMeta = serde_json::from_str(&text).map_err(|_| ())?;
+    if meta.format != STAGE_FORMAT
+        || meta.worktree.is_empty()
+        || meta.git_dir.is_empty()
+        || !meta.files.iter().all(|f| is_safe_rel(&f.rel))
+    {
+        return Err(());
+    }
+    Ok(meta)
+}
+
+pub(crate) fn write_preserved_meta(
+    state_dir: &Path,
+    run_id: &str,
+    wt: &Path,
+    git_dir: &Path,
+    reason: &str,
+    rels: &[String],
+) {
+    let meta = PreservedMeta {
+        format: STAGE_FORMAT,
+        worktree: wt.to_string_lossy().into_owned(),
+        git_dir: git_dir.to_string_lossy().into_owned(),
+        reason: reason.to_string(),
+        files: rels.to_vec(),
+    };
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&meta) {
+        bytes.push(b'\n');
+        let path = state_dir
+            .join(PRESERVED_SUBDIR)
+            .join(run_id)
+            .join(META_NAME);
+        let _ = fsutil::write_atomic(&path, &bytes, false, false);
+    }
+}
+
+fn wt_label(wt: &Path) -> String {
+    let raw = wt
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "worktree".to_string());
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "worktree".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn is_safe_rel(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    let mut has_component = false;
+    for c in Path::new(rel).components() {
+        match c {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
 }
 
 fn fail(staged: Staged, why: String) -> String {
@@ -122,9 +403,12 @@ fn fail(staged: Staged, why: String) -> String {
     }
 }
 
-fn left_msg(left: &[PathBuf]) -> String {
+pub(crate) fn left_msg(left: &[PathBuf]) -> String {
     let list: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
-    format!("原处已有新文件，生成物留在 {}", list.join("、"))
+    format!(
+        "原处已有新文件或目录已变更，生成物已保留在 {} 供找回",
+        list.join("、")
+    )
 }
 
 #[cfg(test)]
@@ -139,11 +423,26 @@ mod tests {
         d
     }
 
+    fn bind_fake_worktree(root: &Path, name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let common = root.join("repo/.git");
+        let admin = common.join("worktrees").join(name);
+        let wt = root.join(name);
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        (common, wt, admin)
+    }
+
     #[test]
-    fn stage_restores_everything_when_a_file_changed_and_discards_on_success() {
+    fn stage_prechecks_before_moving_restores_and_preserves_durably() {
         let root = tmp("basic");
-        let wt = root.join("wt");
-        let trash = root.join("trash");
+        let (common, wt, admin) = bind_fake_worktree(&root, "wt");
+        let state_dir = root.join("disk");
         fs::create_dir_all(wt.join("g")).unwrap();
         fs::write(wt.join("g/a"), "a").unwrap();
         fs::write(wt.join("g/b"), "b-edited").unwrap();
@@ -159,18 +458,31 @@ mod tests {
                 digest: bytes_digest(b"b"),
             },
         ];
-        let msg = stage(&trash, &files).unwrap_err();
+        let msg = stage(&state_dir, &wt, &admin, &files).unwrap_err();
         assert!(msg.contains("g/b"), "{msg}");
         assert_eq!(fs::read_to_string(wt.join("g/a")).unwrap(), "a");
         assert_eq!(fs::read_to_string(wt.join("g/b")).unwrap(), "b-edited");
 
-        let ok = stage(&trash, &files[..1]).unwrap();
+        let ok = stage(&state_dir, &wt, &admin, &files[..1]).unwrap();
         assert!(!wt.join("g/a").exists());
-        assert!(ok.restore().is_empty());
+        fs::write(wt.join("g/a"), "user-new").unwrap();
+        let left = ok.restore();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].starts_with(state_dir.join("preserved")));
+        assert!(left[0].ends_with("wt/g/a"));
+        assert_eq!(fs::read_to_string(&left[0]).unwrap(), "a");
+        assert_eq!(fs::read_to_string(wt.join("g/a")).unwrap(), "user-new");
+
+        fs::write(wt.join("g/a"), "a").unwrap();
+        let interrupted = stage(&state_dir, &wt, &admin, &files[..1]).unwrap();
+        std::mem::forget(interrupted);
+        assert!(!wt.join("g/a").exists());
+        assert!(has_pending_for(&state_dir, &wt, &admin));
+        let notes = recover_interrupted(&state_dir, &common);
+        assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(fs::read_to_string(wt.join("g/a")).unwrap(), "a");
-        let ok = stage(&trash, &files[..1]).unwrap();
-        ok.discard();
-        assert!(!wt.join("g/a").exists());
+        assert!(!has_pending_for(&state_dir, &wt, &admin));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

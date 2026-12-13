@@ -2,8 +2,11 @@
 
 use crate::{Error, Repo, Result};
 use aigit_plugin_kit::fsutil::DirMap;
+use aigit_plugin_kit::owned;
 use aigit_plugin_kit::{aigit, git};
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const PATHSPEC_CHUNK: usize = 256;
@@ -14,14 +17,119 @@ enum TreeEntry {
     Absent,
 }
 
-/// 工作区是否干净（没有改了没提交的、没有没跟踪也没忽略的文件）。
-/// 带 `--no-optional-locks`，避免只读检查顺手改写 `<git_dir>/index`、抬高修改时间或撞锁。
+/// 工作区是否干净（没有改了没提交的、没有暂存差异、没有未跟踪文件、也没有被
+/// `--skip-worktree` / `--assume-unchanged` 藏起来的本地改动）。
+/// 带 `--no-optional-locks`，避免只读检查顺手改写 `<git_dir>/index`、抬高修改时间或撞锁；
+/// 显式传 `--untracked-files=normal --ignore-submodules=none`，不受仓库配置弱化。
 pub fn is_worktree_clean(wt: &Path) -> Result<bool> {
     let mut cmd = git::command(wt);
-    cmd.args(["--no-optional-locks", "status", "--porcelain"]);
+    cmd.args([
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ]);
     let out = git::output(&mut cmd, None)?
         .checked(|| format!("git -C {} status --porcelain", wt.display()))?;
-    Ok(out.stdout.is_empty())
+    if !out.stdout.is_empty() {
+        return Ok(false);
+    }
+    has_no_hidden_index_edits(wt)
+}
+
+/// 检查索引里被标了 `skip-worktree`（`S`）或 `assume-unchanged`（小写标记）的条目在盘上
+/// 是否有被 `git status` 跳过的本地修改；真正的稀疏检出缺文件（`S` 且盘上不存在）视为干净。
+fn has_no_hidden_index_edits(wt: &Path) -> Result<bool> {
+    let mut cmd = git::command(wt);
+    cmd.args(["--no-optional-locks", "ls-files", "-v", "-s", "-z"]);
+    let out = git::output(&mut cmd, None)?
+        .checked(|| format!("git -C {} ls-files -v -s -z", wt.display()))?;
+    for rec in out.records() {
+        let Some((tag, mode, oid, rel)) = parse_ls_files_vs_record(&rec) else {
+            continue;
+        };
+        if tag == b'H' {
+            continue;
+        }
+        if tag == b'S' {
+            if !owned::parents_real(wt, rel) {
+                return Ok(false);
+            }
+            match fs::symlink_metadata(wt.join(rel)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return Ok(false),
+                Ok(meta) => {
+                    if !index_entry_matches_disk(wt, rel, mode, oid, &meta)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            continue;
+        }
+        if tag.is_ascii_lowercase() {
+            if !owned::parents_real(wt, rel) {
+                return Ok(false);
+            }
+            let Ok(meta) = fs::symlink_metadata(wt.join(rel)) else {
+                return Ok(false);
+            };
+            if !index_entry_matches_disk(wt, rel, mode, oid, &meta)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn index_entry_matches_disk(
+    wt: &Path,
+    rel: &str,
+    mode: &str,
+    expected_oid: &str,
+    meta: &fs::Metadata,
+) -> Result<bool> {
+    match mode {
+        "100644" | "100755" => {
+            if !meta.file_type().is_file() {
+                return Ok(false);
+            }
+            let mut cmd = git::command(wt);
+            cmd.args(["--no-optional-locks", "hash-object", "--", rel]);
+            let out = git::output(&mut cmd, None)?;
+            Ok(out.code == 0 && out.text() == expected_oid)
+        }
+        "120000" => {
+            if !meta.file_type().is_symlink() {
+                return Ok(false);
+            }
+            let Ok(target) = fs::read_link(wt.join(rel)) else {
+                return Ok(false);
+            };
+            let target_str = target.to_string_lossy();
+            let mut cmd = git::command(wt);
+            cmd.args(["--no-optional-locks", "hash-object", "--stdin"]);
+            let out = git::output(&mut cmd, Some(target_str.as_bytes()))?;
+            Ok(out.code == 0 && out.text() == expected_oid)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn parse_ls_files_vs_record(rec: &str) -> Option<(u8, &str, &str, &str)> {
+    let (meta, path) = rec.split_once('\t')?;
+    let bytes = meta.as_bytes();
+    if bytes.len() < 3 || bytes[1] != b' ' {
+        return None;
+    }
+    let tag = bytes[0];
+    let mut parts = meta[2..].split_whitespace();
+    let mode = parts.next()?;
+    let oid = parts.next()?;
+    let _stage = parts.next()?;
+    Some((tag, mode, oid, path))
 }
 
 /// 询问 `aigit dirs --json` 获取每个工作目录当前开着的改动号；出错显式报错不吞。
@@ -312,6 +420,14 @@ mod tests {
                     oid: "2222".into(),
                 }
             ))
+        );
+        assert_eq!(
+            parse_ls_files_vs_record("S 100644 ce01362503 0\tsub/a.txt"),
+            Some((b'S', "100644", "ce01362503", "sub/a.txt"))
+        );
+        assert_eq!(
+            parse_ls_files_vs_record("h 100755 cc628ccd10 0\trun.sh"),
+            Some((b'h', "100755", "cc628ccd10", "run.sh"))
         );
     }
 }
