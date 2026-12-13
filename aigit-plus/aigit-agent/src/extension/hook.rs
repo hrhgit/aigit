@@ -79,11 +79,26 @@ fn read<T: DeserializeOwned>(what: &'static str) -> Result<T, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{what}格式错误：{e}"))
 }
 
-fn write(value: Value) -> Result<(), String> {
-    let mut line = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+enum ExchangeError {
+    /// Stdout is clean or at a complete line boundary: emit a v1 error frame.
+    Report(String),
+    /// Writing to stdout failed or timed out: the pipe may hold a partial frame
+    /// and the timed-out writer may still hold `stdout.lock()`, so exit 1
+    /// immediately without attempting a second write.
+    StdoutFailed,
+}
+
+impl From<String> for ExchangeError {
+    fn from(message: String) -> Self {
+        Self::Report(message)
+    }
+}
+
+fn write(value: Value) -> Result<(), ExchangeError> {
+    let mut line = serde_json::to_vec(&value).map_err(|e| ExchangeError::Report(e.to_string()))?;
     line.push(b'\n');
     if line.len() > MAX_FRAME {
-        return Err("答复过长，请拆分消息".into());
+        return Err(ExchangeError::Report("答复过长，请拆分消息".into()));
     }
     timed("向宿主写答复", move || {
         let mut output = io::stdout().lock();
@@ -92,6 +107,7 @@ fn write(value: Value) -> Result<(), String> {
             .and_then(|()| output.flush())
             .map_err(|e| e.to_string())
     })
+    .map_err(|_| ExchangeError::StdoutFailed)
 }
 
 fn validate(frame: &mut Event, id: &str, cwd: &Path) -> Result<(), String> {
@@ -127,17 +143,21 @@ fn validate(frame: &mut Event, id: &str, cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn exchange(args: &[String]) -> Result<(), String> {
+fn exchange(args: &[String]) -> Result<(), ExchangeError> {
     process::check_nested("hook")?;
     let [id, caller] = args else {
-        return Err("用法：aigit-agent host hook <宿主名> <已登记的绝对路径>".into());
+        return Err(ExchangeError::Report(
+            "用法：aigit-agent host hook <宿主名> <已登记的绝对路径>".into(),
+        ));
     };
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut frame: Event = read("读取宿主事件")?;
     validate(&mut frame, id, &cwd)?;
     let program = selected(&cwd, id)?;
     if program.as_os_str() != Path::new(caller).as_os_str() {
-        return Err(format!("{id} 的调用程序与登记的绝对路径不一致，请检查安装"));
+        return Err(ExchangeError::Report(format!(
+            "{id} 的调用程序与登记的绝对路径不一致，请检查安装"
+        )));
     }
     let stamp = platform::file_stamp(&program)
         .ok_or_else(|| format!("无法确认宿主程序 {}", program.display()))?;
@@ -151,9 +171,17 @@ fn exchange(args: &[String]) -> Result<(), String> {
     if let Some(receipt) = receipt {
         let ack: Ack = read("读取宿主回执")?;
         if ack.version != CONTRACT_VERSION {
-            return Err("宿主回执的版本不匹配".into());
+            return Err(ExchangeError::Report("宿主回执的版本不匹配".into()));
         }
-        let confirmed = ack.written && receipt.confirm()?;
+        let confirmed = if ack.written {
+            receipt.confirm()?
+        } else {
+            // Release in-flight `Note::pending` before writing the confirmation
+            // frame so a slow stdout pipe or immediate follow-up hook never sees
+            // a stale pending lease.
+            drop(receipt);
+            false
+        };
         write(json!({"version":CONTRACT_VERSION,"ok":true,"confirmed":confirmed}))?;
     }
     Ok(())
@@ -162,9 +190,10 @@ fn exchange(args: &[String]) -> Result<(), String> {
 pub fn serve(args: &[String]) -> i32 {
     match exchange(args) {
         Ok(()) => 0,
-        Err(message) => {
+        Err(ExchangeError::Report(message)) => {
             let _ = write(json!({"version":CONTRACT_VERSION,"ok":false,"message":message}));
             1
         }
+        Err(ExchangeError::StdoutFailed) => 1,
     }
 }

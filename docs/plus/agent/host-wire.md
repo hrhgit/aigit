@@ -28,7 +28,7 @@ git -C "$REPO" config --local aigit-agent.host.demo.path /abs/path/to/aigit-agen
 aigit-agent host hook <id> <已登记的绝对路径>
 ```
 
-`<已登记的绝对路径>` 须与本地登记值**原样完全一致**（不做软链归一）。通信为双向 NDJSON（每帧单行 JSON + `\n` 并 `flush`，上限 **4 MiB**）；底座每次读 stdin / 写 stdout 限时 **5 秒**（不限制内核决策与轮末等待）。成功退出 `0`；出错向 stdout 写 `{"version":1,"ok":false,"message":"..."}` 并退出 `1`。底座调用外部适配器时设 `AIGIT_AGENT_HOST_CALL`，同步回调 `host setup`/`host hook` 会报递归错误。
+`<已登记的绝对路径>` 须与本地登记值**原样完全一致**（不做软链归一）。通信为双向 NDJSON（每帧单行 JSON + `\n` 并 `flush`，上限 **4 MiB**）；底座每次读 stdin / 写 stdout 限时 **5 秒**（不限制内核决策与轮末等待）。成功退出 `0`；出错向 stdout 写 `{"version":1,"ok":false,"message":"..."}` 并退出 `1`。若写入失败或超时，输出可能只有半帧，底座直接退出 `1`，不再向同一管道写第二帧。底座调用外部适配器时设 `AIGIT_AGENT_HOST_CALL`，同步回调 `host setup`/`host hook` 会报递归错误。
 
 ### 请求字段与默认值（适配器 → 底座）
 
