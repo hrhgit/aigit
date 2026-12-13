@@ -119,6 +119,23 @@ pub(super) fn same_binding(a: Option<&HostBinding>, b: Option<&HostBinding>) -> 
     a.map(|x| (&x.program, x.stamp)) == b.map(|x| (&x.program, x.stamp))
 }
 
+/// Whether `event` is a named main-session `SessionStart` allowed to establish
+/// or switch the directory's owning session.
+fn is_named_session_start(event: &HookEvent) -> bool {
+    event.moment == Moment::SessionStart && event.subagent.is_none() && event.session.is_some()
+}
+
+/// Whether an unbound/native `SessionStart` conflicts with an active named
+/// session (missing `session`, or a subagent carrying an older main session id
+/// rather than its own subagent id).
+fn is_stale_unbound_start(session: &Session, event: &HookEvent) -> bool {
+    event.moment == Moment::SessionStart
+        && session.ended.is_none()
+        && event.subagent.as_ref().is_none_or(|sub| {
+            event.session.is_none() || event.session.as_deref() != sub.id.as_deref()
+        })
+}
+
 /// Pure host/binding/session ownership check shared across hook entry and
 /// read-only `BeforeTool` preflight.
 fn assess_ownership(
@@ -141,19 +158,16 @@ fn assess_ownership(
     {
         return Ok(PreCheck::Ignore);
     }
-    if binding.is_some()
-        && event.moment != Moment::SessionStart
-        && session.id.is_some()
-        && session.id != event.session
-    {
-        return Err("宿主会话号已变化，请从当前会话发出 session_start".into());
-    }
-    if changed_boundary
-        && (event.subagent.is_some()
-            || event.session.is_none()
-            || event.moment != Moment::SessionStart)
-    {
+    let named_start = is_named_session_start(event);
+    if changed_boundary && !named_start {
         return Err("该目录已有其他宿主或版本的会话，请由当前宿主重新发出 session_start".into());
+    }
+    let session_mismatch = session.id.is_some() && session.id != event.session;
+    if session_mismatch
+        && !named_start
+        && (binding.is_some() || is_stale_unbound_start(session, event))
+    {
+        return Err("宿主会话号已变化或缺失，请由当前主会话发出带会话号的 session_start".into());
     }
     Ok(PreCheck::Admit(Ownership {
         different_host,

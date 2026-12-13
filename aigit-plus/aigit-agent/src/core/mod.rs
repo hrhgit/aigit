@@ -2,7 +2,7 @@
 //! after tool calls, asks for landing at all six landing triggers, and
 //! delivers notes to the agent when it touches the files they hang on.
 //! It talks to aigit only through aigit's commands and their JSON; host
-//! differences stay in `hosts/` and `contract.rs`.
+//! differences stay in `hosts/` and `contract/`.
 //!
 //! The design is in docs/plus/agent/README.md.
 
@@ -57,7 +57,7 @@ use serde_json::Value;
 pub use delivery::receipt::{Receipt, decide_external};
 pub use delivery::{note, premise, receipt};
 pub use events::SUBSCRIBED_EVENTS;
-pub use hook::{decide, decide_input};
+pub use hook::decide_input;
 pub use tell::{NAME, REGISTER_POINTS, TELL_USAGE};
 pub use wake::{may_wake_with, wake_dir_with, wake_with};
 

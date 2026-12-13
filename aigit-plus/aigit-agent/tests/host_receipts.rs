@@ -3,6 +3,14 @@
 //! repositories, the core called in process the way the external protocol does.
 
 mod common;
+#[allow(dead_code)]
+#[path = "host_extensions/fixture.rs"]
+mod fixture;
+#[path = "host_extensions/wire.rs"]
+mod wire;
+
+#[path = "host_receipts/mod.rs"]
+mod repro;
 
 use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, Moment, NoResolvers, Reply, ReplyCapabilities, Tool,

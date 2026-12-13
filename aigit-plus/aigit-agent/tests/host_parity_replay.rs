@@ -4,7 +4,7 @@
 mod common;
 
 use aigit_agent::contract::{CONTRACT_VERSION, HookInput, Host, Output, Reply, WakeWitness};
-use aigit_agent::core;
+use aigit_agent::decide::decide;
 use aigit_agent::hosts::{agy::Agy, claude::Claude, codex::Codex, dsh::Dsh};
 use common::{Scene, tell, undelivered};
 use serde_json::{Value, json};
@@ -229,7 +229,7 @@ struct HostFixture {
 
 fn replay_one(host: &dyn Host, payload: &Value) -> (Reply, Output) {
     let ev = host.parse(None, payload).unwrap().unwrap();
-    let reply = core::decide(host, &ev);
+    let reply = decide(host, &ev);
     let out = host.render(&ev, &reply);
     (reply, out)
 }

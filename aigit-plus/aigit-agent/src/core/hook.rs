@@ -17,9 +17,7 @@ use super::snapshot::Snapshot;
 use super::state::{self, DirState, Locked};
 use super::turn;
 use super::where_dir::{self, Target};
-use crate::contract::{
-    HookEvent, HookInput, HookResolvers, Host, HostHookResolvers, Moment, Reply, ReplyCapabilities,
-};
+use crate::contract::{HookEvent, HookInput, HookResolvers, Moment, Reply, ReplyCapabilities};
 use aigit_plugin_kit::center::Client;
 
 /// One hook call in one workdir.
@@ -33,16 +31,8 @@ pub struct Call<'a> {
     pub aigit: Client,
 }
 
-/// Backward-compatible wrapper normalizing a native [`Host`] + [`HookEvent`]
-/// into [`decide_input`].
-pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
-    let input = host.normalize(event);
-    let resolvers = HostHookResolvers::new(host, event);
-    decide_input(&input, &resolvers)
-}
-
 /// Core decision entry point taking normalized facts, per-call capabilities,
-/// and optional lazy resolvers without depending on native [`Host`].
+/// and optional lazy resolvers without depending on a native host.
 pub fn decide_input(input: &HookInput, resolvers: &dyn HookResolvers) -> Reply {
     decide_with(input, resolvers, None).unwrap_or_else(|e| {
         eprintln!("aigit-agent: {e}");
@@ -93,9 +83,6 @@ pub(super) fn decide_with(
         ticket.bind(&call.place);
     }
     let dir = call.place.root.to_string_lossy().into_owned();
-    if event.moment == Moment::SessionStart {
-        session::prune_stale_dirs(&call.place, &dir);
-    }
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers`.
     let mut locked = state::lock_light(&call.place.data(), &dir)?;
@@ -115,7 +102,11 @@ pub(super) fn decide_with(
     };
     call.aigit
         .set_agent(session::agent_env_for(&locked.state, event));
-    Ok(dispatch_moment(&call, locked, at, &resolved.main_warnings))
+    let reply = dispatch_moment(&call, locked, at, &resolved.main_warnings);
+    if event.moment == Moment::SessionStart && event.subagent.is_none() {
+        session::prune_stale_dirs(&call.place, &dir);
+    }
+    Ok(reply)
 }
 
 fn decide_visitor(

@@ -9,6 +9,7 @@ use aigit_agent::contract::{
     ReplyCapabilities, Subagent, Tool, ToolHoldSpec, TurnEnd, TurnOutcome, WakeWitness,
 };
 use aigit_agent::core;
+use aigit_agent::decide::decide;
 use aigit_agent::hosts::claude::Claude;
 use common::{Scene, kernel_holds, tell, undelivered, wait_caught_up};
 use serde_json::{Value, json};
@@ -145,7 +146,7 @@ fn before_tool_respects_deny_capability_and_keeps_hold_when_deny_unavailable() {
         "sa",
         patch_tool(a_ctrl.join("f.txt"), false),
     );
-    let ctrl_reply = core::decide(&ctrl_host, &ctrl_ev);
+    let ctrl_reply = decide(&ctrl_host, &ctrl_ev);
     assert!(
         matches!(ctrl_reply, Reply::Deny { ref reason } if reason.contains("f.txt")),
         "control with can_deny=true must deny: {ctrl_reply:?}"
@@ -171,7 +172,7 @@ fn before_tool_respects_deny_capability_and_keeps_hold_when_deny_unavailable() {
         "sa",
         patch_tool(a.join("f.txt"), false),
     );
-    assert_eq!(core::decide(&no_deny_host, &pre_ev), Reply::Nothing);
+    assert_eq!(decide(&no_deny_host, &pre_ev), Reply::Nothing);
     assert!(
         kernel_holds(&scene, "a"),
         "un-denied foreground tool must still acquire kernel hold"
@@ -185,7 +186,7 @@ fn before_tool_respects_deny_capability_and_keeps_hold_when_deny_unavailable() {
         "sa",
         patch_tool(a.join("f.txt"), true),
     );
-    let post_reply = core::decide(&no_deny_host, &post_ev);
+    let post_reply = decide(&no_deny_host, &post_ev);
     assert!(
         matches!(post_reply, Reply::Context { ref text } if text.contains("f.txt")),
         "unread caught-up must remain deliverable at AfterTool: {post_reply:?}"
@@ -286,7 +287,7 @@ fn deferred_lineage_runs_outside_directory_lock_and_is_cached() {
         .join(format!("{}.lock", core::state::key(&root_str)));
 
     std::thread::scope(|s| {
-        let h = s.spawn(|| core::decide(&host, &sub_ev));
+        let h = s.spawn(|| decide(&host, &sub_ev));
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("resolve_lineage must be called on first subagent hook");
@@ -306,7 +307,7 @@ fn deferred_lineage_runs_outside_directory_lock_and_is_cached() {
     });
 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(core::decide(&host, &sub_ev), Reply::Nothing);
+    assert_eq!(decide(&host, &sub_ev), Reply::Nothing);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 

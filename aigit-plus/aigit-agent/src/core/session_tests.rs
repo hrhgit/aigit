@@ -268,3 +268,231 @@ fn standalone_subagent_reopen_resets_looklog_only_on_agent_change() {
     assert_eq!(st.session.look_log, 0);
     assert!(st.session.looklog_reset);
 }
+
+#[test]
+fn assess_ownership_rejects_null_and_stale_subagent_session_start_on_named_session() {
+    let b1 = binding("/bin/alpha", 10, 1);
+    let b2 = binding("/bin/beta", 10, 2);
+    let named = Session {
+        id: Some("s2".into()),
+        host: Some("alpha".into()),
+        binding: Some(b1.clone()),
+        ..Session::default()
+    };
+
+    // Active named bound session rejects null SessionStart and stale/null subagent SessionStart.
+    assert!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionStart, None, None),
+            Some(&b1)
+        )
+        .is_err()
+    );
+    assert!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionStart, None, Some("sub")),
+            Some(&b1)
+        )
+        .is_err()
+    );
+    assert!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionStart, Some("s1"), Some("old-sub")),
+            Some(&b1)
+        )
+        .is_err()
+    );
+
+    // Controls: genuine new main SessionStart, same-session main SessionStart, foreign named
+    // SessionStart, and current-session subagent SessionStart (with existing parent) are admitted.
+    let same_host_admit = PreCheck::Admit(Ownership {
+        different_host: false,
+        changed_boundary: false,
+    });
+    assert_eq!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionStart, Some("s3"), None),
+            Some(&b1)
+        )
+        .unwrap(),
+        same_host_admit
+    );
+    assert_eq!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionStart, Some("s2"), None),
+            Some(&b1)
+        )
+        .unwrap(),
+        same_host_admit
+    );
+    let mut cur_sub = event("alpha", Moment::SessionStart, Some("s2"), Some("child"));
+    cur_sub.subagent.as_mut().unwrap().parent = Some("lead".into());
+    assert_eq!(
+        assess_ownership(&named, &cur_sub, Some(&b1)).unwrap(),
+        same_host_admit
+    );
+    assert_eq!(
+        assess_ownership(
+            &named,
+            &event("beta", Moment::SessionStart, Some("s2"), None),
+            Some(&b2)
+        )
+        .unwrap(),
+        PreCheck::Admit(Ownership {
+            different_host: true,
+            changed_boundary: true,
+        })
+    );
+}
+
+#[test]
+fn assess_ownership_preserves_anonymous_initial_start_and_session_end_rules() {
+    let b1 = binding("/bin/alpha", 10, 1);
+    let b2 = binding("/bin/beta", 10, 2);
+    let same_host_admit = PreCheck::Admit(Ownership {
+        different_host: false,
+        changed_boundary: false,
+    });
+
+    // Anonymous initial start is admitted on fresh/anonymous dirs, not across foreign hosts.
+    let fresh = Session::default();
+    assert_eq!(
+        assess_ownership(
+            &fresh,
+            &event("alpha", Moment::SessionStart, None, None),
+            Some(&b1)
+        )
+        .unwrap(),
+        same_host_admit
+    );
+    let anon = Session {
+        host: Some("alpha".into()),
+        binding: Some(b1.clone()),
+        ..Session::default()
+    };
+    assert_eq!(
+        assess_ownership(
+            &anon,
+            &event("alpha", Moment::SessionStart, None, None),
+            Some(&b1)
+        )
+        .unwrap(),
+        same_host_admit
+    );
+    assert!(
+        assess_ownership(
+            &anon,
+            &event("beta", Moment::SessionStart, None, None),
+            Some(&b2)
+        )
+        .is_err()
+    );
+
+    // Old SessionEnd conventions remain intact.
+    let named = Session {
+        id: Some("s2".into()),
+        host: Some("alpha".into()),
+        binding: Some(b1.clone()),
+        ..Session::default()
+    };
+    assert_eq!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionEnd, Some("s2"), None),
+            Some(&b1)
+        )
+        .unwrap(),
+        same_host_admit
+    );
+    assert_eq!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionEnd, Some("s1"), None),
+            Some(&b1)
+        )
+        .unwrap(),
+        PreCheck::Ignore
+    );
+    assert!(
+        assess_ownership(
+            &named,
+            &event("alpha", Moment::SessionEnd, None, None),
+            Some(&b1)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn assess_ownership_unbound_guards_active_named_start_without_breaking_native_hosts() {
+    let native = Session {
+        id: Some("main-1".into()),
+        host: Some("agy".into()),
+        ..Session::default()
+    };
+    let same = PreCheck::Admit(Ownership {
+        different_host: false,
+        changed_boundary: false,
+    });
+
+    // Reject null SessionStart and old-session subagent SessionStart on active named session.
+    assert!(
+        assess_ownership(
+            &native,
+            &event("agy", Moment::SessionStart, None, None),
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        assess_ownership(
+            &native,
+            &event(
+                "agy",
+                Moment::SessionStart,
+                Some("old-main"),
+                Some("old-sub")
+            ),
+            None
+        )
+        .is_err()
+    );
+    // Native subagent using its own id as event.session (agy/dsh), current-session subagent,
+    // new main SessionStart, and native null SessionEnd continue to work.
+    assert_eq!(
+        assess_ownership(
+            &native,
+            &event("agy", Moment::SessionStart, Some("sub-1"), Some("sub-1")),
+            None
+        )
+        .unwrap(),
+        same
+    );
+    assert_eq!(
+        assess_ownership(
+            &native,
+            &event("agy", Moment::SessionStart, Some("main-1"), Some("sub-1")),
+            None
+        )
+        .unwrap(),
+        same
+    );
+    assert_eq!(
+        assess_ownership(
+            &native,
+            &event("agy", Moment::SessionStart, Some("main-2"), None),
+            None
+        )
+        .unwrap(),
+        same
+    );
+    assert_eq!(
+        assess_ownership(&native, &event("agy", Moment::SessionEnd, None, None), None).unwrap(),
+        same
+    );
+}
