@@ -13,15 +13,9 @@ use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// Kernel request protocol spoken by CLI wrappers.
 const CLIENT_PROTOCOL: u64 = 2;
-
-/// Process-local serialization around `request::handle` so concurrent worker
-/// threads (e.g. parallel `spread`) never collide on the kernel's process-wide
-/// `AIGIT_LOCKS` table (`queue.lock` / `refresh.lock`).
-static REQUEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Parsed answer from `op: "main"`.
 #[derive(Clone, Debug)]
@@ -127,10 +121,12 @@ impl Center {
         if Self::request_may_write(req) {
             self.invalidate_caches();
         }
-        let ans = {
-            let _guard = REQUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            request::handle(&self.store, req)?
-        };
+        // Each worker owns its own `Center` and SQLite connection. Shared
+        // resources are serialized by their actual kernel/file locks
+        // (`queue.lock`, `refresh.lock`, and the Git dot-locks), so requests
+        // from independent directories must not queue behind a process-wide
+        // mutex here.
+        let ans = request::handle(&self.store, req)?;
         // Even a read request may observe an externally advanced `main` via
         // opening reconcile; drop stale caches whenever `main` moved.
         if let Some(main) = ans.get("main").and_then(Value::as_str)
