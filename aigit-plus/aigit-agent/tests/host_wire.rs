@@ -486,6 +486,44 @@ fn before_tool_whole_file_guard_rejects_foreign_or_stale_host_and_allows_owner()
 }
 
 #[test]
+fn attaching_a_session_invalidates_the_anonymous_receipt_only() {
+    let scene = Scene::new("wire-attach", &["a"]);
+    let host = Host::new(&scene, "a", "alpha");
+    host.send("work", "reach the owner");
+    let mut anonymous = host.request("turn_end");
+    anonymous["event"]["session"] = Value::Null;
+    let mut old = host.start(&anonymous);
+    let reply = receive(&mut old);
+    assert_eq!(reply["ack"], true, "{reply}");
+
+    // A hook without a reply channel supplies the first concrete session id.
+    let mut attach = host.request("turn_start");
+    attach["replies"] = json!({});
+    assert_eq!(host.response(&attach, true)["ack"], false);
+    assert_eq!(scene.state("a")["session"]["id"], "shared");
+    assert_eq!(send_ack(&mut old, 1, true)["confirmed"], false);
+    assert!(old.wait().unwrap().success());
+    assert!(host.pending("work").is_some());
+    let mut named = host.confirm_frame(&host.request("turn_end"), "reach the owner");
+    assert!(named.wait().unwrap().success());
+    assert!(host.pending("work").is_none());
+}
+
+#[test]
+fn a_different_host_cannot_borrow_an_ended_session_id() {
+    let scene = Scene::new("wire-reuse-ended", &["a"]);
+    let alpha = Host::new(&scene, "a", "alpha");
+    let beta = Host::new(&scene, "a", "beta");
+    alpha.quiet("session_start");
+    alpha.quiet("session_end");
+    let ended = scene.state("a")["session"].clone();
+    beta.response(&beta.request("turn_start"), false);
+    assert_eq!(scene.state("a")["session"], ended);
+    beta.quiet("session_start");
+    assert_eq!(scene.state("a")["session"]["host"], "beta");
+}
+
+#[test]
 fn late_events_after_session_end_ignore_same_host_and_reject_foreign_mid_session() {
     let scene = Scene::new("wire-late-after-end", &["a"]);
     let alpha = Host::new(&scene, "a", "alpha");

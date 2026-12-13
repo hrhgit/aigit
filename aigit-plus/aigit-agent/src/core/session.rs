@@ -151,7 +151,7 @@ fn assess_ownership(
     if changed_boundary
         && (event.subagent.is_some()
             || event.session.is_none()
-            || (session.ended.is_none() && event.moment != Moment::SessionStart))
+            || event.moment != Moment::SessionStart)
     {
         return Err("该目录已有其他宿主或版本的会话，请由当前宿主重新发出 session_start".into());
     }
@@ -344,6 +344,12 @@ fn sync_session_id(
             old_tag.as_deref(),
             Some(new_id),
         )?;
+        // The first named owner inherits live subagents and their read log,
+        // but an anonymous in-flight reply cannot speak for this session.
+        // Leave session_gen alone so concurrent lineage lookups can attach.
+        for note in &mut locked.state.inbox.notes {
+            note.pending = None;
+        }
         locked.state.session.id = Some(new_id.clone());
         locked.state.session.look_agent = None;
         if !locked.state.session.seen.is_empty() || !locked.state.session.writers.is_empty() {
