@@ -253,6 +253,7 @@ if sys.argv[1] == "publish":
     print(json.dumps({
         "ok": True,
         "published": "v1",
+        "carried_version": "v1",
         "base": "m1",
         "main": "m1",
         "head": "h1",
