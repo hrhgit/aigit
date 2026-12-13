@@ -262,9 +262,6 @@ fn external_input_is_checked_before_deciding() {
 
 #[test]
 fn broken_native_stdout_keeps_the_note_for_the_next_hook() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     let scene = Scene::new("native-pipe", &["a"]);
     scene.session_start("a", "sa");
     tell(
@@ -274,25 +271,9 @@ fn broken_native_stdout_keeps_the_note_for_the_next_hook() {
     );
     let path = scene.write("a", "f.txt", "one edit\n");
     let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    scene.env(&mut cmd);
-    let mut child = cmd
-        .args(["hook", "claude", "PostToolUse"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Close the only reader before letting the hook parse its input.
-    drop(child.stdout.take());
-    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
-    let out = child.wait_with_output().unwrap();
+    repro::broken_stdout(&scene, "claude", "PostToolUse", &payload);
     let note = held(&scene, "k").expect("a failed write must not consume the note");
     assert_eq!(note["sent"], false, "{note}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("stdout"),
-        "{out:?}"
-    );
     let before = scene.status("a")["status"]["version"]["commit"].clone();
     assert!(before.is_string());
     let retry = Scene::said(&scene.hook(&payload));

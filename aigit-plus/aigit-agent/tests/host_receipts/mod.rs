@@ -5,6 +5,7 @@ mod delivery_gaps;
 mod native_turn;
 mod premise_change;
 mod session_switch;
+mod visitor;
 
 use crate::wire::Host;
 use serde_json::{Value, json};
@@ -49,4 +50,32 @@ pub(super) fn silent_after_edit(
     ev["replies"] = json!({});
     ev["event"]["tool"] = edit_tool(host, id, file, body);
     ev
+}
+
+pub(super) fn broken_stdout(
+    scene: &crate::common::Scene,
+    host: &str,
+    event: &str,
+    payload: &Value,
+) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    scene.env(&mut cmd);
+    let mut child = cmd
+        .args(["hook", host, event])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close stdout before writing stdin so the native reply fails to flush.
+    drop(child.stdout.take());
+    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("stdout"),
+        "{out:?}"
+    );
 }

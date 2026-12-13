@@ -5,18 +5,20 @@
 //! The cost of a call does not grow with what is held: one pass over the
 //! notes, no aigit command.
 
-use super::note::{CORE, Note};
+use super::note::{CORE, Note, agent_of};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
     Audience, add_note, collect_due_mentioned, compose, is_active, is_deliverable,
     matching_untold_paths, record_path_trigger,
 };
-use crate::contract::{HookEvent, Moment, Reply, ReplyCapabilities};
+use crate::contract::{HookEvent, HostBinding, Moment, Reply, ReplyCapabilities};
 use crate::core::caught_up::{clear_read_paths, clear_read_ranges};
+use crate::core::hook::Call;
 use crate::core::peer;
 use crate::core::place::Place;
 use crate::core::run::now;
+use crate::core::session;
 use crate::core::state::{self, DirState};
 use crate::core::texts::Message;
 use std::path::Path;
@@ -316,50 +318,81 @@ pub(in crate::core) fn say_visitor(
     }
 }
 
-/// Unified delivery for one-shot core notes (`main_warnings`) on `Visitor` and
-/// `OutsideMainWrite` calls: renders through `Note` + `compose` immediately when
-/// `replies` can carry `Context`, otherwise persists them as unattached `Note`s
-/// in `origin_place`'s `inbox.notes` so `agent` hears them on its next hook that
-/// can carry `Context` (e.g. `agy` `BeforeModel` / `TurnStart`).
+/// The target lock has been released. A visitor never consumes the target's
+/// notes. Its own main-checkout warnings belong to the originating session.
 pub(in crate::core) fn deliver_notes(
-    replies: ReplyCapabilities,
+    call: &Call,
     reply: Reply,
-    origin_place: Option<&Place>,
-    agent: &str,
+    origin: Option<&Place>,
+    binding: Option<&HostBinding>,
     notes: &[String],
 ) -> Reply {
     if notes.is_empty() {
         return reply;
     }
-    if replies.context {
-        let items: Vec<Note> = notes
-            .iter()
-            .enumerate()
-            .map(|(i, text)| Note::new(CORE, &format!("note:{i}"), false, Vec::new(), text.clone()))
-            .collect();
-        let formatted = compose(items.iter().map(|w| (w, [].as_slice(), ""))).text();
-        return match reply {
-            Reply::Nothing => Reply::Context { text: formatted },
-            Reply::Context { mut text } => {
-                text.push('\n');
-                text.push_str(&formatted);
-                Reply::Context { text }
-            }
-            other => other,
-        };
+    let Some(origin) = origin else {
+        return inline_warnings(call.replies, reply, notes);
+    };
+    let dir = origin.root.to_string_lossy();
+    let mut locked = match state::lock_light(&origin.data(), &dir) {
+        Ok(locked) => locked,
+        Err(e) => {
+            eprintln!("aigit-agent: {e}");
+            return inline_warnings(call.replies, reply, notes);
+        }
+    };
+    let state = &mut locked.state;
+    if !session::owns_visit(&state.session, call.event, binding) {
+        return inline_warnings(call.replies, reply, notes);
     }
-    if let Some(origin) = origin_place {
-        let dir = origin.root.to_string_lossy().into_owned();
-        if let Ok(mut locked) = state::lock_light(&origin.data(), &dir)
-            && locked.state.session.ended.is_none()
-        {
-            for note in notes {
-                locked.state.queue_unattached_note(agent, note.clone());
-            }
-            if let Err(e) = locked.save(false) {
-                eprintln!("aigit-agent: {e}");
+    let agent = agent_of(call.event);
+    let can = call.replies.context && matches!(reply, Reply::Nothing | Reply::Context { .. });
+    let at = now();
+    let mut message = Message::default();
+    call.ticket.bind(origin);
+    for text in notes {
+        let i = state.queue_unattached_note(&agent, text.clone());
+        let note = &state.inbox.notes[i];
+        if can && is_deliverable(state, note, at) && add_note(&mut message, note, &[], "") {
+            state.mark_said(i, Some(call.ticket), &[], true, at);
+        }
+    }
+    if let Err(e) = locked.save(false) {
+        eprintln!("aigit-agent: {e}");
+    }
+    append_warnings(reply, message)
+}
+
+/// Without a verified origin there is no safe inbox for a later retry.
+pub(in crate::core) fn inline_warnings(
+    replies: ReplyCapabilities,
+    reply: Reply,
+    notes: &[String],
+) -> Reply {
+    let mut message = Message::default();
+    if replies.context {
+        for text in notes {
+            if !message.add(false, false, text) {
+                break;
             }
         }
     }
-    reply
+    append_warnings(reply, message)
+}
+
+fn append_warnings(reply: Reply, message: Message) -> Reply {
+    if message.is_empty() {
+        return reply;
+    }
+    match reply {
+        Reply::Nothing => Reply::Context {
+            text: message.text(),
+        },
+        Reply::Context { mut text } => {
+            text.push('\n');
+            text.push_str(&message.text());
+            Reply::Context { text }
+        }
+        other => other,
+    }
 }

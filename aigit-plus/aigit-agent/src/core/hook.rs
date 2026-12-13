@@ -52,12 +52,9 @@ pub(super) fn decide_with(
         Target::Local(place) => (place, false),
         Target::Visitor(place) => (place, true),
         Target::OutsideMainWrite => {
-            let agent = agent_of(event);
-            return Ok(delivery::hook::deliver_notes(
+            return Ok(delivery::hook::inline_warnings(
                 input.replies,
                 Reply::Nothing,
-                None,
-                &agent,
                 &resolved.main_warnings,
             ));
         }
@@ -70,7 +67,6 @@ pub(super) fn decide_with(
         aigit: Client::new(&place.root),
         place,
     };
-    ticket.bind(&call.place);
     let dir = call.place.root.to_string_lossy().into_owned();
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers`.
@@ -82,9 +78,11 @@ pub(super) fn decide_with(
             locked,
             at,
             resolved.cwd_place.as_ref(),
+            resolvers.binding(),
             &resolved.main_warnings,
         ));
     }
+    ticket.bind(&call.place);
     hold::expire_stale(&mut locked.state, at);
     let Some(locked) = session::enter(locked, &call.place, input, resolvers, at, false)? else {
         return Ok(Reply::Nothing);
@@ -103,6 +101,7 @@ fn decide_visitor(
     mut locked: Locked,
     at: u64,
     cwd_place: Option<&Place>,
+    binding: Option<&crate::contract::HostBinding>,
     main_warnings: &[String],
 ) -> Reply {
     if let Err(e) = locked.ensure_seen_loaded() {
@@ -118,8 +117,7 @@ fn decide_visitor(
         eprintln!("aigit-agent: {e}");
     }
     drop(locked);
-    let agent = agent_of(call.event);
-    delivery::hook::deliver_notes(call.replies, reply, cwd_place, &agent, main_warnings)
+    delivery::hook::deliver_notes(call, reply, cwd_place, binding, main_warnings)
 }
 
 fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {

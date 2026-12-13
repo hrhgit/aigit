@@ -121,6 +121,20 @@ fn same_binding(a: Option<&HostBinding>, b: Option<&HostBinding>) -> bool {
     a.map(|x| (&x.program, x.stamp)) == b.map(|x| (&x.program, x.stamp))
 }
 
+/// A cross-directory write must not establish or replace the origin's owner.
+/// Persist its warning only for an identified, still active source session.
+pub(super) fn owns_visit(
+    session: &Session,
+    event: &HookEvent,
+    binding: Option<&HostBinding>,
+) -> bool {
+    session.ended.is_none()
+        && session.id.as_ref().is_some_and(|id| !id.trim().is_empty())
+        && session.id == event.session
+        && session.host.as_ref() == Some(&event.host)
+        && same_binding(session.binding.as_ref(), binding)
+}
+
 /// Whether `event` is a named main-session `SessionStart` allowed to establish
 /// or switch the directory's owning session.
 fn is_named_session_start(event: &HookEvent) -> bool {

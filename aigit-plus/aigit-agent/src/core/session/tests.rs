@@ -104,6 +104,33 @@ fn is_late_after_end_filters_only_matching_ended_host_and_moments() {
 }
 
 #[test]
+fn visitor_requires_identified_active_origin_and_the_same_adapter() {
+    let mut session = Session {
+        id: Some("sa".into()),
+        host: Some("demo".into()),
+        binding: Some(binding("/bin/demo", 20, 1)),
+        ..Session::default()
+    };
+    let mut edit = event("demo", Moment::AfterTool, Some("sa"), None);
+    let adapter = binding("/bin/demo", 20, 1);
+    let other = binding("/bin/demo", 20, 2);
+    assert!(owns_visit(&session, &edit, Some(&adapter)));
+    assert!(!owns_visit(&session, &edit, Some(&other)));
+    assert!(!owns_visit(&session, &edit, None));
+    session.binding = None;
+    assert!(owns_visit(&session, &edit, None));
+    edit.host = "other".into();
+    assert!(!owns_visit(&session, &edit, None));
+    edit.host = "demo".into();
+    session.ended = Some(123);
+    assert!(!owns_visit(&session, &edit, None));
+    session.ended = None;
+    session.id = None;
+    edit.session = None;
+    assert!(!owns_visit(&session, &edit, None));
+}
+
+#[test]
 fn assess_ownership_enforces_native_and_external_binding_boundaries() {
     let mut s = Session {
         id: Some("s1".into()),

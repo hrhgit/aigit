@@ -1,0 +1,71 @@
+//! The visitor may read a target note, but only the origin owns its main-checkout warning.
+use super::broken_stdout;
+use crate::common::{Scene, undelivered};
+use serde_json::{Value, json};
+
+fn start(scene: &Scene) {
+    let payload = json!({"hook": "session-start", "dsh_event": "agent/created",
+        "session_id": "sa", "cwd": scene.dir("a"), "source": "startup"});
+    let out = scene.host_hook("dsh", "session-start", &payload);
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn write_across_dirs(scene: &Scene, session: &str) -> Value {
+    let b = scene.write("b", "f.txt", "visitor\n");
+    let main = scene.repo.join("oops-main.txt");
+    std::fs::write(&main, "oops\n").unwrap();
+    let patch = format!(
+        "*** Update File: {}\n@@\n-one\n+visitor\n*** Update File: {}\n@@\n-one\n+oops\n",
+        b.display(),
+        main.display()
+    );
+    json!({"hook":"tools/post-execute", "session_id":session, "cwd":scene.dir("a"),
+        "tool_name":"apply_patch", "tool_input":{"input":patch}, "tool_result":{"is_error":false}})
+}
+
+fn next_turn(scene: &Scene) -> String {
+    let payload = json!({"hook":"turn-start","dsh_event":"agent/pre-step", "session_id":"sa",
+        "cwd":scene.dir("a"),"turn":1,"step":1});
+    let out = scene.host_hook("dsh", "turn-start", &payload);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn pending(scene: &Scene, dir: &str) -> bool {
+    undelivered(scene, dir).iter().any(|n| {
+        n["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("oops-main.txt"))
+    })
+}
+
+#[test]
+fn visitor_failed_write_retries_warning_only_in_origin() {
+    let scene = Scene::new("visitor-receipt", &["a", "b"]);
+    start(&scene);
+    let payload = write_across_dirs(&scene, "sa");
+    broken_stdout(&scene, "dsh", "tools/post-execute", &payload);
+    assert!(
+        pending(&scene, "a"),
+        "origin lost the main-checkout warning"
+    );
+    assert!(!pending(&scene, "b"));
+    let before = scene.status("b")["status"]["version"]["commit"].clone();
+    assert!(before.is_string());
+    let reply = next_turn(&scene);
+    assert!(reply.contains("oops-main.txt"), "{reply}");
+    assert!(!pending(&scene, "a"));
+    assert!(!next_turn(&scene).contains("oops-main.txt"));
+    assert_eq!(scene.status("b")["status"]["version"]["commit"], before);
+}
+
+#[test]
+fn visitor_from_another_session_does_not_leave_warning_for_current_owner() {
+    let scene = Scene::new("visitor-wrong-session", &["a", "b"]);
+    start(&scene);
+    let payload = write_across_dirs(&scene, "other");
+    broken_stdout(&scene, "dsh", "tools/post-execute", &payload);
+    assert!(!pending(&scene, "a"));
+    assert!(!pending(&scene, "b"));
+    assert!(!next_turn(&scene).contains("oops-main.txt"));
+}

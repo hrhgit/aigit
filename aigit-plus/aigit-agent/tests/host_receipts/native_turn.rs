@@ -3,8 +3,6 @@
 use crate::common::{Scene, base, tell};
 use crate::held;
 use serde_json::{Value, json};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 fn stop_payload(scene: &Scene, dir: &str, session: &str) -> Value {
     let mut payload = base(&scene.dir(dir), session, "Stop");
@@ -25,25 +23,7 @@ fn setup_broken_stop(label: &str) -> (Scene, Value, usize) {
     );
     let payload = stop_payload(&scene, "a", "sa");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    scene.env(&mut cmd);
-    let mut child = cmd
-        .args(["hook", "claude", "Stop"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Close stdout before writing stdin so the native Continue reply fails to flush.
-    drop(child.stdout.take());
-    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("stdout"),
-        "{out:?}"
-    );
-
+    super::broken_stdout(&scene, "claude", "Stop", &payload);
     let waiting = held(&scene, "t").expect("failed Stop stdout must keep the todo");
     assert_eq!(waiting["sent"], false, "{waiting}");
     scene.settle();

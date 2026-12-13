@@ -465,15 +465,14 @@ impl DirState {
     /// deduplicating identical unfinished notes already queued for that agent.
     /// Delivered on the current hook when the host can carry `Context`, or kept
     /// for `agent`'s next hook that can carry `Context` (and dropped at turn end).
-    pub fn queue_unattached_note(&mut self, agent: &str, text: String) {
-        let already = self.inbox.notes.iter().any(|w| {
+    pub fn queue_unattached_note(&mut self, agent: &str, text: String) -> usize {
+        if let Some(i) = self.inbox.notes.iter().position(|w| {
             w.is_unattached_core_note()
                 && !w.finished()
                 && w.owner.as_deref() == Some(agent)
                 && w.text == text
-        });
-        if already {
-            return;
+        }) {
+            return i;
         }
         let mut idx = 0usize;
         let key = loop {
@@ -487,6 +486,7 @@ impl DirState {
         w.since = now();
         w.owner = Some(agent.to_string());
         self.inbox.notes.push(w);
+        self.inbox.notes.len() - 1
     }
 
     /// Store or update a kept finished core note used solely to compute a
