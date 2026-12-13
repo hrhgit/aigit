@@ -2,6 +2,7 @@
 //! hook delivery, receipt, premise-change, and session-switch regressions.
 
 mod delivery_gaps;
+mod native_turn;
 mod premise_change;
 mod session_switch;
 
