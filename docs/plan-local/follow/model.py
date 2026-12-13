@@ -1,82 +1,109 @@
-"""Finite design check. Run with Python 3.10+ from any directory."""
+"""Small finite check for independent directory follow scheduling.
+
+Run with Python 3.10 or newer.  The model deliberately has no persistent
+worker claim.  A crashed attempt disappears and the directory remains due.
+"""
 
 from collections import deque
 from typing import NamedTuple
 
 
 class State(NamedTuple):
-    tip: int = 1            # second advance has no notification
-    target: int = 1         # here each distinct main has one round
+    tip: int = 1
+    target: int = 1
     checked: int = 0
     base: int = 0
-    lock: int = 0           # held, released, release-side check finished
+    lock: int = 0                 # free, held, released-but-not-rechecked
     waiting: bool = False
     local_change: bool = False
-    latest: int = 0         # strictly fresh local request number
-    pending: int = 0        # zero means absent
+    latest: int = 0
+    pending: int = 0
     observed: int = 0
-    phase: str = "idle"
-    claimed: tuple[int, int] = (0, 0)
+    phase: str = "idle"           # idle, planned, busy, applied
+    plan_target: int = 0
+    plan_poke: int = 0
     crashed: bool = False
 
 
-def poke(s):
-    return s._replace(latest=s.latest + 1, pending=s.latest + 1, waiting=False)
+def poke(state):
+    request = state.latest + 1
+    return state._replace(
+        latest=request,
+        pending=request,
+        waiting=False,
+        local_change=True,
+    )
 
 
-def probe(s):
-    return poke(s) if s.waiting and s.lock else s
+def release_probe(state):
+    if state.waiting and state.lock == 2:
+        return state._replace(pending=max(state.pending, state.latest + 1), waiting=False)
+    return state
 
 
-def transitions(s, omit):
-    # One main advance, one other local trigger, one lock holder.
-    if s.tip == 1:
-        yield "advance without notification", s._replace(tip=2)
-    if s.tip != s.target and omit != "refresh":
-        yield "next command reads main", s._replace(target=s.tip)
-    if not s.local_change:
-        yield "local trigger", poke(s._replace(local_change=True))
-    if s.lock == 0:
-        yield "unlock", s._replace(lock=1)
-    if s.lock == 1:
-        unlocked = s._replace(lock=2)
-        yield "holder exits", unlocked if omit == "exit" else probe(unlocked)
-
-    if s.phase == "idle" and (s.checked < s.target or s.pending):
-        yield "claim", s._replace(phase="claimed", claimed=(s.target, s.pending))
-    if s.phase == "claimed":
-        if not s.lock:
-            yield "lock busy", s._replace(phase="busy")
-        else:
-            yield "inspect and apply", s._replace(
-                phase="applied", base=s.tip, observed=s.latest
+def transitions(state, omit):
+    if state.tip == 1:
+        yield "advance without notification", state._replace(tip=2)
+    if state.tip != state.target and omit != "read-main":
+        yield "next command reads main", state._replace(target=state.tip)
+    if not state.local_change:
+        yield "local trigger", poke(state)
+    if state.lock == 0:
+        yield "take directory lock", state._replace(lock=1)
+    if state.lock == 1:
+        released = state._replace(lock=2)
+        yield "holder exits", released if omit == "release-probe" else release_probe(released)
+    if state.phase == "idle" and (state.checked < state.target or state.pending):
+        yield "plan from snapshot", state._replace(
+            phase="planned",
+            plan_target=state.target,
+            plan_poke=state.pending,
+        )
+    if state.phase == "planned":
+        if state.lock != 1:
+            yield "directory lock busy", state._replace(
+                phase="busy",
+                waiting=True,
+                crashed=False,
             )
-    if s.phase in ("busy", "applied"):
-        generation, ticket = s.claimed
-        same = ticket == s.pending or omit == "ticket"
-        yield "acknowledge", s._replace(
-            checked=s.target if omit == "round" else generation,
-            pending=0 if same else s.pending,
-            waiting=(s.phase == "busy") if same else s.waiting,
-            phase="probe" if s.phase == "busy" else "idle",
-            claimed=(0, 0),
+        else:
+            yield "recheck and apply", state._replace(
+                phase="applied",
+                base=state.tip,
+                observed=state.latest,
+                crashed=False,
+            )
+    if state.phase == "busy":
+        yield "record wait", state._replace(phase="idle")
+    if state.phase == "applied":
+        same_poke = state.plan_poke == state.pending or omit == "ack-condition"
+        checked = max(state.checked, state.plan_target)
+        yield "conditional settle", state._replace(
+            checked=checked,
+            pending=0 if same_poke else state.pending,
+            waiting=False if same_poke else state.waiting,
+            phase="idle",
+            plan_target=0,
+            plan_poke=0,
         )
-    if s.phase == "probe":
-        idle = s._replace(phase="idle")
-        yield "worker rechecks", idle if omit == "probe" else probe(idle)
-    if not s.crashed and s.phase in ("claimed", "busy", "applied"):
-        yield "crash before ack", s._replace(phase="orphan", crashed=True)
-    if s.phase == "orphan" and omit != "reclaim":
-        yield "next command reclaims free slot", s._replace(
-            phase="idle", claimed=(0, 0)
+    if not state.crashed and state.phase in ("planned", "busy", "applied"):
+        yield "crash", state._replace(
+            phase="idle",
+            crashed=True,
+            plan_target=0,
+            plan_poke=0,
         )
 
 
-def settled(s):
+def settled(state):
     return (
-        s.tip == s.target == s.checked == s.base == 2
-        and s.lock == 2 and s.local_change and s.observed == s.latest
-        and not s.pending and not s.waiting and s.phase == "idle"
+        state.tip == state.target == state.checked == state.base == 2
+        and state.lock == 2
+        and state.local_change
+        and state.observed == state.latest
+        and not state.pending
+        and not state.waiting
+        and state.phase == "idle"
     )
 
 
@@ -85,31 +112,31 @@ def check(omit):
     seen, todo = {start}, deque([(start, ())])
     edges = ends = 0
     while todo:
-        s, path = todo.popleft()
-        moves = list(transitions(s, omit))
+        state, path = todo.popleft()
+        moves = list(transitions(state, omit))
         if not moves:
             ends += 1
-            if not settled(s):
-                return path
+            if not settled(state):
+                return path, len(seen), edges, ends
         for label, nxt in moves:
             edges += 1
-            if nxt.base < s.base or nxt.base > nxt.tip:
-                raise AssertionError((s, label, nxt))
+            if nxt.base < state.base or nxt.base > nxt.tip:
+                raise AssertionError((state, label, nxt))
             if nxt not in seen:
                 seen.add(nxt)
                 todo.append((nxt, path + (label,)))
     if not ends:
         raise AssertionError("no terminal states")
-    print(f"checked {len(seen)} states, {edges} transitions, {ends} terminal states")
-    return None
+    return None, len(seen), edges, ends
 
 
 if __name__ == "__main__":
-    failure = check(None)
+    failure, states, edges, ends = check(None)
+    print(f"checked {states} states, {edges} transitions, {ends} terminal states")
     if failure is not None:
-        raise SystemExit(f"unexpected counterexample: {failure}")
-    for guard in ("refresh", "ticket", "round", "probe", "exit", "reclaim"):
-        counterexample = check(guard)
-        if counterexample is None:
+        raise SystemExit(f"unexpected counterexample: {' -> '.join(failure)}")
+    for guard in ("read-main", "ack-condition"):
+        failure, *_ = check(guard)
+        if failure is None:
             raise SystemExit(f"missing negative control: {guard}")
-        print(f"omit {guard}: {' -> '.join(counterexample)}")
+        print(f"omit {guard}: {' -> '.join(failure)}")
