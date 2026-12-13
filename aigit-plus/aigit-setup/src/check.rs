@@ -31,6 +31,8 @@ pub struct CheckOpts {
     pub no_only: bool,
     pub no_skip: bool,
     pub global: bool,
+    /// `--host <id>`：只检查这一家额外宿主。
+    pub host: Option<String>,
 }
 
 /// 单个插件的检查项（固定 JSON 字段）。
@@ -75,6 +77,9 @@ pub struct HostCheck {
     pub dirs: Vec<HostDirCheck>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_dirs: Vec<String>,
+    /// 用户另行登记的额外宿主（`aigit-agent.host.<id>.path`），内置四家不带这个字段。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
 }
 
 /// `--check` 的完整只读检查报告。
@@ -112,6 +117,9 @@ pub struct CheckReport {
 
 /// 执行只读检查，绝不修改仓库或全局配置。
 pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
+    if let Some(id) = &opts.host {
+        return crate::check_extra::run_check_single(&opts.start, id, opts.global);
+    }
     let ctx = RepoContext::inspect(&opts.start)?;
     let saved = SavedConfig::load(ctx.git.as_ref())?;
     let resolved = config::resolve(
@@ -299,6 +307,8 @@ fn check_hosts_and_dir_hook(
         }
         host_checks.push(hc);
     }
+    let extra = crate::ext_hosts_steps::check(ctx, &workdirs, global, None)?;
+    crate::check_extra::note_problems(&extra, problems);
     if !global
         && !ctx.bare
         && let Some(git) = &ctx.git
@@ -326,7 +336,10 @@ fn check_hosts_and_dir_hook(
     } else {
         None
     };
-    let host_summary = Some(notices::summarize_hosts_from_scan(&scan, &workdirs, global));
+    let mut summary = notices::summarize_hosts_from_scan(&scan, &workdirs, global);
+    crate::check_extra::add_to_summary(&extra, &mut summary);
+    host_checks.extend(extra);
+    let host_summary = Some(summary);
     let paths = if global {
         no_paths()
     } else {
@@ -442,6 +455,7 @@ fn check_one_host_from_probe(
             hint,
             dirs,
             missing_dirs: missing_all,
+            external: false,
         },
         any_project,
     )
@@ -575,5 +589,6 @@ fn build_host_check(
         hint,
         dirs,
         missing_dirs,
+        external: false,
     }
 }

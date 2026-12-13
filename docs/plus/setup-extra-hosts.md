@@ -1,0 +1,65 @@
+# `aigit setup` 与额外宿主
+
+随包四家宿主（`claude`、`codex`、`agy`、`dsh`）照[主文档](setup.md)的做法接入。别的宿主由宿主子插件接入：用户自己登记适配程序，`setup` 不认识具体是哪一家，只经 `aigit-agent host setup` 交给底座。底座再选程序、调用适配器，原生文件的归属也由它们处理。选择和调用规则见[扩展点设计](../plan-local/extensions.md)。
+
+## 登记
+
+```sh
+git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
+```
+
+- `<id>` 只能是小写 `[a-z][a-z0-9-]{0,47}`，不能用内置四家的名字。
+- `setup` 用一次 `git config --local --get-regexp` 读出有哪些 `<id>`，只用来判断有没有额外宿主、要等哪几家的结果。程序路径对不对、程序还在不在，由底座核对。
+- 没有登记时不起底座，也不多出步骤；JSON、预演和检查都和原来一样。
+- 安装、卸载额外宿主的原生 hook 都不改这条登记，也不动别的宿主。整套 `--remove` 也保留登记。
+
+## 哪条命令调底座
+
+管着 `agent` 的仓库里，下面每条命令最多调底座一次。`dirs` 是本机所有工作目录（`aigit dirs`），用的是绝对路径；`--global` 时 `scope` 为 `global`，否则为 `project`。
+
+| 命令 | `op` | `hosts` |
+|---|---|---|
+| `aigit setup`（含 `--only agent`） | `install` | `[]`（所有登记） |
+| `aigit setup --dry-run` | `plan` | `[]` |
+| `aigit setup --check` | `check` | `[]` |
+| `aigit setup --remove --dry-run` | `remove_plan` | `[]` |
+| `aigit setup --remove` | `remove` | `[]` |
+| 上面任一条加 `--host <id>` | 同上 | `["<id>"]` |
+| `dir_connected`（新工作目录） | `install`，`scope` 为 `project`，`dirs` 只有新目录 | `[]` |
+
+请求一次写进底座的标准输入（`{"version":1,"op":…,"scope":…,"dirs":[…],"hosts":[…]}`），回答从标准输出读一行 JSON。实跑时不先问一遍计划：执行前的只读核对由底座对每个适配器做，`setup` 这边只调这一次。
+
+## 怎样算成功
+
+底座的回答要逐条核对，对不上的不当成功：
+
+- 回答不是协议 JSON（旧版底座不认 `host setup`、输出别的东西），或 `version` 不是 1：错误码为 `host_setup_unsupported`，要升级 `aigit-agent`。
+- 顶层 `ok` 和退出码必须一致（`ok:true` 时退出码为 0）。顶层报失败却没有哪一家失败，或同一家出现两次，或返回了没请求的宿主，错误码为 `host_setup_protocol`。顶层失败且 `hosts` 为空时，错误码为 `host_setup_failed`，并带上底座给的说明。
+- 每家单独算：成功的一家必须给出 `items`，和请求的 `dirs` 一一对应，顺序相同、路径原样不变。`install` 后每个目录都要 `installed:true`，`remove` 后都要 `installed:false`。对不上的、登记了却没返回结果的，都记成这一家失败，别家照常。
+- 只读的 `plan`、`remove_plan` 里，`changed` 表示“将改变”，`installed` 是当前状态。
+
+## 步骤与 JSON
+
+- 安装、预演、卸载各多一步，`id` 为 `extra-hosts`，`kind` 为 `extra_hosts`（卸载时为 `extra_hosts_uninstall`）。这一步的 `extra_hosts[]` 照原样列出每家的结果（`id`、`ok`、`message`、`items[]`），`note` 是一行一家的汇总。
+- 预演时，有将改变的项记 `planned`，没有就记 `skip`；任何一家失败或底座整体出错记 `blocked`，命令退出 1。实跑时，成功记 `done`，`changed` 为是否有目录实际改变。
+- 一家失败时，这一步和整个命令都失败，错误码为 `extra_host_failed`，`message` 列出失败的各家及原因，`hint` 给出 `aigit setup --host <id>` 这样逐家重跑的命令。其他家的结果仍在 `extra_hosts[]` 里，已经做了的改动计入 `changed`。
+- 安装时这一步排在内置宿主、`exclude`、`aigit.generated` 和生成物清单之后，它失败不会挡住内置宿主。卸载时它紧跟在内置宿主之后、撤插件之前。照 `setup` 遇错即停的规矩，后面的步骤记为 `not_run`，修好后重跑同一条命令补齐。
+- `--check` 时每家是 `hosts[]` 里的一项，比内置宿主多一个 `external: true`：`program` 是登记的路径，`dirs[]` 和 `missing_dirs[]` 来自底座的 `items`。没接全或底座出错都计入 `problems`，`ok` 为假。宿主汇总把接全的放进 `connected`，其余放进 `incomplete`。
+
+## 只处理一家：`--host <id>`
+
+`aigit setup --host <id>` 可以和 `--dry-run`、`--check`、`--remove`、`--global` 组合，只对这一家调底座，请求里 `hosts` 为 `["<id>"]`。它不建中心、不装插件、不碰内置宿主和别的额外宿主，`--remove --host` 也不撤插件、配置和中心。报告里只有 `extra-hosts` 这一步；`--check --host` 的 `plugins[]` 为空，`ok` 只看这一家。
+
+`<id>` 格式不对或是内置宿主名时报 `usage`；本仓库没有这条登记时报 `host_not_registered`，并给出登记命令。这两种情况都不起底座。`--host` 不能和 `--only`、`--skip`、`--no-only`、`--no-skip`、`--role`、`--remote`、`--machine-name`、`--main`、`--purge` 同用。
+
+## 新工作目录
+
+`dir_connected` 处理完内置宿主后，如果有额外登记，就把这批新目录一次交给底座 `install`。某家失败时，给每个新目录各记一条警报（`host` 为这一家的 `<id>`），进 `aigit status`，不挡 `connect`。之后 `aigit setup` 或 `--host <id>` 办成时，清掉这家在这些目录上的警报。
+
+## 文件归属
+
+额外宿主的原生文件由子插件自己保护和认领，`setup` 不把它们写进 `info/exclude`、`aigit.generated` 或生成物清单，回收程序也不会按 `setup` 的依据删除。适配器不支持所请求的范围时（例如只支持 `global`，却用默认的 `project` 调用），底座会报这一家失败，`setup` 原样报出，不会降级成别的范围。
+
+## 测试
+
+`aigit-plus/aigit-setup/tests/extra_hosts.rs` 用假底座测试以下情形：无登记时不起底座、按 `--host` 拒绝；一条命令预演零写入、安装幂等、检查；部分失败及逐家重跑；旧底座、非协议输出、`ok` 与退出码矛盾、目录对不上；`--remove --host` 只撤一家，整套 `--remove` 撤全部；`dir_connected` 接新目录、失败警报及重跑清除。协议核对的单元测试在 `src/ext_hosts.rs`。

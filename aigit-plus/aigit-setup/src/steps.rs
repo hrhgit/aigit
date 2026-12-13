@@ -40,6 +40,9 @@ pub struct StepRecord {
     pub error: Option<String>,
     pub message: Option<String>,
     pub hint: Option<String>,
+    /// 额外宿主这一步里每家的结果（只有 `extra-hosts` 步骤才有）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_hosts: Vec<crate::ext_hosts::HostResult>,
 }
 
 impl StepRecord {
@@ -62,6 +65,7 @@ impl StepRecord {
             error: None,
             message: None,
             hint: None,
+            extra_hosts: Vec::new(),
         }
     }
 

@@ -44,7 +44,8 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 1. 当前程序旁边的 `../hosts/<家>/`（安装包布局，兼容符号链接后的真实路径）；
 2. 源码仓库里的 `aigit-plus/aigit-agent/hosts/<家>/`。
 
-两处都找不到且需要安装该宿主时，停下报错并列出已查找路径。**默认只改本仓库，不碰用户全局配置**；
+两处都找不到且需要安装该宿主时，停下报错并列出已查找路径。用户另行登记的额外宿主（`aigit-agent.host.<id>.path`）
+不在这份名单里，由底座 `aigit-agent host setup` 一次批量接入，见 [额外宿主](setup-extra-hosts.md)。**默认只改本仓库，不碰用户全局配置**；
 修改用户全局必须显式加 `--global`，执行前在终端明示将改动的文件：
 
 | 宿主 | 默认（本仓库） | `--global`（用户全局） |
@@ -110,6 +111,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 | `aigit setup --dry-run [--remote <远端>]` | 只读预览计划与影响文件（含 `git remote add`、写机器名、`multi install`），前置条件不满足时标 `blocked` 并退出 1 |
 | `aigit setup --check` | 只读检查中心、插件（接了多机时含 `multi`）、事件登记、各工作目录宿主 hook 与版本一致性 |
 | `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心 |
+| `aigit setup --host <id> [--dry-run\|--check\|--remove] [--global]` | 只接入、预演、检查或移除这一家额外宿主的原生 hook，不碰别的宿主、插件和中心（见 [额外宿主](setup-extra-hosts.md)） |
 | `aigit setup status [--json]` | 只读报告 `setup` 的 `installed`、`registration`、`alarms`、`held` |
 | `aigit setup --version [--json]` | 打印版本号（`--json` 输出 `{"name","version","commit","dirty"}`） |
 
@@ -126,6 +128,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
   `dir`、`path`、`why`：`unrecorded`（没有本程序创建它的记录）/ `changed`（装好后改过）/ `not_file`
   （软链接或路径经过软链接）/ `other_owner`（别的生成者记的），只提示不算失败）、`host_summary`、
   `notices`（有记住的筛选时另带 `only`/`skip`）。
+- 有额外宿主时多一步 `extra-hosts`（带 `extra_hosts[]` 逐家结果），`--check` 的 `hosts[]` 里每家多带 `external: true`；没有登记时都不出现。
 - `steps[]` 里与文件归属有关的步骤：`exclude`（附注列出要保护的已有文件或保持原规则的原因）、
   `owned`（核对生成物清单、去掉不再相符的条目，附注列出未认领文件）、`generated`；`--remove` 的 `generated` 附注列出归属不明而保留的条目，项目级宿主步骤（`host:*`）附注列出撤完后
   留下、没有本程序创建依据的宿主文件。
@@ -157,7 +160,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit-setup.generated`（自动记录本程序写入 `aigit.generated` 的条目）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`）。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`）。
 文件归属相关的场景：`claims.rs`（安装前就有、看起来和插件写的一样的 `claude` 配置与 `agy` 同名文件，以及装好后
 改过的，重跑、检查、卸载都不认领、不删、不强行忽略；别的生成者的清单条目不碰；软链接的插件目录不写不走）、
 `exclude.rs`（无宿主时技能可见并能发布、只忽略精确路径、替换旧整棵规则前跨工作树保护私密文件、盘点有歧义时

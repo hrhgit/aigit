@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, link_bin, write_exec};
+use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, link_bin, wait_for_ok, write_exec};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -116,6 +116,15 @@ impl Env {
         for (name, path) in cached_real_bins() {
             link_bin(&self.repo.bin_dir, path, name);
         }
+    }
+
+    /// 真实插件程序的路径（供假程序转发用）。
+    pub fn real_bin(&self, bin_name: &str) -> PathBuf {
+        cached_real_bins()
+            .iter()
+            .find(|(n, _)| *n == bin_name)
+            .map(|(_, p)| p.clone())
+            .unwrap_or_else(|| panic!("unknown plugin {bin_name}"))
     }
 
     pub fn link_plugin(&self, bin_name: &str) {
@@ -253,4 +262,27 @@ pub fn step<'a>(json: &'a serde_json::Value, id: &str) -> &'a serde_json::Value 
         .as_array()
         .and_then(|a| a.iter().find(|s| s["id"].as_str() == Some(id)))
         .unwrap_or_else(|| panic!("no step {id} in {json}"))
+}
+
+/// 等后台 `plugin run` 把 `setup` 的事件都送完（或显式补跑一次）。
+pub fn wait_setup_events(env: &Env) {
+    wait_for_ok("setup on-event settled", || {
+        let r = env
+            .repo
+            .aigit_raw(&env.repo.repo, &["plugin", "run"], &[], None);
+        if r.code == 0 && r.json["running"] == true {
+            return Err(format!("plugin run still running: {}", r.json));
+        }
+        let ls = env.repo.aigit(&env.repo.repo, &["plugin", "ls"]);
+        let entry = ls["plugins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["name"] == "setup" && p["point"] == "on-event");
+        match entry {
+            Some(e) if e["behind"].as_i64() == Some(0) || !e["failed"].is_null() => Ok(()),
+            Some(e) => Err(format!("setup plugin behind: {e}")),
+            None => Ok(()),
+        }
+    });
 }

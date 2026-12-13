@@ -3,8 +3,7 @@
 
 mod common;
 
-use aigit_plugin_kit::testing::wait_for_ok;
-use common::Env;
+use common::{Env, wait_setup_events};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -15,29 +14,6 @@ fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
         .iter()
         .find(|s| s["id"].as_str() == Some(id))
         .and_then(|s| s["status"].as_str())
-}
-
-/// 等后台 `plugin run` 把 `setup` 的事件都送完（或显式补跑一次）。
-fn wait_setup_events(env: &Env) {
-    wait_for_ok("setup on-event settled", || {
-        let r = env
-            .repo
-            .aigit_raw(&env.repo.repo, &["plugin", "run"], &[], None);
-        if r.code == 0 && r.json["running"] == true {
-            return Err(format!("plugin run still running: {}", r.json));
-        }
-        let ls = env.repo.aigit(&env.repo.repo, &["plugin", "ls"]);
-        let entry = ls["plugins"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|p| p["name"] == "setup" && p["point"] == "on-event");
-        match entry {
-            Some(e) if e["behind"].as_i64() == Some(0) || !e["failed"].is_null() => Ok(()),
-            Some(e) => Err(format!("setup plugin behind: {e}")),
-            None => Ok(()),
-        }
-    });
 }
 
 /// 假 `claude`：记录 `<PWD>|<args>`，支持同时返回 project/user 项，以及按标志文件模拟失败。

@@ -68,6 +68,15 @@ struct Cli {
     #[arg(long, requires = "remove")]
     purge: bool,
 
+    /// 只接入、预演、检查或移除这一家额外宿主（已登记在 aigit-agent.host.<id>.path）的原生 hook，
+    /// 不动内置宿主、仓库插件和中心
+    #[arg(
+        long,
+        value_name = "id",
+        conflicts_with_all = ["role", "remote", "machine_name", "only", "skip", "no_only", "no_skip", "purge", "main"]
+    )]
+    host: Option<String>,
+
     /// 建中心时指定主干起始分支（透传给 aigit init --main）
     #[arg(long, value_name = "分支")]
     main: Option<String>,
@@ -134,6 +143,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             no_only: cli.no_only,
             no_skip: cli.no_skip,
             global: cli.global_scope,
+            host: cli.host.clone(),
         })?;
         cli.global.say(
             serde_json::to_string(&report)?,
@@ -154,6 +164,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
                 global: cli.global_scope,
                 dry_run: cli.dry_run,
                 purge: cli.purge,
+                host: cli.host.clone(),
             },
             &mut emit,
         )?;
@@ -175,6 +186,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             main_branch: cli.main.clone(),
             remote: cli.remote.clone(),
             machine_name: cli.machine_name.clone(),
+            host: cli.host.clone(),
         },
         &mut emit,
     )?;

@@ -3,6 +3,7 @@
 
 use crate::config::{self, Plugin, SavedConfig};
 use crate::exclude;
+use crate::ext_hosts_steps;
 use crate::generated;
 use crate::hosts;
 use crate::owned_step;
@@ -234,6 +235,8 @@ pub fn run_on_event(start: &Path) -> Result<()> {
         clear_alarm(&git.data_dir, &dirs[0], "owned");
     }
 
+    connect_extra_hosts(&git, &dirs, &mut failures)?;
+
     if !failures.is_empty() {
         return err("host_hook_failed", failures.join("；"));
     }
@@ -279,6 +282,21 @@ fn apply_hosts_to_dirs(
             }
         }
     }
+}
+
+/// 额外宿主：一次批量交给底座，按家记警报（每个新目录一条），成功的清掉。
+fn connect_extra_hosts(git: &Git, dirs: &[PathBuf], failures: &mut Vec<String>) -> Result<()> {
+    for (id, failed) in ext_hosts_steps::connect_dirs(git, dirs)? {
+        let msg = failed.map(|why| format!("给新工作目录接额外宿主 {id} 失败：{why}"));
+        for dir in dirs {
+            match &msg {
+                Some(text) => record_alarm(&git.data_dir, dir, &id, text.clone()),
+                None => clear_alarm(&git.data_dir, dir, &id),
+            }
+        }
+        failures.extend(msg);
+    }
+    Ok(())
 }
 
 fn push_host_generated(host: hosts::Host, generated_patterns: &mut Vec<String>) {

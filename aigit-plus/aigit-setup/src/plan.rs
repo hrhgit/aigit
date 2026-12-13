@@ -2,6 +2,7 @@
 
 use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
+use crate::ext_hosts_steps;
 use crate::generated;
 use crate::hosts::{self, Host, HostInspection, HostReport};
 use crate::multi;
@@ -36,6 +37,8 @@ pub struct SetupOpts {
     pub main_branch: Option<String>,
     pub remote: Option<String>,
     pub machine_name: Option<String>,
+    /// `--host <id>`：只接入（或预演）这一家额外宿主。
+    pub host: Option<String>,
 }
 
 pub(crate) enum Action {
@@ -63,6 +66,8 @@ pub(crate) enum Action {
     InstallMulti {
         remote_name: String,
     },
+    /// 一次批量调用底座处理额外宿主。
+    ExtraHosts(crate::ext_hosts::Call),
 }
 
 pub(crate) struct PlannedStep {
@@ -90,6 +95,9 @@ struct ExecutionEffects {
 
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup`。
 pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunReport> {
+    if let Some(id) = &opts.host {
+        return ext_hosts_steps::run_single(&opts.start, id, opts.global, false, opts.dry_run);
+    }
     let mut ctx = RepoContext::inspect(&opts.start)?;
     let saved = SavedConfig::load(ctx.git.as_ref())?;
     let resolved = config::resolve(
@@ -176,9 +184,9 @@ fn attach_post_notices(
                 &effects.touched_hosts,
             );
         }
-        report.host_summary = Some(notices::summarize_hosts_from_scan(
-            host_scan, workdirs, global,
-        ));
+        let mut summary = notices::summarize_hosts_from_scan(host_scan, workdirs, global);
+        crate::check_extra::add_steps_to_summary(&report.steps, &mut summary);
+        report.host_summary = Some(summary);
     }
     if (opts.remote.is_some() || opts.machine_name.is_some()) && report.ok {
         let mid = center_machine.map(str::to_string).or_else(|| {
@@ -253,7 +261,7 @@ fn build_setup_plan(
     }
 
     let (workdirs, host_scan) = if cfg.plugins.contains(&Plugin::Agent) {
-        add_agent_steps(ctx, cfg, opts.global, &mut steps)?
+        add_agent_steps(ctx, cfg, opts, &mut steps)?
     } else {
         (Vec::new(), Vec::new())
     };
@@ -303,9 +311,10 @@ fn build_setup_plan(
 fn add_agent_steps(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
-    global: bool,
+    opts: &SetupOpts,
     steps: &mut Vec<PlannedStep>,
 ) -> Result<(Vec<PathBuf>, Vec<HostReport>)> {
+    let global = opts.global;
     let workdirs = repo::list_workdirs(ctx);
     let scan = hosts::scan_all(&workdirs, ctx.project_dir(), &cfg.dsh_profiles, !global);
     let project = !ctx.bare && !global;
@@ -328,6 +337,16 @@ fn add_agent_steps(
         if let Some(step) = make_owned_step(&workdirs, installing) {
             steps.push(step);
         }
+    }
+    // 额外宿主的文件归属由各自子插件负责，不进上面的忽略、登记与清单；放在最后，失败不挡内置宿主。
+    if let Some(ext) =
+        ext_hosts_steps::plan_step(ctx, &workdirs, global, false, opts.dry_run, None)?
+    {
+        steps.push(PlannedStep {
+            record: ext.record,
+            action: ext.call.map(Action::ExtraHosts),
+            disclose_global: false,
+        });
     }
     Ok((workdirs, scan))
 }
@@ -394,7 +413,7 @@ fn execute_setup_plan(
             }
             _ => {}
         }
-        match run_one_action(ctx, cfg, opts, action, &mut effects) {
+        match run_one_action(ctx, cfg, opts, action, &mut rec, &mut effects) {
             Ok((changed, note)) => {
                 rec.status = StepStatus::Done;
                 rec.changed = changed;
@@ -406,6 +425,7 @@ fn execute_setup_plan(
             Err((e, hint)) => {
                 let code = e.code;
                 let msg = e.message;
+                report.changed |= rec.changed; // 额外宿主一家失败时，别家可能已经改了
                 rec.status = StepStatus::Failed;
                 rec.error = Some(code.as_ref().into());
                 rec.message = Some(msg.clone());
@@ -454,6 +474,7 @@ fn run_one_action(
     cfg: &ResolvedConfig,
     opts: &SetupOpts,
     action: Action,
+    rec: &mut StepRecord,
     effects: &mut ExecutionEffects,
 ) -> std::result::Result<(bool, Option<String>), (Error, Option<String>)> {
     match action {
@@ -572,5 +593,6 @@ fn run_one_action(
             effects.multi_notices.extend(notices);
             Ok((out.changed, out.note))
         }
+        Action::ExtraHosts(call) => ext_hosts_steps::execute(&call, ctx, rec),
     }
 }

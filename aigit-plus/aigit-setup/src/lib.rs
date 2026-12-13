@@ -3,10 +3,13 @@
 //! 只经命令和 JSON 和 aigit、各插件来往，不依赖内核和其他插件的 Rust 代码。
 
 pub mod check;
+mod check_extra;
 mod check_paths;
 pub mod config;
 pub mod exclude;
 mod exclude_protect;
+pub mod ext_hosts;
+pub mod ext_hosts_steps;
 pub mod generated;
 pub mod hosts;
 pub mod multi;

@@ -3,6 +3,8 @@
 
 use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
+use crate::ext_hosts;
+use crate::ext_hosts_steps;
 use crate::generated;
 use crate::hosts::{self, HostInspection};
 use crate::multi;
@@ -27,6 +29,8 @@ pub struct RemoveOpts {
     pub global: bool,
     pub dry_run: bool,
     pub purge: bool,
+    /// `--host <id>`：只撤这一家额外宿主的原生 hook，别的都不动。
+    pub host: Option<String>,
 }
 
 pub(crate) enum RemoveAction {
@@ -42,6 +46,8 @@ pub(crate) enum RemoveAction {
     Plugin(Plugin),
     ClearConfig,
     PurgeCenter,
+    /// 一次批量调用底座撤额外宿主。
+    ExtraHosts(ext_hosts::Call),
 }
 
 pub(crate) struct PlannedRemove {
@@ -52,6 +58,9 @@ pub(crate) struct PlannedRemove {
 
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup --remove`。
 pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunReport> {
+    if let Some(id) = &opts.host {
+        return ext_hosts_steps::run_single(&opts.start, id, opts.global, true, opts.dry_run);
+    }
     let ctx = RepoContext::inspect(&opts.start)?;
     let Some(git) = ctx.git.as_ref() else {
         return err(
@@ -126,7 +135,7 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
             ));
         }
         let project_dir = removed_project_dir(&ctx, &action);
-        match execute_one(&ctx, action) {
+        match execute_one(&ctx, action, &mut rec) {
             Ok(changed) => {
                 rec.status = StepStatus::Done;
                 rec.changed = changed;
@@ -138,6 +147,7 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
             Err((e, hint)) => {
                 let code = e.code;
                 let msg = e.message;
+                report.changed |= rec.changed; // 额外宿主一家失败时，别家可能已经撤了
                 rec.status = StepStatus::Failed;
                 rec.error = Some(code.as_ref().into());
                 rec.message = Some(msg.clone());
@@ -165,7 +175,16 @@ fn build_remove_plan(
 
     // 1. 撤宿主 hook、aigit.generated、info/exclude 与 setup 自身事件登记。
     if touches_agent {
-        add_host_remove_steps(ctx, cfg, opts.global, &mut steps);
+        let dirs = add_host_remove_steps(ctx, cfg, opts.global, &mut steps);
+        if let Some(ext) =
+            ext_hosts_steps::plan_step(ctx, &dirs, opts.global, true, opts.dry_run, None)?
+        {
+            steps.push(PlannedRemove {
+                record: ext.record,
+                action: ext.call.map(RemoveAction::ExtraHosts),
+                disclose_global: false,
+            });
+        }
         if !ctx.bare {
             if let Some(step) = make_generated_remove_step(git)? {
                 steps.push(step);
@@ -450,6 +469,7 @@ fn leftover_note(dir: &Path) -> Option<String> {
 fn execute_one(
     ctx: &RepoContext,
     action: RemoveAction,
+    rec: &mut StepRecord,
 ) -> std::result::Result<bool, (Error, Option<String>)> {
     let git = ctx
         .git
@@ -495,5 +515,8 @@ fn execute_one(
         }
         RemoveAction::ClearConfig => config::clear(git).map_err(|e| (e, None)),
         RemoveAction::PurgeCenter => repo::purge_center(git).map_err(|e| (e, None)),
+        RemoveAction::ExtraHosts(call) => {
+            ext_hosts_steps::execute(&call, ctx, rec).map(|(changed, _)| changed)
+        }
     }
 }

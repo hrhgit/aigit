@@ -7,12 +7,13 @@ use crate::repo::{self, RepoContext};
 use crate::steps::{StepRecord, StepStatus};
 use std::path::PathBuf;
 
+/// 返回本次的工作目录，供后面额外宿主那一步复用。
 pub(crate) fn add_host_remove_steps(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
     global: bool,
     steps: &mut Vec<PlannedRemove>,
-) {
+) -> Vec<PathBuf> {
     let workdirs = repo::list_workdirs(ctx);
     let labels = hosts::dir_labels(&workdirs);
     let scan = hosts::scan_all(&workdirs, ctx.project_dir(), &cfg.dsh_profiles, true);
@@ -71,6 +72,7 @@ pub(crate) fn add_host_remove_steps(
             }
         }
     }
+    workdirs
 }
 
 /// `--remove --global` 时，仓库里顺手留下的项目级 hook 也一并撤掉，免得撤掉 `info/exclude` 后残留未跟踪文件。
