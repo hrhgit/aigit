@@ -309,8 +309,16 @@ class DemoHostAdapterTests(unittest.TestCase):
         self.assertFalse(data["items"][0]["changed"])
         self.assertTrue((wt2 / ".demo-host" / "aigit-agent.json").is_file())
 
-        # D. Managed file with drifted program path updates cleanly on install
+        # Another target in the same repository must see wt2's tracked path too.
         (repo / ".demo-host" / "aigit-agent.json").unlink()
+        r, data = self._call_setup({**base, "op": "install", "dirs": [str(repo)]}, repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(data["ok"])
+        self.assertFalse((repo / ".demo-host" / "aigit-agent.json").exists())
+
+    def test_owned_file_with_drifted_program_updates_cleanly(self):
+        repo, _ = init_temp_repo(self.tmp, self.env)
+        base = {"version": 1, "id": "demo", "scope": "project", "program": str(ADAPTER)}
         old_adapter = self.tmp / "old-aigit-agent-demo"
         shutil.copy2(ADAPTER, old_adapter)
         r, _ = self._call_setup({**base, "op": "install", "dirs": [str(repo)], "program": str(old_adapter)}, repo)

@@ -11,6 +11,7 @@
 | `test_demo_host.py` | 适配器 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
 | `test_demo_fastpath.py` | 普通 `before_tool` 零底座短路、异常事实、未知值与异常回复保全自测 |
 | `test_demo_ownership.py` | 同路径重建工作树、git dir 独立归属证据、旧无证据修复提示与 `info/exclude` 保护回归 |
+| `test_exclude_scope.py` | 跨工作树 Git 可见性、已跟踪同名路径、否定规则、等价外部规则、未闭合块与安全移除回归 |
 | `test_smoke.py` | 用临时 mock v1 二进制目录验证 `smoke.py` 自身逻辑与故障检测 |
 
 ## 显式登记与单命令装卸
@@ -45,7 +46,15 @@ aigit -C /tmp/my-repo setup --host demo --remove
   - 遇到预存同内容文件、旧版无证据安装、安装后被篡改的配置、符号链接/非普通文件（配置、`.demo-host` 目录、证据文件或 `.git`）、已被 Git 跟踪的文件，以及损坏/未知格式/跨工作树复制/移位/宿主不匹配的证据时，`plan`、`install` 和 `check` 均以 `ok: false` 与非零码拒绝并给出可执行修复命令（核对无自定义内容后 `rm -f` 再 `aigit setup --host <id>`），避免与干净未安装状态（`check` 返回 `ok: true`、`installed: false`）混淆；
   - `plan`、`check`、`remove_plan` 严格零写入（只读 git 命令均带 `--no-optional-locks`）；
   - `remove_plan`/`remove` 只移除已证实归属的 `.demo-host/aigit-agent.json`（及空 `.demo-host` 和自身有效证据），对无证据旧文件、预置文件、篡改文件、链接与损坏证据一律原样保留并给出修复提示，不阻碍正常卸载与清理后重装。
-- 仅在 `<git-common-dir>/info/exclude` 维护独立的 `# aigit-agent-demo start/end` 精确忽略块 `/.demo-host/aigit-agent.json`：不改动块外用户规则或其他插件块；用户规则已覆盖、存在未闭合标记或 `info/exclude` 为符号链接时不改写；其它工作树存在当前可见的未归属同名文件时不新增忽略；卸载时若任意工作树仍留有未跟踪 `.demo-host/aigit-agent.json` 则保守保留该块，避免把原被忽略文件暴露给 Git。
+- 跨工作树 Git 可见性与 `<git-common-dir>/info/exclude` 保护（全程复用 `git check-ignore --no-index -v -z --stdin`、`git ls-files -z`、`git worktree list --porcelain -z` 与不裁剪尾空格的 `git rev-parse`，不自建忽略规则解释器）：
+  - 仅在目标工作树未被外部规则忽略时维护独立的 `# aigit-agent-demo start/end` 精确块（仅含 `/.demo-host/aigit-agent.json`），从不改动块外用户规则或其他插件块；若目标工作树已由 `.gitignore`、块外 `info/exclude`（含目录/通配符）或 `core.excludesFile` 覆盖，则不改写 `info/exclude`；
+  - 遇到以下任一无法安全忽略的情形时，`plan`、`install` 和 `check` 均以 `ok: false` 与非零码拒绝且严格零写入（绝不静默成功导致生成配置被提交到主干）：
+    1. 任意工作树存在当前对 Git 可见的未归属 `.demo-host/aigit-agent.json`（普通文件、符号链接或同名目录内容）；
+    2. 任意工作树已跟踪（已提交或已暂存）同名路径 `.demo-host/aigit-agent.json`；
+    3. `.gitignore`、`info/exclude` 或 `core.excludesFile` 存在针对 `.demo-host/aigit-agent.json` 的否定规则（如 `!/.demo-host/aigit-agent.json`），拒绝覆盖或重排；
+    4. `info/exclude` 存在未闭合/重复/顺序错误的 `# aigit-agent-demo` 标记、块内含未知或被修改行，或 `info`/`info/exclude` 为符号链接等不可安全读写状态；
+  - 实装时在写入任何文件前复核工作树与 `info/exclude` 状态，先写入 `info/exclude` 再写归属证据与配置（若尚未写入配置前失败则回滚新加的忽略块）；若已安装配置失去 Git 忽略，`check` 返回 `installed: false`、`plan`/`install` 自动补齐；
+  - `remove_plan` 与 `remove` 复用同一只读判定：无块时原样不动（零改写），遇异常标记块或符号链接时原样保留并说明；仅当任意剩余工作树（含目录名带尾空格的工作树）中仍有仅靠本块隐藏的未跟踪路径时才保守保留该块并在 `message` 中仅列出受保护路径与原因（不输出文件内容）；若他处仅剩已跟踪或已由外部规则忽略的文件，则安全移除本块。
 
 ## 子命令与模拟原生输入
 
@@ -128,6 +137,7 @@ printf '{"version":1,"id":"demo","session":"demo-s1","dir":"/tmp/wt1","address":
 python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_host.py -v
 python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_fastpath.py -v
 python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_ownership.py -v
+python3 aigit-plus/aigit-agent/examples/demo-host/test_exclude_scope.py -v
 python3 aigit-plus/aigit-agent/examples/demo-host/test_smoke.py -v
 
 # 2. 运行端到端测试

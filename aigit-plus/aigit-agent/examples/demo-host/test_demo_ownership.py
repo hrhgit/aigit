@@ -412,8 +412,11 @@ class DemoOwnershipTests(unittest.TestCase):
         # 3. Unclosed `# aigit-agent-demo start` in user exclude must NEVER swallow lines below it.
         unclosed = "# aigit-agent-demo start\n*.keep-me\n.env.local\n"
         ex_path.write_text(unclosed, encoding="utf-8")
-        r, _ = self._setup("install", [repo], repo)
-        self.assertEqual(r.returncode, 0)
+        r, data = self._setup("install", [repo], repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(data["ok"])
+        self.assertFalse((repo / CONFIG_REL).exists())
+        self.assertFalse((git_dir_of(repo, self.env) / EVIDENCE_NAME).exists())
         self.assertEqual(ex_path.read_text(encoding="utf-8"), unclosed)
         r, _ = self._setup("remove", [repo], repo)
         self.assertEqual(r.returncode, 0)
@@ -426,17 +429,24 @@ class DemoOwnershipTests(unittest.TestCase):
         (wt2 / CONFIG_REL).write_text('{"user":1}\n', encoding="utf-8")
         before_st = run_cmd(["git", "status", "--porcelain", "-uall"], wt2, self.env).stdout
         self.assertIn(CONFIG_REL, before_st)
-        r, _ = self._setup("install", [repo], repo)
-        self.assertEqual(r.returncode, 0)
+        r, data = self._setup("install", [repo], repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(data["ok"])
+        self.assertFalse((repo / CONFIG_REL).exists())
+        self.assertFalse((git_dir_of(repo, self.env) / EVIDENCE_NAME).exists())
         self.assertEqual(ex_path.read_text(encoding="utf-8"), "# clean\n")
         after_st = run_cmd(["git", "status", "--porcelain", "-uall"], wt2, self.env).stdout
         self.assertIn(CONFIG_REL, after_st)
 
-        # 5. Removing owned repo while wt2 has an unowned config covered by existing demo block keeps block
+        # 5. Removing an owned config while wt2 has an unowned config covered by existing demo block keeps block
         # so wt2's file isn't suddenly exposed; once wt2's file is gone, remove cleans up the block.
         ex_path.write_text("# clean\n\n# aigit-agent-demo start\n/.demo-host/aigit-agent.json\n# aigit-agent-demo end\n", encoding="utf-8")
+        r, data = self._setup("install", [repo], repo)
+        self.assertEqual(r.returncode, 0, data)
+        self.assertTrue((repo / CONFIG_REL).exists())
         r, _ = self._setup("remove", [repo, wt2], repo)
         self.assertEqual(r.returncode, 0)
+        self.assertFalse((repo / CONFIG_REL).exists())
         self.assertIn("/.demo-host/aigit-agent.json", ex_path.read_text(encoding="utf-8"))
         self.assertTrue((wt2 / CONFIG_REL).is_file())
         (wt2 / CONFIG_REL).unlink()
@@ -449,8 +459,11 @@ class DemoOwnershipTests(unittest.TestCase):
         ext_ex.write_text("# external\n", encoding="utf-8")
         ex_path.unlink()
         os.symlink(str(ext_ex), str(ex_path))
-        r, _ = self._setup("install", [repo], repo)
-        self.assertEqual(r.returncode, 0)
+        r, data = self._setup("install", [repo], repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(data["ok"])
+        self.assertFalse((repo / CONFIG_REL).exists())
+        self.assertFalse((git_dir_of(repo, self.env) / EVIDENCE_NAME).exists())
         self.assertTrue(ex_path.is_symlink())
         self.assertEqual(ext_ex.read_text(encoding="utf-8"), "# external\n")
 
