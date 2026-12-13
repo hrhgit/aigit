@@ -48,6 +48,8 @@ if cmd == "setup":
     sys.exit(subprocess.run([str(bin_dir / "aigit-setup"), *rest], cwd=cwd).returncode)
 if cmd == "agent":
     sys.exit(subprocess.run([str(bin_dir / "aigit-agent"), *rest], cwd=cwd).returncode)
+if cmd == "hold":
+    sys.exit(subprocess.run([str(bin_dir / "aigit-agent"), "__mock_hold", *rest], cwd=cwd).returncode)
 sys.stderr.write(f"fake aigit: unsupported {args}\n")
 sys.exit(2)
 '''
@@ -181,7 +183,9 @@ def handle_host_hook(cwd: str, hid: str, prog: str) -> int:
     assert req.get("version") == 1 and req["event"]["host"] == hid and req["event"]["raw"] is None
     st = load_state(cwd)
     key = os.path.realpath(cwd)
-    d = st["dirs"].setdefault(key, {"dir": cwd, "host": hid, "session": None, "idle": None, "wake_to": None, "held": []})
+    d = st["dirs"].setdefault(key, {"dir": cwd, "host": hid, "session": None, "idle": None, "wake_to": None, "held": [], "holds": [], "wrote": []})
+    d.setdefault("holds", [])
+    d.setdefault("wrote", [])
     ev, replies = req["event"], req.get("replies", {})
     if ev.get("session"):
         d["session"] = ev["session"]
@@ -192,8 +196,21 @@ def handle_host_hook(cwd: str, hid: str, prog: str) -> int:
     d["idle"] = None
     reply, ack, deliver_idx = {"kind": "nothing"}, False, []
 
-    if moment == "after_tool":
-        writes = (ev.get("tool") or {}).get("writes") or []
+    if moment == "before_tool":
+        tool = ev.get("tool") or {}
+        if tool.get("background") is not False or req.get("foreground_hold") is True:
+            cid = tool.get("id") or "default"
+            if not any(h["key"] == cid for h in d["holds"]):
+                d["holds"].append({"key": cid, "left": 600, "until": 9999999999})
+    elif moment == "after_tool":
+        tool = ev.get("tool") or {}
+        cid = tool.get("id")
+        if cid:
+            d["holds"] = [h for h in d["holds"] if h["key"] != cid]
+        writes = tool.get("writes") or []
+        for p in writes:
+            if p not in d["wrote"]:
+                d["wrote"].append(p)
         for idx, n in enumerate(d["held"]):
             if not n["todo"] and any(p in writes for p in n["paths"]):
                 n["due"] = True
@@ -262,8 +279,14 @@ def handle_tell(cwd: str, args: list[str]) -> int:
 def handle_status(cwd: str) -> int:
     st = load_state(cwd)
     installed = (common_dir(cwd) / "aigit-mock-setup.json").is_file()
-    dirs = [{"dir": d["dir"], "session": d["session"], "idle": d["idle"], "held": d["held"], "alarms": []} for d in st["dirs"].values()]
+    dirs = [{"dir": d["dir"], "session": d["session"], "idle": d["idle"], "held": d["held"], "wrote": d.get("wrote", []), "alarms": []} for d in st["dirs"].values()]
     print(json.dumps({"ok": True, "installed": installed, "dirs": dirs, "alarms": [], "held": []}, ensure_ascii=False))
+    return 0
+
+def handle_mock_hold(cwd: str) -> int:
+    st = load_state(cwd)
+    d = st["dirs"].get(os.path.realpath(cwd), {})
+    print(json.dumps({"ok": True, "holds": d.get("holds", [])}, ensure_ascii=False))
     return 0
 
 args = sys.argv[1:]
@@ -276,6 +299,8 @@ if args and args[0] == "tell":
     sys.exit(handle_tell(cwd, args[1:]))
 if args and args[0] == "status":
     sys.exit(handle_status(cwd))
+if args and args[0] == "__mock_hold":
+    sys.exit(handle_mock_hold(cwd))
 sys.stderr.write(f"fake aigit-agent: unsupported {args}\n")
 sys.exit(2)
 '''
@@ -336,6 +361,30 @@ class SmokeScriptTests(unittest.TestCase):
         report = json.loads(r.stdout)
         self.assertFalse(report["ok"])
         self.assertIn("丢回执", report["error"])
+
+    def test_smoke_fails_cleanly_when_anomalous_before_tool_short_circuits(self):
+        bins = self.tmp / "ok-bins"
+        bins.mkdir()
+        write_exec(bins / "aigit", FAKE_AIGIT)
+        write_exec(bins / "aigit-setup", FAKE_SETUP)
+        write_exec(bins / "aigit-agent", FAKE_AGENT)
+        # Buggy adapter that treats integer 0 as False in short-circuit check.
+        buggy_adapter = self.tmp / "buggy-aigit-agent-demo"
+        src = ADAPTER.read_text(encoding="utf-8").replace(
+            'bg_unknown = args_malformed or any(not isinstance(v, bool) for v in bg_vals)',
+            'bg_unknown = args_malformed or any(v not in (True, False) for v in bg_vals)',
+        )
+        self.assertNotEqual(src, ADAPTER.read_text(encoding="utf-8"))
+        write_exec(buggy_adapter, src)
+
+        r = subprocess.run(
+            [sys.executable, str(SMOKE), "--bin-dir", str(bins), "--adapter", str(buggy_adapter), "--json"],
+            capture_output=True, text=True, encoding="utf-8", timeout=45,
+        )
+        self.assertEqual(r.returncode, 1)
+        report = json.loads(r.stdout)
+        self.assertFalse(report["ok"])
+        self.assertIn("run_in_background=0", report["error"])
 
 
 if __name__ == "__main__":

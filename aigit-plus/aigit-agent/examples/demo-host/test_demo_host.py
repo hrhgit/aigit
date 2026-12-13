@@ -405,6 +405,7 @@ class DemoHostAdapterTests(unittest.TestCase):
             outs.append(r.stdout)
 
         self.assertEqual(json.loads(outs[0]), {"action": "context", "text": "hi"})
+        self.assertEqual(outs[3:], ["", "", ""])
         logs = self._read_jsonl(log_path)
         self.assertEqual(len(logs), 6)
         self.assertEqual(logs[0]["lines"][0]["session_source"], "startup")

@@ -9,6 +9,7 @@
 | `aigit-agent-demo` | 独立可执行适配器（`chmod +x`），可单独复制到任意绝对路径使用 |
 | `smoke.py` | 指定 `--bin-dir` 运行隔离端到端 smoke 的脚本（临时仓库 + 隔离 HOME + 隔离 PATH） |
 | `test_demo_host.py` | 适配器 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
+| `test_demo_fastpath.py` | 普通 `before_tool` 零底座短路、异常事实、未知值与异常回复保全自测 |
 | `test_smoke.py` | 用临时 mock v1 二进制目录验证 `smoke.py` 自身逻辑与故障检测 |
 
 ## 显式登记与单命令装卸
@@ -57,9 +58,10 @@ printf '{"version":1,"id":"demo","op":"plan","scope":"project","dirs":["/tmp/wt1
 ### 2. `aigit-agent-demo hook [<hook_name>]`（协议第 4 条）
 
 模拟宿主在工作目录触发原生 hook。适配器解析输入后：
-- 明确的普通 `before_tool`（`edit`、`read`、`search` 且非后台）**直接快速短路退出 0**，不启动 `aigit-agent`；
-- 其余事件以 `cwd=工作目录` 启动 `aigit-agent host hook demo <适配器绝对路径>`，发送一行 `HookInput` JSON（`version: 1`、`event.host: "demo"`、`event.raw: null`、附 `wake` 与 `wake_witness.address`），按底座返回的 `reply` 渲染原生输出；
-- 当底座返回 `ack: true` 时，先将原生回复写出并 `flush`，再在原连接发 `{"version":1,"written":true}\n` 并等待 `confirmed`。
+- 仅在明确无歧义的普通 `before_tool`（单一工具名为 `edit`/`read`/`search`，`tool_input`/`arguments` 缺省或为对象，无 `task_id`，且所有 `background`/`run_in_background` 严格为 `false`/`null`/缺省）时**直接快速短路退出 0**，额外 `aigit-agent`/`aigit`/`git` 进程数为 0；
+- 异常或信息不足的 `before_tool`（如非布尔 `background: 0`/`"true"`、相互冲突的 `background` 标志、非对象 `tool_input`/`arguments`、冲突或非法 `tool_name`/`name`、`task_id`、未知工具名）绝不短路且不盲猜 `background=false`；冲突或非法的 `hook`/`event` 字段直接报错退出；`write` 携带全部 `path`/`file_path` 交底座做整文件覆写保护（有效路径下不附带多余占位），`after_tool` 中缺失/非布尔/冲突的 `ok`/`background` 与不完整局部读范围保持未知，不盲猜成功或整文件已读；
+- 其余事件以 `cwd=工作目录` 启动 `aigit-agent host hook demo <适配器绝对路径>`，发送一行 `HookInput` JSON（`version: 1`、`event.host: "demo"`、`event.raw: null`、附 `wake` 与 `wake_witness.address`），按 `replies` 能力与底座返回的 `reply` 渲染原生输出；
+- 严格校验底座 `ack`（须为布尔值）与 `reply` 结构：当 `ack: true` 时先将原生回复写出并 `flush`，再在原连接发 `{"version":1,"written":true}\n` 并等待 `confirmed`；若回复未知/格式异常/空内容/不被本次 `replies` 允许或写出 `stdout` 失败，绝不虚报 `written: true`，而是回发 `{"version":1,"written":false}\n`（或断开）以保全待办并以非零码退出。
 
 原生输出约定：`Nothing` 不输出（退出 0）；非空回复输出一行 JSON：
 `{"action":"context","text":"..."}` / `{"action":"deny","reason":"..."}` / `{"action":"continue","reason":"..."}`。
@@ -117,8 +119,9 @@ printf '{"version":1,"id":"demo","session":"demo-s1","dir":"/tmp/wt1","address":
 ## 运行自测与真实 Smoke
 
 ```sh
-# 1. 协议自测（不依赖 Rust 构建）
+# 1. 协议与快速路径自测（不依赖 Rust 构建）
 python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_host.py -v
+python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_fastpath.py -v
 python3 aigit-plus/aigit-agent/examples/demo-host/test_smoke.py -v
 
 # 2. 运行端到端测试
@@ -126,4 +129,4 @@ python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py \
   --bin-dir /path/to/target/debug --json
 ```
 
-`smoke.py` 会在临时目录中建立隔离仓库、工作目录、隔离 `HOME` 与临时收件箱，并用仅含 `git`/`python3`/`sh`/`env` 的最小 `PATH` 隔离真实宿主，完整演练：预演 → 两次安装 → 检查 → 接入工作目录 → 会话与普通 `BeforeTool` 短路 → 模拟编辑与不能交时机 → `ack` 与断开丢回执 → 空闲反向 `wake` → 移除单家并保护用户文件与登记。
+`smoke.py` 会在临时目录中建立隔离仓库、工作目录、隔离 `HOME` 与临时收件箱，并用仅含 `git`/`python3`/`sh`/`env` 的最小 `PATH` 隔离真实宿主，完整演练：预演 → 两次安装 → 检查 → 接入工作目录 → 会话与普通 `BeforeTool` 零进程短路 → 后台/异常 `BeforeTool` 占位与整文件 `write` 送达 → 模拟编辑与不能交时机 → `ack` 与断开丢回执 → 空闲反向 `wake` → 移除单家并保护用户文件与登记。

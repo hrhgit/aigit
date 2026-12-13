@@ -29,6 +29,7 @@ ORDINARY_BEFORE_TOOLS = {"edit", "read", "search"}
 FOREGROUND_HOLD_TOOLS = {"shell", "bash", "run"}
 WHOLE_FILE_WRITE_TOOLS = {"write"}
 NON_WRITING_TOOLS = {"read", "search"}
+RANGE_ARG_KEYS = ("start_line", "end_line", "offset", "limit")
 
 
 def is_v1(val) -> bool:
@@ -262,11 +263,23 @@ def cmd_setup(args: list[str], host_id: str) -> int:
 # --- Item 4: hook ---
 
 def resolve_hook_name(cli_hook: str | None, payload: dict) -> tuple[str | None, int]:
-    body = opt_str(payload, "hook", "event")
     cli = cli_hook.strip() if isinstance(cli_hook, str) and cli_hook.strip() else None
     if cli_hook is not None and cli is None:
         sys.stderr.write("aigit-agent-demo: hook 参数不能为空\n")
         return None, 2
+    body_names: list[str] = []
+    for key in ("hook", "event"):
+        val = payload.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, str) or not val.strip():
+            sys.stderr.write(f"aigit-agent-demo: {key} 必须是非空字符串\n")
+            return None, 1
+        body_names.append(val.strip())
+    if len(set(body_names)) > 1:
+        sys.stderr.write(f"aigit-agent-demo: 输入 hook '{body_names[0]}' 与 event '{body_names[1]}' 不一致\n")
+        return None, 2
+    body = body_names[0] if body_names else None
     if cli and body and cli != body:
         sys.stderr.write(f"aigit-agent-demo: CLI hook '{cli}' 与输入 '{body}' 不一致\n")
         return None, 2
@@ -276,51 +289,132 @@ def resolve_hook_name(cli_hook: str | None, payload: dict) -> tuple[str | None, 
     return (cli or body), 0
 
 
+def inspect_tool_call(payload: dict) -> dict:
+    names, name_malformed = [], False
+    for key in ("tool_name", "name"):
+        val = payload.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, str) or not val.strip():
+            name_malformed = True
+        elif val.strip() not in names:
+            names.append(val.strip())
+    args_malformed = any(payload.get(k) is not None and not isinstance(payload.get(k), dict) for k in ("tool_input", "arguments"))
+    arg_dicts = [payload[k] for k in ("tool_input", "arguments") if isinstance(payload.get(k), dict)]
+    bg_vals = [box[k] for box in (*arg_dicts, payload) for k in ("run_in_background", "background") if box.get(k) is not None]
+    bg_true = any(v is True for v in bg_vals)
+    bg_unknown = args_malformed or any(not isinstance(v, bool) for v in bg_vals)
+    paths, path_malformed = [], False
+    for box in arg_dicts:
+        for key in ("path", "file_path"):
+            val = box.get(key)
+            if val is None:
+                continue
+            if not isinstance(val, str) or not val.strip():
+                path_malformed = True
+            elif val.strip() not in paths:
+                paths.append(val.strip())
+    name_ambiguous = name_malformed or len(names) != 1
+    return {
+        "names": names, "name_ambiguous": name_ambiguous, "args_malformed": args_malformed,
+        "arg_dicts": arg_dicts, "paths": paths, "path_malformed": path_malformed,
+        "bg_true": bg_true, "bg_unknown": bg_unknown,
+        "bg_explicit_false": bool(bg_vals) and not bg_true and not bg_unknown,
+        "has_task_id": payload.get("task_id") is not None,
+        "is_ordinary": not name_ambiguous and names[0] in ORDINARY_BEFORE_TOOLS,
+        "is_whole_file": any(n in WHOLE_FILE_WRITE_TOOLS for n in names),
+        "is_fg_hold": any(n in FOREGROUND_HOLD_TOOLS for n in names),
+    }
+
+
 def can_short_circuit_before_tool(hook_name: str, payload: dict) -> bool:
-    if hook_name != "before_tool" or opt_str(payload, "tool_name", "name") not in ORDINARY_BEFORE_TOOLS:
+    if hook_name != "before_tool":
         return False
-    args = payload.get("tool_input")
-    if args is not None and not isinstance(args, dict):
+    info = inspect_tool_call(payload)
+    if not info["is_ordinary"] or info["args_malformed"] or info["has_task_id"]:
         return False
-    return all(box.get(k) in (None, False) for box in (payload, args or {}) for k in ("background", "run_in_background"))
+    return not info["bg_true"] and not info["bg_unknown"]
 
 
-def parse_tool(payload: dict, after: bool) -> dict:
-    name = opt_str(payload, "tool_name", "name") or "unknown"
-    args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    path = opt_str(args, "path", "file_path")
-    bg_raw = next((v for v in (args.get("run_in_background"), args.get("background"), payload.get("run_in_background"), payload.get("background")) if v is not None), None)
-    bg = bg_raw if isinstance(bg_raw, bool) else (None if bg_raw is None and not after else False)
-    writes = [] if name in NON_WRITING_TOOLS else ([path] if name in ("edit", "write") and path else None)
-    reads, read_ranges, looks = [], [], ([path] if name in ("read", "search") and path else [])
-    if name == "read" and path:
-        s, e = args.get("start_line"), args.get("end_line")
-        if all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (s, e)) and e >= s:
-            read_ranges = [{"path": path, "start": s, "end": e}]
-        else:
-            reads = [path]
-    ok_val = None if not after else (
-        payload["ok"] if isinstance(payload.get("ok"), bool) else (
-            (not payload["is_error"]) if isinstance(payload.get("is_error"), bool) else True
-        )
+def resolve_tool_background(info: dict) -> bool | None:
+    if info["bg_true"]:
+        return True
+    if info["bg_unknown"]:
+        return None
+    if info["bg_explicit_false"]:
+        return False
+    if info["name_ambiguous"] or info["has_task_id"]:
+        return None
+    name = info["names"][0]
+    if name in ORDINARY_BEFORE_TOOLS:
+        return False
+    if name in WHOLE_FILE_WRITE_TOOLS and info["paths"] and not info["path_malformed"]:
+        return False
+    return None
+
+
+def resolve_tool_ok(payload: dict, after: bool) -> bool | None:
+    if not after:
+        return None
+    raw_ok, raw_err = payload.get("ok"), payload.get("is_error")
+    ok_b = raw_ok if isinstance(raw_ok, bool) else None
+    err_b = raw_err if isinstance(raw_err, bool) else None
+    if (raw_ok is not None and ok_b is None) or (raw_err is not None and err_b is None):
+        return None
+    if ok_b is not None and err_b is not None:
+        return ok_b if ok_b == (not err_b) else None
+    return ok_b if ok_b is not None else (not err_b if err_b is not None else None)
+
+
+def parse_tool(payload: dict, after: bool, info: dict | None = None) -> dict:
+    info = info if info is not None else inspect_tool_call(payload)
+    names, paths, arg_dicts = info["names"], info["paths"], info["arg_dicts"]
+    ambiguous = info["name_ambiguous"] or info["args_malformed"]
+    name = names[0] if names else "unknown"
+    writes = [] if (not ambiguous and name in NON_WRITING_TOOLS) else (
+        paths if (not ambiguous and name in ("edit", "write") and paths and not info["path_malformed"]) else None
     )
+    reads, read_ranges = [], []
+    looks = paths if (not ambiguous and name in ("read", "search") and paths) else []
+    if not ambiguous and name == "read" and len(paths) == 1 and not info["path_malformed"]:
+        has_range = any(box.get(k) is not None for box in arg_dicts for k in RANGE_ARG_KEYS)
+        if not has_range:
+            reads = [paths[0]]
+        elif not any(box.get(k) is not None for box in arg_dicts for k in ("offset", "limit")):
+            starts = [box["start_line"] for box in arg_dicts if box.get("start_line") is not None]
+            ends = [box["end_line"] for box in arg_dicts if box.get("end_line") is not None]
+            if len(starts) == 1 and len(ends) == 1 and all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (starts[0], ends[0])) and ends[0] >= starts[0]:
+                read_ranges = [{"path": paths[0], "start": starts[0], "end": ends[0]}]
+    cmd = next((opt_str(box, "command") for box in arg_dicts if opt_str(box, "command")), None) if info["is_fg_hold"] else None
     tool = {
         "name": name, "id": opt_str(payload, "call_id", "tool_call_id"), "writes": writes,
-        "whole_file_writes": [path] if name in WHOLE_FILE_WRITE_TOOLS and path else [],
+        "whole_file_writes": paths if info["is_whole_file"] and paths else [],
         "reads": reads, "read_ranges": read_ranges, "looks": looks,
-        "command": opt_str(args, "command") if name in FOREGROUND_HOLD_TOOLS else None,
-        "ok": ok_val, "background": bg,
+        "command": cmd, "ok": resolve_tool_ok(payload, after), "background": resolve_tool_background(info),
     }
     if opt_str(payload, "task_id"):
         tool["task_id"] = opt_str(payload, "task_id")
     return tool
 
 
+def has_non_empty_error(val) -> bool:
+    if val is None or val is False:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, dict)):
+        return bool(val)
+    return True
+
+
 def parse_turn_end(hook_name: str, payload: dict) -> dict:
     raw = opt_str(payload, "outcome")
-    outcome = raw if raw in ("normal", "failed", "unknown") else ("failed" if payload.get("failed") is True or opt_str(payload, "error") else "unknown")
-    can_cont = False if (hook_name == "turn_end_final" or payload.get("can_reply") is False) else bool(payload.get("can_continue", True))
-    out: dict = {"outcome": outcome, "can_continue": can_cont, "continued": bool(payload.get("continued", False))}
+    if payload.get("failed") is True or has_non_empty_error(payload.get("error")):
+        outcome = "failed"
+    else:
+        outcome = raw if raw in ("normal", "failed", "unknown") else "unknown"
+    can_cont = False if (hook_name == "turn_end_final" or payload.get("can_reply") is False) else (payload.get("can_continue", True) is True)
+    out: dict = {"outcome": outcome, "can_continue": can_cont, "continued": payload.get("continued") is True}
     if isinstance(payload.get("background"), bool):
         out["background"] = payload["background"]
     return out
@@ -349,11 +443,11 @@ def build_replies(moment, payload: dict, turn_end: dict | None) -> dict:
         return {"context": False, "deny": False, "continue": False}
     if isinstance(payload.get("replies"), dict):
         r = payload["replies"]
-        return {"context": bool(r.get("context")), "deny": bool(r.get("deny")), "continue": bool(r.get("continue"))}
+        return {"context": r.get("context") is True, "deny": r.get("deny") is True, "continue": r.get("continue") is True}
     if moment == "turn_end":
         return {"context": False, "deny": False, "continue": bool(turn_end and turn_end.get("can_continue"))}
     if moment == "before_tool":
-        return {"context": True, "deny": bool(payload.get("can_deny", True)), "continue": False}
+        return {"context": True, "deny": payload.get("can_deny", True) is True, "continue": False}
     return {"context": moment in ("session_start", "turn_start", "before_model", "after_tool"), "deny": False, "continue": False}
 
 
@@ -369,14 +463,15 @@ def build_hook_input(host_id: str, hook_name: str, payload: dict, workdir: str) 
     else:
         return None
     turn_end = parse_turn_end(hook_name, payload) if moment == "turn_end" else None
-    tool = parse_tool(payload, moment == "after_tool") if moment in ("before_tool", "after_tool") else None
+    tool_info = inspect_tool_call(payload) if moment in ("before_tool", "after_tool") else None
+    tool = parse_tool(payload, moment == "after_tool", tool_info) if tool_info is not None else None
     subagent = None
     if isinstance(payload.get("subagent"), dict):
         sa = payload["subagent"]
-        subagent = {"id": opt_str(sa, "id"), "kind": opt_str(sa, "kind"), "parent": opt_str(sa, "parent"), "parent_is_root": bool(sa.get("parent_is_root", False))}
+        subagent = {"id": opt_str(sa, "id"), "kind": opt_str(sa, "kind"), "parent": opt_str(sa, "parent"), "parent_is_root": sa.get("parent_is_root") is True}
         if moment == "turn_end" and (turn_end is None or turn_end.get("background") is not True):
             subagent["moment"] = "end"
-    fg_hold = moment == "before_tool" and tool is not None and tool["name"] in FOREGROUND_HOLD_TOOLS and tool.get("background") is not True
+    fg_hold = moment == "before_tool" and tool_info is not None and tool is not None and tool_info["is_fg_hold"] and tool.get("background") is not True
     wake_cfg = payload.get("wake") if isinstance(payload.get("wake"), dict) else WAKE_CAPS
     out: dict = {
         "version": PROTOCOL_VERSION,
@@ -388,7 +483,7 @@ def build_hook_input(host_id: str, hook_name: str, payload: dict, workdir: str) 
         "replies": build_replies(moment, payload, turn_end),
         "before_model": True, "foreground_hold": fg_hold,
         "wake_witness": build_wake_witness(moment, payload, subagent),
-        "wake": {"can_wake": bool(wake_cfg.get("can_wake", True)), "checks_idle": bool(wake_cfg.get("checks_idle", True))},
+        "wake": {"can_wake": wake_cfg.get("can_wake", True) is True, "checks_idle": wake_cfg.get("checks_idle", True) is True},
     }
     if moment == "session_start" and opt_str(payload, "source"):
         out["session_source"] = opt_str(payload, "source")
@@ -419,6 +514,41 @@ def read_base_json(line: str) -> dict | None:
         return None
     return obj if isinstance(obj, dict) and is_v1(obj.get("version")) else None
 
+def parse_base_reply(resp1: dict, allowed_replies: dict) -> tuple[str | None, bool, str | None]:
+    raw_ack = resp1.get("ack")
+    if not isinstance(raw_ack, bool):
+        return None, False, "底座响应缺少合法布尔 ack 字段"
+    reply = resp1.get("reply")
+    if not isinstance(reply, dict):
+        return None, raw_ack, "底座响应 reply 必须是 JSON 对象"
+    kind = reply.get("kind")
+    if kind == "nothing":
+        if raw_ack:
+            return None, True, "底座对 nothing 回复要求 ack，拒绝虚报已写出"
+        return "", False, None
+    field_map = {"context": ("text", "context"), "deny": ("reason", "deny"), "continue": ("reason", "continue")}
+    if kind not in field_map:
+        return None, raw_ack, f"底座返回未知回复类型：{kind!r}"
+    field, cap_key = field_map[kind]
+    val = reply.get(field)
+    if not isinstance(val, str):
+        return None, raw_ack, f"底座 {kind} 回复缺少字符串字段 {field}"
+    if not val.strip():
+        return (None, True, f"底座带 ack 的 {kind} 回复内容为空，拒绝虚报已写出") if raw_ack else ("", False, None)
+    if allowed_replies.get(cap_key) is not True:
+        return (None, True, f"当前 hook 不支持承接带 ack 的 {kind} 回复，拒绝虚报已写出") if raw_ack else ("", False, None)
+    return json.dumps({"action": kind, field: val}, ensure_ascii=False) + "\n", raw_ack, None
+
+def reject_ack(proc: subprocess.Popen, ack: bool, err_msg: str) -> int:
+    if ack and proc.stdin and proc.stdout:
+        try:
+            write_json_line(proc.stdin, {"version": PROTOCOL_VERSION, "written": False})
+            proc.stdout.readline()
+        except OSError:
+            pass
+    finish_proc(proc, err_msg)
+    return 1
+
 def exchange_with_base(agent_bin: str, host_id: str, program: str, workdir: str, hook_input: dict, drop_ack: str | None) -> int:
     try:
         proc = subprocess.Popen(
@@ -440,12 +570,9 @@ def exchange_with_base(agent_bin: str, host_id: str, program: str, workdir: str,
         code, err_text = finish_proc(proc)
         sys.stderr.write(f"aigit-agent-demo: {(resp1 or {}).get('message') or err_text.strip() or '底座返回失败或协议异常'}\n")
         return code or 1
-    reply = resp1.get("reply") if isinstance(resp1.get("reply"), dict) else {}
-    kind = reply.get("kind")
-    key = "text" if kind == "context" else ("reason" if kind in ("deny", "continue") else None)
-    val = reply.get(key) if key else None
-    native_out = json.dumps({"action": kind, key: val}, ensure_ascii=False) + "\n" if key and isinstance(val, str) and val.strip() else ""
-    ack = bool(resp1.get("ack", False))
+    native_out, ack, parse_err = parse_base_reply(resp1, hook_input.get("replies") or {})
+    if parse_err is not None or native_out is None:
+        return reject_ack(proc, ack, parse_err or "底座回复协议异常")
     if ack and drop_ack == "before_write":
         finish_proc(proc, "注入断开丢回执（写出前断开）")
         return 1
@@ -454,8 +581,7 @@ def exchange_with_base(agent_bin: str, host_id: str, program: str, workdir: str,
             sys.stdout.write(native_out)
             sys.stdout.flush()
         except OSError as err:
-            finish_proc(proc, f"写出原生回复失败：{err}")
-            return 1
+            return reject_ack(proc, ack, f"写出原生回复失败：{err}")
     if not ack:
         code, err_text = finish_proc(proc)
         if code != 0:
@@ -495,7 +621,8 @@ def cmd_hook(args: list[str], host_id: str) -> int:
     if hook_input is None:
         return 0
     aigit_exe = os.environ.get("AIGIT_EXE", "").strip()
-    sibling = os.path.join(os.path.dirname(os.path.abspath(aigit_exe)), "aigit-agent") if aigit_exe else ""
+    agent_name = "aigit-agent.exe" if os.name == "nt" else "aigit-agent"
+    sibling = os.path.join(os.path.dirname(os.path.abspath(aigit_exe)), agent_name) if aigit_exe else ""
     agent_bin = os.environ.get("AIGIT_AGENT_BIN", "").strip() or shutil.which("aigit-agent") or (sibling if os.path.isfile(sibling) else "")
     if not agent_bin:
         sys.stderr.write("aigit-agent-demo: 找不到 aigit-agent 可执行文件\n")

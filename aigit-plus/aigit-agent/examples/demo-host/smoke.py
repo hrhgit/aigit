@@ -11,7 +11,9 @@ never touches the current repository, real user config, or real host binaries.
 import argparse
 import json
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -155,7 +157,119 @@ def step_init_and_setup(bin_dir: Path, adapter: Path, root: Path, repo: Path, ho
     return wt1
 
 
-def step_hooks_ack_and_wake(bin_dir: Path, adapter: Path, wt1: Path, inbox_file: Path, env: dict) -> None:
+def current_holds(bin_dir: Path, wt: Path, env: dict) -> list[dict]:
+    data = run_json([str(bin_dir / "aigit"), "-C", str(wt), "hold", "--json"], wt, env)
+    check(data.get("ok") is True, f"aigit hold --json 失败：{data}")
+    holds = data.get("holds", [])
+    check(isinstance(holds, list), f"aigit hold --json 返回异常 holds：{data}")
+    return holds
+
+
+def make_short_circuit_env(root: Path, env: dict) -> tuple[dict, Path | None]:
+    if os.name != "posix":
+        missing = str(root / "must-not-run")
+        return dict(env, AIGIT_AGENT_BIN=missing, AIGIT_EXE=missing), None
+    trap_dir, trap_log = root / "trap-bins", root / "trap-launches.log"
+    trap_dir.mkdir(exist_ok=True)
+    if trap_log.exists():
+        trap_log.unlink()
+    for name in ("aigit-agent", "aigit", "git"):
+        p = trap_dir / name
+        p.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" {shlex.quote(name)} >> "$SMOKE_TRAP_LOG"\n'
+            f'printf "smoke trap: unexpected %s\\n" {shlex.quote(name)} >&2\n'
+            "exit 97\n",
+            encoding="utf-8",
+        )
+        p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    sysbin_nogit = root / "sysbin-nogit"
+    sysbin_nogit.mkdir(exist_ok=True)
+    for name in ("env", "sh", "python3"):
+        target = sys.executable if name == "python3" else shutil.which(name)
+        if target and not (sysbin_nogit / name).exists():
+            os.symlink(target, sysbin_nogit / name)
+    senv = dict(
+        env,
+        PATH=f"{trap_dir}{os.pathsep}{sysbin_nogit}",
+        AIGIT_AGENT_BIN=str(trap_dir / "aigit-agent"),
+        AIGIT_EXE=str(trap_dir / "aigit"),
+        SMOKE_TRAP_LOG=str(trap_log),
+    )
+    return senv, trap_log
+
+
+def make_counting_agent_env(bin_dir: Path, root: Path, env: dict) -> tuple[dict, Path | None]:
+    if os.name != "posix":
+        return env, None
+    shim_dir, count_log = root / "count-bins", root / "agent-count.log"
+    shim_dir.mkdir(exist_ok=True)
+    if count_log.exists():
+        count_log.unlink()
+    shim = shim_dir / "aigit-agent"
+    real = str(bin_dir / "aigit-agent")
+    shim.write_text(
+        "#!/bin/sh\n"
+        'printf "1\\n" >> "$SMOKE_COUNT_LOG"\n'
+        f'exec {shlex.quote(real)} "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return dict(env, AIGIT_AGENT_BIN=str(shim), SMOKE_COUNT_LOG=str(count_log)), count_log
+
+
+def step_before_tool_fastpath_and_delivery(
+    bin_dir: Path, adapter: Path, root: Path, wt1: Path, session: str, env: dict
+) -> None:
+    # A. Ordinary BeforeTool (`edit`, `read`, `search`) must launch 0 base/aigit/git processes.
+    short_env, trap_log = make_short_circuit_env(root, env)
+    for tool_name, tool_input in (
+        ("edit", {"path": "src/a.txt"}),
+        ("read", {"path": "src/a.txt"}),
+        ("search", {"path": "src", "background": False}),
+    ):
+        r_pre = call_hook(adapter, "before_tool", {
+            "hook": "before_tool", "session": session, "cwd": str(wt1),
+            "tool_name": tool_name, "tool_input": tool_input,
+        }, wt1, short_env)
+        check(r_pre.stdout == "" and r_pre.stderr == "", f"普通 BeforeTool({tool_name}) 快速短路应无输出：{r_pre.stdout!r} {r_pre.stderr!r}")
+    if trap_log and trap_log.exists():
+        trapped = [ln for ln in trap_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        check(not trapped, f"普通 BeforeTool 不应启动额外底座/aigit/git 进程：{trapped}")
+
+    # B. Background, anomalous (`run_in_background: 0`, conflicting names), and whole-file `write` MUST reach base.
+    cenv, count_log = make_counting_agent_env(bin_dir, root, env)
+    def run_counted(label: str, payload: dict) -> subprocess.CompletedProcess:
+        if count_log and count_log.exists():
+            count_log.unlink()
+        res = call_hook(adapter, "before_tool", payload, wt1, cenv)
+        if count_log is not None:
+            n = len([ln for ln in count_log.read_text(encoding="utf-8").splitlines() if ln.strip()]) if count_log.exists() else 0
+            check(n == 1, f"{label} 应送达底座一次，实际启动 {n} 次")
+        return res
+
+    for label, cid, payload in (
+        ("后台 edit", "demo-bg1", {"hook": "before_tool", "session": session, "cwd": str(wt1), "call_id": "demo-bg1", "tool_name": "edit", "tool_input": {"path": "src/a.txt", "run_in_background": True}}),
+        ("异常 run_in_background=0", "demo-anom1", {"hook": "before_tool", "session": session, "cwd": str(wt1), "call_id": "demo-anom1", "tool_name": "edit", "tool_input": {"path": "src/a.txt", "run_in_background": 0}}),
+        ("冲突 tool_name/name", "demo-conf1", {"hook": "before_tool", "session": session, "cwd": str(wt1), "call_id": "demo-conf1", "tool_name": "edit", "name": "write", "tool_input": {"path": "src/a.txt"}}),
+    ):
+        run_counted(label, payload)
+        check(bool(current_holds(bin_dir, wt1, env)), f"{label} 应实际建立目录占位")
+        call_hook(adapter, "after_tool", {
+            "hook": "after_tool", "session": session, "cwd": str(wt1),
+            "call_id": cid, "tool_name": "edit", "tool_input": {"path": "src/a.txt"}, "ok": True,
+        }, wt1, env)
+        check(not current_holds(bin_dir, wt1, env), f"{label} 结束后应释放占位")
+
+    r_wf = run_counted("整文件 write", {
+        "hook": "before_tool", "session": session, "cwd": str(wt1),
+        "tool_name": "write", "tool_input": {"path": "src/new-smoke.txt"},
+    })
+    check(r_wf.stdout == "", f"新建文件整文件 write 不应误拦：{r_wf.stdout!r}")
+    check(not current_holds(bin_dir, wt1, env), "常规整文件 write 不应附带多余占位")
+
+
+def step_hooks_ack_and_wake(bin_dir: Path, adapter: Path, root: Path, wt1: Path, inbox_file: Path, env: dict) -> None:
     aigit = str(bin_dir / "aigit")
     session = "demo-s1"
 
@@ -167,20 +281,17 @@ def step_hooks_ack_and_wake(bin_dir: Path, adapter: Path, wt1: Path, inbox_file:
     dir_info, _ = held_keys(bin_dir, wt1, env)
     check(dir_info.get("session") == session, f"session_start 后未记录会话 {session}：{dir_info}")
 
-    # 2. Ordinary BeforeTool fast short-circuit (zero base invocations)
-    short_env = dict(env, AIGIT_AGENT_BIN=str(wt1.parent / "must-not-run"))
-    r_pre = call_hook(adapter, "before_tool", {
-        "hook": "before_tool", "session": session, "cwd": str(wt1),
-        "tool_name": "edit", "tool_input": {"path": "src/a.txt"},
-    }, wt1, short_env)
-    check(r_pre.stdout == "", f"普通 BeforeTool 快速短路应输出空内容：{r_pre.stdout!r}")
+    # 2. Ordinary BeforeTool 0-proc short-circuit + background/anomalous/whole-file delivery
+    step_before_tool_fastpath_and_delivery(bin_dir, adapter, root, wt1, session, env)
 
-    # 3. Simulated file edit + AfterTool
+    # 3. Simulated file edit + AfterTool (write recorded in status)
     (wt1 / "src" / "a.txt").write_text("line 1\nline 2 edited by demo\n", encoding="utf-8")
     call_hook(adapter, "after_tool", {
         "hook": "after_tool", "session": session, "cwd": str(wt1),
         "tool_name": "edit", "tool_input": {"path": "src/a.txt"}, "ok": True,
     }, wt1, env)
+    dir_after_edit, _ = held_keys(bin_dir, wt1, env)
+    check("src/a.txt" in (dir_after_edit.get("wrote") or []), f"after_tool 写操作未记录 src/a.txt：{dir_after_edit}")
 
     # 4. Cannot-deliver moment retains note, later deliverable moment carries it
     run_json([aigit, "-C", str(wt1), "agent", "tell", "--key", "demo-note-b", "--path", "src/b.txt", "--text", "同伴改了 b.txt"], wt1, env)
@@ -301,7 +412,7 @@ def main() -> int:
     try:
         wt1 = step_init_and_setup(bin_dir, adapter, root, repo, home, env)
         steps.append("setup_dry_run_install_twice_check_connect")
-        step_hooks_ack_and_wake(bin_dir, adapter, wt1, inbox_dir / "demo.jsonl", env)
+        step_hooks_ack_and_wake(bin_dir, adapter, root, wt1, inbox_dir / "demo.jsonl", env)
         steps.append("hooks_short_circuit_edit_nodeliver_ack_drop_ack_wake")
         step_remove_single_host(bin_dir, adapter, repo, wt1, home, env)
         steps.append("remove_single_host_and_setup_remove")
