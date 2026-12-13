@@ -4,6 +4,7 @@ use super::done::reached_main;
 use super::finalize::FinalizeOutcome;
 use super::follow::FollowOutcome;
 use super::follow_steps::{FollowSteps, Target};
+use super::index_guard::StagedPlan;
 use super::state::Following;
 use super::{WorkDir, ask, git_busy, strings, text};
 use crate::center::Center;
@@ -221,6 +222,34 @@ pub(crate) fn catch_up_step(
     apply_catch_up(center, wd, base, &head, on_main, target, &main_now)
 }
 
+/// Paths this step must not write: conflicts, own edits it would change, and
+/// staged-only content it would overwrite (`index_guard`, checked only when
+/// nothing else blocks, since it reads the real index). The flag says the
+/// paths are staged-only: uncommitted although the files equal HEAD.
+#[allow(clippy::too_many_arguments)]
+fn blocked_paths(
+    center: &Center,
+    wd: &WorkDir,
+    head: &str,
+    base: &str,
+    main: &str,
+    conflicts: &[String],
+    written: &[String],
+    own: &BTreeSet<String>,
+) -> Result<(BTreeSet<String>, bool)> {
+    let mut blocked: BTreeSet<String> = conflicts.iter().cloned().collect();
+    blocked.extend(written.iter().filter(|p| own.contains(*p)).cloned());
+    if !blocked.is_empty() {
+        return Ok((blocked, false));
+    }
+    let trees = [head, base, main].map(|c| center.git.tree_of(c));
+    let [head_tree, base_tree, main_tree] = trees;
+    match wd.staged_check(center, &head_tree?, &base_tree?, &main_tree?, false)? {
+        StagedPlan::Blocked(paths) => Ok((paths.into_iter().collect(), true)),
+        _ => Ok((blocked, false)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_local_block(
     center: &Center,
@@ -230,22 +259,15 @@ fn record_local_block(
     head: &str,
     base: &str,
     error_main: &str,
-    conflicts: &[String],
-    written: &[String],
-    own: &BTreeSet<String>,
+    blocked: BTreeSet<String>,
+    is_conflict: bool,
+    staged: bool,
 ) -> Result<Option<CatchUpOutcome>> {
-    let mut blocked: BTreeSet<String> = conflicts.iter().cloned().collect();
-    for path in written {
-        if own.contains(path) {
-            blocked.insert(path.clone());
-        }
-    }
     if blocked.is_empty() {
         return Ok(None);
     }
     let files: Vec<String> = blocked.into_iter().collect();
-    let is_conflict = !conflicts.is_empty();
-    let uncommitted = center.git.tree_of(head).ok().as_deref() != Some(tree);
+    let uncommitted = staged || center.git.tree_of(head).ok().as_deref() != Some(tree);
     if wd.state.catch_up_blocked.set(
         files.clone(),
         error_main.to_string(),
@@ -285,8 +307,20 @@ fn apply_catch_up(
         .into_iter()
         .collect();
     let conflicts = strings(&m["conflicts"]);
+    let (blocked, staged) =
+        blocked_paths(center, wd, head, base, &main, &conflicts, &written, &own)?;
+    let is_conflict = !conflicts.is_empty();
     if let Some(blocked) = record_local_block(
-        center, wd, had_trust, &tree, head, base, error_main, &conflicts, &written, &own,
+        center,
+        wd,
+        had_trust,
+        &tree,
+        head,
+        base,
+        error_main,
+        blocked,
+        is_conflict,
+        staged,
     )? {
         return Ok(blocked);
     }
@@ -313,6 +347,8 @@ fn apply_catch_up(
             from: tree,
             to: merged,
             commit_base,
+            paths: Vec::new(),
+            failed: false,
         };
         return match wd.follow_by(center, &line, run, &written, own, error_main)? {
             FollowOutcome::CaughtUp => Ok(CatchUpOutcome::CaughtUp),

@@ -3,82 +3,12 @@
 //! docs/plugins/follow.md). The fake program here is a sh script that does
 //! what its mode file says.
 mod common;
+mod follow_command_support;
 
-use common::{Lab, landed, write_exec};
+use common::landed;
+use follow_command_support::{Setup, calls, head, land, set_mode, setup, state};
 use serde_json::Value;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-/// Applies main's change to the paths it is told, unless the mode says
-/// otherwise: `no` (says no, writes nothing), `half` (writes the first path
-/// and says no), `slow` (sleeps past the time it has).
-const FAKE: &str = r#"#!/bin/sh
-here=$(dirname "$0")
-input=$(cat)
-printf '%s\n' "$input" >> "$here/calls"
-mode=$(cat "$here/mode")
-old=$(printf '%s' "$input" | sed -n 's/.*"old_main":"\([0-9a-f]*\)".*/\1/p')
-new=$(printf '%s' "$input" | sed -n 's/.*"new_main":"\([0-9a-f]*\)".*/\1/p')
-paths=$(printf '%s' "$input" | sed -n 's/.*"paths":\[\([^]]*\)\].*/\1/p' | tr ',' ' ' | tr -d '"')
-case "$mode" in
-corrupt) echo damaged > f.txt; exit 0 ;;
-no) echo "not now" >&2; exit 1 ;;
-slow) sleep 30; exit 0 ;;
-half) set -- $paths; git diff --binary "$old" "$new" -- "$1" | git apply; exit 1 ;;
-esac
-[ -n "$paths" ] || exit 0
-git diff --binary "$old" "$new" -- $paths | git apply || exit 1
-echo '{"ok":true}'
-"#;
-
-struct Setup {
-    lab: Lab,
-    w1: PathBuf,
-    w2: PathBuf,
-}
-
-/// Two directories; `w2` has its files written by the fake program.
-fn setup(name: &str, line: Option<&str>) -> Setup {
-    let lab = Lab::new(name);
-    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
-    let fake = lab.root.join("fake").join("follow");
-    write_exec(&fake, FAKE);
-    set_mode(&lab, "ok");
-    lab.git(
-        &lab.repo(),
-        &["config", "extensions.worktreeConfig", "true"],
-    );
-    let line = line.map_or_else(|| format!("'{}'", fake.display()), str::to_string);
-    lab.git(&w2, &["config", "--worktree", "aigit.followCommand", &line]);
-    Setup { lab, w1, w2 }
-}
-
-fn set_mode(lab: &Lab, mode: &str) {
-    fs::write(lab.root.join("fake").join("mode"), mode).unwrap();
-}
-
-fn calls(lab: &Lab) -> Vec<Value> {
-    let text = fs::read_to_string(lab.root.join("fake").join("calls")).unwrap_or_default();
-    text.lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
-}
-
-fn head(lab: &Lab, dir: &Path) -> String {
-    lab.git(dir, &["rev-parse", "HEAD"])
-}
-
-fn land(lab: &Lab, dir: &Path) {
-    assert!(landed(&lab.ok(dir, &["land"])));
-    lab.settle();
-}
-
-fn state(dir: &Path, lab: &Lab) -> Value {
-    let gitdir = lab.git(dir, &["rev-parse", "--absolute-git-dir"]);
-    let text = fs::read_to_string(Path::new(&gitdir).join("aigit-work.json")).unwrap();
-    serde_json::from_str(&text).unwrap()
-}
 
 /// The program writes main in; HEAD, git's index and `caught_up_from` are
 /// aigit's. Its own edit on another file stays, and is not told to it.
@@ -213,20 +143,23 @@ fn killed_half_way_the_next_command_looks() {
     assert!(state(&w2, &lab).get("following").is_none());
 }
 
-/// Half written and then said no: the record goes, the written half counts
-/// as the same edit on both sides, and the next catch-up asks for the rest.
+/// Half written and then said no: the record stays (the written half is
+/// main's, not this directory's), and once main moves the program is asked
+/// for the same step again, then for the next one
+/// (more in `follow_command_half.rs`).
 #[test]
-fn half_written_the_next_run_asks_for_the_rest() {
+fn half_written_the_next_run_asks_again_then_for_the_rest() {
     let Setup { lab, w1, w2 } = setup("fc-half", None);
     let start = lab.main();
     set_mode(&lab, "half");
     lab.set_line(&w1, "f.txt", 2, "two");
     lab.write(&w1, "g.txt", "g2\n");
     land(&lab, &w1);
+    let m1 = lab.main();
     assert_eq!(head(&lab, &w2), start);
     assert_eq!(lab.line(&w2, "f.txt", 2), "two", "the first half");
     assert_eq!(lab.read(&w2, "g.txt"), "g\n");
-    assert!(state(&w2, &lab).get("following").is_none());
+    assert_eq!(state(&w2, &lab)["following"]["main"], m1.as_str());
 
     set_mode(&lab, "ok");
     lab.write(&w1, "h.txt", "h\n");
@@ -235,9 +168,12 @@ fn half_written_the_next_run_asks_for_the_rest() {
     assert_eq!(lab.read(&w2, "g.txt"), "g2\n");
     assert_eq!(lab.read(&w2, "h.txt"), "h\n");
     assert_eq!(lab.status(&w2), "");
+    assert!(state(&w2, &lab).get("following").is_none());
     let told = calls(&lab);
-    assert_eq!(told.len(), 2, "{told:?}");
-    assert_eq!(told[1]["paths"], serde_json::json!(["g.txt", "h.txt"]));
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert_eq!(told[1]["new_main"], m1.as_str());
+    assert_eq!(told[1]["paths"], serde_json::json!(["f.txt", "g.txt"]));
+    assert_eq!(told[2]["paths"], serde_json::json!(["h.txt"]));
 }
 
 #[test]

@@ -2,9 +2,9 @@
 use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
 use crate::workdir::WorkDir;
-use crate::workdir::apply::{IndexMove, ReadTreeOutcome};
-use crate::workdir::index_undo::IndexPathRecord;
-use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WriteStep};
+use crate::workdir::apply::IndexMove;
+use crate::workdir::index_guard::staged_why;
+use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WriteStep, raced_past};
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
 use aigit_core::error::Result;
@@ -346,24 +346,22 @@ fn worktree_step(
     req: &Advance<'_>,
     from_tree: &str,
     to_tree: &str,
-    index: Option<Vec<IndexPathRecord>>,
 ) -> WriteStep {
-    WriteStep {
-        git_dir: Some(wd.git_dir_rel(center)),
-        branch: Some(req.branch.into()),
-        from: req.from.into(),
-        to: req.to.into(),
-        action: if req.who == Who::Follow {
+    WriteStep::new(
+        wd.git_dir_rel(center),
+        Some(req.branch.into()),
+        req.from.into(),
+        req.to.into(),
+        crate::workdir::TreeMove {
+            from: from_tree.into(),
+            to: to_tree.into(),
+        },
+        if req.who == Who::Follow {
             Action::Follow
         } else {
             Action::Replay
         },
-        files: crate::workdir::TreeMove {
-            from: from_tree.into(),
-            to: to_tree.into(),
-        },
-        index,
-    }
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,40 +369,59 @@ fn apply_worktree_tree(
     center: &Center,
     req: &Advance<'_>,
     wd: &WorkDir,
-    pending: &WriteStep,
+    pending: &mut WriteStep,
     journal_path: &Path,
-    from_tree: &str,
-    to_tree: &str,
     record_dirty_note: bool,
     main_now: Option<&str>,
 ) -> Result<Option<AdvanceOutcome>> {
+    let from_tree = &pending.files.from;
+    let to_tree = &pending.files.to;
+    let plan = wd.staged_write_plan(center, from_tree, to_tree, IndexMove::Follow)?;
     if req.who == Who::Follow {
         test_pause("follow_merge");
     }
     if let Some(early) = check_ignored_in_way(center, req, wd, from_tree, to_tree, main_now)? {
         return Ok(Some(early));
     }
+    let write = match plan {
+        Ok(write) => write,
+        Err(paths) => {
+            let why = staged_why(&paths);
+            if req.who == Who::Follow && record_dirty_note {
+                set_note(
+                    center,
+                    (main_now.unwrap_or(req.to), req.from),
+                    Note::blocked(&why, &paths, Some(&wd.root), true, false),
+                )?;
+            }
+            return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
+        }
+    };
     pending.save(journal_path)?;
     failpoint("main_checkout_before_files");
-    // Re-check branch & HEAD on any `read-tree` failure so a concurrent
-    // switch/commit/reset is never mistaken for a lock race or local-edit block.
-    let read_res =
-        wd.read_tree_with_retry(&["read-tree", "-m", "-u", from_tree, to_tree], || {
-            Ok(
-                center.git.ref_commit(req.branch)?.as_deref() != Some(req.from)
-                    || !head_matches(wd, req.branch, req.from)?,
-            )
-        })?;
-    if !matches!(read_res, ReadTreeOutcome::Done) {
-        WriteStep::clear(journal_path)?;
-    }
-    match read_res {
-        ReadTreeOutcome::Done => {}
-        ReadTreeOutcome::Aborted => return Ok(Some(moved_now(center, req)?)),
-        ReadTreeOutcome::LockBusy { stderr } => {
-            return Ok(Some(AdvanceOutcome::Busy { detail: stderr }));
+    let result = write
+        .copy
+        .checkout(wd, from_tree, to_tree, journal_path, &write.records, || {
+            head_matches(wd, req.branch, req.from)
+        });
+    match result {
+        Ok(()) => {
+            pending.index = Some(write.records);
+            failpoint("main_checkout_after_index");
         }
-        ReadTreeOutcome::Failed { stderr } => {
+        Err(e) if e.code == "moved" => {
+            WriteStep::clear(journal_path)?;
+            return Ok(Some(moved_now(center, req)?));
+        }
+        Err(e) if e.code == "busy" => {
+            return Ok(Some(AdvanceOutcome::Busy { detail: e.message }));
+        }
+        Err(e) if e.code == "changed" => {
+            WriteStep::clear(journal_path)?;
+            if !head_matches(wd, req.branch, req.from)? {
+                return Ok(Some(moved_now(center, req)?));
+            }
+            let stderr = e.message;
             let why = format!(
                 "git 没有让检出它的目录 {} 前进（多半是那里有没提交的改动挡着）。在那里运行 aigit sync 可以把主干并进去。git 的原话：{stderr}",
                 wd.root.display()
@@ -421,6 +438,7 @@ fn apply_worktree_tree(
             }
             return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
         }
+        Err(e) => return Err(e),
     }
     Ok(None)
 }
@@ -454,31 +472,25 @@ fn advance_worktree(
     let to_tree = center.git.tree_of(req.to)?;
     let updated_tree = from_tree != to_tree;
     let journal_path = center.dir.join(MAIN_JOURNAL);
-    let pending = if updated_tree {
-        let index = wd.plan_index_move(&from_tree, &to_tree)?;
-        let step = worktree_step(center, wd, req, &from_tree, &to_tree, Some(index));
+    let mut pending = worktree_step(center, wd, req, &from_tree, &to_tree);
+    if updated_tree {
         if let Some(early) = apply_worktree_tree(
             center,
             req,
             wd,
-            &step,
+            &mut pending,
             &journal_path,
-            &from_tree,
-            &to_tree,
             record_dirty_note,
             main_now,
         )? {
             return Ok(early);
         }
-        step
     } else {
         if req.who == Who::Follow {
             test_pause("follow_merge");
         }
-        let step = worktree_step(center, wd, req, &from_tree, &to_tree, None);
-        step.save(&journal_path)?;
-        step
-    };
+        pending.save(&journal_path)?;
+    }
     if req.who == Who::User {
         test_pause("main_hook_move");
         failpoint("main_hook_before_ref");
@@ -490,15 +502,26 @@ fn advance_worktree(
         }
         return moved_now(center, req);
     }
-    let res = center
-        .git
-        .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?;
+    let res = WriteStep::move_ref(
+        &center.git,
+        Some(&journal_path),
+        req.branch,
+        req.from,
+        req.to,
+        req.message,
+    )?;
     wd.clear_position();
+    let past = raced_past(&center.git, &res, req.to)?;
     match res {
         RefUpdate::Moved | RefUpdate::AlreadyThere => {
             let outcome = finish_update(center, req, res, seen, on_main_line);
             pending.finish_checkout(center, wd)?;
             Ok(outcome)
+        }
+        // Someone else already moved the branch past `to`: done, keep the writes.
+        RefUpdate::Raced { .. } if past => {
+            pending.finish_checkout(center, wd)?;
+            Ok(AdvanceOutcome::AlreadyThere)
         }
         RefUpdate::Raced { now } => {
             if let Some(busy) = rollback_pending(center, wd, &pending, &journal_path)? {

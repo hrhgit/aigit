@@ -16,6 +16,7 @@ mod finalize;
 mod follow;
 pub(crate) mod follow_steps;
 pub mod hold;
+pub(crate) mod index_guard;
 pub(crate) mod index_undo;
 mod kick;
 mod land;
@@ -26,6 +27,7 @@ mod peer_conflicts;
 mod publish;
 mod queue_ops;
 mod real_index;
+mod recover_exit;
 pub(crate) mod recover_files;
 mod report;
 pub(crate) mod resolution;
@@ -36,6 +38,7 @@ mod snapshot;
 pub(crate) mod spread;
 mod state;
 mod state_slots;
+mod step_verdict;
 mod sync;
 mod tree_snap;
 pub(crate) mod unpublished;
@@ -53,6 +56,7 @@ pub use origin::tell_gone;
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
 pub use publish::publish_only;
 pub use queue_ops::retry_entry;
+pub use recover_exit::sync_recover;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
 pub(crate) use reverted_status::split_reason_title_body;
@@ -199,6 +203,8 @@ pub struct WorkDir {
     lock: Option<LockGuard>,
     waiting: Option<hold::PidHoldGuard>,
     at: RefCell<Option<CachedPosition>>,
+    /// This step's real index, retained across file writes until finalization.
+    checked_index: RefCell<Option<index_guard::IndexWrite>>,
     ident: OnceCell<Ident>,
 }
 
@@ -334,10 +340,12 @@ impl WorkDir {
             lock: Some(lock),
             waiting: None,
             at: RefCell::new(None),
+            checked_index: RefCell::new(None),
             ident: OnceCell::new(),
         };
         wd.load(center, quiet, !do_recover);
         if do_recover {
+            wd.recover_index_lock()?;
             wd.recover(center);
         }
         let _ = wd.refresh_merging(center);
@@ -363,6 +371,7 @@ impl WorkDir {
     pub(super) fn pause(&mut self, prefix: &str) -> Result<()> {
         let waiting = hold::acquire_pid_hold(&self.gitdir, prefix)?;
         self.waiting = Some(waiting);
+        self.checked_index.take();
         self.lock = None;
         Ok(())
     }
@@ -380,6 +389,7 @@ impl WorkDir {
         self.clear_position();
         self.closed_change = None;
         self.load(center, false, false);
+        self.recover_index_lock()?;
         self.recover(center);
         let _ = self.refresh_merging(center);
         Ok(())

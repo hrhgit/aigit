@@ -1,17 +1,17 @@
 //! Durable intent for one checkout update (`aigit-apply.json` / `mainhook.json`).
 //!
-//! Single recovery rule (no forward-completion phases):
-//! - Once the action's single settlement point (`WriteStep::done`) is reached,
-//!   run its idempotent `tail()` and remove the record only after `tail()` succeeds.
-//! - Otherwise, roll back only what this step wrote and nobody modified since
-//!   (worktree files `files.to -> files.from` at file level, plus recorded real
-//!   index entries when the step touched `<gitdir>/index`), then remove the
-//!   record so the current command proceeds normally from scratch.
+//! Recovery follows what the record can prove (`step_verdict`): a finished
+//! step only runs its idempotent `tail()`; a step that provably never moved
+//! its ref rolls back only what it wrote and nobody modified since (worktree
+//! files `files.to -> files.from` at file level, plus recorded real index
+//! entries); anything else keeps the scene and the record. The record is
+//! removed only after the tail or the rollback succeeded.
 use super::{
     WorkDir,
     done::reached_main,
     index_undo::IndexPathRecord,
     state::{Merging, TreeMove},
+    step_verdict::{STEP_FORMAT, Verdict},
     sync::close_change,
     worktree,
 };
@@ -21,6 +21,7 @@ use crate::{
     mirror::branch::{branch_lock, branch_ref},
 };
 use aigit_core::{
+    Git, RefUpdate,
     error::{Error, Result, err},
     platform::failpoint,
 };
@@ -48,6 +49,14 @@ pub(crate) struct WriteStep {
     /// `None` means this step has not touched the real index yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<Vec<IndexPathRecord>>,
+    /// Record layout (`step_verdict::STEP_FORMAT`); `0` for older records.
+    #[serde(default)]
+    pub format: u32,
+    /// The exact commit the ref is being moved to, persisted right before
+    /// `update-ref` and cleared when git reports it did not write.
+    /// `None` in a current-format record: the ref move has not started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_to: Option<String>,
 }
 
 /// A version this directory takes as its own once the files are written.
@@ -101,74 +110,66 @@ impl WriteStep {
     /// Persist real-index rollback entries onto an existing journal before
     /// modifying `<gitdir>/index`.
     pub(crate) fn record_index(path: &Path, entries: Vec<IndexPathRecord>) -> Result<()> {
+        Self::edit(path, |s| s.index = Some(entries))
+    }
+
+    /// A fresh record of the current layout.
+    pub(crate) fn new(
+        git_dir: String,
+        branch: Option<String>,
+        from: String,
+        to: String,
+        files: TreeMove,
+        action: Action,
+    ) -> Self {
+        WriteStep {
+            git_dir: Some(git_dir),
+            branch,
+            from,
+            to,
+            files,
+            action,
+            index: None,
+            format: STEP_FORMAT,
+            ref_to: None,
+        }
+    }
+
+    fn edit(path: &Path, change: impl FnOnce(&mut WriteStep)) -> Result<()> {
         let bytes = fs::read(path)?;
         let mut step = super::compat::parse_write_step(&bytes)?;
-        step.index = Some(entries);
+        change(&mut step);
         step.save(path)
     }
 
-    fn target_commit(&self, center: &Center, head: &str) -> Result<Option<String>> {
-        match self.branch.as_deref() {
-            Some(branch) => center.git.ref_commit(branch),
-            None => Ok(Some(head.to_string())),
+    /// Move `name` from `from` to `to` for the step recorded at `journal`:
+    /// the exact target is persisted first, and cleared again when git says it
+    /// did not write, so recovery can tell "not started" from "unknown". A
+    /// race whose winner already carries `to` on its first-parent line keeps it.
+    pub(crate) fn move_ref(
+        git: &Git,
+        journal: Option<&Path>,
+        name: &str,
+        from: &str,
+        to: &str,
+        message: &str,
+    ) -> Result<RefUpdate> {
+        if let Some(path) = journal {
+            Self::edit(path, |s| s.ref_to = Some(to.to_string()))?;
+            failpoint("ref_recorded");
         }
+        let res = git.update_ref(name, to, Some(from), Some(message))?;
+        if let Some(path) = journal
+            && !res.is_at_target()
+            && !raced_past(git, &res, to)?
+        {
+            Self::edit(path, |s| s.ref_to = None)?;
+        }
+        Ok(res)
     }
 
-    /// Single strict settlement check per action (never guesses by ancestry).
-    fn done(&self, center: &Center, wd: &WorkDir, head: &str) -> Result<bool> {
-        match &self.action {
-            Action::Follow | Action::Replay => {
-                let Some(branch) = self.branch.as_deref() else {
-                    return Ok(false);
-                };
-                Ok(center.git.ref_commit(branch)?.as_deref() == Some(self.to.as_str()))
-            }
-            Action::Merge { conflicts } => {
-                if !conflicts.is_empty() {
-                    return Ok(wd
-                        .state
-                        .merging
-                        .as_ref()
-                        .is_some_and(|m| m.main == self.to && m.head == self.from));
-                }
-                let Some(at) = self.target_commit(center, head)? else {
-                    return Ok(false);
-                };
-                if at == self.to {
-                    return Ok(true);
-                }
-                let info = center.git.commit_info(&at)?;
-                Ok(info.parents.len() == 2
-                    && info.parents[0] == self.from
-                    && info.parents[1] == self.to)
-            }
-            // The index is reset before the ref moves, so a ref at `to` means files,
-            // index and ref are all written; closing the change is the tail's job.
-            // With nothing to move (`from == to`) the reset index itself is the mark.
-            Action::Abandon => {
-                let Some(entries) = self.index.as_deref() else {
-                    return Ok(false);
-                };
-                let Some(at) = self.target_commit(center, head)? else {
-                    return Ok(false);
-                };
-                if at != self.to {
-                    return Ok(false);
-                }
-                if self.from != self.to {
-                    return Ok(true);
-                }
-                wd.index_entries_settled(entries)
-            }
-            Action::Adopt { version } => {
-                Ok(wd.state.last_version.as_deref() == Some(version.commit.as_str()))
-            }
-        }
-    }
-
-    /// Recover an interrupted step:
-    /// - Settled (`done == true`) -> run idempotent `tail()`, then remove record.
-    /// - Not settled -> roll back unchanged step writes, then remove record.
+    /// Recover an interrupted step by `verdict`: tail, rollback, or keep the
+    /// scene and refuse (`unsettled`), removing the record only after success.
     pub(crate) fn finish(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
         let outer = wd.in_step.replace(true);
         let result = self.finish_inner(center, wd, path);
@@ -177,12 +178,14 @@ impl WriteStep {
     }
 
     fn finish_inner(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
-        let head = wd.head()?;
-        if self.done(center, wd, &head)? {
-            self.tail(center, wd)?;
-            return Self::clear(path);
+        match self.verdict(center, wd)? {
+            Verdict::Done => self.tail(center, wd)?,
+            Verdict::NotStarted => self.rollback_inner(center, wd)?,
+            Verdict::Undone => self.drop_stale_merging(wd)?,
+            Verdict::Unknown { why, at } => {
+                return Err(self.unsettled(center, path, &why, at.as_deref()));
+            }
         }
-        self.rollback_inner(center, wd)?;
         Self::clear(path)
     }
 
@@ -231,6 +234,11 @@ impl WriteStep {
         if let Some(entries) = self.index.as_deref() {
             wd.rollback_index_entries(entries, self.from.len())?;
         }
+        self.drop_stale_merging(wd)
+    }
+
+    /// A clean merge step that did not settle leaves no `merging` behind.
+    pub(super) fn drop_stale_merging(&self, wd: &mut WorkDir) -> Result<()> {
         if matches!(self.action, Action::Merge { ref conflicts } if conflicts.is_empty())
             && wd
                 .state
@@ -284,6 +292,15 @@ impl WriteStep {
     pub(crate) fn finish_checkout(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
         self.finish_checkout_body(center, wd)?;
         Self::clear(&center.dir.join(MAIN_JOURNAL))
+    }
+}
+
+/// A lost race whose winner already has `to` on its first-parent line: the
+/// move this step wanted is there, so nothing it wrote may be undone.
+pub(crate) fn raced_past(git: &Git, res: &RefUpdate, to: &str) -> Result<bool> {
+    match res {
+        RefUpdate::Raced { now: Some(now) } => git.is_first_parent_ancestor(to, now),
+        _ => Ok(false),
     }
 }
 
@@ -354,17 +371,16 @@ impl WorkDir {
         files: TreeMove,
         conflicts: Vec<String>,
     ) -> Result<()> {
-        let step = WriteStep {
-            git_dir: Some(self.git_dir_rel(center)),
-            branch: self.branch()?,
-            from: self.head()?,
-            to: main,
+        let step = WriteStep::new(
+            self.git_dir_rel(center),
+            self.branch()?,
+            self.head()?,
+            main,
             files,
-            action: Action::Merge {
+            Action::Merge {
                 conflicts: conflicts.clone(),
             },
-            index: None,
-        };
+        );
         self.write_step(&step, "merge_before_files")?;
         self.begin_merge(
             center,
@@ -387,7 +403,7 @@ impl WorkDir {
     /// Whether `mainhook.json` exists and belongs to this work directory
     /// (by recorded `git_dir`, even if HEAD switched branches or detached;
     /// falling back to `aigit.main` branch check for legacy records).
-    fn main_journal_here(&self, center: &Center) -> Result<bool> {
+    pub(super) fn main_journal_here(&self, center: &Center) -> Result<bool> {
         let path = center.dir.join(MAIN_JOURNAL);
         let bytes = match fs::read(&path) {
             Ok(b) => b,
@@ -461,7 +477,12 @@ impl WorkDir {
             return Ok(());
         }
         let left = left.unwrap_or_else(|| self.pending_write());
+        let mut data = serde_json::json!({});
         let why = result.err().map_or_else(String::new, |e| {
+            if e.code == "unsettled" {
+                data = e.data.clone();
+                data["reason"] = "unsettled".into();
+            }
             match e.data["detail"].as_str().filter(|s| !s.is_empty()) {
                 Some(detail) => format!("{}（{detail}）", e.message),
                 None => e.message,
@@ -474,6 +495,7 @@ impl WorkDir {
                 left.display()
             ),
         );
-        Err(e.with(serde_json::json!({"journal": left.to_string_lossy()})))
+        data["journal"] = left.to_string_lossy().into();
+        Err(e.with(data))
     }
 }

@@ -186,9 +186,12 @@ fn divergent_staged_and_worktree_edits_on_incoming_path() {
     lab.set_line(&peer, "f.txt", 2, "main");
     lab.quiet(&peer, &["land"]);
     lab.quiet(&w, &["sync"]);
+    let head = lab.git(&w, &["show", "HEAD:f.txt"]);
+    assert_eq!(head.lines().nth(1), Some("main"));
+    assert_eq!(head.lines().nth(6), Some("7"));
     assert_eq!(
         lab.git(&w, &["show", ":f.txt"]),
-        lab.git(&w, &["show", "HEAD:f.txt"])
+        head.replace("\n7\n", "\nstaged\n")
     );
     assert_eq!(lab.line(&w, "f.txt", 7), "worktree");
     assert_eq!(lab.line(&w, "f.txt", 2), "main");

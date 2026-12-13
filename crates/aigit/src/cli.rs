@@ -62,7 +62,13 @@ pub(crate) enum Cmd {
         name: Option<String>,
     },
     /// 记下当前版本，并入主干的新内容，报告冲突
-    Sync(Describe),
+    Sync {
+        #[command(flatten)]
+        describe: Describe,
+        /// 上一步写盘判断不了做完没有时用：不带确认码只预演，带上预演给的确认码才执行（只保全并归档那一步，不动文件、暂存区和分支）
+        #[arg(long, value_name = "确认码", num_args = 0..=1, default_missing_value = "")]
+        recover: Option<String>,
+    },
     /// 和 sync 一样，但有冲突时把冲突标记写进文件来解
     Merge(Describe),
     /// 请求把当前版本落地到主干

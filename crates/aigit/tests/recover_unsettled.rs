@@ -1,0 +1,278 @@
+//! Write steps whose outcome the record cannot prove (docs/core/workdir.md
+//! "并入主干"): a ref back at `from` only drops the record with independent
+//! evidence, otherwise the scene stays, `status` says why, and the only way
+//! out is the existing entry (put the exact commit back) or the explicit
+//! `aigit sync --recover` preview / confirm.
+mod common;
+
+use common::{LINES, Lab};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const NR: (&str, &str) = ("AIGIT_NO_RUNNER", "1");
+
+fn journal(lab: &Lab, dir: &Path) -> PathBuf {
+    PathBuf::from(lab.git(dir, &["rev-parse", "--absolute-git-dir"])).join("aigit-apply.json")
+}
+
+fn head(lab: &Lab, dir: &Path) -> String {
+    lab.git(dir, &["rev-parse", "HEAD"])
+}
+
+/// B lands `f=peer` on line 1; A's `sync` dies at `point`. Returns A's old HEAD.
+fn crashed(name: &str, point: &str) -> (Lab, PathBuf, PathBuf, String) {
+    let lab = Lab::new(name);
+    lab.no_follow();
+    let (a, b) = (lab.connect("a"), lab.connect("b"));
+    lab.set_line(&b, "f.txt", 1, "peer");
+    lab.quiet(&b, &["land"]);
+    let from = head(&lab, &a);
+    let crash = lab.run(&a, &["sync"], &[NR, ("AIGIT_FAILPOINT", point)], None);
+    assert_eq!(crash.code, 86, "{} {}", crash.out, crash.err);
+    assert!(journal(&lab, &a).is_file());
+    (lab, a, b, from)
+}
+
+/// HEAD, the staged f.txt and the file on disk, as one comparable value.
+fn scene(lab: &Lab, dir: &Path) -> (String, String, String) {
+    let staged = lab.git(dir, &["show", ":f.txt"]);
+    (head(lab, dir), staged, lab.read(dir, "f.txt"))
+}
+
+/// Writing commands refuse twice without touching anything; status explains.
+fn assert_kept(lab: &Lab, dir: &Path, next: &str) -> Value {
+    let before = scene(lab, dir);
+    for args in [&["publish"][..], &["sync"][..]] {
+        let r = lab.run(dir, args, &[NR], None);
+        assert_eq!(r.json["error"], "unfinished_write", "{} {}", r.out, r.err);
+        let said = r.json["message"].as_str().unwrap_or_default();
+        assert!(
+            said.contains("f.txt") && !said.contains("删掉记录"),
+            "{said}"
+        );
+        assert_eq!(scene(lab, dir), before);
+        assert!(journal(lab, dir).is_file());
+    }
+    let st = lab.quiet(dir, &["status", "--no-plugins"]);
+    let detail = st["unfinished_write_detail"].clone();
+    assert_eq!(detail["verdict"], "unsettled", "{st}");
+    assert_eq!(detail["next"], next, "{st}");
+    assert_eq!(detail["paths"], json!(["f.txt"]), "{st}");
+    let said = lab.text(dir, &["status", "--no-plugins"]);
+    assert!(said.contains("判断不了做完没有"), "{said}");
+    detail
+}
+
+/// Preview, a stale code, the real code, and the same code again.
+fn recover(lab: &Lab, dir: &Path) {
+    let before = scene(lab, dir);
+    let seen = lab.quiet(dir, &["sync", "--recover"]);
+    assert_eq!(seen["executed"], false, "{seen}");
+    assert_eq!(seen["recover"]["paths"], json!(["f.txt"]), "{seen}");
+    let code = seen["recover"]["code"].as_str().unwrap().to_string();
+    assert!(journal(lab, dir).is_file());
+    let wrong = lab.run(dir, &["sync", "--recover", "0000"], &[NR], None);
+    assert_eq!(wrong.json["error"], "changed", "{}", wrong.out);
+    let done = lab.quiet(dir, &["sync", "--recover", &code]);
+    assert_eq!(done["executed"], true, "{done}");
+    let backup = PathBuf::from(done["recover"]["backup"].as_str().unwrap());
+    let kept = fs::read_to_string(backup.join("step.json")).unwrap();
+    assert!(kept.contains("\"to\""), "{kept}");
+    assert_eq!(
+        fs::read(backup.join("files/f.txt")).unwrap(),
+        before.2.as_bytes()
+    );
+    assert!(!journal(lab, dir).exists());
+    assert_eq!(scene(lab, dir), before);
+    let again = lab.quiet(dir, &["sync", "--recover", &code]);
+    assert_eq!(again["already"], true, "{again}");
+    assert_eq!(scene(lab, dir), before);
+}
+
+/// After recovery the directory syncs and lands normally (or has nothing
+/// left to land), and main keeps the peer's line.
+fn lands_peer(lab: &Lab, dir: &Path) {
+    lab.quiet(dir, &["sync"]);
+    let r = lab.run(dir, &["land"], &[NR], None);
+    assert!(
+        common::landed(&r.json) || r.json["error"] == "nothing",
+        "{} {}",
+        r.out,
+        r.err
+    );
+    assert_eq!(lab.main_line("f.txt", 1), "peer");
+}
+
+// `reset --hard` back to `from`: HEAD, index and files all hold the pre-step
+// state, so the record goes and the next sync follows as usual.
+#[test]
+fn reset_hard_back_to_from_drops_record_and_follows() {
+    let (lab, a, _b, from) = crashed("unsettled-reset-hard", "merge_head");
+    lab.git(&a, &["reset", "-q", "--hard", &from]);
+    lab.quiet(&a, &["sync"]);
+    assert!(!journal(&lab, &a).exists());
+    assert_eq!(head(&lab, &a), lab.main());
+    assert_eq!(lab.line(&a, "f.txt", 1), "peer");
+}
+
+// `reset --soft` / `--mixed` back to `from` (then an edit and a staging on
+// other lines): files or index still carry the step, so nothing is undone.
+#[test]
+fn reset_soft_or_mixed_keeps_scene_until_recovered() {
+    for mode in ["--soft", "--mixed"] {
+        let (lab, a, _b, from) = crashed(&format!("unsettled-reset{mode}"), "merge_head");
+        lab.git(&a, &["reset", "-q", mode, &from]);
+        lab.set_line(&a, "f.txt", 5, "mine-5");
+        lab.write(&a, "g.txt", "staged-g\n");
+        lab.git(&a, &["add", "g.txt"]);
+        assert_kept(&lab, &a, "recover");
+        recover(&lab, &a);
+        lands_peer(&lab, &a);
+        assert_eq!(lab.main_line("f.txt", 5), "mine-5");
+    }
+}
+
+// `ref_to` persisted, then the process died before `update-ref`: the ref is
+// at `from` but files and index carry the step. Same exit; editing after the
+// preview makes its code stale.
+#[test]
+fn died_between_recording_and_moving_the_ref() {
+    let (lab, a, _b, from) = crashed("unsettled-ref-recorded", "ref_recorded");
+    assert_eq!(head(&lab, &a), from);
+    let text = fs::read_to_string(journal(&lab, &a)).unwrap();
+    assert!(text.contains("\"ref_to\""), "{text}");
+    assert_kept(&lab, &a, "recover");
+    let code = lab.quiet(&a, &["sync", "--recover"])["recover"]["code"].clone();
+    lab.set_line(&a, "f.txt", 7, "later");
+    let stale = lab.run(
+        &a,
+        &["sync", "--recover", code.as_str().unwrap()],
+        &[NR],
+        None,
+    );
+    assert_eq!(stale.json["error"], "changed", "{}", stale.out);
+    recover(&lab, &a);
+    lands_peer(&lab, &a);
+}
+
+// Base already has peer but f.txt was put back to what the step replaced:
+// publishing would reverse the landing, so the exit refuses until restored.
+#[test]
+fn recover_refuses_to_send_a_peer_change_back() {
+    let (lab, a, _b, from) = crashed("unsettled-reverse", "merge_head");
+    lab.git(&a, &["reset", "-q", "--hard", &from]);
+    lab.git(
+        &a,
+        &["merge", "-q", "--no-ff", "-m", "by hand", common::MAIN],
+    );
+    lab.write(&a, "f.txt", LINES);
+    let seen = lab.quiet(&a, &["sync", "--recover"]);
+    assert_eq!(seen["recover"]["reverts"], json!(["f.txt"]), "{seen}");
+    let code = seen["recover"]["code"].as_str().unwrap().to_string();
+    let no = lab.run(&a, &["sync", "--recover", &code], &[NR], None);
+    assert_eq!(no.json["error"], "blocked", "{}", no.out);
+    assert!(journal(&lab, &a).is_file());
+    let base = seen["recover"]["base"].as_str().unwrap().to_string();
+    lab.git(
+        &a,
+        &[
+            "restore",
+            &format!("--source={base}"),
+            "--worktree",
+            "--",
+            "f.txt",
+        ],
+    );
+    recover(&lab, &a);
+    lands_peer(&lab, &a);
+}
+
+// The step moved a detached HEAD; a new branch made from it afterwards is not
+// that HEAD. The existing entry (back to the exact commit, detached) finishes.
+#[test]
+fn detached_step_is_not_mistaken_for_a_new_branch() {
+    let lab = Lab::new("unsettled-detached");
+    lab.no_follow();
+    let (a, b) = (lab.connect("a"), lab.connect("b"));
+    lab.git(&a, &["checkout", "-q", "--detach"]);
+    lab.set_line(&b, "f.txt", 1, "peer");
+    lab.quiet(&b, &["land"]);
+    let crash = lab.run(
+        &a,
+        &["sync"],
+        &[NR, ("AIGIT_FAILPOINT", "merge_head")],
+        None,
+    );
+    assert_eq!(crash.code, 86);
+    let written = head(&lab, &a);
+    lab.git(&a, &["switch", "-q", "-c", "later"]);
+    let detail = assert_kept(&lab, &a, "restore_branch");
+    assert!(
+        detail["hint"].as_str().unwrap().contains(&written),
+        "{detail}"
+    );
+    lab.git(&a, &["switch", "-q", "--detach", &written]);
+    lab.quiet(&a, &["sync"]);
+    assert!(!journal(&lab, &a).exists());
+    assert_eq!(lab.line(&a, "f.txt", 1), "peer");
+}
+
+/// Rewrite the record as an older (no `format`) or newer aigit left it.
+fn rewrite_record(lab: &Lab, dir: &Path, format: Option<u64>) {
+    let path = journal(lab, dir);
+    let mut step: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let map = step.as_object_mut().unwrap();
+    map.remove("ref_to");
+    match format {
+        Some(n) => map.insert("format".into(), json!(n)),
+        None => map.remove("format"),
+    };
+    fs::write(&path, serde_json::to_vec(&step).unwrap()).unwrap();
+}
+
+// A record without `format` whose ref is at `from` is not rolled back on
+// ancestry: with the step still on disk it waits; once HEAD, index and files
+// are verifiably back, the record goes. A newer format is never guessed.
+#[test]
+fn older_and_newer_records_are_handled_safely() {
+    let (lab, a, _b, from) = crashed("unsettled-legacy", "merge_index");
+    rewrite_record(&lab, &a, None);
+    assert_kept(&lab, &a, "recover");
+    lab.git(&a, &["reset", "-q", "--hard", &from]);
+    lab.quiet(&a, &["sync"]);
+    assert!(!journal(&lab, &a).exists());
+    assert_eq!(lab.line(&a, "f.txt", 1), "peer");
+
+    let (lab2, a2, _b2, _) = crashed("unsettled-newer", "merge_files");
+    rewrite_record(&lab2, &a2, Some(99));
+    assert_kept(&lab2, &a2, "upgrade");
+}
+
+/// Even when an ordinary command could undo this step, preview must not do so.
+#[test]
+fn recover_preview_does_not_settle_an_automatic_step() {
+    let (lab, a, _b, _) = crashed("recover-preview-not-undo", "merge_index");
+    let before = scene(&lab, &a);
+    let path = journal(&lab, &a);
+    let record = fs::read(&path).unwrap();
+    let preview = lab.run(&a, &["sync", "--recover"], &[NR], None);
+    assert_eq!(scene(&lab, &a), before, "{}", preview.out);
+    assert_eq!(fs::read(&path).unwrap(), record);
+    assert_eq!(preview.json["error"], "nothing", "{}", preview.out);
+    lab.quiet(&a, &["sync"]);
+    assert!(!path.exists());
+    assert_eq!(lab.line(&a, "f.txt", 1), "peer");
+}
+
+/// A newer writer may require additional steps. Don't offer to erase its journal.
+#[test]
+fn recover_refuses_unknown_formats() {
+    let (lab, a, _b, _) = crashed("recover-future", "merge_files");
+    rewrite_record(&lab, &a, Some(99));
+    let path = journal(&lab, &a);
+    let record = fs::read(&path).unwrap();
+    let preview = lab.run(&a, &["sync", "--recover"], &[NR], None);
+    assert_eq!(preview.json["error"], "unfinished_write", "{}", preview.out);
+    assert_eq!(fs::read(&path).unwrap(), record);
+}

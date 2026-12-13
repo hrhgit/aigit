@@ -13,6 +13,7 @@ use crate::workdir::{
     self, TreeMove, TryOpen, WorkDir,
     apply::IndexMove,
     follow_steps::{FollowSteps, Target},
+    index_guard::StagedPlan,
     recover_files::{Action, MAIN_JOURNAL, WriteStep},
 };
 use aigit_core::error::{Result, err};
@@ -252,33 +253,14 @@ fn replay_chain(
     Ok(Ok(onto))
 }
 
-/// Paths with staged index modifications that conflict with `from -> to`
-/// (i.e. `index[p] != from[p]`, `index[p] != to[p]`, and `from[p] != to[p]`),
-/// matching `git read-tree -m -u`'s refusal on staged edits (W24).
+/// Reuse the checkout guard, including D/F collisions and conflict stages (W24).
 fn staged_conflicts(center: &Center, wd: &WorkDir, from: &str, to: &str) -> Result<Vec<String>> {
     let from_tree = center.git.tree_of(from)?;
     let to_tree = center.git.tree_of(to)?;
-    let incoming = center.git.changed_paths(&from_tree, &to_tree)?;
-    if incoming.is_empty() {
-        return Ok(Vec::new());
+    match wd.staged_check(center, &from_tree, &from_tree, &to_tree, false)? {
+        StagedPlan::Blocked(paths) => Ok(paths),
+        StagedPlan::Ready => Ok(Vec::new()),
     }
-    let staged_from: std::collections::BTreeSet<Vec<u8>> = wd
-        .diff_index_against(&from_tree)?
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-    if staged_from.is_empty() {
-        return Ok(Vec::new());
-    }
-    let staged_to: std::collections::BTreeSet<Vec<u8>> = wd
-        .diff_index_against(&to_tree)?
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-    Ok(incoming
-        .into_iter()
-        .filter(|p| staged_from.contains(p.as_bytes()) && staged_to.contains(p.as_bytes()))
-        .collect())
 }
 
 fn advance_worktree_step(
@@ -335,18 +317,17 @@ fn replay_step_files(
     cur_disk: &str,
     disk_to: &str,
 ) -> Result<Option<Value>> {
-    let step = WriteStep {
-        git_dir: Some(wd.git_dir_rel(center)),
-        branch: Some(wanted_branch.to_string()),
-        from: cur_head.to_string(),
-        to: onto.to_string(),
-        files: TreeMove {
+    let step = WriteStep::new(
+        wd.git_dir_rel(center),
+        Some(wanted_branch.to_string()),
+        cur_head.to_string(),
+        onto.to_string(),
+        TreeMove {
             from: cur_disk.to_string(),
             to: disk_to.to_string(),
         },
-        action: Action::Replay,
-        index: None,
-    };
+        Action::Replay,
+    );
     let journal_path = center.dir.join(MAIN_JOURNAL);
     step.save(&journal_path)?;
     if let Err(e) = wd.apply(cur_disk, disk_to) {

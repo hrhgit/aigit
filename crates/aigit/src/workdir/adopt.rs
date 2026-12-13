@@ -414,20 +414,19 @@ impl WorkDir {
         merging: Option<String>,
     ) -> Result<()> {
         let head = self.head()?;
-        let step = WriteStep {
-            git_dir: Some(self.git_dir_rel(center)),
-            branch: self.branch()?,
-            from: head.clone(),
-            to: head,
-            files: TreeMove {
+        let step = WriteStep::new(
+            self.git_dir_rel(center),
+            self.branch()?,
+            head.clone(),
+            head,
+            TreeMove {
                 from: from_tree.into(),
                 to: to_tree.into(),
             },
-            action: Action::Adopt {
+            Action::Adopt {
                 version: taken.clone(),
             },
-            index: None,
-        };
+        );
         self.write_step(&step, "adopt_before_files")?;
         if let Some(main) = merging {
             self.merging_in(main, false)?;

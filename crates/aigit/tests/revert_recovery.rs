@@ -404,17 +404,21 @@ fn v31_action_follow_conflict_rolls_back_index_and_clears_journal() {
     let r1 = lab.main();
     lab.git(&repo, &["config", "aigit.follow", "true"]);
 
-    // Crash main checkout before writing files, then simulate completed read-tree + conflicting edit.
+    // Interrupt the actual checkout after installing the index. A read-tree
+    // run by the user after a before-files interruption belongs to the user.
     let crash = lab.run(
         &repo,
         &["status"],
-        &[("AIGIT_FAILPOINT", "main_checkout_before_files")],
+        &[("AIGIT_FAILPOINT", "main_checkout_after_index")],
         None,
     );
     assert_eq!(crash.code, 86);
-    let t_l1 = lab.git(&repo, &["rev-parse", &format!("{l1}^{{tree}}")]);
-    let t_r1 = lab.git(&repo, &["rev-parse", &format!("{r1}^{{tree}}")]);
-    lab.git(&repo, &["read-tree", "-m", "-u", &t_l1, &t_r1]);
+    assert_eq!(lab.branch_main(), l1);
+    assert_eq!(
+        lab.git(&repo, &["write-tree"]),
+        lab.git(&repo, &["rev-parse", &format!("{r1}^{{tree}}")])
+    );
+    assert!(!repo.join("new.txt").exists());
     lab.set_line(&repo, "f.txt", 2, "user-edit-on-f");
 
     assert_eq!(lab.quiet(&repo, &["status"])["unfinished_write"], true);

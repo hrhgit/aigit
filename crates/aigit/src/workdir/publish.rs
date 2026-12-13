@@ -1,7 +1,6 @@
 //! Publishing versions (`WorkDir::publish`) and the `aigit publish` command.
 use super::adopt::{ChangeVersions, fetch_change_versions};
 use super::done::reached_main;
-use super::follow::FollowOutcome;
 use super::report::{ReportMode, report_with};
 use super::snapshot::{INDEX, SnapshotScope};
 use super::{Describe, Outcome, WorkDir, ask, clean};
@@ -324,9 +323,8 @@ pub fn publish_only(
         names::check_plain("占位键", key)?;
     }
     wd.check_idle()?;
-    if wd.settle_follow(center, Who::User)? == FollowOutcome::Aborted {
-        return err("stale_follow", STALE_FOLLOW);
-    }
+    wd.settle_follow(center, Who::User)?;
+    wd.check_follow_settled(center)?;
     wd.check_resolved(center)?;
     wd.save_if_dirty()?;
     let main = center.main_info(true)?.main;

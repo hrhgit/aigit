@@ -10,6 +10,7 @@ use aigit_core::platform::{failpoint, now, test_pause};
 use serde_json::{Value, json};
 
 use super::follow_steps::FollowSteps;
+use super::index_guard::StagedPlan;
 use super::recover_files::{Action, WriteStep};
 use super::state::TreeMove;
 use std::ops::ControlFlow;
@@ -62,11 +63,14 @@ pub fn sync(
                 continue;
             }
         }
-        let defer_publish = wd.state.change.is_none()
-            && base != main
-            && FollowSteps::for_dir(center, wd, &base, &main)?
-                .missed()
-                .is_some();
+        // Part of main written by `followCommand` is not this directory's:
+        // publish once the steps below have brought that main in.
+        let defer_publish = wd.follow_pending(center)?
+            || (wd.state.change.is_none()
+                && base != main
+                && FollowSteps::for_dir(center, wd, &base, &main)?
+                    .missed()
+                    .is_some());
         if !defer_publish {
             // Empty-version guard and `closed` retry live in one place (`WorkDir::publish`).
             match wd.publish(center, &tree, &base, describe, None, prefetched) {
@@ -143,6 +147,14 @@ fn walk_sync_steps<'a>(
             out.conflicts = conflicts;
             return Ok(ControlFlow::Break(StepStop::Break(from.to_owned())));
         }
+        let theirs = center.git.tree_of(to_commit)?;
+        let ours = center.git.tree_of(&wd.head()?)?;
+        let from_tree = center.git.tree_of(from)?;
+        if let StagedPlan::Blocked(paths) =
+            wd.staged_check(center, &ours, &from_tree, &theirs, true)?
+        {
+            return err("blocked", super::index_guard::staged_why(&paths));
+        }
         let merged = text(&m["tree"]);
         let merged = if conflicts.is_empty() {
             merged
@@ -191,6 +203,7 @@ fn walk_sync_steps<'a>(
             wd.clear_write_step()?;
         }
         if to_commit != main
+            && !wd.follow_pending(center)?
             && (wd.state.change.is_some() || steps.all_own_followed(center, to_commit)?)
         {
             match wd.publish(center, tree, to_commit, describe, None, None) {
@@ -303,6 +316,7 @@ fn prepare_abandon(center: &Center, wd: &mut WorkDir) -> Result<AbandonPlan> {
     }
     let tree = wd.snapshot(center)?;
     let main_tree = center.git.tree_of(&main)?;
+    wd.check_abandon_index(&main_tree)?;
     // Guard ignored files before closing or resetting so a blocked abandon leaves state untouched.
     if tree != main_tree
         && let Some(lost) = wd.ignored_in_the_way(&tree, &main_tree)?
@@ -332,18 +346,17 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
         .git
         .update_ref(&kept, &backup, None, None)?
         .require_moved(&kept)?;
-    let step = WriteStep {
-        git_dir: Some(wd.git_dir_rel(center)),
-        branch: plan.branch.clone(),
-        from: plan.head.clone(),
-        to: plan.main.clone(),
-        files: TreeMove {
+    let step = WriteStep::new(
+        wd.git_dir_rel(center),
+        plan.branch.clone(),
+        plan.head.clone(),
+        plan.main.clone(),
+        TreeMove {
             from: plan.tree.clone(),
             to: plan.main_tree.clone(),
         },
-        action: Action::Abandon,
-        index: None,
-    };
+        Action::Abandon,
+    );
     wd.write_step(&step, "abandon_before_files")?;
     wd.reset_head_and_index(center, plan.branch.as_deref(), &plan.head, &plan.main)?;
     failpoint("abandon_after_ref");
@@ -370,6 +383,7 @@ impl WorkDir {
         self.state.last_landed = None;
         self.state.catch_up_error.clear();
         self.state.merging = None;
+        self.state.following = None;
         self.set_unresolved(center, merged_tree, None, unresolved)?;
         self.save()
     }

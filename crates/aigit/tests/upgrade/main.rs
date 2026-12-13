@@ -158,6 +158,7 @@ fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
             assert_eq!(obj.remove("reverted_skipped"), Some(json!(0)));
             assert_eq!(obj.remove("reverted_superseded"), Some(json!(0)));
             assert_eq!(obj.remove("unfinished_write"), Some(json!(false)));
+            assert_eq!(obj.remove("unfinished_write_detail"), Some(Value::Null));
             assert_eq!(
                 obj.remove("unpublished"),
                 Some(json!({"commits": 0, "files": 0}))

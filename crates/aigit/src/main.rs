@@ -119,7 +119,7 @@ fn main() {
         writing: matches!(
             cli.cmd,
             Cmd::Connect { .. }
-                | Cmd::Sync(_)
+                | Cmd::Sync { .. }
                 | Cmd::Merge(_)
                 | Cmd::Land { .. }
                 | Cmd::Revert { .. }
@@ -133,9 +133,16 @@ fn main() {
         ),
     };
     let is_abandon = matches!(cli.cmd, Cmd::Abandon);
+    let recovering = matches!(
+        cli.cmd,
+        Cmd::Sync {
+            recover: Some(_),
+            ..
+        }
+    );
     let mut session: Option<CenterSession> = None;
     let result = run(cli, &mut session);
-    let skip_finish = is_abandon && result.is_err();
+    let skip_finish = recovering || (is_abandon && result.is_err());
     let code = emit_result(result, is_external, as_json, requesting);
     // A stream already runs `session.finish(...)` after every line; a refused
     // `abandon` skips `finish` so no background `queue run` ingests commits on `main` (X38).
@@ -232,7 +239,18 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let (value, text) = workdir::connect_command(center, &dir, path, name)?;
             out(value, text)
         }
-        Cmd::Sync(d) | Cmd::Merge(d) => {
+        Cmd::Sync {
+            recover: Some(code),
+            ..
+        } => {
+            // Never align, recover or start background work before or after
+            // inspecting a specific journal, including a stale confirmation.
+            let center = session.open_for_request()?;
+            let mut wd = WorkDir::open_readonly(center, &dir)?;
+            let (value, text) = workdir::sync_recover(center, &mut wd, &code)?;
+            out(value, text)
+        }
+        Cmd::Sync { describe: d, .. } | Cmd::Merge(d) => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let center = session.prepare()?;
             let mut wd = WorkDir::open(center, &dir)?;

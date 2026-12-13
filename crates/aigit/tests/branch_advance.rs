@@ -199,8 +199,9 @@ fn power_cut_ref_loss_and_human_reset_both_bring_branch_back_to_main() {
     assert_ne!(head1, base);
 }
 
-// W01 #5: leftover `following` after switching branch is aborted cleanly on `publish`,
-// `sync`, and `abandon` — never fast-forwarding the new branch or publishing main's files on old base.
+// W01 #5: leftover `following` after switching branch never fast-forwards the new branch
+// nor publishes main's files on the old base; the record stays until `sync` brings main in
+// (more in `follow_command_half.rs`).
 #[test]
 fn leftover_following_on_switched_branch_aborts_without_fast_forwarding() {
     let lab = Lab::new("ba-stale-follow");
@@ -228,7 +229,7 @@ fn leftover_following_on_switched_branch_aborts_without_fast_forwarding() {
     fs::write(&wj_path, serde_json::to_vec_pretty(&wj).unwrap()).unwrap();
     lab.quiet(&repo, &["hold", "--release", "h"]);
 
-    // Switch to `topic` at m0 and run `publish`: refuses with `stale_follow`, clears `following`,
+    // Switch to `topic` at m0 and run `publish`: refuses with `stale_follow`, keeps `following`,
     // and leaves `topic` at m0 with 0 open changes.
     lab.git(&repo, &["switch", "-q", "-c", "topic"]);
     let r = lab.run(&repo, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
@@ -240,10 +241,13 @@ fn leftover_following_on_switched_branch_aborts_without_fast_forwarding() {
     assert_eq!(r.json["error"], "stale_follow", "{}", r.out);
     assert_eq!(lab.git(&repo, &["rev-parse", "refs/heads/topic"]), m0);
     assert!(
-        r.err.contains("已作废") || r.json["message"].as_str().unwrap_or("").contains("已清掉")
+        r.json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("aigit sync")
     );
     let wj_after: Value = serde_json::from_str(&fs::read_to_string(&wj_path).unwrap()).unwrap();
-    assert!(wj_after.get("following").is_none(), "{wj_after}");
+    assert!(wj_after["following"].is_object(), "{wj_after}");
     assert_eq!(
         lab.quiet(&repo, &["ls"])["changes"]
             .as_array()

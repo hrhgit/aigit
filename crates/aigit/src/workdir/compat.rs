@@ -10,6 +10,11 @@
 //!   `trunk_main`, `staged`, `Action::Merge::{follow_base, commit_base}`,
 //!   `Action::Adopt::{conflicts, merging}`). Delete this helper and its compat
 //!   test two weeks after release (发版后两周).
+//! - `legacy_verdict`: settles `WriteStep` records without `format` (written
+//!   before the exact ref target `ref_to` was persisted). Only an exact result
+//!   counts as done, a ref at `from` whose writes are verifiably undone drops
+//!   the record, anything else keeps the scene. Delete once no format-0 record
+//!   is left (发版后两周).
 //! - `is_legacy_tracked_dir`: treats a worktree with `aigit-work.json` but no
 //!   `aigit-dir-id` as tracked (pre-0.4 directories created before `connect` /
 //!   `enlist` always wrote `aigit-dir-id`). Delete once every pre-0.4 worktree
@@ -32,6 +37,7 @@ use super::TreeMove;
 use super::WorkDir;
 use super::caught_steps::CaughtStepView;
 use super::recover_files::{Action, WriteStep};
+use super::step_verdict::{Position, Verdict};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde::{Deserialize, Serialize};
@@ -88,6 +94,43 @@ pub(crate) fn parse_write_step(bytes: &[u8]) -> std::result::Result<WriteStep, s
     serde_json::from_slice(bytes)
 }
 
+/// Settle a format-0 record that never says whether its ref move started:
+/// an exact result is done; a ref at `from` counts only with the same
+/// independent evidence as a current record (`writes_undone`); anything else
+/// keeps the scene.
+pub(super) fn legacy_verdict(
+    step: &WriteStep,
+    center: &Center,
+    wd: &mut WorkDir,
+    pos: &Position,
+) -> Result<Verdict> {
+    let at = step.moved_ref(center, pos)?;
+    let exact = match (&step.action, at.as_deref()) {
+        (_, None) => false,
+        (Action::Merge { .. }, Some(at)) => {
+            at == step.to || {
+                let info = center.git.commit_info(at)?;
+                info.parents.len() == 2
+                    && info.parents[0] == step.from
+                    && info.parents[1] == step.to
+            }
+        }
+        (Action::Abandon, Some(at)) => step.index.is_some() && at == step.to,
+        (_, Some(at)) => at == step.to,
+    };
+    if exact {
+        return Ok(Verdict::Done);
+    }
+    if at.as_deref() == Some(step.from.as_str()) && step.writes_undone(center, wd, pos)? {
+        return Ok(Verdict::Undone);
+    }
+    let why = "旧版留下的记录没有写下引用要移到哪个确切提交，判断不了它做到了哪一步";
+    Ok(Verdict::Unknown {
+        why: why.into(),
+        at,
+    })
+}
+
 /// Turn the 0.3 `state.applying` record into a `WriteStep` journal.
 pub(super) fn import_applying(wd: &mut WorkDir) -> Result<Option<WriteStep>> {
     let (Some(files), Some(m)) = (wd.state.applying.clone(), wd.state.merging.as_ref()) else {
@@ -103,6 +146,8 @@ pub(super) fn import_applying(wd: &mut WorkDir) -> Result<Option<WriteStep>> {
             conflicts: wd.state.unresolved.clone(),
         },
         index: None,
+        format: 0,
+        ref_to: None,
     };
     step.save(&wd.pending_write())?;
     wd.state.applying = None;
@@ -138,6 +183,8 @@ pub(crate) fn import_main_journal(center: &Center, bytes: &[u8]) -> Result<Optio
             Action::Replay
         },
         index: None,
+        format: 0,
+        ref_to: None,
     }))
 }
 
@@ -162,6 +209,11 @@ mod tests {
         let step = parse_write_step(&serde_json::to_vec(&merge_raw).unwrap()).unwrap();
         assert!(matches!(step.action, Action::Merge { ref conflicts } if conflicts == &["f.txt"]));
         assert!(step.index.is_none());
+        assert_eq!(
+            step.format, 0,
+            "legacy records settle through `legacy_verdict`"
+        );
+        assert!(step.ref_to.is_none());
 
         let adopt_raw = json!({
             "branch": "refs/heads/aigit/w1",

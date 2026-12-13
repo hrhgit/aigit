@@ -148,7 +148,7 @@ fn work_header_lines(r: &Value, st: &Value, uncommitted: UncommittedHint) -> Vec
     if r["following"].is_string() {
         let to = short(&r["following"]);
         lines.push(format!(
-            "aigit.followCommand 被叫去把主干 {to} 并进这个目录，还没核对它做没做完：下一条 sync 或 publish 核对。"
+            "aigit.followCommand 还没确认已把主干 {to} 完整并入。运行 aigit sync 核对并补齐。"
         ));
     }
     if let Some(why) = r["catch_up_error"].as_str() {
@@ -298,7 +298,14 @@ fn covered_main_conflict_paths(r: &Value) -> HashSet<&str> {
 fn sync_state_lines(r: &Value, unresolved_on_disk: Option<&[String]>) -> Vec<String> {
     let mut lines = Vec::new();
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
-    if r["unfinished_write"] == true {
+    let detail = &r["unfinished_write_detail"];
+    if r["unfinished_write"] == true && detail["verdict"] == "unsettled" {
+        lines.push(format!(
+            "有一步写盘没做完，判断不了做完没有（{}）。{}",
+            s(&detail["why"]),
+            s(&detail["hint"])
+        ));
+    } else if r["unfinished_write"] == true {
         lines.push("有一步写盘没做完，运行 aigit sync 接着做。".to_string());
     }
     if !unresolved.is_empty() {

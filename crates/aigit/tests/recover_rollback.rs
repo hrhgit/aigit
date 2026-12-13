@@ -119,7 +119,8 @@ fn x06_writing_crash_with_index_lock_never_publishes_conflict_markers() {
     }
 }
 
-// X07: crash before touching real index never wipes user's staged-only content.
+// X07: staged-only content that main also changed is never wiped: the merge
+// refuses before writing (index guard), so the crash point is not even reached.
 #[test]
 fn x07_conflict_before_index_never_wipes_staged_real_index() {
     let lab = Lab::new("x07-staged-kept");
@@ -143,7 +144,10 @@ fn x07_conflict_before_index_never_wipes_staged_real_index() {
         ],
         None,
     );
-    assert_eq!(cr.code, 86);
+    assert_eq!(cr.code, 1, "{} {}", cr.out, cr.err);
+    assert_eq!(cr.json["error"], "blocked", "{}", cr.out);
+    assert!(!lab.read(&w1, "f.txt").contains("<<<<<<<"));
+    assert_eq!(lab.line(&w1, "f.txt", 2), "WORKTREE-F");
     let _ = lab.run(&w1, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert!(lab.git(&w1, &["show", ":f.txt"]).contains("STAGED-ONLY-F"));
     assert_eq!(lab.git(&w1, &["show", ":g.txt"]), "STAGED-ONLY-G");

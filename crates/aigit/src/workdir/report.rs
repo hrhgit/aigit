@@ -66,6 +66,7 @@ pub fn status_command(
                 "status": Value::Null,
                 "unpublished": Value::Null,
                 "unfinished_write": false,
+                "unfinished_write_detail": null,
                 "reverted": [], "reverted_total": 0, "reverted_superseded": 0, "reverted_skipped": 0, "missed_landing": null,
                 "events": [],
             });
@@ -452,6 +453,11 @@ fn report_listing(
         wd.save_if_dirty()?;
     }
     let unfinished_write = wd.has_pending_write(center)?;
+    let unfinished_detail = if unfinished_write {
+        wd.pending_diagnosis(center)
+    } else {
+        Value::Null
+    };
     let (head, branch) = wd.position()?;
     let under_catch_up = if mode == ReportMode::Publish {
         Value::Null
@@ -480,6 +486,7 @@ fn report_listing(
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
         "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),
         "unfinished_write": unfinished_write,
+        "unfinished_write_detail": unfinished_detail,
         "published": out.published,
         "pending": out.conflicts,
         "unresolved": wd.state.unresolved,

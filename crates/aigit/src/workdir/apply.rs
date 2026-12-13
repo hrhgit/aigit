@@ -1,48 +1,30 @@
-//! Applying merged trees to worktree files, guarding ignored files, and running
-//! real-worktree `git read-tree` with unified `index.lock` retry.
+//! Applying worktree files and installing a checked copy of Git's real index.
 use super::WorkDir;
+use super::index_undo::IndexPathRecord;
+use super::recover_files::WriteStep;
 use super::scan::{files_below, test_edit};
 use super::snapshot::INDEX;
 use aigit_core::error::{Error, Result, err};
+use aigit_core::platform::{
+    FileIdentity, FileStamp, failpoint, file_identity, file_stamp, test_pause,
+};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-/// Backoff delays (ms) when a real-worktree `git read-tree` hits a transient
-/// `index.lock` (e.g. concurrent `git status` refreshing the stat cache).
-/// Total ~255ms: outlasts brief git readers under load without stalling long
-/// if a lock stays held.
-const INDEX_LOCK_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 100];
-
-/// Result of resetting the worktree's real git index (`read-tree --reset`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IndexReset {
-    Done,
-    LockBusy,
-}
 
 /// Reason for moving a worktree's index together with its HEAD.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexMove {
+    /// Automatic: stop rather than overwrite staged-only content.
     Follow,
+    /// The user's own sync: carry staged differences onto the new HEAD when
+    /// that merges cleanly, refuse otherwise (`index_guard`).
+    Sync,
     Abandon,
-}
-
-/// Result of one real-worktree `git read-tree` invocation run through
-/// [`WorkDir::read_tree_with_retry`].
-pub(crate) enum ReadTreeOutcome {
-    Done,
-    /// Caller's `abort_if` callback observed that HEAD or the branch moved.
-    Aborted,
-    /// `<gitdir>/index.lock` stayed held past `INDEX_LOCK_BACKOFF_MS`.
-    LockBusy {
-        stderr: String,
-    },
-    /// `git read-tree` failed without `index.lock` contention.
-    Failed {
-        stderr: String,
-    },
 }
 
 /// Ignored and/or non-UTF-8 files lying where an incoming tree adds a file.
@@ -162,146 +144,347 @@ impl WorkDir {
         Ok((!paths.is_empty()).then_some(IgnoredInWay { paths, non_utf8 }))
     }
 
-    /// Single helper for real-worktree git index commands (`read-tree`,
-    /// `reset`, `update-index`): retries transiently on `<gitdir>/index.lock`
-    /// using `INDEX_LOCK_BACKOFF_MS` plus at most one immediate retry when a
-    /// transient lock vanished right before the on-disk check.
-    pub(crate) fn run_index_cmd_with_retry(
-        &self,
-        args: &[&str],
-        input: Option<&[u8]>,
-        mut abort_if: impl FnMut() -> Result<bool>,
-    ) -> Result<ReadTreeOutcome> {
-        let lock = self.gitdir.join("index.lock");
-        let mut lock_tries = 0usize;
-        let mut vanished_retried = false;
+    /// Only the holder of aigit-work.lock may recover our private witness.
+    /// An interrupted git command may have left an unrelated index.lock.
+    pub(super) fn recover_index_lock(&self) -> Result<()> {
+        let witness = self.gitdir.join(WITNESS);
+        if witness.try_exists()? {
+            IndexLock::identify(&witness)?.release()?;
+        }
+        Ok(())
+    }
+
+    /// The prepared file disappears in the very rename that installs the
+    /// journaled index. If it is still here, not even a matching entry can
+    /// have come from that operation. Keep this proof across rollback retries.
+    pub(super) fn index_install_pending(&self) -> Result<bool> {
+        Ok(self.gitdir.join(INSTALL).try_exists()?)
+    }
+}
+
+// Git uses existence (exclusive creation) of index.lock, not an advisory lock.
+// A hard link provides the same exclusion plus proof of ownership across a
+// crash. The workdir lock serializes all users of the witness in this gitdir.
+const WITNESS: &str = "aigit-index.owner";
+const INSTALL: &str = "aigit-index.install";
+const SHARED_PATH: &[&str] = &["rev-parse", "--shared-index-path"];
+const INDEX_LOCK_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 100];
+
+struct IndexLock {
+    witness: PathBuf,
+    path: PathBuf,
+    id: FileIdentity,
+}
+
+fn regular_id(path: &Path) -> Option<FileIdentity> {
+    if path.symlink_metadata().ok()?.is_file() {
+        file_identity(path)
+    } else {
+        None
+    }
+}
+
+fn index_changed() -> Error {
+    Error::new("busy", "核对后暂存区又被改了，本步没有更新索引，请重试")
+}
+
+impl IndexLock {
+    fn identify(witness: &Path) -> Result<Self> {
+        let id = regular_id(witness).ok_or_else(index_changed)?;
+        Ok(Self {
+            witness: witness.into(),
+            path: witness.with_file_name("index.lock"),
+            id,
+        })
+    }
+
+    fn take(gitdir: &Path) -> Result<Self> {
+        let witness = gitdir.join(WITNESS);
+        File::create_new(&witness)?;
+        let lock = Self::identify(&witness)?;
+        let mut delays = INDEX_LOCK_BACKOFF_MS.iter();
         loop {
-            let out = self.git.exec_input(args, &[], input)?;
-            if out.code == 0 {
-                return Ok(ReadTreeOutcome::Done);
-            }
-            if abort_if()? {
-                return Ok(ReadTreeOutcome::Aborted);
-            }
-            if lock.exists() {
-                if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
-                    lock_tries += 1;
+            match fs::hard_link(&lock.witness, &lock.path) {
+                Ok(()) => return Ok(lock),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let Some(&ms) = delays.next() else {
+                        return err("busy", "index.lock 被占用");
+                    };
                     std::thread::sleep(Duration::from_millis(ms));
-                    continue;
                 }
-                return Ok(ReadTreeOutcome::LockBusy {
-                    stderr: out.stderr.trim().to_string(),
-                });
+                Err(e) => return err("git", format!("无法创建 index.lock 硬链接：{e}")),
             }
-            if !vanished_retried {
-                vanished_retried = true;
-                continue;
-            }
-            return Ok(ReadTreeOutcome::Failed {
-                stderr: out.stderr.trim().to_string(),
-            });
         }
     }
 
-    /// Run real-worktree `git read-tree` via [`Self::run_index_cmd_with_retry`].
-    pub(crate) fn read_tree_with_retry(
+    fn release(&self) -> Result<()> {
+        if regular_id(&self.witness) != Some(self.id) {
+            return Ok(());
+        }
+        if regular_id(&self.path) == Some(self.id) {
+            fs::remove_file(&self.path)?;
+        }
+        fs::remove_file(&self.witness)?;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+/// Every git command for the move (including write-tree and refresh) sees
+/// this same private index. Keep the original bytes for the locked comparison,
+/// including extension data and indexes written with index.skipHash.
+pub(crate) struct IndexCopy {
+    real: PathBuf,
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    stamp: Option<FileStamp>,
+    permissions: Option<fs::Permissions>,
+    split: bool,
+}
+
+impl Drop for IndexCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl IndexCopy {
+    pub(crate) fn new(wd: &WorkDir) -> Result<Self> {
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        let real = wd.gitdir.join("index");
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = wd
+            .gitdir
+            .join(format!("aigit-index.edit.{}.{serial}", std::process::id()));
+        let mut file = File::create_new(&path)?;
+        let mut copy = Self {
+            real,
+            path,
+            original: None,
+            stamp: None,
+            permissions: None,
+            split: false,
+        };
+        let stamp = file_stamp(&copy.real);
+        match copy.real.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                copy.stamp = Some(stamp.ok_or_else(index_changed)?);
+                copy.permissions = Some(meta.permissions());
+                let bytes = fs::read(&copy.real)?;
+                if copy.stamp != file_stamp(&copy.real) {
+                    return Err(index_changed());
+                }
+                file.write_all(&bytes)?;
+                // Preserve git's racy-clean check for equal-size edits in the same tick.
+                file.set_modified(meta.modified()?)?;
+                copy.original = Some(bytes);
+                drop(file);
+                // Git warns and silently drops unknown optional extensions.
+                // Read the copy before any git command can rewrite it.
+                let shared = wd.git.exec(SHARED_PATH, &copy.env()?, None)?;
+                if shared.code != 0 || !shared.stderr.trim().is_empty() {
+                    return err("git", format!("无法确认索引扩展：{}", shared.stderr.trim()));
+                }
+                copy.split = !shared.stdout.trim().is_empty();
+            }
+            Ok(_) => return err("git", "真实索引不是普通文件，无法安全替换"),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if stamp.is_some() {
+                    return Err(index_changed());
+                }
+                drop(file);
+                fs::remove_file(&copy.path)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(copy)
+    }
+
+    pub(crate) fn env(&self) -> Result<[(&'static str, &str); 1]> {
+        let path = self
+            .path
+            .to_str()
+            .ok_or_else(|| Error::new("path", "索引路径不是 UTF-8"))?;
+        Ok([("GIT_INDEX_FILE", path)])
+    }
+
+    fn check_original(&self) -> Result<()> {
+        let same = match (self.real.symlink_metadata(), &self.original) {
+            (Ok(meta), Some(bytes)) => {
+                meta.is_file()
+                    && Some(meta.permissions()) == self.permissions
+                    && file_stamp(&self.real) == self.stamp
+                    && fs::read(&self.real)? == *bytes
+            }
+            (Err(e), None) => e.kind() == ErrorKind::NotFound,
+            _ => false,
+        };
+        if !same {
+            return Err(index_changed());
+        }
+        Ok(())
+    }
+
+    /// The worktree checkout is the only operation that must take the lock
+    /// before running git: `-u` changes files too. The caller has already saved
+    /// the file intent, with no index records until we can install the result.
+    pub(crate) fn checkout(
         &self,
-        args: &[&str],
-        abort_if: impl FnMut() -> Result<bool>,
-    ) -> Result<ReadTreeOutcome> {
-        self.run_index_cmd_with_retry(args, None, abort_if)
+        wd: &WorkDir,
+        from: &str,
+        to: &str,
+        journal: &Path,
+        records: &[IndexPathRecord],
+        head_matches: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        let lock = IndexLock::take(&wd.gitdir)?;
+        self.check_original()?;
+        wd.ensure_worktree()?;
+        if !head_matches()? {
+            return err("moved", "当前分支或 HEAD 已移动");
+        }
+        // read-tree discards resolve-undo entries even on unrelated paths.
+        // Use its checkout safeguards for files, then make the same exact
+        // index edit as ordinary sync on the original copy.
+        let output = self.path.with_added_extension("checkout");
+        File::create_new(&output)?;
+        let out = wd.git.exec(
+            &[
+                "read-tree",
+                "-m",
+                "-u",
+                &format!("--index-output={}", output.display()),
+                from,
+                to,
+            ],
+            &self.env()?,
+            None,
+        );
+        let _ = fs::remove_file(output);
+        let out = out?;
+        if out.code != 0 {
+            return err("changed", out.stderr.trim());
+        }
+        self.update(wd, records, to.len())?;
+        self.install(wd, lock, Some(journal), records)
     }
 
-    /// Populate real `ctime`/`mtime`/`size` stat fields on `<gitdir>/index`
-    /// after an index-only update (`read-tree -m -i`, `read-tree --reset`,
-    /// `reset -q`, or `update-index --index-info`), matching `git checkout` so
-    /// `git diff-files` does not false-positive and `git status` does not
-    /// re-hash clean files. Retries only on transient `index.lock` contention
-    /// and ignores dirty-worktree exit codes.
-    pub(super) fn refresh_index_stat(&self) {
-        let lock = self.gitdir.join("index.lock");
-        let args = [
-            "update-index",
-            "-q",
-            "--unmerged",
-            "--ignore-submodules",
-            "--refresh",
-        ];
-        let mut lock_tries = 0usize;
-        loop {
-            match self.git.exec(&args, &[], None) {
-                Ok(out) if out.code == 0 => return,
-                Ok(_) if lock.exists() => {
-                    if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
-                        lock_tries += 1;
-                        std::thread::sleep(Duration::from_millis(ms));
-                        continue;
-                    }
-                    return;
-                }
-                _ => return,
+    /// Both directions use a single NUL-delimited update, with deletions
+    /// first so file/directory swaps never depend on the order of the diff.
+    fn update(&self, wd: &WorkDir, records: &[IndexPathRecord], hash_len: usize) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let zero = "0".repeat(hash_len.max(40));
+        let mut payload = Vec::new();
+        for r in records.iter().filter(|r| r.after.is_none()) {
+            write!(payload, "0 {zero}\t{}\0", r.path)?;
+        }
+        for r in records {
+            if let Some(entry) = &r.after {
+                write!(payload, "{} {}\t{}\0", entry.mode, entry.oid, r.path)?;
             }
         }
+        let env = self.env()?;
+        let out = wd.git.exec_input(
+            &["update-index", "-z", "--index-info"],
+            &env,
+            Some(&payload),
+        )?;
+        if out.code != 0 {
+            return err("git", format!("无法更新暂存区副本：{}", out.stderr.trim()));
+        }
+        // Fill stat data as in git checkout. Dirty files may fail to refresh.
+        let refresh = wd.git.exec(
+            &[
+                "update-index",
+                "-q",
+                "--unmerged",
+                "--ignore-submodules",
+                "--refresh",
+            ],
+            &env,
+            None,
+        )?;
+        if !matches!(refresh.code, 0 | 1) {
+            return err(
+                "git",
+                format!("无法刷新暂存区副本：{}", refresh.stderr.trim()),
+            );
+        }
+        // Refreshing a split index can make git write a full index instead.
+        if self.split && wd.git.run_env(SHARED_PATH, &env, None)?.is_empty() {
+            wd.git
+                .run_env(&["update-index", "--split-index"], &env, None)?;
+            if wd.git.run_env(SHARED_PATH, &env, None)?.is_empty() {
+                return err("git", "无法保留 Git 分离索引，已停止更新暂存区");
+            }
+        }
+        Ok(())
     }
 
-    /// Advance the real worktree index from `from_tree` to `to_tree` while
-    /// preserving non-conflicting staged index edits (`git read-tree -m -i`, F39),
-    /// resetting only incoming paths when a staged path conflicts.
-    pub(crate) fn merge_index(&self, from_tree: &str, to_tree: &str) -> Result<IndexReset> {
-        self.ensure_worktree()?;
-        match self
-            .read_tree_with_retry(&["read-tree", "-m", "-i", from_tree, to_tree], || Ok(false))?
-        {
-            ReadTreeOutcome::Done => {
-                self.refresh_index_stat();
-                Ok(IndexReset::Done)
-            }
-            ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
-            ReadTreeOutcome::Failed { stderr } => {
-                // Git refused one staged path. Move only the paths changed by
-                // the incoming commit, leaving unrelated staged entries intact.
-                let paths = self.git.changed_paths(from_tree, to_tree)?;
-                let pathspec = paths.iter().map(|p| format!("{p}\0")).collect::<String>();
-                let args = [
-                    "--literal-pathspecs",
-                    "reset",
-                    "-q",
-                    to_tree,
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ];
-                match self
-                    .run_index_cmd_with_retry(&args, Some(pathspec.as_bytes()), || Ok(false))?
-                {
-                    ReadTreeOutcome::Done => {
-                        self.refresh_index_stat();
-                        Ok(IndexReset::Done)
-                    }
-                    ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
-                    ReadTreeOutcome::Failed { stderr: reset_err } => {
-                        err("git", format!("无法更新暂存区：{stderr}；{reset_err}"))
-                    }
-                    ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
-                }
-            }
-            ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
+    pub(super) fn edit(
+        &self,
+        wd: &WorkDir,
+        records: &[IndexPathRecord],
+        hash_len: usize,
+        journal: Option<&Path>,
+    ) -> Result<()> {
+        if journal.is_none() && wd.index_install_pending()? {
+            // A previous aborted step has been settled; this forward move
+            // has no journal and must not inherit its unused preparation.
+            fs::remove_file(wd.gitdir.join(INSTALL))?;
         }
+        self.update(wd, records, hash_len)?;
+        test_pause("before_index_write");
+        self.install(wd, IndexLock::take(&wd.gitdir)?, journal, records)
     }
 
-    /// Reset the real worktree index to `tree`, retrying transiently on
-    /// `index.lock` via [`Self::read_tree_with_retry`].
-    pub(crate) fn reset_index(&self, tree: &str) -> Result<IndexReset> {
-        self.ensure_worktree()?;
-        match self.read_tree_with_retry(&["read-tree", "--reset", tree], || Ok(false))? {
-            ReadTreeOutcome::Done => {
-                self.refresh_index_stat();
-                Ok(IndexReset::Done)
-            }
-            ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
-            ReadTreeOutcome::Failed { stderr } => {
-                err("git", format!("git read-tree 失败：{stderr}"))
-            }
-            ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
+    pub(super) fn rollback(
+        &self,
+        wd: &WorkDir,
+        undo: &[IndexPathRecord],
+        hash_len: usize,
+    ) -> Result<()> {
+        self.update(wd, undo, hash_len)?;
+        test_pause("before_index_rollback");
+        self.install(wd, IndexLock::take(&wd.gitdir)?, None, undo)
+    }
+
+    fn install(
+        &self,
+        wd: &WorkDir,
+        lock: IndexLock,
+        journal: Option<&Path>,
+        records: &[IndexPathRecord],
+    ) -> Result<()> {
+        wd.ensure_worktree()?;
+        self.check_original()?;
+        if records.is_empty() {
+            return Ok(());
         }
+        if !self.path.symlink_metadata()?.is_file() || regular_id(&lock.path) != Some(lock.id) {
+            return Err(index_changed());
+        }
+        if let Some(mode) = &self.permissions {
+            fs::set_permissions(&self.path, mode.clone())?;
+        }
+        if let Some(path) = journal {
+            // Under aigit-work.lock the previous step has been settled before
+            // a new forward write. Replace its unused preparation, if any.
+            let prepared = wd.gitdir.join(INSTALL);
+            fs::rename(&self.path, &prepared)?;
+            WriteStep::record_index(path, records.to_vec())?;
+            failpoint("index_before_install");
+            fs::rename(prepared, &self.real)?;
+        } else {
+            fs::rename(&self.path, &self.real)?;
+        }
+        lock.release()
     }
 }

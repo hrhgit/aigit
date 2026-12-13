@@ -114,6 +114,15 @@ pub struct Following {
     pub to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_base: Option<String>,
+    /// Paths checked against `to`: those given to the program plus the
+    /// directory's own edits it must keep. Empty (and absent in records
+    /// written before it) means checking the whole tree (`follow::examine`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// The program said no (or ran out of time) on its last run: files that
+    /// look complete do not finish this record, only a later run that succeeds.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub failed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

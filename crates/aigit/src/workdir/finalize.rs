@@ -1,8 +1,8 @@
 //! Finalizing `merging` records and moving a worktree's HEAD and index onto
 //! main (delegating `aigit.main` moves to `mirror::branch::advance`).
 use super::WorkDir;
-use super::apply::{IndexMove, IndexReset};
-use super::recover_files::WriteStep;
+use super::apply::IndexMove;
+use super::recover_files::{WriteStep, raced_past};
 use super::state::Merging;
 use crate::center::Center;
 use crate::mirror::{self, Advance, AdvanceOutcome, Checkout, Who};
@@ -10,6 +10,14 @@ use aigit_core::RefUpdate;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::platform::{failpoint, now, test_pause};
 use std::path::Path;
+
+/// Staged-only content in the way of an index move: nothing was written.
+fn staged_blocked(paths: &[String]) -> AdvanceOutcome {
+    AdvanceOutcome::Blocked {
+        why: super::index_guard::staged_why(paths),
+        dirty: true,
+    }
+}
 
 /// Outcome of `WorkDir::finalize`: decided cleanly without lock-outside guessing or spin-retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,36 +55,24 @@ impl WorkDir {
         }
         let from_tree = center.git.tree_of(from)?;
         let to_tree = center.git.tree_of(to)?;
-        let changed_index = mode == IndexMove::Abandon || from_tree != to_tree;
-        let records = match mode {
-            IndexMove::Abandon => self.plan_index_reset(&to_tree)?,
-            IndexMove::Follow if from_tree != to_tree => {
-                self.plan_index_move(&from_tree, &to_tree)?
+        let write = match self.staged_write_plan(center, &from_tree, &to_tree, mode)? {
+            Ok(write) => write,
+            Err(paths) => return Ok(staged_blocked(&paths)),
+        };
+        if let Err(e) = write.apply(self, journal) {
+            if e.code == "busy" {
+                return Ok(AdvanceOutcome::Busy { detail: e.message });
             }
-            IndexMove::Follow => Vec::new(),
-        };
-        if let Some(jpath) = journal
-            && !records.is_empty()
-        {
-            WriteStep::record_index(jpath, records.clone())?;
+            return Err(e);
         }
-        let moved = match mode {
-            IndexMove::Abandon => self.reset_index(&to_tree)?,
-            _ if changed_index => self.merge_index(&from_tree, &to_tree)?,
-            _ => IndexReset::Done,
-        };
-        if moved == IndexReset::LockBusy {
-            return Ok(AdvanceOutcome::Busy {
-                detail: "index.lock 被占用".to_string(),
-            });
-        }
+        let records = write.records;
         if let Some(jpath) = journal
             && mode == IndexMove::Abandon
             && records.is_empty()
         {
             WriteStep::record_index(jpath, Vec::new())?;
         }
-        if mode == IndexMove::Follow {
+        if mode != IndexMove::Abandon {
             failpoint("merge_index");
             test_pause("finalize_move_head");
         }
@@ -90,9 +86,12 @@ impl WorkDir {
             return Ok(AdvanceOutcome::AlreadyThere);
         }
         let target = branch.unwrap_or("HEAD");
-        let res = match self.git.update_ref(target, to, Some(from), Some(message))? {
+        let res = match WriteStep::move_ref(&self.git, journal, target, from, to, message)? {
             RefUpdate::Moved => Ok(AdvanceOutcome::Advanced),
             RefUpdate::AlreadyThere => Ok(AdvanceOutcome::AlreadyThere),
+            res @ RefUpdate::Raced { .. } if raced_past(&self.git, &res, to)? => {
+                Ok(AdvanceOutcome::AlreadyThere)
+            }
             RefUpdate::Raced { now } => {
                 self.rollback_index_entries(&records, from.len())?;
                 Ok(AdvanceOutcome::Moved { now })
@@ -316,6 +315,11 @@ impl WorkDir {
         } else {
             "aigit: sync"
         };
+        let mode = if effective_who == Who::Follow {
+            IndexMove::Follow
+        } else {
+            IndexMove::Sync
+        };
         let jpath = self.pending_write();
         let journal = jpath.is_file().then_some(jpath.as_path());
         if on_main {
@@ -327,7 +331,7 @@ impl WorkDir {
                     to: new_head,
                     checkout: Some(Checkout::IndexOnly {
                         wd: self,
-                        mode: IndexMove::Follow,
+                        mode,
                         journal,
                     }),
                     who: effective_who,
@@ -337,15 +341,7 @@ impl WorkDir {
                 },
             )
         } else {
-            self.advance_index_and_ref(
-                center,
-                branch,
-                head,
-                new_head,
-                msg,
-                IndexMove::Follow,
-                journal,
-            )
+            self.advance_index_and_ref(center, branch, head, new_head, msg, mode, journal)
         }
     }
 
