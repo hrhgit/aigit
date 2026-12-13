@@ -396,12 +396,7 @@ fn make_host_install_step(
             disclose_global: false,
         };
     }
-    if insp.is_ready(global) {
-        let scope_label = if global || (!insp.project_installed && insp.global_installed) {
-            "用户全局"
-        } else {
-            "本目录"
-        };
+    if let Some(note) = insp.skip_install(global) {
         let rec = StepRecord::simple(
             step_id,
             "host_install",
@@ -410,7 +405,7 @@ fn make_host_install_step(
             insp.install_command_label(global),
         )
         .with_affects(affects)
-        .with_note(Some(format!("已在{scope_label}装好，跳过")));
+        .with_note(Some(note.into()));
         return PlannedStep {
             record: rec,
             action: None,

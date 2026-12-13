@@ -357,7 +357,7 @@ fn apply_hosts_to_dirs(
                 continue;
             };
             let host_name = insp.host.as_str();
-            if insp.is_ready(false) {
+            if insp.skip_install(false).is_some() {
                 clear_alarm(data_dir, dir_path, host_name);
                 continue;
             }

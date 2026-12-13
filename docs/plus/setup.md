@@ -57,6 +57,8 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 `--check --json` 的 `hosts[].scope` 沿用本次检查的判断。`active_scopes` 列出探测到的启用范围，可能包括 `project`、`local` 和 `global`。多目录检查时顶层取并集，各目录看 `dirs[].active_scopes`。没探测到启用范围时省略该字段。多个范围同时启用并不能证明客户端执行了几次 hook。
 
+Claude Code 在每个工作目录依次看 `.claude/settings.local.json`、`.claude/settings.json` 和用户配置。目录内显式停用时，重装和新目录自动接入保留原设置，`--check` 点出停用的目录。`--check --global` 单独核对用户范围。已接通的 `local` 无需再装一份 `project`。列表项缺 `scope` 或 `enabled` 时不能据此卸载，缺项目路径时只用对应层的配置核对。`--remove` 不卸载 `local`。
+
 全局启用必须显式加 `--global`，执行前在终端明示将改动的文件。
 
 | 宿主 | 默认（本仓库） | `--global`（用户全局） |

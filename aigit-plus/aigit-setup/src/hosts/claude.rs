@@ -50,27 +50,21 @@ pub(crate) struct ClaudeGlobal {
     program: PathBuf,
     package: Option<PathBuf>,
     searched_packages: Vec<PathBuf>,
-    config_dir: Option<PathBuf>,
     known_marketplaces: Option<String>,
     affects_global: Vec<String>,
-    list_probe: ClaudeListProbe,
+    list: Option<ClaudeList>,
+    user_enabled: Option<bool>,
 }
 
-enum ClaudeListProbe {
-    NotQueried,
-    Failed { global_installed: bool },
-    Ok(ClaudeListCache),
-}
-
-struct ClaudeListCache {
-    global_installed: bool,
-    global_disabled: bool,
-    any_project_enabled: bool,
-    any_local_enabled: bool,
-    project_paths: HashSet<PathBuf>,
+/// 缺少作用域的条目不能作为卸载依据。没有 projectPath 时再核对对应层的配置。
+#[derive(Default)]
+struct ClaudeList {
+    user: Option<bool>,
+    project: HashSet<PathBuf>,
+    local: HashSet<PathBuf>,
     unscoped_project: bool,
+    unscoped_local: bool,
     queried_cwd: Option<PathBuf>,
-    queried_status: ClaudeStatus,
 }
 
 fn canonicalize_or_self(path: &Path) -> PathBuf {
@@ -100,28 +94,23 @@ impl ClaudeGlobal {
         let any_project_claude = query_dir.is_some_and(|d| d.join(".claude").exists());
         let has_config_dir = config_dir.as_ref().is_some_and(|p| p.exists());
 
-        let list_probe = if !any_project_claude && !has_config_dir {
-            ClaudeListProbe::NotQueried
+        let list = if any_project_claude || has_config_dir {
+            query_list(&program, query_dir)
         } else {
-            let cwd = query_dir.unwrap_or_else(|| Path::new("."));
-            match query_list_entries(&program, cwd) {
-                Some(entries) => ClaudeListProbe::Ok(build_list_cache(&entries, query_dir)),
-                None => ClaudeListProbe::Failed {
-                    global_installed: config_dir
-                        .as_deref()
-                        .is_some_and(|d| settings_enabled(&d.join("settings.json"))),
-                },
-            }
+            None
         };
+        let user_enabled = config_dir
+            .as_ref()
+            .and_then(|d| setting(&d.join("settings.json")));
 
         Self {
             program,
             package,
             searched_packages,
-            config_dir,
             known_marketplaces,
             affects_global,
-            list_probe,
+            list,
+            user_enabled,
         }
     }
 
@@ -137,7 +126,9 @@ impl ClaudeGlobal {
             affects_project.push(mp.clone());
         }
 
-        let status = self.status_for(repo_root);
+        let project = repo_root.and_then(|dir| setting(&dir.join(PROJECT_SETTINGS)));
+        let local = repo_root.and_then(|dir| setting(&dir.join(".claude/settings.local.json")));
+        let status = self.status_for(repo_root, project, local);
         HostInspection {
             host: Host::Claude,
             program: self.program.clone(),
@@ -145,6 +136,7 @@ impl ClaudeGlobal {
             searched_packages: self.searched_packages.clone(),
             project_installed: status.project_installed,
             project_outdated: false,
+            project_disabled: local.or(project) == Some(false),
             local_installed: status.local_installed,
             global_installed: status.global_installed,
             global_disabled: status.global_disabled,
@@ -156,54 +148,51 @@ impl ClaudeGlobal {
         }
     }
 
-    fn status_for(&self, repo_root: Option<&Path>) -> ClaudeStatus {
-        match (&self.list_probe, repo_root) {
-            (ClaudeListProbe::NotQueried, _) => ClaudeStatus::default(),
-            (ClaudeListProbe::Failed { global_installed }, None) => ClaudeStatus {
-                global_installed: *global_installed,
-                ..Default::default()
-            },
-            (ClaudeListProbe::Failed { global_installed }, Some(root)) => ClaudeStatus {
-                project_installed: settings_enabled(&root.join(".claude/settings.json")),
-                local_installed: settings_enabled(&root.join(".claude/settings.local.json")),
-                global_installed: *global_installed,
-                global_disabled: false,
-            },
-            (ClaudeListProbe::Ok(cache), None) => ClaudeStatus {
-                project_installed: cache.any_project_enabled,
-                local_installed: cache.any_local_enabled,
-                global_installed: cache.global_installed,
-                global_disabled: cache.global_disabled,
-            },
-            (ClaudeListProbe::Ok(cache), Some(root)) => {
-                let canon = canonicalize_or_self(root);
-                if cache.queried_cwd.as_deref() == Some(canon.as_path()) {
-                    return cache.queried_status;
-                }
-                let has_proj = settings_enabled(&root.join(".claude/settings.json"));
-                let has_local_file = root.join(".claude/settings.local.json").is_file();
-                if !has_proj && !has_local_file {
-                    return ClaudeStatus {
-                        project_installed: false,
-                        local_installed: false,
-                        global_installed: cache.global_installed,
-                        global_disabled: cache.global_disabled,
-                    };
-                }
-                if has_proj
-                    && !has_local_file
-                    && (cache.project_paths.contains(&canon) || cache.unscoped_project)
-                {
-                    return ClaudeStatus {
-                        project_installed: true,
-                        local_installed: false,
-                        global_installed: cache.global_installed,
-                        global_disabled: cache.global_disabled,
-                    };
-                }
-                query_installed(&self.program, Some(root), self.config_dir.as_deref())
+    fn status_for(
+        &self,
+        root: Option<&Path>,
+        project: Option<bool>,
+        local: Option<bool>,
+    ) -> ClaudeStatus {
+        // 列表中的 enabled 可能受查询目录影响。先核对登记，再用用户配置判断全局开关。
+        // 只有列表不可用时才单独按配置判断。
+        let user = match &self.list {
+            Some(list) => list
+                .user
+                .map(|enabled| self.user_enabled.unwrap_or(enabled)),
+            None => self.user_enabled.filter(|enabled| *enabled),
+        };
+        let mut status = ClaudeStatus {
+            global_installed: user == Some(true),
+            global_disabled: user == Some(false),
+            ..Default::default()
+        };
+        let Some(root) = root else { return status };
+        let canon = canonicalize_or_self(root);
+        let recheck = self.list.as_ref().is_some_and(|list| {
+            list.queried_cwd.as_ref() != Some(&canon)
+                && (root.join(".claude/settings.local.json").is_file()
+                    || project == Some(true)
+                        && !list.project.contains(&canon)
+                        && !list.unscoped_project)
+        });
+        let targeted;
+        let list = if recheck {
+            targeted = query_list(&self.program, Some(root));
+            targeted.as_ref()
+        } else {
+            self.list.as_ref()
+        };
+        status.project_installed = project == Some(true)
+            && list.is_none_or(|l| l.project.contains(&canon) || l.unscoped_project);
+        status.local_installed = match list {
+            Some(l) => {
+                local != Some(false)
+                    && (l.local.contains(&canon) || (local == Some(true) && l.unscoped_local))
             }
-        }
+            None => local == Some(true),
+        };
+        status
     }
 }
 
@@ -228,14 +217,14 @@ fn build_global_affects(config_dir: Option<&Path>) -> (Option<String>, Vec<Strin
 /// 使真实 Claude CLI 一次返回的全部已登记项目条目都带 `enabled: true`。
 fn pick_query_dir<'a>(workdirs: &'a [PathBuf], fallback_dir: Option<&'a Path>) -> Option<&'a Path> {
     if let Some(d) = workdirs.iter().find(|d| {
-        settings_enabled(&d.join(".claude/settings.json"))
+        setting(&d.join(PROJECT_SETTINGS)) == Some(true)
             && !d.join(".claude/settings.local.json").exists()
     }) {
         return Some(d.as_path());
     }
     if let Some(d) = workdirs
         .iter()
-        .find(|d| settings_enabled(&d.join(".claude/settings.json")))
+        .find(|d| setting(&d.join(PROJECT_SETTINGS)) == Some(true))
     {
         return Some(d.as_path());
     }
@@ -250,56 +239,37 @@ fn pick_query_dir<'a>(workdirs: &'a [PathBuf], fallback_dir: Option<&'a Path>) -
     workdirs.first().map(PathBuf::as_path).or(fallback_dir)
 }
 
-fn build_list_cache(entries: &[Value], query_dir: Option<&Path>) -> ClaudeListCache {
-    let mut global_installed = false;
-    let mut global_disabled = false;
-    let mut any_project_enabled = false;
-    let mut any_local_enabled = false;
-    let mut project_paths = HashSet::new();
-    let mut unscoped_project = false;
-
+fn query_list(program: &Path, root: Option<&Path>) -> Option<ClaudeList> {
+    let entries = query_list_entries(program, root.unwrap_or_else(|| Path::new(".")))?;
+    let mut list = ClaudeList {
+        queried_cwd: root.map(canonicalize_or_self),
+        ..Default::default()
+    };
     for entry in entries {
-        let id = entry_id(entry);
-        if id != PLUGIN_ID && id != PLUGIN_NAME {
+        if !matches!(entry_id(&entry), PLUGIN_ID | PLUGIN_NAME) {
             continue;
         }
-        let enabled = entry["enabled"].as_bool().unwrap_or(true);
-        let scope = entry["scope"].as_str().unwrap_or("user");
-        match scope {
-            "project" if enabled => {
-                any_project_enabled = true;
-                match entry["projectPath"].as_str() {
-                    Some(p) => {
-                        project_paths.insert(canonicalize_or_self(Path::new(p)));
-                    }
-                    None => unscoped_project = true,
-                }
+        let Some(enabled) = entry["enabled"].as_bool() else {
+            continue;
+        };
+        let (paths, without_path) = match entry["scope"].as_str() {
+            Some("user") if entry["projectPath"].is_null() => {
+                list.user = Some(list.user.unwrap_or(false) || enabled);
+                continue;
             }
-            "local" if enabled => {
-                any_local_enabled = true;
+            Some("project") if enabled => (&mut list.project, &mut list.unscoped_project),
+            Some("local") if enabled => (&mut list.local, &mut list.unscoped_local),
+            _ => continue,
+        };
+        match &entry["projectPath"] {
+            Value::String(path) if Path::new(path).is_absolute() => {
+                paths.insert(canonicalize_or_self(Path::new(path)));
             }
-            "user" => {
-                if enabled {
-                    global_installed = true;
-                } else {
-                    global_disabled = true;
-                }
-            }
+            Value::Null => *without_path = true,
             _ => {}
         }
     }
-
-    let queried_status = parse_claude_list(entries, query_dir);
-    ClaudeListCache {
-        global_installed,
-        global_disabled: global_disabled && !global_installed,
-        any_project_enabled,
-        any_local_enabled,
-        project_paths,
-        unscoped_project,
-        queried_cwd: query_dir.map(canonicalize_or_self),
-        queried_status,
-    }
+    Some(list)
 }
 
 /// 只读检查 Claude Code 插件状态：当仓库 `.claude` 和 `~/.claude` 都不存在时不调 `claude plugin list`，
@@ -312,29 +282,6 @@ pub fn inspect(
 ) -> HostInspection {
     let global = ClaudeGlobal::probe(program, package, searched_packages, &[], repo_root);
     global.inspect_dir(repo_root)
-}
-
-fn query_installed(
-    program: &Path,
-    repo_root: Option<&Path>,
-    config_dir: Option<&Path>,
-) -> ClaudeStatus {
-    let cwd = repo_root.unwrap_or_else(|| Path::new("."));
-    if let Some(entries) = query_list_entries(program, cwd) {
-        return parse_claude_list(&entries, repo_root);
-    }
-    // 退回到直接读 settings.json 的 enabledPlugins。
-    let project_installed =
-        repo_root.is_some_and(|r| settings_enabled(&r.join(".claude/settings.json")));
-    let local_installed =
-        repo_root.is_some_and(|r| settings_enabled(&r.join(".claude/settings.local.json")));
-    let global_installed = config_dir.is_some_and(|d| settings_enabled(&d.join("settings.json")));
-    ClaudeStatus {
-        project_installed,
-        local_installed,
-        global_installed,
-        global_disabled: false,
-    }
 }
 
 fn query_list_entries(program: &Path, cwd: &Path) -> Option<Vec<Value>> {
@@ -352,50 +299,6 @@ fn extract_entries(val: &Value) -> Option<&Vec<Value>> {
         .or_else(|| val.get("installed").and_then(Value::as_array))
 }
 
-fn parse_claude_list(entries: &[Value], repo_root: Option<&Path>) -> ClaudeStatus {
-    let mut project_installed = false;
-    let mut local_installed = false;
-    let mut global_installed = false;
-    let mut global_disabled = false;
-    for entry in entries {
-        let id = entry_id(entry);
-        if id != PLUGIN_ID && id != PLUGIN_NAME {
-            continue;
-        }
-        let enabled = entry["enabled"].as_bool().unwrap_or(true);
-        let scope = entry["scope"].as_str().unwrap_or("user");
-        let has_project_settings =
-            repo_root.is_none_or(|root| settings_enabled(&root.join(".claude/settings.json")));
-        let path_matches = match (entry["projectPath"].as_str(), repo_root) {
-            (Some(p), Some(root)) => platform::same_path(Path::new(p), root),
-            (None, Some(_)) => has_project_settings,
-            _ => true,
-        };
-        match scope {
-            "project" if path_matches && has_project_settings && enabled => {
-                project_installed = true;
-            }
-            "local" if path_matches && enabled => {
-                local_installed = true;
-            }
-            "user" => {
-                if enabled {
-                    global_installed = true;
-                } else {
-                    global_disabled = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    ClaudeStatus {
-        project_installed,
-        local_installed,
-        global_installed,
-        global_disabled: global_disabled && !global_installed,
-    }
-}
-
 fn entry_id(entry: &Value) -> &str {
     entry["id"]
         .as_str()
@@ -404,18 +307,13 @@ fn entry_id(entry: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn settings_enabled(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    let Some(map) = val["enabledPlugins"].as_object() else {
-        return false;
-    };
-    map.iter()
-        .any(|(k, v)| (k == PLUGIN_ID || k == PLUGIN_NAME) && v == true)
+fn setting(path: &Path) -> Option<bool> {
+    let data: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let enabled = data["enabledPlugins"].as_object()?;
+    enabled
+        .get(PLUGIN_ID)
+        .or_else(|| enabled.get(PLUGIN_NAME))?
+        .as_bool()
 }
 
 pub fn install(

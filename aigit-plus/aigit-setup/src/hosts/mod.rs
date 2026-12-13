@@ -23,6 +23,8 @@ pub struct HostInspection {
     pub searched_packages: Vec<PathBuf>,
     pub project_installed: bool,
     pub project_outdated: bool,
+    /// 目录内显式停用优先于全局设置。重装也应保留这个选择。
+    pub project_disabled: bool,
     pub local_installed: bool,
     pub global_installed: bool,
     pub global_disabled: bool,
@@ -37,30 +39,36 @@ impl HostInspection {
     /// 目标作用域下是否已装好（且无过期文件）。
     /// 非 `--global` 时，支持项目级的宿主若已经装在用户全局（且仓库内无过期副本），也算就绪。
     pub fn is_ready(&self, global: bool) -> bool {
-        if global {
-            self.global_installed && !self.global_disabled
-        } else if self.host.supports_project() {
-            (self.project_installed && !self.project_outdated)
-                || (!self.project_installed && self.global_installed && !self.global_disabled)
-        } else {
-            self.global_installed && !self.global_disabled
+        self.active_scope(global).is_some() && (global || !self.project_outdated)
+    }
+
+    /// 预演、重跑和新目录自动接入共用同一判断。停用时跳过写入，但检查仍报告未接通。
+    pub fn skip_install(&self, global: bool) -> Option<&'static str> {
+        if !global && self.project_disabled {
+            return Some("本目录已明确停用，保留原设置");
         }
+        self.is_ready(global)
+            .then(|| match self.active_scope(global) {
+                Some("global") => "已在用户全局装好，跳过",
+                Some("local") => "已在本目录的本地配置启用，跳过",
+                _ => "已在本目录装好，跳过",
+            })
     }
 
     /// 供 `--check` 报告当前已经生效的作用域。
     pub fn active_scope(&self, global: bool) -> Option<&'static str> {
-        if global {
-            return self.global_installed.then_some("global");
+        if !global && self.host.supports_project() {
+            if self.project_disabled {
+                return None;
+            }
+            if self.local_installed {
+                return Some("local");
+            }
+            if self.project_installed {
+                return Some("project");
+            }
         }
-        if self.project_installed {
-            Some("project")
-        } else if self.local_installed {
-            Some("local")
-        } else if self.global_installed {
-            Some("global")
-        } else {
-            None
-        }
+        (self.global_installed && !self.global_disabled).then_some("global")
     }
 
     pub fn affects(&self, global: bool) -> Vec<String> {

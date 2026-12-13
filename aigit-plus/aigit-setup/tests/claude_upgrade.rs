@@ -33,6 +33,108 @@ fn claude(report: &Value) -> &Value {
 }
 
 #[test]
+fn disabled_project_is_not_reenabled_or_hidden_by_user_scope() {
+    let env = Env::new("claude-disable-project");
+    env.copy_host_package("claude");
+    env.write_bin("claude", CLAUDE);
+    env.repo.init_aigit();
+    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false},"keep":1}"#;
+    env.repo.write(&env.repo.repo, SETTINGS, disabled);
+    env.repo.write(&env.repo.root, SETTINGS, MIXED);
+    let install = env.setup(&["--only", "agent"]);
+    assert_eq!(install.code, 0, "{}", install.out);
+    assert_eq!(step(&install.json, "host:claude")["status"], "skip");
+    let check = env.setup(&["--check"]);
+    assert_eq!(check.code, 1, "{}", check.out);
+    let h = claude(&check.json);
+    assert_eq!(h["ok"], false);
+    assert_eq!(h["active_scopes"], json!(["global"]));
+    assert!(h["problem"].as_str().unwrap().contains("停用"));
+    let global = env.setup(&["--check", "--global"]);
+    assert_eq!(claude(&global.json)["ok"], true);
+    fs::remove_file(env.repo.root.join(SETTINGS)).unwrap();
+    let retry = env.setup(&["--only", "agent"]);
+    assert_eq!(retry.code, 0, "{}", retry.out);
+    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), disabled);
+    assert!(actions(&env.repo.bin_dir).is_empty());
+}
+
+#[test]
+fn local_opt_out_stays_in_its_worktree_when_the_list_depends_on_cwd() {
+    let env = Env::new("claude-local-opt-out");
+    env.copy_host_package("claude");
+    env.repo.init_aigit();
+    let other = env.repo.root.join("other");
+    let connect = env.repo.aigit_raw(
+        &env.repo.repo,
+        &["connect", other.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(connect.code, 0, "{}", connect.err);
+    let local = ".claude/settings.local.json";
+    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false}}"#;
+    env.repo.write(&env.repo.root, SETTINGS, MIXED);
+    env.repo.write(&env.repo.repo, local, disabled);
+    env.write_bin(
+        "claude",
+        &CLAUDE.replace(
+            "scope=\"user\", enabled=True",
+            "scope=\"user\", enabled=not Path('.claude/settings.local.json').exists()",
+        ),
+    );
+    let install = env.setup(&["--only", "agent"]);
+    assert_eq!(install.code, 0, "{}", install.out);
+    let check = env.setup(&["--check"]);
+    let host = claude(&check.json);
+    assert_eq!(host["scope"], "partial");
+    assert_eq!(host["missing_dirs"], json!([env.repo.repo]));
+    assert!(host["problem"].as_str().unwrap().contains("停用"));
+    assert_eq!(
+        claude(&env.setup(&["--check", "--global"]).json)["ok"],
+        true
+    );
+    assert!(!other.join(SETTINGS).exists());
+    assert_eq!(env.repo.read(&env.repo.repo, local), disabled);
+    assert!(actions(&env.repo.bin_dir).is_empty());
+}
+
+#[test]
+fn incomplete_list_cannot_authorize_user_removal_or_a_second_project_install() {
+    let env = Env::new("claude-list-scope");
+    env.copy_host_package("claude");
+    env.repo.init_aigit();
+    let listing = r#"[{"id":"aigit-agent@aigit","enabled":true,"projectPath":"/another"},
+        {"id":"aigit-agent@aigit","scope":"user"},
+        {"id":"aigit-agent@aigit","scope":"local","enabled":true}]"#;
+    env.write_bin(
+        "claude",
+        &CLAUDE.replace(
+            "print(json.dumps(result))",
+            &format!("print('{0}')", listing.replace('\n', "")),
+        ),
+    );
+    let local = ".claude/settings.local.json";
+    env.repo.write(&env.repo.repo, local, MIXED);
+    let install = env.setup(&["--only", "agent"]);
+    assert_eq!(install.code, 0, "{}", install.out);
+    let check = env.setup(&["--check"]);
+    let h = claude(&check.json);
+    assert_eq!(h["active_scopes"], json!(["local"]));
+    assert_eq!(h["scope"], "local");
+    assert_eq!(h["ok"], true);
+    let global = env.setup(&["--check", "--global"]);
+    assert_eq!(claude(&global.json)["ok"], false);
+    env.repo.write(&env.repo.root, SETTINGS, MIXED);
+    let remove = env.setup(&["--remove", "--global"]);
+    assert_eq!(remove.code, 0, "{}", remove.out);
+    assert_eq!(env.repo.read(&env.repo.root, SETTINGS), MIXED);
+    assert_eq!(env.repo.read(&env.repo.repo, local), MIXED);
+    assert!(!env.repo.repo.join(SETTINGS).exists());
+    assert!(actions(&env.repo.bin_dir).is_empty());
+}
+
+#[test]
 fn preenabled_project_survives_failed_removal_and_reinstall() {
     let env = Env::new("claude-preenabled-fail");
     let pkg = env.copy_host_package("claude");

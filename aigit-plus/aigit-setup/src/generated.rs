@@ -77,9 +77,9 @@ pub fn project_patterns_in_scan(scan: &[HostReport]) -> Vec<String> {
             probed
                 .per_dir
                 .iter()
-                .any(|insp| insp.project_installed || !insp.is_ready(false))
+                .any(|insp| insp.project_installed || insp.skip_install(false).is_none())
         } else {
-            probed.single.project_installed || !probed.single.is_ready(false)
+            probed.single.project_installed || probed.single.skip_install(false).is_none()
         };
         if needs_project && !out.iter().any(|p: &String| same_pattern(p, pat)) {
             out.push(pat.to_string());
