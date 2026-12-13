@@ -250,6 +250,29 @@ fn prepare_locked_subscriber(
     Ok(Ok(LockedSubscriber { at, failed, kinds }))
 }
 
+/// Re-verify registration, subscription filter, and cursor right before
+/// launching a callback so a subscriber removed, reinstalled, or refiltered
+/// after `fetch_batch` is never invoked with a stale batch.
+fn verify_before_invoke(
+    center: &Center,
+    name: &str,
+    at: i64,
+    kinds: &[String],
+    told: usize,
+) -> Result<Option<PassOutcome>> {
+    if seen(center, name)? != Some(at) {
+        return Ok(Some(PassOutcome::Changed(told)));
+    }
+    center.git.rest();
+    if !is_registered(center, name)? {
+        return Ok(Some(PassOutcome::Unregistered(told)));
+    }
+    if subscribed_events(center, name)? != kinds {
+        return Ok(Some(PassOutcome::Changed(told)));
+    }
+    Ok(None)
+}
+
 /// Deliver all owed batches for one subscriber while holding its exclusive lock.
 fn deliver_while_locked(center: &Center, name: &str, lock: &SubscriberLock) -> Result<PassOutcome> {
     let mut state = match prepare_locked_subscriber(center, name)? {
@@ -265,6 +288,9 @@ fn deliver_while_locked(center: &Center, name: &str, lock: &SubscriberLock) -> R
         center.git.rest();
         if !is_registered(center, name)? {
             return Ok(PassOutcome::Unregistered(told));
+        }
+        if seen(center, name)? != Some(state.at) {
+            return Ok(PassOutcome::Changed(told));
         }
         let cur_kinds = subscribed_events(center, name)?;
         if cur_kinds != state.kinds {
@@ -299,6 +325,9 @@ fn deliver_while_locked(center: &Center, name: &str, lock: &SubscriberLock) -> R
         let next_seen = batch.next.max(last_seq);
         let input: String = batch.events.iter().map(|e| format!("{e}\n")).collect();
         test_pause("tell");
+        if let Some(early) = verify_before_invoke(center, name, state.at, &state.kinds, told)? {
+            return Ok(early);
+        }
 
         let why = invoke_subscriber(center, name, lock, &places, &scratch, &input, limit)?;
         match settle_batch_result(

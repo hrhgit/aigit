@@ -4,6 +4,7 @@
 mod common;
 mod isolation;
 mod lifecycle_races;
+mod stress_races;
 
 use common::Lab;
 use serde_json::Value;

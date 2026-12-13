@@ -4,7 +4,7 @@ use super::{KEY, POINT, exec};
 use crate::center::Center;
 use aigit_core::Git;
 use aigit_core::error::Result;
-use aigit_core::platform::{self, LockGuard, try_take};
+use aigit_core::platform::{self, LockGuard};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -115,38 +115,17 @@ impl SubscriberLock {
     }
 }
 
-fn file_locked(path: &Path) -> bool {
+/// Whether `path` exists and is held exclusively (by this process, a live
+/// ancestor in `AIGIT_LOCKS`, or another process), without creating the file.
+/// Probes with a shared lock so concurrent probes never report each other as busy.
+fn exclusive_locked(path: &Path) -> bool {
     if platform::check_not_held(path).is_err() {
         return true;
     }
     let file = File::options()
         .read(true)
-        .write(true)
         .open(path)
-        .or_else(|_| File::open(path));
-    let Ok(file) = file else {
-        return false;
-    };
-    matches!(try_take(&file), Ok(false))
-}
-
-/// Whether `name`'s per-subscriber lock is currently held (without creating files).
-pub(crate) fn is_busy(data_dir: &Path, name: &str) -> bool {
-    file_locked(&lock_path(data_dir, name))
-}
-
-/// Whether `<data_dir>/event.lock` exists and is held exclusively (e.g. by a
-/// pre-upgrade `plugin run` or `aigit init --upgrade`), without creating files.
-/// Returns `false` when other new `plugin run` processes only hold shared locks.
-pub(crate) fn legacy_exclusive_busy(data_dir: &Path) -> bool {
-    let path = data_dir.join(LEGACY_LOCK);
-    if platform::check_not_held(&path).is_err() {
-        return true;
-    }
-    let file = File::options()
-        .read(true)
-        .open(&path)
-        .or_else(|_| File::options().write(true).open(&path));
+        .or_else(|_| File::options().write(true).open(path));
     let Ok(file) = file else {
         return false;
     };
@@ -154,6 +133,18 @@ pub(crate) fn legacy_exclusive_busy(data_dir: &Path) -> bool {
         file.try_lock_shared(),
         Err(std::fs::TryLockError::WouldBlock)
     )
+}
+
+/// Whether `name`'s per-subscriber lock is currently held (without creating files).
+pub(crate) fn is_busy(data_dir: &Path, name: &str) -> bool {
+    exclusive_locked(&lock_path(data_dir, name))
+}
+
+/// Whether `<data_dir>/event.lock` exists and is held exclusively (e.g. by a
+/// pre-upgrade `plugin run` or `aigit init --upgrade`), without creating files.
+/// Returns `false` when other new `plugin run` processes only hold shared locks.
+pub(crate) fn legacy_exclusive_busy(data_dir: &Path) -> bool {
+    exclusive_locked(&data_dir.join(LEGACY_LOCK))
 }
 
 /// Fast pre-`prepare()` busy check for `aigit plugin run`: returns `true` when
@@ -269,6 +260,46 @@ mod tests {
         assert!(legacy_exclusive_busy(&dir));
         assert!(SharedEventLock::try_take(&dir).unwrap().is_none());
         drop(probe_ex);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_busy_uses_shared_probe_so_concurrent_probes_never_false_busy() {
+        let dir = std::env::temp_dir().join(format!(
+            "aigit-sub-probe-{}-{}",
+            std::process::id(),
+            platform::now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(LOCKS_DIR)).unwrap();
+        let path = lock_path(&dir, "watch");
+
+        // Missing file is idle and never created by probe.
+        assert!(!is_busy(&dir, "watch"));
+        assert!(!path.exists());
+
+        // A concurrent shared probe must NOT cause a false busy.
+        let shared_probe = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        shared_probe.lock_shared().unwrap();
+        assert!(
+            !is_busy(&dir, "watch"),
+            "concurrent shared probe must not falsely report subscriber busy"
+        );
+        drop(shared_probe);
+
+        // An exclusive subscriber lock holder MUST report busy.
+        let holder = File::options().read(true).write(true).open(&path).unwrap();
+        holder.lock().unwrap();
+        assert!(is_busy(&dir, "watch"));
+        drop(holder);
+        assert!(!is_busy(&dir, "watch"));
 
         let _ = fs::remove_dir_all(&dir);
     }
