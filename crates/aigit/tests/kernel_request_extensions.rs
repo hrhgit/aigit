@@ -482,9 +482,32 @@ fn warnings_present_on_refresh_error_and_omitted_when_clean() {
     let mut out2 = String::new();
     stdout.read_line(&mut out2).unwrap();
     let ans2: Value = serde_json::from_str(&out2).unwrap();
+    // The errorpoint is still active. The pending comparison really fails
+    // again. Exactly one new warning must be returned, not the first batch.
+    assert_eq!(
+        ans2["warnings"],
+        json!(["没能重算冲突：测试用冲突重算错误"]),
+        "{ans2}"
+    );
+
+    // A separate healthy request finishes the outstanding comparison.
+    // Read again through the same stream to rule out leaked warnings.
+    let recovered = lab.request(json!({"op": "main"}));
+    assert_eq!(recovered.code, 0, "{}", recovered.out);
     assert!(
-        ans2.get("warnings").is_none(),
-        "line 2 must not inherit line 1 warnings: {ans2}"
+        recovered.json.get("warnings").is_none(),
+        "{}",
+        recovered.out
+    );
+    writeln!(stdin, "{line2}").unwrap();
+    stdin.flush().unwrap();
+    let mut out3 = String::new();
+    stdout.read_line(&mut out3).unwrap();
+    let ans3: Value = serde_json::from_str(&out3).unwrap();
+    assert_eq!(ans3["ok"], true, "{ans3}");
+    assert!(
+        ans3.get("warnings").is_none(),
+        "cleared warning leaked: {ans3}"
     );
 
     drop(stdin);
