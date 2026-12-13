@@ -6,7 +6,7 @@ import sys
 
 from . import HOST_ID, PROTOCOL_VERSION, SCOPES, SUPPORTED_HOOKS, WAKE_CAPS
 from .hook_command import classify_command
-from .json_wire import encode_json_line, is_v1, read_regular_bytes, read_stdin_json, strict_json_loads, write_all_bytes
+from .strict_json import encode_json_line, is_v1, read_regular_bytes, read_stdin_json, strict_json_loads, write_all_bytes
 
 SETTINGS_REL = os.path.join(".claude", "settings.json")
 LOCAL_SETTINGS_REL = os.path.join(".claude", "settings.local.json")

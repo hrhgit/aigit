@@ -8,7 +8,7 @@ safe, never modifies user files, and never uploads raw metadata.
 import os
 import stat
 
-from .json_wire import is_strict_int, read_regular_bytes, strict_json_loads
+from .strict_json import is_strict_int, read_regular_bytes, strict_json_loads
 
 LINEAGE_META_MAX_BYTES = 64 * 1024
 

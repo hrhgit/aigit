@@ -17,6 +17,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -406,6 +407,79 @@ class ClaudeHostUnitTests(unittest.TestCase):
             self.assertEqual(r.stdout, "")
             self.assertEqual(r.stderr, "")
         self.assertFalse(trap_log.exists(), "ordinary PreToolUse must launch 0 base processes")
+
+    def test_pre_tool_fast_path_skips_heavy_modules_and_keeps_strict_checks(self):
+        forbidden = {
+            "claude_host.setup_check",
+            "claude_host.hook_command",
+            "claude_host.lineage",
+            "claude_host.json_wire",
+        }
+        trap_env, trap_log = self._trap_env()
+        fast_cases = (
+            (
+                ["hook", "PreToolUse"],
+                {"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.wd), "tool_name": "Edit", "tool_input": {"file_path": "src/a.rs"}},
+            ),
+            (
+                ["hook", "PreToolUse"],
+                {
+                    "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.wd),
+                    "agent_id": "sub-fast", "transcript_path": str(self.tmp / "s1.jsonl"),
+                    "tool_name": "Edit", "tool_input": {"file_path": "src/a.rs"},
+                },
+            ),
+            (
+                ["hook"],
+                {"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.wd), "tool_name": "Edit", "tool_input": {"file_path": "src/a.rs"}},
+            ),
+        )
+        for cli_args, payload in fast_cases:
+            r = run_cmd([sys.executable, "-S", "-X", "importtime", str(ADAPTER), *cli_args], self.wd, trap_env, json.dumps(payload))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, "")
+            imported = {
+                ln.split("|", 2)[2].strip()
+                for ln in r.stderr.splitlines()
+                if ln.startswith("import time:") and ln.count("|") >= 2
+            }
+            self.assertIn("claude_host.hooks", imported)
+            self.assertIn("claude_host.strict_json", imported)
+            self.assertEqual(imported & forbidden, set(), f"unexpected heavy imports for {cli_args}: {sorted(imported & forbidden)}")
+        self.assertFalse(trap_log.exists(), "ordinary Edit PreToolUse must launch 0 base processes")
+
+        # Strict validation (dup key, NaN, >4 MiB cap, bad field types, bad cwd/session) still rejects on Edit fast path
+        oversized = '{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Edit","tool_input":{"file_path":"a.rs","pad":"' + ("x" * (4 * 1024 * 1024 + 64)) + '"}}'
+        bad_inputs = (
+            '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_name":"Edit","tool_input":{"file_path":"a.rs"}}',
+            '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"a.rs","n":NaN}}',
+            oversized,
+            json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.wd), "tool_name": "Edit", "tool_input": {"file_path": 123}}),
+            json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": "relative/dir", "tool_name": "Edit", "tool_input": {"file_path": "a.rs"}}),
+            json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1\ns2", "cwd": str(self.wd), "tool_name": "Edit", "tool_input": {"file_path": "a.rs"}}),
+        )
+        for idx, raw in enumerate(bad_inputs):
+            rb = run_cmd([str(ADAPTER), "hook", "PreToolUse"], self.wd, trap_env, raw)
+            self.assertNotEqual(rb.returncode, 0, f"bad_inputs[{idx}] must be rejected")
+            self.assertEqual(rb.stdout, "")
+        self.assertFalse(trap_log.exists(), "invalid Edit PreToolUse must reject without launching base")
+
+        # Non-short-circuit PreToolUse (Write, Bash, background Edit, Monitor) must still reach base
+        mock_env, log_path = self._mock_env({"ack": False, "reply": {"kind": "nothing"}})
+        for tool_name, tool_input in (
+            ("Write", {"file_path": "src/a.rs", "content": "hi"}),
+            ("Bash", {"command": "echo hi"}),
+            ("Edit", {"file_path": "src/a.rs", "run_in_background": True}),
+            ("Monitor", {"command": "tail -f log"}),
+        ):
+            if log_path.exists():
+                log_path.unlink()
+            rp = run_cmd(
+                [str(ADAPTER), "hook", "PreToolUse"], self.wd, mock_env,
+                json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.wd), "tool_name": tool_name, "tool_input": tool_input}),
+            )
+            self.assertEqual(rp.returncode, 0, f"{tool_name}: {rp.stderr}")
+            self.assertEqual(len(self._read_logs(log_path)), 1, f"{tool_name} must reach base")
 
     def test_tool_details_subagent_symlink_and_wake_refusal(self):
         env, log_path = self._mock_env({"ack": False, "reply": {"kind": "nothing"}})

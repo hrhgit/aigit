@@ -1,12 +1,10 @@
 """Claude Code hook payload translation (9 hooks -> v1) and native reply rendering."""
 
 import os
-import shutil
 import sys
 
 from . import HOOK_MOMENTS, HOST_ID, PROTOCOL_VERSION, WAKE_CAPS
-from .json_wire import encode_json_line, exchange_with_base, is_strict_int, read_stdin_json
-from .lineage import resolve_claude_lineage
+from .strict_json import encode_json_line, is_strict_int, read_stdin_json
 
 FOREGROUND_HOLD_TOOLS = frozenset({"Bash", "PowerShell", "MultiEdit", "REPL"})
 BACKGROUND_TOOLS = frozenset({"Monitor"})
@@ -450,6 +448,7 @@ def locate_agent_bin() -> str | None:
     override = os.environ.get("AIGIT_AGENT_BIN", "").strip()
     if override:
         return override
+    import shutil
     found = shutil.which("aigit-agent")
     if found:
         return found
@@ -461,7 +460,7 @@ def locate_agent_bin() -> str | None:
     return None
 
 
-def cmd_hook(args: list[str], self_program: str) -> int:
+def cmd_hook(args: list[str], resolve_self_path) -> int:
     if len(args) > 1:
         sys.stderr.write("用法：aigit-agent-claude-code hook [<HookEventName>]\n")
         return 2
@@ -483,12 +482,18 @@ def cmd_hook(args: list[str], self_program: str) -> int:
     if not agent_bin:
         sys.stderr.write(f"{HOST_ID}: 找不到 aigit-agent 可执行文件\n")
         return 1
+
+    def _lookup_lineage(_query: dict) -> dict | None:
+        from .lineage import resolve_claude_lineage
+        return resolve_claude_lineage(payload)
+
     lookup_handlers = (
-        {"lineage": lambda _query: resolve_claude_lineage(payload)}
+        {"lineage": _lookup_lineage}
         if "lineage" in req.get("lookups", ())
         else None
     )
+    from .json_wire import exchange_with_base
     return exchange_with_base(
-        agent_bin, self_program, workdir, hook_name, req,
+        agent_bin, resolve_self_path(), workdir, hook_name, req,
         render_claude_reply, lookup_handlers=lookup_handlers,
     )

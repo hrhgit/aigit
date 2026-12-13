@@ -9,17 +9,12 @@ Subcommands:
 """
 
 import os
-import shutil
 import sys
 
 sys.dont_write_bytecode = True
 _LIB_DIR = os.path.dirname(os.path.realpath(__file__))
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
-
-from claude_host import HOST_ID
-from claude_host.hooks import cmd_hook
-from claude_host.setup_check import cmd_setup, cmd_wake
 
 
 def resolve_self_path() -> str:
@@ -28,6 +23,7 @@ def resolve_self_path() -> str:
         return argv0
     if os.path.sep in argv0 or (os.path.altsep and os.path.altsep in argv0):
         return os.path.abspath(argv0)
+    import shutil
     found = shutil.which(argv0)
     return os.path.abspath(found) if found else os.path.abspath(argv0)
 
@@ -43,11 +39,15 @@ def main() -> int:
         )
         return 0
     if args[0] == "setup":
+        from claude_host.setup_check import cmd_setup
         return cmd_setup(args[1:])
     if args[0] == "hook":
-        return cmd_hook(args[1:], resolve_self_path())
+        from claude_host.hooks import cmd_hook
+        return cmd_hook(args[1:], resolve_self_path)
     if args[0] == "wake":
+        from claude_host.setup_check import cmd_wake
         return cmd_wake(args[1:])
+    from claude_host import HOST_ID
     sys.stderr.write(f"{HOST_ID}: 不支持的子命令：{args[0]!r}\n")
     return 2
 

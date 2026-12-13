@@ -15,7 +15,8 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 | 路径 | 用途 |
 |---|---|
 | `aigit-agent-claude-code` | 可执行入口（`chmod +x`），调度 `setup`、`hook`、`wake` |
-| `claude_host/json_wire.py` | 严格 JSON（拒重复键与 `NaN`/`Infinity`）、普通文件限时安全读取、双向查询循环、进程组强杀与回执确认 |
+| `claude_host/strict_json.py` | 严格 JSON（拒重复键与 `NaN`/`Infinity`）、4 MiB 上限读取与普通文件安全读取（供快路径与各模块共用） |
+| `claude_host/json_wire.py` | 按需加载的底座管道双向查询循环、超时、进程组强杀与回执确认 |
 | `claude_host/lineage.py` | 按需读取同会话子任务 `agent-<id>.meta.json`（上限 64 KiB、拒软链与特殊文件、不上传原始元数据） |
 | `claude_host/hooks.py` | 9 个 Claude Code hook 译为 v1 请求（有子任务时声明 `lookups:["lineage"]`）、普通 `PreToolUse` 短路与原生回复渲染 |
 | `claude_host/setup_check.py` | 合并核对项目与本地设置，只读 `setup` 与 `wake=false` |
