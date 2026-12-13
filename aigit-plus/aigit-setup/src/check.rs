@@ -55,6 +55,8 @@ pub struct PluginCheck {
 #[derive(Debug, Clone, Serialize)]
 pub struct HostDirCheck {
     pub dir: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub active_scopes: Vec<&'static str>,
     pub installed: bool,
     pub outdated: bool,
     pub ok: bool,
@@ -69,6 +71,9 @@ pub struct HostCheck {
     pub supports_project: bool,
     pub installed: bool,
     pub scope: Option<String>,
+    /// 探测到的启用范围。多目录时取并集，单个目录以 dirs 为准。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub active_scopes: Vec<&'static str>,
     pub ok: bool,
     pub note: Option<String>,
     pub problem: Option<String>,
@@ -390,6 +395,22 @@ fn check_dir_hook(
     Ok((Some(false), Some(msg), Some(hint)))
 }
 
+fn active_scopes(inspections: &[HostInspection]) -> Vec<&'static str> {
+    [
+        ("project", inspections.iter().any(|i| i.project_installed)),
+        ("local", inspections.iter().any(|i| i.local_installed)),
+        (
+            "global",
+            inspections
+                .iter()
+                .any(|i| i.global_installed && !i.global_disabled),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, active)| active.then_some(name))
+    .collect()
+}
+
 fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: bool) -> HostCheck {
     let host = probed.single.host;
     if global || !host.supports_project() || workdirs.is_empty() {
@@ -410,6 +431,7 @@ fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: 
         }
         dirs.push(HostDirCheck {
             dir: dir_str,
+            active_scopes: active_scopes(std::slice::from_ref(insp)),
             installed: ready,
             outdated: insp.project_outdated,
             ok: ready,
@@ -448,6 +470,7 @@ fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: 
         supports_project: true,
         installed: all_ok,
         scope,
+        active_scopes: active_scopes(&probed.per_dir),
         ok: all_ok,
         note: None,
         problem,
@@ -580,6 +603,7 @@ fn build_host_check(
         supports_project: insp.host.supports_project(),
         installed,
         scope,
+        active_scopes: active_scopes(std::slice::from_ref(insp)),
         ok,
         note,
         problem,

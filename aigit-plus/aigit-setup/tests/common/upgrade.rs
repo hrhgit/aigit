@@ -86,6 +86,7 @@ impl UpgradeEnv {
         cmd.args(args)
             .current_dir(dir)
             .env("HOME", &self.repo.root)
+            .env("CLAUDE_CONFIG_DIR", self.repo.root.join(".claude"))
             .env("XDG_CONFIG_HOME", self.repo.root.join(".config"))
             .env("GIT_CONFIG_GLOBAL", &self.repo.gitconfig)
             .env("GIT_CONFIG_NOSYSTEM", "1")

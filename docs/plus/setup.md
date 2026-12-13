@@ -49,12 +49,15 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `agy`、`dsh`），并按顺序查找宿主插件包 `hosts/<家>/`（四家包名与 `displayName` 均为
 `aigit-agent`，市场名均为 `aigit`）：
 
-1. 当前程序旁边的 `../hosts/<家>/`（安装包布局，兼容符号链接后的真实路径）；
+1. 当前程序所在发行包的 `../hosts/<家>/`。通过 `current/bin` 启动且安装根目录指向同一份发行包时，传给宿主的包路径保留 `current`，便于升级和退回。只链接了一个可执行文件时，以实际程序所在的发行包为准。
 2. 源码仓库里的 `aigit-plus/aigit-agent/hosts/<家>/`。
 
 两处都找不到且需要安装该宿主时，停下报错并列出已查找路径。用户另行登记的额外宿主（`aigit-agent.host.<id>.path`）
-不在这份名单里，由底座 `aigit-agent host setup` 一次批量接入，见 [额外宿主](setup-extra-hosts.md)。**默认只改本仓库，不碰用户全局配置**；
-修改用户全局必须显式加 `--global`，执行前在终端明示将改动的文件：
+不在这份名单里，由底座 `aigit-agent host setup` 一次批量接入，见 [额外宿主](setup-extra-hosts.md)。**默认只启用本仓库的 hook**。Claude Code 自己还可能在用户目录登记本地市场。已经启用的插件会跳过安装，`setup` 不会重写旧市场登记，也不能保证客户端刷新缓存。
+
+`--check --json` 的 `hosts[].scope` 沿用本次检查的判断。`active_scopes` 列出探测到的启用范围，可能包括 `project`、`local` 和 `global`。多目录检查时顶层取并集，各目录看 `dirs[].active_scopes`。没探测到启用范围时省略该字段。多个范围同时启用并不能证明客户端执行了几次 hook。
+
+全局启用必须显式加 `--global`，执行前在终端明示将改动的文件。
 
 | 宿主 | 默认（本仓库） | `--global`（用户全局） |
 |---|---|---|

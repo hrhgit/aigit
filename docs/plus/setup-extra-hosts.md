@@ -9,7 +9,7 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 ```
 
 - `<id>` 只能是小写 `[a-z][a-z0-9-]{0,47}`，不能用内置四家的名字。
-- `setup` 用一次 `git config --local --get-regexp` 读出有哪些 `<id>`，只用来判断有没有额外宿主、要等哪几家的结果。程序路径对不对、程序还在不在，由底座核对。
+- `setup` 和底座共用[登记读取规则](../../aigit-plus/aigit-agent/host-kit/src/lib.rs)。`setup` 一次读取仓库登记，按登记顺序汇总，底座核对程序是否存在且可执行。同一名字有多个路径就报告重复登记，`--check` 的 `program` 留空，不选最后一条。
 - 没有登记时不起底座，也不多出步骤；JSON、预演和检查都和原来一样。
 - 安装、卸载额外宿主的原生 hook 都不改这条登记，也不动别的宿主。整套 `--remove` 也保留登记。
 
@@ -39,6 +39,8 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 - 只读的 `plan`、`remove_plan` 里，`changed` 表示“将改变”，`installed` 是当前状态。
 
 ## 步骤与 JSON
+
+额外宿主只核对请求的范围。`hosts[].active_scopes` 和 `dirs[].active_scopes` 仅在该范围探测到已安装时列出它。适配器声明的 `scopes` 表示支持的范围，不能据此推断另一范围也启用了。
 
 - 安装、预演、卸载各多一步，`id` 为 `extra-hosts`，`kind` 为 `extra_hosts`（卸载时为 `extra_hosts_uninstall`）。这一步的 `extra_hosts[]` 照原样列出每家的结果（`id`、`ok`、`message`、`items[]`，以及适配器/底座返回时的可选字段 `scopes`、`affects`），`note` 是一行一家的汇总。
 - 影响范围披露（`steps[].affects` 与终端输出）：优先使用适配器明确声明的 `affects` 路径（多宿主时按 `<id>：<路径>` 标注）。加 `--global` 实跑安装或卸载（含 `--host <id>`）时，调用底座前会先在终端明示 `即将修改用户全局配置（…）：由外部宿主适配器自行管理（具体路径以适配器返回为准，可先用 --dry-run 预览）`，执行后若有实际改动也在步骤下方渲染 `影响：…`；`--global` 预演（`--dry-run` / `--remove --dry-run`）在计划变更时渲染 `影响：…` 且严格只读。未返回 `affects` 的旧包或旧底座在 `--global` 下只如实写明 `用户全局配置（<id> 未声明具体路径）`（多宿主为 `<id>：用户全局配置（未声明具体路径）`），绝不凭空捏造路径。

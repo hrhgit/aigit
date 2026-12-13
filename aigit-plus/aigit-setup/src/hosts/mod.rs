@@ -135,15 +135,20 @@ pub fn find_package(
         }
     };
     let name = host.as_str();
-    if let Ok(exe) = std::env::current_exe().map(platform::strip_verbatim) {
-        add_release_host_candidate(&exe, name, &mut push_unique);
-        if let Ok(canon) = std::fs::canonicalize(&exe).map(platform::strip_verbatim)
-            && canon != exe
-        {
-            add_release_host_candidate(&canon, name, &mut push_unique);
-        }
+    let real = std::env::current_exe()
+        .ok()
+        .map(|exe| platform::strip_verbatim(std::fs::canonicalize(&exe).unwrap_or(exe)));
+    if let Some(root) = real.as_deref().and_then(install_root) {
+        // 市场会记住传给它的路径。只有整个安装根目录指向同一份发行包，
+        // 才保留 current 入口。单独链接一个程序不能换掉旁边的宿主包。
+        let invoked = crate::program::self_exe();
+        let stable = invoked.as_deref().and_then(install_root).filter(|p| {
+            *p == root
+                || std::fs::canonicalize(p).is_ok_and(|dir| platform::strip_verbatim(dir) == root)
+        });
+        push_unique(stable.unwrap_or(root).join("hosts").join(name));
     }
-    if let Some(root) = repo_root {
+    if let Some(root) = repo_root.and_then(|p| std::path::absolute(p).ok()) {
         push_unique(
             root.join("aigit-plus")
                 .join("aigit-agent")
@@ -151,32 +156,20 @@ pub fn find_package(
                 .join(name),
         );
     }
-    if let Ok(exe) = std::env::current_exe().map(platform::strip_verbatim) {
-        add_source_ancestors(&exe, name, &mut push_unique);
-        if let Ok(canon) = std::fs::canonicalize(&exe).map(platform::strip_verbatim)
-            && canon != exe
-        {
-            add_source_ancestors(&canon, name, &mut push_unique);
-        }
+    if let Some(exe) = &real {
+        add_source_ancestors(exe, name, &mut push_unique);
     }
     let manifest = host.manifest_rel();
     for dir in &candidates {
         if dir.join(manifest).is_file() {
-            let resolved = std::fs::canonicalize(dir)
-                .map(platform::strip_verbatim)
-                .unwrap_or_else(|_| platform::strip_verbatim(dir.clone()));
-            return Ok(resolved);
+            return Ok(platform::strip_verbatim(dir.clone()));
         }
     }
     Err(candidates)
 }
 
-fn add_release_host_candidate(exe: &Path, name: &str, push: &mut impl FnMut(PathBuf)) {
-    if let Some(bin_dir) = exe.parent()
-        && let Some(root) = bin_dir.parent()
-    {
-        push(root.join("hosts").join(name));
-    }
+fn install_root(exe: &Path) -> Option<&Path> {
+    exe.parent()?.parent()
 }
 
 fn add_source_ancestors(exe: &Path, name: &str, push: &mut impl FnMut(PathBuf)) {

@@ -309,6 +309,12 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
             _ => "未接入".into(),
         };
         let mut line = format!("  [{tag}] 宿主 {}：{state}", h.name);
+        if h.active_scopes.len() > 1 {
+            line.push_str(&format!(
+                "（检测到的启用范围 {}）",
+                h.active_scopes.join("、")
+            ));
+        }
         if h.dirs.len() > 1 {
             let ready = h.dirs.iter().filter(|d| d.ok).count();
             line.push_str(&format!("（{ready}/{} 个目录）", h.dirs.len()));

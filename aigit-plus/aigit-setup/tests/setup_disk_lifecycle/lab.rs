@@ -21,74 +21,7 @@ pub const TAG_LINE: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 const USER_GLOBAL_CLAUDE: &str = "{\"theme\":\"solarized\",\"keepGlobal\":true}\n";
 
-/// 基于 Python 3 JSON 合并/移除的假 `claude` CLI：
-/// 精确模拟真实宿主仅增删 `enabledPlugins["aigit-agent@aigit"]`、保留其余键并支持重复装卸。
-const JSON_MERGING_CLAUDE: &str = r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-sub1 = args[0] if len(args) > 0 else ""
-sub2 = args[1] if len(args) > 1 else ""
-pid = "aigit-agent@aigit"
-
-def scope_arg():
-    scope = "user"
-    for i, a in enumerate(args):
-        if a == "--scope" and i + 1 < len(args):
-            scope = args[i + 1]
-    return scope
-
-def load_obj(path: Path) -> dict:
-    if not path.is_file():
-        return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return data if isinstance(data, dict) else {}
-
-def cfg_path(scope: str) -> Path:
-    if scope == "project":
-        return Path(".claude/settings.json")
-    base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
-    return Path(base) / "settings.json"
-
-if sub1 == "plugin" and sub2 == "list":
-    out = []
-    proj = cfg_path("project")
-    if load_obj(proj).get("enabledPlugins", {}).get(pid) is True:
-        out.append({"id": pid, "scope": "project", "enabled": True, "projectPath": os.getcwd()})
-    user = cfg_path("user")
-    if load_obj(user).get("enabledPlugins", {}).get(pid) is True:
-        out.append({"id": pid, "scope": "user", "enabled": True})
-    print(json.dumps(out))
-    sys.exit(0)
-
-if sub1 == "plugin" and sub2 == "install":
-    p = cfg_path(scope_arg())
-    p.parent.mkdir(parents=True, exist_ok=True)
-    obj = load_obj(p)
-    ep = obj.get("enabledPlugins")
-    if not isinstance(ep, dict):
-        ep = {}
-    ep[pid] = True
-    obj["enabledPlugins"] = ep
-    p.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
-    print('{"outcome":"ok"}')
-    sys.exit(0)
-
-if sub1 == "plugin" and sub2 == "uninstall":
-    p = cfg_path(scope_arg())
-    if p.is_file():
-        obj = load_obj(p)
-        ep = obj.get("enabledPlugins")
-        if isinstance(ep, dict):
-            ep.pop(pid, None)
-            obj["enabledPlugins"] = ep
-        p.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
-    print('{"outcome":"ok"}')
-    sys.exit(0)
-
-sys.exit(1)
-"#;
+const JSON_MERGING_CLAUDE: &str = include_str!("../common/claude.py");
 
 const FAKE_AGY: &str = "#!/bin/sh\necho '[]'\n";
 

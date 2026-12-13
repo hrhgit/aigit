@@ -432,6 +432,7 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
         .iter()
         .map(|i| HostDirCheck {
             dir: i.dir.clone(),
+            active_scopes: i.installed.then_some(scope.as_str()).into_iter().collect(),
             installed: i.installed,
             outdated: false,
             ok: i.installed,
@@ -463,6 +464,7 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
         package: None,
         supports_project: h.supports_project(scope),
         installed,
+        active_scopes: any.then_some(scope.as_str()).into_iter().collect(),
         scope: if installed {
             Some(scope.as_str().into())
         } else if any {
