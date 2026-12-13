@@ -242,12 +242,6 @@ fn has_follow_command(center: &Center, targets: &[Worktree]) -> bool {
     })
 }
 
-/// Whether a walk may hand files to an outside `followCommand` (any work
-/// directory, the main checkout included).
-pub(super) fn follow_configured(center: &Center) -> bool {
-    worktree::list(center).is_ok_and(|all| has_follow_command(center, &all))
-}
-
 fn spread_non_main_batch(
     center: &Center,
     targets: Vec<Worktree>,

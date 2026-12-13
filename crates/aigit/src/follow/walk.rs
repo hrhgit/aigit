@@ -11,7 +11,6 @@ use super::progress::{
 use super::spread::{self, enlisted_gitdirs};
 use crate::center::Center;
 use crate::mirror::{self, AlignMode, AlignResult};
-use crate::plugin;
 use crate::workdir;
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
@@ -104,7 +103,6 @@ impl Walker {
             }
             return Ok(None);
         };
-        hand_events_before_follow(center);
         let aligned = self.first_align(center);
         let mut pass = self.spread_loop(center, &turn, recheck, aligned);
         pass.close_busy = workdir::close_done_at_main(center, true).unwrap_or_default();
@@ -235,18 +233,6 @@ fn align_after_batch(center: &Center) -> AlignResult {
             AlignResult::default()
         }
     }
-}
-
-/// A `followCommand` may take long, and `on-event` programs need not wait
-/// for it: hand events over before the walk can call one. Without one,
-/// the command that kicked this walk leaves delivery to its exit, so
-/// programs see the directories already followed.
-fn hand_events_before_follow(center: &Center) {
-    let names = plugin::on_event_names(center).unwrap_or_default();
-    if names.is_empty() || !spread::follow_configured(center) {
-        return;
-    }
-    plugin::kick(center, &names, None, true, false);
 }
 
 /// What the post-release recheck found for the walk.

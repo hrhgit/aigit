@@ -15,6 +15,7 @@ use super::write::FinalizeOutcome;
 use crate::center::Center;
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
+use crate::plugin;
 use crate::plugin::exec::{self, Called, Places};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::MAIN;
@@ -232,6 +233,11 @@ impl WorkDir {
         });
         self.state.following = Some(run);
         self.save()?;
+        // An external program can wait on a subscriber. Hand over pending
+        // events at the actual call site, including the main checkout during
+        // initial branch alignment, before the walk has even started.
+        let names = plugin::on_event_names(center).unwrap_or_default();
+        plugin::kick(center, &names, None, true, false);
         let limit = center.git.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
         exec::sweep(
             &center.dir,

@@ -3,7 +3,7 @@
 mod path;
 mod wait;
 pub use path::test_path;
-pub use wait::{WAIT_LIMIT, next_second, wait_child_output};
+pub use wait::{WAIT_LIMIT, next_second, wait_child_output, wait_locks_free};
 
 use serde_json::Value;
 use std::fmt;

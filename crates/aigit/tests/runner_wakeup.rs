@@ -1,4 +1,6 @@
 mod common;
+#[path = "runner_wakeup/slow_follow_events.rs"]
+mod slow_follow_events;
 
 use common::{Lab, write_exec};
 use serde_json::{Value, json};
@@ -9,17 +11,22 @@ fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
 }
 
-fn runner_lock_free(lab: &Lab) -> bool {
-    let path = lab.data().join("runner.lock");
+fn lock_free(lab: &Lab, name: &str) -> bool {
+    let path = lab.data().join(name);
     let Ok(file) = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(path)
     else {
         return false;
     };
     file.try_lock().is_ok()
+}
+
+fn runner_lock_free(lab: &Lab) -> bool {
+    lock_free(lab, "runner.lock")
 }
 
 fn run_enqueue_wakeup_rounds(tag: &str, rounds: usize) {
@@ -350,19 +357,17 @@ git diff --binary "$old" "$new" -- $paths | git apply
 /// waited for must happen before it does.
 fn before_follow_returns(lab: &Lab, gate: &Path, what: &str, mut done: impl FnMut() -> bool) {
     lab.wait_until(what, || {
-        if done() {
-            return true;
-        }
+        let ready = done();
         assert!(
             !gate.join("returned").exists(),
             "{what}: only after followCommand returned"
         );
-        false
+        ready
     });
 }
 
 // 12. 问检查的处理程序同一时刻只有一个，它只管问检查：一个目录的外部跟随停在屏障时，
-//     另一条要检查的请求照样先问、先落地；之前那次落地的事件也已送到，不等跟随做完。
+//     另一条要检查的请求照样先问、先落地；两次落地的事件也各自送到，不等跟随做完。
 //     放开以后那个目录跟上两次落地。
 #[test]
 fn a_slow_follow_command_holds_up_neither_the_next_check_nor_events() {
@@ -376,24 +381,50 @@ fn a_slow_follow_command_holds_up_neither_the_next_check_nor_events() {
     let gate = lab.root.join("gate");
     slow_follow(&lab, &w3, &gate, "");
     lab.write(&w1, "a.txt", "a\n");
-    lab.quiet(&w1, &["land", "--no-wait"]);
+    let e1 = lab.quiet(&w1, &["land", "--no-wait"])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
 
     std::thread::scope(|s| {
         let runner = s.spawn(|| lab.run(&repo, &["queue", "run"], &[], None));
+        let release = slow_follow_events::ReleaseGate(&gate);
         lab.wait_until("the walk to stop in w3's followCommand", || {
             gate.join("started").exists()
         });
-        before_follow_returns(&lab, &gate, "the landing's event handed over", || {
-            fs::read_to_string(&got).is_ok_and(|t| t.contains("\"landed\""))
+        let ent1 = lab.entry(e1);
+        assert_eq!(ent1["state"], "landed", "{ent1}");
+        let c1 = ent1["candidate"].as_str().unwrap().to_string();
+        before_follow_returns(&lab, &gate, "the first landing's event handed over", || {
+            slow_follow_events::landed_event_received(&got, e1, &c1)
         });
+        before_follow_returns(
+            &lab,
+            &gate,
+            "the first event delivery finishes before the second landing",
+            || slow_follow_events::event_locks_free(&lab),
+        );
         lab.write(&w2, "b.txt", "b\n");
         let e2 = lab.ok(&w2, &["land", "--no-wait"])["entry"]["entry"]
             .as_i64()
             .unwrap();
+        let mut c2 = String::new();
         before_follow_returns(&lab, &gate, "the second check asked and landed", || {
-            lab.entry(e2)["state"] == "landed"
+            let ent = lab.entry(e2);
+            if ent["state"] == "landed" {
+                c2 = ent["candidate"].as_str().unwrap().to_string();
+                true
+            } else {
+                false
+            }
         });
-        fs::write(gate.join("go"), "").unwrap();
+        assert_ne!(c2, c1);
+        before_follow_returns(
+            &lab,
+            &gate,
+            "the second landing's event handed over",
+            || slow_follow_events::landed_event_received(&got, e2, &c2),
+        );
+        drop(release);
         let r = runner.join().unwrap();
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     });

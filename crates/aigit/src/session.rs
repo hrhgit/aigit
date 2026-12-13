@@ -215,10 +215,9 @@ impl CenterSession {
         } else {
             None
         };
-        // When main just advanced with an empty queue and idle workdirs need
-        // `spread`, let the spread runner's own `finish()` spawn `plugin run`
-        // right after `spread` completes (while still initializing missing
-        // event cursors synchronously here).
+        // Only a newly spawned walk may take over event delivery. It hands
+        // off before any external follow command or on exit. A walk already
+        // in progress can be blocked inside a callback waiting for this event.
         let defer_events = need_runner
             && allow_runner
             && main

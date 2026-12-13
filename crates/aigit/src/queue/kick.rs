@@ -8,7 +8,8 @@ use std::path::Path;
 
 /// Start `aigit queue run` in the background unless `AIGIT_NO_RUNNER` is set or
 /// a runner already holds `lock`, the lock of the phase that has work.
-/// Returns whether a runner now works on that phase.
+/// Returns true only if this call started a runner. An existing walker may
+/// already be waiting in external code, past its last event handoff.
 ///
 /// Wakeups are never lost without a separate `.kick` file: every caller finishes
 /// its state mutation (queue write, main ref move, `spread_seen` delete, or
@@ -21,7 +22,7 @@ fn spawn_runner(common: &Path, data_dir: &Path, lock: &str) -> bool {
     let ready = || try_take(&lock_at(&data_dir.join(lock))?);
     match ready() {
         Ok(true) => {}
-        Ok(false) => return true,
+        Ok(false) => return false,
         Err(error) => {
             eprintln!("aigit: 没能检查队列处理程序的锁：{error}");
             return false;
@@ -60,8 +61,8 @@ pub(crate) fn probe_work(center: &Center, info: &MainInfo) -> bool {
 /// does not keep a new check from being asked, and a walk already under way
 /// looks again after letting go instead of a second process waiting for it.
 ///
-/// Returns `true` when the queue is empty (`info.wanted == 0`) and an
-/// active/freshly-started runner is only catching up idle work directories
+/// Returns `true` when the queue is empty (`info.wanted == 0`) and a
+/// newly started runner is only catching up idle work directories
 /// (`spread`), so `CenterSession::finish` can defer `plugin::kick` to that
 /// runner's exit instead of racing `on-event` plugins against `spread` (a
 /// walk that may call a `followCommand` hands events over before it).
@@ -79,8 +80,8 @@ pub(crate) fn kick_with(center: &Center, info: &MainInfo, queue_work: bool) -> b
         (false, WalkNeed::Spread | WalkNeed::AlignOnly) => follow::LOCK,
         (false, WalkNeed::None) => return false,
     };
-    let active = spawn_runner(&center.git.common, &center.dir, lock);
-    active && info.wanted == 0 && walk == WalkNeed::Spread
+    let started = spawn_runner(&center.git.common, &center.dir, lock);
+    started && info.wanted == 0 && walk == WalkNeed::Spread
 }
 
 /// Probe queue work (if any), re-read fresh main if a queue pass ran, and
