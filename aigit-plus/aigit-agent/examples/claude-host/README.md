@@ -17,14 +17,15 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 | `aigit-agent-claude-code` | 可执行入口（`chmod +x`），调度 `setup`、`hook`、`wake` |
 | `claude_host/json_wire.py` | 严格 JSON（拒重复键与 `NaN`/`Infinity`）、限时读写管道、进程组强杀与回执确认 |
 | `claude_host/hooks.py` | 9 个 Claude Code hook 译为 v1 单帧请求、普通 `PreToolUse` 短路与原生回复渲染 |
-| `claude_host/setup_check.py` | 项目级 `.claude/settings.json` 只读核对、零写入 `setup` 与 `wake=false` |
+| `claude_host/setup_check.py` | 合并核对项目与本地设置，只读 `setup` 与 `wake=false` |
+| `claude_host/hook_command.py` | 识别直接调用适配器的命令与参数，不执行配置中的命令 |
 | `test_claude_host.py` / `test_claude_setup.py` / `test_claude_wire_safety.py` | 不连接真实宿主的离线 Python 单元测试 |
 | `smoke.py` | 复制独立运行包到临时目录，对预构建二进制做双模式端到端烟测 |
 
 ## 边界与能力声明
 
 - **宿主标识与范围**：固定 `claude-code`，拒绝 `claude` 及 `scope=global`；声明 `scopes: ["project"]`、`wake: {"can_wake": false, "checks_idle": false}`；`aigit-agent hosts --json` 仍只列内置四家。
-- **只读核对、零写入、不谎报**：`setup` 绝不创建、修改或删除任何真实文件，仅只读核对每个目录的 `.claude/settings.json` 是否完整包含全部 9 个必需事件且命令指向已登记的**原样绝对路径**（保留用户配置与共存的内置 `claude` hook，不做通用配置解析）：
+- **只读核对、零写入、不谎报**：`setup` 绝不创建、修改或删除任何真实文件，合并核对每个目录的 `.claude/settings.json` 和 `.claude/settings.local.json`。9 个必需事件各须有一条覆盖整个事件的直接命令，指向登记的**原样绝对路径**。重复、局部匹配、带条件或禁用 hook 均报未完整安装。覆盖整个事件的 matcher 可省略，或写作 `""`、`*`、`.*`、`^.*$`。
   - 缺失或配置不完整（缺事件、旧路径、错 hook 参数或额外未支持事件）时：`plan`/`check` 如实报 `installed: false` 并给手动修复说明；`install` 明确返回 `ok: false`（绝不谎报 `installed: true`）。
   - 9 个事件仍存在或有残留条目时：`remove_plan` 报 `installed: true`，`remove` 返回 `ok: false`（绝不谎报已卸载），须先手动清理后再执行 `--remove`。
   - 符号链接、损坏 JSON、重复键、`NaN` 或畸形 `hooks` 结构时：所有 `setup` 操作均返回 `ok: false` 并给手动修复提示。
@@ -49,7 +50,7 @@ aigit -C "$REPO" setup --host claude-code --check --json
 
 # 4) 升级：原地替换（file_stamp 变化需新 SessionStart）或切到新目录并同步更新配置与登记
 
-# 5) 卸载：先手动移除 .claude/settings.json 中本插件条目，再执行 --remove 与撤登记
+# 5) 卸载：先手动移除两份设置中本插件的条目，再执行 --remove 与撤登记
 aigit -C "$REPO" setup --host claude-code --remove --json
 git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
 ```
