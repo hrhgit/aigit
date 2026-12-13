@@ -9,109 +9,20 @@ Runs strictly in temporary directories and an isolated HOME.
 import json
 import os
 import shutil
-import stat
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-DIR = Path(__file__).resolve().parent
-ADAPTER = DIR / "aigit-agent-demo"
-
-MOCK_AGENT_SCRIPT = """#!/usr/bin/env python3
-import json, os, sys
-
-log_path = os.environ["MOCK_AGENT_LOG"]
-cfg_path = os.environ["MOCK_AGENT_CFG"]
-with open(cfg_path, "r", encoding="utf-8") as fh:
-    cfg = json.load(fh)
-
-rec = {"argv": sys.argv[1:], "cwd": os.getcwd(), "lines": []}
-line1 = sys.stdin.readline()
-if line1:
-    rec["lines"].append(json.loads(line1))
-
-if cfg.get("error"):
-    resp = {"version": 1, "ok": False, "message": cfg["error"]}
-    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\\n")
-    sys.stdout.flush()
-    rec["outcome"] = "error"
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False) + "\\n")
-    sys.exit(1)
-
-ack = bool(cfg.get("ack", False))
-reply = cfg.get("reply", {"kind": "nothing"})
-first = {"version": 1, "ok": True, "reply": reply, "ack": ack}
-sys.stdout.write(json.dumps(first, ensure_ascii=False) + "\\n")
-sys.stdout.flush()
-
-if ack:
-    line2 = sys.stdin.readline()
-    if line2:
-        msg2 = json.loads(line2)
-        rec["lines"].append(msg2)
-        confirmed = msg2.get("version") == 1 and msg2.get("written") is True
-        rec["todo_preserved"] = not confirmed
-        second = {"version": 1, "ok": True, "confirmed": confirmed}
-        sys.stdout.write(json.dumps(second, ensure_ascii=False) + "\\n")
-        sys.stdout.flush()
-    else:
-        rec["eof_before_ack"] = True
-        rec["todo_preserved"] = True
-
-with open(log_path, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(rec, ensure_ascii=False) + "\\n")
-sys.exit(0)
-"""
-
-
-def make_env(home: Path, extra: dict | None = None) -> dict:
-    env = dict(os.environ)
-    for k in (
-        "AIGIT_AGENT", "AIGIT_AGENT_LOG", "AIGIT_AGENT_REPLY",
-        "AIGIT_EXE", "AIGIT_NO_RUNNER", "AIGIT_AGENT_BIN",
-        "AIGIT_DEMO_DROP_ACK", "AIGIT_DEMO_WAKE_OUTCOME", "AIGIT_DEMO_HOST_ID",
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    ):
-        env.pop(k, None)
-    env.update(
-        HOME=str(home),
-        XDG_CONFIG_HOME=str(home / ".config"),
-        GIT_CONFIG_GLOBAL=str(home / ".gitconfig"),
-        GIT_CONFIG_NOSYSTEM="1",
-    )
-    if extra:
-        env.update(extra)
-    return env
-
-
-def run_cmd(args, cwd: Path, env: dict, inp: str | None = None):
-    return subprocess.run(
-        args, cwd=str(cwd), env=env, input=inp,
-        capture_output=True, text=True, encoding="utf-8", timeout=20,
-    )
-
-
-def init_temp_repo(root: Path, env: dict) -> tuple[Path, Path]:
-    repo = root / "repo"
-    wt2 = root / "wt2"
-    (repo / "src").mkdir(parents=True)
-    for args in (
-        ["git", "init", "-q", "-b", "main"],
-        ["git", "config", "user.name", "demo-test"],
-        ["git", "config", "user.email", "demo@example.invalid"],
-    ):
-        subprocess.run(args, cwd=str(repo), env=env, check=True)
-    (repo / "src" / "a.txt").write_text("hello\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=str(repo), env=env, check=True)
-    subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), env=env, check=True)
-    subprocess.run(
-        ["git", "worktree", "add", "-q", "-b", "wt2", str(wt2)],
-        cwd=str(repo), env=env, check=True,
-    )
-    return repo, wt2
+from demo_test_support import (
+    ADAPTER,
+    call_setup,
+    init_temp_repo,
+    make_env,
+    read_jsonl,
+    run_cmd,
+    setup_mock_agent,
+)
 
 
 class DemoHostAdapterTests(unittest.TestCase):
@@ -124,34 +35,52 @@ class DemoHostAdapterTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _call_setup(self, req: dict, cwd: Path | None = None, extra_args=()):
-        res = run_cmd(
-            [str(ADAPTER), "setup", *extra_args],
-            cwd or self.tmp,
-            self.env,
-            json.dumps(req),
-        )
-        return res, json.loads(res.stdout)
+    def _call_setup(self, req: dict, cwd: Path | None = None, extra_args=(), adapter: Path = ADAPTER):
+        return call_setup(req, cwd or self.tmp, self.env, adapter=adapter, extra_args=extra_args)
 
-    def _setup_mock_agent(self, cfg: dict) -> tuple[Path, Path]:
-        mock_bin = self.tmp / "mock-aigit-agent"
-        log_path = self.tmp / "mock-agent.jsonl"
-        cfg_path = self.tmp / "mock-agent-cfg.json"
-        if log_path.exists():
-            log_path.unlink()
-        mock_bin.write_text(MOCK_AGENT_SCRIPT, encoding="utf-8")
-        mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-        return mock_bin, log_path
-
-    def _read_jsonl(self, path: Path) -> list[dict]:
-        if not path.exists():
-            return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    def _setup_mock_agent(self, cfg: dict) -> tuple[dict, Path]:
+        env, _, log_path = setup_mock_agent(self.tmp, self.home, cfg)
+        return env, log_path
 
     def test_adapter_exists_and_executable(self):
         self.assertTrue(ADAPTER.is_file(), f"missing adapter: {ADAPTER}")
         self.assertTrue(os.access(ADAPTER, os.X_OK), "adapter must be executable (chmod +x)")
+
+    def test_standalone_single_file_copy_runs_setup_hook_wake(self):
+        # External callers (offline_walkthrough.py, prune_demo_host) copy ONLY `aigit-agent-demo`.
+        ext_dir = self.tmp / "isolated-single-file"
+        ext_dir.mkdir()
+        standalone = ext_dir / "aigit-agent-demo"
+        shutil.copy2(ADAPTER, standalone)
+        self.assertEqual(list(ext_dir.iterdir()), [standalone])
+
+        repo, _ = init_temp_repo(self.tmp, self.env)
+        base = {"version": 1, "id": "demo", "scope": "project", "dirs": [str(repo)], "program": str(standalone)}
+        for op, want_installed in (("plan", False), ("install", True), ("check", True), ("remove", False)):
+            r, data = self._call_setup({**base, "op": op}, repo, adapter=standalone)
+            self.assertEqual(r.returncode, 0, f"{op}: {r.stderr}")
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["items"][0]["installed"], want_installed)
+
+        no_base_env = make_env(self.home, {"AIGIT_AGENT_BIN": str(self.tmp / "must-not-run")})
+        short_ev = {"hook": "before_tool", "session": "s1", "cwd": str(repo), "tool_name": "edit", "tool_input": {"path": "src/a.txt"}}
+        r_short = run_cmd([str(standalone), "hook", "before_tool"], repo, no_base_env, json.dumps(short_ev))
+        self.assertEqual(r_short.returncode, 0, r_short.stderr)
+        self.assertEqual(r_short.stdout, "")
+
+        env, log_path = self._setup_mock_agent({"ack": True, "reply": {"kind": "continue", "reason": "standalone ok"}})
+        turn_ev = {"hook": "turn_end", "session": "s1", "cwd": str(repo), "outcome": "normal", "background": False, "can_continue": True}
+        r_hook = run_cmd([str(standalone), "hook", "turn_end"], repo, env, json.dumps(turn_ev))
+        self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
+        self.assertEqual(json.loads(r_hook.stdout), {"action": "continue", "reason": "standalone ok"})
+        self.assertEqual(read_jsonl(log_path)[0]["argv"], ["host", "hook", "demo", str(standalone)])
+
+        inbox = self.tmp / "standalone-inbox.jsonl"
+        wake_req = {"version": 1, "id": "demo", "session": "s1", "dir": str(repo), "address": str(inbox), "text": "wake standalone"}
+        r_wake = run_cmd([str(standalone), "wake"], repo, self.env, json.dumps(wake_req))
+        self.assertEqual(r_wake.returncode, 0, r_wake.stderr)
+        self.assertEqual(json.loads(r_wake.stdout)["outcome"], "delivered")
+        self.assertEqual(read_jsonl(inbox)[0]["text"], "wake standalone")
 
     def test_setup_lifecycle_idempotent_and_isolated(self):
         repo, wt2 = init_temp_repo(self.tmp, self.env)
@@ -349,12 +278,7 @@ class DemoHostAdapterTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
         # Whole-file write, shell, background edit, and unknown tool MUST call base.
-        mock_bin, log_path = self._setup_mock_agent({"ack": False, "reply": {"kind": "deny", "reason": "unread caught-up"}})
-        env = make_env(self.home, {
-            "AIGIT_AGENT_BIN": str(mock_bin),
-            "MOCK_AGENT_LOG": str(log_path),
-            "MOCK_AGENT_CFG": str(self.tmp / "mock-agent-cfg.json"),
-        })
+        env, log_path = self._setup_mock_agent({"ack": False, "reply": {"kind": "deny", "reason": "unread caught-up"}})
 
         write_ev = {"hook": "before_tool", "session": "s1", "cwd": str(wd), "tool_name": "write", "tool_input": {"path": "a.txt"}}
         r = run_cmd([str(ADAPTER), "hook", "before_tool"], wd, env, json.dumps(write_ev))
@@ -369,7 +293,7 @@ class DemoHostAdapterTests(unittest.TestCase):
             r = run_cmd([str(ADAPTER), "hook"], wd, env, json.dumps(ev))
             self.assertEqual(r.returncode, 0, r.stderr)
 
-        logs = self._read_jsonl(log_path)
+        logs = read_jsonl(log_path)
         self.assertEqual(len(logs), 4)
         self.assertEqual(logs[0]["argv"], ["host", "hook", "demo", str(ADAPTER)])
         self.assertEqual(logs[0]["cwd"], str(wd))
@@ -391,12 +315,7 @@ class DemoHostAdapterTests(unittest.TestCase):
         wd = self.tmp / "wd"
         wd.mkdir()
         inbox = str(self.tmp / "inbox.jsonl")
-        mock_bin, log_path = self._setup_mock_agent({"ack": False, "reply": {"kind": "context", "text": "hi"}})
-        env = make_env(self.home, {
-            "AIGIT_AGENT_BIN": str(mock_bin),
-            "MOCK_AGENT_LOG": str(log_path),
-            "MOCK_AGENT_CFG": str(self.tmp / "mock-agent-cfg.json"),
-        })
+        env, log_path = self._setup_mock_agent({"ack": False, "reply": {"kind": "context", "text": "hi"}})
 
         events = [
             {"hook": "session_start", "session": "s1", "cwd": str(wd), "source": "startup", "wake_inbox": inbox},
@@ -414,7 +333,7 @@ class DemoHostAdapterTests(unittest.TestCase):
 
         self.assertEqual(json.loads(outs[0]), {"action": "context", "text": "hi"})
         self.assertEqual(outs[3:], ["", "", ""])
-        logs = self._read_jsonl(log_path)
+        logs = read_jsonl(log_path)
         self.assertEqual(len(logs), 6)
         self.assertEqual(logs[0]["lines"][0]["session_source"], "startup")
         self.assertEqual(logs[0]["lines"][0]["wake_witness"], {"kind": "address", "address": inbox})
@@ -432,16 +351,11 @@ class DemoHostAdapterTests(unittest.TestCase):
         ev = {"hook": "turn_end", "session": "s1", "cwd": str(wd), "outcome": "normal", "background": False, "can_continue": True}
 
         # 1. Confirmed ack=true flow
-        mock_bin, log_path = self._setup_mock_agent({"ack": True, "reply": {"kind": "continue", "reason": "fix todo"}})
-        env = make_env(self.home, {
-            "AIGIT_AGENT_BIN": str(mock_bin),
-            "MOCK_AGENT_LOG": str(log_path),
-            "MOCK_AGENT_CFG": str(self.tmp / "mock-agent-cfg.json"),
-        })
+        env, log_path = self._setup_mock_agent({"ack": True, "reply": {"kind": "continue", "reason": "fix todo"}})
         r = run_cmd([str(ADAPTER), "hook", "turn_end"], wd, env, json.dumps(ev))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), {"action": "continue", "reason": "fix todo"})
-        logs = self._read_jsonl(log_path)
+        logs = read_jsonl(log_path)
         self.assertEqual(len(logs[0]["lines"]), 2)
         self.assertEqual(logs[0]["lines"][1], {"version": 1, "written": True})
         self.assertFalse(logs[0]["todo_preserved"])
@@ -451,7 +365,7 @@ class DemoHostAdapterTests(unittest.TestCase):
         r = run_cmd([str(ADAPTER), "hook", "turn_end"], wd, env, json.dumps({**ev, "fault": "drop_ack"}))
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(r.stdout, "")
-        logs = self._read_jsonl(log_path)
+        logs = read_jsonl(log_path)
         self.assertTrue(logs[0].get("eof_before_ack"))
         self.assertTrue(logs[0].get("todo_preserved"))
 
@@ -461,12 +375,12 @@ class DemoHostAdapterTests(unittest.TestCase):
         r = run_cmd([str(ADAPTER), "hook", "turn_end"], wd, env_drop, json.dumps(ev))
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(json.loads(r.stdout), {"action": "continue", "reason": "fix todo"})
-        logs = self._read_jsonl(log_path)
+        logs = read_jsonl(log_path)
         self.assertTrue(logs[0].get("eof_before_ack"))
         self.assertTrue(logs[0].get("todo_preserved"))
 
         # 4. Base returns ok=false error
-        mock_bin, log_path = self._setup_mock_agent({"error": "host id not registered"})
+        env, log_path = self._setup_mock_agent({"error": "host id not registered"})
         r = run_cmd([str(ADAPTER), "hook", "turn_end"], wd, env, json.dumps(ev))
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(r.stdout, "")
@@ -491,7 +405,7 @@ class DemoHostAdapterTests(unittest.TestCase):
         self.assertEqual(data["version"], 1)
         self.assertEqual(data["id"], "demo")
         self.assertEqual(data["outcome"], "delivered")
-        items = self._read_jsonl(inbox_file)
+        items = read_jsonl(inbox_file)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["session"], "s1")
         self.assertEqual(items[0]["text"], "handle todo")
@@ -502,7 +416,7 @@ class DemoHostAdapterTests(unittest.TestCase):
         r, data = call_wake({**base, "session": "s2", "address": bound})
         self.assertEqual(r.returncode, 0)
         self.assertEqual(data["outcome"], "failed")
-        self.assertEqual(len(self._read_jsonl(inbox_file)), 1)
+        self.assertEqual(len(read_jsonl(inbox_file)), 1)
 
         # 3. Null address and missing parent dir fail cleanly
         r, data = call_wake({**base, "address": None})
@@ -516,13 +430,13 @@ class DemoHostAdapterTests(unittest.TestCase):
         r, data = call_wake(base, extra_env={"AIGIT_DEMO_WAKE_OUTCOME": "uncertain"})
         self.assertEqual(r.returncode, 0)
         self.assertEqual(data["outcome"], "uncertain")
-        self.assertEqual(len(self._read_jsonl(inbox_file)), 2)
-        self.assertTrue(self._read_jsonl(inbox_file)[-1].get("uncertain"))
+        self.assertEqual(len(read_jsonl(inbox_file)), 2)
+        self.assertTrue(read_jsonl(inbox_file)[-1].get("uncertain"))
 
         r, data = call_wake(base, extra_env={"AIGIT_DEMO_WAKE_OUTCOME": "failed"})
         self.assertEqual(r.returncode, 0)
         self.assertEqual(data["outcome"], "failed")
-        self.assertEqual(len(self._read_jsonl(inbox_file)), 2)
+        self.assertEqual(len(read_jsonl(inbox_file)), 2)
 
         # 5. Protocol validation errors exit non-zero
         for bad in (

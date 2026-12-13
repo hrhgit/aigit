@@ -23,22 +23,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_demo_host import ADAPTER, init_temp_repo, make_env, run_cmd
-
-EVIDENCE_NAME = "aigit-agent-demo-owned.json"
-CONFIG_REL = ".demo-host/aigit-agent.json"
-
-
-def git_dir_of(wt: Path, env: dict) -> Path:
-    out = run_cmd(["git", "--no-optional-locks", "rev-parse", "--git-dir"], wt, env).stdout.strip()
-    p = Path(out)
-    return p if p.is_absolute() else (wt / p).resolve()
-
-
-def common_dir_of(wt: Path, env: dict) -> Path:
-    out = run_cmd(["git", "--no-optional-locks", "rev-parse", "--git-common-dir"], wt, env).stdout.strip()
-    p = Path(out)
-    return p if p.is_absolute() else (wt / p).resolve()
+from demo_test_support import (
+    ADAPTER,
+    CONFIG_REL,
+    EVIDENCE_NAME,
+    call_setup,
+    common_dir_of,
+    git_dir_of,
+    init_temp_repo,
+    make_env,
+    run_cmd,
+)
 
 
 def snapshot_tree(paths: list[Path]) -> dict[str, tuple[str, int, int]]:
@@ -68,8 +63,7 @@ class DemoOwnershipTests(unittest.TestCase):
     def _setup(self, op: str, dirs: list[Path], cwd: Path, program: Path = ADAPTER, host_id: str = "demo", extra_env: dict | None = None):
         env = dict(self.env, **(extra_env or {}))
         req = {"version": 1, "id": host_id, "op": op, "scope": "project", "dirs": [str(d) for d in dirs], "program": str(program)}
-        res = run_cmd([str(ADAPTER), "setup"], cwd, env, json.dumps(req))
-        return res, json.loads(res.stdout)
+        return call_setup(req, cwd, env)
 
     def test_recreated_same_path_worktree_preplanted_identical_config_is_protected(self):
         repo, wt2 = init_temp_repo(self.tmp, self.env)

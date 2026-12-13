@@ -6,13 +6,15 @@
 
 | 文件 | 用途 |
 |---|---|
-| `aigit-agent-demo` | 独立可执行适配器（`chmod +x`），可单独复制到任意绝对路径使用 |
+| `aigit-agent-demo` | 独立可执行适配器（`chmod +x`），**单文件无同目录运行时依赖**，可单独复制到任意绝对路径使用 |
 | `smoke.py` | 指定 `--bin-dir` 运行隔离端到端 smoke 的脚本（临时仓库 + 隔离 HOME + 隔离 PATH） |
-| `test_demo_host.py` | 适配器 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
+| `demo_test_support.py` | 非运行时测试共用夹具（隔离环境、临时仓库/工作树、mock 底座脚本等，不供适配器运行时导入） |
+| `mock_v1_bins.py` | 非运行时 mock v1 `aigit`/`aigit-setup`/`aigit-agent` 夹具，供 `test_smoke.py` 验证 `smoke.py` |
+| `test_demo_host.py` | 适配器单文件复制部署与 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
 | `test_demo_fastpath.py` | 普通 `before_tool` 零底座短路、异常事实、未知值与异常回复保全自测 |
 | `test_demo_ownership.py` | 同路径重建工作树、git dir 独立归属证据、旧无证据修复提示与 `info/exclude` 保护回归 |
 | `test_exclude_scope.py` | 跨工作树 Git 可见性、已跟踪同名路径、否定规则、等价外部规则、未闭合块与安全移除回归 |
-| `test_smoke.py` | 用临时 mock v1 二进制目录验证 `smoke.py` 自身逻辑与故障检测 |
+| `test_smoke.py` | 用 `mock_v1_bins.py` 生成的临时 mock v1 二进制目录验证 `smoke.py` 自身逻辑与故障检测 |
 
 ## 显式登记与单命令装卸
 

@@ -15,59 +15,25 @@ instead of pinning dangerous behavior.
 import json, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
-ADAPTER = Path(__file__).resolve().parent / "aigit-agent-demo"
-CONFIG_REL = ".demo-host/aigit-agent.json"
-EXCLUDE_LINE = "/.demo-host/aigit-agent.json"
-EXCLUDE_START, EXCLUDE_END = "# aigit-agent-demo start", "# aigit-agent-demo end"
-CLEAN_ENV_KEYS = (
-    "AIGIT_AGENT", "AIGIT_AGENT_LOG", "AIGIT_AGENT_REPLY", "AIGIT_EXE",
-    "AIGIT_NO_RUNNER", "AIGIT_AGENT_BIN", "AIGIT_DEMO_DROP_ACK",
-    "AIGIT_DEMO_WAKE_OUTCOME", "AIGIT_DEMO_HOST_ID", "GIT_DIR",
-    "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+from demo_test_support import (
+    ADAPTER,
+    CONFIG_REL,
+    EXCLUDE_END,
+    EXCLUDE_LINE,
+    EXCLUDE_START,
+    add_worktree,
+    git_run as git,
+    init_repo as _init_repo_base,
+    make_env,
+    run_cmd,
 )
 
 
-def make_env(home: Path, extra: dict | None = None) -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in CLEAN_ENV_KEYS}
-    env.update(
-        HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
-        GIT_CONFIG_GLOBAL=str(home / ".gitconfig"), GIT_CONFIG_NOSYSTEM="1",
-    )
-    if extra:
-        env.update(extra)
-    return env
-
-
-def run_cmd(args: list[str], cwd: Path, env: dict, inp: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        args, cwd=str(cwd), env=env, input=inp,
-        capture_output=True, text=True, encoding="utf-8", timeout=20,
-    )
-
-
-def git(cwd: Path, env: dict, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    res = run_cmd(["git", *args], cwd, env)
-    if check and res.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed in {cwd}: {res.stderr}")
-    return res
-
-
 def init_repo(root: Path, env: dict, name: str = "repo") -> Path:
-    repo = root / name
-    (repo / "src").mkdir(parents=True)
-    git(repo, env, "init", "-q", "-b", "main")
-    git(repo, env, "config", "user.name", "exclude-scope-test")
-    git(repo, env, "config", "user.email", "exclude-scope@example.invalid")
-    (repo / "src" / "app.txt").write_text("base\n", encoding="utf-8")
-    git(repo, env, "add", ".")
-    git(repo, env, "commit", "-qm", "init")
-    return repo
-
-
-def add_worktree(repo: Path, dest: Path, branch: str, env: dict) -> Path:
-    git(repo, env, "worktree", "add", "-q", "-b", branch, str(dest))
-    return dest
+    return _init_repo_base(
+        root, env, name=name, initial_path="src/app.txt", initial_text="base\n",
+        author="exclude-scope-test", email="exclude-scope@example.invalid",
+    )
 
 
 def init_pair(root: Path, env: dict, wt_name: str = "wt-other", branch: str = "other") -> tuple[Path, Path]:

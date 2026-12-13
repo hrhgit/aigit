@@ -19,19 +19,19 @@ Verifies:
 import json
 import os
 import shutil
-import stat
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from test_demo_host import ADAPTER, MOCK_AGENT_SCRIPT, make_env, run_cmd
-
-
-def write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+from demo_test_support import (
+    ADAPTER,
+    make_env,
+    read_jsonl,
+    run_cmd,
+    setup_mock_agent,
+    write_exec,
+)
 
 
 class DemoFastpathAndSafetyTests(unittest.TestCase):
@@ -46,24 +46,11 @@ class DemoFastpathAndSafetyTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _setup_mock(self, cfg: dict) -> tuple[dict, Path]:
-        mock_bin = self.tmp / "mock-aigit-agent"
-        log_path = self.tmp / "mock-agent.jsonl"
-        cfg_path = self.tmp / "mock-agent-cfg.json"
-        if log_path.exists():
-            log_path.unlink()
-        write_exec(mock_bin, MOCK_AGENT_SCRIPT)
-        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-        env = make_env(self.home, {
-            "AIGIT_AGENT_BIN": str(mock_bin),
-            "MOCK_AGENT_LOG": str(log_path),
-            "MOCK_AGENT_CFG": str(cfg_path),
-        })
+        env, _, log_path = setup_mock_agent(self.tmp, self.home, cfg)
         return env, log_path
 
     def _read_logs(self, log_path: Path) -> list[dict]:
-        if not log_path.exists():
-            return []
-        return [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        return read_jsonl(log_path)
 
     def _make_trap_env(self) -> tuple[dict, Path]:
         trap_dir = self.tmp / "traps"
