@@ -44,7 +44,7 @@
 | 宿主 | 转到后台（任务开着） | 结束（任务关上） |
 |---|---|---|
 | Claude Code | `PostToolUse` 报后台（`run_in_background`、`Monitor`、`backgroundTaskId` 等） | 回合结束 `Stop.background_tasks` 为空数组；没有单个任务的结束报告，检查结果不判 |
-| Codex | `PostToolUse` 报后台（有 `process_id` 无 `exit_code`、`backgroundTaskId` 等） | 回合结束带明确空闲清单 |
+| Codex | `PostToolUse` 报后台（有 `process_id` 无 `exit_code`、`backgroundTaskId` 等），或未显式标同步/后台且带 `tool_use_id` 的 Shell `PreToolUse`（`background: None`，跨未确认 `Stop` 保留） | 同 `tool_use_id` 迟到的 `PostToolUse`、回合结束带明确空闲清单、`SessionEnd` 或自身 `foregroundHold` 到期 |
 | agy | 可异步工具的 `PreToolUse` 跨过 `PreInvocation` 仍未闭合，或 `Stop` 报 `fullyIdle: false` | 同一工具迟到的 `PostToolUse`（带 `Duration:` 与退出码）、`manage_task` 报 `DONE`/取消/没有后台、`Stop` 报 `fullyIdle: true` |
 | dsh | `AfterTool` 的 `kind` 为 `activation`/`background`/`promoted` | 回合结束活动计数为 0 |
 
@@ -106,8 +106,8 @@
 
 ## 已知边界与局限
 
-- **`Unverified` 只影响空闲确认与后台占位释放**：无开着的后台任务时回合结束照常落当前版本
-  （见 [../landing.md](../landing.md)），但不会在未确认时释放已有后台占位（有确认过的后台占位时也不落），也不给不查空闲的宿主触发外部叫醒。
+- **`Unverified` 只影响空闲确认与后台占位释放**：无开着的后台或保留异步任务时回合结束照常落当前版本
+  （见 [../landing.md](../landing.md)），但不会在未确认时释放已有后台占位或带身份的可异步占位（此时也不落），也不给不查空闲的宿主触发外部叫醒。Codex 审批被拒与后台未结束在缺结束证据时不可区分，见 [codex.md](codex.md) 第 5 节。
 - **部分工具 `ok` 保留未知**：Codex 纯文本 `PostToolUse`、旧版 `agy` 缺 `result`、
   dsh 持久 shell 与交互 PTY 无法稳定判定退出码时均填 `None`。
 - **dsh `session/disposed` 与 PTC**：`session/disposed` 可能伴随回滚/移除，仅作观察；

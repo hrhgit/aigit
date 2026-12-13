@@ -131,6 +131,11 @@ pub enum HoldKind {
         /// Host task id (e.g. `<conv>/task-<stepIdx>`) -> source key in `sources`.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         task_ids: BTreeMap<String, String>,
+        /// Per-source expiry timestamps (Unix seconds) so adding a new task
+        /// never endlessly extends an older unclosed source; empty falls back
+        /// to [`Hold::until`] (format-11 compatible).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        source_until: BTreeMap<String, u64>,
     },
 }
 
@@ -156,6 +161,19 @@ impl Hold {
         self.until.saturating_add(1) > at
     }
 
+    /// Whether a specific background source key is still live at `at`.
+    pub fn source_is_live(&self, source_key: &str, at: u64) -> bool {
+        let HoldKind::Background { source_until, .. } = &self.kind else {
+            return false;
+        };
+        source_until
+            .get(source_key)
+            .copied()
+            .unwrap_or(self.until)
+            .saturating_add(1)
+            > at
+    }
+
     /// Whether this hold is a background hold with at least one confirmed source.
     pub fn has_confirmed_background(&self) -> bool {
         matches!(
@@ -174,7 +192,9 @@ impl Hold {
         }
         match &self.kind {
             HoldKind::ForegroundTool { .. } => true,
-            HoldKind::Background { sources, .. } => !sources.is_empty(),
+            HoldKind::Background { sources, .. } => {
+                sources.keys().any(|k| self.source_is_live(k, at))
+            }
         }
     }
 }

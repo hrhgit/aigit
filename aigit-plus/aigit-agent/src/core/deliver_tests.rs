@@ -476,6 +476,7 @@ fn idle_without_work_is_false_while_task_hold_is_open() {
         kind: HoldKind::Background {
             sources,
             task_ids: Default::default(),
+            source_until: Default::default(),
         },
         since: 100,
         until: 10_000,

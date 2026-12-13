@@ -129,7 +129,7 @@ fn parse_pre_tool_use_edit_tools() {
 fn parse_pre_tool_use_shell_readonly_and_unknown_tools() {
     let host = Codex;
 
-    // 按 Codex Hooks 文档（PreToolUseCommandInput）：Bash 命令
+    // 按 codex-cli 0.173.0 实测：Bash PreToolUse 无后台标记 -> background: None
     let bash_payload = json!({
         "session_id": "thr_3",
         "cwd": "/work/repo",
@@ -155,7 +155,7 @@ fn parse_pre_tool_use_shell_readonly_and_unknown_tools() {
             looks: vec![],
             command: Some("cargo test -p aigit-agent".into()),
             ok: None,
-            background: Some(false),
+            background: None,
             task_id: None,
         })
     );
@@ -225,6 +225,44 @@ fn parse_pre_tool_use_shell_readonly_and_unknown_tools() {
         });
         let ev = host.parse(None, &payload).unwrap().unwrap();
         assert_eq!(ev.tool.unwrap().writes, None);
+    }
+}
+
+#[test]
+fn parse_pre_tool_use_shell_explicit_background_flags() {
+    let host = Codex;
+    for (tool_name, input, expected) in [
+        ("Bash", json!({"command": "echo hi"}), None),
+        (
+            "Bash",
+            json!({"command": "echo hi", "run_in_background": false}),
+            Some(false),
+        ),
+        (
+            "Bash",
+            json!({"command": "echo hi", "background": false}),
+            Some(false),
+        ),
+        (
+            "exec_command",
+            json!({"cmd": "sleep 5", "run_in_background": true}),
+            Some(true),
+        ),
+        ("apply_patch", json!({"input": ""}), Some(false)),
+    ] {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool_name,
+            "tool_input": input,
+        });
+        let bg = host
+            .parse(None, &payload)
+            .unwrap()
+            .unwrap()
+            .tool
+            .unwrap()
+            .background;
+        assert_eq!(bg, expected, "tool={tool_name}");
     }
 }
 

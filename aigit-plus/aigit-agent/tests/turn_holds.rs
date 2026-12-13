@@ -134,48 +134,54 @@ fn sibling_standalone_subagent_isolation() {
     );
 }
 
-/// M-06: Codex denied fg hold reclaimed on next tool, and `Interrupt` drains subagent fg holds.
+/// Scoped M-06: Codex unidentified fg hold is reclaimed on next unrelated tool,
+/// while an identified Codex `Bash` hold is preserved until matching completion;
+/// `Interrupt` still drains strictly-foreground subagent holds.
 #[test]
 fn codex_denied_fg_hold_reclaimed_and_failed_turn_end_drains_subagent_fg() {
     let scene = Scene::new("m06-codex-fg", &["a"]);
     let dir_a = scene.dir("a");
+    let send = |ev: &str, body: serde_json::Value| {
+        assert!(scene.host_hook("codex", ev, &body).status.success());
+    };
 
-    let pre = json!({
-        "hook_event_name": "PreToolUse",
-        "session_id": "sc",
-        "cwd": dir_a,
-        "tool_name": "Bash",
-        "tool_use_id": "t1",
-        "tool_input": {"command": "rm -rf /tmp/x"}
-    });
-    assert!(
-        scene
-            .host_hook("codex", "PreToolUse", &pre)
-            .status
-            .success()
+    // 1. Unidentified Codex PreToolUse + identified Codex PreToolUse (`t1`).
+    send(
+        "PreToolUse",
+        json!({
+            "hook_event_name": "PreToolUse", "session_id": "sc", "cwd": dir_a,
+            "tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}
+        }),
     );
-    assert!(held(&scene, "a"));
+    send(
+        "PreToolUse",
+        json!({
+            "hook_event_name": "PreToolUse", "session_id": "sc", "cwd": dir_a,
+            "tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "sleep 5"}
+        }),
+    );
+    assert_eq!(hold_keys(&scene, "a").len(), 2);
 
-    let next_read = json!({
-        "hook_event_name": "PostToolUse",
-        "session_id": "sc",
-        "cwd": dir_a,
-        "tool_name": "read_file",
-        "tool_use_id": "t2",
-        "tool_input": {"file_path": dir_a.join("f.txt")},
-        "tool_response": {"ok": true}
-    });
-    assert!(
-        scene
-            .host_hook("codex", "PostToolUse", &next_read)
-            .status
-            .success()
+    // Unrelated read_file reclaims ONLY the unidentified hold, never `t1`.
+    send(
+        "PostToolUse",
+        json!({
+            "hook_event_name": "PostToolUse", "session_id": "sc", "cwd": dir_a,
+            "tool_name": "read_file", "tool_use_id": "t2",
+            "tool_input": {"file_path": dir_a.join("f.txt")}, "tool_response": {"ok": true}
+        }),
     );
-    assert!(
-        !held(&scene, "a"),
-        "denied Codex PreToolUse fg hold must be reclaimed: {:?}",
-        hold_keys(&scene, "a")
+    assert_eq!(hold_keys(&scene, "a").len(), 1);
+
+    send(
+        "PostToolUse",
+        json!({
+            "hook_event_name": "PostToolUse", "session_id": "sc", "cwd": dir_a,
+            "tool_name": "Bash", "tool_use_id": "t1",
+            "tool_input": {"command": "sleep 5"}, "tool_response": "done\n"
+        }),
     );
+    assert!(!held(&scene, "a"));
 
     let mut sub_pre = base(&dir_a, "sc", "PreToolUse");
     sub_pre["agent_id"] = json!("sub-m06");
@@ -185,16 +191,9 @@ fn codex_denied_fg_hold_reclaimed_and_failed_turn_end_drains_subagent_fg() {
     scene.hook(&sub_pre);
     assert!(held(&scene, "a"));
 
-    let interrupt = json!({
-        "hook_event_name": "Interrupt",
-        "session_id": "sc",
-        "cwd": dir_a
-    });
-    assert!(
-        scene
-            .host_hook("codex", "Interrupt", &interrupt)
-            .status
-            .success()
+    send(
+        "Interrupt",
+        json!({"hook_event_name": "Interrupt", "session_id": "sc", "cwd": dir_a}),
     );
     assert!(
         !held(&scene, "a"),

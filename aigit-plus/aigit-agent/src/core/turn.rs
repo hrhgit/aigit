@@ -29,7 +29,9 @@ struct TurnInput {
     disposition: TurnDisposition,
     /// Host-reported background status (`TurnEnd.background`).
     host_bg: Option<bool>,
-    /// Whether `actor` or any of its descendants holds a confirmed background hold.
+    /// Whether `actor` or any of its descendants holds a confirmed background
+    /// hold or a retained async-capable foreground hold (`may_promote_async`
+    /// with reliable identity).
     subtree_bg: bool,
 }
 
@@ -39,8 +41,9 @@ enum HoldAction {
     ConfirmBackground,
     /// Release every hold owned by `actor` and all its descendants.
     ReleaseSubtreeAll,
-    /// Release foreground and pending background holds of `actor` and all its
-    /// descendants, keeping confirmed background holds intact.
+    /// Release non-retained foreground holds and pending background holds of
+    /// `actor` and all its descendants, keeping confirmed background holds and
+    /// retained identified async holds intact.
     ReleaseSubtreeNonConfirmedBg,
 }
 
@@ -132,7 +135,7 @@ pub fn turn_end(call: &Call, mut locked: Locked, at: u64) -> Reply {
         is_lead,
         disposition: turn_end.map_or(TurnDisposition::Unverified, TurnEnd::disposition),
         host_bg: turn_end.and_then(|t| t.background),
-        subtree_bg: hold::has_confirmed_background_in_subtree(&locked.state, &actor_id, at),
+        subtree_bg: hold::has_retained_task_in_subtree(&locked.state, &actor_id, at),
     };
     let plan = decide_turn(input);
     let get_config = || Config::load_for(&call.place);

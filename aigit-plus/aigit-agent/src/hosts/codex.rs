@@ -45,7 +45,9 @@ impl Host for Codex {
     }
 
     /// Codex `hooks.json` omits `PreModelRequest` (`before_model: false`),
-    /// so denied foreground holds are reclaimed on subsequent tool progress (M-06).
+    /// so unidentified foreground holds are reclaimed on subsequent tool
+    /// progress (scoped M-06), while identified async shell holds wait for
+    /// their own completion, explicit idle, session end, or expiry.
     fn capabilities(&self) -> HostCapabilities {
         HostCapabilities {
             before_model: false,
@@ -161,16 +163,24 @@ fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
         let raw_ok = parse_tool_ok(obj);
         if raw_ok == Some(false) {
             // A failed background tool launch did not leave work running (M-05).
-            (Some(false), false)
+            (Some(false), Some(false))
         } else {
             let bg = is_background_tool(moment, input, obj.get("tool_response"));
-            ((!bg).then_some(raw_ok).flatten(), bg)
+            ((!bg).then_some(raw_ok).flatten(), Some(bg))
         }
     } else {
-        (
-            None,
-            is_background_tool(moment, input, obj.get("tool_response")),
-        )
+        // Real Codex CLI reports `exec_command` as `Bash` without `yield_time_ms`
+        // at `PreToolUse`, so a shell call without an explicit background flag may
+        // transparently continue running and emit a late `PostToolUse` (even in a
+        // later turn). Keep `background: None` (unknown) until completion/idle;
+        // approval declines are indistinguishable from unpolled background work
+        // without host end evidence.
+        let bg = match explicit_background_flag(input) {
+            Some(flag) => Some(flag),
+            None if listed(SHELL_TOOLS, &name) => None,
+            None => Some(false),
+        };
+        (None, bg)
     };
     let whole_file_writes = if name == "Write" {
         writes.clone().unwrap_or_default()
@@ -189,7 +199,7 @@ fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
         looks,
         command,
         ok,
-        background: Some(background),
+        background,
         task_id: None,
     })
 }
@@ -368,11 +378,22 @@ fn parse_tool_ok(obj: &Obj) -> Option<bool> {
     }
 }
 
+fn explicit_background_flag(input: Option<&Value>) -> Option<bool> {
+    let obj = input?.as_object()?;
+    let mut saw_false = false;
+    for key in ["run_in_background", "background"] {
+        match obj.get(key).and_then(Value::as_bool) {
+            Some(true) => return Some(true),
+            Some(false) => saw_false = true,
+            None => {}
+        }
+    }
+    saw_false.then_some(false)
+}
+
 fn is_background_tool(moment: &Moment, input: Option<&Value>, response: Option<&Value>) -> bool {
     let yes = |obj: &Obj, key: &str| obj.get(key).and_then(Value::as_bool) == Some(true);
-    if let Some(obj) = input.and_then(Value::as_object)
-        && (yes(obj, "run_in_background") || yes(obj, "background"))
-    {
+    if explicit_background_flag(input) == Some(true) {
         return true;
     }
     if *moment != Moment::AfterTool {

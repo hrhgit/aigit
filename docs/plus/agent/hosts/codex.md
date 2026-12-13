@@ -55,6 +55,10 @@
   `find_files`/`Grep`/`Glob`/`LS` 带路径时记入 `looks`。
 - **`command`、`background` 与 `ok`**：
   - Shell 类工具支持字符串/argv 数组 `command` 与 `exec_command` 的 `cmd`。
+  - `PreToolUse` 时，Shell 类工具（`Bash`/`bash`/`shell`/`shell_command`/`exec_command`/
+    `local_shell`）若载荷未显式给出 `run_in_background`/`background` 布尔值，因实测
+    `0.173.0` 不暴露 `yield_time_ms` 或后台标记，`background` 保留 `None`（记为可异步
+    保留的前台占位）；显式给 `true`/`false` 时照用，非 Shell 工具保持 `Some(false)`。
   - `PostToolUse` 已标后台（含 `process_id` 且无 `exit_code`、非空 `backgroundTaskId` 等）
     时 `ok = None`；否则优先看 `interrupted` 与 `exit_code`，其次顶层 `success`/`is_error`
     和结构化 `status`；纯字符串 `tool_response` 无顶层状态时填 `None`（不猜退出码）。
@@ -81,8 +85,8 @@
 - 命令设 10 秒超时，通过 `aigit_plugin_kit::platform::run_with_timeout` 让子进程自成进程组
   （Unix 进程组 / Windows Job Object），超时时**整棵进程树一起杀掉**。
 - 标准 `Stop` 为 `Unverified`，核心记为**未确认的闲着**（`IdleState::Idle { since, confirmed: false }`）；
-  没有确认过的后台占位时回合结束照常落当前版本，且因 Codex 标明 `wake_checks_idle`（`codex queue` 不打断进行中的回合），
-  此时照常叫醒。
+  没有确认过的后台占位或保留中的异步占位时回合结束照常落当前版本，且因 Codex 标明
+  `wake_checks_idle`（`codex queue` 不打断进行中的回合），此时照常叫醒。
 
 ## 4. 已知局限
 
@@ -123,15 +127,30 @@ hook 里看到的：
    所以 `Stop` 时没收尾的 `Bash`，单看 hook 分不清是后台还在跑还是被拒没跑。会话记录里能分开
    （`Process running with session ID N` 对 `rejected by user`），但那是给模型看的文字。
 
-现有处理在这些序列上的表现（回放核对）：
+当前处理在这些序列上的表现（回放核对）：
 
-- 同一轮内对得上：PreToolUse 按 `tool_use_id` 记前台占位，迟到的 PostToolUse 按同一号放掉，
-  并行任务各放各的。`exit_unpolled` 里已退出的任务要等轮询才放，只是多占一会儿。
-- `Stop` 时没有后台证据，没收尾的前台占位全部放掉。仍在跑的后台任务从此没有占位
-  （`unfinished`、`cross_turn` 第一轮）；被拒的命令同样放掉（`declined`）。
-- 下一轮迟到的 PostToolUse 找不到自己的占位，会走“没有 `BeforeModel` 的宿主收回其余前台占位”
-  （M-06）这条路，把同目录另一个仍在跑的任务的占位也放掉。`cross_turn` 在第 6 秒放掉了
-  `call_f2`，它实际跑到第 13 秒。
+- **单轮与并行（`same_task`、`parallel`、`exit_unpolled`、`controls`）**：`PreToolUse`
+  对未显式标明同步/后台的 Shell 调用记 `background = None` 并按 `tool_use_id` 独立占位；
+  迟到的 `PostToolUse` 只按同号释放对应占位，并行任务各放各的、互不串号，回合结束正常落地。
+  `exit_unpolled` 中已退出但未轮询的任务仍要等轮询补发 `PostToolUse` 才放。
+- **跨轮与交错（`cross_turn`）**：第一轮 `Stop` 无空闲清单，`call_f1` 保持自身独立占位并
+  记为忙、第一轮不提前落地；第二轮 `UserPromptSubmit` 与 `PreToolUse(call_f2)` 期间两项
+  并存；第 6 秒 `PostToolUse(call_f1)` 仅释放 `call_f1`，保留 `call_f2`（交错的无关
+  `PostToolUse` 如 `read_file` 亦不误放 `call_f2`）；第 13 秒 `PostToolUse(call_f2)` 放完
+  后，第二轮 `Stop` 正常落地。
+- **后台未结束与审批被拒（`unfinished`、`declined`）**：在 `codex-cli 0.173.0` 下，两者
+  在 hook 载荷上完全一致（只有 `PreToolUse(Bash, tool_use_id)` 与无后台清单的 `Stop`，
+  既无拒绝事件也无空闲清单），核心不读 transcript 猜文字，因此无法在 `Stop` 区分两者，
+  均按该 `tool_use_id` 保留独立占位，回合暂不落地且 `idle` 为 `null`。
+  - **可查状态**：`aigit hold --list` 可见 `aigit-agent-tool-<hash>` 与到期时间；工作目录
+    状态 `session.holds` 记录对应 `tool_id` 与 `until`；`aigit-agent status` 报 `idle: null`。
+  - **可查退出方式**：任一满足即释放，且后续新开任务不会延长旧任务的 `until`：(1) 同
+    `tool_use_id` 的迟到 `PostToolUse`；(2) 带明确空闲清单的 `Stop`（如
+    `background_tasks: []`）；(3) `SessionEnd` 或切换会话；(4) 自身
+    `aigit-agent.foregroundHold`（默认 600 秒）到期后，下一轮 `Stop` 清理并正常落地；
+    应急可手动 `aigit hold <key> --release`。
+- **M-06 收回范围**：无可靠身份（缺 `tool_use_id` 与 `task_id`）的前台占位不进入异步保留
+  或升级目标，遇到未匹配的无关 `PostToolUse` 时仍由 M-06 收回。
 
 没实测的：TUI 界面本身（只测了它底下的 app-server）、桌面端、`Interrupt` 打断正在轮询的任务、
 `codex exec` 退出时没轮询的后台进程是否被杀，以及 MCP 等其他工具的 PostToolUse 与后台任务交错。

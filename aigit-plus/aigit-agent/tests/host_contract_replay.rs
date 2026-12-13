@@ -383,22 +383,30 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
     ));
     assert_eq!(scene.state("a")["session"]["wake_to"], "pipe://fifth/s1");
 
-    let mut pre_fg = fifth_input(
-        Moment::BeforeTool,
-        a.clone(),
-        "fifth-s1",
-        ReplyCapabilities {
-            deny: true,
-            ..ReplyCapabilities::default()
-        },
-        false,
+    // Unidentified foreground hold on before_model=false is reclaimed by M-06
+    // on an unrelated AfterTool, while an identified foreground hold stays
+    // isolated from unrelated AfterTool and drains cleanly at TurnEnd.
+    let deny_caps = ReplyCapabilities {
+        deny: true,
+        ..ReplyCapabilities::default()
+    };
+    for id in [None, Some("fg-ident")] {
+        let mut pre = fifth_input(Moment::BeforeTool, a.clone(), "fifth-s1", deny_caps, false);
+        pre.foreground_hold = true;
+        let mut tool = fifth_tool("fifth_shell", id.unwrap_or(""), None, None);
+        tool.id = id.map(str::to_string);
+        pre.event.tool = Some(tool);
+        assert_eq!(core::decide_input(&pre, &NoResolvers), Reply::Nothing);
+    }
+    assert_eq!(
+        scene.state("a")["session"]["holds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
-    pre_fg.foreground_hold = true;
-    pre_fg.event.tool = Some(fifth_tool("fifth_shell", "fg-denied", None, None));
-    assert_eq!(core::decide_input(&pre_fg, &NoResolvers), Reply::Nothing);
-    assert!(kernel_holds(&scene, "a"));
 
-    let mut after_unrelated = fifth_input(
+    let mut after = fifth_input(
         Moment::AfterTool,
         a.clone(),
         "fifth-s1",
@@ -408,15 +416,32 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
     let mut read_tool = fifth_tool("fifth_read", "r-other", Some(vec![]), Some(true));
     read_tool.reads = vec![a.join("f.txt")];
     read_tool.looks = vec![a.join("f.txt")];
-    after_unrelated.event.tool = Some(read_tool);
-    assert_eq!(
-        core::decide_input(&after_unrelated, &NoResolvers),
-        Reply::Nothing
+    after.event.tool = Some(read_tool);
+    assert_eq!(core::decide_input(&after, &NoResolvers), Reply::Nothing);
+    let st = scene.state("a");
+    let remaining: Vec<_> = st["session"]["holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["kind"]["tool_id"].as_str())
+        .collect();
+    assert_eq!(remaining, vec!["fg-ident"]);
+
+    let mut end = fifth_input(
+        Moment::TurnEnd,
+        a,
+        "fifth-s1",
+        ReplyCapabilities::default(),
+        false,
     );
-    assert!(
-        !kernel_holds(&scene, "a"),
-        "before_model=false must reclaim unclosed foreground hold on next AfterTool"
-    );
+    end.event.turn_end = Some(TurnEnd {
+        outcome: TurnOutcome::Normal,
+        background: None,
+        can_continue: true,
+        continued: false,
+    });
+    assert_eq!(core::decide_input(&end, &NoResolvers), Reply::Nothing);
+    assert!(!kernel_holds(&scene, "a"));
 }
 
 #[test]

@@ -9,11 +9,22 @@
   分键的 `session.holds` 中。
 - **单一到期时间**：每条占位只有一个到期时间 `until`（Unix 秒），本地与内核共用；
   配置 `backgroundHold = 0` 或 `foregroundHold = 0` 时立即放掉对应占位。
-- **后台来源跟踪（`BgState`）**：后台占位按 `tool_id -> Pending | Confirmed`
-  记录来源。无 id 的 `BeforeTool` 按 `call:<seq>` 记，防止无关
-  `AfterTool` 误放。
-- **批量升格**：多个未闭合的前台占位跨过 `BeforeModel` 升格为后台占位时，
-  只调一次 `aigit hold`。
+- **后台来源跟踪（`BgState`）与按来源独立到期（`source_until`）**：后台占位按
+  `tool_id -> Pending | Confirmed` 记录来源，并按来源独立记录到期时间 `source_until`
+  （缺省回退 `Hold::until`，兼容旧格式）。新开任务或按 `task_id` 刷新的
+  `TaskUpdate(Running)` 不会延长其他旧任务的到期时间；释放较晚到期的来源后若仅余
+  更早到期或已过期的来源，会同步收紧或释放内核占位。无 id 的 `BeforeTool` 按
+  `call:<seq>` 记，防止无关 `AfterTool` 误放。
+- **升级目标与可靠身份约束**：只有 `may_promote_async: true`（`BeforeTool` 时
+  `Tool.background == None`）且带可靠身份（非空 `tool_id` 或 `task_id`）的前台占位
+  属于异步保留/升级目标：在有 `BeforeModel` 的宿主上跨过 `BeforeModel` 批量升格进
+  后台占位（只调一次 `aigit hold`）；在无 `BeforeModel` 且回合结束无空闲清单
+  （`TurnEnd(background: None)`）的宿主上，按各自 `tool_id` 独立键和独立
+  `foregroundHold` 到期时间跨 `Stop` 与 `TurnStart` 保留，不把未确认的 `Stop` 或
+  无关 `AfterTool` 当作结束证明。
+- **M-06 收回范围**：在无 `BeforeModel` 的宿主上，未匹配的无关 `AfterTool` 只收回
+  同 agent 名下**无可靠身份**（`tool_id` 与 `task_id` 皆空）的前台占位，绝不误放
+  其他带可靠身份的并发或跨轮任务；无可靠身份的占位也不进入异步升级目标。
 - **释放顺序**：在提交落地和回合结束落地时，**先放掉这一轮该放的全部占位，
   再发版本、排队、等结果**。放完仍有开着的后台任务就不排队（见下节）；
   回合结束放完占位且没有开着的后台任务时，调 `publish --catch-up`（有未走完的自身落地时先补跟，走完即照常发版并自动落地；主干上别的无关提交不挡落地；补跟受阻则挂 `publish-failed` 待办留待处理）。
@@ -37,36 +48,42 @@
    hook 再落（版本仍是它才落）。
 
 宿主一直没报结束（比如它崩了），占位照下面的决策表在回合结束时放掉，不另加计时器；
-放不掉的后台占位到 `backgroundHold` 到期为止。各家怎么报“转后台”和“结束”见
+放不掉的后台占位到 `backgroundHold` 到期为止，跨回合保留的带身份可异步占位到自身
+`foregroundHold` 到期为止（到期后下一个落地时机照常落）。各家怎么报“转后台”和“结束”见
 [hosts/README.md](hosts/README.md)。
 
 ## 哪些工具在 `BeforeTool` 占 `hold`
 
 各宿主唯一的 `ToolHoldSpec` 表声明两类工具：
 
-- **后台占位**：明确启动后台任务的工具（如 `run_in_background: true`、Claude `Monitor`）
-  以及可异步转后台的工具（`agy` 的 `run_command`/`schedule`/`invoke_subagent`/
-  `run_workflow`/`swarm(add)`，进入时记可升格前台占位，跨过 `PreInvocation` 仍未闭合即升格）。
-- **前台占位**：前台 shell 与多文件改写工具（如 `Bash`/`apply_patch`/`MultiEdit`/
-  Claude `REPL` 等，按宿主列在 [hosts/README.md](hosts/README.md) 各分篇）。
+- **后台占位与可异步占位**：明确启动后台任务的工具（如 `run_in_background: true`、
+  Claude `Monitor`）记后台占位；进入时 `Tool.background == None` 且带可靠身份的
+  可异步工具（如 `agy` 的 `run_command`/`schedule`/`invoke_subagent`/
+  `run_workflow`/`swarm(add)`，以及 Codex 未显式标明同步/后台的 Shell 类工具）记
+  `may_promote_async: true` 前台占位，跨过 `BeforeModel` 升格或在无空闲清单的 `Stop`
+  后独立保留。
+- **严格前台占位**：明确同步的前台 shell 与多文件改写工具（如 `apply_patch`、
+  `MultiEdit`、显式 `run_in_background: false` 的命令、Claude `REPL` 等，按宿主列在
+  [hosts/README.md](hosts/README.md) 各分篇），在 `Stop`/`TurnStart` 释放。
 - **其余普通工具**：不占 `hold`，`BeforeTool` 经轻量 serde 窥探直接短路返回。
 
 ## 回合结束统一决策表（`turn::decide_turn`）
 
 回合结束按角色（`Lead` / `Helper`）、`TurnDisposition`、宿主报的 `background`
 （`Some(true)` / `Some(false)` / `None`）及该 agent 与所有子孙名下是否存在确认过的
-后台占位，一次性算出四件事（落不落、放哪些占位、续不续行、标不标空闲）。
-“是否落地”为“是”的行，先做完占位动作，仍有开着的后台任务时照上一节不落：
+后台占位或保留中的带身份异步占位（`hold::has_retained_task_in_subtree`），一次性
+算出四件事（落不落、放哪些占位、续不续行、标不标空闲）。
+“是否落地”为“是”的行，先做完占位动作，仍有开着的后台或保留异步任务时照上一节不落：
 
-| 角色 | `TurnDisposition` | 本地有确认后台占位 | 占位动作 | 是否落地 | 续行 / 标空闲 |
+| 角色 | `TurnDisposition` | 本地有确认后台或保留异步占位 | 占位动作 | 是否落地 | 续行 / 标空闲 |
 |---|---|---|---|---|---|
 | `Helper` | 任意（`background == Some(true)`） | 任意 | 保留自身后台、清试探与前台 | 否 | 否 / 不动主会话 |
-| `Helper` | 其余 | 任意 | 放自身全部占位并移交代办 | 否 | 仅可续行且有待办时续行 / 不动主会话 |
+| `Helper` | 其余 | 任意 | `bg == Some(false)` 全放，否则保确认后台与保留异步、放严格前台与试探，无保留则移交代办 | 否 | 仅可续行且有待办时续行 / 不动主会话 |
 | `Lead` | `Complete` | 任意 | 放本人及子孙全部占位 | 是 | 有待办则续行 / 已确认空闲 |
 | `Lead` | `WaitingBackground` | 任意 | 升格并保后台占位 | 否（任务开着） | 否 / 保持忙 |
-| `Lead` | `Failed` | 任意 | `bg == Some(false)` 全放，否则只放前台与试探 | 是 | 否 / 保持忙 |
-| `Lead` | `Unverified` | 是 | 保留确认后台，清前台与试探 | 否（任务开着） | 否 / 保持忙 |
-| `Lead` | `Unverified` | 否 | `bg == Some(false)` 全放，否则只放前台与试探 | 是 | 有待办则续行 / 未确认空闲 |
+| `Lead` | `Failed` | 任意 | `bg == Some(false)` 全放，否则保确认后台与保留异步、放严格前台与试探 | 是 | 否 / 保持忙 |
+| `Lead` | `Unverified` | 是 | 保留确认后台与保留异步，清严格前台与试探 | 否（任务开着） | 否 / 保持忙 |
+| `Lead` | `Unverified` | 否 | `bg == Some(false)` 全放，否则清严格前台与试探 | 是 | 有待办则续行 / 未确认空闲 |
 
 `Lead` 标空闲还同时要求：本轮未因续行跳过待办、回合末 `publish` 成功、本次回复为
 `Reply::Nothing`、且会话未结束（详见 [wake.md](wake.md)）。
