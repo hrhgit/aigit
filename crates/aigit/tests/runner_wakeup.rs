@@ -1,7 +1,7 @@
 mod common;
 
-use common::Lab;
-use serde_json::json;
+use common::{Lab, write_exec};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
@@ -306,4 +306,179 @@ fn queue_run_processed_counts_only_real_pre_land_checks_and_skips_idle_maintenan
     lab.quiet(&w1, &["land", "--no-wait"]);
     let with_hook = lab.ok(&repo, &["queue", "run"]);
     assert_eq!(with_hook["processed"], 1, "{with_hook}");
+}
+
+/// Gives `dir` a `followCommand` that, on its first call only, says it
+/// started, runs `nested`, and waits for `<gate>/go` (at most 30 seconds, so
+/// a broken run fails instead of hanging) before writing; then it notes that
+/// it returned. Later calls write at once. Writing applies main's change to
+/// the paths it is told.
+fn slow_follow(lab: &Lab, dir: &Path, gate: &Path, nested: &str) {
+    fs::create_dir_all(gate).unwrap();
+    fs::write(gate.join("hold"), "").unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+g='{gate}'
+input=$(cat)
+if [ -e "$g/hold" ]; then
+  rm -f "$g/hold"
+  : > "$g/started"
+  {nested}
+  i=0
+  while [ ! -e "$g/go" ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done
+  : > "$g/returned"
+fi
+old=$(printf '%s' "$input" | sed -n 's/.*"old_main":"\([0-9a-f]*\)".*/\1/p')
+new=$(printf '%s' "$input" | sed -n 's/.*"new_main":"\([0-9a-f]*\)".*/\1/p')
+paths=$(printf '%s' "$input" | sed -n 's/.*"paths":\[\([^]]*\)\].*/\1/p' | tr ',' ' ' | tr -d '"')
+[ -n "$paths" ] || exit 0
+git diff --binary "$old" "$new" -- $paths | git apply
+"#,
+        gate = gate.display()
+    );
+    let program = gate.join("follow");
+    write_exec(&program, &script);
+    lab.git(
+        &lab.repo(),
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    let line = format!("'{}'", program.display());
+    lab.git(dir, &["config", "--worktree", "aigit.followCommand", &line]);
+}
+
+/// Wait for `done` while the slow `followCommand` has not returned: what is
+/// waited for must happen before it does.
+fn before_follow_returns(lab: &Lab, gate: &Path, what: &str, mut done: impl FnMut() -> bool) {
+    lab.wait_until(what, || {
+        if done() {
+            return true;
+        }
+        assert!(
+            !gate.join("returned").exists(),
+            "{what}: only after followCommand returned"
+        );
+        false
+    });
+}
+
+// 12. 问检查的处理程序同一时刻只有一个，它只管问检查：一个目录的外部跟随停在屏障时，
+//     另一条要检查的请求照样先问、先落地；之前那次落地的事件也已送到，不等跟随做完。
+//     放开以后那个目录跟上两次落地。
+#[test]
+fn a_slow_follow_command_holds_up_neither_the_next_check_nor_events() {
+    let lab = Lab::new("slow-follow-check");
+    let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
+    let got = lab.root.join("got-events");
+    lab.plugin("rec", &format!("cat >> '{}'", got.display()));
+    lab.name_plugin("aigit.onEvent", "rec");
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    let gate = lab.root.join("gate");
+    slow_follow(&lab, &w3, &gate, "");
+    lab.write(&w1, "a.txt", "a\n");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+
+    std::thread::scope(|s| {
+        let runner = s.spawn(|| lab.run(&repo, &["queue", "run"], &[], None));
+        lab.wait_until("the walk to stop in w3's followCommand", || {
+            gate.join("started").exists()
+        });
+        before_follow_returns(&lab, &gate, "the landing's event handed over", || {
+            fs::read_to_string(&got).is_ok_and(|t| t.contains("\"landed\""))
+        });
+        lab.write(&w2, "b.txt", "b\n");
+        let e2 = lab.ok(&w2, &["land", "--no-wait"])["entry"]["entry"]
+            .as_i64()
+            .unwrap();
+        before_follow_returns(&lab, &gate, "the second check asked and landed", || {
+            lab.entry(e2)["state"] == "landed"
+        });
+        fs::write(gate.join("go"), "").unwrap();
+        let r = runner.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    lab.settle();
+    assert_eq!(head(&lab, &w3), lab.main());
+    assert_eq!(lab.read(&w3, "a.txt"), "a\n");
+    assert_eq!(lab.read(&w3, "b.txt"), "b\n");
+    assert_eq!(lab.commits_on_main(), 3);
+}
+
+// 12. 外部跟随里同步等一条要检查的落地：检查由另一个处理程序去问，等得到结果，
+//     不会等到超时（检查程序里这样等仍立刻报 nested，见 nested_locks.rs）。
+#[test]
+fn a_follow_command_can_wait_for_a_landing_that_needs_a_check() {
+    let lab = Lab::new("follow-waits-check");
+    let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    let gate = lab.root.join("gate");
+    lab.write(&w2, "b.txt", "b\n");
+    let nested = format!(
+        "printf '%s' \"$AIGIT_LOCKS\" > \"$g/locks\"\n  \
+         \"$AIGIT_EXE\" -C '{w2}' --json land --no-wait > \"$g/enq\" 2>&1\n  \
+         \"$AIGIT_EXE\" -C '{w2}' --json queue wait 2 --timeout 20 > \"$g/waited\" 2>&1\n  \
+         : > \"$g/go\"",
+        w2 = w2.display()
+    );
+    slow_follow(&lab, &w3, &gate, &nested);
+    lab.write(&w1, "a.txt", "a\n");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+
+    let run = lab.ok(&repo, &["queue", "run"]);
+    let read = |name: &str| fs::read_to_string(gate.join(name)).unwrap_or_default();
+    let enq: Value = serde_json::from_str(read("enq").trim()).unwrap_or(Value::Null);
+    // Only the locks really held are handed down: the walk's and w3's own.
+    let locks = read("locks");
+    assert!(locks.contains("spread.lock"), "{locks}");
+    assert!(locks.contains("aigit-work.lock"), "{locks}");
+    assert!(!locks.contains("runner.lock"), "{locks}");
+    assert_eq!(enq["entry"]["entry"], 2, "{}", read("enq"));
+    let waited: Value = serde_json::from_str(read("waited").trim()).unwrap_or(Value::Null);
+    assert_eq!(
+        waited["entry"]["state"],
+        "landed",
+        "{run} {}",
+        read("waited")
+    );
+    lab.settle();
+    assert_eq!(head(&lab, &w3), lab.main());
+    assert_eq!(lab.read(&w3, "b.txt"), "b\n");
+    assert_eq!(lab.commits_on_main(), 3);
+}
+
+// 55. 占位放开后主动跑 queue run，主干没再动也补看这个目录。这时另一个处理程序正在
+//     走访（停在别的目录的外部跟随里）：这次 queue run 交给它，它放开走访权后再走一遍。
+#[test]
+fn queue_run_while_another_walks_hands_a_released_directory_to_it() {
+    let lab = Lab::new("release-while-walking");
+    let repo = lab.repo();
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    let gate = lab.root.join("gate");
+    slow_follow(&lab, &w3, &gate, "");
+    lab.ok(&w2, &["hold", "build"]);
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+
+    std::thread::scope(|s| {
+        let runner = s.spawn(|| lab.run(&repo, &["queue", "run"], &[], None));
+        lab.wait_until("the walk to stop in w3's followCommand", || {
+            gate.join("started").exists()
+        });
+        assert_ne!(head(&lab, &w2), lab.main(), "a held directory is skipped");
+        lab.ok(&w2, &["hold", "--release", "build"]);
+        let again = lab.ok(&repo, &["queue", "run"]);
+        assert_eq!(again["running"], true, "{again}");
+        assert_ne!(
+            head(&lab, &w2),
+            lab.main(),
+            "nobody walks while it is walked"
+        );
+        fs::write(gate.join("go"), "").unwrap();
+        let r = runner.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    assert_eq!(head(&lab, &w2), lab.main(), "the walker walked once more");
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    assert_eq!(lab.commits_on_main(), 2);
 }

@@ -6,8 +6,17 @@
 //! is enabled and `refs/aigit/main` differs from `spread_seen` (a missing key
 //! counts as needing spread — "没有时当没铺过，重铺一遍" — so losing
 //! `cli/state.db` or opening a fresh center never skips spreading).
+//!
+//! A walk holds `spread.lock` (taken without waiting, [`try_walk`]); the first
+//! walk of every `queue run` also looks again at main it already spread, so a
+//! directory that was held or busy then follows without waiting for the next
+//! landing. That recheck does not open directories already at main with
+//! nothing pending.
 use super::catch_up::{CatchUpOutcome, catch_up_outcome};
+use super::kick::SPREAD_LOCK;
 use super::origin::is_tracked_dir;
+use super::recover_files::WORK_JOURNAL;
+use super::state::CatchUpBlockedSlot;
 use super::worktree::{self, Worktree};
 use super::{LOCK as WORK_LOCK, TryOpen, WorkDir};
 use crate::center::Center;
@@ -27,10 +36,9 @@ const SPREAD_WORKERS: usize = 4;
 
 /// The main that was last carried to the idle work directories (`spread`).
 pub(crate) const SPREAD_SEEN: &str = "spread_seen";
-const SPREAD_LOCK: &str = "spread.lock";
 
 /// Transient lock that forced `spread` or `mirror::align` to skip a directory
-/// or branch. Probed after releasing `runner.lock` so a concurrent unlock is
+/// or branch. Probed after releasing `spread.lock` so a concurrent unlock is
 /// never lost without needing a separate `runner.kick` marker file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BusyLock {
@@ -99,6 +107,64 @@ fn due(center: &Center, known_main: Option<&str>) -> Result<Option<(Option<Strin
     };
     let seen = center.cli.get(SPREAD_SEEN)?;
     Ok((seen.as_deref() != Some(main.as_str())).then_some((seen, main)))
+}
+
+/// The right to walk the directories: `spread.lock`, held for one walk.
+pub(crate) struct WalkTurn {
+    _lock: LockGuard,
+}
+
+/// Take the walk lock if nobody (this process's callers included) holds it.
+pub(crate) fn try_walk(center: &Center) -> Result<Option<WalkTurn>> {
+    let lock = LockGuard::try_take(&center.lock_path(SPREAD_LOCK))?;
+    Ok(lock.map(|lock| WalkTurn { _lock: lock }))
+}
+
+/// Someone else is walking and this run wanted to look at every directory
+/// again: forget where the last walk got to, so the holder walks once more
+/// after letting go (the same rule a `connect` uses).
+pub(crate) fn hand_over(center: &Center) {
+    if follows(center) {
+        let _ = center.cli.delete(SPREAD_SEEN);
+    }
+}
+
+/// Main to walk to and the `spread_seen` to replace: when main moved since
+/// the last walk, or on a `recheck` even when it has not.
+fn plan(center: &Center, recheck: bool) -> Result<Option<(Option<String>, String)>> {
+    if let Some(due) = due(center, None)? {
+        return Ok(Some(due));
+    }
+    if !recheck || !follows(center) {
+        return Ok(None);
+    }
+    Ok(center
+        .git
+        .ref_commit(MAIN)?
+        .map(|main| (Some(main.clone()), main)))
+}
+
+/// A directory already at (or ahead of) `main` with nothing half done,
+/// failed or blocked has nothing to follow: a recheck would only open it.
+/// Closing its landed change is left to `close_done_at_main` after the walk.
+fn settled_at(center: &Center, gitdir: &Path, main: &str) -> bool {
+    if gitdir.join(WORK_JOURNAL).exists() {
+        return false;
+    }
+    let Some(st) = WorkDir::glance_gitdir(gitdir) else {
+        return false;
+    };
+    let pending = st.merging.is_some() || st.applying.is_some() || st.following.is_some();
+    if pending
+        || st.catch_up_error.message().is_some()
+        || st.catch_up_blocked != CatchUpBlockedSlot::default()
+    {
+        return false;
+    }
+    let Ok((head, _)) = center.git.head_position(gitdir) else {
+        return false;
+    };
+    head == main || center.git.is_ancestor(main, &head).unwrap_or(false)
 }
 
 /// Whether idle work directories need a `spread` pass.
@@ -192,6 +258,57 @@ fn spread_main_checkout(
     Ok(true)
 }
 
+/// One enlisted worktree checked out on `main_ref` when the walk listed it.
+fn spread_on_main_ref(
+    center: &Center,
+    wt: Worktree,
+    main_ref: &str,
+    start_main: &str,
+    brought: &mut Vec<String>,
+    skipped_busy: &mut bool,
+    busy_locks: &mut Vec<BusyLock>,
+) -> Result<()> {
+    let wt_gitdir = wt.gitdir.clone();
+    let mut wd = match WorkDir::open_if_free_at(center, wt.root, wt.gitdir)? {
+        TryOpen::Free(wd) => wd,
+        TryOpen::CommandBusy => {
+            *skipped_busy = true;
+            busy_locks.push(BusyLock::Flock(wt_gitdir.join(WORK_LOCK)));
+            return Ok(());
+        }
+        TryOpen::Occupied => return Ok(()),
+    };
+    let on_main = spread_main_checkout(
+        center,
+        &mut wd,
+        main_ref,
+        start_main,
+        brought,
+        skipped_busy,
+        busy_locks,
+    )?;
+    if on_main {
+        return Ok(());
+    }
+    // Branch switched away from `main_ref` right before opening; handle as non-main.
+    let cur_branch = wd.branch().ok().flatten();
+    let res = spread_opened_non_main(
+        center,
+        &mut wd,
+        &wt_gitdir,
+        cur_branch.as_deref(),
+        start_main,
+    );
+    if let Some(dir) = res.brought {
+        brought.push(dir);
+    }
+    if let Some(lock) = res.busy {
+        *skipped_busy = true;
+        busy_locks.push(lock);
+    }
+    Ok(())
+}
+
 struct NonMainResult {
     brought: Option<String>,
     busy: Option<BusyLock>,
@@ -280,6 +397,12 @@ fn has_follow_command(center: &Center, targets: &[Worktree]) -> bool {
     })
 }
 
+/// Whether a walk may hand files to an outside `followCommand` (any work
+/// directory, the main checkout included).
+pub(crate) fn follow_configured(center: &Center) -> bool {
+    worktree::list(center).is_ok_and(|all| has_follow_command(center, &all))
+}
+
 fn spread_non_main_batch(
     center: &Center,
     targets: Vec<Worktree>,
@@ -356,81 +479,64 @@ fn spread_non_main_batch(
 /// Single non-blocking pass over live enlisted worktrees (skipping any directory
 /// in `skip`, e.g. a main checkout whose `followCommand` already failed in `align`).
 ///
-/// Reads `main` once at the start under `spread.lock` and advances `spread_seen`
-/// via CAS to that starting main commit on completion — unless at least one
-/// directory was skipped due to a transient lock (`skipped_busy`), in which case
-/// `spread_seen` stays behind for the next runner kick. If main moved during the
-/// pass, `needs_spread` remains true and the runner performs another round.
-pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
-    if due(center, None)?.is_none() {
-        return Ok(SpreadOutcome::default());
-    }
-    let _lock = LockGuard::take(&center.lock_path(SPREAD_LOCK))?;
-    let Some((start_seen, start_main)) = due(center, None)? else {
+/// Reads `main` once at the start (the caller holds the walk lock) and advances
+/// `spread_seen` via CAS to that starting main commit on completion — unless at
+/// least one directory was skipped due to a transient lock (`skipped_busy`), in
+/// which case `spread_seen` stays behind for the next runner kick. If main moved
+/// during the pass, `needs_spread` remains true and the runner performs another
+/// round. With `recheck`, the pass runs even when main was spread already.
+pub(crate) fn spread(
+    center: &Center,
+    _turn: &WalkTurn,
+    skip: &[PathBuf],
+    recheck: bool,
+) -> Result<SpreadOutcome> {
+    let Some((start_seen, start_main)) = plan(center, recheck)? else {
         return Ok(SpreadOutcome::default());
     };
-    test_pause("spread");
+    // Test pauses mark a walk to a main not spread yet, not a recheck.
+    let moved = start_seen.as_deref() != Some(start_main.as_str());
+    if moved {
+        test_pause("spread");
+    }
     let main_ref = branch_ref(center);
     let mut brought = vec![];
     let mut skipped_busy = false;
     let mut busy_locks = vec![];
     let mut enlisted = vec![];
-    // Pre-fetch all open changes once for this spread pass (reusing a warm
-    // snapshot from `prepare` when already at `start_main`) so every idle
-    // worktree incurs 0 extra `op: "changes"` queries (F49).
-    let worktrees = worktree::list(center)?;
-    if worktrees.iter().any(|wt| is_tracked_dir(&wt.gitdir))
-        && center.attached_snap_for(&start_main).is_none()
-    {
-        let _ = center.fetch_attached();
-    }
-    let mut non_main = Vec::new();
-    for wt in worktrees {
+    let mut targets = Vec::new();
+    for wt in worktree::list(center)? {
         if !is_tracked_dir(&wt.gitdir) {
             continue;
         }
         enlisted.push(wt.gitdir.clone());
-        if skip.iter().any(|p| p == &wt.root) {
+        // A recheck opens only directories that may have something to follow;
+        // after a landing nearly all do, and opening them is the check itself.
+        if skip.iter().any(|p| p == &wt.root)
+            || (!moved && settled_at(center, &wt.gitdir, &start_main))
+        {
             continue;
         }
+        targets.push(wt);
+    }
+    // Pre-fetch all open changes once for this spread pass (reusing a warm
+    // snapshot from `prepare` when already at `start_main`) so every idle
+    // worktree incurs 0 extra `op: "changes"` queries (F49).
+    if !targets.is_empty() && center.attached_snap_for(&start_main).is_none() {
+        let _ = center.fetch_attached();
+    }
+    let mut non_main = Vec::new();
+    for wt in targets {
         if wt.branch.as_deref() == Some(main_ref.as_str()) {
-            let wt_gitdir = wt.gitdir.clone();
-            let mut wd = match WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)? {
-                TryOpen::Free(wd) => wd,
-                TryOpen::CommandBusy => {
-                    skipped_busy = true;
-                    busy_locks.push(BusyLock::Flock(wt_gitdir.join(WORK_LOCK)));
-                    continue;
-                }
-                TryOpen::Occupied => continue,
-            };
-            if spread_main_checkout(
+            spread_on_main_ref(
                 center,
-                &mut wd,
+                wt,
                 &main_ref,
                 &start_main,
                 &mut brought,
                 &mut skipped_busy,
                 &mut busy_locks,
-            )? {
-                continue;
-            }
-            // Branch switched away from `main_ref` right before opening; handle as non-main.
-            let cur_branch = wd.branch().ok().flatten();
-            let res = spread_opened_non_main(
-                center,
-                &mut wd,
-                &wt_gitdir,
-                cur_branch.as_deref(),
-                &start_main,
-            );
-            if let Some(dir) = res.brought {
-                brought.push(dir);
-            }
-            if let Some(lock) = res.busy {
-                skipped_busy = true;
-                busy_locks.push(lock);
-            }
+            )?;
             continue;
         }
         non_main.push(wt);
@@ -443,8 +549,10 @@ pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
         &mut skipped_busy,
         &mut busy_locks,
     )?;
-    test_pause("spread_before_seen");
-    if !skipped_busy {
+    if moved {
+        test_pause("spread_before_seen");
+    }
+    if moved && !skipped_busy {
         let _ = center
             .cli
             .cas(SPREAD_SEEN, start_seen.as_deref(), &start_main)?;

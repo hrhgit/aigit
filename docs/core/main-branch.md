@@ -63,17 +63,17 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 | 路径 | 锁获取序列与占位 |
 |---|---|
-| `queue run` 问检查并收尾 | `runner.lock(E,T)`（在 `session.prepare()` 之前先试拿，拿不到立即返回；问 `pre-land` 时经 `AIGIT_LOCKS` 导出；收尾前取消导出但仍持系统锁，再依次跑分支对齐与 `spread`）→ 经请求调内核 |
+| `queue run` 问检查 | `runner.lock(E,T)`（只在问 `pre-land`、重问和写回结论时持有，持有期间经 `AIGIT_LOCKS` 导出；拿不到就留给持有者，它放锁后复查）→ 经请求调内核。`session.prepare()` 时不拿，准备阶段的分支对齐叫 `followCommand` 也挡不住问检查 |
 | `mirror::align`（未检出分支） | `branch.lock(E,T)` → `cli/state.db` 写（`take_in` 在 `branch.lock` 外发 `advance` 请求） |
 | `mirror::align`（已检出分支） | `branch.lock(E,T)`（看）→ 放锁 → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch::advance` 短持 `branch.lock(E,T)` → 放锁后 `catch_up` / `reached_main` |
-| `spread` 与 `followCommand` | `runner.lock(E,T)`（已在 `queue run` 中持有）→ `spread.lock(E,B)` → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch.lock(E,T)`（仅主检出移动分支时）→ `cli/state.db` 写；调 `aigit.followCommand` 时叠持 `spread.lock` + 该目录 `aigit-work.lock`（从 `align` 调入时不持 `spread.lock`） |
+| `queue run` 走访：分支对齐、`spread` 与 `followCommand` | 先放开 `runner.lock`，再 `spread.lock(E,T)`（走访权；拿不到就留给持有者，它放锁后复查）→ `mirror::align` → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch.lock(E,T)`（仅主检出移动分支时）→ `cli/state.db` 写；调 `aigit.followCommand` 时叠持 `spread.lock` + 该目录 `aigit-work.lock`，不持 `runner.lock`（从命令准备阶段的 `align` 调入时也不持 `spread.lock`）。Git 维护在两把锁之外跑 |
 | `sync` / `merge` / `publish` / `land` / `new` / `close` / `abandon` | `aigit-work.lock(E,B)` → `branch.lock(E,B)`（仅主检出移动分支或补齐 intake 时）→ 经请求调内核 / 写 `cli/state.db`；`land` 等落地前先写进程号占位 `aigit-hold/<前缀>-<pid>-<序号>` 再放开 `aigit-work.lock`，等完重新拿锁并核对 |
 | `aigit hold` | 写/放占位时短持 `aigit-work.lock(E,B)`，不连中心；不带参数查看不拿锁 |
 | `status` | 准备阶段按需对齐 `main` 分支（`mirror::align`，主检出存在中断写盘、`merging`/`following` 或损坏 `aigit-work.json` 时跳过）；`aigit-work.lock(E,B)`（不恢复中断写盘、不收尾 `merging`/`following`、不改名坏掉的 `aigit-work.json`，内存现算状态不写盘）→ 放锁 → 问 `status` 插件 |
 | `main-hook`（`post-commit`） | `aigit-work.lock(E,T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(E,T)` → 读状态并落盘 `mainhook.json` |
 | `plugin run` 送事件 | `event.lock(S,T)`（新版之间共享、不进 `AIGIT_LOCKS`，仅与旧版 `plugin run` 和格式升级的 `event.lock(E,T)` 互斥；旧锁被排他占用或全部已登记订阅者都在忙时，在 `session.prepare()` 之前直接返回）→ 各订阅者独立 `event-locks/<编码>.event.lock(E,T)`（仅把该订阅者自己的锁经 `AIGIT_LOCKS` 导出给其回调，跨越该订阅者的 `on-event` 调用，放锁后复查）→ `cli/state.db` 条件写 |
 
-**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。排队的后台程序调检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `runner.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）、带 `--no-wait` 的 `land`/`revert`、写 `verdict` 或只读命令照常运行。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
+**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。排队的后台程序调检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `runner.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）、带 `--no-wait` 的 `land`/`revert`、写 `verdict` 或只读命令照常运行。只导出真正拿着的锁：`followCommand` 被叫时 `runner.lock` 已经放开，不在其中，回调里等一条要检查的落地由另一个排队的后台程序去问，等得到结果；在它自己的目录里运行要拿目录锁的命令仍报 `nested`。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
 
 主检出有未提交的修改挡住 `main` 跟上时属于正常状态，不是警报：状态记在 `cli/state.db` 的 `branch_note` 里，每个目录的 `aigit status` 正文给一行说明（`主检出 <目录> 有没提交的修改，main 落后主干 N 次落地；在那里运行 aigit sync 跟上`）。只有真的卡住（`conflict`/`unrelated`/`bad_ref`/`apart`、一次 `sync` 或自动追平失败、`catch_up_error`、或落后满一天）才进 `警报：` 段（`alarm: true`）。mirror 状态只在一处格式化（`mirror_line`），每条命令（含 `status`/`sync`/`publish`/`land`）只输出一次，`sync`/`publish` 不出空的 `警报：` 块。
 

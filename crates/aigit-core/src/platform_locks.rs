@@ -107,29 +107,6 @@ impl LockGuard {
         Ok(Some(Self::register(file, path, private)))
     }
 
-    /// Remove this lock from the in-process `AIGIT_LOCKS` export table while
-    /// keeping the OS file lock held (used by `aigit queue run` after leaving
-    /// its `pre-land` check loop so `followCommand` during `spread` can wait).
-    pub fn unexport(&mut self) {
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|h| h.token == self.token) {
-            held.swap_remove(pos);
-        }
-    }
-
-    /// Re-register this still-held lock in `AIGIT_LOCKS` (no-op if already present).
-    pub fn reexport(&mut self, path: &Path) {
-        let norm = normalize(path);
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if !held.iter().any(|h| h.token == self.token) {
-            held.push(Held {
-                token: self.token,
-                path: norm,
-                private: false,
-            });
-        }
-    }
-
     fn register(file: File, path: &Path, private: bool) -> Self {
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let norm = normalize(path);

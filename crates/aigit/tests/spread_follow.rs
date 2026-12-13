@@ -377,3 +377,33 @@ fn status_distinguishes_caught_up_range_and_subsequent_behind() {
     );
     assert!(!t4.contains("在那之后"), "{t4}");
 }
+
+// 55. 被占着的目录跳过，水位照常前进；放开占位（纯本地，不叫醒谁）以后一直没有新的落地，
+//     主动跑一次 queue run 就补看已接入目录的基线，把它带到主干，不另做提交。没在占位的
+//     目录和放开前一样，没被这次补看多动一下。
+#[test]
+fn queue_run_brings_a_directory_released_after_the_last_landing() {
+    let lab = Lab::new("s-release-quiet");
+    let repo = lab.repo();
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    lab.ok(&w2, &["hold", "build"]);
+    lab.set_line(&w1, "f.txt", 2, "two");
+    land(&lab, &w1);
+    let main = lab.main();
+    assert_eq!(head(&lab, &w3), main);
+    assert_ne!(head(&lab, &w2), main, "a held directory is skipped");
+    let w3_reflog = lab.git(&w3, &["reflog", "--format=%H"]);
+
+    lab.ok(&w2, &["hold", "--release", "build"]);
+    assert_ne!(head(&lab, &w2), main, "releasing a hold wakes nobody");
+    let run = lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(run["running"], false, "{run}");
+    assert_eq!(brought(&run), ["w2"], "{run}");
+    assert_eq!(head(&lab, &w2), main);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    assert_eq!(lab.commits_on_main(), 2);
+    assert_eq!(lab.git(&w3, &["reflog", "--format=%H"]), w3_reflog);
+
+    let idle = lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(brought(&idle), [""; 0], "{idle}");
+}

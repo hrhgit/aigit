@@ -91,14 +91,14 @@
 
 **结论只认提交。** 主干未动时，写入或撤掉结论前先单独核对它指向的在排候选，确认它现在是否还能使用。写完才跑完整一轮，避免检查名单缩短时用即将撤掉的放行落地。 落地前的检查和落地后的测试是同一种东西，都是对一个提交的结论。任何程序都能发 `{"op":"verdict","by":<名>,"commit":<提交>,"decision":"pass"|"fail"|"pending"|null,…}` 写下或撤掉自己的结论。内核只把结论记在版本、主干第一父线上的提交或 `trunk_landings` 记录里的落地或排着的条目的候选上（别的收下不记，`used` 回答该提交是不是排着的条目的候选或 `land` 版本；主干提交上的结论落库记着且 `used: false`，内核只拿候选和版本上的结论定落不落）。对版本说的结论在主干前进、候选重做后继续算数（`fail` 一直算数，直到改口或出新版）；对候选说的结论只在那个候选上算数，候选重做、被拒、取消、`noop` 或原位换版时删除，落地后留在已落提交上。写 `pending` 时给匹配的排着的条目记 `waiting` 事件。
 
-**排队的后台程序（`aigit queue run`）。** 一次只跑一个（命令行自己的 `runner.lock`，不拿内核任何锁）：
+**排队的后台程序（`aigit queue run`）。** 问检查同一时刻只有一个进程（命令行自己的 `runner.lock`，不拿内核任何锁）；这把锁只管第 1–3 步，第 4 步的走访另拿 `spread.lock`，各自拿不到就留给持有者：
 
 1. **问**：发 `queue` 读排着的条目；对每条有候选的，按配置顺序找第一个对候选和版本都没有结论的检查程序，照 `../plugins/pre-land.md` 启动它并把标准输出的**回答**（`allow`/`deny`/`pending` 加 `reason`）转成内核 `verdict` 的**结论**（`pass`/`fail`/`pending` 加 `message`；含 `"about":"version"` 写到版本提交；找不到程序、名字不合法、启动失败、超过 `aigit.hookTimeout`、输出超过 4 MB、回答不合协议写 `fail` 并带 `infra` 种类）。前一个放行才问下一个；每写回一条重新读队列，直到没有可问的。
 2. **重问**：结论为 `pending` 且距写入时间已过 `aigit.reaskAfter` 秒（默认 600，0 不重问）的，只重问那个检查程序；别的检查程序对同一候选或版本说过的 `pass` 继续算数。
 3. **`aigit queue retry <号>`**：只把这条条目里每条 `pending` 结论各自所指对象（`about` 指定的候选或版本）上的 `pending` 结论撤掉（`decision: null`），不动同一检查程序在另一对象上或别的检查程序已有的 `pass`/`fail` 结论，再由命令退出时拉起排队的后台程序重问；已结束、不在等或没有 `pending` 结论时什么也不做，`retried` 为 `false`，退出码 0。
-4. 接着让 `main` 分支跟上、把主干铺到空闲工作目录；仅当本轮确实提交过 `pre-land` 结论时跑 `git maintenance run --auto`。
+4. 放开 `runner.lock` 以后，再让 `main` 分支跟上、把主干铺到空闲工作目录；仅当本轮确实提交过 `pre-land` 结论时跑 `git maintenance run --auto`。这一步可能叫很慢的 `followCommand`，这期间新排上队的请求由另一个后台程序去问检查；可能叫 `followCommand` 的走访先把事件交给 `on-event` 插件再开始。
 
-**什么时候拉起与命令出口开销。** 打开中心的命令结束时发一次 `main` 请求（没有全量订阅的 `on-event` 插件时带 `on_disk: true`，不刷盘）：空队列时 `wanted == 0`，只查一次内核库、不读 `queue`、不读 `aigit.reaskAfter`、不写库，只检查是否需要补铺主干（`spread_seen`）或对齐 `main` 分支（内置 git 库接管时进程内完成）；`wanted > 0` 时再读 `queue`，有缺结论或到期重问的，或者需要补铺主干、对齐 `main` 分支时，直接检查 `runner.lock`，没人拿着就在后台拉起 `aigit queue run`（`AIGIT_NO_RUNNER` 关掉）。`aigit queue run` 进场先试拿 `runner.lock`，拿不到直接退出、不做准备工作；每轮处理完队列、分支对齐与铺主干后，放开 `runner.lock` 并调 `center.done()`，随即照与 `aigit plugin run` 一致的办法复查真实状态（队列有无新可问或到期重问条目、`spread` 是否有新接入目录 / `spread_seen` 未追平 / 上轮跳过目录的瞬时锁已释放、`main` 分支是否仍需对齐或对齐锁已释放；仅因瞬时锁释放触发的无进展重跑上限 4 轮），有活就在本进程内重新拿锁再跑一轮，不用单独的记号文件，也不会在退出窗口里丢唤醒。不要检查程序时，`enqueue` 回答里就已经是 `landed`。
+**什么时候拉起与命令出口开销。** 打开中心的命令结束时发一次 `main` 请求（没有全量订阅的 `on-event` 插件时带 `on_disk: true`，不刷盘）：空队列时 `wanted == 0`，只查一次内核库、不读 `queue`、不读 `aigit.reaskAfter`、不写库，只检查是否需要补铺主干（`spread_seen`）或对齐 `main` 分支（内置 git 库接管时进程内完成）；`wanted > 0` 时再读 `queue`，有缺结论或到期重问的，直接检查 `runner.lock`；只需补铺主干、对齐 `main` 分支时检查 `spread.lock`；没人拿着就在后台拉起 `aigit queue run`（`AIGIT_NO_RUNNER` 关掉），有人拿着就不拉起、交给持有者。`aigit queue run` 进场不先拿锁，准备阶段（其中的分支对齐可能叫 `followCommand`）不带着任何一把锁。每轮先非阻塞地拿 `runner.lock` 问检查，放锁、调 `center.done()`，再非阻塞地拿 `spread.lock` 走访，放锁；随即照与 `aigit plugin run` 一致的办法复查真实状态（队列有无新可问或到期重问条目、`spread` 是否有新接入目录 / `spread_seen` 未追平 / 上轮跳过目录的瞬时锁已释放、`main` 分支是否仍需对齐或对齐锁已释放；仅因瞬时锁释放触发的无进展重跑上限 4 轮），哪一段有活就在本进程内重新试拿那一段的锁再跑；要的锁在别人手里就结束，由持有者放锁后复查。不用单独的记号文件，也不会在退出窗口里丢唤醒。回答里的 `running` 说本次有没有碰到别人拿着它要的锁。不要检查程序时，`enqueue` 回答里就已经是 `landed`。
 
 **报警在读的时候现算。** `aigit status`（及 `--json` 的 `queue_alarms`）按当前时间与 `aigit.queueAlarm`（默认 1800 秒，0 不报）现算：排上队超时未结束的条目列出号、改动、已等秒数和卡在哪（有 `pending` 检查程序说等谁与原话第一行，否则说前面几条）；另有最近一次环境故障的检查程序警报（`hook_infra`，正常回答或移出配置即撤）。不再记录 `queue_alarm` 事件，命令出口也不补报。
 

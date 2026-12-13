@@ -10,8 +10,12 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
 
-/// Exclusive runner lock file inside `<data-dir>`.
+/// Lock of the check-dispatch phase of `queue run` inside `<data-dir>`.
 pub const RUNNER_LOCK: &str = "runner.lock";
+
+/// Lock of the walk phase of `queue run` (aligning the branch `main`,
+/// spreading main to the directories) inside `<data-dir>`.
+pub const SPREAD_LOCK: &str = "spread.lock";
 
 /// Default `aigit.reaskAfter` seconds (10 minutes; 0 disables re-asking).
 const DEFAULT_REASK_SECS: u64 = 600;
@@ -22,17 +26,18 @@ pub fn try_runner_lock(data_dir: &Path) -> Result<Option<LockGuard>> {
 }
 
 /// Start `aigit queue run` in the background unless `AIGIT_NO_RUNNER` is set or
-/// a runner already holds `runner.lock`.
+/// a runner already holds `lock`, the lock of the phase that has work.
+/// Returns whether a runner now works on that phase.
 ///
 /// Wakeups are never lost without a separate `.kick` file: every caller finishes
 /// its state mutation (queue write, main ref move, `spread_seen` delete, or
-/// releasing `aigit-work.lock`) BEFORE testing `runner.lock`, and the active
-/// runner re-checks real state AFTER dropping `runner.lock`.
-fn spawn_runner(common: &Path, data_dir: &Path) -> bool {
+/// releasing `aigit-work.lock`) BEFORE testing the lock, and the holder
+/// re-checks real state AFTER dropping it.
+fn spawn_runner(common: &Path, data_dir: &Path, lock: &str) -> bool {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return false;
     }
-    let ready = || try_take(&lock_at(&data_dir.join(RUNNER_LOCK))?);
+    let ready = || try_take(&lock_at(&data_dir.join(lock))?);
     match ready() {
         Ok(true) => {}
         Ok(false) => return true,
@@ -165,10 +170,16 @@ pub fn probe_queue_work(center: &Center, info: &MainInfo) -> bool {
 /// start `aigit queue run` in the background if queue checks need asking,
 /// idle work directories need `spread`, or `aigit.main` needs aligning.
 ///
+/// Checks wake the runner only when `runner.lock` is free and the walk only
+/// when `spread.lock` is free: a runner sitting in a slow `followCommand`
+/// does not keep a new check from being asked, and a walk already under way
+/// looks again after letting go instead of a second process waiting for it.
+///
 /// Returns `true` when the queue is empty (`info.wanted == 0`) and an
 /// active/freshly-started runner is only catching up idle work directories
 /// (`spread`), so `CenterSession::finish` can defer `plugin::kick` to that
-/// runner's exit instead of racing `on-event` plugins against `spread`.
+/// runner's exit instead of racing `on-event` plugins against `spread` (a
+/// walk that may call a `followCommand` hands events over before it).
 pub fn kick_runner_with(center: &Center, info: &MainInfo, queue_work: bool) -> bool {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return false;
@@ -177,10 +188,12 @@ pub fn kick_runner_with(center: &Center, info: &MainInfo, queue_work: bool) -> b
     let need_align = !queue_work
         && !need_spread
         && mirror::needs_align(center, Some(&info.main)).unwrap_or(false);
-    if !queue_work && !need_spread && !need_align {
-        return false;
-    }
-    let active = spawn_runner(&center.git.common, &center.dir);
+    let lock = match (queue_work, need_spread || need_align) {
+        (true, _) => RUNNER_LOCK,
+        (false, true) => SPREAD_LOCK,
+        (false, false) => return false,
+    };
+    let active = spawn_runner(&center.git.common, &center.dir, lock);
     active && info.wanted == 0 && need_spread
 }
 

@@ -322,8 +322,9 @@ fn spread_skipped_lock_unlock_while_runner_holds_lock_is_not_lost() {
 }
 
 /// A new `pre-land`-gated landing enqueued (with runner kicking enabled) while
-/// an active runner is already in `spread` must not be orphaned when that runner
-/// exits: `runner.kick` makes the runner loop in-process and process it.
+/// an active runner is already in `spread` must not be orphaned: the walk does
+/// not hold `runner.lock`, so the enqueue's own exit starts another runner that
+/// asks the check at once, and the walking runner spreads the new main after.
 #[test]
 fn queue_entry_enqueued_during_spread_is_processed_without_lost_wakeup() {
     let lab = Lab::new("spread-enqueue-kick");
@@ -353,28 +354,32 @@ fn queue_entry_enqueued_during_spread_is_processed_without_lost_wakeup() {
         });
         assert!(gate.join("reached").exists());
 
-        // Enqueue w2 with runner kicking enabled while `runner.lock` is held.
+        // Enqueue w2 with runner kicking enabled while the first runner walks.
         lab.write(&w2, "g.txt", "from w2\n");
         let enq = lab.ok(&w2, &["land", "--no-wait"]);
         assert_eq!(enq["entry"]["state"], "queued", "{enq}");
         let id = enq["entry"]["entry"].as_i64().unwrap();
-
-        let _ = fs::remove_file(gate.join("reached"));
-        fs::write(gate.join("go"), "").unwrap();
-        lab.wait_until("runner processed w2 and entered second spread", || {
-            gate.join("reached").exists() || runner.is_finished()
+        lab.wait_until("another runner to land w2 during the walk", || {
+            lab.entry(id)["state"] == "landed"
         });
-        if gate.join("reached").exists() {
-            let _ = fs::remove_file(gate.join("reached"));
-            fs::write(gate.join("go"), "").unwrap();
-        }
+        assert!(!runner.is_finished(), "the walk is still stopped");
+
+        // Let the walker go through every later walk (the new main) too.
+        lab.wait_until("the walking runner to finish", || {
+            if gate.join("reached").exists() {
+                let _ = fs::remove_file(gate.join("reached"));
+                fs::write(gate.join("go"), "").unwrap();
+            }
+            runner.is_finished()
+        });
         drop(_rel);
         let run = runner.join().unwrap();
         assert_eq!(run.code, 0, "{} {}", run.out, run.err);
-        assert_eq!(run.json["processed"], 2, "{}", run.out);
+        assert_eq!(run.json["processed"], 1, "{}", run.out);
         id
     });
 
+    lab.settle();
     assert_eq!(lab.entry(e2_id)["state"], "landed");
     assert_eq!(lab.on_main("g.txt"), "from w2");
     assert_eq!(head(&lab, &w1), lab.main());

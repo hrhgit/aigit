@@ -35,7 +35,7 @@
 
 | 哪一类 | 文件 | 路径 | 几处 | 为什么还在 |
 |---|---|---|---|---|
-| 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 1 | 常量 `KERNEL_DB`，供 `center::is_initialized`（`queue run`/`plugin run` 拿锁前与 `plugin add` 探测中心是否已建）及 `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话共用 |
+| 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 1 | 常量 `KERNEL_DB`，供 `center::is_initialized`（`plugin run` 拿锁前与 `plugin add` 探测中心是否已建）及 `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话共用 |
 | 步骤 | `crates/aigit/src/upgrade/mod.rs` | `state.db` | 2 | 过渡：格式 1/2→3 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
 | 步骤 | `crates/aigit/src/upgrade/mod.rs` | `queue.lock` | 1 | 过渡：格式 1/2→3 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
 | 步骤 | `crates/aigit/src/upgrade/mod.rs` | `refresh.lock` | 1 | 过渡：格式 1/2→3 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |

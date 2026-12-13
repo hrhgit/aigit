@@ -164,34 +164,6 @@ fn say(text: &str) {
     let _ = writeln!(out, "{text}").and_then(|_| out.flush());
 }
 
-enum BgLock {
-    Taken(aigit_core::platform::LockGuard),
-    Busy,
-    NoCenter,
-}
-
-/// Take a background worker's exclusive lock (`runner.lock` or `event.lock`)
-/// BEFORE `session.prepare()` runs `mirror::align` / `close_gone`, so a second
-/// worker returns immediately without doing prepare work.
-fn try_bg_lock(dir: &std::path::Path, lock_name: &str, unexport: bool) -> Result<BgLock> {
-    let Ok(common) = Center::common_dir(dir) else {
-        return Ok(BgLock::NoCenter);
-    };
-    if !center::is_initialized(&common) {
-        return Ok(BgLock::NoCenter);
-    }
-    let data = common.join("aigit");
-    match aigit_core::platform::LockGuard::try_take(&data.join(lock_name))? {
-        Some(mut lock) => {
-            if unexport {
-                lock.unexport();
-            }
-            Ok(BgLock::Taken(lock))
-        }
-        None => Ok(BgLock::Busy),
-    }
-}
-
 fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
     if matches!(cli.cmd, Cmd::MainHook) {
         return out(mainhook::dispatch(cli.dir.as_deref()), "");
@@ -451,18 +423,9 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             told(r, show_text)
         }
         Cmd::Queue { cmd } => {
-            let runner_lock = if matches!(cmd, QueueCmd::Run) {
-                match try_bg_lock(&dir, workdir::RUNNER_LOCK, true)? {
-                    BgLock::Taken(lock) => Some(lock),
-                    BgLock::Busy => {
-                        let r = json!({"running": true, "processed": 0, "brought": []});
-                        return out(r, "已经有一个处理程序在跑");
-                    }
-                    BgLock::NoCenter => None,
-                }
-            } else {
-                None
-            };
+            // `queue run` takes neither of its locks here: they are tried
+            // phase by phase in `run_queue`, and none is held through
+            // `prepare()`, whose alignment may call a slow `followCommand`.
             let (center, initial) = session.prepare_with_align()?;
             match cmd {
                 QueueCmd::Ls { all } => {
@@ -484,7 +447,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                             }
                         }
                     };
-                    let (r, text) = workdir::run_queue(center, runner_lock, initial, &after)?;
+                    let (r, text) = workdir::run_queue(center, initial, &after)?;
                     out(r, text)
                 }
                 QueueCmd::Retry { entry } => {
