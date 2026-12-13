@@ -317,7 +317,9 @@ def run_entry(root, spec, rt, sysbin, sysbin_no_git, strace_bin, strace_err, fil
             expected_versions = (warmup + reps + 1) + ((4 + 2 * (warmup + reps)) if subagent else 0)
             verify_scene_state(bins, env, host, w, nf, nw, delivered_ctx, expected_versions)
             if subagent:
-                row['subagent_parity_check'] = verify_subagent_lineage_parity(bins, env, host, w, f, sub_invoke)
+                row['subagent_parity_check'] = verify_subagent_lineage_parity(
+                    bins, env, host, w, f, sub_invoke, reps,
+                )
             print(json.dumps({'label': label, 'host': host, 'git_mode': git_mode or 'env', **row}), flush=True)
             rows.append(row)
             raw_rows.append(raw_map)

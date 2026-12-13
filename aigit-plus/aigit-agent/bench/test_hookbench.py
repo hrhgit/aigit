@@ -98,6 +98,8 @@ if FAULT == "skip_main_rep_publish" and hook_name == "PostToolUse" and payload.g
             sys.exit(0)
 
 if FAULT == "drop_first_lineage_only" and hook_name == "PostToolUse" and payload.get("agent_id") == "sub-count-first":
+    # Even if an extra git process runs, skipping lineage lookup on sub-count-first must fail real handoff.
+    subprocess.run(["git", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     orig_build = h.build_hook_request
     def patched_build_first(hn, pl):
         req, wd, sc, err = orig_build(hn, pl)
@@ -105,6 +107,26 @@ if FAULT == "drop_first_lineage_only" and hook_name == "PostToolUse" and payload
             req.pop("lookups", None)
         return req, wd, sc, err
     h.build_hook_request = patched_build_first
+
+if FAULT == "drop_rep_lineage_only" and hook_name == "PostToolUse" and payload.get("agent_id") == "sub-rep-0":
+    orig_build = h.build_hook_request
+    def patched_build_rep(hn, pl):
+        req, wd, sc, err = orig_build(hn, pl)
+        if req and "lookups" in req:
+            req.pop("lookups", None)
+        return req, wd, sc, err
+    h.build_hook_request = patched_build_rep
+
+if FAULT == "wrong_parent_lineage":
+    from claude_host import lineage
+    lineage.resolve_claude_lineage = lambda pl: {{"parent": "sub-hot"}} if pl.get("agent_id") != "sub-hot" else {{"parent_is_root": True}}
+
+if FAULT == "hardcode_sub_root_lineage":
+    from claude_host import lineage
+    lineage.resolve_claude_lineage = lambda _pl: {{"parent": "sub-root"}}
+
+if FAULT == "equal_git_on_cached" and hook_name == "PostToolUse" and payload.get("agent_id") == "sub-hot":
+    subprocess.run(["git", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 if FAULT == "bypass_to_builtin" and hook_name != "PreToolUse":
     agent = h.locate_agent_bin() or "aigit-agent"
@@ -286,7 +308,62 @@ class HookbenchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, f'stdout={r.stdout}\nstderr={r.stderr}')
         rep = json.loads(out.read_text(encoding='utf-8'))
         self.assertIs(rep['ok'], False)
-        self.assertIn('lineage', rep['error'])
+        self.assertIn('sub-count-first', rep['error'])
+        self.assertIn('lineage mismatch', rep['error'])
+
+    def test_skipped_timed_rep_lineage_lookup_fails(self):
+        bad = make_faulty_claude_wrapper(self.tmp, 'drop_rep_lineage_only')
+        out = self.tmp / 'fail-rep-lineage.json'
+        r = run_hb(self.bin_dir, out, [
+            '--host', 'claude-code', '--program', str(bad), '--subagent',
+            '--files', '4', '--words', '0', '--reps', '1', '--warmup', '0',
+        ])
+        self.assertEqual(r.returncode, 1, f'stdout={r.stdout}\nstderr={r.stderr}')
+        rep = json.loads(out.read_text(encoding='utf-8'))
+        self.assertIs(rep['ok'], False)
+        self.assertIn('sub-rep-0', rep['error'])
+        self.assertIn('lineage mismatch', rep['error'])
+
+    def test_wrong_parent_lineage_attribution_fails(self):
+        for fault_mode, expected_agent, expected_got in (
+            ('wrong_parent_lineage', 'sub-count-first', 'sub-hot'),
+            ('hardcode_sub_root_lineage', 'sub-peer', 'sub-root'),
+        ):
+            with self.subTest(fault_mode=fault_mode):
+                bad = make_faulty_claude_wrapper(self.tmp, fault_mode)
+                out = self.tmp / f'fail-{fault_mode}.json'
+                r = run_hb(self.bin_dir, out, [
+                    '--host', 'claude-code', '--program', str(bad), '--subagent',
+                    '--files', '4', '--words', '0', '--reps', '1', '--warmup', '0',
+                ])
+                self.assertEqual(r.returncode, 1, f'stdout={r.stdout}\nstderr={r.stderr}')
+                rep = json.loads(out.read_text(encoding='utf-8'))
+                self.assertIs(rep['ok'], False)
+                self.assertIn(expected_agent, rep['error'])
+                self.assertIn('lineage mismatch', rep['error'])
+                self.assertIn(expected_got, rep['error'])
+
+    def test_equal_first_and_cached_git_counts_succeed(self):
+        adapter = make_faulty_claude_wrapper(self.tmp, 'equal_git_on_cached')
+        out = self.tmp / 'ok-equal-git.json'
+        r = run_hb(self.bin_dir, out, [
+            '--host', 'claude-code', '--program', str(adapter), '--subagent',
+            '--modes', 'lib', '--files', '4', '--words', '0', '--reps', '1', '--warmup', '0',
+        ])
+        self.assertEqual(r.returncode, 0, f'stdout={r.stdout}\nstderr={r.stderr}')
+        rep = json.loads(out.read_text(encoding='utf-8'))
+        self.assertIs(rep['ok'], True)
+        row = rep['modes']['lib']['rows'][0]
+        if row['sub_post_edit_first']['procs']['available'] and row['sub_post_edit_cached']['procs']['available']:
+            self.assertLessEqual(
+                row['sub_post_edit_first']['procs']['git'],
+                row['sub_post_edit_cached']['procs']['git'],
+            )
+        parity = row['subagent_parity_check']
+        self.assertEqual(parity['handoff_owner'], 'sub-root')
+        self.assertEqual(parity['root_handoff_owner'], '')
+        self.assertTrue(parity['parent_received_handoff'])
+        self.assertIn('sub-count-first', parity['checked_agents'])
 
     def test_short_circuit_unexpected_child_process_fails(self):
         if shutil.which('strace') is None:
@@ -393,8 +470,12 @@ class HookbenchTests(unittest.TestCase):
             self.assertEqual(len(m['rows']), 2)
             self.assertEqual(len(m['compare']['delta']), 2)
             for row, brow, drow in zip(m['rows'], m['compare']['rows'], m['compare']['delta']):
-                self.assertEqual(row['subagent_parity_check']['handoff_owner'], 'sub-root')
-                self.assertEqual(brow['subagent_parity_check']['handoff_owner'], 'sub-root')
+                for side_row in (row, brow):
+                    parity = side_row['subagent_parity_check']
+                    self.assertEqual(parity['handoff_owner'], 'sub-root')
+                    self.assertEqual(parity['root_handoff_owner'], '')
+                    self.assertTrue(parity['parent_received_handoff'])
+                    self.assertEqual(parity['checked_agents'], ['sub-count-first', 'sub-rep-1', 'sub-handoff'])
                 for k in ALL_METRICS:
                     self.assertEqual(row[k]['samples'], 4)
                     self.assertEqual(row[k]['failed_samples'], 0)
@@ -412,12 +493,6 @@ class HookbenchTests(unittest.TestCase):
                         self.assertEqual(brow[sc_k]['procs']['extra_base'], 0)
                         self.assertEqual(brow[sc_k]['procs']['aigit'], 0)
                         self.assertEqual(brow[sc_k]['procs']['git'], 0)
-                if row['sub_post_edit_first']['procs']['available']:
-                    self.assertGreater(
-                        row['sub_post_edit_first']['procs']['git'],
-                        row['sub_post_edit_cached']['procs']['git'],
-                        f'{mode_name}: first subagent hook should pay extra git check for lineage re-verify',
-                    )
 
 
 if __name__ == '__main__':

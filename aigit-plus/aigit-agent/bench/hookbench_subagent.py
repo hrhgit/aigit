@@ -38,6 +38,7 @@ def setup_claude_transcript(home, scene_tag, reps, warmup):
             json.dump(meta, fh)
 
     write_meta('sub-root', '', 1)
+    write_meta('sub-peer', '', 1)
     write_meta('sub-hot', 'sub-root', 2)
     write_meta('sub-count-pre', 'sub-root', 2)
     write_meta('sub-count-first', 'sub-root', 2)
@@ -68,14 +69,26 @@ def build_subagent_payload(kind, w, file_path, transcript_path, agent_id, stop_h
     return event, p
 
 
-def verify_subagent_result(host, kind, res, allow_context=False, assert_context_fn=None):
+def verify_subagent_result(host, kind, res, allow_context=False, assert_context_fn=None, expect_block=False):
     ctx = f'{host}/{kind}'
     if res.returncode != 0:
         raise BenchFailure(f'{ctx}: exited {res.returncode}; stderr={res.stderr.strip()[:300]!r}')
     if res.stderr.strip():
         raise BenchFailure(f'{ctx}: unexpected stderr: {res.stderr.strip()[:300]!r}')
     out = res.stdout.strip()
-    if kind in ('sub_pre_tool', 'sub_stop'):
+    if kind == 'sub_pre_tool':
+        if out:
+            raise BenchFailure(f'{ctx}: expected empty stdout, got {out[:240]!r}')
+        return False
+    if kind == 'sub_stop':
+        if expect_block:
+            if not out:
+                raise BenchFailure(f'{ctx}: expected block reply for handed-off todo, got empty stdout')
+            obj = parse_json_obj(out, ctx)
+            reason = obj.get('reason')
+            if obj.get('decision') != 'block' or not isinstance(reason, str) or not reason.strip():
+                raise BenchFailure(f'{ctx}: expected block decision with non-empty reason, got {obj!r}')
+            return reason
         if out:
             raise BenchFailure(f'{ctx}: expected empty stdout, got {out[:240]!r}')
         return False
@@ -88,17 +101,7 @@ def verify_subagent_result(host, kind, res, allow_context=False, assert_context_
     return True
 
 
-def verify_subagent_lineage_parity(bins, env, host, w, file_path, invoke_sub):
-    """Prove both built-in and external paths resolve nested lineage identically."""
-    append_text(file_path, 'handoff-edit\n')
-    invoke_sub('sub_post_edit_first', 'sub-handoff', allow_ctx=True)
-    aigit_bin = os.path.join(bins, exe_name('aigit'))
-    run(
-        [aigit_bin, '-C', w, 'agent', 'tell', '--key', 'bench-sub-handoff',
-         '--todo', '--path', 'src/m0.txt', '--text', 'lineage parity check'],
-        w, env,
-    )
-    invoke_sub('sub_stop', 'sub-handoff', allow_ctx=False, stop_hook_active=True)
+def _read_subagent_status(aigit_bin, w, env, host):
     res = run([aigit_bin, '-C', w, 'agent', 'status', '--json'], w, env)
     st = parse_json_obj(res.stdout, f'{host}/subagent status')
     if st.get('ok') is not True:
@@ -108,16 +111,101 @@ def verify_subagent_lineage_parity(bins, env, host, w, file_path, invoke_sub):
     if entry is None:
         raise BenchFailure(f'{host}/subagent parity: workdir missing from status')
     if entry.get('unconfirmed') is not None or entry.get('rejected') is not None:
-        raise BenchFailure(f'{host}/subagent parity: unexpected unconfirmed={entry.get("unconfirmed")!r} rejected={entry.get("rejected")!r}')
-    held = [h for h in (entry.get('held') or []) if isinstance(h, dict) and h.get('key') == 'bench-sub-handoff']
-    if len(held) != 1:
-        raise BenchFailure(f'{host}/subagent parity: expected 1 handoff todo, got {held!r}')
-    owner = held[0].get('owner')
-    if owner != 'sub-root':
         raise BenchFailure(
-            f'{host}/subagent parity: lineage mismatch, expected handoff owner="sub-root", got owner={owner!r}'
+            f'{host}/subagent parity: unexpected unconfirmed={entry.get("unconfirmed")!r} '
+            f'rejected={entry.get("rejected")!r}'
         )
-    return {'ok': True, 'handoff_owner': owner, 'verified_via': 'agent_status_held_owner'}
+    if entry.get('alarms'):
+        raise BenchFailure(f'{host}/subagent parity: unexpected alarms={entry.get("alarms")!r}')
+    held_by_key = {}
+    for item in entry.get('held') or []:
+        if isinstance(item, dict) and isinstance(item.get('key'), str):
+            if item['key'] in held_by_key:
+                raise BenchFailure(f'{host}/subagent parity: duplicate held key {item["key"]!r}')
+            held_by_key[item['key']] = item
+    return held_by_key
+
+
+def _verify_handoff(
+    aigit_bin, w, env, host, file_path, invoke_sub,
+    agent_id, key, text, expected_owner, *, edit_kind,
+):
+    append_text(file_path, f'{key}-edit\n')
+    invoke_sub(edit_kind, agent_id, allow_ctx=True)
+    run(
+        [aigit_bin, '-C', w, 'agent', 'tell', '--key', key,
+         '--todo', '--path', 'src/m0.txt', '--text', text],
+        w, env,
+    )
+    invoke_sub('sub_stop', agent_id, allow_ctx=False, stop_hook_active=True)
+    held_by_key = _read_subagent_status(aigit_bin, w, env, host)
+    item = held_by_key.get(key)
+    if item is None or item.get('todo') is not True:
+        raise BenchFailure(f'{host}/subagent parity ({agent_id}): expected handoff todo {key!r}, got {item!r}')
+    if item.get('sent') is not False:
+        raise BenchFailure(f'{host}/subagent parity ({agent_id}): handoff todo {key!r} unexpectedly sent: {item!r}')
+    owner = item.get('owner')
+    if owner != expected_owner:
+        raise BenchFailure(
+            f'{host}/subagent parity ({agent_id}): lineage mismatch, '
+            f'expected handoff owner={expected_owner!r}, got owner={owner!r}'
+        )
+
+
+def verify_subagent_lineage_parity(bins, env, host, w, file_path, invoke_sub, reps):
+    """Prove both built-in and external paths resolve nested lineage and parent handoff identically."""
+    aigit_bin = os.path.join(bins, exe_name('aigit'))
+    child_checks = [
+        # Reuses cached parent recorded during counted `sub_post_edit_first` without re-querying.
+        ('sub-count-first', 'bench-sub-first-handoff', 'first subagent lineage check', 'sub_post_edit_cached'),
+        (f'sub-rep-{reps - 1}', 'bench-sub-rep-handoff', 'timed subagent lineage check', 'sub_post_edit_cached'),
+        ('sub-handoff', 'bench-sub-handoff', 'lineage parity check', 'sub_post_edit_first'),
+    ]
+
+    for agent_id, key, text, edit_kind in child_checks:
+        _verify_handoff(
+            aigit_bin, w, env, host, file_path, invoke_sub,
+            agent_id, key, text, 'sub-root', edit_kind=edit_kind,
+        )
+
+    # Unrelated sibling (`sub-hot`, also under `sub-root`) must not receive `sub-root`'s handed-off todos.
+    invoke_sub('sub_stop', 'sub-hot', allow_ctx=False, stop_hook_active=False)
+    held_after_sib = _read_subagent_status(aigit_bin, w, env, host)
+    for agent_id, key, _, _ in child_checks:
+        item = held_after_sib.get(key)
+        if item is None or item.get('owner') != 'sub-root':
+            raise BenchFailure(
+                f'{host}/subagent parity ({agent_id}): sibling stop disturbed handed-off todo {key!r}: {item!r}'
+            )
+
+    # Real parent (`sub-root`) must receive all handed-off todos in its SubagentStop reply and settle them.
+    _, reason = invoke_sub('sub_stop', 'sub-root', allow_ctx=False, stop_hook_active=False, expect_block=True)
+    for agent_id, _, text, _ in child_checks:
+        if text not in reason:
+            raise BenchFailure(
+                f'{host}/subagent parity ({agent_id}): parent sub-root SubagentStop reply missing {text!r}: {reason[:240]!r}'
+            )
+    held_after_parent = _read_subagent_status(aigit_bin, w, env, host)
+    for agent_id, key, _, _ in child_checks:
+        if key in held_after_parent:
+            raise BenchFailure(
+                f'{host}/subagent parity ({agent_id}): todo {key!r} still held after parent sub-root reply: {held_after_parent[key]!r}'
+            )
+
+    # Depth-1 peer (`parentAgentId=""`, `spawnDepth=1`) must hand off to main `""` (catches hardcoded non-root parent).
+    _verify_handoff(
+        aigit_bin, w, env, host, file_path, invoke_sub,
+        'sub-peer', 'bench-sub-peer-handoff', 'root peer lineage check', '', edit_kind='sub_post_edit_first',
+    )
+
+    return {
+        'ok': True,
+        'handoff_owner': 'sub-root',
+        'root_handoff_owner': '',
+        'checked_agents': [agent_id for agent_id, _, _, _ in child_checks],
+        'parent_received_handoff': True,
+        'verified_via': 'agent_status_held_owner_and_parent_stop_reply',
+    }
 
 
 def run_subagent_phase(
@@ -129,18 +217,23 @@ def run_subagent_phase(
     """Run timed subagent hooks, short-circuit trap check, and process counts."""
     host = spec['host']
 
-    def verify_fn(h, k, res, allow_context=False):
-        return verify_subagent_result(h, k, res, allow_context=allow_context, assert_context_fn=assert_context_fn)
+    def verify_fn(h, k, res, allow_context=False, expect_block=False):
+        return verify_subagent_result(
+            h, k, res,
+            allow_context=allow_context,
+            assert_context_fn=assert_context_fn,
+            expect_block=expect_block,
+        )
 
-    def invoke_sub(kind, agent_id, allow_ctx=False, stop_hook_active=False):
+    def invoke_sub(kind, agent_id, allow_ctx=False, stop_hook_active=False, expect_block=False):
         event, body = build_subagent_payload(kind, w, file_path, transcript_path, agent_id, stop_hook_active)
         cmd = entry_cmd_fn(spec['entry'], bins, host, event, w, spec['program'])
         inp = json.dumps(body)
         t0 = time.perf_counter()
         res = run(cmd, w, env, inp, check=False)
         ms = (time.perf_counter() - t0) * 1000.0
-        delivered = verify_fn(host, kind, res, allow_context=allow_ctx)
-        return ms, delivered
+        result = verify_fn(host, kind, res, allow_context=allow_ctx, expect_block=expect_block)
+        return ms, result
 
     # Seed root subagent (depth 1) and cached worker subagent (depth 2) outside timing.
     for seed_id in ('sub-root', 'sub-hot'):
@@ -192,11 +285,6 @@ def run_subagent_phase(
     assert_short_circuit_procs(host, 'sub_pre_tool', p_pre)
     for k, p in (('sub_post_edit_first', p_first), ('sub_post_edit_cached', p_cached), ('sub_stop', p_stop)):
         assert_non_short_circuit_procs(host, k, p)
-    if host == 'claude-code' and p_first.get('available') and p_cached.get('available') and p_first['git'] <= p_cached['git']:
-        raise BenchFailure(
-            f'{host}/sub_post_edit_first: lineage lookup appears skipped '
-            f'(first git={p_first["git"]} <= cached git={p_cached["git"]})'
-        )
 
     metrics = {
         'sub_pre_tool': stats_fn(samples['sub_pre_tool'], p_pre, short_circuit_check=sc),

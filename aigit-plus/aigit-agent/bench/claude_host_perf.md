@@ -24,7 +24,7 @@
 | 子任务（命中缓存） | `sub_post_edit_cached` | 已登记 `agent_id`（`sub-hot`）的后续 `PostToolUse`（`Edit`） | 两条路径均命中 `session.agents` 缓存，跳过 `lineage` 补查与额外登记核对 |
 | 子任务收尾 | `sub_stop` | 对应 `agent_id` 的 `SubagentStop`（`stop_hook_active=false`, `background_tasks=[]`） | 结束该子任务，核对空输出与进程开销 |
 
-此外，每个 `(files, words)` 场景末尾独立执行 `subagent_parity_check`：构造嵌套子任务 `sub-handoff`（父为 `sub-root`）编辑文件、经 `aigit agent tell --todo` 挂待办后发 `SubagentStop`（`stop_hook_active=true`），调用 `aigit agent status --json` 断言待办交接后的 `owner == "sub-root"`，以此证明两条路径真实完成了相同的父子归属解析（未静默退回主会话 `""`）。
+每个 `(files, words)` 场景在计时结束后运行 `subagent_parity_check`。在进程计数、最后一轮计时和新建的子任务上分别挂待办。子任务收尾后核对 `held.owner` 指向直接上级，兄弟任务收尾时待办仍在，上级的 `SubagentStop` 必须实际收到三条待办并结清。另测直属子任务交回主会话。Git 进程数保留作开销指标，两次计数相同也可以通过。
 
 ## 运行命令
 
@@ -50,7 +50,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/bench/hookbench.py \
 ## 异常处理与退出码
 
 - **退出码 `2`（参数或前提无效）**：缺少 `aigit`/`aigit-agent`、外部程序路径非绝对路径或不可执行、`--entry`/`--compare-entry` 绕过外部适配程序、`--subagent` 用于不支持的宿主、`--modes` 非法或重复、`--rounds < 1`、`--reps < 1` 等，向 `stderr` 打印原因且不写出虚假成功报告。
-- **退出码 `1`（运行或校验失败）**：任意 hook 非零退出、超时（60s）、非空 `stderr`、原生回复格式不符、短路陷阱触发任何启动或 `strace` 观测到 `total != 1`、外置非短路事件未启动 `aigit-agent`、写操作/`sub_stop` 未启动 `aigit`、`claude-code` 首次子任务 `sub_post_edit_first` 未触发额外 `git` 登记复核、`aigit agent status --json` 缺少会话/读写记录或存在 `unconfirmed`/`rejected`/`alarms` 或 `src/m0.txt` 附注未结算仍在 `held`、`aigit status --json` 的 `status.versions` 与预期发布次数不符 / 残留 `unpublished` 改动 / `who.agent` 前缀不是预期宿主、或 `subagent_parity_check` 交接归属不是 `"sub-root"` 时，立即中止、写出 `{"ok": false, "error": "..."}` 并在 `finally` 清理临时目录，绝不将失败样本或吞错假快混入统计。
+- **退出码 `1`（运行或校验失败）**：任意 hook 非零退出、超时（60s）、非空 `stderr`、原生回复格式不符、短路陷阱触发任何启动或 `strace` 观测到 `total != 1`、外置非短路事件未启动 `aigit-agent`、写操作/`sub_stop` 未启动 `aigit`、`aigit agent status --json` 缺少会话/读写记录或存在 `unconfirmed`/`rejected`/`alarms` 或 `src/m0.txt` 附注未结算仍在 `held`、`aigit status --json` 的 `status.versions` 与预期发布次数不符 / 残留 `unpublished` 改动 / `who.agent` 前缀不是预期宿主、或 `subagent_parity_check` 发现归属、接收或结算错误 时，立即中止、写出 `{"ok": false, "error": "..."}` 并在 `finally` 清理临时目录，绝不将失败样本或吞错假快混入统计。
 - **退出码 `0`**：全部模式、轮次与核验通过，写出完整 JSON 报告。
 
 ## 局限与未覆盖范围
