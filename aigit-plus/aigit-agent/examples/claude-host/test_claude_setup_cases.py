@@ -6,7 +6,7 @@ Covers the five edge-case groups:
   2. Incomplete matcher / hook `if` coverage vs valid catch-all matchers
   3. Pseudo-commands merely containing the same string vs compound/wrapped invocations
   4. Command paths containing spaces (single/double/escaped/unquoted/Windows quoting)
-  5. Multiple coexisting configs (user/built-in/other hooks, `settings.local.json`,
+  5. Multiple coexisting configs (user/bundled/other hooks, `settings.local.json`,
      `disableAllHooks`, multi-workdir mixes)
 """
 
@@ -160,7 +160,7 @@ class ClaudeSetupEdgeCasesTests(unittest.TestCase):
             write_json(wd / ".claude" / "settings.json", cfg)
             self._assert_incomplete_residual(label, wd)
 
-        # Positive control: user command appears twice + built-in claude hook, ours appears once.
+        # Positive control: user command appears twice + bundled claude hook, ours appears once.
         wd_ok = self.tmp / "dup-unrelated-ok"
         cfg_ok = make_settings_with_hooks(prog, include_builtin=True)
         cfg_ok["hooks"]["PreToolUse"].extend([
@@ -354,7 +354,7 @@ class ClaudeSetupEdgeCasesTests(unittest.TestCase):
     def test_coexistence_within_settings_and_with_local_settings(self):
         prog = str(ADAPTER)
 
-        # Positive 5a: rich settings.json (user settings, built-in claude, user hooks, prompt hook,
+        # Positive 5a: rich settings.json (user settings, bundled claude, user hooks, prompt hook,
         # unrelated events) + unrelated settings.local.json.
         wd_rich = self.tmp / "coexist-rich"
         cfg_rich = make_settings_with_hooks(prog, include_builtin=True)
@@ -364,7 +364,7 @@ class ClaudeSetupEdgeCasesTests(unittest.TestCase):
             "enabledPlugins": {"aigit-agent@aigit": True},
         })
         cfg_rich["hooks"]["PreToolUse"][-1]["hooks"].insert(0, {"type": "prompt", "prompt": "check safety"})
-        cfg_rich["hooks"]["PostToolBatch"] = [{"hooks": [{"type": "command", "command": "aigit-agent hook claude PostToolBatch"}]}]
+        cfg_rich["hooks"]["PostToolBatch"] = [{"hooks": [{"type": "command", "command": "aigit-agent-claude hook PostToolBatch"}]}]
         cfg_rich["hooks"]["Notification"] = [{"hooks": [{"type": "command", "command": "echo notify"}]}]
         write_json(wd_rich / ".claude" / "settings.json", cfg_rich)
         write_json(wd_rich / ".claude" / "settings.local.json", {
@@ -377,7 +377,7 @@ class ClaudeSetupEdgeCasesTests(unittest.TestCase):
         wd_local = self.tmp / "coexist-local-all"
         write_json(wd_local / ".claude" / "settings.json", {
             "enabledPlugins": {"aigit-agent@aigit": True},
-            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent hook claude SessionStart"}]}]},
+            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent-claude hook SessionStart"}]}]},
         })
         write_json(wd_local / ".claude" / "settings.local.json", make_settings_with_hooks(prog))
         self._assert_installed_clean("coexist-local-all", wd_local)
@@ -388,7 +388,7 @@ class ClaudeSetupEdgeCasesTests(unittest.TestCase):
         write_json(wd_split / ".claude" / "settings.local.json", make_settings_with_hooks(prog, hooks=NINE_HOOKS[5:]))
         self._assert_installed_clean("coexist-split", wd_split)
 
-        # Negative 5d: only built-in claude + another external adapter exist (NOT claude-code) -> missing & clean remove.
+        # Negative 5d: only bundled claude + another external adapter exist (NOT claude-code) -> missing & clean remove.
         wd_other = self.tmp / "coexist-other-hosts-only"
         cfg_other = make_settings_with_hooks("/opt/other/aigit-agent-other", include_builtin=True)
         write_json(wd_other / ".claude" / "settings.json", cfg_other)

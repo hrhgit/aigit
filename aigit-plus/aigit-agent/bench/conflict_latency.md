@@ -1,15 +1,15 @@
 # 冲突可见性与真实相关工具回执测量工具
 
-`aigit-plus/aigit-agent/bench/conflict_latency.py` 是独立的 Python 3 标准库脚本，按 `docs/plan-local/plan.md` 中“冲突可见性”指标补足后一段真实 `aigit-agent hook` 回执测量，可针对一组（单版本）或两组（基线与候选版）包含真实 `aigit` 与 `aigit-agent` 可执行文件的目录做可重复测量。
+`aigit-plus/aigit-agent/bench/conflict_latency.py` 用 Python 3 标准库测量冲突出现后相关工具收到回执的耗时。每组二进制在各自的隔离仓库中测量。Claude Code 调用 `aigit-agent-claude hook <事件>`，其余三家调用 `aigit-agent hook <宿主> [<事件>]`。
 
 本脚本不重复造基础设施，直接复用：
 - `bench/collaboration.py` 与 `bench/queue.py` 的隔离环境构造、工作区初始化、JSON CLI 调用、Trace2 解析、分位数汇总（P50 / P95）与 JSON 输出；
-- `aigit-plus/aigit-agent/bench/hookbench.py` 的内置宿主 hook 事件样例（`claude`、`codex`、`agy`、`dsh`）。
+- `aigit-plus/aigit-agent/bench/hookbench.py` 的随包宿主 hook 事件样例（`claude`、`codex`、`agy`、`dsh`）。
 
 ## 隔离边界
 
 - 每次运行在独立 `tempfile.TemporaryDirectory` 内为每组二进制建立各自隔离的 `HOME`、`XDG_CONFIG_HOME`、`TMPDIR` 与空全局 Git 配置（`GIT_CONFIG_NOSYSTEM=1` + `GIT_CONFIG_GLOBAL` + `GIT_TERMINAL_PROMPT=0`），清空外层 `AIGIT_*`、`GIT_*` 及宿主环境变量，仅将当前待测目录置于 `PATH` 最前并显式设置 `AIGIT_EXE`。
-- 仅使用已有稳定的内置 hook 事件载荷（不含任何真实宿主 socket、端口、口令或远端账号），不连接真实宿主进程、账户或远端仓库；不修改仓库或用户配置。
+- `claude` 的适配程序仅在临时仓库的 `aigit-agent.host.claude.path` 登记。静态 hook 载荷不连接真实宿主进程、账户或远端仓库，不修改用户仓库或配置。
 - 全部耗时均为端到端壁钟毫秒（`timing_scope: "end_to_end"`），不含等待人或模型的时间；不直接读写内部状态文件。
 
 ## 测量流程与口径
@@ -25,15 +25,15 @@
 
 ### `count >= 2`（含 `8`、`16`）：两段冲突可见性与真回执（`role: "conflict_delivery"`）
 
-接入 `count` 个工作目录：`w00` 先开启改动，`w01` 后开启改动并初始化内置宿主会话，其余 `count - 2` 个目录保持活跃的独立文件改动。每次探针交替构造**同文件相邻行**（`adjacent`，第 4/5 行）与**同文件同一行**（`same_line`，同第 5 行）冲突：
+接入 `count` 个工作目录。`w00` 先开启改动，`w01` 后开启改动并初始化宿主会话，其余 `count - 2` 个目录保持活跃的独立文件改动。每次探针交替构造**同文件相邻行**（`adjacent`，第 4/5 行）与**同文件同一行**（`same_line`，同第 5 行）冲突。
 
 | 阶段 / 指标字段 | 实际执行动作 | 正确性核验 |
 |---|---|---|
 | 前段 `publish_visible` | `w00` 发布冲突行后，`w01` 修改冲突行并执行 `aigit publish --path shared.txt --json` | 返回 40 位提交号且 `status.conflicts` 立即含 `w00` 与 `shared.txt` |
 | 前段 `status_query` | `w01` 执行 `aigit status --no-plugins --json`（与上项合计记为 `conflict_queryable`） | 核验 `status.conflicts` 可查到同冲突 |
-| 无关工具 `unrelated_read` / `unrelated_edit` | `w01` 分别触发 `w01.txt` 的读与写 `aigit-agent hook`（`agy` 补 `PreInvocation`） | 冲突在途且尚未告知，两项回复均须为空（无打扰） |
-| 后段 `agent_reply` | `w01` 继续修改冲突行 `shared.txt` 并触发真实 `aigit-agent hook`（`agy` 计 `PostToolUse` + `PreInvocation`） | 须返回宿主原生格式的非空冲突回话，点名 `shared.txt` 与同伴目录（`w00`）；与 `publish_visible` 之和记为 `end_to_end_delivery` |
-| 解冲突 `resolve_edit` | `w01` 修改 `shared.txt` 移至非冲突行并触发 `aigit-agent hook`，再查 `status --no-plugins` | 回话须为空（不再误报）且中心冲突清零；下一轮须能重新送达新冲突 |
+| 无关工具 `unrelated_read` / `unrelated_edit` | `w01` 分别触发 `w01.txt` 的读与写 hook（`agy` 补 `PreInvocation`） | 冲突在途且尚未告知，两项回复均须为空（无打扰） |
+| 后段 `agent_reply` | `w01` 继续修改冲突行 `shared.txt` 并触发宿主 hook（`agy` 计 `PostToolUse` + `PreInvocation`） | 须返回宿主原生格式的非空冲突回话，点名 `shared.txt` 与同伴目录（`w00`），与 `publish_visible` 之和记为 `end_to_end_delivery` |
+| 解冲突 `resolve_edit` | `w01` 修改 `shared.txt` 移至非冲突行并触发宿主 hook，再查 `status --no-plugins` | 回话须为空且中心冲突清零，下一轮须能重新送达新冲突 |
 
 此外，每组测后在计时轮之外单独执行：
 - 一次带 `GIT_TRACE2_EVENT` 的后段探针（写入 `agent_reply.trace2`）；
@@ -43,11 +43,13 @@
 ## 用法
 
 ```sh
-# 单组二进制快速自检（覆盖 1 对照 + 2/8 目录，lib 与 no_lib）
+cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude
+
+# 单组二进制快速自检（覆盖 1 目录对照和 8 目录冲突，lib 与 no_lib）
 python3 aigit-plus/aigit-agent/bench/conflict_latency.py /abs/path/to/bin_dir \
   --counts 1,8 --modes lib,no_lib --warmup 1 --rounds 2 --iters 4
 
-# 覆盖全部四家内置宿主事件样例
+# 覆盖全部四家随包宿主事件样例
 python3 aigit-plus/aigit-agent/bench/conflict_latency.py /abs/path/to/bin_dir \
   --counts 1,8 --hosts claude,codex,agy,dsh --warmup 1 --rounds 1 --iters 2
 
@@ -58,10 +60,10 @@ python3 aigit-plus/aigit-agent/bench/conflict_latency.py \
 ```
 
 常用参数：
-- `baseline [candidate]`：包含 `aigit` 与 `aigit-agent` 的目录路径（必填基线，可选候选版）。
+- `baseline [candidate]` 指向包含 `aigit` 与 `aigit-agent` 的目录（必填基线，可选候选版）。选择 `claude` 时，每组还需有 `aigit-agent-claude`。
 - `--counts 1,8,16`：工作目录数列表（`>= 1`，`1` 为单目录无冲突对照）。
 - `--modes lib,no_lib`：Git 访问模式（有库 / `AIGIT_NO_LIB=1`）。
-- `--hosts claude`：内置宿主事件样例子集（`claude,codex,agy,dsh`）。
+- `--hosts claude` 选择随包宿主事件样例子集（`claude,codex,agy,dsh`）。
 - `--warmup N` / `--rounds N` / `--iters N` / `--order alternate|fixed` / `--out PATH` / `--compact`。
 
 ## 输出与失败口径

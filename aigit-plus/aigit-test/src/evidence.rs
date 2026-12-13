@@ -6,8 +6,8 @@
 //! report globs and the dependency strategy. Each concluded evaluation records
 //! it in `unit_defs`, in the same transaction as the block state. So:
 //!
-//! - a unit the mode needs that is new, redefined or recorded by an older
-//!   aigit-test runs this round, even when main has not moved; a passing
+//! - a required unit with no evidence for its current definition runs this
+//!   round, even when main has not moved; a passing
 //!   `@all` is no evidence for it;
 //! - a failure of a whole-tree unit (`@all`) whose tree changed is not carried
 //!   onto the new main: it is rechecked once, in this round;
@@ -85,19 +85,13 @@ impl Evidence {
         self.recorded.get(key) != self.defs.get(key)
     }
 
-    /// Concluded under another definition: its bisect and JUnit baselines
-    /// belong to that definition, not to this one.
-    pub fn redefined(&self, key: &str) -> bool {
-        self.recorded.contains_key(key) && self.missing(key)
-    }
-
     /// The whole configuration's fingerprint: a round is due when it changed.
     pub fn config_def(&self) -> String {
         hash_config_def(self.mode, &self.defs)
     }
 
     /// True if any unit required by this round's scope lacks standing evidence
-    /// for its current definition (new, redefined, or legacy state).
+    /// for its current definition.
     pub fn required_missing(&self, config: &Config, force_all: bool) -> bool {
         config
             .required(force_all)
@@ -493,7 +487,7 @@ mod tests {
         ev.prev_unverified.clear();
 
         ev.recorded.remove("block:a");
-        assert!(!ev.block_stands_on(&rec, "c1"), "missing/legacy def");
+        assert!(!ev.block_stands_on(&rec, "c1"), "missing definition");
         assert!(!ev.block_stands_on(&rec, "c2"), "redefined block");
     }
 }

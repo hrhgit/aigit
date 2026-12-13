@@ -8,14 +8,14 @@
 git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 ```
 
-- `<id>` 只能是小写 `[a-z][a-z0-9-]{0,47}`，不能用内置四家的名字。
+- `<id>` 只能是小写 `[a-z][a-z0-9-]{0,47}`。内置的 `codex`、`agy`、`dsh` 保留。随包的 `claude` 已走独立宿主协议，安装程序可在发现 Claude CLI 后登记同目录的 `aigit-agent-claude`。
 - `setup` 和底座共用[登记读取规则](../../aigit-plus/aigit-agent/host-kit/src/lib.rs)。`setup` 一次读取仓库登记，按登记顺序汇总，底座核对程序是否存在且可执行。同一名字有多个路径就报告重复登记，`--check` 的 `program` 留空，不选最后一条。
-- 没有登记时不起底座，也不多出步骤；JSON、预演和检查都和原来一样。
+- 没有登记且没有待接入的随包程序时，不启动底座。
 - 安装、卸载额外宿主的原生 hook 都不改这条登记，也不动别的宿主。整套 `--remove` 也保留登记。
 
 ## 哪条命令调底座
 
-管着 `agent` 的仓库里，下面每条命令最多调底座一次。`dirs` 依次包含主检出、当前工作树及 `aigit dirs` 列出的本机目录，按真实路径去重，跳过已删除的目录，传递绝对路径。`--global` 时 `scope` 为 `global`，否则为 `project`。
+管着 `agent` 的仓库里，以下命令按表批量处理已登记宿主。首次接入随包程序时，预演用 `candidates` 提供路径，实装先核对并登记，见[装卸协议](agent/host-setup.md)。`dirs` 依次包含主检出、当前工作树及 `aigit dirs` 列出的本机目录，按真实路径去重，跳过已删除的目录，传递绝对路径。`--global` 时 `scope` 为 `global`，否则为 `project`。
 
 | 命令 | `op` | `hosts` |
 |---|---|---|

@@ -1,4 +1,4 @@
-//! 重复装卸循环与旧版整棵忽略迁移联测：覆盖多轮装卸后回收规则切换、预置用户配置与私密文件保护。
+//! 重复装卸联测，覆盖回收规则切换、预置用户配置与收窄忽略规则时的私密文件保护。
 
 use crate::lab::{CLAUDE_CFG, DEMO_CFG, LifecycleLab, assert_kept, find_dir, require_demo_tools};
 use crate::{USER_EXCLUDE_HEADER, assert_json_contains};
@@ -231,17 +231,17 @@ fn assert_private_files_protected(lab: &LifecycleLab, wt_priv: &Path, pr_json: &
 
 #[cfg_attr(not(unix), ignore = "需要 Unix 环境运行 aigit-agent-demo 与假宿主脚本")]
 #[test]
-fn legacy_whole_tree_exclude_migration_with_demo_protects_private_files_across_cycles_and_prune() {
+fn narrowing_managed_directory_rules_protects_private_files_across_cycles_and_prune() {
     if !require_demo_tools(
-        "legacy_whole_tree_exclude_migration_with_demo_protects_private_files_across_cycles_and_prune",
+        "narrowing_managed_directory_rules_protects_private_files_across_cycles_and_prune",
     ) {
         return;
     }
-    let lab = LifecycleLab::new("legacy-exclude-demo");
-    let old_exclude = format!(
-        "{USER_EXCLUDE_HEADER}\n# aigit-setup start\n.claude/\n.agents/\n# aigit-setup end\n"
+    let lab = LifecycleLab::new("managed-exclude-demo");
+    let broad_exclude = format!(
+        "{USER_EXCLUDE_HEADER}\n# aigit-setup start\n/.claude/\n/.agents/\n# aigit-setup end\n"
     );
-    fs::write(lab.exclude_path(), &old_exclude).unwrap();
+    fs::write(lab.exclude_path(), broad_exclude).unwrap();
 
     let wt_priv = lab.repo.connect("wt-private");
     let wt_clean = lab.repo.connect("wt-clean");
@@ -256,7 +256,7 @@ fn legacy_whole_tree_exclude_migration_with_demo_protects_private_files_across_c
         .write(&wt_priv, ".agents/notes/secret[1].txt", "s2\n");
     let wts: [&Path; 2] = [&wt_priv, &wt_clean];
 
-    // 1. 升级安装：收窄整棵规则、精确保护私密文件、并存 demo 块，且新技能对 git 与 publish 可见。
+    // 1. 安装时收窄目录规则、精确保护私密文件、并存 demo 块，且新技能对 git 与 publish 可见。
     let r1 = lab.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert_eq!(lab.setup(&["--check"]).code, 0);
@@ -265,7 +265,9 @@ fn legacy_whole_tree_exclude_migration_with_demo_protects_private_files_across_c
         excl.contains("# aigit-agent-demo start")
             && excl.contains("/.claude/settings.local.json")
             && excl.contains("/.agents/notes/secret\\[1].txt")
-            && !excl.contains("\n.claude/\n")
+            && !excl
+                .lines()
+                .any(|line| matches!(line, "/.claude/" | "/.agents/"))
     );
     lab.repo.write(
         &wt_clean,

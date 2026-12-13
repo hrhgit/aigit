@@ -500,12 +500,6 @@ fn open_readonly(path: &Path) -> std::result::Result<Option<Connection>, SchemaE
         if !crate::schema::inspect_existing_format(&conn, path)? {
             return Ok(None);
         }
-        let mark: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(SchemaError::Sql)?;
-        if mark != crate::schema::schema_mark() {
-            return Ok(None);
-        }
         let sql = "SELECT value FROM meta WHERE key='last_tested'";
         let _: Option<String> = conn
             .query_row(sql, [], |r| r.get(0))

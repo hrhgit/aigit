@@ -32,7 +32,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 - **交什么（同回合结束）**：先在有事件记号时刷新一次；只挑主 agent 名下和无归属的、
   未说过的待办；前提未确认的话不交；附注不交；没话就不发请求也不改空闲状态。
 - **开关**：git 配置 `aigit-agent.wake`（默认 `true`），设 `false` 可关掉。
-- **宿主接口**：内置四家均已接入，明细见 [hosts/README.md](hosts/README.md)；它们提供
+- **宿主接口**：随包四家均已接入，明细见 [hosts/README.md](hosts/README.md)；它们提供
   `wake_address` / `wake_address_with_prev`（按目录保存，换会话或结束时清零）和 `wake`
   （接收会话号、工作目录、口令、地址与正文）。外部宿主子插件在会话绑定中声明 `wake` 能力与
   `wake_witness.address`，由底座核对本地登记与程序文件身份后调 `<program> wake`
@@ -60,10 +60,10 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   `wake_dirty` 或之后重新空闲也不再自动叫醒该待办），也不会改投其他宿主或转给其他会话（在途换会话/结束时旧结果按
   `session_gen` 丢弃）；该待办留待原会话下一次正常 hook（如 `TurnStart`/`BeforeModel` 带 `context`，或
   `TurnEnd` 带 `continue`）送出并经回执确认。
-- **内置四家路径对照**：
+- **随包四家路径对照**：
   - `agy`、`dsh` 的本机 TCP 连接失败、写出失败或对端明确拒收时记为 `Failed`。
     完整写出后，读回复超时（3 秒）、提前断开或回执解析失败都记为 `Unconfirmed`，保留待办等正常 hook 再交，禁止自动重叫。
-  - `claude`（本机 Unix socket 单向写入）：核对会话空闲失败或写入出错按 `Failed` 处理，写完即 `Delivered`。
+  - `claude` 通过 `aigit-agent-claude wake` 核对空闲并写本机 Unix socket。核对失败或写入出错按 `Failed` 处理，写完即 `Delivered`。
   - `codex`（子进程 `codex queue`，10 秒超时杀进程树）：退出码 `0` 为 `Delivered`，锁校验失败、找不到命令、超时或非零退出均按 `Failed` 保留待办与空闲态（不置 `wake_unconfirmed`）。
 
 ## 口令（`token`）与启动 `agy`

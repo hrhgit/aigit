@@ -2,8 +2,8 @@
 """Offline replay & benchmark for aigit-agent landing opportunities and interference.
 
 Measures the 6 landing opportunities and exact-version progress/blocking reasons
-(docs/plan-local/plan.md '早落地与干扰' & plugins.md) via prebuilt real `aigit` and
-`aigit-agent` in isolated throwaway repos with a pass-through `AIGIT_EXE` wrapper
+(docs/plan-local/plan.md '早落地与干扰' & plugins.md) via prebuilt `aigit`, `aigit-agent`
+and `aigit-agent-claude` in isolated throwaway repos with an `AIGIT_EXE` wrapper
 and `GIT_TRACE2_EVENT`. Never touches real hosts, credentials, remotes, or user config.
 """
 import argparse, collections, datetime, glob, json, os, platform, shutil, subprocess, sys, tempfile, time
@@ -46,7 +46,7 @@ def bin_path(directory, name):
 
 def copy_bins_portable(src_dir, dst_dir):
     os.makedirs(dst_dir, exist_ok=True)
-    for name in ('aigit', 'aigit-agent'):
+    for name in ('aigit', 'aigit-agent', 'aigit-agent-claude'):
         shutil.copy2(bin_path(src_dir, name), bin_path(dst_dir, name))
 
 def parse_json(raw):
@@ -190,13 +190,14 @@ class Scene:
     def __init__(self, root, bins, wrapper, env, dirs=('a',)):
         self.base = tempfile.mkdtemp(dir=root, prefix='sc-')
         self.repo, self.bins, self.wrapper, self.env, self.seq = os.path.join(self.base, 'repo'), bins, wrapper, env, 0
-        self.aigit_bin, self.agent_bin = bin_path(bins, 'aigit'), bin_path(bins, 'aigit-agent')
+        self.aigit_bin, self.claude_bin = bin_path(bins, 'aigit'), bin_path(bins, 'aigit-agent-claude')
         os.makedirs(os.path.join(self.repo, 'src'))
         for rel, body in (('f.txt', 'one\ntwo\nthree\n'), ('g.txt', 'g\n'), ('src/lib.rs', 'pub fn x() {}\n')):
             self.write_raw(self.repo, rel, body)
         for args in (['init', '-q', '-b', 'main'], ['config', 'user.name', 'bench'], ['config', 'user.email', 'bench@invalid'], ['add', '.'], ['commit', '-qm', 'init']):
             hookbench.run(['git', *args], self.repo, env)
         self.aigit(self.repo, 'init', quiet=True)
+        self.git(self.repo, 'config', '--local', 'aigit-agent.host.claude.path', self.claude_bin)
         for d in dirs:
             self.aigit(self.repo, 'connect', f'../{d}', quiet=True)
         self.aigit(self.repo, 'queue', 'run')
@@ -254,7 +255,7 @@ class Scene:
                 os.makedirs(d, exist_ok=True)
             env.update(AIGIT_EXE=self.wrapper, LANDFLOW_REAL_AIGIT=self.aigit_bin, LANDFLOW_TRACE_DIR=tdir, GIT_TRACE2_EVENT=git_dir)
         t0 = time.perf_counter()
-        res = subprocess.run([self.agent_bin, 'hook', 'claude', event], cwd=self.dir(name), env=env, input=json.dumps(payload), capture_output=True, text=True)
+        res = subprocess.run([self.claude_bin, 'hook', event], cwd=self.dir(name), env=env, input=json.dumps(payload), capture_output=True, text=True)
         ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if res.returncode != 0:
             raise RuntimeError(f'hook {event} failed ({res.returncode}): {res.stderr}')
@@ -553,14 +554,14 @@ def env_metadata(bin_dir):
 
 def validate_bin_dir(path):
     abs_dir = os.path.abspath(path)
-    missing = [n for n in ('aigit', 'aigit-agent') if not os.path.isfile(bin_path(abs_dir, n))]
+    missing = [n for n in ('aigit', 'aigit-agent', 'aigit-agent-claude') if not os.path.isfile(bin_path(abs_dir, n))]
     if missing:
         sys.exit(f'missing binary {missing[0]} in {abs_dir}')
     return abs_dir
 
 def parse_args(argv):
     ap = argparse.ArgumentParser(description='Measure aigit-agent landing opportunities offline.')
-    for name, kw in (('bin_dir_pos', {'nargs': '?', 'help': 'prebuilt bin dir'}), ('--bin-dir', {'dest': 'bin_dir', 'help': 'dir holding aigit & aigit-agent'}),
+    for name, kw in (('bin_dir_pos', {'nargs': '?', 'help': 'prebuilt bin dir'}), ('--bin-dir', {'dest': 'bin_dir', 'help': 'dir holding aigit, aigit-agent & aigit-agent-claude'}),
                      ('--compare-bin-dir', {'default': None, 'help': 'baseline bin dir'}), ('--git-mode', {'choices': ('lib', 'no-lib', 'both'), 'default': 'both'}),
                      ('--reps', {'type': int, 'default': 5}), ('--warmup', {'type': int, 'default': 1}),
                      ('--scenario', {'action': 'append', 'choices': list(SCENARIO_MAP)}), ('--out', {'default': None}), ('--keep', {'action': 'store_true'})):

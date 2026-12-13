@@ -311,9 +311,9 @@ fn eval_unit(
     if let Some(def) = ev.def(&unit.key) {
         round.defs.insert(unit.key.clone(), def.clone());
     }
-    // Results of an earlier definition are no baseline for this one.
-    let redefined = ev.redefined(&unit.key);
-    if redefined {
+    // Both bisect and JUnit need a baseline from this exact definition.
+    let same_definition = !ev.missing(&unit.key);
+    if !same_definition {
         (prev.last_passed_commit, prev.cases_commit) = (None, None);
     }
     if !passed {
@@ -335,14 +335,13 @@ fn eval_unit(
     round.changed_dirs.extend(was_told);
     round.upserts.insert(unit.key.clone(), fresh_rec);
     if let Some(cases) = eval.outcome.test_cases {
-        let judge_gone = !redefined;
         let rp = regression::plan_passing_report(
             ctx,
             unit,
             prev_cases.as_deref(),
             &base.main,
             cases,
-            judge_gone,
+            same_definition,
         )?;
         round.passing_reports.push(rp);
     }

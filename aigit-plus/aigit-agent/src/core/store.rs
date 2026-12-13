@@ -33,15 +33,14 @@ pub enum ReadResult {
     Ok(Box<DirState>),
     /// File does not exist (including concurrent deletion).
     Missing,
-    /// Valid JSON carrying a `format` other than [`FORMAT`]. Rejected loudly
-    /// and preserved untouched on disk (never auto-cleared or overwritten).
+    /// Valid JSON without an explicit current format. Never overwrite it.
     UnsupportedFormat {
-        format: u64,
+        format: Option<u64>,
         reason: String,
         dir: Option<String>,
         mtime: Option<u64>,
     },
-    /// Unparseable JSON, invalid fields, missing `format`/`dir`, or mismatched directory.
+    /// Unparseable JSON or invalid current-format state.
     Corrupt {
         reason: String,
         dir: Option<String>,
@@ -270,11 +269,8 @@ fn file_mtime(path: &Path) -> Option<u64> {
 /// Single read path for a `<hash>.json` file at `path`.
 ///
 /// Only non-`NotFound` IO errors return `Err`. Missing files (including
-/// concurrent removal) return [`ReadResult::Missing`]; valid JSON carrying any
-/// `format` other than [`FORMAT`] returns [`ReadResult::UnsupportedFormat`] so
-/// callers reject it explicitly and preserve the file untouched; unparseable
-/// JSON, invalid fields, missing `format`/`dir`, or mismatched `expected_dir`
-/// return [`ReadResult::Corrupt`].
+/// concurrent removal) return [`ReadResult::Missing`]. Only unparseable JSON
+/// or a damaged current-format state can be recovered as [`ReadResult::Corrupt`].
 pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -340,16 +336,13 @@ fn inspect_unsupported_or_corrupt(path: &Path, bytes: &[u8], default_reason: Str
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(found) = val
-        .as_object()
-        .and_then(|o| o.get("format"))
-        .and_then(Value::as_u64)
-        && found != u64::from(FORMAT)
-    {
+    let found = val.get("format").and_then(Value::as_u64);
+    if found != Some(u64::from(FORMAT)) {
+        let label = format_label(found);
         return ReadResult::UnsupportedFormat {
             format: found,
             reason: format!(
-                "状态文件 {} 的格式是 {found}，当前只接受格式 {FORMAT}；已保留原文件，不能自动清空或覆盖",
+                "状态文件 {} 的格式是 {label}，当前只接受格式 {FORMAT}。已保留原文件，不能自动清空或覆盖",
                 path.display()
             ),
             dir,
@@ -361,6 +354,10 @@ fn inspect_unsupported_or_corrupt(path: &Path, bytes: &[u8], default_reason: Str
         dir,
         mtime,
     }
+}
+
+pub(super) fn format_label(format: Option<u64>) -> String {
+    format.map_or_else(|| "未知（格式号缺失或无效）".into(), |n| n.to_string())
 }
 
 /// Scan every `<hash>.json` state file under `<data>/agent/dirs/` using the
@@ -490,7 +487,7 @@ mod tests {
             assert!(
                 matches!(
                     read_path(&p, Some("/wt")).unwrap(),
-                    ReadResult::UnsupportedFormat { format, dir: Some(ref d), .. }
+                    ReadResult::UnsupportedFormat { format: Some(format), dir: Some(ref d), .. }
                         if format == want_fmt && d == "/wt"
                 ),
                 "expected UnsupportedFormat({want_fmt}) for {name}"
@@ -518,14 +515,14 @@ mod tests {
         .unwrap();
         assert!(matches!(
             read_path(&future_fmt, None).unwrap(),
-            ReadResult::UnsupportedFormat { format, .. } if format == u64::from(FORMAT + 1)
+            ReadResult::UnsupportedFormat { format: Some(format), .. } if format == u64::from(FORMAT + 1)
         ));
 
         let empty_obj = root.join("empty.json");
         fs::write(&empty_obj, "{}").unwrap();
         assert!(matches!(
             read_path(&empty_obj, None).unwrap(),
-            ReadResult::Corrupt { .. }
+            ReadResult::UnsupportedFormat { format: None, .. }
         ));
 
         let bad_json = root.join("bad.json");
@@ -560,11 +557,22 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::create_dir_all(log.parent().unwrap()).unwrap();
 
-        for legacy_fmt in [9u32, 10, FORMAT + 1] {
-            let state_bytes = format!(
-                r#"{{"format":{legacy_fmt},"dir":"{dir}","inbox":{{"reverted_seen":["reverted:l1"]}}}}"#
-            )
-            .into_bytes();
+        for (field, expected) in [
+            (r#""format":9,"#.to_owned(), "9".to_owned()),
+            (r#""format":10,"#.to_owned(), "10".to_owned()),
+            (
+                format!(r#""format":{},"#, FORMAT + 1),
+                (FORMAT + 1).to_string(),
+            ),
+            (String::new(), "格式号缺失或无效".to_owned()),
+            (
+                r#""format":"11","#.to_owned(),
+                "格式号缺失或无效".to_owned(),
+            ),
+        ] {
+            let state_bytes =
+                format!(r#"{{{field}"dir":"{dir}","inbox":{{"reverted_seen":["reverted:l1"]}}}}"#)
+                    .into_bytes();
             let sidecar_bytes = br#"{"session":"s1","heads":["abc"]}"#.to_vec();
             let log_bytes = b"#session 1 s1\nf.txt\n".to_vec();
             fs::write(&path, &state_bytes).unwrap();
@@ -574,14 +582,14 @@ mod tests {
             let err_light = lock_light(&data, dir)
                 .err()
                 .expect("lock_light must reject unsupported format");
-            assert!(err_light.contains(&legacy_fmt.to_string()), "{err_light}");
+            assert!(err_light.contains(&expected), "{err_light}");
             assert!(err_light.contains(&FORMAT.to_string()), "{err_light}");
             assert!(err_light.contains("已保留原文件"), "{err_light}");
 
             let err_full = lock(&data, dir)
                 .err()
                 .expect("lock must reject unsupported format");
-            assert!(err_full.contains(&legacy_fmt.to_string()), "{err_full}");
+            assert_eq!(err_full, err_light);
 
             assert_eq!(fs::read(&path).unwrap(), state_bytes);
             assert_eq!(fs::read(&sidecar).unwrap(), sidecar_bytes);

@@ -53,7 +53,7 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
     );
     let inc = included_line(&out);
     assert!(
-        inc.contains("aigit") && inc.contains("aigit-agent"),
+        inc.contains("aigit") && inc.contains("aigit-agent") && inc.contains("aigit-agent-claude"),
         "{inc}"
     );
     assert!(
@@ -362,6 +362,7 @@ fn assert_default_linux_archive(out_default: &Path, archive_name: &str, pkg_root
     for needle in [
         "/bin/aigit\n",
         "/bin/aigit-agent\n",
+        "/bin/aigit-agent-claude\n",
         "/bin/aigit-bigfile\n",
         "/hosts/agy/plugin.json\n",
         "/hosts/claude/.claude-plugin/plugin.json\n",

@@ -2,9 +2,9 @@
 """End-to-end offline smoke test for the standalone `claude-code` adapter bundle.
 
 Copies `aigit-agent-claude-code` + `claude_host/` into isolated temporary install
-directories and verifies against prebuilt `aigit`, `aigit-agent`, and `aigit-setup`:
+directories and verifies against prebuilt `aigit`, `aigit-agent`, `aigit-agent-claude` and `aigit-setup`:
   1. Zero-write read-only setup on missing and partial `.claude/settings.json`
-  2. Manually configured 9 hooks coexisting with user config and built-in `claude`
+  2. Manually configured 9 hooks preserving user config and bundled `claude` entries
   3. All 9 forward hooks, native replies (`nothing`/`context`/`deny`/`continue`), ack
   4. On-demand `lineage` lookup replay against simulated local Claude Sidecar files
   5. In-place upgrade (`file_stamp`) and new-path drift detection
@@ -30,7 +30,7 @@ from smoke_support import SmokeError, call_hook, check, held_info, init_repo, ru
 from smoke_lineage import step_lineage_on_demand_replay
 
 BUNDLE_DIR = Path(__file__).resolve().parent
-REQUIRED_BINS = ("aigit", "aigit-agent", "aigit-setup")
+REQUIRED_BINS = ("aigit", "aigit-agent", "aigit-agent-claude", "aigit-setup")
 NINE_HOOKS = (
     "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse",
     "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "SubagentStop",
@@ -61,7 +61,7 @@ def write_manual_settings(workdir: Path, program: str | None, hooks: tuple[str, 
     cfg_dir = workdir / ".claude"
     cfg_dir.mkdir(exist_ok=True)
     hook_map: dict[str, list[dict]] = {
-        "SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent hook claude SessionStart"}]}],
+        "SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent-claude hook SessionStart"}]}],
     }
     if program is not None:
         cmd_prog = shlex.quote(program) if " " in program else program
@@ -95,12 +95,12 @@ def build_env(bin_dir: Path, root: Path, home: Path) -> dict:
 def step_init_and_verify_setup_states(bin_dir: Path, adapter_v1: Path, root: Path, repo: Path, home: Path, env: dict):
     init_repo(repo, env)
 
-    # Pre-existing user config + built-in claude hook in repo.
+    # Pre-existing user config + bundled claude hook in repo.
     write_manual_settings(repo, program=None)
     repo_before = (repo / ".claude" / "settings.json").read_text(encoding="utf-8")
 
     builtin = run_json([str(bin_dir / "aigit-agent"), "hosts", "--json"], repo, env)
-    check(builtin.get("hosts") == ["claude", "codex", "agy", "dsh"], f"内置名单异常：{builtin}")
+    check(builtin.get("hosts") == ["codex", "agy", "dsh"], f"内置名单异常：{builtin}")
 
     aigit = str(bin_dir / "aigit")
     check(run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--json"], repo, env).get("ok") is True, "初始化 agent 失败")
@@ -126,7 +126,7 @@ def step_init_and_verify_setup_states(bin_dir: Path, adapter_v1: Path, root: Pat
     check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--json"], repo, env, ok=False).get("ok") is False, "残缺配置 install 不应成功")
     check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--remove", "--json"], repo, env, ok=False).get("ok") is False, "残缺配置 remove 不应谎报已卸载")
 
-    # 3. Complete manually placed 9 hooks (coexisting with built-in claude & user settings) across all 3 dirs.
+    # 3. The sample must preserve unrelated entries, including bundled claude.
     for d in (repo, wt1, wt2):
         write_manual_settings(d, str(adapter_v1))
     s_plan = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--dry-run", "--json"], repo, env)
@@ -143,9 +143,10 @@ def step_hooks_and_builtin_coexistence(bin_dir: Path, adapter: Path, root: Path,
     aigit = str(bin_dir / "aigit")
     sid = "cc-s1"
 
-    # Built-in `claude` runs concurrently in wt2 while external `claude-code` runs in wt1.
+    # Exercise the two adapters on separate worktrees, never on the same event.
+    run(["git", "config", "--local", "aigit-agent.host.claude.path", str(bin_dir / "aigit-agent-claude")], repo, env)
     run(
-        [str(bin_dir / "aigit-agent"), "hook", "claude", "SessionStart"], wt2, env,
+        [str(bin_dir / "aigit-agent-claude"), "hook", "SessionStart"], wt2, env,
         inp=json.dumps({"hook_event_name": "SessionStart", "session_id": "builtin-wt2", "cwd": str(wt2)}),
     )
 
@@ -209,7 +210,7 @@ def step_hooks_and_builtin_coexistence(bin_dir: Path, adapter: Path, root: Path,
     r_unk = call_hook(adapter, "Notification", {"hook_event_name": "Notification", "session_id": sid, "cwd": str(wt1)}, wt1, env, expect_ok=False)
     check(r_unk.returncode != 0 and r_unk.stdout == "", "未知 hook 必须报错")
     call_hook(adapter, "SessionEnd", {"hook_event_name": "SessionEnd", "session_id": sid, "cwd": str(wt1)}, wt1, env)
-    check(held_info(bin_dir, wt2, env)[0].get("session") == "builtin-wt2", "混用的内置 claude 会话不应受影响")
+    check(held_info(bin_dir, wt2, env)[0].get("session") == "builtin-wt2", "另一目录的随包 claude 会话不应受影响")
 
 
 def step_upgrade_and_manual_uninstall(bin_dir: Path, adapter_v1: Path, root: Path, repo: Path, wt1: Path, wt2: Path, env: dict) -> None:
@@ -240,17 +241,18 @@ def step_upgrade_and_manual_uninstall(bin_dir: Path, adapter_v1: Path, root: Pat
     rem = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--remove", "--json"], repo, env)
     check(rem.get("ok") is True and rem.get("changed") is False, f"手动清理后 --remove 应成功：{rem}")
     cfg_after = json.loads((repo / ".claude" / "settings.json").read_text(encoding="utf-8"))
-    check(cfg_after.get("user") is True and "SessionStart" in cfg_after.get("hooks", {}), "手动卸载后用户配置与内置 hook 应保留")
+    check(cfg_after.get("user") is True and "SessionStart" in cfg_after.get("hooks", {}), "手动卸载后用户配置与随包 hook 应保留")
     check(run(["git", "-C", str(repo), "config", "--local", "--get", "aigit-agent.host.claude-code.path"], repo, env).stdout.strip() == str(adapter_v2), "remove 必须保留本地登记键")
 
     run(["git", "-C", str(repo), "config", "--local", "--unset-all", "aigit-agent.host.claude-code.path"], repo, env)
     check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--check", "--json"], repo, env, ok=False).get("error") == "host_not_registered", "撤登记后应报 host_not_registered")
-    check(run([str(bin_dir / "aigit-agent"), "hook", "claude", "SessionStart"], wt1, env, inp=json.dumps({"hook_event_name": "SessionStart", "session_id": "builtin-final", "cwd": str(wt1)})).returncode == 0, "撤除后内置 claude 应照常工作")
+    check(run([str(bin_dir / "aigit-agent-claude"), "hook", "SessionStart"], wt1, env, inp=json.dumps({"hook_event_name": "SessionStart", "session_id": "bundled-final", "cwd": str(wt1)})).returncode == 0, "撤除后随包 claude 应照常工作")
+    check(held_info(bin_dir, wt1, env)[0].get("session") == "bundled-final", "随包 claude 应可接管新会话")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline end-to-end smoke for claude-code external host bundle")
-    ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt aigit, aigit-agent, aigit-setup")
+    ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt aigit, aigit-agent, aigit-agent-claude, aigit-setup")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")
     ap.add_argument("--keep-temp", action="store_true", help="Keep isolated temporary directory")
     args = ap.parse_args()

@@ -285,9 +285,15 @@ fn prune_does_not_trust_another_worktree_or_a_recreated_one_at_the_same_path() {
 #[test]
 fn prune_keeps_lookalike_settings_that_existed_before_setup() {
     let repo = setup_lab("lookalike");
+    // 先在主检出建立真实市场入口，随后创建的目录还没有安装记录。
+    let host = repo.aigit_raw(&repo.repo, &["setup", "--host", "claude"], &[], None);
+    assert_eq!(host.code, 0, "{} {}", host.out, host.err);
     let wt_empty = repo.connect("wt-empty");
     let wt_same = repo.connect("wt-same");
     let wt_fresh = repo.connect("wt-fresh");
+    for wt in [&wt_empty, &wt_same, &wt_fresh] {
+        assert!(!wt.join(".claude/settings.json").exists());
+    }
     // 用户自己忽略了这个配置，并且装之前就有：一份 `{}`，一份和插件写的一模一样。
     let exclude = repo.repo.join(".git/info/exclude");
     fs::write(&exclude, "/.claude/settings.json\n").unwrap();

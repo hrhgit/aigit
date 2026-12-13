@@ -2,7 +2,7 @@
 """Two-stage conflict visibility and real aigit-agent hook delivery benchmark.
 
 Complements bench/collaboration.py by pairing Stage 1 (2nd-party publish ->
-queryable conflict) with Stage 2 (real `aigit-agent hook` delivery on a
+queryable conflict) with Stage 2 (real host hook delivery on a
 relevant tool), plus unrelated-tool silence and post-resolve false-positive
 checks across 1 (no-conflict control), 8, and 16 workdirs in lib/no_lib modes.
 """
@@ -43,9 +43,9 @@ METRIC_KEYS = (
 MEASUREMENT_NOTES = [
     "All latencies are end-to-end wall-clock ms (timing_scope='end_to_end'); no human or model wait time is included.",
     "count=1 runs a single-workdir no-conflict control (connected_workdirs=1) checking zero false conflicts and zero false replies.",
-    "count>=2 runs w00 (opened first) + w01 (opened later, active built-in hook session) + count-2 active background workdirs.",
+    "count>=2 runs w00 (opened first) + w01 (opened later, active hook session) + count-2 active background workdirs.",
     "Stage 1 records 2nd-party `publish --path shared.txt` (`publish_visible`) and `status --no-plugins` (`status_query`, sum=`conflict_queryable`).",
-    "Stage 2 records real `aigit-agent hook <host>` delivery on relevant `Edit shared.txt` (`agent_reply`, plus `PreInvocation` for agy); `end_to_end_delivery` = `publish_visible` + `agent_reply`.",
+    "Stage 2 records real host hook delivery on relevant `Edit shared.txt` (`agent_reply`, plus `PreInvocation` for agy); `end_to_end_delivery` = `publish_visible` + `agent_reply`.",
     "Each conflict trial checks unrelated Read/Edit silence and post-resolve silence + center clearing; post-check adds a direct undelivered-conflict resolve check.",
     "GIT_TRACE2_EVENT counts are collected in a separate single probe on Stage 2 outside timed rounds.",
 ]
@@ -79,7 +79,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ("baseline", {"help": "Directory containing baseline aigit and aigit-agent binaries."}),
         ("candidate", {"nargs": "?", "default": None, "help": "Optional comparison binary directory."}),
         ("--counts", {"default": "1,8,16"}), ("--modes", {"default": "lib,no_lib"}),
-        ("--hosts", {"default": "claude", "help": "Comma-separated built-in hosts: claude,codex,agy,dsh."}),
+        ("--hosts", {"default": "claude", "help": "Bundled hosts: claude,codex,agy,dsh. Claude requires aigit-agent-claude."}),
         ("--warmup", {"type": int, "default": 5}), ("--rounds", {"type": int, "default": 5}),
         ("--iters", {"type": int, "default": 20}), ("--order", {"choices": ("alternate", "fixed"), "default": "alternate"}),
         ("--out", {"default": None}), ("--compact", {"action": "store_true"}),
@@ -117,7 +117,9 @@ def invoke_hook(
     bs: BinSet, env: dict[str, str], host: str, kind: str, wd: Path, file_path: Path,
 ) -> HookRes:
     ev, body = hb.build_payload(host, kind, str(wd), str(file_path))
-    rc, out, err, ms = qb.run_cmd([str(bs.agent), "hook", host, ev], wd, env, json.dumps(body))
+    adapter = str(bs.bin_dir / hb.exe_name("aigit-agent-claude")) if host == "claude" else None
+    cmd = hb.entry_cmd(None, str(bs.bin_dir), host, ev, str(wd), adapter)
+    rc, out, err, ms = qb.run_cmd(cmd, wd, env, json.dumps(body))
     err_s = err.strip()
     if rc != 0:
         return HookRes(False, "", ms, f"hook {host}/{ev} rc={rc} stderr={err_s!r}", bool(err_s))
@@ -153,6 +155,10 @@ def init_run_state(
 ) -> RunState:
     ws = cb.make_workspace(root, tag, bs.aigit, bin_env, mode, count)
     env = cb.mode_env(bin_env, mode)
+    if host == "claude":
+        adapter = cb.executable(bs.bin_dir, bs.label, "aigit-agent-claude")
+        qb.must_run(["git", "config", "--local", "aigit-agent.host.claude.path", str(adapter)], ws.repo, env)
+        env["AIGIT_AGENT_BIN"] = str(bs.agent)
     main_sha = qb.must_run(["git", "rev-parse", "refs/aigit/main"], ws.repo, env).strip()
     w0_id = None
     if count >= 2:

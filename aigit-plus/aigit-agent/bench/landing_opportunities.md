@@ -1,6 +1,6 @@
 # 早落地机会与干扰离线回放工具
 
-`landing_opportunities.py` 是独立离线可重放工具，对应 `docs/plan-local/plan.md` 的“早落地与干扰”和 `docs/plan-local/plugins.md` 的统一落地入口与结局规则。它调用预先编译好的真实 `aigit` 与 `aigit-agent` 二进制，在临时仓库中以静态合法 Claude hook 样例测量 6 种落地机会、确切原版进度、5 类阻拦原因及成功/静默阶段的额外消息，不修改 Rust 或公共代码，复用同目录 `hookbench.py` 与 `codex_bg_replay.py` 的环境、payload、统计和内核占位辅助函数。
+`landing_opportunities.py` 对应 `docs/plan-local/plan.md` 的“早落地与干扰”和 `docs/plan-local/plugins.md` 的统一落地入口与结局规则。它在临时仓库登记预编译的 `aigit-agent-claude`，用静态 Claude hook 样例驱动同目录的 `aigit-agent` 和 `aigit`，测量 6 种落地机会、确切原版进度、5 类阻拦原因及成功或静默阶段的额外消息。脚本复用同目录 `hookbench.py` 与 `codex_bg_replay.py` 的环境、载荷、统计和内核占位辅助函数。
 
 ## 隔离与观测口径
 
@@ -50,6 +50,8 @@
 ## 用法与输出
 
 ```sh
+cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude
+
 # 单版本快速自检（双 Git 模式，每场景 1 轮）
 python3 aigit-plus/aigit-agent/bench/landing_opportunities.py \
   --bin-dir /path/to/bin --git-mode both --reps 1 --warmup 0

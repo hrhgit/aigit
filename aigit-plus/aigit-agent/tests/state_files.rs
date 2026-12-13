@@ -421,16 +421,7 @@ fn format9_format10_and_future_states_are_rejected_and_preserved_without_auto_cl
     for legacy_fmt in [9u32, 10, fmt_cur + 1] {
         let scene = Scene::new(&format!("reject-fmt-{legacy_fmt}"), &["a", "b"]);
         let a = scene.dir("a");
-        let start = json!({
-            "hookEventName": "SessionStart", "conversationId": "ag-old",
-            "rootConversationId": "ag-old", "cwd": a, "workspacePaths": [a],
-        });
-        assert!(
-            scene
-                .host_hook("agy", "SessionStart", &start)
-                .status
-                .success()
-        );
+        scene.session_start("a", "ag-old");
         scene.read_file("a", "ag-old", "f.txt");
         scene.edit("a", "ag-old", "f.txt", "edited before legacy fixture\n");
         scene.session_start("b", "sb");
@@ -490,11 +481,10 @@ fn format9_format10_and_future_states_are_rejected_and_preserved_without_auto_cl
         );
 
         // Hook on worktree `a` logs explicit error to stderr and emits no migrated delivery.
-        let pre = json!({
-            "hookEventName": "PreInvocation", "conversationId": "ag-old",
-            "rootConversationId": "ag-old", "cwd": a, "workspacePaths": [a], "invocationNum": 2,
-        });
-        let out = scene.host_hook("agy", "PreInvocation", &pre);
+        let mut pre = common::base(&a, "ag-old", "UserPromptSubmit");
+        pre["prompt"] = json!("continue");
+        let out = scene.hook_raw(&pre);
+        assert!(!out.status.success(), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains(&legacy_fmt.to_string())

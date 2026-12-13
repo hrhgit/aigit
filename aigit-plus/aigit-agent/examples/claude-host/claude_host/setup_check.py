@@ -224,8 +224,7 @@ def validate_setup_request(req: dict) -> tuple[str, list[str], str] | str:
         return f"不支持的协议版本：{req.get('version')!r}（仅支持 v{PROTOCOL_VERSION}）"
     req_id = req.get("id")
     if req_id != HOST_ID:
-        extra = "（不能占用内置宿主 claude）" if req_id == "claude" else ""
-        return f"宿主标识不匹配：仅支持 {HOST_ID!r}，收到 {req_id!r}{extra}"
+        return f"宿主标识不匹配：仅支持 {HOST_ID!r}，收到 {req_id!r}"
     op = req.get("op")
     if op not in ("plan", "install", "check", "remove_plan", "remove"):
         return f"不支持的 setup 操作：{op!r}"

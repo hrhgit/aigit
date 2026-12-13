@@ -1,6 +1,6 @@
 # `claude-host`：外部宿主协议 v1 的 Claude Code 子插件样例
 
-本目录提供独立可分发、仅依赖 Python 3 标准库的 Claude Code 外部宿主适配器样例 `aigit-agent-claude-code`（宿主 id 为 `claude-code`，不占用内置 `claude`），用于演示外部宿主子插件的独立分发、只读核对、升级卸载与双向回执安全。
+本目录提供仅依赖 Python 3 标准库的独立样例 `aigit-agent-claude-code`（宿主 id 为 `claude-code`），用于演示分发、只读核对、升级卸载与双向回执。正式接入 Claude Code 使用[随包程序 `aigit-agent-claude`](../../adapters/claude/README.md)（宿主 id 为 `claude`）。
 
 ## 目录结构与独立分发
 
@@ -27,7 +27,7 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 
 ## 边界与能力声明
 
-- **宿主标识与范围**：固定 `claude-code`，拒绝 `claude` 及 `scope=global`；声明 `scopes: ["project"]`、`wake: {"can_wake": false, "checks_idle": false}`；`aigit-agent hosts --json` 仍只列内置四家。
+- **宿主标识与范围**。固定 `claude-code`，拒绝其他标识及 `scope=global`，声明 `scopes: ["project"]`、`wake: {"can_wake": false, "checks_idle": false}`。`aigit-agent hosts --json` 只列内置的 `codex`、`agy` 和 `dsh`。
 - **只读核对、零写入、不谎报**：`setup` 绝不创建、修改或删除任何真实文件，合并核对每个目录的 `.claude/settings.json` 和 `.claude/settings.local.json`。9 个必需事件各须有一条覆盖整个事件的直接命令，指向登记的**原样绝对路径**。重复、局部匹配、带条件或禁用 hook 均报未完整安装。覆盖整个事件的 matcher 可省略，或写作 `""`、`*`、`.*`、`^.*$`。
   - 缺失或配置不完整（缺事件、旧路径、错 hook 参数或额外未支持事件）时：`plan`/`check` 如实报 `installed: false` 并给手动修复说明；`install` 明确返回 `ok: false`（绝不谎报 `installed: true`）。
   - 9 个事件仍存在或有残留条目时：`remove_plan` 报 `installed: true`，`remove` 返回 `ok: false`（绝不谎报已卸载），须先手动清理后再执行 `--remove`。
@@ -61,7 +61,7 @@ git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
 
 ## 原生 `.claude/settings.json` 参考片段（手动配置用）
 
-路径含空格时按 shell 规则加引号；可与用户配置及内置 `claude` hooks 并存（`Stop`/`SubagentStop` 建议保留 `timeout: 630`）：
+在隔离环境演示时保留用户配置，路径含空格时按 shell 规则加引号，`Stop` 和 `SubagentStop` 建议保留 `timeout: 630`。同一原生事件只接一个入口，避免随包程序和样例重复处理。
 
 ```json
 {
@@ -92,9 +92,11 @@ git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
 
 ## 运行测试与双模式端到端烟测
 
-`smoke_parity.py` 在两份临时仓库中给内置 `claude` 和独立 `claude-code` 回放相同事件，逐步核对原生回复、占位、待办、主干内容和作者。它检查无关编辑是否安静、相关编辑和轮末是否只交付一次、换会话时是否保留未完成待办。回放不启动真实客户端。默认无 `--adapter` 时拷贝运行本目录的 Python 样例包；传入 `--adapter PATH` 时直接核实并调用该独立可执行文件（`<adapter> hook <EVENT>`，仍登记为 `claude-code`，经 `AIGIT_AGENT_BIN` 指定 `--bin-dir` 下绝对路径的 `aigit-agent`，不复制二进制也不依赖 `claude_host/`）。
+`smoke_parity.py` 在两份临时仓库中分别登记随包 `claude` 和样例 `claude-code`，回放相同事件，逐步核对原生回复、占位、待办、主干内容和作者。它检查无关编辑是否安静、相关编辑和轮末是否只交付一次、换会话时是否保留未完成待办。回放不启动真实客户端。默认复制并运行本目录的 Python 样例包。传入 `--adapter PATH` 时直接核实并调用该独立可执行文件（`<adapter> hook <EVENT>`，仍登记为 `claude-code`，经 `AIGIT_AGENT_BIN` 指定 `--bin-dir` 下绝对路径的 `aigit-agent`，不复制二进制也不依赖 `claude_host/`）。
 
 ```sh
+cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude -p aigit-setup
+
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s aigit-plus/aigit-agent/examples/claude-host -p "test_*.py" -v
 

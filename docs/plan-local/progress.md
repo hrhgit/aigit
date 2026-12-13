@@ -2,9 +2,11 @@
 
 Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)和[目标架构](README.md)。这里记录开发验证结果，尚未发布。
 
-## 目录独立追平的设计验证
+## 目录追平和数据边界
 
-2026-12-13 完成[架构提案](follow/README.md)与[实施和验收设计](follow/implementation.md)。随后完成三项局部实现和直接回归。共享上下文增加按键序号条件写，追平在打开和恢复前复核目录身份，`followCommand` 每次调用使用独立临时文件并只回收死亡进程的孤儿文件。单目录有限状态模型遍历 2,824 个状态，六次分别去掉一项保护均出现反例。SQLite 内存试验显示空闲时把两类待办分查能避开整表遍历。F2 生产调度表和宽锁删除仍未实施，以下里程碑不把设计实验当作已交付。
+2026-12-13 已将[目录调度](follow/scheduling.md)接入手动队列与后台。主干公布目标，CLI 在本机按目录独立尝试和确认，每进程最多 4 个工作线程。某个目录的回调暂停，另一个目录仍能跟上两笔落地。没有常驻进程，通知缺失时靠下一次命令核对 Git。仍要枚举登记目录，慢回调仍持有本目录的写锁。详见[实施和验收](follow/implementation.md)及[锁清单](locks/README.md)。
+
+**旧数据不兼容、不迁移，不支持新旧程序混跑。** 已删除中心升级入口、工作目录旧状态转换、宿主旧格式读取和安装旧配置的自动迁移。遇到不支持的格式拒绝处理并保留现场。当前格式的写盘恢复、派生索引重建、会话归属与迟到回执检查继续保留。下文早期版本的演练只记录当时的观察。
 
 ## 按计划书核对进度
 
@@ -15,7 +17,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 | 1 | 工作目录恢复、索引保护、安装文件归属和测试身份隔离 | 在其余支持平台重放写盘、软链接和中断场景 |
 | 2 | 合并重算、测试块证据、落地请求结局、宿主事件契约与释放后补跟 | 按计划规模测量冲突通知和补跟延迟 |
 | 3 | 候选重判、检查链和任务关联、独立第五家、拆锁和订阅者投递 | 在实际并发负载下复测落地时机、消息延迟与吞吐 |
-| 4 | 部分旧入口已删除，内置和独立宿主都在写出后确认。已有升级、混装和退回演练 | 四家内置宿主中 **0 家**完成独立包切换。逐家核对能力、性能、装卸和失败恢复，切换后删除对应旧路径 |
+| 4 | Claude Code 的十个事件、叫醒和装卸已改走独立程序。内置和独立宿主都在写出后确认 | 四家中 **1 家**已在代码中切换。Claude 仍待真实客户端和性能验收。Codex、agy、dsh 仍在内置路径 |
 
 ### 2026-12-13 本轮局部开发
 
@@ -23,22 +25,26 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 - **目录身份**：`spread` 和 `close_done_at_main` 在取得目录锁前后复核中心归属、工作树到 gitdir 的双向关系和 `aigit-dir-id`。目录移动、替换、换号及旧格式目录各有回归。内置 Git 与纯 Git 各 15 项定向场景通过。
 - **回调临时文件**：`followCommand` 改成每次调用的唯一前缀，运行结束由 RAII 清理，启动前只清理已退出进程的孤儿文件。`follow_command` 两种 Git 模式各 7 项通过。
 - **设计实验**：修正 `follow/model.py` 的互斥状态，遍历 2,824 状态和 6,918 转换。`bench/follow_index.py` 以 100 和 10,000 个目录验证分查、互斥部分索引、交替去重和 `(epoch, round, dir_id, checked, poke)` 条件结算。
-- **未做**：没有跑 `cargo test` 全仓、`AIGIT_TEST_LONG=1`、Windows/macOS 或磁盘 WAL 多进程实测。F2 生产调度和旧 `spread.lock` 删除仍在计划中。身份复核还留有锁文件打开前的极小竞态，已记录在任务报告中。
+- **调度实现**使用 `follow_target` 和 `follow_dir`，双游标每页最多 32 行。磁盘 WAL 的双连接回归覆盖过期确认、唤醒、分页与缺表重建。已去掉整轮 `spread.lock`、全仓 `event.lock` 和进程内请求宽锁。慢回调和并发打开同一工作树仍需验证各自的写入权。
+- **同文件竞争**在三个真实工作目录上并发提交两笔修改。同文件不同行时两笔都合入，同一行时一笔落地，另一笔明确冲突，原文件、HEAD 和暂存区不变。两种 Git 模式各重复三轮，共 12 次通过。见[并发落地回归](../../crates/aigit/tests/local_collaboration/parallel_land.rs)。
+- **待测**包括多页慢回调和全部线程忙时的延迟、跨进程重复登记开销、锁文件打开前的目录替换窗口、两种长测及其他平台。
 
 ### 第四批的依据和进展
 
 - **P1 文件归属**由 [Proof](../../aigit-plus/aigit-plugin-kit/src/owned.rs) 统一核对路径、文件类型和摘要。`setup` 负责认领及来源判断，`disk` 负责回收和中断恢复。重装写回相同字节之前先撤掉失效记录。配置文件没变、同名市场换源时，项目级重装或卸载会撤掉原记录。仅运行只读检查不会更新磁盘上的清单。
 - **P2 宿主启动**复用 [host-kit](../../aigit-plus/aigit-agent/host-kit/src/) 的原生快速判断、帧、按需查询和写出确认。WSL debug 的一次三样本测量中，独立 Rust `PostToolUse` 的 P95 为 81.8 ms（内置 Git 库）和 210.0 ms（纯 Git 进程），样本量不足以判断发布性能。另对 `df12c2672` 做进程计数，普通 `PreToolUse Edit` 在两条路径都只运行入口程序。外置 `PostToolUse Edit` 多启动一次底座和一次 Git 登记查询，首次子任务另有一次查询后的登记复核。
-- **P3 首家迁移**选用 [Claude Code 适配器库](../../aigit-plus/aigit-agent/adapters/claude/README.md)。正式入口与独立 Rust 实验共用原生事件解析、回复和反向叫醒。保留 [Python 样例](../../aigit-plus/aigit-agent/examples/claude-host/) 验证跨语言接入。它有九个事件和只读安装核对，缺少 `PostToolBatch`、自动装卸和反向叫醒。其他语言只需遵循 v1 命令和 JSON 约定。
+- **P3 首家迁出**复用 [Claude Code 原生适配器](../../aigit-plus/aigit-agent/adapters/claude/README.md)的事件解析、回复和反向叫醒。保留 [Python 样例](../../aigit-plus/aigit-agent/examples/claude-host/) 验证跨语言接入。其他语言只需遵循 v1 命令和 JSON 约定。
 - **P4 测量与自用。** 冲突、补跟共用 [协作测量工具](../../bench/collaboration.py)的程序定位和环境隔离。`e7014111b` 对应的运行代码在 WSL 上用同一批 debug 程序核对流程，1、2 个工作目录及两种 Git 模式，协作 16 组、补跟 16 组、冲突 4 组通过。对照两侧用相同程序，验证的是路径和断言，不能据此判断性能改善。
 - **隔离副本走查。** 将 `e7014111b` 的项目文件在临时目录重新建库，接入 A、B、C。A 占位，主检出执行普通 `git commit`，提交刚结束时中心仍在原提交。B 下一次查询及队列处理后主干包含该提交。B 独立落地，C 跟上，A 保持原位。A 释放占位后执行 `publish --catch-up` 即追平。两种 Git 模式下四个检出目录都干净，两份内容都在。该场景保留实际钩子，未手动移动引用。尚未验证原有自用中心的升级。
-- **P5 正式入口**仍是[市场清单](../../aigit-plus/aigit-agent/hosts/claude/hooks/hooks.json)中的十个 `aigit-agent hook claude <事件>`。Linux 离线包没有独立实验程序。内置名仍保留，`claude-code` 只在隔离测试仓库登记。[修订后的目标](extensions.md)由宿主包接管原生入口，验收后删除旧命令，不在底座新增 Claude 专用转发。
-- **P6 安装与失败恢复**在临时仓库用真实 `setup`、`agent`、`disk` 和模拟 Claude CLI 验证了项目级安装、个人停用、团队停用、用户级安装、旧版本目录、重跑、混写配置及实际回收。`active_scopes` 同时报告多个启用范围时，仍需在实际客户端确认每个事件只运行一次。Rust 进程实验尚无独立安装入口。
+- **P5 正式入口**由[独立程序](../../aigit-plus/aigit-agent/adapters/claude/src/main.rs)处理 `hook`、`wake` 和 `setup`。底座不再转发 Claude 原生事件。十个[市场事件](../../aigit-plus/aigit-agent/hosts/claude/hooks/hooks.json)在安装时绑定选定程序的绝对路径。随包宿主元数据仍有固定名单。
+- **P6 安装与失败恢复**在 Linux 离线安装走查中使用真实 `setup`、`agent`、`disk` 和模拟 Claude CLI。安装后的市场清单、十个事件的命令和过滤条件都与发行包核对。验证项目级自动安装、用户修改保留、目录回收和卸载。多个启用范围下的实际触发次数仍待真实客户端确认。
 - **P7 会话交接**验证过三代任务、跨目录警告、迟到回执、反向叫醒及调用期间的 `current` 切换。Rust 客户端传 `caller_file`，底座在处理事件前核对。叫醒子进程启动后，底座在写入前再核对文件戳。未传调用者标识的旧程序、两次核对之间换走又换回同一文件、Windows 平台仍有验证缺口。
 - **P8 其余宿主**先核实原生证据。Codex 与 agy 拒绝自父、非法深度等矛盾记录。agy 和 dsh 区分任务号与所属会话号。dsh 对直接根会话有证据时才带根号，更深层只传直接上级。子任务销毁不会重开已结束的任务。三家仍在内置路径运行。
 
 ### 验证记录
 
+- 2026-12-13 在 WSL Ubuntu 24.04 用 Cargo 构建工作区并列出 408 个默认级测试程序，在各自包目录并行运行。第一轮发现发布清单、宿主状态和多机通知仍使用旧入口或混用宿主，修正后这三组 27 项通过。第二轮 3,043 项中 3,042 项通过，`spread_guards` 的忙目录用例耗时 5.44 秒，超过 2 秒门槛。保留原门槛，整组 14 项和该用例额外 16 次复测均通过。高负载下的延迟仍需单独测量。
+- 同轮纯 Git 定向回归通过 CLI 261 项、插件及接口 319 项。另有 `disk` 和 `setup_disk_lifecycle` 的两种 Git 回归。工作区构建、格式、Clippy、文档测试和 Linux 离线安装五个阶段通过。没有执行真实 Claude 客户端、Windows/macOS 或 `AIGIT_TEST_LONG=1`。
 - 在 `984412225` 的运行代码上复测独立 `demo-host`，两种 Git 模式各通过 `host_wire` 与 `core_session_deferred` 共 33 项，装卸、回执与叫醒冒烟均通过。首次复测使用了另一提交的 `aigit-setup`，随包程序一致性检查报错。用同一提交构建 CLI、底座和安装程序后，原样接入独立子插件。随包程序的构建检查与外部宿主的接口版本检查分开。
 - `984412225` 在外部宿主具名开场时复核登记与会话归属。正常结束可以重验，已被接管则拒绝迟到请求。两种 Git 模式各通过 76 项定向测试，另用真实适配器进程和模拟宿主各验证两种登记切换、五个叫醒与交付场景。
 - `f00043873` 修复自动追平等锁时误报已追平的问题。两种 Git 模式各通过 80 项定向测试。分支、引用、索引和自定义跟随四种场景均核对了暂存内容、并发编辑与后续恢复。
@@ -46,7 +52,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 - [同中心并发实测](concurrency.md)覆盖 576 次独立文件发布及 884 次并发落地。`8739410b7` 修复了另一个刻意交错的场景。后台跟随拿到目录锁时，若先前的快照与本地绑定不符，包括本地刚关闭旧改动的情况，先复核再采用，避免复活旧任务、覆盖新标题。两种模式各复测 23 项通过。
 
 - `cfc06b64b` 在 WSL Ubuntu 24.04 上统一构建工作区。用 Cargo 构建并列出默认级 400 个测试程序，在各自包目录逐一运行，内置 Git 库与纯 Git 进程两种模式各 2,968 项通过，0 失败。格式检查、工作区 Clippy、单元及文档测试均通过。首次审查的六个问题在两种模式均未复现。
-- 同一版本的宿主升级、混装和退回演练每种模式通过 8 个场景。这里只验证脚本覆盖的升级顺序。真实宿主、跨平台、`AIGIT_TEST_LONG=1` 两种组合和发布验收需要单列结果。
+- `cfc06b64b` 当时的宿主切换演练每种模式通过 8 个场景。该记录仅供历史对照。当前验收单列真实宿主、跨平台、`AIGIT_TEST_LONG=1` 两种组合和发布结果。
 - `host_receipts` 用断开的原生输出管道验证跨目录误写主检出的警告。只有原会话、宿主和程序绑定都匹配时才保留重送，另一个会话不能接走。写出回执失效后恢复清理已删除路径。单独的叫醒租约不计入 `sent`。
 - [Claude Code 对照回放](../../aigit-plus/aigit-agent/examples/claude-host/smoke_parity.py)在两种模式下各连续跑三轮，每轮 24 个核对点。轮末等到工作目录跟上且本次改动关闭，再比较写入列表、实际主干内容和作者。使用模拟事件和真实底座，未启动 Claude Code 客户端。
 
@@ -57,7 +63,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 | 工作目录 | [snapshot](../../crates/aigit/src/workdir/snapshot/) 观察内容，[write](../../crates/aigit/src/workdir/write/) 保护索引、核实中断点和收尾。原分支有后继提交时核对第一父历史 | `write_step_recovery`、`follow_staged`、`recover_rollback`、`snapshot_paths` |
 | 追平与撤回 | 单个目录按实际基线跟随。共享合并同一步带入落地与撤回时，按该提交可达的历史计算有效基线 | `local_collaboration`、`follow_steps_merge`、`revert_steps` |
 | 合并与队列 | 树丢失时重算，规则变化后重判旧拒绝与等待候选。失败的比较保留重算标记，查询按索引查标记 | `kernel_merge_rules`、`kernel_queue_rule`、`kernel_request_extensions`、`queue_golden` |
-| 检查和事件 | [queue](../../crates/aigit/src/queue/) 和 [follow](../../crates/aigit/src/follow/) 各持自己的锁。[events](../../crates/aigit/src/plugin/events/) 按订阅者保序，分别确认进度 | `kernel_runner`、`runner_wakeup`、`plugin_subscriptions`、`plugin_lifecycle` |
+| 检查和事件 | [queue](../../crates/aigit/src/queue/) 串行派发检查，[follow](../../crates/aigit/src/follow/) 按工作目录独立结算。[events](../../crates/aigit/src/plugin/events/) 按订阅者保序，分别确认进度 | `kernel_runner`、`runner_wakeup`、`plugin_subscriptions`、`plugin_lifecycle` |
 | 代理协作 | [session](../../aigit-plus/aigit-agent/src/core/session/) 核对会话，[landing](../../aigit-plus/aigit-agent/src/core/landing/) 管落地机会和未确认请求，[delivery](../../aigit-plus/aigit-agent/src/core/delivery/) 管待办与回执 | `core_main`、`host_wire`、`core_session_deferred`、`holds_codex_replay`、`landing_outcomes` |
 | 安装与回收 | `setup` 保留未接入工作树。混写配置不再由安装方按路径声明为可删。`disk` 核实目录和文件归属，中断时优先保全 | `extra_hosts`、`prune_setup`、`prune_safety`、`prune_recovery` |
 | 主干测试 | 测试命令隔离调用者身份，按测试块实际覆盖和配置检查证据 | `paths_resolve`、`worker_and_timeout`、`fresh_and_notes`、`round_and_gone` |
@@ -66,14 +72,13 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 
 `aigit-agent` 已支持[双向宿主协议 v1](../plus/agent/host-wire.md)。[第五家示例](../../aigit-plus/aigit-agent/examples/demo-host/)能在固定的底座、CLI 和安装程序上独立登记、装卸、接收待办、确认原生输出和处理叫醒。单家安装用 `aigit setup --host <id>`。适配器自己保护原生文件，`disk` 对没有归属证据的文件保守保留。
 
-[Claude Code 两种独立实验](../../aigit-plus/aigit-agent/adapters/claude/README.md)沿用同一组正向回放，各自在独立仓库登记。Rust 实验还通过本机套接字模拟空闲、忙碌、会话不符与恢复后的叫醒。
+[Claude Code 独立程序](../../aigit-plus/aigit-agent/adapters/claude/README.md)与 Python 示例可在独立仓库登记并进行正向回放。Rust 适配器另通过本机套接字模拟空闲、忙碌、会话不符与恢复后的叫醒。
 
 新宿主可以独立接入。逐家切换前，需在真实宿主上验证子任务归属、锁外延迟解析、跨目录事件、反向叫醒超时与结果未知的处理。
 
 ## 怎样复测和退回
 
-- [工作目录切换演练](../../bench/workdir_upgrade.md)与[宿主切换演练](../../aigit-plus/aigit-agent/bench/host_upgrade.md)使用旧版 `f743b07c4` 和新编译的二进制。两种 Git 模式分别验证。退回前先用新版结清或保全写盘记录、卸下外部接入并结束原会话。提前用旧版写入会话会丢失新版绑定。
-- [离线安装走查](../../release/tests/README.md)验证包校验、安装目录切换、两个工作目录协作与卸载。这里的两个包复用同一批可执行文件，跨版本行为以独立演练为准。
+- [离线安装走查](../../release/tests/README.md)验证包校验、安装目录切换、两个工作目录协作与卸载。两个包复用同一批可执行文件，只检验程序包的切换。数据只用当前格式验证中断恢复。遇到不支持的中心格式，六种命令均须拒绝并保全原仓库。
 - [冲突到回话的测量](../../aigit-plus/aigit-agent/bench/conflict_latency.md)覆盖 1、8、16 个目录。小样本只核对能否测量。正式比较需要同机交替跑基线和候选版，保留失败样本与负载记录。
 - 当前验证环境为 WSL Ubuntu 24.04。宿主适配器样例、静态录制回放和真实宿主运行分别记结果。完整发布前仍需全量级、其他平台及各家真实安装验证。
 
@@ -84,7 +89,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 - QueueV3 增加版本提交、候选提交、规则未变化和 `revert` 对照。`formal/check.sh` 通过，黄金轨迹为 61 条、570 步，真实 `queue_golden` 在两种 Git 模式通过。
 - agy 项目级安装只按随包文件核对，包外用户文件不再使 `--check` 误报。同名包内软链接、缺失和手改文件仍拒绝，相关 setup 测试两种模式通过。
 - 订阅者全忙时不再拉起空投递进程。慢订阅者超时期间快订阅者可以连续收到两批，相关 `plugin_dispatch` 测试两种模式通过。
-- 旧版 `f743b07c4` 到当前版的工作目录升级、退回和再升级演练在 lib 与纯 Git 模式通过。宿主升级脚本的项目级 agy/claude 回退保护已补齐。演练仍明确记录旧版会覆盖混写配置的风险，切换前需由新版完成收尾和审计。
+- 早期以 `f743b07c4` 为起点的切换演练发现过混写配置被覆盖的风险。现行验收在当前版本上直接核对用户文件、配置和中断现场。
 - 回执在途时，新编辑触发的其他文件继续排队。开场待办在回执丢失后重送。已移除旧的 `core::decide` 与消息模块转发，回放直接走生产入口。agy、dsh 读回复超时与截断共用 `Unconfirmed`，待办等正常 hook 交付。
 - 自动观察用 `publish --agent-on-change`。切换宿主不复活已取消或已拒绝的落地，真实改动仍会落地。目录携带的版本落后于中心时，底座不替协作者落地。旧 CLI 不支持此参数，轮末说明失败。配套升级后重复观察只补发一次。
 - [安装程序](../plus/setup.md)和直接装卸都保留用户指定的 `.program`，自动登记只写 `.registered`。移除 `agent` 前先完成宿主卸载，失败时保留原清单。`demo-host` 已接入跨工作树忽略保护，单文件部署有独立回放。
@@ -93,6 +98,6 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 
 ## 正式切换前还要做什么
 
-- Claude Code 仍要完成独立包的装卸、替换和原生入口接管。先证明项目级与用户级并存时同一事件只触发一次，登记程序缺失时明确报错，整批安装能在时限内完成。历史混装演练只作为失败与数据保护的证据，升级可以要求重开会话。
+- Claude Code 仍要在真实客户端核实项目级与用户级并存时同一事件只触发一次，登记程序缺失时明确报错，整批安装能在时限内完成。更换宿主包可以要求重开会话。
 - 按计划在同机交替比较基线与候选版，覆盖 1、8、16 个目录。先核对父子关系、落地和回话是否正确，再看延迟和进程数。补齐真实客户端、Windows 和两种长测。
 - 每家通过正式验收后删除对应内置实现和旧入口。未结的写盘日志和旧格式会话只保全现场并明确拒绝自动接管。

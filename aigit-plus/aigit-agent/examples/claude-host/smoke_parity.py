@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Parity replay comparing built-in `claude` vs standalone `claude-code`.
+"""Parity replay comparing bundled `claude` vs sample `claude-code`.
 
 Runs identical Claude Code hook facts in isolated temporary repositories against
-real prebuilt `aigit` and `aigit-agent` binaries (no real host) and checks exact
+prebuilt `aigit`, `aigit-agent` and `aigit-agent-claude` (no real host) and checks exact
 user-visible parity across both Git modes (`lib` and `AIGIT_NO_LIB=1`):
   1. `Edit` triggers path-attached todo (`PostToolUse` context) & clears it
   2. Unrelated file `Edit` stays silent and keeps the todo held
@@ -31,7 +31,7 @@ from smoke import BUNDLE_DIR, build_env, copy_runtime_bundle
 from smoke_lineage import step_lineage_on_demand_replay
 from smoke_support import SmokeError, call_hook, check, held_info, init_repo, run, run_json
 
-REQUIRED_BINS = ("aigit", "aigit-agent")
+REQUIRED_BINS = ("aigit", "aigit-agent", "aigit-agent-claude")
 
 
 def resolve_git_modes(cli_mode: str, environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
@@ -121,7 +121,7 @@ def _extract_agent_trailer(commit_msg: str) -> str | None:
 
 
 class HostSide:
-    """Isolated temp repository + worktree driven by built-in `claude` or `claude-code`."""
+    """Isolated temp repository + worktree driven by bundled `claude` or sample `claude-code`."""
 
     def __init__(self, label: str, bin_dir: Path, repo_root: Path, env: dict, adapter: Path | None):
         self.label = label
@@ -247,7 +247,7 @@ def compare_observations(
             ensure_ascii=False,
             indent=2,
         )
-        raise SmokeError(f"内置 claude 与独立 claude-code 行为不一致（最小复现）：\n{report}")
+        raise SmokeError(f"随包 claude 与样例 claude-code 行为不一致（最小复现）：\n{report}")
     return builtin_obs
 
 
@@ -264,7 +264,7 @@ def compare_trunk(
     compare_observations(scenario, git_mode, step, f"settle trunk after {expected_sid}", b_cmp, e_cmp)
     check(
         builtin_trunk["last_agent"] == f"claude/{expected_sid}",
-        f"[{git_mode}/{scenario}/{step}] 内置 claude 主干作者异常：{builtin_trunk['last_agent']!r}",
+        f"[{git_mode}/{scenario}/{step}] 随包 claude 主干作者异常：{builtin_trunk['last_agent']!r}",
     )
     check(
         external_trunk["last_agent"] == f"claude-code/{expected_sid}",
@@ -274,7 +274,7 @@ def compare_trunk(
 
 
 class ParityPair:
-    """Drives built-in `claude` and standalone `claude-code` in lockstep and records verified steps."""
+    """Drives bundled `claude` and sample `claude-code` in lockstep and records verified steps."""
 
     def __init__(self, scenario: str, git_mode: str, builtin: HostSide, external: HostSide):
         self.scenario = scenario
@@ -472,8 +472,8 @@ def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str, lineage: b
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Built-in `claude` vs standalone `claude-code` parity replay")
-    ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt aigit and aigit-agent")
+    ap = argparse.ArgumentParser(description="Bundled `claude` vs sample `claude-code` parity replay")
+    ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt " + ", ".join(REQUIRED_BINS))
     ap.add_argument("--lineage", action="store_true", help="Also replay the standalone adapter's three-level handoffs and missing evidence")
     ap.add_argument(
         "--adapter",

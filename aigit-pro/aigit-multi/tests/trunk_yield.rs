@@ -15,7 +15,7 @@ fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Va
     let out = m.inner.exec(
         agent,
         m.repo(),
-        &["hook", "claude", event],
+        &["hook", event],
         &[("AIGIT_EXE", aigit_exe.as_str())],
         Some(payload.to_string().as_bytes()),
     );
@@ -32,10 +32,15 @@ fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Va
 /// 最终主干一致且保留甲的内容；乙的 `aigit-agent` 照平常转述撤回说明一次。
 #[test]
 fn scenario3_yield_rollback_converges_and_notifies_aigit_agent() {
-    let agent = agent_bin();
+    let agent = aigit_plugin_kit::testing::build_bin(
+        Path::new(MULTI),
+        "aigit-host-claude",
+        "aigit-agent-claude",
+    );
     let cluster = Cluster::new("s3-yield-agent", &["alpha", "beta"]);
     let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
-    b.inner.link_bin(&agent, "aigit-agent");
+    b.inner.link_bin(agent_bin(), "aigit-agent");
+    b.config("aigit-agent.host.claude.path", agent.to_str().unwrap());
 
     a.install_origin();
 

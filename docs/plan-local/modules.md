@@ -35,7 +35,7 @@
 锁也按资源边界归属模块。`workdir` 负责目录写锁，`mirror` 负责分支锁，内核负责队列事务，`plugin/events` 负责订阅者投递锁，`aigit-agent` 负责目录状态和叫醒锁。调度器只能记录目标和等待原因，不能替这些模块持有资源锁。
 
 - 在已有成员内先按职责收拢代码。需要共享计算时优先复用小范围库接口，如 `aigit-graph` 提供给测试和交叉检查的代码分析。只有独立使用或编译期隔离确有收益时再新增 crate。
-- [宿主共用库](../../aigit-plus/aigit-agent/host-kit/src/)集中处理 Rust 适配器的有界帧、按需查询和写出回执。[Claude Code 库](../../aigit-plus/aigit-agent/adapters/claude/README.md)同时供内置入口与独立进程实验使用。底座保留会话归属、是否落地和何时叫醒的决定。其他语言直接使用 v1 协议，无需链接这些库。
+- [宿主共用库](../../aigit-plus/aigit-agent/host-kit/src/)集中处理 Rust 适配器的有界帧、按需查询和写出回执。[Claude Code 独立程序](../../aigit-plus/aigit-agent/adapters/claude/README.md)处理本家事件、装卸和叫醒。底座保留会话归属、是否落地和何时叫醒的决定。其他语言直接使用 v1 协议，无需链接这些库。
 - 需要在底座发布后由第三方独立安装、升级或卸载时，给使用它的插件开放一个扩展点。宿主包可以在工作区外开发，接口只依赖其与底座约定的命令和 JSON。
 - `setup` 和 `disk` 各自独立，按[文件归属](content.md)交接证据。`aigit-plugin-kit` 只共用有多个实际调用者的通用机制。多机留在 `aigit-pro`，本轮不为它改变本机内核。
 

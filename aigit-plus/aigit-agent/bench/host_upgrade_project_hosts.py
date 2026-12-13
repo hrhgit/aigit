@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline rollback-protection drill cases for built-in project-level `agy` & `claude`.
+"""Historical drill for revisions with built-in `agy` & `claude` only (see host_upgrade.md).
 
 Runnable standalone or imported by `host_upgrade.py`. Every case runs inside a
 one-shot temp dir and isolated HOME using `install/{old,new}/{bin,hosts}` + atomic

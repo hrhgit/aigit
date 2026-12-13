@@ -4,7 +4,8 @@
 //!    still leave a `part` round due for `_worker` without looping.
 //! 2. `run --all` or switching to `mode=all` on a `part`-settled `main` preserves
 //!    carried-over named-block failures and their culprits in `refs/notes/aigit`.
-//! 3. Legacy format-2 state without `part_tested`/`unit_defs` settles cleanly.
+//! 3. Missing evidence stays local to its block, and a suite-only first run
+//!    does not establish a `part` baseline.
 
 mod common;
 
@@ -63,6 +64,14 @@ fn failure<'a>(st: &'a Value, block: &str) -> Option<&'a Value> {
         .into_iter()
         .flatten()
         .find(|f| f["block"] == block)
+}
+
+fn forget_definition(lab: &Lab, block: &str) {
+    let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
+    let count = conn
+        .execute("DELETE FROM unit_defs WHERE block_key=?1", [block])
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[test]
@@ -236,8 +245,8 @@ fn same_commit_run_all_and_mode_all_preserve_carried_over_failure_notes() {
 }
 
 #[test]
-fn legacy_state_without_part_tested_or_unit_defs_settles_cleanly() {
-    let lab = Lab::new("settle-legacy-state");
+fn missing_definition_only_invalidates_that_block_on_a_settled_main() {
+    let lab = Lab::new("settle-missing-definition");
     config(&lab, "aigit-test.cmd", &counted(&lab, "all", "true"));
     let check_a = "if grep -q bad a/file.txt; then echo afail >&2; exit 1; fi";
     let check_b = "if grep -q bad b/file.txt; then echo bfail >&2; exit 1; fi";
@@ -257,18 +266,10 @@ fn legacy_state_without_part_tested_or_unit_defs_settles_cleanly() {
         .as_u64()
         .unwrap();
 
-    // Strip `unit_defs`, `part_tested`, and `config_def` to simulate a legacy format-2 DB.
-    {
-        let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
-        conn.execute("DELETE FROM unit_defs", []).unwrap();
-        conn.execute(
-            "DELETE FROM meta WHERE key IN ('part_tested', 'config_def')",
-            [],
-        )
-        .unwrap();
-    }
+    // The round settled c2, but only b still has evidence for its definition.
+    forget_definition(&lab, "block:a");
 
-    // `run --all` treats legacy records without evidence as unverified without corrupting notes.
+    // A suite-only result cannot certify a's definition or invalidate b's.
     assert_eq!(lab.test_run(true)["passed"], false);
     assert_eq!(latest_main_note(&lab), expected_note);
     let st_mid = lab.test_status();
@@ -277,13 +278,13 @@ fn legacy_state_without_part_tested_or_unit_defs_settles_cleanly() {
         true,
         "{st_mid}"
     );
-    assert_eq!(
-        failure(&st_mid, "b").unwrap()["unverified"],
-        true,
+    assert!(
+        failure(&st_mid, "b").unwrap()["unverified"].is_null(),
         "{st_mid}"
     );
+    assert_ne!(st_mid["last_passed"], c2.as_str());
 
-    // `_worker` settles both blocks, clears `unverified`, preserves culprits & count, and stops.
+    // Rechecking a on the same part commit must not count a new failure.
     assert_eq!(lab.test_cmd(&["_worker"]).code, 0);
     let st_done = lab.test_status();
     let fa = failure(&st_done, "a").unwrap();
@@ -298,7 +299,59 @@ fn legacy_state_without_part_tested_or_unit_defs_settles_cleanly() {
         "{st_done}"
     );
     assert_eq!(latest_main_note(&lab), expected_note);
+    let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
+    assert!(
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unit_defs WHERE block_key='block:a')",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
     let (a_after, b_after) = (runs(&lab, "a"), runs(&lab, "b"));
     assert_eq!(lab.test_cmd(&["_worker"]).code, 0);
     assert_eq!((runs(&lab, "a"), runs(&lab, "b")), (a_after, b_after));
+}
+
+#[test]
+fn missing_definition_cannot_supply_a_bisect_baseline() {
+    let lab = Lab::new("settle-missing-baseline");
+    config(&lab, "aigit-test.block.a.cmd", "true");
+    config(&lab, "aigit-test.block.a.paths", "a/**");
+    assert_eq!(lab.test_run(false)["passed"], true);
+    forget_definition(&lab, "block:a");
+
+    // A different command now fails regardless of the landing.
+    config(&lab, "aigit-test.block.a.cmd", "false");
+    let w = lab.connect("w");
+    lab.land_file(&w, "a/file.txt", "changed\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let status = lab.test_status();
+    let a = failure(&status, "a").unwrap();
+    assert!(a["last_good_commit"].is_null(), "{status}");
+    assert!(a["culprit"].is_null(), "{status}");
+    assert_eq!(a["state"], "failing", "{status}");
+}
+
+#[test]
+fn first_suite_only_run_leaves_the_part_baseline_unsettled() {
+    let lab = Lab::new("settle-first-suite");
+    config(&lab, "aigit-test.cmd", "true");
+    config(&lab, "aigit-test.block.a.cmd", &counted(&lab, "a", "true"));
+    config(&lab, "aigit-test.block.a.paths", "a/**");
+    let main = lab.main();
+    let run = lab.test_run(true);
+    assert_eq!(run["passed"], false, "{run}");
+    assert_eq!(runs(&lab, "a"), 0);
+    assert!(!has_note(&lab, &main));
+    let status = lab.test_status();
+    assert_eq!(status["last_tested"], main);
+    assert!(status["last_passed"].is_null(), "{status}");
+
+    assert_eq!(lab.test_cmd(&["_worker"]).code, 0);
+    assert_eq!(runs(&lab, "a"), 1);
+    assert_eq!(lab.test_status()["last_passed"], main);
+    assert!(note(&lab, &main).contains("tests: pass"));
+    assert_eq!(lab.test_cmd(&["_worker"]).code, 0);
+    assert_eq!(runs(&lab, "a"), 1);
 }

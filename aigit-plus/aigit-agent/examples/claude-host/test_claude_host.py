@@ -530,7 +530,7 @@ class ClaudeHostUnitTests(unittest.TestCase):
         )
         self.assertNotEqual(r_bad_bg.returncode, 0)
 
-        # 3. SubagentStop requires agent_id (matching built-in Claude); with background_tasks omits end moment
+        # 3. SubagentStop requires agent_id (matching bundled Claude); with background_tasks omits end moment
         log_path.unlink()
         rs_missing = run_cmd(
             [str(ADAPTER), "hook", "SubagentStop"], self.wd, env,

@@ -135,7 +135,7 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 
 - **强制校验**：读取或下载压缩包后必须核对 SHA256；校验文件缺失或摘要不对时立即停下，不改动现有安装。
 - **PATH 配置与下一步提示**：Linux/macOS 首次安装把 `~/.local/aigit/current/bin` 同时写进交互 shell 启动文件（`~/.bashrc`、`~/.zshrc` 或 fish 配置）和 `~/.profile`（登录 shell 与多数桌面会话读它；默认 shell 本身就是 `sh` 时只写 `~/.profile` 一处）；Windows 写用户 PATH。写入前明说改了哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 两处都不改。装完结尾统一提示下一步（在目标仓库运行 `aigit setup` 自动完成中心、插件和 `hosts/` 宿主 hook 配置；若当前终端尚未把安装目录加进 `PATH`，一并给出立即可执行与持久化加入 `PATH` 的命令）。
-- **图形界面与 IDE 宿主**：宿主（Claude Code、agy 等）通常从图形界面或 IDE 启动，装完要重新登录或重启宿主才看得到新的 PATH。宿主 hook 的命令照旧写 `aigit-agent`，不写绝对路径，安装包可以随时挪位置或切换版本。
+- **图形界面与 IDE 宿主**通常要重新登录或重启后才看得到新的 PATH。Claude Code 的本地市场使用 `aigit-agent-claude` 的登记绝对路径。挪动安装目录或切换版本后，请用 `aigit setup --host claude --check` 核对登记和缓存，重开会话。详见[安装说明](../aigit-plus/aigit-agent/hosts/claude/README.md)。
 - **幂等与保留**：重跑同一版本不覆盖已有文件、不重复改 PATH；默认保留最近 3 个版本（`--keep N` 可调），多余的旧版本在新安装时自动清理。
 - **旧包删减程序的处理**：每个版本装在独立目录、`current` 整份原子切换（`--force` 整目录替换），从带 `aigit-readfs`、`aigit-multi` 等程序的旧包升级到不再包含它们的新包时，旧程序随旧版本目录一起换下，不会留在 `current/bin` 混充新版，安装脚本也会在输出里列出已换下的程序名；若旧版本尚未清理，`--rollback` 仍可整份退回。
 - **升级与退回**都通过安装脚本切换程序。新版本打包进 `~/aigit-releases/<版本>/` 后重跑安装脚本即可升级，`--rollback` 切回上一版。两种操作都不转换仓库数据。

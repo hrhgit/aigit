@@ -4,6 +4,10 @@
 市场名 `aigit`）的协议细节。四家统一对照（回话能力、前端支持、安装与子 agent 汇总）
 见 [README.md](README.md)。
 
+随包的 `aigit-agent-claude` 处理原生事件、装卸与叫醒。市场中的 hook 执行
+`<已登记的绝对路径> hook <事件>`，需要底座决策时使用 [v1 协议](../host-wire.md)。
+运行 `aigit setup --host claude --check` 核对登记与安装，详见[安装说明](../../../../aigit-plus/aigit-agent/hosts/claude/README.md)。
+
 ## 子 agent 实测事实
 
 1. **身份识别**：`Agent` 自身的前后 hook 属于调用方；子 agent 的工具调用和
@@ -24,7 +28,7 @@
 - 登记 10 个 hook：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、
   `PostToolUseFailure`、`PostToolBatch`、`SubagentStop`、`Stop`、`StopFailure`、`SessionEnd`。
 - **`PostToolBatch` 归入 `Moment::BeforeModel`**：用于每批并行工具完成后立即回收权限被拒
-  残留的前台/试探占位并直接从 `.git` 刷新 HEAD（零子进程、零 fsync）；核心靠
+  残留的前台/试探占位并由底座直接从 `.git` 刷新 HEAD；核心靠
   `can_reply` 区分能否回话（Claude 在 `BeforeModel` 对非 `Nothing` 一律返回 `false`）。
 - **未登记事件**：`SubagentStart`（按需读旁文件）、`PreCompact`/`PostCompact`（压缩后会
   发 `SessionStart(source: "compact")`）及其他无关事件均不登记。

@@ -388,6 +388,20 @@ impl LifecycleLab {
 
     /// 在工作树里做一次真实提交、发布、落地到主干并同步，使其成为已完成的干净工作树。
     pub fn finish_worktree_with_commit(&self, wt: &Path, rel: &str, content: &str, msg: &str) {
+        // 队列空时别的工作树仍可在追赶。等本目录包含上一笔落地，避免跟随和 git commit 同时改 HEAD。
+        let main = self.repo.main_commit();
+        wait_for_ok(&format!("{} to follow {main}", wt.display()), || {
+            let r = self
+                .repo
+                .git_try(wt, &["merge-base", "--is-ancestor", &main, "HEAD"]);
+            (r.code == 0).then_some(()).ok_or_else(|| {
+                format!(
+                    "HEAD={} {}",
+                    self.repo.git(wt, &["rev-parse", "HEAD"]),
+                    r.err
+                )
+            })
+        });
         self.repo.write(wt, rel, content);
         self.repo.git(wt, &["add", rel]);
         self.repo.git(wt, &["commit", "-qm", msg]);

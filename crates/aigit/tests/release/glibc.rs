@@ -97,7 +97,7 @@ while [ $# -gt 0 ]; do
 done
 out_dir="{target_dir}/$triple/release"
 mkdir -p "$out_dir"
-for b in aigit aigit-agent aigit-bigfile aigit-crosscheck aigit-disk aigit-graph aigit-mergedriver aigit-multi aigit-readfs aigit-setup aigit-test aigit-web; do
+for b in aigit aigit-agent aigit-agent-claude aigit-bigfile aigit-crosscheck aigit-disk aigit-graph aigit-mergedriver aigit-multi aigit-readfs aigit-setup aigit-test aigit-web; do
     printf '#!/bin/sh\necho stub\n' > "$out_dir/$b"
     chmod +x "$out_dir/$b"
 done"#,

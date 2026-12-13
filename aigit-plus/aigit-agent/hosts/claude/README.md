@@ -10,83 +10,44 @@
 ## 前提
 
 - 已安装 Claude Code CLI（完整支持 hook 配置建议 v2.1.295+；`--marketplace` 一步安装需要 v2.1.292+）。
-- `aigit` 和 `aigit-agent` 位于 `PATH` 上（从桌面端或 IDE 扩展启动时，装完稳定版需重新登录
-  或重启宿主才看得到 `~/.profile` 里的 `PATH`，也可写入 `~/.claude/settings.json` 的 `env.PATH`）。
-- 仓库侧按需完成 `aigit setup`（或手动运行 `aigit init` 与 `aigit agent install`，
-  登记 `aigit.onEvent` 与 `aigit.status`）。
+- `aigit`、`aigit-agent`、`aigit-agent-claude` 和 `aigit-setup` 安装在同一个 `bin` 目录，目录在 `PATH` 上。从桌面端或 IDE 启动时，装好后重启宿主。
+- 从源码运行时，在仓库根目录执行 `cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude -p aigit-setup`，把构建目录下的 `debug` 加入 `PATH`。只构建了这些程序时，用 `aigit setup --only agent` 接入。
 
-## 推荐：用 `aigit setup` 自动安装
+## 安装
 
-在目标仓库根目录运行，`aigit setup` 会自动找到安装包里的 `hosts/claude/` 并装好（详情见 `docs/plus/setup.md`）：
+在目标仓库根目录运行。`aigit setup` 发现 `claude` 后，会把随包适配程序的绝对路径登记到本仓库的 `aigit-agent.host.claude.path`。适配程序在 Claude 配置目录下生成 `aigit-marketplace`，十个事件都调用登记的程序。
 
 ```bash
-# 默认装在本仓库（--scope project，写入 .claude/settings.json）
+aigit setup --dry-run
+# 默认项目范围，写入 .claude/settings.json
 aigit setup
 
 # 或装到用户全局（--scope user，写入 ~/.claude/settings.json）
 aigit setup --global
 ```
 
-## 手动安装
-
-下面路径默认指向稳定版安装包里的 `~/.local/aigit/current/hosts/claude`。
-
-### 方式一：通过本地市场安装（推荐，跨会话生效）
-
-一步添加本地市场并安装（Claude Code v2.1.292+）：
-
-```bash
-claude plugin install aigit-agent --marketplace ~/.local/aigit/current/hosts/claude
-```
-
-或分两步（兼容更早版本）：
-
-```bash
-claude plugin marketplace add ~/.local/aigit/current/hosts/claude
-claude plugin install aigit-agent@aigit
-```
-
-默认安装到 `user` 作用域（写入 `~/.claude/settings.json`）。可加 `--scope project`
-（写入 `.claude/settings.json`）或 `--scope local`（写入 `.claude/settings.local.json`）。
-
-在已有交互式会话里也可以用斜杠命令（若不展开 `~`，请写完整绝对路径）：
-
-```text
-/plugin marketplace add ~/.local/aigit/current/hosts/claude
-/plugin install aigit-agent@aigit
-```
-
-装好后在已有会话中运行 `/reload-plugins`，或新开会话即可生效。
-
-### 方式二：仅在单次会话试用（不写入配置）
-
-```bash
-claude --plugin-dir ~/.local/aigit/current/hosts/claude
-```
-
-开发者直接从源码仓库安装时，把路径换成 `./aigit-plus/aigit-agent/hosts/claude`
-（相对路径须以 `./` 或 `../` 开头）。
+仓库已经装好底座时，可用 `aigit setup --host claude` 单独接入 Claude。全局范围的原生插件由各仓库共用，每个仓库仍需单独登记宿主。请勿再手工添加第二套 hook。
 
 ## 确认已安装
 
 ```bash
-claude plugin list
+git config --local --get aigit-agent.host.claude.path
+aigit setup --host claude --check --json
 claude plugin details aigit-agent@aigit
-claude plugin validate --strict ~/.local/aigit/current/hosts/claude
 ```
 
-预期在 `claude plugin list` 中看到 `aigit-agent@aigit`（`enabled: true`），在
-`claude plugin details` 中看到全部 10 个 hook。在交互式会话中也可运行 `/plugin` 或 `/hooks`。
+使用全局范围时给检查命令加 `--global`。在 Claude 的 `/hooks` 或插件详情中核对全部十个事件，每个事件应只有一条 aigit 命令，指向登记的 `aigit-agent-claude hook <事件>`。`aigit-agent hosts --json` 只列底座内置入口。
+
+如果检查报告市场来源不符、缓存过期或重复入口，先核对本地市场和客户端缓存，更新插件并重开会话，再复查。底座不转发已撤销的命令。
 
 ## 卸载与禁用
 
 ```bash
-claude plugin disable aigit-agent@aigit
-claude plugin uninstall aigit-agent@aigit
-claude plugin marketplace remove aigit
+aigit setup --remove --host claude --dry-run
+aigit setup --remove --host claude
 ```
 
-（若装在 `project` 或 `local` 作用域，卸载时对应加上 `--scope`；移除市场会自动卸载其下插件。）
+用户范围卸载时加 `--global`。卸载后会保留仓库登记。确认不再使用这个程序时，可运行 `git config --local --unset-all aigit-agent.host.claude.path`。
 
 ## 闲着时叫醒
 

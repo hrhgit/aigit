@@ -1,8 +1,8 @@
-//! `aigit setup` + `aigit disk` 联动测试的环境：隔离 `HOME`/`PATH`、真实 `aigit-setup`/`aigit-agent`、
+//! `aigit setup` + `aigit disk` 联动测试使用隔离的 `HOME`/`PATH`、真实的安装程序、底座和 Claude 适配器、
 //! 假的 `claude`（像真宿主一样只增删自己的键）与假的 `agy`，宿主插件包放在 `<root>/hosts/`。
 
 use super::DISK;
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, link_bin, write_exec};
+use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, write_exec};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
@@ -50,13 +50,17 @@ exit 1
 /// 假 agy：没有全局安装（项目级由 `aigit setup` 自己复制插件包）。
 pub const FAKE_AGY: &str = "#!/bin/sh\necho '[]'\n";
 
-fn cached_bins() -> &'static (PathBuf, PathBuf) {
-    static BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+fn cached_bins() -> &'static [(&'static str, PathBuf)] {
+    static BINS: OnceLock<Vec<(&str, PathBuf)>> = OnceLock::new();
     BINS.get_or_init(|| {
-        let disk = Path::new(DISK);
-        let setup = build_bin(disk, "aigit-setup", "aigit-setup");
-        let agent = build_bin(disk, "aigit-agent", "aigit-agent");
-        (setup, agent)
+        [
+            ("aigit-setup", "aigit-setup"),
+            ("aigit-agent", "aigit-agent"),
+            ("aigit-host-claude", "aigit-agent-claude"),
+        ]
+        .into_iter()
+        .map(|(package, bin)| (bin, build_bin(Path::new(DISK), package, bin)))
+        .collect()
     })
 }
 
@@ -108,12 +112,11 @@ fn isolated_path(own: &Path) -> OsString {
 /// `aigit`/`aigit-disk`/`aigit-setup`/`aigit-agent` 与假 `claude`/`agy` 的临时仓库。
 pub fn setup_lab(name: &str) -> TestRepo {
     let mut repo = TestRepo::new("aigit-disk-setup-it", name, DISK);
-    let (setup_bin, agent_bin) = cached_bins();
-    let aigit_path = repo.aigit.clone();
-    repo.link_bin(aigit_path, "aigit");
+    repo.link_bin(&repo.aigit, "aigit");
     repo.link_bin(DISK, "aigit-disk");
-    link_bin(&repo.bin_dir, setup_bin, "aigit-setup");
-    link_bin(&repo.bin_dir, agent_bin, "aigit-agent");
+    for (name, path) in cached_bins() {
+        repo.link_bin(path, name);
+    }
     let path_env = isolated_path(&repo.bin_dir);
     repo.set_env("PATH", path_env.to_string_lossy().into_owned());
     repo.set_env(

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -29,7 +30,7 @@ DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-
 OLD_VER = "0.2.9"
 CUR_VER = "0.3.0"
 BASE_BINS = (
-    "aigit", "aigit-agent", "aigit-bigfile", "aigit-crosscheck",
+    "aigit", "aigit-agent", "aigit-agent-claude", "aigit-bigfile", "aigit-crosscheck",
     "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-setup", "aigit-test",
 )
 EXTRA_CUR_BIN = "aigit-web"
@@ -432,9 +433,23 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
 
     _, ins = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, host_env)
     check(ins.get("ok") is True, f"隔离假宿主下 setup 失败：{ins}")
-    used_mp = os.path.realpath(mp_log.read_text(encoding="utf-8").strip())
-    want_mp = os.path.realpath(prefix / "current" / "hosts" / "claude")
-    check(used_mp == want_mp, f"setup 未使用安装包内 hosts/claude：实际 {used_mp}，期望 {want_mp}")
+    used_mp = Path(mp_log.read_text(encoding="utf-8").strip())
+    want_mp = Path(host_env["CLAUDE_CONFIG_DIR"]) / "aigit-marketplace"
+    check(used_mp == want_mp, f"Claude 市场路径不符，实际 {used_mp}，期望 {want_mp}")
+    template = prefix / "current" / "hosts" / "claude"
+    for name in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json"):
+        check((used_mp / name).read_bytes() == (template / name).read_bytes(), f"市场清单与安装包不符 {name}")
+    expected = json.loads((template / "hooks/hooks.json").read_text(encoding="utf-8"))
+    installed = json.loads((used_mp / "hooks/hooks.json").read_text(encoding="utf-8"))
+    adapter = prefix / "current" / "bin" / "aigit-agent-claude"
+    check(len(expected["hooks"]) == 10, "Claude 应有十个原生事件")
+    for event in expected["hooks"]:
+        hook = installed["hooks"][event][0]["hooks"][0]
+        program, *args = shlex.split(hook["command"])
+        check(Path(program).is_absolute() and adapter.samefile(program) and args == ["hook", event],
+              f"{event} 未调用安装的独立 Claude 宿主 {hook}")
+        hook["command"] = f"aigit-agent-claude hook {event}"
+    check(installed == expected, "Claude 事件或过滤规则与安装包不符")
 
     for wt in (wt_pure, wt_edited):
         run_json(["aigit", "-C", str(repo), "connect", str(wt), "--json"], repo, host_env)

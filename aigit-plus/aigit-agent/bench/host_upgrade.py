@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Offline cross-version host compatibility & rollback drill for aigit / aigit-agent.
+"""Historical drill for revisions with built-in Claude only (see host_upgrade.md).
 
-Compares a real old bin-dir (e.g. f743b07c4 via `git archive`) against the current
+Compares a real old bin-dir (e.g. f743b07c4 via `git archive`) against a later historical
 bin-dir in isolated temp repos using static native events, `demo`, and offline
 fake `agy`/`claude` shims under a `release/install.sh` symlink layout.
 """

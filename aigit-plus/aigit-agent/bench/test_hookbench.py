@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline failure and control tests for hookbench.py (built-in claude vs standalone claude-code).
+"""Offline failure and control tests for hookbench.py (bundled claude vs Python claude-code).
 
 Usage:
   HOOKBENCH_BIN_DIR=/path/to/target/debug PYTHONDONTWRITEBYTECODE=1 \
@@ -34,7 +34,7 @@ def require_bin_dir() -> Path:
     if not raw:
         raise RuntimeError('HOOKBENCH_BIN_DIR must point to a directory containing built aigit and aigit-agent')
     p = Path(raw).resolve()
-    for name in ('aigit', 'aigit-agent'):
+    for name in ('aigit', 'aigit-agent', 'aigit-agent-claude'):
         exe = p / (f'{name}.exe' if os.name == 'nt' else name)
         if not exe.is_file() or not os.access(exe, os.X_OK):
             raise RuntimeError(f'missing executable in HOOKBENCH_BIN_DIR: {exe}')
@@ -128,9 +128,9 @@ if FAULT == "hardcode_sub_root_lineage":
 if FAULT == "equal_git_on_cached" and hook_name == "PostToolUse" and payload.get("agent_id") == "sub-hot":
     subprocess.run(["git", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
-if FAULT == "bypass_to_builtin" and hook_name != "PreToolUse":
-    agent = h.locate_agent_bin() or "aigit-agent"
-    r = subprocess.run([agent, "hook", "claude", hook_name], input=raw, text=True)
+if FAULT == "bypass_to_bundled" and hook_name != "PreToolUse":
+    adapter = {str(require_bin_dir() / ('aigit-agent-claude.exe' if os.name == 'nt' else 'aigit-agent-claude'))!r}
+    r = subprocess.run([adapter, "hook", hook_name], input=raw, text=True)
     sys.exit(r.returncode)
 
 if FAULT == "fake_delivery_no_ack" and hook_name == "PostToolUse":
@@ -191,7 +191,7 @@ class HookbenchTests(unittest.TestCase):
             (['--host', 'claude', '--rounds', '0'], '--rounds'),
             (
                 ['--host', 'claude-code', '--claude-code-program', str(CLAUDE_CODE_ADAPTER),
-                 '--entry', '{bin_dir}/aigit-agent hook claude {event}'],
+                 '--entry', '{bin_dir}/aigit-agent-claude hook {event}'],
                 '--entry',
             ),
         ]
@@ -286,8 +286,8 @@ class HookbenchTests(unittest.TestCase):
         self.assertIs(rep['ok'], False)
         self.assertIn('held', rep['error'])
 
-    def test_adapter_bypassing_to_builtin_host_fails(self):
-        bad = make_faulty_claude_wrapper(self.tmp, 'bypass_to_builtin')
+    def test_adapter_bypassing_to_bundled_host_fails(self):
+        bad = make_faulty_claude_wrapper(self.tmp, 'bypass_to_bundled')
         out = self.tmp / 'fail-bypass.json'
         r = run_hb(self.bin_dir, out, [
             '--host', 'claude-code', '--program', str(bad),
@@ -447,7 +447,7 @@ class HookbenchTests(unittest.TestCase):
         self.assertEqual(rep['compare']['host'], 'claude')
         self.assertTrue(rep['rows'][0]['pre_tool']['short_circuit_check']['ok'])
 
-    def test_claude_code_vs_builtin_with_subagent_both_modes(self):
+    def test_claude_code_vs_bundled_with_subagent_both_modes(self):
         out = self.tmp / 'cc-vs-claude.json'
         r = run_hb(self.bin_dir, out, [
             '--claude-code-program', str(CLAUDE_CODE_ADAPTER), '--subagent',
@@ -490,6 +490,7 @@ class HookbenchTests(unittest.TestCase):
                         self.assertEqual(row[sc_k]['procs']['aigit'], 0)
                         self.assertEqual(row[sc_k]['procs']['git'], 0)
                     if brow[sc_k]['procs']['available']:
+                        self.assertEqual(brow[sc_k]['procs']['aigit_agent'], 0)
                         self.assertEqual(brow[sc_k]['procs']['extra_base'], 0)
                         self.assertEqual(brow[sc_k]['procs']['aigit'], 0)
                         self.assertEqual(brow[sc_k]['procs']['git'], 0)

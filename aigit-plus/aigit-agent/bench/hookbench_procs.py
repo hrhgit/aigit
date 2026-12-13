@@ -8,7 +8,7 @@ PRESERVED_ENV = (
     'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'AIGIT_NO_LIB',
     'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'WINDIR',
 )
-EXTERNAL_HOSTS = ('demo', 'claude-code')
+EXTERNAL_HOSTS = ('claude', 'demo', 'claude-code')
 AIGIT_REQUIRED_METRICS = frozenset({'post_edit', 'sub_post_edit_first', 'sub_post_edit_cached', 'sub_stop'})
 PID_LINE_RE = re.compile(r'^\s*(?:\[pid\s+(\d+)\]|(\d+))\s+(.*)$')
 EXEC_OK_RE = re.compile(r'^(?:execve\(|execveat\([^,]+,\s*)"((?:\\.|[^"\\])*)",.*\)\s*=\s*0\s*$')

@@ -12,7 +12,7 @@
 git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 ```
 
-宿主名匹配 `[a-z][a-z0-9-]{0,47}`。`claude`、`codex`、`agy`、`dsh` 由内置入口处理，外部包须另取名。`hosts --json` 和 `hosts --emit-matchers` 仍只列内置宿主及其过滤规则。
+宿主名匹配 `[a-z][a-z0-9-]{0,47}`。`codex`、`agy`、`dsh` 由内置入口处理，外部包须另取名。`hosts --json` 和 `hosts --emit-matchers` 只列内置宿主及其过滤规则。`claude` 经本协议调用仓库登记的 `aigit-agent-claude`。
 
 每个宿主在仓库本地配置中只能有一个值，须为可执行文件的 UTF-8 绝对路径。仅按登记的原路径选程序，重复值、路径丢失、目录或不可执行文件都会报错。即使 `PATH` 上有同名文件，也请先恢复原程序或更正登记。
 
@@ -24,7 +24,9 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 {"version":1,"op":"plan","scope":"project","dirs":["/work/a","/work/b"],"hosts":["demo"]}
 ```
 
-所有字段必填。`dirs` 逐项使用原始绝对路径，`dirs` 和 `hosts` 各自去重后再传。`hosts` 为空时取仓库里的全部额外登记，按宿主名排序。显式选取时按请求顺序返回。空登记配空选择会成功返回空列表。
+上例字段必填。`dirs` 逐项使用原始绝对路径，`dirs` 和 `hosts` 各自去重后再传。`hosts` 为空时取仓库里的全部额外登记，按宿主名排序。显式选取时按请求顺序返回。空登记配空选择会成功返回空列表。
+
+首次预演随包程序时，安装程序可在 `plan` 请求附带 `candidates`，按宿主名提供待登记的绝对路径。底座只接受同目录下与随包清单一致的程序，拒绝覆盖已有登记。预演不写配置，实装先登记再走普通 `install`。
 
 `scope` 为 `project` 或 `global`。全局操作须由调用方明确指定 `global`，且宿主包声明支持该范围。两种范围都从当前仓库的本地登记选程序。
 

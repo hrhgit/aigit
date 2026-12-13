@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static replay & fact-extraction parity tests for `aigit-agent-claude-code`.
 
-Compares external `claude-host` v1 wire facts against built-in Claude native
+Compares external `claude-host` v1 wire facts against bundled Claude native
 payloads across:
   - Regular Bash / PowerShell / Monitor / MCP tools (and unrelated input keys)
   - Edit / MultiEdit (single-file & multi-file `edits`) / Write / NotebookEdit
@@ -69,7 +69,7 @@ class ClaudeFactsReplayTests(unittest.TestCase):
         return frame
 
     def test_unrelated_tool_input_fields_do_not_break_bash_edit_read_or_mcp(self):
-        # Built-in Claude only validates tool_input keys used by each tool.
+        # The bundled adapter only validates tool_input keys used by each tool.
         cases = [
             ("PostToolUse", {
                 "tool_name": "Bash",
@@ -287,7 +287,7 @@ class ClaudeFactsReplayTests(unittest.TestCase):
             self.assertEqual(req["foreground_hold"], want_fg, f"{name}: {req}")
             self.assertEqual(req["event"]["tool"]["background"], want_bg, f"{name}: {req}")
 
-        # 3. SubagentStop missing agent_id must error cleanly (matching built-in Claude)
+        # 3. SubagentStop missing agent_id must error cleanly (matching bundled Claude)
         code, stderr, frame = self._send("SubagentStop", {"background_tasks": []})
         self.assertNotEqual(code, 0, "SubagentStop without agent_id must fail")
         self.assertIn("agent_id", stderr)
@@ -484,7 +484,7 @@ class ClaudeFactsReplayTests(unittest.TestCase):
         self.assertIsNone(req_blank["event"]["session"])
         self.assertEqual(os.path.realpath(req_blank["event"]["cwd"]), os.path.realpath(self.wd))
 
-        # 6. Validation errors matching built-in claude_events.rs (never launch base)
+        # 6. Validation errors matching the bundled adapter (never launch base)
         bad_payloads = [
             ("PreToolUse", {"hook_event_name": "PreToolUse"}),
             ("PreToolUse", {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": []}),

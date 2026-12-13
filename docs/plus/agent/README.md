@@ -3,8 +3,9 @@
 面向各家 coding agent 的版本协作插件：多个工作目录接到同一个 aigit 中心，
 改完文件自动记版本，发现冲突及时告诉正在改的 agent，到落地时机就排队原子落地。
 
-一个和宿主无关的核心程序，配四家内置宿主插件包（包名与 `displayName`
-均为 `aigit-agent`，市场名均为 `aigit`），同时开放外部宿主子插件协议 v1 供独立适配程序接入。
+底座 `aigit-agent` 配四家随包宿主。Claude Code 使用独立程序
+[`aigit-agent-claude`](../../../aigit-plus/aigit-agent/adapters/claude/README.md)，经外部宿主子插件协议 v1 接入。
+`codex`、`agy` 和 `dsh` 仍由底座内置入口处理。
 核心只经命令和 JSON 与 `aigit` 来往，不依赖内核源码，也不起常驻服务。
 
 ## 分篇地图
@@ -20,7 +21,7 @@
 | [context.md](context.md) | 中心级共用上下文的第一阶段命令、边界和后续注入建议 |
 | [subagents.md](subagents.md) | 子 agent 唯一登记表 `session.agents`、遗忘淘汰与单遍目录定位 |
 | [wake.md](wake.md) | 叫醒闲着的会话：触发、新鲜度、4 轮警报、口令与局限 |
-| [hosts/README.md](hosts/README.md) | 四家内置宿主唯一对照表（回话能力、回合判定、叫醒、前端与子 agent） |
+| [hosts/README.md](hosts/README.md) | 四家随包宿主对照表（回话能力、回合判定、叫醒、前端与子 agent） |
 | [host-wire.md](host-wire.md) | 外部宿主子插件协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
 | [host-setup.md](host-setup.md) | 外部宿主批量装卸协议（`aigit-agent host setup`） |
 

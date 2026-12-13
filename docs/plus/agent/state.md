@@ -43,8 +43,8 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 - **`Ok(Box<DirState>)`**：当前格式有效状态；
 - **`Missing`**：文件不存在或并发被删，不算损坏；
-- **`UnsupportedFormat { format, reason, dir, mtime }`**：有效 JSON 但 `format` 不等于当前格式号 `FORMAT`（含旧格式 `9`/`10` 及未来格式）。不兼容、不迁移、不自动清空或覆盖：`lock`/`lock_light` 明确报错返回并保全 `<hash>.json`、侧车 `.seen.json` 与 `reads/<hash>.log`；`prune_missing` 同样保全原文件与配套文件；`aigit agent status` 上报仓库级 `unsupported_format` 警报（必填 `since`），明确说明原文件已保留、不会自动重建；
-- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON（如断电半写）、缺少 `format`/`dir`、当前格式字段无效或目录不匹配，均算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
+- **`UnsupportedFormat`** 表示有效 JSON 的 `format` 缺失、无效或与当前格式号不同。`lock` 和 `lock_light` 明确报错，保全 `<hash>.json`、侧车 `.seen.json` 与 `reads/<hash>.log`。`prune_missing` 同样保全这些文件。`aigit agent status` 上报带 `since` 的仓库级 `unsupported_format` 警报。
+- **`Corrupt`** 表示 JSON 不可解析或截断，或已确认是当前格式但字段无效、缺少 `dir`、目录不匹配。非 `NotFound` 的磁盘读错误直接向上报错。
 
 **`corrupt_state` 警报与自动重建**：
 - 存在损坏文件时，`aigit agent status` 在 `--json` 与文字输出里都报仓库级

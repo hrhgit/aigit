@@ -1,6 +1,6 @@
 # `aigit-agent` hook 性能基准与外部宿主对照
 
-`aigit-plus/aigit-agent/bench/hookbench.py` 是仅依赖 Python 3 标准库的独立基准脚本（辅以同目录 `hookbench_procs.py` 与 `hookbench_subagent.py`），用于度量 `aigit-agent` 每次工具调用的 hook 端到端耗时、P95 延迟与进程启动次数，并按同语义对照内置宿主（`claude`、`codex`、`agy`、`dsh`）与外部宿主适配程序（如 `examples/demo-host/aigit-agent-demo`、`examples/claude-host/aigit-agent-claude-code`）。独立 Claude Code 样例与内置 `claude` 的对照方法、子任务口径与局限详见 `claude_host_perf.md`。
+`aigit-plus/aigit-agent/bench/hookbench.py` 仅依赖 Python 3 标准库，测量每次工具调用的 hook 端到端耗时、P95 延迟与进程启动次数。可测随包独立程序 `claude`、底座内置的 `codex`、`agy`、`dsh` 及外部样例 `demo` 和 `claude-code`。Python 样例与随包 `claude` 的对照方法、子任务口径与局限详见 [claude_host_perf.md](claude_host_perf.md)。
 
 ## 隔离与安全边界
 
@@ -13,7 +13,7 @@
 
 每个 `(files, words)` 场景在干净临时仓库中初始化 `N` 个文件、接入工作目录 `w` 并经 `aigit agent tell` 预挂 `W` 条附注（目标分布在 `src/m{(i+1)%N}.txt`），然后按统一顺序执行：`session_start` → `warmup` 轮预热 → `reps` 轮计时（每轮依次 `pre_tool`、追加修改 `src/m0.txt`、`post_edit`、`post_read`）→ 独立短路核对与进程统计 → `aigit agent status --json` 终态核验。
 
-外部宿主场景仅在临时仓库本地配置写入 `git config --local aigit-agent.host.<id>.path <绝对路径>`（`demo` 或 `claude-code`），并发送与内置宿主同语义的事件。`claude-code` 与内置 `claude` 共享完全一致的 Claude Code 原生事件载荷与回复格式；启用 `--subagent` 时，在两条路上按完全相同的子任务元数据（`<transcript>/s1/subagents/agent-<id>.meta.json`）追加验证 `sub_pre_tool`、`sub_post_edit_first`（新子任务触发按需 `lineage` 补查）、`sub_post_edit_cached`（已缓存子任务免补查）、`sub_stop` 与交接归属核对。
+外部程序 `claude`、`demo` 和 `claude-code` 仅在各自的临时仓库写入 `git config --local aigit-agent.host.<id>.path <绝对路径>`。默认 `claude` 使用对应 `bin_dir` 下的 `aigit-agent-claude`。`claude-code` 与 `claude` 共享完全一致的 Claude Code 原生事件载荷与回复格式。启用 `--subagent` 时，在两条路上按完全相同的子任务元数据（`<transcript>/s1/subagents/agent-<id>.meta.json`）追加验证 `sub_pre_tool`、`sub_post_edit_first`（新子任务触发按需 `lineage` 补查）、`sub_post_edit_cached`（已缓存子任务免补查）、`sub_stop` 与交接归属核对。
 
 | 场景时刻 | `claude` / `claude-code` / `codex` | `agy` | `dsh` | 外部 `demo`（`--demo-program`） |
 |---|---|---|---|---|
@@ -36,7 +36,9 @@
 ## 用法
 
 ```sh
-# 1. 原有内置路径（默认 claude，保留全部原有参数）
+cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude
+
+# 1. 随包独立程序（默认 claude）
 python3 aigit-plus/aigit-agent/bench/hookbench.py \
   /abs/path/to/target/debug /tmp/hookbench-claude.json \
   --host claude --files 10,2000 --words 0,200 --reps 30 --warmup 2
@@ -46,7 +48,7 @@ python3 aigit-plus/aigit-agent/bench/hookbench.py \
   /abs/path/to/new/bin /tmp/hookbench-cmp.json \
   --host dsh --compare-bin-dir /abs/path/to/old/bin
 
-# 3. 外部示例宿主与内置同语义对照（默认对照 claude；可用 --host dsh 等指定内置基线）
+# 3. 外部示例宿主与随包宿主对照（默认 claude，可用 --host dsh 指定内置基线）
 python3 aigit-plus/aigit-agent/bench/hookbench.py \
   /abs/path/to/merged/bin /tmp/hookbench-demo-vs-claude.json \
   --demo-program /abs/path/to/aigit-agent-demo \
@@ -62,7 +64,7 @@ python3 aigit-plus/aigit-agent/bench/hookbench.py \
   /abs/path/to/merged/bin /tmp/hookbench-demo-vs-dsh.json \
   --host demo --demo-program /abs/path/to/aigit-agent-demo --compare-host dsh
 
-# 6. 独立 Claude Code 样例与内置 claude 性能对照（含子任务、双 Git 模式、5 轮交替）
+# 6. Python 样例与随包 claude 性能对照（含子任务、双 Git 模式、5 轮交替）
 PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/bench/hookbench.py \
   /abs/path/to/target/debug /tmp/hookbench-claude-code-vs-claude.json \
   --claude-code-program /abs/path/to/aigit-agent-claude-code \

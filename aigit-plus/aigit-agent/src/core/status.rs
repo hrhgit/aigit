@@ -106,7 +106,8 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         let formats: Vec<String> = scanned
             .unsupported_formats
             .iter()
-            .map(u64::to_string)
+            .copied()
+            .map(super::store::format_label)
             .collect();
         all_alarms.push(json!({
             "kind": "unsupported_format",
@@ -135,7 +136,7 @@ struct ScannedStates {
     corrupt: usize,
     corrupt_since: Option<u64>,
     unsupported_count: usize,
-    unsupported_formats: BTreeSet<u64>,
+    unsupported_formats: BTreeSet<Option<u64>>,
     unsupported_since: Option<u64>,
 }
 

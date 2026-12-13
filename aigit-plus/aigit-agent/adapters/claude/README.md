@@ -1,31 +1,31 @@
 # Claude Code 适配器
 
-`aigit-host-claude` 是原生事件解析、回复渲染和反向叫醒的 Rust 库。正式入口和进程实验都调用这个库。修工具判定、任务父子关系或叫醒证据时，先改本目录的实现，再用同一批事件核对两种调用方式。
+`aigit-host-claude` 构建随包程序 `aigit-agent-claude`，宿主名为 `claude`。它通过 [v1 协议](../../../../docs/plus/agent/host-wire.md)向底座提供事实、执行操作和报告结果。底座负责发布、落地、待办和交付确认。安装步骤见[Claude Code 使用说明](../../hosts/claude/README.md)。
 
 | 使用方式 | 启动入口 | 负责的范围 |
 |---|---|---|
-| 随包交付 | [市场包](../../hosts/claude/hooks/hooks.json)的 `aigit-agent hook claude <Event>` | 十个原生事件、反向叫醒。安装、检查和卸载仍由 `aigit-setup` 负责 |
-| 独立进程实验 | [Cargo 示例](examples/claude-code.rs)的 `claude-code hook <Event>` 和 `claude-code wake` | 用 [v1 协议](../../../../docs/plus/agent/host-wire.md)连接底座。没有 `setup` 子命令，发行包不包含该程序 |
+| 正向事件 | `aigit-agent-claude hook <Event>` | 解析[市场包](../../hosts/claude/hooks/hooks.json)登记的十个事件，按需调用 `aigit-agent host hook claude <绝对路径>`，渲染回复并回执 |
+| 装卸 | `aigit-agent-claude setup` | 接收底座的批量请求，核对市场和缓存，安装、检查或卸载项目与用户范围的配置 |
+| 反向叫醒 | `aigit-agent-claude wake` | 按底座请求核对本机会话并报告投递结果 |
 | 跨语言对照 | [Python 样例](../../examples/claude-host/) | 九个事件、子任务按需查询、写出回执和只读安装核对。没有 `PostToolBatch`、自动装卸和反向叫醒 |
 
-两个实验都用 `claude-code` 这个名字，测试各建一个临时仓库。正式宿主名 `claude` 保留。请勿同时在真实客户端给同一事件配置两个入口。
+`claude-code` 仅供 Python 样例使用。两种适配器在独立临时仓库中回放，真实客户端的同一事件只应配置一个入口。
 
 ## 在仓库根目录复测
 
 下面的命令适用于 Linux 或 WSL，需有 Git、Rust 与 Python 3。测试脚本自动准备临时仓库和隔离的用户目录，使用模拟输入。反向叫醒测试使用本机 Unix 套接字。
 
 ```sh
-cargo build --locked -p aigit -p aigit-agent
-cargo build --locked -p aigit-host-claude --example claude-code
+cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude -p aigit-setup
 cargo test --locked -p aigit-host-claude
 bin="${CARGO_TARGET_DIR:-target}/debug"
 agent=aigit-plus/aigit-agent
 python3 "$agent/examples/claude-host/smoke_parity.py" \
-  --bin-dir "$bin" --adapter "$bin/examples/claude-code" --lineage --git-mode both
+  --bin-dir "$bin" --lineage --git-mode both
 python3 "$agent/adapters/claude/tests/smoke_wake.py" --bin-dir "$bin" --git-mode both
 ```
 
-省略 `--adapter` 可用 Python 样例运行同一组正向回放。Cargo 采用自定义构建目录时，将 `bin` 设为含有 `aigit`、`aigit-agent` 和 `examples/claude-code` 的目录。示例从 `AIGIT_AGENT_BIN` 读取底座程序的绝对路径，未提供时按 Cargo 布局在 `examples/` 的上一级查找。
+`smoke_parity.py` 默认比较随包程序和 Python 样例。`--adapter` 只替换样例一侧，指定的程序须实现 `claude-code` 身份。随包程序默认在同目录找 `aigit-agent`，测试时可用 `AIGIT_AGENT_BIN` 指定底座的绝对路径。
 
 ## 交接和升级
 

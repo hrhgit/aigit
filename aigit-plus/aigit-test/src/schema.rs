@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// `state.db` format version stored in `meta['format']`.
-/// 格式 2 是 2026-12-09 定的；不认旧版未写格式号或不同格式号的状态库。
+/// Existing databases must also match the schema fingerprint exactly.
 pub const FORMAT: &str = "2";
 
 /// Max time to retry `SQLITE_BUSY` / `SQLITE_LOCKED` during concurrent WAL switch or init.
@@ -167,10 +167,14 @@ pub fn check_format(db_path: &Path, format: Option<&str>) -> Result<()> {
         Some(_) => "空",
         None => "无（旧版未写格式号）",
     };
+    format_error(db_path, &format!("格式是 {got}，这一版只认格式 {FORMAT}"))
+}
+
+fn format_error(db_path: &Path, reason: &str) -> Result<()> {
     err(
         "format",
         format!(
-            "aigit-test 状态库 {} 的格式是 {got}，这一版只认格式 {FORMAT}。\
+            "aigit-test 状态库 {} 的{reason}。\
              这个库可以重建：请先停掉正在跑的测试进程，再删掉 {}（以及同名的 -wal、-shm 文件），下次运行会自动重建。",
             db_path.display(),
             db_path.display()
@@ -180,10 +184,8 @@ pub fn check_format(db_path: &Path, format: Option<&str>) -> Result<()> {
 
 /// Inspect an opened connection without writing anything.
 ///
-/// Returns `Ok(false)` if the database has no tables yet (brand-new or empty
-/// file), `Ok(true)` if it has tables and `meta['format'] == Some(FORMAT)`,
-/// `Err(SchemaError::Format(_))` if it has tables with a missing/mismatched
-/// format version, or `Err(SchemaError::Sql(_))` on SQLite errors/corruption.
+/// Only an uninitialized database returns `Ok(false)`. Existing tables require
+/// both the expected format and schema mark, including on read-only opens.
 pub fn inspect_existing_format(
     conn: &Connection,
     db_path: &Path,
@@ -191,28 +193,37 @@ pub fn inspect_existing_format(
     // One statement, one snapshot: read apart, a schema committed by another
     // opener in between looked like tables without `meta`, an old format.
     // `meta` and its format row are only ever created in one transaction.
-    let (has_meta, any_table): (bool, bool) = conn
+    let (has_meta, any_table, mark): (bool, bool, i64) = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'), \
-                    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'), \
+                    (SELECT user_version FROM pragma_user_version)",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(SchemaError::Sql)?;
-    if has_meta {
-        let format: Option<String> = conn
-            .query_row("SELECT value FROM meta WHERE key='format'", [], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(SchemaError::Sql)?;
-        check_format(db_path, format.as_deref()).map_err(SchemaError::Format)?;
-        return Ok(true);
+    if !any_table && mark == 0 {
+        return Ok(false);
     }
-    if any_table {
-        check_format(db_path, None).map_err(SchemaError::Format)?;
+    let format: Option<String> = if has_meta {
+        conn.query_row("SELECT value FROM meta WHERE key='format'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(SchemaError::Sql)?
+    } else {
+        None
+    };
+    check_format(db_path, format.as_deref()).map_err(SchemaError::Format)?;
+    let expected = schema_mark();
+    if mark != expected {
+        format_error(
+            db_path,
+            &format!("表结构指纹是 {mark}，这一版只认 {expected}"),
+        )
+        .map_err(SchemaError::Format)?;
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// Initialize a fresh `state.db` or verify an existing one atomically under
@@ -222,11 +233,10 @@ pub fn ensure_current(
     conn: &mut Connection,
     db_path: &Path,
 ) -> std::result::Result<(), SchemaError> {
-    let target = schema_mark();
     let deadline = Instant::now() + INIT_BUSY_WAIT;
     let mut attempt: u32 = 0;
     loop {
-        match try_ensure_current(conn, db_path, target) {
+        match try_ensure_current(conn, db_path) {
             Ok(()) => return Ok(()),
             Err(SchemaError::Sql(e)) if is_busy(&e) && Instant::now() < deadline => {
                 let base_ms = (5u64 << attempt.min(4)).min(80);
@@ -242,24 +252,10 @@ pub fn ensure_current(
 fn try_ensure_current(
     conn: &mut Connection,
     db_path: &Path,
-    target: i64,
 ) -> std::result::Result<(), SchemaError> {
-    let mark: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(SchemaError::Sql)?;
-    if mark == target
-        && let Ok(Some(fmt)) = conn
-            .query_row("SELECT value FROM meta WHERE key='format'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()
-        && fmt == FORMAT
-    {
+    if inspect_existing_format(conn, db_path)? {
         return Ok(());
     }
-    // Check format BEFORE switching journal_mode = WAL or starting a write tx so
-    // an existing DB with an unsupported format is left untouched on disk.
-    inspect_existing_format(conn, db_path)?;
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .map_err(SchemaError::Sql)?;
@@ -272,20 +268,14 @@ fn try_ensure_current(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(SchemaError::Sql)?;
     // Re-check inside `BEGIN IMMEDIATE` so concurrent openers serialize cleanly.
-    let inner_mark: i64 = tx
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(SchemaError::Sql)?;
-    let has_tables = inspect_existing_format(&tx, db_path)?;
-    if inner_mark != target || !has_tables {
+    if !inspect_existing_format(&tx, db_path)? {
         tx.execute_batch(SCHEMA).map_err(SchemaError::Sql)?;
-        if !has_tables {
-            tx.execute(
-                "INSERT INTO meta(key, value) VALUES('format', ?1)",
-                [FORMAT],
-            )
-            .map_err(SchemaError::Sql)?;
-        }
-        tx.execute_batch(&format!("PRAGMA user_version = {target};"))
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES('format', ?1)",
+            [FORMAT],
+        )
+        .map_err(SchemaError::Sql)?;
+        tx.pragma_update(None, "user_version", schema_mark())
             .map_err(SchemaError::Sql)?;
     }
     tx.commit().map_err(SchemaError::Sql)
@@ -371,6 +361,17 @@ mod tests {
             (
                 "no-meta-table",
                 "CREATE TABLE other (id INTEGER PRIMARY KEY);",
+            ),
+            (
+                "missing-schema-mark",
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES('format', '2');",
+            ),
+            (
+                "wrong-schema-mark",
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES('format', '2');
+                 PRAGMA user_version = 1;",
             ),
         ] {
             let dir = temp_dir(tag);

@@ -3,7 +3,7 @@
 for `aigit-agent-claude-code setup`.
 
 Verifies zero file writes and honest reporting across missing, partial/drifted,
-unknown/corrupt, installed (with built-in coexistence), and manually removed states.
+unknown/corrupt, installed (with bundled adapter entries), and manually removed states.
 """
 
 import json
@@ -29,7 +29,7 @@ def make_settings_with_hooks(program: str, hooks: tuple[str, ...] = NINE_HOOKS, 
     for ev in hooks:
         entries = [{"hooks": [{"type": "command", "command": f"{cmd_prog} hook {ev}"}]}]
         if include_builtin:
-            entries.insert(0, {"hooks": [{"type": "command", "command": f"aigit-agent hook claude {ev}"}]})
+            entries.insert(0, {"hooks": [{"type": "command", "command": f"aigit-agent-claude hook {ev}"}]})
         hook_map[ev] = entries
     return {"user": True, "hooks": hook_map}
 
@@ -62,11 +62,11 @@ class ClaudeSetupReadOnlyTests(unittest.TestCase):
         }
 
     def test_missing_config_never_lies_installed_and_writes_zero_files(self):
-        # repo has user settings + built-in claude hook only; wt2 has no .claude at all.
+        # repo has user settings + bundled claude hook only; wt2 has no .claude at all.
         (self.repo / ".claude").mkdir()
         (self.repo / ".claude" / "settings.json").write_text(json.dumps({
             "user": True,
-            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent hook claude SessionStart"}]}]},
+            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent-claude hook SessionStart"}]}]},
         }) + "\n", encoding="utf-8")
         before = (tree_snapshot(self.repo), tree_snapshot(self.wt2), tree_snapshot(self.home))
 
@@ -100,7 +100,7 @@ class ClaudeSetupReadOnlyTests(unittest.TestCase):
         self.assertEqual((tree_snapshot(self.repo), tree_snapshot(self.wt2), tree_snapshot(self.home)), before)
 
     def test_installed_config_verifies_nine_hooks_refuses_false_remove_and_coexists(self):
-        # Put exact 9 hooks alongside built-in claude & user config in both dirs.
+        # Put exact 9 hooks alongside bundled claude & user config in both dirs.
         for d in (self.repo, self.wt2):
             (d / ".claude").mkdir()
             cfg = make_settings_with_hooks(str(ADAPTER), include_builtin=True)
@@ -126,9 +126,9 @@ class ClaudeSetupReadOnlyTests(unittest.TestCase):
 
         self.assertEqual((tree_snapshot(self.repo), tree_snapshot(self.wt2), tree_snapshot(self.home)), before)
 
-        # Manual uninstall: remove only claude-code hooks, keep user keys & built-in hooks.
+        # Manual uninstall: remove only claude-code hooks, keep user keys & bundled hooks.
         for d in (self.repo, self.wt2):
-            cfg = {"user": True, "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent hook claude SessionStart"}]}]}}
+            cfg = {"user": True, "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "aigit-agent-claude hook SessionStart"}]}]}}
             (d / ".claude" / "settings.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         r_rem2, d_rem2 = self._call_setup(ADAPTER, {**self._base(), "op": "remove"})
         self.assertEqual(r_rem2.returncode, 0, d_rem2)

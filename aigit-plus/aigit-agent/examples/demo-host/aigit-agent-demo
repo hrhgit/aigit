@@ -22,7 +22,7 @@ EXCLUDE_START, EXCLUDE_END = "# aigit-agent-demo start", "# aigit-agent-demo end
 BLOCKING_SETUP_STATES = frozenset({"missing_dir", "not_git_worktree", "conflict", "unowned_legacy", "tampered", "evidence_corrupt"})
 SCOPES = ["project"]
 WAKE_CAPS = {"can_wake": True, "checks_idle": True}
-BUILTIN_HOSTS = {"claude", "codex", "agy", "dsh"}
+BUNDLED_HOSTS = {"claude", "codex", "agy", "dsh"}
 HOST_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 GIT_LOC_VARS = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
@@ -983,7 +983,7 @@ def main() -> int:
         )
         return 0
     host_id = os.environ.get("AIGIT_DEMO_HOST_ID", "demo").strip()
-    if not HOST_ID_RE.match(host_id) or host_id in BUILTIN_HOSTS:
+    if not HOST_ID_RE.match(host_id) or host_id in BUNDLED_HOSTS:
         return eprint(f"非法宿主标识：{host_id!r}")
     dispatch = {"setup": cmd_setup, "hook": cmd_hook, "wake": cmd_wake}
     return dispatch[args[0]](args[1:], host_id) if args[0] in dispatch else eprint(f"不支持的子命令：{args[0]}", 2)

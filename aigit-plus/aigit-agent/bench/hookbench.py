@@ -27,7 +27,7 @@ from hookbench_subagent import (  # noqa: E402
     setup_claude_transcript, verify_subagent_lineage_parity,
 )
 
-BUILTIN_HOSTS = ('claude', 'codex', 'agy', 'dsh')
+BUILTIN_HOSTS = ('codex', 'agy', 'dsh')
 ALL_HOSTS = BUILTIN_HOSTS + EXTERNAL_HOSTS
 BASE_METRICS = ('pre_tool', 'post_edit', 'post_read')
 DEFAULT_ENTRY = '{bin_dir}/aigit-agent hook {host} {event}'
@@ -455,7 +455,11 @@ def resolve_plan(args):
     def pick_program(host, side):
         if host not in EXTERNAL_HOSTS:
             return None
-        cand = (cmp_prog if side == 'baseline' else gen_prog) or (demo_prog if host == 'demo' else cc_prog)
+        cand = cmp_prog if side == 'baseline' else gen_prog
+        if host == 'claude' and not cand:
+            directory = cmp_bin if side == 'baseline' else src
+            return validate_executable(os.path.join(directory, exe_name('aigit-agent-claude')), f'{side}/aigit-agent-claude')
+        cand = cand or (demo_prog if host == 'demo' else cc_prog)
         if not cand:
             raise BenchUsageError(f'--program or --{host}-program (absolute path) is required when benchmarking host {host}')
         return cand
@@ -467,7 +471,7 @@ def resolve_plan(args):
     if cc_prog and 'claude-code' not in (cur_host, cmp_host):
         raise BenchUsageError('--claude-code-program is only used when host or compare-host is claude-code')
     if gen_prog and cur_host not in EXTERNAL_HOSTS:
-        raise BenchUsageError('--program is only used when current host is an external adapter (demo or claude-code)')
+        raise BenchUsageError('--program is only used when current host is an external adapter (claude, demo or claude-code)')
     if cmp_prog and cmp_host not in EXTERNAL_HOSTS:
         raise BenchUsageError('--compare-program is only used when compare-host is an external adapter')
     for flag, h, entry_tpl, prog in (('--entry', cur_host, args.entry, cur_prog), ('--compare-entry', cmp_host, args.compare_entry, base_prog)):
@@ -494,13 +498,13 @@ def write_report(path, obj):
 
 def build_arg_parser():
     ap = argparse.ArgumentParser(description='Benchmark built-in and external aigit-agent hooks.')
-    ap.add_argument('bin_dir', help='Directory containing aigit and aigit-agent executables')
+    ap.add_argument('bin_dir', help='Directory containing aigit, aigit-agent and, for claude, aigit-agent-claude')
     ap.add_argument('out', help='Output JSON report path')
     ap.add_argument('--host', choices=ALL_HOSTS, default='claude')
-    ap.add_argument('--program', default=None, help='Absolute path to external host adapter executable (demo or claude-code)')
+    ap.add_argument('--program', default=None, help='Absolute path to external host adapter executable (claude, demo or claude-code)')
     ap.add_argument('--demo-program', default=None, help='Absolute path to external demo host adapter executable')
     ap.add_argument('--claude-code-program', default=None, help='Absolute path to external claude-code adapter executable')
-    ap.add_argument('--entry', default=None, help='Custom command template (default: built-in aigit-agent hook)')
+    ap.add_argument('--entry', default=None, help='Custom command template (default: host adapter hook or built-in aigit-agent hook)')
     ap.add_argument('--compare-host', choices=ALL_HOSTS, default=None, help='Baseline host for comparison')
     ap.add_argument('--compare-bin-dir', default=None, help='Baseline bin_dir for comparison')
     ap.add_argument('--compare-entry', default=None, help='Baseline command template for comparison')

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated release-layout sandbox, offline fake `agy`/`claude` shims & rollback guard.
+"""Historical sandbox for revisions with built-in Claude only (see host_upgrade.md).
 
 Shared helper module for `host_upgrade.py` and `host_upgrade_project_hosts.py`.
 Creates only ephemeral temp dirs & temp HOME, uses `install/{old,new}/{bin,hosts}` +

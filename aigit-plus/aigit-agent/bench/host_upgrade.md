@@ -1,6 +1,6 @@
-# 宿主扩展与内置项目级宿主跨版本升级/退回离线演练（`f743b07c4` ↔ 当前版）
+# 历史演练归档（Claude 仍内置时的跨版本升级与退回）
 
-本目录提供三份仅依赖 Python 3 标准库的离线演练脚本，按 `docs/plan-local/extensions.md` 与 `docs/plus/setup.md` 验证真正旧版（`f743b07c4`）与当前版 `aigit` / `aigit-agent` / `aigit-setup` 的兼容与退回保护：
+以下记录仅适用于 Claude 仍内置的历史源码。文中的“旧版”指 `f743b07c4`，“当前版”和“新版”均指演练时的代码，历史快照可查 `df98b9f81`。现行版本不兼容旧数据，不支持新旧程序混用。请勿在现行版本上执行下列演练或退回步骤，现行操作见[安装指南](../../../docs/plus/setup.md)。
 
 - `host_upgrade.py`：总入口，覆盖内置入口、外置 `demo`、以及内置项目级 `agy`/`claude` 退回保护（共 8 个用例）。
 - `host_upgrade_project_hosts.py`：可单独运行的内置项目级 `agy`/`claude` 退回保护演练（3 个用例）。
@@ -79,7 +79,7 @@ python3 aigit-plus/aigit-agent/bench/host_upgrade_project_hosts.py \
 - 任意工作树中当前版 `aigit setup --only agent --check --json` 的 `unclaimed[]` 非空（含 `.agents/plugins/aigit-agent/` 下自定义/修改/无清单旧文件，以及原有或混写的 `.claude/settings.json`）。
 - 任意工作树在 `.agents/` 或 `.claude/` 下存在未跟踪的用户文件（`git ls-files --others -- .agents .claude` 非空，如 `.agents/skills/.../SKILL.md`、`settings.local.json`）。
 
-## 推荐升级与安全退回顺序
+## 当时的升级与退回顺序（仅作记录）
 
 ### 升级（旧版 → 当前版）
 
