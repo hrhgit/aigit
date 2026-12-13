@@ -22,6 +22,8 @@ pub mod plan;
 mod plan_steps;
 pub mod platform;
 pub mod plugins;
+pub mod program;
+mod program_ops;
 pub mod remote;
 mod remote_preflight;
 pub mod remove;

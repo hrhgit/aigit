@@ -69,14 +69,14 @@
 | `aigit-web.refresh` | `10` | 没有事件时隔多少秒重看一次；`0` 只靠事件 |
 | `aigit-web.landings` | `15` | 最近的落地列几次 |
 
-插件查找统一走命令行同一套 `aigit.pluginPath`（多值，绝对路径，先于 `PATH`）与 `aigit.<名字>.program`：服务启动后再把插件装进不在 `PATH` 里的目录，运行 `git config --add aigit.pluginPath <目录>` 立即生效、不用重启服务；不论排队的后台程序是由 `aigit-web` 还是别的 `aigit` 命令踢起，都能找到同一个插件。
+插件查找统一走命令行同一套 `aigit.pluginPath`（多值，绝对路径，先于 `PATH`）与两种路径配置 `aigit.<名字>.program`、`aigit.<名字>.registered`。服务启动后再把插件装进不在 `PATH` 里的目录，运行 `git config --add aigit.pluginPath <目录>` 立即生效、不用重启服务；不论排队的后台程序是由 `aigit-web` 还是别的 `aigit` 命令踢起，都能找到同一个插件。
 
 ### 拿数据和推送
 
 - 后台监听线程直接跑内核的 `aigit events --since N --wait 30 --json`，有新事件就叫醒拿数据的线程；停服时立刻终止正在等待的子进程，不留孤儿进程。有页面连着时，被事件叫醒或到了 `refresh` 秒，就从记着的序号起读新事件（`aigit events --since`），一个个推出去，再整理一遍总览，变了才推；一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，有事件只记脏，等有页面连上来或查 `/api/state` 时按需补刷一次（同时核对一次最新事件序号，不等监听轮询间隔）。
 - 为什么还要隔一阵重看：插件的状态（测试测完了、会话忙闲、话送出去了）变了不发事件。只是服务在有页面打开时重看，页面不轮询。要省掉它，得给插件补一个“状态变了”的事件出口，这一版没做。
 - 每个进行中的改动跑一次 `aigit show`、对它最新的一版跑一次 `git diff-tree` 列文件（最多 200 个）；`ls` 里字段未变、本地目录列表未变化、未超过 60 秒且无新事件提到它（且读事件未出错）时用上次的，不重跑。补查旧落地的缓存也有上限（256 条）。
-- 要问的插件：登记在 `aigit.preLand`、`aigit.onEvent` 里的，加上 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver` 里经 `aigit-plugin-kit` 按 `aigit.<名字>.program`、`aigit.pluginPath`、`PATH` 找到程序的，几个一起问。找不到、或者它说 `installed: false`，算没装；装了但没成，算坏了，报在 `errors` 里。一条命令最多等 10 秒。
+- 要问的插件：登记在 `aigit.preLand`、`aigit.onEvent` 里的，加上 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver` 里经 `aigit-plugin-kit` 按 `aigit.<名字>.program`、`aigit.<名字>.registered`、`aigit.pluginPath`、`PATH` 找到程序的，几个一起问。找不到、或者它说 `installed: false`，算没装；装了但没成，算坏了，报在 `errors` 里。一条命令最多等 10 秒。
 - 页面用 SSE 连着 `GET /api/stream`（同时最多 128 个连接，满时回 503）。事件带 `id`（aigit 的事件序号），总览不带。浏览器断线重连时带上最后一个 `Last-Event-ID`（自己重连时用 `?since=`），服务从中心补上中间的事件，再给现在的总览。事件存在中心里、不在服务里，所以服务重启过也补得上，不丢不重。补到一半读不出来时推一条 `gap`，页面上说明。
 
 ### 接口

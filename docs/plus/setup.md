@@ -26,6 +26,12 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 - 开头一行明示：`aigit setup` 与 `aigit setup --check` 开头一行会照实写出当前记住的 `--skip` / `--only` 清单（没有就不写）。
 - 与单独卸载的分工：各插件自己的 `aigit <插件> uninstall` 不改 `aigit-setup.*`；`aigit plugin remove <插件>` 只撤内核插件点而不卸插件自己的 git 配置。若单卸了清单里该有的插件，`aigit setup --check` 会报缺并同时给出两条路：运行 `aigit setup` 补齐，或不想要就运行 `aigit setup --skip <插件>`。
 
+### 换安装目录
+
+`aigit.<名字>.program` 由用户指定，优先于安装程序自动写入的 `aigit.<名字>.registered`。仓库内外的显式路径在装卸时都保留，指向已删除文件就报错。旧版本留下的 `.program` 也按显式路径处理。用 `git config --show-origin aigit.agent.program` 确认来源，确定是旧安装留下的本地键后才用 `git config --local --unset aigit.agent.program` 解除固定。`setup` 自己的路径同理。
+
+跨目录升级直接运行新目录里的 `aigit-setup`。`--check` 核对实际分派的程序与版本，`--dry-run` 只列计划。安装目标先查 `aigit.pluginPath`，然后查本安装目录和 `PATH`。新版直接启动所选程序，把 `AIGIT_DEFER_PROGRAM` 设为这一个插件的名字，让它先登记插件点，成功后再写入自动路径。安装失败保留原路径，已经写入的插件点可重跑补齐。稳定软链仍指向目标时无需改写。外部宿主的 `aigit-agent.host.<id>.path` 由用户单独管理。
+
 ## 多机同步与机器名
 
 传入 `--remote <远端>` 时，`aigit setup` 在装好中心、本机插件和宿主 hook 之后，最后一步通过命令和 JSON 调用 `aigit multi install <远端名>`，把“接上多机同步”并进一条命令（详看 `../multi/usage.md`）：
@@ -165,7 +171,8 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit-setup.generated`（历史过渡键，记录旧版 `aigit-setup` 写入 `aigit.generated` 的条目，新版遇之撤回并清除）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`）。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`、`program_refresh.rs`、`program_overrides.rs`）。
+程序登记刷新与自定义覆盖场景：`program_refresh.rs`（非软链跨目录升级前后检查、只读预演、刷新 `aigit.<插件>.registered` 与 `aigit.setup.registered`、新目录接入、删旧恢复、旧 PATH 下直调新版与稳定软链对照）、`program_overrides.rs`（第三方插件、额外宿主显式 path、自定义包装、`aigit.pluginPath`、独立目录与全局覆盖保留，以及版本不一致与损坏自定义配置反例）。
 文件归属相关的场景：`claims.rs`（安装前就有、看起来和插件写的一样的 `claude` 配置与 `agy` 同名文件，以及装好后
 改过的，重跑、检查、卸载都不认领、不删、不强行忽略；别的生成者的清单条目不碰；软链接的插件目录不写不走）、
 `exclude.rs`（无宿主时技能可见并能发布、只忽略精确路径、替换旧整棵规则前跨工作树保护私密文件、盘点有歧义时

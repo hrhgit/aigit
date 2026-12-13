@@ -203,6 +203,14 @@ fn step1_check_local(repo: &Repo, center: &mut CenterConn, on_disk: bool) -> Res
     let recorded = repo
         .config("aigit.multi.program")
         .map_err(|e| step_err(1, "核对本机", e))?;
+    if let Some(path) = &recorded
+        && !Path::new(path).is_file()
+    {
+        return err(
+            "config",
+            format!("步骤 1（核对本机）失败：请修复 aigit.multi.program 指定的程序 {path}"),
+        );
+    }
     if recorded.is_none()
         && find_plugin_in_dirs(&plugin_paths(repo), NAME).is_none()
         && std::env::current_exe()
@@ -446,7 +454,12 @@ fn step4_configure_and_register(
 /// 若 `aigit plugin add` 未能在 `aigit.pluginPath` / `PATH` 上找到并修正登记路径，
 /// 再退回当前正在运行的程序路径，避免覆盖通过 `current/bin` 登记的路径。
 fn ensure_program_config(repo: &Repo) -> Result<bool> {
-    let after_program = repo.config("aigit.multi.program")?;
+    if std::env::var_os("AIGIT_DEFER_PROGRAM").is_some_and(|v| v == NAME)
+        || repo.config("aigit.multi.program")?.is_some()
+    {
+        return Ok(false);
+    }
+    let after_program = repo.config("aigit.multi.registered")?;
     let still_invalid = after_program
         .as_deref()
         .is_none_or(|p| !Path::new(p.trim()).is_file());
@@ -458,7 +471,7 @@ fn ensure_program_config(repo: &Repo) -> Result<bool> {
     if after_program.as_deref() == Some(exe_str.as_ref()) {
         return Ok(false);
     }
-    repo.set_local_config("aigit.multi.program", exe_str.as_ref())?;
+    repo.set_local_config("aigit.multi.registered", exe_str.as_ref())?;
     Ok(true)
 }
 

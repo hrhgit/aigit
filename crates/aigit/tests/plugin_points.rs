@@ -101,7 +101,7 @@ fn path_with(lab: &Lab, dir: &Path) -> String {
         .into_owned()
 }
 
-// 169. `aigit plugin add` 记下插件程序在哪（`aigit.<名字>.program`）：之后不管
+// 169. `aigit plugin add` 记下插件程序在哪（`aigit.<名字>.registered`）：之后不管
 // 运行命令的 PATH 是什么，落地前问、问状态、`aigit <名字>` 都找这一个；记下的程序
 // 不在了明说，不去 PATH 上另找；每个点都撤掉时这条也撤掉。没登记过位置的照旧在
 // PATH 上找。
@@ -135,7 +135,7 @@ fn a_registered_plugin_is_found_where_it_was_registered() {
         "{}",
         added.out
     );
-    let key = "aigit.gate.program";
+    let key = "aigit.gate.registered";
     assert_eq!(
         lab.git(&repo, &["config", key]).trim(),
         program.to_str().unwrap()
@@ -176,4 +176,48 @@ fn a_registered_plugin_is_found_where_it_was_registered() {
     lab.ok(&repo, &["plugin", "remove", "gate"]);
     let (code, _) = lab.git_code(&repo, &["config", key]);
     assert_eq!(code, 1, "forgotten");
+}
+
+#[test]
+fn direct_add_and_remove_preserve_explicit_programs() {
+    let lab = Lab::new("pinned-program");
+    let repo = lab.repo();
+    lab.plugin("gate", STATUS);
+    let explicit = lab.root.join("my gate");
+    common::write_exec(&explicit, "#!/bin/sh\necho pinned\n");
+    let pin = explicit.to_str().unwrap();
+    for scope in ["--global", "--local"] {
+        lab.git(&repo, &["config", scope, "aigit.gate.program", pin]);
+        let reg = lab.ok(&repo, &["plugin", "add", "gate", "--status"]);
+        assert_eq!(reg["program"], pin);
+        assert_eq!(lab.text(&repo, &["gate"]).trim(), "pinned");
+        lab.ok(&repo, &["plugin", "remove", "gate"]);
+        assert_eq!(
+            lab.git(&repo, &["config", scope, "aigit.gate.program"])
+                .trim(),
+            pin
+        );
+        assert_eq!(
+            lab.git_code(&repo, &["config", "--local", "aigit.gate.registered"])
+                .0,
+            1
+        );
+        lab.git(&repo, &["config", scope, "--unset", "aigit.gate.program"]);
+    }
+    lab.ok(&repo, &["plugin", "add", "gate", "--status"]);
+    lab.git(&repo, &["config", "--global", "aigit.gate.program", pin]);
+    assert_eq!(lab.text(&repo, &["gate"]).trim(), "pinned");
+    std::fs::remove_file(&explicit).unwrap();
+    let failure = lab.run(&repo, &["plugin", "add", "gate", "--pre-land"], &[], None);
+    assert_ne!(failure.code, 0);
+    assert_eq!(
+        lab.git_code(&repo, &["config", "--local", "aigit.preLand"])
+            .0,
+        1
+    );
+    lab.ok(&repo, &["plugin", "remove", "gate"]);
+    assert_eq!(
+        lab.git(&repo, &["config", "aigit.gate.program"]).trim(),
+        pin
+    );
 }

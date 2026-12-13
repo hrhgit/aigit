@@ -280,10 +280,16 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
                 "  [正常] 新工作目录自动接入：setup 已登记到 {keys}"
             ));
         } else {
-            lines.push(format!(
-                "  [缺失] 新工作目录自动接入：setup 未登记到 {keys}"
-            ));
-            lines.push("    怎么修：运行 aigit setup 自动登记".into());
+            let reason = r
+                .dir_hook_problem
+                .as_deref()
+                .unwrap_or("setup 未登记到 aigit.onEvent 和 aigit.status");
+            lines.push(format!("  [缺失] 新工作目录自动接入：{reason}"));
+            let hint = r
+                .dir_hook_hint
+                .as_deref()
+                .unwrap_or("运行 aigit setup 自动登记");
+            lines.push(format!("    怎么修：{hint}"));
         }
     }
     if r.hosts.is_empty() && r.plugins.iter().any(|p| p.name == "agent") {

@@ -32,7 +32,7 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 
 `aigit multi install <远端>` 里的 `<远端>` 是 git 远端名（传 URL 且未配置该远端时报 `usage`）。按五步执行，报错均带步骤号并停在当步，不悄悄降级；重跑幂等补齐；`--dry-run` 不写任何引用或配置，JSON 带 `changed: false`：
 
-1. **核对本机**：最先读配置（读不出来立刻停，什么都没写）；核对 git >= 2.43、中心已初始化（经 `main` 请求，未初始化时提示运行 `aigit setup`）、插件程序可定位（旧 `aigit.multi.program` 失效时重新登记为当前程序）。
+1. **核对本机**：最先读配置（读不出来立刻停，什么都没写）；核对 git >= 2.43、中心已初始化（经 `main` 请求，未初始化时提示运行 `aigit setup`）、插件程序可定位（自动登记 `aigit.multi.registered` 失效时重新登记，用户指定的 `aigit.multi.program` 失效时先报错）。
 2. **核对远端**：远端名存在且连得上；连不上报 `offline`，无权限/认证失败报 `auth`。
 3. **核对历史**：先核对本机主分支名与远端已有活跃机器现状单及远端已有分支是否一致，不一致在动手前停下报 `branch_mismatch`（不改仓库、不劈成两条分支）；远端有 `main` 时核对共同提交，无共同提交报 `unrelated`。
 4. **写配置与登记**（持 `round.lock`）：用 `--replace-all` 写 `aigit-multi.remote`（`--main-only` 写 `versions = false`），清除本机旧的 `aigit-multi.paused`；`github.com` 仅在用户未自设 `pushInterval` 时写 `30` 并说明；登记 `aigit.onEvent`（6 种事件）和 `aigit.status`，再重读生效配置（全局 `versions = false` 时照实反映）。

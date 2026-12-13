@@ -1,5 +1,5 @@
 //! 按与内核一致的规则查找 `aigit-<名字>` 插件程序：
-//! 1. `aigit.<名字>.program`（若登记时记下，只认这个位置，不在就返回 `None`）；
+//! 1. `aigit.<名字>.program`（用户指定）或 `aigit.<名字>.registered`（自动登记），缺失不回退；
 //! 2. `aigit.pluginPath`（多值，按配置顺序，只认存在的绝对路径目录，相对路径或找不到的目录忽略）；
 //! 3. `PATH`（只认绝对路径目录）。
 
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 /// 内核多值配置项：先于 `PATH` 搜索 `aigit-<名字>` 插件程序的绝对目录列表。
 pub const PLUGIN_PATH_KEY: &str = "aigit.pluginPath";
 
-/// 一次读齐 `aigit.pluginPath` 与全部 `aigit.<name>.program`，供批量查找多个插件复用。
+/// 一次读齐 `aigit.pluginPath` 与全部显式和自动程序路径，供批量查找多个插件复用。
 #[derive(Debug, Clone, Default)]
 pub struct PluginLocator {
     dirs: Vec<PathBuf>,
@@ -20,35 +20,42 @@ pub struct PluginLocator {
 }
 
 impl PluginLocator {
-    /// 从仓库配置一次读取 `aigit.pluginPath` 与 `aigit.*.program`。
+    /// 从仓库配置一次读取 `aigit.pluginPath` 与 `aigit.*.program`、`aigit.*.registered`。
     /// 读配置失败或 `git.common_dir` 为空时不报错停下，回退只搜 `PATH`。
     pub fn load(git: &Git) -> Self {
         if git.common_dir.as_os_str().is_empty() {
             return Self::default();
         }
-        let Ok(entries) = git.config_regexp(r"^aigit\.(pluginpath|.+\.program)$") else {
+        let Ok(entries) = git.config_regexp(r"^aigit\.(pluginpath|.+\.(program|registered))$")
+        else {
             return Self::default();
         };
         let mut raw_dirs = Vec::new();
         let mut programs = BTreeMap::new();
+        let mut registered = BTreeMap::new();
         for (key, value) in entries {
             if key == "aigit.pluginpath" {
                 raw_dirs.push(value);
-            } else if let Some(name) = key
-                .strip_prefix("aigit.")
-                .and_then(|rest| rest.strip_suffix(".program"))
+            } else if let Some((name, kind)) =
+                key.strip_prefix("aigit.").and_then(|k| k.rsplit_once('.'))
             {
+                let entries = if kind == "program" {
+                    &mut programs
+                } else {
+                    &mut registered
+                };
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
-                    programs.remove(name);
+                    entries.remove(name);
                 } else {
-                    programs.insert(name.to_string(), PathBuf::from(trimmed));
+                    entries.insert(name.to_string(), PathBuf::from(trimmed));
                 }
             }
         }
+        registered.extend(programs);
         Self {
             dirs: parse_plugin_paths(&raw_dirs),
-            programs,
+            programs: registered,
         }
     }
 
@@ -62,7 +69,7 @@ impl PluginLocator {
         &self.dirs
     }
 
-    /// 按 `aigit.<name>.program` -> `aigit.pluginPath` -> 当前进程 `PATH` 找 `aigit-<name>`。
+    /// 按 `aigit.<name>.program` -> `aigit.<name>.registered` -> `aigit.pluginPath` -> 当前进程 `PATH` 找 `aigit-<name>`。
     pub fn find(&self, name: &str) -> Option<PathBuf> {
         let path_var = std::env::var_os("PATH");
         self.find_with_path(name, path_var.as_deref())
@@ -108,7 +115,7 @@ pub fn plugin_paths(git: &Git) -> Vec<PathBuf> {
 }
 
 /// 按与内核一致的顺序找插件 `name`（程序 `aigit-<name>`）：
-/// `aigit.<name>.program` -> `aigit.pluginPath` -> `PATH`。
+/// `aigit.<name>.program` -> `aigit.<name>.registered` -> `aigit.pluginPath` -> `PATH`。
 pub fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
     PluginLocator::load(git).find(name)
 }
@@ -225,6 +232,11 @@ mod tests {
             git.checked(&["config", "--add", PLUGIN_PATH_KEY, &val])
                 .unwrap();
         }
+        git.checked(&["config", "aigit.fixed.registered", p_d1.to_str().unwrap()])
+            .unwrap();
+        git.checked(&["config", "aigit.another.registered", p_d2.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(find_plugin(&git, "another").as_ref(), Some(&p_d2));
         git.checked(&["config", "aigit.fixed.program", p_pinned.to_str().unwrap()])
             .unwrap();
         git.checked(&[

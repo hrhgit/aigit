@@ -153,7 +153,7 @@ fn install_handles_stale_program_multivalue_global_versions_and_github_interval(
     let a = &cluster.machines[0];
 
     // 1. 登记的程序路径失效 + 配置键多值：直接跑当前 aigit-multi install 应重新登记并成功（F-28）。
-    a.config("aigit.multi.program", "/no/such/deleted/aigit-multi");
+    a.config("aigit.multi.registered", "/no/such/deleted/aigit-multi");
     a.inner.git(
         a.repo(),
         &["config", "--add", "aigit-multi.remote", "origin"],
@@ -171,7 +171,7 @@ fn install_handles_stale_program_multivalue_global_versions_and_github_interval(
         None,
     );
     assert_eq!(fixed.code, 0, "{} {}", fixed.out, fixed.err);
-    let recorded = a.inner.git(a.repo(), &["config", "aigit.multi.program"]);
+    let recorded = a.inner.git(a.repo(), &["config", "aigit.multi.registered"]);
     assert!(
         std::path::Path::new(&recorded).is_file(),
         "recorded={recorded}"
@@ -364,7 +364,7 @@ fn help_registration_points_and_doc_match_install_uninstall() {
     let after_uninst = aigit_plugin_kit::testing::local_config_keys(&a.inner);
     let leftover: Vec<&String> = all_added
         .iter()
-        .filter(|k| *k != "aigit.multi.program" && after_uninst.contains(*k))
+        .filter(|k| after_uninst.contains(*k))
         .collect();
     assert!(leftover.is_empty(), "uninstall left keys: {leftover:?}");
 }
@@ -379,7 +379,7 @@ fn assert_install_config_and_events(a: &common::Machine) -> (BTreeSet<String>, B
     let hook_added: BTreeSet<String> = all_added
         .iter()
         .filter(|k| {
-            k.starts_with("aigit.") && *k != "aigit.multi.program" && *k != "aigit.multi.events"
+            k.starts_with("aigit.") && *k != "aigit.multi.registered" && *k != "aigit.multi.events"
         })
         .cloned()
         .collect();

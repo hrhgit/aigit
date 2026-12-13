@@ -470,10 +470,10 @@ fi
 exit 1
 "#,
     );
-    // 清理可能记录着旧二进制路径的 aigit.multi.program，让 check 从 PATH 查到假脚本。
+    // 清理可能记录着旧二进制路径的 aigit.multi.registered，让 check 从 PATH 查到假脚本。
     let _ = env.repo.git_try(
         &env.repo.repo,
-        &["config", "--local", "--unset-all", "aigit.multi.program"],
+        &["config", "--local", "--unset-all", "aigit.multi.registered"],
     );
     let chk_mismatch = env.setup(&["--check"]);
     assert_eq!(

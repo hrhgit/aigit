@@ -7,7 +7,10 @@ use crate::ext_hosts_steps;
 use crate::generated;
 use crate::hosts;
 use crate::owned_step;
+use crate::plan::{Action, PlannedStep};
+use crate::program::{self, ProgramResolution};
 use crate::repo::RepoContext;
+use crate::steps::{StepRecord, StepStatus};
 use crate::{NAME, Result, err, platform};
 use aigit_plugin_kit::aigit::{self, Point};
 use aigit_plugin_kit::git::Git;
@@ -51,14 +54,60 @@ fn alarms_path(data_dir: &Path) -> PathBuf {
     data_dir.join(ALARMS_DIR).join(ALARMS_FILE)
 }
 
-/// `aigit-setup` 的登记核对结果。
+/// `aigit-setup` 自身钩子点与实际程序路径 的完整核对结果。
+#[derive(Debug, Clone)]
+pub struct SelfRegistration {
+    pub points: aigit::RegistrationReport,
+    pub program: ProgramResolution,
+}
+
+impl SelfRegistration {
+    /// 钩子点完整且分派路径指向有效目标（或合法自定义覆盖）。
+    pub fn ok(&self) -> bool {
+        self.points.complete && self.program.is_healthy_binding()
+    }
+
+    /// 是否因用户自定义/仓库外 `aigit.setup.program` 指向不存在的文件而阻塞。
+    pub fn blocked(&self) -> bool {
+        self.program.is_blocked_custom()
+    }
+
+    /// 不健康时的原因与修复提示。
+    pub fn problem_and_hint(&self) -> Option<(String, String)> {
+        if self.blocked() {
+            return self.program.problem_and_hint();
+        }
+        if !self.points.complete {
+            let detail = if !self.points.missing.is_empty() {
+                format!("缺少 {}", self.points.missing.join("、"))
+            } else {
+                register_keys_text()
+            };
+            return Some((
+                format!("aigit-setup 未完整登记（{detail}；新建工作目录不会自动接入宿主 hook）"),
+                "运行 aigit setup 自动登记".into(),
+            ));
+        }
+        self.program.problem_and_hint()
+    }
+}
+
+/// `aigit-setup` 的登记核对结果（钩子点）。
 pub fn check_registration(git: &Git) -> Result<aigit::RegistrationReport> {
     git.check_points(NAME, REGISTER_POINTS, "aigit setup")
 }
 
+/// 同时核对 `aigit-setup` 的钩子点与实际程序路径（供规划与 `--check` 共用）。
+pub fn inspect_registration(git: &Git) -> Result<SelfRegistration> {
+    Ok(SelfRegistration {
+        points: check_registration(git)?,
+        program: program::resolve(Some(git), NAME)?,
+    })
+}
+
 /// `aigit-setup` 是否已完整登记在 `REGISTER_POINTS` 清单上。
 pub fn is_registered(git: &Git) -> Result<bool> {
-    Ok(check_registration(git)?.complete)
+    Ok(inspect_registration(git)?.ok())
 }
 
 /// `aigit-setup` 是否在 `REGISTER_POINTS` 清单的任一钩子点上有登记（供 `--remove` 判断）。
@@ -66,32 +115,81 @@ pub fn is_registered_any(git: &Git) -> Result<bool> {
     git.has_any_point(REGISTER_POINTS, NAME)
 }
 
+/// 构造 `setup:on-event` 规划步骤（核对钩子点与实际程序路径）。
+pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
+    let cmd = register_command(true);
+    let insp = ctx.git.as_ref().map(inspect_registration).transpose()?;
+    if insp.as_ref().is_some_and(SelfRegistration::ok) {
+        let rec = StepRecord::simple(
+            "setup:on-event",
+            "setup_hook",
+            "setup",
+            StepStatus::Skip,
+            cmd,
+        )
+        .with_note(Some("已登记，跳过".into()));
+        return Ok(PlannedStep {
+            record: rec,
+            action: None,
+            disclose_global: false,
+        });
+    }
+    let blocked = insp.as_ref().is_some_and(SelfRegistration::blocked);
+    let (err_code, msg, hint) = if blocked {
+        let (m, h) = insp
+            .as_ref()
+            .and_then(SelfRegistration::problem_and_hint)
+            .unwrap_or_else(|| {
+                (
+                    "自定义 aigit.setup.program 指向的程序已不存在".into(),
+                    String::new(),
+                )
+            });
+        (Some("config".into()), Some(m), (!h.is_empty()).then_some(h))
+    } else {
+        (None, None, None)
+    };
+    let note = (!blocked).then(|| {
+        insp.as_ref()
+            .and_then(|r| r.program.refresh_note())
+            .unwrap_or_else(|| "监听 dir_connected，新工作目录自动接入项目级宿主 hook".into())
+    });
+    let rec = StepRecord::simple(
+        "setup:on-event",
+        "setup_hook",
+        "setup",
+        if blocked {
+            StepStatus::Blocked
+        } else {
+            StepStatus::Planned
+        },
+        cmd,
+    )
+    .with_affects(vec![".git/config".into()])
+    .with_note(note)
+    .with_error(err_code, msg, hint);
+    Ok(PlannedStep {
+        record: rec,
+        action: Some(Action::RegisterDirHook),
+        disclose_global: false,
+    })
+}
+
 /// 按 `REGISTER_POINTS` 登记 `setup`，以便新建工作目录自动接入宿主 hook 并上报警报。
 pub fn register(ctx: &RepoContext) -> Result<bool> {
-    if let Some(git) = &ctx.git {
-        clear_stale_self_program(git)?;
-    }
-    let val = aigit::set_registered_points(ctx.aigit_cwd(), NAME, REGISTER_POINTS, true)?;
-    Ok(val["changed"] == true)
+    let res = program::resolve(ctx.git.as_ref(), NAME)?;
+    let changed = res.register(ctx.aigit_cwd(), REGISTER_POINTS)?;
+    Ok(changed)
 }
 
 /// 按 `REGISTER_POINTS` 撤掉 `setup`，并清理残留警报文件。
 pub fn unregister(ctx: &RepoContext) -> Result<bool> {
-    let val = aigit::set_registered_points(ctx.aigit_cwd(), NAME, REGISTER_POINTS, false)?;
+    let res = program::resolve(ctx.git.as_ref(), NAME)?;
+    let val = res.unregister(ctx.aigit_cwd(), REGISTER_POINTS)?;
     if let Some(git) = &ctx.git {
         clear_all_alarms(&git.data_dir);
     }
-    Ok(val["changed"] == true)
-}
-
-fn clear_stale_self_program(git: &Git) -> Result<()> {
-    let key = format!("aigit.{NAME}.program");
-    if let Some(recorded) = git.config_local(&key)?.filter(|s| !s.trim().is_empty())
-        && !Path::new(&recorded).is_file()
-    {
-        let _ = git.unset_local_config(&key);
-    }
-    Ok(())
+    Ok(val)
 }
 
 /// 只读返回 `aigit setup status --json`（符合插件统一约定：`ok`、`installed`、`alarms`、`held`）。

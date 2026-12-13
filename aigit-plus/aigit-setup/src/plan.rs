@@ -445,11 +445,12 @@ fn execute_setup_plan(
     effects
 }
 
-/// 若多机前置条件（远端冲突/缺失、或缺少 `aigit-multi` 程序）已明确受阻，
-/// 在动手改仓库之前立刻停下，避免把仓库悄悄配成单机。
+/// 远端前提或明确指定的程序已损坏时，先停下，避免部分配置生效。
 fn abort_on_preflight_block(plan: &[PlannedStep], report: &mut RunReport) -> bool {
     let Some(blocker_idx) = plan.iter().position(|p| {
-        p.record.status == StepStatus::Blocked && matches!(p.record.id.as_str(), "remote" | "multi")
+        p.record.status == StepStatus::Blocked
+            && (matches!(p.record.id.as_str(), "remote" | "multi")
+                || p.record.error.as_deref() == Some("config"))
     }) else {
         return false;
     };
@@ -545,7 +546,7 @@ fn run_one_action(
         }
         Action::InstallPlugin(plugin) => {
             let insp = plugins::inspect_plugin(ctx, plugin).map_err(|e| (e, None))?;
-            let out = plugins::install_plugin(ctx, plugin, &insp).map_err(|e| {
+            let out = plugins::install_plugin(ctx, plugin).map_err(|e| {
                 let hint =
                     hint_for_error(&e.code, Some(plugin), cfg.role).or_else(|| insp.hint.clone());
                 (e, hint)

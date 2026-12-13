@@ -97,15 +97,15 @@ pub(crate) fn plan_step(
             call: Some(call),
         }));
     }
-    apply_dry_run(&mut rec, &call, op, scope, remove);
+    apply_dry_run(&mut rec, &call, git, op, scope, remove);
     Ok(Some(ExtStep {
         record: rec,
         call: None,
     }))
 }
 
-fn apply_dry_run(rec: &mut StepRecord, call: &Call, op: Op, scope: Scope, remove: bool) {
-    match ext_hosts::call(call) {
+fn apply_dry_run(rec: &mut StepRecord, call: &Call, git: &Git, op: Op, scope: Scope, remove: bool) {
+    match ext_hosts::call_with_git(call, Some(git)) {
         Ok(batch) => {
             let failure = fill_record(rec, &batch, op, scope, remove);
             rec.status = if let Some((e, hint)) = failure {
@@ -138,7 +138,7 @@ pub(crate) fn execute(
 ) -> std::result::Result<(bool, Option<String>), (Error, Option<String>)> {
     let remove = call.op == Op::Remove;
     let scope = call.scope;
-    let batch = ext_hosts::call(call).map_err(|e| {
+    let batch = ext_hosts::call_with_git(call, ctx.git.as_ref()).map_err(|e| {
         rec.affects.clear();
         let hint = base_hint(&e, scope, remove);
         (e, hint)
@@ -407,7 +407,7 @@ pub(crate) fn check(
         expect: expect.clone(),
         cwd: ctx.aigit_cwd().to_path_buf(),
     };
-    let results = match ext_hosts::call(&call) {
+    let results = match ext_hosts::call_with_git(&call, Some(git)) {
         Ok(batch) => batch.hosts,
         Err(e) => expect
             .iter()
@@ -493,7 +493,7 @@ pub(crate) fn connect_dirs(git: &Git, dirs: &[PathBuf]) -> Result<Vec<(String, O
         expect: expect.clone(),
         cwd: cwd.clone(),
     };
-    Ok(match ext_hosts::call(&call) {
+    Ok(match ext_hosts::call_with_git(&call, Some(git)) {
         Ok(batch) => batch
             .hosts
             .into_iter()

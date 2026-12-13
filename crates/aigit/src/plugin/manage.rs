@@ -110,7 +110,7 @@ impl Points {
 /// Register plugin `name` on the chosen points in local git config
 /// (idempotent), optionally record subscribed `events` under
 /// `aigit.<name>.events` (requires `--on-event`), and write down where its
-/// program is now (`locate::program_key`).
+/// program is now, unless pinned or the installer will commit the path itself.
 pub(crate) fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Result<Value> {
     exec::check_plain("插件名", name)?;
     let list = points.chosen(false)?;
@@ -125,6 +125,18 @@ pub(crate) fn add(common: &Path, name: &str, points: Points, events: &[String]) 
         }
     }
     let git = Git::new(common);
+    let pinned = git.config(&locate::program_key(name))?;
+    if let Some(path) = &pinned
+        && !Path::new(path).is_file()
+    {
+        return err(
+            "config",
+            format!(
+                "配置 {} 的程序 {path} 不在了，请修复路径或移除该配置",
+                locate::program_key(name)
+            ),
+        );
+    }
     let was_on_event = points.on_event && git.config_all(events::KEY)?.iter().any(|v| v == name);
     let mut changed = false;
     let ev_key = locate::events_key(name);
@@ -140,21 +152,27 @@ pub(crate) fn add(common: &Path, name: &str, points: Points, events: &[String]) 
             changed = true;
         }
     }
-    let key = locate::program_key(name);
+    let key = locate::registered_key(name);
     let before = git.config_local_all(&key)?.pop();
-    let found = locate::find_plugin(&git, name);
-    let found = found.map(|path| path.to_string_lossy().into_owned());
-    if let Some(path) = &found
-        && before.as_ref() != Some(path)
-    {
-        git.config_local_set(&key, path)?;
-        changed = true;
-    }
+    let defer = std::env::var_os("AIGIT_DEFER_PROGRAM").is_some_and(|v| v == name);
+    let record = !defer && pinned.is_none();
+    let found = if !record {
+        pinned
+    } else {
+        locate::find_plugin(&git, name).map(|path| path.to_string_lossy().into_owned())
+    };
     for (_, key) in &list {
         if !git.config_local_all(key)?.iter().any(|v| v == name) {
             git.config_local_add(key, name)?;
             changed = true;
         }
+    }
+    if record
+        && let Some(path) = &found
+        && before.as_ref() != Some(path)
+    {
+        git.config_local_set(&key, path)?;
+        changed = true;
     }
     let points_list: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
     let mut out = json!({
@@ -177,7 +195,7 @@ pub(crate) fn add(common: &Path, name: &str, points: Points, events: &[String]) 
 /// Remove plugin `name` from the chosen points (every one if none is
 /// given). Also removes `aigit.<name>.events` when removing `on-event`,
 /// removes `.git/aigit/<name>/status.json` when removing `status`, and forgets
-/// `aigit.<name>.program` once off every point.
+/// `aigit.<name>.registered` once off every point.
 pub(crate) fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     exec::check_plain("插件名", name)?;
     let list = points.chosen(true)?;
@@ -202,9 +220,10 @@ pub(crate) fn remove(common: &Path, name: &str, points: Points) -> Result<Value>
     for (_, key) in all_points() {
         left |= git.config_local_all(key)?.iter().any(|v| v == name);
     }
-    let key = locate::program_key(name);
+    let key = locate::registered_key(name);
     if !left && !git.config_local_all(&key)?.is_empty() {
         git.config_local_unset_all(&key, None)?;
+        changed = true;
     }
     let mut still = vec![];
     for (point, key) in &list {

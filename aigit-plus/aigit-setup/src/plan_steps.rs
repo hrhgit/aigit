@@ -12,6 +12,7 @@ use crate::repo::{self, RepoContext};
 use crate::steps::{StepRecord, StepStatus};
 use std::path::PathBuf;
 
+pub(crate) use crate::on_event::make_dir_hook_step;
 pub(crate) use crate::owned_step::make_owned_step;
 
 pub(crate) fn append_stale_steps(
@@ -115,45 +116,6 @@ fn make_stale_generated_step(
         }));
     }
     Ok(None)
-}
-
-pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
-    let cmd = on_event::register_command(true);
-    let registered = match &ctx.git {
-        Some(git) => on_event::is_registered(git)?,
-        None => false,
-    };
-    if registered {
-        let rec = StepRecord::simple(
-            "setup:on-event",
-            "setup_hook",
-            "setup",
-            StepStatus::Skip,
-            cmd,
-        )
-        .with_note(Some("已登记，跳过".into()));
-        return Ok(PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        });
-    }
-    let rec = StepRecord::simple(
-        "setup:on-event",
-        "setup_hook",
-        "setup",
-        StepStatus::Planned,
-        cmd,
-    )
-    .with_affects(vec![".git/config".into()])
-    .with_note(Some(
-        "监听 dir_connected，新工作目录自动接入项目级宿主 hook".into(),
-    ));
-    Ok(PlannedStep {
-        record: rec,
-        action: Some(Action::RegisterDirHook),
-        disclose_global: false,
-    })
 }
 
 /// `exclude` 步骤：只为 `roots`（路径计划里的宿主生成物）写精确行；预演列出要保护的已有文件。
@@ -282,10 +244,7 @@ pub(crate) fn make_init_step(
             disclose_global: false,
         };
     }
-    let blocked = repo::find_aigit_on_path().is_none()
-        && std::env::var_os("AIGIT_EXE")
-            .filter(|v| !v.is_empty())
-            .is_none();
+    let blocked = crate::program::find_runnable_aigit().is_none();
     let mut affects = Vec::new();
     if !precheck.git_repo {
         affects.push(".git/".into());
@@ -377,7 +336,7 @@ fn make_stale_uninstall_step(plugin: Plugin) -> PlannedStep {
 pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
     let name = insp.plugin.as_str();
     let command = plugins::install_command_label(insp.plugin);
-    if insp.registered && insp.on_path && !insp.needs_reinstall {
+    if insp.registered && insp.on_path && !insp.needs_reinstall && !insp.blocked_custom {
         let rec = StepRecord::simple(
             format!("plugin:{name}"),
             "plugin_install",
@@ -392,8 +351,14 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
             disclose_global: false,
         };
     }
-    let blocked = !insp.on_path;
-    let err_code = blocked.then(|| "plugin_not_found".into());
+    let blocked = !insp.on_path || insp.blocked_custom;
+    let err_code = if insp.blocked_custom {
+        Some("config".into())
+    } else if !insp.on_path {
+        Some("plugin_not_found".into())
+    } else {
+        None
+    };
     let rec = StepRecord::simple(
         format!("plugin:{name}"),
         "plugin_install",
@@ -406,6 +371,7 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
         command,
     )
     .with_affects(vec![".git/config".into()])
+    .with_note((!blocked).then(|| insp.refresh_note.clone()).flatten())
     .with_error(
         err_code,
         blocked.then(|| insp.problem.clone()).flatten(),

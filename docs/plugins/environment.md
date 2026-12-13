@@ -28,7 +28,7 @@
 - **指路的 git 变量（7 个）**：`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_COMMON_DIR`、`GIT_OBJECT_DIRECTORY`、`GIT_ALTERNATE_OBJECT_DIRECTORIES`、`GIT_PREFIX`。内核、命令行和插件跑 `git`、跑切目录的 `aigit`、拉起后台进程时都清掉这 7 个，且跑 `git` 时统一设 `GIT_NO_REPLACE_OBJECTS=1` 和 `GIT_TERMINAL_PROMPT=0`（避免 `git replace` 污染缓存、避免后台卡在密码提示）。
 - **外部程序与隔离上下文变量（5 个）**：`AIGIT_DIR`、`AIGIT_HOOK`、`AIGIT_NESTED`、`AIGIT_IN_PLUGIN_STATUS`、`AIGIT_LOCKS`。脱离当前调用活在后台的程序（如守护进程、测试 worker）启动前统一清掉这 5 个和上面 7 个；同步子命令 `aigit` 只清 `AIGIT_DIR` 与上面 7 个（保留 `AIGIT_LOCKS`、`AIGIT_HOOK`、`AIGIT_IN_PLUGIN_STATUS`，让命令行与内核在锁层立刻拦下自锁调用与 `status` 递归）。
 
-找程序：先看登记时记下的位置（`aigit.<名字>.program`），没记过再按顺序找 `aigit.pluginPath`（存在的绝对目录），最后才找调用者的 `PATH`；除了替 aigit 写文件的那一列都一样（见 `docs/core/plugins.md`）。替 aigit 写文件的是配置里的一行命令，由 sh 照它自己的规则找程序（`follow.md`）。
+找程序：先看用户指定的位置 `aigit.<名字>.program`，再看自动登记 `aigit.<名字>.registered`，均无记录时按顺序找 `aigit.pluginPath`（存在的绝对目录），最后才找调用者的 `PATH`；除了替 aigit 写文件的那一列都一样（见 `docs/core/plugins.md`）。替 aigit 写文件的是配置里的一行命令，由 sh 照它自己的规则找程序（`follow.md`）。
 
 数据目录里也可以直接放程序：`hooks/pre-land`、`hooks/on-event` 和 `hooks/status`。它们和登记的插件一样被问、被告诉，排在插件前面，但没有第一个参数。这是给只在一个仓库里用的小脚本准备的；要给别人用的东西做成插件。
 

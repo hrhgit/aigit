@@ -5,11 +5,11 @@
 use crate::check::PluginCheck;
 use crate::plan::{Action, PlannedStep};
 use crate::plugins::PluginActionOutcome;
+use crate::program;
 use crate::repo::{RepoContext, extract_error_message};
 use crate::steps::{StepRecord, StepStatus};
 use crate::versions::{ProgramVersion, probe_binary_version};
-use crate::{Error, Result, platform};
-use aigit_plugin_kit::aigit;
+use crate::{Error, Result};
 use aigit_plugin_kit::git::Git;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -32,18 +32,11 @@ pub struct MultiInspection {
     pub remote: Option<String>,
     pub missing_points: Vec<String>,
     pub needs_reinstall: bool,
+    pub blocked_custom: bool,
+    pub refresh_note: Option<String>,
     pub forgotten: bool,
     pub problem: Option<String>,
     pub hint: Option<String>,
-}
-
-/// 按与内核一致的顺序（`aigit.pluginPath` -> `PATH`）找 `aigit-multi` 程序。
-pub fn find_multi_program(ctx: &RepoContext) -> Option<PathBuf> {
-    if let Some(git) = &ctx.git {
-        let dirs = aigit::plugin_paths(git);
-        return aigit::find_plugin_in_dirs(&dirs, MULTI_NAME);
-    }
-    platform::find_program(MULTI_PROGRAM)
 }
 
 /// 当前仓库是否接了多机（配了 `aigit-multi.remote` 或在钩子点登记了 `multi`）。
@@ -59,23 +52,32 @@ pub fn is_multi_configured(git: &Git) -> Result<bool> {
 
 /// 只读检查 `aigit-multi` 在当前仓库的可用性、登记点与状态（绝不碰远端、绝不写文件）。
 pub fn inspect_multi(ctx: &RepoContext, center_initialized: bool) -> Result<MultiInspection> {
-    let path = find_multi_program(ctx);
-    let on_path = path.is_some();
+    let res = program::resolve(ctx.git.as_ref(), MULTI_NAME)?;
+    let on_path = res.can_run();
+    let (problem, hint) = if !on_path && !res.is_blocked_custom() {
+        (
+            Some(MULTI_MISSING_MSG.into()),
+            Some(MULTI_MISSING_HINT.into()),
+        )
+    } else {
+        match res.problem_and_hint() {
+            Some((p, h)) => (Some(p), Some(h)),
+            None => (None, None),
+        }
+    };
     let mut insp = MultiInspection {
         on_path,
-        path,
+        path: res.effective.clone(),
         registered: false,
         remote: None,
         missing_points: Vec::new(),
-        needs_reinstall: false,
+        needs_reinstall: res.needs_refresh(),
+        blocked_custom: res.is_blocked_custom(),
+        refresh_note: res.refresh_note(),
         forgotten: false,
-        problem: None,
-        hint: None,
+        problem,
+        hint,
     };
-    if !on_path {
-        insp.problem = Some(MULTI_MISSING_MSG.into());
-        insp.hint = Some(MULTI_MISSING_HINT.into());
-    }
     let Some(git) = &ctx.git else {
         return Ok(insp);
     };
@@ -85,28 +87,9 @@ pub fn inspect_multi(ctx: &RepoContext, center_initialized: bool) -> Result<Mult
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    if let Some(recorded) = git
-        .config("aigit.multi.program")?
-        .filter(|s| !s.trim().is_empty())
-        && !Path::new(&recorded).is_file()
-    {
-        if on_path {
-            insp.needs_reinstall = true;
-            if insp.problem.is_none() {
-                insp.problem = Some(format!(
-                    "配置 aigit.multi.program 指向的程序已不存在（{recorded}），需要重跑 setup 更新路径"
-                ));
-                insp.hint = Some("运行 aigit setup --remote <远端> 更新登记的程序路径".into());
-            }
-        } else if insp.problem.is_none() {
-            insp.problem = Some(format!("登记的程序路径已不存在：{recorded}"));
-            insp.hint = Some(MULTI_MISSING_HINT.into());
-        }
-    }
-
     collect_missing_points(git, &mut insp)?;
 
-    if on_path && center_initialized && !insp.needs_reinstall {
+    if on_path && center_initialized && !insp.needs_reinstall && !insp.blocked_custom {
         query_multi_status(ctx.aigit_cwd(), &mut insp);
     } else if !center_initialized {
         insp.registered = insp.missing_points.is_empty();
@@ -142,7 +125,8 @@ fn collect_missing_points(git: &Git, insp: &mut MultiInspection) -> Result<()> {
 }
 
 fn query_multi_status(cwd: &Path, insp: &mut MultiInspection) {
-    let Some(out) = aigit::run(cwd, &[MULTI_NAME, "status", "--json"], None) else {
+    let Some(out) = aigit_plugin_kit::aigit::run(cwd, &[MULTI_NAME, "status", "--json"], None)
+    else {
         insp.registered = false;
         if insp.problem.is_none() {
             insp.problem = Some("无法运行 aigit：请确认 aigit 在 PATH 中".into());
@@ -180,7 +164,20 @@ pub(crate) fn make_multi_install_step(
     force_resync: bool,
 ) -> PlannedStep {
     let command = format!("aigit multi install {remote_name}");
-    if !insp.on_path {
+    if !insp.on_path || insp.blocked_custom {
+        let code = if insp.blocked_custom {
+            "config"
+        } else {
+            "plugin_not_found"
+        };
+        let msg = insp
+            .problem
+            .clone()
+            .unwrap_or_else(|| MULTI_MISSING_MSG.into());
+        let hint = insp
+            .hint
+            .clone()
+            .unwrap_or_else(|| MULTI_MISSING_HINT.into());
         let rec = StepRecord::simple(
             MULTI_NAME,
             "plugin_install",
@@ -192,11 +189,7 @@ pub(crate) fn make_multi_install_step(
             ".git/config (aigit-multi.*)".into(),
             format!("远端 {remote_name}"),
         ])
-        .with_error(
-            Some("plugin_not_found".into()),
-            Some(MULTI_MISSING_MSG.into()),
-            Some(MULTI_MISSING_HINT.into()),
-        );
+        .with_error(Some(code.into()), Some(msg), Some(hint));
         return PlannedStep {
             record: rec,
             action: None,
@@ -225,7 +218,9 @@ pub(crate) fn make_multi_install_step(
         };
     }
 
-    let note = if insp.forgotten {
+    let note = if let Some(refresh) = &insp.refresh_note {
+        Some(refresh.clone())
+    } else if insp.forgotten {
         Some("本机此前已被注销，将重新接回远端".into())
     } else if insp.registered && insp.remote.as_deref() == Some(remote_name) && force_resync {
         Some("配置或插件有变化，重新同步一次现状单".into())
@@ -258,28 +253,34 @@ pub fn install_multi(
     ctx: &RepoContext,
     remote_name: &str,
 ) -> std::result::Result<(PluginActionOutcome, Vec<String>), (Error, Option<String>)> {
-    if find_multi_program(ctx).is_none() {
+    let res = program::resolve(ctx.git.as_ref(), MULTI_NAME).map_err(|e| (e, None))?;
+    if res.is_blocked_custom() {
+        let (msg, hint) = res.problem_and_hint().unwrap_or_else(|| {
+            (
+                "自定义配置 aigit.multi.program 指向的程序已不存在".into(),
+                String::new(),
+            )
+        });
+        return Err((
+            Error::new("config", msg),
+            (!hint.is_empty()).then_some(hint),
+        ));
+    }
+    if !res.can_run() {
         return Err((
             Error::new("plugin_not_found", MULTI_MISSING_MSG),
             Some(MULTI_MISSING_HINT.into()),
         ));
     }
-    if let Some(git) = &ctx.git {
-        clear_stale_multi_program(git).map_err(|e| (e, None))?;
-    }
-    let Some(out) = aigit::run(
-        ctx.aigit_cwd(),
-        &[MULTI_NAME, "install", remote_name, "--json"],
-        None,
-    ) else {
-        return Err((
-            Error::new("aigit_not_found", "无法运行 aigit：请确认 aigit 在 PATH 中"),
-            Some("请先安装 aigit 并将其 bin 目录加入 PATH".into()),
-        ));
-    };
+    let out = res
+        .run_plugin(ctx.aigit_cwd(), &["install", remote_name, "--json"])
+        .map_err(|e| (e, None))?;
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    if out.status.success() && val["ok"] != false {
-        let changed = val["changed"] == true;
+    if out.status.success() && val["ok"] == true {
+        let refreshed = res
+            .commit_install(ctx.git.as_ref())
+            .map_err(|e| (e, None))?;
+        let changed = refreshed || val["changed"] == true;
         let url = val["url"].as_str().unwrap_or("");
         let mut notices = Vec::new();
         if let Some(arr) = val["notices"].as_array() {
@@ -312,16 +313,6 @@ pub fn install_multi(
     let msg = extract_error_message(&val, &out.stderr, &fallback);
     let hint = hint_for_multi_error(code, remote_name);
     Err((Error::new(code, msg), hint))
-}
-
-fn clear_stale_multi_program(git: &Git) -> Result<()> {
-    let key = "aigit.multi.program";
-    if let Some(recorded) = git.config_local(key)?.filter(|s| !s.trim().is_empty())
-        && !Path::new(&recorded).is_file()
-    {
-        let _ = git.unset_local_config(key);
-    }
-    Ok(())
 }
 
 fn map_multi_error_code(raw: Option<&str>) -> &'static str {
@@ -379,7 +370,7 @@ pub fn check_multi_if_configured(
     }
     let insp = inspect_multi(ctx, center_initialized)?;
     let ver = probe_binary_version(MULTI_PROGRAM, insp.path.as_deref());
-    let ok = insp.on_path && insp.registered && !insp.needs_reinstall;
+    let ok = insp.on_path && insp.registered && !insp.needs_reinstall && !insp.blocked_custom;
     let check = PluginCheck {
         name: MULTI_NAME.into(),
         program: MULTI_PROGRAM.into(),

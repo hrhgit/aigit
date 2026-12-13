@@ -1,4 +1,4 @@
-//! Unified plugin program lookup (`aigit.<name>.program`, `aigit.pluginPath`, `PATH`).
+//! Unified plugin program lookup (`aigit.<name>.program`, `aigit.<name>.registered`, `aigit.pluginPath`, `PATH`).
 use super::exec::{self, InfraKind, Missing};
 use aigit_core::git::Git;
 use aigit_core::platform;
@@ -46,10 +46,13 @@ pub(crate) struct PluginPaths {
     pub(crate) warnings: Vec<PluginPathWarning>,
 }
 
-/// The configuration key under which plugin `name`'s program is written down
-/// when registered (`aigit plugin add`): `aigit.<name>.program`.
+/// Explicit program selection and automatic registration have separate owners.
 pub(super) fn program_key(name: &str) -> String {
     format!("aigit.{name}.program")
+}
+
+pub(super) fn registered_key(name: &str) -> String {
+    format!("aigit.{name}.registered")
 }
 
 /// The multi-valued configuration key listing which event kinds plugin `name`
@@ -161,14 +164,14 @@ fn find_in_dirs(dirs: &[PathBuf], program: &str) -> Option<PathBuf> {
 }
 
 /// Search `aigit.pluginPath` (in order) then `PATH` for `aigit-<name>`,
-/// bypassing any previously recorded `aigit.<name>.program` (used by `plugin add`).
+/// bypassing any previously recorded `aigit.<name>.registered` (used by `plugin add`).
 pub(super) fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
     let dirs = search_dirs_for(Some(git));
     find_in_dirs(&dirs, &format!("aigit-{name}"))
 }
 
 /// Single lookup implementation shared by `locate` and `exec::programs`:
-/// 1. `aigit.<name>.program` if recorded (missing file is reported, never falls back);
+/// 1. `aigit.<name>.program` or `aigit.<name>.registered` if set (missing file is reported, never falls back);
 /// 2. `dirs` (from `search_dirs_for`: `aigit.pluginPath` then `PATH`).
 pub(super) fn locate_with_dirs(
     git: Option<&Git>,
@@ -177,27 +180,35 @@ pub(super) fn locate_with_dirs(
 ) -> std::result::Result<PathBuf, Missing> {
     let program = format!("aigit-{name}");
     if let Some(git) = git {
-        let key = program_key(name);
-        match git.config(&key) {
-            Ok(Some(path)) => {
-                let path = PathBuf::from(path);
-                if path.is_file() {
-                    return Ok(path);
+        for (key, explicit) in [(program_key(name), true), (registered_key(name), false)] {
+            match git.config(&key) {
+                Ok(Some(path)) => {
+                    let path = PathBuf::from(path);
+                    if path.is_file() {
+                        return Ok(path);
+                    }
+                    return Err(Missing {
+                        kind: InfraKind::NotFound,
+                        message: if explicit {
+                            format!(
+                                "配置 {key} 的程序 {} 不在了，请修复路径或移除该配置",
+                                path.display()
+                            )
+                        } else {
+                            format!(
+                                "登记时记下的程序 {} 不在了（配置 {key}）：重新运行 aigit plugin add {name}，或者去掉这个配置",
+                                path.display()
+                            )
+                        },
+                    });
                 }
-                return Err(Missing {
-                    kind: InfraKind::NotFound,
-                    message: format!(
-                        "登记时记下的程序 {} 不在了（配置 {key}）：重新运行 aigit plugin add {name}，或者去掉这个配置",
-                        path.display()
-                    ),
-                });
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return Err(Missing {
-                    kind: InfraKind::BadConfig,
-                    message: format!("读不出配置 {key}：{}", e.message),
-                });
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(Missing {
+                        kind: InfraKind::BadConfig,
+                        message: format!("读不出配置 {key}：{}", e.message),
+                    });
+                }
             }
         }
     }
@@ -207,7 +218,7 @@ pub(super) fn locate_with_dirs(
     })
 }
 
-/// Where plugin `name`'s program `aigit-<name>` is: `aigit.<name>.program`,
+/// Where plugin `name`'s program `aigit-<name>` is: `aigit.<name>.program`, `aigit.<name>.registered`,
 /// else first match in `aigit.pluginPath`, else first match on `PATH`.
 pub(super) fn locate(git: Option<&Git>, name: &str) -> std::result::Result<PathBuf, Missing> {
     let dirs = search_dirs_for(git);

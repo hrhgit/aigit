@@ -242,10 +242,20 @@ pub fn set_on_event(cwd: &Path, name: &str, on: bool) -> crate::Result<Value> {
 /// 插件有 `status --json` 才登记）。登记时 aigit 记下程序在哪，以后谁来叫都找同一个。
 /// 返回 `{"ok": true, "installed": <bool>, "changed": <bool>}`。
 pub fn set_points(cwd: &Path, name: &str, points: &[&str], on: bool) -> crate::Result<Value> {
+    set_points_with(&mut command(cwd), name, points, on)
+}
+
+/// 与 `set_points` 共用登记与错误处理，允许调用方为这一次命令指定安装环境。
+pub fn set_points_with(
+    cmd: &mut Command,
+    name: &str,
+    points: &[&str],
+    on: bool,
+) -> crate::Result<Value> {
     let mut args = vec!["plugin", if on { "add" } else { "remove" }, name];
     args.extend_from_slice(points);
     args.push("--json");
-    let Some(out) = run(cwd, &args, None) else {
+    let Some(out) = output(cmd.args(&args), None) else {
         return crate::err("aigit", "没能运行 aigit");
     };
     let value: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);

@@ -48,7 +48,7 @@
 
 ## 配置（`aigit.*`）
 
-共 21 项，全部存在 git 配置里且各有默认值。其中**仅 5 项由内核读取**（`aigit.main`、`aigit.name`、`aigit.email`、`aigit.machineName`、`aigit.preLand`），其余 **16 项只由命令行读取**，内核不读：
+共 22 项，全部存在 git 配置里且各有默认值。其中**仅 5 项由内核读取**（`aigit.main`、`aigit.name`、`aigit.email`、`aigit.machineName`、`aigit.preLand`），其余 **17 项只由命令行读取**，内核不读：
 
 | 配置项 | 谁读 | 做什么 | 默认值 |
 |---|---|---|---|
@@ -66,7 +66,8 @@
 | `aigit.status` | 命令行 | `aigit status` 询问情况的插件名列表（多值） | 空 |
 | `aigit.pluginStatusTimeout` | 命令行 | `aigit status` 询问单个插件的超时秒数 | `10` |
 | `aigit.pluginPath` | 命令行 | 查找插件程序 `aigit-<名字>` 时先于 `PATH` 搜索的绝对目录列表（多值；相对路径或不存在的目录忽略并在 `aigit status` 提示一次） | 空 |
-| `aigit.<name>.program` | 命令行 | `aigit plugin add` 记下的插件程序完整路径 | 不设（依次按 `aigit.pluginPath`、`PATH` 查找） |
+| `aigit.<name>.program` | 命令行 | 用户指定的完整程序路径，自动装卸不修改 | 不设（使用自动登记） |
+| `aigit.<name>.registered` | 命令行 | `aigit plugin add` 记下的插件程序完整路径 | 不设（依次按 `aigit.pluginPath`、`PATH` 查找） |
 | `aigit.<name>.events` | 命令行 | 插件在 `on-event` 订阅的事件种类列表（多值） | 不设（收全部事件） |
 | `aigit.follow` | 命令行 | 自动跟上主干总开关（带动 `main` 分支与对空闲工作目录铺主干） | `true` |
 | `aigit.followCommand` | 命令行 | 替 aigit 把主干新内容写入工作目录的外部命令（见 `../follow.md`） | 不设 |

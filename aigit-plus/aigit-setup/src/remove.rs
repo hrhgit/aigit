@@ -216,7 +216,7 @@ fn build_remove_plan(
     targets.reverse();
     for plugin in targets {
         let installed = plugins::is_installed_any(ctx, plugin)?;
-        steps.push(make_plugin_remove_step(plugin, installed));
+        steps.push(make_plugin_remove_step(ctx, plugin, installed)?);
     }
 
     // 3. 清除 aigit-setup.* 本地配置（未指定局部 --only/--skip 时）。
@@ -358,24 +358,52 @@ fn make_dir_hook_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Planned
     })
 }
 
-fn make_plugin_remove_step(plugin: Plugin, installed: bool) -> PlannedRemove {
+fn make_plugin_remove_step(
+    ctx: &RepoContext,
+    plugin: Plugin,
+    installed: bool,
+) -> Result<PlannedRemove> {
     let name = plugin.as_str();
     let command = plugins::uninstall_command_label(plugin).to_string();
     if !installed {
-        return skip_remove(
+        return Ok(skip_remove(
             format!("uninstall:{name}"),
             "plugin_uninstall",
             name,
             command,
             "未登记，跳过",
-        );
+        ));
     }
-    let missing_bin = crate::platform::find_program(plugin.program_name()).is_none();
+    let res = crate::program::resolve(ctx.git.as_ref(), name)?;
+    let blocked_custom = res.is_blocked_custom();
+    let missing_bin = !res.can_run();
+    let (err_code, err_msg, err_hint) = if blocked_custom {
+        let (msg, hint) = res.problem_and_hint().unwrap_or_else(|| {
+            (
+                format!("自定义配置 aigit.{name}.program 指向的程序已不存在"),
+                format!("可手动运行 aigit plugin remove {name} 清理登记"),
+            )
+        });
+        (Some("config".into()), Some(msg), Some(hint))
+    } else if missing_bin {
+        (
+            Some("plugin_not_found".into()),
+            Some(format!(
+                "PATH 上找不到程序 {}，无法运行卸载命令",
+                plugin.program_name()
+            )),
+            Some(format!(
+                "如程序已卸载，可手动运行 aigit plugin remove {name} 清理登记"
+            )),
+        )
+    } else {
+        (None, None, None)
+    };
     let rec = StepRecord::simple(
         format!("uninstall:{name}"),
         "plugin_uninstall",
         name,
-        if missing_bin {
+        if missing_bin || blocked_custom {
             StepStatus::Blocked
         } else {
             StepStatus::Planned
@@ -383,22 +411,12 @@ fn make_plugin_remove_step(plugin: Plugin, installed: bool) -> PlannedRemove {
         command,
     )
     .with_affects(vec![".git/config".into()])
-    .with_error(
-        missing_bin.then(|| "plugin_not_found".into()),
-        missing_bin.then(|| {
-            format!(
-                "PATH 上找不到程序 {}，无法运行卸载命令",
-                plugin.program_name()
-            )
-        }),
-        missing_bin
-            .then(|| format!("如程序已卸载，可手动运行 aigit plugin remove {name} 清理登记")),
-    );
-    PlannedRemove {
+    .with_error(err_code, err_msg, err_hint);
+    Ok(PlannedRemove {
         record: rec,
         action: Some(RemoveAction::Plugin(plugin)),
         disclose_global: false,
-    }
+    })
 }
 
 fn make_purge_step(ctx: &RepoContext, purge: bool) -> PlannedRemove {

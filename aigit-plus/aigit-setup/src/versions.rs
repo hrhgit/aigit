@@ -1,11 +1,10 @@
 //! 检查 `aigit`、`aigit-setup` 与各插件的 `--version --json` 版本一致性。
 
-use crate::repo;
-use crate::{PROGRAM, VERSION, platform};
+use crate::{PROGRAM, VERSION, platform, program, repo};
+use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{aigit, git};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -52,33 +51,65 @@ pub struct VersionSummary {
 
 pub fn probe_aigit_version() -> ProgramVersion {
     let on_path = repo::find_aigit_on_path();
-    let query_path = on_path.clone().or_else(|| {
-        std::env::var_os("AIGIT_EXE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-    });
+    let query_path = program::find_runnable_aigit();
     let mut ver = probe_binary_version("aigit", query_path.as_deref());
     ver.on_path = on_path.is_some();
-    ver.path = on_path.map(|p| p.display().to_string());
+    ver.path = query_path.map(|p| p.display().to_string());
     ver
 }
 
 pub fn own_setup_version() -> ProgramVersion {
     let on_path = platform::find_program(PROGRAM);
-    let path = on_path
-        .clone()
-        .or_else(|| std::env::current_exe().ok().map(platform::strip_verbatim))
-        .map(|p| p.display().to_string());
+    let path = on_path.clone().or_else(program::self_exe);
+    own_setup_version_at(on_path.is_some(), path)
+}
+
+/// 按命令行实际分派规则探测 `aigit-setup` 版本：若显式路径或自动登记指向其他程序或已删路径，
+/// 探测该实际分派对象（避免用本进程版本掩盖旧登记）；指向当前进程自身时直接返回自身版本。
+pub fn probe_setup_version(git: Option<&Git>) -> ProgramVersion {
+    let Ok(res) = program::resolve(git, crate::NAME) else {
+        return own_setup_version();
+    };
+    let Some(eff) = res.effective else {
+        return probe_binary_version(PROGRAM, None);
+    };
+    if program::self_exe().is_some_and(|me| platform::same_path(&eff, &me)) {
+        let on_path = platform::find_program(PROGRAM).is_some();
+        return own_setup_version_at(on_path, Some(eff));
+    }
+    probe_binary_version(PROGRAM, Some(&eff))
+}
+
+fn own_setup_version_at(on_path: bool, path: Option<PathBuf>) -> ProgramVersion {
     let info = aigit_plugin_kit::version::Info::current(PROGRAM, VERSION);
     ProgramVersion {
         program: PROGRAM.into(),
-        on_path: on_path.is_some(),
-        path,
+        on_path,
+        path: path.map(|p| p.display().to_string()),
         version: Some(info.version.into()),
         commit: Some(info.commit.into()),
         status: VersionStatus::Ok,
     }
+}
+
+fn run_version_json(bin: &Path) -> Option<Value> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["--version", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in git::LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    for var in aigit::HOOK_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    let text = std::str::from_utf8(&out.stdout).ok()?.trim();
+    if !text.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<Value>(text).ok()
 }
 
 /// 调用 `<program> --version --json` 解析版本；不支持 JSON 版本输出的程序按“版本未知”返回，不报错。
@@ -93,22 +124,7 @@ pub fn probe_binary_version(program: &str, path: Option<&Path>) -> ProgramVersio
             status: VersionStatus::Missing,
         };
     };
-    let mut cmd = Command::new(bin);
-    cmd.args(["--version", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for var in git::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
-    for var in aigit::HOOK_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    let parsed = cmd
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_version_json(&o.stdout));
+    let parsed = run_version_json(bin).and_then(|val| parse_version_value(&val));
     match parsed {
         Some((version, commit)) => ProgramVersion {
             program: program.into(),
@@ -136,6 +152,10 @@ pub fn parse_version_json(stdout: &[u8]) -> Option<(String, Option<String>)> {
         return None;
     }
     let val: Value = serde_json::from_str(text).ok()?;
+    parse_version_value(&val)
+}
+
+fn parse_version_value(val: &Value) -> Option<(String, Option<String>)> {
     let version = val.get("version")?.as_str()?.trim();
     if version.is_empty() {
         return None;
@@ -155,13 +175,19 @@ pub fn summarize_versions(
     plugins: Vec<ProgramVersion>,
 ) -> VersionSummary {
     let mut unknown = Vec::new();
-    let mut known: Vec<(&str, &str)> = Vec::new();
+    let mut known: Vec<(&str, &str, Option<&str>)> = Vec::new();
     for item in std::iter::once(&aigit)
         .chain(std::iter::once(&setup))
         .chain(plugins.iter())
     {
         match (item.status, item.version.as_deref()) {
-            (VersionStatus::Ok, Some(v)) => known.push((item.program.as_str(), v)),
+            (VersionStatus::Ok, Some(v)) => {
+                known.push((
+                    item.program.as_str(),
+                    v,
+                    usable_commit(item.commit.as_deref()),
+                ));
+            }
             (VersionStatus::Unknown, _) => unknown.push(item.program.clone()),
             _ => {}
         }
@@ -169,18 +195,31 @@ pub fn summarize_versions(
     let expected = aigit
         .version
         .clone()
-        .or_else(|| known.first().map(|(_, v)| (*v).to_string()));
+        .or_else(|| known.first().map(|(_, v, _)| (*v).to_string()));
+    let expected_commit = expected.as_deref().and_then(|exp| {
+        usable_commit(aigit.commit.as_deref()).or_else(|| {
+            known
+                .iter()
+                .find(|(_, v, _)| *v == exp)
+                .and_then(|(_, _, c)| *c)
+        })
+    });
     let mut mismatches = Vec::new();
-    let distinct: BTreeSet<&str> = known.iter().map(|(_, v)| *v).collect();
-    if distinct.len() > 1
-        && let Some(ref exp) = expected
-    {
-        for (prog, ver) in &known {
-            if *ver != exp.as_str() {
+    if let Some(ref exp) = expected {
+        for &(prog, ver, commit) in &known {
+            if ver != exp.as_str() {
                 mismatches.push(VersionMismatch {
-                    program: (*prog).into(),
-                    version: (*ver).into(),
+                    program: prog.into(),
+                    version: ver.into(),
                     expected: exp.clone(),
+                });
+            } else if let (Some(exp_c), Some(cur_c)) = (expected_commit, commit)
+                && !same_commit(exp_c, cur_c)
+            {
+                mismatches.push(VersionMismatch {
+                    program: prog.into(),
+                    version: format!("{ver} ({cur_c})"),
+                    expected: format!("{exp} ({exp_c})"),
                 });
             }
         }
@@ -194,6 +233,23 @@ pub fn summarize_versions(
         mismatches,
         unknown,
     }
+}
+
+fn usable_commit(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+}
+
+fn same_commit(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let hex_only = |s: &str| s.len() >= 7 && s.bytes().all(|ch| ch.is_ascii_hexdigit());
+    if !hex_only(a) || !hex_only(b) {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long[..short.len()].eq_ignore_ascii_case(short)
 }
 
 #[cfg(test)]
@@ -240,5 +296,35 @@ mod tests {
         assert!(!bad_sum.consistent);
         assert_eq!(bad_sum.mismatches.len(), 1);
         assert_eq!(bad_sum.mismatches[0].program, "aigit-setup");
+    }
+
+    #[test]
+    fn summarize_versions_flags_commit_mismatch_and_allows_missing_or_prefix_commit() {
+        let mk = |prog: &str, commit: Option<&str>| ProgramVersion {
+            program: prog.into(),
+            on_path: true,
+            path: Some(format!("/bin/{prog}")),
+            version: Some("0.3.0".into()),
+            commit: commit.map(str::to_string),
+            status: VersionStatus::Ok,
+        };
+        let mismatch = summarize_versions(
+            mk("aigit", Some("6106a12d")),
+            mk("aigit-setup", Some("f743b07c")),
+            vec![mk("aigit-agent", Some("f743b07c"))],
+        );
+        assert!(!mismatch.consistent);
+        assert_eq!(mismatch.mismatches.len(), 2);
+
+        let ok_prefix_and_none = summarize_versions(
+            mk("aigit", Some("6106a12d7")),
+            mk("aigit-setup", Some("6106a12d")),
+            vec![mk("aigit-agent", None), mk("aigit-test", Some("unknown"))],
+        );
+        assert!(
+            ok_prefix_and_none.consistent,
+            "{:?}",
+            ok_prefix_and_none.mismatches
+        );
     }
 }

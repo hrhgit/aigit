@@ -2,8 +2,9 @@
 //! （顶层 `installed` 布尔字段）与插件来往，不为单个插件开特例。
 
 use crate::config::Plugin;
+use crate::program;
 use crate::repo::{RepoContext, extract_error_message, map_error_code};
-use crate::{Error, Result, err, platform};
+use crate::{Error, Result};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde_json::Value;
@@ -19,6 +20,8 @@ pub struct PluginInspection {
     pub registered: bool,
     pub missing_points: Vec<String>,
     pub needs_reinstall: bool,
+    pub blocked_custom: bool,
+    pub refresh_note: Option<String>,
     pub problem: Option<String>,
     pub hint: Option<String>,
     /// 最近一次 `aigit <插件> status --json` 的原始返回（供后续提示复用，避免重复调用）。
@@ -56,35 +59,35 @@ pub fn uninstall_command_label(plugin: Plugin) -> &'static str {
     }
 }
 
-/// 只读检查一个插件在当前仓库的安装与 PATH 状态：统一调
+/// 只读检查一个插件在当前仓库的安装与程序登记状态：统一调
 /// `aigit <插件> status --json` 读顶层 `installed`（插件只读 `status` 不会写盘）。
 pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginInspection> {
     let program = plugin.program_name();
-    let path = platform::find_program(program);
-    let on_path = path.is_some();
+    let res = program::resolve(ctx.git.as_ref(), plugin.as_str())?;
+    let on_path = res.can_run();
+    let (problem, hint) = match res.problem_and_hint() {
+        Some((p, h)) => (Some(p), Some(h)),
+        None => (None, None),
+    };
     let mut insp = PluginInspection {
         plugin,
         program,
         on_path,
-        path,
+        path: res.effective.clone(),
         registered: false,
         missing_points: Vec::new(),
-        needs_reinstall: false,
-        problem: None,
-        hint: None,
+        needs_reinstall: res.needs_refresh(),
+        blocked_custom: res.is_blocked_custom(),
+        refresh_note: res.refresh_note(),
+        problem,
+        hint,
         status: None,
     };
-    if !on_path {
-        insp.problem = Some(format!("PATH 上找不到程序 {program}"));
-        insp.hint = Some("确认已完整安装 aigit-plus 并且其 bin 目录在 PATH 里".into());
-    }
-    let Some(git) = &ctx.git else {
+    if ctx.git.is_none() {
         return Ok(insp);
-    };
+    }
 
-    check_recorded_program(git, plugin.as_str(), &mut insp)?;
-
-    if on_path && !insp.needs_reinstall {
+    if on_path && !insp.needs_reinstall && !insp.blocked_custom {
         match query_status(ctx.aigit_cwd(), plugin) {
             StatusQuery::Ok(val) => {
                 insp.registered = val["installed"] == true;
@@ -131,53 +134,23 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginInspect
     Ok(insp)
 }
 
-/// 检查 `aigit.<name>.program` 是否指向已失效路径；若失效且 PATH 上已有新程序，标记需要重装修复。
-fn check_recorded_program(git: &Git, name: &str, insp: &mut PluginInspection) -> Result<()> {
-    let key = format!("aigit.{name}.program");
-    if let Some(recorded) = git.config(&key)?.filter(|s| !s.trim().is_empty())
-        && !Path::new(&recorded).is_file()
-    {
-        if insp.on_path {
-            insp.needs_reinstall = true;
-            if insp.problem.is_none() {
-                insp.problem = Some(format!(
-                    "配置 {key} 指向的程序已不存在（{recorded}），需要重跑 setup 更新路径"
-                ));
-                insp.hint = Some("运行 aigit setup 更新登记的程序路径".into());
-            }
-        } else if insp.problem.is_none() {
-            insp.problem = Some(format!("登记的程序路径已不存在：{recorded}"));
-            insp.hint = Some("重新安装 aigit-plus 并重跑 aigit setup".into());
-        }
-    }
-    Ok(())
-}
-
 /// 查询某个插件现在是否已安装（供 `--remove` 与角色切换清理用）：
-/// 统一走 `aigit <插件> status --json` 的顶层 `installed`；仅在二进制缺失时退回查通用登记点，
+/// 统一走 `aigit <插件> status --json` 的顶层 `installed`；仅在登记失效或二进制缺失时退回查通用登记点，
 /// 防止程序已被删时静默跳过卸载提示。
 pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
     let Some(git) = &ctx.git else {
         return Ok(false);
     };
-    if platform::find_program(plugin.program_name()).is_some() {
-        let mut stale = false;
-        let key = format!("aigit.{}.program", plugin.as_str());
-        if let Some(recorded) = git.config(&key)?.filter(|s| !s.trim().is_empty())
-            && !Path::new(&recorded).is_file()
-        {
-            stale = true;
-        }
-        if !stale {
-            match query_status(ctx.aigit_cwd(), plugin) {
-                StatusQuery::Ok(val) => {
-                    if val["installed"] == true || val["registration"]["any"] == true {
-                        return Ok(true);
-                    }
+    let res = program::resolve(Some(git), plugin.as_str())?;
+    if res.is_healthy_binding() {
+        match query_status(ctx.aigit_cwd(), plugin) {
+            StatusQuery::Ok(val) => {
+                if val["installed"] == true || val["registration"]["any"] == true {
+                    return Ok(true);
                 }
-                StatusQuery::NotInitialized => return Ok(false),
-                StatusQuery::Failed(_) => {}
             }
+            StatusQuery::NotInitialized => return Ok(false),
+            StatusQuery::Failed(_) => {}
         }
     }
     let name = plugin.as_str();
@@ -188,7 +161,9 @@ pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
 
 /// 查询单个插件的 `status --json`（只读）。
 pub fn query_plugin_status(ctx: &RepoContext, plugin: Plugin) -> Option<Value> {
-    if ctx.git.is_none() || platform::find_program(plugin.program_name()).is_none() {
+    let git = ctx.git.as_ref()?;
+    let res = program::resolve(Some(git), plugin.as_str()).ok()?;
+    if !res.is_healthy_binding() {
         return None;
     }
     match query_status(ctx.aigit_cwd(), plugin) {
@@ -198,45 +173,29 @@ pub fn query_plugin_status(ctx: &RepoContext, plugin: Plugin) -> Option<Value> {
 }
 
 /// 执行单个插件的安装：统一调 `aigit <插件> install --json`。
-pub fn install_plugin(
-    ctx: &RepoContext,
-    plugin: Plugin,
-    insp: &PluginInspection,
-) -> Result<PluginActionOutcome> {
-    if !insp.on_path {
-        return err(
-            "plugin_not_found",
-            format!("PATH 上找不到程序 {}", plugin.program_name()),
-        );
-    }
-    let cwd = ctx.aigit_cwd();
-    if let Some(git) = &ctx.git {
-        clear_stale_recorded_program(git, plugin.as_str())?;
-    }
-    let val = run_aigit_checked(cwd, &[plugin.as_str(), "install", "--json"])?;
-    Ok(PluginActionOutcome {
-        changed: val["changed"] == true,
-        note: None,
-    })
+pub fn install_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActionOutcome> {
+    change_plugin(ctx, plugin, "install")
 }
 
-/// 执行单个插件的卸载：统一调 `aigit <插件> uninstall --json`。
 pub fn uninstall_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActionOutcome> {
-    if platform::find_program(plugin.program_name()).is_none() {
-        return err(
-            "plugin_not_found",
-            format!(
-                "PATH 上找不到程序 {}，无法运行卸载命令",
-                plugin.program_name()
-            ),
-        );
+    change_plugin(ctx, plugin, "uninstall")
+}
+
+fn change_plugin(ctx: &RepoContext, plugin: Plugin, action: &str) -> Result<PluginActionOutcome> {
+    let res = program::resolve(ctx.git.as_ref(), plugin.as_str())?;
+    let out = res.run_plugin(ctx.aigit_cwd(), &[action, "--json"])?;
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if !out.status.success() || val["ok"] != true {
+        let code = map_error_code(val["error"].as_str());
+        let fallback = format!("{} {action} 失败", res.program);
+        return Err(Error::new(
+            code,
+            extract_error_message(&val, &out.stderr, &fallback),
+        ));
     }
-    if let Some(git) = &ctx.git {
-        clear_stale_recorded_program(git, plugin.as_str())?;
-    }
-    let val = run_aigit_checked(ctx.aigit_cwd(), &[plugin.as_str(), "uninstall", "--json"])?;
+    let refreshed = action == "install" && res.commit_install(ctx.git.as_ref())?;
     Ok(PluginActionOutcome {
-        changed: val["changed"] == true,
+        changed: refreshed || val["changed"] == true,
         note: None,
     })
 }
@@ -261,31 +220,6 @@ fn query_status(cwd: &Path, plugin: Plugin) -> StatusQuery {
     }
     let fallback = format!("aigit {} status 失败", plugin.as_str());
     StatusQuery::Failed(extract_error_message(&val, &out.stderr, &fallback))
-}
-
-/// 若本地 `aigit.<name>.program` 指着已删掉的路径，清掉它以便 `aigit` 从 PATH 找到现存程序。
-fn clear_stale_recorded_program(git: &Git, name: &str) -> Result<()> {
-    let key = format!("aigit.{name}.program");
-    if let Some(recorded) = git.config_local(&key)?.filter(|s| !s.trim().is_empty())
-        && !Path::new(&recorded).is_file()
-    {
-        let _ = git.unset_local_config(&key);
-    }
-    Ok(())
-}
-
-fn run_aigit_checked(cwd: &Path, args: &[&str]) -> Result<Value> {
-    let Some(out) = aigit::run(cwd, args, None) else {
-        return err("aigit_not_found", "无法运行 aigit：请确认 aigit 在 PATH 中");
-    };
-    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    if out.status.success() && val["ok"] != false {
-        return Ok(val);
-    }
-    let code = map_error_code(val["error"].as_str());
-    let fallback = format!("aigit {} 失败", args.join(" "));
-    let msg = extract_error_message(&val, &out.stderr, &fallback);
-    Err(Error::new(code, msg))
 }
 
 fn has_point(git: &Git, key: &str, name: &str) -> Result<bool> {

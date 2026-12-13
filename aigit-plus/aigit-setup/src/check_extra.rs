@@ -7,7 +7,7 @@ use crate::ext_hosts_steps;
 use crate::notices::HostSummary;
 use crate::repo::{self, RepoContext};
 use crate::steps::StepRecord;
-use crate::versions::{own_setup_version, probe_aigit_version, summarize_versions};
+use crate::versions::{probe_aigit_version, probe_setup_version, summarize_versions};
 use std::path::Path;
 
 /// 没接好的额外宿主写进问题清单。
@@ -61,7 +61,11 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
     note_problems(&hosts, &mut problems);
     let mut summary = HostSummary::default();
     add_to_summary(&hosts, &mut summary);
-    let versions = summarize_versions(probe_aigit_version(), own_setup_version(), Vec::new());
+    let versions = summarize_versions(
+        probe_aigit_version(),
+        probe_setup_version(ctx.git.as_ref()),
+        Vec::new(),
+    );
     Ok(CheckReport {
         ok: hosts.iter().all(|h| h.ok),
         mode: "check",
@@ -76,6 +80,8 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
         versions,
         problems,
         dir_hook_registered: None,
+        dir_hook_problem: None,
+        dir_hook_hint: None,
         generated: None,
         exclude: None,
         unclaimed: Vec::new(),

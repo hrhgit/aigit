@@ -4,9 +4,8 @@
 //! 选程序、调适配器、文件归属都归底座和子插件；这里只负责“传哪些目录、哪些宿主”和“回答可不可信”。
 //! 没有登记时不起底座进程，原有流程和开销不变。
 
-use crate::config::Plugin;
 use crate::hosts::Host;
-use crate::{Error, Result, err, platform};
+use crate::{Error, Result, err, program};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde::{Deserialize, Serialize};
@@ -239,12 +238,12 @@ impl Batch {
 /// 调一次底座。底座整体出错（找不到、旧版不支持、回答不合协议）返回 `Err`；
 /// 某家失败只记在那家的结果里，其他家的结果照样返回。
 pub fn call(c: &Call) -> Result<Batch> {
-    let program = platform::find_program(Plugin::Agent.program_name()).ok_or_else(|| {
-        Error::new(
-            "plugin_not_found",
-            "PATH 上找不到程序 aigit-agent，无法接入额外宿主",
-        )
-    })?;
+    call_with_git(c, None)
+}
+
+/// 同 [`call`]，结合仓库配置识别 `aigit.agent.program` 自定义覆盖、`aigit.pluginPath` 与本安装目录。
+pub fn call_with_git(c: &Call, git: Option<&Git>) -> Result<Batch> {
+    let program = program::resolve_agent_for_extra_hosts(git)?;
     let dirs: Vec<String> = c.dirs.iter().map(|d| d.display().to_string()).collect();
     let input = serde_json::to_vec(&Request {
         version: VERSION,
