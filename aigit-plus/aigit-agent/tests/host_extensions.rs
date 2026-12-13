@@ -169,7 +169,8 @@ fn one_batch_per_step_preserves_directories_and_removes_only_the_selected_host()
         assert_eq!(
             out.json,
             json!({"version":1,"ok":true,"hosts":[{
-                "id":"demo","ok":true,"message":"done","items":expected["items"]
+                "id":"demo","ok":true,"message":"done","items":expected["items"],
+                "scopes":["project"]
             }]})
         );
         for step in steps {
@@ -329,6 +330,7 @@ fn preflight_rejects_incomplete_or_incompatible_replies_before_writing() {
         ("/id", json!("different")),
         ("/ok", json!(false)),
         ("/scopes", json!(["global"])),
+        ("/scopes", json!(["project", "unknown"])),
         ("/scopes", json!([{"project":null}])),
         ("/wake", json!({"can_wake":false})),
         ("/wake", json!([true, false])),
@@ -342,6 +344,17 @@ fn preflight_rejects_incomplete_or_incompatible_replies_before_writing() {
     ] {
         let mut bad = reply(&req, "placeholder", false, true);
         *bad.pointer_mut(field).unwrap() = value;
+        examples.push(bad);
+    }
+    for bad_affects in [
+        json!(null),
+        json!("path"),
+        json!([""]),
+        json!(["a\0b"]),
+        json!([1]),
+    ] {
+        let mut bad = reply(&req, "placeholder", false, true);
+        bad["affects"] = bad_affects;
         examples.push(bad);
     }
     for field in ["dir", "installed", "changed", "message"] {
@@ -379,9 +392,11 @@ fn global_scope_requires_both_request_and_declaration_and_pairs_each_original_di
     failed_host(&setup(&repo, req.clone()), 0, "demo");
     assert!(!demo.with_extension("1.in").exists());
     before["scopes"] = json!(["project", "global"]);
+    before["affects"] = json!(["/tmp/cfg.json", "/tmp/cfg.json"]);
     script(&demo, 1, "", &before);
     let mut after = reply(&req, "demo", true, true);
     after["scopes"] = json!(["global", "project"]);
+    after["affects"] = json!(["/tmp/cfg.json", "/tmp/cfg.json"]);
     after["items"][0]["changed"] = json!(false);
     let expected = after["items"].clone();
     after["items"].as_array_mut().unwrap().reverse();
@@ -389,6 +404,8 @@ fn global_scope_requires_both_request_and_declaration_and_pairs_each_original_di
     let out = setup(&repo, req);
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(out.json["hosts"][0]["items"], expected);
+    assert_eq!(out.json["hosts"][0]["scopes"], json!(["global", "project"]));
+    assert_eq!(out.json["hosts"][0]["affects"], json!(["/tmp/cfg.json"]));
     assert_eq!(recorded(&demo, 1)["scope"], "global");
     assert_eq!(recorded(&demo, 2)["scope"], "global");
 }

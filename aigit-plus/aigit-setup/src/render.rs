@@ -52,10 +52,7 @@ pub fn render_run(r: &RunReport) -> String {
 
     for step in &r.steps {
         lines.push(render_step(step));
-        if step.status == StepStatus::Planned
-            && !step.affects.is_empty()
-            && matches!(r.mode, RunMode::DryRun | RunMode::RemoveDryRun)
-        {
+        if should_render_affects(r, step) {
             lines.push(format!("    影响：{}", step.affects.join("、")));
         }
         if let Some(msg) = &step.message {
@@ -76,6 +73,21 @@ pub fn render_run(r: &RunReport) -> String {
 
     lines.push(render_summary(r));
     lines.join("\n")
+}
+
+fn should_render_affects(r: &RunReport, step: &StepRecord) -> bool {
+    if step.affects.is_empty() {
+        return false;
+    }
+    match r.mode {
+        RunMode::DryRun | RunMode::RemoveDryRun => step.status == StepStatus::Planned,
+        RunMode::Setup | RunMode::Remove => {
+            r.global
+                && step.id == "extra-hosts"
+                && step.changed
+                && matches!(step.status, StepStatus::Done | StepStatus::Failed)
+        }
+    }
 }
 
 fn render_step(step: &StepRecord) -> String {

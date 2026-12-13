@@ -109,15 +109,32 @@ pub struct HostResult {
     pub message: String,
     #[serde(default)]
     pub items: Vec<HostItem>,
+    /// 适配器明确声明支持的安装范围（`project` / `global`）；旧底座未返回时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    /// 适配器在本次范围下明确声明的受影响路径（可选）；旧包或旧底座未返回时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affects: Vec<String>,
 }
 
 impl HostResult {
-    fn failed(id: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn failed(id: &str, message: impl Into<String>) -> Self {
         Self {
             id: id.to_string(),
             ok: false,
             message: message.into(),
             items: Vec::new(),
+            scopes: None,
+            affects: Vec::new(),
+        }
+    }
+
+    /// 适配器是否支持项目级范围：优先看适配器明确返回的 `scopes`；
+    /// 旧底座未返回 `scopes` 时，仅当本次以 `project` 范围成功才视作支持。
+    pub fn supports_project(&self, requested: Scope) -> bool {
+        match &self.scopes {
+            Some(scopes) => scopes.iter().any(|s| s == Scope::Project.as_str()),
+            None => self.ok && requested == Scope::Project,
         }
     }
 
@@ -346,7 +363,7 @@ fn check_answer(val: &Value, code: i32, dirs: &[String], c: &Call) -> Result<Bat
         if !c.hosts.is_empty() && !c.hosts.contains(&parsed.id) {
             return Err(protocol(format!("没请求 {} 却返回了它的结果", parsed.id)));
         }
-        hosts.push(check_items(parsed, dirs, c.op));
+        hosts.push(check_items(parsed, dirs, c.op, c.scope));
     }
     for id in &c.expect {
         if !hosts.iter().any(|h| &h.id == id) {
@@ -361,14 +378,36 @@ fn check_answer(val: &Value, code: i32, dirs: &[String], c: &Call) -> Result<Bat
 }
 
 /// 成功的一家必须逐个目录给结果、顺序和原路径都对得上；执行后的状态要和操作一致
-/// （装完都接上、撤完都不在），否则按这一家失败处理，不当成功。
-fn check_items(mut h: HostResult, dirs: &[String], op: Op) -> HostResult {
+/// （装完都接上、撤完都不在），若返回了可选能力字段也逐项核对，否则按这一家失败处理。
+fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> HostResult {
     if !h.ok {
         h.items.clear();
+        h.scopes = None;
+        h.affects.clear();
         if h.message.trim().is_empty() {
             h.message = "失败，底座没有说明原因".into();
         }
         return h;
+    }
+    if let Some(scopes) = &h.scopes {
+        let valid = scopes
+            .iter()
+            .all(|s| matches!(s.as_str(), "project" | "global"));
+        if !valid || !scopes.iter().any(|s| s == scope.as_str()) {
+            return HostResult::failed(
+                &h.id,
+                format!(
+                    "底座返回的 scopes 与请求的 {} 范围不符，按失败处理",
+                    scope.as_str()
+                ),
+            );
+        }
+    }
+    if h.affects
+        .iter()
+        .any(|path| path.trim().is_empty() || path.contains('\0'))
+    {
+        return HostResult::failed(&h.id, "底座返回的 affects 含有无效路径，按失败处理");
     }
     let same = h.items.len() == dirs.len() && h.items.iter().zip(dirs).all(|(i, d)| &i.dir == d);
     if !same {
@@ -430,118 +469,5 @@ pub fn describe(h: &HostResult, op: Op) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn call(op: Op, hosts: &[&str], expect: &[&str]) -> Call {
-        Call {
-            op,
-            scope: Scope::Project,
-            dirs: vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")],
-            hosts: hosts.iter().map(|s| s.to_string()).collect(),
-            expect: expect.iter().map(|s| s.to_string()).collect(),
-            cwd: PathBuf::from("/w/a"),
-        }
-    }
-
-    fn dirs() -> Vec<String> {
-        vec!["/w/a".into(), "/w/b".into()]
-    }
-
-    fn item(dir: &str, installed: bool, changed: bool) -> Value {
-        json!({"dir": dir, "installed": installed, "changed": changed, "message": ""})
-    }
-
-    fn host(id: &str, items: Vec<Value>) -> Value {
-        json!({"id": id, "ok": true, "message": "", "items": items})
-    }
-
-    #[test]
-    fn ids_follow_the_protocol_and_skip_builtin_names() {
-        assert!(validate_id("demo").is_ok());
-        assert!(validate_id("a1-b").is_ok());
-        assert!(validate_id(&format!("a{}", "b".repeat(47))).is_ok());
-        for bad in ["", "Demo", "1a", "-a", "a_b", "a.b", "claude", "dsh"] {
-            assert!(validate_id(bad).is_err(), "{bad}");
-        }
-        assert!(validate_id(&format!("a{}", "b".repeat(48))).is_err());
-    }
-
-    #[test]
-    fn old_or_foreign_output_is_unsupported() {
-        for out in [&b""[..], b"usage: aigit-agent", b"[]", b"{\"ok\":true}"] {
-            let e = parse_answer(out, b"error: unrecognized subcommand", 2).unwrap_err();
-            assert_eq!(e.code, "host_setup_unsupported", "{out:?}");
-        }
-        let e = parse_answer(br#"{"version":2,"ok":true,"hosts":[]}"#, b"", 0).unwrap_err();
-        assert_eq!(e.code, "host_setup_unsupported");
-    }
-
-    #[test]
-    fn exit_code_must_match_ok() {
-        let c = call(Op::Install, &[], &[]);
-        let ok = json!({"version": 1, "ok": true, "hosts": []});
-        assert_eq!(
-            check_answer(&ok, 1, &dirs(), &c).unwrap_err().code,
-            "host_setup_protocol"
-        );
-        let failed = json!({"version": 1, "ok": false, "message": "no repo", "hosts": []});
-        let e = check_answer(&failed, 1, &dirs(), &c).unwrap_err();
-        assert_eq!(e.code, "host_setup_failed");
-        assert!(e.message.contains("no repo"));
-        let silent = json!({"version": 1, "ok": false,
-            "hosts": [host("demo", vec![item("/w/a", true, false), item("/w/b", true, false)])]});
-        assert_eq!(
-            check_answer(&silent, 1, &dirs(), &c).unwrap_err().code,
-            "host_setup_protocol"
-        );
-    }
-
-    #[test]
-    fn per_host_problems_fail_only_that_host() {
-        let c = call(Op::Install, &[], &["demo", "gone", "short", "half"]);
-        let val = json!({"version": 1, "ok": true, "hosts": [
-            host("demo", vec![item("/w/a", true, true), item("/w/b", true, false)]),
-            host("short", vec![item("/w/a", true, true)]),
-            host("half", vec![item("/w/a", true, true), item("/w/b", false, false)]),
-        ]});
-        let batch = check_answer(&val, 0, &dirs(), &c).unwrap();
-        let by = |id: &str| batch.hosts.iter().find(|h| h.id == id).unwrap();
-        assert!(by("demo").ok && by("demo").any_changed());
-        assert!(!by("gone").ok, "missing expected host is a failure");
-        assert!(!by("short").ok && by("short").items.is_empty());
-        assert!(!by("half").ok && by("half").message.contains("/w/b"));
-        assert!(!batch.ok());
-    }
-
-    #[test]
-    fn duplicate_or_unrequested_hosts_are_protocol_errors() {
-        let both = vec![item("/w/a", true, false), item("/w/b", true, false)];
-        let dup = json!({"version": 1, "ok": true,
-            "hosts": [host("demo", both.clone()), host("demo", both.clone())]});
-        let c = call(Op::Check, &[], &[]);
-        assert_eq!(
-            check_answer(&dup, 0, &dirs(), &c).unwrap_err().code,
-            "host_setup_protocol"
-        );
-        let extra = json!({"version": 1, "ok": true,
-            "hosts": [host("demo", both.clone()), host("other", both)]});
-        let only = call(Op::Check, &["demo"], &["demo"]);
-        assert_eq!(
-            check_answer(&extra, 0, &dirs(), &only).unwrap_err().code,
-            "host_setup_protocol"
-        );
-    }
-
-    #[test]
-    fn remove_must_leave_nothing_installed() {
-        let c = call(Op::Remove, &["demo"], &["demo"]);
-        let val = json!({"version": 1, "ok": true,
-            "hosts": [host("demo", vec![item("/w/a", false, true), item("/w/b", true, false)])]});
-        let batch = check_answer(&val, 0, &dirs(), &c).unwrap();
-        assert!(!batch.ok());
-        let plan = call(Op::RemovePlan, &["demo"], &["demo"]);
-        assert!(check_answer(&val, 0, &dirs(), &plan).unwrap().ok());
-    }
-}
+#[path = "ext_hosts_tests.rs"]
+mod tests;

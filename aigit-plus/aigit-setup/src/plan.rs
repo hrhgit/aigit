@@ -95,7 +95,14 @@ struct ExecutionEffects {
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup`。
 pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunReport> {
     if let Some(id) = &opts.host {
-        return ext_hosts_steps::run_single(&opts.start, id, opts.global, false, opts.dry_run);
+        return ext_hosts_steps::run_single(
+            &opts.start,
+            id,
+            opts.global,
+            false,
+            opts.dry_run,
+            emit,
+        );
     }
     let mut ctx = RepoContext::inspect(&opts.start)?;
     let saved = SavedConfig::load(ctx.git.as_ref())?;
@@ -344,7 +351,7 @@ fn add_agent_steps(
         steps.push(PlannedStep {
             record: ext.record,
             action: ext.call.map(Action::ExtraHosts),
-            disclose_global: false,
+            disclose_global: global,
         });
     }
     Ok((workdirs, scan))

@@ -39,6 +39,8 @@ struct Reply {
     items: Vec<Item>,
     scopes: BTreeSet<String>,
     wake: WakeCapabilities,
+    #[serde(default)]
+    affects: Vec<String>,
 }
 
 /// The CLI always emits a single v1 envelope, including for malformed requests.
@@ -101,10 +103,7 @@ fn dispatch(input: impl Read, args: &[String]) -> Result<Value, String> {
     };
     let slots: Vec<_> = ids.into_iter().map(|id| (id, OnceLock::new())).collect();
     for_each_parallel(&slots, |(id, slot)| {
-        let result = match req.run(&cwd, &registry, id) {
-            Ok(reply) => json!({"id":id, "ok":true, "message":reply.message, "items":reply.items}),
-            Err(message) => json!({"id":id, "ok":false, "message":message, "items":[]}),
-        };
+        let result = host_entry(id, req.run(&cwd, &registry, id));
         slot.set(result).expect("one result per host");
     });
     let hosts: Vec<_> = slots
@@ -113,6 +112,25 @@ fn dispatch(input: impl Read, args: &[String]) -> Result<Value, String> {
         .collect();
     let ok = hosts.iter().all(|host| host["ok"] == true);
     Ok(json!({"version":VERSION, "ok":ok, "hosts":hosts}))
+}
+
+fn host_entry(id: &str, result: Result<Reply, String>) -> Value {
+    match result {
+        Ok(reply) => {
+            let mut entry = json!({
+                "id": id,
+                "ok": true,
+                "message": reply.message,
+                "items": reply.items,
+                "scopes": reply.scopes,
+            });
+            if !reply.affects.is_empty() {
+                entry["affects"] = json!(reply.affects);
+            }
+            entry
+        }
+        Err(message) => json!({"id": id, "ok": false, "message": message, "items": []}),
+    }
 }
 
 impl Request {
@@ -182,9 +200,27 @@ impl Request {
                 "宿主响应的 version 或 id 不匹配，期望 v{VERSION} 和 {id}"
             ));
         }
+        if !reply
+            .scopes
+            .iter()
+            .all(|s| matches!(s.as_str(), "project" | "global"))
+        {
+            return Err("scopes 只允许包含 project 或 global".into());
+        }
         if !reply.scopes.contains(&self.scope) {
             return Err(format!("宿主未声明支持 {} 范围", self.scope));
         }
+        if reply
+            .affects
+            .iter()
+            .any(|entry| entry.trim().is_empty() || entry.contains('\0'))
+        {
+            return Err("affects 中每项必须是非空字符串且不含空字节".into());
+        }
+        let mut seen_affects = BTreeSet::new();
+        reply
+            .affects
+            .retain(|entry| seen_affects.insert(entry.clone()));
         if reply.items.len() != self.dirs.len() {
             return Err("宿主返回的 items 数量与 dirs 不符".into());
         }

@@ -13,6 +13,8 @@ use aigit_plugin_kit::git::Git;
 use std::path::{Path, PathBuf};
 
 const STEP_ID: &str = "extra-hosts";
+const GLOBAL_PRE_RUN_AFFECTS: &str =
+    "由外部宿主适配器自行管理（具体路径以适配器返回为准，可先用 --dry-run 预览）";
 
 /// 规划好的额外宿主一步：预演时已经问过底座（`call` 为空），实跑时留着这次调用。
 pub(crate) struct ExtStep {
@@ -87,14 +89,25 @@ pub(crate) fn plan_step(
         cwd: ctx.aigit_cwd().to_path_buf(),
     };
     if !dry_run {
+        if scope == Scope::Global {
+            rec.affects = vec![GLOBAL_PRE_RUN_AFFECTS.into()];
+        }
         return Ok(Some(ExtStep {
             record: rec,
             call: Some(call),
         }));
     }
-    match ext_hosts::call(&call) {
+    apply_dry_run(&mut rec, &call, op, scope, remove);
+    Ok(Some(ExtStep {
+        record: rec,
+        call: None,
+    }))
+}
+
+fn apply_dry_run(rec: &mut StepRecord, call: &Call, op: Op, scope: Scope, remove: bool) {
+    match ext_hosts::call(call) {
         Ok(batch) => {
-            let failure = fill_record(&mut rec, &batch, op, remove);
+            let failure = fill_record(rec, &batch, op, scope, remove);
             rec.status = if let Some((e, hint)) = failure {
                 rec.error = Some(e.code.into_owned());
                 rec.message = Some(e.message);
@@ -108,15 +121,12 @@ pub(crate) fn plan_step(
         }
         Err(e) => {
             rec.status = StepStatus::Blocked;
-            rec.hint = base_hint(&e, remove);
+            rec.affects.clear();
+            rec.hint = base_hint(&e, scope, remove);
             rec.error = Some(e.code.into_owned());
             rec.message = Some(e.message);
         }
     }
-    Ok(Some(ExtStep {
-        record: rec,
-        call: None,
-    }))
 }
 
 /// 实跑这一步：结果逐家写进步骤记录；有一家失败就整步失败，其他家的结果照样留下
@@ -127,8 +137,10 @@ pub(crate) fn execute(
     rec: &mut StepRecord,
 ) -> std::result::Result<(bool, Option<String>), (Error, Option<String>)> {
     let remove = call.op == Op::Remove;
+    let scope = call.scope;
     let batch = ext_hosts::call(call).map_err(|e| {
-        let hint = base_hint(&e, remove);
+        rec.affects.clear();
+        let hint = base_hint(&e, scope, remove);
         (e, hint)
     })?;
     if let Some(git) = &ctx.git {
@@ -139,7 +151,7 @@ pub(crate) fn execute(
         }
     }
     let changed = batch.hosts.iter().any(HostResult::any_changed);
-    if let Some(failure) = fill_record(rec, &batch, call.op, remove) {
+    if let Some(failure) = fill_record(rec, &batch, call.op, scope, remove) {
         rec.changed = changed;
         return Err(failure);
     }
@@ -151,6 +163,7 @@ fn fill_record(
     rec: &mut StepRecord,
     batch: &Batch,
     op: Op,
+    scope: Scope,
     remove: bool,
 ) -> Option<(Error, Option<String>)> {
     let parts: Vec<String> = batch
@@ -159,6 +172,7 @@ fn fill_record(
         .map(|h| ext_hosts::describe(h, op))
         .collect();
     rec.note = (!parts.is_empty()).then(|| parts.join("；"));
+    rec.affects = step_affects(batch, scope);
     rec.extra_hosts = batch.hosts.clone();
     if batch.ok() {
         return None;
@@ -169,12 +183,64 @@ fn fill_record(
         .map(|h| format!("额外宿主 {}：{}", h.id, h.message))
         .collect::<Vec<_>>()
         .join("；");
-    let hint = failure_hint(&failed, op, remove);
+    let hint = failure_hint(&failed, op, scope, remove);
     Some((Error::new("extra_host_failed", msg), Some(hint)))
 }
 
-fn failure_hint(failed: &[&HostResult], op: Op, remove: bool) -> String {
-    let verb = if remove { "setup --remove" } else { "setup" };
+/// 汇总步骤的影响范围：优先使用适配器明确声明的 `affects`；
+/// `--global` 下未返回路径的旧包/旧底座只如实说明范围，不凭空捏造路径。
+fn step_affects(batch: &Batch, scope: Scope) -> Vec<String> {
+    let ok_hosts: Vec<&HostResult> = batch.hosts.iter().filter(|h| h.ok).collect();
+    if ok_hosts.is_empty() {
+        return Vec::new();
+    }
+    let changed: Vec<&HostResult> = ok_hosts
+        .iter()
+        .copied()
+        .filter(|h| h.any_changed())
+        .collect();
+    let active = if changed.is_empty() {
+        &ok_hosts
+    } else {
+        &changed
+    };
+    let multi = batch.hosts.len() > 1;
+    let mut out = Vec::new();
+    for h in active {
+        if !h.affects.is_empty() {
+            for path in &h.affects {
+                let entry = if multi {
+                    format!("{}：{path}", h.id)
+                } else {
+                    path.clone()
+                };
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+        } else if scope == Scope::Global {
+            let entry = if multi {
+                format!("{}：用户全局配置（未声明具体路径）", h.id)
+            } else {
+                format!("用户全局配置（{} 未声明具体路径）", h.id)
+            };
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn setup_cmd(remove: bool, scope: Scope) -> &'static str {
+    match (remove, scope) {
+        (false, Scope::Project) => "setup",
+        (false, Scope::Global) => "setup --global",
+        (true, Scope::Project) => "setup --remove",
+        (true, Scope::Global) => "setup --remove --global",
+    }
+}
+
+fn failure_hint(failed: &[&HostResult], op: Op, scope: Scope, remove: bool) -> String {
+    let verb = setup_cmd(remove, scope);
     let mut valid_ids: Vec<&str> = Vec::new();
     let mut builtin_ids: Vec<&str> = Vec::new();
     let mut has_invalid = false;
@@ -227,21 +293,18 @@ fn invalid_config_fix(builtin_ids: &[&str], has_invalid: bool) -> String {
     }
 }
 
-fn check_hint_for_id(id: &str, missing_only: bool) -> String {
+fn check_hint_for_id(id: &str, scope: Scope, missing_only: bool) -> String {
+    let verb = setup_cmd(false, scope);
     match ext_hosts::classify_id(id) {
-        IdKind::Valid if missing_only => format!("运行 aigit setup --host {id} 补齐"),
-        IdKind::Valid => format!("按说明修好后运行 aigit setup --host {id}"),
-        IdKind::Builtin => format!("{}，再运行 aigit setup", invalid_config_fix(&[id], false)),
-        IdKind::Invalid => format!("{}，再运行 aigit setup", invalid_config_fix(&[], true)),
+        IdKind::Valid if missing_only => format!("运行 aigit {verb} --host {id} 补齐"),
+        IdKind::Valid => format!("按说明修好后运行 aigit {verb} --host {id}"),
+        IdKind::Builtin => format!("{}，再运行 aigit {verb}", invalid_config_fix(&[id], false)),
+        IdKind::Invalid => format!("{}，再运行 aigit {verb}", invalid_config_fix(&[], true)),
     }
 }
 
-fn base_hint(e: &Error, remove: bool) -> Option<String> {
-    let rerun = if remove {
-        "aigit setup --remove"
-    } else {
-        "aigit setup"
-    };
+fn base_hint(e: &Error, scope: Scope, remove: bool) -> Option<String> {
+    let rerun = format!("aigit {}", setup_cmd(remove, scope));
     match e.code.as_ref() {
         "plugin_not_found" => hint_for_error("plugin_not_found", None, config::Role::Local),
         "host_setup_unsupported" | "host_setup_protocol" => Some(format!(
@@ -258,6 +321,7 @@ pub fn run_single(
     global: bool,
     remove: bool,
     dry_run: bool,
+    emit: &mut dyn FnMut(&str),
 ) -> Result<RunReport> {
     let ctx = RepoContext::inspect(start)?;
     let Some(git) = &ctx.git else {
@@ -278,13 +342,26 @@ pub fn run_single(
     let dirs = repo::list_workdirs(&ctx);
     let step = plan_step(&ctx, &dirs, global, remove, dry_run, Some(id))?
         .expect("指定 --host 时总有这一步");
-    finish_single(&mut report, step, &ctx);
+    finish_single(&mut report, step, &ctx, global, emit);
     Ok(report)
 }
 
-fn finish_single(report: &mut RunReport, step: ExtStep, ctx: &RepoContext) {
+fn finish_single(
+    report: &mut RunReport,
+    step: ExtStep,
+    ctx: &RepoContext,
+    global: bool,
+    emit: &mut dyn FnMut(&str),
+) {
     let mut rec = step.record;
     if let Some(call) = step.call {
+        if global && !rec.affects.is_empty() {
+            emit(&format!(
+                "即将修改用户全局配置（{}）：{}",
+                rec.target,
+                rec.affects.join("、")
+            ));
+        }
         match execute(&call, ctx, &mut rec) {
             Ok((changed, _)) => {
                 rec.status = StepStatus::Done;
@@ -334,12 +411,7 @@ pub(crate) fn check(
         Ok(batch) => batch.hosts,
         Err(e) => expect
             .iter()
-            .map(|id| HostResult {
-                id: id.clone(),
-                ok: false,
-                message: e.message.clone(),
-                items: Vec::new(),
-            })
+            .map(|id| HostResult::failed(id, e.message.clone()))
             .collect(),
     };
     Ok(results.iter().map(|h| host_check(git, h, scope)).collect())
@@ -371,12 +443,12 @@ fn host_check(git: &Git, h: &HostResult, scope: Scope) -> HostCheck {
     let (problem, hint) = if !h.ok {
         (
             Some(h.message.clone()),
-            Some(check_hint_for_id(&h.id, false)),
+            Some(check_hint_for_id(&h.id, scope, false)),
         )
     } else if !installed {
         (
             Some(format!("尚未接入：{}", missing.join("、"))),
-            Some(check_hint_for_id(&h.id, true)),
+            Some(check_hint_for_id(&h.id, scope, true)),
         )
     } else {
         (None, None)
@@ -385,7 +457,7 @@ fn host_check(git: &Git, h: &HostResult, scope: Scope) -> HostCheck {
         name: h.id.clone(),
         program,
         package: None,
-        supports_project: scope == Scope::Project,
+        supports_project: h.supports_project(scope),
         installed,
         scope: if installed {
             Some(scope.as_str().into())
@@ -435,69 +507,5 @@ pub(crate) fn connect_dirs(git: &Git, dirs: &[PathBuf]) -> Result<Vec<(String, O
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn failed_host(id: &str, msg: &str) -> HostResult {
-        HostResult {
-            id: id.to_string(),
-            ok: false,
-            message: msg.to_string(),
-            items: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn failure_and_check_hints_never_emit_impossible_host_command_for_invalid_or_builtin_ids() {
-        let valid = failed_host("sixth", "missing binary");
-        let h_valid = failure_hint(&[&valid], Op::Install, false);
-        assert!(h_valid.contains("aigit setup --host sixth"), "{h_valid}");
-        let h_valid_rm = failure_hint(&[&valid], Op::Remove, true);
-        assert!(
-            h_valid_rm.contains("aigit setup --remove --host sixth"),
-            "{h_valid_rm}"
-        );
-
-        let bad = failed_host("Demo", "invalid id");
-        let empty = failed_host("", "empty id");
-        let builtin = failed_host("claude", "builtin host");
-        for (hosts, op, remove, expect_cmd) in [
-            (vec![&bad], Op::Plan, false, "aigit setup"),
-            (vec![&empty], Op::Install, false, "aigit setup"),
-            (vec![&builtin], Op::RemovePlan, true, "aigit setup --remove"),
-            (vec![&bad, &builtin], Op::Install, false, "aigit setup"),
-            (vec![&valid, &bad], Op::Install, false, "aigit setup"),
-            (
-                vec![&valid, &builtin],
-                Op::Remove,
-                true,
-                "aigit setup --remove",
-            ),
-        ] {
-            let hint = failure_hint(&hosts, op, remove);
-            assert!(!hint.contains("--host"), "impossible command in: {hint}");
-            assert!(hint.contains(expect_cmd), "missing {expect_cmd} in: {hint}");
-        }
-
-        assert_eq!(
-            check_hint_for_id("sixth", false),
-            "按说明修好后运行 aigit setup --host sixth"
-        );
-        assert_eq!(
-            check_hint_for_id("sixth", true),
-            "运行 aigit setup --host sixth 补齐"
-        );
-        for id in ["Demo", "", "-bad", "a b", "claude", "codex", "agy", "dsh"] {
-            for missing_only in [false, true] {
-                let hint = check_hint_for_id(id, missing_only);
-                assert!(!hint.contains("--host"), "id={id:?}: {hint}");
-                assert!(hint.contains("aigit setup"), "id={id:?}: {hint}");
-            }
-        }
-        let claude_hint = check_hint_for_id("claude", false);
-        assert!(
-            claude_hint.contains("aigit-agent.host.claude.path"),
-            "{claude_hint}"
-        );
-    }
-}
+#[path = "ext_hosts_steps_tests.rs"]
+mod tests;

@@ -35,16 +35,17 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 
 - 回答不是协议 JSON（旧版底座不认 `host setup`、输出别的东西），或 `version` 不是 1：错误码为 `host_setup_unsupported`，要升级 `aigit-agent`。
 - 顶层 `ok` 和退出码必须一致（`ok:true` 时退出码为 0）。顶层报失败却没有哪一家失败，或同一家出现两次，或返回了没请求的宿主，错误码为 `host_setup_protocol`。顶层失败且 `hosts` 为空时，错误码为 `host_setup_failed`，并带上底座给的说明。
-- 每家单独算：成功的一家必须给出 `items`，和请求的 `dirs` 一一对应，顺序相同、路径原样不变。`install` 后每个目录都要 `installed:true`，`remove` 后都要 `installed:false`。对不上的、登记了却没返回结果的，都记成这一家失败，别家照常。
+- 每家单独算：成功的一家必须给出 `items`，和请求的 `dirs` 一一对应，顺序相同、路径原样不变。`install` 后每个目录都要 `installed:true`，`remove` 后都要 `installed:false`。若底座返回了可选的 `scopes`（仅允许 `project`/`global` 且须包含本次请求范围）或 `affects`（每项须为非空、无空字节的字符串），一并核对；旧版底座省略这两个字段时保持兼容。对不上的、登记了却没返回结果的，都记成这一家失败，别家照常。
 - 只读的 `plan`、`remove_plan` 里，`changed` 表示“将改变”，`installed` 是当前状态。
 
 ## 步骤与 JSON
 
-- 安装、预演、卸载各多一步，`id` 为 `extra-hosts`，`kind` 为 `extra_hosts`（卸载时为 `extra_hosts_uninstall`）。这一步的 `extra_hosts[]` 照原样列出每家的结果（`id`、`ok`、`message`、`items[]`），`note` 是一行一家的汇总。
+- 安装、预演、卸载各多一步，`id` 为 `extra-hosts`，`kind` 为 `extra_hosts`（卸载时为 `extra_hosts_uninstall`）。这一步的 `extra_hosts[]` 照原样列出每家的结果（`id`、`ok`、`message`、`items[]`，以及适配器/底座返回时的可选字段 `scopes`、`affects`），`note` 是一行一家的汇总。
+- 影响范围披露（`steps[].affects` 与终端输出）：优先使用适配器明确声明的 `affects` 路径（多宿主时按 `<id>：<路径>` 标注）。加 `--global` 实跑安装或卸载（含 `--host <id>`）时，调用底座前会先在终端明示 `即将修改用户全局配置（…）：由外部宿主适配器自行管理（具体路径以适配器返回为准，可先用 --dry-run 预览）`，执行后若有实际改动也在步骤下方渲染 `影响：…`；`--global` 预演（`--dry-run` / `--remove --dry-run`）在计划变更时渲染 `影响：…` 且严格只读。未返回 `affects` 的旧包或旧底座在 `--global` 下只如实写明 `用户全局配置（<id> 未声明具体路径）`（多宿主为 `<id>：用户全局配置（未声明具体路径）`），绝不凭空捏造路径。
 - 预演时，有将改变的项记 `planned`，没有就记 `skip`；任何一家失败或底座整体出错记 `blocked`，命令退出 1。实跑时，成功记 `done`，`changed` 为是否有目录实际改变。
-- 一家失败时，这一步和整个命令都失败，错误码为 `extra_host_failed`，`message` 列出失败的各家及原因；失败项全为合法额外宿主时，`hint` 给出 `aigit setup --host <id>`（卸载时为 `--remove --host <id>`）逐家重跑命令；若包含非法或与内置宿主同名的登记，则提示先在本地 git 配置里移除或改名登记再重跑 `aigit setup`（或 `--remove`），不拼不可执行的 `--host` 命令（`--check` 同理）。其他家的结果仍在 `extra_hosts[]` 里，已经做了的改动计入 `changed`。
+- 一家失败时，这一步和整个命令都失败，错误码为 `extra_host_failed`，`message` 列出失败的各家及原因；失败项全为合法额外宿主时，`hint` 给出 `aigit setup [--global] --host <id>`（卸载时为 `--remove [--global] --host <id>`）逐家重跑命令；若包含非法或与内置宿主同名的登记，则提示先在本地 git 配置里移除或改名登记再重跑 `aigit setup`（或 `--remove`，加 `--global` 时保留 `--global`），不拼不可执行的 `--host` 命令（`--check` 同理）。其他家的结果仍在 `extra_hosts[]` 里，已经做了的改动计入 `changed`。
 - 安装时这一步排在内置宿主、`exclude`、`aigit.generated` 和生成物清单之后，它失败不会挡住内置宿主。卸载时它紧跟在内置宿主之后、撤插件之前。照 `setup` 遇错即停的规矩，后面的步骤记为 `not_run`，修好后重跑同一条命令补齐。
-- `--check` 时每家是 `hosts[]` 里的一项，比内置宿主多一个 `external: true`：`program` 是登记的路径，`dirs[]` 和 `missing_dirs[]` 来自底座的 `items`。没接全或底座出错都计入 `problems`，`ok` 为假。宿主汇总把接全的放进 `connected`，其余放进 `incomplete`。
+- `--check` 时每家是 `hosts[]` 里的一项，比内置宿主多一个 `external: true`：`program` 是登记的路径，`dirs[]` 和 `missing_dirs[]` 来自底座的 `items`。`supports_project` 严格以适配器返回的 `scopes` 是否包含 `project` 为准（旧版底座未返回 `scopes` 时，仅当本次以 `project` 范围成功才为 `true`，失败或 `--global` 下为 `false`，不会把仅支持全局的宿主误报为 `supports_project: true`）。没接全或底座出错都计入 `problems`，`ok` 为假。宿主汇总把接全的放进 `connected`，其余放进 `incomplete`。
 
 ## 只处理一家：`--host <id>`
 
@@ -62,4 +63,4 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 
 ## 测试
 
-`aigit-plus/aigit-setup/tests/extra_hosts.rs` 用假底座测试以下情形：无登记时不起底座、按 `--host` 拒绝；一条命令预演零写入、安装幂等、检查；部分失败及逐家重跑；从关联工作树运行覆盖主检出、跳过已删除目录与纯裸仓行为；非法/内置 id 失败提示不拼不可执行的 `--host` 命令；旧底座、非协议输出、`ok` 与退出码矛盾、目录对不上；`--remove --host` 只撤一家，整套 `--remove` 撤全部；`dir_connected` 接新目录、失败警报及重跑清除。协议核对、提示和目录枚举的单元测试分别在 `src/ext_hosts.rs`、`src/ext_hosts_steps.rs`、`src/repo.rs`。
+`aigit-plus/aigit-setup/tests/extra_hosts.rs` 用假底座测试以下情形：无登记时不起底座、按 `--host` 拒绝；一条命令预演零写入、安装幂等、检查；部分失败及逐家重跑；从关联工作树运行覆盖主检出、跳过已删除目录与纯裸仓行为；非法/内置 id 失败提示不拼不可执行的 `--host` 命令；旧底座、非协议输出、`ok` 与退出码矛盾、目录对不上；`--remove --host` 只撤一家，整套 `--remove` 撤全部；`dir_connected` 接新目录、失败警报及重跑清除。`aigit-plus/aigit-setup/tests/extra_hosts_scope.rs` 使用真实 `aigit`、`aigit-setup`、`aigit-agent` 与独立宿主适配程序黑盒测试仅支持全局、已支持项目级（含双范围）及未返回 `affects` 的旧包，验证 `supports_project`、拒绝不支持范围且不隐式切全局、`--global` 预演只读与影响范围披露。协议核对、提示、影响范围汇总与目录枚举的单元测试分别在 `src/ext_hosts.rs`、`src/ext_hosts_steps.rs`、`src/repo.rs`。

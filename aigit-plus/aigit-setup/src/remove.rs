@@ -59,7 +59,7 @@ pub(crate) struct PlannedRemove {
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup --remove`。
 pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunReport> {
     if let Some(id) = &opts.host {
-        return ext_hosts_steps::run_single(&opts.start, id, opts.global, true, opts.dry_run);
+        return ext_hosts_steps::run_single(&opts.start, id, opts.global, true, opts.dry_run, emit);
     }
     let ctx = RepoContext::inspect(&opts.start)?;
     let Some(git) = ctx.git.as_ref() else {
@@ -182,7 +182,7 @@ fn build_remove_plan(
             steps.push(PlannedRemove {
                 record: ext.record,
                 action: ext.call.map(RemoveAction::ExtraHosts),
-                disclose_global: false,
+                disclose_global: opts.global,
             });
         }
         if !ctx.bare {
