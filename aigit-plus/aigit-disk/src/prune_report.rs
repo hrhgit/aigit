@@ -1,6 +1,7 @@
 //! `aigit disk prune` 的固定 JSON 结构与中文文字渲染。
 
 use crate::format_bytes;
+use crate::owned::Unproven;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -10,6 +11,8 @@ pub const REASON_OPEN_CHANGE: &str = "open_change";
 pub const REASON_DIRTY: &str = "dirty";
 pub const REASON_NOT_IN_TRUNK: &str = "not_in_trunk";
 pub const REASON_OTHER_IGNORED: &str = "other_ignored";
+/// 挡住回收的被忽略文件全是缺少安全依据的生成物（见 `owned`）。
+pub const REASON_GENERATED_UNPROVEN: &str = "generated_unproven";
 pub const REASON_REMOVE_FAILED: &str = "remove_failed";
 
 /// `prune` 对单个工作目录的结论与结果（固定 JSON 字段）。
@@ -33,6 +36,9 @@ pub struct PruneDirEntry {
     pub pids: Vec<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// `ignored` 里缺少安全依据的生成物及原因（`unrecorded` / `changed` / `not_file`）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unproven: Vec<Unproven>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
 }
@@ -56,6 +62,7 @@ impl PruneDirEntry {
             written: None,
             pids: Vec::new(),
             ignored: Vec::new(),
+            unproven: Vec::new(),
             change: None,
         }
     }
@@ -78,6 +85,7 @@ impl PruneDirEntry {
             written,
             pids: Vec::new(),
             ignored: Vec::new(),
+            unproven: Vec::new(),
             change: None,
         }
     }
@@ -102,6 +110,7 @@ impl PruneDirEntry {
             written: Some(written),
             pids: Vec::new(),
             ignored: Vec::new(),
+            unproven: Vec::new(),
             change: None,
         }
     }
@@ -214,14 +223,31 @@ pub fn render_report_with_verbose(r: &PruneReport, verbose: bool) -> String {
     lines.join("\n")
 }
 
-/// 把挡住 `prune` 的被忽略文件列表拼成简短的一句话（最多列 10 项）。
-pub fn format_ignored_list(paths: &[String]) -> String {
+/// 把挡住 `prune` 的被忽略文件列表拼成简短的一句话（最多列 10 项）；缺依据的生成物注明原因。
+pub fn format_ignored_list(paths: &[String], unproven: &[Unproven]) -> String {
     const LIMIT: usize = 10;
-    if paths.len() <= LIMIT {
-        format!("存在其它被忽略文件：{}", paths.join("、"))
+    let show = |p: &String| match unproven.iter().find(|u| &u.path == p) {
+        Some(u) => format!("{p}（{}）", unproven_label(u.why)),
+        None => p.clone(),
+    };
+    let head: Vec<String> = paths.iter().take(LIMIT).map(show).collect();
+    let lead = if !paths.is_empty() && paths.len() == unproven.len() {
+        "生成物缺少安全依据"
     } else {
-        let head = paths[..LIMIT].join("、");
-        format!("存在其它被忽略文件：{head} 等共 {} 项", paths.len())
+        "存在其它被忽略文件"
+    };
+    if paths.len() <= LIMIT {
+        format!("{lead}：{}", head.join("、"))
+    } else {
+        format!("{lead}：{} 等共 {} 项", head.join("、"), paths.len())
+    }
+}
+
+fn unproven_label(why: &str) -> &'static str {
+    match why {
+        "changed" => "装好后被改过",
+        "not_file" => "不是普通文件",
+        _ => "没有生成物清单记录",
     }
 }
 

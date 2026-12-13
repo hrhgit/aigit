@@ -320,6 +320,19 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
             lines.push("    怎么修：运行 aigit setup 补齐".into());
         }
     }
+    if let Some(ex) = &r.exclude {
+        let list = if ex.expected.is_empty() {
+            "无".to_string()
+        } else {
+            ex.expected.join("、")
+        };
+        if ex.ok {
+            lines.push(format!("  [正常] 忽略规则（info/exclude）：{list}"));
+        } else {
+            lines.push(format!("  [不一致] 忽略规则（info/exclude）：应为 {list}"));
+            lines.push("    怎么修：运行 aigit setup 更新".into());
+        }
+    }
 }
 
 fn render_check_versions(r: &CheckReport, lines: &mut Vec<String>) {

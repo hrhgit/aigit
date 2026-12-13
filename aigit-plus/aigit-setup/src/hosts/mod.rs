@@ -372,9 +372,9 @@ pub fn has_orphan_agy_project(repo_root: Option<&Path>) -> bool {
     repo_root.is_some_and(|root| agy::project_dir(root).exists())
 }
 
-/// 清理仓库里残留的项目级 agy 插件目录（无需 `agy` 二进制）。
+/// 清理仓库里残留的项目级 agy 插件目录（无需 `agy` 二进制；只删清单证明归属的文件）。
 pub fn remove_orphan_agy_project(repo_root: &Path) -> Result<bool> {
-    agy::remove_project(repo_root)
+    agy::remove_project(repo_root).map(|r| r.changed)
 }
 
 /// 一条宿主子命令的输出。

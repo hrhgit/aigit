@@ -2,6 +2,7 @@
 //! 新建目录事件钩子、版本一致性（`--version --json`）与未配测试命令提示。
 
 use crate::Result;
+use crate::check_paths::{ExcludeCheck, PathCheck, UnclaimedFile, check_paths};
 use crate::config::{self, Plugin, Role, SavedConfig};
 use crate::generated::{self, GeneratedCheck};
 use crate::hosts::{self, HostInspection, HostProbed};
@@ -97,6 +98,12 @@ pub struct CheckReport {
     pub dir_hook_registered: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generated: Option<GeneratedCheck>,
+    /// `info/exclude` 标记块是否与路径计划一致（项目级、非裸仓库且管 `agent` 时才有）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<ExcludeCheck>,
+    /// 没被生成物清单认领的宿主文件（卸载和回收都不会删）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unclaimed: Vec<UnclaimedFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_summary: Option<HostSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -142,8 +149,13 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         notices.push(n);
     }
 
-    let (host_checks, dir_hook_registered, generated, host_summary) =
-        check_hosts_and_dir_hook(&ctx, &resolved, opts.global, &mut problems)?;
+    let HostBundle {
+        hosts: host_checks,
+        dir_hook_registered,
+        generated,
+        host_summary,
+        paths,
+    } = check_hosts_and_dir_hook(&ctx, &resolved, opts.global, &mut problems, &mut notices)?;
 
     let versions = summarize_versions(aigit_ver, setup_ver, plugin_versions);
     if !versions.consistent {
@@ -160,6 +172,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         && versions.consistent
         && dir_hook_registered.unwrap_or(true)
         && generated.as_ref().is_none_or(|g| g.ok)
+        && paths.exclude.as_ref().is_none_or(|e| e.ok)
         && plugin_checks.iter().all(|p| p.ok)
         && host_checks.iter().all(|h| h.ok);
 
@@ -178,6 +191,8 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         problems,
         dir_hook_registered,
         generated,
+        exclude: paths.exclude,
+        unclaimed: paths.unclaimed,
         host_summary,
         notices,
     })
@@ -226,42 +241,35 @@ fn check_plugins(
     Ok((plugin_checks, plugin_versions, test_status))
 }
 
-type HostCheckBundle = (
-    Vec<HostCheck>,
-    Option<bool>,
-    Option<GeneratedCheck>,
-    Option<HostSummary>,
-);
+struct HostBundle {
+    hosts: Vec<HostCheck>,
+    dir_hook_registered: Option<bool>,
+    generated: Option<GeneratedCheck>,
+    host_summary: Option<HostSummary>,
+    paths: PathCheck,
+}
 
 fn check_hosts_and_dir_hook(
     ctx: &RepoContext,
     resolved: &config::ResolvedConfig,
     global: bool,
     problems: &mut Vec<String>,
-) -> Result<HostCheckBundle> {
-    if !resolved.plugins.contains(&Plugin::Agent) {
-        return Ok((Vec::new(), None, None, None));
-    }
-    let dir_hook_registered = if !ctx.bare {
-        let reg = match &ctx.git {
-            Some(git) => Some(on_event::check_registration(git)?),
-            None => None,
-        };
-        let ok = reg.as_ref().is_some_and(|r| r.complete);
-        if !ok {
-            let detail = reg
-                .as_ref()
-                .filter(|r| !r.missing.is_empty())
-                .map(|r| format!("缺少 {}", r.missing.join("、")))
-                .unwrap_or_else(on_event::register_keys_text);
-            problems.push(format!(
-                "aigit-setup 未完整登记（{detail}；新建工作目录不会自动接入宿主 hook）"
-            ));
-        }
-        Some(ok)
-    } else {
-        None
+    notices: &mut Vec<String>,
+) -> Result<HostBundle> {
+    let no_paths = || PathCheck {
+        exclude: None,
+        unclaimed: Vec::new(),
     };
+    if !resolved.plugins.contains(&Plugin::Agent) {
+        return Ok(HostBundle {
+            hosts: Vec::new(),
+            dir_hook_registered: None,
+            generated: None,
+            host_summary: None,
+            paths: no_paths(),
+        });
+    }
+    let dir_hook_registered = check_dir_hook(ctx, problems)?;
     let workdirs = repo::list_workdirs(ctx);
     let scan = hosts::scan_all(
         &workdirs,
@@ -319,12 +327,41 @@ fn check_hosts_and_dir_hook(
         None
     };
     let host_summary = Some(notices::summarize_hosts_from_scan(&scan, &workdirs, global));
-    Ok((
-        host_checks,
+    let paths = if global {
+        no_paths()
+    } else {
+        check_paths(ctx, resolved, &scan, &workdirs, problems, notices)?
+    };
+    Ok(HostBundle {
+        hosts: host_checks,
         dir_hook_registered,
-        generated_check,
+        generated: generated_check,
         host_summary,
-    ))
+        paths,
+    })
+}
+
+/// 非裸仓库时核对 `setup` 自己的 `dir_connected` 登记是否完整。
+fn check_dir_hook(ctx: &RepoContext, problems: &mut Vec<String>) -> Result<Option<bool>> {
+    if ctx.bare {
+        return Ok(None);
+    }
+    let reg = match &ctx.git {
+        Some(git) => Some(on_event::check_registration(git)?),
+        None => None,
+    };
+    let ok = reg.as_ref().is_some_and(|r| r.complete);
+    if !ok {
+        let detail = reg
+            .as_ref()
+            .filter(|r| !r.missing.is_empty())
+            .map(|r| format!("缺少 {}", r.missing.join("、")))
+            .unwrap_or_else(on_event::register_keys_text);
+        problems.push(format!(
+            "aigit-setup 未完整登记（{detail}；新建工作目录不会自动接入宿主 hook）"
+        ));
+    }
+    Ok(Some(ok))
 }
 
 fn check_one_host_from_probe(

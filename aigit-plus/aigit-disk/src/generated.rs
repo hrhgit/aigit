@@ -123,8 +123,10 @@ fn dedup_nested_generated(mut items: Vec<(String, GeneratedEntry)>) -> Vec<Gener
     out
 }
 
-/// 找出工作目录里既不是缓存也不是生成物的被忽略路径（相对工作目录根，按字典序去重）。
+/// 找出工作目录里既不是缓存也不是可删生成物的被忽略路径（相对工作目录根，按字典序去重）。
 ///
+/// `generated` 是判断过有依据可删的生成物路径（见 `owned::judge`），`drill` 是缺依据的生成物文件，
+/// 只用来让所在目录逐项报出、不整块报。
 /// 绝不跟踪软链接；完全空的被忽略目录（没有任何文件或软链接）不拦人；
 /// 包含子缓存或子生成物的被忽略目录（例如 `.claude/` 内有 `.claude/settings.json`）会下钻，
 /// 只报里面非缓存、非生成物的项（例如 `.claude/secret.json`）。
@@ -132,7 +134,8 @@ pub fn find_blocking_ignored(
     wt: &Path,
     ignored_entries: &[IgnoredEntry],
     caches: &[CacheCandidate],
-    generated: &[GeneratedEntry],
+    generated: &[PathBuf],
+    drill: &[PathBuf],
 ) -> Vec<String> {
     let mut allowed: Vec<&Path> = Vec::with_capacity(caches.len() + generated.len());
     for c in caches {
@@ -141,9 +144,14 @@ pub fn find_blocking_ignored(
         }
     }
     for g in generated {
-        allowed.push(g.abs.as_path());
+        allowed.push(g.as_path());
     }
 
+    let marks: Vec<&Path> = allowed
+        .iter()
+        .copied()
+        .chain(drill.iter().map(PathBuf::as_path))
+        .collect();
     let mut blocking = Vec::new();
     for entry in ignored_entries {
         if is_allowed(&entry.abs, &allowed) {
@@ -153,7 +161,11 @@ pub fn find_blocking_ignored(
             blocking.push(entry.rel.clone());
             continue;
         }
-        collect_blocking_in_dir(wt, &entry.abs, &entry.rel, &allowed, &mut blocking);
+        let scope = Scope {
+            allowed: &allowed,
+            marks: &marks,
+        };
+        collect_blocking_in_dir(wt, &entry.abs, &entry.rel, &scope, &mut blocking);
     }
     blocking.sort();
     blocking.dedup();
@@ -164,18 +176,25 @@ fn is_allowed(path: &Path, allowed: &[&Path]) -> bool {
     allowed.iter().any(|a| path == *a || path.starts_with(a))
 }
 
-fn has_allowed_descendant(dir: &Path, allowed: &[&Path]) -> bool {
-    allowed.iter().any(|a| a != &dir && a.starts_with(dir))
+/// 下钻时的两份清单：可删的路径，以及值得逐项报出的路径（可删的加缺依据的生成物）。
+struct Scope<'a> {
+    allowed: &'a [&'a Path],
+    marks: &'a [&'a Path],
+}
+
+fn has_marked_descendant(dir: &Path, marks: &[&Path]) -> bool {
+    marks.iter().any(|a| a != &dir && a.starts_with(dir))
 }
 
 fn collect_blocking_in_dir(
     wt: &Path,
     dir: &Path,
     rel: &str,
-    allowed: &[&Path],
+    scope: &Scope<'_>,
     out: &mut Vec<String>,
 ) {
-    if !has_allowed_descendant(dir, allowed) {
+    let allowed = scope.allowed;
+    if !has_marked_descendant(dir, scope.marks) {
         if dir_has_any_non_dir(dir) {
             out.push(format!("{rel}/"));
         }
@@ -198,7 +217,7 @@ fn collect_blocking_in_dir(
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             out.push(child_rel);
         } else {
-            collect_blocking_in_dir(wt, &child, &child_rel, allowed, out);
+            collect_blocking_in_dir(wt, &child, &child_rel, scope, out);
         }
     }
 }
@@ -277,7 +296,7 @@ mod tests {
                 is_symlink: false,
             },
         ];
-        let generated_entries = vec![
+        let generated_entries = [
             GeneratedEntry {
                 rel: ".claude/settings.json".into(),
                 abs: wt.join(".claude/settings.json"),
@@ -295,12 +314,13 @@ mod tests {
         ];
 
         // 全是生成物或空目录 -> 不拦。
-        assert!(find_blocking_ignored(&wt, &ignored, &[], &generated_entries).is_empty());
+        let allowed: Vec<PathBuf> = generated_entries.iter().map(|g| g.abs.clone()).collect();
+        assert!(find_blocking_ignored(&wt, &ignored, &[], &allowed, &[]).is_empty());
 
         // 往 .claude/ 里加一个非生成物文件 -> 只报 .claude/local.json。
         fs::write(wt.join(".claude/local.json"), "secret").unwrap();
         assert_eq!(
-            find_blocking_ignored(&wt, &ignored, &[], &generated_entries),
+            find_blocking_ignored(&wt, &ignored, &[], &allowed, &[]),
             vec![".claude/local.json"]
         );
 

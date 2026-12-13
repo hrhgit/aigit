@@ -1,169 +1,52 @@
 //! `aigit setup` + `aigit disk` 联动集成测试：
 //! `aigit setup` 装过项目级宿主 hook 的工作目录能被 `prune` 删掉；
 //! 装 hook 前就有的 `.env` 以及 `.claude/` 里非生成物文件必须挡下；
+//! 生成物只有清单、类型、内容都对得上才跟着删（手改过、旧安装没清单、多出的文件、软链接替换、
+//! 预演后又改的、同一路径换了工作目录的、安装前就有的同样内容、上层换成软链接的都留下）；
 //! `aigit disk du` 把匹配 `aigit.generated` 的生成物单列成一块报出来。
 
 mod common;
 
-use aigit_plugin_kit::testing::{TestRepo, build_bin, link_bin, write_exec};
-use common::DISK;
-use serde_json::Value;
-use std::ffi::OsString;
+use common::setup_lab::{find_dir, prune, run_setup, setup_lab};
+use serde_json::{Value, json};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::Path;
 
-const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
+const PLUGIN_ONLY: &str = "{\"enabledPlugins\":{\"aigit-agent@aigit\":true}}\n";
 
-fn cached_bins() -> &'static (PathBuf, PathBuf) {
-    static BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-    BINS.get_or_init(|| {
-        let disk = Path::new(DISK);
-        let setup = build_bin(disk, "aigit-setup", "aigit-setup");
-        let agent = build_bin(disk, "aigit-agent", "aigit-agent");
-        (setup, agent)
-    })
+fn manifest_of(repo: &aigit_plugin_kit::testing::TestRepo, wt: &Path) -> std::path::PathBuf {
+    let git_dir = repo.git(wt, &["rev-parse", "--absolute-git-dir"]);
+    Path::new(&git_dir).join("aigit-generated.json")
 }
 
-fn source_hosts_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("aigit-plus")
-        .join("aigit-agent")
-        .join("hosts")
-}
-
-fn copy_tree(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&from, &to);
-        } else {
-            fs::copy(&from, &to).unwrap();
-        }
-    }
-}
-
-fn isolated_path(own: &Path) -> OsString {
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let suffix = std::env::consts::EXE_SUFFIX;
-    let kept: Vec<PathBuf> = std::env::split_paths(&inherited)
-        .filter(|dir| {
-            let Ok(entries) = fs::read_dir(dir) else {
-                return true;
-            };
-            !entries.flatten().any(|e| {
-                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                let stem = match name.strip_suffix(suffix) {
-                    Some(s) if !suffix.is_empty() => s,
-                    _ => &name,
-                };
-                let is_aigit = stem == "aigit" || stem.starts_with("aigit-");
-                let is_host = HOST_BINS.contains(&stem);
-                (is_aigit || is_host) && e.path().is_file()
-            })
-        })
-        .collect();
-    std::env::join_paths(std::iter::once(own.to_path_buf()).chain(kept)).unwrap()
-}
-
-fn find_dir<'a>(json: &'a Value, suffix: &str) -> &'a Value {
-    json["dirs"]
+fn unproven_paths(entry: &Value) -> Vec<String> {
+    entry["unproven"]
         .as_array()
-        .expect("dirs array")
-        .iter()
-        .find(|d| d["dir"].as_str().is_some_and(|p| p.ends_with(suffix)))
-        .unwrap_or_else(|| panic!("missing dir ending with {suffix} in {json}"))
+        .into_iter()
+        .flatten()
+        .map(|u| u["path"].as_str().unwrap_or("").to_string())
+        .collect()
 }
 
 #[test]
 fn prune_deletes_setup_hooked_worktree_blocks_preexisting_env_and_du_splits_generated() {
-    let mut repo = TestRepo::new("aigit-disk-setup-it", "generated", DISK);
-    let (setup_bin, agent_bin) = cached_bins();
-    let aigit_path = repo.aigit.clone();
-    repo.link_bin(aigit_path, "aigit");
-    repo.link_bin(DISK, "aigit-disk");
-    link_bin(&repo.bin_dir, setup_bin, "aigit-setup");
-    link_bin(&repo.bin_dir, agent_bin, "aigit-agent");
-
-    let path_env = isolated_path(&repo.bin_dir);
-    repo.set_env("PATH", path_env.to_string_lossy().into_owned());
-    repo.set_env(
-        "CLAUDE_CONFIG_DIR",
-        repo.root
-            .join(".claude-home")
-            .to_string_lossy()
-            .into_owned(),
-    );
-
-    copy_tree(
-        &source_hosts_dir().join("claude"),
-        &repo.root.join("hosts/claude"),
-    );
-    copy_tree(
-        &source_hosts_dir().join("agy"),
-        &repo.root.join("hosts/agy"),
-    );
-
-    // 假 claude 与假 agy（项目级分别写 .claude/settings.json 与 .agents/plugins/aigit-agent/）。
-    write_exec(
-        repo.bin_dir.join("claude"),
-        r#"#!/bin/sh
-set -eu
-if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
-  if [ -f ".claude/settings.json" ]; then
-    printf '[{"id":"aigit-agent@aigit","scope":"project","enabled":true,"projectPath":"%s"}]\n' "$PWD"
-  else
-    printf '[]\n'
-  fi
-  exit 0
-fi
-if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
-  mkdir -p ".claude"
-  printf '{"enabledPlugins":{"aigit-agent@aigit":true}}\n' > ".claude/settings.json"
-  printf '{"outcome":"ok"}\n'
-  exit 0
-fi
-exit 1
-"#,
-    );
-    write_exec(repo.bin_dir.join("agy"), "#!/bin/sh\necho '[]'\n");
-
-    repo.write(&repo.repo, "README.md", "# demo\n");
-    repo.write(&repo.repo, ".gitignore", ".env\ntarget/\n");
-    repo.git(&repo.repo, &["add", "-A"]);
-    repo.git(&repo.repo, &["commit", "-qm", "init"]);
-    repo.init_aigit();
-
-    // 建三个工作目录：
-    // 1) wt-hook-only：只有 aigit setup 装的 hook；
-    // 2) wt-with-env：装 hook 之前就已有 .env；
-    // 3) wt-claude-extra：.claude/ 里既有生成的 settings.json，又有用户自己的 local-secret.json。
+    let repo = setup_lab("generated");
+    // 1) wt-hook-only：只有 aigit setup 装的 hook；2) wt-with-env：装 hook 前已有 .env；
+    // 3) wt-claude-extra：.claude/ 里另有用户自己的 local-secret.json。
     let wt_hook = repo.connect("wt-hook-only");
     let wt_env = repo.connect("wt-with-env");
     let wt_extra = repo.connect("wt-claude-extra");
     repo.write(&wt_env, ".env", "DB_PASS=keep-before-setup\n");
     repo.write(&wt_extra, ".claude/local-secret.json", "{\"token\":1}\n");
 
-    // 运行真实的 `aigit setup --only agent` 给所有工作目录装 hook 并写 aigit.generated。
-    let setup_out = repo.aigit_raw(&repo.repo, &["setup", "--only", "agent"], &[], None);
-    assert_eq!(
-        setup_out.code, 0,
-        "aigit setup failed: {} {}",
-        setup_out.out, setup_out.err
-    );
+    run_setup(&repo);
     assert!(wt_hook.join(".claude/settings.json").is_file());
     assert!(
         wt_hook
             .join(".agents/plugins/aigit-agent/hooks.json")
             .is_file()
     );
-    assert!(wt_env.join(".claude/settings.json").is_file());
-    assert!(wt_extra.join(".claude/settings.json").is_file());
-
+    assert!(manifest_of(&repo, &wt_hook).is_file());
     let gen_cfg = repo.git(&repo.repo, &["config", "--get-all", "aigit.generated"]);
     assert!(gen_cfg.contains(".claude/settings.json"), "{gen_cfg}");
     assert!(
@@ -171,12 +54,12 @@ exit 1
         "{gen_cfg}"
     );
 
-    // 1. `aigit disk du --json` 把生成物单列成一块，不混进其它忽略。
+    // `aigit disk du --json` 把生成物单列成一块，不混进其它忽略。
     let du = repo.aigit_plain(&repo.repo, &["disk", "du", "--json"], &[], None);
     assert_eq!(du.code, 0, "{} {}", du.out, du.err);
     assert!(
         du.json["totals"]["generated"].as_u64().unwrap() > 0,
-        "totals.generated must be > 0: {}",
+        "{}",
         du.out
     );
     let du_hook = find_dir(&du.json, "wt-hook-only");
@@ -184,55 +67,249 @@ exit 1
         du_hook["generated"]["files"].as_u64().unwrap() >= 2,
         "{du_hook}"
     );
-    assert!(
-        du_hook["generated"]["bytes"].as_u64().unwrap() > 0,
-        "{du_hook}"
-    );
-    assert_eq!(
-        du_hook["ignored"]["files"], 0,
-        "hook-only worktree must have 0 other ignored files: {du_hook}"
-    );
+    assert_eq!(du_hook["ignored"]["files"], 0, "{du_hook}");
     let du_env = find_dir(&du.json, "wt-with-env");
-    assert!(
-        du_env["generated"]["files"].as_u64().unwrap() >= 2,
-        "{du_env}"
-    );
     assert_eq!(du_env["ignored"]["files"], 1, "{du_env}");
-
-    // 文字版 du 也单列“生成物”。
     let du_txt = repo.aigit_plain(&repo.repo, &["disk", "du"], &[], None);
-    assert_eq!(du_txt.code, 0, "{} {}", du_txt.out, du_txt.err);
     assert!(du_txt.out.contains("生成物"), "{}", du_txt.out);
 
-    // 2. `aigit disk prune --expire now`：
-    //    wt-hook-only 被删；wt-with-env 因 .env 留下；wt-claude-extra 因 .claude/local-secret.json 留下。
-    let pr = repo.aigit_plain(
-        &repo.repo,
-        &["disk", "prune", "--expire", "now", "--json"],
-        &[],
-        None,
-    );
-    assert_eq!(pr.code, 0, "{} {}", pr.out, pr.err);
-
+    // `.claude/local-secret.json` 是用户自己建的未跟踪文件，git 看得见，目录不干净。
+    let pr = prune(&repo, false);
     let r_hook = find_dir(&pr.json, "wt-hook-only");
     assert_eq!(r_hook["verdict"], "prune", "{r_hook}");
     assert_eq!(r_hook["pruned"], true, "{r_hook}");
     assert!(!wt_hook.exists(), "hooked worktree must be pruned");
 
     let r_env = find_dir(&pr.json, "wt-with-env");
-    assert_eq!(r_env["verdict"], "keep", "{r_env}");
-    assert_eq!(r_env["pruned"], false, "{r_env}");
     assert_eq!(r_env["reason"], "other_ignored", "{r_env}");
-    assert_eq!(r_env["ignored"], serde_json::json!([".env"]), "{r_env}");
+    assert_eq!(r_env["ignored"], json!([".env"]), "{r_env}");
     assert_eq!(repo.read(&wt_env, ".env"), "DB_PASS=keep-before-setup\n");
 
     let r_extra = find_dir(&pr.json, "wt-claude-extra");
     assert_eq!(r_extra["verdict"], "keep", "{r_extra}");
-    assert_eq!(r_extra["reason"], "other_ignored", "{r_extra}");
-    assert_eq!(
-        r_extra["ignored"],
-        serde_json::json!([".claude/local-secret.json"]),
-        "{r_extra}"
-    );
+    assert_eq!(r_extra["reason"], "dirty", "{r_extra}");
     assert!(wt_extra.join(".claude/local-secret.json").is_file());
+}
+
+#[test]
+fn prune_keeps_unproven_generated_files_and_rechecks_after_dry_run() {
+    let repo = setup_lab("unproven");
+    let wt_pure = repo.connect("wt-pure");
+    let wt_edited = repo.connect("wt-edited");
+    let wt_legacy = repo.connect("wt-legacy");
+    let wt_extra = repo.connect("wt-agy-extra");
+    let wt_late = repo.connect("wt-late");
+    run_setup(&repo);
+    for wt in [&wt_pure, &wt_edited, &wt_legacy, &wt_extra, &wt_late] {
+        assert_eq!(repo.read(wt, ".claude/settings.json"), PLUGIN_ONLY);
+    }
+
+    // 用户在装好的配置里加了自己的设置（混写）。
+    let mixed = "{\"enabledPlugins\":{\"aigit-agent@aigit\":true},\"permissions\":{\"allow\":[\"Bash(ls)\"]}}\n";
+    repo.write(&wt_edited, ".claude/settings.json", mixed);
+    // 旧版安装：只写了 aigit.generated，没有生成物清单。
+    fs::remove_file(manifest_of(&repo, &wt_legacy)).unwrap();
+    // AGY 插件目录里多了用户自己的文件。
+    repo.write(&wt_extra, ".agents/plugins/aigit-agent/notes.md", "mine\n");
+    // 对照：用户自己声明的生成物（证据根以外）照旧按声明跟着删。
+    repo.git(
+        &repo.repo,
+        &["config", "--add", "aigit.generated", "target/"],
+    );
+    repo.write(&wt_pure, "target/out.bin", "rebuildable\n");
+
+    let dry = prune(&repo, true);
+    assert_eq!(
+        find_dir(&dry.json, "wt-pure")["verdict"],
+        "prune",
+        "{}",
+        dry.out
+    );
+    assert_eq!(
+        find_dir(&dry.json, "wt-late")["verdict"],
+        "prune",
+        "{}",
+        dry.out
+    );
+    for (name, path) in [
+        ("wt-edited", ".claude/settings.json"),
+        ("wt-legacy", ".claude/settings.json"),
+        ("wt-agy-extra", ".agents/plugins/aigit-agent/notes.md"),
+    ] {
+        let d = find_dir(&dry.json, name);
+        assert_eq!(d["verdict"], "keep", "{d}");
+        assert_eq!(d["reason"], "generated_unproven", "{d}");
+        assert!(unproven_paths(d).contains(&path.to_string()), "{d}");
+    }
+    let legacy = find_dir(&dry.json, "wt-legacy");
+    assert!(
+        unproven_paths(legacy).contains(&".agents/plugins/aigit-agent/hooks.json".to_string()),
+        "{legacy}"
+    );
+
+    // 预演说能删之后又改了：实跑必须重新核对并留下。
+    repo.write(&wt_late, ".claude/settings.json", mixed);
+
+    let pr = prune(&repo, false);
+    let pure = find_dir(&pr.json, "wt-pure");
+    assert_eq!(pure["pruned"], true, "{pure}");
+    assert!(!wt_pure.exists());
+    for name in ["wt-edited", "wt-legacy", "wt-agy-extra", "wt-late"] {
+        let d = find_dir(&pr.json, name);
+        assert_eq!(d["verdict"], "keep", "{d}");
+        assert_eq!(d["reason"], "generated_unproven", "{d}");
+    }
+    assert_eq!(repo.read(&wt_edited, ".claude/settings.json"), mixed);
+    assert_eq!(repo.read(&wt_late, ".claude/settings.json"), mixed);
+    assert_eq!(repo.read(&wt_legacy, ".claude/settings.json"), PLUGIN_ONLY);
+    assert_eq!(
+        repo.read(&wt_extra, ".agents/plugins/aigit-agent/notes.md"),
+        "mine\n"
+    );
+    // 留下的目录里生成物原样在（没有被挪走一半）。
+    assert!(
+        wt_extra
+            .join(".agents/plugins/aigit-agent/hooks.json")
+            .is_file()
+    );
+}
+
+#[test]
+fn prune_does_not_trust_another_worktree_or_a_recreated_one_at_the_same_path() {
+    let repo = setup_lab("same-path");
+    let wt_a = repo.connect("wt-a");
+    run_setup(&repo);
+    assert!(manifest_of(&repo, &wt_a).is_file());
+
+    // 同一路径换了个工作目录：旧目录强删后在原处重建，放上一模一样的内容。
+    repo.git(
+        &repo.repo,
+        &["worktree", "remove", "--force", wt_a.to_str().unwrap()],
+    );
+    repo.git(
+        &repo.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt_a.to_str().unwrap(),
+            "main",
+        ],
+    );
+    repo.write(&wt_a, ".claude/settings.json", PLUGIN_ONLY);
+    // 另一个没装过的工作目录：用户手抄了同样的文件。
+    let wt_b = repo.root.join("wt-b");
+    repo.git(
+        &repo.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt_b.to_str().unwrap(),
+            "main",
+        ],
+    );
+    repo.write(&wt_b, ".claude/settings.json", PLUGIN_ONLY);
+    // 清单被挪到别的工作目录名下也不认。
+    let main_manifest = manifest_of(&repo, &repo.repo);
+    if main_manifest.is_file() {
+        fs::copy(&main_manifest, manifest_of(&repo, &wt_b)).unwrap();
+    }
+
+    for dry_run in [true, false] {
+        let pr = prune(&repo, dry_run);
+        for name in ["wt-a", "wt-b"] {
+            let d = find_dir(&pr.json, name);
+            assert_eq!(d["verdict"], "keep", "{d}");
+            assert_eq!(d["reason"], "generated_unproven", "{d}");
+            assert_eq!(unproven_paths(d), vec![".claude/settings.json"], "{d}");
+        }
+    }
+    assert_eq!(repo.read(&wt_a, ".claude/settings.json"), PLUGIN_ONLY);
+    assert_eq!(repo.read(&wt_b, ".claude/settings.json"), PLUGIN_ONLY);
+}
+
+#[test]
+fn prune_keeps_lookalike_settings_that_existed_before_setup() {
+    let repo = setup_lab("lookalike");
+    let wt_empty = repo.connect("wt-empty");
+    let wt_same = repo.connect("wt-same");
+    let wt_fresh = repo.connect("wt-fresh");
+    // 用户自己忽略了这个配置，并且装之前就有：一份 `{}`，一份和插件写的一模一样。
+    let exclude = repo.repo.join(".git/info/exclude");
+    fs::write(&exclude, "/.claude/settings.json\n").unwrap();
+    repo.write(&wt_empty, ".claude/settings.json", "{}");
+    repo.write(&wt_same, ".claude/settings.json", PLUGIN_ONLY);
+
+    run_setup(&repo);
+    // 经过真实安装后两份都只剩插件自己的键，但没有本次从零创建的依据。
+    assert_eq!(repo.read(&wt_empty, ".claude/settings.json"), PLUGIN_ONLY);
+    for dry_run in [true, false] {
+        let pr = prune(&repo, dry_run);
+        for name in ["wt-empty", "wt-same"] {
+            let d = find_dir(&pr.json, name);
+            assert_eq!(d["reason"], "generated_unproven", "{d}");
+            let why: Vec<&str> = d["unproven"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|u| u["path"] == ".claude/settings.json")
+                .filter_map(|u| u["why"].as_str())
+                .collect();
+            assert_eq!(why, vec!["unrecorded"], "{d}");
+        }
+        assert_eq!(find_dir(&pr.json, "wt-fresh")["verdict"], "prune");
+    }
+    assert!(!wt_fresh.exists());
+    assert_eq!(repo.read(&wt_same, ".claude/settings.json"), PLUGIN_ONLY);
+    assert_eq!(repo.read(&wt_empty, ".claude/settings.json"), PLUGIN_ONLY);
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_does_not_walk_a_plugin_dir_reached_through_a_symlink() {
+    let repo = setup_lab("dirlink");
+    let wt = repo.connect("wt-dirlink");
+    run_setup(&repo);
+    // `.agents/plugins` 换成指向别处的软链接，那头是一模一样的插件文件。
+    let outside = repo.root.join("plugins-elsewhere");
+    common::setup_lab::copy_tree(&wt.join(".agents/plugins"), &outside);
+    fs::remove_dir_all(wt.join(".agents/plugins")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt.join(".agents/plugins")).unwrap();
+
+    // 软链接本身 git 看得见（目录不干净）；不论按哪条理由，都不能顺着它删那头的文件。
+    let pr = prune(&repo, false);
+    let d = find_dir(&pr.json, "wt-dirlink");
+    assert_eq!(d["verdict"], "keep", "{d}");
+    assert!(wt.join(".agents/plugins").is_symlink());
+    assert!(outside.join("aigit-agent/hooks.json").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_keeps_generated_file_replaced_by_symlink() {
+    let repo = setup_lab("symlink");
+    let wt = repo.connect("wt-link");
+    run_setup(&repo);
+    let hooks = wt.join(".agents/plugins/aigit-agent/hooks.json");
+    let outside = repo.root.join("hooks-copy.json");
+    fs::copy(&hooks, &outside).unwrap();
+    fs::remove_file(&hooks).unwrap();
+    std::os::unix::fs::symlink(&outside, &hooks).unwrap();
+
+    let pr = prune(&repo, false);
+    let d = find_dir(&pr.json, "wt-link");
+    assert_eq!(d["reason"], "generated_unproven", "{d}");
+    let why: Vec<&str> = d["unproven"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u["path"] == ".agents/plugins/aigit-agent/hooks.json")
+        .filter_map(|u| u["why"].as_str())
+        .collect();
+    assert_eq!(why, vec!["not_file"], "{d}");
+    assert!(hooks.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(outside.is_file());
 }

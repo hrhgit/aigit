@@ -5,6 +5,7 @@ use crate::config::{self, Plugin, SavedConfig};
 use crate::exclude;
 use crate::generated;
 use crate::hosts;
+use crate::owned_step;
 use crate::repo::RepoContext;
 use crate::{NAME, Result, err, platform};
 use aigit_plugin_kit::aigit::{self, Point};
@@ -179,7 +180,25 @@ pub fn run_on_event(start: &Path) -> Result<()> {
         return Ok(());
     }
 
-    if let Err(e) = exclude::apply(&git, Some(&dirs[0])) {
+    // 和 `aigit setup` 同一份路径计划：块里已有的宿主路径照留，再并上新目录要装或已有的。
+    let scan = hosts::scan_all(
+        &dirs,
+        dirs.first().map(PathBuf::as_path),
+        &resolved.dsh_profiles,
+        true,
+    );
+    let mut roots = exclude::current_roots(&git).unwrap_or_default();
+    for pat in generated::project_patterns_in_scan(&scan) {
+        if !roots.iter().any(|r| generated::same_pattern(r, &pat)) {
+            roots.push(pat);
+        }
+    }
+    let all_dirs: Vec<PathBuf> = git
+        .worktrees()
+        .map(|list| list.into_iter().map(|w| w.path).collect())
+        .unwrap_or_else(|_| dirs.clone());
+    generated::add_hosts_on_disk(&mut roots, &all_dirs);
+    if let Err(e) = exclude::apply(&git, Some(&dirs[0]), &roots) {
         let msg = format!("写入 info/exclude 失败：{}", e.message);
         record_alarm(&git.data_dir, &dirs[0], "exclude", msg.clone());
         return err("exclude", msg);
@@ -191,7 +210,7 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     apply_hosts_to_dirs(
         &git.data_dir,
         &dirs,
-        &resolved.dsh_profiles,
+        &scan,
         &mut generated_patterns,
         &mut failures,
     );
@@ -207,6 +226,14 @@ pub fn run_on_event(start: &Path) -> Result<()> {
         }
     }
 
+    if let Err(e) = owned_step::run(&dirs) {
+        let msg = format!("记生成物清单失败：{}", e.message);
+        record_alarm(&git.data_dir, &dirs[0], "owned", msg.clone());
+        failures.push(msg);
+    } else {
+        clear_alarm(&git.data_dir, &dirs[0], "owned");
+    }
+
     if !failures.is_empty() {
         return err("host_hook_failed", failures.join("；"));
     }
@@ -216,13 +243,12 @@ pub fn run_on_event(start: &Path) -> Result<()> {
 fn apply_hosts_to_dirs(
     data_dir: &Path,
     dirs: &[PathBuf],
-    dsh_profiles: &[String],
+    scan: &[hosts::HostReport],
     generated_patterns: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) {
-    let scan = hosts::scan_all(dirs, dirs.first().map(PathBuf::as_path), dsh_profiles, true);
     for (idx, dir_path) in dirs.iter().enumerate() {
-        for report in &scan {
+        for report in scan {
             let Some(probed) = &report.probe else {
                 continue;
             };

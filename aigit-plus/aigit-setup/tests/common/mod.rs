@@ -196,3 +196,61 @@ pub fn copy_tree(src: &Path, dst: &Path) {
         }
     }
 }
+
+/// 像真宿主一样的假 claude：项目级安装只往 `.claude/settings.json` 里加自己的键（保留已有用户内容），
+/// 卸载只去掉自己的键、留下 `{"enabledPlugins":{}}`。
+pub const MERGING_CLAUDE: &str = r#"#!/bin/sh
+set -eu
+f=".claude/settings.json"
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
+  if [ -f "$f" ] && grep -q '"aigit-agent@aigit":true' "$f"; then
+    printf '[{"id":"aigit-agent@aigit","scope":"project","enabled":true,"projectPath":"%s"}]\n' "$PWD"
+  else
+    printf '[]\n'
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
+  mkdir -p ".claude"
+  if [ -f "$f" ] && [ "$(cat "$f")" != "{}" ]; then
+    if ! grep -q '"aigit-agent@aigit":true' "$f"; then
+      rest=$(cat "$f"); rest=${rest#\{}
+      printf '{"enabledPlugins":{"aigit-agent@aigit":true},%s\n' "$rest" > "$f"
+    fi
+  else
+    printf '{"enabledPlugins":{"aigit-agent@aigit":true}}\n' > "$f"
+  fi
+  printf '{"outcome":"ok"}\n'
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then
+  if [ -f "$f" ]; then
+    sed 's/"aigit-agent@aigit":true//' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  fi
+  printf '{"outcome":"ok"}\n'
+  exit 0
+fi
+exit 1
+"#;
+
+/// `git check-ignore -q <rel>` 在 `dir` 里是否认为它被忽略。
+pub fn is_ignored(env: &Env, dir: &Path, rel: &str) -> bool {
+    env.repo
+        .git_try(dir, &["check-ignore", "-q", "--", rel])
+        .code
+        == 0
+}
+
+/// 某个工作目录的生成物清单路径（在它自己的 git 目录里）。
+pub fn manifest_path(env: &Env, dir: &Path) -> PathBuf {
+    let git_dir = env.repo.git(dir, &["rev-parse", "--absolute-git-dir"]);
+    PathBuf::from(git_dir).join("aigit-generated.json")
+}
+
+/// 读出 `steps[]` 里某一步的 JSON。
+pub fn step<'a>(json: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    json["steps"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["id"].as_str() == Some(id)))
+        .unwrap_or_else(|| panic!("no step {id} in {json}"))
+}

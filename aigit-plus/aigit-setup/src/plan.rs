@@ -7,10 +7,12 @@ use crate::hosts::{self, Host, HostInspection, HostReport};
 use crate::multi;
 use crate::notices;
 use crate::on_event;
+use crate::owned_step;
 use crate::parallel::map_parallel;
 use crate::plan_steps::{
     add_host_install_steps, append_stale_steps, make_config_step, make_dir_hook_step,
-    make_exclude_step, make_generated_step, make_init_step, make_plugin_install_step,
+    make_exclude_step, make_generated_step, make_init_step, make_owned_step,
+    make_plugin_install_step,
 };
 use crate::plugins;
 use crate::remote::{self, MachineNamePlan};
@@ -46,12 +48,14 @@ pub(crate) enum Action {
     SetMachineName(String),
     UninstallPlugin(Plugin),
     UnregisterDirHook,
-    RemoveExclude,
     RemoveGenerated,
     InstallPlugin(Plugin),
     RegisterDirHook,
-    ApplyExclude,
+    /// 按路径计划重写 `info/exclude` 标记块（为空即撤掉，已有文件照样保护）。
+    ApplyExclude(Vec<String>),
     ApplyGenerated(Vec<String>),
+    /// 重算这些工作目录的生成物清单。
+    RefreshOwned(Vec<PathBuf>),
     InstallHost {
         insp: Box<HostInspection>,
         target_dir: Option<PathBuf>,
@@ -248,30 +252,11 @@ fn build_setup_plan(
         steps.push(make_plugin_install_step(&insp));
     }
 
-    let mut workdirs = Vec::new();
-    let mut host_scan = Vec::new();
-    if cfg.plugins.contains(&Plugin::Agent) {
-        if !ctx.bare {
-            steps.push(make_dir_hook_step(ctx)?);
-            if !opts.global {
-                steps.push(make_exclude_step(ctx)?);
-            }
-        }
-        workdirs = repo::list_workdirs(ctx);
-        host_scan = hosts::scan_all(
-            &workdirs,
-            ctx.project_dir(),
-            &cfg.dsh_profiles,
-            !opts.global,
-        );
-        add_host_install_steps(ctx, &workdirs, &host_scan, opts.global, &mut steps);
-        if !ctx.bare
-            && !opts.global
-            && let Some(step) = make_generated_step(ctx, cfg, &host_scan)?
-        {
-            steps.push(step);
-        }
-    }
+    let (workdirs, host_scan) = if cfg.plugins.contains(&Plugin::Agent) {
+        add_agent_steps(ctx, cfg, opts.global, &mut steps)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let remote_name = remote_plan.as_ref().map(|r| r.remote_name.clone());
     if let Some(ref rp) = remote_plan {
@@ -311,6 +296,40 @@ fn build_setup_plan(
         machine_name,
         center_machine: center.machine,
     })
+}
+
+/// 管 `agent` 时的宿主相关步骤：一次扫描得出路径计划，先写精确忽略行、再装宿主 hook，
+/// 最后补 `aigit.generated` 与生成物清单。返回本次的工作目录与扫描结果。
+fn add_agent_steps(
+    ctx: &RepoContext,
+    cfg: &ResolvedConfig,
+    global: bool,
+    steps: &mut Vec<PlannedStep>,
+) -> Result<(Vec<PathBuf>, Vec<HostReport>)> {
+    let workdirs = repo::list_workdirs(ctx);
+    let scan = hosts::scan_all(&workdirs, ctx.project_dir(), &cfg.dsh_profiles, !global);
+    let project = !ctx.bare && !global;
+    if !ctx.bare {
+        steps.push(make_dir_hook_step(ctx)?);
+    }
+    if project {
+        // 先忽略要装的精确路径，再装宿主，生成物出现时就不会被当成未跟踪文件发布出去。
+        let roots = generated::project_roots(ctx, &cfg.plugins, &scan, &workdirs);
+        steps.push(make_exclude_step(ctx, roots)?);
+    }
+    add_host_install_steps(ctx, &workdirs, &scan, global, steps);
+    if project {
+        if let Some(step) = make_generated_step(ctx, cfg, &scan)? {
+            steps.push(step);
+        }
+        let installing = steps
+            .iter()
+            .any(|s| s.record.kind == "host_install" && s.record.status == StepStatus::Planned);
+        if let Some(step) = make_owned_step(&workdirs, installing) {
+            steps.push(step);
+        }
+    }
+    Ok((workdirs, scan))
 }
 
 fn finish_dry_run(report: &mut RunReport, plan: Vec<PlannedStep>) {
@@ -488,14 +507,6 @@ fn run_one_action(
             let changed = on_event::unregister(ctx).map_err(|e| (e, None))?;
             Ok((changed, None))
         }
-        Action::RemoveExclude => {
-            let git = ctx
-                .git
-                .as_ref()
-                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
-            let changed = exclude::remove(git).map_err(|e| (e, None))?;
-            Ok((changed, None))
-        }
         Action::RemoveGenerated => {
             let git = ctx
                 .git
@@ -517,14 +528,16 @@ fn run_one_action(
             let changed = on_event::register(ctx).map_err(|e| (e, None))?;
             Ok((changed, None))
         }
-        Action::ApplyExclude => {
+        Action::ApplyExclude(roots) => {
             let git = ctx
                 .git
                 .as_ref()
                 .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
-            let changed = exclude::apply(git, ctx.project_dir()).map_err(|e| (e, None))?;
-            Ok((changed, None))
+            let (changed, plan) =
+                exclude::apply(git, ctx.project_dir(), &roots).map_err(|e| (e, None))?;
+            Ok((changed, plan.note()))
         }
+        Action::RefreshOwned(dirs) => owned_step::run(&dirs).map_err(|e| (e, None)),
         Action::ApplyGenerated(desired) => {
             let git = ctx
                 .git

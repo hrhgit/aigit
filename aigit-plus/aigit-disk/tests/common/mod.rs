@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
+pub mod setup_lab;
+
 pub const DISK: &str = env!("CARGO_BIN_EXE_aigit-disk");
 pub const TAG_LINE: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
 

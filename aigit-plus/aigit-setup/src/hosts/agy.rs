@@ -5,6 +5,7 @@
 //! - 全局（`--global`）：运行 `agy plugin install <pkg>`（装到 `~/.gemini/config/plugins/aigit-agent/`）。
 
 use super::{Host, HostInspection, format_host_failure, run_host_cmd};
+use crate::owned;
 use crate::{Error, Result, platform};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -12,6 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const PLUGIN_NAME: &str = "aigit-agent";
+/// 项目级插件目录（相对工作目录根）。
+pub const PROJECT_REL: &str = ".agents/plugins/aigit-agent";
 
 pub fn project_dir(repo_root: &Path) -> PathBuf {
     repo_root.join(".agents").join("plugins").join(PLUGIN_NAME)
@@ -64,9 +67,12 @@ impl AgyGlobal {
     /// 检查单个工作目录的项目级 `.agents/plugins/aigit-agent/`（纯本地读，不起子进程）。
     pub(crate) fn inspect_dir(&self, repo_root: Option<&Path>) -> HostInspection {
         let proj_dir = repo_root.map(project_dir);
-        let project_installed = proj_dir
-            .as_ref()
-            .is_some_and(|d| d.join("plugin.json").is_file() && d.join("hooks.json").is_file());
+        // 插件目录或它的上层是软链接时不往里读，也不算装好（安装会停下说明）。
+        let real = repo_root.is_none_or(project_dir_real);
+        let project_installed = real
+            && proj_dir
+                .as_ref()
+                .is_some_and(|d| d.join("plugin.json").is_file() && d.join("hooks.json").is_file());
         let project_outdated = match (project_installed, &proj_dir, &self.package_files) {
             (true, Some(dst), Some(src_files)) => {
                 collect_files(dst).ok().as_ref() != Some(src_files)
@@ -144,12 +150,8 @@ pub fn install(
                 "裸仓库没有工作目录，无法安装项目级 agy 插件；请加 --global 或 --skip agent",
             )
         })?;
-        let dst = project_dir(root);
-        if dst.exists() && dirs_equal(pkg_dir, &dst) {
-            return Ok((false, None));
-        }
-        sync_dir(pkg_dir, &dst)?;
-        return Ok((true, None));
+        let note = sync_project(pkg_dir, root)?;
+        return Ok((note.is_some(), note.filter(|n| !n.is_empty())));
     }
     let pkg = pkg_dir.to_string_lossy().into_owned();
     let out = run_host_cmd(program, cwd, &["plugin", "install", &pkg])?;
@@ -167,7 +169,7 @@ pub fn remove(program: &Path, repo_root: Option<&Path>, cwd: &Path, global: bool
         let Some(root) = repo_root else {
             return Ok(false);
         };
-        return remove_project(root);
+        return remove_project(root).map(|r| r.changed);
     }
     let out = run_host_cmd(program, cwd, &["plugin", "uninstall", PLUGIN_NAME])?;
     if !out.success {
@@ -179,61 +181,170 @@ pub fn remove(program: &Path, repo_root: Option<&Path>, cwd: &Path, global: bool
     Ok(true)
 }
 
-/// 删除项目级 `.agents/plugins/aigit-agent/`，并在 `.agents/plugins` 变空时顺手清理。
-pub fn remove_project(repo_root: &Path) -> Result<bool> {
+/// 项目级卸载的结果：删了什么、因不能证明归属而留下了什么。
+#[derive(Debug, Default)]
+pub struct ProjectRemoval {
+    pub changed: bool,
+    pub kept: Vec<String>,
+}
+
+/// 插件目录 `.agents/plugins/aigit-agent` 和它的各级上层凡是存在的都是真目录（不是软链接）。
+pub fn project_dir_real(repo_root: &Path) -> bool {
+    aigit_plugin_kit::owned::parents_real(repo_root, &format!("{PROJECT_REL}/x"))
+}
+
+/// 撤项目级 `.agents/plugins/aigit-agent/`：只删清单证明是本程序从零放下、之后没改过且未被 git 跟踪的
+/// 文件，别的原样留下；目录空了才删目录，`.agents/plugins`、`.agents` 同理。目录经过软链接时一概不动。
+pub fn remove_project(repo_root: &Path) -> Result<ProjectRemoval> {
     let dst = project_dir(repo_root);
-    if !dst.exists() {
-        return Ok(false);
+    if fs::symlink_metadata(&dst).is_err() {
+        return Ok(ProjectRemoval::default());
     }
-    fs::remove_dir_all(&dst)
-        .map_err(|e| Error::new("io", format!("删除 {} 失败：{e}", dst.display())))?;
-    if let Some(plugins_dir) = dst.parent()
-        && is_dir_empty(plugins_dir)
-        && fs::remove_dir(plugins_dir).is_ok()
-        && let Some(agents_dir) = plugins_dir.parent()
-        && is_dir_empty(agents_dir)
-    {
-        let _ = fs::remove_dir(agents_dir);
+    let mut out = ProjectRemoval::default();
+    if !project_dir_real(repo_root) {
+        out.kept.push(PROJECT_REL.to_string());
+        return Ok(out);
     }
-    Ok(true)
+    let tracked = owned::tracked_under(repo_root, PROJECT_REL)?;
+    for rel in owned::host_files(repo_root, Host::Agy) {
+        if owned::removable(repo_root, &rel, &tracked) {
+            fs::remove_file(repo_root.join(&rel))
+                .map_err(|e| Error::new("io", format!("删除 {rel} 失败：{e}")))?;
+            out.changed = true;
+        } else {
+            out.kept.push(rel);
+        }
+    }
+    owned::refresh(repo_root)?;
+    let mut dir = dst.clone();
+    remove_empty_tree(&dst);
+    while dir != repo_root && is_dir_empty(&dir) && fs::remove_dir(&dir).is_ok() {
+        out.changed = true;
+        match dir.parent() {
+            Some(p) if p != repo_root => dir = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+/// 把插件包铺到项目级目录。动手前记下各目标路径的底子（`owned::baseline`）：
+/// - 原来没有、或仍是本程序记过的那份：写成插件包的内容，装好后认领；
+/// - 安装前就有、内容和插件包一样的普通文件：不动，也不认领（可能是用户自己放的）；
+/// - 挡在包内路径上、又不能证明归属的（改过的生成物、软链接、旧版留下的不同内容）：先挪进备份再写，
+///   新写的算从零创建；被 git 跟踪的不碰，停下说明；
+/// - 插件包里没有的未知文件原样留下。
+///
+/// 插件目录或包内某层目录是软链接、或包内文件的位置被目录占着时停下说明，不往软链接里写。
+/// 返回 `None` 表示什么都没改，`Some("")` 表示改了但没有要说明的。
+fn sync_project(pkg_dir: &Path, repo_root: &Path) -> Result<Option<String>> {
+    let pkg = collect_files(pkg_dir)
+        .map_err(|e| Error::new("io", format!("读取 {} 失败：{e}", pkg_dir.display())))?;
+    let targets: Vec<String> = pkg.keys().map(|k| target_rel(k)).collect();
+    for rel in &targets {
+        check_target(repo_root, rel)?;
+    }
+    let tracked = owned::tracked_under(repo_root, PROJECT_REL)?;
+    let mut base = owned::baseline(repo_root, &targets);
+    let mut backups = Vec::new();
+    for rel in owned::host_files(repo_root, Host::Agy) {
+        let Some(src) = pkg.get(Path::new(inner_rel(&rel))) else {
+            continue;
+        };
+        if base.may_claim(&rel) || same_file(&repo_root.join(&rel), src) {
+            continue;
+        }
+        if tracked.contains(&rel) {
+            return Err(Error::new(
+                "host_install",
+                format!("{rel} 已被 git 跟踪且内容和插件包不同，不覆盖；请先处理这个文件"),
+            ));
+        }
+        backups.push(owned::backup(repo_root, &rel)?);
+        base.vacated(&rel);
+    }
+    let mut wrote = !backups.is_empty();
+    for (inner, bytes) in &pkg {
+        let rel = target_rel(inner);
+        let to = repo_root.join(&rel);
+        if !base.may_claim(&rel) || same_file(&to, bytes) {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                Error::new("io", format!("创建目录 {} 失败：{e}", parent.display()))
+            })?;
+        }
+        fs::write(&to, bytes)
+            .map_err(|e| Error::new("io", format!("写入 {} 失败：{e}", to.display())))?;
+        wrote = true;
+    }
+    base.record(PROJECT_REL_PATTERN, |rel, bytes| {
+        pkg.get(Path::new(inner_rel(rel)))
+            .is_some_and(|src| src == bytes)
+    })?;
+    if backups.is_empty() {
+        return Ok(wrote.then(String::new));
+    }
+    let list: Vec<String> = backups.iter().map(|p| p.display().to_string()).collect();
+    Ok(Some(format!(
+        "插件目录里不能证明是本程序放的文件已挪到备份：{}",
+        list.join("、")
+    )))
+}
+
+/// 清单里 `agy` 生成物路径的写法（和 `aigit.generated` 一致）。
+const PROJECT_REL_PATTERN: &str = ".agents/plugins/aigit-agent/";
+
+fn target_rel(inner: &Path) -> String {
+    let inner = inner.to_string_lossy().replace('\\', "/");
+    format!("{PROJECT_REL}/{inner}")
+}
+
+/// 包内文件的落点：上层不能经过软链接，落点本身不能是目录。
+fn check_target(repo_root: &Path, rel: &str) -> Result<()> {
+    if !aigit_plugin_kit::owned::parents_real(repo_root, rel) {
+        return Err(Error::new(
+            "host_install",
+            format!("{rel} 的上层目录是软链接，不往里写；请先处理"),
+        ));
+    }
+    if fs::symlink_metadata(repo_root.join(rel)).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(Error::new(
+            "host_install",
+            format!("{rel} 是目录，挡住了插件文件，请先处理"),
+        ));
+    }
+    Ok(())
+}
+
+fn same_file(path: &Path, bytes: &[u8]) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+        && fs::read(path).is_ok_and(|b| b == bytes)
+}
+
+fn inner_rel(rel: &str) -> &str {
+    rel.strip_prefix(PROJECT_REL)
+        .map(|s| s.trim_start_matches('/'))
+        .unwrap_or(rel)
+}
+
+fn remove_empty_tree(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty_tree(&entry.path());
+            let _ = fs::remove_dir(entry.path());
+        }
+    }
 }
 
 fn is_dir_empty(dir: &Path) -> bool {
     fs::read_dir(dir)
         .ok()
         .is_some_and(|mut it| it.next().is_none())
-}
-
-fn sync_dir(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        fs::remove_dir_all(dst)
-            .map_err(|e| Error::new("io", format!("更新 {} 失败：{e}", dst.display())))?;
-    }
-    copy_recursive(src, dst)
-}
-
-fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)
-        .map_err(|e| Error::new("io", format!("创建目录 {} 失败：{e}", dst.display())))?;
-    for entry in fs::read_dir(src)
-        .map_err(|e| Error::new("io", format!("读取目录 {} 失败：{e}", src.display())))?
-    {
-        let entry = entry?;
-        let name = entry.file_name();
-        let from = entry.path();
-        let to = dst.join(&name);
-        if entry.file_type()?.is_dir() {
-            copy_recursive(&from, &to)?;
-        } else {
-            fs::copy(&from, &to).map_err(|e| {
-                Error::new(
-                    "io",
-                    format!("复制 {} 到 {} 失败：{e}", from.display(), to.display()),
-                )
-            })?;
-        }
-    }
-    Ok(())
 }
 
 fn dirs_equal(a: &Path, b: &Path) -> bool {
@@ -243,7 +354,8 @@ fn dirs_equal(a: &Path, b: &Path) -> bool {
     fa == fb
 }
 
-fn collect_files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+/// 插件包里的全部文件（相对插件包根）→ 内容。
+pub fn collect_files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut out = BTreeMap::new();
     collect_files_rec(root, root, &mut out)?;
     Ok(out)

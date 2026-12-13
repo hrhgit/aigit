@@ -4,11 +4,13 @@
 //! 条目记在 `aigit-setup.generated` 里；`--remove` 时只撤自己加过的那几条，不动用户或别的工具写的。
 
 use crate::config::Plugin;
-use crate::hosts::{self, HostReport};
-use crate::repo::{self, RepoContext};
+use crate::hosts::{Host, HostReport};
+use crate::owned;
+use crate::repo::RepoContext;
 use crate::{Result, err};
 use aigit_plugin_kit::git::Git;
 use serde::Serialize;
+use std::path::PathBuf;
 
 /// 公共约定配置键：被忽略、由程序生成、删整个工作目录时可一并删除的路径。
 pub const KEY_GENERATED: &str = "aigit.generated";
@@ -51,6 +53,11 @@ pub fn desired_patterns_from_scan(
     if global || ctx.bare || !plugins.contains(&Plugin::Agent) {
         return Vec::new();
     }
+    project_patterns_in_scan(scan)
+}
+
+/// 扫描里已装项目级、或还要装项目级宿主 hook 的宿主生成物路径。
+pub fn project_patterns_in_scan(scan: &[HostReport]) -> Vec<String> {
     let mut out = Vec::new();
     for report in scan {
         let Some(pat) = report.host.generated_pattern() else {
@@ -74,19 +81,46 @@ pub fn desired_patterns_from_scan(
     out
 }
 
-/// 算出本次 `aigit setup` 需要写进 `aigit.generated` 的项目级宿主 hook 条目。
-pub fn desired_patterns_for_setup(
+/// 往路径计划里并进盘上还留着生成物的宿主（不论宿主程序在不在）。
+pub fn add_hosts_on_disk(roots: &mut Vec<String>, workdirs: &[PathBuf]) {
+    for dir in workdirs {
+        for host in owned::hosts_on_disk(dir) {
+            if let Some(pat) = host.generated_pattern()
+                && !roots.iter().any(|p| same_pattern(p, pat))
+            {
+                roots.push(pat.to_string());
+            }
+        }
+    }
+}
+
+/// 本次的路径计划：要装、已装或盘上还留着项目级生成物的宿主路径（`info/exclude` 块据此只写这些）。
+/// 安装、重跑与预演共用；未装的宿主不出现在这里。
+pub fn project_roots(
     ctx: &RepoContext,
     plugins: &[Plugin],
-    dsh_profiles: &[String],
-    global: bool,
+    scan: &[HostReport],
+    workdirs: &[PathBuf],
 ) -> Vec<String> {
-    if global || ctx.bare || !plugins.contains(&Plugin::Agent) {
-        return Vec::new();
+    let mut out = desired_patterns_from_scan(ctx, plugins, scan, false);
+    if !ctx.bare && plugins.contains(&Plugin::Agent) {
+        add_hosts_on_disk(&mut out, workdirs);
     }
-    let workdirs = repo::list_workdirs(ctx);
-    let scan = hosts::scan_all(&workdirs, ctx.project_dir(), dsh_profiles, true);
-    desired_patterns_from_scan(ctx, plugins, &scan, global)
+    out
+}
+
+/// 当前 `aigit.generated` 里有、却不在 `aigit-setup.generated` 记录里的宿主路径：可能是用户写的，
+/// 也可能是旧版安装在两步之间中断留下的。归属不明，本程序不撤，只报出来。
+pub fn unowned_host_patterns(git: &Git) -> Result<Vec<String>> {
+    let existing = git.config_all(KEY_GENERATED)?;
+    let managed = managed_patterns(git)?;
+    Ok(Host::ALL
+        .iter()
+        .filter_map(|h| h.generated_pattern())
+        .filter(|pat| existing.iter().any(|e| same_pattern(e, pat)))
+        .filter(|pat| !managed.iter().any(|m| same_pattern(m, pat)))
+        .map(str::to_string)
+        .collect())
 }
 
 /// 读取当前 `aigit-setup.generated` 中由本程序写入的条目。
@@ -127,11 +161,12 @@ pub fn apply(git: &Git, desired: &[String]) -> Result<bool> {
     let mut managed = insp.managed;
     let mut changed = false;
     for pat in &insp.missing {
-        git.checked(&["config", "--local", "--add", KEY_GENERATED, pat])?;
+        // 先记下“这条是本程序加的”，再加进公共配置：中间中断时重跑能补上，卸载也认得出。
         if !managed.iter().any(|m| m == pat) {
             git.checked(&["config", "--local", "--add", KEY_SETUP_GENERATED, pat])?;
             managed.push(pat.clone());
         }
+        git.checked(&["config", "--local", "--add", KEY_GENERATED, pat])?;
         changed = true;
     }
     Ok(changed)

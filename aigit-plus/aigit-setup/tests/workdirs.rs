@@ -322,18 +322,28 @@ fn exclude_writes_removes_own_block_and_respects_existing_or_tracked() {
     let exclude_file = env.repo.repo.join(".git/info/exclude");
     fs::write(&exclude_file, "# user custom\n*.tmp\n.claude/\n").unwrap();
 
-    // `.claude/` 已在用户 exclude 里 -> 只写入 `.agents/`。
+    // 没有宿主：不写块，用户自己的行原样。
+    let r0 = env.setup(&["--only", "agent"]);
+    assert_eq!(r0.code, 0, "{} {}", r0.out, r0.err);
+    assert_eq!(
+        fs::read_to_string(&exclude_file).unwrap(),
+        "# user custom\n*.tmp\n.claude/\n"
+    );
+
+    // 装上 agy：只写它的精确路径；`.claude/` 已由用户忽略，不重复写。
+    env.copy_host_package("agy");
+    env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     let content = fs::read_to_string(&exclude_file).unwrap();
     assert!(content.contains("*.tmp\n.claude/\n"), "{content}");
     assert!(
-        content.contains("# aigit-setup start\n.agents/\n# aigit-setup end\n"),
+        content.contains("# aigit-setup start\n/.agents/plugins/aigit-agent/\n# aigit-setup end\n"),
         "{content}"
     );
     assert!(
-        !content.contains("# aigit-setup start\n.claude/"),
-        "must not duplicate user .claude/: {content}"
+        !content.contains("\n.agents/\n"),
+        "must not ignore whole .agents/: {content}"
     );
 
     // `--remove` 只撤自己加的块，用户原来的行原样保留。

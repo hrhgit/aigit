@@ -119,8 +119,8 @@
 }
 ```
 
-- `dirs[]` 每个工作目录一条：`verdict` 为 `"prune"` / `"keep"` / `"failed"`；`pruned` 仅在真实删除成功时为 `true`（`-n` 预演为 `false`）；`message` 为给人看的一句话说明；按需附带 `written`、`pids`、`ignored`、`change`。
-- `dirs[].reason` 固定词表：`null`（已删或 `-n` 可删）、`"main"`、`"locked"`、`"worktree"`、`"open_change"`、`"held"`、`"open"`、`"cwd"`、`"dirty"`、`"not_in_trunk"`、`"link"`、`"mount"`、`"other_ignored"`、`"recent"`、`"remove_failed"`。
+- `dirs[]` 每个工作目录一条：`verdict` 为 `"prune"` / `"keep"` / `"failed"`；`pruned` 仅在真实删除成功时为 `true`（`-n` 预演为 `false`）；`message` 为给人看的一句话说明；按需附带 `written`、`pids`、`ignored`、`unproven`、`change`；`unproven` 是 `ignored` 里缺少安全依据的生成物，每项 `{"path","why"}`，`why` 为 `"unrecorded"` / `"changed"` / `"not_file"`（见 `rules.md` 的“生成物的依据”）。
+- `dirs[].reason` 固定词表：`null`（已删或 `-n` 可删）、`"main"`、`"locked"`、`"worktree"`、`"open_change"`、`"held"`、`"open"`、`"cwd"`、`"dirty"`、`"not_in_trunk"`、`"link"`、`"mount"`、`"other_ignored"`、`"generated_unproven"`（挡住的全是缺依据的生成物）、`"recent"`、`"remove_failed"`。
 - 常见错误码：`usage`（`--expire` 非法）、`config`（配置非法）、`no_dir`（指定目录不是本仓库工作目录）、`unsupported`（问不出进程的系统运行 `--expire now`）。
 
 ## `aigit disk status --json`

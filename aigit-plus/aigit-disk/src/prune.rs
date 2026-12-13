@@ -1,17 +1,14 @@
 //! `aigit disk prune`：回收做完、内容已全在主干里的整个工作目录（只手动，保留分支）。
 
 use crate::config::{Config, PruneExpire};
-use crate::find::{self, WorktreeScan};
-use crate::generated;
-use crate::inuse::{
-    self, REASON_CWD, REASON_HELD, REASON_LINK, REASON_MOUNT, REASON_WORKTREE, Verdict,
-};
+use crate::inuse::{self, REASON_CWD, REASON_HELD, REASON_WORKTREE, Verdict};
 use crate::measure;
+use crate::prune_ignored::{IgnoredOk, check_ignored_and_caches};
 use crate::prune_report::{
-    PruneDirEntry, PruneOutcome, PruneReport, REASON_DIRTY, REASON_LOCKED, REASON_MAIN,
-    REASON_NOT_IN_TRUNK, REASON_OPEN_CHANGE, REASON_OTHER_IGNORED, REASON_REMOVE_FAILED,
-    format_ignored_list, format_prune_message,
+    PruneDirEntry, PruneOutcome, PruneReport, REASON_DIRTY, REASON_GENERATED_UNPROVEN,
+    REASON_LOCKED, REASON_MAIN, REASON_NOT_IN_TRUNK, REASON_OPEN_CHANGE, format_prune_message,
 };
+use crate::prune_stage;
 use crate::remove;
 use crate::trunk;
 use crate::{Repo, Result, err, format_age, now};
@@ -34,7 +31,7 @@ pub struct PruneOptions {
 
 enum EvalResult {
     Eligible {
-        scan: WorktreeScan,
+        ignored: IgnoredOk,
         written: i64,
         freed: u64,
     },
@@ -191,7 +188,7 @@ fn process_worktree(
 ) -> Result<PruneDirEntry> {
     let branch = short_branch(wt.branch.as_deref());
     let dir_str = wt.path.to_string_lossy().into_owned();
-    let (scan, written, freed) = match evaluate_worktree(
+    let (ignored, written, freed) = match evaluate_worktree(
         repo,
         cfg,
         opts,
@@ -203,10 +200,10 @@ fn process_worktree(
         live,
     )? {
         EvalResult::Eligible {
-            scan,
+            ignored,
             written,
             freed,
-        } => (scan, written, freed),
+        } => (ignored, written, freed),
         EvalResult::Keep(entry) => return Ok(entry),
     };
 
@@ -225,28 +222,10 @@ fn process_worktree(
     if let Some(keep) = recheck_live_before_remove(repo, wt, branch.as_deref(), start_norm, live)? {
         return Ok(keep);
     }
-
-    // 先按第一版办法清缓存（改名进 trash 再删），再 git worktree remove（不加 --force）。
-    for cache in &scan.caches {
-        if let Err(e) = remove::remove_cache(&cache.path, &repo.trash_dir()) {
-            return Ok(PruneDirEntry::failed(
-                dir_str,
-                branch,
-                Some(written),
-                format!("清理缓存 {} 失败：{e}", cache.path.display()),
-            ));
-        }
-    }
-
-    let rm_out = repo.run(&["worktree", "remove", "--", &dir_str])?;
-    if rm_out.code != 0 {
-        let detail = rm_out.stderr.trim();
-        let msg = if detail.is_empty() {
-            format!("git worktree remove 拒绝（退出码 {}）", rm_out.code)
-        } else {
-            format!("git worktree remove 拒绝：{detail}")
-        };
-        return Ok(PruneDirEntry::failed(dir_str, branch, Some(written), msg));
+    let removed = remove_worktree(repo, cfg, wt, &branch, all_wt_norms, ignored)?;
+    if let Err(mut entry) = removed {
+        entry.written.get_or_insert(written);
+        return Ok(entry);
     }
 
     live.invalidate();
@@ -258,6 +237,80 @@ fn process_worktree(
         freed,
         format_prune_message(branch.as_deref(), false),
     ))
+}
+
+/// 动手删一个已判定可删的工作目录：有依据的生成物先挪到可恢复位置并再核一次摘要，
+/// 再用同一套判断重扫被忽略文件；缓存改名进 trash 再删，最后 `git worktree remove`（不加 --force）。
+/// 任一步不成就把生成物挪回并给出保留或失败记录。
+fn remove_worktree(
+    repo: &Repo,
+    cfg: &Config,
+    wt: &WorktreeInfo,
+    branch: &Option<String>,
+    all_wt_norms: &[PathBuf],
+    ignored: IgnoredOk,
+) -> Result<std::result::Result<(), PruneDirEntry>> {
+    let dir_str = wt.path.to_string_lossy().into_owned();
+    let staged = match prune_stage::stage(&repo.trash_dir(), &ignored.generated.proven) {
+        Ok(s) => s,
+        Err(msg) => {
+            let keep =
+                PruneDirEntry::keep(&dir_str, branch.clone(), REASON_GENERATED_UNPROVEN, msg);
+            return Ok(Err(keep));
+        }
+    };
+    let rescan = match check_ignored_and_caches(wt, cfg, &dir_str, branch, all_wt_norms) {
+        Ok(Ok(rescan)) => rescan,
+        Ok(Err(keep)) => return Ok(Err(with_restore(keep, staged))),
+        Err(e) => {
+            restore_quietly(staged);
+            return Err(e);
+        }
+    };
+    for cache in &rescan.scan.caches {
+        if let Err(e) = remove::remove_cache(&cache.path, &repo.trash_dir()) {
+            let msg = format!("清理缓存 {} 失败：{e}", cache.path.display());
+            let failed = PruneDirEntry::failed(&dir_str, branch.clone(), None, msg);
+            return Ok(Err(with_restore(failed, staged)));
+        }
+    }
+    let rm_out = match repo.run(&["worktree", "remove", "--", &dir_str]) {
+        Ok(out) => out,
+        Err(e) => {
+            restore_quietly(staged);
+            return Err(e);
+        }
+    };
+    if rm_out.code != 0 {
+        let detail = rm_out.stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("git worktree remove 拒绝（退出码 {}）", rm_out.code)
+        } else {
+            format!("git worktree remove 拒绝：{detail}")
+        };
+        let failed = PruneDirEntry::failed(&dir_str, branch.clone(), None, msg);
+        return Ok(Err(with_restore(failed, staged)));
+    }
+    staged.discard();
+    Ok(Ok(()))
+}
+
+/// 把挪走的生成物放回原处；放不回的（原处已有新文件）在说明里写出暂存路径。
+fn with_restore(mut entry: PruneDirEntry, staged: prune_stage::Staged) -> PruneDirEntry {
+    let left = staged.restore();
+    if !left.is_empty() {
+        let list: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
+        entry.message = format!(
+            "{}；生成物原处已有新文件，留在 {}",
+            entry.message,
+            list.join("、")
+        );
+    }
+    entry
+}
+
+fn restore_quietly(staged: prune_stage::Staged) {
+    let _ = staged.restore();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -307,10 +360,11 @@ fn evaluate_worktree(
         )));
     }
     // 条件 5：被忽略文件只能是可清缓存或生成物。
-    let scan = match check_ignored_and_caches(wt, cfg, &dir_str, &branch_owned, all_wt_norms)? {
-        Ok(scan) => scan,
+    let ignored = match check_ignored_and_caches(wt, cfg, &dir_str, &branch_owned, all_wt_norms)? {
+        Ok(ignored) => ignored,
         Err(keep) => return Ok(EvalResult::Keep(keep)),
     };
+    let scan = &ignored.scan;
     // 条件 6：非缓存/非生成物文件和 git 管理目录最近写入时间早于 --expire。
     let mut skip_mtime: Vec<PathBuf> = scan.caches.iter().map(|c| c.path.clone()).collect();
     skip_mtime.extend(scan.generated.iter().map(|g| g.abs.clone()));
@@ -333,7 +387,7 @@ fn evaluate_worktree(
 
     let freed = measure::measure_path_excluding(&wt.path, &[]).bytes;
     Ok(EvalResult::Eligible {
-        scan,
+        ignored,
         written,
         freed,
     })
@@ -378,69 +432,6 @@ fn check_static_guards(
         ));
     }
     None
-}
-
-fn check_ignored_and_caches(
-    wt: &WorktreeInfo,
-    cfg: &Config,
-    dir_str: &str,
-    branch: &Option<String>,
-    all_wt_norms: &[PathBuf],
-) -> Result<std::result::Result<WorktreeScan, PruneDirEntry>> {
-    let Some(mut scan) = find::scan_worktree(wt, cfg)? else {
-        return Ok(Err(PruneDirEntry::keep(
-            dir_str,
-            branch.clone(),
-            REASON_REMOVE_FAILED,
-            "工作目录已不存在",
-        )));
-    };
-    for c in &mut scan.caches {
-        c.has_worktree = find::cache_contains_worktree(&c.path, all_wt_norms);
-        if c.is_symlink {
-            return Ok(Err(PruneDirEntry::keep(
-                dir_str,
-                branch.clone(),
-                REASON_LINK,
-                "缓存根是软链接，不动",
-            )));
-        }
-        if c.has_worktree {
-            return Ok(Err(PruneDirEntry::keep(
-                dir_str,
-                branch.clone(),
-                REASON_WORKTREE,
-                "缓存目录里包含本仓库的工作目录，不动",
-            )));
-        }
-        if let Some(m) = measure::measure_cache(c.clone())
-            && m.has_mount
-        {
-            return Ok(Err(PruneDirEntry::keep(
-                dir_str,
-                branch.clone(),
-                REASON_MOUNT,
-                "缓存目录里挂着别的文件系统，不动",
-            )));
-        }
-    }
-    let blocking_ignored = generated::find_blocking_ignored(
-        &wt.path,
-        &scan.ignored_entries,
-        &scan.caches,
-        &scan.generated,
-    );
-    if !blocking_ignored.is_empty() {
-        let mut entry = PruneDirEntry::keep(
-            dir_str,
-            branch.clone(),
-            REASON_OTHER_IGNORED,
-            format_ignored_list(&blocking_ignored),
-        );
-        entry.ignored = blocking_ignored;
-        return Ok(Err(entry));
-    }
-    Ok(Ok(scan))
 }
 
 fn check_active_signals(

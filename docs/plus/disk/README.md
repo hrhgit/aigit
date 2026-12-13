@@ -55,7 +55,7 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 | `aigit-disk.minFree` | `10%` | 剩余空间的线，支持百分数（如 `10%`）或大小（`k`/`m`/`g`，1024 进制，如 `20g`） |
 | `aigit-disk.maxSize` | 不设 | 缓存合计的线，大小写法同上 |
 | `aigit-disk.pruneExpire` | `7d` | 目录多久没人碰才能整个删，支持 `now` 或 `s`/`m`/`h`/`d`/`w` 时长 |
-| `aigit.generated` | 没有 | 插件公共约定（见 `../../plugins/conventions.md`）：被忽略、可重生成的路径，可写多条；`du` 单列成“生成物”，`prune` 删整个目录时允许跟着删，平时 `clean` 不动 |
+| `aigit.generated` | 没有 | 插件公共约定（见 `../../plugins/conventions.md`）：被忽略、可重生成的路径，可写多条；`du` 单列成“生成物”，`prune` 删整个目录时按生成物清单核实后才跟着删（见 `rules.md` 的“生成物的依据”），平时 `clean` 不动 |
 
 配置写错时一律返回错误码 `config` 并指出键名和非法值，不悄悄退回默认值。
 

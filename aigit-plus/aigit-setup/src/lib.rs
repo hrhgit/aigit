@@ -3,13 +3,17 @@
 //! 只经命令和 JSON 和 aigit、各插件来往，不依赖内核和其他插件的 Rust 代码。
 
 pub mod check;
+mod check_paths;
 pub mod config;
 pub mod exclude;
+mod exclude_protect;
 pub mod generated;
 pub mod hosts;
 pub mod multi;
 pub mod notices;
 pub mod on_event;
+pub mod owned;
+mod owned_step;
 mod parallel;
 pub mod plan;
 mod plan_steps;

@@ -12,6 +12,8 @@ use crate::repo::{self, RepoContext};
 use crate::steps::{StepRecord, StepStatus};
 use std::path::PathBuf;
 
+pub(crate) use crate::owned_step::make_owned_step;
+
 pub(crate) fn append_stale_steps(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
@@ -37,19 +39,20 @@ pub(crate) fn append_stale_steps(
                 disclose_global: false,
             });
         }
-        if exclude::inspect(git, ctx.project_dir())?.has_block {
-            let path = exclude::exclude_path(git).display().to_string();
+        let plan = exclude::plan(git, ctx.project_dir(), &[])?;
+        if plan.has_block && !plan.up_to_date {
             let rec = StepRecord::simple(
                 "uninstall:exclude",
                 "exclude_remove",
                 "info/exclude",
                 StepStatus::Planned,
-                "从 info/exclude 撤掉 .claude/、.agents/",
+                "从 info/exclude 撤掉本程序的宿主路径",
             )
-            .with_affects(vec![path]);
+            .with_affects(vec![plan.path.display().to_string()])
+            .with_note(plan.note());
             steps.push(PlannedStep {
                 record: rec,
-                action: Some(Action::RemoveExclude),
+                action: Some(Action::ApplyExclude(Vec::new())),
                 disclose_global: false,
             });
         }
@@ -116,8 +119,13 @@ pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
     })
 }
 
-pub(crate) fn make_exclude_step(ctx: &RepoContext) -> Result<PlannedStep> {
-    let cmd = "写入 info/exclude（.claude/、.agents/）";
+/// `exclude` 步骤：只为 `roots`（路径计划里的宿主生成物）写精确行；预演列出要保护的已有文件。
+pub(crate) fn make_exclude_step(ctx: &RepoContext, roots: Vec<String>) -> Result<PlannedStep> {
+    let cmd = if roots.is_empty() {
+        "info/exclude：没有要忽略的宿主生成物".to_string()
+    } else {
+        format!("写入 info/exclude（{}）", roots.join("、"))
+    };
     let Some(git) = &ctx.git else {
         let rec = StepRecord::simple(
             "exclude",
@@ -129,20 +137,22 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext) -> Result<PlannedStep> {
         .with_affects(vec![".git/info/exclude".into()]);
         return Ok(PlannedStep {
             record: rec,
-            action: Some(Action::ApplyExclude),
+            action: Some(Action::ApplyExclude(roots)),
             disclose_global: false,
         });
     };
-    let insp = exclude::inspect(git, ctx.project_dir())?;
-    if insp.up_to_date {
-        let note = if insp.desired.is_empty() {
-            "已在 exclude 或已被 git 跟踪，跳过"
-        } else {
-            "已写入，跳过"
-        };
+    let plan = exclude::plan(git, ctx.project_dir(), &roots)?;
+    if plan.up_to_date {
+        let note = plan.note().unwrap_or_else(|| {
+            if plan.lines.is_empty() {
+                "没有要写的忽略规则，跳过".into()
+            } else {
+                "已写入，跳过".into()
+            }
+        });
         let rec = StepRecord::simple("exclude", "exclude", "info/exclude", StepStatus::Skip, cmd)
-            .with_affects(vec![insp.path.display().to_string()])
-            .with_note(Some(note.into()));
+            .with_affects(vec![plan.path.display().to_string()])
+            .with_note(Some(note));
         return Ok(PlannedStep {
             record: rec,
             action: None,
@@ -156,10 +166,11 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext) -> Result<PlannedStep> {
         StepStatus::Planned,
         cmd,
     )
-    .with_affects(vec![insp.path.display().to_string()]);
+    .with_affects(vec![plan.path.display().to_string()])
+    .with_note(plan.note());
     Ok(PlannedStep {
         record: rec,
-        action: Some(Action::ApplyExclude),
+        action: Some(Action::ApplyExclude(roots)),
         disclose_global: false,
     })
 }

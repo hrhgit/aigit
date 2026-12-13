@@ -1,8 +1,16 @@
-//! 管理 `<git-common-dir>/info/exclude` 里的项目级宿主目录（`.claude/`、`.agents/`）。
+//! 管理 `<git-common-dir>/info/exclude` 里本程序维护的标记块。
 //!
 //! 写入 git 公共目录的 `info/exclude`，所有工作目录共用，不改用户仓库里的 `.gitignore`。
-//! 已经在 `info/exclude` 里或已被 git 跟踪的目录不动；`--remove` 时只撤掉标记块内自己加的行。
+//! 块里只放根锚定、已转义的精确路径：实际要装项目级生成物的宿主各一条（`claude` 是
+//! `/.claude/settings.json`，`agy` 是 `/.agents/plugins/aigit-agent/`），不整棵忽略 `.claude/`、`.agents/`，
+//! 用户自己的技能、配置照常被 git 看见。没装宿主就不写块。已在块外被用户忽略或已被 git 跟踪的路径不写；
+//! 要新加的行若会盖住某个工作树里原来就看得见、又不是本程序创建的已有文件（用户预先放的配置），也不写，
+//! 并说明（`info/exclude` 各工作树共用，没法只忽略其中一处）。
+//! 撤掉块里的行（含旧版的整棵 `.claude/`、`.agents/`）前先盘点所有工作树，把会因此暴露的已有文件
+//! 改成精确行留着（`exclude_protect`）；盘点不了就整块保持原样并说明。块外用户写的行从不改动。
+//! 安装、重跑、`dir_connected`、预演和卸载都经 [`plan`] 算出同一份结果，实跑时按当时的盘面重算。
 
+use crate::exclude_protect::{self, Protection};
 use crate::{Error, Result};
 use aigit_plugin_kit::git::{self, Git};
 use std::fs;
@@ -10,110 +18,178 @@ use std::path::{Path, PathBuf};
 
 pub const START_MARKER: &str = "# aigit-setup start";
 pub const END_MARKER: &str = "# aigit-setup end";
-pub const MANAGED_PATTERNS: [&str; 2] = [".claude/", ".agents/"];
 
-/// `info/exclude` 的只读检查结果。
+/// 一次对标记块的规划（只读算出，[`apply`] 照它写）。
 #[derive(Debug, Clone)]
-pub struct ExcludeInspection {
+pub struct ExcludePlan {
     pub path: PathBuf,
-    /// 本次期望放进标记块里的条目（已排掉外部已有与 git 已跟踪的）。
-    pub desired: Vec<String>,
-    /// 现有标记块是否已与 `desired` 一致（无需改文件）。
+    /// 规划后的块内容（为空表示不要块）。
+    pub lines: Vec<String>,
+    /// 其中为保护已有文件而留下的精确行。
+    pub protect: Vec<String>,
+    /// 块已经是这个样子，不用写。
     pub up_to_date: bool,
-    /// 文件里目前是否有我们自己的标记块。
+    /// 文件里目前是否有标记块。
     pub has_block: bool,
+    /// 盘点不了或有歧义而保持原规则时的原因。
+    pub held: Option<String>,
+    /// 因已有可见的非本程序文件而没加的宿主行，及挡住它的文件（`工作树:路径`）或盘点失败的原因。
+    pub skipped: Vec<(String, Vec<String>)>,
+}
+
+impl ExcludePlan {
+    /// 给人看的附注：保护了哪些已有文件、为什么保持原规则（只列路径）。
+    pub fn note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(why) = &self.held {
+            parts.push(format!("保持原有忽略规则：{why}"));
+        }
+        for (line, by) in &self.skipped {
+            parts.push(format!(
+                "不加 {line}：这些已有文件原来就被 git 看见、不是本程序创建的，不强行忽略（其它目录里本程序新生成的同名文件也会被看见）：{}",
+                by.join("、")
+            ));
+        }
+        if !self.protect.is_empty() {
+            parts.push(format!(
+                "为免已有文件突然被 git 看见，继续忽略：{}",
+                self.protect.join("、")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("；"))
+    }
 }
 
 pub fn exclude_path(git: &Git) -> PathBuf {
     git.common_dir.join("info").join("exclude")
 }
 
-/// 只读检查 `<common>/info/exclude` 是否需要写入或更新。
-pub fn inspect(git: &Git, workdir: Option<&Path>) -> Result<ExcludeInspection> {
+/// 宿主生成物路径（`aigit.generated` 的写法）对应的块内行。
+pub fn host_line(root: &str) -> Option<String> {
+    exclude_protect::anchored(root, root.ends_with('/'))
+}
+
+/// 规划标记块：`roots` 是要装或还留着项目级生成物的宿主路径（`aigit.generated` 写法）。
+pub fn plan(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<ExcludePlan> {
     let path = exclude_path(git);
-    let content = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(Error::new(
-                "io",
-                format!("读取 {} 失败：{e}", path.display()),
-            ));
-        }
-    };
+    let content = read_exclude(&path)?;
     let parsed = parse_sections(&content);
-    let mut desired = Vec::new();
-    for &pat in &MANAGED_PATTERNS {
-        if covered_by_lines(&parsed.outside, pat) || is_tracked(git, workdir, pat)? {
+    let mut desired: Vec<String> = Vec::new();
+    let mut skipped = Vec::new();
+    for root in roots {
+        let Some(line) = host_line(root) else {
+            continue;
+        };
+        if desired.contains(&line)
+            || covered_by_lines(&parsed.outside, root)
+            || is_tracked(git, workdir, root)?
+        {
             continue;
         }
-        desired.push(pat.to_string());
+        // 块里已有的行照留（它盖住的文件现在本就看不见）；新加的行不能把原来可见的已有文件藏起来。
+        if !parsed.managed.contains(&line) {
+            match exclude_protect::visible_foreign(git, root) {
+                Ok(by) if by.is_empty() => {}
+                Ok(by) => {
+                    skipped.push((line, by));
+                    continue;
+                }
+                Err(why) => {
+                    skipped.push((line, vec![why]));
+                    continue;
+                }
+            }
+        }
+        desired.push(line);
     }
-    let up_to_date = if desired.is_empty() {
-        !parsed.has_block
+    let dropped: Vec<(usize, String)> = parsed
+        .managed_numbered
+        .iter()
+        .filter(|(_, l)| !desired.contains(l))
+        .cloned()
+        .collect();
+    let (protect, held) = if dropped.is_empty() {
+        (Vec::new(), None)
     } else {
-        parsed.has_block && parsed.managed == desired
+        match exclude_protect::protect(git, &path, &dropped, &desired)? {
+            Protection::Lines(lines) => (lines, None),
+            Protection::Held(why) => (Vec::new(), Some(why)),
+        }
     };
-    Ok(ExcludeInspection {
+    let mut lines = if held.is_some() {
+        parsed.managed.clone()
+    } else {
+        desired.clone()
+    };
+    for l in desired.iter().chain(protect.iter()) {
+        if !lines.contains(l) {
+            lines.push(l.clone());
+        }
+    }
+    let protect: Vec<String> = protect
+        .into_iter()
+        .filter(|l| !desired.contains(l))
+        .collect();
+    let up_to_date = lines == parsed.managed && (parsed.has_block || lines.is_empty());
+    Ok(ExcludePlan {
         path,
-        desired,
+        lines,
+        protect,
         up_to_date,
         has_block: parsed.has_block,
+        held,
+        skipped,
     })
 }
 
-/// 幂等写入或更新标记块；返回是否实际改动了文件。
-pub fn apply(git: &Git, workdir: Option<&Path>) -> Result<bool> {
-    let insp = inspect(git, workdir)?;
-    if insp.up_to_date {
-        return Ok(false);
+/// 按当时的盘面重算并写入；返回（是否改了文件，规划）。
+pub fn apply(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<(bool, ExcludePlan)> {
+    let plan = plan(git, workdir, roots)?;
+    if plan.up_to_date {
+        return Ok((false, plan));
     }
-    let content = match fs::read_to_string(&insp.path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(Error::new(
-                "io",
-                format!("读取 {} 失败：{e}", insp.path.display()),
-            ));
-        }
-    };
-    let next = rewrite_with_block(&content, &insp.desired);
+    let content = read_exclude(&plan.path)?;
+    let next = rewrite_with_block(&content, &plan.lines);
     if next == content {
-        return Ok(false);
+        return Ok((false, plan));
     }
-    write_atomic(&insp.path, &next)?;
-    Ok(true)
+    write_atomic(&plan.path, &next)?;
+    Ok((true, plan))
 }
 
-/// 只撤掉自己加的 `# aigit-setup start` .. `# aigit-setup end` 块；返回是否实际改动了文件。
-pub fn remove(git: &Git) -> Result<bool> {
-    let path = exclude_path(git);
-    let content = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(Error::new(
-                "io",
-                format!("读取 {} 失败：{e}", path.display()),
-            ));
-        }
-    };
-    let parsed = parse_sections(&content);
-    if !parsed.has_block {
-        return Ok(false);
+/// 块里现有的宿主行对应的生成物路径（给只往块里添、不撤的场合用，如 `dir_connected`）。
+pub fn current_roots(git: &Git) -> Result<Vec<String>> {
+    let parsed = parse_sections(&read_exclude(&exclude_path(git))?);
+    Ok(parsed
+        .managed
+        .iter()
+        .filter_map(|l| {
+            let root = l.trim_start_matches('/');
+            crate::hosts::Host::ALL
+                .iter()
+                .filter_map(|h| h.generated_pattern())
+                .find(|p| *p == root)
+                .map(str::to_string)
+        })
+        .collect())
+}
+
+fn read_exclude(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(Error::new(
+            "io",
+            format!("读取 {} 失败：{e}", path.display()),
+        )),
     }
-    let next = rewrite_with_block(&content, &[]);
-    if next == content {
-        return Ok(false);
-    }
-    write_atomic(&path, &next)?;
-    Ok(true)
 }
 
 struct ParsedExclude {
     before: Vec<String>,
     managed: Vec<String>,
+    /// 块内各行及其 1 起行号。
+    managed_numbered: Vec<(usize, String)>,
     after: Vec<String>,
     outside: Vec<String>,
     has_block: bool,
@@ -130,17 +206,20 @@ fn parse_sections(content: &str) -> ParsedExclude {
     });
     if let (Some(s), Some(e)) = (start_idx, end_idx) {
         let before: Vec<String> = lines[..s].iter().map(|l| (*l).to_string()).collect();
-        let managed: Vec<String> = lines[s + 1..e]
+        let managed_numbered: Vec<(usize, String)> = lines[s + 1..e]
             .iter()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
+            .enumerate()
+            .map(|(i, l)| (s + 2 + i, l.trim().to_string()))
+            .filter(|(_, l)| !l.is_empty())
             .collect();
+        let managed: Vec<String> = managed_numbered.iter().map(|(_, l)| l.clone()).collect();
         let after: Vec<String> = lines[e + 1..].iter().map(|l| (*l).to_string()).collect();
         let mut outside = before.clone();
         outside.extend(after.iter().cloned());
         ParsedExclude {
             before,
             managed,
+            managed_numbered,
             after,
             outside,
             has_block: true,
@@ -150,6 +229,7 @@ fn parse_sections(content: &str) -> ParsedExclude {
         ParsedExclude {
             before: all.clone(),
             managed: Vec::new(),
+            managed_numbered: Vec::new(),
             after: Vec::new(),
             outside: all,
             has_block: false,
@@ -189,14 +269,17 @@ fn rewrite_with_block(content: &str, desired: &[String]) -> String {
     }
 }
 
+/// 块外用户写的行是否已经忽略了 `pattern`：同一路径，或它的某一级上层目录（不解析通配符）。
 fn covered_by_lines(lines: &[String], pattern: &str) -> bool {
     let target = pattern.trim_matches('/');
     lines.iter().any(|raw| {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
             return false;
         }
-        trimmed.trim_matches('/') == target
+        let line = trimmed.trim_matches('/');
+        target == line
+            || (target.starts_with(line) && target.as_bytes().get(line.len()) == Some(&b'/'))
     })
 }
 
@@ -265,41 +348,58 @@ mod tests {
         }
     }
 
+    fn roots() -> Vec<String> {
+        vec![
+            ".claude/settings.json".to_string(),
+            ".agents/plugins/aigit-agent/".to_string(),
+        ]
+    }
+
     #[test]
-    fn apply_and_remove_preserves_user_lines_and_skips_tracked_or_existing() {
+    fn apply_writes_exact_lines_preserves_user_lines_and_removes_only_own_block() {
         let tmp = TmpRepo::new("basic");
         let g = Git::discover(&tmp.0, false).unwrap();
         let ex = exclude_path(&g);
         fs::write(&ex, "# user header\n*.log\n.claude/\n").unwrap();
 
-        // `.claude/` 已经由用户写了，只加 `.agents/`。
-        assert!(apply(&g, Some(&tmp.0)).unwrap());
+        // `.claude/` 已由用户整棵忽略：只加 agy 的精确行。
+        let (changed, plan) = apply(&g, Some(&tmp.0), &roots()).unwrap();
+        assert!(changed);
+        assert!(plan.protect.is_empty() && plan.held.is_none());
         let text = fs::read_to_string(&ex).unwrap();
         assert!(text.contains("*.log\n.claude/\n"), "{text}");
         assert!(
-            text.contains("# aigit-setup start\n.agents/\n# aigit-setup end\n"),
+            text.contains(
+                "# aigit-setup start\n/.agents/plugins/aigit-agent/\n# aigit-setup end\n"
+            ),
             "{text}"
         );
 
         // 幂等重跑无改动。
-        assert!(!apply(&g, Some(&tmp.0)).unwrap());
+        assert!(!apply(&g, Some(&tmp.0), &roots()).unwrap().0);
 
-        // `--remove` 只撤自己加的块，用户的 `.claude/` 与 `*.log` 原样留着。
-        assert!(remove(&g).unwrap());
-        let after = fs::read_to_string(&ex).unwrap();
-        assert_eq!(after, "# user header\n*.log\n.claude/\n");
-        assert!(!remove(&g).unwrap());
+        // 没有宿主生成物要忽略：撤掉自己的块，用户的行原样留着。
+        assert!(apply(&g, Some(&tmp.0), &[]).unwrap().0);
+        assert_eq!(
+            fs::read_to_string(&ex).unwrap(),
+            "# user header\n*.log\n.claude/\n"
+        );
+        assert!(!apply(&g, Some(&tmp.0), &[]).unwrap().0);
     }
 
     #[test]
     fn skips_tracked_directory_and_writes_nothing_if_all_covered() {
         let tmp = TmpRepo::new("tracked");
-        fs::create_dir_all(tmp.0.join(".agents")).unwrap();
-        fs::write(tmp.0.join(".agents/readme.txt"), "tracked\n").unwrap();
+        fs::create_dir_all(tmp.0.join(".agents/plugins/aigit-agent")).unwrap();
+        fs::write(
+            tmp.0.join(".agents/plugins/aigit-agent/readme.txt"),
+            "tracked\n",
+        )
+        .unwrap();
         assert!(
             Command::new("git")
                 .current_dir(&tmp.0)
-                .args(["add", ".agents/readme.txt"])
+                .args(["add", ".agents/plugins/aigit-agent/readme.txt"])
                 .status()
                 .unwrap()
                 .success()
@@ -308,8 +408,8 @@ mod tests {
         let ex = exclude_path(&g);
         fs::write(&ex, "/.claude\n").unwrap();
 
-        // `.claude` 已在 exclude、`.agents` 已被跟踪 -> 不写空标记块。
-        assert!(!apply(&g, Some(&tmp.0)).unwrap());
+        // `.claude` 已在 exclude、agy 插件目录已被跟踪 -> 不写空标记块。
+        assert!(!apply(&g, Some(&tmp.0), &roots()).unwrap().0);
         assert_eq!(fs::read_to_string(&ex).unwrap(), "/.claude\n");
     }
 }

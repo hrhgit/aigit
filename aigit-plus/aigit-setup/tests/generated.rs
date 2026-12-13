@@ -90,6 +90,13 @@ exit 1
     );
 }
 
+fn assert_unowned_note(json: &Value, pat: &str) {
+    let note = common::step(json, "generated")["note"]
+        .as_str()
+        .unwrap_or("");
+    assert!(note.contains(pat) && note.contains("归属不明"), "{note}");
+}
+
 fn generated_values(env: &Env) -> Vec<String> {
     let r = env.repo.git_try(
         &env.repo.repo,
@@ -209,10 +216,12 @@ fn setup_writes_generated_checks_missing_and_remove_preserves_user_entries() {
     assert_eq!(step_status(&repair.json, "generated"), Some("done"));
     assert_eq!(env.setup(&["--check"]).code, 0);
 
-    // 6. --remove 只撤自己加过的 .agents/plugins/aigit-agent/，用户的两条原样保留。
+    // 6. --remove 只撤自己加过的 .agents/plugins/aigit-agent/，用户的两条原样保留，
+    //    并说明 .claude/settings.json 归属不明、不撤。
     let rm = env.setup(&["--remove"]);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
     assert_eq!(step_status(&rm.json, "generated"), Some("done"));
+    assert_unowned_note(&rm.json, ".claude/settings.json");
     assert_eq!(
         generated_values(&env),
         vec!["custom.gen", ".claude/settings.json"]
@@ -269,4 +278,61 @@ fn global_setup_skips_generated_and_dir_connected_adds_new_host_generated() {
         generated_values(&env),
         vec![".claude/settings.json", ".agents/plugins/aigit-agent/"]
     );
+}
+
+#[test]
+fn half_written_installs_are_resumed_or_left_alone_by_provenance() {
+    let env = Env::new("gen-half");
+    env.copy_host_package("claude");
+    env.copy_host_package("agy");
+    write_fake_claude(&env);
+    write_fake_agy(&env);
+    // 新版在“先记下、再写公共配置”之间中断：只有记录，没有公共配置。
+    env.repo.git(
+        &env.repo.repo,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "aigit-setup.generated",
+            ".claude/settings.json",
+        ],
+    );
+    // 旧版在“先写公共配置、再记下”之间中断：只有公共配置，归属不明。
+    env.repo.git(
+        &env.repo.repo,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "aigit.generated",
+            ".agents/plugins/aigit-agent/",
+        ],
+    );
+
+    let r = env.setup(&["--only", "agent"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(
+        generated_values(&env),
+        vec![".agents/plugins/aigit-agent/", ".claude/settings.json"]
+    );
+
+    let dry = env.setup(&["--remove", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
+    let note = common::step(&dry.json, "generated")["note"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(note.contains(".agents/plugins/aigit-agent/"), "{note}");
+    assert_eq!(
+        generated_values(&env),
+        vec![".agents/plugins/aigit-agent/", ".claude/settings.json"]
+    );
+
+    let rm = env.setup(&["--remove"]);
+    assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
+    // 能证明是自己加的撤掉；归属不明的旧条目保留。
+    assert_eq!(generated_values(&env), vec![".agents/plugins/aigit-agent/"]);
+    // 插件目录是本次安装从零创建、清单记下的，照常撤掉。
+    assert!(!env.repo.repo.join(".agents/plugins/aigit-agent").exists());
 }

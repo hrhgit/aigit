@@ -7,12 +7,14 @@ use crate::generated;
 use crate::hosts::{self, HostInspection};
 use crate::multi;
 use crate::on_event;
+use crate::owned;
+use crate::owned_step;
 use crate::plugins;
 use crate::remove_hosts::add_host_remove_steps;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus};
 use crate::{Error, Result, err};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `aigit setup --remove` 的参数。
 pub struct RemoveOpts {
@@ -123,11 +125,15 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
                 rec.affects.join("、")
             ));
         }
+        let project_dir = removed_project_dir(&ctx, &action);
         match execute_one(&ctx, action) {
             Ok(changed) => {
                 rec.status = StepStatus::Done;
                 rec.changed = changed;
                 report.changed |= changed;
+                if let Some(note) = project_dir.and_then(|d| leftover_note(&d)) {
+                    rec.note = Some(note);
+                }
             }
             Err((e, hint)) => {
                 let code = e.code;
@@ -171,7 +177,7 @@ fn build_remove_plan(
         if let Some(step) = make_generated_remove_step(git)? {
             steps.push(step);
         }
-        if exclude::inspect(git, ctx.project_dir())?.has_block {
+        if exclude::plan(git, ctx.project_dir(), &[])?.has_block {
             steps.push(make_exclude_remove_step(ctx)?);
         }
         if on_event::is_registered_any(git)? {
@@ -246,8 +252,23 @@ pub(crate) fn skip_remove(
 
 fn make_generated_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Option<PlannedRemove>> {
     let managed = generated::managed_patterns(git)?;
+    let unowned = generated::unowned_host_patterns(git)?;
+    let note = (!unowned.is_empty()).then(|| {
+        format!(
+            "aigit.generated 里的 {} 不是本程序记下加的（用户写的，或旧版安装中途停下留下的），归属不明，保留不撤",
+            unowned.join("、")
+        )
+    });
     if managed.is_empty() {
-        return Ok(None);
+        return Ok(note.map(|n| {
+            skip_remove(
+                "generated",
+                "generated_remove",
+                generated::KEY_GENERATED,
+                "从 aigit.generated 撤掉本程序写入的条目",
+                n,
+            )
+        }));
     }
     let cmd = format!("从 aigit.generated 撤掉 {}", managed.join("、"));
     let rec = StepRecord::simple(
@@ -257,7 +278,8 @@ fn make_generated_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Option
         StepStatus::Planned,
         cmd,
     )
-    .with_affects(vec![".git/config (aigit.generated)".into()]);
+    .with_affects(vec![".git/config (aigit.generated)".into()])
+    .with_note(note);
     Ok(Some(PlannedRemove {
         record: rec,
         action: Some(RemoveAction::RemoveGenerated),
@@ -267,9 +289,9 @@ fn make_generated_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Option
 
 fn make_exclude_remove_step(ctx: &RepoContext) -> Result<PlannedRemove> {
     let git = ctx.git.as_ref().expect("checked above");
-    let insp = exclude::inspect(git, ctx.project_dir())?;
-    let cmd = "从 info/exclude 撤掉 .claude/、.agents/";
-    if !insp.has_block {
+    let plan = exclude::plan(git, ctx.project_dir(), &[])?;
+    let cmd = "从 info/exclude 撤掉本程序的宿主路径";
+    if !plan.has_block {
         return Ok(skip_remove(
             "exclude",
             "exclude_remove",
@@ -285,7 +307,11 @@ fn make_exclude_remove_step(ctx: &RepoContext) -> Result<PlannedRemove> {
         StepStatus::Planned,
         cmd,
     )
-    .with_affects(vec![insp.path.display().to_string()]);
+    .with_affects(vec![plan.path.display().to_string()])
+    .with_note(
+        plan.note()
+            .map(|n| format!("{n}（实跑时按撤完宿主后的文件重新盘点）")),
+    );
     Ok(PlannedRemove {
         record: rec,
         action: Some(RemoveAction::RemoveExclude),
@@ -402,6 +428,25 @@ fn make_purge_step(ctx: &RepoContext, purge: bool) -> PlannedRemove {
     }
 }
 
+/// 撤项目级宿主时动到的工作目录（撤完后据此报出留下的文件）。
+fn removed_project_dir(ctx: &RepoContext, action: &RemoveAction) -> Option<PathBuf> {
+    match action {
+        RemoveAction::Host {
+            insp, target_dir, ..
+        } if insp.host.supports_project() => target_dir
+            .clone()
+            .or_else(|| ctx.project_dir().map(PathBuf::from)),
+        RemoveAction::OrphanAgyProject(root) => Some(root.clone()),
+        _ => None,
+    }
+}
+
+/// 撤完宿主后这个目录里还留着、没有本程序创建依据的宿主文件（只列路径和原因）。
+fn leftover_note(dir: &Path) -> Option<String> {
+    let claims = owned::compute(dir);
+    owned_step::unclaimed_note(&[dir.to_path_buf()], &[claims])
+}
+
 fn execute_one(
     ctx: &RepoContext,
     action: RemoveAction,
@@ -430,7 +475,9 @@ fn execute_one(
             hosts::remove_orphan_agy_project(&root).map_err(|e| (e, None))
         }
         RemoveAction::RemoveGenerated => generated::remove(git).map_err(|e| (e, None)),
-        RemoveAction::RemoveExclude => exclude::remove(git).map_err(|e| (e, None)),
+        RemoveAction::RemoveExclude => exclude::apply(git, ctx.project_dir(), &[])
+            .map(|(changed, _)| changed)
+            .map_err(|e| (e, None)),
         RemoveAction::UnregisterDirHook => on_event::unregister(ctx).map_err(|e| (e, None)),
         RemoveAction::Plugin(plugin) => {
             let out = plugins::uninstall_plugin(ctx, plugin).map_err(|e| {

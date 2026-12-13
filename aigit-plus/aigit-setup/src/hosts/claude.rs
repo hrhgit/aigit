@@ -7,6 +7,7 @@
 //!   写入 `~/.claude/settings.json`。
 
 use super::{Host, HostInspection, format_host_failure, run_host_cmd};
+use crate::owned;
 use crate::{Error, Result, platform};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -14,6 +15,27 @@ use std::path::{Path, PathBuf};
 
 const PLUGIN_NAME: &str = "aigit-agent";
 const PLUGIN_ID: &str = "aigit-agent@aigit";
+/// 项目级配置（相对工作目录根）。
+pub const PROJECT_SETTINGS: &str = ".claude/settings.json";
+
+/// 配置里只有 `aigit-agent` 自己的内容：顶层只有 `$schema`、`enabledPlugins`（只含本插件）、
+/// `extraKnownMarketplaces`（只含市场 `aigit`）。只用来核对“本次安装从零写出的文件确实是插件的样子”，
+/// 不能单凭它认领：用户手写的同样内容也满足它（见 `crate::owned`）。
+pub fn settings_only_plugin(bytes: &[u8]) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    map.iter().all(|(k, v)| match k.as_str() {
+        "$schema" => v.is_string(),
+        "enabledPlugins" => v
+            .as_object()
+            .is_some_and(|m| m.keys().all(|id| id == PLUGIN_ID || id == PLUGIN_NAME)),
+        "extraKnownMarketplaces" => v
+            .as_object()
+            .is_some_and(|m| m.keys().all(|name| name == "aigit")),
+        _ => false,
+    })
+}
 
 #[derive(Default, Clone, Copy)]
 struct ClaudeStatus {
@@ -414,6 +436,8 @@ pub fn install(
             )
         })?
     };
+    // 动手前记下配置的底子：原来没有（或仍是本程序记过的那份）才在装好后认领。
+    let base = (!global).then(|| owned::baseline(run_cwd, &[PROJECT_SETTINGS.to_string()]));
     let pkg = pkg_dir.to_string_lossy().into_owned();
     let args = [
         "plugin",
@@ -435,6 +459,9 @@ pub fn install(
             "host_install",
             format_host_failure("claude", "plugin install", &out),
         ));
+    }
+    if let Some(base) = &base {
+        base.record(PROJECT_SETTINGS, |_, bytes| settings_only_plugin(bytes))?;
     }
     let note = if !global {
         Some("项目级配置已写入 .claude/settings.json；本地市场索引登记在 ~/.claude/plugins/".into())
@@ -467,17 +494,30 @@ pub fn remove(program: &Path, repo_root: Option<&Path>, cwd: &Path, global: bool
     } else {
         repo_root.unwrap_or(cwd)
     };
+    // 卸载前这份配置是不是本程序从零写出、且之后没人改过的：只有这样，卸载后留下的空壳才归本程序删。
+    let ours = !global && owned::is_owned(run_cwd, PROJECT_SETTINGS);
     uninstall_id(program, run_cwd, PLUGIN_ID, scope)?;
     if !global {
-        cleanup_empty_project_settings(run_cwd);
+        if ours {
+            cleanup_empty_project_settings(run_cwd);
+        }
+        // 只是去掉不再相符的条目；写不成也不影响判断（不相符的条目本来就不作数）。
+        let _ = owned::refresh(run_cwd);
     }
     Ok(true)
 }
 
-/// 真实 `claude plugin uninstall --scope project` 会留下 `{"enabledPlugins": {}}`；
-/// 若该文件未被 git 跟踪且没有其它字段，顺手删掉并清掉空的 `.claude/`，免得撤掉 exclude 后变成未跟踪文件。
+/// 真实 `claude plugin uninstall --scope project` 会留下 `{"enabledPlugins": {}}`；调用方已确认这份配置
+/// 卸载前归本程序，这里再要求它未被 git 跟踪、只剩空的 `enabledPlugins`、`.claude` 不是软链接才删，
+/// 并清掉空的 `.claude/`。用户原有或混写过的配置只由宿主去掉自己的键，文件留着。
 fn cleanup_empty_project_settings(repo_root: &Path) {
+    if !aigit_plugin_kit::owned::parents_real(repo_root, PROJECT_SETTINGS) {
+        return;
+    }
     let settings = repo_root.join(".claude").join("settings.json");
+    if !std::fs::symlink_metadata(&settings).is_ok_and(|m| m.file_type().is_file()) {
+        return;
+    }
     let Ok(text) = std::fs::read_to_string(&settings) else {
         return;
     };
@@ -493,14 +533,8 @@ fn cleanup_empty_project_settings(repo_root: &Path) {
     if !only_empty_plugins {
         return;
     }
-    let mut cmd = aigit_plugin_kit::git::command(repo_root);
-    cmd.args(["ls-files", "--", ".claude/settings.json"]);
-    if aigit_plugin_kit::git::output(&mut cmd, None)
-        .is_ok_and(|o| o.code == 0 && !o.text().is_empty())
-    {
-        return;
-    }
-    if std::fs::remove_file(&settings).is_ok()
+    if owned::tracked_under(repo_root, PROJECT_SETTINGS).is_ok_and(|t| t.is_empty())
+        && std::fs::remove_file(&settings).is_ok()
         && let Some(dir) = settings.parent()
         && std::fs::read_dir(dir)
             .ok()
