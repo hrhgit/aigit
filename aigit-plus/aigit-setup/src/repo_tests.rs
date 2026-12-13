@@ -156,7 +156,7 @@ fn bare_repo_and_separate_or_configured_worktree_behave_consistently() {
     assert!(!wb_ctx.bare);
     assert_eq!(
         canon_list(&[wb_ctx.project_dir().unwrap().to_path_buf()]),
-        canon_list(&[wb.clone()])
+        canon_list(std::slice::from_ref(&wb))
     );
     assert_eq!(canon_list(&list_workdirs(&wb_ctx)), canon_list(&[wb]));
 

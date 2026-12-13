@@ -6,8 +6,8 @@ use super::walk::files_below;
 use super::{INDEX, SnapshotScope};
 use crate::center::Center;
 use crate::workdir::WorkDir;
-use crate::workdir::recover_files::{Action, WriteStep};
 use crate::workdir::state::TreeMove;
+use crate::workdir::write::WriteStep;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,16 +143,15 @@ fn read_only_and_uncommitted_staged_snapshots_preserve_private_index_and_trust()
     );
 
     // 2. `peek_tree_for_step` takes immutable `&WorkDir` and returns the exact same tree.
-    let step = WriteStep::new(
+    let step = WriteStep::follow(
         ".".into(),
-        Some("refs/heads/main".into()),
+        "refs/heads/main".into(),
         head.clone(),
         head.clone(),
         TreeMove {
             from: seed_tree.clone(),
             to: seed_tree.clone(),
         },
-        Action::Follow,
     );
     let wd_ref: &WorkDir = &wd;
     assert_eq!(wd_ref.peek_tree_for_step(&step).unwrap(), peeked);
