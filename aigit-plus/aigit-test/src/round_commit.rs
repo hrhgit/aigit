@@ -11,7 +11,7 @@ use crate::case_store::{self, GoneTarget};
 use crate::config::{Config, TestUnit};
 use crate::deliver::{self, PendingBlock, PendingGoneSend, PendingTell};
 use crate::engine::{RoundBase, UnitSummary};
-use crate::evidence;
+use crate::evidence::{self, Evidence};
 use crate::git::{Repo, short_id};
 use crate::gone_store::{self, NewGoneAlarm};
 use crate::notify::{self, TELL_KEY};
@@ -98,6 +98,7 @@ pub(crate) fn maybe_set_alarm(rec: &mut BlockRecord, alarm_after: u32) {
 pub(crate) fn finalize_round(
     repo: &Repo,
     config: &Config,
+    ev: &Evidence,
     base: &RoundBase,
     units: &[TestUnit],
     told: &BTreeSet<String>,
@@ -111,21 +112,12 @@ pub(crate) fn finalize_round(
     }
     update_unrun_failing_blocks(repo, config, base, units, round);
 
-    let mut final_blocks: Vec<&BlockRecord> = Vec::new();
-    for (key, b) in &base.existing {
-        if base.pruned_keys.contains(key) || round.upserts.contains_key(key) {
-            continue;
-        }
-        final_blocks.push(b);
-    }
-    final_blocks.extend(round.upserts.values());
-    final_blocks
-        .sort_by(|a, b| (&a.display_name, &a.block_key).cmp(&(&b.display_name, &b.block_key)));
+    let final_blocks = collect_final_blocks(base, &round.upserts);
     round.part_round = !base.suite_only;
     let ran = |key: &str| units.iter().any(|u| u.key == key);
     // A suite-only round concludes on the suite: named failures it left alone
-    // are outside its conclusion (unverified unless seen on this very main),
-    // except the one a failing suite was traced to, which stands for it.
+    // stay outside its conclusion unless their evidence already stands on main
+    // or a failing suite was traced to them.
     let suite_blames: BTreeSet<&str> = round
         .summaries
         .iter()
@@ -137,8 +129,11 @@ pub(crate) fn finalize_round(
             .culprit_commit
             .as_deref()
             .is_some_and(|c| suite_blames.contains(c));
-        let confirmed_here = b.last_tested_commit.as_deref() == Some(base.main.as_str());
-        base.suite_only && b.block_key != "@all" && !ran(&b.block_key) && !blamed && !confirmed_here
+        base.suite_only
+            && b.block_key != "@all"
+            && !ran(&b.block_key)
+            && !blamed
+            && !ev.block_stands_on(b, &base.main)
     };
     let failing: Vec<&BlockRecord> = final_blocks
         .into_iter()
@@ -154,7 +149,8 @@ pub(crate) fn finalize_round(
         .partition(|b| round.unverified.contains(&b.block_key));
     // Unverified failures (recheck timed out, or named failures skipped by a
     // suite-only round) and `--all` over an unsettled `part` main never write
-    // `tests: pass` or advance `last_passed`.
+    // `tests: pass` or advance `last_passed`; a passing/timed-out suite-only
+    // round also leaves any existing note untouched while inconclusive.
     let inconclusive = !round.unverified.is_empty() || base.part_unsettled;
     round.passed = problems.is_empty() && !inconclusive;
     round.notice = (problems.is_empty() && base.part_unsettled && round.unverified.is_empty())
@@ -162,10 +158,49 @@ pub(crate) fn finalize_round(
             "整套命令已通过，但 part 模式下的命名块尚未在当前主干核实，暂不写 tests: pass"
                 .to_string()
         });
-    round.note_text = (!problems.is_empty() || !inconclusive)
-        .then(|| notify::build_note(&round.summaries, &problems));
+    let confirmed_by_suite = round
+        .summaries
+        .iter()
+        .any(|s| s.block == "all" && s.state != "pass" && !s.unverified);
+    let write_note =
+        !inconclusive || (!problems.is_empty() && (!base.suite_only || confirmed_by_suite));
+    round.note_text = write_note.then(|| notify::build_note(&round.summaries, &problems));
+    round.pending_tells = stage_pending_tells(
+        base,
+        told,
+        &problems,
+        &unverified,
+        &round.changed_dirs,
+        &mut round.new_blocks,
+    );
+}
 
-    // A directory told only about unverified failures is confirmed where they were seen.
+fn collect_final_blocks<'a>(
+    base: &'a RoundBase,
+    upserts: &'a BTreeMap<String, BlockRecord>,
+) -> Vec<&'a BlockRecord> {
+    let mut final_blocks: Vec<&BlockRecord> = base
+        .existing
+        .iter()
+        .filter(|(key, _)| !base.pruned_keys.contains(*key) && !upserts.contains_key(*key))
+        .map(|(_, b)| b)
+        .collect();
+    final_blocks.extend(upserts.values());
+    final_blocks
+        .sort_by(|a, b| (&a.display_name, &a.block_key).cmp(&(&b.display_name, &b.block_key)));
+    final_blocks
+}
+
+/// Build durable `--confirm` / `--sync` agent tells for this round.
+/// A directory told only about unverified failures is confirmed where they were seen.
+fn stage_pending_tells(
+    base: &RoundBase,
+    told: &BTreeSet<String>,
+    problems: &[&BlockRecord],
+    unverified: &[&BlockRecord],
+    changed_dirs: &BTreeSet<String>,
+    new_blocks: &mut BTreeMap<String, Vec<PendingBlock>>,
+) -> Vec<PendingTell> {
     let verified: BTreeSet<String> = problems
         .iter()
         .filter_map(|b| deliver::told_to(b))
@@ -174,21 +209,23 @@ pub(crate) fn finalize_round(
         .iter()
         .filter_map(|b| Some((deliver::told_to(b)?, b.last_tested_commit.clone()?)))
         .collect();
-    for dir in told.union(&round.changed_dirs) {
-        let sync = round.changed_dirs.contains(dir) || round.new_blocks.contains_key(dir);
-        let new_blocks = round.new_blocks.remove(dir).unwrap_or_default();
+    let mut pending = Vec::new();
+    for dir in told.union(changed_dirs) {
+        let sync = changed_dirs.contains(dir) || new_blocks.contains_key(dir);
+        let dir_blocks = new_blocks.remove(dir).unwrap_or_default();
         let anchor = anchors
             .get(dir)
             .filter(|_| !sync && !verified.contains(dir));
-        round.pending_tells.push(PendingTell {
+        pending.push(PendingTell {
             target_dir: dir.clone(),
             tell_key: TELL_KEY.to_string(),
             action: if sync { "sync" } else { "confirm" }.to_string(),
             main_commit: anchor.map_or(&base.main, |c| c).clone(),
-            new_blocks,
+            new_blocks: dir_blocks,
             payload: None,
         });
     }
+    pending
 }
 
 /// Failing blocks this round did not run: their inputs did not change, so

@@ -9,7 +9,7 @@ use crate::bisect::{EvalCtx, ReadsOutcome};
 use crate::config::{Config, TestUnit};
 use crate::coverage;
 use crate::deliver;
-use crate::evidence::{Evidence, META_PART_TESTED};
+use crate::evidence::Evidence;
 use crate::failed;
 use crate::git::Repo;
 use crate::notify;
@@ -86,10 +86,6 @@ pub fn test_commit(
     flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
     let last_tested = db.get_meta("last_tested")?;
-    // `part` selects against the last round that settled every named block.
-    let part_tested = db
-        .get_meta(META_PART_TESTED)?
-        .or_else(|| last_tested.clone());
     let existing: BTreeMap<String, BlockRecord> = db
         .list_blocks()?
         .into_iter()
@@ -101,14 +97,19 @@ pub fn test_commit(
         .cloned()
         .collect();
     let mut ev = Evidence::load(db, config)?;
-    let part_unsettled =
-        ev.part_unsettled(config, part_tested.as_deref(), main_commit, opts.force_all);
+    // `part` selects against the last round that settled every named block,
+    // falling back to `last_tested` for legacy databases without `part_tested`.
+    let part_base = ev
+        .part_tested()
+        .or(last_tested.as_deref())
+        .map(str::to_string);
+    let part_unsettled = ev.part_unsettled(config, main_commit, opts.force_all);
     let base = RoundBase {
         existing,
         pruned_keys,
         main: main_commit.to_string(),
         is_new_commit: last_tested.as_deref() != Some(main_commit),
-        is_new_part_commit: part_tested.as_deref() != Some(main_commit),
+        is_new_part_commit: part_base.as_deref() != Some(main_commit),
         suite_only: config.suite_only(opts.force_all),
         part_unsettled,
     };
@@ -118,7 +119,7 @@ pub fn test_commit(
     let (mut units, clean_refresh, cold_start) = auto::select_units(
         &mut ctx,
         &base.existing,
-        part_tested.as_deref(),
+        part_base.as_deref(),
         main_commit,
         opts,
     )?;
@@ -144,7 +145,7 @@ pub fn test_commit(
             return Err(e);
         }
     };
-    finalize_round(repo, config, &base, &units, &told, &mut round);
+    finalize_round(repo, config, &ev, &base, &units, &told, &mut round);
     round.config_def = ev.config_def();
     round.refresh_update = plan_refresh(
         &mut ctx,

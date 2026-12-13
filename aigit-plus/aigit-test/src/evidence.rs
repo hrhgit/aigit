@@ -47,6 +47,7 @@ pub struct Evidence {
     defs: BTreeMap<String, String>,
     recorded: BTreeMap<String, String>,
     prev_unverified: BTreeSet<String>,
+    part_tested: Option<String>,
     mode: Mode,
     /// Units run only to recheck a failure: a time-out there concludes nothing.
     pub rechecks: BTreeSet<String>,
@@ -63,9 +64,15 @@ impl Evidence {
             defs,
             recorded,
             prev_unverified: unverified(db)?,
+            part_tested: db.get_meta(META_PART_TESTED)?,
             mode: config.mode,
             rechecks: BTreeSet::new(),
         })
+    }
+
+    /// The main commit settled by the last `part` round (`meta['part_tested']`), if any.
+    pub fn part_tested(&self) -> Option<&str> {
+        self.part_tested.as_deref()
     }
 
     /// The current definition of `key`, recorded once it concludes this round.
@@ -89,23 +96,39 @@ impl Evidence {
         hash_config_def(self.mode, &self.defs)
     }
 
+    /// True if any unit required by this round's scope lacks standing evidence
+    /// for its current definition (new, redefined, or legacy state).
+    pub fn required_missing(&self, config: &Config, force_all: bool) -> bool {
+        config
+            .required(force_all)
+            .iter()
+            .any(|u| self.missing(&u.key))
+    }
+
+    /// True when `part` mode's named-block scope has not yet been settled on
+    /// `main`: either no `part` round has settled `main` yet, or some named
+    /// block lacks standing evidence for its current definition.
+    pub fn part_scope_unsettled(&self, config: &Config, main: &str) -> bool {
+        config.mode == Mode::Part
+            && !config.blocks.is_empty()
+            && (self.part_tested.as_deref() != Some(main) || self.required_missing(config, false))
+    }
+
     /// True when a one-off `--all` run executes only `@all` under `mode=part`
-    /// while named blocks have not yet been settled on `main`.
-    pub fn part_unsettled(
-        &self,
-        config: &Config,
-        part_tested: Option<&str>,
-        main: &str,
-        force_all: bool,
-    ) -> bool {
-        if !(force_all && config.mode == Mode::Part && config.suite_only(force_all)) {
-            return false;
-        }
-        part_tested != Some(main)
-            || config
-                .all_blocks(false)
-                .iter()
-                .any(|u| self.missing(&u.key))
+    /// while the `part` scope on `main` is still unsettled.
+    pub fn part_unsettled(&self, config: &Config, main: &str, force_all: bool) -> bool {
+        force_all && config.suite_only(force_all) && self.part_scope_unsettled(config, main)
+    }
+
+    /// Whether an unrun named block's recorded conclusion stands on `main`:
+    /// its current definition has evidence, it was not left unverified by the
+    /// previous round, and either it ran directly on `main` or a `part` round
+    /// settled `main` (carrying unchanged blocks forward).
+    pub fn block_stands_on(&self, rec: &BlockRecord, main: &str) -> bool {
+        !self.missing(&rec.block_key)
+            && !self.prev_unverified.contains(&rec.block_key)
+            && (rec.last_tested_commit.as_deref() == Some(main)
+                || self.part_tested.as_deref() == Some(main))
     }
 
     /// Add to `units` what this round must also run: a stale whole-tree or
@@ -131,7 +154,10 @@ impl Evidence {
             }
         }
         let suite_unsettled = existing.get("@all").is_some_and(|r| r.state != "ok");
-        if suite_unsettled && let Some(suite) = config.suite() {
+        if suite_unsettled
+            && !needed.iter().any(|u| u.key == "@all")
+            && let Some(suite) = config.suite()
+        {
             needed.insert(0, suite);
         }
         for unit in needed {
@@ -216,19 +242,17 @@ fn no_failure(rec: Option<&BlockRecord>) -> bool {
     rec.is_none_or(|r| r.state == "ok")
 }
 
-/// Whether a round is due for `main`: it was not tested yet, a `part` round
-/// has not yet settled `main`, or the configuration changed since the last round.
+/// Whether a background round is due for `main`: it was not tested yet, a `part`
+/// round has not yet settled `main`, any required unit lacks current-definition
+/// evidence, or the configuration changed since the last round.
 pub fn round_due(db: &StateDb, config: &Config, main: &str) -> Result<bool> {
     if db.get_meta("last_tested")?.as_deref() != Some(main) {
         return Ok(true);
     }
-    if config.mode == Mode::Part
-        && !config.blocks.is_empty()
-        && db.get_meta(META_PART_TESTED)?.as_deref() != Some(main)
-    {
+    let ev = Evidence::load(db, config)?;
+    if ev.part_scope_unsettled(config, main) || ev.required_missing(config, false) {
         return Ok(true);
     }
-    let ev = Evidence::load(db, config)?;
     Ok(db.get_meta(META_CONFIG_DEF)?.as_deref() != Some(ev.config_def().as_str()))
 }
 
@@ -381,5 +405,95 @@ mod tests {
         c.cmd = Some("make check".into());
         assert_ne!(defs(&c)[0], suite);
         assert_eq!(defs(&c)[1], block);
+    }
+
+    fn temp_db(tag: &str) -> (std::path::PathBuf, StateDb) {
+        let dir = std::env::temp_dir().join(format!("aigit-test-ev-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = StateDb::open(&dir).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn round_due_matches_mode_scope_without_looping() {
+        let (dir, db) = temp_db("round-due");
+        let base = config();
+        let main = "c1";
+        let ev0 = Evidence::load(&db, &base).unwrap();
+        let tx = db.immediate_tx().unwrap();
+        let all_def = BTreeMap::from([("@all".to_string(), ev0.def("@all").unwrap().clone())]);
+        commit_tx(
+            &tx,
+            &all_def,
+            &[],
+            &ev0.config_def(),
+            &BTreeSet::new(),
+            Some(main),
+        )
+        .unwrap();
+        crate::state::set_meta_tx(&tx, "last_tested", main).unwrap();
+        tx.commit().unwrap();
+
+        // `part` needs `block:a`, even though `last_tested`, `part_tested`, and `config_def` match.
+        assert!(round_due(&db, &base, main).unwrap());
+
+        // `mode=all` only needs `@all`, so missing `block:a` must NOT re-trigger `_worker`.
+        let mut all_mode = base.clone();
+        all_mode.mode = Mode::All;
+        let all_cfg = config_def_for(&all_mode);
+        db.set_meta(META_CONFIG_DEF, &all_cfg).unwrap();
+        assert!(!round_due(&db, &all_mode, main).unwrap());
+
+        // `mode=part` only needs named blocks, so missing `@all` must NOT re-trigger `_worker`.
+        let tx = db.immediate_tx().unwrap();
+        let blk_def =
+            BTreeMap::from([("block:a".to_string(), ev0.def("block:a").unwrap().clone())]);
+        commit_tx(
+            &tx,
+            &blk_def,
+            &["@all".to_string()],
+            &ev0.config_def(),
+            &BTreeSet::new(),
+            Some(main),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(!round_due(&db, &base, main).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_stands_on_requires_current_def_verified_and_settled_main() {
+        let base = config();
+        let defs = config_unit_defs(&base);
+        let mut rec = BlockRecord::new_ok("block:a".into(), "a".into());
+        rec.state = "failing".into();
+        rec.last_tested_commit = Some("c1".into());
+
+        let mut ev = Evidence {
+            defs: defs.clone(),
+            recorded: defs,
+            prev_unverified: BTreeSet::new(),
+            part_tested: Some("c2".into()),
+            mode: Mode::Part,
+            rechecks: BTreeSet::new(),
+        };
+        assert!(ev.block_stands_on(&rec, "c1"), "directly tested on c1");
+        assert!(
+            ev.block_stands_on(&rec, "c2"),
+            "carried over via part_tested=c2"
+        );
+        assert!(!ev.block_stands_on(&rec, "c3"), "unsettled c3");
+
+        ev.prev_unverified.insert("block:a".into());
+        assert!(
+            !ev.block_stands_on(&rec, "c2"),
+            "prior timeout stays unverified"
+        );
+        ev.prev_unverified.clear();
+
+        ev.recorded.remove("block:a");
+        assert!(!ev.block_stands_on(&rec, "c1"), "missing/legacy def");
+        assert!(!ev.block_stands_on(&rec, "c2"), "redefined block");
     }
 }
