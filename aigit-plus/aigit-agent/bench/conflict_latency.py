@@ -12,7 +12,6 @@ import argparse
 import importlib.util
 import itertools
 import json
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -93,26 +92,7 @@ def resolve_bin_set(raw: str, label: str) -> BinSet:
     d = Path(raw).resolve()
     if not d.is_dir():
         raise ValueError(f"{label} binary directory not found: {d}")
-    found: list[Path] = []
-    for name in ("aigit", "aigit-agent"):
-        p = d / (f"{name}.exe" if os.name == "nt" and not (d / name).is_file() else name)
-        if not p.is_file() or not os.access(p, os.X_OK):
-            raise ValueError(f"{label} missing executable {name!r} in {d}")
-        found.append(p)
-    return BinSet(label, d, found[0], found[1])
-
-
-def make_bin_env(root: Path, bs: BinSet) -> dict[str, str]:
-    home, tmp_dir = root / f"home-{bs.label}", root / f"tmp-{bs.label}"
-    for d in (home / ".config", tmp_dir):
-        d.mkdir(parents=True, exist_ok=True)
-    gitconfig = home / ".gitconfig"
-    if not gitconfig.exists():
-        gitconfig.write_text("", encoding="utf-8")
-    env = dict(qb.make_env(home, gitconfig, tmp_dir), GIT_TERMINAL_PROMPT="0")
-    env["PATH"] = f"{bs.bin_dir}{os.pathsep}{env.get('PATH', '')}"
-    env["AIGIT_EXE"] = str(bs.aigit)
-    return env
+    return BinSet(label, d, cb.executable(d, label, "aigit"), cb.executable(d, label, "aigit-agent"))
 
 
 def extract_reply(host: str, stdout: str) -> tuple[str, str | None]:
@@ -500,7 +480,7 @@ def main(argv: list[str]) -> int:
         root = Path(tmp_str)
         trace_dir = root / "traces"
         trace_dir.mkdir()
-        bin_envs = {bs.label: make_bin_env(root, bs) for bs in bin_sets}
+        bin_envs = {bs.label: cb.make_bin_env(root, bs.label, bs.aigit) for bs in bin_sets}
         try:
             env_info = qb.collect_env_info(root, bin_envs["baseline"])
             for bs in bin_sets:

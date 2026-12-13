@@ -2,7 +2,7 @@
 """Black-box parallel collaboration benchmark for aigit workdir actions."""
 from __future__ import annotations
 
-import argparse, collections, importlib.util, itertools, json, sys, tempfile, threading, time
+import argparse, collections, importlib.util, itertools, json, os, sys, tempfile, threading, time
 from pathlib import Path
 
 _BENCH_DIR = Path(__file__).resolve().parent
@@ -48,6 +48,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ):
         ap.add_argument(name, **kw)
     return ap.parse_args(argv)
+
+def executable(directory: Path, label: str, name: str) -> Path:
+    path = directory / name
+    if os.name == "nt" and not path.is_file():
+        path = directory / f"{name}.exe"
+    return qb.validate_binary(str(path), label)
+
+
+def make_bin_env(root: Path, label: str, aigit: Path) -> dict[str, str]:
+    """Keep the tested CLI and its helpers on the same side of a comparison."""
+    home, tmp_dir = root / f"home-{label}", root / f"tmp-{label}"
+    for directory in (home / ".config", tmp_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    gitconfig = home / ".gitconfig"
+    if not gitconfig.exists():
+        gitconfig.write_text("", encoding="utf-8")
+    env = qb.make_env(home, gitconfig, tmp_dir)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["PATH"] = f"{aigit.parent}{os.pathsep}{env['PATH']}"
+    env["AIGIT_EXE"] = str(aigit)
+    return env
+
 
 def mode_env(base: dict[str, str], mode: str, no_runner: bool = False) -> dict[str, str]:
     return {**base, **({"AIGIT_NO_LIB": "1"} if mode == "no_lib" else {}), **({"AIGIT_NO_RUNNER": "1"} if no_runner else {})}
