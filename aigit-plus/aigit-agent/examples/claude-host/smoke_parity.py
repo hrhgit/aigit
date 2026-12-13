@@ -13,6 +13,7 @@ user-visible parity across both Git modes (`lib` and `AIGIT_NO_LIB=1`):
 
 Usage:
   python3 smoke_parity.py --bin-dir /path/to/target/debug \
+      [--adapter /abs/path/to/adapter] [--lineage] \
       [--git-mode auto|lib|no-lib|both] [--json] [--keep-temp]
 """
 
@@ -27,6 +28,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from smoke import BUNDLE_DIR, build_env, copy_runtime_bundle
+from smoke_lineage import step_lineage_on_demand_replay
 from smoke_support import SmokeError, call_hook, check, held_info, init_repo, run, run_json
 
 REQUIRED_BINS = ("aigit", "aigit-agent")
@@ -45,8 +47,24 @@ def resolve_git_modes(cli_mode: str, environ: Mapping[str, str] | None = None) -
     return ("lib",) if raw in ("", "0", "false") else ("no-lib",)
 
 
+def _bin_exe(bin_dir: Path, name: str) -> Path:
+    return bin_dir / (f"{name}.exe" if os.name == "nt" else name)
+
+
+def resolve_adapter(raw: str) -> Path:
+    check(isinstance(raw, str) and bool(raw.strip()), "--adapter 路径不能为空")
+    candidate = Path(raw).absolute()
+    check(candidate.exists(), f"--adapter 不存在：{candidate}")
+    check(not candidate.is_dir(), f"--adapter 不能是目录：{candidate}")
+    check(candidate.is_file(), f"--adapter 不是普通可执行文件：{candidate}")
+    check(os.access(candidate, os.X_OK), f"--adapter 不可执行：{candidate}")
+    return candidate
+
+
 def env_for_git_mode(bin_dir: Path, root: Path, home: Path, git_mode: str) -> dict:
+    bin_dir = bin_dir.resolve()
     env = build_env(bin_dir, root, home)
+    env["AIGIT_AGENT_BIN"] = str(_bin_exe(bin_dir, "aigit-agent"))
     if git_mode == "no-lib":
         env["AIGIT_NO_LIB"] = "1"
     else:
@@ -116,7 +134,7 @@ class HostSide:
 
     @property
     def aigit(self) -> str:
-        return str(self.bin_dir / "aigit")
+        return str(_bin_exe(self.bin_dir, "aigit"))
 
     def _init_repo(self) -> None:
         init_repo(self.repo, self.env)
@@ -157,7 +175,7 @@ class HostSide:
         full = {"hook_event_name": hook, "cwd": str(self.wt), **payload}
         if self.adapter is None:
             res = run(
-                [str(self.bin_dir / "aigit-agent"), "hook", "claude", hook],
+                [str(_bin_exe(self.bin_dir, "aigit-agent")), "hook", "claude", hook],
                 self.wt, self.env, inp=json.dumps(full), ok=False,
             )
         else:
@@ -443,7 +461,7 @@ SCENARIOS = (
 )
 
 
-def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str) -> list[dict]:
+def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str, lineage: bool = False) -> list[dict]:
     mode_dir = root / f"mode-{git_mode}"
     home = mode_dir / "home"
     home.mkdir(parents=True)
@@ -454,31 +472,43 @@ def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str) -> list[di
         builtin = HostSide("claude", bin_dir, sc_dir / "builtin", env, adapter=None)
         external = HostSide("claude-code", bin_dir, sc_dir / "external", env, adapter=adapter)
         results.append(fn(builtin, external, git_mode))
+    if lineage:
+        side = HostSide("claude-code", bin_dir, mode_dir / "lineage", env, adapter)
+        step_lineage_on_demand_replay(bin_dir, adapter, mode_dir, side.wt, env)
     return results
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Built-in `claude` vs standalone `claude-code` parity replay")
     ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt aigit and aigit-agent")
+    ap.add_argument("--lineage", action="store_true", help="Also replay the standalone adapter's three-level handoffs and missing evidence")
+    ap.add_argument(
+        "--adapter",
+        help="Path to standalone adapter executable to test as `claude-code` (default: copy Python sample bundle)",
+    )
     ap.add_argument("--git-mode", choices=("auto", "lib", "no-lib", "both"), default="auto", help="Git backend mode(s) to run")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")
     ap.add_argument("--keep-temp", action="store_true", help="Keep isolated temporary directory")
     args = ap.parse_args(argv)
 
-    bin_dir = Path(args.bin_dir).resolve()
-    for name in REQUIRED_BINS:
-        exe = bin_dir / (f"{name}.exe" if os.name == "nt" else name)
-        check(exe.is_file() and os.access(exe, os.X_OK), f"缺少可执行文件：{exe}")
-
-    modes = resolve_git_modes(args.git_mode)
-    root = Path(tempfile.mkdtemp(prefix="aigit-claude-parity-"))
+    root: Path | None = None
     try:
-        adapter = copy_runtime_bundle(BUNDLE_DIR, root / "plugin")
-        runs = {mode: run_mode(bin_dir, adapter, root, mode) for mode in modes}
+        bin_dir = Path(args.bin_dir).resolve()
+        for name in REQUIRED_BINS:
+            exe = _bin_exe(bin_dir, name)
+            check(exe.is_file() and os.access(exe, os.X_OK), f"缺少可执行文件：{exe}")
+
+        modes = resolve_git_modes(args.git_mode)
+        custom_adapter = resolve_adapter(args.adapter) if args.adapter is not None else None
+        root = Path(tempfile.mkdtemp(prefix="aigit-claude-parity-"))
+        adapter = custom_adapter if custom_adapter is not None else copy_runtime_bundle(BUNDLE_DIR, root / "plugin")
+        runs = {mode: run_mode(bin_dir, adapter, root, mode, args.lineage) for mode in modes}
         summary = {
             "ok": True,
             "hosts": ["claude", "claude-code"],
             "bin_dir": str(bin_dir),
+            "adapter": str(adapter),
+            "lineage": args.lineage,
             "git_modes": list(modes),
             "runs": runs,
         }
@@ -486,6 +516,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(summary, ensure_ascii=False))
         else:
             names = [r["scenario"] for r in runs[modes[0]]]
+            if args.lineage:
+                names.append("standalone_lineage")
             print(f"claude-host parity OK ({', '.join(modes)}): {', '.join(names)}")
         return 0
     except SmokeError as err:
@@ -495,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"claude-host parity FAILED: {err}\n")
         return 1
     finally:
-        if not args.keep_temp:
+        if root is not None and not args.keep_temp:
             shutil.rmtree(root, ignore_errors=True)
 
 

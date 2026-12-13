@@ -96,6 +96,8 @@ def make_env(bin_dir, home, sysbin=None, tmp_dir=None, extra=None, git_mode=None
         env['PYTHONPYCACHEPREFIX'] = os.path.join(tmp_dir, 'pycache')
     if bin_dir:
         env['AIGIT_EXE'] = os.path.join(bin_dir, exe_name('aigit'))
+        # Keep the host on the measured side, including the counting shims.
+        env['AIGIT_AGENT_BIN'] = os.path.join(bin_dir, exe_name('aigit-agent'))
     if extra:
         env.update(extra)
     return env

@@ -8,7 +8,10 @@ pass cleanly.
 """
 
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 import smoke_parity as sp
 from smoke_support import SmokeError
@@ -31,6 +34,20 @@ def _sample_obs(**overrides) -> dict:
 
 
 class ClaudeParityUnitTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires Unix executable bits and symlinks")
+    def test_adapter_preserves_registered_link_and_checks_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            program = root / "v1"
+            program.touch(mode=0o600)
+            link = root / "current"
+            link.symlink_to(program)
+            for invalid in (" ", root, root / "absent", link):
+                with self.assertRaises(SmokeError):
+                    sp.resolve_adapter(str(invalid))
+            program.chmod(0o700)
+            self.assertEqual(sp.resolve_adapter(str(link)), link)
+
     def test_resolve_git_modes_cli_and_env(self):
         self.assertEqual(sp.resolve_git_modes("auto", {}), ("lib", "no-lib"))
         self.assertEqual(sp.resolve_git_modes("auto", {"AIGIT_NO_LIB": "1"}), ("no-lib",))

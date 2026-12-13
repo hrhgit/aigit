@@ -92,7 +92,7 @@ git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
 
 ## 运行测试与双模式端到端烟测
 
-`smoke_parity.py` 在两份临时仓库中给内置 `claude` 和独立 `claude-code` 回放相同事件，逐步核对原生回复、占位、待办、主干内容和作者。它检查无关编辑是否安静、相关编辑和轮末是否只交付一次、换会话时是否保留未完成待办。回放不启动真实客户端。
+`smoke_parity.py` 在两份临时仓库中给内置 `claude` 和独立 `claude-code` 回放相同事件，逐步核对原生回复、占位、待办、主干内容和作者。它检查无关编辑是否安静、相关编辑和轮末是否只交付一次、换会话时是否保留未完成待办。回放不启动真实客户端。默认无 `--adapter` 时拷贝运行本目录的 Python 样例包；传入 `--adapter PATH` 时直接核实并调用该独立可执行文件（`<adapter> hook <EVENT>`，仍登记为 `claude-code`，经 `AIGIT_AGENT_BIN` 指定 `--bin-dir` 下绝对路径的 `aigit-agent`，不复制二进制也不依赖 `claude_host/`）。
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
@@ -105,4 +105,8 @@ PYTHONDONTWRITEBYTECODE=1 AIGIT_NO_LIB=1 python3 aigit-plus/aigit-agent/examples
 
 PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/examples/claude-host/smoke_parity.py \
   --bin-dir /path/to/target/debug --git-mode both --json
+PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/examples/claude-host/smoke_parity.py \
+  --bin-dir /path/to/target/debug \
+  --adapter /abs/path/to/adapter \
+  --git-mode both --json
 ```

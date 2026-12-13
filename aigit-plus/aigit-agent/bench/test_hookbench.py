@@ -120,18 +120,17 @@ if FAULT == "fake_delivery_no_ack" and hook_name == "PostToolUse":
             req["replies"]["context"] = False
         return req, wd, sc, err
     h.build_hook_request = patched_no_ack
-    sys.stdin = io.TextIOWrapper(io.BytesIO(raw.encode("utf-8")))
-    code = h.cmd_hook([hook_arg] if hook_arg else [], os.path.abspath(sys.argv[0]))
-    if code == 0 and payload.get("tool_name") == "Edit":
-        sys.stdout.write(json.dumps({{"hookSpecificOutput": {{"hookEventName": "PostToolUse", "additionalContext": "fake"}}}}) + "\\n")
-    sys.exit(code)
 
 if FAULT == "drop_lineage":
     # Still runs lookup handshake, but returns null lineage so handoff falls back to root instead of sub-root.
-    h.resolve_claude_lineage = lambda _pl: None
+    from claude_host import lineage
+    lineage.resolve_claude_lineage = lambda _pl: None
 
 sys.stdin = io.TextIOWrapper(io.BytesIO(raw.encode("utf-8")))
-sys.exit(h.cmd_hook([hook_arg] if hook_arg else [], os.path.abspath(sys.argv[0])))
+code = h.cmd_hook([hook_arg] if hook_arg else [], lambda: os.path.abspath(sys.argv[0]))
+if code == 0 and FAULT == "fake_delivery_no_ack" and hook_name == "PostToolUse" and payload.get("tool_name") == "Edit":
+    sys.stdout.write(json.dumps({{"hookSpecificOutput": {{"hookEventName": "PostToolUse", "additionalContext": "fake"}}}}) + "\\n")
+sys.exit(code)
 """
     return write_exec(dest_dir / f'faulty-claude-{fault_mode}', script)
 
