@@ -1,7 +1,8 @@
 //! Per-subscriber locking, safe identity encoding, isolated scratch naming,
 //! and shared/exclusive upgrade coordination on `event.lock`.
-use super::{KEY, POINT, exec};
+use super::{KEY, POINT};
 use crate::center::Center;
+use crate::plugin::exec;
 use aigit_core::Git;
 use aigit_core::error::Result;
 use aigit_core::platform::{self, LockGuard};
@@ -12,7 +13,7 @@ use std::time::Duration;
 /// Whole-center event lock: held shared (`LOCK_SH`) by new per-subscriber
 /// `plugin run` processes so they run concurrently, while pre-upgrade
 /// `plugin run` and `aigit init --upgrade` hold it exclusively (`LOCK_EX`).
-pub const LEGACY_LOCK: &str = "event.lock";
+const LEGACY_LOCK: &str = "event.lock";
 const LOCKS_DIR: &str = "event-locks";
 
 fn fnv1a_128(bytes: &[u8]) -> u128 {
@@ -46,7 +47,7 @@ fn safe_hint(name: &str) -> String {
 
 /// Stable, filesystem-safe, case-folding-safe, prefix-free token for an
 /// `on-event` subscriber (`""` for `hooks/on-event`, else plugin name).
-pub(crate) fn subscriber_token(name: &str) -> String {
+fn subscriber_token(name: &str) -> String {
     if name.is_empty() {
         return "hook".to_string();
     }
@@ -59,19 +60,19 @@ pub(crate) fn subscriber_token(name: &str) -> String {
 }
 
 /// Exclusive lock file path for one `on-event` subscriber under `<data_dir>/event-locks/`.
-pub(crate) fn lock_path(data_dir: &Path, name: &str) -> PathBuf {
+fn lock_path(data_dir: &Path, name: &str) -> PathBuf {
     data_dir
         .join(LOCKS_DIR)
         .join(format!("{}.event.lock", subscriber_token(name)))
 }
 
 /// Scratch filename prefix in `<data_dir>/tmp/` unique to one subscriber.
-pub(crate) fn scratch_prefix(name: &str) -> String {
+pub(super) fn scratch_prefix(name: &str) -> String {
     format!("event-{}-", subscriber_token(name))
 }
 
 /// Scratch base name for the current process's delivery to one subscriber.
-pub(crate) fn scratch_name(name: &str) -> String {
+pub(super) fn scratch_name(name: &str) -> String {
     format!("{}{}", scratch_prefix(name), std::process::id())
 }
 
@@ -81,12 +82,12 @@ pub(crate) fn scratch_name(name: &str) -> String {
 /// `plugin run` processes and `aigit init --upgrade` (which take `event.lock`
 /// exclusively). Not exported into `AIGIT_LOCKS` because shared locks do not
 /// self-deadlock across new `plugin run` calls.
-pub(crate) struct SharedEventLock {
+pub(super) struct SharedEventLock {
     _file: File,
 }
 
 impl SharedEventLock {
-    pub(crate) fn try_take(data_dir: &Path) -> Result<Option<Self>> {
+    pub(super) fn try_take(data_dir: &Path) -> Result<Option<Self>> {
         let path = data_dir.join(LEGACY_LOCK);
         if platform::check_not_held(&path).is_err() {
             return Ok(None);
@@ -106,12 +107,16 @@ impl SharedEventLock {
 }
 
 /// Only this subscriber's callback inherits this exclusive lock.
-pub(crate) struct SubscriberLock(pub LockGuard);
+pub(super) struct SubscriberLock(LockGuard);
 
 impl SubscriberLock {
-    pub(crate) fn try_take(data_dir: &Path, name: &str) -> Result<Option<Self>> {
+    pub(super) fn try_take(data_dir: &Path, name: &str) -> Result<Option<Self>> {
         fs::create_dir_all(data_dir.join(LOCKS_DIR))?;
         Ok(LockGuard::try_take_private(&lock_path(data_dir, name))?.map(Self))
+    }
+
+    pub(super) fn child_env(&self) -> Option<String> {
+        self.0.child_env()
     }
 }
 
@@ -136,21 +141,21 @@ fn exclusive_locked(path: &Path) -> bool {
 }
 
 /// Whether `name`'s per-subscriber lock is currently held (without creating files).
-pub(crate) fn is_busy(data_dir: &Path, name: &str) -> bool {
+pub(super) fn is_busy(data_dir: &Path, name: &str) -> bool {
     exclusive_locked(&lock_path(data_dir, name))
 }
 
 /// Whether `<data_dir>/event.lock` exists and is held exclusively (e.g. by a
 /// pre-upgrade `plugin run` or `aigit init --upgrade`), without creating files.
 /// Returns `false` when other new `plugin run` processes only hold shared locks.
-pub(crate) fn legacy_exclusive_busy(data_dir: &Path) -> bool {
+pub(super) fn legacy_exclusive_busy(data_dir: &Path) -> bool {
     exclusive_locked(&data_dir.join(LEGACY_LOCK))
 }
 
 /// Fast pre-`prepare()` busy check for `aigit plugin run`: returns `true` when
 /// legacy `event.lock` is held exclusively or when every configured `on-event`
 /// subscriber is already being delivered by another process.
-pub fn run_busy_before_prepare(dir: &Path) -> bool {
+pub(crate) fn run_busy_before_prepare(dir: &Path) -> bool {
     let Ok(common) = Center::common_dir(dir) else {
         return false;
     };
@@ -169,7 +174,7 @@ pub fn run_busy_before_prepare(dir: &Path) -> bool {
 }
 
 /// Sweep orphaned scratch files for a removed subscriber when its lock is idle.
-pub(crate) fn cleanup_removed_scratch(data_dir: &Path, name: &str) {
+pub(in crate::plugin) fn cleanup_removed_scratch(data_dir: &Path, name: &str) {
     let prefix = scratch_prefix(name);
     let has_any = fs::read_dir(data_dir.join("tmp"))
         .ok()

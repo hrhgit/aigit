@@ -1,7 +1,7 @@
 //! Running external hook and plugin programs for `pre-land`, `on-event`,
 //! `status`, and `followCommand`. Lives in the CLI layer; the kernel never
 //! spawns external programs other than `git`.
-use super::{locate, pre_land};
+use super::{events, locate, pre_land};
 use crate::center::Center;
 use aigit_core::error::Result;
 use aigit_core::{git, names as core_names, platform};
@@ -10,24 +10,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-pub use core_names::{bad_name_message, check_plain, plain};
-pub use locate::{events_key, find_plugin, locate, plugin_paths, program_key};
+use core_names::bad_name_message;
+pub(super) use core_names::check_plain;
+pub(crate) use core_names::plain;
+pub(crate) use locate::plugin_paths;
 
 /// More output than this from a program, and it is stopped.
-pub(crate) const OUTPUT_MAX: u64 = 4 << 20;
+pub(super) const OUTPUT_MAX: u64 = 4 << 20;
 const STEP: Duration = Duration::from_millis(20);
 const FIRST_LOOK: Duration = Duration::from_millis(1);
 const STOP_EVERY: Duration = Duration::from_millis(200);
 
 /// Set for `pre-land` hook/plugin processes so callers know they run inside a pre-land check.
-pub const IN_HOOK: &str = "AIGIT_HOOK";
+const IN_HOOK: &str = "AIGIT_HOOK";
 
 /// Set for `status` plugin processes so calling `aigit status` inside does not recurse.
 pub const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
 
 /// Structured category of an infrastructure or protocol failure running a hook/plugin.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum InfraKind {
+pub(super) enum InfraKind {
     NotFound,
     BadConfig,
     Spawn,
@@ -38,7 +40,7 @@ pub enum InfraKind {
 }
 
 impl InfraKind {
-    pub fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             InfraKind::NotFound => "not_found",
             InfraKind::BadConfig => "bad_config",
@@ -53,22 +55,27 @@ impl InfraKind {
 
 /// Why a hook or plugin program could not be located or prepared.
 #[derive(Clone, Debug)]
-pub struct Missing {
-    pub kind: InfraKind,
-    pub message: String,
+pub(crate) struct Missing {
+    pub(super) kind: InfraKind,
+    pub(crate) message: String,
 }
 
 /// One program to run at a point.
-pub struct Program {
+pub(crate) struct Program {
     /// "" for the file in `hooks/`; else the plugin's name, for `aigit-<name>`.
-    pub name: String,
+    pub(crate) name: String,
     /// Where it is, or why it cannot be run.
-    pub path: std::result::Result<PathBuf, Missing>,
+    pub(super) path: std::result::Result<PathBuf, Missing>,
 }
 
 /// Who there is for `point`, by name: "" for `hooks/<point>` if present, then
 /// every unique name under `key` in config order.
-pub fn names_at(data_dir: &Path, git: &git::Git, point: &str, key: &str) -> Result<Vec<String>> {
+pub(super) fn names_at(
+    data_dir: &Path,
+    git: &git::Git,
+    point: &str,
+    key: &str,
+) -> Result<Vec<String>> {
     let mut found = vec![];
     if platform::find_hook(&data_dir.join("hooks"), point).is_some() {
         found.push(String::new());
@@ -83,68 +90,66 @@ pub fn names_at(data_dir: &Path, git: &git::Git, point: &str, key: &str) -> Resu
 
 /// Who there is for `point`, by name: "" for `hooks/<point>` if present, then
 /// every unique name under `key` in config order.
-pub fn names(center: &Center, point: &str, key: &str) -> Result<Vec<String>> {
+pub(super) fn names(center: &Center, point: &str, key: &str) -> Result<Vec<String>> {
     names_at(&center.dir, &center.git, point, key)
 }
 
+fn resolve_with_dirs(
+    center: &Center,
+    point: &str,
+    key: &str,
+    name: String,
+    dirs: Option<&[PathBuf]>,
+) -> Program {
+    let path = if name.is_empty() {
+        platform::find_hook(&center.dir.join("hooks"), point).ok_or_else(|| Missing {
+            kind: InfraKind::NotFound,
+            message: format!("hooks/{point} 不见了"),
+        })
+    } else if !plain(&name) {
+        Err(Missing {
+            kind: InfraKind::BadConfig,
+            message: bad_name_message(&format!("配置 {key} 里的名字"), &name),
+        })
+    } else {
+        let owned;
+        let dirs = match dirs {
+            Some(dirs) => dirs,
+            None => {
+                owned = locate::search_dirs_for(Some(&center.git));
+                &owned
+            }
+        };
+        locate::locate_with_dirs(Some(&center.git), &name, dirs).map_err(|mut why| {
+            why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
+            why
+        })
+    };
+    Program { name, path }
+}
+
 /// The programs for `point` (see `names`), each with where it is.
-pub fn programs(center: &Center, point: &str, key: &str) -> Result<Vec<Program>> {
+pub(crate) fn programs(center: &Center, point: &str, key: &str) -> Result<Vec<Program>> {
     let list = names(center, point, key)?;
     let dirs = if list.iter().any(|n| !n.is_empty() && plain(n)) {
         locate::search_dirs_for(Some(&center.git))
     } else {
         vec![]
     };
-    let locate_one = |name: String| {
-        let path = if name.is_empty() {
-            platform::find_hook(&center.dir.join("hooks"), point).ok_or_else(|| Missing {
-                kind: InfraKind::NotFound,
-                message: format!("hooks/{point} 不见了"),
-            })
-        } else if !plain(&name) {
-            Err(Missing {
-                kind: InfraKind::BadConfig,
-                message: bad_name_message(&format!("配置 {key} 里的名字"), &name),
-            })
-        } else {
-            locate::locate_with_dirs(Some(&center.git), &name, &dirs).map_err(|mut why| {
-                why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
-                why
-            })
-        };
-        Program { name, path }
-    };
-    Ok(list.into_iter().map(locate_one).collect())
+    Ok(list
+        .into_iter()
+        .map(|name| resolve_with_dirs(center, point, key, name, Some(&dirs)))
+        .collect())
 }
 
-/// Resolve one specific check program at `point` (`name == ""` for `hooks/<point>`,
+/// Resolve one specific program at `point` (`name == ""` for `hooks/<point>`,
 /// else plugin `name` configured under `key`).
-pub fn resolve_one(center: &Center, point: &str, key: &str, name: &str) -> Program {
-    let path = if name.is_empty() {
-        platform::find_hook(&center.dir.join("hooks"), point).ok_or_else(|| Missing {
-            kind: InfraKind::NotFound,
-            message: format!("hooks/{point} 不见了"),
-        })
-    } else if !plain(name) {
-        Err(Missing {
-            kind: InfraKind::BadConfig,
-            message: bad_name_message(&format!("配置 {key} 里的名字"), name),
-        })
-    } else {
-        let dirs = locate::search_dirs_for(Some(&center.git));
-        locate::locate_with_dirs(Some(&center.git), name, &dirs).map_err(|mut why| {
-            why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
-            why
-        })
-    };
-    Program {
-        name: name.to_string(),
-        path,
-    }
+pub(super) fn resolve_one(center: &Center, point: &str, key: &str, name: &str) -> Program {
+    resolve_with_dirs(center, point, key, name.to_string(), None)
 }
 
 /// How a program `name` (`""` for the hook file, else plugin name) is shown at `point`.
-pub(crate) fn shown_name(name: &str, point: &str) -> String {
+pub(super) fn shown_name(name: &str, point: &str) -> String {
     if name.is_empty() {
         format!("hooks/{point}")
     } else {
@@ -153,35 +158,45 @@ pub(crate) fn shown_name(name: &str, point: &str) -> String {
 }
 
 impl Program {
-    pub fn shown(&self, point: &str) -> String {
+    pub(super) fn shown(&self, point: &str) -> String {
         shown_name(&self.name, point)
     }
 
-    pub fn command(
+    pub(crate) fn command(
         &self,
         point: &str,
         called: Called,
         at: &Places,
+    ) -> std::result::Result<Command, Missing> {
+        self.command_with_locks(point, called, at, None)
+    }
+
+    fn command_with_locks(
+        &self,
+        point: &str,
+        called: Called,
+        at: &Places,
+        lock_env: Option<&str>,
     ) -> std::result::Result<Command, Missing> {
         let path = self.path.as_ref().map_err(Missing::clone)?;
         let mut cmd = platform::hook_command(path);
         if !self.name.is_empty() {
             cmd.arg(point);
         }
-        called.prepare(&mut cmd, at);
+        called.prepare_inner(&mut cmd, at, lock_env);
         Ok(cmd)
     }
 }
 
 /// Where a repository's things are, for a program run for it.
 #[derive(Clone, Debug)]
-pub struct Places {
-    pub data_dir: PathBuf,
-    pub common: PathBuf,
+pub(crate) struct Places {
+    pub(crate) data_dir: PathBuf,
+    common: PathBuf,
 }
 
 impl Places {
-    pub fn of(center: &Center) -> Places {
+    pub(crate) fn of(center: &Center) -> Places {
         Places {
             data_dir: center.dir.clone(),
             common: center.git.common.clone(),
@@ -191,7 +206,7 @@ impl Places {
 
 /// How an external program is called (`docs/plugins/environment.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Called {
+pub(crate) enum Called {
     /// Asked before a landing (runner holds `runner.lock`, no kernel lock held).
     PreLand,
     /// Told of events (holds only this subscriber's `.event.lock`).
@@ -203,7 +218,7 @@ pub enum Called {
 }
 
 /// Environment for an external subcommand `aigit [-C <dir>] <name> …`.
-pub fn as_command(cmd: &mut Command, switched_dir: bool) {
+pub(super) fn as_command(cmd: &mut Command, switched_dir: bool) {
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("AIGIT_EXE", exe);
     }
@@ -216,7 +231,11 @@ pub fn as_command(cmd: &mut Command, switched_dir: bool) {
 }
 
 impl Called {
-    pub fn prepare(self, cmd: &mut Command, at: &Places) {
+    pub(crate) fn prepare(self, cmd: &mut Command, at: &Places) {
+        self.prepare_inner(cmd, at, None);
+    }
+
+    fn prepare_inner(self, cmd: &mut Command, at: &Places, lock_env: Option<&str>) {
         if let Ok(exe) = std::env::current_exe() {
             cmd.env("AIGIT_EXE", exe);
         }
@@ -228,7 +247,9 @@ impl Called {
             .env_remove(git::NESTED)
             .env_remove(IN_PLUGIN_STATUS)
             .env_remove(platform::ENV);
-        if let Some(held) = platform::export_env() {
+        if let Some(held) = lock_env {
+            cmd.env(platform::ENV, held);
+        } else if let Some(held) = platform::export_env() {
             cmd.env(platform::ENV, held);
         }
         match self {
@@ -243,15 +264,41 @@ impl Called {
     }
 }
 
+/// Resolve and invoke one `on-event` subscriber with `input` on stdin,
+/// exporting only `lock_env` as `AIGIT_LOCKS`. Returns `Ok(None)` on exit 0,
+/// or `Ok(Some(why))` on failure.
+pub(super) fn run_on_event(
+    center: &Center,
+    name: &str,
+    lock_env: Option<&str>,
+    scratch: &Path,
+    input: &str,
+    limit: Duration,
+) -> Result<Option<String>> {
+    let program = resolve_one(center, events::POINT, events::KEY, name);
+    let mut cmd = match program.command_with_locks(
+        events::POINT,
+        Called::OnEvent,
+        &Places::of(center),
+        lock_env,
+    ) {
+        Ok(cmd) => cmd,
+        Err(why) => return Ok(Some(why.message)),
+    };
+    cmd.current_dir(&center.git.common);
+    center.done();
+    Ok(run(cmd, scratch, input, limit, &|| Ok(false))?.failure(limit, 2000))
+}
+
 /// Where a run keeps what goes in and comes out in `<data_dir>/tmp/`.
-pub fn scratch(data_dir: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn scratch(data_dir: &Path, name: &str) -> Result<PathBuf> {
     let dir = data_dir.join("tmp");
     fs::create_dir_all(&dir)?;
     Ok(dir.join(name))
 }
 
 /// Remove orphaned scratch files matching `prefix` older than `older` from `<data_dir>/tmp/`.
-pub fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
+pub(crate) fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
     let Ok(list) = fs::read_dir(data_dir.join("tmp")) else {
         return;
     };
@@ -269,7 +316,7 @@ pub fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
 }
 
 /// How an external program run ended.
-pub enum Ran {
+pub(crate) enum Ran {
     Exited {
         status: ExitStatus,
         stdout: String,
@@ -283,7 +330,7 @@ pub enum Ran {
 
 /// Run `cmd` with `input` on stdin, bounded output (`OUTPUT_MAX`), timeout `limit`,
 /// and periodic cancellation poll `stop`.
-pub fn run(
+pub(crate) fn run(
     mut cmd: Command,
     scratch: &Path,
     input: &str,
@@ -365,7 +412,7 @@ pub fn run(
 }
 
 impl Ran {
-    pub fn failure(&self, limit: Duration, max: usize) -> Option<String> {
+    pub(crate) fn failure(&self, limit: Duration, max: usize) -> Option<String> {
         match self {
             Ran::Exited { status, .. } if status.success() => None,
             Ran::Exited {
@@ -390,7 +437,7 @@ impl Ran {
 }
 
 /// The end of what a program said, for a message: at most `max` characters.
-pub fn tail(text: &str, max: usize) -> String {
+pub(crate) fn tail(text: &str, max: usize) -> String {
     let all: Vec<char> = text.chars().collect();
     all[all.len().saturating_sub(max)..].iter().collect()
 }

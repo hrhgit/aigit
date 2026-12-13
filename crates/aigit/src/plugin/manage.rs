@@ -1,10 +1,9 @@
 //! Plugin registration (`aigit plugin ls|add|remove`) and external subcommand
 //! dispatch (`aigit <name> …`).
+use super::events;
 use super::exec;
 use super::locate;
-use super::locks;
 use super::pre_land;
-use super::{FAILED, KEY, POINT, SEEN, failure, seen, subscribed_events};
 use crate::center::{Center, CliDb};
 use crate::plugin_status;
 use crate::text::{lines_or, s};
@@ -18,7 +17,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// Everyone named, at every point, and how each stands.
-pub fn list(center: &Center) -> Result<Value> {
+pub(crate) fn list(center: &Center) -> Result<Value> {
     let last = center.main_info(false)?.last_event;
     let mut rows = vec![];
     for (point, key) in all_points() {
@@ -28,13 +27,11 @@ pub fn list(center: &Center) -> Result<Value> {
                 "path": program.path.as_ref().ok().map(|path| path.to_string_lossy().into_owned()),
                 "problem": program.path.as_ref().err().map(|m| m.message.as_str()),
             });
-            if point == POINT {
-                let at = seen(center, &program.name)?;
-                row["behind"] = json!(at.map_or(0, |at| (last - at).max(0)));
-                let active_fail = failure(center, &program.name)
-                    .filter(|f| at.is_none_or(|cur| super::failure_applies(f, cur)));
-                row["failed"] = active_fail.unwrap_or(Value::Null);
-                row["events"] = json!(subscribed_events(center, &program.name)?);
+            if point == events::POINT {
+                let status = events::subscriber_status(center, &program.name, last)?;
+                row["behind"] = json!(status.behind);
+                row["failed"] = status.failed.unwrap_or(Value::Null);
+                row["events"] = json!(status.events);
             }
             rows.push(row);
         }
@@ -42,10 +39,10 @@ pub fn list(center: &Center) -> Result<Value> {
     Ok(json!({"plugins": rows, "last_event": last}))
 }
 
-pub fn list_text(listed: &Value) -> String {
+pub(crate) fn list_text(listed: &Value) -> String {
     let line = |row: &Value| {
         let what = match row["point"].as_str() {
-            Some(POINT) => "有事件时告诉",
+            Some(events::POINT) => "有事件时告诉",
             Some(plugin_status::POINT) => "问情况",
             _ => "落地前问",
         };
@@ -70,23 +67,23 @@ pub fn list_text(listed: &Value) -> String {
 fn all_points() -> [(&'static str, &'static str); 3] {
     [
         (pre_land::POINT, pre_land::KEY),
-        (POINT, KEY),
+        (events::POINT, events::KEY),
         (plugin_status::POINT, plugin_status::KEY),
     ]
 }
 
 /// Which points `aigit plugin add|remove` is about.
 #[derive(Clone, Copy, Default, clap::Args)]
-pub struct Points {
+pub(crate) struct Points {
     /// 落地前问它（aigit.preLand）
     #[arg(long)]
-    pub pre_land: bool,
+    pre_land: bool,
     /// 有事件时告诉它（aigit.onEvent）
     #[arg(long)]
-    pub on_event: bool,
+    on_event: bool,
     /// aigit status 问它的情况（aigit.status）
     #[arg(long)]
-    pub status: bool,
+    status: bool,
 }
 
 impl Points {
@@ -113,8 +110,8 @@ impl Points {
 /// Register plugin `name` on the chosen points in local git config
 /// (idempotent), optionally record subscribed `events` under
 /// `aigit.<name>.events` (requires `--on-event`), and write down where its
-/// program is now (`exec::program_key`).
-pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Result<Value> {
+/// program is now (`locate::program_key`).
+pub(crate) fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Result<Value> {
     exec::check_plain("插件名", name)?;
     let list = points.chosen(false)?;
     if !events.is_empty() && !points.on_event {
@@ -128,9 +125,9 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
         }
     }
     let git = Git::new(common);
-    let was_on_event = points.on_event && git.config_all(KEY)?.iter().any(|v| v == name);
+    let was_on_event = points.on_event && git.config_all(events::KEY)?.iter().any(|v| v == name);
     let mut changed = false;
-    let ev_key = exec::events_key(name);
+    let ev_key = locate::events_key(name);
     if !want_events.is_empty() {
         let before_events = git.config_local_all(&ev_key)?;
         if before_events != want_events {
@@ -143,9 +140,9 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
             changed = true;
         }
     }
-    let key = exec::program_key(name);
+    let key = locate::program_key(name);
     let before = git.config_local_all(&key)?.pop();
-    let found = exec::find_plugin(&git, name);
+    let found = locate::find_plugin(&git, name);
     let found = found.map(|path| path.to_string_lossy().into_owned());
     if let Some(path) = &found
         && before.as_ref() != Some(path)
@@ -170,10 +167,7 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
     if points.on_event {
         if crate::center::is_initialized(common) {
             let center = Center::open(common)?;
-            super::ensure_noticed(&center, &[name.to_string()])?;
-            if !was_on_event {
-                center.cli.delete(&format!("{FAILED}:{name}"))?;
-            }
+            events::on_registered(&center, name, !was_on_event)?;
         }
         out["events"] = json!(git.config_all(&ev_key)?);
     }
@@ -184,7 +178,7 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
 /// given). Also removes `aigit.<name>.events` when removing `on-event`,
 /// removes `.git/aigit/<name>/status.json` when removing `status`, and forgets
 /// `aigit.<name>.program` once off every point.
-pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
+pub(crate) fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     exec::check_plain("插件名", name)?;
     let list = points.chosen(true)?;
     let git = Git::new(common);
@@ -196,9 +190,9 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
             changed = true;
         }
     }
-    let removing_on_event = list.iter().any(|(p, _)| *p == POINT);
+    let removing_on_event = list.iter().any(|(p, _)| *p == events::POINT);
     if removing_on_event {
-        let ev_key = exec::events_key(name);
+        let ev_key = locate::events_key(name);
         if !git.config_local_all(&ev_key)?.is_empty() {
             git.config_local_unset_all(&ev_key, None)?;
             changed = true;
@@ -208,7 +202,7 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     for (_, key) in all_points() {
         left |= git.config_local_all(key)?.iter().any(|v| v == name);
     }
-    let key = exec::program_key(name);
+    let key = locate::program_key(name);
     if !left && !git.config_local_all(&key)?.is_empty() {
         git.config_local_unset_all(&key, None)?;
     }
@@ -218,13 +212,12 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
             still.push(*point);
         }
     }
-    let off_on_event = !git.config_all(KEY)?.iter().any(|v| v == name);
+    let off_on_event = !git.config_all(events::KEY)?.iter().any(|v| v == name);
     let cli_path = common.join("aigit").join("cli").join("state.db");
     if cli_path.is_file() {
         let mut drop_keys = Vec::new();
         if off_on_event {
-            drop_keys.push(format!("{SEEN}:{name}"));
-            drop_keys.push(format!("{FAILED}:{name}"));
+            drop_keys.extend(events::state_keys(name));
         }
         if !git.config_all(pre_land::KEY)?.iter().any(|v| v == name) {
             drop_keys.push(pre_land::health_key(name));
@@ -236,7 +229,7 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
         }
     }
     if removing_on_event && off_on_event {
-        locks::cleanup_removed_scratch(&common.join("aigit"), name);
+        events::cleanup_removed_scratch(&common.join("aigit"), name);
     }
     let removing_status = list.iter().any(|(p, _)| *p == plugin_status::POINT);
     if removing_status
@@ -277,7 +270,7 @@ fn point_keys(points: &Value) -> String {
     keys.join("、")
 }
 
-pub fn add_text(r: &Value) -> String {
+pub(crate) fn add_text(r: &Value) -> String {
     let (name, keys) = (s(&r["name"]), point_keys(&r["points"]));
     if r["changed"] == true {
         format!("已把插件 {name} 登记到 {keys}")
@@ -286,7 +279,7 @@ pub fn add_text(r: &Value) -> String {
     }
 }
 
-pub fn remove_text(r: &Value) -> String {
+pub(crate) fn remove_text(r: &Value) -> String {
     let (name, keys) = (s(&r["name"]), point_keys(&r["points"]));
     let mut text = if r["changed"] == true {
         format!("已从 {keys} 撤掉插件 {name}")
@@ -313,7 +306,7 @@ fn git_for_dir(dir: &Path) -> Option<Git> {
 
 /// Discover installed `aigit-<name>` external commands visible from `dir`,
 /// using the exact same `Git` handle and directory search list as `run_external`.
-pub fn external_commands(dir: &Path, builtins: &HashSet<&str>) -> Vec<String> {
+pub(crate) fn external_commands(dir: &Path, builtins: &HashSet<&str>) -> Vec<String> {
     let git = git_for_dir(dir);
     locate::discover_external_commands(git.as_ref(), builtins)
 }
@@ -322,7 +315,7 @@ pub fn external_commands(dir: &Path, builtins: &HashSet<&str>) -> Vec<String> {
 /// the program `aigit-<name>`, found the way the plugins named for a point
 /// are (`locate::locate`), so that one plugin is the same program wherever it
 /// is called from. Returns the plugin's exit code.
-pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result<i32> {
+pub(crate) fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result<i32> {
     let name = args
         .first()
         .map(|a| a.to_string_lossy().into_owned())
@@ -332,7 +325,7 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
         return err("usage", format!("不认识的命令：{name}"));
     }
     let git = git_for_dir(dir);
-    let path = match exec::locate(git.as_ref(), &name) {
+    let path = match locate::locate(git.as_ref(), &name) {
         Ok(path) => path,
         Err(why) => {
             let text = super::unknown::format_missing_command(git.as_ref(), &name, args, &why);

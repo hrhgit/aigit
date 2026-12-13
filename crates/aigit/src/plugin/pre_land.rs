@@ -13,13 +13,13 @@ use aigit_core::names::{self, Who};
 use aigit_core::platform::now;
 use serde_json::{Value, json};
 
-pub const POINT: &str = "pre-land";
-pub const KEY: &str = "aigit.preLand";
+pub(crate) const POINT: &str = "pre-land";
+pub(super) const KEY: &str = "aigit.preLand";
 const HEALTH_PREFIX: &str = "hook_health:";
 
 /// Key in `cli/state.db` storing the latest infrastructure failure for a
 /// `pre-land` check (`"pre-land"` for `hooks/pre-land`, or the plugin name).
-pub(crate) fn health_key(check_by: &str) -> String {
+pub(super) fn health_key(check_by: &str) -> String {
     format!("{HEALTH_PREFIX}{check_by}")
 }
 

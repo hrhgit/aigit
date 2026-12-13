@@ -1,6 +1,6 @@
 //! Git-style messaging and command suggestions when `aigit <name>` matches
 //! neither a built-in subcommand nor an installed `aigit-<name>` plugin.
-use super::exec::{self, InfraKind, Missing};
+use super::exec::{InfraKind, Missing};
 use super::locate;
 use aigit_core::git::Git;
 use std::collections::HashSet;
@@ -115,14 +115,18 @@ fn is_registered_plugin(git: Option<&Git>, name: &str) -> bool {
     let Some(git) = git else {
         return false;
     };
-    let point_keys = [super::pre_land::KEY, super::KEY, crate::plugin_status::KEY];
+    let point_keys = [
+        super::pre_land::KEY,
+        super::events::KEY,
+        crate::plugin_status::KEY,
+    ];
     if point_keys.iter().any(|k| {
         git.config_all(k)
             .is_ok_and(|vals| vals.iter().any(|v| v == name))
     }) {
         return true;
     }
-    git.config(&exec::program_key(name))
+    git.config(&locate::program_key(name))
         .ok()
         .flatten()
         .is_some()

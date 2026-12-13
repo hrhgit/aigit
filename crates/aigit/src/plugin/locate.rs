@@ -8,11 +8,11 @@ use std::path::PathBuf;
 
 /// Multi-valued git config key listing extra absolute directories searched for
 /// plugin programs (`aigit-<name>`) in order before `PATH`.
-pub const PLUGIN_PATH_KEY: &str = "aigit.pluginPath";
+pub(super) const PLUGIN_PATH_KEY: &str = "aigit.pluginPath";
 
 /// Why an entry in `aigit.pluginPath` was ignored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PluginPathProblem {
+pub(crate) enum PluginPathProblem {
     /// Entry is not an absolute path.
     Relative,
     /// Directory does not exist or is not a directory.
@@ -22,7 +22,7 @@ pub enum PluginPathProblem {
 }
 
 impl PluginPathProblem {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Relative => "relative",
             Self::NotDir => "not_dir",
@@ -33,33 +33,33 @@ impl PluginPathProblem {
 
 /// One ignored entry in `aigit.pluginPath`, surfaced once by `aigit status`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginPathWarning {
-    pub path: String,
-    pub reason: PluginPathProblem,
-    pub message: String,
+pub(crate) struct PluginPathWarning {
+    pub(crate) path: String,
+    pub(crate) reason: PluginPathProblem,
+    pub(crate) message: String,
 }
 
 /// Valid search directories and ignored-entry warnings parsed from `aigit.pluginPath`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PluginPaths {
-    pub dirs: Vec<PathBuf>,
-    pub warnings: Vec<PluginPathWarning>,
+pub(crate) struct PluginPaths {
+    dirs: Vec<PathBuf>,
+    pub(crate) warnings: Vec<PluginPathWarning>,
 }
 
 /// The configuration key under which plugin `name`'s program is written down
 /// when registered (`aigit plugin add`): `aigit.<name>.program`.
-pub fn program_key(name: &str) -> String {
+pub(super) fn program_key(name: &str) -> String {
     format!("aigit.{name}.program")
 }
 
 /// The multi-valued configuration key listing which event kinds plugin `name`
 /// subscribes to (`aigit.<name>.events`). Absent means all event kinds.
-pub fn events_key(name: &str) -> String {
+pub(super) fn events_key(name: &str) -> String {
     format!("aigit.{name}.events")
 }
 
 /// Unified message when `aigit-<name>` cannot be found in `aigit.pluginPath` or `PATH`.
-pub(crate) fn not_found_message(program: &str) -> String {
+fn not_found_message(program: &str) -> String {
     format!(
         "没有找到程序 {program}；若它不在 PATH 里，可把所在目录加进 {PLUGIN_PATH_KEY}：git config --add {PLUGIN_PATH_KEY} <目录>"
     )
@@ -67,7 +67,7 @@ pub(crate) fn not_found_message(program: &str) -> String {
 
 /// Parse raw `aigit.pluginPath` values into usable absolute directories and
 /// deduplicated warnings for relative or missing/non-directory entries.
-pub(crate) fn parse_plugin_paths(raw: &[String]) -> PluginPaths {
+fn parse_plugin_paths(raw: &[String]) -> PluginPaths {
     let mut dirs = Vec::new();
     let mut warnings = Vec::new();
     let mut warned = Vec::new();
@@ -115,7 +115,7 @@ pub(crate) fn parse_plugin_paths(raw: &[String]) -> PluginPaths {
 
 /// Read `aigit.pluginPath` (multi-valued, default empty) without failing on
 /// relative or missing directories; invalid entries are returned in `warnings`.
-pub fn plugin_paths(git: &Git) -> PluginPaths {
+pub(crate) fn plugin_paths(git: &Git) -> PluginPaths {
     match git.config_all(PLUGIN_PATH_KEY) {
         Ok(raw) => parse_plugin_paths(&raw),
         Err(e) => PluginPaths {
@@ -132,7 +132,7 @@ pub fn plugin_paths(git: &Git) -> PluginPaths {
 /// Complete ordered list of absolute existing directories searched for
 /// `aigit-<name>` programs: valid `aigit.pluginPath` entries first, then `PATH`.
 /// Single directory source shared by external command dispatch and `aigit --help`.
-pub(crate) fn search_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
+fn search_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in extra {
         if dir.is_absolute() && dir.is_dir() && !out.contains(dir) {
@@ -150,7 +150,7 @@ pub(crate) fn search_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Ordered search directories for `git` (`aigit.pluginPath` then `PATH`).
-pub(crate) fn search_dirs_for(git: Option<&Git>) -> Vec<PathBuf> {
+pub(super) fn search_dirs_for(git: Option<&Git>) -> Vec<PathBuf> {
     let extra = git.map(|g| plugin_paths(g).dirs).unwrap_or_default();
     search_dirs(&extra)
 }
@@ -162,7 +162,7 @@ fn find_in_dirs(dirs: &[PathBuf], program: &str) -> Option<PathBuf> {
 
 /// Search `aigit.pluginPath` (in order) then `PATH` for `aigit-<name>`,
 /// bypassing any previously recorded `aigit.<name>.program` (used by `plugin add`).
-pub fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
+pub(super) fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
     let dirs = search_dirs_for(Some(git));
     find_in_dirs(&dirs, &format!("aigit-{name}"))
 }
@@ -170,7 +170,7 @@ pub fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
 /// Single lookup implementation shared by `locate` and `exec::programs`:
 /// 1. `aigit.<name>.program` if recorded (missing file is reported, never falls back);
 /// 2. `dirs` (from `search_dirs_for`: `aigit.pluginPath` then `PATH`).
-pub(crate) fn locate_with_dirs(
+pub(super) fn locate_with_dirs(
     git: Option<&Git>,
     name: &str,
     dirs: &[PathBuf],
@@ -209,7 +209,7 @@ pub(crate) fn locate_with_dirs(
 
 /// Where plugin `name`'s program `aigit-<name>` is: `aigit.<name>.program`,
 /// else first match in `aigit.pluginPath`, else first match on `PATH`.
-pub fn locate(git: Option<&Git>, name: &str) -> std::result::Result<PathBuf, Missing> {
+pub(super) fn locate(git: Option<&Git>, name: &str) -> std::result::Result<PathBuf, Missing> {
     let dirs = search_dirs_for(git);
     locate_with_dirs(git, name, &dirs)
 }
@@ -233,7 +233,7 @@ fn strip_suffix_ci<'a>(name: &'a str, suffix: &str) -> &'a str {
 /// Discover installed `aigit-<name>` external commands in `search_dirs_for(git)`,
 /// returning deduplicated, alphabetically sorted `<name>` entries excluding
 /// `builtins`. Never executes any external program.
-pub(crate) fn discover_external_commands(
+pub(super) fn discover_external_commands(
     git: Option<&Git>,
     builtins: &HashSet<&str>,
 ) -> Vec<String> {
