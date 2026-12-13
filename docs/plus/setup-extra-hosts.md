@@ -15,7 +15,7 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 
 ## 哪条命令调底座
 
-管着 `agent` 的仓库里，下面每条命令最多调底座一次。`dirs` 是本机所有工作目录（`aigit dirs`），用的是绝对路径；`--global` 时 `scope` 为 `global`，否则为 `project`。
+管着 `agent` 的仓库里，下面每条命令最多调底座一次。`dirs` 依次包含主检出、当前工作树及 `aigit dirs` 列出的本机目录，按真实路径去重，跳过已删除的目录，传递绝对路径。`--global` 时 `scope` 为 `global`，否则为 `project`。
 
 | 命令 | `op` | `hosts` |
 |---|---|---|
@@ -42,7 +42,7 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 
 - 安装、预演、卸载各多一步，`id` 为 `extra-hosts`，`kind` 为 `extra_hosts`（卸载时为 `extra_hosts_uninstall`）。这一步的 `extra_hosts[]` 照原样列出每家的结果（`id`、`ok`、`message`、`items[]`），`note` 是一行一家的汇总。
 - 预演时，有将改变的项记 `planned`，没有就记 `skip`；任何一家失败或底座整体出错记 `blocked`，命令退出 1。实跑时，成功记 `done`，`changed` 为是否有目录实际改变。
-- 一家失败时，这一步和整个命令都失败，错误码为 `extra_host_failed`，`message` 列出失败的各家及原因，`hint` 给出 `aigit setup --host <id>` 这样逐家重跑的命令。其他家的结果仍在 `extra_hosts[]` 里，已经做了的改动计入 `changed`。
+- 一家失败时，这一步和整个命令都失败，错误码为 `extra_host_failed`，`message` 列出失败的各家及原因；失败项全为合法额外宿主时，`hint` 给出 `aigit setup --host <id>`（卸载时为 `--remove --host <id>`）逐家重跑命令；若包含非法或与内置宿主同名的登记，则提示先在本地 git 配置里移除或改名登记再重跑 `aigit setup`（或 `--remove`），不拼不可执行的 `--host` 命令（`--check` 同理）。其他家的结果仍在 `extra_hosts[]` 里，已经做了的改动计入 `changed`。
 - 安装时这一步排在内置宿主、`exclude`、`aigit.generated` 和生成物清单之后，它失败不会挡住内置宿主。卸载时它紧跟在内置宿主之后、撤插件之前。照 `setup` 遇错即停的规矩，后面的步骤记为 `not_run`，修好后重跑同一条命令补齐。
 - `--check` 时每家是 `hosts[]` 里的一项，比内置宿主多一个 `external: true`：`program` 是登记的路径，`dirs[]` 和 `missing_dirs[]` 来自底座的 `items`。没接全或底座出错都计入 `problems`，`ok` 为假。宿主汇总把接全的放进 `connected`，其余放进 `incomplete`。
 
@@ -62,4 +62,4 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 
 ## 测试
 
-`aigit-plus/aigit-setup/tests/extra_hosts.rs` 用假底座测试以下情形：无登记时不起底座、按 `--host` 拒绝；一条命令预演零写入、安装幂等、检查；部分失败及逐家重跑；旧底座、非协议输出、`ok` 与退出码矛盾、目录对不上；`--remove --host` 只撤一家，整套 `--remove` 撤全部；`dir_connected` 接新目录、失败警报及重跑清除。协议核对的单元测试在 `src/ext_hosts.rs`。
+`aigit-plus/aigit-setup/tests/extra_hosts.rs` 用假底座测试以下情形：无登记时不起底座、按 `--host` 拒绝；一条命令预演零写入、安装幂等、检查；部分失败及逐家重跑；从关联工作树运行覆盖主检出、跳过已删除目录与纯裸仓行为；非法/内置 id 失败提示不拼不可执行的 `--host` 命令；旧底座、非协议输出、`ok` 与退出码矛盾、目录对不上；`--remove --host` 只撤一家，整套 `--remove` 撤全部；`dir_connected` 接新目录、失败警报及重跑清除。协议核对、提示和目录枚举的单元测试分别在 `src/ext_hosts.rs`、`src/ext_hosts_steps.rs`、`src/repo.rs`。

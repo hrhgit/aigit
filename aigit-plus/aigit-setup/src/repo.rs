@@ -37,18 +37,31 @@ impl RepoContext {
         if !start.is_dir() {
             return err("io", format!("目录不存在：{}", start.display()));
         }
-        let git = match Git::discover(&start, false) {
-            Ok(g) => Some(g),
+        let dirs = match git::discover_dirs(&start, false) {
+            Ok(d) => Some(d),
             Err(e) if e.code == "not_a_repo" => None,
             Err(e) => return Err(e),
         };
-        let (bare, worktree_root) = match &git {
-            Some(g) => (is_bare(g), worktree_root(&start)),
-            None => (false, None),
+        let Some(dirs) = dirs else {
+            return Ok(Self {
+                start,
+                git: None,
+                worktree_root: None,
+                bare: false,
+            });
         };
+        let data_dir = dirs.data_dir();
+        let git = Git {
+            common_dir: dirs.common_dir,
+            data_dir,
+            config_error: Some("config"),
+        };
+        let in_linked_worktree = dirs.worktree.is_some() && dirs.git_dir != git.common_dir;
+        let bare = !in_linked_worktree && is_bare(&git);
+        let worktree_root = if bare { None } else { dirs.worktree };
         Ok(Self {
             start,
-            git,
+            git: Some(git),
             worktree_root,
             bare,
         })
@@ -75,14 +88,6 @@ impl RepoContext {
 fn is_bare(g: &Git) -> bool {
     g.run(&["rev-parse", "--is-bare-repository"])
         .is_ok_and(|o| o.code == 0 && o.text() == "true")
-}
-
-fn worktree_root(start: &Path) -> Option<PathBuf> {
-    let mut cmd = git::command(start);
-    cmd.args(["rev-parse", "--show-toplevel"]);
-    let out = git::output(&mut cmd, None).ok()?;
-    let text = out.text();
-    (out.code == 0 && !text.is_empty()).then(|| PathBuf::from(text))
 }
 
 /// 中心状态（`--check` 与规划共用）。
@@ -325,8 +330,8 @@ pub fn find_aigit_on_path() -> Option<PathBuf> {
     platform::find_program("aigit")
 }
 
-/// 列出本机所有需要装项目级宿主 hook 的工作目录：当前工作目录（若非裸仓）加上 `aigit dirs --json`
-/// 列出的所有仍存在的本机目录，按真实路径去重并保持顺序。
+/// 安装范围为主检出、显式运行 setup 的目录和已接入的工作目录。
+/// `aigit dirs` 不一定列出尚未接入的主检出。其余普通 Git 工作树不动。
 pub fn list_workdirs(ctx: &RepoContext) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -334,11 +339,26 @@ pub fn list_workdirs(ctx: &RepoContext) -> Vec<PathBuf> {
         if !p.is_dir() {
             return;
         }
+        let p = if p.is_absolute() {
+            p
+        } else {
+            std::path::absolute(&p).unwrap_or(p)
+        };
+        let p = platform::strip_verbatim(p);
         let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if seen.insert(key) {
             dirs.push(p);
         }
     };
+    if let Some(git) = &ctx.git
+        && let Ok(worktrees) = git.worktrees()
+        && let Some(main) = worktrees.iter().find(|wt| wt.is_main)
+    {
+        let common = fs::canonicalize(&git.common_dir).unwrap_or_else(|_| git.common_dir.clone());
+        if let Some(path) = resolve_worktree_path(git, main, &common) {
+            push_unique(path);
+        }
+    }
     if let Some(root) = ctx.project_dir() {
         push_unique(root.to_path_buf());
     }
@@ -353,6 +373,33 @@ pub fn list_workdirs(ctx: &RepoContext) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// 将 `git worktree list` 的一条记录解析为工作目录路径：
+/// 主检出若配置了 `core.worktree` 则优先解析该路径，同时避免 `--separate-git-dir`
+/// 布局下把 git 公共目录当成工作目录。
+fn resolve_worktree_path(git: &Git, wt: &git::WorktreeInfo, common_key: &Path) -> Option<PathBuf> {
+    if let Some(configured) = configured_main_worktree(git, common_key) {
+        return Some(configured);
+    }
+    let wt_key = fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+    (wt_key != common_key).then(|| wt.path.clone())
+}
+
+fn configured_main_worktree(git: &Git, common_key: &Path) -> Option<PathBuf> {
+    let raw = git.config_local("core.worktree").ok().flatten()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        git.common_dir.join(path)
+    };
+    let key = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    (key != common_key).then(|| platform::strip_verbatim(key))
 }
 
 /// 从 JSON 回答或 stderr 提取人类可读错误信息。
@@ -382,3 +429,7 @@ pub fn map_error_code(raw: Option<&str>) -> &'static str {
         _ => "command_failed",
     }
 }
+
+#[cfg(test)]
+#[path = "repo_tests.rs"]
+mod tests;

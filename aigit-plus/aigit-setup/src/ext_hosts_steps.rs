@@ -4,7 +4,7 @@
 
 use crate::check::{HostCheck, HostDirCheck};
 use crate::config::{self, SavedConfig};
-use crate::ext_hosts::{self, Batch, Call, HostResult, Op, Scope};
+use crate::ext_hosts::{self, Batch, Call, HostResult, IdKind, Op, Scope};
 use crate::on_event;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
@@ -169,17 +169,71 @@ fn fill_record(
         .map(|h| format!("额外宿主 {}：{}", h.id, h.message))
         .collect::<Vec<_>>()
         .join("；");
+    let hint = failure_hint(&failed, op, remove);
+    Some((Error::new("extra_host_failed", msg), Some(hint)))
+}
+
+fn failure_hint(failed: &[&HostResult], op: Op, remove: bool) -> String {
     let verb = if remove { "setup --remove" } else { "setup" };
-    let rerun = failed
-        .iter()
-        .map(|h| format!("aigit {verb} --host {}", h.id))
-        .collect::<Vec<_>>()
-        .join("、");
-    let mut hint = format!("按上面的说明修好后重跑 {rerun}");
+    let mut valid_ids: Vec<&str> = Vec::new();
+    let mut builtin_ids: Vec<&str> = Vec::new();
+    let mut has_invalid = false;
+    for h in failed {
+        match ext_hosts::classify_id(&h.id) {
+            IdKind::Valid => valid_ids.push(&h.id),
+            IdKind::Builtin => builtin_ids.push(&h.id),
+            IdKind::Invalid => has_invalid = true,
+        }
+    }
+    let mut hint = if builtin_ids.is_empty() && !has_invalid {
+        let rerun = valid_ids
+            .iter()
+            .map(|id| format!("aigit {verb} --host {id}"))
+            .collect::<Vec<_>>()
+            .join("、");
+        format!("按上面的说明修好后重跑 {rerun}")
+    } else {
+        let fix_cfg = invalid_config_fix(&builtin_ids, has_invalid);
+        if valid_ids.is_empty() {
+            format!("{fix_cfg}，再重跑 aigit {verb}")
+        } else {
+            format!("{fix_cfg}，并按上面的说明修好其余宿主后重跑 aigit {verb}")
+        }
+    };
     if !op.read_only() {
         hint.push_str("（其余宿主已处理，不受影响）");
     }
-    Some((Error::new("extra_host_failed", msg), Some(hint)))
+    hint
+}
+
+fn invalid_config_fix(builtin_ids: &[&str], has_invalid: bool) -> String {
+    match (builtin_ids.is_empty(), has_invalid) {
+        (false, false) => {
+            let keys = builtin_ids
+                .iter()
+                .map(|id| format!("aigit-agent.host.{id}.path"))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("在本地 git 配置里移除或改名与内置宿主同名的登记（{keys}）")
+        }
+        (true, true) => {
+            "在本地 git 配置里移除或改名非法的额外宿主登记（aigit-agent.host.<id>.path）".into()
+        }
+        (false, true) => {
+            "在本地 git 配置里移除或改名非法或与内置宿主同名的额外宿主登记（aigit-agent.host.<id>.path）"
+                .into()
+        }
+        (true, false) => unreachable!("called only when invalid or builtin id exists"),
+    }
+}
+
+fn check_hint_for_id(id: &str, missing_only: bool) -> String {
+    match ext_hosts::classify_id(id) {
+        IdKind::Valid if missing_only => format!("运行 aigit setup --host {id} 补齐"),
+        IdKind::Valid => format!("按说明修好后运行 aigit setup --host {id}"),
+        IdKind::Builtin => format!("{}，再运行 aigit setup", invalid_config_fix(&[id], false)),
+        IdKind::Invalid => format!("{}，再运行 aigit setup", invalid_config_fix(&[], true)),
+    }
 }
 
 fn base_hint(e: &Error, remove: bool) -> Option<String> {
@@ -317,12 +371,12 @@ fn host_check(git: &Git, h: &HostResult, scope: Scope) -> HostCheck {
     let (problem, hint) = if !h.ok {
         (
             Some(h.message.clone()),
-            Some(format!("按说明修好后运行 aigit setup --host {}", h.id)),
+            Some(check_hint_for_id(&h.id, false)),
         )
     } else if !installed {
         (
             Some(format!("尚未接入：{}", missing.join("、"))),
-            Some(format!("运行 aigit setup --host {} 补齐", h.id)),
+            Some(check_hint_for_id(&h.id, true)),
         )
     } else {
         (None, None)
@@ -378,4 +432,72 @@ pub(crate) fn connect_dirs(git: &Git, dirs: &[PathBuf]) -> Result<Vec<(String, O
             .map(|id| (id, Some(e.message.clone())))
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed_host(id: &str, msg: &str) -> HostResult {
+        HostResult {
+            id: id.to_string(),
+            ok: false,
+            message: msg.to_string(),
+            items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn failure_and_check_hints_never_emit_impossible_host_command_for_invalid_or_builtin_ids() {
+        let valid = failed_host("sixth", "missing binary");
+        let h_valid = failure_hint(&[&valid], Op::Install, false);
+        assert!(h_valid.contains("aigit setup --host sixth"), "{h_valid}");
+        let h_valid_rm = failure_hint(&[&valid], Op::Remove, true);
+        assert!(
+            h_valid_rm.contains("aigit setup --remove --host sixth"),
+            "{h_valid_rm}"
+        );
+
+        let bad = failed_host("Demo", "invalid id");
+        let empty = failed_host("", "empty id");
+        let builtin = failed_host("claude", "builtin host");
+        for (hosts, op, remove, expect_cmd) in [
+            (vec![&bad], Op::Plan, false, "aigit setup"),
+            (vec![&empty], Op::Install, false, "aigit setup"),
+            (vec![&builtin], Op::RemovePlan, true, "aigit setup --remove"),
+            (vec![&bad, &builtin], Op::Install, false, "aigit setup"),
+            (vec![&valid, &bad], Op::Install, false, "aigit setup"),
+            (
+                vec![&valid, &builtin],
+                Op::Remove,
+                true,
+                "aigit setup --remove",
+            ),
+        ] {
+            let hint = failure_hint(&hosts, op, remove);
+            assert!(!hint.contains("--host"), "impossible command in: {hint}");
+            assert!(hint.contains(expect_cmd), "missing {expect_cmd} in: {hint}");
+        }
+
+        assert_eq!(
+            check_hint_for_id("sixth", false),
+            "按说明修好后运行 aigit setup --host sixth"
+        );
+        assert_eq!(
+            check_hint_for_id("sixth", true),
+            "运行 aigit setup --host sixth 补齐"
+        );
+        for id in ["Demo", "", "-bad", "a b", "claude", "codex", "agy", "dsh"] {
+            for missing_only in [false, true] {
+                let hint = check_hint_for_id(id, missing_only);
+                assert!(!hint.contains("--host"), "id={id:?}: {hint}");
+                assert!(hint.contains("aigit setup"), "id={id:?}: {hint}");
+            }
+        }
+        let claude_hint = check_hint_for_id("claude", false);
+        assert!(
+            claude_hint.contains("aigit-agent.host.claude.path"),
+            "{claude_hint}"
+        );
+    }
 }

@@ -164,26 +164,43 @@ pub fn check_requested(git: &Git, id: &str) -> Result<()> {
     )
 }
 
-/// 额外宿主 id：小写 `[a-z][a-z0-9-]{0,47}`，且不与内置宿主同名。
-pub fn validate_id(id: &str) -> Result<()> {
+/// 额外宿主 id 分类：`--host` 参数校验与失败/检查提示共用，避免为非法或内置 id 拼出不可执行的 `--host` 命令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdKind {
+    Valid,
+    Builtin,
+    Invalid,
+}
+
+/// 按协议规则判断宿主 id 属于合法额外宿主、随包内置宿主还是非法名。
+pub fn classify_id(id: &str) -> IdKind {
     let mut chars = id.chars();
     let head_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase());
     let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if !head_ok || !rest_ok || id.len() > MAX_ID_LEN {
-        return err(
+        return IdKind::Invalid;
+    }
+    if Host::ALL.iter().any(|h| h.as_str() == id) {
+        return IdKind::Builtin;
+    }
+    IdKind::Valid
+}
+
+/// 额外宿主 id：小写 `[a-z][a-z0-9-]{0,47}`，且不与内置宿主同名。
+pub fn validate_id(id: &str) -> Result<()> {
+    match classify_id(id) {
+        IdKind::Valid => Ok(()),
+        IdKind::Invalid => err(
             "usage",
             format!(
                 "--host {id:?} 不是合法的宿主名（小写字母开头，只含小写字母、数字和 -，最长 {MAX_ID_LEN} 个字符）"
             ),
-        );
-    }
-    if Host::ALL.iter().any(|h| h.as_str() == id) {
-        return err(
+        ),
+        IdKind::Builtin => err(
             "usage",
             format!("{id} 是随包的内置宿主，不用 --host；去掉 --host 运行 aigit setup 即可"),
-        );
+        ),
     }
-    Ok(())
 }
 
 /// 底座的整体回答：各家结果（含本程序补上的“底座没给结果”），以及整体是否成功。

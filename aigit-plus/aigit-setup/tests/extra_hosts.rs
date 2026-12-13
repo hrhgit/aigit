@@ -489,3 +489,104 @@ fn dir_connected_connects_new_dir_and_failure_alarms_until_rerun() {
         st.json
     );
 }
+
+fn canon_dirs(val: &Value, key: Option<&str>) -> Vec<String> {
+    val.as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let s = key.map_or_else(|| v.as_str(), |k| v[k].as_str()).unwrap();
+            canon(Path::new(s))
+        })
+        .collect()
+}
+
+#[test]
+fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
+    let env = env_with_fake_base("extra-wt-dirs");
+    env.repo.init_aigit();
+    let (w1, w2) = (env.repo.connect("w1"), env.repo.connect("w2"));
+    register(&env, "demo");
+
+    // 主检出安装后删掉 w1，再从关联工作树 w2 跑 --check / --remove / 补装，始终覆盖主检出且跳过已删目录。
+    assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    assert_eq!(installed_count(&env, "demo"), 3);
+    fs::remove_dir_all(&w1).unwrap();
+
+    let want = vec![canon(&env.repo.repo), canon(&w2)];
+    let chk_wt = env.setup_in(&w2, &["--check", "--host", "demo"]);
+    assert_eq!(chk_wt.code, 0, "{} {}", chk_wt.out, chk_wt.err);
+    assert_eq!(
+        canon_dirs(&chk_wt.json["hosts"][0]["dirs"], Some("dir")),
+        want
+    );
+
+    let rm_wt = env.setup_in(&w2, &["--remove", "--host", "demo"]);
+    assert_eq!(rm_wt.code, 0, "{} {}", rm_wt.out, rm_wt.err);
+    let rm_call = base_calls(&env).pop().unwrap();
+    assert_eq!(canon_dirs(&rm_call["dirs"], None), want, "{rm_call}");
+    let chk_main = env.setup(&["--check", "--host", "demo"]);
+    assert_ne!(chk_main.code, 0, "main must be removed: {}", chk_main.out);
+    assert_eq!(
+        chk_main.json["hosts"][0]["missing_dirs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(env.setup_in(&w2, &["--host", "demo"]).code, 0);
+    assert_eq!(env.setup(&["--check", "--host", "demo"]).code, 0);
+
+    // 纯裸仓无工作目录：预演跳过且不调用底座。
+    let bare = env.repo.root.join("bare.git");
+    let (repo_s, bare_s) = (env.repo.repo.to_str().unwrap(), bare.to_str().unwrap());
+    env.repo
+        .git(&env.repo.root, &["clone", "--bare", "-q", repo_s, bare_s]);
+    env.repo.git(
+        &bare,
+        &[
+            "config",
+            "--local",
+            "aigit-agent.host.demo.path",
+            "/abs/demo",
+        ],
+    );
+    let before = base_calls(&env).len();
+    let bare_dry = env.setup_in(&bare, &["--dry-run", "--host", "demo"]);
+    assert_eq!(bare_dry.code, 0, "{} {}", bare_dry.out, bare_dry.err);
+    assert_eq!(step(&bare_dry.json, "extra-hosts")["status"], "skip");
+    assert_eq!(base_calls(&env).len(), before);
+}
+
+#[test]
+fn invalid_and_builtin_host_ids_never_suggest_impossible_host_command() {
+    let env = env_with_fake_base("extra-bad-id-hints");
+    register(&env, "Demo");
+    register(&env, "claude");
+    set_flag(&env, "fail-Demo", "宿主名 Demo 无效");
+    set_flag(&env, "fail-claude", "claude 是内置宿主");
+
+    for (args, expect_cmd) in [
+        (&["--only", "agent", "--dry-run"][..], "aigit setup"),
+        (&["--only", "agent"][..], "aigit setup"),
+        (&["--remove", "--dry-run"][..], "aigit setup --remove"),
+    ] {
+        let r = env.setup(args);
+        assert_ne!(r.code, 0, "{args:?}: {}", r.out);
+        let hint = r.json["hint"].as_str().unwrap();
+        assert!(!hint.contains("--host"), "{args:?} bad hint: {hint}");
+        assert!(hint.contains(expect_cmd), "{args:?} hint: {hint}");
+    }
+    let chk_bad = env.setup(&["--check"]);
+    assert_ne!(chk_bad.code, 0, "{}", chk_bad.out);
+    for id in ["Demo", "claude"] {
+        let hosts = chk_bad.json["hosts"].as_array().unwrap();
+        let h = hosts
+            .iter()
+            .find(|x| x["name"] == id && x["external"] == true)
+            .unwrap();
+        let hint = h["hint"].as_str().unwrap();
+        assert!(!hint.contains("--host"), "{id} bad check hint: {hint}");
+        assert!(hint.contains("aigit setup"), "{id} check hint: {hint}");
+    }
+}

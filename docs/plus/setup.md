@@ -60,8 +60,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 - **新工作目录自动接入**：非裸仓库含 `agent` 时，`aigit setup` 登记自己到 `aigit.onEvent`
   与 `aigit.status`。此后每次 `aigit connect` 触发 `dir_connected` 时自动装上项目级宿主
   hook（已装用户全局则跳过）；失败不挡 `connect`，记入 `<数据目录>/setup/alarms.json`。
-- **已有工作目录补装与检查**：重跑 `aigit setup` 逐个补装所有本机工作目录；`--check`
-  逐个检查并列出缺失或漂移目录；`--remove` 同步清理所有本机目录。
+- **已有工作目录补装与检查**：从关联工作目录运行也会包含主检出。安装范围包括主检出、执行命令的工作树和 `aigit dirs` 列出的本机目录，按真实路径去重，跳过已删除的目录和其他未接入的 Git 工作树。重跑 `aigit setup` 逐个补装所有本机工作目录；`--check` 逐个检查并列出缺失或漂移目录；`--remove` 同步清理所有本机目录。
 - **只忽略装上的文件**：项目级安装只把实际要装（或盘上还留着）的宿主生成物写进公共 `info/exclude`
   的标记块（`# aigit-setup start` / `# aigit-setup end`），写成根锚定、已转义的精确路径：`claude` 是
   `/.claude/settings.json`，`agy` 是 `/.agents/plugins/aigit-agent/`。不整棵忽略 `.claude/`、`.agents/`，
