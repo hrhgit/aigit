@@ -6,7 +6,7 @@
 mod base;
 mod diff;
 
-pub(crate) use base::{effective_base, merge_onto, step_of};
+pub(crate) use base::{effective_base, merge_onto};
 
 use crate::error::Result;
 use crate::git::{Merge, MergeAsk, MergePolicy};

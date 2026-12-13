@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::git::Merge;
 use crate::publish::VersionSnap;
-use crate::store::{Store, TRUNK_MAIN, landings};
+use crate::store::{Store, landings};
 
 fn is_contained_in_base(
     store: &Store,
@@ -27,59 +27,102 @@ fn is_contained_in_base(
     store.git.is_ancestor(landing_commit, base)
 }
 
-/// The trunk step a merge onto `theirs` is judged at: the step of `theirs`
-/// when it is a commit on trunk's first-parent line, otherwise "now".
-pub(crate) fn step_of(store: &Store, theirs: Option<&str>) -> Result<i64> {
-    let Some(theirs) = theirs else {
-        return Ok(i64::MAX);
-    };
-    Ok(match landings::trunk_position(&store.db, theirs)? {
-        Some((step, true)) => step,
-        _ => i64::MAX,
-    })
+/// On the first-parent line one integer identifies the entire prefix.
+/// Inside a shared merge step the integer is only an upper bound. A
+/// sibling's landing or a descendant's revert need not be reachable yet.
+struct At<'a> {
+    step: i64,
+    side: Option<&'a str>,
 }
 
-/// The base tree to merge a version (or worktree) of `change` from.
-///
-/// Normally the tree of `base`. When an earlier version of the same change
-/// (with `seq <= max_seq`, or any version when `max_seq` is `None`) has landed
-/// and `base` does not contain that landing yet, the base is `base` with the
-/// landed version on it. Landings and reverts count as of trunk step `at`
-/// (`i64::MAX`: now; see [`step_of`]).
+impl<'a> At<'a> {
+    fn resolve(store: &Store, theirs: Option<&'a str>) -> Result<Self> {
+        if let Some(id) = theirs
+            && let Some((step, first_parent)) = landings::trunk_position(&store.db, id)?
+        {
+            return Ok(Self {
+                step,
+                side: (!first_parent).then_some(id),
+            });
+        }
+        Ok(Self {
+            step: i64::MAX,
+            side: None,
+        })
+    }
+
+    /// Latest live version not already included in the base. Repeated
+    /// landings of that version count once, irrespective of commit id.
+    fn missing(
+        &self,
+        store: &Store,
+        change: &str,
+        ceiling: i64,
+        base: &str,
+    ) -> Result<Option<landings::LiveLandedVersionRow>> {
+        // Most published changes have no previous landing. Only look up
+        // the base after finding one, and reuse it for repeated landings.
+        let mut position = None;
+        let mut contains = |commit: &str, step| {
+            if position.is_none() {
+                position = Some(landings::trunk_position(&store.db, base)?);
+            }
+            is_contained_in_base(store, commit, step, base, position.flatten())
+        };
+        if let Some(tip) = self.side {
+            let mut found: Option<landings::LiveLandedVersionRow> = None;
+            for (row, revert) in landings::side_candidates(&store.db, change, ceiling, self.step)? {
+                if found.as_ref().is_some_and(|first| first.1 != row.1)
+                    || !store.git.is_ancestor(&row.0, tip)?
+                {
+                    continue;
+                }
+                if let Some(id) = revert
+                    && store.git.is_ancestor(&id, tip)?
+                {
+                    continue;
+                }
+                if contains(&row.0, row.4)? {
+                    return Ok(None);
+                }
+                found.get_or_insert(row);
+            }
+            return Ok(found);
+        }
+        let Some(row) =
+            landings::latest_live_landed_version(&store.db, change, ceiling, self.step)?
+        else {
+            return Ok(None);
+        };
+        if contains(&row.0, row.4)? {
+            return Ok(None);
+        }
+        for (extra, step, _) in
+            landings::version_live_commits(&store.db, change, &row.1, self.step)?
+        {
+            if extra != row.0 && contains(&extra, step)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(row))
+    }
+}
+
+/// The base tree of a version or worktree, accounting for earlier versions
+/// landed by the point of the merge. No target means the current trunk.
 pub(crate) fn effective_base(
     store: &Store,
     change: &str,
     max_seq: Option<i64>,
     base: &str,
-    at: i64,
+    theirs: Option<&str>,
 ) -> Result<String> {
-    let ceiling = max_seq.unwrap_or(i64::MAX);
-    let Some((main_commit, version, landed_tree, landed_base, step_no, landed_seq)) =
-        landings::latest_live_landed_version(&store.db, change, ceiling, at)?
+    let at = At::resolve(store, theirs)?;
+    let Some((_, _, landed_tree, landed_base, _, landed_seq)) =
+        at.missing(store, change, max_seq.unwrap_or(i64::MAX), base)?
     else {
         return store.git.tree_of(base);
     };
-    if store.meta(TRUNK_MAIN)?.as_deref() == Some(base) {
-        // Current main holds every landing live at any step.
-        return store.git.tree_of(base);
-    }
-    let base_pos = landings::trunk_position(&store.db, base)?;
-    let mut contained = is_contained_in_base(store, &main_commit, step_no, base, base_pos)?;
-    if !contained {
-        for (extra, extra_step, _) in
-            landings::version_live_commits(&store.db, change, &version, at)?
-        {
-            if extra != main_commit
-                && is_contained_in_base(store, &extra, extra_step, base, base_pos)?
-            {
-                contained = true;
-                break;
-            }
-        }
-    }
-    if contained {
-        return store.git.tree_of(base);
-    }
     if landed_base == base {
         return Ok(landed_tree);
     }
@@ -88,10 +131,16 @@ pub(crate) fn effective_base(
     // holds an earlier landed version published on the same base (landed and
     // not reverted as `base` stands), the landed version's own changes are
     // relative to that version, not to its base.
+    let base_pos = landings::trunk_position(&store.db, base)?;
     let mut landed_from = None;
     for (earlier, earlier_step, earlier_tree, revert, revert_step) in
-        landings::earlier_landings_on(&store.db, change, &landed_base, landed_seq, at)?
+        landings::earlier_landings_on(&store.db, change, &landed_base, landed_seq, at.step)?
     {
+        if let Some(tip) = at.side
+            && !store.git.is_ancestor(&earlier, tip)?
+        {
+            continue;
+        }
         if !is_contained_in_base(store, &earlier, earlier_step, base, base_pos)? {
             continue;
         }
@@ -121,6 +170,6 @@ pub(crate) fn merge_onto(
     onto_tree: &str,
     verified: Option<&str>,
 ) -> Result<Merge> {
-    let base_tree = effective_base(store, &v.change, Some(v.seq), &v.base, i64::MAX)?;
+    let base_tree = effective_base(store, &v.change, Some(v.seq), &v.base, None)?;
     store.merge_with_known_tree(&base_tree, &v.tree, onto_tree, verified)
 }

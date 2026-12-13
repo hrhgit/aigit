@@ -195,7 +195,7 @@ fn multiple_side_own_landings_in_same_merge_dedup_and_commit_base() {
 }
 
 #[test]
-fn side_branch_partial_yield_rollback_picks_live_landing() {
+fn side_branch_partial_yield_preserves_new_edits_but_does_not_reland_the_yield() {
     let lab = Lab::new("follow-side-partial-yield");
     let repo = lab.repo();
     let b0 = lab.main();
@@ -213,6 +213,7 @@ fn side_branch_partial_yield_rollback_picks_live_landing() {
     lab.git(&w1, &["commit", "-qm", "H2"]);
     let (_c2, l2) = enqueue_and_land(&lab, &w1);
 
+    let h2 = lab.git(&w1, &["rev-parse", "HEAD"]);
     // Yield L2 back to L1 on the side branch, leaving L1 live and L2 reverted
     // inside the same merge step M.
     let rb = lab.request(json!({
@@ -231,7 +232,7 @@ fn side_branch_partial_yield_rollback_picks_live_landing() {
     let m = advance_shared_merge(&lab, &p1, &r2, "merge L1 + yielded L2 on p2");
 
     let st = lab.quiet(&w1, &["status", "--no-plugins"]);
-    assert_eq!(st["missed_landing"], m, "{st}");
+    assert_eq!(st["missed_landing"], l1, "{st}");
 
     lab.quiet(&w1, &["hold", "turn", "--release"]);
     let synced = lab.quiet(&w1, &["sync"]);
@@ -240,10 +241,31 @@ fn side_branch_partial_yield_rollback_picks_live_landing() {
     assert_eq!(synced["status"]["conflicts"], json!([]), "{synced}");
     assert_eq!(synced["behind"], false, "{synced}");
     assert_eq!(lab.read(&w1, "a.txt"), "a2-uncommitted\n");
-    assert_eq!(lab.read(&w1, "b.txt"), "b1\n");
+    assert!(!w1.join("b.txt").exists());
     assert_eq!(lab.read(&w1, "peer.txt"), "from-peer\n");
     assert_eq!(lab.git(&w1, &["show", "HEAD:a.txt"]), "a1");
-    assert_eq!(lab.git(&w1, &["show", "HEAD:b.txt"]), "b1");
+    // The user commit is still in Git, while the followed tree and real
+    // index respect the rollback. A subsequent ordinary land cannot undo it.
+    assert_eq!(lab.git(&w1, &["show", &format!("{h2}:b.txt")]), "b1");
+    assert_eq!(
+        lab.git_code(&w1, &["merge-base", "--is-ancestor", &h2, "HEAD"])
+            .0,
+        0
+    );
+    assert_ne!(lab.git_code(&w1, &["cat-file", "-e", "HEAD:b.txt"]).0, 0);
+    assert_eq!(lab.git(&w1, &["ls-files", "b.txt"]), "");
+    assert_eq!(lab.main(), m);
+    lab.ok(&w1, &["land"]);
+    lab.settle();
+    assert_eq!(
+        lab.git(&repo, &["show", "refs/aigit/main:a.txt"]),
+        "a2-uncommitted"
+    );
+    assert_ne!(
+        lab.git_code(&repo, &["cat-file", "-e", "refs/aigit/main:b.txt"])
+            .0,
+        0
+    );
 }
 
 #[test]

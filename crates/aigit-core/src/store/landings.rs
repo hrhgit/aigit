@@ -350,6 +350,38 @@ pub(crate) fn latest_live_landed_version(
     row(db, &sql, params![change, ceiling, at])
 }
 
+/// An ancestor reached through another parent can have a different history
+/// than the first-parent step that introduced it. Supply only the candidate
+/// rows of this change. Reachability decides which ones belong to that view.
+pub(crate) fn side_candidates(
+    db: &Connection,
+    change: &str,
+    ceiling: i64,
+    at: i64,
+) -> Result<Vec<(LiveLandedVersionRow, Option<String>)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no, lv.seq, tl.reverted_by
+         FROM trunk_landings tl
+         JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
+         WHERE tl.change_id=?1 AND lv.seq<=?2 AND tl.step_no<=?3
+         ORDER BY tl.step_no DESC, tl.batch_ord DESC",
+    )?;
+    let rows = stmt.query_map(params![change, ceiling, at], |r| {
+        Ok((
+            (
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ),
+            r.get(6)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// One landing of an earlier version: `(main_commit, step_no, tree,
 /// reverted_by, reverted_step)`.
 pub(crate) type EarlierLandingRow = (String, i64, String, Option<String>, Option<i64>);

@@ -122,7 +122,7 @@
 | `base` | string | 是 | 无 | 基础提交或树号；带 `change` 时要是提交（给树号报 `usage`） |
 | `change` | string | 否 | 无 | 改动号或前缀；给定时按已落地有效基线规则算 `base_tree` |
 | `version` | 非空 string | 否 | 无 | 须同时带 `change`（否则报 `usage`）：`tree` 只带着这个改动到这一版为止的内容，有效基线只认这一版及更早版本的落地（不是该改动的版本报 `not_found`）。省略时认该改动任何一版的落地 |
-| `theirs` | 非空 string | 否 | 无 | 对方提交或树号；省略时用当前主干。短号和引用名先解析成完整提交号；和 `change` 一起给、且是主干第一父线上的提交时，这个改动的落地和撤回按这一点算（`../../core/merge.md`） |
+| `theirs` | 非空 string | 否 | 无 | 对方提交或树号；省略时用当前主干。短号和引用名先解析成完整提交号；和 `change` 一起给、且是主干位置表中的提交时，这个改动的落地和撤回按该提交可达的历史算（`../../core/merge.md`） |
 | `on_disk` | bool | 否 | `false` | 为 `true` 时回答返回前不触发事件落盘（不改变合并结果，也不跳过开场核对） |
 
 回答固定 6 键（带与不带 `theirs` 开头均核对主干）：`main`、`main_tree`、`theirs_tree`（省略 `theirs` 时等于 `main_tree`）、`base_tree`、`tree`、`conflicts`（string[]）。

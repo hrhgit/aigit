@@ -400,8 +400,7 @@ fn dispatch_merge(store: &Store, a: &Args<'_>, main: &str) -> Result<Value> {
                 return err("usage", "带 change 时 base 要是提交，不能是树");
             };
             let theirs = theirs.map(|t| store.git.rev(t)).transpose()?.flatten();
-            let at = merges::step_of(store, theirs.as_deref())?;
-            merges::effective_base(store, change, max_seq, &base, at)?
+            merges::effective_base(store, change, max_seq, &base, theirs.as_deref())?
         }
         None => store.git.tree_of(base)?,
     };

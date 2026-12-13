@@ -12,24 +12,31 @@ use std::{
 
 type OwnLanding<'a> = (&'a str, Option<String>, Option<&'a str>);
 
-/// Pick the latest own landing in `batch` that is still live at `batch.tip_id`
-/// (i.e. not reverted within the same first-parent merge step).
-fn batch_own<'a>(
-    batch: &StepBatch,
-    own: &HashMap<&str, OwnLanding<'a>>,
-) -> Option<(&'a str, Option<String>)> {
-    let mut matches = batch
+/// Ordinarily the merge tip represents the last own landing in one
+/// first-parent step. Once the same step also took back an own landing,
+/// that would skip the base from which its removal has to be merged.
+/// Replay the directory's actual landing commits in ancestry order then.
+fn own_targets<'a>(
+    batch: &'a StepBatch,
+    own: &'a HashMap<&str, OwnLanding<'a>>,
+) -> Vec<(&'a str, &'a OwnLanding<'a>)> {
+    let matches = batch
         .commits
         .iter()
-        .rev()
-        .filter_map(|c| own.get(c.id.as_str()))
-        .peekable();
-    matches.peek()?;
-    let in_batch: Option<HashSet<&str>> =
-        (batch.commits.len() > 1).then(|| batch.commits.iter().map(|c| c.id.as_str()).collect());
-    matches
-        .find(|(_, _, rev)| rev.is_none_or(|r| in_batch.as_ref().is_none_or(|s| !s.contains(r))))
-        .map(|(change, head, _)| (*change, head.clone()))
+        .filter_map(|c| own.get(c.id.as_str()).map(|info| (c.id.as_str(), info)));
+    let Some((_, last)) = matches.clone().next_back() else {
+        return Vec::new();
+    };
+    if batch.commits.len() > 1 && matches.clone().any(|(_, info)| info.2.is_some()) {
+        let ids: HashSet<_> = batch.commits.iter().map(|c| c.id.as_str()).collect();
+        if matches
+            .clone()
+            .any(|(_, info)| info.2.is_some_and(|id| ids.contains(id)))
+        {
+            return matches.collect();
+        }
+    }
+    vec![(&batch.tip_id, last)]
 }
 
 pub(crate) struct FollowSteps {
@@ -64,7 +71,7 @@ impl FollowSteps {
         base: &str,
         main: &str,
     ) -> Result<Self> {
-        let mut missed = Vec::new();
+        let mut missed: Vec<Target> = Vec::new();
         if base != main {
             let mut own = HashMap::new();
             for c in history {
@@ -90,24 +97,33 @@ impl FollowSteps {
             if !own.is_empty() {
                 let mut last_head: Option<String> = None;
                 for batch in center.git.step_batches(Some(base), main)? {
-                    let Some((change, head)) = batch_own(&batch, &own) else {
-                        continue;
-                    };
-                    let prev_head = match (last_head.take(), &head) {
-                        (Some(prev), Some(h))
-                            if prev != *h && center.git.is_ancestor(&prev, h)? =>
+                    for (commit, (change, head, _)) in own_targets(&batch, &own) {
+                        if commit != batch.tip_id
+                            && let Some(previous) = missed.last()
+                            && !center.git.is_ancestor(&previous.commit, commit)?
                         {
-                            Some(prev)
+                            return aigit_core::error::err(
+                                "blocked",
+                                "本目录的几次落地分属不同分支，不能把基线退到另一条分支，请先核对落地历史",
+                            );
                         }
-                        _ => None,
-                    };
-                    last_head = head.clone();
-                    missed.push(Target {
-                        commit: batch.tip_id,
-                        change: Some(change.into()),
-                        head,
-                        prev_head,
-                    });
+                        let head = head.clone();
+                        let prev_head = match (last_head.take(), &head) {
+                            (Some(prev), Some(h))
+                                if prev != *h && center.git.is_ancestor(&prev, h)? =>
+                            {
+                                Some(prev)
+                            }
+                            _ => None,
+                        };
+                        last_head = head.clone();
+                        missed.push(Target {
+                            commit: commit.into(),
+                            change: Some((*change).into()),
+                            head,
+                            prev_head,
+                        });
+                    }
                 }
             }
         }

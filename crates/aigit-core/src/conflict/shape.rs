@@ -92,13 +92,8 @@ impl<'a> Context<'a> {
     /// What can be known of a change before merging anything.
     pub(super) fn shape(&mut self, latest: VersionSnap) -> Result<Shape> {
         let store = self.store;
-        let base_tree = effective_base(
-            store,
-            &latest.change,
-            Some(latest.seq),
-            &latest.base,
-            i64::MAX,
-        )?;
+        let base_tree =
+            effective_base(store, &latest.change, Some(latest.seq), &latest.base, None)?;
         let diff = store.diff(&base_tree, &latest.tree)?;
         let has_add = diff.iter().any(|e| e.kind == DiffKind::Added);
         let has_del = diff.iter().any(|e| e.kind == DiffKind::Deleted);
