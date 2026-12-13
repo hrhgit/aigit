@@ -1,8 +1,9 @@
-//! Loopback transport regressions for agy wake: post-send EOF, half/truncated
-//! HTTP responses, and malformed replies must classify as `Unconfirmed` (never
-//! re-waking on the next `tell` or falling back to a second port, while
-//! preserving the todo for the next normal hook), whereas explicit HTTP
-//! refusals, connect failures, and complete 200 responses keep their semantics.
+//! Loopback transport regressions for agy wake: post-send EOF, read timeouts,
+//! half/truncated HTTP responses, and malformed replies must classify as
+//! `Unconfirmed` (never re-waking on the next `tell` or falling back to a
+//! second port, while preserving the todo for the next normal hook), whereas
+//! explicit HTTP refusals, connect failures, and complete 200 responses keep
+//! their semantics.
 
 use super::common::wake::{
     FakeAgy, WAKE_ENDPOINT, agy_hook, agy_session_start, agy_stop, tell_cmd, wake_token_raw,
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> String {
     let mut req_line = String::new();
@@ -361,4 +362,94 @@ fn agy_unconfirmed_todo_delivers_on_direct_stop() {
         "{stop}"
     );
     assert!(undelivered(&scene, "a").is_empty());
+}
+
+#[test]
+fn agy_read_timeout_is_unconfirmed_never_re_wakes_and_delivers_once_on_hook() {
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = ScriptedServer::start(
+        read_request,
+        vec![
+            ReplyAction::Paused {
+                arrived: arrived_tx,
+                release: release_rx,
+                bytes: Vec::new(),
+            },
+            ReplyAction::Bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec()),
+        ],
+    );
+    let session = "sess-agy-timeout";
+    let (scene, fallback, _) = setup_idle_with_fallback("agy-tr-timeout", session, server.port);
+    let msg = "aigit-test：agy 读超时后保留待办";
+
+    let started = Instant::now();
+    let (c1, t1) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    let elapsed = started.elapsed();
+    let _ = release_tx.send(());
+    assert_eq!(c1, 0, "{t1}");
+    assert_eq!(t1["ok"], true, "{t1}");
+    arrived_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("server must receive complete HTTP request before read timeout");
+    assert!(
+        elapsed >= Duration::from_millis(2500),
+        "expected ~3s socket read timeout, got {elapsed:?}"
+    );
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1, "expected 1 request, got {reqs:?}");
+    assert!(reqs[0].contains(WAKE_ENDPOINT), "{}", reqs[0]);
+    assert!(reqs[0].contains(session), "{}", reqs[0]);
+    assert!(reqs[0].contains(msg), "{}", reqs[0]);
+    assert!(
+        fallback.take().is_empty(),
+        "read timeout must not fall back to newer log port after request was sent"
+    );
+    assert_unconfirmed(&scene, "work", "read-timeout");
+    let why = scene.agent_status("a")["woken"]["why"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        why.contains("没读到 agy 的回复"),
+        "expected read-timeout error rather than EOF: {why}"
+    );
+
+    // Next tell for the same todo MUST NOT re-wake.
+    let (c2, t2) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    assert_eq!(c2, 0, "{t2}");
+    assert_eq!(t2["ok"], true, "{t2}");
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "second tell must not re-wake after read timeout"
+    );
+    assert!(fallback.take().is_empty(), "fallback must remain untouched");
+
+    // Next normal hook delivers the retained todo and settles it once.
+    let reply = pre_invocation(&scene, session);
+    let injected = reply["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        injected.contains(msg),
+        "PreInvocation must deliver retained todo, got {reply}"
+    );
+    assert!(
+        undelivered(&scene, "a").is_empty(),
+        "delivered todo must clear"
+    );
+
+    // Subsequent normal hooks must not deliver the already-settled todo again.
+    let reply2 = pre_invocation(&scene, session);
+    let injected2 = reply2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !injected2.contains(msg),
+        "second PreInvocation must not re-deliver settled todo, got {reply2}"
+    );
+    assert_eq!(agy_stop(&scene, "a", session, true, false), json!({}));
+    assert_eq!(server.requests().len(), 1, "no extra wake after settlement");
 }

@@ -1,8 +1,9 @@
-//! Loopback transport regressions for dsh wake: post-send EOF, truncated/missing
-//! newline responses, and malformed JSON replies must classify as `Unconfirmed`
-//! (never re-waking on the next `tell` or re-idle, while preserving the todo for
-//! the next normal hook), whereas explicit `{"ok":false,...}` refusals, connect
-//! failures, and valid `{"ok":true}\n` replies keep their semantics.
+//! Loopback transport regressions for dsh wake: post-send EOF, read timeouts,
+//! truncated/missing newline responses, and malformed JSON replies must
+//! classify as `Unconfirmed` (never re-waking on the next `tell` or re-idle,
+//! while preserving the todo for the next normal hook), whereas explicit
+//! `{"ok":false,...}` refusals, connect failures, and valid `{"ok":true}\n`
+//! replies keep their semantics.
 
 use super::common::wake::tell_cmd;
 use super::common::{Scene, undelivered};
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> Value {
     let mut line = String::new();
@@ -367,4 +368,105 @@ fn dsh_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
     let reason = stop["reason"].as_str().unwrap_or("");
     assert!(reason.contains("dsh-later-todo"), "{stop}");
     assert!(!reason.contains("dsh-first-eof"), "{stop}");
+}
+
+#[test]
+fn dsh_read_timeout_is_unconfirmed_never_re_wakes_and_delivers_once_on_hook() {
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = ScriptedServer::start(
+        read_request,
+        vec![
+            ReplyAction::Paused {
+                arrived: arrived_tx,
+                release: release_rx,
+                bytes: Vec::new(),
+            },
+            ReplyAction::Bytes(b"{\"ok\":true}\n".to_vec()),
+        ],
+    );
+    let session = "sess-dsh-timeout";
+    let token = "tok-dsh-timeout";
+    let wake = Some((server.port, token));
+    let scene = setup_idle_dsh("dsh-tr-timeout", session, server.port, token);
+    let msg = "aigit-test：dsh 读超时后保留待办";
+
+    let started = Instant::now();
+    let (c1, t1) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    let elapsed = started.elapsed();
+    let _ = release_tx.send(());
+    assert_eq!(c1, 0, "{t1}");
+    assert_eq!(t1["ok"], true, "{t1}");
+    arrived_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("server must receive complete JSON line before read timeout");
+    assert!(
+        elapsed >= Duration::from_millis(2500),
+        "expected ~3s socket read timeout, got {elapsed:?}"
+    );
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1, "expected 1 request, got {reqs:?}");
+    assert_eq!(reqs[0]["token"], token);
+    assert_eq!(reqs[0]["session"], session);
+    assert!(
+        reqs[0]["text"].as_str().unwrap_or("").contains(msg),
+        "{}",
+        reqs[0]
+    );
+    assert_unconfirmed(&scene, "work", "read-timeout");
+    let why = scene.agent_status("a")["woken"]["why"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        why.contains("没读到 dsh 叫醒入口的回复"),
+        "expected read-timeout error rather than EOF: {why}"
+    );
+
+    // Next tell for the same todo (and even after re-idle) MUST NOT re-wake.
+    let (c2, t2) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    assert_eq!(c2, 0, "{t2}");
+    assert_eq!(t2["ok"], true, "{t2}");
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "second tell must not re-wake after read timeout"
+    );
+
+    assert_eq!(dsh_quiet_turn_end(&scene, session, wake), Value::Null);
+    assert!(scene.agent_status("a")["idle"].is_u64());
+    let (c3, t3) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    assert_eq!(c3, 0, "{t3}");
+    assert_eq!(t3["ok"], true, "{t3}");
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "re-idle tell must not re-wake unconfirmed todo"
+    );
+
+    // Next normal hook (`turn-start`) delivers the retained todo and settles it once.
+    let reply = dsh_turn_start(&scene, session, wake);
+    assert_eq!(reply["action"], "context", "{reply}");
+    assert!(
+        reply["text"].as_str().unwrap_or("").contains(msg),
+        "{reply}"
+    );
+    assert!(
+        undelivered(&scene, "a").is_empty(),
+        "delivered todo must clear"
+    );
+
+    // Subsequent normal hooks must not deliver the already-settled todo again.
+    assert_eq!(
+        dsh_turn_start(&scene, session, wake),
+        Value::Null,
+        "second turn-start must not re-deliver settled todo"
+    );
+    assert_eq!(
+        dsh_stop(&scene, "a", session, 0, false, wake),
+        Value::Null,
+        "turn-end after settlement must stay quiet"
+    );
+    assert_eq!(server.requests().len(), 1, "no extra wake after settlement");
 }

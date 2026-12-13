@@ -98,7 +98,7 @@ fn respond(mut stream: TcpStream, action: ReplyAction) {
             bytes,
         } => {
             let _ = arrived.send(());
-            let _ = release.recv_timeout(Duration::from_secs(5));
+            let _ = release.recv_timeout(Duration::from_secs(12));
             bytes
         }
     };
