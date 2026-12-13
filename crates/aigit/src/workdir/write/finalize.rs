@@ -1,9 +1,9 @@
 //! Finalizing `merging` records and moving a worktree's HEAD and index onto
 //! main (delegating `aigit.main` moves to `mirror::branch::advance`).
-use super::WorkDir;
+use super::super::WorkDir;
+use super::super::state::Merging;
 use super::apply::IndexMove;
 use super::recover_files::{WriteStep, raced_past};
-use super::state::Merging;
 use crate::center::Center;
 use crate::mirror::{self, Advance, AdvanceOutcome, Checkout, Who};
 use aigit_core::RefUpdate;
@@ -21,7 +21,7 @@ fn staged_blocked(paths: &[String]) -> AdvanceOutcome {
 
 /// Outcome of `WorkDir::finalize`: decided cleanly without lock-outside guessing or spin-retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FinalizeOutcome {
+pub(in crate::workdir) enum FinalizeOutcome {
     /// HEAD and index moved onto `merging.main`, and `merging` was cleared.
     Done,
     /// HEAD/branch/main moved elsewhere concurrently; stale `merging` was cleared.
@@ -107,7 +107,7 @@ impl WorkDir {
 
     /// Move HEAD + index for `abandon`: uses `mirror::advance` for `aigit.main`
     /// and `advance_index_and_ref` for any other branch or detached HEAD.
-    pub(super) fn reset_head_and_index(
+    pub(in crate::workdir) fn reset_head_and_index(
         &self,
         center: &Center,
         branch: Option<&str>,
@@ -161,7 +161,7 @@ impl WorkDir {
     }
 
     /// The files contain `main` now; HEAD is yet to say so (`finalize`).
-    pub(super) fn merging_in(&mut self, main: String, auto: bool) -> Result<()> {
+    pub(in crate::workdir) fn merging_in(&mut self, main: String, auto: bool) -> Result<()> {
         let head = self.head()?;
         let branch = self.branch()?;
         self.state.merging = Some(Merging {
@@ -201,7 +201,8 @@ impl WorkDir {
         let ours = center.git.tree_of(head)?;
         let main_tree = center.git.tree_of(main)?;
         let committed = center.merge_trees(&base_tree, &ours, &main_tree)?;
-        let joined = super::resolution::resolved_tree(center, committed, &ours, &main_tree, tree)?;
+        let joined =
+            super::super::resolution::resolved_tree(center, committed, &ours, &main_tree, tree)?;
         let message = format!(
             "aigit: 并入主干 {}\n\n{}: {main}\n",
             &main[..main.len().min(12)],
@@ -215,7 +216,7 @@ impl WorkDir {
     /// Finish a pending `merging` record: move index and HEAD onto `merging.main`
     /// in one attempt without spin-waiting. Returns `Done`, `Moved`, or `Busy`
     /// (for `Who::User`, `Busy` is turned into `Err("busy")`).
-    pub(super) fn finalize(
+    pub(in crate::workdir) fn finalize(
         &mut self,
         center: &Center,
         tree: &str,

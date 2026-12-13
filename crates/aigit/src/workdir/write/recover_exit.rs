@@ -13,7 +13,7 @@
 //! reads the copies back, and only then drops a stale `merging`, the private
 //! index trust and the record. Running it again with the same code reports the
 //! earlier backup.
-use super::WorkDir;
+use super::super::WorkDir;
 use super::index_undo::{diff_tree_entries, path_to_utf8};
 use super::recover_files::{MAIN_JOURNAL, WriteStep};
 use super::step_verdict::{Position, STEP_FORMAT, Verdict};
@@ -77,7 +77,7 @@ pub fn sync_recover(center: &Center, wd: &mut WorkDir, code: &str) -> Result<(Va
 impl WorkDir {
     /// The interrupted write record of this directory, if any, and whether it
     /// is the main checkout's `mainhook.json`.
-    pub(super) fn pending_journal(&self, center: &Center) -> Result<Option<(PathBuf, bool)>> {
+    fn pending_journal(&self, center: &Center) -> Result<Option<(PathBuf, bool)>> {
         let own = self.pending_write();
         if own.exists() {
             return Ok(Some((own, false)));
@@ -90,14 +90,14 @@ impl WorkDir {
 impl WorkDir {
     /// Read-only: what the pending record can prove, for `status`. Writes
     /// nothing (the worktree is read through a scratch index).
-    pub(super) fn pending_diagnosis(&mut self, center: &Center) -> Value {
+    pub(in crate::workdir) fn pending_diagnosis(&mut self, center: &Center) -> Value {
         let Ok(Some((path, _))) = self.pending_journal(center) else {
             return Value::Null;
         };
         let outer = self.in_step.replace(true);
         let step = fs::read(&path)
             .ok()
-            .and_then(|b| super::compat::parse_write_step(&b).ok());
+            .and_then(|b| super::super::compat::parse_write_step(&b).ok());
         let mut found = match step.map(|s| (s.verdict(center, self), s)) {
             None => json!({"verdict": "unreadable"}),
             Some((Ok(Verdict::Unknown { why, at }), s)) => s.diagnosis(center, &why, at.as_deref()),
@@ -116,7 +116,7 @@ impl WorkDir {
 
 fn look(center: &Center, wd: &mut WorkDir, path: PathBuf) -> Result<Scene> {
     let bytes = fs::read(&path)?;
-    let step = super::compat::parse_write_step(&bytes).map_err(|_| {
+    let step = super::super::compat::parse_write_step(&bytes).map_err(|_| {
         Error::new(
             "unfinished_write",
             format!(
@@ -185,7 +185,7 @@ fn fingerprint(wd: &WorkDir, s: &Scene) -> Result<String> {
     };
     let mut input = Vec::new();
     for part in [
-        super::origin::dir_id(&wd.gitdir).unwrap_or_default(),
+        super::super::origin::dir_id(&wd.gitdir).unwrap_or_default(),
         wd.gitdir.to_string_lossy().into_owned(),
         wd.root.to_string_lossy().into_owned(),
         s.pos.0.clone(),

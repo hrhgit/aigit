@@ -2,10 +2,8 @@
 use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
 use crate::workdir::WorkDir;
-use crate::workdir::apply::IndexMove;
-use crate::workdir::index_guard::staged_why;
-use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WriteStep, raced_past};
 use crate::workdir::worktree::{self, Location};
+use crate::workdir::write::{IndexMove, MAIN_JOURNAL, WriteStep, raced_past, staged_why};
 use aigit_core::RefUpdate;
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
@@ -347,20 +345,21 @@ fn worktree_step(
     from_tree: &str,
     to_tree: &str,
 ) -> WriteStep {
-    WriteStep::new(
+    let files = crate::workdir::TreeMove {
+        from: from_tree.into(),
+        to: to_tree.into(),
+    };
+    let make = if req.who == Who::Follow {
+        WriteStep::follow
+    } else {
+        WriteStep::replay
+    };
+    make(
         wd.git_dir_rel(center),
-        Some(req.branch.into()),
+        req.branch.into(),
         req.from.into(),
         req.to.into(),
-        crate::workdir::TreeMove {
-            from: from_tree.into(),
-            to: to_tree.into(),
-        },
-        if req.who == Who::Follow {
-            Action::Follow
-        } else {
-            Action::Replay
-        },
+        files,
     )
 }
 
@@ -374,8 +373,9 @@ fn apply_worktree_tree(
     record_dirty_note: bool,
     main_now: Option<&str>,
 ) -> Result<Option<AdvanceOutcome>> {
-    let from_tree = &pending.files.from;
-    let to_tree = &pending.files.to;
+    let files = pending.files().clone();
+    let from_tree = files.from.as_str();
+    let to_tree = files.to.as_str();
     let plan = wd.staged_write_plan(center, from_tree, to_tree, IndexMove::Follow)?;
     if req.who == Who::Follow {
         test_pause("follow_merge");
@@ -399,14 +399,11 @@ fn apply_worktree_tree(
     };
     pending.save(journal_path)?;
     failpoint("main_checkout_before_files");
-    let result = write
-        .copy
-        .checkout(wd, from_tree, to_tree, journal_path, &write.records, || {
-            head_matches(wd, req.branch, req.from)
-        });
+    let result = write.checkout(wd, journal_path, pending, || {
+        head_matches(wd, req.branch, req.from)
+    });
     match result {
         Ok(()) => {
-            pending.index = Some(write.records);
             failpoint("main_checkout_after_index");
         }
         Err(e) if e.code == "moved" => {

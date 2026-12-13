@@ -64,7 +64,7 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 3. 把 git 的索引对齐到新的 HEAD 该有的内容（暂存区独有的内容按下面一条办）（并调用 `git update-index -q --unmerged --ignore-submodules --refresh` 补齐条目的真实 `ctime`/`mtime`/`size`，避免 `git diff-files` 误报和 `git status` 重算内容），再移动 HEAD。
 4. 做完收尾后清掉本次记录。
 
-写文件中断后，`aigit status` 不恢复中断的写盘、不收尾 `merging`/`following`、不改名坏掉的状态文件（坏了就报出来，留给下一条写的命令），只读地判断一次记录能证明什么，放进 `unfinished_write_detail`（`verdict` 为 `done`/`not_started`/`undone`/`unsettled`，判断不了时带 `why`、`branch`、`expected`、`actual`、`paths`、`next`、`hint`），前三种提示“有一步写盘没做完，运行 aigit sync 接着做”，判断不了时说明原因和唯一的出路。下一条会写的命令打开目录时按记录能证明的事分四种办（`workdir/step_verdict.rs`，普通目录和主检出共用；不凭祖先关系猜，也不分阶段往前补完）：
+写文件中断后，`aigit status` 不恢复中断的写盘、不收尾 `merging`/`following`、不改名坏掉的状态文件（坏了就报出来，留给下一条写的命令），只读地判断一次记录能证明什么，放进 `unfinished_write_detail`（`verdict` 为 `done`/`not_started`/`undone`/`unsettled`，判断不了时带 `why`、`branch`、`expected`、`actual`、`paths`、`next`、`hint`），前三种提示“有一步写盘没做完，运行 aigit sync 接着做”，判断不了时说明原因和唯一的出路。下一条会写的命令打开目录时按记录能证明的事分四种办（`workdir/write/step_verdict.rs`，普通目录和主检出共用；不凭祖先关系猜，也不分阶段往前补完）：
 
 - **做完了**：这一步动的引用——记下的分支，或者这一步动的分离的 HEAD（HEAD 后来挂到了某个分支上就不算，新分支不是那个分离的 HEAD）——就在 `ref_to`，或者 `ref_to` 在它的第一父历史上（之后照常提交了几个）。只做可重复的收尾，收尾成功后再删记录，绝不把后继提交的文件或暂存区退回去。不移动引用的动作各有落定点：`Merge` 有冲突时为 `aigit-work.json` 的 `merging` 已记下 `main == to`（冲突标记留在盘上）；`Abandon` 不用挪 HEAD 时为记下的暂存区条目已不是原样；`Adopt` 为 `last_version` 已是那个版本。定稿时引用被别人抢先移动、而对方的第一父历史上已有 `ref_to` 的，同样算做完，不退暂存区。
 - **确实没做成**：记录里没有 `ref_to`（还没开始动引用），且这一步要并进来的提交不在现在的历史里。这时不管 HEAD 在哪、在哪个分支（主检出 `mainhook.json` 按记录里的目录定位，不因当前不在 `main` 分支而直接删记录），只回退这一步写的且之后没人动过的内容，再删记录让当前命令从头照常做。工作区按文件一级比较 `files.from` 与 `files.to`（`diff-tree -r`，目录与文件互换拆成删旧写新），盘上还等于 `files.to`（含不存在）就恢复成 `files.from`（先删后写），不等则保留盘上内容；真实暂存区只在动过它之后才碰，条目还等于这一步写进去的就改回写前记下的，不等则保留。回退受阻（文件被占、`index.lock` 忙等）时保留记录并报 `busy`，绝不吞错删记录。
@@ -92,11 +92,11 @@ HEAD 怎么动：
 
 ### 暂存区独有的内容
 
-写文件前，`workdir/index_guard.rs` 按 HEAD、真实索引（`<gitdir>/index`）和来路核对本步要改的条目，包括文件模式、缺项、改名两端、文件与目录互换时的父路径和子路径。索引和来路已经一样的条目不记入回退清单。路径按原始字节比较，长清单走 NUL 分隔的输入输出。无关的暂存项照留，涉及的路径无法用 UTF-8 记进日志、索引有未解阶段或待改条目有无法还原的标志时停住。
+写文件前，`workdir/write/index_guard.rs` 按 HEAD、真实索引（`<gitdir>/index`）和来路核对本步要改的条目，包括文件模式、缺项、改名两端、文件与目录互换时的父路径和子路径。索引和来路已经一样的条目不记入回退清单。路径按原始字节比较，长清单走 NUL 分隔的输入输出。无关的暂存项照留，涉及的路径无法用 UTF-8 记进日志、索引有未解阶段或待改条目有无法还原的标志时停住。
 
 同一路径的暂存内容与 HEAD 和来路都不同时，自动跟随（`spread`、`mirror::align`、`followCommand`）整步停住。已接入目录的 `catch_up_blocked_*` 会列出路径，`catch_up_blocked_uncommitted` 为 true。`aigit sync` 和 `aigit merge` 按同一合并规则把暂存差异合到新 HEAD 上，能干净合入就保留合好的暂存内容，合不干净就报 `blocked`。定稿时实际要写的提交树若有变化，按原来那份索引重新算。
 
-**和 `git add` 同时写。** 预检保留真实索引的完整副本和原修改时间。`workdir/apply.rs` 在同一 git 目录的副本上运行 `git update-index -z --index-info`，先删后写，再刷新文件时间，保留无关路径的标志、冲突恢复信息和分离索引。主检出的 `read-tree -m -u` 负责核对和更新文件，另存它的索引输出。发布快照仍用 `aigit-index`。
+**和 `git add` 同时写。** 预检保留真实索引的完整副本和原修改时间。`workdir/write/apply.rs` 在同一 git 目录的副本上运行 `git update-index -z --index-info`，先删后写，再刷新文件时间，保留无关路径的标志、冲突恢复信息和分离索引。主检出的 `read-tree -m -u` 负责核对和更新文件，另存它的索引输出。发布快照仍用 `aigit-index`。
 
 普通写入和回退都在安装副本前排他取得 `index.lock`，主检出在 `read-tree -m -u` 之前就取锁。锁内核对原索引的文件身份、时间、权限和全部字节，核对通过后才记录回退条目、原子改名覆盖 `index`。期间索引变过，即使只暂存了无关路径或刚好等于目标值，也按 `busy` 停下，已有的文件写入记录留给下次恢复。`abandon` 同样只放弃预检时看见的暂存内容。
 

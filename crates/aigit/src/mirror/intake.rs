@@ -240,10 +240,7 @@ fn close_main_checkout_at_trunk(
         return;
     };
     if readonly
-        && (wt
-            .gitdir
-            .join(crate::workdir::recover_files::WORK_JOURNAL)
-            .exists()
+        && (wt.gitdir.join(crate::workdir::write::WORK_JOURNAL).exists()
             || crate::workdir::WorkDir::blocks_readonly_align(&wt.gitdir))
     {
         return;
@@ -271,7 +268,7 @@ pub(super) fn take_in(
     if readonly
         && center
             .dir
-            .join(crate::workdir::recover_files::MAIN_JOURNAL)
+            .join(crate::workdir::write::MAIN_JOURNAL)
             .exists()
     {
         return Ok(Some(Looked { behind: None }));
@@ -324,7 +321,7 @@ pub(crate) fn ensure_intake_synced(
 ) -> Result<()> {
     let has_journal = center
         .dir
-        .join(crate::workdir::recover_files::MAIN_JOURNAL)
+        .join(crate::workdir::write::MAIN_JOURNAL)
         .exists();
     if !has_journal {
         let Some(main) = center.git.ref_commit(MAIN)? else {

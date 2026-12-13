@@ -400,10 +400,7 @@ fn align_pass(
         }
         CheckedOut::Live(wt) => {
             if readonly
-                && (wt
-                    .gitdir
-                    .join(crate::workdir::recover_files::WORK_JOURNAL)
-                    .exists()
+                && (wt.gitdir.join(crate::workdir::write::WORK_JOURNAL).exists()
                     || WorkDir::blocks_readonly_align(&wt.gitdir))
             {
                 return Ok((None, AlignResult::default()));

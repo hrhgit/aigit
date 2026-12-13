@@ -1,7 +1,7 @@
 //! Single catch-up tail (`reached_main`) called after any path moves a work
 //! directory's baseline to main, plus `taken_in` and `after_main_checkout_ff`.
-use super::finalize::FinalizeOutcome;
 use super::state::LastLanded;
+use super::write::{FinalizeOutcome, MAIN_JOURNAL, WORK_JOURNAL};
 use super::{WorkDir, is_in_line, text};
 use crate::center::Center;
 use crate::mirror::Who;
@@ -205,7 +205,7 @@ pub(crate) fn close_done_at_main(
     let Some(main) = center.git.ref_commit(MAIN)? else {
         return Ok(Vec::new());
     };
-    let main_journal = center.dir.join(super::recover_files::MAIN_JOURNAL).exists();
+    let main_journal = center.dir.join(MAIN_JOURNAL).exists();
     let mut busy = Vec::new();
     for wt in super::worktree::list(center)? {
         if !super::origin::is_tracked_dir(&wt.gitdir) {
@@ -231,7 +231,7 @@ pub(crate) fn close_done_at_main(
         if !candidate
             || super::hold::held(&wt.gitdir)
             || super::git_busy(&wt.gitdir).is_some()
-            || wt.gitdir.join(super::recover_files::WORK_JOURNAL).exists()
+            || wt.gitdir.join(WORK_JOURNAL).exists()
             || (main_journal && super::worktree::same_gitdir(&wt.gitdir, &center.git.common))
         {
             continue;

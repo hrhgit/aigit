@@ -5,19 +5,15 @@
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
 mod adopt;
-pub(crate) mod apply;
 pub(crate) mod catch_up;
 mod caught_steps;
 pub(crate) mod compat;
 mod connect;
 mod dirs;
 mod done;
-mod finalize;
 mod follow;
 pub(crate) mod follow_steps;
 pub mod hold;
-pub(crate) mod index_guard;
-pub(crate) mod index_undo;
 mod land;
 mod markers;
 mod origin;
@@ -25,8 +21,6 @@ mod paths;
 mod peer_conflicts;
 mod publish;
 mod real_index;
-mod recover_exit;
-pub(crate) mod recover_files;
 mod report;
 pub(crate) mod resolution;
 mod reverted_status;
@@ -34,12 +28,12 @@ mod scan;
 mod snapshot;
 mod state;
 mod state_slots;
-mod step_verdict;
 mod sync;
 mod tree_snap;
 pub(crate) mod unpublished;
 mod view;
 pub(crate) mod worktree;
+pub(crate) mod write;
 
 pub use connect::{connect_command, init_command};
 pub use dirs::{close_gone, dirs};
@@ -51,7 +45,6 @@ pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
 pub use publish::publish_only;
-pub use recover_exit::sync_recover;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
 pub(crate) use reverted_status::split_reason_title_body;
@@ -63,6 +56,7 @@ pub use unpublished::{UncommittedHint, uncommitted_hint};
 pub(crate) use view::item_err;
 pub use view::{cli_entry, cli_ls, cli_queue, cli_show};
 pub(crate) use worktree::git_busy;
+pub use write::sync_recover;
 
 use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
@@ -198,7 +192,7 @@ pub struct WorkDir {
     waiting: Option<hold::PidHoldGuard>,
     at: RefCell<Option<CachedPosition>>,
     /// This step's real index, retained across file writes until finalization.
-    checked_index: RefCell<Option<index_guard::IndexWrite>>,
+    checked_index: RefCell<Option<write::IndexWrite>>,
     ident: OnceCell<Ident>,
 }
 

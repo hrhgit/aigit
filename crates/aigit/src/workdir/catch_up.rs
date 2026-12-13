@@ -1,11 +1,10 @@
 //! Single-directory automatic catch-up decision (`catch_up_outcome`),
 //! shared by `spread` and `mirror::align`.
 use super::done::reached_main;
-use super::finalize::FinalizeOutcome;
 use super::follow::FollowOutcome;
 use super::follow_steps::{FollowSteps, Target};
-use super::index_guard::StagedPlan;
 use super::state::Following;
+use super::write::{FinalizeOutcome, StagedPlan};
 use super::{WorkDir, git_busy, strings, text};
 use crate::center::Center;
 use crate::mirror::Who;
@@ -234,7 +233,7 @@ pub(crate) fn catch_up_step(
 }
 
 /// Paths this step must not write: conflicts, own edits it would change, and
-/// staged-only content it would overwrite (`index_guard`, checked only when
+/// staged-only content it would overwrite (`write::staged_check`, checked only when
 /// nothing else blocks, since it reads the real index). The flag says the
 /// paths are staged-only: uncommitted although the files equal HEAD.
 #[allow(clippy::too_many_arguments)]

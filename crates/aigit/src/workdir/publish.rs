@@ -360,7 +360,7 @@ pub fn publish_only(
     let (base, head) = if wd.state.merging.is_some() {
         let was_auto = wd.state.merging.as_ref().is_some_and(|m| m.auto);
         let outcome = wd.finalize(center, &tree, Who::User)?;
-        if was_auto && outcome == super::finalize::FinalizeOutcome::Moved {
+        if was_auto && outcome == super::write::FinalizeOutcome::Moved {
             return err("stale_follow", STALE_FOLLOW);
         }
         let new_base = wd.base_against(center, &main)?;

@@ -9,9 +9,9 @@
 //! this directory's: `publish` refuses (`check_follow_settled`) and `sync`
 //! brings main in before publishing (`follow_pending`).
 use super::WorkDir;
-use super::finalize::FinalizeOutcome;
 use super::snapshot::SnapshotScope;
 use super::state::{Following, Merging};
+use super::write::FinalizeOutcome;
 use crate::center::Center;
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};

@@ -6,14 +6,16 @@
 //! files `files.to -> files.from` at file level, plus recorded real index
 //! entries); anything else keeps the scene and the record. The record is
 //! removed only after the tail or the rollback succeeded.
-use super::{
+use super::super::{
     WorkDir,
     done::reached_main,
-    index_undo::IndexPathRecord,
     state::{Merging, TreeMove},
-    step_verdict::{STEP_FORMAT, Verdict},
     sync::close_change,
     worktree,
+};
+use super::{
+    index_undo::IndexPathRecord,
+    step_verdict::{STEP_FORMAT, Verdict},
 };
 use crate::{
     center::Center,
@@ -39,39 +41,39 @@ pub(crate) const WORK_JOURNAL: &str = "aigit-apply.json";
 pub(crate) struct WriteStep {
     /// Worktree gitdir relative to `center.git.common` (`"."` or `"worktrees/<name>"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_dir: Option<String>,
-    pub branch: Option<String>,
-    pub from: String,
-    pub to: String,
-    pub files: TreeMove,
-    pub action: Action,
+    pub(super) git_dir: Option<String>,
+    pub(super) branch: Option<String>,
+    pub(super) from: String,
+    pub(super) to: String,
+    pub(super) files: TreeMove,
+    pub(super) action: Action,
     /// Real-index entries recorded right before modifying `<gitdir>/index`.
     /// `None` means this step has not touched the real index yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index: Option<Vec<IndexPathRecord>>,
+    pub(super) index: Option<Vec<IndexPathRecord>>,
     /// Record layout (`step_verdict::STEP_FORMAT`); `0` for older records.
     #[serde(default)]
-    pub format: u32,
+    pub(super) format: u32,
     /// The exact commit the ref is being moved to, persisted right before
     /// `update-ref` and cleared when git reports it did not write.
     /// `None` in a current-format record: the ref move has not started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ref_to: Option<String>,
+    pub(super) ref_to: Option<String>,
 }
 
 /// A version this directory takes as its own once the files are written.
 #[derive(Serialize, Deserialize, Clone)]
-pub(crate) struct Taken {
-    pub commit: String,
-    pub tree: String,
-    pub base: String,
+pub(in crate::workdir) struct Taken {
+    pub(in crate::workdir) commit: String,
+    pub(in crate::workdir) tree: String,
+    pub(in crate::workdir) base: String,
     #[serde(default)]
-    pub head: Option<String>,
+    pub(in crate::workdir) head: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Action {
+pub(in crate::workdir) enum Action {
     Follow,
     Replay,
     Merge {
@@ -117,12 +119,12 @@ impl WriteStep {
 
     /// Persist real-index rollback entries onto an existing journal before
     /// modifying `<gitdir>/index`.
-    pub(crate) fn record_index(path: &Path, entries: Vec<IndexPathRecord>) -> Result<()> {
+    pub(super) fn record_index(path: &Path, entries: Vec<IndexPathRecord>) -> Result<()> {
         Self::edit(path, |s| s.index = Some(entries))
     }
 
     /// A fresh record of the current layout.
-    pub(crate) fn new(
+    pub(super) fn new(
         git_dir: String,
         branch: Option<String>,
         from: String,
@@ -145,7 +147,7 @@ impl WriteStep {
 
     fn edit(path: &Path, change: impl FnOnce(&mut WriteStep)) -> Result<()> {
         let bytes = fs::read(path)?;
-        let mut step = super::compat::parse_write_step(&bytes)?;
+        let mut step = super::super::compat::parse_write_step(&bytes)?;
         change(&mut step);
         step.save(path)
     }
@@ -221,15 +223,19 @@ impl WriteStep {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        let step = super::compat::parse_write_step(&bytes)?;
+        let step = super::super::compat::parse_write_step(&bytes)?;
         step.rollback_and_clear(center, wd, path)
     }
 
     fn rollback_inner(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
         if self.files.from != self.files.to {
             let now = wd.snapshot(center)?;
-            let target =
-                super::resolution::rollback_tree(center, &now, &self.files.from, &self.files.to)?;
+            let target = super::super::resolution::rollback_tree(
+                center,
+                &now,
+                &self.files.from,
+                &self.files.to,
+            )?;
             if target != now
                 && let Err(e) = wd.apply(&now, &target)
             {
@@ -288,7 +294,7 @@ impl WriteStep {
         if matches!(self.action, Action::Follow) && (wd.is_enlisted() || wd.state.change.is_some())
         {
             let outer = wd.in_step.replace(true);
-            let result = super::after_main_checkout_ff(center, wd, &self.from, &self.to);
+            let result = super::super::after_main_checkout_ff(center, wd, &self.from, &self.to);
             wd.in_step.set(outer);
             result?;
         }
@@ -323,7 +329,7 @@ fn close_abandoned_if_open(center: &Center, wd: &WorkDir) -> Result<()> {
 }
 
 impl WorkDir {
-    pub(super) fn begin_merge(
+    fn begin_merge(
         &mut self,
         center: &Center,
         step: &WriteStep,
@@ -354,7 +360,11 @@ impl WorkDir {
     /// Record `step`, write the files from `files.from` to `files.to`, and keep
     /// the record until the caller removes it after settlement. A blocked write
     /// (`changed`) removes the record again: nothing was written.
-    pub(super) fn write_step(&mut self, step: &WriteStep, failpoint_name: &str) -> Result<()> {
+    pub(in crate::workdir) fn write_step(
+        &mut self,
+        step: &WriteStep,
+        failpoint_name: &str,
+    ) -> Result<()> {
         let path = self.pending_write();
         step.save(&path)?;
         failpoint(failpoint_name);
@@ -370,7 +380,7 @@ impl WorkDir {
         Ok(())
     }
 
-    pub(super) fn apply_merge(
+    pub(in crate::workdir) fn apply_merge(
         &mut self,
         center: &Center,
         main: String,
@@ -404,7 +414,7 @@ impl WorkDir {
         Ok(())
     }
 
-    pub(super) fn clear_write_step(&self) -> Result<()> {
+    pub(in crate::workdir) fn clear_write_step(&self) -> Result<()> {
         WriteStep::clear(&self.pending_write())?;
         self.clear_index_install()
     }
@@ -426,7 +436,7 @@ impl WorkDir {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        if let Ok(step) = super::compat::parse_write_step(&bytes)
+        if let Ok(step) = super::super::compat::parse_write_step(&bytes)
             && let Some(git_dir) = step.git_dir.as_deref()
         {
             return Ok(worktree::same_gitdir(
@@ -456,7 +466,7 @@ impl WorkDir {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        if let Ok(step) = super::compat::parse_write_step(&bytes)
+        if let Ok(step) = super::super::compat::parse_write_step(&bytes)
             && let Some(git_dir) = step.git_dir.as_deref()
         {
             return Ok(worktree::same_gitdir(
@@ -467,19 +477,19 @@ impl WorkDir {
         Ok(self.branch()?.as_deref() == Some(branch_ref(center).as_str()))
     }
 
-    pub(super) fn has_pending_write(&self, center: &Center) -> Result<bool> {
+    pub(in crate::workdir) fn has_pending_write(&self, center: &Center) -> Result<bool> {
         if self.pending_write().exists() || self.state.applying.is_some() {
             return Ok(true);
         }
         self.main_journal_here(center)
     }
 
-    pub(super) fn recover_files(&mut self, center: &Center) -> Result<()> {
+    pub(in crate::workdir) fn recover_files(&mut self, center: &Center) -> Result<()> {
         let path = self.pending_write();
         let step = match fs::read(&path) {
-            Ok(bytes) => super::compat::parse_write_step(&bytes)?,
+            Ok(bytes) => super::super::compat::parse_write_step(&bytes)?,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                match super::compat::import_applying(self)? {
+                match super::super::compat::import_applying(self)? {
                     Some(step) => step,
                     None => return self.clear_settled_index_install(center),
                 }
@@ -489,13 +499,13 @@ impl WorkDir {
         step.finish(center, self, &path)
     }
 
-    pub(crate) fn pending_write(&self) -> PathBuf {
+    pub(in crate::workdir) fn pending_write(&self) -> PathBuf {
         self.gitdir.join(WORK_JOURNAL)
     }
 
     /// A snapshot must not see half-written files. Finish or roll back an
     /// interrupted write first; when still blocked, refuse and say where it is stuck.
-    pub(super) fn check_no_pending_write(&mut self, center: &Center) -> Result<()> {
+    pub(in crate::workdir) fn check_no_pending_write(&mut self, center: &Center) -> Result<()> {
         if self.in_step.get() {
             return Ok(());
         }

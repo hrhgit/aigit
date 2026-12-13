@@ -14,8 +14,8 @@ use crate::mirror::{
 use crate::workdir::{
     self, FOLLOW_COMMAND_KEY, LOCK as WORK_LOCK, TryOpen, WorkDir,
     catch_up::{CatchUpOutcome, catch_up_outcome},
-    recover_files::WORK_JOURNAL,
     worktree::{self, Worktree},
+    write::WORK_JOURNAL,
 };
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;

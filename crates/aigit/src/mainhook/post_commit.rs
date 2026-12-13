@@ -11,10 +11,8 @@ use crate::center::Center;
 use crate::mirror::branch::{self, Advance, AdvanceOutcome, Checkout, Who};
 use crate::workdir::{
     self, TreeMove, TryOpen, WorkDir,
-    apply::IndexMove,
     follow_steps::{FollowSteps, Target},
-    index_guard::StagedPlan,
-    recover_files::{Action, MAIN_JOURNAL, WriteStep},
+    write::{IndexMove, MAIN_JOURNAL, StagedPlan, WriteStep},
 };
 use aigit_core::error::{Result, err};
 use aigit_core::git::MAIN;
@@ -317,16 +315,15 @@ fn replay_step_files(
     cur_disk: &str,
     disk_to: &str,
 ) -> Result<Option<Value>> {
-    let step = WriteStep::new(
+    let step = WriteStep::replay(
         wd.git_dir_rel(center),
-        Some(wanted_branch.to_string()),
+        wanted_branch.to_string(),
         cur_head.to_string(),
         onto.to_string(),
         TreeMove {
             from: cur_disk.to_string(),
             to: disk_to.to_string(),
         },
-        Action::Replay,
     );
     let journal_path = center.dir.join(MAIN_JOURNAL);
     step.save(&journal_path)?;

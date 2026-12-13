@@ -333,7 +333,7 @@ fn tree_mode_from_octal(mode: &str) -> Option<TreeMode> {
     }
 }
 
-fn file_entry_as_index(entry: Option<ExistingEntry>) -> Option<super::index_undo::IndexEntry> {
+fn file_entry_as_index(entry: Option<ExistingEntry>) -> Option<super::write::IndexEntry> {
     match entry {
         Some(ExistingEntry::File { mode, oid }) => {
             let mode = match mode {
@@ -342,7 +342,7 @@ fn file_entry_as_index(entry: Option<ExistingEntry>) -> Option<super::index_undo
                 TreeMode::Link => "120000",
                 TreeMode::Commit => "160000",
             };
-            Some(super::index_undo::IndexEntry {
+            Some(super::write::IndexEntry {
                 mode: mode.to_string(),
                 oid,
             })
@@ -398,14 +398,14 @@ pub(crate) fn scoped_effective_base(
         return Ok(eff_base.to_string());
     }
     let touched: BTreeSet<Vec<u8>> =
-        super::index_undo::diff_tree_entries(&center.git, parent_tree, commit_tree)?
+        super::write::diff_tree_entries(&center.git, parent_tree, commit_tree)?
             .into_iter()
             .map(|e| e.path)
             .collect();
     if touched.is_empty() {
         return Ok(parent_tree.to_string());
     }
-    let eff_diffs = super::index_undo::diff_tree_entries(&center.git, parent_tree, eff_base)?;
+    let eff_diffs = super::write::diff_tree_entries(&center.git, parent_tree, eff_base)?;
     let mut removals = Vec::new();
     let mut sets = Vec::new();
     let mut all_eff_touched = true;
@@ -452,7 +452,7 @@ pub(super) fn rollback_tree(
     if step_from == step_to {
         return Ok(now.to_string());
     }
-    let diffs = super::index_undo::diff_tree_entries(&center.git, step_from, step_to)?;
+    let diffs = super::write::diff_tree_entries(&center.git, step_from, step_to)?;
     if diffs.is_empty() {
         return Ok(now.to_string());
     }

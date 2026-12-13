@@ -16,7 +16,7 @@
 //! - `Unknown`: anything else, including records of an unknown newer format.
 //!   The scene and the record stay; this directory's writes and publishes stop
 //!   with one way out (`next_step`).
-use super::WorkDir;
+use super::super::WorkDir;
 use super::apply::IndexCopy;
 use super::index_undo::{IndexPathRecord, diff_tree_entries, path_to_utf8};
 use super::recover_files::{Action, WriteStep};
@@ -27,9 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// `WriteStep::format` written by this version; older records carry `0`.
-pub(crate) const STEP_FORMAT: u32 = 2;
+pub(super) const STEP_FORMAT: u32 = 2;
 
-pub(crate) enum Verdict {
+pub(in crate::workdir) enum Verdict {
     Done,
     NotStarted,
     Undone,
@@ -37,12 +37,16 @@ pub(crate) enum Verdict {
 }
 
 /// Where the worktree's HEAD is now: commit, and branch when attached.
-pub(crate) type Position = (String, Option<String>);
+pub(in crate::workdir) type Position = (String, Option<String>);
 
 impl WriteStep {
     /// The ref this step moved: the recorded branch, or the detached `HEAD`.
     /// A HEAD attached to a branch since then is not that detached HEAD.
-    pub(super) fn moved_ref(&self, center: &Center, pos: &Position) -> Result<Option<String>> {
+    pub(in crate::workdir) fn moved_ref(
+        &self,
+        center: &Center,
+        pos: &Position,
+    ) -> Result<Option<String>> {
         match self.branch.as_deref() {
             Some(branch) => center.git.ref_commit(branch),
             None if pos.1.is_none() => Ok(Some(pos.0.clone())),
@@ -50,7 +54,7 @@ impl WriteStep {
         }
     }
 
-    pub(crate) fn verdict(&self, center: &Center, wd: &mut WorkDir) -> Result<Verdict> {
+    pub(super) fn verdict(&self, center: &Center, wd: &mut WorkDir) -> Result<Verdict> {
         let pos = wd.position()?;
         if self.format > STEP_FORMAT {
             let why = "记录是更新版本的 aigit 写的，这个版本读不懂";
@@ -75,7 +79,7 @@ impl WriteStep {
                 None => false,
             },
             _ if self.format < STEP_FORMAT => {
-                return super::compat::legacy_verdict(self, center, wd, &pos);
+                return super::super::compat::legacy_verdict(self, center, wd, &pos);
             }
             _ => return self.ref_verdict(center, wd, &pos),
         };
@@ -112,12 +116,7 @@ impl WriteStep {
     }
 
     /// `to` arrived in the history after the step began (someone merged it by hand).
-    pub(super) fn target_in_history(
-        &self,
-        center: &Center,
-        at: Option<&str>,
-        head: &str,
-    ) -> Result<bool> {
+    fn target_in_history(&self, center: &Center, at: Option<&str>, head: &str) -> Result<bool> {
         if self.from == self.to || center.git.is_ancestor(&self.to, &self.from)? {
             return Ok(false);
         }
@@ -133,7 +132,7 @@ impl WriteStep {
     /// branch (or detached) at `from`, every affected worktree path equals
     /// `files.from`, and every affected real-index entry holds its pre-step
     /// value (recorded `before`, otherwise HEAD's entry).
-    pub(super) fn writes_undone(
+    pub(in crate::workdir) fn writes_undone(
         &self,
         center: &Center,
         wd: &mut WorkDir,
@@ -185,7 +184,7 @@ impl WriteStep {
 
     /// The one way out of `Unknown`: put a missing ref back at the exact commit
     /// and let `aigit sync` finish, or preview `aigit sync --recover`.
-    pub(super) fn next_step(&self, at: Option<&str>) -> (&'static str, String) {
+    fn next_step(&self, at: Option<&str>) -> (&'static str, String) {
         if self.format > STEP_FORMAT {
             return ("upgrade", "请用能读取该记录的新版 aigit 恢复。".into());
         }

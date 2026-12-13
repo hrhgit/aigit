@@ -6,7 +6,7 @@
 //! to `after` are restored to `before` (deletions first, then writes, in one
 //! atomic `git update-index -z --index-info` transaction with `index.lock`
 //! backoff retry).
-use super::WorkDir;
+use super::super::WorkDir;
 use super::apply::IndexCopy;
 use aigit_core::Git;
 use aigit_core::error::{Error, Result, err};
@@ -15,28 +15,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// One file-level git index/tree entry (`mode` + object SHA).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IndexEntry {
-    pub mode: String,
-    pub oid: String,
+pub(in crate::workdir) struct IndexEntry {
+    pub(in crate::workdir) mode: String,
+    pub(in crate::workdir) oid: String,
 }
 
 /// Recorded real-index change for one path during a `WriteStep`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IndexPathRecord {
-    pub path: String,
+pub(super) struct IndexPathRecord {
+    pub(super) path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before: Option<IndexEntry>,
+    pub(super) before: Option<IndexEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<IndexEntry>,
+    pub(super) after: Option<IndexEntry>,
 }
 
 /// Raw file-level diff entry from `git diff-tree -r --raw -z --no-renames` or
 /// `git diff-index --cached --raw -z --no-renames`.
-pub(crate) struct RawDiffEntry {
-    pub path: Vec<u8>,
-    pub src: Option<IndexEntry>,
-    pub dst: Option<IndexEntry>,
-    pub unmerged: bool,
+pub(in crate::workdir) struct RawDiffEntry {
+    pub(in crate::workdir) path: Vec<u8>,
+    pub(in crate::workdir) src: Option<IndexEntry>,
+    pub(in crate::workdir) dst: Option<IndexEntry>,
+    pub(super) unmerged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +98,11 @@ fn parse_raw_diff(stdout: &[u8]) -> Result<Vec<RawDiffEntry>> {
 }
 
 /// Decompose both rename endpoints and both sides of directory/file swaps.
-pub(crate) fn diff_tree_entries(git: &Git, from: &str, to: &str) -> Result<Vec<RawDiffEntry>> {
+pub(in crate::workdir) fn diff_tree_entries(
+    git: &Git,
+    from: &str,
+    to: &str,
+) -> Result<Vec<RawDiffEntry>> {
     if from == to {
         return Ok(Vec::new());
     }
@@ -294,7 +298,7 @@ fn matches_entry(state: Option<&RealIndexState>, expected: Option<&IndexEntry>) 
 
 impl WorkDir {
     /// Same-HEAD abandon: the reset is the last durable action before closing.
-    pub(crate) fn index_entries_settled(&self, records: &[IndexPathRecord]) -> Result<bool> {
+    pub(super) fn index_entries_settled(&self, records: &[IndexPathRecord]) -> Result<bool> {
         if records.is_empty() {
             return Ok(true);
         }
@@ -309,7 +313,7 @@ impl WorkDir {
 
     /// Undo matching entries only. Plan deletions before checking for surviving
     /// parents/children, then install the edit against that exact snapshot.
-    pub(crate) fn rollback_index_entries(
+    pub(super) fn rollback_index_entries(
         &self,
         records: &[IndexPathRecord],
         hash_len: usize,

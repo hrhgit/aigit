@@ -8,8 +8,8 @@ use crate::{
     center::Center,
     workdir::{
         TryOpen, WorkDir, compat,
-        recover_files::{MAIN_JOURNAL, WriteStep},
         worktree::{self, CheckedOut, Location},
+        write::{MAIN_JOURNAL, WriteStep},
     },
 };
 use aigit_core::error::{Result, err};
@@ -49,7 +49,7 @@ pub(crate) fn recover(center: &Center, locked: Option<&mut WorkDir>) -> Result<(
             }
         },
     };
-    if let Some(git_dir) = entry.git_dir.as_deref() {
+    if let Some(git_dir) = entry.git_dir() {
         let wt_gitdir = worktree::resolve_gitdir(&center.git.common, git_dir);
         return match worktree::locate_gitdir(center, git_dir, None) {
             Location::Live { root } => {
@@ -64,7 +64,7 @@ pub(crate) fn recover(center: &Center, locked: Option<&mut WorkDir>) -> Result<(
     }
     // Legacy `mainhook.json` without `git_dir`: locate by branch, falling back
     // to main checkout (".") if the branch was switched away.
-    let branch = entry.branch.as_deref().unwrap_or("");
+    let branch = entry.branch().unwrap_or("");
     match worktree::checked_out(center, branch)? {
         CheckedOut::Live(wt) => run_on_worktree(center, &entry, &path, wt.root, wt.gitdir, locked),
         CheckedOut::Unreachable { why, .. } => err("busy", why),

@@ -36,8 +36,7 @@
 use super::TreeMove;
 use super::WorkDir;
 use super::caught_steps::CaughtStepView;
-use super::recover_files::{Action, WriteStep};
-use super::step_verdict::{Position, Verdict};
+use super::write::{Action, Position, Verdict, WriteStep};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde::{Deserialize, Serialize};
@@ -105,23 +104,23 @@ pub(super) fn legacy_verdict(
     pos: &Position,
 ) -> Result<Verdict> {
     let at = step.moved_ref(center, pos)?;
-    let exact = match (&step.action, at.as_deref()) {
+    let exact = match (step.action(), at.as_deref()) {
         (_, None) => false,
         (Action::Merge { .. }, Some(at)) => {
-            at == step.to || {
+            at == step.to() || {
                 let info = center.git.commit_info(at)?;
                 info.parents.len() == 2
-                    && info.parents[0] == step.from
-                    && info.parents[1] == step.to
+                    && info.parents[0] == step.from()
+                    && info.parents[1] == step.to()
             }
         }
-        (Action::Abandon, Some(at)) => step.index.is_some() && at == step.to,
-        (_, Some(at)) => at == step.to,
+        (Action::Abandon, Some(at)) => step.has_index() && at == step.to(),
+        (_, Some(at)) => at == step.to(),
     };
     if exact {
         return Ok(Verdict::Done);
     }
-    if at.as_deref() == Some(step.from.as_str()) && step.writes_undone(center, wd, pos)? {
+    if at.as_deref() == Some(step.from()) && step.writes_undone(center, wd, pos)? {
         return Ok(Verdict::Undone);
     }
     let why = "旧版留下的记录没有写下引用要移到哪个确切提交，判断不了它做到了哪一步";
@@ -136,19 +135,15 @@ pub(super) fn import_applying(wd: &mut WorkDir) -> Result<Option<WriteStep>> {
     let (Some(files), Some(m)) = (wd.state.applying.clone(), wd.state.merging.as_ref()) else {
         return Ok(None);
     };
-    let step = WriteStep {
-        git_dir: None,
-        branch: m.branch.clone(),
-        from: m.head.clone(),
-        to: m.main.clone(),
+    let step = WriteStep::legacy(
+        m.branch.clone(),
+        m.head.clone(),
+        m.main.clone(),
         files,
-        action: Action::Merge {
+        Action::Merge {
             conflicts: wd.state.unresolved.clone(),
         },
-        index: None,
-        format: 0,
-        ref_to: None,
-    };
+    );
     step.save(&wd.pending_write())?;
     wd.state.applying = None;
     wd.save()?;
@@ -168,30 +163,26 @@ pub(crate) fn import_main_journal(center: &Center, bytes: &[u8]) -> Result<Optio
     let Ok(old) = serde_json::from_slice::<Old>(bytes) else {
         return Ok(None);
     };
-    Ok(Some(WriteStep {
-        git_dir: None,
-        files: TreeMove {
+    Ok(Some(WriteStep::legacy(
+        Some(old.branch),
+        old.from.clone(),
+        old.to.clone(),
+        TreeMove {
             from: center.git.tree_of(&old.from)?,
             to: center.git.tree_of(&old.to)?,
         },
-        branch: Some(old.branch),
-        from: old.from,
-        to: old.to,
-        action: if old.follow {
+        if old.follow {
             Action::Follow
         } else {
             Action::Replay
         },
-        index: None,
-        format: 0,
-        ref_to: None,
-    }))
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::parse_write_step;
-    use crate::workdir::recover_files::Action;
+    use crate::workdir::write::Action;
     use serde_json::json;
 
     #[test]
@@ -207,13 +198,14 @@ mod tests {
             "staged": ["f.txt"]
         });
         let step = parse_write_step(&serde_json::to_vec(&merge_raw).unwrap()).unwrap();
-        assert!(matches!(step.action, Action::Merge { ref conflicts } if conflicts == &["f.txt"]));
-        assert!(step.index.is_none());
+        assert!(matches!(step.action(), Action::Merge { conflicts } if conflicts == &["f.txt"]));
+        assert!(!step.has_index());
         assert_eq!(
-            step.format, 0,
+            step.format(),
+            0,
             "legacy records settle through `legacy_verdict`"
         );
-        assert!(step.ref_to.is_none());
+        assert!(step.ref_to().is_none());
 
         let adopt_raw = json!({
             "branch": "refs/heads/aigit/w1",
@@ -228,7 +220,7 @@ mod tests {
             "phase": "writing"
         });
         let step2 = parse_write_step(&serde_json::to_vec(&adopt_raw).unwrap()).unwrap();
-        assert!(matches!(step2.action, Action::Adopt { ref version } if version.commit == "vvvv"));
+        assert!(matches!(step2.action(), Action::Adopt { version } if version.commit == "vvvv"));
     }
 
     #[test]

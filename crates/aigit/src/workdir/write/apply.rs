@@ -1,9 +1,9 @@
 //! Applying worktree files and installing a checked copy of Git's real index.
-use super::WorkDir;
+use super::super::WorkDir;
+use super::super::scan::{files_below, test_edit};
+use super::super::snapshot::INDEX;
 use super::index_undo::IndexPathRecord;
 use super::recover_files::WriteStep;
-use super::scan::{files_below, test_edit};
-use super::snapshot::INDEX;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::platform::{
     FileIdentity, FileStamp, failpoint, file_identity, file_stamp, test_pause,
@@ -30,20 +30,20 @@ pub(crate) enum IndexMove {
 /// Ignored and/or non-UTF-8 files lying where an incoming tree adds a file.
 pub(crate) struct IgnoredInWay {
     /// All blocking paths (ignored paths followed by lossy non-UTF-8 paths).
-    pub paths: Vec<String>,
+    pub(crate) paths: Vec<String>,
     /// Count of non-UTF-8 paths that cannot be queried with `git check-ignore`.
-    pub non_utf8: usize,
+    non_utf8: usize,
 }
 
 impl IgnoredInWay {
-    pub fn named(&self) -> Vec<&str> {
+    fn named(&self) -> Vec<&str> {
         self.paths.iter().take(20).map(String::as_str).collect()
     }
 
     /// Unified listing shared by `apply`, `abandon`, `followCommand`, and
     /// `mirror::branch`: at most 20 paths, `，还有 N 个` when truncated, and an
     /// explicit note when any filename is non-UTF-8.
-    pub fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         let named = self.named();
         let mut text = named.join("、");
         if self.paths.len() > named.len() {
@@ -59,7 +59,7 @@ impl IgnoredInWay {
     }
 
     /// Build the structured `changed` error returned by `apply` / `abandon`.
-    pub fn into_error(self) -> Error {
+    pub(in crate::workdir) fn into_error(self) -> Error {
         let named = self.named();
         let text = format!(
             "没有动文件：这些位置上有被 git 忽略的文件（或者名字不是 UTF-8、没法向 git 问清的文件），而要放进来的内容在同样的位置有文件，git 会不声不响地盖掉它们：{}。把它们挪走或者删掉之后再运行",
@@ -146,7 +146,7 @@ impl WorkDir {
 
     /// Only the holder of aigit-work.lock may recover our private witness.
     /// An interrupted git command may have left an unrelated index.lock.
-    pub(super) fn recover_index_lock(&self) -> Result<()> {
+    pub(in crate::workdir) fn recover_index_lock(&self) -> Result<()> {
         let witness = self.gitdir.join(WITNESS);
         if let Some(id) = regular_id(&witness) {
             IndexLock {
@@ -279,7 +279,7 @@ impl Drop for IndexLock {
 /// Every git command for the move (including write-tree and refresh) sees
 /// this same private index. Keep the original bytes for the locked comparison,
 /// including extension data and indexes written with index.skipHash.
-pub(crate) struct IndexCopy {
+pub(super) struct IndexCopy {
     real: PathBuf,
     path: PathBuf,
     original: Option<Vec<u8>>,
@@ -295,7 +295,7 @@ impl Drop for IndexCopy {
 }
 
 impl IndexCopy {
-    pub(crate) fn new(wd: &WorkDir) -> Result<Self> {
+    pub(super) fn new(wd: &WorkDir) -> Result<Self> {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let real = wd.gitdir.join("index");
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -346,7 +346,7 @@ impl IndexCopy {
         Ok(copy)
     }
 
-    pub(crate) fn env(&self) -> Result<[(&'static str, &str); 1]> {
+    pub(super) fn env(&self) -> Result<[(&'static str, &str); 1]> {
         let path = self
             .path
             .to_str()
@@ -374,7 +374,7 @@ impl IndexCopy {
     /// The worktree checkout is the only operation that must take the lock
     /// before running git: `-u` changes files too. The caller has already saved
     /// the file intent, with no index records until we can install the result.
-    pub(crate) fn checkout(
+    pub(super) fn checkout(
         &self,
         wd: &WorkDir,
         from: &str,

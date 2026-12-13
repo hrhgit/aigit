@@ -8,9 +8,10 @@
 //! - automatic following stops before writing anything;
 //! - a user sync re-applies the staged differences onto what arrives when the
 //!   merge is clean on those paths, and refuses otherwise.
-use super::WorkDir;
+use super::super::WorkDir;
 use super::apply::{IndexCopy, IndexMove};
 use super::index_undo::{IndexPathRecord, diff_tree_entries, overlaps, path_to_utf8};
+use super::recover_files::WriteStep;
 use crate::center::Center;
 use aigit_core::error::{Result, err};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,8 +39,8 @@ pub(crate) fn staged_why(paths: &[String]) -> String {
 
 /// The original snapshot and the exact entries we intend to change on it.
 pub(crate) struct IndexWrite {
-    pub records: Vec<IndexPathRecord>,
-    pub copy: IndexCopy,
+    pub(super) records: Vec<IndexPathRecord>,
+    copy: IndexCopy,
     from: String,
     to: String,
     mode: IndexMove,
@@ -48,6 +49,27 @@ pub(crate) struct IndexWrite {
 impl IndexWrite {
     pub(super) fn apply(&self, wd: &WorkDir, journal: Option<&Path>) -> Result<()> {
         self.copy.edit(wd, &self.records, self.to.len(), journal)
+    }
+
+    /// Checkout files and install the prepared index under `index.lock`,
+    /// recording the installed index entries on `pending` as well.
+    pub(crate) fn checkout(
+        self,
+        wd: &WorkDir,
+        journal: &Path,
+        pending: &mut WriteStep,
+        head_matches: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        self.copy.checkout(
+            wd,
+            &pending.files.from,
+            &pending.files.to,
+            journal,
+            &self.records,
+            head_matches,
+        )?;
+        pending.index = Some(self.records);
+        Ok(())
     }
 }
 
@@ -227,7 +249,7 @@ impl WorkDir {
 
     /// Explicit abandon may reset staged entries, but its undo record cannot
     /// represent multiple conflict stages. Refuse before writing files.
-    pub(super) fn check_abandon_index(&self, to: &str) -> Result<()> {
+    pub(in crate::workdir) fn check_abandon_index(&self, to: &str) -> Result<()> {
         let copy = IndexCopy::new(self)?;
         let mut records = Vec::new();
         for entry in copy.diff_index_against(&self.git, to)? {

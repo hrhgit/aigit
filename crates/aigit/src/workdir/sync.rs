@@ -10,9 +10,8 @@ use aigit_core::platform::{failpoint, now, test_pause};
 use serde_json::{Value, json};
 
 use super::follow_steps::FollowSteps;
-use super::index_guard::StagedPlan;
-use super::recover_files::{Action, WriteStep};
 use super::state::TreeMove;
+use super::write::{StagedPlan, WriteStep, staged_why};
 use std::ops::ControlFlow;
 
 /// `aigit sync`: record the current version, bring main into the files,
@@ -153,7 +152,7 @@ fn walk_sync_steps<'a>(
         if let StagedPlan::Blocked(paths) =
             wd.staged_check(center, &ours, &from_tree, &theirs, true)?
         {
-            return err("blocked", super::index_guard::staged_why(&paths));
+            return err("blocked", staged_why(&paths));
         }
         let merged = text(&m["tree"]);
         let merged = if conflicts.is_empty() {
@@ -343,7 +342,7 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
         .git
         .update_ref(&kept, &backup, None, None)?
         .require_moved(&kept)?;
-    let step = WriteStep::new(
+    let step = WriteStep::abandon(
         wd.git_dir_rel(center),
         plan.branch.clone(),
         plan.head.clone(),
@@ -352,7 +351,6 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
             from: plan.tree.clone(),
             to: plan.main_tree.clone(),
         },
-        Action::Abandon,
     );
     wd.write_step(&step, "abandon_before_files")?;
     wd.reset_head_and_index(center, plan.branch.as_deref(), &plan.head, &plan.main)?;
