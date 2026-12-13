@@ -85,6 +85,31 @@ fn publish_collab_v2(
     v2
 }
 
+#[test]
+fn unchanged_publish_cannot_confirm_a_superseded_version() {
+    let lab = Lab::new("publish-carried-stale");
+    let work = lab.connect("work");
+    lab.set_line(&work, "f.txt", 2, "own");
+    let first = lab.quiet(&work, &["publish"]);
+    let change = first["status"]["change"]["id"].as_str().unwrap();
+    let peer = publish_collab_v2(
+        &lab,
+        change,
+        first["published"].as_str().unwrap(),
+        first["status"]["version"]["tree"].as_str().unwrap(),
+        &lab.main(),
+        "peer\n",
+    );
+    for args in [vec!["publish"], vec!["publish", "--agent-on-change"]] {
+        let result = lab.run(&work, &args, &[("AIGIT_NO_RUNNER", "1")], None);
+        assert_eq!(result.json["error"], "changed", "{}", result.out);
+        assert_eq!(result.json["data"]["latest"], peer);
+    }
+    lab.quiet(&work, &["sync"]);
+    assert_eq!(lab.read(&work, "g.txt"), "peer\n");
+    assert!(lab.quiet(&work, &["publish"])["published"].is_null());
+}
+
 /// X01: committing only unrelated `g.txt` on the main checkout while an own
 /// uncommitted landing `L1` on `f.txt` is unfollowed must keep `L1` intact on
 /// `refs/heads/main` and `refs/aigit/main`; committing a file touched by `L1`

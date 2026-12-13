@@ -175,10 +175,9 @@ impl WorkDir {
         Ok(true)
     }
 
-    /// Whether the center still holds this directory's last recorded version on
-    /// an open change and its recorded agent covers `agent`. Returns `false` if
-    /// lost, closed, or missing/different agent so the caller records a new version
-    /// (and handles `closed` in one place).
+    /// Only the latest version can confirm an unchanged publish. If another
+    /// directory published since ours, use the normal conditional publish so
+    /// equal snapshots converge and different ones report `changed`.
     fn center_matches_version(
         &self,
         center: &Center,
@@ -202,9 +201,8 @@ impl WorkDir {
         Ok(cv.state == "open"
             && cv
                 .versions
-                .iter()
-                .find(|v| v.commit == *mine)
-                .is_some_and(|v| agent_matches(v.agent.as_deref(), agent)))
+                .last()
+                .is_some_and(|v| v.commit == *mine && agent_matches(v.agent.as_deref(), agent)))
     }
 
     /// Read the active change's current `(title, labels)` from the center
