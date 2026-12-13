@@ -70,6 +70,12 @@ pub trait HookResolvers {
     fn try_resolve_wake_address(&self, prev: Option<&str>) -> Result<Option<String>, String> {
         Ok(self.resolve_wake_address(prev))
     }
+
+    /// Re-check an external program after an opening waited for the directory
+    /// lock. Native adapters have no registration to verify.
+    fn verify_binding(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Zero-cost resolver for adapters with no deferred lookups.

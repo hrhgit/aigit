@@ -4,7 +4,7 @@
 
 mod deferred;
 
-use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
+use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage, verify_opening};
 use super::alarms;
 use super::config::Config;
 use super::delivery;
@@ -232,6 +232,16 @@ pub(super) fn enter(
         return Ok(None);
     }
     let binding = resolvers.binding();
+    // A named external SessionStart may have passed ingress while another
+    // version was taking over this directory. Re-check registration outside
+    // the lock, then require the captured ownership snapshot to remain.
+    if is_named_session_start(event) && binding.is_some() {
+        let Some(relocked) = verify_opening(locked, place, event, resolvers, at, keep_seen_loaded)?
+        else {
+            return Ok(None);
+        };
+        locked = relocked;
+    }
     let PreCheck::Admit(ownership) = assess_ownership(&locked.state.session, event, binding)?
     else {
         return Ok(None);

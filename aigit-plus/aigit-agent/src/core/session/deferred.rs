@@ -1,5 +1,6 @@
-//! Lock-free deferred lookups for session admission (`resolve_lineage` and
-//! `resolve_wake_address`) with unified out-of-lock re-verification.
+//! Lock-free deferred lookups for session admission (`resolve_lineage`,
+//! `resolve_wake_address`, and external opening verification) with unified
+//! out-of-lock re-verification.
 
 use super::{BindingKey, binding_key, intercept_late_after_end, same_binding};
 use crate::contract::{HookEvent, HookInput, HookResolvers, HostBinding, Lineage, WakeWitness};
@@ -70,6 +71,18 @@ impl SessionGuard {
         };
         id_ok && host_ok
     }
+
+    /// A normal `SessionEnd` advances the generation by one, clears the
+    /// binding, marks `ended`, and leaves the ended owner's id and host intact.
+    fn ended_normally(&self, state: &DirState) -> bool {
+        self.ended.is_none()
+            && self.host.is_some()
+            && state.session.ended.is_some()
+            && state.session.id == self.id
+            && state.session.host == self.host
+            && state.session.binding.is_none()
+            && state.session.session_gen == self.session_gen.wrapping_add(1)
+    }
 }
 
 fn relock(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
@@ -80,11 +93,22 @@ fn relock(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelockPolicy {
+    /// Silently drop on any ownership change.
+    Strict,
+    /// Allow an unowned directory to attach to this same host/session.
+    AllowAttach,
+    /// Named external `SessionStart`: re-verify once if the previous active
+    /// session ended normally while unlocked, and report any takeover.
+    Opening,
+}
+
 struct OutsideLock {
     at: u64,
     keep_seen_loaded: bool,
     save_before: bool,
-    allow_attach: bool,
+    policy: RelockPolicy,
 }
 
 /// Drop the directory lock while running an expensive resolver, then relock,
@@ -96,24 +120,66 @@ fn resolve_outside_lock<T>(
     event: &HookEvent,
     binding: Option<&HostBinding>,
     opts: OutsideLock,
-    resolve: impl FnOnce() -> T,
+    mut resolve: impl FnMut() -> Result<T, String>,
 ) -> Result<Option<(Locked, T)>, String> {
-    let guard = SessionGuard::capture(&locked.state);
     let dir = locked.state.dir.clone();
     if opts.save_before {
         locked.save(false)?;
     }
-    drop(locked);
-    let value = resolve();
-    let mut locked = relock(&place.data(), &dir, opts.keep_seen_loaded)?;
-    hold::expire_stale(&mut locked.state, opts.at);
-    if intercept_late_after_end(&mut locked, place, event, opts.at) {
+    let mut guard = SessionGuard::capture(&locked.state);
+    let mut allow_end_recheck = opts.policy == RelockPolicy::Opening;
+    let allow_attach = opts.policy == RelockPolicy::AllowAttach;
+    loop {
+        drop(locked);
+        let value = resolve();
+        locked = relock(&place.data(), &dir, opts.keep_seen_loaded)?;
+        hold::expire_stale(&mut locked.state, opts.at);
+        if intercept_late_after_end(&mut locked, place, event, opts.at) {
+            return Ok(None);
+        }
+        if guard.matches(&locked.state, event, binding, allow_attach) {
+            return Ok(Some((locked, value?)));
+        }
+        if allow_end_recheck && value.is_ok() && guard.ended_normally(&locked.state) {
+            allow_end_recheck = false;
+            guard = SessionGuard::capture(&locked.state);
+            continue;
+        }
+        if opts.policy == RelockPolicy::Opening {
+            value?;
+            return Err("宿主开场在锁外校验期间已被其他会话接管，请重新开始会话".into());
+        }
         return Ok(None);
     }
-    if !guard.matches(&locked.state, event, binding, opts.allow_attach) {
+}
+
+/// Re-verify an external adapter's registration outside the directory lock
+/// before admitting a named `SessionStart`.
+pub(super) fn verify_opening(
+    locked: Locked,
+    place: &Place,
+    event: &HookEvent,
+    resolvers: &dyn HookResolvers,
+    at: u64,
+    keep_seen_loaded: bool,
+) -> Result<Option<Locked>, String> {
+    let Some((locked, ())) = resolve_outside_lock(
+        locked,
+        place,
+        event,
+        resolvers.binding(),
+        OutsideLock {
+            at,
+            keep_seen_loaded,
+            save_before: false,
+            policy: RelockPolicy::Opening,
+        },
+        || resolvers.verify_binding(),
+    )?
+    else {
         return Ok(None);
-    }
-    Ok(Some((locked, value)))
+    };
+    Ok(Some(locked))
 }
 
 fn needs_deferred_lineage(state: &DirState, event: &HookEvent) -> bool {
@@ -149,14 +215,14 @@ pub(super) fn resolve_deferred_lineage(
             at,
             keep_seen_loaded,
             save_before: false,
-            allow_attach: true,
+            policy: RelockPolicy::AllowAttach,
         },
         || resolvers.try_resolve_lineage(),
     )?
     else {
         return Ok(None);
     };
-    Ok(Some((locked, LineageLookup::Resolved(lineage?))))
+    Ok(Some((locked, LineageLookup::Resolved(lineage))))
 }
 
 /// Apply an inline or deferred wake-address witness, running expensive
@@ -195,14 +261,14 @@ pub(super) fn apply_wake_witness(
                     at,
                     keep_seen_loaded,
                     save_before: true,
-                    allow_attach: false,
+                    policy: RelockPolicy::Strict,
                 },
                 || resolvers.try_resolve_wake_address(prev.as_deref()),
             )?
             else {
                 return Ok(None);
             };
-            if let Some(to) = resolved?
+            if let Some(to) = resolved
                 && locked.state.session.wake_to == prev
             {
                 locked.state.session.wake_to = Some(to);

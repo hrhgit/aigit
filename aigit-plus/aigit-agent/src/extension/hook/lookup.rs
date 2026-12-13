@@ -45,6 +45,16 @@ impl<'a> Resolvers<'a> {
         self.output_failed.get()
     }
 
+    fn check_binding(&self, message: &str) -> Result<(), String> {
+        let program = selected(self.cwd, self.host)?;
+        if program.as_os_str() != self.binding.program.as_os_str()
+            || platform::file_stamp(&program) != Some(self.binding.stamp)
+        {
+            return Err(message.into());
+        }
+        Ok(())
+    }
+
     fn ask(&self, lookup: Lookup, previous: Option<&str>) -> Result<Value, String> {
         let mut query = json!({"version":CONTRACT_VERSION, "ok":true, "lookup":lookup});
         if lookup == Lookup::WakeAddress {
@@ -61,12 +71,7 @@ impl<'a> Resolvers<'a> {
         if answer.version != CONTRACT_VERSION || answer.lookup != lookup {
             return Err("宿主查询答复的版本或类别不匹配".into());
         }
-        let program = selected(self.cwd, self.host)?;
-        if program.as_os_str() != self.binding.program.as_os_str()
-            || platform::file_stamp(&program) != Some(self.binding.stamp)
-        {
-            return Err("宿主查询期间登记或程序已更换，请重新开始会话".into());
-        }
+        self.check_binding("宿主查询期间登记或程序已更换，请重新开始会话")?;
         Ok(answer.result)
     }
 }
@@ -112,5 +117,9 @@ impl HookResolvers for Resolvers<'_> {
             Value::String(addr) if valid_id(&addr) => Ok(Some(addr)),
             _ => Err("wake_address 查询需要非空地址或 null".into()),
         }
+    }
+
+    fn verify_binding(&self) -> Result<(), String> {
+        self.check_binding("宿主开场等待期间登记或程序已更换，请重新开始会话")
     }
 }
