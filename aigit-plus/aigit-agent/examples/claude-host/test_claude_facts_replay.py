@@ -48,14 +48,18 @@ class ClaudeFactsReplayTests(unittest.TestCase):
         })
         return env, log_path
 
-    def _send(self, hook: str, payload: dict) -> tuple[int, str, dict | None]:
+    def _send_raw(self, cli_hook: str | None, payload: dict) -> tuple[int, str, dict | None]:
         env, log_path = self._mock_env()
-        full = {"hook_event_name": hook, "session_id": "s-facts", "cwd": str(self.wd), **payload}
-        res = run_cmd([str(ADAPTER), "hook", hook], self.wd, env, json.dumps(full))
+        cmd = [str(ADAPTER), "hook"] + ([cli_hook] if cli_hook is not None else [])
+        res = run_cmd(cmd, self.wd, env, json.dumps(payload))
         if not log_path.exists():
             return res.returncode, res.stderr, None
         rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         return res.returncode, res.stderr, rows[0]["frames"][0] if rows else None
+
+    def _send(self, hook: str, payload: dict) -> tuple[int, str, dict | None]:
+        full = {"hook_event_name": hook, "session_id": "s-facts", "cwd": str(self.wd), **payload}
+        return self._send_raw(hook, full)
 
     def _expect_frame(self, hook: str, payload: dict) -> dict:
         code, stderr, frame = self._send(hook, payload)
@@ -333,6 +337,167 @@ class ClaudeFactsReplayTests(unittest.TestCase):
         self.assertEqual(frames[10][1]["event"]["turn_end"]["background"], False)
         self.assertEqual(frames[11][1]["event"]["subagent"], {"id": "sub-1", "kind": "reviewer", "parent": None, "parent_is_root": False, "moment": "end"})
         self.assertEqual(frames[12][1]["event"]["moment"], "session_end")
+
+    def test_recorded_kiface_b_bg_commit_fixture_replay(self):
+        fixture = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "kiface_b_bg_commit.jsonl"
+        self.assertTrue(fixture.is_file(), f"missing recorded Claude fixture: {fixture}")
+        rows = [
+            json.loads(ln.replace("$DIR", json.dumps(str(self.wd))[1:-1]))
+            for ln in fixture.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertEqual(len(rows), 2)
+
+        pre_code, pre_err, pre_req = self._send_raw(rows[0]["hook_name"], rows[0]["payload"])
+        self.assertEqual(pre_code, 0, pre_err)
+        self.assertIsNotNone(pre_req)
+        assert pre_req is not None
+        self.assertEqual(pre_req["event"]["moment"], "before_tool")
+        self.assertEqual(pre_req["event"]["session"], "f3f80789-8514-41ab-ab27-4252c8536932")
+        self.assertFalse(pre_req["foreground_hold"])
+        pre_tool = pre_req["event"]["tool"]
+        self.assertEqual(pre_tool["name"], "Bash")
+        self.assertEqual(pre_tool["id"], "toolu_01WGCF5LFobficqC4VyuemV1")
+        self.assertIsNone(pre_tool["writes"])
+        self.assertIn("git commit -q --no-edit", pre_tool["command"])
+        self.assertEqual((pre_tool["background"], pre_tool["ok"], pre_tool["task_id"]), (True, None, None))
+
+        post_code, post_err, post_req = self._send_raw(rows[1]["hook_name"], rows[1]["payload"])
+        self.assertEqual(post_code, 0, post_err)
+        self.assertIsNotNone(post_req)
+        assert post_req is not None
+        self.assertEqual(post_req["event"]["moment"], "after_tool")
+        post_tool = post_req["event"]["tool"]
+        self.assertEqual(post_tool["id"], "toolu_01WGCF5LFobficqC4VyuemV1")
+        self.assertEqual(post_tool["command"], pre_tool["command"])
+        self.assertEqual((post_tool["background"], post_tool["ok"], post_tool["task_id"]), (True, None, "bvzdv0407"))
+
+    def test_builtin_vs_mcp_error_outcomes_powershell_repl_and_path_fallbacks(self):
+        # 1. Built-in string/object errors vs unknown/null responses vs MCP errors (never turn failure into ok=True)
+        outcome_cases = [
+            ("Edit", {"file_path": "src/a.rs"}, "Error: old_string not found", False, ["src/a.rs"]),
+            ("Write", {"file_path": "src/a.rs", "content": "x"}, {"is_error": True}, False, ["src/a.rs"]),
+            ("Read", {"file_path": "src/a.rs"}, "Error: ENOENT", False, []),
+            ("Read", {"file_path": "src/a.rs"}, {"isError": True}, False, []),
+            ("Edit", {"file_path": "src/a.rs"}, None, None, ["src/a.rs"]),
+            ("Bash", {"command": "cargo test"}, None, None, None),
+            ("Bash", {"command": "cargo test"}, {"stdout": "ok"}, None, None),
+            ("Bash", {"command": "cargo test"}, {"is_error": True, "exit_code": 0}, False, None),
+            ("PowerShell", {"command": "cargo test"}, {"stdout": "ok", "interrupted": False}, True, None),
+            ("PowerShell", {"command": "cargo test"}, {}, None, None),
+            ("PowerShell", {"command": "cargo test"}, {"interrupted": True}, False, None),
+            ("mcp__fs__write", {"path": "a.rs"}, {"isError": True}, False, None),
+            ("mcp__fs__write", {"path": "a.rs"}, {"ok": True}, True, None),
+        ]
+        for name, tool_input, resp, want_ok, want_writes in outcome_cases:
+            payload = {"tool_name": name, "tool_input": tool_input}
+            if resp is not None:
+                payload["tool_response"] = resp
+            t = self._expect_frame("PostToolUse", payload)["event"]["tool"]
+            self.assertEqual((t["ok"], t["background"], t["writes"]), (want_ok, False, want_writes), f"{name}/{resp!r}: {t}")
+
+        # 2. PowerShell & REPL PreToolUse acquire foreground_hold
+        for name, tool_input, want_cmd in (
+            ("PowerShell", {"command": "cargo test", "run_in_background": False}, "cargo test"),
+            ("REPL", {"code": "1+1"}, None),
+        ):
+            req = self._expect_frame("PreToolUse", {"tool_name": name, "tool_use_id": f"tu-{name}", "tool_input": tool_input})
+            self.assertTrue(req["foreground_hold"], name)
+            self.assertEqual((req["event"]["tool"]["command"], req["event"]["tool"]["writes"]), (want_cmd, None))
+
+        # 3. Path/look fallbacks (NotebookRead, NotebookEdit, Read notebook_path, Grep/Glob/LS, native PostToolUse Write)
+        path_cases = [
+            ("NotebookRead", {"notebook_path": "a.ipynb"}, {"cells": []}, [], ["a.ipynb"], [], []),
+            ("NotebookEdit", {"notebook_path": "  ", "file_path": "fallback.ipynb"}, {"ok": True}, ["fallback.ipynb"], [], [], []),
+            ("Read", {"notebook_path": "nb.ipynb"}, {"ok": True}, [], ["nb.ipynb"], [], []),
+            ("Grep", {"path": "src", "pattern": "fn"}, {"matches": []}, [], ["src"], [], []),
+            ("Glob", {"pattern": "*.rs"}, {"files": []}, [], [], [], []),
+            ("LS", {"path": "docs"}, {"entries": []}, [], ["docs"], [], []),
+            ("Write", {"file_path": "file.txt", "content": "hi"}, {"filePath": "file.txt", "type": "create"}, ["file.txt"], [], [], ["file.txt"]),
+        ]
+        for name, tool_input, resp, want_w, want_l, want_r, want_wfw in path_cases:
+            t = self._expect_frame("PostToolUse", {
+                "tool_name": name, "tool_use_id": "tu-path", "tool_input": tool_input, "tool_response": resp,
+            })["event"]["tool"]
+            self.assertEqual((t["id"], t["writes"], t["looks"], t["reads"], t["whole_file_writes"]), ("tu-path", want_w, want_l, want_r, want_wfw), f"{name}: {t}")
+
+        # 4. PostToolUseFailure with omitted hook_event_name (CLI fallback) + subagent identity (claude_e2e parity)
+        code, err, fail_req = self._send_raw("PostToolUseFailure", {
+            "session_id": "sess-e2e", "cwd": str(self.wd), "agent_id": "child", "agent_type": "reviewer",
+            "tool_name": "Bash", "tool_use_id": "toolu_e2e_2", "tool_input": {"command": "cargo test"},
+            "error": "Exit code 101\ntest failed", "is_interrupt": False,
+        })
+        self.assertEqual(code, 0, err)
+        assert fail_req is not None
+        self.assertEqual(fail_req["event"]["moment"], "after_tool")
+        self.assertEqual(fail_req["event"]["subagent"], {"id": "child", "kind": "reviewer", "parent": None, "parent_is_root": False})
+        self.assertEqual((fail_req["event"]["tool"]["id"], fail_req["event"]["tool"]["ok"], fail_req["event"]["tool"]["background"]), ("toolu_e2e_2", False, False))
+
+    def test_turn_end_legacy_unverified_errors_subagent_and_validation_parity(self):
+        # 1. Legacy Stop omitting background_tasks or with null keeps background absent (Unverified, never False)
+        for extra in ({}, {"background_tasks": None}):
+            te = self._expect_frame("Stop", {"stop_hook_active": False, **extra})["event"]["turn_end"]
+            self.assertEqual(te, {"outcome": "normal", "can_continue": True, "continued": False})
+
+        # 2. Continued Stop with running background_tasks + session_crons (claude_events parity)
+        te_bg = self._expect_frame("Stop", {
+            "stop_hook_active": True,
+            "background_tasks": [{"id": "task-001", "status": "running"}],
+            "session_crons": [{"id": "cron-001"}],
+        })["event"]["turn_end"]
+        self.assertEqual(te_bg, {"outcome": "normal", "background": True, "can_continue": True, "continued": True})
+
+        # 3. Stop failure markers vs empty/falsy error values
+        for fail_extra in (
+            {"error": "rate_limit_exceeded"},
+            {"error": {"code": 500}},
+            {"error": 500},
+            {"stop_reason": " RATE_LIMIT "},
+            {"stop_reason": "max-tokens"},
+            {"is_error": False, "interrupted": True},
+        ):
+            te = self._expect_frame("Stop", {"background_tasks": [], **fail_extra})["event"]["turn_end"]
+            self.assertEqual(te["outcome"], "failed", f"{fail_extra}: {te}")
+        for ok_err in ("", "   ", False, None, {}, []):
+            te = self._expect_frame("Stop", {"background_tasks": [], "error": ok_err})["event"]["turn_end"]
+            self.assertEqual(te["outcome"], "normal", f"error={ok_err!r}: {te}")
+
+        # 4. StopFailure with error cannot continue; SubagentStop omitted-bg and failed still end subagent
+        sf = self._expect_frame("StopFailure", {"error": "rate_limit_exceeded"})
+        self.assertEqual(sf["event"]["turn_end"], {"outcome": "failed", "can_continue": False, "continued": False})
+        self.assertIs(sf["replies"]["continue"], False)
+
+        sub_legacy = self._expect_frame("SubagentStop", {"agent_id": "sub-leg", "stop_hook_active": False})
+        self.assertNotIn("background", sub_legacy["event"]["turn_end"])
+        self.assertEqual(sub_legacy["event"]["subagent"]["moment"], "end")
+
+        sub_fail = self._expect_frame("SubagentStop", {"agent_id": "sub-err", "error": "tool crashed", "background_tasks": []})
+        self.assertEqual(sub_fail["event"]["turn_end"]["outcome"], "failed")
+        self.assertEqual(sub_fail["event"]["subagent"]["moment"], "end")
+
+        # 5. Blank session_id/cwd trimmed to None/process-cwd (host_rules parity)
+        c_blank, e_blank, req_blank = self._send_raw("SessionStart", {
+            "hook_event_name": "SessionStart", "session_id": "   ", "cwd": "\t \n",
+        })
+        self.assertEqual(c_blank, 0, e_blank)
+        assert req_blank is not None
+        self.assertIsNone(req_blank["event"]["session"])
+        self.assertEqual(os.path.realpath(req_blank["event"]["cwd"]), os.path.realpath(self.wd))
+
+        # 6. Validation errors matching built-in claude_events.rs (never launch base)
+        bad_payloads = [
+            ("PreToolUse", {"hook_event_name": "PreToolUse"}),
+            ("PreToolUse", {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": []}),
+            ("PostToolUse", {"hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_use_id": 123, "tool_input": {}}),
+            ("SessionStart", {"hook_event_name": "SessionStart", "session_id": 123}),
+            ("Stop", {"hook_event_name": "Stop", "stop_hook_active": "yes"}),
+            ("Stop", {"hook_event_name": "Stop", "background_tasks": {}}),
+            ("SubagentStop", {"hook_event_name": "SubagentStop", "agent_id": "   "}),
+        ]
+        for hook, payload in bad_payloads:
+            code, _, frame = self._send_raw(hook, payload)
+            self.assertNotEqual(code, 0, f"expected validation error for {hook}: {payload}")
+            self.assertIsNone(frame, f"invalid {hook} must not launch base: {payload}")
 
 
 if __name__ == "__main__":
