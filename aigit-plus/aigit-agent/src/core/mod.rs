@@ -42,6 +42,8 @@ mod record;
 mod reverted;
 mod run;
 mod seen_store;
+mod session;
+mod session_deferred;
 mod snapshot;
 pub mod state;
 mod status;

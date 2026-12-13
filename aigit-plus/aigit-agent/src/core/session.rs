@@ -1,0 +1,408 @@
+//! Session lifecycle, stale/late-event filtering, host & binding ownership,
+//! and subagent identity registration. Out-of-lock deferred resolution lives
+//! in [`super::session_deferred`].
+
+use super::alarms;
+use super::config::Config;
+use super::deliver;
+use super::hold;
+use super::hook::{Call, record_agent_head, snapshot_now};
+use super::landing;
+use super::looklog;
+use super::note::{CORE, agent_of};
+use super::place::Place;
+use super::session_deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
+use super::snapshot::Snapshot;
+use super::state::{self, DirState, IdleState, Locked, Session};
+use super::texts;
+use crate::contract::{HookEvent, HookInput, HookResolvers, HostBinding, Moment, Reply};
+use aigit_plugin_kit::center::Client;
+use aigit_plugin_kit::platform::FileStamp;
+use std::path::PathBuf;
+
+pub(super) type BindingKey = (PathBuf, FileStamp);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ownership {
+    different_host: bool,
+    changed_boundary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreCheck {
+    Admit(Ownership),
+    Ignore,
+}
+
+/// Remove state files for deleted workdirs on `SessionStart` without touching
+/// the current directory's files.
+pub(super) fn prune_stale_dirs(place: &Place, dir: &str) {
+    let cur_key = state::key(dir);
+    let _ = state::prune_missing(&place.data(), Some(&cur_key));
+}
+
+/// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions.
+pub(super) fn agent_env(event: &HookEvent, session: Option<&str>) -> Option<String> {
+    let vendor = event.host.as_str();
+    let plain = vendor.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && vendor
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !plain {
+        return None;
+    }
+    let session = session?.trim();
+    if session.is_empty() || session.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    Some(format!("{vendor}/{session}"))
+}
+
+/// Resolve `AIGIT_AGENT` for an admitted local hook using the owning session id
+/// when present, falling back to `event.session`.
+pub(super) fn agent_env_for(state: &DirState, event: &HookEvent) -> Option<String> {
+    let session_id = state.session.id.as_deref().or(event.session.as_deref());
+    agent_env(event, session_id)
+}
+
+/// Whether `event` is a late arrival for an already-ended session: releases
+/// only this actor's holds without landing, resurrecting `session.ended`, or
+/// mutating other state. (`clear_on_end` clears `session.binding`, so host
+/// matching here intentionally checks `session.host`.)
+fn is_late_after_end(state: &DirState, event: &HookEvent) -> bool {
+    if state.session.ended.is_none()
+        || state
+            .session
+            .host
+            .as_ref()
+            .is_some_and(|h| h != &event.host)
+    {
+        return false;
+    }
+    if event.subagent.is_some() {
+        return state.session.id.is_some();
+    }
+    let same_session = event.session.is_none() || event.session == state.session.id;
+    same_session
+        && matches!(
+            event.moment,
+            Moment::BeforeTool
+                | Moment::BeforeModel
+                | Moment::AfterTool
+                | Moment::TaskUpdate { .. }
+                | Moment::TurnEnd
+        )
+}
+
+pub(super) fn intercept_late_after_end(
+    locked: &mut Locked,
+    place: &Place,
+    event: &HookEvent,
+    at: u64,
+) -> bool {
+    if !is_late_after_end(&locked.state, event) {
+        return false;
+    }
+    let agent = agent_of(event);
+    hold::drain_agent_all(&mut locked.state, place, &agent, at);
+    if let Err(e) = locked.save(false) {
+        eprintln!("aigit-agent: {e}");
+    }
+    true
+}
+
+pub(super) fn binding_key(binding: Option<&HostBinding>) -> Option<BindingKey> {
+    binding.map(|b| (b.program.clone(), b.stamp))
+}
+
+pub(super) fn same_binding(a: Option<&HostBinding>, b: Option<&HostBinding>) -> bool {
+    a.map(|x| (&x.program, x.stamp)) == b.map(|x| (&x.program, x.stamp))
+}
+
+/// Pure host/binding/session ownership check shared across hook entry and
+/// read-only `BeforeTool` preflight.
+fn assess_ownership(
+    session: &Session,
+    event: &HookEvent,
+    binding: Option<&HostBinding>,
+) -> Result<PreCheck, String> {
+    // Session ids are local to a host. A delayed tool, child or end from a
+    // different host cannot replace the active owner or its wake address.
+    let different_host = session.host.as_ref().is_some_and(|host| {
+        host != &event.host || !same_binding(session.binding.as_ref(), binding)
+    });
+    // Existing native callers can report the same session through different
+    // tool shims. A new SessionStart, or either side being an independently
+    // installed program, establishes a distinct session boundary.
+    let changed_boundary = different_host
+        && (event.moment == Moment::SessionStart || binding.is_some() || session.binding.is_some());
+    if event.moment == Moment::SessionEnd
+        && (different_host || (event.session.is_some() && event.session != session.id))
+    {
+        return Ok(PreCheck::Ignore);
+    }
+    if binding.is_some()
+        && event.moment != Moment::SessionStart
+        && session.id.is_some()
+        && session.id != event.session
+    {
+        return Err("宿主会话号已变化，请从当前会话发出 session_start".into());
+    }
+    if changed_boundary
+        && (event.subagent.is_some()
+            || event.session.is_none()
+            || (session.ended.is_none() && event.moment != Moment::SessionStart))
+    {
+        return Err("该目录已有其他宿主或版本的会话，请由当前宿主重新发出 session_start".into());
+    }
+    Ok(PreCheck::Admit(Ownership {
+        different_host,
+        changed_boundary,
+    }))
+}
+
+/// Read-only session gate for `BeforeTool`: intercepts late arrivals after
+/// `SessionEnd` and verifies host/binding/session ownership without mutating
+/// `hook_seq`, `idle`, or `host` when the call does not need to enter `enter`.
+pub(super) fn preflight(
+    mut locked: Locked,
+    place: &Place,
+    event: &HookEvent,
+    binding: Option<&HostBinding>,
+    at: u64,
+) -> Result<Option<Locked>, String> {
+    if intercept_late_after_end(&mut locked, place, event, at) {
+        return Ok(None);
+    }
+    match assess_ownership(&locked.state.session, event, binding)? {
+        PreCheck::Admit(_) => Ok(Some(locked)),
+        PreCheck::Ignore => Ok(None),
+    }
+}
+
+/// Admit a hook into this directory's session: filter late/stale events,
+/// enforce host and binding ownership, run deferred lineage/wake lookups
+/// outside the directory lock with full re-verification, and apply session
+/// transitions (`SessionEnd`, mid-session attach, or `switch_session`).
+/// Returns `Ok(None)` when the event was intercepted as stale or superseded
+/// during an out-of-lock lookup.
+pub(super) fn enter(
+    mut locked: Locked,
+    place: &Place,
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
+    at: u64,
+    keep_seen_loaded: bool,
+) -> Result<Option<Locked>, String> {
+    let event = &input.event;
+    if intercept_late_after_end(&mut locked, place, event, at) {
+        return Ok(None);
+    }
+    let binding = resolvers.binding();
+    let PreCheck::Admit(ownership) = assess_ownership(&locked.state.session, event, binding)?
+    else {
+        return Ok(None);
+    };
+    if event.subagent.is_some() {
+        return enter_subagent(locked, place, event, resolvers, at, keep_seen_loaded);
+    }
+    touch_hook(&mut locked.state, at);
+    if event.moment == Moment::SessionEnd {
+        on_end(&mut locked.state, place, at);
+        return Ok(Some(locked));
+    }
+    sync_session_id(&mut locked, place, event, at, ownership.changed_boundary)?;
+    // Persist selection together with the hook. Session switches clear any
+    // old endpoint before the new host contributes its own witness.
+    if ownership.different_host {
+        locked.state.session.wake_to = None;
+    }
+    locked.state.session.host = Some(event.host.clone());
+    locked.state.session.binding = binding.cloned();
+    locked.state.session.ended = None;
+    apply_wake_witness(locked, place, input, resolvers, at, keep_seen_loaded)
+}
+
+fn touch_hook(state: &mut DirState, at: u64) {
+    state.session.hook_seq = state.session.hook_seq.saturating_add(1);
+    state.session.last_hook = at;
+    state.session.idle = IdleState::Busy;
+    state.withdraw(CORE, alarms::WAKE_FAILED);
+}
+
+fn enter_subagent(
+    locked: Locked,
+    place: &Place,
+    event: &HookEvent,
+    resolvers: &dyn HookResolvers,
+    at: u64,
+    keep_seen_loaded: bool,
+) -> Result<Option<Locked>, String> {
+    let Some((mut locked, lineage)) =
+        resolve_deferred_lineage(locked, place, event, resolvers, at, keep_seen_loaded)?
+    else {
+        return Ok(None);
+    };
+    let state = &mut locked.state;
+    touch_hook(state, at);
+    register_subagent(state, event, lineage, at);
+    reopen_standalone_subagent(state, event);
+    Ok(Some(locked))
+}
+
+/// Multi-turn standalone worktree subagent resuming after an earlier exit:
+/// reopen `session.ended` only when no main session owns this directory.
+/// If a different standalone subagent takes over an ended directory, reset the
+/// read log so the prior subagent's reads do not carry over.
+fn reopen_standalone_subagent(state: &mut DirState, event: &HookEvent) {
+    if state.session.id.is_none() && !event.is_subagent_end() {
+        let id = agent_of(event);
+        if state.session.ended.is_some()
+            && !id.is_empty()
+            && state.session.look_agent.as_deref() != Some(id.as_str())
+        {
+            state.session.look_agent = Some(id);
+            state.session.look_log = 0;
+            state.session.looklog_reset = true;
+        }
+        state.session.ended = None;
+    }
+}
+
+fn register_subagent(state: &mut DirState, event: &HookEvent, lookup: LineageLookup, at: u64) {
+    let Some(sub) = &event.subagent else {
+        return;
+    };
+    let id = agent_of(event);
+    let (parent, is_root, unknown) = if sub.parent_is_root {
+        (None, true, false)
+    } else if sub.parent.is_some() {
+        (sub.parent.clone(), false, false)
+    } else {
+        match lookup {
+            LineageLookup::Resolved(Some(l)) => (l.parent, l.parent_is_root, false),
+            LineageLookup::Resolved(None) => (None, false, true),
+            LineageLookup::NotRun if !state.session.agents.contains_key(&id) => (None, false, true),
+            LineageLookup::NotRun => (None, false, false),
+        }
+    };
+    state.register_agent(&id, parent.as_deref(), is_root, unknown, at);
+}
+
+/// Close the active session on an admitted `SessionEnd` (`assess_ownership`
+/// already filtered foreign or mismatched-session ends).
+fn on_end(state: &mut DirState, place: &Place, at: u64) {
+    hold::drain_all(state, place, at);
+    // Close the session BEFORE settling so any revert discovered at
+    // `SessionEnd` is recorded as a post-session informational note
+    // (`todo = false`) instead of a blocking todo (X35).
+    state.close_session();
+    let client = Client::new(&place.root);
+    match client.status() {
+        Ok(raw) => {
+            let snap = Snapshot::from(&raw);
+            landing::settle(
+                state,
+                place,
+                &snap.landing_view(),
+                landing::SettleAt::MidTurn,
+            );
+        }
+        Err(error) => {
+            eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message)
+        }
+    }
+}
+
+fn sync_session_id(
+    locked: &mut Locked,
+    place: &Place,
+    event: &HookEvent,
+    at: u64,
+    changed: bool,
+) -> Result<(), String> {
+    let Some(new_id) = &event.session else {
+        return Ok(());
+    };
+    if !changed && locked.state.session.id.as_deref() == Some(new_id.as_str()) {
+        return Ok(());
+    }
+    // A mid-session main-agent hook arriving before any `SessionStart` (e.g.
+    // a shared-dir subagent hook arrived first) attaches `session.id` without
+    // ending live subagents; an explicit `SessionStart`, post-`SessionEnd`
+    // restart, or genuine session change runs full `switch_session` (S-19).
+    let is_attach = !changed
+        && locked.state.session.id.is_none()
+        && locked.state.session.ended.is_none()
+        && event.moment != Moment::SessionStart;
+    if is_attach {
+        locked.ensure_seen_loaded()?;
+        let old_tag = locked.state.session.looklog_tag();
+        looklog::retag(
+            &place.data(),
+            &mut locked.state,
+            old_tag.as_deref(),
+            Some(new_id),
+        )?;
+        locked.state.session.id = Some(new_id.clone());
+        locked.state.session.look_agent = None;
+        if !locked.state.session.seen.is_empty() || !locked.state.session.writers.is_empty() {
+            locked.state.session.seen_dirty = true;
+        }
+    } else {
+        hold::drain_all(&mut locked.state, place, at);
+        locked.state.switch_session(new_id.clone());
+    }
+    Ok(())
+}
+
+/// Deliver notices due at the next opening together with the one-time session
+/// reminder (`Moment::SessionStart`).
+pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String> {
+    let agent = agent_of(call.event);
+    if call.event.subagent.is_some() {
+        record_agent_head(&mut locked.state, &agent, call.place.head_fast().as_deref());
+        return Ok(Reply::Nothing);
+    }
+    locked.ensure_seen_loaded()?;
+    let state = &mut locked.state;
+    if snapshot_now(call, state).is_some() {
+        let h = state.repo.head.clone();
+        record_agent_head(state, &agent, h.as_deref());
+    } else {
+        record_agent_head(state, &agent, call.place.head_fast().as_deref());
+    }
+    state.session.last_files.clear();
+    let session = call.event.session.clone().unwrap_or_default();
+    if state.session.reminded.as_deref() == Some(session.as_str()) {
+        return Ok(deliver::say(
+            state,
+            call.carry(),
+            call.event,
+            &agent,
+            &[],
+            || Config::load_for(&call.place).wait,
+        ));
+    }
+    let mut reply = Reply::Context {
+        text: texts::SESSION_START.into(),
+    };
+    if !call.replies.allows(&reply) {
+        return Ok(Reply::Nothing);
+    }
+    if let Reply::Context { text } =
+        deliver::say(state, call.carry(), call.event, &agent, &[], || {
+            Config::load_for(&call.place).wait
+        })
+    {
+        reply = Reply::Context {
+            text: format!("{}\n{text}", texts::SESSION_START),
+        };
+    }
+    state.session.reminded = Some(session);
+    Ok(reply)
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

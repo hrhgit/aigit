@@ -1,0 +1,265 @@
+//! Concurrent deferred-lookup re-verification tests (`session_deferred.rs`):
+//! host takeover during deferred wake discovery and foreign mid-session attach
+//! during deferred lineage resolution, paired with same-host controls.
+
+mod common;
+
+use aigit_agent::contract::{
+    CONTRACT_VERSION, HookEvent, HookInput, HookResolvers, Lineage, Moment, NoResolvers, Reply,
+    ReplyCapabilities, Subagent, Tool, WakeWitness,
+};
+use aigit_agent::core;
+use common::Scene;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
+
+struct PausedResolver {
+    lineage: Option<Lineage>,
+    wake_addr: Option<String>,
+    entered: mpsc::Sender<()>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl HookResolvers for PausedResolver {
+    fn can_resolve_lineage(&self) -> bool {
+        self.lineage.is_some()
+    }
+
+    fn resolve_lineage(&self) -> Option<Lineage> {
+        let _ = self.entered.send(());
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        self.lineage.clone()
+    }
+
+    fn needs_wake_resolve(&self, _prev: Option<&str>) -> bool {
+        self.wake_addr.is_some()
+    }
+
+    fn resolve_wake_address(&self, _prev: Option<&str>) -> Option<String> {
+        let _ = self.entered.send(());
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        self.wake_addr.clone()
+    }
+}
+
+fn plain_read_tool() -> Tool {
+    Tool {
+        name: "read".into(),
+        id: Some("r1".into()),
+        writes: Some(vec![]),
+        whole_file_writes: vec![],
+        reads: vec![],
+        read_ranges: vec![],
+        looks: vec![],
+        command: None,
+        ok: Some(true),
+        background: Some(false),
+        task_id: None,
+    }
+}
+
+fn hook_input(
+    host: &str,
+    moment: Moment,
+    cwd: PathBuf,
+    session: Option<&str>,
+    subagent: Option<&str>,
+    wake_witness: WakeWitness,
+) -> HookInput {
+    let tool = matches!(moment, Moment::AfterTool).then(plain_read_tool);
+    HookInput {
+        version: CONTRACT_VERSION,
+        event: HookEvent {
+            host: host.into(),
+            moment,
+            hook_name: "hook".into(),
+            session: session.map(str::to_string),
+            subagent: subagent.map(|id| Subagent {
+                id: Some(id.into()),
+                kind: None,
+                parent: None,
+                parent_is_root: false,
+                moment: None,
+            }),
+            cwd: Some(cwd),
+            tool,
+            turn_end: None,
+            raw: Value::Null,
+        },
+        session_source: None,
+        replies: ReplyCapabilities::default(),
+        before_model: true,
+        foreground_hold: false,
+        wake_witness,
+    }
+}
+
+fn run_paused_race(
+    first: &HookInput,
+    lineage: Option<Lineage>,
+    wake_addr: Option<&str>,
+    concurrent: &HookInput,
+) {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let resolver = PausedResolver {
+        lineage,
+        wake_addr: wake_addr.map(str::to_string),
+        entered: entered_tx,
+        release: Mutex::new(Some(release_rx)),
+    };
+    std::thread::scope(|s| {
+        let h = s.spawn(|| core::decide_input(first, &resolver));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(core::decide_input(concurrent, &NoResolvers), Reply::Nothing);
+        let _ = release_tx.send(());
+        assert_eq!(h.join().unwrap(), Reply::Nothing);
+    });
+}
+
+#[test]
+fn deferred_wake_address_does_not_write_back_after_concurrent_host_takeover() {
+    let scene = Scene::new("deferred-wake-host-race", &["a", "b"]);
+    let (a, b) = (scene.dir("a"), scene.dir("b"));
+    for dir in [&a, &b] {
+        core::decide_input(
+            &hook_input(
+                "agy",
+                Moment::SessionStart,
+                dir.clone(),
+                Some("s1"),
+                None,
+                WakeWitness::Keep,
+            ),
+            &NoResolvers,
+        );
+    }
+
+    // Failure scenario: `agy` resolves wake_to out of lock while `claude` takes over same id.
+    run_paused_race(
+        &hook_input(
+            "agy",
+            Moment::TurnStart,
+            a.clone(),
+            Some("s1"),
+            None,
+            WakeWitness::Deferred { hint: None },
+        ),
+        None,
+        Some("http://127.0.0.1:4242"),
+        &hook_input(
+            "claude",
+            Moment::AfterTool,
+            a,
+            Some("s1"),
+            None,
+            WakeWitness::Keep,
+        ),
+    );
+    let st_a = scene.state("a");
+    assert_eq!(st_a["session"]["host"], "claude", "{st_a}");
+    assert!(
+        st_a["session"]["wake_to"].is_null(),
+        "stale agy wake_to must not pollute claude session: {st_a}"
+    );
+
+    // Control: same host concurrent hook without changing host/wake_to still persists wake_to.
+    run_paused_race(
+        &hook_input(
+            "agy",
+            Moment::TurnStart,
+            b.clone(),
+            Some("s1"),
+            None,
+            WakeWitness::Deferred { hint: None },
+        ),
+        None,
+        Some("http://127.0.0.1:4343"),
+        &hook_input(
+            "agy",
+            Moment::AfterTool,
+            b,
+            Some("s1"),
+            None,
+            WakeWitness::Keep,
+        ),
+    );
+    assert_eq!(
+        scene.state("b")["session"]["wake_to"],
+        "http://127.0.0.1:4343"
+    );
+}
+
+#[test]
+fn deferred_lineage_rejects_foreign_mid_session_attach_and_allows_same_host_attach() {
+    let scene = Scene::new("deferred-lineage-attach-race", &["a", "b"]);
+    let lineage = || {
+        Some(Lineage {
+            parent: Some("parent-a".into()),
+            parent_is_root: false,
+        })
+    };
+
+    // Failure scenario: fresh dir, subagent from host-a resolves lineage while host-b attaches.
+    let a = scene.dir("a");
+    run_paused_race(
+        &hook_input(
+            "host-a",
+            Moment::AfterTool,
+            a.clone(),
+            Some("sa"),
+            Some("sub-foreign"),
+            WakeWitness::Keep,
+        ),
+        lineage(),
+        None,
+        &hook_input(
+            "host-b",
+            Moment::AfterTool,
+            a,
+            Some("sb"),
+            None,
+            WakeWitness::Keep,
+        ),
+    );
+    let st_a = scene.state("a");
+    assert_eq!(st_a["session"]["host"], "host-b", "{st_a}");
+    assert_eq!(st_a["session"]["id"], "sb", "{st_a}");
+    assert!(
+        st_a["session"].get("agents").is_none()
+            || st_a["session"]["agents"].get("sub-foreign").is_none(),
+        "foreign subagent must not register into concurrently attached host-b session: {st_a}"
+    );
+
+    // Control: same host-a attaches session sa while host-a subagent resolves lineage -> allowed.
+    let b = scene.dir("b");
+    run_paused_race(
+        &hook_input(
+            "host-a",
+            Moment::AfterTool,
+            b.clone(),
+            Some("sa"),
+            Some("sub-same"),
+            WakeWitness::Keep,
+        ),
+        lineage(),
+        None,
+        &hook_input(
+            "host-a",
+            Moment::AfterTool,
+            b,
+            Some("sa"),
+            None,
+            WakeWitness::Keep,
+        ),
+    );
+    let st_b = scene.state("b");
+    assert_eq!(st_b["session"]["host"], "host-a", "{st_b}");
+    assert_eq!(st_b["session"]["agents"]["sub-same"]["parent"], "parent-a");
+}

@@ -7,13 +7,12 @@ use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold::{self, BgSource};
-use super::hook::{
-    Call, handle_late_after_end, is_late_after_end, record_agent_head, seen, snapshot_now_at,
-};
+use super::hook::{Call, record_agent_head, snapshot_now_at};
 use super::note::{CORE, agent_of, path_matches};
 use super::place::Place;
 use super::record;
 use super::run::now;
+use super::session;
 use super::state::{self, DirState};
 use super::texts;
 use super::where_dir::{self, Target};
@@ -106,23 +105,24 @@ fn prepare_tool(
     let agent = if visitor {
         visitor_agent(event)
     } else {
-        if is_late_after_end(&locked.state, event) {
-            handle_late_after_end(&mut locked, place, event, at);
+        let Some(next) = session::preflight(locked, place, event, resolvers.binding(), at)? else {
             return Ok(Reply::Nothing);
-        }
+        };
+        locked = next;
         let agent = agent_of(event);
-        let mut seen_here = false;
+        let mut entered = false;
         if !existing_writes.is_empty() {
             match locked.ensure_seen_loaded() {
                 Err(e) => eprintln!("aigit-agent: {e}"),
                 Ok(()) => {
                     let refresh = needs_snapshot(&locked.state, place, &agent, existing_writes);
                     if refresh {
-                        let Some(next) = seen(locked, place, input, resolvers, at, true)? else {
+                        let Some(next) = session::enter(locked, place, input, resolvers, at, true)?
+                        else {
                             return Ok(Reply::Nothing);
                         };
                         locked = next;
-                        seen_here = true;
+                        entered = true;
                         let aigit = Client::new(&place.root);
                         let _ = snapshot_now_at(place, &aigit, &mut locked.state);
                     }
@@ -143,8 +143,8 @@ fn prepare_tool(
         if !needs_hold {
             return Ok(Reply::Nothing);
         }
-        if !seen_here {
-            let Some(next) = seen(locked, place, input, resolvers, at, false)? else {
+        if !entered {
+            let Some(next) = session::enter(locked, place, input, resolvers, at, false)? else {
                 return Ok(Reply::Nothing);
             };
             locked = next;

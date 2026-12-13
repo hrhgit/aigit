@@ -15,9 +15,14 @@
   `ReplyCapabilities`、`before_model`、`foreground_hold` 与 `WakeWitness`），核心决策入口
   `core::decide_input` 与反向叫醒入口 `core::wake_dir_with`（经 `WakeAdapter` / `WakeRegistry`）
   均不依赖原生 `Host` 或四家名字；保留旧命令 `aigit-agent hook <宿主> [<事件>]`、`hosts --json`、
-  `hosts --emit-matchers` 与兼容入口 `core::decide`。未知事实保留未知；子 agent 谱系
-  （`resolve_lineage`）与延迟叫醒地址发现（如 `agy` 扫日志缓存端口）只在状态确有需要时经
-  `HookResolvers` 在目录锁外按需执行，写回前核对会话代数，普通工具调用不做昂贵查询。
+  `hosts --emit-matchers` 与兼容入口 `core::decide`。未知事实保留未知；会话开始/结束、
+  旧事件过滤（`SessionEnd` 后迟到事件与陈旧 `SessionEnd`）、身份与宿主程序绑定、以及
+  子 agent 谱系（`resolve_lineage`）和延迟叫醒地址发现（如 `agy` 扫日志缓存端口）的
+  锁外解析与再核验集中在 `core/session.rs` 与 `core/session_deferred.rs`（经
+  `session::preflight`、`session::enter`、`session::on_start` 隔离入口接入）：
+  锁外解析重拿锁后统一核对会话代数、结束状态、会话号、宿主与程序绑定（延迟叫醒地址要求
+  精确一致，防止并发换宿主写串 `wake_to`；无主目录上的延迟谱系仅放行同宿主同绑定的
+  中途附着），普通工具调用不做昂贵查询。
 - **跨目录写与会话所有权分开。** 只有显式写路径走跨目录路由，一次扫描全部写路径，
   区分 `Local`、`Visitor`、`OutsideMainWrite`，详见 [subagents.md](subagents.md)。
 
@@ -26,7 +31,7 @@
 | 时刻 | 做什么 |
 |---|---|
 | `SessionStart` | 用普通 git 说法提醒一次（每会话一次）：改动会自动落到主干，`git commit`、一轮结束、测试跑通、转去改别处等时候都会落（时机见 `landing.md`），不用另外操作；同一会话再次开始也刷新快照并交付未说的撤回和延期待办，清理已删目录状态 |
-| `BeforeTool` | 按显式 `foreground_hold` 与后台标志占 `hold`（内置四家来自单一 `ToolHoldSpec` 表）；仅在本次调用支持 `Reply::Deny`（`replies.deny`）时对整文件覆写检查未读 `caught-up`，命中则回 `Reply::Deny` 且不占 `hold`（不支持阻止时保留附注到后续时机并照常按需占 `hold`）；其余普通工具经轻量 serde 窥探直接短路返回 |
+| `BeforeTool` | 按显式 `foreground_hold` 与后台标志占 `hold`（内置四家来自单一 `ToolHoldSpec` 表）；进锁后先经 `session::preflight` 过滤已结束会话迟到事件并核对宿主/程序绑定与会话归属（不刷 `hook_seq` 或翻 `Busy`）；仅在本次调用支持 `Reply::Deny`（`replies.deny`）时对整文件覆写检查未读 `caught-up`，命中则回 `Reply::Deny` 且不占 `hold`（不支持阻止时保留附注到后续时机并照常按需占 `hold`）；其余普通工具经轻量 serde 窥探直接短路返回 |
 | `AfterTool` | 知道改了哪些文件就 `publish --path`，命令类整目录 `publish`，只读不记；按时机请求落地（提交、检查通过、信号 4/5）；送出该说的话 |
 | `BeforeModel` | 清理未确认的试探占位并同步 HEAD；宿主工具后带不回话时（`agy`）在此送出 `inbox.notes` 里的话；是否能回话由本次 `replies.context` 决定 |
 | `TurnEnd` | 先放掉这一轮该放的占位，无开着的后台任务时用 `publish --catch-up` 发版并请求落地（见 [landing.md](landing.md)），并按边界结算退回、交出未说完的待办或冲突 |

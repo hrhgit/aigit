@@ -21,7 +21,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 - **已确认与未确认的区别**：只有 `wake_checks_idle`（外部宿主为 `wake.checks_idle`）为真的宿主（叫醒时会核对对方确实
   闲着，或把消息排到本轮结束后，如 Claude Code、Codex、dsh）才在“未确认的闲着”时叫醒；
   可能插进忙会话的宿主（如 `agy`）只在“已确认的闲着”时叫。
-- **何时不再闲着**：之后只要再跑进入 `seen()` 的任意 hook（除短路普通 `BeforeTool`
+- **何时不再闲着**：之后只要再跑进入 `session::enter` 的任意 hook（除短路普通 `BeforeTool`
   与 `foregroundHold = 0` 外的全部时刻，含子 agent）或会话结束，立刻翻回 `Busy`。
   - **为什么忙时不叫**：从外面给忙会话发消息会在工具调用间插话，打乱上下文。
     忙时来的话照原规则改到挂着的文件时说，或等回合结束交。
@@ -82,7 +82,7 @@ ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token) agy
 - **无常驻程序**：前提等待到期后若无新 `tell` 或事件，不定时叫醒，话留到下次触发。
 - **排队超时不叫醒闲着会话**：`queue_alarms` 改为在读时现算（无 `queue_alarm` 事件），`aigit-agent` 在 hook 刷新时读 `aigit status --json` 挂附注，不再单独叫醒空闲会话（会话下次动时看到，`aigit status` 与网页照常显示）。
 - **普通 `BeforeTool` 热路径短路**：为保 1–2 ms 零锁开销，普通非占位 `BeforeTool`
-  （及 `foregroundHold = 0`）不进 `seen()`、不翻 `Busy`，直到 `AfterTool` 才翻回；
+  （及 `foregroundHold = 0`）不进 `session::enter`、不翻 `Busy`，直到 `AfterTool` 才翻回；
   `claude`/`dsh` 借 `wake_checks_idle` 核对空闲，`agy` 借 `PreInvocation` 先翻 `Busy`。
 - **与人同时发话竞争**：用户在叫醒瞬间同时发消息时，叫醒的话可能插进刚开的这一轮。
 - **`agy` 未公开接口**：走本机 `SendUserCascadeMessage`（`DELIVERY_STRATEGY_WHEN_IDLE`）
