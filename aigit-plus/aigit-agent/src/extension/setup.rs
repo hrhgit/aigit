@@ -96,9 +96,9 @@ fn dispatch(input: impl Read, args: &[String]) -> Result<Value, String> {
     }
     let req = read_request(input)?;
     let cwd = std::env::current_dir().map_err(|e| format!("无法定位当前仓库：{e}"))?;
-    let registry = Registry::read(&cwd)?;
+    let registry = Registry::read(git::command(&cwd)).map_err(|e| e.message)?;
     let ids: Vec<_> = if req.hosts.is_empty() {
-        registry.programs.keys().collect()
+        registry.sorted_ids().collect()
     } else {
         req.hosts.iter().collect()
     };

@@ -4,8 +4,9 @@
 //! 选程序、调适配器、文件归属都归底座和子插件；这里只负责“传哪些目录、哪些宿主”和“回答可不可信”。
 //! 没有登记时不起底座进程，原有流程和开销不变。
 
-use crate::hosts::Host;
 use crate::{Error, Result, err, program};
+pub use aigit_host_kit::{IdKind, classify_id};
+use aigit_host_kit::{MAX_ID_LEN, Registry, path_key};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,6 @@ use std::process::{Command, Stdio};
 
 /// 协议版本（请求与回答都带）。
 pub const VERSION: u64 = 1;
-const KEY_PREFIX: &str = "aigit-agent.host.";
-const KEY_SUFFIX: &str = ".path";
-const MAX_ID_LEN: usize = 48;
 
 /// 一次批量调用要做的事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -148,58 +146,19 @@ impl HostResult {
     }
 }
 
-/// 本仓库 `--local` 登记的额外宿主 id（按配置顺序去重）。只读一次 git 配置，不起底座。
-pub fn registered(git: &Git) -> Result<Vec<String>> {
-    let pattern = r"^aigit-agent\.host\..*\.path$";
-    let mut ids: Vec<String> = Vec::new();
-    for (key, _) in git.config_local_regexp(pattern)? {
-        let Some(id) = key
-            .strip_prefix(KEY_PREFIX)
-            .and_then(|rest| rest.strip_suffix(KEY_SUFFIX))
-        else {
-            continue;
-        };
-        if !ids.iter().any(|x| x == id) {
-            ids.push(id.to_string());
-        }
-    }
-    Ok(ids)
-}
-
 /// 核对 `--host <id>`：格式合法、不是内置宿主、本仓库已登记。
-pub fn check_requested(git: &Git, id: &str) -> Result<()> {
+pub fn check_requested(registry: &Registry, id: &str) -> Result<()> {
     validate_id(id)?;
-    if registered(git)?.iter().any(|x| x == id) {
+    if registry.ids().iter().any(|x| x == id) {
         return Ok(());
     }
     err(
         "host_not_registered",
         format!(
-            "本仓库没有登记额外宿主 {id}：先运行 git config --local {KEY_PREFIX}{id}{KEY_SUFFIX} <适配程序的绝对路径>"
+            "本仓库没有登记额外宿主 {id}：先运行 git config --local {} <适配程序的绝对路径>",
+            path_key(id)
         ),
     )
-}
-
-/// 额外宿主 id 分类：`--host` 参数校验与失败/检查提示共用，避免为非法或内置 id 拼出不可执行的 `--host` 命令。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdKind {
-    Valid,
-    Builtin,
-    Invalid,
-}
-
-/// 按协议规则判断宿主 id 属于合法额外宿主、随包内置宿主还是非法名。
-pub fn classify_id(id: &str) -> IdKind {
-    let mut chars = id.chars();
-    let head_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase());
-    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !head_ok || !rest_ok || id.len() > MAX_ID_LEN {
-        return IdKind::Invalid;
-    }
-    if Host::ALL.iter().any(|h| h.as_str() == id) {
-        return IdKind::Builtin;
-    }
-    IdKind::Valid
 }
 
 /// 额外宿主 id：小写 `[a-z][a-z0-9-]{0,47}`，且不与内置宿主同名。

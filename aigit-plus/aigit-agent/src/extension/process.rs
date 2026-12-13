@@ -75,7 +75,7 @@ pub(super) fn invoke_typed<T: DeserializeOwned>(
     check_nested(op).map_err(NotStarted)?;
     let call = format!("{} {op}", program.display());
     let bytes = encode(input).map_err(|why| NotStarted(format!("{call} {why}")))?;
-    super::check_program(program).map_err(NotStarted)?;
+    aigit_host_kit::check_program(program).map_err(NotStarted)?;
     let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
     cmd.arg(op)
         .env(PARENT, &call)

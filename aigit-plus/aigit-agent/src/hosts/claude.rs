@@ -19,7 +19,7 @@ pub struct Claude;
 
 impl Host for Claude {
     fn name(&self) -> &'static str {
-        "claude"
+        aigit_host_kit::Bundled::Claude.as_str()
     }
 
     fn parse_fields(

@@ -9,57 +9,10 @@ pub mod dsh;
 pub use batch::{HostProbed, HostReport, refresh_touched, scan_all};
 
 use crate::{Error, Result, platform};
+pub use aigit_host_kit::Bundled as Host;
 use aigit_plugin_kit::{aigit, git};
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-/// 支持自动接入 hook 的四个 agent 宿主。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Host {
-    Claude,
-    Codex,
-    Agy,
-    Dsh,
-}
-
-impl Host {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Agy, Self::Dsh];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-            Self::Dsh => "dsh",
-        }
-    }
-
-    /// 宿主是否支持仓库/项目级插件配置（不需要改用户全局目录）。
-    pub fn supports_project(self) -> bool {
-        matches!(self, Self::Claude | Self::Agy)
-    }
-
-    /// 项目级宿主 hook 在工作目录里生成的被忽略路径（写入 `aigit.generated`）。
-    pub fn generated_pattern(self) -> Option<&'static str> {
-        match self {
-            Self::Claude => Some(".claude/settings.json"),
-            Self::Agy => Some(".agents/plugins/aigit-agent/"),
-            Self::Codex | Self::Dsh => None,
-        }
-    }
-
-    /// 用来核验宿主插件包目录完整性的标志文件。
-    pub fn manifest_rel(self) -> &'static str {
-        match self {
-            Self::Claude => ".claude-plugin/plugin.json",
-            Self::Codex => ".codex-plugin/plugin.json",
-            Self::Agy => "plugin.json",
-            Self::Dsh => "package.json",
-        }
-    }
-}
 
 /// 单个宿主的只读探测结果。
 #[derive(Debug, Clone)]

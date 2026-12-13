@@ -1,0 +1,8 @@
+[package]
+name = "aigit-host-kit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-plugin-kit = { path = "../../aigit-plugin-kit", default-features = false }
+serde.workspace = true

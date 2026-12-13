@@ -22,7 +22,7 @@ pub struct Dsh;
 
 impl Host for Dsh {
     fn name(&self) -> &'static str {
-        "dsh"
+        aigit_host_kit::Bundled::Dsh.as_str()
     }
 
     fn parse_fields(

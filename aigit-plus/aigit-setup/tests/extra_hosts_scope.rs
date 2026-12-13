@@ -192,6 +192,37 @@ fn assert_disclosed_before_done(out: &str, target: &str, expect_affect: &str) {
 }
 
 #[test]
+fn duplicate_registration_never_reports_a_selected_program() {
+    let env = env_with_real_agent("extra-duplicate");
+    let files = install_adapter(
+        &env,
+        AdapterSpec {
+            id: "sample",
+            allow_project: true,
+            allow_global: false,
+            emit_affects: false,
+        },
+    );
+    env.repo.git(
+        &env.repo.repo,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "aigit-agent.host.sample.path",
+            "/never/run",
+        ],
+    );
+    let report = env.setup(&["--check", "--host", "sample"]);
+    assert_ne!(report.code, 0, "{}", report.out);
+    let h = find_host(&report.json, "sample");
+    assert_eq!(h["ok"], false);
+    assert_eq!(h["program"], "");
+    assert!(h["problem"].as_str().unwrap().contains("重复登记"));
+    assert!(!files.log.exists());
+}
+
+#[test]
 fn global_only_host_rejects_project_without_implicit_fallback() {
     let env = env_with_real_agent("scope-global-reject-proj");
     let g = install_adapter(

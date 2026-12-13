@@ -14,6 +14,7 @@ mod util;
 use crate::contract::{
     Host, HostWakeAdapter, Moment, Reply, Subagent, TurnEnd, TurnOutcome, WakeAdapter,
 };
+use aigit_host_kit::Bundled;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -331,19 +332,21 @@ fn listed(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|n| n == name)
 }
 
-/// The order is part of `hosts --json`. Adapters have no per-call state.
+fn native(id: Bundled) -> Box<dyn Host> {
+    match id {
+        Bundled::Claude => Box::new(claude::Claude),
+        Bundled::Codex => Box::new(codex::Codex),
+        Bundled::Agy => Box::new(agy::Agy),
+        Bundled::Dsh => Box::new(dsh::Dsh),
+    }
+}
+
 pub fn all() -> impl Iterator<Item = Box<dyn Host>> {
-    let adapters: [Box<dyn Host>; 4] = [
-        Box::new(claude::Claude),
-        Box::new(codex::Codex),
-        Box::new(agy::Agy),
-        Box::new(dsh::Dsh),
-    ];
-    adapters.into_iter()
+    Bundled::ALL.into_iter().map(native)
 }
 
 pub fn by_name(name: &str) -> Option<Box<dyn Host>> {
-    all().find(|host| host.name() == name)
+    Bundled::named(name).map(native)
 }
 
 /// Resolve a built-in host's reverse-wake adapter by name.

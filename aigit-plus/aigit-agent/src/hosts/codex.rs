@@ -22,7 +22,7 @@ const READ_ONLY_TOOLS: &str = "read_file list_dir grep_files find_files view_ima
 
 impl Host for Codex {
     fn name(&self) -> &'static str {
-        "codex"
+        aigit_host_kit::Bundled::Codex.as_str()
     }
 
     fn parse_fields(

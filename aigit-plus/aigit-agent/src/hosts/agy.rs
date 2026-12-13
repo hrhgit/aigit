@@ -23,7 +23,7 @@ pub struct Agy;
 
 impl Host for Agy {
     fn name(&self) -> &'static str {
-        "agy"
+        aigit_host_kit::Bundled::Agy.as_str()
     }
 
     fn parse_fields(

@@ -27,6 +27,7 @@ dependencies = [
 name = "aigit-agent"
 version = "0.3.0"
 dependencies = [
+ "aigit-host-kit",
  "aigit-plugin-kit",
  "getrandom",
  "proptest",
@@ -95,6 +96,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-host-kit"
+version = "0.3.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "serde",
+]
+
+[[package]]
 name = "aigit-mergedriver"
 version = "0.3.0"
 dependencies = [
@@ -141,6 +150,7 @@ dependencies = [
 name = "aigit-setup"
 version = "0.3.0"
 dependencies = [
+ "aigit-host-kit",
  "aigit-plugin-kit",
  "clap",
  "serde",

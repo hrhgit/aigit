@@ -9,6 +9,7 @@ use crate::on_event;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
+use aigit_host_kit::{Registry, path_key};
 use aigit_plugin_kit::git::Git;
 use std::path::{Path, PathBuf};
 
@@ -23,13 +24,13 @@ pub(crate) struct ExtStep {
 }
 
 /// 本次要处理的额外宿主：`--host` 指定一家，否则所有登记；没有登记且没指定时返回 `None`。
-fn target(git: &Git, only: Option<&str>) -> Result<Option<(Vec<String>, Vec<String>)>> {
+fn target(registry: &Registry, only: Option<&str>) -> Result<Option<(Vec<String>, Vec<String>)>> {
     if let Some(id) = only {
-        ext_hosts::check_requested(git, id)?;
+        ext_hosts::check_requested(registry, id)?;
         return Ok(Some((vec![id.to_string()], vec![id.to_string()])));
     }
-    let all = ext_hosts::registered(git)?;
-    Ok((!all.is_empty()).then(|| (Vec::new(), all)))
+    let all = registry.ids();
+    Ok((!all.is_empty()).then(|| (Vec::new(), all.to_vec())))
 }
 
 /// 安装（`remove` 为假）或卸载（为真）这一步。`dry_run` 时立刻问底座只读的计划。
@@ -44,7 +45,7 @@ pub(crate) fn plan_step(
     let Some(git) = &ctx.git else {
         return Ok(None);
     };
-    let Some((hosts, expect)) = target(git, only)? else {
+    let Some((hosts, expect)) = target(&Registry::read(git.command())?, only)? else {
         return Ok(None);
     };
     let op = match (remove, dry_run) {
@@ -277,7 +278,7 @@ fn invalid_config_fix(builtin_ids: &[&str], has_invalid: bool) -> String {
         (false, false) => {
             let keys = builtin_ids
                 .iter()
-                .map(|id| format!("aigit-agent.host.{id}.path"))
+                .map(|id| path_key(id))
                 .collect::<Vec<_>>()
                 .join("、");
             format!("在本地 git 配置里移除或改名与内置宿主同名的登记（{keys}）")
@@ -395,7 +396,8 @@ pub(crate) fn check(
     let Some(git) = &ctx.git else {
         return Ok(Vec::new());
     };
-    let Some((hosts, expect)) = target(git, only)? else {
+    let registry = Registry::read(git.command())?;
+    let Some((hosts, expect)) = target(&registry, only)? else {
         return Ok(Vec::new());
     };
     let scope = Scope::of(global);
@@ -414,14 +416,16 @@ pub(crate) fn check(
             .map(|id| HostResult::failed(id, e.message.clone()))
             .collect(),
     };
-    Ok(results.iter().map(|h| host_check(git, h, scope)).collect())
+    Ok(results
+        .iter()
+        .map(|h| host_check(&registry, h, scope))
+        .collect())
 }
 
-fn host_check(git: &Git, h: &HostResult, scope: Scope) -> HostCheck {
-    let program = git
-        .config_local(&format!("aigit-agent.host.{}.path", h.id))
-        .ok()
-        .flatten()
+fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
+    let program = registry
+        .path(&h.id)
+        .map(|path| path.display().to_string())
         .unwrap_or_default();
     let dirs: Vec<HostDirCheck> = h
         .items
@@ -479,7 +483,7 @@ fn host_check(git: &Git, h: &HostResult, scope: Scope) -> HostCheck {
 /// `dir_connected`：给新目录一次批量补装所有额外宿主，返回每家的结果（成功为 `None`，失败为原因）。
 /// 没有登记时不起底座；底座整体出错时每家都记同一个原因。
 pub(crate) fn connect_dirs(git: &Git, dirs: &[PathBuf]) -> Result<Vec<(String, Option<String>)>> {
-    let Some((hosts, expect)) = target(git, None)? else {
+    let Some((hosts, expect)) = target(&Registry::read(git.command())?, None)? else {
         return Ok(Vec::new());
     };
     let Some(cwd) = dirs.first() else {
