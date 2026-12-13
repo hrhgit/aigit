@@ -199,6 +199,80 @@ fn explicit_title_and_labels_survive_externally_closed_change() {
 }
 
 #[test]
+fn spread_does_not_restore_a_replaced_change_or_lose_the_next_title() {
+    let lab = Lab::new("desc-spread-new");
+    let repo = lab.repo();
+    let (w0, w1, w2) = (lab.connect("w0"), lab.connect("w1"), lab.connect("w2"));
+    lab.write(&w2, "g.txt", "local edit\n");
+    let old = lab.quiet(&w2, &["publish", "--title", "old-task"]);
+    let c1 = old["status"]["change"]["id"].as_str().unwrap();
+    lab.quiet(&w2, &["hold", "h1", "--for", "600"]);
+    lab.set_line(&w1, "f.txt", 2, "peer");
+    assert!(landed(&lab.quiet(&w1, &["land", "-m", "peer"])));
+
+    // The pause makes spread sequential. It has prefetched C1 while following
+    // w0, but has yet to lock w2 and read the state saved by `new`.
+    let gate = lab.root.join("spread-gate");
+    fs::create_dir(&gate).unwrap();
+    let pause = format!("catch_up_before_finalize={}", gate.display());
+    std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_PAUSE", &pause)],
+                None,
+            )
+        });
+        lab.wait_until("spread paused in w0", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(read_work_json(&lab, &w0)["merging"].is_object());
+        lab.quiet(&w2, &["hold", "--release", "h1"]);
+        let new = lab.quiet(&w2, &["new", "brand-new-task"]);
+        assert_eq!(new["closed"], c1);
+        let before = read_work_json(&lab, &w2);
+        assert!(before["change"].is_null());
+        assert_eq!(before["next_title"], "brand-new-task");
+        lab.wait_until("spread finished following all directories", || {
+            if fs::remove_file(gate.join("reached")).is_ok() {
+                fs::write(gate.join("go"), "").unwrap();
+            }
+            runner.is_finished()
+        });
+        let run = runner.join().unwrap();
+        assert_eq!(run.code, 0, "{} {}", run.out, run.err);
+    });
+
+    let pending = read_work_json(&lab, &w2);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "peer");
+    assert_eq!(lab.read(&w2, "g.txt"), "local edit\n");
+    let first = lab.quiet(&w2, &["publish"]);
+    let c2 = first["status"]["change"]["id"].as_str().unwrap();
+    assert_ne!(c2, c1);
+    let closed = lab.quiet(&repo, &["show", c1]);
+    assert_eq!(closed["change"]["state"], "closed");
+    assert_eq!(closed["change"]["close_reason"], "replaced");
+    assert_eq!(closed["dir"]["attached"], false);
+    assert_eq!(closed["change"]["title"], "old-task");
+    assert_eq!(closed["version"]["commit"], old["published"]);
+    let current = lab.quiet(&repo, &["show", c2]);
+    assert_eq!(current["change"]["state"], "open");
+    assert_eq!(current["dir"]["attached"], true);
+    assert_eq!(current["version"]["seq"], 1);
+    assert_eq!(current["version"]["commit"], first["published"]);
+    assert_eq!(
+        current["change"]["title"], "brand-new-task",
+        "C1={c1}, {pending}"
+    );
+    assert!(pending["change"].is_null(), "{pending}");
+    assert_eq!(pending["next_title"], "brand-new-task");
+    let saved = read_work_json(&lab, &w2);
+    assert_eq!(saved["change"], c2);
+    assert!(saved.get("next_title").is_none());
+}
+
+#[test]
 fn describe_flags_never_resurrect_after_paused_land_or_merge() {
     let lab = Lab::new("desc-pause-no-leak");
     lab.hook("cat > /dev/null; exit 0");

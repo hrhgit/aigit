@@ -9,7 +9,7 @@ pub use super::state_slots::{CatchUpBlockedSlot, CatchUpErrorSlot, IndexTrustSlo
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -133,6 +133,14 @@ pub struct LastLanded {
     pub main: String,
 }
 
+fn attached_binding(open: &[Value]) -> Option<&Value> {
+    let attached: Vec<_> = open
+        .iter()
+        .filter(|item| item["dir"]["attached"] == true)
+        .collect();
+    newest_attached(&attached)
+}
+
 impl WorkDir {
     /// Read a work directory's `aigit-work.json` directly from its known
     /// `gitdir` without walking parent directories or holding its lock.
@@ -211,8 +219,18 @@ impl WorkDir {
             self.verify_local_change(center);
             return;
         };
-        let mut open = match open_for_dir(center, &me) {
-            Ok(pair) => pair,
+        // F31: spread may have prefetched a binding before `new` closed it.
+        // Even an empty local binding must agree before we trust the snapshot.
+        let mut open = open_for_dir(center, &me);
+        if let Ok(items) = &open {
+            let attached = attached_binding(items).and_then(|item| item["id"].as_str());
+            if attached == self.state.change.as_deref() {
+                return;
+            }
+            open = open_for_dir_fresh(center, &me);
+        }
+        let open = match open {
+            Ok(open) => open,
             Err(e) => {
                 if !quiet {
                     eprintln!("aigit: 没能查中心记着这个目录在做哪个改动：{}", e.message);
@@ -221,20 +239,8 @@ impl WorkDir {
                 return;
             }
         };
-        // F31: if the same-command cache disagrees with local `state.change`,
-        // bypass cache once under `aigit-work.lock` to avoid stale binding flips.
-        let attached_matches_local = self.state.change.as_deref().is_none_or(|local| {
-            open.iter()
-                .any(|item| item["id"].as_str() == Some(local) && item["dir"]["attached"] == true)
-        });
-        if !attached_matches_local && let Ok(fresh) = open_for_dir_fresh(center, &me) {
-            open = fresh;
-        }
-        let attached: Vec<_> = open
-            .iter()
-            .filter(|item| item["dir"]["attached"] == true)
-            .collect();
-        if let Some(center_item) = newest_attached(&attached)
+        let binding = attached_binding(&open);
+        if let Some(center_item) = binding
             && let Some(center_change) = center_item["id"].as_str()
         {
             if self.state.change.as_deref() != Some(center_change) {
@@ -256,7 +262,7 @@ impl WorkDir {
                 }
                 self.state_dirty.set(true);
             }
-        } else if attached.is_empty() {
+        } else if binding.is_none() {
             self.verify_local_change(center);
         }
     }
