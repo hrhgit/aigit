@@ -175,9 +175,10 @@ impl WorkDir {
         Ok(true)
     }
 
-    /// Only the latest version can confirm an unchanged publish. If another
-    /// directory published since ours, use the normal conditional publish so
-    /// equal snapshots converge and different ones report `changed`.
+    /// Whether the center still holds this directory's last recorded version on
+    /// an open change and its recorded agent covers `agent`. Returns `false` if
+    /// lost, closed, or missing/different agent so the caller records a new version
+    /// (and handles `closed` in one place).
     fn center_matches_version(
         &self,
         center: &Center,
@@ -201,8 +202,9 @@ impl WorkDir {
         Ok(cv.state == "open"
             && cv
                 .versions
-                .last()
-                .is_some_and(|v| v.commit == *mine && agent_matches(v.agent.as_deref(), agent)))
+                .iter()
+                .find(|v| v.commit == *mine)
+                .is_some_and(|v| agent_matches(v.agent.as_deref(), agent)))
     }
 
     /// Read the active change's current `(title, labels)` from the center
@@ -396,6 +398,9 @@ pub fn publish_only(
     }
     finish_peer_catch_up(center, wd, &mut out, peer_catch_up);
     let mut result = report_with(center, wd, out, ReportMode::Publish)?;
+    // A no-op publish can report a collaborator's newer version in status.
+    // Callers deciding what to land also need the version this directory carries.
+    result["carried_version"] = json!(wd.state.last_version);
     result["snapshot"] = json!(scan);
     Ok(result)
 }

@@ -13,7 +13,7 @@
 | `init` / `connect` | `init [--main <分支>] [--upgrade [--dry-run]]`（`--upgrade` 为格式 1 或 2→3 过渡，删除条件见 `storage.md`）；`connect <路径> [--name <名字>]`（路径已是本仓库工作树含主检出时直接登记、不快进不开改动、重跑提示已接上；非本仓库工作树已有路径报 `not_a_workdir`） | 0 成功，1 失败 |
 | `sync` | `[--title <标题>] [--label <键=值>…]` 或 `--recover [<确认码>]` | 0 成功（无阻断并入的冲突），1 遇冲突并不进来（输出与 JSON 字段照旧，`pending` 非空）或失败（如已有未解冲突标记 `unresolved`） |
 | `merge` | `[--title <标题>] [--label <键=值>…]` | 0 成功（含将冲突标记写进文件供解决，与 `git merge` 遇冲突返回 1 不同，因本命令专为写出冲突标记），1 失败（如已有未解冲突标记 `unresolved`） |
-| `publish` | `[--title <标题>] [--label <键=值>…] [--path <路径>…] [--release-hold <键>…] [--catch-up]` | 0 成功（默认只记版本；`--catch-up` 先释放指定的占位，有错过的自身落地时先跟随，忙或受阻时报 `busy` 或 `blocked`。仅有同伴更新时先记本地版本，再尝试安全跟随，跟随受阻不否定已经完成的发布。已有冲突在 `status.conflicts` 中报告），1 失败（如已有未解冲突标记 `unresolved`） |
+| `publish` | `[--title <标题>] [--label <键=值>…] [--path <路径>…] [--release-hold <键>…] [--catch-up] [--agent-on-change]` | 0 成功（默认只记版本；`--catch-up` 先释放指定的占位，有错过的自身落地时先跟随，忙或受阻时报 `busy` 或 `blocked`。仅有同伴更新时先记本地版本，再尝试安全跟随，跟随受阻不否定已经完成的发布。已有冲突在 `status.conflicts` 中报告），1 失败（如已有未解冲突标记 `unresolved`） |
 | `land` / `revert` | `[-m <说明>] [--no-wait]`；`land` 可带标题和标签（未给 `-m` 且未给 `--title` 时，若待落地版本的树与 HEAD 一致，默认取基线和主干之外最新的非合并提交完整说明并去 git 注释行，否则用改动标题）；`revert` 接 `<落地\|改动>` 或 `--to <提交>` | 0 落地、排上队或已交给带 `auto: true` 的插件，1 被拒或失败，2 需人工处理的还要等 |
 | `status` | `[--no-plugins] [--all-reverted \| --all]` | 0 成功，1 失败 |
 | `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒] [--kind 种类…] [--exclude 种类…]`；`ls --all` 列出全部改动并按关闭原因标出 `[已落地]`/`[已撤回]`/`[已放弃]`/`[已关闭]`（`--json` 带 `close_reason`）；`queue ls` 可加 `--all` | 0 成功，1 失败 |
@@ -22,6 +22,8 @@
 | `hold` | `[<键>] [--for <秒>] [--release] [--list]`（`--for` 默认 `600` 秒；不带参数或 `--list` 只看不写；不连中心） | 0 成功，1 失败 |
 | `plugin add` / `remove` | `<名字> [--on-event [--events <种类>…]] [--pre-land] [--status]` | 0 成功，1 失败 |
 | `request` | `[--stream]` | 单次：0 成功，1 失败；`--stream`：每行各自说成没成，读到头退出码 0 |
+
+`publish` 的 `carried_version` 是本目录当前携带的版本，未携带时为 `null`。`status.version.commit` 是中心的最新版本。别人代发后，本地内容没变时重复发布仍成功，`published` 为 `null`。自动落地前要核对两个版本一致，有差异先用 `aigit sync` 接上。`--agent-on-change` 只在需要记新版本时写当前身份，单独切换身份不会触发发布。
 
 `aigit plugin add <名字> [--on-event [--events <种类>…]] [--pre-land] [--status]` 把插件登记到本机仓库配置 `aigit.onEvent`、`aigit.preLand`、`aigit.status`（至少选一个点，重复登记不重复写；`--events` 需配合 `--on-event`，写入多值配置 `aigit.<名字>.events` 按事件种类过滤投递；带 `--on-event` 且中心已初始化时，当场记下初始 `event_seen:<名字>` 游标，从当前已落盘的最新事件算起），未指定 `aigit.<名字>.program` 时，把在 `aigit.pluginPath` 或 PATH 上找到的程序记在 `aigit.<名字>.registered`（见 `plugins.md`，`--json` 里是 `program`，没找到也没记过时是 `null`；带 `--on-event` 时另含 `events`）；`aigit plugin remove <名字> [--on-event] [--pre-land] [--status]` 撤掉登记（不带点选项时每个点都撤；撤 `on-event` 时一并撤 `aigit.<名字>.events`，仓库外也不再配置时删 `event_seen:<名字>`/`event_failed:<名字>`；撤 `--pre-land` 且仓库外不再配置时一并删 `hook_health:<名字>`；撤 `status` 且仓库外不再配置时一并删 `.git/aigit/<名字>/status.json`；本地各点都撤了时清除自动登记，保留显式路径；没登记不报错）。两者的 `--json` 固定给出 `ok`、`name`、`installed`、`changed`、`points`；`add` 另带 `program`（及 `--on-event` 时的 `events`），`remove` 不带 `program`、固定另带 `still`（仍在仓库外配置里登记着的点）。
 

@@ -308,10 +308,21 @@ impl Client {
         } else {
             &["publish", "--agent-on-change"]
         };
-        match command_json_answer(&self.dir, self.agent.as_deref(), args, paths)? {
-            Ok(val) => Ok(val),
-            Err(refused) => Err(refused.into_error()),
+        let val = command_json_answer(&self.dir, self.agent.as_deref(), args, paths)?
+            .map_err(Refused::into_error)?;
+        // `status` describes the center. A no-op publish does not adopt a
+        // collaborator's edit, so it cannot authorize landing their version.
+        let status = &val["status"];
+        if status["change"]["state"] == "open"
+            && let Some(latest) = status["version"]["commit"].as_str()
+            && val["carried_version"].as_str() != Some(latest)
+        {
+            return Err(Error::new(
+                "changed",
+                "这个改动已有更新版本，请运行 aigit sync 接上它再发布",
+            ));
         }
+        Ok(val)
     }
 
     pub fn status(&self) -> Result<Value> {

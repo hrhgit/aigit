@@ -86,7 +86,7 @@ fn publish_collab_v2(
 }
 
 #[test]
-fn unchanged_publish_cannot_confirm_a_superseded_version() {
+fn unchanged_publish_reports_carried_and_latest_versions_separately() {
     let lab = Lab::new("publish-carried-stale");
     let work = lab.connect("work");
     lab.set_line(&work, "f.txt", 2, "own");
@@ -102,12 +102,19 @@ fn unchanged_publish_cannot_confirm_a_superseded_version() {
     );
     for args in [vec!["publish"], vec!["publish", "--agent-on-change"]] {
         let result = lab.run(&work, &args, &[("AIGIT_NO_RUNNER", "1")], None);
-        assert_eq!(result.json["error"], "changed", "{}", result.out);
-        assert_eq!(result.json["data"]["latest"], peer);
+        assert_eq!(result.code, 0, "{}", result.out);
+        assert!(result.json["published"].is_null());
+        assert_eq!(result.json["carried_version"], first["published"]);
+        assert_eq!(result.json["status"]["version"]["commit"], peer);
     }
     lab.quiet(&work, &["sync"]);
     assert_eq!(lab.read(&work, "g.txt"), "peer\n");
-    assert!(lab.quiet(&work, &["publish"])["published"].is_null());
+    let current = lab.quiet(&work, &["publish"]);
+    assert!(current["published"].is_null());
+    assert_eq!(
+        current["carried_version"],
+        current["status"]["version"]["commit"]
+    );
 }
 
 /// X01: committing only unrelated `g.txt` on the main checkout while an own
