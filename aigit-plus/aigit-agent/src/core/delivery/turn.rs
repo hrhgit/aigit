@@ -11,14 +11,11 @@ use crate::core::run::now;
 use crate::core::state::DirState;
 
 /// Mark the picked todos as handed over and drop finished non-kept notes.
-/// Held for an external receipt, each is also due at the next turn, so a
-/// reply that never got written is handed over again then.
+/// Held for an external receipt, `mark_said` keeps `due_next_turn` set so a
+/// reply that never got written is handed over again at the next turn.
 fn finish_todos(state: &mut DirState, picked: &[usize], ticket: Option<&Ticket>, at: u64) {
     for &i in picked {
         state.mark_said(i, ticket, &[], true, at);
-        if ticket.is_some() {
-            state.inbox.notes[i].due_next_turn = true;
-        }
     }
     state.tidy();
 }

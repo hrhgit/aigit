@@ -368,15 +368,14 @@ impl DirState {
         }
         let old = old.map(|i| self.inbox.notes.remove(i));
         note.since = at;
-        if carry && let Some(o) = &old {
-            note.since = o.since;
-            note.told = keep_in(&o.told, &note.paths);
-            note.due = keep_in(&o.due, &note.paths);
-            if !note.due.is_empty() {
-                note.set_due_tree(o.due_tree().map(str::to_string));
+        if let Some(o) = &old {
+            if carry {
+                note.since = o.since;
+                note.told = keep_in(&o.told, &note.paths);
+                note.said = o.said;
+                note.owner = o.owner.clone();
             }
-            note.said = o.said;
-            note.owner = o.owner.clone();
+            super::select::inherit_replaced_triggers(&mut note, o);
         }
         if note.owner.is_none() {
             note.owner = self.owner_of(&note.paths);
@@ -572,7 +571,7 @@ pub(in crate::core) fn drop_note(note: &mut Note, at: u64) -> bool {
     }
 }
 
-fn keep_in(list: &[String], paths: &[String]) -> Vec<String> {
+pub(super) fn keep_in(list: &[String], paths: &[String]) -> Vec<String> {
     if paths.len() <= 32 || list.len() <= 32 {
         return list.iter().filter(|p| paths.contains(p)).cloned().collect();
     }

@@ -203,7 +203,9 @@ impl Note {
 
 impl DirState {
     /// Note `i` was put in a reply: settled immediately (`ticket: None`), or
-    /// held for the receipt with `mentioned` files kept due and `whole` remembered.
+    /// held for the receipt with retry triggers preserved (`due` for path
+    /// deliveries, `due_next_turn` for whole-todo boundary/turn deliveries)
+    /// and `whole` remembered.
     pub(super) fn mark_said(
         &mut self,
         i: usize,
@@ -222,6 +224,9 @@ impl DirState {
             if w.paths.contains(p) && !w.told.contains(p) && !w.due.contains(p) {
                 w.due.push(p.clone());
             }
+        }
+        if w.todo && whole && mentioned.is_empty() {
+            w.due_next_turn = true;
         }
         match &mut w.pending {
             Some(p) if p.id == ticket.id => {
@@ -367,3 +372,7 @@ pub(crate) fn decide_bound(
 #[cfg(test)]
 #[path = "receipt_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "receipt_inflight_tests.rs"]
+mod inflight_tests;

@@ -9,8 +9,8 @@ use super::note::{CORE, Note};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
-    Audience, add_note, collect_mentioned, compose, is_deliverable, matching_untold_paths,
-    queue_due,
+    Audience, add_note, collect_due_mentioned, compose, is_active, is_deliverable, is_in_flight,
+    matching_untold_paths, record_path_trigger,
 };
 use crate::contract::{HookEvent, Moment, Reply, ReplyCapabilities};
 use crate::core::caught_up::{clear_read_paths, clear_read_ranges};
@@ -64,16 +64,17 @@ pub(in crate::core) fn say_read<'t>(
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
-        if !is_deliverable(state, w, at) || !audience.hears(state, w) {
+        if !is_active(state, w) || !audience.hears(state, w) {
             continue;
         }
+        let in_flight = is_in_flight(state, w, at);
         let at_boundary =
             (commit || event.moment == Moment::SessionStart) && w.from == CORE && w.todo;
         if event.moment == Moment::SessionStart && !(w.todo && (w.due_next_turn || at_boundary)) {
             continue;
         }
         if w.is_unattached_core_note() {
-            if can && add_note(&mut message, w, &[], "") {
+            if !in_flight && can && add_note(&mut message, w, &[], "") {
                 state.mark_said(i, carry.ticket, &[], true, at);
             }
             continue;
@@ -86,11 +87,13 @@ pub(in crate::core) fn say_read<'t>(
                     Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
                 ))
         {
-            deliver_boundary_todo(state, i, carry, at, &mut wait, &mut message);
+            if !in_flight {
+                deliver_boundary_todo(state, i, carry, at, &mut wait, &mut message);
+            }
             continue;
         }
         if peer::is_peer_note(w) {
-            collect_peer_hit(state, i, agent, changed, can, &mut peer_hits);
+            collect_peer_hit(state, i, agent, changed, can, in_flight, &mut peer_hits);
             continue;
         }
         deliver_path_note(
@@ -101,6 +104,7 @@ pub(in crate::core) fn say_read<'t>(
             read,
             read_ranges,
             carry,
+            in_flight,
             at,
             &mut wait,
             &mut message,
@@ -137,6 +141,39 @@ fn deliver_boundary_todo(
     }
 }
 
+fn apply_read_clears(
+    note: &mut Note,
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
+    changed: &[String],
+    in_flight: bool,
+) {
+    if !note.read_clears {
+        return;
+    }
+    if !in_flight {
+        if !read.is_empty() {
+            clear_read_paths(note, read, changed);
+        }
+        if !read_ranges.is_empty() {
+            clear_read_ranges(note, read_ranges, changed);
+        }
+        return;
+    }
+    // While a receipt is in flight, avoid mutating `text` (partial read ranges)
+    // or clearing paths currently held by the pending receipt, so the pending
+    // fingerprint and confirmation remain valid; full reads of other paths can
+    // still clear silently.
+    if read.is_empty() || note.pending.as_ref().is_some_and(|p| p.whole) {
+        return;
+    }
+    let mut skip = changed.to_vec();
+    if let Some(pending) = &note.pending {
+        skip.extend(pending.told.iter().cloned());
+    }
+    clear_read_paths(note, read, &skip);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver_path_note(
     state: &mut DirState,
@@ -146,40 +183,32 @@ fn deliver_path_note(
     read: &[String],
     read_ranges: &[(String, usize, usize)],
     carry: Carry<'_>,
+    in_flight: bool,
     at: u64,
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
 ) {
-    let read_clears = state.inbox.notes[i].read_clears;
-    if read_clears && !read.is_empty() {
-        clear_read_paths(&mut state.inbox.notes[i], read, changed);
-    }
-    if read_clears && !read_ranges.is_empty() {
-        clear_read_ranges(&mut state.inbox.notes[i], read_ranges, changed);
-    }
-    let hit_changed = matching_untold_paths(&state.inbox.notes[i], changed);
-    if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
+    apply_read_clears(
+        &mut state.inbox.notes[i],
+        read,
+        read_ranges,
+        changed,
+        in_flight,
+    );
+    if !record_path_trigger(state, i, changed) || in_flight {
         return;
-    }
-    if !hit_changed.is_empty() {
-        let tree = state.repo.version_tree.clone();
-        if state.inbox.notes[i].premise.is_some() || tree.is_some() {
-            state.inbox.notes[i].set_due_tree(tree);
-        }
     }
     state.inbox.notes[i]
         .owner
         .get_or_insert_with(|| agent.to_string());
     if !carry.replies.context {
-        queue_due(&mut state.inbox.notes[i], hit_changed);
         return;
     }
     let PremiseDelivery::Ready(suffix) = check_premise(state, &state.inbox.notes[i], wait, at)
     else {
-        queue_due(&mut state.inbox.notes[i], hit_changed);
         return;
     };
-    let mentioned = collect_mentioned(&state.inbox.notes[i], &hit_changed);
+    let mentioned = collect_due_mentioned(&state.inbox.notes[i]);
     if mentioned.is_empty() || !add_note(message, &state.inbox.notes[i], &mentioned, suffix) {
         return;
     }
@@ -193,19 +222,18 @@ fn collect_peer_hit(
     agent: &str,
     changed: &[String],
     carry: bool,
+    in_flight: bool,
     peer_hits: &mut Vec<(usize, Vec<String>)>,
 ) {
-    let hit_changed = matching_untold_paths(&state.inbox.notes[i], changed);
-    if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
+    if !record_path_trigger(state, i, changed) || in_flight {
         return;
     }
     let w = &mut state.inbox.notes[i];
     w.owner.get_or_insert_with(|| agent.to_string());
     if !carry {
-        queue_due(w, hit_changed);
         return;
     }
-    let mentioned = collect_mentioned(w, &hit_changed);
+    let mentioned = collect_due_mentioned(w);
     if !mentioned.is_empty() {
         peer_hits.push((i, mentioned));
     }
