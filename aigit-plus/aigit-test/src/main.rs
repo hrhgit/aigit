@@ -142,6 +142,8 @@ fn render_run_text(r: &RunReport) -> String {
     let commit = r.commit.as_deref().map(short_id).unwrap_or("无");
     let head = if r.passed {
         format!("aigit-test：主干 {commit} 测试通过")
+    } else if let Some(notice) = &r.notice {
+        format!("aigit-test：主干 {commit} 待复核（{notice}）")
     } else {
         format!("aigit-test：主干 {commit} 测试失败")
     };

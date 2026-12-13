@@ -469,3 +469,76 @@ fn foreground_and_worker_do_not_inherit_the_callers_session() {
         assert_eq!(st["last_passed"], main, "background={background}: {st}");
     }
 }
+
+#[test]
+fn parallel_foreground_run_reloads_config_after_lock_without_overwriting_failure() {
+    let lab = Lab::new("parallel-config-reload");
+    let gate = lab.root.join("gate");
+    let started = lab.root.join("started");
+    let slow_a = format!(
+        "if [ ! -f '{s}' ]; then \
+           touch '{s}'; \
+           n=0; while [ ! -f '{g}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; \
+         fi",
+        s = started.display(),
+        g = gate.display(),
+    );
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.cmd", &slow_a]);
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.paths", "a/**"]);
+    let main = lab.main();
+
+    // Background worker acquires worker.lock and blocks inside slow block `a`.
+    let ev = format!(
+        "{{\"seq\":1,\"time\":1,\"kind\":\"landed\",\"change\":\"x\",\"data\":{{\"main\":\"{main}\"}}}}\n"
+    );
+    let (woke, _) = lab.call_on_event(&ev);
+    assert_eq!(woke.code, 0, "{} {}", woke.out, woke.err);
+    lab.wait_until("worker enters slow block a", || started.exists());
+
+    // Start foreground `aigit test run` while worker holds worker.lock: it must
+    // reload config after acquiring the lock rather than running stale pre-lock config.
+    let fg_res = std::thread::scope(|s| {
+        let fg = s.spawn(|| lab.test_cmd(&["run", "--json"]));
+        // Give foreground `run` time to load initial config and block on worker.lock.
+        std::thread::sleep(Duration::from_millis(250));
+        // Mutate config while main stays unchanged: add failing block `b`.
+        lab.git(
+            &lab.repo(),
+            &["config", "aigit-test.block.b.cmd", "echo bfail >&2; exit 1"],
+        );
+        lab.git(&lab.repo(), &["config", "aigit-test.block.b.paths", "b/**"]);
+        fs::write(&gate, "go").unwrap();
+        fg.join().expect("foreground run thread")
+    });
+
+    assert_eq!(
+        fg_res.code, 1,
+        "must fail under new config: {} {}",
+        fg_res.out, fg_res.err
+    );
+    assert_eq!(fg_res.json["passed"], false, "{}", fg_res.out);
+    let st = lab.test_status();
+    assert!(
+        st["failures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| f["block"] == "b"),
+        "failing block b must not be pruned by stale foreground config: {st}"
+    );
+    let note = lab.git(&lab.repo(), &["notes", "--ref", "aigit", "show", &main]);
+    assert!(
+        note.trim_end().ends_with("tests: fail\n- b：失败"),
+        "stale foreground worker must not overwrite tests: fail with tests: pass:\n{note}"
+    );
+
+    // Control: fixing block `b` in config on the same main turns the note back to pass.
+    lab.git(&lab.repo(), &["config", "aigit-test.block.b.cmd", "true"]);
+    let fixed = lab.test_run(false);
+    assert_eq!(fixed["passed"], true, "{fixed}");
+    let note_after = lab.git(&lab.repo(), &["notes", "--ref", "aigit", "show", &main]);
+    assert!(
+        note_after.trim_end().ends_with("tests: pass (b)"),
+        "{note_after}"
+    );
+}

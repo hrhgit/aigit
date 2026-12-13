@@ -25,6 +25,7 @@
 
 use crate::Result;
 use crate::config::{Config, Mode, TestUnit};
+use crate::engine::RunOpts;
 use crate::git::Repo;
 use crate::hash::{push_field, sha256_hex};
 use crate::state::{BlockRecord, StateDb};
@@ -45,6 +46,7 @@ pub(crate) const META_PART_TESTED: &str = "part_tested";
 pub struct Evidence {
     defs: BTreeMap<String, String>,
     recorded: BTreeMap<String, String>,
+    prev_unverified: BTreeSet<String>,
     mode: Mode,
     /// Units run only to recheck a failure: a time-out there concludes nothing.
     pub rechecks: BTreeSet<String>,
@@ -52,11 +54,7 @@ pub struct Evidence {
 
 impl Evidence {
     pub fn load(db: &StateDb, config: &Config) -> Result<Self> {
-        let defs = config
-            .units()
-            .iter()
-            .map(|u| (u.key.clone(), unit_def(config, u)))
-            .collect();
+        let defs = config_unit_defs(config);
         let mut stmt = db.conn().prepare("SELECT block_key, def FROM unit_defs")?;
         let recorded = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -64,6 +62,7 @@ impl Evidence {
         Ok(Self {
             defs,
             recorded,
+            prev_unverified: unverified(db)?,
             mode: config.mode,
             rechecks: BTreeSet::new(),
         })
@@ -87,17 +86,32 @@ impl Evidence {
 
     /// The whole configuration's fingerprint: a round is due when it changed.
     pub fn config_def(&self) -> String {
-        let mut buf = Vec::new();
-        push_field(&mut buf, self.mode.as_str());
-        for (key, def) in &self.defs {
-            push_field(&mut buf, key);
-            push_field(&mut buf, def);
-        }
-        sha256_hex(&buf)
+        hash_config_def(self.mode, &self.defs)
     }
 
-    /// Add to `units` what this round must also run: a stale whole-tree
-    /// failure first, then units the mode needs that lack standing evidence.
+    /// True when a one-off `--all` run executes only `@all` under `mode=part`
+    /// while named blocks have not yet been settled on `main`.
+    pub fn part_unsettled(
+        &self,
+        config: &Config,
+        part_tested: Option<&str>,
+        main: &str,
+        force_all: bool,
+    ) -> bool {
+        if !(force_all && config.mode == Mode::Part && config.suite_only(force_all)) {
+            return false;
+        }
+        part_tested != Some(main)
+            || config
+                .all_blocks(false)
+                .iter()
+                .any(|u| self.missing(&u.key))
+    }
+
+    /// Add to `units` what this round must also run: a stale whole-tree or
+    /// previously unverified failure, units required by `--fresh`, and units
+    /// the mode needs that lack standing evidence.
+    #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &mut self,
         repo: &Repo,
@@ -105,22 +119,47 @@ impl Evidence {
         existing: &BTreeMap<String, BlockRecord>,
         units: &mut Vec<TestUnit>,
         main: &str,
-        force_all: bool,
+        opts: RunOpts,
+        cold_start: bool,
     ) -> Result<()> {
-        let mut needed = config.required(force_all);
+        let mut needed = config.required(opts.force_all);
+        if cold_start && config.auto_blocks && !config.suite_only(opts.force_all) {
+            for u in &mut needed {
+                if u.key != "@all" {
+                    u.whole_tree = true;
+                }
+            }
+        }
         let suite_unsettled = existing.get("@all").is_some_and(|r| r.state != "ok");
         if suite_unsettled && let Some(suite) = config.suite() {
             needed.insert(0, suite);
         }
         for unit in needed {
-            if units.iter().any(|u| u.key == unit.key) {
-                continue;
-            }
+            let already_planned = units.iter().any(|u| u.key == unit.key);
             let Some(rec) = existing.get(&unit.key).filter(|_| !self.missing(&unit.key)) else {
-                units.push(unit);
+                if !already_planned {
+                    units.push(unit);
+                }
                 continue;
             };
-            if rec.state != "ok" && unit.whole_tree && tree_changed(repo, rec, main)? {
+            let failing = rec.state != "ok";
+            if already_planned {
+                if failing {
+                    self.rechecks.insert(unit.key.clone());
+                }
+                continue;
+            }
+            if opts.fresh {
+                if failing {
+                    self.rechecks.insert(unit.key.clone());
+                }
+                units.push(unit);
+                continue;
+            }
+            if failing
+                && (self.prev_unverified.contains(&unit.key)
+                    || (unit.whole_tree && tree_changed(repo, rec, main)?))
+            {
                 self.rechecks.insert(unit.key.clone());
                 units.push(unit);
             }
@@ -134,12 +173,13 @@ impl Evidence {
         config: &Config,
         existing: &BTreeMap<String, BlockRecord>,
         evaluated: &[TestUnit],
+        cold_start: bool,
     ) -> Vec<TestUnit> {
         let unsettled = |u: &TestUnit| {
             !evaluated.iter().any(|e| e.key == u.key) && !no_failure(existing.get(&u.key))
         };
         let units: Vec<TestUnit> = config
-            .all_blocks(false)
+            .all_blocks(cold_start && config.auto_blocks)
             .into_iter()
             .filter(unsettled)
             .collect();
@@ -148,15 +188,44 @@ impl Evidence {
     }
 }
 
+fn config_unit_defs(config: &Config) -> BTreeMap<String, String> {
+    config
+        .units()
+        .iter()
+        .map(|u| (u.key.clone(), unit_def(config, u)))
+        .collect()
+}
+
+fn hash_config_def(mode: Mode, defs: &BTreeMap<String, String>) -> String {
+    let mut buf = Vec::new();
+    push_field(&mut buf, mode.as_str());
+    for (key, def) in defs {
+        push_field(&mut buf, key);
+        push_field(&mut buf, def);
+    }
+    sha256_hex(&buf)
+}
+
+/// Fingerprint of `config` without opening `state.db`.
+pub(crate) fn config_def_for(config: &Config) -> String {
+    hash_config_def(config.mode, &config_unit_defs(config))
+}
+
 /// Whether a block has no failure of its own on record.
 fn no_failure(rec: Option<&BlockRecord>) -> bool {
     rec.is_none_or(|r| r.state == "ok")
 }
 
-/// Whether a round is due for `main`: it was not tested yet, or the
-/// configuration changed since the last round.
+/// Whether a round is due for `main`: it was not tested yet, a `part` round
+/// has not yet settled `main`, or the configuration changed since the last round.
 pub fn round_due(db: &StateDb, config: &Config, main: &str) -> Result<bool> {
     if db.get_meta("last_tested")?.as_deref() != Some(main) {
+        return Ok(true);
+    }
+    if config.mode == Mode::Part
+        && !config.blocks.is_empty()
+        && db.get_meta(META_PART_TESTED)?.as_deref() != Some(main)
+    {
         return Ok(true);
     }
     let ev = Evidence::load(db, config)?;

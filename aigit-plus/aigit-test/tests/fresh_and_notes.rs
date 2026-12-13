@@ -423,3 +423,98 @@ fn interrupted_note_flush_recovers_on_worker_restart_and_hides_old_fail() {
         "recovered pass note must replace older fail in status:\n{after}"
     );
 }
+
+fn assert_fresh_in_part_mode_reruns_named_blocks_with_suite() {
+    let lab = Lab::new("fresh-part-with-suite");
+    let verdict = lab.root.join("verdict-a");
+    let runs_a = lab.root.join("runs-a");
+    let runs_b = lab.root.join("runs-b");
+    fs::write(&verdict, "pass\n").unwrap();
+    let cmd_a = format!(
+        "echo run >> '{}'; if grep -q fail '{}'; then echo afail >&2; exit 1; fi",
+        runs_a.display(),
+        verdict.display()
+    );
+    let cmd_b = format!("echo run >> '{}'", runs_b.display());
+    lab.git(&lab.repo(), &["config", "aigit-test.cmd", "true"]);
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.cmd", &cmd_a]);
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.paths", "a/**"]);
+    lab.git(&lab.repo(), &["config", "aigit-test.block.b.cmd", &cmd_b]);
+    lab.git(&lab.repo(), &["config", "aigit-test.block.b.paths", "b/**"]);
+    let main = lab.main();
+
+    assert_eq!(lab.test_run(false)["passed"], true);
+    let count = |p: &std::path::Path| fs::read_to_string(p).unwrap_or_default().lines().count();
+    assert_eq!((count(&runs_a), count(&runs_b)), (1, 1));
+
+    // External failure on the same main: `--fresh` must rerun named blocks `a` and `b`
+    // rather than only running `@all` and emitting a false `tests: pass`.
+    fs::write(&verdict, "fail\n").unwrap();
+    let r_fail = lab.test_run_args(&["run", "--fresh", "--json"]);
+    assert_eq!(r_fail["passed"], false, "{r_fail}");
+    assert_eq!((count(&runs_a), count(&runs_b)), (2, 2));
+    assert!(
+        note(&lab, &main).ends_with("tests: fail\n- a：失败"),
+        "{}",
+        note(&lab, &main)
+    );
+
+    // Control: once external issue clears, `--fresh` reruns all blocks and restores `tests: pass`.
+    fs::write(&verdict, "pass\n").unwrap();
+    let r_pass = lab.test_run_args(&["run", "--fresh", "--json"]);
+    assert_eq!(r_pass["passed"], true, "{r_pass}");
+    assert_eq!((count(&runs_a), count(&runs_b)), (3, 3));
+    assert!(
+        note(&lab, &main).contains("tests: pass"),
+        "{}",
+        note(&lab, &main)
+    );
+}
+
+fn assert_cold_auto_blocks_switch_never_caches_empty_key() {
+    let lab = Lab::new("cold-auto-empty-key");
+    let repo = lab.repo();
+    let check_a = "if grep -q bad a/file.txt; then echo afail >&2; exit 1; fi";
+    // Pathless named block `a` + scoped block `b`, without `aigit-readfs` (cold start).
+    lab.git(&repo, &["config", "aigit-test.block.a.cmd", check_a]);
+    lab.git(&repo, &["config", "aigit-test.block.b.cmd", "true"]);
+    lab.git(&repo, &["config", "aigit-test.block.b.paths", "b/**"]);
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    // Enable `autoBlocks` on the SAME main (no read sets exist): `a` must cache on whole tree,
+    // NEVER under an empty dependency set key.
+    lab.git(&repo, &["config", "aigit-test.autoBlocks", "true"]);
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    // Temporarily remove `block.a`, land broken `a/file.txt` on `c1`, then re-add `block.a` on `c1`:
+    // `ev.plan` evaluates `block.a` on `c1` and must NOT hit `c0`'s pass cache!
+    lab.git(&repo, &["config", "--remove-section", "aigit-test.block.a"]);
+    let w = lab.connect("w");
+    let c1 = lab.land_file(&w, "a/file.txt", "bad\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    lab.git(&repo, &["config", "aigit-test.block.a.cmd", check_a]);
+    let r = lab.test_run(false);
+    assert_eq!(
+        r["passed"], false,
+        "cold-start auto block hit stale empty cache: {r}"
+    );
+    assert_eq!(r["units"][0]["cached"], false, "{r}");
+    assert!(
+        note(&lab, &c1).ends_with("tests: fail\n- a：失败"),
+        "{}",
+        note(&lab, &c1)
+    );
+
+    // Control: fixing `a/file.txt` passes cleanly.
+    let c2 = lab.land_file(&w, "a/file.txt", "ok\n");
+    let r2 = lab.test_run(false);
+    assert_eq!(r2["passed"], true, "{r2}");
+    assert!(note(&lab, &c2).starts_with("tests: pass"));
+}
+
+#[test]
+fn fresh_reruns_named_blocks_with_suite_and_cold_auto_blocks_avoid_empty_cache() {
+    assert_fresh_in_part_mode_reruns_named_blocks_with_suite();
+    assert_cold_auto_blocks_switch_never_caches_empty_key();
+}

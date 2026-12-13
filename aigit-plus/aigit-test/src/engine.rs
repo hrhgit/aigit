@@ -65,8 +65,12 @@ pub(crate) struct RoundBase {
     pub pruned_keys: BTreeSet<String>,
     pub main: String,
     pub is_new_commit: bool,
+    /// True when `main` has not yet been settled by a `part` round.
+    pub is_new_part_commit: bool,
     /// `--all` / `mode=all` with named blocks: only the suite command is verified.
     pub suite_only: bool,
+    /// One-off `--all` under `mode=part` while named blocks remain unsettled on `main`.
+    pub part_unsettled: bool,
 }
 
 /// Evaluate `main_commit` according to `config` (or full suite when `force_all`),
@@ -96,15 +100,19 @@ pub fn test_commit(
         .filter(|k| !config.has_unit_key(k))
         .cloned()
         .collect();
+    let mut ev = Evidence::load(db, config)?;
+    let part_unsettled =
+        ev.part_unsettled(config, part_tested.as_deref(), main_commit, opts.force_all);
     let base = RoundBase {
         existing,
         pruned_keys,
         main: main_commit.to_string(),
         is_new_commit: last_tested.as_deref() != Some(main_commit),
+        is_new_part_commit: part_tested.as_deref() != Some(main_commit),
         suite_only: config.suite_only(opts.force_all),
+        part_unsettled,
     };
 
-    let mut ev = Evidence::load(db, config)?;
     let mut ctx = EvalCtx::new(repo, db, config, main_commit);
     ctx.fresh = opts.fresh;
     let (mut units, clean_refresh, cold_start) = auto::select_units(
@@ -120,7 +128,8 @@ pub fn test_commit(
         &base.existing,
         &mut units,
         main_commit,
-        opts.force_all,
+        opts,
+        cold_start,
     )?;
     if clean_refresh {
         repo.clean_test_dir(&config.dir)?;
@@ -128,7 +137,7 @@ pub fn test_commit(
         ctx.clean = true;
     }
     let told = mark_checking_if_new(repo, &base.existing, base.is_new_commit);
-    let mut round = match run_units(&mut ctx, &mut ev, &base, &mut units) {
+    let mut round = match run_units(&mut ctx, &mut ev, &base, &mut units, cold_start) {
         Ok(res) => res,
         Err(e) => {
             deliver::release_checking_on_error(repo, db, config, &told, last_tested.as_deref());
@@ -155,6 +164,7 @@ pub fn test_commit(
         last_tested.as_deref(),
         main_commit,
         round.passed,
+        round.notice,
         round.summaries,
         note,
     )
@@ -165,6 +175,7 @@ fn finish_report(
     last_tested: Option<&str>,
     main_commit: &str,
     passed: bool,
+    notice: Option<String>,
     summaries: Vec<UnitSummary>,
     note: Option<String>,
 ) -> Result<RunReport> {
@@ -180,7 +191,7 @@ fn finish_report(
     Ok(RunReport {
         ok: true,
         skipped: false,
-        notice: None,
+        notice,
         commit: Some(main_commit.to_string()),
         passed,
         units: summaries,
@@ -248,13 +259,14 @@ fn run_units(
     ev: &mut Evidence,
     base: &RoundBase,
     units: &mut Vec<TestUnit>,
+    cold_start: bool,
 ) -> Result<RoundPlan> {
     let mut round = RoundPlan::default();
     for unit in units.iter() {
         eval_unit(ctx, ev, base, unit, &mut round)?;
     }
     if round.full_cmd_passed && !base.suite_only {
-        let extra = ev.after_suite_pass(ctx.config, &base.existing, units);
+        let extra = ev.after_suite_pass(ctx.config, &base.existing, units, cold_start);
         for unit in &extra {
             eval_unit(ctx, ev, base, unit, &mut round)?;
         }
@@ -271,14 +283,15 @@ fn eval_unit(
     unit: &TestUnit,
     round: &mut RoundPlan,
 ) -> Result<()> {
-    let eval = ctx.eval(unit, &base.main, "testing", true)?;
+    let is_recheck = ev.rechecks.contains(&unit.key);
+    let eval = ctx.eval_checked(unit, &base.main, "testing", true, is_recheck)?;
     let mut prev = base
         .existing
         .get(&unit.key)
         .cloned()
         .unwrap_or_else(|| BlockRecord::new_ok(unit.key.clone(), unit.name.clone()));
     let report_error = eval.outcome.report_error.clone();
-    if ev.rechecks.contains(&unit.key) && eval.outcome.timed_out {
+    if is_recheck && eval.outcome.timed_out {
         // A recheck that timed out concludes nothing: the record stays as it
         // was, and the time-out is not kept, so the next round runs it again.
         let _ = ctx.db.delete_cache(&ctx.cache_key(unit, &base.main)?);

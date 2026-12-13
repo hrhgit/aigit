@@ -426,3 +426,162 @@ fn suite_only_rounds_leave_named_blocks_to_the_next_part_round() {
     assert!(failure(&lab.test_status(), "a").is_some());
     assert_eq!(lab.test_run(false)["passed"], false);
 }
+
+#[test]
+fn suite_only_all_flag_never_overwrites_named_failure_or_skips_part_worker() {
+    let lab = Lab::new("evidence-all-no-false-pass");
+    config(&lab, "aigit-test.cmd", &counted(&lab, "all", "true"));
+    let check_a = "if grep -q bad a/file.txt; then echo afail >&2; exit 1; fi";
+    config(&lab, "aigit-test.block.a.cmd", &counted(&lab, "a", check_a));
+    config(&lab, "aigit-test.block.a.paths", "a/**");
+    config(&lab, "aigit-test.block.b.cmd", &counted(&lab, "b", "true"));
+    config(&lab, "aigit-test.block.b.paths", "b/**");
+    let c0 = lab.main();
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    // 1) Block `a` fails on `c1`; `run --all` on `c1` must NOT write `tests: pass` or bump `last_passed`.
+    let w = lab.connect("w");
+    let c1 = lab.land_file(&w, "a/file.txt", "bad\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    assert!(note(&lab, &c1).starts_with("tests: fail"));
+
+    let r_all_c1 = lab.test_run(true);
+    assert_eq!(r_all_c1["passed"], false, "{r_all_c1}");
+    assert_eq!(r_all_c1["units"].as_array().unwrap().len(), 1, "{r_all_c1}");
+    assert_eq!(lab.test_status()["last_passed"], c0.as_str());
+    let n1 = note(&lab, &c1);
+    assert!(!n1.contains("tests: pass"), "c1 fail overwritten:\n{n1}");
+
+    // 2) `c2` touches `b/` while `a` is still broken; `run --all` leaves `a` unverified,
+    //    must NOT write `tests: pass` on `c2`, and `_worker` must still settle `part` on `c2`.
+    let c2 = lab.land_file(&w, "b/file.txt", "v2\n");
+    let r_all_c2 = lab.test_run(true);
+    assert_eq!(r_all_c2["passed"], false, "{r_all_c2}");
+    assert!(
+        !has_note(&lab, &c2),
+        "unverified failure must not write pass/fail note on c2"
+    );
+    assert_eq!(lab.test_status()["last_passed"], c0.as_str());
+    let st2 = lab.test_status();
+    assert_eq!(failure(&st2, "a").unwrap()["unverified"], true, "{st2}");
+    assert_eq!(lab.test_cmd(&["_worker"]).code, 0);
+    assert!(
+        note(&lab, &c2).starts_with("tests: fail"),
+        "{}",
+        note(&lab, &c2)
+    );
+
+    // 3) Control: fixing `a` on `c3` passes in `part`, and `run --all` on settled `c3` passes.
+    let c3 = lab.land_file(&w, "a/file.txt", "ok\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert_eq!(lab.test_run(true)["passed"], true);
+    assert_eq!(lab.test_status()["last_passed"], c3.as_str());
+    assert!(note(&lab, &c3).starts_with("tests: pass"));
+
+    // 4) Break `a` on `c4` and run `--all` BEFORE `part`: must NOT emit `tests: pass` on `c4`,
+    //    and `_worker` must still run `part` and catch `a` failing on `c4`.
+    let c4 = lab.land_file(&w, "a/file.txt", "bad-again\n");
+    let r_all_c4 = lab.test_run(true);
+    assert_eq!(r_all_c4["passed"], false, "{r_all_c4}");
+    assert!(
+        !has_note(&lab, &c4),
+        "unsettled part main must not get tests: pass"
+    );
+    assert_eq!(lab.test_status()["last_passed"], c3.as_str());
+    assert_eq!(lab.test_cmd(&["_worker"]).code, 0);
+    let st4 = lab.test_status();
+    assert_eq!(
+        failure(&st4, "a").unwrap()["culprit"]["commit"],
+        c4.as_str(),
+        "{st4}"
+    );
+    assert!(
+        note(&lab, &c4).starts_with("tests: fail"),
+        "{}",
+        note(&lab, &c4)
+    );
+}
+
+#[test]
+fn named_block_recheck_timeout_reruns_on_next_round_and_preserves_failure() {
+    let lab = Lab::new("evidence-named-recheck-timeout");
+    let hang = lab.root.join("hang-b");
+    let check_b = format!(
+        "if [ -f '{}' ]; then sleep 30; fi; \
+         if grep -q bad b/file.txt && ! grep -q fix-b global.cfg; then echo bfail >&2; exit 1; fi",
+        hang.display()
+    );
+    config(&lab, "aigit-test.cmd", &counted(&lab, "all", "true"));
+    config(&lab, "aigit-test.block.a.cmd", &counted(&lab, "a", "true"));
+    config(&lab, "aigit-test.block.a.paths", "a/**");
+    config(
+        &lab,
+        "aigit-test.block.b.cmd",
+        &counted(&lab, "b", &check_b),
+    );
+    config(&lab, "aigit-test.block.b.paths", "b/**");
+    config(&lab, "aigit-test.global", "global.cfg");
+    config(&lab, "aigit-test.timeout", "2");
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    // 1) Break `b` on `c1`, then fix via `global.cfg` on `c2` while `b` hangs during `after_suite_pass`.
+    let w = lab.connect("w");
+    let c1 = lab.land_file(&w, "b/file.txt", "bad\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    fs::write(&hang, "").unwrap();
+    let c2 = lab.land_file(&w, "global.cfg", "fix-b\n");
+    let r_to = lab.test_cmd(&["run", "--json"]);
+    assert_eq!(r_to.code, 2, "{} {}", r_to.out, r_to.err);
+    assert_eq!(unit(&r_to.json, "b")["unverified"], true, "{}", r_to.out);
+    assert!(!has_note(&lab, &c2));
+
+    // Remove hang: next manual run on the SAME main `c2` MUST recheck `b` and see it pass.
+    fs::remove_file(&hang).unwrap();
+    let r_ok = lab.test_run(false);
+    assert_eq!(r_ok["passed"], true, "{r_ok}");
+    assert_eq!(unit(&r_ok, "b")["state"], "pass", "{r_ok}");
+    assert_eq!(unit(&r_ok, "b")["cached"], false, "{r_ok}");
+    assert!(lab.test_status()["failures"].as_array().unwrap().is_empty());
+    assert!(
+        note(&lab, &c2).starts_with("tests: pass"),
+        "{}",
+        note(&lab, &c2)
+    );
+    assert!(note(&lab, &c1).starts_with("tests: fail"));
+
+    // 2) Break `b` on `c3`, then fix `b/file.txt` directly on `c4` while `b` hangs:
+    //    `select_units` picks `b` directly, yet timeout must still keep `c3`'s
+    //    failure intact without caching timeout, and recheck cleanly on the next run.
+    lab.land_file(&w, "b/file.txt", "ok\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
+    lab.land_file(&w, "global.cfg", "v1\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
+    let c3 = lab.land_file(&w, "b/file.txt", "bad2\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    fs::write(&hang, "").unwrap();
+    let c4 = lab.land_file(&w, "b/file.txt", "fixed2\n");
+    let r_to2 = lab.test_cmd(&["run", "--json"]);
+    assert_eq!(r_to2.code, 2, "{} {}", r_to2.out, r_to2.err);
+    assert_eq!(unit(&r_to2.json, "b")["unverified"], true, "{}", r_to2.out);
+    let st_mid = lab.test_status();
+    let fb = failure(&st_mid, "b").unwrap_or_else(|| panic!("{st_mid}"));
+    assert_eq!(fb["unverified"], true, "{st_mid}");
+    assert_eq!(fb["since_commit"], c3.as_str(), "{st_mid}");
+    assert_eq!(fb["subsequent_failures"], 0, "{st_mid}");
+    assert_eq!(
+        fb["timed_out"], false,
+        "must preserve original failure reason: {st_mid}"
+    );
+    assert!(
+        fb["output_tail"].as_str().unwrap_or("").contains("bfail"),
+        "{st_mid}"
+    );
+    assert!(!has_note(&lab, &c4));
+
+    fs::remove_file(&hang).unwrap();
+    let r_ok2 = lab.test_run(false);
+    assert_eq!(r_ok2["passed"], true, "{r_ok2}");
+    assert_eq!(unit(&r_ok2, "b")["state"], "pass", "{r_ok2}");
+    assert_eq!(unit(&r_ok2, "b")["cached"], false, "{r_ok2}");
+    assert!(note(&lab, &c4).starts_with("tests: pass"));
+}

@@ -136,29 +136,68 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
     }
 }
 
-/// Foreground `aigit test run [--all]`: waits for any active worker, tests latest main, returns.
-pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
-    let force_all = opts.force_all;
-    let config = Config::load(repo)?;
-    let skipped = if !config.is_configured() {
+fn skip_notice(config: &Config, force_all: bool) -> Option<&'static str> {
+    if !config.is_configured() {
         Some("没有配测试命令")
     } else if !force_all && config.mode == Mode::Off {
         Some("aigit-test.mode 为 off，未运行测试（可用 --all 强制整套跑）")
     } else {
         None
+    }
+}
+
+fn skipped_report(repo: &Repo, notice: &str) -> Result<RunReport> {
+    Ok(RunReport {
+        ok: true,
+        skipped: true,
+        notice: Some(notice.to_string()),
+        commit: repo.main_commit()?,
+        passed: true,
+        units: vec![],
+        note: None,
+    })
+}
+
+fn should_wake_worker(
+    repo: &Repo,
+    ran_config: &Config,
+    main: &str,
+    force_all: bool,
+    run_ok: bool,
+) -> bool {
+    let Ok(Some(latest)) = untested_commit_readonly(repo) else {
+        return false;
     };
-    if let Some(notice) = skipped {
-        return Ok(RunReport {
-            ok: true,
-            skipped: true,
-            notice: Some(notice.to_string()),
-            commit: repo.main_commit()?,
-            passed: true,
-            units: vec![],
-            note: None,
-        });
+    if latest != main {
+        return true;
+    }
+    if !run_ok {
+        return false;
+    }
+    let config_changed = Config::load(repo)
+        .is_ok_and(|now| evidence::config_def_for(&now) != evidence::config_def_for(ran_config));
+    if config_changed {
+        return true;
+    }
+    force_all
+        && repo
+            .check_points(crate::NAME, &[crate::Point::OnEvent], "aigit test install")
+            .is_ok_and(|r| r.complete)
+}
+
+/// Foreground `aigit test run [--all]`: waits for any active worker, tests latest main, returns.
+pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
+    let force_all = opts.force_all;
+    if let Some(notice) = skip_notice(&Config::load(repo)?, force_all) {
+        return skipped_report(repo, notice);
     }
     let lock = WorkerLock::acquire_blocking(&repo.state_dir)?;
+    // Reload config inside `worker.lock` so a run that waited behind another
+    // worker never executes stale pre-lock config or prunes newly added blocks.
+    let config = Config::load(repo)?;
+    if let Some(notice) = skip_notice(&config, force_all) {
+        return skipped_report(repo, notice);
+    }
     let Some(main) = repo.main_commit()? else {
         return err(
             "no_main",
@@ -171,10 +210,11 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
     let _ = db.clear_running();
     drop(db);
     drop(lock);
-    // Wake the background worker only if a newer landing reached main while
-    // we held the lock; never immediately re-spawn `_worker` for the exact
-    // commit whose foreground run just errored.
-    if matches!(untested_commit_readonly(repo), Ok(Some(latest)) if latest != main) {
+    // Wake the background worker if a newer landing arrived while we held the
+    // lock, or if a successful run saw a concurrent config change / unsettled
+    // `part` main under `--all`; never immediately re-spawn `_worker` for the
+    // exact commit whose foreground run just errored.
+    if should_wake_worker(repo, &config, &main, force_all, res.is_ok()) {
         let _ = spawn_worker(repo);
     }
     res

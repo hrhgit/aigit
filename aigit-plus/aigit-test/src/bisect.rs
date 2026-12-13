@@ -37,6 +37,8 @@ pub struct EvalCtx<'a> {
     ls_trees: HashMap<String, Vec<TreeEntry>>,
     /// Snapshot of stored `read_sets` per block key, stable for the whole round.
     reads_cache: HashMap<String, Touched>,
+    /// Whether each named block lacks a recorded passing read set (cold start).
+    cold_blocks: HashMap<String, bool>,
     /// Per-commit dependency graphs shared by selection, cache keys, and coverage.
     graphs: GraphCache<'a>,
     /// `aigit-readfs`, once looked for: `Some(None)` when it is off, not
@@ -82,6 +84,7 @@ impl<'a> EvalCtx<'a> {
             root_trees: HashMap::new(),
             ls_trees: HashMap::new(),
             reads_cache: HashMap::new(),
+            cold_blocks: HashMap::new(),
             graphs: GraphCache::new(repo),
             readfs: None,
             readfs_transient_err: false,
@@ -118,6 +121,25 @@ impl<'a> EvalCtx<'a> {
         self.graphs.reached_in_package(commit, seeds)
     }
 
+    /// Whether `block_key` lacks a recorded read set (auto-blocks cold start).
+    fn is_cold_block(&mut self, block_key: &str) -> Result<bool> {
+        if let Some(&cold) = self.cold_blocks.get(block_key) {
+            return Ok(cold);
+        }
+        let has_stamp = self
+            .db
+            .get_block(block_key)?
+            .is_some_and(|b| b.read_set_at.is_some());
+        let cold = if has_stamp {
+            false
+        } else {
+            let reads = self.block_reads(block_key)?;
+            reads.seen.is_empty() && reads.missing.is_empty()
+        };
+        self.cold_blocks.insert(block_key.to_string(), cold);
+        Ok(cold)
+    }
+
     /// What the outcome of `unit` on `commit` depends on: its command and
     /// either the whole tree, manual `paths + globals`, or auto-block
     /// dependencies (`paths ∪ globals ∪ read_sets ∪ graph`) plus `missing` presence.
@@ -133,7 +155,9 @@ impl<'a> EvalCtx<'a> {
                 push_field(&mut buf, pat);
             }
         }
-        if unit.whole_tree {
+        let whole_tree = unit.whole_tree
+            || (self.config.auto_blocks && unit.key != "@all" && self.is_cold_block(&unit.key)?);
+        if whole_tree {
             push_field(&mut buf, "whole");
             if !self.root_trees.contains_key(commit) {
                 let tree = self.repo.tree_of(commit)?;
@@ -291,14 +315,33 @@ impl<'a> EvalCtx<'a> {
         phase: &str,
         use_cache: bool,
     ) -> Result<EvalResult> {
+        self.eval_checked(unit, commit, phase, use_cache, false)
+    }
+
+    /// Evaluate `unit` on `commit`; when `recheck` is true, cached time-outs
+    /// are ignored and a new time-out is never written to the cache.
+    pub fn eval_checked(
+        &mut self,
+        unit: &TestUnit,
+        commit: &str,
+        phase: &str,
+        use_cache: bool,
+        recheck: bool,
+    ) -> Result<EvalResult> {
         let cache_key = self.cache_key(unit, commit)?;
-        // A time-out under a shorter limit than now, or a stale cached
-        // report_error from an earlier version, is never reused.
+        let needs_cold_reads = self.config.auto_blocks
+            && unit.key != "@all"
+            && phase == "testing"
+            && self.is_cold_block(&unit.key)?
+            && self.has_readfs();
+        // A time-out under a shorter limit than now, a recheck time-out, or a
+        // stale cached report_error from an earlier version is never reused.
         if use_cache
             && !self.fresh
+            && !needs_cold_reads
             && let Some((outcome, timeout)) = self.db.get_cache(&cache_key)?
             && outcome.report_error.is_none()
-            && !(outcome.timed_out && timeout < self.config.timeout_secs)
+            && !(outcome.timed_out && (recheck || timeout < self.config.timeout_secs))
         {
             return Ok(EvalResult {
                 outcome,
@@ -334,7 +377,7 @@ impl<'a> EvalCtx<'a> {
                 }
             }
         }
-        if use_cache {
+        if use_cache && !(recheck && outcome.timed_out) {
             self.remember(&cache_key, unit, &outcome)?;
         }
         // Bisect/confirm probes merge reads immediately (never replacing the main read set).

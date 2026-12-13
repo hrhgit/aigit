@@ -54,6 +54,8 @@ pub(crate) struct RoundPlan {
     /// The configuration this round ran under (`meta['config_def']`).
     pub config_def: String,
     pub passed: bool,
+    /// Optional human-facing notice when a round ran but stayed inconclusive.
+    pub notice: Option<String>,
     /// The note for main; `None` when nothing was concluded beyond unverified failures.
     pub note_text: Option<String>,
     pub refresh_update: RefreshUpdate,
@@ -135,24 +137,31 @@ pub(crate) fn finalize_round(
             .culprit_commit
             .as_deref()
             .is_some_and(|c| suite_blames.contains(c));
-        base.suite_only && b.block_key != "@all" && !ran(&b.block_key) && !blamed
+        let confirmed_here = b.last_tested_commit.as_deref() == Some(base.main.as_str());
+        base.suite_only && b.block_key != "@all" && !ran(&b.block_key) && !blamed && !confirmed_here
     };
     let failing: Vec<&BlockRecord> = final_blocks
         .into_iter()
         .filter(|b| b.state == "failing" || b.state == "flaky")
         .collect();
     for b in &failing {
-        if outside(b) && b.last_tested_commit.as_deref() != Some(base.main.as_str()) {
+        if outside(b) {
             round.unverified.insert(b.block_key.clone());
         }
     }
     let (unverified, problems): (Vec<&BlockRecord>, Vec<&BlockRecord>) = failing
         .into_iter()
-        .filter(|b| !outside(b) || round.unverified.contains(&b.block_key))
         .partition(|b| round.unverified.contains(&b.block_key));
-    // A recheck that timed out is neither a pass nor a new failure on this main.
-    let inconclusive = round.unverified.iter().any(|k| ran(k));
+    // Unverified failures (recheck timed out, or named failures skipped by a
+    // suite-only round) and `--all` over an unsettled `part` main never write
+    // `tests: pass` or advance `last_passed`.
+    let inconclusive = !round.unverified.is_empty() || base.part_unsettled;
     round.passed = problems.is_empty() && !inconclusive;
+    round.notice = (problems.is_empty() && base.part_unsettled && round.unverified.is_empty())
+        .then(|| {
+            "整套命令已通过，但 part 模式下的命名块尚未在当前主干核实，暂不写 tests: pass"
+                .to_string()
+        });
     round.note_text = (!problems.is_empty() || !inconclusive)
         .then(|| notify::build_note(&round.summaries, &problems));
 
@@ -199,7 +208,7 @@ fn update_unrun_failing_blocks(
         let mut rec = b.clone();
         let mut dirty = false;
         // A suite-only round says nothing about a named block it did not run.
-        if base.is_new_commit && !base.suite_only {
+        if base.is_new_part_commit && !base.suite_only {
             rec.subsequent_failures += 1;
             rec.updated_at = crate::now();
             maybe_set_alarm(&mut rec, config.alarm_after);

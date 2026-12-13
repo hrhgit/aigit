@@ -159,7 +159,12 @@ fn continue_failing(
     rec: &mut BlockRecord,
     outcome: RunOutcome,
 ) -> Result<Option<(String, PendingBlock)>> {
-    if base.is_new_commit {
+    let is_new = if base.suite_only {
+        base.is_new_commit
+    } else {
+        base.is_new_part_commit
+    };
+    if is_new {
         rec.subsequent_failures += 1;
     }
     if !outcome.timed_out {
