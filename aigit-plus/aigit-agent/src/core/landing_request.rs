@@ -334,6 +334,9 @@ fn probe(
     if item["ok"] != true || item["id"] != pending.change {
         return Err(item["message"].as_str().unwrap_or("找不到原改动").into());
     }
+    if let Some(main) = raw["main"].as_str().filter(|s| !s.is_empty()) {
+        snap.main = Some(main.to_owned());
+    }
     let dir = &item["dir"];
     if item["state"] == "closed" || dir["attached"] == false || dir["gone"] == true {
         return Ok(Some(Landing::Refused));

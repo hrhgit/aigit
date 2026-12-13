@@ -169,6 +169,91 @@ fn main_moved_by_the_turns_own_landing_is_noticed_at_its_end() {
 }
 
 #[test]
+fn main_moved_by_the_turns_own_landing_waits_for_confirmation() {
+    let (scene, _) = scene_with_todo("main-own-landing-confirmed");
+    let m1 = main_now(&scene);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    // Without a pre-land check, `enqueue` lands synchronously at turn end;
+    // the turn end must still notice the new main and wait for confirmation.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (m2, answer) = std::thread::scope(|s| {
+        let stop = s.spawn(|| {
+            let reply = scene.stop("a", "s1", Some(0), false);
+            done.store(true, std::sync::atomic::Ordering::Release);
+            reply
+        });
+        wait_for("a landed synchronously", || main_now(&scene) != m1);
+        let m2 = main_now(&scene);
+        wait_for("turn end saved new main or returned", || {
+            done.load(std::sync::atomic::Ordering::Acquire)
+                || scene.state("a")["repo"]["main"] == m2.as_str()
+        });
+        let confirmed = tell(&scene, &["--key", "t", "--main", &m2]);
+        assert_eq!(
+            confirmed["confirmed"], true,
+            "turn end must wait for confirmation after its own landing: {confirmed}"
+        );
+        assert_eq!(confirmed["waiting"], true, "{confirmed}");
+        (m2, stop.join().unwrap())
+    });
+    assert_eq!(scene.state("a")["repo"]["main"], m2.as_str());
+    assert_eq!(answer["decision"], "block", "{answer}");
+    assert_eq!(answer["reason"], format!("aigit 转交：{TODO}"));
+}
+
+#[test]
+fn main_moved_by_an_after_tool_synchronous_landing_holds_stale_path_note() {
+    let scene = Scene::new("main-after-tool-sync-land", &["a"]);
+    scene.config("aigit-agent.confirmWait", "60");
+    let m1 = main_now(&scene);
+    let text = "aigit-test：f.txt 这样改测试会失败";
+    tell(
+        &scene,
+        &[
+            "--key", "n", "--path", "f.txt", "--text", text, "--main", &m1,
+        ],
+    );
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    // Switching from `src/lib.rs` to `f.txt` triggers Signal 4 (new area),
+    // landing `src/lib.rs` synchronously before delivering notes on `f.txt`.
+    let edit_f = scene.edit("a", "s1", "f.txt", "fixed\n");
+    let m2 = main_now(&scene);
+    assert_ne!(m2, m1, "Signal 4 landed src/lib.rs synchronously");
+    assert!(
+        Scene::said(&edit_f).is_empty(),
+        "stale --main path note must wait after synchronous landing: {edit_f}"
+    );
+    assert_eq!(scene.state("a")["repo"]["main"], m2.as_str());
+    let h = undelivered_tell(&scene);
+    assert_eq!(h.len(), 1, "{h:?}");
+    assert_eq!(h[0]["reason"], "unconfirmed", "{h:?}");
+    let confirmed = tell(&scene, &["--key", "n", "--main", &m2]);
+    assert_eq!(confirmed["confirmed"], true, "{confirmed}");
+    let said = Scene::said(&scene.read("a", "s1"));
+    assert_eq!(said, format!("（aigit 转交）{text}"));
+}
+
+#[test]
+fn main_moved_by_the_turns_own_landing_is_noticed_with_pre_land_check() {
+    let (scene, _) = scene_with_todo("main-own-landing-preland");
+    scene.config("aigit-agent.confirmWait", "1");
+    scene.pre_land("exit 0");
+    let m1 = main_now(&scene);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    // Control: with a pre-land check, `enqueue` returns queued and turn end
+    // waits via `wait_for_landing`, which must yield the same stale notice.
+    let answer = scene.stop("a", "s1", Some(0), false);
+    assert_ne!(main_now(&scene), m1, "a landed");
+    assert_eq!(answer["decision"], "block", "{answer}");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with(&format!("aigit 转交：{TODO}")),
+        "{reason}"
+    );
+    assert!(reason.contains(STALE_MAIN), "{reason}");
+}
+
+#[test]
 fn a_todo_being_checked_again_waits_past_the_confirmation_wait() {
     let (scene, _) = scene_with_todo("main-checking");
     scene.config("aigit-agent.confirmWait", "1");

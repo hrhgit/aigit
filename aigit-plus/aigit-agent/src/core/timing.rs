@@ -112,6 +112,14 @@ pub fn land(
         allow_after_failed_check,
         describe,
     );
+    // `enqueue` or `probe` may have advanced `refs/aigit/main` synchronously
+    // (inline landing or noop without entering `wait_for_landing`). Refresh
+    // `snap.main` and `state.repo.main` before settling and handover so
+    // `--main` premises never compare against the pre-enqueue commit.
+    if let Some(main) = place.main_fast() {
+        snap.main = Some(main.clone());
+        locked.state.repo.main = Some(main);
+    }
     if result != Landing::Unconfirmed {
         outcome::settle(
             &mut locked.state,

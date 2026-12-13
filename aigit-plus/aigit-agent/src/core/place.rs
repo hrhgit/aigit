@@ -159,6 +159,13 @@ impl Place {
         kit_git::resolve_ref_fast(&self.gitdir, &self.common, "HEAD")
     }
 
+    /// Read `refs/aigit/main` via kit's `resolve_ref_fast`: zero-subprocess on
+    /// `files` backend, automatic `git rev-parse` fallback on `reftable`
+    /// repositories.
+    pub fn main_fast(&self) -> Option<String> {
+        kit_git::resolve_ref_fast(&self.gitdir, &self.common, kit_git::MAIN_REF)
+    }
+
     /// An absolute form of a path the host gave (absolute, or relative to
     /// the session's directory).
     pub fn absolute(&self, path: &Path) -> PathBuf {

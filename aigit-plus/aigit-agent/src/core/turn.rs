@@ -19,7 +19,7 @@ use super::run::now;
 use super::snapshot::{LandingView, Snapshot};
 use super::state::{DirState, IdleState, Locked};
 use super::timing::Landing;
-use super::turn_wait::{settle_boundary, wait_confirmed, wait_for_landing};
+use super::turn_wait::{main_after_landing, settle_boundary, wait_confirmed, wait_for_landing};
 use crate::contract::{Reply, TurnDisposition, TurnEnd};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +173,7 @@ fn finish_helper(
     let reply = if call.event.is_subagent_end() && !bg_running {
         if plan.can_continue {
             settle_helper_owned_rejection(call, &mut locked.state, agent);
+            main_after_landing(&call.place, &mut locked.state);
             let wait = confirm_wait(call, &locked.state);
             let its_own = |owner: Option<&str>| owner == Some(agent);
             let reply = hand_over(&mut locked.state, call.carry(), call.event, its_own, wait);
@@ -256,8 +257,11 @@ fn finish_lead<'a>(
             Some(locked) => locked,
             None => return Reply::Nothing,
         };
-    } else if let Some(view) = settle_view {
-        settle_boundary(call, &mut locked.state, &view, true);
+    } else {
+        if let Some(view) = settle_view {
+            settle_boundary(call, &mut locked.state, &view, true);
+        }
+        main_after_landing(&call.place, &mut locked.state);
     }
     super::landing_request::report_boundary(&mut locked.state);
 

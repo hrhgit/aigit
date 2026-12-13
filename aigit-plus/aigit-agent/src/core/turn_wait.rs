@@ -5,13 +5,13 @@
 use super::hook::Call;
 use super::note::Premise;
 use super::outcome::{self, SettleAt};
+use super::place::Place;
 use super::premise::{Wait, premise_unconfirmed};
-use super::run::{MAIN_REF, now};
+use super::run::now;
 use super::snapshot::{LandingView, Snapshot};
 use super::state::{self, DirState, Locked};
 use super::timing;
 use crate::contract::Reply;
-use aigit_plugin_kit::git as kit_git;
 use aigit_plugin_kit::platform as kit_platform;
 use serde::Deserialize;
 use std::path::Path;
@@ -96,7 +96,7 @@ pub(super) fn wait_for_landing(
         }
         Err(e) => eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}"),
     }
-    main_after_landing(call, &mut locked.state);
+    main_after_landing(&call.place, &mut locked.state);
     if fresh {
         return Some(locked);
     }
@@ -106,10 +106,11 @@ pub(super) fn wait_for_landing(
     None
 }
 
-/// The landing this turn end waited for may have moved main: notes told
-/// for main are checked against main as it is now. Read only when such
-/// notes wait to be delivered.
-fn main_after_landing(call: &Call, state: &mut DirState) {
+/// Main may have moved during this turn end (by this turn's synchronous or
+/// waited landing, or by another directory): notes told for main are checked
+/// against `refs/aigit/main` as it is now. Read only when such notes wait to
+/// be delivered.
+pub(super) fn main_after_landing(place: &Place, state: &mut DirState) {
     if !state
         .inbox
         .notes
@@ -118,8 +119,7 @@ fn main_after_landing(call: &Call, state: &mut DirState) {
     {
         return;
     }
-    if let Some(main) = kit_git::resolve_ref_fast(&call.place.gitdir, &call.place.common, MAIN_REF)
-    {
+    if let Some(main) = place.main_fast() {
         state.repo.main = Some(main);
     }
 }
@@ -387,5 +387,51 @@ mod tests {
             Some(ProbeStatus::Stale)
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn main_after_landing_refreshes_only_when_an_unfinished_main_note_exists() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-agent-main-after-landing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let gitdir = root.join(".git");
+        let aigit_refs = gitdir.join("refs").join("aigit");
+        std::fs::create_dir_all(&aigit_refs).unwrap();
+        std::fs::create_dir_all(gitdir.join("aigit").join("hooks")).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let m1 = "1111111111111111111111111111111111111111";
+        let m2 = "2222222222222222222222222222222222222222";
+        std::fs::write(aigit_refs.join("main"), format!("{m2}\n")).unwrap();
+
+        let place = Place::locate_at(&root).expect("locate fake git repo");
+        assert_eq!(place.main_fast().as_deref(), Some(m2));
+
+        // No unfinished `--main` note: skips reading `refs/aigit/main`.
+        let mut st = DirState::fresh(root.to_str().unwrap());
+        st.repo.main = Some(m1.into());
+        st.inbox
+            .notes
+            .push(Note::new(TELL, "plain", true, vec![], "fix".into()));
+        main_after_landing(&place, &mut st);
+        assert_eq!(st.repo.main.as_deref(), Some(m1));
+
+        // Finished `--main` note: also skips reading `refs/aigit/main`.
+        let mut done = Note::new(TELL, "done", true, vec![], "fix".into());
+        done.premise_mut().main = Some(m1.into());
+        done.finish(100);
+        st.inbox.notes.push(done);
+        main_after_landing(&place, &mut st);
+        assert_eq!(st.repo.main.as_deref(), Some(m1));
+
+        // Unfinished `--main` note: refreshes `state.repo.main` from `refs/aigit/main`.
+        let mut live = Note::new(TELL, "live", true, vec![], "fix".into());
+        live.premise_mut().main = Some(m1.into());
+        st.inbox.notes.push(live);
+        main_after_landing(&place, &mut st);
+        assert_eq!(st.repo.main.as_deref(), Some(m2));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
