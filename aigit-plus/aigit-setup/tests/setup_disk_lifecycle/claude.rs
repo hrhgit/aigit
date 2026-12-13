@@ -4,6 +4,23 @@ use super::{USER_EXCLUDE_HEADER, assert_json_contains};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
+fn assert_batch(report: &Value, count: usize, changed: bool) {
+    let step = report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"] == "extra-hosts")
+        .unwrap();
+    let host = &step["extra_hosts"][0];
+    assert_eq!(host["id"], "claude", "{report}");
+    let items = host["items"].as_array().unwrap();
+    assert_eq!(items.len(), count);
+    assert!(
+        items.iter().all(|item| item["changed"] == changed),
+        "{report}"
+    );
+}
+
 fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
     json["steps"]
         .as_array()?
@@ -34,8 +51,8 @@ fn failed_install_restoring_original_bytes_does_not_revive_a_claim() {
     fs::write(&fail, "after-install").unwrap();
     let failed = lab.setup(&install);
     assert_eq!(failed.code, 1, "{}", failed.out);
-    assert_eq!(failed.json["failed_step"], "host:claude:wt-reinstall");
-    assert_eq!(step_status(&failed.json, "owned"), Some("not_run"));
+    assert_eq!(failed.json["failed_step"], "extra-hosts");
+    assert_eq!(step_status(&failed.json, "owned"), Some("done"));
     assert_eq!(fs::read(&config).unwrap(), original);
     assert!(!manifest.exists());
 
@@ -83,10 +100,10 @@ fn changed_market_invalidates_an_existing_claim_before_prune() {
         let args = if remove { &["--remove"][..] } else { &install };
         let mut dry = args.to_vec();
         dry.push("--dry-run");
-        assert_eq!(lab.setup(&dry).code, 0);
+        assert_eq!(lab.setup(&dry).code, 1);
         assert_eq!(fs::read(&manifest).unwrap(), before);
         let out = lab.setup(args);
-        assert_eq!(out.code, 0, "{}", out.out);
+        assert_eq!(out.code, 1, "{}", out.out);
         assert!(!manifest.exists(), "{}", out.out);
         for dry_run in [true, false] {
             let prune = lab.prune_ready(&[&wt], dry_run);
@@ -107,16 +124,8 @@ fn assert_claude_dry_run_readonly(lab: &LifecycleLab, dirs: &[&Path]) {
     assert_eq!(dry.json["ok"], true, "{}", dry.out);
     assert_eq!(dry.json["mode"], "dry_run", "{}", dry.out);
     assert_eq!(dry.json["changed"], false, "{}", dry.out);
-    for id in [
-        "plugin:agent",
-        "exclude",
-        "host:claude",
-        "host:claude:wt-clean",
-        "host:claude:wt-user",
-        "owned",
-    ] {
-        assert_eq!(step_status(&dry.json, id), Some("planned"), "{}", dry.out);
-    }
+    assert_eq!(step_status(&dry.json, "plugin:agent"), Some("planned"));
+    assert_batch(&dry.json, 3, true);
     for dir in dirs {
         assert!(!dir.join(CLAUDE_CFG).exists(), "dry-run wrote {dir:?}");
         assert!(!lab.manifest_of(dir).exists(), "dry-run wrote manifest");
@@ -135,14 +144,8 @@ fn assert_claude_installed_and_idempotent(lab: &LifecycleLab, dirs: &[&Path], wt
     let ins = lab.setup(&["--only", "agent"]);
     assert_eq!(ins.code, 0, "{} {}", ins.out, ins.err);
     assert_eq!(ins.json["changed"], true, "{}", ins.out);
-    for id in [
-        "plugin:agent",
-        "host:claude",
-        "host:claude:wt-clean",
-        "host:claude:wt-user",
-    ] {
-        assert_eq!(step_status(&ins.json, id), Some("done"), "{}", ins.out);
-    }
+    assert_eq!(step_status(&ins.json, "plugin:agent"), Some("done"));
+    assert_batch(&ins.json, 3, true);
     assert_eq!(
         lab.repo.aigit(&lab.repo.repo, &["agent", "status"])["installed"],
         true
@@ -190,15 +193,9 @@ fn assert_claude_installed_and_idempotent(lab: &LifecycleLab, dirs: &[&Path], wt
     let rerun = lab.setup(&["--only", "agent"]);
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false, "{}", rerun.out);
-    for id in [
-        "host:claude",
-        "host:claude:wt-clean",
-        "host:claude:wt-user",
-        "exclude",
-        "owned",
-    ] {
-        assert_eq!(step_status(&rerun.json, id), Some("skip"), "{}", rerun.out);
-    }
+    assert_eq!(step_status(&rerun.json, "exclude"), Some("skip"));
+    assert_eq!(step_status(&rerun.json, "owned"), Some("skip"));
+    assert_batch(&rerun.json, 3, false);
     assert_eq!(lab.claude_log().len(), 3, "{:?}", lab.claude_log());
 }
 
@@ -217,23 +214,18 @@ fn assert_claude_user_settings_intact(wt_user: &Path, expect_plugin_enabled: boo
 
 fn assert_claude_uninstall_preserves_user_content(lab: &LifecycleLab, wt_user: &Path) {
     let rm_dry = lab.setup(&["--remove", "--dry-run"]);
+    assert_batch(&rm_dry.json, 2, true);
     assert_eq!(rm_dry.code, 0, "{} {}", rm_dry.out, rm_dry.err);
     assert_eq!(rm_dry.json["mode"], "remove_dry_run", "{}", rm_dry.out);
     assert_eq!(rm_dry.json["changed"], false, "{}", rm_dry.out);
-    assert_eq!(step_status(&rm_dry.json, "host:claude"), Some("planned"));
-    assert_eq!(
-        step_status(&rm_dry.json, "host:claude:wt-user"),
-        Some("planned")
-    );
     assert!(lab.repo.repo.join(CLAUDE_CFG).is_file());
     assert_claude_user_settings_intact(wt_user, true);
     assert_eq!(lab.claude_log().len(), 3, "{:?}", lab.claude_log());
 
     let rm = lab.setup(&["--remove"]);
+    assert_batch(&rm.json, 2, true);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
     assert_eq!(rm.json["changed"], true, "{}", rm.out);
-    assert_eq!(step_status(&rm.json, "host:claude"), Some("done"));
-    assert_eq!(step_status(&rm.json, "host:claude:wt-user"), Some("done"));
     assert_eq!(step_status(&rm.json, "uninstall:agent"), Some("done"));
     assert_eq!(
         lab.repo.aigit(&lab.repo.repo, &["agent", "status"])["installed"],
@@ -311,18 +303,11 @@ fn claude_project_install_dry_run_rerun_user_settings_prune_and_uninstall() {
 
     // 3. 手改后重跑 setup：不覆盖用户设置、不再调 install、撤销失效清单项，实跑 prune 仍保留。
     let rerun_after_edit = lab.setup(&["--only", "agent"]);
+    assert_batch(&rerun_after_edit.json, 2, false);
     assert_eq!(
         rerun_after_edit.code, 0,
         "{} {}",
         rerun_after_edit.out, rerun_after_edit.err
-    );
-    assert_eq!(
-        step_status(&rerun_after_edit.json, "host:claude"),
-        Some("skip")
-    );
-    assert_eq!(
-        step_status(&rerun_after_edit.json, "host:claude:wt-user"),
-        Some("skip")
     );
     assert_eq!(step_status(&rerun_after_edit.json, "owned"), Some("done"));
     assert_eq!(lab.claude_log().len(), 3, "{:?}", lab.claude_log());

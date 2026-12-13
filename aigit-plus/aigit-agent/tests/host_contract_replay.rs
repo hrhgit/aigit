@@ -70,6 +70,20 @@ impl Host for ToggleDenyHost {
     }
 }
 
+fn prepare_session(host: &dyn Host, root: &std::path::Path, session: &str, read: bool) {
+    for name in ["SessionStart", "PostToolUse"] {
+        let mut event = Claude.parse(Some(name), &json!({
+            "hook_event_name":name, "cwd":root, "session_id":session,
+            "source":"startup", "tool_response":{"success":true}, "tool_name":"Read", "tool_input":{"file_path":root.join("f.txt")}
+        })).unwrap().unwrap();
+        event.host = host.name().into();
+        decide(host, &event);
+        if !read {
+            break;
+        }
+    }
+}
+
 fn tool_event(host: &str, moment: Moment, cwd: PathBuf, session: &str, tool: Tool) -> HookEvent {
     HookEvent {
         host: host.into(),
@@ -132,13 +146,12 @@ fn fifth_input(
 fn before_tool_respects_deny_capability_and_keeps_hold_when_deny_unavailable() {
     let scene_ctrl = Scene::new("ctrl-can-deny", &["a", "b"]);
     let a_ctrl = scene_ctrl.dir("a");
-    scene_ctrl.session_start("a", "sa");
-    scene_ctrl.read_file("a", "sa", "f.txt");
+    let ctrl_host = ToggleDenyHost { can_deny: true };
+    prepare_session(&ctrl_host, &a_ctrl, "sa", true);
     scene_ctrl.edit("b", "sb", "f.txt", "one\npeer change\nthree\n");
     assert!(scene_ctrl.stop("b", "sb", Some(0), false).is_null());
     wait_caught_up(&scene_ctrl, "a", "f.txt", "one\npeer change\nthree\n");
 
-    let ctrl_host = ToggleDenyHost { can_deny: true };
     let ctrl_ev = tool_event(
         "toggle-deny",
         Moment::BeforeTool,
@@ -158,13 +171,12 @@ fn before_tool_respects_deny_capability_and_keeps_hold_when_deny_unavailable() {
 
     let scene = Scene::new("fail-no-deny", &["a", "b"]);
     let a = scene.dir("a");
-    scene.session_start("a", "sa");
-    scene.read_file("a", "sa", "f.txt");
+    let no_deny_host = ToggleDenyHost { can_deny: false };
+    prepare_session(&no_deny_host, &a, "sa", true);
     scene.edit("b", "sb", "f.txt", "one\npeer change 2\nthree\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     wait_caught_up(&scene, "a", "f.txt", "one\npeer change 2\nthree\n");
 
-    let no_deny_host = ToggleDenyHost { can_deny: false };
     let pre_ev = tool_event(
         "toggle-deny",
         Moment::BeforeTool,
@@ -239,7 +251,6 @@ impl Host for BarrierLineageHost {
 fn deferred_lineage_runs_outside_directory_lock_and_is_cached() {
     let scene = Scene::new("deferred-lineage-lockfree", &["a"]);
     let a = scene.dir("a");
-    scene.session_start("a", "sess-1");
 
     let calls = Arc::new(AtomicUsize::new(0));
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -250,6 +261,7 @@ fn deferred_lineage_runs_outside_directory_lock_and_is_cached() {
         release: std::sync::Mutex::new(Some(release_rx)),
     };
 
+    prepare_session(&host, &a, "sess-1", false);
     let sub_ev = HookEvent {
         host: "slow-lineage".into(),
         moment: Moment::AfterTool,

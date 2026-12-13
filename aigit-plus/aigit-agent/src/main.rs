@@ -97,8 +97,7 @@ fn hook(args: &[String]) -> i32 {
     let hook_name = args.get(1).map(String::as_str);
     let mut raw = Vec::new();
     let _ = std::io::stdin().lock().read_to_end(&mut raw);
-    let side_channel = std::env::var_os("AIGIT_AGENT_LOG").is_some()
-        || std::env::var_os("AIGIT_AGENT_REPLY").is_some();
+    let side_channel = aigit_host_kit::replay::active();
     let event = match native::parse(&*host, hook_name, &raw, !side_channel) {
         Ok(event) => event,
         Err(out) => return write_output(out, None),

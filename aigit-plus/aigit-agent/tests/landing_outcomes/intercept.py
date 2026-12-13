@@ -114,12 +114,10 @@ if mode == "refused":
 if mode in ("crash_before", "crash_after"):
     if mode == "crash_after":
         (root / "answer").write_bytes(forward().stdout)
-    (root / "reached").touch()
-    for _ in range(3000):
-        if (root / "go").exists():
-            sys.exit()
-        time.sleep(0.01)
-    sys.exit("test did not release barrier")
+    parent = os.getppid()
+    if parent > 1:
+        os.kill(parent, 9)
+    sys.exit()
 if mode == "closed":
     close = {"op":"close", "protocol":2, "change":req["change"]}
     subprocess.run([real, "request"], input=json.dumps(close).encode(), check=True, stdout=subprocess.PIPE)

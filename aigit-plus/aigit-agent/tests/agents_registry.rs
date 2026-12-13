@@ -237,7 +237,16 @@ fn check_visitor_warning(actor: &str, root: &str) {
 fn unknown_lineage_is_cached_and_dsh_missing_depth_uses_main_parent() {
     let scene = Scene::new("lineage-cache-dsh", &["a"]);
     let dir_a = scene.dir("a");
-    scene.session_start("a", "root-conv");
+    assert!(
+        scene
+            .host_hook(
+                "agy",
+                "SessionStart",
+                &json!({"cwd":dir_a,"conversationId":"root-conv","hookEventName":"SessionStart"})
+            )
+            .status
+            .success()
+    );
 
     // 1. agy subagent whose transcript does not exist on disk caches `lineage_unknown: true`
     //    with `parent: ""` on its first hook.

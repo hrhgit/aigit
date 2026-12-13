@@ -116,8 +116,8 @@ fn claude_hook_env(
     payload: &Value,
     messaging: Option<(&Path, &str)>,
 ) -> Value {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", name])
+    let mut cmd = Command::new(crate::common::claude_bin());
+    cmd.args(["hook", name])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -509,15 +509,10 @@ fn claude_wake_persists_claude_config_dir_across_processes() {
     });
 
     let run_claude_hook = |payload: &Value| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        cmd.args([
-            "hook",
-            "claude",
-            payload["hook_event_name"].as_str().unwrap(),
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        let mut cmd = common::hook_command("claude", payload["hook_event_name"].as_str().unwrap());
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         scene.env(&mut cmd);
         cmd.env("CLAUDE_CODE_MESSAGING_SOCKET", &sock_path)
             .env("CLAUDE_CODE_MESSAGING_TOKEN", "cc-secret")

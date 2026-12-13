@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Black-box reverse-wake smoke test for `adapters/claude/examples/claude-code.rs`.
+"""Black-box reverse-wake smoke test for `adapters/claude/src/main.rs`.
 
-Copies prebuilt `aigit`, `aigit-agent`, and `examples/claude-code` into an isolated
+Copies prebuilt `aigit`, `aigit-agent`, and `aigit-agent-claude` into an isolated
 temporary directory and verifies reverse `wake` through the real base across both
 Git modes (`lib` and `AIGIT_NO_LIB=1`) without touching real Claude sessions:
   1. Idle session + `aigit agent tell --todo` wakes over local Unix socket with
@@ -131,19 +131,18 @@ class FakeClaudeSocket:
 
 
 def copy_bins(src_bin_dir: Path, dst_bin_dir: Path) -> tuple[Path, Path]:
-    """Copy aigit, aigit-agent, and examples/claude-code into an isolated temp bin dir."""
-    dst_examples = dst_bin_dir / "examples"
-    dst_examples.mkdir(parents=True, exist_ok=True)
+    """Copy aigit, aigit-agent, and aigit-agent-claude into an isolated temp bin dir."""
+    dst_bin_dir.mkdir(parents=True, exist_ok=True)
     mapping = (
         (src_bin_dir / "aigit", dst_bin_dir / "aigit"),
         (src_bin_dir / "aigit-agent", dst_bin_dir / "aigit-agent"),
-        (src_bin_dir / "examples" / "claude-code", dst_examples / "claude-code"),
+        (src_bin_dir / "aigit-agent-claude", dst_bin_dir / "aigit-agent-claude"),
     )
     for src, dst in mapping:
         check(src.is_file() and os.access(src, os.X_OK), f"缺少可执行文件：{src}")
         shutil.copy2(src, dst)
         dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return dst_bin_dir, dst_examples / "claude-code"
+    return dst_bin_dir, dst_bin_dir / "aigit-agent-claude"
 
 
 def write_session_reg(
@@ -163,7 +162,7 @@ def write_session_reg(
 def setup_workspace(
     bin_dir: Path, adapter: Path, case_dir: Path, env: dict, connect_peer: bool = False,
 ) -> tuple[Path, Path, Path | None]:
-    side = HostSide("claude-code", bin_dir, case_dir, env, adapter)
+    side = HostSide("claude", bin_dir, case_dir, env, adapter)
     peer = None
     if connect_peer:
         peer = case_dir / "wt2"
@@ -421,8 +420,8 @@ def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str) -> list[st
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Black-box reverse-wake smoke for adapters/claude/examples/claude-code")
-    ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt aigit, aigit-agent, examples/claude-code")
+    ap = argparse.ArgumentParser(description="Black-box reverse-wake smoke for adapters/claude/aigit-agent-claude")
+    ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt aigit, aigit-agent, aigit-agent-claude")
     ap.add_argument("--git-mode", choices=("auto", "lib", "no-lib", "both"), default="auto")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")
     ap.add_argument("--keep-temp", action="store_true", help="Keep isolated temporary directory")
@@ -430,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if os.name != "posix":
         msg = "此烟测仅在支持本地 Unix socket 的 POSIX 平台运行"
-        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False)) if args.json else sys.stderr.write(f"claude-code wake smoke FAILED: {msg}\n")
+        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False)) if args.json else sys.stderr.write(f"claude wake smoke FAILED: {msg}\n")
         return 1
 
     modes = resolve_git_modes(args.git_mode)
@@ -438,14 +437,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         bin_dir, adapter = copy_bins(Path(args.bin_dir).resolve(), root / "bin")
         runs = {mode: run_mode(bin_dir, adapter, root, mode) for mode in modes}
-        summary = {"ok": True, "host_id": "claude-code", "git_modes": list(modes), "runs": runs}
-        print(json.dumps(summary, ensure_ascii=False) if args.json else f"claude-code wake smoke OK ({', '.join(modes)})")
+        summary = {"ok": True, "host_id": "claude", "git_modes": list(modes), "runs": runs}
+        print(json.dumps(summary, ensure_ascii=False) if args.json else f"claude wake smoke OK ({', '.join(modes)})")
         return 0
     except SmokeError as err:
         if args.json:
             print(json.dumps({"ok": False, "error": str(err)}, ensure_ascii=False))
         else:
-            sys.stderr.write(f"claude-code wake smoke FAILED: {err}\n")
+            sys.stderr.write(f"claude wake smoke FAILED: {err}\n")
         return 1
     finally:
         if args.keep_temp:

@@ -258,8 +258,8 @@ impl Drop for UnixLineSink {
 
 #[cfg(unix)]
 fn run_claude_with_socket(scene: &Scene, hook: &str, payload: &Value, sock_path: &Path) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", hook])
+    let mut cmd = Command::new(crate::common::claude_bin());
+    cmd.args(["hook", hook])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

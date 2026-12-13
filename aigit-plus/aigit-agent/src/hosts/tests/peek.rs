@@ -24,7 +24,7 @@ fn native_fast_path_preserves_actual_agy_noop_and_usage_errors() {
 
 #[test]
 fn serde_peek_skips_non_hold_and_catches_conflicts_and_escapes() {
-    let claude = hosts::by_name("claude").unwrap();
+    let claude = Box::new(aigit_host_claude::Claude);
     let big = format!(
         r#"{{"tool_input":{{"file_path":"a.rs","content":"{} \"Bash\" \"run_in_background\": true"}},"tool_name":"Edit"}}"#,
         "x".repeat(64 * 1024)

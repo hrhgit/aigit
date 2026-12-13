@@ -80,7 +80,7 @@ fn user_skills_stay_visible_without_hosts_and_with_exact_host_paths() {
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert_eq!(
         block(&env),
-        vec!["/.claude/settings.json", "/.agents/plugins/aigit-agent/"]
+        vec!["/.agents/plugins/aigit-agent/", "/.claude/settings.json"]
     );
     assert!(is_ignored(&env, &w1, ".claude/settings.json"));
     assert!(is_ignored(

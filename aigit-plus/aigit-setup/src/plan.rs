@@ -51,7 +51,6 @@ pub(crate) enum Action {
     SetMachineName(String),
     UninstallPlugin(Plugin),
     Remove(crate::remove::RemoveAction),
-    RemoveGenerated,
     InstallPlugin(Plugin),
     RegisterDirHook,
     /// 按路径计划重写 `info/exclude` 标记块（为空即撤掉，已有文件照样保护）。
@@ -314,8 +313,8 @@ fn build_setup_plan(
     })
 }
 
-/// 管 `agent` 时的宿主相关步骤：一次扫描得出路径计划，先写精确忽略行、撤回旧版
-/// `aigit.generated` 可证明条目、再装宿主 hook，最后核对生成物清单。返回本次的工作目录与扫描结果。
+/// 管 `agent` 时的宿主相关步骤：一次扫描得出路径计划，先写精确忽略行、只读报告旧版
+/// `aigit-setup.generated`（不自动迁移或清除）、再装宿主 hook，最后核对生成物清单。返回本次的工作目录与扫描结果。
 fn add_agent_steps(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
@@ -535,15 +534,6 @@ fn run_one_action(
         }
         Action::Remove(action) => {
             crate::remove::execute(ctx, action, rec).map(|changed| (changed, None))
-        }
-        Action::RemoveGenerated => {
-            let git = ctx
-                .git
-                .as_ref()
-                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
-            let changed = generated::remove(git).map_err(|e| (e, None))?;
-            let unowned = generated::unowned_host_patterns(git).map_err(|e| (e, None))?;
-            Ok((changed, generated::unowned_note(&unowned)))
         }
         Action::InstallPlugin(plugin) => {
             let insp = plugins::inspect_plugin(ctx, plugin).map_err(|e| (e, None))?;

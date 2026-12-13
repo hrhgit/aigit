@@ -109,6 +109,7 @@ fn every_host_records_what_its_tools_read_and_searched() {
 fn a_new_session_starts_its_own_record() {
     let scene = Scene::new("reads-session", &["a"]);
     scene.read_file("a", "s1", "f.txt");
+    scene.session_start("a", "s2");
     scene.read_file("a", "s2", "g.txt");
     assert_eq!(paths(&scene.agent_status("a")["read"]), ["g.txt"]);
 }

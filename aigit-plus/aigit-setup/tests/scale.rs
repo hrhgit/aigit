@@ -287,19 +287,19 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     assert_eq!(dir_list(find_host(&chk.json, "agy")), expected_dirs);
     assert_eq!(
         chk.json["host_summary"]["connected"],
-        serde_json::json!(["claude", "agy"])
+        serde_json::json!(["agy", "claude"])
     );
     assert_eq!(
         chk.json["host_summary"]["needs_global"],
         serde_json::json!(["codex", "dsh"])
     );
 
-    // 2. 幂等重跑 `aigit setup`：同样每家宿主只查 1 次，0 写子进程，changed == false。
+    // 2. 幂等重跑 `aigit setup`：Claude 的预演和执行各查 1 次，0 写子进程，changed == false。
     clear_logs(&logs);
     let rerun = env.setup(&[]);
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false);
-    assert_eq!(count_lines(&claude_log), 1, "{:?}", read_lines(&claude_log));
+    assert_eq!(count_lines(&claude_log), 2, "{:?}", read_lines(&claude_log));
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
     assert_eq!(count_lines(&codex_log), 1, "{:?}", read_lines(&codex_log));
     assert_eq!(count_lines(&dsh_log), 0);
@@ -341,7 +341,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     );
     assert_eq!(
         repair.json["host_summary"]["connected"],
-        serde_json::json!(["claude", "agy"]),
+        serde_json::json!(["agy", "claude"]),
         "host_summary must refresh touched dirs: {}",
         repair.out
     );

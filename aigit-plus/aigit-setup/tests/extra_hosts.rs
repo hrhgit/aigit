@@ -188,7 +188,7 @@ fn no_registration_keeps_setup_unchanged_and_never_starts_base() {
             .unwrap()
             .contains("aigit-agent.host.demo.path")
     );
-    let builtin = env.setup(&["--host", "claude", "--remove"]);
+    let builtin = env.setup(&["--host", "codex", "--remove"]);
     assert_ne!(builtin.code, 0);
     assert_eq!(builtin.json["error"], "usage", "{}", builtin.json);
     let bad = env.setup(&["--check", "--host", "Demo"]);
@@ -562,9 +562,9 @@ fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
 fn invalid_and_builtin_host_ids_never_suggest_impossible_host_command() {
     let env = env_with_fake_base("extra-bad-id-hints");
     register(&env, "Demo");
-    register(&env, "claude");
+    register(&env, "codex");
     set_flag(&env, "fail-Demo", "宿主名 Demo 无效");
-    set_flag(&env, "fail-claude", "claude 是内置宿主");
+    set_flag(&env, "fail-codex", "codex 是内置宿主");
 
     for (args, expect_cmd) in [
         (&["--only", "agent", "--dry-run"][..], "aigit setup"),
@@ -579,7 +579,7 @@ fn invalid_and_builtin_host_ids_never_suggest_impossible_host_command() {
     }
     let chk_bad = env.setup(&["--check"]);
     assert_ne!(chk_bad.code, 0, "{}", chk_bad.out);
-    for id in ["Demo", "claude"] {
+    for id in ["Demo", "codex"] {
         let hosts = chk_bad.json["hosts"].as_array().unwrap();
         let h = hosts
             .iter()

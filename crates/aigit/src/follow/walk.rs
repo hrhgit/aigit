@@ -97,7 +97,7 @@ impl FollowRun {
         let Some(main) = center.git.ref_commit(MAIN)? else {
             return Ok(false);
         };
-        if !mirror::branch::follows(center) {
+        if !mirror::branch::follows(center) || !center.main_branch_current()? {
             return Ok(false);
         }
         if pass.is_some_and(|p| p.main.as_ref().is_some_and(|m| m != &main))
@@ -105,11 +105,13 @@ impl FollowRun {
         {
             return Ok(true);
         }
-        let align = mirror::needs_align(center, Some(&main))?;
+        // Alignment errors are reported by the mirror. A broken local branch
+        // must not turn independent worktree follow into a queue failure.
+        let align = mirror::needs_align(center, Some(&main)).unwrap_or(false);
         let Some(pass) = pass else { return Ok(align) };
         if align
             && (pass.aligned.main.as_ref() != Some(&main)
-                || pass.aligned.branch != mirror::state::branch_at(center)?)
+                || pass.aligned.branch != mirror::state::branch_at(center).ok().flatten())
         {
             return Ok(true);
         }

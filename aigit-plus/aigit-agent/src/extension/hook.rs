@@ -135,7 +135,8 @@ fn exchange(args: &[String]) -> Result<(), ExchangeError> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut frame: Event = read("读取宿主事件")?;
     validate(&mut frame, id, &cwd)?;
-    let program = selected(&cwd, id)?;
+    let repository = aigit_host_kit::hook_repository(&cwd, &frame.input.event).unwrap_or(cwd);
+    let program = selected(&repository, id)?;
     if program.as_os_str() != Path::new(caller).as_os_str() {
         return Err(ExchangeError::Report(format!(
             "{id} 的调用程序与登记的绝对路径不一致，请检查安装"
@@ -153,7 +154,7 @@ fn exchange(args: &[String]) -> Result<(), ExchangeError> {
         stamp,
         wake: frame.wake,
     };
-    let resolvers = Resolvers::new(binding, &frame.lookups, id, &cwd);
+    let resolvers = Resolvers::new(binding, &frame.lookups, id, &repository);
     let decision = core::delivery::receipt::decide_bound(&frame.input, &resolvers);
     if resolvers.output_failed() {
         return Err(ExchangeError::StdoutFailed);

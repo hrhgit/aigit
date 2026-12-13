@@ -429,3 +429,44 @@ fn transient_index_lock_during_spread_finalize_retries_and_clears_merging() {
     assert!(st["merging"].is_null(), "{st}");
     lab.assert_followed(&w2, &m1);
 }
+
+// Rebinding aigit.main between discovery and write invalidates the runner's
+// handle. It must leave the row pending and exit, not publish the old target
+// again and spin waiting for a worker opened with the new branch name.
+#[test]
+fn changing_mirror_branch_invalidates_the_scanned_target() {
+    let lab = Lab::new("follow-branch-rebound");
+    let repo = lab.repo();
+    let author = lab.connect("author");
+    let other = lab.connect("other");
+    let before = head(&lab, &other);
+    lab.set_line(&author, "f.txt", 2, "changed");
+    lab.quiet(&author, &["land", "--no-wait"]);
+    let main = lab.main();
+    assert_ne!(main, before);
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("spread_before_open={}", gate.display());
+    let mut cmd = lab.command(common::AIGIT, &repo);
+    let child = cmd
+        .args(["--json", "queue", "run"])
+        .env("AIGIT_TEST_PAUSE", pause)
+        .env("AIGIT_NO_RUNNER", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let release = ReleaseGate(&gate);
+    lab.wait_until("paused before directory open", || {
+        gate.join("reached").exists()
+    });
+    lab.git(&repo, &["branch", "trunk", &main]);
+    lab.git(&repo, &["config", "aigit.main", "trunk"]);
+    drop(release);
+    let output = common::wait_child_output("obsolete runner exits", child, Duration::from_secs(15));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(head(&lab, &other), before);
+    lab.quiet(&repo, &["queue", "run"]);
+    assert_eq!(head(&lab, &other), main);
+    lab.assert_followed(&other, &main);
+}

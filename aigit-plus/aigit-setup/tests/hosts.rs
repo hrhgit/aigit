@@ -76,14 +76,14 @@ exit 1
 #[test]
 fn fake_claude_project_scope_rerun_check_and_remove() {
     let env = Env::new("fake-claude");
-    let pkg = env.copy_host_package("claude");
+    let pkg = env.repo.root.join(".claude/aigit-marketplace");
     let log = env.repo.root.join("claude.log");
     write_fake_claude(&env, &log);
 
-    // 1. 默认项目级安装：调用 --scope project，传 ../hosts/claude 绝对路径。
+    // 1. 默认项目级安装：调用 --scope project，传渲染后的市场绝对路径。
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
-    assert_eq!(step_status(&r1.json, "host:claude"), Some("done"));
+    assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
     let logged = fs::read_to_string(&log).unwrap();
     let expected_pkg = fs::canonicalize(&pkg).unwrap();
     assert!(
@@ -100,7 +100,7 @@ fn fake_claude_project_scope_rerun_check_and_remove() {
     let r2 = env.setup(&[]);
     assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
     assert_eq!(r2.json["changed"], false);
-    assert_eq!(step_status(&r2.json, "host:claude"), Some("skip"));
+    assert_eq!(step_status(&r2.json, "extra-hosts"), Some("done"));
     let after = fs::read_to_string(&log).unwrap();
     let extra: Vec<&str> = after.lines().skip(before_lines).collect();
     assert!(
@@ -124,7 +124,7 @@ fn fake_claude_project_scope_rerun_check_and_remove() {
     // 4. --remove 撤掉项目级 hook。
     let rm = env.setup(&["--remove"]);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
-    assert_eq!(step_status(&rm.json, "host:claude"), Some("done"));
+    assert_eq!(step_status(&rm.json, "extra-hosts"), Some("done"));
     let final_log = fs::read_to_string(&log).unwrap();
     assert!(
         final_log.contains("plugin uninstall aigit-agent@aigit --scope project"),
@@ -287,7 +287,7 @@ exit 1
 #[test]
 fn missing_host_package_fails_cleanly_with_searched_paths() {
     let env = Env::new("missing-host-pkg");
-    // 不复制 hosts/claude，测试找不到宿主包时的明确报错。
+    env.remove_bin("aigit-agent-claude");
     let log = env.repo.root.join("claude.log");
     write_fake_claude(&env, &log);
 
@@ -297,13 +297,13 @@ fn missing_host_package_fails_cleanly_with_searched_paths() {
         "should fail when host package missing: {}",
         fail.out
     );
-    assert_eq!(fail.json["failed_step"], "host:claude");
+    assert!(!log.exists());
     assert_eq!(fail.json["error"], "host_package_not_found");
     assert!(
         fail.json["message"]
             .as_str()
             .unwrap()
-            .contains("hosts/claude"),
+            .contains("aigit-agent-claude"),
         "message should show searched paths: {}",
         fail.json["message"]
     );

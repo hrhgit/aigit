@@ -90,7 +90,6 @@ fn host_bundle_matchers_match_rust_table() {
 
 #[test]
 fn hook_name_conflict_fails_with_usage_error_across_all_hosts() {
-    let bin = env!("CARGO_BIN_EXE_aigit-agent");
     let cases = [
         (
             "claude",
@@ -115,7 +114,11 @@ fn hook_name_conflict_fails_with_usage_error_across_all_hosts() {
     ];
 
     for (host_name, cli_hook, payload) in cases {
-        let host = hosts::by_name(host_name).unwrap();
+        let host: Box<dyn Host> = if host_name == "claude" {
+            Box::new(Claude)
+        } else {
+            hosts::by_name(host_name).unwrap()
+        };
         let err = host
             .parse(Some(cli_hook), &payload)
             .expect_err("conflicting hook names must fail parse");
@@ -126,9 +129,8 @@ fn hook_name_conflict_fails_with_usage_error_across_all_hosts() {
 
         // CLI invocation (both without and with AIGIT_AGENT_LOG) must exit 2 with usage error.
         for with_log in [false, true] {
-            let mut cmd = Command::new(bin);
-            cmd.args(["hook", host_name, cli_hook])
-                .env_remove("AIGIT_AGENT_REPLY")
+            let mut cmd = common::hook_command(host_name, cli_hook);
+            cmd.env_remove("AIGIT_AGENT_REPLY")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -257,7 +259,6 @@ fn parse_and_parse_owned_share_single_path_without_eager_disk_lineage() {
 
 #[test]
 fn pre_tool_use_short_circuits_without_parsing_payload() {
-    let bin = env!("CARGO_BIN_EXE_aigit-agent");
     for (host, payload, expected_stdout) in [
         (
             "claude",
@@ -275,8 +276,7 @@ fn pre_tool_use_short_circuits_without_parsing_payload() {
             "{\"decision\":\"allow\"}\n",
         ),
     ] {
-        let mut child = Command::new(bin)
-            .args(["hook", host, "PreToolUse"])
+        let mut child = common::hook_command(host, "PreToolUse")
             .env_remove("AIGIT_AGENT_LOG")
             .env_remove("AIGIT_AGENT_REPLY")
             .stdin(Stdio::piped())

@@ -159,6 +159,10 @@ pub fn wait_hook_seq_after(scene: &Scene, dir: &str, seq_before: u64) {
 
 /// Parse all `git` subcommands recorded under a `GIT_TRACE2_EVENT` directory.
 pub fn collect_git_trace(trace_dir: &Path) -> Vec<String> {
+    trace_commands(trace_dir, false)
+}
+
+fn trace_commands(trace_dir: &Path, distinguish_registry: bool) -> Vec<String> {
     let mut gits = Vec::new();
     let Ok(entries) = fs::read_dir(trace_dir) else {
         return gits;
@@ -182,7 +186,19 @@ pub fn collect_git_trace(trace_dir: &Path) -> Vec<String> {
                 if word == "-C" || word == "-c" {
                     words.next();
                 } else if !word.starts_with('-') {
-                    gits.push(word.to_string());
+                    if distinguish_registry
+                        && word == "config"
+                        && words.eq([
+                            "--local",
+                            "--null",
+                            "--get-regexp",
+                            r"^aigit-agent\.host\..*\.path$",
+                        ])
+                    {
+                        gits.push("host-registry".into());
+                    } else {
+                        gits.push(word.to_string());
+                    }
                     break;
                 }
             }
@@ -201,8 +217,8 @@ pub fn hook_git_trace(
     let trace = scene.root.join(trace_name);
     let _ = fs::remove_dir_all(&trace);
     fs::create_dir_all(&trace).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", hook_name])
+    let mut cmd = Command::new(crate::common::claude_bin());
+    cmd.args(["hook", hook_name])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -216,10 +232,16 @@ pub fn hook_git_trace(
     super::write_stdin(&mut child, payload.to_string().as_bytes(), may_close_early);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    (
-        collect_git_trace(&trace),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let mut commands = trace_commands(&trace, true);
+    let total = commands.len();
+    commands.retain(|command| command != "host-registry");
+    let shortcut = hook_name == "PreToolUse" && payload["tool_name"] == "Edit";
+    assert_eq!(
+        total - commands.len(),
+        usize::from(!shortcut),
+        "{trace_name}: {commands:?}"
+    );
+    (commands, String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 /// RAII temporary directory guard for standalone host e2e tests.

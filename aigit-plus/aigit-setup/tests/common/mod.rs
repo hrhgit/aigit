@@ -15,7 +15,8 @@ pub const SETUP_BIN: &str = env!("CARGO_BIN_EXE_aigit-setup");
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
-const REAL_PLUGINS: [(&str, &str); 6] = [
+const REAL_PLUGINS: [(&str, &str); 7] = [
+    ("aigit-host-claude", "aigit-agent-claude"),
     ("aigit-agent", "aigit-agent"),
     ("aigit-crosscheck", "aigit-crosscheck"),
     ("aigit-bigfile", "aigit-bigfile"),

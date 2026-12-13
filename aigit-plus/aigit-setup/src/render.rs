@@ -342,12 +342,15 @@ fn render_check_generated_and_exclude(r: &CheckReport, lines: &mut Vec<String>) 
                 gc.missing.join("、")
             };
             lines.push(format!(
-                "  [待清理] 生成物配置（aigit.generated）：仍有旧版 setup 写入的 {list}"
+                "  [旧配置] 生成物配置（aigit-setup.generated）：检测到旧版遗留记录 {list}（已保留，不自动迁移或清除）"
             ));
-            lines.push("    怎么修：运行 aigit setup 撤回旧条目".into());
+            lines.push(
+                "    怎么修：核对本地 git 配置（aigit-setup.generated 与 aigit.generated），确认后手动清理或改用新克隆"
+                    .into(),
+            );
         } else if !gc.unowned.is_empty() {
             lines.push(format!(
-                "  [提示] 生成物配置（aigit.generated）：保留归属不明的 {}（不由 setup 自动写入）",
+                "  [提示] 生成物配置（aigit.generated）：保留已配置的宿主路径 {}（不由 setup 管理）",
                 gc.unowned.join("、")
             ));
         } else {

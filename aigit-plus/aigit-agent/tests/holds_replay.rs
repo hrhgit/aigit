@@ -43,7 +43,7 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
 fn agy_background_turn_end_keeps_hold_without_landing_and_lands_when_idle() {
     let scene = Scene::new("bg-agy", &["a"]);
     let dir = scene.dir("a");
-    scene.edit("a", "conv-1", "src/lib.rs", "pub fn x() { 9; }\n");
+    common::wake::agy_edit(&scene, "a", "conv-1", "src/lib.rs", "pub fn x() { 9; }\n");
     let stop_waiting = json!({
         "hookEventName": "Stop",
         "conversationId": "conv-1",
@@ -90,7 +90,7 @@ fn agy_background_turn_end_keeps_hold_without_landing_and_lands_when_idle() {
 fn agy_stop_with_fully_idle_false_acquires_hold_to_block_catch_up() {
     let scene = Scene::new("bg-agy-hold", &["a", "b", "c"]);
     let dir_a = scene.dir("a");
-    scene.edit("a", "conv-bg", "src/lib.rs", "pub fn x() { 10; }\n");
+    common::wake::agy_edit(&scene, "a", "conv-bg", "src/lib.rs", "pub fn x() { 10; }\n");
 
     let stop_waiting = json!({
         "hookEventName": "Stop",

@@ -21,6 +21,8 @@ struct Request {
     scope: String,
     dirs: Vec<String>,
     hosts: Vec<String>,
+    #[serde(default)]
+    candidates: BTreeMap<String, std::path::PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,6 +88,13 @@ fn read_request(input: impl Read) -> Result<Request, String> {
     if req.hosts.iter().collect::<BTreeSet<_>>().len() != req.hosts.len() {
         return Err("hosts 含有重复的宿主名，请每家只列一次".into());
     }
+    if req.candidates.keys().any(|id| {
+        req.op != "plan"
+            || !req.hosts.contains(id)
+            || aigit_host_kit::classify_id(id) != aigit_host_kit::IdKind::Valid
+    }) {
+        return Err("只允许在 plan 中预演明确指定的未登记宿主".into());
+    }
     Ok(req)
 }
 
@@ -136,7 +145,21 @@ fn host_entry(id: &str, result: Result<Reply, String>) -> Value {
 
 impl Request {
     fn run(&self, cwd: &Path, registry: &Registry, id: &str) -> Result<Reply, String> {
-        let program = registry.program(id)?;
+        let program = if let Some(candidate) = self.candidates.get(id) {
+            if registry.ids().iter().any(|registered| registered == id) {
+                return Err(format!("{id} 已有登记，不能用候选路径覆盖，请重新预演"));
+            }
+            let executable = platform::invoked_exe().map_err(|err| err.to_string())?;
+            let bundled = aigit_host_kit::Bundled::named(id)
+                .and_then(|host| host.adapter())
+                .and_then(|name| platform::find_in_dir(executable.parent()?, name));
+            if bundled.as_deref().map(Path::as_os_str) != Some(candidate.as_os_str()) {
+                return Err(format!("{id} 的预演路径必须是底座同目录的随包宿主"));
+            }
+            candidate.clone()
+        } else {
+            registry.program(id)?
+        };
         let call = |op: &str| {
             let input = json!({
                 "version":VERSION, "op":op, "scope":self.scope, "dirs":self.dirs,

@@ -137,9 +137,10 @@ fn inflight_wake_window_dedups_concurrent_hook_and_clears_on_failure() {
             .recv_timeout(Duration::from_secs(5))
             .expect("wake HTTP call must start");
 
-        let reply = scene_ref.edit("a", "sess-win", "f.txt", "edit during wake\n");
+        let reply =
+            common::wake::agy_edit(scene_ref, "a", "sess-win", "f.txt", "edit during wake\n");
         assert!(
-            Scene::said(&reply).is_empty(),
+            !reply.to_string().contains("inflight-msg"),
             "concurrent hook must not duplicate in-flight waking todo: {reply}"
         );
 
@@ -148,9 +149,9 @@ fn inflight_wake_window_dedups_concurrent_hook_and_clears_on_failure() {
     });
     server.join().unwrap();
 
-    let answer = scene.stop("a", "sess-win", Some(0), false);
+    let answer = agy_stop(&scene, "a", "sess-win", true, false);
     assert!(
-        Scene::said(&answer).contains("inflight-msg"),
+        answer.to_string().contains("inflight-msg"),
         "after failed wake clears window, Stop must deliver the todo: {answer}"
     );
 }

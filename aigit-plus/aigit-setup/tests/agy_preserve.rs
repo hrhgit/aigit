@@ -170,7 +170,7 @@ fn clean_agy_install_without_extras_passes_control() {
 fn preexisting_user_files_in_agy_dir_pass_check_and_skip_rerun() {
     let env = env_with_agent("agy-preexisting-extras");
     env.copy_host_package("agy");
-    env.copy_host_package("claude");
+    env.link_plugin("aigit-agent-claude");
     write_fake_agy(&env, false);
     env.write_bin("claude", MERGING_CLAUDE);
     seed_path2_user_files(&env);

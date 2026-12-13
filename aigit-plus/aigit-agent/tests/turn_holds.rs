@@ -40,6 +40,7 @@ fn shared_dir_subagent_bg_lifecycle() {
         hold_keys(&scene, "a")
     );
 
+    common::wake::agy_session_start(&scene, "a", "s1");
     let pre_agy_sub = json!({
         "hookEventName": "PreToolUse",
         "conversationId": "sub-agy",
@@ -187,8 +188,8 @@ fn codex_denied_fg_hold_reclaimed_and_failed_turn_end_drains_subagent_fg() {
     sub_pre["agent_id"] = json!("sub-m06");
     sub_pre["tool_name"] = json!("Bash");
     sub_pre["tool_use_id"] = json!("tsub");
-    sub_pre["tool_input"] = json!({"command": "cargo test"});
-    scene.hook(&sub_pre);
+    sub_pre["tool_input"] = json!({"command": "cargo test", "run_in_background": false});
+    send("PreToolUse", sub_pre);
     assert!(held(&scene, "a"));
 
     send(
@@ -257,17 +258,30 @@ fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_waits() {
 fn host_bg_false_with_unknown_outcome_releases_subtree_holds() {
     let scene = Scene::new("c02-3-unknown-outcome", &["a"]);
     let dir_a = scene.dir("a");
-    scene.session_start("a", "sd");
-
-    let mut sub_bg = post_tool(
-        &dir_a,
-        "sd",
-        "Bash",
-        json!({"command": "sleep 60", "run_in_background": true}),
+    assert!(
+        scene
+            .host_hook(
+                "dsh",
+                "session-start",
+                &json!({
+                    "hook":"session-start", "session_id":"sd", "cwd":dir_a
+                })
+            )
+            .status
+            .success()
     );
-    sub_bg["agent_id"] = json!("sub-orphan");
-    sub_bg["tool_response"] = json!({"backgroundTaskId": "bg-orphan"});
-    scene.hook(&sub_bg);
+    let sub_bg = json!({
+        "hook":"after-tool", "dsh_event":"tools/post-execute", "session_id":"sub-orphan", "cwd":dir_a,
+        "subagent":{"id":"sub-orphan", "parent_is_root":true, "root_session":"sd"},
+        "tool_name":"bash", "tool_input":{"command":"sleep 60", "run_in_background":true},
+        "tool_result":{"is_error":false,"value":{"kind":"background","jobId":"bg-orphan"}}
+    });
+    assert!(
+        scene
+            .host_hook("dsh", "after-tool", &sub_bg)
+            .status
+            .success()
+    );
     assert!(held(&scene, "a"));
 
     // dsh turn-end with unknown stop_reason (outcome = Unknown, Unverified)

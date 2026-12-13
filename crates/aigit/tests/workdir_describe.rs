@@ -4,7 +4,7 @@
 //! refactored from `workdir_describe_and_labels.rs`).
 mod common;
 
-use common::{Lab, landed};
+use common::{Lab, ReleaseGate, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -202,7 +202,7 @@ fn explicit_title_and_labels_survive_externally_closed_change() {
 fn spread_does_not_restore_a_replaced_change_or_lose_the_next_title() {
     let lab = Lab::new("desc-spread-new");
     let repo = lab.repo();
-    let (w0, w1, w2) = (lab.connect("w0"), lab.connect("w1"), lab.connect("w2"));
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.write(&w2, "g.txt", "local edit\n");
     let old = lab.quiet(&w2, &["publish", "--title", "old-task"]);
     let c1 = old["status"]["change"]["id"].as_str().unwrap();
@@ -210,11 +210,11 @@ fn spread_does_not_restore_a_replaced_change_or_lose_the_next_title() {
     lab.set_line(&w1, "f.txt", 2, "peer");
     assert!(landed(&lab.quiet(&w1, &["land", "-m", "peer"])));
 
-    // The pause makes spread sequential. It has prefetched C1 while following
-    // w0, but has yet to lock w2 and read the state saved by `new`.
+    // Replace C1 after the runner prefetches it but before any directory is
+    // opened. Ticket order depends on directory ids, not worktree names.
     let gate = lab.root.join("spread-gate");
     fs::create_dir(&gate).unwrap();
-    let pause = format!("catch_up_before_finalize={}", gate.display());
+    let pause = format!("spread_before_open={}", gate.display());
     std::thread::scope(|s| {
         let runner = s.spawn(|| {
             lab.run(
@@ -224,26 +224,24 @@ fn spread_does_not_restore_a_replaced_change_or_lose_the_next_title() {
                 None,
             )
         });
-        lab.wait_until("spread paused in w0", || {
+        let release = ReleaseGate(&gate);
+        lab.wait_until("spread prefetched C1 before opening w2", || {
             gate.join("reached").exists() || runner.is_finished()
         });
-        assert!(read_work_json(&lab, &w0)["merging"].is_object());
+        assert!(gate.join("reached").exists());
+        assert_eq!(read_work_json(&lab, &w2)["change"], c1);
         lab.quiet(&w2, &["hold", "--release", "h1"]);
         let new = lab.quiet(&w2, &["new", "brand-new-task"]);
         assert_eq!(new["closed"], c1);
         let before = read_work_json(&lab, &w2);
         assert!(before["change"].is_null());
         assert_eq!(before["next_title"], "brand-new-task");
-        lab.wait_until("spread finished following all directories", || {
-            if fs::remove_file(gate.join("reached")).is_ok() {
-                fs::write(gate.join("go"), "").unwrap();
-            }
-            runner.is_finished()
-        });
+        drop(release);
         let run = runner.join().unwrap();
         assert_eq!(run.code, 0, "{} {}", run.out, run.err);
     });
 
+    lab.assert_followed(&w2, &lab.main());
     let pending = read_work_json(&lab, &w2);
     assert_eq!(lab.line(&w2, "f.txt", 2), "peer");
     assert_eq!(lab.read(&w2, "g.txt"), "local edit\n");

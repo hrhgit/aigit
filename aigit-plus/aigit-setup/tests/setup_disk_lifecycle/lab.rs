@@ -158,6 +158,12 @@ impl LifecycleLab {
         repo.link_bin(&aigit_bin, "aigit");
         repo.link_bin(SETUP_BIN, "aigit-setup");
         link_bin(&repo.bin_dir, agent_bin, "aigit-agent");
+        let claude = build_bin(
+            Path::new(SETUP_BIN),
+            "aigit-host-claude",
+            "aigit-agent-claude",
+        );
+        link_bin(&repo.bin_dir, &claude, "aigit-agent-claude");
         link_bin(&repo.bin_dir, disk_bin, "aigit-disk");
         let path_env = isolated_path(&repo.bin_dir);
         repo.set_env("PATH", path_env.to_string_lossy().into_owned());

@@ -59,11 +59,10 @@ pub(super) fn broken_stdout(
     payload: &Value,
 ) {
     use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    use std::process::Stdio;
+    let mut cmd = crate::common::hook_command(host, event);
     scene.env(&mut cmd);
     let mut child = cmd
-        .args(["hook", host, event])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -75,7 +74,11 @@ pub(super) fn broken_stdout(
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success(), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("stdout"),
+        String::from_utf8_lossy(&out.stderr).contains(if host == "claude" {
+            "原生输出写入失败"
+        } else {
+            "stdout"
+        }),
         "{out:?}"
     );
 }

@@ -26,11 +26,12 @@ pub(crate) fn connected(center: &Center, gitdir: &Path, head: &str) -> Result<()
 /// A competing publisher can change either the target or its inventory
 /// between the reads. Retry with a fresh Git observation, never the old one.
 pub(super) fn observe(center: &Center) -> Result<Option<Target>> {
-    if !follows(center) {
-        return Ok(None);
-    }
     loop {
         let before = center.cli.follow_target()?;
+        center.git.rest();
+        if !follows(center) || !center.main_branch_current()? {
+            return Ok(None);
+        }
         let Some(main) = center.git.ref_commit(MAIN)? else {
             return Ok(None);
         };

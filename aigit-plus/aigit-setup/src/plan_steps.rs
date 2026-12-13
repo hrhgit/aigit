@@ -35,7 +35,6 @@ pub(crate) fn append_stale_steps(
         }
     } else if !cfg.plugins.contains(&Plugin::Agent)
         && let Some(step) = make_generated_step(ctx)?
-        && step.action.is_some()
     {
         steps.push(step);
     }
@@ -103,8 +102,8 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext, roots: Vec<String>) -> Result
     })
 }
 
-/// 清理旧版 `aigit-setup` 写进 `aigit.generated` 的可证明条目，并对保留的归属不明宿主条目提示风险。
-/// 新版不再向 `aigit.generated` 自动添加宿主路径，改由各工作目录生成物清单交新版 `aigit-disk` 识别。
+/// 只读检查旧版 `aigit-setup.generated` 与 `aigit.generated` 中的宿主路径：
+/// 只报告并原样保留，绝不自动迁移、写入或清除。
 pub(crate) fn make_generated_step(ctx: &RepoContext) -> Result<Option<PlannedStep>> {
     if ctx.bare {
         return Ok(None);
@@ -112,45 +111,12 @@ pub(crate) fn make_generated_step(ctx: &RepoContext) -> Result<Option<PlannedSte
     let Some(git) = &ctx.git else {
         return Ok(None);
     };
-    let insp = generated::inspect(git)?;
-    let unowned_note = generated::unowned_note(&insp.unowned);
-    if insp.managed.is_empty() {
-        return Ok(unowned_note.map(|note| {
-            let rec = StepRecord::simple(
-                "generated",
-                "generated_remove",
-                generated::KEY_GENERATED,
-                StepStatus::Skip,
-                "检查 aigit.generated 旧宿主条目",
-            )
-            .with_affects(vec![".git/config (aigit.generated)".into()])
-            .with_note(Some(note));
-            PlannedStep {
-                record: rec,
-                action: None,
-                disclose_global: false,
-            }
-        }));
-    }
-    let cmd = format!(
-        "从 aigit.generated 撤回旧版 setup 写入的 {}",
-        insp.managed.join("、")
-    );
-    let note = unowned_note.or_else(|| {
-        Some("新版改由各工作目录生成物清单识别，撤回旧项免被旧版 aigit-disk 按路径误删".into())
-    });
-    let rec = StepRecord::simple(
-        "generated",
-        "generated_remove",
-        generated::KEY_GENERATED,
-        StepStatus::Planned,
-        cmd,
-    )
-    .with_affects(vec![".git/config (aigit.generated)".into()])
-    .with_note(note);
+    let Some(record) = generated::report_step_record(git)? else {
+        return Ok(None);
+    };
     Ok(Some(PlannedStep {
-        record: rec,
-        action: Some(Action::RemoveGenerated),
+        record,
+        action: None,
         disclose_global: false,
     }))
 }

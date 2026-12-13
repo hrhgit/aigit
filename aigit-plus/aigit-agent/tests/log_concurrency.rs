@@ -18,7 +18,7 @@ fn concurrent_hook_processes_append_complete_json_lines_to_log() {
     let tmp = TempDirGuard::new("aigit-agent-log-proc");
     let log_path = Arc::new(tmp.path().join("hooks.jsonl"));
     let cwd = Arc::new(tmp.path().to_path_buf());
-    let bin = env!("CARGO_BIN_EXE_aigit-agent");
+    let bin = common::claude_bin();
 
     let workers = 8usize;
     let per_worker = 10usize;
@@ -43,7 +43,7 @@ fn concurrent_hook_processes_append_complete_json_lines_to_log() {
                     "tool_response": {"success": true},
                 });
                 let mut child = Command::new(bin)
-                    .args(["hook", "claude", "PostToolUse"])
+                    .args(["hook", "PostToolUse"])
                     .env("AIGIT_AGENT_LOG", &*log_path)
                     .env("AIGIT_AGENT_REPLY", r#"{"kind":"nothing"}"#)
                     .stdin(Stdio::piped())

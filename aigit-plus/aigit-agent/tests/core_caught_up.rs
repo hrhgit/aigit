@@ -201,9 +201,16 @@ fn reading_one_of_several_brought_in_files_clears_only_that_file() {
 #[test]
 fn due_file_from_silent_host_names_only_that_file() {
     let scene = Scene::new("caught-due", &["a", "b"]);
-    scene.read_file("b", "cb", "f.txt");
-    scene.read_file("b", "cb", "g.txt");
-    scene.read_file("b", "cb", "src/lib.rs");
+    let dir = scene.dir("b");
+    for path in ["f.txt", "g.txt", "src/lib.rs"] {
+        let read = serde_json::json!({"cwd":dir,"conversationId":"cb","hookEventName":"PostToolUse","error":"","result":"ok","toolCall":{"id":path,"name":"read_file","args":{"Path":dir.join(path)}}});
+        assert!(
+            scene
+                .host_hook("agy", "PostToolUse", &read)
+                .status
+                .success()
+        );
+    }
     scene.edit("a", "sa", "f.txt", "new f\n");
     scene.edit("a", "sa", "g.txt", "new g\n");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
@@ -233,7 +240,16 @@ fn due_file_from_silent_host_names_only_that_file() {
     assert!(!text.contains("f.txt"), "{text}");
     assert!(!text.contains("src/lib.rs"), "{text}");
     // Untouched files remain held and are named when later changed.
-    let said = Scene::said(&scene.edit("b", "cb", "src/lib.rs", "pub fn x() { 4; }\n"));
+    let later = scene.write("b", "src/lib.rs", "pub fn x() { 4; }\n");
+    post["toolCall"] = serde_json::json!({"id":"t2","name":"write_file","args":{"Path":later}});
+    assert!(
+        scene
+            .host_hook("agy", "PostToolUse", &post)
+            .status
+            .success()
+    );
+    let next = scene.host_hook("agy", "PreInvocation", &pre);
+    let said = String::from_utf8_lossy(&next.stdout);
     assert!(
         said.contains("`src/lib.rs`（第 1 行） 刚被主干的新内容改过"),
         "{said}"

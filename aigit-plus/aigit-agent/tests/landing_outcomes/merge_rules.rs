@@ -307,9 +307,9 @@ fn stop_with_intercept(scene: &Scene, mode: &str) -> std::process::Output {
     let mut event = crate::common::base(&scene.dir("a"), "s", "Stop");
     event["stop_hook_active"] = json!(false);
     event["background_tasks"] = json!([]);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(crate::common::claude_bin());
     scene.env(&mut cmd);
-    cmd.args(["hook", "claude", "Stop"])
+    cmd.args(["hook", "Stop"])
         .current_dir(scene.dir("a"))
         .env("AIGIT_EXE", wrapper)
         .env("REAL_AIGIT", crate::common::bin_dir().join("aigit"))

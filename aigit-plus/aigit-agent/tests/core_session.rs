@@ -192,6 +192,7 @@ fn publish_from_hook_sets_aigit_agent_with_host_and_session() {
     assert_eq!(st["status"]["version"]["labels"], serde_json::json!({}));
 
     // A later publish from turn end with another session updates Aigit-Agent.
+    scene.session_start("a", "88bbccdd");
     scene.write("a", "g.txt", "from turn end\n");
     scene.stop("a", "88bbccdd", Some(0), false);
     scene.settle();

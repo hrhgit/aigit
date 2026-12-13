@@ -118,6 +118,16 @@ fn writing_into_main_checkout_from_worktree_warns_in_tool_result() {
 
     // 3. On agy (cannot reply on PostToolUse), warning arrives on next PreInvocation.
     let dir_a = scene.dir("a");
+    assert!(
+        scene
+            .host_hook(
+                "agy",
+                "SessionStart",
+                &json!({"cwd":dir_a,"conversationId":"conv-a","hookEventName":"SessionStart"})
+            )
+            .status
+            .success()
+    );
     let post = json!({
         "hookEventName": "PostToolUse",
         "conversationId": "conv-a",

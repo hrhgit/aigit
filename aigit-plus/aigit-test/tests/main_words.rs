@@ -55,8 +55,8 @@ fn told(lab: &Lab, dir: &Path) -> Vec<Value> {
 /// The agent in `dir` ends its turn (Claude Code's Stop, nothing landed):
 /// what the hook hands over, empty when nothing.
 fn turn_end(lab: &Lab, dir: &Path) -> String {
-    let mut child = Command::new(agent_bin())
-        .args(["hook", "claude", "Stop"])
+    let mut child = Command::new(lab.register_claude())
+        .args(["hook", "Stop"])
         .current_dir(dir)
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))

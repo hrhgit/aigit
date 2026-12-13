@@ -261,7 +261,7 @@ fn source_matches(wt: &Path, rel: &str) -> bool {
     if rel != claude::PROJECT_SETTINGS {
         return true;
     }
-    let package = crate::hosts::find_package(Host::Claude, Some(wt)).ok();
+    let package = claude::market_dir();
     fs::read(wt.join(rel)).is_ok_and(|bytes| claude::can_claim(wt, package.as_deref(), &bytes))
 }
 

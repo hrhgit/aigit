@@ -127,7 +127,7 @@ class HostSide:
         self.label = label
         self.bin_dir = bin_dir
         self.env = env
-        self.adapter = adapter
+        self.adapter = adapter or _bin_exe(bin_dir, "aigit-agent-claude")
         self.repo = repo_root / "repo"
         self.wt = repo_root / "wt"
         self._init_repo()
@@ -143,11 +143,10 @@ class HostSide:
         ins_res = run_json([self.aigit, "-C", str(self.repo), "agent", "install", "--json"], self.repo, self.env)
         check(ins_res.get("ok") is True, f"{self.label} agent install 失败：{ins_res}")
         run([self.aigit, "-C", str(self.repo), "connect", str(self.wt)], self.repo, self.env)
-        if self.adapter is not None:
-            run(
-                ["git", "-C", str(self.repo), "config", "--local", "aigit-agent.host.claude-code.path", str(self.adapter)],
-                self.repo, self.env,
-            )
+        run(
+            ["git", "-C", str(self.repo), "config", "--local", f"aigit-agent.host.{self.label}.path", str(self.adapter)],
+            self.repo, self.env,
+        )
 
     def tell_todo(self, key: str, text: str, paths: list[str] | None = None) -> None:
         args = [self.aigit, "-C", str(self.wt), "agent", "tell", "--key", key, "--todo"]
@@ -173,13 +172,7 @@ class HostSide:
 
     def invoke_hook(self, step: str, hook: str, payload: dict) -> dict:
         full = {"hook_event_name": hook, "cwd": str(self.wt), **payload}
-        if self.adapter is None:
-            res = run(
-                [str(_bin_exe(self.bin_dir, "aigit-agent")), "hook", "claude", hook],
-                self.wt, self.env, inp=json.dumps(full), ok=False,
-            )
-        else:
-            res = call_hook(self.adapter, hook, full, self.wt, self.env, expect_ok=False)
+        res = call_hook(self.adapter, hook, full, self.wt, self.env, expect_ok=False)
         reply = _parse_hook_stdout(res.stdout, self.label, step) if res.returncode == 0 else None
         # Stop can enqueue a landing. The live change's wrote list disappears
         # after follow closes the change. An empty queue alone is too early.

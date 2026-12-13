@@ -52,13 +52,7 @@ mod tests {
                 checks_idle: false,
             }
         );
-        assert_eq!(
-            reg.bound("claude", None).unwrap().wake_capabilities(),
-            WakeCapabilities {
-                can_wake: true,
-                checks_idle: true,
-            }
-        );
+        assert!(reg.bound("claude", None).is_none());
         assert!(reg.bound("alpha", None).is_none());
         assert!(reg.get("alpha").is_none());
 

@@ -273,8 +273,8 @@ sys.exit(1)
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
 
     let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", "PostToolUse"])
+    let mut cmd = Command::new(crate::common::claude_bin());
+    cmd.args(["hook", "PostToolUse"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

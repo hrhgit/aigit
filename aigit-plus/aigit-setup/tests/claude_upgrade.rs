@@ -5,7 +5,7 @@ mod common;
 
 use aigit_plugin_kit::testing::write_exec;
 use common::upgrade::UpgradeEnv;
-use common::{Env, copy_tree, is_ignored, manifest_path, source_hosts_dir, step};
+use common::{Env, is_ignored, manifest_path, step};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -37,31 +37,55 @@ fn market_at(path: &Path) -> String {
     json!({"aigit": {"source": {"source":"directory", "path":path}}}).to_string()
 }
 
-#[test]
-fn foreign_market_is_neither_claimed_installed_nor_removed() {
-    let env = Env::new("claude-foreign-market");
-    let package = env.copy_host_package("claude");
+const KEY: &str = "aigit-agent.host.claude.path";
+const ADAPTER: &str = "aigit-agent-claude";
+const LOCAL: &str = ".claude/settings.local.json";
+const DISABLED: &str = r#"{"enabledPlugins":{"aigit-agent@aigit":false},"keep":1}"#;
+
+fn fixture(name: &str) -> Env {
+    let env = Env::new(name);
     env.write_bin("claude", CLAUDE);
     env.repo.init_aigit();
+    env
+}
+
+fn register(env: &Env) {
+    env.repo.git(
+        &env.repo.repo,
+        &[
+            "config",
+            "--local",
+            KEY,
+            env.repo.bin_dir.join(ADAPTER).to_str().unwrap(),
+        ],
+    );
+}
+
+fn assert_blocked(env: &Env, args: &[&str]) {
+    let result = env.setup(args);
+    assert_eq!(result.code, 1, "{} {}", result.out, result.err);
+    assert_eq!(result.json["failed_step"], "extra-hosts", "{}", result.out);
+    assert_eq!(result.json["error"], "extra_host_failed", "{}", result.out);
+}
+
+#[test]
+fn foreign_market_is_neither_claimed_installed_nor_removed() {
+    let env = fixture("claude-foreign-market");
     let other = market_at(&env.repo.root.join("different/hosts/claude"));
-    env.repo.write(&env.repo.root, MARKETS, "{");
-    let preview = env.setup(&["--only", "agent", "--dry-run"]);
-    assert_eq!(step(&preview.json, "host:claude")["status"], "skip");
-    assert_eq!(env.repo.read(&env.repo.root, MARKETS), "{");
-    env.repo.write(&env.repo.root, MARKETS, &other);
-    for args in [
-        &["--only", "agent"][..],
-        &["--only", "agent", "--global"][..],
-    ] {
-        let install = env.setup(args);
+    for value in ["{", other.as_str()] {
+        env.repo.write(&env.repo.root, MARKETS, value);
+        assert_blocked(&env, &["--host", "claude", "--dry-run"]);
+        assert_blocked(&env, &["--only", "agent"]);
+        assert_blocked(&env, &["--only", "agent", "--global"]);
+        assert_eq!(env.repo.read(&env.repo.root, MARKETS), value);
         assert_eq!(
-            step(&install.json, "host:claude")["status"],
-            "skip",
-            "{}",
-            install.out
+            env.repo
+                .git_try(&env.repo.repo, &["config", "--local", "--get", KEY])
+                .code,
+            1
         );
-        assert!(actions(&env.repo.bin_dir).is_empty());
     }
+    register(&env);
     for dir in [&env.repo.root, &env.repo.repo] {
         env.repo.write(dir, SETTINGS, MIXED);
     }
@@ -71,128 +95,84 @@ fn foreign_market_is_neither_claimed_installed_nor_removed() {
         assert_eq!(host["ok"], false, "{}", report.out);
         assert!(host["problem"].as_str().unwrap().contains("市场"));
     }
-    let remove = env.setup(&["--remove", "--global"]);
-    assert_eq!(remove.code, 0, "{}", remove.out);
+    assert_blocked(&env, &["--host", "claude", "--remove", "--global"]);
     assert!(actions(&env.repo.bin_dir).is_empty());
     for dir in [&env.repo.root, &env.repo.repo] {
         assert_eq!(env.repo.read(dir, SETTINGS), MIXED);
     }
     assert_eq!(env.repo.read(&env.repo.root, MARKETS), other);
-    env.repo
-        .write(&env.repo.root, MARKETS, &market_at(&package));
-    assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], true);
 }
 
 #[test]
-fn project_market_cannot_authorize_removing_an_unrelated_package() {
-    let env = Env::new("claude-project-market");
-    env.copy_host_package("claude");
-    env.write_bin("claude", CLAUDE);
-    env.repo.init_aigit();
-    let mut cfg: Value = serde_json::from_str(MIXED).unwrap();
-    cfg["extraKnownMarketplaces"] =
-        json!({"aigit":{"source":{"source":"github","repo":"example/other"}}});
-    let saved = cfg.to_string();
-    env.repo.write(&env.repo.repo, SETTINGS, &saved);
-    let install = env.setup(&["--only", "agent"]);
-    assert_eq!(install.code, 0, "{}", install.out);
-    assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], false);
-    assert_eq!(env.setup(&["--remove"]).code, 0);
-    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), saved);
+fn project_market_and_user_hooks_cannot_authorize_removal() {
+    let env = fixture("claude-project-market");
+    register(&env);
+    for data in [
+        json!({"extraKnownMarketplaces":{"aigit":{"source":{"source":"github","repo":"other/aigit"}}}}),
+        json!({"hooks":{"Stop":[{"hooks":[{"command":"aigit-agent hook claude Stop"}]}]}}),
+        json!({"enabledPlugins":{"aigit-agent@aigit":true}}),
+    ] {
+        let saved = data.to_string();
+        env.repo.write(&env.repo.repo, SETTINGS, &saved);
+        assert_blocked(&env, &["--host", "claude"]);
+        assert_blocked(&env, &["--host", "claude", "--remove"]);
+        assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), saved);
+    }
     assert!(actions(&env.repo.bin_dir).is_empty());
 }
 
 #[test]
 fn disabled_project_is_not_reenabled_or_hidden_by_user_scope() {
-    let env = Env::new("claude-disable-project");
-    env.copy_host_package("claude");
-    env.write_bin("claude", CLAUDE);
-    env.repo.init_aigit();
-    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false},"keep":1}"#;
-    env.repo.write(&env.repo.repo, SETTINGS, disabled);
-    env.repo.write(&env.repo.root, SETTINGS, MIXED);
-    let install = env.setup(&["--only", "agent"]);
-    assert_eq!(install.code, 0, "{}", install.out);
-    assert_eq!(step(&install.json, "host:claude")["status"], "skip");
+    let env = fixture("claude-disable-project");
+    assert_eq!(env.setup(&["--only", "agent", "--global"]).code, 0);
+    env.repo.write(&env.repo.repo, SETTINGS, DISABLED);
+    assert_blocked(&env, &["--only", "agent"]);
     let check = env.setup(&["--check"]);
-    assert_eq!(check.code, 1, "{}", check.out);
-    let h = claude(&check.json);
-    assert_eq!(h["ok"], false);
-    assert_eq!(h["active_scopes"], json!(["global"]));
-    assert!(h["problem"].as_str().unwrap().contains("停用"));
-    let global = env.setup(&["--check", "--global"]);
-    assert_eq!(claude(&global.json)["ok"], true);
-    fs::remove_file(env.repo.root.join(SETTINGS)).unwrap();
-    let retry = env.setup(&["--only", "agent"]);
-    assert_eq!(retry.code, 0, "{}", retry.out);
-    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), disabled);
-    assert!(actions(&env.repo.bin_dir).is_empty());
+    assert_eq!(claude(&check.json)["missing_dirs"], json!([env.repo.repo]));
+    assert_eq!(
+        claude(&env.setup(&["--check", "--global"]).json)["ok"],
+        true
+    );
+    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), DISABLED);
+    assert_eq!(actions(&env.repo.bin_dir).len(), 1);
 }
 
 #[test]
-fn local_enable_without_a_registration_does_not_override_team_opt_out() {
-    let env = Env::new("claude-team-opt-out");
-    env.copy_host_package("claude");
-    env.write_bin("claude", CLAUDE);
-    env.repo.init_aigit();
-    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false},"keep":1}"#;
-    let local = ".claude/settings.local.json";
-    env.repo.write(&env.repo.repo, SETTINGS, disabled);
-    env.repo.write(&env.repo.repo, local, MIXED);
-    for args in [&["--only", "agent", "--dry-run"][..], &["--only", "agent"]] {
-        let out = env.setup(args);
-        assert_eq!(
-            step(&out.json, "host:claude")["status"],
-            "skip",
-            "{}",
-            out.out
-        );
-    }
-    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), disabled);
-    assert_eq!(env.repo.read(&env.repo.repo, local), MIXED);
+fn local_enable_without_registration_cannot_override_team_opt_out() {
+    let env = fixture("claude-team-opt-out");
+    env.repo.write(&env.repo.repo, SETTINGS, DISABLED);
+    env.repo.write(&env.repo.repo, LOCAL, MIXED);
+    assert_blocked(&env, &["--only", "agent", "--dry-run"]);
+    assert_blocked(&env, &["--only", "agent"]);
+    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), DISABLED);
+    assert_eq!(env.repo.read(&env.repo.repo, LOCAL), MIXED);
     assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], false);
     assert!(actions(&env.repo.bin_dir).is_empty());
 }
 
 #[test]
 fn local_opt_out_does_not_leave_the_managed_project_hook_on_remove() {
-    let env = Env::new("claude-remove-under-local");
-    env.copy_host_package("claude");
-    env.write_bin("claude", CLAUDE);
-    env.repo.init_aigit();
-    let local = ".claude/settings.local.json";
-    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false}}"#;
+    let env = fixture("claude-remove-under-local");
     for args in [&["--remove"][..], &["--remove", "--global"]] {
         assert_eq!(env.setup(&["--only", "agent"]).code, 0);
         assert!(manifest_path(&env, &env.repo.repo).exists());
-        env.repo.write(&env.repo.repo, local, disabled);
+        env.repo.write(&env.repo.repo, LOCAL, DISABLED);
         assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], false);
         let out = env.setup(args);
         assert_eq!(out.code, 0, "{}", out.out);
         assert!(!env.repo.repo.join(SETTINGS).exists(), "{}", out.out);
         assert!(!manifest_path(&env, &env.repo.repo).exists());
-        assert_eq!(env.repo.read(&env.repo.repo, local), disabled);
-        fs::remove_file(env.repo.repo.join(local)).unwrap();
+        assert_eq!(env.repo.read(&env.repo.repo, LOCAL), DISABLED);
+        fs::remove_file(env.repo.repo.join(LOCAL)).unwrap();
     }
 }
 
 #[test]
 fn local_opt_out_stays_in_its_worktree_when_the_list_depends_on_cwd() {
-    let env = Env::new("claude-local-opt-out");
-    env.copy_host_package("claude");
-    env.repo.init_aigit();
-    let other = env.repo.root.join("other");
-    let connect = env.repo.aigit_raw(
-        &env.repo.repo,
-        &["connect", other.to_str().unwrap()],
-        &[],
-        None,
-    );
-    assert_eq!(connect.code, 0, "{}", connect.err);
-    let local = ".claude/settings.local.json";
-    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false}}"#;
-    env.repo.write(&env.repo.root, SETTINGS, MIXED);
-    env.repo.write(&env.repo.repo, local, disabled);
+    let env = fixture("claude-local-opt-out");
+    let other = env.repo.connect("other");
+    assert_eq!(env.setup(&["--only", "agent", "--global"]).code, 0);
+    env.repo.write(&env.repo.repo, LOCAL, DISABLED);
     env.write_bin(
         "claude",
         &CLAUDE.replace(
@@ -200,63 +180,57 @@ fn local_opt_out_stays_in_its_worktree_when_the_list_depends_on_cwd() {
             "scope=\"user\", enabled=not Path('.claude/settings.local.json').exists()",
         ),
     );
-    let install = env.setup(&["--only", "agent"]);
-    assert_eq!(install.code, 0, "{}", install.out);
     let check = env.setup(&["--check"]);
-    let host = claude(&check.json);
-    assert_eq!(host["scope"], "partial");
-    assert_eq!(host["missing_dirs"], json!([env.repo.repo]));
-    assert!(host["problem"].as_str().unwrap().contains("停用"));
+    assert_eq!(claude(&check.json)["scope"], "partial");
+    assert_eq!(claude(&check.json)["missing_dirs"], json!([env.repo.repo]));
     assert_eq!(
         claude(&env.setup(&["--check", "--global"]).json)["ok"],
         true
     );
     assert!(!other.join(SETTINGS).exists());
-    assert_eq!(env.repo.read(&env.repo.repo, local), disabled);
-    assert!(actions(&env.repo.bin_dir).is_empty());
+    assert_eq!(env.repo.read(&env.repo.repo, LOCAL), DISABLED);
+    assert_eq!(actions(&env.repo.bin_dir).len(), 1);
 }
 
 #[test]
 fn incomplete_list_cannot_authorize_user_removal_or_a_second_project_install() {
-    let env = Env::new("claude-list-scope");
-    env.copy_host_package("claude");
-    env.repo.init_aigit();
-    let listing = r#"[{"id":"aigit-agent@aigit","enabled":true,"projectPath":"/another"},
-        {"id":"aigit-agent@aigit","scope":"user"},
-        {"id":"aigit-agent@aigit","scope":"local","enabled":true}]"#;
+    let env = fixture("claude-list-scope");
+    assert_eq!(env.setup(&["--host", "claude"]).code, 0);
+    assert_eq!(env.setup(&["--host", "claude", "--remove"]).code, 0);
+    let listing = r#"[{"id":"aigit-agent@aigit","enabled":true,"projectPath":"/another"},{"id":"aigit-agent@aigit","scope":"user"},{"id":"aigit-agent@aigit","scope":"local","enabled":true}]"#;
     env.write_bin(
         "claude",
-        &CLAUDE.replace(
-            "print(json.dumps(result))",
-            &format!("print('{0}')", listing.replace('\n', "")),
-        ),
+        &CLAUDE.replace("print(json.dumps(result))", &format!("print('{listing}')")),
     );
-    let local = ".claude/settings.local.json";
-    env.repo.write(&env.repo.repo, local, MIXED);
+    env.repo.write(&env.repo.repo, LOCAL, MIXED);
     let install = env.setup(&["--only", "agent"]);
     assert_eq!(install.code, 0, "{}", install.out);
-    let check = env.setup(&["--check"]);
-    let h = claude(&check.json);
-    assert_eq!(h["active_scopes"], json!(["local"]));
-    assert_eq!(h["scope"], "local");
-    assert_eq!(h["ok"], true);
-    let global = env.setup(&["--check", "--global"]);
-    assert_eq!(claude(&global.json)["ok"], false);
+    assert_eq!(
+        step(&install.json, "extra-hosts")["extra_hosts"][0]["items"][0]["message"],
+        "local"
+    );
+    assert_eq!(
+        claude(&env.setup(&["--check", "--global"]).json)["ok"],
+        false
+    );
     env.repo.write(&env.repo.root, SETTINGS, MIXED);
-    let remove = env.setup(&["--remove", "--global"]);
-    assert_eq!(remove.code, 0, "{}", remove.out);
+    assert_eq!(env.setup(&["--remove", "--global"]).code, 0);
     assert_eq!(env.repo.read(&env.repo.root, SETTINGS), MIXED);
-    assert_eq!(env.repo.read(&env.repo.repo, local), MIXED);
+    assert_eq!(env.repo.read(&env.repo.repo, LOCAL), MIXED);
     assert!(!env.repo.repo.join(SETTINGS).exists());
-    assert!(actions(&env.repo.bin_dir).is_empty());
+    assert_eq!(actions(&env.repo.bin_dir).len(), 2);
 }
 
 #[test]
 fn preenabled_project_survives_failed_removal_and_reinstall() {
     let env = Env::new("claude-preenabled-fail");
-    let pkg = env.copy_host_package("claude");
+    let pkg = env.repo.root.join(".claude/aigit-marketplace");
     let fail = env.write_bin("claude", CLAUDE).with_extension("fail");
-    env.repo.write(&env.repo.repo, SETTINGS, MIXED);
+    env.repo.write(
+        &env.repo.repo,
+        SETTINGS,
+        r#"{"enabledPlugins":{"other@mkt":true},"permissions":{"allow":["Read"]}}"#,
+    );
     let assert_state = |enabled: bool| {
         let cfg: Value = serde_json::from_str(&env.repo.read(&env.repo.repo, SETTINGS)).unwrap();
         assert_eq!(cfg["enabledPlugins"]["other@mkt"], true);
@@ -270,18 +244,19 @@ fn preenabled_project_survives_failed_removal_and_reinstall() {
     };
     let install = ["--only", "agent"];
     let initial = env.setup(&install);
-    assert_eq!(step(&initial.json, "host:claude")["status"], "skip");
+    assert_eq!(step(&initial.json, "extra-hosts")["status"], "done");
     assert_state(true);
-    assert!(actions(&env.repo.bin_dir).is_empty());
+    assert_eq!(actions(&env.repo.bin_dir).len(), 1);
+    fs::remove_file(env.repo.bin_dir.join("claude.log")).unwrap();
 
     for (op, args, error) in [
-        ("uninstall", &["--remove"][..], "host_remove"),
-        ("install", &install[..], "host_install"),
+        ("uninstall", &["--remove"][..], "extra_host_failed"),
+        ("install", &install[..], "extra_host_failed"),
     ] {
         fs::write(&fail, op).unwrap();
         let failed = env.setup(args);
         assert_eq!(failed.code, 1, "{}", failed.out);
-        assert_eq!(failed.json["failed_step"], "host:claude");
+        assert_eq!(failed.json["failed_step"], "extra-hosts");
         assert_eq!(failed.json["error"], error);
         if op == "uninstall" {
             assert_eq!(step(&failed.json, "uninstall:agent")["status"], "not_run");
@@ -305,138 +280,140 @@ fn preenabled_project_survives_failed_removal_and_reinstall() {
 }
 
 #[test]
-fn project_and_user_enablement_are_both_visible_without_writing() {
-    let env = Env::new("claude-scopes");
-    env.copy_host_package("claude");
-    env.write_bin("claude", CLAUDE);
-    env.repo.init_aigit();
-    let other = env.repo.root.join("other");
-    let connect = env.repo.aigit_raw(
-        &env.repo.repo,
-        &["connect", other.to_str().unwrap()],
-        &[],
-        None,
-    );
-    assert_eq!(connect.code, 0, "{}", connect.err);
-    for root in [&env.repo.repo, &env.repo.root] {
-        env.repo.write(root, SETTINGS, MIXED);
-    }
-    let install = env.setup(&["--only", "agent"]);
-    assert_eq!(install.code, 0, "{}", install.out);
-    for (args, scope) in [
-        (&["--check"][..], "project"),
-        (&["--check", "--global"][..], "global"),
-    ] {
-        let report = env.setup(args);
-        let host = claude(&report.json);
-        assert_eq!(host["scope"], scope);
-        assert_eq!(host["active_scopes"], json!(["project", "global"]));
-        if scope == "project" {
-            let dirs = host["dirs"].as_array().unwrap();
-            assert_eq!(dirs.len(), 2);
-            for (dir, scopes) in [
-                (&env.repo.repo, json!(["project", "global"])),
-                (&other, json!(["global"])),
-            ] {
-                let row = dirs.iter().find(|r| r["dir"] == json!(dir)).unwrap();
-                assert_eq!(row["active_scopes"], scopes);
-            }
-        }
-    }
-    assert!(actions(&env.repo.bin_dir).is_empty());
-    assert!(!other.join(SETTINGS).exists());
-    for root in [&env.repo.repo, &env.repo.root] {
-        assert_eq!(env.repo.read(root, SETTINGS), MIXED);
-    }
-}
-
-#[test]
-fn marketplace_argument_follows_current_through_upgrade_and_rollback() {
+fn registration_and_ten_installed_commands_follow_current_through_upgrade_and_rollback() {
     let env = UpgradeEnv::new("claude-market");
-    let current = env.repo.root.join("current");
+    let current = env.repo.root.join("current's bin");
     let bin = current.join("bin");
+    let exe = aigit_plugin_kit::testing::build_bin(&env.setup_bin, "aigit-host-claude", ADAPTER);
     for dir in [&env.v1_bin, &env.v2_bin] {
-        copy_tree(
-            &source_hosts_dir().join("claude"),
-            &dir.parent().unwrap().join("hosts/claude"),
-        );
+        aigit_plugin_kit::testing::link_bin(dir, &exe, ADAPTER);
         write_exec(dir.join("claude"), CLAUDE);
     }
     symlink(env.v1_bin.parent().unwrap(), &current).unwrap();
-    let setup = || {
-        env.run_aigit(
+    let run = |args: &[&str]| env.run_aigit(&bin, &env.repo.repo, args);
+    let dry = run(&["setup", "--only", "agent", "--dry-run", "--json"]);
+    assert_eq!(dry.code, 0, "{}", dry.out);
+    assert_eq!(
+        env.repo
+            .git_try(&env.repo.repo, &["config", "--get", KEY])
+            .code,
+        1
+    );
+    let market = env.repo.root.join(".claude/aigit-marketplace");
+    assert!(!market.exists());
+    let first = run(&["setup", "--only", "agent", "--json"]);
+    assert_eq!(first.code, 0, "{}", first.out);
+    assert_eq!(actions(&bin)[0][4], json!(market));
+    assert_eq!(
+        env.repo.git(&env.repo.repo, &["config", "--get-all", KEY]),
+        bin.join(ADAPTER).to_str().unwrap()
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(market.join("hooks/hooks.json")).unwrap()).unwrap();
+    assert_eq!(config["hooks"].as_object().unwrap().len(), 10);
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PostToolBatch",
+        "SubagentStop",
+        "Stop",
+        "StopFailure",
+        "SessionEnd",
+    ] {
+        let rules = &config["hooks"][event];
+        assert_eq!(rules.as_array().unwrap().len(), 1);
+        assert_eq!(rules[0]["hooks"].as_array().unwrap().len(), 1);
+        let command = rules[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.ends_with(&format!("aigit-agent-claude' hook {event}")));
+        let mut payload = json!({"session_id":"native", "cwd":env.repo.repo, "hook_event_name":event, "tool_name":"Bash", "tool_input":{"command":"true"},"tool_use_id":"tool", "background_tasks":[],"source":"startup"});
+        if event == "SubagentStop" {
+            payload["agent_id"] = json!("worker-1");
+        }
+        let out = env.exec_with_path(
+            Path::new("sh"),
             &bin,
             &env.repo.repo,
-            &["setup", "--only", "agent", "--json"],
-        )
-    };
-    let first = setup();
-    assert_eq!(first.code, 0, "{}", first.out);
-    let calls = actions(&bin);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0],
-        json!([
-            "plugin",
-            "install",
-            "aigit-agent",
-            "--marketplace",
-            current.join("hosts/claude"),
-            "--scope",
-            "project",
-            "--json"
-        ])
-    );
-    let market = Path::new(calls[0][4].as_str().unwrap());
-    env.repo.write(&env.repo.root, MARKETS, &market_at(market));
-    assert_eq!(market, current.join("hosts/claude"));
+            &[
+                "-c",
+                &format!("printf '%s' \"$1\" | {command}"),
+                "hook",
+                &payload.to_string(),
+            ],
+        );
+        assert_eq!(out.code, 0, "{event} {} {}", out.out, out.err);
+        assert!(out.err.is_empty(), "{event} {}", out.err);
+        if event == "SessionStart" {
+            assert!(
+                out.json["hookSpecificOutput"]["additionalContext"].is_string(),
+                "{}",
+                out.out
+            );
+        }
+    }
     for dir in [&env.v2_bin, &env.v1_bin, &env.v2_bin] {
         fs::remove_file(&current).unwrap();
         symlink(dir.parent().unwrap(), &current).unwrap();
-        let rerun = setup();
+        let rerun = run(&["setup", "--host", "claude", "--json"]);
         assert_eq!(rerun.code, 0, "{}", rerun.out);
-        assert_eq!(step(&rerun.json, "host:claude")["status"], "skip");
-        let check = env.run_aigit(&bin, &env.repo.repo, &["setup", "--check", "--json"]);
-        assert_eq!(check.code, 0, "{}", check.out);
-        assert_eq!(claude(&check.json)["package"], json!(market));
-        assert_eq!(actions(&env.v1_bin), calls);
+        assert_eq!(rerun.json["changed"], false);
+        let check = run(&["setup", "--check", "--json"]);
+        assert_eq!(claude(&check.json)["program"], json!(bin.join(ADAPTER)));
+        assert_eq!(actions(&env.v1_bin).len(), 1);
         assert!(actions(&env.v2_bin).is_empty());
-        assert_eq!(
-            market.canonicalize().unwrap(),
-            dir.parent().unwrap().join("hosts/claude")
-        );
     }
-    // A previous release path is usable only while its native entry still matches.
-    let old = env.v1_bin.parent().unwrap().join("hosts/claude");
-    env.repo.write(&env.repo.root, MARKETS, &market_at(&old));
-    let check = || env.run_aigit(&bin, &env.repo.repo, &["setup", "--check", "--json"]);
-    assert_eq!(claude(&check().json)["ok"], true);
-    fs::write(old.join("hooks/hooks.json"), "{}").unwrap();
-    assert_eq!(claude(&check().json)["ok"], false);
-    env.repo.write(&env.repo.root, MARKETS, &market_at(market));
-    fs::rename(env.v1_bin.parent().unwrap(), env.repo.root.join("retired")).unwrap();
-    assert!(market.join(".claude-plugin/marketplace.json").is_file());
-    assert!(actions(&bin).is_empty());
 }
 
 #[test]
-fn linking_only_setup_cannot_select_a_different_installations_marketplace() {
-    let env = UpgradeEnv::new("claude-market-file-link");
-    for bin in [&env.v1_bin, &env.v2_bin] {
-        copy_tree(
-            &source_hosts_dir().join("claude"),
-            &bin.parent().unwrap().join("hosts/claude"),
-        );
-    }
-    let alias = env.v2_bin.join("aigit-setup");
-    fs::remove_file(&alias).unwrap();
-    symlink(env.v1_bin.join("aigit-setup"), &alias).unwrap();
-    write_exec(env.v2_bin.join("claude"), CLAUDE);
-    let result = env.run_setup_bin(&alias, &env.v2_bin, &["--check", "--json"]);
-    assert_eq!(
-        claude(&result.json)["package"],
-        json!(env.v1_bin.parent().unwrap().join("hosts/claude")),
-        "{}",
-        result.out
+fn stale_cache_duplicate_entry_and_modified_market_block_mutation() {
+    let env = fixture("claude-cache");
+    assert_eq!(env.setup(&["--host", "claude"]).code, 0);
+    let config = env.repo.root.join(".claude");
+    let file = config.join("aigit-marketplace/hooks/hooks.json");
+    let mut hooks: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let cache = config.join("plugins/cache/old");
+    let index = ".claude/plugins/installed_plugins.json";
+    env.repo.write(
+        &env.repo.root,
+        index,
+        &json!({"plugins":{"aigit-agent@aigit":[{"scope":"project","installPath":cache}]}})
+            .to_string(),
     );
+    let old = json!({"type":"command","command":"aigit-agent hook claude Stop"});
+    hooks["hooks"]["Stop"][0]["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .push(old);
+    env.repo
+        .write(&cache, "hooks/hooks.json", &hooks.to_string());
+    for args in [&["--host", "claude"][..], &["--host", "claude", "--remove"]] {
+        assert_blocked(&env, args);
+    }
+    assert_eq!(env.setup(&["--host", "claude", "--check"]).code, 1);
+    fs::remove_file(env.repo.root.join(index)).unwrap();
+    fs::write(&file, "user content").unwrap();
+    assert_blocked(&env, &["--host", "claude"]);
+    assert_eq!(fs::read_to_string(file).unwrap(), "user content");
+    assert_eq!(actions(&env.repo.bin_dir).len(), 1);
+}
+
+#[test]
+fn symlink_and_explicit_registration_are_never_replaced() {
+    let env = fixture("claude-links");
+    let outside = env.repo.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, env.repo.repo.join(".claude")).unwrap();
+    assert_blocked(&env, &["--host", "claude"]);
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    let chosen = env.repo.root.join("missing-adapter");
+    env.repo
+        .git(&env.repo.repo, &["config", KEY, chosen.to_str().unwrap()]);
+    assert_blocked(&env, &["--host", "claude"]);
+    assert_eq!(
+        env.repo.git(&env.repo.repo, &["config", "--get-all", KEY]),
+        chosen.to_str().unwrap()
+    );
+    assert!(actions(&env.repo.bin_dir).is_empty());
 }

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude SessionStart"
+            "command": "aigit-agent-claude hook SessionStart"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude UserPromptSubmit"
+            "command": "aigit-agent-claude hook UserPromptSubmit"
           }
         ]
       }
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude PreToolUse",
+            "command": "aigit-agent-claude hook PreToolUse",
             "onFailure": "continue"
           }
         ]
@@ -37,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude PostToolUse"
+            "command": "aigit-agent-claude hook PostToolUse"
           }
         ]
       }
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude PostToolUseFailure"
+            "command": "aigit-agent-claude hook PostToolUseFailure"
           }
         ]
       }
@@ -57,7 +57,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude PostToolBatch"
+            "command": "aigit-agent-claude hook PostToolBatch"
           }
         ]
       }
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude SubagentStop",
+            "command": "aigit-agent-claude hook SubagentStop",
             "timeout": 630
           }
         ]
@@ -78,7 +78,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude Stop",
+            "command": "aigit-agent-claude hook Stop",
             "timeout": 630
           }
         ]
@@ -89,7 +89,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude StopFailure"
+            "command": "aigit-agent-claude hook StopFailure"
           }
         ]
       }
@@ -99,7 +99,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook claude SessionEnd"
+            "command": "aigit-agent-claude hook SessionEnd"
           }
         ]
       }

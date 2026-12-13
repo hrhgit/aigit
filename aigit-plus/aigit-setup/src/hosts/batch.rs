@@ -1,9 +1,9 @@
 //! 多工作目录批量宿主探测：
 //! - 同一家宿主对所有目录都一样的查询（程序在不在 PATH、插件包位置、全局配置/列表）只做一次；
-//! - 四家宿主的全局探测并行执行，各目录的项目级检查用 `map_parallel`（复用 `aigit-plugin-kit`
+//! - 内置宿主的全局探测并行执行，各目录的项目级检查用 `map_parallel`（复用 `aigit-plugin-kit`
 //!   并发原语，默认上限 8）并行执行并严格保持原有顺序。
 
-use super::{Host, HostInspection, agy, claude, codex, dsh, find_package};
+use super::{Host, HostInspection, agy, codex, dsh, find_package};
 use crate::parallel::map_parallel;
 use crate::platform;
 use std::path::{Path, PathBuf};
@@ -26,9 +26,9 @@ pub struct HostProbed {
     pub per_dir: Vec<HostInspection>,
 }
 
-/// 批量扫描 `Host::ALL` 在 `workdirs` 下的只读状态，严格保持 `Host::ALL` 与 `workdirs` 顺序。
+/// 批量扫描 `Host::BUILTINS` 在 `workdirs` 下的只读状态，严格保持 `Host::BUILTINS` 与 `workdirs` 顺序。
 ///
-/// `include_dirs` 为 `true` 时，对支持项目级的宿主（`claude`、`agy`）并行检查全部 `workdirs`；
+/// `include_dirs` 为 `true` 时，对支持项目级的宿主（`agy`）并行检查全部 `workdirs`；
 /// 为 `false`（例如 `--global`）时只做一次宿主级检查，不遍历目录。
 pub fn scan_all(
     workdirs: &[PathBuf],
@@ -36,7 +36,7 @@ pub fn scan_all(
     dsh_profiles: &[String],
     include_dirs: bool,
 ) -> Vec<HostReport> {
-    map_parallel(&Host::ALL, |&host| HostReport {
+    map_parallel(&Host::BUILTINS, |&host| HostReport {
         host,
         probe: scan_host(host, workdirs, fallback_dir, dsh_profiles, include_dirs),
     })
@@ -58,26 +58,7 @@ pub fn scan_host(
     };
     let check_dirs = include_dirs && host.supports_project() && !workdirs.is_empty();
     match host {
-        Host::Claude => {
-            let global = claude::ClaudeGlobal::probe(
-                program,
-                package,
-                searched_packages,
-                workdirs,
-                primary_dir,
-            );
-            if check_dirs {
-                let per_dir = map_parallel(workdirs, |dir| global.inspect_dir(Some(dir.as_path())));
-                let single = per_dir[0].clone();
-                Some(HostProbed { single, per_dir })
-            } else {
-                let single = global.inspect_dir(primary_dir);
-                Some(HostProbed {
-                    single,
-                    per_dir: Vec::new(),
-                })
-            }
-        }
+        Host::Claude => None,
         Host::Agy => {
             let global = agy::AgyGlobal::probe(program, package, searched_packages, primary_dir);
             if check_dirs {

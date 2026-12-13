@@ -33,6 +33,31 @@ fn ensure_aigit() {
     aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-agent"));
 }
 
+pub fn claude_bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        aigit_plugin_kit::testing::build_bin(
+            Path::new(env!("CARGO_BIN_EXE_aigit-agent")),
+            "aigit-host-claude",
+            "aigit-agent-claude",
+        )
+    })
+}
+
+pub fn hook_command(host: &str, name: &str) -> Command {
+    let mut command = if host == "claude" {
+        let mut command = Command::new(claude_bin());
+        command.arg("hook");
+        command
+    } else {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        command.args(["hook", host]);
+        command
+    };
+    command.arg(name);
+    command
+}
+
 pub struct Scene {
     pub root: PathBuf,
     pub home: PathBuf,
@@ -77,6 +102,10 @@ impl Scene {
         scene.git(&scene.repo, &["add", "."]);
         scene.git(&scene.repo, &["commit", "-qm", "init"]);
         scene.aigit_quiet(&scene.repo, &["init"]);
+        scene.config(
+            "aigit-agent.host.claude.path",
+            claude_bin().to_str().unwrap(),
+        );
         for dir in dirs {
             scene.aigit_quiet(&scene.repo, &["connect", &format!("../{dir}")]);
         }
@@ -178,9 +207,8 @@ impl Scene {
 
     /// Run the hook of `host` named `name` with `payload`; the raw output.
     pub fn host_hook(&self, host: &str, name: &str, payload: &Value) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        cmd.args(["hook", host, name])
-            .stdin(Stdio::piped())
+        let mut cmd = hook_command(host, name);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.env(&mut cmd);

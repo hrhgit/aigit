@@ -88,10 +88,7 @@ fn native_hosts_stay_available_even_with_a_colliding_registration() {
     register(&repo, "codex", &repo.root.join("gone"));
     let out = repo.exec(AGENT, &repo.repo, &["hosts", "--json"], &[], None);
     assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(
-        out.json,
-        json!({"ok":true,"hosts":["claude","codex","agy","dsh"]})
-    );
+    assert_eq!(out.json, json!({"ok":true,"hosts":["codex","agy","dsh"]}));
     assert_eq!(before.out, matchers().out);
     let hook = repo.exec(
         AGENT,
@@ -198,15 +195,7 @@ fn invalid_registration_is_isolated_and_never_falls_back_to_path() {
     fs::remove_file(missing).unwrap();
     let duplicate = adapter(&repo, "duplicate");
     register(&repo, "duplicate", &duplicate);
-    for id in [
-        "agy",
-        "claude",
-        "codex",
-        "dsh",
-        "Bad",
-        "7wrong",
-        "two.words",
-    ] {
+    for id in ["agy", "-bad", "codex", "dsh", "Bad", "7wrong", "two.words"] {
         register(&repo, id, &good);
     }
     register(&repo, "relative", Path::new("aigit-agent-good"));

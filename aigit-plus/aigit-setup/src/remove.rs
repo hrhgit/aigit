@@ -41,7 +41,6 @@ pub(crate) enum RemoveAction {
     },
     OrphanAgyProject(PathBuf),
     RefreshOwned(Vec<PathBuf>),
-    RemoveGenerated,
     RemoveExclude,
     UnregisterDirHook,
     Plugin(Plugin),
@@ -183,6 +182,30 @@ pub(crate) fn agent_removal(
             },
         );
     }
+    if global && !dirs.is_empty() {
+        let registry = aigit_host_kit::Registry::read(git.command())?;
+        for host in aigit_host_kit::Bundled::ALL {
+            if host.adapter().is_some()
+                && host.supports_project()
+                && registry.ids().iter().any(|id| id == host.as_str())
+                && let Some(mut ext) = ext_hosts_steps::plan_step(
+                    ctx,
+                    &dirs,
+                    false,
+                    true,
+                    dry_run,
+                    Some(host.as_str()),
+                )?
+            {
+                ext.record.id = format!("extra-hosts:project:{}", host.as_str());
+                steps.push(PlannedRemove {
+                    record: ext.record,
+                    action: ext.call.map(RemoveAction::ExtraHosts),
+                    disclose_global: false,
+                });
+            }
+        }
+    }
     if let Some(ext) = ext_hosts_steps::plan_step(ctx, &dirs, global, true, dry_run, None)? {
         steps.push(PlannedRemove {
             record: ext.record,
@@ -191,7 +214,7 @@ pub(crate) fn agent_removal(
         });
     }
     if !ctx.bare {
-        if let Some(step) = make_generated_remove_step(git)? {
+        if let Some(step) = make_generated_report_step(git)? {
             steps.push(step);
         }
         steps.push(make_exclude_remove_step(ctx)?);
@@ -213,11 +236,13 @@ fn build_remove_plan(
     let touches_agent = cfg.plugins.contains(&Plugin::Agent)
         || (!partial && saved.managed.contains(&Plugin::Agent));
 
-    // 1. 撤宿主 hook、aigit.generated、info/exclude 与 setup 自身事件登记。
+    // 1. 撤宿主 hook、info/exclude 与 setup 自身事件登记，并只读报告保留的旧版 aigit-setup.generated。
     if touches_agent {
         steps.extend(agent_removal(ctx, cfg, opts.global, opts.dry_run)?);
     } else if !partial {
-        if let Some(step) = make_generated_remove_step(git)? {
+        if !ctx.bare
+            && let Some(step) = make_generated_report_step(git)?
+        {
             steps.push(step);
         }
         if exclude::plan(git, ctx.project_dir(), &[])?.has_block {
@@ -293,33 +318,13 @@ pub(crate) fn skip_remove(
     }
 }
 
-fn make_generated_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Option<PlannedRemove>> {
-    let insp = generated::inspect(git)?;
-    let note = generated::unowned_note(&insp.unowned);
-    if insp.managed.is_empty() {
-        return Ok(note.map(|n| {
-            skip_remove(
-                "generated",
-                "generated_remove",
-                generated::KEY_GENERATED,
-                "从 aigit.generated 撤掉本程序写入的条目",
-                n,
-            )
-        }));
-    }
-    let cmd = format!("从 aigit.generated 撤掉 {}", insp.managed.join("、"));
-    let rec = StepRecord::simple(
-        "generated",
-        "generated_remove",
-        generated::KEY_GENERATED,
-        StepStatus::Planned,
-        cmd,
-    )
-    .with_affects(vec![".git/config (aigit.generated)".into()])
-    .with_note(note);
+fn make_generated_report_step(git: &aigit_plugin_kit::git::Git) -> Result<Option<PlannedRemove>> {
+    let Some(record) = generated::report_step_record(git)? else {
+        return Ok(None);
+    };
     Ok(Some(PlannedRemove {
-        record: rec,
-        action: Some(RemoveAction::RemoveGenerated),
+        record,
+        action: None,
         disclose_global: false,
     }))
 }
@@ -548,7 +553,6 @@ fn execute_one(
                 changed
             })
             .map_err(|e| (e, None)),
-        RemoveAction::RemoveGenerated => generated::remove(git).map_err(|e| (e, None)),
         RemoveAction::RemoveExclude => exclude::apply(git, ctx.project_dir(), &[])
             .map(|(changed, _)| changed)
             .map_err(|e| (e, None)),

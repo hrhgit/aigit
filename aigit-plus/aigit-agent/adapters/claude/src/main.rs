@@ -1,10 +1,9 @@
-//! Exercise the same native adapter over v1 before switching the marketplace.
-//! Run only in a test repository with `claude-code` registered to this binary.
+mod setup;
 
 use aigit_host_claude::Claude;
 use aigit_host_kit::{
     client,
-    contract::{CONTRACT_VERSION, Output},
+    contract::{CONTRACT_VERSION, Host, Output},
     frame, native,
     wire::{WakeRequest, WakeResponse},
 };
@@ -13,10 +12,10 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const ID: &str = "claude-code";
+const ID: &str = "claude";
 
 fn hook(name: Option<&str>, raw: &[u8]) -> Result<i32, String> {
-    let event = match native::parse(&Claude, name, raw, true) {
+    let event = match native::parse(&Claude, name, raw, !aigit_host_kit::replay::active()) {
         Ok(event) => event,
         Err(Output {
             code,
@@ -30,21 +29,35 @@ fn hook(name: Option<&str>, raw: &[u8]) -> Result<i32, String> {
             return Ok(code);
         }
     };
+    if let Some(reply) = aigit_host_kit::replay::observe(&event) {
+        let output = Claude.render(&event, &reply);
+        io::stdout()
+            .write_all(output.stdout.as_bytes())
+            .map_err(|err| err.to_string())?;
+        eprint!("{}", output.stderr);
+        return Ok(output.code);
+    }
+    let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
+    let root = event.cwd.as_deref().unwrap_or(&cwd);
+    if aigit_host_kit::hook_repository(root, &event).is_none() {
+        return Ok(0);
+    }
     let program = platform::invoked_exe().map_err(|e| e.to_string())?;
-    // The parity runner supplies an absolute path. For a Cargo example the
-    // matching base is one level above target/<profile>/examples/.
     let base = match std::env::var_os("AIGIT_AGENT_BIN") {
         Some(path) => PathBuf::from(path),
         None => program
             .parent()
-            .and_then(|p| p.parent())
             .and_then(|p| platform::find_in_dir(p, "aigit-agent"))
             .ok_or("请用 AIGIT_AGENT_BIN 指定配套的底座程序")?,
     };
     if !base.is_absolute() {
         return Err("AIGIT_AGENT_BIN 需要绝对路径".into());
     }
-    let mut child = Command::new(base)
+    let mut command = Command::new(base);
+    if let Some(dir) = &event.cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
         .args(["host", "hook", ID])
         .arg(program)
         .stdin(Stdio::piped())
@@ -70,6 +83,7 @@ fn hook(name: Option<&str>, raw: &[u8]) -> Result<i32, String> {
 fn run() -> Result<i32, String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("setup") if args.len() == 1 => setup::run(),
         Some("hook") if args.len() <= 2 => {
             let mut raw = Vec::new();
             io::stdin()
@@ -93,11 +107,12 @@ fn run() -> Result<i32, String> {
             )?;
             Ok(0)
         }
-        _ => Err("用法：claude-code hook [事件] | wake".into()),
+        _ => Err("用法：aigit-agent-claude hook [事件] | setup | wake".into()),
     }
 }
 
 fn main() {
+    aigit_plugin_kit::version::handle("aigit-agent-claude", env!("CARGO_PKG_VERSION"));
     std::process::exit(run().unwrap_or_else(|e| {
         eprintln!("{ID}: {e}");
         1

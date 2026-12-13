@@ -9,25 +9,19 @@ mod tests;
 mod util;
 
 use crate::contract::{Host, HostWakeAdapter, WakeAdapter};
-use aigit_host_claude::Claude;
-use aigit_host_kit::Bundled;
 use serde_json::{Value, json};
 
-fn native(id: Bundled) -> Box<dyn Host> {
-    match id {
-        Bundled::Claude => Box::new(Claude),
-        Bundled::Codex => Box::new(codex::Codex),
-        Bundled::Agy => Box::new(agy::Agy),
-        Bundled::Dsh => Box::new(dsh::Dsh),
-    }
-}
-
 pub fn all() -> impl Iterator<Item = Box<dyn Host>> {
-    Bundled::ALL.into_iter().map(native)
+    let builtins: [Box<dyn Host>; 3] = [
+        Box::new(codex::Codex),
+        Box::new(agy::Agy),
+        Box::new(dsh::Dsh),
+    ];
+    builtins.into_iter()
 }
 
 pub fn by_name(name: &str) -> Option<Box<dyn Host>> {
-    Bundled::named(name).map(native)
+    all().find(|host| host.name() == name)
 }
 
 /// Resolve a built-in host's reverse-wake adapter by name.

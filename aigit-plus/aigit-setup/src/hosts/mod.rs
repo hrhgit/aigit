@@ -222,7 +222,7 @@ pub fn inspect_one(
         Err(searched) => (None, searched),
     };
     let insp = match host {
-        Host::Claude => claude::inspect(program, package, searched_packages, repo_root),
+        Host::Claude => return None,
         Host::Codex => codex::inspect(program, package, searched_packages, repo_root),
         Host::Agy => agy::inspect(program, package, searched_packages, repo_root),
         Host::Dsh => dsh::inspect(program, package, searched_packages, dsh_profiles),
@@ -232,7 +232,7 @@ pub fn inspect_one(
 
 /// 探测本机 PATH 上已安装的宿主并检查各自 hook 状态（只读）。
 pub fn detect_all(repo_root: Option<&Path>, dsh_profiles: &[String]) -> Vec<HostInspection> {
-    Host::ALL
+    Host::BUILTINS
         .into_iter()
         .filter_map(|host| inspect_one(host, repo_root, dsh_profiles))
         .collect()
@@ -311,7 +311,7 @@ pub fn install_host(
         ));
     };
     match insp.host {
-        Host::Claude => claude::install(&insp.program, pkg, repo_root, cwd, global),
+        Host::Claude => crate::err("host", "请通过 host setup 装卸外部宿主"),
         Host::Agy => agy::install(&insp.program, pkg, repo_root, cwd, global),
         Host::Codex => codex::install(&insp.program, pkg, cwd),
         Host::Dsh => dsh::install(&insp.program, pkg, cwd, &insp.dsh_missing_profiles),
@@ -326,7 +326,7 @@ pub fn remove_host(
     global: bool,
 ) -> Result<bool> {
     match insp.host {
-        Host::Claude => claude::remove(&insp.program, repo_root, cwd, global),
+        Host::Claude => crate::err("host", "请通过 host setup 装卸外部宿主"),
         Host::Agy => agy::remove(&insp.program, repo_root, cwd, global),
         Host::Codex => codex::remove(&insp.program, cwd),
         Host::Dsh => dsh::remove(&insp.program, cwd, &insp.dsh_installed_profiles),

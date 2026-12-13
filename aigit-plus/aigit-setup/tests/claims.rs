@@ -58,12 +58,12 @@ fn fresh_install_writing_a_foreign_marketplace_is_not_claimed() {
     );
     env.write_bin("claude", &cli);
     let rel = ".claude/settings.json";
-    assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    assert_eq!(env.setup(&["--only", "agent"]).code, 1);
     let written = env.repo.read(&env.repo.repo, rel);
     assert!(written.contains("other/aigit"));
     assert!(!manifest(&env, &env.repo.repo).contains(rel));
     assert_eq!(env.setup(&["--check"]).code, 1);
-    assert_eq!(env.setup(&["--remove"]).code, 0);
+    assert_eq!(env.setup(&["--remove"]).code, 1);
     assert_eq!(env.repo.read(&env.repo.repo, rel), written);
 }
 
@@ -108,7 +108,7 @@ fn preexisting_lookalike_claude_settings_are_never_claimed() {
     let schema = "{\"$schema\":\"https://json.schemastore.org/claude-code-settings.json\"}\n";
     let disabled = "{\"enabledPlugins\":{\"aigit-agent@aigit\":false}}\n";
     let market = "{\"extraKnownMarketplaces\":{\"aigit\":{\"source\":{\"source\":\"directory\",\"path\":\"/opt/mine\"}}}}\n";
-    let pre: Vec<(PathBuf, &str)> = vec![
+    let mut pre: Vec<(PathBuf, &str)> = vec![
         (env.repo.repo.clone(), "{}"),
         (connect(&env, "w-schema"), schema),
         (connect(&env, "w-disabled"), disabled),
@@ -121,6 +121,14 @@ fn preexisting_lookalike_claude_settings_are_never_claimed() {
         env.repo.write(dir, ".claude/settings.json", text);
     }
 
+    assert_eq!(env.setup(&["--only", "agent"]).code, 1);
+    for (dir, value) in &pre {
+        assert_eq!(env.repo.read(dir, ".claude/settings.json"), *value);
+        assert!(!manifest_path(&env, dir).exists());
+    }
+    for (dir, _) in pre.drain(2..) {
+        fs::remove_file(dir.join(".claude/settings.json")).unwrap();
+    }
     let r = env.setup(&["--only", "agent"]);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     // 从零创建的两份进清单；安装前就有的一份都不进，哪怕现在只剩插件自己的键。
@@ -139,7 +147,7 @@ fn preexisting_lookalike_claude_settings_are_never_claimed() {
         // 原来看得见，装完仍看得见。
         assert!(!is_ignored(&env, dir, ".claude/settings.json"), "{dir:?}");
     }
-    let note = step(&r.json, "exclude")["note"]
+    let note = step(&r.json, "extra-hosts")["extra_hosts"][0]["message"]
         .as_str()
         .unwrap_or("")
         .to_string();
@@ -175,8 +183,12 @@ fn preexisting_lookalike_claude_settings_are_never_claimed() {
     }
     let kept = env.repo.read(&edited, ".claude/settings.json");
     assert!(kept.contains("\"model\":\"mine\""), "{kept}");
-    let left = step(&rm.json, "host:claude")["note"].as_str().unwrap_or("");
-    assert!(left.contains(".claude/settings.json"), "{}", rm.out);
+    assert!(
+        step(&rm.json, "extra-hosts")["affects"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(edited.join(".claude/settings.json")))
+    );
 }
 
 #[test]
@@ -202,7 +214,8 @@ fn old_install_without_manifest_is_kept_and_reported_by_new_setup() {
     }
 
     let r = env.setup(&["--only", "agent"]);
-    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.code, 1, "{} {}", r.out, r.err);
+    assert_eq!(r.json["error"], "extra_host_failed");
     assert!(!manifest_path(&env, &env.repo.repo).exists());
     let note = step(&r.json, "owned")["note"].as_str().unwrap_or("");
     assert!(

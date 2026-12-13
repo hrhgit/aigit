@@ -6,6 +6,7 @@
 mod abc_flow;
 #[path = "../common/mod.rs"]
 mod common;
+mod parallel_land;
 mod staged_and_recovery;
 mod trunk_and_revert;
 

@@ -11,6 +11,7 @@ use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -76,6 +77,7 @@ pub struct Call {
     pub hosts: Vec<String>,
     pub expect: Vec<String>,
     pub cwd: PathBuf,
+    pub candidates: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +87,8 @@ struct Request<'a> {
     scope: Scope,
     dirs: Vec<String>,
     hosts: &'a [String],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    candidates: &'a BTreeMap<String, PathBuf>,
 }
 
 /// 一个目录上的结果（与请求的 `dirs` 一一对应）。
@@ -210,6 +214,7 @@ pub fn call_with_git(c: &Call, git: Option<&Git>) -> Result<Batch> {
         scope: c.scope,
         dirs: dirs.clone(),
         hosts: &c.hosts,
+        candidates: &c.candidates,
     })?;
     let out = run_base(&program, &c.cwd, &input)?;
     let val = parse_answer(&out.stdout, &out.stderr, out.code)?;

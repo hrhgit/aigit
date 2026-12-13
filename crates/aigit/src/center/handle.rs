@@ -105,6 +105,12 @@ impl Center {
         })
     }
 
+    /// A long-lived runner must stop using an obsolete branch binding. The
+    /// next command opens a fresh handle and publishes the new target.
+    pub(crate) fn main_branch_current(&self) -> Result<bool> {
+        Ok(self.main_branch == read_main_branch(&self.git)?)
+    }
+
     /// Path of a CLI-owned lock file under the center data directory
     /// (`branch.lock`, `runner.lock`).
     pub fn lock_path(&self, name: &str) -> PathBuf {

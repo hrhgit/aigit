@@ -195,10 +195,10 @@ fn outside_a_repository_with_aigit_nothing_happens() {
         "Bash",
         serde_json::json!({"command": "cargo test"}),
     );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(crate::common::claude_bin());
     aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
     let mut child = cmd
-        .args(["hook", "claude", "PostToolUse"])
+        .args(["hook", "PostToolUse"])
         .env("PATH", common::test_path([common::bin_dir()]))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

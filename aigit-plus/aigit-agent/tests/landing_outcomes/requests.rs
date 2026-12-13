@@ -1,7 +1,7 @@
 //! Interrupt only the request under test. Publishing, queue processing, recovery
 //! and the host's response all go through the installed command entry points.
 
-use crate::common::{Scene, base, bin_dir, post_tool, wait_for, write_exec, write_stdin};
+use crate::common::{Scene, base, bin_dir, post_tool, write_exec, write_stdin};
 use serde_json::{Value, json};
 use std::fs;
 use std::process::{Child, Command, Output, Stdio};
@@ -11,9 +11,9 @@ const INTERCEPT: &str = include_str!("intercept.py");
 fn start(scene: &Scene, event: Value, mode: &str) -> Child {
     let wrapper = scene.root.join("interrupt");
     write_exec(&wrapper, INTERCEPT);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(crate::common::claude_bin());
     scene.env(&mut cmd);
-    cmd.args(["hook", "claude", event["hook_event_name"].as_str().unwrap()])
+    cmd.args(["hook", event["hook_event_name"].as_str().unwrap()])
         .current_dir(scene.dir("a"))
         .env("AIGIT_EXE", wrapper)
         .env("REAL_AIGIT", bin_dir().join("aigit"))
@@ -425,10 +425,7 @@ fn hook_crash_on_either_side_of_acceptance_recovers_from_state_alone() {
         let version = scene.version("a");
         let mut event = base(&scene.dir("a"), "s", "Stop");
         event["background_tasks"] = json!([]);
-        let mut child = start(&scene, event, mode);
-        wait_for("enqueue barrier", || scene.root.join("reached").exists());
-        child.kill().unwrap();
-        fs::write(scene.root.join("go"), "").unwrap();
+        let child = start(&scene, event, mode);
         assert!(!child.wait_with_output().unwrap().status.success());
         let pending = scene.state("a")["landing"]["pending"].clone();
         assert_eq!(pending["version"], version, "{pending}");

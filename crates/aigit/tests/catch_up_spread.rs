@@ -235,8 +235,10 @@ fn external_non_ff_main_rewrite_publishes_target_and_keeps_branch_main() {
     lab.git(&repo, &["update-ref", MAIN, &m_div, &m1]);
 
     lab.ok(&repo, &["ls"]);
-    lab.settle();
-    let _ = lab.follow_reason(&w2, &m_div);
+    // `ls` starts an asynchronous walk. A directory writer releases its
+    // lock before acknowledging the target, so idle locks alone are not proof.
+    lab.wait_followed(&w2, &m_div);
+    assert_eq!(lab.git(&w2, &["merge-base", "HEAD", &m_div]), m_div);
     assert_eq!(lab.branch_main(), m1);
 }
 

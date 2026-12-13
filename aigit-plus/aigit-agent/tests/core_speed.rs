@@ -48,11 +48,11 @@ fn make_aigit_logger(dir: &Path, log_file: &Path) -> std::path::PathBuf {
     wrapper
 }
 
-// 写文件之后，插件自己和有库模式下的 `aigit publish --path` 都不起 git：
+// 除宿主登记核对外，写文件之后插件自己和有库模式下的 `aigit publish --path` 都不起 git：
 // 仓库在哪里插件自己找，HEAD 读 aigit 的回答，配置只在要用时读，
 // `publish --path` 直接在进程里沿路径写 blob 与树（不再调 `git add`）。
 #[test]
-fn a_hook_starts_no_git_of_its_own() {
+fn post_edit_only_queries_the_host_registry() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
         return; // without its git library aigit asks git everything
     }
@@ -63,7 +63,7 @@ fn a_hook_starts_no_git_of_its_own() {
     let edit_gits = gits_of_hook(&scene, "trace-edit", "PostToolUse", &edit);
     assert!(
         edit_gits.is_empty(),
-        "PostToolUse Edit with in-process publish --path must start zero git: {edit_gits:?}"
+        "PostToolUse Edit with in-process publish --path must start zero additional git: {edit_gits:?}"
     );
     // A tool that only reads: at most the settings, for the idle-steps rule.
     let path = scene.dir("a").join("f.txt");
@@ -73,7 +73,7 @@ fn a_hook_starts_no_git_of_its_own() {
 }
 
 // 普通 PreToolUse（单文件 Edit/Read）走原始字节快速短路：不解析 JSON、不碰锁、不起 git/aigit；
-// 前台 Bash PreToolUse 经 `config-cache.json` 缓存在热路径上起 0 个 git 进程（仅冷缓存时跑 1 次 `git config`）。
+// 前台 Bash PreToolUse 经 `config-cache.json` 缓存在热路径上额外起 0 个 git 进程（仅冷缓存时跑 1 次 `git config`）。
 #[test]
 fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
     let scene = Scene::new("speed-pre", &["a"]);
@@ -129,8 +129,8 @@ fn turn_end_uses_queue_wait_and_skips_redundant_entry_queries() {
         "stop_hook_active": false,
         "background_tasks": [],
     });
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", "Stop"])
+    let mut cmd = Command::new(crate::common::claude_bin());
+    cmd.args(["hook", "Stop"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

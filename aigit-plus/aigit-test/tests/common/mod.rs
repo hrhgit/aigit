@@ -84,6 +84,24 @@ impl Lab {
         self.data().join("test")
     }
 
+    pub fn register_claude(&self) -> PathBuf {
+        let program = aigit_plugin_kit::testing::build_bin(
+            Path::new(AIGIT_TEST),
+            "aigit-host-claude",
+            "aigit-agent-claude",
+        );
+        self.git(
+            &self.repo(),
+            &[
+                "config",
+                "--local",
+                "aigit-agent.host.claude.path",
+                program.to_str().unwrap(),
+            ],
+        );
+        program
+    }
+
     fn base_cmd(&self, program: &Path, dir: &Path) -> Command {
         let mut c = self.inner.command(program, dir);
         c.env_remove("AIGIT_NO_RUNNER");
@@ -148,7 +166,18 @@ impl Lab {
         envs: &[(&str, &str)],
         stdin: Option<&str>,
     ) -> RunOut {
-        let mut c = self.base_cmd(aigit_bin(), dir);
+        self.run_program(aigit_bin(), dir, args, envs, stdin)
+    }
+
+    pub fn run_program(
+        &self,
+        program: &Path,
+        dir: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> RunOut {
+        let mut c = self.base_cmd(program, dir);
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.stdin(if stdin.is_some() {
             Stdio::piped()

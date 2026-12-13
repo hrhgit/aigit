@@ -1,19 +1,20 @@
-//! 管理历史公共配置 `aigit.generated` 中旧版 `aigit-setup` 写入的宿主路径，以及路径计划复用。
+//! 只读检查历史配置 `aigit-setup.generated` 与公共配置 `aigit.generated` 中的宿主路径，以及路径计划复用。
 //!
-//! 新版 `aigit-setup` **不再**往公共配置 `aigit.generated` 自动添加宿主配置路径（`.claude/settings.json`、
+//! `aigit-setup` **不再**往公共配置 `aigit.generated` 自动添加宿主配置路径（`.claude/settings.json`、
 //! `.agents/plugins/aigit-agent/`），改由各工作目录自己的生成物清单（`aigit-generated.json`）交给
-//! 新版 `aigit-disk` 独立识别，避免与未升级的旧版 `aigit-disk` 混装时按公共路径误删混写配置。
+//! `aigit-disk` 独立识别。
 //!
-//! 对仓库里已有的旧配置：
-//! - 记在 `aigit-setup.generated` 里、可证明由本程序写入的条目，在 `setup`、`dir_connected` 和 `--remove` 时撤回；
-//! - 用户自己登记的其它条目，以及没记在 `aigit-setup.generated` 里、不能证明产权的宿主条目一律保留，
-//!   对后者明确提示风险（混用未升级的旧版 `aigit-disk` 仍可能按路径误删）。
+//! 对仓库里已有的配置：
+//! - 遇到旧版遗留键 `aigit-setup.generated` 时只报告并原样保留，不再自动迁移或清除；
+//! - 普通用户登记的 `aigit.generated` 条目（含自定义路径与用户自行登记的宿主路径）绝不删除，
+//!   也不当作旧状态报错；其中覆盖项目级宿主路径的条目仅作非阻塞提示（`aigit-disk` 仍按清单作证保护）。
 
+use crate::Result;
 use crate::config::Plugin;
 use crate::hosts::{Host, HostReport};
 use crate::owned;
 use crate::repo::RepoContext;
-use crate::{Result, err};
+use crate::steps::{StepRecord, StepStatus};
 use aigit_plugin_kit::git::Git;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -21,15 +22,15 @@ use std::path::PathBuf;
 
 /// 公共约定配置键：被忽略、由程序生成、删整个工作目录时可一并删除的路径。
 pub const KEY_GENERATED: &str = "aigit.generated";
-/// `aigit-setup` 历史内部记录：哪些 `aigit.generated` 条目曾由 `aigit-setup` 自己写入。
+/// `aigit-setup` 历史遗留键：旧版曾记录自己写入 `aigit.generated` 的条目（新版只报告并保留，不再迁移或清除）。
 pub const KEY_SETUP_GENERATED: &str = "aigit-setup.generated";
 
-/// `aigit.generated` 旧条目清理的只读检查结果（供 `setup` / `--dry-run` / `--remove` / `--check` 共用）。
+/// `aigit-setup.generated` 与 `aigit.generated` 宿主路径的只读检查结果（供 `setup` / `--dry-run` / `--remove` / `--check` 共用）。
 #[derive(Debug, Clone)]
 pub struct GeneratedInspection {
-    /// 目前记在 `aigit-setup.generated` 里、可证明由本程序写入、应撤回的条目。
+    /// 留在本地 `aigit-setup.generated` 里的旧版遗留条目（只报告并保留，不自动迁移或清除）。
     pub managed: Vec<String>,
-    /// 撤回 `managed` 后仍留在 `aigit.generated` 里、不能证明由本程序写入的宿主路径（保留并提示风险）。
+    /// 未记在 `aigit-setup.generated` 里、但留在 `aigit.generated` 中且覆盖项目级宿主路径的条目（保留并仅作提示）。
     pub unowned: Vec<String>,
 }
 
@@ -39,9 +40,9 @@ pub struct GeneratedCheck {
     pub ok: bool,
     pub expected: Vec<String>,
     pub missing: Vec<String>,
-    /// 仍记在 `aigit-setup.generated` 里、可证明由旧版 setup 写入并应撤回的条目。
+    /// 留在本地 `aigit-setup.generated` 里的旧版遗留条目（只报告并保留，不自动迁移或清除）。
     pub legacy_managed: Vec<String>,
-    /// 撤回 `legacy_managed` 后仍留在 `aigit.generated` 里、不能证明产权的宿主路径（保留并提示风险）。
+    /// 未记在 `aigit-setup.generated` 里、但留在 `aigit.generated` 中且覆盖项目级宿主路径的条目（保留并仅作提示）。
     pub unowned: Vec<String>,
 }
 
@@ -116,7 +117,7 @@ pub fn project_roots(
     out
 }
 
-/// 读取当前 `aigit-setup.generated` 中由本程序写入的条目（去重、保序）。
+/// 读取当前本地 `aigit-setup.generated` 中遗留的条目（去重、保序）。
 pub fn managed_patterns(git: &Git) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in git.config_local_all(KEY_SETUP_GENERATED)? {
@@ -128,21 +129,21 @@ pub fn managed_patterns(git: &Git) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// 撤回本地 `aigit-setup.generated` 记过的条目后，仍会留在 `aigit.generated` 里且覆盖项目级宿主路径的条目：
-/// 可能是用户显式登记（本地或全局配置），也可能是旧版安装在两步之间中断留下的。归属不明，本程序不撤，只提示风险。
+/// 排除本地已记在 `aigit-setup.generated` 的同名项后，`aigit.generated` 里覆盖项目级宿主路径的条目：
+/// 保留且不当作旧状态报错，仅作非阻塞提示（`aigit-disk` 回收这些路径时仍要求目录生成物清单作证）。
 pub fn unowned_host_patterns(git: &Git) -> Result<Vec<String>> {
     let all = git.config_all(KEY_GENERATED)?;
     let local = git.config_local_all(KEY_GENERATED)?;
     let managed = managed_patterns(git)?;
-    let mut local_removed: HashMap<&str, usize> = HashMap::new();
+    let mut local_legacy: HashMap<&str, usize> = HashMap::new();
     for entry in &local {
-        if managed.iter().any(|m| m == entry) {
-            *local_removed.entry(entry.as_str()).or_insert(0) += 1;
+        if managed.iter().any(|m| m == entry.trim()) {
+            *local_legacy.entry(entry.as_str()).or_insert(0) += 1;
         }
     }
     let mut out = Vec::new();
     for entry in &all {
-        if let Some(cnt) = local_removed.get_mut(entry.as_str())
+        if let Some(cnt) = local_legacy.get_mut(entry.as_str())
             && *cnt > 0
         {
             *cnt -= 1;
@@ -156,7 +157,7 @@ pub fn unowned_host_patterns(git: &Git) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// 只读检查：哪些旧条目可证明由本程序写入并应撤回，以及撤回后还有哪些归属不明的宿主条目。
+/// 只读检查：是否存在旧版遗留 `aigit-setup.generated`，以及 `aigit.generated` 中是否另有宿主路径。
 pub fn inspect(git: &Git) -> Result<GeneratedInspection> {
     Ok(GeneratedInspection {
         managed: managed_patterns(git)?,
@@ -164,59 +165,76 @@ pub fn inspect(git: &Git) -> Result<GeneratedInspection> {
     })
 }
 
-/// 对归属不明而保留在 `aigit.generated` 里的宿主路径给出统一风险提示（不假称旧版程序已被限制）。
+/// 检测到旧版遗留 `aigit-setup.generated` 时的只读报告说明（只报告并保全，不自动迁移或清除）。
+pub fn legacy_note(managed: &[String]) -> Option<String> {
+    (!managed.is_empty()).then(|| {
+        format!(
+            "检测到旧版遗留配置 {KEY_SETUP_GENERATED}（{}），新版不再自动迁移或清除，已原样保留（含 {KEY_GENERATED}）；请核对本地 git 配置，确认后手动清理或改用新克隆",
+            managed.join("、")
+        )
+    })
+}
+
+/// 对 `aigit.generated` 里包含的宿主路径给出非阻塞提示（保留不改，不当作旧状态报错）。
 pub fn unowned_note(unowned: &[String]) -> Option<String> {
     (!unowned.is_empty()).then(|| {
         format!(
-            "aigit.generated 里仍有不能证明由本程序写入的宿主路径（{}），归属不明，保留不撤；若混用未升级的旧版 aigit-disk，旧版仍可能按路径删掉被忽略的混写配置（如不再需要可手动用 git config --unset-all aigit.generated 撤掉）",
+            "{KEY_GENERATED} 里包含宿主路径（{}），不由 setup 管理，已原样保留；aigit-disk 回收这些路径时仍要求目录生成物清单作证",
             unowned.join("、")
         )
     })
 }
 
-/// `--check` 检出旧版 setup 写入的 `aigit.generated` 条目时的问题说明。
+/// 合并旧版 `aigit-setup.generated` 与 `aigit.generated` 宿主路径的只读报告说明。
+pub fn report_note(insp: &GeneratedInspection) -> Option<String> {
+    match (legacy_note(&insp.managed), unowned_note(&insp.unowned)) {
+        (Some(legacy), Some(unowned)) => Some(format!("{legacy}；{unowned}")),
+        (Some(legacy), None) => Some(legacy),
+        (None, Some(unowned)) => Some(unowned),
+        (None, None) => None,
+    }
+}
+
+/// 构造只读报告步骤（仅当存在旧版 `aigit-setup.generated` 或 `aigit.generated` 含宿主路径时返回 `Some`）。
+/// 绝不自动迁移、写入或清除任何配置，供 `setup`、`--dry-run` 与 `--remove` 共用。
+pub fn report_step_record(git: &Git) -> Result<Option<StepRecord>> {
+    let insp = inspect(git)?;
+    let Some(note) = report_note(&insp) else {
+        return Ok(None);
+    };
+    let (target, command) = if !insp.managed.is_empty() {
+        (
+            KEY_SETUP_GENERATED,
+            "检查旧版 aigit-setup.generated（只报告并保留，不自动清除）",
+        )
+    } else {
+        (
+            KEY_GENERATED,
+            "检查 aigit.generated 中的宿主路径（不由 setup 管理，保留）",
+        )
+    };
+    Ok(Some(
+        StepRecord::simple(
+            "generated",
+            "generated_check",
+            target,
+            StepStatus::Skip,
+            command,
+        )
+        .with_note(Some(note)),
+    ))
+}
+
+/// `--check` 检出旧版 `aigit-setup.generated` 时的问题说明（只报告并保全）。
 pub fn legacy_problem(managed: &[String]) -> String {
     format!(
-        "aigit.generated 仍有旧版 setup 写入的宿主路径：{}（若混用旧版 aigit-disk 可能按路径误删混写配置；运行 aigit setup 撤回）",
+        "检测到旧版遗留配置 {KEY_SETUP_GENERATED}（{}），新版不再自动迁移或清除，已原样保留；请核对本地 git 配置（{KEY_SETUP_GENERATED} 与 {KEY_GENERATED}），确认后手动清理或改用新克隆",
         managed.join("、")
     )
 }
 
-/// 只撤掉 `aigit-setup.generated` 证明由本程序写进 `aigit.generated` 的条目，保留用户或其他工具加的。
-pub fn remove(git: &Git) -> Result<bool> {
-    let managed = managed_patterns(git)?;
-    if managed.is_empty() {
-        return Ok(false);
-    }
-    let mut changed = false;
-    for pat in &managed {
-        let out = git.run(&[
-            "config",
-            "--local",
-            "--unset-all",
-            "--fixed-value",
-            KEY_GENERATED,
-            pat,
-        ])?;
-        match out.code {
-            0 => changed = true,
-            5 => {}
-            _ => {
-                return err(
-                    "git",
-                    format!("从 {KEY_GENERATED} 撤掉 {pat} 失败：{}", out.stderr.trim()),
-                );
-            }
-        }
-    }
-    if git.unset_local_config(KEY_SETUP_GENERATED)? {
-        changed = true;
-    }
-    Ok(changed)
-}
-
-/// 供 `--check` 核查：是否还有旧版 `aigit-setup.generated` 待撤回，以及是否留有归属不明的宿主条目。
-/// `include_clean` 为真时，即使没有待清理和归属不明项也返回 `ok: true` 的对象（保持既有 JSON 结构）。
+/// 供 `--check` 核查：是否留有旧版 `aigit-setup.generated`，以及 `aigit.generated` 中是否另有宿主路径。
+/// `include_clean` 为真时，即使没有旧版遗留项也返回 `ok: true` 的对象（保持既有 JSON 结构）。
 pub fn check(git: Option<&Git>, include_clean: bool) -> Result<Option<GeneratedCheck>> {
     let Some(g) = git else {
         return Ok(None);
@@ -295,13 +313,20 @@ mod tests {
     }
 
     #[test]
-    fn remove_withdraws_only_proven_legacy_entries_and_reports_unowned_host_entries() {
-        let tmp = TmpRepo::new("withdraw");
+    fn report_preserves_legacy_entries_and_treats_plain_user_generated_as_clean() {
+        let tmp = TmpRepo::new("report-only");
         let g = Git::discover(&tmp.0, false).unwrap();
 
-        // 用户自定义项、用户显式登记的 claude 项、旧版 setup 可证明写入的 agy 项。
+        // 1. 仅普通用户自定义 aigit.generated：不当旧状态，也不生成步骤。
         g.checked(&["config", "--local", "--add", KEY_GENERATED, "custom.gen"])
             .unwrap();
+        let plain = check(Some(&g), true).unwrap().unwrap();
+        assert!(plain.ok);
+        assert!(plain.legacy_managed.is_empty());
+        assert!(plain.unowned.is_empty());
+        assert!(report_step_record(&g).unwrap().is_none());
+
+        // 2. 用户自行登记的宿主路径（无 aigit-setup.generated）：保留且不当旧状态（ok: true）。
         g.checked(&[
             "config",
             "--local",
@@ -310,6 +335,15 @@ mod tests {
             ".claude/settings.json",
         ])
         .unwrap();
+        let user_host = check(Some(&g), true).unwrap().unwrap();
+        assert!(user_host.ok);
+        assert!(user_host.legacy_managed.is_empty());
+        assert_eq!(user_host.unowned, vec![".claude/settings.json"]);
+        let host_step = report_step_record(&g).unwrap().unwrap();
+        assert_eq!(host_step.status, StepStatus::Skip);
+        assert!(host_step.note.as_deref().unwrap().contains("aigit-disk"));
+
+        // 3. 存在旧版 aigit-setup.generated：只报告并原样保留，不自动迁移或清除。
         g.checked(&[
             "config",
             "--local",
@@ -327,29 +361,31 @@ mod tests {
         ])
         .unwrap();
 
-        let before = check(Some(&g), true).unwrap().unwrap();
-        assert!(!before.ok);
-        assert!(before.expected.is_empty() && before.missing.is_empty());
-        assert_eq!(before.legacy_managed, vec![".agents/plugins/aigit-agent/"]);
-        assert_eq!(before.unowned, vec![".claude/settings.json"]);
+        let legacy = check(Some(&g), true).unwrap().unwrap();
+        assert!(!legacy.ok);
+        assert!(legacy.expected.is_empty() && legacy.missing.is_empty());
+        assert_eq!(legacy.legacy_managed, vec![".agents/plugins/aigit-agent/"]);
+        assert_eq!(legacy.unowned, vec![".claude/settings.json"]);
 
-        // remove 只撤可证明写入的 .agents/plugins/aigit-agent/，保留 custom.gen 和归属不明的 claude 项。
-        assert!(remove(&g).unwrap());
+        let step = report_step_record(&g).unwrap().unwrap();
+        assert_eq!(step.status, StepStatus::Skip);
+        let note = step.note.as_deref().unwrap();
+        assert!(
+            note.contains(".agents/plugins/aigit-agent/") && note.contains("不再自动迁移或清除")
+        );
+        assert!(note.contains(".claude/settings.json") && !note.contains("custom.gen"));
+        // 核查与构造步骤绝不改写任何本地配置。
         assert_eq!(
             g.config_local_all(KEY_GENERATED).unwrap(),
-            vec!["custom.gen", ".claude/settings.json"]
+            vec![
+                "custom.gen",
+                ".claude/settings.json",
+                ".agents/plugins/aigit-agent/"
+            ]
         );
-        assert!(managed_patterns(&g).unwrap().is_empty());
-        assert!(!remove(&g).unwrap());
-
-        let after = check(Some(&g), true).unwrap().unwrap();
-        assert!(after.ok);
-        assert!(after.legacy_managed.is_empty());
-        assert_eq!(after.unowned, vec![".claude/settings.json"]);
-        assert!(
-            unowned_note(&after.unowned)
-                .unwrap()
-                .contains("旧版 aigit-disk")
+        assert_eq!(
+            g.config_local_all(KEY_SETUP_GENERATED).unwrap(),
+            vec![".agents/plugins/aigit-agent/"]
         );
     }
 

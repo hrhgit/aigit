@@ -305,22 +305,6 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     clear_alarm(&git.data_dir, &dirs[0], "exclude");
 
     let mut failures = Vec::new();
-    // 撤回旧版 setup 记在 aigit-setup.generated 里的可证明旧条目；不再向 aigit.generated 自动添加。
-    match generated::managed_patterns(&git).and_then(|managed| {
-        if managed.is_empty() {
-            Ok(false)
-        } else {
-            generated::remove(&git)
-        }
-    }) {
-        Ok(_) => clear_alarm(&git.data_dir, &dirs[0], "generated"),
-        Err(e) => {
-            let msg = format!("撤回旧版 aigit.generated 失败：{}", e.message);
-            record_alarm(&git.data_dir, &dirs[0], "generated", msg.clone());
-            failures.push(msg);
-        }
-    }
-
     apply_hosts_to_dirs(&git.data_dir, &dirs, &scan, &mut failures);
 
     if let Err(e) = owned_step::run(&dirs) {

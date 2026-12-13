@@ -142,7 +142,11 @@ fn wake_exhaustion_clears_wake_dirty_and_raises_wake_failed_alarm() {
     );
 
     // Next active hook clears `wake_failed`.
-    scene.read("a", "s-exhaust");
+    common::wake::agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({"hookEventName":"PostToolUse", "conversationId":"s-exhaust", "cwd":scene.dir("a"), "toolCall":{"name":"view_file", "args":{"AbsolutePath":scene.dir("a").join("f.txt")}}}),
+    );
     let st2 = scene.agent_status("a");
     assert!(
         !st2["alarms"]
@@ -320,6 +324,7 @@ fn unknown_host_idle_todo_does_not_wake_or_record_woken() {
     let path = scene.state_file("a");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["session"]["host"] = json!("unknown");
+    state["session"]["binding"] = Value::Null;
     fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
 
     let (code, told) = tell_cmd(

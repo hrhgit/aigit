@@ -102,6 +102,7 @@ version = "0.3.0"
 dependencies = [
  "aigit-host-kit",
  "aigit-plugin-kit",
+ "aigit-setup",
  "serde",
  "serde_json",
  "tempfile",

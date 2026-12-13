@@ -161,10 +161,12 @@ fn attempt(center: &Center, job: &Job, target: &Target) -> Result<DirResult> {
             });
         }
     };
+    center.git.rest();
     if !center.cli.current(target, &job.row)?
         || center.git.ref_commit(MAIN)?.as_ref() != Some(&target.main)
         || !mirror::state::follows(center)
         || center.main_branch != target.config
+        || !center.main_branch_current()?
     {
         return Ok(DirResult {
             reason: Some("changed"),

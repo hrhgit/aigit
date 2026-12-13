@@ -65,7 +65,7 @@ fn run_git(dir: &Path, args: &[&str]) {
 
 #[test]
 fn builtin_hosts_order_names_lookup_and_wake_match_single_source() {
-    let expected = ["claude", "codex", "agy", "dsh"];
+    let expected = aigit_host_kit::Bundled::BUILTINS.map(|host| host.as_str());
     assert_eq!(all().map(|host| host.name()).collect::<Vec<_>>(), expected);
     for host in all() {
         let id = host.name();
@@ -88,7 +88,7 @@ fn builtin_hosts_order_names_lookup_and_wake_match_single_source() {
         );
     }
 
-    for id in ["", "Claude", "claude ", "demo"] {
+    for id in ["", "claude", "Claude", "claude ", "demo"] {
         assert!(by_name(id).is_none());
         assert!(wake_adapter(id).is_none());
     }

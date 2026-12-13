@@ -16,8 +16,8 @@ fn run_claude_cli(
     stdin_json: &Value,
     reply: Option<&Reply>,
 ) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", hook_arg])
+    let mut cmd = Command::new(crate::common::claude_bin());
+    cmd.args(["hook", hook_arg])
         .env("AIGIT_AGENT_LOG", log_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -195,7 +195,7 @@ fn claude_plugin_package_hooks_and_manifests_are_valid() {
         assert_eq!(commands[0]["type"], "command");
         assert_eq!(
             commands[0]["command"],
-            format!("aigit-agent hook claude {event}")
+            format!("aigit-agent-claude hook {event}")
         );
     }
 }

@@ -112,9 +112,9 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
     let a_dir = scene.dir("a");
     scene.git(&a_dir, &["commit", "-qam", "a change"]);
     let path_with_plugin = common::test_path([common::bin_dir(), plugin_dir]);
-    let mut hook_cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut hook_cmd = Command::new(crate::common::claude_bin());
     hook_cmd
-        .args(["hook", "claude", "PostToolUse"])
+        .args(["hook", "PostToolUse"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

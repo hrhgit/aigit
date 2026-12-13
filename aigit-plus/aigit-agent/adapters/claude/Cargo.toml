@@ -3,11 +3,12 @@ name = "aigit-host-claude"
 version.workspace = true
 edition.workspace = true
 
-[[example]]
-name = "claude-code"
-test = true
+[[bin]]
+name = "aigit-agent-claude"
+path = "src/main.rs"
 
 [dependencies]
+aigit-setup = { path = "../../../aigit-setup" }
 aigit-host-kit = { path = "../../host-kit" }
 aigit-plugin-kit = { path = "../../../aigit-plugin-kit", default-features = false }
 serde.workspace = true

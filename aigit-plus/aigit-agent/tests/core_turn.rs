@@ -187,11 +187,12 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     scene.settle();
 
     // 3. agy Stop with non-empty error (quota limit): lands, does not continue, stays busy.
+    assert!(scene.host_hook("agy","SessionStart",&serde_json::json!({"cwd":dir,"conversationId":"agy-1","hookEventName":"SessionStart"})).status.success());
     scene.write("a", "src/lib.rs", "pub fn x() { 44; }\n");
     let agy_err = serde_json::json!({
         "hookEventName": "Stop",
-        "conversationId": "s1",
-        "rootConversationId": "s1",
+        "conversationId": "agy-1",
+        "rootConversationId": "agy-1",
         "cwd": dir,
         "terminationReason": "NO_TOOL_CALL",
         "fullyIdle": true,
@@ -352,7 +353,8 @@ fn actionable_rejection_blocks_once_and_does_not_re_enqueue_unchanged_version() 
     scene.pre_land("echo 'cargo fmt 没过' >&2; exit 1");
     let dir = scene.dir("a");
 
-    scene.edit("a", "conv-d", "src/lib.rs", "pub fn x() { 91; }\n");
+    let path = scene.write("a", "src/lib.rs", "pub fn x() { 91; }\n");
+    assert!(scene.host_hook("agy","PostToolUse",&serde_json::json!({"cwd":dir,"conversationId":"conv-d","hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"edit_file","args":{"Path":path}}})).status.success());
     let stop_payload = serde_json::json!({
         "hookEventName": "Stop",
         "conversationId": "conv-d",

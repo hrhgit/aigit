@@ -10,6 +10,7 @@ pub mod fields;
 pub mod files;
 pub mod frame;
 pub mod native;
+pub mod replay;
 pub mod wire;
 pub use bundled::Bundled;
 
@@ -20,6 +21,31 @@ use std::process::Command;
 
 const PREFIX: &str = "aigit-agent.host.";
 pub const MAX_ID_LEN: usize = 48;
+
+pub fn hook_repository(cwd: &Path, event: &contract::HookEvent) -> Option<PathBuf> {
+    let centered =
+        |dir: &Path| git::discover_dirs(dir, false).is_ok_and(|repo| repo.data_dir().is_dir());
+    if centered(cwd) {
+        return Some(cwd.into());
+    }
+    if !matches!(
+        event.moment,
+        contract::Moment::BeforeTool | contract::Moment::AfterTool
+    ) {
+        return None;
+    }
+    event
+        .tool
+        .as_ref()?
+        .writes
+        .as_ref()?
+        .iter()
+        .find_map(|path| {
+            let absolute = cwd.join(path);
+            let parent = absolute.ancestors().find(|dir| dir.is_dir())?;
+            centered(parent).then(|| parent.to_path_buf())
+        })
+}
 
 pub fn path_key(id: &str) -> String {
     format!("{PREFIX}{id}.path")
@@ -40,7 +66,7 @@ pub fn classify_id(id: &str) -> IdKind {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
         IdKind::Invalid
-    } else if Bundled::named(id).is_some() {
+    } else if Bundled::BUILTINS.iter().any(|host| host.as_str() == id) {
         IdKind::Builtin
     } else {
         IdKind::Valid

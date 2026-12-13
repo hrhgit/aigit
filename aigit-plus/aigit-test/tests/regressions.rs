@@ -184,6 +184,7 @@ fn tests_gone_empty_commit_uses_block_fallback_path() {
 
     // End-to-end delivery check (#19): editing sibling prefix `ab/other.txt` must NOT
     // trigger the directory-prefix note, while editing `a/scratch.txt` MUST deliver it.
+    let claude = lab.register_claude();
     let hook_edit = |rel: &str| {
         lab.write(&w2, rel, "edited\n");
         let abs = w2.join(rel);
@@ -195,7 +196,7 @@ fn tests_gone_empty_commit_uses_block_fallback_path() {
             "tool_input": { "file_path": abs.to_string_lossy() }
         })
         .to_string();
-        lab.aigit_raw(&w2, &["agent", "hook", "claude"], &[], Some(&payload))
+        lab.run_program(&claude, &w2, &["hook", "PostToolUse"], &[], Some(&payload))
     };
     let sibling = hook_edit("ab/other.txt");
     assert_eq!(sibling.code, 0, "{} {}", sibling.out, sibling.err);

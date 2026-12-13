@@ -56,7 +56,7 @@ fn stale_stop_after_wait_confirmed_does_not_release_new_session_hold() {
     let seq_before = scene.state("a")["session"]["hook_seq"].as_u64().unwrap();
     let scene_ref = &scene;
     std::thread::scope(|scope| {
-        let stop_thread = scope.spawn(|| scene_ref.host_hook("codex", "Stop", &stop_s1));
+        let stop_thread = scope.spawn(|| scene_ref.hook_raw(&stop_s1));
         wait_hook_seq_after(scene_ref, "a", seq_before);
         scene_ref.session_start("a", "s2");
         let mut bg2 = post_tool(
@@ -327,8 +327,8 @@ fn hold_released_before_enqueue_on_commit_and_turn_end() {
     post["tool_use_id"] = json!("t-commit");
     post["tool_response"] = json!({"stdout": "", "stderr": "", "interrupted": false});
 
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", "PostToolUse"])
+    let mut cmd = std::process::Command::new(crate::common::claude_bin());
+    cmd.args(["hook", "PostToolUse"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -390,13 +390,7 @@ fn background_cleared_on_session_switch_and_hold_timeout() {
     scene.config("aigit-agent.backgroundHold", "2");
     let dir = scene.dir("a");
 
-    let start1 = json!({"hookEventName": "SessionStart", "conversationId": "c1", "rootConversationId": "c1", "cwd": dir});
-    assert!(
-        scene
-            .host_hook("agy", "SessionStart", &start1)
-            .status
-            .success()
-    );
+    scene.session_start("a", "c1");
     let mut bg = post_tool(
         &dir,
         "c1",
@@ -407,13 +401,7 @@ fn background_cleared_on_session_switch_and_hold_timeout() {
     scene.hook(&bg);
     assert!(held(&scene, "a"));
 
-    let start2 = json!({"hookEventName": "SessionStart", "conversationId": "c2", "rootConversationId": "c2", "cwd": dir});
-    assert!(
-        scene
-            .host_hook("agy", "SessionStart", &start2)
-            .status
-            .success()
-    );
+    scene.session_start("a", "c2");
     wait_for("M-03: hold released on session switch", || {
         !held(&scene, "a")
     });
@@ -451,7 +439,12 @@ fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
         json!({"command": "sleep 100", "run_in_background": true}),
     );
     bg["tool_response"] = json!({"backgroundTaskId": "bg1"});
-    scene.hook(&bg);
+    assert!(
+        scene
+            .host_hook("codex", "PostToolUse", &bg)
+            .status
+            .success()
+    );
     let told = scene.agent(&dir, &["tell", "--key", "k", "--todo", "--text", "fix me"]);
     assert_eq!(told["ok"], true, "{told}");
 
@@ -481,14 +474,15 @@ fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
     assert!(!held(&scene, "a"));
     assert!(String::from_utf8_lossy(&out_clear.stdout).contains("fix me"));
 
-    let mut pre_bg = base(&dir, "sc", "PreToolUse");
+    scene.session_start("a", "claude-batch");
+    let mut pre_bg = base(&dir, "claude-batch", "PreToolUse");
     pre_bg["tool_name"] = json!("Bash");
     pre_bg["tool_use_id"] = json!("denied-1");
     pre_bg["tool_input"] = json!({"command": "sleep 100", "run_in_background": true});
     scene.hook(&pre_bg);
-    scene.read("a", "sc");
+    scene.read("a", "claude-batch");
     assert!(held(&scene, "a"));
-    scene.hook(&base(&dir, "sc", "PostToolBatch"));
+    scene.hook(&base(&dir, "claude-batch", "PostToolBatch"));
     assert!(!held(&scene, "a"));
 }
 

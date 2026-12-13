@@ -13,6 +13,14 @@ pub enum Bundled {
 
 impl Bundled {
     pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Agy, Self::Dsh];
+    pub const BUILTINS: [Self; 3] = [Self::Codex, Self::Agy, Self::Dsh];
+
+    pub fn adapter(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("aigit-agent-claude"),
+            Self::Codex | Self::Agy | Self::Dsh => None,
+        }
+    }
 
     pub fn named(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|h| h.as_str() == id)

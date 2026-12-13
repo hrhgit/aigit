@@ -309,7 +309,8 @@ fn state_file_with_wake_secret_is_private_0600() {
         & 0o777;
     assert_eq!(mode, 0o600, "DirState file must be 0600, got {mode:o}");
 
-    scene.read_file("a", "sess-secret", "f.txt");
+    scene.session_start("a", "claude-read");
+    scene.read_file("a", "claude-read", "f.txt");
     let root = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     let key = aigit_agent::core::state::key(&root);
     let look_log = scene.data().join("agent/reads").join(format!("{key}.log"));
@@ -343,8 +344,8 @@ fn ask_git_symlink_normalizes_to_same_state_key() {
         "cwd": link_a,
     });
     for force_ask_git in [false, true] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        cmd.args(["hook", "claude", "SessionStart"]);
+        let mut cmd = Command::new(crate::common::claude_bin());
+        cmd.args(["hook", "SessionStart"]);
         scene.env(&mut cmd);
         if force_ask_git {
             cmd.env("GIT_CONFIG_COUNT", "0");

@@ -79,8 +79,8 @@ fn catch_up_batches_markdown_cat_file_and_merges_diff_subprocesses() {
         "cwd": scene.dir("b"),
         "hook_event_name": "UserPromptSubmit",
     });
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", "UserPromptSubmit"])
+    let mut cmd = Command::new(crate::common::claude_bin());
+    cmd.args(["hook", "UserPromptSubmit"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

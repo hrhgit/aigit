@@ -102,7 +102,7 @@ fn connect_triggers_on_event_to_install_hooks_and_failures_alarm_without_blockin
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert_eq!(step_status(&r1.json, "setup:on-event"), Some("done"));
     assert_eq!(step_status(&r1.json, "exclude"), Some("done"));
-    assert_eq!(step_status(&r1.json, "host:claude"), Some("done"));
+    assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
     assert_eq!(step_status(&r1.json, "host:agy"), Some("done"));
     let setup_st = env.setup(&["status"]);
     assert_eq!(setup_st.code, 0, "{} {}", setup_st.out, setup_st.err);
@@ -212,8 +212,14 @@ fn rerun_repairs_existing_workdirs_check_lists_missing_and_remove_cleans_all() {
     assert_eq!(c0.code, 0, "{} {}", c0.out, c0.err);
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
-    assert_eq!(step_status(&r1.json, "host:claude"), Some("done"));
-    assert_eq!(step_status(&r1.json, "host:claude:w0"), Some("done"));
+    assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
+    assert_eq!(
+        common::step(&r1.json, "extra-hosts")["extra_hosts"][0]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(step_status(&r1.json, "host:agy"), Some("done"));
     assert_eq!(step_status(&r1.json, "host:agy:w0"), Some("done"));
 
@@ -265,9 +271,16 @@ fn rerun_repairs_existing_workdirs_check_lists_missing_and_remove_cleans_all() {
     let repair = env.setup(&[]);
     assert_eq!(repair.code, 0, "{} {}", repair.out, repair.err);
     assert_eq!(repair.json["changed"], true);
-    assert_eq!(step_status(&repair.json, "host:claude"), Some("skip"));
-    assert_eq!(step_status(&repair.json, "host:claude:w0"), Some("done"));
-    assert_eq!(step_status(&repair.json, "host:claude:w1"), Some("done"));
+    let items = common::step(&repair.json, "extra-hosts")["extra_hosts"][0]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_eq!(
+            item["changed"],
+            item["dir"] != serde_json::json!(env.repo.repo)
+        );
+    }
     assert_eq!(step_status(&repair.json, "host:agy"), Some("skip"));
     assert_eq!(step_status(&repair.json, "host:agy:w0"), Some("done"));
     assert_eq!(step_status(&repair.json, "host:agy:w1"), Some("done"));
@@ -397,7 +410,7 @@ exit 1
     // 4. --global 接上 codex 后，汇总如实说明 codex 需在 /hooks 手动信任。
     let rg = env.setup_plain(&env.repo.repo, &["--global"]);
     assert_eq!(rg.code, 0, "{} {}", rg.out, rg.err);
-    assert!(rg.out.contains("已接上 claude、codex"), "{}", rg.out);
+    assert!(rg.out.contains("已接上 codex、claude"), "{}", rg.out);
     assert!(rg.out.contains("/hooks"), "{}", rg.out);
     let chkg = env.setup_plain(&env.repo.repo, &["--check", "--global"]);
     assert_eq!(chkg.code, 0, "{} {}", chkg.out, chkg.err);
