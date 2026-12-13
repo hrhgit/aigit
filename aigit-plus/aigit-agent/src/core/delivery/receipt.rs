@@ -167,15 +167,12 @@ pub(super) fn matches_fingerprint(note: &Note, expected: u64) -> bool {
 
 impl Note {
     /// Waiting for a receipt or wake lease that may still confirm this note.
-    pub fn in_flight(&self, at: u64) -> bool {
-        self.is_waking(at) || self.pending.as_ref().is_some_and(|p| p.is_live(self, at))
-    }
-
-    /// Whether a pending native write is still valid for this session.
-    pub(crate) fn sent_for(&self, session_gen: u64, at: u64) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|p| p.is_live_for(self, session_gen, at))
+    pub(crate) fn in_flight(&self, session_gen: u64, at: u64) -> bool {
+        self.is_waking(at)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.is_live_for(self, session_gen, at))
     }
 
     /// Clear any in-flight receipt or wake lease once the note's identity changed.

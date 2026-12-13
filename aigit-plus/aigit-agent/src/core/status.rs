@@ -272,7 +272,7 @@ fn undelivered(
             "version": note.version(),
             "main": note.main(),
             "checking": note.checking(),
-            "sent": note.sent_for(s.session.session_gen, t),
+            "sent": note.in_flight(s.session.session_gen, t),
             "wake_unconfirmed": note.wake_unconfirmed,
         });
         if !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key)) {

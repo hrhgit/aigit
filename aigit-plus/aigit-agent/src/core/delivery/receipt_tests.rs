@@ -102,12 +102,15 @@ fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
     );
     let ticket = Ticket::new();
     assert_ne!(edit(&mut s, loud(Some(&ticket))), Reply::Nothing);
-    assert!(s.inbox.notes[0].in_flight(now()));
+    assert!(s.inbox.notes[0].in_flight(0, now()));
     s.inbox.notes[0].pending.as_mut().unwrap().pid = 0;
-    assert!(!s.inbox.notes[0].in_flight(now()), "nobody left to confirm");
+    assert!(
+        !s.inbox.notes[0].in_flight(0, now()),
+        "nobody left to confirm"
+    );
     s.inbox.notes[0].pending.as_mut().unwrap().pid = std::process::id();
     s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
-    assert!(!s.inbox.notes[0].in_flight(now()), "overdue");
+    assert!(!s.inbox.notes[0].in_flight(0, now()), "overdue");
     // Said again from `due`, now directly.
     let again = say(&mut s, loud(None), &event(), MAIN, &[], Wait::default);
     assert!(matches!(&again, Reply::Context { text } if text.contains("话")));
@@ -131,7 +134,7 @@ fn a_changed_note_does_not_match_its_receipt() {
     assert!(pending.whole && !s.inbox.notes[0].finished());
     s.inbox.notes[0].text = "办另一件".into();
     assert_ne!(pending.of, fingerprint(&s.inbox.notes[0]));
-    assert!(!s.inbox.notes[0].in_flight(now()));
+    assert!(!s.inbox.notes[0].in_flight(0, now()));
 }
 
 #[test]
@@ -145,7 +148,7 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
     let ticket = Ticket::new();
     let got = edit(&mut s, loud(Some(&ticket)));
     assert!(matches!(&got, Reply::Context { text } if text.contains("f.txt")));
-    assert!(s.inbox.notes[0].in_flight(now()));
+    assert!(s.inbox.notes[0].in_flight(0, now()));
     assert_eq!(edit(&mut s, loud(None)), Reply::Nothing);
 
     // Simulate expired receipt, then native delivery of f.txt while g.txt remains untold.
@@ -203,7 +206,7 @@ fn premise_move_invalidates_inflight_receipt_and_same_premise_preserves_it() {
         Some(true)
     );
     assert!(s.inbox.notes[0].pending.is_some());
-    assert!(s.inbox.notes[0].in_flight(now()));
+    assert!(s.inbox.notes[0].in_flight(0, now()));
     assert_eq!(
         say(&mut s, loud(None), &turn_start, MAIN, &[], Wait::default),
         Reply::Nothing
@@ -220,7 +223,7 @@ fn premise_move_invalidates_inflight_receipt_and_same_premise_preserves_it() {
         s.inbox.notes[0].pending.is_none(),
         "obsolete pending receipt must be cleared when premise moves"
     );
-    assert!(!s.inbox.notes[0].in_flight(now()));
+    assert!(!s.inbox.notes[0].in_flight(0, now()));
     let delivered = say(&mut s, loud(None), &turn_start, MAIN, &[], Wait::default);
     assert!(matches!(&delivered, Reply::Context { text } if text.contains("请修测试")));
 }
