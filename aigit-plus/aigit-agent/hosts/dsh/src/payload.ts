@@ -17,24 +17,33 @@ export function subagentIdOf(session: DshSession | undefined): string | undefine
   return nonEmptyString(session?.id) ?? nonEmptyString(session?.header?.id)
 }
 
+function parentIdOf(value: unknown, child: DshSession | undefined): string | undefined {
+  const id = nonEmptyString(value)
+  if (!id || id.trim() !== id || /[\r\n\0]/.test(id)) return undefined
+  if (id === nonEmptyString(child?.id)?.trim() || id === nonEmptyString(child?.header?.id)?.trim()) return undefined
+  return id
+}
+
 export function resolveSubagentParent(
   session: DshSession | undefined,
   parentSession?: DshSession,
-): { parent_is_root?: true; parent?: string } {
+): { parent_is_root?: true; parent?: string; root_session?: string } {
   const header = session?.header
-  const depth = typeof header?.delegationDepth === 'number' ? header.delegationDepth : undefined
-  if (depth === 1) return { parent_is_root: true }
-  if (depth !== undefined && depth > 1) {
-    const parent = nonEmptyString(header?.parentSession)
-    return parent !== undefined ? { parent } : {}
+  const depth = header?.delegationDepth
+  if (depth !== undefined && (!Number.isSafeInteger(depth) || depth < 1)) return {}
+  const declared = parentIdOf(header?.parentSession, session)
+  if (header?.parentSession !== undefined && !declared) return {}
+  const observed = parentIdOf(subagentIdOf(parentSession), session)
+  if (parentSession && (!observed || (declared && declared !== observed))) return {}
+
+  // A depth by itself identifies a role. It never gives us a root session ID.
+  const parent = declared ?? observed
+  const isRoot = parentSession ? parentSession.header?.origin !== 'subagent' : undefined
+  if (depth !== undefined && isRoot !== undefined && (depth === 1) !== isRoot) return {}
+  if (depth === 1 || isRoot) {
+    return parent ? { parent_is_root: true, root_session: parent } : { parent_is_root: true }
   }
-  if (parentSession !== undefined) {
-    if (parentSession.header?.origin === 'subagent') {
-      const parent = subagentIdOf(parentSession)
-      return parent !== undefined ? { parent } : {}
-    }
-    return { parent_is_root: true }
-  }
+  if (parent && (depth !== undefined || isRoot === false)) return { parent }
   return {}
 }
 
@@ -199,8 +208,8 @@ export function basePayload(
   ctx?: DshContext,
 ): Record<string, unknown> {
   const parentId =
-    session?.header?.origin === 'subagent' && typeof session.header.delegationDepth !== 'number'
-      ? nonEmptyString(session.header.parentSession)
+    session?.header?.origin === 'subagent' && session.header.delegationDepth === undefined
+      ? parentIdOf(session.header.parentSession, session)
       : undefined
   const parentSession =
     parentId !== undefined
@@ -233,9 +242,11 @@ export function buildSubagentEndPayload(
   const childCwd = liveChildCwd ?? nonEmptyString(info.cwd) ?? cachedChildCwd
   const spawnCwd = childCwd ?? resolveCwd(ctx, parentAgent.session, parentState)
 
-  const fromChild = buildSubagent(childSession, parentAgent.session)
+  // Even when the child has already gone away, reject a self-parent.
+  const child = { ...childSession, id: childId }
+  const fromChild = buildSubagent(child, parentAgent.session)
   const subagent: Record<string, unknown> = {
-    ...(fromChild ?? resolveSubagentParent(childSession, parentAgent.session)),
+    ...(fromChild ?? resolveSubagentParent(child, parentAgent.session)),
     id: childId,
   }
   if (subagent.kind === undefined) {

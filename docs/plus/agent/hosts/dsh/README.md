@@ -8,8 +8,10 @@
 
 1. **身份与血缘**：本地子 agent 经过 `tools/pre-execute` 和 `tools/post-execute`，按
    `session.header.origin === 'subagent'` 识别。`header.parentSession` 是直接上级，
-   `delegationDepth === 1` 为主 agent 派发（桥接传 `parent_is_root: true` 并省略 `parent`），
-   更深层级传 `parent`，缺省则都不带。
+   `delegationDepth === 1` 为主 agent 派发，桥接传 `parent_is_root: true` 并省略 `parent`。
+   确认直属主会话的编号后，桥接另传 `subagent.root_session`。`session_id` 仍记录子任务号。
+   适配器将主会话号交给底座核对归属。更深层级只传直接上级 `parent`。缺少深度时可核实一层
+   活动父会话，证据不足或冲突则保留未知。子任务的 `session/disposed` 不重新激活它或结束主会话。
 2. **结束与续行**：本地子 agent 的 `agent/turn-stopping` 在无活动后台任务时标为结束并登记
    去重，收到 `Continue` 对该子 agent 调 `steer`；异常 `turn/end` 与未重复的父侧
    `subagent/end` 仅做事后通知、不可续行。

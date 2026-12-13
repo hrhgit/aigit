@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { summarizeToolResult, wire } from '../lib/index.js'
-import { buildSubagent, buildSubagentEndPayload, resolveCwd } from '../lib/payload.js'
+import { buildSubagent, buildSubagentEndPayload, resolveCwd, resolveSubagentParent } from '../lib/payload.js'
 
 function createHarness({ workingDirectory = undefined, agentsList = [] } = {}) {
   const handlers = new Map()
@@ -154,6 +154,7 @@ test('parent_is_root uses one shared rule across buildSubagent and buildSubagent
 
   const direct = buildSubagent(childNoDepth, rootSession)
   assert.equal(direct.parent_is_root, true)
+  assert.equal(direct.root_session, 'root-1')
   assert.equal(direct.parent, undefined)
 
   const stateOf = () => ({
@@ -172,6 +173,7 @@ test('parent_is_root uses one shared rule across buildSubagent and buildSubagent
     childNoDepth.id,
   )
   assert.equal(payload.subagent.parent_is_root, true)
+  assert.equal(payload.subagent.root_session, 'root-1')
   assert.equal(payload.subagent.parent, undefined)
 
   // Also verify hook basePayload resolves parent_is_root via ctx.get('agents') when depth is missing.
@@ -186,6 +188,7 @@ test('parent_is_root uses one shared rule across buildSubagent and buildSubagent
     async () => ({ kind: 'accept', additionalContexts: [] }),
   )
   assert.equal(sent[0].subagent.parent_is_root, true)
+  assert.equal(sent[0].subagent.root_session, 'root-1')
   assert.equal(sent[0].subagent.parent, undefined)
 
   // Child missing delegationDepth whose parent is a subagent -> parent: 'sub-1', no parent_is_root.
@@ -196,6 +199,29 @@ test('parent_is_root uses one shared rule across buildSubagent and buildSubagent
   const grandDirect = buildSubagent(grandChild, subParentSession)
   assert.equal(grandDirect.parent, 'sub-1')
   assert.equal(grandDirect.parent_is_root, undefined)
+  assert.equal(grandDirect.root_session, undefined)
+})
+
+test('only a proven direct root gives a root session ID', () => {
+  const parent = (depth, id, observed) => resolveSubagentParent(
+    { id: 'child', header: { origin: 'subagent', delegationDepth: depth, parentSession: id } },
+    observed,
+  )
+  assert.deepEqual(parent(1, 'root'), { parent_is_root: true, root_session: 'root' })
+  assert.deepEqual(parent(1, undefined), { parent_is_root: true })
+  assert.deepEqual(parent(2, 'sub'), { parent: 'sub' })
+  assert.deepEqual(parent(undefined, 'unknown'), {})
+  for (const bad of ['', '  ', ' child ', 'child', 'sub\nid', 'x\0y']) {
+    for (const depth of [1, 2, undefined]) assert.deepEqual(parent(depth, bad, { id: 'root' }), {})
+    assert.deepEqual(parent(1, bad), {})
+  }
+  for (const depth of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '1', null]) {
+    assert.deepEqual(parent(depth, 'root', { id: 'root' }), {})
+  }
+  assert.deepEqual(parent(1, 'root', { id: 'other' }), {})
+  assert.deepEqual(parent(2, 'root', { id: 'root' }), {})
+  assert.deepEqual(parent(1, 'sub', { id: 'sub', header: { origin: 'subagent' } }), {})
+  assert.deepEqual(parent(undefined, undefined, { id: 'child' }), {})
 })
 
 test('summarizeToolResult omits the 12 unread fields', () => {

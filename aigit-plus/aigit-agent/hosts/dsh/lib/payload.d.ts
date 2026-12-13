@@ -4,6 +4,7 @@ export declare function subagentIdOf(session: DshSession | undefined): string | 
 export declare function resolveSubagentParent(session: DshSession | undefined, parentSession?: DshSession): {
     parent_is_root?: true;
     parent?: string;
+    root_session?: string;
 };
 export declare function buildSubagent(session: DshSession | undefined, parentSession?: DshSession): Record<string, unknown> | undefined;
 export declare function resolveCwd(ctx: DshContext, session: DshSession | undefined, state: SessionState): string | undefined;

@@ -60,6 +60,39 @@ fn visitor_failed_write_retries_warning_only_in_origin() {
 }
 
 #[test]
+fn child_visits_use_the_proven_root_and_disposal_does_not_reopen_a_child() {
+    let scene = Scene::new("visitor-child-root", &["a", "b"]);
+    start(&scene);
+    let child = |root: &str| json!({"id":"child", "parent_is_root":true, "root_session":root});
+    let mut local = json!({"hook":"session-start","session_id":"child","cwd":scene.dir("a"),
+                           "subagent":child("other")});
+    let before = scene.state("a")["session"].clone();
+    let wrong = scene.host_hook("dsh", "session-start", &local);
+    // Native hooks report a stale event without failing the host's tool.
+    assert!(
+        wrong.status.success() && wrong.stdout.is_empty(),
+        "{wrong:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("会话号已变化"),
+        "{wrong:?}"
+    );
+    assert_eq!(scene.state("a")["session"], before);
+
+    local["hook"] = json!("session-end");
+    local["subagent"] = child("sa");
+    let end = scene.host_hook("dsh", "session-end", &local);
+    assert!(end.status.success() && end.stderr.is_empty(), "{end:?}");
+    assert_eq!(scene.state("a")["session"], before);
+
+    let mut payload = write_across_dirs(&scene, "child");
+    payload["subagent"] = child("sa");
+    broken_stdout(&scene, "dsh", "tools/post-execute", &payload);
+    assert!(pending(&scene, "a"));
+    assert!(!pending(&scene, "b"));
+}
+
+#[test]
 fn visitor_from_another_session_does_not_leave_warning_for_current_owner() {
     let scene = Scene::new("visitor-wrong-session", &["a", "b"]);
     start(&scene);

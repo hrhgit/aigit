@@ -1,7 +1,8 @@
 //! End-to-end JS plugin bridge tests for dsh subagent lineage and subagent end flows.
 mod common;
 
-use aigit_agent::contract::{HookEvent, Moment, Subagent, SubagentMoment};
+use aigit_agent::contract::{HookEvent, Host, Moment, Subagent, SubagentMoment};
+use aigit_agent::hosts::dsh::Dsh;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -245,6 +246,11 @@ fn assert_root_and_depth1_events(events: &[HookEvent], child_dir: &Path) {
 
     // Depth-1 child tool events carry parent_is_root=true without parent, and child's own cwd.
     for idx in [1, 2] {
+        assert_eq!(events[idx].session.as_deref(), Some("session-child-d1"));
+        assert_eq!(
+            Dsh.normalize(&events[idx]).event.session.as_deref(),
+            Some("session-root")
+        );
         assert_eq!(events[idx].cwd.as_deref(), Some(child_dir));
         assert_eq!(
             events[idx].subagent,
@@ -283,6 +289,12 @@ fn assert_root_and_depth1_events(events: &[HookEvent], child_dir: &Path) {
 }
 
 fn assert_depth2_and_external_events(events: &[HookEvent]) {
+    assert_eq!(Dsh.root_session(&events[5]), None);
+    assert_eq!(Dsh.root_session(&events[7]), None);
+    assert_eq!(
+        Dsh.root_session(&events[8]).as_deref(),
+        Some("session-root")
+    );
     // Depth-2 child tool & abnormal turn/end carry parent="session-child-d1", no parent_is_root.
     assert_eq!(
         events[5].subagent,

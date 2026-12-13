@@ -168,8 +168,12 @@ fn assess_ownership(
     // installed program, establishes a distinct session boundary.
     let changed_boundary = different_host
         && (event.moment == Moment::SessionStart || binding.is_some() || session.binding.is_some());
+    // Child completion is a subagent turn-end. A later disposal signal must
+    // neither close the main session nor re-register a child as busy.
     if event.moment == Moment::SessionEnd
-        && (different_host || (event.session.is_some() && event.session != session.id))
+        && (event.subagent.is_some()
+            || different_host
+            || (event.session.is_some() && event.session != session.id))
     {
         return Ok(PreCheck::Ignore);
     }

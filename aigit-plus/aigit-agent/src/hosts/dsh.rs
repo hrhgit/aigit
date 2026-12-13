@@ -21,6 +21,17 @@ use tools::{HOLD_SPEC, parse_tool};
 pub struct Dsh;
 
 impl Host for Dsh {
+    fn root_session(&self, event: &HookEvent) -> Option<String> {
+        let child = event.subagent.as_ref()?;
+        if !child.parent_is_root {
+            return None;
+        }
+        // The bridge only sends this alongside proof of a direct root.
+        event.raw["subagent"]["root_session"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
     fn name(&self) -> &'static str {
         aigit_host_kit::Bundled::Dsh.as_str()
     }
@@ -129,6 +140,19 @@ fn parse_payload(
             }
             let raw_parent = opt_str(actor, "parent")?;
             let parent_is_root = opt_bool(actor, "parent_is_root")?.unwrap_or(false);
+            if let Some(root) = actor.get("root_session").filter(|v| !v.is_null()) {
+                let root = root.as_str().ok_or("root_session must be a string")?;
+                if root.trim().is_empty()
+                    || root.trim() != root
+                    || root.contains(['\0', '\n', '\r'])
+                    || !parent_is_root
+                    || raw_parent.is_some()
+                    || id.as_deref().is_none_or(|child| root == child)
+                    || session.as_ref().is_some_and(|sid| Some(sid) != id.as_ref())
+                {
+                    return Err("invalid root_session for dsh child".into());
+                }
+            }
             Some(Subagent {
                 id,
                 kind,

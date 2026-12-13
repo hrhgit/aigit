@@ -113,6 +113,26 @@ fn parse_session_end_and_subagent_identity() {
 }
 
 #[test]
+fn contradictory_child_root_is_rejected_before_normalization() {
+    let child = json!({"session_id":"child","subagent":{"id":"child",
+                        "root_session":"root","parent_is_root":true}});
+    for (pointer, bad) in [
+        ("/subagent/root_session", json!("child")),
+        ("/subagent/root_session", json!("\nroot")),
+        ("/subagent/root_session", json!(" ")),
+        ("/subagent/parent_is_root", json!(false)),
+        ("/session_id", json!("someone-else")),
+    ] {
+        let mut payload = child.clone();
+        *payload.pointer_mut(pointer).unwrap() = bad;
+        assert!(
+            Dsh.parse(Some("agent/created"), &payload).is_err(),
+            "{payload}"
+        );
+    }
+}
+
+#[test]
 fn parse_subagent_lineage_on_tool_events() {
     // 1) Depth-1 subagent tool event: parent_is_root=true, parent omitted (even if present in payload).
     let depth1_tool = Dsh
