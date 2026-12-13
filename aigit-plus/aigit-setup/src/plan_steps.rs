@@ -5,7 +5,6 @@ use crate::config::{Plugin, ResolvedConfig};
 use crate::exclude;
 use crate::generated;
 use crate::hosts::{self, HostInspection, HostReport};
-use crate::on_event;
 use crate::plan::{Action, PlannedStep};
 use crate::plugins::{self, PluginInspection};
 use crate::repo::{self, RepoContext};
@@ -18,51 +17,25 @@ pub(crate) use crate::owned_step::make_owned_step;
 pub(crate) fn append_stale_steps(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
+    dry_run: bool,
     steps: &mut Vec<PlannedStep>,
 ) -> Result<()> {
-    let Some(git) = &ctx.git else {
+    if ctx.git.is_none() {
         return Ok(());
-    };
-    if cfg.stale_plugins.contains(&Plugin::Agent) && !cfg.plugins.contains(&Plugin::Agent) {
-        if on_event::is_registered_any(git)? {
-            let rec = StepRecord::simple(
-                "uninstall:setup-on-event",
-                "setup_hook_uninstall",
-                "setup",
-                StepStatus::Planned,
-                on_event::register_command(false),
-            )
-            .with_affects(vec![".git/config".into()])
-            .with_note(Some("不再管理 agent，撤掉新建目录事件钩子".into()));
+    }
+    if cfg.stale_plugins.contains(&Plugin::Agent) {
+        // A filter switch affects this repository only. Global hooks are
+        // shared with other repositories and need an explicit removal.
+        for removal in crate::remove::agent_removal(ctx, cfg, false, dry_run)? {
             steps.push(PlannedStep {
-                record: rec,
-                action: Some(Action::UnregisterDirHook),
-                disclose_global: false,
+                record: removal.record,
+                action: removal.action.map(Action::Remove),
+                disclose_global: removal.disclose_global,
             });
-        }
-        let plan = exclude::plan(git, ctx.project_dir(), &[])?;
-        if plan.has_block && !plan.up_to_date {
-            let rec = StepRecord::simple(
-                "uninstall:exclude",
-                "exclude_remove",
-                "info/exclude",
-                StepStatus::Planned,
-                "从 info/exclude 撤掉本程序的宿主路径",
-            )
-            .with_affects(vec![plan.path.display().to_string()])
-            .with_note(plan.note());
-            steps.push(PlannedStep {
-                record: rec,
-                action: Some(Action::ApplyExclude(Vec::new())),
-                disclose_global: false,
-            });
-        }
-        if let Some(step) = make_stale_generated_step(git, true)? {
-            steps.push(step);
         }
     } else if !cfg.plugins.contains(&Plugin::Agent)
-        && !ctx.bare
-        && let Some(step) = make_stale_generated_step(git, false)?
+        && let Some(step) = make_generated_step(ctx)?
+        && step.action.is_some()
     {
         steps.push(step);
     }
@@ -72,50 +45,6 @@ pub(crate) fn append_stale_steps(
         }
     }
     Ok(())
-}
-
-fn make_stale_generated_step(
-    git: &aigit_plugin_kit::git::Git,
-    warn_unowned: bool,
-) -> Result<Option<PlannedStep>> {
-    let gen_insp = generated::inspect(git)?;
-    let gen_note = generated::unowned_note(&gen_insp.unowned);
-    if !gen_insp.managed.is_empty() {
-        let cmd = format!(
-            "从 aigit.generated 撤回旧版 setup 写入的 {}",
-            gen_insp.managed.join("、")
-        );
-        let rec = StepRecord::simple(
-            "uninstall:generated",
-            "generated_remove",
-            generated::KEY_GENERATED,
-            StepStatus::Planned,
-            cmd,
-        )
-        .with_affects(vec![".git/config (aigit.generated)".into()])
-        .with_note(gen_note);
-        return Ok(Some(PlannedStep {
-            record: rec,
-            action: Some(Action::RemoveGenerated),
-            disclose_global: false,
-        }));
-    }
-    if warn_unowned && let Some(note) = gen_note {
-        let rec = StepRecord::simple(
-            "uninstall:generated",
-            "generated_remove",
-            generated::KEY_GENERATED,
-            StepStatus::Skip,
-            "检查 aigit.generated 旧宿主条目",
-        )
-        .with_note(Some(note));
-        return Ok(Some(PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        }));
-    }
-    Ok(None)
 }
 
 /// `exclude` 步骤：只为 `roots`（路径计划里的宿主生成物）写精确行；预演列出要保护的已有文件。

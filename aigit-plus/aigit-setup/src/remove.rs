@@ -134,15 +134,11 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
                 rec.affects.join("、")
             ));
         }
-        let project_dir = removed_project_dir(&ctx, &action);
-        match execute_one(&ctx, action, &mut rec) {
+        match execute(&ctx, action, &mut rec) {
             Ok(changed) => {
                 rec.status = StepStatus::Done;
                 rec.changed = changed;
                 report.changed |= changed;
-                if let Some(note) = project_dir.and_then(|d| leftover_note(&d)) {
-                    rec.note = Some(note);
-                }
             }
             Err((e, hint)) => {
                 let code = e.code;
@@ -161,6 +157,34 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
     Ok(report)
 }
 
+/// A role/filter change must remove the same project hooks as an explicit
+/// uninstall, while the agent and its registration are still available.
+pub(crate) fn agent_removal(
+    ctx: &RepoContext,
+    cfg: &ResolvedConfig,
+    global: bool,
+    dry_run: bool,
+) -> Result<Vec<PlannedRemove>> {
+    let git = ctx.git.as_ref().expect("checked above");
+    let mut steps = Vec::new();
+    let dirs = add_host_remove_steps(ctx, cfg, global, &mut steps);
+    if let Some(ext) = ext_hosts_steps::plan_step(ctx, &dirs, global, true, dry_run, None)? {
+        steps.push(PlannedRemove {
+            record: ext.record,
+            action: ext.call.map(RemoveAction::ExtraHosts),
+            disclose_global: global,
+        });
+    }
+    if !ctx.bare {
+        if let Some(step) = make_generated_remove_step(git)? {
+            steps.push(step);
+        }
+        steps.push(make_exclude_remove_step(ctx)?);
+        steps.push(make_dir_hook_remove_step(git)?);
+    }
+    Ok(steps)
+}
+
 fn build_remove_plan(
     ctx: &RepoContext,
     saved: &SavedConfig,
@@ -175,23 +199,7 @@ fn build_remove_plan(
 
     // 1. 撤宿主 hook、aigit.generated、info/exclude 与 setup 自身事件登记。
     if touches_agent {
-        let dirs = add_host_remove_steps(ctx, cfg, opts.global, &mut steps);
-        if let Some(ext) =
-            ext_hosts_steps::plan_step(ctx, &dirs, opts.global, true, opts.dry_run, None)?
-        {
-            steps.push(PlannedRemove {
-                record: ext.record,
-                action: ext.call.map(RemoveAction::ExtraHosts),
-                disclose_global: opts.global,
-            });
-        }
-        if !ctx.bare {
-            if let Some(step) = make_generated_remove_step(git)? {
-                steps.push(step);
-            }
-            steps.push(make_exclude_remove_step(ctx)?);
-            steps.push(make_dir_hook_remove_step(git)?);
-        }
+        steps.extend(agent_removal(ctx, cfg, opts.global, opts.dry_run)?);
     } else if !partial {
         if let Some(step) = make_generated_remove_step(git)? {
             steps.push(step);
@@ -476,6 +484,19 @@ fn removed_project_dir(ctx: &RepoContext, action: &RemoveAction) -> Option<PathB
 fn leftover_note(dir: &Path) -> Option<String> {
     let claims = owned::compute(dir);
     owned_step::unclaimed_note(&[dir.to_path_buf()], &[claims])
+}
+
+pub(crate) fn execute(
+    ctx: &RepoContext,
+    action: RemoveAction,
+    rec: &mut StepRecord,
+) -> std::result::Result<bool, (Error, Option<String>)> {
+    let project_dir = removed_project_dir(ctx, &action);
+    let changed = execute_one(ctx, action, rec)?;
+    if let Some(note) = project_dir.and_then(|d| leftover_note(&d)) {
+        rec.note = Some(note);
+    }
+    Ok(changed)
 }
 
 fn execute_one(

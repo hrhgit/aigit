@@ -26,6 +26,8 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 - 开头一行明示：`aigit setup` 与 `aigit setup --check` 开头一行会照实写出当前记住的 `--skip` / `--only` 清单（没有就不写）。
 - 与单独卸载的分工：各插件自己的 `aigit <插件> uninstall` 不改 `aigit-setup.*`；`aigit plugin remove <插件>` 只撤内核插件点而不卸插件自己的 git 配置。若单卸了清单里该有的插件，`aigit setup --check` 会报缺并同时给出两条路：运行 `aigit setup` 补齐，或不想要就运行 `aigit setup --skip <插件>`。
 
+过滤清单或角色变更导致 `agent` 退出托管时，先按 `--remove` 的规则撤掉本仓库的项目级宿主接入，包括已登记的外部宿主。跨仓库共享的全局接入保留。撤除失败时保留原托管清单，修好后重跑同一条命令。已成功撤掉的步骤无需回滚。预演只列影响范围。
+
 ### 换安装目录
 
 `aigit.<名字>.program` 由用户指定，优先于安装程序自动写入的 `aigit.<名字>.registered`。仓库内外的显式路径在装卸时都保留，指向已删除文件就报错。旧版本留下的 `.program` 也按显式路径处理。用 `git config --show-origin aigit.agent.program` 确认来源，确定是旧安装留下的本地键后才用 `git config --local --unset aigit.agent.program` 解除固定。`setup` 自己的路径同理。
@@ -171,7 +173,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit-setup.generated`（历史过渡键，记录旧版 `aigit-setup` 写入 `aigit.generated` 的条目，新版遇之撤回并清除）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`、`program_refresh.rs`、`program_overrides.rs`）。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`、`program_refresh.rs`、`program_overrides.rs`、`setup_disk_lifecycle.rs`）。
 程序登记刷新与自定义覆盖场景：`program_refresh.rs`（非软链跨目录升级前后检查、只读预演、刷新 `aigit.<插件>.registered` 与 `aigit.setup.registered`、新目录接入、删旧恢复、旧 PATH 下直调新版与稳定软链对照）、`program_overrides.rs`（第三方插件、额外宿主显式 path、自定义包装、`aigit.pluginPath`、独立目录与全局覆盖保留，以及版本不一致与损坏自定义配置反例）。
 文件归属相关的场景：`claims.rs`（安装前就有、看起来和插件写的一样的 `claude` 配置与 `agy` 同名文件，以及装好后
 改过的，重跑、检查、卸载都不认领、不删、不强行忽略；别的生成者的清单条目不碰；软链接的插件目录不写不走）、

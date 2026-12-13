@@ -50,7 +50,7 @@ pub(crate) enum Action {
     SaveConfig,
     SetMachineName(String),
     UninstallPlugin(Plugin),
-    UnregisterDirHook,
+    Remove(crate::remove::RemoveAction),
     RemoveGenerated,
     InstallPlugin(Plugin),
     RegisterDirHook,
@@ -248,12 +248,14 @@ fn build_setup_plan(
     {
         steps.push(step);
     }
-    steps.push(make_config_step(cfg));
     if let Some(step) = machine_name.step.take() {
         steps.push(step);
     }
 
-    append_stale_steps(ctx, cfg, &mut steps)?;
+    append_stale_steps(ctx, cfg, opts.dry_run, &mut steps)?;
+    // Keep the previous managed list until all removals succeed. On an
+    // interruption the next invocation must be able to plan them again.
+    steps.push(make_config_step(cfg));
 
     let inspected: Vec<Result<plugins::PluginInspection>> =
         map_parallel(&cfg.plugins, |&plugin| plugins::inspect_plugin(ctx, plugin));
@@ -531,9 +533,8 @@ fn run_one_action(
                 .map_err(|e| (e.clone(), hint_for_error(&e.code, Some(plugin), cfg.role)))?;
             Ok((out.changed, out.note))
         }
-        Action::UnregisterDirHook => {
-            let changed = on_event::unregister(ctx).map_err(|e| (e, None))?;
-            Ok((changed, None))
+        Action::Remove(action) => {
+            crate::remove::execute(ctx, action, rec).map(|changed| (changed, None))
         }
         Action::RemoveGenerated => {
             let git = ctx
