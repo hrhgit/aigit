@@ -155,6 +155,16 @@ fn where_dir_resolves_more_than_8_write_paths_and_multi_repo_in_one_pass() {
 
 #[test]
 fn agy_visitor_main_checkout_warning_defers_to_origin_worktree() {
+    for (actor, root) in [
+        ("c-main", "c-main"),
+        ("c-sub", "c-main"),
+        ("c-sub", "other"),
+    ] {
+        check_visitor_warning(actor, root);
+    }
+}
+
+fn check_visitor_warning(actor: &str, root: &str) {
     let scene = Scene::new("agy-visitor-main", &["a", "b"]);
     let dir_a = scene.dir("a");
 
@@ -179,8 +189,8 @@ fn agy_visitor_main_checkout_warning_defers_to_origin_worktree() {
     fs::write(&main_file, "oops\n").unwrap();
     let post = json!({
         "hookEventName": "PostToolUse",
-        "conversationId": "c-main",
-        "rootConversationId": "c-main",
+        "conversationId": actor,
+        "rootConversationId": root,
         "cwd": dir_a,
         "toolCall": {
             "id": "p1",
@@ -197,10 +207,20 @@ fn agy_visitor_main_checkout_warning_defers_to_origin_worktree() {
     );
 
     // Warning must be queued in `a`'s `inbox.notes` (not dropped!) and delivered on PreInvocation.
+    let queued = |dir| {
+        scene.state(dir)["inbox"]["notes"]
+            .to_string()
+            .contains("oops-main.txt")
+    };
+    assert!(!queued("b"));
+    assert_eq!(queued("a"), root == "c-main", "{actor}/{root}");
+    if root != "c-main" {
+        return;
+    }
     let pre = json!({
         "hookEventName": "PreInvocation",
-        "conversationId": "c-main",
-        "rootConversationId": "c-main",
+        "conversationId": actor,
+        "rootConversationId": root,
         "cwd": dir_a,
         "invocationNum": 1
     });

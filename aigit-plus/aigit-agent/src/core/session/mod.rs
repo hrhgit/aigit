@@ -141,15 +141,14 @@ fn is_named_session_start(event: &HookEvent) -> bool {
     event.moment == Moment::SessionStart && event.subagent.is_none() && event.session.is_some()
 }
 
-/// Whether an unbound/native `SessionStart` conflicts with an active named
-/// session (missing `session`, or a subagent carrying an older main session id
-/// rather than its own subagent id).
-fn is_stale_unbound_start(session: &Session, event: &HookEvent) -> bool {
-    event.moment == Moment::SessionStart
-        && session.ended.is_none()
-        && event.subagent.as_ref().is_none_or(|sub| {
-            event.session.is_none() || event.session.as_deref() != sub.id.as_deref()
-        })
+/// A child with a distinct, explicit owning session cannot join a different
+/// session. An adapter with only the child's own ID makes no such claim.
+fn conflicts_with_active_owner(session: &Session, event: &HookEvent) -> bool {
+    session.ended.is_none()
+        && match (&event.subagent, &event.session) {
+            (Some(child), Some(owner)) => child.id.as_ref() != Some(owner),
+            _ => event.moment == Moment::SessionStart,
+        }
 }
 
 /// Pure host/binding/session ownership check shared across hook entry and
@@ -181,7 +180,7 @@ fn assess_ownership(
     let session_mismatch = session.id.is_some() && session.id != event.session;
     if session_mismatch
         && !named_start
-        && (binding.is_some() || is_stale_unbound_start(session, event))
+        && (binding.is_some() || conflicts_with_active_owner(session, event))
     {
         return Err("宿主会话号已变化或缺失，请由当前主会话发出带会话号的 session_start".into());
     }

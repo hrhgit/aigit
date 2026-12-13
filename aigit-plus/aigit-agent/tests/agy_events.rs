@@ -77,6 +77,12 @@ fn parse_subagent_identity_from_root_conversation() {
         .unwrap();
 
     assert_eq!(child.session.as_deref(), Some("child-conversation"));
+    let normalized = Agy.normalize(&child);
+    assert_eq!(
+        normalized.event.session.as_deref(),
+        Some("root-conversation")
+    );
+    assert_eq!(normalized.event.subagent, child.subagent);
     assert_eq!(
         child.subagent.as_ref().unwrap().id.as_deref(),
         Some("child-conversation")

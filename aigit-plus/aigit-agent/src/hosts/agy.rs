@@ -24,6 +24,10 @@ use std::path::PathBuf;
 pub struct Agy;
 
 impl Host for Agy {
+    fn root_session(&self, event: &HookEvent) -> Option<String> {
+        trim_non_empty(event.raw["rootConversationId"].as_str()?)
+    }
+
     fn name(&self) -> &'static str {
         aigit_host_kit::Bundled::Agy.as_str()
     }

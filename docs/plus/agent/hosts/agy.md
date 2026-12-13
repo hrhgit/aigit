@@ -55,7 +55,7 @@
 
 ## 2. 字段解析规则
 
-- **`session` 与 `cwd`**：`session` 取 `conversationId`；`cwd` 优先取非空 `cwd`，
+- **`session` 与 `cwd`**：原生事件保留 `conversationId`。交给底座时，子任务用 `rootConversationId` 标识所属会话，自己的 `conversationId` 保留在 `subagent.id`。跨目录警告和锁外查询按所属会话核对，消息仍交给原子任务。`cwd` 优先取非空 `cwd`，
   缺省回退 `workspacePaths[0]`。
 - **`writes`**：
   - 写文件工具（`write_file`、`edit_file`、`write_to_file`、`multi_edit_file`、

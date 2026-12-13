@@ -265,3 +265,46 @@ fn deferred_lineage_rejects_foreign_mid_session_attach_and_allows_same_host_atta
     assert_eq!(st_b["session"]["host"], "host-a", "{st_b}");
     assert_eq!(st_b["session"]["agents"]["sub-same"]["parent"], "parent-a");
 }
+
+#[test]
+fn agy_child_admission_after_concurrent_attach_requires_the_same_root() {
+    use aigit_agent::{contract::Host, hosts::agy::Agy};
+    let scene = Scene::new("agy-child-attach", &["a", "b"]);
+    for (dir, root) in [("a", "main"), ("b", "previous")] {
+        let cwd = scene.dir(dir);
+        let read = |actor, owner| {
+            let event = Agy.parse(Some("PostToolUse"), &serde_json::json!({
+                "conversationId": actor, "rootConversationId":owner, "cwd":cwd,
+                "toolCall":{"id":actor,"name":"read_file","args":{"Path":cwd.join("f.txt")}},
+                "toolResult":{}
+            })).unwrap().unwrap();
+            Agy.normalize(&event)
+        };
+        run_paused_race(
+            &read("child", root),
+            Some(Lineage {
+                parent: None,
+                parent_is_root: true,
+            }),
+            None,
+            &read("main", "main"),
+        );
+        let state = scene.state(dir);
+        assert_eq!(state["session"]["id"], "main");
+        // The same stale event arriving after the lookup must stay rejected, too.
+        if root != "main" {
+            assert!(
+                aigit_agent::core::delivery::receipt::decide_bound(
+                    &read("child", root),
+                    &NoResolvers
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            state["session"]["agents"]["child"].is_object(),
+            root == "main",
+            "{state}"
+        );
+    }
+}

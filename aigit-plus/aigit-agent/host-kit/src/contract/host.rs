@@ -147,6 +147,12 @@ pub trait Host {
         event.session_source().map(str::to_string)
     }
 
+    /// Owning session when the native event uses a child's own conversation ID.
+    /// The child's ID remains in `subagent.id` for holds, notes and handoffs.
+    fn root_session(&self, _event: &HookEvent) -> Option<String> {
+        None
+    }
+
     /// Single-source `BeforeTool` hold table used by both the stdin fast-path
     /// scanner and `needs_foreground_hold`.
     fn before_tool_spec(&self) -> ToolHoldSpec {
@@ -221,6 +227,11 @@ pub trait Host {
     /// explicit capabilities and without leaking `raw` into the core.
     fn normalize(&self, event: &HookEvent) -> HookInput {
         let mut clean = event.without_raw();
+        if event.subagent.is_some()
+            && let Some(root) = self.root_session(event)
+        {
+            clean.session = Some(root);
+        }
         if clean.host.is_empty() {
             clean.host = self.name().to_string();
         }
