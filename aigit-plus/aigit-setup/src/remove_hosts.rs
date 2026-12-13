@@ -131,7 +131,7 @@ fn make_host_remove_step(
             note,
         );
     }
-    if let Some(p) = insp.protected(global) {
+    if let Some(p) = insp.protected(global).filter(|p| p.block_removal) {
         return skip_remove(
             step_id,
             "host_uninstall",

@@ -253,7 +253,7 @@ fn sync_project(pkg_dir: &Path, repo_root: &Path) -> Result<Option<String>> {
         check_target(repo_root, rel)?;
     }
     let tracked = owned::tracked_under(repo_root, PROJECT_REL)?;
-    let mut base = owned::baseline(repo_root, &targets);
+    let mut base = owned::baseline(repo_root, &targets)?;
     let mut backups = Vec::new();
     for rel in owned::host_files(repo_root, Host::Agy) {
         let Some(src) = pkg.get(Path::new(inner_rel(&rel))) else {

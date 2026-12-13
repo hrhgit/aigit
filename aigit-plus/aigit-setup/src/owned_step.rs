@@ -14,6 +14,16 @@ const COMMAND: &str = "核对各工作目录里本程序生成的文件（生成
 
 /// 规划 `owned` 步骤；没有任何宿主文件、清单也不用改且不装宿主时不出这一步。
 pub(crate) fn make_owned_step(workdirs: &[PathBuf], installing: bool) -> Option<PlannedStep> {
+    let record = plan_record(workdirs, installing)?;
+    Some(PlannedStep {
+        action: (record.status == StepStatus::Planned)
+            .then(|| Action::RefreshOwned(workdirs.to_vec())),
+        record,
+        disclose_global: false,
+    })
+}
+
+pub(crate) fn plan_record(workdirs: &[PathBuf], installing: bool) -> Option<StepRecord> {
     if workdirs.is_empty() {
         return None;
     }
@@ -40,11 +50,7 @@ pub(crate) fn make_owned_step(workdirs: &[PathBuf], installing: bool) -> Option<
             COMMAND,
         )
         .with_note(Some(note.unwrap_or_else(|| "清单已是最新，跳过".into())));
-        return Some(PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        });
+        return Some(rec);
     }
     let targets: Vec<&PathBuf> = if installing {
         workdirs.iter().collect()
@@ -65,11 +71,7 @@ pub(crate) fn make_owned_step(workdirs: &[PathBuf], installing: bool) -> Option<
     )
     .with_affects(affects)
     .with_note(note);
-    Some(PlannedStep {
-        record: rec,
-        action: Some(Action::RefreshOwned(workdirs.to_vec())),
-        disclose_global: false,
-    })
+    Some(rec)
 }
 
 /// 执行：按当时的盘面核对并写回各目录清单（只去掉不再相符的条目）。
@@ -106,6 +108,7 @@ fn why_label(why: &str) -> &'static str {
         "changed" => "装好后被改过",
         "not_file" => "不是普通文件或路径经过软链接",
         "other_owner" => "由别的程序登记",
+        "unverified_source" => "无法核实生成物来源",
         _ => "安装前就有或没有安装记录",
     }
 }

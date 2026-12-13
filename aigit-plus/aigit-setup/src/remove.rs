@@ -40,6 +40,7 @@ pub(crate) enum RemoveAction {
         global: bool,
     },
     OrphanAgyProject(PathBuf),
+    RefreshOwned(Vec<PathBuf>),
     RemoveGenerated,
     RemoveExclude,
     UnregisterDirHook,
@@ -168,6 +169,20 @@ pub(crate) fn agent_removal(
     let git = ctx.git.as_ref().expect("checked above");
     let mut steps = Vec::new();
     let dirs = add_host_remove_steps(ctx, cfg, global, &mut steps);
+    // 跳过来源不明的宿主时，不会经过宿主自己的卸载收尾。
+    // 先撤销失效的归属记录，保留原配置。
+    if let Some(record) = owned_step::plan_record(&dirs, false)
+        && record.status == StepStatus::Planned
+    {
+        steps.insert(
+            0,
+            PlannedRemove {
+                record,
+                action: Some(RemoveAction::RefreshOwned(dirs.clone())),
+                disclose_global: false,
+            },
+        );
+    }
     if let Some(ext) = ext_hosts_steps::plan_step(ctx, &dirs, global, true, dry_run, None)? {
         steps.push(PlannedRemove {
             record: ext.record,
@@ -527,6 +542,12 @@ fn execute_one(
         RemoveAction::OrphanAgyProject(root) => {
             hosts::remove_orphan_agy_project(&root).map_err(|e| (e, None))
         }
+        RemoveAction::RefreshOwned(dirs) => owned_step::run(&dirs)
+            .map(|(changed, note)| {
+                rec.note = note;
+                changed
+            })
+            .map_err(|e| (e, None)),
         RemoveAction::RemoveGenerated => generated::remove(git).map_err(|e| (e, None)),
         RemoveAction::RemoveExclude => exclude::apply(git, ctx.project_dir(), &[])
             .map(|(changed, _)| changed)

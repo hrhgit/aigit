@@ -130,6 +130,53 @@ fn disabled_project_is_not_reenabled_or_hidden_by_user_scope() {
 }
 
 #[test]
+fn local_enable_without_a_registration_does_not_override_team_opt_out() {
+    let env = Env::new("claude-team-opt-out");
+    env.copy_host_package("claude");
+    env.write_bin("claude", CLAUDE);
+    env.repo.init_aigit();
+    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false},"keep":1}"#;
+    let local = ".claude/settings.local.json";
+    env.repo.write(&env.repo.repo, SETTINGS, disabled);
+    env.repo.write(&env.repo.repo, local, MIXED);
+    for args in [&["--only", "agent", "--dry-run"][..], &["--only", "agent"]] {
+        let out = env.setup(args);
+        assert_eq!(
+            step(&out.json, "host:claude")["status"],
+            "skip",
+            "{}",
+            out.out
+        );
+    }
+    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), disabled);
+    assert_eq!(env.repo.read(&env.repo.repo, local), MIXED);
+    assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], false);
+    assert!(actions(&env.repo.bin_dir).is_empty());
+}
+
+#[test]
+fn local_opt_out_does_not_leave_the_managed_project_hook_on_remove() {
+    let env = Env::new("claude-remove-under-local");
+    env.copy_host_package("claude");
+    env.write_bin("claude", CLAUDE);
+    env.repo.init_aigit();
+    let local = ".claude/settings.local.json";
+    let disabled = r#"{"enabledPlugins":{"aigit-agent@aigit":false}}"#;
+    for args in [&["--remove"][..], &["--remove", "--global"]] {
+        assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+        assert!(manifest_path(&env, &env.repo.repo).exists());
+        env.repo.write(&env.repo.repo, local, disabled);
+        assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], false);
+        let out = env.setup(args);
+        assert_eq!(out.code, 0, "{}", out.out);
+        assert!(!env.repo.repo.join(SETTINGS).exists(), "{}", out.out);
+        assert!(!manifest_path(&env, &env.repo.repo).exists());
+        assert_eq!(env.repo.read(&env.repo.repo, local), disabled);
+        fs::remove_file(env.repo.repo.join(local)).unwrap();
+    }
+}
+
+#[test]
 fn local_opt_out_stays_in_its_worktree_when_the_list_depends_on_cwd() {
     let env = Env::new("claude-local-opt-out");
     env.copy_host_package("claude");

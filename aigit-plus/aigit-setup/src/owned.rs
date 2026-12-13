@@ -23,7 +23,8 @@ pub const OWNER: &str = "setup";
 pub struct Unclaimed {
     pub path: String,
     /// `unrecorded`（没有本程序创建它的记录）| `changed`（装好后改过）|
-    /// `not_file`（软链接等，或路径经过软链接）| `other_owner`（别的生成者记的）。
+    /// `not_file`（软链接等，或路径经过软链接）| `other_owner`（别的生成者记的）|
+    /// `unverified_source`（无法核实生成物来源）。
     pub why: &'static str,
 }
 
@@ -83,21 +84,41 @@ pub struct Baseline {
 
 /// 记下 `rels` 现在的底子：原来不存在（上层也没有软链接），或者是本程序记过且内容没变的普通文件，
 /// 才可能在安装后认领。
-pub fn baseline(wt: &Path, rels: &[String]) -> Baseline {
+pub fn baseline(wt: &Path, rels: &[String]) -> Result<Baseline> {
+    // 安装可能写回恰好与旧摘要相同的内容。动手前先作废已有的失效记录，
+    // 即使安装中断，回收方也不能再按旧摘要认领用户文件。
     let manifest = owned::load_bound(wt);
-    let may_claim = rels
-        .iter()
-        .filter(|rel| {
-            let rec = manifest.as_ref().and_then(|m| m.get(rel));
-            rec.is_none_or(|r| r.owner == OWNER)
-                && matches!(Proof::check(wt, rel, rec), Proof::Missing | Proof::Owned)
-        })
-        .cloned()
-        .collect();
-    Baseline {
+    let mut may_claim = Vec::new();
+    let mut stale = HashSet::new();
+    for rel in rels {
+        let rec = manifest.as_ref().and_then(|m| m.get(rel));
+        if rec.is_some_and(|r| r.owner != OWNER) {
+            continue;
+        }
+        let state = Proof::check(wt, rel, rec);
+        if state == Proof::Owned && source_matches(wt, rel) {
+            may_claim.push(rel.clone());
+            continue;
+        }
+        if rec.is_some() {
+            stale.insert(rel);
+        }
+        if state == Proof::Missing {
+            may_claim.push(rel.clone());
+        }
+    }
+    if let Some(m) = manifest.filter(|_| !stale.is_empty()) {
+        let keep = m
+            .files
+            .into_iter()
+            .filter(|f| f.owner == OWNER && !stale.contains(&f.path))
+            .collect();
+        owned::save(wt, OWNER, keep)?;
+    }
+    Ok(Baseline {
         wt: wt.to_path_buf(),
         may_claim,
-    }
+    })
 }
 
 impl Baseline {
@@ -230,9 +251,18 @@ fn proof(
     match Proof::check(wt, rel, mine) {
         Proof::Missing => Err("unrecorded"),
         Proof::Unrecorded if rec.is_some() => Err("other_owner"),
+        Proof::Owned if !source_matches(wt, rel) => Err("unverified_source"),
         Proof::Owned => mine.cloned().ok_or("unrecorded"),
         reason => Err(reason.as_str()),
     }
+}
+
+fn source_matches(wt: &Path, rel: &str) -> bool {
+    if rel != claude::PROJECT_SETTINGS {
+        return true;
+    }
+    let package = crate::hosts::find_package(Host::Claude, Some(wt)).ok();
+    fs::read(wt.join(rel)).is_ok_and(|bytes| claude::can_claim(wt, package.as_deref(), &bytes))
 }
 
 fn walk(wt: &Path, rel: &str, out: &mut Vec<String>) {
@@ -277,7 +307,7 @@ mod tests {
         let m = owned::load_bound(&dir).unwrap();
         let check = |reason| {
             assert_eq!(proof(Some(&m), &dir, rel), Err(reason));
-            assert!(!baseline(&dir, &[rel.to_owned()]).may_claim(rel));
+            assert!(!baseline(&dir, &[rel.to_owned()]).unwrap().may_claim(rel));
         };
         check("unrecorded");
         fs::write(dir.join(rel), b"original").unwrap();

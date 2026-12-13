@@ -21,19 +21,22 @@ pub const PROJECT_SETTINGS: &str = ".claude/settings.json";
 /// 配置里只有 `aigit-agent` 自己的内容：顶层只有 `$schema`、`enabledPlugins`（只含本插件）、
 /// `extraKnownMarketplaces`（只含市场 `aigit`）。只用来核对“本次安装从零写出的文件确实是插件的样子”，
 /// 不能单凭它认领：用户手写的同样内容也满足它（见 `crate::owned`）。
-pub fn settings_only_plugin(bytes: &[u8]) -> bool {
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) else {
+fn settings_only_plugin(bytes: &[u8], package: Option<&Path>) -> bool {
+    let Ok(settings) = serde_json::from_slice::<Value>(bytes) else {
         return false;
     };
-    map.iter().all(|(k, v)| match k.as_str() {
-        "$schema" => v.is_string(),
-        "enabledPlugins" => v
-            .as_object()
-            .is_some_and(|m| m.keys().all(|id| id == PLUGIN_ID || id == PLUGIN_NAME)),
-        "extraKnownMarketplaces" => v
-            .as_object()
-            .is_some_and(|m| m.keys().all(|name| name == "aigit")),
-        _ => false,
+    if preserve_config(&settings, package) || enabled(&settings) != Some(true) {
+        return false;
+    }
+    settings.as_object().is_some_and(|map| {
+        map.iter().all(|(k, v)| match k.as_str() {
+            "$schema" => v.is_string(),
+            "enabledPlugins" => v.as_object().is_some_and(|m| m.len() == 1),
+            "extraKnownMarketplaces" => v
+                .as_object()
+                .is_some_and(|m| m.keys().all(|name| name == "aigit")),
+            _ => false,
+        })
     })
 }
 
@@ -104,10 +107,8 @@ impl ClaudeGlobal {
             .as_ref()
             .map(|d| read_config(&d.join("settings.json")))
             .unwrap_or_default();
-        let preserve_market = config_dir.as_ref().is_some_and(|dir| {
-            let known = read_config(&dir.join("plugins/known_marketplaces.json"));
-            other_market(&known, package.as_deref()) || preserve_config(&user, package.as_deref())
-        });
+        let preserve_market =
+            preserve_user_market(config_dir.as_deref(), &user, package.as_deref());
 
         Self {
             program,
@@ -145,22 +146,26 @@ impl ClaudeGlobal {
                 .iter()
                 .any(|v| preserve_config(v, self.package.as_deref()));
         let (project, local) = (enabled(&project), enabled(&local));
+        let status = self.status_for(repo_root, project, local);
         let protection = if foreign {
             Some(Protection {
                 includes_global: self.preserve_market,
+                block_removal: true,
                 problem: "无法核实 Claude 配置或同名 aigit 市场来源，保留原设置",
                 hint: "请核对 Claude 的 plugins/known_marketplaces.json 和各层 extraKnownMarketplaces 中 aigit 的来源",
             })
-        } else if local.or(project) == Some(false) {
+        } else if local == Some(false) || (project == Some(false) && !status.local_installed) {
+            // A local opt-in only supersedes a project opt-out when it is
+            // actually installed. Never repair a local override by writing project.
             Some(Protection {
                 includes_global: false,
+                block_removal: false,
                 problem: "目录内已停用 hook，保留原设置",
                 hint: "如需启用，请核对相应目录的 .claude/settings.local.json 和 .claude/settings.json 中的 enabledPlugins",
             })
         } else {
             None
         };
-        let status = self.status_for(repo_root, project, local);
         HostInspection {
             host: Host::Claude,
             program: self.program.clone(),
@@ -361,6 +366,31 @@ fn preserve_config(settings: &Value, package: Option<&Path>) -> bool {
             .is_some_and(|markets| other_market(markets, package))
 }
 
+fn preserve_user_market(dir: Option<&Path>, user: &Value, package: Option<&Path>) -> bool {
+    dir.is_some_and(|d| {
+        other_market(
+            &read_config(&d.join("plugins/known_marketplaces.json")),
+            package,
+        ) || preserve_config(user, package)
+    })
+}
+
+/// 配置字节没变时，别的作用域仍可能把同名市场指向别处。
+/// 只查文件，不在核对清单和预演时启动 Claude。
+pub(crate) fn can_claim(root: &Path, package: Option<&Path>, bytes: &[u8]) -> bool {
+    let dir = claude_config_dir();
+    let user = dir
+        .as_ref()
+        .map(|p| read_config(&p.join("settings.json")))
+        .unwrap_or_default();
+    settings_only_plugin(bytes, package)
+        && !preserve_config(
+            &read_config(&root.join(".claude/settings.local.json")),
+            package,
+        )
+        && !preserve_user_market(dir.as_deref(), &user, package)
+}
+
 /// 市场名相同不能说明是同一份包。只认能解析到本次宿主包目录的本地来源。
 /// `installPath` 可能是宿主自己的缓存目录，不能拿来判断市场来源。
 fn other_market(markets: &Value, package: Option<&Path>) -> bool {
@@ -441,7 +471,9 @@ pub fn install(
         })?
     };
     // 动手前记下配置的底子：原来没有（或仍是本程序记过的那份）才在装好后认领。
-    let base = (!global).then(|| owned::baseline(run_cwd, &[PROJECT_SETTINGS.to_string()]));
+    let base = (!global)
+        .then(|| owned::baseline(run_cwd, &[PROJECT_SETTINGS.to_string()]))
+        .transpose()?;
     let pkg = pkg_dir.to_string_lossy().into_owned();
     let args = [
         "plugin",
@@ -465,7 +497,9 @@ pub fn install(
         ));
     }
     if let Some(base) = &base {
-        base.record(PROJECT_SETTINGS, |_, bytes| settings_only_plugin(bytes))?;
+        base.record(PROJECT_SETTINGS, |_, bytes| {
+            can_claim(run_cwd, Some(pkg_dir), bytes)
+        })?;
     }
     let note = if !global {
         Some("项目级配置已写入 .claude/settings.json；本地市场索引登记在 ~/.claude/plugins/".into())

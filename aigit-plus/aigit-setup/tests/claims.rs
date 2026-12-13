@@ -12,6 +12,61 @@ use std::path::{Path, PathBuf};
 
 const PLUGIN_ONLY: &str = "{\"enabledPlugins\":{\"aigit-agent@aigit\":true}}\n";
 
+#[cfg(unix)]
+#[test]
+fn reinstall_restoring_the_old_bytes_cannot_revive_a_claim() {
+    let env = Env::new("claims-claude-reinstall");
+    env.repo.init_aigit();
+    env.copy_host_package("claude");
+    env.write_bin("claude", include_str!("common/claude.py"));
+    let edited = connect(&env, "w-edited");
+    let rel = ".claude/settings.json";
+    let args = ["--only", "agent"];
+    assert_eq!(env.setup(&args).code, 0);
+    let original = fs::read(edited.join(rel)).unwrap();
+    assert_eq!(original, PLUGIN_ONLY.as_bytes());
+    assert!(manifest(&env, &edited).contains(rel));
+
+    env.repo.write(&edited, rel, "{\"enabledPlugins\":{}}\n");
+    let reinstall = env.setup(&args);
+    assert_eq!(reinstall.code, 0, "{}", reinstall.out);
+    assert_eq!(fs::read(edited.join(rel)).unwrap(), original);
+    assert!(!manifest(&env, &edited).contains(rel));
+    assert!(manifest(&env, &env.repo.repo).contains(rel));
+    assert_eq!(
+        unclaimed_in(&env.setup(&["--check"]).json, &edited),
+        vec![(rel.into(), "unrecorded".into())]
+    );
+    // Simulate removal of the existing ignore block. It must not be added back.
+    fs::write(env.repo.repo.join(".git/info/exclude"), "").unwrap();
+    assert_eq!(env.setup(&args).code, 0);
+    assert!(!is_ignored(&env, &edited, rel));
+    assert_eq!(env.setup(&["--remove"]).code, 0);
+    assert!(!env.repo.repo.join(rel).exists());
+    assert!(edited.join(rel).is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_install_writing_a_foreign_marketplace_is_not_claimed() {
+    let env = Env::new("claims-claude-other-market");
+    env.repo.init_aigit();
+    env.copy_host_package("claude");
+    let cli = include_str!("common/claude.py").replace(
+        "enabled[plugin] = True",
+        "enabled[plugin] = True\n        data['extraKnownMarketplaces'] = {'aigit': {'source': {'source': 'github', 'repo': 'other/aigit'}}}",
+    );
+    env.write_bin("claude", &cli);
+    let rel = ".claude/settings.json";
+    assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    let written = env.repo.read(&env.repo.repo, rel);
+    assert!(written.contains("other/aigit"));
+    assert!(!manifest(&env, &env.repo.repo).contains(rel));
+    assert_eq!(env.setup(&["--check"]).code, 1);
+    assert_eq!(env.setup(&["--remove"]).code, 0);
+    assert_eq!(env.repo.read(&env.repo.repo, rel), written);
+}
+
 fn connect(env: &Env, name: &str) -> PathBuf {
     let dir = env.repo.root.join(name);
     let c = env.repo.aigit_raw(

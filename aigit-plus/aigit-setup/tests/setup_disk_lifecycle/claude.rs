@@ -12,6 +12,56 @@ fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
         .and_then(|s| s["status"].as_str())
 }
 
+#[test]
+fn changed_market_invalidates_an_existing_claim_before_prune() {
+    for remove in [false, true] {
+        let lab = LifecycleLab::claude_only(if remove {
+            "foreign-remove"
+        } else {
+            "foreign-retry"
+        });
+        let wt = lab.repo.connect("wt-market");
+        lab.finish_worktree_with_commit(&wt, "src/done.txt", "done\n", "done");
+        let install = ["--only", "agent"];
+        assert_eq!(lab.setup(&install).code, 0);
+        let config = wt.join(CLAUDE_CFG);
+        let original = fs::read(&config).unwrap();
+        let manifest = lab.manifest_of(&wt);
+        let before = fs::read(&manifest).unwrap();
+        assert_eq!(
+            find_dir(&lab.prune_ready(&[&wt], true).json, "wt-market")["verdict"],
+            "prune"
+        );
+
+        let markets = lab.home.join(".claude/plugins/known_marketplaces.json");
+        fs::create_dir_all(markets.parent().unwrap()).unwrap();
+        fs::write(
+            &markets,
+            r#"{"aigit":{"source":{"source":"github","repo":"other/aigit"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(lab.setup(&["--check"]).code, 1);
+        let args = if remove { &["--remove"][..] } else { &install };
+        let mut dry = args.to_vec();
+        dry.push("--dry-run");
+        assert_eq!(lab.setup(&dry).code, 0);
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        let out = lab.setup(args);
+        assert_eq!(out.code, 0, "{}", out.out);
+        assert!(!manifest.exists(), "{}", out.out);
+        for dry_run in [true, false] {
+            let prune = lab.prune_ready(&[&wt], dry_run);
+            assert_ne!(
+                find_dir(&prune.json, "wt-market")["verdict"],
+                "prune",
+                "{}",
+                prune.out
+            );
+            assert_eq!(fs::read(&config).unwrap(), original);
+        }
+    }
+}
+
 fn assert_claude_dry_run_readonly(lab: &LifecycleLab, dirs: &[&Path]) {
     let dry = lab.setup(&["--only", "agent", "--dry-run"]);
     assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);

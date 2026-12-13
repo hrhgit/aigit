@@ -14,10 +14,11 @@ use aigit_plugin_kit::{aigit, git};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// 已有配置要求保留。宿主解释原因，所有入口按同一范围跳过写入。
+/// 已有配置限制安装。来源不明时还要阻止卸载。
 #[derive(Debug, Clone, Copy)]
 pub struct Protection {
     pub includes_global: bool,
+    pub block_removal: bool,
     pub problem: &'static str,
     pub hint: &'static str,
 }
