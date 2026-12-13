@@ -6,6 +6,8 @@ pub mod claude;
 pub mod codex;
 pub mod dsh;
 mod lineage;
+#[cfg(test)]
+mod tests;
 mod util;
 
 use crate::contract::{
@@ -328,23 +330,19 @@ fn listed(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|n| n == name)
 }
 
-pub fn all() -> Vec<Box<dyn Host>> {
-    vec![
+/// The order is part of `hosts --json`. Adapters have no per-call state.
+pub fn all() -> impl Iterator<Item = Box<dyn Host>> {
+    let adapters: [Box<dyn Host>; 4] = [
         Box::new(claude::Claude),
         Box::new(codex::Codex),
         Box::new(agy::Agy),
         Box::new(dsh::Dsh),
-    ]
+    ];
+    adapters.into_iter()
 }
 
 pub fn by_name(name: &str) -> Option<Box<dyn Host>> {
-    match name {
-        "claude" => Some(Box::new(claude::Claude)),
-        "codex" => Some(Box::new(codex::Codex)),
-        "agy" => Some(Box::new(agy::Agy)),
-        "dsh" => Some(Box::new(dsh::Dsh)),
-        _ => None,
-    }
+    all().find(|host| host.name() == name)
 }
 
 /// Resolve a built-in host's reverse-wake adapter by name.

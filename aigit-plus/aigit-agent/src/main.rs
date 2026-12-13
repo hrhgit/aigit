@@ -41,7 +41,7 @@ fn main() {
                     line(hosts::emit_matchers_text());
                 }
             } else {
-                let names: Vec<&str> = hosts::all().iter().map(|h| h.name()).collect();
+                let names: Vec<&str> = hosts::all().map(|h| h.name()).collect();
                 if json_mode {
                     line(json!({"ok": true, "hosts": names}));
                 } else {
