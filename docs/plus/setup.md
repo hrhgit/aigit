@@ -51,7 +51,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 | 宿主 | 默认（本仓库） | `--global`（用户全局） |
 |---|---|---|
 | `claude` | `claude plugin install aigit-agent --marketplace <包> --scope project`（市场名 `aigit`，写入 `.claude/settings.json`） | `--scope user`（写入 `~/.claude/settings.json`） |
-| `agy` | 复制插件包到 `.agents/plugins/aigit-agent/`（文件内容不一致时自动更新；挡在包内路径上又不能证明归属的文件先挪到 `<数据目录>/setup/backup/`，包里没有的文件原样留下） | `agy plugin install <包>`（写入 `~/.gemini/config/plugins/aigit-agent/`） |
+| `agy` | 复制插件包到 `.agents/plugins/aigit-agent/`（只比对随包文件，额外文件不触发更新。包内文件缺失、内容不同或被换成软链接时检查不通过；挡在包内路径上又不能证明归属的文件先挪到 `<数据目录>/setup/backup/`，包里没有的文件原样留下） | `agy plugin install <包>`（写入 `~/.gemini/config/plugins/aigit-agent/`） |
 | `codex` | 跳过并提示（Codex 插件只支持 `$CODEX_HOME` 全局） | `codex plugin marketplace add <包>` + `codex plugin add aigit-agent@aigit`（装后需在 `/hooks` 信任） |
 | `dsh` | 跳过并提示（dsh 插件按 `$DSH_HOME/profiles/<profile>` 全局管理） | 对 `aigit-setup.dshProfiles`（默认 `headless,web`）逐个运行 `dsh plugin --profile <name> add <包>` |
 

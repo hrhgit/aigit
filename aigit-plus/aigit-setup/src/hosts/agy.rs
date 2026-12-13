@@ -70,17 +70,24 @@ impl AgyGlobal {
         // 插件目录或它的上层是软链接时不往里读，也不算装好（安装会停下说明）。
         let real = repo_root.is_none_or(project_dir_real);
         let project_installed = real
-            && proj_dir
-                .as_ref()
-                .is_some_and(|d| d.join("plugin.json").is_file() && d.join("hooks.json").is_file());
-        let project_outdated = match (project_installed, &proj_dir, &self.package_files) {
-            (true, Some(dst), Some(src_files)) => {
-                collect_files(dst).ok().as_ref() != Some(src_files)
+            && proj_dir.as_ref().is_some_and(|d| {
+                is_file_or_symlink(&d.join("plugin.json"))
+                    && is_file_or_symlink(&d.join("hooks.json"))
+            });
+        let project_outdated = match (project_installed, repo_root, &proj_dir, &self.package_files)
+        {
+            (true, Some(root), Some(dst), Some(src_files)) => {
+                !package_matches_dir(root, dst, src_files)
             }
-            (true, Some(dst), None) => self
-                .package
-                .as_deref()
-                .is_some_and(|src| !dirs_equal(src, dst)),
+            (true, Some(root), Some(dst), None) => match self.package.as_deref() {
+                Some(src) => collect_files(src)
+                    .map(|src_files| !package_matches_dir(root, dst, &src_files))
+                    .unwrap_or(true),
+                None => {
+                    !is_regular_file(&dst.join("plugin.json"))
+                        || !is_regular_file(&dst.join("hooks.json"))
+                }
+            },
             _ => false,
         };
         let affects_project = match &proj_dir {
@@ -318,9 +325,29 @@ fn check_target(repo_root: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-fn same_file(path: &Path, bytes: &[u8]) -> bool {
+fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
-        && fs::read(path).is_ok_and(|b| b == bytes)
+}
+
+fn is_file_or_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+}
+
+fn same_file(path: &Path, bytes: &[u8]) -> bool {
+    is_regular_file(path) && fs::read(path).is_ok_and(|b| b == bytes)
+}
+
+/// 核对插件包里的每个文件在目标目录里都是真实普通文件（上层不含软链接）且逐字节一致；
+/// 包外额外用户文件不参与比较，免得把保留的用户文件误判成插件包过期。
+fn package_matches_dir(
+    repo_root: &Path,
+    dst: &Path,
+    src_files: &BTreeMap<PathBuf, Vec<u8>>,
+) -> bool {
+    src_files.iter().all(|(inner, bytes)| {
+        let rel = target_rel(inner);
+        aigit_plugin_kit::owned::parents_real(repo_root, &rel) && same_file(&dst.join(inner), bytes)
+    })
 }
 
 fn inner_rel(rel: &str) -> &str {
@@ -347,13 +374,6 @@ fn is_dir_empty(dir: &Path) -> bool {
         .is_some_and(|mut it| it.next().is_none())
 }
 
-fn dirs_equal(a: &Path, b: &Path) -> bool {
-    let (Ok(fa), Ok(fb)) = (collect_files(a), collect_files(b)) else {
-        return false;
-    };
-    fa == fb
-}
-
 /// 插件包里的全部文件（相对插件包根）→ 内容。
 pub fn collect_files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut out = BTreeMap::new();
@@ -376,4 +396,114 @@ fn collect_files_rec(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TmpDir(PathBuf);
+
+    impl TmpDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "aigit-setup-agy-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn probe_local(pkg: Option<PathBuf>, global_installed: bool) -> AgyGlobal {
+        let package_files = pkg.as_deref().and_then(|src| collect_files(src).ok());
+        AgyGlobal {
+            program: PathBuf::from("agy"),
+            package: pkg,
+            searched_packages: Vec::new(),
+            package_files,
+            global_installed,
+            global_disabled: false,
+            affects_global: Vec::new(),
+        }
+    }
+
+    fn seed_pkg(root: &Path) {
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("plugin.json"), "{\"name\":\"aigit-agent\"}\n").unwrap();
+        fs::write(root.join("hooks.json"), "{\"hooks\":{}}\n").unwrap();
+        fs::write(root.join("assets/logo.svg"), "<svg/>\n").unwrap();
+    }
+
+    #[test]
+    fn inspect_dir_allows_extras_and_flags_missing_or_edited_package_files() {
+        let tmp = TmpDir::new("extras");
+        let pkg = tmp.0.join("pkg");
+        let repo = tmp.0.join("repo");
+        let dst = project_dir(&repo);
+        seed_pkg(&pkg);
+        seed_pkg(&dst);
+        fs::write(dst.join("user-custom.json"), "{}\n").unwrap();
+        fs::create_dir_all(dst.join("notes")).unwrap();
+        fs::write(dst.join("notes/extra.md"), "extra\n").unwrap();
+
+        let probed = probe_local(Some(pkg), false);
+        let ok = probed.inspect_dir(Some(&repo));
+        assert!(ok.project_installed && !ok.project_outdated && ok.is_ready(false));
+
+        fs::remove_file(dst.join("assets/logo.svg")).unwrap();
+        let missing = probed.inspect_dir(Some(&repo));
+        assert!(missing.project_installed && missing.project_outdated && !missing.is_ready(false));
+
+        fs::write(dst.join("assets/logo.svg"), "<svg>edited</svg>\n").unwrap();
+        let edited = probed.inspect_dir(Some(&repo));
+        assert!(edited.project_installed && edited.project_outdated && !edited.is_ready(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_dir_flags_package_symlinks_even_without_package_or_with_same_bytes() {
+        let tmp = TmpDir::new("symlinks");
+        let pkg = tmp.0.join("pkg");
+        let repo = tmp.0.join("repo");
+        let dst = project_dir(&repo);
+        seed_pkg(&pkg);
+        seed_pkg(&dst);
+
+        let outside = tmp.0.join("outside-hooks.json");
+        fs::write(&outside, fs::read(pkg.join("hooks.json")).unwrap()).unwrap();
+        fs::remove_file(dst.join("hooks.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, dst.join("hooks.json")).unwrap();
+
+        let with_pkg = probe_local(Some(pkg), false);
+        let insp = with_pkg.inspect_dir(Some(&repo));
+        assert!(insp.project_installed && insp.project_outdated);
+
+        // 即使包未定位（package == None），manifest 路径为软链接也仍须标为过期。
+        let no_pkg = probe_local(None, true);
+        let insp_no_pkg = no_pkg.inspect_dir(Some(&repo));
+        assert!(insp_no_pkg.project_installed && insp_no_pkg.project_outdated);
+
+        // 悬空软链接同理。
+        fs::remove_file(dst.join("hooks.json")).unwrap();
+        std::os::unix::fs::symlink(tmp.0.join("missing.json"), dst.join("hooks.json")).unwrap();
+        let broken = with_pkg.inspect_dir(Some(&repo));
+        assert!(broken.project_installed && broken.project_outdated && !broken.is_ready(false));
+        let broken_no_pkg = no_pkg.inspect_dir(Some(&repo));
+        assert!(
+            broken_no_pkg.project_installed
+                && broken_no_pkg.project_outdated
+                && !broken_no_pkg.is_ready(false)
+        );
+    }
 }
