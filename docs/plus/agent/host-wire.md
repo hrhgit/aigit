@@ -146,7 +146,7 @@ PY
 
 底座按目录记录 `session.host`、`session.id`、`session.session_gen` 与 `session.binding`（`program`、`file_stamp`、`wake`）：
 
-- **同宿主换 `session`**：活跃会话存在时，非 `session_start` 换了 `event.session` 直接报错（`ok:false`）；新会话须先发 `session_start`。
+- **同宿主换 `session`**：目录已有具名会话（`session.id` 非空）时，非当前 `event.session` 的常规 hook、带 `session:null` 的 `session_start`，以及带旧 `event.session` 或 `session:null` 的子 agent `session_start` 均直接报错（`ok:false`）；切换会话须由主会话发带非空 `session` 的 `session_start`。目录尚无会话号时仍允许匿名初次 `session_start`。
 - **换宿主或程序更新**：`host`、`program` 或 `file_stamp` 任一变化时，即使旧会话已结束，也不能凭同号的 `turn_start`、子 agent 或 `session:null` 接管；须由当前宿主发带非空 `session` 的 `session_start` 接管。
 - **首次取得会话号**时，先前匿名 hook 尚未确认的答复失效。原待办留在收件箱，子任务与阅读记录仍在。旧回执返回 `confirmed:false`。
 - **切换效果**：`session_start` 排空旧占位、递增 `session_gen`、清零旧 `binding`/`wake_to`/子 agent/`seen`/`looklog`、撤 `caught-up` 与 `wake-failed`，并将未完成待办重设为未说（清 `pending`/`waking_until`/`wake_unconfirmed`）。

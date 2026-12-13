@@ -1,0 +1,98 @@
+# `claude-host`：外部宿主协议 v1 的 Claude Code 子插件样例
+
+本目录提供独立可分发、仅依赖 Python 3 标准库的 Claude Code 外部宿主适配器样例 `aigit-agent-claude-code`（宿主 id 为 `claude-code`，不占用内置 `claude`），用于演示外部宿主子插件的独立分发、只读核对、升级卸载与双向回执安全。
+
+## 目录结构与独立分发
+
+运行时仅需一起复制入口与同级包目录（无需 Rust 依赖，软链调用会自动按 `realpath(__file__)` 定位同级 `claude_host/`，并保留 `abspath(sys.argv[0])` 供 `aigit-agent host hook` 核对登记路径）：
+
+```sh
+mkdir -p "$DEST"
+cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
+      aigit-plus/aigit-agent/examples/claude-host/claude_host "$DEST/"
+```
+
+| 路径 | 用途 |
+|---|---|
+| `aigit-agent-claude-code` | 可执行入口（`chmod +x`），调度 `setup`、`hook`、`wake` |
+| `claude_host/json_wire.py` | 严格 JSON（拒重复键与 `NaN`/`Infinity`）、限时读写管道、进程组强杀与回执确认 |
+| `claude_host/hooks.py` | 9 个 Claude Code hook 译为 v1 单帧请求、普通 `PreToolUse` 短路与原生回复渲染 |
+| `claude_host/setup_check.py` | 项目级 `.claude/settings.json` 只读核对、零写入 `setup` 与 `wake=false` |
+| `test_claude_host.py` / `test_claude_setup.py` / `test_claude_wire_safety.py` | 不连接真实宿主的离线 Python 单元测试 |
+| `smoke.py` | 复制独立运行包到临时目录，对预构建二进制做双模式端到端烟测 |
+
+## 边界与能力声明
+
+- **宿主标识与范围**：固定 `claude-code`，拒绝 `claude` 及 `scope=global`；声明 `scopes: ["project"]`、`wake: {"can_wake": false, "checks_idle": false}`；`aigit-agent hosts --json` 仍只列内置四家。
+- **只读核对、零写入、不谎报**：`setup` 绝不创建、修改或删除任何真实文件，仅只读核对每个目录的 `.claude/settings.json` 是否完整包含全部 9 个必需事件且命令指向已登记的**原样绝对路径**（保留用户配置与共存的内置 `claude` hook，不做通用配置解析）：
+  - 缺失或配置不完整（缺事件、旧路径、错 hook 参数或额外未支持事件）时：`plan`/`check` 如实报 `installed: false` 并给手动修复说明；`install` 明确返回 `ok: false`（绝不谎报 `installed: true`）。
+  - 9 个事件仍存在或有残留条目时：`remove_plan` 报 `installed: true`，`remove` 返回 `ok: false`（绝不谎报已卸载），须先手动清理后再执行 `--remove`。
+  - 符号链接、损坏 JSON、重复键、`NaN` 或畸形 `hooks` 结构时：所有 `setup` 操作均返回 `ok: false` 并给手动修复提示。
+- **严格 9 个 Hook**：仅覆盖 `SessionStart`、`SessionEnd`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`、`StopFailure`、`SubagentStop`；未知 hook（如 `PostToolBatch`、`Notification`、`SubagentStart`）或参数冲突明确报错退出，绝不静默当 `nothing`。普通非占位 `PreToolUse`（`Read`/`Edit`/`Grep`/`Glob` 等）在严格 JSON 与字段校验后零底座进程短路退出 `0`。
+- **帧安全与先写出后回执**：读写管道均限时且以独立进程组启动，写大帧底座不读或子进程后代继承管道超时时直接杀整组进程并快速退出；拒绝重复键、`NaN`/`Infinity`、超 4 MiB、错误类型及缺 `\n` 残缺帧；`ack: true` 时先完整写出 Claude Code 原生 JSON 并 `flush`，再发 `{"version":1,"written":true}\n`，未能写全或异常时绝不确认并返回非零。
+
+## 独立安装、升级与卸载（临时隔离仓库示例）
+
+以下仅在临时仓库与隔离 `HOME` 中操作（勿在源码仓库直接跑 `aigit init`/`setup`）：
+
+```sh
+# 1) 登记已复制到 "$DEST" 的外部子插件
+git -C "$REPO" config --local aigit-agent.host.claude-code.path "$DEST/aigit-agent-claude-code"
+
+# 2) 未手动配置前：dry-run / check 如实报告缺失，install 拒绝谎报
+aigit -C "$REPO" setup --host claude-code --dry-run --json
+aigit -C "$REPO" setup --host claude-code --check --json
+
+# 3) 按下方参考片段手动写入各工作目录的 .claude/settings.json，再核对接入
+aigit -C "$REPO" setup --host claude-code --json
+aigit -C "$REPO" setup --host claude-code --check --json
+
+# 4) 升级：原地替换（file_stamp 变化需新 SessionStart）或切到新目录并同步更新配置与登记
+
+# 5) 卸载：先手动移除 .claude/settings.json 中本插件条目，再执行 --remove 与撤登记
+aigit -C "$REPO" setup --host claude-code --remove --json
+git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
+```
+
+## 原生 `.claude/settings.json` 参考片段（手动配置用）
+
+路径含空格时按 shell 规则加引号；可与用户配置及内置 `claude` hooks 并存（`Stop`/`SubagentStop` 建议保留 `timeout: 630`）：
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook SessionStart"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook UserPromptSubmit"}]}],
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook PreToolUse"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook PostToolUse"}]}],
+    "PostToolUseFailure": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook PostToolUseFailure"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook Stop", "timeout": 630}]}],
+    "StopFailure": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook StopFailure"}]}],
+    "SubagentStop": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook SubagentStop", "timeout": 630}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "/abs/dest/aigit-agent-claude-code hook SessionEnd"}]}]
+  }
+}
+```
+
+## 原生回复映射
+
+| v1 `reply.kind` | 允许的 hook | Claude Code 原生 stdout |
+|---|---|---|
+| `nothing` | 全部 9 个 | 空输出，退出 `0` |
+| `context` | `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure` | `{"hookSpecificOutput":{"hookEventName":"<Hook>","additionalContext":"..."}}` |
+| `deny` | `PreToolUse` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}` |
+| `continue` | `Stop`、`SubagentStop` | `{"decision":"block","reason":"..."}` |
+
+调试/测试环境变量：`AIGIT_AGENT_BIN` 指定 `aigit-agent` 路径；`AIGIT_CLAUDE_HOST_TIMEOUT` 覆盖底座管道单帧超时秒数（正有限浮点数）。
+
+## 运行测试与双模式端到端烟测
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s aigit-plus/aigit-agent/examples/claude-host -p "test_*.py" -v
+
+PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/examples/claude-host/smoke.py \
+  --bin-dir /path/to/target/debug --json
+PYTHONDONTWRITEBYTECODE=1 AIGIT_NO_LIB=1 python3 aigit-plus/aigit-agent/examples/claude-host/smoke.py \
+  --bin-dir /path/to/target/debug --json
+```

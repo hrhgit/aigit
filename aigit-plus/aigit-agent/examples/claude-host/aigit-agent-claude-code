@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Standalone external Claude Code host adapter (`claude-code`) for aigit-agent v1.
+
+Distribute this executable together with its sibling `claude_host/` package.
+Subcommands:
+  setup              Read-only `.claude/settings.json` verifier (scope=project, wake=false, zero writes)
+  hook [<HookName>]  Claude Code 9-hook JSON <-> aigit-agent host hook v1 bridge with receipt safety
+  wake               Explicitly reports wake=false (no real host connections)
+"""
+
+import os
+import shutil
+import sys
+
+_LIB_DIR = os.path.dirname(os.path.realpath(__file__))
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from claude_host import HOST_ID
+from claude_host.hooks import cmd_hook, render_claude_reply
+from claude_host.json_wire import exchange_with_base as _exchange_with_base
+from claude_host.setup_check import cmd_setup, cmd_wake
+
+
+def resolve_self_path() -> str:
+    argv0 = sys.argv[0]
+    if os.path.isabs(argv0):
+        return argv0
+    if os.path.sep in argv0 or (os.path.altsep and os.path.altsep in argv0):
+        return os.path.abspath(argv0)
+    found = shutil.which(argv0)
+    return os.path.abspath(found) if found else os.path.abspath(argv0)
+
+
+def exchange_with_base(agent_bin: str, self_program: str, workdir: str, hook_name: str, hook_input: dict, out_stream=None) -> int:
+    return _exchange_with_base(agent_bin, self_program, workdir, hook_name, hook_input, render_claude_reply, out_stream=out_stream)
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        sys.stdout.write(
+            "用法：aigit-agent-claude-code <setup|hook|wake>\n"
+            "  setup              只读核对项目级 .claude/settings.json（scope=project、wake=false，零写入）\n"
+            "  hook [<HookName>]  将 Claude Code 9 个 hook JSON 转为 v1 请求并经 aigit-agent host hook 回话\n"
+            "  wake               明确返回 wake=false（不连接真实宿主）\n"
+        )
+        return 0
+    if args[0] == "setup":
+        return cmd_setup(args[1:])
+    if args[0] == "hook":
+        return cmd_hook(args[1:], resolve_self_path())
+    if args[0] == "wake":
+        return cmd_wake(args[1:])
+    sys.stderr.write(f"{HOST_ID}: 不支持的子命令：{args[0]!r}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
