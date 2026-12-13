@@ -54,20 +54,8 @@ impl Pending {
             && (self.pid == std::process::id() || crate::platform::is_process_alive(self.pid))
     }
 
-    pub(super) fn matches_note(&self, note: &Note) -> bool {
-        matches_fingerprint(note, self.of)
-    }
-
-    pub(super) fn is_live(&self, note: &Note, at: u64) -> bool {
-        self.is_process_live(at) && self.matches_note(note)
-    }
-
-    pub(super) fn is_live_for(&self, note: &Note, session_gen: u64, at: u64) -> bool {
-        self.session_gen == session_gen && self.is_live(note, at)
-    }
-
-    pub(super) fn can_confirm(&self, note: &Note, session_gen: u64) -> bool {
-        self.session_gen == session_gen && self.matches_note(note)
+    fn can_confirm(&self, note: &Note, session_gen: u64) -> bool {
+        self.session_gen == session_gen && matches_fingerprint(note, self.of)
     }
 }
 
@@ -166,13 +154,16 @@ pub(super) fn matches_fingerprint(note: &Note, expected: u64) -> bool {
 }
 
 impl Note {
-    /// Waiting for a receipt or wake lease that may still confirm this note.
-    pub(crate) fn in_flight(&self, session_gen: u64, at: u64) -> bool {
-        self.is_waking(at)
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.is_live_for(self, session_gen, at))
+    /// Only a live write receipt counts as `sent` in status.
+    pub(in crate::core) fn has_live_receipt(&self, session_gen: u64, at: u64) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.is_process_live(at) && p.can_confirm(self, session_gen))
+    }
+
+    /// Either form of delivery holds the note until settlement or expiry.
+    pub(super) fn in_flight(&self, session_gen: u64, at: u64) -> bool {
+        self.is_waking(at) || self.has_live_receipt(session_gen, at)
     }
 
     /// Clear any in-flight receipt or wake lease once the note's identity changed.

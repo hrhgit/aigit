@@ -511,30 +511,63 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
     );
 }
 
-#[test]
-fn missing_path_is_not_pruned_while_write_receipt_is_in_flight() {
-    let mut note = Note::new(
-        CORE,
-        "caught-up:files",
+// Use an existing file and a path beneath that file, which cannot exist.
+// The fixture is read-only, including when multiple test binaries run together.
+fn receipt_over_missing_path() -> (DirState, Ticket) {
+    let mut s = DirState::fresh(env!("CARGO_MANIFEST_DIR"));
+    let paths = vec!["Cargo.toml".into(), "Cargo.toml/missing".into()];
+    s.put(
+        Note::new(CORE, "change", false, paths, "files changed".into()),
         false,
-        vec!["f.txt".into(), "g.txt".into()],
-        "files changed".into(),
     );
     let ticket = Ticket::new();
-    note.pending = Some(super::Pending {
-        id: ticket.id.clone(),
-        pid: ticket.pid,
-        until: now() + IN_FLIGHT_SECS,
-        session_gen: 0,
-        of: super::fingerprint(&note),
-        told: vec!["f.txt".into()],
-        whole: false,
-    });
-    let dir = std::env::temp_dir().join(format!("aigit-receipt-prune-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("f.txt"), "f").unwrap();
-    assert!(note.prune_missing_paths(&dir));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(note.paths, ["f.txt", "g.txt"]);
+    s.mark_said(0, Some(&ticket), &["Cargo.toml".into()], false, now());
+    (s, ticket)
+}
+
+#[test]
+fn missing_path_is_not_pruned_while_write_receipt_is_in_flight() {
+    let (mut s, ticket) = receipt_over_missing_path();
+    s.prune_missing_note_paths();
+    assert_eq!(s.inbox.notes[0].paths.len(), 2);
+    assert!(try_confirm_all(&mut s, &ticket));
+    assert_eq!(s.inbox.notes[0].told, ["Cargo.toml"]);
+    s.prune_missing_note_paths();
+    assert_eq!(s.inbox.notes[0].paths, ["Cargo.toml"]);
+    assert!(s.inbox.notes[0].finished());
+}
+
+#[test]
+fn invalid_receipt_does_not_preserve_missing_paths() {
+    for reason in ["expired", "gone", "session", "replaced"] {
+        let (mut s, ticket) = receipt_over_missing_path();
+        let w = &mut s.inbox.notes[0];
+        match reason {
+            "expired" => w.pending.as_mut().unwrap().until = now(),
+            "gone" => w.pending.as_mut().unwrap().pid = 0,
+            "session" => s.session.session_gen += 1,
+            _ => w.text.push('!'),
+        }
+        s.prune_missing_note_paths();
+        let w = &s.inbox.notes[0];
+        assert_eq!(w.paths, ["Cargo.toml"], "{reason}");
+        assert!(w.pending.is_none(), "{reason}");
+        assert_eq!(w.due, ["Cargo.toml"], "{reason}");
+        assert!(!try_confirm_all(&mut s, &ticket), "{reason}");
+    }
+}
+
+#[test]
+fn wake_lease_holds_paths_without_claiming_a_write_receipt() {
+    let (mut s, ticket) = receipt_over_missing_path();
+    release_ticket(&mut s, &ticket);
+    s.inbox.notes[0].waking_until = Some(now() + IN_FLIGHT_SECS);
+    s.prune_missing_note_paths();
+    let w = &s.inbox.notes[0];
+    assert!(w.in_flight(s.session.session_gen, now()));
+    assert!(!w.has_live_receipt(s.session.session_gen, now()));
+    assert_eq!(w.paths.len(), 2);
+    s.inbox.notes[0].waking_until = Some(now());
+    s.prune_missing_note_paths();
+    assert_eq!(s.inbox.notes[0].paths, ["Cargo.toml"]);
 }

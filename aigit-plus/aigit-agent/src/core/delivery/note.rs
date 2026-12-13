@@ -277,20 +277,22 @@ impl Note {
     /// Reverted landings legitimately delete newly added files, so reverted
     /// notices stay attached to those paths until touched or recreated.
     pub fn prunes_missing_paths(&self) -> bool {
-        // A note carried by an unconfirmed reply is immutable until its
-        // receipt is settled. Pruning a missing path would change its
-        // fingerprint and make the already-written reply impossible to
-        // confirm, or cause the remaining path to be delivered twice.
-        self.pending.is_none() && self.from == CORE && !self.todo && !reverted::is_note(self)
+        self.from == CORE && !self.todo && !reverted::is_note(self)
     }
 
     /// Drop missing workdir paths from a core plain note; returns `false` if
     /// all paths are gone. Keeps todos, reverted notices, unattached notes,
     /// and external `tell` notes (which may reference deleted files, e.g. `aigit-test-gone`).
-    pub fn prune_missing_paths(&mut self, workdir: &Path) -> bool {
+    pub fn prune_missing_paths(&mut self, workdir: &Path, session_gen: u64, at: u64) -> bool {
         if !self.prunes_missing_paths() || self.paths.is_empty() || !workdir.is_dir() {
             return true;
         }
+        // Pruning changes the fingerprint checked at settlement. Only a live
+        // delivery can still claim the old paths.
+        if self.in_flight(session_gen, at) {
+            return true;
+        }
+        self.pending = None;
         let before = self.paths.len();
         self.paths
             .retain(|p| std::fs::symlink_metadata(workdir.join(p)).is_ok());
@@ -519,9 +521,11 @@ impl DirState {
     pub fn prune_missing_note_paths(&mut self) {
         let workdir = Path::new(&self.dir);
         if workdir.is_dir() {
+            let at = now();
+            let session_gen = self.session.session_gen;
             self.inbox
                 .notes
-                .retain_mut(|w| w.prune_missing_paths(workdir));
+                .retain_mut(|w| w.prune_missing_paths(workdir, session_gen, at));
         }
     }
 

@@ -10,16 +10,6 @@ use crate::core::state::DirState;
 use crate::core::texts::Message;
 use std::collections::HashSet;
 
-/// Whether `note` currently has a live wake lease or a live external receipt
-/// belonging to `state`'s active session generation.
-pub(super) fn is_in_flight(state: &DirState, note: &Note, at: u64) -> bool {
-    note.is_waking(at)
-        || note
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.is_live_for(note, state.session.session_gen, at))
-}
-
 /// Whether `note` is unfinished and not suppressed by an active main conflict.
 pub(super) fn is_active(state: &DirState, note: &Note) -> bool {
     !note.finished() && !landing::is_suppressed_by_main_conflict(state, note)
@@ -29,7 +19,7 @@ pub(super) fn is_active(state: &DirState, note: &Note) -> bool {
 /// turn-end `hand_over`, and idle `wake`) that cannot record triggers without
 /// delivering.
 pub(super) fn is_deliverable(state: &DirState, note: &Note, at: u64) -> bool {
-    is_active(state, note) && !is_in_flight(state, note, at)
+    is_active(state, note) && !note.in_flight(state.session.session_gen, at)
 }
 
 /// Resolved hook actor audience, computed once per hook delivery pass.

@@ -247,7 +247,7 @@ fn undelivered(
         let mut pruned;
         let note = if w.prunes_missing_paths() && !w.paths.is_empty() {
             pruned = w.clone();
-            if !pruned.prune_missing_paths(workdir) || pruned.finished() {
+            if !pruned.prune_missing_paths(workdir, s.session.session_gen, t) || pruned.finished() {
                 continue;
             }
             &pruned
@@ -272,7 +272,7 @@ fn undelivered(
             "version": note.version(),
             "main": note.main(),
             "checking": note.checking(),
-            "sent": note.in_flight(s.session.session_gen, t),
+            "sent": note.has_live_receipt(s.session.session_gen, t),
             "wake_unconfirmed": note.wake_unconfirmed,
         });
         if !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key)) {

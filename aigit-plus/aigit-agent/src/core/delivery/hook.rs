@@ -9,7 +9,7 @@ use super::note::{CORE, Note};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
-    Audience, add_note, collect_due_mentioned, compose, is_active, is_deliverable, is_in_flight,
+    Audience, add_note, collect_due_mentioned, compose, is_active, is_deliverable,
     matching_untold_paths, record_path_trigger,
 };
 use crate::contract::{HookEvent, Moment, Reply, ReplyCapabilities};
@@ -67,7 +67,7 @@ pub(in crate::core) fn say_read<'t>(
         if !is_active(state, w) || !audience.hears(state, w) {
             continue;
         }
-        let in_flight = is_in_flight(state, w, at);
+        let in_flight = w.in_flight(state.session.session_gen, at);
         let at_boundary =
             (commit || event.moment == Moment::SessionStart) && w.from == CORE && w.todo;
         if event.moment == Moment::SessionStart && !(w.todo && (w.due_next_turn || at_boundary)) {
