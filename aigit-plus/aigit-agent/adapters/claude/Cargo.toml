@@ -3,6 +3,10 @@ name = "aigit-host-claude"
 version.workspace = true
 edition.workspace = true
 
+[[example]]
+name = "claude-code"
+test = true
+
 [dependencies]
 aigit-host-kit = { path = "../../host-kit" }
 aigit-plugin-kit = { path = "../../../aigit-plugin-kit", default-features = false }

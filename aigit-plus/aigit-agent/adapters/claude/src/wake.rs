@@ -97,7 +97,7 @@ pub(crate) fn resolve_sessions_dir(
 
 /// Wake an idle Claude Code session by verifying its session registration file
 /// and writing the `auth` + `user` JSON lines to its local messaging socket.
-pub(super) fn wake(session: &str, address: Option<&str>, text: &str) -> Result<(), String> {
+pub fn wake(session: &str, address: Option<&str>, text: &str) -> Result<(), String> {
     if session.is_empty() {
         return Err("缺少会话号".into());
     }

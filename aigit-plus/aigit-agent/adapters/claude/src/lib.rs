@@ -6,6 +6,7 @@
 //! unified `aigit-agent` contract (`aigit_host_kit::contract`).
 
 mod wake;
+pub use wake::wake;
 
 use aigit_host_kit::contract::{
     HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Subagent, Tool, ToolHoldSpec,
@@ -70,7 +71,7 @@ impl Host for Claude {
     }
 
     fn wake(&self, call: &WakeCall) -> WakeOutcome {
-        wake::wake(call.session, call.address, call.text).into()
+        wake(call.session, call.address, call.text).into()
     }
 }
 
