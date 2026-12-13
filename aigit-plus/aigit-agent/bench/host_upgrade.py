@@ -2,7 +2,8 @@
 """Offline cross-version host compatibility & rollback drill for aigit / aigit-agent.
 
 Compares a real old bin-dir (e.g. f743b07c4 via `git archive`) against the current
-bin-dir in isolated temp repos using static native events and `demo`.
+bin-dir in isolated temp repos using static native events, `demo`, and offline
+fake `agy`/`claude` shims under a `release/install.sh` symlink layout.
 """
 from __future__ import annotations
 
@@ -10,7 +11,14 @@ import argparse, json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 from typing import Any, Callable
 
-REQUIRED_BINS = ("aigit", "aigit-agent", "aigit-setup")
+sys.dont_write_bytecode = True
+_BENCH_DIR = str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+from host_upgrade_project_hosts import PROJECT_HOST_CASES
+from host_upgrade_sandbox import ProjectUsageError, probe_bin_dir, resolve_hosts_dir, stage_release_tree
+
 BUILTIN_HOSTS = ["claude", "codex", "agy", "dsh"]
 DEFAULT_ADAPTER = Path(__file__).resolve().parent.parent / "examples" / "demo-host" / "aigit-agent-demo"
 KEEP_ENV = ("LC_ALL", "LANG", "TZ", "TERM", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "AIGIT_NO_LIB", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR")
@@ -28,12 +36,6 @@ def valid_exe(path: Path, label: str) -> Path:
     p = path.resolve()
     if not (p.is_file() and os.access(p, os.X_OK)): raise UsageError(f"{label} 不存在或不可执行：{p}")
     return p
-
-def valid_bin_dir(raw: str, label: str) -> Path:
-    d = Path(raw).resolve()
-    if not d.is_dir(): raise UsageError(f"{label} 目录不存在：{d}")
-    for n in REQUIRED_BINS: valid_exe(d / exe(n), f"{label}/{exe(n)}")
-    return d
 
 def build_sysbin(root: Path) -> Path | None:
     if os.name != "posix": return None
@@ -252,10 +254,14 @@ ALL_CASES: list[tuple[str, Callable[[Sandbox], dict[str, Any]]]] = [
     ("upgrade_demo_and_no_double_publish", case_upgrade_demo_and_no_double_publish),
     ("rollback_order_and_return", case_rollback_order_and_return),
 ]
+PROJECT_CASES_BY_NAME = dict(PROJECT_HOST_CASES)
+ALL_CASE_NAMES = [name for name, _ in ALL_CASES] + [name for name, _ in PROJECT_HOST_CASES]
 
-def parse_args(argv: list[str]) -> tuple[Path, Path, Path, list[tuple[str, Callable[[Sandbox], dict[str, Any]]]], argparse.Namespace]:
+
+def parse_args(argv: list[str]) -> tuple[Path, Path, dict[str, dict[str, str]], Path, Path | None, Path | None, list[str], argparse.Namespace]:
     ap = argparse.ArgumentParser(description="Offline old/new host compatibility & rollback drill.")
     ap.add_argument("--old-bin-dir"); ap.add_argument("--new-bin-dir")
+    ap.add_argument("--old-hosts-dir", default=None); ap.add_argument("--new-hosts-dir", default=None)
     ap.add_argument("--adapter", default=str(DEFAULT_ADAPTER)); ap.add_argument("--cases", default="")
     ap.add_argument("--out", default=None); ap.add_argument("--json", dest="as_json", action="store_true")
     ap.add_argument("--keep-temp", action="store_true"); ap.add_argument("pos", nargs="*")
@@ -264,29 +270,53 @@ def parse_args(argv: list[str]) -> tuple[Path, Path, Path, list[tuple[str, Calla
     old_raw = args.old_bin_dir or (args.pos[0] if len(args.pos) == 2 else None)
     new_raw = args.new_bin_dir or (args.pos[1] if len(args.pos) == 2 else None)
     if not (old_raw and new_raw) or (args.pos and len(args.pos) != 2): raise UsageError("需提供旧/新两组 bin-dir")
-    old_d, new_d, adapter = valid_bin_dir(old_raw, "old-bin-dir"), valid_bin_dir(new_raw, "new-bin-dir"), valid_exe(Path(args.adapter), "adapter")
-    by_name = dict(ALL_CASES)
-    wanted = list(dict.fromkeys(c.strip() for c in args.cases.split(",") if c.strip())) if args.cases.strip() else list(by_name)
-    if bad := [c for c in wanted if c not in by_name]: raise UsageError(f"未知用例 {bad}，可选：{list(by_name)}")
-    return old_d, new_d, adapter, [(c, by_name[c]) for c in wanted], args
+    try:
+        old_d, old_ver = probe_bin_dir(old_raw, "old-bin-dir")
+        new_d, new_ver = probe_bin_dir(new_raw, "new-bin-dir")
+    except ProjectUsageError as err:
+        raise UsageError(str(err)) from err
+    adapter = valid_exe(Path(args.adapter), "adapter")
+    wanted = list(dict.fromkeys(c.strip() for c in args.cases.split(",") if c.strip())) if args.cases.strip() else list(ALL_CASE_NAMES)
+    if bad := [c for c in wanted if c not in ALL_CASE_NAMES]: raise UsageError(f"未知用例 {bad}，可选：{ALL_CASE_NAMES}")
+    old_h = new_h = None
+    if any(c in PROJECT_CASES_BY_NAME for c in wanted):
+        try:
+            old_h = resolve_hosts_dir(args.old_hosts_dir, old_d, "old-hosts-dir")
+            new_h = resolve_hosts_dir(args.new_hosts_dir, new_d, "new-hosts-dir")
+        except ProjectUsageError as err:
+            raise UsageError(str(err)) from err
+    return old_d, new_d, {"old": old_ver, "new": new_ver}, adapter, old_h, new_h, wanted, args
+
 
 def main(argv: list[str]) -> int:
-    try: old_d, new_d, adapter, selected, args = parse_args(argv)
+    try: old_d, new_d, versions, adapter, old_h, new_h, wanted, args = parse_args(argv)
     except UsageError as err: sys.stderr.write(f"host_upgrade: {err}\n"); return 2
-    ver = lambda d: {n: (subprocess.run([str(d / exe(n)), "--version"], capture_output=True, text=True, timeout=10).stdout or "").strip() for n in REQUIRED_BINS}
+    base_by_name = dict(ALL_CASES)
     root = Path(tempfile.mkdtemp(prefix="aigit-host-upgrade-")).resolve()
     results, failures = [], []
     try:
-        for name, fn in selected:
+        shared_inst = stage_release_tree(root, old_d, new_d, old_h, new_h) if (old_h and new_h) else None
+        for name in wanted:
             case_dir = root / name; case_dir.mkdir()
-            try: results.append({"case": name, "ok": True, "observations": fn(Sandbox(case_dir, old_d, new_d, adapter))})
-            except Exception as err: item = {"case": name, "ok": False, "error": str(err)}; results.append(item); failures.append(item)
+            try:
+                if name in PROJECT_CASES_BY_NAME:
+                    assert shared_inst is not None
+                    obs = PROJECT_CASES_BY_NAME[name](case_dir, shared_inst)
+                else:
+                    obs = base_by_name[name](Sandbox(case_dir, old_d, new_d, adapter))
+                results.append({"case": name, "ok": True, "observations": obs})
+            except Exception as err:
+                item = {"case": name, "ok": False, "error": str(err)}; results.append(item); failures.append(item)
     finally:
         if args.keep_temp: sys.stderr.write(f"host_upgrade kept temp dir: {root}\n")
         else: shutil.rmtree(root, ignore_errors=True)
-    report = {"ok": not failures, "schema_version": 1, "old_bin_dir": str(old_d), "new_bin_dir": str(new_d),
-              "adapter": str(adapter), "no_lib": os.environ.get("AIGIT_NO_LIB") == "1",
-              "versions": {"old": ver(old_d), "new": ver(new_d)}, "cases": results, "failures": failures}
+    report: dict[str, Any] = {
+        "ok": not failures, "schema_version": 1, "old_bin_dir": str(old_d), "new_bin_dir": str(new_d),
+        "adapter": str(adapter), "no_lib": os.environ.get("AIGIT_NO_LIB") == "1",
+        "versions": versions, "cases": results, "failures": failures,
+    }
+    if old_h and new_h:
+        report["old_hosts_dir"], report["new_hosts_dir"] = str(old_h), str(new_h)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out: Path(args.out).write_text(text + "\n", encoding="utf-8")
     if args.as_json: print(text)

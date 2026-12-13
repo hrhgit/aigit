@@ -8,8 +8,8 @@
 - 构造旧版对照二进制时，请使用 `git archive cbad39adb` 解压到独立临时目录并指定独立 `CARGO_TARGET_DIR`，不要在当前副本上 `reset` 或切换分支：
 
 ```sh
-OLD_DIR=/tmp/aigit-old-cbad39adb
-rm -rf "$OLD_DIR" && mkdir -p "$OLD_DIR/src" "$OLD_DIR/target"
+OLD_DIR=$(mktemp -d)
+mkdir -p "$OLD_DIR/src" "$OLD_DIR/target"
 git archive cbad39adb | tar -x -C "$OLD_DIR/src"
 CARGO_TARGET_DIR="$OLD_DIR/target" CARGO_NET_OFFLINE=true \
   cargo build --offline --locked --manifest-path "$OLD_DIR/src/Cargo.toml" -p aigit
@@ -18,13 +18,13 @@ CARGO_TARGET_DIR="$OLD_DIR/target" CARGO_NET_OFFLINE=true \
 - 构建当前版二进制并运行双模式全量演练：
 
 ```sh
-CARGO_TARGET_DIR=/home/user/aigit-local.HJSif1nK/targets/wdrollback \
-  CARGO_NET_OFFLINE=true cargo build --offline --locked -p aigit
+export CARGO_TARGET_DIR="$OLD_DIR/new-target"
+CARGO_NET_OFFLINE=true cargo build --offline --locked -p aigit
 
 python3 bench/workdir_upgrade.py \
   "$OLD_DIR/target/debug/aigit" \
-  /home/user/aigit-local.HJSif1nK/targets/wdrollback/debug/aigit \
-  --modes lib,no_lib --out /tmp/workdir-upgrade-report.json
+  "$CARGO_TARGET_DIR/debug/aigit" \
+  --modes lib,no_lib --out "$OLD_DIR/workdir-upgrade-report.json"
 ```
 
 常用参数：`--modes lib,no_lib`、`--cases <逗号分隔用例名>`、`--out PATH`、`--compact`。
