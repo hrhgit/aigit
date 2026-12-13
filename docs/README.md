@@ -6,7 +6,7 @@
 
 排进计划、正在做的事，记在 `plan.md`。落地被撤回以后的目录行为、通知和实测见 `plan-revert.md`。想过、值得做、但还没排进计划的事，记在 `ideas.md`。稳定版的版本号、打包、安装与退回流程见 `release.md`。
 
-2026-12-12 的[本机并行协作架构](plan-local/README.md)从工作目录、内核和插件三侧梳理职责。[实施计划书](plan-local/plan.md)列出首批任务、依赖、验收与切换顺序。[进展记录](plan-local/progress.md)列出已验证的行为和待完成的迁移。
+2026-12-13 修订的[本机并行协作架构](plan-local/README.md)从工作目录、内核和插件三侧梳理职责。[实施计划书](plan-local/plan.md)列出第四批的分工、宿主切换与退回条件。[进展记录](plan-local/progress.md)列出已验证的行为和待完成的迁移。
 
 ## 内核：`core/`
 
