@@ -6,8 +6,9 @@ directories and verifies against prebuilt `aigit`, `aigit-agent`, and `aigit-set
   1. Zero-write read-only setup on missing and partial `.claude/settings.json`
   2. Manually configured 9 hooks coexisting with user config and built-in `claude`
   3. All 9 forward hooks, native replies (`nothing`/`context`/`deny`/`continue`), ack
-  4. In-place upgrade (`file_stamp`) and new-path drift detection
-  5. Honest `--remove` refusal while hooks exist -> manual removal -> clean uninstall
+  4. On-demand `lineage` lookup replay against simulated local Claude Sidecar files
+  5. In-place upgrade (`file_stamp`) and new-path drift detection
+  6. Honest `--remove` refusal while hooks exist -> manual removal -> clean uninstall
 
 Usage:
   python3 smoke.py --bin-dir /path/to/target/debug [--json] [--keep-temp]
@@ -19,11 +20,14 @@ import os
 import shlex
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+
+from smoke_support import SmokeError, call_hook, check, held_info, run, run_json
+from smoke_lineage import step_lineage_on_demand_replay
 
 BUNDLE_DIR = Path(__file__).resolve().parent
 REQUIRED_BINS = ("aigit", "aigit-agent", "aigit-setup")
@@ -39,15 +43,6 @@ STRIP_ENV = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
 )
-
-
-class SmokeError(RuntimeError):
-    pass
-
-
-def check(cond: bool, msg: str) -> None:
-    if not cond:
-        raise SmokeError(msg)
 
 
 def copy_runtime_bundle(src_dir: Path, dest_dir: Path) -> Path:
@@ -95,40 +90,6 @@ def build_env(bin_dir: Path, root: Path, home: Path) -> dict:
         GIT_CONFIG_GLOBAL=str(home / ".gitconfig"), GIT_CONFIG_NOSYSTEM="1",
     )
     return env
-
-
-def run(args: list[str], cwd: Path, env: dict, inp: str | None = None, ok: bool = True):
-    res = subprocess.run(
-        args, cwd=str(cwd), env=env, input=inp,
-        capture_output=True, text=True, encoding="utf-8", timeout=45,
-    )
-    if ok and res.returncode != 0:
-        raise SmokeError(f"命令失败（exit={res.returncode}）：{' '.join(args)}\nstdout: {res.stdout.strip()}\nstderr: {res.stderr.strip()}")
-    return res
-
-
-def run_json(args: list[str], cwd: Path, env: dict, inp: str | None = None, ok: bool = True) -> dict:
-    res = run(args, cwd, env, inp=inp, ok=ok)
-    try:
-        data = json.loads(res.stdout)
-    except json.JSONDecodeError as err:
-        raise SmokeError(f"非 JSON 输出（{' '.join(args)}）：{err}\nstdout={res.stdout!r}") from err
-    check(isinstance(data, dict), f"JSON 顶层非对象：{args}")
-    return data
-
-
-def held_info(bin_dir: Path, wt: Path, env: dict) -> tuple[dict, set[str]]:
-    st = run_json([str(bin_dir / "aigit"), "-C", str(wt), "agent", "status", "--json"], wt, env)
-    check(st.get("ok") is True, f"agent status 失败：{st}")
-    wt_real = os.path.realpath(wt)
-    for entry in st.get("dirs", []):
-        if os.path.realpath(entry.get("dir", "")) == wt_real:
-            return entry, {n.get("key") for n in entry.get("held", []) if isinstance(n, dict)}
-    return {}, set()
-
-
-def call_hook(adapter: Path, hook: str, payload: dict, wt: Path, env: dict, expect_ok: bool = True):
-    return run([str(adapter), "hook", hook], wt, env, inp=json.dumps(payload), ok=expect_ok)
 
 
 def step_init_and_verify_setup_states(bin_dir: Path, adapter_v1: Path, root: Path, repo: Path, home: Path, env: dict):
@@ -318,13 +279,19 @@ def main() -> int:
 
         wt1, wt2 = step_init_and_verify_setup_states(bin_dir, adapter_v1, root, repo, home, env)
         step_hooks_and_builtin_coexistence(bin_dir, adapter_v1, root, repo, wt1, wt2, env)
+        step_lineage_on_demand_replay(bin_dir, adapter_v1, root, wt1, env)
         step_upgrade_and_manual_uninstall(bin_dir, adapter_v1, root, repo, wt1, wt2, env)
 
         summary = {
             "ok": True,
             "host_id": "claude-code",
             "bin_dir": str(bin_dir),
-            "steps": ["setup_readonly_states", "hooks_and_builtin_coexistence", "upgrade_and_manual_uninstall"],
+            "steps": [
+                "setup_readonly_states",
+                "hooks_and_builtin_coexistence",
+                "lineage_on_demand_replay",
+                "upgrade_and_manual_uninstall",
+            ],
         }
         print(json.dumps(summary, ensure_ascii=False) if args.json else f"claude-host smoke OK: {', '.join(summary['steps'])}")
         return 0

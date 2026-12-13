@@ -21,7 +21,8 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 | `claude_host/setup_check.py` | 合并核对项目与本地设置，只读 `setup` 与 `wake=false` |
 | `claude_host/hook_command.py` | 识别直接调用适配器的命令与参数，不执行配置中的命令 |
 | `test_claude_*.py` | 不连接真实宿主的离线 Python 单元测试（含 `test_claude_lineage.py` 按需父子查询测试） |
-| `smoke.py` | 复制独立运行包到临时目录，对预构建二进制做双模式端到端烟测 |
+| `smoke.py`、`smoke_support.py` | 复制运行包到临时目录，用预构建二进制核对装卸、回执和升级 |
+| `smoke_lineage.py` | 用模拟会话记录核对三代任务交接、缺失证据与断管重送。软链接和断管用例只在 POSIX 运行 |
 
 ## 边界与能力声明
 
