@@ -5,8 +5,11 @@
 //!    核对受保护用户改动（混写配置、包外用户文件、技能、`.env`、仅暂存索引改动、手改 `demo` 配置）
 //!    不被 `prune`，正确卸载后干净完成态目录按 `--expire` 与规则回收；
 //! 2. 多轮重复装卸（见 `cycles.rs`）与预置用户配置、旧版整棵忽略迁移；
-//! 3. 可复现产品缺陷的 `#[ignore = "bug: ..."]` 对照用例（切换托管清单去掉 `agent` 后的孤儿宿主 hook）。
+//! 3. 移除清单中的 agent 后仍能卸下孤立的宿主接入；
+//! 4. 仅安装 Claude，比较用户混写配置和纯生成配置在卸载前后的回收结果。
 
+#[path = "setup_disk_lifecycle/claude.rs"]
+mod claude;
 #[path = "setup_disk_lifecycle/cycles.rs"]
 mod cycles;
 #[path = "setup_disk_lifecycle/lab.rs"]

@@ -142,6 +142,16 @@ impl LifecycleLab {
     /// 复制到临时路径的独立单文件 `aigit-agent-demo`、真实 `hosts/{claude,agy}` 包、假宿主 CLI，
     /// 以及带预置用户设置的隔离 `HOME` 与 `GIT_CONFIG_GLOBAL`。
     pub fn new(name: &str) -> Self {
+        Self::build(name, true)
+    }
+
+    /// 仅启用项目级 `claude`（不放 `agy`、不登记 `demo`），复用同一套隔离仓库、临时 `HOME`、
+    /// 假 Claude CLI 与真实 `aigit`/`aigit-setup`/`aigit-agent`/`aigit-disk`。
+    pub fn claude_only(name: &str) -> Self {
+        Self::build(name, false)
+    }
+
+    fn build(name: &str, with_agy_and_demo: bool) -> Self {
         let mut repo = TestRepo::new("aigit-setup-disk-it", name, SETUP_BIN);
         let (agent_bin, disk_bin) = cached_real_bins();
         let aigit_bin = repo.aigit.clone();
@@ -180,21 +190,26 @@ impl LifecycleLab {
             repo.set_env(k, v);
         }
 
-        for host in ["claude", "agy"] {
-            copy_tree(
-                &agent_asset(&["hosts", host]),
-                &repo.root.join("hosts").join(host),
-            );
-        }
+        copy_tree(
+            &agent_asset(&["hosts", "claude"]),
+            &repo.root.join("hosts").join("claude"),
+        );
         write_exec(repo.bin_dir.join("claude"), JSON_MERGING_CLAUDE);
-        write_exec(repo.bin_dir.join("agy"), FAKE_AGY);
 
-        // 复制单文件 `aigit-agent-demo` 到隔离目录，验证独立单文件部署。
-        let src = agent_asset(&["examples", "demo-host", "aigit-agent-demo"]);
         let adapter = repo.root.join("adapters").join("aigit-agent-demo");
-        fs::create_dir_all(adapter.parent().unwrap()).unwrap();
-        fs::copy(&src, &adapter).unwrap();
-        aigit_plugin_kit::platform::set_executable(&adapter).unwrap();
+        if with_agy_and_demo {
+            copy_tree(
+                &agent_asset(&["hosts", "agy"]),
+                &repo.root.join("hosts").join("agy"),
+            );
+            write_exec(repo.bin_dir.join("agy"), FAKE_AGY);
+
+            // 复制单文件 `aigit-agent-demo` 到隔离目录，验证独立单文件部署。
+            let src = agent_asset(&["examples", "demo-host", "aigit-agent-demo"]);
+            fs::create_dir_all(adapter.parent().unwrap()).unwrap();
+            fs::copy(&src, &adapter).unwrap();
+            aigit_plugin_kit::platform::set_executable(&adapter).unwrap();
+        }
 
         repo.write(&repo.repo, "README.md", "# lifecycle\n");
         repo.write(&repo.repo, ".gitignore", ".env\ntarget/\n");
@@ -202,15 +217,17 @@ impl LifecycleLab {
         repo.git(&repo.repo, &["add", "-A"]);
         repo.git(&repo.repo, &["commit", "-qm", "init"]);
         repo.init_aigit();
-        repo.git(
-            &repo.repo,
-            &[
-                "config",
-                "--local",
-                "aigit-agent.host.demo.path",
-                adapter.to_str().unwrap(),
-            ],
-        );
+        if with_agy_and_demo {
+            repo.git(
+                &repo.repo,
+                &[
+                    "config",
+                    "--local",
+                    "aigit-agent.host.demo.path",
+                    adapter.to_str().unwrap(),
+                ],
+            );
+        }
 
         Self {
             repo,
@@ -420,6 +437,14 @@ impl LifecycleLab {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+            .collect()
+    }
+
+    pub fn claude_log(&self) -> Vec<Value> {
+        fs::read_to_string(self.repo.bin_dir.join("claude.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
 
