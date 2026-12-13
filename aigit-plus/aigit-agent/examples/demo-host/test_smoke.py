@@ -386,6 +386,29 @@ class SmokeScriptTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("run_in_background=0", report["error"])
 
+    def test_smoke_fails_cleanly_when_adapter_guesses_unowned_same_content(self):
+        bins = self.tmp / "ok-bins-own"
+        bins.mkdir()
+        write_exec(bins / "aigit", FAKE_AIGIT)
+        write_exec(bins / "aigit-setup", FAKE_SETUP)
+        write_exec(bins / "aigit-agent", FAKE_AGENT)
+        buggy_adapter = self.tmp / "buggy-own-aigit-agent-demo"
+        src = ADAPTER.read_text(encoding="utf-8").replace(
+            'if ev["state"] != "valid":\n        if is_demo_template_bytes(raw, host_id, program):',
+            'if ev["state"] != "valid":\n        if is_demo_template_bytes(raw, host_id, program):\n            return {"state": "installed", "git": git_info, "ev": ev}\n        if False:',
+        )
+        self.assertNotEqual(src, ADAPTER.read_text(encoding="utf-8"))
+        write_exec(buggy_adapter, src)
+
+        r = subprocess.run(
+            [sys.executable, str(SMOKE), "--bin-dir", str(bins), "--adapter", str(buggy_adapter), "--json"],
+            capture_output=True, text=True, encoding="utf-8", timeout=45,
+        )
+        self.assertEqual(r.returncode, 1)
+        report = json.loads(r.stdout)
+        self.assertFalse(report["ok"])
+        self.assertIn("同路径重建", report["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

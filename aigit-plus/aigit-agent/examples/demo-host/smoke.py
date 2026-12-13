@@ -349,8 +349,45 @@ def step_hooks_ack_and_wake(bin_dir: Path, adapter: Path, root: Path, wt1: Path,
     )
 
 
+def git_dir_of(wt: Path, env: dict) -> Path:
+    out = run(["git", "--no-optional-locks", "rev-parse", "--git-dir"], wt, env).stdout.strip()
+    p = Path(out)
+    return p if p.is_absolute() else (wt / p).resolve()
+
+
+def verify_same_path_recreated_protection(aigit: str, repo: Path, wt1: Path, cfg_bytes: bytes, env: dict) -> None:
+    run(["git", "worktree", "remove", "--force", str(wt1)], repo, env)
+    run(["git", "worktree", "add", "-q", "-b", "wt1-reborn", str(wt1)], repo, env)
+    wt1_gd = git_dir_of(wt1, env)
+    check(not (wt1_gd / "aigit-agent-demo-owned.json").exists(), "新建同路径工作树 git dir 不应带旧归属证据")
+    (wt1 / ".demo-host").mkdir(exist_ok=True)
+    cfg = wt1 / ".demo-host" / "aigit-agent.json"
+    cfg.write_bytes(cfg_bytes)
+
+    for extra in (["--check"], ["--dry-run"]):
+        r = run([aigit, "-C", str(wt1), "setup", "--host", "demo", *extra, "--json"], wt1, env, ok=False)
+        check(r.returncode != 0, f"同路径重建预置同内容配置在 {extra} 下必须报错拒绝：{r.stdout}")
+        check(not (wt1_gd / "aigit-agent-demo-owned.json").exists(), f"{extra} 不得写入归属证据")
+        check(cfg.read_bytes() == cfg_bytes, f"{extra} 不得改动预置配置")
+
+    rm = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--remove", "--json"], wt1, env)
+    check(rm.get("ok") is True, f"含无证据预置文件时单家移除不应阻塞：{rm}")
+    check(cfg.is_file() and cfg.read_bytes() == cfg_bytes, "移除不得误删同路径重建工作树里的预置同内容配置")
+
+    cfg.unlink()
+    reins = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--json"], wt1, env)
+    check(reins.get("ok") is True and (wt1_gd / "aigit-agent-demo-owned.json").is_file(), f"清理后重装应成功写回证据：{reins}")
+    rerm = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--remove", "--json"], wt1, env)
+    check(rerm.get("ok") is True and not cfg.exists() and not (wt1_gd / "aigit-agent-demo-owned.json").exists(), f"重装后移除应清理配置与证据：{rerm}")
+
+
 def step_remove_single_host(bin_dir: Path, adapter: Path, repo: Path, wt1: Path, home: Path, env: dict) -> None:
     aigit = str(bin_dir / "aigit")
+    wt1_cfg = wt1 / ".demo-host" / "aigit-agent.json"
+    cfg_bytes = wt1_cfg.read_bytes()
+    wt1_gd = git_dir_of(wt1, env)
+    check((wt1_gd / "aigit-agent-demo-owned.json").is_file(), "安装后 wt1 git dir 缺少独立归属证据")
+    check(not (wt1_gd / "aigit-generated.json").exists(), "demo 适配器不应写入 aigit-generated.json 交给 disk")
 
     # Plant bystander user files that must survive removal.
     user_note = wt1 / ".demo-host" / "user-note.txt"
@@ -366,9 +403,13 @@ def step_remove_single_host(bin_dir: Path, adapter: Path, repo: Path, wt1: Path,
     rem = run_json(single, repo, env)
     check(rem.get("ok") is True, f"单家移除失败：{rem}")
     check(not (repo / ".demo-host" / "aigit-agent.json").exists(), "repo/.demo-host/aigit-agent.json 应已移除")
-    check(not (wt1 / ".demo-host" / "aigit-agent.json").exists(), "wt1/.demo-host/aigit-agent.json 应已移除")
+    check(not wt1_cfg.exists(), "wt1/.demo-host/aigit-agent.json 应已移除")
+    check(not (wt1_gd / "aigit-agent-demo-owned.json").exists(), "移除后应清理 wt1 归属证据")
     check(user_note.read_text(encoding="utf-8") == "keep-user-file\n", "单家移除不应删除同目录用户文件")
     check(other_host.read_text(encoding="utf-8") == '{"keep":true}\n', "单家移除不应影响其他宿主文件")
+
+    # Recreated same-path worktree with pre-planted byte-identical config must not be claimed or deleted.
+    verify_same_path_recreated_protection(aigit, repo, wt1, cfg_bytes, env)
 
     # Repo-level agent registration and user host path registration remain intact.
     st = run_json([aigit, "-C", str(repo), "agent", "status", "--json"], repo, env)

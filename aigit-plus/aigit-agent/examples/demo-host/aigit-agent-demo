@@ -7,14 +7,20 @@ Subcommands:
   wake               Deliver wake text into the temporary JSONL inbox in `address`
 """
 
-import json, os, re, shutil, stat, subprocess, sys, tempfile, time
+import json, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 PROTOCOL_VERSION = 1
 MANAGED_BY = "aigit-agent-demo"
 CONFIG_DIR_REL, CONFIG_FILE_REL = ".demo-host", ".demo-host/aigit-agent.json"
+EVIDENCE_FORMAT = 1
+EVIDENCE_FILE_NAME = "aigit-agent-demo-owned.json"
+EVIDENCE_KEYS = frozenset({"format", "managed_by", "host", "worktree", "git_dir", "path", "kind", "program", "digest"})
+SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+MAX_EVIDENCE_BYTES = 65536
 EXCLUDE_LINE = "/.demo-host/aigit-agent.json"
 EXCLUDE_START, EXCLUDE_END = "# aigit-agent-demo start", "# aigit-agent-demo end"
+BLOCKING_SETUP_STATES = frozenset({"missing_dir", "not_git_worktree", "conflict", "unowned_legacy", "tampered", "evidence_corrupt"})
 SCOPES = ["project"]
 WAKE_CAPS = {"can_wake": True, "checks_idle": True}
 BUILTIN_HOSTS = {"claude", "codex", "agy", "dsh"}
@@ -63,6 +69,20 @@ def run_git(cwd: str, args: list[str]) -> subprocess.CompletedProcess | None:
 
 # --- Item 3: setup ---
 
+def sha256_digest(data: bytes) -> str:
+    import hashlib
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+def strict_json_loads(text: str):
+    def no_dups(pairs: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"重复键：{k}")
+            out[k] = v
+        return out
+    return json.loads(text, object_pairs_hook=no_dups)
+
 def native_config(host_id: str, program: str) -> tuple[dict, bytes]:
     cfg = {
         "managed_by": MANAGED_BY, "schema_version": 1, "host": host_id, "program": program,
@@ -71,7 +91,6 @@ def native_config(host_id: str, program: str) -> tuple[dict, bytes]:
     }
     return cfg, (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-
 def setup_reply(host_id: str, ok: bool, message: str, items: list[dict]) -> int:
     write_json_line(sys.stdout, {
         "version": PROTOCOL_VERSION, "id": host_id, "ok": ok,
@@ -79,93 +98,282 @@ def setup_reply(host_id: str, ok: bool, message: str, items: list[dict]) -> int:
     })
     return 0 if ok else 1
 
-
-def inspect_dir(workdir: str, host_id: str, program: str) -> dict:
-    if not os.path.isdir(workdir):
-        return {"state": "missing_dir", "reason": f"目录不存在：{workdir}"}
-    cfg_dir, cfg_path = os.path.join(workdir, CONFIG_DIR_REL), os.path.join(workdir, CONFIG_FILE_REL)
-    if os.path.lexists(cfg_dir) and (stat.S_ISLNK(os.lstat(cfg_dir).st_mode) or not os.path.isdir(cfg_dir)):
-        return {"state": "conflict", "reason": f"{CONFIG_DIR_REL} 不是普通目录"}
-    if not os.path.lexists(cfg_path):
-        return {"state": "absent"}
-    st = os.lstat(cfg_path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 是符号链接或非普通文件"}
-    tracked = run_git(workdir, ["ls-files", "--error-unmatch", "--", CONFIG_FILE_REL])
-    if tracked is not None and tracked.returncode == 0:
-        return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 已被 Git 跟踪"}
+def read_regular_bytes(path: str | Path, max_bytes: int | None = None) -> tuple[bytes | None, str | None]:
     try:
-        raw = Path(cfg_path).read_bytes()
+        st = os.lstat(path)
     except OSError as err:
-        return {"state": "conflict", "reason": f"无法读取 {CONFIG_FILE_REL}：{err}"}
+        return None, str(err)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, "不是普通文件（可能是符号链接或目录）"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as err:
+        return None, str(err)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, "不是普通文件"
+        if max_bytes is not None and fst.st_size > max_bytes:
+            return None, f"文件大小超过上限（{max_bytes} 字节）"
+        chunks, total = [], 0
+        while chunk := os.read(fd, 65536):
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                return None, f"文件大小超过上限（{max_bytes} 字节）"
+            chunks.append(chunk)
+        return b"".join(chunks), None
+    except OSError as err:
+        return None, str(err)
+    finally:
+        os.close(fd)
+
+def resolve_worktree_git(workdir: str) -> tuple[dict | None, str | None]:
+    dot_git = os.path.join(workdir, ".git")
+    if os.path.lexists(dot_git) and os.path.islink(dot_git):
+        return None, f"{dot_git} 是符号链接，拒绝信任该工作树 git 目录"
+    res = run_git(workdir, ["--no-optional-locks", "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"])
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()] if (res and res.returncode == 0) else []
+    if len(lines) < 3:
+        return None, f"{workdir} 不是有效的 Git 工作树"
+    raw_gd, raw_common, raw_top = lines[0], lines[1], lines[2]
+    gd = raw_gd if os.path.isabs(raw_gd) else os.path.join(workdir, raw_gd)
+    common = raw_common if os.path.isabs(raw_common) else os.path.join(workdir, raw_common)
+    canon_wt, canon_top = os.path.realpath(workdir), os.path.realpath(raw_top)
+    if os.path.normcase(canon_top) != os.path.normcase(canon_wt):
+        return None, f"{workdir} 不是 Git 工作树根目录（根为 {raw_top}）"
+    if os.path.islink(gd) or not os.path.isdir(gd):
+        return None, f"工作树 git 目录无效：{gd}"
+    canon_gd = os.path.realpath(gd)
+    return {
+        "worktree": canon_wt, "git_dir": canon_gd,
+        "common_dir": os.path.realpath(common), "evidence_path": os.path.join(canon_gd, EVIDENCE_FILE_NAME),
+    }, None
+
+def evidence_payload(git_info: dict, host_id: str, program: str, digest: str) -> bytes:
+    obj = {
+        "format": EVIDENCE_FORMAT, "managed_by": MANAGED_BY, "host": host_id,
+        "worktree": git_info["worktree"], "git_dir": git_info["git_dir"],
+        "path": CONFIG_FILE_REL, "kind": "file", "program": program, "digest": digest,
+    }
+    return (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+def inspect_evidence(git_info: dict, host_id: str) -> dict:
+    ev_path = git_info["evidence_path"]
+    if not os.path.lexists(ev_path):
+        return {"state": "none", "path": ev_path}
+    bad = lambda msg: {"state": "corrupt", "path": ev_path, "reason": f"归属证据 {ev_path} {msg}"}
+    raw, err = read_regular_bytes(ev_path, max_bytes=MAX_EVIDENCE_BYTES)
+    if err is not None or raw is None:
+        return bad(f"不可用：{err}")
+    try:
+        ev = strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return bad(f"JSON 损坏：{exc}")
+    if not isinstance(ev, dict) or set(ev.keys()) != EVIDENCE_KEYS:
+        return bad("字段不完整或被篡改")
+    fmt = ev.get("format")
+    if not (isinstance(fmt, int) and not isinstance(fmt, bool) and fmt == EVIDENCE_FORMAT):
+        return bad(f"格式版本不支持：{fmt!r}")
+    if ev["managed_by"] != MANAGED_BY or ev["path"] != CONFIG_FILE_REL or ev["kind"] != "file":
+        return bad("声明与本适配器不符")
+    if ev["host"] != host_id:
+        return bad(f"属于宿主 {ev['host']!r}，与当前 {host_id!r} 不符")
+    ev_wt, ev_gd, ev_prog, ev_dig = ev["worktree"], ev["git_dir"], ev["program"], ev["digest"]
+    if not all(isinstance(v, str) and os.path.isabs(v) for v in (ev_wt, ev_gd, ev_prog)):
+        return bad("路径字段无效")
+    if (os.path.normcase(os.path.normpath(ev_wt)) != os.path.normcase(git_info["worktree"])
+            or os.path.normcase(os.path.normpath(ev_gd)) != os.path.normcase(git_info["git_dir"])):
+        return bad("未绑定到当前工作树或 git 目录")
+    if not isinstance(ev_dig, str) or not SHA256_RE.match(ev_dig):
+        return bad("摘要格式无效")
+    if ev_dig != sha256_digest(native_config(host_id, ev_prog)[1]):
+        return bad("摘要与原生配置模板不符（疑似损坏或篡改）")
+    return {"state": "valid", "path": ev_path, "program": ev_prog, "digest": ev_dig}
+
+def is_demo_template_bytes(raw: bytes, host_id: str, program: str) -> bool:
     if raw == native_config(host_id, program)[1]:
-        return {"state": "installed"}
+        return True
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 不是有效的独占配置 JSON"}
+        return False
     old_prog = parsed.get("program") if isinstance(parsed, dict) else None
-    if isinstance(old_prog, str) and os.path.isabs(old_prog) and parsed == native_config(host_id, old_prog)[0]:
-        return {"state": "drifted", "old_program": old_prog}
-    return {"state": "conflict", "reason": f"{CONFIG_FILE_REL} 含有非本适配器独占内容或已被手改"}
+    return isinstance(old_prog, str) and os.path.isabs(old_prog) and parsed == native_config(host_id, old_prog)[0]
 
+def inspect_dir(workdir: str, host_id: str, program: str) -> dict:
+    if not os.path.isdir(workdir):
+        return {"state": "missing_dir", "reason": f"目录不存在：{workdir}", "fix": "请确认目录路径后重试"}
+    git_info, git_err = resolve_worktree_git(workdir)
+    if git_info is None:
+        return {"state": "not_git_worktree", "reason": git_err or "无效 Git 工作树", "fix": f"请确认 {workdir} 为 Git 工作树根目录后重试"}
+    cfg_dir, cfg_path = os.path.join(workdir, CONFIG_DIR_REL), os.path.join(workdir, CONFIG_FILE_REL)
+    ev = inspect_evidence(git_info, host_id)
+    q_cfg, q_ev = shlex.quote(cfg_path), shlex.quote(ev["path"])
+    fail = lambda st, reason, fix: {"state": st, "git": git_info, "ev": ev, "reason": reason, "fix": fix}
+    if ev["state"] == "corrupt":
+        rm_cfg = f"，确认 {cfg_path} 无自定义内容后备份或删掉 `rm -f {q_cfg}`" if os.path.lexists(cfg_path) else ""
+        return fail("evidence_corrupt", ev["reason"], f"请核对后移除损坏证据 `rm -f {q_ev}`{rm_cfg}，再运行 `aigit setup --host {host_id}`")
+    if os.path.lexists(cfg_dir) and (stat.S_ISLNK(os.lstat(cfg_dir).st_mode) or not stat.S_ISDIR(os.lstat(cfg_dir).st_mode)):
+        return fail("conflict", f"{CONFIG_DIR_REL} 是符号链接或非普通目录", f"请先检查并移走 {cfg_dir}，再运行 `aigit setup --host {host_id}`")
+    tracked = run_git(workdir, ["--no-optional-locks", "ls-files", "--error-unmatch", "--", CONFIG_FILE_REL])
+    if tracked is None or tracked.returncode not in (0, 1):
+        return fail("conflict", f"无法确认 {CONFIG_FILE_REL} 是否已被 Git 跟踪", f"请检查 {workdir} 的 Git 索引状态后重试")
+    if tracked.returncode == 0:
+        return fail("conflict", f"{CONFIG_FILE_REL} 已被 Git 跟踪", f"请先取消跟踪或移走 {cfg_path}，再运行 `aigit setup --host {host_id}`")
+    if not os.path.lexists(cfg_path):
+        return {"state": "absent", "git": git_info, "ev": ev}
+    raw, read_err = read_regular_bytes(cfg_path)
+    if read_err is not None or raw is None:
+        return fail("conflict", f"{CONFIG_FILE_REL} 是符号链接或非普通文件（{read_err}）", f"请先检查并移走 {cfg_path}，再运行 `aigit setup --host {host_id}`")
+    if ev["state"] != "valid":
+        if is_demo_template_bytes(raw, host_id, program):
+            return fail(
+                "unowned_legacy",
+                f"{CONFIG_FILE_REL} 已存在但当前工作树 git 目录缺少归属证据（{ev['path']}），可能是预置同内容文件或旧版无证据安装，拒绝猜测归属",
+                f"请核对 {cfg_path} 无自定义内容后执行 `rm -f {q_cfg}`（或先备份移走），再运行 `aigit setup --host {host_id}` 重新安装",
+            )
+        return fail("conflict", f"{CONFIG_FILE_REL} 含有非本适配器独占内容且无归属证据", f"请先备份或移走 {cfg_path}，再运行 `aigit setup --host {host_id}`")
+    if sha256_digest(raw) != ev["digest"]:
+        return fail("tampered", f"{CONFIG_FILE_REL} 安装后已被修改（摘要与归属证据 {ev['path']} 不符）", f"请先备份或移走已修改的 {cfg_path}，再运行 `aigit setup --host {host_id}`")
+    return {"state": "installed", "git": git_info, "ev": ev} if ev["program"] == program else {"state": "drifted", "git": git_info, "ev": ev, "old_program": ev["program"]}
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def atomic_write_bytes(path: Path, data: bytes, create_only: bool = False) -> None:
+    if os.path.lexists(path.parent):
+        pst = os.lstat(path.parent)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            raise OSError(f"{path.parent} 是符号链接或非普通目录")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(path) and os.path.islink(path):
+        raise OSError(f"{path} 是符号链接，拒绝覆盖")
     fd, tmp_name = tempfile.mkstemp(prefix=".aigit-demo-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
+        if create_only:
+            try:
+                os.link(tmp_name, str(path))
+                os.unlink(tmp_name)
+                return
+            except FileExistsError:
+                raise
+            except OSError:
+                if os.path.lexists(path):
+                    raise FileExistsError(f"{path} 已存在")
+        if os.path.lexists(path) and os.path.islink(path):
+            raise OSError(f"{path} 是符号链接，拒绝覆盖")
         os.replace(tmp_name, str(path))
     except Exception:
         if os.path.lexists(tmp_name):
             os.unlink(tmp_name)
         raise
 
-def update_exclude_block(common_dir: Path, want_block: bool) -> None:
-    exclude_path = common_dir / "info" / "exclude"
-    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
-    outside, in_block = [], False
-    for line in existing.splitlines():
-        if line == EXCLUDE_START:
-            in_block = True
-        elif in_block and line == EXCLUDE_END:
-            in_block = False
-        elif not in_block:
-            outside.append(line)
-    new_lines = list(outside)
-    if want_block and EXCLUDE_LINE not in outside and f"/{CONFIG_DIR_REL}/" not in outside:
-        if new_lines and new_lines[-1] != "":
-            new_lines.append("")
-        new_lines.extend([EXCLUDE_START, EXCLUDE_LINE, EXCLUDE_END])
-    while new_lines and new_lines[-1] == "":
-        new_lines.pop()
-    new_text = ("\n".join(new_lines) + "\n") if new_lines else ""
-    if new_text != existing:
-        atomic_write_bytes(exclude_path, new_text.encode("utf-8"))
+def parse_exclude_sections(content: str) -> dict:
+    lines = content.splitlines()
+    starts = [i for i, ln in enumerate(lines) if ln.strip() == EXCLUDE_START]
+    ends = [i for i, ln in enumerate(lines) if ln.strip() == EXCLUDE_END]
+    if not starts and not ends:
+        return {"has_block": False, "malformed": False, "before": lines, "managed": [], "after": [], "outside": lines}
+    if len(starts) == 1 and len(ends) == 1 and starts[0] < ends[0]:
+        s, e = starts[0], ends[0]
+        before, after = lines[:s], lines[e + 1 :]
+        managed = [ln.strip() for ln in lines[s + 1 : e] if ln.strip()]
+        return {"has_block": True, "malformed": False, "before": before, "managed": managed, "after": after, "outside": before + after}
+    return {"has_block": False, "malformed": True, "before": lines, "managed": [], "after": [], "outside": lines}
 
-def sync_excludes(dirs: list[str], removing: bool) -> None:
-    seen: set[Path] = set()
-    for workdir in dirs:
-        if not os.path.isdir(workdir):
+def covered_by_lines(lines: list[str], rel_path: str) -> bool:
+    target, covered = rel_path.strip("/"), False
+    for raw in lines:
+        trimmed = raw.strip()
+        if not trimmed or trimmed.startswith("#"):
             continue
-        res = run_git(workdir, ["rev-parse", "--git-common-dir"])
-        if res is None or res.returncode != 0 or not res.stdout.strip():
+        neg = trimmed.startswith("!")
+        pat = (trimmed[1:] if neg else trimmed).strip("/")
+        if pat and (target == pat or target.startswith(pat + "/")):
+            covered = not neg
+    return covered
+
+def rewrite_exclude_text(existing: str, parsed: dict, want_block: bool) -> str:
+    before, after = list(parsed["before"]), list(parsed["after"])
+    if want_block:
+        out = list(before)
+        if not parsed["has_block"] and out and out[-1] != "":
+            out.append("")
+        out.extend([EXCLUDE_START, EXCLUDE_LINE, EXCLUDE_END, *after])
+    else:
+        if not parsed["has_block"]:
+            return existing
+        if not after and len(before) >= 2 and before[-1] == "":
+            before.pop()
+        out = before + after
+    return ("\n".join(out) + "\n") if out else ""
+
+def list_git_worktrees(workdir: str) -> list[str] | None:
+    res = run_git(workdir, ["--no-optional-locks", "worktree", "list", "--porcelain", "-z"])
+    if res is not None and res.returncode == 0:
+        return [rec[9:] for rec in res.stdout.split("\0") if rec.startswith("worktree ") and rec[9:]]
+    res2 = run_git(workdir, ["--no-optional-locks", "worktree", "list", "--porcelain"])
+    if res2 is not None and res2.returncode == 0:
+        return [ln[9:].strip() for ln in res2.stdout.splitlines() if ln.startswith("worktree ") and ln[9:].strip()]
+    return None
+
+def has_visible_foreign_config(anchor_workdir: str, host_id: str) -> bool:
+    wts = list_git_worktrees(anchor_workdir)
+    if wts is None:
+        return True
+    for wt in wts:
+        cfg_dir, cfg_file = os.path.join(wt, CONFIG_DIR_REL), os.path.join(wt, CONFIG_FILE_REL)
+        if not os.path.isdir(wt) or os.path.islink(cfg_dir) or not os.path.lexists(cfg_file):
             continue
-        common = Path(res.stdout.strip())
-        common = common if common.is_absolute() else (Path(workdir) / common).resolve()
-        if common in seen:
+        wt_git, _ = resolve_worktree_git(wt)
+        if wt_git is not None:
+            ev, (raw, err) = inspect_evidence(wt_git, host_id), read_regular_bytes(cfg_file)
+            if ev["state"] == "valid" and err is None and raw is not None and sha256_digest(raw) == ev["digest"]:
+                continue
+        vis = run_git(wt, ["--no-optional-locks", "ls-files", "-o", "--exclude-standard", "-z", "--", CONFIG_FILE_REL])
+        if vis is None or vis.returncode != 0 or any(p for p in vis.stdout.split("\0") if p):
+            return True
+    return False
+
+def has_untracked_config(wt: str) -> bool:
+    cfg_dir, cfg_file = os.path.join(wt, CONFIG_DIR_REL), os.path.join(wt, CONFIG_FILE_REL)
+    if not os.path.isdir(wt) or os.path.islink(cfg_dir) or not os.path.lexists(cfg_file):
+        return False
+    tr = run_git(wt, ["--no-optional-locks", "ls-files", "--error-unmatch", "--", CONFIG_FILE_REL])
+    return tr is None or tr.returncode != 0
+
+def sync_excludes(dirs: list[str], infos: list[dict], removing: bool, host_id: str) -> None:
+    seen: set[str] = set()
+    for workdir, info in zip(dirs, infos):
+        git_info = info.get("git")
+        if not git_info or git_info["common_dir"] in seen:
             continue
-        seen.add(common)
-        want = True
+        seen.add(git_info["common_dir"])
+        info_dir = Path(git_info["common_dir"]) / "info"
+        exclude_path = info_dir / "exclude"
+        if (os.path.lexists(info_dir) and (os.path.islink(info_dir) or not os.path.isdir(info_dir))) or (
+                os.path.lexists(exclude_path) and (os.path.islink(exclude_path) or not os.path.isfile(exclude_path))):
+            continue
+        existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+        parsed = parse_exclude_sections(existing)
+        if parsed["malformed"]:
+            continue
         if removing:
-            wt_res = run_git(workdir, ["worktree", "list", "--porcelain"])
-            lines = wt_res.stdout.splitlines() if wt_res and wt_res.returncode == 0 else []
-            wts = [ln[9:].strip() for ln in lines if ln.startswith("worktree ")] or [workdir]
-            want = any(os.path.lexists(os.path.join(wt, CONFIG_FILE_REL)) for wt in wts)
-        update_exclude_block(common, want_block=want)
-
+            if not parsed["has_block"]:
+                continue
+            wts = list_git_worktrees(workdir)
+            want = True if wts is None else any(has_untracked_config(wt) for wt in wts)
+        else:
+            if covered_by_lines(parsed["outside"], CONFIG_FILE_REL):
+                continue
+            if not (parsed["has_block"] and EXCLUDE_LINE in parsed["managed"]) and has_visible_foreign_config(workdir, host_id):
+                continue
+            want = True
+        new_text = rewrite_exclude_text(existing, parsed, want_block=want)
+        if new_text != existing:
+            atomic_write_bytes(exclude_path, new_text.encode("utf-8"))
 
 def validate_setup_request(req: dict, host_id: str) -> tuple[str, list[str], str] | str:
     if not is_v1(req.get("version")):
@@ -185,56 +393,94 @@ def validate_setup_request(req: dict, host_id: str) -> tuple[str, list[str], str
         return f"program 必须指向存在的适配器绝对路径：{prog!r}"
     return op, dirs, prog
 
+def retained_msg(info: dict, past: bool) -> str:
+    fix = info.get("fix")
+    return f"{'已保留' if past else '将保留'}（不删除）：{info['reason']}" + (f"；{fix}" if fix else "")
 
 def plan_item(workdir: str, info: dict, op: str) -> dict:
     st = info["state"]
     if op == "plan":
         if st == "installed":
-            return {"dir": workdir, "installed": True, "changed": False, "message": "已安装且路径一致"}
+            return {"dir": workdir, "installed": True, "changed": False, "message": "已安装且归属与路径一致"}
         msg = f"将更新 {CONFIG_FILE_REL}（旧路径 {info['old_program']}）" if st == "drifted" else f"将写入 {CONFIG_FILE_REL}"
         return {"dir": workdir, "installed": False, "changed": True, "message": msg}
     if op == "check":
         if st == "installed":
-            return {"dir": workdir, "installed": True, "changed": False, "message": "已安装且配置完整"}
-        msg = f"配置指向旧路径 {info['old_program']}" if st == "drifted" else info.get("reason", f"未安装 {CONFIG_FILE_REL}")
+            return {"dir": workdir, "installed": True, "changed": False, "message": "已安装且归属与配置完整"}
+        msg = f"配置指向旧路径 {info['old_program']}" if st == "drifted" else f"未安装 {CONFIG_FILE_REL}"
         return {"dir": workdir, "installed": False, "changed": False, "message": msg}
     if st in ("installed", "drifted"):
         return {"dir": workdir, "installed": True, "changed": True, "message": f"将移除 {CONFIG_FILE_REL}"}
-    msg = f"保留非独占文件：{info['reason']}" if st == "conflict" else ("目录不存在，无需移除" if st == "missing_dir" else "未安装，无需移除")
-    return {"dir": workdir, "installed": False, "changed": False, "message": msg}
+    if st in ("missing_dir", "absent"):
+        return {"dir": workdir, "installed": False, "changed": False, "message": "目录不存在，无需移除" if st == "missing_dir" else "未安装，无需移除"}
+    return {"dir": workdir, "installed": False, "changed": False, "message": retained_msg(info, past=False)}
 
+def unlink_regular_if_exists(path_str: str) -> None:
+    if os.path.lexists(path_str) and not os.path.islink(path_str) and os.path.isfile(path_str):
+        os.unlink(path_str)
+
+def apply_install_one(workdir: str, info: dict, host_id: str, program: str, payload: bytes, digest: str) -> dict:
+    st, git_info = info["state"], info["git"]
+    ev_path, cfg_path = Path(git_info["evidence_path"]), Path(workdir) / CONFIG_FILE_REL
+    ev_bytes = evidence_payload(git_info, host_id, program, digest)
+    if st == "absent":
+        had_valid_ev = info["ev"]["state"] == "valid"
+        atomic_write_bytes(ev_path, ev_bytes)
+        try:
+            atomic_write_bytes(cfg_path, payload, create_only=True)
+        except Exception:
+            if not had_valid_ev:
+                unlink_regular_if_exists(str(ev_path))
+            raise
+        return {"dir": workdir, "installed": True, "changed": True, "message": f"已安装 {CONFIG_FILE_REL}"}
+    recheck = inspect_dir(workdir, host_id, program)
+    if recheck["state"] != "drifted":
+        raise OSError(f"{workdir} 状态在更新前发生变化：{recheck.get('reason', recheck['state'])}")
+    atomic_write_bytes(cfg_path, payload)
+    atomic_write_bytes(ev_path, ev_bytes)
+    return {"dir": workdir, "installed": True, "changed": True, "message": f"已更新 {CONFIG_FILE_REL}"}
+
+def apply_remove_one(workdir: str, info: dict, host_id: str, program: str) -> dict:
+    st = info["state"]
+    if st in ("installed", "drifted"):
+        recheck = inspect_dir(workdir, host_id, program)
+        if recheck["state"] not in ("installed", "drifted"):
+            return {"dir": workdir, "installed": False, "changed": False, "message": retained_msg(recheck, past=True)}
+        unlink_regular_if_exists(os.path.join(workdir, CONFIG_FILE_REL))
+        cfg_dir = Path(workdir) / CONFIG_DIR_REL
+        if os.path.lexists(cfg_dir) and not os.path.islink(cfg_dir) and cfg_dir.is_dir():
+            try:
+                cfg_dir.rmdir()
+            except OSError:
+                pass
+        unlink_regular_if_exists(info["git"]["evidence_path"])
+        return {"dir": workdir, "installed": False, "changed": True, "message": f"已移除 {CONFIG_FILE_REL}"}
+    if st in ("absent", "tampered", "conflict") and info.get("ev", {}).get("state") == "valid":
+        unlink_regular_if_exists(info["ev"]["path"])
+    if st in ("missing_dir", "absent"):
+        return {"dir": workdir, "installed": False, "changed": False, "message": "目录不存在，无需移除" if st == "missing_dir" else "未安装，无需移除"}
+    return {"dir": workdir, "installed": False, "changed": False, "message": retained_msg(info, past=True)}
 
 def apply_setup(op: str, dirs: list[str], infos: list[dict], host_id: str, program: str) -> list[dict]:
     items, done = [], set()
     payload = native_config(host_id, program)[1] if op == "install" else b""
+    digest = sha256_digest(payload) if op == "install" else ""
     for workdir, info in zip(dirs, infos):
         canon, st = os.path.realpath(workdir), info["state"]
         if op == "install":
             if st == "installed" or canon in done:
+                done.add(canon)
                 items.append({"dir": workdir, "installed": True, "changed": False, "message": "已安装，无需改动"})
             else:
-                atomic_write_bytes(Path(workdir) / CONFIG_FILE_REL, payload)
+                items.append(apply_install_one(workdir, info, host_id, program, payload, digest))
                 done.add(canon)
-                msg = f"已更新 {CONFIG_FILE_REL}" if st == "drifted" else f"已安装 {CONFIG_FILE_REL}"
-                items.append({"dir": workdir, "installed": True, "changed": True, "message": msg})
-        elif st in ("installed", "drifted") and canon not in done:
-            cfg_path = Path(workdir) / CONFIG_FILE_REL
-            if os.path.lexists(cfg_path):
-                cfg_path.unlink()
-            cfg_dir = Path(workdir) / CONFIG_DIR_REL
-            if cfg_dir.is_dir() and not cfg_dir.is_symlink():
-                try:
-                    cfg_dir.rmdir()
-                except OSError:
-                    pass
-            done.add(canon)
-            items.append({"dir": workdir, "installed": False, "changed": True, "message": f"已移除 {CONFIG_FILE_REL}"})
+        elif canon in done:
+            items.append({"dir": workdir, "installed": False, "changed": False, "message": "已处理，无需重复移除"})
         else:
-            msg = f"已保留非独占文件：{info['reason']}" if st == "conflict" else ("目录不存在，无需移除" if st == "missing_dir" else "未安装，无需移除")
-            items.append({"dir": workdir, "installed": False, "changed": False, "message": msg})
-    sync_excludes(dirs, removing=(op == "remove"))
+            items.append(apply_remove_one(workdir, info, host_id, program))
+            done.add(canon)
+    sync_excludes(dirs, infos, removing=(op == "remove"), host_id=host_id)
     return items
-
 
 def cmd_setup(args: list[str], host_id: str) -> int:
     if args:
@@ -248,16 +494,24 @@ def cmd_setup(args: list[str], host_id: str) -> int:
     op, dirs, program = validated
     infos = [inspect_dir(d, host_id, program) for d in dirs]
     if op in ("plan", "install", "check"):
-        for d, info in zip(dirs, infos):
-            if info["state"] == "missing_dir":
-                return setup_reply(host_id, False, f"{info['reason']}，请确认目录路径后重试", [])
-            if op in ("plan", "install") and info["state"] == "conflict":
-                return setup_reply(host_id, False, f"{d} 存在冲突：{info['reason']}；拒绝覆盖，请先备份或手动移走该文件", [])
+        problems = [
+            f"{d}：{info['reason']}" + (f"；{info['fix']}" if info.get("fix") else "")
+            for d, info in zip(dirs, infos) if info["state"] in BLOCKING_SETUP_STATES
+        ]
+        if problems:
+            return setup_reply(host_id, False, "；".join(problems), [])
     if op in ("plan", "check", "remove_plan"):
         items = [plan_item(d, info, op) for d, info in zip(dirs, infos)]
-        return setup_reply(host_id, True, f"{op} 完成（{len(items)} 个目录）", items)
-    items = apply_setup(op, dirs, infos, host_id, program)
-    return setup_reply(host_id, True, f"{'安装' if op == 'install' else '移除'}完成（{len(items)} 个目录）", items)
+        retained = sum(1 for info in infos if info["state"] not in ("installed", "drifted", "absent", "missing_dir"))
+        extra = f"；保留 {retained} 个无归属或异常目录" if op == "remove_plan" and retained else ""
+        return setup_reply(host_id, True, f"{op} 完成（{len(items)} 个目录{extra}）", items)
+    try:
+        items = apply_setup(op, dirs, infos, host_id, program)
+    except OSError as exc:
+        return setup_reply(host_id, False, f"执行 {op} 失败：{exc}", [])
+    retained = sum(1 for info in infos if info["state"] not in ("installed", "drifted", "absent", "missing_dir"))
+    extra = f"；已保留 {retained} 个无归属或异常目录" if op == "remove" and retained else ""
+    return setup_reply(host_id, True, f"{'安装' if op == 'install' else '移除'}完成（{len(items)} 个目录{extra}）", items)
 
 
 # --- Item 4: hook ---

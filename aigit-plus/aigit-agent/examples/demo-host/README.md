@@ -10,6 +10,7 @@
 | `smoke.py` | 指定 `--bin-dir` 运行隔离端到端 smoke 的脚本（临时仓库 + 隔离 HOME + 隔离 PATH） |
 | `test_demo_host.py` | 适配器 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
 | `test_demo_fastpath.py` | 普通 `before_tool` 零底座短路、异常事实、未知值与异常回复保全自测 |
+| `test_demo_ownership.py` | 同路径重建工作树、git dir 独立归属证据、旧无证据修复提示与 `info/exclude` 保护回归 |
 | `test_smoke.py` | 用临时 mock v1 二进制目录验证 `smoke.py` 自身逻辑与故障检测 |
 
 ## 显式登记与单命令装卸
@@ -36,11 +37,15 @@ aigit -C /tmp/my-repo setup --only agent --remove    # 卸载（不改用户的 
 aigit -C /tmp/my-repo setup --host demo --remove
 ```
 
-### 文件归属与私密配置保护
+### 文件归属、独立证据与私密配置保护
 
 - 仅声明 `"scopes": ["project"]`；收到 `scope: "global"` 时返回 `ok: false` 并以非零退出码拒绝。
-- 在每个工作目录仅写入独占文件 `.demo-host/aigit-agent.json`（原生 hook 命令指向登记的适配器绝对路径），并在 `<git-common-dir>/info/exclude` 维护独立的 `# aigit-agent-demo start/end` 精确忽略块 `/.demo-host/aigit-agent.json`，不忽略 `.demo-host/` 下用户自己的其他文件。
-- 遇到手改/混写、符号链接或已被 Git 跟踪的 `.demo-host/aigit-agent.json` 时，`plan`/`install` 拒绝覆盖，`remove_plan`/`remove` 保留原文件且不删除。
+- 在每个工作目录仅写入独占文件 `.demo-host/aigit-agent.json`（原生 hook 命令指向登记的适配器绝对路径），并在该工作树自己的 git 目录写入独立归属证据 `<worktree-git-dir>/aigit-agent-demo-owned.json`（绑定 `format: 1`、`host`、规范化 `worktree`、`git_dir`、`path`、`kind: "file"`、`program` 与 `sha256:` 内容摘要）。该证据随工作树删除一并消失，另建同路径工作树不会继承归属；适配器**不写入** `aigit-generated.json` 或 `aigit.generated`，不把文件交给 `aigit-disk`，确保 `aigit disk prune` 安全保留工作树。
+- 识别归属只认当前工作树 git 目录中的有效独立证据，**绝不按文件内容猜归属**：
+  - 遇到预存同内容文件、旧版无证据安装、安装后被篡改的配置、符号链接/非普通文件（配置、`.demo-host` 目录、证据文件或 `.git`）、已被 Git 跟踪的文件，以及损坏/未知格式/跨工作树复制/移位/宿主不匹配的证据时，`plan`、`install` 和 `check` 均以 `ok: false` 与非零码拒绝并给出可执行修复命令（核对无自定义内容后 `rm -f` 再 `aigit setup --host <id>`），避免与干净未安装状态（`check` 返回 `ok: true`、`installed: false`）混淆；
+  - `plan`、`check`、`remove_plan` 严格零写入（只读 git 命令均带 `--no-optional-locks`）；
+  - `remove_plan`/`remove` 只移除已证实归属的 `.demo-host/aigit-agent.json`（及空 `.demo-host` 和自身有效证据），对无证据旧文件、预置文件、篡改文件、链接与损坏证据一律原样保留并给出修复提示，不阻碍正常卸载与清理后重装。
+- 仅在 `<git-common-dir>/info/exclude` 维护独立的 `# aigit-agent-demo start/end` 精确忽略块 `/.demo-host/aigit-agent.json`：不改动块外用户规则或其他插件块；用户规则已覆盖、存在未闭合标记或 `info/exclude` 为符号链接时不改写；其它工作树存在当前可见的未归属同名文件时不新增忽略；卸载时若任意工作树仍留有未跟踪 `.demo-host/aigit-agent.json` 则保守保留该块，避免把原被忽略文件暴露给 Git。
 
 ## 子命令与模拟原生输入
 
@@ -119,9 +124,10 @@ printf '{"version":1,"id":"demo","session":"demo-s1","dir":"/tmp/wt1","address":
 ## 运行自测与真实 Smoke
 
 ```sh
-# 1. 协议与快速路径自测（不依赖 Rust 构建）
+# 1. 协议、归属保护与快速路径自测（不依赖 Rust 构建）
 python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_host.py -v
 python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_fastpath.py -v
+python3 aigit-plus/aigit-agent/examples/demo-host/test_demo_ownership.py -v
 python3 aigit-plus/aigit-agent/examples/demo-host/test_smoke.py -v
 
 # 2. 运行端到端测试
@@ -129,4 +135,4 @@ python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py \
   --bin-dir /path/to/target/debug --json
 ```
 
-`smoke.py` 会在临时目录中建立隔离仓库、工作目录、隔离 `HOME` 与临时收件箱，并用仅含 `git`/`python3`/`sh`/`env` 的最小 `PATH` 隔离真实宿主，完整演练：预演 → 两次安装 → 检查 → 接入工作目录 → 会话与普通 `BeforeTool` 零进程短路 → 后台/异常 `BeforeTool` 占位与整文件 `write` 送达 → 模拟编辑与不能交时机 → `ack` 与断开丢回执 → 空闲反向 `wake` → 移除单家并保护用户文件与登记。
+`smoke.py` 会在临时目录中建立隔离仓库、工作目录、隔离 `HOME` 与临时收件箱，并用仅含 `git`/`python3`/`sh`/`env` 的最小 `PATH` 隔离真实宿主，完整演练：预演 → 两次安装 → 检查 → 接入工作目录 → 会话与普通 `BeforeTool` 零进程短路 → 后台/异常 `BeforeTool` 占位与整文件 `write` 送达 → 模拟编辑与不能交时机 → `ack` 与断开丢回执 → 空闲反向 `wake` → 移除单家并验证同路径重建工作树预置同内容配置保护、不写入 `aigit-generated.json` 与重装恢复。
