@@ -13,6 +13,7 @@ use std::path::Path;
 
 const CLAUDE: &str = include_str!("common/claude.py");
 const SETTINGS: &str = ".claude/settings.json";
+const MARKETS: &str = ".claude/plugins/known_marketplaces.json";
 const MIXED: &str = r#"{"enabledPlugins":{"aigit-agent@aigit":true,"other@mkt":true},"permissions":{"allow":["Read"]}}"#;
 
 fn actions(bin: &Path) -> Vec<Value> {
@@ -30,6 +31,75 @@ fn claude(report: &Value) -> &Value {
         .iter()
         .find(|h| h["name"] == "claude")
         .unwrap()
+}
+
+fn market_at(path: &Path) -> String {
+    json!({"aigit": {"source": {"source":"directory", "path":path}}}).to_string()
+}
+
+#[test]
+fn foreign_market_is_neither_claimed_installed_nor_removed() {
+    let env = Env::new("claude-foreign-market");
+    let package = env.copy_host_package("claude");
+    env.write_bin("claude", CLAUDE);
+    env.repo.init_aigit();
+    let other = market_at(&env.repo.root.join("different/hosts/claude"));
+    env.repo.write(&env.repo.root, MARKETS, "{");
+    let preview = env.setup(&["--only", "agent", "--dry-run"]);
+    assert_eq!(step(&preview.json, "host:claude")["status"], "skip");
+    assert_eq!(env.repo.read(&env.repo.root, MARKETS), "{");
+    env.repo.write(&env.repo.root, MARKETS, &other);
+    for args in [
+        &["--only", "agent"][..],
+        &["--only", "agent", "--global"][..],
+    ] {
+        let install = env.setup(args);
+        assert_eq!(
+            step(&install.json, "host:claude")["status"],
+            "skip",
+            "{}",
+            install.out
+        );
+        assert!(actions(&env.repo.bin_dir).is_empty());
+    }
+    for dir in [&env.repo.root, &env.repo.repo] {
+        env.repo.write(dir, SETTINGS, MIXED);
+    }
+    for args in [&["--check"][..], &["--check", "--global"][..]] {
+        let report = env.setup(args);
+        let host = claude(&report.json);
+        assert_eq!(host["ok"], false, "{}", report.out);
+        assert!(host["problem"].as_str().unwrap().contains("市场"));
+    }
+    let remove = env.setup(&["--remove", "--global"]);
+    assert_eq!(remove.code, 0, "{}", remove.out);
+    assert!(actions(&env.repo.bin_dir).is_empty());
+    for dir in [&env.repo.root, &env.repo.repo] {
+        assert_eq!(env.repo.read(dir, SETTINGS), MIXED);
+    }
+    assert_eq!(env.repo.read(&env.repo.root, MARKETS), other);
+    env.repo
+        .write(&env.repo.root, MARKETS, &market_at(&package));
+    assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], true);
+}
+
+#[test]
+fn project_market_cannot_authorize_removing_an_unrelated_package() {
+    let env = Env::new("claude-project-market");
+    env.copy_host_package("claude");
+    env.write_bin("claude", CLAUDE);
+    env.repo.init_aigit();
+    let mut cfg: Value = serde_json::from_str(MIXED).unwrap();
+    cfg["extraKnownMarketplaces"] =
+        json!({"aigit":{"source":{"source":"github","repo":"example/other"}}});
+    let saved = cfg.to_string();
+    env.repo.write(&env.repo.repo, SETTINGS, &saved);
+    let install = env.setup(&["--only", "agent"]);
+    assert_eq!(install.code, 0, "{}", install.out);
+    assert_eq!(claude(&env.setup(&["--check"]).json)["ok"], false);
+    assert_eq!(env.setup(&["--remove"]).code, 0);
+    assert_eq!(env.repo.read(&env.repo.repo, SETTINGS), saved);
+    assert!(actions(&env.repo.bin_dir).is_empty());
 }
 
 #[test]
@@ -271,6 +341,7 @@ fn marketplace_argument_follows_current_through_upgrade_and_rollback() {
         ])
     );
     let market = Path::new(calls[0][4].as_str().unwrap());
+    env.repo.write(&env.repo.root, MARKETS, &market_at(market));
     assert_eq!(market, current.join("hosts/claude"));
     for dir in [&env.v2_bin, &env.v1_bin, &env.v2_bin] {
         fs::remove_file(&current).unwrap();
@@ -288,6 +359,14 @@ fn marketplace_argument_follows_current_through_upgrade_and_rollback() {
             dir.parent().unwrap().join("hosts/claude")
         );
     }
+    // A previous release path is usable only while its native entry still matches.
+    let old = env.v1_bin.parent().unwrap().join("hosts/claude");
+    env.repo.write(&env.repo.root, MARKETS, &market_at(&old));
+    let check = || env.run_aigit(&bin, &env.repo.repo, &["setup", "--check", "--json"]);
+    assert_eq!(claude(&check().json)["ok"], true);
+    fs::write(old.join("hooks/hooks.json"), "{}").unwrap();
+    assert_eq!(claude(&check().json)["ok"], false);
+    env.repo.write(&env.repo.root, MARKETS, &market_at(market));
     fs::rename(env.v1_bin.parent().unwrap(), env.repo.root.join("retired")).unwrap();
     assert!(market.join(".claude-plugin/marketplace.json").is_file());
     assert!(actions(&bin).is_empty());

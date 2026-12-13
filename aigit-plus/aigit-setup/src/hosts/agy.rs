@@ -102,7 +102,7 @@ impl AgyGlobal {
             searched_packages: self.searched_packages.clone(),
             project_installed,
             project_outdated,
-            project_disabled: false,
+            protection: None,
             local_installed: false,
             global_installed: self.global_installed,
             global_disabled: self.global_disabled,

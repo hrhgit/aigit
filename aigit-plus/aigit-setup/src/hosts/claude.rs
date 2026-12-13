@@ -6,7 +6,7 @@
 //! - 全局（`--global`）：`claude plugin install aigit-agent --marketplace <pkg> --scope user`
 //!   写入 `~/.claude/settings.json`。
 
-use super::{Host, HostInspection, format_host_failure, run_host_cmd};
+use super::{Host, HostInspection, Protection, format_host_failure, run_host_cmd};
 use crate::owned;
 use crate::{Error, Result, platform};
 use serde_json::Value;
@@ -54,6 +54,7 @@ pub(crate) struct ClaudeGlobal {
     affects_global: Vec<String>,
     list: Option<ClaudeList>,
     user_enabled: Option<bool>,
+    preserve_market: bool,
 }
 
 /// 缺少作用域的条目不能作为卸载依据。没有 projectPath 时再核对对应层的配置。
@@ -99,9 +100,14 @@ impl ClaudeGlobal {
         } else {
             None
         };
-        let user_enabled = config_dir
+        let user = config_dir
             .as_ref()
-            .and_then(|d| setting(&d.join("settings.json")));
+            .map(|d| read_config(&d.join("settings.json")))
+            .unwrap_or_default();
+        let preserve_market = config_dir.as_ref().is_some_and(|dir| {
+            let known = read_config(&dir.join("plugins/known_marketplaces.json"));
+            other_market(&known, package.as_deref()) || preserve_config(&user, package.as_deref())
+        });
 
         Self {
             program,
@@ -110,7 +116,8 @@ impl ClaudeGlobal {
             known_marketplaces,
             affects_global,
             list,
-            user_enabled,
+            user_enabled: enabled(&user),
+            preserve_market,
         }
     }
 
@@ -126,20 +133,45 @@ impl ClaudeGlobal {
             affects_project.push(mp.clone());
         }
 
-        let project = repo_root.and_then(|dir| setting(&dir.join(PROJECT_SETTINGS)));
-        let local = repo_root.and_then(|dir| setting(&dir.join(".claude/settings.local.json")));
+        let config = |path: &str| {
+            repo_root
+                .map(|dir| read_config(&dir.join(path)))
+                .unwrap_or_else(|| Value::Object(Default::default()))
+        };
+        let project = config(PROJECT_SETTINGS);
+        let local = config(".claude/settings.local.json");
+        let foreign = self.preserve_market
+            || [&project, &local]
+                .iter()
+                .any(|v| preserve_config(v, self.package.as_deref()));
+        let (project, local) = (enabled(&project), enabled(&local));
+        let protection = if foreign {
+            Some(Protection {
+                includes_global: self.preserve_market,
+                problem: "无法核实 Claude 配置或同名 aigit 市场来源，保留原设置",
+                hint: "请核对 Claude 的 plugins/known_marketplaces.json 和各层 extraKnownMarketplaces 中 aigit 的来源",
+            })
+        } else if local.or(project) == Some(false) {
+            Some(Protection {
+                includes_global: false,
+                problem: "目录内已停用 hook，保留原设置",
+                hint: "如需启用，请核对相应目录的 .claude/settings.local.json 和 .claude/settings.json 中的 enabledPlugins",
+            })
+        } else {
+            None
+        };
         let status = self.status_for(repo_root, project, local);
         HostInspection {
             host: Host::Claude,
             program: self.program.clone(),
             package: self.package.clone(),
             searched_packages: self.searched_packages.clone(),
-            project_installed: status.project_installed,
+            project_installed: !foreign && status.project_installed,
             project_outdated: false,
-            project_disabled: local.or(project) == Some(false),
-            local_installed: status.local_installed,
-            global_installed: status.global_installed,
-            global_disabled: status.global_disabled,
+            protection,
+            local_installed: !foreign && status.local_installed,
+            global_installed: !self.preserve_market && status.global_installed,
+            global_disabled: !self.preserve_market && status.global_disabled,
             dsh_installed_profiles: Vec::new(),
             dsh_missing_profiles: Vec::new(),
             affects_project,
@@ -217,14 +249,14 @@ fn build_global_affects(config_dir: Option<&Path>) -> (Option<String>, Vec<Strin
 /// 使真实 Claude CLI 一次返回的全部已登记项目条目都带 `enabled: true`。
 fn pick_query_dir<'a>(workdirs: &'a [PathBuf], fallback_dir: Option<&'a Path>) -> Option<&'a Path> {
     if let Some(d) = workdirs.iter().find(|d| {
-        setting(&d.join(PROJECT_SETTINGS)) == Some(true)
+        enabled(&read_config(&d.join(PROJECT_SETTINGS))) == Some(true)
             && !d.join(".claude/settings.local.json").exists()
     }) {
         return Some(d.as_path());
     }
     if let Some(d) = workdirs
         .iter()
-        .find(|d| setting(&d.join(PROJECT_SETTINGS)) == Some(true))
+        .find(|d| enabled(&read_config(&d.join(PROJECT_SETTINGS))) == Some(true))
     {
         return Some(d.as_path());
     }
@@ -307,8 +339,82 @@ fn entry_id(entry: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn setting(path: &Path) -> Option<bool> {
-    let data: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+fn read_config(path: &Path) -> Value {
+    // 不存在允许初装。已有但读不懂的配置不能按空白配置处理。
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Value::Object(Default::default());
+        }
+        Ok(meta) if meta.is_file() => {}
+        _ => return Value::Null,
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn preserve_config(settings: &Value, package: Option<&Path>) -> bool {
+    !settings.is_object()
+        || settings
+            .get("extraKnownMarketplaces")
+            .is_some_and(|markets| other_market(markets, package))
+}
+
+/// 市场名相同不能说明是同一份包。只认能解析到本次宿主包目录的本地来源。
+/// `installPath` 可能是宿主自己的缓存目录，不能拿来判断市场来源。
+fn other_market(markets: &Value, package: Option<&Path>) -> bool {
+    let Some(market) = markets.get("aigit") else {
+        return !markets.is_object();
+    };
+    let source = &market["source"];
+    let path = source["path"].as_str().map(Path::new);
+    !(source["source"] == "directory"
+        && path
+            .zip(package)
+            .is_some_and(|(p, pkg)| p.is_absolute() && same_package(p, pkg)))
+}
+
+fn same_package(source: &Path, package: &Path) -> bool {
+    if platform::same_path(source, package) {
+        return true;
+    }
+    // 旧安装会登记已展开的版本目录。只接受同一安装根下、原生入口完全一致的发行包。
+    fn release(path: &Path) -> Option<PathBuf> {
+        let dir = path.canonicalize().ok()?;
+        let root = dir.parent()?.parent()?;
+        if !dir.ends_with("hosts/claude")
+            || aigit_plugin_kit::platform::find_in_dir(&root.join("bin"), "aigit-setup").is_none()
+        {
+            return None;
+        }
+        Some(dir)
+    }
+    let (Some(old), Some(new)) = (release(source), release(package)) else {
+        return false;
+    };
+    let root = |dir: &Path| dir.ancestors().nth(3).map(Path::to_path_buf);
+    if root(&old) != root(&new) {
+        return false;
+    }
+    [
+        ".claude-plugin/marketplace.json",
+        ".claude-plugin/plugin.json",
+        "hooks/hooks.json",
+    ]
+    .iter()
+    .all(|rel| {
+        let path = old.join(rel);
+        aigit_plugin_kit::owned::parents_real(&old, rel)
+            && path.symlink_metadata().is_ok_and(|m| m.is_file())
+            && std::fs::read(new.join(rel)).is_ok_and(|bytes| {
+                path.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
+                    && std::fs::read(path).is_ok_and(|old_bytes| old_bytes == bytes)
+            })
+    })
+}
+
+fn enabled(data: &Value) -> Option<bool> {
     let enabled = data["enabledPlugins"].as_object()?;
     enabled
         .get(PLUGIN_ID)

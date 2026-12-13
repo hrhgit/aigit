@@ -57,7 +57,7 @@ pub fn inspect(
         searched_packages,
         project_installed: false,
         project_outdated: false,
-        project_disabled: false,
+        protection: None,
         local_installed: false,
         global_installed,
         global_disabled: false,

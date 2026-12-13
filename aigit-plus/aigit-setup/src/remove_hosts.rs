@@ -131,6 +131,15 @@ fn make_host_remove_step(
             note,
         );
     }
+    if let Some(p) = insp.protected(global) {
+        return skip_remove(
+            step_id,
+            "host_uninstall",
+            target_label,
+            insp.remove_command_label(global),
+            p.problem,
+        );
+    }
     let should_remove = if global {
         insp.global_installed || insp.global_disabled || !insp.dsh_installed_profiles.is_empty()
     } else {

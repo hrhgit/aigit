@@ -188,7 +188,8 @@ if sub1 == "plugin" and sub2 == "install":
     target.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
     mp = cfg_dir / "plugins" / "known_marketplaces.json"
     mp.parent.mkdir(parents=True, exist_ok=True)
-    mp.write_text('{"aigit":{"source":"local"}}\n', encoding="utf-8")
+    package = args[args.index("--marketplace") + 1]
+    mp.write_text(json.dumps({"aigit": {"source": {"source": "directory", "path": package}}}) + "\n", encoding="utf-8")
     sys.stdout.write(json.dumps({"command": "install", "outcome": "ok", "scope": scope}) + "\n")
     sys.exit(0)
 

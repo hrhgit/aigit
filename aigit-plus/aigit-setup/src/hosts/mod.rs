@@ -14,6 +14,14 @@ use aigit_plugin_kit::{aigit, git};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// 已有配置要求保留。宿主解释原因，所有入口按同一范围跳过写入。
+#[derive(Debug, Clone, Copy)]
+pub struct Protection {
+    pub includes_global: bool,
+    pub problem: &'static str,
+    pub hint: &'static str,
+}
+
 /// 单个宿主的只读探测结果。
 #[derive(Debug, Clone)]
 pub struct HostInspection {
@@ -23,8 +31,7 @@ pub struct HostInspection {
     pub searched_packages: Vec<PathBuf>,
     pub project_installed: bool,
     pub project_outdated: bool,
-    /// 目录内显式停用优先于全局设置。重装也应保留这个选择。
-    pub project_disabled: bool,
+    pub protection: Option<Protection>,
     pub local_installed: bool,
     pub global_installed: bool,
     pub global_disabled: bool,
@@ -36,6 +43,10 @@ pub struct HostInspection {
 }
 
 impl HostInspection {
+    pub fn protected(&self, global: bool) -> Option<Protection> {
+        self.protection.filter(|p| !global || p.includes_global)
+    }
+
     /// 目标作用域下是否已装好（且无过期文件）。
     /// 非 `--global` 时，支持项目级的宿主若已经装在用户全局（且仓库内无过期副本），也算就绪。
     pub fn is_ready(&self, global: bool) -> bool {
@@ -44,8 +55,8 @@ impl HostInspection {
 
     /// 预演、重跑和新目录自动接入共用同一判断。停用时跳过写入，但检查仍报告未接通。
     pub fn skip_install(&self, global: bool) -> Option<&'static str> {
-        if !global && self.project_disabled {
-            return Some("本目录已明确停用，保留原设置");
+        if let Some(p) = self.protected(global) {
+            return Some(p.problem);
         }
         self.is_ready(global)
             .then(|| match self.active_scope(global) {
@@ -57,10 +68,10 @@ impl HostInspection {
 
     /// 供 `--check` 报告当前已经生效的作用域。
     pub fn active_scope(&self, global: bool) -> Option<&'static str> {
+        if self.protected(global).is_some() {
+            return None;
+        }
         if !global && self.host.supports_project() {
-            if self.project_disabled {
-                return None;
-            }
             if self.local_installed {
                 return Some("local");
             }

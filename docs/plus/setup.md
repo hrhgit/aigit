@@ -59,6 +59,8 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 Claude Code 在每个工作目录依次看 `.claude/settings.local.json`、`.claude/settings.json` 和用户配置。目录内显式停用时，重装和新目录自动接入保留原设置，`--check` 点出停用的目录。`--check --global` 单独核对用户范围。已接通的 `local` 无需再装一份 `project`。列表项缺 `scope` 或 `enabled` 时不能据此卸载，缺项目路径时只用对应层的配置核对。`--remove` 不卸载 `local`。
 
+Claude 的 `plugins/known_marketplaces.json` 或各层 `extraKnownMarketplaces` 已登记同名 `aigit` 市场时，核对其本地目录是否指向本次找到的 `hosts/claude`。按实际目录比较，允许 `current` 链接。旧登记直接指向版本目录时，还需在同一安装根下找到两版安装程序，且市场、插件和 hook 三份清单逐字节相同。来源不符或配置不可读时，跳过受影响范围的安装和卸载，`--check` 给出核对提示。宿主列表的 `installPath` 可能指向缓存，不能用它认领市场。
+
 全局启用必须显式加 `--global`，执行前在终端明示将改动的文件。
 
 | 宿主 | 默认（本仓库） | `--global`（用户全局） |

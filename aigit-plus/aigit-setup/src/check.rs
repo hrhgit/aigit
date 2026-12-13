@@ -411,8 +411,6 @@ fn active_scopes(inspections: &[HostInspection]) -> Vec<&'static str> {
     .collect()
 }
 
-const DISABLED_HINT: &str = "如需启用，请核对相应目录的 .claude/settings.local.json 和 .claude/settings.json 中的 enabledPlugins";
-
 fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: bool) -> HostCheck {
     let host = probed.single.host;
     if global || !host.supports_project() || workdirs.is_empty() {
@@ -421,13 +419,18 @@ fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: 
     let mut dirs = Vec::with_capacity(workdirs.len());
     let mut missing = Vec::new();
     let mut outdated_dirs = Vec::new();
-    let mut disabled_dirs = Vec::new();
+    let mut protected = std::collections::BTreeMap::new();
+    let mut missing_all = Vec::new();
     for (dir, insp) in workdirs.iter().zip(&probed.per_dir) {
         let ready = insp.is_ready(false);
         let dir_str = dir.display().to_string();
         if !ready {
-            if insp.project_disabled {
-                disabled_dirs.push(dir_str.clone());
+            missing_all.push(dir_str.clone());
+            if let Some(p) = insp.protected(false) {
+                protected
+                    .entry((p.problem, p.hint))
+                    .or_insert_with(Vec::new)
+                    .push(dir_str.clone());
             } else if insp.project_outdated {
                 outdated_dirs.push(dir_str.clone());
             } else {
@@ -443,9 +446,6 @@ fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: 
         });
     }
     let insp = &probed.per_dir[0];
-    let mut missing_all = missing.clone();
-    missing_all.extend(outdated_dirs.iter().cloned());
-    missing_all.extend(disabled_dirs.iter().cloned());
     if workdirs.len() == 1 {
         return build_host_check(insp, false, dirs, missing_all);
     }
@@ -467,13 +467,15 @@ fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: 
         if !outdated_dirs.is_empty() {
             parts.push(format!("插件包版本不一致：{}", outdated_dirs.join("、")));
         }
-        let hint = if disabled_dirs.is_empty() {
-            "运行 aigit setup 补齐"
-        } else {
-            parts.push(format!("目录内已停用：{}", disabled_dirs.join("、")));
-            DISABLED_HINT
-        };
-        (Some(parts.join("；")), Some(hint.into()))
+        let mut hints = Vec::new();
+        if !parts.is_empty() {
+            hints.push("运行 aigit setup 补齐");
+        }
+        for ((problem, hint), dirs) in protected {
+            parts.push(format!("{problem}：{}", dirs.join("、")));
+            hints.push(hint);
+        }
+        (Some(parts.join("；")), Some(hints.join("；")))
     };
     HostCheck {
         name: insp.host.as_str().into(),
@@ -562,7 +564,9 @@ fn build_host_check(
     let name = insp.host.as_str().to_string();
     let scope = insp.active_scope(global).map(str::to_string);
     let installed = scope.is_some();
-    let (ok, note, problem, hint) = if global {
+    let (ok, note, problem, hint) = if let Some(p) = insp.protected(global) {
+        (false, None, Some(p.problem.into()), Some(p.hint.into()))
+    } else if global {
         if insp.is_ready(true) {
             (true, insp.note.clone(), None, None)
         } else if insp.global_disabled {
@@ -583,13 +587,6 @@ fn build_host_check(
     } else if insp.host.supports_project() {
         if insp.is_ready(false) {
             (true, None, None, None)
-        } else if insp.project_disabled {
-            (
-                false,
-                None,
-                Some("本目录已停用 hook".into()),
-                Some(DISABLED_HINT.into()),
-            )
         } else if insp.project_outdated {
             (
                 false,
