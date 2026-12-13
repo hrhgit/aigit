@@ -7,7 +7,7 @@ use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
-use super::hook_land::maybe_land_after_tool;
+use super::landing;
 use super::looklog;
 use super::note::agent_of;
 use super::record;
@@ -42,7 +42,6 @@ fn need_seen_for_after_tool(
     step: &record::Step,
 ) -> bool {
     !reads.is_empty()
-        || state.landing.pending.is_some()
         || !read_ranges.is_empty()
         || !step.files.is_empty()
         || state.inbox.stirred.is_some()
@@ -50,10 +49,9 @@ fn need_seen_for_after_tool(
             .snapshot
             .as_ref()
             .is_some_and(|s| needs_seen_for_refresh(state, s))
-        || (!step.touched
-            && !state.landing.batch.is_empty()
-            && state.landing.idle_steps.saturating_add(1)
-                >= Config::load_for(&call.place).idle_steps)
+        || landing::needs_seen_after_tool(state, step.touched, || {
+            Config::load_for(&call.place).idle_steps
+        })
 }
 
 fn collect_reads(call: &Call, tool: &Tool) -> (Vec<String>, Vec<(String, usize, usize)>) {
@@ -127,7 +125,7 @@ pub(super) fn after_tool(
     let observed_head = head
         .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
         .or_else(|| fast_head.clone());
-    let commit_boundary = maybe_land_after_tool(
+    let commit_boundary = landing::after_tool(
         call,
         locked,
         &actor,

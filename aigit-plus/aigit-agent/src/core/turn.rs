@@ -10,16 +10,15 @@ use super::config::Config;
 use super::conflict;
 use super::deliver::{hand_over, refresh};
 use super::hold;
-use super::hook::{Call, confirm_wait, land_now, may_land, record_agent_head};
+use super::hook::{Call, confirm_wait, record_agent_head};
+use super::landing::{self, SettleAt};
 use super::note::{CORE, MAIN, Note, mains};
-use super::outcome::{self, SettleAt};
 use super::premise::Wait;
 use super::record;
 use super::run::now;
 use super::snapshot::{LandingView, Snapshot};
 use super::state::{DirState, IdleState, Locked};
-use super::timing::Landing;
-use super::turn_wait::{main_after_landing, settle_boundary, wait_confirmed, wait_for_landing};
+use super::turn_wait::{main_after_landing, wait_confirmed, wait_for_landing};
 use crate::contract::{Reply, TurnDisposition, TurnEnd};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +69,7 @@ impl TurnPlan {
 /// every `Lead` turn end asks to land regardless of settled/failed status,
 /// while host facts still govern holds, idle state, and continuation. The
 /// holds are updated first, so a background task still open after them keeps
-/// this turn end from landing (`hook_land::land_version`).
+/// this turn end from landing (`landing::decide::land_version`).
 fn decide_turn(input: TurnInput) -> TurnPlan {
     let holds = match input.host_bg {
         Some(true) => HoldAction::ConfirmBackground,
@@ -209,17 +208,17 @@ fn settle_helper_owned_rejection(call: &Call, state: &mut DirState, agent: &str)
         return;
     };
     let view = Snapshot::from(&raw).landing_view();
-    let Some(entry) = outcome::active_rejection(&view) else {
+    let Some(entry) = landing::active_rejection(&view) else {
         return;
     };
     if entry.is_infra() {
         return;
     }
-    let Some(files) = outcome::prefetch_failure_files(&call.place, &view) else {
+    let Some(files) = landing::prefetch_failure_files(&call.place, &view) else {
         return;
     };
     if state.owner_of(&files).as_deref() == Some(agent) {
-        outcome::settle_precomputed(state, &view, Some(&files), SettleAt::Boundary);
+        landing::settle_precomputed(state, &view, Some(&files), SettleAt::Boundary);
     }
 }
 
@@ -237,7 +236,7 @@ fn finish_lead<'a>(
     let sub_ending = is_subagent && call.event.is_subagent_end();
     let confirmed_idle = matches!(plan.idle, IdleMark::Idle { confirmed: true });
     if confirmed_idle {
-        locked.state.landing.check_starts.clear();
+        landing::on_confirmed_idle(&mut locked.state);
     }
 
     let snap_session = locked.state.session.id.clone();
@@ -259,11 +258,11 @@ fn finish_lead<'a>(
         };
     } else {
         if let Some(view) = settle_view {
-            settle_boundary(call, &mut locked.state, &view, true);
+            landing::settle_boundary(&mut locked.state, &call.place, &view, true);
         }
         main_after_landing(&call.place, &mut locked.state);
     }
-    super::landing_request::report_boundary(&mut locked.state);
+    landing::report_boundary(&mut locked.state);
 
     if confirmed_idle {
         if is_subagent {
@@ -403,7 +402,7 @@ fn finalize_turn_state(
         && state.inbox.notes.iter().any(|w| {
             w.todo
                 && !w.finished()
-                && !outcome::is_suppressed_by_main_conflict(state, w)
+                && !landing::is_suppressed_by_main_conflict(state, w)
                 && mains(w.owner.as_deref())
         });
     match plan.idle {
@@ -452,37 +451,13 @@ fn publish_and_land_at_turn_end(
     };
     let mut snap = Snapshot::from(&out);
     refresh(state, &call.place, &call.aigit, &snap);
-    let active_in_kernel = snap
-        .last_entry
-        .as_ref()
-        .filter(|e| e.kind == "land" && e.is_active() && snap.version.as_ref() == Some(&e.version))
-        .map(|e| e.entry);
-    let allowed = may_land(actor, call.event);
-    let (asked, skip_settle) = if plan.land && allowed && snap.version.is_some() {
-        match land_now(call, locked, &mut snap) {
-            Landing::Asked(entry) => (Some(entry), false),
-            Landing::Nothing | Landing::CheckFailed => (active_in_kernel, false),
-            Landing::SameAsMain | Landing::Held | Landing::Unconfirmed => (None, true),
-            Landing::Done | Landing::Refused | Landing::MissedLanding | Landing::Blocked => {
-                (None, false)
-            }
-        }
-    } else if plan.can_continue {
-        (active_in_kernel, false)
-    } else {
-        (None, false)
-    };
-    let settle_view = if asked.is_none() && !skip_settle {
-        Some(snap.landing_view())
-    } else {
-        None
-    };
+    let landed = landing::at_turn_end(call, locked, actor, &mut snap, plan.land, plan.can_continue);
 
     let state = &mut locked.state;
     record::observe(state, &snap, snap.head.clone());
     let final_head = state.repo.head.clone().or_else(|| call.place.head_fast());
     record_agent_head(state, actor_id, final_head.as_deref());
-    (asked, settle_view, None)
+    (landed.wait_entry, landed.settle_view, None)
 }
 
 #[cfg(test)]

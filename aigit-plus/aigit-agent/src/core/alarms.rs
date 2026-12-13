@@ -6,8 +6,8 @@
 //! state (`land_env` from `LandingView::last_entry` when `detail.infra == true`),
 //! and session/change state (`session_ended`, `waiting`, `unlanded`).
 
+use super::landing;
 use super::note::{CORE, Note};
-use super::outcome;
 use super::snapshot::LandingView;
 use super::state::DirState;
 use super::texts;
@@ -37,9 +37,9 @@ fn is_active_alarm_todo(
     w.todo
         && !w.finished()
         && !super::reverted::is_note(w)
-        && !outcome::is_stale_landing_note(w, view)
+        && !landing::is_stale_landing_note(w, view)
         && !super::deliver::is_stale_publish_failed(w, publish_settled)
-        && !outcome::is_suppressed_by_main_conflict(state, w)
+        && !landing::is_suppressed_by_main_conflict(state, w)
 }
 
 /// Compute all currently active alarms for `state` at timestamp `at`.
@@ -63,8 +63,8 @@ pub fn compute(
         });
     }
 
-    if let Some(entry) = view.and_then(outcome::active_env_fault) {
-        let shown = outcome::why_entry(entry);
+    if let Some(entry) = view.and_then(landing::active_env_fault) {
+        let shown = landing::why_entry(entry);
         out.push(ComputedAlarm {
             kind: "land_env",
             text: texts::alarm_land_env(&shown),

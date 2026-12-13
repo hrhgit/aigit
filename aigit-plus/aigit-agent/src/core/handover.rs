@@ -55,7 +55,7 @@ fn pick(
             || w.finished()
             || !mine(w.owner.as_deref())
             || w.in_flight(at)
-            || super::outcome::is_suppressed_by_main_conflict(state, w)
+            || super::landing::is_suppressed_by_main_conflict(state, w)
             || state.is_unconfirmed(w, wait, at)
         {
             continue;
@@ -190,7 +190,7 @@ pub fn mark_due_next_turn(
 ) {
     let has_main_conflict = state.repo.main_conflict.is_some();
     for w in &mut state.inbox.notes {
-        let suppressed = has_main_conflict && super::outcome::is_conflict_land_failed(w);
+        let suppressed = has_main_conflict && super::landing::is_conflict_land_failed(w);
         if w.todo && !w.finished() && !suppressed && mine(w.owner.as_deref()) && !background {
             w.due_next_turn = true;
         }

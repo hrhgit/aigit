@@ -451,7 +451,7 @@ impl DirState {
             }
         });
         self.session.clear_on_end(at);
-        self.landing.check_starts.clear();
+        super::landing::on_session_reset(self);
     }
 }
 

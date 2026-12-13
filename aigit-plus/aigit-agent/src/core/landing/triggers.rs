@@ -1,39 +1,42 @@
 //! Unified landing gate (`may_land`), after-tool triggers (clean commit,
-//! passing check, Signal 4 new area, Signal 5 idle steps), and unified landing
-//! message resolution (#97).
+//! passing check, Signal 4 new area, Signal 5 idle steps), task-update
+//! deferred landing, and turn-end landing coordination.
 //!
 //! All six landing triggers (commit, turn end, passing check, new area, idle
 //! steps, plus any unblocked retry when main moves) share `may_land` and
-//! `land_version` -> `timing::land`. While a background task is open in the
-//! directory (`hold::has_open_task`) nothing lands; a check that passed then
+//! `decide::land_version` -> `decide::land`. While a background task is open in
+//! the directory (`hold::has_open_task`) nothing lands; a check that passed then
 //! lands when the last open task ends.
 
-use super::agents::ActorRole;
-use super::area::{self, is_new_area};
-use super::check_cmd::{self, CheckRun};
-use super::config::Config;
-use super::deliver::refresh;
-use super::hold;
-use super::hook::Call;
-use super::landing_request;
-use super::note::{CORE, Note};
+use super::decide::{Landing, land_version, land_with_subject};
 use super::outcome;
-use super::record::{self, Step};
-use super::run::now;
-use super::snapshot::Snapshot;
-use super::state::{DirState, Locked};
-use super::texts;
-use super::timing::{self, Landing};
-use super::turn_wait::settle_boundary;
+use super::request;
+use super::state as landing_state;
 use crate::contract::{HookEvent, Moment, Tool};
+use crate::core::agents::ActorRole;
+use crate::core::area::{self, is_new_area};
+use crate::core::check_cmd::{self, CheckRun};
+use crate::core::config::Config;
+use crate::core::deliver::refresh;
+use crate::core::hold;
+use crate::core::hook::Call;
+use crate::core::note::CORE;
+use crate::core::record::{self, Step};
+use crate::core::run::now;
+use crate::core::snapshot::{LandingView, Snapshot};
+use crate::core::state::{DirState, Locked};
 
-/// Key of the once-only plain note hung when a failed check blocks auto-landing.
-pub const CHECK_FAILED_NOTE: &str = "check-failed";
+/// Turn-end landing outcome returned to `turn.rs` so turn-end orchestration
+/// does not match internal `Landing` variants or inspect queue entries directly.
+pub(in crate::core) struct TurnEndLanding {
+    pub(in crate::core) wait_entry: Option<i64>,
+    pub(in crate::core) settle_view: Option<LandingView>,
+}
 
 /// Single landing gate shared by every landing entry point (`AfterTool`,
 /// `TaskUpdate`, and `TurnEnd`): a shared-directory subagent (`Helper`) can
 /// never land anywhere.
-pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
+fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
     match actor {
         ActorRole::Helper(_) => false,
         ActorRole::Lead { .. } => matches!(
@@ -41,6 +44,48 @@ pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
             Moment::AfterTool | Moment::TaskUpdate { .. } | Moment::TurnEnd
         ),
     }
+}
+
+/// Evaluate turn-end landing once `turn.rs` has updated holds and published
+/// `snap`. Computes any active kernel entry to wait on from the post-landing
+/// snapshot so catch-up updates never leave a stale entry id.
+pub(in crate::core) fn at_turn_end(
+    call: &Call,
+    locked: &mut Locked,
+    actor: &ActorRole,
+    snap: &mut Snapshot,
+    should_land: bool,
+    can_continue: bool,
+) -> TurnEndLanding {
+    let allowed = may_land(actor, call.event);
+    let (wait_entry, skip_settle) = if should_land && allowed && snap.version.is_some() {
+        match land_with_subject(call, locked, snap, None, false) {
+            Landing::Asked(entry) => (Some(entry), false),
+            Landing::Nothing | Landing::CheckFailed => (active_entry_for_current(snap), false),
+            Landing::SameAsMain | Landing::Held | Landing::Unconfirmed => (None, true),
+            Landing::Done | Landing::Refused | Landing::Missed | Landing::Blocked => (None, false),
+        }
+    } else if can_continue {
+        (active_entry_for_current(snap), false)
+    } else {
+        (None, false)
+    };
+    let settle_view = if wait_entry.is_none() && !skip_settle {
+        Some(snap.landing_view())
+    } else {
+        None
+    };
+    TurnEndLanding {
+        wait_entry,
+        settle_view,
+    }
+}
+
+fn active_entry_for_current(snap: &Snapshot) -> Option<i64> {
+    snap.last_entry
+        .as_ref()
+        .filter(|e| e.kind == "land" && e.is_active() && snap.version.as_ref() == Some(&e.version))
+        .map(|e| e.entry)
 }
 
 /// Evaluate after-tool landing triggers:
@@ -53,7 +98,7 @@ pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
 ///
 /// Returns whether a clean commit boundary was handled on this tool call (W28).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn maybe_land_after_tool<'a>(
+pub(in crate::core) fn after_tool<'a>(
     call: &Call,
     locked: &mut Locked,
     actor: &ActorRole,
@@ -135,8 +180,7 @@ pub(super) fn maybe_land_after_tool<'a>(
         return settle_commit_boundary(call, state, land_snap, landing);
     }
 
-    if check_due {
-        land_checked_version(call, locked, snap);
+    if check_due && land_checked_version(call, locked, snap) {
         return false;
     }
 
@@ -180,26 +224,22 @@ fn update_check_outcome(
     }
     if tool.ok == Some(true) && step.snapshot.is_some() {
         for kind in &check.on_pass {
-            state.clear_check_kind(kind);
+            landing_state::clear_check_kind(state, kind);
         }
     }
     false
 }
 
-/// Land a pending `checked_version` when a `TaskUpdate` (`manage_task`) closes
-/// the directory's last open background task.
-pub(super) fn maybe_land_checked_on_task_update(
-    call: &Call,
-    locked: &mut Locked,
-    actor: &ActorRole,
-) {
+/// Land a pending `checked_version` (or resume an unconfirmed request) when a
+/// `TaskUpdate` (`manage_task`) closes the directory's last open background task.
+pub(in crate::core) fn on_task_update_freed(call: &Call, locked: &mut Locked, actor: &ActorRole) {
     if !may_land(actor, call.event) {
         return;
     }
     let mut snap = None;
-    if locked.state.landing.checked_version.is_some() {
-        land_checked_version(call, locked, &mut snap);
-    } else {
+    let handled = locked.state.landing.checked_version.is_some()
+        && land_checked_version(call, locked, &mut snap);
+    if !handled {
         resume_pending(call, locked, &mut snap);
     }
     if let Some(snap) = &snap {
@@ -207,15 +247,22 @@ pub(super) fn maybe_land_checked_on_task_update(
     }
 }
 
-fn land_checked_version(call: &Call, locked: &mut Locked, snap: &mut Option<Snapshot>) {
+/// Land `checked_version` if it still matches the current directory version.
+/// Clears stale `checked_version` when a newer version is observed, returning
+/// `false` so callers may fall through to pending recovery or idle landing.
+fn land_checked_version(call: &Call, locked: &mut Locked, snap: &mut Option<Snapshot>) -> bool {
     ensure_snapshot(call, &mut locked.state, snap);
-    if let Some(land_snap) = snap.as_mut()
-        && land_snap.version.is_some()
-        && land_snap.version == locked.state.landing.checked_version
-        && !land_with_subject(call, locked, land_snap, None, false).waits()
-    {
+    let Some(land_snap) = snap.as_mut() else {
+        return false;
+    };
+    if land_snap.version.is_none() || land_snap.version != locked.state.landing.checked_version {
+        locked.state.landing.checked_version = None;
+        return false;
+    }
+    if !land_with_subject(call, locked, land_snap, None, false).waits() {
         locked.state.landing.checked_version = None;
     }
+    true
 }
 
 fn should_land_new_area(state: &DirState, agent: &str, step: &Step) -> bool {
@@ -263,13 +310,13 @@ fn settle_commit_boundary(
     if landing == Landing::Held {
         return false;
     }
-    landing_request::report_boundary(state);
+    request::report_boundary(state);
     let view = land_snap.landing_view();
     if !matches!(
         landing,
         Landing::Asked(_) | Landing::SameAsMain | Landing::Unconfirmed
     ) {
-        settle_boundary(call, state, &view, true);
+        outcome::settle_boundary(state, &call.place, &view, true);
     }
     let has_main_conflict = state.repo.main_conflict.is_some();
     for w in &mut state.inbox.notes {
@@ -358,136 +405,6 @@ fn count_step(state: &mut DirState, agent: &str, step: &Step) {
     }
 }
 
-/// Ask to land the version of this moment (turn end). `snap` becomes the
-/// directory's status after following main when that had to come first.
-pub fn land_now(call: &Call, locked: &mut Locked, snap: &mut Snapshot) -> Landing {
-    land_with_subject(call, locked, snap, None, false)
-}
-
-fn land_with_subject(
-    call: &Call,
-    locked: &mut Locked,
-    snap: &mut Snapshot,
-    subject: Option<&str>,
-    allow_after_failed_check: bool,
-) -> Landing {
-    if hold::has_open_task(&locked.state, now()) {
-        return Landing::Held;
-    }
-    let Some(version) = snap.version.clone() else {
-        return Landing::Nothing;
-    };
-    land_version(
-        call,
-        locked,
-        snap,
-        &version,
-        subject,
-        allow_after_failed_check,
-    )
-}
-
-/// Ask to land `version`. A landing of this directory that it has not
-/// followed yet (`missed_landing`) is followed first (`publish --catch-up`);
-/// `snap` then becomes the status after following, so callers record the new
-/// `HEAD` and version instead of the ones from before. Only the directory's own
-/// landing still not followed holds the moment back (`MissedLanding`); other
-/// commits main brought in along the way land as usual with the new version.
-fn land_version(
-    call: &Call,
-    locked: &mut Locked,
-    snap: &mut Snapshot,
-    version: &str,
-    subject: Option<&str>,
-    allow_after_failed_check: bool,
-) -> Landing {
-    let state = &mut locked.state;
-    if hold::has_open_task(state, now()) {
-        return Landing::Held;
-    }
-    let mut version = version.to_string();
-    if snap.missed_landing.is_some() {
-        // An area switch names an earlier version: after following it is no
-        // longer the directory's content, and landing it would bring back what
-        // the followed landing removed.
-        let earlier = snap.version.as_deref() != Some(version.as_str());
-        let Ok(value) = call.aigit.json(&["publish", "--catch-up"]) else {
-            return Landing::MissedLanding;
-        };
-        *snap = Snapshot::from(&value);
-        refresh(state, &call.place, &call.aigit, snap);
-        if snap.missed_landing.is_some() {
-            return Landing::MissedLanding;
-        }
-        match snap.version.clone() {
-            Some(v) if !earlier => version = v,
-            _ => return Landing::Nothing,
-        }
-    }
-    let version = version.as_str();
-    let (place, aigit) = (&call.place, &call.aigit);
-    let landing = timing::land(
-        locked,
-        place,
-        aigit,
-        snap,
-        version,
-        allow_after_failed_check,
-        |state, snap| {
-            let title = subject
-                .map(str::to_owned)
-                .or_else(|| record::unlanded_branch_subject(state, place, snap));
-            if let Some(title) = title {
-                return (title, None);
-            }
-            // Ask the center to append up to three changed file names.
-            let name = place.root.file_name().unwrap_or_default().to_string_lossy();
-            (name.into_owned(), Some(3))
-        },
-    );
-    if landing == Landing::CheckFailed {
-        hang_check_failed_note(call, &mut locked.state, version);
-    }
-    landing
-}
-
-/// Hang a once-only plain note on the files of `version` when auto-landing is
-/// skipped due to a prior failed check. Never repeats once already spoken.
-fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
-    if let Some(existing) = state.note(CORE, CHECK_FAILED_NOTE)
-        && existing.finished()
-    {
-        return;
-    }
-    let files = outcome::version_files_at(&call.place, version);
-    if files.is_empty() {
-        return;
-    }
-    if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
-        let note = &mut state.inbox.notes[i];
-        for f in files {
-            if !note.paths.contains(&f) {
-                note.paths.push(f);
-            }
-        }
-        return;
-    }
-    let mut note = Note::new(
-        CORE,
-        CHECK_FAILED_NOTE,
-        false,
-        files,
-        texts::CHECK_FAILED_NO_AUTO_LAND.to_string(),
-    );
-    note.keep = true;
-    note.once = true;
-    state.put(note, false);
-    if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
-        state.inbox.notes[i].due.clear();
-        state.inbox.notes[i].set_due_tree(None);
-    }
-}
-
 /// Parse `tool.command` once when `tool` completed in the foreground with a
 /// known exit status (`Some(true)` or `Some(false)`).
 fn analyze_tool_check<'a>(
@@ -562,5 +479,5 @@ fn is_verified_check(
 }
 
 #[cfg(test)]
-#[path = "hook_land_tests.rs"]
+#[path = "triggers_tests.rs"]
 mod tests;

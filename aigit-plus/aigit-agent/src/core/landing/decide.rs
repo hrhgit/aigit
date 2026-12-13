@@ -1,23 +1,28 @@
-//! Requesting landings and waiting for them to settle.
+//! Unified landing decision (`land_version` -> `land`) and queue waiting.
 //!
 //! Landing asks the kernel for one exact version (`enqueue` with `version`),
 //! keeping the exact intent until a reply or a kernel read confirms its fate.
 
-use super::conflict;
-use super::landing_request;
 use super::outcome;
-use super::place::Place;
-use super::run::MAIN_REF;
-use super::snapshot::Snapshot;
-use super::state::{DirState, Locked};
+use super::request;
+use super::state::{self, CHECK_FAILED_NOTE};
+use crate::core::conflict;
+use crate::core::deliver::refresh;
+use crate::core::hold;
+use crate::core::hook::Call;
+use crate::core::note::{CORE, Note};
+use crate::core::place::Place;
+use crate::core::record;
+use crate::core::run::{MAIN_REF, now};
+use crate::core::snapshot::Snapshot;
+use crate::core::state::{DirState, Locked};
+use crate::core::texts;
 use aigit_plugin_kit::center::Client;
 use std::time::Duration;
 
-pub use super::check_cmd::{is_check, is_check_lazy};
-
 /// What asking to land came to.
 #[derive(Debug, PartialEq)]
-pub enum Landing {
+pub(super) enum Landing {
     /// In conflict with main: not asked; counted.
     Blocked,
     /// No request needed for this snapshot.
@@ -29,7 +34,7 @@ pub enum Landing {
     Held,
     /// A landing of this directory is not followed yet and following it did
     /// not get through: not asked, and the moment stays pending.
-    MissedLanding,
+    Missed,
     /// The directory's latest check command failed: timing signals do not
     /// auto-land until the agent commits or a check passes.
     CheckFailed,
@@ -47,14 +52,103 @@ impl Landing {
     /// Not asked for a reason that passes (an open background task, or the
     /// directory's own landing not followed yet): the moment that asked
     /// (a commit, a passing check) is kept for a later chance, not used up.
-    pub fn waits(&self) -> bool {
-        matches!(self, Landing::Held | Landing::MissedLanding)
+    pub(super) fn waits(&self) -> bool {
+        matches!(self, Landing::Held | Landing::Missed)
     }
+}
+
+/// Ask to land the current version of `snap`, returning `Held` while an open
+/// task holds the directory.
+pub(super) fn land_with_subject(
+    call: &Call,
+    locked: &mut Locked,
+    snap: &mut Snapshot,
+    subject: Option<&str>,
+    allow_after_failed_check: bool,
+) -> Landing {
+    if hold::has_open_task(&locked.state, now()) {
+        return Landing::Held;
+    }
+    let Some(version) = snap.version.clone() else {
+        return Landing::Nothing;
+    };
+    land_version(
+        call,
+        locked,
+        snap,
+        &version,
+        subject,
+        allow_after_failed_check,
+    )
+}
+
+/// Ask to land `version`. A landing of this directory that it has not
+/// followed yet (`missed_landing`) is followed first (`publish --catch-up`);
+/// `snap` then becomes the status after following, so callers record the new
+/// `HEAD` and version instead of the ones from before. Only the directory's own
+/// landing still not followed holds the moment back (`MissedLanding`); other
+/// commits main brought in along the way land as usual with the new version.
+pub(super) fn land_version(
+    call: &Call,
+    locked: &mut Locked,
+    snap: &mut Snapshot,
+    version: &str,
+    subject: Option<&str>,
+    allow_after_failed_check: bool,
+) -> Landing {
+    let state = &mut locked.state;
+    if hold::has_open_task(state, now()) {
+        return Landing::Held;
+    }
+    let mut version = version.to_string();
+    if snap.missed_landing.is_some() {
+        // An area switch names an earlier version: after following it is no
+        // longer the directory's content, and landing it would bring back what
+        // the followed landing removed.
+        let earlier = snap.version.as_deref() != Some(version.as_str());
+        let Ok(value) = call.aigit.json(&["publish", "--catch-up"]) else {
+            return Landing::Missed;
+        };
+        *snap = Snapshot::from(&value);
+        refresh(state, &call.place, &call.aigit, snap);
+        if snap.missed_landing.is_some() {
+            return Landing::Missed;
+        }
+        match snap.version.clone() {
+            Some(v) if !earlier => version = v,
+            _ => return Landing::Nothing,
+        }
+    }
+    let version = version.as_str();
+    let (place, aigit) = (&call.place, &call.aigit);
+    let landing = land(
+        locked,
+        place,
+        aigit,
+        snap,
+        version,
+        allow_after_failed_check,
+        |state, snap| {
+            let title = subject
+                .map(str::to_owned)
+                .or_else(|| record::unlanded_branch_subject(state, place, snap));
+            if let Some(title) = title {
+                return (title, None);
+            }
+            // Ask the center to append up to three changed file names.
+            let name = place.root.file_name().unwrap_or_default().to_string_lossy();
+            (name.into_owned(), Some(3))
+        },
+    );
+    if landing == Landing::CheckFailed {
+        hang_check_failed_note(call, &mut locked.state, version);
+    }
+    landing
 }
 
 /// Ask to land `version` of the directory's change.
 /// `describe` supplies the message and optional file count for a new intent.
-pub fn land(
+fn land(
     locked: &mut Locked,
     place: &Place,
     aigit: &Client,
@@ -68,7 +162,7 @@ pub fn land(
         return Landing::Nothing;
     };
     if snap.missed_landing.is_some() {
-        return Landing::MissedLanding;
+        return Landing::Missed;
     }
     if state
         .landing
@@ -84,26 +178,15 @@ pub fn land(
         .as_ref()
         .is_some_and(|p| p.change == change && p.version == version && p.commit);
     if !allow_after_failed_check && !pending_commit && state.landing.has_failed_checks() {
-        if already_handled(snap, version) {
-            return Landing::Nothing;
-        }
-        if same_as_main(state, place, snap, version) {
-            clear_same_as_main(state);
-            return Landing::SameAsMain;
-        }
-        return Landing::CheckFailed;
+        return skip_if_unneeded(state, place, snap, version).unwrap_or(Landing::CheckFailed);
     }
     if conflict::blocked(state) {
         return Landing::Blocked;
     }
-    if already_handled(snap, version) {
-        return Landing::Nothing;
+    if let Some(skipped) = skip_if_unneeded(state, place, snap, version) {
+        return skipped;
     }
-    if same_as_main(state, place, snap, version) {
-        clear_same_as_main(state);
-        return Landing::SameAsMain;
-    }
-    let result = landing_request::submit(
+    let result = request::submit(
         locked,
         aigit,
         snap,
@@ -131,6 +214,22 @@ pub fn land(
     result
 }
 
+fn skip_if_unneeded(
+    state: &mut DirState,
+    place: &Place,
+    snap: &Snapshot,
+    version: &str,
+) -> Option<Landing> {
+    if already_handled(snap, version) {
+        return Some(Landing::Nothing);
+    }
+    if same_as_main(state, place, snap, version) {
+        state::clear_progress(state);
+        return Some(Landing::SameAsMain);
+    }
+    None
+}
+
 fn already_handled(snap: &Snapshot, version: &str) -> bool {
     snap.last_entry.as_ref().is_some_and(|e| {
         e.kind == "land"
@@ -142,16 +241,6 @@ fn already_handled(snap: &Snapshot, version: &str) -> bool {
         .last_landed
         .as_ref()
         .is_some_and(|ll| ll.version == version)
-}
-
-fn clear_same_as_main(state: &mut DirState) {
-    state.landing.pending = None;
-    state.landing.request_error = None;
-    state.landing.clear_batch();
-    state.landing.idle_steps = 0;
-    state.landing.checked_version = None;
-    state.clear_check_failed();
-    outcome::clear_landing_failures(state);
 }
 
 /// The version holds exactly what main holds: nothing to land. Reuses
@@ -200,8 +289,45 @@ fn same_as_main(state: &mut DirState, place: &Place, snap: &Snapshot, version: &
     trees[0] == trees[1]
 }
 
+/// Hang a once-only plain note on the files of `version` when auto-landing is
+/// skipped due to a prior failed check. Never repeats once already spoken.
+fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
+    if let Some(existing) = state.note(CORE, CHECK_FAILED_NOTE)
+        && existing.finished()
+    {
+        return;
+    }
+    let files = outcome::version_files_at(&call.place, version);
+    if files.is_empty() {
+        return;
+    }
+    if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
+        let note = &mut state.inbox.notes[i];
+        for f in files {
+            if !note.paths.contains(&f) {
+                note.paths.push(f);
+            }
+        }
+        return;
+    }
+    let mut note = Note::new(
+        CORE,
+        CHECK_FAILED_NOTE,
+        false,
+        files,
+        texts::CHECK_FAILED_NO_AUTO_LAND.to_string(),
+    );
+    note.keep = true;
+    note.once = true;
+    state.put(note, false);
+    if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
+        state.inbox.notes[i].due.clear();
+        state.inbox.notes[i].set_due_tree(None);
+    }
+}
+
 /// Wait once. The boundary reads the current directory snapshot after relocking.
-pub fn wait(aigit: &Client, entry: i64, limit: Duration) {
+pub(in crate::core) fn wait(aigit: &Client, entry: i64, limit: Duration) {
     let timeout = if limit.is_zero() {
         0
     } else {

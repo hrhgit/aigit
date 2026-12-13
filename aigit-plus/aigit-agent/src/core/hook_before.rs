@@ -151,8 +151,7 @@ fn prepare_tool(
         }
         if let Some(head) = place.head_fast() {
             record_agent_head(&mut locked.state, &agent, Some(&head));
-            let key = hold::tool_key(&agent, tool.id.as_deref());
-            locked.state.landing.record_tool_head(key, head);
+            super::landing::on_tool_head(&mut locked.state, &agent, tool.id.as_deref(), head);
         }
         agent
     };
@@ -250,9 +249,7 @@ fn acquire_before_tool_hold(
         config.foreground_hold > 0
     };
     if !visitor && record_start && tool.command.is_some() {
-        let key = hold::tool_key(agent, tool.id.as_deref());
-        let ver = state.repo.version.clone().unwrap_or_default();
-        state.landing.record_check_start(key, ver);
+        super::landing::on_check_start(state, agent, tool.id.as_deref());
     }
 }
 

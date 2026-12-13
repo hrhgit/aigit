@@ -6,9 +6,9 @@ use super::deliver::{self, refresh};
 use super::hold;
 use super::hook_after::after_tool;
 use super::hook_before::{before_tool, visitor_after_tool};
+use super::landing;
 use super::looklog;
 use super::note::{CORE, agent_of};
-use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
 use super::receipt::Ticket;
@@ -25,8 +25,6 @@ use crate::contract::{
 };
 use aigit_plugin_kit::center::Client;
 use std::path::Path;
-
-pub use super::hook_land::{land_now, may_land};
 
 /// One hook call in one workdir.
 pub struct Call<'a> {
@@ -192,16 +190,13 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
                 at,
             );
             let freed = held_before && !hold::has_open_task(&locked.state, at);
-            if freed
-                && (locked.state.landing.checked_version.is_some()
-                    || locked.state.landing.pending.is_some())
-            {
+            if freed && landing::has_deferred_on_task_free(&locked.state) {
                 if let Err(e) = locked.ensure_seen_loaded() {
                     eprintln!("aigit-agent: {e}");
                     return Reply::Nothing;
                 }
                 let actor = locked.state.actor_role(call.event, at);
-                super::hook_land::maybe_land_checked_on_task_update(call, &mut locked, &actor);
+                landing::on_task_update_freed(call, &mut locked, &actor);
             }
             record_agent_head(&mut locked.state, &agent, call.place.head_fast().as_deref());
             Reply::Nothing
@@ -387,16 +382,15 @@ fn handle_session_end(state: &mut DirState, place: &Place, event: &HookEvent, at
         // `SessionEnd` is recorded as a post-session informational note
         // (`todo = false`) instead of a blocking todo (X35).
         state.close_session();
-        state.landing.reset_session();
         let client = Client::new(&place.root);
         match client.status() {
             Ok(raw) => {
                 let snap = Snapshot::from(&raw);
-                outcome::settle(
+                landing::settle(
                     state,
                     place,
                     &snap.landing_view(),
-                    outcome::SettleAt::MidTurn,
+                    landing::SettleAt::MidTurn,
                 );
             }
             Err(error) => {
@@ -655,10 +649,11 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     } else {
         hold::on_before_model(&mut locked.state, &call.place, &agent, at);
     }
-    locked
-        .state
-        .landing
-        .bump_step(&agent, call.event.moment == Moment::BeforeModel);
+    landing::on_model_step(
+        &mut locked.state,
+        &agent,
+        call.event.moment == Moment::BeforeModel,
+    );
     if call.event.moment == Moment::TurnStart
         || (call.event.moment == Moment::BeforeModel && has_due_landing_failure(&locked.state))
     {

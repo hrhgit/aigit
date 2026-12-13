@@ -17,14 +17,13 @@
 
 use super::alarms;
 use super::conflict;
+use super::landing::{self, LandingTrack};
 use super::note::{CORE, Note};
-use super::outcome;
 use super::snapshot::LandingView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use super::agents::{AgentEntry, AgentRegistry};
-pub use super::landing_state::LandingTrack;
 pub use super::prune::prune_missing;
 pub use super::store::{
     Locked, ReadResult, STALE_TMP_AGE, ScannedEntry, home, key, lock, lock_light,
@@ -51,7 +50,7 @@ pub struct DirState {
     /// Observed repository, change, version, conflict, and catch-up tracking.
     pub repo: RepoTrack,
     /// Landing batch, signal counters, check-start snapshots, and env report cursor.
-    pub landing: LandingTrack,
+    pub(super) landing: LandingTrack,
     /// Pending notes, alarms, event cursor, and wake coordination.
     pub inbox: Inbox,
 }
@@ -465,22 +464,8 @@ impl DirState {
         self.session.quiet_secs(at, alarm_after()).is_some()
     }
 
-    /// Clear one failed check kind, withdrawing the once-only notice once no
-    /// failed checks remain.
-    pub fn clear_check_kind(&mut self, kind: &str) {
-        if self.landing.clear_check_kind(kind) {
-            self.withdraw(CORE, super::hook_land::CHECK_FAILED_NOTE);
-        }
-    }
-
-    /// Clear the failed-check gate and withdraw its once-only notice.
-    pub fn clear_check_failed(&mut self) {
-        self.landing.clear_check_failed();
-        self.withdraw(CORE, super::hook_land::CHECK_FAILED_NOTE);
-    }
-
     /// Clear every field scoped to an open change. Shared by `events.rs`
-    /// (`closed`), `record::switch`, `outcome::settle`, and `deliver::refresh`.
+    /// (`closed`), `record::switch`, `landing::settle`, and `deliver::refresh`.
     pub fn close_change(&mut self) {
         self.session.woken = None;
         self.withdraw(CORE, alarms::WAKE_FAILED);
@@ -490,18 +475,9 @@ impl DirState {
         self.repo.version_tree = None;
         self.repo.version_base = None;
         self.repo.main_conflict = None;
-        self.landing.pending = None;
-        self.landing.request_error = None;
-        self.landing.clear_batch();
-        self.landing.idle_steps = 0;
-        self.landing.checked_version = None;
-        self.landing.check_starts.clear();
-        self.landing.reported_env_entry = None;
         self.withdraw(CORE, conflict::FIRST);
         self.withdraw(CORE, conflict::AGAIN);
-        self.clear_check_failed();
-        outcome::withdraw_landing_notes(self);
-        outcome::withdraw_queue_alarms(self);
+        landing::on_change_closed(self);
     }
 
     /// Switch to a new session: close any unclosed prior session so its notes,
@@ -518,7 +494,7 @@ impl DirState {
             self.end_subagents();
         }
         self.session.reset_for(new_id);
-        self.landing.reset_session();
+        landing::on_session_reset(self);
         self.withdraw(CORE, alarms::WAKE_FAILED);
         for w in self
             .inbox

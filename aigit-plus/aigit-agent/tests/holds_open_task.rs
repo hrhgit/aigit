@@ -265,6 +265,50 @@ fn manage_task_closing_last_open_task_lands_passed_check() {
 
     assert!(!held(&scene, "a"));
     assert!(asked_from(&scene, "src/lib.rs", "pub fn x() { 5; }\n"));
+    assert!(scene.state("a")["landing"]["checked_version"].is_null());
+}
+
+#[test]
+fn manage_task_closing_last_task_clears_stale_checked_version_after_external_publish() {
+    let scene = Scene::new("open-task-stale-checked", &["a"]);
+    write(&scene, 1, "src/lib.rs", "pub fn x() { 51; }\n");
+    start_background(&scene, 3, "cargo test");
+    start_background(&scene, 5, "sleep 300");
+
+    // Check passes on v1 while task 5 is still open.
+    end_background(&scene, 3, "cargo test", 0);
+    assert!(held(&scene, "a"));
+    assert!(scene.queue().is_empty());
+    assert!(scene.state("a")["landing"]["checked_version"].is_string());
+
+    // An external edit + publish moves the workdir to v2 while task 5 is still open.
+    scene.write("a", "src/lib.rs", "pub fn x() { 52; }\n");
+    assert_eq!(scene.aigit(&scene.dir("a"), &["publish"])["ok"], true);
+
+    // Closing the last open task must NOT land unchecked v2, and MUST clear stale checked_version.
+    let task_id = format!("{CONV}/task-5");
+    let mut p = call(
+        &scene.dir("a"),
+        "PostToolUse",
+        7,
+        "manage_task",
+        json!({"Action": "status", "TaskId": task_id}),
+    );
+    p["error"] = json!("");
+    p["result"] = json!(format!("Task: {CONV}/task-5\nStatus: DONE\n"));
+    agy(&scene, "PostToolUse", &p);
+
+    assert!(!held(&scene, "a"));
+    assert!(
+        scene.queue().is_empty(),
+        "stale checked_version from v1 must not land unchecked v2: {:?}",
+        scene.queue()
+    );
+    assert!(
+        scene.state("a")["landing"]["checked_version"].is_null(),
+        "stale checked_version must be cleared once task closes on newer version: {}",
+        scene.state("a")["landing"]
+    );
 }
 
 /// Regression for upfinish L273–L277 (`aca76bc26`): two `run_command` calls

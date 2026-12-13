@@ -16,7 +16,7 @@
 
 **新会话与会话结束统一清零**：`Session::reset_session_generation` 同时推进 `session_gen`、
 清空 `seen`/`writers`/`agents`/`last_files`/`holds`/`agent_heads` 并标记侧车与 `looklog`
-重置；`Session::clear_on_end` 同步清零 `wake_to`；写主状态前先同步更新或删掉侧车与
+重置；`Session::clear_on_end` 同步清零 `wake_to`，`DirState::close_session` 与 `switch_session` 统一经 `landing::on_session_reset` 重置会话级落地跟踪；写主状态前先同步更新或删掉侧车与
 `looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。`landing.check_failed`
 （按检查种类记失败集合）与 `check_failed_landed` 属于目录当前未落地改动的持久状态，换会话不清零，
 在全部失败种类通过、后续落地、改动关闭或回到与主干一致时清零。格式 10 起按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。

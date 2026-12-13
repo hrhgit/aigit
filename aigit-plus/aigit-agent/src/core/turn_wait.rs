@@ -3,14 +3,13 @@
 //! (`wait_confirmed`), and freshness checks after re-acquiring the lock.
 
 use super::hook::Call;
+use super::landing;
 use super::note::Premise;
-use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::premise::{Wait, premise_unconfirmed};
 use super::run::now;
-use super::snapshot::{LandingView, Snapshot};
+use super::snapshot::Snapshot;
 use super::state::{self, DirState, Locked};
-use super::timing;
 use crate::contract::Reply;
 use aigit_plugin_kit::platform as kit_platform;
 use serde::Deserialize;
@@ -29,32 +28,8 @@ pub(super) fn turn_is_fresh(
         && state.session.ended.is_none()
 }
 
-/// Reconcile a landing view at an agent boundary (`TurnEnd` or clean commit tool
-/// call): hangs `land-failed:<entry>` / `land-env:<entry>`, and when `print_env`
-/// is true prints a one-time stderr notice per env-fault entry id and withdraws
-/// `land-env*`.
-pub(super) fn settle_boundary(
-    call: &Call,
-    state: &mut DirState,
-    view: &LandingView,
-    print_env: bool,
-) {
-    let settled = outcome::settle(state, &call.place, view, SettleAt::Boundary);
-    if print_env
-        && let Some(env_fault) = settled.env_fault
-        && state.landing.reported_env_entry != Some(env_fault.entry)
-    {
-        eprintln!(
-            "aigit-agent: 落地因环境故障被拒（{}），已记入警报，先放行回合结束",
-            env_fault.shown
-        );
-        state.landing.reported_env_entry = Some(env_fault.entry);
-        outcome::withdraw_land_env_notes(state);
-    }
-}
-
 /// Release the directory lock while waiting on landing `entry`; reconcile via
-/// `settle_boundary`, print an environment-fault notice on stderr at most once
+/// `landing::settle_waited`, print an environment-fault notice on stderr at most once
 /// per entry id when still fresh (preserving `land-env:<entry>` for a newer
 /// session when stale, S-12), and return `None` if superseded.
 pub(super) fn wait_for_landing(
@@ -68,7 +43,7 @@ pub(super) fn wait_for_landing(
     let change = locked.state.repo.change.clone();
     let version = locked.state.repo.version.clone();
     locked = match locked.pause(&call.place.data(), || {
-        timing::wait(&call.aigit, entry, limit);
+        landing::wait(&call.aigit, entry, limit);
     }) {
         Ok(relocked) => relocked,
         Err(e) => {
@@ -83,16 +58,15 @@ pub(super) fn wait_for_landing(
             // CLI publish or external landing also need not advance hook_seq.
             // Settle only the change, version and entry read together now.
             let view = Snapshot::from(&raw).landing_view();
-            if view.change == change
-                && view.version == version
-                && view.last_entry.as_ref().is_some_and(|e| {
-                    e.kind == "land" && e.entry == entry && Some(&e.version) == version.as_ref()
-                })
-            {
-                settle_boundary(call, &mut locked.state, &view, fresh);
-            } else {
-                outcome::settle(&mut locked.state, &call.place, &view, SettleAt::MidTurn);
-            }
+            landing::settle_waited(
+                &mut locked.state,
+                &call.place,
+                &view,
+                change.as_deref(),
+                version.as_deref(),
+                entry,
+                fresh,
+            );
         }
         Err(e) => eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}"),
     }

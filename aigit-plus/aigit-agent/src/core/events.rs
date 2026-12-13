@@ -4,13 +4,13 @@
 //! hook refreshes catch-up state. For landing outcome events (`landed`,
 //! `rejected`, `canceled`, `noop`), one batched `aigit dirs --status --json`
 //! call fetches live kernel [`LandingView`]s for all directories and runs the
-//! same `outcome::settle` function used by hooks. Idle sessions are woken
+//! same `landing::settle` function used by hooks. Idle sessions are woken
 //! afterward without holding directory state locks across I/O.
 
 use super::config::Config;
 use super::conflict;
 use super::events_targets::resolve_targets;
-use super::outcome::{self, SettleAt};
+use super::landing::{self, SettleAt};
 use super::place::Place;
 use super::run::now;
 use super::snapshot::{LandingView, Snapshot, strings};
@@ -249,7 +249,7 @@ fn needs_writers_for_dir(
     let idle_rejection = wake::may_wake(state)
         && views
             .and_then(|m| m.get(Path::new(dir)))
-            .and_then(outcome::active_rejection)
+            .and_then(landing::active_rejection)
             .is_some();
     events.iter().any(|ev| {
         let seq = ev["seq"].as_i64().unwrap_or(0);
@@ -325,7 +325,7 @@ fn update_one(
     // avoiding subprocess + fsync storms across idle 0-todo dirs.
     let may_wake = wake::may_wake(&locked.state);
     let has_todo = locked.state.inbox.notes.iter().any(|w| {
-        w.todo && !w.finished() && !outcome::is_suppressed_by_main_conflict(&locked.state, w)
+        w.todo && !w.finished() && !landing::is_suppressed_by_main_conflict(&locked.state, w)
     }) || locked.state.inbox.wake_dirty;
     let should_wake = has_todo && may_wake;
     if let Err(e) = locked.save_file_durable() {
@@ -337,7 +337,7 @@ fn update_one(
 
 /// Apply all events in `events` relevant to `dir` in order, skipping any
 /// already applied (`seq <= state.event_seq`), then reconcile landing outcomes
-/// from the batched kernel [`LandingView`] via `outcome::settle`.
+/// from the batched kernel [`LandingView`] via `landing::settle`.
 fn apply_events(
     state: &mut DirState,
     dir: &str,
@@ -378,7 +378,7 @@ fn apply_events(
         } else {
             SettleAt::MidTurn
         };
-        outcome::settle(state, &place, view, at);
+        landing::settle(state, &place, view, at);
     }
     if state.has_publish_failed()
         && let Some(place) = Place::locate_at(Path::new(dir))
@@ -391,7 +391,7 @@ fn apply_events(
     Ok(())
 }
 
-/// Apply one non-landing event; returns `true` when `outcome::settle` should
+/// Apply one non-landing event; returns `true` when `landing::settle` should
 /// reconcile this directory's live [`LandingView`].
 fn apply_one(
     state: &mut DirState,

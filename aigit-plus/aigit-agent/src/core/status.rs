@@ -11,8 +11,8 @@ use super::config::Config;
 use super::deliver;
 use super::footprint::{self, Footprint};
 use super::hold;
+use super::landing;
 use super::note::CORE;
-use super::outcome;
 use super::place::{self, Place};
 use super::run::now;
 use super::snapshot::LandingView;
@@ -159,23 +159,13 @@ fn fetch_kernel_views(
     if fast_plugin {
         let mut alarm_after: Option<u64> = None;
         let needs_check = states.iter().any(|s| {
-            if s.landing.pending.is_some() || s.landing.request_error.is_some() {
-                return true;
-            }
-            if s.inbox
-                .notes
-                .iter()
-                .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key))
-            {
+            if landing::needs_status_view(s) {
                 return true;
             }
             if s.repo.change.is_none() {
                 return false;
             }
-            if s.session.ended.is_some()
-                || s.session.idle.is_idle()
-                || s.landing.reported_env_entry.is_some()
-            {
+            if s.session.ended.is_some() || s.session.idle.is_idle() {
                 return true;
             }
             let has_caught_up = s
@@ -248,7 +238,7 @@ fn undelivered(
     let mut top = Vec::new();
     for w in &s.inbox.notes {
         if w.finished()
-            || outcome::is_stale_landing_note(w, view)
+            || landing::is_stale_landing_note(w, view)
             || deliver::is_stale_publish_failed(w, publish_settled)
         {
             continue;
@@ -317,26 +307,16 @@ fn dir_json(
         .filter(|e| e.kind == "land" && e.is_active())
         .map(|e| vec![json!({"entry": e.entry, "version": e.version, "state": e.state})])
         .unwrap_or_default();
-    let rejected = view.and_then(outcome::active_rejection).map(|e| {
+    let rejected = view.and_then(landing::active_rejection).map(|e| {
         json!({
             "entry": e.entry,
             "version": e.version,
-            "reason": outcome::why_entry(e),
+            "reason": landing::why_entry(e),
             "infra": e.is_infra(),
         })
     });
-    let unconfirmed = s
-        .landing
-        .pending
-        .as_ref()
-        .filter(|p| view.is_none_or(|v| p.current(v)))
-        .map(|p| p.status());
-    let request_error = s
-        .landing
-        .request_error
-        .as_ref()
-        .filter(|e| view.is_none_or(|v| e.current(v)))
-        .map(|e| e.status());
+    let unconfirmed = landing::unconfirmed_status(s, view);
+    let request_error = landing::request_error_status(s, view);
     let woken = s
         .session
         .woken

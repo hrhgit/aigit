@@ -1,10 +1,10 @@
 //! Keep one exact enqueue until the center acknowledges it. A queue number alone
 //! is not a receipt: a newer version can take over that number in place.
 
-use super::place::same_dir;
-use super::snapshot::{LandingView, LastLanded, QueueEntry, Snapshot};
-use super::state::{DirState, Locked};
-use super::timing::Landing;
+use super::decide::Landing;
+use crate::core::place::same_dir;
+use crate::core::snapshot::{LandingView, LastLanded, QueueEntry, Snapshot};
+use crate::core::state::{DirState, Locked};
 use aigit_plugin_kit::center::{Client, Refused};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,8 +29,8 @@ impl From<&QueueEntry> for Observed {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Pending {
-    pub change: String,
-    pub version: String,
+    pub(super) change: String,
+    pub(super) version: String,
     message: String,
     files: Option<i64>,
     /// Signal 4 asks for the previous version, while `latest` is already newer.
@@ -38,7 +38,7 @@ pub(super) struct Pending {
     dir_id: Option<String>,
     previous: Option<Observed>,
     previous_landing: Option<String>,
-    pub commit: bool,
+    pub(super) commit: bool,
     reason: String,
     lookup_error: Option<String>,
     reported: bool,
@@ -53,21 +53,25 @@ pub(super) struct RequestError {
     reason: String,
 }
 
+fn same_pending_context(view: &LandingView, change: &str, latest: &str, version: &str) -> bool {
+    view.change.as_deref() == Some(change)
+        && view.version.as_deref() == Some(latest)
+        && view
+            .last_landed
+            .as_ref()
+            .is_none_or(|l| l.version != version)
+}
+
 impl RequestError {
-    pub fn current(&self, view: &LandingView) -> bool {
-        view.change.as_ref() == Some(&self.change)
-            && view.version.as_ref() == Some(&self.latest)
-            && view
-                .last_landed
-                .as_ref()
-                .is_none_or(|l| l.version != self.version)
+    pub(super) fn current(&self, view: &LandingView) -> bool {
+        same_pending_context(view, &self.change, &self.latest, &self.version)
             && view
                 .last_entry
                 .as_ref()
                 .is_none_or(|e| e.version != self.version)
     }
 
-    pub fn stops(&self, change: &str, version: &str) -> bool {
+    pub(super) fn stops(&self, change: &str, version: &str) -> bool {
         self.change == change
             && self.version == version
             && matches!(
@@ -76,7 +80,7 @@ impl RequestError {
             )
     }
 
-    pub fn status(&self) -> Value {
+    pub(super) fn status(&self) -> Value {
         json!({
             "change": self.change, "version": self.version,
             "code": self.code, "reason": self.reason,
@@ -85,13 +89,8 @@ impl RequestError {
 }
 
 impl Pending {
-    pub fn current(&self, view: &LandingView) -> bool {
-        view.change.as_ref() == Some(&self.change)
-            && view.version.as_ref() == Some(&self.latest)
-            && view
-                .last_landed
-                .as_ref()
-                .is_none_or(|l| l.version != self.version)
+    pub(super) fn current(&self, view: &LandingView) -> bool {
+        same_pending_context(view, &self.change, &self.latest, &self.version)
             && view
                 .last_entry
                 .as_ref()
@@ -111,7 +110,7 @@ impl Pending {
         }
     }
 
-    pub fn status(&self) -> Value {
+    pub(super) fn status(&self) -> Value {
         json!({
             "change": self.change, "version": self.version, "message": self.message,
             "files": self.files, "reason": self.diagnostic(),
@@ -131,7 +130,7 @@ impl Pending {
 }
 
 /// `status` uses the same predicates without writing the state back.
-pub fn reconcile(state: &mut DirState, view: &LandingView) {
+pub(super) fn reconcile(state: &mut DirState, view: &LandingView) {
     let track = &mut state.landing;
     if track.pending.as_ref().is_some_and(|p| !p.current(view)) {
         track.pending = None;
@@ -145,7 +144,7 @@ pub fn reconcile(state: &mut DirState, view: &LandingView) {
     }
 }
 
-pub fn report_boundary(state: &mut DirState) {
+pub(in crate::core) fn report_boundary(state: &mut DirState) {
     if let Some(pending) = &mut state.landing.pending
         && !pending.reported
     {
@@ -159,7 +158,7 @@ pub fn report_boundary(state: &mut DirState) {
 }
 
 /// Persist before the first send. Only a fresh request resolves a new subject.
-pub fn submit(
+pub(super) fn submit(
     locked: &mut Locked,
     client: &Client,
     snap: &mut Snapshot,
@@ -193,9 +192,7 @@ pub fn submit(
         track.request_error = None;
         track.clear_batch();
         track.idle_steps = 0;
-        if track.checked_version.as_deref() == Some(version) {
-            track.checked_version = None;
-        }
+        track.clear_checked_if(Some(version));
         // `publish` has no directory id. Capture it through `changes`, also
         // respecting any cancellation or replacement since the publish. A
         // failed read must not consume a new signal, but cannot allow a retry.

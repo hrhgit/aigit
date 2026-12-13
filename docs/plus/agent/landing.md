@@ -10,8 +10,8 @@
 
 ## 六个落地时机与统一入口
 
-所有时机只是触发，统一过 `may_land(actor, event)` 和同一个落地函数
-（`hook_land.rs` 的 `land_version` → `timing::land`），不按时机各写一套规则；
+所有时机只是触发，统一集中在 `core/landing/`，过 `may_land(actor, event)` 和同一个落地函数
+（`landing::decide::land_version` → `land`），不按时机各写一套规则；外部调用方只上报观测到的事实与版本，不能直接改 `DirState::landing` 字段；
 目录里有开着的后台任务时，这个函数一律不排队（见 [holds.md](holds.md)）。`Helper`（同目录子 agent）
 永不落地；`SessionEnd` 后迟到的同会话事件在入口统一拦截，只放自身占位，不落地也不复活会话。
 独立工作目录里的子 agent 角色为 `Lead`，按同一套规则落地（见 [holds.md](holds.md)
@@ -78,9 +78,9 @@
 
 ## 一次落地请求从发出到确认
 
-`timing::land` 在统一入口判断是否要交。没有改动、树相同、已有生效落地、同版正在排、
+`core/landing/decide.rs` 的 `land` 在统一入口判断是否要交。没有改动、树相同、已有生效落地、同版正在排、
 人工取消和同主干同版的检查拒绝都省去新请求。占位、欠补跟和检查失败沿用上面的规则。
-需要交时，`landing_request` 在目录锁内按改动查目录号，把原请求写进
+需要交时，`core/landing/request.rs` 在目录锁内按改动查目录号，把原请求写进
 [`landing.pending`](state.md)，保存成功才发 `enqueue`。
 
 | 收到的回答 | 处理 |
@@ -109,10 +109,11 @@
 插件重新查证当前结局。旧内核不认识此条件时会返回 `usage`，需要把命令行和底座一起升级。
 `queue retry` 只重问已有的 `pending` 结论。
 
-## 落地后说什么（`outcome::settle`）
+## 落地后说什么（`landing::settle`）
 
 所有入口（hook 刷新、`on-event` 经单次 `aigit dirs --status --json` 批量取状态、
-边界等待）共用同一个幂等函数 `outcome::settle(state, place, view, SettleAt)`：
+边界等待 `settle_waited` / `settle_boundary`）共用 `core/landing/outcome.rs` 里的同一个幂等函数
+`landing::settle(state, place, view, SettleAt)`：
 
 - **成功落地不出声**：落成或 `noop` 后自动撤掉旧失败话与过期 `queue-alarm:*`，
   不往工具结果或标准错误里放话；可在 `aigit agent status` 与 `aigit status` 查看现状。

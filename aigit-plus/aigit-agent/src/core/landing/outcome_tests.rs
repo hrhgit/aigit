@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::alarms;
+use crate::core::run::now;
 use crate::core::snapshot::LastLanded;
 use serde_json::json;
 use std::path::PathBuf;
@@ -118,7 +119,7 @@ fn settle_classifies_env_fault_solely_by_detail_infra() {
     let res = settle(&mut st, &place, &no_infra, SettleAt::Boundary);
     assert!(res.env_fault.is_none());
     assert!(st.note(CORE, "land-failed:1").is_some());
-    assert!(alarms::compute(&st, None, false, super::super::run::now(), || 1800).is_empty());
+    assert!(alarms::compute(&st, None, false, now(), || 1800).is_empty());
 
     // `detail.infra: true` classifies as `land_env` regardless of message text.
     let with_infra = LandingView {
@@ -136,18 +137,12 @@ fn settle_classifies_env_fault_solely_by_detail_infra() {
     assert_eq!(st.note(CORE, "land-env:2").unwrap().paths, vec!["b.rs"]);
     // Without kernel view (hook hot path), `land_env` is omitted.
     assert!(
-        alarms::compute(&st, None, false, super::super::run::now(), || 1800)
+        alarms::compute(&st, None, false, now(), || 1800)
             .iter()
             .all(|a| a.kind != "land_env")
     );
     // With live kernel view, `land_env` is derived directly from `last_entry`.
-    let computed = alarms::compute(
-        &st,
-        Some(&with_infra),
-        false,
-        super::super::run::now(),
-        || 1800,
-    );
+    let computed = alarms::compute(&st, Some(&with_infra), false, now(), || 1800);
     let env_alarm = computed
         .iter()
         .find(|a| a.kind == "land_env")
@@ -156,15 +151,9 @@ fn settle_classifies_env_fault_solely_by_detail_infra() {
     assert!(env_alarm.text.contains("custom infra crash"));
     // Non-infra rejection never produces `land_env`.
     assert!(
-        alarms::compute(
-            &st,
-            Some(&no_infra),
-            false,
-            super::super::run::now(),
-            || 1800,
-        )
-        .iter()
-        .all(|a| a.kind != "land_env")
+        alarms::compute(&st, Some(&no_infra), false, now(), || 1800)
+            .iter()
+            .all(|a| a.kind != "land_env")
     );
 }
 
@@ -209,4 +198,51 @@ fn settle_ignores_revert_preserves_v2_rejection_over_v1_landed_and_handles_chang
     settle(&mut st, &place, &revert_view, SettleAt::Boundary);
     assert!(st.note(CORE, "land-failed:11").is_none());
     assert!(st.note(CORE, "land-failed:10").is_none());
+}
+
+#[test]
+fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report() {
+    let place = dummy_place();
+    let mut st = DirState::fresh("/tmp/demo");
+    st.repo.change = Some("c1".into());
+
+    // Replaced version in the same queue row (#7 now holds v2, waited on v1):
+    // must settle as MidTurn (no land-failed hung on the old wait boundary).
+    let replaced = LandingView {
+        change: Some("c1".into()),
+        version: Some("v2".into()),
+        main: Some("m1".into()),
+        last_entry: Some(rejected_entry(
+            7,
+            "v2",
+            json!({"message": "v2 denied", "paths": ["a.rs"]}),
+        )),
+        ..LandingView::default()
+    };
+    settle_waited(&mut st, &place, &replaced, Some("c1"), Some("v1"), 7, true);
+    assert!(st.note(CORE, "land-failed:7").is_none());
+
+    // Exact match on (c1, v2, #7) settles at Boundary and hangs land-failed:7.
+    settle_waited(&mut st, &place, &replaced, Some("c1"), Some("v2"), 7, true);
+    assert!(st.note(CORE, "land-failed:7").is_some());
+
+    // Env fault with print_env=false preserves land-env note; print_env=true records cursor and withdraws it.
+    let env_view = LandingView {
+        change: Some("c1".into()),
+        version: Some("v2".into()),
+        main: Some("m1".into()),
+        last_entry: Some(rejected_entry(
+            8,
+            "v2",
+            json!({"message": "broken hook", "paths": ["a.rs"], "infra": true}),
+        )),
+        ..LandingView::default()
+    };
+    settle_waited(&mut st, &place, &env_view, Some("c1"), Some("v2"), 8, false);
+    assert!(st.note(CORE, "land-env:8").is_some());
+    assert_eq!(st.landing.reported_env_entry, None);
+
+    settle_waited(&mut st, &place, &env_view, Some("c1"), Some("v2"), 8, true);
+    assert!(st.note(CORE, "land-env:8").is_none());
+    assert_eq!(st.landing.reported_env_entry, Some(8));
 }

@@ -1,4 +1,4 @@
-//! Stateless landing-outcome reconciliation (`outcome::settle(state, place, view)`),
+//! Stateless landing-outcome reconciliation (`landing::settle(state, place, view, at)`),
 //! `on-event` single-call batch view lookup, `detail.infra`-only env fault classification,
 //! and regression guards for coherence audit #03 (items #1–#8), #112, and S-12.
 

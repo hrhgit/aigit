@@ -16,8 +16,8 @@ pub use super::handover::{
     PickedNote, clear_waking, finish_picked, hand_over, mark_waking, pick_wake_todos,
     snapshot_picked,
 };
+use super::landing::{self, SettleAt};
 use super::note::{CORE, MAIN, Note, TELL, path_matches};
-use super::outcome::{self, SettleAt};
 use super::peer;
 use super::place::Place;
 use super::premise::Wait;
@@ -119,20 +119,20 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
     record::switch(state, snap);
     conflict::track_main(state, snap);
     let view = snap.landing_view();
-    outcome::settle(state, place, &view, SettleAt::MidTurn);
+    landing::settle(state, place, &view, SettleAt::MidTurn);
     if snap.has_queue_alarms {
-        outcome::sync_queue_alarms(state, place, snap);
+        landing::sync_queue_alarms(state, place, snap);
     } else if let Some(entry) = snap
         .last_entry
         .as_ref()
         .filter(|e| e.kind == "land" && e.is_active())
         && state
-            .find(CORE, &outcome::queue_alarm_key(entry.entry))
+            .find(CORE, &landing::queue_alarm_key(entry.entry))
             .is_none()
         && let Ok(raw) = aigit.status()
     {
         let status_snap = Snapshot::from(&raw);
-        outcome::sync_queue_alarms(state, place, &status_snap);
+        landing::sync_queue_alarms(state, place, &status_snap);
     }
     maybe_withdraw_publish_failed(state, place, snap);
     caught_up(state, place, snap);
@@ -168,8 +168,8 @@ pub fn prepare_stirred(
     let publish_settled =
         snap_state.has_publish_failed() && probe_publish_settled(&dir_place, &snapshot);
     let view = snapshot.landing_view();
-    let rejection_files = outcome::prefetch_failure_files(&dir_place, &view);
-    let queue_alarm_files = outcome::prefetch_queue_alarm_files(&dir_place, &snapshot);
+    let rejection_files = landing::prefetch_failure_files(&dir_place, &view);
+    let queue_alarm_files = landing::prefetch_queue_alarm_files(&dir_place, &snapshot);
     let caught_up = plan_caught_up(snap_state, &dir_place, &snapshot, || alarm_after);
     Some(PreparedRefresh {
         snapshot,
@@ -189,13 +189,13 @@ pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
     record::switch(state, &prepared.snapshot);
     conflict::track_main(state, &prepared.snapshot);
     let view = prepared.snapshot.landing_view();
-    outcome::settle_precomputed(
+    landing::settle_precomputed(
         state,
         &view,
         prepared.rejection_files.as_deref(),
         SettleAt::Boundary,
     );
-    outcome::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
+    landing::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
     if prepared.publish_settled {
         state.withdraw(CORE, super::turn::PUBLISH_FAILED);
     }
@@ -305,7 +305,7 @@ pub fn say_read<'t>(
         let w = &state.inbox.notes[i];
         if w.finished()
             || w.in_flight(at)
-            || outcome::is_suppressed_by_main_conflict(state, w)
+            || landing::is_suppressed_by_main_conflict(state, w)
             || !is_audible(state, event, agent, w)
         {
             continue;

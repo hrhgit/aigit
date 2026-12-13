@@ -60,16 +60,6 @@ pub fn analyze_lazy<'a>(
     })
 }
 
-/// Return the last matching verification prefix when this command line verifies.
-pub fn is_check<'a>(command: &str, extra: &'a [String]) -> Option<&'a str> {
-    is_check_lazy(command, || extra)
-}
-
-/// Same as [`is_check`], evaluating `extra` lazily (M-21).
-pub fn is_check_lazy<'a>(command: &str, extra: impl FnOnce() -> &'a [String]) -> Option<&'a str> {
-    analyze_lazy(command, extra).and_then(|run| run.on_pass.last().copied())
-}
-
 fn match_segment<'a>(
     words: &[&str],
     extra_fn: &mut Option<impl FnOnce() -> &'a [String]>,

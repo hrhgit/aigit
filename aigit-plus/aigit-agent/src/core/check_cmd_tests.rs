@@ -265,8 +265,4 @@ fn lazy_extra_only_evaluated_when_builtin_misses() {
         analyze("cargo test && ./run-checks lint --strict", &extra),
         run(&["cargo test", "./run-checks lint"], None)
     );
-    assert_eq!(
-        is_check("cargo test && ./run-checks lint --strict", &extra),
-        Some("./run-checks lint")
-    );
 }

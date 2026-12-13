@@ -32,7 +32,7 @@ pub fn say_visitor(
         if w.finished()
             || w.read_clears
             || w.in_flight(at)
-            || super::outcome::is_suppressed_by_main_conflict(state, w)
+            || super::landing::is_suppressed_by_main_conflict(state, w)
             || (state.awaits(w) && state.is_unconfirmed(w, wait(), at))
         {
             continue;
