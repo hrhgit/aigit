@@ -155,38 +155,72 @@ fn assert_logged_claude_events(log_path: &Path) {
 }
 
 #[test]
-fn validate_and_smoke_install_plugin_package_in_temp_home() {
-    if !common::expensive() {
-        return;
-    }
+fn claude_plugin_package_hooks_and_manifests_are_valid() {
     let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/claude");
-    let hooks_json: Value =
-        serde_json::from_str(&fs::read_to_string(pkg_dir.join("hooks/hooks.json")).unwrap())
-            .unwrap();
-    let hooks_map = hooks_json["hooks"].as_object().unwrap();
-    for event_name in [
+
+    let load = |path: &str| -> Value {
+        serde_json::from_slice(&fs::read(pkg_dir.join(path)).unwrap()).unwrap()
+    };
+    let plugin = load(".claude-plugin/plugin.json");
+    let market = load(".claude-plugin/marketplace.json");
+    assert_eq!(market["name"], "aigit");
+    assert_eq!(plugin["name"], "aigit-agent");
+    let mut entries = market["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["name"] == plugin["name"]);
+    assert_eq!(entries.next().unwrap()["source"], "./");
+    assert!(entries.next().is_none(), "duplicated aigit-agent@aigit");
+    let manifest = load("hooks/hooks.json");
+    let hooks = manifest["hooks"].as_object().unwrap();
+    const EXPECTED_EVENTS: [&str; 10] = [
         "SessionStart",
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
         "PostToolUseFailure",
         "PostToolBatch",
+        "SubagentStop",
         "Stop",
         "StopFailure",
         "SessionEnd",
-    ] {
-        let groups = hooks_map.get(event_name).and_then(Value::as_array).unwrap();
+    ];
+    assert_eq!(hooks.len(), EXPECTED_EVENTS.len());
+    for event in EXPECTED_EVENTS {
+        let groups = hooks[event].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{event}: expected a single hook group");
+        let commands = groups[0]["hooks"].as_array().unwrap();
+        assert_eq!(commands.len(), 1, "{event}: expected a single command");
+        assert_eq!(commands[0]["type"], "command");
         assert_eq!(
-            groups[0]["hooks"][0]["command"].as_str(),
-            Some(format!("aigit-agent hook claude {event_name}").as_str())
+            commands[0]["command"],
+            format!("aigit-agent hook claude {event}")
         );
     }
+}
 
+#[test]
+fn validate_and_smoke_install_plugin_package_in_temp_home() {
+    if !common::expensive() {
+        return;
+    }
+    let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/claude");
     let tmp_home = TempDirGuard::new("aigit-agent-claude-home");
+    let claude_config_dir = tmp_home.path().join(".claude");
+    let xdg_config_home = tmp_home.path().join(".config");
+    let work_dir = tmp_home.path().join("work");
+    fs::create_dir_all(&claude_config_dir).unwrap();
+    fs::create_dir_all(&xdg_config_home).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
     let run_claude = |args: &[&str]| {
         let out = Command::new("claude")
             .args(args)
+            .current_dir(&work_dir)
             .env("HOME", tmp_home.path())
+            .env("USERPROFILE", tmp_home.path())
+            .env("XDG_CONFIG_HOME", &xdg_config_home)
+            .env("CLAUDE_CONFIG_DIR", &claude_config_dir)
             .output()
             .expect("run claude CLI");
         assert!(
