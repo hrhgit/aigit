@@ -2,6 +2,8 @@
 
 本协议用于在内置四家之外以独立适配程序接入新 coding agent 宿主：无需重编 `aigit`、`aigit-agent` 或 `aigit-setup`，协议版本（`1`）独立于内核接口。内置四家（`claude`、`codex`、`agy`、`dsh`）当前仍由内置入口提供。
 
+`aigit-agent` 定义要接收的事实、可调用的操作和结果含义。适配器可以用任何语言实现，负责解析原生事件、按需补充事实、输出原生回复和报告执行结果。会话归属、发布、落地和待办结算由底座统一决定。按接口版本和声明的能力接入，无需对齐软件发行版号。升级后可以要求重开会话。
+
 - 批量装卸完整规范：[host-setup.md](host-setup.md) · `aigit setup` 集成：[../setup-extra-hosts.md](../setup-extra-hosts.md)
 - 可执行参考示例与端到端烟测：[demo-host/README.md](../../../aigit-plus/aigit-agent/examples/demo-host/README.md)、[aigit-agent-demo](../../../aigit-plus/aigit-agent/examples/demo-host/aigit-agent-demo)、[smoke.py](../../../aigit-plus/aigit-agent/examples/demo-host/smoke.py)
 - [Claude Code 双向进程实验](../../../aigit-plus/aigit-agent/adapters/claude/README.md)复用随包适配库。其他语言可以直接使用本协议，见 [Python 对照样例](../../../aigit-plus/aigit-agent/examples/claude-host/README.md)。
@@ -84,7 +86,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 {"version":1,"lookup":"wake_address","result":"endpoint/alpha"}
 ```
 
-每次查询都在目录锁外完成，沿用每帧时限。答复时复核程序和登记，重新拿锁后核对会话及代数，地址已变化时保留较新的地址。连接旧底座时，应直接给出已知关系和地址或使用 `keep`。旧版不识别 `lookups`，会拒绝 `deferred`。
+每次查询都在目录锁外完成，沿用每帧时限。答复时复核程序和登记，重新拿锁后核对会话及代数，地址已变化时保留较新的地址。使用 `deferred` 必须声明 `wake_address` 查询能力。程序不支持请求的协议版本时明确报错，不改用旧协议重试。
 
 ### 响应与原生回话（底座 → 适配器）
 
@@ -148,6 +150,7 @@ PY
 
 底座按目录记录 `session.host`、`session.id`、`session.session_gen` 与 `session.binding`（`program`、`file_stamp`、`wake`）：
 
+- **具名主会话开场**会在目录锁外复核外部适配器登记及文件身份，重新加锁后再判断归属。若之前的会话在此期间正常结束，允许按结束后的状态再核对一次。已有其他会话接管时拒绝迟到开场。同一版本也遵守这条规则，普通工具事件不增加这次复核。
 - **同宿主换 `session`**：目录已有具名会话（`session.id` 非空）时，非当前 `event.session` 的常规 hook、带 `session:null` 的 `session_start`，以及带旧 `event.session` 或 `session:null` 的子 agent `session_start` 均直接报错（`ok:false`）；切换会话须由主会话发带非空 `session` 的 `session_start`。目录尚无会话号时仍允许匿名初次 `session_start`。
 - **换宿主或程序更新**：`host`、`program` 或 `file_stamp` 任一变化时，即使旧会话已结束，也不能凭同号的 `turn_start`、子 agent 或 `session:null` 接管；须由当前宿主发带非空 `session` 的 `session_start` 接管。
 - **首次取得会话号**时，先前匿名 hook 尚未确认的答复失效。原待办留在收件箱，子任务与阅读记录仍在。旧回执返回 `confirmed:false`。

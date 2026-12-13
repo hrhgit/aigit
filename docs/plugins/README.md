@@ -19,6 +19,8 @@
 
 一个插件可以只用其中一种，也可以几种都用：aigit 叫它的时候第一个参数说明是哪一种，程序按第一个参数分开处理就行。
 
+插件也可以[声明自己的扩展接口](../plan-local/extensions.md)。例如接入新宿主时，按 [`aigit-agent` 的宿主协议](../plus/agent/host-wire.md)提供事件和执行结果即可。协作规则由 `aigit-agent` 统一维护，子插件无需加入内核或链接 Rust 库。
+
 最小的例子，接上了前三种（`aigit-log`）：
 
 ```sh
