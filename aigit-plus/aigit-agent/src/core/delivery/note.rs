@@ -277,7 +277,11 @@ impl Note {
     /// Reverted landings legitimately delete newly added files, so reverted
     /// notices stay attached to those paths until touched or recreated.
     pub fn prunes_missing_paths(&self) -> bool {
-        self.from == CORE && !self.todo && !reverted::is_note(self)
+        // A note carried by an unconfirmed reply is immutable until its
+        // receipt is settled. Pruning a missing path would change its
+        // fingerprint and make the already-written reply impossible to
+        // confirm, or cause the remaining path to be delivered twice.
+        self.pending.is_none() && self.from == CORE && !self.todo && !reverted::is_note(self)
     }
 
     /// Drop missing workdir paths from a core plain note; returns `false` if

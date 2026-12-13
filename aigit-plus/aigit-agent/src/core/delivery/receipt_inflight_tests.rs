@@ -510,3 +510,31 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
         Reply::Nothing
     );
 }
+
+#[test]
+fn missing_path_is_not_pruned_while_write_receipt_is_in_flight() {
+    let mut note = Note::new(
+        CORE,
+        "caught-up:files",
+        false,
+        vec!["f.txt".into(), "g.txt".into()],
+        "files changed".into(),
+    );
+    let ticket = Ticket::new();
+    note.pending = Some(super::Pending {
+        id: ticket.id.clone(),
+        pid: ticket.pid,
+        until: now() + IN_FLIGHT_SECS,
+        session_gen: 0,
+        of: super::fingerprint(&note),
+        told: vec!["f.txt".into()],
+        whole: false,
+    });
+    let dir = std::env::temp_dir().join(format!("aigit-receipt-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), "f").unwrap();
+    assert!(note.prune_missing_paths(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(note.paths, ["f.txt", "g.txt"]);
+}
