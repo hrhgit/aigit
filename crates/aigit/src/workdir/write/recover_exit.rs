@@ -62,16 +62,11 @@ pub fn sync_recover(center: &Center, wd: &mut WorkDir, code: &str) -> Result<(Va
     } else {
         None
     };
-    let outer = wd.in_step.replace(true);
-    let scene = look(center, wd, path);
-    let result = scene.and_then(|scene| {
-        if code.is_empty() {
-            return Ok(preview(&scene));
-        }
-        execute(center, wd, &scene, code)
-    });
-    wd.in_step.set(outer);
-    result
+    let scene = look(center, wd, path)?;
+    if code.is_empty() {
+        return Ok(preview(&scene));
+    }
+    execute(center, wd, &scene, code)
 }
 
 impl WorkDir {
@@ -90,11 +85,10 @@ impl WorkDir {
 impl WorkDir {
     /// Read-only: what the pending record can prove, for `status`. Writes
     /// nothing (the worktree is read through a scratch index).
-    pub(in crate::workdir) fn pending_diagnosis(&mut self, center: &Center) -> Value {
+    pub(in crate::workdir) fn pending_diagnosis(&self, center: &Center) -> Value {
         let Ok(Some((path, _))) = self.pending_journal(center) else {
             return Value::Null;
         };
-        let outer = self.in_step.replace(true);
         let step = fs::read(&path)
             .ok()
             .and_then(|b| super::super::compat::parse_write_step(&b).ok());
@@ -108,7 +102,6 @@ impl WorkDir {
             }}),
             Some((Err(e), _)) => json!({"verdict": "error", "why": e.message}),
         };
-        self.in_step.set(outer);
         found["journal"] = path.to_string_lossy().into();
         found
     }
@@ -138,7 +131,7 @@ fn look(center: &Center, wd: &mut WorkDir, path: PathBuf) -> Result<Scene> {
     let pos = wd.position()?;
     let main = center.main_info(true)?.main;
     let base = wd.base_against(center, &main)?;
-    let tree = wd.peek_tree(center)?;
+    let tree = wd.peek_tree_for_step(&step)?;
     let base_tree = center.git.tree_of(&base)?;
     // Preserve exact paths, including both ends of a rename. Two file-level
     // diffs suffice to detect a publish reversing the interrupted write.

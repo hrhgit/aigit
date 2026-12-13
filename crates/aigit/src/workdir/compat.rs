@@ -100,7 +100,7 @@ pub(crate) fn parse_write_step(bytes: &[u8]) -> std::result::Result<WriteStep, s
 pub(super) fn legacy_verdict(
     step: &WriteStep,
     center: &Center,
-    wd: &mut WorkDir,
+    wd: &WorkDir,
     pos: &Position,
 ) -> Result<Verdict> {
     let at = step.moved_ref(center, pos)?;

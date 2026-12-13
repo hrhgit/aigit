@@ -113,7 +113,7 @@ pub(crate) fn reached_main(
     let tree = match tree {
         Some(t) => t,
         None => {
-            owned_tree = wd.snapshot(center)?;
+            owned_tree = wd.peek_tree(center)?;
             &owned_tree
         }
     };

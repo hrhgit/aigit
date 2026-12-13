@@ -56,24 +56,6 @@ pub(crate) struct CatchUpWalk {
     pub error: Option<aigit_core::error::Error>,
 }
 
-/// Restore private-index trust when a read-only `snapshot()` in `catch_up`
-/// did not apply anything and `tree`/`base` still match the last published version.
-fn restore_trust(
-    wd: &mut WorkDir,
-    had_trust: bool,
-    tree: &str,
-    head: &str,
-    base: &str,
-) -> Result<()> {
-    if had_trust
-        && wd.state.last_tree.as_deref() == Some(tree)
-        && wd.state.last_base.as_deref() == Some(base)
-    {
-        wd.remember_index_snapshot(tree, head, base)?;
-    }
-    wd.save_if_dirty()
-}
-
 /// Finish any in-progress `following` (from a killed `followCommand`) or
 /// resolved `merging` record, running `reached_main` on completion (W05 #2).
 pub(crate) fn settle_in_progress(center: &Center, wd: &mut WorkDir) -> Result<bool> {
@@ -85,7 +67,7 @@ pub(crate) fn settle_in_progress(center: &Center, wd: &mut WorkDir) -> Result<bo
         && wd.state.unresolved.is_empty()
         && git_busy(&wd.gitdir).is_none()
     {
-        let tree = wd.snapshot(center)?;
+        let tree = wd.peek_tree(center)?;
         if wd.finalize(center, &tree, Who::Follow)? == FinalizeOutcome::Done {
             reached_main(center, wd, Some(&tree), &m.main, true)?;
             wd.clear_write_step()?;
@@ -264,10 +246,8 @@ fn blocked_paths(
 fn record_local_block(
     center: &Center,
     wd: &mut WorkDir,
-    had_trust: bool,
     tree: &str,
     head: &str,
-    base: &str,
     error_main: &str,
     blocked: BTreeSet<String>,
     is_conflict: bool,
@@ -286,7 +266,7 @@ fn record_local_block(
     ) {
         wd.state_dirty.set(true);
     }
-    restore_trust(wd, had_trust, tree, head, base)?;
+    wd.save_if_dirty()?;
     Ok(Some(CatchUpOutcome::Blocked {
         why: is_conflict.then(|| "主干和工作目录有冲突，请运行 aigit merge".into()),
         dirty: true,
@@ -304,8 +284,8 @@ fn apply_catch_up(
     target: &Target,
     error_main: &str,
 ) -> Result<CatchUpOutcome> {
-    let had_trust = wd.state.index.is_some();
-    let tree = wd.snapshot(center)?;
+    let staged = wd.stage_snapshot(center)?;
+    let tree = staged.tree().to_string();
     let m = target.merge(center, wd, &tree, base)?;
     let commit_base = target.commit_base(center, head, base)?;
     let main = target.commit.clone();
@@ -317,20 +297,18 @@ fn apply_catch_up(
         .into_iter()
         .collect();
     let conflicts = strings(&m["conflicts"]);
-    let (blocked, staged) =
+    let (blocked, staged_only) =
         blocked_paths(center, wd, head, base, &main, &conflicts, &written, &own)?;
     let is_conflict = !conflicts.is_empty();
     if let Some(blocked) = record_local_block(
         center,
         wd,
-        had_trust,
         &tree,
         head,
-        base,
         error_main,
         blocked,
         is_conflict,
-        staged,
+        staged_only,
     )? {
         return Ok(blocked);
     }
@@ -344,10 +322,11 @@ fn apply_catch_up(
             || center.cli.get(&seen_key(center))?.as_deref() != Some(head)
             || !center.git.is_ancestor(head, &main)?
         {
-            restore_trust(wd, had_trust, &tree, head, base)?;
+            wd.save_if_dirty()?;
             return Ok(CatchUpOutcome::Deferred);
         }
     }
+    staged.commit(wd)?;
     if let Some(line) = wd.follow_command()? {
         let run = Following {
             main,

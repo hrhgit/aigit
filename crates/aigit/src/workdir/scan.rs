@@ -1,5 +1,5 @@
-//! Worktree file scanning utilities: conflict-marker inspection, subtree listing,
-//! and test-only concurrent edit hook.
+//! Worktree conflict inspection (text markers, non-text entries, collision
+//! sidecars) and test-only concurrent edit hook.
 use super::resolution::{collision_root, is_relocated_sidecar};
 use aigit_core::Git;
 use aigit_core::error::{Result, err};
@@ -23,7 +23,7 @@ fn sidecar_matches(path: &str, sidecar: &str) -> bool {
 
 /// Whether `path` on disk still matches the recorded non-text conflict entry
 /// (`"<mode>:<oid>"`), meaning the author has not modified or deleted it yet (W06).
-pub(super) fn entry_matches_disk(git: &Git, path: &Path, spec: &str) -> Result<bool> {
+fn entry_matches_disk(git: &Git, path: &Path, spec: &str) -> Result<bool> {
     let Some((mode, oid)) = spec.split_once(':') else {
         return Ok(false);
     };
@@ -57,7 +57,7 @@ pub(super) fn entry_matches_disk(git: &Git, path: &Path, spec: &str) -> Result<b
 }
 
 /// Whether `path` still exists on disk (used for `fd~<oid>` collision sidecars).
-pub(super) fn path_exists_on_disk(path: &Path) -> Result<bool> {
+fn path_exists_on_disk(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -72,7 +72,7 @@ pub(super) fn path_exists_on_disk(path: &Path) -> Result<bool> {
 /// - `NotFound` -> `Ok(false)` (the file was deleted)
 /// - any other I/O error (`EACCES`, `ENOTCONN`, etc.) -> `Err` so callers never
 ///   clear `unresolved` while a file is temporarily unreadable.
-pub(super) fn has_markers(path: &Path) -> Result<bool> {
+fn has_markers(path: &Path) -> Result<bool> {
     if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
         return Ok(false);
     }
@@ -103,41 +103,6 @@ pub(super) fn test_edit(root: &Path) {
         && let Some((path, content)) = spec.split_once('=')
     {
         let _ = fs::write(root.join(path), content);
-    }
-}
-
-/// Every file below a directory, as paths from `root`. A directory that is
-/// a repository of its own (it has a `.git`) is not gone into: git does not
-/// go into it either.
-///
-/// `odd`: what has a name that text cannot carry (bytes that are not UTF-8).
-pub(super) fn files_below(
-    root: &Path,
-    dir: &str,
-    found: &mut BTreeSet<String>,
-    odd: &mut Vec<String>,
-) {
-    let here = root.join(dir);
-    if fs::symlink_metadata(here.join(".git")).is_ok() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(here) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            odd.push(format!("{dir}/{}", name.to_string_lossy()));
-            continue;
-        };
-        let path = format!("{dir}/{name}");
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => files_below(root, &path, found, odd),
-            Ok(_) => {
-                found.insert(path);
-            }
-            Err(_) => {}
-        }
     }
 }
 

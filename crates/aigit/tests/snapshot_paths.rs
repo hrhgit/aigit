@@ -6,11 +6,8 @@
 mod common;
 
 use common::Lab;
-#[cfg(unix)]
 use std::fs;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tree_files(lab: &Lab, dir: &Path, commit: &str) -> Vec<String> {
     lab.git(dir, &["ls-tree", "-r", "--name-only", commit])
@@ -248,5 +245,110 @@ fn mid_snapshot_worktree_vanish_reports_worktree_missing_and_preserves_index() {
     assert!(
         leftovers.is_empty(),
         "temp index must be cleaned up: {leftovers:?}"
+    );
+}
+
+/// Read-only staging in `catch_up`: when `spread` skips a workdir because of
+/// overlapping local edits (even unpublished edits after the last `publish`),
+/// `aigit-index` and private-index trust must stay intact so a subsequent
+/// `publish --path` stays on `"paths"` without pulling in unrelated files.
+/// Control: a workdir whose edits are disjoint still catches up normally.
+#[test]
+fn spread_skip_with_unpublished_edit_preserves_index_and_trust() {
+    let lab = Lab::new("snap-spread-skip-unpub");
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    let w3 = lab.connect("w3");
+
+    // w1 establishes a trusted private index at v1.
+    lab.set_line(&w1, "f.txt", 8, "w1-v1");
+    let first = lab.ok(&w1, &["publish"]);
+    assert_eq!(first["snapshot"], "full", "{first}");
+
+    let gitdir = PathBuf::from(lab.git(&w1, &["rev-parse", "--absolute-git-dir"]));
+    let idx_path = gitdir.join("aigit-index");
+    let idx_before = fs::read(&idx_path).unwrap();
+    let stamp_before = aigit_core::platform::file_stamp(&idx_path).unwrap();
+
+    // w1 makes an unpublished edit on f.txt plus an unlisted edit elsewhere.
+    // w3 (control) edits only an unrelated file.
+    lab.set_line(&w1, "f.txt", 8, "w1-v2");
+    lab.write(&w1, "unlisted.txt", "do-not-pull\n");
+    lab.write(&w3, "own.txt", "keep-own\n");
+
+    // w2 lands a disjoint line of f.txt; `spread` skips w1 (overlap on f.txt)
+    // and catches up w3 (control).
+    lab.set_line(&w2, "f.txt", 2, "w2-landed");
+    let landed = lab.ok(&w2, &["land"]);
+    assert_eq!(landed["entry"]["state"], "landed", "{landed}");
+    lab.settle();
+
+    // Control: w3 caught up cleanly while preserving its own file.
+    assert_eq!(lab.line(&w3, "f.txt", 2), "w2-landed");
+    assert_eq!(lab.read(&w3, "own.txt"), "keep-own\n");
+
+    // Skipped w1 must not have rewritten `aigit-index` or broken index trust.
+    assert_eq!(
+        fs::read(&idx_path).unwrap(),
+        idx_before,
+        "skipped spread must not overwrite aigit-index"
+    );
+    assert_eq!(
+        aigit_core::platform::file_stamp(&idx_path).unwrap(),
+        stamp_before,
+        "skipped spread must not rewrite aigit-index"
+    );
+    let next = lab.ok(&w1, &["publish", "--path", "f.txt"]);
+    assert_eq!(next["snapshot"], "paths", "{next}");
+    let commit = next["published"].as_str().unwrap();
+    let files = tree_files(&lab, &w1, commit);
+    assert!(
+        !files.contains(&"unlisted.txt".into()),
+        "paths publish must not fall back and pull in unlisted.txt: {files:?}"
+    );
+    assert!(
+        lab.git(&w1, &["show", &format!("{commit}:f.txt")])
+            .contains("w1-v2")
+    );
+}
+
+/// Unified `check-ignore` rule: a git-ignored directory whose name starts with
+/// `:` must be rejected as `path` (never treated as git pathspec magic and
+/// silently falling back to a full scan), while a non-ignored `:` directory
+/// succeeds on the fast `paths` scan.
+#[cfg(unix)]
+#[test]
+fn ignored_directory_with_leading_colon_is_rejected_without_fallback() {
+    let lab = Lab::new("snap-colon-ignored-dir");
+    let w1 = lab.connect("w1");
+    lab.write(&w1, ".gitignore", ":ign/\n");
+    lab.git(&w1, &["add", ".gitignore"]);
+    lab.git(&w1, &["commit", "-q", "-m", "ignore :ign"]);
+    lab.ok(&w1, &["land"]);
+    lab.settle();
+
+    lab.write(&w1, ":ign/secret.txt", "secret\n");
+    lab.write(&w1, "unrelated.txt", "must-not-publish\n");
+
+    // Failure guard: `:ign` must be rejected with `path`, opening no change.
+    let rej = lab.run(&w1, &["publish", "--path", ":ign"], &[], None);
+    assert_eq!(rej.code, 1, "{}", rej.out);
+    assert_eq!(rej.json["error"], "path", "{}", rej.out);
+    assert!(
+        lab.ok(&w1, &["status"])["status"].is_null(),
+        "rejected :ign must not fall back to full scan"
+    );
+
+    // Control: a non-ignored directory starting with `:` works in `paths` mode.
+    lab.write(&w1, ":kept/a.txt", "v1\n");
+    let seed = lab.ok(&w1, &["publish"]);
+    assert_eq!(seed["snapshot"], "full", "{seed}");
+    lab.write(&w1, ":kept/a.txt", "v2\n");
+    let ok = lab.ok(&w1, &["publish", "--path", ":kept"]);
+    assert_eq!(ok["snapshot"], "paths", "{ok}");
+    let commit = ok["published"].as_str().unwrap();
+    assert_eq!(
+        lab.git(&w1, &["show", &format!("{commit}::kept/a.txt")]),
+        "v2"
     );
 }

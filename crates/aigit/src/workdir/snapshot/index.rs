@@ -1,0 +1,224 @@
+//! Private snapshot index (`aigit-index`), atomic temporary index (`TempIndex`),
+//! staged read-only-until-commit handle (`StagedSnapshot`), and trust-slot
+//! management.
+use super::Snapshot;
+use super::ignore::pack_nul_paths;
+use super::walk::check_wt_on_err;
+use crate::workdir::WorkDir;
+use crate::workdir::state::STATE;
+use aigit_core::error::Result;
+use aigit_core::platform::failpoint;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+pub(in crate::workdir) const INDEX: &str = "aigit-index";
+
+/// Copy `src` to `dst` preserving its modification timestamp so git's
+/// second-granularity racy-git stat check remains accurate.
+fn copy_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let modified = fs::metadata(src)?.modified()?;
+    fs::copy(src, dst)?;
+    let copied = File::options().write(true).open(dst)?;
+    copied.set_modified(modified)
+}
+
+/// Scoped temporary private index (`aigit-index.tmp.<pid>`).
+/// Atomically renames onto `aigit-index` only after the snapshot succeeds and
+/// the worktree is verified live; cleans itself up on drop otherwise so no
+/// half-written or mid-unmount index is ever left behind.
+struct TempIndex {
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    had_private: bool,
+    committed: bool,
+}
+
+impl TempIndex {
+    fn prepare(gitdir: &Path) -> Self {
+        let final_path = gitdir.join(INDEX);
+        let tmp_path = gitdir.join(format!("{INDEX}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(format!("{}.lock", tmp_path.display()));
+        let _ = fs::remove_file(gitdir.join(format!("{INDEX}.lock")));
+        let had_private = final_path.is_file();
+        let seed = if had_private {
+            final_path.as_path()
+        } else {
+            &gitdir.join("index")
+        };
+        if seed.is_file() && copy_preserving_mtime(seed, &tmp_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Self {
+            final_path,
+            tmp_path,
+            had_private,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) -> Result<()> {
+        fs::rename(&self.tmp_path, &self.final_path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+            let _ = fs::remove_file(format!("{}.lock", self.tmp_path.display()));
+        }
+    }
+}
+
+/// Uncommitted snapshot built inside a `TempIndex`.
+///
+/// Dropping it cleans up the temp file without modifying `aigit-index` or
+/// `state.index`. Calling `commit` re-verifies worktree liveness, clears
+/// private-index trust, atomically installs `aigit-index`, and records the
+/// refreshed real-index stamp.
+pub(in crate::workdir) struct StagedSnapshot {
+    tree: String,
+    tmp: TempIndex,
+    next_stamp: Option<Option<String>>,
+}
+
+impl StagedSnapshot {
+    pub(in crate::workdir) fn tree(&self) -> &str {
+        &self.tree
+    }
+
+    pub(super) fn into_tree(self) -> String {
+        self.tree
+    }
+
+    pub(in crate::workdir) fn commit(self, wd: &mut WorkDir) -> Result<()> {
+        self.commit_with_failpoint(wd, None).map(|_| ())
+    }
+
+    pub(super) fn commit_with_failpoint(
+        self,
+        wd: &mut WorkDir,
+        fp: Option<&str>,
+    ) -> Result<String> {
+        wd.ensure_worktree()?;
+        wd.clear_index_snapshot()?;
+        self.tmp.commit()?;
+        if let Some(stamp) = self.next_stamp
+            && wd.state.real_index_stamp != stamp
+        {
+            wd.state.real_index_stamp = stamp;
+            wd.state_dirty.set(true);
+        }
+        if let Some(name) = fp {
+            failpoint(name);
+        }
+        Ok(self.tree)
+    }
+}
+
+impl WorkDir {
+    /// Remove the private snapshot index file if present (e.g. after a
+    /// rejected publish left unpublishable entries in `aigit-index`).
+    pub(in crate::workdir) fn drop_private_index(&self) {
+        let _ = fs::remove_file(self.gitdir.join(INDEX));
+    }
+
+    pub(in crate::workdir) fn remember_index_snapshot(
+        &mut self,
+        tree: &str,
+        head: &str,
+        base: &str,
+    ) -> Result<()> {
+        if self.state.change.is_some()
+            && self.state.last_version.is_some()
+            && self.state.last_tree.as_deref() == Some(tree)
+            && self.state.index.set(tree, head, base)
+        {
+            return self.save();
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_index_snapshot(&mut self) -> Result<()> {
+        if self.state.index.clear() && self.gitdir.join(STATE).is_file() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Return the trusted previous version tree OID when private-index trust
+    /// still matches `(base, head)`, the active change has a recorded version,
+    /// and `aigit-index` exists on disk.
+    pub(super) fn trusted_prev_tree(&self, base: &str, head: &str) -> Option<String> {
+        let trust = self.state.index.get()?;
+        (self.state.change.is_some()
+            && self.state.last_version.is_some()
+            && self.state.last_tree.as_deref() == Some(trust.tree.as_str())
+            && self.state.last_base.as_deref() == Some(base)
+            && trust.head == head
+            && trust.base == base
+            && self.gitdir.join(INDEX).is_file())
+        .then(|| trust.tree.clone())
+    }
+
+    pub(super) fn build_full_temp_index(&self) -> Result<StagedSnapshot> {
+        let tmp = TempIndex::prepare(&self.gitdir);
+        let index = tmp.tmp_path.to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        check_wt_on_err(self, self.git.run_env(&["add", "-A"], &env, None))?;
+        let synced = check_wt_on_err(self, self.sync_real_ignored(&index, tmp.had_private))?;
+        check_wt_on_err(self, self.drop_newly_ignored(&index, None, synced.cache))?;
+        let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
+        Ok(StagedSnapshot {
+            tree,
+            tmp,
+            next_stamp: synced.next_stamp,
+        })
+    }
+
+    /// Execute `SnapshotScope::Named` against `TempIndex`, falling back to a
+    /// full private-index scan if scoped `git add -A` exits non-zero on a live
+    /// worktree.
+    pub(super) fn snapshot_named_index(&mut self, paths: &[String]) -> Result<Snapshot> {
+        let raw: Vec<Vec<u8>> = paths.iter().map(|p| p.as_bytes().to_vec()).collect();
+        if let Some(staged) = self.stage_named_temp_index(&raw)? {
+            let tree = staged.commit_with_failpoint(self, None)?;
+            return Ok(Snapshot {
+                tree,
+                mode: "paths",
+            });
+        }
+        let tree = self
+            .build_full_temp_index()?
+            .commit_with_failpoint(self, None)?;
+        Ok(Snapshot { tree, mode: "full" })
+    }
+
+    fn stage_named_temp_index(&self, specs: &[Vec<u8>]) -> Result<Option<StagedSnapshot>> {
+        let tmp = TempIndex::prepare(&self.gitdir);
+        let index = tmp.tmp_path.to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        let input = pack_nul_paths(specs.iter().map(Vec::as_slice));
+        let add = [
+            "--literal-pathspecs",
+            "add",
+            "-A",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let out = check_wt_on_err(self, self.git.exec_input(&add, &env, Some(&input)))?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        check_wt_on_err(self, self.drop_newly_ignored_scoped(&index, specs))?;
+        let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
+        Ok(Some(StagedSnapshot {
+            tree,
+            tmp,
+            next_stamp: None,
+        }))
+    }
+}

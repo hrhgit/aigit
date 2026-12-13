@@ -29,7 +29,6 @@ mod snapshot;
 mod state;
 mod state_slots;
 mod sync;
-mod tree_snap;
 pub(crate) mod unpublished;
 mod view;
 pub(crate) mod worktree;

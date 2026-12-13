@@ -54,7 +54,7 @@ impl WriteStep {
         }
     }
 
-    pub(super) fn verdict(&self, center: &Center, wd: &mut WorkDir) -> Result<Verdict> {
+    pub(super) fn verdict(&self, center: &Center, wd: &WorkDir) -> Result<Verdict> {
         let pos = wd.position()?;
         if self.format > STEP_FORMAT {
             let why = "记录是更新版本的 aigit 写的，这个版本读不懂";
@@ -90,7 +90,7 @@ impl WriteStep {
         })
     }
 
-    fn ref_verdict(&self, center: &Center, wd: &mut WorkDir, pos: &Position) -> Result<Verdict> {
+    fn ref_verdict(&self, center: &Center, wd: &WorkDir, pos: &Position) -> Result<Verdict> {
         let at = self.moved_ref(center, pos)?;
         let Some(want) = self.ref_to.as_deref() else {
             if self.target_in_history(center, at.as_deref(), &pos.0)? {
@@ -135,7 +135,7 @@ impl WriteStep {
     pub(in crate::workdir) fn writes_undone(
         &self,
         center: &Center,
-        wd: &mut WorkDir,
+        wd: &WorkDir,
         pos: &Position,
     ) -> Result<bool> {
         if pos.0 != self.from || pos.1 != self.branch {
@@ -146,7 +146,7 @@ impl WriteStep {
         let git = &center.git;
         let affected = diff_tree_entries(git, &self.files.from, &self.files.to)?;
         if !affected.is_empty() {
-            let now = wd.peek_tree(center)?;
+            let now = wd.peek_tree_for_step(self)?;
             let moved: BTreeSet<_> = diff_tree_entries(git, &self.files.from, &now)?
                 .into_iter()
                 .map(|entry| entry.path)

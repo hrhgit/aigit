@@ -1,7 +1,7 @@
 //! Applying worktree files and installing a checked copy of Git's real index.
 use super::super::WorkDir;
-use super::super::scan::{files_below, test_edit};
-use super::super::snapshot::INDEX;
+use super::super::scan::test_edit;
+use super::super::snapshot::{INDEX, files_below};
 use super::index_undo::IndexPathRecord;
 use super::recover_files::WriteStep;
 use aigit_core::error::{Error, Result, err};

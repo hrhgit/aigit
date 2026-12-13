@@ -52,10 +52,6 @@ impl IndexTrustSlot {
         self.0.as_ref()
     }
 
-    pub fn is_some(&self) -> bool {
-        self.0.is_some()
-    }
-
     /// Update the trust triple. Returns `true` when it changed.
     pub fn set(&mut self, tree: &str, head: &str, base: &str) -> bool {
         if let Some(cur) = &self.0

@@ -2,7 +2,7 @@
 use super::adopt::{ChangeVersions, fetch_change_versions};
 use super::done::reached_main;
 use super::report::{ReportMode, report_with};
-use super::snapshot::{INDEX, SnapshotScope};
+use super::snapshot::SnapshotScope;
 use super::{Describe, Outcome, WorkDir, clean};
 use crate::center::Center;
 use crate::mirror::Who;
@@ -11,7 +11,6 @@ use aigit_core::names;
 use aigit_core::platform::{now, test_pause};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_PUBLISH_ROUNDS: usize = 8;
@@ -274,7 +273,7 @@ impl WorkDir {
             }
         }
         if e.code == "submodule" || e.code == "path" {
-            let _ = fs::remove_file(self.gitdir.join(INDEX));
+            self.drop_private_index();
         }
         Err(e)
     }
