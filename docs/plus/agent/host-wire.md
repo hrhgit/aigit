@@ -28,7 +28,7 @@ git -C "$REPO" config --local aigit-agent.host.demo.path /abs/path/to/aigit-agen
 aigit-agent host hook <id> <已登记的绝对路径>
 ```
 
-`<已登记的绝对路径>` 须与本地登记值**原样完全一致**（不做软链归一）。通信为双向 NDJSON（每帧单行 JSON + `\n` 并 `flush`，上限 **4 MiB**）；底座每次读 stdin / 写 stdout 限时 **5 秒**（不限制内核决策与轮末等待）。成功退出 `0`；出错向 stdout 写 `{"version":1,"ok":false,"message":"..."}` 并退出 `1`。若写入失败或超时，输出可能只有半帧，底座直接退出 `1`，不再向同一管道写第二帧。底座调用外部适配器时设 `AIGIT_AGENT_HOST_CALL`，同步回调 `host setup`/`host hook` 会报递归错误。
+`<已登记的绝对路径>` 须与本地登记值**原样完全一致**（不做软链归一）。通信为双向 NDJSON（每帧单行 JSON 对象 + `\n` 并 `flush`，上限 **4 MiB**）；底座每次读 stdin / 写 stdout 限时 **5 秒**（不限制内核决策与轮末等待）。成功退出 `0`；出错向 stdout 写 `{"version":1,"ok":false,"message":"..."}` 并退出 `1`。若写入失败或超时，输出可能只有半帧，底座直接退出 `1`，不再向同一管道写第二帧。底座调用外部适配器时设 `AIGIT_AGENT_HOST_CALL`，同步回调 `host setup`/`host hook` 会报递归错误。
 
 ### 请求字段与默认值（适配器 → 底座）
 
@@ -43,7 +43,8 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `before_model` | `bool` | `false` | 宿主是否在工具批间发 `before_model`（影响占位回收/升格） |
 | `foreground_hold` | `bool` | `false` | `before_tool` 是否占前台 `hold`（shell/多文件工具置 `true`） |
 | `session_source` | `string\|null` | `null` | `session_start` 来源（如 `"startup"`/`"resume"`/`"compact"`） |
-| `wake_witness` | object | `{"kind":"keep"}` | `{"kind":"keep"}` 或 `{"kind":"address","address":"..."}`（非空更新 `wake_to`，子 agent/`session_end` 忽略）；**拒绝** `{"kind":"deferred"}` |
+| `wake_witness` | object | `{"kind":"keep"}` | `{"kind":"keep"}` 或 `{"kind":"address","address":"..."}`（非空更新 `wake_to`，子 agent/`session_end` 忽略）；声明 `wake_address` 后可用 `{"kind":"deferred"}` |
+| `lookups` | array | `[]` | 本次适配器能回答的查询名，可选 `lineage` 和 `wake_address` |
 
 `event` 字段（缺省即 `null`/空）：
 
@@ -61,9 +62,31 @@ aigit-agent host hook <id> <已登记的绝对路径>
 - **`event.tool`**：`name`（**必填**）；可选字段及默认：`id: null`、`writes: null`（`null`=未知、整目录 `publish`；`[]`=已知不写、跳过 `publish`；`[路径]`=精确 `publish --path`，相对 `cwd` 或绝对）、`whole_file_writes: []`（`before_tool` 且 `replies.deny:true` 时拦未读 `caught-up` 已有文件）、`reads: []`、`read_ranges: []`（`{path,start,end}` 1-based 闭区间；仅 `ok:true` 清 `caught-up`）、`looks: []`（`ok!=false` 记 `looklog`）、`command: null`、`ok: null`、`background: null`（`before_tool` 上 `false`=同步、`true`=后台占位、`null`=未知且默认视作可异步升格占位）、`task_id: null`。
 - **`event.turn_end`**：默认 `{outcome:"unknown",background:null,can_continue:false,continued:false}`。`outcome` 为 `"normal"|"failed"|"unknown"`；是否允许返回 `continue` 由顶层 **`replies.continue`** 决定（`turn_end.can_continue` 仅作可选元信息）；`continued:true` 抑制再次续行。
 
+### 按需查询（可选）
+
+适配器只声明本次能回答的查询。未声明时，底座不发中间帧，原有适配器仍可直接读最终响应。声明后，在同一管道循环读取，遇到 `lookup` 就答一行并刷新，直到收到 `reply` 或 `ok:false`。整个过程无需再启动一个宿主进程。中间帧不应交给模型，不能用来确认待办。
+
+底座在首次遇到缺少父子关系的子任务时才查询 `lineage`。按顺序举例，第一行是底座发出的查询，第二行是适配器答复。
+
+```jsonl
+{"version":1,"ok":true,"lookup":"lineage"}
+{"version":1,"lookup":"lineage","result":{"parent_is_root":true}}
+```
+
+已知直接上级时也可回 `{"parent":"上级编号"}`。二者只能给一个。确实未知时回 `result:null`，按未知关系登记，后续可用内联事实补齐。缺少 `result` 或答错类别会报错，不记作已查。
+
+主会话使用 `wake_witness.kind=deferred` 时，底座按需给出上一次地址 `previous`，初次为 `null`。回非空地址更新，回 `result:null` 保留原地址。子任务和 `session_end` 不发起地址查询。
+
+```jsonl
+{"version":1,"ok":true,"lookup":"wake_address","previous":null}
+{"version":1,"lookup":"wake_address","result":"endpoint/alpha"}
+```
+
+每次查询都在目录锁外完成，沿用每帧时限。答复时复核程序和登记，重新拿锁后核对会话及代数，地址已变化时保留较新的地址。连接旧底座时，应直接给出已知关系和地址或使用 `keep`。旧版不识别 `lookups`，会拒绝 `deferred`。
+
 ### 响应与原生回话（底座 → 适配器）
 
-第 1 行响应为 `{"version":1,"ok":true,"reply":<Reply>,"ack":<bool>}`，`reply` 四选一，由适配器译成原生输出：
+最终响应为 `{"version":1,"ok":true,"reply":<Reply>,"ack":<bool>}`，`reply` 四选一，由适配器译成原生输出：
 
 | `reply` | 含义 | 触发前提 |
 |---|---|---|
@@ -115,7 +138,7 @@ PY
 ## 4. 应答回执与失联重送
 
 - **何时 `ack: true`**：仅当 `reply` 携带来自 `inbox.notes` 的话（挂文件附注、`caught-up`、`peer:*`、待办、一次性附注、轮末 `continue`）；仅开场提醒或现算主检出警告为 `ack: false`。
-- **先落盘后回话**：版本发布、占位、落地请求和会话更新在写第 1 行响应前已落盘；回执只结算话，绝不重跑 `decide`、不重复发布或入队。
+- **先落盘后回话**：版本发布、占位、落地请求和会话更新在写最终响应前已落盘；回执只结算话，绝不重跑 `decide`、不重复发布或入队。
 - **两步确认与 `confirmed: false`**：收到 `ack: true` 后须先写出并 `flush` 原生回复，再在原连接发 `{"version":1,"written":true}\n`，读 `{"version":1,"ok":true,"confirmed":<bool>}`。写出失败发 `written:false` 或关闭管道。若 `written:false`、话被替换/撤回重挂或 `session_gen` 已变，底座返回 `confirmed:false`，对应话留待下次送出。
 - **失联重送**：发回执前断管、超时（5 秒）或回执版本错误时，底座退出 `1` 并立即释放 `Note::pending`；若底座异常强杀，在途标记在持锁 `pid` 消失或 **30 秒**（`IN_FLIGHT_SECS`）后自动失效。未确认的话留在 `due`/`due_next_turn`，于下次可带话 hook 重送。
 
@@ -147,5 +170,5 @@ PY
 ## 7. 诊断、边界与性能取舍
 
 - **诊断**：`aigit setup --host <id> --check --json` 看 `hosts[]`（含 `external:true`、`program`、`dirs`、`missing_dirs`）及 `host_not_registered`/`host_setup_unsupported`/`host_setup_protocol`/`extra_host_failed`；`aigit agent status --json` 看 `session`、`idle`、`woken`、`alarms` 与 `held[]` 的 `sent`（待回执）、`wake_unconfirmed`（唤醒未确认）。`setup`/`wake` 非零退出且 stdout 无非空 `message` 时，底座截取最多 **4096 字节** stderr。端到端自检见 `python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py --bin-dir <debug目录> --json`。
-- **已知边界**：内置四家尚未迁出为外部包；`written:true` 仅证明交到宿主通道，不证明模型已读；写出原生回复后发回执前崩溃会触发至少一次投递（但绝不重复发布/入队）；外部协议不支持 `wake_witness.deferred` 与延迟 `resolve_lineage`；无常驻服务，不可唤醒或 `wake_unconfirmed` 的待办留待下次 hook；适配器子进程不得继承管道句柄（否则 5 秒读完等待超时并杀进程组）；升级适配器改变 `file_stamp`，活跃会话须发新 `session_start` 后继续。
+- **已知边界**：内置四家尚未迁出为外部包；`written:true` 仅证明交到宿主通道，不证明模型已读；写出原生回复后发回执前崩溃会触发至少一次投递（但绝不重复发布/入队）；无常驻服务，不可唤醒或 `wake_unconfirmed` 的待办留待下次 hook；适配器子进程不得继承管道句柄（否则 5 秒读完等待超时并杀进程组）；升级适配器改变 `file_stamp`，活跃会话须发新 `session_start` 后继续。
 - **性能取舍**：普通 `before_tool`（非前台占位、非后台、非整文件覆写）**必须在适配器内先快速短路退出 0**，做到 0 次底座进程；进入完整判断时比内置宿主多一次子进程跳转（`setup` 已按宿主并行并整批传 `dirs`，`ack` 与 `wake` 均在目录锁外）。底座 `IO_TIMEOUT`（5 秒）只限管道读写，不限 `turn_end` 等落地（`turnEndWait` 默认 20 秒、上限 600 秒 + `confirmWait` 默认 10 秒），适配器调用 `host hook` 须给足轮末超时。

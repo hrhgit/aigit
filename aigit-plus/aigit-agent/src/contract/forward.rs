@@ -98,12 +98,23 @@ pub trait HookResolvers {
         None
     }
 
+    /// `None` is a successful lookup with an unknown parent. A transport
+    /// failure must not register an unknown parent and suppress later lookups.
+    fn try_resolve_lineage(&self) -> Result<Option<Lineage>, String> {
+        Ok(self.resolve_lineage())
+    }
+
     fn needs_wake_resolve(&self, _prev: Option<&str>) -> bool {
         false
     }
 
     fn resolve_wake_address(&self, _prev: Option<&str>) -> Option<String> {
         None
+    }
+
+    /// Like `try_resolve_lineage`, distinguish no new evidence from a broken exchange.
+    fn try_resolve_wake_address(&self, prev: Option<&str>) -> Result<Option<String>, String> {
+        Ok(self.resolve_wake_address(prev))
     }
 }
 

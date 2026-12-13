@@ -151,12 +151,12 @@ pub(super) fn resolve_deferred_lineage(
             save_before: false,
             allow_attach: true,
         },
-        || resolvers.resolve_lineage(),
+        || resolvers.try_resolve_lineage(),
     )?
     else {
         return Ok(None);
     };
-    Ok(Some((locked, LineageLookup::Resolved(lineage))))
+    Ok(Some((locked, LineageLookup::Resolved(lineage?))))
 }
 
 /// Apply an inline or deferred wake-address witness, running expensive
@@ -181,7 +181,7 @@ pub(super) fn apply_wake_witness(
         WakeWitness::Deferred { .. } => {
             let prev = locked.state.session.wake_to.clone();
             if !resolvers.needs_wake_resolve(prev.as_deref()) {
-                if let Some(to) = resolvers.resolve_wake_address(prev.as_deref()) {
+                if let Some(to) = resolvers.try_resolve_wake_address(prev.as_deref())? {
                     locked.state.session.wake_to = Some(to);
                 }
                 return Ok(Some(locked));
@@ -197,12 +197,12 @@ pub(super) fn apply_wake_witness(
                     save_before: true,
                     allow_attach: false,
                 },
-                || resolvers.resolve_wake_address(prev.as_deref()),
+                || resolvers.try_resolve_wake_address(prev.as_deref()),
             )?
             else {
                 return Ok(None);
             };
-            if let Some(to) = resolved
+            if let Some(to) = resolved?
                 && locked.state.session.wake_to == prev
             {
                 locked.state.session.wake_to = Some(to);

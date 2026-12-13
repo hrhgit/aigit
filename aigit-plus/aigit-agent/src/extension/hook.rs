@@ -1,9 +1,12 @@
 //! A single duplex exchange. Only the adapter renders the native response.
 //! Receipt I/O is bounded and outside the critical section of every directory.
 
+mod lookup;
+
+use self::lookup::{Lookup, Resolvers};
 use super::{process, selected};
 use crate::contract::{
-    CONTRACT_VERSION, HookInput, HookResolvers, HostBinding, Moment, WakeCapabilities, WakeWitness,
+    CONTRACT_VERSION, HookInput, HostBinding, Moment, WakeCapabilities, WakeWitness,
 };
 use crate::core;
 use aigit_plugin_kit::{fsutil, platform};
@@ -24,6 +27,8 @@ struct Event {
     version: u32,
     #[serde(default)]
     wake: WakeCapabilities,
+    #[serde(default)]
+    lookups: Vec<Lookup>,
     #[serde(flatten)]
     input: HookInput,
 }
@@ -32,12 +37,6 @@ struct Event {
 struct Ack {
     version: u32,
     written: bool,
-}
-
-impl HookResolvers for HostBinding {
-    fn binding(&self) -> Option<&HostBinding> {
-        Some(self)
-    }
 }
 
 /// The CLI exits after this single exchange. A peer may keep either pipe
@@ -76,6 +75,11 @@ fn read<T: DeserializeOwned>(what: &'static str) -> Result<T, String> {
         }
         Ok(line)
     })?;
+    // Serde accepts positional arrays for structs, including [1, true] for
+    // Ack. Only named fields in a JSON object can confirm an actual delivery.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(format!("{what}必须是 JSON 对象"));
+    }
     serde_json::from_slice(&bytes).map_err(|e| format!("{what}格式错误：{e}"))
 }
 
@@ -137,8 +141,12 @@ fn validate(frame: &mut Event, id: &str, cwd: &Path) -> Result<(), String> {
     if matches!(event.moment, Moment::BeforeTool | Moment::AfterTool) && event.tool.is_none() {
         return Err("工具事件缺少 event.tool".into());
     }
-    if matches!(frame.input.wake_witness, WakeWitness::Deferred { .. }) {
-        return Err("外部宿主请直接提供 wake_witness.address，或使用 keep".into());
+    if matches!(frame.input.wake_witness, WakeWitness::Deferred { .. })
+        && !frame.lookups.contains(&Lookup::WakeAddress)
+    {
+        return Err(
+            "deferred 需要声明 lookups 中的 wake_address，或直接提供 address / keep".into(),
+        );
     }
     Ok(())
 }
@@ -166,7 +174,12 @@ fn exchange(args: &[String]) -> Result<(), ExchangeError> {
         stamp,
         wake: frame.wake,
     };
-    let (reply, receipt) = core::receipt::decide_bound(&frame.input, &binding)?;
+    let resolvers = Resolvers::new(binding, &frame.lookups, id, &cwd);
+    let decision = core::receipt::decide_bound(&frame.input, &resolvers);
+    if resolvers.output_failed() {
+        return Err(ExchangeError::StdoutFailed);
+    }
+    let (reply, receipt) = decision?;
     write(json!({"version":CONTRACT_VERSION,"ok":true,"reply":reply,"ack":receipt.is_some()}))?;
     if let Some(receipt) = receipt {
         let ack: Ack = read("读取宿主回执")?;

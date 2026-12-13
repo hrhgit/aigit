@@ -178,6 +178,21 @@ fn rejects_wrong_version_program_host_cwd_raw_and_nested_dispatch_before_state()
 }
 
 #[test]
+fn positional_array_cannot_confirm_an_unwritten_reply() {
+    let scene = Scene::new("wire-positional-ack", &["a"]);
+    let host = Host::new(&scene, "a", "alpha");
+    host.quiet("session_start");
+    host.send("still pending");
+    let mut child = host.start(&host.request("turn_end"));
+    assert_eq!(receive(&mut child)["ack"], true);
+    writeln!(child.stdin.as_mut().unwrap(), "[1,true]").unwrap();
+    let reply = receive(&mut child);
+    assert!(!child.wait().unwrap().success(), "{reply}");
+    assert_eq!(reply["ok"], false);
+    assert_eq!(host.pending().unwrap()["text"], "still pending");
+}
+
+#[test]
 fn dropped_ack_retries_the_message_and_a_late_ack_cannot_finish_its_replacement() {
     let scene = Scene::new("wire-receipt", &["a"]);
     let host = Host::new(&scene, "a", "alpha");
@@ -656,3 +671,6 @@ fn late_events_after_session_end_ignore_same_host_and_reject_foreign_mid_session
     assert_eq!(scene.state("a")["session"]["host"], "beta");
     assert!(scene.state("a")["session"]["ended"].is_null());
 }
+
+#[path = "host_wire/lookup.rs"]
+mod lookup;
