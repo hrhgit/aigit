@@ -2,7 +2,7 @@
 
 use crate::platform::ProcessGroupChild;
 use aigit_host_kit::frame::{MAX_FRAME, decode, encode};
-use aigit_plugin_kit::{aigit, fsutil};
+use aigit_plugin_kit::{aigit, fsutil, platform};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -34,15 +34,15 @@ pub(super) fn check_nested(op: &str) -> Result<(), String> {
 /// Invoke the selected absolute program outside directory locks. The caller
 /// validates the response according to the operation's protocol.
 pub fn invoke(program: &Path, op: &str, cwd: &Path, input: &Value) -> Result<Value, String> {
-    invoke_typed(program, op, cwd, input).map_err(|error| match error {
-        CallError::NotStarted(why) | CallError::Started(why) => why,
+    invoke_typed(program, op, cwd, input, None).map_err(|error| match error {
+        CallError::NotSent(why) | CallError::Started(why) => why,
     })
 }
 
-/// After spawn we cannot assume that a failed exchange had no side effects.
+/// Until we start writing the request, a wake cannot have delivered its text.
 #[derive(Debug)]
 pub(super) enum CallError {
-    NotStarted(String),
+    NotSent(String),
     Started(String),
 }
 
@@ -51,20 +51,29 @@ pub(super) fn invoke_typed<T: DeserializeOwned>(
     op: &str,
     cwd: &Path,
     input: &impl Serialize,
+    expected: Option<platform::FileStamp>,
 ) -> Result<T, CallError> {
-    use CallError::{NotStarted, Started};
-    check_nested(op).map_err(NotStarted)?;
+    use CallError::{NotSent, Started};
+    check_nested(op).map_err(NotSent)?;
     let call = format!("{} {op}", program.display());
-    let bytes = encode(input).map_err(|why| NotStarted(format!("{call} {why}")))?;
-    aigit_host_kit::check_program(program).map_err(NotStarted)?;
+    let bytes = encode(input).map_err(|why| NotSent(format!("{call} {why}")))?;
+    aigit_host_kit::check_program(program).map_err(NotSent)?;
     let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
     cmd.arg(op)
         .env(PARENT, &call)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = ProcessGroupChild::spawn(&mut cmd)
-        .map_err(|e| NotStarted(format!("{call} 启动失败：{e}")))?;
+    let mut child =
+        ProcessGroupChild::spawn(&mut cmd).map_err(|e| NotSent(format!("{call} 启动失败：{e}")))?;
+    // `current` can move after the session check and before spawn. Do not
+    // write even the first byte of the previous session's request in that case.
+    if expected.is_some() && platform::file_stamp(program) != expected {
+        let _ = child.kill_tree();
+        return Err(NotSent(format!(
+            "{call} 启动期间宿主程序已更换，未发送请求"
+        )));
+    }
     let out = communicate(&mut child, bytes).map_err(|e| {
         let _ = child.kill_tree();
         Started(format!("{call}：{e}"))
@@ -178,8 +187,22 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let missing_dir = exe.join("not-a-directory");
         let request = serde_json::json!({});
-        let err = invoke_typed::<Value>(&exe, "wake", &missing_dir, &request).unwrap_err();
-        assert!(matches!(err, CallError::NotStarted(_)), "{err:?}");
+        let err = invoke_typed::<Value>(&exe, "wake", &missing_dir, &request, None).unwrap_err();
+        assert!(matches!(err, CallError::NotSent(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_different_program_at_spawn_is_stopped_before_sending() {
+        let exe = std::env::current_exe().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut expected = platform::file_stamp(&exe).unwrap();
+        expected.len += 1;
+        let err =
+            invoke_typed::<Value>(&exe, "--list", &cwd, &"private", Some(expected)).unwrap_err();
+        assert!(
+            matches!(err, CallError::NotSent(ref why) if why.contains("已更换")),
+            "{err:?}"
+        );
     }
 
     #[test]

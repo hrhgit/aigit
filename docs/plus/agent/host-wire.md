@@ -4,6 +4,7 @@
 
 - 批量装卸完整规范：[host-setup.md](host-setup.md) · `aigit setup` 集成：[../setup-extra-hosts.md](../setup-extra-hosts.md)
 - 可执行参考示例与端到端烟测：[demo-host/README.md](../../../aigit-plus/aigit-agent/examples/demo-host/README.md)、[aigit-agent-demo](../../../aigit-plus/aigit-agent/examples/demo-host/aigit-agent-demo)、[smoke.py](../../../aigit-plus/aigit-agent/examples/demo-host/smoke.py)
+- [Claude Code 双向进程实验](../../../aigit-plus/aigit-agent/adapters/claude/README.md)复用随包适配库。其他语言可以直接使用本协议，见 [Python 对照样例](../../../aigit-plus/aigit-agent/examples/claude-host/README.md)。
 - 交付回执、占位与叫醒规则：[delivery.md](delivery.md) · [holds.md](holds.md) · [wake.md](wake.md)
 
 ## 1. 从零登记与装卸
@@ -54,7 +55,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `host` | `string` | **必填** | 须等于命令行的 `<id>` |
 | `moment` | `string\|object` | **必填** | `"session_start"` / `"session_end"` / `"turn_start"` / `"before_model"` / `"before_tool"` / `"after_tool"` / `"turn_end"` / `{"task_update":{"state":"running"\|"finished"\|"unknown","task_id":"..."}}`（`task_id` 省略且 `"finished"` 表示无后台任务） |
 | `hook_name` | `string` | `""` | 原生 hook 名（可选元信息） |
-| `session` | `string\|null` | `null` | 非空时不得全空白或含 `\n`/`\r`/`\0` |
+| `session` | `string\|null` | `null` | 所属会话号。已知根会话时填根号，子任务自己的编号填在 `subagent.id`。非空时不得全空白或含 `\n`/`\r`/`\0` |
 | `cwd` | `string\|null` | `null` | 省略取进程 `cwd`；给出时须绝对路径且与进程 `cwd` 同目录 |
 | `subagent` | `object\|null` | `null` | `{id,kind,parent,parent_is_root:false,moment:"end"\|null}`（子 agent 结束的 `turn_end` 置 `moment:"end"`） |
 | `tool` | `object\|null` | `before_tool`/`after_tool` **必填** | 见下 |
@@ -157,7 +158,7 @@ PY
 
 满足 `aigit-agent.wake=true`（默认）、主会话空闲未结束、有可交待办且 `binding.wake.can_wake:true`（未确认空闲另需 `checks_idle:true`）时，`tell` 或 `on-event` 在目录锁外调用适配器：
 
-1. **前置核对**：重读本地登记并核对 `program` 与 `file_stamp` 均未变；缺失或已换直接记 `Failed`（不运行新程序、不改投他家、不查 `PATH`）。
+1. **程序核对**。启动前重读本地登记，核对 `program` 与 `file_stamp`。缺失或已换时不启动程序。启动后、写入请求前再核对文件戳，发生变化就终止子进程，保留原待办并记 `Failed`。两次核对之间换走又换回同一文件时仍可能漏判。登记的程序必须可信。
 2. **调用与请求**：以工作目录为 `cwd` 启动 `<program> wake`（无参数，限时 **5 秒**，超时杀进程组，4 MiB 上限）。**刻意不传内部 `wake-token` 与 `.git/aigit` 路径**：
    ```json
    {"version":1,"id":"demo","session":"s1","dir":"/abs/wt1","address":"/tmp/inbox.jsonl","text":"..."}

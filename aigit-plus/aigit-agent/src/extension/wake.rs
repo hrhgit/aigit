@@ -66,9 +66,9 @@ impl WakeAdapter for External {
             ));
         }
         let input = WakeRequest::new(&self.id, call);
-        match process::invoke_typed(&program, "wake", call.dir, &input) {
+        match process::invoke_typed(&program, "wake", call.dir, &input, Some(self.binding.stamp)) {
             Ok(answer) => classify(&self.id, answer),
-            Err(CallError::NotStarted(why)) => WakeOutcome::Failed(why),
+            Err(CallError::NotSent(why)) => WakeOutcome::Failed(why),
             Err(CallError::Started(why)) => {
                 WakeOutcome::Unconfirmed(format!("未取得 {} 的唤醒回执：{why}", self.id))
             }
