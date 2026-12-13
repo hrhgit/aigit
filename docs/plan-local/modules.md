@@ -24,7 +24,7 @@
 |---|---|---|
 | 一次命令或流式请求 | `aigit` 的 `session` 协调准备与收尾，`center` 保留句柄、请求及命令行存储 | [CenterSession](../../crates/aigit/src/session.rs) 的调度职责与 [Center](../../crates/aigit/src/center/handle.rs) 的请求职责分开。外层直接用 `Center::ask`，已删除工作目录层的转发 |
 | 整个仓库的检查执行 | CLI 的 [queue](../../crates/aigit/src/queue/) 负责检查派发、重试和警报 | 释放检查锁后才走访目录或做 Git 维护。候选和原子落地仍由内核 `queue` 决定 |
-| 遍历工作目录 | CLI 的 [follow](../../crates/aigit/src/follow/) 负责批量走访、进度和唤醒 | 只调用单目录入口。空闲目录、主检出与临时占用的目录各按实际进度收尾 |
+| 调度工作目录 | CLI 的 [follow](../../crates/aigit/src/follow/) 负责发现目录、分配执行机会和唤醒 | 目前按批走访。[独立追平提案](follow/README.md)按目录核对进度，`workdir` 决定能否写、怎样恢复，`mirror` 负责主分支对齐 |
 | 订阅者的交付进度 | `aigit` 的 `plugin/events` 管批次、游标和重试，`plugin/exec` 管调用 | 按订阅者保序。一家未完成时，其他家能接住下一批 |
 | 工具、任务与回合 | `agent` 底座的 [hold](../../aigit-plus/aigit-agent/src/core/hold/) 管占位，[session](../../aigit-plus/aigit-agent/src/core/session/) 管会话和角色 | [各家子插件](extensions.md)提供工具事实和回话能力。底座统一处理未知、重复和迟到的事件 |
 | 一次合并与一次排队 | 内核 `merges` 核实合并结果，`conflict` 选择比较范围，`queue` 复核候选 | [求值和写提交分开](merge.md)，历史拒绝和等待候选共用当前输入的计算 |
