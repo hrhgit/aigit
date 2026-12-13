@@ -1,5 +1,6 @@
 //! Per-subscriber ordered event delivery (`docs/plan-local/dispatch.md`,
 //! `docs/plugins/on-event.md`, `docs/core/plugins.md`, #71, #73, #170).
+mod busy_and_timeout;
 #[path = "../common/mod.rs"]
 mod common;
 mod isolation;
