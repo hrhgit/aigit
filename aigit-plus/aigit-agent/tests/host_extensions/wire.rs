@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub struct Host<'a> {
     pub scene: &'a Scene,
@@ -163,4 +164,66 @@ pub fn send_ack(child: &mut Child, version: u32, written: bool) -> Value {
     )
     .unwrap();
     read_json(child)
+}
+
+pub struct WirePipe(Child);
+
+impl Drop for WirePipe {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+impl WirePipe {
+    pub fn start(host: &Host<'_>, req: &Value) -> Self {
+        Self(host.start(req))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    pub fn read(&mut self) -> Value {
+        read_json(&mut self.0)
+    }
+
+    pub fn send_line(&mut self, msg: &Value) {
+        let stdin = self.0.stdin.as_mut().expect("pipe stdin open");
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    pub fn confirm(&mut self, written: bool) -> Value {
+        send_ack(&mut self.0, 1, written)
+    }
+
+    pub fn is_waiting(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    pub fn close_input(&mut self) {
+        drop(self.0.stdin.take());
+    }
+
+    pub fn wait_exit(&mut self, limit: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status.success();
+            }
+            if start.elapsed() > limit {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                panic!(
+                    "host hook process {} did not exit within {limit:?}",
+                    self.0.id()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

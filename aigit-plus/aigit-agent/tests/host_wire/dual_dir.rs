@@ -3,74 +3,14 @@
 //! duplex lookups (`wake_address` / `lineage`), peer publish/delivery isolation,
 //! and cross-directory stale receipt rejection over real OS pipes and state files.
 
-use super::{Host, Scene, receive, recorded, send_ack};
+use super::{Host, Scene, recorded, wire::WirePipe};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 const PROMPT_BOUND: Duration = Duration::from_secs(4);
 const WAKE_LOOKUPS: &[&str] = &["wake_address"];
 const LINEAGE_LOOKUPS: &[&str] = &["lineage"];
-
-struct WirePipe(Child);
-
-impl Drop for WirePipe {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
-impl WirePipe {
-    fn start(host: &Host<'_>, req: &Value) -> Self {
-        Self(host.start(req))
-    }
-
-    fn pid(&self) -> u32 {
-        self.0.id()
-    }
-
-    fn read(&mut self) -> Value {
-        receive(&mut self.0)
-    }
-
-    fn send_line(&mut self, msg: &Value) {
-        let stdin = self.0.stdin.as_mut().expect("pipe stdin open");
-        writeln!(stdin, "{msg}").unwrap();
-        stdin.flush().unwrap();
-    }
-
-    fn confirm(&mut self, written: bool) -> Value {
-        send_ack(&mut self.0, 1, written)
-    }
-
-    fn is_waiting(&mut self) -> bool {
-        self.0.try_wait().unwrap().is_none()
-    }
-
-    fn wait_exit(&mut self, limit: Duration) -> bool {
-        let start = Instant::now();
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                return status.success();
-            }
-            if start.elapsed() > limit {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-                panic!(
-                    "host hook process {} did not exit within {limit:?}",
-                    self.0.id()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
 
 fn start_dual<'a>(scene: &'a Scene) -> (Host<'a>, Host<'a>) {
     let a = Host::new(scene, "a", "alpha");

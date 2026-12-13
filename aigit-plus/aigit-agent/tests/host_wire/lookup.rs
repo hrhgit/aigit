@@ -1,31 +1,19 @@
 //! Real-process duplex lookup regressions for v1 `host hook` (`lineage` and `wake_address`).
 
-use super::{Host, Scene, receive, recorded, send_ack};
+use super::{Host, Scene, recorded, wire::WirePipe};
 use serde_json::{Value, json};
-use std::io::Write;
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 const LIN: &[&str] = &["lineage"];
 const WAKE: &[&str] = &["wake_address"];
 const BOTH: &[&str] = &["lineage", "wake_address"];
 
-struct Hook(Child, &'static str);
-
-impl Drop for Hook {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
+struct Hook(WirePipe, &'static str);
 
 impl Hook {
     fn open(host: &Host<'_>, req: &Value, kind: &'static str, prev: Option<Value>) -> Self {
-        let mut h = Self(host.start(req), kind);
-        let f = receive(&mut h.0);
+        let mut h = Self(WirePipe::start(host, req), kind);
+        let f = h.0.read();
         assert!(f["version"] == 1 && f["ok"] == true, "{f}");
         assert!(f["lookup"] == kind && f.get("reply").is_none(), "{f}");
         assert_eq!(f.get("previous"), prev.as_ref(), "{f}");
@@ -38,20 +26,12 @@ impl Hook {
         Self::open(host, req, "wake_address", Some(json!(prev)))
     }
     fn wait_ok(&mut self, secs: u64) -> bool {
-        let limit = Duration::from_secs(secs);
-        let start = Instant::now();
-        loop {
-            if let Some(st) = self.0.try_wait().unwrap() {
-                return st.success();
-            }
-            assert!(start.elapsed() <= limit, "host hook timed out ({limit:?})");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        self.0.wait_exit(Duration::from_secs(secs))
     }
     fn reply(&mut self, result: Value) -> Value {
         let msg = json!({"version": 1, "lookup": self.1, "result": result});
-        writeln!(self.0.stdin.as_mut().unwrap(), "{msg}").unwrap();
-        let r = receive(&mut self.0);
+        self.0.send_line(&msg);
+        let r = self.0.read();
         assert!(r["version"] == 1 && r["ok"] == true, "{r}");
         assert!(r.get("lookup").is_none() && r["reply"].is_object(), "{r}");
         if r["ack"] == false {
@@ -60,8 +40,8 @@ impl Hook {
         r
     }
     fn reject(&mut self, bad: Value) {
-        writeln!(self.0.stdin.as_mut().unwrap(), "{bad}").unwrap();
-        let err = receive(&mut self.0);
+        self.0.send_line(&bad);
+        let err = self.0.read();
         assert!(err["version"] == 1 && err["ok"] == false, "{err}");
         assert!(!self.wait_ok(6));
     }
@@ -71,11 +51,11 @@ impl Hook {
         req["wake_witness"] = json!({"kind": "keep"});
         req["replies"] = json!({});
         let t = Instant::now();
-        let mut sw = Self(host.start(&req), "");
-        drop(sw.0.stdin.take());
+        let mut sw = Self(WirePipe::start(host, &req), "");
+        sw.0.close_input();
         assert!(sw.wait_ok(3) && t.elapsed() < Duration::from_secs(3));
-        assert_eq!(receive(&mut sw.0)["ok"], true);
-        assert!(self.0.try_wait().unwrap().is_none(), "held exited early");
+        assert_eq!(sw.0.read()["ok"], true);
+        assert!(self.0.is_waiting(), "held exited early");
     }
 }
 
@@ -192,7 +172,7 @@ fn wake_address_lookup_passes_previous_allows_null_and_preserves_ack_and_wake() 
     assert_eq!(msg["reply"]["kind"], "continue", "{msg}");
     let reason = msg["reply"]["reason"].as_str().unwrap();
     assert!(reason.contains("after lookup todo"), "{msg}");
-    assert_eq!(send_ack(&mut end.0, 1, true)["confirmed"], true);
+    assert_eq!(end.0.confirm(true)["confirmed"], true);
     assert!(end.wait_ok(6));
     assert!(alpha.pending("work").is_none() && sess(&scene)["wake_to"] == "ep/v2");
 

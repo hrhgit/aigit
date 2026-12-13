@@ -570,6 +570,9 @@ fn late_events_after_session_end_ignore_same_host_and_reject_foreign_mid_session
     assert!(scene.state("a")["session"]["ended"].is_null());
 }
 
+#[cfg(unix)]
+#[path = "host_wire/current_symlink.rs"]
+mod current_symlink;
 #[path = "host_wire/dual_dir.rs"]
 mod dual_dir;
 #[path = "host_wire/lookup.rs"]
