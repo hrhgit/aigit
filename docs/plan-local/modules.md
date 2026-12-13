@@ -1,6 +1,6 @@
 # 现有模块如何重组
 
-2026-12-12 · 设计提案。[返回总览](README.md) · [实施计划](plan.md) · [插件与子插件](extensions.md)
+2026-12-12 · 分批实施中，见[实施进展](progress.md)。[返回总览](README.md) · [实施计划](plan.md) · [插件与子插件](extensions.md)
 
 判断分工是否合适，先拿三件事来试。修暂存保护时，几个写入入口能否同时受益。改变落地时机时，是否需要逐家改宿主。接入第五家时，能否保留原有安装程序和底座。
 
@@ -10,7 +10,7 @@
 
 [普通同步](../../crates/aigit/src/workdir/sync.rs)、[主分支更新](../../crates/aigit/src/mirror/branch.rs)和 [Git 提交后的处理](../../crates/aigit/src/mainhook/post_commit.rs)已经共用 `WriteStep`。让这条路径继续负责检查和恢复。只要目标与现场相同，暂存内容是否会被覆盖、上一步是否完成，就应得到相同答案。
 
-| 现在的代码 | 建议归属 | 调用方仍要决定什么 |
+| 改造前分散的位置 | 当前归属 | 调用方仍要决定什么 |
 |---|---|---|
 | `workdir/apply`、`real_index`、`index_undo`、`recover_files` 中的写入与恢复 | `workdir/write`，统一检查 HEAD、索引、文件和写盘记录 | `sync`、`mirror`、`mainhook` 各自确定目标、持有的锁与业务收尾 |
 | `workdir/follow_steps`、`catch_up`、`follow` | 工作目录内的一次跟随，复用同一写入路径 | 调度者选择哪些目录现在要跟，单个目录按自身状态决定能否写 |
@@ -20,13 +20,13 @@
 
 ## 什么需要分开
 
-| 作用范围 | 建议归属 | 要解除的依赖 |
+| 作用范围 | 目标分工 | 当前边界 |
 |---|---|---|
-| 一次命令或流式请求 | `aigit` 的 `session` 协调准备与收尾，`center` 保留句柄、请求及命令行存储 | [CenterSession](../../crates/aigit/src/center/mod.rs) 的调度职责与 [Center](../../crates/aigit/src/center/handle.rs) 的请求职责分开。外层直接用 `Center::ask`，逐步收掉 `workdir::ask` 转发 |
-| 整个仓库的检查执行 | CLI 的 `queue` 接管 `workdir/kick`、`runner`、`queue_ops` 中的检查派发、重试和警报 | 释放检查锁后才走访目录或做 Git 维护。候选和原子落地仍由内核 `queue` 决定 |
-| 遍历工作目录 | CLI 的 `follow` 接管 `spread` 的批量走访、进度和唤醒 | 只调用单目录入口。空闲目录、主检出与临时占用的目录各按实际进度收尾 |
+| 一次命令或流式请求 | `aigit` 的 `session` 协调准备与收尾，`center` 保留句柄、请求及命令行存储 | [CenterSession](../../crates/aigit/src/session.rs) 的调度职责与 [Center](../../crates/aigit/src/center/handle.rs) 的请求职责分开。外层直接用 `Center::ask`，已删除工作目录层的转发 |
+| 整个仓库的检查执行 | CLI 的 [queue](../../crates/aigit/src/queue/) 负责检查派发、重试和警报 | 释放检查锁后才走访目录或做 Git 维护。候选和原子落地仍由内核 `queue` 决定 |
+| 遍历工作目录 | CLI 的 [follow](../../crates/aigit/src/follow/) 负责批量走访、进度和唤醒 | 只调用单目录入口。空闲目录、主检出与临时占用的目录各按实际进度收尾 |
 | 订阅者的交付进度 | `aigit` 的 `plugin/events` 管批次、游标和重试，`plugin/exec` 管调用 | 按订阅者保序。一家未完成时，其他家能接住下一批 |
-| 工具、任务与回合 | `agent` 底座的 `activity` 管任务和占位，`session` 管会话和角色 | [各家子插件](extensions.md)提供工具事实和回话能力。底座统一处理未知、重复和迟到的事件 |
+| 工具、任务与回合 | `agent` 底座的 [hold](../../aigit-plus/aigit-agent/src/core/hold/) 管占位，[session](../../aigit-plus/aigit-agent/src/core/session/) 管会话和角色 | [各家子插件](extensions.md)提供工具事实和回话能力。底座统一处理未知、重复和迟到的事件 |
 | 一次合并与一次排队 | 内核 `merges` 核实合并结果，`conflict` 选择比较范围，`queue` 复核候选 | [求值和写提交分开](merge.md)，历史拒绝和等待候选共用当前输入的计算 |
 | 一次测试 | `aigit-test` 分开选择测试块、判断依据、执行命令、提交整轮结果 | `engine` 协调流程，`runner` 只报告实际执行，`round_commit` 统一落盘。跳过与通过有各自的依据 |
 

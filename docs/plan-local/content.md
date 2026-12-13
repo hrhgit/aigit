@@ -4,7 +4,7 @@
 
 ## 工作目录共用写入判定
 
-保留 [FollowSteps 的顺序](../plan-revert.md)。先按主干历史走过本目录错过的落地，再跟到这一轮观察到的主干。每一步独立收尾，撤回也按这个顺序走。沿用 [WriteStep](../../crates/aigit/src/workdir/recover_files.rs) 的两处日志位置，普通目录用 `aigit-apply.json`，主检出钩子用 `mainhook.json`。
+保留 [FollowSteps 的顺序](../plan-revert.md)。先按主干历史走过本目录错过的落地，再跟到这一轮观察到的主干。每一步独立收尾，撤回也按这个顺序走。沿用 [WriteStep](../../crates/aigit/src/workdir/write/recover_files.rs) 的两处日志位置，普通目录用 `aigit-apply.json`，主检出钩子用 `mainhook.json`。
 
 ### 先算出一步要改什么
 
@@ -40,7 +40,7 @@
 
 `merge_files`、`merge_index`、`main_hook_before_ref` 三个故障点要能区分“尚未尝试更新引用”和“发起更新后结果未知”。在前者，若日志能证明文件和条目属于本步，即使后来换分支，也能按原记录逐项回退。后者先核实实际历史。用 X05、X08、X19 守住原先可自动处理的场景。见[恢复测试](../../crates/aigit/tests/recover_rollback.rs)。
 
-同时收拢两条例外。定稿遇到引用竞争时先交上述判定，再决定能否退索引。外部跟随只写了一半就报错、退出或遇到分支切换时，保留 `following` 的前后树与受影响路径。核实完整写入或安全恢复后才解除发布限制。见 [finalize.rs](../../crates/aigit/src/workdir/finalize.rs) 和 [follow.rs](../../crates/aigit/src/workdir/follow.rs)。
+同时收拢两条例外。定稿遇到引用竞争时先交上述判定，再决定能否退索引。外部跟随只写了一半就报错、退出或遇到分支切换时，保留 `following` 的前后树与受影响路径。核实完整写入或安全恢复后才解除发布限制。见 [finalize.rs](../../crates/aigit/src/workdir/write/finalize.rs) 和 [follow.rs](../../crates/aigit/src/workdir/follow.rs)。
 
 ### 确实无法自动恢复时
 

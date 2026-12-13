@@ -6,9 +6,9 @@
 
 ## 补上最后一次落地
 
-[现状](../core/workdir.md)中，A 被占用时 B 落地，后台走过 A 就可以推进 `spread_seen`。如果 B 是最后一次落地，A 即使轮末调用 `publish --catch-up` 也可能一直落后。不能把长占位当瞬时锁忙反复全仓扫描。
+改造前，A 被占用时 B 落地，后台走过 A 就可以推进 `spread_seen`。如果 B 是最后一次落地，A 即使轮末调用 `publish --catch-up` 也可能一直落后。不能把长占位当瞬时锁忙反复全仓扫描。
 
-**保留 `spread_seen` 作为上次走访主干的位置。** 单个目录要不要跟由它的基线与当次主干判断，不增设“欠几次跟随”计数。改动在 [catch_up.rs](../../crates/aigit/src/workdir/catch_up.rs)、[spread.rs](../../crates/aigit/src/workdir/spread.rs) 和 agent 现有释放路径。
+**保留 `spread_seen` 作为上次走访主干的位置。** 单个目录要不要跟由它的基线与当次主干判断，不增设“欠几次跟随”计数。改动在 [catch_up.rs](../../crates/aigit/src/workdir/catch_up.rs)、[spread.rs](../../crates/aigit/src/follow/spread.rs) 和 agent 现有释放路径。
 
 | 机会 | 动作 |
 |---|---|
@@ -25,7 +25,7 @@
 
 ## 检查锁只保护检查派发
 
-从 [runner.rs](../../crates/aigit/src/workdir/runner.rs) 的整轮独占改成分段。原来主干更新本就不等工作目录，问题出在下一条需要检查程序的请求等不到派发。
+改造前，仓库级检查调度和工作目录走访共用较大的临界区。现在由 [queue](../../crates/aigit/src/queue/) 和 [follow](../../crates/aigit/src/follow/) 分别持锁，主干更新不等待工作目录，后续检查可以及时派发。
 
 | 临界区 | 保护什么 | 必须在外面做的事 |
 |---|---|---|
@@ -34,7 +34,7 @@
 | `spread.lock`、目录锁、分支锁 | 分别负责全仓走访、单目录写入、分支位置 | 等待下一次检查派发或另一目录解锁 |
 | 各订阅者的投递锁 | 该订阅者按序收取、确认、退避 | 等其他订阅者完成 |
 
-1. 先核对 [kick.rs](../../crates/aigit/src/workdir/kick.rs) 的拉起判断和 `session.prepare()` 的首轮主检出对齐。检查路径不能先在准备阶段被慢跟随挡住。检查有活时先问，按原配置顺序交 `verdict`。不改变 `pre-land` 的串行顺序。
+1. 先核对 [kick.rs](../../crates/aigit/src/queue/kick.rs) 的拉起判断和 `session.prepare()` 的首轮主检出对齐。检查路径不能先在准备阶段被慢跟随挡住。检查有活时先问，按原配置顺序交 `verdict`。不改变 `pre-land` 的串行顺序。
 2. 释放检查锁并刷新中心视图，再非阻塞尝试对齐和走访。新进程此时能独立接手检查。仅需跟随时按走访占用判断是否拉起，避免每条命令都起一个等锁进程。保留 `processed`、`brought` 与现有批量语义。
 3. 每类工作放锁后用 `Center::done()` 清掉上一段缓存，再查真实进度，保留现有瞬时锁重试上限。检查和走访各跑到无活就退出。主干更新产生的事件在进入慢外部跟随前即可投递。原先只在走访收尾才唤醒的路径，覆盖正常、异常和失去走访权三种出口。
 4. 回调只导出实际持有的 `AIGIT_LOCKS`。会等自己持有的锁或依赖自己的检查才结束的嵌套等待，能判定的立即按 `nested` 拒绝。允许无等待请求。同步更新[锁顺序](../core/main-branch.md)和[跟随约定](../plugins/follow.md)。
@@ -43,7 +43,7 @@
 
 ## 每个订阅者独立有序
 
-[现行约定](../plugins/on-event.md)已经有各自的 `event_seen` 和 `event_failed`。[投递实现](../../crates/aigit/src/plugin/mod.rs) 仍在全仓 `event.lock` 内等待所有线程结束。哪怕第一批并行，第二批仍会被最慢的那家挡住。
+[现行约定](../plugins/on-event.md)已经有各自的 `event_seen` 和 `event_failed`。现在的投递实现按订阅者持有独立锁，慢订阅者不会挡住快订阅者的下一批。
 
 - 登记时沿用已落盘的起点。全仓锁最多用于短暂协调登记或分派。每个订阅者单独试拿投递权，忙就跳过，空闲者立即处理。包括 `hooks/on-event`，锁名与临时文件名按稳定身份安全编码。
 - 在该订阅者的保护下读游标、按种类取批、调用、确认。只有成功接住或已证明整段无匹配事件才能前进。失败按原退避等待下次命令。已处理但未确认时允许重复，不允许漏送。过滤时顺带推进游标也要遵守同一个条件写。
