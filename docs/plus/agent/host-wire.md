@@ -1,0 +1,151 @@
+# 外部宿主子插件协议（v1）
+
+本协议用于在内置四家之外以独立适配程序接入新 coding agent 宿主：无需重编 `aigit`、`aigit-agent` 或 `aigit-setup`，协议版本（`1`）独立于内核接口。内置四家（`claude`、`codex`、`agy`、`dsh`）当前仍由内置入口提供。
+
+- 批量装卸完整规范：[host-setup.md](host-setup.md) · `aigit setup` 集成：[../setup-extra-hosts.md](../setup-extra-hosts.md)
+- 可执行参考示例与端到端烟测：[demo-host/README.md](../../../aigit-plus/aigit-agent/examples/demo-host/README.md)、[aigit-agent-demo](../../../aigit-plus/aigit-agent/examples/demo-host/aigit-agent-demo)、[smoke.py](../../../aigit-plus/aigit-agent/examples/demo-host/smoke.py)
+- 交付回执、占位与叫醒规则：[delivery.md](delivery.md) · [holds.md](holds.md) · [wake.md](wake.md)
+
+## 1. 从零登记与装卸
+
+在目标仓库本地配置显式登记适配程序（底座仅读 `--local`，不回退 `PATH`，选择时不启动程序）：
+
+```sh
+git -C "$REPO" config --local aigit-agent.host.demo.path /abs/path/to/aigit-agent-demo
+```
+
+- **宿主名**：匹配 `[a-z][a-z0-9-]{0,47}`；内置名 `claude`、`codex`、`agy`、`dsh` 保留。`aigit-agent hosts --json` 与 `--emit-matchers` 仍只列内置宿主。
+- **路径约束**：单宿主只允许一个值，须为 UTF-8、存在的常规可执行文件绝对路径；重复、缺失、目录或不可执行均报错。
+- **装卸与接入**：首次建中心并接入用 `aigit -C "$REPO" setup --only agent`；仅操作单家（不动中心、插件与其他宿主）用 `aigit -C "$REPO" setup --host demo [--dry-run|--check|--remove] [--global]`；`aigit connect` 新接目录时自动对该目录批量 `install`。
+- **适配器 `setup` 子命令**：底座以仓库为工作目录直接启动 `<program> setup`（无额外参数），stdin 一行 JSON + EOF，stdout 一行 JSON，限时 **5 秒**（超时杀进程组），帧上限 **4 MiB**。执行 `install`/`remove` 前底座先跑只读 `plan`/`remove_plan`，复核登记路径与 `file_stamp`（OS 文件身份、大小、mtime），执行后复核 `scopes`、`wake`（`can_wake` 与 `checks_idle` 均须显式布尔值）与每目录 `installed`。明细见 [host-setup.md](host-setup.md)。
+- **归属与彻底撤除**：原生 hook 须按原样写入请求里的 `program` 绝对路径；原生文件保护与 `info/exclude` 归适配器自管。装卸保留登记键；彻底移除须先 `--remove` 成功，再执行 `git -C "$REPO" config --local --unset-all aigit-agent.host.demo.path`。
+
+## 2. 正向 hook（`aigit-agent host hook`）
+
+宿主原生 hook 启动适配程序；需要协作决策时，适配程序以工作目录为 `cwd` 启动：
+
+```sh
+aigit-agent host hook <id> <已登记的绝对路径>
+```
+
+`<已登记的绝对路径>` 须与本地登记值**原样完全一致**（不做软链归一）。通信为双向 NDJSON（每帧单行 JSON + `\n` 并 `flush`，上限 **4 MiB**）；底座每次读 stdin / 写 stdout 限时 **5 秒**（不限制内核决策与轮末等待）。成功退出 `0`；出错向 stdout 写 `{"version":1,"ok":false,"message":"..."}` 并退出 `1`。底座调用外部适配器时设 `AIGIT_AGENT_HOST_CALL`，同步回调 `host setup`/`host hook` 会报递归错误。
+
+### 请求字段与默认值（适配器 → 底座）
+
+顶层字段：
+
+| 字段 | 类型 | 必填 / 默认值 | 说明与校验 |
+|---|---|---|---|
+| `version` | `u32` | **必填** | 须为 `1` |
+| `event` | object | **必填** | 见下表；`event.host` 须等于 `<id>`，`event.raw` 须省略或 `null` |
+| `wake` | object | `{can_wake:false,checks_idle:false}` | 本会话反向叫醒能力，写入 `session.binding` |
+| `replies` | object | `{context:false,deny:false,continue:false}` | 本次 hook 能承接的回复种类（`nothing` 恒允许） |
+| `before_model` | `bool` | `false` | 宿主是否在工具批间发 `before_model`（影响占位回收/升格） |
+| `foreground_hold` | `bool` | `false` | `before_tool` 是否占前台 `hold`（shell/多文件工具置 `true`） |
+| `session_source` | `string\|null` | `null` | `session_start` 来源（如 `"startup"`/`"resume"`/`"compact"`） |
+| `wake_witness` | object | `{"kind":"keep"}` | `{"kind":"keep"}` 或 `{"kind":"address","address":"..."}`（非空更新 `wake_to`，子 agent/`session_end` 忽略）；**拒绝** `{"kind":"deferred"}` |
+
+`event` 字段（缺省即 `null`/空）：
+
+| 字段 | 类型 | 必填 / 默认值 | 说明与校验 |
+|---|---|---|---|
+| `host` | `string` | **必填** | 须等于命令行的 `<id>` |
+| `moment` | `string\|object` | **必填** | `"session_start"` / `"session_end"` / `"turn_start"` / `"before_model"` / `"before_tool"` / `"after_tool"` / `"turn_end"` / `{"task_update":{"state":"running"\|"finished"\|"unknown","task_id":"..."}}`（`task_id` 省略且 `"finished"` 表示无后台任务） |
+| `hook_name` | `string` | `""` | 原生 hook 名（可选元信息） |
+| `session` | `string\|null` | `null` | 非空时不得全空白或含 `\n`/`\r`/`\0` |
+| `cwd` | `string\|null` | `null` | 省略取进程 `cwd`；给出时须绝对路径且与进程 `cwd` 同目录 |
+| `subagent` | `object\|null` | `null` | `{id,kind,parent,parent_is_root:false,moment:"end"\|null}`（子 agent 结束的 `turn_end` 置 `moment:"end"`） |
+| `tool` | `object\|null` | `before_tool`/`after_tool` **必填** | 见下 |
+| `turn_end` | `object\|null` | `null` | 见下（`turn_end` 省略时按 `Unverified` 处理） |
+
+- **`event.tool`**：`name`（**必填**）；可选字段及默认：`id: null`、`writes: null`（`null`=未知、整目录 `publish`；`[]`=已知不写、跳过 `publish`；`[路径]`=精确 `publish --path`，相对 `cwd` 或绝对）、`whole_file_writes: []`（`before_tool` 且 `replies.deny:true` 时拦未读 `caught-up` 已有文件）、`reads: []`、`read_ranges: []`（`{path,start,end}` 1-based 闭区间；仅 `ok:true` 清 `caught-up`）、`looks: []`（`ok!=false` 记 `looklog`）、`command: null`、`ok: null`、`background: null`（`before_tool` 上 `false`=同步、`true`=后台占位、`null`=未知且默认视作可异步升格占位）、`task_id: null`。
+- **`event.turn_end`**：默认 `{outcome:"unknown",background:null,can_continue:false,continued:false}`。`outcome` 为 `"normal"|"failed"|"unknown"`；是否允许返回 `continue` 由顶层 **`replies.continue`** 决定（`turn_end.can_continue` 仅作可选元信息）；`continued:true` 抑制再次续行。
+
+### 响应与原生回话（底座 → 适配器）
+
+第 1 行响应为 `{"version":1,"ok":true,"reply":<Reply>,"ack":<bool>}`，`reply` 四选一，由适配器译成原生输出：
+
+| `reply` | 含义 | 触发前提 |
+|---|---|---|
+| `{"kind":"nothing"}` | 无话，输出宿主空回复并退出 `0` | 总是允许 |
+| `{"kind":"context","text":"..."}` | 本次 hook 注入上下文 | 请求 `replies.context:true` |
+| `{"kind":"deny","reason":"..."}` | `before_tool` 阻止整文件覆写 | 请求 `replies.deny:true` |
+| `{"kind":"continue","reason":"..."}` | `turn_end` 要求继续本轮 | 请求 `replies.continue:true` 且未失败/无后台/非续行 |
+
+## 3. 最小可执行例子
+
+在隔离临时仓库中可逐条验证（`$REPO` 为临时仓库，`$WT` 为接入的工作目录，`$ADAPTER` 为已登记的 `aigit-agent-demo` 绝对路径，`$INBOX` 为临时 JSONL 路径）：
+
+```sh
+# 1) 登记、建中心并接入工作目录（connect 触发异步 dir_connected 补装；--host 可同步对齐单家）
+git -C "$REPO" config --local aigit-agent.host.demo.path "$ADAPTER"
+aigit -C "$REPO" setup --only agent --json
+aigit -C "$REPO" connect "$WT"
+aigit -C "$REPO" setup --host demo --json
+aigit -C "$REPO" setup --host demo --check --json
+
+# 2) 正向 session_start（最小合法帧；仅开场提醒时 ack=false）
+printf '{"version":1,"event":{"host":"demo","moment":"session_start","session":"s1"},"replies":{"context":true},"wake":{"can_wake":true,"checks_idle":true},"wake_witness":{"kind":"address","address":"%s"}}\n' "$INBOX" \
+  | (cd "$WT" && aigit-agent host hook demo "$ADAPTER")
+
+# 3) 正向 after_tool（改完 src/a.txt 后记录版本）
+printf '{"version":1,"event":{"host":"demo","moment":"after_tool","session":"s1","tool":{"name":"edit","writes":["src/a.txt"],"ok":true,"background":false}},"replies":{"context":true}}\n' \
+  | (cd "$WT" && aigit-agent host hook demo "$ADAPTER")
+
+# 4) 挂待办并完成带 ack 的双向 turn_end（先写出原生回复，再在同连接发 written:true）
+aigit -C "$WT" agent tell --key t1 --todo --text "修好测试"
+python3 - "$WT" "$ADAPTER" <<'PY'
+import json, subprocess, sys
+wt, adapter = sys.argv[1], sys.argv[2]
+p = subprocess.Popen(["aigit-agent", "host", "hook", "demo", adapter], cwd=wt,
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+req = {"version": 1, "event": {"host": "demo", "moment": "turn_end", "session": "s1",
+       "turn_end": {"outcome": "normal", "background": False}},
+       "replies": {"continue": True}, "wake": {"can_wake": True, "checks_idle": True}}
+p.stdin.write(json.dumps(req) + "\n"); p.stdin.flush()
+r1 = json.loads(p.stdout.readline()); print("r1:", r1)
+if r1.get("ack"):
+    # 此处先向宿主 stdout 写出原生回复并 flush，再发回执
+    p.stdin.write('{"version":1,"written":true}\n'); p.stdin.flush()
+    print("r2:", json.loads(p.stdout.readline()))
+p.stdin.close(); assert p.wait() == 0
+PY
+```
+
+## 4. 应答回执与失联重送
+
+- **何时 `ack: true`**：仅当 `reply` 携带来自 `inbox.notes` 的话（挂文件附注、`caught-up`、`peer:*`、待办、一次性附注、轮末 `continue`）；仅开场提醒或现算主检出警告为 `ack: false`。
+- **先落盘后回话**：版本发布、占位、落地请求和会话更新在写第 1 行响应前已落盘；回执只结算话，绝不重跑 `decide`、不重复发布或入队。
+- **两步确认与 `confirmed: false`**：收到 `ack: true` 后须先写出并 `flush` 原生回复，再在原连接发 `{"version":1,"written":true}\n`，读 `{"version":1,"ok":true,"confirmed":<bool>}`。写出失败发 `written:false` 或关闭管道。若 `written:false`、话被替换/撤回重挂或 `session_gen` 已变，底座返回 `confirmed:false`，对应话留待下次送出。
+- **失联重送**：发回执前断管、超时（5 秒）或回执版本错误时，底座退出 `1` 并立即释放 `Note::pending`；若底座异常强杀，在途标记在持锁 `pid` 消失或 **30 秒**（`IN_FLIGHT_SECS`）后自动失效。未确认的话留在 `due`/`due_next_turn`，于下次可带话 hook 重送。
+
+## 5. 换会话、换宿主与程序变更
+
+底座按目录记录 `session.host`、`session.id`、`session.session_gen` 与 `session.binding`（`program`、`file_stamp`、`wake`）：
+
+- **同宿主换 `session`**：活跃会话存在时，非 `session_start` 换了 `event.session` 直接报错（`ok:false`）；新会话须先发 `session_start`。
+- **换宿主或程序更新**：`host`、`program` 或 `file_stamp` 任一变化时，原会话未结束前的非 `session_start`、子 agent 或 `session:null` 均被拒；须由当前宿主发带非空 `session` 的 `session_start` 接管。
+- **切换效果**：`session_start` 排空旧占位、递增 `session_gen`、清零旧 `binding`/`wake_to`/子 agent/`seen`/`looklog`、撤 `caught-up` 与 `wake-failed`，并将未完成待办重设为未说（清 `pending`/`waking_until`/`wake_unconfirmed`）。
+- **迟到事件与多目录隔离**：旧宿主/旧版本或非当前 `session` 的 `session_end` 被静默忽略（`reply:nothing`、`ack:false`）。同仓不同目录使用不同宿主即使 `session` 相同也不串话。
+
+## 6. 反向 `wake`
+
+满足 `aigit-agent.wake=true`（默认）、主会话空闲未结束、有可交待办且 `binding.wake.can_wake:true`（未确认空闲另需 `checks_idle:true`）时，`tell` 或 `on-event` 在目录锁外调用适配器：
+
+1. **前置核对**：重读本地登记并核对 `program` 与 `file_stamp` 均未变；缺失或已换直接记 `Failed`（不运行新程序、不改投他家、不查 `PATH`）。
+2. **调用与请求**：以工作目录为 `cwd` 启动 `<program> wake`（无参数，限时 **5 秒**，超时杀进程组，4 MiB 上限）。**刻意不传内部 `wake-token` 与 `.git/aigit` 路径**：
+   ```json
+   {"version":1,"id":"demo","session":"s1","dir":"/abs/wt1","address":"/tmp/inbox.jsonl","text":"..."}
+   ```
+   （`address` 为上次 `wake_witness.address`，无则为 `null`。）
+3. **响应与结果**（4 字段必填，退出 `0`）：`{"version":1,"id":"demo","outcome":"delivered"|"failed"|"uncertain","message":"..."}`
+   - `"delivered"`：待办标完成，撤 `wake_failed`，`hook_seq` 未变时翻 `Busy`，`woken.ok = true`。
+   - `"failed"`：保留待办与空闲态（后续可重试），`woken = {at, ok: false, why: message}`。
+   - `"uncertain"`，或非零退出/超时/格式错/版本或 `id` 不符/未知 `outcome`：按未确认（`Unconfirmed`）处理——保留待办并置 `wake_unconfirmed:true` 与 `due_next_turn:true`（**不再自动重叫**，留待下次正常 hook 送出），`hook_seq` 未变时翻 `Busy`，记 `woken.ok = false`。
+4. **并发与代际**：在途待办挂 **30 秒** `waking_until` 租约；回写前核对 `session_gen`、`session.id`、`ended` 与待办指纹/租约。`on-event` 多目录唤醒总预算 10 秒，连续 4 轮未收敛挂 `wake_failed` 警报。
+
+## 7. 诊断、边界与性能取舍
+
+- **诊断**：`aigit setup --host <id> --check --json` 看 `hosts[]`（含 `external:true`、`program`、`dirs`、`missing_dirs`）及 `host_not_registered`/`host_setup_unsupported`/`host_setup_protocol`/`extra_host_failed`；`aigit agent status --json` 看 `session`、`idle`、`woken`、`alarms` 与 `held[]` 的 `sent`（待回执）、`wake_unconfirmed`（唤醒未确认）。`setup`/`wake` 非零退出且 stdout 无非空 `message` 时，底座截取最多 **4096 字节** stderr。端到端自检见 `python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py --bin-dir <debug目录> --json`。
+- **已知边界**：内置四家尚未迁出为外部包；`written:true` 仅证明交到宿主通道，不证明模型已读；写出原生回复后发回执前崩溃会触发至少一次投递（但绝不重复发布/入队）；外部协议不支持 `wake_witness.deferred` 与延迟 `resolve_lineage`；无常驻服务，不可唤醒或 `wake_unconfirmed` 的待办留待下次 hook；适配器子进程不得继承管道句柄（否则 5 秒读完等待超时并杀进程组）；升级适配器改变 `file_stamp`，活跃会话须发新 `session_start` 后继续。
+- **性能取舍**：普通 `before_tool`（非前台占位、非后台、非整文件覆写）**必须在适配器内先快速短路退出 0**，做到 0 次底座进程；进入完整判断时比内置宿主多一次子进程跳转（`setup` 已按宿主并行并整批传 `dirs`，`ack` 与 `wake` 均在目录锁外）。底座 `IO_TIMEOUT`（5 秒）只限管道读写，不限 `turn_end` 等落地（`turnEndWait` 默认 20 秒、上限 600 秒 + `confirmWait` 默认 10 秒），适配器调用 `host hook` 须给足轮末超时。

@@ -18,7 +18,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   3. 回合结束 `publish` 成功。
   4. 插件回复 `Reply::Nothing`（没让它接着做）。
   5. 会话未结束。
-- **已确认与未确认的区别**：只有 `wake_checks_idle` 为真的宿主（叫醒时会核对对方确实
+- **已确认与未确认的区别**：只有 `wake_checks_idle`（外部宿主为 `wake.checks_idle`）为真的宿主（叫醒时会核对对方确实
   闲着，或把消息排到本轮结束后，如 Claude Code、Codex、dsh）才在“未确认的闲着”时叫醒；
   可能插进忙会话的宿主（如 `agy`）只在“已确认的闲着”时叫。
 - **何时不再闲着**：之后只要再跑进入 `seen()` 的任意 hook（除短路普通 `BeforeTool`
@@ -32,20 +32,30 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 - **交什么（同回合结束）**：先在有事件记号时刷新一次；只挑主 agent 名下和无归属的、
   未说过的待办；前提未确认的话不交；附注不交；没话就不发请求也不改空闲状态。
 - **开关**：git 配置 `aigit-agent.wake`（默认 `true`），设 `false` 可关掉。
-- **宿主接口**：四家均已接入，明细见 [hosts/README.md](hosts/README.md)。
-  宿主提供 `wake_address` / `wake_address_with_prev`（按目录保存，换会话或结束时清零）
-  和 `wake`（接收会话号、工作目录、口令、地址与正文）。
+- **宿主接口**：内置四家均已接入，明细见 [hosts/README.md](hosts/README.md)；它们提供
+  `wake_address` / `wake_address_with_prev`（按目录保存，换会话或结束时清零）和 `wake`
+  （接收会话号、工作目录、口令、地址与正文）。外部宿主子插件在会话绑定中声明 `wake` 能力与
+  `wake_witness.address`，由底座核对本地登记与程序文件身份后调 `<program> wake`
+  （仅传 `version`/`id`/`session`/`dir`/`address`/`text`，不传内部口令或数据目录，
+  也不改投其他宿主或查 `PATH`），完整协议见 [host-wire.md](host-wire.md)。
 
 ## 叫醒成功与失败
 
 - **在途去重与新鲜度**：放开目录锁调宿主 `wake` 前，给挑中的待办挂短暂在途锁
-  （`waking_until`），防止并发 hook 重送；重锁记结果前核对会话号、`session.ended.is_none()`
-  与单调 `hook_seq`。
-- **成功**：清在途锁，交出去的话标为完成，撤掉 `wake_failed` 警报，仅在 `hook_seq`
-  未前进时翻回 `Busy`，记下 `woken = {at, ok: true, why: ""}`。
-- **失败与 4 轮上限**：清在途锁，保留待办与空闲状态，记下 `woken = {at, ok: false, why}`
-  （在 `aigit agent status` 可见）。并发重标导致连续 4 轮（`MAX_WAKE_PASSES`）仍未收敛时，
-  清掉 `wake_dirty` 并挂 `wake_failed` 警报。叫醒失败不影响 `tell`/`on-event` 退出码。
+  （`waking_until`，30 秒），防止并发 hook 重送；重锁记结果前核对会话代际 `session_gen`、
+  会话号、`session.ended.is_none()`、待办指纹与租约，以及单调 `hook_seq`。
+- **成功（`Delivered`）**：清在途锁，交出去的话标为完成，撤掉 `wake_failed` 警报，仅在
+  `hook_seq` 未前进时翻回 `Busy`，记下 `woken = {at, ok: true, why: ""}`。
+- **明确失败（`Failed`）与 4 轮上限**：清在途锁，保留待办与空闲状态（可重试），记下
+  `woken = {at, ok: false, why}`（在 `aigit agent status` 可见）。并发重标导致连续 4 轮
+  （`MAX_WAKE_PASSES`）仍未收敛时，清掉 `wake_dirty` 并挂 `wake_failed` 警报。叫醒失败
+  不影响 `tell`/`on-event` 退出码。
+- **结果未确认（`Unconfirmed`）与本机写后超时（`Uncertain`）**：外部宿主返回 `"uncertain"`
+  或回执缺失/超时/异常时按 `Unconfirmed` 处理——清在途锁、保留待办并置
+  `wake_unconfirmed: true` 与 `due_next_turn: true`（不再自动重叫，留待下次正常 hook 送出），
+  `hook_seq` 未前进时翻回 `Busy` 并记 `woken.ok = false`。内置本机连接已写完请求但读回复
+  超时按 `Uncertain` 处理——标完成并（`hook_seq` 未前进时）翻回 `Busy`、记 `woken.ok = false`，
+  防重复执行。
 
 ## 口令（`token`）与启动 `agy`
 
