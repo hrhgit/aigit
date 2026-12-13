@@ -171,6 +171,13 @@ impl Note {
         self.is_waking(at) || self.pending.as_ref().is_some_and(|p| p.is_live(self, at))
     }
 
+    /// Whether a pending native write is still valid for this session.
+    pub(crate) fn sent_for(&self, session_gen: u64, at: u64) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.is_live_for(self, session_gen, at))
+    }
+
     /// Clear any in-flight receipt or wake lease once the note's identity changed.
     pub(super) fn invalidate_inflight(&mut self) {
         self.pending = None;
