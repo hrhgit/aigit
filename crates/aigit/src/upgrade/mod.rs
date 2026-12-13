@@ -8,7 +8,8 @@
 //! afterward.
 mod cleanup;
 
-use crate::center::{Center, CenterSession, CliDb};
+use crate::center::{Center, CliDb};
+use crate::session::CenterSession;
 use crate::workdir;
 use aigit_core::Git;
 use aigit_core::error::{Error, Result, err};

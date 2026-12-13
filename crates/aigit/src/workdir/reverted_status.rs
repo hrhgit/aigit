@@ -4,8 +4,8 @@
 //! first: ordered by where the revert commit sits on trunk, then (several
 //! landings taken back by one `revert --to`) by where the landing sits, newer
 //! first. `reverted_total` counts them all.
+use super::items;
 use super::origin::{is_local_machine, read_dir_id};
-use super::{ask, items};
 use crate::center::Center;
 use aigit_core::error::{Result, err};
 use serde_json::{Value, json};
@@ -20,10 +20,8 @@ pub(super) fn history(center: &Center, gitdir: &Path) -> Result<Vec<Value>> {
     let Some(dir) = read_dir_id(gitdir)? else {
         return Ok(Vec::new());
     };
-    let result = ask(
-        center,
-        json!({"op":"changes", "dir_id":dir, "with":["landings","dir"], "on_disk":true}),
-    )?;
+    let result = center
+        .ask(json!({"op":"changes", "dir_id":dir, "with":["landings","dir"], "on_disk":true}))?;
     let ours = center.machine_id()?;
     Ok(items(&result["changes"])
         .filter(|c| is_local_machine(c, &ours))

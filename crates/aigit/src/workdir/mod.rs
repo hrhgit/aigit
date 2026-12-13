@@ -208,10 +208,6 @@ pub struct WorkDir {
     ident: OnceCell<Ident>,
 }
 
-pub fn ask(center: &Center, req: Value) -> Result<Value> {
-    center.ask(req)
-}
-
 /// The items of a JSON array; none when it is not one.
 pub(crate) fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()

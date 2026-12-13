@@ -3,7 +3,7 @@ use super::origin::{
     is_local_machine, is_strict_local_machine, is_tracked_dir, newest_attached, read_dir_id,
 };
 use super::worktree::{self, Location};
-use super::{WorkDir, ask, is_in_line, reverted_status, view};
+use super::{WorkDir, is_in_line, reverted_status, view};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     } else {
         json!({"op":"changes", "open":true, "with":["dir"]})
     };
-    let mut latest = ask(center, req)?;
+    let mut latest = center.ask(req)?;
     let main = latest["main"].take();
     let main_str = main.as_str().unwrap_or("");
     let mut by_dir: HashMap<String, Vec<Value>> = HashMap::new();
@@ -196,10 +196,8 @@ fn close_detached(center: &Center) -> Result<()> {
     let (main, open) = match center.take_pending_attached() {
         Some(pair) => pair,
         None => {
-            let resp = ask(
-                center,
-                json!({"op": "changes", "open": true, "with": ["dir"], "on_disk": true}),
-            )?;
+            let resp = center
+                .ask(json!({"op": "changes", "open": true, "with": ["dir"], "on_disk": true}))?;
             let main = resp["main"].as_str().unwrap_or("").to_string();
             let open = resp["changes"].as_array().cloned().unwrap_or_default();
             (main, open)
@@ -235,7 +233,7 @@ fn close_detached(center: &Center) -> Result<()> {
             "reason": reason,
             "expect": {"queued": false},
         });
-        match ask(center, close) {
+        match center.ask(close) {
             Ok(_) => {}
             Err(e) if e.code == "changed" && e.data["queued"] == true => {}
             Err(e) => eprintln!("aigit: 关闭改动 {change} 失败：{}", e.message),

@@ -5,7 +5,7 @@
 //! from a single `main` snapshot.
 use super::caught_steps::CaughtStepView;
 use super::queue_ops::queue_alarms;
-use super::{Outcome, WorkDir, ask, items, reverted_status, unpublished, view};
+use super::{Outcome, WorkDir, items, reverted_status, unpublished, view};
 use crate::center::Center;
 use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
@@ -51,7 +51,7 @@ pub fn status_command(
         Err(e) if e.code == "not_a_workdir" && center.git.config_bool("core.bare", false) => {
             let info = center.main_info(true)?;
             let mirror = mirror::state_at(center, Some(&info.main))?;
-            let queue = view::cli_queue(&ask(center, json!({"op": "queue", "all": false}))?);
+            let queue = view::cli_queue(&center.ask(json!({"op": "queue", "all": false}))?);
             let r = json!({
                 "workdir": Value::Null,
                 "branch": Value::Null,
@@ -250,7 +250,7 @@ fn change_report(
         "with": ["conflicts", "landings", "queue"],
         "events": {"since": since, "limit": 200, "on_disk": on_disk, "exclude": ["main_advanced", "dir_connected"]},
     });
-    let resp = ask(center, req)?;
+    let resp = center.ask(req)?;
     let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
         return Ok((Value::Null, vec![]));
     };
@@ -348,15 +348,12 @@ fn commits_under_catch_up(center: &Center, head: &str, main: &str) -> Result<Val
 /// Subset of `heads` matching `versions.head` of at least one live (unreverted)
 /// landing on main, computed via one `op: "changes"` (`heads`, `with: ["landings"]`).
 fn live_landed_heads(center: &Center, heads: &[&str]) -> Result<HashSet<String>> {
-    let resp = ask(
-        center,
-        json!({
-            "op": "changes",
-            "heads": heads,
-            "with": ["landings"],
-            "on_disk": true,
-        }),
-    )?;
+    let resp = center.ask(json!({
+        "op": "changes",
+        "heads": heads,
+        "with": ["landings"],
+        "on_disk": true,
+    }))?;
     let wanted: HashSet<&str> = heads.iter().copied().collect();
     let mut landed = HashSet::new();
     for item in items(&resp["changes"]) {
@@ -383,17 +380,14 @@ fn change_report_from_publish(
 ) -> Result<(Value, Vec<Value>)> {
     let (machine, merge_rules) = center.center_meta()?;
     let status = view::cli_status(item, &item["main"], &machine, &merge_rules);
-    let resp = ask(
-        center,
-        json!({
-            "op": "events",
-            "change": change,
-            "since": wd.state.cursor,
-            "limit": 200,
-            "on_disk": true,
-            "exclude": ["main_advanced", "dir_connected"],
-        }),
-    )?;
+    let resp = center.ask(json!({
+        "op": "events",
+        "change": change,
+        "since": wd.state.cursor,
+        "limit": 200,
+        "on_disk": true,
+        "exclude": ["main_advanced", "dir_connected"],
+    }))?;
     let news = items(&resp["events"])
         .filter(|e| e["kind"] != "rejected" || show_rejection(&status, e))
         .cloned()

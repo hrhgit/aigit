@@ -6,7 +6,7 @@ use super::follow::FollowOutcome;
 use super::follow_steps::{FollowSteps, Target};
 use super::index_guard::StagedPlan;
 use super::state::Following;
-use super::{WorkDir, ask, git_busy, strings, text};
+use super::{WorkDir, git_busy, strings, text};
 use crate::center::Center;
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
@@ -102,10 +102,7 @@ pub(crate) fn change_worked_on(center: &Center, wd: &WorkDir) -> Result<bool> {
     let Some(change) = wd.state.change.as_deref() else {
         return Ok(false);
     };
-    let resp = ask(
-        center,
-        json!({"op": "changes", "ids": [change], "on_disk": true}),
-    )?;
+    let resp = center.ask(json!({"op": "changes", "ids": [change], "on_disk": true}))?;
     let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
         return Ok(false);
     };

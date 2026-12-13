@@ -1,6 +1,6 @@
 //! Queue user operations that do not belong in the background runner loop:
 //! `aigit queue retry` and on-read `queue_alarms` for `aigit status`.
-use super::{ask, view};
+use super::view;
 use crate::center::Center;
 use crate::plugin::pre_land;
 use aigit_core::error::Result;
@@ -16,7 +16,7 @@ const DEFAULT_ALARM_SECS: u64 = 1800;
 /// If the entry is not `waiting` or has no `pending` verdicts, does nothing and
 /// sets `retried: false`.
 pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
-    let raw = ask(center, json!({"op": "queue", "entry": id}))?;
+    let raw = center.ask(json!({"op": "queue", "entry": id}))?;
     let entry = raw["entries"][0].clone();
     if entry["state"].as_str() != Some("waiting") {
         let mut out = view::cli_entry(&entry);
@@ -48,12 +48,10 @@ pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
         return Ok(out);
     }
     for (by, commit) in targets {
-        ask(
-            center,
-            json!({"op": "verdict", "by": by, "commit": commit, "decision": Value::Null}),
-        )?;
+        center
+            .ask(json!({"op": "verdict", "by": by, "commit": commit, "decision": Value::Null}))?;
     }
-    let after = ask(center, json!({"op": "queue", "entry": id}))?;
+    let after = center.ask(json!({"op": "queue", "entry": id}))?;
     let mut out = view::cli_entry(&after["entries"][0]);
     out["retried"] = json!(true);
     Ok(out)
@@ -70,7 +68,7 @@ pub fn queue_alarms(center: &Center, known_wanted: Option<i64>) -> Result<Vec<Va
         .as_secs() as i64;
     let mut out = Vec::new();
     if alarm_after > 0 && known_wanted != Some(0) {
-        let q = ask(center, json!({"op": "queue", "all": false}))?;
+        let q = center.ask(json!({"op": "queue", "all": false}))?;
         let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let ts = now();
         for (idx, entry) in entries.iter().enumerate() {

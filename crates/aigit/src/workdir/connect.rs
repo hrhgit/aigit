@@ -2,7 +2,8 @@
 //! directories (`aigit connect`).
 use super::WorkDir;
 use super::worktree::{self, Worktree};
-use crate::center::{Center, CenterSession};
+use crate::center::Center;
+use crate::session::CenterSession;
 use crate::{mainhook, mirror};
 use aigit_core::Git;
 use aigit_core::error::{Result, err};

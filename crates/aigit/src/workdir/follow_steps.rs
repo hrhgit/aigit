@@ -1,6 +1,6 @@
 //! Follow a snapshot of trunk history in order. Each successful write commits its
 //! own baseline, so a later command can rebuild this plan from HEAD.
-use super::{WorkDir, ask, items, reverted_status};
+use super::{WorkDir, items, reverted_status};
 use crate::center::Center;
 use aigit_core::error::Result;
 use aigit_core::git::StepBatch;
@@ -173,7 +173,7 @@ impl Target {
             req["change"] = json!(change);
             req["version"] = json!(version);
         }
-        ask(center, req)
+        center.ask(req)
     }
 
     /// Effective base tree for `compute_finalize_head` when the directory has

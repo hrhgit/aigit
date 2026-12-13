@@ -1,7 +1,7 @@
 //! Peer-conflict hints for `aigit status` human-readable output: each peer's
 //! live directory path and whether all of its latest version commits are
 //! already contained in this directory's `HEAD`.
-use super::{ask, origin};
+use super::origin;
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
@@ -42,15 +42,12 @@ pub fn peer_conflict_hints(center: &Center, report: &Value) -> Result<HashMap<St
 
     let mut out = HashMap::with_capacity(peer_ids.len());
     for chunk in peer_ids.chunks(CHANGES_BATCH) {
-        let resp = ask(
-            center,
-            json!({
-                "op": "changes",
-                "ids": chunk,
-                "with": ["dir"],
-                "on_disk": true,
-            }),
-        )?;
+        let resp = center.ask(json!({
+            "op": "changes",
+            "ids": chunk,
+            "with": ["dir"],
+            "on_disk": true,
+        }))?;
         for mut item in resp["changes"].as_array().cloned().unwrap_or_default() {
             if item["ok"] != true {
                 continue;

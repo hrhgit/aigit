@@ -1,6 +1,5 @@
 //! Deciding when the queue runner (`aigit queue run`) has work and kicking it
 //! in the background without a separate `.kick` marker file.
-use super::ask;
 use super::spread::needs_spread_at;
 use crate::center::{Center, MainInfo};
 use crate::mirror;
@@ -152,7 +151,7 @@ fn has_queue_work_when_wanted(
     center: &Center,
     reasked: &HashSet<(i64, String, String)>,
 ) -> Result<bool> {
-    let q = ask(center, json!({"op": "queue", "all": false}))?;
+    let q = center.ask(json!({"op": "queue", "all": false}))?;
     Ok(next_ask_work(center, &q, reasked).is_some())
 }
 

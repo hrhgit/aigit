@@ -3,7 +3,7 @@ use super::adopt::{ChangeVersions, fetch_change_versions};
 use super::done::reached_main;
 use super::report::{ReportMode, report_with};
 use super::snapshot::{INDEX, SnapshotScope};
-use super::{Describe, Outcome, WorkDir, ask, clean};
+use super::{Describe, Outcome, WorkDir, clean};
 use crate::center::Center;
 use crate::mirror::Who;
 use aigit_core::error::{Error, Result, err};
@@ -103,7 +103,7 @@ impl WorkDir {
                 "expect": {"latest": self.state.last_version},
                 "title": title, "dir": from, "head": head,
             });
-            match ask(center, req) {
+            match center.ask(req) {
                 Ok(fresh) => {
                     if is_new_change {
                         self.state.next_title = None;
@@ -151,7 +151,7 @@ impl WorkDir {
                 "op": "publish", "change": change, "commit": commit,
                 "head": head, "dir": from,
             });
-            match ask(center, req) {
+            match center.ask(req) {
                 Ok(_) => {
                     self.state.last_head = Some(head.to_string());
                     self.save()?;

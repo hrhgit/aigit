@@ -7,7 +7,6 @@
 //! `main`, spreading main to the directories, `followCommand` and git
 //! maintenance all run after the lock is released, so a new check never waits
 //! for them (docs/core/main-branch.md "锁顺序").
-use super::super::ask;
 use super::super::kick::{AskWork, next_ask_work, try_runner_lock};
 use crate::center::Center;
 use crate::plugin::{exec, pre_land};
@@ -26,7 +25,7 @@ pub(super) type Reasked = HashSet<(i64, String, String)>;
 /// `followCommand` sees the directories.
 fn read_queue(center: &Center) -> Result<Value> {
     center.done();
-    let q = ask(center, json!({"op": "queue", "all": false}))?;
+    let q = center.ask(json!({"op": "queue", "all": false}))?;
     super::super::close_gone(center);
     Ok(q)
 }

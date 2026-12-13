@@ -2,7 +2,7 @@
 //! queue entries (`not_landed`, `rejection`).
 use super::kick::RUNNER_LOCK;
 use super::sync::sync;
-use super::{Describe, WorkDir, ask, strings, text, view};
+use super::{Describe, WorkDir, strings, text, view};
 use crate::center::Center;
 use crate::wait::{self, WaitOpts, WaitOutcome};
 use aigit_core::error::{Error, Result, err};
@@ -119,8 +119,7 @@ pub fn land(
             })
             .filter(|t| !t.is_empty());
     wd.pause("land")?;
-    let entry = match ask(
-        center,
+    let entry = match center.ask(
         json!({"op": "enqueue", "change": change, "version": version, "message": enqueue_message}),
     ) {
         Ok(entry) => view::cli_entry(&entry),

@@ -3,7 +3,7 @@
 use crate::center::Center;
 use crate::text::{s, short, waiting_text};
 use crate::wait::{self, WaitOpts, WaitOutcome};
-use crate::workdir::{RUNNER_LOCK, ask, cli_entry, item_err, not_landed, rejection, strings};
+use crate::workdir::{RUNNER_LOCK, cli_entry, item_err, not_landed, rejection, strings};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{self, Git, MAIN};
 use aigit_core::{names, platform, trailers};
@@ -168,10 +168,8 @@ fn resolve_revert_landing(center: &Center, git: &Git, what: &str) -> Result<Stri
         }
         None => None,
     };
-    let resp = ask(
-        center,
-        json!({"op": "changes", "ids": ids, "with": ["landings"], "on_disk": true}),
-    )?;
+    let resp =
+        center.ask(json!({"op": "changes", "ids": ids, "with": ["landings"], "on_disk": true}))?;
     let item_what = &resp["changes"][0];
     let landing = rev.as_deref().and_then(|sha| {
         let idx = lc_idx?;
@@ -239,7 +237,7 @@ pub fn run(
         }
         let who = names::local_who(center.machine_id()?, &git)?;
         req["who"] = who.to_json();
-        ask(center, req)
+        center.ask(req)
     };
     let entry = match (what, to) {
         (None, Some(to)) => {
@@ -424,10 +422,8 @@ fn blocking_landings(
     let mut found_in_center = HashSet::new();
     let mut titles = HashMap::new();
     for ids in change_ids.chunks(1000) {
-        let resp = ask(
-            center,
-            json!({"op":"changes", "ids":ids,"with":["landings"],"on_disk":true}),
-        )?;
+        let resp =
+            center.ask(json!({"op":"changes", "ids":ids,"with":["landings"],"on_disk":true}))?;
         for item in crate::workdir::items(&resp["changes"]) {
             if item["ok"] != true {
                 if item["error"] == "not_found" {

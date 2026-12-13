@@ -2,7 +2,7 @@
 //! directory's baseline to main, plus `taken_in` and `after_main_checkout_ff`.
 use super::finalize::FinalizeOutcome;
 use super::state::LastLanded;
-use super::{WorkDir, ask, is_in_line, text};
+use super::{WorkDir, is_in_line, text};
 use crate::center::Center;
 use crate::mirror::Who;
 use aigit_core::error::Result;
@@ -33,8 +33,7 @@ fn end_if_done(
     if tree != center.git.tree_of(main)? {
         return Ok(None);
     }
-    let resp = ask(
-        center,
+    let resp = center.ask(
         json!({"op": "changes", "ids": [change], "with": ["versions", "landings"], "on_disk": true}),
     )?;
     let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
@@ -74,7 +73,7 @@ fn end_if_done(
     };
     let req =
         json!({"op": "close", "change": change, "reason": reason, "expect": {"queued": false}});
-    match ask(center, req) {
+    match center.ask(req) {
         Ok(closed) if closed["state"] == "open" => return Ok(None),
         Ok(_) => {}
         Err(e) if e.code == "changed" => return Ok(None),

@@ -1,6 +1,6 @@
 # 命令行和内核之间的线
 
-线画在内核库 `aigit-core` 的边上。外面是命令行这一层（`crates/aigit/src`）和各插件，来往的接口是请求（见 `../plugins/kernel-interface/README.md`）。命令行层通过唯一把手 `Center`（`crates/aigit/src/center/handle.rs`）打开中心并发请求；全部直接调用内核库的地方（包括打开中心和 `request::handle` 本身）都记在下面这张清单里，由测试 `crates/aigit/tests/kernel_line/` 守住：只许保留这几条固定边界（加一条格式升级过渡项），再多一条测试就红。
+线画在内核库 `aigit-core` 的边上。外面是命令行这一层（`crates/aigit/src`）和各插件，来往的接口是请求（见 `../plugins/kernel-interface/README.md`）。命令行层通过唯一把手 `Center`（`crates/aigit/src/center/handle.rs`）打开中心并发请求（各模块直接调用 `Center::ask`/`Center::request`，命令与流式会话生命周期在 `crates/aigit/src/session.rs`）；全部直接调用内核库的地方（包括打开中心和 `request::handle` 本身）都记在下面这张清单里，由测试 `crates/aigit/tests/kernel_line/` 守住：只许保留这几条固定边界（加一条格式升级过渡项），再多一条测试就红。
 
 不数五样：`git`（含 `store.git` 和 `Git` 等类型）、`platform`、`error`（`Error`、`Result`、`err`）、`trailers`、`names`。它们是命令行借来用的库，不碰内核的状态。
 
@@ -35,7 +35,7 @@
 
 | 哪一类 | 文件 | 路径 | 几处 | 为什么还在 |
 |---|---|---|---|---|
-| 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 1 | 常量 `KERNEL_DB`，供 `center::is_initialized`（`plugin run` 拿锁前与 `plugin add` 探测中心是否已建）及 `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话共用 |
+| 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 1 | 常量 `KERNEL_DB`，供 `center::is_initialized`（`plugin run` 拿锁前与 `plugin add` 探测中心是否已建）及 `center::kernel_db_identity`（供 `session::CenterSession` 检测中心重建后重开会话）共用 |
 | 步骤 | `crates/aigit/src/upgrade/mod.rs` | `state.db` | 2 | 过渡：格式 1/2→3 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
 | 步骤 | `crates/aigit/src/upgrade/mod.rs` | `queue.lock` | 1 | 过渡：格式 1/2→3 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
 | 步骤 | `crates/aigit/src/upgrade/mod.rs` | `refresh.lock` | 1 | 过渡：格式 1/2→3 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |

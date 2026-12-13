@@ -3,7 +3,8 @@
 //! in order, until the input ends: a program that asks a lot (a server
 //! that forwards requests, a batch of reads) starts one aigit for all of
 //! them. Still no service: it ends when its input does.
-use crate::center::{Center, CenterSession, FinishOpts};
+use crate::center::Center;
+use crate::session::{CenterSession, FinishOpts};
 use crate::workdir::tell_gone;
 use aigit_core::error::{Error, Result};
 use aigit_core::request;
@@ -94,5 +95,136 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
         if broken {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::center;
+    use crate::session::{CenterSession, FinishOpts};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRepo {
+        root: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl TempRepo {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let root = std::env::temp_dir().join(format!(
+                "aigit-session-unit-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let dir = root.join("repo");
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&dir).unwrap();
+            let cfg = "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n";
+            fs::write(root.join("gitconfig"), cfg).unwrap();
+            let repo = Self { root, dir };
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.git(&["config", "user.name", "tester"]);
+            repo.git(&["config", "user.email", "tester@example.invalid"]);
+            repo.git(&["config", "aigit.follow", "false"]);
+            repo.git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) {
+            let out = Command::new("git")
+                .current_dir(&self.dir)
+                .env("HOME", &self.root)
+                .env("XDG_CONFIG_HOME", self.root.join(".config"))
+                .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn session_uninitialized_fails_and_empty_finish_is_noop() {
+        let repo = TempRepo::new("uninit");
+        let common = Center::common_dir(&repo.dir).unwrap();
+        assert!(!center::is_initialized(&common));
+
+        let mut session = CenterSession::new(repo.dir.clone(), false);
+        let err = session
+            .open_for_request()
+            .err()
+            .expect("uninitialized center must fail");
+        assert_eq!(err.code, "not_initialized");
+        session.finish(FinishOpts::default());
+        assert!(!center::is_initialized(&common));
+    }
+
+    #[test]
+    fn session_reopens_rebuilt_center_and_center_ask_matches_answer() {
+        let repo = TempRepo::new("reopen");
+        let common = Center::common_dir(&repo.dir).unwrap();
+        let center = Center::init(&common, &repo.dir, Some("main")).unwrap();
+        assert!(center::is_initialized(&common));
+        let id1 = center::kernel_db_identity(&center).expect("state.db identity");
+
+        let mut session = CenterSession::new(repo.dir.clone(), false);
+        let opened = session.set_initialized(center);
+        let direct = opened
+            .ask(json!({"op": "main", "on_disk": true}))
+            .expect("Center::ask direct");
+        let wrapped = answer(
+            opened,
+            &json!({"protocol": request::PROTOCOL, "op": "main", "on_disk": true}),
+        )
+        .expect("request_cmd::answer");
+        assert_eq!(direct["main"], wrapped["main"]);
+        assert_eq!(direct["machine"], wrapped["machine"]);
+        assert_eq!(wrapped["protocol"], json!(request::PROTOCOL));
+        let machine1 = direct["machine"].as_str().unwrap().to_string();
+
+        // Subsequent open_for_request reuses the existing center while DB identity matches.
+        let reused = session.open_for_request().unwrap();
+        assert_eq!(center::kernel_db_identity(reused), Some(id1));
+        let data_dir = reused.dir.clone();
+
+        // Rebuild center while session still holds the old handle; next open_for_request reopens.
+        fs::remove_dir_all(&data_dir).unwrap();
+        let fresh = Center::init(&common, &repo.dir, Some("main")).unwrap();
+        let machine2 = fresh.ask(json!({"op": "main", "on_disk": true})).unwrap()["machine"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(machine2, machine1);
+        drop(fresh);
+
+        let reopened = session.open_for_request().unwrap();
+        let seen = reopened
+            .ask(json!({"op": "main", "on_disk": true}))
+            .unwrap();
+        assert_eq!(seen["machine"].as_str(), Some(machine2.as_str()));
+
+        session.finish(FinishOpts {
+            queue_run: true,
+            handing_events: true,
+            ..FinishOpts::default()
+        });
+        session.done();
     }
 }

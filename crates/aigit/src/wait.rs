@@ -2,7 +2,7 @@
 //! and the single queue-entry wait loop (`entry`, shared by `land`, `revert`,
 //! and `queue wait`).
 use crate::center::Center;
-use crate::workdir::{self, RUNNER_LOCK, ask, cli_entry, not_landed, rejection};
+use crate::workdir::{self, RUNNER_LOCK, cli_entry, not_landed, rejection};
 use aigit_core::error::Result;
 use aigit_core::platform;
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ pub fn events(center: &Center, ask_for: &EventsAsk) -> Result<Value> {
             "op": "events", "since": since, "change": ask_for.change,
             "limit": ask_for.limit, "kinds": ask_for.kinds, "exclude": ask_for.exclude,
         });
-        let r = ask(center, req)?;
+        let r = center.ask(req)?;
         let found = r["events"].as_array().is_some_and(|e| !e.is_empty());
         if found || Instant::now() >= until {
             return Ok(r);
@@ -88,7 +88,7 @@ pub fn entry(center: &Center, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
     let mut kicked = Instant::now();
 
     let mut seen_event = center.main_info(true)?.last_event;
-    let resp = ask(center, json!({"op": "queue", "entry": id}))?;
+    let resp = center.ask(json!({"op": "queue", "entry": id}))?;
     let mut last_found = cli_entry(&resp["entries"][0]);
     if !keep_waiting(&last_found, opts) {
         return Ok(WaitOutcome::Done(last_found));
@@ -115,7 +115,7 @@ pub fn entry(center: &Center, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
             continue;
         }
         seen_event = cur_event;
-        let resp = ask(center, json!({"op": "queue", "entry": id}))?;
+        let resp = center.ask(json!({"op": "queue", "entry": id}))?;
         last_found = cli_entry(&resp["entries"][0]);
         if !keep_waiting(&last_found, opts) {
             return Ok(WaitOutcome::Done(last_found));

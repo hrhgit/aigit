@@ -6,7 +6,7 @@
 //! any persistent infrastructure failure is rediscovered on the next check.
 use super::exec::{self, Called, InfraKind, Places, Program, Ran};
 use crate::center::Center;
-use crate::workdir::{ask, is_in_line};
+use crate::workdir::is_in_line;
 use aigit_core::error::Result;
 use aigit_core::git;
 use aigit_core::names::{self, Who};
@@ -81,7 +81,7 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
     let input = build_input(center, entry)?;
     let scratch = format!("hook-{entry_id}");
     let stop = || -> Result<bool> {
-        let resp = ask(center, json!({"op": "queue", "entry": entry_id}))?;
+        let resp = center.ask(json!({"op": "queue", "entry": entry_id}))?;
         let cur = &resp["entries"][0];
         let state = cur["state"].as_str().unwrap_or("");
         let same_cand = cur["candidate"].as_str() == Some(candidate);
@@ -106,50 +106,41 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
         Decision::Allow(about) => {
             record_health(center, check_by, entry_id, None, "")?;
             let commit = target_commit(about);
-            ask(
-                center,
-                json!({
-                    "op": "verdict",
-                    "by": check_by,
-                    "commit": commit,
-                    "decision": "pass",
-                }),
-            )?;
+            center.ask(json!({
+                "op": "verdict",
+                "by": check_by,
+                "commit": commit,
+                "decision": "pass",
+            }))?;
             Ok(true)
         }
         Decision::Pending(said) => {
             record_health(center, check_by, entry_id, None, "")?;
             let commit = target_commit(said.about);
-            ask(
-                center,
-                json!({
-                    "op": "verdict",
-                    "by": check_by,
-                    "commit": commit,
-                    "decision": "pending",
-                    "message": said.why,
-                    "paths": said.paths,
-                    "auto": said.auto,
-                }),
-            )?;
+            center.ask(json!({
+                "op": "verdict",
+                "by": check_by,
+                "commit": commit,
+                "decision": "pending",
+                "message": said.why,
+                "paths": said.paths,
+                "auto": said.auto,
+            }))?;
             Ok(true)
         }
         Decision::Deny(said) => {
             record_health(center, check_by, entry_id, said.infra, &said.why)?;
             let commit = target_commit(said.about);
             let infra = said.infra.map(InfraKind::as_str);
-            ask(
-                center,
-                json!({
-                    "op": "verdict",
-                    "by": check_by,
-                    "commit": commit,
-                    "decision": "fail",
-                    "message": said.why,
-                    "paths": said.paths,
-                    "infra": infra,
-                }),
-            )?;
+            center.ask(json!({
+                "op": "verdict",
+                "by": check_by,
+                "commit": commit,
+                "decision": "fail",
+                "message": said.why,
+                "paths": said.paths,
+                "infra": infra,
+            }))?;
             Ok(true)
         }
     }
@@ -235,8 +226,7 @@ fn build_input(center: &Center, entry: &Value) -> Result<String> {
         .to_json();
 
     let meta = if !change_id.is_empty() {
-        let resp = ask(
-            center,
+        let resp = center.ask(
             json!({"op": "changes", "ids": [change_id], "with": ["versions"], "on_disk": true}),
         )?;
         let item = resp["changes"]

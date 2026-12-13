@@ -2,7 +2,7 @@
 use super::adopt::Adopt;
 use super::done::reached_main;
 use super::report::{ReportMode, report_with};
-use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
+use super::{Describe, Outcome, WorkDir, clean, strings, text};
 use crate::center::Center;
 use crate::mirror::{Who, align::ensure_intake_synced, branch::branch_ref};
 use aigit_core::error::{Result, err};
@@ -224,10 +224,7 @@ fn walk_sync_steps<'a>(
 
 /// Ask the center to close `change`, saying why.
 pub(super) fn close_change(center: &Center, change: &str, reason: &str) -> Result<Value> {
-    ask(
-        center,
-        json!({"op": "close", "change": change, "reason": reason}),
-    )
+    center.ask(json!({"op": "close", "change": change, "reason": reason}))
 }
 
 /// `aigit new`: what is done here from now on is another change.

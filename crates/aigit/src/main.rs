@@ -11,6 +11,7 @@ mod queue_text;
 mod request_cmd;
 mod revert;
 mod reverted_text;
+mod session;
 mod text;
 // Transitional format 1/2 -> 3 upgrade module (removed once `/srv/aigit` is on
 // format 3 + one stable release).
@@ -22,16 +23,17 @@ mod workdir;
 
 use aigit_core::error::{Result, err};
 use aigit_core::git;
-use center::{Center, CenterSession, FinishOpts};
+use center::Center;
 use cli::{Cli, Cmd, PluginCmd, QueueCmd, has_json_flag};
 use serde_json::{Value, json};
+use session::{CenterSession, FinishOpts};
 use std::ffi::OsString;
 use std::io::Read;
 use text::{
     change_line, dirs_text, entry_line, event_line, land_text, lines_or, short, show_text,
     work_text,
 };
-use workdir::{WorkDir, ask};
+use workdir::WorkDir;
 
 struct Out {
     value: Value,
@@ -402,21 +404,18 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             } else {
                 json!({"op": "changes", "open": true})
             };
-            let raw = ask(center, req)?;
+            let raw = center.ask(req)?;
             let r = workdir::cli_ls(&raw);
             let text = lines_or(&r["changes"], change_line, "没有进行中的改动");
             out(r, text)
         }
         Cmd::Show { id } => {
             let center = session.prepare()?;
-            let raw = ask(
-                center,
-                json!({
-                    "op": "changes",
-                    "ids": [id],
-                    "with": ["versions", "conflicts", "landings", "queue", "dir"],
-                }),
-            )?;
+            let raw = center.ask(json!({
+                "op": "changes",
+                "ids": [id],
+                "with": ["versions", "conflicts", "landings", "queue", "dir"],
+            }))?;
             let (machine, merge_rules) = center.center_meta()?;
             let mut r = workdir::cli_show(&raw, &machine, &merge_rules)?;
             workdir::tell_gone(center, &mut r);
@@ -429,7 +428,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let (center, initial) = session.prepare_with_align()?;
             match cmd {
                 QueueCmd::Ls { all } => {
-                    let raw = ask(center, json!({"op": "queue", "all": all}))?;
+                    let raw = center.ask(json!({"op": "queue", "all": all}))?;
                     let r = workdir::cli_queue(&raw);
                     let text = lines_or(&r["entries"], entry_line, "队列是空的");
                     out(r, text)
@@ -456,7 +455,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                     out(r, text)
                 }
                 QueueCmd::Cancel { entry } => {
-                    let raw = ask(center, json!({"op": "cancel", "entry": entry}))?;
+                    let raw = center.ask(json!({"op": "cancel", "entry": entry}))?;
                     let r = workdir::cli_entry(&raw);
                     let (value, text, code) = queue_text::canceled(r);
                     Ok(Out { value, text, code })
