@@ -125,10 +125,15 @@ def prepare (w : World) (e : Entry) : World × Option Entry :=
     let (w', e') := install w e lines
     (w', some e')
 
+/-- Whether an active entry is addressed by a verdict for commit `c`: either its current
+candidate or its `land` version commit (matching `pass.rs::recheck_target` and `isUsedCommit`). -/
+def matchesCommit (c : Commit) (e : Entry) : Bool :=
+  e.cand.map (·.commit) == some c || entryVersion e.kind == some c
+
+/-- Revalidate every active entry addressed by `c` (by candidate or `land` version) before
+evaluating `used` or writing the verdict. -/
 def target (w : World) (c : Commit) : World :=
-  match w.db.wanted.find? (fun e => e.cand.map (·.commit) == some c) with
-  | none => w
-  | some e => (prepare w e).1
+  (w.db.wanted.filter (matchesCommit c)).foldl (fun acc e => (prepare acc e).1) w
 
 def writeVerdict (w : World) (by_ : CheckName) (c : Commit) (d : Option Decision) :
     World × Bool :=

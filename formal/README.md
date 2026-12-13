@@ -22,7 +22,7 @@ cd formal && ./check.sh
 
 ## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `crates/aigit-core/src/queue/` 与 `docs/core/merge.md`）
 
-默认级测试 `crates/aigit/tests/queue_golden/` 用真 `aigit` 在临时仓库里重放 51 条轨迹、458 步（验收 #162）。前 31 条是 2026-12-09 的固定规则模型。后 20 条是[合并规则变化方案](../docs/plan-local/merge.md)的验收目标，内核与模型是否一致由 `cargo test -p aigit --test queue_golden` 单独检验。
+默认级测试 `crates/aigit/tests/queue_golden/` 用真 `aigit` 在临时仓库里重放 61 条轨迹、570 步（验收 #162）。前 31 条（273 步）是 2026-12-09 的固定规则模型。后 30 条（297 步）是[合并规则变化方案](../docs/plan-local/merge.md)的验收目标，内核与模型是否一致由 `cargo test -p aigit --test queue_golden` 单独检验。
 
 ### 固定规则模型
 
@@ -63,17 +63,17 @@ cd formal && ./check.sh
 
 ### 合并规则变化（`QueueV3.Rules`）
 
-`Rules.lean` 复用 `State`、入队顺序、结论优先级和从主干补记的函数，另建带合并规则和候选内容的 `World`。`RulesGolden.lean` 在原轨迹后追加种子 200–219 的 20 条定向轨迹、185 步。`verify_queue_v3_golden.py` 和 `queue_v3_content.py` 从输入独立复算每步。单跑这组真程序重放用 `cargo test -p aigit --test queue_golden queue_v3_changing_rules_match_kernel`。
+`Rules.lean` 复用 `State`、入队顺序、结论优先级和从主干补记的函数，另建带合并规则和候选内容的 `World`。`RulesGolden.lean` 在原轨迹后追加种子 200–229 的 30 条定向轨迹、297 步（含种子 220–229 对版本提交 `verdict` 的冲突反例、提前复核与不同版本/未变规则/`revert` 对照）。`verify_queue_v3_golden.py` 和 `queue_v3_content.py` 从输入独立复算每步。单跑这组真程序重放用 `cargo test -p aigit --test queue_golden queue_v3_changing_rules_match_kernel`。
 
 - 顶层 `file: "f"` 表示所有改动都从 `init` 的 `0` 一行出发，版本 `v` 把这一行写成 `v`，`empty_change` 指定的改动把文件清空。生效的上一版可成为新基础。冲突时 union 把我方行放在主干行前。清空文件遇上主干改行时，开 union 得到主干原内容，关掉则冲突，可双向验证旧 `noop` 与旧冲突。撤回与退回读取原提交保存的内容。
 - `set_union` 只切换临时库 `.git/info/attributes` 的 `f merge=union` 与默认规则。`set_checks` 只改 `aigit.preLand`。`main` 是普通读，引用领先数据库时先补记。`queue` 显式跑一遍队列。重放器在这些新轨迹里只按脚本发请求，步间直接核对 SQLite 和 Git，避免观测偷偷推进队列。
-- 同一主干、同一请求重试时，用当前规则筛选仍适用的冲突或空结果，只在查询时过滤，原记录保留。重复命中在排条目、换版、新排都触发 `pass`。每次扫描按当前主干、条目与版本材料重新求值，同一候选保留提交号与已有结论。`verdict` 在主干已对齐时，先单独复核所指候选，再判 `used`、写结论，最后跑 `pass`。两项检查改成一项后立即改口拒绝或撤销放行，能检出抢先落地。先撤回再让后排条目合上的轨迹能检出提前拒掉后排条目。
+- 同一主干、同一请求重试时，用当前规则筛选仍适用的冲突或空结果，只在查询时过滤，原记录保留。重复命中在排条目、换版、新排都触发 `pass`。每次扫描按当前主干、条目与版本材料重新求值，同一候选保留提交号与已有结论。`verdict` 在主干已对齐时，先单独复核命中该提交的在排条目（匹配当前候选或 `land` 的版本提交，对齐 `crates/aigit-core/src/queue/pass.rs` 的 `recheck_target`），再判 `used`、写结论，最后跑 `pass`。两项检查改成一项后立即改口拒绝或撤销放行，能检出抢先落地。先撤回再让后排条目合上的轨迹能检出提前拒掉后排条目；而对后排 `land` 的版本提交发结论时会先复核该条目并令 `used=false`，对不同版本发结论则不动该条目。
 - 新观测 `union` 记录规则，`attempts` 按条目号从 1 起列出累计构建次数，`built` 按构建顺序列出本步新候选及 `f` 的各行。重放核对 Git 属性、候选引用、文件 blob、提交号、结论与冲突路径。`rules_crash` 在 `pass_at:0` 后关掉 union，验证先按已移动的引用补记。
 
 证明范围如下。
 
 - `RulesHistory.lean` 的 `terminal_immutable` 证明已分配编号且已离队的条目，在任意后续动作序列中，其结局列表和主干引用链上属于该编号的提交列表都保持原样。以原 `Inv` 为前提，`canceled_never_lands` 证明主干已对齐时成功取消的条目永不落地，`recover_after_crash` 证明引用领先数据库一笔候选时，核对后补记该候选的落地结局且之后始终可查。
-- `RulesSafety.lean` 的 `historical_match` 验证历史复用的必要条件。`retry_ended` 证明主干已对齐、队列空且旧冲突或空结果仍适用时，同版本重排保持状态。`reuse_current`、`queue_quiescent`、`retry_active` 覆盖材料一致时复核、静止等待队列的重复读取和同版本重排。`conflict_unused` 在 `Inv` 下证明候选已经合不来时，针对它的迟到结论在写入阶段返回 `used=false` 并清掉旧候选结论。
+- `RulesSafety.lean` 的 `historical_match` 验证历史复用的必要条件。`retry_ended` 证明主干已对齐、队列空且旧冲突或空结果仍适用时，同版本重排保持状态。`reuse_current`、`queue_quiescent`、`retry_active` 覆盖材料一致时复核、静止等待队列的重复读取和同版本重排。`target_eq_prepare`、`target_unmatched` 刻画 `Inv` 下 `verdict` 目标复核的唯一匹配与未匹配情形：`conflict_unused` 证明候选合不来时，迟到候选结论返回 `used=false` 且不落库并清旧候选结论；`version_conflict_unused`、`version_noop_unused` 证明在排 `land` 变为冲突或空改动时，针对其版本提交的结论在写入前结束该条目并返回 `used=false`，但仍保留写入版本提交本身的结论；`version_current_used` 证明规则与材料未变时对版本提交的结论复用候选（不增构建次数）且 `used=true`；`other_version_unused` 证明未命中任何在排 `land`（不同版本、不同改动或 `revert`/`rollback`）的版本结论在 `target` 阶段不动在排条目且 `used=false`。另有 `candOnly_version_conflict_counterexample`、`candOnly_target_before_pass_counterexample`、`other_version_control_concrete`、`unchanged_rule_control_concrete` 给出旧版仅看候选 `target` 的可执行反例与对照。
 - `scan_landing_sound` 证明扫描推进引用时，合并成功、候选基于当轮主干、每项必需检查对候选或版本有放行且两者均无拒绝。`ready_progress` 是局部活性结论，主干与规则稳定，前面的条目都在等，目标候选仍适用且必需检查已全部放行时，下一次扫描推进该候选。检查最终作答和调度继续扫描是环境前提。
 
 扩展只模拟单文件的一个差异块，冲突路径固定为 `f`，提交说明与身份由测试固定。`clean_unique` 证明给定三方内容时这两种规则若都产生候选，内容相同。候选实质变化由换版或父提交改变覆盖。一般多文件冲突明细、同输入产生不同干净树的自定义驱动、外部配置与引用并发写、对象回收、权限、数据库迁移和锁竞争留给真实仓库专项测试。固定模型的 `reachable_inv`、全动作幂等和崩溃重试等定理仍以原 `Step` 为范围，扩展没有证明所有可达状态都满足 `Inv` 或任意交错下最终落地。

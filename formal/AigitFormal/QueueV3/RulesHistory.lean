@@ -87,14 +87,20 @@ private theorem Frozen.prepare (h : Frozen i ends refs w.db) (he : e.id ≠ i) :
   | clean lines => exact h.install e lines
   | conflict | noop => exact h.finish he _
 
+private theorem Frozen.target (h : Frozen i ends refs w.db) (c : Commit) :
+    Frozen i ends refs (Rules.target w c).db := by
+  unfold Rules.target
+  have hmem : ∀ x ∈ w.db.wanted.filter (matchesCommit c), x.id ≠ i :=
+    fun x hx => h.absent x (List.mem_filter.mp hx).1
+  generalize w.db.wanted.filter (matchesCommit c) = xs at hmem ⊢
+  induction xs generalizing w with
+  | nil => exact h
+  | cons x xs ih =>
+    exact ih (h.prepare (hmem x (by simp))) (fun y hy => hmem y (List.mem_cons_of_mem x hy))
+
 private theorem Frozen.write (h : Frozen i ends refs w.db) (b : CheckName) (c : Commit)
     (d : Option Decision) : Frozen i ends refs (writeVerdict w b c d).1.db := by
-  have ht : Frozen i ends refs (target w c).db := by
-    unfold target
-    split
-    · exact h
-    · rename_i x hx
-      exact h.prepare (h.absent x (List.mem_of_find?_eq_some hx))
+  have ht : Frozen i ends refs (Rules.target w c).db := h.target c
   simp only [writeVerdict, mutateVerdict]
   split
   · exact ⟨ht.allocated, ht.absent, ht.ended, ht.history⟩

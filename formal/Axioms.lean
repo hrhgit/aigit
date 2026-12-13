@@ -153,11 +153,21 @@ import AigitFormal
 #print axioms QueueV3.Rules.historical_match
 #print axioms QueueV3.Rules.retry_ended
 #print axioms QueueV3.Rules.reuse_current
+#print axioms QueueV3.Rules.target_eq_prepare
+#print axioms QueueV3.Rules.target_unmatched
 #print axioms QueueV3.Rules.conflict_unused
+#print axioms QueueV3.Rules.version_conflict_unused
+#print axioms QueueV3.Rules.version_noop_unused
+#print axioms QueueV3.Rules.version_current_used
+#print axioms QueueV3.Rules.other_version_unused
 #print axioms QueueV3.Rules.queue_quiescent
 #print axioms QueueV3.Rules.retry_active
 #print axioms QueueV3.Rules.scan_landing_sound
 #print axioms QueueV3.Rules.ready_progress
+#print axioms QueueV3.Rules.candOnly_version_conflict_counterexample
+#print axioms QueueV3.Rules.candOnly_target_before_pass_counterexample
+#print axioms QueueV3.Rules.other_version_control_concrete
+#print axioms QueueV3.Rules.unchanged_rule_control_concrete
 -- Multi-machine sync protocol (AigitFormal/Multi/, Round 2)
 -- Property 1: shared trunk append-only
 #print axioms Multi.step_shared_append_only

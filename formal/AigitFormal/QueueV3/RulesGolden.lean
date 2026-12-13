@@ -102,6 +102,20 @@ private def targetOnly : String :=
     .verdict "ci" rev (some .pass), .queue, .verdict "ci" after (some .pass)
   ]
 
+private def lateVersion (seed : Nat) (d : Decision) (tail : List Action) : String :=
+  scenario seed ("rules_late_version_" ++ decisionName d) (waiting ++ [
+    .setUnion false, .main, .verdict "ci" (.ver 2 2) (some d), .queue,
+    .setUnion true, .main, landPeer
+  ] ++ tail)
+
+private def versionTargetPrefix : List Action :=
+  let rev := mkCand first 2 (.revert first)
+  [
+    landFirst, .setChecks ["ci", "lint"], .enqueue (.revert first) 1,
+    .verdict "ci" rev (some .pass), .setUnion true, .enqueue (.land 2 2) 2,
+    .setChecks ["ci"], .setUnion false, .main
+  ]
+
 def scenarios : List String := [
   retryConflict,
   scenario 201 "rules_queue_after_read" (waiting ++ [
@@ -144,7 +158,39 @@ def scenarios : List String := [
   scenario 219 "rules_switch_back" (waiting ++ [
     .verdict "ci" peer (some .pending), .setUnion false, .main,
     .setUnion true, .queue, .verdict "ci" peer (some .pass)
-  ])
+  ]),
+  lateVersion 220 .pass [],
+  lateVersion 221 .fail [landPeer, .verdict "ci" (.ver 2 2) none, landPeer],
+  lateVersion 222 .pending [.verdict "ci" (.ver 2 2) (some .pass)],
+  scenario 223 "rules_late_version_clear" (waiting ++ [
+    .verdict "ci" (.ver 2 2) (some .pending), .setUnion false, .main,
+    .verdict "ci" (.ver 2 2) none, .setUnion true, .main, landPeer
+  ]),
+  scenario 224 "rules_target_version_before_pass" (versionTargetPrefix ++ [
+    .verdict "lint" (.ver 2 2) (some .pass), .queue
+  ]),
+  scenario 225 "rules_target_other_version_control" (versionTargetPrefix ++ [
+    .verdict "lint" (.ver 2 1) (some .pass), .queue, .verdict "ci" (.ver 2 2) (some .pass)
+  ]),
+  scenario 226 "rules_version_other_versions" (waiting ++ [
+    .main, .verdict "ci" (.ver 2 1) (some .pass), .verdict "ci" (.ver 2 3) (some .pass),
+    .verdict "ci" (.ver 3 1) (some .pass), .verdict "ci" (.ver 1 1) (some .pass),
+    .verdict "ci" (.ver 2 2) (some .pass)
+  ]),
+  scenario 227 "rules_version_unchanged_rule" [
+    landFirst, .setChecks ["ci", "lint"], .setUnion true, landPeer, .main,
+    .verdict "ci" (.ver 2 2) (some .pending), .verdict "ci" (.ver 2 2) none,
+    .verdict "ci" (.ver 2 2) (some .pass), .setChecks ["ci"],
+    .verdict "ci" (.ver 2 2) (some .fail), .queue
+  ],
+  scenario 228 "rules_version_switch_back" (waiting ++ [
+    .setUnion false, .main, .setUnion true, .main, .verdict "ci" (.ver 2 2) (some .pass)
+  ]),
+  scenario 229 "rules_revert_ignores_version_verdict" [
+    landFirst, .enqueue (.land 1 2) 1, .setChecks ["ci"], .setUnion true,
+    .enqueue (.revert first) 2, .main, .verdict "ci" (.ver 1 1) (some .pass),
+    .setUnion false, .main, .verdict "ci" (.ver 1 1) (some .fail), .queue
+  ]
 ]
 
 end QueueV3.Rules

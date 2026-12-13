@@ -54,7 +54,7 @@
 
 ### 3. 排队和落地
 
-内核围绕三样东西运转：**条目**（`queue`）、**候选**（`candidate`）和**结论**（`verdicts`）。内核不起检查程序、不看钟；检查程序由排队的后台程序（`aigit queue run`）拉起，或由外部程序自己发 `verdict` 写回结论。状态转换写在一处（`queue/state.rs`）：排着的条目在库里统一是 `outcome IS NULL`（没有 `asking`/`landing`），结局是 `landed`、`rejected`、`noop`、`canceled` 之一；`queued` 与 `waiting` 是读队列时按当前结论现算的。每种写都是“摆成某个样子”，按内容幂等，不用请求号，断电后重来走同一条路。Lean 模型与 51 条轨迹 / 458 步重放见 `formal/README.md`（验收 #162）。
+内核围绕三样东西运转：**条目**（`queue`）、**候选**（`candidate`）和**结论**（`verdicts`）。内核不起检查程序、不看钟；检查程序由排队的后台程序（`aigit queue run`）拉起，或由外部程序自己发 `verdict` 写回结论。状态转换写在一处（`queue/state.rs`）：排着的条目在库里统一是 `outcome IS NULL`（没有 `asking`/`landing`），结局是 `landed`、`rejected`、`noop`、`canceled` 之一；`queued` 与 `waiting` 是读队列时按当前结论现算的。每种写都是“摆成某个样子”，按内容幂等，不用请求号，断电后重来走同一条路。Lean 模型与 61 条轨迹 / 570 步重放见 `formal/README.md`（验收 #162）。
 
 **一个改动一条排着的 `land` 条目。** 同一个改动的几版按发的先后（版本号 `seq`）落，一个改动在队列里最多只有一条排着的 `land` 条目。再发 `enqueue` 落一版时：
 

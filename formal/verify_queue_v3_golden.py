@@ -399,13 +399,15 @@ class ContentSim:
             self.run_pass(cb)
             return "crashed:verdict", self.is_active_verdict_target(commit)
         if self.files.shared:
-            for i, e in enumerate(self.wanted):
-                if e["candidate"] == commit:
-                    self.wanted.pop(i)
+            kept: list[dict[str, Any]] = []
+            for e in self.wanted:
+                if e["candidate"] == commit or entry_version_label(e["kind"]) == commit:
                     refreshed = self._ensure_cand(e, self.db_main)
                     if refreshed is not None:
-                        self.wanted.insert(i, refreshed)
-                    break
+                        kept.append(refreshed)
+                else:
+                    kept.append(e)
+            self.wanted = kept
         else:
             self.run_pass()
         used = self.is_active_verdict_target(commit)

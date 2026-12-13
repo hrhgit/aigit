@@ -202,7 +202,21 @@ impl Replay {
             self.capture_candidate(row, exp.candidate.as_deref(), ctx);
         }
         for exp in &expected.ended {
-            self.capture_candidate(ended_map[&exp.entry], exp.landed_commit.as_deref(), ctx);
+            let row = ended_map[&exp.entry];
+            self.capture_candidate(row, exp.landed_commit.as_deref(), ctx);
+            if exp.state == "rejected"
+                && exp.reason.as_deref() == Some("hook")
+                && let Some(sym) = exp.candidate.as_deref()
+                && !self.sym_to_sha.contains_key(sym)
+            {
+                let sha = row.detail["candidate"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{ctx}: missing hook detail.candidate for {sym}"));
+                self.record_sym(sym, sha);
+                if !self.tracked_cands.iter().any(|s| s == sha) {
+                    self.tracked_cands.push(sha.to_string());
+                }
+            }
         }
         for (row, exp) in active.iter().zip(&expected.queue) {
             self.verify_active_row(row, exp, ctx);

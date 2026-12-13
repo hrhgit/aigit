@@ -40,7 +40,7 @@ fn queue_v3_golden_traces_match_kernel() {
 
 #[test]
 fn queue_v3_changing_rules_match_kernel() {
-    replay_traces(true, 20, 185);
+    replay_traces(true, 30, 297);
 }
 
 fn replay_traces(shared: bool, min_traces: usize, min_steps: usize) {

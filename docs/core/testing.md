@@ -67,7 +67,7 @@
 - **旧版的三份**原样留着：排队的改动不会永远卡住（对旧服务器的队列）；冲突时“谁迁就谁”不成环；并行预先验证时落地的一定是验过的那棵树。等“一次验证多个候选”要做时再用并行那一份。
 - **多机同步**（`formal/AigitFormal/Upstream/`，已停用，留作参考）：对应已停用搁置的 `aigit-upstream`（`../plus/upstream/`），不再对着现在的内核；留作以后按外置服务重做多机同步时的参考（原模型证了落地只由服务器做、信箱最多跑一次、本机请求不丢与取消防护等，不再生成对照文件或重放测试）。
 - **新队列**（`formal/AigitFormal/QueueV3/`）：按现在内核的排队做法建模（内核只管条目、候选与结论，不起检查程序、不看钟；重问和报警在内核外面）。证了同一版本未撤回时最多落一次、死机后经 `reconcile` 补记已落候选、落地时必需检查均已放行、结局唯一且不可变、已取消条目与关掉的改动不再产生新落地、全部写操作幂等且死机重放一致、撤掉结论等价于从未说过，以及版本级/候选级结论放行时的活性；另有反例说明仅对候选说话在主干持续前进时可能饿死、后排先收齐结论可先落地。内核已按此落地，见 `merge.md` 第 3–4 节。
-- **对照文件**：`QueueV3/Trace.lean`、`QueueV3/ContentModel.lean`、`QueueV3/Golden.lean` 和 `QueueV3/RulesGolden.lean` 生成 `formal/queue-v3-golden.jsonl`（51 条轨迹包含 19 条固定规则定向、12 条固定种子随机和 20 条规则变化定向，共 458 步），`formal/check.sh` 核对文件和模型一致并用 `formal/verify_queue_v3_golden.py` 按内容模型独立复算，默认级测试 `crates/aigit/tests/queue_golden/` 拿真 `aigit` 程序逐步重放、每步核对（验收 162）。
+- **对照文件**：`QueueV3/Trace.lean`、`QueueV3/ContentModel.lean`、`QueueV3/Golden.lean` 和 `QueueV3/RulesGolden.lean` 生成 `formal/queue-v3-golden.jsonl`（61 条轨迹包含 19 条固定规则定向、12 条固定种子随机和 30 条规则变化定向，共 570 步），`formal/check.sh` 核对文件和模型一致并用 `formal/verify_queue_v3_golden.py` 按内容模型独立复算，默认级测试 `crates/aigit/tests/queue_golden/` 拿真 `aigit` 程序逐步重放、每步核对（验收 162）。
 
 ## 测试稳定性四条规则
 
