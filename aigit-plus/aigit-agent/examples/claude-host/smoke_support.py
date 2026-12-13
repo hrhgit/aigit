@@ -47,3 +47,17 @@ def held_info(bin_dir: Path, wt: Path, env: dict) -> tuple[dict, set[str]]:
 
 def call_hook(adapter: Path, hook: str, payload: dict, wt: Path, env: dict, expect_ok: bool = True):
     return run([str(adapter), "hook", hook], wt, env, inp=json.dumps(payload), ok=expect_ok)
+
+
+def init_repo(repo: Path, env: dict) -> None:
+    (repo / "src").mkdir(parents=True)
+    for args in (
+        ["git", "init", "-q", "-b", "main"],
+        ["git", "config", "user.name", "claude-smoke"],
+        ["git", "config", "user.email", "claude-smoke@example.invalid"],
+    ):
+        run(args, repo, env)
+    (repo / "src" / "a.txt").write_text("alpha 1\nalpha 2\n", encoding="utf-8")
+    (repo / "src" / "b.txt").write_text("beta 1\nbeta 2\n", encoding="utf-8")
+    run(["git", "add", "."], repo, env)
+    run(["git", "commit", "-qm", "init"], repo, env)

@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 
-from smoke_support import SmokeError, call_hook, check, held_info, run, run_json
+from smoke_support import SmokeError, call_hook, check, held_info, init_repo, run, run_json
 from smoke_lineage import step_lineage_on_demand_replay
 
 BUNDLE_DIR = Path(__file__).resolve().parent
@@ -93,17 +93,7 @@ def build_env(bin_dir: Path, root: Path, home: Path) -> dict:
 
 
 def step_init_and_verify_setup_states(bin_dir: Path, adapter_v1: Path, root: Path, repo: Path, home: Path, env: dict):
-    (repo / "src").mkdir(parents=True)
-    for args in (
-        ["git", "init", "-q", "-b", "main"],
-        ["git", "config", "user.name", "claude-smoke"],
-        ["git", "config", "user.email", "claude-smoke@example.invalid"],
-    ):
-        run(args, repo, env)
-    (repo / "src" / "a.txt").write_text("alpha 1\nalpha 2\n", encoding="utf-8")
-    (repo / "src" / "b.txt").write_text("beta 1\nbeta 2\n", encoding="utf-8")
-    run(["git", "add", "."], repo, env)
-    run(["git", "commit", "-qm", "init"], repo, env)
+    init_repo(repo, env)
 
     # Pre-existing user config + built-in claude hook in repo.
     write_manual_settings(repo, program=None)

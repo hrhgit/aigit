@@ -91,6 +91,8 @@ git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
 
 ## 运行测试与双模式端到端烟测
 
+`smoke_parity.py` 在两份临时仓库中给内置 `claude` 和独立 `claude-code` 回放相同事件，逐步核对原生回复、占位、待办、主干内容和作者。它检查无关编辑是否安静、相关编辑和轮末是否只交付一次、换会话时是否保留未完成待办。回放不启动真实客户端。
+
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s aigit-plus/aigit-agent/examples/claude-host -p "test_*.py" -v
@@ -99,4 +101,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/examples/claude-host/sm
   --bin-dir /path/to/target/debug --json
 PYTHONDONTWRITEBYTECODE=1 AIGIT_NO_LIB=1 python3 aigit-plus/aigit-agent/examples/claude-host/smoke.py \
   --bin-dir /path/to/target/debug --json
+
+PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/examples/claude-host/smoke_parity.py \
+  --bin-dir /path/to/target/debug --git-mode both --json
 ```
