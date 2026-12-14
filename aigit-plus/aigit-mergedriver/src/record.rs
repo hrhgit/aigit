@@ -161,19 +161,36 @@ fn read_log_text(path: &Path) -> std::io::Result<String> {
     }
 }
 
+fn read_log_pair(rotated: &Path, active: &Path) -> std::io::Result<[String; 2]> {
+    Ok([read_log_text(rotated)?, read_log_text(active)?])
+}
+
 /// 共享锁内按上一代、当前代的顺序取文本快照，释放锁后逐行解析，跳过无效行。
-/// 纯只读：目录或锁文件不存在时不创建任何文件。
+/// 纯只读：目录或锁文件不存在时不创建任何文件；首次无锁读后若出现锁文件（含无锁读遇 I/O 错误），
+/// 改持共享锁重读两代日志，避免跨首次建锁轮转漏记录或读到撕裂快照。
 pub fn read(repo: &Repo) -> Result<Vec<Value>> {
+    read_with(repo, LOG_LOCK_TIMEOUT, || {})
+}
+
+fn read_with(repo: &Repo, timeout: Duration, after_rotated: impl FnOnce()) -> Result<Vec<Value>> {
     let dir = state_dir(repo);
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let logs = {
-        let _lock = acquire_shared_if_exists(&dir.join("log.lock"), LOG_LOCK_TIMEOUT)?;
-        [
-            read_log_text(&rotated_log_path(repo))?,
-            read_log_text(&log_path(repo))?,
-        ]
+    let lock_path = dir.join("log.lock");
+    let rotated = rotated_log_path(repo);
+    let active = log_path(repo);
+    let logs = if let Some(_lock) = acquire_shared_if_exists(&lock_path, timeout)? {
+        read_log_pair(&rotated, &active)?
+    } else {
+        let prev = read_log_text(&rotated);
+        after_rotated();
+        let unlocked = prev.and_then(|p| read_log_text(&active).map(|c| [p, c]));
+        if let Some(_lock) = acquire_shared_if_exists(&lock_path, timeout)? {
+            read_log_pair(&rotated, &active)?
+        } else {
+            unlocked?
+        }
     };
     Ok(logs
         .iter()
@@ -284,9 +301,13 @@ mod tests {
 
     #[test]
     fn concurrent_append_and_read_across_rotations_stay_ordered_and_consistent() {
-        use std::collections::HashMap;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
+        use std::sync::Barrier;
+
+        const WRITERS: usize = 4;
+        const READERS: usize = 2;
+        const BATCH: usize = 10;
+        // 这里验证轮转一致性，给整批竞争留足等待时间。持锁超时另有短时测试。
+        const WAIT: Duration = Duration::from_secs(10);
 
         let (root, repo) = temp_repo("conc-rot");
         // 先落一条种子记录，保证并发读在任意时刻至少能看到记录。
@@ -303,63 +324,57 @@ mod tests {
         )
         .unwrap();
 
-        let done = Arc::new(AtomicBool::new(false));
-        let repo_arc = Arc::new(repo);
-        std::thread::scope(|s| {
-            let mut writers = Vec::new();
-            for tid in 0..4usize {
-                let r = Arc::clone(&repo_arc);
-                writers.push(s.spawn(move || {
-                    for seq in 0..40usize {
-                        let rec = Record {
-                            path: format!("w{tid}:{seq:04}"),
-                            key: format!("{tid:04x}{seq:012x}"),
-                            by: Some("inserts"),
-                            solved: 1,
-                            ..Record::default()
-                        };
-                        append_with_limit(&r, &rec, 400).unwrap();
-                    }
-                }));
-            }
-            let mut readers = Vec::new();
-            for _ in 0..2 {
-                let r = Arc::clone(&repo_arc);
-                let d = Arc::clone(&done);
-                readers.push(s.spawn(move || {
-                    let mut reads = 0usize;
-                    while !d.load(Ordering::Acquire) || reads < 5 {
-                        let rows = read(&r).unwrap();
-                        assert!(!rows.is_empty(), "轮转并发读不得出现空快照");
-                        // 同一写线程的记录跨 log.jsonl.1 -> log.jsonl 必须严格递增，不能倒序写回旧文件。
-                        let mut last_by_writer: HashMap<usize, usize> = HashMap::new();
-                        for row in &rows {
-                            let path = row["path"].as_str().unwrap_or_default();
-                            if let Some((w, seq)) = path.split_once(':')
-                                && let Some(tid) =
-                                    w.strip_prefix('w').and_then(|n| n.parse::<usize>().ok())
-                                && let Ok(seq) = seq.parse::<usize>()
-                            {
-                                if let Some(&prev) = last_by_writer.get(&tid) {
-                                    assert!(seq > prev, "写线程 {tid} 记录倒序：{prev} -> {seq}");
-                                }
-                                last_by_writer.insert(tid, seq);
-                            }
+        // 每批同时起跑，限制读者连续抢锁的次数，写者失败时读者也能自行退出。
+        let repo = &repo;
+        for first in (0..40).step_by(BATCH) {
+            let start = &Barrier::new(WRITERS + READERS);
+            std::thread::scope(|s| {
+                for tid in 0..WRITERS {
+                    s.spawn(move || {
+                        start.wait();
+                        for seq in first..first + BATCH {
+                            let rec = sample_record(
+                                &format!("w{tid}:{seq:04}"),
+                                &format!("{tid:04x}{seq:012x}"),
+                            );
+                            append_with_limit_and_timeout(repo, &rec, 400, WAIT).unwrap();
                         }
-                        reads += 1;
-                    }
-                }));
-            }
-            for w in writers {
-                w.join().unwrap();
-            }
-            done.store(true, Ordering::Release);
-            for r in readers {
-                r.join().unwrap();
-            }
-        });
+                    });
+                }
+                for _ in 0..READERS {
+                    s.spawn(move || {
+                        start.wait();
+                        for _ in 0..BATCH {
+                            let rows = read_with(repo, WAIT, || {}).unwrap();
+                            assert_ordered_snapshot(&rows);
+                        }
+                    });
+                }
+            });
+            assert_ordered_snapshot(&read(repo).unwrap());
+        }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn assert_ordered_snapshot(rows: &[Value]) {
+        use std::collections::HashMap;
+
+        assert!(!rows.is_empty(), "轮转并发读不得出现空快照");
+        // 同一写线程的记录跨 log.jsonl.1 -> log.jsonl 必须严格递增，不能倒序写回旧文件。
+        let mut last_by_writer: HashMap<usize, usize> = HashMap::new();
+        for row in rows {
+            let path = row["path"].as_str().unwrap_or_default();
+            if let Some((w, seq)) = path.split_once(':')
+                && let Some(tid) = w.strip_prefix('w').and_then(|n| n.parse::<usize>().ok())
+                && let Ok(seq) = seq.parse::<usize>()
+            {
+                if let Some(&prev) = last_by_writer.get(&tid) {
+                    assert!(seq > prev, "写线程 {tid} 记录倒序：{prev} -> {seq}");
+                }
+                last_by_writer.insert(tid, seq);
+            }
+        }
     }
 
     #[test]
@@ -397,6 +412,118 @@ mod tests {
         drop(lock_file);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn sample_record(path: &str, key: &str) -> Record {
+        Record {
+            path: path.into(),
+            key: key.into(),
+            by: Some("inserts"),
+            solved: 1,
+            ..Record::default()
+        }
+    }
+
+    fn row_paths(rows: &[Value]) -> Vec<&str> {
+        rows.iter().map(|r| r["path"].as_str().unwrap()).collect()
+    }
+
+    fn expect_recheck_busy(repo: &Repo) {
+        let lock_path = state_dir(repo).join("log.lock");
+        let mut held = None;
+        let err = read_with(repo, Duration::from_millis(20), || {
+            held = Some(acquire_exclusive(&lock_path, LOG_LOCK_TIMEOUT).unwrap());
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "busy");
+        drop(held);
+    }
+
+    #[test]
+    fn first_lock_rotation_race_and_locked_read_semantics() {
+        let (root, repo) = temp_repo("first-lock-race");
+        let dir = state_dir(&repo);
+        fs::create_dir_all(&dir).unwrap();
+        let g1 = sample_record("g1.txt", "0000000000000001");
+        let g2 = sample_record("g2.txt", "0000000000000002");
+        let g1_line = format!("{}\n", g1.to_json());
+        assert!(g1_line.len() >= 50);
+        fs::write(log_path(&repo), &g1_line).unwrap();
+
+        // 无锁文件且无写者：读到现有记录，且不创建 log.lock。
+        assert_eq!(row_paths(&read(&repo).unwrap()), ["g1.txt"]);
+        assert!(!dir.join("log.lock").exists());
+
+        // 读完上一代后由回调触发真实追加轮转（首次建锁、G1 -> .1、G2 -> 当前），复核须持锁重读。
+        let rows = read_with(&repo, LOG_LOCK_TIMEOUT, || {
+            append_with_limit(&repo, &g2, 50).unwrap();
+        })
+        .unwrap();
+        assert_eq!(row_paths(&rows), ["g1.txt", "g2.txt"]);
+        let prev = fs::read_to_string(rotated_log_path(&repo)).unwrap();
+        let curr = fs::read_to_string(log_path(&repo)).unwrap();
+        assert!(prev.contains("\"g1.txt\"") && curr.contains("\"g2.txt\""));
+        assert!(dir.join("log.lock").is_file());
+
+        // 已有锁时走共享锁路径：允许共享锁共存，排他锁持有时按超时返回 busy。
+        let no_unlock = || panic!("已有锁时不应走无锁路径");
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join("log.lock"))
+            .unwrap();
+        lock.lock_shared().unwrap();
+        let rows = read_with(&repo, Duration::from_millis(20), no_unlock).unwrap();
+        assert_eq!(row_paths(&rows), ["g1.txt", "g2.txt"]);
+        lock.unlock().unwrap();
+        lock.lock().unwrap();
+        let err = read_with(&repo, Duration::from_millis(20), no_unlock).unwrap_err();
+        assert_eq!(err.code, "busy");
+        drop(lock);
+
+        // 无锁读期间若写者首次建锁并持排他锁，复核分支须真拿共享锁并按超时返回 busy。
+        let (root2, repo2) = temp_repo("recheck-busy");
+        fs::create_dir_all(state_dir(&repo2)).unwrap();
+        fs::write(log_path(&repo2), &g1_line).unwrap();
+        expect_recheck_busy(&repo2);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn unlocked_read_io_error_preserves_error_or_rereads_when_lock_appears() {
+        let (root, repo) = temp_repo("unlocked-io-err");
+        let dir = state_dir(&repo);
+        // 把 log.jsonl.1 设成目录，令无锁读在各平台都确定触发 I/O 错误。
+        fs::create_dir_all(rotated_log_path(&repo)).unwrap();
+        assert_eq!(read(&repo).unwrap_err().code, "io");
+        assert!(!dir.join("log.lock").exists());
+
+        let g1 = sample_record("g1.txt", "0000000000000011");
+        let g2 = sample_record("g2.txt", "0000000000000012");
+        let rows = read_with(&repo, LOG_LOCK_TIMEOUT, || {
+            fs::remove_dir(rotated_log_path(&repo)).unwrap();
+            append_with_limit(&repo, &g1, 50).unwrap();
+            append_with_limit(&repo, &g2, 50).unwrap();
+        })
+        .unwrap();
+        assert_eq!(row_paths(&rows), ["g1.txt", "g2.txt"]);
+
+        // 当前代遇 I/O 错误时：无锁保留 io 且不建锁；期间建锁并忙返回 busy；有锁仍报 io。
+        let (root2, repo2) = temp_repo("active-io-err");
+        fs::create_dir_all(log_path(&repo2)).unwrap();
+        assert_eq!(read(&repo2).unwrap_err().code, "io");
+        assert!(!state_dir(&repo2).join("log.lock").exists());
+        expect_recheck_busy(&repo2);
+        let err = read_with(&repo2, LOG_LOCK_TIMEOUT, || {
+            panic!("已有锁时不应走无锁路径");
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "io");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
     }
 
     #[test]

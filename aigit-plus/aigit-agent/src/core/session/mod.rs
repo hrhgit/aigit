@@ -19,7 +19,7 @@ use super::state::{self, DirState, IdleState, Locked, Session};
 use super::texts;
 use crate::contract::{HookEvent, HookInput, HookResolvers, HostBinding, Moment, Reply};
 use aigit_plugin_kit::center::Client;
-use aigit_plugin_kit::platform::FileStamp;
+use aigit_plugin_kit::platform::{FileStamp, file_stamp};
 use std::path::PathBuf;
 
 type BindingKey = (PathBuf, FileStamp);
@@ -217,8 +217,8 @@ pub(super) fn preflight(
 /// enforce host and binding ownership, run deferred lineage/wake lookups
 /// outside the directory lock with full re-verification, and apply session
 /// transitions (`SessionEnd`, mid-session attach, or `switch_session`).
-/// Returns `Ok(None)` when the event was intercepted as stale or superseded
-/// during an out-of-lock lookup.
+/// Returns `Ok(None)` for a handled `SessionEnd`, a stale event, or a hook
+/// superseded during an out-of-lock lookup.
 pub(super) fn enter(
     mut locked: Locked,
     place: &Place,
@@ -251,8 +251,8 @@ pub(super) fn enter(
     }
     touch_hook(&mut locked.state, at);
     if event.moment == Moment::SessionEnd {
-        on_end(&mut locked.state, place, at);
-        return Ok(Some(locked));
+        on_end(locked, place, at)?;
+        return Ok(None);
     }
     sync_session_id(&mut locked, place, event, at, ownership.changed_boundary)?;
     // Persist selection together with the hook. Session switches clear any
@@ -332,29 +332,38 @@ fn register_subagent(state: &mut DirState, event: &HookEvent, lookup: LineageLoo
     state.register_agent(&id, parent.as_deref(), is_root, unknown, at);
 }
 
-/// Close the active session on an admitted `SessionEnd` (`assess_ownership`
-/// already filtered foreign or mismatched-session ends).
-fn on_end(state: &mut DirState, place: &Place, at: u64) {
-    hold::drain_all(state, place, at);
-    // Close the session BEFORE settling so any revert discovered at
-    // `SessionEnd` is recorded as a post-session informational note
-    // (`todo = false`) instead of a blocking todo (X35).
-    state.close_session();
-    let client = Client::new(&place.root);
-    match client.status() {
-        Ok(raw) => {
-            let snap = Snapshot::from(&raw);
-            landing::settle(
-                state,
-                place,
-                &snap.landing_view(),
-                landing::SettleAt::MidTurn,
-            );
-        }
+/// Finish the session before unlocking. A new session can reuse the same hold
+/// keys, and reverts discovered at this point are informational notes (X35).
+fn on_end(mut locked: Locked, place: &Place, at: u64) -> Result<(), String> {
+    hold::drain_all(&mut locked.state, place, at);
+    locked.state.close_session();
+    locked.save(false)?;
+
+    let dir = locked.state.dir.clone();
+    let owner = deferred::SessionGuard::capture(&locked.state);
+    let hook_seq = locked.state.session.hook_seq;
+    let stamp = file_stamp(locked.path())
+        .ok_or_else(|| format!("没能读取状态文件戳 {}", locked.path().display()))?;
+    drop(locked);
+
+    let view = match Client::new(&place.root).status() {
+        Ok(raw) => Snapshot::from(&raw).landing_view(),
         Err(error) => {
-            eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message)
+            eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message);
+            return Ok(());
         }
+    };
+
+    // `tell` and `on-event` can replace the file without advancing hook_seq.
+    let mut locked = state::lock_light(&place.data(), &dir)?;
+    if file_stamp(locked.path()) != Some(stamp)
+        || locked.state.session.hook_seq != hook_seq
+        || deferred::SessionGuard::capture(&locked.state) != owner
+    {
+        return Ok(());
     }
+    landing::settle_precomputed(&mut locked.state, &view, None, landing::SettleAt::MidTurn);
+    locked.save(false)
 }
 
 fn sync_session_id(
