@@ -89,7 +89,7 @@ fn symlink_cache_root_is_untouched_and_reported_as_link() {
 }
 
 #[test]
-fn cross_filesystem_cache_is_removed_in_place() {
+fn cross_filesystem_cache_fails_closed_preserves_source_and_records_state() {
     let lab = Lab::new("cross-fs");
     let shm = Path::new("/dev/shm");
     if !shm.is_dir() {
@@ -134,18 +134,31 @@ fn cross_filesystem_cache_is_removed_in_place() {
 
     let res = lab.disk(&["clean", "--json"]);
     assert_eq!(res.code, 0, "{} {}", res.out, res.err);
-    assert_eq!(
-        res.json["cleaned"].as_array().unwrap().len(),
-        1,
+    assert!(
+        res.json["cleaned"].as_array().unwrap().is_empty(),
+        "cross-fs EXDEV must fail closed and not clean: {}",
+        res.out
+    );
+    let failed = res.json["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{}", res.out);
+    assert!(
+        failed[0]["error"].as_str().unwrap().contains("EXDEV"),
         "{}",
         res.out
     );
     assert!(
-        res.json["failed"].as_array().unwrap().is_empty(),
-        "{}",
-        res.out
+        cache.join("debug/artifact.bin").is_file(),
+        "cross-fs source cache must be preserved untouched"
     );
-    assert!(!cache.exists(), "cross-fs cache must be deleted in place");
+
+    let state_raw = fs::read_to_string(lab.data_dir().join("disk/state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+    assert_eq!(state["last"]["cleaned"], 0, "{state}");
+    assert_eq!(state["caches"]["count"], 1, "{state}");
+    assert!(state["caches"]["bytes"].as_u64().unwrap() > 0, "{state}");
+    let failures = state["failures"].as_object().unwrap();
+    assert_eq!(failures.len(), 1, "{state}");
+    assert_eq!(failures.values().next().unwrap()["count"], 1, "{state}");
 
     // 卸载 worktree 记录后再让 Drop 删目录。
     let _ = lab.git_try(

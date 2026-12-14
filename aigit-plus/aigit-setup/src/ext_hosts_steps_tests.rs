@@ -148,6 +148,7 @@ fn step_affects_uses_declared_paths_and_honest_global_fallback() {
         items: vec![item(changed)],
         scopes: Some(vec!["global".into()]),
         affects: affects.iter().map(|s| s.to_string()).collect(),
+        notices: Vec::new(),
     };
     let multi = Batch {
         hosts: vec![ok_host("g1", true, &["/cfg/g1"]), ok_host("old", true, &[])],

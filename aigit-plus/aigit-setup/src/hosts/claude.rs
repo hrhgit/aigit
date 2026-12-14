@@ -92,6 +92,14 @@ pub fn can_claim(root: &Path, package: Option<&Path>, bytes: &[u8]) -> bool {
         && !preserve_user_market(dir.as_deref(), &user, package)
 }
 
+/// Source proof used by the generic generated-file manifest checker.
+/// The checker passes the package-less form because this proof is also used
+/// after installation, when the adapter's current market is the authority.
+pub fn source_matches(root: &Path, _rel: &str, bytes: &[u8]) -> bool {
+    let package = claude_config_dir().map(|dir| dir.join("aigit-marketplace"));
+    can_claim(root, package.as_deref(), bytes)
+}
+
 /// 市场名相同不能说明是同一份包。只认能解析到本次宿主包目录的本地来源。
 /// `installPath` 可能是宿主自己的缓存目录，不能拿来判断市场来源。
 fn other_market(markets: &Value, package: Option<&Path>) -> bool {

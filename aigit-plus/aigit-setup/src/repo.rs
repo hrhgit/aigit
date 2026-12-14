@@ -141,6 +141,26 @@ pub fn inspect_center(ctx: &RepoContext) -> CenterState {
     state
 }
 
+/// Whether an initialized center needs `aigit init` to refresh its main hook.
+/// A missing aigit executable leaves the existing setup plan unchanged because
+/// the normal version check will report that separate problem.
+pub fn main_hook_needs_refresh(ctx: &RepoContext) -> bool {
+    let Some(git) = &ctx.git else {
+        return false;
+    };
+    let Some((ok, value)) = aigit::json(ctx.aigit_cwd(), &["status", "--json", "--no-plugins"])
+    else {
+        return false;
+    };
+    if !ok {
+        return false;
+    }
+    value["main_hook"]["state"]
+        .as_str()
+        .is_some_and(|state| matches!(state, "missing" | "outdated" | "invalid"))
+        && git.common_dir.is_dir()
+}
+
 /// 在规划写操作前拒绝不支持的中心，避免把它当作未初始化的仓库重建或清除。
 pub(crate) fn center_for_update(ctx: &RepoContext) -> Result<CenterState> {
     let state = inspect_center(ctx);

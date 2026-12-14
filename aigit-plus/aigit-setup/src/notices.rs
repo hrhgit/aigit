@@ -1,5 +1,6 @@
 //! 宿主汇总一行总结与 `aigit-test` 未配测试命令的提示（`setup` 与 `--check` 共用）。
 
+use crate::ext_hosts::HostNotice;
 use aigit_host_kit::Bundled;
 use serde::Serialize;
 use serde_json::Value;
@@ -12,6 +13,9 @@ pub struct HostSummary {
     pub incomplete: Vec<String>,
     pub needs_global: Vec<String>,
     pub not_found: Vec<String>,
+    pub notices: Vec<HostNotice>,
+    /// Kept for compatibility with existing JSON consumers. New notices are
+    /// carried in `notices` and rendered generically.
     pub codex_needs_trust: bool,
 }
 
@@ -54,8 +58,8 @@ pub fn format_host_summary(s: &HostSummary) -> String {
         parts.push(format!("本机未找到：{}", s.not_found.join("、")));
     }
     let mut line = format!("宿主汇总：{}", parts.join("；"));
-    if s.codex_needs_trust {
-        line.push_str("（codex 装完还需在 /hooks 里手动信任）");
+    for notice in &s.notices {
+        line.push_str(&format!("（{}）", notice.message));
     }
     line
 }

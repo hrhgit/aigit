@@ -85,6 +85,9 @@ impl LivePruneState {
 
 /// 执行一次 `aigit disk prune`。
 pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcome> {
+    if !opts.dry_run {
+        crate::require_destructive_support()?;
+    }
     let has_procs = platform::supports_process_table();
     if !has_procs && opts.expire.is_now() {
         return err(
@@ -93,19 +96,21 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         );
     }
 
-    let _lock = if opts.dry_run {
-        None
+    let (disk, _lock) = if opts.dry_run {
+        (None, None)
     } else {
-        match fsutil::try_lock_exclusive(&repo.lock_path())? {
-            Some(l) => Some(l),
-            None => return Ok(PruneOutcome::Busy),
-        }
+        let disk =
+            remove::PinnedDisk::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
+        let Some(lock) = disk.try_lock().map_err(remove::map_error)? else {
+            return Ok(PruneOutcome::Busy);
+        };
+        disk.prepare_workspace().map_err(remove::map_error)?;
+        (Some(disk), Some(lock))
     };
 
     let mut notes = if opts.dry_run {
         Vec::new()
     } else {
-        remove::empty_trash(&repo.trash_dir());
         prune_stage::recover_interrupted(&repo.state_dir, &repo.common_dir)
     };
 
@@ -133,6 +138,7 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
             &all_wt_norms,
             main_commit.as_deref(),
             &start_norm,
+            disk.as_ref(),
             &mut live,
         )?;
         if entry.verdict == "prune" {
@@ -213,6 +219,7 @@ fn process_worktree(
     all_wt_norms: &[PathBuf],
     main_commit: Option<&str>,
     start_norm: &Path,
+    disk: Option<&remove::PinnedDisk>,
     live: &mut LivePruneState,
 ) -> Result<PruneDirEntry> {
     let branch = short_branch(wt.branch.as_deref());
@@ -274,6 +281,7 @@ fn process_worktree(
         &branch,
         all_wt_norms,
         ignored,
+        disk.expect("non-dry-run prune holds pinned disk"),
     )?;
     if let Err(mut entry) = removed {
         entry.written.get_or_insert(written);

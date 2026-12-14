@@ -105,5 +105,6 @@ fn execute(request: &Request) -> Result<Report, String> {
         message,
         items,
         affects,
+        notices: Vec::new(),
     })
 }

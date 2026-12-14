@@ -26,14 +26,10 @@ pub trait WakeAdapter {
 /// Lookup table resolving a stored `session.host` id to its [`WakeAdapter`].
 pub trait WakeRegistry {
     /// This is a pure lookup. Any filesystem or adapter work belongs in wake().
-    fn bound(&self, host: &str, binding: Option<&HostBinding>) -> Option<Box<dyn WakeAdapter>> {
-        if binding.is_some() {
-            return None;
-        }
-        self.get(host)
-    }
-
-    fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>>;
+    /// A production registry must reject an absent binding. Test registries
+    /// may provide a synthetic binding boundary without adding a name-only
+    /// fallback to the shared contract.
+    fn bound(&self, host: &str, binding: Option<&HostBinding>) -> Option<Box<dyn WakeAdapter>>;
 }
 
 /// Lazy lookups invoked by the core ONLY when directory state proves an

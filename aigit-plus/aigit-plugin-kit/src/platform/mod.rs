@@ -9,11 +9,15 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
+mod dirfs;
 mod exe;
 mod procs;
 mod run;
 mod space;
 
+pub use dirfs::{
+    DirFd, DirStat, EntryType, PinnedNode, is_symlink_or_not_dir_error, supports_pinned_dir_ops,
+};
 pub use exe::{ExeStatus, ExeWatch, invoked_exe};
 pub use procs::{ProcessInfo, ProcessTable, is_wsl, list_processes, supports_process_table};
 pub use run::{TimedOutput, run_with_timeout};

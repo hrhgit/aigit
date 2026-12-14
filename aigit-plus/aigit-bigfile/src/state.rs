@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 const FORMAT: u32 = 2;
 const FILE: &str = "state.json";
+const BAD_FILE: &str = "state.json.bad";
 const LOCK: &str = "state.lock";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 pub const KEEP_CLOSED: usize = 50;
@@ -116,7 +117,8 @@ pub fn pair_key(change: &str, with: Option<&str>) -> String {
 /// 拿着锁的状态。
 pub struct Locked {
     pub state: State,
-    /// 这次加锁时是否刚隔离了损坏的 `state.json`（需静默重放历史事件恢复拆分待办）。
+    /// 这次加锁时是否处于损坏恢复状态（刚隔离坏文件，或上次隔离后尚未提交有效 `state.json`），
+    /// 需静默重放历史事件恢复拆分待办后再原子保存。
     pub quarantined: bool,
     repo: Repo,
     _lock: File,
@@ -167,7 +169,7 @@ fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Resu
 }
 
 /// 拿锁、读出来（带超时，防止永久死等撞 `eventTimeout`）。
-/// 读不出来时在持锁下挪成 `state.json.bad` 并立刻写回 `recovered`。
+/// 读不出来时在持锁下挪成 `state.json.bad`，但不预先写空 `state.json`，等完整历史重放成功后再原子落盘。
 pub fn lock(repo: &Repo) -> Result<Locked> {
     lock_with_timeout(repo, LOCK_TIMEOUT)
 }
@@ -193,16 +195,12 @@ pub fn lock_with_timeout(repo: &Repo, timeout: Duration) -> Result<Locked> {
         }
     }
     let (state, quarantined) = load(repo, true)?;
-    let locked = Locked {
+    Ok(Locked {
         state,
         quarantined,
         repo: repo.clone(),
         _lock: lock,
-    };
-    if quarantined {
-        locked.save()?;
-    }
-    Ok(locked)
+    })
 }
 
 /// 只读：不拿锁（换上是整份的），也不改动磁盘；读不出来时当成空的。
@@ -212,6 +210,7 @@ pub fn read(repo: &Repo) -> Result<State> {
 
 fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
     let path = repo.state_dir.join(FILE);
+    let bad = repo.state_dir.join(BAD_FILE);
     let fresh = |recovered| State {
         format: FORMAT,
         recovered,
@@ -219,7 +218,11 @@ fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
     };
     let bytes = match retry_sharing(|| fs::read(&path)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh(None), false)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // `state.json` 缺失但损坏备份仍在：说明上次隔离后尚未提交完整恢复状态，继续走历史重放。
+            let pending_recovery = bad.exists();
+            return Ok((fresh(pending_recovery.then(crate::now)), pending_recovery));
+        }
         Err(e) => return Err(e.into()),
     };
     match serde_json::from_slice::<State>(&bytes) {
@@ -231,10 +234,13 @@ fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
                     Err(e) => e.to_string(),
                 };
                 eprintln!(
-                    "aigit-bigfile: 状态文件 {} 无法读取（{why}），已移至 {FILE}.bad 并重建",
+                    "aigit-bigfile: 状态文件 {} 无法读取（{why}），已移至 {BAD_FILE} 并重建",
                     path.display()
                 );
-                let _ = fs::rename(&path, repo.state_dir.join(format!("{FILE}.bad")));
+                retry_sharing(|| fs::rename(&path, &bad))?;
+                if let Ok(d) = File::open(&repo.state_dir) {
+                    let _ = d.sync_all();
+                }
             }
             Ok((fresh(Some(crate::now())), true))
         }

@@ -4,6 +4,7 @@
 use crate::Result;
 use crate::check_paths::{ExcludeCheck, PathCheck, UnclaimedFile, check_paths};
 use crate::config::{self, Plugin, Role, SavedConfig};
+use crate::ext_hosts::HostNotice;
 use crate::generated::{self, GeneratedCheck};
 use crate::multi;
 use crate::notices::{self, HostSummary};
@@ -77,6 +78,9 @@ pub struct HostCheck {
     pub note: Option<String>,
     pub problem: Option<String>,
     pub hint: Option<String>,
+    /// Host-provided manual actions or follow-up instructions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<HostNotice>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<HostDirCheck>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

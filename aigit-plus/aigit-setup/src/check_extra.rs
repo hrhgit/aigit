@@ -3,6 +3,7 @@
 use crate::Result;
 use crate::check::{CheckReport, HostCheck};
 use crate::config::{self, SavedConfig};
+use crate::ext_hosts::HostNotice;
 use crate::notices::HostSummary;
 use crate::repo::{self, RepoContext};
 use crate::steps::StepRecord;
@@ -20,20 +21,41 @@ pub(crate) fn note_problems(extra: &[HostCheck], problems: &mut Vec<String>) {
 }
 
 /// 未装的仅全局宿主在项目范围只提示。信任字段保留原有 JSON 语义。
-fn summarize(summary: &mut HostSummary, id: &str, connected: bool, optional: bool) {
+fn summarize(
+    summary: &mut HostSummary,
+    id: &str,
+    connected: bool,
+    optional: bool,
+    notices: &[HostNotice],
+) {
     if connected {
         summary.connected.push(id.into());
-        summary.codex_needs_trust |= id == aigit_host_kit::Bundled::Codex.as_str();
     } else if optional {
         summary.needs_global.push(id.into());
     } else {
         summary.incomplete.push(id.into());
     }
+    if connected {
+        for notice in notices {
+            if !summary.notices.contains(notice) {
+                summary.notices.push(notice.clone());
+            }
+            if notice.code == "manual_trust" {
+                summary.codex_needs_trust = true;
+            }
+        }
+    }
 }
 
 pub(crate) fn add_to_summary(extra: &[HostCheck], summary: &mut HostSummary) {
     for h in extra {
-        summarize(summary, &h.name, h.ok && h.installed, h.ok && !h.installed);
+        summarize(
+            summary,
+            &h.name,
+            h.ok && h.installed,
+            h.ok && !h.installed,
+            &h.notices,
+        );
     }
 }
 
@@ -41,7 +63,7 @@ pub(crate) fn add_to_summary(extra: &[HostCheck], summary: &mut HostSummary) {
 pub(crate) fn add_steps_to_summary(steps: &[StepRecord], summary: &mut HostSummary, global: bool) {
     for h in steps.iter().flat_map(|s| &s.extra_hosts) {
         let optional = !global && ext_targets::global_only(&h.id) && h.none_installed();
-        summarize(summary, &h.id, h.all_installed(), optional);
+        summarize(summary, &h.id, h.all_installed(), optional, &h.notices);
     }
 }
 

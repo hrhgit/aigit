@@ -9,7 +9,7 @@ use crate::{
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
 use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn hook(host: &dyn Host, raw_hook: Option<&str>, raw: &[u8]) -> Result<i32, String> {
@@ -86,8 +86,6 @@ fn wake(host: &dyn Host) -> Result<i32, String> {
     let call = WakeCall {
         session: &request.session,
         dir: &request.dir,
-        data: Path::new(""),
-        token: None,
         address: request.address.as_deref(),
         text: &request.text,
     };

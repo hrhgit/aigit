@@ -46,6 +46,59 @@ fn on_event_returns_immediately_and_runs_worker_in_background() {
     assert!(done_st["running"].is_null());
 }
 
+// Hold both locks at the status probe boundary, then release only after the
+// real command is queued on the short guard. This fixes the lock ordering without
+// relying on sleeps or scheduler timing.
+#[cfg(target_os = "linux")]
+#[test]
+fn paused_worker_probe_does_not_consume_the_last_wakeup() {
+    use aigit_plugin_kit::fsutil::lock_exclusive;
+    use aigit_plugin_kit::testing::{wait_child_output, write_stdin};
+    use std::process::Stdio;
+
+    for cmd in ["on-event", "_worker", "status"] {
+        let lab = Lab::new("paused-probe");
+        lab.config("aigit-test.cmd", "true");
+        let dir = lab.test_state_dir();
+        let start = lock_exclusive(&dir.join("worker.start.lock")).unwrap();
+        let probe = lock_exclusive(&dir.join("worker.lock")).unwrap();
+        if cmd == "status" {
+            // Even recovery must wait for the probe and recheck the empty DB.
+            fs::write(dir.join("state.db"), []).unwrap();
+        }
+        let mut child = lab
+            .command(common::AIGIT_TEST, &lab.repo())
+            .env("AIGIT_EXE", common::aigit_bin())
+            .arg(cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if cmd == "on-event" {
+            write_stdin(child.stdin.take().unwrap(), b"{\"kind\":\"landed\"}\n");
+        }
+        let pid = child.id().to_string();
+        lab.wait_until("command to wait for the paused probe", || {
+            assert!(child.try_wait().unwrap().is_none(), "{cmd} exited early");
+            fs::read_to_string("/proc/locks")
+                .unwrap()
+                .lines()
+                .any(|line| {
+                    line.contains("-> FLOCK") && line.split_whitespace().nth(5) == Some(&pid)
+                })
+        });
+        drop(probe);
+        drop(start);
+        let out = wait_child_output(cmd, child, common::WAIT_LIMIT);
+        assert!(out.status.success(), "{cmd}: {out:?}");
+        if cmd == "status" {
+            assert!(dir.join("state.db").metadata().unwrap().len() > 0);
+        } else {
+            lab.wait_tested(&lab.main());
+        }
+    }
+}
+
 #[test]
 fn batching_landings_arriving_while_testing() {
     let lab = Lab::new("batching");

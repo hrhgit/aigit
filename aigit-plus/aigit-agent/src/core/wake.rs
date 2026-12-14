@@ -269,8 +269,6 @@ fn run_wake_pass(
         locked.save(true)?;
         return Ok(PassOutcome::Done(locked));
     };
-    // Bound programs receive a public wake request and query the base for credentials.
-    let in_process = locked.state.session.binding.is_none();
     let address = locked.state.session.wake_to.clone();
     let hook_seq_before = locked.state.session.hook_seq;
     let generation = locked.state.session.session_gen;
@@ -286,16 +284,9 @@ fn run_wake_pass(
     drop(locked);
 
     // Run external host wake I/O with the directory lock released.
-    let token = if in_process {
-        read_token(data).unwrap_or_default()
-    } else {
-        None
-    };
     let wake_res = adapter.wake(&WakeCall {
         session: &session,
         dir: &dir,
-        data,
-        token: token.as_deref(),
         address: address.as_deref(),
         text: &text,
     });

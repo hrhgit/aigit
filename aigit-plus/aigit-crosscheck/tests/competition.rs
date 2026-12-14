@@ -3,12 +3,13 @@
 
 mod common;
 
+use aigit_crosscheck::locks::dir_lock_key;
 use aigit_plugin_kit::fsutil::probe_lock_busy;
 use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
 use common::{CROSSCHECK, Lab};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 
 fn conflict(name: &str) -> (Lab, PathBuf, PathBuf) {
@@ -135,6 +136,16 @@ fn finish_error(child: Child) -> Value {
 
 fn busy(lab: &Lab) -> bool {
     probe_lock_busy(&lab.data_dir().join("crosscheck/check.lock")).unwrap()
+}
+
+fn dir_busy(lab: &Lab, dir: &Path) -> bool {
+    let key = dir_lock_key(dir.to_str().unwrap());
+    probe_lock_busy(
+        &lab.data_dir()
+            .join("crosscheck/tell-locks")
+            .join(format!("{key}.lock")),
+    )
+    .unwrap()
 }
 
 fn state(lab: &Lab) -> Value {
@@ -401,17 +412,34 @@ echo '{"ok":true}'
 
 #[test]
 fn slow_tell_allows_analysis_but_serializes_uninstall_through_receipt() {
-    let (lab, _, _) = conflict("slow-tell");
+    let (lab, _, user) = conflict("slow-tell");
     lab.crosscheck(&["install"]);
     lab.settle();
     wrap_git(&lab);
     block_tell(&lab);
     let mut sender = start(&lab, "check", "sender", "tell");
     wait_at(&lab, &mut sender, "sender");
-    assert!(busy(&lab));
+    assert!(!busy(&lab), "外部 tell 期间必须释放 check.lock");
+    assert!(dir_busy(&lab, &user), "外部 tell 期间必须持有目录投递锁");
     let mut event = start(&lab, "on-event", "next", "diff");
     wait_at(&lab, &mut event, "next.diff");
-    let removal = start(&lab, "uninstall", "remove", "");
+    let mut removal = start(&lab, "uninstall", "remove", "");
+    wait_for(
+        "uninstall 已推进卸载代数并释放 check.lock 等目录锁",
+        || {
+            fs::read_to_string(lab.data_dir().join("crosscheck/check.generation"))
+                .is_ok_and(|g| g.trim() == "1")
+                && !busy(&lab)
+        },
+    );
+    assert!(
+        removal.try_wait().unwrap().is_none(),
+        "uninstall 必须等在途同目录 tell 结束再执行 --clear"
+    );
+    assert!(
+        !lab.agent_log().contains("--clear"),
+        "在途 tell 未结束前不得提前发出 --clear"
+    );
     release(&lab, "sender");
     assert_eq!(finish(sender)["active"], 1);
     assert_eq!(finish(removal)["installed"], false);
@@ -450,13 +478,16 @@ fn interrupted_tell_leaves_a_key_for_the_next_clear() {
 
 #[test]
 fn tell_callback_can_read_but_cannot_wait_on_its_own_writer() {
-    let (lab, _, _) = conflict("nested-tell");
+    let (lab, _, user) = conflict("nested-tell");
+    lab.crosscheck(&["install"]);
+    lab.settle();
     lab.write_exec(
         lab.bin_dir.join("aigit-agent"),
         r#"#!/bin/sh
 cat >/dev/null
 "$AIGIT_EXE" --json crosscheck status > "$HOME/status.json" || exit 1
-if "$AIGIT_EXE" --json crosscheck check > "$HOME/nested.json"; then exit 1; fi
+if "$AIGIT_EXE" --json crosscheck check > "$HOME/nested-check.json"; then exit 1; fi
+if "$AIGIT_EXE" --json crosscheck uninstall > "$HOME/nested-uninstall.json"; then exit 1; fi
 echo '{"ok":true}'
 "#,
     );
@@ -466,8 +497,20 @@ echo '{"ok":true}'
         serde_json::from_slice(&fs::read(lab.root.join(name)).unwrap()).unwrap()
     };
     assert_eq!(read("status.json")["summary"]["active"], 1);
-    let nested = read("nested.json");
-    assert_eq!(nested["error"], "nested", "{nested}");
-    assert!(nested["message"].as_str().unwrap().contains("check.lock"));
+    let lock_key = dir_lock_key(user.to_str().unwrap());
+    for name in ["nested-check.json", "nested-uninstall.json"] {
+        let nested = read(name);
+        assert_eq!(nested["error"], "nested", "{name}: {nested}");
+        let msg = nested["message"].as_str().unwrap();
+        assert!(
+            msg.contains("tell-locks") && msg.contains(&lock_key),
+            "{name}: {msg}"
+        );
+    }
+    assert_eq!(lab.status()["installed"], true);
     assert_eq!(state(&lab)["held"], json!([]));
+    assert_eq!(
+        state(&lab)["told_keys"][user.to_str().unwrap()],
+        json!(["aigit-crosscheck:note:src/use.rs"])
+    );
 }

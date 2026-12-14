@@ -524,6 +524,7 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
         },
         problem,
         hint,
+        notices: h.notices.clone(),
         dirs,
         missing_dirs: missing,
         external: true,

@@ -54,6 +54,84 @@ pub fn install(center: &Center, dir: &Path) -> Result<Value> {
     Ok(said)
 }
 
+/// Read-only hook health used by `aigit status`.
+///
+/// A missing or stale wrapper is reported as a value so callers such as
+/// `aigit-setup` can plan the existing-center repair without running a write
+/// command during planning. A current wrapper remains `null`, preserving the
+/// compact status shape used by existing callers.
+pub(super) fn inspect(center: &Center, dir: &Path) -> Result<Option<Value>> {
+    if let Some((path, why)) = hooks_elsewhere(center, dir)? {
+        return Ok(Some(json!({
+            "state": "skipped",
+            "hooks_path": path,
+            "why": why,
+        })));
+    }
+
+    let hooks_dir = center.git.common.join("hooks");
+    let hook_path = hooks_dir.join(post_commit::HOOK_NAME);
+    let bytes = match fs::read(&hook_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Some(json!({
+                "state": "missing",
+                "why": format!("{} 不存在", hook_path.display()),
+            })));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = fs::symlink_metadata(&hook_path)?;
+    if !meta.file_type().is_file() {
+        return Ok(Some(json!({
+            "state": "invalid",
+            "why": format!("{} 不是普通文件", hook_path.display()),
+        })));
+    }
+
+    let header = platform::shell_script(&format!("{}\n", post_commit::MARKER));
+    if !bytes.starts_with(header.as_bytes()) {
+        return Ok(Some(json!({
+            "state": "missing",
+            "why": format!("{} 还不是 aigit 主检出钩子", hook_path.display()),
+        })));
+    }
+
+    let configured = center.git.config(git::MAIN_HOOK_CHAINED)?;
+    let script = String::from_utf8_lossy(&bytes);
+    let original = match chained_original(
+        &hooks_dir,
+        &script,
+        post_commit::ORIG_NAME,
+        configured
+            .as_deref()
+            .is_some_and(|cfg| git::hook_is_chained(cfg, post_commit::HOOK_NAME)),
+    ) {
+        Ok(original) => original,
+        Err(error) => {
+            return Ok(Some(json!({
+                "state": "invalid",
+                "why": error.message,
+            })));
+        }
+    };
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| platform::shell_path(&path));
+    let expected = platform::shell_script(&post_commit::build_script(
+        exe.as_deref(),
+        original.as_deref(),
+    ));
+    if bytes == expected.as_bytes() {
+        Ok(None)
+    } else {
+        Ok(Some(json!({
+            "state": "outdated",
+            "why": format!("{} 需要升级", hook_path.display()),
+        })))
+    }
+}
+
 /// Original hooks may have numbered backups if an earlier install already occupied a name.
 fn chained_original(
     dir: &Path,

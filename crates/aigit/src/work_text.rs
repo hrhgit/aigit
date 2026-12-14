@@ -368,8 +368,15 @@ fn work_details_with_hints(
     let mut lines = sync_state_lines(r, unresolved_on_disk);
     let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
     lines.extend(inline_mirror);
-    if let Some(why) = r["main_hook"]["why"].as_str() {
-        lines.push(format!("未安装主检出钩子（post-commit）：{why}。"));
+    if let Some(hook) = r["main_hook"].as_object() {
+        let state = hook.get("state").and_then(Value::as_str);
+        let why = hook.get("why").and_then(Value::as_str).unwrap_or("");
+        let line = match state {
+            Some("outdated") => format!("主检出钩子（post-commit）需要升级：{why}。"),
+            Some("invalid") => format!("主检出钩子（post-commit）有问题：{why}。"),
+            _ => format!("未安装主检出钩子（post-commit）：{why}。"),
+        };
+        lines.push(line);
     }
     lines.extend(main_note_lines(&r["main_note"]));
     let shown_main = covered_main_conflict_paths(r);

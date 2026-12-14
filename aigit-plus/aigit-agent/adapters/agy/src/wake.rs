@@ -207,22 +207,16 @@ fn query_wake_token(dir: &Path) -> Result<String, &'static str> {
 /// Uses the cached port from `address` first; only rescans `log/` if the
 /// cached port is missing or unreachable before sending.
 pub(super) fn wake(call: &WakeCall) -> WakeOutcome {
-    let queried;
-    let token = if let Some(token) = call.token {
-        token
-    } else {
-        queried = match query_wake_token(call.dir) {
-            Ok(token) => token,
-            Err(why) => return WakeOutcome::Failed(why.into()),
-        };
-        &queried
+    let token = match query_wake_token(call.dir) {
+        Ok(token) => token,
+        Err(why) => return WakeOutcome::Failed(why.into()),
     };
     if token.trim().is_empty() || token.chars().any(char::is_control) {
         return WakeOutcome::Failed("叫醒口令格式不对".into());
     }
     let addr = parse_address(call.address);
     if let Some(cached_port) = addr.port {
-        match post_message_classified(cached_port, call.session, token, call.text) {
+        match post_message_classified(cached_port, call.session, &token, call.text) {
             Ok(outcome) => return outcome,
             Err(connect_err) => {
                 // Cached port is unreachable (e.g. agy restarted): fall back to log scan.
@@ -236,7 +230,7 @@ pub(super) fn wake(call: &WakeCall) -> WakeOutcome {
                 if fresh_port == cached_port {
                     return WakeOutcome::Failed(connect_err);
                 }
-                return post_message_classified(fresh_port, call.session, token, call.text)
+                return post_message_classified(fresh_port, call.session, &token, call.text)
                     .unwrap_or_else(WakeOutcome::Failed);
             }
         }
@@ -249,7 +243,7 @@ pub(super) fn wake(call: &WakeCall) -> WakeOutcome {
         Ok(p) => p,
         Err(e) => return WakeOutcome::Failed(e),
     };
-    post_message_classified(port, call.session, token, call.text)
+    post_message_classified(port, call.session, &token, call.text)
         .unwrap_or_else(WakeOutcome::Failed)
 }
 
@@ -541,18 +535,5 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
             consumed <= MAX_HEAD_BYTES + MAX_TAIL_BYTES,
             "consumed {consumed} bytes"
         );
-    }
-
-    #[test]
-    fn in_process_token_is_checked_before_any_lookup_or_delivery() {
-        let call = WakeCall {
-            session: "s1",
-            dir: Path::new(""),
-            address: None,
-            token: Some("invalid\r\nheader"),
-            data: Path::new(""),
-            text: "hi",
-        };
-        assert_eq!(wake(&call), WakeOutcome::Failed("叫醒口令格式不对".into()));
     }
 }

@@ -115,7 +115,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
     );
 
     // Locked before the worker has said what it runs: it is starting.
-    let running = if is_worker_locked(&repo.state_dir) {
+    let running = if is_worker_locked(&repo.state_dir)? {
         let said = db.as_ref().map(StateDb::get_running).transpose()?.flatten();
         said.or_else(|| {
             Some(RunningInfo {

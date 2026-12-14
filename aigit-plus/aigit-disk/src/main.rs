@@ -3,9 +3,9 @@
 use aigit_disk::{
     NAME, REGISTER_POINTS, Repo, Result, SUBSCRIBED_EVENTS,
     config::{Config, parse_prune_expire},
-    du, events, now,
+    du, events,
     prune::{self, PruneOptions},
-    state, status,
+    status,
     sweep::{self, SweepOptions},
 };
 use aigit_plugin_kit::Global;
@@ -122,7 +122,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
             cli.global.say(report, text);
         }
         Cmd::Clean { dry_run, now, dirs } => {
-            let cfg = Config::load(&repo)?;
             let resolved_dirs: Vec<PathBuf> = dirs
                 .iter()
                 .map(|d| {
@@ -135,7 +134,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .collect();
             let outcome = sweep::run(
                 &repo,
-                &cfg,
                 &SweepOptions {
                     dry_run: *dry_run,
                     now_mode: *now,
@@ -192,22 +190,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             events::handle(&repo)?;
         }
         Cmd::Sweep => {
-            let started_at = now();
-            let res = Config::load(&repo).and_then(|cfg| {
-                sweep::run(
-                    &repo,
-                    &cfg,
-                    &SweepOptions {
-                        dry_run: false,
-                        now_mode: false,
-                        manual: false,
-                        filter_dirs: Vec::new(),
-                    },
-                )
-            });
-            if let Err(e) = res {
-                let _ = state::record_round_failure(&repo.state_path(), &e.message, started_at);
-                return Err(e);
+            let outcome = sweep::run(&repo, &SweepOptions::default())?;
+            if matches!(
+                outcome,
+                sweep::SweepOutcome::Busy | sweep::SweepOutcome::PartialBusy(_)
+            ) {
+                cli.global.say(outcome.to_json(), outcome.render_text());
             }
         }
     }

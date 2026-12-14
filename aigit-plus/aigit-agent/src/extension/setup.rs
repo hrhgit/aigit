@@ -4,6 +4,7 @@
 use super::{Registry, invoke, process, selected};
 use crate::contract::{CONTRACT_VERSION as VERSION, WakeCapabilities};
 use aigit_host_kit::Bundled;
+use aigit_host_kit::setup::Notice;
 use aigit_plugin_kit::{fsutil, git, platform, util::for_each_parallel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,6 +44,8 @@ struct Reply {
     wake: WakeCapabilities,
     #[serde(default)]
     affects: Vec<String>,
+    #[serde(default)]
+    notices: Vec<Notice>,
 }
 
 /// The CLI always emits a single v1 envelope, including for malformed requests.
@@ -135,6 +138,9 @@ fn host_entry(id: &str, result: Result<Reply, String>) -> Value {
             });
             if !reply.affects.is_empty() {
                 entry["affects"] = json!(reply.affects);
+            }
+            if !reply.notices.is_empty() {
+                entry["notices"] = json!(reply.notices);
             }
             entry
         }
@@ -255,6 +261,13 @@ impl Request {
         reply
             .affects
             .retain(|entry| seen_affects.insert(entry.clone()));
+        if reply
+            .notices
+            .iter()
+            .any(|notice| notice.code.trim().is_empty() || notice.message.trim().is_empty())
+        {
+            return Err("notices 中每项必须包含非空 code 和 message".into());
+        }
         if reply.items.len() != self.dirs.len() {
             return Err("宿主返回的 items 数量与 dirs 不符".into());
         }

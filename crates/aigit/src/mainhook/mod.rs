@@ -69,8 +69,7 @@ pub(super) fn hooks_elsewhere(center: &Center, dir: &Path) -> Result<Option<(Str
 
 /// Report for `aigit status` when `core.hooksPath` prevents installing our hooks.
 pub fn status(center: &Center, dir: &Path) -> Result<Option<Value>> {
-    let found = hooks_elsewhere(center, dir)?;
-    Ok(found.map(|(path, why)| json!({"state": "skipped", "hooks_path": path, "why": why})))
+    install::inspect(center, dir)
 }
 
 /// Dispatch `aigit main-hook`: exits quietly when nested inside a git

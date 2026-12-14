@@ -1,6 +1,7 @@
 //! 对主干和在途改动做名字、签名、唯一编号三种检查。
 
 mod run;
+pub(crate) use run::is_installed;
 pub use run::{CheckReport, run, run_if_installed};
 
 use crate::aigit::OpenChange;

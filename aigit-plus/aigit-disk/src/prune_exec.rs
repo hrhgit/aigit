@@ -117,6 +117,7 @@ pub(crate) fn remove_worktree(
     branch: &Option<String>,
     all_wt_norms: &[PathBuf],
     ignored: IgnoredOk,
+    disk: &remove::PinnedDisk,
 ) -> Result<std::result::Result<(), PruneDirEntry>> {
     let dir_str = wt.path.to_string_lossy().into_owned();
     let staged = match prune_stage::stage(
@@ -166,10 +167,17 @@ pub(crate) fn remove_worktree(
             let keep = PruneDirEntry::keep(&dir_str, branch.clone(), reason, msg);
             return Ok(Err(with_restore(keep, staged)));
         }
-        if let Err(e) = remove::remove_cache(&cache.path, &repo.trash_dir()) {
-            let msg = format!("清理缓存 {} 失败：{e}", cache.path.display());
-            let failed = PruneDirEntry::failed(&dir_str, branch.clone(), None, msg);
-            return Ok(Err(with_restore(failed, staged)));
+        match remove::remove_cache_in_disk(disk, &cache.path) {
+            Ok(_) => {}
+            Err(e @ remove::RemoveError::UnsafePath(_)) => {
+                restore_quietly(staged);
+                return Err(remove::map_error(e));
+            }
+            Err(remove::RemoveError::Io(e)) => {
+                let msg = format!("清理缓存 {} 失败：{e}", cache.path.display());
+                let failed = PruneDirEntry::failed(&dir_str, branch.clone(), None, msg);
+                return Ok(Err(with_restore(failed, staged)));
+            }
         }
     }
     let rm_out = match run_git_worktree_remove(repo, &dir_str) {

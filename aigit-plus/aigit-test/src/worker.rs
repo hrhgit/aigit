@@ -29,7 +29,7 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
     }
     match Config::load(repo) {
         Err(e) => eprintln!("aigit-test: {}", e.message),
-        Ok(config) if config.is_active() && !is_worker_locked(&repo.state_dir) => {
+        Ok(config) if config.is_active() && !is_worker_locked(&repo.state_dir)? => {
             spawn_worker(repo)?;
         }
         Ok(_) => {}

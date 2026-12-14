@@ -150,8 +150,6 @@ mod tests {
             &WakeCall {
                 session: "s1",
                 dir: Path::new("/tmp/wt"),
-                data: Path::new("/tmp/repo/.git/aigit"),
-                token: Some("secret-token"),
                 address: Some("endpoint/demo"),
                 text: "fix tests",
             },
@@ -176,8 +174,6 @@ mod tests {
             &WakeCall {
                 session: "s1",
                 dir: Path::new("/tmp/wt"),
-                data: Path::new("/tmp/repo/.git/aigit"),
-                token: None,
                 address: None,
                 text: &huge,
             },

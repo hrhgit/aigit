@@ -220,6 +220,7 @@ fn build_setup_plan(
         &center,
         &init_precheck,
         opts.main_branch.as_deref(),
+        center.initialized && repo::main_hook_needs_refresh(ctx),
     ));
     if let Some(rp) = &mut remote_plan
         && let Some(step) = rp.step.take()
@@ -460,7 +461,12 @@ fn run_one_action(
             });
             let note =
                 repo::format_init_note(&precheck, val["main"].as_str(), head_commit.as_deref());
-            Ok((true, note))
+            let changed = !precheck.git_repo
+                || !precheck.has_target_commit
+                || val["main_hook"]["state"]
+                    .as_str()
+                    .is_some_and(|state| matches!(state, "installed" | "upgraded"));
+            Ok((changed, note))
         }
         Action::AddOriginRemote(url) => {
             let git = ctx

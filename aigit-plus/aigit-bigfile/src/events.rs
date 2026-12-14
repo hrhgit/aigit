@@ -50,9 +50,46 @@ impl Event {
 struct BatchCache {
     versions: HashMap<String, Option<(String, String)>>,
     dirs: DirCache,
+    looks: HashMap<(String, String), Look>,
+}
+
+fn clone_look(look: &Look) -> Look {
+    Look {
+        paths: look.paths.clone(),
+        crossed: look.crossed.clone(),
+        grown: look.grown.clone(),
+    }
 }
 
 impl BatchCache {
+    /// 拿状态锁之前，为本批输入的 `version` 事件按 `(base, version)` 预计算只读 Git 差分，
+    /// 批内同键只算一次，避免慢 `git diff-tree` 占用 `state.lock`。
+    fn precompute_versions(&mut self, repo: &Repo, cfg: &Config, incoming: &[Event]) {
+        for ev in incoming {
+            if ev.seq <= 0 || ev.raw["kind"] != "version" {
+                continue;
+            }
+            let data = &ev.raw["data"];
+            let (Some(version), Some(base)) = (data["version"].as_str(), data["base"].as_str())
+            else {
+                continue;
+            };
+            let key = (base.to_string(), version.to_string());
+            self.looks
+                .entry(key)
+                .or_insert_with(|| remind::look(repo, cfg, base, version).unwrap_or_default());
+        }
+    }
+
+    fn look(&mut self, repo: &Repo, cfg: &Config, base: &str, version: &str) -> Look {
+        let key = (base.to_string(), version.to_string());
+        let cached = self
+            .looks
+            .entry(key)
+            .or_insert_with(|| remind::look(repo, cfg, base, version).unwrap_or_default());
+        clone_look(cached)
+    }
+
     fn change_version(&mut self, repo: &Repo, change: &str) -> Option<(String, String)> {
         self.versions
             .entry(change.to_string())
@@ -70,8 +107,10 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
         .collect();
     let stop_before = incoming.iter().map(|ev| ev.seq).filter(|&s| s > 0).min();
 
-    // 正常投递和损坏重放共用同一批输入，拿锁后再按盘上的游标判重。
+    // 正常投递和损坏重放共用同一批输入；先在锁外预计算 version 的只读差分，
+    // 拿锁后再按盘上的最新游标判重，过期事件完全跳过。
     let mut cache = BatchCache::default();
+    cache.precompute_versions(repo, &cfg, &incoming);
     let mut locked = state::lock(repo)?;
     if locked.quarantined {
         replay_history(repo, &cfg, &mut locked, stop_before, &mut cache)?;
@@ -125,8 +164,11 @@ fn replay_history(
     let mut latest: BTreeMap<String, Look> = BTreeMap::new();
     let mut today = 0;
     let mut replay_cleared: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut replayed = 0usize;
-    while let Some(page) = aigit::events_since(repo, since, REPLAY_PAGE) {
+    // 完整历史重放完成并做完幂等 `--clear` 之前不写 `state.json`，避免中途退出留下空/半成品。
+    loop {
+        let Some(page) = aigit::events_since(repo, since, REPLAY_PAGE) else {
+            return crate::err("aigit", "无法从中心读取历史事件以重建状态");
+        };
         if page.is_empty() {
             break;
         }
@@ -141,7 +183,7 @@ fn replay_history(
             if seq > since {
                 since = seq;
             }
-            if apply_event(
+            apply_event(
                 repo,
                 cfg,
                 &mut locked.state,
@@ -151,12 +193,7 @@ fn replay_history(
                 &mut today,
                 true,
                 Some(&mut replay_cleared),
-            ) {
-                replayed += 1;
-                if replayed.is_multiple_of(CHECKPOINT_EVERY) && replay_cleared.is_empty() {
-                    locked.save()?;
-                }
-            }
+            );
         }
         if hit_stop || !full {
             break;
@@ -234,6 +271,7 @@ fn apply_event(
             data,
             day,
             latest,
+            cache,
             silent,
             replay_cleared,
         ),
@@ -300,6 +338,7 @@ fn handle_version(
     data: &Value,
     day: i64,
     latest: &mut BTreeMap<String, Look>,
+    cache: &mut BatchCache,
     silent: bool,
     replay_cleared: Option<&mut BTreeSet<(String, String)>>,
 ) {
@@ -307,7 +346,7 @@ fn handle_version(
         return;
     };
     // 读不出来的版本（对象没了）不挡后面的事件，只是这一版不提醒。
-    let look = remind::look(repo, cfg, base, version).unwrap_or_default();
+    let look = cache.look(repo, cfg, base, version);
     let rec = st.changes.entry(change.to_string()).or_default();
     rec.closed = None;
     rec.version = version.to_string();
@@ -448,7 +487,7 @@ fn handle_enqueued(
                 .or_else(|| repo.commit(&format!("{version}^1")).ok().flatten());
             let crossed = match base {
                 Some(base) => {
-                    let look = remind::look(repo, cfg, &base, version).unwrap_or_default();
+                    let look = cache.look(repo, cfg, &base, version);
                     let crossed = look.crossed.clone();
                     let should_update = if st.changes.contains_key(change) {
                         is_latest

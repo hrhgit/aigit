@@ -59,3 +59,9 @@
 汇合版 `aigit-crosscheck` 全包在默认 Git 与 `AIGIT_NO_LIB=1` 下各 109 项通过，其中 `competition` 两种模式各 10 项，覆盖分析期间输入变化、过期分析写回、手动检查与卸载交错、重入回调及冷缓存竞争。该结果验证竞争条件，不是锁持有时间测量。
 
 后续又用 WSL2/Linux 原型验证 `fcntl.flock` 与 worker 的原地 `exec`。supervisor 被 `SIGKILL` 后，存活的 worker 持有锁，五轮重启探锁均失败且不重派。worker 异常退出后，内核释放同一遗留 inode 上的锁，五轮均可重获并推进 attempt。旧回执五次均为 `stale`，新回执五次均成功，`exec` 后实际 worker 持锁 25/25 次。该实验仍只模拟进程，未运行真实 AI CLI，不能证明其他平台或脱离锁描述符的孙进程安全。
+
+## 共享上下文与活性锁联合重放
+
+2026-12-14 在 WSL2/Linux 临时仓库中，把生产版 `aigit agent context --expect` 与 `fcntl.flock` worker 锁组合运行五轮。每轮两个进程用屏障同时领取同一个键，五轮都恰有一个领取成功，另一个得到 `stale`。监督者启动持锁 worker 后被杀，五轮里 worker 都继续持锁，竞争者探锁失败。三轮让 worker 正常完成，两轮杀掉 worker；锁释放后，新尝试都能领取并启动第二个 worker。提交旧尝试的迟到回执五次全部得到 `stale`，最终上下文始终保留新尝试。
+
+每轮初始领取成功的进程耗时 25–45 ms，重试写入耗时 27–32 ms，迟到回执检查耗时 17–26 ms，五轮总计 1.49 秒。脚本和结果在 `/tmp/dualhost.fp3irl3i/schedule-combined-v2/`。这验证了现有按键条件写与 Linux 文件锁在一个恢复顺序中的配合，不是 AI 模型并行或调度器测量。worker 是受控 Python 进程，没有运行真实 AI CLI，也没有验证 Windows/macOS、进程脱离锁描述符或工作树冲突。

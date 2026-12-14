@@ -241,3 +241,97 @@ pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_ru
     }
     c
 }
+
+#[cfg(unix)]
+pub mod barrier {
+    use super::{CROSSCHECK, Lab};
+    use aigit_crosscheck::locks::dir_lock_key;
+    use aigit_plugin_kit::fsutil::probe_lock_busy;
+    use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Child, Stdio};
+
+    pub fn start(lab: &Lab, op: &str, env: &[(&str, &str)]) -> Child {
+        let mut cmd = lab.command(CROSSCHECK, &lab.repo());
+        cmd.env("AIGIT_EXE", &lab.aigit).env("AIGIT_NO_RUNNER", "1");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .args([op, "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        if op == "on-event" {
+            write_stdin(stdin, b"{\"kind\":\"version\"}\n");
+        }
+        child
+    }
+
+    pub fn finish(child: Child) -> Value {
+        let out = wait_child_output("crosscheck", child, WAIT_LIMIT);
+        assert!(out.status.success(), "{out:?}");
+        if out.stdout.is_empty() {
+            return Value::Null;
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        report
+    }
+
+    pub fn finish_error(child: Child) -> Value {
+        let out = wait_child_output("crosscheck", child, WAIT_LIMIT);
+        assert!(!out.status.success(), "命令意外成功：{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], false, "{report}");
+        report
+    }
+
+    pub fn wait_at(lab: &Lab, child: &mut Child, name: &str) {
+        let ready = lab.root.join(format!("{name}.ready"));
+        wait_for(&format!("{name} 进入屏障"), || {
+            assert!(child.try_wait().unwrap().is_none(), "{name} 提前退出");
+            ready.is_file()
+        });
+    }
+
+    pub fn release(lab: &Lab, name: &str) {
+        fs::write(lab.root.join(format!("{name}.go")), "").unwrap();
+    }
+
+    pub fn check_lock_busy(lab: &Lab) -> bool {
+        probe_lock_busy(&lab.data_dir().join("crosscheck/check.lock")).unwrap()
+    }
+
+    pub fn dir_lock_busy(lab: &Lab, dir: &Path) -> bool {
+        let key = dir_lock_key(dir.to_str().unwrap());
+        probe_lock_busy(
+            &lab.data_dir()
+                .join("crosscheck/tell-locks")
+                .join(format!("{key}.lock")),
+        )
+        .unwrap()
+    }
+
+    pub fn dir_seq(lab: &Lab, dir: &Path) -> u64 {
+        let key = dir_lock_key(dir.to_str().unwrap());
+        fs::read_to_string(
+            lab.data_dir()
+                .join("crosscheck/tell-locks")
+                .join(format!("{key}.seq")),
+        )
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+    }
+
+    pub fn state(lab: &Lab) -> Value {
+        serde_json::from_slice(&fs::read(lab.data_dir().join("crosscheck/state.json")).unwrap())
+            .unwrap()
+    }
+}

@@ -29,7 +29,7 @@ pub struct PruneConfig {
     pub expire: Duration,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct CooldownStamp {
     at: u64,
     cooldown_secs: u64,
@@ -122,12 +122,15 @@ fn read_cooldown(store: &Path) -> Option<CooldownStamp> {
     serde_json::from_str(&text).ok()
 }
 
-pub(super) fn in_cooldown(store: &Path) -> bool {
-    let Some(stamp) = read_cooldown(store) else {
+fn stamp_in_cooldown(stamp: Option<CooldownStamp>, now: u64) -> bool {
+    let Some(stamp) = stamp else {
         return false;
     };
-    let now = now_unix_secs();
     now >= stamp.at && now.saturating_sub(stamp.at) < stamp.cooldown_secs
+}
+
+pub(super) fn in_cooldown(store: &Path) -> bool {
+    stamp_in_cooldown(read_cooldown(store), now_unix_secs())
 }
 
 pub(super) fn record_cooldown(store: &Path, pruned_anything: bool) {
@@ -183,6 +186,7 @@ pub(super) fn count_candidates(
     now: SystemTime,
     expire: Duration,
 ) -> Result<(usize, usize, usize)> {
+    crate::testhook::pause("auto_prune_before_count");
     let entries = match std::fs::read_dir(store) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((0, 0, 0)),
@@ -215,26 +219,42 @@ pub(super) fn count_candidates(
 /// 达标则脱离到后台跑 `cow prune --auto --repo <ctx.git_dir>`（C7）。
 #[doc(hidden)]
 pub fn spawn_auto_prune_if_needed(ctx: &RepoCtx, store: &Path) -> Result<bool> {
-    if !store.exists() || in_cooldown(store) {
+    if !store.exists() {
+        return Ok(false);
+    }
+    let initial_cooldown = read_cooldown(store);
+    if stamp_in_cooldown(initial_cooldown, now_unix_secs()) {
         return Ok(false);
     }
     let cfg = read_prune_config_from(&ctx.config)?;
     if cfg.threshold == 0 || is_never(cfg.expire) {
         return Ok(false);
     }
+    let prune_lock = store.join(PRUNE_LOCK);
+    if fsutil::probe_lock_busy(&prune_lock).unwrap_or(false) {
+        return Ok(false);
+    }
     let (total, expired, orphans) = count_candidates(store, SystemTime::now(), cfg.expire)?;
     match decide_auto(total, expired, orphans, cfg.threshold) {
         AutoDecision::Skip => return Ok(false),
         AutoDecision::Backoff => {
-            // 持 `.prune.lock` 再写 `.last-prune`，消除无锁并发竞争（C7）。
-            if let Ok(Some(_guard)) = fsutil::try_lock_exclusive(&store.join(PRUNE_LOCK)) {
-                record_cooldown(store, false);
+            crate::testhook::pause("auto_prune_before_backoff_lock");
+            // 持 `.prune.lock` 后复核最新 `.last-prune`：仅当旧快照仍有效且未进入冷却时才延长，
+            // 避免并发 `Backoff` 连环翻倍或覆盖已被手动/自动清理重置的冷却（C7）。
+            if let Ok(Some(_guard)) = fsutil::try_lock_exclusive(&prune_lock) {
+                let latest_cooldown = read_cooldown(store);
+                if latest_cooldown == initial_cooldown
+                    && !stamp_in_cooldown(latest_cooldown, now_unix_secs())
+                {
+                    record_cooldown(store, false);
+                }
             }
             return Ok(false);
         }
         AutoDecision::Run => {}
     }
-    if fsutil::probe_lock_busy(&store.join(PRUNE_LOCK)).unwrap_or(false) {
+    crate::testhook::pause("auto_prune_before_final_probe");
+    if fsutil::probe_lock_busy(&prune_lock).unwrap_or(false) {
         return Ok(false);
     }
     let exe = std::env::current_exe().map_err(|e| Error::new("io", e.to_string()))?;

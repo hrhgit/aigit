@@ -22,7 +22,7 @@
 
 回执不能证明外部副作用恰好发生一次。宿主适配器要按回执身份幂等，底座要把“已送出但未确认”和“明确拒绝”分开保存。迟到回执不能确认新会话，也不能清除新回合产生的待办。
 
-`turn_wait` 等待中心变化时应放开底座状态锁。等待结束重新核对会话和回合，不把等待期间的旧快照写回。
+`turn_wait` 的[等待落地路径](../../../aigit-plus/aigit-agent/src/core/turn_wait.rs)在 `landing::wait` 期间、等待完成后的 `aigit status` 中心查询以及缺少 `detail.paths` 时的拒绝文件 `git diff` 期间都放开底座状态锁。查询前捕获状态文件戳（`FileStamp`）及会话/事件/仓库摘要（`session.id`、`session_gen`、`hook_seq`、`ended`、`stir_seq`、`event_seq`、`repo.change`、`repo.version`、`repo.main`），重新取锁核对一致后才在短锁内纯内存应用 `settle_waited_precomputed`。查询期间若有并发写入，一律丢弃旧快照；仅当当前回合仍有效，或新会话仍在同一 `(change, version)` 且未结束（需按 S-12 保留 `land-env` 而不打印旧回合告警）时有限次重查，否则直接退出不覆盖新状态。[并发回归](../../../aigit-plus/aigit-agent/tests/turn_wait_lock.rs)以确定性屏障覆盖锁外并发写入、迟到快照丢弃和 S-12 场景。
 
 ## 会话与宿主解析
 

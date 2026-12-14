@@ -111,6 +111,7 @@ pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, St
         message,
         items,
         affects,
+        notices: Vec::new(),
     })
 }
 
@@ -120,6 +121,7 @@ fn handle_empty_dirs(request: &Request, global_installed: bool) -> Result<Report
             message: "无工作目录".into(),
             items: Vec::new(),
             affects: Vec::new(),
+            notices: Vec::new(),
         });
     }
     if global_installed {
@@ -127,6 +129,7 @@ fn handle_empty_dirs(request: &Request, global_installed: bool) -> Result<Report
             message: "Antigravity 已在用户全局接入".into(),
             items: Vec::new(),
             affects: Vec::new(),
+            notices: Vec::new(),
         });
     }
     Err("裸仓库没有工作目录，无法安装项目级 agy 插件；请加 --global 或 --skip agent".into())

@@ -123,17 +123,31 @@ pub(crate) fn make_init_step(
     center: &repo::CenterState,
     precheck: &repo::InitPrecheck,
     main_branch: Option<&str>,
+    hook_needs_refresh: bool,
 ) -> PlannedStep {
     let command = match main_branch {
         Some(b) => format!("aigit init --main {b}"),
         None => "aigit init".into(),
     };
-    if center.initialized {
+    if center.initialized && !hook_needs_refresh {
         let rec = StepRecord::simple("init", "init", "center", StepStatus::Skip, command)
             .with_note(Some("中心已存在，跳过".into()));
         return PlannedStep {
             record: rec,
             action: None,
+            disclose_global: false,
+        };
+    }
+    if center.initialized {
+        let rec = StepRecord::simple("init", "init", "main hook", StepStatus::Planned, command)
+            .with_affects(vec![".git/hooks/post-commit".into()])
+            .with_note(Some("中心已存在，将核对并升级主检出钩子".into()));
+        return PlannedStep {
+            record: rec,
+            action: Some(Action::Init {
+                main_branch: main_branch.map(str::to_string),
+                precheck: precheck.clone(),
+            }),
             disclose_global: false,
         };
     }

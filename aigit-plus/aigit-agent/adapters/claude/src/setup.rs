@@ -149,6 +149,7 @@ fn execute(request: &Request) -> Result<Report, String> {
         message,
         items: report_items(request, &after, &changed),
         affects,
+        notices: Vec::new(),
     })
 }
 

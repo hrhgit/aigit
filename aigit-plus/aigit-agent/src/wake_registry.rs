@@ -14,10 +14,6 @@ impl WakeRegistry for InstalledHosts {
     fn bound(&self, host: &str, binding: Option<&HostBinding>) -> Option<Box<dyn WakeAdapter>> {
         binding.map(|binding| extension::adapter(host, binding))
     }
-
-    fn get(&self, _host: &str) -> Option<Box<dyn WakeAdapter>> {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -42,7 +38,6 @@ mod tests {
 
         for host in crate::hosts::names().into_iter().chain(["demo"]) {
             assert!(reg.bound(host, None).is_none());
-            assert!(reg.get(host).is_none());
             let adapter = reg.bound(host, Some(&no_wake)).expect("bound adapter");
             assert_eq!(
                 adapter.wake_capabilities(),

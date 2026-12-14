@@ -58,11 +58,6 @@ pub struct WakeCall<'a> {
     pub session: &'a str,
     /// The working directory the session runs in.
     pub dir: &'a Path,
-    /// The repository's aigit data directory (`.git/aigit`).
-    pub data: &'a Path,
-    /// The repository's wake token (`aigit agent wake-token`), if one exists.
-    /// Hosts that need no token ignore it.
-    pub token: Option<&'a str>,
     /// What `Host::wake_address` last returned for this session, if anything.
     pub address: Option<&'a str>,
     /// The words to hand over, the same text turn end would give.

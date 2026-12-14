@@ -146,6 +146,7 @@ pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, St
         message,
         items,
         affects,
+        notices: Vec::new(),
     })
 }
 

@@ -62,6 +62,24 @@ pub struct Report {
     pub message: String,
     pub items: Vec<Value>,
     pub affects: Vec<String>,
+    pub notices: Vec<Notice>,
+}
+
+/// A host-specific action or manual step surfaced through the generic setup
+/// report. The installer renders the message without a host-specific branch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notice {
+    pub code: String,
+    pub message: String,
+}
+
+impl Notice {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
 }
 
 fn read_request(
@@ -128,6 +146,7 @@ pub fn run(
             json!({
                 "version": CONTRACT_VERSION, "id": id, "ok": true, "message": report.message,
                 "items": report.items, "affects": report.affects, "scopes": scopes,
+                "notices": report.notices,
                 "wake": {"can_wake": wake.can_wake, "checks_idle": wake.checks_idle}
             })
         }

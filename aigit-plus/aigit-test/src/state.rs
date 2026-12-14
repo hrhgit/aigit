@@ -5,11 +5,12 @@ use crate::Result;
 use crate::junit::TestCase;
 use crate::runner::RunOutcome;
 use crate::schema::SchemaError;
+use aigit_plugin_kit::fsutil::{self, FileLock};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::Serialize;
-use std::fs::{self, File, TryLockError};
+use std::fs;
 use std::path::Path;
 
 const DB_FILE: &str = "state.db";
@@ -24,47 +25,46 @@ const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_t
     alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
     failed_tests, report_error, report_error_since, failed_files, cases_commit, read_set_at";
 
+/// Probing `worker.lock` also takes it briefly. Serialize probes, DB recovery
+/// and nonblocking claims so only a real worker can make a wakeup stand down.
+/// Never wait for `worker.lock` or run tests while holding this guard.
+fn lock_worker_start(state_dir: &Path) -> Result<FileLock> {
+    Ok(fsutil::lock_exclusive(
+        &state_dir.join("worker.start.lock"),
+    )?)
+}
+
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
-/// Automatically released by the OS if the holding process crashes or is killed.
 pub struct WorkerLock {
-    _file: File,
+    _lock: FileLock,
 }
 
 impl WorkerLock {
-    fn file(state_dir: &Path) -> Result<File> {
-        fs::create_dir_all(state_dir)?;
-        let path = state_dir.join(LOCK_FILE);
-        Ok(File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?)
-    }
-
-    /// Attempt to acquire the worker lock without blocking. Returns `None` if already held.
+    /// Wait out a probe, but coalesce with an active worker immediately.
     pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
-        let file = Self::file(state_dir)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e.into()),
-        }
+        let _start = lock_worker_start(state_dir)?;
+        Ok(
+            fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))?
+                .map(|lock| Self { _lock: lock }),
+        )
     }
 
-    /// Block until the worker lock is acquired.
+    /// Foreground runs wait for either kind of holder without blocking wakeups.
     pub fn acquire_blocking(state_dir: &Path) -> Result<Self> {
-        let file = Self::file(state_dir)?;
-        file.lock()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _lock: fsutil::lock_exclusive(&state_dir.join(LOCK_FILE))?,
+        })
     }
 }
 
-/// Returns `true` iff a live OS process currently holds `worker.lock`.
-pub fn is_worker_locked(state_dir: &Path) -> bool {
-    let Ok(file) = File::options().write(true).open(state_dir.join(LOCK_FILE)) else {
-        return false;
-    };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+/// A missing worker lock also means status has no state directory to create.
+pub fn is_worker_locked(state_dir: &Path) -> Result<bool> {
+    let path = state_dir.join(LOCK_FILE);
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let _start = lock_worker_start(state_dir)?;
+    Ok(fsutil::probe_lock_busy(&path)?)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -467,7 +467,10 @@ fn recover_if_unlocked(
     db_path: &Path,
     corrupt: Option<&str>,
 ) -> Result<Option<StateDb>> {
-    let Some(_lock) = WorkerLock::try_acquire(state_dir)? else {
+    // Recovery never checks for new landings, so keep the start guard until
+    // the temporary worker lock is released, including the in-lock recheck.
+    let _start = lock_worker_start(state_dir)?;
+    let Some(_lock) = fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))? else {
         if let Some(why) = corrupt {
             eprintln!("aigit-test: 状态库损坏（{why}），后台任务正在运行，跳过只读隔离");
         }

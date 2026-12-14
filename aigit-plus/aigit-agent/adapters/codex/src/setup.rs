@@ -6,7 +6,7 @@ mod package;
 use aigit_host_codex::Codex;
 use aigit_host_kit::{
     contract::Host,
-    setup::{self, Op, Report, Request, Scope},
+    setup::{self, Notice, Op, Report, Request, Scope},
 };
 use aigit_plugin_kit::{fsutil, platform};
 use config::State;
@@ -48,13 +48,11 @@ fn execute(request: &Request) -> Result<Report, String> {
     } else {
         "未接入"
     };
-    let message = if installed && !removing {
-        format!("Codex {note}。{TRUST}")
-    } else if request.op == Op::Plan {
-        format!("Codex {note}。安装后{TRUST}")
-    } else {
-        format!("Codex {note}")
-    };
+    let message = format!("Codex {note}");
+    let notices = (!removing && (installed || request.op == Op::Plan))
+        .then(|| Notice::new("manual_trust", TRUST))
+        .into_iter()
+        .collect();
     let items: Vec<_> = request
         .dirs
         .iter()
@@ -72,6 +70,7 @@ fn execute(request: &Request) -> Result<Report, String> {
         message,
         items,
         affects,
+        notices,
     })
 }
 

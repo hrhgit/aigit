@@ -188,6 +188,10 @@ pub(in crate::core) fn settle_boundary(
     print_env: bool,
 ) {
     let settled = settle(state, place, view, SettleAt::Boundary);
+    report_env_fault(state, settled, print_env);
+}
+
+fn report_env_fault(state: &mut DirState, settled: Settled, print_env: bool) {
     if print_env
         && let Some(env_fault) = settled.env_fault
         && state.landing.reported_env_entry != Some(env_fault.entry)
@@ -201,28 +205,41 @@ pub(in crate::core) fn settle_boundary(
     }
 }
 
-/// Reconcile the snapshot read after waiting on `(waited_change, waited_version, entry)`.
-/// Only settles at `Boundary` when the live view still names that exact change,
-/// version, and `land` queue row; otherwise reconciles as `MidTurn` so a newer
-/// version or in-place replacement is never delivered at an old wait boundary.
-pub(in crate::core) fn settle_waited(
-    state: &mut DirState,
-    place: &Place,
+/// Whether `view` still names the exact `(waited_change, waited_version, entry)`
+/// `land` queue row that `wait_for_landing` waited on.
+pub(in crate::core) fn waited_entry_matches(
     view: &LandingView,
+    waited_change: Option<&str>,
+    waited_version: Option<&str>,
+    entry: i64,
+) -> bool {
+    view.change.as_deref() == waited_change
+        && view.version.as_deref() == waited_version
+        && view.last_entry.as_ref().is_some_and(|e| {
+            e.kind == "land" && e.entry == entry && Some(e.version.as_str()) == waited_version
+        })
+}
+
+/// Pure in-memory reconciliation of the snapshot read after waiting on
+/// `(waited_change, waited_version, entry)`, using rejection files precomputed
+/// outside the directory lock via [`prefetch_failure_files`].
+/// Only settles at `Boundary` when [`waited_entry_matches`] holds; otherwise
+/// reconciles as `MidTurn` so a newer version or in-place replacement is never
+/// delivered at an old wait boundary.
+pub(in crate::core) fn settle_waited_precomputed(
+    state: &mut DirState,
+    view: &LandingView,
+    prefetched: Option<&[String]>,
     waited_change: Option<&str>,
     waited_version: Option<&str>,
     entry: i64,
     print_env: bool,
 ) {
-    if view.change.as_deref() == waited_change
-        && view.version.as_deref() == waited_version
-        && view.last_entry.as_ref().is_some_and(|e| {
-            e.kind == "land" && e.entry == entry && Some(e.version.as_str()) == waited_version
-        })
-    {
-        settle_boundary(state, place, view, print_env);
+    if waited_entry_matches(view, waited_change, waited_version, entry) {
+        let settled = settle_precomputed(state, view, prefetched, SettleAt::Boundary);
+        report_env_fault(state, settled, print_env);
     } else {
-        settle(state, place, view, SettleAt::MidTurn);
+        settle_precomputed(state, view, None, SettleAt::MidTurn);
     }
 }
 

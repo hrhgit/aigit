@@ -38,12 +38,17 @@ pub struct Record {
 
 impl Record {
     pub fn to_json(&self) -> Value {
+        let mut fields = self.fields_without_time();
+        fields["time"] = now().into();
+        fields
+    }
+
+    fn fields_without_time(&self) -> Value {
         let tool = self
             .tool
             .as_ref()
             .map(|(name, result, said)| json!({"name": name, "result": result, "said": said}));
         json!({
-            "time": now(),
             "path": self.path,
             "key": self.key,
             "by": self.by,
@@ -85,17 +90,25 @@ fn append_with_limit_and_timeout(
     }
     let dir = state_dir(repo);
     fs::create_dir_all(&dir)?;
-    let _lock = acquire_exclusive(&dir.join("log.lock"), timeout)?;
     let path = log_path(repo);
+    // 锁外组装并转义字段，预留 time 的整数值（i64 最长 20 字节）、右括号和换行。
+    let mut line = serde_json::to_vec(&record.fields_without_time())?;
+    line.pop(); // 去掉对象末尾的 }
+    line.extend_from_slice(b",\"time\":");
+    line.reserve(22);
+
+    let _lock = acquire_exclusive(&dir.join("log.lock"), timeout)?;
     if max_bytes > 0 && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= max_bytes) {
         let prev = rotated_log_path(repo);
         // 直接原子改名覆盖 `log.jsonl.1`（Unix rename 与 Windows MoveFileExW 均替换目标），
         // 不先删 `log.jsonl.1`，避免崩溃或改名遇并发错误时丢掉历史日志。
         let _ = fs::rename(&path, &prev);
     }
-    let line = format!("{}\n", record.to_json());
+    // 按实际追加顺序取时，避免先准备好的一行等锁后带着较早的时间写到后面。
+    write!(line, "{}", now())?;
+    line.extend_from_slice(b"}\n");
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-    f.write_all(line.as_bytes())?;
+    f.write_all(&line)?;
     Ok(())
 }
 
@@ -141,28 +154,33 @@ fn acquire_shared_if_exists(lock_path: &Path, timeout: Duration) -> Result<Optio
     }
 }
 
-/// 记下的每一行（在共享锁下先读上一代 `log.jsonl.1`，再读当前 `log.jsonl`），读不出来的行跳过。
+fn read_log_text(path: &Path) -> std::io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+/// 共享锁内按上一代、当前代的顺序取文本快照，释放锁后逐行解析，跳过无效行。
 /// 纯只读：目录或锁文件不存在时不创建任何文件。
 pub fn read(repo: &Repo) -> Result<Vec<Value>> {
     let dir = state_dir(repo);
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let _lock = acquire_shared_if_exists(&dir.join("log.lock"), LOG_LOCK_TIMEOUT)?;
-    let mut out = Vec::new();
-    for path in [rotated_log_path(repo), log_path(repo)] {
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        out.extend(
-            text.lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .filter(Value::is_object),
-        );
-    }
-    Ok(out)
+    let logs = {
+        let _lock = acquire_shared_if_exists(&dir.join("log.lock"), LOG_LOCK_TIMEOUT)?;
+        [
+            read_log_text(&rotated_log_path(repo))?,
+            read_log_text(&log_path(repo))?,
+        ]
+    };
+    Ok(logs
+        .iter()
+        .flat_map(|text| text.lines())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(Value::is_object)
+        .collect())
 }
 
 /// 按内容算的键：文件名和三边的内容（FNV-1a，64 位）。只用来认出同一份冲突：两边
@@ -243,6 +261,25 @@ mod tests {
             config_error: Some("config"),
         };
         (root, repo)
+    }
+
+    #[test]
+    fn appended_line_preserves_escaped_fields_and_numeric_time() {
+        let (root, repo) = temp_repo("escaped");
+        let record = Record {
+            path: "目录\\\"file\"\n".into(),
+            tool: Some(("merge".into(), "failed", "}\n{\"time\":0}".into())),
+            ..Record::default()
+        };
+        append(&repo, &record).unwrap();
+        let text = fs::read_to_string(log_path(&repo)).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let row: Value = serde_json::from_str(&text).unwrap();
+        assert!(row["time"].is_i64());
+        let mut expected = record.to_json();
+        expected["time"] = row["time"].clone();
+        assert_eq!(row, expected);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -333,6 +370,10 @@ mod tests {
         assert!(!state_dir(&repo).exists());
 
         fs::create_dir_all(state_dir(&repo)).unwrap();
+        fs::write(rotated_log_path(&repo), "{}\ninvalid\n[]\n").unwrap();
+        assert_eq!(read(&repo).unwrap(), [json!({})]);
+        assert!(!state_dir(&repo).join("log.lock").exists());
+
         let lock_file = File::options()
             .create(true)
             .write(true)

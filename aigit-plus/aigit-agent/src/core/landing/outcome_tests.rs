@@ -202,7 +202,6 @@ fn settle_ignores_revert_preserves_v2_rejection_over_v1_landed_and_handles_chang
 
 #[test]
 fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report() {
-    let place = dummy_place();
     let mut st = DirState::fresh("/tmp/demo");
     st.repo.change = Some("c1".into());
 
@@ -219,12 +218,37 @@ fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report()
         )),
         ..LandingView::default()
     };
-    settle_waited(&mut st, &place, &replaced, Some("c1"), Some("v1"), 7, true);
+    assert!(!waited_entry_matches(&replaced, Some("c1"), Some("v1"), 7));
+    settle_waited_precomputed(&mut st, &replaced, None, Some("c1"), Some("v1"), 7, true);
     assert!(st.note(CORE, "land-failed:7").is_none());
 
     // Exact match on (c1, v2, #7) settles at Boundary and hangs land-failed:7.
-    settle_waited(&mut st, &place, &replaced, Some("c1"), Some("v2"), 7, true);
+    assert!(waited_entry_matches(&replaced, Some("c1"), Some("v2"), 7));
+    settle_waited_precomputed(&mut st, &replaced, None, Some("c1"), Some("v2"), 7, true);
     assert!(st.note(CORE, "land-failed:7").is_some());
+
+    // Without detail.paths, prefetched files populate the rejection note purely in memory.
+    let no_paths = LandingView {
+        change: Some("c1".into()),
+        version: Some("v2".into()),
+        main: Some("m1".into()),
+        last_entry: Some(rejected_entry(8, "v2", json!({"message": "no paths"}))),
+        ..LandingView::default()
+    };
+    let prefetched = vec!["from_prefetch.rs".to_string()];
+    settle_waited_precomputed(
+        &mut st,
+        &no_paths,
+        Some(&prefetched),
+        Some("c1"),
+        Some("v2"),
+        8,
+        true,
+    );
+    assert_eq!(
+        st.note(CORE, "land-failed:8").unwrap().paths,
+        vec!["from_prefetch.rs"]
+    );
 
     // Env fault with print_env=false preserves land-env note; print_env=true records cursor and withdraws it.
     let env_view = LandingView {
@@ -232,19 +256,19 @@ fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report()
         version: Some("v2".into()),
         main: Some("m1".into()),
         last_entry: Some(rejected_entry(
-            8,
+            9,
             "v2",
             json!({"message": "broken hook", "paths": ["a.rs"], "infra": true}),
         )),
         ..LandingView::default()
     };
-    settle_waited(&mut st, &place, &env_view, Some("c1"), Some("v2"), 8, false);
-    assert!(st.note(CORE, "land-env:8").is_some());
+    settle_waited_precomputed(&mut st, &env_view, None, Some("c1"), Some("v2"), 9, false);
+    assert!(st.note(CORE, "land-env:9").is_some());
     assert_eq!(st.landing.reported_env_entry, None);
 
-    settle_waited(&mut st, &place, &env_view, Some("c1"), Some("v2"), 8, true);
-    assert!(st.note(CORE, "land-env:8").is_none());
-    assert_eq!(st.landing.reported_env_entry, Some(8));
+    settle_waited_precomputed(&mut st, &env_view, None, Some("c1"), Some("v2"), 9, true);
+    assert!(st.note(CORE, "land-env:9").is_none());
+    assert_eq!(st.landing.reported_env_entry, Some(9));
 }
 
 #[test]

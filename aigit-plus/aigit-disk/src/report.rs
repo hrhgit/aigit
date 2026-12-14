@@ -55,8 +55,10 @@ pub struct FailedItem {
 /// 一圈清理的最终输出。
 #[derive(Debug, Clone)]
 pub enum SweepOutcome {
-    /// 锁被另一圈拿着，直接退出 0。
+    /// 锁被另一圈拿着，或动手前已变化，直接退出 0。
     Busy,
+    /// 前面已有缓存清理/失败后中途遇并发变化：已处理项已写入 `state.json` 并在报告中给出。
+    PartialBusy(SweepReport),
     /// 自动模式下当前平台问不出进程表，不跑。
     SkippedNoProcs,
     /// 正常跑完一圈（或预演完成）。
@@ -79,6 +81,11 @@ impl SweepOutcome {
     pub fn to_json(&self) -> Value {
         match self {
             Self::Busy => json!({"ok": true, "busy": true}),
+            Self::PartialBusy(r) => json!({
+                "ok": true, "busy": true, "dry_run": r.dry_run,
+                "cleaned": r.cleaned, "kept": r.kept, "failed": r.failed,
+                "freed": r.freed, "tight": r.tight, "exhausted": r.exhausted,
+            }),
             Self::SkippedNoProcs => json!({
                 "ok": true, "dry_run": false,
                 "cleaned": [], "kept": [], "failed": [],
@@ -95,6 +102,10 @@ impl SweepOutcome {
     pub fn render_text(&self) -> String {
         match self {
             Self::Busy => "aigit-disk：另一圈正在清".into(),
+            Self::PartialBusy(r) => format!(
+                "{}\naigit-disk：清理中途发现目录变化，已处理项已记账，其余缓存留待下次处理",
+                render_report(r)
+            ),
             Self::SkippedNoProcs => "aigit-disk：当前系统看不到进程，已跳过自动清理".into(),
             Self::Done(r) => render_report(r),
         }

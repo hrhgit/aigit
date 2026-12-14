@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// 量完的一块缓存。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasuredCache {
     pub candidate: CacheCandidate,
     pub bytes: u64,
@@ -54,7 +54,16 @@ fn add_file_usage(meta: &Metadata, seen: &mut HashSet<(u64, u64)>, stats: &mut T
 
 /// 量一块缓存；若在发现后已被删掉（`NotFound`）则返回 `None`。
 pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
+    measure_observed(candidate, |_, _| {})
+}
+
+/// 清理时在同一趟遍历中留下复核依据。读不全时通知调用方，不能据此批准删除。
+pub(crate) fn measure_observed(
+    candidate: CacheCandidate,
+    mut observe: impl FnMut(&Path, Option<&Metadata>),
+) -> Option<MeasuredCache> {
     let root_meta = fs::symlink_metadata(&candidate.path).ok()?;
+    observe(&candidate.path, Some(&root_meta));
     let mut written = mtime_secs(&root_meta);
 
     // 根是软链接：不跟着往里量，也不动。
@@ -70,6 +79,18 @@ pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
         });
     }
 
+    // 根不是真实目录（比如已被替换成普通文件）：标记为不可核实，不尝试遍历。
+    if !root_meta.file_type().is_dir() {
+        observe(&candidate.path, None);
+        return Some(MeasuredCache {
+            candidate,
+            bytes: 0,
+            files: 0,
+            written,
+            has_mount: false,
+        });
+    }
+
     let root_fs = platform::file_disk_info(&root_meta).fs_id;
     let mut stats = TreeStats::default();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
@@ -78,25 +99,39 @@ pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
     let mut stack = vec![candidate.path.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
+            observe(&dir, None);
             continue;
         };
-        for entry in rd.flatten() {
-            let path = entry.path();
+        let mut entries = Vec::new();
+        for entry in rd {
+            match entry {
+                Ok(entry) => entries.push((entry.file_name(), entry.path())),
+                Err(_) => observe(&dir, None),
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut subdirs = Vec::new();
+        for (_, path) in entries {
             let Ok(meta) = fs::symlink_metadata(&path) else {
+                observe(&path, None);
                 continue;
             };
+            observe(&path, Some(&meta));
             written = written.max(mtime_secs(&meta));
             let ft = meta.file_type();
-            if ft.is_dir() {
+            if !ft.is_symlink() && ft.is_dir() {
                 let entry_fs = platform::file_disk_info(&meta).fs_id;
                 if is_different_fs(root_fs, entry_fs) {
                     has_mount = true;
                     continue;
                 }
-                stack.push(path);
+                subdirs.push(path);
             } else {
                 add_file_usage(&meta, &mut seen, &mut stats);
             }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
         }
     }
 

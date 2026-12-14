@@ -18,6 +18,11 @@ pub struct FileLock {
 }
 
 impl FileLock {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_locked(file: File, created: bool) -> Self {
+        Self { file, created }
+    }
+
     /// 底层打开的锁文件句柄。
     pub fn file(&self) -> &File {
         &self.file

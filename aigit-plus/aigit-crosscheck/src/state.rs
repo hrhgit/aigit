@@ -5,14 +5,12 @@
 //! 已经不在的旧命中和“第一次看到”的时间。
 
 use crate::git::Repo;
+use crate::locks::{self, DirLock};
 use crate::{Result, now};
-use aigit_plugin_kit::{aigit, fsutil, platform};
+use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
 
 const FORMAT: u32 = 2;
 const CHECK_GENERATION: &str = "check.generation";
@@ -141,11 +139,6 @@ fn path(repo: &Repo) -> std::path::PathBuf {
     repo.state_dir.join("state.json")
 }
 
-/// 状态文件是否已经存在。
-pub fn exists(repo: &Repo) -> bool {
-    path(repo).exists()
-}
-
 /// 代数文件经原子替换，允许分析前无锁读取；写者拿锁后再复核一次。
 pub fn generation(repo: &Repo) -> Result<u64> {
     match fs::read(repo.state_dir.join(CHECK_GENERATION)) {
@@ -158,45 +151,67 @@ pub fn generation(repo: &Repo) -> Result<u64> {
     }
 }
 
-/// 读状态：没有文件返回空；真实的 I/O 错误直接报错不洗白历史；内容损坏或格式号不对时标 `recovered`，
-/// 仅在持锁写路径（`quarantine == true`）才把坏文件挪成 `state.json.bad`，返回值第二项表示这次是否新做了损坏隔离。
-pub fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
+/// 单次读取状态文件的结果（不改动磁盘）。
+pub enum Loaded {
+    Missing,
+    Valid(State),
+    /// 文件存在但无法解析或格式号不匹配，附带可读原因供持锁隔离日志使用。
+    Corrupt(String),
+}
+
+/// 单次读盘判断状态文件不存在、合法或损坏；真实 I/O 错误直接传播。
+pub fn inspect(repo: &Repo) -> Result<Loaded> {
     let target = path(repo);
     let bytes = match fsutil::retry_on_sharing_violation(|| fs::read(&target)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((State::default(), false)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::Missing),
         Err(e) => return Err(e.into()),
     };
     match serde_json::from_slice::<State>(&bytes) {
-        Ok(s) if s.format == FORMAT => Ok((s, false)),
-        other => {
-            if quarantine {
-                let why = match other {
-                    Ok(s) => format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", s.format),
-                    Err(e) => e.to_string(),
-                };
-                eprintln!(
-                    "aigit-crosscheck: 状态文件 {} 无法读取（{why}），已移至 state.json.bad 并重建",
-                    target.display()
-                );
-                let _ = fs::rename(&target, repo.state_dir.join("state.json.bad"));
+        Ok(s) if s.format == FORMAT => Ok(Loaded::Valid(s)),
+        Ok(s) => Ok(Loaded::Corrupt(format!(
+            "格式号不匹配（文件里是 {}，期望 {FORMAT}）",
+            s.format
+        ))),
+        Err(e) => Ok(Loaded::Corrupt(e.to_string())),
+    }
+}
+
+/// 持 `check.lock` 时隔离已确认损坏的状态文件并打印提示（不再重读磁盘）。
+pub fn quarantine(repo: &Repo, why: &str) {
+    let target = path(repo);
+    eprintln!(
+        "aigit-crosscheck: 状态文件 {} 无法读取（{why}），已移至 state.json.bad 并重建",
+        target.display()
+    );
+    let _ = fs::rename(&target, repo.state_dir.join("state.json.bad"));
+}
+
+/// 读状态：没有文件返回空；真实的 I/O 错误直接报错不洗白历史；内容损坏或格式号不对时标 `recovered`，
+/// 仅在持锁写路径（`do_quarantine == true`）才把坏文件挪成 `state.json.bad`。
+pub fn load(repo: &Repo, do_quarantine: bool) -> Result<(State, bool)> {
+    match inspect(repo)? {
+        Loaded::Missing => Ok((State::default(), false)),
+        Loaded::Valid(s) => Ok((s, false)),
+        Loaded::Corrupt(why) => {
+            if do_quarantine {
+                quarantine(repo, &why);
             }
             Ok((
                 State {
                     recovered: true,
                     ..State::default()
                 },
-                quarantine,
+                do_quarantine,
             ))
         }
     }
 }
 
-/// 只有持锁写者能派发提醒。回调继承外层的锁和这把锁，不能同步等自己。
+/// 持有全局 `check.lock` 的写者，只负责短临界区内的状态、代数与目录序号提交。
 pub struct Writer<'a> {
     pub repo: &'a Repo,
     _guard: fsutil::FileLock,
-    child_locks: String,
     pub generation: u64,
 }
 
@@ -212,13 +227,26 @@ impl Writer<'_> {
         Ok(())
     }
 
-    pub fn command(&self) -> Command {
-        let mut cmd = aigit::command(&self.repo.common_dir);
-        cmd.env("AIGIT_LOCKS", &self.child_locks);
-        cmd
+    /// 读取目录当前已提交的投递计划序号。
+    pub fn dir_seq(&self, lock_key: &str) -> Result<u64> {
+        locks::read_dir_seq(self.repo, lock_key)
     }
 
-    /// 让卸载前已开始、尚未提交的检查在复核时失效。
+    /// 为本目录推进一次投递计划序号，使早先尚未完成或迟到回执的同目录计划失效。
+    pub fn advance_dir_seq(&self, lock_key: &str) -> Result<u64> {
+        let next = locks::read_dir_seq(self.repo, lock_key)?
+            .checked_add(1)
+            .ok_or_else(|| crate::Error::new("state", "目录投递序号溢出"))?;
+        locks::write_dir_seq(self.repo, lock_key, next)?;
+        Ok(next)
+    }
+
+    /// 持 `check.lock` 时非阻塞试拿目录投递锁，避免在放开 `check.lock` 与拿目录锁之间产生窗口。
+    pub(crate) fn try_lock_dir(&self, lock_key: &str) -> Result<Option<DirLock>> {
+        locks::try_lock_dir(self.repo, lock_key)
+    }
+
+    /// 让卸载前已开始、尚未提交或正在投递的检查在复核时失效。
     pub fn advance_generation(&mut self) -> Result<()> {
         self.generation = self
             .generation
@@ -235,31 +263,13 @@ impl Writer<'_> {
 }
 
 pub fn lock(repo: &Repo) -> Result<Writer<'_>> {
-    let path = repo.state_dir.join("check.lock");
-    let mut locks: Vec<Value> = match std::env::var("AIGIT_LOCKS") {
-        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
-            .map_err(|e| crate::Error::new("nested", format!("AIGIT_LOCKS 无法解析：{e}")))?,
-        _ => vec![],
-    };
-    for item in &locks {
-        if let Some(held) = item["path"].as_str()
-            && fsutil::same_dir(Path::new(held), &path)
-            && let Some(pid) = item["pid"].as_u64().and_then(|p| u32::try_from(p).ok())
-            && platform::is_process_alive(pid)
-        {
-            return crate::err(
-                "nested",
-                format!("嵌套调用会等待调用方 PID {pid} 持有的 {held}"),
-            );
-        }
-    }
+    locks::check_no_reentry(repo)?;
+    let path = locks::check_lock_path(repo);
     let guard = fsutil::lock_exclusive(&path)?;
     let generation = generation(repo)?;
-    locks.push(json!({"pid": std::process::id(), "path": path}));
     Ok(Writer {
         repo,
         _guard: guard,
-        child_locks: serde_json::to_string(&locks)?,
         generation,
     })
 }

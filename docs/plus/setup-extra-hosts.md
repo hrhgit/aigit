@@ -37,7 +37,7 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 
 - 回答不是协议 JSON（旧版底座不认 `host setup`、输出别的东西），或 `version` 不是 1：错误码为 `host_setup_unsupported`，要升级 `aigit-agent`。
 - 顶层 `ok` 和退出码必须一致（`ok:true` 时退出码为 0）。顶层报失败却没有哪一家失败，或同一家出现两次，或返回了没请求的宿主，错误码为 `host_setup_protocol`。顶层失败且 `hosts` 为空时，错误码为 `host_setup_failed`，并带上底座给的说明。
-- 每家单独算：成功的一家必须给出 `items`，和请求的 `dirs` 一一对应，顺序相同、路径原样不变。`install` 后每个目录都要 `installed:true`，`remove` 后都要 `installed:false`。若底座返回了可选的 `scopes`（仅允许 `project`/`global` 且须包含本次请求范围）或 `affects`（每项须为非空、无空字节的字符串），一并核对；旧版底座省略这两个字段时保持兼容。对不上的、登记了却没返回结果的，都记成这一家失败，别家照常。
+- 每家单独算：成功的一家必须给出 `items`，和请求的 `dirs` 一一对应，顺序相同、路径原样不变。`install` 后每个目录都要 `installed:true`，`remove` 后都要 `installed:false`。若底座返回了可选的 `scopes`（仅允许 `project`/`global` 且须包含本次请求范围）、`affects`（每项须为非空、无空字节的字符串）或 `notices`（每项含非空 `code` 和 `message`），一并核对并透传。旧版底座省略这些字段时保持兼容。对不上的、登记了却没返回结果的，都记成这一家失败，别家照常。
 - 只读的 `plan`、`remove_plan` 里，`changed` 表示“将改变”，`installed` 是当前状态。
 
 ## 步骤与 JSON

@@ -365,7 +365,10 @@ fn wake_capabilities_binding_serde_and_registry_isolation() {
 
     struct CountingRegistry(AtomicUsize);
     impl WakeRegistry for CountingRegistry {
-        fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>> {
+        fn bound(&self, host: &str, binding: Option<&HostBinding>) -> Option<Box<dyn WakeAdapter>> {
+            if binding.is_some() {
+                return None;
+            }
             self.0.fetch_add(1, Ordering::SeqCst);
             (host == "stub").then(|| Box::new(StubWakeAdapter) as _)
         }
@@ -384,8 +387,6 @@ fn wake_capabilities_binding_serde_and_registry_isolation() {
     let call = WakeCall {
         session: "s1",
         dir: Path::new("/tmp"),
-        data: Path::new("/tmp/.git/aigit"),
-        token: None,
         address: None,
         text: "ping",
     };

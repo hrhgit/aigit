@@ -8,13 +8,17 @@ use super::hook::Call;
 use super::landing;
 use super::place::Place;
 use super::run::now;
-use super::snapshot::Snapshot;
+use super::snapshot::{LandingView, Snapshot};
 use super::state::{self, DirState, Locked};
 use crate::contract::Reply;
 use aigit_plugin_kit::platform as kit_platform;
 use serde::Deserialize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+
+/// Upper bound on lock-free post-wait status fetch retries when concurrent
+/// updates modify the directory state file while `aigit status` runs unlocked.
+const MAX_WAIT_SETTLE_ATTEMPTS: usize = 4;
 
 /// Whether this `finish_lead` invocation is still the newest hook for the
 /// same active session after releasing and re-acquiring the directory lock.
@@ -28,10 +32,243 @@ pub(super) fn turn_is_fresh(
         && state.session.ended.is_none()
 }
 
-/// Release the directory lock while waiting on landing `entry`; reconcile via
-/// `landing::settle_waited`, print an environment-fault notice on stderr at most once
-/// per entry id when still fresh (preserving `land-env:<entry>` for a newer
-/// session when stale, S-12), and return `None` if superseded.
+struct WaitTarget<'a> {
+    change: Option<&'a str>,
+    version: Option<&'a str>,
+    entry: i64,
+    snap_session: &'a Option<String>,
+    snap_seq: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GuardSessionProbe {
+    id: Option<String>,
+    session_gen: u64,
+    hook_seq: u64,
+    ended: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GuardRepoProbe {
+    change: Option<String>,
+    version: Option<String>,
+    main: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GuardInboxProbe {
+    stir_seq: u64,
+    event_seq: i64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StateGuardProbe {
+    format: u32,
+    session: GuardSessionProbe,
+    repo: GuardRepoProbe,
+    inbox: GuardInboxProbe,
+}
+
+/// Snapshot of on-disk state identity and monotonic/repo fields captured before
+/// an unlocked `aigit status` call so a stale snapshot is never written back
+/// over concurrent hooks, `on-event`, `tell`, or session switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WaitStateGuard {
+    file: kit_platform::FileStamp,
+    session_id: Option<String>,
+    session_gen: u64,
+    hook_seq: u64,
+    ended: Option<u64>,
+    stir_seq: u64,
+    event_seq: i64,
+    change: Option<String>,
+    version: Option<String>,
+    main: Option<String>,
+}
+
+impl WaitStateGuard {
+    fn capture_unlocked(path: &Path) -> Option<Self> {
+        let file_before = kit_platform::file_stamp(path)?;
+        let bytes = std::fs::read(path).ok()?;
+        let file_after = kit_platform::file_stamp(path)?;
+        if file_before != file_after {
+            return None;
+        }
+        let probe: StateGuardProbe = serde_json::from_slice(&bytes).ok()?;
+        if probe.format != state::FORMAT {
+            return None;
+        }
+        Some(Self {
+            file: file_before,
+            session_id: probe.session.id,
+            session_gen: probe.session.session_gen,
+            hook_seq: probe.session.hook_seq,
+            ended: probe.session.ended,
+            stir_seq: probe.inbox.stir_seq,
+            event_seq: probe.inbox.event_seq,
+            change: probe.repo.change,
+            version: probe.repo.version,
+            main: probe.repo.main,
+        })
+    }
+
+    fn capture_locked(path: &Path, state: &DirState) -> Option<Self> {
+        Some(Self {
+            file: kit_platform::file_stamp(path)?,
+            session_id: state.session.id.clone(),
+            session_gen: state.session.session_gen,
+            hook_seq: state.session.hook_seq,
+            ended: state.session.ended,
+            stir_seq: state.inbox.stir_seq,
+            event_seq: state.inbox.event_seq,
+            change: state.repo.change.clone(),
+            version: state.repo.version.clone(),
+            main: state.repo.main.clone(),
+        })
+    }
+}
+
+struct PreparedWaitedStatus {
+    snap: Snapshot,
+    view: LandingView,
+    prefetched: Option<Vec<String>>,
+}
+
+fn fetch_waited_status(
+    call: &Call,
+    target: &WaitTarget<'_>,
+) -> Result<PreparedWaitedStatus, String> {
+    let raw = call.aigit.status().map_err(|e| e.to_string())?;
+    let snap = Snapshot::from(&raw);
+    let view = snap.landing_view();
+    let prefetched =
+        landing::waited_entry_matches(&view, target.change, target.version, target.entry)
+            .then(|| landing::prefetch_failure_files(&call.place, &view))
+            .flatten();
+    Ok(PreparedWaitedStatus {
+        snap,
+        view,
+        prefetched,
+    })
+}
+
+fn apply_waited_status(
+    state: &mut DirState,
+    prepared: &PreparedWaitedStatus,
+    target: &WaitTarget<'_>,
+    print_env: bool,
+) {
+    // The number we waited on can now hold another version. A plain CLI
+    // publish or external landing also need not advance hook_seq. Sync main
+    // conflicts and settle only the change, version and entry read together now.
+    super::record::switch(state, &prepared.snap);
+    super::conflict::track_main(state, &prepared.snap);
+    landing::settle_waited_precomputed(
+        state,
+        &prepared.view,
+        prepared.prefetched.as_deref(),
+        target.change,
+        target.version,
+        target.entry,
+        print_env,
+    );
+}
+
+fn can_settle_stale_wait(state: &DirState, target: &WaitTarget<'_>) -> bool {
+    state.session.ended.is_none()
+        && state.repo.change.as_deref() == target.change
+        && state.repo.version.as_deref() == target.version
+}
+
+fn finish_unapplied_wait(place: &Place, mut locked: Locked, fresh: bool) -> Option<Locked> {
+    if !fresh {
+        return None;
+    }
+    main_after_landing(place, &mut locked.state);
+    Some(locked)
+}
+
+fn reconcile_after_wait(
+    place: &Place,
+    dir: &str,
+    state_path: &Path,
+    target: &WaitTarget<'_>,
+    mut fetch: impl FnMut() -> Result<PreparedWaitedStatus, String>,
+) -> Option<Locked> {
+    let data = place.data();
+    let mut before = WaitStateGuard::capture_unlocked(state_path);
+    for attempt in 0..MAX_WAIT_SETTLE_ATTEMPTS {
+        if before.is_none() {
+            let locked = match state::lock(&data, dir) {
+                Ok(locked) => locked,
+                Err(e) => {
+                    eprintln!("aigit-agent: {e}");
+                    return None;
+                }
+            };
+            before = WaitStateGuard::capture_locked(state_path, &locked.state);
+            if before.is_none() {
+                let fresh = turn_is_fresh(&locked.state, target.snap_session, target.snap_seq);
+                return finish_unapplied_wait(place, locked, fresh);
+            }
+            drop(locked);
+        }
+
+        let fetched = fetch();
+
+        let mut locked = match state::lock(&data, dir) {
+            Ok(locked) => locked,
+            Err(e) => {
+                eprintln!("aigit-agent: {e}");
+                return None;
+            }
+        };
+        let fresh = turn_is_fresh(&locked.state, target.snap_session, target.snap_seq);
+        let prepared = match fetched {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}");
+                return finish_unapplied_wait(place, locked, fresh);
+            }
+        };
+
+        let after = WaitStateGuard::capture_locked(state_path, &locked.state);
+        if before.is_some() && after == before {
+            apply_waited_status(&mut locked.state, &prepared, target, fresh);
+            main_after_landing(place, &mut locked.state);
+            if fresh {
+                return Some(locked);
+            }
+            if let Err(e) = locked.save(false) {
+                eprintln!("aigit-agent: {e}");
+            }
+            return None;
+        }
+
+        // Concurrent state update happened while `aigit status` / git diff ran
+        // unlocked: discard the stale snapshot rather than overwriting newer state.
+        let can_retry = (fresh || can_settle_stale_wait(&locked.state, target))
+            && attempt + 1 < MAX_WAIT_SETTLE_ATTEMPTS;
+        if !can_retry {
+            return finish_unapplied_wait(place, locked, fresh);
+        }
+        before = after;
+        drop(locked);
+    }
+    None
+}
+
+/// Release the directory lock while waiting on landing `entry` and fetching the
+/// post-wait directory status and any fallback rejection file list; re-acquire
+/// the lock only to verify [`WaitStateGuard`] and reconcile purely in memory
+/// via [`landing::settle_waited_precomputed`]. Prints an environment-fault
+/// notice on stderr at most once per entry id when still fresh (preserving
+/// `land-env:<entry>` for a newer session when stale, S-12), and returns `None`
+/// if superseded.
 pub(super) fn wait_for_landing(
     call: &Call,
     mut locked: Locked,
@@ -40,48 +277,26 @@ pub(super) fn wait_for_landing(
     snap_seq: u64,
     limit: Duration,
 ) -> Option<Locked> {
+    let dir = locked.state.dir.clone();
+    let state_path = locked.path().to_path_buf();
     let change = locked.state.repo.change.clone();
     let version = locked.state.repo.version.clone();
-    locked = match locked.pause(&call.place.data(), || {
-        landing::wait(&call.aigit, entry, limit);
-    }) {
-        Ok(relocked) => relocked,
-        Err(e) => {
-            eprintln!("aigit-agent: {e}");
-            return None;
-        }
-    };
-    let fresh = turn_is_fresh(&locked.state, snap_session, snap_seq);
-    match call.aigit.status() {
-        Ok(raw) => {
-            // The number we waited on can now hold another version. A plain
-            // CLI publish or external landing also need not advance hook_seq.
-            // Sync main conflicts and settle only the change, version and entry
-            // read together now.
-            let snap = Snapshot::from(&raw);
-            super::record::switch(&mut locked.state, &snap);
-            super::conflict::track_main(&mut locked.state, &snap);
-            let view = snap.landing_view();
-            landing::settle_waited(
-                &mut locked.state,
-                &call.place,
-                &view,
-                change.as_deref(),
-                version.as_deref(),
-                entry,
-                fresh,
-            );
-        }
-        Err(e) => eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}"),
-    }
-    main_after_landing(&call.place, &mut locked.state);
-    if fresh {
-        return Some(locked);
-    }
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
+        return None;
     }
-    None
+    drop(locked);
+    landing::wait(&call.aigit, entry, limit);
+    let target = WaitTarget {
+        change: change.as_deref(),
+        version: version.as_deref(),
+        entry,
+        snap_session,
+        snap_seq,
+    };
+    reconcile_after_wait(&call.place, &dir, &state_path, &target, || {
+        fetch_waited_status(call, &target)
+    })
 }
 
 /// Main may have moved during this turn end (by this turn's synchronous or
@@ -301,115 +516,5 @@ pub(super) fn wait_confirmed(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::delivery::note::{Note, TELL};
-
-    #[test]
-    fn turn_is_fresh_rejects_session_change_hook_seq_advance_and_session_end() {
-        let mut st = DirState::fresh("/tmp/demo");
-        st.session.id = Some("s1".into());
-        st.session.hook_seq = 7;
-        assert!(turn_is_fresh(&st, &Some("s1".into()), 7));
-
-        let mut advanced = st.clone();
-        advanced.session.hook_seq = 8;
-        assert!(!turn_is_fresh(&advanced, &Some("s1".into()), 7));
-
-        let mut switched = st.clone();
-        switched.session.id = Some("s2".into());
-        assert!(!turn_is_fresh(&switched, &Some("s1".into()), 7));
-
-        let mut ended = st.clone();
-        ended.session.ended = Some(100);
-        assert!(!turn_is_fresh(&ended, &Some("s1".into()), 7));
-    }
-
-    #[test]
-    fn probe_watched_items_tracks_only_watched_note_and_freshness_without_seen_sidecar() {
-        let tmp = std::env::temp_dir().join(format!(
-            "aigit-agent-wait-probe-{}.json",
-            std::process::id()
-        ));
-        let mut st = DirState::fresh("/tmp/demo");
-        st.session.id = Some("s1".into());
-        st.session.hook_seq = 3;
-        st.repo.main = Some("m2".into());
-        let mut w = Note::new(TELL, "tests", true, vec!["a.rs".into()], "fix".into());
-        w.since = 1000;
-        w.premise_mut().main = Some("m1".into());
-        st.inbox.notes.push(w);
-        std::fs::write(&tmp, serde_json::to_vec(&st).unwrap()).unwrap();
-
-        let watched = vec![(TELL.to_string(), "tests".to_string())];
-        let wait = Wait {
-            confirm: 10,
-            check: 60,
-        };
-        assert_eq!(
-            probe_watched_items(&tmp, &watched, wait, 1005, &Some("s1".into()), 3),
-            Some(ProbeStatus::StillWaiting)
-        );
-        // Confirming the watched word flips to Resolved immediately.
-        st.confirm(TELL, "tests", None, Some("m2".into()));
-        std::fs::write(&tmp, serde_json::to_vec(&st).unwrap()).unwrap();
-        assert_eq!(
-            probe_watched_items(&tmp, &watched, wait, 1005, &Some("s1".into()), 3),
-            Some(ProbeStatus::Resolved)
-        );
-        // Advancing hook_seq flips to Stale.
-        st.session.hook_seq = 4;
-        std::fs::write(&tmp, serde_json::to_vec(&st).unwrap()).unwrap();
-        assert_eq!(
-            probe_watched_items(&tmp, &watched, wait, 1005, &Some("s1".into()), 3),
-            Some(ProbeStatus::Stale)
-        );
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn main_after_landing_refreshes_only_when_an_unfinished_main_note_exists() {
-        let root = std::env::temp_dir().join(format!(
-            "aigit-agent-main-after-landing-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let gitdir = root.join(".git");
-        let aigit_refs = gitdir.join("refs").join("aigit");
-        std::fs::create_dir_all(&aigit_refs).unwrap();
-        std::fs::create_dir_all(gitdir.join("aigit").join("hooks")).unwrap();
-        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let m1 = "1111111111111111111111111111111111111111";
-        let m2 = "2222222222222222222222222222222222222222";
-        std::fs::write(aigit_refs.join("main"), format!("{m2}\n")).unwrap();
-
-        let place = Place::locate_at(&root).expect("locate fake git repo");
-        assert_eq!(place.main_fast().as_deref(), Some(m2));
-
-        // No unfinished `--main` note: skips reading `refs/aigit/main`.
-        let mut st = DirState::fresh(root.to_str().unwrap());
-        st.repo.main = Some(m1.into());
-        st.inbox
-            .notes
-            .push(Note::new(TELL, "plain", true, vec![], "fix".into()));
-        main_after_landing(&place, &mut st);
-        assert_eq!(st.repo.main.as_deref(), Some(m1));
-
-        // Finished `--main` note: also skips reading `refs/aigit/main`.
-        let mut done = Note::new(TELL, "done", true, vec![], "fix".into());
-        done.premise_mut().main = Some(m1.into());
-        done.finish(100);
-        st.inbox.notes.push(done);
-        main_after_landing(&place, &mut st);
-        assert_eq!(st.repo.main.as_deref(), Some(m1));
-
-        // Unfinished `--main` note: refreshes `state.repo.main` from `refs/aigit/main`.
-        let mut live = Note::new(TELL, "live", true, vec![], "fix".into());
-        live.premise_mut().main = Some(m1.into());
-        st.inbox.notes.push(live);
-        main_after_landing(&place, &mut st);
-        assert_eq!(st.repo.main.as_deref(), Some(m2));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+#[path = "turn_wait_tests.rs"]
+mod tests;

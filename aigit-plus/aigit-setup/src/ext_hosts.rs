@@ -115,6 +115,15 @@ pub struct HostResult {
     /// 适配器在本次范围下明确声明的受影响路径（可选）；旧包或旧底座未返回时为空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub affects: Vec<String>,
+    /// Host-provided actions or manual follow-up instructions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<HostNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostNotice {
+    pub code: String,
+    pub message: String,
 }
 
 impl HostResult {
@@ -126,6 +135,7 @@ impl HostResult {
             items: Vec::new(),
             scopes: None,
             affects: Vec::new(),
+            notices: Vec::new(),
         }
     }
 
@@ -352,6 +362,7 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
         h.items.clear();
         h.scopes = None;
         h.affects.clear();
+        h.notices.clear();
         if h.message.trim().is_empty() {
             h.message = "失败，底座没有说明原因".into();
         }
@@ -376,6 +387,12 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
         .any(|path| path.trim().is_empty() || path.contains('\0'))
     {
         return HostResult::failed(&h.id, "底座返回的 affects 含有无效路径，按失败处理");
+    }
+    if h.notices
+        .iter()
+        .any(|notice| notice.code.trim().is_empty() || notice.message.trim().is_empty())
+    {
+        return HostResult::failed(&h.id, "底座返回的 notices 含有空字段，按失败处理");
     }
     let same = h.items.len() == dirs.len() && h.items.iter().zip(dirs).all(|(i, d)| &i.dir == d);
     if !same {

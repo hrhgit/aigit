@@ -26,7 +26,7 @@
 
 | 插件 | 目标临界区 | 锁外工作 |
 |---|---|---|
-| `aigit-crosscheck` | 读取当前版本、登记结论和原子保存 | 分析、差分、调用 `tell` |
+| `aigit-crosscheck` | 已落地：`check.lock` 只覆盖快照复核、状态合并、待发键预持久化与目录序号提交；`manage.lock` 串行化安装/卸载，`uninstall.lock` 仅在卸载期间经 `check.lock` 内非阻塞探测阻止新检查提交 | 分析、差分、损坏恢复查孤儿键、登记修改与按 `tell-locks/<hash>.lock` 串行的外部 `tell` / `--clear` |
 | `aigit-bigfile` | 状态合并、游标和提醒登记 | 输入事件解析、路径去重、版本差分和行数统计 |
 | `aigit-test` | 测试工作目录或测试块的占位 | 测试进程、日志解析和结果聚合 |
 | `aigit-readfs` | 挂载点和共享层引用 | 文件枚举、校验和回收计划 |
@@ -39,6 +39,10 @@
 ## 安装、升级和卸载的目标
 
 宿主安装会同时改动文件、注册表或配置。`aigit-agent-host-<id>.lock` 保留，范围只覆盖预演结果复核、写入和清理。下载、解析、备份和文件归属分析都在锁外。
+
+工作目录的生成物清单由多个宿主共同写入。`aigit-plugin-kit::owned::update` 使用该工作目录 git 目录下的 `aigit-generated.lock`，在锁内重读最新清单、核验绑定后更新并原子替换。`load` 与 `load_bound` 只读且不建锁。宿主操作可以先持 `aigit-agent-host-<id>.lock` 再申请清单锁；持清单锁时不申请宿主锁或 `aigit-work.lock`。锁失败时停止写入并保留清单。
+
+跨宿主共享的 `<git-common-dir>/info/exclude` 按目标文件统一加锁，锁路径由规范化公共目录与相对路径决定：`<canon_common_dir>/aigit-info-exclude.lock`（经 `aigit-plugin-kit::fsutil::common_file_lock_path` 与平台排他文件锁原语；跨语言写者使用同路径的 `flock` / 整文件 `LockFileEx` + `same_inode` 复核并拒绝符号链接）。该锁仅包住“重读最新 `info/exclude`、复核并合并本方标记块、原子替换”的短区间；Git 查询、工作树遍历和宿主子进程都在锁外。锁内若发现需要重跑只读规划的变化，先放锁再重算重试。只读预演与检查不创建该锁文件，加锁失败或超时明确报错，绝不静默跳过。锁顺序固定为 `aigit-agent-host-<id>.lock` →（可选宿主全局锁）→ `aigit-info-exclude.lock`，持后者时不申请任何外层锁。
 
 安装提交前复核目标文件摘要和已登记所有者。摘要变化时停止，不覆盖用户文件。卸载只删除安装记录能证明由该包生成且摘要仍匹配的文件。切换宿主后允许重开会话，迟到回执按会话代数拒绝。
 

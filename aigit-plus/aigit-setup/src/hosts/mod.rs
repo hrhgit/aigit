@@ -9,6 +9,27 @@ use aigit_plugin_kit::{aigit, git};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// A host adapter's proof that a generated file still belongs to its package.
+/// The generic manifest code calls this only after the manifest digest matches.
+pub type SourceChecker = fn(&Path, &str, &[u8]) -> bool;
+
+pub fn source_checker(host: Host) -> Option<SourceChecker> {
+    match host {
+        Host::Claude => Some(claude::source_matches),
+        _ => None,
+    }
+}
+
+/// Find the source proof for a generated path without teaching the manifest
+/// code about individual host layouts.
+pub fn source_checker_for_path(rel: &str) -> Option<SourceChecker> {
+    Host::ALL.into_iter().find_map(|host| {
+        let pattern = host.generated_pattern()?.trim_end_matches('/');
+        let matches = rel == pattern || rel.starts_with(&format!("{pattern}/"));
+        matches.then(|| source_checker(host)).flatten()
+    })
+}
+
 /// 已有配置限制安装。来源不明时还要阻止卸载。
 #[derive(Debug, Clone, Copy)]
 pub struct Protection {

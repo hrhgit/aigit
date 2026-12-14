@@ -48,7 +48,7 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 {"version":1,"ok":true,"hosts":[{"id":"demo","ok":true,"message":"可以安装","items":[{"dir":"/work/a","installed":false,"changed":true,"message":"将写入 hook"},{"dir":"/work/b","installed":true,"changed":false,"message":"已安装"}],"scopes":["project"],"affects":[".demo-host/aigit-agent.json"]}]}
 ```
 
-底座按宿主并行处理，每个步骤把整批目录一次交给一家。每家成功结果的 `items` 逐项对应 `dirs`，底座按原路径核对并恢复请求顺序；同时透传适配器声明的 `scopes`（仅含 `project`/`global`），当适配器返回了非空 `affects` 时再追加可选字段 `affects`（去重、保序；旧包未返回时不输出该字段）。执行结果使用适配器报告的实际改动。
+底座按宿主并行处理，每个步骤把整批目录一次交给一家。每家成功结果的 `items` 逐项对应 `dirs`，底座按原路径核对并恢复请求顺序；同时透传适配器声明的 `scopes`（仅含 `project`/`global`），当适配器返回了非空 `affects` 时再追加可选字段 `affects`（去重、保序；旧包未返回时不输出该字段），并透传可选的 `notices`。`notices` 是对象数组，每项含非空 `code` 和 `message`，用于宿主特有的人工操作或后续提示；底座不解释 `code`，安装程序按通用提示展示。执行结果使用适配器报告的实际改动。
 
 一家失败时，该项含 `id`、`ok:false`、说明原因和处理办法的 `message` 以及空 `items`，其他宿主的结果一并返回。请求格式或仓库配置读取出错时，返回 `{"version":1,"ok":false,"message":"错误说明","hosts":[]}`。顶层 `ok` 为 `true` 时退出码为 0，为 `false` 时退出码非零，调用方在两种情况下都应读取标准输出。
 
@@ -60,7 +60,7 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 {"version":1,"op":"plan","scope":"project","dirs":["/work/a","/work/b"],"id":"demo","program":"/opt/demo/aigit-agent-demo"}
 ```
 
-成功时退出码为 0，标准输出只写一个 JSON 对象。`message` 用字符串，`scopes` 列出支持的范围（仅允许 `project`、`global`），`wake` 的两个布尔值都要明确给出；`affects` 为可选字符串数组，用于声明本次范围下会改动的目标路径（每项须非空且不含空字节；旧包省略该字段完全兼容）。
+成功时退出码为 0，标准输出只写一个 JSON 对象。`message` 用字符串，`scopes` 列出支持的范围（仅允许 `project`、`global`），`wake` 的两个布尔值都要明确给出；`affects` 为可选字符串数组，用于声明本次范围下会改动的目标路径（每项须非空且不含空字节；旧包省略该字段完全兼容）；`notices` 为可选对象数组，每项为 `{\"code\":\"...\",\"message\":\"...\"}`，两个字段都必须非空，旧包省略该字段完全兼容。
 
 ```json
 {"version":1,"id":"demo","ok":true,"message":"可以安装","items":[{"dir":"/work/a","installed":false,"changed":true,"message":"将写入 hook"},{"dir":"/work/b","installed":true,"changed":false,"message":"已安装"}],"scopes":["project"],"wake":{"can_wake":false,"checks_idle":false},"affects":[".demo-host/aigit-agent.json"]}

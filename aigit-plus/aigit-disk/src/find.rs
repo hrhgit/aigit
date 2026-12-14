@@ -68,7 +68,7 @@ impl CacheScope {
 }
 
 /// 发现的一块缓存（尚未测量大小与写入时间）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheCandidate {
     pub path: PathBuf,
     pub why: CacheWhy,
