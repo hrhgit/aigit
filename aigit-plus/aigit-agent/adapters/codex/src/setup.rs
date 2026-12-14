@@ -48,11 +48,14 @@ fn execute(request: &Request) -> Result<Report, String> {
     } else {
         "未接入"
     };
-    let message = format!("Codex {note}");
-    let notices = (!removing && (installed || request.op == Op::Plan))
-        .then(|| Notice::new("manual_trust", TRUST))
-        .into_iter()
-        .collect();
+    let (message, notices) = if installed && !removing {
+        (
+            format!("Codex {note}。{TRUST}"),
+            vec![Notice::new("manual_trust", TRUST)],
+        )
+    } else {
+        (format!("Codex {note}"), Vec::new())
+    };
     let items: Vec<_> = request
         .dirs
         .iter()

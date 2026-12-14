@@ -219,6 +219,8 @@ impl Sandbox {
 fn preview_check_and_invalid_requests_leave_a_fresh_home_absent() {
     let lab = Sandbox::new();
     let plan = lab.call("plan", false, true);
+    assert_eq!(plan["notices"], json!([]));
+    assert!(!plan["message"].as_str().unwrap().contains("/hooks"));
     for path in ["config.toml", SOURCE, "plugins/cache/aigit/aigit-agent"] {
         assert!(
             plan["affects"]
@@ -266,6 +268,9 @@ fn global_install_is_idempotent_and_checks_every_command_in_both_copies() {
     fs::write(&config, USER_CONFIG).unwrap();
     let value = lab.call("install", true, true);
     assert!(value["message"].as_str().unwrap().contains("/hooks"));
+    assert_eq!(value["notices"][0]["code"], "manual_trust");
+    let prompt = value["notices"][0]["message"].as_str().unwrap();
+    assert!(prompt.contains("/hooks"));
     lab.verify_hooks();
     let installed = fs::read(&config).unwrap();
     lab.call("plan", true, false);

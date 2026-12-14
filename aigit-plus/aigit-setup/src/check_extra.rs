@@ -28,21 +28,19 @@ fn summarize(
     optional: bool,
     notices: &[HostNotice],
 ) {
-    if connected {
-        summary.connected.push(id.into());
-    } else if optional {
-        summary.needs_global.push(id.into());
-    } else {
-        summary.incomplete.push(id.into());
+    if !connected {
+        if optional {
+            summary.needs_global.push(id.into());
+        } else {
+            summary.incomplete.push(id.into());
+        }
+        return;
     }
-    if connected {
-        for notice in notices {
-            if !summary.notices.contains(notice) {
-                summary.notices.push(notice.clone());
-            }
-            if notice.code == "manual_trust" {
-                summary.codex_needs_trust = true;
-            }
+    summary.connected.push(id.into());
+    summary.codex_needs_trust |= id == aigit_host_kit::Bundled::Codex.as_str();
+    for notice in notices {
+        if !summary.notices.contains(notice) {
+            summary.notices.push(notice.clone());
         }
     }
 }
@@ -113,4 +111,21 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
         host_summary: Some(summary),
         notices,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_host_trust_notice_is_shown_once_without_marking_codex() {
+        let mut summary = HostSummary::default();
+        let notice = HostNotice::new("manual_trust", "请确认 demo 的配置");
+        let notices = [notice.clone(), notice];
+        summarize(&mut summary, "demo", false, true, &notices);
+        assert!(summary.notices.is_empty());
+        summarize(&mut summary, "other", true, false, &notices);
+        assert_eq!(summary.notices, notices[..1]);
+        assert!(!summary.codex_needs_trust);
+    }
 }

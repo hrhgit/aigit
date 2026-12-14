@@ -67,7 +67,7 @@ pub struct Report {
 
 /// A host-specific action or manual step surfaced through the generic setup
 /// report. The installer renders the message without a host-specific branch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     pub code: String,
     pub message: String,
@@ -79,6 +79,10 @@ impl Notice {
             code: code.into(),
             message: message.into(),
         }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.code.trim().is_empty() && !self.message.trim().is_empty()
     }
 }
 

@@ -9,25 +9,12 @@ use aigit_plugin_kit::{aigit, git};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// A host adapter's proof that a generated file still belongs to its package.
-/// The generic manifest code calls this only after the manifest digest matches.
-pub type SourceChecker = fn(&Path, &str, &[u8]) -> bool;
-
-pub fn source_checker(host: Host) -> Option<SourceChecker> {
-    match host {
-        Host::Claude => Some(claude::source_matches),
-        _ => None,
+/// 清单已验证文件摘要。只有来源受其他作用域配置影响的文件还要核对宿主。
+pub(crate) fn source_matches(root: &Path, rel: &str) -> bool {
+    match rel {
+        claude::PROJECT_SETTINGS => claude::source_matches(root),
+        _ => true,
     }
-}
-
-/// Find the source proof for a generated path without teaching the manifest
-/// code about individual host layouts.
-pub fn source_checker_for_path(rel: &str) -> Option<SourceChecker> {
-    Host::ALL.into_iter().find_map(|host| {
-        let pattern = host.generated_pattern()?.trim_end_matches('/');
-        let matches = rel == pattern || rel.starts_with(&format!("{pattern}/"));
-        matches.then(|| source_checker(host)).flatten()
-    })
 }
 
 /// 已有配置限制安装。来源不明时还要阻止卸载。

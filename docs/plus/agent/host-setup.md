@@ -60,7 +60,7 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 {"version":1,"op":"plan","scope":"project","dirs":["/work/a","/work/b"],"id":"demo","program":"/opt/demo/aigit-agent-demo"}
 ```
 
-成功时退出码为 0，标准输出只写一个 JSON 对象。`message` 用字符串，`scopes` 列出支持的范围（仅允许 `project`、`global`），`wake` 的两个布尔值都要明确给出；`affects` 为可选字符串数组，用于声明本次范围下会改动的目标路径（每项须非空且不含空字节；旧包省略该字段完全兼容）；`notices` 为可选对象数组，每项为 `{\"code\":\"...\",\"message\":\"...\"}`，两个字段都必须非空，旧包省略该字段完全兼容。
+成功时退出码为 0，标准输出只写一个 JSON 对象。`message` 用字符串，`scopes` 列出支持的范围（仅允许 `project`、`global`），`wake` 的两个布尔值都要明确给出。`affects` 为可选字符串数组，用于声明本次范围下会改动的目标路径（每项须非空且不含空字节）。`notices` 为可选对象数组，每项为 `{"code":"...","message":"..."}`，两个字段都必须非空。
 
 ```json
 {"version":1,"id":"demo","ok":true,"message":"可以安装","items":[{"dir":"/work/a","installed":false,"changed":true,"message":"将写入 hook"},{"dir":"/work/b","installed":true,"changed":false,"message":"已安装"}],"scopes":["project"],"wake":{"can_wake":false,"checks_idle":false},"affects":[".demo-host/aigit-agent.json"]}

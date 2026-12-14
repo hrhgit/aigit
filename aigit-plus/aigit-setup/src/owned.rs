@@ -7,7 +7,7 @@
 //! 重跑、`--check`、`dir_connected` 和卸载只核对、去掉不再相符的条目（[`compute`]、[`refresh`]），
 //! 从不凭“看起来像插件的内容”补认领。清单里别的生成者记的条目不碰。
 
-use crate::hosts::{self, Host, SourceChecker};
+use crate::hosts::{self, Host};
 use crate::{Error, Result};
 use aigit_plugin_kit::git;
 use aigit_plugin_kit::owned::{self, FileState, Manifest, OwnedFile, Proof};
@@ -57,7 +57,7 @@ fn compute_with(wt: &Path, manifest: Option<&Manifest>) -> Claims {
     let mut claims = Claims::default();
     for host in Host::ALL {
         for rel in host_files(wt, host) {
-            match proof(manifest, wt, &rel, hosts::source_checker(host)) {
+            match proof(manifest, wt, &rel) {
                 Ok(rec) => claims.files.push(rec),
                 Err(why) => claims.unclaimed.push(Unclaimed { path: rel, why }),
             }
@@ -102,8 +102,7 @@ pub fn baseline(wt: &Path, rels: &[String]) -> Result<Baseline> {
                 continue;
             }
             let state = Proof::check(wt, rel, rec);
-            if state == Proof::Owned && source_matches(wt, rel, hosts::source_checker_for_path(rel))
-            {
+            if state == Proof::Owned && hosts::source_matches(wt, rel) {
                 may_claim.push(rel.clone());
                 continue;
             }
@@ -185,13 +184,7 @@ pub fn removable(wt: &Path, rel: &str, tracked: &HashSet<String>) -> bool {
 
 /// 清单里本程序记过 `rel`，它现在仍是同样内容的普通文件。
 pub fn is_owned(wt: &Path, rel: &str) -> bool {
-    proof(
-        owned::load_bound(wt).as_ref(),
-        wt,
-        rel,
-        hosts::source_checker_for_path(rel),
-    )
-    .is_ok()
+    proof(owned::load_bound(wt).as_ref(), wt, rel).is_ok()
 }
 
 /// `rel` 下被 git 跟踪的文件（相对工作目录根）。
@@ -263,24 +256,16 @@ fn proof(
     manifest: Option<&Manifest>,
     wt: &Path,
     rel: &str,
-    checker: Option<SourceChecker>,
 ) -> std::result::Result<OwnedFile, &'static str> {
     let rec = manifest.and_then(|m| m.get(rel));
     let mine = rec.filter(|r| r.owner == OWNER);
     match Proof::check(wt, rel, mine) {
         Proof::Missing => Err("unrecorded"),
         Proof::Unrecorded if rec.is_some() => Err("other_owner"),
-        Proof::Owned if !source_matches(wt, rel, checker) => Err("unverified_source"),
+        Proof::Owned if !hosts::source_matches(wt, rel) => Err("unverified_source"),
         Proof::Owned => mine.cloned().ok_or("unrecorded"),
         reason => Err(reason.as_str()),
     }
-}
-
-fn source_matches(wt: &Path, rel: &str, checker: Option<SourceChecker>) -> bool {
-    let Some(checker) = checker else {
-        return true;
-    };
-    fs::read(wt.join(rel)).is_ok_and(|bytes| checker(wt, rel, &bytes))
 }
 
 fn walk(wt: &Path, rel: &str, out: &mut Vec<String>) {
@@ -324,7 +309,7 @@ mod tests {
         owned::save(&dir, "other", vec![rec]).unwrap();
         let m = owned::load_bound(&dir).unwrap();
         let check = |reason| {
-            assert_eq!(proof(Some(&m), &dir, rel, None), Err(reason));
+            assert_eq!(proof(Some(&m), &dir, rel), Err(reason));
             assert!(!baseline(&dir, &[rel.to_owned()]).unwrap().may_claim(rel));
         };
         check("unrecorded");

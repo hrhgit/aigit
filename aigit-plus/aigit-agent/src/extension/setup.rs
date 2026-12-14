@@ -261,11 +261,7 @@ impl Request {
         reply
             .affects
             .retain(|entry| seen_affects.insert(entry.clone()));
-        if reply
-            .notices
-            .iter()
-            .any(|notice| notice.code.trim().is_empty() || notice.message.trim().is_empty())
-        {
+        if !reply.notices.iter().all(Notice::is_valid) {
             return Err("notices 中每项必须包含非空 code 和 message".into());
         }
         if reply.items.len() != self.dirs.len() {

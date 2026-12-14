@@ -5,6 +5,7 @@
 //! 没有登记时不起底座进程，原有流程和开销不变。
 
 use crate::{Error, Result, err, program};
+pub use aigit_host_kit::setup::Notice as HostNotice;
 use aigit_host_kit::{IdKind, MAX_ID_LEN, Registry, classify_id, path_key};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
@@ -118,12 +119,6 @@ pub struct HostResult {
     /// Host-provided actions or manual follow-up instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<HostNotice>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostNotice {
-    pub code: String,
-    pub message: String,
 }
 
 impl HostResult {
@@ -388,10 +383,7 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
     {
         return HostResult::failed(&h.id, "底座返回的 affects 含有无效路径，按失败处理");
     }
-    if h.notices
-        .iter()
-        .any(|notice| notice.code.trim().is_empty() || notice.message.trim().is_empty())
-    {
+    if !h.notices.iter().all(HostNotice::is_valid) {
         return HostResult::failed(&h.id, "底座返回的 notices 含有空字段，按失败处理");
     }
     let same = h.items.len() == dirs.len() && h.items.iter().zip(dirs).all(|(i, d)| &i.dir == d);
