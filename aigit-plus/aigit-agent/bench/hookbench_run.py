@@ -7,11 +7,10 @@ import statistics
 import tempfile
 import time
 
-from hookbench_common import EXTERNAL_HOSTS
 from hookbench_procs import (
-    BenchFailure, append_text, assert_non_short_circuit_procs,
+    EXTERNAL_HOSTS, BenchFailure, append_text, assert_non_short_circuit_procs,
     assert_short_circuit_procs, count_via_shims, count_via_strace,
-    diff_procs, exe_name, make_env, parse_json_obj, proc_dict, run,
+    exe_name, make_env, parse_json_obj, proc_dict, run,
     verify_short_circuit_cmd,
 )
 from hookbench_protocol import (
@@ -22,6 +21,7 @@ from hookbench_subagent import (
     run_subagent_phase, setup_claude_transcript,
     verify_subagent_lineage_parity,
 )
+
 
 def scene(root, bins, env, nfiles, nwords, demo_program=None, host_register=None):
     base = tempfile.mkdtemp(dir=root)

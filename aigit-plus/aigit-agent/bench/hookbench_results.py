@@ -3,9 +3,11 @@
 import json
 import os
 
-from hookbench_common import BASE_METRICS, SUBAGENT_METRICS
+from hookbench_common import BASE_METRICS
 from hookbench_procs import diff_procs
 from hookbench_run import run_entry, stats
+from hookbench_subagent import SUBAGENT_METRICS
+
 
 def active_metrics(subagent):
     return BASE_METRICS + (SUBAGENT_METRICS if subagent else ())
@@ -86,6 +88,7 @@ def run_mode(root, mode_label, git_mode, current, baseline, runtimes, sysbin, sy
             cmp_obj['per_round'] = [{'round': i + 1, 'order': orders[i], 'rows': base_rr[i]} for i in range(args.rounds)]
         out['compare'] = cmp_obj
     return out
+
 
 def entry_display(spec):
     return spec['entry'] if spec['entry'] is not None else f'{spec["program"]} hook {{event}}'

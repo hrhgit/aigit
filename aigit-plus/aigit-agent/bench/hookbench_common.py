@@ -2,8 +2,6 @@
 
 from hookbench_procs import EXTERNAL_HOSTS
 
-from hookbench_subagent import SUBAGENT_METRICS
-
 ALL_HOSTS = EXTERNAL_HOSTS
 BASE_METRICS = ('pre_tool', 'post_edit', 'post_read')
 DEFAULT_ENTRY = '{bin_dir}/aigit-agent hook {host} {event}'

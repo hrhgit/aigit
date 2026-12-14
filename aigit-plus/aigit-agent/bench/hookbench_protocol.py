@@ -5,8 +5,9 @@ import shlex
 
 from hookbench_common import DEFAULT_ENTRY, HOST_SPECS
 from hookbench_procs import (
-    BenchFailure, BenchUsageError, EXTERNAL_HOSTS, exe_name,
+    BenchFailure, BenchUsageError, EXTERNAL_HOSTS, exe_name, parse_json_obj,
 )
+
 
 def build_payload(host, kind, w, file_path, transcript_path='/dev/null'):
     event = HOST_SPECS[host][kind]

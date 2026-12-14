@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time aigit-agent hooks per tool call across built-in hosts and external adapters.
+"""Time aigit-agent hooks per tool call across bundled and external adapters.
 
 usage:
   hookbench.py <bin_dir> <out.json> [--host claude|codex|agy|dsh|demo|claude-code]
@@ -9,7 +9,11 @@ usage:
                [--subagent] [--files N,...] [--words N,...] [--reps N] [--warmup N]
                [--rounds N] [--order alternate|fixed] [--modes lib,no_lib]
 """
-import argparse, json, os, shutil, sys, tempfile
+import argparse
+import os
+import shutil
+import sys
+import tempfile
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
@@ -19,10 +23,18 @@ from hookbench_common import ALL_HOSTS, DEFAULT_ENTRY, SIMULATION_NOTE, TIMING_S
 from hookbench_plan import resolve_plan
 from hookbench_procs import (
     BUNDLED_ADAPTERS, BenchFailure, BenchUsageError, collect_environment,
-    exe_name, make_env, make_sysbin, prepare_side_runtime, probe_strace,
+    exe_name, make_env, make_sysbin, prepare_side_runtime, probe_strace, run,
 )
 from hookbench_protocol import build_payload, entry_cmd, is_agent_entry
-from hookbench_results import entry_display, run_mode, stats, write_report
+from hookbench_results import entry_display, run_mode, write_report
+from hookbench_run import stats
+
+# Shared with conflict_latency.py and landing_opportunities.py, including file-based imports.
+__all__ = (
+    'BUNDLED_ADAPTERS', 'DEFAULT_ENTRY', 'build_arg_parser', 'build_payload',
+    'entry_cmd', 'exe_name', 'is_agent_entry', 'make_env', 'resolve_plan', 'run', 'stats',
+)
+
 
 def build_arg_parser():
     ap = argparse.ArgumentParser(description='Benchmark standalone host adapters and external aigit-agent hooks.')
@@ -47,6 +59,7 @@ def build_arg_parser():
     ap.add_argument('--order', choices=('alternate', 'fixed'), default='alternate', help='Side order across rounds when comparing')
     ap.add_argument('--modes', default=None, help='Comma-separated Git modes to run (lib,no_lib); omitted inherits env')
     return ap
+
 
 def main():
     args = build_arg_parser().parse_args()
@@ -101,6 +114,7 @@ def main():
         return 1
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == '__main__':
     sys.exit(main())

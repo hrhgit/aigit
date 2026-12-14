@@ -2,13 +2,13 @@
 
 import os
 
-from hookbench_common import ALL_HOSTS, DEFAULT_ENTRY
+from hookbench_common import DEFAULT_ENTRY
 from hookbench_procs import (
     BUNDLED_ADAPTERS, EXTERNAL_HOSTS, BenchUsageError, exe_name,
     validate_bin_dir, validate_executable,
 )
-from hookbench_protocol import entry_cmd
 from hookbench_subagent import SUBAGENT_HOSTS
+
 
 def parse_int_list(raw, flag, minimum):
     parts = [p.strip() for p in raw.split(',') if p.strip()]
