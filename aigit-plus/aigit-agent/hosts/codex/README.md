@@ -1,76 +1,49 @@
 # `aigit-agent` 插件包（Codex）
 
-把 Codex 会话接到 `aigit-agent` 的插件包（包名与 `displayName` 均为 `aigit-agent`，
-市场名 `aigit`）。包内 `hooks/hooks.json` 登记了 8 个 hook：`SessionStart`、
-`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`SubagentStop`、`Stop`、`Interrupt`、
-`SessionEnd`，触发时调用 `aigit-agent hook codex <HookName>`。
+Codex 通过本地市场 `aigit` 安装 `aigit-agent@aigit`。插件把以下八个事件交给仓库登记的 `aigit-agent-codex hook <事件>`，由适配程序与 `aigit-agent` 底座通信。
 
-> 本包已按 `codex-cli 0.173.0` 的本地市场与插件格式离线验证。
+- `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`
+- `SubagentStop`、`Stop`、`Interrupt`、`SessionEnd`
 
-## 前提
+## 安装
 
-- `aigit` 和 `aigit-agent` 位于 `PATH` 上（从桌面端或 IDE 启动时，装完稳定版需重新登录
-  或重启宿主才看得到新的 `PATH`）。
-- 仓库侧按需完成 `aigit setup`（或手动运行 `aigit init` 与 `aigit agent install`，
-  登记 `aigit.onEvent` 与 `aigit.status`）。
-- Codex 的 `hooks` 和 `plugins` 特性已开启（`codex-cli 0.173.0` 默认均为 `true`）。
+安装 Codex CLI，把 `aigit`、`aigit-setup`、`aigit-agent` 和 `aigit-agent-codex` 放在同一个 `bin` 目录并加入 `PATH`。源码构建时可运行 `cargo build --locked -p aigit -p aigit-setup -p aigit-agent -p aigit-host-codex`，将构建目录的 `debug` 加入 `PATH`。
 
-## 推荐：用 `aigit setup` 自动安装
-
-在目标仓库根目录运行，`aigit setup --global` 会自动找到 `hosts/codex/` 并完成市场登记
-与插件安装（Codex 插件只支持 `$CODEX_HOME` 全局作用域，详见 `docs/plus/setup.md`）：
+在目标仓库运行以下命令。`--global` 允许修改当前用户的宿主配置，`--dry-run` 列出影响范围。
 
 ```sh
-aigit setup --global
+aigit setup --only agent --global --dry-run
+aigit setup --only agent --global
 ```
 
-## 手动安装
+已有底座的仓库可用 `aigit setup --host codex --global` 单独安装这一家。Codex 插件由同一 `$CODEX_HOME`（默认 `~/.codex`）下的仓库共用。在另一个仓库执行 `aigit setup --only agent` 时，安装程序可为已装好的全局插件补上仓库登记。
 
-安装包里的 `~/.local/aigit/current/hosts/codex` 同时包含插件清单（`.codex-plugin/plugin.json`）
-和本地市场索引（`.agents/plugins/marketplace.json`）：
+这里的 `hooks/hooks.json` 是打包模板。适配程序把 `program` 的绝对路径写入八条命令，在 `$CODEX_HOME/aigit-marketplace` 生成专用市场，再调用 `codex plugin marketplace add` 和 `codex plugin add`。直接把模板目录另装为市场会造成来源冲突。
 
-```sh
-# 1. 把安装包里的目录登记为本地插件市场
-codex plugin marketplace add ~/.local/aigit/current/hosts/codex
+## 审阅和检查
 
-# 2. 安装并启用插件
-codex plugin add aigit-agent@aigit
-```
-
-开发者直接从源码仓库安装时，把路径换成 `./aigit-plus/aigit-agent/hosts/codex`
-（本地相对路径须以 `./` 开头）。
-
-### 审阅并信任插件 hook（必须步骤）
-
-经 `codex-cli 0.173.0` 实测，本地插件 hook 安装后初始为 `untrusted`，未信任会被静默跳过。
-安装完成后需要二选一：
-
-1. **交互式使用（TUI / 桌面端）**：在 Codex TUI 运行 `/hooks`（或桌面端 Settings -> Hooks），
-   逐项审阅并信任 `aigit-agent@aigit` 的 8 条 hook。升级改动 `hooks/hooks.json` 后需重新信任。
-2. **非交互自动化（`codex exec`）**：启动时显式传 `--dangerously-bypass-hook-trust`。
-
-## 确认已安装
+在 Codex TUI 运行 `/hooks`，或打开桌面端 Settings → Hooks，逐项审阅并信任八条命令。入口变更后请重新审阅并重开会话。`setup` 检查插件登记和缓存，信任由用户在 Codex 中确认。
 
 ```sh
-codex plugin marketplace list
+git config --local --get aigit-agent.host.codex.path
+aigit setup --host codex --global --check --json
+codex plugin marketplace list --json
 codex plugin list --json
 ```
 
-在 Codex TUI 运行 `/hooks` 可确认 8 条 `aigit-agent@aigit` hook 均为 `trusted`。
+核对 `aigit` 的来源是上述本地市场，`aigit-agent@aigit` 已启用。市场和 `$CODEX_HOME/plugins/cache/aigit/aigit-agent/<版本>` 下的 `hooks/hooks.json` 应各有八个事件，每个事件的一条命令均指向登记的原路径。
+
+检查发现同名异源、用户停用、旧入口或已改动的文件时，先按报错路径核对配置和缓存。旧版直接从发行目录安装的市场须由原安装方撤除。若本次中断在市场登记完成后，重跑原命令可接着完成装卸。
 
 ## 卸载
 
+全局卸载会影响共用该插件的所有仓库。先预演，再移除插件、市场登记和专用市场目录。
+
 ```sh
-codex plugin remove aigit-agent@aigit
-codex plugin marketplace remove aigit
+aigit setup --remove --host codex --global --dry-run
+aigit setup --remove --host codex --global
 ```
 
-## 闲着时叫醒
+卸载会保留仓库登记。需要彻底撤销本仓库登记时，再运行 `git config --local --unset-all aigit-agent.host.codex.path`。
 
-Codex 支持闲着时从外面叫醒：照常启动 `codex` 即可，不用开 daemon、也不用传口令
-（底层走实验性的 `codex queue`，详见 `docs/plus/agent/hosts/codex.md`）。
-
-## 各前端是否生效
-
-CLI（`codex exec`）、TUI、Codex Desktop 与 IDE 扩展的完整支持与前提统一见
-`docs/plus/agent/hosts/README.md`。
+[Codex 适配记录](../../../../docs/plus/agent/hosts/codex.md)介绍空闲叫醒和事件语义。[前端支持](../../../../docs/plus/agent/hosts/README.md)列出各前端的接入条件。

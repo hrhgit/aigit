@@ -100,7 +100,7 @@ def step_init_and_verify_setup_states(bin_dir: Path, adapter_v1: Path, root: Pat
     repo_before = (repo / ".claude" / "settings.json").read_text(encoding="utf-8")
 
     builtin = run_json([str(bin_dir / "aigit-agent"), "hosts", "--json"], repo, env)
-    check(builtin.get("hosts") == ["codex", "agy", "dsh"], f"内置名单异常：{builtin}")
+    check(builtin.get("hosts") == ["agy", "dsh"], f"内置名单异常：{builtin}")
 
     aigit = str(bin_dir / "aigit")
     check(run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--json"], repo, env).get("ok") is True, "初始化 agent 失败")

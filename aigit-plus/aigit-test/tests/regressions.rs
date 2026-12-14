@@ -18,13 +18,7 @@ use std::fs;
 use std::process::Command;
 
 fn install_real_agent(lab: &Lab) {
-    let dst = lab
-        .root
-        .join("bin")
-        .join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
-    if fs::hard_link(agent_bin(), &dst).is_err() {
-        fs::copy(agent_bin(), &dst).unwrap();
-    }
+    lab.link_bin(agent_bin(), "aigit-agent");
 }
 
 fn install_failing_mock_agent(lab: &Lab, stdout: &str, stderr: &str) {
@@ -136,7 +130,16 @@ fn tests_gone_holds_when_agent_missing_and_clears_on_restore() {
 
 #[test]
 fn tests_gone_empty_commit_uses_block_fallback_path() {
-    let lab = Lab::new("gone-fallback-path");
+    check_block_fallback_path("claude");
+}
+
+#[test]
+fn codex_delivers_tests_gone_on_block_fallback_path() {
+    check_block_fallback_path("codex");
+}
+
+fn check_block_fallback_path(host: &str) {
+    let lab = Lab::new(&format!("gone-fallback-path-{host}"));
     install_real_agent(&lab);
     let report_src = lab.root.join("ext-report.xml");
     fs::write(&report_src, TWO_TESTS_XML).unwrap();
@@ -184,7 +187,7 @@ fn tests_gone_empty_commit_uses_block_fallback_path() {
 
     // End-to-end delivery check (#19): editing sibling prefix `ab/other.txt` must NOT
     // trigger the directory-prefix note, while editing `a/scratch.txt` MUST deliver it.
-    let claude = lab.register_claude();
+    let adapter = lab.register_host(host);
     let hook_edit = |rel: &str| {
         lab.write(&w2, rel, "edited\n");
         let abs = w2.join(rel);
@@ -196,7 +199,7 @@ fn tests_gone_empty_commit_uses_block_fallback_path() {
             "tool_input": { "file_path": abs.to_string_lossy() }
         })
         .to_string();
-        lab.run_program(&claude, &w2, &["hook", "PostToolUse"], &[], Some(&payload))
+        lab.run_program(&adapter, &w2, &["hook", "PostToolUse"], &[], Some(&payload))
     };
     let sibling = hook_edit("ab/other.txt");
     assert_eq!(sibling.code, 0, "{} {}", sibling.out, sibling.err);

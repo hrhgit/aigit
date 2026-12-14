@@ -3,9 +3,8 @@
 面向各家 coding agent 的版本协作插件：多个工作目录接到同一个 aigit 中心，
 改完文件自动记版本，发现冲突及时告诉正在改的 agent，到落地时机就排队原子落地。
 
-底座 `aigit-agent` 配四家随包宿主。Claude Code 使用独立程序
-[`aigit-agent-claude`](../../../aigit-plus/aigit-agent/adapters/claude/README.md)，经外部宿主子插件协议 v1 接入。
-`codex`、`agy` 和 `dsh` 仍由底座内置入口处理。
+底座 `aigit-agent` 配四家随包宿主。[Claude Code](../../../aigit-plus/aigit-agent/adapters/claude/README.md) 和 [Codex](hosts/codex.md) 各用一个独立程序，经宿主子插件协议 v1 接入。
+`agy` 和 `dsh` 使用底座内置入口。
 核心只经命令和 JSON 与 `aigit` 来往，不依赖内核源码，也不起常驻服务。
 
 ## 分篇地图

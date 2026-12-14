@@ -13,12 +13,13 @@ pub enum Bundled {
 
 impl Bundled {
     pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Agy, Self::Dsh];
-    pub const BUILTINS: [Self; 3] = [Self::Codex, Self::Agy, Self::Dsh];
+    pub const BUILTINS: [Self; 2] = [Self::Agy, Self::Dsh];
 
     pub fn adapter(self) -> Option<&'static str> {
         match self {
             Self::Claude => Some("aigit-agent-claude"),
-            Self::Codex | Self::Agy | Self::Dsh => None,
+            Self::Codex => Some("aigit-agent-codex"),
+            Self::Agy | Self::Dsh => None,
         }
     }
 

@@ -12,7 +12,7 @@
 git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 ```
 
-宿主名匹配 `[a-z][a-z0-9-]{0,47}`。`codex`、`agy`、`dsh` 由内置入口处理，外部包须另取名。`hosts --json` 和 `hosts --emit-matchers` 只列内置宿主及其过滤规则。`claude` 经本协议调用仓库登记的 `aigit-agent-claude`。
+宿主名匹配 `[a-z][a-z0-9-]{0,47}`。`agy`、`dsh` 由内置入口处理，外部包须另取名。`hosts --json` 和 `hosts --emit-matchers` 只列内置宿主及其过滤规则。`claude` 和 `codex` 经本协议调用各自登记的 `aigit-agent-claude` 和 `aigit-agent-codex`。Codex 的原生插件只支持 `global`。
 
 每个宿主在仓库本地配置中只能有一个值，须为可执行文件的 UTF-8 绝对路径。仅按登记的原路径选程序，重复值、路径丢失、目录或不可执行文件都会报错。即使 `PATH` 上有同名文件，也请先恢复原程序或更正登记。
 

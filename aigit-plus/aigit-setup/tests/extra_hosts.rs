@@ -188,7 +188,7 @@ fn no_registration_keeps_setup_unchanged_and_never_starts_base() {
             .unwrap()
             .contains("aigit-agent.host.demo.path")
     );
-    let builtin = env.setup(&["--host", "codex", "--remove"]);
+    let builtin = env.setup(&["--host", "agy", "--remove"]);
     assert_ne!(builtin.code, 0);
     assert_eq!(builtin.json["error"], "usage", "{}", builtin.json);
     let bad = env.setup(&["--check", "--host", "Demo"]);
@@ -559,12 +559,66 @@ fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
 }
 
 #[test]
+fn mixed_registrations_keep_global_only_out_of_project_batches() {
+    let env = env_with_fake_base("extra-mixed-scopes");
+    register(&env, "codex");
+    register(&env, "demo");
+    let installed = env.setup(&["--only", "agent"]);
+    assert_eq!(installed.code, 0, "{}", installed.out);
+    assert_eq!(
+        installed.json["host_summary"]["needs_global"],
+        serde_json::json!(["codex"])
+    );
+    let wt = env.repo.connect("new-worktree");
+    wait_setup_events(&env);
+    assert_eq!(installed_count(&env, "demo"), 2);
+    let connected = base_calls(&env).pop().unwrap();
+    assert_eq!(connected["dirs"], serde_json::json!([wt]));
+    for args in [
+        &["--dry-run"][..],
+        &["--check"],
+        &["--remove", "--dry-run"],
+        &["--remove"],
+    ] {
+        let out = env.setup(args);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.out);
+    }
+    let calls = base_calls(&env);
+    let mut project_ops = Vec::new();
+    let mut probes = 0;
+    for call in &calls {
+        if call["scope"] == "global" {
+            assert_eq!(call["hosts"], serde_json::json!(["codex"]));
+            assert_eq!(call["op"], "check");
+            probes += 1;
+        } else {
+            assert_eq!(call["hosts"], serde_json::json!(["demo"]));
+            project_ops.push(call["op"].as_str().unwrap());
+        }
+    }
+    assert_eq!(probes, 3, "{calls:?}");
+    assert_eq!(
+        project_ops,
+        [
+            "install",
+            "install",
+            "plan",
+            "check",
+            "remove_plan",
+            "remove"
+        ]
+    );
+    assert_eq!(installed_count(&env, "demo"), 0);
+    assert_eq!(installed_count(&env, "codex"), 0);
+}
+
+#[test]
 fn invalid_and_builtin_host_ids_never_suggest_impossible_host_command() {
     let env = env_with_fake_base("extra-bad-id-hints");
     register(&env, "Demo");
-    register(&env, "codex");
+    register(&env, "agy");
     set_flag(&env, "fail-Demo", "宿主名 Demo 无效");
-    set_flag(&env, "fail-codex", "codex 是内置宿主");
+    set_flag(&env, "fail-agy", "agy 是内置宿主");
 
     for (args, expect_cmd) in [
         (&["--only", "agent", "--dry-run"][..], "aigit setup"),
@@ -579,7 +633,7 @@ fn invalid_and_builtin_host_ids_never_suggest_impossible_host_command() {
     }
     let chk_bad = env.setup(&["--check"]);
     assert_ne!(chk_bad.code, 0, "{}", chk_bad.out);
-    for id in ["Demo", "codex"] {
+    for id in ["Demo", "agy"] {
         let hosts = chk_bad.json["hosts"].as_array().unwrap();
         let h = hosts
             .iter()

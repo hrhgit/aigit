@@ -6,7 +6,8 @@
 
 mod common;
 
-use common::{Scene, Sub, tell as tell_dir, undelivered};
+use common::{Scene, Sub, base, post_tool, tell as tell_dir, undelivered};
+use serde_json::json;
 
 const ONE: Sub = Sub {
     id: "one",
@@ -110,6 +111,65 @@ fn a_subagent_already_kept_going_hands_todos_up_and_drops_notes() {
     // The superior ends: kept going for it.
     let said = Scene::said(&scene.sub_stop("a", "s1", ONE, false));
     assert_eq!(said, "aigit 转交：aigit-x：要办 g");
+}
+
+#[test]
+fn codex_nested_subagent_hands_todo_to_its_immediate_parent_once() {
+    let scene = Scene::new("codex-sub-up", &["a"]);
+    let dir = scene.dir("a");
+    let send = |payload| scene.host_reply("codex", &payload);
+    send(base(&dir, "s1", "SessionStart"));
+
+    // Codex reports the child's own transcript on tools and the parent's on Stop.
+    let transcript = |id: &str, parent: &str, depth: u32| {
+        let path = scene.root.join(format!("{id}.jsonl"));
+        let header = json!({"type": "session_meta", "payload": {
+            "id": id, "source": {"subagent": {"thread_spawn": {
+                "parent_thread_id": parent, "depth": depth
+            }}}
+        }});
+        std::fs::write(&path, format!("{header}\n")).unwrap();
+        path
+    };
+    let parent = transcript("one", "s1", 1);
+    let child = transcript("child", "one", 2);
+    let mut read = post_tool(
+        &dir,
+        "s1",
+        "read_file",
+        json!({"file_path": dir.join("f.txt")}),
+    );
+    read["agent_id"] = json!("one");
+    read["transcript_path"] = json!(parent);
+    send(read);
+    for file in ["g.txt", "f.txt"] {
+        let path = scene.write("a", file, "child edit\n");
+        let mut edit = post_tool(&dir, "s1", "Edit", json!({"file_path": path}));
+        edit["agent_id"] = json!("child");
+        edit["transcript_path"] = json!(child);
+        send(edit);
+    }
+    tell(&scene, TODO);
+    assert_eq!(undelivered(&scene, "a")[0]["owner"], "child");
+    let mut stop = base(&dir, "s1", "SubagentStop");
+    stop["agent_id"] = json!("child");
+    stop["transcript_path"] = json!(parent);
+    stop["agent_transcript_path"] = json!(child);
+    stop["stop_hook_active"] = json!(true);
+    assert!(send(stop).is_null());
+    let left = undelivered(&scene, "a");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["owner"], "one", "{left:?}");
+
+    let mut stop = base(&dir, "s1", "SubagentStop");
+    stop["agent_id"] = json!("one");
+    stop["agent_transcript_path"] = json!(parent);
+    let reply = send(stop.clone());
+    assert_eq!(reply["decision"], "block", "{reply}");
+    assert_eq!(Scene::said(&reply), "aigit 转交：aigit-x：要办 g");
+    assert!(undelivered(&scene, "a").is_empty());
+    stop["stop_hook_active"] = json!(true);
+    assert!(send(stop).is_null());
 }
 
 #[test]

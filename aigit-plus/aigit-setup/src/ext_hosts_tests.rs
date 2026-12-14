@@ -29,9 +29,10 @@ fn host(id: &str, items: Vec<Value>) -> Value {
 fn ids_follow_the_protocol_and_skip_builtin_names() {
     assert!(validate_id("demo").is_ok());
     assert!(validate_id("claude").is_ok());
+    assert!(validate_id("codex").is_ok());
     assert!(validate_id("a1-b").is_ok());
     assert!(validate_id(&format!("a{}", "b".repeat(47))).is_ok());
-    for bad in ["", "Demo", "1a", "-a", "a_b", "a.b", "codex", "dsh"] {
+    for bad in ["", "Demo", "1a", "-a", "a_b", "a.b", "agy", "dsh"] {
         assert!(validate_id(bad).is_err(), "{bad}");
     }
     assert!(validate_id(&format!("a{}", "b".repeat(48))).is_err());

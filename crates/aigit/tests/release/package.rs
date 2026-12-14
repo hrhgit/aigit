@@ -24,6 +24,7 @@ fn included_line(dry_out: &str) -> &str {
     dry_out
         .lines()
         .find(|line| line.contains("包含程序"))
+        .and_then(|line| line.split_once('：').map(|(_, bins)| bins))
         .unwrap_or_else(|| panic!("missing 包含程序 line in:\n{dry_out}"))
 }
 
@@ -52,10 +53,6 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
         "已停用的 aigit-upstream 不得出现在打包计划里：out={out}"
     );
     let inc = included_line(&out);
-    assert!(
-        inc.contains("aigit") && inc.contains("aigit-agent") && inc.contains("aigit-agent-claude"),
-        "{inc}"
-    );
     assert!(
         !inc.contains("aigit-readfs"),
         "default Linux package must exclude readfs: {inc}"
@@ -131,6 +128,15 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         );
         assert_eq!(code, 0, "target={target} out={out} err={err}");
         let inc = included_line(&out);
+        for bin in [
+            "aigit",
+            "aigit-agent",
+            "aigit-agent-claude",
+            "aigit-agent-codex",
+        ] {
+            assert!(inc.split_whitespace().any(|s| s == bin), "{target}: {inc}");
+        }
+        assert!(out.split_whitespace().any(|s| s == "hosts/codex"), "{out}");
         assert!(
             !inc.contains("aigit-multi"),
             "default {target} package must exclude aigit-multi: {inc}"
@@ -325,19 +331,51 @@ fn verify_archive_sha(out_dir: &Path, archive_name: &str) -> String {
     String::from_utf8(list.stdout).unwrap()
 }
 
-fn read_archive_release_txt(archive: &Path, pkg_root: &str) -> String {
+fn read_archive_file(archive: &Path, pkg_root: &str, relative: &str) -> String {
     let out = Command::new("tar")
         .args(["-xOf"])
         .arg(archive)
-        .arg(format!("{pkg_root}/RELEASE.txt"))
+        .arg(format!("{pkg_root}/{relative}"))
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "tar -xOf RELEASE.txt failed: {}",
+        "tar -xOf {relative} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
+}
+
+pub(super) fn read_archive_release_txt(archive: &Path, pkg_root: &str) -> String {
+    read_archive_file(archive, pkg_root, "RELEASE.txt")
+}
+
+fn assert_codex_hooks(archive: &Path, pkg_root: &str) {
+    let raw = read_archive_file(archive, pkg_root, "hosts/codex/hooks/hooks.json");
+    let template: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let hooks = template["hooks"].as_object().unwrap();
+    let events = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "SubagentStop",
+        "Stop",
+        "Interrupt",
+        "SessionEnd",
+    ];
+    assert_eq!(hooks.len(), events.len());
+    for event in events {
+        let groups = &hooks[event];
+        assert_eq!(groups.as_array().unwrap().len(), 1, "{event}");
+        let commands = groups[0]["hooks"].as_array().unwrap();
+        assert_eq!(commands.len(), 1, "{event}");
+        assert_eq!(commands[0]["type"], "command");
+        assert_eq!(
+            commands[0]["command"],
+            format!("aigit-agent-codex hook {event}")
+        );
+    }
 }
 
 fn assert_installed_versions(home: &Path, bins: &[&str]) {
@@ -357,16 +395,23 @@ fn assert_installed_versions(home: &Path, bins: &[&str]) {
     }
 }
 
-fn assert_default_linux_archive(out_default: &Path, archive_name: &str, pkg_root: &str) {
+pub(super) fn assert_default_linux_archive(
+    out_default: &Path,
+    archive_name: &str,
+    pkg_root: &str,
+) -> String {
     let entries = verify_archive_sha(out_default, archive_name);
     for needle in [
         "/bin/aigit\n",
         "/bin/aigit-agent\n",
         "/bin/aigit-agent-claude\n",
+        "/bin/aigit-agent-codex\n",
         "/bin/aigit-bigfile\n",
         "/hosts/agy/plugin.json\n",
         "/hosts/claude/.claude-plugin/plugin.json\n",
         "/hosts/codex/.codex-plugin/plugin.json\n",
+        "/hosts/codex/.agents/plugins/marketplace.json\n",
+        "/hosts/codex/hooks/hooks.json\n",
         "/hosts/dsh/package.json\n",
         "/RELEASE.txt\n",
     ] {
@@ -378,7 +423,17 @@ fn assert_default_linux_archive(out_default: &Path, archive_name: &str, pkg_root
             && !entries.contains("aigit-upstream"),
         "default archive must exclude readfs, multi and upstream:\n{entries}"
     );
-    let release_txt = read_archive_release_txt(&out_default.join(archive_name), pkg_root);
+    let archive = out_default.join(archive_name);
+    assert_codex_hooks(&archive, pkg_root);
+    let release_txt = read_archive_release_txt(&archive, pkg_root);
+    for item in ["aigit-agent-codex", "hosts/codex"] {
+        assert!(
+            release_txt
+                .lines()
+                .any(|line| line == format!("  - {item}")),
+            "{release_txt}"
+        );
+    }
     assert!(
         release_txt.contains("excluded:")
             && release_txt.contains("aigit-readfs")
@@ -387,6 +442,7 @@ fn assert_default_linux_archive(out_default: &Path, archive_name: &str, pkg_root
             && release_txt.contains("--with-multi"),
         "default RELEASE.txt:\n{release_txt}"
     );
+    release_txt
 }
 
 #[test]
@@ -465,6 +521,7 @@ fn package_script_real_linux_build_and_install() {
         ],
     );
     assert_eq!(code, 0, "force reinstall failed: out={out} err={err}");
+    assert_installed_versions(&home, &["aigit-agent-claude", "aigit-agent-codex"]);
     assert!(!home.join(".local/aigit/current/bin/aigit-readfs").exists());
     assert!(out.contains("aigit-readfs"), "out={out}");
 }

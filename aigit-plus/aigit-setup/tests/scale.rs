@@ -1,5 +1,5 @@
 //! 多工作目录规模与性能回归测试：
-//! - 同一家宿主对所有目录一致的查询（程序探测、插件包、全局配置/列表）只做一次；
+//! - 每个阶段内，同一家宿主对所有目录一致的查询（程序探测、插件包、全局配置/列表）只做一次；
 //! - `--check` 与幂等重跑 `setup` 不起任何写子进程，未改动的目录不起写子进程；
 //! - 逐目录检查并发执行且严格保持输出顺序（JSON 与文本）；
 //! - 含 `settings.local.json` 的目录必须单查复核，不被缓存误判；
@@ -37,15 +37,72 @@ fn clear_logs(paths: &[&Path]) {
     }
 }
 
-/// 写一套模拟真实宿主的假 CLI：`claude` 维护 `$CLAUDE_CONFIG_DIR/plugins/installed_plugins.list`
-/// 并在 `plugin list --json` 里一次返回所有已登记项目；`agy`/`codex`/`dsh` 各自记日志。
-fn write_realistic_fake_hosts(
-    env: &Env,
-    claude_log: &Path,
-    agy_log: &Path,
-    codex_log: &Path,
-    dsh_log: &Path,
-) {
+/// 检查只查一次。幂等安装的预演和执行分别查一次，两个阶段都只读。
+fn check_claude_lists(log: &Path, expected: usize) {
+    let calls = read_lines(log);
+    assert_eq!(calls.len(), expected, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|line| line.ends_with("|plugin list --json")),
+        "{calls:?}"
+    );
+}
+
+/// 在底座入口记下各批请求，保留适配器登记路径和实际执行程序的一致性校验。
+fn log_host_batches(env: &Env) -> PathBuf {
+    env.repo.link_bin(env.real_bin("aigit-agent"), "real-agent");
+    env.remove_bin("aigit-agent");
+    env.write_bin(
+        "aigit-agent",
+        r#"#!/bin/sh
+set -eu
+real="$HOME/bin/real-agent"
+if [ "$*" = "host setup" ]; then
+  request=$(cat)
+  printf '%s\n' "$request" >> "$HOME/batches.log"
+  printf '%s' "$request" | "$real" "$@"
+else
+  exec "$real" "$@"
+fi
+"#,
+    );
+    env.repo.root.join("batches.log")
+}
+
+/// 未登记的 Codex 对所有工作树只做一次全局预演，原生 CLI 零调用。
+fn check_codex_probe(env: &Env, batches: &Path, dirs: &[PathBuf]) {
+    let calls: Vec<Value> = read_lines(batches)
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|req| {
+            req["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == "codex")
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let call = &calls[0];
+    assert_eq!(call["hosts"], serde_json::json!(["codex"]));
+    assert_eq!(call["scope"], "global");
+    assert_eq!(call["op"], "plan");
+    assert_eq!(call["dirs"], serde_json::json!(dirs));
+    assert_eq!(
+        call["candidates"]["codex"],
+        serde_json::json!(env.repo.bin_dir.join("aigit-agent-codex"))
+    );
+    assert!(!env.repo.root.join("codex.log").exists());
+    assert_eq!(
+        fs::read_dir(env.repo.root.join(".codex")).unwrap().count(),
+        0
+    );
+}
+
+/// `claude` 维护 `$CLAUDE_CONFIG_DIR/plugins/installed_plugins.list`，
+/// 并在 `plugin list --json` 里一次返回所有已登记项目；`agy`、`dsh` 各自记日志。
+fn write_realistic_fake_hosts(env: &Env, claude_log: &Path, agy_log: &Path, dsh_log: &Path) {
     let claude = format!(
         r#"#!/bin/sh
 set -eu
@@ -92,13 +149,6 @@ exit 1
         &format!(
             "#!/bin/sh\nset -eu\necho \"$PWD|$*\" >> \"{}\"\nprintf '[]\\n'\n",
             agy_log.display()
-        ),
-    );
-    env.write_bin(
-        "codex",
-        &format!(
-            "#!/bin/sh\nset -eu\necho \"$PWD|$*\" >> \"{}\"\nprintf '{{\"installed\":[]}}\\n'\n",
-            codex_log.display()
         ),
     );
     env.write_bin(
@@ -176,7 +226,7 @@ fn settle_setup_events(env: &Env) {
 fn prepare_n_ready_workdirs(env: &Env, n: usize, register_in_claude_list: bool) -> Vec<PathBuf> {
     env.copy_host_package("claude");
     env.copy_host_package("agy");
-    env.copy_host_package("codex");
+    env.fake_codex();
     env.copy_host_package("dsh");
 
     // 创建全局配置目录，模拟真实开发机上各宿主都曾初始化过（触发全局只读探测）。
@@ -254,15 +304,15 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     let env = Env::new("scale-10-realistic");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let codex_log = env.repo.root.join("codex.log");
+    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
-    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &codex_log, &dsh_log);
+    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
 
     let dirs = prepare_n_ready_workdirs(&env, 10, true);
     let logs = [
         claude_log.as_path(),
         agy_log.as_path(),
-        codex_log.as_path(),
+        batches.as_path(),
         dsh_log.as_path(),
     ];
 
@@ -271,27 +321,27 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     assert_eq!(chk.json["ok"], true);
-    assert_eq!(count_lines(&claude_log), 1, "{:?}", read_lines(&claude_log));
+    check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
-    assert_eq!(count_lines(&codex_log), 1, "{:?}", read_lines(&codex_log));
+    check_codex_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0, "{:?}", read_lines(&dsh_log));
-    assert!(
-        !read_lines(&claude_log)
-            .iter()
-            .any(|l| l.contains("install") || l.contains("uninstall")),
-        "--check must not run write subprocesses"
-    );
 
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
     assert_eq!(dir_list(find_host(&chk.json, "agy")), expected_dirs);
+    let codex = find_host(&chk.json, "codex");
+    assert_eq!(dir_list(codex), expected_dirs);
+    assert_eq!(codex["external"], true);
+    assert_eq!(codex["supports_project"], false);
+    assert_eq!(codex["installed"], false);
+    assert_eq!(codex["ok"], true);
     assert_eq!(
         chk.json["host_summary"]["connected"],
         serde_json::json!(["agy", "claude"])
     );
     assert_eq!(
         chk.json["host_summary"]["needs_global"],
-        serde_json::json!(["codex", "dsh"])
+        serde_json::json!(["dsh", "codex"])
     );
 
     // 2. 幂等重跑 `aigit setup`：Claude 的预演和执行各查 1 次，0 写子进程，changed == false。
@@ -299,9 +349,9 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     let rerun = env.setup(&[]);
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false);
-    assert_eq!(count_lines(&claude_log), 2, "{:?}", read_lines(&claude_log));
+    check_claude_lists(&claude_log, 2);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
-    assert_eq!(count_lines(&codex_log), 1, "{:?}", read_lines(&codex_log));
+    check_codex_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0);
 
     // 3. 删掉 2 个目录的 hook：`--check` 仍只查 1 次并精准列出 2 个缺失目录；
@@ -313,7 +363,8 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     clear_logs(&logs);
     let chk_bad = env.setup(&["--check"]);
     assert_eq!(chk_bad.code, 1, "{}", chk_bad.out);
-    assert_eq!(count_lines(&claude_log), 1, "{:?}", read_lines(&claude_log));
+    check_codex_probe(&env, &batches, &dirs);
+    check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
     let expected_missing = vec![dirs[3].display().to_string(), dirs[7].display().to_string()];
     assert_eq!(
@@ -329,6 +380,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     let repair = env.setup(&[]);
     assert_eq!(repair.code, 0, "{} {}", repair.out, repair.err);
     assert_eq!(repair.json["changed"], true);
+    check_codex_probe(&env, &batches, &dirs);
     let claude_calls = read_lines(&claude_log);
     let install_calls: Vec<&String> = claude_calls
         .iter()
@@ -352,16 +404,16 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
     let env = Env::new("scale-10-per-dir");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let codex_log = env.repo.root.join("codex.log");
+    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
-    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &codex_log, &dsh_log);
+    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
 
     // 换成只检查 $PWD 的单目录假 claude。
     write_per_dir_fake_claude(&env, &claude_log, 0);
     let dirs = prepare_n_ready_workdirs(&env, 10, false);
 
     // 1. 单目录假 claude：10 个目录查 10 次（不再是改前的 20 次），agy/codex 各 1 次，顺序一致。
-    clear_logs(&[claude_log.as_path(), agy_log.as_path(), codex_log.as_path()]);
+    clear_logs(&[&claude_log, &agy_log, &batches]);
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     assert_eq!(
@@ -371,13 +423,13 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
         read_lines(&claude_log)
     );
     assert_eq!(count_lines(&agy_log), 1);
-    assert_eq!(count_lines(&codex_log), 1);
+    check_codex_probe(&env, &batches, &dirs);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
 
     // 2. 在 realistic 模式下，若某个目录有 `.claude/settings.local.json` 禁用插件，
     //    必须对该目录单查复核，绝不能被首次全局列表缓存误判为已启用。
-    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &codex_log, &dsh_log);
+    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
     let reg = env.repo.root.join(".claude/plugins/installed_plugins.list");
     let mut all_reg = String::new();
     for d in &dirs {
@@ -390,8 +442,9 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
     )
     .unwrap();
 
-    clear_logs(&[claude_log.as_path()]);
+    clear_logs(&[&claude_log, &batches]);
     let chk_override = env.setup(&["--check"]);
+    check_codex_probe(&env, &batches, &dirs);
     assert_eq!(
         chk_override.code, 1,
         "local override disabling plugin must fail check: {}",
@@ -417,15 +470,15 @@ fn eighty_workdirs_check_and_rerun_scale() {
     let env = Env::new("scale-80-realistic");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let codex_log = env.repo.root.join("codex.log");
+    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
-    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &codex_log, &dsh_log);
+    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
 
     let dirs = prepare_n_ready_workdirs(&env, 80, true);
     let logs = [
         claude_log.as_path(),
         agy_log.as_path(),
-        codex_log.as_path(),
+        batches.as_path(),
         dsh_log.as_path(),
     ];
 
@@ -434,9 +487,9 @@ fn eighty_workdirs_check_and_rerun_scale() {
     let chk = env.setup(&["--check"]);
     let check_ms = t0.elapsed().as_millis();
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
-    assert_eq!(count_lines(&claude_log), 1);
+    check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1);
-    assert_eq!(count_lines(&codex_log), 1);
+    check_codex_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
@@ -448,9 +501,10 @@ fn eighty_workdirs_check_and_rerun_scale() {
     let rerun_ms = t1.elapsed().as_millis();
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false);
-    assert_eq!(count_lines(&claude_log), 1);
+    check_claude_lists(&claude_log, 2);
     assert_eq!(count_lines(&agy_log), 1);
-    assert_eq!(count_lines(&codex_log), 1);
+    check_codex_probe(&env, &batches, &dirs);
+    assert_eq!(count_lines(&dsh_log), 0);
 
     eprintln!("[scale-80-realistic] --check={check_ms}ms rerun={rerun_ms}ms");
 }
@@ -463,13 +517,13 @@ fn eighty_workdirs_per_dir_claude_fallback_runs_in_parallel() {
     let env = Env::new("scale-80-per-dir");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let codex_log = env.repo.root.join("codex.log");
+    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
-    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &codex_log, &dsh_log);
+    write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
     write_per_dir_fake_claude(&env, &claude_log, 20);
 
     let dirs = prepare_n_ready_workdirs(&env, 80, false);
-    clear_logs(&[claude_log.as_path(), agy_log.as_path(), codex_log.as_path()]);
+    clear_logs(&[&claude_log, &agy_log, &batches]);
 
     let t0 = Instant::now();
     let chk = env.setup(&["--check"]);
@@ -477,7 +531,7 @@ fn eighty_workdirs_per_dir_claude_fallback_runs_in_parallel() {
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     assert_eq!(count_lines(&claude_log), 80);
     assert_eq!(count_lines(&agy_log), 1);
-    assert_eq!(count_lines(&codex_log), 1);
+    check_codex_probe(&env, &batches, &dirs);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
 

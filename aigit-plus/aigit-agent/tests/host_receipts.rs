@@ -262,23 +262,25 @@ fn external_input_is_checked_before_deciding() {
 
 #[test]
 fn broken_native_stdout_keeps_the_note_for_the_next_hook() {
-    let scene = Scene::new("native-pipe", &["a"]);
-    scene.session_start("a", "sa");
-    tell(
-        &scene,
-        "a",
-        &["--key", "k", "--text", "retry-me", "--path", "f.txt"],
-    );
-    let path = scene.write("a", "f.txt", "one edit\n");
-    let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
-    repro::broken_stdout(&scene, "claude", "PostToolUse", &payload);
-    let note = held(&scene, "k").expect("a failed write must not consume the note");
-    assert_eq!(note["sent"], false, "{note}");
-    let before = scene.status("a")["status"]["version"]["commit"].clone();
-    assert!(before.is_string());
-    let retry = Scene::said(&scene.hook(&payload));
-    assert!(retry.contains("retry-me"), "{retry}");
-    assert!(held(&scene, "k").is_none());
-    assert!(!Scene::said(&scene.hook(&payload)).contains("retry-me"));
-    assert_eq!(scene.status("a")["status"]["version"]["commit"], before);
+    for host in ["claude", "codex"] {
+        let scene = Scene::new(&format!("native-pipe-{host}"), &["a"]);
+        scene.host_reply(host, &common::base(&scene.dir("a"), "sa", "SessionStart"));
+        tell(
+            &scene,
+            "a",
+            &["--key", "k", "--text", "retry-me", "--path", "f.txt"],
+        );
+        let path = scene.write("a", "f.txt", "one edit\n");
+        let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
+        repro::broken_stdout(&scene, host, "PostToolUse", &payload);
+        let note = held(&scene, "k").expect("a failed write must not consume the note");
+        assert_eq!(note["sent"], false, "{note}");
+        let before = scene.status("a")["status"]["version"]["commit"].clone();
+        assert!(before.is_string());
+        let retry = Scene::said(&scene.host_reply(host, &payload));
+        assert!(retry.contains("retry-me"), "{retry}");
+        assert!(held(&scene, "k").is_none());
+        assert!(!Scene::said(&scene.host_reply(host, &payload)).contains("retry-me"));
+        assert_eq!(scene.status("a")["status"]["version"]["commit"], before);
+    }
 }

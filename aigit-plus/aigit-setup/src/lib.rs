@@ -10,6 +10,7 @@ pub mod exclude;
 mod exclude_protect;
 pub mod ext_hosts;
 pub mod ext_hosts_steps;
+mod ext_targets;
 pub mod generated;
 pub mod hosts;
 pub mod multi;

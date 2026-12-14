@@ -4,8 +4,9 @@
 mod common;
 
 use aigit_agent::contract::{CONTRACT_VERSION, HookInput, Host, Output, Reply, WakeWitness};
-use aigit_agent::hosts::{agy::Agy, codex::Codex, dsh::Dsh};
+use aigit_agent::hosts::{agy::Agy, dsh::Dsh};
 use aigit_host_claude::Claude;
+use aigit_host_codex::Codex;
 use common::replay::decide;
 use common::{Scene, tell, undelivered};
 use serde_json::{Value, json};
@@ -228,13 +229,6 @@ struct HostFixture {
     stop_complete: fn(&Path) -> Value,
 }
 
-fn replay_one(host: &dyn Host, payload: &Value) -> (Reply, Output) {
-    let ev = host.parse(None, payload).unwrap().unwrap();
-    let reply = decide(host, &ev);
-    let out = host.render(&ev, &reply);
-    (reply, out)
-}
-
 fn four_host_fixtures() -> [HostFixture; 4] {
     [
         HostFixture {
@@ -283,84 +277,102 @@ fn four_host_fixtures() -> [HostFixture; 4] {
 }
 
 fn verify_host_parity(f: &HostFixture) {
-    let scene = Scene::new(&format!("parity-{}", f.label), &["a"]);
-    let a = scene.dir("a");
+    // Run the reference decision and the installed hook in independent repositories.
+    // A receipt in one must never consume the other one's pending word.
+    let reference = Scene::new(&format!("parity-ref-{}", f.label), &["a"]);
+    let binary = Scene::new(&format!("parity-bin-{}", f.label), &["a"]);
+    let scenes = [&reference, &binary];
+    let replay_one = |payload: fn(&Path) -> Value| {
+        let event = f
+            .host
+            .parse(None, &payload(&reference.dir("a")))
+            .unwrap()
+            .unwrap();
+        let reply = decide(f.host, &event);
+        let expected = f.host.render(&event, &reply);
+        let out = binary.host_hook(f.label, &event.hook_name, &payload(&binary.dir("a")));
+        assert!(out.status.success(), "{}: {out:?}", f.label);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout, expected.stdout, "{} {}", f.label, event.hook_name);
+        (reply, stdout)
+    };
 
     // 1. SessionStart produces Context reminder across all 4 hosts.
-    let (start_reply, start_out) = replay_one(f.host, &(f.start)(&a));
+    let (start_reply, start_out) = replay_one(f.start);
     assert!(matches!(start_reply, Reply::Context { .. }), "{}", f.label);
-    assert!(!start_out.stdout.trim().is_empty(), "{}", f.label);
+    assert!(!start_out.trim().is_empty(), "{}", f.label);
 
     // 2. Note on f.txt + edit f.txt: delivered immediately when AfterTool supports Context,
     //    or deferred to BeforeModel when AfterTool cannot carry Context (agy).
-    tell(
-        &scene,
-        "a",
-        &[
-            "--key",
-            "n1",
-            "--path",
-            "f.txt",
-            "--text",
-            "aigit-test：留意 f",
-        ],
-    );
     let content = format!("one\nfrom {}\nthree\n", f.label);
-    scene.write("a", "f.txt", &content);
-    let (after_reply, after_out) = replay_one(f.host, &(f.after_edit)(&a));
+    for scene in scenes {
+        tell(
+            scene,
+            "a",
+            &[
+                "--key",
+                "n1",
+                "--path",
+                "f.txt",
+                "--text",
+                "aigit-test：留意 f",
+            ],
+        );
+        scene.write("a", "f.txt", &content);
+    }
+    let (after_reply, after_out) = replay_one(f.after_edit);
     if f.after_tool_carries_context {
         assert!(
             matches!(after_reply, Reply::Context { ref text } if text.contains("留意 f")),
             "{}: {after_reply:?}",
             f.label
         );
-        assert!(
-            after_out.stdout.contains("留意 f"),
-            "{}: {after_out:?}",
-            f.label
-        );
+        assert!(after_out.contains("留意 f"), "{}: {after_out:?}", f.label);
     } else {
         assert_eq!(after_reply, Reply::Nothing, "{}", f.label);
-        let bm = (f.before_model.unwrap())(&a);
-        let (bm_reply, bm_out) = replay_one(f.host, &bm);
+        let (bm_reply, bm_out) = replay_one(f.before_model.unwrap());
         assert!(
             matches!(bm_reply, Reply::Context { ref text } if text.contains("留意 f")),
             "{}: {bm_reply:?}",
             f.label
         );
-        assert!(bm_out.stdout.contains("留意 f"), "{}: {bm_out:?}", f.label);
+        assert!(bm_out.contains("留意 f"), "{}: {bm_out:?}", f.label);
     }
 
     // 3. Todo at non-continuable/failed TurnEnd stays undelivered; continuable TurnEnd hands it over.
-    tell(
-        &scene,
-        "a",
-        &["--key", "t1", "--todo", "--text", "aigit-test：收尾待办"],
-    );
-    let (no_cont_reply, _) = replay_one(f.host, &(f.stop_no_continue)(&a));
+    for scene in scenes {
+        assert!(undelivered(scene, "a").is_empty(), "{}", f.label);
+        tell(
+            scene,
+            "a",
+            &["--key", "t1", "--todo", "--text", "aigit-test：收尾待办"],
+        );
+    }
+    let (no_cont_reply, _) = replay_one(f.stop_no_continue);
     assert_eq!(no_cont_reply, Reply::Nothing, "{}", f.label);
-    assert_eq!(undelivered(&scene, "a").len(), 1, "{}", f.label);
+    for scene in scenes {
+        assert_eq!(undelivered(scene, "a").len(), 1, "{}", f.label);
+    }
 
-    let (cont_reply, cont_out) = replay_one(f.host, &(f.stop_complete)(&a));
+    let (cont_reply, cont_out) = replay_one(f.stop_complete);
     assert!(
         matches!(cont_reply, Reply::Continue { ref reason } if reason.contains("收尾待办")),
         "{}: {cont_reply:?}",
         f.label
     );
-    assert!(
-        cont_out.stdout.contains("收尾待办"),
-        "{}: {cont_out:?}",
-        f.label
-    );
+    assert!(cont_out.contains("收尾待办"), "{}: {cont_out:?}", f.label);
 
     // 4. All 4 hosts land the exact same edit to main.
-    scene.settle();
-    assert_eq!(
-        scene.on_main("f.txt").as_deref(),
-        Some(content.as_str()),
-        "{}",
-        f.label
-    );
+    for scene in scenes {
+        assert!(undelivered(scene, "a").is_empty(), "{}", f.label);
+        scene.settle();
+        assert_eq!(
+            scene.on_main("f.txt").as_deref(),
+            Some(content.as_str()),
+            "{}",
+            f.label
+        );
+    }
 }
 
 #[test]

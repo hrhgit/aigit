@@ -1,9 +1,9 @@
 //! Scenes for the core: a temporary repository with an aigit center and
-//! work directories, the real `aigit` and `aigit-agent` programs, and Claude
-//! Code shaped hook payloads.
+//! work directories, the real binaries and native hook payloads.
 #![allow(dead_code, unused_imports)]
 
 mod helpers;
+mod native;
 pub mod replay;
 mod subagent;
 pub mod wake;
@@ -11,6 +11,7 @@ pub use aigit_plugin_kit::testing::{
     WAIT_LIMIT, expensive, test_path, wait_center_idle, wait_for_ok, write_exec,
 };
 pub use helpers::*;
+pub use native::*;
 pub use subagent::Sub;
 
 use serde_json::{Value, json};
@@ -31,31 +32,6 @@ pub fn bin_dir() -> PathBuf {
 /// at most once per test process.
 fn ensure_aigit() {
     aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-agent"));
-}
-
-pub fn claude_bin() -> &'static Path {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        aigit_plugin_kit::testing::build_bin(
-            Path::new(env!("CARGO_BIN_EXE_aigit-agent")),
-            "aigit-host-claude",
-            "aigit-agent-claude",
-        )
-    })
-}
-
-pub fn hook_command(host: &str, name: &str) -> Command {
-    let mut command = if host == "claude" {
-        let mut command = Command::new(claude_bin());
-        command.arg("hook");
-        command
-    } else {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        command.args(["hook", host]);
-        command
-    };
-    command.arg(name);
-    command
 }
 
 pub struct Scene {
@@ -102,10 +78,12 @@ impl Scene {
         scene.git(&scene.repo, &["add", "."]);
         scene.git(&scene.repo, &["commit", "-qm", "init"]);
         scene.aigit_quiet(&scene.repo, &["init"]);
-        scene.config(
-            "aigit-agent.host.claude.path",
-            claude_bin().to_str().unwrap(),
-        );
+        for (host, program) in adapters() {
+            scene.config(
+                &format!("aigit-agent.host.{host}.path"),
+                program.to_str().unwrap(),
+            );
+        }
         for dir in dirs {
             scene.aigit_quiet(&scene.repo, &["connect", &format!("../{dir}")]);
         }
@@ -132,6 +110,7 @@ impl Scene {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("AIGIT_EXE")
             .env_remove("AIGIT_AGENT")
+            .env_remove("AIGIT_AGENT_BIN")
             .env_remove("AIGIT_AGENT_REPLY")
             .env_remove("AIGIT_AGENT_LOG");
     }
@@ -221,8 +200,14 @@ impl Scene {
 
     /// Run the Claude hook; its JSON answer (`Null` when it said nothing).
     pub fn hook(&self, payload: &Value) -> Value {
-        let out = self.hook_raw(payload);
-        assert!(out.status.success(), "hook failed: {out:?}");
+        self.host_reply("claude", payload)
+    }
+
+    /// Run a native hook named by the payload and parse its optional JSON reply.
+    pub fn host_reply(&self, host: &str, payload: &Value) -> Value {
+        let name = payload["hook_event_name"].as_str().unwrap_or("");
+        let out = self.host_hook(host, name, payload);
+        assert!(out.status.success(), "{host} {name} failed: {out:?}");
         let text = String::from_utf8_lossy(&out.stdout);
         if text.trim().is_empty() {
             Value::Null

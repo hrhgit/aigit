@@ -1,9 +1,8 @@
-//! Agent 宿主（`claude`、`codex`、`agy`、`dsh`）的探测、插件包定位、安装、检查和卸载。
+//! 内置宿主的探测和装卸，以及随包宿主的原生包定位。
 
 pub mod agy;
 pub mod batch;
 pub mod claude;
-pub mod codex;
 pub mod dsh;
 
 pub use batch::{HostProbed, HostReport, refresh_touched, scan_all};
@@ -98,17 +97,8 @@ impl HostInspection {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| format!("<hosts/{}>", self.host.as_str()));
         match (self.host, global) {
-            (Host::Claude, false) => {
-                format!("claude plugin install aigit-agent --marketplace {pkg} --scope project")
-            }
-            (Host::Claude, true) => {
-                format!("claude plugin install aigit-agent --marketplace {pkg} --scope user")
-            }
             (Host::Agy, false) => format!("复制 {pkg} 到 .agents/plugins/aigit-agent/"),
             (Host::Agy, true) => format!("agy plugin install {pkg}"),
-            (Host::Codex, _) => {
-                format!("codex plugin marketplace add {pkg} && codex plugin add aigit-agent@aigit")
-            }
             (Host::Dsh, _) => {
                 let profiles = if self.dsh_missing_profiles.is_empty() {
                     "headless,web".to_string()
@@ -117,18 +107,14 @@ impl HostInspection {
                 };
                 format!("dsh plugin --profile <{profiles}> add {pkg}")
             }
+            _ => "aigit-agent host setup".into(),
         }
     }
 
     pub fn remove_command_label(&self, global: bool) -> String {
         match (self.host, global) {
-            (Host::Claude, false) => {
-                "claude plugin uninstall aigit-agent@aigit --scope project".into()
-            }
-            (Host::Claude, true) => "claude plugin uninstall aigit-agent@aigit --scope user".into(),
             (Host::Agy, false) => "删除 .agents/plugins/aigit-agent/".into(),
             (Host::Agy, true) => "agy plugin uninstall aigit-agent".into(),
-            (Host::Codex, _) => "codex plugin remove aigit-agent@aigit".into(),
             (Host::Dsh, _) => {
                 let profiles = if self.dsh_installed_profiles.is_empty() {
                     "headless,web".to_string()
@@ -137,6 +123,7 @@ impl HostInspection {
                 };
                 format!("dsh plugin --profile <{profiles}> remove aigit-agent")
             }
+            _ => "aigit-agent host setup".into(),
         }
     }
 }
@@ -222,10 +209,9 @@ pub fn inspect_one(
         Err(searched) => (None, searched),
     };
     let insp = match host {
-        Host::Claude => return None,
-        Host::Codex => codex::inspect(program, package, searched_packages, repo_root),
         Host::Agy => agy::inspect(program, package, searched_packages, repo_root),
         Host::Dsh => dsh::inspect(program, package, searched_packages, dsh_profiles),
+        _ => return None,
     };
     Some(insp)
 }
@@ -311,10 +297,9 @@ pub fn install_host(
         ));
     };
     match insp.host {
-        Host::Claude => crate::err("host", "请通过 host setup 装卸外部宿主"),
         Host::Agy => agy::install(&insp.program, pkg, repo_root, cwd, global),
-        Host::Codex => codex::install(&insp.program, pkg, cwd),
         Host::Dsh => dsh::install(&insp.program, pkg, cwd, &insp.dsh_missing_profiles),
+        _ => crate::err("host", "请通过 host setup 装卸外部宿主"),
     }
 }
 
@@ -326,10 +311,9 @@ pub fn remove_host(
     global: bool,
 ) -> Result<bool> {
     match insp.host {
-        Host::Claude => crate::err("host", "请通过 host setup 装卸外部宿主"),
         Host::Agy => agy::remove(&insp.program, repo_root, cwd, global),
-        Host::Codex => codex::remove(&insp.program, cwd),
         Host::Dsh => dsh::remove(&insp.program, cwd, &insp.dsh_installed_profiles),
+        _ => crate::err("host", "请通过 host setup 装卸外部宿主"),
     }
 }
 

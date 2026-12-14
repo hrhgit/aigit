@@ -14,9 +14,9 @@
   （带版本号 `CONTRACT_VERSION`、剥离 `raw` 的 `HookEvent`、`session_source`、本次调用的
   `ReplyCapabilities`、`before_model`、`foreground_hold` 与 `WakeWitness`），核心决策入口
   `core::delivery::receipt::decide_bound` 与反向叫醒入口 `core::wake_dir_with`（经 `WakeAdapter` / `WakeRegistry`）
-  均不依赖原生 `Host` 或四家名字。Claude Code 调用 `aigit-agent-claude hook <事件>`，
+  均不依赖原生 `Host` 或四家名字。Claude Code 与 Codex 分别调用 `aigit-agent-claude hook <事件>` 和 `aigit-agent-codex hook <事件>`，
   需要底座决策时经[双向管道](host-wire.md)交付事实。`aigit-agent hook <宿主> [<事件>]`、
-  `hosts --json` 和 `hosts --emit-matchers` 服务内置的 `codex`、`agy` 和 `dsh`。
+  `hosts --json` 和 `hosts --emit-matchers` 服务内置的 `agy` 和 `dsh`。用内置命令调用已迁出的宿主会报 `unknown host` 并以 2 退出。
   未知事实保留未知。会话开始/结束、
   旧事件过滤（`SessionEnd` 后迟到事件与陈旧 `SessionEnd`）、身份与宿主程序绑定、以及
   子 agent 谱系（`resolve_lineage`）和延迟叫醒地址发现（如 `agy` 扫日志缓存端口）的

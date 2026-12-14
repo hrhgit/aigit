@@ -52,12 +52,14 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 实装登记 `aigit-agent.host.claude.path`。已安装底座的仓库可用 `aigit setup --host claude`
 单独接入，再用 `aigit setup --host claude --check` 核对。详见[Claude Code 安装说明](../../aigit-plus/aigit-agent/hosts/claude/README.md)。
 
-`codex`、`agy` 和 `dsh` 使用内置入口，按以下顺序查找宿主插件包 `hosts/<家>/`。
+发现 `codex` 后，`aigit setup --global --host codex` 通过 `aigit-agent-codex` 安装用户级市场和插件。已全局安装时，在别的仓库运行项目级 `aigit setup` 即可核对并补登记。全局安装后须在 Codex 审阅和信任八个 hook。详见[Codex 安装说明](../../aigit-plus/aigit-agent/hosts/codex/README.md)。
+
+`agy` 和 `dsh` 使用内置入口，按以下顺序查找宿主插件包 `hosts/<家>/`。
 
 1. 当前程序所在发行包的 `../hosts/<家>/`。通过 `current/bin` 启动且安装根目录指向同一份发行包时，传给宿主的包路径保留 `current`，便于升级和退回。只链接了一个可执行文件时，以实际程序所在的发行包为准。
 2. 源码仓库里的 `aigit-plus/aigit-agent/hosts/<家>/`。
 
-两处都找不到且需要安装该宿主时，停下报错并列出已查找路径。Claude Code 与用户另行登记的宿主均由底座 `aigit-agent host setup` 批量接入，见[额外宿主](setup-extra-hosts.md)。**默认只启用本仓库的 hook**。Claude Code 还可能在用户目录登记本地市场。
+两处都找不到且需要安装该宿主时，停下报错并列出已查找路径。Claude Code、Codex 与用户另行登记的宿主均由底座 `aigit-agent host setup` 批量接入，见[额外宿主](setup-extra-hosts.md)。**默认只启用本仓库的 hook**。Claude Code 还可能在用户目录登记本地市场。
 
 `--check --json` 的 `hosts[].scope` 沿用本次检查的判断。`active_scopes` 列出探测到的启用范围，可能包括 `project`、`local` 和 `global`。多目录检查时顶层取并集，各目录看 `dirs[].active_scopes`。没探测到启用范围时省略该字段。多个范围同时启用并不能证明客户端执行了几次 hook。
 
@@ -73,7 +75,7 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 |---|---|---|
 | `claude` | `claude plugin install aigit-agent --marketplace <包> --scope project`（市场名 `aigit`，写入 `.claude/settings.json`） | `--scope user`（写入 `~/.claude/settings.json`） |
 | `agy` | 复制插件包到 `.agents/plugins/aigit-agent/`（只比对随包文件，额外文件不触发更新。包内文件缺失、内容不同或被换成软链接时检查不通过；挡在包内路径上又不能证明归属的文件先挪到 `<数据目录>/setup/backup/`，包里没有的文件原样留下） | `agy plugin install <包>`（写入 `~/.gemini/config/plugins/aigit-agent/`） |
-| `codex` | 跳过并提示（Codex 插件只支持 `$CODEX_HOME` 全局） | `codex plugin marketplace add <包>` + `codex plugin add aigit-agent@aigit`（装后需在 `/hooks` 信任） |
+| `codex` | 已全局装好时补仓库登记，否则提示 `--global` | `codex plugin marketplace add <包>` + `codex plugin add aigit-agent@aigit`（装后需在 `/hooks` 信任） |
 | `dsh` | 跳过并提示（dsh 插件按 `$DSH_HOME/profiles/<profile>` 全局管理） | 对 `aigit-setup.dshProfiles`（默认 `headless,web`）逐个运行 `dsh plugin --profile <name> add <包>` |
 
 围绕多工作目录的三件事：
@@ -163,7 +165,7 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 
 `aigit setup --check`、重跑 `aigit setup` 和 `--dry-run` 批量检查各工作目录。
 
-- 内置入口经 `hosts::scan_all` 并行探测 `agy`、`codex` 和 `dsh`。Claude Code 的独立程序一次接收整批目录，自行探测全局列表和各目录设置。安装前后的核对会重新读取状态。
+- 内置入口经 `hosts::scan_all` 并行探测 `agy` 和 `dsh`。Codex 独立程序直接核对本机配置、市场与缓存。Claude Code 的独立程序一次接收整批目录，自行探测全局列表和各目录设置。安装前后的核对会重新读取状态。
 - **复用一次扫描结果**：`--check` 的宿主明细、`aigit.generated` 核查与末尾 `host_summary` 共用同一份扫描结果；`setup` 幂等重跑与 `--dry-run` 不重查宿主，仅当有目录实际执行了宿主安装时才增量刷新改动过的目录。
 - **逐目录并行与只读约束**：`agy` 逐目录检查仅做本地文件比对（0 子进程）；`claude` 命中首次 `plugin list --json` 返回的已登记项目集合且本地 `.claude/settings.json` 启用（无 `settings.local.json` 覆盖）时直接复用，未命中或需要复核的目录经 `aigit-plugin-kit::util::for_each_parallel`（默认并发上限 `MAX_WORKERS = 8`）并行检查并保持原有输出顺序；`--check` 与无改动的目录不起任何写子进程；插件状态与版本探查同步并行。
 

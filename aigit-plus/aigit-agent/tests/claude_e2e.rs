@@ -6,35 +6,12 @@ use aigit_plugin_kit::aigit::MERGE_MAIN;
 use common::TempDirGuard;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 
-fn run_claude_cli(
-    log_path: &Path,
-    hook_arg: &str,
-    stdin_json: &Value,
-    reply: Option<&Reply>,
-) -> Output {
-    let mut cmd = Command::new(crate::common::claude_bin());
-    cmd.args(["hook", hook_arg])
-        .env("AIGIT_AGENT_LOG", log_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(reply) = reply {
-        cmd.env("AIGIT_AGENT_REPLY", serde_json::to_string(reply).unwrap());
-    } else {
-        cmd.env_remove("AIGIT_AGENT_REPLY");
-    }
-    let mut child = cmd.spawn().expect("spawn aigit-agent");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(stdin_json.to_string().as_bytes())
-        .unwrap();
-    child.wait_with_output().expect("wait aigit-agent")
+#[test]
+fn old_claude_hook_rejects_without_output_or_state_writes() {
+    common::assert_old_hook_rejected("claude");
 }
 
 #[test]
@@ -50,15 +27,15 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         "tool_use_id": "toolu_e2e_1",
         "tool_input": {"file_path": "/work/repo/src/x.rs", "old_string": "old", "new_string": "new"}
     });
-    let out = run_claude_cli(
+    let out = common::replay_hook(
+        common::claude_bin(),
         &log_path,
-        "PreToolUse",
+        Some("PreToolUse"),
         &pre_payload,
-        Some(&Reply::Context {
+        &Reply::Context {
             text: "主干和 src/x.rs 冲突".into(),
-        }),
+        },
     );
-    assert!(out.status.success() && out.stderr.is_empty());
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "主干和 src/x.rs 冲突"}})
@@ -75,15 +52,15 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         "error": "Exit code 101\ntest failed",
         "is_interrupt": false
     });
-    let out = run_claude_cli(
+    let out = common::replay_hook(
+        common::claude_bin(),
         &log_path,
-        "PostToolUseFailure",
+        Some("PostToolUseFailure"),
         &fail_payload,
-        Some(&Reply::Context {
+        &Reply::Context {
             text: "提示：主干刚更新了 src/y.rs".into(),
-        }),
+        },
     );
-    assert!(out.status.success() && out.stderr.is_empty());
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         json!({"hookSpecificOutput": {"hookEventName": "PostToolUseFailure", "additionalContext": "提示：主干刚更新了 src/y.rs"}})
@@ -99,20 +76,26 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
     let cont = Reply::Continue {
         reason: MERGE_MAIN.into(),
     };
-    let out = run_claude_cli(&log_path, "Stop", &stop_payload, Some(&cont));
-    assert!(out.status.success() && out.stderr.is_empty());
+    let out = common::replay_hook(
+        common::claude_bin(),
+        &log_path,
+        Some("Stop"),
+        &stop_payload,
+        &cont,
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         json!({"decision": "block", "reason": MERGE_MAIN})
     );
 
-    let out = run_claude_cli(
+    let out = common::replay_hook(
+        common::claude_bin(),
         &log_path,
-        "SubagentStart",
+        Some("SubagentStart"),
         &json!({"session_id": "sess-e2e", "cwd": "/work/repo", "hook_event_name": "SubagentStart"}),
-        Some(&cont),
+        &cont,
     );
-    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(out.stdout.is_empty());
 
     assert_logged_claude_events(&log_path);
 }
@@ -172,8 +155,6 @@ fn claude_plugin_package_hooks_and_manifests_are_valid() {
         .filter(|p| p["name"] == plugin["name"]);
     assert_eq!(entries.next().unwrap()["source"], "./");
     assert!(entries.next().is_none(), "duplicated aigit-agent@aigit");
-    let manifest = load("hooks/hooks.json");
-    let hooks = manifest["hooks"].as_object().unwrap();
     const EXPECTED_EVENTS: [&str; 10] = [
         "SessionStart",
         "UserPromptSubmit",
@@ -186,18 +167,7 @@ fn claude_plugin_package_hooks_and_manifests_are_valid() {
         "StopFailure",
         "SessionEnd",
     ];
-    assert_eq!(hooks.len(), EXPECTED_EVENTS.len());
-    for event in EXPECTED_EVENTS {
-        let groups = hooks[event].as_array().unwrap();
-        assert_eq!(groups.len(), 1, "{event}: expected a single hook group");
-        let commands = groups[0]["hooks"].as_array().unwrap();
-        assert_eq!(commands.len(), 1, "{event}: expected a single command");
-        assert_eq!(commands[0]["type"], "command");
-        assert_eq!(
-            commands[0]["command"],
-            format!("aigit-agent-claude hook {event}")
-        );
-    }
+    common::assert_hook_commands("claude", EXPECTED_EVENTS);
 }
 
 #[test]

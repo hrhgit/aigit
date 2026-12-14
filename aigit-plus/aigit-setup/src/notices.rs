@@ -1,6 +1,6 @@
 //! 宿主汇总一行总结与 `aigit-test` 未配测试命令的提示（`setup` 与 `--check` 共用）。
 
-use crate::hosts::{self, Host, HostReport};
+use crate::hosts::{self, HostReport};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -31,9 +31,6 @@ pub fn summarize_hosts_from_scan(
         };
         if !global && !host.supports_project() {
             if probed.single.is_ready(true) {
-                if host == Host::Codex {
-                    summary.codex_needs_trust = true;
-                }
                 summary.connected.push(name);
             } else {
                 summary.needs_global.push(name);
@@ -42,9 +39,6 @@ pub fn summarize_hosts_from_scan(
         }
         if global {
             if probed.single.is_ready(true) {
-                if host == Host::Codex {
-                    summary.codex_needs_trust = true;
-                }
                 summary.connected.push(name);
             } else {
                 summary.incomplete.push(name);

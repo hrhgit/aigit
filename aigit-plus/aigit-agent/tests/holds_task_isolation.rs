@@ -220,7 +220,8 @@ fn m06_reclaims_only_unidentified_holds_and_excludes_them_from_promotion() {
     let scene = Scene::new("m06-scoped-identity", &["a"]);
     let a = scene.dir("a");
 
-    // 1. Codex (`before_model: false`): identified async Bash + unidentified Bash.
+    // Codex (`before_model: false`): identified async Bash + unidentified Bash.
+    scene.host_reply("codex", &common::base(&a, "s-m06", "SessionStart"));
     for payload in [
         json!({
             "hook_event_name": "PreToolUse",
@@ -266,10 +267,18 @@ fn m06_reclaims_only_unidentified_holds_and_excludes_them_from_promotion() {
     assert_eq!(hold_tool_ids(&scene, "a"), vec!["keep-1"]);
     assert_eq!(hold_keys(&scene, "a").len(), 1);
 
-    // 2. External HookInput (`before_model: false`): identified strictly-foreground
-    //    hold survives unrelated AfterTool and drains on TurnEnd(None), while
-    //    unidentified strictly-foreground hold is reclaimed by M-06 immediately.
+    // An unverified Stop must still preserve the identified shell call.
+    scene.host_reply("codex", &common::base(&a, "s-m06", "Stop"));
+    assert_eq!(hold_tool_ids(&scene, "a"), vec!["keep-1"]);
+}
+
+#[test]
+fn m06_identified_foreground_hold_survives_reads_and_drains_on_unverified_stop() {
+    // The mock host must own all three calls, including the async shell.
+    let scene = Scene::new("m06-scoped-mock", &["a"]);
+    let a = scene.dir("a");
     for tool in [
+        make_tool("shell", Some("keep-1"), None, None),
         make_tool("patch", Some("p-1"), Some(false), None),
         make_tool("patch", None, Some(false), None),
     ] {

@@ -7,18 +7,19 @@
 //! against a dead thread would succeed and linger until a future `codex resume`,
 //! when the message may already be stale.
 
-use crate::contract::{HookEvent, WakeCall};
-use crate::platform;
+use aigit_host_kit::contract::{HookEvent, WakeCall, WakeOutcome};
+use aigit_plugin_kit::{fsutil, platform};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{ChildStderr, Command, Stdio};
+use std::time::Duration;
 
-const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CAPTURE_BYTES: usize = 4096;
+// Only a standalone invocation needs its own deadline and process group.
+const STANDALONE_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_CAPTURE_BYTES: u64 = 4096;
 const MAX_ERR_BYTES: usize = 300;
 const FIRST_POLL: Duration = Duration::from_millis(10);
 const MAX_POLL: Duration = Duration::from_millis(50);
@@ -31,17 +32,22 @@ pub(super) fn wake_address(event: &HookEvent) -> Option<String> {
 }
 
 /// Queue `call.text` into an alive Codex session via `codex queue`.
-pub(super) fn wake(call: &WakeCall) -> Result<(), String> {
-    let codex_home = resolve_codex_home(call.address)?;
-    check_session_alive(&codex_home, call.session)?;
-    let args = build_queue_args(&codex_home, call.session, call.text);
-    run_codex_queue(
-        OsStr::new("codex"),
-        &codex_home,
-        call.dir,
-        &args,
-        QUEUE_TIMEOUT,
-    )
+pub(super) fn wake(call: &WakeCall) -> WakeOutcome {
+    let codex_home = match resolve_codex_home(call.address) {
+        Ok(home) => home,
+        Err(reason) => return WakeOutcome::Failed(reason),
+    };
+    if let Err(reason) = check_session_alive(&codex_home, call.session) {
+        return WakeOutcome::Failed(reason);
+    }
+    let mut cmd = Command::new("codex");
+    cmd.args(build_queue_args(&codex_home, call.session, call.text))
+        .current_dir(call.dir)
+        .env("CODEX_HOME", &codex_home);
+    // The v1 caller owns a process group and a five-second deadline covering
+    // the entire adapter. Starting a nested group lets queue escape that kill.
+    let standalone = std::env::var_os("AIGIT_AGENT_HOST_CALL").is_none();
+    run_codex_queue(&mut cmd, standalone.then_some(STANDALONE_TIMEOUT))
 }
 
 /// Infer `$CODEX_HOME` from a Codex transcript path such as
@@ -49,7 +55,7 @@ pub(super) fn wake(call: &WakeCall) -> Result<(), String> {
 ///
 /// Walks ancestor directories from innermost to outermost (skipping the file
 /// name itself), locates the `sessions` segment, and returns its parent.
-pub(crate) fn codex_home_from_transcript(transcript_path: &str) -> Option<PathBuf> {
+fn codex_home_from_transcript(transcript_path: &str) -> Option<PathBuf> {
     let trimmed = transcript_path.trim();
     if trimmed.is_empty() {
         return None;
@@ -69,7 +75,7 @@ pub(crate) fn codex_home_from_transcript(transcript_path: &str) -> Option<PathBu
 /// (`transcript_path` under `<codex_home>/sessions/...`). Ephemeral sessions
 /// (`--ephemeral`) or sessions without a `sessions/` transcript cannot be woken
 /// safely and must never fall back to the caller's `CODEX_HOME` or `$HOME/.codex`.
-pub(crate) fn resolve_codex_home(address: Option<&str>) -> Result<PathBuf, String> {
+fn resolve_codex_home(address: Option<&str>) -> Result<PathBuf, String> {
     if let Some(addr) = address.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(addr));
     }
@@ -78,7 +84,7 @@ pub(crate) fn resolve_codex_home(address: Option<&str>) -> Result<PathBuf, Strin
 
 /// Verify that a live Codex process holds an exclusive writer lock on
 /// `$CODEX_HOME/thread-writer-locks/<session>.lock`.
-pub(crate) fn check_session_alive(codex_home: &Path, session: &str) -> Result<(), String> {
+fn check_session_alive(codex_home: &Path, session: &str) -> Result<(), String> {
     if session.is_empty() {
         return Err("缺少会话号".into());
     }
@@ -112,7 +118,7 @@ pub(crate) fn check_session_alive(codex_home: &Path, session: &str) -> Result<()
 
 /// Whether the user's app-server daemon control socket under `$CODEX_HOME` is
 /// actually accepting connections (rejecting stale socket files left by a crash).
-pub(crate) fn app_server_socket_exists(codex_home: &Path) -> bool {
+fn app_server_socket_exists(codex_home: &Path) -> bool {
     let sock = codex_home
         .join("app-server-control")
         .join("app-server-control.sock");
@@ -120,7 +126,7 @@ pub(crate) fn app_server_socket_exists(codex_home: &Path) -> bool {
 }
 
 /// Build the argument vector for `codex queue`.
-pub(crate) fn build_queue_args(codex_home: &Path, session: &str, text: &str) -> Vec<String> {
+fn build_queue_args(codex_home: &Path, session: &str, text: &str) -> Vec<String> {
     let mut args = vec![
         "queue".into(),
         "--thread".into(),
@@ -137,7 +143,7 @@ pub(crate) fn build_queue_args(codex_home: &Path, session: &str, text: &str) -> 
 
 /// Keep the first one or two non-empty lines of stderr, truncated to at most
 /// `MAX_ERR_BYTES` on a valid UTF-8 boundary.
-pub(crate) fn format_stderr_excerpt(raw: &[u8]) -> String {
+fn format_stderr_excerpt(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let mut excerpt = String::new();
@@ -159,98 +165,91 @@ pub(crate) fn format_stderr_excerpt(raw: &[u8]) -> String {
     excerpt
 }
 
-fn run_codex_queue(
-    program: &OsStr,
-    codex_home: &Path,
-    dir: &Path,
-    args: &[String],
-    timeout: Duration,
-) -> Result<(), String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(dir)
-        .env("CODEX_HOME", codex_home)
-        .stdin(Stdio::null())
+fn spawn_error(error: io::Error) -> WakeOutcome {
+    if error.kind() == io::ErrorKind::NotFound {
+        WakeOutcome::Failed("找不到 codex 命令（不在 PATH 上）".into())
+    } else {
+        WakeOutcome::Failed(format!("没能运行 codex：{error}"))
+    }
+}
+
+fn drain_stderr(mut pipe: ChildStderr) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let _ = pipe
+            .by_ref()
+            .take(MAX_CAPTURE_BYTES)
+            .read_to_end(&mut captured);
+        let _ = io::copy(&mut pipe, &mut io::sink());
+        captured
+    })
+}
+
+fn run_codex_queue(cmd: &mut Command, standalone_timeout: Option<Duration>) -> WakeOutcome {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = match platform::ProcessGroupChild::spawn(&mut cmd) {
-        Ok(child) => child,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err("找不到 codex 命令（不在 PATH 上）".into());
+    let (status, diagnostics) = if let Some(timeout) = standalone_timeout {
+        let mut child = match platform::ProcessGroupChild::spawn(cmd) {
+            Ok(child) => child,
+            Err(error) => return spawn_error(error),
+        };
+        let diagnostics = drain_stderr(child.take_stderr().expect("piped stderr"));
+        // A descendant can hold stderr open even after queue itself has exited.
+        let status = fsutil::wait_backoff(timeout, FIRST_POLL, MAX_POLL, || {
+            child
+                .try_wait()
+                .map(|exit| exit.filter(|_| diagnostics.is_finished()))
+        });
+        if !matches!(status, Ok(Some(_))) {
+            let _ = child.kill_tree();
         }
-        Err(e) => return Err(format!("没能运行 codex：{e}")),
-    };
-
-    // Drain stderr on a helper thread so a noisy failure never blocks on pipe capacity.
-    let stderr_thread = child.take_stderr().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut captured = Vec::new();
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let keep = MAX_CAPTURE_BYTES.saturating_sub(captured.len());
-                if keep > 0 {
-                    captured.extend_from_slice(&buf[..n.min(keep)]);
-                }
-            }
-            captured
-        })
-    });
-
-    let deadline = Instant::now() + timeout;
-    let mut poll = FIRST_POLL;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill_tree();
-                break None;
-            }
+        match status {
+            Ok(Some(exit)) => (Ok(exit), diagnostics),
             Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(poll.min(remaining));
-                poll = (poll * 2).min(MAX_POLL);
+                return WakeOutcome::Unconfirmed(format!(
+                    "codex queue 超时（超过 {} 秒）",
+                    timeout.as_secs()
+                ));
             }
-            Err(e) => {
-                let _ = child.kill_tree();
-                return Err(format!("等待 codex queue 结束失败：{e}"));
-            }
+            Err(error) => (Err(error), diagnostics),
         }
-    };
-
-    let Some(status) = status else {
-        // Do not block joining stderr_thread after killing on timeout in case
-        // a descendant process inherited the pipe.
-        return Err(format!("codex queue 超时（超过 {} 秒）", timeout.as_secs()));
-    };
-
-    if status.success() {
-        if let Some(handle) = stderr_thread {
-            let _ = handle.join();
-        }
-        return Ok(());
-    }
-
-    let raw_stderr = stderr_thread
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let excerpt = format_stderr_excerpt(&raw_stderr);
-    if !excerpt.is_empty() {
-        Err(format!("codex queue 失败：{excerpt}"))
-    } else if let Some(code) = status.code() {
-        Err(format!("codex queue 失败（退出码 {code}）"))
     } else {
-        Err("codex queue 异常退出".into())
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => return spawn_error(error),
+        };
+        let diagnostics = drain_stderr(child.stderr.take().expect("piped stderr"));
+        (child.wait(), diagnostics)
+    };
+    let status = match status {
+        Ok(exit) => exit,
+        Err(error) => {
+            return WakeOutcome::Unconfirmed(format!("等待 codex queue 结束失败：{error}"));
+        }
+    };
+    let stderr = diagnostics.join().unwrap_or_default();
+    if status.success() {
+        return WakeOutcome::Delivered;
+    }
+    // A signal or lost exit status is not a rejection. The queue may already
+    // have accepted the text, so leave it for the next ordinary hook.
+    let Some(code) = status.code() else {
+        return WakeOutcome::Unconfirmed(format!("codex queue 异常退出（{status}）"));
+    };
+    let excerpt = format_stderr_excerpt(&stderr);
+    if excerpt.is_empty() {
+        WakeOutcome::Failed(format!("codex queue 失败（退出码 {code}）"))
+    } else {
+        WakeOutcome::Failed(format!("codex queue 失败：{excerpt}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hosts::util::TestTempDir;
     use std::fs;
+    use std::time::Instant;
 
     #[test]
     fn codex_home_from_transcript_parses_standard_nested_and_invalid_paths() {
@@ -289,8 +288,8 @@ mod tests {
 
     #[test]
     fn host_can_wake_and_extracts_wake_address() {
-        use crate::contract::Host;
-        use crate::hosts::codex::Codex;
+        use crate::Codex;
+        use aigit_host_kit::contract::Host;
         use serde_json::json;
 
         assert!(Codex.can_wake());
@@ -341,57 +340,57 @@ mod tests {
 
     #[test]
     fn check_session_alive_distinguishes_missing_unlocked_and_exclusively_locked() {
-        let tmp = TestTempDir::new("codex-wake-lock");
-        let locks_dir = tmp.0.join("thread-writer-locks");
+        let tmp = tempfile::tempdir().unwrap();
+        let locks_dir = tmp.path().join("thread-writer-locks");
         fs::create_dir_all(&locks_dir).unwrap();
 
         // 1. Missing lock file -> not alive.
-        let err = check_session_alive(&tmp.0, "thr-1").unwrap_err();
+        let err = check_session_alive(tmp.path(), "thr-1").unwrap_err();
         assert!(err.contains("找不到锁文件"), "{err}");
 
         // 2. Existing but unlocked file -> not alive (and lock is released).
         let lock_path = locks_dir.join("thr-1.lock");
         fs::write(&lock_path, "").unwrap();
-        let err = check_session_alive(&tmp.0, "thr-1").unwrap_err();
+        let err = check_session_alive(tmp.path(), "thr-1").unwrap_err();
         assert!(err.contains("未被占用"), "{err}");
 
         // 3. Exclusively locked by a live holder -> alive.
         let holder = File::options().write(true).open(&lock_path).unwrap();
         holder.lock().unwrap();
-        assert_eq!(check_session_alive(&tmp.0, "thr-1"), Ok(()));
+        assert_eq!(check_session_alive(tmp.path(), "thr-1"), Ok(()));
 
         // 4. After holder releases/drops the lock -> no longer alive.
         holder.unlock().unwrap();
         drop(holder);
-        assert!(check_session_alive(&tmp.0, "thr-1").is_err());
+        assert!(check_session_alive(tmp.path(), "thr-1").is_err());
 
         // 5. Invalid session ids are rejected.
-        assert!(check_session_alive(&tmp.0, "").is_err());
-        assert!(check_session_alive(&tmp.0, "../escape").is_err());
+        assert!(check_session_alive(tmp.path(), "").is_err());
+        assert!(check_session_alive(tmp.path(), "../escape").is_err());
     }
 
     #[test]
     fn build_queue_args_adds_remote_only_when_control_socket_is_live() {
-        let tmp = TestTempDir::new("codex-wake-args");
+        let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
-            build_queue_args(&tmp.0, "thr-42", "hello"),
+            build_queue_args(tmp.path(), "thr-42", "hello"),
             vec!["queue", "--thread", "thr-42", "--message", "hello"]
         );
 
-        let sock_dir = tmp.0.join("app-server-control");
+        let sock_dir = tmp.path().join("app-server-control");
         fs::create_dir_all(&sock_dir).unwrap();
         let sock_path = sock_dir.join("app-server-control.sock");
         // Stale regular file must NOT add `--remote unix://`.
         fs::write(&sock_path, "").unwrap();
         assert_eq!(
-            build_queue_args(&tmp.0, "thr-42", "hello"),
+            build_queue_args(tmp.path(), "thr-42", "hello"),
             vec!["queue", "--thread", "thr-42", "--message", "hello"]
         );
         let _ = fs::remove_file(&sock_path);
 
         if let Some(_guard) = platform::bind_test_local_socket(&sock_path) {
             assert_eq!(
-                build_queue_args(&tmp.0, "thr-42", "hello"),
+                build_queue_args(tmp.path(), "thr-42", "hello"),
                 vec![
                     "queue",
                     "--thread",
@@ -423,34 +422,61 @@ mod tests {
 
     #[test]
     fn run_codex_queue_reports_missing_binary_and_timeout() {
-        let tmp = TestTempDir::new("codex-wake-run");
-        let missing = run_codex_queue(
-            OsStr::new("definitely-no-such-codex-binary-xyz"),
-            &tmp.0,
-            &tmp.0,
-            &[],
-            Duration::from_secs(1),
-        )
-        .unwrap_err();
-        assert!(missing.contains("找不到 codex"), "{missing}");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("definitely-no-such-codex-binary-xyz");
+        cmd.current_dir(tmp.path());
+        for timeout in [None, Some(Duration::from_secs(1))] {
+            let outcome = run_codex_queue(&mut cmd, timeout);
+            assert!(
+                matches!(outcome, WakeOutcome::Failed(ref why) if why.contains("找不到 codex")),
+                "{outcome:?}"
+            );
+        }
 
-        // Cross-platform timeout test via platform::sleep_command.
         let (prog, args) = platform::sleep_command(5);
-        let err =
-            run_codex_queue(&prog, &tmp.0, &tmp.0, &args, Duration::from_millis(150)).unwrap_err();
-        assert!(err.contains("超时"), "{err}");
+        let outcome = run_codex_queue(
+            Command::new(prog).args(args),
+            Some(Duration::from_millis(150)),
+        );
+        assert!(
+            matches!(outcome, WakeOutcome::Unconfirmed(ref why) if why.contains("超时")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn queue_distinguishes_acceptance_refusal_and_abnormal_termination() {
+        for timeout in [None, Some(Duration::from_secs(2))] {
+            let run = |script| run_codex_queue(&mut platform::shell_command(script, &[]), timeout);
+            assert_eq!(run("exit 0"), WakeOutcome::Delivered);
+            assert_eq!(
+                run("exit 2"),
+                WakeOutcome::Failed("codex queue 失败（退出码 2）".into())
+            );
+            assert_eq!(
+                run("echo rejected >&2\nexit 1"),
+                WakeOutcome::Failed("codex queue 失败：rejected".into())
+            );
+            #[cfg(unix)]
+            assert!(matches!(run("kill -TERM $$"), WakeOutcome::Unconfirmed(_)));
+        }
     }
 
     #[test]
     fn run_codex_queue_timeout_kills_descendant_process_tree() {
-        let tmp = TestTempDir::new("codex-wake-tree");
-        let pid_file = tmp.0.join("grandchild.pid");
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
         let Some((prog, args)) = platform::grandchild_sleep_command(&pid_file, 30) else {
             return;
         };
-        let err =
-            run_codex_queue(&prog, &tmp.0, &tmp.0, &args, Duration::from_millis(250)).unwrap_err();
-        assert!(err.contains("超时"), "{err}");
+        let outcome = run_codex_queue(
+            Command::new(prog).args(args),
+            Some(Duration::from_millis(250)),
+        );
+        assert!(
+            matches!(outcome, WakeOutcome::Unconfirmed(ref why) if why.contains("超时")),
+            "{outcome:?}"
+        );
 
         let pid_text = fs::read_to_string(&pid_file).expect("grandchild pid recorded");
         let pid: u32 = pid_text.trim().parse().expect("numeric pid");

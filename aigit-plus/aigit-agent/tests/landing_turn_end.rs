@@ -109,7 +109,13 @@ fn passing_check_requires_before_tool_snapshot_and_lands_immediately() {
 fn background_or_nonzero_codex_check_does_not_verify() {
     let scene = Scene::new("codex-bg-check", &["a"]);
     let dir = scene.dir("a");
-    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 61; }\n");
+    scene.host_reply("codex", &base(&dir, "s1", "SessionStart"));
+    let path = scene.write("a", "src/lib.rs", "pub fn x() { 61; }\n");
+    scene.host_reply(
+        "codex",
+        &post_tool(&dir, "s1", "Edit", json!({"file_path": path})),
+    );
+    assert!(scene.queue().is_empty());
 
     let pre = |id: &str, name: &str, input: Value| {
         let out = scene.host_hook(

@@ -258,14 +258,13 @@ ARCHIVE_NAME="${PKG_ROOT}.${ARCHIVE_EXT}"
 ARCHIVE_PATH="${OUT_DIR%/}/${ARCHIVE_NAME}"
 SHA_PATH="${ARCHIVE_PATH}.sha256"
 
-# 检查各插件的 hosts 目录。
+# 预演和 RELEASE.txt 共用宿主目录清单，避免依赖 macOS find 不支持的 -printf。
 HOSTS_SRC="$REPO_ROOT/aigit-plus/aigit-agent/hosts"
 HOSTS_LIST=()
-if [ -d "$HOSTS_SRC" ]; then
-    while IFS= read -r h; do
-        if [ -n "$h" ]; then HOSTS_LIST+=("hosts/$h"); fi
-    done < <(cd "$HOSTS_SRC" && find . -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
-fi
+for host_dir in "$HOSTS_SRC"/*; do
+    [ -d "$host_dir" ] || continue
+    HOSTS_LIST+=("hosts/${host_dir##*/}")
+done
 
 if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] 打包计划："

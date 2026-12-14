@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex SessionStart"
+            "command": "aigit-agent-codex hook SessionStart"
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex UserPromptSubmit"
+            "command": "aigit-agent-codex hook UserPromptSubmit"
           }
         ]
       }
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex PreToolUse"
+            "command": "aigit-agent-codex hook PreToolUse"
           }
         ]
       }
@@ -35,7 +35,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex PostToolUse"
+            "command": "aigit-agent-codex hook PostToolUse"
           }
         ]
       }
@@ -45,7 +45,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex SubagentStop",
+            "command": "aigit-agent-codex hook SubagentStop",
             "timeout": 630
           }
         ]
@@ -56,7 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex Stop",
+            "command": "aigit-agent-codex hook Stop",
             "timeout": 630
           }
         ]
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex Interrupt"
+            "command": "aigit-agent-codex hook Interrupt"
           }
         ]
       }
@@ -77,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex SessionEnd"
+            "command": "aigit-agent-codex hook SessionEnd"
           }
         ]
       }

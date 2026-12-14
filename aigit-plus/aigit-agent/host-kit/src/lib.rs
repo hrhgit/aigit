@@ -2,6 +2,7 @@
 //! Native Rust adapters may also share the contract. Looking up a registration
 //! never invokes a host.
 
+pub mod adapter;
 pub mod before_tool_peek;
 mod bundled;
 pub mod client;
@@ -11,6 +12,7 @@ pub mod files;
 pub mod frame;
 pub mod native;
 pub mod replay;
+pub mod setup;
 pub mod wire;
 pub use bundled::Bundled;
 

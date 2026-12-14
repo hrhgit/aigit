@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Feed recorded Codex hook payloads to `aigit-agent` and show its holds.
+"""Feed recorded Codex hook payloads to `aigit-agent-codex` and show its holds.
 
 Takes the sanitized JSONL written by `codex_bg_probe.py`, builds a
 temporary repository with an aigit center and one connected work directory,
 sends each recorded hook of one scenario, in recorded order, to
-`aigit-agent hook codex <event>` from the given build, and after every hook
+`aigit-agent-codex hook <event>` from the given build, and after every hook
 prints the agent's open holds (from its state file) and the kernel's
 `aigit hold --list`. Nothing outside the temporary directory is touched;
 no host, model or network is involved. Background landings are disabled
@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 
+from hookbench_procs import exe_name, validate_bin_dir, validate_executable
+
 
 def make_env(bin_dir, home):
     env = {k: v for k, v in os.environ.items()
@@ -38,7 +40,7 @@ def run(args, cwd, env, inp=None):
                           text=True, check=True)
 
 
-def make_scene(root, bin_dir, env):
+def make_scene(root, bin_dir, env, adapter):
     repo, work = os.path.join(root, 'repo'), os.path.join(root, 'w')
     os.makedirs(repo)
     for args in (['init', '-q', '-b', 'main'], ['config', 'user.name', 'probe'],
@@ -48,8 +50,9 @@ def make_scene(root, bin_dir, env):
         f.write('one\n')
     run(['git', 'add', '.'], repo, env)
     run(['git', 'commit', '-qm', 'init'], repo, env)
-    aigit = os.path.join(bin_dir, 'aigit')
+    aigit = os.path.join(bin_dir, exe_name('aigit'))
     run([aigit, 'init', '--json'], repo, env)
+    run(['git', 'config', '--local', 'aigit-agent.host.codex.path', adapter], repo, env)
     run([aigit, 'connect', '../w', '--json'], repo, env)
     return repo, work
 
@@ -69,7 +72,7 @@ def agent_holds(repo):
 
 
 def kernel_holds(work, bin_dir, env):
-    res = run([os.path.join(bin_dir, 'aigit'), 'hold', '--list', '--json'], work, env)
+    res = run([os.path.join(bin_dir, exe_name('aigit')), 'hold', '--list', '--json'], work, env)
     return len(json.loads(res.stdout).get('holds') or [])
 
 
@@ -80,7 +83,8 @@ def load(sample, scenario):
 
 
 def replay(opts):
-    bin_dir = os.path.abspath(opts.bin_dir)
+    bin_dir = validate_bin_dir(opts.bin_dir, 'bin_dir')
+    adapter = validate_executable(os.path.join(bin_dir, exe_name('aigit-agent-codex')), 'Codex adapter')
     hooks = load(opts.sample, opts.scenario)
     if not hooks:
         sys.exit('no hooks for scenario %s in %s' % (opts.scenario, opts.sample))
@@ -88,14 +92,13 @@ def replay(opts):
     try:
         os.makedirs(os.path.join(root, 'home'))
         env = make_env(bin_dir, os.path.join(root, 'home'))
-        repo, work = make_scene(root, bin_dir, env)
-        agent = os.path.join(bin_dir, 'aigit-agent')
+        repo, work = make_scene(root, bin_dir, env, adapter)
         for row in hooks:
             payload = {k: v for k, v in row.items() if k not in ('kind', 'scenario', 'at_s')}
             payload['cwd'] = work
             payload['transcript_path'] = os.devnull
             event = payload['hook_event_name']
-            res = subprocess.run([agent, 'hook', 'codex', event], cwd=work, env=env,
+            res = subprocess.run([adapter, 'hook', event], cwd=work, env=env,
                                  input=json.dumps(payload), capture_output=True, text=True)
             print(json.dumps({
                 'at_s': row.get('at_s'), 'event': event, 'turn': payload.get('turn_id'),

@@ -4,6 +4,8 @@
 市场名 `aigit`）的协议细节。四家统一对照（回话能力、前端支持、安装与子 agent 汇总）
 见 [README.md](README.md)。
 
+`aigit-agent-codex` 负责原生 hook、反向叫醒与全局装卸。它和 Claude Code 共用 [Rust 命令入口](../../../../aigit-plus/aigit-agent/host-kit/src/adapter.rs)，经 [v1 协议](../host-wire.md)向底座提交事实。安装及信任步骤见[宿主包](../../../../aigit-plus/aigit-agent/hosts/codex/README.md)。
+
 ## 子 agent 实测事实
 
 1. **身份识别**：子线程的工具 hook 与 `SubagentStop` 带同一 `agent_id`，主线程无此字段。
@@ -82,8 +84,8 @@
 - 排队前用共享锁探测 `$CODEX_HOME/thread-writer-locks/<session_id>.lock`：仅 `WouldBlock`
   （活着的 TUI 持锁）才发 `codex queue --thread <id> --message <text>`；若有可连的
   `app-server-control.sock`，额外加 `--remote unix://`。
-- 命令设 10 秒超时，通过 `aigit_plugin_kit::platform::run_with_timeout` 让子进程自成进程组
-  （Unix 进程组 / Windows Job Object），超时时**整棵进程树一起杀掉**。
+- 底座调用 `aigit-agent-codex wake` 时，`codex queue` 留在同一个进程组，5 秒超时后由底座清理整棵进程树。
+  直接运行独立程序时由适配器自行限时 4 秒。超时后保留待办，等原会话的正常 hook 交付。
 - 标准 `Stop` 为 `Unverified`，核心记为**未确认的闲着**（`IdleState::Idle { since, confirmed: false }`）；
   没有确认过的后台占位或保留中的异步占位时回合结束照常落当前版本，且因 Codex 标明
   `wake_checks_idle`（`codex queue` 不打断进行中的回合），此时照常叫醒。
@@ -101,7 +103,7 @@
 在空网络命名空间、临时 `HOME`/`CODEX_HOME` 和一次性仓库里运行，只登记自写的记录 hook。
 单轮场景用 `codex exec`，跨轮和审批场景用同一个 `codex app-server` 线程（TUI 与桌面端的引擎）。
 脚本 `aigit-plus/aigit-agent/bench/codex_bg_probe.py`，脱敏样例同目录 `codex_bg_sample.jsonl`；
-`codex_bg_replay.py <bin_dir> <样例> --scenario <名>` 把样例逐条送进 `aigit-agent hook codex`，
+`codex_bg_replay.py <bin_dir> <样例> --scenario <名>` 把样例逐条送进 `aigit-agent-codex hook <事件>`，
 每步列出占位。
 
 hook 里看到的：

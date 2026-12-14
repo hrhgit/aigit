@@ -2,7 +2,7 @@
 //! for the Codex host adapter.
 
 use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
-use aigit_agent::hosts::codex::Codex;
+use aigit_host_codex::Codex;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 

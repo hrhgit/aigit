@@ -11,12 +11,15 @@ fn agent_bin() -> std::path::PathBuf {
 }
 
 fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Value {
-    let aigit_exe = m.inner.aigit.to_string_lossy().into_owned();
+    let base = m
+        .inner
+        .bin_dir
+        .join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
     let out = m.inner.exec(
         agent,
         m.repo(),
         &["hook", event],
-        &[("AIGIT_EXE", aigit_exe.as_str())],
+        &[("AIGIT_AGENT_BIN", base.to_str().unwrap())],
         Some(payload.to_string().as_bytes()),
     );
     assert_eq!(out.code, 0, "hook {event}: {} {}", out.out, out.err);
@@ -32,15 +35,27 @@ fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Va
 /// 最终主干一致且保留甲的内容；乙的 `aigit-agent` 照平常转述撤回说明一次。
 #[test]
 fn scenario3_yield_rollback_converges_and_notifies_aigit_agent() {
-    let agent = aigit_plugin_kit::testing::build_bin(
-        Path::new(MULTI),
-        "aigit-host-claude",
-        "aigit-agent-claude",
-    );
-    let cluster = Cluster::new("s3-yield-agent", &["alpha", "beta"]);
+    check_yield_notification("claude");
+}
+
+#[test]
+fn scenario3_yield_notifies_codex_once() {
+    check_yield_notification("codex");
+}
+
+fn check_yield_notification(host: &str) {
+    let cluster = Cluster::new(&format!("s3-yield-{host}"), &["alpha", "beta"]);
     let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    b.inner.link_bin(&b.inner.aigit, "aigit");
     b.inner.link_bin(agent_bin(), "aigit-agent");
-    b.config("aigit-agent.host.claude.path", agent.to_str().unwrap());
+    let bin = format!("aigit-agent-{host}");
+    let adapter =
+        aigit_plugin_kit::testing::build_bin(Path::new(MULTI), &format!("aigit-host-{host}"), &bin);
+    let agent = b.inner.link_bin(adapter, &bin);
+    b.config(
+        &format!("aigit-agent.host.{host}.path"),
+        agent.to_str().unwrap(),
+    );
 
     a.install_origin();
 

@@ -1,7 +1,7 @@
 //! Tool hook parse tests (`PreToolUse`, `PostToolUse`) for the Codex host adapter.
 
 use aigit_agent::contract::{Host, Moment, Tool};
-use aigit_agent::hosts::codex::Codex;
+use aigit_host_codex::Codex;
 use serde_json::json;
 use std::path::PathBuf;
 

@@ -5,9 +5,9 @@ mod common;
 
 use aigit_agent::contract::Host;
 use aigit_agent::hosts::agy::Agy;
-use aigit_agent::hosts::codex::Codex;
 use aigit_agent::hosts::dsh::Dsh;
 use aigit_host_claude::Claude;
+use aigit_host_codex::Codex;
 use common::{Scene, Sub, post_tool, wait_caught_up};
 use serde_json::json;
 use std::path::PathBuf;
@@ -252,12 +252,20 @@ fn partial_reads_across_four_hosts_record_looks_not_whole_reads() {
 /// do not silently clear `caught-up`.
 #[test]
 fn partial_read_and_codex_plain_error_read_do_not_clear_caught_up() {
-    let scene = Scene::new("caught-up-partial-e2e", &["a", "b"]);
-    scene.session_start("b", "sb");
-    scene.read_file("b", "sb", "g.txt");
+    let scene = Scene::new("caught-up-partial-e2e", &["a", "b", "c"]);
+    // Each reader must keep its own session and its original view of g.txt.
+    let readers = [("claude", "b", "Read"), ("codex", "c", "read_file")];
+    for (host, dir, tool) in readers {
+        let cwd = scene.dir(dir);
+        scene.host_reply(host, &common::base(&cwd, "sb", "SessionStart"));
+        let read = post_tool(&cwd, "sb", tool, json!({"file_path": cwd.join("g.txt")}));
+        scene.host_reply(host, &read);
+    }
     scene.edit("a", "sa", "g.txt", "line1\nline2-changed\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_caught_up(&scene, "b", "g.txt", "line1\nline2-changed\n");
+    for (_, dir, _) in readers {
+        wait_caught_up(&scene, dir, "g.txt", "line1\nline2-changed\n");
+    }
 
     let partial = post_tool(
         &scene.dir("b"),
@@ -267,25 +275,23 @@ fn partial_read_and_codex_plain_error_read_do_not_clear_caught_up() {
     );
     assert!(Scene::said(&scene.hook(&partial)).is_empty());
 
-    let codex_err = json!({
-        "session_id": "sb",
-        "cwd": scene.dir("b"),
-        "hook_event_name": "PostToolUse",
-        "tool_name": "read_file",
-        "tool_input": {"file_path": scene.dir("b").join("g.txt")},
-        "tool_response": "Error: permission denied"
-    });
-    assert!(
-        scene
-            .host_hook("codex", "PostToolUse", &codex_err)
-            .status
-            .success()
+    let mut codex_err = post_tool(
+        &scene.dir("c"),
+        "sb",
+        "read_file",
+        json!({"file_path": scene.dir("c").join("g.txt")}),
     );
+    codex_err["tool_response"] = json!("Error: permission denied");
+    assert!(Scene::said(&scene.host_reply("codex", &codex_err)).is_empty());
 
-    let reply = scene.edit("b", "sb", "g.txt", "overwrite without full read\n");
-    let said = Scene::said(&reply);
-    assert!(
-        said.contains("`g.txt`") && said.contains("刚被主干的新内容改过"),
-        "partial Read and Codex plain-string error read must not clear caught-up: {reply}"
-    );
+    for (host, dir, _) in readers {
+        let path = scene.write(dir, "g.txt", "overwrite without full read\n");
+        let edit = post_tool(&scene.dir(dir), "sb", "Edit", json!({"file_path": path}));
+        let reply = scene.host_reply(host, &edit);
+        let said = Scene::said(&reply);
+        assert!(
+            said.contains("`g.txt`") && said.contains("刚被主干的新内容改过"),
+            "{host}: an incomplete read must not clear caught-up: {reply}"
+        );
+    }
 }

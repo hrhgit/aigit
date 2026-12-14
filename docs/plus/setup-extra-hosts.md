@@ -8,7 +8,7 @@
 git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 ```
 
-- `<id>` 只能是小写 `[a-z][a-z0-9-]{0,47}`。内置的 `codex`、`agy`、`dsh` 保留。随包的 `claude` 已走独立宿主协议，安装程序可在发现 Claude CLI 后登记同目录的 `aigit-agent-claude`。
+- `<id>` 只能是小写 `[a-z][a-z0-9-]{0,47}`。内置名 `agy`、`dsh` 保留。随包的 `claude` 和 `codex` 经独立宿主协议接入，安装程序可以发现同目录的适配程序。
 - `setup` 和底座共用[登记读取规则](../../aigit-plus/aigit-agent/host-kit/src/lib.rs)。`setup` 一次读取仓库登记，按登记顺序汇总，底座核对程序是否存在且可执行。同一名字有多个路径就报告重复登记，`--check` 的 `program` 留空，不选最后一条。
 - 没有登记且没有待接入的随包程序时，不启动底座。
 - 安装、卸载额外宿主的原生 hook 都不改这条登记，也不动别的宿主。整套 `--remove` 也保留登记。
@@ -27,7 +27,9 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 | 上面任一条加 `--host <id>` | 同上 | `["<id>"]` |
 | `dir_connected`（新工作目录） | `install`，`scope` 为 `project`，`dirs` 只有新目录 | `[]` |
 
-请求一次写进底座的标准输入（`{"version":1,"op":…,"scope":…,"dirs":[…],"hosts":[…]}`），回答从标准输出读一行 JSON。实跑时不先问一遍计划：执行前的只读核对由底座对每个适配器做，`setup` 这边只调这一次。
+表中的 `[]` 表示本批包含全部登记。若随包程序只支持全局，项目级操作会把它从项目批次中排除，并显式列出其余宿主。空批次直接跳过。项目安装和检查只读探测已有全局接入，项目卸载和新目录接入跳过全局操作。额外登记的其他宿主仍按请求范围核验。
+
+每批请求写进底座的标准输入（`{"version":1,"op":…,"scope":…,"dirs":[…],"hosts":[…]}`），回答从标准输出读一行 JSON。首次登记随包程序前，`setup` 先用 `plan` 核对候选。执行装卸时由底座对每个适配器做只读核对。
 
 ## 怎样算成功
 
@@ -53,7 +55,7 @@ git config --local aigit-agent.host.<id>.path /绝对路径/aigit-agent-<id>
 
 `aigit setup --host <id>` 可以和 `--dry-run`、`--check`、`--remove`、`--global` 组合，只对这一家调底座，请求里 `hosts` 为 `["<id>"]`。它不建中心、不装插件、不碰内置宿主和别的额外宿主，`--remove --host` 也不撤插件、配置和中心。报告里只有 `extra-hosts` 这一步；`--check --host` 的 `plugins[]` 为空，`ok` 只看这一家。
 
-`<id>` 格式不对或是内置宿主名时报 `usage`；本仓库没有这条登记时报 `host_not_registered`，并给出登记命令。这两种情况都不起底座。`--host` 不能和 `--only`、`--skip`、`--no-only`、`--no-skip`、`--role`、`--remote`、`--machine-name`、`--main`、`--purge` 同用。
+`<id>` 格式不对或是内置宿主名时报 `usage`。需要调用适配器且本仓库没有登记、也找不到随包候选时，报 `host_not_registered` 并给出登记命令。这两种情况都不起底座。`--host` 不能和 `--only`、`--skip`、`--no-only`、`--no-skip`、`--role`、`--remote`、`--machine-name`、`--main`、`--purge` 同用。
 
 ## 新工作目录
 

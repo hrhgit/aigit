@@ -1,7 +1,6 @@
 //! Select a native adapter and emit tool matchers for bundled hooks.
 
 pub mod agy;
-pub mod codex;
 pub mod dsh;
 mod lineage;
 #[cfg(test)]
@@ -12,11 +11,7 @@ use crate::contract::{Host, HostWakeAdapter, WakeAdapter};
 use serde_json::{Value, json};
 
 pub fn all() -> impl Iterator<Item = Box<dyn Host>> {
-    let builtins: [Box<dyn Host>; 3] = [
-        Box::new(codex::Codex),
-        Box::new(agy::Agy),
-        Box::new(dsh::Dsh),
-    ];
+    let builtins: [Box<dyn Host>; 2] = [Box::new(agy::Agy), Box::new(dsh::Dsh)];
     builtins.into_iter()
 }
 

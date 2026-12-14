@@ -6,24 +6,18 @@
 
 mod common;
 
-use common::{Lab, agent_bin, aigit_bin};
+use common::{Lab, agent_bin};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// A lab with the real `aigit-agent` on its PATH, `aigit-test` installed,
 /// and block `a` failing when `a/file.txt` says "bad"; its test passes only
 /// once `gate` exists (a slow test, as long as the test wants). The gate.
 fn lab_with_agent(name: &str) -> (Lab, PathBuf) {
     let lab = Lab::new(name);
-    let dst = lab
-        .root
-        .join("bin")
-        .join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
-    if fs::hard_link(agent_bin(), &dst).is_err() {
-        fs::copy(agent_bin(), &dst).unwrap();
-    }
+    lab.link_bin(agent_bin(), "aigit-agent");
+    lab.register_host("claude");
     let gate = lab.root.join("gate");
     fs::write(&gate, "").unwrap();
     let cmd = format!(
@@ -55,21 +49,10 @@ fn told(lab: &Lab, dir: &Path) -> Vec<Value> {
 /// The agent in `dir` ends its turn (Claude Code's Stop, nothing landed):
 /// what the hook hands over, empty when nothing.
 fn turn_end(lab: &Lab, dir: &Path) -> String {
-    let mut child = Command::new(lab.register_claude())
-        .args(["hook", "Stop"])
-        .current_dir(dir)
-        .env("HOME", &lab.root)
-        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("PATH", common::test_path([lab.root.join("bin")]))
-        .env("AIGIT_EXE", aigit_bin())
-        .env_remove("AIGIT_DIR")
-        .env_remove("GIT_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn aigit-agent");
+    let claude = lab.bin_dir.join(format!(
+        "aigit-agent-claude{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     let payload = json!({
         "session_id": "s1",
         "transcript_path": "/dev/null",
@@ -77,11 +60,15 @@ fn turn_end(lab: &Lab, dir: &Path) -> String {
         "hook_event_name": "Stop",
         "stop_hook_active": false,
     });
-    let stdin = child.stdin.take().unwrap();
-    aigit_plugin_kit::testing::write_stdin(stdin, payload.to_string().as_bytes());
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let text = String::from_utf8_lossy(&out.stdout);
+    let out = lab.run_program(
+        &claude,
+        dir,
+        &["hook", "Stop"],
+        &[],
+        Some(&payload.to_string()),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    let text = out.out;
     if text.trim().is_empty() {
         return String::new();
     }

@@ -1,5 +1,6 @@
 //! `release/package.sh` 的 Linux glibc 2.28 打包行为、缺失工具报错、`--native-glibc` 选项与 ELF 核对测试。
 use crate::common::Lab;
+use crate::package::{assert_default_linux_archive, read_archive_release_txt};
 use crate::{repo_root, write_exec_script};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -47,7 +48,6 @@ fn make_isolated_bin(dir: &Path, skip: &[&str]) {
         "dirname",
         "du",
         "env",
-        "find",
         "git",
         "grep",
         "gzip",
@@ -97,7 +97,8 @@ while [ $# -gt 0 ]; do
 done
 out_dir="{target_dir}/$triple/release"
 mkdir -p "$out_dir"
-for b in aigit aigit-agent aigit-agent-claude aigit-bigfile aigit-crosscheck aigit-disk aigit-graph aigit-mergedriver aigit-multi aigit-readfs aigit-setup aigit-test aigit-web; do
+for b in aigit aigit-agent aigit-agent-claude aigit-agent-codex aigit-bigfile aigit-crosscheck aigit-disk aigit-graph aigit-mergedriver aigit-multi aigit-readfs aigit-setup aigit-test aigit-web; do
+    if [ "$b" = "${{AIGIT_TEST_OMIT_BIN:-}}" ]; then continue; fi
     printf '#!/bin/sh\necho stub\n' > "$out_dir/$b"
     chmod +x "$out_dir/$b"
 done"#,
@@ -108,19 +109,39 @@ done"#,
     write_exec_script(&bin_dir.join("cargo"), &body);
 }
 
-fn read_archive_release_txt(archive: &Path, pkg_root: &str) -> String {
-    let out = Command::new("tar")
-        .args(["-xOf"])
-        .arg(archive)
-        .arg(format!("{pkg_root}/RELEASE.txt"))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "tar -xOf RELEASE.txt failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+#[test]
+fn package_script_refuses_missing_codex_adapter() {
+    let lab = Lab::empty("package-missing-codex");
+    let bin = lab.root.join("bin");
+    let target = lab.root.join("target");
+    let output = lab.root.join("out");
+    make_isolated_bin(&bin, &["cargo", "objdump", "readelf"]);
+    let cargo = find_in_path("cargo").expect("cargo in PATH");
+    install_fake_cargo(&bin, &cargo, &lab.root.join("cargo.log"), &target);
+    write_exec_script(&bin.join("objdump"), "exit 0");
+    let (code, out, err) = run_package_sh(
+        &[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--native-glibc",
+            "--out",
+            output.to_str().unwrap(),
+        ],
+        &[
+            ("PATH", bin.to_str().unwrap()),
+            ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+            ("AIGIT_TEST_OMIT_BIN", "aigit-agent-codex"),
+        ],
     );
-    String::from_utf8(out.stdout).unwrap()
+    assert_ne!(code, 0, "out={out}");
+    assert!(
+        err.contains("未找到编译产物") && err.contains("/aigit-agent-codex"),
+        "{err}"
+    );
+    assert!(
+        !output.exists(),
+        "missing artifact must not publish an archive"
+    );
 }
 
 #[test]
@@ -248,13 +269,13 @@ fn package_script_verifies_elf_glibc_bounds_and_writes_release_txt() {
     let cargo_args = fs::read_to_string(&log_ok).unwrap();
     assert!(
         cargo_args.contains("zigbuild")
-            && cargo_args.contains("--target x86_64-unknown-linux-gnu.2.28"),
+            && cargo_args.contains("--target x86_64-unknown-linux-gnu.2.28")
+            && cargo_args.contains("-p aigit-host-codex"),
         "cargo_args={cargo_args}"
     );
     assert!(out.contains("aigit: GLIBC_2.28"), "out={out}");
-    let archive = out_ok.join(&archive_name);
-    assert!(archive.is_file(), "archive missing: {}", archive.display());
-    let release_txt = read_archive_release_txt(&archive, &pkg_root);
+    assert!(out.contains("aigit-agent-codex: GLIBC_2.28"), "out={out}");
+    let release_txt = assert_default_linux_archive(&out_ok, &archive_name, &pkg_root);
     assert!(
         release_txt.contains("Linux 需要 glibc 2.28 以上"),
         "RELEASE.txt:\n{release_txt}"

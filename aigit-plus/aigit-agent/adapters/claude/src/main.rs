@@ -1,132 +1,30 @@
 mod setup;
 
 use aigit_host_claude::Claude;
-use aigit_host_kit::{
-    client,
-    contract::{CONTRACT_VERSION, Host, Output},
-    frame, native,
-    wire::{WakeRequest, WakeResponse},
-};
-use aigit_plugin_kit::platform;
-use std::io::{self, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 const ID: &str = "claude";
 
-fn hook(name: Option<&str>, raw: &[u8]) -> Result<i32, String> {
-    let event = match native::parse(&Claude, name, raw, !aigit_host_kit::replay::active()) {
-        Ok(event) => event,
-        Err(Output {
-            code,
-            stdout,
-            stderr,
-        }) => {
-            io::stdout()
-                .write_all(stdout.as_bytes())
-                .map_err(|e| e.to_string())?;
-            eprint!("{stderr}");
-            return Ok(code);
-        }
-    };
-    if let Some(reply) = aigit_host_kit::replay::observe(&event) {
-        let output = Claude.render(&event, &reply);
-        io::stdout()
-            .write_all(output.stdout.as_bytes())
-            .map_err(|err| err.to_string())?;
-        eprint!("{}", output.stderr);
-        return Ok(output.code);
-    }
-    let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
-    let root = event.cwd.as_deref().unwrap_or(&cwd);
-    if aigit_host_kit::hook_repository(root, &event).is_none() {
-        return Ok(0);
-    }
-    let program = platform::invoked_exe().map_err(|e| e.to_string())?;
-    let base = match std::env::var_os("AIGIT_AGENT_BIN") {
-        Some(path) => PathBuf::from(path),
-        None => program
-            .parent()
-            .and_then(|p| platform::find_in_dir(p, "aigit-agent"))
-            .ok_or("请用 AIGIT_AGENT_BIN 指定配套的底座程序")?,
-    };
-    if !base.is_absolute() {
-        return Err("AIGIT_AGENT_BIN 需要绝对路径".into());
-    }
-    let mut command = Command::new(base);
-    if let Some(dir) = &event.cwd {
-        command.current_dir(dir);
-    }
-    let mut child = command
-        .args(["host", "hook", ID])
-        .arg(program)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动底座失败：{e}"))?;
-    let result = client::exchange(
-        &Claude,
-        ID,
-        &event,
-        &mut BufReader::new(child.stdout.take().unwrap()),
-        &mut child.stdin.take().unwrap(),
-        &mut io::stdout().lock(),
-    );
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let code = result?;
-    if !status.success() {
-        return Err(format!("底座异常退出：{status}"));
-    }
-    Ok(code)
-}
-
-fn run() -> Result<i32, String> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("setup") if args.len() == 1 => setup::run(),
-        Some("hook") if args.len() <= 2 => {
-            let mut raw = Vec::new();
-            io::stdin()
-                .read_to_end(&mut raw)
-                .map_err(|e| e.to_string())?;
-            hook(args.get(1).map(String::as_str), &raw)
-        }
-        Some("wake") if args.len() == 1 => {
-            let request: WakeRequest = frame::read_line(&mut io::stdin().lock(), "读取叫醒请求")?;
-            if request.version != CONTRACT_VERSION || request.id != ID {
-                return Err("叫醒请求的宿主名或版本不匹配".into());
-            }
-            let result = aigit_host_claude::wake(
-                &request.session,
-                request.address.as_deref(),
-                &request.text,
-            );
-            frame::send(
-                &mut io::stdout().lock(),
-                &WakeResponse::new(ID, result.into()),
-            )?;
-            Ok(0)
-        }
-        _ => Err("用法：aigit-agent-claude hook [事件] | setup | wake".into()),
-    }
-}
-
 fn main() {
     aigit_plugin_kit::version::handle("aigit-agent-claude", env!("CARGO_PKG_VERSION"));
-    std::process::exit(run().unwrap_or_else(|e| {
-        eprintln!("{ID}: {e}");
-        1
-    }));
+    std::process::exit(
+        aigit_host_kit::adapter::run(&Claude, setup::run).unwrap_or_else(|e| {
+            eprintln!("{ID}: {e}");
+            1
+        }),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use aigit_host_kit::{
+        client,
         contract::{HookEvent, Host},
+        frame,
         wire::Ack,
     };
     use serde_json::{Value, json};
+    use std::io::{self, Write};
 
     fn prompt() -> HookEvent {
         Claude

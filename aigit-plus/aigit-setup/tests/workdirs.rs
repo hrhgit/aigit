@@ -346,32 +346,10 @@ fn exclude_writes_removes_own_block_and_respects_existing_or_tracked() {
 fn host_summary_and_unconfigured_test_notice_in_setup_and_check() {
     let env = Env::new("summary-and-test-notice");
     env.copy_host_package("claude");
-    env.copy_host_package("codex");
+    let codex_log = env.fake_codex();
     let claude_log = env.repo.root.join("claude.log");
     let fail = env.repo.root.join("no-fail.txt");
     write_fake_claude_with_fail_marker(&env, &claude_log, &fail);
-    env.write_bin(
-        "codex",
-        r#"#!/bin/sh
-set -eu
-if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
-  if [ -f "$CODEX_HOME/installed.flag" ]; then
-    printf '{"installed":[{"pluginId":"aigit-agent@aigit","name":"aigit-agent","enabled":true}]}\n'
-  else
-    printf '{"installed":[]}\n'
-  fi
-  exit 0
-fi
-if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "marketplace" ]; then
-  mkdir -p "$CODEX_HOME"; exit 0
-fi
-if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "add" ]; then
-  mkdir -p "$CODEX_HOME"; touch "$CODEX_HOME/installed.flag"
-  printf '{"pluginId":"aigit-agent@aigit"}\n'; exit 0
-fi
-exit 1
-"#,
-    );
 
     // 1. 默认 local（含 agent 与 test），未配 aigit-test.cmd，本机有 claude+codex、无 agy+dsh。
     let r = env.setup_plain(&env.repo.repo, &[]);
@@ -408,13 +386,30 @@ exit 1
     );
 
     // 4. --global 接上 codex 后，汇总如实说明 codex 需在 /hooks 手动信任。
+    assert!(!codex_log.exists());
     let rg = env.setup_plain(&env.repo.repo, &["--global"]);
     assert_eq!(rg.code, 0, "{} {}", rg.out, rg.err);
-    assert!(rg.out.contains("已接上 codex、claude"), "{}", rg.out);
-    assert!(rg.out.contains("/hooks"), "{}", rg.out);
     let chkg = env.setup_plain(&env.repo.repo, &["--check", "--global"]);
     assert_eq!(chkg.code, 0, "{} {}", chkg.out, chkg.err);
-    assert!(chkg.out.contains("/hooks"), "{}", chkg.out);
+    for output in [&rg.out, &chkg.out] {
+        let summary = output
+            .lines()
+            .find(|line| line.contains("宿主汇总："))
+            .unwrap();
+        assert!(summary.contains("已接上 claude、codex"), "{summary}");
+        assert!(
+            summary.contains("/hooks") && summary.contains("信任"),
+            "{summary}"
+        );
+    }
+    let single = env.setup(&["--check", "--host", "codex", "--global"]);
+    assert_eq!(single.code, 0, "{} {}", single.out, single.err);
+    assert_eq!(
+        single.json["host_summary"]["connected"],
+        serde_json::json!(["codex"])
+    );
+    assert_eq!(single.json["host_summary"]["codex_needs_trust"], true);
+    assert_eq!(fs::read_to_string(codex_log).unwrap().lines().count(), 2);
 }
 
 #[test]

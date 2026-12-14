@@ -1,5 +1,5 @@
-//! `aigit setup` + `aigit disk` 联动测试使用隔离的 `HOME`/`PATH`、真实的安装程序、底座和 Claude 适配器、
-//! 假的 `claude`（像真宿主一样只增删自己的键）与假的 `agy`，宿主插件包放在 `<root>/hosts/`。
+//! `aigit setup` + `aigit disk` 联动测试使用隔离的 `HOME`/`PATH`、真实的安装程序、底座和 Claude、Codex 适配器、
+//! 假的 `claude`、`agy` 和可发现但项目操作不得调用的 `codex`，宿主插件包放在 `<root>/hosts/`。
 
 use super::DISK;
 use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, write_exec};
@@ -57,6 +57,7 @@ fn cached_bins() -> &'static [(&'static str, PathBuf)] {
             ("aigit-setup", "aigit-setup"),
             ("aigit-agent", "aigit-agent"),
             ("aigit-host-claude", "aigit-agent-claude"),
+            ("aigit-host-codex", "aigit-agent-codex"),
         ]
         .into_iter()
         .map(|(package, bin)| (bin, build_bin(Path::new(DISK), package, bin)))
@@ -109,7 +110,7 @@ fn isolated_path(own: &Path) -> OsString {
 }
 
 /// 建一个已 `aigit init`、带 `.gitignore`（`.env`、`target/`）、PATH 上有真实
-/// `aigit`/`aigit-disk`/`aigit-setup`/`aigit-agent` 与假 `claude`/`agy` 的临时仓库。
+/// `aigit`/`aigit-disk`/`aigit-setup`/`aigit-agent` 与假 `claude`/`codex`/`agy` 的临时仓库。
 pub fn setup_lab(name: &str) -> TestRepo {
     let mut repo = TestRepo::new("aigit-disk-setup-it", name, DISK);
     repo.link_bin(&repo.aigit, "aigit");
@@ -126,13 +127,19 @@ pub fn setup_lab(name: &str) -> TestRepo {
             .to_string_lossy()
             .into_owned(),
     );
-    for host in ["claude", "agy"] {
+    repo.set_env("CODEX_HOME", repo.root.join(".codex").display().to_string());
+    repo.set_env("DSH_HOME", repo.root.join(".dsh").display().to_string());
+    for host in ["claude", "codex", "agy"] {
         copy_tree(
             &source_hosts_dir().join(host),
             &repo.root.join("hosts").join(host),
         );
     }
     write_exec(repo.bin_dir.join("claude"), FAKE_CLAUDE);
+    write_exec(
+        repo.bin_dir.join("codex"),
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/codex.calls\"\nexit 1\n",
+    );
     write_exec(repo.bin_dir.join("agy"), FAKE_AGY);
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.write(&repo.repo, ".gitignore", ".env\ntarget/\n");
@@ -146,6 +153,14 @@ pub fn setup_lab(name: &str) -> TestRepo {
 pub fn run_setup(repo: &TestRepo) -> RunOut {
     let out = repo.aigit_raw(&repo.repo, &["setup", "--only", "agent"], &[], None);
     assert_eq!(out.code, 0, "aigit setup failed: {} {}", out.out, out.err);
+    assert!(
+        !repo.root.join("codex.calls").exists(),
+        "项目 setup 调用了 Codex CLI"
+    );
+    assert!(
+        !repo.root.join(".codex").exists(),
+        "项目 setup 写入了 CODEX_HOME"
+    );
     out
 }
 

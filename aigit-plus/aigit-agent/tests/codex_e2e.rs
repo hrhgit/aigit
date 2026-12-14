@@ -6,33 +6,11 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
-fn run_codex_hook(log_path: &Path, reply: &Reply, args: &[&str], payload: &Value) -> Output {
-    let reply_json = serde_json::to_string(reply).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit-agent"))
-        .args(args)
-        .env("AIGIT_AGENT_LOG", log_path)
-        .env("AIGIT_AGENT_REPLY", &reply_json)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.stderr.is_empty());
-    out
+#[test]
+fn old_codex_hook_rejects_without_output_or_state_writes() {
+    common::assert_old_hook_rejected("codex");
 }
 
 #[test]
@@ -41,12 +19,10 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     let log_path = tmp.path().join("events.jsonl");
 
     // 1. PreToolUse (apply_patch) + Reply::Context
-    let pre_out = run_codex_hook(
+    let pre_out = common::replay_hook(
+        common::codex_bin(),
         &log_path,
-        &Reply::Context {
-            text: "src/lib.rs 与主干冲突".into(),
-        },
-        &["hook", "codex", "PreToolUse"],
+        Some("PreToolUse"),
         &json!({
             "session_id": "thr_e2e",
             "cwd": "/work/demo",
@@ -57,6 +33,9 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
                 "input": "*** Update File: src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
             }
         }),
+        &Reply::Context {
+            text: "src/lib.rs 与主干冲突".into(),
+        },
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&pre_out.stdout).unwrap(),
@@ -69,12 +48,10 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     );
 
     // 2. Stop + Reply::Continue
-    let stop_out = run_codex_hook(
+    let stop_out = common::replay_hook(
+        common::codex_bin(),
         &log_path,
-        &Reply::Continue {
-            reason: "请先解决主干冲突再结束".into(),
-        },
-        &["hook", "codex", "Stop"],
+        Some("Stop"),
         &json!({
             "session_id": "thr_e2e",
             "cwd": "/work/demo",
@@ -82,6 +59,9 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
             "stop_hook_active": false,
             "last_assistant_message": "All set."
         }),
+        &Reply::Continue {
+            reason: "请先解决主干冲突再结束".into(),
+        },
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&stop_out.stdout).unwrap(),
@@ -95,10 +75,10 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     let post_reply = Reply::Context {
         text: "已排队落地".into(),
     };
-    let post_out = run_codex_hook(
+    let post_out = common::replay_hook(
+        common::codex_bin(),
         &log_path,
-        &post_reply,
-        &["hook", "codex", "PostToolUse"],
+        Some("PostToolUse"),
         &json!({
             "session_id": "thr_e2e",
             "cwd": "/work/demo",
@@ -108,6 +88,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
             "tool_input": { "command": "cargo test" },
             "tool_response": { "exit_code": 0, "stdout": "ok", "stderr": "" }
         }),
+        &post_reply,
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&post_out.stdout).unwrap(),
@@ -120,15 +101,16 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     );
 
     // 4. SessionEnd is observed without carrying a reply.
-    let end_out = run_codex_hook(
+    let end_out = common::replay_hook(
+        common::codex_bin(),
         &log_path,
-        &post_reply,
-        &["hook", "codex"],
+        None,
         &json!({
             "session_id": "thr_e2e",
             "cwd": "/work/demo",
             "hook_event_name": "SessionEnd"
         }),
+        &post_reply,
     );
     assert!(end_out.stdout.is_empty());
 
@@ -258,6 +240,22 @@ fn query_app_server_hooks(codex_bin: &Path, home: &Path, codex_home: &Path, cwd:
     hooks_resp
 }
 
+const EVENTS: [(&str, &str); 8] = [
+    ("sessionStart", "SessionStart"),
+    ("userPromptSubmit", "UserPromptSubmit"),
+    ("preToolUse", "PreToolUse"),
+    ("postToolUse", "PostToolUse"),
+    ("subagentStop", "SubagentStop"),
+    ("stop", "Stop"),
+    ("interrupt", "Interrupt"),
+    ("sessionEnd", "SessionEnd"),
+];
+
+#[test]
+fn codex_package_has_one_adapter_command_per_event() {
+    common::assert_hook_commands("codex", EVENTS.map(|(_, event)| event));
+}
+
 fn assert_codex_plugin_hooks(hooks_resp: &Value) {
     let entry = &hooks_resp["result"]["data"][0];
     assert_eq!(
@@ -271,27 +269,19 @@ fn assert_codex_plugin_hooks(hooks_resp: &Value) {
         "unexpected hook warnings: {entry}"
     );
     let hooks = entry["hooks"].as_array().unwrap();
-    assert_eq!(hooks.len(), 8, "expected 8 plugin hooks, got: {hooks:?}");
-    for (event_name, expected_cmd) in [
-        ("sessionStart", "aigit-agent hook codex SessionStart"),
-        (
-            "userPromptSubmit",
-            "aigit-agent hook codex UserPromptSubmit",
-        ),
-        ("preToolUse", "aigit-agent hook codex PreToolUse"),
-        ("postToolUse", "aigit-agent hook codex PostToolUse"),
-        ("subagentStop", "aigit-agent hook codex SubagentStop"),
-        ("stop", "aigit-agent hook codex Stop"),
-        ("interrupt", "aigit-agent hook codex Interrupt"),
-        ("sessionEnd", "aigit-agent hook codex SessionEnd"),
-    ] {
+    assert_eq!(
+        hooks.len(),
+        EVENTS.len(),
+        "expected 8 plugin hooks, got: {hooks:?}"
+    );
+    for (event_name, event) in EVENTS {
         let found = hooks
             .iter()
             .find(|h| h["eventName"] == event_name)
             .unwrap_or_else(|| panic!("missing {event_name} in {hooks:?}"));
         assert_eq!(found["source"], "plugin");
         assert_eq!(found["pluginId"], "aigit-agent@aigit");
-        assert_eq!(found["command"], expected_cmd);
+        assert_eq!(found["command"], format!("aigit-agent-codex hook {event}"));
         assert_eq!(found["enabled"], true);
         assert_eq!(found["isManaged"], false);
         assert_eq!(found["trustStatus"], "untrusted");

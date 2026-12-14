@@ -88,11 +88,11 @@ fn write_output(out: Output, receipt: Option<Receipt>) -> i32 {
 }
 
 /// Report diagnostics on stderr and return the host's normal no-op on errors.
-/// Hook-name conflicts between CLI and payload fail with usage exit code 2.
+/// Unknown hosts and conflicting hook names fail with usage exit code 2.
 fn hook(args: &[String]) -> i32 {
     let Some(host) = args.first().and_then(|name| hosts::by_name(name)) else {
-        eprintln!("aigit-agent: unknown host");
-        return 0;
+        eprintln!("aigit-agent: unknown host，请检查宿主名称或改用宿主包提供的 hook 入口");
+        return 2;
     };
     let hook_name = args.get(1).map(String::as_str);
     let mut raw = Vec::new();

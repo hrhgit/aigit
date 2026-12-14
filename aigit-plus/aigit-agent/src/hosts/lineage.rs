@@ -8,35 +8,6 @@ use std::path::Path;
 const MAX_AGY_MESSAGES: usize = 256;
 
 #[derive(Deserialize)]
-struct CodexSessionMeta {
-    #[serde(rename = "type")]
-    kind: String,
-    payload: CodexMetaPayload,
-}
-
-#[derive(Deserialize)]
-struct CodexMetaPayload {
-    id: String,
-    source: CodexSource,
-}
-
-#[derive(Deserialize)]
-struct CodexSource {
-    subagent: CodexSubagent,
-}
-
-#[derive(Deserialize)]
-struct CodexSubagent {
-    thread_spawn: CodexThreadSpawn,
-}
-
-#[derive(Deserialize)]
-struct CodexThreadSpawn {
-    parent_thread_id: String,
-    depth: u64,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgyMessage {
     sender: String,
@@ -72,27 +43,6 @@ fn valid_parent_id<'a>(raw: Option<&'a str>, self_id: &str) -> Option<&'a str> {
 fn apply_lineage(actor: &mut Subagent, parent: &str, parent_is_root: bool) {
     actor.parent_is_root = parent_is_root;
     actor.parent = (!parent_is_root).then(|| parent.to_owned());
-}
-
-pub(super) fn codex(actor: &mut Subagent, payload: &Value, end: bool) -> Option<()> {
-    let id = valid_id(actor.id.as_deref())?;
-    let path = payload[if end {
-        "agent_transcript_path"
-    } else {
-        "transcript_path"
-    }]
-    .as_str()?;
-    let header: CodexSessionMeta = read_json(Path::new(path), true)?;
-    if header.kind != "session_meta" || header.payload.id != id {
-        return None;
-    }
-    let spawn = header.payload.source.subagent.thread_spawn;
-    if spawn.depth == 0 {
-        return None;
-    }
-    let parent = valid_parent_id(Some(spawn.parent_thread_id.as_str()), id)?;
-    apply_lineage(actor, parent, spawn.depth == 1);
-    Some(())
 }
 
 pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
@@ -299,45 +249,6 @@ mod tests {
             assert_eq!(agy(&mut sub, &payload), Some(()), "tool {tool_name}");
             assert!(!sub.parent_is_root);
             assert_eq!(sub.parent.as_deref(), Some(parent_id));
-        }
-    }
-
-    #[test]
-    fn codex_only_accepts_a_consistent_header_for_the_child() {
-        let tmp = TestTempDir::new("lineage-codex");
-        let path = tmp.path().join("child.jsonl");
-        let payload = json!({"transcript_path":path,"agent_transcript_path":path});
-        let mut child = actor("child".into(), None, false);
-        for (parent, depth) in [
-            ("child", "2"),
-            ("  ", "2"),
-            ("parent", "0"),
-            ("parent", "null"),
-            ("parent", "-1"),
-            ("parent", r#""1""#),
-            ("parent", r#"1,"depth":2"#),
-            ("parent", "2"),
-            ("main", "1"),
-        ] {
-            let mut header =
-                json!({"type":"session_meta","payload":{"id":"child","source":{"subagent":{
-                    "thread_spawn":{"parent_thread_id":parent,"depth":"DEPTH"}
-                }}}})
-                .to_string();
-            header = header.replace(r#""DEPTH""#, depth);
-            fs::write(&path, format!("{header}\nignored\n")).unwrap();
-            let ok = codex(&mut child, &payload, depth == "1");
-            if parent == "main" {
-                assert!(ok.is_some() && child.parent_is_root && child.parent.is_none());
-            } else if parent == "parent" && depth == "2" {
-                assert!(ok.is_some() && !child.parent_is_root);
-                assert_eq!(child.parent.as_deref(), Some("parent"));
-            } else {
-                assert!(
-                    ok.is_none() && child.parent.is_none() && !child.parent_is_root,
-                    "{header}"
-                );
-            }
         }
     }
 

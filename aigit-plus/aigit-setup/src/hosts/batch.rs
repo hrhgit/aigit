@@ -3,7 +3,7 @@
 //! - 内置宿主的全局探测并行执行，各目录的项目级检查用 `map_parallel`（复用 `aigit-plugin-kit`
 //!   并发原语，默认上限 8）并行执行并严格保持原有顺序。
 
-use super::{Host, HostInspection, agy, codex, dsh, find_package};
+use super::{Host, HostInspection, agy, dsh, find_package};
 use crate::parallel::map_parallel;
 use crate::platform;
 use std::path::{Path, PathBuf};
@@ -58,7 +58,6 @@ pub fn scan_host(
     };
     let check_dirs = include_dirs && host.supports_project() && !workdirs.is_empty();
     match host {
-        Host::Claude => None,
         Host::Agy => {
             let global = agy::AgyGlobal::probe(program, package, searched_packages, primary_dir);
             if check_dirs {
@@ -73,13 +72,6 @@ pub fn scan_host(
                 })
             }
         }
-        Host::Codex => {
-            let single = codex::inspect(program, package, searched_packages, primary_dir);
-            Some(HostProbed {
-                single,
-                per_dir: Vec::new(),
-            })
-        }
         Host::Dsh => {
             let single = dsh::inspect(program, package, searched_packages, dsh_profiles);
             Some(HostProbed {
@@ -87,6 +79,7 @@ pub fn scan_host(
                 per_dir: Vec::new(),
             })
         }
+        _ => None,
     }
 }
 

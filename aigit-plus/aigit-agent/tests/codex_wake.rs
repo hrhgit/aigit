@@ -1,6 +1,8 @@
 //! Integration tests for waking an idle Codex session via `codex queue`.
 
 mod common;
+#[path = "codex_wake/timeout.rs"]
+mod timeout;
 
 use common::Scene;
 use serde_json::{Value, json};
@@ -351,6 +353,7 @@ fn nonzero_codex_exit_records_stderr_reason_and_keeps_word() {
     assert!(why.contains("Error: failed to load configuration"), "{why}");
     assert!(why.contains("caused by: bad config.toml"), "{why}");
     assert!(!why.contains("third line ignored"), "{why}");
+    assert_eq!(st["held"][0]["wake_unconfirmed"], false, "{st}");
     assert!(st["idle"].is_u64(), "idle stays set on failure: {st}");
     assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
 }

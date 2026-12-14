@@ -17,7 +17,7 @@
 git -C "$REPO" config --local aigit-agent.host.demo.path /abs/path/to/aigit-agent-demo
 ```
 
-- **宿主名**匹配 `[a-z][a-z0-9-]{0,47}`。内置名 `codex`、`agy`、`dsh` 保留。`aigit-agent hosts --json` 与 `--emit-matchers` 只列内置宿主。`claude` 通过 `aigit-agent.host.claude.path` 登记，检查时用 `aigit setup --host claude --check`。
+- **宿主名**匹配 `[a-z][a-z0-9-]{0,47}`。内置名 `agy`、`dsh` 保留。`aigit-agent hosts --json` 与 `--emit-matchers` 只列内置宿主。`claude` 和 `codex` 通过 `aigit-agent.host.<id>.path` 登记。检查单家可用 `aigit setup --host claude --check` 或 `aigit setup --global --host codex --check`。
 - **路径约束**：单宿主只允许一个值，须为 UTF-8、存在的常规可执行文件绝对路径；重复、缺失、目录或不可执行均报错。
 - **装卸与接入**：首次建中心并接入用 `aigit -C "$REPO" setup --only agent`；仅操作单家（不动中心、插件与其他宿主）用 `aigit -C "$REPO" setup --host demo [--dry-run|--check|--remove] [--global]`；`aigit connect` 新接目录时自动对该目录批量 `install`。
 - **适配器 `setup` 子命令**：底座以仓库为工作目录直接启动 `<program> setup`（无额外参数），stdin 一行 JSON + EOF，stdout 一行 JSON，限时 **5 秒**（超时杀进程组），帧上限 **4 MiB**。执行 `install`/`remove` 前底座先跑只读 `plan`/`remove_plan`，复核登记路径与 `file_stamp`（OS 文件身份、大小、mtime），执行后复核 `scopes`、`wake`（`can_wake` 与 `checks_idle` 均须显式布尔值）与每目录 `installed`。明细见 [host-setup.md](host-setup.md)。

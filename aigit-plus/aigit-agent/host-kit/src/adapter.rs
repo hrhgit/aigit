@@ -1,0 +1,120 @@
+//! Common command-line entry point for standalone native host adapters.
+
+use crate::{
+    client,
+    contract::{CONTRACT_VERSION, Host, Output, WakeCall},
+    frame, native, replay,
+    wire::{WakeRequest, WakeResponse},
+};
+use aigit_plugin_kit::platform;
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn hook(host: &dyn Host, raw_hook: Option<&str>, raw: &[u8]) -> Result<i32, String> {
+    let event = match native::parse(host, raw_hook, raw, !replay::active()) {
+        Ok(event) => event,
+        Err(Output {
+            code,
+            stdout,
+            stderr,
+        }) => {
+            io::stdout()
+                .write_all(stdout.as_bytes())
+                .map_err(|e| e.to_string())?;
+            eprint!("{stderr}");
+            return Ok(code);
+        }
+    };
+    if let Some(reply) = replay::observe(&event) {
+        let output = host.render(&event, &reply);
+        io::stdout()
+            .write_all(output.stdout.as_bytes())
+            .map_err(|err| err.to_string())?;
+        eprint!("{}", output.stderr);
+        return Ok(output.code);
+    }
+    let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
+    let root = event.cwd.as_deref().unwrap_or(&cwd);
+    if crate::hook_repository(root, &event).is_none() {
+        return Ok(0);
+    }
+    let program = platform::invoked_exe().map_err(|e| e.to_string())?;
+    let base = match std::env::var_os("AIGIT_AGENT_BIN") {
+        Some(path) => PathBuf::from(path),
+        None => program
+            .parent()
+            .and_then(|p| platform::find_in_dir(p, "aigit-agent"))
+            .ok_or("请用 AIGIT_AGENT_BIN 指定配套的底座程序")?,
+    };
+    if !base.is_absolute() {
+        return Err("AIGIT_AGENT_BIN 需要绝对路径".into());
+    }
+    let mut command = Command::new(base);
+    if let Some(dir) = &event.cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
+        .args(["host", "hook", host.name()])
+        .arg(program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动底座失败：{e}"))?;
+    let result = client::exchange(
+        host,
+        host.name(),
+        &event,
+        &mut BufReader::new(child.stdout.take().unwrap()),
+        &mut child.stdin.take().unwrap(),
+        &mut io::stdout().lock(),
+    );
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let code = result?;
+    if !status.success() {
+        return Err(format!("底座异常退出：{status}"));
+    }
+    Ok(code)
+}
+
+fn wake(host: &dyn Host) -> Result<i32, String> {
+    let request: WakeRequest = frame::read_line(&mut io::stdin().lock(), "读取叫醒请求")?;
+    if request.version != CONTRACT_VERSION || request.id != host.name() {
+        return Err("叫醒请求的宿主名或版本不匹配".into());
+    }
+    let call = WakeCall {
+        session: &request.session,
+        dir: &request.dir,
+        data: Path::new(""),
+        token: None,
+        address: request.address.as_deref(),
+        text: &request.text,
+    };
+    let result = host.wake(&call);
+    frame::send(
+        &mut io::stdout().lock(),
+        &WakeResponse::new(host.name(), result),
+    )?;
+    Ok(0)
+}
+
+/// Run a standalone native adapter using the common hook, wake, replay, and
+/// setup command handling.
+pub fn run(host: &dyn Host, setup: fn() -> Result<i32, String>) -> Result<i32, String> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("setup") if args.len() == 1 => setup(),
+        Some("hook") if args.len() <= 2 => {
+            let mut raw = Vec::new();
+            io::stdin()
+                .read_to_end(&mut raw)
+                .map_err(|e| e.to_string())?;
+            hook(host, args.get(1).map(String::as_str), &raw)
+        }
+        Some("wake") if args.len() == 1 => wake(host),
+        _ => Err(format!(
+            "用法：aigit-agent-{} hook [事件] | setup | wake",
+            host.name()
+        )),
+    }
+}

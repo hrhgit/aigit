@@ -30,7 +30,7 @@ DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-
 OLD_VER = "0.2.9"
 CUR_VER = "0.3.0"
 BASE_BINS = (
-    "aigit", "aigit-agent", "aigit-agent-claude", "aigit-bigfile", "aigit-crosscheck",
+    "aigit", "aigit-agent", "aigit-agent-claude", "aigit-agent-codex", "aigit-bigfile", "aigit-crosscheck",
     "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-setup", "aigit-test",
 )
 EXTRA_CUR_BIN = "aigit-web"
@@ -131,6 +131,25 @@ def build_sandbox(root: Path) -> tuple[Path, Path, Path, Path, dict[str, str]]:
     return home, prefix, releases, sysbin, env
 
 
+def check_codex_package(package_dir: Path) -> None:
+    program = package_dir / "bin" / "aigit-agent-codex"
+    check(program.is_file() and os.access(program, os.X_OK), f"缺少可执行程序 {program}")
+    template = package_dir / "hosts/codex"
+    for name in (".codex-plugin/plugin.json", ".agents/plugins/marketplace.json", "hooks/hooks.json"):
+        check((template / name).is_file(), f"安装包缺少 hosts/codex/{name}")
+    hooks = json.loads((template / "hooks/hooks.json").read_text(encoding="utf-8"))
+    expected = {
+        "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+        "SubagentStop", "Stop", "Interrupt", "SessionEnd",
+    }
+    check(set(hooks.get("hooks", {})) == expected, f"Codex hook 事件不完整：{hooks}")
+    for event, groups in hooks["hooks"].items():
+        check(len(groups) == 1 and len(groups[0].get("hooks", [])) == 1, f"Codex hook 重复或缺失：{event}")
+        hook = groups[0]["hooks"][0]
+        check(hook.get("type") == "command" and hook.get("command") == f"aigit-agent-codex hook {event}",
+              f"Codex hook 路径不符：{event} -> {hook}")
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -217,10 +236,12 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     check(not (home / ".bashrc").exists() and not (home / ".profile").exists(), "--no-modify-path 不应改写启动文件")
     for h in ("agy", "claude", "codex", "dsh"):
         check((prefix / "current" / "hosts" / h).is_dir(), f"安装包缺少 hosts/{h}")
+    check_codex_package(prefix / "current")
 
     run(["sh", str(INSTALL_SH), "--install-dir", str(prefix)], root, base_env)
     check(os.readlink(prefix / "current") == CUR_VER, "无参重跑应按 SemVer 升级到 0.3.0")
     check((prefix / "current" / "bin" / EXTRA_CUR_BIN).is_file(), "升级到 0.3.0 后应出现 aigit-web")
+    check_codex_package(prefix / "current")
     bin_marker = str(prefix / "current" / "bin")
     for rc in (home / ".bashrc", home / ".profile"):
         lines = [ln for ln in rc.read_text(encoding="utf-8").splitlines() if bin_marker in ln]
@@ -418,14 +439,63 @@ else:
     sys.exit(1)
 """, encoding="utf-8")
     claude.chmod(0o755)
+    codex = fakehost / "codex"
+    shutil.copyfile(REPO_ROOT / "aigit-plus/aigit-setup/tests/common/codex.py", codex)
+    codex.chmod(0o755)
     agy = fakehost / "agy"
     agy.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
     agy.chmod(0o755)
     check(expected_hosts_dir.is_dir(), f"缺少安装包宿主目录：{expected_hosts_dir}")
 
 
+def check_codex_setup(repo: Path, package: Path, env: dict[str, str], log: Path) -> None:
+    home = Path(env["CODEX_HOME"])
+    market = home / "aigit-marketplace"
+    key = ["git", "config", "--local", "--get", "aigit-agent.host.codex.path"]
+    setup = ["aigit", "setup", "--host", "codex", "--global", "--json"]
+    run_json([*setup, "--dry-run"], repo, env)
+    check(run(key, repo, env, ok=False).returncode == 1, "项目接入或全局预演提前登记了 Codex")
+    check(not log.exists() and not home.exists(), "项目接入、新目录或预演调用了 Codex 或写入了全局目录")
+
+    run_json(setup, repo, env)
+    registered = run(key, repo, env).stdout.strip()
+    adapter = package / "bin/aigit-agent-codex"
+    check(Path(registered).is_absolute() and adapter.samefile(registered), f"Codex 登记程序不符：{registered}")
+    template = package / "hosts/codex"
+    manifest = json.loads((template / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    cache = home / "plugins/cache/aigit/aigit-agent" / manifest["version"]
+    expected = json.loads((template / "hooks/hooks.json").read_text(encoding="utf-8"))
+    for directory in (market, cache):
+        for name in (".codex-plugin/plugin.json", ".agents/plugins/marketplace.json"):
+            file = directory / name
+            check(file.is_file() and file.read_bytes() == (template / name).read_bytes(), f"Codex 清单不符：{file}")
+        installed = json.loads((directory / "hooks/hooks.json").read_text(encoding="utf-8"))
+        for event, groups in installed["hooks"].items():
+            hook = groups[0]["hooks"][0]
+            check(shlex.split(hook["command"]) == [registered, "hook", event], f"{event} 未调用登记程序：{hook}")
+            hook["command"] = f"aigit-agent-codex hook {event}"
+        check(installed == expected, f"Codex 事件或过滤规则与安装包不符：{directory}")
+
+    _, report = run_json([*setup, "--check"], repo, env)
+    hosts = [h for h in report["hosts"] if h["name"] == "codex"]
+    check(len(hosts) == 1 and hosts[0]["installed"] and hosts[0]["scope"] == "global"
+          and hosts[0]["supports_project"] is False, f"Codex 接入范围不符：{hosts}")
+    run_json([*setup, "--remove", "--dry-run"], repo, env)
+    run_json([*setup, "--remove"], repo, env)
+    check(not market.exists() and not cache.exists(), "全局卸载后仍有 Codex 市场或缓存")
+    calls = log.read_text(encoding="utf-8").splitlines()
+    check(calls == [
+        f"plugin marketplace add {market}",
+        "plugin add aigit-agent@aigit --json",
+        "plugin remove aigit-agent@aigit --json",
+        "plugin marketplace remove aigit",
+    ], f"Codex 调用多余或缺失：{calls}")
+
+
 def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, base_env: dict[str, str]) -> None:
-    fakehost, mp_log = root / "fakehost", root / "claude-marketplace.log"
+    # The shared Codex fixture expects <home>/bin/codex and records calls under <home>.
+    home = Path(base_env["HOME"])
+    fakehost, mp_log = home / "bin", root / "claude-marketplace.log"
     write_offline_mock_hosts(fakehost, prefix / "current" / "hosts", mp_log)
     host_env = dict(base_env, PATH=f"{prefix / 'current' / 'bin'}{os.pathsep}{fakehost}{os.pathsep}{sysbin}")
     repo, wt_pure, wt_edited = root / "repo-hosts", root / "wt-pure", root / "wt-edited"
@@ -433,6 +503,11 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
 
     _, ins = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, host_env)
     check(ins.get("ok") is True, f"隔离假宿主下 setup 失败：{ins}")
+    _, report = run_json(["aigit", "setup", "--check", "--json"], repo, host_env)
+    codex = [h for h in report["hosts"] if h["name"] == "codex"]
+    check(len(codex) == 1 and codex[0]["ok"] and codex[0]["installed"] is False
+          and codex[0]["supports_project"] is False and "--global" in (codex[0].get("note") or ""),
+          f"项目检查应提示 Codex 仅支持全局安装：{codex}")
     used_mp = Path(mp_log.read_text(encoding="utf-8").strip())
     want_mp = Path(host_env["CLAUDE_CONFIG_DIR"]) / "aigit-marketplace"
     check(used_mp == want_mp, f"Claude 市场路径不符，实际 {used_mp}，期望 {want_mp}")
@@ -486,9 +561,14 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
         check(by_real["wt-edited"]["verdict"] == "keep" and wt_edited.exists(), f"手改配置实跑应保留：{by_real['wt-edited']}")
         check((wt_edited / ".claude" / "settings.json").read_text(encoding="utf-8") == mixed, "prune 不得改动或删掉手编配置")
 
+    codex_log = home / "codex.log"
+    check_codex_setup(repo, prefix / "current", host_env, codex_log)
+    calls = codex_log.read_bytes()
+
     # 卸载：保留手编配置里的用户键和用户文件，清理从零创建的纯生成物
     _, rm = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--json"], repo, host_env)
     check(rm.get("ok") is True, f"repo-hosts setup --remove 失败：{rm}")
+    check(codex_log.read_bytes() == calls, "项目卸载调用了全局 Codex CLI")
     after_cfg = json.loads((wt_edited / ".claude" / "settings.json").read_text(encoding="utf-8"))
     check(after_cfg.get("permissions") == {"allow": ["Bash(ls)"]}, f"卸载后手编配置用户键丢失：{after_cfg}")
     check("aigit-agent@aigit" not in after_cfg.get("enabledPlugins", {}), f"卸载应去掉插件键：{after_cfg}")

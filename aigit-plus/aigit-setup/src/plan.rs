@@ -190,7 +190,7 @@ fn attach_post_notices(
             );
         }
         let mut summary = notices::summarize_hosts_from_scan(host_scan, workdirs, global);
-        crate::check_extra::add_steps_to_summary(&report.steps, &mut summary);
+        crate::check_extra::add_steps_to_summary(&report.steps, &mut summary, global);
         report.host_summary = Some(summary);
     }
     if (opts.remote.is_some() || opts.machine_name.is_some()) && report.ok {

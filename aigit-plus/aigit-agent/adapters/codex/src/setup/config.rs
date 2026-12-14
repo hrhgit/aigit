@@ -1,0 +1,207 @@
+//! Read Codex's local files directly. A preview must not start Codex or create its home.
+
+use super::PLUGIN_ID;
+use super::package::{self, Package, SOURCE};
+use aigit_plugin_kit::platform;
+use serde_json::Value;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use toml_edit::{Document, Item, TableLike};
+
+pub(super) fn home() -> Result<PathBuf, String> {
+    let raw = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| platform::home_dir().map(|dir| dir.join(".codex")))
+        .filter(|dir| dir.is_absolute() && dir.to_str().is_some())
+        .ok_or("请为 CODEX_HOME 指定 UTF-8 绝对路径")?;
+    // Codex records a normalized source. Check each prefix before folding `..`
+    // so a link cannot silently redirect the operation to a different home.
+    let mut home = PathBuf::new();
+    for part in raw.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !home.pop() {
+                    return Err("CODEX_HOME 超出根目录，请核对路径".into());
+                }
+            }
+            Component::Normal(name) => {
+                home.push(name);
+                package::directory(&home)?;
+            }
+            _ => home.push(part),
+        }
+    }
+    Ok(home)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum State {
+    Absent,
+    Package,
+    Market,
+    Partial,
+    Installed,
+}
+
+pub(super) fn inspect(home: &Path, package: &Package, target: &State) -> Result<State, String> {
+    if !package::directory(home)? {
+        return Ok(State::Absent);
+    }
+    let source = home.join(SOURCE);
+    let config = read_config(home)?;
+    let root = config.as_item();
+    if *target == State::Installed
+        && let Some(features) = table(root, "features")?
+    {
+        for name in ["plugins", "hooks"] {
+            if let Some(value) = features.get(name)
+                && value.as_bool() != Some(true)
+            {
+                return Err(format!(
+                    "Codex 的 features.{name} 未启用，请核对 config.toml"
+                ));
+            }
+        }
+    }
+    let market = table(root, "marketplaces")?.and_then(|m| m.get("aigit"));
+    let plugins = table(root, "plugins")?;
+    if let Some(plugins) = plugins {
+        for (id, _) in plugins.iter() {
+            if id != PLUGIN_ID
+                && (id == "aigit-agent" || id.starts_with("aigit-agent@") || id.ends_with("@aigit"))
+            {
+                return Err(format!(
+                    "Codex 同名插件或市场已被 {id} 使用，请核对 config.toml 中的来源"
+                ));
+            }
+        }
+    }
+    let plugin = plugins.and_then(|p| p.get(PLUGIN_ID));
+    if let Some(market) = market {
+        let local = market.get("source_type").and_then(Item::as_str) == Some("local");
+        let path = market.get("source").and_then(Item::as_str);
+        if !local
+            || path != source.to_str()
+            || !market.as_table_like().is_some_and(|m| m.len() == 2)
+        {
+            return Err(format!(
+                "保留同名 aigit 市场，请核对 config.toml 中的来源，预期 {}",
+                source.display()
+            ));
+        }
+    }
+    if let Some(plugin) = plugin {
+        if plugin.get("enabled").and_then(Item::as_bool) == Some(false) {
+            return Err(format!("用户已停用 {PLUGIN_ID}，请先核对 Codex 配置"));
+        }
+        if plugin.get("enabled").and_then(Item::as_bool) != Some(true)
+            || !plugin.as_table_like().is_some_and(|p| p.len() == 1)
+        {
+            return Err(format!("保留自定义的 {PLUGIN_ID} 配置，请核对 config.toml"));
+        }
+    }
+    let present = package.verify(&source)?;
+    let cached = package.cached(home)?;
+    match (present, market.is_some(), plugin.is_some(), cached) {
+        (false, false, false, false) => Ok(State::Absent),
+        (true, false, false, false) => Ok(State::Package),
+        (true, true, false, false) => Ok(State::Market),
+        (true, true, true, true) => Ok(State::Installed),
+        // The CLI updates the cache and enabled key separately. Repeating add/remove
+        // is safe here because the market and every remaining file have matched.
+        (true, true, _, _) => Ok(State::Partial),
+        _ => Err(format!(
+            "Codex 市场、插件登记和缓存不一致，保留现场，请核对 {}",
+            home.display()
+        )),
+    }
+}
+
+fn table<'a>(root: &'a Item, name: &str) -> Result<Option<&'a dyn TableLike>, String> {
+    root.get(name)
+        .map(|item| {
+            item.as_table_like()
+                .ok_or_else(|| format!("请核对 Codex config.toml 中的 {name} 配置"))
+        })
+        .transpose()
+}
+
+fn read(path: &Path) -> Result<Option<String>, String> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| format!("读取 {} 失败：{e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err(format!("保留链接或异常配置，请核对 {}", path.display())),
+    }
+}
+
+fn read_config(home: &Path) -> Result<Document<String>, String> {
+    let path = home.join("config.toml");
+    let config = Document::parse(read(&path)?.unwrap_or_default())
+        .map_err(|_| format!("无法解析 {}，请检查 TOML", path.display()))?;
+    if let Some(hooks) = table(config.as_item(), "hooks")?
+        && hooks
+            .iter()
+            .any(|(key, item)| key != "state" && has_entry(item))
+    {
+        return Err(duplicate(&path));
+    }
+    let path = home.join("hooks.json");
+    if let Some(text) = read(&path)? {
+        let hooks: Value = serde_json::from_str(&text)
+            .map_err(|_| format!("无法解析 {}，请检查 JSON", path.display()))?;
+        if json_entry(&hooks) {
+            return Err(duplicate(&path));
+        }
+    }
+    Ok(config)
+}
+
+fn duplicate(path: &Path) -> String {
+    format!(
+        "{} 中已有 aigit 的 Codex hook，请先核对并清理旧入口或重复命令",
+        path.display()
+    )
+}
+
+fn is_entry(command: &str) -> bool {
+    let words = command
+        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '/' | '\\'))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    words.windows(2).any(|pair| {
+        matches!(
+            pair,
+            ["aigit-agent-codex" | "aigit-agent-codex.exe", "hook"]
+        )
+    }) || words
+        .windows(3)
+        .any(|args| matches!(args, ["aigit-agent" | "aigit-agent.exe", "hook", "codex"]))
+        || words
+            .windows(4)
+            .any(|args| matches!(args, ["aigit" | "aigit.exe", "agent", "hook", "codex"]))
+}
+
+fn json_entry(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            key == "command" && value.as_str().is_some_and(is_entry) || json_entry(value)
+        }),
+        Value::Array(entries) => entries.iter().any(json_entry),
+        _ => false,
+    }
+}
+
+fn has_entry(item: &Item) -> bool {
+    if let Some(table) = item.as_table_like() {
+        table.iter().any(|(key, value)| {
+            key == "command" && value.as_str().is_some_and(is_entry) || has_entry(value)
+        })
+    } else {
+        (0..).map_while(|n| item.get(n)).any(has_entry)
+    }
+}

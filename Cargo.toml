@@ -5,6 +5,7 @@ members = [
     "aigit-plus/aigit-agent",
     "aigit-plus/aigit-agent/host-kit",
     "aigit-plus/aigit-agent/adapters/claude",
+    "aigit-plus/aigit-agent/adapters/codex",
     "aigit-plus/aigit-bigfile",
     "aigit-plus/aigit-crosscheck",
     "aigit-plus/aigit-disk",

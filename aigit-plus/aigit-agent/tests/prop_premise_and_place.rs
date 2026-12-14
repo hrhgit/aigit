@@ -5,7 +5,7 @@
 //! - `aigit_agent::core::area::{Kind, is_new_area, kind, parent}`
 //! - `aigit_agent::core::state::DirState`（`behind`、`awaits`、`confirm`、`checking`）
 //! - `aigit_agent::core::delivery::note::{Note, TELL}`
-//! - `aigit_agent::hosts::all`
+//! - `common::native_hosts`
 
 mod common;
 
@@ -13,7 +13,6 @@ use aigit_agent::core::area::{Kind, is_new_area, kind, parent};
 use aigit_agent::core::delivery::note::{Note, TELL};
 use aigit_agent::core::delivery::premise::Wait;
 use aigit_agent::core::state::DirState;
-use aigit_agent::hosts;
 use common::{Scene, tell, undelivered, wait_caught_up, wait_dir_caught_up};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -229,7 +228,7 @@ proptest! {
         payload in arb_json_value(),
         hook_name in prop::option::of("[A-Za-z_]{0,16}"),
     ) {
-        for host in hosts::all() {
+        for host in common::native_hosts() {
             let parsed = host.parse(hook_name.as_deref(), &payload);
             if let Ok(Some(ev)) = parsed {
                 let out = host.render(&ev, &aigit_agent::contract::Reply::Nothing);

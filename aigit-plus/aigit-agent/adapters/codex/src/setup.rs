@@ -1,0 +1,204 @@
+//! Codex v1 global setup. The native CLI owns mutations of its configuration.
+
+mod config;
+mod package;
+
+use aigit_host_codex::Codex;
+use aigit_host_kit::{
+    contract::Host,
+    setup::{self, Op, Report, Request, Scope},
+};
+use aigit_plugin_kit::{fsutil, platform};
+use config::State;
+use package::{CACHE, Package, SOURCE};
+use serde_json::json;
+use std::fs::{File, TryLockError};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+const PLUGIN_ID: &str = "aigit-agent@aigit";
+const TRUST: &str =
+    "请在 Codex 的 /hooks 或 Settings → Hooks 审阅并信任 aigit-agent@aigit 的八条命令";
+const LOCK: &str = "aigit-marketplace.lock";
+const BUSY: &str = "其他仓库正在装卸 Codex，请稍后重试";
+
+pub(super) fn run() -> Result<i32, String> {
+    setup::run(&Codex, "Codex", &[Scope::Global], execute)
+}
+
+fn execute(request: &Request) -> Result<Report, String> {
+    let cli = platform::on_path(Codex.name()).ok_or("找不到 Codex CLI，请检查 PATH")?;
+    let home = config::home()?;
+    let package = Package::new(&request.program)?;
+    let removing = request.removing();
+    let target = if removing {
+        State::Absent
+    } else {
+        State::Installed
+    };
+    let (state, changed) = reconcile(request, &cli, &home, &package, target)?;
+    let installed = state == State::Installed;
+    if request.dirs.is_empty() && request.op == Op::Check && !installed {
+        return Err("Codex 尚未接入，请使用 --global 安装".into());
+    }
+    let note = if installed {
+        "已全局接入"
+    } else {
+        "未接入"
+    };
+    let message = if installed && !removing {
+        format!("Codex {note}。{TRUST}")
+    } else if request.op == Op::Plan {
+        format!("Codex {note}。安装后{TRUST}")
+    } else {
+        format!("Codex {note}")
+    };
+    let items: Vec<_> = request
+        .dirs
+        .iter()
+        .map(|dir| {
+            json!({
+                "dir":dir, "installed":installed, "changed":changed, "message":note
+            })
+        })
+        .collect();
+    let affects = ["config.toml", SOURCE, CACHE, LOCK]
+        .iter()
+        .map(|path| home.join(path).display().to_string())
+        .collect();
+    Ok(Report {
+        message,
+        items,
+        affects,
+    })
+}
+
+fn lock_exists(path: &Path) -> Result<bool, String> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        _ => Err(format!("Codex 市场锁路径异常，请核对 {}", path.display())),
+    }
+}
+
+// A preview may share an existing lock, but must never create it or its parent.
+fn read_lock(path: &Path) -> Result<File, String> {
+    let error = |e| format!("无法读取 Codex 市场锁 {}：{e}", path.display());
+    let file = File::open(path).map_err(error)?;
+    match file.try_lock_shared() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Err(BUSY.into()),
+        Err(TryLockError::Error(e)) => return Err(error(e)),
+    }
+    if !platform::same_inode(&file, path).map_err(error)? {
+        return Err("Codex 市场锁已被替换，请重试".into());
+    }
+    Ok(file)
+}
+
+fn reconcile(
+    request: &Request,
+    cli: &Path,
+    home: &Path,
+    package: &Package,
+    target: State,
+) -> Result<(State, bool), String> {
+    let path = home.join(LOCK);
+    let inspect = || config::inspect(home, package, &target);
+    let changed = |state: &State| request.op != Op::Check && *state != target;
+    // The lock is persistent. If a first writer appeared during an unlocked
+    // inspection, discard even a failed read and inspect again under its lock.
+    if !lock_exists(&path)? {
+        let initial = inspect();
+        if !lock_exists(&path)? {
+            let state = initial?;
+            let change = changed(&state);
+            if !request.writes() || !change {
+                return Ok((state, change));
+            }
+        }
+    }
+    if !request.writes() {
+        let _guard = read_lock(&path)?;
+        let state = inspect()?;
+        let change = changed(&state);
+        return Ok((state, change));
+    }
+    let _guard = fsutil::try_lock_exclusive_checked_within(&path, Duration::from_secs(2))
+        .map_err(|e| format!("无法锁定 Codex 市场：{e}"))?
+        .ok_or(BUSY)?;
+    let state = inspect()?;
+    let change = changed(&state);
+    Ok((apply(cli, home, package, state, target)?, change))
+}
+
+fn apply(
+    cli: &Path,
+    home: &Path,
+    package: &Package,
+    mut state: State,
+    target: State,
+) -> Result<State, String> {
+    let source = home.join(SOURCE);
+    let plugin = |args: &[&str]| {
+        let output = Command::new(cli)
+            .current_dir(home)
+            .env("CODEX_HOME", home)
+            .arg("plugin")
+            .args(args)
+            .output()
+            .map_err(|e| format!("启动 codex plugin 失败：{e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "codex plugin {} 失败（{}），请核对 {} 后重试",
+                args.join(" "),
+                output.status,
+                home.display()
+            ));
+        }
+        Ok(())
+    };
+    while state != target {
+        let expected = match (&state, &target) {
+            (State::Absent, State::Installed) => {
+                package.create(&source)?;
+                State::Package
+            }
+            (State::Package, State::Installed) => {
+                plugin(&[
+                    "marketplace",
+                    "add",
+                    source.to_str().ok_or("市场路径需要 UTF-8")?,
+                ])?;
+                State::Market
+            }
+            (State::Market | State::Partial, State::Installed) => {
+                plugin(&["add", PLUGIN_ID, "--json"])?;
+                State::Installed
+            }
+            (State::Installed | State::Partial, State::Absent) => {
+                plugin(&["remove", PLUGIN_ID, "--json"])?;
+                State::Market
+            }
+            (State::Market, State::Absent) => {
+                plugin(&["marketplace", "remove", "aigit"])?;
+                State::Package
+            }
+            (State::Package, State::Absent) => {
+                package.remove(&source)?;
+                State::Absent
+            }
+            _ => return Err("无法确定 Codex 装卸目标".into()),
+        };
+        state = config::inspect(home, package, &target)?;
+        if state != expected {
+            return Err(format!(
+                "Codex 执行后市场、配置或缓存不符，请核对 {} 后重试",
+                home.display()
+            ));
+        }
+    }
+    Ok(state)
+}

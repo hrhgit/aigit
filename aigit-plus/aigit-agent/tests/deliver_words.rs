@@ -301,6 +301,7 @@ fn main_checkout_warning_caps_listed_paths_at_eight_and_queues_on_agy() {
     }
 
     // Codex `apply_patch` writing 10 files into main checkout: lists 8 paths + `等 10 个`.
+    scene.host_reply("codex", &common::base(&a, "s1", "SessionStart"));
     let patch: String = paths
         .iter()
         .map(|p| format!("*** Update File: {}\n@@\n+x\n", p.display()))
@@ -328,6 +329,7 @@ fn main_checkout_warning_caps_listed_paths_at_eight_and_queues_on_agy() {
     );
 
     // agy silent PostToolUse queues the warning into inbox and delivers at PreInvocation.
+    common::wake::agy_session_start(&scene, "a", "c-agy-main");
     let agy_post = json!({
         "hookEventName": "PostToolUse",
         "conversationId": "c-agy-main",

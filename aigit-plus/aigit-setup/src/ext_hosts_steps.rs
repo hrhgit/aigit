@@ -1,17 +1,16 @@
-//! 额外宿主在 `setup` 各流程里的落点：安装/预演/卸载各是一步（一次批量调用底座），
+//! 额外宿主在 `setup` 各流程里的落点：安装/预演/卸载各是一步（按支持的范围批量调用底座），
 //! `--check` 把每家映射成 `hosts[]` 的一项，`dir_connected` 给新目录补装；
 //! `--host <id>` 只走这一步，不碰内置宿主、仓库插件和中心。
 
 use crate::check::{HostCheck, HostDirCheck};
 use crate::config::{self, SavedConfig};
 use crate::ext_hosts::{self, Batch, Call, HostResult, IdKind, Op, Scope};
-use crate::on_event;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
-use aigit_host_kit::{Bundled, Registry, path_key};
+use crate::{ext_targets, on_event};
+use aigit_host_kit::{Registry, path_key};
 use aigit_plugin_kit::git::Git;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const STEP_ID: &str = "extra-hosts";
@@ -22,16 +21,6 @@ const GLOBAL_PRE_RUN_AFFECTS: &str =
 pub(crate) struct ExtStep {
     pub record: StepRecord,
     pub call: Option<Call>,
-}
-
-/// 本次要处理的额外宿主：`--host` 指定一家，否则所有登记；没有登记且没指定时返回 `None`。
-fn target(registry: &Registry, only: Option<&str>) -> Result<Option<(Vec<String>, Vec<String>)>> {
-    if let Some(id) = only {
-        ext_hosts::check_requested(registry, id)?;
-        return Ok(Some((vec![id.to_string()], vec![id.to_string()])));
-    }
-    let all = registry.ids();
-    Ok((!all.is_empty()).then(|| (Vec::new(), all.to_vec())))
 }
 
 /// 安装（`remove` 为假）或卸载（为真）这一步。`dry_run` 时立刻问底座只读的计划。
@@ -49,40 +38,6 @@ pub(crate) fn plan_step(
         .map(|git| Registry::read(git.command()))
         .transpose()?
         .unwrap_or_default();
-    let mut candidates = BTreeMap::new();
-    if !remove && let Some(bin) = crate::program::self_bin_dir() {
-        for host in Bundled::ALL {
-            let Some(name) = host.adapter() else { continue };
-            let id = host.as_str();
-            if only.is_some_and(|requested| requested != id)
-                || registry.ids().iter().any(|registered| registered == id)
-                || crate::platform::find_program(id).is_none()
-            {
-                continue;
-            }
-            let path = aigit_plugin_kit::platform::find_in_dir(&bin, name).ok_or_else(|| {
-                Error::new(
-                    "host_package_not_found",
-                    format!("请在 {} 恢复随包宿主 {name}", bin.display()),
-                )
-            })?;
-            candidates.insert(id.to_string(), path);
-        }
-    }
-    let (hosts, expect) = if candidates.is_empty() {
-        let Some(targets) = target(&registry, only)? else {
-            return Ok(None);
-        };
-        targets
-    } else {
-        let mut ids = if only.is_none() {
-            registry.ids().to_vec()
-        } else {
-            Vec::new()
-        };
-        ids.extend(candidates.keys().cloned());
-        (ids.clone(), ids)
-    };
     let op = match (remove, dry_run) {
         (false, false) => Op::Install,
         (false, true) => Op::Plan,
@@ -90,27 +45,37 @@ pub(crate) fn plan_step(
         (true, true) => Op::RemovePlan,
     };
     let scope = Scope::of(global);
+    let Some(call) = ext_targets::select(&registry, only, op, scope, dirs, ctx.aigit_cwd())? else {
+        return Ok(None);
+    };
     let kind = if remove {
         "extra_hosts_uninstall"
     } else {
         "extra_hosts"
     };
-    let mut command = format!(
-        "aigit-agent host setup（{}，{}，{}）",
-        op.as_str(),
-        scope.as_str(),
-        expect.join("、")
-    );
-    for (id, path) in &candidates {
-        command.push_str(&format!("，登记 {} = {}", path_key(id), path.display()));
-    }
+    let target = call.expect.join("、");
     let mut rec = StepRecord::simple(
         STEP_ID,
         kind,
-        expect.join("、"),
+        &target,
         StepStatus::Planned,
-        command,
+        format!(
+            "aigit-agent host setup（{}，{}，{target}）",
+            op.as_str(),
+            scope.as_str()
+        ),
     );
+    if scope == Scope::Project
+        && remove
+        && call.expect.iter().all(|id| ext_targets::global_only(id))
+    {
+        rec.status = StepStatus::Skip;
+        rec.note = Some("仅支持用户全局安装，卸载请加 --global".into());
+        return Ok(Some(ExtStep {
+            record: rec,
+            call: None,
+        }));
+    }
     if scope == Scope::Project && dirs.is_empty() {
         rec.status = StepStatus::Skip;
         rec.note = Some("没有工作目录，跳过额外宿主（如需接入用户全局请加 --global）".into());
@@ -119,15 +84,6 @@ pub(crate) fn plan_step(
             call: None,
         }));
     }
-    let call = Call {
-        candidates,
-        op,
-        scope,
-        dirs: dirs.to_vec(),
-        hosts,
-        expect,
-        cwd: ctx.aigit_cwd().to_path_buf(),
-    };
     if !dry_run {
         if scope == Scope::Global {
             rec.affects = vec![GLOBAL_PRE_RUN_AFFECTS.into()];
@@ -138,7 +94,7 @@ pub(crate) fn plan_step(
         }));
     }
     if let Some(git) = &ctx.git {
-        apply_dry_run(&mut rec, &call, git, op, scope, remove);
+        apply_dry_run(&mut rec, &call, git);
     } else {
         rec.note = Some("建仓后预演并登记随包宿主".into());
     }
@@ -148,8 +104,9 @@ pub(crate) fn plan_step(
     }))
 }
 
-fn apply_dry_run(rec: &mut StepRecord, call: &Call, git: &Git, op: Op, scope: Scope, remove: bool) {
-    match ext_hosts::call_with_git(call, Some(git)) {
+fn apply_dry_run(rec: &mut StepRecord, call: &Call, git: &Git) {
+    let (op, scope, remove) = (call.op, call.scope, call.op == Op::RemovePlan);
+    match ext_targets::run(call, git, rec) {
         Ok(batch) => {
             let failure = fill_record(rec, &batch, op, scope, remove);
             rec.status = if let Some((e, hint)) = failure {
@@ -157,7 +114,10 @@ fn apply_dry_run(rec: &mut StepRecord, call: &Call, git: &Git, op: Op, scope: Sc
                 rec.message = Some(e.message);
                 rec.hint = hint;
                 StepStatus::Blocked
-            } else if !call.candidates.is_empty() || batch.hosts.iter().any(HostResult::any_changed)
+            } else if batch
+                .hosts
+                .iter()
+                .any(|h| h.any_changed() || ext_targets::registers(call, h))
             {
                 StepStatus::Planned
             } else {
@@ -183,50 +143,15 @@ pub(crate) fn execute(
 ) -> std::result::Result<(bool, Option<String>), (Error, Option<String>)> {
     let remove = call.op == Op::Remove;
     let scope = call.scope;
-    let mut call = call.clone();
-    if !call.candidates.is_empty() {
-        let git = ctx.git.as_ref().expect("host registration requires git");
-        let ids: Vec<_> = call.candidates.keys().cloned().collect();
-        let preview = Call {
-            op: Op::Plan,
-            hosts: ids.clone(),
-            expect: ids,
-            ..call.clone()
-        };
-        let batch = ext_hosts::call_with_git(&preview, Some(git)).map_err(|e| (e, None))?;
-        if let Some(failure) = fill_record(rec, &batch, Op::Plan, scope, false) {
-            return Err(failure);
-        }
-        for (id, path) in std::mem::take(&mut call.candidates) {
-            let key = path_key(&id);
-            let value = path
-                .to_str()
-                .ok_or_else(|| (Error::new("config", "宿主路径必须是 UTF-8"), None))?;
-            if !git
-                .config_local_all(&key)
-                .map_err(|e| (e, None))?
-                .is_empty()
-            {
-                return Err((
-                    Error::new("config", format!("{key} 已有登记，请重试")),
-                    None,
-                ));
-            }
-            git.checked(&["config", "--local", "--add", &key, value])
-                .map_err(|e| (e, None))?;
-            rec.changed = true;
-        }
-    }
-    let batch = ext_hosts::call_with_git(&call, ctx.git.as_ref()).map_err(|e| {
+    let git = ctx.git.as_ref().expect("host setup requires git");
+    let batch = ext_targets::run(call, git, rec).map_err(|e| {
         rec.affects.clear();
         let hint = base_hint(&e, scope, remove);
         (e, hint)
     })?;
-    if let Some(git) = &ctx.git {
-        for h in batch.hosts.iter().filter(|h| h.ok) {
-            for item in &h.items {
-                on_event::clear_alarm(&git.data_dir, Path::new(&item.dir), &h.id);
-            }
+    for h in batch.hosts.iter().filter(|h| h.ok) {
+        for item in &h.items {
+            on_event::clear_alarm(&git.data_dir, Path::new(&item.dir), &h.id);
         }
     }
     let changed = rec.changed || batch.hosts.iter().any(HostResult::any_changed);
@@ -248,7 +173,16 @@ fn fill_record(
     let parts: Vec<String> = batch
         .hosts
         .iter()
-        .map(|h| ext_hosts::describe(h, op))
+        .map(|h| {
+            if h.ok && scope == Scope::Project && ext_targets::global_only(&h.id) {
+                return format!("{}：{}", h.id, h.message);
+            }
+            let mut note = ext_hosts::describe(h, op);
+            if h.ok && !h.message.is_empty() {
+                note.push_str(&format!("（{}）", h.message));
+            }
+            note
+        })
         .collect();
     rec.note = (!parts.is_empty()).then(|| parts.join("；"));
     rec.affects = step_affects(batch, scope);
@@ -477,49 +411,60 @@ pub(crate) fn check(
     };
     let registry = Registry::read(git.command())?;
     let scope = Scope::of(global);
+    let Some(mut call) =
+        ext_targets::select(&registry, only, Op::Check, scope, dirs, ctx.aigit_cwd())?
+    else {
+        return Ok(Vec::new());
+    };
     let mut checks = Vec::new();
-    for host in Bundled::ALL {
-        let id = host.as_str();
-        if host.adapter().is_some()
-            && only.is_none_or(|requested| requested == id)
-            && !registry.ids().iter().any(|registered| registered == id)
-            && crate::platform::find_program(id).is_some()
-        {
-            let failure = HostResult::failed(
-                id,
-                format!("尚未登记 {}，请运行 aigit setup --host {id}", path_key(id)),
-            );
-            checks.push(host_check(&registry, &failure, scope));
+    if let Some(probe) = ext_targets::take_global_probe(&mut call) {
+        for result in checked_hosts(&probe, git) {
+            let mut check = host_check(&registry, &result, Scope::Global);
+            if result.ok && !result.all_installed() {
+                check.ok = true;
+                check.note = Some(ext_targets::global_hint(&result.id));
+                check.problem = None;
+                check.hint = None;
+                check.missing_dirs.clear();
+                for dir in &mut check.dirs {
+                    dir.ok = true;
+                }
+            } else if result.ok && probe.candidates.contains_key(&result.id) {
+                check.ok = false;
+                check.problem = Some(format!("已全局安装，尚未登记 {}", path_key(&result.id)));
+                check.hint = Some(check_hint_for_id(&result.id, Scope::Project, true));
+            }
+            checks.push(check);
         }
     }
-    if only.is_some() && !checks.is_empty() {
-        return Ok(checks);
+    if !call.candidates.is_empty() {
+        for id in call.candidates.keys() {
+            let failure = HostResult::failed(id, format!("尚未登记 {}", path_key(id)));
+            checks.push(host_check(&registry, &failure, scope));
+        }
+        call.expect.retain(|id| !call.candidates.contains_key(id));
+        call.hosts.clone_from(&call.expect);
+        call.candidates.clear();
     }
-    let Some((hosts, expect)) = target(&registry, only)? else {
-        return Ok(checks);
-    };
-    let call = Call {
-        candidates: BTreeMap::new(),
-        op: Op::Check,
-        scope,
-        dirs: dirs.to_vec(),
-        hosts,
-        expect: expect.clone(),
-        cwd: ctx.aigit_cwd().to_path_buf(),
-    };
-    let results = match ext_hosts::call_with_git(&call, Some(git)) {
+    if !call.expect.is_empty() {
+        checks.extend(
+            checked_hosts(&call, git)
+                .iter()
+                .map(|h| host_check(&registry, h, scope)),
+        );
+    }
+    Ok(checks)
+}
+
+fn checked_hosts(call: &Call, git: &Git) -> Vec<HostResult> {
+    match ext_hosts::call_with_git(call, Some(git)) {
         Ok(batch) => batch.hosts,
-        Err(e) => expect
+        Err(e) => call
+            .expect
             .iter()
             .map(|id| HostResult::failed(id, e.message.clone()))
             .collect(),
-    };
-    checks.extend(
-        results
-            .iter()
-            .map(|host| host_check(&registry, host, scope)),
-    );
-    Ok(checks)
+    }
 }
 
 fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
@@ -585,32 +530,13 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
 /// `dir_connected`：给新目录一次批量补装所有额外宿主，返回每家的结果（成功为 `None`，失败为原因）。
 /// 没有登记时不起底座；底座整体出错时每家都记同一个原因。
 pub(crate) fn connect_dirs(git: &Git, dirs: &[PathBuf]) -> Result<Vec<(String, Option<String>)>> {
-    let Some((hosts, expect)) = target(&Registry::read(git.command())?, None)? else {
+    let Some(call) = ext_targets::for_new_dirs(&Registry::read(git.command())?, dirs) else {
         return Ok(Vec::new());
     };
-    let Some(cwd) = dirs.first() else {
-        return Ok(Vec::new());
-    };
-    let call = Call {
-        candidates: BTreeMap::new(),
-        op: Op::Install,
-        scope: Scope::Project,
-        dirs: dirs.to_vec(),
-        hosts,
-        expect: expect.clone(),
-        cwd: cwd.clone(),
-    };
-    Ok(match ext_hosts::call_with_git(&call, Some(git)) {
-        Ok(batch) => batch
-            .hosts
-            .into_iter()
-            .map(|h| (h.id, (!h.ok).then_some(h.message)))
-            .collect(),
-        Err(e) => expect
-            .into_iter()
-            .map(|id| (id, Some(e.message.clone())))
-            .collect(),
-    })
+    Ok(checked_hosts(&call, git)
+        .into_iter()
+        .map(|h| (h.id, (!h.ok).then_some(h.message)))
+        .collect())
 }
 
 #[cfg(test)]

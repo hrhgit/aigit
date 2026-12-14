@@ -187,7 +187,7 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     scene.settle();
 
     // 3. agy Stop with non-empty error (quota limit): lands, does not continue, stays busy.
-    assert!(scene.host_hook("agy","SessionStart",&serde_json::json!({"cwd":dir,"conversationId":"agy-1","hookEventName":"SessionStart"})).status.success());
+    common::wake::agy_session_start(&scene, "a", "agy-1");
     scene.write("a", "src/lib.rs", "pub fn x() { 44; }\n");
     let agy_err = serde_json::json!({
         "hookEventName": "Stop",
@@ -211,6 +211,7 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     scene.settle();
 
     // 4. Codex Interrupt and dsh error stop: land without continuing or marking idle.
+    scene.host_reply("codex", &base(&dir, "s1", "SessionStart"));
     scene.write("a", "src/lib.rs", "pub fn x() { 45; }\n");
     let codex_int = serde_json::json!({
         "hook_event_name": "Interrupt",
@@ -224,6 +225,9 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     assert!(scene.agent_status("a")["idle"].is_null());
     scene.settle();
 
+    let dsh_start = serde_json::json!({"hook": "session-start", "session_id": "s1", "cwd": dir});
+    let out = scene.host_hook("dsh", "session-start", &dsh_start);
+    assert!(out.status.success(), "{out:?}");
     scene.write("a", "src/lib.rs", "pub fn x() { 46; }\n");
     let dsh_err = serde_json::json!({
         "hook": "agent/turn-stopping",

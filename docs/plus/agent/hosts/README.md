@@ -19,7 +19,7 @@
   或 `Unverified`。缺字段的旧日志按 `Unknown` + `None` 读为 `Unverified`。
 - **通用工具事实与 `Moment::TaskUpdate`**：`Tool.task_id`、`Tool.background: Option<bool>`
   与 `Moment::TaskUpdate { task_id, state }` 让核心只看通用事实，不认宿主名。
-- **共用规则在 `hosts/mod.rs`**：回合构造、子 agent 结束（`background != Some(true)`）、
+- **共用规则在 [host-kit](../../../../aigit-plus/aigit-agent/host-kit/src/)**：回合构造、子 agent 结束（`background != Some(true)`）、
   空回复静默、CLI 与载荷 hook 名冲突报错均只写一次；Codex 与 dsh 共用 `apply_patch` 解析。
 - **回合结束 hook 超时统一为 630 秒**：`turnEndWait` 上限 600 秒 + 默认 `confirmWait`
   10 秒 + 收尾余量 20 秒。

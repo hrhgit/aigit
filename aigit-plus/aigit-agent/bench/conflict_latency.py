@@ -79,7 +79,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ("baseline", {"help": "Directory containing baseline aigit and aigit-agent binaries."}),
         ("candidate", {"nargs": "?", "default": None, "help": "Optional comparison binary directory."}),
         ("--counts", {"default": "1,8,16"}), ("--modes", {"default": "lib,no_lib"}),
-        ("--hosts", {"default": "claude", "help": "Bundled hosts: claude,codex,agy,dsh. Claude requires aigit-agent-claude."}),
+        ("--hosts", {"default": "claude", "help": "Bundled hosts: claude,codex,agy,dsh. Claude and Codex require their aigit-agent-<host> binaries."}),
         ("--warmup", {"type": int, "default": 5}), ("--rounds", {"type": int, "default": 5}),
         ("--iters", {"type": int, "default": 20}), ("--order", {"choices": ("alternate", "fixed"), "default": "alternate"}),
         ("--out", {"default": None}), ("--compact", {"action": "store_true"}),
@@ -117,7 +117,7 @@ def invoke_hook(
     bs: BinSet, env: dict[str, str], host: str, kind: str, wd: Path, file_path: Path,
 ) -> HookRes:
     ev, body = hb.build_payload(host, kind, str(wd), str(file_path))
-    adapter = str(bs.bin_dir / hb.exe_name("aigit-agent-claude")) if host == "claude" else None
+    adapter = str(bs.bin_dir / hb.exe_name(f"aigit-agent-{host}")) if host in hb.BUNDLED_ADAPTERS else None
     cmd = hb.entry_cmd(None, str(bs.bin_dir), host, ev, str(wd), adapter)
     rc, out, err, ms = qb.run_cmd(cmd, wd, env, json.dumps(body))
     err_s = err.strip()
@@ -155,9 +155,9 @@ def init_run_state(
 ) -> RunState:
     ws = cb.make_workspace(root, tag, bs.aigit, bin_env, mode, count)
     env = cb.mode_env(bin_env, mode)
-    if host == "claude":
-        adapter = cb.executable(bs.bin_dir, bs.label, "aigit-agent-claude")
-        qb.must_run(["git", "config", "--local", "aigit-agent.host.claude.path", str(adapter)], ws.repo, env)
+    if host in hb.BUNDLED_ADAPTERS:
+        adapter = cb.executable(bs.bin_dir, bs.label, f"aigit-agent-{host}")
+        qb.must_run(["git", "config", "--local", f"aigit-agent.host.{host}.path", str(adapter)], ws.repo, env)
         env["AIGIT_AGENT_BIN"] = str(bs.agent)
     main_sha = qb.must_run(["git", "rev-parse", "refs/aigit/main"], ws.repo, env).strip()
     w0_id = None

@@ -3,11 +3,11 @@
 use crate::Result;
 use crate::check::{CheckReport, HostCheck};
 use crate::config::{self, SavedConfig};
-use crate::ext_hosts_steps;
 use crate::notices::HostSummary;
 use crate::repo::{self, RepoContext};
 use crate::steps::StepRecord;
 use crate::versions::{probe_aigit_version, probe_setup_version, summarize_versions};
+use crate::{ext_hosts_steps, ext_targets};
 use std::path::Path;
 
 /// 没接好的额外宿主写进问题清单。
@@ -19,27 +19,29 @@ pub(crate) fn note_problems(extra: &[HostCheck], problems: &mut Vec<String>) {
     }
 }
 
-/// 额外宿主并进一行宿主汇总：都接好算“已接上”，否则算“未接全”。
+/// 未装的仅全局宿主在项目范围只提示。信任字段保留原有 JSON 语义。
+fn summarize(summary: &mut HostSummary, id: &str, connected: bool, optional: bool) {
+    if connected {
+        summary.connected.push(id.into());
+        summary.codex_needs_trust |= id == aigit_host_kit::Bundled::Codex.as_str();
+    } else if optional {
+        summary.needs_global.push(id.into());
+    } else {
+        summary.incomplete.push(id.into());
+    }
+}
+
 pub(crate) fn add_to_summary(extra: &[HostCheck], summary: &mut HostSummary) {
     for h in extra {
-        let list = if h.ok {
-            &mut summary.connected
-        } else {
-            &mut summary.incomplete
-        };
-        list.push(h.name.clone());
+        summarize(summary, &h.name, h.ok && h.installed, h.ok && !h.installed);
     }
 }
 
 /// 同上，用实跑或预演时额外宿主那一步拿到的结果（不再问底座）。
-pub(crate) fn add_steps_to_summary(steps: &[StepRecord], summary: &mut HostSummary) {
+pub(crate) fn add_steps_to_summary(steps: &[StepRecord], summary: &mut HostSummary, global: bool) {
     for h in steps.iter().flat_map(|s| &s.extra_hosts) {
-        let list = if h.all_installed() {
-            &mut summary.connected
-        } else {
-            &mut summary.incomplete
-        };
-        list.push(h.id.clone());
+        let optional = h.ok && !global && ext_targets::global_only(&h.id);
+        summarize(summary, &h.id, h.all_installed(), optional);
     }
 }
 

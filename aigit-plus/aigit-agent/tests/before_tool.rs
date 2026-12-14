@@ -4,8 +4,9 @@
 mod common;
 
 use aigit_agent::contract::Host;
-use aigit_agent::hosts::{self, agy::Agy, codex::Codex, dsh::Dsh};
+use aigit_agent::hosts::{agy::Agy, dsh::Dsh};
 use aigit_host_claude::Claude;
+use aigit_host_codex::Codex;
 use common::{Scene, base, kernel_holds};
 use serde_json::{Value, json};
 use std::fs;
@@ -114,11 +115,9 @@ fn hook_name_conflict_fails_with_usage_error_across_all_hosts() {
     ];
 
     for (host_name, cli_hook, payload) in cases {
-        let host: Box<dyn Host> = if host_name == "claude" {
-            Box::new(Claude)
-        } else {
-            hosts::by_name(host_name).unwrap()
-        };
+        let host = common::native_hosts()
+            .find(|host| host.name() == host_name)
+            .unwrap();
         let err = host
             .parse(Some(cli_hook), &payload)
             .expect_err("conflicting hook names must fail parse");

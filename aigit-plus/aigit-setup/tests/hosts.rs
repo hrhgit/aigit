@@ -178,48 +178,8 @@ fn agy_project_copy_detects_drift_and_removes_cleanly() {
     assert!(!dst.exists());
 }
 
-#[test]
-fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
-    let env = Env::new("fake-codex-dsh");
-    env.copy_host_package("codex");
+fn write_fake_dsh(env: &Env, dsh_log: &Path) {
     env.copy_host_package("dsh");
-    let codex_log = env.repo.root.join("codex.log");
-    let dsh_log = env.repo.root.join("dsh.log");
-
-    env.write_bin(
-        "codex",
-        &format!(
-            r#"#!/bin/sh
-set -eu
-echo "$*" >> "{log}"
-if [ "${{1:-}}" = "plugin" ] && [ "${{2:-}}" = "list" ]; then
-  if [ -f "$CODEX_HOME/installed.flag" ]; then
-    printf '{{"installed":[{{"pluginId":"aigit-agent@aigit","name":"aigit-agent","enabled":true}}]}}\n'
-  else
-    printf '{{"installed":[]}}\n'
-  fi
-  exit 0
-fi
-if [ "${{1:-}}" = "plugin" ] && [ "${{2:-}}" = "marketplace" ]; then
-  mkdir -p "$CODEX_HOME"
-  exit 0
-fi
-if [ "${{1:-}}" = "plugin" ] && [ "${{2:-}}" = "add" ]; then
-  mkdir -p "$CODEX_HOME"
-  touch "$CODEX_HOME/installed.flag"
-  printf '{{"pluginId":"aigit-agent@aigit"}}\n'
-  exit 0
-fi
-if [ "${{1:-}}" = "plugin" ] && [ "${{2:-}}" = "remove" ]; then
-  rm -f "$CODEX_HOME/installed.flag"
-  printf '{{"pluginId":"aigit-agent@aigit"}}\n'
-  exit 0
-fi
-exit 1
-"#,
-            log = codex_log.display()
-        ),
-    );
     env.write_bin(
         "dsh",
         &format!(
@@ -243,17 +203,61 @@ exit 1
             log = dsh_log.display()
         ),
     );
+}
+
+#[test]
+fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
+    let env = Env::new("fake-codex-dsh");
+    let codex_log = env.fake_codex();
+    let home = env.repo.root.join(".codex");
+    let dsh_log = env.repo.root.join("dsh.log");
+    write_fake_dsh(&env, &dsh_log);
 
     // 1. 不加 --global：不改全局，跳过并提示，--check 照常通过。
     let r_local = env.setup(&["--only", "agent"]);
     assert_eq!(r_local.code, 0, "{} {}", r_local.out, r_local.err);
-    assert_eq!(step_status(&r_local.json, "host:codex"), Some("skip"));
+    let local = step(&r_local.json, "extra-hosts");
+    assert_eq!(local["extra_hosts"][0]["id"], "codex", "{local}");
+    assert_eq!(local["changed"], false);
+    assert_eq!(local["extra_hosts"][0]["items"][0]["installed"], false);
+    assert_eq!(
+        r_local.json["host_summary"]["needs_global"],
+        serde_json::json!(["dsh", "codex"])
+    );
+    assert_eq!(r_local.json["host_summary"]["codex_needs_trust"], false);
     assert_eq!(step_status(&r_local.json, "host:dsh"), Some("skip"));
-    assert!(!codex_log.exists(), "codex must not run without --global");
-    assert!(!dsh_log.exists(), "dsh must not run without --global");
     assert_eq!(env.setup(&["--check"]).code, 0);
 
-    // 2. 加 --global：先说出要改的全局文件，再执行安装。
+    // 2. 全局预演列出适配器将改动的文件，连空的 CODEX_HOME 和仓库登记也不创建。
+    let dry = env.setup(&["--only", "agent", "--global", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
+    let planned = step(&dry.json, "extra-hosts");
+    assert_eq!(planned["status"], "planned", "{planned}");
+    for path in [
+        "config.toml",
+        "aigit-marketplace",
+        "plugins/cache/aigit/aigit-agent",
+    ] {
+        assert!(
+            planned["affects"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(home.join(path))),
+            "{planned}"
+        );
+    }
+    let key = "aigit-agent.host.codex.path";
+    assert_eq!(
+        env.repo
+            .git_try(&env.repo.repo, &["config", "--local", "--get", key])
+            .code,
+        1
+    );
+    assert!(!home.exists());
+    assert!(!codex_log.exists());
+    assert!(!dsh_log.exists());
+
+    // 3. 加 --global：先说出要改的全局文件，再执行安装。
     let r_global = env.setup_plain(&env.repo.repo, &["--only", "agent", "--global"]);
     assert_eq!(r_global.code, 0, "{} {}", r_global.out, r_global.err);
     assert!(
@@ -266,22 +270,50 @@ exit 1
         "missing dsh global disclosure:\n{}",
         r_global.out
     );
-    assert!(
-        fs::read_to_string(&codex_log)
-            .unwrap()
-            .contains("plugin add aigit-agent@aigit")
+    let program = env
+        .repo
+        .git(&env.repo.repo, &["config", "--local", "--get", key]);
+    assert_eq!(
+        Path::new(&program),
+        env.repo.bin_dir.join("aigit-agent-codex")
     );
+    let installed = format!(
+        "plugin marketplace add {}/aigit-marketplace\nplugin add aigit-agent@aigit --json\n",
+        home.display()
+    );
+    assert_eq!(fs::read_to_string(&codex_log).unwrap(), installed);
     let dsh_calls = fs::read_to_string(&dsh_log).unwrap();
     assert!(dsh_calls.contains("--profile headless add"));
     assert!(dsh_calls.contains("--profile web add"));
 
-    // 3. --check --global 通过，--remove --global 撤掉两者。
+    // 4. 全局检查、重跑与卸载预演都不重复调用 CLI，实际卸载撤掉两者。
     let chk_g = env.setup(&["--check", "--global"]);
     assert_eq!(chk_g.code, 0, "{} {}", chk_g.out, chk_g.err);
+    assert_eq!(chk_g.json["host_summary"]["codex_needs_trust"], true);
+    let rerun = env.setup(&["--only", "agent", "--global"]);
+    assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
+    assert_eq!(step(&rerun.json, "extra-hosts")["changed"], false);
+    let preview = env.setup(&["--remove", "--global", "--dry-run"]);
+    assert_eq!(preview.code, 0, "{} {}", preview.out, preview.err);
+    assert_eq!(step_status(&preview.json, "extra-hosts"), Some("planned"));
+    assert_eq!(fs::read_to_string(&codex_log).unwrap(), installed);
     let rm_g = env.setup(&["--remove", "--global"]);
     assert_eq!(rm_g.code, 0, "{} {}", rm_g.out, rm_g.err);
-    assert_eq!(step_status(&rm_g.json, "host:codex"), Some("done"));
+    assert_eq!(step_status(&rm_g.json, "extra-hosts"), Some("done"));
+    assert_eq!(
+        step(&rm_g.json, "extra-hosts")["extra_hosts"][0]["id"],
+        "codex"
+    );
     assert_eq!(step_status(&rm_g.json, "host:dsh"), Some("done"));
+    assert_eq!(
+        fs::read_to_string(codex_log).unwrap(),
+        format!(
+            "{installed}plugin remove aigit-agent@aigit --json\nplugin marketplace remove aigit\n"
+        )
+    );
+    assert!(!home.join("aigit-marketplace").exists());
+    assert!(!home.join("plugins/cache/aigit/aigit-agent").exists());
+    assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(), "");
 }
 
 #[test]

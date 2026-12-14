@@ -103,4 +103,6 @@ sequenceDiagram
 
 **Claude Code 的入口随宿主包交付。** 十个原生事件均由 `aigit-agent-claude hook <事件>` 接管，安装与叫醒也经同一独立程序。安装检查核对本地市场与缓存，无法确认入口唯一时停止切换。底座已移除 Claude 内置入口。`claude-code` 仅用于独立的 Python 对照样例。
 
-用 [hookbench.py](../../aigit-plus/aigit-agent/bench/hookbench.py) 的相同场景比较不同入口，输出 P95 和进程计数。`claude` 与 `claude-code` 均为外部程序，普通工具短路时都不启动底座。其余宿主迁出前后分别测量，测到回退先定位，再决定后续切换顺序。
+**Codex 只支持用户全局安装。** 八个原生事件由 `aigit-agent-codex hook <事件>` 处理。两家共用 `host-kit` 的进程入口、回执与按需查询。项目安装可以在确认全局包已就绪后补仓库登记。全局装卸须显式指定 `--global`。
+
+用 [hookbench.py](../../aigit-plus/aigit-agent/bench/hookbench.py) 的相同场景比较不同入口，输出 P95 和进程计数。`claude`、`codex` 与 `claude-code` 均为外部程序，普通工具短路时都不启动底座。其余宿主迁出前后分别测量，测到回退先定位，再决定后续切换顺序。

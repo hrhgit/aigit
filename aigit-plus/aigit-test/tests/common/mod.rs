@@ -84,27 +84,31 @@ impl Lab {
         self.data().join("test")
     }
 
-    pub fn register_claude(&self) -> PathBuf {
+    pub fn register_host(&self, host: &str) -> PathBuf {
+        let bin = format!("aigit-agent-{host}");
         let program = aigit_plugin_kit::testing::build_bin(
             Path::new(AIGIT_TEST),
-            "aigit-host-claude",
-            "aigit-agent-claude",
+            &format!("aigit-host-{host}"),
+            &bin,
         );
+        self.link_bin(aigit_bin(), "aigit");
+        let adapter = self.link_bin(program, &bin);
         self.git(
             &self.repo(),
             &[
                 "config",
                 "--local",
-                "aigit-agent.host.claude.path",
-                program.to_str().unwrap(),
+                &format!("aigit-agent.host.{host}.path"),
+                adapter.to_str().unwrap(),
             ],
         );
-        program
+        adapter
     }
 
     fn base_cmd(&self, program: &Path, dir: &Path) -> Command {
         let mut c = self.inner.command(program, dir);
-        c.env_remove("AIGIT_NO_RUNNER");
+        c.env_remove("AIGIT_NO_RUNNER")
+            .env_remove("AIGIT_AGENT_BIN");
         for (k, v) in &self.env {
             c.env(k, v);
         }

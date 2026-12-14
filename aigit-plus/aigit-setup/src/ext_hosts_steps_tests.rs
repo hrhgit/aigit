@@ -36,7 +36,7 @@ fn failure_hints_respect_scope_and_skip_impossible_host_command() {
     let (bad, empty, builtin) = (
         HostResult::failed("Demo", "invalid"),
         HostResult::failed("", "empty"),
-        HostResult::failed("codex", "builtin"),
+        HostResult::failed("agy", "builtin"),
     );
     for (hosts, op, scope, rm, expect) in [
         (vec![&bad], Op::Plan, Scope::Project, false, "aigit setup"),
@@ -95,7 +95,7 @@ fn check_hints_respect_scope_and_skip_impossible_host_command() {
         check_hint_for_id("sixth", Scope::Global, true),
         "运行 aigit setup --global --host sixth 补齐"
     );
-    for id in ["Demo", "", "-bad", "a b", "codex", "agy", "dsh"] {
+    for id in ["Demo", "", "-bad", "a b", "agy", "dsh"] {
         for missing_only in [false, true] {
             let hint = check_hint_for_id(id, Scope::Project, missing_only);
             assert!(
@@ -105,7 +105,7 @@ fn check_hints_respect_scope_and_skip_impossible_host_command() {
         }
     }
     assert!(
-        check_hint_for_id("codex", Scope::Project, false).contains("aigit-agent.host.codex.path")
+        check_hint_for_id("codex", Scope::Global, false).contains("setup --global --host codex")
     );
 }
 

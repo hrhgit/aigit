@@ -1,8 +1,9 @@
 //! Codex CLI host adapter (verified against `codex-cli 0.173.0`).
 
+mod lineage;
 mod wake;
 
-use crate::contract::{
+use aigit_host_kit::contract::{
     HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
     WakeCall, WakeOutcome,
 };
@@ -36,10 +37,7 @@ impl Host for Codex {
     }
 
     fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
-        let mut actor = event.subagent.clone()?;
-        let end = event.hook_name == "SubagentStop";
-        super::lineage::codex(&mut actor, &event.raw, end)?;
-        Some((actor.parent, actor.parent_is_root))
+        lineage::resolve(event)
     }
 
     fn before_tool_spec(&self) -> ToolHoldSpec {
@@ -80,7 +78,7 @@ impl Host for Codex {
     }
 
     fn wake(&self, call: &WakeCall) -> WakeOutcome {
-        wake::wake(call).into()
+        wake::wake(call)
     }
 }
 

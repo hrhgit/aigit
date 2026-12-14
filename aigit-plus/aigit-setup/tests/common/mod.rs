@@ -15,8 +15,9 @@ pub const SETUP_BIN: &str = env!("CARGO_BIN_EXE_aigit-setup");
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
-const REAL_PLUGINS: [(&str, &str); 7] = [
+const REAL_PLUGINS: [(&str, &str); 8] = [
     ("aigit-host-claude", "aigit-agent-claude"),
+    ("aigit-host-codex", "aigit-agent-codex"),
     ("aigit-agent", "aigit-agent"),
     ("aigit-crosscheck", "aigit-crosscheck"),
     ("aigit-bigfile", "aigit-bigfile"),
@@ -85,7 +86,7 @@ pub struct Env {
 }
 
 impl Env {
-    /// 创建带一个初始提交的新仓库，并链接 `aigit`、`aigit-setup` 与全部 6 个真实插件。
+    /// 创建带一个初始提交的新仓库，链接真实程序、插件与随包宿主适配器。
     pub fn new(name: &str) -> Self {
         let env = Self::empty(name);
         env.link_all_plugins();
@@ -171,6 +172,12 @@ impl Env {
         let path = self.repo.bin_dir.join(name);
         write_exec(&path, script);
         path
+    }
+
+    /// 真实适配器经假 CLI 装卸隔离目录里的 Codex 市场和缓存，返回 CLI 调用日志路径。
+    pub fn fake_codex(&self) -> PathBuf {
+        self.write_bin("codex", include_str!("codex.py"));
+        self.repo.root.join("codex.log")
     }
 
     /// 运行 `aigit --json setup <args…>`。

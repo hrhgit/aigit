@@ -85,17 +85,17 @@ fn native_hosts_stay_available_even_with_a_colliding_registration() {
     };
     let before = matchers();
     assert_eq!(before.code, 0);
-    register(&repo, "codex", &repo.root.join("gone"));
+    register(&repo, "dsh", &repo.root.join("gone"));
     let out = repo.exec(AGENT, &repo.repo, &["hosts", "--json"], &[], None);
     assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(out.json, json!({"ok":true,"hosts":["codex","agy","dsh"]}));
+    assert_eq!(out.json, json!({"ok":true,"hosts":["agy","dsh"]}));
     assert_eq!(before.out, matchers().out);
     let hook = repo.exec(
         AGENT,
         &repo.repo,
-        &["hook", "codex", "PreToolUse"],
+        &["hook", "dsh", "before-tool"],
         &[],
-        Some(br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#),
+        Some(br#"{"hook":"before-tool","tool_name":"read","tool_input":{}}"#),
     );
     assert_eq!(hook.code, 0, "{hook:?}");
     assert!(hook.out.is_empty() && hook.err.is_empty());
@@ -195,7 +195,7 @@ fn invalid_registration_is_isolated_and_never_falls_back_to_path() {
     fs::remove_file(missing).unwrap();
     let duplicate = adapter(&repo, "duplicate");
     register(&repo, "duplicate", &duplicate);
-    for id in ["agy", "-bad", "codex", "dsh", "Bad", "7wrong", "two.words"] {
+    for id in ["agy", "-bad", "_bad", "dsh", "Bad", "7wrong", "two.words"] {
         register(&repo, id, &good);
     }
     register(&repo, "relative", Path::new("aigit-agent-good"));

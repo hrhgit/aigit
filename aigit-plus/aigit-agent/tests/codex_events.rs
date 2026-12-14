@@ -1,7 +1,7 @@
 //! Lifecycle, subagent, stop, unrelated, and validation parse tests for the Codex host adapter.
 
 use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
-use aigit_agent::hosts::codex::Codex;
+use aigit_host_codex::Codex;
 use serde_json::json;
 use std::path::PathBuf;
 

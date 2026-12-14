@@ -183,7 +183,7 @@ fn visitor_cross_dir_apply_patch_holds_and_releases_target() {
     let scene = Scene::new("visitor-patch", &["w1", "w2"]);
     let w1 = scene.dir("w1");
     let w2 = scene.dir("w2");
-    scene.session_start("w1", "s1");
+    scene.host_reply("codex", &base(&w1, "s1", "SessionStart"));
 
     let target_file = w2.join("g.txt");
     let patch = format!(

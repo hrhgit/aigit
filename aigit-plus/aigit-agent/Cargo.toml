@@ -19,4 +19,5 @@ serde_json.workspace = true
 
 [dev-dependencies]
 aigit-host-claude = { path = "adapters/claude" }
+aigit-host-codex = { path = "adapters/codex" }
 proptest = "1"

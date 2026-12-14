@@ -88,7 +88,7 @@ fn builtin_hosts_order_names_lookup_and_wake_match_single_source() {
         );
     }
 
-    for id in ["", "claude", "Claude", "claude ", "demo"] {
+    for id in ["", "claude", "codex", "Claude", "claude ", "demo"] {
         assert!(by_name(id).is_none());
         assert!(wake_adapter(id).is_none());
     }
