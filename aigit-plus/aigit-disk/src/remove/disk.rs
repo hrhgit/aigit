@@ -35,7 +35,7 @@ pub(crate) fn map_error(e: RemoveError) -> crate::Error {
     }
 }
 
-pub(super) fn classify_dir_err(err: io::Error, what: &str) -> RemoveError {
+pub(crate) fn classify_dir_err(err: io::Error, what: &str) -> RemoveError {
     if is_symlink_or_not_dir_error(&err) {
         RemoveError::UnsafePath(format!("{what} 不是真实目录（可能是软链接）：{err}"))
     } else {
@@ -61,6 +61,20 @@ impl PinnedDisk {
             path: clean,
             ids,
         })
+    }
+
+    /// 逐段打开已存在的 `state_dir`（不存在时返回 `Ok(None)`，绝不创建目录或跟随符号链接）。
+    pub(crate) fn open_existing(state_dir: &Path) -> Result<Option<Self>, RemoveError> {
+        let clean = strip_trailing_sep(state_dir);
+        match DirFd::open_absolute(&clean) {
+            Ok((fd, ids)) => Ok(Some(Self {
+                fd,
+                path: clean,
+                ids,
+            })),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(classify_dir_err(e, &clean.display().to_string())),
+        }
     }
 
     /// 核实 `state_dir` 路径从 `/` 重新打开后仍落到同一条真实目录链。
@@ -91,6 +105,7 @@ impl PinnedDisk {
         recover_staging(&self.fd)?;
         recover_quarantine(&self.fd)?;
         empty_trash_pinned(&self.fd)?;
+        check_optional_real_dir(&self.fd, OsStr::new("prune-stage"), "disk/prune-stage")?;
         check_optional_real_dir(&self.fd, OsStr::new("preserved"), "disk/preserved")?;
         check_optional_regular_file(&self.fd, OsStr::new("state.json"), "disk/state.json")?;
         Ok(())
@@ -217,7 +232,7 @@ pub fn empty_trash(trash_dir: &Path) -> io::Result<()> {
     empty_dir_contents_pinned(&trash_fd).map_err(RemoveError::into_io)
 }
 
-pub(super) fn unique_slot_in(dir: &DirFd, prefix: &str) -> Result<OsString, RemoveError> {
+pub(crate) fn unique_slot_in(dir: &DirFd, prefix: &str) -> Result<OsString, RemoveError> {
     for _ in 0..32 {
         let seq = SLOT_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = OsString::from(format!("{prefix}{}-{}-{seq}", now(), std::process::id()));

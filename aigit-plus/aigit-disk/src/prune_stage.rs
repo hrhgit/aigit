@@ -4,6 +4,7 @@
 //! 删除没做成或中途被杀时，优先按非覆盖方式挪回原处；无法安全放回的移入持久目录
 //! `<数据目录>/disk/preserved/`（保留原相对路径与来源元数据），供用户找回。
 
+pub(crate) use crate::prune_recover::recover_interrupted_in_disk;
 pub use crate::prune_recover::{has_pending_for, recover_interrupted};
 
 use crate::owned::ProvenFile;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const STAGE_FORMAT: u32 = 1;
 pub(crate) const STAGE_SUBDIR: &str = "prune-stage";
 pub(crate) const PRESERVED_SUBDIR: &str = "preserved";
-const META_NAME: &str = "meta.json";
+pub(crate) const META_NAME: &str = "meta.json";
 pub(crate) const FILES_SUBDIR: &str = "files";
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -320,9 +321,9 @@ fn write_stage_meta(
     fsutil::write_atomic(&stage_dir.join(META_NAME), &bytes, true, false)
 }
 
-pub(crate) fn read_stage_meta(run_dir: &Path) -> Result<StageMeta, ()> {
-    let text = fs::read_to_string(run_dir.join(META_NAME)).map_err(|_| ())?;
-    let meta: StageMeta = serde_json::from_str(&text).map_err(|_| ())?;
+pub(crate) fn parse_stage_meta(bytes: &[u8]) -> Result<StageMeta, ()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let meta: StageMeta = serde_json::from_str(text).map_err(|_| ())?;
     if meta.format != STAGE_FORMAT
         || meta.worktree.is_empty()
         || meta.git_dir.is_empty()
@@ -333,6 +334,29 @@ pub(crate) fn read_stage_meta(run_dir: &Path) -> Result<StageMeta, ()> {
     Ok(meta)
 }
 
+pub(crate) fn read_stage_meta(run_dir: &Path) -> Result<StageMeta, ()> {
+    let bytes = fs::read(run_dir.join(META_NAME)).map_err(|_| ())?;
+    parse_stage_meta(&bytes)
+}
+
+pub(crate) fn serialize_preserved_meta(
+    wt: &Path,
+    git_dir: &Path,
+    reason: &str,
+    rels: &[String],
+) -> Option<Vec<u8>> {
+    let meta = PreservedMeta {
+        format: STAGE_FORMAT,
+        worktree: wt.to_string_lossy().into_owned(),
+        git_dir: git_dir.to_string_lossy().into_owned(),
+        reason: reason.to_string(),
+        files: rels.to_vec(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&meta).ok()?;
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
 pub(crate) fn write_preserved_meta(
     state_dir: &Path,
     run_id: &str,
@@ -341,15 +365,7 @@ pub(crate) fn write_preserved_meta(
     reason: &str,
     rels: &[String],
 ) {
-    let meta = PreservedMeta {
-        format: STAGE_FORMAT,
-        worktree: wt.to_string_lossy().into_owned(),
-        git_dir: git_dir.to_string_lossy().into_owned(),
-        reason: reason.to_string(),
-        files: rels.to_vec(),
-    };
-    if let Ok(mut bytes) = serde_json::to_vec_pretty(&meta) {
-        bytes.push(b'\n');
+    if let Some(bytes) = serialize_preserved_meta(wt, git_dir, reason, rels) {
         let path = state_dir
             .join(PRESERVED_SUBDIR)
             .join(run_id)
@@ -358,7 +374,7 @@ pub(crate) fn write_preserved_meta(
     }
 }
 
-fn wt_label(wt: &Path) -> String {
+pub(crate) fn wt_label(wt: &Path) -> String {
     let raw = wt
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

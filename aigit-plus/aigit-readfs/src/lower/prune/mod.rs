@@ -13,6 +13,7 @@
 
 mod auto;
 mod refs;
+mod schedule;
 #[cfg(test)]
 mod tests;
 
@@ -21,13 +22,16 @@ pub use auto::{
     parse_expire, read_prune_config_from, read_prune_config_in, spawn_auto_prune_if_needed,
 };
 
-use super::{LAST_PRUNE, LOCKS_DIR, PRUNE_LOCK, entry_lock_path, is_commit_hex};
+use super::{LOCKS_DIR, PRUNE_LOCK, entry_lock_path, is_commit_hex};
 use crate::config::RepoCtx;
 use crate::slots::io_error;
 use crate::{Result, timeouts};
 use aigit_plugin_kit::fsutil::{self, FileLock};
-use auto::{AutoDecision, decide_auto, expire_secs, in_cooldown, is_never, record_cooldown};
+use auto::{AutoDecision, decide_auto, expire_secs, is_never};
 use refs::RefCollector;
+use schedule::{
+    AutoRunContext, enter_auto_prune, finish_real_prune, in_cooldown, record_auto_runner_backoff,
+};
 use serde::Serialize;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -170,19 +174,14 @@ pub fn auto_prune_if_needed(repo: &Path, store: &Path) -> Result<Option<PruneRep
     prune_auto(repo, store)
 }
 
-fn acquire_prune_lock(store: &Path, mode: RunMode, dry_run: bool) -> Result<Option<FileLock>> {
+fn acquire_manual_prune_lock(store: &Path, dry_run: bool) -> Result<Option<FileLock>> {
     if dry_run {
         return Ok(None);
     }
     let lock_path = store.join(PRUNE_LOCK);
-    match mode {
-        RunMode::Manual => Ok(Some(
-            fsutil::lock_exclusive(&lock_path).map_err(|e| io_error(&lock_path, e))?,
-        )),
-        RunMode::Auto { .. } => {
-            fsutil::try_lock_exclusive(&lock_path).map_err(|e| io_error(&lock_path, e))
-        }
-    }
+    Ok(Some(
+        fsutil::lock_exclusive(&lock_path).map_err(|e| io_error(&lock_path, e))?,
+    ))
 }
 
 fn list_store_entries(store: &Path) -> Result<Vec<StoreEntry>> {
@@ -226,23 +225,28 @@ fn run_prune(
         }));
     }
     let store = std::fs::canonicalize(&opts.store).map_err(|e| io_error(&opts.store, e))?;
-    let _prune_guard = match acquire_prune_lock(&store, mode, opts.dry_run)? {
-        None if !opts.dry_run => return Ok(None),
-        guard => guard,
+    let (_prune_guard, auto_ctx): (Option<FileLock>, Option<AutoRunContext>) = match mode {
+        RunMode::Manual => (acquire_manual_prune_lock(&store, opts.dry_run)?, None),
+        RunMode::Auto { .. } => {
+            crate::testhook::pause("auto_prune_runner_before_lock");
+            let Some((guard, ctx)) = enter_auto_prune(&store)? else {
+                return Ok(None);
+            };
+            (Some(guard), Some(ctx))
+        }
     };
 
     let now = SystemTime::now();
     // 单次枚举目录，自动模式阈值判定与后续扫描直接复用，不再重复 `read_dir`（C7）。
     let entries = list_store_entries(&store)?;
     if let RunMode::Auto { threshold } = mode {
-        if in_cooldown(&store) {
-            return Ok(None);
-        }
         let (total, expired, orphans) = count_from_entries(&store, &entries, now, opts.expire)?;
         match decide_auto(total, expired, orphans, threshold) {
             AutoDecision::Skip => return Ok(None),
             AutoDecision::Backoff => {
-                record_cooldown(&store, false);
+                if let Some(ctx) = auto_ctx {
+                    record_auto_runner_backoff(&store, ctx)?;
+                }
                 return Ok(None);
             }
             AutoDecision::Run => {}
@@ -280,7 +284,7 @@ fn run_prune(
     if !opts.dry_run {
         sweep_dangling_locks(&store, &locks_dir);
         let did_work = !report.pruned.is_empty() || !report.pruned_tmp.is_empty();
-        record_cooldown(&store, did_work);
+        finish_real_prune(&store, did_work, auto_ctx);
     }
     report.pruned.sort();
     report.pruned_tmp.sort();

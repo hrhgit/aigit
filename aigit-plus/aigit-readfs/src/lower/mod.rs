@@ -36,6 +36,10 @@ use std::time::SystemTime;
 pub(crate) const LOCKS_DIR: &str = ".locks";
 /// 下层库全局清理锁：手动 `cow prune` 和后台 `cow prune --auto` 共用。
 pub(crate) const PRUNE_LOCK: &str = ".prune.lock";
+/// 下层库清理调度协调锁：串行化自动清理探测、唯一 runner 启动、Backoff 更新与冷却提交。
+pub(crate) const PRUNE_SCHEDULE_LOCK: &str = ".prune-schedule.lock";
+/// 下层库清理调度状态文件（仅在 `.prune-schedule.lock` 内读写）。
+pub(crate) const PRUNE_SCHEDULE_STATE: &str = ".prune-schedule.json";
 /// 下层库清理冷却与退避记录文件：手动和自动清理共用。
 pub(crate) const LAST_PRUNE: &str = ".last-prune";
 /// 下层库里记下的所属仓库 `common_dir`，供仓外身份核对查找仓库（C11）。

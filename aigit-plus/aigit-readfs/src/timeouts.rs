@@ -45,6 +45,9 @@ pub const TEST_PAUSE: Duration = Duration::from_secs(30);
 /// 回收 `.locks/` 悬空锁文件时的宽限，避免删掉并发刚建的锁文件。
 pub const PRUNE_LOCK_FRESH_GRACE: Duration = Duration::from_secs(2);
 
+/// 后台自动清理 runner 启动占位租约：防止子进程在接管 `.prune.lock` 前意外退出导致永久占位。
+pub const AUTO_PRUNE_LAUNCH_LEASE: Duration = Duration::from_secs(30);
+
 /// 判“还有人在用”之前的异步释放收尾等待上限（FUSE 异步 `RELEASE` 与内核挂载引用释放）。
 pub const RELEASE_SETTLE: Duration = Duration::from_secs(2);
 /// 收尾等待的初始退避间隔与单步上限（从 20ms 起翻倍至 320ms，避免忙等）。

@@ -111,7 +111,10 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
     let mut notes = if opts.dry_run {
         Vec::new()
     } else {
-        prune_stage::recover_interrupted(&repo.state_dir, &repo.common_dir)
+        prune_stage::recover_interrupted_in_disk(
+            disk.as_ref().expect("non-dry-run prune holds pinned disk"),
+            &repo.common_dir,
+        )
     };
 
     let all_wts = repo.worktrees()?;

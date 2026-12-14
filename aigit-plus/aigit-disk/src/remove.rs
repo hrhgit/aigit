@@ -11,11 +11,11 @@ mod quarantine;
 mod tree;
 
 pub use self::disk::empty_trash;
-pub(crate) use self::disk::{PinnedDisk, RemoveError, map_error};
+pub(crate) use self::disk::{PinnedDisk, RemoveError, map_error, unique_slot_in};
+pub(crate) use self::quarantine::{ItemDeleteResult, QuarantineBox};
 pub(crate) use self::tree::{EntryStamp, VerifiedTree, capture_entry_stamp};
 
-use self::disk::{classify_dir_err, unique_slot_in};
-use self::quarantine::QuarantineBox;
+use self::disk::classify_dir_err;
 use self::tree::{DeleteOutcome, remove_verified_tree};
 use crate::prune_guard::strip_trailing_sep;
 use aigit_plugin_kit::platform::{DirFd, FileIdentity, is_symlink_or_not_dir_error};

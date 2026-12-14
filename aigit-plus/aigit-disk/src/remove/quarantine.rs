@@ -15,7 +15,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 /// 单次已核实树删除独占的 `0o700` 私有隔离目录。
-pub(super) struct QuarantineBox {
+pub(crate) struct QuarantineBox {
     root_fd: DirFd,
     root_path: PathBuf,
     root_ids: Vec<FileIdentity>,
@@ -26,14 +26,14 @@ pub(super) struct QuarantineBox {
 
 /// 单个条目经“原子隔离 -> 身份复核 -> 删除或保全”后的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ItemDeleteResult {
+pub(crate) enum ItemDeleteResult {
     Deleted,
     MissingBeforeQuarantine,
     MismatchedAndPreserved,
 }
 
 impl QuarantineBox {
-    pub(super) fn create(disk: &PinnedDisk) -> Result<Self, RemoveError> {
+    pub(crate) fn create(disk: &PinnedDisk) -> Result<Self, RemoveError> {
         if !disk.matches_path_now() {
             return Err(RemoveError::UnsafePath(format!(
                 "创建隔离目录前 disk 目录链已变化：{}",
@@ -69,7 +69,7 @@ impl QuarantineBox {
         })
     }
 
-    pub(super) fn matches_path_now(&self, disk: &PinnedDisk) -> bool {
+    pub(crate) fn matches_path_now(&self, disk: &PinnedDisk) -> bool {
         disk.matches_path_now()
             && DirFd::open_absolute(&self.root_path).is_ok_and(|(_, ids)| ids == self.root_ids)
             && self
@@ -78,7 +78,7 @@ impl QuarantineBox {
                 .is_ok_and(|st| st.is_dir() && st.identity() == self.box_id)
     }
 
-    pub(super) fn preserve_token(
+    pub(crate) fn preserve_token(
         &self,
         disk_fd: &DirFd,
         token: &OsStr,
@@ -94,7 +94,7 @@ impl QuarantineBox {
     }
 
     /// 结束隔离会话：若空则原子删掉独占槽位；若残留任何未预期条目，完整迁入持久 `preserved/`。
-    pub(super) fn cleanup_or_preserve(self, disk_fd: &DirFd) -> Result<(), RemoveError> {
+    pub(crate) fn cleanup_or_preserve(self, disk_fd: &DirFd) -> Result<(), RemoveError> {
         drop(self.fd);
         match self.root_fd.unlink_dir(&self.slot_name) {
             Ok(()) => Ok(()),
@@ -162,7 +162,7 @@ impl QuarantineBox {
     /// 原子隔离到私有 `q-slot` -> 无跟随打开并核对 `dev/ino` 且为空
     /// -> 不符（文件/软链接/新目录/非空目录）则完整保全到 `preserved/`，相符才释放钉住句柄并 `unlink_dir`。
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn quarantine_and_remove_dir(
+    pub(crate) fn quarantine_and_remove_dir(
         &self,
         disk: &PinnedDisk,
         src_fd: &DirFd,

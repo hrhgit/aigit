@@ -36,10 +36,10 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
 
 ### 2. 清理（一条路）
 
-手动 `cow prune` 与后台 `cow prune --auto` 走同一个 `run_prune`、同一把 `.prune.lock`（手动阻塞、自动非阻塞）、同一个加锁的 `.last-prune` 冷却退避文件与同一套 `git --git-dir config --includes` 配置读取（非法统一报 `config`）。
+手动 `cow prune` 与后台 `cow prune --auto` 走同一个 `run_prune`、同一把执行锁 `.prune.lock`（手动阻塞、自动非阻塞）、同一把极短临界区协调锁 `.prune-schedule.lock`（配合 `.prune-schedule.json` 协调探锁、唯一 runner 启动占位、Backoff 更新、runner 接管复核与冷却提交，不依赖 `/proc/locks` 或 PID namespace 可见性）、同一个 `.last-prune` 冷却退避文件与同一套 `git --git-dir config --includes` 配置读取（非法统一报 `config`）。
 
 - **引用根集采不全就报错中止**：主干（直读松散 `refs/aigit/main` 与 `packed-refs`，按文件邮戳缓存，只在重检变化时重读，不再为每个候选起 `git rev-parse`）、主工作树及全部链接工作树（共用 `list_worktrees` 与 `layer_of`）、显式 `--layer`。除 `NotFound` 与键不存在外，任一错都中止清理。
-- **触发与删除同一口径**：自动清理先查 `.last-prune` 冷却并在全库扫描前对 `.prune.lock` 做忙锁探测（忙时立刻返回），再单次 `read_dir` 统计总份数、已过宽限期份数与孤儿目录数：有孤儿目录（`orphans > 0`）或已过宽限期份数超过 `aigit-readfs.autoPrune` 时复检 `.prune.lock` 空闲后触发后台清理；高频主干下份数超阈值但无孤儿且未过期时，取 `.prune.lock` 后复核最新 `.last-prune` 仍未变化且未进入冷却才延长（避免并发翻倍或覆盖清理重置），冷却从 5 分钟起指数退避至 6 小时（实际删 0 份同规则）。
+- **触发与删除同一口径**：自动清理先做无锁冷却快检，再短暂持 `.prune-schedule.lock` 采样调度代数/冷却并核对无活跃 `.prune.lock` 或待启动占位（与 runner 非阻塞抢 `.prune.lock` 互斥，避免探锁引起假忙跳过），放锁后单次 `read_dir` 统计总份数、已过宽限期份数与孤儿目录数：有孤儿目录（`orphans > 0`）或已过宽限期份数超过 `aigit-readfs.autoPrune` 时再持 `.prune-schedule.lock` 写入带 30 秒启动租约的 `pending_runner` 占位并唯一拉起后台 `cow prune --auto`（若扫描窗口内仅有并发 `Backoff` 写冷却而无真实清理，标记 `bypass_backoff` 避免旧 `Backoff` 挡住新 `Run`）；高频主干下份数超阈值但无孤儿且未过期时，持 `.prune-schedule.lock` 复核调度代数、`.last-prune` 仍未变化且无活跃/待启动清理才延长（避免并发翻倍或覆盖清理重置），冷却从 5 分钟起指数退避至 6 小时（实际删 0 份同规则，且越过并发 Backoff 的 runner 不二次翻倍）。手动与自动真实清理完成时在持 `.prune.lock` 期间短暂取 `.prune-schedule.lock` 提交冷却与真实清理代数（持 `.prune-schedule.lock` 期间绝不阻塞等 `.prune.lock`，无死锁）。
 
 ### 3. 换下层（一个规划函数、一个事务）
 

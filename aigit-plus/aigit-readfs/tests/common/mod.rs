@@ -42,8 +42,15 @@ impl Drop for Scratch {
         }
         let data = self.inner.root.join("repo").join(".git").join("aigit");
         if data.is_dir() {
-            let prune_lock = data.join("cow").join("lowers").join(".prune.lock");
-            wait_center_idle(&data, &[prune_lock], Duration::from_secs(30));
+            let lowers = data.join("cow").join("lowers");
+            wait_center_idle(
+                &data,
+                &[
+                    lowers.join(".prune.lock"),
+                    lowers.join(".prune-schedule.lock"),
+                ],
+                Duration::from_secs(30),
+            );
         }
     }
 }
@@ -231,8 +238,15 @@ pub fn settle_repo(lab: &Scratch, repo: &Path) {
         }
     });
     let data = repo.join(".git").join("aigit");
-    let prune_lock = data.join("cow").join("lowers").join(".prune.lock");
-    wait_center_idle(&data, &[prune_lock], WAIT_LIMIT);
+    let lowers = data.join("cow").join("lowers");
+    wait_center_idle(
+        &data,
+        &[
+            lowers.join(".prune.lock"),
+            lowers.join(".prune-schedule.lock"),
+        ],
+        WAIT_LIMIT,
+    );
 }
 
 pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
