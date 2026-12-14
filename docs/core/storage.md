@@ -70,7 +70,7 @@ Aigit-Label: task=login
 | `state.db`（及 `-wal`/`-shm`） | 内核 | 内核 SQLite 库（12 张表，见下节） |
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
-| `runner.lock`、`branch.lock`、`event-locks/<编码>.event.lock` | 命令行 | 检查派发、`main` 分支对齐和每个订阅者各自的投递锁。自动跟随按工作目录使用各自的 `aigit-work.lock` |
+| `runner.lock`、`runner-selection.lock`、`runner-locks/<entry>.lock`、`branch.lock`、`event-locks/<编码>.event.lock` | 命令行 | 检查派发选择、条目检查、`main` 分支对齐和每个订阅者各自的投递锁。自动跟随按工作目录使用各自的 `aigit-work.lock` |
 | `queue.log`、`plugin.log` | 命令行 | 排队的后台程序（含 `git maintenance`）与投递事件的后台程序日志（超 1 MB 从头写） |
 | `mainhook.json`（及 `.tmp`） | 命令行 | 主检出提交重放和自动跟随的写入记录。分支目录在自己的 git 目录用同格式的 `aigit-apply.json` |
 | `tmp/` | 命令行 | 外调程序标准输入/输出/错误暂存（`hook-*`/`event-<编码>-<pid>`/`status-*`/`follow-*` 各带 `.in`/`.out`/`.err`，事件临时文件按订阅者隔离） |

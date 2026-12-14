@@ -70,7 +70,12 @@ enum JsonReply {
 /// Ask one check (`check_by`: `"pre-land"` for `hooks/pre-land`, or plugin name)
 /// about `entry`, record its health, and write back its `op: "verdict"`.
 /// Returns `Ok(true)` if a verdict was submitted, `Ok(false)` if stopped early.
-pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> Result<bool> {
+pub(crate) fn ask_and_submit(
+    center: &Center,
+    entry: &Value,
+    check_by: &str,
+    lock_env: Option<&str>,
+) -> Result<bool> {
     let entry_id = entry["entry"].as_i64().unwrap_or(0);
     let candidate = entry["candidate"].as_str().unwrap_or("");
     if candidate.is_empty() {
@@ -79,7 +84,6 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
     let program_name = if check_by == POINT { "" } else { check_by };
     let program = exec::resolve_one(center, POINT, KEY, program_name);
     let input = build_input(center, entry)?;
-    let scratch = format!("hook-{entry_id}");
     let stop = || -> Result<bool> {
         let resp = center.ask(json!({"op": "queue", "entry": entry_id}))?;
         let cur = &resp["entries"][0];
@@ -89,7 +93,7 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
     };
 
     center.done();
-    let decision = ask_one(center, &program, &input, &scratch, &stop)?;
+    let decision = ask_one(center, &program, &input, lock_env, &stop)?;
     let version = entry["version"].as_str().unwrap_or("");
     let is_land = entry["kind"].as_str() == Some("land");
 
@@ -289,7 +293,7 @@ fn ask_one(
     center: &Center,
     program: &Program,
     input: &str,
-    scratch: &str,
+    lock_env: Option<&str>,
     stop: &dyn Fn() -> Result<bool>,
 ) -> Result<Decision> {
     let named = |mut said: Said| {
@@ -300,7 +304,7 @@ fn ask_one(
         };
         said
     };
-    Ok(match answer(center, program, input, scratch, stop)? {
+    Ok(match answer(center, program, input, lock_env, stop)? {
         Decision::Deny(said) => Decision::Deny(named(said)),
         Decision::Pending(said) => Decision::Pending(named(said)),
         other => other,
@@ -311,18 +315,19 @@ fn answer(
     center: &Center,
     program: &Program,
     input: &str,
-    scratch: &str,
+    lock_env: Option<&str>,
     stop: &dyn Fn() -> Result<bool>,
 ) -> Result<Decision> {
     let deny = |why: String| Ok(Decision::Deny(Said::new(why)));
     let infra_deny = |kind: InfraKind, why: String| Ok(Decision::Deny(Said::infra(kind, why)));
-    let mut cmd = match program.command(POINT, Called::PreLand, &Places::of(center)) {
-        Ok(cmd) => cmd,
-        Err(why) => return infra_deny(why.kind, why.message),
-    };
+    let mut cmd =
+        match program.command_with_locks(POINT, Called::PreLand, &Places::of(center), lock_env) {
+            Ok(cmd) => cmd,
+            Err(why) => return infra_deny(why.kind, why.message),
+        };
     cmd.current_dir(&center.dir);
     let limit = center.git.config_secs("aigit.hookTimeout", 3600);
-    let scratch = exec::scratch(&center.dir, scratch)?;
+    let scratch = exec::unique_scratch(&center.dir, POINT)?;
     let (status, stdout, stderr) = match exec::run(cmd, &scratch, input, limit, stop)? {
         Ran::Exited {
             status,

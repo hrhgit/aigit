@@ -4,14 +4,13 @@
 
 use crate::git::Repo;
 use aigit_graph::Graph;
+use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const CACHE_FORMAT: u32 = 1;
-static NEXT_CACHE_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// 一个带 `[package]` 的 Cargo 包。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -78,7 +77,9 @@ impl PackageMap {
             };
         }
         let cargo_paths: Vec<String> = manifests.iter().map(|(p, _)| p.clone()).collect();
+        // 读不全时只在本次按未知包处理，不能拿空表覆盖并发检查写好的缓存。
         let files = repo.read_files(main, &cargo_paths).unwrap_or_default();
+        let complete = files.len() == manifests.len();
         let mut cargo_pkgs = HashMap::new();
         let mut dir_by_pkg_name = HashMap::new();
         let mut dir_by_crate_ident = HashMap::new();
@@ -93,16 +94,18 @@ impl PackageMap {
             }
         }
         let reachable = compute_reachable(&cargo_pkgs, &dir_by_pkg_name);
-        save_cache(
-            repo,
-            &CachedCargoMap {
+        if complete {
+            let cached = CachedCargoMap {
                 format: CACHE_FORMAT,
                 manifests,
                 cargo_pkgs: cargo_pkgs.clone(),
                 dir_by_crate_ident: dir_by_crate_ident.clone(),
                 reachable: reachable.clone(),
-            },
-        );
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cached) {
+                let _ = fsutil::write_atomic(&cache_path(repo), &bytes, false, false);
+            }
+        }
         Self {
             roots,
             cargo_pkgs,
@@ -163,28 +166,6 @@ fn load_cache(repo: &Repo, manifests: &[(String, String)]) -> Option<CachedCargo
         return None;
     }
     Some(cached)
-}
-
-/// 原子写盘（临时文件换名）；缓存丢失或不可写时降级仅返回内存结果，不做 fsync。
-fn save_cache(repo: &Repo, cached: &CachedCargoMap) {
-    let Ok(bytes) = serde_json::to_vec(cached) else {
-        return;
-    };
-    if fs::create_dir_all(&repo.state_dir).is_err() {
-        return;
-    }
-    let tmp = repo.state_dir.join(format!(
-        "pkgmap.json.{}.{}.tmp",
-        std::process::id(),
-        NEXT_CACHE_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    if fs::write(&tmp, &bytes).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return;
-    }
-    if fs::rename(&tmp, cache_path(repo)).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
 }
 
 fn compute_reachable(

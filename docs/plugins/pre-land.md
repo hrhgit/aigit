@@ -64,7 +64,7 @@
 - **检查程序标识（`by`）**：在所有 JSON（队列的 `checks`、`detail`、`waiting`/`rejected` 事件、`queue_alarms`、`hook_infra`）里，`hooks/pre-land` 的 `by` 都是 `"pre-land"`，登记的插件的 `by` 是插件名（如 `"bigfile"`）。
 - 登记了几个检查程序时按配置顺序一个一个问（`hooks/pre-land` 最先），前一个放行才问下一个。重问（`aigit.reaskAfter`）和 `aigit queue retry` 只撤/重问说了 `pending` 的检查程序（`queue retry` 只撤每条 `pending` 结论各自所指对象上的 `pending`，不动同一检查程序在另一对象上或别的检查程序已有的 `pass`/`fail`）。
 - 运行超过 `aigit.hookTimeout` 秒（默认 3600）算不放行。输出最多收 4 MB。
-- 排队的后台程序调检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：在回调里跑会等结果的 `land`/`revert`/`queue wait` 立刻报 `nested`，带 `--no-wait` 的、只读命令与 `verdict` 照常运行（详见 `../core/main-branch.md` 的“锁顺序”）。
+- 排队的后台程序调检查程序时不拿内核锁。独立条目并发派发，同一条目从重读队列到写回结论由条目锁串行保护；经 `AIGIT_LOCKS` 导出该检查的重入标记，所以在回调里运行会等结果的 `land`/`revert`/`queue wait` 立即报 `nested`，带 `--no-wait` 的、只读命令与 `verdict` 照常运行（详见 `../core/main-branch.md` 的“锁顺序”）。
 - 运行的目录是数据目录；环境变量里有 `GIT_DIR`，所以 `git` 命令直接能用。
 - 登记了名字却找不到程序：一律不放行。拿掉插件时记得把配置也拿掉。
 - **区分环境/协议故障和正常拒绝，并报中心级警报。** 找不到程序、配置名字不合法、启动失败、超时、输出超限、JSON 回答不合协议，或检查程序在 `deny` 回答里带 `"infra": true` 导致的被拒，条目与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer`、`infra` 之一）。每个仍在配置里的检查程序若最近一次回答是环境故障，会现算为一条中心级警报进入 `aigit status`（`alarm: "hook_infra"`，写明 `program`、`by`、`kind`、`first_seen` 等）；下次正常回答或移出配置后警报立即撤掉。

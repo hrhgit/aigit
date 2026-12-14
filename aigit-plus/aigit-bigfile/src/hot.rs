@@ -169,12 +169,12 @@ pub fn conflict_found(
     state: &mut State,
     change: &str,
     with: Option<&str>,
-    paths: &[String],
+    paths: BTreeSet<String>,
     day: i64,
 ) {
     let key = pair_key(change, with);
-    let now: BTreeSet<String> = paths.iter().cloned().collect();
-    let before = state.pairs.insert(key, now.clone()).unwrap_or_default();
+    let now = state.pairs.entry(key).or_default();
+    let before = std::mem::replace(now, paths);
     let version_of = |id: &str| {
         state
             .changes

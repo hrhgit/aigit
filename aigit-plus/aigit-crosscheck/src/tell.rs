@@ -2,13 +2,12 @@
 //! - `aigit-crosscheck:todo:<path>`：另一方已在主干，需一并处理的 `--todo`；
 //! - `aigit-crosscheck:note:<path>`：另一并行工作目录未落地时的附注；
 //! - 发外部 `tell` 之前先把拟通知的 `(dir, key)` 持久化，避免中途崩溃残留孤儿 `--todo`；
-//! - 损坏恢复时主动查 `aigit agent status` 与 `aigit dirs` 清掉无活跃命中的残留键。
+//! - 损坏恢复时主动查 `aigit agent status` 清掉无活跃命中的残留键。
 
 use crate::aigit::{self, OpenChange};
 use crate::check::should_tell;
-use crate::git::Repo;
 use crate::peer::{collect_dirs, hit_main_label, hit_peer_label};
-use crate::state::{self, HeldNotice, Hit, State};
+use crate::state::{HeldNotice, Hit, State, Writer};
 use crate::{Result, names, signature, unique};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -64,18 +63,17 @@ struct SendItem {
     version: String,
 }
 
-/// 同步全部工作目录的提醒：发新话、撤旧话、记录未送出的 `held`。
+/// 同步全部工作目录的提醒。关闭开关和卸载都传空列表，按同一套规则撤话、保留失败重试。
 pub fn sync(
-    repo: &Repo,
+    writer: &Writer,
     st: &mut State,
     changes: &[OpenChange],
     quarantined: bool,
-    tell_enabled: bool,
 ) -> Result<()> {
-    if !tell_enabled {
-        st.held.clear();
-        clear_all_told(repo, st, quarantined);
-        return Ok(());
+    if quarantined {
+        for (dir, key) in aigit::agent_held_keys(writer, KEY_PREFIX) {
+            st.told_keys.entry(dir).or_default().insert(key);
+        }
     }
     let prev_held: HashMap<(String, String, String), i64> = st
         .held
@@ -83,23 +81,24 @@ pub fn sync(
         .map(|h| ((h.change.clone(), h.key.clone(), h.reason.clone()), h.since))
         .collect();
     let now = crate::now();
-    let (to_send, mut next_held) = build_desired(st, changes, &prev_held, now);
+    let (to_send, next_held) = build_desired(st, changes, &prev_held, now);
 
     let prev_told = st.told_keys.clone();
     // 崩溃安全：调外部 `agent tell` 前先把拟通知的 `(dir, key)` 落盘，断电后下次检查或卸载也能撤回。
-    if !to_send.is_empty() {
-        for item in &to_send {
-            st.told_keys
-                .entry(item.dir.clone())
-                .or_default()
-                .insert(item.key.clone());
-        }
-        state::save(repo, st)?;
+    for item in &to_send {
+        st.told_keys
+            .entry(item.dir.clone())
+            .or_default()
+            .insert(item.key.clone());
+    }
+    if !to_send.is_empty() || quarantined {
+        writer.save(st)?;
     }
 
     let mut next_told: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut desired_pairs: HashSet<(String, String)> = HashSet::new();
     let mut failed_file_groups: HashSet<(String, String)> = HashSet::new();
+    let mut failed_held = Vec::new();
 
     for item in to_send {
         desired_pairs.insert((item.dir.clone(), item.key.clone()));
@@ -114,7 +113,7 @@ pub fn sync(
             todo: item.todo,
             paths: &paths,
         };
-        match aigit::tell(repo, &item.dir, &item.key, Some(words)) {
+        match aigit::tell(writer, &item.dir, &item.key, Some(words)) {
             Ok(()) => {
                 next_told.entry(item.dir).or_default().insert(item.key);
             }
@@ -133,7 +132,7 @@ pub fn sync(
                     .get(&(item.change.clone(), item.key.clone(), reason.to_string()))
                     .copied()
                     .unwrap_or(now);
-                next_held.push(HeldNotice {
+                failed_held.push(HeldNotice {
                     change: item.change,
                     dir: Some(item.dir),
                     key: item.key,
@@ -148,33 +147,16 @@ pub fn sync(
     }
 
     clear_obsolete(
-        repo,
-        &prev_told,
-        quarantined,
+        writer,
+        prev_told,
         &desired_pairs,
         &failed_file_groups,
         &mut next_told,
     );
     st.told_keys = next_told;
     st.held = next_held;
-    Ok(())
-}
-
-/// 关闭开关或卸载插件时，撤掉全部已发提醒；单次 `--clear` 失败且目录仍存在时保留重试。
-pub fn clear_all_told(repo: &Repo, st: &mut State, quarantined: bool) {
-    let mut candidates = st.told_keys.clone();
-    if quarantined {
-        collect_orphan_keys(repo, &mut candidates);
-    }
-    let mut keep: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (dir, keys) in candidates {
-        for key in keys {
-            if aigit::tell(repo, &dir, &key, None).is_err() && Path::new(&dir).exists() {
-                keep.entry(dir.clone()).or_default().insert(key);
-            }
-        }
-    }
-    st.told_keys = keep;
+    st.held.extend(failed_held);
+    writer.save(st)
 }
 
 /// 构造本次每个工作目录按 `(path, todo)` 分组的待发提醒；远端目录静默跳过，本地缺目录记入 `held`。
@@ -288,17 +270,12 @@ fn group_header(todo: bool, sources: &BTreeSet<String>) -> String {
 }
 
 fn clear_obsolete(
-    repo: &Repo,
-    prev_told: &BTreeMap<String, BTreeSet<String>>,
-    quarantined: bool,
+    writer: &Writer,
+    candidates: BTreeMap<String, BTreeSet<String>>,
     desired_pairs: &HashSet<(String, String)>,
     failed_file_groups: &HashSet<(String, String)>,
     next_told: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
-    let mut candidates = prev_told.clone();
-    if quarantined {
-        collect_orphan_keys(repo, &mut candidates);
-    }
     for (dir, keys) in candidates {
         for key in keys {
             if desired_pairs.contains(&(dir.clone(), key.clone())) {
@@ -311,16 +288,9 @@ fn clear_obsolete(
                 next_told.entry(dir.clone()).or_default().insert(key);
                 continue;
             }
-            if aigit::tell(repo, &dir, &key, None).is_err() && Path::new(&dir).exists() {
+            if aigit::tell(writer, &dir, &key, None).is_err() && Path::new(&dir).exists() {
                 next_told.entry(dir.clone()).or_default().insert(key);
             }
         }
-    }
-}
-
-/// 损坏恢复时主动向 `aigit agent status` 收集可能残留的本插件键。
-fn collect_orphan_keys(repo: &Repo, out: &mut BTreeMap<String, BTreeSet<String>>) {
-    for (dir, key) in aigit::agent_held_keys(repo, KEY_PREFIX) {
-        out.entry(dir).or_default().insert(key);
     }
 }

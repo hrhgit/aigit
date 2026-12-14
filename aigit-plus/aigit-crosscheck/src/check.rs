@@ -1,14 +1,16 @@
-//! 一次检查：对主干和所有还开着的改动做两种检查，命中并进记录；开关打开时经 `aigit agent tell` 说。
+//! 对主干和在途改动做名字、签名、唯一编号三种检查。
 
-use crate::aigit::{self, OpenChange};
+mod run;
+pub use run::{CheckReport, run, run_if_installed};
+
+use crate::aigit::OpenChange;
 use crate::code::Trees;
 use crate::diff::{self, FileDiff};
 use crate::git::Repo;
 use crate::resolve::{LangKey, PackageMap, lang_key};
-use crate::state::{self, Hit};
-use crate::{Result, main_uses, names, peer, signature, tell, unique};
+use crate::state::Hit;
+use crate::{Result, main_uses, names, peer, signature, unique};
 use aigit_graph::{Graph, Lang, RefKind, SignatureChange, diff_signatures};
-use serde::Serialize;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -17,76 +19,13 @@ use std::rc::Rc;
 /// 哪些事件之后要检查一遍：有新版本、主干动了、改动结束。
 pub const TRIGGERS: &[&str] = &["version", "landed", "main_advanced", "reverted", "closed"];
 
-/// 一次检查的结果。
-#[derive(Debug, Serialize)]
-pub struct CheckReport {
-    pub ok: bool,
-    pub main: Option<String>,
-    pub changes: usize,
-    pub active: usize,
-    /// 这次新出现的命中数。
-    pub new: usize,
-    pub problems: Vec<String>,
-}
-
-/// 检查一遍并记下。
-pub fn run(repo: &Repo) -> Result<CheckReport> {
-    Ok(run_inner(repo, false)?.expect("unconditional check returns report"))
-}
-
-/// 仅在插件仍登记于 `aigit.onEvent` 时持锁检查并记下，避免与并发 `uninstall` 竞态重发提醒。
-pub fn run_if_installed(repo: &Repo) -> Result<Option<CheckReport>> {
-    run_inner(repo, true)
-}
-
-fn run_inner(repo: &Repo, require_installed: bool) -> Result<Option<CheckReport>> {
-    let _lock = state::lock(repo)?;
-    if require_installed && !repo.on_event(crate::NAME)? {
-        return Ok(None);
-    }
-    let (mut st, quarantined) = state::load(repo, true)?;
-    let initial_main = repo.main_commit()?;
-    let changes = if initial_main.is_some() {
-        aigit::open_changes(repo)?
-    } else {
-        vec![]
-    };
-    // 列出改动之后再读一次主干，避免并发落地使某个改动的起点新于 `main`。
-    let main = if changes.is_empty() {
-        initial_main
-    } else {
-        repo.main_commit()?
-    };
-    let (found, problems) = match &main {
-        Some(m) => find(repo, m, &changes)?,
-        None => (vec![], vec![]),
-    };
-    let new = state::merge(&mut st, found);
-    let now = crate::now();
-    st.checked_main = main.clone();
-    st.checked_at = Some(now);
-    let active_problems: HashSet<&str> = problems.iter().map(String::as_str).collect();
-    st.problem_since
-        .retain(|p, _| active_problems.contains(p.as_str()));
-    for p in &problems {
-        st.problem_since.entry(p.clone()).or_insert(now);
-    }
-    st.problems = problems.clone();
-    let tell_enabled = repo.config_bool("aigit-crosscheck.tell", true)?;
-    tell::sync(repo, &mut st, &changes, quarantined, tell_enabled)?;
-    state::save(repo, &st)?;
-    Ok(Some(CheckReport {
-        ok: true,
-        main,
-        changes: changes.len(),
-        active: st.hits.iter().filter(|h| h.active).count(),
-        new: new.len(),
-        problems,
-    }))
-}
-
 /// 三种检查（名字、签名、唯一编号），给出这一次找到的全部命中。
-fn find(repo: &Repo, main: &str, changes: &[OpenChange]) -> Result<(Vec<Hit>, Vec<String>)> {
+fn find(
+    repo: &Repo,
+    main: &str,
+    changes: &[OpenChange],
+    rules: &[unique::Rule],
+) -> Result<Vec<Hit>> {
     let diffs: Vec<Vec<FileDiff>> = changes
         .iter()
         .map(|c| Ok(diff::parse(&repo.diff(&c.base, &c.commit)?)))
@@ -98,8 +37,7 @@ fn find(repo: &Repo, main: &str, changes: &[OpenChange]) -> Result<(Vec<Hit>, Ve
         name_hits(repo, main, &mut trees, changes, &diffs)?
     };
 
-    let (rules, problems) = unique::load_rules(repo)?;
-    for rule in &rules {
+    for rule in rules {
         let main_keys = unique::keys_in_tree(repo, main, rule)?;
         let sides = changes
             .iter()
@@ -116,7 +54,7 @@ fn find(repo: &Repo, main: &str, changes: &[OpenChange]) -> Result<(Vec<Hit>, Ve
         hits.extend(unique::check(repo, rule, main, &main_keys, &sides)?);
     }
     peer::attach_dirs(&mut hits, changes);
-    Ok((hits, problems))
+    Ok(hits)
 }
 
 /// 一个改动的 diff 形态摘要：用于跳过不必要的基线/最新一版/起点建图与 diff。

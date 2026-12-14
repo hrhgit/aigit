@@ -68,8 +68,9 @@ pub fn open_changes(repo: &Repo) -> Option<Vec<OpenChange>> {
 pub fn events_since(repo: &Repo, since: i64, limit: usize) -> Option<Vec<Value>> {
     let since_s = since.to_string();
     let limit_s = limit.to_string();
-    let v = run_json(repo, &["events", "--since", &since_s, "--limit", &limit_s])?;
-    Some(v["events"].as_array().cloned().unwrap_or_default())
+    let mut v = run_json(repo, &["events", "--since", &since_s, "--limit", &limit_s])?;
+    let events = v["events"].as_array_mut().map(std::mem::take);
+    Some(events.unwrap_or_default())
 }
 
 /// 改动的工作目录：区分本机目录、`dir_gone`、`dir_remote`、`dir_unknown`。

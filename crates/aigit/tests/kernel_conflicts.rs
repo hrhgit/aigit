@@ -352,9 +352,9 @@ fn main_record_survives_a_conflict_refresh_error() {
     assert_eq!(owed(), 0);
 }
 
-// 冲突重算一次只让一个进程做。占着的那个迟迟不放：等一小会儿就自己算，不一直等下去。
+// 主动冲突重算不受无关的 refresh.lock 阻挡。
 #[test]
-fn a_refresh_that_is_held_up_does_not_hold_the_others() {
+fn an_unrelated_refresh_lock_does_not_block_active_refresh() {
     let lab = Lab::new("held");
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "from w1");
@@ -372,13 +372,8 @@ fn a_refresh_that_is_held_up_does_not_hold_the_others() {
     let start = Instant::now();
     let seen = lab.ok(&w2, &["sync"]);
     assert!(
-        start.elapsed() < Duration::from_secs(30),
+        start.elapsed() < Duration::from_millis(1500),
         "{:?}",
-        start.elapsed()
-    );
-    assert!(
-        start.elapsed() > Duration::from_millis(1500),
-        "it did wait for the one that was at it: {:?}",
         start.elapsed()
     );
     let conflicts = seen["status"]["conflicts"].as_array().unwrap().clone();

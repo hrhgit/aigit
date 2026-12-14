@@ -63,7 +63,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 | 路径 | 锁获取序列与占位 |
 |---|---|
-| `queue run` 问检查 | `runner.lock(E,T)`（只在问 `pre-land`、重问和写回结论时持有，持有期间经 `AIGIT_LOCKS` 导出；拿不到就留给持有者，它放锁后复查）→ 经请求调内核。`session.prepare()` 时不拿，准备阶段的分支对齐叫 `followCommand` 也挡不住问检查 |
+| `queue run` 问检查 | `runner-selection.lock(E,B)`（只保护选择、探锁和清理）→ 试取 `runner.lock(E,T)` → `runner-locks/<entry>.lock(E,T)`（从新读队列、问 `pre-land` 到结论写回；结束时在选择锁内解锁并删文件）→ 经请求调内核。插件调用期间释放 `runner.lock` 和选择锁，保留条目锁。`session.prepare()` 时不拿这些锁 |
 | `mirror::align`（未检出分支） | `branch.lock(E,T)` → `cli/state.db` 写（`take_in` 在 `branch.lock` 外发 `advance` 请求） |
 | `mirror::align`（已检出分支） | `branch.lock(E,T)`（看）→ 放锁 → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch::advance` 短持 `branch.lock(E,T)` → 放锁后 `catch_up` / `reached_main` |
 | `queue run` 对齐分支与跟随主干 | 放开 `runner.lock` 后对齐分支。各目录独立试拿 `aigit-work.lock(E,T)` 并复核身份、占位和现场。主检出移动分支时短持 `branch.lock(E,T)`。`followCommand` 只占用本目录，其他目录可以并行推进。调度结果按本目录条件写入 `cli/state.db` |
@@ -73,7 +73,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `main-hook`（`post-commit`） | `aigit-work.lock(E,T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(E,T)` → 读状态并落盘 `mainhook.json` |
 | `plugin run` 送事件 | 全部订阅者都忙时，在 `session.prepare()` 之前直接返回。各订阅者独立试拿 `event-locks/<编码>.event.lock(E,T)`，只把该订阅者自己的锁经 `AIGIT_LOCKS` 导出给其回调。回调返回后按旧游标条件写入 `cli/state.db`，放锁后复查 |
 
-**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。排队的后台程序调检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `runner.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）、带 `--no-wait` 的 `land`/`revert`、写 `verdict` 或只读命令照常运行。只导出真正拿着的锁：`followCommand` 被叫时 `runner.lock` 已经放开，不在其中，回调里等一条要检查的落地由另一个排队的后台程序去问，等得到结果；在它自己的目录里运行要拿目录锁的命令仍报 `nested`。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
+**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）持有的锁和防止等待自身进度所需的逻辑锁标记写入环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。条目检查期间保留它的标记，即使 `runner.lock` 已释放，仍使 `queue wait`、等待结果的 `land`/`revert` 遇到该标记时立即报 `nested`，不再等待当前检查进程自身的结论。其它独立条目和目录可以继续工作。带 `--no-wait` 的命令、写 `verdict` 或只读命令照常运行。`followCommand` 不继承检查派发标记；脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
 
 主检出有未提交的修改挡住 `main` 跟上时属于正常状态，不是警报：状态记在 `cli/state.db` 的 `branch_note` 里，每个目录的 `aigit status` 正文给一行说明（`主检出 <目录> 有没提交的修改，main 落后主干 N 次落地；在那里运行 aigit sync 跟上`）。只有真的卡住（`conflict`/`unrelated`/`bad_ref`/`apart`、一次 `sync` 或自动追平失败、`catch_up_error`、或落后满一天）才进 `警报：` 段（`alarm: true`）。mirror 状态只在一处格式化（`mirror_line`），每条命令（含 `status`/`sync`/`publish`/`land`）只输出一次，`sync`/`publish` 不出空的 `警报：` 块。
 

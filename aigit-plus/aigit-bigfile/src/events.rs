@@ -20,6 +20,32 @@ const KEEP_DAYS: i64 = 90;
 const CHECKPOINT_EVERY: usize = 50;
 const REPLAY_PAGE: usize = 1000;
 
+struct Event {
+    seq: i64,
+    raw: Value,
+    conflict_paths: BTreeSet<String>,
+}
+
+impl Event {
+    fn new(mut raw: Value) -> Self {
+        let mut conflict_paths = BTreeSet::new();
+        if raw["kind"] == "conflict_found"
+            && let Some(Value::Array(paths)) = raw.get_mut("data").and_then(|d| d.get_mut("paths"))
+        {
+            for item in std::mem::take(paths) {
+                if let Value::String(path) = item {
+                    conflict_paths.insert(path);
+                }
+            }
+        }
+        Self {
+            seq: raw["seq"].as_i64().unwrap_or(0),
+            raw,
+            conflict_paths,
+        }
+    }
+}
+
 #[derive(Default)]
 struct BatchCache {
     versions: HashMap<String, Option<(String, String)>>,
@@ -37,26 +63,24 @@ impl BatchCache {
 
 pub fn handle(repo: &Repo, input: &str) -> Result<()> {
     let cfg = Config::load(repo)?;
-    let mut locked = state::lock(repo)?;
-    let mut cache = BatchCache::default();
-    let incoming: Vec<Value> = input
+    let mut incoming: Vec<Event> = input
         .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter_map(|l| serde_json::from_str(l.trim()).ok())
+        .map(Event::new)
         .collect();
+    let stop_before = incoming.iter().map(|ev| ev.seq).filter(|&s| s > 0).min();
 
+    // 正常投递和损坏重放共用同一批输入，拿锁后再按盘上的游标判重。
+    let mut cache = BatchCache::default();
+    let mut locked = state::lock(repo)?;
     if locked.quarantined {
-        let stop_before = incoming
-            .iter()
-            .filter_map(|ev| ev["seq"].as_i64())
-            .filter(|&s| s > 0)
-            .min();
         replay_history(repo, &cfg, &mut locked, stop_before, &mut cache)?;
     }
 
     let mut latest: BTreeMap<String, Look> = BTreeMap::new();
     let mut today = 0;
     let mut processed = 0usize;
-    for ev in &incoming {
+    for ev in &mut incoming {
         if apply_event(
             repo,
             &cfg,
@@ -69,7 +93,7 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
             None,
         ) {
             processed += 1;
-            if processed.is_multiple_of(CHECKPOINT_EVERY) {
+            if processed.is_multiple_of(CHECKPOINT_EVERY) && latest.is_empty() {
                 locked.save()?;
             }
         }
@@ -108,8 +132,8 @@ fn replay_history(
         }
         let full = page.len() == REPLAY_PAGE;
         let mut hit_stop = false;
-        for ev in &page {
-            let seq = ev["seq"].as_i64().unwrap_or(0);
+        for mut ev in page.into_iter().map(Event::new) {
+            let seq = ev.seq;
             if stop_before.is_some_and(|limit| seq >= limit) {
                 hit_stop = true;
                 break;
@@ -121,7 +145,7 @@ fn replay_history(
                 repo,
                 cfg,
                 &mut locked.state,
-                ev,
+                &mut ev,
                 &mut latest,
                 cache,
                 &mut today,
@@ -129,7 +153,7 @@ fn replay_history(
                 Some(&mut replay_cleared),
             ) {
                 replayed += 1;
-                if replayed.is_multiple_of(CHECKPOINT_EVERY) {
+                if replayed.is_multiple_of(CHECKPOINT_EVERY) && replay_cleared.is_empty() {
                     locked.save()?;
                 }
             }
@@ -185,18 +209,18 @@ fn apply_event(
     repo: &Repo,
     cfg: &Config,
     st: &mut State,
-    ev: &Value,
+    event: &mut Event,
     latest: &mut BTreeMap<String, Look>,
     cache: &mut BatchCache,
     today: &mut i64,
     silent: bool,
     replay_cleared: Option<&mut BTreeSet<(String, String)>>,
 ) -> bool {
-    let seq = ev["seq"].as_i64().unwrap_or(0);
-    if seq <= st.seq {
+    if event.seq <= st.seq {
         return false;
     }
-    st.seq = seq;
+    st.seq = event.seq;
+    let ev = &event.raw;
     let day = ev["time"].as_i64().unwrap_or_else(crate::now) / DAY;
     *today = (*today).max(day);
     let change = ev["change"].as_str().unwrap_or("").to_string();
@@ -213,11 +237,15 @@ fn apply_event(
             silent,
             replay_cleared,
         ),
-        "conflict_found" => {
-            let paths = data["paths"].as_array().into_iter().flatten();
-            let paths: Vec<String> = paths.filter_map(|p| Some(p.as_str()?.into())).collect();
-            hot::conflict_found(repo, cfg, st, &change, data["with"].as_str(), &paths, day);
-        }
+        "conflict_found" => hot::conflict_found(
+            repo,
+            cfg,
+            st,
+            &change,
+            data["with"].as_str(),
+            std::mem::take(&mut event.conflict_paths),
+            day,
+        ),
         "conflict_cleared" => {
             st.pairs
                 .remove(&state::pair_key(&change, data["with"].as_str()));

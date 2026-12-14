@@ -2,11 +2,12 @@
 
 use crate::Result;
 use crate::git::Repo;
+use crate::state::Writer;
 use aigit_plugin_kit::aigit;
 use serde_json::Value;
 
 /// 一个还开着、发过版本的改动。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenChange {
     pub id: String,
     pub title: String,
@@ -27,14 +28,29 @@ pub struct OpenChange {
 
 /// 所有还开着、发过版本的改动：一次 `changes` 问完，不逐个 `show`。
 pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
-    let resp = aigit_plugin_kit::center::changes_open(&repo.common_dir, false).map_err(|e| {
-        crate::Error::new(
-            "aigit",
-            format!("aigit request changes 失败：{}", e.message),
-        )
-    })?;
+    Ok(snapshot(repo)?.1)
+}
+
+/// 主干和在途改动取自同一次中心读取，避免把落地前的版本配到落地后的主干上。
+pub(crate) fn snapshot(repo: &Repo) -> Result<(Option<String>, Vec<OpenChange>)> {
+    let resp = match aigit_plugin_kit::center::changes_open(&repo.common_dir, false) {
+        Ok(resp) => resp,
+        // 尚未建中心的普通 Git 仓库允许手动查到空结果。
+        Err(e) if e.is_code("not_initialized") && repo.main_commit()?.is_none() => {
+            return Ok((None, Vec::new()));
+        }
+        Err(e) => {
+            return crate::err(
+                "aigit",
+                format!("aigit request changes 失败：{}", e.message),
+            );
+        }
+    };
+    let (Some(main), Some(items)) = (resp.get("main"), resp["changes"].as_array()) else {
+        return crate::err("aigit", "aigit request changes 缺少主干或改动列表");
+    };
     let mut res = Vec::new();
-    for item in resp["changes"].as_array().into_iter().flatten() {
+    for item in items {
         // 最新一版已经落地且未撤回的改动，内容已在主干上（只是工作目录还没来得及关），
         // 不再当成未落地的在途改动去和主干比。
         if item["ok"] != true || item["latest_landed"] == true {
@@ -58,7 +74,7 @@ pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
             dir_path: item["dir"]["path"].as_str().map(str::to_string),
         });
     }
-    Ok(res)
+    Ok((main.as_str().map(str::to_owned), res))
 }
 
 /// 一句要交给目录里的 agent 的话：看的是哪一版（`--version`），是不是要办的事，挂在哪些文件上。
@@ -72,7 +88,7 @@ pub struct Words<'a> {
 /// 经 `aigit -C <目录> agent tell --key <key>` 把话交给目录里的 agent（路径经 `--paths-from -`
 /// 标准输入传入）；`words` 是 `None` 时撤掉。失败时区分 `no_agent`、`no_paths` 与 `tell_failed`。
 pub fn tell(
-    repo: &Repo,
+    writer: &Writer,
     dir: &str,
     key: &str,
     words: Option<Words>,
@@ -87,12 +103,21 @@ pub fn tell(
         },
         None => aigit::TellAction::Clear,
     };
-    let report = aigit::send_tell(
-        &repo.common_dir,
+    let report = aigit::send_tell_with(
+        &writer.repo.common_dir,
         &aigit::TellReq {
             target: aigit::TellTarget::LocalDir(dir),
             key,
             action,
+        },
+        |_, args, input| {
+            let out = aigit::output(writer.command().args(args), input)
+                .ok_or_else(|| "没能运行 aigit".to_string())?;
+            Ok(aigit::TellExec {
+                ok: out.status.success(),
+                stdout: out.stdout,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })
         },
     );
     match report.outcome.held_reason() {
@@ -102,8 +127,11 @@ pub fn tell(
 }
 
 /// 查 `aigit agent status --json` 里仍挂着本插件键的 `(dir, key)` 列表，供状态文件损坏恢复时清理孤儿 `--todo`。
-pub fn agent_held_keys(repo: &Repo, prefix: &str) -> Vec<(String, String)> {
-    let Some((true, v)) = aigit::json(&repo.common_dir, &["agent", "status", "--json"]) else {
+pub fn agent_held_keys(writer: &Writer, prefix: &str) -> Vec<(String, String)> {
+    let Some(v) = aigit::output(writer.command().args(["agent", "status", "--json"]), None)
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
+    else {
         return vec![];
     };
     let matches_key = |k: &str| k.starts_with(prefix);

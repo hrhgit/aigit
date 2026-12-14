@@ -269,8 +269,7 @@ impl Store {
         batch: &mut MergeBatch,
     ) {
         let mut answers = Vec::with_capacity(wanted.len());
-        // A share at a time, each written as soon as it is known: whoever
-        // stops waiting for this refresh (`refresh.lock`) finds it.
+        // Write each completed share so concurrent refreshes can reuse it.
         for share in wanted.chunks(WRITE_EVERY) {
             answers.extend(self.git.merge_many(share));
             if share.len() < wanted.len() && policy.clear {

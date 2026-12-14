@@ -235,6 +235,46 @@ fn corrupt_state_replays_history_silently_and_clears_orphan_split() {
 }
 
 #[test]
+fn corrupt_state_replays_only_history_before_the_incoming_batch() {
+    let lab = Lab::new("corrupt-batch-boundary");
+    lab.mock_agent();
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/old.rs", &lines("old", 12));
+    let old_key = "aigit-bigfile:notice:src/old.rs";
+    assert_eq!(lab.tells(old_key).len(), 1);
+
+    let b = lab.connect("b");
+    lab.deliver();
+    let env = [("AIGIT_NO_RUNNER", "1")];
+    lab.write(&b, "src/big.rs", &lines("new", 12));
+    lab.aigit_env(&b, &["--json", "publish"], &env);
+    let history = lab.aigit_env(&lab.repo(), &["--json", "events", "--since", "0"], &env);
+    let version = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|ev| ev["kind"] == "version")
+        .unwrap();
+    assert!(lab.tells(NOTICE_BIG).is_empty());
+
+    let path = lab.data_dir().join("bigfile/state.json");
+    fs::write(&path, "{corrupt").unwrap();
+    let batch = [json!({"seq": 0}), json!({"seq": "bad"}), version.clone()];
+    lab.on_event(&batch);
+    lab.on_event(&batch);
+
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(state["recovered"].is_i64());
+    assert_eq!(state["seq"], version["seq"]);
+    assert!(state["files"]["src/old.rs"].is_object());
+    assert!(state["files"]["src/big.rs"].is_object());
+    assert_eq!(lab.tells(old_key).len(), 1);
+    assert_eq!(lab.tells(NOTICE_BIG).len(), 1);
+}
+
+#[test]
 fn still_over_does_not_clear_split_on_git_read_error() {
     let lab = Lab::new("git-err-guard");
     lab.mock_agent();

@@ -216,6 +216,32 @@ fn days_window_and_repeated_events() {
 }
 
 #[test]
+fn prepared_conflict_paths_follow_pair_changes_in_order() {
+    let lab = Lab::new("conflict-batch");
+    let found = |seq: i64, a: &str, b: &str, paths: Value| {
+        json!({"seq": seq, "kind": "conflict_found", "change": a,
+               "data": {"with": b, "paths": paths}})
+    };
+    let batch = [
+        found(100, "a", "b", json!(["x", null, "x", 1, "y"])),
+        found(101, "b", "a", json!(["y", "x"])),
+        found(102, "a", "b", json!(["x", "z"])),
+        json!({"seq": 103, "kind": "conflict_cleared", "change": "b", "data": {"with": "a"}}),
+        found(104, "b", "a", json!(["x", "x"])),
+    ];
+    lab.on_event(&batch);
+    lab.on_event(&batch);
+    let repo = aigit_bigfile::git::Repo::discover(&lab.repo()).unwrap();
+    let state = aigit_bigfile::state::read(&repo).unwrap();
+    assert_eq!(state.seq, 104);
+    assert_eq!(state.pairs["a|b"], ["x".to_string()].into());
+    assert_eq!(state.files.len(), 3);
+    assert_eq!(state.files["x"].hits.len(), 2);
+    assert_eq!(state.files["y"].hits.len(), 1);
+    assert_eq!(state.files["z"].hits.len(), 1);
+}
+
+#[test]
 fn unreadable_state_starts_over() {
     let lab = Lab::new("recover");
     let dir = lab.repo().join(".git/aigit/bigfile");

@@ -1,8 +1,8 @@
 //! Repository-wide queue execution (`aigit queue run`), check dispatch,
 //! background wakeup, `queue retry`, and `queue_alarms`.
 //!
-//! `runner.lock` serializes check dispatch. Each invocation can service
-//! independent worktrees after releasing it, even during a slow callback.
+//! `runner.lock` serializes selection. Independent entries and worktrees
+//! can be serviced by other invocations during a slow callback.
 mod checks;
 mod kick;
 mod ops;
@@ -55,24 +55,24 @@ pub(crate) fn run(center: &Center, initial: AlignResult) -> Result<(Value, Strin
         walk: true,
     };
     loop {
-        let asked = if want.checks {
+        let batch = if want.checks {
             checks::dispatch(center, &mut reasked)?
         } else {
-            None
+            checks::Batch::default()
         };
-        running |= want.checks && asked.is_none();
+        running |= batch.busy;
         center.done();
         let pass = if want.walk {
             Some(walker.step(center)?)
         } else {
             None
         };
-        let asked_now = asked.unwrap_or(0);
+        let asked_now = batch.asked;
         processed += asked_now;
         if asked_now > 0 {
             run_maintenance(center);
         }
-        if asked.is_none() && pass.is_none() {
+        if batch.busy && asked_now == 0 && pass.is_none() {
             break;
         }
         center.done();

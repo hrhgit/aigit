@@ -40,13 +40,8 @@ pub fn status_command(
         Ok(mut wd) => {
             let limit = (!all_reverted).then_some(reverted_status::SHOWN);
             let out = Outcome::default();
-            let mut r = report_listing(center, &mut wd, out, ReportMode::Status, limit)?;
-            let main = r["main"].as_str().map(str::to_string);
-            r["mirror"] = mirror::state_at(center, main.as_deref())?;
-            if let Some(hook) = mainhook::status(center, &wd.root)? {
-                r["main_hook"] = hook;
-            }
-            (r, wd.root.clone())
+            let r = report_listing(center, &mut wd, out, ReportMode::Status, limit)?;
+            (r, wd.root)
         }
         Err(e) if e.code == "not_a_workdir" && center.git.config_bool("core.bare", false) => {
             let info = center.main_info(true)?;
@@ -395,8 +390,8 @@ fn change_report_from_publish(
     Ok((status, news))
 }
 
-/// Build the unified work report for `status`, `publish`, `sync`, and `land`.
-/// Holds `aigit-work.lock` throughout so `status` never observes a torn snapshot (F43).
+/// Writing commands retain the directory lock through the report and any
+/// subsequent work (e.g. `land` enqueuing the version it just published).
 pub(super) fn report_with(
     center: &Center,
     wd: &mut WorkDir,
@@ -431,6 +426,18 @@ fn report_listing(
     };
     let base = wd.reported_base_against(center, &main, unfinished_write)?;
     let history = reverted_status::history(center, &wd.gitdir)?;
+    // Freeze the checkout and mirror together. The catch-up walk also asks
+    // which heads are live: a later `land` could change that answer.
+    let snapshot = if mode == ReportMode::Status {
+        let position = wd.position()?;
+        let under_catch_up = commits_under_catch_up(center, &position.0, &main)?;
+        let mirror = mirror::state_at(center, Some(&main))?;
+        let hook = mainhook::status(center, &wd.root)?;
+        wd.lock = None;
+        Some((position, under_catch_up, mirror, hook))
+    } else {
+        None
+    };
     let steps = super::follow_steps::FollowSteps::from_history(center, &history, &base, &main)?;
     let rev = reverted_status::Reports::new(center, std::iter::once(history.as_slice()))?.list(
         center,
@@ -449,14 +456,18 @@ fn report_listing(
         base == main,
         mode,
     );
-    if mode != ReportMode::Status {
-        wd.save_if_dirty()?;
-    }
-    let (head, branch) = wd.position()?;
-    let under_catch_up = if mode == ReportMode::Publish {
-        Value::Null
-    } else {
-        commits_under_catch_up(center, &head, &main)?
+    let ((head, branch), under_catch_up, extras) = match snapshot {
+        Some((position, under, mirror, hook)) => (position, under, Some((mirror, hook))),
+        None => {
+            wd.save_if_dirty()?;
+            let position = wd.position()?;
+            let under = if mode == ReportMode::Publish {
+                Value::Null
+            } else {
+                commits_under_catch_up(center, &position.0, &main)?
+            };
+            (position, under, None)
+        }
     };
     let mut report = json!({
         "workdir": wd.root.to_string_lossy(),
@@ -491,9 +502,20 @@ fn report_listing(
         "reverted": rev.items, "reverted_total": rev.total, "reverted_superseded": rev.superseded, "reverted_skipped": rev.skipped,
         "events": events,
     });
-    if mode == ReportMode::Status {
-        let unpub =
-            unpublished::detect(center, wd, &head, &base, &main, &report["status"], &history)?;
+    if let Some((mirror, hook)) = extras {
+        report["mirror"] = mirror;
+        if let Some(hook) = hook {
+            report["main_hook"] = hook;
+        }
+        let unpub = unpublished::detect(
+            center,
+            &wd.state,
+            &head,
+            &base,
+            &main,
+            &report["status"],
+            &history,
+        )?;
         report["unpublished"] = unpub.to_json();
     }
     Ok(report)

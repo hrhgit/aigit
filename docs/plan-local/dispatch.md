@@ -27,21 +27,21 @@ A 被占用时 B 落地，`follow_target` 记录最新主干，A 的 `follow_dir
 
 ## 检查锁只保护检查派发
 
-[queue](../../crates/aigit/src/queue/) 只在派发检查时持有 `runner.lock`，离开这一段后 [follow](../../crates/aigit/src/follow/) 按目录尝试。主干更新无需等待目录确认。
+[queue](../../crates/aigit/src/queue/) 以 `runner.lock` 和短选择轮次避免选择及锁文件清理相撞。选中后每个队列条目各自持锁到结论写回，检查期间释放派发锁。[follow](../../crates/aigit/src/follow/) 按目录尝试，主干更新无需等待目录确认。
 
 | 临界区 | 保护什么 | 必须在外面做的事 |
 |---|---|---|
 | 内核 `queue.lock` | 核对主干、推进队列及条件写 | 问外部检查、通知插件、走访目录 |
-| 命令行 `runner.lock` | 同一轮问检查、重问与写回结论时避免重复派发 | 主检出对齐、铺目录、`followCommand`、Git 维护 |
+| 命令行选择锁与 `runner-locks/<entry>.lock` | 选择锁只管挑选和锁文件清理。条目锁管重新读取、检查顺序和结论写回 | 主检出对齐、铺目录、`followCommand`、Git 维护，以及其他条目 |
 | 目录锁、分支锁 | 分别负责单目录写入和分支位置，`followCommand` 仍在本目录锁内 | 等待下一次检查派发或另一目录解锁 |
 | 各订阅者的投递锁 | 该订阅者按序收取、确认、退避 | 等其他订阅者完成 |
 
 1. [命令收尾](../../crates/aigit/src/session.rs)核对队列与主干。[拉起判断](../../crates/aigit/src/queue/kick.rs)在有检查时探测 `runner.lock`，仅需对齐或跟随时不探测走访锁。
-2. 检查派发仍串行，`runner.lock` 覆盖 `pre-land` 调用和结论写回。另一条 `queue run` 试锁失败也可继续跟随。`processed` 只计实际询问，`brought` 只汇总本次带动的目录。
+2. 选择短暂串行，条目锁覆盖各自的 `pre-land` 调用和结论写回。慢检查不会挡住独立条目。`processed` 只计实际询问，`brought` 只汇总本次带动的目录。
 3. 释放检查锁后清理中心缓存，处理分支与目录，再复查新工作。进程会等待自己启动的工作线程返回。主干事件可在慢外部跟随结束前交出。
 4. 回调只继承本调用链持有的 `AIGIT_LOCKS`。能判定会等待自己的嵌套调用立即按 `nested` 拒绝。参见[锁顺序](../core/main-branch.md)和[跟随约定](../plugins/follow.md)。
 
-外部跟随已能按目录并行。单个进程的线程全部等待回调时，该进程内剩余目录仍会等待，其他命令可以另外尝试。单个慢 `pre-land` 也会拖住下一次检查。候选分组并发仍待验证，见[锁计划](locks/implementation.md)。
+外部跟随已能按目录并行。单个进程的线程全部等待回调时，该进程内剩余目录仍会等待，其他命令可以另外尝试。慢 `pre-land` 只占用自己的队列条目。
 
 ## 每个订阅者独立有序
 

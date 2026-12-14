@@ -49,8 +49,14 @@ impl ChangeKeys {
 
 /// 读配置里的规则。写错的规则不用，原因放进第二个返回值，`status` 里看得到。
 pub fn load_rules(repo: &Repo) -> Result<(Vec<Rule>, Vec<String>)> {
+    let pairs = repo.config_regexp(r"^aigit-crosscheck\.unique\.")?;
+    Ok(parse_rules(&pairs))
+}
+
+/// 分析只解析取样时的配置。复核时比较原始键值即可，无需再次编译正则。
+pub(crate) fn parse_rules(config: &[(String, String)]) -> (Vec<Rule>, Vec<String>) {
     let mut raw: BTreeMap<String, RawRule> = BTreeMap::new();
-    for (k, v) in repo.config_regexp(r"^aigit-crosscheck\.unique\.")? {
+    for (k, v) in config {
         let Some(rest) = k.strip_prefix("aigit-crosscheck.unique.") else {
             continue;
         };
@@ -59,9 +65,9 @@ pub fn load_rules(repo: &Repo) -> Result<(Vec<Rule>, Vec<String>)> {
         };
         let e = raw.entry(name.to_string()).or_default();
         match field {
-            "paths" => e.0.push(v),
-            "pattern" => e.1 = Some(v),
-            "in" => e.2 = Some(v),
+            "paths" => e.0.push(v.clone()),
+            "pattern" => e.1 = Some(v.clone()),
+            "in" => e.2 = Some(v.clone()),
             _ => {}
         }
     }
@@ -100,7 +106,7 @@ pub fn load_rules(repo: &Repo) -> Result<(Vec<Rule>, Vec<String>)> {
             by_path,
         });
     }
-    Ok((rules, problems))
+    (rules, problems)
 }
 
 impl Rule {

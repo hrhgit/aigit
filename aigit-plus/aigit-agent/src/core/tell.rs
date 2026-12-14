@@ -290,7 +290,12 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let version = version.map(|v| version_commit(&place, v)).transpose()?;
     let main = parsed.main.as_ref();
     let main = main.map(|m| main_commit(&place, m)).transpose()?;
-    let mut locked = state::lock(&place.data(), &root).map_err(|e| failure("state", e))?;
+    let state_error = |e| failure("state", e);
+    let mut locked = state::lock_light(&place.data(), &root).map_err(state_error)?;
+    // Only putting a note on paths consults the last writers for ownership.
+    if matches!(parsed.form, Form::Say(_)) && !paths.is_empty() {
+        locked.ensure_seen_loaded().map_err(state_error)?;
+    }
     let state = &mut locked.state;
     // Main as it is now: the freshest this plugin can know.
     if let Some((_, now_main)) = &main {
@@ -336,8 +341,14 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             }
         }
     }
+    // Wake snapshots seen files when stirred and takes a full lock on return.
+    // Surface read errors before committing the todo, while tell can still fail.
+    let should_wake = should_wake && wake::may_wake(state);
+    if should_wake {
+        locked.ensure_seen_loaded().map_err(state_error)?;
+    }
     // Told as done: on the disk first, before releasing the lock for wake I/O.
-    locked.save(true).map_err(|e| failure("state", e))?;
+    locked.save(true).map_err(state_error)?;
     if should_wake {
         match wake::wake(&place.data(), locked) {
             Ok(relocked) => {

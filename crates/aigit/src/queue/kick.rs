@@ -1,24 +1,26 @@
 //! Deciding when the queue runner (`aigit queue run`) has work and kicking it
 //! in the background without a separate `.kick` marker file.
-use super::checks::{RUNNER_LOCK, Reasked, has_work_when_wanted};
+use super::checks::{Reasked, has_work_when_wanted, try_runner_lock};
 use crate::center::{Center, MainInfo};
 use crate::follow::{self, WalkNeed};
-use aigit_core::platform::{self, lock_at, try_take};
+use aigit_core::platform;
 use std::path::Path;
 
 /// Background follow does not wait for a repository-wide walk lock.
-fn spawn_runner(common: &Path, data_dir: &Path, checks: bool) -> bool {
-    if checks {
-        let ready = || try_take(&lock_at(&data_dir.join(RUNNER_LOCK))?);
-        match ready() {
-            Ok(true) => {}
-            Ok(false) => return false,
+pub(super) fn spawn_runner(common: &Path, data_dir: &Path, checks: bool) -> bool {
+    let _dispatch = if checks {
+        match try_runner_lock(data_dir) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return false,
+            Err(error) if error.code == "nested" => return false,
             Err(error) => {
                 eprintln!("aigit: 没能检查队列处理程序的锁：{error}");
                 return false;
             }
         }
-    }
+    } else {
+        None
+    };
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };

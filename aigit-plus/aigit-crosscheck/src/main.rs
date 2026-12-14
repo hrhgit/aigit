@@ -64,16 +64,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
-            let _lock = if !on && (state::exists(&repo) || repo.on_event(NAME)?) {
-                Some(state::lock(&repo)?)
-            } else {
-                None
-            };
+            let mut writer = state::lock(&repo)?;
             if !on && state::exists(&repo) {
                 let (mut st, quarantined) = state::load(&repo, true)?;
-                st.held.clear();
-                tell::clear_all_told(&repo, &mut st, quarantined);
-                state::save(&repo, &st)?;
+                tell::sync(&writer, &mut st, &[], quarantined)?;
+            }
+            if !on {
+                writer.advance_generation()?;
             }
             let keys = format_point_keys(REGISTER_POINTS);
             let text = if on {
@@ -84,7 +81,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 format!("aigit-crosscheck：已从 {keys} 撤掉登记")
             };
             let out = repo.set_registered_points(NAME, REGISTER_POINTS, on)?;
-            drop(_lock);
+            drop(writer);
             g.say(out, text);
         }
         Cmd::Status => {

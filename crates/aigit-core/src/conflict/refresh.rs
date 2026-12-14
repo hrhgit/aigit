@@ -20,12 +20,11 @@ use std::time::Duration;
 /// transaction. The notes that were there when we started are removed when
 /// our result is written: what they asked for is in it.
 pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
-    // One at a time: the next finds the merges of the one before already
-    // worked out, where two at once would each work them all out. It is
-    // advice, so nobody waits long for it: after a while, go ahead regardless.
-    let _lock = store.take_lock_timeout("refresh.lock", Duration::from_secs(2))?;
+    // Keep catch-up readers from duplicating this work when possible.
+    // Zero timeout still rejects nested acquisition but never waits for a peer.
+    let _lock = store.take_lock_timeout("refresh.lock", Duration::ZERO)?;
     let scopes: Vec<String> = scope.into_iter().map(str::to_string).collect();
-    refresh_locked(store, &scopes)
+    refresh_once(store, &scopes)
 }
 
 /// Shapes of `latest`, merged onto main where that is not known already.
@@ -124,7 +123,7 @@ fn compute_conflicts(
     Ok(out)
 }
 
-fn refresh_locked(store: &Store, scopes: &[String]) -> Result<()> {
+fn refresh_once(store: &Store, scopes: &[String]) -> Result<()> {
     if std::env::var("AIGIT_TEST_ERRORPOINT").is_ok_and(|point| point == "conflict_refresh") {
         return err("test_refresh", "测试用冲突重算错误");
     }
@@ -150,7 +149,7 @@ fn refresh_locked(store: &Store, scopes: &[String]) -> Result<()> {
             return Ok(false); // the rules changed; whoever saw it left a note
         }
         // Consume only work held at the start. Another refresh may have
-        // finished it while we waited: a late failure cannot undo its work.
+        // finished it while we computed: a late failure cannot undo its work.
         let mut removed = 0;
         if scopes.is_empty() {
             removed = db.execute("DELETE FROM stale WHERE id<=?1", [owed])?;
@@ -189,9 +188,9 @@ pub fn catch_up(store: &Store) -> Result<bool> {
         return Ok(false);
     };
     if owed.iter().any(String::is_empty) {
-        refresh_locked(store, &[])
+        refresh_once(store, &[])
     } else {
-        refresh_locked(store, &owed)
+        refresh_once(store, &owed)
     }?;
     Ok(true)
 }

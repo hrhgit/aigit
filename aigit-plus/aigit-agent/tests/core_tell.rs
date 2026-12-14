@@ -6,6 +6,7 @@ mod common;
 use common::Scene;
 use common::wake::tell_cmd;
 use serde_json::{Value, json};
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -142,6 +143,74 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
         ],
     );
     assert!(Scene::said(&edit_lib(&scene)).contains("拆好了"));
+}
+
+#[test]
+fn tell_defers_sidecar_recovery_until_it_needs_writers() {
+    let scene = Scene::new("tell-light", &["a"]);
+    scene.edit("a", "s1", "f.txt", "changed\n");
+    let sidecar = scene.state_file("a").with_extension("seen.json");
+    let original = fs::read(&sidecar).unwrap();
+    let main = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+    let note = &["--key", "k", "--todo", "--path", "f.txt", "--text", "fix"];
+    assert_eq!(tell_value(&scene, "a", note)["waiting"], true);
+    let todo = &["--key", "t", "--todo", "--text", "next"];
+    assert_eq!(tell_value(&scene, "a", todo)["waiting"], true);
+    assert_eq!(fs::read(&sidecar).unwrap(), original);
+
+    // A full load would mark recovery and delete this file on save.
+    fs::write(&sidecar, b"{broken").unwrap();
+    let checking = tell_value(&scene, "a", &["--key", "k", "--checking"]);
+    assert_eq!(checking["checking"], true, "{checking}");
+    let confirmed = tell_value(&scene, "a", &["--key", "k", "--main", &main]);
+    assert_eq!(confirmed["confirmed"], true, "{confirmed}");
+    assert_eq!(confirmed["paths"], json!(["f.txt"]));
+    let clear = tell_value(&scene, "a", &["--key", "k", "--clear", "--path", "f.txt"]);
+    assert_eq!(clear["cleared"], true, "{clear}");
+    assert_eq!(tell_value(&scene, "a", todo)["waiting"], true);
+    assert_eq!(scene.state("a")["recovered"], false);
+    assert_eq!(fs::read(&sidecar).unwrap(), b"{broken");
+
+    assert_eq!(tell_value(&scene, "a", note)["waiting"], true);
+    assert_eq!(scene.state("a")["recovered"], true);
+    assert!(!sidecar.exists());
+    assert_eq!(common::undelivered(&scene, "a").len(), 2);
+}
+
+#[test]
+fn tell_loads_seen_before_wake_and_can_retry_on_io_error() {
+    use common::wake::{FakeAgy, agy_session_start, agy_stop, wake_token_raw, write_agy_log};
+
+    let scene = Scene::new("tell-wake-seen", &["a"]);
+    let (code, token) = wake_token_raw(&scene, &scene.repo, &[]);
+    assert_eq!(code, 0);
+    let host = FakeAgy::start(token);
+    write_agy_log(&scene, "cli-20261207_120000.log", "sess-tell", host.port);
+    agy_session_start(&scene, "a", "sess-tell");
+    agy_stop(&scene, "a", "sess-tell", true, false);
+
+    let path = scene.state_file("a");
+    let sidecar = path.with_extension("seen.json");
+    fs::create_dir(&sidecar).unwrap();
+    let args = &["--key", "k", "--todo", "--text", "wake"];
+    let mut state = scene.state("a");
+    for stirred in [Value::Null, json!(1)] {
+        state["inbox"]["stirred"] = stirred;
+        let before = serde_json::to_vec(&state).unwrap();
+        fs::write(&path, &before).unwrap();
+        let (code, failed) = tell_cmd(&scene, "a", args);
+        assert_eq!(code, 1, "{failed}");
+        assert_eq!(failed["error"], "state");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(host.count(), 0);
+    }
+
+    fs::remove_dir(&sidecar).unwrap();
+    let (code, told) = tell_cmd(&scene, "a", args);
+    assert_eq!(code, 0, "{told}");
+    assert_eq!(told["waiting"], false, "{told}");
+    assert_eq!(host.count(), 1);
+    assert!(scene.state("a")["inbox"]["stirred"].is_null());
 }
 
 #[test]

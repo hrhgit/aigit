@@ -49,7 +49,7 @@
 3. 选中待办并登记本次发送，放开状态锁调用宿主。回来核对 `session_gen`、会话和本次待办标记。回合已经变化时不能把新空闲状态覆盖掉。
 4. 若有新工作且仍能叫醒，继续复查。最多 4 轮，仍未收敛则记 `wake_failed`。正常返回时在仍持状态锁的情况下释放叫醒锁，避免交接时漏掉新的 `wake_dirty`。
 
-普通叫醒用 `read_token` 只读令牌。`ensure_token` 当前先拿 `wake-token.lock` 再查是否已创建。缓存锁和令牌创建的等待另测，不影响上述回执判断。
+普通叫醒用 `read_token` 只读令牌。`ensure_token` 先读，缺失时才拿 `wake-token.lock`，拿到后重读再决定是否原子创建。[并发回归](../../../aigit-plus/aigit-agent/tests/wake_token_lock.rs)覆盖持锁期间读取已有令牌和六进程首次创建。
 
 ## 目录独立追平
 

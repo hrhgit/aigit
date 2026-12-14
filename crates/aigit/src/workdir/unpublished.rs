@@ -4,7 +4,7 @@
 //! `HEAD`, `base`, `main`, the open change's latest version, and this
 //! directory's landing history — zero working-tree file scans and zero extra
 //! `git` subprocesses under the built-in git library.
-use super::{WorkDir, items};
+use super::{State, WorkDir, items};
 use crate::center::Center;
 use aigit_core::error::Result;
 use aigit_core::git::{CommitInfo, Git};
@@ -173,7 +173,7 @@ fn walk_unpublished(
 /// after the open change's latest published version).
 pub(super) fn detect(
     center: &Center,
-    wd: &WorkDir,
+    state: &State,
     head: &str,
     base: &str,
     main: &str,
@@ -191,11 +191,11 @@ pub(super) fn detect(
             status["version"]["head"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .or(wd.state.last_head.as_deref()),
+                .or(state.last_head.as_deref()),
             status["version"]["base"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .or(wd.state.last_base.as_deref()),
+                .or(state.last_base.as_deref()),
         )
     } else {
         (None, None, None)

@@ -49,6 +49,10 @@ pub fn read_token(data: &Path) -> Option<String> {
 /// Return the repository's wake token, creating it atomically (0600 on Unix)
 /// under a lock if it does not exist yet.
 pub fn ensure_token(data: &Path) -> Result<String, String> {
+    if let Some(existing) = read_token(data) {
+        return Ok(existing);
+    }
+
     let lock_path = state::home(data).join("wake-token.lock");
     let _lock = fsutil::try_lock_exclusive_within(&lock_path, LOCK_WAIT)
         .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?

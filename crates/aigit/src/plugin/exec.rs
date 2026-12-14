@@ -175,7 +175,7 @@ impl Program {
         self.command_with_locks(point, called, at, None)
     }
 
-    fn command_with_locks(
+    pub(super) fn command_with_locks(
         &self,
         point: &str,
         called: Called,
@@ -211,7 +211,7 @@ impl Places {
 /// How an external program is called (`docs/plugins/environment.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Called {
-    /// Asked before a landing (runner holds `runner.lock`, no kernel lock held).
+    /// Asked before a landing (entry lock held, `runner.lock` marks nested waits).
     PreLand,
     /// Told of events (holds only this subscriber's `.event.lock`).
     OnEvent,

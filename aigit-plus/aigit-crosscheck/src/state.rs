@@ -6,19 +6,20 @@
 
 use crate::git::Repo;
 use crate::{Result, now};
+use aigit_plugin_kit::{aigit, fsutil, platform};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 const FORMAT: u32 = 2;
+const CHECK_GENERATION: &str = "check.generation";
 /// 历史已失效命中最多保留的天数。
 pub const KEEP_INACTIVE_SECS: i64 = 90 * 86_400;
 /// 历史已失效命中最多保留的条数（按 `last_seen` 留最新的）。
 pub const MAX_INACTIVE_HITS: usize = 1000;
-static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// 命中的一处：哪个文件、第几行、那一行写的什么。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,24 +146,23 @@ pub fn exists(repo: &Repo) -> bool {
     path(repo).exists()
 }
 
-/// 并发无锁读与改名换上在 Windows 上可能短暂遇到共享冲突，重试几次。
-fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    for attempt in 0..6 {
-        match op() {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            other => return other,
-        }
+/// 代数文件经原子替换，允许分析前无锁读取；写者拿锁后再复核一次。
+pub fn generation(repo: &Repo) -> Result<u64> {
+    match fs::read(repo.state_dir.join(CHECK_GENERATION)) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| crate::Error::new("state", "crosscheck/check.generation 损坏")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
     }
-    unreachable!()
 }
 
 /// 读状态：没有文件返回空；真实的 I/O 错误直接报错不洗白历史；内容损坏或格式号不对时标 `recovered`，
 /// 仅在持锁写路径（`quarantine == true`）才把坏文件挪成 `state.json.bad`，返回值第二项表示这次是否新做了损坏隔离。
 pub fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
     let target = path(repo);
-    let bytes = match retry_sharing(|| fs::read(&target)) {
+    let bytes = match fsutil::retry_on_sharing_violation(|| fs::read(&target)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((State::default(), false)),
         Err(e) => return Err(e.into()),
@@ -192,45 +192,76 @@ pub fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
     }
 }
 
-/// 写状态并落盘：回答“接住了”或发外部提醒之前先落盘并同步父目录。
-pub fn save(repo: &Repo, state: &State) -> Result<()> {
-    fs::create_dir_all(&repo.state_dir)?;
-    let tmp = repo.state_dir.join(format!(
-        "state.json.{}.{}.tmp",
-        std::process::id(),
-        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write_res = (|| -> Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(state)?)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let target = path(repo);
-    if let Err(e) = retry_sharing(|| fs::rename(&tmp, &target)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    if let Ok(dir) = File::open(&repo.state_dir) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+/// 只有持锁写者能派发提醒。回调继承外层的锁和这把锁，不能同步等自己。
+pub struct Writer<'a> {
+    pub repo: &'a Repo,
+    _guard: fsutil::FileLock,
+    child_locks: String,
+    pub generation: u64,
 }
 
-/// 同一时间只有一个检查在改状态。锁在文件关掉时（包括进程退出）放开。
-pub fn lock(repo: &Repo) -> Result<File> {
-    fs::create_dir_all(&repo.state_dir)?;
-    let f = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(repo.state_dir.join("check.lock"))?;
-    f.lock()?;
-    Ok(f)
+impl Writer<'_> {
+    /// 通知之前和记回执时都要落盘并同步父目录。
+    pub fn save(&self, state: &State) -> Result<()> {
+        fsutil::write_atomic(
+            &path(self.repo),
+            &serde_json::to_vec_pretty(state)?,
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+
+    pub fn command(&self) -> Command {
+        let mut cmd = aigit::command(&self.repo.common_dir);
+        cmd.env("AIGIT_LOCKS", &self.child_locks);
+        cmd
+    }
+
+    /// 让卸载前已开始、尚未提交的检查在复核时失效。
+    pub fn advance_generation(&mut self) -> Result<()> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| crate::Error::new("state", "检查代数溢出"))?;
+        fsutil::write_atomic(
+            &self.repo.state_dir.join(CHECK_GENERATION),
+            self.generation.to_string().as_bytes(),
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+}
+
+pub fn lock(repo: &Repo) -> Result<Writer<'_>> {
+    let path = repo.state_dir.join("check.lock");
+    let mut locks: Vec<Value> = match std::env::var("AIGIT_LOCKS") {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+            .map_err(|e| crate::Error::new("nested", format!("AIGIT_LOCKS 无法解析：{e}")))?,
+        _ => vec![],
+    };
+    for item in &locks {
+        if let Some(held) = item["path"].as_str()
+            && fsutil::same_dir(Path::new(held), &path)
+            && let Some(pid) = item["pid"].as_u64().and_then(|p| u32::try_from(p).ok())
+            && platform::is_process_alive(pid)
+        {
+            return crate::err(
+                "nested",
+                format!("嵌套调用会等待调用方 PID {pid} 持有的 {held}"),
+            );
+        }
+    }
+    let guard = fsutil::lock_exclusive(&path)?;
+    let generation = generation(repo)?;
+    locks.push(json!({"pid": std::process::id(), "path": path}));
+    Ok(Writer {
+        repo,
+        _guard: guard,
+        child_locks: serde_json::to_string(&locks)?,
+        generation,
+    })
 }
 
 /// 把这一次找到的命中并进记录：还在的更新，新的加上，这次没找到的标成不在了，并裁剪过期/超量的历史失效命中。

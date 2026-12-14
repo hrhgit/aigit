@@ -77,7 +77,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 | 工作目录 | [snapshot](../../crates/aigit/src/workdir/snapshot/) 观察内容，[write](../../crates/aigit/src/workdir/write/) 保护索引、核实中断点和收尾。原分支有后继提交时核对第一父历史 | `write_step_recovery`、`follow_staged`、`recover_rollback`、`snapshot_paths` |
 | 追平与撤回 | 单个目录按实际基线跟随。共享合并同一步带入落地与撤回时，按该提交可达的历史计算有效基线 | `local_collaboration`、`follow_steps_merge`、`revert_steps` |
 | 合并与队列 | 树丢失时重算，规则变化后重判旧拒绝与等待候选。失败的比较保留重算标记，查询按索引查标记 | `kernel_merge_rules`、`kernel_queue_rule`、`kernel_request_extensions`、`queue_golden` |
-| 检查和事件 | [queue](../../crates/aigit/src/queue/) 串行派发检查，[follow](../../crates/aigit/src/follow/) 按工作目录独立结算。[events](../../crates/aigit/src/plugin/events/) 按订阅者保序，分别确认进度 | `kernel_runner`、`runner_wakeup`、`plugin_subscriptions`、`plugin_lifecycle` |
+| 检查和事件 | [queue](../../crates/aigit/src/queue/) 按条目锁独立派发检查，[follow](../../crates/aigit/src/follow/) 按工作目录独立结算。[events](../../crates/aigit/src/plugin/events/) 按订阅者保序，分别确认进度 | `runner_competition`、`kernel_runner`、`runner_wakeup`、`plugin_subscriptions`、`plugin_lifecycle` |
 | 代理协作 | [session](../../aigit-plus/aigit-agent/src/core/session/) 核对会话，[landing](../../aigit-plus/aigit-agent/src/core/landing/) 管落地机会和未确认请求，[delivery](../../aigit-plus/aigit-agent/src/core/delivery/) 管待办与回执 | `core_main`、`host_wire`、`core_session_deferred`、`holds_codex_replay`、`landing_outcomes` |
 | 安装与回收 | `setup` 保留未接入工作树。混写配置不再由安装方按路径声明为可删。`disk` 核实目录和文件归属，中断时优先保全 | `extra_hosts`、`prune_setup`、`prune_safety`、`prune_recovery` |
 | 主干测试 | 测试命令隔离调用者身份，按测试块实际覆盖和配置检查证据 | `paths_resolve`、`worker_and_timeout`、`fresh_and_notes`、`round_and_gone` |
