@@ -4,7 +4,7 @@ mod install;
 pub(crate) mod journal;
 mod post_commit;
 
-pub use install::install;
+pub use install::{install, status};
 
 use crate::center::Center;
 use aigit_core::error::Result;
@@ -65,11 +65,6 @@ pub(super) fn hooks_elsewhere(center: &Center, dir: &Path) -> Result<Option<(Str
         "仓库设置了 core.hooksPath（{path}），钩子目录在别处，aigit 不改动那里的文件；在 {branch} 分支上的 git 提交会在下一条 aigit 命令时对齐"
     );
     Ok(Some((path, why)))
-}
-
-/// Report for `aigit status` when `core.hooksPath` prevents installing our hooks.
-pub fn status(center: &Center, dir: &Path) -> Result<Option<Value>> {
-    install::inspect(center, dir)
 }
 
 /// Dispatch `aigit main-hook`: exits quietly when nested inside a git

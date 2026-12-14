@@ -120,37 +120,40 @@ pub(crate) fn make_generated_step(ctx: &RepoContext) -> Result<Option<PlannedSte
 }
 
 pub(crate) fn make_init_step(
+    ctx: &RepoContext,
     center: &repo::CenterState,
-    precheck: &repo::InitPrecheck,
     main_branch: Option<&str>,
-    hook_needs_refresh: bool,
-) -> PlannedStep {
+) -> Result<PlannedStep> {
+    if center.initialized {
+        let refresh = repo::main_hook_needs_refresh(ctx)?;
+        let record = if refresh {
+            StepRecord::simple(
+                "init",
+                "init",
+                "main hook",
+                StepStatus::Planned,
+                "aigit init",
+            )
+            .with_affects(vec![".git/hooks/post-commit".into()])
+            .with_note(Some("将更新主检出钩子".into()))
+        } else {
+            StepRecord::simple("init", "init", "center", StepStatus::Skip, "aigit init")
+                .with_note(Some("中心已存在，跳过".into()))
+        };
+        return Ok(PlannedStep {
+            record,
+            action: refresh.then_some(Action::Init {
+                main_branch: None,
+                precheck: None,
+            }),
+            disclose_global: false,
+        });
+    }
+    let precheck = repo::inspect_init_precheck(ctx, main_branch);
     let command = match main_branch {
         Some(b) => format!("aigit init --main {b}"),
         None => "aigit init".into(),
     };
-    if center.initialized && !hook_needs_refresh {
-        let rec = StepRecord::simple("init", "init", "center", StepStatus::Skip, command)
-            .with_note(Some("中心已存在，跳过".into()));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    if center.initialized {
-        let rec = StepRecord::simple("init", "init", "main hook", StepStatus::Planned, command)
-            .with_affects(vec![".git/hooks/post-commit".into()])
-            .with_note(Some("中心已存在，将核对并升级主检出钩子".into()));
-        return PlannedStep {
-            record: rec,
-            action: Some(Action::Init {
-                main_branch: main_branch.map(str::to_string),
-                precheck: precheck.clone(),
-            }),
-            disclose_global: false,
-        };
-    }
     let blocked = crate::program::find_runnable_aigit().is_none();
     let mut affects = Vec::new();
     if !precheck.git_repo {
@@ -186,14 +189,14 @@ pub(crate) fn make_init_step(
         blocked.then(|| "PATH 上找不到程序 aigit".into()),
         blocked.then(|| "请先安装 aigit 并将其 bin 目录加入 PATH".into()),
     );
-    PlannedStep {
+    Ok(PlannedStep {
         record: rec,
         action: Some(Action::Init {
             main_branch: main_branch.map(str::to_string),
-            precheck: precheck.clone(),
+            precheck: Some(precheck),
         }),
         disclose_global: false,
-    }
+    })
 }
 
 pub(crate) fn make_config_step(cfg: &ResolvedConfig) -> PlannedStep {

@@ -9,6 +9,8 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 遇到不支持的中心格式，`--check` 在 `center.error` 报 `format`。预演、安装和卸载（含 `--purge`）都会在写入前停止，原目录和用户文件保留。若建中心时中断、只留下空库，可用 `aigit init` 补齐。需要新中心时，在独立的 Git 克隆里运行 `aigit setup`，详见[升级与退回](../release.md)。
 
+已有中心升级程序后，运行 `aigit setup --dry-run` 可以预览共用 `post-commit` 钩子的变化。`aigit setup` 会补装缺失的钩子、更新过期脚本和执行权限。已有用户钩子会保留并串联，串联记录损坏时停止并说明原因。另设 `core.hooksPath` 的仓库跳过这一步。
+
 ## 角色与插件
 
 | 角色 | 默认安装的插件 | 说明 |

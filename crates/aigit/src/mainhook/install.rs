@@ -54,13 +54,57 @@ pub fn install(center: &Center, dir: &Path) -> Result<Value> {
     Ok(said)
 }
 
-/// Read-only hook health used by `aigit status`.
-///
-/// A missing or stale wrapper is reported as a value so callers such as
-/// `aigit-setup` can plan the existing-center repair without running a write
-/// command during planning. A current wrapper remains `null`, preserving the
-/// compact status shape used by existing callers.
-pub(super) fn inspect(center: &Center, dir: &Path) -> Result<Option<Value>> {
+/// Both the read-only check and the installer must agree on the wrapper and
+/// the original hook it chains. Only installation chooses a new backup name.
+enum PostCommit {
+    Missing,
+    UserHook,
+    Current(Option<String>),
+    Outdated(Option<String>),
+}
+
+fn wrapper(original: Option<&str>) -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| platform::shell_path(&path));
+    post_commit::build_script(exe.as_deref(), original)
+}
+
+fn inspect(hooks_dir: &Path, configured: Option<&str>) -> Result<PostCommit> {
+    let path = hooks_dir.join(post_commit::HOOK_NAME);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(PostCommit::Missing),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => meta,
+    };
+    if meta.is_symlink() {
+        return Ok(PostCommit::UserHook);
+    }
+    if !meta.is_file() {
+        return err("hook", format!("{} 不是普通文件", path.display()));
+    }
+    let bytes = fs::read(&path)?;
+    let header = platform::shell_script(&format!("{}\n", post_commit::MARKER));
+    if !bytes.starts_with(header.as_bytes()) {
+        return Ok(PostCommit::UserHook);
+    }
+    let original = chained_original(
+        hooks_dir,
+        &String::from_utf8_lossy(&bytes),
+        post_commit::ORIG_NAME,
+        configured.is_some_and(|cfg| git::hook_is_chained(cfg, post_commit::HOOK_NAME)),
+    )?;
+    let executable = !platform::DEFAULT_FILE_MODE || platform::is_executable(&meta);
+    let expected = platform::shell_script(&wrapper(original.as_deref()));
+    if executable && bytes == expected.as_bytes() {
+        Ok(PostCommit::Current(original))
+    } else {
+        Ok(PostCommit::Outdated(original))
+    }
+}
+
+/// A healthy wrapper needs no diagnostic in `aigit status`.
+pub fn status(center: &Center, dir: &Path) -> Result<Option<Value>> {
     if let Some((path, why)) = hooks_elsewhere(center, dir)? {
         return Ok(Some(json!({
             "state": "skipped",
@@ -70,66 +114,15 @@ pub(super) fn inspect(center: &Center, dir: &Path) -> Result<Option<Value>> {
     }
 
     let hooks_dir = center.git.common.join("hooks");
-    let hook_path = hooks_dir.join(post_commit::HOOK_NAME);
-    let bytes = match fs::read(&hook_path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(Some(json!({
-                "state": "missing",
-                "why": format!("{} 不存在", hook_path.display()),
-            })));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let meta = fs::symlink_metadata(&hook_path)?;
-    if !meta.file_type().is_file() {
-        return Ok(Some(json!({
-            "state": "invalid",
-            "why": format!("{} 不是普通文件", hook_path.display()),
-        })));
-    }
-
-    let header = platform::shell_script(&format!("{}\n", post_commit::MARKER));
-    if !bytes.starts_with(header.as_bytes()) {
-        return Ok(Some(json!({
-            "state": "missing",
-            "why": format!("{} 还不是 aigit 主检出钩子", hook_path.display()),
-        })));
-    }
-
     let configured = center.git.config(git::MAIN_HOOK_CHAINED)?;
-    let script = String::from_utf8_lossy(&bytes);
-    let original = match chained_original(
-        &hooks_dir,
-        &script,
-        post_commit::ORIG_NAME,
-        configured
-            .as_deref()
-            .is_some_and(|cfg| git::hook_is_chained(cfg, post_commit::HOOK_NAME)),
-    ) {
-        Ok(original) => original,
-        Err(error) => {
-            return Ok(Some(json!({
-                "state": "invalid",
-                "why": error.message,
-            })));
-        }
+    let (state, why) = match inspect(&hooks_dir, configured.as_deref()) {
+        Ok(PostCommit::Current(_)) => return Ok(None),
+        Ok(PostCommit::Missing) => ("missing", "钩子文件缺失，运行 aigit setup 补装".into()),
+        Ok(PostCommit::UserHook) => ("missing", "运行 aigit setup 可保留并串联原钩子".into()),
+        Ok(PostCommit::Outdated(_)) => ("outdated", "运行 aigit setup 刷新脚本和执行权限".into()),
+        Err(error) => ("invalid", error.message),
     };
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| platform::shell_path(&path));
-    let expected = platform::shell_script(&post_commit::build_script(
-        exe.as_deref(),
-        original.as_deref(),
-    ));
-    if bytes == expected.as_bytes() {
-        Ok(None)
-    } else {
-        Ok(Some(json!({
-            "state": "outdated",
-            "why": format!("{} 需要升级", hook_path.display()),
-        })))
-    }
+    Ok(Some(json!({"state": state, "why": why})))
 }
 
 /// Original hooks may have numbered backups if an earlier install already occupied a name.
@@ -172,47 +165,20 @@ fn install_post_commit(
     center: &Center,
     configured_chained: Option<&str>,
 ) -> Result<(&'static str, Option<String>, bool)> {
-    let (name, orig_name) = (post_commit::HOOK_NAME, post_commit::ORIG_NAME);
-    let header = platform::shell_script(&format!("{}\n", post_commit::MARKER));
+    let name = post_commit::HOOK_NAME;
     let hooks_dir = center.git.common.join("hooks");
     let hook_path = hooks_dir.join(name);
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| platform::shell_path(&path));
-    let mut upgraded = false;
-    let orig = match fs::symlink_metadata(&hook_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-        Ok(meta) => {
-            if meta.is_dir() {
-                let text = format!("{} 是一个目录，没法安装 {name} 钩子", hook_path.display());
-                return err("hook", text);
-            }
-            match fs::read(&hook_path) {
-                Ok(bytes) if bytes.starts_with(header.as_bytes()) => {
-                    let script = String::from_utf8_lossy(&bytes);
-                    let original = chained_original(
-                        &hooks_dir,
-                        &script,
-                        orig_name,
-                        configured_chained.is_some_and(|cfg| git::hook_is_chained(cfg, name)),
-                    )?;
-                    let now = platform::shell_script(&post_commit::build_script(
-                        exe.as_deref(),
-                        original.as_deref(),
-                    ));
-                    if bytes == now.as_bytes() {
-                        return Ok(("existing", None, original.is_some()));
-                    }
-                    upgraded = true;
-                    original
-                }
-                _ => Some(pick_backup_name(&hooks_dir, orig_name)),
-            }
-        }
+    let (orig, upgraded) = match inspect(&hooks_dir, configured_chained)? {
+        PostCommit::Missing => (None, false),
+        PostCommit::UserHook => (
+            Some(pick_backup_name(&hooks_dir, post_commit::ORIG_NAME)),
+            false,
+        ),
+        PostCommit::Current(orig) => return Ok(("existing", None, orig.is_some())),
+        PostCommit::Outdated(orig) => (orig, true),
     };
     fs::create_dir_all(&hooks_dir)?;
-    let body = post_commit::build_script(exe.as_deref(), orig.as_deref());
+    let body = wrapper(orig.as_deref());
     let tmp = hooks_dir.join(format!("{name}.aigit-tmp.{}", std::process::id()));
     platform::write_shell_script(&tmp, &body)?;
     // The one that was there steps aside first, and comes back if ours

@@ -42,7 +42,7 @@ pub struct SetupOpts {
 pub(crate) enum Action {
     Init {
         main_branch: Option<String>,
-        precheck: repo::InitPrecheck,
+        precheck: Option<repo::InitPrecheck>,
     },
     AddOriginRemote(String),
     SaveConfig,
@@ -215,13 +215,7 @@ fn build_setup_plan(
     };
     let mut machine_name = remote::plan_machine_name(ctx, opts.machine_name.as_deref())?;
 
-    let init_precheck = repo::inspect_init_precheck(ctx, opts.main_branch.as_deref());
-    steps.push(make_init_step(
-        &center,
-        &init_precheck,
-        opts.main_branch.as_deref(),
-        center.initialized && repo::main_hook_needs_refresh(ctx),
-    ));
+    steps.push(make_init_step(ctx, &center, opts.main_branch.as_deref())?);
     if let Some(rp) = &mut remote_plan
         && let Some(step) = rp.step.take()
     {
@@ -452,6 +446,18 @@ fn run_one_action(
         } => {
             let val = repo::run_init(&opts.start, main_branch.as_deref())
                 .map_err(|e| (e.clone(), hint_for_error(&e.code, None, cfg.role)))?;
+            let Some(precheck) = precheck else {
+                let changed = matches!(
+                    val["main_hook"]["state"].as_str(),
+                    Some("installed" | "upgraded")
+                );
+                let note = if changed {
+                    "已更新主检出钩子"
+                } else {
+                    "主检出钩子无需更新"
+                };
+                return Ok((changed, Some(note.into())));
+            };
             *ctx = RepoContext::inspect(&opts.start).map_err(|e| (e, None))?;
             let head_commit = ctx.git.as_ref().and_then(|g| {
                 g.main_commit()
@@ -461,12 +467,7 @@ fn run_one_action(
             });
             let note =
                 repo::format_init_note(&precheck, val["main"].as_str(), head_commit.as_deref());
-            let changed = !precheck.git_repo
-                || !precheck.has_target_commit
-                || val["main_hook"]["state"]
-                    .as_str()
-                    .is_some_and(|state| matches!(state, "installed" | "upgraded"));
-            Ok((changed, note))
+            Ok((true, note))
         }
         Action::AddOriginRemote(url) => {
             let git = ctx

@@ -98,6 +98,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## 开关和报告
 
+- `aigit status --json` 在共用钩子需要处理时给出 `main_hook.state` 和 `why`。`missing` 表示尚未安装，`outdated` 表示脚本或执行权限需要更新，`invalid` 表示无法安全核对，`skipped` 表示仓库另设了 `core.hooksPath`。脚本正常时省略 `main_hook`。
 - `git config aigit.follow false`：落地不再带动 `main` 分支，检出它的目录不会自己变，别的工作目录也不会（见 `workdir.md` 的“工作目录跟上主干”）；要跟上时在那里跑 `aigit sync`。git 这一边进主干不受这个开关影响。
 - `git config aigit.mainHook false`：`main` 分支上的主检出钩子（`post-commit`）不再做事（钩子还在），提交照“谁动了，怎么办”处理。
 - 对齐是每条普通命令开始时做的，只看不改的普通命令（`status`、`ls`、`show`）也做（`aigit request` 原样转发，发请求前不顺手对齐；在主检出里运行 `aigit abandon` 时同样跳过对齐，避免顺手把未收编的普通提交收进主干）。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件；其中 `status` 遇到主检出存在中断写盘、`merging`/`following` 或损坏的 `aigit-work.json` 时跳过主检出对齐，不恢复、不收尾、不改名状态文件。

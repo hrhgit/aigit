@@ -69,6 +69,9 @@ pub fn status_command(
         }
         Err(e) => return Err(e),
     };
+    if let Some(hook) = mainhook::status(center, &plugin_cwd)? {
+        r["main_hook"] = hook;
+    }
     let main = r["main"].as_str().map(str::to_string);
     r["main_note"] =
         notes::on_main(center, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
@@ -432,9 +435,8 @@ fn report_listing(
         let position = wd.position()?;
         let under_catch_up = commits_under_catch_up(center, &position.0, &main)?;
         let mirror = mirror::state_at(center, Some(&main))?;
-        let hook = mainhook::status(center, &wd.root)?;
         wd.lock = None;
-        Some((position, under_catch_up, mirror, hook))
+        Some((position, under_catch_up, mirror))
     } else {
         None
     };
@@ -456,8 +458,8 @@ fn report_listing(
         base == main,
         mode,
     );
-    let ((head, branch), under_catch_up, extras) = match snapshot {
-        Some((position, under, mirror, hook)) => (position, under, Some((mirror, hook))),
+    let ((head, branch), under_catch_up, mirror) = match snapshot {
+        Some((position, under, mirror)) => (position, under, Some(mirror)),
         None => {
             wd.save_if_dirty()?;
             let position = wd.position()?;
@@ -502,11 +504,8 @@ fn report_listing(
         "reverted": rev.items, "reverted_total": rev.total, "reverted_superseded": rev.superseded, "reverted_skipped": rev.skipped,
         "events": events,
     });
-    if let Some((mirror, hook)) = extras {
+    if let Some(mirror) = mirror {
         report["mirror"] = mirror;
-        if let Some(hook) = hook {
-            report["main_hook"] = hook;
-        }
         let unpub = unpublished::detect(
             center,
             &wd.state,
