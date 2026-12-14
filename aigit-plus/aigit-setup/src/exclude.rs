@@ -12,12 +12,21 @@
 
 use crate::exclude_protect::{self, Protection};
 use crate::{Error, Result};
+use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::git::{self, Git};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 pub const START_MARKER: &str = "# aigit-setup start";
 pub const END_MARKER: &str = "# aigit-setup end";
+pub const EXCLUDE_REL: &str = "info/exclude";
+
+const EXCLUDE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_EXCLUDE_RETRIES: usize = 8;
+const ENV_TEST_PAUSE: &str = "AIGIT_SETUP_EXCLUDE_TEST_PAUSE";
 
 /// 一次对标记块的规划（只读算出，[`apply`] 照它写）。
 #[derive(Debug, Clone)]
@@ -64,6 +73,12 @@ pub fn exclude_path(git: &Git) -> PathBuf {
     git.common_dir.join("info").join("exclude")
 }
 
+/// 与跨工作树、跨语言写者共用的 `info/exclude` 排他锁路径（`<规范化 common_dir>/aigit-info-exclude.lock`）。
+pub fn lock_path(git: &Git) -> Result<PathBuf> {
+    fsutil::common_file_lock_path(&git.common_dir, EXCLUDE_REL)
+        .map_err(|e| Error::new("lock", format!("无法解析 info/exclude 锁路径：{e}")))
+}
+
 /// 宿主生成物路径（`aigit.generated` 的写法）对应的块内行。
 pub fn host_line(root: &str) -> Option<String> {
     exclude_protect::anchored(root, root.ends_with('/'))
@@ -74,6 +89,16 @@ pub fn plan(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<Exclu
     let path = exclude_path(git);
     let content = read_exclude(&path)?;
     let parsed = parse_sections(&content);
+    plan_from_parsed(git, workdir, path, &parsed, roots)
+}
+
+fn plan_from_parsed(
+    git: &Git,
+    workdir: Option<&Path>,
+    path: PathBuf,
+    parsed: &ParsedExclude,
+    roots: &[String],
+) -> Result<ExcludePlan> {
     let mut desired: Vec<String> = Vec::new();
     let mut skipped = Vec::new();
     for root in roots {
@@ -102,13 +127,14 @@ pub fn plan(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<Exclu
         }
         desired.push(line);
     }
+    desired.sort();
     let dropped: Vec<(usize, String)> = parsed
         .managed_numbered
         .iter()
         .filter(|(_, l)| !desired.contains(l))
         .cloned()
         .collect();
-    let (protect, held) = if dropped.is_empty() {
+    let (mut protect, held) = if dropped.is_empty() {
         (Vec::new(), None)
     } else {
         match exclude_protect::protect(git, &path, &dropped, &desired)? {
@@ -116,6 +142,7 @@ pub fn plan(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<Exclu
             Protection::Held(why) => (Vec::new(), Some(why)),
         }
     };
+    protect.sort();
     let mut lines = if held.is_some() {
         parsed.managed.clone()
     } else {
@@ -125,6 +152,9 @@ pub fn plan(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<Exclu
         if !lines.contains(l) {
             lines.push(l.clone());
         }
+    }
+    if held.is_none() {
+        lines.sort();
     }
     let protect: Vec<String> = protect
         .into_iter()
@@ -143,25 +173,82 @@ pub fn plan(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<Exclu
 }
 
 /// 按当时的盘面重算并写入；返回（是否改了文件，规划）。
+///
+/// 扫描、Git 查询与工作树盘点都在锁外完成；仅对“重读最新文件、合并本方块、原子落盘”
+/// 的短临界区持 `<common_dir>/aigit-info-exclude.lock`。
 pub fn apply(git: &Git, workdir: Option<&Path>, roots: &[String]) -> Result<(bool, ExcludePlan)> {
-    let plan = plan(git, workdir, roots)?;
-    if plan.up_to_date {
-        return Ok((false, plan));
+    apply_with_roots(git, workdir, |_| roots.to_vec())
+}
+
+/// 与 [`apply`] 相同，但每次在锁外规划前按当前块里已有的宿主路径现算目标 `roots`，
+/// 避免同属 `# aigit-setup` 块的并发增删互相覆盖。
+pub fn apply_with_roots(
+    git: &Git,
+    workdir: Option<&Path>,
+    mut build_roots: impl FnMut(Vec<String>) -> Vec<String>,
+) -> Result<(bool, ExcludePlan)> {
+    let lock_file = lock_path(git)?;
+    for _ in 0..MAX_EXCLUDE_RETRIES {
+        let path = exclude_path(git);
+        let initial_content = read_exclude(&path)?;
+        let initial_parsed = parse_sections(&initial_content);
+        let roots = build_roots(extract_roots(&initial_parsed.managed));
+        let plan = plan_from_parsed(git, workdir, path, &initial_parsed, &roots)?;
+        if plan.up_to_date {
+            return Ok((false, plan));
+        }
+        test_pause("after_plan");
+
+        let _guard =
+            fsutil::try_lock_common_file_within(&git.common_dir, EXCLUDE_REL, EXCLUDE_LOCK_TIMEOUT)
+                .map_err(|e| Error::new("lock", format!("无法锁定 {}：{e}", lock_file.display())))?
+                .ok_or_else(|| {
+                    Error::new(
+                        "lock",
+                        format!(
+                            "等待 {} 锁超时，另一处 info/exclude 写入仍在进行，请稍后重试",
+                            lock_file.display()
+                        ),
+                    )
+                })?;
+        test_pause("in_lock");
+
+        ensure_exclude_safe(&git.common_dir, &plan.path)?;
+        let current = read_exclude(&plan.path)?;
+        let cur_parsed = parse_sections(&current);
+        let block_changed = cur_parsed.has_block != initial_parsed.has_block
+            || cur_parsed.managed != initial_parsed.managed;
+        let coverage_changed = roots.iter().any(|r| {
+            covered_by_lines(&cur_parsed.outside, r) != covered_by_lines(&initial_parsed.outside, r)
+        });
+        if block_changed || coverage_changed {
+            drop(_guard);
+            continue;
+        }
+        let next = rewrite_with_block(&current, &plan.lines);
+        if next == current {
+            return Ok((false, plan));
+        }
+        write_atomic(&plan.path, &next)?;
+        return Ok((true, plan));
     }
-    let content = read_exclude(&plan.path)?;
-    let next = rewrite_with_block(&content, &plan.lines);
-    if next == content {
-        return Ok((false, plan));
-    }
-    write_atomic(&plan.path, &next)?;
-    Ok((true, plan))
+    Err(Error::new(
+        "lock",
+        format!(
+            "更新 {} 时持续发生并发修改，请稍后重试",
+            exclude_path(git).display()
+        ),
+    ))
 }
 
 /// 块里现有的宿主行对应的生成物路径（给只往块里添、不撤的场合用，如 `dir_connected`）。
 pub fn current_roots(git: &Git) -> Result<Vec<String>> {
     let parsed = parse_sections(&read_exclude(&exclude_path(git))?);
-    Ok(parsed
-        .managed
+    Ok(extract_roots(&parsed.managed))
+}
+
+fn extract_roots(managed: &[String]) -> Vec<String> {
+    managed
         .iter()
         .filter_map(|l| {
             let root = l.trim_start_matches('/');
@@ -171,7 +258,59 @@ pub fn current_roots(git: &Git) -> Result<Vec<String>> {
                 .find(|p| *p == root)
                 .map(str::to_string)
         })
-        .collect())
+        .collect()
+}
+
+fn ensure_exclude_safe(common_dir: &Path, path: &Path) -> Result<()> {
+    let info_dir = common_dir.join("info");
+    if let Ok(meta) = fs::symlink_metadata(&info_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(Error::new(
+            "io",
+            format!("{} 是符号链接或非普通目录，拒绝写入", info_dir.display()),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(Error::new(
+            "io",
+            format!("{} 是符号链接或非普通文件，拒绝覆盖", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn test_pause(point: &str) {
+    let Ok(spec) = std::env::var(ENV_TEST_PAUSE) else {
+        return;
+    };
+    let Some(dir) = spec.split(',').find_map(|item| {
+        let (name, path) = item.split_once(':')?;
+        (name.trim() == point && !path.is_empty()).then(|| PathBuf::from(path))
+    }) else {
+        return;
+    };
+    static FIRED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    let key = format!("{point}:{}", dir.display());
+    let mut fired = FIRED
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !fired.insert(key) {
+        return;
+    }
+    drop(fired);
+    let _ = fs::create_dir_all(&dir);
+    let _ = fsutil::write_atomic(&dir.join("reached"), b"1\n", false, false);
+    let go = dir.join("go");
+    let _ = fsutil::wait_backoff(
+        Duration::from_secs(30),
+        Duration::from_millis(2),
+        Duration::from_millis(20),
+        || Ok::<Option<()>, ()>(go.exists().then_some(())),
+    );
 }
 
 fn read_exclude(path: &Path) -> Result<String> {
@@ -298,18 +437,8 @@ fn is_tracked(git: &Git, workdir: Option<&Path>, pattern: &str) -> Result<bool> 
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| Error::new("io", format!("创建目录 {} 失败：{e}", parent.display())))?;
-    }
-    let tmp = path.with_file_name(format!("exclude.{}.tmp", std::process::id()));
-    fs::write(&tmp, content)
-        .map_err(|e| Error::new("io", format!("写入 {} 失败：{e}", tmp.display())))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        Error::new("io", format!("更新 {} 失败：{e}", path.display()))
-    })?;
-    Ok(())
+    fsutil::write_atomic(path, content.as_bytes(), true, false)
+        .map_err(|e| Error::new("io", format!("更新 {} 失败：{e}", path.display())))
 }
 
 #[cfg(test)]
@@ -411,5 +540,61 @@ mod tests {
         // `.claude` 已在 exclude、agy 插件目录已被跟踪 -> 不写空标记块。
         assert!(!apply(&g, Some(&tmp.0), &roots()).unwrap().0);
         assert_eq!(fs::read_to_string(&ex).unwrap(), "/.claude\n");
+    }
+
+    #[test]
+    fn apply_with_roots_preserves_other_blocks_and_recomputes_own_block() {
+        let tmp = TmpRepo::new("recompute");
+        let g = Git::discover(&tmp.0, false).unwrap();
+        let ex = exclude_path(&g);
+        fs::write(
+            &ex,
+            "# user\n*.log\n\n# other-host start\n/.other/cfg.json\n# other-host end\n",
+        )
+        .unwrap();
+
+        let (changed1, _) = apply_with_roots(&g, Some(&tmp.0), |mut cur| {
+            cur.push(".agents/plugins/aigit-agent/".into());
+            cur
+        })
+        .unwrap();
+        assert!(changed1);
+
+        let (changed2, _) = apply_with_roots(&g, Some(&tmp.0), |mut cur| {
+            cur.push(".claude/settings.json".into());
+            cur
+        })
+        .unwrap();
+        assert!(changed2);
+
+        let text = fs::read_to_string(&ex).unwrap();
+        assert!(text.contains("# user\n*.log\n"), "{text}");
+        assert!(
+            text.contains("# other-host start\n/.other/cfg.json\n# other-host end\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "# aigit-setup start\n/.agents/plugins/aigit-agent/\n/.claude/settings.json\n# aigit-setup end\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_rejects_symlinked_exclude_without_overwriting_target() {
+        let tmp = TmpRepo::new("symlink-exclude");
+        let g = Git::discover(&tmp.0, false).unwrap();
+        let ex = exclude_path(&g);
+        let outside = tmp.0.join("outside.txt");
+        fs::write(&outside, "# keep\n").unwrap();
+        let _ = fs::remove_file(&ex);
+        std::os::unix::fs::symlink(&outside, &ex).unwrap();
+
+        let err = apply(&g, Some(&tmp.0), &roots()).unwrap_err();
+        assert!(err.message.contains("符号链接"), "{}", err.message);
+        assert!(fs::symlink_metadata(&ex).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "# keep\n");
     }
 }

@@ -29,7 +29,7 @@ impl Output {
 }
 
 /// Single-source declaration of which `BeforeTool` calls need parsing / holds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ToolHoldSpec {
     /// Foreground shell / multi-file edit tool names held from `BeforeTool` to `AfterTool`.
     pub foreground_tools: &'static [&'static str],
@@ -86,7 +86,7 @@ impl HostCapabilities {
 
 /// One host's adapter.
 pub trait Host {
-    /// Host id, either built in or selected in this repository.
+    /// Host id used for repository registration.
     fn name(&self) -> &'static str;
 
     /// Extract structured fields from `payload` without cloning `payload` into
@@ -157,6 +157,12 @@ pub trait Host {
     /// scanner and `needs_foreground_hold`.
     fn before_tool_spec(&self) -> ToolHoldSpec {
         ToolHoldSpec::default()
+    }
+
+    /// Add native package fields to the serialized hold table and return the
+    /// corresponding text section for `hosts --emit-matchers`.
+    fn render_matchers(&self, _matchers: &mut Value) -> String {
+        String::new()
     }
 
     /// Whether a foreground `BeforeTool` call should acquire a short-lived

@@ -137,31 +137,55 @@ fn agy_project_copy_detects_drift_and_removes_cleanly() {
     let env = Env::new("fake-agy");
     env.copy_host_package("agy");
     let log = env.repo.root.join("agy.log");
+    let fake_agy = r#"#!/bin/sh
+set -eu
+echo "$*" >> "@LOG@"
+dst="$HOME/.gemini/config/plugins/aigit-agent"
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
+  if [ -f "$dst/plugin.json" ] && [ -f "$dst/hooks.json" ]; then
+    echo '[{"name":"aigit-agent","enabled":true}]'
+  else
+    echo '[]'
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
+  mkdir -p "$dst"
+  cp -R "$3"/. "$dst"/
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then
+  rm -rf "$dst"
+  exit 0
+fi
+exit 1
+"#;
     env.write_bin(
         "agy",
-        &format!(
-            "#!/bin/sh\necho \"$*\" >> \"{}\"\necho '[]'\n",
-            log.display()
-        ),
+        &fake_agy.replace("@LOG@", &log.display().to_string()),
     );
 
     // 1. 默认项目级安装复制到 .agents/plugins/aigit-agent/，不调全局 agy plugin install。
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
-    assert_eq!(step_status(&r1.json, "host:agy"), Some("done"));
+    assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
     let dst = env.repo.repo.join(".agents/plugins/aigit-agent");
     assert!(dst.join("hooks.json").is_file());
     assert!(dst.join("plugin.json").is_file());
+    assert_agy_hook_paths(
+        &dst.join("hooks.json"),
+        &env.repo.bin_dir.join("aigit-agent-agy"),
+    );
     assert!(
         !log.exists(),
         "project-level agy must not invoke global agy CLI"
     );
 
-    // 2. 重跑跳过。
+    // 2. 重跑幂等无改动。
     let r2 = env.setup(&[]);
     assert_eq!(r2.code, 0);
     assert_eq!(r2.json["changed"], false);
-    assert_eq!(step_status(&r2.json, "host:agy"), Some("skip"));
+    assert_eq!(step_status(&r2.json, "extra-hosts"), Some("done"));
 
     // 3. 篡改仓库内 hooks.json：--check 识别版本漂移，重跑 setup 自动更新覆盖。
     fs::write(dst.join("hooks.json"), "{}").unwrap();
@@ -169,49 +193,64 @@ fn agy_project_copy_detects_drift_and_removes_cleanly() {
     assert_eq!(chk.code, 1, "drift should fail check: {}", chk.out);
     let r3 = env.setup(&[]);
     assert_eq!(r3.code, 0, "{} {}", r3.out, r3.err);
-    assert_eq!(step_status(&r3.json, "host:agy"), Some("done"));
+    assert_eq!(step_status(&r3.json, "extra-hosts"), Some("done"));
     assert_eq!(env.setup(&["--check"]).code, 0);
 
-    // 4. --remove 删除项目级插件目录。
-    let rm = env.setup(&["--remove"]);
+    // 4. `--global` uses the same registered absolute adapter path and leaves project files alone.
+    let global = env.setup(&["--global", "--host", "agy"]);
+    assert_eq!(global.code, 0, "{} {}", global.out, global.err);
+    let global_dir = env.repo.root.join(".gemini/config/plugins/aigit-agent");
+    assert_agy_hook_paths(
+        &global_dir.join("hooks.json"),
+        &env.repo.bin_dir.join("aigit-agent-agy"),
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "global agy should list once and install once"
+    );
+
+    let rm_global = env.setup(&["--remove", "--global", "--host", "agy"]);
+    assert_eq!(rm_global.code, 0, "{} {}", rm_global.out, rm_global.err);
+    assert!(dst.join("hooks.json").is_file());
+    assert!(!global_dir.exists());
+
+    let global_again = env.setup(&["--global", "--host", "agy"]);
+    assert_eq!(
+        global_again.code, 0,
+        "{} {}",
+        global_again.out, global_again.err
+    );
+    let rm = env.setup(&["--remove", "--host", "agy"]);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
     assert!(!dst.exists());
+    assert!(global_dir.join("hooks.json").is_file());
+    assert_eq!(
+        env.setup(&["--remove", "--global", "--host", "agy"]).code,
+        0
+    );
+    assert!(!global_dir.exists());
 }
 
-fn write_fake_dsh(env: &Env, dsh_log: &Path) {
-    env.copy_host_package("dsh");
-    env.write_bin(
-        "dsh",
-        &format!(
-            r#"#!/bin/sh
-set -eu
-echo "$*" >> "{log}"
-profile="$3"
-action="$4"
-dir="$DSH_HOME/profiles/$profile"
-if [ "$action" = "add" ]; then
-  mkdir -p "$dir"
-  printf '{{"dsh":{{"profile":{{"bundles":["aigit-agent"]}}}}}}\n' > "$dir/package.json"
-  exit 0
-fi
-if [ "$action" = "remove" ]; then
-  printf '{{"dsh":{{"profile":{{"bundles":[]}}}}}}\n' > "$dir/package.json"
-  exit 0
-fi
-exit 1
-"#,
-            log = dsh_log.display()
-        ),
-    );
+fn assert_agy_hook_paths(hooks_file: &Path, adapter: &Path) {
+    let hooks: Value = serde_json::from_slice(&fs::read(hooks_file).unwrap()).unwrap();
+    let command = |event: &str| format!("'{}' hook {event}", adapter.display());
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        assert_eq!(hooks["aigit"][event][0]["command"], command(event));
+    }
+    for event in ["PreToolUse", "PostToolUse"] {
+        assert_eq!(
+            hooks["aigit"][event][0]["hooks"][0]["command"],
+            command(event)
+        );
+    }
 }
 
 #[test]
-fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
-    let env = Env::new("fake-codex-dsh");
+fn codex_requires_global_and_discloses_files_before_modifying() {
+    let env = Env::new("fake-codex-global");
     let codex_log = env.fake_codex();
     let home = env.repo.root.join(".codex");
-    let dsh_log = env.repo.root.join("dsh.log");
-    write_fake_dsh(&env, &dsh_log);
 
     // 1. 不加 --global：不改全局，跳过并提示，--check 照常通过。
     let r_local = env.setup(&["--only", "agent"]);
@@ -222,10 +261,9 @@ fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
     assert_eq!(local["extra_hosts"][0]["items"][0]["installed"], false);
     assert_eq!(
         r_local.json["host_summary"]["needs_global"],
-        serde_json::json!(["dsh", "codex"])
+        serde_json::json!(["codex"])
     );
     assert_eq!(r_local.json["host_summary"]["codex_needs_trust"], false);
-    assert_eq!(step_status(&r_local.json, "host:dsh"), Some("skip"));
     assert_eq!(env.setup(&["--check"]).code, 0);
 
     // 2. 全局预演列出适配器将改动的文件，连空的 CODEX_HOME 和仓库登记也不创建。
@@ -255,7 +293,6 @@ fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
     );
     assert!(!home.exists());
     assert!(!codex_log.exists());
-    assert!(!dsh_log.exists());
 
     // 3. 加 --global：先说出要改的全局文件，再执行安装。
     let r_global = env.setup_plain(&env.repo.repo, &["--only", "agent", "--global"]);
@@ -263,11 +300,6 @@ fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
     assert!(
         r_global.out.contains("即将修改用户全局配置（codex）"),
         "missing codex global disclosure:\n{}",
-        r_global.out
-    );
-    assert!(
-        r_global.out.contains("即将修改用户全局配置（dsh）"),
-        "missing dsh global disclosure:\n{}",
         r_global.out
     );
     let program = env
@@ -282,11 +314,8 @@ fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
         home.display()
     );
     assert_eq!(fs::read_to_string(&codex_log).unwrap(), installed);
-    let dsh_calls = fs::read_to_string(&dsh_log).unwrap();
-    assert!(dsh_calls.contains("--profile headless add"));
-    assert!(dsh_calls.contains("--profile web add"));
 
-    // 4. 全局检查、重跑与卸载预演都不重复调用 CLI，实际卸载撤掉两者。
+    // 4. 全局检查、重跑与卸载预演都不重复调用 CLI，实际卸载清理 Codex。
     let chk_g = env.setup(&["--check", "--global"]);
     assert_eq!(chk_g.code, 0, "{} {}", chk_g.out, chk_g.err);
     assert_eq!(chk_g.json["host_summary"]["codex_needs_trust"], true);
@@ -304,7 +333,6 @@ fn codex_and_dsh_require_global_and_disclose_files_before_modifying() {
         step(&rm_g.json, "extra-hosts")["extra_hosts"][0]["id"],
         "codex"
     );
-    assert_eq!(step_status(&rm_g.json, "host:dsh"), Some("done"));
     assert_eq!(
         fs::read_to_string(codex_log).unwrap(),
         format!(
@@ -493,6 +521,38 @@ fn claude_preexisting_settings_are_never_claimed_hidden_or_deleted() {
 }
 
 #[test]
+fn first_setup_in_a_new_directory_installs_project_host_after_init() {
+    let env = Env::new("host-new-repo");
+    env.copy_host_package("agy");
+    env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
+    let dir = env.repo.root.join("start here");
+    fs::create_dir(&dir).unwrap();
+    let hooks = dir.join(".agents/plugins/aigit-agent/hooks.json");
+    let preview = env.setup_in(&dir, &["--only", "agent", "--dry-run"]);
+    assert_eq!(preview.code, 0, "{}", preview.out);
+    assert_eq!(step(&preview.json, "extra-hosts")["status"], "planned");
+    assert!(!dir.join(".git").exists() && !hooks.exists());
+
+    let setup = env.setup_in(&dir, &["--only", "agent"]);
+    assert_eq!(setup.code, 0, "{} {}", setup.out, setup.err);
+    let host = &step(&setup.json, "extra-hosts")["extra_hosts"][0];
+    assert_eq!(host["id"], "agy");
+    assert_eq!(host["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        host["items"][0]["dir"],
+        serde_json::json!(fs::canonicalize(&dir).unwrap())
+    );
+    assert_eq!(host["items"][0]["installed"], true);
+    assert!(hooks.is_file());
+    let check = env.setup_in(&dir, &["--check"]);
+    assert_eq!(check.code, 0, "{}", check.out);
+    assert_eq!(
+        check.json["host_summary"]["connected"],
+        serde_json::json!(["agy"])
+    );
+}
+
+#[test]
 fn agy_keeps_unknown_files_and_backs_up_edited_ones() {
     let env = Env::new("agy-unknown");
     env.copy_host_package("agy");
@@ -500,14 +560,14 @@ fn agy_keeps_unknown_files_and_backs_up_edited_ones() {
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     let dst = env.repo.repo.join(".agents/plugins/aigit-agent");
-    let pkg_hooks = fs::read_to_string(env.repo.root.join("hosts/agy/hooks.json")).unwrap();
+    let pkg_hooks = fs::read_to_string(dst.join("hooks.json")).unwrap();
 
     // 用户在插件目录里放了自己的文件，又改了 hooks.json。
     fs::write(dst.join("mine.md"), "mine\n").unwrap();
     fs::write(dst.join("hooks.json"), "{\"edited\":true}").unwrap();
     let r2 = env.setup(&[]);
     assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
-    let note = step(&r2.json, "host:agy")["note"]
+    let note = step(&r2.json, "extra-hosts")["note"]
         .as_str()
         .unwrap_or("")
         .to_string();
@@ -534,6 +594,8 @@ fn agy_keeps_unknown_files_and_backs_up_edited_ones() {
     // 卸载只删插件包里的文件，用户的 mine.md 和目录留着，并继续被忽略。
     let rm = env.setup(&["--remove"]);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
+    let note = step(&rm.json, "extra-hosts")["note"].as_str().unwrap();
+    assert!(note.contains("agy：") && note.contains("mine.md"), "{note}");
     assert!(!dst.join("hooks.json").exists());
     assert!(!dst.join("plugin.json").exists());
     assert_eq!(fs::read_to_string(dst.join("mine.md")).unwrap(), "mine\n");

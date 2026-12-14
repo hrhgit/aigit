@@ -18,6 +18,8 @@ serde = { workspace = true }
 serde_json.workspace = true
 
 [dev-dependencies]
+aigit-host-agy = { path = "adapters/agy" }
 aigit-host-claude = { path = "adapters/claude" }
 aigit-host-codex = { path = "adapters/codex" }
+aigit-host-dsh = { path = "adapters/dsh" }
 proptest = "1"

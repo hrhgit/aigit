@@ -225,8 +225,8 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     assert!(scene.agent_status("a")["idle"].is_null());
     scene.settle();
 
-    let dsh_start = serde_json::json!({"hook": "session-start", "session_id": "s1", "cwd": dir});
-    let out = scene.host_hook("dsh", "session-start", &dsh_start);
+    let dsh_start = serde_json::json!({"hook": "agent/created", "session_id": "s1", "cwd": dir});
+    let out = scene.host_hook("dsh", "agent/created", &dsh_start);
     assert!(out.status.success(), "{out:?}");
     scene.write("a", "src/lib.rs", "pub fn x() { 46; }\n");
     let dsh_err = serde_json::json!({

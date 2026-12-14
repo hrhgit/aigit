@@ -44,7 +44,7 @@ pub enum Moment {
 /// One call from a host, in the same shape for every host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookEvent {
-    /// Host id, either built in or selected in this repository.
+    /// Host id used for repository registration.
     pub host: String,
     pub moment: Moment,
     /// Resolved hook name, including when the host only supplies it via argv.

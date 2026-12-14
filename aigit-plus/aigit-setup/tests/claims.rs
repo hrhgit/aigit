@@ -225,8 +225,6 @@ fn old_install_without_manifest_is_kept_and_reported_by_new_setup() {
 
     let rm = env.setup(&["--remove"]);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
-    let left = step(&rm.json, "host:agy")["note"].as_str().unwrap_or("");
-    assert!(left.contains("aigit-agent/hooks.json"), "{}", rm.out);
     let dst = env.repo.repo.join(".agents/plugins/aigit-agent");
     assert!(dst.join("hooks.json").is_file() && dst.join("plugin.json").is_file());
     assert!(env.repo.repo.join(".claude/settings.json").is_file());

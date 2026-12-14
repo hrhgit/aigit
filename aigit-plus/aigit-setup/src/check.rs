@@ -5,7 +5,6 @@ use crate::Result;
 use crate::check_paths::{ExcludeCheck, PathCheck, UnclaimedFile, check_paths};
 use crate::config::{self, Plugin, Role, SavedConfig};
 use crate::generated::{self, GeneratedCheck};
-use crate::hosts::{self, HostInspection, HostProbed};
 use crate::multi;
 use crate::notices::{self, HostSummary};
 use crate::on_event;
@@ -82,7 +81,7 @@ pub struct HostCheck {
     pub dirs: Vec<HostDirCheck>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_dirs: Vec<String>,
-    /// 用户另行登记的额外宿主（`aigit-agent.host.<id>.path`），内置四家不带这个字段。
+    /// 通过 host setup v1 检查的外部宿主，含随包适配器。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
 }
@@ -297,36 +296,19 @@ fn check_hosts_and_dir_hook(
     }
     let (dir_hook_registered, dir_hook_problem, dir_hook_hint) = check_dir_hook(ctx, problems)?;
     let workdirs = repo::list_workdirs(ctx);
-    let scan = hosts::scan_all(
-        &workdirs,
-        ctx.project_dir(),
-        &resolved.dsh_profiles,
-        !global,
-    );
-    let mut host_checks = Vec::new();
-    for report in &scan {
-        let Some(probed) = &report.probe else {
-            continue;
-        };
-        let hc = check_one_host_from_probe(probed, &workdirs, global);
-        if !hc.ok
-            && let Some(p) = &hc.problem
-        {
-            problems.push(format!("宿主 {}：{p}", hc.name));
-        }
-        host_checks.push(hc);
-    }
-    let extra = crate::ext_hosts_steps::check(ctx, &workdirs, global, None)?;
-    crate::check_extra::note_problems(&extra, problems);
+    let host_checks = crate::ext_hosts_steps::check(ctx, &workdirs, global, None, notices)?;
+    crate::check_extra::note_problems(&host_checks, problems);
     let generated_check = check_generated(ctx, !global && !ctx.bare, problems, notices)?;
-    let mut summary = notices::summarize_hosts_from_scan(&scan, &workdirs, global);
-    crate::check_extra::add_to_summary(&extra, &mut summary);
-    host_checks.extend(extra);
+    let mut summary = HostSummary::default();
+    crate::check_extra::add_to_summary(&host_checks, &mut summary);
+    if ctx.git.is_some() && (global || !workdirs.is_empty()) {
+        summary.include_missing_bundled();
+    }
     let host_summary = Some(summary);
     let paths = if global {
         no_paths()
     } else {
-        check_paths(ctx, resolved, &scan, &workdirs, problems, notices)?
+        check_paths(ctx, &workdirs, problems, notices)?
     };
     Ok(HostBundle {
         hosts: host_checks,
@@ -395,106 +377,6 @@ fn check_dir_hook(
     Ok((Some(false), Some(msg), Some(hint)))
 }
 
-fn active_scopes(inspections: &[HostInspection]) -> Vec<&'static str> {
-    [
-        ("project", inspections.iter().any(|i| i.project_installed)),
-        ("local", inspections.iter().any(|i| i.local_installed)),
-        (
-            "global",
-            inspections
-                .iter()
-                .any(|i| i.global_installed && !i.global_disabled),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(name, active)| active.then_some(name))
-    .collect()
-}
-
-fn check_one_host_from_probe(probed: &HostProbed, workdirs: &[PathBuf], global: bool) -> HostCheck {
-    let host = probed.single.host;
-    if global || !host.supports_project() || workdirs.is_empty() {
-        return build_host_check(&probed.single, global, Vec::new(), Vec::new());
-    }
-    let mut dirs = Vec::with_capacity(workdirs.len());
-    let mut missing = Vec::new();
-    let mut outdated_dirs = Vec::new();
-    let mut protected = std::collections::BTreeMap::new();
-    let mut missing_all = Vec::new();
-    for (dir, insp) in workdirs.iter().zip(&probed.per_dir) {
-        let ready = insp.is_ready(false);
-        let dir_str = dir.display().to_string();
-        if !ready {
-            missing_all.push(dir_str.clone());
-            if let Some(p) = insp.protected(false) {
-                protected
-                    .entry((p.problem, p.hint))
-                    .or_insert_with(Vec::new)
-                    .push(dir_str.clone());
-            } else if insp.project_outdated {
-                outdated_dirs.push(dir_str.clone());
-            } else {
-                missing.push(dir_str.clone());
-            }
-        }
-        dirs.push(HostDirCheck {
-            dir: dir_str,
-            active_scopes: active_scopes(std::slice::from_ref(insp)),
-            installed: ready,
-            outdated: insp.project_outdated,
-            ok: ready,
-        });
-    }
-    let insp = &probed.per_dir[0];
-    if workdirs.len() == 1 {
-        return build_host_check(insp, false, dirs, missing_all);
-    }
-    let all_ok = missing_all.is_empty();
-    let scope = if all_ok {
-        insp.active_scope(false).map(str::to_string)
-    } else if dirs.iter().any(|d| d.ok) {
-        Some("partial".into())
-    } else {
-        None
-    };
-    let (problem, hint) = if all_ok {
-        (None, None)
-    } else {
-        let mut parts = Vec::new();
-        if !missing.is_empty() {
-            parts.push(format!("尚未接入：{}", missing.join("、")));
-        }
-        if !outdated_dirs.is_empty() {
-            parts.push(format!("插件包版本不一致：{}", outdated_dirs.join("、")));
-        }
-        let mut hints = Vec::new();
-        if !parts.is_empty() {
-            hints.push("运行 aigit setup 补齐");
-        }
-        for ((problem, hint), dirs) in protected {
-            parts.push(format!("{problem}：{}", dirs.join("、")));
-            hints.push(hint);
-        }
-        (Some(parts.join("；")), Some(hints.join("；")))
-    };
-    HostCheck {
-        name: insp.host.as_str().into(),
-        program: insp.program.display().to_string(),
-        package: insp.package.as_ref().map(|p| p.display().to_string()),
-        supports_project: true,
-        installed: all_ok,
-        scope,
-        active_scopes: active_scopes(&probed.per_dir),
-        ok: all_ok,
-        note: None,
-        problem,
-        hint,
-        dirs,
-        missing_dirs: missing_all,
-        external: false,
-    }
-}
-
 fn build_plugin_check(
     insp: &PluginInspection,
     ver: &ProgramVersion,
@@ -553,79 +435,4 @@ fn missing_plugin_hint(plugin: Plugin, resolved: &config::ResolvedConfig) -> Str
         "运行 aigit setup 补齐；不想要就运行 aigit setup --skip {}",
         skips.join(",")
     )
-}
-
-fn build_host_check(
-    insp: &HostInspection,
-    global: bool,
-    dirs: Vec<HostDirCheck>,
-    missing_dirs: Vec<String>,
-) -> HostCheck {
-    let name = insp.host.as_str().to_string();
-    let scope = insp.active_scope(global).map(str::to_string);
-    let installed = scope.is_some();
-    let (ok, note, problem, hint) = if let Some(p) = insp.protected(global) {
-        (false, None, Some(p.problem.into()), Some(p.hint.into()))
-    } else if global {
-        if insp.is_ready(true) {
-            (true, insp.note.clone(), None, None)
-        } else if insp.global_disabled {
-            (
-                false,
-                None,
-                Some("全局插件已安装但处于停用状态".into()),
-                Some("运行 aigit setup --global 重新启用".into()),
-            )
-        } else {
-            (
-                false,
-                None,
-                Some("尚未在用户全局安装 hook".into()),
-                Some("运行 aigit setup --global 安装".into()),
-            )
-        }
-    } else if insp.host.supports_project() {
-        if insp.is_ready(false) {
-            (true, None, None, None)
-        } else if insp.project_outdated {
-            (
-                false,
-                None,
-                Some("仓库内宿主插件包与当前版本不一致".into()),
-                Some("运行 aigit setup 更新".into()),
-            )
-        } else {
-            (
-                false,
-                None,
-                Some("尚未接入 hook".into()),
-                Some("运行 aigit setup 接入".into()),
-            )
-        }
-    } else if insp.is_ready(true) {
-        (true, insp.note.clone(), None, None)
-    } else {
-        (
-            true,
-            Some("仅支持用户全局安装；如需接入请运行 aigit setup --global".into()),
-            None,
-            None,
-        )
-    };
-    HostCheck {
-        name,
-        program: insp.program.display().to_string(),
-        package: insp.package.as_ref().map(|p| p.display().to_string()),
-        supports_project: insp.host.supports_project(),
-        installed,
-        scope,
-        active_scopes: active_scopes(std::slice::from_ref(insp)),
-        ok,
-        note,
-        problem,
-        hint,
-        dirs,
-        missing_dirs,
-        external: false,
-    }
 }

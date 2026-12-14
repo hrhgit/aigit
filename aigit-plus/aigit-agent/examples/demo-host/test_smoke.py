@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from demo_test_support import ADAPTER, SMOKE, write_exec
+from demo_test_support import ADAPTER, SMOKE, copy_demo_adapter, write_exec
 from mock_v1_bins import FAKE_AGENT, install_mock_v1_bins
 
 
@@ -64,13 +64,16 @@ class SmokeScriptTests(unittest.TestCase):
         bins = self.tmp / "ok-bins"
         install_mock_v1_bins(bins)
         # Buggy adapter that treats integer 0 as False in short-circuit check.
-        buggy_adapter = self.tmp / "buggy-aigit-agent-demo"
-        src = ADAPTER.read_text(encoding="utf-8").replace(
+        buggy_dir = self.tmp / "buggy-pkg"
+        buggy_adapter = copy_demo_adapter(buggy_dir, "buggy-aigit-agent-demo")
+        hooks_py = buggy_dir / "demo_host" / "hooks.py"
+        orig = hooks_py.read_text(encoding="utf-8")
+        patched = orig.replace(
             'bg_unknown = args_malformed or any(not isinstance(v, bool) for v in bg_vals)',
             'bg_unknown = args_malformed or any(v not in (True, False) for v in bg_vals)',
         )
-        self.assertNotEqual(src, ADAPTER.read_text(encoding="utf-8"))
-        write_exec(buggy_adapter, src)
+        self.assertNotEqual(patched, orig)
+        hooks_py.write_text(patched, encoding="utf-8")
 
         r = self._run_smoke(bins, adapter=buggy_adapter, extra=["--json"])
         self.assertEqual(r.returncode, 1)
@@ -81,13 +84,16 @@ class SmokeScriptTests(unittest.TestCase):
     def test_smoke_fails_cleanly_when_adapter_guesses_unowned_same_content(self):
         bins = self.tmp / "ok-bins-own"
         install_mock_v1_bins(bins)
-        buggy_adapter = self.tmp / "buggy-own-aigit-agent-demo"
-        src = ADAPTER.read_text(encoding="utf-8").replace(
+        buggy_dir = self.tmp / "buggy-own-pkg"
+        buggy_adapter = copy_demo_adapter(buggy_dir, "buggy-own-aigit-agent-demo")
+        setup_py = buggy_dir / "demo_host" / "setup.py"
+        orig = setup_py.read_text(encoding="utf-8")
+        patched = orig.replace(
             'if ev["state"] != "valid":\n        if is_demo_template_bytes(raw, host_id, program):',
             'if ev["state"] != "valid":\n        if is_demo_template_bytes(raw, host_id, program):\n            return {"state": "installed", "git": git_info, "ev": ev}\n        if False:',
         )
-        self.assertNotEqual(src, ADAPTER.read_text(encoding="utf-8"))
-        write_exec(buggy_adapter, src)
+        self.assertNotEqual(patched, orig)
+        setup_py.write_text(patched, encoding="utf-8")
 
         r = self._run_smoke(bins, adapter=buggy_adapter, extra=["--json"])
         self.assertEqual(r.returncode, 1)

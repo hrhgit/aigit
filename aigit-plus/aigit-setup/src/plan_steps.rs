@@ -4,12 +4,10 @@ use crate::Result;
 use crate::config::{Plugin, ResolvedConfig};
 use crate::exclude;
 use crate::generated;
-use crate::hosts::{self, HostInspection, HostReport};
 use crate::plan::{Action, PlannedStep};
 use crate::plugins::{self, PluginInspection};
 use crate::repo::{self, RepoContext};
 use crate::steps::{StepRecord, StepStatus};
-use std::path::PathBuf;
 
 pub(crate) use crate::on_event::make_dir_hook_step;
 pub(crate) use crate::owned_step::make_owned_step;
@@ -26,7 +24,7 @@ pub(crate) fn append_stale_steps(
     if cfg.stale_plugins.contains(&Plugin::Agent) {
         // A filter switch affects this repository only. Global hooks are
         // shared with other repositories and need an explicit removal.
-        for removal in crate::remove::agent_removal(ctx, cfg, false, dry_run)? {
+        for removal in crate::remove::agent_removal(ctx, false, dry_run)? {
             steps.push(PlannedStep {
                 record: removal.record,
                 action: removal.action.map(Action::Remove),
@@ -276,166 +274,5 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
         record: rec,
         action: Some(Action::InstallPlugin(insp.plugin)),
         disclose_global: false,
-    }
-}
-
-pub(crate) fn add_host_install_steps(
-    ctx: &RepoContext,
-    workdirs: &[PathBuf],
-    scan: &[HostReport],
-    global: bool,
-    steps: &mut Vec<PlannedStep>,
-) {
-    let labels = hosts::dir_labels(workdirs);
-    for report in scan {
-        let Some(probed) = &report.probe else {
-            continue;
-        };
-        let host = report.host;
-        if global || !host.supports_project() || workdirs.len() <= 1 {
-            let dir = workdirs.first().map(PathBuf::as_path).or(ctx.project_dir());
-            let id = format!("host:{}", host.as_str());
-            let target = host.as_str().to_string();
-            steps.push(make_host_install_step(
-                ctx,
-                probed.single.clone(),
-                dir.map(PathBuf::from),
-                id,
-                target,
-                global,
-            ));
-            continue;
-        }
-        for ((idx, dir), insp) in workdirs.iter().enumerate().zip(probed.per_dir.iter()) {
-            let label = &labels[idx];
-            let (id, target) = if idx == 0 {
-                (format!("host:{}", host.as_str()), host.as_str().to_string())
-            } else {
-                (
-                    format!("host:{}:{label}", host.as_str()),
-                    format!("{} ({label})", host.as_str()),
-                )
-            };
-            steps.push(make_host_install_step(
-                ctx,
-                insp.clone(),
-                Some(dir.clone()),
-                id,
-                target,
-                false,
-            ));
-        }
-    }
-}
-
-fn make_host_install_step(
-    ctx: &RepoContext,
-    insp: HostInspection,
-    target_dir: Option<PathBuf>,
-    step_id: String,
-    target_label: String,
-    global: bool,
-) -> PlannedStep {
-    let name = insp.host.as_str();
-    let affects = insp.affects(global);
-    if !global && !insp.host.supports_project() {
-        let (cmd, note) = if insp.is_ready(true) {
-            (
-                "已装在用户全局",
-                format!("已在 {} 生效，跳过", affects.join("、")),
-            )
-        } else {
-            (
-                "仅支持用户全局安装",
-                format!(
-                    "默认不改全局文件 {}；如需接入请运行 aigit setup --global",
-                    affects.join("、")
-                ),
-            )
-        };
-        let rec = StepRecord::simple(step_id, "host_install", target_label, StepStatus::Skip, cmd)
-            .with_affects(affects)
-            .with_note(Some(note));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    if let Some(note) = insp.skip_install(global) {
-        let rec = StepRecord::simple(
-            step_id,
-            "host_install",
-            target_label,
-            StepStatus::Skip,
-            insp.install_command_label(global),
-        )
-        .with_affects(affects)
-        .with_note(Some(note.into()));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    let missing_pkg = insp.package.is_none();
-    let bare_block = !global && ctx.bare;
-    let blocked = missing_pkg || bare_block;
-    let (err_code, msg, hint) = host_blocker_reason(name, &insp, missing_pkg, bare_block);
-    let note = if insp.project_outdated && !global {
-        Some("仓库内插件包与当前版本不一致，更新覆盖".into())
-    } else {
-        insp.note.clone()
-    };
-    let rec = StepRecord::simple(
-        step_id,
-        "host_install",
-        target_label,
-        if blocked {
-            StepStatus::Blocked
-        } else {
-            StepStatus::Planned
-        },
-        insp.install_command_label(global),
-    )
-    .with_affects(affects)
-    .with_note(note)
-    .with_error(err_code, msg, hint);
-    PlannedStep {
-        record: rec,
-        action: Some(Action::InstallHost {
-            insp: Box::new(insp),
-            target_dir,
-        }),
-        disclose_global: global,
-    }
-}
-
-fn host_blocker_reason(
-    name: &str,
-    insp: &HostInspection,
-    missing_pkg: bool,
-    bare_block: bool,
-) -> (Option<String>, Option<String>, Option<String>) {
-    if missing_pkg {
-        let tried = insp
-            .searched_packages
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join("、");
-        (
-            Some("host_package_not_found".into()),
-            Some(format!("找不到 {name} 的宿主插件包（已查找：{tried}）")),
-            Some("请使用包含 hosts/ 目录的完整安装包，或在 aigit 源码仓库中运行".into()),
-        )
-    } else if bare_block {
-        (
-            Some("bare_repo".into()),
-            Some(format!("裸仓库没有工作目录，无法安装项目级 {name} hook")),
-            Some("请加 --global 安装到用户全局，或加 --skip agent".into()),
-        )
-    } else {
-        (None, None, None)
     }
 }

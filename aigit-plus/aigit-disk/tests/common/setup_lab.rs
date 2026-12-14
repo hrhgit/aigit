@@ -56,6 +56,7 @@ fn cached_bins() -> &'static [(&'static str, PathBuf)] {
         [
             ("aigit-setup", "aigit-setup"),
             ("aigit-agent", "aigit-agent"),
+            ("aigit-host-agy", "aigit-agent-agy"),
             ("aigit-host-claude", "aigit-agent-claude"),
             ("aigit-host-codex", "aigit-agent-codex"),
         ]

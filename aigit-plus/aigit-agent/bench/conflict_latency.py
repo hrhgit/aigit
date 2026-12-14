@@ -45,7 +45,7 @@ MEASUREMENT_NOTES = [
     "count=1 runs a single-workdir no-conflict control (connected_workdirs=1) checking zero false conflicts and zero false replies.",
     "count>=2 runs w00 (opened first) + w01 (opened later, active hook session) + count-2 active background workdirs.",
     "Stage 1 records 2nd-party `publish --path shared.txt` (`publish_visible`) and `status --no-plugins` (`status_query`, sum=`conflict_queryable`).",
-    "Stage 2 records real host hook delivery on relevant `Edit shared.txt` (`agent_reply`, plus `PreInvocation` for agy); `end_to_end_delivery` = `publish_visible` + `agent_reply`.",
+    "Stage 2 records host hook delivery on relevant `Edit shared.txt` (`agent_reply`, plus `PreInvocation` for agy); all four bundled hosts enter through their standalone adapter and `end_to_end_delivery` = `publish_visible` + `agent_reply`.",
     "Each conflict trial checks unrelated Read/Edit silence and post-resolve silence + center clearing; post-check adds a direct undelivered-conflict resolve check.",
     "GIT_TRACE2_EVENT counts are collected in a separate single probe on Stage 2 outside timed rounds.",
 ]
@@ -79,7 +79,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ("baseline", {"help": "Directory containing baseline aigit and aigit-agent binaries."}),
         ("candidate", {"nargs": "?", "default": None, "help": "Optional comparison binary directory."}),
         ("--counts", {"default": "1,8,16"}), ("--modes", {"default": "lib,no_lib"}),
-        ("--hosts", {"default": "claude", "help": "Bundled hosts: claude,codex,agy,dsh. Claude and Codex require their aigit-agent-<host> binaries."}),
+        ("--hosts", {"default": "claude", "help": "Bundled hosts: claude,codex,agy,dsh. Each requires its aigit-agent-<host> binary."}),
         ("--warmup", {"type": int, "default": 5}), ("--rounds", {"type": int, "default": 5}),
         ("--iters", {"type": int, "default": 20}), ("--order", {"choices": ("alternate", "fixed"), "default": "alternate"}),
         ("--out", {"default": None}), ("--compact", {"action": "store_true"}),
@@ -130,7 +130,8 @@ def invoke_hook(
         if text:
             return HookRes(False, text, ms, f"agy {ev} unexpectedly returned reply text: {text[:120]!r}", bool(err_s))
         bm = {"conversationId": "s1", "rootConversationId": "s1", "cwd": str(wd), "hookEventName": "PreInvocation", "invocationNum": 2}
-        rc2, out2, err2, ms2 = qb.run_cmd([str(bs.agent), "hook", host, "PreInvocation"], wd, env, json.dumps(bm))
+        cmd2 = hb.entry_cmd(None, str(bs.bin_dir), host, "PreInvocation", str(wd), adapter)
+        rc2, out2, err2, ms2 = qb.run_cmd(cmd2, wd, env, json.dumps(bm))
         ms += ms2
         comb_err = "\n".join(x for x in (err_s, err2.strip()) if x)
         if rc2 != 0:

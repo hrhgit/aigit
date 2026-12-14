@@ -1,10 +1,6 @@
-use aigit_agent::contract::Output;
-use aigit_agent::core::delivery::receipt::Receipt;
-use aigit_agent::{core, decide, extension, hosts, usage};
-use aigit_host_kit::native;
+use aigit_agent::{core, extension, hosts, usage};
 use aigit_plugin_kit::out::line;
 use serde_json::json;
-use std::io::{Read, Write};
 
 fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
@@ -23,7 +19,10 @@ fn main() {
         return;
     }
     match args.first().map(String::as_str) {
-        Some("hook") => std::process::exit(hook(&args[1..])),
+        Some("hook") => {
+            eprintln!("{}", usage::text(Some("hook")));
+            std::process::exit(2);
+        }
         Some("host") if args.get(1).is_some_and(|op| op == "hook") => {
             std::process::exit(extension::serve(&args[2..]));
         }
@@ -36,13 +35,17 @@ fn main() {
         Some("hosts") => {
             let json_mode = leading_json || args[1..].iter().any(|a| a == "--json");
             if args[1..].iter().any(|a| a == "--emit-matchers") {
-                if json_mode {
-                    line(hosts::emit_matchers_json());
+                let result = if json_mode {
+                    hosts::emit_matchers_json().map(line)
                 } else {
-                    line(hosts::emit_matchers_text());
+                    hosts::emit_matchers_text().map(line)
+                };
+                if let Err(error) = result {
+                    eprintln!("aigit-agent: {error}");
+                    std::process::exit(1);
                 }
             } else {
-                let names: Vec<&str> = hosts::all().map(|h| h.name()).collect();
+                let names = hosts::names();
                 if json_mode {
                     line(json!({"ok": true, "hosts": names}));
                 } else {
@@ -65,44 +68,4 @@ fn main() {
             }
         },
     }
-}
-
-fn write_output(out: Output, receipt: Option<Receipt>) -> i32 {
-    let written = {
-        let mut stdout = std::io::stdout().lock();
-        stdout
-            .write_all(out.stdout.as_bytes())
-            .and_then(|()| stdout.flush())
-    };
-    let _ = std::io::stderr().write_all(out.stderr.as_bytes());
-    if let Err(e) = written {
-        eprintln!("aigit-agent: stdout: {e}");
-        return 1;
-    }
-    if let Some(receipt) = receipt
-        && let Err(e) = receipt.confirm()
-    {
-        eprintln!("aigit-agent: {e}");
-    }
-    out.code
-}
-
-/// Report diagnostics on stderr and return the host's normal no-op on errors.
-/// Unknown hosts and conflicting hook names fail with usage exit code 2.
-fn hook(args: &[String]) -> i32 {
-    let Some(host) = args.first().and_then(|name| hosts::by_name(name)) else {
-        eprintln!("aigit-agent: unknown host，请检查宿主名称或改用宿主包提供的 hook 入口");
-        return 2;
-    };
-    let hook_name = args.get(1).map(String::as_str);
-    let mut raw = Vec::new();
-    let _ = std::io::stdin().lock().read_to_end(&mut raw);
-    let side_channel = aigit_host_kit::replay::active();
-    let event = match native::parse(&*host, hook_name, &raw, !side_channel) {
-        Ok(event) => event,
-        Err(out) => return write_output(out, None),
-    };
-    let (reply, receipt) = decide::decide(&*host, &event);
-    let (output, carries_reply) = host.render_for_delivery(&event, &reply);
-    write_output(output, if carries_reply { receipt } else { None })
 }

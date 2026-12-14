@@ -29,6 +29,7 @@ from demo_test_support import (
     EVIDENCE_NAME,
     call_setup,
     common_dir_of,
+    copy_demo_adapter,
     git_dir_of,
     init_temp_repo,
     make_env,
@@ -146,8 +147,7 @@ class DemoOwnershipTests(unittest.TestCase):
         self.assertFalse(data["items"][0]["installed"])
 
         # Simulate legacy pre-evidence installation pointing to an older adapter path in wt2.
-        old_adapter = self.tmp / "legacy-aigit-agent-demo"
-        shutil.copy2(ADAPTER, old_adapter)
+        old_adapter = copy_demo_adapter(self.tmp / "legacy-demo-pkg", "legacy-aigit-agent-demo")
         r, _ = self._setup("install", [repo], repo, program=old_adapter)
         self.assertEqual(r.returncode, 0)
         legacy_bytes = (repo / CONFIG_REL).read_bytes()

@@ -1,4 +1,4 @@
-//! Built-in and external hosts count notes as delivered after a native write.
+//! Host adapters count notes as delivered after a native write.
 //! Exercise both the protocol receipt and real hook pipes in temporary repositories.
 
 mod common;

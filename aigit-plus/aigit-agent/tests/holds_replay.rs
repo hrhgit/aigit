@@ -3,6 +3,7 @@
 
 mod common;
 
+use aigit_agent::contract::Host;
 use common::{Scene, WAIT_LIMIT, kernel_holds as held, wait_center_idle, wait_for};
 use serde_json::{Value, json};
 use std::fs;
@@ -426,8 +427,7 @@ fn agy_confirmed_schedule_hold_is_released_by_manage_task_kill_and_done() {
 }
 
 fn parse_agy_post(name: &str, args: Value, result: Value) -> aigit_agent::contract::Tool {
-    aigit_agent::hosts::by_name("agy")
-        .unwrap()
+    aigit_host_agy::Agy
         .parse(
             Some("PostToolUse"),
             &json!({
@@ -524,7 +524,7 @@ fn agy_schedule_workflow_and_dsh_sync_subagent_background_classification() {
         Some(true)
     );
 
-    let dsh = aigit_agent::hosts::by_name("dsh").unwrap();
+    let dsh = aigit_host_dsh::Dsh;
     let dsh_after = dsh
         .parse(
             Some("after-tool"),

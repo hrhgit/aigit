@@ -40,7 +40,7 @@ pub(crate) fn add_to_summary(extra: &[HostCheck], summary: &mut HostSummary) {
 /// 同上，用实跑或预演时额外宿主那一步拿到的结果（不再问底座）。
 pub(crate) fn add_steps_to_summary(steps: &[StepRecord], summary: &mut HostSummary, global: bool) {
     for h in steps.iter().flat_map(|s| &s.extra_hosts) {
-        let optional = h.ok && !global && ext_targets::global_only(&h.id);
+        let optional = !global && ext_targets::global_only(&h.id) && h.none_installed();
         summarize(summary, &h.id, h.all_installed(), optional);
     }
 }
@@ -58,7 +58,8 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
     let saved = SavedConfig::load(Some(git))?;
     let resolved = config::resolve(&saved, None, config::FilterArgs::default())?;
     let dirs = repo::list_workdirs(&ctx);
-    let hosts = ext_hosts_steps::check(&ctx, &dirs, global, Some(id))?;
+    let mut notices = Vec::new();
+    let hosts = ext_hosts_steps::check(&ctx, &dirs, global, Some(id), &mut notices)?;
     let mut problems = Vec::new();
     note_problems(&hosts, &mut problems);
     let mut summary = HostSummary::default();
@@ -88,6 +89,6 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
         exclude: None,
         unclaimed: Vec::new(),
         host_summary: Some(summary),
-        notices: Vec::new(),
+        notices,
     })
 }

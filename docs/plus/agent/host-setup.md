@@ -12,7 +12,7 @@
 git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 ```
 
-宿主名匹配 `[a-z][a-z0-9-]{0,47}`。`agy`、`dsh` 由内置入口处理，外部包须另取名。`hosts --json` 和 `hosts --emit-matchers` 只列内置宿主及其过滤规则。`claude` 和 `codex` 经本协议调用各自登记的 `aigit-agent-claude` 和 `aigit-agent-codex`。Codex 的原生插件只支持 `global`。
+宿主名匹配 `[a-z][a-z0-9-]{0,47}`，不再保留内置宿主名。四家随包宿主（`claude`、`codex`、`agy`、`dsh`）均经本协议调用各自登记的独立程序 `aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy` 和 `aigit-agent-dsh`；其中 `codex` 与 `dsh` 只支持 `global`，`claude` 与 `agy` 同时支持 `project` 与 `global`。`aigit-agent hosts --json` 列出四家随包宿主名，`aigit-agent hosts --emit-matchers` 通过同目录随包程序的 `metadata` 子命令读取过滤规则。
 
 每个宿主在仓库本地配置中只能有一个值，须为可执行文件的 UTF-8 绝对路径。仅按登记的原路径选程序，重复值、路径丢失、目录或不可执行文件都会报错。即使 `PATH` 上有同名文件，也请先恢复原程序或更正登记。
 
@@ -39,6 +39,8 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 | `remove` | `remove_plan` 通过后 `remove` | 执行后应为 `false` | 实际是否改变 |
 
 同一仓库里，同一宿主的装卸从预演到写入完成串行执行。这样，新目录自动接入和手动安装同时发生时，后来的操作能看到前一次写下的归属记录。等待超过 10 秒报错，可稍后重试。不同宿主仍能并行。单独预演和检查不创建锁文件。跨仓库共享的全局配置由适配器自行协调。
+
+会改写仓库共享 `<git-common-dir>/info/exclude` 的适配器（任何语言）必须遵守同一资源锁约定：先在锁外完成 Git 查询与工作树扫描，写入前对规范化公共目录下的 `<canon_common_dir>/aigit-info-exclude.lock` 取排他文件锁（Unix `flock` / Windows 整文件 `LockFileEx`，拒绝符号链接并核对 inode，超时 3 秒明确报错），在锁内重读最新 `info/exclude`、保留用户内容与其他管理者标记块、合并本方标记块并原子替换；若需重跑 Git 规划，必须先释放该锁再重算重试。只读 `plan`、`check`、`remove_plan` 不创建该锁文件。锁顺序固定为 `aigit-agent-host-<id>.lock` →（可选宿主全局锁）→ `aigit-info-exclude.lock`。
 
 一次成功预演的返回示例
 

@@ -33,10 +33,9 @@ fn failure_hints_respect_scope_and_skip_impossible_host_command() {
         let hint = failure_hint(&[&valid], op, scope, rm);
         assert!(hint.contains(expect), "{hint}");
     }
-    let (bad, empty, builtin) = (
+    let (bad, empty) = (
         HostResult::failed("Demo", "invalid"),
         HostResult::failed("", "empty"),
-        HostResult::failed("agy", "builtin"),
     );
     for (hosts, op, scope, rm, expect) in [
         (vec![&bad], Op::Plan, Scope::Project, false, "aigit setup"),
@@ -48,14 +47,7 @@ fn failure_hints_respect_scope_and_skip_impossible_host_command() {
             "aigit setup",
         ),
         (
-            vec![&builtin],
-            Op::RemovePlan,
-            Scope::Project,
-            true,
-            "aigit setup --remove",
-        ),
-        (
-            vec![&bad, &builtin],
+            vec![&bad],
             Op::Install,
             Scope::Global,
             false,
@@ -68,16 +60,35 @@ fn failure_hints_respect_scope_and_skip_impossible_host_command() {
             false,
             "aigit setup",
         ),
-        (
-            vec![&valid, &builtin],
-            Op::Remove,
-            Scope::Global,
-            true,
-            "aigit setup --remove --global",
-        ),
     ] {
         let hint = failure_hint(&hosts, op, scope, rm);
         assert!(!hint.contains("--host") && hint.contains(expect), "{hint}");
+    }
+
+    for (op, scope, remove, expected) in [
+        (Op::Plan, Scope::Project, false, "aigit setup --host dsh"),
+        (
+            Op::Install,
+            Scope::Global,
+            false,
+            "aigit setup --global --host dsh",
+        ),
+        (
+            Op::RemovePlan,
+            Scope::Project,
+            true,
+            "aigit setup --remove --host dsh",
+        ),
+        (
+            Op::Remove,
+            Scope::Global,
+            true,
+            "aigit setup --remove --global --host dsh",
+        ),
+    ] {
+        let dsh = HostResult::failed("dsh", "adapter failure");
+        let hint = failure_hint(&[&dsh], op, scope, remove);
+        assert!(hint.contains(expected), "{hint}");
     }
 }
 
@@ -95,7 +106,7 @@ fn check_hints_respect_scope_and_skip_impossible_host_command() {
         check_hint_for_id("sixth", Scope::Global, true),
         "运行 aigit setup --global --host sixth 补齐"
     );
-    for id in ["Demo", "", "-bad", "a b", "agy", "dsh"] {
+    for id in ["Demo", "", "-bad", "a b"] {
         for missing_only in [false, true] {
             let hint = check_hint_for_id(id, Scope::Project, missing_only);
             assert!(
@@ -104,6 +115,19 @@ fn check_hints_respect_scope_and_skip_impossible_host_command() {
             );
         }
     }
+    assert!(check_hint_for_id("agy", Scope::Project, false).contains("setup --host agy"));
+    assert_eq!(
+        check_hint_for_id("dsh", Scope::Project, true),
+        "运行 aigit setup --host dsh 补齐"
+    );
+    assert_eq!(
+        check_hint_for_id("dsh", Scope::Project, false),
+        "按说明修好后运行 aigit setup --host dsh"
+    );
+    assert_eq!(
+        check_hint_for_id("dsh", Scope::Global, true),
+        "运行 aigit setup --global --host dsh 补齐"
+    );
     assert!(
         check_hint_for_id("codex", Scope::Global, false).contains("setup --global --host codex")
     );

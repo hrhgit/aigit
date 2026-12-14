@@ -4,9 +4,10 @@
 mod common;
 
 use aigit_agent::contract::Host;
-use aigit_agent::hosts::{agy::Agy, dsh::Dsh};
+use aigit_host_agy::Agy;
 use aigit_host_claude::Claude;
 use aigit_host_codex::Codex;
+use aigit_host_dsh::Dsh;
 use common::{Scene, base, kernel_holds};
 use serde_json::{Value, json};
 use std::fs;
@@ -19,6 +20,7 @@ fn manifest_dir() -> PathBuf {
 
 #[test]
 fn host_bundle_matchers_match_rust_table() {
+    let adapters = common::adapters();
     let bin = env!("CARGO_BIN_EXE_aigit-agent");
     let out = Command::new(bin)
         .args(["hosts", "--emit-matchers", "--json"])
@@ -32,7 +34,16 @@ fn host_bundle_matchers_match_rust_table() {
     let emitted: Value = serde_json::from_slice(&out.stdout).expect("emitted JSON");
     assert_eq!(emitted["ok"], true, "{emitted}");
 
-    // 1. hosts/agy/hooks.json PreToolUse matcher must equal the Rust table.
+    for (id, program) in adapters {
+        let metadata = Command::new(program).arg("metadata").output().unwrap();
+        assert!(metadata.status.success(), "{id}: {metadata:?}");
+        let entry: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+        assert_eq!(entry["version"], 1, "{id}: {entry}");
+        assert_eq!(entry["id"], id);
+        assert_eq!(emitted["matchers"][id], entry["matchers"], "{id}");
+    }
+
+    // 1. The bundled matcher listing must agree with the standalone adapter crates.
     let agy_hooks_path = manifest_dir().join("hosts/agy/hooks.json");
     let agy_hooks: Value = serde_json::from_str(
         &fs::read_to_string(&agy_hooks_path).expect("read hosts/agy/hooks.json"),
@@ -41,12 +52,11 @@ fn host_bundle_matchers_match_rust_table() {
     let actual_agy_matcher = agy_hooks["aigit"]["PreToolUse"][0]["matcher"]
         .as_str()
         .expect("agy PreToolUse matcher string");
-    let expected_agy_matcher = emitted["matchers"]["agy"]["hooks_json_matcher"]
-        .as_str()
-        .expect("emitted agy matcher");
+    let expected_agy_matcher = aigit_host_agy::pre_tool_matcher();
+    assert_eq!(actual_agy_matcher, expected_agy_matcher);
     assert_eq!(
-        actual_agy_matcher, expected_agy_matcher,
-        "hosts/agy/hooks.json matcher drifted from `aigit-agent hosts --emit-matchers`"
+        emitted["matchers"]["agy"]["hooks_json_matcher"], expected_agy_matcher,
+        "hosts --emit-matchers must read the packaged agy matcher"
     );
 
     // 2. hosts/dsh/src/index.ts declarations must equal the Rust table and drop legacy subagent* rule.
@@ -71,14 +81,14 @@ fn host_bundle_matchers_match_rust_table() {
         "hosts/dsh/src/index.ts must not keep legacy subagent_* rule outside ToolHoldSpec"
     );
 
-    // Plain-text mode also succeeds and contains both snippets.
+    // Plain-text mode also emits the matchers supplied by the bundled adapters.
     let text_out = Command::new(bin)
         .args(["hosts", "--emit-matchers"])
         .output()
         .expect("run aigit-agent hosts --emit-matchers");
     assert!(text_out.status.success());
     let text = String::from_utf8_lossy(&text_out.stdout);
-    assert!(text.contains(expected_agy_matcher), "{text}");
+    assert!(text.contains(&expected_agy_matcher), "{text}");
     assert!(
         text.contains(
             emitted["matchers"]["dsh"]["foreground_hold_tools_ts"]
@@ -109,8 +119,8 @@ fn hook_name_conflict_fails_with_usage_error_across_all_hosts() {
         ),
         (
             "dsh",
-            "before-tool",
-            json!({"hook": "turn-end", "tool_name": "read", "tool_input": {}}),
+            "tools/pre-execute",
+            json!({"hook": "agent/turn-stopping", "tool_name": "read", "tool_input": {}}),
         ),
     ];
 

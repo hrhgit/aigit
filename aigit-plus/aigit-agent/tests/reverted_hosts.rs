@@ -253,7 +253,11 @@ fn dsh_deferred_revert(new_session: bool) {
 
     // Next turn's `agent/pre-step` MUST deliver the reverted todo as `action: "context"`!
     let session = if new_session {
-        scene.host_hook("dsh", "session-end", &json!({"session_id":"d1","cwd":dir}));
+        scene.host_hook(
+            "dsh",
+            "session/disposed",
+            &json!({"session_id":"d1","cwd":dir}),
+        );
         let start = parse_stdout(&scene.host_hook(
             "dsh",
             "agent/created",

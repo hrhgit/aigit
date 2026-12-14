@@ -1,10 +1,8 @@
 //! Lifecycle, subagent, pre-invocation, stop, unrelated, and validation parse tests
 //! for the Antigravity (`agy`) host adapter.
 
-use aigit_agent::{
-    contract::{Host, Moment, TurnEnd, TurnOutcome},
-    hosts::agy::Agy,
-};
+use aigit_agent::contract::{Host, Moment, TurnEnd, TurnOutcome};
+use aigit_host_agy::Agy;
 use serde_json::json;
 use std::path::Path;
 

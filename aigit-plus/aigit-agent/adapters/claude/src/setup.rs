@@ -200,12 +200,14 @@ fn apply(
 
 fn adjust_ignore(dir: &Path, enable: bool, message: &mut String) -> Result<bool, String> {
     let git = Git::discover(dir, false).map_err(|err| err.message)?;
-    let mut roots = exclude::current_roots(&git).map_err(|err| err.message)?;
-    roots.retain(|root| root != PROJECT_SETTINGS);
-    if enable {
-        roots.push(PROJECT_SETTINGS.into());
-    }
-    let (changed, plan) = exclude::apply(&git, Some(dir), &roots).map_err(|err| err.message)?;
+    let (changed, plan) = exclude::apply_with_roots(&git, Some(dir), |mut roots| {
+        roots.retain(|root| root != PROJECT_SETTINGS);
+        if enable {
+            roots.push(PROJECT_SETTINGS.into());
+        }
+        roots
+    })
+    .map_err(|err| err.message)?;
     if let Some(note) = plan.note() {
         *message = note;
     }

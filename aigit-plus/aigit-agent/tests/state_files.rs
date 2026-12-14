@@ -288,7 +288,7 @@ fn state_file_with_wake_secret_is_private_0600() {
 
     let scene = Scene::new("state-0600", &["a"]);
     let payload = json!({
-        "hook": "session-start",
+        "hook": "agent/created",
         "dsh_event": "agent/created",
         "session_id": "sess-secret",
         "cwd": scene.dir("a"),
@@ -297,7 +297,7 @@ fn state_file_with_wake_secret_is_private_0600() {
     });
     assert!(
         scene
-            .host_hook("dsh", "session-start", &payload)
+            .host_hook("dsh", "agent/created", &payload)
             .status
             .success()
     );

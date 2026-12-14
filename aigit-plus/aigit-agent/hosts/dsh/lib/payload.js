@@ -184,7 +184,7 @@ export function summarizeToolResult(toolName, result, downstream) {
     }
     return summary;
 }
-export function basePayload(hook, dshEvent, session, cwd, ctx) {
+export function basePayload(dshEvent, session, cwd, ctx) {
     const parentId = session?.header?.origin === 'subagent' && session.header.delegationDepth === undefined
         ? parentIdOf(session.header.parentSession, session)
         : undefined;
@@ -193,7 +193,7 @@ export function basePayload(hook, dshEvent, session, cwd, ctx) {
         : undefined;
     const subagent = buildSubagent(session, parentSession);
     return {
-        hook,
+        hook: dshEvent,
         dsh_event: dshEvent,
         ...(typeof session?.id === 'string' && session.id.length > 0 ? { session_id: session.id } : {}),
         ...(typeof cwd === 'string' && cwd.length > 0 ? { cwd } : {}),
@@ -222,7 +222,7 @@ export function buildSubagentEndPayload(ctx, parentAgent, parentState, stateOf, 
     }
     const stopReason = nonEmptyString(info.stopReason);
     const payload = {
-        hook: 'turn-end',
+        hook: 'subagent/end',
         dsh_event: 'subagent/end',
         session_id: childId,
         ...(childCwd !== undefined ? { cwd: childCwd } : {}),

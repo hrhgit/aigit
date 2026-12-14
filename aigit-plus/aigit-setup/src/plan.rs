@@ -4,16 +4,14 @@ use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
 use crate::ext_hosts_steps;
 use crate::generated;
-use crate::hosts::{self, Host, HostInspection, HostReport};
 use crate::multi;
 use crate::notices;
 use crate::on_event;
 use crate::owned_step;
 use crate::parallel::map_parallel;
 use crate::plan_steps::{
-    add_host_install_steps, append_stale_steps, make_config_step, make_dir_hook_step,
-    make_exclude_step, make_generated_step, make_init_step, make_owned_step,
-    make_plugin_install_step,
+    append_stale_steps, make_config_step, make_dir_hook_step, make_exclude_step,
+    make_generated_step, make_init_step, make_owned_step, make_plugin_install_step,
 };
 use crate::plugins;
 use crate::remote::{self, MachineNamePlan};
@@ -57,10 +55,6 @@ pub(crate) enum Action {
     ApplyExclude(Vec<String>),
     /// 重算这些工作目录的生成物清单。
     RefreshOwned(Vec<PathBuf>),
-    InstallHost {
-        insp: Box<HostInspection>,
-        target_dir: Option<PathBuf>,
-    },
     InstallMulti {
         remote_name: String,
     },
@@ -76,8 +70,6 @@ pub(crate) struct PlannedStep {
 
 struct SetupPlan {
     steps: Vec<PlannedStep>,
-    workdirs: Vec<PathBuf>,
-    host_scan: Vec<HostReport>,
     test_status: Option<Value>,
     remote_name: Option<String>,
     machine_name: MachineNamePlan,
@@ -86,7 +78,6 @@ struct SetupPlan {
 
 #[derive(Default)]
 struct ExecutionEffects {
-    touched_hosts: Vec<(Host, Option<PathBuf>)>,
     recheck_test: bool,
     multi_notices: Vec<String>,
 }
@@ -123,7 +114,7 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
     report.only = resolved.only.clone();
     report.skip = resolved.skip.clone();
-    let mut built = build_setup_plan(&ctx, &resolved, opts)?;
+    let built = build_setup_plan(&ctx, &resolved, opts)?;
     report.remote = built.remote_name.clone();
     if opts.remote.is_some() || opts.machine_name.is_some() {
         report.machine_name = built.machine_name.effective.clone();
@@ -136,8 +127,6 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
             &resolved,
             opts,
             false,
-            &built.workdirs,
-            &mut built.host_scan,
             built.test_status.as_ref(),
             &built.machine_name,
             built.center_machine.as_deref(),
@@ -152,8 +141,6 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
         &resolved,
         opts,
         true,
-        &built.workdirs,
-        &mut built.host_scan,
         built.test_status.as_ref(),
         &built.machine_name,
         built.center_machine.as_deref(),
@@ -169,28 +156,20 @@ fn attach_post_notices(
     cfg: &ResolvedConfig,
     opts: &SetupOpts,
     query_test: bool,
-    workdirs: &[PathBuf],
-    host_scan: &mut [HostReport],
     cached_test_status: Option<&Value>,
     machine_name: &MachineNamePlan,
     center_machine: Option<&str>,
     effects: &ExecutionEffects,
     report: &mut RunReport,
 ) {
-    let global = opts.global;
-    if cfg.plugins.contains(&Plugin::Agent) {
-        if !effects.touched_hosts.is_empty() {
-            hosts::refresh_touched(
-                host_scan,
-                workdirs,
-                ctx.project_dir(),
-                &cfg.dsh_profiles,
-                global,
-                &effects.touched_hosts,
-            );
+    if cfg.plugins.contains(&Plugin::Agent)
+        && !(opts.dry_run && report.steps.iter().any(StepRecord::has_host_without_dirs))
+    {
+        let mut summary = notices::HostSummary::default();
+        crate::check_extra::add_steps_to_summary(&report.steps, &mut summary, opts.global);
+        if report.ok && (opts.global || !ctx.bare) && ctx.git.is_some() {
+            summary.include_missing_bundled();
         }
-        let mut summary = notices::summarize_hosts_from_scan(host_scan, workdirs, global);
-        crate::check_extra::add_steps_to_summary(&report.steps, &mut summary, global);
         report.host_summary = Some(summary);
     }
     if (opts.remote.is_some() || opts.machine_name.is_some()) && report.ok {
@@ -267,11 +246,9 @@ fn build_setup_plan(
         steps.push(make_plugin_install_step(&insp));
     }
 
-    let (workdirs, host_scan) = if cfg.plugins.contains(&Plugin::Agent) {
-        add_agent_steps(ctx, cfg, opts, &mut steps)?
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    if cfg.plugins.contains(&Plugin::Agent) {
+        add_agent_steps(ctx, opts, &mut steps)?;
+    }
 
     let remote_name = remote_plan.as_ref().map(|r| r.remote_name.clone());
     if let Some(ref rp) = remote_plan {
@@ -304,8 +281,6 @@ fn build_setup_plan(
 
     Ok(SetupPlan {
         steps,
-        workdirs,
-        host_scan,
         test_status,
         remote_name,
         machine_name,
@@ -313,49 +288,41 @@ fn build_setup_plan(
     })
 }
 
-/// 管 `agent` 时的宿主相关步骤：一次扫描得出路径计划，先写精确忽略行、只读报告旧版
-/// `aigit-setup.generated`（不自动迁移或清除）、再装宿主 hook，最后核对生成物清单。返回本次的工作目录与扫描结果。
+/// 先核对既有路径、清理失效的归属记录，再按范围批量调用宿主适配器。
 fn add_agent_steps(
     ctx: &RepoContext,
-    cfg: &ResolvedConfig,
     opts: &SetupOpts,
     steps: &mut Vec<PlannedStep>,
-) -> Result<(Vec<PathBuf>, Vec<HostReport>)> {
+) -> Result<()> {
     let global = opts.global;
-    let workdirs = repo::list_workdirs(ctx);
-    let scan = hosts::scan_all(&workdirs, ctx.project_dir(), &cfg.dsh_profiles, !global);
+    // 首次在普通目录运行时，init 会在宿主步骤执行前把此目录建成主检出。
+    let workdirs = if ctx.git.is_none() {
+        vec![ctx.start.clone()]
+    } else {
+        repo::list_workdirs(ctx)
+    };
     let project = !ctx.bare && !global;
     if !ctx.bare {
         steps.push(make_dir_hook_step(ctx)?);
     }
     if project {
-        // 先忽略要装的精确路径，再装宿主，生成物出现时就不会被当成未跟踪文件发布出去。
-        let roots = generated::project_roots(ctx, &cfg.plugins, &scan, &workdirs);
-        steps.push(make_exclude_step(ctx, roots)?);
+        steps.push(make_exclude_step(ctx, generated::project_roots(&workdirs))?);
     }
     if let Some(step) = make_generated_step(ctx)? {
         steps.push(step);
     }
-    add_host_install_steps(ctx, &workdirs, &scan, global, steps);
-    if project {
-        let installing = steps
-            .iter()
-            .any(|s| s.record.kind == "host_install" && s.record.status == StepStatus::Planned);
-        if let Some(step) = make_owned_step(&workdirs, installing) {
-            steps.push(step);
-        }
+    if project && let Some(step) = make_owned_step(&workdirs) {
+        steps.push(step);
     }
-    // 额外宿主的文件归属由各自子插件负责，不进上面的忽略、登记与清单；放在最后，失败不挡内置宿主。
-    if let Some(ext) =
-        ext_hosts_steps::plan_step(ctx, &workdirs, global, false, opts.dry_run, None)?
-    {
+    let ext = ext_hosts_steps::plan_step(ctx, &workdirs, global, false, opts.dry_run, None)?;
+    if let Some(ext) = ext {
         steps.push(PlannedStep {
             record: ext.record,
             action: ext.call.map(Action::ExtraHosts),
             disclose_global: global,
         });
     }
-    Ok((workdirs, scan))
+    Ok(())
 }
 
 fn finish_dry_run(report: &mut RunReport, plan: Vec<PlannedStep>) {
@@ -409,14 +376,6 @@ fn execute_setup_plan(
         match &action {
             Action::Init { .. } | Action::InstallPlugin(Plugin::Test) => {
                 effects.recheck_test = true;
-            }
-            Action::InstallHost { insp, target_dir } => {
-                effects.touched_hosts.push((
-                    insp.host,
-                    target_dir
-                        .clone()
-                        .or_else(|| ctx.project_dir().map(PathBuf::from)),
-                ));
             }
             _ => {}
         }
@@ -558,27 +517,6 @@ fn run_one_action(
             Ok((changed, plan.note()))
         }
         Action::RefreshOwned(dirs) => owned_step::run(&dirs).map_err(|e| (e, None)),
-        Action::InstallHost { insp, target_dir } => {
-            let host_name = insp.host.as_str();
-            let dir = target_dir.as_deref().or(ctx.project_dir());
-            let cwd = dir.unwrap_or_else(|| ctx.aigit_cwd());
-            let res = hosts::install_host(&insp, dir, cwd, opts.global).map_err(|e| {
-                let hint = match e.code.as_ref() {
-                    "host_package_not_found" => {
-                        Some("请使用包含 hosts/ 目录的完整安装包，或在 aigit 源码仓库中运行".into())
-                    }
-                    "bare_repo" => Some("请加 --global 安装到用户全局，或加 --skip agent".into()),
-                    _ => Some(format!(
-                        "请检查 {host_name} CLI 状态，修好后重跑 aigit setup 即可从这步继续"
-                    )),
-                };
-                (e, hint)
-            })?;
-            if let (Some(git), Some(d)) = (&ctx.git, dir) {
-                on_event::clear_alarm(&git.data_dir, d, host_name);
-            }
-            Ok(res)
-        }
         Action::InstallMulti { remote_name } => {
             let (out, notices) = multi::install_multi(ctx, &remote_name)?;
             effects.multi_notices.extend(notices);

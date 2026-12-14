@@ -84,7 +84,7 @@ fn should_render_affects(r: &RunReport, step: &StepRecord) -> bool {
         RunMode::Setup | RunMode::Remove => {
             r.global
                 && step.id == "extra-hosts"
-                && step.changed
+                && (step.changed || step.has_host_without_dirs())
                 && matches!(step.status, StepStatus::Done | StepStatus::Failed)
         }
     }
@@ -129,6 +129,11 @@ fn render_summary(r: &RunReport) -> String {
         };
     }
     match r.mode {
+        RunMode::Setup | RunMode::Remove
+            if r.steps.iter().any(StepRecord::has_host_without_dirs) =>
+        {
+            "全局操作已完成。".into()
+        }
         RunMode::DryRun => {
             let todo = r
                 .steps
@@ -292,9 +297,6 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
             lines.push(format!("    怎么修：{hint}"));
         }
     }
-    if r.hosts.is_empty() && r.plugins.iter().any(|p| p.name == "agent") {
-        lines.push("  [提示] 宿主：未在 PATH 上发现 claude、codex、agy、dsh".into());
-    }
     for h in &r.hosts {
         let tag = if !h.ok {
             "缺失"
@@ -316,7 +318,7 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
             ));
         }
         if h.dirs.len() > 1 {
-            let ready = h.dirs.iter().filter(|d| d.ok).count();
+            let ready = h.dirs.iter().filter(|d| d.installed).count();
             line.push_str(&format!("（{ready}/{} 个目录）", h.dirs.len()));
         }
         if let Some(note) = &h.note {

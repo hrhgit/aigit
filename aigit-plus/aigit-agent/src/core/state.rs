@@ -219,7 +219,7 @@ pub struct Session {
     /// Host of the owning session. A subagent must never redirect its wake.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// Absent for built-ins and old state. Never fall back to a name search.
+    /// Only a session with a verified program binding can be woken.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<crate::contract::HostBinding>,
     /// Monotonic counter incremented on every hook call in this directory,

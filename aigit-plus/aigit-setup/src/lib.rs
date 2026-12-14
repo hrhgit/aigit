@@ -28,7 +28,6 @@ mod program_ops;
 pub mod remote;
 mod remote_preflight;
 pub mod remove;
-mod remove_hosts;
 pub mod render;
 pub mod repo;
 pub mod steps;

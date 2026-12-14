@@ -54,7 +54,7 @@ export {
 export const name = 'aigit-agent'
 export const inject = ['tools', 'sessions', 'agents']
 
-/** Foreground/background/whole-file tools matching `aigit-agent hosts --emit-matchers` (`src/hosts/dsh/tools.rs`). */
+/** Match the standalone DSH adapter’s HOLD_SPEC in `adapters/dsh/src/tools.rs`. */
 const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_code', 'apply_patch'])
 const BACKGROUND_HOLD_TOOLS = new Set<string>([])
 const BACKGROUND_BOOL_KEYS = ['run_in_background'] as const
@@ -150,7 +150,7 @@ async function handleTurnEnd(
     const { ok } = await sendHook(
       'turn-end',
       {
-        ...basePayload('turn-end', 'turn/end', session, cwd, ctx),
+        ...basePayload('turn/end', session, cwd, ctx),
         ...(turn !== undefined ? { turn } : {}),
         ...(reason !== undefined ? { stop_reason: reason } : {}),
         active_jobs: activeJobs,
@@ -181,7 +181,7 @@ function attachSessionLifecycle(rt: BridgeRuntime): void {
       rememberSubagent(session, state, cwd)
       const { reply } = await sendHook(
         'session-start',
-        { ...basePayload('session-start', 'agent/created', session, cwd, ctx), source },
+        { ...basePayload('agent/created', session, cwd, ctx), source },
         cwd,
         signal,
       )
@@ -211,7 +211,7 @@ function attachSessionLifecycle(rt: BridgeRuntime): void {
         rememberSubagent(session, state, cwd)
         const { reply } = await sendHook(
           'session-start',
-          { ...basePayload('session-start', 'compaction/end', session, cwd, ctx), source: 'compact' },
+          { ...basePayload('compaction/end', session, cwd, ctx), source: 'compact' },
           cwd,
         )
         if (reply.action === 'context' && reply.text && typeof session.id === 'string') {
@@ -234,7 +234,7 @@ function attachSessionLifecycle(rt: BridgeRuntime): void {
       state.disposed = true
       forgetSubagentState(session)
       const cwd = resolveCwd(ctx, session, state)
-      await sendHook('session-end', basePayload('session-end', 'session/disposed', session, cwd, ctx), cwd)
+      await sendHook('session-end', basePayload('session/disposed', session, cwd, ctx), cwd)
     })
   })
 }
@@ -270,7 +270,7 @@ function attachStepHooks(rt: BridgeRuntime): void {
       rememberSubagent(session, state, cwd)
       const { reply } = await sendHook(
         hook,
-        { ...basePayload(hook, 'agent/pre-step', session, cwd, ctx), ...(turn !== undefined ? { turn } : {}), step },
+        { ...basePayload('agent/pre-step', session, cwd, ctx), ...(turn !== undefined ? { turn } : {}), step },
         cwd,
         signal,
       )
@@ -305,7 +305,7 @@ function attachToolHooks(rt: BridgeRuntime): void {
       const { reply } = await sendHook(
         'before-tool',
         {
-          ...basePayload('before-tool', 'tools/pre-execute', session, cwd, ctx),
+          ...basePayload('tools/pre-execute', session, cwd, ctx),
           tool_name: exec.name,
           ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
           tool_input: toolInput,
@@ -341,7 +341,7 @@ function attachToolHooks(rt: BridgeRuntime): void {
       const { reply } = await sendHook(
         'after-tool',
         {
-          ...basePayload('after-tool', 'tools/post-execute', session, cwd, ctx),
+          ...basePayload('tools/post-execute', session, cwd, ctx),
           tool_name: toolName,
           ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
           tool_input: isRecord(exec.arguments) ? exec.arguments : {},
@@ -422,7 +422,7 @@ function attachTurnStopping(rt: BridgeRuntime): void {
       const { reply, ok } = await sendHook(
         'turn-end',
         {
-          ...basePayload('turn-end', 'agent/turn-stopping', session, cwd, ctx),
+          ...basePayload('agent/turn-stopping', session, cwd, ctx),
           ...(turn !== undefined ? { turn } : {}),
           stop_reason: stopReason,
           active_jobs: activeJobs,

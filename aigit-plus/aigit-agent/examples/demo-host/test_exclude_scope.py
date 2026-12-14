@@ -22,6 +22,7 @@ from demo_test_support import (
     EXCLUDE_LINE,
     EXCLUDE_START,
     add_worktree,
+    copy_demo_adapter,
     git_run as git,
     init_repo as _init_repo_base,
     make_env,
@@ -238,8 +239,7 @@ class DemoExcludeScopeTests(unittest.TestCase):
         (wt_a / ".demo-host").mkdir()
         os.symlink(str(ext_secret), str(wt_a / CONFIG_REL))
 
-        old_adapter = self.tmp / "old-adapter"
-        shutil.copy2(ADAPTER, old_adapter)
+        old_adapter = copy_demo_adapter(self.tmp / "old-adapter-pkg", "old-adapter")
         drifted_bytes = make_drifted_payload(old_adapter)
         (repo_a / ".demo-host").mkdir()
         (repo_a / CONFIG_REL).write_bytes(drifted_bytes)
@@ -433,8 +433,7 @@ class DemoExcludeScopeTests(unittest.TestCase):
         violations: list[str] = []
         repo, wt_other = init_pair(self.tmp / "toctou", self.env)
         wt_drifted = add_worktree(repo, self.tmp / "toctou" / "wt-drifted", "drifted", self.env)
-        old_adapter = self.tmp / "old-adapter-toctou"
-        shutil.copy2(ADAPTER, old_adapter)
+        old_adapter = copy_demo_adapter(self.tmp / "old-adapter-toctou-pkg", "old-adapter-toctou")
         # Produce actual ownership evidence, then simulate losing the shared exclude.
         excl = self._excl(repo)
         excl_before = excl.read_bytes()

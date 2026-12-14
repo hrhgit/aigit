@@ -4,9 +4,10 @@
 mod common;
 
 use aigit_agent::contract::{CONTRACT_VERSION, HookInput, Host, Output, Reply, WakeWitness};
-use aigit_agent::hosts::{agy::Agy, dsh::Dsh};
+use aigit_host_agy::Agy;
 use aigit_host_claude::Claude;
 use aigit_host_codex::Codex;
+use aigit_host_dsh::Dsh;
 use common::replay::decide;
 use common::{Scene, tell, undelivered};
 use serde_json::{Value, json};
@@ -152,9 +153,9 @@ fn four_hosts_rendering_positive_and_negative_replay() {
         (
             &Dsh,
             "dsh",
-            json!({"hook": "session-start", "session_id": "s1"}),
-            json!({"hook": "before-tool", "tool_name": "write", "tool_input": {"file_path": "f.txt"}}),
-            json!({"hook": "turn-end", "dsh_event": "agent/turn-stopping", "session_id": "s1", "stop_reason": "completed", "active_jobs": 0, "active_subagents": 0}),
+            json!({"hook": "agent/created", "session_id": "s1"}),
+            json!({"hook": "tools/pre-execute", "tool_name": "write", "tool_input": {"file_path": "f.txt"}}),
+            json!({"hook": "agent/turn-stopping", "dsh_event": "agent/turn-stopping", "session_id": "s1", "stop_reason": "completed", "active_jobs": 0, "active_subagents": 0}),
         ),
     ];
 
@@ -267,11 +268,11 @@ fn four_host_fixtures() -> [HostFixture; 4] {
             host: &Dsh,
             label: "dsh",
             after_tool_carries_context: true,
-            start: |d| json!({"hook": "session-start", "session_id": "s1", "cwd": d, "source": "startup"}),
-            after_edit: |d| json!({"hook": "after-tool", "session_id": "s1", "cwd": d, "tool_name": "edit", "tool_input": {"file_path": d.join("f.txt")}, "tool_result": {"is_error": false}}),
+            start: |d| json!({"hook": "agent/created", "session_id": "s1", "cwd": d, "source": "startup"}),
+            after_edit: |d| json!({"hook": "tools/post-execute", "session_id": "s1", "cwd": d, "tool_name": "edit", "tool_input": {"file_path": d.join("f.txt")}, "tool_result": {"is_error": false}}),
             before_model: None,
-            stop_no_continue: |d| json!({"hook": "turn-end", "dsh_event": "turn/end", "session_id": "s1", "cwd": d, "stop_reason": "completed", "active_jobs": 0, "active_subagents": 0}),
-            stop_complete: |d| json!({"hook": "turn-end", "dsh_event": "agent/turn-stopping", "session_id": "s1", "cwd": d, "stop_reason": "completed", "active_jobs": 0, "active_subagents": 0, "continued": false}),
+            stop_no_continue: |d| json!({"hook": "turn/end", "dsh_event": "turn/end", "session_id": "s1", "cwd": d, "stop_reason": "completed", "active_jobs": 0, "active_subagents": 0}),
+            stop_complete: |d| json!({"hook": "agent/turn-stopping", "dsh_event": "agent/turn-stopping", "session_id": "s1", "cwd": d, "stop_reason": "completed", "active_jobs": 0, "active_subagents": 0, "continued": false}),
         },
     ]
 }

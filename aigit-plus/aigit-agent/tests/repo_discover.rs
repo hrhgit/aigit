@@ -136,6 +136,15 @@ fn reftable_repo_records_head_via_git_fallback() {
         return;
     }
     scene.aigit_quiet(&rt_repo, &["queue", "run"]);
+    scene.git(
+        &rt_repo,
+        &[
+            "config",
+            "--local",
+            "aigit-agent.host.agy.path",
+            common::agy_bin().to_str().unwrap(),
+        ],
+    );
 
     let pre = json!({
         "hookEventName": "PreInvocation",

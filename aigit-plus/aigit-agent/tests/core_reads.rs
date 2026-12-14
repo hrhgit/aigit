@@ -78,11 +78,11 @@ fn dsh(scene: &Scene, dir: &Path) {
     ];
     for (i, (tool, input)) in calls.into_iter().enumerate() {
         let payload = json!({
-            "hook": "after-tool", "session_id": "s-dsh", "cwd": dir,
+            "hook": "tools/post-execute", "session_id": "s-dsh", "cwd": dir,
             "tool_name": tool, "call_id": format!("c{i}"), "tool_input": input,
             "tool_result": {"is_error": false},
         });
-        ok(scene.host_hook("dsh", "after-tool", &payload));
+        ok(scene.host_hook("dsh", "tools/post-execute", &payload));
     }
 }
 

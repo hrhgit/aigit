@@ -164,6 +164,8 @@ impl LifecycleLab {
             "aigit-agent-claude",
         );
         link_bin(&repo.bin_dir, &claude, "aigit-agent-claude");
+        let agy = build_bin(Path::new(SETUP_BIN), "aigit-host-agy", "aigit-agent-agy");
+        link_bin(&repo.bin_dir, &agy, "aigit-agent-agy");
         link_bin(&repo.bin_dir, disk_bin, "aigit-disk");
         let path_env = isolated_path(&repo.bin_dir);
         repo.set_env("PATH", path_env.to_string_lossy().into_owned());
@@ -210,11 +212,22 @@ impl LifecycleLab {
             );
             write_exec(repo.bin_dir.join("agy"), FAKE_AGY);
 
-            // 复制单文件 `aigit-agent-demo` 到隔离目录，验证独立单文件部署。
+            // 复制 `aigit-agent-demo` 及其伴随 `demo_host/` 最小包到隔离目录，验证独立外部部署。
             let src = agent_asset(&["examples", "demo-host", "aigit-agent-demo"]);
-            fs::create_dir_all(adapter.parent().unwrap()).unwrap();
+            let adapter_dir = adapter.parent().unwrap();
+            fs::create_dir_all(adapter_dir).unwrap();
             fs::copy(&src, &adapter).unwrap();
             aigit_plugin_kit::platform::set_executable(&adapter).unwrap();
+            let pkg_src = src.parent().unwrap().join("demo_host");
+            let pkg_dst = adapter_dir.join("demo_host");
+            fs::create_dir_all(&pkg_dst).unwrap();
+            for entry in fs::read_dir(&pkg_src).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|e| e == "py") {
+                    fs::copy(&path, pkg_dst.join(entry.file_name())).unwrap();
+                }
+            }
         }
 
         repo.write(&repo.repo, "README.md", "# lifecycle\n");

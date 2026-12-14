@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn global_only(id: &str) -> bool {
-    Bundled::named(id).is_some_and(|h| h.adapter().is_some() && !h.supports_project())
+    Bundled::named(id).is_some_and(|h| !h.supports_project())
 }
 
 pub(crate) fn global_hint(id: &str) -> String {
@@ -36,7 +36,7 @@ pub(crate) fn select(
     let remove = matches!(op, Op::Remove | Op::RemovePlan);
     if !remove && let Some(bin) = program::self_bin_dir() {
         for host in Bundled::ALL {
-            let Some(name) = host.adapter() else { continue };
+            let name = host.adapter();
             let id = host.as_str();
             if only.is_some_and(|requested| requested != id)
                 || registry.ids().iter().any(|registered| registered == id)
@@ -58,7 +58,6 @@ pub(crate) fn select(
     }
     if let Some(id) = only
         && !candidates.contains_key(id)
-        && !(remove && scope == Scope::Project && global_only(id))
     {
         ext_hosts::check_requested(registry, id)?;
     }
@@ -164,7 +163,7 @@ pub(crate) fn run(request: &Call, git: &Git, rec: &mut StepRecord) -> Result<Bat
             for item in &mut h.items {
                 item.changed = false;
             }
-            if h.ok && !h.all_installed() {
+            if h.none_installed() {
                 h.message = global_hint(&h.id);
             }
             if registers(request, &h) {

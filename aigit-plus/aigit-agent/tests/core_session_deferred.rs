@@ -270,7 +270,8 @@ fn deferred_lineage_rejects_foreign_mid_session_attach_and_allows_same_host_atta
 
 #[test]
 fn agy_child_admission_after_concurrent_attach_requires_the_same_root() {
-    use aigit_agent::{contract::Host, hosts::agy::Agy};
+    use aigit_agent::contract::Host;
+    use aigit_host_agy::Agy;
     let scene = Scene::new("agy-child-attach", &["a", "b"]);
     for (dir, root) in [("a", "main"), ("b", "previous")] {
         let cwd = scene.dir(dir);

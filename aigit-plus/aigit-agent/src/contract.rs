@@ -118,16 +118,3 @@ impl HookResolvers for HostHookResolvers<'_> {
         self.host.wake_address_with_prev(self.event, prev)
     }
 }
-
-/// Adapts a boxed native [`Host`] into [`WakeAdapter`].
-pub(crate) struct HostWakeAdapter(pub(crate) Box<dyn Host>);
-
-impl WakeAdapter for HostWakeAdapter {
-    fn wake_capabilities(&self) -> WakeCapabilities {
-        self.0.wake_capabilities()
-    }
-
-    fn wake(&self, call: &WakeCall) -> WakeOutcome {
-        self.0.wake(call)
-    }
-}

@@ -188,9 +188,15 @@ fn no_registration_keeps_setup_unchanged_and_never_starts_base() {
             .unwrap()
             .contains("aigit-agent.host.demo.path")
     );
-    let builtin = env.setup(&["--host", "agy", "--remove"]);
-    assert_ne!(builtin.code, 0);
-    assert_eq!(builtin.json["error"], "usage", "{}", builtin.json);
+    let dsh = env.setup(&["--host", "dsh", "--remove"]);
+    assert_ne!(dsh.code, 0);
+    assert_eq!(dsh.json["error"], "host_not_registered", "{}", dsh.json);
+    assert!(
+        dsh.json["message"]
+            .as_str()
+            .unwrap()
+            .contains("aigit-agent.host.dsh.path")
+    );
     let bad = env.setup(&["--check", "--host", "Demo"]);
     assert_ne!(bad.code, 0);
     assert_eq!(bad.json["error"], "usage", "{}", bad.json);
@@ -478,6 +484,10 @@ fn dir_connected_connects_new_dir_and_failure_alarms_until_rerun() {
     );
 
     clear_flag(&env, "fail-demo");
+    let global = env.setup(&["--global", "--host", "demo"]);
+    assert_eq!(global.code, 0, "{}", global.out);
+    let pending = env.setup(&["status"]);
+    assert_eq!(pending.json["alarms"], st.json["alarms"]);
     let fix = env.setup(&[]);
     assert_eq!(fix.code, 0, "{} {}", fix.out, fix.err);
     assert_eq!(installed_count(&env, "demo"), 3);
@@ -555,7 +565,38 @@ fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
     let bare_dry = env.setup_in(&bare, &["--dry-run", "--host", "demo"]);
     assert_eq!(bare_dry.code, 0, "{} {}", bare_dry.out, bare_dry.err);
     assert_eq!(step(&bare_dry.json, "extra-hosts")["status"], "skip");
+    let bare_check = env.setup_in(&bare, &["--check", "--host", "demo"]);
+    assert_eq!(bare_check.code, 0, "{}", bare_check.out);
+    assert_eq!(bare_check.json["hosts"], serde_json::json!([]));
+    assert_eq!(
+        bare_check.json["host_summary"]["connected"],
+        serde_json::json!([])
+    );
+    assert!(
+        bare_check.json["notices"][0]
+            .as_str()
+            .unwrap()
+            .contains("没有工作目录")
+    );
     assert_eq!(base_calls(&env).len(), before);
+    let global = env.setup_in(&bare, &["--check", "--global", "--host", "demo"]);
+    assert_eq!(global.code, 0, "{}", global.out);
+    let calls = base_calls(&env);
+    assert_eq!(calls.len(), before + 1);
+    assert_eq!(calls[before]["scope"], "global");
+    assert_eq!(calls[before]["dirs"], serde_json::json!([]));
+    assert_eq!(calls[before]["hosts"], serde_json::json!(["demo"]));
+    let preview = env.setup_in(&bare, &["--dry-run", "--global", "--host", "demo"]);
+    assert_eq!(preview.code, 0, "{}", preview.out);
+    let preview_step = step(&preview.json, "extra-hosts");
+    assert_eq!(preview_step["status"], "planned");
+    assert!(
+        preview_step["note"]
+            .as_str()
+            .unwrap()
+            .contains("没有工作目录")
+    );
+    assert!(!preview.out.contains("0/0"));
 }
 
 #[test]
@@ -613,12 +654,11 @@ fn mixed_registrations_keep_global_only_out_of_project_batches() {
 }
 
 #[test]
-fn invalid_and_builtin_host_ids_never_suggest_impossible_host_command() {
+fn invalid_host_ids_never_suggest_impossible_host_command_and_dsh_is_external() {
     let env = env_with_fake_base("extra-bad-id-hints");
     register(&env, "Demo");
-    register(&env, "agy");
+    register(&env, "dsh");
     set_flag(&env, "fail-Demo", "宿主名 Demo 无效");
-    set_flag(&env, "fail-agy", "agy 是内置宿主");
 
     for (args, expect_cmd) in [
         (&["--only", "agent", "--dry-run"][..], "aigit setup"),
@@ -633,14 +673,17 @@ fn invalid_and_builtin_host_ids_never_suggest_impossible_host_command() {
     }
     let chk_bad = env.setup(&["--check"]);
     assert_ne!(chk_bad.code, 0, "{}", chk_bad.out);
-    for id in ["Demo", "agy"] {
-        let hosts = chk_bad.json["hosts"].as_array().unwrap();
-        let h = hosts
-            .iter()
-            .find(|x| x["name"] == id && x["external"] == true)
-            .unwrap();
-        let hint = h["hint"].as_str().unwrap();
-        assert!(!hint.contains("--host"), "{id} bad check hint: {hint}");
-        assert!(hint.contains("aigit setup"), "{id} check hint: {hint}");
-    }
+    let hosts = chk_bad.json["hosts"].as_array().unwrap();
+    let demo = hosts
+        .iter()
+        .find(|host| host["name"] == "Demo" && host["external"] == true)
+        .unwrap();
+    let hint = demo["hint"].as_str().unwrap();
+    assert!(!hint.contains("--host"), "invalid id hint: {hint}");
+    assert!(hint.contains("aigit setup"), "invalid id hint: {hint}");
+    let dsh = hosts
+        .iter()
+        .find(|host| host["name"] == "dsh" && host["external"] == true)
+        .unwrap_or_else(|| panic!("dsh must be reported as an external host: {}", chk_bad.json));
+    assert_eq!(dsh["supports_project"], false, "{dsh}");
 }

@@ -7,7 +7,7 @@
 //! 重跑、`--check`、`dir_connected` 和卸载只核对、去掉不再相符的条目（[`compute`]、[`refresh`]），
 //! 从不凭“看起来像插件的内容”补认领。清单里别的生成者记的条目不碰。
 
-use crate::hosts::{Host, agy, claude};
+use crate::hosts::{Host, claude};
 use crate::{Error, Result};
 use aigit_plugin_kit::git;
 use aigit_plugin_kit::owned::{self, FileState, Manifest, OwnedFile, Proof};
@@ -40,9 +40,11 @@ pub struct Claims {
 
 /// 只读核对：清单里本程序记的条目哪些还相符，宿主路径下哪些文件不归本程序（不新增认领）。
 pub fn compute(wt: &Path) -> Claims {
-    let manifest = owned::load_bound(wt);
+    compute_with(wt, owned::load_bound(wt).as_ref())
+}
+
+fn compute_with(wt: &Path, manifest: Option<&Manifest>) -> Claims {
     let mut mine: Vec<OwnedFile> = manifest
-        .as_ref()
         .map(|m| {
             m.files
                 .iter()
@@ -53,9 +55,9 @@ pub fn compute(wt: &Path) -> Claims {
         .unwrap_or_default();
     mine.sort_by(|a, b| a.path.cmp(&b.path));
     let mut claims = Claims::default();
-    for host in [Host::Claude, Host::Agy] {
+    for host in Host::ALL {
         for rel in host_files(wt, host) {
-            match proof(manifest.as_ref(), wt, &rel) {
+            match proof(manifest, wt, &rel) {
                 Ok(rec) => claims.files.push(rec),
                 Err(why) => claims.unclaimed.push(Unclaimed { path: rel, why }),
             }
@@ -68,10 +70,14 @@ pub fn compute(wt: &Path) -> Claims {
 
 /// 核对并写回清单（只去掉不再相符的条目）；`changed` 表示确实改了盘上的清单。
 pub fn refresh(wt: &Path) -> Result<Claims> {
-    let mut claims = compute(wt);
-    if claims.changed {
-        claims.changed = owned::save(wt, OWNER, claims.files.clone())?;
-    }
+    let (changed, mut claims) = owned::update(wt, OWNER, |manifest, mine| {
+        let claims = compute_with(wt, manifest);
+        if claims.changed {
+            *mine = claims.files.clone();
+        }
+        Ok(claims)
+    })?;
+    claims.changed = changed;
     Ok(claims)
 }
 
@@ -87,34 +93,31 @@ pub struct Baseline {
 pub fn baseline(wt: &Path, rels: &[String]) -> Result<Baseline> {
     // 安装可能写回恰好与旧摘要相同的内容。动手前先作废已有的失效记录，
     // 即使安装中断，回收方也不能再按旧摘要认领用户文件。
-    let manifest = owned::load_bound(wt);
-    let mut may_claim = Vec::new();
-    let mut stale = HashSet::new();
-    for rel in rels {
-        let rec = manifest.as_ref().and_then(|m| m.get(rel));
-        if rec.is_some_and(|r| r.owner != OWNER) {
-            continue;
+    let (_, may_claim) = owned::update(wt, OWNER, |manifest, mine| {
+        let mut may_claim = Vec::new();
+        let mut stale: HashSet<&str> = HashSet::new();
+        for rel in rels {
+            let rec = manifest.and_then(|m| m.get(rel));
+            if rec.is_some_and(|r| r.owner != OWNER) {
+                continue;
+            }
+            let state = Proof::check(wt, rel, rec);
+            if state == Proof::Owned && source_matches(wt, rel) {
+                may_claim.push(rel.clone());
+                continue;
+            }
+            if rec.is_some() {
+                stale.insert(rel.as_str());
+            }
+            if state == Proof::Missing {
+                may_claim.push(rel.clone());
+            }
         }
-        let state = Proof::check(wt, rel, rec);
-        if state == Proof::Owned && source_matches(wt, rel) {
-            may_claim.push(rel.clone());
-            continue;
+        if !stale.is_empty() {
+            mine.retain(|f| !stale.contains(f.path.as_str()));
         }
-        if rec.is_some() {
-            stale.insert(rel);
-        }
-        if state == Proof::Missing {
-            may_claim.push(rel.clone());
-        }
-    }
-    if let Some(m) = manifest.filter(|_| !stale.is_empty()) {
-        let keep = m
-            .files
-            .into_iter()
-            .filter(|f| f.owner == OWNER && !stale.contains(&f.path))
-            .collect();
-        owned::save(wt, OWNER, keep)?;
-    }
+        Ok(may_claim)
+    })?;
     Ok(Baseline {
         wt: wt.to_path_buf(),
         may_claim,
@@ -138,29 +141,38 @@ impl Baseline {
     /// 否则去掉本程序在这个路径上的旧条目。`root` 是这些文件所属的生成物路径。
     pub fn record(&self, root: &str, accept: impl Fn(&str, &[u8]) -> bool) -> Result<()> {
         let wt = &self.wt;
-        let mut files: Vec<OwnedFile> = compute(wt)
-            .files
-            .into_iter()
-            .filter(|f| !self.may_claim(&f.path))
-            .collect();
-        for rel in &self.may_claim {
-            let FileState::File(digest) = owned::probe(wt, rel) else {
-                continue;
-            };
-            let Ok(bytes) = fs::read(wt.join(rel)) else {
-                continue;
-            };
-            if owned::bytes_digest(&bytes) == digest && accept(rel, &bytes) {
-                files.push(OwnedFile {
-                    path: rel.clone(),
-                    kind: "file".into(),
-                    digest,
-                    root: root.to_string(),
-                    owner: OWNER.into(),
-                });
+        owned::update(wt, OWNER, |manifest, mine| {
+            let mut files: Vec<OwnedFile> = compute_with(wt, manifest)
+                .files
+                .into_iter()
+                .filter(|f| !self.may_claim(&f.path))
+                .collect();
+            for rel in &self.may_claim {
+                if manifest
+                    .and_then(|m| m.get(rel))
+                    .is_some_and(|r| r.owner != OWNER)
+                {
+                    continue;
+                }
+                let FileState::File(digest) = owned::probe(wt, rel) else {
+                    continue;
+                };
+                let Ok(bytes) = fs::read(wt.join(rel)) else {
+                    continue;
+                };
+                if owned::bytes_digest(&bytes) == digest && accept(rel, &bytes) {
+                    files.push(OwnedFile {
+                        path: rel.clone(),
+                        kind: "file".into(),
+                        digest,
+                        root: root.to_string(),
+                        owner: OWNER.into(),
+                    });
+                }
             }
-        }
-        owned::save(wt, OWNER, files)?;
+            *mine = files;
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -217,11 +229,10 @@ pub fn backup(wt: &Path, rel: &str) -> Result<PathBuf> {
 /// 上层经过软链接时只列出那条路径本身（核对时按 `not_file`）。
 pub fn host_files(wt: &Path, host: Host) -> Vec<String> {
     let mut out = Vec::new();
-    let rel = match host {
-        Host::Claude => claude::PROJECT_SETTINGS,
-        Host::Agy => agy::PROJECT_REL,
-        Host::Codex | Host::Dsh => return out,
+    let Some(pattern) = host.generated_pattern() else {
+        return out;
     };
+    let rel = pattern.trim_end_matches('/');
     if !owned::parents_real(wt, rel) {
         if wt.join(rel).exists() {
             out.push(rel.to_string());
@@ -234,7 +245,7 @@ pub fn host_files(wt: &Path, host: Host) -> Vec<String> {
 
 /// 工作目录里还留着哪些宿主的项目级生成物（不论宿主程序在不在）。
 pub fn hosts_on_disk(wt: &Path) -> Vec<Host> {
-    [Host::Claude, Host::Agy]
+    Host::ALL
         .into_iter()
         .filter(|h| !host_files(wt, *h).is_empty())
         .collect()

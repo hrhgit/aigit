@@ -34,9 +34,17 @@ pub(super) fn check_nested(op: &str) -> Result<(), String> {
 /// Invoke the selected absolute program outside directory locks. The caller
 /// validates the response according to the operation's protocol.
 pub fn invoke(program: &Path, op: &str, cwd: &Path, input: &Value) -> Result<Value, String> {
-    invoke_typed(program, op, cwd, input, None).map_err(|error| match error {
-        CallError::NotSent(why) | CallError::Started(why) => why,
-    })
+    invoke_typed(program, op, cwd, input, None).map_err(CallError::message)
+}
+
+/// A read-only adapter command with no request frame. Keep the same process
+/// group, deadline, response limits and recursion checks as setup and wake.
+pub(crate) fn query<T: DeserializeOwned>(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+) -> Result<T, String> {
+    run(program, op, cwd, Vec::new(), None).map_err(CallError::message)
 }
 
 /// Until we start writing the request, a wake cannot have delivered its text.
@@ -46,6 +54,14 @@ pub(super) enum CallError {
     Started(String),
 }
 
+impl CallError {
+    fn message(self) -> String {
+        match self {
+            Self::NotSent(why) | Self::Started(why) => why,
+        }
+    }
+}
+
 pub(super) fn invoke_typed<T: DeserializeOwned>(
     program: &Path,
     op: &str,
@@ -53,10 +69,21 @@ pub(super) fn invoke_typed<T: DeserializeOwned>(
     input: &impl Serialize,
     expected: Option<platform::FileStamp>,
 ) -> Result<T, CallError> {
+    let bytes = encode(input)
+        .map_err(|why| CallError::NotSent(format!("{} {op} {why}", program.display())))?;
+    run(program, op, cwd, bytes, expected)
+}
+
+fn run<T: DeserializeOwned>(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+    bytes: Vec<u8>,
+    expected: Option<platform::FileStamp>,
+) -> Result<T, CallError> {
     use CallError::{NotSent, Started};
     check_nested(op).map_err(NotSent)?;
     let call = format!("{} {op}", program.display());
-    let bytes = encode(input).map_err(|why| NotSent(format!("{call} {why}")))?;
     aigit_host_kit::check_program(program).map_err(NotSent)?;
     let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
     cmd.arg(op)

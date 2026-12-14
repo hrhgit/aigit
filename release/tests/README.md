@@ -4,7 +4,7 @@
 
 ## 准备离线程序
 
-脚本直接使用本地的 debug 或 release 程序。走查用到的 12 个程序可离线编译。
+脚本直接使用本地的 debug 或 release 程序。走查用到的 13 个程序可离线编译。
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -12,7 +12,7 @@ export CARGO_TARGET_DIR=/path/to/target
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4
 
 cargo build --offline --locked \
-  -p aigit -p aigit-agent -p aigit-host-claude -p aigit-host-codex -p aigit-bigfile -p aigit-crosscheck -p aigit-disk \
+  -p aigit -p aigit-agent -p aigit-host-agy -p aigit-host-claude -p aigit-host-codex -p aigit-host-dsh -p aigit-bigfile -p aigit-crosscheck -p aigit-disk \
   -p aigit-graph -p aigit-mergedriver -p aigit-setup -p aigit-test -p aigit-web
 ```
 
@@ -28,7 +28,7 @@ python3 release/tests/offline_walkthrough.py --bin-dir "$CARGO_TARGET_DIR/debug"
 
 ## 走查覆盖的五个阶段
 
-1. **离线打包与安装器校验**。用同一批程序模拟 `0.2.9` 和 `0.3.0` 两个包，均含 `aigit-agent-claude` 和 `aigit-agent-codex`，前者少一个 `aigit-web`。缺发行目录、缺 `.sha256`、摘要不符、未安装先 `--rollback` 时均拒绝且零写入。走通 `--dry-run`、`--version 0.2.9 --no-modify-path` 与默认按 SemVer 切到 `0.3.0`，核对 `current` 符号链接、`hosts/` 及隔离 `.bashrc`、`.profile`。另备一个未知格式的临时中心，用已装程序核对 `init`、`setup`、预演、检查、单宿主安装和 `--remove --purge` 都报 `format`，逐文件比对拒绝前后的仓库内容。
+1. **离线打包与安装器校验**。用同一批程序模拟 `0.2.9` 和 `0.3.0` 两个包，均含 `aigit-agent-agy`、`aigit-agent-claude`、`aigit-agent-codex` 和 `aigit-agent-dsh`，前者少一个 `aigit-web`。缺发行目录、缺 `.sha256`、摘要不符、未安装先 `--rollback` 时均拒绝且零写入。走通 `--dry-run`、`--version 0.2.9 --no-modify-path` 与默认按 SemVer 切到 `0.3.0`，核对 `current` 符号链接、`hosts/` 及隔离 `.bashrc`、`.profile`。另备一个未知格式的临时中心，用已装程序核对 `init`、`setup`、预演、检查、单宿主安装和 `--remove --purge` 都报 `format`，逐文件比对拒绝前后的仓库内容。
 2. **两目录协作与无宿主技能可见**：在不含任何宿主 CLI 的隔离 `PATH` 中，经已装程序跑通 `aigit setup`（预演/安装/幂等/检查）、`aigit connect` 接入 `wt1`/`wt2` 两工作目录；验证 `.agents/skills/demo/SKILL.md` 不被 Git 忽略且进入 `aigit publish` 快照；再完整走过两目录并行编辑、冲突早发现、`aigit land` 落地与 `aigit revert` 撤回。
 3. **挂载独立 `demo` 适配器与单家装卸**：将 `aigit-agent-demo` 复制到隔离外部路径，验证未登记时 `--host demo` 拒绝、登记后经已装 `aigit setup` 预演/安装/幂等/检查及最小 `session_start` 连通；手改 `.demo-host/aigit-agent.json` 与放置用户文件，核对覆盖拒绝、`--remove --host demo` 保留手编配置/用户文件/本地登记及仓库级 `agent` 插件。
 4. **安装包 `hosts/`、手编配置保护与 `disk prune`**。用隔离的假 `claude`、`agy` 验证 `<prefix>/current/hosts/` 和新目录自动补装。核对项目操作、预演及检查调用假 `codex` 的次数均为零。显式全局装卸时，核对市场和缓存的两份隐藏清单及八条 hook 命令，要求每条命令都使用登记的 `aigit-agent-codex` 绝对路径。手改 `.claude/settings.json` 并放置额外用户文件，验证技能可见、`disk prune`（Linux）回收纯生成目录并保留手编目录、`setup --remove` 保留用户键并清理纯生成空壳。

@@ -4,6 +4,11 @@ use super::*;
 use std::process::{Command, Stdio};
 
 fn enqueue_exact(scene: &Scene, change: &Value, version: &str) -> Value {
+    let req = json!({"protocol":2,"op":"enqueue","change":change,"version":version});
+    request_quiet(scene, req)
+}
+
+fn request_quiet(scene: &Scene, req: Value) -> Value {
     let mut cmd = std::process::Command::new(crate::common::bin_dir().join("aigit"));
     scene.env(&mut cmd);
     let mut child = cmd
@@ -14,7 +19,6 @@ fn enqueue_exact(scene: &Scene, change: &Value, version: &str) -> Value {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let req = json!({"protocol":2,"op":"enqueue","change":change,"version":version});
     crate::common::write_stdin(&mut child, req.to_string().as_bytes(), false);
     let out = child.wait_with_output().unwrap();
     serde_json::from_slice(&out.stdout).unwrap()
@@ -107,14 +111,9 @@ fn wait_for_real_conflict_rejection() -> (Scene, String, Value, Value) {
     let scene = Scene::new("hook-wait-union", &["a", "b"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.config("aigit-agent.wake", "false");
-    let started = scene.root.join("peer-started");
-    let release = scene.root.join("peer-release");
-    scene.pre_land(&format!(
-        "if [ ! -e '{}' ]; then touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; fi",
-        release.display(),
-        started.display(),
-        release.display()
-    ));
+    // Checks run in parallel. Hold both candidates until Stop is waiting on a,
+    // then pass only b so that advancing main forces a real merge conflict.
+    scene.pre_land(r#"echo '{"decision":"pending","auto":true}'"#);
 
     scene.session_start("a", "s");
     scene.prompt("a", "s");
@@ -122,26 +121,40 @@ fn wait_for_real_conflict_rejection() -> (Scene, String, Value, Value) {
     let version = scene.version("a");
 
     scene.write("b", "f.txt", "one\npeer\nthree\n");
-    let peer = scene.aigit(&scene.dir("b"), &["land", "--no-wait"]);
+    let peer = scene.aigit(&scene.dir("b"), &["land"]);
     assert_eq!(peer["ok"], true, "{peer}");
-    wait_for("peer pre-land gate started", || started.exists());
+    let peer = &peer["entry"];
+    assert_eq!(peer["state"], "waiting", "{peer}");
 
     let stop1 = std::thread::scope(|scope| {
         let h = scope.spawn(|| scene.stop("a", "s", Some(0), false));
-        wait_for("a's exact version enqueued by Stop", || {
-            scene.queue().iter().any(|e| e["version"] == version)
+        wait_for("a's exact version waiting at pre-land", || {
+            scene
+                .queue()
+                .iter()
+                .any(|e| e["version"] == version && e["state"] == "waiting")
         });
-        fs::write(&release, "").unwrap();
+        let pass = request_quiet(
+            &scene,
+            json!({
+                "protocol": 2, "op": "verdict", "by": "pre-land",
+                "commit": peer["candidate"], "decision": "pass"
+            }),
+        );
+        assert_eq!(pass["ok"], true, "{pass}");
         h.join().unwrap()
     });
     scene.settle();
     scene.drain_plugins();
+    scene.pre_land("exit 0");
 
-    let old = scene
-        .queue()
-        .into_iter()
-        .find(|e| e["version"] == version)
-        .expect("old rejected entry");
+    let q = scene.queue();
+    assert_eq!(q.len(), 2, "{q:?}");
+    assert_eq!(q[1]["entry"], peer["entry"], "{q:?}");
+    assert_eq!(q[1]["state"], "landed", "{q:?}");
+    let old = q[0].clone();
+    assert_eq!(old["version"], version, "{q:?}");
+    assert_eq!(old["main_at"], peer["candidate"], "{q:?}");
     (scene, version, old, stop1)
 }
 

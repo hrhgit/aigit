@@ -10,10 +10,8 @@
 //!   也不当作旧状态报错；其中覆盖项目级宿主路径的条目仅作非阻塞提示（`aigit-disk` 仍按清单作证保护）。
 
 use crate::Result;
-use crate::config::Plugin;
-use crate::hosts::{Host, HostReport};
+use crate::hosts::Host;
 use crate::owned;
-use crate::repo::RepoContext;
 use crate::steps::{StepRecord, StepStatus};
 use aigit_plugin_kit::git::Git;
 use serde::Serialize;
@@ -51,44 +49,6 @@ pub fn same_pattern(a: &str, b: &str) -> bool {
     a.trim().trim_start_matches('/') == b.trim().trim_start_matches('/')
 }
 
-/// 从已完成的宿主扫描结果算出项目级宿主生成物路径（不再重查宿主）。
-pub fn desired_patterns_from_scan(
-    ctx: &RepoContext,
-    plugins: &[Plugin],
-    scan: &[HostReport],
-    global: bool,
-) -> Vec<String> {
-    if global || ctx.bare || !plugins.contains(&Plugin::Agent) {
-        return Vec::new();
-    }
-    project_patterns_in_scan(scan)
-}
-
-/// 扫描里已装项目级、或还要装项目级宿主 hook 的宿主生成物路径。
-pub fn project_patterns_in_scan(scan: &[HostReport]) -> Vec<String> {
-    let mut out = Vec::new();
-    for report in scan {
-        let Some(pat) = report.host.generated_pattern() else {
-            continue;
-        };
-        let Some(probed) = &report.probe else {
-            continue;
-        };
-        let needs_project = if !probed.per_dir.is_empty() {
-            probed
-                .per_dir
-                .iter()
-                .any(|insp| insp.project_installed || insp.skip_install(false).is_none())
-        } else {
-            probed.single.project_installed || probed.single.skip_install(false).is_none()
-        };
-        if needs_project && !out.iter().any(|p: &String| same_pattern(p, pat)) {
-            out.push(pat.to_string());
-        }
-    }
-    out
-}
-
 /// 往路径计划里并进盘上还留着生成物的宿主（不论宿主程序在不在）。
 pub fn add_hosts_on_disk(roots: &mut Vec<String>, workdirs: &[PathBuf]) {
     for dir in workdirs {
@@ -102,19 +62,11 @@ pub fn add_hosts_on_disk(roots: &mut Vec<String>, workdirs: &[PathBuf]) {
     }
 }
 
-/// 本次的路径计划：要装、已装或盘上还留着项目级生成物的宿主路径（`info/exclude` 块据此只写这些）。
-/// 安装、重跑与预演共用；未装的宿主不出现在这里。
-pub fn project_roots(
-    ctx: &RepoContext,
-    plugins: &[Plugin],
-    scan: &[HostReport],
-    workdirs: &[PathBuf],
-) -> Vec<String> {
-    let mut out = desired_patterns_from_scan(ctx, plugins, scan, false);
-    if !ctx.bare && plugins.contains(&Plugin::Agent) {
-        add_hosts_on_disk(&mut out, workdirs);
-    }
-    out
+/// setup 核对盘上已有的项目路径。新增路径由适配器在写入前加入忽略规则。
+pub fn project_roots(workdirs: &[PathBuf]) -> Vec<String> {
+    let mut roots = Vec::new();
+    add_hosts_on_disk(&mut roots, workdirs);
+    roots
 }
 
 /// 读取当前本地 `aigit-setup.generated` 中遗留的条目（去重、保序）。

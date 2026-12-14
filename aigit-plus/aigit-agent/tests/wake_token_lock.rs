@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 fn setup_repo(label: &str) -> TestRepo {
     let repo = TestRepo::new("wake-token-lock", label, env!("CARGO_BIN_EXE_aigit-agent"));
@@ -50,6 +51,69 @@ fn parse_token(out: Output, json: bool) -> String {
 fn run_token(repo: &TestRepo, json: bool) -> String {
     let out = run_output_timeout("wake-token", &mut token_cmd(repo, json), WAIT_LIMIT);
     parse_token(out, json)
+}
+
+fn read_only(repo: &TestRepo, json: bool) -> Output {
+    let mut cmd = repo.command(&repo.aigit, &repo.repo);
+    cmd.args(["agent", "wake-token", "--if-exists"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if json {
+        cmd.arg("--json");
+    }
+    run_output_timeout("wake-token --if-exists", &mut cmd, Duration::from_secs(5))
+}
+
+#[test]
+fn if_exists_is_read_only_when_missing_and_does_not_wait_for_creation_lock() {
+    let repo = setup_repo("read-only-missing");
+    let home = repo.data_dir().join("agent");
+    let token_path = home.join("wake-token");
+    let lock_path = home.join("wake-token.lock");
+    assert!(!home.exists());
+
+    let text = read_only(&repo, false);
+    assert!(text.status.success() && text.stderr.is_empty());
+    assert_eq!(text.stdout, b"\n");
+    assert!(!home.exists());
+
+    let json = read_only(&repo, true);
+    assert!(json.status.success() && json.stderr.is_empty());
+    let reply: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(reply, serde_json::json!({"ok": true, "token": null}));
+    assert!(!home.exists());
+
+    let _guard = hold_lock(&lock_path);
+    let locked = read_only(&repo, true);
+    assert!(locked.status.success() && locked.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&locked.stdout).unwrap(),
+        serde_json::json!({"ok": true, "token": null})
+    );
+    assert!(!token_path.exists());
+}
+
+#[test]
+fn both_modes_report_read_errors_without_replacing_the_token() {
+    let repo = setup_repo("read-only-error");
+    let home = repo.data_dir().join("agent");
+    fs::create_dir_all(&home).unwrap();
+    let token_path = home.join("wake-token");
+    let invalid = b"private-sentinel\xff";
+    fs::write(&token_path, invalid).unwrap();
+
+    for args in [&["--if-exists"][..], &[]] {
+        let mut cmd = token_cmd(&repo, true);
+        cmd.args(args);
+        let out = run_output_timeout("wake-token", &mut cmd, WAIT_LIMIT);
+        assert!(!out.status.success() && out.stderr.is_empty(), "{args:?}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "state");
+        assert!(!reply.to_string().contains("private-sentinel"));
+        assert_eq!(fs::read(&token_path).unwrap(), invalid);
+        assert!(!home.join("wake-token.lock").exists());
+    }
 }
 
 #[test]

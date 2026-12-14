@@ -6,11 +6,12 @@
 
 | 文件 | 用途 |
 |---|---|
-| `aigit-agent-demo` | 独立可执行适配器（`chmod +x`），**单文件无同目录运行时依赖**，可单独复制到任意绝对路径使用 |
+| `aigit-agent-demo` | 独立可执行适配器入口（`chmod +x`），与同目录 `demo_host/` 最小运行时包一并复制到任意绝对路径使用 |
+| `demo_host/` | 适配器运行时模块（`common.py`、`exclude.py`、`setup.py`、`hooks.py`），仅用 Python 3 标准库 |
 | `smoke.py` | 指定 `--bin-dir` 运行隔离端到端 smoke 的脚本（临时仓库 + 隔离 HOME + 隔离 PATH） |
 | `demo_test_support.py` | 非运行时测试共用夹具（隔离环境、临时仓库/工作树、mock 底座脚本等，不供适配器运行时导入） |
 | `mock_v1_bins.py` | 非运行时 mock v1 `aigit`/`aigit-setup`/`aigit-agent` 夹具，供 `test_smoke.py` 验证 `smoke.py` |
-| `test_demo_host.py` | 适配器单文件复制部署与 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
+| `test_demo_host.py` | 适配器及 `demo_host/` 复制部署与 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
 | `test_demo_fastpath.py` | 普通 `before_tool` 零底座短路、异常事实、未知值与异常回复保全自测 |
 | `test_demo_ownership.py` | 同路径重建工作树、git dir 独立归属证据、旧无证据修复提示与 `info/exclude` 保护回归 |
 | `test_exclude_scope.py` | 跨工作树 Git 可见性、已跟踪同名路径、否定规则、等价外部规则、未闭合块与安全移除回归 |
@@ -55,7 +56,7 @@ aigit -C /tmp/my-repo setup --host demo --remove
     2. 任意工作树已跟踪（已提交或已暂存）同名路径 `.demo-host/aigit-agent.json`；
     3. `.gitignore`、`info/exclude` 或 `core.excludesFile` 存在针对 `.demo-host/aigit-agent.json` 的否定规则（如 `!/.demo-host/aigit-agent.json`），拒绝覆盖或重排；
     4. `info/exclude` 存在未闭合/重复/顺序错误的 `# aigit-agent-demo` 标记、块内含未知或被修改行，或 `info`/`info/exclude` 为符号链接等不可安全读写状态；
-  - 实装时在写入任何文件前复核工作树与 `info/exclude` 状态，先写入 `info/exclude` 再写归属证据与配置（若尚未写入配置前失败则回滚新加的忽略块）；若已安装配置失去 Git 忽略，`check` 返回 `installed: false`、`plan`/`install` 自动补齐；
+  - 实装时在写入任何文件前复核工作树与 `info/exclude` 状态，先写入 `info/exclude` 再写归属证据与配置（若尚未写入配置前失败则回滚新加的忽略块）；每次改写（安装、回滚与移除）仅在“重读最新文件、复核并合并本方块、原子替换”的短区间持 `<canon_common_dir>/aigit-info-exclude.lock`（与 `aigit-setup` 共用同一锁路径与 OS 锁原语，Git 查询与重算均在锁外，只读操作不建锁，锁失败/超时明确报错）；若已安装配置失去 Git 忽略，`check` 返回 `installed: false`、`plan`/`install` 自动补齐；
   - `remove_plan` 与 `remove` 复用同一只读判定：无块时原样不动（零改写），遇异常标记块或符号链接时原样保留并说明；仅当任意剩余工作树（含目录名带尾空格的工作树）中仍有仅靠本块隐藏的未跟踪路径时才保守保留该块并在 `message` 中仅列出受保护路径与原因（不输出文件内容）；若他处仅剩已跟踪或已由外部规则忽略的文件，则安全移除本块。
 
 ## 子命令与模拟原生输入

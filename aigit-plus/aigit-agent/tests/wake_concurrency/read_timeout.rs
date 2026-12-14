@@ -109,9 +109,9 @@ fn dsh_hook_json(scene: &Scene, hook: &str, payload: &Value) -> Value {
 fn dsh_turn_end(scene: &Scene, session: &str, turn: u64, wake: &Value) -> Value {
     dsh_hook_json(
         scene,
-        "turn-end",
+        "agent/turn-stopping",
         &json!({
-            "hook": "turn-end",
+            "hook": "agent/turn-stopping",
             "dsh_event": "agent/turn-stopping",
             "session_id": session,
             "cwd": scene.dir("a"),
@@ -334,9 +334,9 @@ fn dsh_read_timeout_defers_todo_without_rewake_and_settles_on_turn_end() {
 
     let start = dsh_hook_json(
         &scene,
-        "session-start",
+        "agent/created",
         &json!({
-            "hook": "session-start",
+            "hook": "agent/created",
             "dsh_event": "agent/created",
             "session_id": "sess-dsh-to",
             "cwd": scene.dir("a"),
@@ -386,7 +386,7 @@ fn dsh_read_timeout_defers_todo_without_rewake_and_settles_on_turn_end() {
     assert!(undelivered(&scene, "a").is_empty());
 
     let turn_start = json!({
-        "hook": "turn-start",
+        "hook": "agent/pre-step",
         "dsh_event": "agent/pre-step",
         "session_id": "sess-dsh-to",
         "cwd": scene.dir("a"),
@@ -395,7 +395,7 @@ fn dsh_read_timeout_defers_todo_without_rewake_and_settles_on_turn_end() {
         "aigit_wake": wake,
     });
     assert_eq!(
-        dsh_hook_json(&scene, "turn-start", &turn_start),
+        dsh_hook_json(&scene, "agent/pre-step", &turn_start),
         Value::Null
     );
     assert_eq!(dsh_turn_end(&scene, "sess-dsh-to", 3, &wake), Value::Null);

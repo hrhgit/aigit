@@ -146,13 +146,18 @@ await handlers.get('session/disposed')(session)
 "#;
 
 #[test]
+fn old_dsh_hook_rejects_and_adapter_uses_native_event_name() {
+    common::assert_old_hook_rejected("dsh");
+}
+
+#[test]
 fn e2e_aigit_agent_binary_logs_event_and_renders_reply() {
     let sandbox = DshSandbox::new("e2e-cli");
     let log_path = sandbox.root().join("events.jsonl");
-    let exe = env!("CARGO_BIN_EXE_aigit-agent");
+    let exe = common::dsh_bin();
 
     let payload = json!({
-        "hook": "before-tool",
+        "hook": "tools/pre-execute",
         "dsh_event": "tools/pre-execute",
         "session_id": "session-e2e-1",
         "cwd": "/work/demo",
@@ -172,7 +177,7 @@ fn e2e_aigit_agent_binary_logs_event_and_renders_reply() {
     let mut cmd = Command::new(exe);
     sandbox.apply_isolated_env(&mut cmd);
     let mut child = cmd
-        .args(["hook", "dsh", "before-tool"])
+        .args(["hook", "tools/pre-execute"])
         .env("AIGIT_AGENT_LOG", &log_path)
         .env("AIGIT_AGENT_REPLY", &reply_env)
         .stdin(Stdio::piped())
@@ -216,7 +221,7 @@ fn e2e_dsh_js_plugin_drives_aigit_agent_binary() {
     let work_dir = sandbox.root().join("worktree");
     fs::create_dir_all(&work_dir).unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_aigit-agent");
+    let exe = common::dsh_bin();
     let plugin_module = package_dir().join("lib/index.js");
     let script_path = sandbox.root().join("drive.mjs");
     fs::write(&script_path, BRIDGE_DRIVE_JS).unwrap();
@@ -268,8 +273,20 @@ fn e2e_dsh_js_plugin_drives_aigit_agent_binary() {
     );
     assert!(!events[5].turn_end.as_ref().unwrap().continued);
     assert!(events[6].turn_end.as_ref().unwrap().continued);
-    assert_eq!(events[7].hook_name, "session-end");
-    assert_eq!(events[7].raw["dsh_event"], "session/disposed");
+    for (event, native) in events.iter().zip([
+        "agent/created",
+        "agent/pre-step",
+        "agent/pre-step",
+        "tools/pre-execute",
+        "tools/post-execute",
+        "agent/turn-stopping",
+        "agent/turn-stopping",
+        "session/disposed",
+    ]) {
+        assert_eq!(event.hook_name, native);
+        assert_eq!(event.raw["dsh_event"], native);
+        assert_eq!(event.raw["hook"], native);
+    }
 }
 
 #[test]
@@ -282,7 +299,7 @@ const mod = await import(pathToFileURL(process.argv[1]).href)
 const reply = await mod.spawnHook(
   { executable: 'definitely-no-such-aigit-agent-bin-xyz' },
   'after-tool',
-  { hook: 'after-tool' },
+  { hook: 'tools/post-execute', dsh_event: 'tools/post-execute' },
   process.cwd(),
 )
 assert.deepEqual(reply, { action: 'nothing' })
@@ -294,7 +311,9 @@ assert.deepEqual(reply, { action: 'nothing' })
         .expect("run node");
     assert!(out.status.success(), "{out:?}");
     assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("[aigit-agent] after-tool:"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("[aigit-agent] after-tool: spawn failed:")
+    );
 
     let child_stderr_runner = r#"
 import assert from 'node:assert/strict'
@@ -303,7 +322,7 @@ const mod = await import(pathToFileURL(process.argv[1]).href)
 const reply = await mod.spawnHook(
   { executable: process.argv[2] },
   'after-tool',
-  { hook: 'wrong-hook' },
+  { hook: 'wrong-hook', dsh_event: 'tools/post-execute' },
   process.cwd(),
 )
 assert.deepEqual(reply, { action: 'nothing' })
@@ -311,13 +330,17 @@ assert.deepEqual(reply, { action: 'nothing' })
     let out2 = Command::new("node")
         .args(["--input-type=module", "-e", child_stderr_runner])
         .arg(&spawn_js)
-        .arg(env!("CARGO_BIN_EXE_aigit-agent"))
+        .arg(common::dsh_bin())
         .output()
         .expect("run node with aigit-agent");
     assert!(out2.status.success(), "{out2:?}");
     assert!(out2.stdout.is_empty());
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
-    assert!(stderr2.contains("[aigit-agent] after-tool:") && stderr2.contains("aigit-agent:"));
+    assert!(
+        stderr2.contains("[aigit-agent] after-tool: aigit-agent: dsh: usage:")
+            && stderr2.contains("wrong-hook"),
+        "{stderr2}"
+    );
 }
 
 #[test]

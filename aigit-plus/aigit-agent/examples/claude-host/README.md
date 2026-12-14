@@ -27,7 +27,7 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 
 ## 边界与能力声明
 
-- **宿主标识与范围**。固定 `claude-code`，拒绝其他标识及 `scope=global`，声明 `scopes: ["project"]`、`wake: {"can_wake": false, "checks_idle": false}`。`aigit-agent hosts --json` 只列内置的 `agy` 和 `dsh`。
+- **宿主标识与范围**。固定 `claude-code`，拒绝其他标识及 `scope=global`，声明 `scopes: ["project"]`、`wake: {"can_wake": false, "checks_idle": false}`。`aigit-agent hosts --json` 按发行顺序列出 `claude`、`codex`、`agy`、`dsh` 四家随包程序。
 - **只读核对、零写入、不谎报**：`setup` 绝不创建、修改或删除任何真实文件，合并核对每个目录的 `.claude/settings.json` 和 `.claude/settings.local.json`。9 个必需事件各须有一条覆盖整个事件的直接命令，指向登记的**原样绝对路径**。重复、局部匹配、带条件或禁用 hook 均报未完整安装。覆盖整个事件的 matcher 可省略，或写作 `""`、`*`、`.*`、`^.*$`。
   - 缺失或配置不完整（缺事件、旧路径、错 hook 参数或额外未支持事件）时：`plan`/`check` 如实报 `installed: false` 并给手动修复说明；`install` 明确返回 `ok: false`（绝不谎报 `installed: true`）。
   - 9 个事件仍存在或有残留条目时：`remove_plan` 报 `installed: true`，`remove` 返回 `ok: false`（绝不谎报已卸载），须先手动清理后再执行 `--remove`。

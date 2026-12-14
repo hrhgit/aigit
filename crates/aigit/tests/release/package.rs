@@ -131,12 +131,16 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         for bin in [
             "aigit",
             "aigit-agent",
+            "aigit-agent-agy",
             "aigit-agent-claude",
             "aigit-agent-codex",
+            "aigit-agent-dsh",
         ] {
             assert!(inc.split_whitespace().any(|s| s == bin), "{target}: {inc}");
         }
-        assert!(out.split_whitespace().any(|s| s == "hosts/codex"), "{out}");
+        for host_pkg in ["hosts/agy", "hosts/codex"] {
+            assert!(out.split_whitespace().any(|s| s == host_pkg), "{out}");
+        }
         assert!(
             !inc.contains("aigit-multi"),
             "default {target} package must exclude aigit-multi: {inc}"
@@ -350,6 +354,34 @@ pub(super) fn read_archive_release_txt(archive: &Path, pkg_root: &str) -> String
     read_archive_file(archive, pkg_root, "RELEASE.txt")
 }
 
+fn assert_agy_hooks(archive: &Path, pkg_root: &str) {
+    let raw = read_archive_file(archive, pkg_root, "hosts/agy/hooks.json");
+    let template: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let hooks = template["aigit"].as_object().unwrap();
+    let events = [
+        "SessionStart",
+        "PreInvocation",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+    ];
+    assert_eq!(hooks.len(), events.len());
+    for event in events {
+        let entries = hooks[event].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{event}");
+        let cmd = entries[0]
+            .get("hooks")
+            .and_then(|v| v.as_array())
+            .map(|h| {
+                assert_eq!(h.len(), 1, "{event}");
+                &h[0]
+            })
+            .unwrap_or(&entries[0]);
+        assert_eq!(cmd["type"], "command", "{event}");
+        assert_eq!(cmd["command"], format!("aigit-agent-agy hook {event}"));
+    }
+}
+
 fn assert_codex_hooks(archive: &Path, pkg_root: &str) {
     let raw = read_archive_file(archive, pkg_root, "hosts/codex/hooks/hooks.json");
     let template: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -374,6 +406,19 @@ fn assert_codex_hooks(archive: &Path, pkg_root: &str) {
         assert_eq!(
             commands[0]["command"],
             format!("aigit-agent-codex hook {event}")
+        );
+    }
+}
+
+fn assert_dsh_adapter_bundle(archive: &Path, pkg_root: &str) {
+    for path in ["hosts/dsh/src/spawn.ts", "hosts/dsh/lib/spawn.js"] {
+        let command = read_archive_file(archive, pkg_root, path);
+        assert!(
+            command.contains("config.executable ?? 'aigit-agent-dsh'")
+                && command.contains("const nativeEvent = payload.dsh_event")
+                && command.contains("spawn(executable, ['hook', nativeEvent]")
+                && !command.contains("['hook', 'dsh',"),
+            "{path} must launch the standalone adapter with the native dsh event"
         );
     }
 }
@@ -404,15 +449,19 @@ pub(super) fn assert_default_linux_archive(
     for needle in [
         "/bin/aigit\n",
         "/bin/aigit-agent\n",
+        "/bin/aigit-agent-agy\n",
         "/bin/aigit-agent-claude\n",
         "/bin/aigit-agent-codex\n",
+        "/bin/aigit-agent-dsh\n",
         "/bin/aigit-bigfile\n",
         "/hosts/agy/plugin.json\n",
+        "/hosts/agy/hooks.json\n",
         "/hosts/claude/.claude-plugin/plugin.json\n",
         "/hosts/codex/.codex-plugin/plugin.json\n",
         "/hosts/codex/.agents/plugins/marketplace.json\n",
         "/hosts/codex/hooks/hooks.json\n",
         "/hosts/dsh/package.json\n",
+        "/hosts/dsh/src/spawn.ts\n",
         "/RELEASE.txt\n",
     ] {
         assert!(entries.contains(needle), "missing `{needle}`:\n{entries}");
@@ -424,9 +473,17 @@ pub(super) fn assert_default_linux_archive(
         "default archive must exclude readfs, multi and upstream:\n{entries}"
     );
     let archive = out_default.join(archive_name);
+    assert_agy_hooks(&archive, pkg_root);
     assert_codex_hooks(&archive, pkg_root);
+    assert_dsh_adapter_bundle(&archive, pkg_root);
     let release_txt = read_archive_release_txt(&archive, pkg_root);
-    for item in ["aigit-agent-codex", "hosts/codex"] {
+    for item in [
+        "aigit-agent-agy",
+        "aigit-agent-codex",
+        "aigit-agent-dsh",
+        "hosts/agy",
+        "hosts/codex",
+    ] {
         assert!(
             release_txt
                 .lines()
@@ -521,7 +578,15 @@ fn package_script_real_linux_build_and_install() {
         ],
     );
     assert_eq!(code, 0, "force reinstall failed: out={out} err={err}");
-    assert_installed_versions(&home, &["aigit-agent-claude", "aigit-agent-codex"]);
+    assert_installed_versions(
+        &home,
+        &[
+            "aigit-agent-agy",
+            "aigit-agent-claude",
+            "aigit-agent-codex",
+            "aigit-agent-dsh",
+        ],
+    );
     assert!(!home.join(".local/aigit/current/bin/aigit-readfs").exists());
     assert!(out.contains("aigit-readfs"), "out={out}");
 }

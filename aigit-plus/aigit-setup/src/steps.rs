@@ -46,6 +46,11 @@ pub struct StepRecord {
 }
 
 impl StepRecord {
+    /// v1 逐目录返回 installed 和 changed。纯裸仓的全局操作只有宿主级结果。
+    pub(crate) fn has_host_without_dirs(&self) -> bool {
+        self.extra_hosts.iter().any(|h| h.ok && h.items.is_empty())
+    }
+
     pub fn simple(
         id: impl Into<String>,
         kind: impl Into<String>,

@@ -5,7 +5,6 @@ use crate::config::{self, Plugin, SavedConfig};
 use crate::exclude;
 use crate::ext_hosts_steps;
 use crate::generated;
-use crate::hosts;
 use crate::owned_step;
 use crate::plan::{Action, PlannedStep};
 use crate::program::{self, ProgramResolution};
@@ -279,25 +278,15 @@ pub fn run_on_event(start: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // 和 `aigit setup` 同一份路径计划：块里已有的宿主路径照留，再并上新目录要装或已有的。
-    let scan = hosts::scan_all(
-        &dirs,
-        dirs.first().map(PathBuf::as_path),
-        &resolved.dsh_profiles,
-        true,
-    );
-    let mut roots = exclude::current_roots(&git).unwrap_or_default();
-    for pat in generated::project_patterns_in_scan(&scan) {
-        if !roots.iter().any(|r| generated::same_pattern(r, &pat)) {
-            roots.push(pat);
-        }
-    }
+    // 保留已有的宿主路径，并入盘上已有的生成物。新路径由适配器在写入前保护。
     let all_dirs: Vec<PathBuf> = git
         .worktrees()
         .map(|list| list.into_iter().map(|w| w.path).collect())
         .unwrap_or_else(|_| dirs.clone());
-    generated::add_hosts_on_disk(&mut roots, &all_dirs);
-    if let Err(e) = exclude::apply(&git, Some(&dirs[0]), &roots) {
+    if let Err(e) = exclude::apply_with_roots(&git, Some(&dirs[0]), |mut roots| {
+        generated::add_hosts_on_disk(&mut roots, &all_dirs);
+        roots
+    }) {
         let msg = format!("写入 info/exclude 失败：{}", e.message);
         record_alarm(&git.data_dir, &dirs[0], "exclude", msg.clone());
         return err("exclude", msg);
@@ -305,7 +294,6 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     clear_alarm(&git.data_dir, &dirs[0], "exclude");
 
     let mut failures = Vec::new();
-    apply_hosts_to_dirs(&git.data_dir, &dirs, &scan, &mut failures);
 
     if let Err(e) = owned_step::run(&dirs) {
         let msg = format!("记生成物清单失败：{}", e.message);
@@ -321,40 +309,6 @@ pub fn run_on_event(start: &Path) -> Result<()> {
         return err("host_hook_failed", failures.join("；"));
     }
     Ok(())
-}
-
-fn apply_hosts_to_dirs(
-    data_dir: &Path,
-    dirs: &[PathBuf],
-    scan: &[hosts::HostReport],
-    failures: &mut Vec<String>,
-) {
-    for (idx, dir_path) in dirs.iter().enumerate() {
-        for report in scan {
-            let Some(probed) = &report.probe else {
-                continue;
-            };
-            if !report.host.supports_project() {
-                continue;
-            }
-            let Some(insp) = probed.per_dir.get(idx) else {
-                continue;
-            };
-            let host_name = insp.host.as_str();
-            if insp.skip_install(false).is_some() {
-                clear_alarm(data_dir, dir_path, host_name);
-                continue;
-            }
-            match hosts::install_host(insp, Some(dir_path), dir_path, false) {
-                Ok(_) => clear_alarm(data_dir, dir_path, host_name),
-                Err(e) => {
-                    let msg = format!("给新工作目录装 {host_name} hook 失败：{}", e.message);
-                    record_alarm(data_dir, dir_path, host_name, msg.clone());
-                    failures.push(msg);
-                }
-            }
-        }
-    }
 }
 
 /// 额外宿主：一次批量交给底座，按家记警报（每个新目录一条），成功的清掉。

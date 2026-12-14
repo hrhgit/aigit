@@ -1,5 +1,7 @@
-//! aigit-agent: connects coding agents (Claude Code, Codex, agy, dsh) to
-//! aigit. The design is in docs/plus/agent/README.md.
+//! Connects registered host adapters to aigit. See docs/plus/agent/README.md.
+
+#[cfg(test)]
+mod adapter_tests;
 
 pub mod contract;
 pub mod core;

@@ -59,10 +59,21 @@ impl DemoLab {
 
         let src = host_asset(&["examples", "demo-host", "aigit-agent-demo"]);
         let adapter = if copy_adapter {
-            let dst = repo.root.join("adapters").join("aigit-agent-demo");
-            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            let dst_dir = repo.root.join("adapters");
+            let dst = dst_dir.join("aigit-agent-demo");
+            fs::create_dir_all(&dst_dir).unwrap();
             fs::copy(&src, &dst).unwrap();
             aigit_plugin_kit::platform::set_executable(&dst).unwrap();
+            let pkg_src = src.parent().unwrap().join("demo_host");
+            let pkg_dst = dst_dir.join("demo_host");
+            fs::create_dir_all(&pkg_dst).unwrap();
+            for entry in fs::read_dir(&pkg_src).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|e| e == "py") {
+                    fs::copy(&path, pkg_dst.join(entry.file_name())).unwrap();
+                }
+            }
             dst
         } else {
             src

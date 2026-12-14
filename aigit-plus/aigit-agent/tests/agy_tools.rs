@@ -1,10 +1,8 @@
 //! Tool hook parse tests (`PreToolUse`, `PostToolUse`)
 //! for the Antigravity (`agy`) host adapter.
 
-use aigit_agent::{
-    contract::{Host, Moment, Tool},
-    hosts::agy::Agy,
-};
+use aigit_agent::contract::{Host, Moment, Tool};
+use aigit_host_agy::Agy;
 use serde_json::json;
 use std::path::PathBuf;
 

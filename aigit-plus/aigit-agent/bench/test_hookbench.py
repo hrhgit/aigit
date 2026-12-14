@@ -181,6 +181,45 @@ class HookbenchTests(unittest.TestCase):
         env = mod.make_env(str(self.bin_dir), str(self.tmp))
         self.assertIn('AIGIT_EXE', env)
 
+    def test_legacy_builtin_comparison_uses_old_base_entry(self):
+        spec = importlib.util.spec_from_file_location('agent_hookbench_legacy', HOOKBENCH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        current = self.tmp / 'current'
+        legacy = self.tmp / 'legacy'
+        for directory in (current, legacy):
+            directory.mkdir()
+            for name in ('aigit', 'aigit-agent'):
+                write_exec(directory / name, '#!/bin/sh\nexit 0\n')
+        adapter = write_exec(current / 'aigit-agent-agy', '#!/bin/sh\nexit 0\n')
+        args = mod.build_arg_parser().parse_args([
+            str(current), str(self.tmp / 'report.json'), '--host', 'agy',
+            '--compare-bin-dir', str(legacy), '--compare-legacy-builtin',
+        ])
+        current_spec, baseline, *_ = mod.resolve_plan(args)
+        self.assertEqual(current_spec['program'], str(adapter))
+        self.assertEqual(baseline['entry'], mod.DEFAULT_ENTRY)
+        self.assertIsNone(baseline['program'])
+        self.assertTrue(baseline['legacy_builtin'])
+        self.assertTrue(mod.is_agent_entry(mod.entry_cmd(
+            baseline['entry'], str(legacy), 'agy', 'PostToolUse', str(self.tmp),
+        )))
+
+    def test_all_bundled_hosts_use_standalone_programs(self):
+        spec = importlib.util.spec_from_file_location('agent_hookbench_hosts', HOOKBENCH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.BUNDLED_ADAPTERS, ('agy', 'claude', 'codex', 'dsh'))
+        for host in mod.BUNDLED_ADAPTERS:
+            event, payload = mod.build_payload(host, 'pre_tool', str(self.tmp), 'a.txt')
+            if host == 'dsh':
+                self.assertEqual(event, 'tools/pre-execute')
+                self.assertEqual(payload['hook'], event)
+                self.assertEqual(payload['dsh_event'], event)
+            cmd = mod.entry_cmd(None, str(self.tmp), host, event, str(self.tmp), str(self.tmp / f'aigit-agent-{host}'))
+            self.assertEqual(cmd, [str(self.tmp / f'aigit-agent-{host}'), 'hook', event])
+            self.assertFalse(mod.is_agent_entry(cmd))
+
     def test_usage_errors_exit_2(self):
         cases = [
             (['--host', 'claude-code'], 'required'),

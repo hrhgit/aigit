@@ -12,7 +12,7 @@ export declare function countActiveJobs(ctx: DshContext, sessionId: string | und
 export declare function countActiveSubagents(ctx: DshContext, agent: DshAgent | undefined, state: SessionState): number | null;
 export declare function inferOpenTurnStopReason(session: DshSession | undefined, turn: number | undefined): string;
 export declare function summarizeToolResult(toolName: string, result: unknown, downstream?: unknown): Record<string, unknown>;
-export declare function basePayload(hook: string, dshEvent: string, session: DshSession | undefined, cwd: string | undefined, ctx?: DshContext): Record<string, unknown>;
+export declare function basePayload(dshEvent: string, session: DshSession | undefined, cwd: string | undefined, ctx?: DshContext): Record<string, unknown>;
 export declare function buildSubagentEndPayload(ctx: DshContext, parentAgent: DshAgent, parentState: SessionState, stateOf: (session: DshSession | undefined) => SessionState, info: Record<string, unknown>, childId: string, cachedChildCwd?: string): {
     payload: Record<string, unknown>;
     spawnCwd: string | undefined;

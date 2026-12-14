@@ -1,6 +1,6 @@
 # 冲突可见性与真实相关工具回执测量工具
 
-`aigit-plus/aigit-agent/bench/conflict_latency.py` 用 Python 3 标准库测量冲突出现后相关工具收到回执的耗时。每组二进制在各自的隔离仓库中测量。Claude Code 调用 `aigit-agent-claude hook <事件>`，Codex 调用 `aigit-agent-codex hook <事件>`。`agy` 和 `dsh` 调用 `aigit-agent hook <宿主> <事件>`。
+`aigit-plus/aigit-agent/bench/conflict_latency.py` 用 Python 3 标准库测量冲突出现后相关工具收到回执的耗时。每组二进制在各自的隔离仓库中测量。四家分别调用 `aigit-agent-agy`、`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-dsh` 的 `hook <事件>` 入口。
 
 本脚本不重复造基础设施，直接复用：
 - `bench/collaboration.py` 与 `bench/queue.py` 的隔离环境构造、工作区初始化、JSON CLI 调用、Trace2 解析、分位数汇总（P50 / P95）与 JSON 输出；
@@ -9,7 +9,7 @@
 ## 隔离边界
 
 - 每次运行在独立 `tempfile.TemporaryDirectory` 内为每组二进制建立各自隔离的 `HOME`、`XDG_CONFIG_HOME`、`TMPDIR` 与空全局 Git 配置（`GIT_CONFIG_NOSYSTEM=1` + `GIT_CONFIG_GLOBAL` + `GIT_TERMINAL_PROMPT=0`），清空外层 `AIGIT_*`、`GIT_*` 及宿主环境变量，仅将当前待测目录置于 `PATH` 最前并显式设置 `AIGIT_EXE`。
-- `claude` 和 `codex` 的适配程序绝对路径仅在临时仓库的 `aigit-agent.host.claude.path` 和 `aigit-agent.host.codex.path` 分别登记。`AIGIT_AGENT_BIN` 指向同组的 `aigit-agent`。静态 hook 载荷不连接真实宿主进程、账户或远端仓库，不修改用户仓库或配置。
+- 四家适配程序绝对路径仅在临时仓库的 `aigit-agent.host.<id>.path` 分别登记。`AIGIT_AGENT_BIN` 指向同组的 `aigit-agent`。静态 hook 载荷不连接真实宿主进程、账户或远端仓库，不修改用户仓库或配置。
 - 全部耗时均为端到端壁钟毫秒（`timing_scope: "end_to_end"`），不含等待人或模型的时间；不直接读写内部状态文件。
 
 ## 测量流程与口径
@@ -43,7 +43,7 @@
 ## 用法
 
 ```sh
-cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude -p aigit-host-codex
+cargo build --locked -p aigit -p aigit-agent -p aigit-host-agy -p aigit-host-claude -p aigit-host-codex -p aigit-host-dsh
 
 # 单组二进制快速自检（覆盖 1 目录对照和 8 目录冲突，lib 与 no_lib）
 python3 aigit-plus/aigit-agent/bench/conflict_latency.py /abs/path/to/bin_dir \
@@ -60,7 +60,7 @@ python3 aigit-plus/aigit-agent/bench/conflict_latency.py \
 ```
 
 常用参数：
-- `baseline [candidate]` 指向包含 `aigit` 与 `aigit-agent` 的目录（必填基线，可选候选版）。每组还需提供所选宿主的独立程序，`claude` 需要 `aigit-agent-claude`，`codex` 需要 `aigit-agent-codex`。
+- `baseline [candidate]` 指向包含 `aigit`、`aigit-agent` 和所选独立适配器的目录（必填基线，可选候选版）。`agy`、`claude`、`codex`、`dsh` 分别需要 `aigit-agent-agy`、`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-dsh`。
 - `--counts 1,8,16`：工作目录数列表（`>= 1`，`1` 为单目录无冲突对照）。
 - `--modes lib,no_lib`：Git 访问模式（有库 / `AIGIT_NO_LIB=1`）。
 - `--hosts claude` 选择随包宿主事件样例子集（`claude,codex,agy,dsh`）。

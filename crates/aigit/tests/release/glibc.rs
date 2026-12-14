@@ -97,7 +97,7 @@ while [ $# -gt 0 ]; do
 done
 out_dir="{target_dir}/$triple/release"
 mkdir -p "$out_dir"
-for b in aigit aigit-agent aigit-agent-claude aigit-agent-codex aigit-bigfile aigit-crosscheck aigit-disk aigit-graph aigit-mergedriver aigit-multi aigit-readfs aigit-setup aigit-test aigit-web; do
+for b in aigit aigit-agent aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-crosscheck aigit-disk aigit-graph aigit-mergedriver aigit-multi aigit-readfs aigit-setup aigit-test aigit-web; do
     if [ "$b" = "${{AIGIT_TEST_OMIT_BIN:-}}" ]; then continue; fi
     printf '#!/bin/sh\necho stub\n' > "$out_dir/$b"
     chmod +x "$out_dir/$b"
@@ -110,38 +110,40 @@ done"#,
 }
 
 #[test]
-fn package_script_refuses_missing_codex_adapter() {
-    let lab = Lab::empty("package-missing-codex");
-    let bin = lab.root.join("bin");
-    let target = lab.root.join("target");
-    let output = lab.root.join("out");
-    make_isolated_bin(&bin, &["cargo", "objdump", "readelf"]);
-    let cargo = find_in_path("cargo").expect("cargo in PATH");
-    install_fake_cargo(&bin, &cargo, &lab.root.join("cargo.log"), &target);
-    write_exec_script(&bin.join("objdump"), "exit 0");
-    let (code, out, err) = run_package_sh(
-        &[
-            "--target",
-            "x86_64-unknown-linux-gnu",
-            "--native-glibc",
-            "--out",
-            output.to_str().unwrap(),
-        ],
-        &[
-            ("PATH", bin.to_str().unwrap()),
-            ("CARGO_TARGET_DIR", target.to_str().unwrap()),
-            ("AIGIT_TEST_OMIT_BIN", "aigit-agent-codex"),
-        ],
-    );
-    assert_ne!(code, 0, "out={out}");
-    assert!(
-        err.contains("未找到编译产物") && err.contains("/aigit-agent-codex"),
-        "{err}"
-    );
-    assert!(
-        !output.exists(),
-        "missing artifact must not publish an archive"
-    );
+fn package_script_refuses_missing_host_adapters() {
+    for missing in ["aigit-agent-agy", "aigit-agent-codex", "aigit-agent-dsh"] {
+        let lab = Lab::empty(&format!("package-missing-{missing}"));
+        let bin = lab.root.join("bin");
+        let target = lab.root.join("target");
+        let output = lab.root.join("out");
+        make_isolated_bin(&bin, &["cargo", "objdump", "readelf"]);
+        let cargo = find_in_path("cargo").expect("cargo in PATH");
+        install_fake_cargo(&bin, &cargo, &lab.root.join("cargo.log"), &target);
+        write_exec_script(&bin.join("objdump"), "exit 0");
+        let (code, out, err) = run_package_sh(
+            &[
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--native-glibc",
+                "--out",
+                output.to_str().unwrap(),
+            ],
+            &[
+                ("PATH", bin.to_str().unwrap()),
+                ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+                ("AIGIT_TEST_OMIT_BIN", missing),
+            ],
+        );
+        assert_ne!(code, 0, "{missing}: out={out}");
+        assert!(
+            err.contains("未找到编译产物") && err.contains(&format!("/{missing}")),
+            "{missing}: {err}"
+        );
+        assert!(
+            !output.exists(),
+            "{missing}: missing artifact must not publish an archive"
+        );
+    }
 }
 
 #[test]
@@ -270,11 +272,15 @@ fn package_script_verifies_elf_glibc_bounds_and_writes_release_txt() {
     assert!(
         cargo_args.contains("zigbuild")
             && cargo_args.contains("--target x86_64-unknown-linux-gnu.2.28")
-            && cargo_args.contains("-p aigit-host-codex"),
+            && cargo_args.contains("-p aigit-host-agy")
+            && cargo_args.contains("-p aigit-host-codex")
+            && cargo_args.contains("-p aigit-host-dsh"),
         "cargo_args={cargo_args}"
     );
     assert!(out.contains("aigit: GLIBC_2.28"), "out={out}");
+    assert!(out.contains("aigit-agent-agy: GLIBC_2.28"), "out={out}");
     assert!(out.contains("aigit-agent-codex: GLIBC_2.28"), "out={out}");
+    assert!(out.contains("aigit-agent-dsh: GLIBC_2.28"), "out={out}");
     let release_txt = assert_default_linux_archive(&out_ok, &archive_name, &pkg_root);
     assert!(
         release_txt.contains("Linux 需要 glibc 2.28 以上"),

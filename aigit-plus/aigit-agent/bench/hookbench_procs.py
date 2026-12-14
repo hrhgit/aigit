@@ -8,7 +8,7 @@ PRESERVED_ENV = (
     'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'AIGIT_NO_LIB',
     'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'WINDIR',
 )
-BUNDLED_ADAPTERS = ('claude', 'codex')
+BUNDLED_ADAPTERS = ('agy', 'claude', 'codex', 'dsh')
 EXTERNAL_HOSTS = BUNDLED_ADAPTERS + ('demo', 'claude-code')
 AIGIT_REQUIRED_METRICS = frozenset({'post_edit', 'sub_post_edit_first', 'sub_post_edit_cached', 'sub_stop'})
 PID_LINE_RE = re.compile(r'^\s*(?:\[pid\s+(\d+)\]|(\d+))\s+(.*)$')
@@ -234,10 +234,14 @@ def probe_strace(root):
     return (strace_bin, None) if all_pids else (None, 'strace probe recorded no execve events')
 
 
-def proc_dict(available, method, reason, n_agent=None, extra_base=None, n_aigit=None, n_git=None, total=None):
+def proc_dict(
+    available, method, reason, n_agent=None, extra_base=None, n_aigit=None, n_git=None,
+    total=None, entry_is_agent=None,
+):
     return {
         'available': available, 'method': method, 'reason': reason, 'entry': 1,
         'aigit_agent': n_agent, 'extra_base': extra_base, 'aigit': n_aigit, 'git': n_git, 'total': total,
+        'entry_is_agent': entry_is_agent,
     }
 
 
@@ -271,21 +275,26 @@ def count_via_strace(strace_bin, cmd, w, env, payload, host, kind, allow_ctx, en
     res = run([strace_bin, '-f', '-qq', '-s', '4096', '-e', 'trace=execve,execveat', '-o', tlog, '--', *cmd], w, env, payload, check=False)
     verify_fn(host, kind, res, allow_context=allow_ctx)
     if not os.path.isfile(tlog):
-        return proc_dict(False, None, 'strace did not produce trace log')
+        return proc_dict(False, None, 'strace did not produce trace log', entry_is_agent=entry_is_agent)
     with open(tlog, encoding='utf-8', errors='replace') as fh:
         all_pids, roles = parse_strace_execve(fh.read(), ignore_agent_real=ext_real)
     if not all_pids:
-        return proc_dict(False, None, 'strace recorded no execve events')
+        return proc_dict(False, None, 'strace recorded no execve events', entry_is_agent=entry_is_agent)
     n_agent, n_aigit, n_git = len(roles['aigit_agent']), len(roles['aigit']), len(roles['git'])
     if entry_is_agent and n_agent == 0:
-        return proc_dict(False, None, 'strace did not observe aigit-agent entry')
+        return proc_dict(False, None, 'strace did not observe aigit-agent entry', entry_is_agent=entry_is_agent)
     extra_base = max(0, n_agent - 1) if entry_is_agent else n_agent
-    return proc_dict(True, 'strace', None, n_agent, extra_base, n_aigit, n_git, len(all_pids))
+    return proc_dict(
+        True, 'strace', None, n_agent, extra_base, n_aigit, n_git, len(all_pids), entry_is_agent,
+    )
 
 
 def count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, payload, host, kind, allow_ctx, entry_is_agent, git_mode, verify_fn):
     if entry_is_agent and os.path.realpath(cmd_cnt[0]) != os.path.realpath(os.path.join(count_bins, 'aigit-agent')):
-        return proc_dict(False, None, f'{strace_err}; shims cannot observe entry outside bin_dir ({cmd_cnt[0]})')
+        return proc_dict(
+            False, None, f'{strace_err}; shims cannot observe entry outside bin_dir ({cmd_cnt[0]})',
+            entry_is_agent=entry_is_agent,
+        )
     log_path = os.path.join(home, f'procs-{kind}.log')
     if os.path.exists(log_path):
         os.remove(log_path)
@@ -298,17 +307,23 @@ def count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, p
         if key:
             counts[key] += 1
     if entry_is_agent and counts['aigit_agent'] == 0:
-        return proc_dict(False, None, f'{strace_err}; counting shim did not observe aigit-agent entry')
+        return proc_dict(
+            False, None, f'{strace_err}; counting shim did not observe aigit-agent entry',
+            entry_is_agent=entry_is_agent,
+        )
     extra_base = max(0, counts['aigit_agent'] - 1) if entry_is_agent else counts['aigit_agent']
     total = (0 if entry_is_agent else 1) + counts['aigit_agent'] + counts['aigit'] + counts['git']
-    return proc_dict(True, 'shims', None, counts['aigit_agent'], extra_base, counts['aigit'], counts['git'], total)
+    return proc_dict(
+        True, 'shims', None, counts['aigit_agent'], extra_base, counts['aigit'], counts['git'], total,
+        entry_is_agent,
+    )
 
 
 def assert_short_circuit_procs(host, kind, procs):
     if not procs.get('available'):
         return
-    is_ext = host in EXTERNAL_HOSTS
-    if procs['extra_base'] != 0 or (is_ext and procs['aigit_agent'] != 0) or (not is_ext and procs['aigit_agent'] != 1):
+    expected_agent_entries = 1 if procs.get('entry_is_agent') else 0
+    if procs['extra_base'] != 0 or procs['aigit_agent'] != expected_agent_entries:
         raise BenchFailure(f'{host}/{kind}: extra_base={procs["extra_base"]} aigit_agent={procs["aigit_agent"]}, expected short-circuit')
     if procs['aigit'] != 0 or procs['git'] != 0:
         raise BenchFailure(f'{host}/{kind}: unexpected aigit={procs["aigit"]} git={procs["git"]}')
@@ -319,10 +334,10 @@ def assert_short_circuit_procs(host, kind, procs):
 def assert_non_short_circuit_procs(host, kind, procs):
     if not procs.get('available'):
         return
-    if host in EXTERNAL_HOSTS and (procs['aigit_agent'] < 1 or procs['extra_base'] < 1):
+    if procs.get('entry_is_agent') and procs['aigit_agent'] < 1:
+        raise BenchFailure(f'{host}/{kind}: expected aigit-agent entry, got aigit_agent={procs["aigit_agent"]}')
+    if not procs.get('entry_is_agent') and (procs['aigit_agent'] < 1 or procs['extra_base'] < 1):
         raise BenchFailure(f'{host}/{kind}: expected >=1 aigit-agent launch, got aigit_agent={procs["aigit_agent"]} extra_base={procs["extra_base"]}')
-    if host not in EXTERNAL_HOSTS and procs['aigit_agent'] < 1:
-        raise BenchFailure(f'{host}/{kind}: expected >=1 aigit-agent launch, got {procs["aigit_agent"]}')
     if kind in AIGIT_REQUIRED_METRICS and procs['aigit'] < 1:
         raise BenchFailure(f'{host}/{kind}: expected >=1 aigit launch, got aigit={procs["aigit"]}')
 

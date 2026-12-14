@@ -1,12 +1,12 @@
 # 外部宿主子插件协议（v1）
 
-本协议供独立适配程序接入宿主，无需重编 `aigit`、`aigit-agent` 或 `aigit-setup`。协议版本（`1`）独立于内核接口。随包的 Claude Code 适配程序也使用这个协议。
+本协议供独立适配程序接入宿主，无需重编 `aigit`、`aigit-agent` 或 `aigit-setup`。协议版本（`1`）独立于内核接口。随包的四家适配程序（Claude Code、Codex、Antigravity（`agy`）与 `dsh`）都使用这个协议，底座不再内置任何宿主。
 
 `aigit-agent` 定义要接收的事实、可调用的操作和结果含义。适配器可以用任何语言实现，负责解析原生事件、按需补充事实、输出原生回复和报告执行结果。会话归属、发布、落地和待办结算由底座统一决定。按接口版本和声明的能力接入，无需对齐软件发行版号。升级后可以要求重开会话。
 
 - 批量装卸完整规范：[host-setup.md](host-setup.md) · `aigit setup` 集成：[../setup-extra-hosts.md](../setup-extra-hosts.md)
 - 可执行参考示例与端到端烟测：[demo-host/README.md](../../../aigit-plus/aigit-agent/examples/demo-host/README.md)、[aigit-agent-demo](../../../aigit-plus/aigit-agent/examples/demo-host/aigit-agent-demo)、[smoke.py](../../../aigit-plus/aigit-agent/examples/demo-host/smoke.py)
-- [Claude Code 随包实现](../../../aigit-plus/aigit-agent/adapters/claude/README.md)使用宿主名 `claude`。[Python 对照样例](../../../aigit-plus/aigit-agent/examples/claude-host/README.md)使用 `claude-code`。
+- 随包适配实现：[Claude Code](../../../aigit-plus/aigit-agent/adapters/claude/README.md)（`claude`）、[Codex](hosts/codex.md)（`codex`）、[Antigravity](../../../aigit-plus/aigit-agent/adapters/agy/README.md)（`agy`）、[`dsh`](hosts/dsh/README.md)（`dsh`）；[Python 对照样例](../../../aigit-plus/aigit-agent/examples/claude-host/README.md)使用 `claude-code`。
 - 交付回执、占位与叫醒规则：[delivery.md](delivery.md) · [holds.md](holds.md) · [wake.md](wake.md)
 
 ## 1. 从零登记与装卸
@@ -17,7 +17,7 @@
 git -C "$REPO" config --local aigit-agent.host.demo.path /abs/path/to/aigit-agent-demo
 ```
 
-- **宿主名**匹配 `[a-z][a-z0-9-]{0,47}`。内置名 `agy`、`dsh` 保留。`aigit-agent hosts --json` 与 `--emit-matchers` 只列内置宿主。`claude` 和 `codex` 通过 `aigit-agent.host.<id>.path` 登记。检查单家可用 `aigit setup --host claude --check` 或 `aigit setup --global --host codex --check`。
+- **宿主名**匹配 `[a-z][a-z0-9-]{0,47}`，不再保留任何内置宿主名。底座已移除原生 `aigit-agent hook` 命令（旧调用提示已迁入宿主适配器并以 `2` 退出）；`aigit-agent hosts --json` 列出四家随包宿主名，`aigit-agent hosts --emit-matchers` 从同目录随包适配程序的 `metadata` 子命令读取过滤规则。四家随包宿主（`claude`、`codex`、`agy`、`dsh`）均通过 `aigit-agent.host.<id>.path` 登记。检查单家可用 `aigit setup --host claude --check`、`aigit setup --host agy --check`、`aigit setup --global --host codex --check` 或 `aigit setup --global --host dsh --check`。
 - **路径约束**：单宿主只允许一个值，须为 UTF-8、存在的常规可执行文件绝对路径；重复、缺失、目录或不可执行均报错。
 - **装卸与接入**：首次建中心并接入用 `aigit -C "$REPO" setup --only agent`；仅操作单家（不动中心、插件与其他宿主）用 `aigit -C "$REPO" setup --host demo [--dry-run|--check|--remove] [--global]`；`aigit connect` 新接目录时自动对该目录批量 `install`。
 - **适配器 `setup` 子命令**：底座以仓库为工作目录直接启动 `<program> setup`（无额外参数），stdin 一行 JSON + EOF，stdout 一行 JSON，限时 **5 秒**（超时杀进程组），帧上限 **4 MiB**。执行 `install`/`remove` 前底座先跑只读 `plan`/`remove_plan`，复核登记路径与 `file_stamp`（OS 文件身份、大小、mtime），执行后复核 `scopes`、`wake`（`can_wake` 与 `checks_idle` 均须显式布尔值）与每目录 `installed`。明细见 [host-setup.md](host-setup.md)。
@@ -175,6 +175,6 @@ PY
 
 ## 7. 诊断、边界与性能取舍
 
-- **诊断**：`aigit setup --host <id> --check --json` 看 `hosts[]`（含 `external:true`、`program`、`dirs`、`missing_dirs`）及 `host_not_registered`/`host_setup_unsupported`/`host_setup_protocol`/`extra_host_failed`；`aigit agent status --json` 看 `session`、`idle`、`woken`、`alarms` 与 `held[]` 的 `sent`（待回执）、`wake_unconfirmed`（唤醒未确认）。`setup`/`wake` 非零退出且 stdout 无非空 `message` 时，底座截取最多 **4096 字节** stderr。端到端自检见 `python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py --bin-dir <debug目录> --json`。
+- **诊断**：`aigit setup --host <id> --check --json` 看 `hosts[]`（含 `program`、`dirs`、`missing_dirs`，用户另行登记的额外宿主带 `external:true`）及 `host_not_registered`/`host_setup_unsupported`/`host_setup_protocol`/`extra_host_failed`；`aigit agent status --json` 看 `session`、`idle`、`woken`、`alarms` 与 `held[]` 的 `sent`（待回执）、`wake_unconfirmed`（唤醒未确认）。`setup`/`wake` 非零退出且 stdout 无非空 `message` 时，底座截取最多 **4096 字节** stderr。端到端自检见 `python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py --bin-dir <debug目录> --json`。
 - **已知边界**：`written:true` 仅证明交到宿主通道，不证明模型已读；写出原生回复后发回执前崩溃会触发至少一次投递（但绝不重复发布/入队）；无常驻服务，不可唤醒或 `wake_unconfirmed` 的待办留待下次 hook；适配器子进程不得继承管道句柄（否则 5 秒读完等待超时并杀进程组）；升级适配器改变 `file_stamp`，活跃会话须发新 `session_start` 后继续。
-- **性能取舍**：普通 `before_tool`（非前台占位、非后台、非整文件覆写）**必须在适配器内先快速短路退出 0**，做到 0 次底座进程；进入完整判断时比内置宿主多一次子进程跳转（`setup` 已按宿主并行并整批传 `dirs`，`ack` 与 `wake` 均在目录锁外）。底座 `IO_TIMEOUT`（5 秒）只限管道读写，不限 `turn_end` 等落地（`turnEndWait` 默认 20 秒、上限 600 秒 + `confirmWait` 默认 10 秒），适配器调用 `host hook` 须给足轮末超时。
+- **性能取舍**：普通 `before_tool`（非前台占位、非后台、非整文件覆写）**必须在适配器内先快速短路退出 0**，做到 0 次底座进程；进入完整判断时比进程内直调多一次子进程跳转（`setup` 已按宿主并行并整批传 `dirs`，`ack` 与 `wake` 均在目录锁外）。底座 `IO_TIMEOUT`（5 秒）只限管道读写，不限 `turn_end` 等落地（`turnEndWait` 默认 20 秒、上限 600 秒 + `confirmWait` 默认 10 秒），适配器调用 `host hook` 须给足轮末超时。

@@ -30,8 +30,8 @@ DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-
 OLD_VER = "0.2.9"
 CUR_VER = "0.3.0"
 BASE_BINS = (
-    "aigit", "aigit-agent", "aigit-agent-claude", "aigit-agent-codex", "aigit-bigfile", "aigit-crosscheck",
-    "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-setup", "aigit-test",
+    "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile",
+    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-setup", "aigit-test",
 )
 EXTRA_CUR_BIN = "aigit-web"
 ALL_CUR_BINS = BASE_BINS + (EXTRA_CUR_BIN,)
@@ -349,6 +349,9 @@ def stage_mount_standalone_demo(root: Path, repo: Path, wt1: Path, wt2: Path, ad
     demo_bin = ext_dir / "aigit-agent-demo"
     shutil.copy2(adapter_src, demo_bin)
     demo_bin.chmod(0o755)
+    pkg_src = adapter_src.parent / "demo_host"
+    if pkg_src.is_dir():
+        shutil.copytree(pkg_src, ext_dir / "demo_host", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
     # 失败对照：未登记时 --host demo 必须明确拒绝
     rc_unreg, unreg = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env, ok=False)

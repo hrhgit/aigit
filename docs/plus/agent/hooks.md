@@ -14,9 +14,13 @@
   （带版本号 `CONTRACT_VERSION`、剥离 `raw` 的 `HookEvent`、`session_source`、本次调用的
   `ReplyCapabilities`、`before_model`、`foreground_hold` 与 `WakeWitness`），核心决策入口
   `core::delivery::receipt::decide_bound` 与反向叫醒入口 `core::wake_dir_with`（经 `WakeAdapter` / `WakeRegistry`）
-  均不依赖原生 `Host` 或四家名字。Claude Code 与 Codex 分别调用 `aigit-agent-claude hook <事件>` 和 `aigit-agent-codex hook <事件>`，
-  需要底座决策时经[双向管道](host-wire.md)交付事实。`aigit-agent hook <宿主> [<事件>]`、
-  `hosts --json` 和 `hosts --emit-matchers` 服务内置的 `agy` 和 `dsh`。用内置命令调用已迁出的宿主会报 `unknown host` 并以 2 退出。
+  均不依赖原生 `Host` 或四家名字。四家随包宿主均已迁出为独立适配程序，分别调用
+  `aigit-agent-claude hook <事件>`、`aigit-agent-codex hook <事件>`、
+  `aigit-agent-agy hook <事件>` 和 `aigit-agent-dsh hook <事件>`，
+  需要底座决策时经[双向管道](host-wire.md)（`aigit-agent host hook <id> <已登记的绝对路径>`）交付事实。
+  底座已移除原生 `aigit-agent hook` 命令，旧调用会向标准错误提示已迁入各宿主适配器并以退出码 `2` 退出。
+  `aigit-agent hosts`（含 `--json`）列出四家随包宿主名（`claude`、`codex`、`agy`、`dsh`），
+  `aigit-agent hosts --emit-matchers`（含 `--json`）从同目录随包适配程序的 `metadata` 子命令读取过滤规则（不查 `PATH`）。
   未知事实保留未知。会话开始/结束、
   旧事件过滤（`SessionEnd` 后迟到事件与陈旧 `SessionEnd`）、身份与宿主程序绑定、以及
   子 agent 谱系（`resolve_lineage`）和延迟叫醒地址发现（如 `agy` 扫日志缓存端口）的
@@ -39,8 +43,10 @@
 | `TurnEnd` | 先放掉这一轮该放的占位，无开着的后台任务时用 `publish --catch-up` 发版并请求落地（见 [landing.md](landing.md)），并按边界结算退回、交出未说完的待办或冲突 |
 | 子 agent 结束 | 只看 `session.agents` 判角色：共目录（`Helper`）只放自身占位并移交代办、不落地；独立工作目录（`Lead`）走完整回合结束表 |
 
-`BeforeTool` 的宿主过滤清单（`agy` 的 `hooks.json` 与 `dsh` 的 `FOREGROUND_HOLD_TOOLS`/
-`WHOLE_FILE_WRITE_TOOLS`）由 `aigit-agent hosts --emit-matchers` 与核心表保持一致。
+`BeforeTool` 的宿主过滤清单由各随包适配器自己的 `ToolHoldSpec` 唯一维护，
+`aigit-agent hosts --emit-matchers` 经同目录随包适配程序（`aigit-agent-<id> metadata`）汇总输出，
+用于对齐 `agy` 的 `hooks.json` `matcher`（与 `aigit_host_agy::pre_tool_matcher()` 一致）以及
+`dsh` 的 `hosts/dsh/src/index.ts`（`FOREGROUND_HOLD_TOOLS`/`BACKGROUND_HOLD_TOOLS`/`BACKGROUND_BOOL_KEYS`/`WHOLE_FILE_WRITE_TOOLS`）。
 
 ## 每次工具调用的开销
 

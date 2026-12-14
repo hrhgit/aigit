@@ -70,8 +70,8 @@ fi
     env.repo.root.join("batches.log")
 }
 
-/// 未登记的 Codex 对所有工作树只做一次全局预演，原生 CLI 零调用。
-fn check_codex_probe(env: &Env, batches: &Path, dirs: &[PathBuf]) {
+/// 未登记的 Codex 和 DSH 对所有工作树共用一次全局预演，原生 CLI 零调用。
+fn check_global_probe(env: &Env, batches: &Path, dirs: &[PathBuf]) {
     let calls: Vec<Value> = read_lines(batches)
         .iter()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -80,20 +80,24 @@ fn check_codex_probe(env: &Env, batches: &Path, dirs: &[PathBuf]) {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|id| id == "codex")
+                .any(|id| id == "codex" || id == "dsh")
         })
         .collect();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let call = &calls[0];
-    assert_eq!(call["hosts"], serde_json::json!(["codex"]));
+    assert_eq!(call["hosts"], serde_json::json!(["codex", "dsh"]));
     assert_eq!(call["scope"], "global");
     assert_eq!(call["op"], "plan");
     assert_eq!(call["dirs"], serde_json::json!(dirs));
     assert_eq!(
-        call["candidates"]["codex"],
-        serde_json::json!(env.repo.bin_dir.join("aigit-agent-codex"))
+        call["candidates"],
+        serde_json::json!({
+            "codex": env.repo.bin_dir.join("aigit-agent-codex"),
+            "dsh": env.repo.bin_dir.join("aigit-agent-dsh")
+        })
     );
     assert!(!env.repo.root.join("codex.log").exists());
+    assert_eq!(count_lines(&env.repo.root.join("dsh.log")), 0);
     assert_eq!(
         fs::read_dir(env.repo.root.join(".codex")).unwrap().count(),
         0
@@ -240,7 +244,7 @@ fn prepare_n_ready_workdirs(env: &Env, n: usize, register_in_claude_list: bool) 
     assert_eq!(r0.code, 0, "initial setup failed: {} {}", r0.out, r0.err);
 
     let reg = env.repo.root.join(".claude/plugins/installed_plugins.list");
-    let agy_pkg = env.repo.root.join("hosts/agy");
+    let agy_pkg = env.repo.repo.join(".agents/plugins/aigit-agent");
     let mut dirs = vec![env.repo.repo.clone()];
     let mut reg_lines = String::new();
     for i in 1..n {
@@ -323,35 +327,42 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     assert_eq!(chk.json["ok"], true);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
-    check_codex_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0, "{:?}", read_lines(&dsh_log));
 
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
-    assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
-    assert_eq!(dir_list(find_host(&chk.json, "agy")), expected_dirs);
-    let codex = find_host(&chk.json, "codex");
-    assert_eq!(dir_list(codex), expected_dirs);
-    assert_eq!(codex["external"], true);
-    assert_eq!(codex["supports_project"], false);
-    assert_eq!(codex["installed"], false);
-    assert_eq!(codex["ok"], true);
+    assert_eq!(chk.json["hosts"].as_array().unwrap().len(), 4);
+    for id in ["claude", "agy", "codex", "dsh"] {
+        let host = find_host(&chk.json, id);
+        assert_eq!(dir_list(host), expected_dirs);
+        assert_eq!(host["external"], true, "{host}");
+        assert_eq!(host["ok"], true, "{host}");
+        let project = matches!(id, "claude" | "agy");
+        assert_eq!(host["supports_project"], project, "{host}");
+        assert_eq!(host["installed"], project, "{host}");
+        if project {
+            assert_eq!(host["active_scopes"], serde_json::json!(["project"]));
+        } else {
+            assert!(host.get("active_scopes").is_none(), "{host}");
+        }
+    }
     assert_eq!(
         chk.json["host_summary"]["connected"],
         serde_json::json!(["agy", "claude"])
     );
     assert_eq!(
         chk.json["host_summary"]["needs_global"],
-        serde_json::json!(["dsh", "codex"])
+        serde_json::json!(["codex", "dsh"])
     );
 
-    // 2. 幂等重跑 `aigit setup`：Claude 的预演和执行各查 1 次，0 写子进程，changed == false。
+    // 2. 幂等重跑 `aigit setup`：Claude 与 agy 的预演和执行各查 1 次，0 写子进程，changed == false。
     clear_logs(&logs);
     let rerun = env.setup(&[]);
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false);
     check_claude_lists(&claude_log, 2);
-    assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
-    check_codex_probe(&env, &batches, &dirs);
+    assert_eq!(count_lines(&agy_log), 2, "{:?}", read_lines(&agy_log));
+    check_global_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0);
 
     // 3. 删掉 2 个目录的 hook：`--check` 仍只查 1 次并精准列出 2 个缺失目录；
@@ -363,7 +374,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     clear_logs(&logs);
     let chk_bad = env.setup(&["--check"]);
     assert_eq!(chk_bad.code, 1, "{}", chk_bad.out);
-    check_codex_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &batches, &dirs);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
     let expected_missing = vec![dirs[3].display().to_string(), dirs[7].display().to_string()];
@@ -380,7 +391,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     let repair = env.setup(&[]);
     assert_eq!(repair.code, 0, "{} {}", repair.out, repair.err);
     assert_eq!(repair.json["changed"], true);
-    check_codex_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &batches, &dirs);
     let claude_calls = read_lines(&claude_log);
     let install_calls: Vec<&String> = claude_calls
         .iter()
@@ -423,7 +434,7 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
         read_lines(&claude_log)
     );
     assert_eq!(count_lines(&agy_log), 1);
-    check_codex_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &batches, &dirs);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
 
@@ -444,7 +455,7 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
 
     clear_logs(&[&claude_log, &batches]);
     let chk_override = env.setup(&["--check"]);
-    check_codex_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &batches, &dirs);
     assert_eq!(
         chk_override.code, 1,
         "local override disabling plugin must fail check: {}",
@@ -489,7 +500,7 @@ fn eighty_workdirs_check_and_rerun_scale() {
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1);
-    check_codex_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
@@ -502,8 +513,8 @@ fn eighty_workdirs_check_and_rerun_scale() {
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false);
     check_claude_lists(&claude_log, 2);
-    assert_eq!(count_lines(&agy_log), 1);
-    check_codex_probe(&env, &batches, &dirs);
+    assert_eq!(count_lines(&agy_log), 2);
+    check_global_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0);
 
     eprintln!("[scale-80-realistic] --check={check_ms}ms rerun={rerun_ms}ms");
@@ -531,7 +542,7 @@ fn eighty_workdirs_per_dir_claude_fallback_runs_in_parallel() {
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     assert_eq!(count_lines(&claude_log), 80);
     assert_eq!(count_lines(&agy_log), 1);
-    check_codex_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &batches, &dirs);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
 

@@ -262,23 +262,23 @@ fn host_bg_false_with_unknown_outcome_releases_subtree_holds() {
         scene
             .host_hook(
                 "dsh",
-                "session-start",
+                "agent/created",
                 &json!({
-                    "hook":"session-start", "session_id":"sd", "cwd":dir_a
+                    "hook":"agent/created", "session_id":"sd", "cwd":dir_a
                 })
             )
             .status
             .success()
     );
     let sub_bg = json!({
-        "hook":"after-tool", "dsh_event":"tools/post-execute", "session_id":"sub-orphan", "cwd":dir_a,
+        "hook":"tools/post-execute", "dsh_event":"tools/post-execute", "session_id":"sub-orphan", "cwd":dir_a,
         "subagent":{"id":"sub-orphan", "parent_is_root":true, "root_session":"sd"},
         "tool_name":"bash", "tool_input":{"command":"sleep 60", "run_in_background":true},
         "tool_result":{"is_error":false,"value":{"kind":"background","jobId":"bg-orphan"}}
     });
     assert!(
         scene
-            .host_hook("dsh", "after-tool", &sub_bg)
+            .host_hook("dsh", "tools/post-execute", &sub_bg)
             .status
             .success()
     );
@@ -287,7 +287,7 @@ fn host_bg_false_with_unknown_outcome_releases_subtree_holds() {
     // dsh turn-end with unknown stop_reason (outcome = Unknown, Unverified)
     // but explicit active_jobs = 0, active_subagents = 0 -> host_bg = Some(false).
     let dsh_stop = json!({
-        "hook": "turn-end",
+        "hook": "turn/end",
         "dsh_event": "turn/end",
         "session_id": "sd",
         "cwd": dir_a,
@@ -298,7 +298,7 @@ fn host_bg_false_with_unknown_outcome_releases_subtree_holds() {
     });
     assert!(
         scene
-            .host_hook("dsh", "turn-end", &dsh_stop)
+            .host_hook("dsh", "turn/end", &dsh_stop)
             .status
             .success()
     );
@@ -315,7 +315,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     let dir_d = scene.dir("d");
 
     let dsh_bg = json!({
-        "hook": "after-tool",
+        "hook": "tools/post-execute",
         "dsh_event": "tools/post-execute",
         "session_id": "dsh-sub-bg",
         "cwd": dir_d,
@@ -326,13 +326,13 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     });
     assert!(
         scene
-            .host_hook("dsh", "after-tool", &dsh_bg)
+            .host_hook("dsh", "tools/post-execute", &dsh_bg)
             .status
             .success()
     );
     scene.write("d", "src/lib.rs", "pub fn from_dsh() {}\n");
     let dsh_edit = json!({
-        "hook": "after-tool",
+        "hook": "tools/post-execute",
         "dsh_event": "tools/post-execute",
         "session_id": "dsh-sub-bg",
         "cwd": dir_d,
@@ -343,7 +343,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     });
     assert!(
         scene
-            .host_hook("dsh", "after-tool", &dsh_edit)
+            .host_hook("dsh", "tools/post-execute", &dsh_edit)
             .status
             .success()
     );
@@ -351,7 +351,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     // `active_jobs: null, active_subagents: null` -> `host_bg == None` -> keeps bg hold,
     // so the task stays open and nothing lands, and does NOT mark `session_ended`!
     let dsh_end_null = json!({
-        "hook": "turn-end",
+        "hook": "subagent/end",
         "dsh_event": "subagent/end",
         "session_id": "dsh-sub-bg",
         "cwd": dir_d,
@@ -362,7 +362,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
         "active_subagents": null,
         "continued": false
     });
-    let out_null = scene.host_hook("dsh", "turn-end", &dsh_end_null);
+    let out_null = scene.host_hook("dsh", "subagent/end", &dsh_end_null);
     assert!(out_null.status.success(), "{out_null:?}");
     assert!(!String::from_utf8_lossy(&out_null.stderr).contains("后台命令还在跑"));
     assert!(
@@ -381,7 +381,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     dsh_end_zero["active_subagents"] = json!(0);
     assert!(
         scene
-            .host_hook("dsh", "turn-end", &dsh_end_zero)
+            .host_hook("dsh", "subagent/end", &dsh_end_zero)
             .status
             .success()
     );

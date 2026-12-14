@@ -1,26 +1,22 @@
-//! Default reverse-wake registry wiring external host bindings (`extension`)
-//! and built-in hosts (`hosts`).
+//! Default reverse-wake registry wiring external host bindings (`extension`).
 //!
 //! Lookup is pure in-memory selection and never reads configuration, touches
 //! the filesystem, or spawns a subprocess (safe while holding a directory state
-//! lock). Bound sessions always take precedence over built-in host names;
-//! registration and file-identity checks run outside the lock in `wake()`.
+//! lock). Registration and file-identity checks run outside the lock in
+//! `wake()`.
 
 use crate::contract::{HostBinding, WakeAdapter, WakeRegistry};
-use crate::{extension, hosts};
+use crate::extension;
 
 pub(crate) struct InstalledHosts;
 
 impl WakeRegistry for InstalledHosts {
     fn bound(&self, host: &str, binding: Option<&HostBinding>) -> Option<Box<dyn WakeAdapter>> {
-        match binding {
-            Some(binding) => Some(extension::adapter(host, binding)),
-            None => self.get(host),
-        }
+        binding.map(|binding| extension::adapter(host, binding))
     }
 
-    fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>> {
-        hosts::wake_adapter(host)
+    fn get(&self, _host: &str) -> Option<Box<dyn WakeAdapter>> {
+        None
     }
 }
 
@@ -39,26 +35,14 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_prioritizes_binding_over_builtin_without_spawning() {
+    fn default_registry_uses_external_bindings_without_spawning() {
         let reg = InstalledHosts;
         let no_wake = sample_binding("/nonexistent/aigit-agent-ext", false, false);
         let checked = sample_binding("/nonexistent/aigit-agent-ext", true, true);
 
-        // Unbound lookup matches built-in hosts and returns None for external/unknown names.
-        assert_eq!(
-            reg.bound("agy", None).unwrap().wake_capabilities(),
-            WakeCapabilities {
-                can_wake: true,
-                checks_idle: false,
-            }
-        );
-        assert!(reg.bound("claude", None).is_none());
-        assert!(reg.bound("codex", None).is_none());
-        assert!(reg.bound("alpha", None).is_none());
-        assert!(reg.get("alpha").is_none());
-
-        // Bound lookup always uses the binding's adapter & capabilities, even on built-in names.
-        for host in ["agy", "claude", "codex", "dsh", "alpha"] {
+        for host in crate::hosts::names().into_iter().chain(["demo"]) {
+            assert!(reg.bound(host, None).is_none());
+            assert!(reg.get(host).is_none());
             let adapter = reg.bound(host, Some(&no_wake)).expect("bound adapter");
             assert_eq!(
                 adapter.wake_capabilities(),
@@ -66,7 +50,7 @@ mod tests {
                     can_wake: false,
                     checks_idle: false,
                 },
-                "binding must override built-in capabilities for {host}"
+                "binding must supply disabled capabilities for {host}"
             );
             let adapter = reg.bound(host, Some(&checked)).expect("bound adapter");
             assert_eq!(

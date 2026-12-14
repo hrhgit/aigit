@@ -7,6 +7,7 @@ mod wake;
 
 pub use hook::serve;
 pub use process::invoke;
+pub(crate) use process::query;
 pub use setup::setup;
 pub(crate) use wake::adapter;
 

@@ -4,9 +4,9 @@ use crate::common::{Scene, undelivered};
 use serde_json::{Value, json};
 
 fn start(scene: &Scene) {
-    let payload = json!({"hook": "session-start", "dsh_event": "agent/created",
+    let payload = json!({"hook": "agent/created", "dsh_event": "agent/created",
         "session_id": "sa", "cwd": scene.dir("a"), "source": "startup"});
-    let out = scene.host_hook("dsh", "session-start", &payload);
+    let out = scene.host_hook("dsh", "agent/created", &payload);
     assert!(out.status.success(), "{out:?}");
 }
 
@@ -24,9 +24,9 @@ fn write_across_dirs(scene: &Scene, session: &str) -> Value {
 }
 
 fn next_turn(scene: &Scene) -> String {
-    let payload = json!({"hook":"turn-start","dsh_event":"agent/pre-step", "session_id":"sa",
+    let payload = json!({"hook":"agent/pre-step","dsh_event":"agent/pre-step", "session_id":"sa",
         "cwd":scene.dir("a"),"turn":1,"step":1});
-    let out = scene.host_hook("dsh", "turn-start", &payload);
+    let out = scene.host_hook("dsh", "agent/pre-step", &payload);
     assert!(out.status.success(), "{out:?}");
     String::from_utf8(out.stdout).unwrap()
 }
@@ -64,13 +64,13 @@ fn child_visits_use_the_proven_root_and_disposal_does_not_reopen_a_child() {
     let scene = Scene::new("visitor-child-root", &["a", "b"]);
     start(&scene);
     let child = |root: &str| json!({"id":"child", "parent_is_root":true, "root_session":root});
-    let mut local = json!({"hook":"session-start","session_id":"child","cwd":scene.dir("a"),
+    let mut local = json!({"hook":"agent/created","session_id":"child","cwd":scene.dir("a"),
                            "subagent":child("other")});
     let before = scene.state("a")["session"].clone();
-    let wrong = scene.host_hook("dsh", "session-start", &local);
-    // Native hooks report a stale event without failing the host's tool.
+    let wrong = scene.host_hook("dsh", "agent/created", &local);
+    // The adapter reports a rejected session to the bridge without a native reply.
     assert!(
-        wrong.status.success() && wrong.stdout.is_empty(),
+        wrong.status.code() == Some(1) && wrong.stdout.is_empty(),
         "{wrong:?}"
     );
     assert!(
@@ -79,9 +79,9 @@ fn child_visits_use_the_proven_root_and_disposal_does_not_reopen_a_child() {
     );
     assert_eq!(scene.state("a")["session"], before);
 
-    local["hook"] = json!("session-end");
+    local["hook"] = json!("session/disposed");
     local["subagent"] = child("sa");
-    let end = scene.host_hook("dsh", "session-end", &local);
+    let end = scene.host_hook("dsh", "session/disposed", &local);
     assert!(end.status.success() && end.stderr.is_empty(), "{end:?}");
     assert_eq!(scene.state("a")["session"], before);
 

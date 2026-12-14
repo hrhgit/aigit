@@ -184,18 +184,18 @@ impl Scene {
         self.host_hook("claude", name, payload)
     }
 
-    /// Run the hook of `host` named `name` with `payload`; the raw output.
+    /// Run the host adapter hook named `name` with `payload`; the raw output.
     pub fn host_hook(&self, host: &str, name: &str, payload: &Value) -> Output {
         let mut cmd = hook_command(host, name);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.env(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn aigit-agent");
+        let mut child = cmd.spawn().expect("spawn host adapter");
         // `BeforeTool` hooks short-circuit without reading stdin unless test overrides are active.
-        let may_close_early = matches!(name, "PreToolUse" | "before-tool" | "tools/pre-execute");
+        let may_close_early = matches!(name, "PreToolUse" | "tools/pre-execute");
         write_stdin(&mut child, payload.to_string().as_bytes(), may_close_early);
-        child.wait_with_output().expect("wait aigit-agent")
+        child.wait_with_output().expect("wait host adapter")
     }
 
     /// Run the Claude hook; its JSON answer (`Null` when it said nothing).

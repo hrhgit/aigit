@@ -1,9 +1,8 @@
 use super::{
     CONTRACT_VERSION, HookEvent, HookInput, HookResolvers, Host, HostBinding, HostCapabilities,
-    HostHookResolvers, HostWakeAdapter, Lineage, Moment, NoResolvers, Output, ReadRange, Reply,
-    ReplyCapabilities, Subagent, SubagentMoment, TaskState, Tool, ToolHoldSpec, TurnDisposition,
-    TurnEnd, TurnOutcome, WakeAdapter, WakeCall, WakeCapabilities, WakeOutcome, WakeRegistry,
-    WakeWitness,
+    HostHookResolvers, Lineage, Moment, NoResolvers, Output, ReadRange, Reply, ReplyCapabilities,
+    Subagent, SubagentMoment, TaskState, Tool, ToolHoldSpec, TurnDisposition, TurnEnd, TurnOutcome,
+    WakeAdapter, WakeCall, WakeCapabilities, WakeOutcome, WakeRegistry, WakeWitness,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -36,6 +35,18 @@ fn bare_tool(name: &str) -> Tool {
         ok: None,
         background: None,
         task_id: None,
+    }
+}
+
+struct StubWakeAdapter;
+
+impl WakeAdapter for StubWakeAdapter {
+    fn wake_capabilities(&self) -> WakeCapabilities {
+        WakeCapabilities::default()
+    }
+
+    fn wake(&self, _call: &WakeCall) -> WakeOutcome {
+        WakeOutcome::Failed("stub".into())
     }
 }
 
@@ -356,7 +367,7 @@ fn wake_capabilities_binding_serde_and_registry_isolation() {
     impl WakeRegistry for CountingRegistry {
         fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            (host == "stub").then(|| Box::new(HostWakeAdapter(Box::new(StubHost::new(None)))) as _)
+            (host == "stub").then(|| Box::new(StubWakeAdapter) as _)
         }
     }
 

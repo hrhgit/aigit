@@ -82,7 +82,7 @@ if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
 fi
 if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
   mkdir -p "$HOME/.gemini/config/plugins/aigit-agent"
-  touch "$HOME/.gemini/config/plugins/aigit-agent/plugin.json" "$HOME/.gemini/config/plugins/aigit-agent/hooks.json"
+  cp -R "$3"/. "$HOME/.gemini/config/plugins/aigit-agent"/
   exit 0
 fi
 if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then
@@ -508,6 +508,7 @@ fn dir_connected_uses_manifest_and_preserves_legacy_and_user_generated() {
     env.copy_host_package("claude");
     env.copy_host_package("agy");
     write_fake_claude(&env);
+    write_fake_agy(&env);
     assert_eq!(env.setup(&["--only", "agent"]).code, 0);
     assert!(generated_values(&env).is_empty());
 
@@ -519,7 +520,6 @@ fn dir_connected_uses_manifest_and_preserves_legacy_and_user_generated() {
         env.repo
             .git(&env.repo.repo, &["config", "--local", "--add", key, pat]);
     }
-    write_fake_agy(&env);
     let w1 = env.repo.root.join("w1");
     let c1 = env.repo.aigit_raw(
         &env.repo.repo,

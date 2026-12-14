@@ -17,6 +17,7 @@ from pathlib import Path
 from demo_test_support import (
     ADAPTER,
     call_setup,
+    copy_demo_adapter,
     init_temp_repo,
     make_env,
     read_jsonl,
@@ -47,12 +48,10 @@ class DemoHostAdapterTests(unittest.TestCase):
         self.assertTrue(os.access(ADAPTER, os.X_OK), "adapter must be executable (chmod +x)")
 
     def test_standalone_single_file_copy_runs_setup_hook_wake(self):
-        # External callers (offline_walkthrough.py, prune_demo_host) copy ONLY `aigit-agent-demo`.
-        ext_dir = self.tmp / "isolated-single-file"
-        ext_dir.mkdir()
-        standalone = ext_dir / "aigit-agent-demo"
-        shutil.copy2(ADAPTER, standalone)
-        self.assertEqual(list(ext_dir.iterdir()), [standalone])
+        # External callers deploy `aigit-agent-demo` together with its sibling `demo_host/` package.
+        ext_dir = self.tmp / "isolated-demo-pkg"
+        standalone = copy_demo_adapter(ext_dir)
+        self.assertEqual(sorted(p.name for p in ext_dir.iterdir()), ["aigit-agent-demo", "demo_host"])
 
         repo, _ = init_temp_repo(self.tmp, self.env)
         base = {"version": 1, "id": "demo", "scope": "project", "dirs": [str(repo)], "program": str(standalone)}
@@ -248,8 +247,7 @@ class DemoHostAdapterTests(unittest.TestCase):
     def test_owned_file_with_drifted_program_updates_cleanly(self):
         repo, _ = init_temp_repo(self.tmp, self.env)
         base = {"version": 1, "id": "demo", "scope": "project", "program": str(ADAPTER)}
-        old_adapter = self.tmp / "old-aigit-agent-demo"
-        shutil.copy2(ADAPTER, old_adapter)
+        old_adapter = copy_demo_adapter(self.tmp / "old-demo-pkg", "old-aigit-agent-demo")
         r, _ = self._call_setup({**base, "op": "install", "dirs": [str(repo)], "program": str(old_adapter)}, repo)
         self.assertEqual(r.returncode, 0)
         r, data = self._call_setup({**base, "op": "check", "dirs": [str(repo)]}, repo)

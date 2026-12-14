@@ -237,7 +237,7 @@ fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() 
 fn setup_idle_dsh_with_waiting_entry(scene: &Scene, wake_obj: &Value) -> (i64, Value, Value) {
     let dir_a = scene.dir("a");
     let dsh_start = json!({
-        "hook": "session-start",
+        "hook": "agent/created",
         "dsh_event": "agent/created",
         "session_id": "sa-qa",
         "cwd": dir_a,
@@ -246,14 +246,14 @@ fn setup_idle_dsh_with_waiting_entry(scene: &Scene, wake_obj: &Value) -> (i64, V
     });
     assert!(
         scene
-            .host_hook("dsh", "session-start", &dsh_start)
+            .host_hook("dsh", "agent/created", &dsh_start)
             .status
             .success()
     );
 
     scene.write("a", "f.txt", "one\ntwo-a\nthree\n");
     let dsh_edit = json!({
-        "hook": "after-tool",
+        "hook": "tools/post-execute",
         "dsh_event": "tools/post-execute",
         "session_id": "sa-qa",
         "cwd": dir_a,
@@ -264,7 +264,7 @@ fn setup_idle_dsh_with_waiting_entry(scene: &Scene, wake_obj: &Value) -> (i64, V
     });
     assert!(
         scene
-            .host_hook("dsh", "after-tool", &dsh_edit)
+            .host_hook("dsh", "tools/post-execute", &dsh_edit)
             .status
             .success()
     );
@@ -280,7 +280,7 @@ fn setup_idle_dsh_with_waiting_entry(scene: &Scene, wake_obj: &Value) -> (i64, V
     });
 
     let dsh_stop = json!({
-        "hook": "turn-end",
+        "hook": "agent/turn-stopping",
         "dsh_event": "agent/turn-stopping",
         "session_id": "sa-qa",
         "cwd": dir_a,
@@ -292,7 +292,7 @@ fn setup_idle_dsh_with_waiting_entry(scene: &Scene, wake_obj: &Value) -> (i64, V
     });
     assert!(
         scene
-            .host_hook("dsh", "turn-end", &dsh_stop)
+            .host_hook("dsh", "agent/turn-stopping", &dsh_stop)
             .status
             .success()
     );
@@ -318,14 +318,14 @@ fn queue_alarm_never_blocks_or_wakes_idle_session_and_surfaces_on_next_activity(
     assert_eq!(wakes.finish(), 0);
 
     // TurnEnd still never blocks on queue alarms.
-    let stop_out2 = scene.host_hook("dsh", "turn-end", &dsh_stop);
+    let stop_out2 = scene.host_hook("dsh", "agent/turn-stopping", &dsh_stop);
     assert!(
         stop_out2.status.success() && String::from_utf8_lossy(&stop_out2.stdout).trim().is_empty()
     );
 
     // Next edit to `f.txt` refreshes `queue_alarms` from `status --json` and delivers the note.
     scene.write("a", "f.txt", "one\ntwo-a2\nthree\n");
-    let edit_out = scene.host_hook("dsh", "after-tool", &dsh_edit);
+    let edit_out = scene.host_hook("dsh", "tools/post-execute", &dsh_edit);
     let edit_json: Value = serde_json::from_slice(&edit_out.stdout).unwrap();
     let said = edit_json["text"].as_str().unwrap_or("");
     assert!(

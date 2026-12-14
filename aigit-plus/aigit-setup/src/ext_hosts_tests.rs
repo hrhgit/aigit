@@ -26,16 +26,22 @@ fn host(id: &str, items: Vec<Value>) -> Value {
 }
 
 #[test]
-fn ids_follow_the_protocol_and_skip_builtin_names() {
+fn ids_follow_the_extension_host_protocol_including_former_builtins() {
     assert!(validate_id("demo").is_ok());
     assert!(validate_id("claude").is_ok());
     assert!(validate_id("codex").is_ok());
+    assert!(validate_id("agy").is_ok());
+    assert!(validate_id("dsh").is_ok());
     assert!(validate_id("a1-b").is_ok());
     assert!(validate_id(&format!("a{}", "b".repeat(47))).is_ok());
-    for bad in ["", "Demo", "1a", "-a", "a_b", "a.b", "agy", "dsh"] {
+    for bad in ["", "Demo", "1a", "-a", "a_b", "a.b"] {
         assert!(validate_id(bad).is_err(), "{bad}");
     }
     assert!(validate_id(&format!("a{}", "b".repeat(48))).is_err());
+
+    let error = check_requested(&Registry::default(), "dsh").unwrap_err();
+    assert_eq!(error.code, "host_not_registered");
+    assert!(error.message.contains("aigit-agent.host.dsh.path"));
 }
 
 #[test]

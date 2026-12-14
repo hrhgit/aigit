@@ -1,42 +1,60 @@
 # `aigit-agent` 插件包（DeepSeek Harness / `dsh`）
 
-本包按 `dsh` 原生 **Profile 组合包（bundle，`dsh.bundle.patch`）** 封装（npm 包名已统一为
-`aigit-agent`），把 `dsh` 进程内的生命周期事件转交给 `PATH` 上的 `aigit-agent`：
+`dsh` 通过 `dsh.bundle.patch` 加载名为 `aigit-agent` 的 Profile 组合包。组合包监听
+Cordis 事件，按会话串行处理，需决策时启动独立适配器 `aigit-agent-dsh hook <原生事件名>`。
 
-- `agent/created` / `compaction/end` → `aigit-agent hook dsh session-start`
-- `session/disposed` → `aigit-agent hook dsh session-end`
-- `agent/pre-step`（`step == 1`）→ `aigit-agent hook dsh turn-start`
-- `agent/pre-step`（`step > 1`）→ `aigit-agent hook dsh before-model`
-- `tools/pre-execute` → `aigit-agent hook dsh before-tool`（先等下游决策，仅后台或与
-  `aigit-agent hosts --emit-matchers` 对齐的前台占位工具起子进程；同会话串行）
-- `tools/post-execute` → `aigit-agent hook dsh after-tool`
-- `agent/turn-stopping` / 异常 `turn/end` / 未去重 `subagent/end` → `aigit-agent hook dsh turn-end`
+## 原生事件与回复
 
-此外，桥接在本机 `127.0.0.1` 随机端口开一个带随机口令的叫醒入口，供 `aigit-agent`
-在会话闲着时主动开新一轮（装上即可，无需额外配置；仅常驻会话可用）。
+组合包向适配器的标准输入写入一个 JSON 对象后关闭输入，从标准输出读取原生回复。
+命令行事件名、`hook` 和 `dsh_event` 三者相同。例如，第 2 步调用
+`aigit-agent-dsh hook agent/pre-step`，输入中的 `hook` 和 `dsh_event` 都是
+`agent/pre-step`，`step` 为数字 `2`。适配器根据 `step` 判断当前时机。
 
-## 前置要求
+| 原生事件 | 组合包的处理 |
+| --- | --- |
+| `agent/created`、成功的 `compaction/end` | 开始或恢复会话。收到 `context` 时调用 `agent.inject`。 |
+| `agent/pre-step` | 首步有消息时开启本轮，后续步骤在模型调用前转发。将 `context` 追加到 `messages`。 |
+| `tools/pre-execute` | 先等下游决策。按下文规则筛选工具，收到 `deny` 时阻止执行。 |
+| `tools/post-execute` | 发送工具结果摘要，将 `context` 追加到 `additionalContexts`。 |
+| `agent/turn-stopping` | 报告轮末。只有此处收到 `continue` 时能调用 `agent.steer` 续行。 |
+| `turn/end`、`subagent/end` | 补报尚未处理的轮末或子任务结束。父侧代报时，`session_id` 和 `subagent.id` 都是子会话号。 |
+| `session/disposed` | 通知会话结束。 |
 
-- `aigit` 和 `aigit-agent` 在 `PATH` 上（图形界面启动时需重新登录或重启宿主，也可在 profile
-  的 `cordis.patch.yml` 中为 `id: aigit-agent` 配置 `executable`）。
-- 仓库侧按需完成 `aigit setup`（或手动运行 `aigit init` 与 `aigit agent install`）。
-- `dsh`（`>= 0.2.0`，已在 `0.2.2-rc.1` 验证）和 `pnpm` 在 `PATH` 上。
+正常运行时，工具执行前只转发前台占位工具（`bash`、`pwsh`、`terminal_send`、`run_code`、
+`apply_patch`）、整文件写入工具 `write` 和带 `run_in_background: true` 的调用。
+其余调用直接返回下游决策。规则与独立适配器的 `adapters/dsh/src/tools.rs` 对齐。
 
-## 推荐：用 `aigit setup` 自动安装
+原生回复为空表示无需动作。`context` 携带 `text`，`deny` 和 `continue` 携带 `reason`。
+普通调用默认超时 10 秒，三种轮末调用默认超时 630 秒，可用 `timeoutMs` 和
+`turnEndTimeoutMs` 调整。适配器通过 Rust `host-kit` 与 `aigit-agent` 底座交换 host-wire v1
+双向 NDJSON。底座要求回执时，`host-kit` 写出并刷新原生回复后才发送 `written: true`。
 
-在目标仓库根目录运行，`aigit setup --global` 会自动找到 `hosts/dsh/` 并装入
-`aigit-setup.dshProfiles` 指定的 profile（默认 `headless,web`；详情见 `docs/plus/setup.md`）：
+组合包在 `127.0.0.1` 的随机端口提供带随机口令的叫醒入口，供适配器在常驻会话空闲时开启新一轮。
+
+## 安装与配置
+
+准备 Node.js 24 或更高版本、`dsh` 0.2.0 或更高版本和 `pnpm`。让 `PATH` 能找到
+`aigit`、`aigit-agent`、`aigit-agent-dsh` 和 `dsh`。在已接入 `aigit-agent` 的目标仓库运行：
 
 ```sh
-aigit setup --global
+aigit setup --global --host dsh
+aigit setup --global --host dsh --check
 ```
+
+DSH 按用户全局接入。安装程序在仓库本地的 `aigit-agent.host.dsh.path` 登记适配器绝对路径，
+已有登记时复用该路径。组合包优先原样使用 profile 中 `id: aigit-agent` 的 `executable`
+配置，请填与登记值一致的绝对路径。省略时从 DSH 进程的 `PATH` 查找 `aigit-agent-dsh`。
+
+默认安装到 `headless` 和 `web`。仓库本地 Git 配置 `aigit-setup.dshProfiles` 可用逗号分隔或
+重复设置。profile 位于 `$DSH_HOME/profiles/<profile>`，`DSH_HOME` 默认是 `~/.dsh`。
+要安装自建组合包，可将 `AIGIT_AGENT_DSH_PACKAGE` 设为含有 `lib/index.js` 的包目录绝对路径。
 
 ## 手动安装
 
-`dsh` 按 profile 管理插件（默认在 `~/.dsh/profiles/<profile>`）。使用稳定版安装包里的
-`~/.local/aigit/current/hosts/dsh`，对需要接入的 profile 分别运行：
+手动接入时，先在目标仓库登记适配器，再为需要的 profile 添加组合包。以下以稳定版默认安装路径为例。
 
 ```sh
+git config --local aigit-agent.host.dsh.path "$HOME/.local/aigit/current/bin/aigit-agent-dsh"
 dsh plugin --profile headless add ~/.local/aigit/current/hosts/dsh
 dsh plugin --profile web add ~/.local/aigit/current/hosts/dsh
 # 如使用 ACP 或 SDK 模式，按需装入
@@ -57,6 +75,8 @@ dsh --profile headless --dump-config-schema
 
 ## 卸载
 
+在目标仓库运行 `aigit setup --global --host dsh --remove`。手动卸载时逐个指定 profile。
+
 ```sh
 dsh plugin --profile headless remove aigit-agent
 dsh plugin --profile web remove aigit-agent
@@ -66,13 +86,16 @@ dsh plugin --profile web remove aigit-agent
 
 ## 开发、构建与测试
 
-`lib/` 由 `src/*.ts` 经 `tsc` 编译生成并入库（属于生成文件）。修改 `src/*.ts` 后必须
-重新编译同步 `lib/` 并跑桥接单测：
+准备好 `tsc` 和 `@types/node` 后，在本目录运行以下命令。`lib/` 下的 JavaScript 和类型声明
+由 `src/*.ts` 生成，随源码一起交付。
 
 ```sh
 npm run build
 npm test
 ```
+
+`test/spawn.test.mjs` 从 `apply()` 触发各原生事件，利用假适配器核对命令行参数和标准输入，
+覆盖 `agent/pre-step` 的首步与后续步骤、轮末补报和父侧 `subagent/end`。
 
 ## 各前端是否生效
 

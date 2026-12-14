@@ -1,0 +1,18 @@
+[package]
+name = "aigit-host-agy"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aigit-agent-agy"
+path = "src/main.rs"
+
+[dependencies]
+aigit-host-kit = { path = "../../host-kit" }
+aigit-plugin-kit = { path = "../../../aigit-plugin-kit", default-features = false }
+aigit-setup = { path = "../../../aigit-setup" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

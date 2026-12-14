@@ -1,5 +1,7 @@
 //! External host setup through the real agent entry point, in isolated Git repositories.
 
+mod common;
+
 use aigit_agent::extension::{invoke, selected};
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::{RunOut, TestRepo};
@@ -72,8 +74,12 @@ fn setup(repo: &TestRepo, input: Value) -> RunOut {
 }
 
 #[test]
-fn native_hosts_stay_available_even_with_a_colliding_registration() {
+fn packaged_hosts_are_discovered_and_old_hook_route_is_rejected() {
     let repo = repository();
+    let expected = ["claude", "codex", "agy", "dsh"];
+    for (id, program) in common::adapters() {
+        assert!(program.is_file(), "{id}: {}", program.display());
+    }
     let matchers = || {
         repo.exec(
             AGENT,
@@ -84,21 +90,26 @@ fn native_hosts_stay_available_even_with_a_colliding_registration() {
         )
     };
     let before = matchers();
-    assert_eq!(before.code, 0);
-    register(&repo, "dsh", &repo.root.join("gone"));
+    assert_eq!(before.code, 0, "{before:?}");
     let out = repo.exec(AGENT, &repo.repo, &["hosts", "--json"], &[], None);
     assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(out.json, json!({"ok":true,"hosts":["agy","dsh"]}));
-    assert_eq!(before.out, matchers().out);
+    assert_eq!(out.json, json!({"ok":true,"hosts":expected}));
+
+    register(&repo, "dsh", &repo.root.join("gone"));
+    assert_eq!(matchers().out, before.out);
+    let listed_again = repo.exec(AGENT, &repo.repo, &["hosts", "--json"], &[], None);
+    assert_eq!(listed_again.json, out.json);
+
     let hook = repo.exec(
         AGENT,
         &repo.repo,
-        &["hook", "dsh", "before-tool"],
+        &["hook", "dsh", "tools/pre-execute"],
         &[],
-        Some(br#"{"hook":"before-tool","tool_name":"read","tool_input":{}}"#),
+        Some(br#"{"hook":"tools/pre-execute","dsh_event":"tools/pre-execute","tool_name":"read","tool_input":{}}"#),
     );
-    assert_eq!(hook.code, 0, "{hook:?}");
-    assert!(hook.out.is_empty() && hook.err.is_empty());
+    assert_eq!(hook.code, 2, "{hook:?}");
+    assert!(hook.out.is_empty(), "{hook:?}");
+    assert!(hook.err.contains("hook 已迁入各宿主适配器"), "{hook:?}");
 }
 
 #[test]
@@ -187,6 +198,26 @@ fn one_batch_per_step_preserves_directories_and_removes_only_the_selected_host()
 }
 
 #[test]
+fn former_builtin_host_names_are_valid_extension_ids() {
+    let repo = repository();
+    let req = request(&repo, "plan", &["agy", "dsh"]);
+    let agy = adapter(&repo, "agy");
+    let dsh = adapter(&repo, "dsh");
+    script(&agy, 0, "", &reply(&req, "agy", false, true));
+    script(&dsh, 0, "", &reply(&req, "dsh", false, true));
+
+    let out = setup(&repo, req);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.json["hosts"].as_array().unwrap().len(), 2, "{out:?}");
+    assert_eq!(out.json["hosts"][0]["id"], "agy");
+    assert_eq!(out.json["hosts"][0]["ok"], true);
+    assert_eq!(out.json["hosts"][1]["id"], "dsh");
+    assert_eq!(out.json["hosts"][1]["ok"], true);
+    assert_eq!(recorded(&agy, 0)["op"], "plan");
+    assert_eq!(recorded(&dsh, 0)["op"], "plan");
+}
+
+#[test]
 fn invalid_registration_is_isolated_and_never_falls_back_to_path() {
     let repo = repository();
     let good = adapter(&repo, "good");
@@ -195,7 +226,7 @@ fn invalid_registration_is_isolated_and_never_falls_back_to_path() {
     fs::remove_file(missing).unwrap();
     let duplicate = adapter(&repo, "duplicate");
     register(&repo, "duplicate", &duplicate);
-    for id in ["agy", "-bad", "_bad", "dsh", "Bad", "7wrong", "two.words"] {
+    for id in ["-bad", "_bad", "Bad", "7wrong", "two.words"] {
         register(&repo, id, &good);
     }
     register(&repo, "relative", Path::new("aigit-agent-good"));
@@ -205,7 +236,7 @@ fn invalid_registration_is_isolated_and_never_falls_back_to_path() {
     let out = setup(&repo, req);
     assert_ne!(out.code, 0);
     let hosts = out.json["hosts"].as_array().unwrap();
-    assert_eq!(hosts.len(), 11, "{out:?}");
+    assert_eq!(hosts.len(), 9, "{out:?}");
     for host in hosts {
         assert_eq!(host["ok"], host["id"] == "good", "{host}");
         assert_ne!(host["id"], "outside");

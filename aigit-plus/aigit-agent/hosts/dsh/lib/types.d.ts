@@ -1,5 +1,5 @@
 export interface AigitDshConfig {
-    /** Path or name of the aigit-agent executable; defaults to `aigit-agent` on PATH. */
+    /** Use the configured DSH adapter path verbatim. Defaults to `aigit-agent-dsh` on PATH. */
     executable?: string;
     /** Timeout in milliseconds for ordinary hooks; defaults to 10000. */
     timeoutMs?: number;

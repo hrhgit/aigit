@@ -116,10 +116,10 @@ fn with_wake(mut payload: Value, wake: Option<(u16, &str)>) -> Value {
 fn dsh_session_start(scene: &Scene, dir: &str, session: &str, wake: Option<(u16, &str)>) -> Value {
     dsh_hook(
         scene,
-        "session-start",
+        "agent/created",
         &with_wake(
             json!({
-                "hook": "session-start",
+                "hook": "agent/created",
                 "dsh_event": "agent/created",
                 "session_id": session,
                 "cwd": scene.dir(dir),
@@ -141,10 +141,10 @@ fn dsh_edit(
     let path = scene.write(dir, file, text);
     dsh_hook(
         scene,
-        "after-tool",
+        "tools/post-execute",
         &with_wake(
             json!({
-                "hook": "after-tool",
+                "hook": "tools/post-execute",
                 "dsh_event": "tools/post-execute",
                 "session_id": session,
                 "cwd": scene.dir(dir),
@@ -168,10 +168,10 @@ fn dsh_stop(
 ) -> Value {
     dsh_hook(
         scene,
-        "turn-end",
+        "agent/turn-stopping",
         &with_wake(
             json!({
-                "hook": "turn-end",
+                "hook": "agent/turn-stopping",
                 "dsh_event": "agent/turn-stopping",
                 "session_id": session,
                 "cwd": scene.dir(dir),
@@ -389,15 +389,18 @@ fn busy_dsh_session_does_not_connect() {
     assert!(scene.agent_status("a")["idle"].is_u64());
     dsh_hook(
         &scene,
-        "before-model",
+        "agent/pre-step",
         &with_wake(
             json!({
-                "hook": "before-model",
+                "hook": "agent/pre-step",
                 "dsh_event": "agent/pre-step",
                 "session_id": "session-child",
                 "cwd": scene.dir("a"),
                 "origin": "subagent",
-                "subagent": {"id": "session-child", "kind": "reviewer", "parent_is_root": true},
+                "subagent": {
+                    "id": "session-child", "kind": "reviewer",
+                    "parent_is_root": true, "root_session": "session-busy"
+                },
                 "turn": 1,
                 "step": 2,
             }),
@@ -442,14 +445,13 @@ fn e2e_dsh_js_bridge_woken_by_aigit_agent_tell() {
     let script_path = scene.root.join("test-wake-e2e.mjs");
     let work_dir = scene.dir("a");
     let aigit_exe = bin_dir().join("aigit");
-    let agent_exe = env!("CARGO_BIN_EXE_aigit-agent");
 
     let script = r#"
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 
-const [pluginPath, agentExe, aigitExe, workDir] = process.argv.slice(2)
+const [pluginPath, dshExe, aigitExe, workDir] = process.argv.slice(2)
 const plugin = await import(pathToFileURL(pluginPath).href)
 
 const handlers = new Map()
@@ -468,7 +470,7 @@ const ctx = {
     return undefined
   },
 }
-plugin.apply(ctx, { executable: agentExe })
+plugin.apply(ctx, { executable: dshExe })
 
 const followups = []
 const session = { id: 'session-e2e-wake', header: { cwd: workDir }, seq: 0, eventAt() { return undefined } }
@@ -517,7 +519,7 @@ assert.equal(followups[0].content[0].text, 'aigit 转交：aigit-test：从真�
     let mut cmd = Command::new("node");
     cmd.arg(&script_path)
         .arg(&plugin_module)
-        .arg(agent_exe)
+        .arg(common::dsh_bin())
         .arg(&aigit_exe)
         .arg(&work_dir);
     scene.env(&mut cmd);
@@ -529,6 +531,13 @@ assert.equal(followups[0].content[0].text, 'aigit 转交：aigit-test：从真�
         String::from_utf8_lossy(&out.stderr)
     );
 
+    let session = &scene.state("a")["session"];
+    assert_eq!(session["host"], "dsh");
+    assert_eq!(session["id"], "session-e2e-wake");
+    assert_eq!(
+        session["binding"]["program"],
+        common::dsh_bin().to_str().unwrap()
+    );
     let st = scene.agent_status("a");
     assert_eq!(st["woken"]["ok"], true, "{st}");
     assert!(st["idle"].is_null(), "{st}");

@@ -304,15 +304,15 @@ fn dsh_write_and_apply_patch_add_block_unread_caught_up_and_allow_after_read() {
     hook_json(
         &scene,
         "dsh",
-        "session-start",
-        &json!({"hook": "session-start", "session_id": sess, "cwd": a}),
+        "agent/created",
+        &json!({"hook": "agent/created", "session_id": sess, "cwd": a}),
     );
     hook_json(
         &scene,
         "dsh",
-        "after-tool",
+        "tools/post-execute",
         &json!({
-            "hook": "after-tool",
+            "hook": "tools/post-execute",
             "session_id": sess,
             "cwd": a,
             "tool_name": "read",
@@ -326,26 +326,26 @@ fn dsh_write_and_apply_patch_add_block_unread_caught_up_and_allow_after_read() {
     wait_caught_up(&scene, "a", "f.txt", "one\nfrom b dsh\nthree\n");
 
     let pre_write = json!({
-        "hook": "before-tool",
+        "hook": "tools/pre-execute",
         "session_id": sess,
         "cwd": a,
         "tool_name": "write",
         "call_id": "w1",
         "tool_input": {"file_path": a.join("f.txt"), "content": "stale\n"},
     });
-    let denied = hook_json(&scene, "dsh", "before-tool", &pre_write);
+    let denied = hook_json(&scene, "dsh", "tools/pre-execute", &pre_write);
     assert_eq!(denied["action"], "deny", "{denied}");
     assert_block_reason(denied["reason"].as_str().unwrap_or(""), "f.txt", "第 2 行");
 
     let pre_patch_add = json!({
-        "hook": "before-tool",
+        "hook": "tools/pre-execute",
         "session_id": sess,
         "cwd": a,
         "tool_name": "apply_patch",
         "call_id": "p1",
         "tool_input": {"patch": "*** Begin Patch\n*** Add File: f.txt\n+stale\n*** End Patch\n"},
     });
-    let denied_patch = hook_json(&scene, "dsh", "before-tool", &pre_patch_add);
+    let denied_patch = hook_json(&scene, "dsh", "tools/pre-execute", &pre_patch_add);
     assert_eq!(denied_patch["action"], "deny", "{denied_patch}");
     assert_block_reason(
         denied_patch["reason"].as_str().unwrap_or(""),
@@ -355,7 +355,7 @@ fn dsh_write_and_apply_patch_add_block_unread_caught_up_and_allow_after_read() {
     assert!(!kernel_holds(&scene, "a"));
 
     let pre_new = json!({
-        "hook": "before-tool",
+        "hook": "tools/pre-execute",
         "session_id": sess,
         "cwd": a,
         "tool_name": "write",
@@ -363,16 +363,16 @@ fn dsh_write_and_apply_patch_add_block_unread_caught_up_and_allow_after_read() {
         "tool_input": {"file_path": a.join("new_dsh.txt"), "content": "fresh\n"},
     });
     assert_eq!(
-        hook_json(&scene, "dsh", "before-tool", &pre_new),
+        hook_json(&scene, "dsh", "tools/pre-execute", &pre_new),
         Value::Null
     );
 
     hook_json(
         &scene,
         "dsh",
-        "after-tool",
+        "tools/post-execute",
         &json!({
-            "hook": "after-tool",
+            "hook": "tools/post-execute",
             "session_id": sess,
             "cwd": a,
             "tool_name": "read",
@@ -382,7 +382,7 @@ fn dsh_write_and_apply_patch_add_block_unread_caught_up_and_allow_after_read() {
         }),
     );
     assert_eq!(
-        hook_json(&scene, "dsh", "before-tool", &pre_write),
+        hook_json(&scene, "dsh", "tools/pre-execute", &pre_write),
         Value::Null
     );
 }

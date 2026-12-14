@@ -4,7 +4,7 @@
 mod common;
 
 use aigit_agent::contract::Host;
-use aigit_agent::hosts::dsh::Dsh;
+use aigit_host_dsh::Dsh;
 use common::{Scene, Sub, alarm_kinds, base, post_tool, tell, undelivered};
 use serde_json::{Value, json};
 use std::fs;
@@ -111,7 +111,7 @@ fn agy_swarm_and_dsh_standalone_subagents_land_at_turn_end() {
     let dir_d = scene.dir("d");
     scene.write("d", "dsh_sub.rs", "pub fn from_dsh_sub() {}\n");
     let dsh_after = json!({
-        "hook": "after-tool",
+        "hook": "tools/post-execute",
         "dsh_event": "tools/post-execute",
         "session_id": "dsh-sub-1",
         "cwd": dir_d,
@@ -122,12 +122,12 @@ fn agy_swarm_and_dsh_standalone_subagents_land_at_turn_end() {
     });
     assert!(
         scene
-            .host_hook("dsh", "after-tool", &dsh_after)
+            .host_hook("dsh", "tools/post-execute", &dsh_after)
             .status
             .success()
     );
     let dsh_stop = json!({
-        "hook": "turn-end",
+        "hook": "agent/turn-stopping",
         "dsh_event": "agent/turn-stopping",
         "session_id": "dsh-sub-1",
         "cwd": dir_d,
@@ -139,7 +139,7 @@ fn agy_swarm_and_dsh_standalone_subagents_land_at_turn_end() {
     });
     assert!(
         scene
-            .host_hook("dsh", "turn-end", &dsh_stop)
+            .host_hook("dsh", "agent/turn-stopping", &dsh_stop)
             .status
             .success()
     );
@@ -292,9 +292,9 @@ fn failed_subagent_hands_todo_up_without_due_interruption_to_superior() {
 fn subagent_with_active_background_work_stays_open_across_dsh_and_claude() {
     let dsh_bg = Dsh
         .parse(
-            Some("turn-end"),
+            Some("agent/turn-stopping"),
             &json!({
-                "hook": "turn-end",
+                "hook": "agent/turn-stopping",
                 "dsh_event": "agent/turn-stopping",
                 "session_id": "sub-1",
                 "subagent": {"id": "sub-1", "parent_is_root": true},

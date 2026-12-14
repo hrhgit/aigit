@@ -235,8 +235,9 @@ fn check_visitor_warning(actor: &str, root: &str) {
 
 #[test]
 fn unknown_lineage_is_cached_and_dsh_missing_depth_uses_main_parent() {
-    let scene = Scene::new("lineage-cache-dsh", &["a"]);
+    let scene = Scene::new("lineage-cache-dsh", &["a", "b"]);
     let dir_a = scene.dir("a");
+    let dir_b = scene.dir("b");
     assert!(
         scene
             .host_hook(
@@ -271,17 +272,27 @@ fn unknown_lineage_is_cached_and_dsh_missing_depth_uses_main_parent() {
 
     // 2. dsh subagent without `delegationDepth` (and no parent) registers `parent: ""` (MAIN),
     //    NOT the main session id.
+    assert!(
+        scene
+            .host_hook(
+                "dsh",
+                "agent/created",
+                &json!({"cwd": dir_b, "session_id": "root-conv"})
+            )
+            .status
+            .success()
+    );
     let dsh_sub = json!({
-        "cwd": dir_a,
+        "cwd": dir_b,
         "session_id": "root-conv",
         "subagent": {"id": "dsh-sub-1"},
         "tool_name": "read_file",
-        "tool_input": {"path": PathBuf::from(&dir_a).join("f.txt")},
+        "tool_input": {"path": PathBuf::from(&dir_b).join("f.txt")},
         "tool_result": {"is_error": false}
     });
-    let out = scene.host_hook("dsh", "after-tool", &dsh_sub);
+    let out = scene.host_hook("dsh", "tools/post-execute", &dsh_sub);
     assert!(out.status.success(), "{out:?}");
-    let dsh_entry = &scene.state("a")["session"]["agents"]["dsh-sub-1"];
+    let dsh_entry = &scene.state("b")["session"]["agents"]["dsh-sub-1"];
     assert_eq!(
         dsh_entry["parent"], "",
         "dsh missing delegationDepth must set parent to MAIN (\"\"), not session id: {dsh_entry}"

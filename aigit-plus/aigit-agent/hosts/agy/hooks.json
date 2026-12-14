@@ -3,13 +3,13 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "aigit-agent hook agy SessionStart"
+        "command": "aigit-agent-agy hook SessionStart"
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "aigit-agent hook agy PreInvocation"
+        "command": "aigit-agent-agy hook PreInvocation"
       }
     ],
     "PreToolUse": [
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook agy PreToolUse"
+            "command": "aigit-agent-agy hook PreToolUse"
           }
         ]
       }
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook agy PostToolUse"
+            "command": "aigit-agent-agy hook PostToolUse"
           }
         ]
       }
@@ -37,7 +37,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "aigit-agent hook agy Stop",
+        "command": "aigit-agent-agy hook Stop",
         "timeout": 630
       }
     ]

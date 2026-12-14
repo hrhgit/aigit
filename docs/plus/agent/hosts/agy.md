@@ -1,7 +1,7 @@
 # Antigravity（`agy`）适配记录
 
 本文记录 `aigit-agent` 对 Google Antigravity（实测基线 `agy 1.5.25`，兼容 `1.5.21`–`1.5.25`）
-的协议细节。四家统一对照（回话能力、前端支持、安装与子 agent 汇总）见 [README.md](README.md)。
+的协议细节。`agy` 已迁出为独立宿主子插件程序 `aigit-agent-agy`（宿主名 `agy`，经 `host-wire` v1 与底座通信，见 [adapters/agy/README.md](../../../../aigit-plus/aigit-agent/adapters/agy/README.md) 与 [hosts/agy/README.md](../../../../aigit-plus/aigit-agent/hosts/agy/README.md)）。四家统一对照见 [README.md](README.md)。
 
 ## 子 agent 实测事实
 
@@ -36,7 +36,7 @@
 
 ## 1. 原生 hook 与协议要点
 
-`hooks.json` 放在插件包根目录（顶层组名 `"aigit"`），登记 5 种事件：
+`hooks.json` 放在插件包根目录（顶层组名 `"aigit"`），登记 5 种事件，每类事件只保留一个生效入口（模板为 `aigit-agent-agy hook <事件>`，装入时替换为已登记的绝对路径）：
 
 | 事件 | 触发时机 | 特有字段 | 返回 JSON（退出码恒 `0`） |
 |---|---|---|---|
@@ -76,7 +76,7 @@
     `swarm(action == "add")`）报 `background = None`，跨过 `PreInvocation` 未闭合即升格为
     后台占位；`run_command` 与 `schedule` 填 `task_id = <conversationId>/task-<stepIdx>`，
     供 `manage_task` 译成的 `Moment::TaskUpdate` 精确释放。
-  - `PreToolUse` 过滤 `matcher` 由 `aigit-agent hosts --emit-matchers` 与 `ToolHoldSpec` 对齐
+  - `PreToolUse` 过滤 `matcher` 由 `aigit_host_agy::pre_tool_matcher()` 与 `ToolHoldSpec` 对齐
     （含整文件覆写工具 `write_file`、`write_to_file`；`write_file` 带 `Append: true` 不算整文件覆写）。
   - `PostToolUse` 先看 `error`（非空即 `ok = Some(false), background = Some(false)`）；
     `run_command` 仅从 `result` 头部扫描退出码与 `Duration:`，不读命令输出正文；

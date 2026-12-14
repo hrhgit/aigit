@@ -6,17 +6,15 @@ use crate::exclude;
 use crate::ext_hosts;
 use crate::ext_hosts_steps;
 use crate::generated;
-use crate::hosts::{self, HostInspection};
 use crate::multi;
 use crate::on_event;
 use crate::owned;
 use crate::owned_step;
 use crate::plugins;
-use crate::remove_hosts::add_host_remove_steps;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus};
 use crate::{Error, Result, err};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// `aigit setup --remove` 的参数。
 pub struct RemoveOpts {
@@ -34,12 +32,6 @@ pub struct RemoveOpts {
 }
 
 pub(crate) enum RemoveAction {
-    Host {
-        insp: Box<HostInspection>,
-        target_dir: Option<PathBuf>,
-        global: bool,
-    },
-    OrphanAgyProject(PathBuf),
     RefreshOwned(Vec<PathBuf>),
     RemoveExclude,
     UnregisterDirHook,
@@ -161,16 +153,15 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
 /// uninstall, while the agent and its registration are still available.
 pub(crate) fn agent_removal(
     ctx: &RepoContext,
-    cfg: &ResolvedConfig,
     global: bool,
     dry_run: bool,
 ) -> Result<Vec<PlannedRemove>> {
     let git = ctx.git.as_ref().expect("checked above");
     let mut steps = Vec::new();
-    let dirs = add_host_remove_steps(ctx, cfg, global, &mut steps);
+    let dirs = repo::list_workdirs(ctx);
     // 跳过来源不明的宿主时，不会经过宿主自己的卸载收尾。
     // 先撤销失效的归属记录，保留原配置。
-    if let Some(record) = owned_step::plan_record(&dirs, false)
+    if let Some(record) = owned_step::plan_record(&dirs)
         && record.status == StepStatus::Planned
     {
         steps.insert(
@@ -185,8 +176,7 @@ pub(crate) fn agent_removal(
     if global && !dirs.is_empty() {
         let registry = aigit_host_kit::Registry::read(git.command())?;
         for host in aigit_host_kit::Bundled::ALL {
-            if host.adapter().is_some()
-                && host.supports_project()
+            if host.supports_project()
                 && registry.ids().iter().any(|id| id == host.as_str())
                 && let Some(mut ext) = ext_hosts_steps::plan_step(
                     ctx,
@@ -238,7 +228,7 @@ fn build_remove_plan(
 
     // 1. 撤宿主 hook、info/exclude 与 setup 自身事件登记，并只读报告保留的旧版 aigit-setup.generated。
     if touches_agent {
-        steps.extend(agent_removal(ctx, cfg, opts.global, opts.dry_run)?);
+        steps.extend(agent_removal(ctx, opts.global, opts.dry_run)?);
     } else if !partial {
         if !ctx.bare
             && let Some(step) = make_generated_report_step(git)?
@@ -268,7 +258,7 @@ fn build_remove_plan(
         steps.push(make_plugin_remove_step(ctx, plugin, installed)?);
     }
 
-    // 3. 清除 aigit-setup.* 本地配置（未指定局部 --only/--skip 时）。
+    // 3. 整套卸载只清除角色和插件选择。
     if !partial {
         let has_saved = saved.role.is_some()
             || saved.only.is_some()
@@ -283,14 +273,14 @@ fn build_remove_plan(
             } else {
                 StepStatus::Skip
             },
-            "git config --local --remove-section aigit-setup",
+            "清除本仓库的 aigit-setup.role、only、skip 和 plugins",
         )
         .with_affects(if has_saved {
-            vec![".git/config (aigit-setup.*)".into()]
+            vec![".git/config (aigit-setup.role, only, skip, plugins)".into()]
         } else {
             Vec::new()
         })
-        .with_note((!has_saved).then(|| "没有 aigit-setup.* 配置，跳过".into()));
+        .with_note((!has_saved).then(|| "没有保存的角色和插件选择，跳过".into()));
         steps.push(PlannedRemove {
             record: rec,
             action: has_saved.then_some(RemoveAction::ClearConfig),
@@ -487,39 +477,13 @@ fn make_purge_step(ctx: &RepoContext, initialized: bool, purge: bool) -> Planned
     }
 }
 
-/// 撤项目级宿主时动到的工作目录（撤完后据此报出留下的文件）。
-fn removed_project_dir(ctx: &RepoContext, action: &RemoveAction) -> Option<PathBuf> {
-    match action {
-        RemoveAction::Host {
-            insp, target_dir, ..
-        } if insp.host.supports_project() => target_dir
-            .clone()
-            .or_else(|| ctx.project_dir().map(PathBuf::from)),
-        RemoveAction::OrphanAgyProject(root) => Some(root.clone()),
-        _ => None,
-    }
-}
-
 /// 撤完宿主后这个目录里还留着、没有本程序创建依据的宿主文件（只列路径和原因）。
-fn leftover_note(dir: &Path) -> Option<String> {
-    let claims = owned::compute(dir);
-    owned_step::unclaimed_note(&[dir.to_path_buf()], &[claims])
+fn leftover_note(dirs: &[PathBuf]) -> Option<String> {
+    let claims: Vec<_> = dirs.iter().map(|dir| owned::compute(dir)).collect();
+    owned_step::unclaimed_note(dirs, &claims)
 }
 
 pub(crate) fn execute(
-    ctx: &RepoContext,
-    action: RemoveAction,
-    rec: &mut StepRecord,
-) -> std::result::Result<bool, (Error, Option<String>)> {
-    let project_dir = removed_project_dir(ctx, &action);
-    let changed = execute_one(ctx, action, rec)?;
-    if let Some(note) = project_dir.and_then(|d| leftover_note(&d)) {
-        rec.note = Some(note);
-    }
-    Ok(changed)
-}
-
-fn execute_one(
     ctx: &RepoContext,
     action: RemoveAction,
     rec: &mut StepRecord,
@@ -529,24 +493,6 @@ fn execute_one(
         .as_ref()
         .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
     match action {
-        RemoveAction::Host {
-            insp,
-            target_dir,
-            global,
-        } => {
-            let name = insp.host.as_str();
-            let dir = target_dir.as_deref().or(ctx.project_dir());
-            let cwd = dir.unwrap_or_else(|| ctx.aigit_cwd());
-            hosts::remove_host(&insp, dir, cwd, global).map_err(|e| {
-                (
-                    e,
-                    Some(format!("请检查 {name} CLI 后重跑 aigit setup --remove")),
-                )
-            })
-        }
-        RemoveAction::OrphanAgyProject(root) => {
-            hosts::remove_orphan_agy_project(&root).map_err(|e| (e, None))
-        }
         RemoveAction::RefreshOwned(dirs) => owned_step::run(&dirs)
             .map(|(changed, note)| {
                 rec.note = note;
@@ -574,7 +520,16 @@ fn execute_one(
         RemoveAction::ClearConfig => config::clear(git).map_err(|e| (e, None)),
         RemoveAction::PurgeCenter => repo::purge_center(git).map_err(|e| (e, None)),
         RemoveAction::ExtraHosts(call) => {
-            ext_hosts_steps::execute(&call, ctx, rec).map(|(changed, _)| changed)
+            let (changed, _) = ext_hosts_steps::execute(&call, ctx, rec)?;
+            if call.scope == ext_hosts::Scope::Project
+                && let Some(note) = leftover_note(&call.dirs)
+            {
+                rec.note = Some(match rec.note.take() {
+                    Some(detail) => format!("{detail}；{note}"),
+                    None => note,
+                });
+            }
+            Ok(changed)
         }
     }
 }

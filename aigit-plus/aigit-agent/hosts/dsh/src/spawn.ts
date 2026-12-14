@@ -74,18 +74,23 @@ export function spawnHookDetailed(
   signal?: AbortSignal,
 ): Promise<HookOutcome> {
   if (signal?.aborted) return Promise.resolve({ reply: NOTHING, ok: false })
-  const executable = config.executable ?? 'aigit-agent'
+  const executable = config.executable ?? 'aigit-agent-dsh'
   const limitMs =
     hook === 'turn-end'
       ? (config.turnEndTimeoutMs ?? DEFAULT_TURN_END_TIMEOUT_MS)
       : (config.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  const nativeEvent = payload.dsh_event
+  if (typeof nativeEvent !== 'string' || nativeEvent.length === 0) {
+    console.error(`[aigit-agent] ${hook}: missing native dsh_event`)
+    return Promise.resolve({ reply: NOTHING, ok: false })
+  }
   const spawnCwd = typeof cwd === 'string' && cwd.length > 0 && existsSync(cwd) ? cwd : undefined
   const detached = process.platform !== 'win32'
 
   return new Promise<HookOutcome>(done => {
     let child
     try {
-      child = spawn(executable, ['hook', 'dsh', hook], {
+      child = spawn(executable, ['hook', nativeEvent], {
         ...(spawnCwd ? { cwd: spawnCwd } : {}),
         detached,
         windowsHide: true,

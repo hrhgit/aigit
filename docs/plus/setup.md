@@ -54,12 +54,11 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 发现 `codex` 后，`aigit setup --global --host codex` 通过 `aigit-agent-codex` 安装用户级市场和插件。已全局安装时，在别的仓库运行项目级 `aigit setup` 即可核对并补登记。全局安装后须在 Codex 审阅和信任八个 hook。详见[Codex 安装说明](../../aigit-plus/aigit-agent/hosts/codex/README.md)。
 
-`agy` 和 `dsh` 使用内置入口，按以下顺序查找宿主插件包 `hosts/<家>/`。
+发现 `agy` 后，安装程序选择同目录的 `aigit-agent-agy`，实装登记 `aigit-agent.host.agy.path` 并按登记路径渲染五条 hook 命令（支持项目级与 `--global`），见[Antigravity 安装说明](../../aigit-plus/aigit-agent/hosts/agy/README.md)。
 
-1. 当前程序所在发行包的 `../hosts/<家>/`。通过 `current/bin` 启动且安装根目录指向同一份发行包时，传给宿主的包路径保留 `current`，便于升级和退回。只链接了一个可执行文件时，以实际程序所在的发行包为准。
-2. 源码仓库里的 `aigit-plus/aigit-agent/hosts/<家>/`。
+发现 `dsh` 后，`aigit setup --global --host dsh`（或 `aigit setup --global`）选择同目录的 `aigit-agent-dsh`，登记 `aigit-agent.host.dsh.path` 并按 `aigit-setup.dshProfiles`（默认 `headless,web`）安装 profile bundle（按 `AIGIT_AGENT_DSH_PACKAGE`、程序同级 `../hosts/dsh`、源码 `hosts/dsh` 顺序找包）。已全局安装时，在别的仓库运行项目级 `aigit setup` 即可只读核对并补登记，见[DSH 安装说明](../../aigit-plus/aigit-agent/hosts/dsh/README.md)与[dsh 适配器说明](agent/hosts/dsh/README.md)。
 
-两处都找不到且需要安装该宿主时，停下报错并列出已查找路径。Claude Code、Codex 与用户另行登记的宿主均由底座 `aigit-agent host setup` 批量接入，见[额外宿主](setup-extra-hosts.md)。**默认只启用本仓库的 hook**。Claude Code 还可能在用户目录登记本地市场。
+四家随包宿主（Claude Code、Codex、Antigravity、`dsh`）与用户另行登记的额外宿主均不再走内置入口，统一由底座 `aigit-agent host setup` 批量接入（找不到同目录随包程序时报 `host_package_not_found`），见[额外宿主](setup-extra-hosts.md)。**默认只启用本仓库的 hook**。Claude Code 还可能在用户目录登记本地市场。
 
 `--check --json` 的 `hosts[].scope` 沿用本次检查的判断。`active_scopes` 列出探测到的启用范围，可能包括 `project`、`local` 和 `global`。多目录检查时顶层取并集，各目录看 `dirs[].active_scopes`。没探测到启用范围时省略该字段。多个范围同时启用并不能证明客户端执行了几次 hook。
 
@@ -76,7 +75,7 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 | `claude` | `claude plugin install aigit-agent --marketplace <包> --scope project`（市场名 `aigit`，写入 `.claude/settings.json`） | `--scope user`（写入 `~/.claude/settings.json`） |
 | `agy` | 复制插件包到 `.agents/plugins/aigit-agent/`（只比对随包文件，额外文件不触发更新。包内文件缺失、内容不同或被换成软链接时检查不通过；挡在包内路径上又不能证明归属的文件先挪到 `<数据目录>/setup/backup/`，包里没有的文件原样留下） | `agy plugin install <包>`（写入 `~/.gemini/config/plugins/aigit-agent/`） |
 | `codex` | 已全局装好时补仓库登记，否则提示 `--global` | `codex plugin marketplace add <包>` + `codex plugin add aigit-agent@aigit`（装后需在 `/hooks` 信任） |
-| `dsh` | 跳过并提示（dsh 插件按 `$DSH_HOME/profiles/<profile>` 全局管理） | 对 `aigit-setup.dshProfiles`（默认 `headless,web`）逐个运行 `dsh plugin --profile <name> add <包>` |
+| `dsh` | 已全局装好时补仓库登记，否则提示 `--global`（按 `$DSH_HOME/profiles/<profile>` 全局管理） | 经 `aigit-agent-dsh` 对 `aigit-setup.dshProfiles`（默认 `headless,web`）逐个运行 `dsh plugin --profile <name> add <包>` |
 
 围绕多工作目录的三件事：
 
@@ -136,7 +135,7 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 | `aigit setup --dry-run [--remote <远端>]` | 只读预览计划与影响文件（含 `git remote add`、写机器名、`multi install`），前置条件不满足时标 `blocked` 并退出 1 |
 | `aigit setup --check` | 只读检查中心、插件（接了多机时含 `multi`）、事件登记、各工作目录宿主 hook 与版本一致性 |
 | `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心 |
-| `aigit setup --host <id> [--dry-run\|--check\|--remove] [--global]` | 只接入、预演、检查或移除这一家额外宿主的原生 hook，不碰别的宿主、插件和中心（见 [额外宿主](setup-extra-hosts.md)） |
+| `aigit setup --host <id> [--dry-run\|--check\|--remove] [--global]` | 只接入、预演、检查或移除这一家宿主的原生 hook（随包四家与额外宿主均适用），不碰别的宿主、插件和中心（见 [额外宿主](setup-extra-hosts.md)） |
 | `aigit setup status [--json]` | 只读报告 `setup` 的 `installed`、`registration`、`alarms`、`held` |
 | `aigit setup --version [--json]` | 打印版本号（`--json` 输出 `{"name","version","commit","dirty"}`） |
 
@@ -155,17 +154,17 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
   `dir`、`path`、`why`：`unrecorded`（没有本程序创建它的记录）/ `changed`（装好后改过）/ `not_file`
   （软链接或路径经过软链接）/ `other_owner`（别的生成者记的），只提示不算失败）、`host_summary`、
   `notices`（有记住的筛选时另带 `only`/`skip`）。
-- 有额外宿主时多一步 `extra-hosts`（带 `extra_hosts[]` 逐家结果），`--check` 的 `hosts[]` 里每家多带 `external: true`；没有登记时都不出现。
+- 有已登记宿主或探测到随包适配程序时包含一步 `extra-hosts`（带 `extra_hosts[]` 逐家结果），`--check` 的 `hosts[]` 列出随包与额外登记的宿主（各家均带 `external: true`）；没有登记且无随包候选时不出现 `extra-hosts`。
 - `steps[]` 里与文件归属有关的步骤：`exclude`（附注列出要保护的已有文件或保持原规则的原因）、
   `owned`（核对生成物清单、去掉不再相符的条目，附注列出未认领文件）、`generated`（仅在有旧版遗留
-  `aigit-setup.generated` 或 `aigit.generated` 中含宿主路径需报告时出现，始终只读跳过并保留原配置，预演、实跑与 `--remove` 一致）；项目级宿主步骤（`host:*`）
+  `aigit-setup.generated` 或 `aigit.generated` 中含宿主路径需报告时出现，始终只读跳过并保留原配置，预演、实跑与 `--remove` 一致）；项目级宿主卸载步骤（`extra-hosts`）
   附注列出撤完后留下、没有本程序创建依据的宿主文件。
 
 ## 性能（多工作目录）
 
 `aigit setup --check`、重跑 `aigit setup` 和 `--dry-run` 批量检查各工作目录。
 
-- 内置入口经 `hosts::scan_all` 并行探测 `agy` 和 `dsh`。Codex 独立程序直接核对本机配置、市场与缓存。Claude Code 的独立程序一次接收整批目录，自行探测全局列表和各目录设置。安装前后的核对会重新读取状态。
+- 四家随包宿主均经 `aigit-agent host setup` v1 交由各自的独立程序核对本机插件包、市场、profile 与各目录设置。不同宿主可并行装卸。写共享忽略块或生成物清单时，先锁住对应资源，再读取最新内容合并。
 - **复用一次扫描结果**：`--check` 的宿主明细、`aigit.generated` 核查与末尾 `host_summary` 共用同一份扫描结果；`setup` 幂等重跑与 `--dry-run` 不重查宿主，仅当有目录实际执行了宿主安装时才增量刷新改动过的目录。
 - **逐目录并行与只读约束**：`agy` 逐目录检查仅做本地文件比对（0 子进程）；`claude` 命中首次 `plugin list --json` 返回的已登记项目集合且本地 `.claude/settings.json` 启用（无 `settings.local.json` 覆盖）时直接复用，未命中或需要复核的目录经 `aigit-plugin-kit::util::for_each_parallel`（默认并发上限 `MAX_WORKERS = 8`）并行检查并保持原有输出顺序；`--check` 与无改动的目录不起任何写子进程；插件状态与版本探查同步并行。
 
@@ -188,7 +187,7 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 `aigit-setup.generated`（历史遗留键，旧版 `aigit-setup` 曾用来记录写入 `aigit.generated` 的条目，新版只报告并保留，不再自动迁移或清除）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`、`program_refresh.rs`、`program_overrides.rs`、`setup_disk_lifecycle.rs`）。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`、`agy_preserve.rs`、`bundled_global.rs`、`claude_upgrade.rs`、`dsh_external.rs`、`program_refresh.rs`、`program_overrides.rs`、`setup_disk_lifecycle.rs`）。
 程序登记刷新与自定义覆盖场景：`program_refresh.rs`（非软链跨目录升级前后检查、只读预演、刷新 `aigit.<插件>.registered` 与 `aigit.setup.registered`、新目录接入、删旧恢复、旧 PATH 下直调新版与稳定软链对照）、`program_overrides.rs`（第三方插件、额外宿主显式 path、自定义包装、`aigit.pluginPath`、独立目录与全局覆盖保留，以及版本不一致与损坏自定义配置反例）。
 文件归属相关的场景：`claims.rs`（安装前就有、看起来和插件写的一样的 `claude` 配置与 `agy` 同名文件，以及装好后
 改过的，重跑、检查、卸载都不认领、不删、不强行忽略；别的生成者的清单条目不碰；软链接的插件目录不写不走）、

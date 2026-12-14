@@ -5,8 +5,7 @@
 //! 没有登记时不起底座进程，原有流程和开销不变。
 
 use crate::{Error, Result, err, program};
-pub use aigit_host_kit::{IdKind, classify_id};
-use aigit_host_kit::{MAX_ID_LEN, Registry, path_key};
+use aigit_host_kit::{IdKind, MAX_ID_LEN, Registry, classify_id, path_key};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde::{Deserialize, Serialize};
@@ -144,13 +143,18 @@ impl HostResult {
         self.ok && self.items.iter().all(|i| i.installed)
     }
 
+    /// 只有成功核对了实际目录，才可能判定仅全局宿主尚未接入。
+    pub(crate) fn none_installed(&self) -> bool {
+        self.ok && !self.items.is_empty() && self.items.iter().all(|item| !item.installed)
+    }
+
     /// 有目录改了（执行）或将要改（预演）。
     pub fn any_changed(&self) -> bool {
         self.ok && self.items.iter().any(|i| i.changed)
     }
 }
 
-/// 核对 `--host <id>`：格式合法、不是内置宿主、本仓库已登记。
+/// 核对 `--host <id>`：格式合法、本仓库已登记。
 pub fn check_requested(registry: &Registry, id: &str) -> Result<()> {
     validate_id(id)?;
     if registry.ids().iter().any(|x| x == id) {
@@ -165,21 +169,22 @@ pub fn check_requested(registry: &Registry, id: &str) -> Result<()> {
     )
 }
 
-/// 额外宿主 id：小写 `[a-z][a-z0-9-]{0,47}`，且不与内置宿主同名。
+/// 宿主 id 采用 host-kit 的扩展宿主协议格式。
 pub fn validate_id(id: &str) -> Result<()> {
-    match classify_id(id) {
-        IdKind::Valid => Ok(()),
-        IdKind::Invalid => err(
+    if valid_id(id) {
+        Ok(())
+    } else {
+        err(
             "usage",
             format!(
                 "--host {id:?} 不是合法的宿主名（小写字母开头，只含小写字母、数字和 -，最长 {MAX_ID_LEN} 个字符）"
             ),
-        ),
-        IdKind::Builtin => err(
-            "usage",
-            format!("{id} 是随包的内置宿主，不用 --host；去掉 --host 运行 aigit setup 即可"),
-        ),
+        )
     }
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    classify_id(id) == IdKind::Valid
 }
 
 /// 底座的整体回答：各家结果（含本程序补上的“底座没给结果”），以及整体是否成功。
@@ -415,6 +420,9 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
 pub fn describe(h: &HostResult, op: Op) -> String {
     if !h.ok {
         return format!("{}：失败（{}）", h.id, h.message);
+    }
+    if h.items.is_empty() {
+        return format!("{}：没有工作目录，适配器未返回全局改动明细", h.id);
     }
     let total = h.items.len();
     let installed = h.items.iter().filter(|i| i.installed).count();

@@ -56,7 +56,6 @@ pub fn path_key(id: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdKind {
     Valid,
-    Builtin,
     Invalid,
 }
 
@@ -68,8 +67,6 @@ pub fn classify_id(id: &str) -> IdKind {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
         IdKind::Invalid
-    } else if Bundled::BUILTINS.iter().any(|host| host.as_str() == id) {
-        IdKind::Builtin
     } else {
         IdKind::Valid
     }
@@ -140,7 +137,6 @@ impl Registry {
             IdKind::Invalid => {
                 return Err(format!("宿主名 {id:?} 无效，请使用 [a-z][a-z0-9-]{{0,47}}"));
             }
-            IdKind::Builtin => return Err(format!("{id} 是内置宿主，请为外部宿主改名")),
             IdKind::Valid => {}
         }
         self.programs

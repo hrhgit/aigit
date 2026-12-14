@@ -11,29 +11,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn run_agy_cli(args: &[&str], log_path: &Path, reply: &Reply, input: &Value) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit-agent"))
-        .args(args)
-        .env("AIGIT_AGENT_LOG", log_path)
-        .env("AIGIT_AGENT_REPLY", serde_json::to_string(reply).unwrap())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn aigit-agent");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(input).unwrap())
-        .expect("write payload");
-    let output = child.wait_with_output().expect("wait aigit-agent");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stderr.is_empty());
+fn run_agy_cli(event: Option<&str>, log_path: &Path, reply: &Reply, input: &Value) -> Value {
+    let output = common::replay_hook(common::agy_bin(), log_path, event, input, reply);
     serde_json::from_slice(&output.stdout).expect("valid stdout JSON")
 }
 
@@ -57,7 +36,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     let reply = Reply::Context {
         text: "src/main.rs conflicts with main; merge first.".into(),
     };
-    let stdout_json = run_agy_cli(&["hook", "agy", "PreToolUse"], &log_path, &reply, &input);
+    let stdout_json = run_agy_cli(Some("PreToolUse"), &log_path, &reply, &input);
     assert_eq!(stdout_json, json!({ "decision": "allow" }));
 
     let logged = fs::read_to_string(&log_path).expect("read AIGIT_AGENT_LOG");
@@ -89,7 +68,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     let ctx_reply = Reply::Context {
         text: "Commit once a runnable step is complete.".into(),
     };
-    let stdout2 = run_agy_cli(&["hook", "agy"], &log_path, &ctx_reply, &pre_inv);
+    let stdout2 = run_agy_cli(None, &log_path, &ctx_reply, &pre_inv);
     assert_eq!(
         stdout2,
         json!({
@@ -108,7 +87,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
 
 #[test]
 fn noop_output_keeps_agy_hooks_valid_on_bad_or_unused_input() {
-    let bin = env!("CARGO_BIN_EXE_aigit-agent");
+    let bin = common::agy_bin();
 
     for (hook, input, expected) in [
         ("PreToolUse", "not json", json!({"decision": "allow"})),
@@ -119,24 +98,62 @@ fn noop_output_keeps_agy_hooks_valid_on_bad_or_unused_input() {
         ),
     ] {
         let mut child = Command::new(bin)
-            .args(["hook", "agy", hook])
+            .args(["hook", hook])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn aigit-agent");
+            .expect("spawn aigit-agent-agy");
         child
             .stdin
             .take()
             .unwrap()
             .write_all(input.as_bytes())
             .expect("write hook payload");
-        let output = child.wait_with_output().expect("wait aigit-agent");
+        let output = child.wait_with_output().expect("wait aigit-agent-agy");
         assert!(output.status.success());
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             expected
         );
+    }
+}
+
+#[test]
+fn old_agy_hook_rejects_without_output_or_state_writes() {
+    common::assert_old_hook_rejected("agy");
+}
+
+#[test]
+fn shipped_agy_hooks_manifest_has_single_standalone_entry_per_event() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("hosts/agy/hooks.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let top = manifest.as_object().unwrap();
+    assert_eq!(top.len(), 1);
+    let group = top["aigit"].as_object().unwrap();
+    assert_eq!(group.len(), 5);
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        let entries = group[event].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{event}");
+        assert_eq!(entries[0]["type"], "command");
+        assert_eq!(
+            entries[0]["command"],
+            format!("aigit-agent-agy hook {event}")
+        );
+        if event == "Stop" {
+            assert_eq!(entries[0]["timeout"], 630);
+        }
+    }
+    for event in ["PreToolUse", "PostToolUse"] {
+        let groups = group[event].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{event}");
+        if event == "PreToolUse" {
+            assert_eq!(groups[0]["matcher"], aigit_host_agy::pre_tool_matcher());
+        }
+        let hooks = groups[0]["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(), 1, "{event}");
+        assert_eq!(hooks[0]["type"], "command");
+        assert_eq!(hooks[0]["command"], format!("aigit-agent-agy hook {event}"));
     }
 }
 

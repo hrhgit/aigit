@@ -78,8 +78,10 @@ fn user_skills_stay_visible_without_hosts_and_with_exact_host_paths() {
     env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    let mut lines = block(&env);
+    lines.sort();
     assert_eq!(
-        block(&env),
+        lines,
         vec!["/.agents/plugins/aigit-agent/", "/.claude/settings.json"]
     );
     assert!(is_ignored(&env, &w1, ".claude/settings.json"));

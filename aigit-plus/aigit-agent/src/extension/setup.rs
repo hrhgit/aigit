@@ -2,7 +2,8 @@
 //! preflight that authorizes each install or removal.
 
 use super::{Registry, invoke, process, selected};
-use crate::contract::WakeCapabilities;
+use crate::contract::{CONTRACT_VERSION as VERSION, WakeCapabilities};
+use aigit_host_kit::Bundled;
 use aigit_plugin_kit::{fsutil, git, platform, util::for_each_parallel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,8 +12,6 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
-
-use crate::contract::CONTRACT_VERSION as VERSION;
 
 #[derive(Deserialize)]
 struct Request {
@@ -149,14 +148,12 @@ impl Request {
             if registry.ids().iter().any(|registered| registered == id) {
                 return Err(format!("{id} 已有登记，不能用候选路径覆盖，请重新预演"));
             }
-            let executable = platform::invoked_exe().map_err(|err| err.to_string())?;
-            let bundled = aigit_host_kit::Bundled::named(id)
-                .and_then(|host| host.adapter())
-                .and_then(|name| platform::find_in_dir(executable.parent()?, name));
-            if bundled.as_deref().map(Path::as_os_str) != Some(candidate.as_os_str()) {
-                return Err(format!("{id} 的预演路径必须是底座同目录的随包宿主"));
+            let invalid = || format!("{id} 的预演路径必须是底座同目录的随包宿主");
+            let bundled = Bundled::named(id).ok_or_else(invalid)?.program()?;
+            if bundled.as_os_str() != candidate.as_os_str() {
+                return Err(invalid());
             }
-            candidate.clone()
+            bundled
         } else {
             registry.program(id)?
         };

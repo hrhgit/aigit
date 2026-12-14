@@ -2,7 +2,7 @@
 mod common;
 
 use aigit_agent::contract::{HookEvent, Host, Moment, Subagent, SubagentMoment};
-use aigit_agent::hosts::dsh::Dsh;
+use aigit_host_dsh::Dsh;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -190,7 +190,7 @@ fn e2e_dsh_js_bridge_subagent_lineage_and_end_flows() {
     fs::create_dir_all(&root_dir).unwrap();
     fs::create_dir_all(&child_dir).unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_aigit-agent");
+    let exe = common::dsh_bin();
     let plugin_module = package_dir().join("lib/index.js");
     let script_path = sandbox.path().join("drive-subagent.mjs");
     fs::write(&script_path, SUBAGENT_BRIDGE_SCRIPT).unwrap();

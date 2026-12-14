@@ -1,7 +1,7 @@
 # `aigit-agent` 四家宿主唯一对照表
 
-本文是四家宿主（Claude Code、Codex、`agy`、dsh）唯一的支持对照表。
-四家插件包名与 `displayName` 均为 `aigit-agent`，市场名均为 `aigit`。
+本文是四家随包宿主（Claude Code、Codex、`agy`、dsh）唯一的支持对照表。
+四家均已迁出为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），经 [host-wire v1](../host-wire.md) 接入底座。各家原生包使用宿主自己的登记方式。
 各家协议细节见分篇：[claude.md](claude.md)、[codex.md](codex.md)、
 [agy.md](agy.md)、[dsh/README.md](dsh/README.md)、[dsh/wake.md](dsh/wake.md)。
 
@@ -54,8 +54,9 @@
 
 `N` = `Reply::Nothing`，`C` = `Reply::Context`，`D` = `Reply::Deny`，`K` = `Reply::Continue`。
 **核心在 `BeforeTool` 仅对未读 `caught-up` 的整文件覆写回 `D`**（其余情形恒回 `N`，下表注明的 `C`
-仅指适配器渲染能力）；普通工具经各宿主 `ToolHoldSpec` 与轻量 serde 窥探短路，`agy`/`dsh` 过滤清单
-由 `aigit-agent hosts --emit-matchers` 对齐。
+仅指适配器渲染能力）；普通工具经各适配器 `ToolHoldSpec` 与轻量 serde 窥探短路，
+`aigit-agent hosts --emit-matchers` 从同目录四家随包适配程序的 `metadata` 子命令读取过滤清单
+（`agy` 的 `hooks.json` `matcher` 与 `aigit_host_agy::pre_tool_matcher()`、`dsh` 的 `hosts/dsh/src/index.ts` 工具表均据此对齐）。
 
 | 时刻 | Claude Code | Codex | agy | dsh |
 |---|---|---|---|---|
@@ -83,8 +84,8 @@
 |---|---|
 | Claude Code | `aigit setup`（项目级）或 `--global`（用户级）；市场名 `aigit`，包名 `aigit-agent`。无逐条 hook 信任步骤 |
 | Codex | `aigit setup --global`（仅支持 `$CODEX_HOME` 全局）；装后 8 条 hook 默认 `untrusted`，需在 `/hooks` 信任或用 `--dangerously-bypass-hook-trust` |
-| agy | `aigit setup`（复制到 `.agents/plugins/aigit-agent/`）或 `--global`（`agy plugin install`）。无单独 hook 信任步骤 |
-| dsh | `aigit setup --global` 按 profile 装入 `aigit-agent`（默认 `headless,web`）；桌面端 `desktop` profile 由桌面应用管理 |
+| agy | `aigit setup`（或 `--host agy`，经 `aigit-agent-agy` 渲染绝对路径并写入 `.agents/plugins/aigit-agent/`）或 `--global`（`agy plugin install`）。无单独 hook 信任步骤 |
+| dsh | `aigit setup --global`（或 `--global --host dsh`，经 `aigit-agent-dsh` 按 `aigit-setup.dshProfiles` 装入，默认 `headless,web`，仅支持全局；已全局安装时项目级 `aigit setup` 补登记）；桌面端 `desktop` profile 由桌面应用管理 |
 
 ## 前端支持
 

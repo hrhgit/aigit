@@ -2,7 +2,7 @@
 //! for the dsh host adapter.
 
 use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply};
-use aigit_agent::hosts::dsh::Dsh;
+use aigit_host_dsh::Dsh;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 

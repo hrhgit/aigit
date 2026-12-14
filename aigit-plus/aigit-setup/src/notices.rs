@@ -1,11 +1,11 @@
 //! 宿主汇总一行总结与 `aigit-test` 未配测试命令的提示（`setup` 与 `--check` 共用）。
 
-use crate::hosts::{self, HostReport};
+use aigit_host_kit::Bundled;
 use serde::Serialize;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// 四家宿主接入情况的结构化汇总（JSON 固定字段，只加不改）。
+/// 宿主接入情况的结构化汇总（JSON 固定字段，只加不改）。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct HostSummary {
     pub connected: Vec<String>,
@@ -15,64 +15,23 @@ pub struct HostSummary {
     pub codex_needs_trust: bool,
 }
 
-/// 从已完成的批量宿主扫描结果汇总四家宿主（纯内存计算，不再起子进程）。
-pub fn summarize_hosts_from_scan(
-    scan: &[HostReport],
-    workdirs: &[PathBuf],
-    global: bool,
-) -> HostSummary {
-    let mut summary = HostSummary::default();
-    for report in scan {
-        let host = report.host;
-        let name = host.as_str().to_string();
-        let Some(probed) = &report.probe else {
-            summary.not_found.push(name);
-            continue;
-        };
-        if !global && !host.supports_project() {
-            if probed.single.is_ready(true) {
-                summary.connected.push(name);
-            } else {
-                summary.needs_global.push(name);
-            }
-            continue;
-        }
-        if global {
-            if probed.single.is_ready(true) {
-                summary.connected.push(name);
-            } else {
-                summary.incomplete.push(name);
-            }
-            continue;
-        }
-        if workdirs.is_empty() {
-            if probed.single.is_ready(true) {
-                summary.connected.push(name);
-            } else {
-                summary.incomplete.push(name);
-            }
-        } else {
-            let all_ready = probed.per_dir.len() == workdirs.len()
-                && probed.per_dir.iter().all(|i| i.is_ready(false));
-            if all_ready {
-                summary.connected.push(name);
-            } else {
-                summary.incomplete.push(name);
-            }
-        }
+impl HostSummary {
+    /// 仅完整处理全部宿主时，补上既未登记也未发现候选程序的随包宿主。
+    pub(crate) fn include_missing_bundled(&mut self) {
+        self.not_found = Bundled::ALL
+            .into_iter()
+            .map(|host| host.as_str())
+            .filter(|id| {
+                !self
+                    .connected
+                    .iter()
+                    .chain(&self.incomplete)
+                    .chain(&self.needs_global)
+                    .any(|seen| seen == id)
+            })
+            .map(str::to_owned)
+            .collect();
     }
-    summary
-}
-
-/// 按当前磁盘上的实际状态汇总四家宿主（供 `setup` 结束与 `--check` 共用）。
-pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bool) -> HostSummary {
-    let scan = hosts::scan_all(
-        workdirs,
-        workdirs.first().map(PathBuf::as_path),
-        dsh_profiles,
-        !global,
-    );
-    summarize_hosts_from_scan(&scan, workdirs, global)
 }
 
 /// 渲染成一行简洁中文宿主汇总（接上了哪几家、哪几家未接全、哪几家要 `--global`、哪几家本机没有；

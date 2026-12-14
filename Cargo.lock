@@ -27,8 +27,10 @@ dependencies = [
 name = "aigit-agent"
 version = "0.3.0"
 dependencies = [
+ "aigit-host-agy",
  "aigit-host-claude",
  "aigit-host-codex",
+ "aigit-host-dsh",
  "aigit-host-kit",
  "aigit-plugin-kit",
  "getrandom",
@@ -98,6 +100,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-host-agy"
+version = "0.3.0"
+dependencies = [
+ "aigit-host-kit",
+ "aigit-plugin-kit",
+ "aigit-setup",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "aigit-host-claude"
 version = "0.3.0"
 dependencies = [
@@ -119,6 +133,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit",
+]
+
+[[package]]
+name = "aigit-host-dsh"
+version = "0.3.0"
+dependencies = [
+ "aigit-host-kit",
+ "aigit-plugin-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

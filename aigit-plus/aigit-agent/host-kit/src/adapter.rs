@@ -7,6 +7,7 @@ use crate::{
     wire::{WakeRequest, WakeResponse},
 };
 use aigit_plugin_kit::platform;
+use serde_json::{Value, json};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -98,11 +99,25 @@ fn wake(host: &dyn Host) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Run a standalone native adapter using the common hook, wake, replay, and
-/// setup command handling.
+fn metadata(host: &dyn Host) -> Value {
+    let mut matchers = json!(host.before_tool_spec());
+    let text = host.render_matchers(&mut matchers);
+    json!({
+        "version": CONTRACT_VERSION,
+        "id": host.name(),
+        "matchers": matchers,
+        "text": text,
+    })
+}
+
+/// Run a standalone native adapter using the common command-line protocol.
 pub fn run(host: &dyn Host, setup: fn() -> Result<i32, String>) -> Result<i32, String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("metadata") if args.len() == 1 => {
+            frame::send(&mut io::stdout().lock(), &metadata(host))?;
+            Ok(0)
+        }
         Some("setup") if args.len() == 1 => setup(),
         Some("hook") if args.len() <= 2 => {
             let mut raw = Vec::new();
@@ -113,7 +128,7 @@ pub fn run(host: &dyn Host, setup: fn() -> Result<i32, String>) -> Result<i32, S
         }
         Some("wake") if args.len() == 1 => wake(host),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | metadata",
             host.name()
         )),
     }

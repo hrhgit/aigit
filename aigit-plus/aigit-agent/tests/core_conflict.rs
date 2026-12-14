@@ -310,7 +310,7 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
     let wake_obj = json!({"port": listener.port, "token": "tok-loop"});
 
     let dsh_start = json!({
-        "hook": "session-start",
+        "hook": "agent/created",
         "dsh_event": "agent/created",
         "session_id": "sa-dsh",
         "cwd": dir_a,
@@ -319,14 +319,14 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
     });
     assert!(
         scene
-            .host_hook("dsh", "session-start", &dsh_start)
+            .host_hook("dsh", "agent/created", &dsh_start)
             .status
             .success()
     );
 
     scene.write("a", "f.txt", "one\ntwo-a\nthree\n");
     let dsh_edit = json!({
-        "hook": "after-tool",
+        "hook": "tools/post-execute",
         "dsh_event": "tools/post-execute",
         "session_id": "sa-dsh",
         "cwd": dir_a,
@@ -337,7 +337,7 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
     });
     assert!(
         scene
-            .host_hook("dsh", "after-tool", &dsh_edit)
+            .host_hook("dsh", "tools/post-execute", &dsh_edit)
             .status
             .success()
     );
@@ -349,7 +349,7 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
 
     let dsh_stop = |continued: bool| {
         json!({
-            "hook": "turn-end",
+            "hook": "agent/turn-stopping",
             "dsh_event": "agent/turn-stopping",
             "session_id": "sa-dsh",
             "cwd": dir_a,
@@ -360,10 +360,10 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
             "continued": continued
         })
     };
-    let out1 = scene.host_hook("dsh", "turn-end", &dsh_stop(false));
+    let out1 = scene.host_hook("dsh", "agent/turn-stopping", &dsh_stop(false));
     assert!(out1.status.success() && String::from_utf8_lossy(&out1.stdout).contains("continue"));
 
-    let out2 = scene.host_hook("dsh", "turn-end", &dsh_stop(true));
+    let out2 = scene.host_hook("dsh", "agent/turn-stopping", &dsh_stop(true));
     assert!(out2.status.success() && String::from_utf8_lossy(&out2.stdout).trim().is_empty());
     assert!(
         !undelivered(&scene, "a")
@@ -390,7 +390,7 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
     );
     assert!(
         scene
-            .host_hook("dsh", "turn-end", &dsh_stop(true))
+            .host_hook("dsh", "agent/turn-stopping", &dsh_stop(true))
             .status
             .success()
     );

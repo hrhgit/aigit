@@ -143,8 +143,6 @@ impl ClaudeGlobal {
             local_installed: !foreign && status.local_installed,
             global_installed: !self.preserve_market && status.global_installed,
             global_disabled: !self.preserve_market && status.global_disabled,
-            dsh_installed_profiles: Vec::new(),
-            dsh_missing_profiles: Vec::new(),
             affects_project,
             affects_global: self.affects_global.clone(),
             note: None,

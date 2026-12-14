@@ -23,8 +23,8 @@ fn agent_text(scene: &Scene, dir: &str) -> String {
 }
 
 fn agy_hook(scene: &Scene, dir: &str, event: &str, payload: Value) -> Value {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.current_dir(scene.dir(dir)).args(["hook", "agy", event]);
+    let mut cmd = common::hook_command("agy", event);
+    cmd.current_dir(scene.dir(dir));
     scene.env(&mut cmd);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

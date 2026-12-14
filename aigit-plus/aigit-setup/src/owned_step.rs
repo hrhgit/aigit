@@ -1,4 +1,4 @@
-//! `owned` 步骤：装好宿主后核对各工作目录的生成物清单，去掉不再相符的条目（预演只算不写，
+//! `owned` 步骤：装卸宿主前核对各工作目录的生成物清单，去掉不再相符的条目（预演只算不写，
 //! 实跑按当时的盘面重算）。认领只在宿主安装当刻发生（`crate::owned::baseline`），这一步从不补认领。
 //! 没被认领的宿主文件（安装前就有的、改过的、软链接、别的生成者记的）在附注里逐个列出路径和原因，不带内容。
 
@@ -12,9 +12,9 @@ use std::path::PathBuf;
 
 const COMMAND: &str = "核对各工作目录里本程序生成的文件（生成物清单）";
 
-/// 规划 `owned` 步骤；没有任何宿主文件、清单也不用改且不装宿主时不出这一步。
-pub(crate) fn make_owned_step(workdirs: &[PathBuf], installing: bool) -> Option<PlannedStep> {
-    let record = plan_record(workdirs, installing)?;
+/// 规划 `owned` 步骤；没有任何宿主文件、清单也不用改时不出这一步。
+pub(crate) fn make_owned_step(workdirs: &[PathBuf]) -> Option<PlannedStep> {
+    let record = plan_record(workdirs)?;
     Some(PlannedStep {
         action: (record.status == StepStatus::Planned)
             .then(|| Action::RefreshOwned(workdirs.to_vec())),
@@ -23,7 +23,7 @@ pub(crate) fn make_owned_step(workdirs: &[PathBuf], installing: bool) -> Option<
     })
 }
 
-pub(crate) fn plan_record(workdirs: &[PathBuf], installing: bool) -> Option<StepRecord> {
+pub(crate) fn plan_record(workdirs: &[PathBuf]) -> Option<StepRecord> {
     if workdirs.is_empty() {
         return None;
     }
@@ -37,11 +37,11 @@ pub(crate) fn plan_record(workdirs: &[PathBuf], installing: bool) -> Option<Step
     let anything = claims
         .iter()
         .any(|c| !c.files.is_empty() || !c.unclaimed.is_empty());
-    if !installing && changed.is_empty() && !anything {
+    if changed.is_empty() && !anything {
         return None;
     }
     let note = unclaimed_note(workdirs, &claims);
-    if !installing && changed.is_empty() {
+    if changed.is_empty() {
         let rec = StepRecord::simple(
             "owned",
             "owned",
@@ -52,12 +52,7 @@ pub(crate) fn plan_record(workdirs: &[PathBuf], installing: bool) -> Option<Step
         .with_note(Some(note.unwrap_or_else(|| "清单已是最新，跳过".into())));
         return Some(rec);
     }
-    let targets: Vec<&PathBuf> = if installing {
-        workdirs.iter().collect()
-    } else {
-        changed
-    };
-    let affects = targets
+    let affects = changed
         .iter()
         .filter_map(|d| manifest_path(d).ok())
         .map(|p| p.display().to_string())

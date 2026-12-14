@@ -466,9 +466,8 @@ fn promoting_k_foreground_holds_calls_aigit_hold_once() {
         "cwd": dir_a,
         "invocationNum": 2
     });
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "agy", "PreInvocation"])
-        .stdin(std::process::Stdio::piped())
+    let mut cmd = common::hook_command("agy", "PreInvocation");
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     scene.env(&mut cmd);

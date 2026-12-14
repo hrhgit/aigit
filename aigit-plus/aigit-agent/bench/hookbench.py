@@ -27,8 +27,7 @@ from hookbench_subagent import (  # noqa: E402
     setup_claude_transcript, verify_subagent_lineage_parity,
 )
 
-BUILTIN_HOSTS = ('agy', 'dsh')
-ALL_HOSTS = BUILTIN_HOSTS + EXTERNAL_HOSTS
+ALL_HOSTS = EXTERNAL_HOSTS
 BASE_METRICS = ('pre_tool', 'post_edit', 'post_read')
 DEFAULT_ENTRY = '{bin_dir}/aigit-agent hook {host} {event}'
 TIMING_SCOPE = 'end_to_end_hook_wall_ms_excluding_verify_and_model_wait'
@@ -41,7 +40,7 @@ HOST_SPECS = {
     'claude-code': {'session_start': 'SessionStart', 'pre_tool': 'PreToolUse', 'post_edit': 'PostToolUse', 'post_read': 'PostToolUse'},
     'codex':       {'session_start': 'SessionStart', 'pre_tool': 'PreToolUse', 'post_edit': 'PostToolUse', 'post_read': 'PostToolUse'},
     'agy':         {'session_start': 'SessionStart', 'pre_tool': 'PreToolUse', 'post_edit': 'PostToolUse', 'post_read': 'PostToolUse'},
-    'dsh':         {'session_start': 'session-start', 'pre_tool': 'before-tool', 'post_edit': 'after-tool', 'post_read': 'after-tool'},
+    'dsh':         {'session_start': 'agent/created', 'pre_tool': 'tools/pre-execute', 'post_edit': 'tools/post-execute', 'post_read': 'tools/post-execute'},
     'demo':        {'session_start': 'session_start', 'pre_tool': 'before_tool', 'post_edit': 'after_tool', 'post_read': 'after_tool'},
 }
 
@@ -71,7 +70,7 @@ def build_payload(host, kind, w, file_path, transcript_path='/dev/null'):
             p.update(result='Showing lines 1-20 of 20\n', error='')
         return event, p
     if host == 'dsh':
-        p = {'session_id': 's1', 'cwd': w, 'hook': event}
+        p = {'session_id': 's1', 'cwd': w, 'hook': event, 'dsh_event': event}
         if kind == 'session_start':
             p['source'] = 'startup'
         elif kind in ('pre_tool', 'post_edit'):
@@ -101,6 +100,10 @@ def entry_cmd(template, bin_dir, host, event, cwd, program=None):
         raise BenchUsageError('entry command template must not be empty')
     fields = {'bin_dir': bin_dir, 'host': host, 'event': event, 'cwd': cwd, 'program': program or ''}
     return [tok.format(**fields) for tok in tokens]
+
+
+def is_agent_entry(cmd):
+    return os.path.basename(cmd[0]).lower() in ('aigit-agent', 'aigit-agent.exe')
 
 
 def assert_context_reply(host, obj, expected_event, ctx):
@@ -192,7 +195,7 @@ def count_payload_procs(
 ):
     host, payload = spec['host'], json.dumps(body)
     cmd_bins = entry_cmd(spec['entry'], bins, host, event, w, spec['program'])
-    entry_is_agent = (host not in EXTERNAL_HOSTS) and os.path.basename(cmd_bins[0]) in ('aigit-agent', 'aigit-agent.exe')
+    entry_is_agent = is_agent_entry(cmd_bins)
     ext_real = os.path.realpath(spec['program']) if spec['program'] else None
     if strace_bin:
         env = make_env(bins, home, sysbin=sysbin, tmp_dir=tmp_dir, git_mode=git_mode)
@@ -200,7 +203,10 @@ def count_payload_procs(
     if count_bins:
         cmd_cnt = entry_cmd(spec['entry'], count_bins, host, event, w, spec['program'])
         return count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, payload, host, kind, allow_ctx, entry_is_agent, git_mode, verify_fn)
-    return proc_dict(False, None, '; '.join(r for r in (strace_err, shim_err) if r) or 'process counting unavailable')
+    return proc_dict(
+        False, None, '; '.join(r for r in (strace_err, shim_err) if r) or 'process counting unavailable',
+        entry_is_agent=entry_is_agent,
+    )
 
 
 def verify_scene_state(bins, env, host, w, nfiles, nwords, delivered_ctx, expected_versions):
@@ -260,7 +266,7 @@ def run_entry(root, spec, rt, sysbin, sysbin_no_git, strace_bin, strace_err, fil
     for nf in files_list:
         for nw in words_list:
             tp = setup_claude_transcript(home, f'f{nf}-w{nw}', reps, warmup) if subagent else '/dev/null'
-            reg = (host, spec['program']) if host in EXTERNAL_HOSTS else None
+            reg = (host, spec['program']) if host in EXTERNAL_HOSTS and spec['program'] else None
             w = scene(root, bins, env, nf, nw, host_register=reg)
             f, allow_ctx, delivered_ctx = os.path.join(w, 'src', 'm0.txt'), nw > 0, False
 
@@ -397,6 +403,8 @@ def run_mode(root, mode_label, git_mode, current, baseline, runtimes, sysbin, sy
     if baseline is not None:
         agg_base = aggregate_rounds(base_rr, base_raw, mkeys, args.subagent)
         cmp_obj = {'bin_dir': baseline['bin_dir'], 'host': baseline['host'], 'entry': entry_display(baseline), 'rows': agg_base, 'delta': compare_rows(agg_cur, agg_base, mkeys)}
+        if baseline.get('legacy_builtin'):
+            cmp_obj['legacy_builtin'] = True
         if baseline['program']:
             cmp_obj['program'] = baseline['program']
         if args.rounds > 1:
@@ -434,6 +442,13 @@ def resolve_plan(args):
     modes = parse_modes(args.modes)
     src = validate_bin_dir(args.bin_dir, 'bin_dir')
     cmp_bin = validate_bin_dir(args.compare_bin_dir, 'compare_bin_dir') if args.compare_bin_dir else src
+    if args.compare_legacy_builtin:
+        if args.host not in BUNDLED_ADAPTERS:
+            raise BenchUsageError('--compare-legacy-builtin is only supported for bundled hosts')
+        if not args.compare_bin_dir:
+            raise BenchUsageError('--compare-legacy-builtin requires --compare-bin-dir for the old binaries')
+        if args.compare_host is not None or args.compare_entry is not None or args.compare_program:
+            raise BenchUsageError('--compare-legacy-builtin cannot be combined with --compare-host, --compare-entry or --compare-program')
     demo_prog = validate_executable(args.demo_program, '--demo-program', require_abs=True) if args.demo_program else None
     cc_prog = validate_executable(args.claude_code_program, '--claude-code-program', require_abs=True) if args.claude_code_program else None
     gen_prog = validate_executable(args.program, '--program', require_abs=True) if args.program else None
@@ -455,6 +470,8 @@ def resolve_plan(args):
     def pick_program(host, side):
         if host not in EXTERNAL_HOSTS:
             return None
+        if side == 'baseline' and args.compare_legacy_builtin:
+            return None
         cand = cmp_prog if side == 'baseline' else gen_prog
         if host in BUNDLED_ADAPTERS and not cand:
             directory = cmp_bin if side == 'baseline' else src
@@ -472,10 +489,12 @@ def resolve_plan(args):
     if cc_prog and 'claude-code' not in (cur_host, cmp_host):
         raise BenchUsageError('--claude-code-program is only used when host or compare-host is claude-code')
     if gen_prog and cur_host not in EXTERNAL_HOSTS:
-        raise BenchUsageError('--program is only used when current host is an external adapter (claude, codex, demo or claude-code)')
+        raise BenchUsageError('--program is only used when current host is an external adapter (agy, claude, codex, dsh, demo or claude-code)')
     if cmp_prog and cmp_host not in EXTERNAL_HOSTS:
         raise BenchUsageError('--compare-program is only used when compare-host is an external adapter')
     for flag, h, entry_tpl, prog in (('--entry', cur_host, args.entry, cur_prog), ('--compare-entry', cmp_host, args.compare_entry, base_prog)):
+        if flag == '--compare-entry' and args.compare_legacy_builtin:
+            continue
         if h in EXTERNAL_HOSTS and entry_tpl is not None and '{program}' not in entry_tpl and prog not in entry_tpl:
             raise BenchUsageError(f'{flag} for external host {h} must invoke {{program}} (or omit {flag})')
     if args.subagent and any(h not in SUBAGENT_HOSTS for h in (cur_host,) + ((cmp_host,) if cmp_host else ())):
@@ -484,6 +503,9 @@ def resolve_plan(args):
     mk = lambda lbl, bd, h, e, prog: {'label': lbl, 'bin_dir': bd, 'host': h, 'entry': e if e is not None else (None if h in EXTERNAL_HOSTS else DEFAULT_ENTRY), 'program': prog}
     cur = mk('current', src, cur_host, args.entry, cur_prog)
     base = mk('baseline', cmp_bin, cmp_host, args.compare_entry, base_prog) if cmp_host else None
+    if args.compare_legacy_builtin:
+        base['entry'] = DEFAULT_ENTRY
+        base['legacy_builtin'] = True
     return cur, base, files_list, words_list, modes
 
 
@@ -498,18 +520,19 @@ def write_report(path, obj):
 
 
 def build_arg_parser():
-    ap = argparse.ArgumentParser(description='Benchmark built-in and external aigit-agent hooks.')
-    ap.add_argument('bin_dir', help='Directory containing aigit, aigit-agent and the selected aigit-agent-claude or aigit-agent-codex adapter')
+    ap = argparse.ArgumentParser(description='Benchmark standalone host adapters and external aigit-agent hooks.')
+    ap.add_argument('bin_dir', help='Directory containing aigit, aigit-agent and the selected bundled host adapter')
     ap.add_argument('out', help='Output JSON report path')
     ap.add_argument('--host', choices=ALL_HOSTS, default='claude')
-    ap.add_argument('--program', default=None, help='Absolute path to external host adapter executable (claude, codex, demo or claude-code)')
+    ap.add_argument('--program', default=None, help='Absolute path to external host adapter executable (agy, claude, codex, dsh, demo or claude-code)')
     ap.add_argument('--demo-program', default=None, help='Absolute path to external demo host adapter executable')
     ap.add_argument('--claude-code-program', default=None, help='Absolute path to external claude-code adapter executable')
-    ap.add_argument('--entry', default=None, help='Custom command template (default: host adapter hook or built-in aigit-agent hook)')
+    ap.add_argument('--entry', default=None, help='Custom command template for the current hook entry')
     ap.add_argument('--compare-host', choices=ALL_HOSTS, default=None, help='Baseline host for comparison')
     ap.add_argument('--compare-bin-dir', default=None, help='Baseline bin_dir for comparison')
     ap.add_argument('--compare-entry', default=None, help='Baseline command template for comparison')
     ap.add_argument('--compare-program', default=None, help='Absolute path to baseline external adapter executable')
+    ap.add_argument('--compare-legacy-builtin', action='store_true', help='Compare a bundled adapter with its legacy aigit-agent hook in --compare-bin-dir')
     ap.add_argument('--subagent', action='store_true', help='Also benchmark Claude Code subagent hooks and lineage parity')
     ap.add_argument('--files', default='10,2000')
     ap.add_argument('--words', default='0,200')

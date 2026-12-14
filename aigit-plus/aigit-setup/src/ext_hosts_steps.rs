@@ -1,10 +1,10 @@
 //! 额外宿主在 `setup` 各流程里的落点：安装/预演/卸载各是一步（按支持的范围批量调用底座），
 //! `--check` 把每家映射成 `hosts[]` 的一项，`dir_connected` 给新目录补装；
-//! `--host <id>` 只走这一步，不碰内置宿主、仓库插件和中心。
+//! `--host <id>` 只处理指定宿主。
 
 use crate::check::{HostCheck, HostDirCheck};
 use crate::config::{self, SavedConfig};
-use crate::ext_hosts::{self, Batch, Call, HostResult, IdKind, Op, Scope};
+use crate::ext_hosts::{self, Batch, Call, HostResult, Op, Scope};
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
@@ -14,6 +14,7 @@ use aigit_plugin_kit::git::Git;
 use std::path::{Path, PathBuf};
 
 const STEP_ID: &str = "extra-hosts";
+const NO_WORKDIR: &str = "没有工作目录，跳过项目级宿主（如需接入用户全局请加 --global）";
 const GLOBAL_PRE_RUN_AFFECTS: &str =
     "由外部宿主适配器自行管理（具体路径以适配器返回为准，可先用 --dry-run 预览）";
 
@@ -78,7 +79,7 @@ pub(crate) fn plan_step(
     }
     if scope == Scope::Project && dirs.is_empty() {
         rec.status = StepStatus::Skip;
-        rec.note = Some("没有工作目录，跳过额外宿主（如需接入用户全局请加 --global）".into());
+        rec.note = Some(NO_WORKDIR.into());
         return Ok(Some(ExtStep {
             record: rec,
             call: None,
@@ -114,10 +115,11 @@ fn apply_dry_run(rec: &mut StepRecord, call: &Call, git: &Git) {
                 rec.message = Some(e.message);
                 rec.hint = hint;
                 StepStatus::Blocked
-            } else if batch
-                .hosts
-                .iter()
-                .any(|h| h.any_changed() || ext_targets::registers(call, h))
+            } else if call.dirs.is_empty()
+                || batch
+                    .hosts
+                    .iter()
+                    .any(|h| h.any_changed() || ext_targets::registers(call, h))
             {
                 StepStatus::Planned
             } else {
@@ -149,9 +151,15 @@ pub(crate) fn execute(
         let hint = base_hint(&e, scope, remove);
         (e, hint)
     })?;
-    for h in batch.hosts.iter().filter(|h| h.ok) {
-        for item in &h.items {
-            on_event::clear_alarm(&git.data_dir, Path::new(&item.dir), &h.id);
+    if scope == Scope::Project {
+        for h in batch
+            .hosts
+            .iter()
+            .filter(|h| h.ok && !ext_targets::global_only(&h.id))
+        {
+            for item in &h.items {
+                on_event::clear_alarm(&git.data_dir, Path::new(&item.dir), &h.id);
+            }
         }
     }
     let changed = rec.changed || batch.hosts.iter().any(HostResult::any_changed);
@@ -254,30 +262,21 @@ fn setup_cmd(remove: bool, scope: Scope) -> &'static str {
 
 fn failure_hint(failed: &[&HostResult], op: Op, scope: Scope, remove: bool) -> String {
     let verb = setup_cmd(remove, scope);
-    let mut valid_ids: Vec<&str> = Vec::new();
-    let mut builtin_ids: Vec<&str> = Vec::new();
-    let mut has_invalid = false;
-    for h in failed {
-        match ext_hosts::classify_id(&h.id) {
-            IdKind::Valid => valid_ids.push(&h.id),
-            IdKind::Builtin => builtin_ids.push(&h.id),
-            IdKind::Invalid => has_invalid = true,
-        }
-    }
-    let mut hint = if builtin_ids.is_empty() && !has_invalid {
-        let rerun = valid_ids
+    let invalid_ids: Vec<&str> = failed
+        .iter()
+        .filter(|h| !ext_hosts::valid_id(&h.id))
+        .map(|h| h.id.as_str())
+        .collect();
+    let mut hint = if invalid_ids.is_empty() {
+        let rerun = failed
             .iter()
-            .map(|id| format!("aigit {verb} --host {id}"))
+            .map(|h| format!("aigit {verb} --host {}", h.id))
             .collect::<Vec<_>>()
             .join("、");
         format!("按上面的说明修好后重跑 {rerun}")
     } else {
-        let fix_cfg = invalid_config_fix(&builtin_ids, has_invalid);
-        if valid_ids.is_empty() {
-            format!("{fix_cfg}，再重跑 aigit {verb}")
-        } else {
-            format!("{fix_cfg}，并按上面的说明修好其余宿主后重跑 aigit {verb}")
-        }
+        let fix = invalid_config_fix(&invalid_ids);
+        format!("{fix}，再运行 aigit {verb}")
     };
     if !op.read_only() {
         hint.push_str("（其余宿主已处理，不受影响）");
@@ -285,34 +284,23 @@ fn failure_hint(failed: &[&HostResult], op: Op, scope: Scope, remove: bool) -> S
     hint
 }
 
-fn invalid_config_fix(builtin_ids: &[&str], has_invalid: bool) -> String {
-    match (builtin_ids.is_empty(), has_invalid) {
-        (false, false) => {
-            let keys = builtin_ids
-                .iter()
-                .map(|id| path_key(id))
-                .collect::<Vec<_>>()
-                .join("、");
-            format!("在本地 git 配置里移除或改名与内置宿主同名的登记（{keys}）")
-        }
-        (true, true) => {
-            "在本地 git 配置里移除或改名非法的额外宿主登记（aigit-agent.host.<id>.path）".into()
-        }
-        (false, true) => {
-            "在本地 git 配置里移除或改名非法或与内置宿主同名的额外宿主登记（aigit-agent.host.<id>.path）"
-                .into()
-        }
-        (true, false) => unreachable!("called only when invalid or builtin id exists"),
-    }
+fn invalid_config_fix(ids: &[&str]) -> String {
+    let keys = ids
+        .iter()
+        .map(|id| path_key(id))
+        .collect::<Vec<_>>()
+        .join("、");
+    format!("在本地 git 配置里移除或改名非法的额外宿主登记（{keys}）")
 }
 
 fn check_hint_for_id(id: &str, scope: Scope, missing_only: bool) -> String {
     let verb = setup_cmd(false, scope);
-    match ext_hosts::classify_id(id) {
-        IdKind::Valid if missing_only => format!("运行 aigit {verb} --host {id} 补齐"),
-        IdKind::Valid => format!("按说明修好后运行 aigit {verb} --host {id}"),
-        IdKind::Builtin => format!("{}，再运行 aigit {verb}", invalid_config_fix(&[id], false)),
-        IdKind::Invalid => format!("{}，再运行 aigit {verb}", invalid_config_fix(&[], true)),
+    if !ext_hosts::valid_id(id) {
+        format!("{}，再运行 aigit {verb}", invalid_config_fix(&[id]))
+    } else if missing_only {
+        format!("运行 aigit {verb} --host {id} 补齐")
+    } else {
+        format!("按说明修好后运行 aigit {verb} --host {id}")
     }
 }
 
@@ -405,6 +393,7 @@ pub(crate) fn check(
     dirs: &[PathBuf],
     global: bool,
     only: Option<&str>,
+    notices: &mut Vec<String>,
 ) -> Result<Vec<HostCheck>> {
     let Some(git) = &ctx.git else {
         return Ok(Vec::new());
@@ -416,23 +405,18 @@ pub(crate) fn check(
     else {
         return Ok(Vec::new());
     };
+    if scope == Scope::Project && dirs.is_empty() {
+        notices.push(NO_WORKDIR.into());
+        return Ok(Vec::new());
+    }
     let mut checks = Vec::new();
     if let Some(probe) = ext_targets::take_global_probe(&mut call) {
         for result in checked_hosts(&probe, git) {
-            let mut check = host_check(&registry, &result, Scope::Global);
-            if result.ok && !result.all_installed() {
-                check.ok = true;
-                check.note = Some(ext_targets::global_hint(&result.id));
-                check.problem = None;
-                check.hint = None;
-                check.missing_dirs.clear();
-                for dir in &mut check.dirs {
-                    dir.ok = true;
-                }
-            } else if result.ok && probe.candidates.contains_key(&result.id) {
+            let mut check = host_check(&registry, &result, scope);
+            if check.installed && probe.candidates.contains_key(&result.id) {
                 check.ok = false;
                 check.problem = Some(format!("已全局安装，尚未登记 {}", path_key(&result.id)));
-                check.hint = Some(check_hint_for_id(&result.id, Scope::Project, true));
+                check.hint = Some(check_hint_for_id(&result.id, scope, true));
             }
             checks.push(check);
         }
@@ -472,15 +456,23 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
         .path(&h.id)
         .map(|path| path.display().to_string())
         .unwrap_or_default();
+    let probe = scope == Scope::Project && ext_targets::global_only(&h.id);
+    let checked_scope = if probe { Scope::Global } else { scope };
+    // 项目检查只豁免已成功核对、所有目录均未接入的仅全局宿主。
+    let optional = probe && h.none_installed();
     let dirs: Vec<HostDirCheck> = h
         .items
         .iter()
         .map(|i| HostDirCheck {
             dir: i.dir.clone(),
-            active_scopes: i.installed.then_some(scope.as_str()).into_iter().collect(),
+            active_scopes: i
+                .installed
+                .then_some(checked_scope.as_str())
+                .into_iter()
+                .collect(),
             installed: i.installed,
             outdated: false,
-            ok: i.installed,
+            ok: i.installed || optional,
         })
         .collect();
     let missing: Vec<String> = dirs
@@ -489,17 +481,24 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
         .map(|d| d.dir.clone())
         .collect();
     let installed = h.all_installed();
-    let any = dirs.iter().any(|d| d.ok);
+    let any = installed || dirs.iter().any(|d| d.installed);
     let (problem, hint) = if !h.ok {
         (
             Some(h.message.clone()),
             Some(check_hint_for_id(&h.id, scope, false)),
         )
-    } else if !installed {
-        (
-            Some(format!("尚未接入：{}", missing.join("、"))),
-            Some(check_hint_for_id(&h.id, scope, true)),
-        )
+    } else if !installed && !optional {
+        let details: Vec<String> = h
+            .items
+            .iter()
+            .filter(|item| !item.installed)
+            .map(|item| match item.message.trim() {
+                "" => item.dir.clone(),
+                message => format!("{}（{message}）", item.dir),
+            })
+            .collect();
+        let problem = format!("尚未接入：{}", details.join("、"));
+        (Some(problem), Some(check_hint_for_id(&h.id, scope, true)))
     } else {
         (None, None)
     };
@@ -507,18 +506,22 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
         name: h.id.clone(),
         program,
         package: None,
-        supports_project: h.supports_project(scope),
+        supports_project: h.supports_project(checked_scope),
         installed,
-        active_scopes: any.then_some(scope.as_str()).into_iter().collect(),
+        active_scopes: any.then_some(checked_scope.as_str()).into_iter().collect(),
         scope: if installed {
-            Some(scope.as_str().into())
+            Some(checked_scope.as_str().into())
         } else if any {
             Some("partial".into())
         } else {
             None
         },
-        ok: installed,
-        note: (h.ok && !h.message.is_empty()).then(|| h.message.clone()),
+        ok: installed || optional,
+        note: if optional {
+            Some(ext_targets::global_hint(&h.id))
+        } else {
+            (h.ok && !h.message.is_empty()).then(|| h.message.clone())
+        },
         problem,
         hint,
         dirs,

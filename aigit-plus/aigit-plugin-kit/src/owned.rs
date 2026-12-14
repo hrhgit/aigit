@@ -11,12 +11,15 @@
 use crate::fsutil::{self, normalize_path};
 use crate::{Error, Result, git};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// 清单在工作目录 git 目录里的文件名。
 pub const MANIFEST_NAME: &str = "aigit-generated.json";
+/// 清单写锁在工作目录 git 目录里的文件名。
+pub const MANIFEST_LOCK_NAME: &str = "aigit-generated.lock";
 /// 当前格式号；读到更高的格式号一律当没有清单（回收变保守）。
 pub const FORMAT: u32 = 1;
 
@@ -179,10 +182,25 @@ pub fn manifest_path(worktree: &Path) -> Result<PathBuf> {
     Ok(dirs.git_dir.join(MANIFEST_NAME))
 }
 
-/// 读清单：没有文件返回 `None`；坏了报错（调用方按“没有依据”处理）。
-pub fn load(worktree: &Path) -> Result<Option<Manifest>> {
-    let path = manifest_path(worktree)?;
-    let text = match fs::read_to_string(&path) {
+/// 工作目录对应的清单写锁文件路径（不起 git 进程）。
+pub fn manifest_lock_path(worktree: &Path) -> Result<PathBuf> {
+    let dirs = git::discover_dirs(worktree, false)?;
+    Ok(dirs.git_dir.join(MANIFEST_LOCK_NAME))
+}
+
+fn load_at(path: &Path) -> Result<Option<Manifest>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(Error::new(
+                "manifest",
+                format!("{} 不能是符号链接", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::new("io", format!("读 {} 失败：{e}", path.display()))),
+    }
+    let text = match fsutil::retry_on_sharing_violation(|| fs::read_to_string(path)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::new("io", format!("读 {} 失败：{e}", path.display()))),
@@ -190,6 +208,11 @@ pub fn load(worktree: &Path) -> Result<Option<Manifest>> {
     let m: Manifest = serde_json::from_str(&text)
         .map_err(|e| Error::new("manifest", format!("{} 不是合法清单：{e}", path.display())))?;
     Ok(Some(m))
+}
+
+/// 读清单：没有文件返回 `None`；坏了报错（调用方按“没有依据”处理）。只读，不建锁文件。
+pub fn load(worktree: &Path) -> Result<Option<Manifest>> {
+    load_at(&manifest_path(worktree)?)
 }
 
 /// 读出绑定到本目录的清单；没有、坏了、格式不认识或不是本目录的都给 `None`。
@@ -200,50 +223,143 @@ pub fn load_bound(worktree: &Path) -> Option<Manifest> {
         .filter(|m| m.bound_to(worktree))
 }
 
-/// 原子替换清单里 `owner` 名下的条目（按路径排序写出），别的生成者的条目原样保留；`files` 里和别的生成者
-/// 已记的路径相同的条目不接管、直接丢掉。清单不绑定本目录（拷来的、挪过位置的）时它的条目都不作数，
-/// 按空清单重写。整份清单空了就删掉文件。返回是否改了盘上内容。
-pub fn save(worktree: &Path, owner: &str, files: Vec<OwnedFile>) -> Result<bool> {
-    let path = manifest_path(worktree)?;
-    let old = load(worktree).ok().flatten();
-    let mut all: Vec<OwnedFile> = old
-        .as_ref()
-        .filter(|m| m.bound_to(worktree))
-        .map(|m| {
-            m.files
-                .iter()
-                .filter(|f| f.owner != owner)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let others: Vec<String> = all.iter().map(|f| f.path.clone()).collect();
-    all.extend(
-        files
-            .into_iter()
-            .filter(|f| !others.contains(&f.path))
-            .map(|f| OwnedFile {
+fn lock_manifest(worktree: &Path) -> Result<(PathBuf, fsutil::FileLock)> {
+    let dirs = git::discover_dirs(worktree, false)?;
+    if !dirs.git_dir.is_dir() {
+        return Err(Error::new(
+            "io",
+            format!("git 目录 {} 不存在或不是目录", dirs.git_dir.display()),
+        ));
+    }
+    let lock = dirs.git_dir.join(MANIFEST_LOCK_NAME);
+    let guard = fsutil::lock_exclusive_checked(&lock)
+        .map_err(|e| Error::new("io", format!("锁 {} 失败：{e}", lock.display())))?;
+    let current = git::discover_dirs(worktree, false)?;
+    if !fsutil::same_dir(&current.git_dir, &dirs.git_dir) {
+        return Err(Error::new(
+            "io",
+            format!(
+                "工作目录 {} 的 git 目录在等待清单锁期间已变化",
+                worktree.display()
+            ),
+        ));
+    }
+    Ok((dirs.git_dir.join(MANIFEST_NAME), guard))
+}
+
+fn split_by_owner(
+    bound: Option<&Manifest>,
+    owner: &str,
+) -> (Vec<OwnedFile>, HashSet<String>, Vec<OwnedFile>) {
+    let mut others = Vec::new();
+    let mut other_paths = HashSet::new();
+    let mut mine = Vec::new();
+    if let Some(m) = bound {
+        for f in &m.files {
+            if f.owner == owner {
+                mine.push(f.clone());
+            } else {
+                other_paths.insert(f.path.clone());
+                others.push(f.clone());
+            }
+        }
+    }
+    mine.sort_by(|a, b| a.path.cmp(&b.path));
+    (others, other_paths, mine)
+}
+
+fn normalize_mine(
+    mine: Vec<OwnedFile>,
+    owner: &str,
+    other_paths: &HashSet<String>,
+) -> Vec<OwnedFile> {
+    let mut by_path: BTreeMap<String, OwnedFile> = BTreeMap::new();
+    for f in mine {
+        if other_paths.contains(&f.path) {
+            continue;
+        }
+        by_path.insert(
+            f.path.clone(),
+            OwnedFile {
                 owner: owner.to_string(),
                 ..f
-            }),
-    );
+            },
+        );
+    }
+    by_path.into_values().collect()
+}
+
+fn remove_manifest(path: &Path) -> Result<bool> {
+    fsutil::retry_on_sharing_violation(|| match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    })
+    .map_err(|e| Error::new("io", format!("删 {} 失败：{e}", path.display())))
+}
+
+/// 在工作目录清单排他锁（[`MANIFEST_LOCK_NAME`]）下读取盘上最新清单、由 `mutate` 更新 `owner`
+/// 名下的条目并原子写回。
+///
+/// 别的生成者的条目原样保留，`mutate` 留下的条目若和别的生成者已记的路径相同则不接管、直接丢掉。
+/// 清单损坏、不可读、是符号链接或格式号不受支持时拒绝写入并保留原文件；清单未绑定本目录（同格式号但
+/// 拷来的、挪过位置的）时它的条目不作数，`mutate` 看到 `None` 与空列表，且只有实际写入新条目时才重写，
+/// 避免无改动操作误删保守证据。整份清单空了就删掉文件。返回 `(是否改了盘上内容, mutate 返回值)`。
+pub fn update<T>(
+    worktree: &Path,
+    owner: &str,
+    mutate: impl FnOnce(Option<&Manifest>, &mut Vec<OwnedFile>) -> Result<T>,
+) -> Result<(bool, T)> {
+    let (path, _guard) = lock_manifest(worktree)?;
+    let old = load_at(&path)?;
+    if let Some(m) = &old
+        && m.format != FORMAT
+    {
+        return Err(Error::new(
+            "format",
+            format!(
+                "{} 的格式版本 {} 不受支持（仅支持 {FORMAT}）",
+                path.display(),
+                m.format
+            ),
+        ));
+    }
+    let bound = old.as_ref().filter(|m| m.bound_to(worktree));
+    let (others, other_paths, mine_before) = split_by_owner(bound, owner);
+    let mut mine = mine_before.clone();
+    let out = mutate(bound, &mut mine)?;
+
+    let mine_after = normalize_mine(mine, owner, &other_paths);
+    if mine_after == mine_before {
+        return Ok((false, out));
+    }
+
+    let mut all = others;
+    all.extend(mine_after);
     all.sort_by(|a, b| a.path.cmp(&b.path));
     if all.is_empty() {
-        return match fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(Error::new("io", format!("删 {} 失败：{e}", path.display()))),
-        };
+        return Ok((remove_manifest(&path)?, out));
     }
     let next = Manifest::new(worktree, all);
     if old.as_ref() == Some(&next) {
-        return Ok(false);
+        return Ok((false, out));
     }
     let mut bytes = serde_json::to_vec_pretty(&next)?;
     bytes.push(b'\n');
     fsutil::write_atomic(&path, &bytes, true, false)
         .map_err(|e| Error::new("io", format!("写 {} 失败：{e}", path.display())))?;
-    Ok(true)
+    Ok((true, out))
+}
+
+/// 在工作目录清单排他锁下原子替换清单里 `owner` 名下的条目（按路径排序写出），别的生成者的条目
+/// 原样保留；`files` 里和别的生成者已记的路径相同的条目不接管、直接丢掉。整份清单空了就删掉文件。
+/// 规则详见 [`update`]。返回是否改了盘上内容。
+pub fn save(worktree: &Path, owner: &str, files: Vec<OwnedFile>) -> Result<bool> {
+    let (changed, ()) = update(worktree, owner, |_, mine| {
+        *mine = files;
+        Ok(())
+    })?;
+    Ok(changed)
 }
 
 /// 文件内容摘要：`sha256:<十六进制>`。

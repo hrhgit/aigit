@@ -1,7 +1,7 @@
 //! Tool hook parse tests (`before-tool`, `after-tool`) for the dsh host adapter.
 
 use aigit_agent::contract::{Host, Moment};
-use aigit_agent::hosts::dsh::Dsh;
+use aigit_host_dsh::Dsh;
 use serde_json::json;
 use std::path::PathBuf;
 

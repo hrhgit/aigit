@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::wake::agy_hook;
+use common::wake::{agy_edit, agy_hook, agy_session_start};
 use common::{Scene, Sub, base, kernel_holds as held, main_subject, post_tool, wait_caught_up};
 use serde_json::{Value, json};
 
@@ -285,7 +285,9 @@ fn check_rejects_trailing_amp_quoted_semicolon_and_concurrent_edit() {
     // newer version, so AfterTool sees `cur_ver != start_ver` and does NOT land it!
     let scene2 = Scene::new("m18-concurrent-edit-check", &["a"]);
     let dir2 = scene2.dir("a");
-    scene2.edit("a", "c1", "src/lib.rs", "pub fn ok() {}\n");
+    agy_session_start(&scene2, "a", "c1");
+    agy_edit(&scene2, "a", "c1", "src/lib.rs", "pub fn ok() {}\n");
+    let checked_version = scene2.version("a");
     agy_hook(
         &scene2,
         "PreToolUse",
@@ -312,6 +314,7 @@ fn check_rejects_trailing_amp_quoted_semicolon_and_concurrent_edit() {
             "error": "",
         }),
     );
+    assert_ne!(scene2.version("a"), checked_version);
     agy_hook(
         &scene2,
         "PostToolUse",

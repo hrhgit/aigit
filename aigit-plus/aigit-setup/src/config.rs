@@ -9,9 +9,6 @@ pub const KEY_ROLE: &str = "aigit-setup.role";
 pub const KEY_ONLY: &str = "aigit-setup.only";
 pub const KEY_SKIP: &str = "aigit-setup.skip";
 pub const KEY_PLUGINS: &str = "aigit-setup.plugins";
-pub const KEY_DSH_PROFILES: &str = "aigit-setup.dshProfiles";
-
-const DEFAULT_DSH_PROFILES: [&str; 2] = ["headless", "web"];
 
 pub const LEGACY_MULTI_DISABLED_MSG: &str =
     "旧的 --role client/server 与 upstream 插件已停用；多机同步请用 aigit setup --remote <远端>";
@@ -141,7 +138,6 @@ pub struct SavedConfig {
     pub only: Option<Vec<Plugin>>,
     pub skip: Option<Vec<Plugin>>,
     pub managed: Vec<Plugin>,
-    pub dsh_profiles: Option<Vec<String>>,
 }
 
 impl SavedConfig {
@@ -158,19 +154,11 @@ impl SavedConfig {
         let skip = parse_saved_plugins(git.config(KEY_SKIP)?, KEY_SKIP)?;
         let managed =
             parse_saved_plugins(git.config(KEY_PLUGINS)?, KEY_PLUGINS)?.unwrap_or_default();
-        let dsh_profiles = git.config(KEY_DSH_PROFILES)?.map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        });
         Ok(Self {
             role,
             only,
             skip,
             managed,
-            dsh_profiles,
         })
     }
 }
@@ -215,7 +203,6 @@ pub struct ResolvedConfig {
     pub plugins: Vec<Plugin>,
     /// 之前由 `aigit-setup` 管着、这次不再装的插件（重跑改配置时要卸掉）。
     pub stale_plugins: Vec<Plugin>,
-    pub dsh_profiles: Vec<String>,
     /// 本仓库的 `aigit-setup.*` 是否需要写入或更新。
     pub config_changed: bool,
 }
@@ -287,12 +274,6 @@ pub fn resolve(
         .copied()
         .filter(|p| !plugins.contains(p))
         .collect();
-    let dsh_profiles = saved
-        .dsh_profiles
-        .clone()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_DSH_PROFILES.iter().map(|s| (*s).into()).collect());
-
     let config_changed = saved.role != Some(role)
         || saved.only != only
         || saved.skip != skip
@@ -304,7 +285,6 @@ pub fn resolve(
         skip,
         plugins,
         stale_plugins,
-        dsh_profiles,
         config_changed,
     })
 }
@@ -345,14 +325,11 @@ pub fn save(git: &Git, cfg: &ResolvedConfig) -> Result<bool> {
     Ok(changed)
 }
 
-/// 清除本仓库里的 `aigit-setup.*` 本地配置；返回是否改了配置。
+/// 只撤销 setup 自己保存的键。同一节还可能有适配器配置和用户条目。
 pub fn clear(git: &Git) -> Result<bool> {
     let mut changed = false;
     for key in [KEY_ROLE, KEY_ONLY, KEY_SKIP, KEY_PLUGINS] {
         changed |= unset_local(git, key)?;
-    }
-    if git.config_local_regexp(r"^aigit-setup\.")?.is_empty() {
-        let _ = git.run(&["config", "--local", "--remove-section", "aigit-setup"]);
     }
     Ok(changed)
 }
@@ -417,7 +394,6 @@ mod tests {
                 Plugin::Mergedriver,
                 Plugin::Test,
             ],
-            dsh_profiles: None,
         };
         let rerun = resolve(&saved, None, FilterArgs::default()).unwrap();
         assert_eq!(rerun.role, Role::Local);
@@ -459,7 +435,6 @@ mod tests {
             only: Some(vec![Plugin::Agent]),
             skip: None,
             managed: vec![Plugin::Agent],
-            dsh_profiles: None,
         };
         let cleared_only = resolve(
             &saved_only,

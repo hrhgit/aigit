@@ -18,10 +18,10 @@ fn program_help() -> String {
   status      查看各目录没送的话、警报、读过和改过的路径
   tell        给工作目录里的 agent 挂话、确认前提或撤回
   context     读写同一中心各 agent 共用的上下文
-  wake-token  打印叫醒闲着会话用的口令（没有就新建）
-  hosts       列出内置 agent 宿主
+  wake-token  打印叫醒口令（默认缺少时新建，--if-exists 只读）
+  hosts       列出随包宿主或输出工具匹配表
   host        独立宿主子插件的安装和事件入口
-  hook        由宿主 hook 调用，从标准输入读事件 JSON
+  hook        旧入口已停用，请使用宿主包提供的 hook 命令
   on-event    由 aigit 调用：标准输入一行一个事件
   help        显示帮助信息或指定子命令的用法
 
@@ -47,13 +47,13 @@ pub fn help_target(args: &[String]) -> Option<&str> {
 pub fn text(command: Option<&str>) -> String {
     match command {
         Some("hook") => {
-            "aigit-agent hook <宿主> [<hook 名>]：宿主的 hook 调用，标准输入是宿主给的 JSON".into()
+            "aigit-agent hook 已迁入各宿主适配器，请使用宿主包提供的 hook 入口".into()
         }
         Some("host") => {
             "aigit-agent host setup 或 aigit-agent host hook <宿主名> <登记的绝对路径>，标准输入和输出使用 v1 JSON".into()
         }
         Some("hosts") => {
-            "aigit-agent hosts [--emit-matchers] [--json]：列出认得的宿主或输出宿主包工具匹配表"
+            "aigit-agent hosts [--emit-matchers] [--json]：列出随包宿主或输出其工具匹配表"
                 .into()
         }
         Some("tell") => crate::core::TELL_USAGE.into(),
@@ -63,7 +63,7 @@ pub fn text(command: Option<&str>) -> String {
                 .into()
         }
         Some("wake-token") => {
-            "用法：aigit agent wake-token [--json]：打印叫醒用的口令，没有就新建".into()
+            "用法：aigit agent wake-token [--if-exists] [--json]：默认缺少时新建口令；--if-exists 只读，缺少时 token 为 null".into()
         }
         Some("install") => format!(
             "用法：aigit agent install [--json]：登记到 {}",

@@ -1,0 +1,5 @@
+{
+  "order": 10,
+  "supports_project": true,
+  "generated_pattern": ".claude/settings.json"
+}

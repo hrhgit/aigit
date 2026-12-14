@@ -68,8 +68,7 @@ struct Cli {
     #[arg(long, requires = "remove")]
     purge: bool,
 
-    /// 只接入、预演、检查或移除这一家额外宿主（已登记在 aigit-agent.host.<id>.path）的原生 hook，
-    /// 不动内置宿主、仓库插件和中心
+    /// 只接入、预演、检查或移除这一家宿主的原生 hook（随包宿主或本仓库已登记的宿主）
     #[arg(
         long,
         value_name = "id",

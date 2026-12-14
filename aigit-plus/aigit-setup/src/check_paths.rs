@@ -2,10 +2,8 @@
 //! 以及哪些宿主文件没被生成物清单认领（只列路径和原因，不读出内容）。
 
 use crate::Result;
-use crate::config::ResolvedConfig;
 use crate::exclude;
 use crate::generated;
-use crate::hosts::HostReport;
 use crate::owned::{self, Claims};
 use crate::owned_step;
 use crate::repo::RepoContext;
@@ -41,8 +39,6 @@ pub struct PathCheck {
 
 pub fn check_paths(
     ctx: &RepoContext,
-    resolved: &ResolvedConfig,
-    scan: &[HostReport],
     workdirs: &[PathBuf],
     problems: &mut Vec<String>,
     notices: &mut Vec<String>,
@@ -53,7 +49,7 @@ pub fn check_paths(
             unclaimed: Vec::new(),
         });
     };
-    let roots = generated::project_roots(ctx, &resolved.plugins, scan, workdirs);
+    let roots = generated::project_roots(workdirs);
     let plan = exclude::plan(git, ctx.project_dir(), &roots)?;
     if !plan.up_to_date {
         problems.push(format!(

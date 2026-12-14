@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Shared non-runtime test helpers and mock base script for `demo-host` tests.
 
-Not imported by `aigit-agent-demo` at runtime so the adapter remains deployable
-as a standalone single executable copied to any absolute path.
+Not imported by `aigit-agent-demo` at runtime; tests deploy `aigit-agent-demo`
+together with its sibling `demo_host/` package via `copy_demo_adapter`.
 """
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
 
 DIR = Path(__file__).resolve().parent
 ADAPTER = DIR / "aigit-agent-demo"
+ADAPTER_PKG = DIR / "demo_host"
 SMOKE = DIR / "smoke.py"
 CONFIG_REL = ".demo-host/aigit-agent.json"
 EVIDENCE_NAME = "aigit-agent-demo-owned.json"
@@ -165,6 +167,19 @@ def setup_mock_agent(tmp: Path, home: Path, cfg: dict) -> tuple[dict, Path, Path
         "MOCK_AGENT_CFG": str(cfg_path),
     })
     return env, mock_bin, log_path
+
+
+def copy_demo_adapter(dst_dir: Path, name: str = "aigit-agent-demo") -> Path:
+    """Copy `aigit-agent-demo` together with its sibling `demo_host/` package."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_bin = dst_dir / name
+    shutil.copy2(ADAPTER, dst_bin)
+    dst_bin.chmod(0o755)
+    dst_pkg = dst_dir / ADAPTER_PKG.name
+    if dst_pkg.exists():
+        shutil.rmtree(dst_pkg)
+    shutil.copytree(ADAPTER_PKG, dst_pkg, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    return dst_bin
 
 
 def call_setup(req: dict, cwd: Path, env: dict, adapter: Path = ADAPTER, extra_args=()) -> tuple[subprocess.CompletedProcess, dict]:

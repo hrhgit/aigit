@@ -13,6 +13,8 @@ fn env_with_agent(name: &str) -> Env {
     let env = Env::empty(name);
     let agent = build_bin(Path::new(SETUP_BIN), "aigit-agent", "aigit-agent");
     link_bin(&env.repo.bin_dir, &agent, "aigit-agent");
+    let agy = build_bin(Path::new(SETUP_BIN), "aigit-host-agy", "aigit-agent-agy");
+    link_bin(&env.repo.bin_dir, &agy, "aigit-agent-agy");
     env.commit_init();
     env
 }
@@ -72,17 +74,36 @@ fn collect_backup_paths(repo: &Path) -> Vec<PathBuf> {
 }
 
 fn write_fake_agy(env: &Env, global_installed: bool) {
-    let script = if global_installed {
-        "#!/bin/sh\necho '[{\"name\":\"aigit-agent\",\"enabled\":true}]'\n"
-    } else {
-        "#!/bin/sh\necho '[]'\n"
-    };
+    let script = r#"#!/bin/sh
+set -eu
+dst="$HOME/.gemini/config/plugins/aigit-agent"
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
+  if [ -f "$dst/plugin.json" ] && [ -f "$dst/hooks.json" ]; then
+    echo '[{"name":"aigit-agent","enabled":true}]'
+  else
+    echo '[]'
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
+  mkdir -p "$dst"
+  cp -R "$3"/. "$dst"/
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then
+  rm -rf "$dst"
+  exit 0
+fi
+exit 1
+"#;
     env.write_bin("agy", script);
     if global_installed {
-        let dir = env.repo.root.join(".gemini/config/plugins/aigit-agent");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("plugin.json"), "{}\n").unwrap();
-        fs::write(dir.join("hooks.json"), "{}\n").unwrap();
+        let res = env.setup(&["--global", "--host", "agy"]);
+        assert_eq!(
+            res.code, 0,
+            "global agy seed failed: {} {}",
+            res.out, res.err
+        );
     }
 }
 
@@ -104,7 +125,7 @@ fn assert_text(path: &Path, expected: &str) {
 fn assert_check_outdated(env: &Env, ctx: &str) -> Value {
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 1, "{ctx}:\n{}", chk.out);
-    assert_eq!(agy_host(&chk.json)["dirs"][0]["outdated"], true, "{ctx}");
+    assert_eq!(agy_host(&chk.json)["dirs"][0]["ok"], false, "{ctx}");
     chk.json
 }
 
@@ -148,18 +169,18 @@ fn clean_agy_install_without_extras_passes_control() {
 
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
-    assert_eq!(step_status(&r1.json, "host:agy"), Some("done"));
+    assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
     assert_clean_pkg_manifest(&manifest(&env, &env.repo.repo));
 
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 0, "{}", chk.out);
-    assert_eq!(agy_host(&chk.json)["dirs"][0]["outdated"], false);
+    assert_eq!(agy_host(&chk.json)["dirs"][0]["ok"], true);
     assert!(unclaimed_paths(&chk.json).is_empty());
 
     let r2 = env.setup(&[]);
     assert_eq!(r2.code, 0);
     assert_eq!(r2.json["changed"], false);
-    assert_eq!(step_status(&r2.json, "host:agy"), Some("skip"));
+    assert_eq!(step_status(&r2.json, "extra-hosts"), Some("done"));
 
     let rm = env.setup(&["--remove"]);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
@@ -205,7 +226,7 @@ fn preexisting_user_files_in_agy_dir_pass_check_and_skip_rerun() {
 
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 0, "extras must not fail --check:\n{}", chk.out);
-    assert_eq!(agy_host(&chk.json)["dirs"][0]["outdated"], false);
+    assert_eq!(agy_host(&chk.json)["dirs"][0]["ok"], true);
     let expected_unclaimed: Vec<(String, String)> = [
         ".agents/plugins/aigit-agent/assets/custom.svg",
         ".agents/plugins/aigit-agent/notes/todo.md",
@@ -219,13 +240,13 @@ fn preexisting_user_files_in_agy_dir_pass_check_and_skip_rerun() {
 
     let dry = env.setup(&["--dry-run"]);
     assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
-    assert_eq!(step_status(&dry.json, "host:agy"), Some("skip"));
+    assert_eq!(step_status(&dry.json, "extra-hosts"), Some("skip"));
     assert_eq!(step_status(&dry.json, "owned"), Some("skip"));
 
     let r2 = env.setup(&[]);
     assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
     assert_eq!(r2.json["changed"], false, "{}", r2.out);
-    assert_eq!(step_status(&r2.json, "host:agy"), Some("skip"));
+    assert_eq!(step_status(&r2.json, "extra-hosts"), Some("done"));
     assert!(collect_backup_paths(&env.repo.repo).is_empty());
 
     let rm = env.setup(&["--remove"]);
@@ -248,7 +269,7 @@ fn preexisting_user_files_in_agy_dir_pass_check_and_skip_rerun() {
 #[test]
 fn post_install_extras_skip_rerun_and_survive_package_upgrade() {
     let env = env_with_agent("agy-post-extras-upgrade");
-    let pkg = env.copy_host_package("agy");
+    env.copy_host_package("agy");
     write_fake_agy(&env, false);
 
     assert_eq!(env.setup(&["--only", "agent"]).code, 0);
@@ -263,21 +284,36 @@ fn post_install_extras_skip_rerun_and_survive_package_upgrade() {
     // 装好后再添用户文件与额外软链接：--check 通过，重跑跳过。
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 0, "post extras must pass --check:\n{}", chk.out);
-    assert_eq!(agy_host(&chk.json)["dirs"][0]["outdated"], false);
+    assert_eq!(agy_host(&chk.json)["dirs"][0]["ok"], true);
     let rerun = env.setup(&[]);
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false, "{}", rerun.out);
-    assert_eq!(step_status(&rerun.json, "host:agy"), Some("skip"));
+    assert_eq!(step_status(&rerun.json, "extra-hosts"), Some("done"));
 
-    // 源插件包真的升级：--check 检出过期，setup 仅更新包内文件并保留额外文件且不认领它们。
-    let upgraded_hooks = "{\"version\":\"upgraded\"}\n";
-    fs::write(pkg.join("hooks.json"), upgraded_hooks).unwrap();
+    // 适配器路径切换模拟真正升级：--check 检出过期，setup 仅原地更新已认领包内文件并保留额外文件且不认领它们。
+    let v2_dir = env.repo.root.join("bin-v2");
+    fs::create_dir_all(&v2_dir).unwrap();
+    let agy_real = build_bin(Path::new(SETUP_BIN), "aigit-host-agy", "aigit-agent-agy");
+    let v2_bin = link_bin(&v2_dir, &agy_real, "aigit-agent-agy");
+    env.repo.git(
+        &env.repo.repo,
+        &[
+            "config",
+            "--local",
+            "aigit-agent.host.agy.path",
+            v2_bin.to_str().unwrap(),
+        ],
+    );
     assert_check_outdated(&env, "real package upgrade must fail --check");
 
     let up = env.setup(&[]);
     assert_eq!(up.code, 0, "{} {}", up.out, up.err);
-    assert_eq!(step_status(&up.json, "host:agy"), Some("done"));
-    assert_text(&dst.join("hooks.json"), upgraded_hooks);
+    assert_eq!(step_status(&up.json, "extra-hosts"), Some("done"));
+    assert!(
+        fs::read_to_string(dst.join("hooks.json"))
+            .unwrap()
+            .contains(v2_bin.to_str().unwrap())
+    );
     assert_text(&dst.join("user-custom.json"), "{\"v\":1}\n");
     assert_text(&dst.join("extra/readme.txt"), "extra\n");
     #[cfg(unix)]
@@ -290,7 +326,7 @@ fn post_install_extras_skip_rerun_and_survive_package_upgrade() {
     let after = env.setup(&[]);
     assert_eq!(after.code, 0);
     assert_eq!(after.json["changed"], false, "{}", after.out);
-    assert_eq!(step_status(&after.json, "host:agy"), Some("skip"));
+    assert_eq!(step_status(&after.json, "extra-hosts"), Some("done"));
 }
 
 #[test]
@@ -347,7 +383,7 @@ fn missing_or_edited_package_files_are_still_detected_alongside_extras() {
 #[test]
 fn same_name_symlinks_for_package_files_are_detected_backed_up_and_not_deleted() {
     let env = env_with_agent("agy-pkg-symlinks");
-    let pkg = env.copy_host_package("agy");
+    env.copy_host_package("agy");
     write_fake_agy(&env, false);
     assert_eq!(env.setup(&["--only", "agent"]).code, 0);
 
@@ -355,7 +391,7 @@ fn same_name_symlinks_for_package_files_are_detected_backed_up_and_not_deleted()
 
     // 1. 无额外文件时，hooks.json 被换成指向“内容完全一致”外部文件的软链接：仍须检出并备份。
     let outside_hooks = env.repo.root.join("outside-hooks.json");
-    let pkg_hooks = fs::read(pkg.join("hooks.json")).unwrap();
+    let pkg_hooks = fs::read(dst.join("hooks.json")).unwrap();
     fs::write(&outside_hooks, &pkg_hooks).unwrap();
     fs::remove_file(dst.join("hooks.json")).unwrap();
     std::os::unix::fs::symlink(&outside_hooks, dst.join("hooks.json")).unwrap();
@@ -467,8 +503,7 @@ fn multi_worktree_extra_files_and_per_dir_drift_are_handled_independently() {
 
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
-    assert_eq!(step_status(&r1.json, "host:agy"), Some("done"));
-    assert_eq!(step_status(&r1.json, "host:agy:w1"), Some("done"));
+    assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
 
     // 仅主目录有额外用户文件时，两个工作目录 --check 均通过，重跑均跳过。
     let chk = env.setup(&["--check"]);
@@ -477,8 +512,7 @@ fn multi_worktree_extra_files_and_per_dir_drift_are_handled_independently() {
     let r2 = env.setup(&[]);
     assert_eq!(r2.code, 0);
     assert_eq!(r2.json["changed"], false, "{}", r2.out);
-    assert_eq!(step_status(&r2.json, "host:agy"), Some("skip"));
-    assert_eq!(step_status(&r2.json, "host:agy:w1"), Some("skip"));
+    assert_eq!(step_status(&r2.json, "extra-hosts"), Some("done"));
 
     // 只改 w1 的包内文件并保留 w1 额外文件：--check 仅报 w1 过期，重跑只修 w1、跳过主目录。
     let w1_dst = w1.join(".agents/plugins/aigit-agent");
@@ -487,13 +521,16 @@ fn multi_worktree_extra_files_and_per_dir_drift_are_handled_independently() {
     let chk_drift = env.setup(&["--check"]);
     assert_eq!(chk_drift.code, 1, "{}", chk_drift.out);
     let dirs = agy_host(&chk_drift.json)["dirs"].as_array().unwrap();
-    assert_eq!(dirs[0]["outdated"], false, "{dirs:?}");
-    assert_eq!(dirs[1]["outdated"], true, "{dirs:?}");
+    assert_eq!(dirs[0]["ok"], true, "{dirs:?}");
+    assert_eq!(dirs[1]["ok"], false, "{dirs:?}");
 
     let fix = env.setup(&[]);
     assert_eq!(fix.code, 0, "{} {}", fix.out, fix.err);
-    assert_eq!(step_status(&fix.json, "host:agy"), Some("skip"));
-    assert_eq!(step_status(&fix.json, "host:agy:w1"), Some("done"));
+    let items = common::step(&fix.json, "extra-hosts")["extra_hosts"][0]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items[0]["changed"], false, "{items:?}");
+    assert_eq!(items[1]["changed"], true, "{items:?}");
     assert_text(&w1_dst.join("w1-note.txt"), "keep-w1\n");
     assert_text(
         &env.repo

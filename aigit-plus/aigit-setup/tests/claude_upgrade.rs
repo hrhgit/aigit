@@ -381,7 +381,7 @@ fn stale_cache_duplicate_entry_and_modified_market_block_mutation() {
         &json!({"plugins":{"aigit-agent@aigit":[{"scope":"project","installPath":cache}]}})
             .to_string(),
     );
-    let old = json!({"type":"command","command":"aigit-agent hook claude Stop"});
+    let old = json!({"type":"command","command":"aigit-agent-claude hook Stop"});
     hooks["hooks"]["Stop"][0]["hooks"]
         .as_array_mut()
         .unwrap()

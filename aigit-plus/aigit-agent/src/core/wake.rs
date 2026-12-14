@@ -20,16 +20,31 @@ use std::time::Duration;
 
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// `aigit agent wake-token [--json]`: print or return the repository's wake token,
-/// generating it on first use.
+/// `aigit agent wake-token [--if-exists] [--json]`: read the repository token,
+/// creating it on first use unless `--if-exists` requests a read-only lookup.
 pub fn token_cmd(cwd: &Path, args: &[String]) -> Value {
-    if args.iter().any(|a| a != "--json") {
-        return failure("usage", "用法：aigit agent wake-token [--json]");
+    let mut if_exists = false;
+    for arg in args {
+        match arg.as_str() {
+            "--if-exists" => if_exists = true,
+            "--json" => {}
+            _ => {
+                return failure(
+                    "usage",
+                    "用法：aigit agent wake-token [--if-exists] [--json]",
+                );
+            }
+        }
     }
     let Some(place) = Place::locate_repo(cwd) else {
         return failure("not_aigit", "这里不是用着 aigit 的仓库");
     };
-    match ensure_token(&place.data()) {
+    let result = if if_exists {
+        read_token(&place.data())
+    } else {
+        ensure_token(&place.data()).map(Some)
+    };
+    match result {
         Ok(token) => json!({"ok": true, "token": token}),
         Err(e) => failure("state", e),
     }
@@ -39,17 +54,20 @@ fn token_path(data: &Path) -> PathBuf {
     state::home(data).join("wake-token")
 }
 
-/// Read the repository's wake token if it already exists; never generates one.
-pub fn read_token(data: &Path) -> Option<String> {
-    let raw = fs::read_to_string(token_path(data)).ok()?;
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+fn read_token(data: &Path) -> Result<Option<String>, String> {
+    let raw = match fs::read_to_string(token_path(data)) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("读取叫醒口令失败".into()),
+    };
+    let token = raw.trim();
+    Ok((!token.is_empty()).then(|| token.to_string()))
 }
 
 /// Return the repository's wake token, creating it atomically (0600 on Unix)
 /// under a lock if it does not exist yet.
 pub fn ensure_token(data: &Path) -> Result<String, String> {
-    if let Some(existing) = read_token(data) {
+    if let Some(existing) = read_token(data)? {
         return Ok(existing);
     }
 
@@ -58,7 +76,7 @@ pub fn ensure_token(data: &Path) -> Result<String, String> {
         .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?
         .ok_or_else(|| format!("没能锁上 {}：等待文件锁超时", lock_path.display()))?;
 
-    if let Some(existing) = read_token(data) {
+    if let Some(existing) = read_token(data)? {
         return Ok(existing);
     }
 
@@ -251,6 +269,8 @@ fn run_wake_pass(
         locked.save(true)?;
         return Ok(PassOutcome::Done(locked));
     };
+    // Bound programs receive a public wake request and query the base for credentials.
+    let in_process = locked.state.session.binding.is_none();
     let address = locked.state.session.wake_to.clone();
     let hook_seq_before = locked.state.session.hook_seq;
     let generation = locked.state.session.session_gen;
@@ -266,7 +286,11 @@ fn run_wake_pass(
     drop(locked);
 
     // Run external host wake I/O with the directory lock released.
-    let token = read_token(data);
+    let token = if in_process {
+        read_token(data).unwrap_or_default()
+    } else {
+        None
+    };
     let wake_res = adapter.wake(&WakeCall {
         session: &session,
         dir: &dir,

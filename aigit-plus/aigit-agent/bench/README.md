@@ -1,6 +1,6 @@
 # `aigit-agent` hook 性能基准与外部宿主对照
 
-`aigit-plus/aigit-agent/bench/hookbench.py` 仅依赖 Python 3 标准库，测量每次工具调用的 hook 端到端耗时、P95 延迟与进程启动次数。可测随包独立程序 `claude` 和 `codex`、底座内置的 `agy` 和 `dsh`，以及外部样例 `demo` 和 `claude-code`。Python 样例与随包 `claude` 的对照方法、子任务口径与局限详见 [claude_host_perf.md](claude_host_perf.md)。
+`aigit-plus/aigit-agent/bench/hookbench.py` 仅依赖 Python 3 标准库，测量每次工具调用的 hook 端到端耗时、P95 延迟与进程启动次数。可测随包独立程序 `agy`、`claude`、`codex`、`dsh`，以及外部样例 `demo` 和 `claude-code`。用 `--compare-legacy-builtin --compare-bin-dir <旧版 bin>` 可对照迁出前的底座原生 hook。Python 样例与随包 `claude` 的对照方法、子任务口径与局限详见 [claude_host_perf.md](claude_host_perf.md)。
 
 ## 隔离与安全边界
 
@@ -13,7 +13,7 @@
 
 每个 `(files, words)` 场景在干净临时仓库中初始化 `N` 个文件、接入工作目录 `w` 并经 `aigit agent tell` 预挂 `W` 条附注（目标分布在 `src/m{(i+1)%N}.txt`），然后按统一顺序执行：`session_start` → `warmup` 轮预热 → `reps` 轮计时（每轮依次 `pre_tool`、追加修改 `src/m0.txt`、`post_edit`、`post_read`）→ 独立短路核对与进程统计 → `aigit agent status --json` 终态核验。
 
-外部程序 `claude`、`codex`、`demo` 和 `claude-code` 仅在各自的临时仓库写入 `git config --local aigit-agent.host.<id>.path <绝对路径>`。默认从对应 `bin_dir` 调用 `aigit-agent-claude hook <事件>` 或 `aigit-agent-codex hook <事件>`。两家普通 `PreToolUse` 均在独立程序内短路，进程统计应为 `entry=1`、`aigit_agent=0`。
+随包程序 `agy`、`claude`、`codex`、`dsh` 以及外部程序 `demo`、`claude-code` 仅在各自的临时仓库写入 `git config --local aigit-agent.host.<id>.path <绝对路径>`。默认从对应 `bin_dir` 调用 `aigit-agent-<id> hook <事件>`。四家普通工具短路均在独立程序内完成，进程统计应为 `entry=1`、`aigit_agent=0`。迁出前基线通过 `--compare-legacy-builtin` 调用旧版 `aigit-agent hook <宿主> <事件>`，计数按实际入口区分。
 
 `claude-code` 与 `claude` 共享完全一致的 Claude Code 原生事件载荷与回复格式。启用 `--subagent` 时，在两条路上按完全相同的子任务元数据（`<transcript>/s1/subagents/agent-<id>.meta.json`）追加验证 `sub_pre_tool`、`sub_post_edit_first`（新子任务触发按需 `lineage` 补查）、`sub_post_edit_cached`（已缓存子任务免补查）、`sub_stop` 与交接归属核对。
 
@@ -38,7 +38,7 @@
 ## 用法
 
 ```sh
-cargo build --locked -p aigit -p aigit-agent -p aigit-host-claude -p aigit-host-codex
+cargo build --locked -p aigit -p aigit-agent -p aigit-host-agy -p aigit-host-claude -p aigit-host-codex -p aigit-host-dsh
 
 # 1. 随包独立程序（默认 claude）
 python3 aigit-plus/aigit-agent/bench/hookbench.py \
@@ -50,10 +50,10 @@ python3 aigit-plus/aigit-agent/bench/hookbench.py \
   /abs/path/to/target/debug /tmp/hookbench-codex-vs-claude.json \
   --host codex --compare-host claude --modes lib,no_lib
 
-# 2. 内置双版本对照（原有 --compare-bin-dir / --compare-entry 用法不变）
+# 2. dsh 迁出前后的入口对照（旧版目录含 aigit-agent，当前目录含 aigit-agent-dsh）
 python3 aigit-plus/aigit-agent/bench/hookbench.py \
-  /abs/path/to/new/bin /tmp/hookbench-cmp.json \
-  --host dsh --compare-bin-dir /abs/path/to/old/bin
+  /abs/path/to/new/bin /tmp/hookbench-dsh-migration.json \
+  --host dsh --compare-bin-dir /abs/path/to/old/bin --compare-legacy-builtin
 
 # 3. 外部示例宿主与随包宿主对照（默认 claude，可用 --host dsh 指定内置基线）
 python3 aigit-plus/aigit-agent/bench/hookbench.py \
@@ -82,5 +82,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/bench/hookbench.py \
 ## 输出 JSON 结构
 
 - 顶层：`ok`、`unit`（`"ms"`）、`timing_scope`、`simulation_note`、`environment`（平台、CPU、负载、Python/Git/aigit 版本、HEAD 提交号）、`bin_dir`、`host`、`entry`、`reps`、`warmup`、`rounds`、`order`、`subagent`、`proc_method`（`"strace"` / `"shims"` / `null`）、可选 `program`、`proc_note`；未指定 `--modes` 时顶层含 `git_mode`、`rows`、可选 `compare`；指定 `--modes` 时顶层含 `modes.{lib,no_lib}`，每项包含 `rounds`、`round_orders`、`rows`、`per_round` 与可选 `compare`。失败时为 `ok: false` 与 `error`。
-- `rows[*]`：每个 `(files, words)` 包含 `pre_tool`、`post_edit`、`post_read`（启用 `--subagent` 时另含 `sub_pre_tool`、`sub_post_edit_first`、`sub_post_edit_cached`、`sub_stop` 与 `subagent_parity_check`），每项含 `samples`、`failed_samples`、`median_ms`、`p90_ms`、`p95_ms`、`max_ms`、多轮时含 `round_medians_ms`，以及 `procs`（`available`、`method`、`reason`、`entry`、`aigit_agent`、`extra_base`、`aigit`、`git`、`total`）；短路项另含 `short_circuit_check`（`ok`、`method`、`trapped`）。
+- `rows[*]`：每个 `(files, words)` 包含 `pre_tool`、`post_edit`、`post_read`（启用 `--subagent` 时另含 `sub_pre_tool`、`sub_post_edit_first`、`sub_post_edit_cached`、`sub_stop` 与 `subagent_parity_check`），每项含 `samples`、`failed_samples`、`median_ms`、`p90_ms`、`p95_ms`、`max_ms`、多轮时含 `round_medians_ms`，以及 `procs`（`available`、`method`、`reason`、`entry`、`entry_is_agent`、`aigit_agent`、`extra_base`、`aigit`、`git`、`total`）；短路项另含 `short_circuit_check`（`ok`、`method`、`trapped`）。
 - `compare`：包含基线侧 `bin_dir`、`host`、`entry`、可选 `program`、`rows` 以及 `delta`（各项的 `median_ms_diff`、`median_pct`、`p95_ms_diff`、`p95_pct` 与 `procs_diff`）。

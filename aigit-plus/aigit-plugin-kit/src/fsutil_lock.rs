@@ -7,7 +7,7 @@
 use crate::platform;
 use std::fs::{self, File, FileTimes, OpenOptions, TryLockError};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 /// 持有的文件锁（排他或共享）。`Drop` 时显式 `unlock()`。
@@ -238,6 +238,51 @@ pub fn try_lock_exclusive_checked_within(
     }
 }
 
+/// 根据 Git 公共目录与目标相对路径（如 `info/exclude`）推导出跨工作树、跨语言共用的锁路径：
+/// `<规范化 common_dir>/aigit-<相对路径以 '-' 连接>.lock`（例如 `<common_dir>/aigit-info-exclude.lock`）。
+///
+/// 锁文件放在 `<common_dir>/` 下而不是目标子目录内，避免与 Git 自身的 `*.lock` 存在性锁混用，
+/// 也不必在加锁前创建或穿越目标子目录（如 `info/`）。
+pub fn common_file_lock_path(common_dir: &Path, rel_path: &str) -> io::Result<PathBuf> {
+    if rel_path.is_empty()
+        || rel_path.starts_with(['/', '\\'])
+        || rel_path.ends_with(['/', '\\'])
+        || rel_path.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("共享文件相对路径无效：{rel_path:?}"),
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains(':')
+            || seg.chars().any(char::is_control)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("共享文件相对路径包含非法段：{rel_path:?}"),
+            ));
+        }
+        parts.push(seg);
+    }
+    let base = super::dir_key(common_dir);
+    Ok(base.join(format!("aigit-{}.lock", parts.join("-"))))
+}
+
+/// 在 `timeout` 内对 Git 公共目录内共享文件（如 `info/exclude`）对应的统一锁路径取排他锁并核对 inode。
+pub fn try_lock_common_file_within(
+    common_dir: &Path,
+    rel_path: &str,
+    timeout: Duration,
+) -> io::Result<Option<FileLock>> {
+    let path = common_file_lock_path(common_dir, rel_path)?;
+    try_lock_exclusive_checked_within(&path, timeout)
+}
+
 /// 不建文件、不改修改时间地探测 `path` 当前是否正被锁住（给 `--dry-run` 用）。
 /// 文件不存在时返回 `Ok(false)`。
 pub fn probe_lock_busy(path: &Path) -> io::Result<bool> {
@@ -359,6 +404,65 @@ mod tests {
         assert!(lock_shared_checked(&link).is_err());
         assert!(try_lock_exclusive_checked(&link).is_err());
         assert!(probe_lock_busy(&link).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn common_file_lock_path_is_canonical_and_rejects_invalid_rel_paths() {
+        let dir = temp_dir("common-file-lock");
+        let common = dir.join("repo.git");
+        fs::create_dir_all(&common).unwrap();
+        let expected = common
+            .canonicalize()
+            .unwrap()
+            .join("aigit-info-exclude.lock");
+
+        assert_eq!(
+            common_file_lock_path(&common, "info/exclude").unwrap(),
+            expected
+        );
+        assert_eq!(
+            common_file_lock_path(&common.join("."), "info\\exclude").unwrap(),
+            expected
+        );
+        for bad in [
+            "",
+            "/info/exclude",
+            "info/",
+            "../exclude",
+            "info/.",
+            "info//exclude",
+            "a\0b",
+        ] {
+            assert!(
+                common_file_lock_path(&common, bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        let guard = try_lock_common_file_within(&common, "info/exclude", Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.join("common-link");
+            std::os::unix::fs::symlink(&common, &link).unwrap();
+            assert_eq!(
+                common_file_lock_path(&link, "info/exclude").unwrap(),
+                expected
+            );
+            assert!(
+                try_lock_common_file_within(&link, "info/exclude", Duration::from_millis(20))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        drop(guard);
+        assert!(
+            try_lock_common_file_within(&common, "info/exclude", Duration::ZERO)
+                .unwrap()
+                .is_some()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

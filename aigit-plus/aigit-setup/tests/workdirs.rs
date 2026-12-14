@@ -97,13 +97,18 @@ fn connect_triggers_on_event_to_install_hooks_and_failures_alarm_without_blockin
     write_fake_claude_with_fail_marker(&env, &claude_log, &fail_marker);
     env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
 
-    // 1. 首次 setup：装上 agent、登记 setup on-event/status、写 info/exclude、装主仓库 hook。
+    // 1. 首次 setup：装上 agent、登记 setup on-event/status、装主仓库 hook（由各独立宿主维护 info/exclude）。
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert_eq!(step_status(&r1.json, "setup:on-event"), Some("done"));
-    assert_eq!(step_status(&r1.json, "exclude"), Some("done"));
+    assert_eq!(step_status(&r1.json, "exclude"), Some("skip"));
     assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
-    assert_eq!(step_status(&r1.json, "host:agy"), Some("done"));
+    let exclude = fs::read_to_string(env.repo.repo.join(".git/info/exclude")).unwrap_or_default();
+    assert!(
+        exclude.contains("/.agents/plugins/aigit-agent/")
+            && exclude.contains("/.claude/settings.json"),
+        "{exclude}"
+    );
     let setup_st = env.setup(&["status"]);
     assert_eq!(setup_st.code, 0, "{} {}", setup_st.out, setup_st.err);
     assert_eq!(setup_st.json["installed"], true);
@@ -213,15 +218,13 @@ fn rerun_repairs_existing_workdirs_check_lists_missing_and_remove_cleans_all() {
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
-    assert_eq!(
-        common::step(&r1.json, "extra-hosts")["extra_hosts"][0]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(step_status(&r1.json, "host:agy"), Some("done"));
-    assert_eq!(step_status(&r1.json, "host:agy:w0"), Some("done"));
+    let ext_hosts = common::step(&r1.json, "extra-hosts")["extra_hosts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ext_hosts.len(), 2, "{ext_hosts:?}");
+    for host in ext_hosts {
+        assert_eq!(host["items"].as_array().unwrap().len(), 2, "{host}");
+    }
 
     // 2. 再建 w1（由 on-event 接好后），人为删掉 w0 和 w1 里的项目级 hook，测 --check 逐目录检出。
     let w1 = env.repo.root.join("w1");
@@ -266,24 +269,36 @@ fn rerun_repairs_existing_workdirs_check_lists_missing_and_remove_cleans_all() {
         .unwrap();
     assert_eq!(agy["ok"], false, "{agy}");
     assert_eq!(agy["missing_dirs"].as_array().unwrap().len(), 2, "{agy}");
+    for host in [claude, agy] {
+        let problem = host["problem"].as_str().unwrap();
+        for dir in [&w0, &w1] {
+            assert!(problem.contains(dir.to_str().unwrap()), "{problem}");
+        }
+        assert!(
+            !problem.contains(env.repo.repo.to_str().unwrap()),
+            "{problem}"
+        );
+    }
 
     // 3. 重跑 setup：主仓库跳过，w0 和 w1 补装。
     let repair = env.setup(&[]);
     assert_eq!(repair.code, 0, "{} {}", repair.out, repair.err);
     assert_eq!(repair.json["changed"], true);
-    let items = common::step(&repair.json, "extra-hosts")["extra_hosts"][0]["items"]
+    let ext_hosts = common::step(&repair.json, "extra-hosts")["extra_hosts"]
         .as_array()
         .unwrap();
-    assert_eq!(items.len(), 3);
-    for item in items {
-        assert_eq!(
-            item["changed"],
-            item["dir"] != serde_json::json!(env.repo.repo)
-        );
+    assert_eq!(ext_hosts.len(), 2, "{ext_hosts:?}");
+    for host in ext_hosts {
+        let items = host["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{host}");
+        for item in items {
+            assert_eq!(
+                item["changed"],
+                item["dir"] != serde_json::json!(env.repo.repo),
+                "{host}"
+            );
+        }
     }
-    assert_eq!(step_status(&repair.json, "host:agy"), Some("skip"));
-    assert_eq!(step_status(&repair.json, "host:agy:w0"), Some("done"));
-    assert_eq!(step_status(&repair.json, "host:agy:w1"), Some("done"));
 
     // 4. 再重跑幂等无改动，--check 通过。
     let rerun = env.setup(&[]);
@@ -475,7 +490,7 @@ if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
 fi
 if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
   mkdir -p "$HOME/.gemini/config/plugins/aigit-agent"
-  touch "$HOME/.gemini/config/plugins/aigit-agent/plugin.json" "$HOME/.gemini/config/plugins/aigit-agent/hooks.json"
+  cp -R "$3"/. "$HOME/.gemini/config/plugins/aigit-agent"/
   exit 0
 fi
 if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then

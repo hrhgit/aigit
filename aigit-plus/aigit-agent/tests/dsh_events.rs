@@ -1,7 +1,7 @@
 //! Lifecycle, pre-step, turn-end, unrelated, and validation parse tests for the dsh host adapter.
 
 use aigit_agent::contract::{Host, Moment, Reply, Subagent, SubagentMoment};
-use aigit_agent::hosts::dsh::Dsh;
+use aigit_host_dsh::Dsh;
 use serde_json::json;
 use std::path::Path;
 

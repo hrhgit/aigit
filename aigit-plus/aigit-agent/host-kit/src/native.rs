@@ -1,8 +1,7 @@
 //! Shared native hook parsing from raw stdin bytes to [`HookEvent`] or an
 //! immediate native [`Output`].
 //!
-//! Used by both the built-in `aigit-agent hook` entry point and standalone
-//! Rust host adapters before calling the base.
+//! Standalone adapters run this before opening a connection to the base.
 
 use crate::before_tool_peek::{self, Peek};
 use crate::contract::{HookEvent, Host, Output, Reply};

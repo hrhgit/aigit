@@ -1,10 +1,8 @@
 //! Reply capability (`can_reply`) and rendering (`render`) tests
 //! for the Antigravity (`agy`) host adapter.
 
-use aigit_agent::{
-    contract::{HookEvent, Host, Moment, Reply, TurnEnd, TurnOutcome},
-    hosts::agy::Agy,
-};
+use aigit_agent::contract::{HookEvent, Host, Moment, Reply, TurnEnd, TurnOutcome};
+use aigit_host_agy::Agy;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 

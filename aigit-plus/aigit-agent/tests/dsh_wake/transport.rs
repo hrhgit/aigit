@@ -39,10 +39,10 @@ fn setup_idle_dsh(label: &str, session: &str, port: u16, token: &str) -> Scene {
 fn dsh_quiet_turn_end(scene: &Scene, session: &str, wake: Option<(u16, &str)>) -> Value {
     dsh_hook(
         scene,
-        "turn-end",
+        "turn/end",
         &with_wake(
             json!({
-                "hook": "turn-end",
+                "hook": "turn/end",
                 "dsh_event": "turn/end",
                 "session_id": session,
                 "cwd": scene.dir("a"),
@@ -60,10 +60,10 @@ fn dsh_quiet_turn_end(scene: &Scene, session: &str, wake: Option<(u16, &str)>) -
 fn dsh_turn_start(scene: &Scene, session: &str, wake: Option<(u16, &str)>) -> Value {
     dsh_hook(
         scene,
-        "turn-start",
+        "agent/pre-step",
         &with_wake(
             json!({
-                "hook": "turn-start",
+                "hook": "agent/pre-step",
                 "dsh_event": "agent/pre-step",
                 "session_id": session,
                 "cwd": scene.dir("a"),

@@ -74,11 +74,7 @@ pub(super) fn broken_stdout(
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success(), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(if matches!(host, "claude" | "codex") {
-            "原生输出写入失败"
-        } else {
-            "stdout"
-        }),
+        String::from_utf8_lossy(&out.stderr).contains("原生输出写入失败"),
         "{out:?}"
     );
 }
