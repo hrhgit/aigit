@@ -60,6 +60,7 @@ pub(crate) fn dry_run_report(repo: &Repo, input: &DryRunInput<'_>) -> Result<(Va
         "running": running,
         "remote": input.opts.remote,
         "url": input.remote_url,
+        "site": repo.site(),
         "versions": input.effective_versions,
         "github_push_interval": input.will_set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
         "notices": input.notices,

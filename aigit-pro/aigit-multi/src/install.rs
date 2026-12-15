@@ -42,12 +42,7 @@ struct Step4Result {
 }
 
 fn step_err(step: u8, title: &str, e: Error) -> Error {
-    let prefix = format!("步骤 {step}（{title}）失败：");
-    if e.message.starts_with(&prefix) {
-        e
-    } else {
-        Error::new(e.code, format!("{prefix}{}", e.message))
-    }
+    Error::new(e.code, format!("步骤 {step}（{title}）失败：{}", e.message))
 }
 
 /// 执行 `aigit multi install <remote> [--dry-run] [--moved] [--main-only]`。
@@ -145,7 +140,8 @@ fn step5_finish_install(
         true
     };
 
-    let notices = build_notices(cfg.versions, &opts.remote, remote_url, &repo.site());
+    let site = repo.site();
+    let notices = build_notices(cfg.versions, &opts.remote, remote_url, &site);
     let final_rel = outcome.trunk_relation.unwrap_or(Relation::Same);
     let global_versions_off = !opts.main_only && !cfg.versions;
 
@@ -157,6 +153,7 @@ fn step5_finish_install(
         "running": running,
         "remote": opts.remote,
         "url": remote_url,
+        "site": site,
         "versions": cfg.versions,
         "github_push_interval": step4.set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
         "notices": notices,

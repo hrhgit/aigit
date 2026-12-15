@@ -68,7 +68,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         } else if message.is_empty() {
             message = "退出码不是 0，没说原因".to_string();
         }
-        return failed(out, &code, with_path_hint(message));
+        return failed(out, &code, message);
     }
     if !plan.queued {
         out["ok"] = json!(true);
@@ -77,7 +77,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     let entry = entry_of(&ran.value);
     let entry = match wait(source, entry) {
         Ok(entry) => entry,
-        Err((code, message)) => return failed(out, &code, with_path_hint(message)),
+        Err((code, message)) => return failed(out, &code, message),
     };
     settle(out, entry)
 }
@@ -250,7 +250,9 @@ fn tell_failure(out: Value, other: TellOutcome) -> (u16, Value) {
         .map(str::to_string)
         .unwrap_or_else(|| match other {
             TellOutcome::Failed { message, .. } => message,
-            TellOutcome::NoAgent => "没有找到程序 aigit-agent".to_string(),
+            TellOutcome::NoAgent => {
+                "没有找到程序 aigit-agent（可把插件所在目录加进 aigit.pluginPath：git config --add aigit.pluginPath <目录>，立即生效、不用重启服务）".to_string()
+            }
             TellOutcome::NoPaths => {
                 "知道就行的附注要挂在文件上（paths）；不挂文件的只能是要它办的事".to_string()
             }
@@ -259,7 +261,7 @@ fn tell_failure(out: Value, other: TellOutcome) -> (u16, Value) {
             TellOutcome::DirUnknown => "没找到这个改动的工作目录".to_string(),
             TellOutcome::Delivered { .. } => unreachable!(),
         });
-    failed(out, &code, with_path_hint(message))
+    failed(out, &code, message)
 }
 
 enum TellChoice {
@@ -335,17 +337,6 @@ fn waited_entry(said: &Value) -> Option<Value> {
         .cloned()
 }
 
-/// 报错提到“没有找到程序”且原话尚未给出 `aigit.pluginPath` 提示时，补一句可立即生效的配置提示（无需重启）。
-fn with_path_hint(message: String) -> String {
-    if message.contains("没有找到程序") && !message.contains("aigit.pluginPath") {
-        format!(
-            "{message}（可把插件所在目录加进 aigit.pluginPath：git config --add aigit.pluginPath <目录>，立即生效、不用重启服务）"
-        )
-    } else {
-        message
-    }
-}
-
 /// 排进队的请求的结果：落了（或者主干已经有了）算成；hook 说还要等也算命令成了，只是还没
 /// 落；被拒、取消算没成，原因照内核给的说。
 fn settle(mut out: Value, entry: Value) -> (u16, Value) {
@@ -381,7 +372,6 @@ fn settle(mut out: Value, entry: Value) -> (u16, Value) {
             "rejected"
         });
     }
-    let message = if ok { message } else { with_path_hint(message) };
     out["message"] = json!(message);
     (200, out)
 }
@@ -410,25 +400,14 @@ mod tests {
                 .contains("aigit.pluginPath")
         );
 
-        let missing = json!({"entry": 3, "state": "rejected", "reason": "hook",
-            "detail": {"message": "aigit-gate：没有找到程序 aigit-gate（配置 aigit.preLand 里登记了 gate）"}});
-        let (_, out) = settle(base.clone(), missing);
-        assert_eq!(out["ok"], false);
-        assert_eq!(out["error"], "rejected");
-        let msg = out["message"].as_str().unwrap();
-        assert!(msg.contains("没有找到程序 aigit-gate"), "{msg}");
-        assert!(
-            msg.contains("git config --add aigit.pluginPath")
-                && !msg.contains("aigit-web.path")
-                && !msg.contains("aigit web stop"),
-            "{msg}"
-        );
-
-        // 内核已自带 aigit.pluginPath 提示时不重复追加。
+        // 内核在找不到插件时已自带 aigit.pluginPath 提示；`settle` 直接透传，不解析原话也不重复追加。
         let already_hinted = json!({"entry": 3, "state": "rejected", "reason": "hook",
             "detail": {"message": "aigit-gate：没有找到程序 aigit-gate；若它不在 PATH 里，可把所在目录加进 aigit.pluginPath：git config --add aigit.pluginPath <目录>（配置 aigit.preLand 里登记了 gate）"}});
         let (_, out2) = settle(base.clone(), already_hinted);
+        assert_eq!(out2["ok"], false);
+        assert_eq!(out2["error"], "rejected");
         let msg2 = out2["message"].as_str().unwrap();
+        assert!(msg2.contains("没有找到程序 aigit-gate"), "{msg2}");
         assert_eq!(
             msg2.matches("git config --add aigit.pluginPath").count(),
             1,

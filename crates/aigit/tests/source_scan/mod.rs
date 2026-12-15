@@ -38,12 +38,24 @@ pub enum Tok {
 }
 
 pub fn tokenize_prod(src: &str) -> Vec<Tok> {
+    tokenize_prod_with_lines(src)
+        .into_iter()
+        .map(|(_, tok)| tok)
+        .collect()
+}
+
+/// Like [`tokenize_prod`], keeping each token's 1-based starting line number.
+pub fn tokenize_prod_with_lines(src: &str) -> Vec<(usize, Tok)> {
     let bytes = src.as_bytes();
     let mut i = 0;
+    let mut line = 1usize;
     let mut raw = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+        } else if b.is_ascii_whitespace() {
             i += 1;
         } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
@@ -54,6 +66,9 @@ pub fn tokenize_prod(src: &str) -> Vec<Tok> {
             i += 2;
             let mut depth = 1usize;
             while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
                 if bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     depth += 1;
                     i += 2;
@@ -65,27 +80,34 @@ pub fn tokenize_prod(src: &str) -> Vec<Tok> {
                 }
             }
         } else if let Some((s, next)) = read_raw_string(bytes, i) {
-            raw.push(Tok::Str(s));
+            let start_line = line;
+            line += bytes[i..next].iter().filter(|&&c| c == b'\n').count();
+            raw.push((start_line, Tok::Str(s)));
             i = next;
-        } else if b == b'"' {
-            let (s, next) = read_quoted_string(bytes, i);
-            raw.push(Tok::Str(s));
+        } else if b == b'"' || (b == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'"') {
+            let start_line = line;
+            let quote = if b == b'b' { i + 1 } else { i };
+            let (s, next) = read_quoted_string(bytes, quote);
+            line += bytes[i..next].iter().filter(|&&c| c == b'\n').count();
+            raw.push((start_line, Tok::Str(s)));
             i = next;
         } else if b == b'\'' {
-            i = skip_char_or_lifetime(bytes, i);
+            let next = skip_char_or_lifetime(bytes, i);
+            line += bytes[i..next].iter().filter(|&&c| c == b'\n').count();
+            i = next;
         } else if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            raw.push(Tok::Ident(src[start..i].to_string()));
+            raw.push((line, Tok::Ident(src[start..i].to_string())));
         } else {
-            raw.push(Tok::Punct(b as char));
+            raw.push((line, Tok::Punct(b as char)));
             i += 1;
         }
     }
-    strip_cfg_test(raw)
+    strip_cfg_test_with_lines(raw)
 }
 
 fn read_raw_string(bytes: &[u8], i: usize) -> Option<(String, usize)> {
@@ -162,7 +184,7 @@ fn skip_char_or_lifetime(bytes: &[u8], i: usize) -> usize {
 }
 
 /// Drop `#[cfg(test)]` attributes together with the item (`{ ... }` or `;`) they guard.
-fn strip_cfg_test(tokens: Vec<Tok>) -> Vec<Tok> {
+fn strip_cfg_test_with_lines(tokens: Vec<(usize, Tok)>) -> Vec<(usize, Tok)> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
@@ -177,24 +199,24 @@ fn strip_cfg_test(tokens: Vec<Tok>) -> Vec<Tok> {
     out
 }
 
-fn is_cfg_test_attr(t: &[Tok], i: usize) -> bool {
+fn is_cfg_test_attr(t: &[(usize, Tok)], i: usize) -> bool {
     i + 6 < t.len()
-        && t[i] == Tok::Punct('#')
-        && t[i + 1] == Tok::Punct('[')
-        && t[i + 2] == Tok::Ident("cfg".into())
-        && t[i + 3] == Tok::Punct('(')
-        && t[i + 4] == Tok::Ident("test".into())
-        && t[i + 5] == Tok::Punct(')')
-        && t[i + 6] == Tok::Punct(']')
+        && t[i].1 == Tok::Punct('#')
+        && t[i + 1].1 == Tok::Punct('[')
+        && t[i + 2].1 == Tok::Ident("cfg".into())
+        && t[i + 3].1 == Tok::Punct('(')
+        && t[i + 4].1 == Tok::Ident("test".into())
+        && t[i + 5].1 == Tok::Punct(')')
+        && t[i + 6].1 == Tok::Punct(']')
 }
 
-fn skip_guarded_item(t: &[Tok], mut i: usize) -> usize {
+fn skip_guarded_item(t: &[(usize, Tok)], mut i: usize) -> usize {
     // Skip any stacked attributes on the same `#[cfg(test)]` item.
-    while i + 1 < t.len() && t[i] == Tok::Punct('#') && t[i + 1] == Tok::Punct('[') {
+    while i + 1 < t.len() && t[i].1 == Tok::Punct('#') && t[i + 1].1 == Tok::Punct('[') {
         i += 2;
         let mut depth = 1usize;
         while i < t.len() && depth > 0 {
-            match t[i] {
+            match t[i].1 {
                 Tok::Punct('[') => depth += 1,
                 Tok::Punct(']') => depth -= 1,
                 _ => {}
@@ -203,13 +225,13 @@ fn skip_guarded_item(t: &[Tok], mut i: usize) -> usize {
         }
     }
     while i < t.len() {
-        match t[i] {
+        match t[i].1 {
             Tok::Punct(';') => return i + 1,
             Tok::Punct('{') => {
                 i += 1;
                 let mut depth = 1usize;
                 while i < t.len() && depth > 0 {
-                    match t[i] {
+                    match t[i].1 {
                         Tok::Punct('{') => depth += 1,
                         Tok::Punct('}') => depth -= 1,
                         _ => {}

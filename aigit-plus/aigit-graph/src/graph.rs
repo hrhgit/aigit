@@ -158,14 +158,11 @@ impl Graph {
             new_commit.clone()
         };
         let deltas = repo.diff_tree(&self.commit, &target).map_err(|e| {
-            if fast_oid
-                && e.code == "git"
-                && (e.message.contains("ambiguous argument")
-                    || e.message.contains("unknown revision")
-                    || e.message.contains("expected commit type")
-                    || e.message.contains("bad object"))
-            {
-                crate::Error::new("no_commit", format!("找不到提交：{new_commit}"))
+            if fast_oid && e.code == "git" {
+                match repo.resolve_commit(Some(&new_commit)) {
+                    Err(res) if res.code == "no_commit" => res,
+                    _ => e,
+                }
             } else {
                 e
             }
