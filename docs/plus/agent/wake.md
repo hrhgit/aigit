@@ -36,7 +36,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   （明细见 [hosts/README.md](hosts/README.md) 与 [host-wire.md](host-wire.md)）。适配器在正向 hook 的
   会话绑定中声明 `wake` 能力并通过 `wake_witness` 上报地址（`claude`/`codex`/`dsh` 内联 `address`，
   `agy` 用 `deferred` 配合按需 `wake_address` 查询缓存端口，按目录保存在 `session.wake_to`，换会话或结束时清零）。
-  触发叫醒时，底座核对本地登记与程序文件身份后调用 `<program> wake`（仅传
+  触发叫醒时，底座核对协议版本与缓存登记（随包宿主回退同目录程序）后调用 `<program> wake`（仅传
   `version`/`id`/`session`/`dir`/`address`/`text`，不传内部口令或数据目录，也不改投其他宿主或查 `PATH`）。
 
 ## 叫醒成功与失败
@@ -47,21 +47,20 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 - **成功（`Delivered`）**：清在途锁，交出去的话标为完成，撤掉 `wake_failed` 警报，仅在
   `hook_seq` 未前进时翻回 `Busy`，记下 `woken = {at, ok: true, why: ""}`。
 - **明确失败（`Failed`）与 4 轮上限**：清在途锁，保留待办（`wake_unconfirmed: false`）与空闲状态（可重试），记下
-  `woken = {at, ok: false, why}`（在 `aigit agent status` 可见）。外部宿主在调用前即被拒（未登记、程序路径或
-  `file_stamp` 已变更、检测到 `AIGIT_AGENT_HOST_CALL` 同层递归、请求超过 4 MiB 上限），或进程启动失败，均归
+  `woken = {at, ok: false, why}`（在 `aigit agent status` 可见）。外部宿主在调用前即被拒（未登记、协议版本不兼容、
+  检测到 `AIGIT_AGENT_HOST_CALL` 同层递归、请求超过 4 MiB 上限），或进程启动失败，均归
   `Failed`；适配器正常退出（退出码 `0`）并返回合法 v1 JSON 对象 `outcome: "failed"` 时亦归 `Failed`
   （`message` 为空时由底座补非空原因）。并发重标导致连续 4 轮（`MAX_WAKE_PASSES`）仍未收敛时，清掉
   `wake_dirty` 并挂 `wake_failed` 警报。叫醒失败不影响 `tell`/`on-event` 退出码。
 - **未确认（`Unconfirmed`）**：外部适配器启动后，只要返回 `"uncertain"`，或发生 5 秒超时（杀整个进程组）、
   非零/异常退出（即使标准输出已打印 JSON）、返回空输出/残缺 JSON/多值/非 JSON 对象（含位置数组）/缺少或重复必填字段/
   `version` 或 `id` 不匹配/未知 `outcome`，
-  均按 `Unconfirmed` 处理——清在途锁、**留住待办**并置 `wake_unconfirmed: true` 与 `due_next_turn: true`，
-  `hook_seq` 未前进时翻回 `Busy` 并记 `woken.ok = false`（理由非空）。系统不会盲目再次启动适配器（即使并发
-  `wake_dirty` 或之后重新空闲也不再自动叫醒该待办），也不会改投其他宿主或转给其他会话（在途换会话/结束时旧结果按
-  `session_gen` 丢弃）；该待办留待原会话下一次正常 hook（如 `TurnStart`/`BeforeModel` 带 `context`，或
-  `TurnEnd` 带 `continue`）送出并经回执确认。
+  均按 `Unconfirmed` 处理——清在途锁、**留住本次待办**并置 `wake_unconfirmed: true` 与 `due_next_turn: true`，
+  同时**保持会话空闲态**（不误翻 `Busy`，新到的无关待办仍可正常叫醒，而本次未确认待办绝不自动重叫），记 `woken.ok = false`（理由非空）。
+  系统不会改投其他宿主或转给其他会话（在途换会话/结束时旧结果按 `session_gen` 丢弃）；该待办留待原会话下一次正常 hook
+  （如 `TurnStart`/`BeforeModel` 带 `context`，或 `TurnEnd` 带 `continue`）送出并经回执确认。
 - **随包四家路径对照**（均经 `<program> wake` 返回 v1 回执，由底座按 5 秒时限监管进程组）：
-  - `aigit-agent-agy wake`（通过配套底座只读查询口令）与 `aigit-agent-dsh wake` 的本机 TCP 连接失败、写出失败或对端明确拒收时回报 `failed`（底座记 `Failed`）。
+  - `aigit-agent-agy wake`（默认进程内只读仓库口令，覆写 `AIGIT_AGENT_BIN` 时经底座只读查询）与 `aigit-agent-dsh wake` 的本机 TCP 连接失败、写出失败或对端明确拒收时回报 `failed`（底座记 `Failed`）。
     完整写出后，读回复超时（3 秒）、提前断开或回执解析失败均回报 `uncertain`（底座记 `Unconfirmed`），保留待办等正常 hook 再交，禁止自动重叫。
   - `claude` 通过 `aigit-agent-claude wake` 核对空闲并写本机 Unix socket。核对失败或写入出错按 `Failed` 处理，写完即 `Delivered`。
   - `aigit-agent-codex wake` 调用 `codex queue`。退出码 `0` 为 `Delivered`，锁校验失败、启动失败或正常返回非零退出码为 `Failed`。超时、信号中断或无法取得退出状态时记 `Unconfirmed`。底座按 5 秒时限清理整棵进程树。
@@ -85,10 +84,7 @@ ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token) agy
 `aigit-agent wake-token --if-exists [--json]` 只读已有口令，跳过创建锁。缺少口令时退出码为 `0`，
 文本模式输出空行，JSON 模式输出 `{"ok":true,"token":null}`。读取出错或找不到仓库时返回非零退出码。
 
-`aigit-agent-agy wake` 在请求指定的工作目录运行配套底座的 `wake-token --if-exists --json`，
-清除会改变仓库定位的环境变量。底座路径取 `AIGIT_AGENT_BIN` 指定的绝对路径，未设置时只查适配器同目录。
-查询限时 1 秒，计入整次叫醒的 5 秒时限。缺少口令、查询失败或超时都在发送前返回 `failed`。
-查询结果仅用于本机 HTTP 请求头，回执和状态里只记录诊断信息。
+`aigit-agent-agy wake` 默认在进程内按请求目录只读已有口令（忽略调用环境中会改变仓库定位的 `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`，不额外拉起底座子进程）。仅当测试或环境显式设置 `AIGIT_AGENT_BIN`（须绝对路径）时，才在请求目录拉起该底座执行 `wake-token --if-exists --json`（查询限时 1 秒，计入整次叫醒的 5 秒时限）。缺少口令、查询失败或超时都在发送前返回 `failed`。查询结果仅用于本机 HTTP 请求头，回执和状态里只记录诊断信息。
 
 启动 `agy` 时省略 `ANTIGRAVITY_SERVER_CSRF_TOKEN` 也能正常用 hook，只是闲着时叫醒会被 `401` 拒绝（仓库尚未生成口令文件
 时直接记失败，不偷偷新建），话留到下一轮。同一 `agy` 进程跨多个独立仓库时，只有传入对应

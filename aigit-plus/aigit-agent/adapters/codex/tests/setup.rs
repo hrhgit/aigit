@@ -450,10 +450,46 @@ fn two_worktrees_share_one_install_and_the_original_registration() {
     }
     let mut moved = lab;
     moved.program = PathBuf::from(BIN);
-    for op in ["check", "plan", "install", "remove"] {
-        moved.reject(op);
-    }
+    // Moved binary path marks the managed marketplace/cache outdated and self-upgrades in place.
+    moved.call("check", false, false);
+    moved.call("plan", false, true);
     assert_eq!(moved.calls(), 2);
+    moved.call("install", true, true);
+    assert_eq!(moved.calls(), 4);
+    assert!(
+        fs::read_to_string(moved.home.join(SOURCE).join("hooks/hooks.json"))
+            .unwrap()
+            .contains(BIN)
+    );
+    moved.call("check", true, false);
+    moved.call("remove", false, true);
+    assert!(!moved.home.join(SOURCE).exists());
+}
+
+#[test]
+fn extra_toml_metadata_keys_are_tolerated_while_foreign_source_stays_blocked() {
+    let lab = Sandbox::new();
+    lab.call("install", true, true);
+    let config_path = lab.home.join("config.toml");
+    let raw = fs::read_to_string(&config_path).unwrap();
+    let updated = raw
+        .replace(
+            "source_type=\"local\"\n",
+            "source_type=\"local\"\nupdated_at=\"2026-12-14\"\n",
+        )
+        .replace(
+            "enabled=true\n",
+            "enabled=true\ninstalled_at=\"2026-12-14\"\n",
+        );
+    assert!(
+        updated.contains("updated_at") && updated.contains("installed_at"),
+        "{raw}"
+    );
+    fs::write(&config_path, updated).unwrap();
+
+    lab.call("check", true, false);
+    lab.call("install", true, false);
+    lab.call("remove", false, true);
 }
 
 #[test]

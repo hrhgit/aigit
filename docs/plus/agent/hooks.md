@@ -16,8 +16,9 @@
   `core::delivery::receipt::decide_bound` 与反向叫醒入口 `core::wake_dir_with`（经 `WakeAdapter` / `WakeRegistry`）
   均不依赖原生 `Host` 或四家名字。四家随包宿主均已迁出为独立适配程序，分别调用
   `aigit-agent-claude hook <事件>`、`aigit-agent-codex hook <事件>`、
-  `aigit-agent-agy hook <事件>` 和 `aigit-agent-dsh hook <事件>`，
-  需要底座决策时经[双向管道](host-wire.md)（`aigit-agent host hook <id> <已登记的绝对路径>`）交付事实。
+  `aigit-agent-agy hook <事件>` 和 `aigit-agent-dsh hook <事件>`：
+  未覆写 `AIGIT_AGENT_BIN` 时在进程内经 `extension/inproc.rs` 直接调用同一套底座决策与回执，
+  外部宿主或覆写 `AIGIT_AGENT_BIN` 时经[双向管道](host-wire.md)（`aigit-agent host hook <id> <已登记的绝对路径>`）交付事实。
   底座已移除原生 `aigit-agent hook` 命令，旧调用会向标准错误提示已迁入各宿主适配器并以退出码 `2` 退出。
   `aigit-agent hosts`（含 `--json`）列出四家随包宿主名（`claude`、`codex`、`agy`、`dsh`），
   `aigit-agent hosts --emit-matchers`（含 `--json`）从同目录随包适配程序的 `metadata` 子命令读取过滤规则（不查 `PATH`）。
@@ -50,10 +51,16 @@
 
 ## 每次工具调用的开销
 
-下表是 Claude 迁出前的 WSL2 release 实测中位数。独立程序的开销需[重新测量](../../../aigit-plus/aigit-agent/bench/claude_host_perf.md)。`aigit-plus/aigit-agent/bench/hookbench.py` 支持
-`--host claude|codex|agy|dsh`、`--entry`、`--compare-bin-dir`、`--compare-entry` 切换与对照入口，
-并输出样本数、中位数、P90、P95、最大值及 `aigit-agent`/`aigit`/`git` 进程数；普通 `BeforeTool`
-短路时额外启动底座和 `aigit`/`git` 次数均为 0。
+`aigit-plus/aigit-agent/bench/hookbench.py` 支持 `--host claude|codex|agy|dsh`、`--entry`、
+`--compare-bin-dir`、`--compare-entry` 切换与对照入口，并输出样本数、中位数、P90、P95、最大值及
+`aigit-agent`/`aigit`/`git` 进程数；普通 `BeforeTool` 短路时额外启动底座和 `aigit`/`git` 次数均为 0。
+
+2026-12-14 WSL2 release 实测（10 文件、0 待办、内置 Git 库、每模式 2×20 样本，四家随包独立适配器进程内直连底座，详见 [progress.md](../../plan-local/progress.md)）：
+- `pre_tool`：1 进程，中位 **1.3–1.9 ms**（P95 3.0–3.8 ms）；
+- `post_read`：1 进程（0 `aigit-agent`、0 `git`），中位 **2.3–4.6 ms**（P95 5.1–5.7 ms）；
+- `post_edit`：2 进程（0 `aigit-agent`、1 `aigit`、0 `git`），中位 **20.6–27.5 ms**（P95 32.5–44.7 ms）。
+
+下表保留早先不同仓库规模下的 WSL2 release 参考中位数（Claude 迁出前基线；外部独立进程对照见 [claude_host_perf.md](../../../aigit-plus/aigit-agent/bench/claude_host_perf.md)）：
 
 | hook | 仓库 10 个文件 | 2000 个文件 | 另挂着 200 条话 |
 |---|---|---|---|

@@ -51,7 +51,10 @@ wait
         st["woken"]["why"].as_str().unwrap().contains("超时"),
         "{st}"
     );
-    assert!(st["idle"].is_null(), "{st}");
+    assert!(
+        st["idle"].is_u64(),
+        "unconfirmed wake keeps idle so newer todos can still wake: {st}"
+    );
     assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
     assert_eq!(st["held"][0]["wake_unconfirmed"], true, "{st}");
     let (code, told) = tell_with_fake_codex(&scene, &fake, "a", &args);

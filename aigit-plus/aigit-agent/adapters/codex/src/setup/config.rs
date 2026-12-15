@@ -1,7 +1,8 @@
 //! Read Codex's local files directly. A preview must not start Codex or create its home.
 
 use super::PLUGIN_ID;
-use super::package::{self, Package, SOURCE};
+use super::package::{self, MARKER, Package, SOURCE};
+use aigit_host_kit::setup::BundleState;
 use aigit_plugin_kit::platform;
 use serde_json::Value;
 use std::fs;
@@ -16,8 +17,6 @@ pub(super) fn home() -> Result<PathBuf, String> {
         .or_else(|| platform::home_dir().map(|dir| dir.join(".codex")))
         .filter(|dir| dir.is_absolute() && dir.to_str().is_some())
         .ok_or("请为 CODEX_HOME 指定 UTF-8 绝对路径")?;
-    // Codex records a normalized source. Check each prefix before folding `..`
-    // so a link cannot silently redirect the operation to a different home.
     let mut home = PathBuf::new();
     for part in raw.components() {
         match part {
@@ -37,12 +36,16 @@ pub(super) fn home() -> Result<PathBuf, String> {
     Ok(home)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
     Absent,
     Package,
     Market,
     Partial,
+    Outdated {
+        has_market: bool,
+        has_plugin_or_cache: bool,
+    },
     Installed,
 }
 
@@ -51,6 +54,7 @@ pub(super) fn inspect(home: &Path, package: &Package, target: &State) -> Result<
         return Ok(State::Absent);
     }
     let source = home.join(SOURCE);
+    let marker = home.join(MARKER);
     let config = read_config(home)?;
     let root = config.as_item();
     if *target == State::Installed
@@ -83,10 +87,7 @@ pub(super) fn inspect(home: &Path, package: &Package, target: &State) -> Result<
     if let Some(market) = market {
         let local = market.get("source_type").and_then(Item::as_str) == Some("local");
         let path = market.get("source").and_then(Item::as_str);
-        if !local
-            || path != source.to_str()
-            || !market.as_table_like().is_some_and(|m| m.len() == 2)
-        {
+        if !local || path != source.to_str() {
             return Err(format!(
                 "保留同名 aigit 市场，请核对 config.toml 中的来源，预期 {}",
                 source.display()
@@ -97,21 +98,47 @@ pub(super) fn inspect(home: &Path, package: &Package, target: &State) -> Result<
         if plugin.get("enabled").and_then(Item::as_bool) == Some(false) {
             return Err(format!("用户已停用 {PLUGIN_ID}，请先核对 Codex 配置"));
         }
-        if plugin.get("enabled").and_then(Item::as_bool) != Some(true)
-            || !plugin.as_table_like().is_some_and(|p| p.len() == 1)
-        {
+        if plugin.get("enabled").and_then(Item::as_bool) != Some(true) {
             return Err(format!("保留自定义的 {PLUGIN_ID} 配置，请核对 config.toml"));
         }
     }
-    let present = package.verify(&source)?;
-    let cached = package.cached(home)?;
-    match (present, market.is_some(), plugin.is_some(), cached) {
+    let src_state = package.inspect_source(&source, &marker)?;
+    if let BundleState::Modified(why) = src_state {
+        return Err(format!(
+            "Codex 入口已修改或含额外文件，保留现场（{why}），请核对来源并清理旧入口"
+        ));
+    }
+    let cache_state = package.inspect_cache(home, &marker)?;
+    if let BundleState::Modified(why) = cache_state {
+        return Err(format!(
+            "Codex 缓存已修改或含额外文件，保留现场（{why}），请核对来源并清理旧入口"
+        ));
+    }
+    let has_market = market.is_some();
+    let has_plugin = plugin.is_some();
+    let has_cache = cache_state != BundleState::Absent;
+    if src_state == BundleState::Outdated || cache_state == BundleState::Outdated {
+        if src_state == BundleState::Absent && !has_market {
+            return Err(format!(
+                "Codex 市场、插件登记和缓存不一致，保留现场，请核对 {}",
+                home.display()
+            ));
+        }
+        return Ok(State::Outdated {
+            has_market,
+            has_plugin_or_cache: has_plugin || has_cache,
+        });
+    }
+    match (
+        src_state == BundleState::Current,
+        has_market,
+        has_plugin,
+        cache_state == BundleState::Current,
+    ) {
         (false, false, false, false) => Ok(State::Absent),
         (true, false, false, false) => Ok(State::Package),
         (true, true, false, false) => Ok(State::Market),
         (true, true, true, true) => Ok(State::Installed),
-        // The CLI updates the cache and enabled key separately. Repeating add/remove
-        // is safe here because the market and every remaining file have matched.
         (true, true, _, _) => Ok(State::Partial),
         _ => Err(format!(
             "Codex 市场、插件登记和缓存不一致，保留现场，请核对 {}",
@@ -198,10 +225,19 @@ fn json_entry(value: &Value) -> bool {
 
 fn has_entry(item: &Item) -> bool {
     if let Some(table) = item.as_table_like() {
-        table.iter().any(|(key, value)| {
+        return table.iter().any(|(key, value)| {
             key == "command" && value.as_str().is_some_and(is_entry) || has_entry(value)
-        })
-    } else {
-        (0..).map_while(|n| item.get(n)).any(has_entry)
+        });
     }
+    if let Some(array) = item.as_array() {
+        return array
+            .iter()
+            .any(|value| has_entry(&Item::Value(value.clone())));
+    }
+    if let Some(tables) = item.as_array_of_tables() {
+        return tables
+            .iter()
+            .any(|table| has_entry(&Item::Table(table.clone())));
+    }
+    false
 }

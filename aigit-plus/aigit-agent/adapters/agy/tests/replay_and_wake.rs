@@ -406,9 +406,9 @@ fn real_process_wake_covers_delivery_failure_uncertain_token_and_fallback() {
     assert!(res["message"].as_str().unwrap().contains("401"));
     srv401.join().unwrap();
 
-    // 4. Truncated HTTP response after request write -> uncertain (never auto-rewake).
+    // 4. Truncated HTTP response headers after request write -> uncertain (never auto-rewake).
     let (port_trunc, srv_trunc) = spawn_http_once(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"cut".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n".to_vec(),
         Duration::ZERO,
     );
     let (_, res) = run_wake(

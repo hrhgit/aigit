@@ -28,6 +28,7 @@ fn setup_v1_note(
         &[
             "--key",
             key,
+            "--todo",
             "--path",
             "f.txt",
             "--version",
@@ -135,6 +136,7 @@ fn replacing_inflight_plain_note_with_new_version_text_does_not_swallow_it() {
         &[
             "--key",
             "k",
+            "--todo",
             "--path",
             "f.txt",
             "--version",

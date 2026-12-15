@@ -194,10 +194,9 @@ impl Note {
 }
 
 impl DirState {
-    /// Note `i` was put in a reply: waiting for a successful write,
-    /// with retry triggers preserved (`due` for path
-    /// deliveries, `due_next_turn` for whole-todo boundary/turn deliveries)
-    /// and `whole` remembered.
+    /// Note `i` was put in a reply: actionable `todo` notes hold an in-flight
+    /// receipt until the adapter confirms writing the native reply; plain
+    /// informational notes settle immediately in the single hook lock (`ack: false`).
     pub(super) fn mark_said(
         &mut self,
         i: usize,
@@ -206,7 +205,7 @@ impl DirState {
         whole: bool,
         at: u64,
     ) {
-        let Some(ticket) = ticket else {
+        let Some(ticket) = ticket.filter(|_| self.inbox.notes[i].todo) else {
             self.inbox.notes[i].apply_delivered(mentioned, whole, at);
             return;
         };

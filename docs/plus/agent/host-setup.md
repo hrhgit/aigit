@@ -26,19 +26,19 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 
 上例字段必填。`dirs` 逐项使用原始绝对路径，`dirs` 和 `hosts` 各自去重后再传。`hosts` 为空时取仓库里的全部额外登记，按宿主名排序。显式选取时按请求顺序返回。空登记配空选择会成功返回空列表。
 
-首次预演随包程序时，安装程序可在 `plan` 请求附带 `candidates`，按宿主名提供待登记的绝对路径。底座只接受同目录下与随包清单一致的程序，拒绝覆盖已有登记。预演不写配置，实装先登记再走普通 `install`。
+首次预演随包程序时，安装程序可在 `plan` 请求附带 `candidates`，按宿主名提供待登记的绝对路径。底座只接受同目录下与随包清单一致的程序，拒绝覆盖已有登记。预演不写配置；实装由安装程序先行登记再发单次 `install` 请求，仅在底座返回 `written: false`（未写入前预检失败）时回滚该候选登记。
 
 `scope` 为 `project` 或 `global`。全局操作须由调用方明确指定 `global`，且宿主包声明支持该范围。两种范围都从当前仓库的本地登记选程序。
 
 | `op` | 底座调用适配器的顺序 | `installed` | `changed` |
 |---|---|---|---|
 | `plan` | 只读 `plan` | 当前状态 | 安装会否改变 |
-| `install` | `plan` 通过后 `install` | 执行后应为 `true` | 实际是否改变 |
+| `install` | 加宿主锁复核登记，单次调用 `install` | 执行后应为 `true` | 实际是否改变 |
 | `check` | 只读 `check` | 当前状态 | 只读检查为 `false` |
 | `remove_plan` | 只读 `remove_plan` | 当前状态 | 移除会否改变 |
-| `remove` | `remove_plan` 通过后 `remove` | 执行后应为 `false` | 实际是否改变 |
+| `remove` | 加宿主锁复核登记，单次调用 `remove` | 执行后应为 `false` | 实际是否改变 |
 
-同一仓库里，同一宿主的装卸从预演到写入完成串行执行。这样，新目录自动接入和手动安装同时发生时，后来的操作能看到前一次写下的归属记录。等待超过 10 秒报错，可稍后重试。不同宿主仍能并行。单独预演和检查不创建锁文件。跨仓库共享的全局配置由适配器自行协调。
+同一仓库里，同一宿主的装卸操作持宿主锁串行执行。这样，新目录自动接入和手动安装同时发生时，后来的操作能看到前一次写下的归属记录。等待超过 10 秒报错，可稍后重试。不同宿主仍能并行。单独预演和检查不创建锁文件。跨仓库共享的全局配置由适配器自行协调。
 
 会改写仓库共享 `<git-common-dir>/info/exclude` 的适配器（任何语言）必须遵守同一资源锁约定：先在锁外完成 Git 查询与工作树扫描，写入前对规范化公共目录下的 `<canon_common_dir>/aigit-info-exclude.lock` 取排他文件锁（Unix `flock` / Windows 整文件 `LockFileEx`，拒绝符号链接并核对 inode，超时 3 秒明确报错），在锁内重读最新 `info/exclude`、保留用户内容与其他管理者标记块、合并本方标记块并原子替换；若需重跑 Git 规划，必须先释放该锁再重算重试。只读 `plan`、`check`、`remove_plan` 不创建该锁文件。锁顺序固定为 `aigit-agent-host-<id>.lock` →（可选宿主全局锁）→ `aigit-info-exclude.lock`。
 
@@ -50,7 +50,7 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 
 底座按宿主并行处理，每个步骤把整批目录一次交给一家。每家成功结果的 `items` 逐项对应 `dirs`，底座按原路径核对并恢复请求顺序；同时透传适配器声明的 `scopes`（仅含 `project`/`global`），当适配器返回了非空 `affects` 时再追加可选字段 `affects`（去重、保序；旧包未返回时不输出该字段），并透传可选的 `notices`。`notices` 是对象数组，每项含非空 `code` 和 `message`，用于宿主特有的人工操作或后续提示；底座不解释 `code`，安装程序按通用提示展示。执行结果使用适配器报告的实际改动。
 
-一家失败时，该项含 `id`、`ok:false`、说明原因和处理办法的 `message` 以及空 `items`，其他宿主的结果一并返回。请求格式或仓库配置读取出错时，返回 `{"version":1,"ok":false,"message":"错误说明","hosts":[]}`。顶层 `ok` 为 `true` 时退出码为 0，为 `false` 时退出码非零，调用方在两种情况下都应读取标准输出。
+一家失败时，该项含 `id`、`ok:false`、`written`（布尔值：`false` 表示尚未开始写入即在预检阶段拒绝，`true` 表示已开始写入或无法排除写入）、说明原因和处理办法的 `message` 以及空 `items`，其他宿主的结果一并返回。请求格式或仓库配置读取出错时，返回 `{"version":1,"ok":false,"message":"错误说明","hosts":[]}`。顶层 `ok` 为 `true` 时退出码为 0，为 `false` 时退出码非零，调用方在两种情况下都应读取标准输出。
 
 ## 底座发给适配器
 
@@ -66,7 +66,7 @@ git config --local aigit-agent.host.demo.path /opt/demo/aigit-agent-demo
 {"version":1,"id":"demo","ok":true,"message":"可以安装","items":[{"dir":"/work/a","installed":false,"changed":true,"message":"将写入 hook"},{"dir":"/work/b","installed":true,"changed":false,"message":"已安装"}],"scopes":["project"],"wake":{"can_wake":false,"checks_idle":false},"affects":[".demo-host/aigit-agent.json"]}
 ```
 
-适配器遇到不支持的范围或其他错误时应返回 `ok:false`、说明原因和修复办法的 `message` 并以非零码退出。底座对每步核对版本、宿主名、范围、能力和逐目录结果。安装或移除前重新读取登记，核对预演时的路径、文件身份、大小和修改时间。执行后复核能力声明及每个目录的目标状态。
+适配器遇到不支持的范围或其他错误时应返回 `ok:false`、说明原因和修复办法的 `message`（可选 `written: false|true` 标明是否已开始写入；省略时底座在写操作上保守按 `true` 处理）并以非零码退出。底座对每步核对版本、宿主名、范围、能力和逐目录结果。安装或移除取得宿主锁后重新核对登记路径，单次执行并在执行后复核每个目录的目标状态。
 
 每次适配器调用限时 5 秒、单帧上限 4 MiB，包含写入、读完输出及等待退出。底座同时读写管道，超时终止该进程组并回收直接子进程。适配器同步回调同层扩展点会收到带调用关系的递归错误。执行中断或返回结果校验失败时，先用 `check` 核对现场，再按需重试。
 

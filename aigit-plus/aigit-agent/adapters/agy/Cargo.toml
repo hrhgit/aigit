@@ -8,9 +8,9 @@ name = "aigit-agent-agy"
 path = "src/main.rs"
 
 [dependencies]
+aigit-agent = { path = "../.." }
 aigit-host-kit = { path = "../../host-kit" }
 aigit-plugin-kit = { path = "../../../aigit-plugin-kit", default-features = false }
-aigit-setup = { path = "../../../aigit-setup" }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -1,9 +1,10 @@
 use super::{PACKAGE, package};
+use aigit_host_kit::setup::BundleState;
 use aigit_plugin_kit::{fsutil, git, owned::parents_real};
 use serde::Deserialize;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ pub(super) enum State {
     Absent,
     DependencyOnly,
     MissingModule,
+    Outdated,
     Installed,
 }
 
@@ -28,8 +30,6 @@ pub(super) fn lock(home: &Path, writing: bool) -> Result<Option<fsutil::FileLock
         .ok_or_else(|| "DSH profile 正在由另一项装卸操作修改，请稍后重试".into())
 }
 
-// Deserialize the fields that establish ownership explicitly. Duplicate keys,
-// nulls and malformed sections must never be mistaken for an empty profile.
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Manifest {
@@ -63,7 +63,13 @@ struct Profile {
     bundles: Vec<String>,
 }
 
-pub(super) fn inspect(home: &Path, name: &str, package: &Path) -> Result<State, String> {
+pub(super) fn inspect(
+    home: &Path,
+    name: &str,
+    package: &Path,
+    bundle_state: &BundleState,
+    removing: bool,
+) -> Result<State, String> {
     let dir = home.join("profiles").join(name);
     let path = dir.join("package.json");
     let module = dir.join("node_modules").join(PACKAGE);
@@ -108,12 +114,24 @@ pub(super) fn inspect(home: &Path, name: &str, package: &Path) -> Result<State, 
         return Ok(State::Absent);
     };
     let (kind, raw) = spec.split_once(':').ok_or_else(conflict)?;
-    if !matches!(kind, "link" | "file") || raw.is_empty() || !same_source(&dir.join(raw), package) {
+    let target_spec = dir.join(raw);
+    if !matches!(kind, "link" | "file") || raw.is_empty() || !same_source(&target_spec, package) {
         return Err(conflict());
     }
+    let mut copy_outdated = false;
     if let Some(meta) = &module_meta {
         if kind == "file" && meta.is_dir() {
-            package::verify_copy(&module, package)?;
+            if !removing && *bundle_state == BundleState::Current {
+                if package::verify_copy(&module, package).is_err() {
+                    if *bundle_state == BundleState::Outdated {
+                        copy_outdated = true;
+                    } else {
+                        return Err(conflict());
+                    }
+                }
+            } else if *bundle_state == BundleState::Outdated {
+                copy_outdated = true;
+            }
         } else if !same_source(&module, package) {
             return Err(conflict());
         }
@@ -122,13 +140,32 @@ pub(super) fn inspect(home: &Path, name: &str, package: &Path) -> Result<State, 
         State::DependencyOnly
     } else if module_meta.is_none() {
         State::MissingModule
+    } else if *bundle_state == BundleState::Outdated || copy_outdated {
+        State::Outdated
     } else {
         State::Installed
     })
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn same_source(path: &Path, package: &Path) -> bool {
-    matches!((fs::canonicalize(path), fs::canonicalize(package)), (Ok(actual), Ok(expected)) if actual == expected)
+    match (fs::canonicalize(path), fs::canonicalize(package)) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => normalize_lexical(path) == normalize_lexical(package),
+    }
 }
 
 pub(super) fn apply(
@@ -138,20 +175,18 @@ pub(super) fn apply(
     package: &Path,
     target: State,
 ) -> Result<(), String> {
-    // A previous CLI invocation can change another profile after preflight.
-    let state = inspect(home, name, package)?;
+    let removing = target == State::Absent;
+    let state = inspect(home, name, package, &BundleState::Current, removing)?;
     if state == target {
         return Ok(());
     }
     let verify = |expected| {
-        if inspect(home, name, package)? != expected {
+        if inspect(home, name, package, &BundleState::Current, removing)? != expected {
             return Err(format!("DSH profile {name} 执行后状态不符，请核对后重试"));
         }
         Ok(())
     };
-    // DSH activates a bundle only for a newly added dependency. A retry
-    // after pnpm wrote the dependency but before activation must re-add it.
-    if target == State::Absent || state == State::DependencyOnly {
+    if target == State::Absent || matches!(state, State::DependencyOnly | State::Outdated) {
         run_command(program, home, name, "remove", Path::new(PACKAGE))?;
         verify(State::Absent)?;
     }
@@ -198,10 +233,14 @@ fn run_command(
 
 fn diagnostic(stdout: &[u8], stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let message = text.trim();
-    if !message.is_empty() {
-        return message.chars().take(4096).collect();
+    let line = text.trim().lines().next().unwrap_or("");
+    if !line.is_empty() {
+        return line.to_string();
     }
-    let text = String::from_utf8_lossy(stdout);
-    text.trim().chars().take(4096).collect()
+    String::from_utf8_lossy(stdout)
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("未知错误")
+        .to_string()
 }

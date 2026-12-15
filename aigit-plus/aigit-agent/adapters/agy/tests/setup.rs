@@ -307,23 +307,27 @@ fn project_refuses_legacy_unmanaged_duplicate_symlink_and_tracked_conflicts() {
     );
     fs::remove_file(dir.join(".agents/hooks.json")).unwrap();
 
-    // 2. Unmanaged legacy `.agents/plugins/aigit-agent/hooks.json` is refused on plan/install,
-    //    and preserved untouched on remove without error.
+    // 2. Unmanaged legacy `.agents/plugins/aigit-agent/hooks.json` is preserved on remove,
+    //    and safely backed up to `<data>/setup/backup/` before installing rendered hooks.
     let dst = lab.project_dir(dir);
     fs::create_dir_all(&dst).unwrap();
     let legacy = r#"{"aigit":{"Stop":[{"type":"command","command":"aigit-agent hook agy Stop"}]}}"#;
     fs::write(dst.join("hooks.json"), legacy).unwrap();
-    let refused = lab.send(&lab.request("install", "project", &[dir]), false);
-    assert!(
-        refused["message"].as_str().unwrap().contains("hooks.json"),
-        "{refused}"
-    );
-    assert_eq!(fs::read_to_string(dst.join("hooks.json")).unwrap(), legacy);
 
     let rm = lab.send(&lab.request("remove", "project", &[dir]), true);
     assert_eq!(rm["items"][0]["installed"], false);
     assert_eq!(rm["items"][0]["changed"], false);
     assert_eq!(fs::read_to_string(dst.join("hooks.json")).unwrap(), legacy);
+
+    let upgraded = lab.send(&lab.request("install", "project", &[dir]), true);
+    assert_eq!(upgraded["items"][0]["installed"], true, "{upgraded}");
+    assert_eq!(upgraded["items"][0]["changed"], true, "{upgraded}");
+    assert!(
+        upgraded["message"].as_str().unwrap().contains("备份"),
+        "{upgraded}"
+    );
+    assert_rendered_hooks(&dst.join("hooks.json"), &lab.program);
+    assert!(dir.join(".git/aigit/setup/backup").is_dir());
     fs::remove_dir_all(&dst).unwrap();
 
     // 3. Symlinked plugin directory is refused without writing through it.
@@ -453,4 +457,47 @@ fn protocol_rejects_bad_version_id_scope_frame_and_bare_repo() {
     );
     let bare_rm = lab.send(&lab.request("remove", "project", &[]), true);
     assert_eq!(bare_rm["items"], json!([]));
+}
+
+#[test]
+fn global_self_upgrades_on_program_change_and_project_ignores_readme_diff() {
+    let lab = Sandbox::new();
+    let dir = lab.repo.as_path();
+
+    let inst = lab.send(&lab.request("install", "global", &[dir]), true);
+    assert_eq!(inst["items"][0]["installed"], true, "{inst}");
+
+    // Changing global README.md / logo.svg must NOT break project-level probe/install.
+    fs::write(lab.global_dir().join("README.md"), "older doc\n").unwrap();
+    let proj_chk = lab.send(&lab.request("check", "project", &[dir]), true);
+    assert_eq!(proj_chk["items"][0]["installed"], true, "{proj_chk}");
+    let proj_inst = lab.send(&lab.request("install", "project", &[dir]), true);
+    assert_eq!(proj_inst["items"][0]["installed"], true, "{proj_inst}");
+    assert_eq!(proj_inst["items"][0]["changed"], false, "{proj_inst}");
+
+    // Restore clean v1 install, then switch to v2 binary path: global must self-upgrade & remove.
+    fs::remove_dir_all(lab.global_dir()).unwrap();
+    assert_eq!(
+        lab.send(&lab.request("install", "global", &[dir]), true)["items"][0]["installed"],
+        true
+    );
+    let v2 = lab.bin.join("aigit-agent-agy-v2");
+    symlink(BIN, &v2).unwrap();
+    let mut chk_v2 = lab.request("check", "global", &[dir]);
+    chk_v2["program"] = json!(v2);
+    let chk = lab.send_with(&v2, &chk_v2, true);
+    assert_eq!(chk["items"][0]["installed"], false, "{chk}");
+
+    let mut up_v2 = lab.request("install", "global", &[dir]);
+    up_v2["program"] = json!(v2);
+    let up = lab.send_with(&v2, &up_v2, true);
+    assert_eq!(up["items"][0]["installed"], true, "{up}");
+    assert_eq!(up["items"][0]["changed"], true, "{up}");
+    assert_rendered_hooks(&lab.global_dir().join("hooks.json"), &v2);
+
+    // Removing with original v1 path also succeeds (never blocked by stale path).
+    let rm = lab.send(&lab.request("remove", "global", &[dir]), true);
+    assert_eq!(rm["items"][0]["installed"], false, "{rm}");
+    assert_eq!(rm["items"][0]["changed"], true, "{rm}");
+    assert!(!lab.global_dir().exists());
 }

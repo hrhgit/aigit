@@ -131,6 +131,24 @@ impl Registry {
         self.programs.keys()
     }
 
+    /// Raw configured entry for `id`, or `None` when not explicitly registered.
+    pub fn entry(&self, id: &str) -> Option<Result<&Path, &str>> {
+        self.programs
+            .get(id)
+            .map(|r| r.as_deref().map_err(String::as_str))
+    }
+
+    /// Clone all raw entries for disk caching.
+    pub fn to_map(&self) -> BTreeMap<String, Result<PathBuf, String>> {
+        self.programs.clone()
+    }
+
+    /// Reconstruct a registry from cached entries.
+    pub fn from_map(programs: BTreeMap<String, Result<PathBuf, String>>) -> Self {
+        let order = programs.keys().cloned().collect();
+        Self { programs, order }
+    }
+
     /// A unique configured path, including a missing program for diagnostics.
     pub fn path(&self, id: &str) -> Result<&Path, String> {
         match classify_id(id) {

@@ -162,30 +162,33 @@ pub(crate) fn app_data_dir_from_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Match the hook entry's explicit override and sibling lookup. Never resolve
-/// the base through PATH or relative to the session's working directory.
-fn agent_program() -> Option<PathBuf> {
-    let base = match std::env::var_os("AIGIT_AGENT_BIN") {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let program = platform::invoked_exe().ok()?;
-            platform::find_in_dir(program.parent()?, "aigit-agent")?
+/// Read the repository wake token in-process by default (0 boomerang subprocess),
+/// honoring an explicit `AIGIT_AGENT_BIN` override when tests inject a custom base.
+fn query_wake_token(dir: &Path) -> Result<String, &'static str> {
+    if !dir.is_absolute() {
+        return Err("叫醒请求需要工作目录的绝对路径");
+    }
+    if let Some(raw) = std::env::var_os("AIGIT_AGENT_BIN") {
+        let base = PathBuf::from(raw);
+        if !base.is_absolute() {
+            return Err(TOKEN_QUERY_FAILED);
         }
-    };
-    base.is_absolute().then_some(base)
+        return query_wake_token_via_base(dir, &base);
+    }
+    match aigit_agent::read_existing_token(dir) {
+        Ok(Some(token)) => Ok(token),
+        Ok(None) => Err(NO_TOKEN_WHY),
+        Err(_) => Err(TOKEN_QUERY_FAILED),
+    }
 }
 
-fn query_wake_token(dir: &Path) -> Result<String, &'static str> {
+fn query_wake_token_via_base(dir: &Path, base: &Path) -> Result<String, &'static str> {
     #[derive(Deserialize)]
     struct TokenReply {
         ok: bool,
         token: Option<String>,
     }
 
-    if !dir.is_absolute() {
-        return Err("叫醒请求需要工作目录的绝对路径");
-    }
-    let base = agent_program().ok_or(TOKEN_QUERY_FAILED)?;
     let mut cmd = aigit::command_with(dir, Some(base.as_os_str()));
     cmd.args(["wake-token", "--if-exists", "--json"]);
     // Keep both pipes and parse errors private. Only a fixed diagnostic may

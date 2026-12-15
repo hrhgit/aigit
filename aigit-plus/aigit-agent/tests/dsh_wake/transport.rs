@@ -293,7 +293,7 @@ fn dsh_explicit_refusal_connect_failure_and_success_keep_semantics() {
 }
 
 #[test]
-fn dsh_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
+fn dsh_concurrent_wake_dirty_wakes_only_new_todo_after_post_send_eof() {
     let (arrived_tx, arrived_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let server = ScriptedServer::start(
@@ -336,17 +336,18 @@ fn dsh_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
         assert_eq!(c1, 0, "{t1}");
     });
 
+    let reqs = server.requests();
     assert_eq!(
-        server.requests().len(),
-        1,
-        "wake_dirty must not re-wake after post-send EOF"
+        reqs.len(),
+        2,
+        "unrelated later todo must wake without resending unconfirmed work: {reqs:?}"
     );
-    assert_unconfirmed(&scene, "work", "dirty-eof");
-    let later = undelivered(&scene, "a")
-        .into_iter()
-        .find(|n| n["key"] == "later")
-        .expect("concurrent todo preserved");
-    assert_eq!(later["wake_unconfirmed"], false, "{later}");
+    let wake2 = reqs[1]["text"].as_str().unwrap_or("");
+    assert!(wake2.contains("dsh-later-todo") && !wake2.contains("dsh-first-eof"));
+    let held = undelivered(&scene, "a");
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["key"], "work");
+    assert_eq!(held[0]["wake_unconfirmed"], true);
 
     let start = dsh_turn_start(&scene, session, wake);
     assert_eq!(start["action"], "context", "{start}");
@@ -362,12 +363,7 @@ fn dsh_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
             .unwrap_or("")
             .contains("dsh-later-todo")
     );
-
-    let stop = dsh_stop(&scene, "a", session, 0, false, wake);
-    assert_eq!(stop["action"], "continue", "{stop}");
-    let reason = stop["reason"].as_str().unwrap_or("");
-    assert!(reason.contains("dsh-later-todo"), "{stop}");
-    assert!(!reason.contains("dsh-first-eof"), "{stop}");
+    assert!(undelivered(&scene, "a").is_empty());
 }
 
 #[test]

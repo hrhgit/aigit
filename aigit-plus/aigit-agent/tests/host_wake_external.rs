@@ -36,7 +36,10 @@ fn assert_unconfirmed(host: &Host<'_>, key: &str, expected_why: Option<&str>) {
     assert_eq!(raw["due_next_turn"], true, "{raw}");
     assert!(raw["waking_until"].is_null(), "{raw}");
     let status = host.scene.agent_status(host.dir);
-    assert!(status["idle"].is_null(), "must flip Busy: {status}");
+    assert!(
+        !status["idle"].is_null(),
+        "unconfirmed wake must keep idle so newer todos can still wake: {status}"
+    );
     assert_eq!(status["woken"]["ok"], false, "{status}");
     let why = status["woken"]["why"].as_str().unwrap_or("");
     assert!(
@@ -56,6 +59,7 @@ fn timeout_keeps_todo_kills_process_blocks_relaunch_and_delivers_on_next_hook() 
     alpha.idle_for("s1");
     beta.idle_for("s1");
     alpha.script_raw(0, "stall", b"");
+    alpha.script_reply(1, "", "delivered", "fresh todo ok");
     beta.script_reply(0, "", "delivered", "should not run");
 
     std::thread::scope(|scope| {
@@ -63,7 +67,7 @@ fn timeout_keeps_todo_kills_process_blocks_relaunch_and_delivers_on_next_hook() 
         wait_for("alpha wake stalled", || {
             alpha.program.with_extension("0.pid").is_file()
         });
-        // Concurrent todo sets wake_dirty while the first wake is heading for timeout.
+        // Concurrent unrelated todo sets wake_dirty while the first wake is heading for timeout.
         alpha.send("later", "during-timeout");
         waking.join().unwrap();
     });
@@ -77,23 +81,39 @@ fn timeout_keeps_todo_kills_process_blocks_relaunch_and_delivers_on_next_hook() 
         !platform::is_process_alive(pid)
     });
 
-    assert_unconfirmed(&alpha, "work", Some("超时"));
-    let later = alpha.pending("later").expect("concurrent todo preserved");
-    assert_eq!(later["wake_unconfirmed"], false, "{later}");
-    assert!(!alpha.called(1), "must not blindly relaunch after timeout");
+    // Timed-out `work` stays deferred (wake_unconfirmed), while unrelated `later`
+    // wakes cleanly without re-sending `work`.
+    let work = alpha
+        .pending("work")
+        .expect("timed-out todo must stay held");
+    assert_eq!(work["wake_unconfirmed"], true, "{work}");
+    assert!(
+        alpha.pending("later").is_none(),
+        "unrelated later todo woke"
+    );
+    assert!(
+        alpha.called(1),
+        "unrelated later todo should wake idle session"
+    );
+    let wake1 = recorded(&alpha.program, 1)["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        wake1.contains("during-timeout") && !wake1.contains("timeout-todo"),
+        "{wake1}"
+    );
     assert!(!beta.called(0), "must not route wake to sibling workdir");
 
-    // Repeated tell cannot trigger a second launch, and another session cannot steal it.
+    // Repeated tell cannot trigger a relaunch for `work`, and another session cannot steal it.
     alpha.send("work", "timeout-todo");
-    assert!(!alpha.called(1));
+    assert!(!alpha.called(2));
     alpha.response(&alpha.request_for("turn_start", "other-session"), false);
     assert!(alpha.pending("work").is_some());
 
-    // Next normal hook of the same session delivers the unconfirmed todo, then turn_end delivers later.
+    // Next normal hook of the same session delivers the unconfirmed todo.
     deliver_and_confirm(&alpha, "turn_start", "s1", "timeout-todo");
     assert!(alpha.pending("work").is_none());
-    deliver_and_confirm(&alpha, "turn_end", "s1", "during-timeout");
-    assert!(alpha.pending("later").is_none());
 }
 
 #[test]

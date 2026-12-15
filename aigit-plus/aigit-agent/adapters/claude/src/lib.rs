@@ -14,7 +14,6 @@ use aigit_host_kit::contract::{
 };
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use aigit_host_kit::files::read_json;
-use aigit_plugin_kit::owned::parents_real;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -104,9 +103,6 @@ fn lookup_parent(id: &str, payload: &Value) -> Option<(Option<String>, bool)> {
     }
     let root = transcript.parent()?;
     let rel = format!("{session}/subagents/agent-{id}.meta.json");
-    if !parents_real(root, &rel) {
-        return None;
-    }
     let meta: ParentEvidence = read_json(&root.join(&rel), false)?;
     // Depth one denotes a direct child of the root. A named parent on the
     // same record contradicts it. Unknown ancestry must not redirect notes.

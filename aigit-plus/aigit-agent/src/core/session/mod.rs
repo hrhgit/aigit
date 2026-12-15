@@ -4,7 +4,7 @@
 
 mod deferred;
 
-use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage, verify_opening};
+use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
 use super::alarms;
 use super::config::Config;
 use super::delivery;
@@ -19,10 +19,8 @@ use super::state::{self, DirState, IdleState, Locked, Session};
 use super::texts;
 use crate::contract::{HookEvent, HookInput, HookResolvers, HostBinding, Moment, Reply};
 use aigit_plugin_kit::center::Client;
-use aigit_plugin_kit::platform::{FileStamp, file_stamp};
-use std::path::PathBuf;
 
-type BindingKey = (PathBuf, FileStamp);
+type BindingKey = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ownership {
@@ -114,11 +112,11 @@ fn intercept_late_after_end(
 }
 
 fn binding_key(binding: Option<&HostBinding>) -> Option<BindingKey> {
-    binding.map(|b| (b.program.clone(), b.stamp))
+    binding.map(|b| b.version)
 }
 
 fn same_binding(a: Option<&HostBinding>, b: Option<&HostBinding>) -> bool {
-    a.map(|x| (&x.program, x.stamp)) == b.map(|x| (&x.program, x.stamp))
+    binding_key(a) == binding_key(b)
 }
 
 /// A cross-directory write must not establish or replace the origin's owner.
@@ -232,16 +230,6 @@ pub(super) fn enter(
         return Ok(None);
     }
     let binding = resolvers.binding();
-    // A named external SessionStart may have passed ingress while another
-    // version was taking over this directory. Re-check registration outside
-    // the lock, then require the captured ownership snapshot to remain.
-    if is_named_session_start(event) && binding.is_some() {
-        let Some(relocked) = verify_opening(locked, place, event, resolvers, at, keep_seen_loaded)?
-        else {
-            return Ok(None);
-        };
-        locked = relocked;
-    }
     let PreCheck::Admit(ownership) = assess_ownership(&locked.state.session, event, binding)?
     else {
         return Ok(None);
@@ -342,8 +330,7 @@ fn on_end(mut locked: Locked, place: &Place, at: u64) -> Result<(), String> {
     let dir = locked.state.dir.clone();
     let owner = deferred::SessionGuard::capture(&locked.state);
     let hook_seq = locked.state.session.hook_seq;
-    let stamp = file_stamp(locked.path())
-        .ok_or_else(|| format!("没能读取状态文件戳 {}", locked.path().display()))?;
+    let snap_main = locked.state.repo.main.clone();
     drop(locked);
 
     let view = match Client::new(&place.root).status() {
@@ -354,15 +341,26 @@ fn on_end(mut locked: Locked, place: &Place, at: u64) -> Result<(), String> {
         }
     };
 
-    // `tell` and `on-event` can replace the file without advancing hook_seq.
+    // Guard on session ownership + hook_seq rather than file_stamp so a
+    // concurrent `tell` never cancels X35 revert-as-note settlement.
     let mut locked = state::lock_light(&place.data(), &dir)?;
-    if file_stamp(locked.path()) != Some(stamp)
-        || locked.state.session.hook_seq != hook_seq
+    if locked.state.session.hook_seq != hook_seq
         || deferred::SessionGuard::capture(&locked.state) != owner
     {
         return Ok(());
     }
-    landing::settle_precomputed(&mut locked.state, &view, None, landing::SettleAt::MidTurn);
+    let main_guard = if locked.state.repo.main != snap_main && view.main != locked.state.repo.main {
+        landing::MainGuard::Preserve
+    } else {
+        landing::MainGuard::Advance(None)
+    };
+    landing::settle_precomputed(
+        &mut locked.state,
+        &view,
+        None,
+        landing::SettleAt::MidTurn,
+        main_guard,
+    );
     locked.save(false)
 }
 

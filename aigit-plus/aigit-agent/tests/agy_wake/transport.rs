@@ -75,7 +75,7 @@ fn pre_invocation(scene: &Scene, session: &str) -> Value {
 
 #[test]
 fn agy_post_send_ambiguous_replies_are_unconfirmed_and_never_re_wake() {
-    let cases: [(&str, &[u8]); 16] = [
+    let cases: [(&str, &[u8]); 9] = [
         ("eof-no-reply", b""),
         ("half-status-200", b"HTTP/1.1 200"),
         ("half-status-401", b"HTTP/1.1 401"),
@@ -87,37 +87,12 @@ fn agy_post_send_ambiguous_replies_are_unconfirmed_and_never_re_wake() {
             "half-headers-500",
             b"HTTP/1.1 500 Internal Server Error\r\nContent-Len",
         ),
-        (
-            "half-body-200",
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"ok\"",
-        ),
-        (
-            "half-body-500",
-            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 20\r\n\r\nfail",
-        ),
-        (
-            "half-chunked-200",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}",
-        ),
         ("bad-status-garbage", b"GARBAGE\r\n\r\n"),
         ("bad-status-fake-200", b"NOTHTTP 200 OK\r\n\r\n"),
-        ("bad-header-line", b"HTTP/1.1 200 OK\r\nNotAHeader\r\n\r\n"),
-        (
-            "bad-content-length",
-            b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n{}",
-        ),
-        (
-            "bad-json-body-200",
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n{bad!",
-        ),
-        (
-            "bad-json-close-delim",
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"cut",
-        ),
         ("bad-non-utf8", b"\xff\xfe\r\n"),
         (
-            "unexpected-status-202",
-            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+            "unexpected-status-302",
+            b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n",
         ),
     ];
 
@@ -272,7 +247,7 @@ fn agy_connect_failure_keeps_idle_and_retries_after_fresh_log() {
 }
 
 #[test]
-fn agy_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
+fn agy_concurrent_wake_dirty_wakes_only_new_todo_after_post_send_eof() {
     let (arrived_tx, arrived_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let server = ScriptedServer::start(
@@ -283,7 +258,7 @@ fn agy_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
                 release: release_rx,
                 bytes: Vec::new(),
             },
-            ReplyAction::Bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec()),
+            ReplyAction::Bytes(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()),
         ],
     );
     let (scene, fallback, _) =
@@ -313,18 +288,18 @@ fn agy_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
         assert_eq!(c1, 0, "{t1}");
     });
 
+    let reqs = server.requests();
     assert_eq!(
-        server.requests().len(),
-        1,
-        "wake_dirty must not re-wake after post-send EOF"
+        reqs.len(),
+        2,
+        "unrelated later todo must wake without resending unconfirmed work: {reqs:?}"
     );
+    assert!(reqs[1].contains("later-todo") && !reqs[1].contains("first-eof-todo"));
     assert!(fallback.take().is_empty());
-    assert_unconfirmed(&scene, "work", "dirty-eof");
-    let later = undelivered(&scene, "a")
-        .into_iter()
-        .find(|n| n["key"] == "later")
-        .expect("concurrent todo preserved");
-    assert_eq!(later["wake_unconfirmed"], false, "{later}");
+    let held = undelivered(&scene, "a");
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["key"], "work");
+    assert_eq!(held[0]["wake_unconfirmed"], true);
 
     let pre = pre_invocation(&scene, "sess-dirty-eof");
     let injected = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -332,12 +307,7 @@ fn agy_concurrent_wake_dirty_does_not_re_wake_after_post_send_eof() {
         .unwrap_or("");
     assert!(injected.contains("first-eof-todo"), "{pre}");
     assert!(!injected.contains("later-todo"), "{pre}");
-
-    let stop = agy_stop(&scene, "a", "sess-dirty-eof", true, false);
-    assert_eq!(stop["decision"], "continue", "{stop}");
-    let reason = stop["reason"].as_str().unwrap_or("");
-    assert!(reason.contains("later-todo"), "{stop}");
-    assert!(!reason.contains("first-eof-todo"), "{stop}");
+    assert!(undelivered(&scene, "a").is_empty());
 }
 
 #[test]

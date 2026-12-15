@@ -38,7 +38,7 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     serde_json::from_slice(bytes).map_err(|e| format!("JSON 格式错误：{e}"))
 }
 
-pub fn read_line<T: DeserializeOwned>(input: &mut impl BufRead, what: &str) -> Result<T, String> {
+pub fn read_raw_line(input: &mut impl BufRead, what: &str) -> Result<Vec<u8>, String> {
     let mut line = Vec::new();
     input
         .by_ref()
@@ -51,6 +51,11 @@ pub fn read_line<T: DeserializeOwned>(input: &mut impl BufRead, what: &str) -> R
     if !line.ends_with(b"\n") {
         return Err(format!("{what}缺少完整的 JSON 行"));
     }
+    Ok(line)
+}
+
+pub fn read_line<T: DeserializeOwned>(input: &mut impl BufRead, what: &str) -> Result<T, String> {
+    let line = read_raw_line(input, what)?;
     decode(&line).map_err(|e| format!("{what}：{e}"))
 }
 

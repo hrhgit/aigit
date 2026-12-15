@@ -54,6 +54,16 @@ fn token_path(data: &Path) -> PathBuf {
     state::home(data).join("wake-token")
 }
 
+/// Read an existing repository wake token directly in-process for an explicit
+/// directory (ignoring ambient `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`),
+/// without creating one if missing.
+pub fn read_existing_token(dir: &Path) -> Result<Option<String>, String> {
+    let Some(place) = Place::locate_repo_at(dir) else {
+        return Err("这里不是用着 aigit 的仓库".into());
+    };
+    read_token(&place.data())
+}
+
 fn read_token(data: &Path) -> Result<Option<String>, String> {
     let raw = match fs::read_to_string(token_path(data)) {
         Ok(raw) => raw,
@@ -376,10 +386,9 @@ fn record_wake_outcome(
             });
         }
         WakeOutcome::Unconfirmed(why) => {
+            // Keep `idle` intact so newer unrelated todos can still wake an
+            // idle session; `defer_picked` already prevents re-sending `picked`.
             delivery_wake::defer_picked(state, picked);
-            if state.session.hook_seq == hook_seq_before {
-                state.session.idle = IdleState::Busy;
-            }
             state.session.woken = Some(Woken { at, ok: false, why });
         }
         WakeOutcome::Failed(why) => {
@@ -520,7 +529,13 @@ mod tests {
             205,
             WakeOutcome::Unconfirmed("读回复超时".into()),
         );
-        assert_eq!(st.session.idle, IdleState::Busy);
+        assert_eq!(
+            st.session.idle,
+            IdleState::Idle {
+                since: 200,
+                confirmed: true,
+            }
+        );
         assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(false));
         let pending = st.note(TELL, "k1").unwrap();
         assert!(!pending.finished() && pending.wake_unconfirmed && pending.due_next_turn);

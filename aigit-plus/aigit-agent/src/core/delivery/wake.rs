@@ -20,6 +20,7 @@ use std::path::Path;
 /// Opaque data precomputed outside the directory lock for `wake::apply_refresh`
 /// so applying the refresh under the lock runs zero external `aigit`/`git` commands.
 pub(in crate::core) struct PreparedRefresh {
+    snap_main: Option<String>,
     snapshot: Snapshot,
     head: Option<String>,
     publish_settled: bool,
@@ -50,6 +51,7 @@ pub(in crate::core) fn prepare_stirred(
     let queue_alarm_files = landing::prefetch_queue_alarm_files(&dir_place, &snapshot);
     let caught_up = plan_caught_up(snap_state, &dir_place, &snapshot, || alarm_after);
     Some(PreparedRefresh {
+        snap_main: snap_state.repo.main.clone(),
         snapshot,
         head,
         publish_settled,
@@ -61,12 +63,20 @@ pub(in crate::core) fn prepare_stirred(
 
 /// Apply a [`PreparedRefresh`] purely in memory (zero external `aigit`/`git` calls).
 pub(in crate::core) fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
-    let view = apply_snapshot_header(state, &prepared.snapshot);
+    let preserve_main =
+        state.repo.main != prepared.snap_main && prepared.snapshot.main != state.repo.main;
+    let view = apply_snapshot_header(state, &prepared.snapshot, None, preserve_main);
+    let main_guard = if preserve_main {
+        landing::MainGuard::Preserve
+    } else {
+        landing::MainGuard::Advance(None)
+    };
     landing::settle_precomputed(
         state,
         &view,
         prepared.rejection_files.as_deref(),
         SettleAt::Boundary,
+        main_guard,
     );
     landing::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
     if prepared.publish_settled {

@@ -227,7 +227,13 @@ fn settle_helper_owned_rejection(call: &Call, state: &mut DirState, agent: &str)
         return;
     };
     if state.owner_of(&files).as_deref() == Some(agent) {
-        landing::settle_precomputed(state, &view, Some(&files), SettleAt::Boundary);
+        landing::settle_precomputed(
+            state,
+            &view,
+            Some(&files),
+            SettleAt::Boundary,
+            landing::MainGuard::Advance(Some(&call.place)),
+        );
     }
 }
 

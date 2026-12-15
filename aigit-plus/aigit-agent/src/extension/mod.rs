@@ -1,23 +1,46 @@
 //! Repository-local host adapters. Selection never starts the selected program.
 
 mod hook;
+mod inproc;
 mod process;
 mod setup;
 mod wake;
 
 pub use hook::serve;
-pub use process::invoke;
+pub use inproc::run_bundled_hook;
 pub(crate) use process::query;
+pub use process::{InvokeError, invoke, invoke_with_reply};
 pub use setup::setup;
 pub(crate) use wake::adapter;
 
-use aigit_host_kit::Registry;
+use aigit_host_kit::{Bundled, IdKind, Registry, check_program, classify_id};
 use aigit_plugin_kit::git;
 use std::path::{Path, PathBuf};
 
-/// Resolve exactly one local registration, without invoking an adapter or searching PATH.
+/// Resolve exactly one explicit local registration, without invoking an adapter or searching PATH.
 pub fn selected(cwd: &Path, id: &str) -> Result<PathBuf, String> {
     Registry::read(git::command(cwd))
         .map_err(|e| e.message)?
         .program(id)
+}
+
+/// Resolve an adapter program for runtime hook/wake dispatch using `config-cache.json`
+/// (0 `git config` spawns on warm hits) and falling back to a sibling bundled adapter
+/// when a bundled host has no explicit per-repo registration.
+pub(crate) fn selected_cached(cwd: &Path, id: &str) -> Result<PathBuf, String> {
+    if classify_id(id) == IdKind::Invalid {
+        return Err(format!("宿主名 {id:?} 无效，请使用 [a-z][a-z0-9-]{{0,47}}"));
+    }
+    let registry = crate::core::config_cache::read_local_hosts(cwd)?;
+    match registry.entry(id) {
+        Some(Ok(path)) => {
+            check_program(path)?;
+            Ok(path.to_path_buf())
+        }
+        Some(Err(msg)) => Err(msg.to_owned()),
+        None => match Bundled::named(id) {
+            Some(bundled) => bundled.program(),
+            None => registry.program(id),
+        },
+    }
 }

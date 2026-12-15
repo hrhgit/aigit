@@ -103,9 +103,9 @@ dependencies = [
 name = "aigit-host-agy"
 version = "0.3.0"
 dependencies = [
+ "aigit-agent",
  "aigit-host-kit",
  "aigit-plugin-kit",
- "aigit-setup",
  "serde",
  "serde_json",
  "tempfile",
@@ -115,9 +115,9 @@ dependencies = [
 name = "aigit-host-claude"
 version = "0.3.0"
 dependencies = [
+ "aigit-agent",
  "aigit-host-kit",
  "aigit-plugin-kit",
- "aigit-setup",
  "serde",
  "serde_json",
  "tempfile",
@@ -127,6 +127,7 @@ dependencies = [
 name = "aigit-host-codex"
 version = "0.3.0"
 dependencies = [
+ "aigit-agent",
  "aigit-host-kit",
  "aigit-plugin-kit",
  "serde",
@@ -139,6 +140,7 @@ dependencies = [
 name = "aigit-host-dsh"
 version = "0.3.0"
 dependencies = [
+ "aigit-agent",
  "aigit-host-kit",
  "aigit-plugin-kit",
  "serde",

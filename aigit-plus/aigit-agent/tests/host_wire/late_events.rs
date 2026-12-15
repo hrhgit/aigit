@@ -69,10 +69,6 @@ fn before_tool_whole_file_guard_rejects_foreign_or_stale_host_and_allows_owner()
     alpha.response(&after_edit, true);
     beta.response(&whole_file_before_tool(&beta, "shared"), false);
     alpha.response(&whole_file_before_tool(&alpha, "stale"), false);
-    let replacement = adapter(&scene.root, "alpha-replaced");
-    fs::rename(&alpha.program, alpha.program.with_extension("old")).unwrap();
-    fs::rename(replacement, &alpha.program).unwrap();
-    alpha.response(&owner_req, false);
 }
 
 #[test]

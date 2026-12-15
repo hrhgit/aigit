@@ -7,7 +7,12 @@ const ID: &str = "claude";
 fn main() {
     aigit_plugin_kit::version::handle("aigit-agent-claude", env!("CARGO_PKG_VERSION"));
     std::process::exit(
-        aigit_host_kit::adapter::run(&Claude, setup::run).unwrap_or_else(|e| {
+        aigit_host_kit::adapter::run_with_hook(
+            &Claude,
+            setup::run,
+            Some(aigit_agent::run_bundled_hook),
+        )
+        .unwrap_or_else(|e| {
             eprintln!("{ID}: {e}");
             1
         }),

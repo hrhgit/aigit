@@ -228,7 +228,7 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
     *checked_out.lock().unwrap() = WakeOutcome::Unconfirmed("timeout".into());
     core::wake_dir_with(&scene.data(), &root_b, &registry).unwrap();
     assert_eq!(undelivered(&scene, "b").len(), 1);
-    assert!(scene.agent_status("b")["idle"].is_null());
+    assert!(!scene.agent_status("b")["idle"].is_null());
     let sent = log.lock().unwrap().len();
     core::wake_dir_with(&scene.data(), &root_b, &registry).unwrap();
     assert_eq!(log.lock().unwrap().len(), sent);

@@ -1,12 +1,68 @@
-use aigit_setup::hosts::claude::{
+use super::config::{
     PLUGIN_ID, PLUGIN_NAME, PROJECT_SETTINGS, can_claim, claude_config_dir, enabled,
     preserve_config, preserve_user_market, read_config,
 };
-use aigit_setup::hosts::{Host, HostInspection, Protection, format_host_failure, run_host_cmd};
-use aigit_setup::{Error, Result, owned};
+use super::market::{self, CacheState};
+use aigit_host_kit::setup::{
+    baseline_owned, format_host_failure, is_setup_owned, refresh_owned_under, run_host_cmd,
+    tracked_under,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Protection {
+    pub(super) includes_global: bool,
+    pub(super) block_removal: bool,
+    pub(super) problem: &'static str,
+    pub(super) hint: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HostInspection {
+    pub(super) project_installed: bool,
+    pub(super) project_outdated: bool,
+    pub(super) protection: Option<Protection>,
+    pub(super) local_installed: bool,
+    pub(super) global_installed: bool,
+    pub(super) global_disabled: bool,
+    pub(super) affects_project: Vec<String>,
+    pub(super) affects_global: Vec<String>,
+}
+
+impl HostInspection {
+    pub(super) fn protected(&self, global: bool) -> Option<Protection> {
+        self.protection.filter(|p| !global || p.includes_global)
+    }
+
+    pub(super) fn is_ready(&self, global: bool) -> bool {
+        self.active_scope(global).is_some() && !self.project_outdated
+    }
+
+    pub(super) fn active_scope(&self, global: bool) -> Option<&'static str> {
+        if self.protected(global).is_some() {
+            return None;
+        }
+        if !global {
+            if self.local_installed {
+                return Some("local");
+            }
+            if self.project_installed {
+                return Some("project");
+            }
+        }
+        (self.global_installed && !self.global_disabled).then_some("global")
+    }
+
+    pub(super) fn affects(&self, global: bool) -> Vec<String> {
+        if global {
+            self.affects_global.clone()
+        } else {
+            self.affects_project.clone()
+        }
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct ClaudeStatus {
@@ -16,7 +72,7 @@ struct ClaudeStatus {
     global_disabled: bool,
 }
 
-/// 跨多个工作目录共享的 Claude 一次性只读探测结果（`claude plugin list --json` 最多先问一次）。
+/// Shared read-only probe across multiple worktrees (`claude plugin list --json` once).
 pub(crate) struct ClaudeGlobal {
     program: PathBuf,
     package: Option<PathBuf>,
@@ -27,7 +83,6 @@ pub(crate) struct ClaudeGlobal {
     preserve_market: bool,
 }
 
-/// 缺少作用域的条目不能作为卸载依据。没有 projectPath 时再核对对应层的配置。
 #[derive(Default)]
 struct ClaudeList {
     caches: Vec<Value>,
@@ -44,16 +99,20 @@ fn canonicalize_or_self(path: &Path) -> PathBuf {
 }
 
 impl ClaudeGlobal {
-    pub(super) fn verify_cache(&self, hooks: &Value) -> std::result::Result<(), String> {
+    pub(super) fn inspect_cache(&self, hooks: &Value) -> CacheState {
+        let mut state = CacheState::Clean;
         if let Some(list) = &self.list {
             for entry in &list.caches {
-                super::market::verify_entry(entry, hooks)?;
+                match market::inspect_entry(entry, hooks) {
+                    CacheState::Clean => {}
+                    CacheState::Stale => state = CacheState::Stale,
+                    conflict @ CacheState::Conflict(_) => return conflict,
+                }
             }
         }
-        Ok(())
+        state
     }
-    /// 对本次扫描做一次共享探测：挑一个合适的工作目录最多跑一次 `claude plugin list --json`，
-    /// 缓存全局配置状态与已登记项目路径集合，供各目录复用。
+
     pub(crate) fn probe(
         program: PathBuf,
         package: Option<PathBuf>,
@@ -88,8 +147,7 @@ impl ClaudeGlobal {
         }
     }
 
-    /// 检查单个工作目录（或 `None` 表示无工作目录/全局模式）；已命中的目录不再起子进程。
-    pub(crate) fn inspect_dir(&self, repo_root: Option<&Path>) -> HostInspection {
+    pub(crate) fn inspect_dir(&self, repo_root: Option<&Path>, outdated: bool) -> HostInspection {
         let mut affects_project = Vec::new();
         if let Some(root) = repo_root {
             affects_project.push(root.join(".claude/settings.json").display().to_string());
@@ -121,8 +179,6 @@ impl ClaudeGlobal {
                 hint: "请核对 Claude 的 plugins/known_marketplaces.json 和各层 extraKnownMarketplaces 中 aigit 的来源",
             })
         } else if local == Some(false) || (project == Some(false) && !status.local_installed) {
-            // A local opt-in only supersedes a project opt-out when it is
-            // actually installed. Never repair a local override by writing project.
             Some(Protection {
                 includes_global: false,
                 block_removal: false,
@@ -133,19 +189,14 @@ impl ClaudeGlobal {
             None
         };
         HostInspection {
-            host: Host::Claude,
-            program: self.program.clone(),
-            package: self.package.clone(),
-            searched_packages: Vec::new(),
             project_installed: !foreign && status.project_installed,
-            project_outdated: false,
+            project_outdated: outdated,
             protection,
             local_installed: !foreign && status.local_installed,
             global_installed: !self.preserve_market && status.global_installed,
             global_disabled: !self.preserve_market && status.global_disabled,
             affects_project,
             affects_global: self.affects_global.clone(),
-            note: None,
         }
     }
 
@@ -155,8 +206,6 @@ impl ClaudeGlobal {
         project: Option<bool>,
         local: Option<bool>,
     ) -> ClaudeStatus {
-        // 列表中的 enabled 可能受查询目录影响。先核对登记，再用用户配置判断全局开关。
-        // 只有列表不可用时才单独按配置判断。
         let user = match &self.list {
             Some(list) => list
                 .user
@@ -214,8 +263,6 @@ fn build_global_affects(config_dir: Option<&Path>) -> (Option<String>, Vec<Strin
     (known_marketplaces, affects_global)
 }
 
-/// 优先选一个已启用项目级设置且无 `settings.local.json` 的目录作为首次查询的 cwd，
-/// 使真实 Claude CLI 一次返回的全部已登记项目条目都带 `enabled: true`。
 fn pick_query_dir<'a>(workdirs: &'a [PathBuf], fallback_dir: Option<&'a Path>) -> Option<&'a Path> {
     if let Some(d) = workdirs.iter().find(|d| {
         enabled(&read_config(&d.join(PROJECT_SETTINGS))) == Some(true)
@@ -299,12 +346,12 @@ fn entry_id(entry: &Value) -> &str {
         .unwrap_or("")
 }
 
-pub fn install(program: &Path, pkg_dir: &Path, run_cwd: &Path, global: bool) -> Result<()> {
+pub fn install(program: &Path, pkg_dir: &Path, run_cwd: &Path, global: bool) -> Result<(), String> {
     let scope = if global { "user" } else { "project" };
-    // 动手前记下配置的底子：原来没有（或仍是本程序记过的那份）才在装好后认领。
     let base = (!global)
-        .then(|| owned::baseline(run_cwd, &[PROJECT_SETTINGS.to_string()]))
-        .transpose()?;
+        .then(|| baseline_owned(run_cwd, &[PROJECT_SETTINGS.to_string()]))
+        .transpose()
+        .map_err(|e| e.message)?;
     let pkg = pkg_dir.to_string_lossy().into_owned();
     let args = [
         "plugin",
@@ -322,20 +369,18 @@ pub fn install(program: &Path, pkg_dir: &Path, run_cwd: &Path, global: bool) -> 
         .as_ref()
         .is_some_and(|v| v["outcome"] == "error" || v["ok"] == false);
     if !out.success || json_err {
-        return Err(Error::new(
-            "host_install",
-            format_host_failure("claude", "plugin install", &out),
-        ));
+        return Err(format_host_failure("claude", "plugin install", &out));
     }
     if let Some(base) = &base {
         base.record(PROJECT_SETTINGS, |_, bytes| {
             can_claim(run_cwd, Some(pkg_dir), bytes)
-        })?;
+        })
+        .map_err(|e| e.message)?;
     }
     Ok(())
 }
 
-fn uninstall_id(program: &Path, run_cwd: &Path, id: &str, scope: &str) -> Result<()> {
+fn uninstall_id(program: &Path, run_cwd: &Path, id: &str, scope: &str) -> Result<(), String> {
     let args = ["plugin", "uninstall", id, "--scope", scope, "--json"];
     let out = run_host_cmd(program, run_cwd, &args)?;
     let parsed = serde_json::from_str::<Value>(out.stdout.trim()).ok();
@@ -343,32 +388,24 @@ fn uninstall_id(program: &Path, run_cwd: &Path, id: &str, scope: &str) -> Result
         .as_ref()
         .is_some_and(|v| v["outcome"] == "error" || v["ok"] == false);
     if !out.success || json_err {
-        return Err(Error::new(
-            "host_remove",
-            format_host_failure("claude", "plugin uninstall", &out),
-        ));
+        return Err(format_host_failure("claude", "plugin uninstall", &out));
     }
     Ok(())
 }
 
-pub fn remove(program: &Path, run_cwd: &Path, global: bool) -> Result<()> {
+pub fn remove(program: &Path, run_cwd: &Path, global: bool) -> Result<(), String> {
     let scope = if global { "user" } else { "project" };
-    // 卸载前这份配置是不是本程序从零写出、且之后没人改过的：只有这样，卸载后留下的空壳才归本程序删。
-    let ours = !global && owned::is_owned(run_cwd, PROJECT_SETTINGS);
+    let ours = !global && is_setup_owned(run_cwd, PROJECT_SETTINGS);
     uninstall_id(program, run_cwd, PLUGIN_ID, scope)?;
     if !global {
         if ours {
             cleanup_empty_project_settings(run_cwd);
         }
-        // 只是去掉不再相符的条目；写不成也不影响判断（不相符的条目本来就不作数）。
-        let _ = owned::refresh(run_cwd);
+        let _ = refresh_owned_under(run_cwd, PROJECT_SETTINGS);
     }
     Ok(())
 }
 
-/// 真实 `claude plugin uninstall --scope project` 会留下 `{"enabledPlugins": {}}`；调用方已确认这份配置
-/// 卸载前归本程序，这里再要求它未被 git 跟踪、只剩空的 `enabledPlugins`、`.claude` 不是软链接才删，
-/// 并清掉空的 `.claude/`。用户原有或混写过的配置只由宿主去掉自己的键，文件留着。
 fn cleanup_empty_project_settings(repo_root: &Path) {
     if !aigit_plugin_kit::owned::parents_real(repo_root, PROJECT_SETTINGS) {
         return;
@@ -392,7 +429,7 @@ fn cleanup_empty_project_settings(repo_root: &Path) {
     if !only_empty_plugins {
         return;
     }
-    if owned::tracked_under(repo_root, PROJECT_SETTINGS).is_ok_and(|t| t.is_empty())
+    if tracked_under(repo_root, PROJECT_SETTINGS).is_ok_and(|t| t.is_empty())
         && std::fs::remove_file(&settings).is_ok()
         && let Some(dir) = settings.parent()
         && std::fs::read_dir(dir)

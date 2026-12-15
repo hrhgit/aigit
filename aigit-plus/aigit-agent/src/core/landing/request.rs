@@ -2,7 +2,7 @@
 //! is not a receipt: a newer version can take over that number in place.
 
 use super::decide::Landing;
-use crate::core::place::same_dir;
+use crate::core::place::{Place, same_dir};
 use crate::core::snapshot::{LandingView, LastLanded, QueueEntry, Snapshot};
 use crate::core::state::{DirState, Locked};
 use aigit_plugin_kit::center::{Client, Refused};
@@ -157,16 +157,27 @@ pub(in crate::core) fn report_boundary(state: &mut DirState) {
     }
 }
 
+pub(super) struct Target<'a> {
+    pub(super) change: &'a str,
+    pub(super) version: &'a str,
+    pub(super) commit: bool,
+}
+
 /// Persist before the first send. Only a fresh request resolves a new subject.
 pub(super) fn submit(
     locked: &mut Locked,
+    place: &Place,
     client: &Client,
     snap: &mut Snapshot,
-    change: &str,
-    version: &str,
-    commit: bool,
+    target: Target<'_>,
     describe: impl FnOnce(&DirState, &Snapshot) -> (String, Option<i64>),
 ) -> Landing {
+    let Target {
+        change,
+        version,
+        commit,
+    } = target;
+    let mut first_changed = false;
     let mut pending = if let Some(pending) = locked.state.landing.pending.take()
         && pending.change == change
         && pending.version == version
@@ -181,7 +192,7 @@ pub(super) fn submit(
             message,
             files,
             latest: snap.version.clone().unwrap_or_else(|| version.to_owned()),
-            dir_id: None,
+            dir_id: snap.dir_id.clone().or_else(|| place.dir_id()),
             previous: snap.last_entry.as_ref().map(Observed::from),
             previous_landing: snap.last_landed.as_ref().map(|l| l.main.clone()),
             commit,
@@ -193,32 +204,39 @@ pub(super) fn submit(
         track.clear_batch();
         track.idle_steps = 0;
         track.clear_checked_if(Some(version));
-        // `publish` has no directory id. Capture it through `changes`, also
-        // respecting any cancellation or replacement since the publish. A
-        // failed read must not consume a new signal, but cannot allow a retry.
-        if let Ok(Some(landing)) = probe(client, snap, &mut pending, true) {
+        // Only fall back to an initial `changes` probe when `dir_id` was not
+        // available locally; otherwise `expect.queue` on `enqueue` detects any
+        // intervening queue change without an extra subprocess spawn.
+        if pending.dir_id.is_none()
+            && let Ok(Some(landing)) = probe(client, snap, &mut pending, true, false)
+        {
             return landing;
         }
         track.pending = Some(pending.clone());
-        if let Err(e) = locked.save(true) {
+        if let Err(e) = locked.save(false) {
             pending.reason = format!("发送前保存请求失败，{e}");
             locked.state.landing.pending = Some(pending);
             return Landing::Unconfirmed;
         }
         locked.state.landing.pending = None;
-        if let Some(landing) = send(&mut locked.state, client, snap, &mut pending) {
-            return landing;
+        match send(&mut locked.state, client, snap, &mut pending) {
+            SendOutcome::Settled(landing) => return landing,
+            SendOutcome::Changed => first_changed = true,
+            SendOutcome::Uncertain => {}
         }
         pending
     };
 
     // Every hook gets one retry, and verifies again if that reply is lost too.
     pending.lookup_error = None;
-    for retry in [true, false] {
-        match probe(client, snap, &mut pending, false) {
+    for (idx, retry) in [true, false].into_iter().enumerate() {
+        let before_send = idx == 0 && first_changed;
+        match probe(client, snap, &mut pending, before_send, true) {
             Ok(Some(landing)) => return landing,
             Ok(None) if retry => {
-                if let Some(landing) = send(&mut locked.state, client, snap, &mut pending) {
+                if let SendOutcome::Settled(landing) =
+                    send(&mut locked.state, client, snap, &mut pending)
+                {
                     return landing;
                 }
             }
@@ -249,18 +267,28 @@ fn uncertain(error: &Refused) -> bool {
     )
 }
 
+enum SendOutcome {
+    Settled(Landing),
+    Changed,
+    Uncertain,
+}
+
 fn send(
     state: &mut DirState,
     client: &Client,
     snap: &mut Snapshot,
     pending: &mut Pending,
-) -> Option<Landing> {
+) -> SendOutcome {
+    let mut changed = false;
     pending.reason = match client.answer(&pending.request()) {
         Ok(Ok(raw)) => match receipt(snap, pending, &raw) {
-            Ok(landing) => return Some(landing),
+            Ok(landing) => return SendOutcome::Settled(landing),
             Err(reason) => reason.into(),
         },
-        Ok(Err(error)) if uncertain(&error) => format!("{} {}", error.code, error.message),
+        Ok(Err(error)) if uncertain(&error) => {
+            changed = error.code == "changed";
+            format!("{} {}", error.code, error.message)
+        }
         Ok(Err(error)) => {
             state.landing.request_error = Some(RequestError {
                 change: pending.change.clone(),
@@ -269,11 +297,15 @@ fn send(
                 code: error.code,
                 reason: error.message,
             });
-            return Some(Landing::Refused);
+            return SendOutcome::Settled(Landing::Refused);
         }
         Err(error) => error.to_string(),
     };
-    None
+    if changed {
+        SendOutcome::Changed
+    } else {
+        SendOutcome::Uncertain
+    }
 }
 
 /// A receipt must name the exact operation and target, even when the answer is
@@ -318,10 +350,11 @@ fn probe(
     client: &Client,
     snap: &mut Snapshot,
     pending: &mut Pending,
-    initial: bool,
+    before_send: bool,
+    check_history: bool,
 ) -> Result<Option<Landing>, String> {
     let mut fields = vec!["dir", "queue"];
-    if !initial {
+    if check_history {
         fields.push("landings");
     }
     let raw = client
@@ -352,9 +385,9 @@ fn probe(
     if !same_dir(client.dir(), Path::new(path)) || latest != pending.latest {
         return Ok(Some(Landing::Refused));
     }
-    if initial {
+    if pending.dir_id.is_none() {
         pending.dir_id = Some(id.to_owned());
-    } else if pending.dir_id.as_deref().is_some_and(|old| old != id) {
+    } else if pending.dir_id.as_deref() != Some(id) {
         return Ok(Some(Landing::Refused));
     }
     // A live external landing takes precedence over a stale local denial.
@@ -367,10 +400,10 @@ fn probe(
         }
     }
     let main = raw["main"].as_str().ok_or("缺少主干提交")?;
-    if let Some(result) = check_queue(item, main, snap, pending, initial)? {
+    if let Some(result) = check_queue(item, main, snap, pending, before_send)? {
         return Ok(Some(result));
     }
-    if initial {
+    if !check_history {
         return Ok(None);
     }
     check_landings(item, pending)

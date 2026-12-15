@@ -58,6 +58,31 @@ pub(in crate::core) enum SettleAt {
     Boundary,
 }
 
+/// How settlement updates `state.repo.main` from an incoming `view.main`.
+#[derive(Clone, Copy)]
+pub(in crate::core) enum MainGuard<'a> {
+    Advance(Option<&'a Place>),
+    Preserve,
+}
+
+/// Advance `state.repo.main` without regressing past a strictly newer commit
+/// already recorded in `state.repo.main` (trunk is append-only).
+pub(in crate::core) fn advance_main(
+    state: &mut DirState,
+    next: Option<&str>,
+    place: Option<&Place>,
+) {
+    let Some(next) = next.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(cur) = state.repo.main.as_deref()
+        && (cur == next || place.is_some_and(|p| p.is_ancestor(next, cur)))
+    {
+        return;
+    }
+    state.repo.main = Some(next.to_owned());
+}
+
 /// Environment fault observed by [`settle`] on the current change's latest entry,
 /// returned so boundary settlement can emit a single stderr notice per entry id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,7 +143,7 @@ pub(in crate::core) fn active_rejection(view: &LandingView) -> Option<&QueueEntr
     if entry.kind != "land" || entry.state != "rejected" || entry.version != cur_version {
         return None;
     }
-    if entry.reason == "conflict" && view.main_conflict_clear {
+    if entry.is_conflict() && view.main_conflict_clear {
         return None;
     }
     Some(entry)
@@ -174,7 +199,9 @@ pub(in crate::core) fn settle(
     view: &LandingView,
     at: SettleAt,
 ) -> Settled {
-    settle_rejection(state, view, at, |entry| failure_files(place, entry))
+    settle_rejection(state, view, at, MainGuard::Advance(Some(place)), |entry| {
+        failure_files(place, entry)
+    })
 }
 
 /// Reconcile a landing view at an agent boundary (`TurnEnd` or clean commit tool
@@ -226,6 +253,7 @@ pub(in crate::core) fn waited_entry_matches(
 /// Only settles at `Boundary` when [`waited_entry_matches`] holds; otherwise
 /// reconciles as `MidTurn` so a newer version or in-place replacement is never
 /// delivered at an old wait boundary.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::core) fn settle_waited_precomputed(
     state: &mut DirState,
     view: &LandingView,
@@ -234,12 +262,13 @@ pub(in crate::core) fn settle_waited_precomputed(
     waited_version: Option<&str>,
     entry: i64,
     print_env: bool,
+    main_guard: MainGuard<'_>,
 ) {
     if waited_entry_matches(view, waited_change, waited_version, entry) {
-        let settled = settle_precomputed(state, view, prefetched, SettleAt::Boundary);
+        let settled = settle_precomputed(state, view, prefetched, SettleAt::Boundary, main_guard);
         report_env_fault(state, settled, print_env);
     } else {
-        settle_precomputed(state, view, None, SettleAt::MidTurn);
+        settle_precomputed(state, view, None, SettleAt::MidTurn, main_guard);
     }
 }
 
@@ -264,8 +293,9 @@ pub(in crate::core) fn settle_precomputed(
     view: &LandingView,
     prefetched: Option<&[String]>,
     at: SettleAt,
+    main_guard: MainGuard<'_>,
 ) -> Settled {
-    settle_rejection(state, view, at, |entry| {
+    settle_rejection(state, view, at, main_guard, |entry| {
         let paths = entry.detail_paths();
         if !paths.is_empty() {
             paths
@@ -279,14 +309,15 @@ fn settle_rejection(
     state: &mut DirState,
     view: &LandingView,
     at: SettleAt,
+    main_guard: MainGuard<'_>,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) -> Settled {
     request::reconcile(state, view);
     if let Some(total) = view.reverted_total {
         reverted::notify(state, &view.reverted, total);
     }
-    if view.main.is_some() {
-        state.repo.main = view.main.clone();
+    if let MainGuard::Advance(place) = main_guard {
+        advance_main(state, view.main.as_deref(), place);
     }
     // Switch/close change BEFORE applying the new change's landing view so
     // `close_change()` never wipes out the new change's rejection.
@@ -392,7 +423,7 @@ fn apply_land_failed(
         let text = format!("{}\n{}", texts::not_landed(""), texts::quoted(shown));
         let mut note = Note::new(CORE, &key, true, files, text);
         note.keep = true;
-        note.conflict_rejection = entry.reason == "conflict";
+        note.conflict_rejection = entry.is_conflict();
         state.put(note, false);
     }
 }
@@ -524,11 +555,11 @@ pub(super) fn version_files_at(place: &Place, version: &str) -> Vec<String> {
 /// Why a landing request ended as it did: the words of whoever refused
 /// it (and who that was), else aigit's reason code, else the entry state.
 pub(in crate::core) fn why_entry(entry: &QueueEntry) -> String {
-    let text = why_parts(&entry.reason, &entry.detail);
+    let text = why_parts(&entry.reason_code, &entry.detail);
     if !text.is_empty() {
         text
-    } else if !entry.reason.is_empty() {
-        entry.reason.clone()
+    } else if !entry.reason_code.is_empty() {
+        entry.reason_code.clone()
     } else {
         entry.state.clone()
     }

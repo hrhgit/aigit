@@ -7,10 +7,10 @@
 //! candidate / included config file plus the resolved `git` executable itself.
 //! On the hook hot path, a cache hit only `stat`s those files (0 `git` processes).
 
-use super::config_cache::{build_cache_entry, cache_slot_key, read_disk_cache, write_disk_cache};
+use super::config_cache::{cache_slot_key, read_disk_cache, write_warmed_caches};
 use super::delivery::premise::Wait;
 use super::place::Place;
-use aigit_plugin_kit::git::{self as kit_git, RepoDirs};
+use aigit_plugin_kit::git::{self as kit_git, ConfigOriginEntry, RepoDirs};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -42,7 +42,7 @@ pub struct Config {
     /// (`aigit-agent.check`, may be given several times or as multiple lines).
     pub checks: Vec<String>,
     /// How long the end of a turn waits for its landing
-    /// (`aigit-agent.turnEndWait`, integer seconds, default 20, max 600).
+    /// (`aigit-agent.turnEndWait`, integer seconds, default 4, max 600).
     pub turn_end_wait: Duration,
     /// Steps in a row without touching the files written since the last
     /// landing before landing anyway (`aigit-agent.idleSteps`, positive integer, default 10).
@@ -73,7 +73,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             checks: Vec::new(),
-            turn_end_wait: Duration::from_secs(20),
+            turn_end_wait: Duration::from_secs(4),
             idle_steps: 10,
             alarm_after: 1800,
             wait: Wait {
@@ -153,9 +153,26 @@ impl Config {
         }
 
         let entries = kit_git::config_list_with_origin_at(dirs).map_err(|e| e.message)?;
+        let (config, all_file_origins) = Self::from_origin_entries(&entries)?;
+
+        if let Some(slot_key) = slot {
+            write_warmed_caches(
+                &data_dir,
+                dirs,
+                &entries,
+                all_file_origins.then_some((slot_key, &config)),
+                None,
+            );
+        }
+        Ok(config)
+    }
+
+    pub(super) fn from_origin_entries(
+        entries: &[ConfigOriginEntry],
+    ) -> Result<(Config, bool), String> {
         let mut pairs = Vec::new();
         let mut all_file_origins = true;
-        for entry in &entries {
+        for entry in entries {
             if entry.file_path().is_none() {
                 all_file_origins = false;
             }
@@ -164,14 +181,7 @@ impl Config {
             }
         }
         let config = Self::from_pairs(pairs)?;
-
-        if let Some(slot_key) = slot
-            && all_file_origins
-            && let Some(entry) = build_cache_entry(dirs, &entries, &config)
-        {
-            write_disk_cache(&data_dir, slot_key, entry);
-        }
-        Ok(config)
+        Ok((config, all_file_origins))
     }
 
     fn from_pairs(pairs: Vec<(String, String)>) -> Result<Config, String> {
@@ -230,7 +240,7 @@ pub(super) fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn has_ephemeral_config_env() -> bool {
+pub(super) fn has_ephemeral_config_env() -> bool {
     ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG"]
         .iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))

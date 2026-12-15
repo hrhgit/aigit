@@ -21,10 +21,9 @@ mod tests {
     use super::*;
     use crate::contract::WakeCapabilities;
     use serde_json::json;
-    fn sample_binding(program: &str, can_wake: bool, checks_idle: bool) -> HostBinding {
+    fn sample_binding(can_wake: bool, checks_idle: bool) -> HostBinding {
         serde_json::from_value(json!({
-            "program": program,
-            "stamp": {"id": {"a": 1, "b": 2}, "len": 64, "modified": 1000},
+            "version": 1,
             "wake": {"can_wake": can_wake, "checks_idle": checks_idle}
         }))
         .unwrap()
@@ -33,8 +32,8 @@ mod tests {
     #[test]
     fn default_registry_uses_external_bindings_without_spawning() {
         let reg = InstalledHosts;
-        let no_wake = sample_binding("/nonexistent/aigit-agent-ext", false, false);
-        let checked = sample_binding("/nonexistent/aigit-agent-ext", true, true);
+        let no_wake = sample_binding(false, false);
+        let checked = sample_binding(true, true);
 
         for host in crate::hosts::names().into_iter().chain(["demo"]) {
             assert!(reg.bound(host, None).is_none());

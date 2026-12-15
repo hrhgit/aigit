@@ -11,7 +11,6 @@ use aigit_agent::contract::{
 use aigit_agent::core::delivery::receipt::decide_bound;
 use common::Scene;
 use serde_json::Value;
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
@@ -314,26 +313,16 @@ fn agy_child_admission_after_concurrent_attach_requires_the_same_root() {
 
 struct Bound<'a> {
     binding: &'a HostBinding,
-    verify: &'a dyn Fn() -> Result<(), String>,
 }
 
 impl HookResolvers for Bound<'_> {
     fn binding(&self) -> Option<&HostBinding> {
         Some(self.binding)
     }
-
-    fn verify_binding(&self) -> Result<(), String> {
-        (self.verify)()
-    }
 }
 
-fn adapter(version: u64) -> HostBinding {
-    serde_json::from_value(serde_json::json!({
-        "program": format!("/v{version}/adapter"),
-        "stamp": {"id": {"a": 1, "b": version}, "len": 10, "modified": 0},
-        "wake": {}
-    }))
-    .unwrap()
+fn adapter(version: u32) -> HostBinding {
+    serde_json::from_value(serde_json::json!({"version": version, "wake": {}})).unwrap()
 }
 
 fn main_hook(scene: &Scene, dir: &str, moment: Moment, session: &str) -> HookInput {
@@ -347,206 +336,44 @@ fn main_hook(scene: &Scene, dir: &str, moment: Moment, session: &str) -> HookInp
     )
 }
 
-fn replay_plain(scene: &Scene, dir: &str, moment: Moment, session: &str, binding: &HostBinding) {
-    let resolver = Bound {
-        binding,
-        verify: &|| Ok(()),
-    };
-    common::replay::input(&main_hook(scene, dir, moment, session), &resolver);
-}
-
-fn rejected(input: &HookInput, resolvers: &dyn HookResolvers) -> String {
-    decide_bound(input, resolvers)
-        .err()
-        .expect("opening should be rejected")
-}
-
 #[test]
-fn opening_covers_first_start_post_end_and_concurrent_end_handoff() {
-    let scene = Scene::new("opening-normal", &["a", "b", "c"]);
+fn protocol_version_binding_allows_same_version_and_requires_session_start_for_version_change() {
+    let scene = Scene::new("binding-version", &["a"]);
     let (v1, v2) = (adapter(1), adapter(2));
 
-    // First opening verifies once; normal tools never invoke verify_binding;
-    // reopening after a persisted SessionEnd succeeds in a single verification.
-    let checks = Cell::new(0);
-    let count_ok = || {
-        checks.set(checks.get() + 1);
-        Ok(())
-    };
-    let bound = |binding| Bound {
-        binding,
-        verify: &count_ok,
-    };
     common::replay::input(
         &main_hook(&scene, "a", Moment::SessionStart, "s1"),
-        &bound(&v1),
+        &Bound { binding: &v1 },
     );
-    assert_eq!(checks.get(), 1);
     assert_eq!(
         scene.state("a")["session"]["binding"],
         serde_json::to_value(&v1).unwrap()
     );
 
-    checks.set(0);
+    // Mid-session hooks with the same protocol version succeed; a different version is rejected.
     common::replay::input(
         &main_hook(&scene, "a", Moment::AfterTool, "s1"),
-        &bound(&v1),
+        &Bound { binding: &v1 },
     );
-    assert_eq!(checks.get(), 0, "normal tools must not re-verify binding");
+    assert!(
+        decide_bound(
+            &main_hook(&scene, "a", Moment::AfterTool, "s1"),
+            &Bound { binding: &v2 },
+        )
+        .is_err()
+    );
 
-    replay_plain(&scene, "a", Moment::SessionEnd, "s1", &v1);
+    // Ending and starting a new session updates the protocol version cleanly.
+    common::replay::input(
+        &main_hook(&scene, "a", Moment::SessionEnd, "s1"),
+        &Bound { binding: &v1 },
+    );
     common::replay::input(
         &main_hook(&scene, "a", Moment::SessionStart, "s2"),
-        &bound(&v2),
+        &Bound { binding: &v2 },
     );
     let session = &scene.state("a")["session"];
-    assert_eq!(checks.get(), 1);
-    assert_eq!(session["id"], "s2", "已结束会话阻断了正常开场：{session}");
+    assert_eq!(session["id"], "s2", "{session}");
     assert!(session["ended"].is_null());
     assert_eq!(session["binding"], serde_json::to_value(&v2).unwrap());
-
-    // Same-version (v1 -> v1) and upgrade (v1 -> v2) concurrent normal handoff.
-    for (dir, next_binding) in [("b", &v1), ("c", &v2)] {
-        replay_plain(&scene, dir, Moment::SessionStart, "s1", &v1);
-        let rechecks = Cell::new(0);
-        let next = Bound {
-            binding: next_binding,
-            verify: &|| {
-                rechecks.set(rechecks.get() + 1);
-                if rechecks.get() == 1 {
-                    replay_plain(&scene, dir, Moment::SessionEnd, "s1", &v1);
-                }
-                Ok(())
-            },
-        };
-        common::replay::input(&main_hook(&scene, dir, Moment::SessionStart, "s2"), &next);
-        let session = &scene.state(dir)["session"];
-        assert_eq!(session["id"], "s2", "{session}");
-        assert!(session["ended"].is_null());
-        assert_eq!(
-            session["binding"],
-            serde_json::to_value(next_binding).unwrap()
-        );
-        assert_eq!(rechecks.get(), 2);
-        assert_eq!(session["hook_seq"], 3);
-    }
-}
-
-#[test]
-fn opening_rejects_takeover_in_first_or_second_recheck() {
-    let scene = Scene::new("opening-takeover", &["a", "b", "c"]);
-    let (v1, v2) = (adapter(1), adapter(2));
-    for dir in ["a", "b", "c"] {
-        replay_plain(&scene, dir, Moment::SessionStart, "s1", &v1);
-    }
-
-    // Takeover during 1st check (s1 ends and s3 starts before first relock).
-    let checks = Cell::new(0);
-    let first_race = Bound {
-        binding: &v2,
-        verify: &|| {
-            checks.set(checks.get() + 1);
-            if checks.get() == 1 {
-                replay_plain(&scene, "a", Moment::SessionEnd, "s1", &v1);
-                replay_plain(&scene, "a", Moment::SessionStart, "s3", &v1);
-            }
-            Ok(())
-        },
-    };
-    let err = rejected(
-        &main_hook(&scene, "a", Moment::SessionStart, "s2"),
-        &first_race,
-    );
-    assert!(err.contains("已被其他会话接管"), "{err}");
-    assert_eq!(checks.get(), 1);
-    assert_eq!(scene.state("a")["session"]["id"], "s3");
-    assert_eq!(
-        scene.state("a")["session"]["binding"],
-        serde_json::to_value(&v1).unwrap()
-    );
-
-    // Takeover during 2nd recheck: both active takeover ("b") and start+end ("c").
-    for (dir, end_usurper) in [("b", false), ("c", true)] {
-        let rechecks = Cell::new(0);
-        let second_race = Bound {
-            binding: &v2,
-            verify: &|| {
-                rechecks.set(rechecks.get() + 1);
-                match rechecks.get() {
-                    1 => replay_plain(&scene, dir, Moment::SessionEnd, "s1", &v1),
-                    2 => {
-                        replay_plain(&scene, dir, Moment::SessionStart, "s3", &v2);
-                        if end_usurper {
-                            replay_plain(&scene, dir, Moment::SessionEnd, "s3", &v2);
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            },
-        };
-        let err = rejected(
-            &main_hook(&scene, dir, Moment::SessionStart, "s2"),
-            &second_race,
-        );
-        assert!(err.contains("已被其他会话接管"), "{err}");
-        assert_eq!(rechecks.get(), 2);
-        let session = &scene.state(dir)["session"];
-        assert_eq!(
-            session["id"], "s3",
-            "二次重验期间接管被迟到开场夺回：{session}"
-        );
-        assert_eq!(session["ended"].is_null(), !end_usurper);
-    }
-}
-
-#[test]
-fn late_old_version_opening_cannot_reclaim_session() {
-    let scene = Scene::new("opening-stale-version", &["a", "b"]);
-    let (v1, v2) = (adapter(1), adapter(2));
-
-    // Dir a: v2 already took over; stale v1 opening fails binding verification.
-    replay_plain(&scene, "a", Moment::SessionStart, "s1", &v1);
-    replay_plain(&scene, "a", Moment::SessionStart, "s2", &v2);
-    let checks = Cell::new(0);
-    let stale_a = Bound {
-        binding: &v1,
-        verify: &|| {
-            checks.set(checks.get() + 1);
-            Err("宿主开场等待期间登记或程序已更换，请重新开始会话".into())
-        },
-    };
-    let err = rejected(
-        &main_hook(&scene, "a", Moment::SessionStart, "s-old"),
-        &stale_a,
-    );
-    assert!(err.contains("已更换"), "{err}");
-    assert_eq!(checks.get(), 1);
-    assert_eq!(scene.state("a")["session"]["id"], "s2");
-    assert_eq!(
-        scene.state("a")["session"]["binding"],
-        serde_json::to_value(&v2).unwrap()
-    );
-
-    // Dir b: s1 ends concurrently while stale v1 fails verify_binding -> no 2nd check, no reclaim.
-    replay_plain(&scene, "b", Moment::SessionStart, "s1", &v1);
-    checks.set(0);
-    let stale_b = Bound {
-        binding: &v1,
-        verify: &|| {
-            checks.set(checks.get() + 1);
-            replay_plain(&scene, "b", Moment::SessionEnd, "s1", &v1);
-            Err("宿主开场等待期间登记或程序已更换，请重新开始会话".into())
-        },
-    };
-    let err = rejected(
-        &main_hook(&scene, "b", Moment::SessionStart, "s-old"),
-        &stale_b,
-    );
-    assert!(err.contains("已更换"), "{err}");
-    assert_eq!(checks.get(), 1);
-    let session = &scene.state("b")["session"];
-    assert_eq!(session["id"], "s1", "旧版本夺回了已结束目录：{session}");
-    assert!(session["ended"].is_u64());
-    assert!(session["binding"].is_null());
 }

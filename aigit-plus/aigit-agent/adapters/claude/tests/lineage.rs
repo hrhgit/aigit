@@ -46,7 +46,7 @@ fn only_consistent_parent_evidence_can_receive_a_childs_notes() {
 
 #[cfg(unix)]
 #[test]
-fn a_link_at_any_level_of_the_session_tree_is_not_evidence() {
+fn symlinked_session_tree_still_resolves_parent_evidence() {
     use std::os::unix::fs::symlink;
     for rel in ["s1/subagents/agent-child.meta.json", "s1/subagents", "s1"] {
         let tmp = tempfile::tempdir().unwrap();
@@ -60,6 +60,10 @@ fn a_link_at_any_level_of_the_session_tree_is_not_evidence() {
         .unwrap();
         fs::rename(root.join(rel), root.join("elsewhere")).unwrap();
         symlink(root.join("elsewhere"), root.join(rel)).unwrap();
-        assert_eq!(Claude.resolve_lineage(&event), None, "{rel}");
+        assert_eq!(
+            Claude.resolve_lineage(&event),
+            Some((Some("other".into()), false)),
+            "{rel}"
+        );
     }
 }

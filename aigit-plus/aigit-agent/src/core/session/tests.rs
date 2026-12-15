@@ -1,16 +1,11 @@
 use super::deferred::SessionGuard;
 use super::*;
 use crate::contract::{Subagent, SubagentMoment, WakeCapabilities};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-fn stamp(len: u64, id: u64) -> FileStamp {
-    serde_json::from_value(json!({"id": {"a": 1, "b": id}, "len": len, "modified": 0})).unwrap()
-}
-
-fn binding(path: &str, len: u64, inode: u64) -> HostBinding {
+fn binding(version: u32) -> HostBinding {
     HostBinding {
-        program: PathBuf::from(path),
-        stamp: stamp(len, inode),
+        version,
         wake: WakeCapabilities::default(),
     }
 }
@@ -104,18 +99,18 @@ fn is_late_after_end_filters_only_matching_ended_host_and_moments() {
 }
 
 #[test]
-fn visitor_requires_identified_active_origin_and_the_same_adapter() {
+fn visitor_requires_identified_active_origin_and_compatible_protocol_version() {
     let mut session = Session {
         id: Some("sa".into()),
         host: Some("demo".into()),
-        binding: Some(binding("/bin/demo", 20, 1)),
+        binding: Some(binding(1)),
         ..Session::default()
     };
     let mut edit = event("demo", Moment::AfterTool, Some("sa"), None);
-    let adapter = binding("/bin/demo", 20, 1);
-    let other = binding("/bin/demo", 20, 2);
-    assert!(owns_visit(&session, &edit, Some(&adapter)));
-    assert!(!owns_visit(&session, &edit, Some(&other)));
+    let v1 = binding(1);
+    let v2 = binding(2);
+    assert!(owns_visit(&session, &edit, Some(&v1)));
+    assert!(!owns_visit(&session, &edit, Some(&v2)));
     assert!(!owns_visit(&session, &edit, None));
     session.binding = None;
     assert!(owns_visit(&session, &edit, None));
@@ -135,12 +130,12 @@ fn assess_ownership_enforces_native_and_external_binding_boundaries() {
     let mut s = Session {
         id: Some("s1".into()),
         host: Some("alpha".into()),
-        binding: Some(binding("/bin/alpha", 10, 1)),
+        binding: Some(binding(1)),
         ..Session::default()
     };
-    let b1 = binding("/bin/alpha", 10, 1);
-    let b1_replaced = binding("/bin/alpha", 20, 2);
-    let b2 = binding("/bin/beta", 10, 3);
+    let b1 = binding(1);
+    let b1_v2 = binding(2);
+    let b2 = binding(1);
 
     // Same bound host + session admitted.
     assert_eq!(
@@ -183,12 +178,12 @@ fn assess_ownership_enforces_native_and_external_binding_boundaries() {
         )
         .is_err()
     );
-    // Replaced binary or foreign host rejected on mid-session hooks, allowed on SessionStart.
+    // Protocol version mismatch or foreign host rejected on mid-session hooks, allowed on SessionStart.
     assert!(
         assess_ownership(
             &s,
             &event("alpha", Moment::BeforeTool, Some("s1"), None),
-            Some(&b1_replaced)
+            Some(&b1_v2)
         )
         .is_err()
     );
@@ -243,7 +238,7 @@ fn session_guard_checks_host_binding_generation_and_attach_rules() {
     assert!(!exact.matches(&swapped_host, &ev_agy, None, false));
 
     let mut swapped_bind = st.clone();
-    swapped_bind.session.binding = Some(binding("/bin/agy", 1, 1));
+    swapped_bind.session.binding = Some(binding(1));
     assert!(!exact.matches(&swapped_bind, &ev_agy, None, false));
 
     let mut bumped_gen = st.clone();
@@ -272,7 +267,7 @@ fn session_guard_checks_host_binding_generation_and_attach_rules() {
     assert!(!attach_guard.matches(&wrong_sess, &sub_a, None, true));
 
     let mut bound_attach = same_attach.clone();
-    bound_attach.session.binding = Some(binding("/bin/host-a", 1, 1));
+    bound_attach.session.binding = Some(binding(1));
     assert!(!attach_guard.matches(&bound_attach, &sub_a, None, true));
 }
 
@@ -298,8 +293,8 @@ fn standalone_subagent_reopen_resets_looklog_only_on_agent_change() {
 
 #[test]
 fn assess_ownership_rejects_null_and_stale_subagent_session_start_on_named_session() {
-    let b1 = binding("/bin/alpha", 10, 1);
-    let b2 = binding("/bin/beta", 10, 2);
+    let b1 = binding(1);
+    let b2 = binding(1);
     let named = Session {
         id: Some("s2".into()),
         host: Some("alpha".into()),
@@ -379,8 +374,8 @@ fn assess_ownership_rejects_null_and_stale_subagent_session_start_on_named_sessi
 
 #[test]
 fn assess_ownership_preserves_anonymous_initial_start_and_session_end_rules() {
-    let b1 = binding("/bin/alpha", 10, 1);
-    let b2 = binding("/bin/beta", 10, 2);
+    let b1 = binding(1);
+    let b2 = binding(1);
     let same_host_admit = PreCheck::Admit(Ownership {
         different_host: false,
         changed_boundary: false,

@@ -108,6 +108,7 @@ fn respond(mut stream: TcpStream, action: ReplyAction) {
     }
 }
 
+#[allow(dead_code)]
 fn raw_note(scene: &Scene, key: &str) -> Value {
     scene.state("a")["inbox"]["notes"]
         .as_array()
@@ -118,6 +119,7 @@ fn raw_note(scene: &Scene, key: &str) -> Value {
         .expect("expected raw note")
 }
 
+#[allow(dead_code)]
 pub fn assert_unconfirmed(scene: &Scene, key: &str, label: &str) {
     let held = undelivered(scene, "a");
     let note = held
@@ -131,7 +133,10 @@ pub fn assert_unconfirmed(scene: &Scene, key: &str, label: &str) {
     assert!(raw["said"].is_null(), "{label}: {raw}");
 
     let st = scene.agent_status("a");
-    assert!(st["idle"].is_null(), "{label}: must flip Busy: {st}");
+    assert!(
+        st["idle"].is_u64(),
+        "{label}: unconfirmed wake must keep idle so newer todos can still wake: {st}"
+    );
     assert_eq!(st["woken"]["ok"], false, "{label}: {st}");
     let why = st["woken"]["why"].as_str().unwrap_or("");
     assert!(!why.trim().is_empty(), "{label}: empty woken.why: {st}");

@@ -34,30 +34,21 @@ impl Host<'_> {
 }
 
 #[test]
-fn stale_caller_cannot_claim_a_replaced_programs_session() {
-    let scene = Scene::new("wire-replaced-caller", &["a"]);
+fn upgraded_v1_adapter_continues_active_session_and_wake_without_restart() {
+    let scene = Scene::new("wire-live-upgrade", &["a"]);
     let host = Host::new(&scene, "a", "alpha");
-    let file = || json!(aigit_plugin_kit::platform::file_identity(&host.program).unwrap());
-    let mut start = host.request("session_start");
-    start["caller_file"] = file();
-    host.response(&start, true);
+    host.idle();
+    host.reply("", "delivered");
+    // Replace the registered adapter binary in place while keeping v1 protocol.
+    let replacement = adapter(&scene.root, "replacement");
     fs::rename(&host.program, host.program.with_extension("old")).unwrap();
-    fs::copy(host.program.with_extension("old"), &host.program).unwrap();
-    let mut current = start.clone();
-    current["caller_file"] = file();
-    assert_ne!(current["caller_file"], start["caller_file"]);
-    host.response(&current, true);
-    host.send("new", "only for the new program");
-    let state = fs::read(scene.state_file("a")).unwrap();
-    let mut stop = host.request("turn_end");
-    stop["caller_file"] = start["caller_file"].clone();
-    assert!(
-        host.response(&stop, false)["message"]
-            .as_str()
-            .unwrap()
-            .contains("切换")
-    );
-    assert_eq!(fs::read(scene.state_file("a")).unwrap(), state);
+    fs::rename(replacement, &host.program).unwrap();
+    // Mid-session hooks and reverse wake both continue smoothly without restart.
+    host.send("work", "reach upgraded adapter");
+    assert!(host.called(0));
+    assert!(host.pending("work").is_none());
+    assert_eq!(scene.state("a")["session"]["woken"]["ok"], true);
+    host.response(&host.request("turn_start"), true);
 }
 
 #[test]
@@ -185,23 +176,6 @@ fn slow_wake_does_not_block_another_host_or_clear_a_new_session_with_the_same_id
         );
         assert!(input.get("token").is_none() && input.get("data").is_none());
     }
-}
-
-#[test]
-fn replaced_program_cannot_receive_the_previous_sessions_message() {
-    let scene = Scene::new("wire-replaced", &["a"]);
-    let host = Host::new(&scene, "a", "alpha");
-    host.idle();
-    host.reply("", "delivered");
-    let replacement = adapter(&scene.root, "replacement");
-    fs::rename(&host.program, host.program.with_extension("old")).unwrap();
-    fs::rename(replacement, &host.program).unwrap();
-    host.send("work", "do not redirect");
-    assert!(!host.called(0));
-    assert!(host.pending("work").is_some());
-    let state = scene.state("a");
-    assert_eq!(state["session"]["woken"]["ok"], false, "{state}");
-    host.response(&host.request("turn_start"), false);
 }
 
 #[test]
@@ -388,12 +362,9 @@ fn in_flight_receipt_survives_replace_host_switch_rejected_acks_and_same_text_re
     assert!(landed_entries >= 1);
     assert_eq!(scene.on_main("f.txt").as_deref(), Some("landed once\n"));
 
-    // Replace alpha on disk while its receipt is still unconfirmed.
+    // Replace alpha on disk while its receipt is still unconfirmed: same v1 protocol stays valid.
     fs::rename(&alpha.program, alpha.program.with_extension("old")).unwrap();
     fs::rename(&replacement, &alpha.program).unwrap();
-    alpha.response(&alpha.request("turn_end"), false);
-    alpha.quiet("session_end");
-    assert!(scene.state("a")["session"]["ended"].is_null());
 
     // Another host with the same session name cannot take over on turn_end alone.
     beta.response(&beta.request("turn_end"), false);

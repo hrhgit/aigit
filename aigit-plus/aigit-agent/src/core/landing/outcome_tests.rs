@@ -15,7 +15,7 @@ fn rejected_entry(id: i64, version: &str, detail: Value) -> QueueEntry {
         kind: "land".into(),
         state: "rejected".into(),
         version: version.into(),
-        reason: "hook".into(),
+        reason_code: "hook".into(),
         main_at: Some("m1".into()),
         detail,
         head: Some("h1".into()),
@@ -219,12 +219,30 @@ fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report()
         ..LandingView::default()
     };
     assert!(!waited_entry_matches(&replaced, Some("c1"), Some("v1"), 7));
-    settle_waited_precomputed(&mut st, &replaced, None, Some("c1"), Some("v1"), 7, true);
+    settle_waited_precomputed(
+        &mut st,
+        &replaced,
+        None,
+        Some("c1"),
+        Some("v1"),
+        7,
+        true,
+        MainGuard::Advance(None),
+    );
     assert!(st.note(CORE, "land-failed:7").is_none());
 
     // Exact match on (c1, v2, #7) settles at Boundary and hangs land-failed:7.
     assert!(waited_entry_matches(&replaced, Some("c1"), Some("v2"), 7));
-    settle_waited_precomputed(&mut st, &replaced, None, Some("c1"), Some("v2"), 7, true);
+    settle_waited_precomputed(
+        &mut st,
+        &replaced,
+        None,
+        Some("c1"),
+        Some("v2"),
+        7,
+        true,
+        MainGuard::Advance(None),
+    );
     assert!(st.note(CORE, "land-failed:7").is_some());
 
     // Without detail.paths, prefetched files populate the rejection note purely in memory.
@@ -244,6 +262,7 @@ fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report()
         Some("v2"),
         8,
         true,
+        MainGuard::Advance(None),
     );
     assert_eq!(
         st.note(CORE, "land-failed:8").unwrap().paths,
@@ -262,11 +281,29 @@ fn settle_waited_requires_exact_change_version_and_entry_and_tracks_env_report()
         )),
         ..LandingView::default()
     };
-    settle_waited_precomputed(&mut st, &env_view, None, Some("c1"), Some("v2"), 9, false);
+    settle_waited_precomputed(
+        &mut st,
+        &env_view,
+        None,
+        Some("c1"),
+        Some("v2"),
+        9,
+        false,
+        MainGuard::Advance(None),
+    );
     assert!(st.note(CORE, "land-env:9").is_some());
     assert_eq!(st.landing.reported_env_entry, None);
 
-    settle_waited_precomputed(&mut st, &env_view, None, Some("c1"), Some("v2"), 9, true);
+    settle_waited_precomputed(
+        &mut st,
+        &env_view,
+        None,
+        Some("c1"),
+        Some("v2"),
+        9,
+        true,
+        MainGuard::Advance(None),
+    );
     assert!(st.note(CORE, "land-env:9").is_none());
     assert_eq!(st.landing.reported_env_entry, Some(9));
 }
@@ -276,7 +313,7 @@ fn main_conflict_clear_retires_stale_conflict_rejection_without_affecting_hook_d
     let place = dummy_place();
     let mut st = DirState::fresh("/tmp/demo");
     let conflict_entry = QueueEntry {
-        reason: "conflict".into(),
+        reason_code: "conflict".into(),
         ..rejected_entry(9, "v1", json!({"message": "conflict", "paths": ["f.txt"]}))
     };
     let active_conflict = LandingView {
@@ -314,4 +351,74 @@ fn main_conflict_clear_retires_stale_conflict_rejection_without_affecting_hook_d
     assert_eq!(active_rejection(&hook_denial).map(|e| e.entry), Some(10));
     settle(&mut st, &place, &hook_denial, SettleAt::Boundary);
     assert!(st.note(CORE, "land-failed:10").is_some());
+}
+
+#[test]
+fn settle_never_regresses_repo_main_past_newer_commit() {
+    use std::fs;
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "aigit-agent-outcome-main-guard-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@e"]);
+    fs::write(root.join("a.txt"), "1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "m1"]);
+    let m1 = git(&["rev-parse", "HEAD"]);
+    fs::write(root.join("a.txt"), "2\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "m2"]);
+    let m2 = git(&["rev-parse", "HEAD"]);
+    fs::create_dir_all(root.join(".git/aigit/hooks")).unwrap();
+
+    let place = Place::locate_at(&root).expect("real test repo place");
+    let mut st = DirState::fresh(root.to_str().unwrap());
+    st.repo.main = Some(m2.clone());
+
+    // Stale snapshot carrying ancestor `m1` must not regress `state.repo.main` from `m2`.
+    let stale_view = LandingView {
+        main: Some(m1.clone()),
+        ..LandingView::default()
+    };
+    settle(&mut st, &place, &stale_view, SettleAt::MidTurn);
+    assert_eq!(st.repo.main.as_deref(), Some(m2.as_str()));
+
+    // Forward advance from `m1` to `m2` succeeds normally.
+    st.repo.main = Some(m1.clone());
+    let newer_view = LandingView {
+        main: Some(m2.clone()),
+        ..LandingView::default()
+    };
+    settle(&mut st, &place, &newer_view, SettleAt::MidTurn);
+    assert_eq!(st.repo.main.as_deref(), Some(m2.as_str()));
+
+    // Pure in-memory `MainGuard::Preserve` also refuses to overwrite `state.repo.main`.
+    settle_waited_precomputed(
+        &mut st,
+        &stale_view,
+        None,
+        None,
+        None,
+        1,
+        false,
+        MainGuard::Preserve,
+    );
+    assert_eq!(st.repo.main.as_deref(), Some(m2.as_str()));
+
+    let _ = fs::remove_dir_all(&root);
 }

@@ -8,7 +8,7 @@ name = "aigit-agent-claude"
 path = "src/main.rs"
 
 [dependencies]
-aigit-setup = { path = "../../../aigit-setup" }
+aigit-agent = { path = "../.." }
 aigit-host-kit = { path = "../../host-kit" }
 aigit-plugin-kit = { path = "../../../aigit-plugin-kit", default-features = false }
 serde.workspace = true

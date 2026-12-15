@@ -30,21 +30,25 @@ fn config_cache_hits_warm_and_invalidates_on_config_include_and_global_edits() {
         "tool_input": {"command": "cargo test"},
     });
 
-    // 1. Cold call populates `.git/aigit/agent/config-cache.json`.
+    // 1. Cold call populates BOTH config & host registry in `.git/aigit/agent/config-cache.json`
+    // in a single `git config` spawn (0 extra `host-registry` call).
     let (cold_gits, _) = hook_git_trace(&scene, "tr-cold", "PreToolUse", &pre_bash);
     assert_eq!(
-        cold_gits.iter().filter(|g| g.as_str() == "config").count(),
-        1,
-        "cold hook should run 1 git config: {cold_gits:?}"
+        cold_gits,
+        vec!["config"],
+        "cold hook must warm both config and hosts in 1 single git config: {cold_gits:?}"
     );
     assert!(cache_file.is_file(), "config-cache.json must be created");
 
-    // 2. Warm call hits cache with 0 `git config`.
+    // 2. Warm call hits cache with 0 `git config` (including host-registry).
     let (warm_gits, _) = hook_git_trace(&scene, "tr-warm", "PreToolUse", &pre_bash);
     assert_eq!(
-        warm_gits.iter().filter(|g| g.as_str() == "config").count(),
+        warm_gits
+            .iter()
+            .filter(|g| matches!(g.as_str(), "config" | "host-registry"))
+            .count(),
         0,
-        "warm hook must hit config-cache.json with 0 git config: {warm_gits:?}"
+        "warm hook must hit config-cache.json with 0 git config total: {warm_gits:?}"
     );
 
     // 3. Adding an `[include]` invalidates cache, and editing the included file invalidates again.
@@ -59,9 +63,12 @@ fn config_cache_hits_warm_and_invalidates_on_config_include_and_global_edits() {
     );
     let (warm_inc, _) = hook_git_trace(&scene, "tr-inc-warm", "PreToolUse", &pre_bash);
     assert_eq!(
-        warm_inc.iter().filter(|g| g.as_str() == "config").count(),
+        warm_inc
+            .iter()
+            .filter(|g| matches!(g.as_str(), "config" | "host-registry"))
+            .count(),
         0,
-        "warm hook with include must hit cache: {warm_inc:?}"
+        "warm hook with include must hit cache with 0 git config total: {warm_inc:?}"
     );
     fs::write(&extra, "[aigit-agent]\n\tcheck = ./inc-check-v2\n").unwrap();
     let (after_inc_edit, _) = hook_git_trace(&scene, "tr-inc2", "PreToolUse", &pre_bash);
@@ -157,7 +164,9 @@ fn hot_path_spawns_zero_git_config_when_unconfigured() {
     );
     let (gits_ls_warm, _) = hook_git_trace(&scene, "trace-ls-warm", "PostToolUse", &ls);
     assert!(
-        !gits_ls_warm.iter().any(|g| g == "config"),
+        !gits_ls_warm
+            .iter()
+            .any(|g| matches!(g.as_str(), "config" | "host-registry")),
         "{gits_ls_warm:?}"
     );
 
@@ -169,7 +178,12 @@ fn hot_path_spawns_zero_git_config_when_unconfigured() {
         json!({"file_path": scene.dir("a").join("f.txt")}),
     );
     let (gits_rd, _) = hook_git_trace(&scene, "trace-rd", "PostToolUse", &read);
-    assert!(!gits_rd.iter().any(|g| g == "config"), "{gits_rd:?}");
+    assert!(
+        !gits_rd
+            .iter()
+            .any(|g| matches!(g.as_str(), "config" | "host-registry")),
+        "{gits_rd:?}"
+    );
 
     let ct = post_tool(
         &scene.dir("a"),
@@ -178,7 +192,57 @@ fn hot_path_spawns_zero_git_config_when_unconfigured() {
         json!({"command": "cargo test"}),
     );
     let (gits_ct, _) = hook_git_trace(&scene, "trace-ct", "PostToolUse", &ct);
-    assert!(!gits_ct.iter().any(|g| g == "config"), "{gits_ct:?}");
+    assert!(
+        !gits_ct
+            .iter()
+            .any(|g| matches!(g.as_str(), "config" | "host-registry")),
+        "{gits_ct:?}"
+    );
+
+    // Unsetting local host registration still works via sibling bundled fallback.
+    let _ = scene.git(
+        &scene.repo,
+        &[
+            "config",
+            "--local",
+            "--unset",
+            "aigit-agent.host.claude.path",
+        ],
+    );
+    let (gits_fallback_cold, _) = hook_git_trace(&scene, "trace-fb-cold", "PostToolUse", &read);
+    assert_eq!(
+        gits_fallback_cold,
+        vec!["config"],
+        "cold fallback after local config edit must warm both caches in 1 git config: {gits_fallback_cold:?}"
+    );
+    let (gits_fallback_warm, _) = hook_git_trace(&scene, "trace-fb-warm", "PostToolUse", &read);
+    assert!(
+        !gits_fallback_warm
+            .iter()
+            .any(|g| matches!(g.as_str(), "config" | "host-registry")),
+        "bundled fallback warm hook must run 0 git config total: {gits_fallback_warm:?}"
+    );
+
+    // Host registrations in ~/.gitconfig or [include]d files must NEVER override local-only scope.
+    let inc_host = scene.root.join("inc-host.cfg");
+    fs::write(
+        &inc_host,
+        "[aigit-agent \"host.claude\"]\n\tpath = /never/included/claude\n",
+    )
+    .unwrap();
+    fs::write(
+        scene.home.join(".gitconfig"),
+        "[aigit-agent \"host.claude\"]\n\tpath = /never/global/claude\n",
+    )
+    .unwrap();
+    scene.config("include.path", inc_host.to_str().unwrap());
+    let (gits_isolated, stderr_isolated) =
+        hook_git_trace(&scene, "trace-fb-isolated", "PostToolUse", &read);
+    assert_eq!(gits_isolated, vec!["config"], "{gits_isolated:?}");
+    assert!(
+        stderr_isolated.is_empty(),
+        "global/included host.claude.path must be ignored on local-only lookup: {stderr_isolated}"
+    );
 
     scene.config("aigit-agent.check", "./custom-check");
     scene.checked_bash("a", "s1", "./custom-check --fast");

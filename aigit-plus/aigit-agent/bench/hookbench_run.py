@@ -74,7 +74,7 @@ def count_payload_procs(
         return count_via_strace(strace_bin, cmd_bins, w, env, payload, host, kind, allow_ctx, entry_is_agent, ext_real, os.path.join(home, f'strace-{kind}.log'), verify_fn)
     if count_bins:
         cmd_cnt = entry_cmd(spec['entry'], count_bins, host, event, w, spec['program'])
-        return count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, payload, host, kind, allow_ctx, entry_is_agent, git_mode, verify_fn)
+        return count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, payload, host, kind, allow_ctx, entry_is_agent, git_mode, verify_fn, bins=bins)
     return proc_dict(
         False, None, '; '.join(r for r in (strace_err, shim_err) if r) or 'process counting unavailable',
         entry_is_agent=entry_is_agent,
@@ -127,6 +127,8 @@ def verify_scene_state(bins, env, host, w, nfiles, nwords, delivered_ctx, expect
 
 
 def run_entry(root, spec, rt, sysbin, sysbin_no_git, strace_bin, strace_err, files_list, words_list, reps, warmup, subagent=False, git_mode=None):
+    if rt.get('program') and rt['program'] != spec.get('program'):
+        spec = {**spec, 'program': rt['program']}
     label, host = spec['label'], spec['host']
     bins, count_bins, shim_err, trap_bins = rt['bins'], rt['count_bins'], rt['shim_err'], rt['trap_bins']
     home, tmp_dir = (os.path.join(root, f'{p}-{label}') for p in ('home', 'tmp'))

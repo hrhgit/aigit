@@ -2,9 +2,10 @@
 
 use super::package::{PLUGIN_NAME, Package, check_no_standalone_hooks, real_dir_exists};
 use aigit_host_agy::ID;
-use aigit_host_kit::setup::{Op, Report, Request};
+use aigit_host_kit::setup::{
+    BundleState, Op, Report, Request, SetupError, format_host_failure, remove_marker, run_host_cmd,
+};
 use aigit_plugin_kit::{fsutil, owned::parents_real, platform};
-use aigit_setup::hosts::{format_host_failure, run_host_cmd};
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const LOCK_NAME: &str = "aigit-agy.lock";
+const MARKER_NAME: &str = "aigit-agy-managed.json";
 const BUSY: &str = "其他仓库正在装卸 agy 全局插件，请稍后重试";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,7 @@ enum ListEntry {
 pub(super) enum GlobalState {
     Absent,
     Installed,
+    Outdated,
     Disabled,
     Partial { listed: bool, on_disk: bool },
 }
@@ -39,14 +42,15 @@ pub(super) struct ProjectGlobalProbe {
     pub(super) installed: bool,
 }
 
-fn global_paths() -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+fn global_paths() -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf), String> {
     let home = platform::home_dir()
         .filter(|p| p.is_absolute())
         .ok_or("无法确定用户主目录，没法定位 agy 全局插件目录")?;
     let config = home.join(".gemini").join("config");
     let plugins = config.join("plugins");
     let plugin_dir = plugins.join(PLUGIN_NAME);
-    Ok((home, config, plugins, plugin_dir))
+    let marker = config.join(MARKER_NAME);
+    Ok((home, config, plugins, plugin_dir, marker))
 }
 
 fn standalone_global_hooks(home: &Path) -> [PathBuf; 3] {
@@ -59,14 +63,14 @@ fn standalone_global_hooks(home: &Path) -> [PathBuf; 3] {
     ]
 }
 
-/// Read-only probe used by project-scope setup: runs `agy plugin list --json`
-/// at most once (only when `~/.gemini/config/plugins` already exists) and
-/// validates any installed global copy against the rendered package.
+/// Read-only probe used by project-scope setup: checks only functional files
+/// (`plugin.json` + `hooks.json`) and never aborts project setup on stale global
+/// `README.md`/`logo.svg` or older global versions.
 pub(super) fn probe_for_project(
     package: &Package,
     cwd: Option<&Path>,
 ) -> Result<ProjectGlobalProbe, String> {
-    let Ok((home, _, plugins, plugin_dir)) = global_paths() else {
+    let Ok((home, _, plugins, plugin_dir, _)) = global_paths() else {
         return Ok(ProjectGlobalProbe { installed: false });
     };
     check_no_standalone_hooks(&standalone_global_hooks(&home))?;
@@ -74,40 +78,25 @@ pub(super) fn probe_for_project(
         return Ok(ProjectGlobalProbe { installed: false });
     }
     if !parents_real(&home, ".gemini/config/plugins/aigit-agent/hooks.json") {
-        return Err(format!(
-            "agy 全局插件目录含软链接或异常，保留 {}",
-            plugin_dir.display()
-        ));
+        return Ok(ProjectGlobalProbe { installed: false });
     }
-    let cli = aigit_setup::platform::find_program(ID);
+    let cli = platform::on_path(ID);
     let list = match cli.as_deref() {
         Some(program) => query_list(program, cwd.unwrap_or_else(|| Path::new(".")))?,
         None => ListEntry::Absent,
     };
-    let on_disk = package.verify_strict_dir(&plugin_dir)?;
-    let installed = match list {
-        ListEntry::Enabled => {
-            if !on_disk {
-                return Err(format!(
-                    "agy 全局插件记录存在但文件缺失，请先运行 aigit setup --global 修复 {}",
-                    plugin_dir.display()
-                ));
-            }
-            true
-        }
-        ListEntry::Disabled | ListEntry::Absent => false,
-    };
+    let installed = list == ListEntry::Enabled && package.global_ready_for_project(&plugin_dir);
     Ok(ProjectGlobalProbe { installed })
 }
 
-pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, String> {
-    let cli = aigit_setup::platform::find_program(ID).ok_or("找不到 agy CLI，请检查 PATH")?;
-    let (home, config, plugins, plugin_dir) = global_paths()?;
+pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, SetupError> {
+    let cli = platform::on_path(ID).ok_or("找不到 agy CLI，请检查 PATH")?;
+    let (home, config, plugins, plugin_dir, marker) = global_paths()?;
     if !parents_real(&home, ".gemini/config/plugins/aigit-agent/hooks.json") {
-        return Err(format!(
+        return Err(SetupError::preflight(format!(
             "agy 全局插件目录含软链接或异常，保留 {}",
             plugin_dir.display()
-        ));
+        )));
     }
     if !request.removing() {
         check_no_standalone_hooks(&standalone_global_hooks(&home))?;
@@ -118,16 +107,31 @@ pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, St
         .cloned()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let (state, changed) = reconcile(request, &cli, &config, &plugins, &plugin_dir, &cwd, package)?;
+    let (state, changed) = reconcile(
+        request,
+        &cli,
+        &config,
+        &plugins,
+        &plugin_dir,
+        &marker,
+        &cwd,
+        package,
+    )?;
     let installed = state.is_installed();
     if request.dirs.is_empty() && request.op == Op::Check && !installed {
-        return Err("agy 尚未在用户全局接入，请使用 --global 安装".into());
+        return Err(SetupError::preflight(
+            "agy 尚未在用户全局接入，请使用 --global 安装",
+        ));
     }
-    let note = if installed { "global" } else { "未接入" };
-    let message = if installed {
-        "Antigravity 已全局接入".to_string()
-    } else {
-        "Antigravity 未全局接入".to_string()
+    let note = match state {
+        GlobalState::Installed => "global",
+        GlobalState::Outdated => "全局插件需更新",
+        _ => "未接入",
+    };
+    let message = match state {
+        GlobalState::Installed => "Antigravity 已全局接入".to_string(),
+        GlobalState::Outdated => "Antigravity 全局插件需更新".to_string(),
+        _ => "Antigravity 未全局接入".to_string(),
     };
     let items: Vec<_> = request
         .dirs
@@ -172,18 +176,20 @@ fn read_lock(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile(
     request: &Request,
     cli: &Path,
     config: &Path,
     plugins: &Path,
     plugin_dir: &Path,
+    marker: &Path,
     cwd: &Path,
     package: &Package,
-) -> Result<(GlobalState, bool), String> {
+) -> Result<(GlobalState, bool), SetupError> {
     let lock_path = config.join(LOCK_NAME);
     let removing = request.removing();
-    let inspect = || inspect_global(cli, plugins, plugin_dir, cwd, package, removing);
+    let inspect = || inspect_global(cli, plugins, plugin_dir, marker, cwd, package, removing);
     let will_change = |state: GlobalState| match request.op {
         Op::Check => false,
         Op::Plan | Op::Install => state != GlobalState::Installed,
@@ -214,7 +220,10 @@ fn reconcile(
     if !change {
         return Ok((state, false));
     }
-    let after = apply(cli, plugins, plugin_dir, cwd, package, state, removing)?;
+    let after = apply(
+        cli, plugins, plugin_dir, marker, cwd, package, state, removing,
+    )
+    .map_err(SetupError::after_write)?;
     Ok((after, true))
 }
 
@@ -222,6 +231,7 @@ fn inspect_global(
     cli: &Path,
     plugins: &Path,
     plugin_dir: &Path,
+    marker: &Path,
     cwd: &Path,
     package: &Package,
     removing: bool,
@@ -229,20 +239,28 @@ fn inspect_global(
     if !real_dir_exists(plugins)? {
         return Ok(GlobalState::Absent);
     }
-    let on_disk = package.verify_strict_dir(plugin_dir)?;
+    let bundle = package.inspect_global_dir(plugin_dir, marker)?;
+    if let BundleState::Modified(why) = bundle {
+        return Err(format!(
+            "agy 全局插件入口不符、已修改或含额外文件，保留 {}（{why}）",
+            plugin_dir.display()
+        ));
+    }
     let list = query_list(cli, cwd)?;
-    let state = match (list, on_disk) {
-        (ListEntry::Enabled, true) => GlobalState::Installed,
+    let state = match (list, bundle) {
+        (ListEntry::Enabled, BundleState::Current) => GlobalState::Installed,
         (ListEntry::Disabled, _) => GlobalState::Disabled,
-        (ListEntry::Absent, false) => GlobalState::Absent,
-        (ListEntry::Enabled, false) => GlobalState::Partial {
+        (ListEntry::Absent, BundleState::Absent) => GlobalState::Absent,
+        (_, BundleState::Outdated) => GlobalState::Outdated,
+        (ListEntry::Enabled, BundleState::Absent) => GlobalState::Partial {
             listed: true,
             on_disk: false,
         },
-        (ListEntry::Absent, true) => GlobalState::Partial {
+        (ListEntry::Absent, BundleState::Current) => GlobalState::Partial {
             listed: false,
             on_disk: true,
         },
+        (_, BundleState::Modified(_)) => unreachable!(),
     };
     if !removing && state == GlobalState::Disabled {
         return Err("用户已停用 agy 全局插件，请先核对或运行 agy plugin enable aigit-agent".into());
@@ -250,10 +268,12 @@ fn inspect_global(
     Ok(state)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply(
     cli: &Path,
     plugins: &Path,
     plugin_dir: &Path,
+    marker: &Path,
     cwd: &Path,
     package: &Package,
     state: GlobalState,
@@ -262,20 +282,22 @@ fn apply(
     if !removing {
         if matches!(
             state,
-            GlobalState::Partial {
-                listed: false,
-                on_disk: true
-            }
+            GlobalState::Outdated
+                | GlobalState::Partial {
+                    listed: false,
+                    on_disk: true
+                }
         ) {
-            package.remove_verified_dir(plugin_dir)?;
+            package.remove_managed_dir(plugin_dir, marker)?;
         }
         let staged = package.stage_temp()?;
         let pkg = staged.path().to_string_lossy().into_owned();
-        let out = run_host_cmd(cli, cwd, &["plugin", "install", &pkg]).map_err(|e| e.message)?;
+        let out = run_host_cmd(cli, cwd, &["plugin", "install", &pkg])?;
         if !out.success {
             return Err(format_host_failure("agy", "plugin install", &out));
         }
-        let after = inspect_global(cli, plugins, plugin_dir, cwd, package, false)?;
+        package.write_global_marker(marker)?;
+        let after = inspect_global(cli, plugins, plugin_dir, marker, cwd, package, false)?;
         if after != GlobalState::Installed {
             return Err(format!(
                 "agy plugin install 执行后状态或内容不符，请核对 {} 后重试",
@@ -287,25 +309,28 @@ fn apply(
 
     let should_uninstall = matches!(
         state,
-        GlobalState::Installed | GlobalState::Disabled | GlobalState::Partial { listed: true, .. }
+        GlobalState::Installed
+            | GlobalState::Outdated
+            | GlobalState::Disabled
+            | GlobalState::Partial { listed: true, .. }
     );
     if should_uninstall {
-        let out =
-            run_host_cmd(cli, cwd, &["plugin", "uninstall", PLUGIN_NAME]).map_err(|e| e.message)?;
+        let out = run_host_cmd(cli, cwd, &["plugin", "uninstall", PLUGIN_NAME])?;
         if !out.success {
             return Err(format_host_failure("agy", "plugin uninstall", &out));
         }
     }
-    let after = inspect_global(cli, plugins, plugin_dir, cwd, package, true)?;
+    let after = inspect_global(cli, plugins, plugin_dir, marker, cwd, package, true)?;
     if matches!(
         after,
-        GlobalState::Partial {
-            listed: false,
-            on_disk: true
-        }
+        GlobalState::Outdated
+            | GlobalState::Partial {
+                listed: false,
+                on_disk: true
+            }
     ) {
-        package.remove_verified_dir(plugin_dir)?;
-        let final_state = inspect_global(cli, plugins, plugin_dir, cwd, package, true)?;
+        package.remove_managed_dir(plugin_dir, marker)?;
+        let final_state = inspect_global(cli, plugins, plugin_dir, marker, cwd, package, true)?;
         if final_state != GlobalState::Absent {
             return Err(format!(
                 "agy plugin uninstall 执行后仍未清理干净，请核对 {} 后重试",
@@ -320,11 +345,12 @@ fn apply(
             plugin_dir.display()
         ));
     }
+    remove_marker(marker);
     Ok(after)
 }
 
 fn query_list(cli: &Path, cwd: &Path) -> Result<ListEntry, String> {
-    let out = run_host_cmd(cli, cwd, &["plugin", "list", "--json"]).map_err(|e| e.message)?;
+    let out = run_host_cmd(cli, cwd, &["plugin", "list", "--json"])?;
     if !out.success {
         return Err(format_host_failure("agy", "plugin list --json", &out));
     }

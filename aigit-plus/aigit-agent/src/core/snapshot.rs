@@ -63,7 +63,7 @@ pub struct QueueEntry {
     pub state: String,
     pub version: String,
     pub candidate: Option<String>,
-    pub reason: String,
+    pub reason_code: String,
     pub main_at: Option<String>,
     pub detail: Value,
     pub head: Option<String>,
@@ -85,7 +85,7 @@ impl QueueEntry {
             state,
             version: value["version"].as_str().unwrap_or("").to_string(),
             candidate: text(&value["candidate"]),
-            reason: value["reason"].as_str().unwrap_or("").to_string(),
+            reason_code: value["reason"].as_str().unwrap_or("").to_string(),
             main_at: text(&value["main_at"]).or_else(|| text(&value["main"])),
             detail: value.get("detail").cloned().unwrap_or(Value::Null),
             head: text(&value["head"]),
@@ -97,12 +97,17 @@ impl QueueEntry {
         matches!(self.state.as_str(), "queued" | "waiting")
     }
 
+    /// Whether this entry was rejected with kernel reason code `"conflict"`.
+    pub fn is_conflict(&self) -> bool {
+        self.reason_code == "conflict"
+    }
+
     /// Merge refusals and empty results depend on today's *rules*, even
     /// when main has not moved. Only the center can re-evaluate them.
     pub(super) fn needs_recheck(&self, main: Option<&str>) -> bool {
         self.state == "noop"
             || (self.state == "rejected"
-                && (self.reason == "conflict" || main.is_none() || self.rejected_main() != main))
+                && (self.is_conflict() || main.is_none() || self.rejected_main() != main))
     }
 
     pub fn is_infra(&self) -> bool {
@@ -283,6 +288,8 @@ impl LandingView {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// The directory's persistent id when supplied by `aigit publish`/`status`.
+    pub dir_id: Option<String>,
     /// The directory's open change.
     pub change: Option<String>,
     /// This change's `opened` event sequence number when supplied by the kernel.
@@ -369,6 +376,7 @@ impl Snapshot {
         let status = &value["status"];
         let open = status["change"]["state"] == "open";
         let mut snap = Snapshot {
+            dir_id: text(&value["dir_id"]).filter(|s| !s.is_empty()),
             change: open.then(|| text(&status["change"]["id"])).flatten(),
             change_opened_seq: open
                 .then(|| status["change"]["opened_seq"].as_i64())
@@ -436,6 +444,33 @@ impl Snapshot {
             reverted: self.reverted.clone(),
             reverted_total: self.reverted_total,
             main_conflict_clear: self.has_conflicts && self.main_conflict.is_empty(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Snapshot;
+    use serde_json::json;
+
+    #[test]
+    fn snapshot_parses_dir_id_and_ignores_null_or_empty() {
+        let with_id = Snapshot::from(&json!({
+            "ok": true,
+            "dir_id": "dir-abc-123",
+            "snapshot": "snap-1",
+            "status": {}
+        }));
+        assert_eq!(with_id.dir_id.as_deref(), Some("dir-abc-123"));
+        assert!(with_id.from_publish);
+
+        for raw in [
+            json!({"ok": true, "dir_id": null, "status": {}}),
+            json!({"ok": true, "dir_id": "", "status": {}}),
+            json!({"ok": true, "status": {}}),
+        ] {
+            let snap = Snapshot::from(&raw);
+            assert_eq!(snap.dir_id, None, "{raw}");
         }
     }
 }

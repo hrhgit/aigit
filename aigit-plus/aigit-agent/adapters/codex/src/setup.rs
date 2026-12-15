@@ -6,11 +6,11 @@ mod package;
 use aigit_host_codex::Codex;
 use aigit_host_kit::{
     contract::Host,
-    setup::{self, Notice, Op, Report, Request, Scope},
+    setup::{self, Notice, Op, Report, Request, Scope, SetupError},
 };
 use aigit_plugin_kit::{fsutil, platform};
 use config::State;
-use package::{CACHE, Package, SOURCE};
+use package::{CACHE, MARKER, Package, SOURCE};
 use serde_json::json;
 use std::fs::{File, TryLockError};
 use std::io;
@@ -28,7 +28,7 @@ pub(super) fn run() -> Result<i32, String> {
     setup::run(&Codex, "Codex", &[Scope::Global], execute)
 }
 
-fn execute(request: &Request) -> Result<Report, String> {
+fn execute(request: &Request) -> Result<Report, SetupError> {
     let cli = platform::on_path(Codex.name()).ok_or("找不到 Codex CLI，请检查 PATH")?;
     let home = config::home()?;
     let package = Package::new(&request.program)?;
@@ -41,12 +41,14 @@ fn execute(request: &Request) -> Result<Report, String> {
     let (state, changed) = reconcile(request, &cli, &home, &package, target)?;
     let installed = state == State::Installed;
     if request.dirs.is_empty() && request.op == Op::Check && !installed {
-        return Err("Codex 尚未接入，请使用 --global 安装".into());
+        return Err(SetupError::preflight(
+            "Codex 尚未接入，请使用 --global 安装",
+        ));
     }
-    let note = if installed {
-        "已全局接入"
-    } else {
-        "未接入"
+    let note = match state {
+        State::Installed => "已全局接入",
+        State::Outdated { .. } => "市场或缓存需更新",
+        _ => "未接入",
     };
     let (message, notices) = if installed && !removing {
         (
@@ -61,7 +63,7 @@ fn execute(request: &Request) -> Result<Report, String> {
         .iter()
         .map(|dir| {
             json!({
-                "dir":dir, "installed":installed, "changed":changed, "message":note
+                "dir": dir, "installed": installed, "changed": changed, "message": note
             })
         })
         .collect();
@@ -85,7 +87,6 @@ fn lock_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-// A preview may share an existing lock, but must never create it or its parent.
 fn read_lock(path: &Path) -> Result<File, String> {
     let error = |e| format!("无法读取 Codex 市场锁 {}：{e}", path.display());
     let file = File::open(path).map_err(error)?;
@@ -106,12 +107,10 @@ fn reconcile(
     home: &Path,
     package: &Package,
     target: State,
-) -> Result<(State, bool), String> {
+) -> Result<(State, bool), SetupError> {
     let path = home.join(LOCK);
     let inspect = || config::inspect(home, package, &target);
     let changed = |state: &State| request.op != Op::Check && *state != target;
-    // The lock is persistent. If a first writer appeared during an unlocked
-    // inspection, discard even a failed read and inspect again under its lock.
     if !lock_exists(&path)? {
         let initial = inspect();
         if !lock_exists(&path)? {
@@ -133,7 +132,8 @@ fn reconcile(
         .ok_or(BUSY)?;
     let state = inspect()?;
     let change = changed(&state);
-    Ok((apply(cli, home, package, state, target)?, change))
+    let after = apply(cli, home, package, state, target).map_err(SetupError::after_write)?;
+    Ok((after, change))
 }
 
 fn apply(
@@ -144,6 +144,7 @@ fn apply(
     target: State,
 ) -> Result<State, String> {
     let source = home.join(SOURCE);
+    let marker = home.join(MARKER);
     let plugin = |args: &[&str]| {
         let output = Command::new(cli)
             .current_dir(home)
@@ -163,9 +164,57 @@ fn apply(
         Ok(())
     };
     while state != target {
-        let expected = match (&state, &target) {
+        let expected = match (state, target) {
+            (
+                State::Outdated {
+                    has_market,
+                    has_plugin_or_cache,
+                },
+                State::Installed,
+            ) => {
+                if has_plugin_or_cache {
+                    plugin(&["remove", PLUGIN_ID, "--json"])?;
+                }
+                package.write(&source, &marker)?;
+                if has_market {
+                    State::Market
+                } else {
+                    State::Package
+                }
+            }
+            (
+                State::Outdated {
+                    has_market,
+                    has_plugin_or_cache,
+                },
+                State::Absent,
+            ) => {
+                if has_plugin_or_cache {
+                    plugin(&["remove", PLUGIN_ID, "--json"])?;
+                    if has_market {
+                        State::Outdated {
+                            has_market: true,
+                            has_plugin_or_cache: false,
+                        }
+                    } else {
+                        State::Outdated {
+                            has_market: false,
+                            has_plugin_or_cache: false,
+                        }
+                    }
+                } else if has_market {
+                    plugin(&["marketplace", "remove", "aigit"])?;
+                    State::Outdated {
+                        has_market: false,
+                        has_plugin_or_cache: false,
+                    }
+                } else {
+                    package.remove(&source, &marker)?;
+                    State::Absent
+                }
+            }
             (State::Absent, State::Installed) => {
-                package.create(&source)?;
+                package.write(&source, &marker)?;
                 State::Package
             }
             (State::Package, State::Installed) => {
@@ -189,17 +238,36 @@ fn apply(
                 State::Package
             }
             (State::Package, State::Absent) => {
-                package.remove(&source)?;
+                package.remove(&source, &marker)?;
                 State::Absent
             }
             _ => return Err("无法确定 Codex 装卸目标".into()),
         };
         state = config::inspect(home, package, &target)?;
         if state != expected {
-            return Err(format!(
-                "Codex 执行后市场、配置或缓存不符，请核对 {} 后重试",
-                home.display()
-            ));
+            // After removing an outdated cache/plugin, source might already be Current -> Market/Package.
+            let benign_outdated_step = matches!(
+                (expected, state),
+                (
+                    State::Outdated {
+                        has_market: true,
+                        has_plugin_or_cache: false
+                    },
+                    State::Market
+                ) | (
+                    State::Outdated {
+                        has_market: false,
+                        has_plugin_or_cache: false
+                    },
+                    State::Package
+                )
+            );
+            if !benign_outdated_step {
+                return Err(format!(
+                    "Codex 执行后市场、配置或缓存不符，请核对 {} 后重试",
+                    home.display()
+                ));
+            }
         }
     }
     Ok(state)

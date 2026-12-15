@@ -201,6 +201,40 @@ fn late_status_leaves_same_name_restart_intact() {
 }
 
 #[test]
-fn tell_alone_invalidates_the_snapshot_without_advancing_hook_seq() {
-    race_with_end(None);
+fn concurrent_tell_during_session_end_preserves_both_tell_and_revert_note() {
+    let scene = Scene::new("end-lock-tell", &["a"]);
+    scene.session_start("a", "s1");
+    let dir = scene.dir("a");
+    scene.write("a", "f.txt", "land this\n");
+    let landed = scene.aigit_quiet(&dir, &["land", "-m", "L1"]);
+    let commit = landed["entry"]["candidate"].as_str().unwrap();
+    scene.aigit_quiet(&dir, &["sync"]);
+    let before = read_and_hold(&scene);
+    let revert = scene.aigit_quiet(&scene.repo, &["revert", commit, "-m", "undo-tell"]);
+    assert_eq!(revert["ok"], true, "{revert}");
+
+    during_status(&scene, false, || {
+        assert_closed(&scene, &before);
+        let told = tell(
+            &scene,
+            "a",
+            &["--todo", "--key", "late", "--text", "new task"],
+        );
+        assert_eq!(told["waiting"], true, "{told}");
+    });
+    assert_closed(&scene, &before);
+    let state = scene.state("a");
+    let notes = state["inbox"]["notes"].as_array().unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n["key"] == "late" && n["todo"] == true && n["text"] == "new task"),
+        "concurrent tell must be preserved: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n["key"].as_str().unwrap().starts_with("reverted:") && n["todo"] == false),
+        "X35 revert-as-note must still settle despite concurrent tell: {notes:?}"
+    );
 }

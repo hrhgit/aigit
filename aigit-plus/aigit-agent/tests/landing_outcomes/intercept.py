@@ -23,6 +23,56 @@ raw = sys.stdin.buffer.read()
 req = json.loads(raw)
 def forward():
     return subprocess.run([real, "request"], input=raw, stdout=subprocess.PIPE)
+def inject_intervening():
+    (root / "injected").touch()
+    spec = json.loads((root / "inject.json").read_bytes())
+    if mode == "intervening_conflict_union":
+        subprocess.run(
+            [real, "-C", spec["peer_dir"], "land", "--no-wait", "--json"],
+            check=True,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "AIGIT_NO_RUNNER": "1"},
+        )
+        enq = {
+            "protocol": 2,
+            "op": "enqueue",
+            "change": spec["change"],
+            "version": spec["version"],
+        }
+        out = subprocess.run(
+            [real, "-C", spec["repo"], "request"],
+            input=json.dumps(enq).encode(),
+            check=True,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "AIGIT_NO_RUNNER": "1"},
+        )
+        (root / "intervening").write_bytes(out.stdout)
+        pathlib.Path(spec["attrs"]).write_text("f.txt merge=union\n")
+    else:
+        enq = {
+            "protocol": 2,
+            "op": "enqueue",
+            "change": spec["change"],
+            "version": spec["version"],
+        }
+        out = subprocess.run(
+            [real, "-C", spec["repo"], "request"],
+            input=json.dumps(enq).encode(),
+            check=True,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "AIGIT_NO_RUNNER": "1"},
+        )
+        entry = json.loads(out.stdout)["entry"]
+        cancel = {"protocol": 2, "op": "cancel", "entry": entry}
+        rep = subprocess.run(
+            [real, "-C", spec["repo"], "request"],
+            input=json.dumps(cancel).encode(),
+            check=True,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "AIGIT_NO_RUNNER": "1"},
+        )
+        (root / "intervening").write_bytes(rep.stdout)
+
 if req["op"] != "enqueue":
     if req["op"] == "changes" and mode == "offline" and (root / "calls").exists():
         sys.exit("lookup offline")
@@ -36,57 +86,13 @@ if req["op"] != "enqueue":
         and mode in ("intervening_conflict_union", "intervening_cancel")
         and not (root / "injected").exists()
     ):
-        (root / "injected").touch()
-        spec = json.loads((root / "inject.json").read_bytes())
-        if mode == "intervening_conflict_union":
-            subprocess.run(
-                [real, "-C", spec["peer_dir"], "land", "--no-wait", "--json"],
-                check=True,
-                stdout=subprocess.PIPE,
-                env={**os.environ, "AIGIT_NO_RUNNER": "1"},
-            )
-            enq = {
-                "protocol": 2,
-                "op": "enqueue",
-                "change": spec["change"],
-                "version": spec["version"],
-            }
-            out = subprocess.run(
-                [real, "-C", spec["repo"], "request"],
-                input=json.dumps(enq).encode(),
-                check=True,
-                stdout=subprocess.PIPE,
-                env={**os.environ, "AIGIT_NO_RUNNER": "1"},
-            )
-            (root / "intervening").write_bytes(out.stdout)
-            pathlib.Path(spec["attrs"]).write_text("f.txt merge=union\n")
-        else:
-            enq = {
-                "protocol": 2,
-                "op": "enqueue",
-                "change": spec["change"],
-                "version": spec["version"],
-            }
-            out = subprocess.run(
-                [real, "-C", spec["repo"], "request"],
-                input=json.dumps(enq).encode(),
-                check=True,
-                stdout=subprocess.PIPE,
-                env={**os.environ, "AIGIT_NO_RUNNER": "1"},
-            )
-            entry = json.loads(out.stdout)["entry"]
-            cancel = {"protocol": 2, "op": "cancel", "entry": entry}
-            rep = subprocess.run(
-                [real, "-C", spec["repo"], "request"],
-                input=json.dumps(cancel).encode(),
-                check=True,
-                stdout=subprocess.PIPE,
-                env={**os.environ, "AIGIT_NO_RUNNER": "1"},
-            )
-            (root / "intervening").write_bytes(rep.stdout)
+        inject_intervening()
     answer = forward()
     sys.stdout.buffer.write(answer.stdout)
     sys.exit(answer.returncode)
+
+if mode in ("intervening_conflict_union", "intervening_cancel") and not (root / "injected").exists():
+    inject_intervening()
 
 state = json.loads(pathlib.Path(os.environ["DIR_STATE"]).read_bytes())
 log = root / "calls"

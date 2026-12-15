@@ -1,13 +1,11 @@
 //! Optional queries use the existing hook pipe only when the session needs
 //! more facts. The session layer releases its lock before either query.
-use super::{ExchangeError, read, selected, write};
+use super::{ExchangeError, HookIo};
 use crate::contract::{CONTRACT_VERSION, HookResolvers, HostBinding, Lineage};
 use aigit_host_kit::wire::Lookup;
-use aigit_plugin_kit::platform;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::path::Path;
 
 #[derive(Deserialize)]
 struct Answer {
@@ -20,23 +18,16 @@ struct Answer {
 pub(super) struct Resolvers<'a> {
     binding: HostBinding,
     offered: &'a [Lookup],
-    host: &'a str,
-    cwd: &'a Path,
+    io: &'a HookIo,
     output_failed: Cell<bool>,
 }
 
 impl<'a> Resolvers<'a> {
-    pub(super) fn new(
-        binding: HostBinding,
-        offered: &'a [Lookup],
-        host: &'a str,
-        cwd: &'a Path,
-    ) -> Self {
+    pub(super) fn new(binding: HostBinding, offered: &'a [Lookup], io: &'a HookIo) -> Self {
         Self {
             binding,
             offered,
-            host,
-            cwd,
+            io,
             output_failed: Cell::new(false),
         }
     }
@@ -45,33 +36,22 @@ impl<'a> Resolvers<'a> {
         self.output_failed.get()
     }
 
-    fn check_binding(&self, message: &str) -> Result<(), String> {
-        let program = selected(self.cwd, self.host)?;
-        if program.as_os_str() != self.binding.program.as_os_str()
-            || platform::file_stamp(&program) != Some(self.binding.stamp)
-        {
-            return Err(message.into());
-        }
-        Ok(())
-    }
-
     fn ask(&self, lookup: Lookup, previous: Option<&str>) -> Result<Value, String> {
         let mut query = json!({"version":CONTRACT_VERSION, "ok":true, "lookup":lookup});
         if lookup == Lookup::WakeAddress {
             query["previous"] = json!(previous);
         }
-        write(query).map_err(|e| match e {
+        self.io.write(query).map_err(|e| match e {
             ExchangeError::Report(why) => why,
             ExchangeError::StdoutFailed => {
                 self.output_failed.set(true);
                 "写入宿主查询失败".into()
             }
         })?;
-        let answer: Answer = read("读取宿主查询答复")?;
+        let answer: Answer = self.io.read("读取宿主查询答复")?;
         if answer.version != CONTRACT_VERSION || answer.lookup != lookup {
             return Err("宿主查询答复的版本或类别不匹配".into());
         }
-        self.check_binding("宿主查询期间登记或程序已更换，请重新开始会话")?;
         Ok(answer.result)
     }
 }
@@ -117,9 +97,5 @@ impl HookResolvers for Resolvers<'_> {
             Value::String(addr) if valid_id(&addr) => Ok(Some(addr)),
             _ => Err("wake_address 查询需要非空地址或 null".into()),
         }
-    }
-
-    fn verify_binding(&self) -> Result<(), String> {
-        self.check_binding("宿主开场等待期间登记或程序已更换，请重新开始会话")
     }
 }

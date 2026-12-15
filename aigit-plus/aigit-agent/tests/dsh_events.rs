@@ -113,7 +113,7 @@ fn parse_session_end_and_subagent_identity() {
 }
 
 #[test]
-fn contradictory_child_root_is_rejected_before_normalization() {
+fn contradictory_child_root_degrades_to_unknown_lineage_without_dropping_hook() {
     let child = json!({"session_id":"child","subagent":{"id":"child",
                         "root_session":"root","parent_is_root":true}});
     for (pointer, bad) in [
@@ -125,10 +125,16 @@ fn contradictory_child_root_is_rejected_before_normalization() {
     ] {
         let mut payload = child.clone();
         *payload.pointer_mut(pointer).unwrap() = bad;
+        let ev = Dsh
+            .parse(Some("agent/created"), &payload)
+            .unwrap_or_else(|e| panic!("must degrade instead of failing hook ({payload}): {e}"))
+            .expect("recognized hook");
+        let sub = ev.subagent.as_ref().expect("subagent kept");
         assert!(
-            Dsh.parse(Some("agent/created"), &payload).is_err(),
-            "{payload}"
+            !sub.parent_is_root && sub.parent.is_none(),
+            "{payload}: {sub:?}"
         );
+        assert!(Dsh.root_session(&ev).is_none(), "{payload}");
     }
 }
 

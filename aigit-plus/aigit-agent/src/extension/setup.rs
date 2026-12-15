@@ -1,11 +1,10 @@
-//! Host setup v1. One batch per host and operation, including the read-only
-//! preflight that authorizes each install or removal.
+//! Host setup v1. One batch per host and operation.
 
-use super::{Registry, invoke, process, selected};
+use super::{Registry, process, selected};
 use crate::contract::{CONTRACT_VERSION as VERSION, WakeCapabilities};
 use aigit_host_kit::Bundled;
 use aigit_host_kit::setup::Notice;
-use aigit_plugin_kit::{fsutil, git, platform, util::for_each_parallel};
+use aigit_plugin_kit::{fsutil, git, util::for_each_parallel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +40,8 @@ struct Reply {
     message: String,
     items: Vec<Item>,
     scopes: BTreeSet<String>,
-    wake: WakeCapabilities,
+    #[serde(rename = "wake")]
+    _wake: WakeCapabilities,
     #[serde(default)]
     affects: Vec<String>,
     #[serde(default)]
@@ -126,7 +126,28 @@ fn dispatch(input: impl Read, args: &[String]) -> Result<Value, String> {
     Ok(json!({"version":VERSION, "ok":ok, "hosts":hosts}))
 }
 
-fn host_entry(id: &str, result: Result<Reply, String>) -> Value {
+struct HostError {
+    message: String,
+    written: bool,
+}
+
+impl HostError {
+    fn preflight(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            written: false,
+        }
+    }
+
+    fn after_write(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            written: true,
+        }
+    }
+}
+
+fn host_entry(id: &str, result: Result<Reply, HostError>) -> Value {
     match result {
         Ok(reply) => {
             let mut entry = json!({
@@ -144,128 +165,153 @@ fn host_entry(id: &str, result: Result<Reply, String>) -> Value {
             }
             entry
         }
-        Err(message) => json!({"id": id, "ok": false, "message": message, "items": []}),
+        Err(err) => json!({
+            "id": id,
+            "ok": false,
+            "written": err.written,
+            "message": err.message,
+            "items": [],
+        }),
     }
 }
 
 impl Request {
-    fn run(&self, cwd: &Path, registry: &Registry, id: &str) -> Result<Reply, String> {
+    fn run(&self, cwd: &Path, registry: &Registry, id: &str) -> Result<Reply, HostError> {
         let program = if let Some(candidate) = self.candidates.get(id) {
             if registry.ids().iter().any(|registered| registered == id) {
-                return Err(format!("{id} 已有登记，不能用候选路径覆盖，请重新预演"));
+                return Err(HostError::preflight(format!(
+                    "{id} 已有登记，不能用候选路径覆盖，请重新预演"
+                )));
             }
             let invalid = || format!("{id} 的预演路径必须是底座同目录的随包宿主");
-            let bundled = Bundled::named(id).ok_or_else(invalid)?.program()?;
+            let bundled = Bundled::named(id)
+                .ok_or_else(invalid)
+                .and_then(|b| b.program())
+                .map_err(HostError::preflight)?;
             if bundled.as_os_str() != candidate.as_os_str() {
-                return Err(invalid());
+                return Err(HostError::preflight(invalid()));
             }
             bundled
         } else {
-            registry.program(id)?
+            registry.program(id).map_err(HostError::preflight)?
         };
+        let writes = matches!(self.op.as_str(), "install" | "remove");
         let call = |op: &str| {
             let input = json!({
                 "version":VERSION, "op":op, "scope":self.scope, "dirs":self.dirs,
                 "id":id, "program":program,
             });
-            invoke(&program, "setup", cwd, &input)
-                .and_then(|value| self.validate(id, value))
-                .map_err(|e| format!("{id} {op} 失败：{e}。请检查该宿主包后重试"))
+            let value =
+                process::invoke_with_reply(&program, "setup", cwd, &input).map_err(|e| {
+                    let written = writes
+                        && e.started
+                        && e.reply
+                            .as_ref()
+                            .and_then(|r| r["written"].as_bool())
+                            .unwrap_or(true);
+                    HostError {
+                        message: format!("{id} {op} 失败：{}。请检查该宿主包后重试", e.message),
+                        written,
+                    }
+                })?;
+            self.validate(id, value, writes).map_err(|mut err| {
+                err.message = format!("{id} {op} 失败：{}。请检查该宿主包后重试", err.message);
+                err
+            })
         };
-        let (plan, target) = match self.op.as_str() {
-            "install" => ("plan", true),
-            "remove" => ("remove_plan", false),
+        let target = match self.op.as_str() {
+            "install" => true,
+            "remove" => false,
             op => return call(op),
         };
         // An on-event install and an explicit setup can target the same
         // worktree. Take a host-specific lock before observing ownership so
         // neither operation can roll back the other's evidence or excludes.
         let common = git::discover_dirs(cwd, false)
-            .map_err(|e| e.message)?
+            .map_err(|e| HostError::preflight(e.message))?
             .common_dir;
         let path = common.join(format!("aigit-agent-host-{id}.lock"));
         let _guard = fsutil::try_lock_exclusive_checked_within(&path, Duration::from_secs(10))
-            .map_err(|e| format!("无法锁定 {id} 的装卸操作：{e}"))?
-            .ok_or_else(|| format!("{id} 的另一项装卸仍在进行，请稍后重试"))?;
-        if selected(cwd, id)?.as_os_str() != program.as_os_str() {
-            return Err(format!("{id} 的登记在等待装卸时发生变化，请重试"));
-        }
-        let stamp = platform::file_stamp(&program)
-            .ok_or_else(|| format!("无法确认程序身份，请检查 {}", program.display()))?;
-        let before = call(plan)?;
-        if selected(cwd, id)?.as_os_str() != program.as_os_str()
-            || platform::file_stamp(&program) != Some(stamp)
-        {
-            return Err(format!(
-                "{id} 的登记或程序在预演后发生变化，请确认路径并重新预演"
-            ));
+            .map_err(|e| HostError::preflight(format!("无法锁定 {id} 的装卸操作：{e}")))?
+            .ok_or_else(|| {
+                HostError::preflight(format!("{id} 的另一项装卸仍在进行，请稍后重试"))
+            })?;
+        if selected(cwd, id).map_err(HostError::preflight)?.as_os_str() != program.as_os_str() {
+            return Err(HostError::preflight(format!(
+                "{id} 的登记在等待装卸时发生变化，请重试"
+            )));
         }
         let after = call(&self.op)?;
-        if before.scopes != after.scopes || before.wake != after.wake {
-            return Err(format!(
-                "{id} 的能力声明与预演不一致，请检查程序和实际安装状态"
-            ));
-        }
         if let Some(item) = after.items.iter().find(|item| item.installed != target) {
-            return Err(format!(
+            return Err(HostError::after_write(format!(
                 "{id} 执行后 {} 的 installed 应为 {target}，请检查宿主配置",
                 item.dir
-            ));
+            )));
         }
         Ok(after)
     }
 
-    fn validate(&self, id: &str, value: Value) -> Result<Reply, String> {
+    fn validate(&self, id: &str, value: Value, writes: bool) -> Result<Reply, HostError> {
         if value["ok"] == false {
-            return Err(value["message"]
-                .as_str()
-                .unwrap_or("宿主拒绝请求")
-                .to_string());
+            let written = writes && value["written"].as_bool().unwrap_or(true);
+            return Err(HostError {
+                message: value["message"]
+                    .as_str()
+                    .unwrap_or("宿主拒绝请求")
+                    .to_string(),
+                written,
+            });
         }
+        let fail = |message: String| HostError {
+            message,
+            written: writes,
+        };
         // Setup requires both flags even when false. The shared hook type
         // supplies defaults for missing flags, so check presence first.
         if !value["wake"]["can_wake"].is_boolean() || !value["wake"]["checks_idle"].is_boolean() {
-            return Err("wake 必须声明 can_wake 和 checks_idle 两个布尔值".into());
+            return Err(fail(
+                "wake 必须声明 can_wake 和 checks_idle 两个布尔值".into(),
+            ));
         }
         if value["items"]
             .as_array()
             .is_some_and(|items| items.iter().any(|i| !i.is_object()))
         {
-            return Err("items 中每项必须是 JSON 对象".into());
+            return Err(fail("items 中每项必须是 JSON 对象".into()));
         }
-        let mut reply: Reply =
-            serde_json::from_value(value).map_err(|e| format!("宿主响应不符合 v1 协议：{e}"))?;
+        let mut reply: Reply = serde_json::from_value(value)
+            .map_err(|e| fail(format!("宿主响应不符合 v1 协议：{e}")))?;
         if !reply.ok || reply.version != VERSION || reply.id != id {
-            return Err(format!(
+            return Err(fail(format!(
                 "宿主响应的 version 或 id 不匹配，期望 v{VERSION} 和 {id}"
-            ));
+            )));
         }
         if !reply
             .scopes
             .iter()
             .all(|s| matches!(s.as_str(), "project" | "global"))
         {
-            return Err("scopes 只允许包含 project 或 global".into());
+            return Err(fail("scopes 只允许包含 project 或 global".into()));
         }
         if !reply.scopes.contains(&self.scope) {
-            return Err(format!("宿主未声明支持 {} 范围", self.scope));
+            return Err(fail(format!("宿主未声明支持 {} 范围", self.scope)));
         }
         if reply
             .affects
             .iter()
             .any(|entry| entry.trim().is_empty() || entry.contains('\0'))
         {
-            return Err("affects 中每项必须是非空字符串且不含空字节".into());
+            return Err(fail("affects 中每项必须是非空字符串且不含空字节".into()));
         }
         let mut seen_affects = BTreeSet::new();
         reply
             .affects
             .retain(|entry| seen_affects.insert(entry.clone()));
         if !reply.notices.iter().all(Notice::is_valid) {
-            return Err("notices 中每项必须包含非空 code 和 message".into());
+            return Err(fail("notices 中每项必须包含非空 code 和 message".into()));
         }
         if reply.items.len() != self.dirs.len() {
-            return Err("宿主返回的 items 数量与 dirs 不符".into());
+            return Err(fail("宿主返回的 items 数量与 dirs 不符".into()));
         }
         let mut by_dir: BTreeMap<_, _> = reply
             .items
@@ -278,7 +324,7 @@ impl Request {
             .map(|dir| {
                 by_dir
                     .remove(dir)
-                    .ok_or_else(|| format!("items 缺少请求中的原路径 {dir}"))
+                    .ok_or_else(|| fail(format!("items 缺少请求中的原路径 {dir}")))
             })
             .collect::<Result<_, _>>()?;
         Ok(reply)

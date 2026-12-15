@@ -27,10 +27,10 @@ impl Host for Dsh {
         if !child.parent_is_root {
             return None;
         }
-        // The bridge only sends this alongside proof of a direct root.
-        event.raw["subagent"]["root_session"]
-            .as_str()
-            .map(str::to_owned)
+        // Only emit when root_session is well-formed and distinct from child id.
+        let root = event.raw["subagent"]["root_session"].as_str()?;
+        valid_root_session(root, child.id.as_deref(), event.session.as_deref())
+            .then(|| root.to_owned())
     }
 
     fn name(&self) -> &'static str {
@@ -144,24 +144,25 @@ fn parse_payload(
                 return Err("subagent end requires id".into());
             }
             let raw_parent = opt_str(actor, "parent")?;
-            let parent_is_root = opt_bool(actor, "parent_is_root")?.unwrap_or(false);
+            let mut parent_is_root = opt_bool(actor, "parent_is_root")?.unwrap_or(false);
+            let mut parent = (!parent_is_root).then_some(raw_parent.clone()).flatten();
             if let Some(root) = actor.get("root_session").filter(|v| !v.is_null()) {
-                let root = root.as_str().ok_or("root_session must be a string")?;
-                if root.trim().is_empty()
-                    || root.trim() != root
-                    || root.contains(['\0', '\n', '\r'])
-                    || !parent_is_root
-                    || raw_parent.is_some()
-                    || id.as_deref().is_none_or(|child| root == child)
-                    || session.as_ref().is_some_and(|sid| Some(sid) != id.as_ref())
-                {
-                    return Err("invalid root_session for dsh child".into());
+                let valid = root.as_str().is_some_and(|r| {
+                    parent_is_root
+                        && raw_parent.is_none()
+                        && valid_root_session(r, id.as_deref(), session.as_deref())
+                });
+                if !valid {
+                    // Degrade inconsistent root_session to unknown lineage rather
+                    // than failing the hook and dropping version publishing.
+                    parent_is_root = false;
+                    parent = None;
                 }
             }
             Some(Subagent {
                 id,
                 kind,
-                parent: (!parent_is_root).then_some(raw_parent).flatten(),
+                parent,
                 parent_is_root,
                 moment: end.then_some(SubagentMoment::End),
             })
@@ -182,6 +183,15 @@ fn parse_payload(
         turn_end,
         raw: Value::Null,
     }))
+}
+
+/// Whether a `dsh` subagent's `root_session` is well-formed and consistent.
+fn valid_root_session(root: &str, child_id: Option<&str>, session: Option<&str>) -> bool {
+    !root.trim().is_empty()
+        && root.trim() == root
+        && !root.contains(['\0', '\n', '\r'])
+        && child_id.is_some_and(|child| root != child)
+        && session.is_none_or(|sid| Some(sid) == child_id)
 }
 
 /// The names that mean the same hook: the bundle's own and dsh's events.

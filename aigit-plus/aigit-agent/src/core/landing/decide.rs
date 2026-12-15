@@ -188,11 +188,14 @@ fn land(
     }
     let result = request::submit(
         locked,
+        place,
         aigit,
         snap,
-        &change,
-        version,
-        allow_after_failed_check,
+        request::Target {
+            change: &change,
+            version,
+            commit: allow_after_failed_check,
+        },
         describe,
     );
     // `enqueue` or `probe` may have advanced `refs/aigit/main` synchronously

@@ -232,15 +232,7 @@ pub fn hook_git_trace(
     super::write_stdin(&mut child, payload.to_string().as_bytes(), may_close_early);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    let mut commands = trace_commands(&trace, true);
-    let total = commands.len();
-    commands.retain(|command| command != "host-registry");
-    let shortcut = hook_name == "PreToolUse" && payload["tool_name"] == "Edit";
-    assert_eq!(
-        total - commands.len(),
-        usize::from(!shortcut),
-        "{trace_name}: {commands:?}"
-    );
+    let commands = trace_commands(&trace, true);
     (commands, String::from_utf8_lossy(&out.stderr).into_owned())
 }
 

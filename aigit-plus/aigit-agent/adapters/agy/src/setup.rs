@@ -6,7 +6,7 @@ mod package;
 mod project;
 
 use aigit_host_agy::Agy;
-use aigit_host_kit::setup::{self, Report, Request, Scope};
+use aigit_host_kit::setup::{self, Report, Request, Scope, SetupError};
 
 pub fn run() -> Result<i32, String> {
     setup::run(
@@ -17,7 +17,7 @@ pub fn run() -> Result<i32, String> {
     )
 }
 
-fn execute(request: &Request) -> Result<Report, String> {
+fn execute(request: &Request) -> Result<Report, SetupError> {
     let package = package::Package::new(&request.program)?;
     if request.global() {
         global::execute(request, &package)

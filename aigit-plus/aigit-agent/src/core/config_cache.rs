@@ -4,12 +4,13 @@
 //! origin, candidate, and included config file plus the resolved `git` binary.
 //! On the hook hot path, a cache hit only `stat`s those files (0 `git` processes).
 
-use super::config::{Config, parse_bool};
+use super::config::{Config, has_ephemeral_config_env, parse_bool};
 use super::delivery::premise::Wait;
 use super::state;
 use crate::platform;
+use aigit_host_kit::Registry;
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::git::{ConfigOriginEntry, RepoDirs};
+use aigit_plugin_kit::git::{self as kit_git, ConfigOriginEntry, RepoDirs};
 use aigit_plugin_kit::platform as kit_platform;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,10 +85,19 @@ pub(super) struct CacheEntry {
     config: StoredConfig,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HostRegistryCache {
+    git_exe: FileStamp,
+    files: Vec<FileStamp>,
+    programs: BTreeMap<String, Result<PathBuf, String>>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct DiskCache {
     format: u32,
     entries: BTreeMap<String, CacheEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hosts: BTreeMap<String, HostRegistryCache>,
 }
 
 fn cache_path(data: &Path) -> PathBuf {
@@ -228,27 +238,6 @@ fn resolve_include_target(origin_file: &Path, raw: &str) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn build_cache_entry(
-    dirs: &RepoDirs,
-    entries: &[ConfigOriginEntry],
-    config: &Config,
-) -> Option<CacheEntry> {
-    let git_exe_path = resolve_git_exe()?;
-    let git_exe = stat_stamp(&git_exe_path);
-    if !git_exe.exists {
-        return None;
-    }
-    let files = collect_watched_paths(dirs, entries)
-        .into_iter()
-        .map(|p| stat_stamp(&p))
-        .collect();
-    Some(CacheEntry {
-        git_exe,
-        files,
-        config: StoredConfig::from(config),
-    })
-}
-
 pub(super) fn read_disk_cache(data: &Path, slot_key: &str) -> Option<Config> {
     let bytes = fs::read(cache_path(data)).ok()?;
     let cache: DiskCache = serde_json::from_slice(&bytes).ok()?;
@@ -265,7 +254,7 @@ pub(super) fn read_disk_cache(data: &Path, slot_key: &str) -> Option<Config> {
     Some(Config::from(entry.config.clone()))
 }
 
-pub(super) fn write_disk_cache(data: &Path, slot_key: String, entry: CacheEntry) {
+fn update_disk_cache(data: &Path, mutate: impl FnOnce(&mut DiskCache)) {
     let lock_path = cache_lock_path(data);
     let Ok(Some(_guard)) = fsutil::try_lock_exclusive(&lock_path) else {
         return;
@@ -278,15 +267,203 @@ pub(super) fn write_disk_cache(data: &Path, slot_key: String, entry: CacheEntry)
         .unwrap_or(DiskCache {
             format: CACHE_FORMAT,
             entries: BTreeMap::new(),
+            hosts: BTreeMap::new(),
         });
-    cache.entries.insert(slot_key, entry);
-    while cache.entries.len() > MAX_CACHE_ENTRIES {
-        let Some(first) = cache.entries.keys().next().cloned() else {
-            break;
-        };
-        cache.entries.remove(&first);
-    }
+    mutate(&mut cache);
     if let Ok(bytes) = serde_json::to_vec(&cache) {
         let _ = fsutil::write_private_atomic(&path, &bytes, false, false);
     }
+}
+
+fn insert_bounded<V>(map: &mut BTreeMap<String, V>, key: String, val: V) {
+    map.insert(key, val);
+    while map.len() > MAX_CACHE_ENTRIES {
+        let Some(first) = map.keys().next().cloned() else {
+            break;
+        };
+        map.remove(&first);
+    }
+}
+
+fn host_slot_key(dirs: &RepoDirs) -> String {
+    let mut raw = String::new();
+    raw.push_str(&dirs.common_dir.to_string_lossy());
+    raw.push('\0');
+    raw.push_str(&dirs.git_dir.to_string_lossy());
+    format!("{:016x}", aigit_plugin_kit::util::fnv1a64(raw.as_bytes()))
+}
+
+fn host_watched_files(dirs: &RepoDirs) -> Vec<FileStamp> {
+    let mut files = vec![stat_stamp(&dirs.common_dir.join("config"))];
+    let wt_cfg = dirs.git_dir.join("config.worktree");
+    if wt_cfg != dirs.common_dir.join("config") {
+        files.push(stat_stamp(&wt_cfg));
+    }
+    files
+}
+
+/// Extract repo-local `aigit-agent.host.<id>.path` registrations from a unified
+/// `git config --includes --show-scope --show-origin --null --list` pass,
+/// matching `git config --local` (`--no-includes`) byte-for-byte: ignores
+/// global/system/worktree scopes and `[include]`d files, rejects non-UTF-8
+/// values, and flags duplicate keys.
+fn local_hosts_from_entries(dirs: &RepoDirs, entries: &[ConfigOriginEntry]) -> Registry {
+    let base_cwd = dirs.worktree.as_deref().unwrap_or(&dirs.git_dir);
+    let local_config = dirs.common_dir.join("config");
+    let local_canon = fs::canonicalize(&local_config).ok();
+    let mut programs: BTreeMap<String, Result<PathBuf, String>> = BTreeMap::new();
+    for entry in entries {
+        if entry.scope != "local" {
+            continue;
+        }
+        let Some(origin_path) = entry.file_path() else {
+            continue;
+        };
+        let abs = if origin_path.is_absolute() {
+            origin_path
+        } else {
+            base_cwd.join(origin_path)
+        };
+        let is_local_file = abs == local_config
+            || local_canon
+                .as_deref()
+                .is_some_and(|lc| fs::canonicalize(&abs).ok().as_deref() == Some(lc));
+        if !is_local_file {
+            continue;
+        }
+        let Some(id) = entry
+            .key
+            .strip_prefix("aigit-agent.host.")
+            .and_then(|rest| rest.strip_suffix(".path"))
+        else {
+            continue;
+        };
+        let path = entry
+            .value_utf8()
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("请为 {} 登记 UTF-8 路径", entry.key));
+        if let Some(old) = programs.get_mut(id) {
+            *old = Err(format!("{} 重复登记，请只保留一个值", entry.key));
+        } else {
+            programs.insert(id.to_owned(), path);
+        }
+    }
+    Registry::from_map(programs)
+}
+
+fn read_host_cache(data: &Path, slot_key: &str) -> Option<Registry> {
+    let bytes = fs::read(cache_path(data)).ok()?;
+    let cache: DiskCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.format != CACHE_FORMAT {
+        return None;
+    }
+    let entry = cache.hosts.get(slot_key)?;
+    if !stamp_matches(&entry.git_exe) || !entry.files.iter().all(stamp_matches) {
+        return None;
+    }
+    Some(Registry::from_map(entry.programs.clone()))
+}
+
+/// Populate both `config` and `hosts` entries in `config-cache.json` under one
+/// lock from a single `git config --includes --show-scope --show-origin --null --list` call.
+pub(super) fn write_warmed_caches(
+    data: &Path,
+    dirs: &RepoDirs,
+    entries: &[ConfigOriginEntry],
+    config_entry: Option<(String, &Config)>,
+    precomputed_hosts: Option<&Registry>,
+) {
+    let Some(git_exe_path) = resolve_git_exe() else {
+        return;
+    };
+    let git_exe = stat_stamp(&git_exe_path);
+    if !git_exe.exists {
+        return;
+    }
+    let cfg_record = config_entry.map(|(slot, cfg)| {
+        let files = collect_watched_paths(dirs, entries)
+            .into_iter()
+            .map(|p| stat_stamp(&p))
+            .collect();
+        (
+            slot,
+            CacheEntry {
+                git_exe: git_exe.clone(),
+                files,
+                config: StoredConfig::from(cfg),
+            },
+        )
+    });
+    let owned_hosts;
+    let hosts = match precomputed_hosts {
+        Some(reg) => reg,
+        None => {
+            owned_hosts = local_hosts_from_entries(dirs, entries);
+            &owned_hosts
+        }
+    };
+    let host_record = (
+        host_slot_key(dirs),
+        HostRegistryCache {
+            git_exe,
+            files: host_watched_files(dirs),
+            programs: hosts.to_map(),
+        },
+    );
+    update_disk_cache(data, |cache| {
+        if let Some((slot, entry)) = cfg_record {
+            insert_bounded(&mut cache.entries, slot, entry);
+        }
+        insert_bounded(&mut cache.hosts, host_record.0, host_record.1);
+    });
+}
+
+fn write_host_cache(data: &Path, slot_key: String, hosts: &Registry, dirs: &RepoDirs) {
+    let Some(git_exe_path) = resolve_git_exe() else {
+        return;
+    };
+    let git_exe = stat_stamp(&git_exe_path);
+    if !git_exe.exists {
+        return;
+    }
+    let entry = HostRegistryCache {
+        git_exe,
+        files: host_watched_files(dirs),
+        programs: hosts.to_map(),
+    };
+    update_disk_cache(data, |cache| {
+        insert_bounded(&mut cache.hosts, slot_key, entry);
+    });
+}
+
+/// Read repo-local `aigit-agent.host.<id>.path` registrations using `config-cache.json`
+/// so warm hooks run 0 `git config` subprocesses and cold cache misses warm BOTH
+/// `hosts` and `aigit-agent.*` config in 1 single `git config` spawn.
+pub(crate) fn read_local_hosts(cwd: &Path) -> Result<Registry, String> {
+    if has_ephemeral_config_env() {
+        return Registry::read(kit_git::command(cwd)).map_err(|e| e.message);
+    }
+    let Ok(dirs) = kit_git::discover_dirs(cwd, false) else {
+        return Registry::read(kit_git::command(cwd)).map_err(|e| e.message);
+    };
+    let data = dirs.data_dir();
+    if !data.is_dir() {
+        return Registry::read(kit_git::command_for(&dirs)).map_err(|e| e.message);
+    }
+    let host_slot = host_slot_key(&dirs);
+    if let Some(hit) = read_host_cache(&data, &host_slot) {
+        return Ok(hit);
+    }
+    if let Ok(entries) = kit_git::config_list_with_origin_at(&dirs) {
+        let registry = local_hosts_from_entries(&dirs, &entries);
+        let parsed_cfg = Config::from_origin_entries(&entries).ok();
+        let cfg_slot = parsed_cfg.as_ref().and_then(|(cfg, all_file_origins)| {
+            all_file_origins.then(|| (cache_slot_key(&dirs), cfg))
+        });
+        write_warmed_caches(&data, &dirs, &entries, cfg_slot, Some(&registry));
+        return Ok(registry);
+    }
+    let registry = Registry::read(kit_git::command_for(&dirs)).map_err(|e| e.message)?;
+    write_host_cache(&data, host_slot, &registry, &dirs);
+    Ok(registry)
 }

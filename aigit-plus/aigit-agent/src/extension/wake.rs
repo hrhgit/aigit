@@ -3,13 +3,12 @@
 
 use super::{
     process::{self, CallError},
-    selected,
+    selected_cached,
 };
 use crate::contract::{
     CONTRACT_VERSION, HostBinding, WakeAdapter, WakeCall, WakeCapabilities, WakeOutcome,
 };
 use aigit_host_kit::wire::{WakeRequest, WakeResponse};
-use aigit_plugin_kit::platform;
 
 struct External {
     id: String,
@@ -53,20 +52,18 @@ impl WakeAdapter for External {
     }
 
     fn wake(&self, call: &WakeCall) -> WakeOutcome {
-        let program = match selected(call.dir, &self.id) {
+        if self.binding.version != CONTRACT_VERSION {
+            return WakeOutcome::Failed(format!(
+                "{} 的会话绑定协议版本 {} 不受支持，请重新开始会话",
+                self.id, self.binding.version
+            ));
+        }
+        let program = match selected_cached(call.dir, &self.id) {
             Ok(path) => path,
             Err(why) => return WakeOutcome::Failed(why),
         };
-        if program.as_os_str() != self.binding.program.as_os_str()
-            || platform::file_stamp(&program) != Some(self.binding.stamp)
-        {
-            return WakeOutcome::Failed(format!(
-                "{} 的宿主程序已更换。请核对登记并重新开始会话，待办已保留",
-                self.id
-            ));
-        }
         let input = WakeRequest::new(&self.id, call);
-        match process::invoke_typed(&program, "wake", call.dir, &input, Some(self.binding.stamp)) {
+        match process::invoke_typed(&program, "wake", call.dir, &input) {
             Ok(answer) => classify(&self.id, answer),
             Err(CallError::NotSent(why)) => WakeOutcome::Failed(why),
             Err(CallError::Started(why)) => {

@@ -177,9 +177,19 @@ def prepare_side_runtime(root, spec, strace_bin, shared_bins=None):
         os.makedirs(bins, exist_ok=True)
         for name in ('aigit', 'aigit-agent'):
             shutil.copy2(os.path.join(spec['bin_dir'], exe_name(name)), os.path.join(bins, exe_name(name)))
+    program = spec['program']
+    if (
+        spec['host'] in BUNDLED_ADAPTERS
+        and program
+        and os.path.dirname(os.path.abspath(program)) == os.path.abspath(spec['bin_dir'])
+    ):
+        dst = os.path.join(bins, os.path.basename(program))
+        if not os.path.exists(dst):
+            shutil.copy2(program, dst)
+        program = dst
     count_bins, shim_err = (None, None) if strace_bin else make_counting_bins(bins, os.path.join(root, f'count-{label}'))
     trap_bins = make_trap_bins(os.path.join(root, f'trap-{label}'))
-    return {'bins': bins, 'count_bins': count_bins, 'shim_err': shim_err, 'trap_bins': trap_bins}
+    return {'bins': bins, 'program': program, 'count_bins': count_bins, 'shim_err': shim_err, 'trap_bins': trap_bins}
 
 
 def parse_strace_execve(text, ignore_agent_real=None):
@@ -289,7 +299,7 @@ def count_via_strace(strace_bin, cmd, w, env, payload, host, kind, allow_ctx, en
     )
 
 
-def count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, payload, host, kind, allow_ctx, entry_is_agent, git_mode, verify_fn):
+def count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, payload, host, kind, allow_ctx, entry_is_agent, git_mode, verify_fn, bins=None):
     if entry_is_agent and os.path.realpath(cmd_cnt[0]) != os.path.realpath(os.path.join(count_bins, 'aigit-agent')):
         return proc_dict(
             False, None, f'{strace_err}; shims cannot observe entry outside bin_dir ({cmd_cnt[0]})',
@@ -298,7 +308,10 @@ def count_via_shims(cmd_cnt, count_bins, strace_err, sysbin, home, tmp_dir, w, p
     log_path = os.path.join(home, f'procs-{kind}.log')
     if os.path.exists(log_path):
         os.remove(log_path)
-    cenv = make_env(count_bins, home, sysbin=sysbin, tmp_dir=tmp_dir, extra={'HOOKBENCH_PROC_LOG': log_path}, git_mode=git_mode)
+    extra = {'HOOKBENCH_PROC_LOG': log_path}
+    if host in BUNDLED_ADAPTERS and bins:
+        extra['AIGIT_AGENT_BIN'] = os.path.join(bins, exe_name('aigit-agent'))
+    cenv = make_env(count_bins, home, sysbin=sysbin, tmp_dir=tmp_dir, extra=extra, git_mode=git_mode)
     res = run(cmd_cnt, w, cenv, payload, check=False)
     verify_fn(host, kind, res, allow_context=allow_ctx)
     counts = {'aigit_agent': 0, 'aigit': 0, 'git': 0}
@@ -336,7 +349,11 @@ def assert_non_short_circuit_procs(host, kind, procs):
         return
     if procs.get('entry_is_agent') and procs['aigit_agent'] < 1:
         raise BenchFailure(f'{host}/{kind}: expected aigit-agent entry, got aigit_agent={procs["aigit_agent"]}')
-    if not procs.get('entry_is_agent') and (procs['aigit_agent'] < 1 or procs['extra_base'] < 1):
+    if (
+        not procs.get('entry_is_agent')
+        and host not in BUNDLED_ADAPTERS
+        and (procs['aigit_agent'] < 1 or procs['extra_base'] < 1)
+    ):
         raise BenchFailure(f'{host}/{kind}: expected >=1 aigit-agent launch, got aigit_agent={procs["aigit_agent"]} extra_base={procs["extra_base"]}')
     if kind in AIGIT_REQUIRED_METRICS and procs['aigit'] < 1:
         raise BenchFailure(f'{host}/{kind}: expected >=1 aigit launch, got aigit={procs["aigit"]}')

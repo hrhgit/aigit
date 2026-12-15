@@ -534,10 +534,7 @@ assert.equal(followups[0].content[0].text, 'aigit 转交：aigit-test：从真�
     let session = &scene.state("a")["session"];
     assert_eq!(session["host"], "dsh");
     assert_eq!(session["id"], "session-e2e-wake");
-    assert_eq!(
-        session["binding"]["program"],
-        common::dsh_bin().to_str().unwrap()
-    );
+    assert_eq!(session["binding"]["version"], 1);
     let st = scene.agent_status("a");
     assert_eq!(st["woken"]["ok"], true, "{st}");
     assert!(st["idle"].is_null(), "{st}");

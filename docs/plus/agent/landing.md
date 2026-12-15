@@ -135,8 +135,8 @@
 - **环境故障（`detail.infra == true`）照旧**：不挂阻塞待办；`land_env` 警报由内核现状
   现算，边界上按 `reported_env_entry` 每条只在 stderr 提示一次后放行。
 - **回合结束等待**：活动条目经 `aigit queue wait --settled --json` 最多等 `turnEndWait`
-  （默认 20 秒，整秒）；放锁等待前先放掉本轮该放的占位（见 [holds.md](holds.md)），
-  重锁后核对 `hook_seq` 与会话号。按重新读到的同一份目录现状先同步改动切换与主干冲突，
+  （默认 4 秒，整秒）；放锁等待前先放掉本轮该放的占位（见 [holds.md](holds.md)），
+  在锁外单次读取 `aigit status --json` 后重锁按字段合并（保留并发 `tell` 与更新的主干冲突），
   再核对改动、版本、条目和生效落地，避免把等待期间已被新版覆盖的拒绝交给作者，也避免
   等待期间因同伴先落产生冲突后与后续 `on-event` 发出双重冲突指令。
 

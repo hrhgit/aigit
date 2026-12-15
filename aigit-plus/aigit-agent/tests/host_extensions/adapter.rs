@@ -67,23 +67,10 @@ fn main() {
             }
         }
         "wait-for-peer" => {
-            let peer = program.with_file_name("aigit-agent-good.1.in");
+            let peer = program.with_file_name("aigit-agent-good.0.in");
             while !peer.is_file() {
                 std::thread::sleep(Duration::from_millis(10));
             }
-        }
-        "reconfigure" => {
-            let replacement = env::var_os("TEST_REPLACEMENT").unwrap();
-            let status = Command::new("git")
-                .args(["config", "--local", "aigit-agent.host.demo.path"])
-                .arg(replacement)
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-        "replace" => {
-            fs::rename(&program, file("old")).unwrap();
-            fs::copy(file("old"), &program).unwrap();
         }
         _ => {}
     }

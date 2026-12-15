@@ -101,12 +101,19 @@ pub(in crate::core) fn maybe_withdraw_publish_failed(
 
 /// Shared snapshot header reconciliation used by both [`refresh`] and
 /// `delivery::wake::apply_prepared_refresh`.
-pub(super) fn apply_snapshot_header(state: &mut DirState, snap: &Snapshot) -> LandingView {
-    if snap.main.is_some() {
-        state.repo.main = snap.main.clone();
+pub(super) fn apply_snapshot_header(
+    state: &mut DirState,
+    snap: &Snapshot,
+    place: Option<&Place>,
+    preserve_main: bool,
+) -> LandingView {
+    if !preserve_main {
+        landing::advance_main(state, snap.main.as_deref(), place);
     }
     record::switch(state, snap);
-    conflict::track_main(state, snap);
+    if !preserve_main {
+        conflict::track_main(state, snap);
+    }
     snap.landing_view()
 }
 
@@ -117,7 +124,7 @@ pub(in crate::core) fn refresh(
     aigit: &Client,
     snap: &Snapshot,
 ) {
-    let view = apply_snapshot_header(state, snap);
+    let view = apply_snapshot_header(state, snap, Some(place), false);
     landing::settle(state, place, &view, SettleAt::MidTurn);
     if snap.has_queue_alarms {
         landing::sync_queue_alarms(state, place, snap);

@@ -67,8 +67,8 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 - **锁**：目录锁与叫醒锁统一用 `aigit-plugin-kit::fsutil::FileLock`（进程退出自动释放）。
 - **原子写**：经 `fsutil::write_private_atomic` 写唯一临时文件再改名换上。
-  普通 hook 收尾不等落盘，`tell`、`on-event` 返回前落盘。新落地意图在首次发送前多走一次
-  `Locked::save(true)`，同步主文件和父目录，脏侧车按原顺序先写。相同意图重试复用已写的记录。
+  普通 hook、新落地意图发送前与收尾均采用非 fsync 原子改名（`Locked::save(false)`），`tell`、`on-event` 返回前落盘。
+  优先从快照或 `<gitdir>/aigit-dir-id` 取目录号直接入队，跳过常规 `changes` 探测；仅在缺目录号或需要核实未确认请求时查询 `changes`。
   直接落成的轮末主文件共写两次（发送前、收尾），需要放锁等待的多一次放锁前保存。
 - **读写错误与格式不匹配不吞**：主文件与侧车的非 `NotFound` 磁盘错误一律向上报错，不支持的格式号明确报错并保留原文件与配套侧车，绝不拿空白状态覆盖；
   仅当前格式的 JSON 损坏或截断时重建并置 `recovered = true`。
@@ -82,7 +82,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `aigit-agent.check` | 空 | 补充的验证命令前缀（可多条或多行） |
-| `aigit-agent.turnEndWait` | 20 秒 | 回合结束等落地上限（仅收非负整数秒，给小数报错，上限 600） |
+| `aigit-agent.turnEndWait` | 4 秒 | 回合结束等落地上限（仅收非负整数秒，给小数报错，上限 600） |
 | `aigit-agent.confirmWait` | 10 秒 | 前提落后时等确认上限（上限 600） |
 | `aigit-agent.checkWait` | 1800 秒 | `--checking` 等待上限（上限 86400） |
 | `aigit-agent.alarmAfter` | 1800 秒 | 未送待办或空闲未落地报警的静默时长 |

@@ -2,7 +2,7 @@
 
 use crate::platform::ProcessGroupChild;
 use aigit_host_kit::frame::{MAX_FRAME, decode, encode};
-use aigit_plugin_kit::{aigit, fsutil, platform};
+use aigit_plugin_kit::{aigit, fsutil};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -31,10 +31,36 @@ pub(super) fn check_nested(op: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Error returned by [`invoke_with_reply`], preserving whether the adapter
+/// process was started and any valid JSON error object emitted before exit.
+#[derive(Debug)]
+pub struct InvokeError {
+    pub started: bool,
+    pub message: String,
+    pub reply: Option<Value>,
+}
+
 /// Invoke the selected absolute program outside directory locks. The caller
 /// validates the response according to the operation's protocol.
 pub fn invoke(program: &Path, op: &str, cwd: &Path, input: &Value) -> Result<Value, String> {
-    invoke_typed(program, op, cwd, input, None).map_err(CallError::message)
+    invoke_with_reply(program, op, cwd, input).map_err(|e| e.message)
+}
+
+/// Like [`invoke`], returning an [`InvokeError`] with `started` and any parsed
+/// JSON reply emitted before a non-zero exit so callers can inspect structured
+/// failure fields (such as `written`) without matching human text.
+pub fn invoke_with_reply(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+    input: &Value,
+) -> Result<Value, InvokeError> {
+    let bytes = encode(input).map_err(|why| InvokeError {
+        started: false,
+        message: format!("{} {op} {why}", program.display()),
+        reply: None,
+    })?;
+    run_with_reply(program, op, cwd, bytes)
 }
 
 /// A read-only adapter command with no request frame. Keep the same process
@@ -44,7 +70,7 @@ pub(crate) fn query<T: DeserializeOwned>(
     op: &str,
     cwd: &Path,
 ) -> Result<T, String> {
-    run(program, op, cwd, Vec::new(), None).map_err(CallError::message)
+    run(program, op, cwd, Vec::new()).map_err(CallError::message)
 }
 
 /// Until we start writing the request, a wake cannot have delivered its text.
@@ -67,11 +93,10 @@ pub(super) fn invoke_typed<T: DeserializeOwned>(
     op: &str,
     cwd: &Path,
     input: &impl Serialize,
-    expected: Option<platform::FileStamp>,
 ) -> Result<T, CallError> {
     let bytes = encode(input)
         .map_err(|why| CallError::NotSent(format!("{} {op} {why}", program.display())))?;
-    run(program, op, cwd, bytes, expected)
+    run(program, op, cwd, bytes)
 }
 
 fn run<T: DeserializeOwned>(
@@ -79,31 +104,46 @@ fn run<T: DeserializeOwned>(
     op: &str,
     cwd: &Path,
     bytes: Vec<u8>,
-    expected: Option<platform::FileStamp>,
 ) -> Result<T, CallError> {
-    use CallError::{NotSent, Started};
-    check_nested(op).map_err(NotSent)?;
+    run_with_reply(program, op, cwd, bytes).map_err(|e| {
+        if e.started {
+            CallError::Started(e.message)
+        } else {
+            CallError::NotSent(e.message)
+        }
+    })
+}
+
+fn run_with_reply<T: DeserializeOwned>(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+    bytes: Vec<u8>,
+) -> Result<T, InvokeError> {
+    let not_sent = |message: String| InvokeError {
+        started: false,
+        message,
+        reply: None,
+    };
+    let started = |message: String, reply: Option<Value>| InvokeError {
+        started: true,
+        message,
+        reply,
+    };
+    check_nested(op).map_err(not_sent)?;
     let call = format!("{} {op}", program.display());
-    aigit_host_kit::check_program(program).map_err(NotSent)?;
+    aigit_host_kit::check_program(program).map_err(not_sent)?;
     let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
     cmd.arg(op)
         .env(PARENT, &call)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child =
-        ProcessGroupChild::spawn(&mut cmd).map_err(|e| NotSent(format!("{call} 启动失败：{e}")))?;
-    // `current` can move after the session check and before spawn. Do not
-    // write even the first byte of the previous session's request in that case.
-    if expected.is_some() && platform::file_stamp(program) != expected {
-        let _ = child.kill_tree();
-        return Err(NotSent(format!(
-            "{call} 启动期间宿主程序已更换，未发送请求"
-        )));
-    }
+    let mut child = ProcessGroupChild::spawn(&mut cmd)
+        .map_err(|e| not_sent(format!("{call} 启动失败：{e}")))?;
     let out = communicate(&mut child, bytes).map_err(|e| {
         let _ = child.kill_tree();
-        Started(format!("{call}：{e}"))
+        started(format!("{call}：{e}"), None)
     })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -116,14 +156,14 @@ fn run<T: DeserializeOwned>(
             .and_then(|r| r["message"].as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| stderr.trim());
-        return Err(Started(format!(
-            "{call} 退出失败（{}）{message}",
-            out.status
-        )));
+        return Err(started(
+            format!("{call} 退出失败（{}）{message}", out.status),
+            reply,
+        ));
     }
     out.reply
         .and_then(|s| decode(s.as_bytes()))
-        .map_err(|why| Started(format!("{call} 的标准输出无效：{why}")))
+        .map_err(|why| started(format!("{call} 的标准输出无效：{why}"), None))
 }
 
 fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Response> {
@@ -214,22 +254,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let missing_dir = exe.join("not-a-directory");
         let request = serde_json::json!({});
-        let err = invoke_typed::<Value>(&exe, "wake", &missing_dir, &request, None).unwrap_err();
+        let err = invoke_typed::<Value>(&exe, "wake", &missing_dir, &request).unwrap_err();
         assert!(matches!(err, CallError::NotSent(_)), "{err:?}");
-    }
-
-    #[test]
-    fn a_different_program_at_spawn_is_stopped_before_sending() {
-        let exe = std::env::current_exe().unwrap();
-        let cwd = std::env::current_dir().unwrap();
-        let mut expected = platform::file_stamp(&exe).unwrap();
-        expected.len += 1;
-        let err =
-            invoke_typed::<Value>(&exe, "--list", &cwd, &"private", Some(expected)).unwrap_err();
-        assert!(
-            matches!(err, CallError::NotSent(ref why) if why.contains("已更换")),
-            "{err:?}"
-        );
     }
 
     #[test]

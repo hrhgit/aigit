@@ -2,7 +2,7 @@
 
 use crate::{
     client,
-    contract::{CONTRACT_VERSION, Host, Output, WakeCall},
+    contract::{CONTRACT_VERSION, HookEvent, Host, Output, WakeCall},
     frame, native, replay,
     wire::{WakeRequest, WakeResponse},
 };
@@ -12,7 +12,17 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-fn hook(host: &dyn Host, raw_hook: Option<&str>, raw: &[u8]) -> Result<i32, String> {
+/// Optional in-process hook executor for bundled Rust adapters.
+/// Returning `Ok(Some(code))` completes the hook without spawning `aigit-agent`;
+/// returning `Ok(None)` falls back to the v1 wire protocol over `AIGIT_AGENT_BIN`.
+pub type HookHandler = fn(&dyn Host, &HookEvent) -> Result<Option<i32>, String>;
+
+fn hook(
+    host: &dyn Host,
+    raw_hook: Option<&str>,
+    raw: &[u8],
+    inproc: Option<HookHandler>,
+) -> Result<i32, String> {
     let event = match native::parse(host, raw_hook, raw, !replay::active()) {
         Ok(event) => event,
         Err(Output {
@@ -39,6 +49,11 @@ fn hook(host: &dyn Host, raw_hook: Option<&str>, raw: &[u8]) -> Result<i32, Stri
     let root = event.cwd.as_deref().unwrap_or(&cwd);
     if crate::hook_repository(root, &event).is_none() {
         return Ok(0);
+    }
+    if let Some(handler) = inproc
+        && let Some(code) = handler(host, &event)?
+    {
+        return Ok(code);
     }
     let program = platform::invoked_exe().map_err(|e| e.to_string())?;
     let base = match std::env::var_os("AIGIT_AGENT_BIN") {
@@ -110,6 +125,15 @@ fn metadata(host: &dyn Host) -> Value {
 
 /// Run a standalone native adapter using the common command-line protocol.
 pub fn run(host: &dyn Host, setup: fn() -> Result<i32, String>) -> Result<i32, String> {
+    run_with_hook(host, setup, None)
+}
+
+/// Run a standalone native adapter with an optional in-process hook fast-path.
+pub fn run_with_hook(
+    host: &dyn Host,
+    setup: fn() -> Result<i32, String>,
+    inproc: Option<HookHandler>,
+) -> Result<i32, String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("metadata") if args.len() == 1 => {
@@ -122,7 +146,7 @@ pub fn run(host: &dyn Host, setup: fn() -> Result<i32, String>) -> Result<i32, S
             io::stdin()
                 .read_to_end(&mut raw)
                 .map_err(|e| e.to_string())?;
-            hook(host, args.get(1).map(String::as_str), &raw)
+            hook(host, args.get(1).map(String::as_str), &raw, inproc)
         }
         Some("wake") if args.len() == 1 => wake(host),
         _ => Err(format!(

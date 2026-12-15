@@ -16,10 +16,6 @@ use serde::Deserialize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-/// Upper bound on lock-free post-wait status fetch retries when concurrent
-/// updates modify the directory state file while `aigit status` runs unlocked.
-const MAX_WAIT_SETTLE_ATTEMPTS: usize = 4;
-
 /// Whether this `finish_lead` invocation is still the newest hook for the
 /// same active session after releasing and re-acquiring the directory lock.
 pub(super) fn turn_is_fresh(
@@ -38,98 +34,8 @@ struct WaitTarget<'a> {
     entry: i64,
     snap_session: &'a Option<String>,
     snap_seq: u64,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct GuardSessionProbe {
-    id: Option<String>,
-    session_gen: u64,
-    hook_seq: u64,
-    ended: Option<u64>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct GuardRepoProbe {
-    change: Option<String>,
-    version: Option<String>,
-    main: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct GuardInboxProbe {
-    stir_seq: u64,
-    event_seq: i64,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct StateGuardProbe {
-    format: u32,
-    session: GuardSessionProbe,
-    repo: GuardRepoProbe,
-    inbox: GuardInboxProbe,
-}
-
-/// Snapshot of on-disk state identity and monotonic/repo fields captured before
-/// an unlocked `aigit status` call so a stale snapshot is never written back
-/// over concurrent hooks, `on-event`, `tell`, or session switches.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WaitStateGuard {
-    file: kit_platform::FileStamp,
-    session_id: Option<String>,
-    session_gen: u64,
-    hook_seq: u64,
-    ended: Option<u64>,
-    stir_seq: u64,
-    event_seq: i64,
-    change: Option<String>,
-    version: Option<String>,
-    main: Option<String>,
-}
-
-impl WaitStateGuard {
-    fn capture_unlocked(path: &Path) -> Option<Self> {
-        let file_before = kit_platform::file_stamp(path)?;
-        let bytes = std::fs::read(path).ok()?;
-        let file_after = kit_platform::file_stamp(path)?;
-        if file_before != file_after {
-            return None;
-        }
-        let probe: StateGuardProbe = serde_json::from_slice(&bytes).ok()?;
-        if probe.format != state::FORMAT {
-            return None;
-        }
-        Some(Self {
-            file: file_before,
-            session_id: probe.session.id,
-            session_gen: probe.session.session_gen,
-            hook_seq: probe.session.hook_seq,
-            ended: probe.session.ended,
-            stir_seq: probe.inbox.stir_seq,
-            event_seq: probe.inbox.event_seq,
-            change: probe.repo.change,
-            version: probe.repo.version,
-            main: probe.repo.main,
-        })
-    }
-
-    fn capture_locked(path: &Path, state: &DirState) -> Option<Self> {
-        Some(Self {
-            file: kit_platform::file_stamp(path)?,
-            session_id: state.session.id.clone(),
-            session_gen: state.session.session_gen,
-            hook_seq: state.session.hook_seq,
-            ended: state.session.ended,
-            stir_seq: state.inbox.stir_seq,
-            event_seq: state.inbox.event_seq,
-            change: state.repo.change.clone(),
-            version: state.repo.version.clone(),
-            main: state.repo.main.clone(),
-        })
-    }
+    snap_main: Option<&'a str>,
+    snap_stir_seq: u64,
 }
 
 struct PreparedWaitedStatus {
@@ -162,11 +68,22 @@ fn apply_waited_status(
     target: &WaitTarget<'_>,
     print_env: bool,
 ) {
-    // The number we waited on can now hold another version. A plain CLI
-    // publish or external landing also need not advance hook_seq. Sync main
-    // conflicts and settle only the change, version and entry read together now.
+    // Merge only the fields this wait owns so concurrent `tell` notes and newer
+    // `on-event` main/conflict updates survive a single unlocked status fetch.
     super::record::switch(state, &prepared.snap);
-    super::conflict::track_main(state, &prepared.snap);
+    let main_moved_concurrently = state.repo.main.as_deref() != target.snap_main
+        && prepared.snap.main.as_deref() != state.repo.main.as_deref();
+    let stir_advanced_on_same_main = state.inbox.stir_seq != target.snap_stir_seq
+        && prepared.snap.main.as_deref() == target.snap_main;
+    let preserve_main = main_moved_concurrently || stir_advanced_on_same_main;
+    if !preserve_main {
+        super::conflict::track_main(state, &prepared.snap);
+    }
+    let main_guard = if preserve_main {
+        landing::MainGuard::Preserve
+    } else {
+        landing::MainGuard::Advance(None)
+    };
     landing::settle_waited_precomputed(
         state,
         &prepared.view,
@@ -175,10 +92,11 @@ fn apply_waited_status(
         target.version,
         target.entry,
         print_env,
+        main_guard,
     );
 }
 
-fn can_settle_stale_wait(state: &DirState, target: &WaitTarget<'_>) -> bool {
+fn can_settle_waited(state: &DirState, target: &WaitTarget<'_>) -> bool {
     state.session.ended.is_none()
         && state.repo.change.as_deref() == target.change
         && state.repo.version.as_deref() == target.version
@@ -195,78 +113,45 @@ fn finish_unapplied_wait(place: &Place, mut locked: Locked, fresh: bool) -> Opti
 fn reconcile_after_wait(
     place: &Place,
     dir: &str,
-    state_path: &Path,
     target: &WaitTarget<'_>,
-    mut fetch: impl FnMut() -> Result<PreparedWaitedStatus, String>,
+    fetch: impl FnOnce() -> Result<PreparedWaitedStatus, String>,
 ) -> Option<Locked> {
     let data = place.data();
-    let mut before = WaitStateGuard::capture_unlocked(state_path);
-    for attempt in 0..MAX_WAIT_SETTLE_ATTEMPTS {
-        if before.is_none() {
-            let locked = match state::lock(&data, dir) {
-                Ok(locked) => locked,
-                Err(e) => {
-                    eprintln!("aigit-agent: {e}");
-                    return None;
-                }
-            };
-            before = WaitStateGuard::capture_locked(state_path, &locked.state);
-            if before.is_none() {
-                let fresh = turn_is_fresh(&locked.state, target.snap_session, target.snap_seq);
-                return finish_unapplied_wait(place, locked, fresh);
-            }
-            drop(locked);
-        }
-
-        let fetched = fetch();
-
-        let mut locked = match state::lock(&data, dir) {
-            Ok(locked) => locked,
-            Err(e) => {
-                eprintln!("aigit-agent: {e}");
-                return None;
-            }
-        };
-        let fresh = turn_is_fresh(&locked.state, target.snap_session, target.snap_seq);
-        let prepared = match fetched {
-            Ok(prepared) => prepared,
-            Err(e) => {
-                eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}");
-                return finish_unapplied_wait(place, locked, fresh);
-            }
-        };
-
-        let after = WaitStateGuard::capture_locked(state_path, &locked.state);
-        if before.is_some() && after == before {
-            apply_waited_status(&mut locked.state, &prepared, target, fresh);
-            main_after_landing(place, &mut locked.state);
-            if fresh {
-                return Some(locked);
-            }
-            if let Err(e) = locked.save(false) {
-                eprintln!("aigit-agent: {e}");
-            }
+    let fetched = fetch();
+    let mut locked = match state::lock(&data, dir) {
+        Ok(locked) => locked,
+        Err(e) => {
+            eprintln!("aigit-agent: {e}");
             return None;
         }
-
-        // Concurrent state update happened while `aigit status` / git diff ran
-        // unlocked: discard the stale snapshot rather than overwriting newer state.
-        let can_retry = (fresh || can_settle_stale_wait(&locked.state, target))
-            && attempt + 1 < MAX_WAIT_SETTLE_ATTEMPTS;
-        if !can_retry {
+    };
+    let fresh = turn_is_fresh(&locked.state, target.snap_session, target.snap_seq);
+    let prepared = match fetched {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}");
             return finish_unapplied_wait(place, locked, fresh);
         }
-        before = after;
-        drop(locked);
+    };
+    if !can_settle_waited(&locked.state, target) {
+        return finish_unapplied_wait(place, locked, fresh);
+    }
+    apply_waited_status(&mut locked.state, &prepared, target, fresh);
+    main_after_landing(place, &mut locked.state);
+    if fresh {
+        return Some(locked);
+    }
+    if let Err(e) = locked.save(false) {
+        eprintln!("aigit-agent: {e}");
     }
     None
 }
 
 /// Release the directory lock while waiting on landing `entry` and fetching the
 /// post-wait directory status and any fallback rejection file list; re-acquire
-/// the lock only to verify [`WaitStateGuard`] and reconcile purely in memory
-/// via [`landing::settle_waited_precomputed`]. Prints an environment-fault
-/// notice on stderr at most once per entry id when still fresh (preserving
+/// the lock once to merge the waited outcome purely in memory via
+/// [`landing::settle_waited_precomputed`]. Prints an environment-fault notice
+/// on stderr at most once per entry id when still fresh (preserving
 /// `land-env:<entry>` for a newer session when stale, S-12), and returns `None`
 /// if superseded.
 pub(super) fn wait_for_landing(
@@ -278,9 +163,10 @@ pub(super) fn wait_for_landing(
     limit: Duration,
 ) -> Option<Locked> {
     let dir = locked.state.dir.clone();
-    let state_path = locked.path().to_path_buf();
     let change = locked.state.repo.change.clone();
     let version = locked.state.repo.version.clone();
+    let snap_main = locked.state.repo.main.clone();
+    let snap_stir_seq = locked.state.inbox.stir_seq;
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
         return None;
@@ -293,8 +179,10 @@ pub(super) fn wait_for_landing(
         entry,
         snap_session,
         snap_seq,
+        snap_main: snap_main.as_deref(),
+        snap_stir_seq,
     };
-    reconcile_after_wait(&call.place, &dir, &state_path, &target, || {
+    reconcile_after_wait(&call.place, &dir, &target, || {
         fetch_waited_status(call, &target)
     })
 }

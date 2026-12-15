@@ -32,11 +32,7 @@ fn assert_session(host: &Host<'_>, session: &str, wake_to: &str) {
     assert_eq!(st["session"]["host"], host.id, "{st}");
     assert_eq!(st["session"]["id"], session, "{st}");
     assert_eq!(st["session"]["wake_to"], wake_to, "{st}");
-    assert_eq!(
-        st["session"]["binding"]["program"],
-        host.program.to_str().unwrap(),
-        "{st}"
-    );
+    assert_eq!(st["session"]["binding"]["version"], 1, "{st}");
     assert!(st["session"]["ended"].is_null(), "{st}");
 }
 

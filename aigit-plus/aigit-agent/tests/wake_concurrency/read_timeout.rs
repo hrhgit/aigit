@@ -23,7 +23,7 @@ use super::common::wake::{
     wake_token_raw, write_agy_log,
 };
 use super::common::{Scene, undelivered};
-use super::wake_server::{ReplyAction, ScriptedServer, assert_unconfirmed};
+use super::wake_server::{ReplyAction, ScriptedServer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -172,42 +172,6 @@ fn run_inflight_timeout_with_followups(
     assert_eq!(t3["ok"], true, "{label}: {t3}");
 }
 
-fn assert_preserved_unconfirmed_notes(
-    scene: &Scene,
-    unconfirmed_key: &str,
-    other_keys: &[&str],
-    why_needle: &str,
-    label: &str,
-) {
-    assert_unconfirmed(scene, unconfirmed_key, label);
-    let why = scene.agent_status("a")["woken"]["why"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    assert!(
-        why.contains(why_needle),
-        "{label}: expected read-timeout reason `{why_needle}`, got {why:?}"
-    );
-    let held = undelivered(scene, "a");
-    assert_eq!(held.len(), 1 + other_keys.len(), "{label}: {held:?}");
-    let raw_notes = scene.state("a")["inbox"]["notes"]
-        .as_array()
-        .unwrap()
-        .clone();
-    for key in other_keys {
-        let note = held
-            .iter()
-            .find(|n| n["key"] == *key)
-            .unwrap_or_else(|| panic!("{label}: missing queued todo `{key}` in {held:?}"));
-        assert_eq!(note["wake_unconfirmed"], false, "{label}: {note}");
-        let raw = raw_notes
-            .iter()
-            .find(|n| n["key"] == *key)
-            .unwrap_or_else(|| panic!("{label}: missing raw note `{key}`"));
-        assert_ne!(raw["due_next_turn"], true, "{label}: {raw}");
-    }
-}
-
 fn assert_delivered_once(text: &str, needles: &[&str], label: &str) {
     for needle in needles {
         assert_eq!(
@@ -234,6 +198,7 @@ fn agy_read_timeout_defers_todo_without_rewake_and_settles_on_stop() {
                 release: release_rx,
                 bytes: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
             },
+            ReplyAction::Bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec()),
             ReplyAction::Bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec()),
         ],
     );
@@ -268,7 +233,11 @@ fn agy_read_timeout_defers_todo_without_rewake_and_settles_on_stop() {
     );
 
     let reqs = server.requests();
-    assert_eq!(reqs.len(), 1, "must not re-wake after timeout: {reqs:?}");
+    assert_eq!(
+        reqs.len(),
+        3,
+        "each distinct todo wakes at most once without resending timed-out k1/k2: {reqs:?}"
+    );
     assert_eq!(reqs[0].method, "POST");
     assert_eq!(reqs[0].path, WAKE_ENDPOINT);
     assert_eq!(
@@ -283,33 +252,41 @@ fn agy_read_timeout_defers_todo_without_rewake_and_settles_on_stop() {
         reqs[0].body["deliveryStrategy"],
         "DELIVERY_STRATEGY_WHEN_IDLE"
     );
-    let sent_text = reqs[0].body["items"][0]["text"].as_str().unwrap_or("");
-    assert_delivered_once(sent_text, &["todo-once"], "agy-wake-req");
-    assert!(!sent_text.contains("todo-second") && !sent_text.contains("todo-third"));
+    let sent0 = reqs[0].body["items"][0]["text"].as_str().unwrap_or("");
+    let sent1 = reqs[1].body["items"][0]["text"].as_str().unwrap_or("");
+    let sent2 = reqs[2].body["items"][0]["text"].as_str().unwrap_or("");
+    assert_delivered_once(sent0, &["todo-once"], "agy-wake-req-0");
+    assert!(!sent0.contains("todo-second") && !sent0.contains("todo-third"));
+    assert_delivered_once(sent1, &["todo-second"], "agy-wake-req-1");
+    assert!(!sent1.contains("todo-once") && !sent1.contains("todo-third"));
+    assert_delivered_once(sent2, &["todo-third"], "agy-wake-req-2");
+    assert!(!sent2.contains("todo-once") && !sent2.contains("todo-second"));
     assert!(fallback.take().is_empty(), "must not fall back on timeout");
 
-    assert_preserved_unconfirmed_notes(
-        &scene,
-        "k1",
-        &["k2", "k3"],
-        "没读到 agy 的回复",
-        "agy-read-timeout",
-    );
+    // k3 delivered cleanly via wake; timed-out k1 & k2 remain deferred for Stop.
+    let held = undelivered(&scene, "a");
+    assert_eq!(held.len(), 2, "{held:?}");
+    for key in ["k1", "k2"] {
+        let note = held.iter().find(|n| n["key"] == key).unwrap();
+        assert_eq!(note["wake_unconfirmed"], true, "{note}");
+    }
 
     let stop_out = agy_stop(&scene, "a", "sess-agy-to", true, false);
     assert_eq!(stop_out["decision"], "continue", "{stop_out}");
+    let stop_reason = stop_out["reason"].as_str().unwrap_or("");
     assert_delivered_once(
-        stop_out["reason"].as_str().unwrap_or(""),
-        &["todo-once", "todo-second", "todo-third"],
+        stop_reason,
+        &["todo-once", "todo-second"],
         "agy-stop-handover",
     );
+    assert!(!stop_reason.contains("todo-third"), "{stop_out}");
     assert!(undelivered(&scene, "a").is_empty());
 
     assert_eq!(agy_pre_invocation(&scene, "sess-agy-to"), json!({}));
     assert_eq!(agy_stop(&scene, "a", "sess-agy-to", true, false), json!({}));
     assert!(undelivered(&scene, "a").is_empty());
     assert!(scene.agent_status("a")["idle"].is_u64());
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(server.requests().len(), 3);
     assert!(fallback.take().is_empty());
 }
 
@@ -326,6 +303,7 @@ fn dsh_read_timeout_defers_todo_without_rewake_and_settles_on_turn_end() {
                 release: release_rx,
                 bytes: b"{\"ok\":true}\n".to_vec(),
             },
+            ReplyAction::Bytes(b"{\"ok\":true}\n".to_vec()),
             ReplyAction::Bytes(b"{\"ok\":true}\n".to_vec()),
         ],
     );
@@ -359,30 +337,33 @@ fn dsh_read_timeout_defers_todo_without_rewake_and_settles_on_turn_end() {
     let reqs = server.requests();
     assert_eq!(
         reqs.len(),
-        1,
-        "must not re-wake dsh after timeout: {reqs:?}"
+        3,
+        "each distinct dsh todo wakes at most once without resending timed-out k1/k2: {reqs:?}"
     );
     assert_eq!(reqs[0]["token"], "tok-dsh-to");
     assert_eq!(reqs[0]["session"], "sess-dsh-to");
-    let sent_text = reqs[0]["text"].as_str().unwrap_or("");
-    assert_delivered_once(sent_text, &["dsh-once"], "dsh-wake-req");
-    assert!(!sent_text.contains("dsh-second") && !sent_text.contains("dsh-third"));
+    let sent0 = reqs[0]["text"].as_str().unwrap_or("");
+    let sent1 = reqs[1]["text"].as_str().unwrap_or("");
+    let sent2 = reqs[2]["text"].as_str().unwrap_or("");
+    assert_delivered_once(sent0, &["dsh-once"], "dsh-wake-req-0");
+    assert!(!sent0.contains("dsh-second") && !sent0.contains("dsh-third"));
+    assert_delivered_once(sent1, &["dsh-second"], "dsh-wake-req-1");
+    assert!(!sent1.contains("dsh-once") && !sent1.contains("dsh-third"));
+    assert_delivered_once(sent2, &["dsh-third"], "dsh-wake-req-2");
+    assert!(!sent2.contains("dsh-once") && !sent2.contains("dsh-second"));
 
-    assert_preserved_unconfirmed_notes(
-        &scene,
-        "k1",
-        &["k2", "k3"],
-        "没读到 dsh 叫醒入口的回复",
-        "dsh-read-timeout",
-    );
+    let held = undelivered(&scene, "a");
+    assert_eq!(held.len(), 2, "{held:?}");
+    for key in ["k1", "k2"] {
+        let note = held.iter().find(|n| n["key"] == key).unwrap();
+        assert_eq!(note["wake_unconfirmed"], true, "{note}");
+    }
 
     let reply = dsh_turn_end(&scene, "sess-dsh-to", 2, &wake);
     assert_eq!(reply["action"], "continue", "{reply}");
-    assert_delivered_once(
-        reply["reason"].as_str().unwrap_or(""),
-        &["dsh-once", "dsh-second", "dsh-third"],
-        "dsh-turn-end-handover",
-    );
+    let reason = reply["reason"].as_str().unwrap_or("");
+    assert_delivered_once(reason, &["dsh-once", "dsh-second"], "dsh-turn-end-handover");
+    assert!(!reason.contains("dsh-third"), "{reply}");
     assert!(undelivered(&scene, "a").is_empty());
 
     let turn_start = json!({
@@ -401,5 +382,5 @@ fn dsh_read_timeout_defers_todo_without_rewake_and_settles_on_turn_end() {
     assert_eq!(dsh_turn_end(&scene, "sess-dsh-to", 3, &wake), Value::Null);
     assert!(undelivered(&scene, "a").is_empty());
     assert!(scene.agent_status("a")["idle"].is_u64());
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(server.requests().len(), 3);
 }

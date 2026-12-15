@@ -14,7 +14,7 @@ mod caught_up;
 mod caught_up_diff;
 mod check_cmd;
 mod config;
-mod config_cache;
+pub(crate) mod config_cache;
 mod conflict;
 mod context;
 pub mod delivery;
@@ -55,7 +55,7 @@ use serde_json::Value;
 pub use context::CONTEXT_USAGE;
 pub use events::SUBSCRIBED_EVENTS;
 pub use tell::{NAME, REGISTER_POINTS, TELL_USAGE};
-pub use wake::{may_wake_with, wake_dir_with, wake_with};
+pub use wake::{may_wake_with, read_existing_token, wake_dir_with, wake_with};
 
 /// `aigit-agent <command> …` other than `hook`: the plugin's commands as
 /// `aigit agent <command> …`, and `on-event` when aigit hands events over.

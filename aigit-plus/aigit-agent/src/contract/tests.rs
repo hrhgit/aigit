@@ -338,12 +338,8 @@ fn wake_capabilities_binding_serde_and_registry_isolation() {
         json!({})
     );
 
-    let stamp: aigit_plugin_kit::platform::FileStamp =
-        serde_json::from_value(json!({"id": {"a": 7, "b": 99}, "len": 512, "modified": 12345}))
-            .unwrap();
     let binding = HostBinding {
-        program: PathBuf::from("/opt/ext/aigit-agent-demo"),
-        stamp,
+        version: CONTRACT_VERSION,
         wake: WakeCapabilities {
             can_wake: true,
             checks_idle: false,
@@ -353,8 +349,7 @@ fn wake_capabilities_binding_serde_and_registry_isolation() {
     assert_eq!(
         wire,
         json!({
-            "program": "/opt/ext/aigit-agent-demo",
-            "stamp": {"id": {"a": 7, "b": 99}, "len": 512, "modified": 12345},
+            "version": CONTRACT_VERSION,
             "wake": {"can_wake": true}
         })
     );

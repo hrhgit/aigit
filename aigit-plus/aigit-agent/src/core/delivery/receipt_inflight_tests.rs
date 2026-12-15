@@ -81,7 +81,7 @@ fn two_file_caught_up() -> Note {
 fn inflight_v1_state() -> (DirState, Ticket) {
     let mut s = DirState::fresh("/w");
     s.repo.version_tree = Some("t1".into());
-    let mut v1 = Note::new(TELL, "k", false, vec!["f.txt".into()], "旧提示".into());
+    let mut v1 = Note::new(TELL, "k", true, vec!["f.txt".into()], "旧提示".into());
     v1.premise_mut().version = Some("v1".into());
     v1.premise_mut().version_tree = Some("t1".into());
     s.set_last_files(MAIN, vec!["f.txt".into()]);
@@ -100,7 +100,7 @@ fn inflight_v1_state() -> (DirState, Ticket) {
 }
 
 #[test]
-fn inflight_multifile_caught_up_keeps_second_file_on_confirm_and_release() {
+fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
     let mut base = DirState::fresh("/w");
     base.put(two_file_caught_up(), false);
     let after = moment_event(Moment::AfterTool);
@@ -116,57 +116,36 @@ fn inflight_multifile_caught_up_keeps_second_file_on_confirm_and_release() {
     assert!(
         matches!(&r1, Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt"))
     );
-    // In-flight edits never repeat the note, while recording g.txt into `due`.
-    for file in ["f.txt", "g.txt"] {
-        assert_eq!(
-            say(
-                &mut base,
-                loud(Some(&Ticket::new())),
-                &after,
-                MAIN,
-                &[file.into()],
-                Wait::default,
-            ),
-            Reply::Nothing
-        );
-    }
-
-    // Confirming f.txt settles only f.txt and leaves g.txt for the next BeforeModel.
-    let mut ok = base.clone();
-    assert!(try_confirm_all(&mut ok, &t1));
-    let bm = say(
-        &mut ok,
-        loud(None),
-        &moment_event(Moment::BeforeModel),
+    assert!(t1.marked.borrow().is_empty());
+    // Re-editing f.txt stays silent while editing g.txt settles g.txt immediately.
+    assert_eq!(
+        say(
+            &mut base,
+            loud(Some(&Ticket::new())),
+            &after,
+            MAIN,
+            &["f.txt".into()],
+            Wait::default,
+        ),
+        Reply::Nothing
+    );
+    let r2 = say(
+        &mut base,
+        loud(Some(&Ticket::new())),
+        &after,
         MAIN,
-        &[],
+        &["g.txt".into()],
         Wait::default,
     );
     assert!(
-        matches!(&bm, Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")),
-        "{bm:?}"
+        matches!(&r2, Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")),
+        "{r2:?}"
     );
-    assert!(ok.note(CORE, "caught-up").is_none());
-
-    // Losing f.txt's receipt leaves both f.txt and g.txt due.
-    let mut lost = base.clone();
-    release_ticket(&mut lost, &t1);
-    let bm = say(
-        &mut lost,
-        loud(None),
-        &moment_event(Moment::BeforeModel),
-        MAIN,
-        &[],
-        Wait::default,
-    );
-    assert!(
-        matches!(&bm, Reply::Context { text } if text.contains("f.txt") && text.contains("g.txt")),
-        "{bm:?}"
-    );
+    assert!(base.note(CORE, "caught-up").is_none());
 }
 
 #[test]
-fn inflight_caught_up_read_clears_other_file_without_breaking_pending_receipt() {
+fn caught_up_read_clears_remaining_file_after_first_file_settled() {
     let mut s = DirState::fresh("/w");
     s.put(two_file_caught_up(), false);
     let after = moment_event(Moment::AfterTool);
@@ -182,7 +161,7 @@ fn inflight_caught_up_read_clears_other_file_without_breaking_pending_receipt() 
         ),
         Reply::Nothing
     );
-    // Full read of g.txt clears g.txt; reading pending f.txt keeps the note until t1 settles.
+    assert!(t1.marked.borrow().is_empty());
     assert_eq!(
         say_read(
             &mut s,
@@ -190,19 +169,18 @@ fn inflight_caught_up_read_clears_other_file_without_breaking_pending_receipt() 
             &after,
             MAIN,
             &[],
-            &["f.txt".into(), "g.txt".into()],
+            &["g.txt".into()],
             &[],
             false,
             Wait::default,
         ),
         Reply::Nothing
     );
-    assert!(try_confirm_all(&mut s, &t1));
     assert!(s.note(CORE, "caught-up").is_none());
 }
 
 #[test]
-fn inflight_multifile_peer_keeps_second_file_after_first_receipt_confirms() {
+fn multifile_peer_settles_each_file_immediately_without_receipt() {
     let mut s = DirState::fresh("/wt/me");
     let mut w = Note::new(
         CORE,
@@ -226,30 +204,11 @@ fn inflight_multifile_peer_keeps_second_file_after_first_receipt_confirms() {
         say(&mut s, loud(Some(&t1)), &after, MAIN, &["f.txt".into()], Wait::default),
         Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt")
     ));
-    assert_eq!(
-        say(
-            &mut s,
-            loud(Some(&Ticket::new())),
-            &after,
-            MAIN,
-            &["g.txt".into()],
-            Wait::default
-        ),
-        Reply::Nothing
-    );
-    assert!(try_confirm_all(&mut s, &t1));
-    let bm = say(
-        &mut s,
-        loud(None),
-        &moment_event(Moment::BeforeModel),
-        MAIN,
-        &[],
-        Wait::default,
-    );
-    assert!(
-        matches!(&bm, Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")),
-        "{bm:?}"
-    );
+    assert!(t1.marked.borrow().is_empty());
+    assert!(matches!(
+        say(&mut s, loud(Some(&Ticket::new())), &after, MAIN, &["g.txt".into()], Wait::default),
+        Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")
+    ));
 }
 
 #[test]
@@ -513,7 +472,7 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
 
 // Use an existing file and a path beneath that file, which cannot exist.
 // The fixture is read-only, including when multiple test binaries run together.
-fn receipt_over_missing_path() -> (DirState, Ticket) {
+fn legacy_receipt_over_missing_path() -> (DirState, Ticket) {
     let mut s = DirState::fresh(env!("CARGO_MANIFEST_DIR"));
     let paths = vec!["Cargo.toml".into(), "Cargo.toml/missing".into()];
     s.put(
@@ -521,13 +480,29 @@ fn receipt_over_missing_path() -> (DirState, Ticket) {
         false,
     );
     let ticket = Ticket::new();
-    s.mark_said(0, Some(&ticket), &["Cargo.toml".into()], false, now());
+    let session_gen = s.session.session_gen;
+    let note = &mut s.inbox.notes[0];
+    note.due = vec!["Cargo.toml".into()];
+    let fp = fingerprint(note);
+    note.pending = Some(Pending {
+        id: ticket.id.clone(),
+        pid: ticket.pid,
+        until: now().saturating_add(IN_FLIGHT_SECS),
+        session_gen,
+        of: fp,
+        told: vec!["Cargo.toml".into()],
+        whole: false,
+    });
+    ticket
+        .marked
+        .borrow_mut()
+        .push((note.from.clone(), note.key.clone()));
     (s, ticket)
 }
 
 #[test]
 fn missing_path_is_not_pruned_while_write_receipt_is_in_flight() {
-    let (mut s, ticket) = receipt_over_missing_path();
+    let (mut s, ticket) = legacy_receipt_over_missing_path();
     s.prune_missing_note_paths();
     assert_eq!(s.inbox.notes[0].paths.len(), 2);
     assert!(try_confirm_all(&mut s, &ticket));
@@ -540,7 +515,7 @@ fn missing_path_is_not_pruned_while_write_receipt_is_in_flight() {
 #[test]
 fn invalid_receipt_does_not_preserve_missing_paths() {
     for reason in ["expired", "gone", "session", "replaced"] {
-        let (mut s, ticket) = receipt_over_missing_path();
+        let (mut s, ticket) = legacy_receipt_over_missing_path();
         let w = &mut s.inbox.notes[0];
         match reason {
             "expired" => w.pending.as_mut().unwrap().until = now(),
@@ -559,7 +534,7 @@ fn invalid_receipt_does_not_preserve_missing_paths() {
 
 #[test]
 fn wake_lease_holds_paths_without_claiming_a_write_receipt() {
-    let (mut s, ticket) = receipt_over_missing_path();
+    let (mut s, ticket) = legacy_receipt_over_missing_path();
     release_ticket(&mut s, &ticket);
     s.inbox.notes[0].waking_until = Some(now() + IN_FLIGHT_SECS);
     s.prune_missing_note_paths();

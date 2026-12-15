@@ -1,10 +1,15 @@
-//! The local marketplace and the installed copy must contain exactly the same
-//! three files. Codex removes the entire plugin cache, including older versions.
+//! The local marketplace and the installed copy track aigit ownership via a
+//! sibling digest marker so upgrades and path moves self-heal cleanly while
+//! genuine user hand-edits, extra files, and symlinks remain protected.
 
-use aigit_plugin_kit::{fsutil, owned::parents_real};
+use aigit_host_kit::setup::{
+    BundleState, dir_matches_marker, inspect_bundle, remove_bundle, write_bundle,
+};
+use aigit_plugin_kit::owned::parents_real;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 const TEMPLATE: &str = include_str!("../../../../hosts/codex/hooks/hooks.json");
@@ -23,6 +28,7 @@ const EVENTS: [&str; 8] = [
 
 pub(super) const CACHE: &str = "plugins/cache/aigit/aigit-agent";
 pub(super) const SOURCE: &str = "aigit-marketplace";
+pub(super) const MARKER: &str = "aigit-marketplace.aigit-managed.json";
 
 pub(super) struct Package {
     hooks: String,
@@ -64,37 +70,20 @@ impl Package {
         })
     }
 
-    fn files(&self) -> [(&'static str, &str); 3] {
+    fn files(&self) -> [(&'static str, &[u8]); 3] {
         [
-            (".agents/plugins/marketplace.json", MARKET),
-            (".codex-plugin/plugin.json", PLUGIN),
-            ("hooks/hooks.json", &self.hooks),
+            (".agents/plugins/marketplace.json", MARKET.as_bytes()),
+            (".codex-plugin/plugin.json", PLUGIN.as_bytes()),
+            ("hooks/hooks.json", self.hooks.as_bytes()),
         ]
     }
 
-    pub(super) fn verify(&self, root: &Path) -> Result<bool, String> {
-        if !directory(root)? {
-            return Ok(false);
-        }
-        only(root, &[".agents", ".codex-plugin", "hooks"])?;
-        only(&root.join(".agents"), &["plugins"])?;
-        for (rel, expected) in self.files() {
-            let file = root.join(rel);
-            let name = rel.rsplit('/').next().unwrap();
-            only(file.parent().unwrap(), &[name])?;
-            if !file.symlink_metadata().is_ok_and(|m| m.is_file())
-                || !fs::read(&file).is_ok_and(|bytes| bytes == expected.as_bytes())
-            {
-                return Err(format!(
-                    "Codex 入口过期、登记路径不符或文件已修改，保留 {}，请核对来源并清理旧入口",
-                    file.display()
-                ));
-            }
-        }
-        Ok(true)
+    pub(super) fn inspect_source(&self, root: &Path, marker: &Path) -> Result<BundleState, String> {
+        let files = self.files();
+        inspect_bundle(root, marker, &files, unmarked_codex_bundle)
     }
 
-    pub(super) fn cached(&self, home: &Path) -> Result<bool, String> {
+    pub(super) fn inspect_cache(&self, home: &Path, marker: &Path) -> Result<BundleState, String> {
         let cache = home.join(CACHE);
         if !parents_real(home, CACHE) {
             return Err(format!(
@@ -103,45 +92,90 @@ impl Package {
             ));
         }
         if !directory(&cache)? {
-            return Ok(false);
+            return Ok(BundleState::Absent);
         }
-        only(&cache, &[&self.version])?;
-        self.verify(&cache.join(&self.version))
+        let mut entries = Vec::new();
+        for entry in
+            fs::read_dir(&cache).map_err(|e| format!("读取 {} 失败：{e}", cache.display()))?
+        {
+            let entry = entry.map_err(|e| format!("读取 {} 失败：{e}", cache.display()))?;
+            let path = entry.path();
+            if !directory(&path)? {
+                return Ok(BundleState::Modified(format!(
+                    "Codex 缓存含额外文件或链接，保留 {}",
+                    path.display()
+                )));
+            }
+            entries.push((entry.file_name().to_string_lossy().into_owned(), path));
+        }
+        if entries.is_empty() {
+            return Ok(BundleState::Absent);
+        }
+        if entries.len() == 1 && entries[0].0 == self.version {
+            return self.inspect_source(&entries[0].1, marker);
+        }
+        // Multiple or older version subdirs: allow self-upgrade/removal only if every subdir is untouched managed.
+        for (_, sub) in &entries {
+            if dir_matches_marker(sub, marker)? {
+                continue;
+            }
+            match self.inspect_source(sub, marker)? {
+                BundleState::Current | BundleState::Outdated => {}
+                modified @ BundleState::Modified(_) => return Ok(modified),
+                BundleState::Absent => {}
+            }
+        }
+        Ok(BundleState::Outdated)
     }
 
-    // Publish only a complete package, so interruption before registration can be retried.
-    pub(super) fn create(&self, root: &Path) -> Result<(), String> {
-        let tmp = fsutil::temp_path(root);
-        let write = || -> io::Result<()> {
-            fs::create_dir(&tmp)?;
-            for (rel, contents) in self.files() {
-                let path = tmp.join(rel);
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::File::create_new(path)?.write_all(contents.as_bytes())?;
-            }
-            fs::rename(&tmp, root)
-        };
-        write().map_err(|e| format!("创建 Codex 市场 {} 失败：{e}", root.display()))
+    pub(super) fn write(&self, root: &Path, marker: &Path) -> Result<(), String> {
+        let files = self.files();
+        write_bundle(root, marker, &files)
     }
 
-    pub(super) fn remove(&self, root: &Path) -> Result<(), String> {
-        if !self.verify(root)? {
-            return Ok(());
+    pub(super) fn remove(&self, root: &Path, marker: &Path) -> Result<(), String> {
+        match self.inspect_source(root, marker)? {
+            BundleState::Absent => {
+                aigit_host_kit::setup::remove_marker(marker);
+                Ok(())
+            }
+            BundleState::Current | BundleState::Outdated => remove_bundle(root, marker),
+            BundleState::Modified(why) => Err(why),
         }
-        // Detach first. Only unlink known files, never recursively delete a user's tree.
-        let tmp = fsutil::temp_path(root);
-        let remove = || -> io::Result<()> {
-            fs::rename(root, &tmp)?;
-            for (rel, _) in self.files() {
-                fs::remove_file(tmp.join(rel))?;
-            }
-            for dir in [".agents/plugins", ".agents", ".codex-plugin", "hooks"] {
-                fs::remove_dir(tmp.join(dir))?;
-            }
-            fs::remove_dir(&tmp)
-        };
-        remove().map_err(|e| format!("清理 Codex 市场失败，请核对 {}：{e}", tmp.display()))
     }
+}
+
+fn unmarked_codex_bundle(actual: &BTreeMap<String, Vec<u8>>) -> bool {
+    let market_ok = actual
+        .get(".agents/plugins/marketplace.json")
+        .is_some_and(|b| b == MARKET.as_bytes());
+    let plugin_ok = actual
+        .get(".codex-plugin/plugin.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .is_some_and(|v| v["name"] == "aigit-agent");
+    let hooks_ok = actual
+        .get("hooks/hooks.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .is_some_and(|v| is_single_codex_hooks(&v));
+    market_ok && plugin_ok && hooks_ok
+}
+
+fn is_single_codex_hooks(doc: &Value) -> bool {
+    let Some(events) = doc.get("hooks").and_then(Value::as_object) else {
+        return false;
+    };
+    !events.is_empty()
+        && events.values().all(|rules| {
+            rules.as_array().is_some_and(|arr| {
+                arr.len() == 1
+                    && arr[0]["hooks"].as_array().is_some_and(|cmds| {
+                        cmds.len() == 1
+                            && cmds[0]["command"]
+                                .as_str()
+                                .is_some_and(|c| c.contains("aigit-agent-codex"))
+                    })
+            })
+        })
 }
 
 pub(super) fn directory(path: &Path) -> Result<bool, String> {
@@ -150,28 +184,4 @@ pub(super) fn directory(path: &Path) -> Result<bool, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         _ => Err(format!("Codex 目录含链接或异常，保留 {}", path.display())),
     }
-}
-
-fn only(dir: &Path, names: &[&str]) -> Result<(), String> {
-    let problem = || {
-        format!(
-            "Codex 市场或缓存含旧版、链接或额外文件，请核对 {}",
-            dir.display()
-        )
-    };
-    if !directory(dir)? {
-        return Err(problem());
-    }
-    let mut count = 0;
-    for entry in fs::read_dir(dir).map_err(|_| problem())? {
-        let entry = entry.map_err(|_| problem())?;
-        if !names.iter().any(|name| entry.file_name() == *name) {
-            return Err(problem());
-        }
-        count += 1;
-    }
-    if count != names.len() {
-        return Err(problem());
-    }
-    Ok(())
 }

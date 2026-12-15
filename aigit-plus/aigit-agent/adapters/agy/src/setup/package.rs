@@ -1,9 +1,11 @@
 //! Embedded Antigravity (`agy`) plugin package template, rendering, and
-//! duplicate-hook / strict-directory validation.
+//! duplicate-hook / managed-directory validation.
 
 use aigit_host_agy::pre_tool_matcher;
+use aigit_host_kit::setup::{BundleState, inspect_bundle, remove_bundle, write_marker};
 use aigit_plugin_kit::owned::parents_real;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -98,35 +100,32 @@ impl Package {
         ]
     }
 
-    pub(super) fn hooks_bytes(&self) -> &[u8] {
-        self.hooks.as_bytes()
-    }
-
     pub(super) fn matches_file(&self, inner: &str, bytes: &[u8]) -> bool {
         self.files()
             .iter()
             .any(|(rel, expected)| *rel == inner && *expected == bytes)
     }
 
-    /// Strict verification for the global installed directory
-    /// (`~/.gemini/config/plugins/aigit-agent/`): no symlinks, no extra files,
-    /// exact byte match on all four package files.
-    pub(super) fn verify_strict_dir(&self, root: &Path) -> Result<bool, String> {
-        if !real_dir_exists(root)? {
-            return Ok(false);
-        }
-        only_entries(root, &["README.md", "assets", "hooks.json", "plugin.json"])?;
-        only_entries(&root.join("assets"), &["logo.svg"])?;
-        for (rel, expected) in self.files() {
-            let file = root.join(rel);
-            if !same_regular_file(&file, expected) {
-                return Err(format!(
-                    "agy 全局插件入口过期、路径不符或文件已修改，保留 {}，请核对来源并清理旧入口",
-                    file.display()
-                ));
-            }
-        }
-        Ok(true)
+    /// Inspect global dir (`~/.gemini/config/plugins/aigit-agent/`) via sibling digest marker.
+    pub(super) fn inspect_global_dir(
+        &self,
+        root: &Path,
+        marker: &Path,
+    ) -> Result<BundleState, String> {
+        let files = self.files();
+        inspect_bundle(root, marker, &files, unmarked_aigit_agy)
+    }
+
+    /// Project-level probe only verifies functional global files (`plugin.json` + `hooks.json`),
+    /// ignoring harmless `README.md`/`assets/logo.svg` differences across versions.
+    pub(super) fn global_ready_for_project(&self, root: &Path) -> bool {
+        same_regular_file(&root.join("plugin.json"), TEMPLATE_PLUGIN)
+            && same_regular_file(&root.join("hooks.json"), self.hooks.as_bytes())
+    }
+
+    pub(super) fn write_global_marker(&self, marker: &Path) -> Result<(), String> {
+        let files = self.files();
+        write_marker(marker, &files)
     }
 
     /// Project-level verification: every package file must be a real regular file
@@ -144,18 +143,9 @@ impl Package {
             .any(|(inner, _)| fs::symlink_metadata(dst.join(inner)).is_ok())
     }
 
-    /// Remove a strictly verified global package directory without recursive deletion.
-    pub(super) fn remove_verified_dir(&self, root: &Path) -> Result<(), String> {
-        if !self.verify_strict_dir(root)? {
-            return Ok(());
-        }
-        for (rel, _) in self.files() {
-            fs::remove_file(root.join(rel))
-                .map_err(|e| format!("清理 {} 失败：{e}", root.join(rel).display()))?;
-        }
-        fs::remove_dir(root.join("assets"))
-            .map_err(|e| format!("清理 {} 失败：{e}", root.join("assets").display()))?;
-        fs::remove_dir(root).map_err(|e| format!("清理 {} 失败：{e}", root.display()))
+    /// Remove a verified managed global package directory and its sibling marker.
+    pub(super) fn remove_managed_dir(&self, root: &Path, marker: &Path) -> Result<(), String> {
+        remove_bundle(root, marker)
     }
 
     /// Materialize the four rendered files into an isolated staging directory for
@@ -179,6 +169,51 @@ impl Package {
         }
         Ok(StagedPackage { dir })
     }
+}
+
+fn unmarked_aigit_agy(actual: &BTreeMap<String, Vec<u8>>) -> bool {
+    let plugin_ok = actual
+        .get("plugin.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .is_some_and(|v| v["name"] == PLUGIN_NAME);
+    let hooks_ok = actual
+        .get("hooks.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .is_some_and(|v| is_aigit_agy_hooks(&v));
+    let readme_ok = actual
+        .get("README.md")
+        .is_some_and(|b| b == TEMPLATE_README);
+    let logo_ok = actual
+        .get("assets/logo.svg")
+        .is_some_and(|b| b == TEMPLATE_LOGO);
+    plugin_ok && hooks_ok && readme_ok && logo_ok
+}
+
+fn is_aigit_agy_hooks(doc: &Value) -> bool {
+    let Some(top) = doc.as_object() else {
+        return false;
+    };
+    if top.len() != 1 {
+        return false;
+    }
+    let Some(group) = top.get("aigit").and_then(Value::as_object) else {
+        return false;
+    };
+    !group.is_empty()
+        && group.values().all(|arr| {
+            arr.as_array().is_some_and(|entries| {
+                entries.len() == 1
+                    && (entries[0]["command"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("aigit-agent"))
+                        || entries[0]["hooks"].as_array().is_some_and(|cmds| {
+                            cmds.len() == 1
+                                && cmds[0]["command"]
+                                    .as_str()
+                                    .is_some_and(|c| c.contains("aigit-agent"))
+                        }))
+            })
+        })
 }
 
 pub(super) struct StagedPackage {
@@ -234,30 +269,6 @@ pub(super) fn real_dir_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn only_entries(dir: &Path, expected: &[&str]) -> Result<(), String> {
-    let problem = || {
-        format!(
-            "agy 全局插件目录含旧版、软链接或额外文件，保留 {}，请核对后清理",
-            dir.display()
-        )
-    };
-    if !real_dir_exists(dir)? {
-        return Err(problem());
-    }
-    let mut count = 0usize;
-    for entry in fs::read_dir(dir).map_err(|_| problem())? {
-        let entry = entry.map_err(|_| problem())?;
-        if !expected.iter().any(|name| entry.file_name() == *name) {
-            return Err(problem());
-        }
-        count += 1;
-    }
-    if count != expected.len() {
-        return Err(problem());
-    }
-    Ok(())
-}
-
 /// Reject standalone `hooks.json` files outside our plugin directory that also
 /// invoke `aigit-agent` or `aigit-agent-agy`, so each lifecycle event keeps one entry.
 pub(super) fn check_no_standalone_hooks(paths: &[PathBuf]) -> Result<(), String> {
@@ -272,16 +283,4 @@ pub(super) fn check_no_standalone_hooks(paths: &[PathBuf]) -> Result<(), String>
         }
     }
     Ok(())
-}
-
-/// Regular `hooks.json` (not a symlink) that differs from our rendered package
-/// and already references `aigit-agent` (e.g. an unmanaged legacy or manual install).
-pub(super) fn is_unowned_aigit_hooks(path: &Path, expected_hooks: &[u8]) -> bool {
-    if !is_regular_file(path) {
-        return false;
-    }
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    bytes != expected_hooks && String::from_utf8_lossy(&bytes).contains("aigit-agent")
 }

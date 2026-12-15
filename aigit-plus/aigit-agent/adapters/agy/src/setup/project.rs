@@ -1,20 +1,20 @@
 //! Project-level Antigravity (`agy`) plugin setup (`.agents/plugins/aigit-agent/`).
 //!
 //! Preserves extra user files and pre-existing identical files without claiming them;
-//! backs up untracked unowned differing files/symlinks; refuses symlinks on parent
-//! directories, git-tracked conflicts, duplicate standalone `hooks.json`, and
-//! unmanaged legacy/manual `hooks.json` mentioning `aigit-agent`.
+//! safely backs up untracked unowned differing files (including legacy `hooks.json`)
+//! to `<data>/setup/backup/`; refuses symlinks on parent directories, git-tracked
+//! conflicts, and duplicate standalone `hooks.json`.
 
 use super::global;
 use super::package::{
     PLUGIN_NAME, PROJECT_REL, PROJECT_REL_PATTERN, Package, check_no_standalone_hooks, inner_rel,
-    is_unowned_aigit_hooks, same_regular_file, target_rel,
+    same_regular_file, target_rel,
 };
-use aigit_host_kit::setup::{Op, Report, Request};
-use aigit_plugin_kit::git::Git;
+use aigit_host_kit::setup::{
+    Op, Report, Request, SetupError, backup_unowned, baseline_owned, is_setup_owned,
+    refresh_owned_under, removable_owned, tracked_under, update_exclude_root, walk_host_files,
+};
 use aigit_plugin_kit::owned::parents_real;
-use aigit_setup::hosts::Host;
-use aigit_setup::{exclude, owned};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,7 @@ impl DirInspection {
     }
 }
 
-pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, String> {
+pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, SetupError> {
     let remove = request.removing();
     let global = if !remove {
         global::probe_for_project(package, request.dirs.first().map(PathBuf::as_path))?
@@ -67,7 +67,7 @@ pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, St
         global::ProjectGlobalProbe { installed: false }
     };
     if request.dirs.is_empty() {
-        return handle_empty_dirs(request, global.installed);
+        return handle_empty_dirs(request, global.installed).map_err(SetupError::preflight);
     }
 
     let before = inspect_all(request, package, remove)?;
@@ -95,7 +95,8 @@ pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, St
             &mut changed,
             &mut message,
             &mut notices,
-        )?
+        )
+        .map_err(SetupError::after_write)?
     } else {
         before
     };
@@ -176,21 +177,10 @@ fn inspect_dir(dir: &Path, package: &Package, op: &Op) -> Result<DirInspection, 
             .iter()
             .find_map(|(inner, _)| check_target(dir, &target_rel(inner)).err())
     };
-    if real && !removing {
-        let hooks_rel = target_rel("hooks.json");
-        if !owned::is_owned(dir, &hooks_rel)
-            && is_unowned_aigit_hooks(&dst.join("hooks.json"), package.hooks_bytes())
-        {
-            return Err(format!(
-                "{}：检测到不受本程序管理的 {hooks_rel}（含旧入口或外部配置），保留原文件不自动接管；请核对后手动清理",
-                dir.display()
-            ));
-        }
-    }
     let project_complete = real && target_error.is_none() && package.matches_project_dir(dir, &dst);
     let project_partial = real && !project_complete && package.any_project_slot_occupied(&dst);
     let tracked = if real && (project_partial || matches!(op, Op::RemovePlan | Op::Remove)) {
-        Some(owned::tracked_under(dir, PROJECT_REL).map_err(|e| e.message)?)
+        Some(tracked_under(dir, PROJECT_REL).map_err(|e| e.message)?)
     } else {
         None
     };
@@ -204,9 +194,9 @@ fn inspect_dir(dir: &Path, package: &Package, op: &Op) -> Result<DirInspection, 
     let has_removable = if let Some(ref tracked) = tracked
         && real
     {
-        owned::host_files(dir, Host::Agy)
+        walk_host_files(dir, PROJECT_REL_PATTERN)
             .iter()
-            .any(|rel| owned::removable(dir, rel, tracked))
+            .any(|rel| removable_owned(dir, rel, tracked))
     } else {
         false
     };
@@ -227,7 +217,7 @@ fn find_tracked_conflict(
     for (inner, expected) in package.files() {
         let rel = target_rel(inner);
         if tracked.contains(&rel)
-            && !owned::is_owned(dir, &rel)
+            && !is_setup_owned(dir, &rel)
             && !same_regular_file(&dir.join(&rel), expected)
         {
             return Some(format!(
@@ -252,7 +242,8 @@ fn apply_writes(
         .iter()
         .any(|s| s.project_complete || s.project_partial);
     let protect = !remove && (needs_install || any_project_present);
-    let ignored = protect && adjust_ignore(&request.dirs[0], true, message)?;
+    let mut ignored = protect && adjust_ignore(&request.dirs[0], true, message)?;
+    let mut any_backup = false;
 
     for (idx, dir) in request.dirs.iter().enumerate() {
         if remove {
@@ -265,10 +256,16 @@ fn apply_writes(
             let (wrote, backup_note) = sync_project(package, dir)?;
             changed[idx] = wrote;
             if let Some(note) = backup_note {
+                any_backup = true;
                 notices.push(note);
             }
-        } else {
-            owned::refresh(dir).map_err(|e| e.message)?;
+        }
+    }
+    if protect && any_backup && !ignored {
+        let mut retry_msg = String::from("Antigravity");
+        if adjust_ignore(&request.dirs[0], true, &mut retry_msg)? {
+            ignored = true;
+            *message = retry_msg;
         }
     }
     if ignored || remove && adjust_ignore(&request.dirs[0], false, message)? {
@@ -326,8 +323,8 @@ fn sync_project(package: &Package, repo_root: &Path) -> Result<(bool, Option<Str
     for rel in &targets {
         check_target(repo_root, rel)?;
     }
-    let tracked = owned::tracked_under(repo_root, PROJECT_REL).map_err(|e| e.message)?;
-    let mut base = owned::baseline(repo_root, &targets).map_err(|e| e.message)?;
+    let tracked = tracked_under(repo_root, PROJECT_REL).map_err(|e| e.message)?;
+    let mut base = baseline_owned(repo_root, &targets).map_err(|e| e.message)?;
     let mut backups = Vec::new();
     for (inner, expected) in &files {
         let rel = target_rel(inner);
@@ -343,7 +340,7 @@ fn sync_project(package: &Package, repo_root: &Path) -> Result<(bool, Option<Str
                 "{rel} 已被 git 跟踪且内容和插件包不同，不覆盖；请先处理这个文件"
             ));
         }
-        backups.push(owned::backup(repo_root, &rel).map_err(|e| e.message)?);
+        backups.push(backup_unowned(repo_root, &rel).map_err(|e| e.message)?);
         base.vacated(&rel);
     }
     let mut wrote = !backups.is_empty();
@@ -393,16 +390,16 @@ fn remove_project(repo_root: &Path) -> Result<ProjectRemoval, String> {
         out.kept.push(PROJECT_REL.to_string());
         return Ok(out);
     }
-    let tracked = owned::tracked_under(repo_root, PROJECT_REL).map_err(|e| e.message)?;
-    for rel in owned::host_files(repo_root, Host::Agy) {
-        if owned::removable(repo_root, &rel, &tracked) {
+    let tracked = tracked_under(repo_root, PROJECT_REL).map_err(|e| e.message)?;
+    for rel in walk_host_files(repo_root, PROJECT_REL_PATTERN) {
+        if removable_owned(repo_root, &rel, &tracked) {
             fs::remove_file(repo_root.join(&rel)).map_err(|e| format!("删除 {rel} 失败：{e}"))?;
             out.changed = true;
         } else {
             out.kept.push(rel);
         }
     }
-    owned::refresh(repo_root).map_err(|e| e.message)?;
+    refresh_owned_under(repo_root, PROJECT_REL_PATTERN).map_err(|e| e.message)?;
     remove_empty_tree(&dst);
     let mut dir = dst;
     while dir != repo_root && is_dir_empty(&dir) && fs::remove_dir(&dir).is_ok() {
@@ -434,16 +431,8 @@ fn is_dir_empty(dir: &Path) -> bool {
 }
 
 fn adjust_ignore(dir: &Path, enable: bool, message: &mut String) -> Result<bool, String> {
-    let git = Git::discover(dir, false).map_err(|e| e.message)?;
-    let (changed, plan) = exclude::apply_with_roots(&git, Some(dir), |mut roots| {
-        roots.retain(|root| root != PROJECT_REL_PATTERN);
-        if enable {
-            roots.push(PROJECT_REL_PATTERN.into());
-        }
-        roots
-    })
-    .map_err(|e| e.message)?;
-    if let Some(note) = plan.note() {
+    let (changed, note) = update_exclude_root(dir, PROJECT_REL_PATTERN, enable)?;
+    if let Some(note) = note {
         *message = note;
     }
     Ok(changed)

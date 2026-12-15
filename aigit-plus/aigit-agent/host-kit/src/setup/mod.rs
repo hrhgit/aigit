@@ -1,13 +1,31 @@
-//! Adapter side of the v1 batch setup protocol.
+//! Adapter side of the v1 batch setup protocol and shared setup primitives.
+
+mod bundle;
+mod exclude;
+mod owned;
+
+pub use bundle::{
+    BundleState, dir_matches_marker, inspect_bundle, read_bundle_tree, remove_bundle,
+    remove_marker, write_bundle, write_marker,
+};
+pub use exclude::{
+    EXCLUDE_END, EXCLUDE_REL, EXCLUDE_START, ensure_exclude_safe, exclude_test_pause,
+    update_exclude_root,
+};
+pub use owned::{
+    Baseline, SETUP_OWNER, backup_unowned, baseline_owned, is_setup_owned, refresh_owned_under,
+    removable_owned, revoke_owned, tracked_under, walk_host_files,
+};
 
 use crate::contract::{CONTRACT_VERSION, Host};
 use crate::frame;
-use aigit_plugin_kit::{fsutil, git, platform};
+use aigit_plugin_kit::{aigit, fsutil, git, platform};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{self, BufRead};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -39,7 +57,9 @@ pub struct Request {
 }
 
 // v1 requires strings. Serde also accepts {"install":null} for a unit variant.
-fn string_variant<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T, D::Error> {
+fn string_variant<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> std::result::Result<T, D::Error> {
     use serde::de::IntoDeserializer;
     T::deserialize(String::deserialize(input)?.into_deserializer())
 }
@@ -48,11 +68,9 @@ impl Request {
     pub fn global(&self) -> bool {
         self.scope == Scope::Global
     }
-
     pub fn removing(&self) -> bool {
         matches!(self.op, Op::RemovePlan | Op::Remove)
     }
-
     pub fn writes(&self) -> bool {
         matches!(self.op, Op::Install | Op::Remove)
     }
@@ -65,8 +83,42 @@ pub struct Report {
     pub notices: Vec<Notice>,
 }
 
-/// A host-specific action or manual step surfaced through the generic setup
-/// report. The installer renders the message without a host-specific branch.
+/// Adapter setup failure carrying whether state mutation had already begun.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupError {
+    pub message: String,
+    pub written: bool,
+}
+
+impl SetupError {
+    pub fn preflight(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            written: false,
+        }
+    }
+
+    pub fn after_write(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            written: true,
+        }
+    }
+}
+
+impl From<String> for SetupError {
+    fn from(message: String) -> Self {
+        Self::preflight(message)
+    }
+}
+
+impl From<&str> for SetupError {
+    fn from(message: &str) -> Self {
+        Self::preflight(message)
+    }
+}
+
+/// Host-specific manual action surfaced through the generic setup report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     pub code: String,
@@ -80,7 +132,6 @@ impl Notice {
             message: message.into(),
         }
     }
-
     pub fn is_valid(&self) -> bool {
         !self.code.trim().is_empty() && !self.message.trim().is_empty()
     }
@@ -91,7 +142,7 @@ fn read_request(
     id: &str,
     label: &str,
     scopes: &[Scope],
-) -> Result<Request, String> {
+) -> std::result::Result<Request, String> {
     let request: Request = frame::read_line(input, &format!("读取 {label} setup 请求"))?;
     if !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
         return Err("setup 只接受一行请求".into());
@@ -105,7 +156,6 @@ fn read_request(
             Scope::Global => format!("{label} 不支持全局装卸"),
         });
     }
-    // Compare the exact invoked path, including any registration symlink.
     let program = platform::invoked_exe().map_err(|e| e.to_string())?;
     if !program.is_absolute() || program.to_str() != Some(&request.program) {
         return Err("program 必须是调用本宿主的绝对路径".into());
@@ -133,16 +183,16 @@ fn read_request(
 }
 
 /// Validate the whole batch before the adapter can inspect or modify native files.
-/// The same scope declaration gates requests and accompanies successful replies.
 pub fn run(
     host: &dyn Host,
     label: &str,
     scopes: &[Scope],
-    execute: fn(&Request) -> Result<Report, String>,
-) -> Result<i32, String> {
+    execute: fn(&Request) -> std::result::Result<Report, SetupError>,
+) -> std::result::Result<i32, String> {
     let id = host.name();
     let result = read_request(&mut io::stdin().lock(), id, label, scopes)
-        .and_then(|request| execute(&request));
+        .map_err(SetupError::preflight)
+        .and_then(|req| execute(&req));
     let code = i32::from(result.is_err());
     let response = match result {
         Ok(report) => {
@@ -154,12 +204,64 @@ pub fn run(
                 "wake": {"can_wake": wake.can_wake, "checks_idle": wake.checks_idle}
             })
         }
-        Err(message) => json!({
-            "version": CONTRACT_VERSION, "id": id, "ok": false, "message": message, "items": []
+        Err(err) => json!({
+            "version": CONTRACT_VERSION, "id": id, "ok": false,
+            "written": err.written, "message": err.message, "items": []
         }),
     };
     frame::send(&mut io::stdout().lock(), &response)?;
     Ok(code)
+}
+
+pub struct HostOut {
+    pub success: bool,
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn run_host_cmd(
+    program: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> std::result::Result<HostOut, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in git::LOCATION_VARS.iter().chain(aigit::HOOK_ENV_VARS.iter()) {
+        cmd.env_remove(var);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法运行 {}：{e}", program.display()))?;
+    Ok(HostOut {
+        success: out.status.success(),
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+pub fn format_host_failure(host: &str, action: &str, out: &HostOut) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(out.stdout.trim())
+        && let Some(msg) = v["message"]
+            .as_str()
+            .or_else(|| v["error"].as_str())
+            .filter(|s| !s.trim().is_empty())
+    {
+        return format!("{host} {action} 失败：{}", msg.trim());
+    }
+    let detail = if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else if !out.stdout.trim().is_empty() {
+        out.stdout.trim()
+    } else {
+        return format!("{host} {action} 失败（退出码 {}）", out.code);
+    };
+    format!("{host} {action} 失败：{detail}")
 }
 
 #[cfg(test)]

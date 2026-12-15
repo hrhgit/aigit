@@ -153,7 +153,7 @@ fn post_wait_status_releases_lock_for_concurrent_tell_and_retains_note() {
     let said = Scene::said(&reply);
     assert!(said.contains("plain rejection without paths"), "{reply}");
     assert!(said.contains("arrived during post-wait status"), "{reply}");
-    assert_eq!(status_calls(&scene.root), 2);
+    assert_eq!(status_calls(&scene.root), 1);
 
     let state = scene.state("a");
     let land_failed = state["inbox"]["notes"]
@@ -230,7 +230,7 @@ fn stale_post_wait_status_preserves_land_env_when_new_session_starts_during_stat
     assert!(out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("落地因环境故障被拒"), "{stderr}");
-    assert_eq!(status_calls(&scene.root), 2);
+    assert_eq!(status_calls(&scene.root), 1);
 
     let state = scene.state("a");
     assert_eq!(state["session"]["id"], "s2", "{state}");
@@ -288,7 +288,7 @@ fn stale_post_wait_status_does_not_overwrite_concurrent_on_event_main_and_confli
     release_barrier(stream);
     let out = child.wait_with_output().unwrap();
     let _ = assert_ok_stop(&out);
-    assert_eq!(status_calls(&scene.root), 2);
+    assert_eq!(status_calls(&scene.root), 1);
 
     let state_a = scene.state("a");
     assert_eq!(state_a["repo"]["main"], main_after_b, "{state_a}");

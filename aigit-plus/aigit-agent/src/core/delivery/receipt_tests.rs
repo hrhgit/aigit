@@ -53,40 +53,18 @@ fn edit(s: &mut DirState, carry: Carry<'_>) -> Reply {
     say(s, carry, &event(), MAIN, &["f.txt".into()], Wait::default)
 }
 
-/// What `Receipt::confirm` does to each note it finds, in memory.
-fn confirm_all(s: &mut DirState, ticket: &Ticket) {
-    let session_gen = s.session.session_gen;
-    for w in &mut s.inbox.notes {
-        if let Some(p) = w.pending.take_if(|p| p.id == ticket.id) {
-            assert!(p.can_confirm(w, session_gen));
-            w.apply_delivered(&p.told, p.whole, 1);
-        }
-    }
-    s.tidy();
-}
-
 #[test]
-fn merged_peer_notes_wait_for_the_receipt_and_are_not_said_twice_in_flight() {
+fn merged_peer_notes_settle_immediately_without_write_receipt() {
     let mut s = DirState::fresh("/wt/me");
     s.put(peer("11111111aaaa", "/wt/a"), false);
     s.put(peer("22222222bbbb", "/wt/b"), false);
     let ticket = Ticket::new();
     let got = edit(&mut s, loud(Some(&ticket)));
     assert!(matches!(&got, Reply::Context { text } if text.contains("a、b")));
-    for w in &s.inbox.notes {
-        assert!(!w.finished() && w.due == ["f.txt"], "{w:?}");
-        assert_eq!(
-            w.pending.as_ref().map(|p| p.told.clone()),
-            Some(vec!["f.txt".to_string()])
-        );
-    }
-    assert_eq!(ticket.marked.borrow().len(), 2);
-    let other = Ticket::new();
-    assert_eq!(edit(&mut s, loud(Some(&other))), Reply::Nothing);
-    confirm_all(&mut s, &ticket);
+    assert!(ticket.marked.borrow().is_empty());
     for w in &s.inbox.notes {
         assert!(
-            w.told == ["f.txt"] && w.due.is_empty() && w.said.is_some(),
+            w.pending.is_none() && w.told == ["f.txt"] && w.due.is_empty() && w.said.is_some(),
             "{w:?}"
         );
     }
@@ -97,7 +75,7 @@ fn merged_peer_notes_wait_for_the_receipt_and_are_not_said_twice_in_flight() {
 fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
     let mut s = DirState::fresh("/w");
     s.put(
-        Note::new(CORE, "k", false, vec!["f.txt".into()], "话".into()),
+        Note::new(CORE, "k", true, vec!["f.txt".into()], "话".into()),
         false,
     );
     let ticket = Ticket::new();
@@ -114,7 +92,7 @@ fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
     // Said again from `due`, now directly.
     let again = say(&mut s, loud(None), &event(), MAIN, &[], Wait::default);
     assert!(matches!(&again, Reply::Context { text } if text.contains("话")));
-    // Said in full: a finished core note is tidied away.
+    // Said in full: a finished core todo is tidied away.
     assert!(s.note(CORE, "k").is_none(), "{:?}", s.inbox.notes);
 }
 
@@ -143,15 +121,24 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
     let mut w = peer("11111111aaaa", "/wt/a");
     w.paths = vec!["f.txt".into(), "g.txt".into()];
     s.put(w, false);
+    let note = &mut s.inbox.notes[0];
+    note.due = vec!["f.txt".into()];
+    let fp = fingerprint(note);
+    note.pending = Some(Pending {
+        id: "legacy".into(),
+        pid: std::process::id(),
+        until: now().saturating_add(IN_FLIGHT_SECS),
+        session_gen: 0,
+        of: fp,
+        told: vec!["f.txt".into()],
+        whole: false,
+    });
 
-    // Control: live external receipt keeps f.txt in flight and blocks duplicate delivery.
-    let ticket = Ticket::new();
-    let got = edit(&mut s, loud(Some(&ticket)));
-    assert!(matches!(&got, Reply::Context { text } if text.contains("f.txt")));
+    // Control: live legacy receipt blocks duplicate delivery until expired.
     assert!(s.inbox.notes[0].in_flight(0, now()));
     assert_eq!(edit(&mut s, loud(None)), Reply::Nothing);
 
-    // Simulate expired receipt, then native delivery of f.txt while g.txt remains untold.
+    // Simulate expired receipt, then delivery of f.txt while g.txt remains untold.
     s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
     let native = edit(&mut s, loud(None));
     assert!(matches!(&native, Reply::Context { text } if text.contains("f.txt")));
@@ -160,7 +147,7 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
     assert!(note.due.is_empty());
     assert!(
         note.pending.is_none(),
-        "native peer delivery must clear expired pending receipt: {note:?}"
+        "peer delivery must clear expired pending receipt: {note:?}"
     );
     // Remaining file g.txt still delivers normally.
     let next = say(
@@ -333,7 +320,7 @@ fn say_visitor_respects_live_receipt_and_ignores_stale_session_gen() {
     let mut s = DirState::fresh("/w");
     s.session.session_gen = 1;
     s.put(
-        Note::new(TELL, "k", false, vec!["f.txt".into()], "注意 f".into()),
+        Note::new(TELL, "k", true, vec!["f.txt".into()], "注意 f".into()),
         false,
     );
     let ticket = Ticket::new();

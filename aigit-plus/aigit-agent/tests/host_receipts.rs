@@ -111,18 +111,37 @@ fn turn_end(scene: &Scene, session: &str) -> HookInput {
     stop
 }
 
-/// A note on f.txt, and a reply carrying it with its receipt.
+/// A todo on f.txt, and a reply carrying it with its receipt.
 fn note_out(scene: &Scene, label: &str) -> Receipt {
     start(scene, "s1");
     edit(scene, 0, "f.txt", ReplyCapabilities::default());
     tell(
         scene,
         "a",
-        &["--key", "k", "--text", label, "--path", "f.txt"],
+        &["--key", "k", "--todo", "--text", label, "--path", "f.txt"],
     );
     let (reply, receipt) = edit(scene, 1, "f.txt", CTX);
     assert!(text(&reply).contains(label), "{reply:?}");
-    receipt.expect("a reply carrying a note has a receipt")
+    receipt.expect("a reply carrying a todo has a receipt")
+}
+
+#[test]
+fn non_todo_note_settles_in_single_lock_without_receipt() {
+    let scene = Scene::new("receipt-info-one-lock", &["a"]);
+    start(&scene, "s1");
+    edit(&scene, 0, "f.txt", ReplyCapabilities::default());
+    tell(
+        &scene,
+        "a",
+        &["--key", "info", "--text", "普通附注", "--path", "f.txt"],
+    );
+    let (reply, receipt) = edit(&scene, 1, "f.txt", CTX);
+    assert!(text(&reply).contains("普通附注"), "{reply:?}");
+    assert!(
+        receipt.is_none(),
+        "non-todo informational notes settle immediately in 1 lock"
+    );
+    assert!(held(&scene, "info").is_none());
 }
 
 #[test]
@@ -162,7 +181,7 @@ fn a_note_told_again_or_rebuilt_before_the_receipt_is_said_again() {
     tell(
         &scene,
         "a",
-        &["--key", "k", "--text", "新话", "--path", "f.txt"],
+        &["--key", "k", "--todo", "--text", "新话", "--path", "f.txt"],
     );
     assert_eq!(
         receipt.confirm(),
@@ -180,7 +199,7 @@ fn a_note_told_again_or_rebuilt_before_the_receipt_is_said_again() {
     tell(
         &scene,
         "a",
-        &["--key", "k", "--text", "新话", "--path", "f.txt"],
+        &["--key", "k", "--todo", "--text", "新话", "--path", "f.txt"],
     );
     assert_eq!(receipt.expect("receipt").confirm(), Ok(false));
     assert_eq!(
@@ -261,19 +280,21 @@ fn external_input_is_checked_before_deciding() {
 }
 
 #[test]
-fn broken_native_stdout_keeps_the_note_for_the_next_hook() {
+fn broken_native_stdout_keeps_the_todo_for_the_next_hook() {
     for host in ["claude", "codex"] {
         let scene = Scene::new(&format!("native-pipe-{host}"), &["a"]);
         scene.host_reply(host, &common::base(&scene.dir("a"), "sa", "SessionStart"));
         tell(
             &scene,
             "a",
-            &["--key", "k", "--text", "retry-me", "--path", "f.txt"],
+            &[
+                "--key", "k", "--todo", "--text", "retry-me", "--path", "f.txt",
+            ],
         );
         let path = scene.write("a", "f.txt", "one edit\n");
         let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
         repro::broken_stdout(&scene, host, "PostToolUse", &payload);
-        let note = held(&scene, "k").expect("a failed write must not consume the note");
+        let note = held(&scene, "k").expect("a failed write must not consume the todo");
         assert_eq!(note["sent"], false, "{note}");
         let before = scene.status("a")["status"]["version"]["commit"].clone();
         assert!(before.is_string());

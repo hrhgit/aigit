@@ -66,10 +66,20 @@ impl Place {
     /// `wake-token`, `install`, `on-event`): also recognizes being inside the
     /// `.git` common directory directly without spawning `git rev-parse`.
     pub fn locate_repo(cwd: &Path) -> Option<Place> {
+        Self::locate_repo_with_env(cwd, true)
+    }
+
+    /// Like [`Self::locate_repo`], targeting an explicit directory `dir` while
+    /// ignoring ambient `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR` variables.
+    pub fn locate_repo_at(dir: &Path) -> Option<Place> {
+        Self::locate_repo_with_env(dir, false)
+    }
+
+    fn locate_repo_with_env(cwd: &Path, keep_env: bool) -> Option<Place> {
         if !cwd.is_dir() {
             return None;
         }
-        let dirs = kit_git::discover_dirs(cwd, true).ok()?;
+        let dirs = kit_git::discover_dirs(cwd, keep_env).ok()?;
         let data_dir = resolve_data(&dirs.common_dir)?;
         let (root, has_worktree) = match dirs.worktree {
             Some(wt) => (wt, true),
@@ -144,6 +154,14 @@ impl Place {
     /// The center's data directory (`<common>/aigit`).
     pub fn data(&self) -> PathBuf {
         self.data_dir.clone()
+    }
+
+    /// Persistent work-directory identity stored locally at `<gitdir>/aigit-dir-id`.
+    pub fn dir_id(&self) -> Option<String> {
+        std::fs::read_to_string(self.gitdir.join("aigit-dir-id"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     /// Whether git has an in-progress operation in this worktree (shared 7-item

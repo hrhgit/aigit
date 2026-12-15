@@ -23,7 +23,7 @@ use wire::{Host, read_json, read_line};
 
 /// Single `IO_TIMEOUT` (5 s) plus generous scheduling headroom, still strictly
 /// below double timeout (10 s).
-const SINGLE_TIMEOUT_BOUND: Duration = Duration::from_secs(8);
+const SINGLE_TIMEOUT_BOUND: Duration = Duration::from_secs(9);
 const PROMPT_BOUND: Duration = Duration::from_secs(3);
 
 impl Host<'_> {

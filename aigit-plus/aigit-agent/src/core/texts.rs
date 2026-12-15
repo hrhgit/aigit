@@ -127,7 +127,7 @@ pub fn reverted_landing(title: &str, reason: &str, paths: &[String], landing: &s
         title.trim()
     };
     let reason = reason.trim();
-    let explanation = if reason.is_empty() || reason == format!("撤回：{title}") {
+    let explanation = if reason.is_empty() {
         String::new()
     } else {
         format!("：{}", quoted(reason))

@@ -100,13 +100,14 @@ fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
         "tool_input": {"command": "cargo test"},
     });
     let cold = gits_of_hook(&scene, "trace-pre-bash-cold", "PreToolUse", &pre_bash);
-    assert!(
-        cold.len() <= 1 && cold.iter().all(|g| g == "config"),
-        "cold PreToolUse Bash may run at most 1 git config to warm config-cache.json, got {cold:?}"
+    assert_eq!(
+        cold,
+        vec!["config"],
+        "cold PreToolUse Bash must warm BOTH config and host registry in 1 single git config call, got {cold:?}"
     );
     assert!(
         gits_of_hook(&scene, "trace-pre-bash-warm", "PreToolUse", &pre_bash).is_empty(),
-        "warm PreToolUse Bash must hit config-cache.json with zero git"
+        "warm PreToolUse Bash must hit config-cache.json with zero git (including host-registry)"
     );
 }
 
@@ -160,4 +161,90 @@ fn turn_end_uses_queue_wait_and_skips_redundant_entry_queries() {
         .filter(|l| l.contains("\"op\":\"entry\"") || l.contains("\"op\":\"events\""))
         .count();
     assert_eq!(entry_queries, 0, "got:\n{logged}");
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_hook_runs_in_process_and_honors_explicit_base_override() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scene = Scene::new("inproc-fastpath", &["a"]);
+    let isolated = scene.root.join("solo-bin");
+    fs::create_dir_all(&isolated).unwrap();
+    let solo_claude = isolated.join("aigit-agent-claude");
+    fs::copy(crate::common::claude_bin(), &solo_claude).unwrap();
+    // Register the standalone copy in a directory containing NO `aigit-agent`
+    // sibling binary: hooks still succeed completely in-process (0 child base).
+    scene.config(
+        "aigit-agent.host.claude.path",
+        solo_claude.to_str().unwrap(),
+    );
+
+    let run_hook = |event: &str, payload: &Value, base_override: Option<&Path>| {
+        let mut cmd = Command::new(&solo_claude);
+        cmd.args(["hook", event])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        scene.env(&mut cmd);
+        cmd.env_remove("AIGIT_AGENT_BIN");
+        if let Some(base) = base_override {
+            cmd.env("AIGIT_AGENT_BIN", base);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let start = json!({
+        "session_id": "s1",
+        "cwd": scene.dir("a"),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    });
+    let out = run_hook("SessionStart", &start, None);
+    assert!(out.status.success(), "{out:?}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "expected opening context from in-process bundled hook: {reply}"
+    );
+
+    let file = scene.write("a", "src/lib.rs", "pub fn inproc() -> u32 { 7 }\n");
+    let edit = post_tool(&scene.dir("a"), "s1", "Edit", json!({"file_path": file}));
+    let out = run_hook("PostToolUse", &edit, None);
+    assert!(out.status.success(), "{out:?}");
+    let status = scene.agent(&scene.dir("a"), &["status", "--json"]);
+    assert_eq!(status["dirs"][0]["session"], "s1", "{status}");
+
+    // Setting AIGIT_AGENT_BIN to a non-sibling binary still falls back to v1 wire.
+    let marker = scene.root.join("wire-called");
+    let wrapper = scene.root.join("custom-base");
+    let real_agent = bin_dir().join("aigit-agent");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        marker.display(),
+        real_agent.display(),
+    );
+    fs::write(&wrapper, script).unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    let read = post_tool(&scene.dir("a"), "s1", "Read", json!({"file_path": file}));
+    let out = run_hook("PostToolUse", &read, Some(&wrapper));
+    assert!(out.status.success(), "{out:?}");
+    let logged = fs::read_to_string(&marker).unwrap_or_default();
+    assert!(
+        logged.contains("host hook claude "),
+        "non-sibling AIGIT_AGENT_BIN must route over v1 wire: {logged:?}"
+    );
 }

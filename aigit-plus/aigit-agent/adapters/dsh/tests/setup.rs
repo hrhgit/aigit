@@ -381,3 +381,39 @@ fn setup_uses_configured_profiles_and_rejects_invalid_names() {
     );
     assert!(sandbox.calls().is_empty());
 }
+
+#[test]
+fn readonly_preview_never_creates_dsh_home_and_program_upgrade_self_updates() {
+    let sandbox = Sandbox::new();
+    assert!(!sandbox.home.exists());
+    for op in ["plan", "check", "remove_plan"] {
+        let res = sandbox.send(op, true);
+        assert_eq!(res["items"][0]["installed"], false, "{op}: {res}");
+        assert!(
+            !sandbox.home.exists(),
+            "{op} must stay strictly read-only and not create DSH_HOME"
+        );
+    }
+
+    assert_eq!(sandbox.send("install", true)["items"][0]["installed"], true);
+
+    // Switching adapter binary path must self-upgrade cleanly and allow removal.
+    let v2 = sandbox.program.with_file_name("aigit-agent-dsh-v2");
+    std::os::unix::fs::symlink(BIN, &v2).unwrap();
+    let mut moved = sandbox;
+    moved.program = v2.clone();
+    let chk = moved.send("check", true);
+    assert_eq!(chk["items"][0]["installed"], false, "{chk}");
+    let up = moved.send("install", true);
+    assert_eq!(up["items"][0]["installed"], true, "{up}");
+    assert_eq!(up["items"][0]["changed"], true, "{up}");
+    let patch =
+        fs::read_to_string(moved.home.join("aigit-agent-dsh/bundle/cordis.patch.yml")).unwrap();
+    assert!(
+        patch.contains(&serde_json::to_string(&v2.display().to_string()).unwrap()),
+        "{patch}"
+    );
+    let rm = moved.send("remove", true);
+    assert_eq!(rm["items"][0]["installed"], false, "{rm}");
+    assert_eq!(rm["items"][0]["changed"], true, "{rm}");
+}

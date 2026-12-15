@@ -55,7 +55,7 @@ fn rejected_prepared(
             kind: "land".into(),
             state: "rejected".into(),
             version: version.into(),
-            reason: "hook".into(),
+            reason_code: "hook".into(),
             main_at: Some(main.into()),
             detail,
             ..QueueEntry::default()
@@ -176,7 +176,7 @@ fn reconcile_after_wait_releases_lock_and_discards_stale_snapshot_after_session_
  {
     let (root, place, dir) = make_fake_place("stale-switch-v2");
     let data = place.data();
-    let state_path = seed_state(&place, &dir, |st| {
+    let _state_path = seed_state(&place, &dir, |st| {
         st.session.id = Some("s1".into());
         st.session.hook_seq = 5;
         st.repo.change = Some("c1".into());
@@ -193,15 +193,16 @@ fn reconcile_after_wait_releases_lock_and_discards_stale_snapshot_after_session_
         entry: 7,
         snap_session: &Some("s1".into()),
         snap_seq: 5,
+        snap_main: Some("m1"),
+        snap_stir_seq: 0,
     };
 
     let res = std::thread::scope(|s| {
         let dir_ref = &dir;
-        let state_path_ref = &state_path;
         let target_ref = &target;
         let calls_ref = &calls;
         let waiter = s.spawn(move || {
-            reconcile_after_wait(&place, dir_ref, state_path_ref, target_ref, || {
+            reconcile_after_wait(&place, dir_ref, target_ref, || {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
                 let _ = entered_tx.send(());
                 release_rx
@@ -240,7 +241,7 @@ fn reconcile_after_wait_releases_lock_and_discards_stale_snapshot_after_session_
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "stale turn after version advance must not retry"
+        "stale turn after version advance must fetch once"
     );
     let after = state::lock(&data, &dir).unwrap();
     assert_eq!(after.state.session.id.as_deref(), Some("s2"));
@@ -253,10 +254,10 @@ fn reconcile_after_wait_releases_lock_and_discards_stale_snapshot_after_session_
 }
 
 #[test]
-fn reconcile_after_wait_retries_when_on_event_or_tell_updates_state_during_fetch() {
-    let (root, place, dir) = make_fake_place("retry-on-event");
+fn reconcile_after_wait_merges_without_retry_when_on_event_and_tell_update_during_fetch() {
+    let (root, place, dir) = make_fake_place("merge-on-event");
     let data = place.data();
-    let state_path = seed_state(&place, &dir, |st| {
+    let _state_path = seed_state(&place, &dir, |st| {
         st.session.id = Some("s1".into());
         st.session.hook_seq = 5;
         st.repo.change = Some("c1".into());
@@ -273,49 +274,37 @@ fn reconcile_after_wait_retries_when_on_event_or_tell_updates_state_during_fetch
         entry: 7,
         snap_session: &Some("s1".into()),
         snap_seq: 5,
+        snap_main: Some("m1"),
+        snap_stir_seq: 0,
     };
 
     let res = std::thread::scope(|s| {
         let dir_ref = &dir;
-        let state_path_ref = &state_path;
         let target_ref = &target;
         let calls_ref = &calls;
         let waiter = s.spawn(move || {
-            reconcile_after_wait(&place, dir_ref, state_path_ref, target_ref, || {
-                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    let _ = entered_tx.send(());
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("release barrier");
-                    // Stale snapshot from before on-event/tell.
-                    Ok(rejected_prepared(
-                        "c1",
-                        "v1",
-                        "m1",
-                        7,
-                        vec![],
-                        false,
-                        Some(vec!["f.txt"]),
-                    ))
-                } else {
-                    // Fresh snapshot reflecting on-event's main advance + conflict.
-                    Ok(rejected_prepared(
-                        "c1",
-                        "v1",
-                        "m2",
-                        7,
-                        vec!["g.txt"],
-                        false,
-                        Some(vec!["f.txt"]),
-                    ))
-                }
+            reconcile_after_wait(&place, dir_ref, target_ref, || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release barrier");
+                // Snapshot captured before on-event/tell moved main to m2.
+                Ok(rejected_prepared(
+                    "c1",
+                    "v1",
+                    "m1",
+                    7,
+                    vec![],
+                    false,
+                    Some(vec!["f.txt"]),
+                ))
             })
         });
 
         entered_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("attempt 1 entered outside lock");
+            .expect("fetch entered outside lock");
         let mut other = state::lock(&data, &dir).unwrap();
         other.state.inbox.stir_seq = 1;
         other.state.inbox.event_seq = 11;
@@ -335,8 +324,8 @@ fn reconcile_after_wait_retries_when_on_event_or_tell_updates_state_during_fetch
         waiter.join().unwrap()
     });
 
-    let locked = res.expect("fresh turn must return locked state after retry");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let locked = res.expect("fresh turn must return locked state without retry");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(locked.state.repo.main.as_deref(), Some("m2"));
     assert_eq!(
         locked
@@ -361,7 +350,7 @@ fn reconcile_after_wait_retries_when_on_event_or_tell_updates_state_during_fetch
 fn reconcile_after_wait_preserves_land_env_when_new_session_starts_during_fetch() {
     let (root, place, dir) = make_fake_place("s12-during-fetch");
     let data = place.data();
-    let state_path = seed_state(&place, &dir, |st| {
+    let _state_path = seed_state(&place, &dir, |st| {
         st.session.id = Some("s1".into());
         st.session.hook_seq = 5;
         st.repo.change = Some("c1".into());
@@ -378,22 +367,21 @@ fn reconcile_after_wait_preserves_land_env_when_new_session_starts_during_fetch(
         entry: 8,
         snap_session: &Some("s1".into()),
         snap_seq: 5,
+        snap_main: Some("m1"),
+        snap_stir_seq: 0,
     };
 
     let res = std::thread::scope(|s| {
         let dir_ref = &dir;
-        let state_path_ref = &state_path;
         let target_ref = &target;
         let calls_ref = &calls;
         let waiter = s.spawn(move || {
-            reconcile_after_wait(&place, dir_ref, state_path_ref, target_ref, || {
-                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    let _ = entered_tx.send(());
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("release barrier");
-                }
+            reconcile_after_wait(&place, dir_ref, target_ref, || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release barrier");
                 Ok(rejected_prepared(
                     "c1",
                     "v1",
@@ -408,7 +396,7 @@ fn reconcile_after_wait_preserves_land_env_when_new_session_starts_during_fetch(
 
         entered_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("attempt 1 entered outside lock");
+            .expect("fetch entered outside lock");
         // New session starts on the same change/version during post-wait status fetch.
         let mut other = state::lock(&data, &dir).unwrap();
         other.state.switch_session("s2".into());
@@ -421,7 +409,7 @@ fn reconcile_after_wait_preserves_land_env_when_new_session_starts_during_fetch(
     });
 
     assert!(res.is_none(), "stale s1 turn must return None");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let after = state::lock(&data, &dir).unwrap();
     assert_eq!(after.state.session.id.as_deref(), Some("s2"));
     assert_eq!(after.state.session.hook_seq, 6);

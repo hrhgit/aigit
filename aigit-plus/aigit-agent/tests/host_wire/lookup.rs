@@ -235,15 +235,3 @@ fn lookup_rejects_wrong_kind_missing_result_and_bad_version() {
     }
     assert_eq!(sess(&scene)["wake_to"], "endpoint/alpha");
 }
-
-#[test]
-fn registration_change_during_lookup_invalidates_the_answer() {
-    let scene = Scene::new("wire-lookup-replacement", &["a"]);
-    let alpha = Host::new(&scene, "a", "alpha");
-    let req = wake_req(&alpha, "session_start", Some(WAKE));
-    let mut held = Hook::wake(&alpha, &req, None);
-    let replacement = super::adapter(&scene.root, "replacement");
-    scene.config("aigit-agent.host.alpha.path", replacement.to_str().unwrap());
-    held.reject(json!({"version":1,"lookup":"wake_address","result":"old-endpoint"}));
-    assert!(sess(&scene)["wake_to"].is_null());
-}

@@ -3,17 +3,16 @@
 
 pub use aigit_host_kit::contract::*;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[cfg(test)]
 mod tests;
 
-/// The program that opened a session. This evidence lives inside the base,
-/// separately from the public HookInput wire format.
+/// The protocol version and wake capabilities of the host that opened a session.
+/// Sessions stay bound to `(host_id, version, session_id, session_gen)` so patch
+/// upgrades of a v1 adapter continue active sessions smoothly without restarts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostBinding {
-    pub(crate) program: PathBuf,
-    pub(crate) stamp: aigit_plugin_kit::platform::FileStamp,
+    pub(crate) version: u32,
     pub(crate) wake: WakeCapabilities,
 }
 
@@ -66,12 +65,6 @@ pub trait HookResolvers {
     fn try_resolve_wake_address(&self, prev: Option<&str>) -> Result<Option<String>, String> {
         Ok(self.resolve_wake_address(prev))
     }
-
-    /// Re-check an external program after an opening waited for the directory
-    /// lock. Native adapters have no registration to verify.
-    fn verify_binding(&self) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 /// Zero-cost resolver for adapters with no deferred lookups.
@@ -84,15 +77,32 @@ impl HookResolvers for NoResolvers {}
 pub(crate) struct HostHookResolvers<'a> {
     host: &'a dyn Host,
     event: &'a HookEvent,
+    binding: Option<HostBinding>,
 }
 
 impl<'a> HostHookResolvers<'a> {
     pub(crate) fn new(host: &'a dyn Host, event: &'a HookEvent) -> Self {
-        Self { host, event }
+        Self {
+            host,
+            event,
+            binding: None,
+        }
+    }
+
+    pub(crate) fn bound(host: &'a dyn Host, event: &'a HookEvent, binding: HostBinding) -> Self {
+        Self {
+            host,
+            event,
+            binding: Some(binding),
+        }
     }
 }
 
 impl HookResolvers for HostHookResolvers<'_> {
+    fn binding(&self) -> Option<&HostBinding> {
+        self.binding.as_ref()
+    }
+
     fn can_resolve_lineage(&self) -> bool {
         self.host.can_resolve_lineage()
     }
@@ -100,9 +110,11 @@ impl HookResolvers for HostHookResolvers<'_> {
     fn resolve_lineage(&self) -> Option<Lineage> {
         self.host
             .resolve_lineage(self.event)
-            .map(|(parent, parent_is_root)| Lineage {
-                parent,
-                parent_is_root,
+            .and_then(|(parent, parent_is_root)| {
+                (parent.is_some() || parent_is_root).then_some(Lineage {
+                    parent,
+                    parent_is_root,
+                })
             })
     }
 
@@ -111,6 +123,8 @@ impl HookResolvers for HostHookResolvers<'_> {
     }
 
     fn resolve_wake_address(&self, prev: Option<&str>) -> Option<String> {
-        self.host.wake_address_with_prev(self.event, prev)
+        self.host
+            .wake_address_with_prev(self.event, prev)
+            .filter(|addr| !addr.trim().is_empty() && !addr.contains(['\r', '\n', '\0']))
     }
 }

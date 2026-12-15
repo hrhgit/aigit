@@ -2,7 +2,6 @@
 
 use aigit_host_kit::contract::Subagent;
 use aigit_host_kit::files::{read_json, scan_dir_sorted};
-use aigit_plugin_kit::owned::parents_real;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
@@ -58,15 +57,7 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
     if directory.file_name()?.to_str()? != id {
         return None;
     }
-    let parent_dir = directory.parent()?;
-    // Check all three directories before scanning. read.json itself is never opened.
-    if !parents_real(
-        parent_dir,
-        &format!("{id}/.system_generated/messages/read.json"),
-    ) {
-        return None;
-    }
-    let msg_dir = parent_dir.join(id).join(".system_generated/messages");
+    let msg_dir = directory.join(".system_generated/messages");
     // Check oldest messages first (with deterministic filename tie-break) so the
     // initial dispatch message is found first even on busy subagents with >32 messages.
     let candidates = scan_dir_sorted(&msg_dir, false, Some(MAX_AGY_MESSAGES), |name, _| {
@@ -250,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_parent_requires_distinct_nonblank_ids_and_real_message_directories() {
+    fn agy_parent_requires_distinct_nonblank_ids_and_allows_symlinked_message_dirs() {
         let tmp = tempdir().unwrap();
         let artifact = tmp.path().join("child");
         let messages = artifact.join(".system_generated/messages");
@@ -273,7 +264,9 @@ mod tests {
             let saved = tmp.path().join("saved");
             fs::rename(&path, &saved).unwrap();
             std::os::unix::fs::symlink(&saved, &path).unwrap();
-            assert_eq!(agy(&mut actor("child".into(), None, false), &payload), None);
+            let mut child = actor("child".into(), None, false);
+            assert_eq!(agy(&mut child, &payload), Some(()));
+            assert_eq!(child.parent.as_deref(), Some("valid"));
             fs::remove_file(&path).unwrap();
             fs::rename(&saved, &path).unwrap();
         }

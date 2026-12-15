@@ -148,32 +148,16 @@ fn apply_read_clears(
     read: &[String],
     read_ranges: &[(String, usize, usize)],
     changed: &[String],
-    in_flight: bool,
 ) {
     if !note.read_clears {
         return;
     }
-    if !in_flight {
-        if !read.is_empty() {
-            clear_read_paths(note, read, changed);
-        }
-        if !read_ranges.is_empty() {
-            clear_read_ranges(note, read_ranges, changed);
-        }
-        return;
+    if !read.is_empty() {
+        clear_read_paths(note, read, changed);
     }
-    // While a receipt is in flight, avoid mutating `text` (partial read ranges)
-    // or clearing paths currently held by the pending receipt, so the pending
-    // fingerprint and confirmation remain valid; full reads of other paths can
-    // still clear silently.
-    if read.is_empty() || note.pending.as_ref().is_some_and(|p| p.whole) {
-        return;
+    if !read_ranges.is_empty() {
+        clear_read_ranges(note, read_ranges, changed);
     }
-    let mut skip = changed.to_vec();
-    if let Some(pending) = &note.pending {
-        skip.extend(pending.told.iter().cloned());
-    }
-    clear_read_paths(note, read, &skip);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,13 +174,7 @@ fn deliver_path_note(
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
 ) {
-    apply_read_clears(
-        &mut state.inbox.notes[i],
-        read,
-        read_ranges,
-        changed,
-        in_flight,
-    );
+    apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
     if !record_path_trigger(state, i, changed) || in_flight {
         return;
     }
