@@ -63,6 +63,26 @@ impl ProgramResolution {
         matches!(self.state, ProgramState::BrokenCustom { .. })
     }
 
+    /// 是否属于 `--repair` 可安全恢复的“失效本地标准名 `.program` 登记”。
+    pub fn is_repairable_broken_local(&self) -> bool {
+        matches!(
+            &self.state,
+            ProgramState::BrokenCustom { recorded, is_local: true }
+                if is_standard_filename(recorded, &self.program)
+        ) && self.target.is_some()
+    }
+
+    /// 在 `--repair` 模式下清理失效的本地 `aigit.<name>.program`，以便重新登记当前目标程序。
+    pub fn clear_repairable_local(&self, git: Option<&Git>) -> Result<bool> {
+        if !self.is_repairable_broken_local() {
+            return Ok(false);
+        }
+        let Some(git) = git else {
+            return Ok(false);
+        };
+        git.unset_local_config(&format!("aigit.{}.program", self.name))
+    }
+
     /// 程序绑定本身是否健康（不含各钩子点是否齐备的检查）。
     pub fn is_healthy_binding(&self) -> bool {
         matches!(self.state, ProgramState::Aligned | ProgramState::Pinned) && self.can_run()
@@ -118,16 +138,26 @@ impl ProgramResolution {
             ProgramState::BrokenCustom {
                 recorded,
                 is_local: true,
-            } => Some((
-                format!(
-                    "自定义配置 {key} 指向的程序已不存在：{}",
-                    recorded.display()
-                ),
-                format!(
-                    "修复 {}，或运行 git config --local --unset {key} 后重跑 aigit setup",
-                    recorded.display()
-                ),
-            )),
+            } => {
+                let repair_hint = if is_standard_filename(recorded, &self.program) {
+                    format!(
+                        "运行 aigit setup --repair，或修复 {} / 运行 git config --local --unset {key} 后重跑 aigit setup",
+                        recorded.display()
+                    )
+                } else {
+                    format!(
+                        "修复 {}，或运行 git config --local --unset {key} 后重跑 aigit setup",
+                        recorded.display()
+                    )
+                };
+                Some((
+                    format!(
+                        "自定义配置 {key} 指向的程序已不存在：{}",
+                        recorded.display()
+                    ),
+                    repair_hint,
+                ))
+            }
             ProgramState::BrokenCustom {
                 recorded,
                 is_local: false,
@@ -201,14 +231,25 @@ pub fn self_bin_dir() -> Option<PathBuf> {
 }
 
 /// 检查当前 `aigit` 主程序是否可运行（`PATH`、`AIGIT_EXE` 或本安装目录同级 `aigit`）。
+/// 若 `self_bin_dir()` 与 `AIGIT_EXE` 指向同一物理目录（例如 `current -> install-v1` 稳定软链），
+/// 返回保留软链的同级 `aigit` 路径，使 `post-commit` 与跨版本升级保持零变动。
 pub fn find_runnable_aigit() -> Option<PathBuf> {
     let exe = aigit::exe();
     let path = PathBuf::from(&exe);
-    if path.components().count() > 1 {
+    let found = if path.components().count() > 1 {
         path.is_file().then_some(path)
     } else {
         platform::find_program(exe.to_str()?)
+    }?;
+    if let Some(dir) = self_bin_dir()
+        && let Some(parent) = found.parent()
+        && platform::same_path(&dir, parent)
+        && let Some(sib) = aigit_plugin_kit::platform::find_in_dir(&dir, "aigit")
+        && platform::same_path(&sib, &found)
+    {
+        return Some(sib);
     }
+    Some(found)
 }
 
 /// 解析受管插件（`setup` / 内置 6 插件 / `multi`）的目标程序与 `.git/config` 登记状态。

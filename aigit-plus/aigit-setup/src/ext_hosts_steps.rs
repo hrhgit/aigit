@@ -152,13 +152,11 @@ pub(crate) fn execute(
         (e, hint)
     })?;
     if scope == Scope::Project {
-        for h in batch
-            .hosts
-            .iter()
-            .filter(|h| h.ok && !ext_targets::global_only(&h.id))
-        {
-            for item in &h.items {
-                on_event::clear_alarm(&git.data_dir, Path::new(&item.dir), &h.id);
+        for h in &batch.hosts {
+            if h.ok && !ext_targets::global_only(&h.id) {
+                for item in &h.items {
+                    on_event::clear_alarm(&git.data_dir, Path::new(&item.dir), &h.id);
+                }
             }
         }
     }

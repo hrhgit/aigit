@@ -26,6 +26,23 @@ pub fn home_dir() -> Option<PathBuf> {
     imp::home_dir()
 }
 
+/// 文件是否具有可执行权限位（Unix 检查 `0o111`，Windows 视为可执行）。
+pub fn is_executable(meta: &std::fs::Metadata) -> bool {
+    imp::is_executable(meta)
+}
+
+/// 给 git 的 POSIX `sh` 脚本用的路径写法（Windows 剥离逐字前缀并转为 `/`；含换行或空字节拒绝）。
+pub fn shell_path(path: &Path) -> Option<String> {
+    let clean = strip_verbatim(path.to_path_buf());
+    let text = clean.to_str()?;
+    let text = if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.to_string()
+    };
+    (!text.contains(['\n', '\r', '\0'])).then_some(text)
+}
+
 /// 两个路径是否指向同一个位置（优先 `canonicalize`，失败退回字面比较）。
 pub fn same_path(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -83,6 +100,10 @@ mod imp {
         }
     }
 
+    pub fn is_executable(meta: &std::fs::Metadata) -> bool {
+        meta.permissions().mode() & 0o111 != 0
+    }
+
     pub fn home_dir() -> Option<PathBuf> {
         std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -108,6 +129,10 @@ mod imp {
             }
         }
         None
+    }
+
+    pub fn is_executable(_meta: &std::fs::Metadata) -> bool {
+        true
     }
 
     pub fn home_dir() -> Option<PathBuf> {

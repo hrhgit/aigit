@@ -62,12 +62,35 @@ pub fn uninstall_command_label(plugin: Plugin) -> &'static str {
 /// 只读检查一个插件在当前仓库的安装与程序登记状态：统一调
 /// `aigit <插件> status --json` 读顶层 `installed`（插件只读 `status` 不会写盘）。
 pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginInspection> {
+    inspect_plugin_for(ctx, plugin, false)
+}
+
+/// 同 [`inspect_plugin`]，`repair` 为真时允许把“失效的本地标准名 `.program`”规划为自动修复。
+pub fn inspect_plugin_for(
+    ctx: &RepoContext,
+    plugin: Plugin,
+    repair: bool,
+) -> Result<PluginInspection> {
     let program = plugin.program_name();
     let res = program::resolve(ctx.git.as_ref(), plugin.as_str())?;
-    let on_path = res.can_run();
-    let (problem, hint) = match res.problem_and_hint() {
-        Some((p, h)) => (Some(p), Some(h)),
-        None => (None, None),
+    let repairable = repair && res.is_repairable_broken_local();
+    let on_path = res.can_run() || repairable;
+    let blocked_custom = res.is_blocked_custom() && !repairable;
+    let (problem, hint) = if repairable {
+        (None, None)
+    } else {
+        match res.problem_and_hint() {
+            Some((p, h)) => (Some(p), Some(h)),
+            None => (None, None),
+        }
+    };
+    let refresh_note = if repairable {
+        Some(format!(
+            "将清除失效的本地 aigit.{}.program 并重新登记当前安装路径",
+            plugin.as_str()
+        ))
+    } else {
+        res.refresh_note()
     };
     let mut insp = PluginInspection {
         plugin,
@@ -76,9 +99,9 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginInspect
         path: res.effective.clone(),
         registered: false,
         missing_points: Vec::new(),
-        needs_reinstall: res.needs_refresh(),
-        blocked_custom: res.is_blocked_custom(),
-        refresh_note: res.refresh_note(),
+        needs_reinstall: res.needs_refresh() || repairable,
+        blocked_custom,
+        refresh_note,
         problem,
         hint,
         status: None,
@@ -174,7 +197,23 @@ pub fn query_plugin_status(ctx: &RepoContext, plugin: Plugin) -> Option<Value> {
 
 /// 执行单个插件的安装：统一调 `aigit <插件> install --json`。
 pub fn install_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActionOutcome> {
-    change_plugin(ctx, plugin, "install")
+    install_plugin_for(ctx, plugin, false)
+}
+
+/// 同 [`install_plugin`]，`repair` 为真时先清除失效的本地标准名 `.program` 登记再重装。
+pub fn install_plugin_for(
+    ctx: &RepoContext,
+    plugin: Plugin,
+    repair: bool,
+) -> Result<PluginActionOutcome> {
+    let mut cleared = false;
+    if repair {
+        let res = program::resolve(ctx.git.as_ref(), plugin.as_str())?;
+        cleared = res.clear_repairable_local(ctx.git.as_ref())?;
+    }
+    let mut out = change_plugin(ctx, plugin, "install")?;
+    out.changed |= cleared;
+    Ok(out)
 }
 
 pub fn uninstall_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActionOutcome> {

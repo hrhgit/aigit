@@ -1,88 +1,13 @@
-//! 宿主适配器复用的公共配置、命令与路径能力。
-
-pub mod claude;
+//! 随包宿主清单与工作目录标签工具。
 
 pub use aigit_host_kit::Bundled as Host;
 
-use crate::{Error, Result};
-use aigit_plugin_kit::{aigit, git};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-/// 清单已验证文件摘要。只有来源受其他作用域配置影响的文件还要核对宿主。
-pub(crate) fn source_matches(root: &Path, rel: &str) -> bool {
-    match rel {
-        claude::PROJECT_SETTINGS => claude::source_matches(root),
-        _ => true,
-    }
-}
-
-/// 已有配置限制安装。来源不明时还要阻止卸载。
-#[derive(Debug, Clone, Copy)]
-pub struct Protection {
-    pub includes_global: bool,
-    pub block_removal: bool,
-    pub problem: &'static str,
-    pub hint: &'static str,
-}
-
-/// Claude 适配器使用的公共宿主状态。
-#[derive(Debug, Clone)]
-pub struct HostInspection {
-    pub host: Host,
-    pub program: PathBuf,
-    pub package: Option<PathBuf>,
-    pub searched_packages: Vec<PathBuf>,
-    pub project_installed: bool,
-    pub project_outdated: bool,
-    pub protection: Option<Protection>,
-    pub local_installed: bool,
-    pub global_installed: bool,
-    pub global_disabled: bool,
-    pub affects_project: Vec<String>,
-    pub affects_global: Vec<String>,
-    pub note: Option<String>,
-}
-
-impl HostInspection {
-    pub fn protected(&self, global: bool) -> Option<Protection> {
-        self.protection.filter(|p| !global || p.includes_global)
-    }
-
-    /// 目标作用域下是否已装好（且无过期文件）。
-    pub fn is_ready(&self, global: bool) -> bool {
-        self.active_scope(global).is_some() && (global || !self.project_outdated)
-    }
-
-    /// 供检查报告使用的实际作用域。
-    pub fn active_scope(&self, global: bool) -> Option<&'static str> {
-        if self.protected(global).is_some() {
-            return None;
-        }
-        if !global && self.host.supports_project() {
-            if self.local_installed {
-                return Some("local");
-            }
-            if self.project_installed {
-                return Some("project");
-            }
-        }
-        (self.global_installed && !self.global_disabled).then_some("global")
-    }
-
-    pub fn affects(&self, global: bool) -> Vec<String> {
-        if global || !self.host.supports_project() {
-            self.affects_global.clone()
-        } else {
-            self.affects_project.clone()
-        }
-    }
-}
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// 批量计算与 `dirs` 一一对应的简短标签（O(N)）。
 pub fn dir_labels(dirs: &[PathBuf]) -> Vec<String> {
-    let mut counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::with_capacity(dirs.len());
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(dirs.len());
     for dir in dirs {
         if let Some(name) = dir
             .file_name()
@@ -105,58 +30,4 @@ pub fn dir_labels(dirs: &[PathBuf]) -> Vec<String> {
             dir.display().to_string()
         })
         .collect()
-}
-
-/// 一条宿主子命令的输出。
-pub struct HostOut {
-    pub success: bool,
-    pub code: i32,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-/// 运行宿主命令：清掉 git 定位变量与 aigit hook 上下文变量，防止带偏宿主进程。
-pub fn run_host_cmd(program: &Path, cwd: &Path, args: &[&str]) -> Result<HostOut> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for var in git::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
-    for var in aigit::HOOK_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| Error::new("host_exec", format!("无法运行 {}：{e}", program.display())))?;
-    Ok(HostOut {
-        success: out.status.success(),
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
-}
-
-/// 从失败的宿主命令输出里提取可读原因。
-pub fn format_host_failure(host: &str, action: &str, out: &HostOut) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(out.stdout.trim())
-        && let Some(msg) = v["message"]
-            .as_str()
-            .or_else(|| v["error"].as_str())
-            .filter(|s| !s.trim().is_empty())
-    {
-        return format!("{host} {action} 失败：{}", msg.trim());
-    }
-    let stderr = out.stderr.trim();
-    if !stderr.is_empty() {
-        return format!("{host} {action} 失败：{stderr}");
-    }
-    let stdout = out.stdout.trim();
-    if !stdout.is_empty() {
-        return format!("{host} {action} 失败：{stdout}");
-    }
-    format!("{host} {action} 失败（退出码 {}）", out.code)
 }

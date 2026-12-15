@@ -98,6 +98,7 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
         skip: None,
         global,
         center: repo::inspect_center(&ctx),
+        main_hook: None,
         plugins: Vec::new(),
         hosts,
         versions,

@@ -119,6 +119,9 @@ pub struct HostResult {
     /// Host-provided actions or manual follow-up instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<HostNotice>,
+    /// 失败时由底座明确报告是否已开始写入（`Some(false)` 表示预检阶段即拒绝，未改动宿主状态）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<bool>,
 }
 
 impl HostResult {
@@ -131,7 +134,13 @@ impl HostResult {
             scopes: None,
             affects: Vec::new(),
             notices: Vec::new(),
+            written: None,
         }
+    }
+
+    /// 失败且底座明确确认尚未开始写入。
+    pub(crate) fn failed_before_write(&self) -> bool {
+        !self.ok && self.written == Some(false)
     }
 
     /// 适配器是否支持项目级范围：优先看适配器明确返回的 `scopes`；

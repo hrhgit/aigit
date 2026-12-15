@@ -133,30 +133,14 @@ pub fn inspect_center(ctx: &RepoContext) -> CenterState {
     state.hint = Some(
         match code {
             "not_initialized" => "运行 aigit setup（或 aigit init）建立中心",
-            "format" => "保留原仓库，在新的 Git 克隆中运行 aigit setup 建立独立中心",
+            "format" => {
+                "保留原仓库并在新克隆中运行 aigit setup，或运行 aigit setup --remove --purge 清除旧中心数据后重跑 aigit setup"
+            }
             _ => "请先检查仓库状态并重新运行 aigit init",
         }
         .into(),
     );
     state
-}
-
-/// 由 CLI 核对共用钩子，预演时不运行会写入的 `init`。
-pub(crate) fn main_hook_needs_refresh(ctx: &RepoContext) -> Result<bool> {
-    let Some((ok, value)) = aigit::json(ctx.aigit_cwd(), &["status", "--json", "--no-plugins"])
-    else {
-        return err("command_failed", "无法读取 aigit status 的主检出钩子状态");
-    };
-    if !ok {
-        return err(
-            "command_failed",
-            extract_error_message(&value, &[], "查询主检出钩子失败"),
-        );
-    }
-    Ok(matches!(
-        value["main_hook"]["state"].as_str(),
-        Some("missing" | "outdated" | "invalid")
-    ))
 }
 
 /// 在规划写操作前拒绝不支持的中心，避免把它当作未初始化的仓库重建或清除。
@@ -246,7 +230,7 @@ pub fn format_init_note(
     }
 }
 
-/// 运行 `aigit init [--main <分支>] --json`。
+/// 运行 `aigit init [--main <分支>] --json`（保留稳定软链路径，避免在 `post-commit` 中固化版本号）。
 pub fn run_init(dir: &Path, main_branch: Option<&str>) -> Result<Value> {
     let mut args = vec!["init"];
     if let Some(branch) = main_branch {
@@ -254,7 +238,15 @@ pub fn run_init(dir: &Path, main_branch: Option<&str>) -> Result<Value> {
         args.push(branch);
     }
     args.push("--json");
-    let Some(out) = aigit::run(dir, &args, None) else {
+    let Some(exe) = crate::program::find_runnable_aigit() else {
+        return err(
+            "aigit_not_found",
+            "无法运行 aigit：请确认 aigit 已安装并在 PATH 中",
+        );
+    };
+    let mut cmd = aigit::command_with(dir, Some(exe.as_os_str()));
+    cmd.env("AIGIT_EXE", &exe).args(&args);
+    let Some(out) = aigit::output(&mut cmd, None) else {
         return err(
             "aigit_not_found",
             "无法运行 aigit：请确认 aigit 已安装并在 PATH 中",
@@ -272,7 +264,7 @@ pub fn run_init(dir: &Path, main_branch: Option<&str>) -> Result<Value> {
 /// 删除中心（仅 `--remove --purge` 调用）：恢复/删除 aigit 安装的 git 钩子、删 `<common>/aigit/`、
 /// 删 `refs/aigit/*` 引用、清本地 `aigit.main`。返回是否实际改动了内容。
 pub fn purge_center(g: &Git) -> Result<bool> {
-    let mut changed = remove_post_commit(g)?;
+    let mut changed = crate::main_hook::remove_post_commit(g)?;
     if g.data_dir.exists() {
         fs::remove_dir_all(&g.data_dir)
             .map_err(|e| Error::new("io", format!("删除 {} 失败：{e}", g.data_dir.display())))?;
@@ -286,46 +278,6 @@ pub fn purge_center(g: &Git) -> Result<bool> {
         changed = true;
     }
     Ok(changed)
-}
-
-fn remove_post_commit(g: &Git) -> Result<bool> {
-    let hooks = g.common_dir.join("hooks");
-    let hook = hooks.join("post-commit");
-    let bytes = match fs::read(&hook) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    let script = String::from_utf8_lossy(&bytes);
-    if !script.starts_with("#!/bin/sh\n# aigit-main-hook\n") {
-        return Ok(false);
-    }
-    // Only the wrapper knows which backup it created. Other files with the
-    // same prefix may predate this installation and must be left alone.
-    if let Some(line) = script.lines().find(|line| line.starts_with("orig=")) {
-        let name = line
-            .strip_prefix("orig=\"$hook_dir/\"'")
-            .and_then(|name| name.strip_suffix('\''))
-            .filter(|name| {
-                *name == "post-commit.aigit-orig"
-                    || name
-                        .strip_prefix("post-commit.aigit-orig.")
-                        .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
-            })
-            .ok_or_else(|| Error::new("hook", "post-commit 未指明有效的原钩子文件名"))?;
-        let orig = hooks.join(name);
-        fs::rename(&orig, &hook)
-            .map_err(|e| Error::new("io", format!("恢复原钩子 {} 失败：{e}", hook.display())))?;
-    } else if g.config_local("aigit.mainHookChained")?.as_deref() == Some("post-commit") {
-        return err(
-            "hook",
-            "post-commit 串联了原钩子但未指明原文件名，请先核对钩子",
-        );
-    } else {
-        fs::remove_file(&hook)
-            .map_err(|e| Error::new("io", format!("删除钩子 {} 失败：{e}", hook.display())))?;
-    }
-    Ok(true)
 }
 
 /// 检查 `aigit` 主程序是否在 `PATH` 上。
@@ -353,25 +305,61 @@ pub fn list_workdirs(ctx: &RepoContext) -> Vec<PathBuf> {
             dirs.push(p);
         }
     };
+    let mut live_worktrees: HashSet<PathBuf> = HashSet::new();
     if let Some(git) = &ctx.git
         && let Ok(worktrees) = git.worktrees()
-        && let Some(main) = worktrees.iter().find(|wt| wt.is_main)
     {
         let common = fs::canonicalize(&git.common_dir).unwrap_or_else(|_| git.common_dir.clone());
-        if let Some(path) = resolve_worktree_path(git, main, &common) {
+        for wt in &worktrees {
+            if wt.path.is_dir() {
+                let key = fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+                if key != common {
+                    live_worktrees.insert(key);
+                }
+            }
+        }
+        if let Some(main) = worktrees.iter().find(|wt| wt.is_main)
+            && let Some(path) = resolve_worktree_path(git, main, &common)
+        {
             push_unique(path);
         }
     }
     if let Some(root) = ctx.project_dir() {
         push_unique(root.to_path_buf());
     }
-    if ctx.git.is_some()
-        && let Some((true, val)) = aigit::json(ctx.aigit_cwd(), &["dirs", "--json"])
-        && let Some(items) = val["dirs"].as_array()
+    // 经 `aigit request`（`on_disk: true`）只读获取已接入的工作目录，绝不触发 `aigit dirs` 的主干对齐写入；
+    // 并与本仓 live `git worktree list` 取交集，避免碰到普通未接入工作树或已删目录。
+    if let Some(git) = &ctx.git
+        && !live_worktrees.is_empty()
+        && let Some(out) = aigit::run(
+            &git.common_dir,
+            &["request"],
+            Some(
+                br#"{"protocol":2,"op":"changes","all":true,"on_disk":true,"with":["dir"],"events":{"kinds":["dir_connected"],"limit":100000,"on_disk":true}}"#,
+            ),
+        )
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+        && val["ok"] == true
     {
-        for item in items {
-            if let Some(dir) = item["dir"].as_str().filter(|s| !s.is_empty()) {
-                push_unique(PathBuf::from(dir));
+        let mut add_if_live = |raw: &str| {
+            let p = PathBuf::from(raw);
+            if !p.is_dir() {
+                return;
+            }
+            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if live_worktrees.contains(&key) {
+                push_unique(p);
+            }
+        };
+        for ev in val["events"].as_array().into_iter().flatten() {
+            if let Some(dir) = ev["data"]["dir"].as_str().filter(|s| !s.is_empty()) {
+                add_if_live(dir);
+            }
+        }
+        for ch in val["changes"].as_array().into_iter().flatten() {
+            if let Some(dir) = ch["dir"]["path"].as_str().filter(|s| !s.is_empty()) {
+                add_if_live(dir);
             }
         }
     }

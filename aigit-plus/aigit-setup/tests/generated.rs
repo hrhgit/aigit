@@ -101,13 +101,12 @@ fn assert_unowned_host_note(text: &str, pat: &str) {
     );
 }
 
-fn assert_legacy_preserved_note(text: &str, pat: &str) {
+fn assert_legacy_cleanup_note(text: &str, pat: &str) {
     assert!(
         text.contains("aigit-setup.generated")
             && text.contains(pat)
-            && text.contains("不再自动迁移或清除")
-            && text.contains("已原样保留"),
-        "missing legacy preservation note for {pat}: {text}"
+            && text.contains("aigit.generated"),
+        "missing legacy cleanup note for {pat}: {text}"
     );
 }
 
@@ -292,8 +291,8 @@ fn user_aigit_generated_with_host_path_is_preserved_and_not_legacy_error() {
 }
 
 #[test]
-fn legacy_setup_generated_is_only_reported_and_preserved_across_setup_remove_and_check() {
-    let env = Env::new("gen-legacy-preserve");
+fn legacy_setup_generated_is_auto_cleaned_while_user_aigit_generated_is_preserved() {
+    let env = Env::new("gen-legacy-clean");
     env.copy_host_package("claude");
     env.copy_host_package("agy");
     write_fake_claude(&env);
@@ -320,87 +319,80 @@ fn legacy_setup_generated_is_only_reported_and_preserved_across_setup_remove_and
         ],
     );
 
-    // 1. --check 报告旧版遗留配置（ok: false），明示不再自动迁移或清除、已保留原配置。
+    // 1. --check 不再因旧版 aigit-setup.generated 永久红灯（generated.ok: true），
+    //    但仍填好 legacy_managed 并在 notices 中给出精确清理命令。
     let chk_before = env.setup(&["--check"]);
-    assert_eq!(chk_before.code, 1, "{}", chk_before.out);
-    assert_eq!(chk_before.json["generated"]["ok"], false);
+    assert_eq!(
+        chk_before.json["generated"]["ok"], true,
+        "{}",
+        chk_before.out
+    );
     assert_eq!(
         chk_before.json["generated"]["legacy_managed"],
         json!([".claude/settings.json"])
     );
-    assert_eq!(
-        chk_before.json["generated"]["unowned"],
-        json!([".agents/plugins/aigit-agent/"])
-    );
-    let chk_plain = env.setup_plain(&env.repo.repo, &["--check"]);
+    let notices = chk_before.json["notices"].as_array().unwrap();
     assert!(
-        chk_plain.out.contains("旧配置")
-            && chk_plain.out.contains("不自动迁移或清除")
-            && !chk_plain.out.contains("运行 aigit setup 撤回"),
+        notices.iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("git config --local --unset-all aigit-setup.generated"))),
         "{}",
-        chk_plain.out
+        chk_before.out
     );
 
-    // 2. --dry-run 只报告并跳过（不计划删除），原配置不变。
+    // 2. --dry-run 计划自动清理 aigit-setup.generated 且不改动配置。
     let dry = env.setup(&["--only", "agent", "--dry-run"]);
     assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
-    assert_eq!(step_status(&dry.json, "generated"), Some("skip"));
+    assert_eq!(step_status(&dry.json, "generated"), Some("planned"));
     let dry_note = common::step(&dry.json, "generated")["note"]
         .as_str()
         .unwrap_or("");
-    assert_legacy_preserved_note(dry_note, ".claude/settings.json");
-    assert_unowned_host_note(dry_note, ".agents/plugins/aigit-agent/");
-    assert!(!dry_note.contains("custom.gen"), "{dry_note}");
+    assert_legacy_cleanup_note(dry_note, ".claude/settings.json");
     assert_eq!(generated_values(&env), want_generated);
     assert_eq!(managed_values(&env), vec![".claude/settings.json"]);
 
-    // 3. setup 与重跑只报告并保全：绝不删 aigit-setup.generated 也不删 aigit.generated。
+    // 3. setup 自动清除本地 aigit-setup.generated，但 100% 保留 aigit.generated。
     let run = env.setup(&["--only", "agent"]);
     assert_eq!(run.code, 0, "{} {}", run.out, run.err);
-    assert_eq!(step_status(&run.json, "generated"), Some("skip"));
+    assert_eq!(step_status(&run.json, "generated"), Some("done"));
+    assert!(managed_values(&env).is_empty());
     assert_eq!(generated_values(&env), want_generated);
-    assert_eq!(managed_values(&env), vec![".claude/settings.json"]);
 
+    // 4. 重跑幂等无改动，--check 干净通过。
     let rerun = env.setup(&["--only", "agent"]);
     assert_eq!(rerun.json["changed"], false, "{}", rerun.out);
-    assert_eq!(generated_values(&env), want_generated);
-    assert_eq!(managed_values(&env), vec![".claude/settings.json"]);
-
-    // 4. --check 仍报旧版遗留配置，直到用户手动清理。
-    let chk_still = env.setup(&["--check"]);
-    assert_eq!(chk_still.code, 1, "{}", chk_still.out);
-    assert_eq!(chk_still.json["generated"]["ok"], false);
-    assert_eq!(
-        chk_still.json["generated"]["legacy_managed"],
-        json!([".claude/settings.json"])
-    );
-
-    // 5. --remove --dry-run 与 --remove 也只报告并保全，清掉 aigit-setup.role/plugins 时仍留住旧键。
-    let rm_dry = env.setup(&["--remove", "--dry-run"]);
-    assert_eq!(rm_dry.code, 0, "{} {}", rm_dry.out, rm_dry.err);
-    assert_eq!(step_status(&rm_dry.json, "generated"), Some("skip"));
-    let rm = env.setup(&["--remove"]);
-    assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
-    assert_eq!(step_status(&rm.json, "generated"), Some("skip"));
-    assert_eq!(generated_values(&env), want_generated);
-    assert_eq!(managed_values(&env), vec![".claude/settings.json"]);
-
-    // 6. 用户手动清掉旧键后重新安装，--check 通过且所有 aigit.generated 原样保留。
-    env.repo.git(
-        &env.repo.repo,
-        &["config", "--local", "--unset-all", "aigit-setup.generated"],
-    );
-    assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    assert_eq!(step_status(&rerun.json, "generated"), Some("skip"));
     let chk_after = env.setup(&["--check"]);
     assert_eq!(chk_after.code, 0, "{} {}", chk_after.out, chk_after.err);
     assert_eq!(chk_after.json["generated"]["ok"], true);
     assert_eq!(chk_after.json["generated"]["legacy_managed"], json!([]));
     assert_eq!(generated_values(&env), want_generated);
+
+    // 5. --remove 同样自动清掉遗留的 aigit-setup.generated，绝不碰 aigit.generated。
+    env.repo.git(
+        &env.repo.repo,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "aigit-setup.generated",
+            ".claude/settings.json",
+        ],
+    );
+    let rm_dry = env.setup(&["--remove", "--dry-run"]);
+    assert_eq!(rm_dry.code, 0, "{} {}", rm_dry.out, rm_dry.err);
+    assert_eq!(step_status(&rm_dry.json, "generated"), Some("planned"));
+    assert_eq!(managed_values(&env), vec![".claude/settings.json"]);
+
+    let rm = env.setup(&["--remove"]);
+    assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
+    assert_eq!(step_status(&rm.json, "generated"), Some("done"));
+    assert!(managed_values(&env).is_empty());
+    assert_eq!(generated_values(&env), want_generated);
 }
 
 #[test]
-fn half_written_legacy_setup_generated_is_preserved_without_writing_generated() {
-    // 只有 aigit-setup.generated、没有 aigit.generated 的半装现场：只报告并保全，不写也不删。
+fn half_written_legacy_setup_generated_is_auto_cleaned_without_writing_generated() {
     let half = Env::new("gen-prev-half");
     half.copy_host_package("claude");
     write_fake_claude(&half);
@@ -414,30 +406,18 @@ fn half_written_legacy_setup_generated_is_preserved_without_writing_generated() 
             ".claude/settings.json",
         ],
     );
-    assert_eq!(half.setup(&["--check"]).json["generated"]["ok"], false);
+    assert_eq!(half.setup(&["--check"]).json["generated"]["ok"], true);
 
     let run = half.setup(&["--only", "agent"]);
     assert_eq!(run.code, 0, "{} {}", run.out, run.err);
-    assert_eq!(step_status(&run.json, "generated"), Some("skip"));
-    assert_legacy_preserved_note(
-        common::step(&run.json, "generated")["note"]
-            .as_str()
-            .unwrap_or(""),
-        ".claude/settings.json",
-    );
+    assert_eq!(step_status(&run.json, "generated"), Some("done"));
     assert!(generated_values(&half).is_empty());
-    assert_eq!(managed_values(&half), vec![".claude/settings.json"]);
-    assert_eq!(half.setup(&["--check"]).code, 1);
-
-    let rm = half.setup(&["--remove"]);
-    assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
-    assert_eq!(managed_values(&half), vec![".claude/settings.json"]);
-    assert!(generated_values(&half).is_empty());
+    assert!(managed_values(&half).is_empty());
+    assert_eq!(half.setup(&["--check"]).code, 0);
 }
 
 #[test]
-fn no_host_skip_agent_and_global_preserve_legacy_and_user_generated() {
-    // 1. 无宿主：干净仓库不写 aigit.generated；若留有旧版 aigit-setup.generated，只报告并保全。
+fn no_host_skip_agent_and_global_clean_legacy_and_preserve_user_generated() {
     let no_host = Env::new("gen-no-host");
     assert_eq!(no_host.setup(&["--only", "agent"]).code, 0);
     assert!(generated_values(&no_host).is_empty());
@@ -465,22 +445,23 @@ fn no_host_skip_agent_and_global_preserve_legacy_and_user_generated() {
             ".claude/settings.json",
         ],
     );
-    assert_eq!(no_host.setup(&["--check"]).code, 1);
-    let r_agent = no_host.setup(&["--only", "agent"]);
-    assert_eq!(r_agent.code, 0, "{} {}", r_agent.out, r_agent.err);
-    assert_eq!(step_status(&r_agent.json, "generated"), Some("skip"));
-    assert_eq!(generated_values(&no_host), vec![".claude/settings.json"]);
-    assert_eq!(managed_values(&no_host), vec![".claude/settings.json"]);
+    // 即使还没清理 aigit-setup.generated，--check 也不再红灯，仅出提示。
+    let chk_legacy = no_host.setup(&["--check"]);
+    assert_eq!(chk_legacy.code, 0, "{}", chk_legacy.out);
+    assert_eq!(
+        chk_legacy.json["generated"]["legacy_managed"],
+        json!([".claude/settings.json"])
+    );
 
-    // 切到不含 agent 的插件清单时仍只报告并保全。
+    // 切到不含 agent 的插件清单时也能顺手清掉 aigit-setup.generated，同时保留 aigit.generated。
     let r_bigfile = no_host.setup(&["--only", "bigfile"]);
     assert_eq!(r_bigfile.code, 0, "{} {}", r_bigfile.out, r_bigfile.err);
-    assert_eq!(step_status(&r_bigfile.json, "generated"), Some("skip"));
+    assert_eq!(step_status(&r_bigfile.json, "generated"), Some("done"));
     assert_eq!(generated_values(&no_host), vec![".claude/settings.json"]);
-    assert_eq!(managed_values(&no_host), vec![".claude/settings.json"]);
-    assert_eq!(no_host.setup(&["--check"]).code, 1);
+    assert!(managed_values(&no_host).is_empty());
+    assert_eq!(no_host.setup(&["--check"]).code, 0);
 
-    // 2. --global：不写 aigit.generated，也不删既有配置。
+    // --global：不写 aigit.generated，也不删既有配置。
     let env_g = Env::new("gen-global");
     env_g.copy_host_package("claude");
     env_g.copy_host_package("agy");

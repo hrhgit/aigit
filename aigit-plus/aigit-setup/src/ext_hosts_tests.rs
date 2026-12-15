@@ -145,3 +145,22 @@ fn scopes_and_affects_are_validated_and_drive_supports_project() {
     let bad_batch = check_answer(&bad_scope, 0, &dirs(), &p).unwrap();
     assert!(bad_batch.hosts.iter().all(|h| !h.ok));
 }
+
+#[test]
+fn failed_before_write_tracks_structured_written_flag() {
+    let c = call(
+        Op::Install,
+        &["pre", "post", "old"],
+        &["pre", "post", "old"],
+    );
+    let val = json!({"version": 1, "ok": false, "hosts": [
+        {"id":"pre","ok":false,"written":false,"message":"blocked","items":[]},
+        {"id":"post","ok":false,"written":true,"message":"failed after write","items":[]},
+        {"id":"old","ok":false,"message":"legacy base without written","items":[]},
+    ]});
+    let batch = check_answer(&val, 1, &dirs(), &c).unwrap();
+    let by = |id: &str| batch.hosts.iter().find(|h| h.id == id).unwrap();
+    assert!(by("pre").failed_before_write());
+    assert!(!by("post").failed_before_write());
+    assert!(!by("old").failed_before_write());
+}

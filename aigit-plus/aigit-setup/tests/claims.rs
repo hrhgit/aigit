@@ -214,26 +214,29 @@ fn old_install_without_manifest_is_kept_and_reported_by_new_setup() {
     }
 
     let r = env.setup(&["--only", "agent"]);
+    // claude 侧缺少可核实的市场入口仍安全报错；agy 侧旧版未认领 hooks.json 先安全备份再替换升级。
     assert_eq!(r.code, 1, "{} {}", r.out, r.err);
     assert_eq!(r.json["error"], "extra_host_failed");
-    assert!(!manifest_path(&env, &env.repo.repo).exists());
+    let m = manifest(&env, &env.repo.repo);
+    assert!(!m.contains(".claude/settings.json"), "{m}");
+    assert!(m.contains("aigit-agent/hooks.json"), "{m}");
+    assert!(env.repo.repo.join(".git/aigit/setup/backup").is_dir());
     let note = step(&r.json, "owned")["note"].as_str().unwrap_or("");
-    assert!(
-        note.contains(".claude/settings.json") && note.contains("aigit-agent/hooks.json"),
-        "{note}"
-    );
+    assert!(note.contains(".claude/settings.json"), "{note}");
 
     let rm = env.setup(&["--remove"]);
     assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
     let dst = env.repo.repo.join(".agents/plugins/aigit-agent");
-    assert!(dst.join("hooks.json").is_file() && dst.join("plugin.json").is_file());
+    // 未被替换的旧 plugin.json（与包逐字节相同所以未被认领）保留，新生成的 hooks.json 被清掉；
+    // .claude/settings.json 仍原样保留。
+    assert!(!dst.join("hooks.json").exists() && dst.join("plugin.json").is_file());
     assert!(env.repo.repo.join(".claude/settings.json").is_file());
     // 原来被旧规则藏着的，撤规则后仍藏着（不会突然被发布）。
     assert!(is_ignored(&env, &env.repo.repo, ".claude/settings.json"));
     assert!(is_ignored(
         &env,
         &env.repo.repo,
-        ".agents/plugins/aigit-agent/hooks.json"
+        ".agents/plugins/aigit-agent/plugin.json"
     ));
 }
 

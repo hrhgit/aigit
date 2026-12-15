@@ -251,6 +251,15 @@ fn render_check_center_and_aigit(r: &CheckReport, lines: &mut Vec<String>) {
     } else {
         lines.push("  [缺失] aigit：不在 PATH 上".into());
     }
+    if let Some(mh) = &r.main_hook {
+        let tag = match mh.state {
+            "skipped" => "提示",
+            "missing" => "缺失",
+            "outdated" => "过期",
+            _ => "异常",
+        };
+        lines.push(format!("  [{tag}] 主检出钩子（post-commit）：{}", mh.why));
+    }
 }
 
 fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
@@ -337,17 +346,13 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
 
 fn render_check_generated_and_exclude(r: &CheckReport, lines: &mut Vec<String>) {
     if let Some(gc) = &r.generated {
-        if !gc.ok {
-            let list = if !gc.legacy_managed.is_empty() {
-                gc.legacy_managed.join("、")
-            } else {
-                gc.missing.join("、")
-            };
+        if !gc.legacy_managed.is_empty() {
+            let list = gc.legacy_managed.join("、");
             lines.push(format!(
-                "  [旧配置] 生成物配置（aigit-setup.generated）：检测到旧版遗留记录 {list}（已保留，不自动迁移或清除）"
+                "  [提示] 生成物配置（aigit-setup.generated）：检测到旧版遗留记录 {list}（不影响 aigit.generated）"
             ));
             lines.push(
-                "    怎么修：核对本地 git 配置（aigit-setup.generated 与 aigit.generated），确认后手动清理或改用新克隆"
+                "    怎么修：运行 aigit setup 或 git config --local --unset-all aigit-setup.generated 自动清理"
                     .into(),
             );
         } else if !gc.unowned.is_empty() {

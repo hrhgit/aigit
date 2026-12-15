@@ -388,15 +388,59 @@ fn stale_cache_duplicate_entry_and_modified_market_block_mutation() {
         .push(old);
     env.repo
         .write(&cache, "hooks/hooks.json", &hooks.to_string());
-    for args in [&["--host", "claude"][..], &["--host", "claude", "--remove"]] {
-        assert_blocked(&env, args);
-    }
+    // Duplicate hook entries in cache still block install and fail --check,
+    // while --remove must never be blocked by a stale/duplicate cache.
+    assert_blocked(&env, &["--host", "claude"]);
     assert_eq!(env.setup(&["--host", "claude", "--check"]).code, 1);
+    let removed = env.setup(&["--host", "claude", "--remove"]);
+    assert_eq!(removed.code, 0, "{} {}", removed.out, removed.err);
+
+    // Hand-edited marketplace hooks.json is STILL protected and never overwritten.
     fs::remove_file(env.repo.root.join(index)).unwrap();
     fs::write(&file, "user content").unwrap();
     assert_blocked(&env, &["--host", "claude"]);
-    assert_eq!(fs::read_to_string(file).unwrap(), "user content");
-    assert_eq!(actions(&env.repo.bin_dir).len(), 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "user content");
+}
+
+#[test]
+fn moved_claude_adapter_self_upgrades_marketplace_and_removes_cleanly() {
+    let env = fixture("claude-self-upgrade");
+    assert_eq!(env.setup(&["--host", "claude"]).code, 0);
+    let file = env
+        .repo
+        .root
+        .join(".claude/aigit-marketplace/hooks/hooks.json");
+    let before = fs::read_to_string(&file).unwrap();
+    assert!(before.contains(ADAPTER));
+
+    // Switch registered adapter path to a v2 symlink: managed marketplace self-upgrades in place.
+    let v2 = env.repo.bin_dir.join("aigit-agent-claude-v2");
+    symlink(env.repo.bin_dir.join(ADAPTER), &v2).unwrap();
+    env.repo.git(
+        &env.repo.repo,
+        &["config", "--local", KEY, v2.to_str().unwrap()],
+    );
+    assert_eq!(env.setup(&["--host", "claude", "--check"]).code, 1);
+
+    let upgraded = env.setup(&["--host", "claude"]);
+    assert_eq!(upgraded.code, 0, "{} {}", upgraded.out, upgraded.err);
+    assert_eq!(upgraded.json["changed"], true);
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("aigit-agent-claude-v2"), "{after}");
+    assert_eq!(env.setup(&["--host", "claude", "--check"]).code, 0);
+
+    // Removing with original v1 path (outdated marketplace) still succeeds cleanly.
+    env.repo.git(
+        &env.repo.repo,
+        &[
+            "config",
+            "--local",
+            KEY,
+            env.repo.bin_dir.join(ADAPTER).to_str().unwrap(),
+        ],
+    );
+    let rm = env.setup(&["--host", "claude", "--remove"]);
+    assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
 }
 
 #[test]

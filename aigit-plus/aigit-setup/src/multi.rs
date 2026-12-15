@@ -283,15 +283,21 @@ pub fn install_multi(
         let changed = refreshed || val["changed"] == true;
         let url = val["url"].as_str().unwrap_or("");
         let mut notices = Vec::new();
-        if let Some(arr) = val["notices"].as_array() {
+        if val["versions"] == true {
+            notices.push(format!(
+                "这个仓库里每个工作目录正在做的内容（包括还没提交的）会推到远端 {remote_name}（{url}）。如不想上传未落地版本，请运行 aigit multi install {remote_name} --main-only。"
+            ));
+            if let Some(site) = val["site"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                notices.push(format!("现状单里会写入本机主机名与仓库路径（{site}）。"));
+            }
+        } else if let Some(arr) = val["notices"].as_array() {
             for item in arr {
                 if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let clean = s.strip_prefix("说明：").unwrap_or(s);
-                    let clean = clean.replace(
-                        "请加 --main-only",
-                        &format!("请运行 aigit multi install {remote_name} --main-only"),
-                    );
-                    notices.push(clean);
+                    notices.push(s.to_string());
                 }
             }
         }

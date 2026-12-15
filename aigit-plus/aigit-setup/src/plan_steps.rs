@@ -45,7 +45,11 @@ pub(crate) fn append_stale_steps(
 }
 
 /// `exclude` 步骤：只为 `roots`（路径计划里的宿主生成物）写精确行；预演列出要保护的已有文件。
-pub(crate) fn make_exclude_step(ctx: &RepoContext, roots: Vec<String>) -> Result<PlannedStep> {
+pub(crate) fn make_exclude_step(
+    ctx: &RepoContext,
+    roots: Vec<String>,
+    after_repair_adopt: bool,
+) -> Result<PlannedStep> {
     let cmd = if roots.is_empty() {
         "info/exclude：没有要忽略的宿主生成物".to_string()
     } else {
@@ -67,7 +71,8 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext, roots: Vec<String>) -> Result
         });
     };
     let plan = exclude::plan(git, ctx.project_dir(), &roots)?;
-    if plan.up_to_date {
+    let needs_apply = !plan.up_to_date || (after_repair_adopt && !plan.skipped.is_empty());
+    if !needs_apply {
         let note = plan.note().unwrap_or_else(|| {
             if plan.lines.is_empty() {
                 "没有要写的忽略规则，跳过".into()
@@ -84,6 +89,11 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext, roots: Vec<String>) -> Result
             disclose_global: false,
         });
     }
+    let note = if plan.up_to_date && after_repair_adopt {
+        Some("待补认领纯插件文件后更新 info/exclude".into())
+    } else {
+        plan.note()
+    };
     let rec = StepRecord::simple(
         "exclude",
         "exclude",
@@ -92,7 +102,7 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext, roots: Vec<String>) -> Result
         cmd,
     )
     .with_affects(vec![plan.path.display().to_string()])
-    .with_note(plan.note());
+    .with_note(note);
     Ok(PlannedStep {
         record: rec,
         action: Some(Action::ApplyExclude(roots)),
@@ -109,12 +119,12 @@ pub(crate) fn make_generated_step(ctx: &RepoContext) -> Result<Option<PlannedSte
     let Some(git) = &ctx.git else {
         return Ok(None);
     };
-    let Some(record) = generated::report_step_record(git)? else {
+    let Some((record, will_clear)) = generated::step_record(git)? else {
         return Ok(None);
     };
     Ok(Some(PlannedStep {
         record,
-        action: None,
+        action: will_clear.then_some(Action::ClearLegacyGenerated),
         disclose_global: false,
     }))
 }
@@ -125,7 +135,7 @@ pub(crate) fn make_init_step(
     main_branch: Option<&str>,
 ) -> Result<PlannedStep> {
     if center.initialized {
-        let refresh = repo::main_hook_needs_refresh(ctx)?;
+        let refresh = crate::main_hook::needs_refresh(ctx)?;
         let record = if refresh {
             StepRecord::simple(
                 "init",

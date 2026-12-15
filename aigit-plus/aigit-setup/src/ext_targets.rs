@@ -173,28 +173,43 @@ pub(crate) fn run(request: &Call, git: &Git, rec: &mut StepRecord) -> Result<Bat
             hosts.push(h);
         }
     }
+    let mut added_candidates: Vec<String> = Vec::new();
+    let prev_changed = rec.changed;
     if !call.candidates.is_empty() && call.op == Op::Install {
-        let ids: Vec<_> = call.candidates.keys().cloned().collect();
-        let preview = Call {
-            op: Op::Plan,
-            hosts: ids.clone(),
-            expect: ids,
-            ..call.clone()
-        };
-        let batch = ext_hosts::call_with_git(&preview, Some(git))?;
-        for h in batch.hosts {
-            if h.ok {
-                register(request, &h.id, git, rec)?;
-            } else {
-                call.expect.retain(|id| id != &h.id);
-                call.hosts.retain(|id| id != &h.id);
-                hosts.push(h);
+        for (id, path) in &call.candidates {
+            if let Err(err) = stage_register(id, path, git) {
+                rollback_registrations(&added_candidates, git);
+                return Err(err);
             }
+            added_candidates.push(id.clone());
         }
         call.candidates.clear();
     }
     if !call.expect.is_empty() {
-        let batch = ext_hosts::call_with_git(&call, Some(git))?;
+        let batch = match ext_hosts::call_with_git(&call, Some(git)) {
+            Ok(batch) => batch,
+            Err(err) => {
+                rollback_registrations(&added_candidates, git);
+                rec.changed = prev_changed;
+                return Err(err);
+            }
+        };
+        if !added_candidates.is_empty() {
+            let mut kept_any = false;
+            for id in &added_candidates {
+                let host = batch.hosts.iter().find(|h| &h.id == id);
+                let preflight_failed = host.is_none_or(HostResult::failed_before_write);
+                if preflight_failed {
+                    let _ = git.unset_local_config(&path_key(id));
+                } else {
+                    let key = path_key(id);
+                    let value = request.candidates[id].to_string_lossy();
+                    rec.command.push_str(&format!("，登记 {key} = {value}"));
+                    kept_any = true;
+                }
+            }
+            rec.changed = prev_changed || kept_any;
+        }
         if call.op == Op::Plan {
             for h in batch.hosts.iter().filter(|h| registers(request, h)) {
                 register(request, &h.id, git, rec)?;
@@ -203,6 +218,24 @@ pub(crate) fn run(request: &Call, git: &Git, rec: &mut StepRecord) -> Result<Bat
         hosts.extend(batch.hosts);
     }
     Ok(Batch { hosts })
+}
+
+fn stage_register(id: &str, path: &Path, git: &Git) -> Result<()> {
+    let key = path_key(id);
+    let value = path
+        .to_str()
+        .ok_or_else(|| Error::new("config", "宿主路径必须是 UTF-8"))?;
+    if !git.config_local_all(&key)?.is_empty() {
+        return crate::err("config", format!("{key} 已有登记，请重试"));
+    }
+    git.checked(&["config", "--local", "--add", &key, value])?;
+    Ok(())
+}
+
+fn rollback_registrations(ids: &[String], git: &Git) {
+    for id in ids {
+        let _ = git.unset_local_config(&path_key(id));
+    }
 }
 
 fn register(call: &Call, id: &str, git: &Git, rec: &mut StepRecord) -> Result<()> {

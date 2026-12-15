@@ -56,6 +56,10 @@ struct Cli {
     #[arg(long, conflicts_with = "check")]
     dry_run: bool,
 
+    /// 修复中断或遗留状态（补认领纯插件宿主配置、清除失效的本地标准 `.program` 登记，不删改用户内容）
+    #[arg(long, conflicts_with_all = ["check", "remove", "purge", "host"])]
+    repair: bool,
+
     /// 只检查中心、插件登记、PATH、宿主 hook 与版本一致性
     #[arg(long, conflicts_with_all = ["dry_run", "remove", "purge"])]
     check: bool,
@@ -182,6 +186,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             no_skip: cli.no_skip,
             global: cli.global_scope,
             dry_run: cli.dry_run,
+            repair: cli.repair,
             main_branch: cli.main.clone(),
             remote: cli.remote.clone(),
             machine_name: cli.machine_name.clone(),

@@ -7,9 +7,9 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit-setup`（作为 `aigit setup` 运行）把这些步骤收成一条幂等、遇错即停、可预览、
 可检查、可卸载的命令。它只经命令和 JSON 与 `aigit`、各插件来往，不依赖内核或别的插件代码。
 
-遇到不支持的中心格式，`--check` 在 `center.error` 报 `format`。预演、安装和卸载（含 `--purge`）都会在写入前停止，原目录和用户文件保留。若建中心时中断、只留下空库，可用 `aigit init` 补齐。需要新中心时，在独立的 Git 克隆里运行 `aigit setup`，详见[升级与退回](../release.md)。
+遇到不支持的中心格式，`--check` 在 `center.error` 报 `format`。普通 `setup`、预演和不带 `--purge` 的 `--remove` 都在写入前停止并保留原目录；显式运行 `aigit setup --remove --purge` 可就地清除旧中心数据、钩子与插件登记后再建中心，或在独立克隆里运行 `aigit setup`（见[升级与退回](../release.md)）。
 
-已有中心升级程序后，运行 `aigit setup --dry-run` 可以预览共用 `post-commit` 钩子的变化。`aigit setup` 会补装缺失的钩子、更新过期脚本和执行权限。已有用户钩子会保留并串联，串联记录损坏时停止并说明原因。另设 `core.hooksPath` 的仓库跳过这一步。
+已有中心升级程序后，`aigit setup --dry-run` 和 `--check` 均零写入核对共用 `post-commit` 钩子（不触发主干对齐）。`aigit init` 与 `aigit setup` 在钩子中保留稳定软链路径（如 `current/bin/aigit`），补装缺失钩子、更新过期脚本和执行权限；用户原有钩子保留并串联，串联记录损坏时停止并说明原因，另设 `core.hooksPath` 的仓库跳过（`--check` 记为 `skipped` 且通过）。
 
 ## 角色与插件
 
@@ -34,7 +34,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 ### 换安装目录
 
-`aigit.<名字>.program` 由用户指定，优先于安装程序自动写入的 `aigit.<名字>.registered`。仓库内外的显式路径在装卸时都保留，指向已删除文件就报错。旧版本留下的 `.program` 也按显式路径处理。用 `git config --show-origin aigit.agent.program` 确认来源，确定是旧安装留下的本地键后才用 `git config --local --unset aigit.agent.program` 解除固定。`setup` 自己的路径同理。
+`aigit.<名字>.program` 由用户指定，优先于安装程序自动写入的 `aigit.<名字>.registered`。仓库内外的显式路径在普通装卸时都保留，指向已删除文件就报错；若确认是旧安装留下的本地标准名 `.program` 键，可运行 `aigit setup --repair` 自动清除并重新登记（自定义非标准包装脚本与仓库外配置仍拒绝覆盖），或用 `git config --local --unset aigit.<名字>.program` 手动解除。`setup` 自己的路径同理。
 
 跨目录升级直接运行新目录里的 `aigit-setup`。`--check` 核对实际分派的程序与版本，`--dry-run` 只列计划。安装目标先查 `aigit.pluginPath`，然后查本安装目录和 `PATH`。新版直接启动所选程序，把 `AIGIT_DEFER_PROGRAM` 设为这一个插件的名字，让它先登记插件点，成功后再写入自动路径。安装失败保留原路径，已经写入的插件点可重跑补齐。稳定软链仍指向目标时无需改写。外部宿主的 `aigit-agent.host.<id>.path` 由用户单独管理。
 
@@ -68,7 +68,7 @@ Claude Code 在每个工作目录依次看 `.claude/settings.local.json`、`.cla
 
 项目停用、个人在 `local` 启用时，若查不到本地安装，不能靠改写团队的项目设置补齐。反过来，个人停用也不会阻止 `--remove` 卸掉能核实的项目级安装。两种情况下都保留个人设置。
 
-Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生成本地市场，十个事件的命令均使用已登记的绝对路径。若已有同名市场、已装插件或客户端缓存，先核对来源和 hook 命令。无法确认时停止，保留原配置。请核对市场、更新插件并重开会话，再用 `--check` 复查。
+四家随包宿主生成的全局包（`${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace`、`$CODEX_HOME/aigit-marketplace`、`~/.gemini/config/plugins/aigit-agent`、`$DSH_HOME/aigit-agent-dsh`）均带托管摘要标记：程序路径或版本升级时只要文件未被手改即可原地自升级，旧路径或过期缓存不阻塞 `--remove`；手改、额外用户文件、符号链接与同名外来来源一律保留并拒绝覆盖。Claude 适配程序在本地市场写入十个事件的绝对路径命令，重复缓存项仍阻断安装；`agy` 项目级核对全局安装时只验功能文件（`plugin.json`、`hooks.json`），不因 `README.md`/`logo.svg` 差异报错。
 
 全局启用必须显式加 `--global`，执行前在终端明示将改动的文件。
 
@@ -98,27 +98,8 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
   `.claude/settings.local.json`），撤掉后会突然被发布，就改成精确行留在块里继续忽略；这些文件删了以后
   那一行在下次运行时跟着撤掉。盘点失败、超过 200 个文件或路径写不成精确规则时，整块保持原样，
   并在步骤附注、`--check` 的 `exclude.held` 里说明原因。只列路径，不输出文件内容。
-- **生成物清单**：每个工作目录自己的 git 目录里的 `aigit-generated.json`（格式见 `disk/rules.md` 的“生成物的依据”）。
-  认领只在安装当刻发生，凭先后不凭内容：装宿主前记下各目标路径的底子，只有**原来不存在**（或仍和清单里
-  本程序记的一样）的路径，装完是普通文件、内容也确是插件写的样子（`claude` 配置只有 `aigit-agent` 自己的键，
-  `agy` 文件和插件包逐字节相同）才记下。安装前就有的文件——哪怕是 `{}`、只有 `$schema`、手写停用的
-  `aigit-agent`、自己定义的 `aigit` 市场、和插件写的一模一样的配置或插件文件——装好后改过的、软链接、
-  上层目录是软链接的，都不认领。安装前先撤销目标路径上失效的记录，重装时即使写回原有字节也不会恢复旧归属。
-  Claude 的同名市场换了来源后，`--check` 和预演只报告，项目级重装或卸载才撤销失效记录。`disk` 按磁盘上的清单核对，
-  不查询宿主市场。别的生成者在清单里记的条目不碰。没认领的文件在步骤附注和 `--check`
-  的 `unclaimed` 里列出路径和原因。`agy` 插件目录里安装前就有、内容和插件包一样的文件不动也不认领；挡在
-  包内路径上又不能证明归属的先挪进 `<数据目录>/setup/backup/` 再写；插件目录或它的上层是软链接时停下说明，
-  不往里写也不往里走。卸载只删清单证明归属、没改过且未被 git 跟踪的文件，目录空了才删目录；`claude` 的配置
-  由宿主自己去掉本插件的键，卸载前归本程序、卸载后只剩空壳的才删。没有清单依据的旧安装一律保留并报原因，
-  重新认领要用户先删掉那份文件再装。`aigit disk prune` 只凭清单删这些文件。
-- **不再自动写 `aigit.generated`，旧版 `aigit-setup.generated` 只报告并保全**：`aigit-setup` 不再往本仓库 `aigit.generated`
-  （公共约定，见 `../plugins/conventions.md`）自动添加宿主配置路径（`.claude/settings.json`、
-  `.agents/plugins/aigit-agent/`），改由各工作目录自己的 `aigit-generated.json` 清单交给
-  `aigit-disk` 独立识别。遇到旧版遗留的 `aigit-setup.generated` 时，不再自动迁移或清除，
-  也不删除 `aigit.generated` 中任何条目：`aigit setup`、`--dry-run` 与 `--remove` 仅以跳过步骤报告并原样保留，
-  `dir_connected` 不改动这两项配置，`--check` 将 `generated.ok` 标为假并计入 `problems`，提示核对本地 git 配置后手动清理或改用新克隆。
-  普通用户的 `aigit.generated` 条目（含自定义路径及用户自行登记的宿主路径）绝不删除、也不当作旧状态报错；
-  其中覆盖宿主路径的条目仅作非阻塞提示（`aigit-disk` 回收这些路径时仍要求目录生成物清单作证）。
+- **生成物清单**：每个工作目录自己的 git 目录里的 `aigit-generated.json`（格式见 `disk/rules.md`）。默认认领只在从零创建当刻发生；重跑与 `--check` 仅按本地清单和摘要核对（与 `disk` 一致）。安装前就有的、改过的、软链接或别家 owner 登记的文件默认不认领，在附注与 `--check` 的 `unclaimed` 中列出；若确为未跟踪的纯插件配置（如中断或旧版留下的 `.claude/settings.json`），显式运行 `aigit setup --repair` 可安全补认领并同步更新 `info/exclude`（含用户键或额外文件的一律不动）。Claude 同名市场来源无法核实时，项目级实跑或卸载撤销其认领以防 `disk prune` 误删。`agy` 插件目录里不能证明归属且内容不同的文件（含旧版 `hooks.json`）均先挪进 `<数据目录>/setup/backup/` 再写入；包外额外文件原样留下，软链接拒绝写入。卸载只删清单证明归属且未跟踪的文件，`aigit disk prune` 只凭清单删除。
+- **不再自动写 `aigit.generated`，自动清理旧版 `aigit-setup.generated`**：`aigit-setup` 不再往公共配置 `aigit.generated` 添加宿主路径（改由目录 `aigit-generated.json` 清单交给 `aigit-disk`）。旧版留下的本地键 `aigit-setup.generated` 会在 `aigit setup` 与 `--remove` 时自动清除（绝不删改 `aigit.generated`），也不再令 `--check` 报错（仅在 `legacy_managed` 与 `notices` 中提示）。用户自行写在 `aigit.generated` 里的所有条目原样保留，覆盖宿主路径的仅作非阻塞提示。
 - **安装、重跑、`dir_connected`、`--check`、`--dry-run` 与 `--remove` 共用一份路径计划**：由一次真实宿主探测得出
   要忽略和要认领的路径；预演与实跑走同一个判断，实跑时按当时的盘面重算（`--remove` 的预演在撤
   宿主之前，实跑在撤完之后重新盘点要保护的文件）。
@@ -134,9 +115,10 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 | 命令 | 做什么 |
 |---|---|
 | `aigit setup [--remote <远端>] [--machine-name <名>] [--skip/--only/--no-skip/--no-only]` | 无中心先 `aigit init`（在非 git 目录或空仓库里自动新建 git 仓库、空提交时会在输出里照实说明分支名与提交号），装本机插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；带 `--remote` 时最后接上多机同步；重跑幂等（旧的 `--role client`/`server` 已停用并提示改用 `--remote`） |
-| `aigit setup --dry-run [--remote <远端>]` | 只读预览计划与影响文件（含 `git remote add`、写机器名、`multi install`），前置条件不满足时标 `blocked` 并退出 1 |
-| `aigit setup --check` | 只读检查中心、插件（接了多机时含 `multi`）、事件登记、各工作目录宿主 hook 与版本一致性 |
-| `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心 |
+| `aigit setup --repair [--dry-run]` | 在 `setup` 基础上补认领未跟踪的纯插件宿主配置并同步 `info/exclude`，同时清除失效的本地标准名 `aigit.<插件>.program`（不触碰用户编辑或自定义脚本） |
+| `aigit setup --dry-run [--remote <远端>]` | 只读预览计划与影响文件（零写入、不对齐主干），前置条件不满足时标 `blocked` 并退出 1 |
+| `aigit setup --check` | 只读检查中心、主检出钩子（`main_hook`）、插件（接了多机时含 `multi`）、事件登记、各工作目录宿主 hook 与版本一致性 |
+| `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心（含就地清除不支持格式的旧中心） |
 | `aigit setup --host <id> [--dry-run\|--check\|--remove] [--global]` | 只接入、预演、检查或移除这一家宿主的原生 hook（随包四家与额外宿主均适用），不碰别的宿主、插件和中心（见 [额外宿主](setup-extra-hosts.md)） |
 | `aigit setup status [--json]` | 只读报告 `setup` 的 `installed`、`registration`、`alarms`、`held` |
 | `aigit setup --version [--json]` | 打印版本号（`--json` 输出 `{"name","version","commit","dirty"}`） |
@@ -147,20 +129,10 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 
 - `setup` / `--dry-run` / `--remove`：`ok`、`mode`、`role`、`global`、`changed`、`plugins`、
   `steps[]`、`failed_step`、`error`、`message`、`hint`、`notices`、`host_summary`（有记住的筛选时另带 `only`/`skip`；传 `--remote` / `--machine-name` 时另带 `remote`、`machine_name`）。
-- `--check`：`ok`、`mode`、`role`、`configured_role`、`global`、`center`、`plugins[]`、
+- `--check`：`ok`、`mode`、`role`、`configured_role`、`global`、`center`、`main_hook`（健康时省略；含 `ok`、`state`[`skipped`/`missing`/`outdated`/`invalid`]、`why` 与可选 `hooks_path`）、`plugins[]`、
   `hosts[]`（含 `dirs[]`、`missing_dirs[]`）、`versions`、`problems[]`、`dir_hook_registered`、
-  `generated`（含 `ok`、`expected`、`missing`、`legacy_managed`、`unowned`：仍有旧版遗留
-  `aigit-setup.generated` 时 `ok` 为假并计入 `problems`，只报告并保全；仅有用户登记在
-  `aigit.generated` 的宿主路径 `unowned` 时只进 `notices` 提示不算失败）、`exclude`（含 `ok`、`expected`、`protect`，盘点不了时另带
-  `held`；块与路径计划不一致时 `ok` 为假并计入 `problems`）、`unclaimed[]`（没被认领的宿主文件，每项
-  `dir`、`path`、`why`：`unrecorded`（没有本程序创建它的记录）/ `changed`（装好后改过）/ `not_file`
-  （软链接或路径经过软链接）/ `other_owner`（别的生成者记的），只提示不算失败）、`host_summary`、
-  `notices`（有记住的筛选时另带 `only`/`skip`）。
-- 有已登记宿主或探测到随包适配程序时包含一步 `extra-hosts`（带 `extra_hosts[]` 逐家结果），`--check` 的 `hosts[]` 列出随包与额外登记的宿主（各家均带 `external: true`）；没有登记且无随包候选时不出现 `extra-hosts`。
-- `steps[]` 里与文件归属有关的步骤：`exclude`（附注列出要保护的已有文件或保持原规则的原因）、
-  `owned`（核对生成物清单、去掉不再相符的条目，附注列出未认领文件）、`generated`（仅在有旧版遗留
-  `aigit-setup.generated` 或 `aigit.generated` 中含宿主路径需报告时出现，始终只读跳过并保留原配置，预演、实跑与 `--remove` 一致）；项目级宿主卸载步骤（`extra-hosts`）
-  附注列出撤完后留下、没有本程序创建依据的宿主文件。
+  `generated`（含 `ok`、`expected`、`missing`、`legacy_managed`、`unowned`；遗留 `aigit-setup.generated` 与用户 `aigit.generated` 宿主路径均记入 `notices` 提示而不阻塞）、`exclude`（含 `ok`、`expected`、`protect` 与可选 `held`）、`unclaimed[]`（`dir`、`path`、`why`：`unrecorded`/`changed`/`not_file`/`other_owner`）、`host_summary`、`notices`（有筛选时另带 `only`/`skip`）。
+- 有已登记宿主或探测到随包适配程序时包含一步 `extra-hosts`（带 `extra_hosts[]` 逐家结果），`--check` 的 `hosts[]` 列出随包与额外登记的宿主（均带 `external: true`）。`steps[]` 含 `exclude`、`owned`（`--repair` 时含补认领说明）与 `generated`（有本地 `aigit-setup.generated` 时计划自动清理，否则仅在 `aigit.generated` 含宿主路径时只读跳过）。
 
 ## 性能（多工作目录）
 
@@ -186,15 +158,7 @@ Claude 适配程序在 `${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace` 生�
 
 配置均存在本地 git 配置（`--local`），均有默认值：`aigit-setup.role`（`local`）、
 `aigit-setup.only`、`aigit-setup.skip`、`aigit-setup.plugins`（自动维护）、
-`aigit-setup.generated`（历史遗留键，旧版 `aigit-setup` 曾用来记录写入 `aigit.generated` 的条目，新版只报告并保留，不再自动迁移或清除）、
+`aigit-setup.generated`（历史遗留键，`aigit setup` 与 `--remove` 自动清除且不碰 `aigit.generated`）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`、`agy_preserve.rs`、`bundled_global.rs`、`claude_upgrade.rs`、`dsh_external.rs`、`program_refresh.rs`、`program_overrides.rs`、`setup_disk_lifecycle.rs`）。
-程序登记刷新与自定义覆盖场景：`program_refresh.rs`（非软链跨目录升级前后检查、只读预演、刷新 `aigit.<插件>.registered` 与 `aigit.setup.registered`、新目录接入、删旧恢复、旧 PATH 下直调新版与稳定软链对照）、`program_overrides.rs`（第三方插件、额外宿主显式 path、自定义包装、`aigit.pluginPath`、独立目录与全局覆盖保留，以及版本不一致与损坏自定义配置反例）。
-文件归属相关的场景：`claims.rs`（安装前就有、看起来和插件写的一样的 `claude` 配置与 `agy` 同名文件，以及装好后
-改过的，重跑、检查、卸载都不认领、不删、不强行忽略；别的生成者的清单条目不碰；软链接的插件目录不写不走）、
-`exclude.rs`（无宿主时技能可见并能发布、只忽略精确路径、替换旧整棵规则前跨工作树保护私密文件、盘点有歧义时
-保持原规则）、`hosts.rs`（用户原有的 `claude` 配置只增删自己的键、保持可见，本次从零创建的空壳删掉；`agy` 插件
-目录里的未知文件留下、改过的先备份）、`generated.rs`（不再向 `aigit.generated` 写入宿主路径，对旧版遗留
-`aigit-setup.generated` 只报告并保全、不再自动迁移或清除，普通用户 `aigit.generated` 不误删不当旧状态，
-覆盖纯自定义项、用户宿主路径、旧版半装、无宿主、跳过 `agent`、`--global`、`dir_connected`、卸载与 `--check`）；回收一侧见 `aigit-plus/aigit-disk/tests/prune_setup.rs`。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`recovery.rs`、`main_hook.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`exclude.rs`、`claims.rs`、`scale.rs`、`extra_hosts.rs`、`extra_hosts_scope.rs`、`agy_preserve.rs`、`bundled_global.rs`、`claude_upgrade.rs`、`dsh_external.rs`、`program_refresh.rs`、`program_overrides.rs`、`setup_disk_lifecycle.rs`），覆盖恢复路径（`--repair`、不支持格式 `--remove --purge`）、主检出钩子零写入预览与软链升级、生成物归属与自动清理旧键；回收一侧见 `aigit-plus/aigit-disk/tests/prune_setup.rs`。

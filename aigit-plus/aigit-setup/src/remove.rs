@@ -33,6 +33,7 @@ pub struct RemoveOpts {
 
 pub(crate) enum RemoveAction {
     RefreshOwned(Vec<PathBuf>),
+    ClearLegacyGenerated,
     RemoveExclude,
     UnregisterDirHook,
     Plugin(Plugin),
@@ -161,7 +162,7 @@ pub(crate) fn agent_removal(
     let dirs = repo::list_workdirs(ctx);
     // 跳过来源不明的宿主时，不会经过宿主自己的卸载收尾。
     // 先撤销失效的归属记录，保留原配置。
-    if let Some(record) = owned_step::plan_record(&dirs)
+    if let Some(record) = owned_step::plan_record(&dirs, false)?
         && record.status == StepStatus::Planned
     {
         steps.insert(
@@ -221,7 +222,12 @@ fn build_remove_plan(
     partial: bool,
 ) -> Result<Vec<PlannedRemove>> {
     let git = ctx.git.as_ref().expect("checked above");
-    let center = repo::center_for_update(ctx)?;
+    // `--remove --purge` 允许就地清除不支持的中心格式/坏库；非 purge 路径仍先校验中心格式。
+    let center = if opts.purge {
+        repo::inspect_center(ctx)
+    } else {
+        repo::center_for_update(ctx)?
+    };
     let mut steps = Vec::new();
     let touches_agent = cfg.plugins.contains(&Plugin::Agent)
         || (!partial && saved.managed.contains(&Plugin::Agent));
@@ -288,8 +294,12 @@ fn build_remove_plan(
         });
     }
 
-    // 4. 中心：默认保留，加 --purge 才删。
-    steps.push(make_purge_step(ctx, center.initialized, opts.purge));
+    // 4. 中心：默认保留，加 --purge 才删（含不支持的旧格式/损坏中心）。
+    steps.push(make_purge_step(
+        ctx,
+        center.initialized || matches!(center.error, Some("format" | "db")),
+        opts.purge,
+    ));
     Ok(steps)
 }
 
@@ -309,12 +319,12 @@ pub(crate) fn skip_remove(
 }
 
 fn make_generated_report_step(git: &aigit_plugin_kit::git::Git) -> Result<Option<PlannedRemove>> {
-    let Some(record) = generated::report_step_record(git)? else {
+    let Some((record, will_clear)) = generated::step_record(git)? else {
         return Ok(None);
     };
     Ok(Some(PlannedRemove {
         record,
-        action: None,
+        action: will_clear.then_some(RemoveAction::ClearLegacyGenerated),
         disclose_global: false,
     }))
 }
@@ -493,12 +503,15 @@ pub(crate) fn execute(
         .as_ref()
         .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
     match action {
-        RemoveAction::RefreshOwned(dirs) => owned_step::run(&dirs)
+        RemoveAction::RefreshOwned(dirs) => owned_step::run(&dirs, false)
             .map(|(changed, note)| {
                 rec.note = note;
                 changed
             })
             .map_err(|e| (e, None)),
+        RemoveAction::ClearLegacyGenerated => {
+            generated::clear_legacy_managed(git).map_err(|e| (e, None))
+        }
         RemoveAction::RemoveExclude => exclude::apply(git, ctx.project_dir(), &[])
             .map(|(changed, _)| changed)
             .map_err(|e| (e, None)),

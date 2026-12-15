@@ -37,7 +37,7 @@ fn clear_logs(paths: &[&Path]) {
     }
 }
 
-/// 检查只查一次。幂等安装的预演和执行分别查一次，两个阶段都只读。
+/// 检查和幂等重跑均只查一次且只读。
 fn check_claude_lists(log: &Path, expected: usize) {
     let calls = read_lines(log);
     assert_eq!(calls.len(), expected, "{calls:?}");
@@ -355,13 +355,13 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
         serde_json::json!(["codex", "dsh"])
     );
 
-    // 2. 幂等重跑 `aigit setup`：Claude 与 agy 的预演和执行各查 1 次，0 写子进程，changed == false。
+    // 2. 幂等重跑 `aigit setup`：单次调用下 Claude 与 agy 各查 1 次，0 写子进程，changed == false。
     clear_logs(&logs);
     let rerun = env.setup(&[]);
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false);
-    check_claude_lists(&claude_log, 2);
-    assert_eq!(count_lines(&agy_log), 2, "{:?}", read_lines(&agy_log));
+    check_claude_lists(&claude_log, 1);
+    assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
     check_global_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0);
 
@@ -512,8 +512,8 @@ fn eighty_workdirs_check_and_rerun_scale() {
     let rerun_ms = t1.elapsed().as_millis();
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false);
-    check_claude_lists(&claude_log, 2);
-    assert_eq!(count_lines(&agy_log), 2);
+    check_claude_lists(&claude_log, 1);
+    assert_eq!(count_lines(&agy_log), 1);
     check_global_probe(&env, &batches, &dirs);
     assert_eq!(count_lines(&dsh_log), 0);
 

@@ -115,7 +115,7 @@ pub fn is_registered_any(git: &Git) -> Result<bool> {
 }
 
 /// 构造 `setup:on-event` 规划步骤（核对钩子点与实际程序路径）。
-pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
+pub(crate) fn make_dir_hook_step(ctx: &RepoContext, repair: bool) -> Result<PlannedStep> {
     let cmd = register_command(true);
     let insp = ctx.git.as_ref().map(inspect_registration).transpose()?;
     if insp.as_ref().is_some_and(SelfRegistration::ok) {
@@ -133,7 +133,11 @@ pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
             disclose_global: false,
         });
     }
-    let blocked = insp.as_ref().is_some_and(SelfRegistration::blocked);
+    let repairable = repair
+        && insp
+            .as_ref()
+            .is_some_and(|r| r.program.is_repairable_broken_local());
+    let blocked = insp.as_ref().is_some_and(SelfRegistration::blocked) && !repairable;
     let (err_code, msg, hint) = if blocked {
         let (m, h) = insp
             .as_ref()
@@ -148,11 +152,15 @@ pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
     } else {
         (None, None, None)
     };
-    let note = (!blocked).then(|| {
-        insp.as_ref()
-            .and_then(|r| r.program.refresh_note())
-            .unwrap_or_else(|| "监听 dir_connected，新工作目录自动接入项目级宿主 hook".into())
-    });
+    let note = if repairable {
+        Some("将清除失效的本地 aigit.setup.program 并重新登记当前安装路径".into())
+    } else {
+        (!blocked).then(|| {
+            insp.as_ref()
+                .and_then(|r| r.program.refresh_note())
+                .unwrap_or_else(|| "监听 dir_connected，新工作目录自动接入项目级宿主 hook".into())
+        })
+    };
     let rec = StepRecord::simple(
         "setup:on-event",
         "setup_hook",
@@ -176,9 +184,19 @@ pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
 
 /// 按 `REGISTER_POINTS` 登记 `setup`，以便新建工作目录自动接入宿主 hook 并上报警报。
 pub fn register(ctx: &RepoContext) -> Result<bool> {
-    let res = program::resolve(ctx.git.as_ref(), NAME)?;
+    register_for(ctx, false)
+}
+
+/// 同 [`register`]，`repair` 为真时先清除失效的本地标准名 `aigit.setup.program`。
+pub fn register_for(ctx: &RepoContext, repair: bool) -> Result<bool> {
+    let mut res = program::resolve(ctx.git.as_ref(), NAME)?;
+    let mut cleared = false;
+    if repair && res.clear_repairable_local(ctx.git.as_ref())? {
+        cleared = true;
+        res = program::resolve(ctx.git.as_ref(), NAME)?;
+    }
     let changed = res.register(ctx.aigit_cwd(), REGISTER_POINTS)?;
-    Ok(changed)
+    Ok(changed || cleared)
 }
 
 /// 按 `REGISTER_POINTS` 撤掉 `setup`，并清理残留警报文件。
@@ -295,7 +313,7 @@ pub fn run_on_event(start: &Path) -> Result<()> {
 
     let mut failures = Vec::new();
 
-    if let Err(e) = owned_step::run(&dirs) {
+    if let Err(e) = owned_step::run(&dirs, false) {
         let msg = format!("记生成物清单失败：{}", e.message);
         record_alarm(&git.data_dir, &dirs[0], "owned", msg.clone());
         failures.push(msg);

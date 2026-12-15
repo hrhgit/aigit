@@ -6,6 +6,7 @@ use crate::check_paths::{ExcludeCheck, PathCheck, UnclaimedFile, check_paths};
 use crate::config::{self, Plugin, Role, SavedConfig};
 use crate::ext_hosts::HostNotice;
 use crate::generated::{self, GeneratedCheck};
+use crate::main_hook::{self, MainHookCheck};
 use crate::multi;
 use crate::notices::{self, HostSummary};
 use crate::on_event;
@@ -103,6 +104,9 @@ pub struct CheckReport {
     pub skip: Option<Vec<Plugin>>,
     pub global: bool,
     pub center: CenterState,
+    /// 主检出钩子（`post-commit`）核查结果；健康时省略，与 `aigit status` 一致。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_hook: Option<MainHookCheck>,
     pub plugins: Vec<PluginCheck>,
     pub hosts: Vec<HostCheck>,
     pub versions: VersionSummary,
@@ -157,6 +161,18 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         );
     }
 
+    let main_hook = if center.initialized {
+        let check = main_hook::inspect(&ctx)?.into_check();
+        if let Some(ref mh) = check
+            && !mh.ok
+        {
+            problems.push(format!("主检出钩子（{}）：{}", mh.state, mh.why));
+        }
+        check
+    } else {
+        None
+    };
+
     let aigit_ver = probe_aigit_version();
     if !aigit_ver.on_path {
         problems.push("PATH 上找不到程序 aigit".into());
@@ -190,6 +206,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     }
 
     let ok = center.ok
+        && main_hook.as_ref().is_none_or(|m| m.ok)
         && versions.aigit.on_path
         && versions.consistent
         && dir_hook_registered.unwrap_or(true)
@@ -207,6 +224,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         skip: resolved.skip,
         global: opts.global,
         center,
+        main_hook,
         plugins: plugin_checks,
         hosts: host_checks,
         versions,
@@ -287,7 +305,7 @@ fn check_hosts_and_dir_hook(
         unclaimed: Vec::new(),
     };
     if !resolved.plugins.contains(&Plugin::Agent) {
-        let generated_check = check_generated(ctx, false, problems, notices)?;
+        let generated_check = check_generated(ctx, false, notices)?;
         return Ok(HostBundle {
             hosts: Vec::new(),
             dir_hook_registered: None,
@@ -302,7 +320,7 @@ fn check_hosts_and_dir_hook(
     let workdirs = repo::list_workdirs(ctx);
     let host_checks = crate::ext_hosts_steps::check(ctx, &workdirs, global, None, notices)?;
     crate::check_extra::note_problems(&host_checks, problems);
-    let generated_check = check_generated(ctx, !global && !ctx.bare, problems, notices)?;
+    let generated_check = check_generated(ctx, !global && !ctx.bare, notices)?;
     let mut summary = HostSummary::default();
     crate::check_extra::add_to_summary(&host_checks, &mut summary);
     if ctx.git.is_some() && (global || !workdirs.is_empty()) {
@@ -328,7 +346,6 @@ fn check_hosts_and_dir_hook(
 fn check_generated(
     ctx: &RepoContext,
     include_clean: bool,
-    problems: &mut Vec<String>,
     notices: &mut Vec<String>,
 ) -> Result<Option<GeneratedCheck>> {
     let Some(git) = ctx.git.as_ref().filter(|_| !ctx.bare) else {
@@ -336,8 +353,8 @@ fn check_generated(
     };
     let gc = generated::check(Some(git), include_clean)?;
     if let Some(ref c) = gc {
-        if !c.legacy_managed.is_empty() {
-            problems.push(generated::legacy_problem(&c.legacy_managed));
+        if let Some(note) = generated::legacy_notice(&c.legacy_managed) {
+            notices.push(note);
         }
         if let Some(note) = generated::unowned_note(&c.unowned) {
             notices.push(note);

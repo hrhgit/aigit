@@ -32,6 +32,7 @@ pub struct SetupOpts {
     pub no_skip: bool,
     pub global: bool,
     pub dry_run: bool,
+    pub repair: bool,
     pub main_branch: Option<String>,
     pub remote: Option<String>,
     pub machine_name: Option<String>,
@@ -53,8 +54,13 @@ pub(crate) enum Action {
     RegisterDirHook,
     /// 按路径计划重写 `info/exclude` 标记块（为空即撤掉，已有文件照样保护）。
     ApplyExclude(Vec<String>),
-    /// 重算这些工作目录的生成物清单。
-    RefreshOwned(Vec<PathBuf>),
+    /// 清理旧版遗留的本地 `aigit-setup.generated` 键（绝不碰 `aigit.generated`）。
+    ClearLegacyGenerated,
+    /// 重算（或 `--repair` 补认领）这些工作目录的生成物清单。
+    RefreshOwned {
+        dirs: Vec<PathBuf>,
+        repair: bool,
+    },
     InstallMulti {
         remote_name: String,
     },
@@ -230,8 +236,9 @@ fn build_setup_plan(
     // interruption the next invocation must be able to plan them again.
     steps.push(make_config_step(cfg));
 
-    let inspected: Vec<Result<plugins::PluginInspection>> =
-        map_parallel(&cfg.plugins, |&plugin| plugins::inspect_plugin(ctx, plugin));
+    let inspected: Vec<Result<plugins::PluginInspection>> = map_parallel(&cfg.plugins, |&plugin| {
+        plugins::inspect_plugin_for(ctx, plugin, opts.repair)
+    });
     let mut test_status: Option<Value> = None;
     for item in inspected {
         let insp = item?;
@@ -298,16 +305,45 @@ fn add_agent_steps(
     };
     let project = !ctx.bare && !global;
     if !ctx.bare {
-        steps.push(make_dir_hook_step(ctx)?);
+        steps.push(make_dir_hook_step(ctx, opts.repair)?);
     }
-    if project {
-        steps.push(make_exclude_step(ctx, generated::project_roots(&workdirs))?);
-    }
-    if let Some(step) = make_generated_step(ctx)? {
+    let owned_step = if project {
+        make_owned_step(&workdirs, opts.repair)?
+    } else {
+        None
+    };
+    let repair_will_adopt = opts.repair
+        && owned_step
+            .as_ref()
+            .is_some_and(|s| s.record.status == StepStatus::Planned);
+    if opts.repair
+        && let Some(step) = owned_step
+    {
         steps.push(step);
-    }
-    if project && let Some(step) = make_owned_step(&workdirs) {
-        steps.push(step);
+        if project {
+            steps.push(make_exclude_step(
+                ctx,
+                generated::project_roots(&workdirs),
+                repair_will_adopt,
+            )?);
+        }
+        if let Some(step) = make_generated_step(ctx)? {
+            steps.push(step);
+        }
+    } else {
+        if project {
+            steps.push(make_exclude_step(
+                ctx,
+                generated::project_roots(&workdirs),
+                false,
+            )?);
+        }
+        if let Some(step) = make_generated_step(ctx)? {
+            steps.push(step);
+        }
+        if let Some(step) = owned_step {
+            steps.push(step);
+        }
     }
     let ext = ext_hosts_steps::plan_step(ctx, &workdirs, global, false, opts.dry_run, None)?;
     if let Some(ext) = ext {
@@ -502,8 +538,9 @@ fn run_one_action(
             crate::remove::execute(ctx, action, rec).map(|changed| (changed, None))
         }
         Action::InstallPlugin(plugin) => {
-            let insp = plugins::inspect_plugin(ctx, plugin).map_err(|e| (e, None))?;
-            let out = plugins::install_plugin(ctx, plugin).map_err(|e| {
+            let insp =
+                plugins::inspect_plugin_for(ctx, plugin, opts.repair).map_err(|e| (e, None))?;
+            let out = plugins::install_plugin_for(ctx, plugin, opts.repair).map_err(|e| {
                 let hint =
                     hint_for_error(&e.code, Some(plugin), cfg.role).or_else(|| insp.hint.clone());
                 (e, hint)
@@ -511,7 +548,7 @@ fn run_one_action(
             Ok((out.changed, out.note))
         }
         Action::RegisterDirHook => {
-            let changed = on_event::register(ctx).map_err(|e| (e, None))?;
+            let changed = on_event::register_for(ctx, opts.repair).map_err(|e| (e, None))?;
             Ok((changed, None))
         }
         Action::ApplyExclude(roots) => {
@@ -523,7 +560,17 @@ fn run_one_action(
                 exclude::apply(git, ctx.project_dir(), &roots).map_err(|e| (e, None))?;
             Ok((changed, plan.note()))
         }
-        Action::RefreshOwned(dirs) => owned_step::run(&dirs).map_err(|e| (e, None)),
+        Action::ClearLegacyGenerated => {
+            let git = ctx
+                .git
+                .as_ref()
+                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
+            let changed = generated::clear_legacy_managed(git).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
+        Action::RefreshOwned { dirs, repair } => {
+            owned_step::run(&dirs, repair).map_err(|e| (e, None))
+        }
         Action::InstallMulti { remote_name } => {
             let (out, notices) = multi::install_multi(ctx, &remote_name)?;
             effects.multi_notices.extend(notices);
