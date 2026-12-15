@@ -26,7 +26,7 @@
 
 - **被事件叫起来、还不到清的时候（`on-event` 门槛）**：找仓库走 `aigit-plugin-kit` 免子进程快路径（0 次 `git rev-parse`），读配置一次 `git config --null --get-regexp '^aigit-disk\.'`（**共起 1 个 git 进程**），再读 `state.json`、按需问剩余空间即退出，不扫任何目录、不调 `aigit`。该跑时脱开拉起 `aigit-disk sweep` 后立即退出 0，不卡事件超时。
 - **一圈清理**：每个工作目录起 1 次 `git ls-files`（配了 `aigit-disk.cache` 且存在被忽略候选目录时再起 1 次 `-x` 匹配）；每块缓存遍历一次，大小、硬链接去重、最后写入时间和跨挂载点检查一次完成；只有准备真实删除前才当场重取占位和进程表。两圈不同时跑：`disk/lock` 拿不到直接退出。
-- **`status`**：不扫目录、不建锁、不写文件，1 次 `git config --get-regexp` 读完配置与登记状态，远低于 2 秒的 `aigit.pluginStatusTimeout`。
+- **`status`**：不扫目录、不建锁、不写文件，1 次 `git config --get-regexp` 读完配置与登记状态，远低于 `aigit.pluginStatusTimeout`（现默认 10 秒，初测时为 2 秒）。
 - **合并（第二版）**：要读文件内容，只在手动的 `dedup` 里做，不进自动的那一圈。
 
 在 WSL2 ext4 上运行重度测试（`AIGIT_TEST_LONG=1 cargo test -p aigit-disk --test bench_large -- --nocapture`，20 个工作目录、20 块缓存、合计 **200,020 个文件**，热缓存）：
@@ -37,7 +37,7 @@
 | 预演（`clean -n`） | 1.59 s | 同套找、量、判断逻辑，不拿锁不写状态 |
 | `du` | 2.50 s | 另统计 20 个工作目录的 tracked / ignored / untracked / clean / in_trunk |
 | `on-event` 门槛短路 | 15.03 ms | `GIT_TRACE2_EVENT` 实测仅起 1 个 git 进程（`config`），不起 `ls-files` |
-| `status` | 42.26 ms | 远低于 2 秒时限 |
+| `status` | 42.26 ms | 远低于插件状态超时上限（现默认 10 秒，初测时为 2 秒） |
 
 ## 要测的情况（已全部由默认级集成测试覆盖）
 

@@ -6,12 +6,12 @@ mod state_io;
 
 use self::checks::LiveChecks;
 use self::snapshot::Sample;
-use self::state_io::{probe_state_stat, read_state_stat_in_dir, save_state_pinned};
+use self::state_io::{probe_state_stamp, save_state};
 use crate::config::Config;
-use crate::find::{DiscoverResult, discover_all};
+use crate::find::{CacheWhy, DiscoverResult, discover_all};
 use crate::inuse::{self, Verdict};
 use crate::measure::MeasuredCache;
-use crate::remove::{self, PinnedDisk};
+use crate::remove::{self, DiskWorkspace};
 pub use crate::report::{CacheReport, CleanedItem, FailedItem, SweepOutcome, SweepReport};
 use crate::space::SpaceTracker;
 use crate::state;
@@ -235,7 +235,7 @@ fn process_one(
     sample: Sample,
     verified_total: bool,
     all_samples: &[Sample],
-    disk: Option<&PinnedDisk>,
+    disk: Option<&DiskWorkspace>,
     tracker: &mut SpaceTracker,
     checks: &mut LiveChecks,
     acc: &mut SweepAcc,
@@ -264,6 +264,7 @@ fn process_one(
         return Ok(ItemStep::Continue);
     }
 
+    let disk = disk.expect("non-dry-run sweep holds disk workspace");
     if matches!(
         verify_before_delete(repo, cfg, &sample, verified_total, all_samples, checks, acc)?,
         ItemStep::Changed
@@ -281,51 +282,30 @@ fn process_one(
         acc.kept.push(CacheReport::from_measured(m, &fresh_verdict));
         return Ok(ItemStep::Continue);
     }
-    let Some(expected_ids) = sample.dir_ids() else {
-        return Ok(ItemStep::Changed);
-    };
     if !sample.same_root(repo) {
         return Ok(ItemStep::Changed);
     }
-    let disk = disk.expect("non-dry-run sweep holds pinned disk");
-    delete_verified_item(
-        repo,
-        cfg,
-        &sample,
-        expected_ids,
-        disk,
-        path_str,
-        tracker,
-        checks,
-        acc,
-    )
+    let Some(scope_root) = sample.scope_root(repo) else {
+        return Ok(ItemStep::Changed);
+    };
+    let rm_res = remove::remove_cache_in_scope(
+        disk.state_dir(),
+        &m.candidate.path,
+        Some(scope_root),
+        m.candidate.why == CacheWhy::Tag,
+    );
+    apply_remove_result(rm_res, m, path_str, tracker, checks, acc)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn delete_verified_item(
-    repo: &Repo,
-    cfg: &Config,
-    sample: &Sample,
-    expected_ids: &[platform::FileIdentity],
-    disk: &PinnedDisk,
+fn apply_remove_result(
+    rm_res: std::result::Result<remove::RemoveMethod, remove::RemoveError>,
+    m: &MeasuredCache,
     path_str: String,
     tracker: &mut SpaceTracker,
     checks: &mut LiveChecks,
     acc: &mut SweepAcc,
 ) -> Result<ItemStep> {
-    let m = &sample.measured;
-    match remove::remove_cache_verified(
-        disk,
-        remove::RemoveContext {
-            cache_path: &m.candidate.path,
-            expected_ids,
-            worktree_guard_ok: &|| sample.worktree_guard_ok(repo),
-            pre_tag_ok: &|fd| sample.has_valid_tag(fd),
-            verify_tree: &|parent_fd, name, abs_path| {
-                sample.verify_and_capture_tree(parent_fd, name, abs_path, cfg)
-            },
-        },
-    ) {
+    match rm_res {
         Ok(remove::RemoveMethod::Changed) => return Ok(ItemStep::Changed),
         Ok(_) => {
             acc.cleaned_paths.insert(path_str.clone());
@@ -361,9 +341,6 @@ fn delete_verified_item(
 
 /// 执行一圈清理（自动 `sweep`、手动 `clean` 或 `clean -n`）。
 pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
-    if !opts.dry_run {
-        crate::require_destructive_support()?;
-    }
     let has_procs = platform::supports_process_table();
     if !has_procs {
         if !opts.manual {
@@ -382,21 +359,15 @@ pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         return execute(repo, opts, prepare(repo, opts)?, None, started_at);
     }
 
-    // state.json 经已钉住目录句柄原子替换。同一秒内完成的另一圈优先，迟到失败不写回。
-    let before = probe_state_stat(&repo.state_dir)?;
+    // 锁外扫盘、持锁复核并清理；同一时间窗内先落盘的另一圈优先，迟到失败不覆盖其状态。
+    let before = probe_state_stamp(&repo.state_dir)?;
     let plan = prepare(repo, opts);
     crate::testhook::pause("before_sweep_lock");
-    let disk = PinnedDisk::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
+    let disk = DiskWorkspace::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
     let Some(_lock) = disk.try_lock().map_err(remove::map_error)? else {
         return Ok(SweepOutcome::Busy);
     };
-    if !disk.matches_path_now() {
-        return err(
-            "unsafe_path",
-            format!("disk 状态目录链已变化：{}", disk.path.display()),
-        );
-    }
-    if before != read_state_stat_in_dir(&disk.fd)? {
+    if before != probe_state_stamp(disk.state_dir())? {
         return Ok(SweepOutcome::Busy);
     }
     let result = disk
@@ -407,8 +378,11 @@ pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
     match result {
         Err(e) if e.is_code("changed") => Ok(SweepOutcome::Busy),
         Err(e) => {
-            if !opts.manual && disk.matches_path_now() && read_state_stat_in_dir(&disk.fd).is_ok() {
-                let _ = state::record_round_failure_pinned(&disk.fd, &e.message, started_at);
+            if !opts.manual
+                && remove::check_optional_regular_file(&repo.state_path(), "disk/state.json")
+                    .is_ok()
+            {
+                let _ = state::record_round_failure(&repo.state_path(), &e.message, started_at);
             }
             Err(e)
         }
@@ -420,7 +394,7 @@ fn execute(
     repo: &Repo,
     opts: &SweepOptions,
     plan: Plan,
-    disk: Option<&PinnedDisk>,
+    disk: Option<&DiskWorkspace>,
     started_at: i64,
 ) -> Result<SweepOutcome> {
     let Plan {
@@ -506,7 +480,7 @@ fn finish_execute(
     filter_dirs: &[PathBuf],
     total_samples: usize,
     interrupted_at: Option<usize>,
-    disk: Option<&PinnedDisk>,
+    disk: Option<&DiskWorkspace>,
     tracker: &mut SpaceTracker,
     discovered_paths: &HashSet<String>,
     acc: SweepAcc,
@@ -520,7 +494,7 @@ fn finish_execute(
         let remaining_count =
             acc.kept.len() + acc.failed.len() + total_samples.saturating_sub(stop_idx);
         if let Some(disk) = disk {
-            save_state_pinned(
+            save_state(
                 disk,
                 cfg,
                 tracker,
@@ -546,7 +520,7 @@ fn finish_execute(
     let tight = tracker.is_any_tight(acc.total_cache_bytes, cfg);
     let exhausted = tight && filter_dirs.is_empty();
     if let Some(disk) = disk {
-        save_state_pinned(
+        save_state(
             disk,
             cfg,
             tracker,
@@ -568,4 +542,57 @@ fn finish_execute(
         tight,
         exhausted,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aigit_plugin_kit::testing::TestRepo;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn sweep_cleans_idle_center_cache_and_writes_state() {
+        let tr = TestRepo::scratch("aigit-disk", "unified-sweep");
+        fs::create_dir_all(&tr.repo).unwrap();
+        tr.git(&tr.repo, &["init", "-q"]);
+        tr.git(&tr.repo, &["config", "user.email", "t@example.com"]);
+        tr.git(&tr.repo, &["config", "user.name", "tester"]);
+        fs::write(tr.repo.join("README.md"), "hi\n").unwrap();
+        tr.git(&tr.repo, &["add", "README.md"]);
+        tr.git(&tr.repo, &["commit", "-qm", "init"]);
+
+        let cache = tr.data_dir().join("demo/target");
+        fs::create_dir_all(cache.join("debug")).unwrap();
+        fs::write(
+            cache.join("CACHEDIR.TAG"),
+            crate::find::CACHEDIR_TAG_SIGNATURE,
+        )
+        .unwrap();
+        fs::write(cache.join("debug/bin.o"), vec![0u8; 4096]).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(20_000);
+        for p in [
+            cache.join("debug/bin.o"),
+            cache.join("debug"),
+            cache.join("CACHEDIR.TAG"),
+            cache.clone(),
+        ] {
+            let _ = fs::File::open(&p).and_then(|f| f.set_modified(old));
+        }
+
+        let repo = Repo::discover(&tr.repo).unwrap();
+        let SweepOutcome::Done(report) = run(
+            &repo,
+            &SweepOptions {
+                manual: true,
+                ..Default::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(report.cleaned.len(), 1, "{report:?}");
+        assert!(!cache.exists());
+        assert!(repo.state_path().is_file());
+    }
 }

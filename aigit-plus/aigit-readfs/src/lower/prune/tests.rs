@@ -1,40 +1,21 @@
-use super::auto::{AutoDecision, decide_auto};
-use super::refs::parse_packed_ref;
-use super::schedule::{
-    BASE_COOLDOWN_SECS, CooldownStamp, PendingRunner, ScheduleState, begin_auto_check,
-    commit_auto_backoff, enter_auto_prune, finish_real_prune, launch_auto_runner,
-    next_cooldown_stamp, pending_is_active, record_auto_runner_backoff, stamp_in_cooldown,
+use super::auto::{
+    AutoDecision, BASE_COOLDOWN_SECS, CooldownStamp, decide_auto, in_cooldown, next_cooldown_stamp,
+    quick_needs_prune, read_cooldown, record_cooldown, stamp_in_cooldown,
 };
+use super::refs::parse_packed_ref;
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp_store(tag: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "aigit-readfs-sched-{tag}-{}-{}",
+        "aigit-readfs-prune-{tag}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-fn read_last_prune_stamp(store: &Path) -> Option<CooldownStamp> {
-    let raw = std::fs::read_to_string(store.join(crate::lower::LAST_PRUNE)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn read_sched_state(store: &Path) -> ScheduleState {
-    let raw = std::fs::read_to_string(store.join(crate::lower::PRUNE_SCHEDULE_STATE)).unwrap();
-    serde_json::from_str(&raw).unwrap()
 }
 
 #[test]
@@ -89,20 +70,34 @@ fn auto_decision_always_runs_for_orphans_and_backoffs_unexpired_overflow() {
 }
 
 #[test]
-fn pending_runner_lease_and_cooldown_handle_bounds_and_clock_skew() {
-    let lease_ms = timeouts::AUTO_PRUNE_LAUNCH_LEASE.as_millis() as u64;
-    let p = Some(PendingRunner {
-        real_prune_gen: 0,
-        launched_at_ms: 10_000,
-        bypass_backoff: false,
-    });
-    assert!(!pending_is_active(None, 10_000));
-    assert!(pending_is_active(p, 10_000));
-    assert!(pending_is_active(p, 10_000 + lease_ms - 1));
-    assert!(!pending_is_active(p, 10_000 + lease_ms));
-    // 时钟回拨时绝不永久卡住占位。
-    assert!(!pending_is_active(p, 9_999));
+fn quick_needs_prune_triggers_on_orphans_or_threshold_overflow_without_stat() {
+    let store = temp_store("quick-peek");
+    assert!(!quick_needs_prune(&store, 2).unwrap());
 
+    std::fs::create_dir_all(store.join("notes")).unwrap();
+    std::fs::create_dir_all(store.join(".locks")).unwrap();
+    assert!(!quick_needs_prune(&store, 2).unwrap());
+
+    for i in 0..2 {
+        std::fs::create_dir_all(store.join(format!("{i:040x}"))).unwrap();
+    }
+    assert!(!quick_needs_prune(&store, 2).unwrap());
+
+    let orphan = store.join(".tmp-orphan");
+    std::fs::create_dir_all(&orphan).unwrap();
+    assert!(quick_needs_prune(&store, 2).unwrap());
+    std::fs::remove_dir_all(&orphan).unwrap();
+    assert!(!quick_needs_prune(&store, 2).unwrap());
+
+    std::fs::create_dir_all(store.join(format!("{:040x}", 2))).unwrap();
+    assert!(quick_needs_prune(&store, 2).unwrap());
+
+    let _ = std::fs::remove_dir_all(&store);
+    assert!(!quick_needs_prune(&store, 2).unwrap());
+}
+
+#[test]
+fn cooldown_handles_bounds_clock_skew_and_backoff_progression() {
     let stamp = Some(CooldownStamp {
         at: 1000,
         cooldown_secs: 300,
@@ -120,89 +115,57 @@ fn pending_runner_lease_and_cooldown_handle_bounds_and_clock_skew() {
         next_cooldown_stamp(stamp, true, 2000).cooldown_secs,
         BASE_COOLDOWN_SECS
     );
-}
 
-#[test]
-fn schedule_state_machine_prevents_backoff_from_blocking_run_and_avoids_double_backoff() {
-    let store = temp_store("backoff-vs-run");
-    let expired = CooldownStamp {
-        at: now_secs().saturating_sub(1000),
-        cooldown_secs: 300,
-    };
-    std::fs::write(
-        store.join(crate::lower::LAST_PRUNE),
-        serde_json::to_vec(&expired).unwrap(),
-    )
-    .unwrap();
-
-    // A 和 B 基于同一旧快照通过前检。
-    let snap_a = begin_auto_check(&store).unwrap().unwrap();
-    let snap_b = begin_auto_check(&store).unwrap().unwrap();
-
-    // A 先落盘 Backoff（300 -> 600）。
-    commit_auto_backoff(&store, snap_a).unwrap();
-    let after_a = read_last_prune_stamp(&store).unwrap();
-    assert_eq!(after_a.cooldown_secs, 600);
-
-    // B 的新 Run 仍可启动唯一 runner，且带 bypass_backoff。
-    let mut spawned = 0usize;
-    assert!(
-        launch_auto_runner(&store, snap_b, || {
-            spawned += 1;
-            Ok(())
-        })
+    let store = temp_store("cooldown-io");
+    assert!(!in_cooldown(&store));
+    record_cooldown(&store, false);
+    assert!(in_cooldown(&store));
+    assert_eq!(
+        read_cooldown(&store).unwrap().cooldown_secs,
+        BASE_COOLDOWN_SECS
+    );
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap()
+        .as_secs();
+    assert!(read_cooldown(&store).unwrap().at <= now_secs);
+    record_cooldown(&store, false);
+    assert_eq!(
+        read_cooldown(&store).unwrap().cooldown_secs,
+        BASE_COOLDOWN_SECS * 2
     );
-    assert_eq!(spawned, 1);
-    assert!(
-        read_sched_state(&store)
-            .pending_runner
-            .unwrap()
-            .bypass_backoff
+    record_cooldown(&store, true);
+    assert_eq!(
+        read_cooldown(&store).unwrap().cooldown_secs,
+        BASE_COOLDOWN_SECS
     );
-
-    // 启动占位有效期内，另一个同批 Run 不得二次拉起。
-    assert!(
-        !launch_auto_runner(&store, snap_b, || {
-            spawned += 1;
-            Ok(())
-        })
-        .unwrap()
-    );
-    assert_eq!(spawned, 1);
-
-    // runner 接管时允许越过 A 的 Backoff，且完成后若删 0 份不二次翻倍到 1200。
-    let (guard, ctx) = enter_auto_prune(&store).unwrap().unwrap();
-    assert!(ctx.bypassed_backoff);
-    assert!(read_sched_state(&store).pending_runner.is_none());
-    finish_real_prune(&store, false, Some(ctx));
-    drop(guard);
-    assert_eq!(read_last_prune_stamp(&store).unwrap().cooldown_secs, 600);
-    assert_eq!(read_sched_state(&store).real_prune_gen, 1);
-
-    // 若绕过 Backoff 的 runner 复核落入 Backoff，同样不二次翻倍。
     let _ = std::fs::remove_dir_all(&store);
 }
 
 #[test]
-fn schedule_state_machine_rolls_back_on_spawn_error_and_respects_runner_backoff_bypass() {
-    let store = temp_store("spawn-err");
-    let snap = begin_auto_check(&store).unwrap().unwrap();
-    let err = launch_auto_runner(&store, snap, || Err(crate::Error::new("io", "boom")));
-    assert!(err.is_err());
-    assert!(read_sched_state(&store).pending_runner.is_none());
+fn is_recent_short_circuits_on_dir_mtime_and_falls_back_to_lock_mtime() {
+    let store = temp_store("is-recent");
+    let dir = store.join(format!("{:040x}", 1));
+    let lock = entry_lock_path(&store, &format!("{:040x}", 1));
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = SystemTime::now();
+    let one_hour = Duration::from_secs(3600);
 
-    // 启动失败回滚后，下一次检查仍可立即启动。
-    let snap2 = begin_auto_check(&store).unwrap().unwrap();
-    commit_auto_backoff(&store, snap2).unwrap();
-    let backed_off = read_last_prune_stamp(&store).unwrap();
-    assert_eq!(backed_off.cooldown_secs, BASE_COOLDOWN_SECS);
-    assert!(launch_auto_runner(&store, snap2, || Ok(())).unwrap());
-    let (guard, ctx) = enter_auto_prune(&store).unwrap().unwrap();
-    assert!(ctx.bypassed_backoff);
-    record_auto_runner_backoff(&store, ctx).unwrap();
-    drop(guard);
-    assert_eq!(read_last_prune_stamp(&store).unwrap(), backed_off);
+    assert!(is_recent(&dir, &lock, false, now, one_hour).unwrap());
+    assert!(is_recent(&dir, &lock, false, now, EXPIRE_NEVER).unwrap());
+    assert!(!is_recent(&dir, &lock, false, now, Duration::ZERO).unwrap());
+
+    let old = now - Duration::from_secs(48 * 3600);
+    std::fs::File::open(&dir)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert!(!is_recent(&dir, &lock, false, now, one_hour).unwrap());
+
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    assert!(is_recent(&dir, &lock, false, now, one_hour).unwrap());
+    assert!(!is_recent(&dir, &lock, true, now, one_hour).unwrap());
 
     let _ = std::fs::remove_dir_all(&store);
 }

@@ -133,32 +133,6 @@ fn same_size_replacement_is_preserved_even_with_now() {
 }
 
 #[test]
-fn cache_changed_after_atomic_move_is_restored_and_reported_busy() {
-    let lab = Lab::new("sweep-after-move");
-    let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let artifact = cache.join("debug/artifact.bin");
-    let staging = lab.data_dir().join("disk/staging");
-    let out = paused_with(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_cache_rename_before_verify",
-        || {
-            let moved = fs::read_dir(&staging)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
-            fs::write(moved.join("debug/artifact.bin"), vec![b'n'; 4096]).unwrap();
-        },
-    )
-    .0;
-    assert_busy_without_failure(&out, &lab);
-    assert_eq!(fs::read(artifact).unwrap(), vec![b'n'; 4096]);
-    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
-}
-
-#[test]
 fn same_cache_under_a_replaced_parent_is_preserved() {
     let lab = Lab::new("sweep-parent");
     let owner = lab.data_dir().join("plugin");
@@ -201,12 +175,11 @@ fn hold_acquired_after_measurement_protects_worktree() {
 }
 
 #[test]
-fn interrupted_rename_leaves_no_state_and_retry_preserves_staging_durably() {
+fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
     let lab = Lab::new("sweep-retry");
     lab.config_set("aigit-disk.minFree", "0%");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let staging = lab.data_dir().join("disk/staging");
-    let preserved = lab.data_dir().join("disk/preserved");
+    let trash = lab.data_dir().join("disk/trash");
     let killed = lab.exec(
         DISK,
         &lab.repo(),
@@ -218,25 +191,14 @@ fn interrupted_rename_leaves_no_state_and_retry_preserves_staging_durably() {
         None,
     );
     assert_eq!(killed.code, 99, "{} {}", killed.out, killed.err);
-    assert_eq!(fs::read_dir(&staging).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
     assert!(!cache.exists());
     assert!(!lab.data_dir().join("disk/state.json").exists());
     make_tagged_cache(&lab.repo(), "target", 0, 8192);
     assert_eq!(lab.sweep().code, 0);
-    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
-    let saved = fs::read_dir(&preserved)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert_eq!(
-        fs::metadata(saved.join("debug/artifact.bin"))
-            .unwrap()
-            .len(),
-        4096
-    );
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
     assert!(cache.is_dir());
+    assert!(lab.data_dir().join("disk/state.json").is_file());
 }
 
 #[cfg(unix)]

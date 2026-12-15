@@ -224,7 +224,7 @@ pub(crate) fn attach_log_on_err(f: SetupFailure, layer: &Path) -> SetupFailure {
     match f {
         SetupFailure::Err(mut err) => {
             let tail = read_log_tail(&layer.join("mount.log"));
-            if !tail.is_empty() && !err.message.contains(&tail) {
+            if !tail.is_empty() {
                 err.message = format!("{}（mount.log：{}）", err.message, tail);
             }
             SetupFailure::Err(err)

@@ -13,7 +13,6 @@
 
 mod auto;
 mod refs;
-mod schedule;
 #[cfg(test)]
 mod tests;
 
@@ -27,12 +26,10 @@ use crate::config::RepoCtx;
 use crate::slots::io_error;
 use crate::{Result, timeouts};
 use aigit_plugin_kit::fsutil::{self, FileLock};
-use auto::{AutoDecision, decide_auto, expire_secs, is_never};
+use auto::{AutoDecision, decide_auto, expire_secs, in_cooldown, is_never, record_cooldown};
 use refs::RefCollector;
-use schedule::{
-    AutoRunContext, enter_auto_prune, finish_real_prune, in_cooldown, record_auto_runner_backoff,
-};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,8 +79,16 @@ enum RunMode {
 }
 
 enum StoreEntry {
-    Orphan { name: String, path: PathBuf },
-    Commit { name: String, path: PathBuf },
+    Orphan {
+        name: String,
+        path: PathBuf,
+    },
+    Commit {
+        name: String,
+        path: PathBuf,
+        /// 自动清理单次扫描缓存的过期判定；手动模式为 `None`（按挂载优先口径分类）。
+        expired: Option<bool>,
+    },
 }
 
 /// RAII 守卫：在 `prune_one` 为旧无锁下层刚建出锁文件后，无论正常保留还是提前 `?` 报错退出，
@@ -184,8 +189,19 @@ fn acquire_manual_prune_lock(store: &Path, dry_run: bool) -> Result<Option<FileL
     ))
 }
 
-fn list_store_entries(store: &Path) -> Result<Vec<StoreEntry>> {
+/// 枚举下层库条目；提供 `expire_check` 时在同一次遍历内顺带判定宽限期并统计，
+/// 供自动清理在锁外单次完成阈值判定与候选采集，避免重复 `read_dir` 和对未过期条目二次 `stat`。
+fn scan_store_entries(
+    store: &Path,
+    expire_check: Option<(SystemTime, Duration)>,
+) -> Result<(Vec<StoreEntry>, usize, usize, usize)> {
+    if expire_check.is_some() {
+        crate::testhook::pause("auto_prune_before_count");
+    }
     let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut expired_count = 0usize;
+    let mut orphans = 0usize;
     for entry in std::fs::read_dir(store).map_err(|e| io_error(store, e))? {
         let entry = entry.map_err(|e| io_error(store, e))?;
         if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -195,18 +211,32 @@ fn list_store_entries(store: &Path) -> Result<Vec<StoreEntry>> {
         let Some(name) = name.to_str() else { continue };
         let path = entry.path();
         if name.starts_with(".tmp-") || name.starts_with(".trash-") {
+            orphans += 1;
             out.push(StoreEntry::Orphan {
                 name: name.to_string(),
                 path,
             });
         } else if is_commit_hex(name) {
+            total += 1;
+            let expired = match expire_check {
+                Some((now, expire)) => {
+                    let lock_path = entry_lock_path(store, name);
+                    let exp = !is_recent(&path, &lock_path, false, now, expire)?;
+                    if exp {
+                        expired_count += 1;
+                    }
+                    Some(exp)
+                }
+                None => None,
+            };
             out.push(StoreEntry::Commit {
                 name: name.to_string(),
                 path,
+                expired,
             });
         }
     }
-    Ok(out)
+    Ok((out, total, expired_count, orphans))
 }
 
 fn run_prune(
@@ -225,33 +255,36 @@ fn run_prune(
         }));
     }
     let store = std::fs::canonicalize(&opts.store).map_err(|e| io_error(&opts.store, e))?;
-    let (_prune_guard, auto_ctx): (Option<FileLock>, Option<AutoRunContext>) = match mode {
-        RunMode::Manual => (acquire_manual_prune_lock(&store, opts.dry_run)?, None),
-        RunMode::Auto { .. } => {
+    let now = SystemTime::now();
+    let (_prune_guard, entries): (Option<FileLock>, Vec<StoreEntry>) = match mode {
+        RunMode::Manual => {
+            let guard = acquire_manual_prune_lock(&store, opts.dry_run)?;
+            let (entries, ..) = scan_store_entries(&store, None)?;
+            (guard, entries)
+        }
+        RunMode::Auto { threshold } => {
             crate::testhook::pause("auto_prune_runner_before_lock");
-            let Some((guard, ctx)) = enter_auto_prune(&store)? else {
+            let lock_path = store.join(PRUNE_LOCK);
+            let Some(guard) =
+                fsutil::try_lock_exclusive(&lock_path).map_err(|e| io_error(&lock_path, e))?
+            else {
                 return Ok(None);
             };
-            (Some(guard), Some(ctx))
-        }
-    };
-
-    let now = SystemTime::now();
-    // 单次枚举目录，自动模式阈值判定与后续扫描直接复用，不再重复 `read_dir`（C7）。
-    let entries = list_store_entries(&store)?;
-    if let RunMode::Auto { threshold } = mode {
-        let (total, expired, orphans) = count_from_entries(&store, &entries, now, opts.expire)?;
-        match decide_auto(total, expired, orphans, threshold) {
-            AutoDecision::Skip => return Ok(None),
-            AutoDecision::Backoff => {
-                if let Some(ctx) = auto_ctx {
-                    record_auto_runner_backoff(&store, ctx)?;
-                }
+            if in_cooldown(&store) {
                 return Ok(None);
             }
-            AutoDecision::Run => {}
+            let (entries, total, expired, orphans) =
+                scan_store_entries(&store, Some((now, opts.expire)))?;
+            match decide_auto(total, expired, orphans, threshold) {
+                AutoDecision::Skip => return Ok(None),
+                AutoDecision::Backoff => {
+                    record_cooldown(&store, false);
+                    return Ok(None);
+                }
+                AutoDecision::Run => (Some(guard), entries),
+            }
         }
-    }
+    };
 
     let mut collector = RefCollector::new(&store, common_dir, &opts.extra_layers);
     let (main_commit, referenced) = collector.collect()?;
@@ -282,37 +315,23 @@ fn run_prune(
     )?;
 
     if !opts.dry_run {
-        sweep_dangling_locks(&store, &locks_dir);
+        let pruned_commits: HashSet<&str> = report.pruned.iter().map(String::as_str).collect();
+        let surviving_commits: HashSet<&str> = entries
+            .iter()
+            .filter_map(|e| match e {
+                StoreEntry::Commit { name, .. } if !pruned_commits.contains(name.as_str()) => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        sweep_dangling_locks(&store, &locks_dir, &surviving_commits);
         let did_work = !report.pruned.is_empty() || !report.pruned_tmp.is_empty();
-        finish_real_prune(&store, did_work, auto_ctx);
+        record_cooldown(&store, did_work);
     }
     report.pruned.sort();
     report.pruned_tmp.sort();
     Ok(Some(report))
-}
-
-fn count_from_entries(
-    store: &Path,
-    entries: &[StoreEntry],
-    now: SystemTime,
-    expire: Duration,
-) -> Result<(usize, usize, usize)> {
-    let mut total = 0usize;
-    let mut expired = 0usize;
-    let mut orphans = 0usize;
-    for item in entries {
-        match item {
-            StoreEntry::Orphan { .. } => orphans += 1,
-            StoreEntry::Commit { name, path } => {
-                total += 1;
-                let lock_path = entry_lock_path(store, name);
-                if !is_recent(path, &lock_path, false, now, expire)? {
-                    expired += 1;
-                }
-            }
-        }
-    }
-    Ok((total, expired, orphans))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,7 +341,7 @@ fn scan_entries(
     opts: &PruneOptions,
     collector: &mut RefCollector<'_>,
     main_commit: Option<&str>,
-    referenced: &std::collections::HashSet<String>,
+    referenced: &HashSet<String>,
     now: SystemTime,
     report: &mut PruneReport,
 ) -> Result<()> {
@@ -333,13 +352,21 @@ fn scan_entries(
                     report.pruned_tmp.push(name.clone());
                 }
             }
-            StoreEntry::Commit { name, path } => {
+            StoreEntry::Commit {
+                name,
+                path,
+                expired,
+            } => {
                 if main_commit == Some(name.as_str()) {
                     report.kept.main += 1;
                     continue;
                 }
                 if referenced.contains(name.as_str()) {
                     report.kept.referenced += 1;
+                    continue;
+                }
+                if *expired == Some(false) {
+                    report.kept.recent += 1;
                     continue;
                 }
                 let lock_path = entry_lock_path(store, name);
@@ -392,26 +419,11 @@ fn prune_orphan_entry(store: &Path, dir: &Path, name: &str, dry_run: bool) -> Re
     Ok(true)
 }
 
-fn last_used(
-    dir: &Path,
-    lock_path: &Path,
-    lock_just_created: bool,
-    now: SystemTime,
-) -> Result<SystemTime> {
-    let dir_t = match std::fs::metadata(dir) {
-        Ok(m) => m.modified().unwrap_or(now),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(now),
-        Err(e) => return Err(io_error(dir, e)),
-    };
-    if lock_just_created {
-        return Ok(dir_t);
+fn time_is_recent(t: SystemTime, now: SystemTime, expire: Duration) -> bool {
+    match now.duration_since(t) {
+        Ok(age) => age < expire,
+        Err(_) => true,
     }
-    let lock_t = match std::fs::metadata(lock_path) {
-        Ok(m) => Some(m.modified().unwrap_or(now)),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(io_error(lock_path, e)),
-    };
-    Ok(lock_t.map_or(dir_t, |lt| dir_t.max(lt)))
 }
 
 pub(super) fn is_recent(
@@ -427,10 +439,21 @@ pub(super) fn is_recent(
     if expire.is_zero() {
         return Ok(false);
     }
-    let used = last_used(dir, lock_path, lock_just_created, now)?;
-    match now.duration_since(used) {
-        Ok(age) => Ok(age < expire),
-        Err(_) => Ok(true),
+    let dir_t = match std::fs::metadata(dir) {
+        Ok(m) => m.modified().unwrap_or(now),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(io_error(dir, e)),
+    };
+    if time_is_recent(dir_t, now, expire) {
+        return Ok(true);
+    }
+    if lock_just_created {
+        return Ok(false);
+    }
+    match std::fs::metadata(lock_path) {
+        Ok(m) => Ok(time_is_recent(m.modified().unwrap_or(now), now, expire)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_error(lock_path, e)),
     }
 }
 
@@ -523,10 +546,11 @@ fn prune_one(
 }
 
 /// 清掉对应目录已不存在且无人锁着的残余 `.locks/*.lock` 文件（含提交锁与 `.tmp`/`.trash` 锁）。
-fn sweep_dangling_locks(store: &Path, locks_dir: &Path) {
+fn sweep_dangling_locks(store: &Path, locks_dir: &Path, surviving_commits: &HashSet<&str>) {
     let Ok(entries) = std::fs::read_dir(locks_dir) else {
         return;
     };
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
@@ -535,14 +559,14 @@ fn sweep_dangling_locks(store: &Path, locks_dir: &Path) {
         };
         let managed =
             is_commit_hex(stem) || stem.starts_with(".tmp-") || stem.starts_with(".trash-");
-        if !managed || store.join(stem).exists() {
+        if !managed || surviving_commits.contains(stem) || store.join(stem).exists() {
             continue;
         }
         let path = entry.path();
         if (stem.starts_with(".tmp-") || stem.starts_with(".trash-"))
             && let Ok(meta) = std::fs::symlink_metadata(&path)
             && let Ok(mtime) = meta.modified()
-            && SystemTime::now()
+            && now
                 .duration_since(mtime)
                 .is_ok_and(|age| age < timeouts::PRUNE_LOCK_FRESH_GRACE)
         {

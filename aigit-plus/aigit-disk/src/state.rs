@@ -2,10 +2,8 @@
 
 use crate::{Error, Result};
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::platform::DirFd;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -96,29 +94,10 @@ pub fn read(path: &Path) -> Result<Option<State>> {
     Ok(Some(state))
 }
 
-/// 相对已钉住的 `disk/` 目录句柄读取状态文件（绝不经路径打开）。
-pub(crate) fn read_pinned(disk_fd: &DirFd) -> Result<Option<State>> {
-    let bytes = match disk_fd.read_file(OsStr::new("state.json")) {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let state: State = serde_json::from_slice(&bytes)
-        .map_err(|e| Error::new("state", format!("读取 state.json 失败：{e}")))?;
-    Ok(Some(state))
-}
-
 /// 原子写入状态文件。
 pub fn write(path: &Path, state: &State) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state)?;
     fsutil::write_atomic(path, &bytes, true, false)?;
-    Ok(())
-}
-
-/// 相对已钉住的 `disk/` 目录句柄原子写入 `state.json`（绝不经路径打开）。
-pub(crate) fn write_pinned(disk_fd: &DirFd, state: &State) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(state)?;
-    disk_fd.write_file_atomic(OsStr::new("state.json"), &bytes, true)?;
     Ok(())
 }
 
@@ -149,17 +128,6 @@ pub fn record_round_failure(path: &Path, error: &str, started_at: i64) -> Result
     let st = read(path).ok().flatten().unwrap_or_default();
     let st = apply_round_failure(st, error, started_at);
     write(path, &st)
-}
-
-/// 相对已钉住的 `disk/` 目录句柄记录自动整圈失败。
-pub(crate) fn record_round_failure_pinned(
-    disk_fd: &DirFd,
-    error: &str,
-    started_at: i64,
-) -> Result<()> {
-    let st = read_pinned(disk_fd).ok().flatten().unwrap_or_default();
-    let st = apply_round_failure(st, error, started_at);
-    write_pinned(disk_fd, &st)
 }
 
 /// 按本圈结果更新连续失败计数：

@@ -139,15 +139,23 @@ impl PruneOutcome {
     pub fn to_json(&self) -> Value {
         match self {
             Self::Busy => json!({"ok": true, "busy": true}),
-            Self::Done(r) => json!({
-                "ok": true,
-                "dry_run": r.dry_run,
-                "expire": r.expire,
-                "dirs": r.dirs,
-                "freed": r.freed,
-                "skipped_procs": r.skipped_procs,
-                "notes": r.notes,
-            }),
+            Self::Done(r) => {
+                let mut notes = r.notes.clone();
+                if let Some(n) = r.skipped_procs
+                    && n > 0
+                {
+                    notes.push(crate::du::format_skipped_procs_note(n));
+                }
+                json!({
+                    "ok": true,
+                    "dry_run": r.dry_run,
+                    "expire": r.expire,
+                    "dirs": r.dirs,
+                    "freed": r.freed,
+                    "skipped_procs": r.skipped_procs,
+                    "notes": notes,
+                })
+            }
         }
     }
 
@@ -214,10 +222,13 @@ pub fn render_report_with_verbose(r: &PruneReport, verbose: bool) -> String {
     }
 
     for note in &r.notes {
-        if !verbose && crate::du::is_skipped_procs_note(note) {
-            continue;
-        }
         lines.push(format!("提示：{note}"));
+    }
+    if verbose
+        && let Some(n) = r.skipped_procs
+        && n > 0
+    {
+        lines.push(format!("提示：{}", crate::du::format_skipped_procs_note(n)));
     }
 
     lines.join("\n")

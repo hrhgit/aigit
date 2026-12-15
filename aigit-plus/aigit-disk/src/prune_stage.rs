@@ -4,11 +4,12 @@
 //! 删除没做成或中途被杀时，优先按非覆盖方式挪回原处；无法安全放回的移入持久目录
 //! `<数据目录>/disk/preserved/`（保留原相对路径与来源元数据），供用户找回。
 
-pub(crate) use crate::prune_recover::recover_interrupted_in_disk;
+pub(crate) use crate::prune_recover::recover_interrupted_locked;
 pub use crate::prune_recover::{has_pending_for, recover_interrupted};
 
 use crate::owned::ProvenFile;
 use crate::prune_guard::verify_exact_worktree_dir;
+use crate::remove::{ensure_real_dir, remove_tree_nofollow};
 use crate::{now, testhook};
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::owned::{file_digest, parents_real};
@@ -71,7 +72,7 @@ impl Staged {
     /// 删工作目录成功后丢掉已作证的暂存副本。
     pub fn discard(self) {
         if let Some(dir) = &self.stage_dir {
-            let _ = fs::remove_dir_all(dir);
+            let _ = remove_tree_nofollow(dir);
         }
     }
 
@@ -118,7 +119,7 @@ impl Staged {
             );
         }
         if all_drained {
-            let _ = fs::remove_dir_all(stage_dir);
+            let _ = remove_tree_nofollow(stage_dir);
         }
         preserved
     }
@@ -275,10 +276,9 @@ pub(crate) fn move_to_preserved(
     rel: &str,
     staged: &Path,
 ) -> io::Result<PathBuf> {
-    let base = state_dir
-        .join(PRESERVED_SUBDIR)
-        .join(run_id)
-        .join(wt_label(wt));
+    let preserved_root = state_dir.join(PRESERVED_SUBDIR);
+    ensure_real_dir(&preserved_root, "disk/preserved").map_err(|e| e.into_io())?;
+    let base = preserved_root.join(run_id).join(wt_label(wt));
     let mut dst = base.join(rel);
     if fs::symlink_metadata(&dst).is_ok() {
         let mut n = 1u32;
@@ -293,6 +293,12 @@ pub(crate) fn move_to_preserved(
     }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
+    }
+    if !parents_real(&preserved_root, &format!("{run_id}/{}/{rel}", wt_label(wt))) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "preserved 目标父目录不是真实目录",
+        ));
     }
     fs::rename(staged, &dst)?;
     Ok(dst)
@@ -335,7 +341,11 @@ pub(crate) fn parse_stage_meta(bytes: &[u8]) -> Result<StageMeta, ()> {
 }
 
 pub(crate) fn read_stage_meta(run_dir: &Path) -> Result<StageMeta, ()> {
-    let bytes = fs::read(run_dir.join(META_NAME)).map_err(|_| ())?;
+    let meta_path = run_dir.join(META_NAME);
+    if !fs::symlink_metadata(&meta_path).is_ok_and(|m| m.file_type().is_file()) {
+        return Err(());
+    }
+    let bytes = fs::read(&meta_path).map_err(|_| ())?;
     parse_stage_meta(&bytes)
 }
 
@@ -365,6 +375,9 @@ pub(crate) fn write_preserved_meta(
     reason: &str,
     rels: &[String],
 ) {
+    if ensure_real_dir(&state_dir.join(PRESERVED_SUBDIR), "disk/preserved").is_err() {
+        return;
+    }
     if let Some(bytes) = serialize_preserved_meta(wt, git_dir, reason, rels) {
         let path = state_dir
             .join(PRESERVED_SUBDIR)

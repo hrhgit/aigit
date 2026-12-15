@@ -117,7 +117,7 @@ pub(crate) fn remove_worktree(
     branch: &Option<String>,
     all_wt_norms: &[PathBuf],
     ignored: IgnoredOk,
-    disk: &remove::PinnedDisk,
+    disk: &remove::DiskWorkspace,
 ) -> Result<std::result::Result<(), PruneDirEntry>> {
     let dir_str = wt.path.to_string_lossy().into_owned();
     let staged = match prune_stage::stage(
@@ -162,23 +162,22 @@ pub(crate) fn remove_worktree(
             return Err(e);
         }
     };
-    for cache in &rescan.scan.caches {
-        if let Err((reason, msg)) = verify_cache_before_remove(repo, wt, verified, &cache.path) {
-            let keep = PruneDirEntry::keep(&dir_str, branch.clone(), reason, msg);
-            return Ok(Err(with_restore(keep, staged)));
+    if let Some(entry) = match remove_worktree_caches(
+        repo,
+        wt,
+        verified,
+        &rescan.scan.caches,
+        &dir_str,
+        branch,
+        disk,
+    ) {
+        Ok(entry) => entry,
+        Err(e) => {
+            restore_quietly(staged);
+            return Err(e);
         }
-        match remove::remove_cache_in_disk(disk, &cache.path) {
-            Ok(_) => {}
-            Err(e @ remove::RemoveError::UnsafePath(_)) => {
-                restore_quietly(staged);
-                return Err(remove::map_error(e));
-            }
-            Err(remove::RemoveError::Io(e)) => {
-                let msg = format!("清理缓存 {} 失败：{e}", cache.path.display());
-                let failed = PruneDirEntry::failed(&dir_str, branch.clone(), None, msg);
-                return Ok(Err(with_restore(failed, staged)));
-            }
-        }
+    } {
+        return Ok(Err(with_restore(entry, staged)));
     }
     let rm_out = match run_git_worktree_remove(repo, &dir_str) {
         Ok(out) => out,
@@ -193,6 +192,52 @@ pub(crate) fn remove_worktree(
     testhook::failpoint("after_worktree_remove");
     staged.discard();
     Ok(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_worktree_caches(
+    repo: &Repo,
+    wt: &WorktreeInfo,
+    verified: &VerifiedWorktree,
+    caches: &[crate::find::CacheCandidate],
+    dir_str: &str,
+    branch: &Option<String>,
+    disk: &remove::DiskWorkspace,
+) -> Result<Option<PruneDirEntry>> {
+    for cache in caches {
+        if let Err((reason, msg)) = verify_cache_before_remove(repo, wt, verified, &cache.path) {
+            return Ok(Some(PruneDirEntry::keep(
+                dir_str,
+                branch.clone(),
+                reason,
+                msg,
+            )));
+        }
+        let rm_res =
+            remove::remove_cache_in_scope(disk.state_dir(), &cache.path, Some(&wt.path), false);
+        match rm_res {
+            Ok(remove::RemoveMethod::Changed) => {
+                return Ok(Some(PruneDirEntry::keep(
+                    dir_str,
+                    branch.clone(),
+                    REASON_LINK,
+                    "缓存或上层目录在删除前已变化，不动",
+                )));
+            }
+            Ok(_) => {}
+            Err(e @ remove::RemoveError::UnsafePath(_)) => return Err(remove::map_error(e)),
+            Err(remove::RemoveError::Io(e)) => {
+                let msg = format!("清理缓存 {} 失败：{e}", cache.path.display());
+                return Ok(Some(PruneDirEntry::failed(
+                    dir_str,
+                    branch.clone(),
+                    None,
+                    msg,
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn run_git_worktree_remove(repo: &Repo, dir_str: &str) -> Result<git::Out> {

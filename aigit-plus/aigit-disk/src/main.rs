@@ -119,7 +119,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Du { verbose } => {
             let report = du::collect(&repo)?;
             let text = du::render_with_verbose(&report, *verbose);
-            cli.global.say(report, text);
+            cli.global.say(report.json, text);
         }
         Cmd::Clean { dry_run, now, dirs } => {
             let resolved_dirs: Vec<PathBuf> = dirs

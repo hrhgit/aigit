@@ -135,8 +135,22 @@ fn measure_all_caches(
     Ok((held_map, all_measured))
 }
 
+/// 单条 `du` 提示，结构化区分是否仅在 `--verbose` 文本输出中显示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuNote {
+    pub text: String,
+    pub verbose_only: bool,
+}
+
+/// `aigit disk du` 收集到的完整报告（JSON 数据与结构化提示）。
+#[derive(Debug, Clone)]
+pub struct DuReport {
+    pub json: Value,
+    pub notes: Vec<DuNote>,
+}
+
 /// 收集 `aigit disk du --json` 的完整报告。
-pub fn collect(repo: &Repo) -> Result<Value> {
+pub fn collect(repo: &Repo) -> Result<DuReport> {
     let cfg = Config::load(repo)?;
     let discover = find::discover_all(repo, &cfg)?;
     let procs = platform::list_processes();
@@ -210,8 +224,9 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         .collect();
     let procs_skipped = procs.as_ref().map(|p| p.skipped);
     let notes = build_notes(platform::is_wsl(), cfg.max_size.is_some(), procs_skipped);
+    let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
 
-    Ok(json!({
+    let json = json!({
         "ok": true,
         "dirs": dir_rows,
         "center": {
@@ -229,32 +244,36 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "cleanable": grouped.cleanable_bytes,
         },
         "skipped_procs": procs_skipped,
-        "notes": notes,
-    }))
+        "notes": note_texts,
+    });
+    Ok(DuReport { json, notes })
 }
 
 pub fn format_skipped_procs_note(n: usize) -> String {
     format!("读取进程表时跳过了 {n} 个无权限访问的进程（通常是其他用户或内核进程）")
 }
 
-pub fn is_skipped_procs_note(note: &str) -> bool {
-    note.starts_with("读取进程表时跳过了 ") && note.contains("无权限访问的进程")
-}
-
-pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<String> {
+pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<DuNote> {
     let mut notes = Vec::new();
     if is_wsl && !has_max_size {
-        notes.push(
-            "当前运行在 WSL 中且未设 aigit-disk.maxSize：虚拟盘看到的剩余空间可能大于宿主机实际剩余，建议设置 aigit-disk.maxSize".into(),
-        );
+        notes.push(DuNote {
+            text: "当前运行在 WSL 中且未设 aigit-disk.maxSize：虚拟盘看到的剩余空间可能大于宿主机实际剩余，建议设置 aigit-disk.maxSize".into(),
+            verbose_only: false,
+        });
     }
     match procs_skipped {
         Some(n) if n > 0 => {
-            notes.push(format_skipped_procs_note(n));
+            notes.push(DuNote {
+                text: format_skipped_procs_note(n),
+                verbose_only: true,
+            });
         }
         Some(_) => {}
         None => {
-            notes.push("当前系统不支持读取进程表，仅能按写入时间与占位判断".into());
+            notes.push(DuNote {
+                text: "当前系统不支持读取进程表，仅能按写入时间与占位判断".into(),
+                verbose_only: false,
+            });
         }
     }
     notes
@@ -326,64 +345,25 @@ fn measure_ignored(wt: &WorktreeScan, exclude_paths: &[PathBuf]) -> (TreeStats, 
 }
 
 /// 渲染给人看的 `du` 文字版（默认静默跳过无权限进程的正常提示）。
-pub fn render(report: &Value) -> String {
+pub fn render(report: &DuReport) -> String {
     render_with_verbose(report, false)
 }
 
 /// 渲染给人看的 `du` 文字版；`verbose = true` 时照实输出读取进程表跳过的无权限进程数。
-pub fn render_with_verbose(report: &Value, verbose: bool) -> String {
+pub fn render_with_verbose(report: &DuReport, verbose: bool) -> String {
     let now_secs = now();
+    let json = &report.json;
     let mut lines = Vec::new();
 
-    if let Some(dirs) = report["dirs"].as_array() {
+    if let Some(dirs) = json["dirs"].as_array() {
         for d in dirs {
-            let dir = d["dir"].as_str().unwrap_or("");
-            let branch = d["branch"].as_str().unwrap_or("(游离)");
-            let tracked = d["tracked"]["bytes"].as_u64().unwrap_or(0);
-            let generated = d["generated"]["bytes"].as_u64().unwrap_or(0);
-            let ignored = d["ignored"]["bytes"].as_u64().unwrap_or(0);
-            let untracked = d["untracked"]["bytes"].as_u64().unwrap_or(0);
-            let caches = d["caches"].as_array().map_or(&[][..], Vec::as_slice);
-            let cache_sum: u64 = caches
-                .iter()
-                .map(|c| c["bytes"].as_u64().unwrap_or(0))
-                .sum();
-
-            let mut flags = Vec::new();
-            if d["held"] == true {
-                flags.push("占位中");
-            }
-            if d["change"].is_string() {
-                flags.push("有改动");
-            }
-            if d["clean"] == false {
-                flags.push("未提交");
-            }
-            if d["in_trunk"] == true {
-                flags.push("已在主干");
-            }
-            let flag_str = if flags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", flags.join("、"))
-            };
-            lines.push(format!(
-                "{dir} ({branch}){flag_str}：检出 {}，缓存 {}，生成物 {}，其它忽略 {}，未跟踪 {}",
-                format_bytes(tracked),
-                format_bytes(cache_sum),
-                format_bytes(generated),
-                format_bytes(ignored),
-                format_bytes(untracked),
-            ));
-            for c in caches {
-                lines.push(render_cache_line(c, now_secs));
-            }
+            render_dir_row(d, now_secs, &mut lines);
         }
     }
 
-    let center_dir = report["center"]["dir"].as_str().unwrap_or("");
-    let center_bytes = report["center"]["bytes"].as_u64().unwrap_or(0);
-    let center_caches = report["center"]["caches"]
+    let center_dir = json["center"]["dir"].as_str().unwrap_or("");
+    let center_bytes = json["center"]["bytes"].as_u64().unwrap_or(0);
+    let center_caches = json["center"]["caches"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     lines.push(format!(
@@ -395,7 +375,7 @@ pub fn render_with_verbose(report: &Value, verbose: bool) -> String {
         lines.push(render_cache_line(c, now_secs));
     }
 
-    let t = &report["totals"];
+    let t = &json["totals"];
     lines.push(format!(
         "合计：检出 {}，缓存 {}（可清 {}），生成物 {}，其它忽略 {}，未跟踪 {}",
         format_bytes(t["tracked"].as_u64().unwrap_or(0)),
@@ -406,7 +386,7 @@ pub fn render_with_verbose(report: &Value, verbose: bool) -> String {
         format_bytes(t["untracked"].as_u64().unwrap_or(0)),
     ));
 
-    if let Some(fss) = report["filesystems"].as_array() {
+    if let Some(fss) = json["filesystems"].as_array() {
         for f in fss {
             let path = f["path"].as_str().unwrap_or("");
             let free = f["free"].as_u64().unwrap_or(0);
@@ -420,18 +400,58 @@ pub fn render_with_verbose(report: &Value, verbose: bool) -> String {
         }
     }
 
-    if let Some(notes) = report["notes"].as_array() {
-        for n in notes {
-            if let Some(s) = n.as_str() {
-                if !verbose && is_skipped_procs_note(s) {
-                    continue;
-                }
-                lines.push(format!("提示：{s}"));
-            }
+    for note in &report.notes {
+        if !verbose && note.verbose_only {
+            continue;
         }
+        lines.push(format!("提示：{}", note.text));
     }
 
     lines.join("\n")
+}
+
+fn render_dir_row(d: &Value, now_secs: i64, lines: &mut Vec<String>) {
+    let dir = d["dir"].as_str().unwrap_or("");
+    let branch = d["branch"].as_str().unwrap_or("(游离)");
+    let tracked = d["tracked"]["bytes"].as_u64().unwrap_or(0);
+    let generated = d["generated"]["bytes"].as_u64().unwrap_or(0);
+    let ignored = d["ignored"]["bytes"].as_u64().unwrap_or(0);
+    let untracked = d["untracked"]["bytes"].as_u64().unwrap_or(0);
+    let caches = d["caches"].as_array().map_or(&[][..], Vec::as_slice);
+    let cache_sum: u64 = caches
+        .iter()
+        .map(|c| c["bytes"].as_u64().unwrap_or(0))
+        .sum();
+
+    let mut flags = Vec::new();
+    if d["held"] == true {
+        flags.push("占位中");
+    }
+    if d["change"].is_string() {
+        flags.push("有改动");
+    }
+    if d["clean"] == false {
+        flags.push("未提交");
+    }
+    if d["in_trunk"] == true {
+        flags.push("已在主干");
+    }
+    let flag_str = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join("、"))
+    };
+    lines.push(format!(
+        "{dir} ({branch}){flag_str}：检出 {}，缓存 {}，生成物 {}，其它忽略 {}，未跟踪 {}",
+        format_bytes(tracked),
+        format_bytes(cache_sum),
+        format_bytes(generated),
+        format_bytes(ignored),
+        format_bytes(untracked),
+    ));
+    for c in caches {
+        lines.push(render_cache_line(c, now_secs));
+    }
 }
 
 fn render_cache_line(c: &Value, now_secs: i64) -> String {
@@ -460,35 +480,42 @@ fn render_cache_line(c: &Value, now_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_notes, render, render_with_verbose};
+    use super::{DuReport, build_notes, render, render_with_verbose};
     use serde_json::json;
 
     #[test]
     fn notes_report_wsl_without_max_size_and_skipped_procs() {
         let n1 = build_notes(true, false, Some(12));
         assert_eq!(n1.len(), 2);
-        assert!(n1[0].contains("WSL") && n1[0].contains("maxSize"));
-        assert!(n1[1].contains("12"));
+        assert!(
+            !n1[0].verbose_only && n1[0].text.contains("WSL") && n1[0].text.contains("maxSize")
+        );
+        assert!(n1[1].verbose_only && n1[1].text.contains("12"));
 
         let n2 = build_notes(true, true, Some(0));
         assert!(n2.is_empty());
 
         let n3 = build_notes(false, false, None);
         assert_eq!(n3.len(), 1);
-        assert!(n3[0].contains("进程表"));
+        assert!(!n3[0].verbose_only && n3[0].text.contains("进程表"));
     }
 
     #[test]
     fn render_hides_skipped_procs_by_default_and_shows_when_verbose() {
-        let report = json!({
-            "ok": true,
-            "dirs": [],
-            "center": {"dir": "/tmp/repo/.git/aigit", "bytes": 0, "caches": []},
-            "filesystems": [],
-            "totals": {"tracked": 0, "caches": 0, "generated": 0, "ignored": 0, "untracked": 0, "cleanable": 0},
-            "skipped_procs": 41,
-            "notes": build_notes(true, false, Some(41)),
-        });
+        let notes = build_notes(true, false, Some(41));
+        let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
+        let report = DuReport {
+            json: json!({
+                "ok": true,
+                "dirs": [],
+                "center": {"dir": "/tmp/repo/.git/aigit", "bytes": 0, "caches": []},
+                "filesystems": [],
+                "totals": {"tracked": 0, "caches": 0, "generated": 0, "ignored": 0, "untracked": 0, "cleanable": 0},
+                "skipped_procs": 41,
+                "notes": note_texts,
+            }),
+            notes,
+        };
         let normal = render(&report);
         assert!(normal.contains("WSL"), "非进程跳过提示应保留：\n{normal}");
         assert!(

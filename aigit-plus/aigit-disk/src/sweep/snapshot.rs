@@ -1,58 +1,114 @@
-//! 锁外量缓存。只用旧测量留东西，允许删除的依据须在锁内经已钉住目录句柄重取。
+//! 锁外量缓存并在持锁删除前复核目录链身份、工作目录身份、配置与树指纹。
 
 use crate::config::Config;
 use crate::find::{self, CacheCandidate, CacheScope, CacheWhy};
-use crate::inuse;
-use crate::measure::{self, MeasuredCache, TreeStats};
-use crate::remove::{EntryStamp, VerifiedTree, capture_entry_stamp};
-use crate::{Repo, Result, err, now};
-use aigit_plugin_kit::platform::{self, DirFd, DirStat, EntryType, FileIdentity};
+use crate::measure::{self, MeasuredCache};
+use crate::prune_guard::strip_trailing_sep;
+use crate::remove::has_valid_cachedir_tag;
+use crate::{Repo, Result, err};
+use aigit_plugin_kit::platform::{self, FileIdentity, FileStamp};
 use aigit_plugin_kit::{fsutil, git};
-use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::fs::{self, Metadata};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ComponentStamp {
+    is_symlink: bool,
+    dev_ino: Option<(u64, u64)>,
+    win_id: Option<FileIdentity>,
+}
+
+impl ComponentStamp {
+    fn from_meta(path: &Path, meta: &Metadata) -> Self {
+        let is_symlink = meta.file_type().is_symlink();
+        let dev_ino = platform::file_disk_info(meta)
+            .hardlink
+            .map(|(dev, ino, _)| (dev, ino));
+        let win_id = if dev_ino.is_none() && !is_symlink {
+            platform::file_identity(path)
+        } else {
+            None
+        };
+        Self {
+            is_symlink,
+            dev_ino,
+            win_id,
+        }
+    }
+}
+
+/// 逐段采集 `path` 的目录链身份：从 `real_from`（工作目录或中心数据目录）向下必须全为真实目录，
+/// 上层祖先允许既有系统软链接（如 macOS `/var`），但任何替换或改挂软链接都会改变链戳。
+fn capture_path_chain(path: &Path, real_from: &Path) -> Option<Vec<ComponentStamp>> {
+    let clean_path = strip_trailing_sep(path);
+    let clean_from = strip_trailing_sep(real_from);
+    if !clean_path.starts_with(&clean_from) {
+        return None;
+    }
+    let mut cur = PathBuf::new();
+    let mut chain = Vec::new();
+    for comp in clean_path.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_)) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        let is_symlink = meta.file_type().is_symlink();
+        if cur.starts_with(&clean_from) {
+            if is_symlink || !meta.file_type().is_dir() {
+                return None;
+            }
+        } else if !is_symlink && !meta.file_type().is_dir() {
+            return None;
+        }
+        chain.push(ComponentStamp::from_meta(&cur, &meta));
+    }
+    (!chain.is_empty()).then_some(chain)
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct GitFileGuard {
     wt_path: PathBuf,
-    wt_ids: Vec<FileIdentity>,
-    dot_git_stamp: EntryStamp,
+    dot_git_stamp: FileStamp,
     admin_path: PathBuf,
-    admin_ids: Vec<FileIdentity>,
-    gitdir_stamp: Option<EntryStamp>,
+    admin_id: FileIdentity,
+    gitdir_stamp: Option<FileStamp>,
     check_unlocked: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum WorktreeGuard {
-    MainDir {
-        dot_git: PathBuf,
-        ids: Vec<FileIdentity>,
-    },
+    MainDir { dot_git: PathBuf, id: FileIdentity },
     GitFile(Box<GitFileGuard>),
 }
 
 impl WorktreeGuard {
     fn capture(wt_path: &Path, common_dir: &Path) -> Option<Self> {
-        let (wt_fd, wt_ids) = DirFd::open_absolute(wt_path).ok()?;
-        let st = wt_fd.stat_entry(OsStr::new(".git")).ok()?;
-        if st.kind == EntryType::Dir {
-            let dot_git = wt_path.join(".git");
-            let (_, ids) = DirFd::open_absolute(&dot_git).ok()?;
-            let (_, common_ids) = DirFd::open_absolute(common_dir).ok()?;
-            return (ids.last() == common_ids.last()).then_some(Self::MainDir { dot_git, ids });
-        }
-        if st.kind != EntryType::File {
+        if !fs::symlink_metadata(wt_path).is_ok_and(|m| m.file_type().is_dir()) {
             return None;
         }
-        let dot_git_stamp = capture_entry_stamp(&wt_fd, OsStr::new(".git"))?;
+        let dot_git = wt_path.join(".git");
+        let st = fs::symlink_metadata(&dot_git).ok()?;
+        if st.file_type().is_dir() {
+            let id = platform::file_identity(&dot_git)?;
+            let common_id = platform::file_identity(common_dir)?;
+            return (id == common_id).then_some(Self::MainDir { dot_git, id });
+        }
+        if !st.file_type().is_file() {
+            return None;
+        }
+        let dot_git_stamp = platform::file_stamp(&dot_git)?;
         let dirs = git::discover_dirs(wt_path, false).ok()?;
         if dirs.common_dir != common_dir || dirs.worktree.as_deref() != Some(wt_path) {
             return None;
         }
-        let (admin_fd, admin_ids) = DirFd::open_absolute(&dirs.git_dir).ok()?;
+        if !fs::symlink_metadata(&dirs.git_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return None;
+        }
+        let admin_id = platform::file_identity(&dirs.git_dir)?;
         let is_linked = dirs.git_dir != dirs.common_dir;
         let gitdir_stamp = if is_linked {
             if !crate::prune_guard::verify_exact_worktree_in_repo(
@@ -62,22 +118,20 @@ impl WorktreeGuard {
             ) {
                 return None;
             }
-            if !admin_fd
-                .stat_entry(OsStr::new("locked"))
+            if !fs::symlink_metadata(dirs.git_dir.join("locked"))
                 .is_err_and(|e| e.kind() == ErrorKind::NotFound)
             {
                 return None;
             }
-            Some(capture_entry_stamp(&admin_fd, OsStr::new("gitdir"))?)
+            Some(platform::file_stamp(&dirs.git_dir.join("gitdir"))?)
         } else {
             None
         };
         Some(Self::GitFile(Box::new(GitFileGuard {
             wt_path: wt_path.to_path_buf(),
-            wt_ids,
             dot_git_stamp,
             admin_path: dirs.git_dir,
-            admin_ids,
+            admin_id,
             gitdir_stamp,
             check_unlocked: is_linked,
         })))
@@ -85,204 +139,130 @@ impl WorktreeGuard {
 
     fn matches_now(&self) -> bool {
         match self {
-            Self::MainDir { dot_git, ids } => {
-                DirFd::open_absolute(dot_git).is_ok_and(|(_, cur)| cur == *ids)
+            Self::MainDir { dot_git, id } => {
+                fs::symlink_metadata(dot_git).is_ok_and(|m| m.file_type().is_dir())
+                    && platform::file_identity(dot_git) == Some(*id)
             }
             Self::GitFile(g) => {
-                let Ok((wt_fd, wt_ids)) = DirFd::open_absolute(&g.wt_path) else {
-                    return false;
-                };
-                if wt_ids != g.wt_ids
-                    || capture_entry_stamp(&wt_fd, OsStr::new(".git")).as_ref()
-                        != Some(&g.dot_git_stamp)
-                {
-                    return false;
-                }
-                let Ok((admin_fd, admin_ids)) = DirFd::open_absolute(&g.admin_path) else {
-                    return false;
-                };
-                if admin_ids != g.admin_ids {
-                    return false;
-                }
-                if let Some(gs) = &g.gitdir_stamp
-                    && capture_entry_stamp(&admin_fd, OsStr::new("gitdir")).as_ref() != Some(gs)
-                {
-                    return false;
-                }
-                !g.check_unlocked
-                    || admin_fd
-                        .stat_entry(OsStr::new("locked"))
-                        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                let dot_git = g.wt_path.join(".git");
+                fs::symlink_metadata(&g.wt_path).is_ok_and(|m| m.file_type().is_dir())
+                    && fs::symlink_metadata(&dot_git).is_ok_and(|m| m.file_type().is_file())
+                    && platform::file_stamp(&dot_git) == Some(g.dot_git_stamp)
+                    && fs::symlink_metadata(&g.admin_path).is_ok_and(|m| m.file_type().is_dir())
+                    && platform::file_identity(&g.admin_path) == Some(g.admin_id)
+                    && g.gitdir_stamp.is_none_or(|gs| {
+                        platform::file_stamp(&g.admin_path.join("gitdir")) == Some(gs)
+                    })
+                    && (!g.check_unlocked
+                        || fs::symlink_metadata(g.admin_path.join("locked"))
+                            .is_err_and(|e| e.kind() == ErrorKind::NotFound))
             }
         }
     }
 }
 
-pub(super) fn has_cachedir_tag_in_dir(dir_fd: &DirFd) -> bool {
-    let Ok(mut file) = dir_fd.open_file_ro(OsStr::new("CACHEDIR.TAG")) else {
-        return false;
+fn observe_tree_entry(hasher: &mut DefaultHasher, root: &Path, path: &Path, meta: &Metadata) {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.hash(hasher);
+    let ft = meta.file_type();
+    let kind: u8 = if ft.is_symlink() {
+        1
+    } else if ft.is_dir() {
+        2
+    } else if ft.is_file() {
+        3
+    } else {
+        4
     };
-    let mut buf = [0u8; find::CACHEDIR_TAG_SIGNATURE.len()];
-    file.read_exact(&mut buf).is_ok() && buf == find::CACHEDIR_TAG_SIGNATURE
-}
-
-struct TreeAccumulator {
-    hasher: DefaultHasher,
-}
-
-impl TreeAccumulator {
-    fn new() -> Self {
-        Self {
-            hasher: DefaultHasher::new(),
-        }
+    hasher.write_u8(kind);
+    if ft.is_symlink() {
+        fs::read_link(path).ok().hash(hasher);
     }
-
-    fn observe(&mut self, rel: &Path, stat: &DirStat, link_target: Option<&Path>) {
-        rel.hash(&mut self.hasher);
-        stat.kind.hash(&mut self.hasher);
-        link_target.hash(&mut self.hasher);
-        self.hasher.write_u64(stat.dev);
-        self.hasher.write_u64(stat.ino);
-        self.hasher.write_u64(stat.len);
-        self.hasher.write_i64(stat.mtime_secs);
-        self.hasher.write_i64(stat.mtime_nsec);
-        // 缓存根目录改名进 staging/ 时内核会更新根目录自身的 ctime，不改其 mtime，
-        // 也不改内部条目；因此只对非根条目纳入 ctime，防止同大小同 mtime 替换漏判。
-        if !rel.as_os_str().is_empty() {
-            self.hasher.write_i64(stat.ctime_secs);
-            self.hasher.write_i64(stat.ctime_nsec);
-        }
-    }
-
-    fn finish(self) -> u64 {
-        self.hasher.finish()
+    hasher.write_u64(meta.len());
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    hasher.write_u128(mtime_ns);
+    if let Some((dev, ino, _)) = platform::file_disk_info(meta).hardlink {
+        hasher.write_u64(dev);
+        hasher.write_u64(ino);
     }
 }
 
-struct TreeMeasure {
-    acc: TreeAccumulator,
-    stats: TreeStats,
-    seen: HashSet<(u64, u64)>,
-    written: i64,
-    first: bool,
-}
-
-impl TreeMeasure {
-    fn new() -> Self {
-        Self {
-            acc: TreeAccumulator::new(),
-            stats: TreeStats::default(),
-            seen: HashSet::new(),
-            written: 0,
-            first: true,
-        }
-    }
-
-    fn observe(&mut self, rel: &Path, stat: &DirStat, link_target: Option<&Path>) {
-        self.acc.observe(rel, stat, link_target);
-        if self.first {
-            self.written = stat.mtime_secs;
-            self.first = false;
-            return;
-        }
-        self.written = self.written.max(stat.mtime_secs);
-        if stat.kind != EntryType::Dir {
-            self.stats.files += 1;
-            if stat.nlink > 1 && !self.seen.insert((stat.dev, stat.ino)) {
-                return;
-            }
-            self.stats.bytes = self.stats.bytes.saturating_add(stat.disk_bytes);
-        }
-    }
-
-    fn finish(self) -> (u64, TreeStats, i64) {
-        (self.acc.finish(), self.stats, self.written)
+fn candidate_scope_root<'a>(c: &'a CacheCandidate, repo: &'a Repo) -> Option<&'a Path> {
+    match &c.scope {
+        CacheScope::Worktree(wt) => c
+            .path
+            .strip_prefix(wt)
+            .is_ok_and(|rel| !rel.as_os_str().is_empty())
+            .then_some(wt.as_path()),
+        CacheScope::Center { owner, owner_dir } => (owner != crate::NAME
+            && c.path
+                .strip_prefix(&repo.data_dir)
+                .is_ok_and(|rel| !rel.as_os_str().is_empty())
+            && c.path.strip_prefix(owner_dir).is_ok()
+            && owner_dir.strip_prefix(&repo.data_dir).is_ok())
+        .then_some(repo.data_dir.as_path()),
     }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Sample {
     pub measured: MeasuredCache,
-    /// 从 `/` 逐段无跟随打开缓存根目录得到的真实目录链身份（含工作目录及其全部父目录）。
-    dir_ids: Option<Vec<FileIdentity>>,
+    dir_chain: Option<Vec<ComponentStamp>>,
     wt_guard: Option<WorktreeGuard>,
     tree: Option<u64>,
 }
 
-fn candidate_scope_valid(c: &CacheCandidate, repo: &Repo) -> bool {
-    match &c.scope {
-        CacheScope::Worktree(wt) => c
-            .path
-            .strip_prefix(wt)
-            .is_ok_and(|rel| !rel.as_os_str().is_empty()),
-        CacheScope::Center { owner, owner_dir } => {
-            owner != crate::NAME
-                && c.path
-                    .strip_prefix(&repo.data_dir)
-                    .is_ok_and(|rel| !rel.as_os_str().is_empty())
-                && c.path.strip_prefix(owner_dir).is_ok()
-                && owner_dir.strip_prefix(&repo.data_dir).is_ok()
-        }
-    }
-}
-
 impl Sample {
     pub fn take(candidate: CacheCandidate, repo: &Repo) -> Option<Self> {
-        if platform::supports_pinned_dir_ops()
-            && !candidate.is_symlink
-            && candidate_scope_valid(&candidate, repo)
-        {
-            match DirFd::open_absolute(&candidate.path) {
-                Ok((root_fd, dir_ids)) => {
-                    let wt_guard = candidate
-                        .scope
-                        .worktree()
-                        .and_then(|wt| WorktreeGuard::capture(wt, &repo.common_dir));
-                    let mut tm = TreeMeasure::new();
-                    if VerifiedTree::capture_observed(&root_fd, |rel, st, link| {
-                        tm.observe(rel, st, link);
-                    })
-                    .is_some()
-                    {
-                        let (tree, stats, written) = tm.finish();
-                        let dir_ids = DirFd::open_absolute(&candidate.path)
-                            .ok()
-                            .map(|(_, ids)| ids)
-                            .filter(|ids| *ids == dir_ids);
-                        return Some(Self {
-                            measured: MeasuredCache {
-                                candidate,
-                                bytes: stats.bytes,
-                                files: stats.files,
-                                written,
-                                has_mount: false,
-                            },
-                            dir_ids,
-                            wt_guard,
-                            tree: Some(tree),
-                        });
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => return None,
-                Err(_) => {}
-            }
-        }
+        let scope_root = candidate_scope_root(&candidate, repo).map(Path::to_path_buf);
+        let chain_before = if !candidate.is_symlink {
+            scope_root
+                .as_deref()
+                .and_then(|root| capture_path_chain(&candidate.path, root))
+        } else {
+            None
+        };
+        let wt_guard = if chain_before.is_some() {
+            candidate
+                .scope
+                .worktree()
+                .and_then(|wt| WorktreeGuard::capture(wt, &repo.common_dir))
+        } else {
+            None
+        };
 
-        let measured = measure::measure_cache(candidate)?;
+        let cache_root = candidate.path.clone();
+        let mut hasher = DefaultHasher::new();
+        let mut complete = true;
+        let measured = measure::measure_observed(candidate, |path, meta| match meta {
+            Some(m) => observe_tree_entry(&mut hasher, &cache_root, path, m),
+            None => complete = false,
+        })?;
+
+        let dir_chain = chain_before.filter(|before| {
+            !measured.candidate.is_symlink
+                && !measured.has_mount
+                && scope_root
+                    .as_deref()
+                    .and_then(|root| capture_path_chain(&measured.candidate.path, root))
+                    .is_some_and(|after| after == *before)
+        });
+        let tree = (complete && dir_chain.is_some()).then(|| hasher.finish());
+
         Some(Self {
             measured,
-            dir_ids: None,
-            wt_guard: None,
-            tree: None,
+            dir_chain,
+            wt_guard,
+            tree,
         })
     }
 
-    pub fn dir_ids(&self) -> Option<&[FileIdentity]> {
-        self.dir_ids.as_deref()
-    }
-
-    pub fn has_valid_tag(&self, dir_fd: &DirFd) -> bool {
-        self.measured.candidate.why != CacheWhy::Tag || has_cachedir_tag_in_dir(dir_fd)
+    pub fn scope_root<'a>(&'a self, repo: &'a Repo) -> Option<&'a Path> {
+        candidate_scope_root(&self.measured.candidate, repo)
     }
 
     pub fn worktree_guard_ok(&self, repo: &Repo) -> bool {
@@ -292,93 +272,24 @@ impl Sample {
                 .as_ref()
                 .is_some_and(WorktreeGuard::matches_now),
             CacheScope::Center { .. } => {
-                candidate_scope_valid(&self.measured.candidate, repo)
-                    && DirFd::open_absolute(&repo.common_dir).is_ok()
+                self.scope_root(repo).is_some()
+                    && fs::symlink_metadata(&repo.common_dir).is_ok_and(|m| m.file_type().is_dir())
             }
         }
     }
 
     pub fn same_root(&self, repo: &Repo) -> bool {
-        let Some(expected) = &self.dir_ids else {
+        let Some(expected) = &self.dir_chain else {
             return false;
         };
-        let Ok((root_fd, current)) = DirFd::open_absolute(&self.measured.candidate.path) else {
+        let Some(root) = self.scope_root(repo) else {
             return false;
         };
-        current == *expected && self.worktree_guard_ok(repo) && self.has_valid_tag(&root_fd)
-    }
-
-    /// 在单趟 `DirFd` 遍历中核对移入 `staging/`（或跨文件系统原地）缓存树与扫描快照完全一致，
-    /// 并用 `c.scope.cwd_scope_dir()` 与实际路径核查当前无进程占用，返回 `VerifiedTree`。
-    pub fn verify_and_capture_tree(
-        &self,
-        parent_fd: &DirFd,
-        name: &OsStr,
-        abs_path: &Path,
-        cfg: &Config,
-    ) -> Option<VerifiedTree> {
         let c = &self.measured.candidate;
-        if self.tree.is_none() || self.measured.has_mount {
-            return None;
-        }
-        let root_fd = parent_fd.open_dir(name).ok()?;
-        if !self.has_valid_tag(&root_fd) {
-            return None;
-        }
-        if platform::supports_process_table() {
-            let table = platform::list_processes()?;
-            let ignored = inuse::ancestor_pids(&table, std::process::id());
-            let now_secs = now();
-            let scope_dir = c.scope.cwd_scope_dir();
-            if inuse::check_dir_processes(
-                abs_path,
-                scope_dir,
-                &table,
-                &ignored,
-                Some(cfg.idle),
-                now_secs,
-            )
-            .is_some()
-            {
-                return None;
-            }
-            if abs_path != c.path
-                && (inuse::check_dir_processes(
-                    abs_path,
-                    abs_path,
-                    &table,
-                    &ignored,
-                    Some(cfg.idle),
-                    now_secs,
-                )
-                .is_some()
-                    || inuse::check_dir_processes(
-                        &c.path,
-                        scope_dir,
-                        &table,
-                        &ignored,
-                        Some(cfg.idle),
-                        now_secs,
-                    )
-                    .is_some())
-            {
-                return None;
-            }
-        }
-
-        let mut tm = TreeMeasure::new();
-        let verified = VerifiedTree::capture_observed(&root_fd, |rel, st, link| {
-            tm.observe(rel, st, link);
-        })?;
-        let (tree, stats, written) = tm.finish();
-        if Some(tree) != self.tree
-            || stats.bytes != self.measured.bytes
-            || stats.files != self.measured.files
-            || written != self.measured.written
-        {
-            return None;
-        }
-        Some(verified)
+        let tag_ok = c.why != CacheWhy::Tag || has_valid_cachedir_tag(&c.path);
+        capture_path_chain(&c.path, root).as_ref() == Some(expected)
+            && self.worktree_guard_ok(repo)
+            && tag_ok
     }
 }
 
@@ -418,7 +329,7 @@ impl Review {
             .iter()
             .map(|wt| fsutil::normalize_path(&wt.path))
             .collect();
-        let scan = if let Some(path) = c.scope.worktree() {
+        if let Some(path) = c.scope.worktree() {
             let Some(wt) = worktrees.iter().find(|wt| wt.path == path && !wt.locked) else {
                 return changed(path);
             };
@@ -435,21 +346,18 @@ impl Review {
             {
                 return changed(path);
             }
-            match find::scan_worktree(wt, cfg).map_err(|_| changed::<()>(&c.path).unwrap_err())? {
-                Some(scan) => Some(scan),
-                None => return changed(&c.path),
+            let Some(scan) =
+                find::scan_worktree(wt, cfg).map_err(|_| changed::<()>(&c.path).unwrap_err())?
+            else {
+                return changed(&c.path);
+            };
+            if !scan
+                .caches
+                .iter()
+                .any(|item| item.path == c.path && item.why == c.why && !item.is_symlink)
+            {
+                return changed(&c.path);
             }
-        } else {
-            None
-        };
-        if c.scope.worktree().is_some()
-            && !scan.as_ref().is_some_and(|scan| {
-                scan.caches
-                    .iter()
-                    .any(|item| item.path == c.path && item.why == c.why && !item.is_symlink)
-            })
-        {
-            return changed(&c.path);
         }
         if c.has_worktree != find::cache_contains_worktree(&c.path, &roots)
             || Sample::take(c.clone(), repo).as_ref() != Some(sample)

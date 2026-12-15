@@ -364,6 +364,8 @@ fn preexisting_unowned_files_missing_adapter_and_partial_setup_are_preserved() {
     lab.repo.write(&wt_pre_demo, DEMO_CFG, pre_demo_text);
     copy_tree(&host_asset(&["hosts", "agy"]), &wt_pre_agy.join(AGY_DIR));
 
+    let orig_agy_hooks = fs::read(wt_pre_agy.join(AGY_HOOKS)).unwrap();
+
     let partial = lab.setup(&["--only", "agent"]);
     assert_ne!(
         partial.code, 0,
@@ -376,7 +378,36 @@ fn preexisting_unowned_files_missing_adapter_and_partial_setup_are_preserved() {
         partial.out
     );
     assert_eq!(lab.repo.read(&wt_pre_demo, DEMO_CFG), pre_demo_text);
-    assert!(!lab.manifest_of(&wt_pre_agy).exists());
+
+    // Agy 安全备份了原 hooks.json 到 <data>/setup/backup/ 并仅认领新写的 hooks.json，其余既有文件保持未认领。
+    let backup_root = lab.repo.data_dir().join("setup/backup");
+    assert!(
+        backup_root.is_dir(),
+        "expected agy backup under {backup_root:?}"
+    );
+    let mut found_backup = false;
+    for entry in fs::read_dir(&backup_root).unwrap().flatten() {
+        let candidate = entry.path().join("wt-pre-agy").join(AGY_HOOKS);
+        if candidate.is_file() && fs::read(&candidate).unwrap() == orig_agy_hooks {
+            found_backup = true;
+            break;
+        }
+    }
+    assert!(
+        found_backup,
+        "original pre-existing hooks.json must be preserved in {backup_root:?}"
+    );
+    if lab.manifest_of(&wt_pre_agy).is_file() {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(lab.manifest_of(&wt_pre_agy)).unwrap()).unwrap();
+        let paths: Vec<&str> = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(paths, vec![AGY_HOOKS], "{manifest}");
+    }
 
     for dry_run in [true, false] {
         let pr = prune(&lab.repo, dry_run);

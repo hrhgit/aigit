@@ -370,7 +370,6 @@ fn prune_restore_never_writes_through_symlinked_parent_dir() {
     assert!(!outside.join("settings.json").exists());
 }
 
-#[cfg(target_os = "linux")]
 fn stage_after_worktree_remove(repo: &TestRepo, wt_name: &str) -> (String, PathBuf, String) {
     let wt = repo.connect(wt_name);
     run_setup(repo);
@@ -397,203 +396,80 @@ fn stage_after_worktree_remove(repo: &TestRepo, wt_name: &str) -> (String, PathB
     (run_id, staged_file, rel)
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn prune_recovery_quarantine_preserves_replaced_candidate_and_crash_after_quarantine() {
-    use aigit_plugin_kit::platform;
-    use std::os::unix::fs::symlink;
-
-    // 1. 路径与摘要预检通过后、进入隔离槽前，同名替换（新 inode 新内容、新 inode 同内容、原地改写、软链接）均不得删除。
-    enum Mode {
-        NewInodeNewBody,
-        NewInodeSameBody,
-        InPlaceEdit,
-        Symlink,
-    }
-    let cases = [
-        ("new-body", Mode::NewInodeNewBody),
-        ("same-body", Mode::NewInodeSameBody),
-        ("inplace", Mode::InPlaceEdit),
-        ("symlink", Mode::Symlink),
-    ];
-
-    for (tag, mode) in cases {
-        let repo = setup_lab(&format!("recover-qbar-{tag}"));
-        let wt_keep = repo.connect("wt-keep");
-        let (run_id, staged_file, rel) = stage_after_worktree_remove(&repo, "wt-gone");
-        let orig_bytes = fs::read(&staged_file).unwrap();
-        let outside_secret = repo.root.join("outside-secret.txt");
-        fs::write(&outside_secret, "must-not-touch\n").unwrap();
-
-        let mut expected_id = None;
-        let mut expected_body = Vec::new();
-        let out = run_paused_prune(
-            &repo,
-            &wt_keep,
-            "before_prune_quarantine",
-            &format!("p-qbar-{tag}"),
-            || {
-                assert!(fsutil::probe_lock_busy(&repo.data_dir().join("disk/lock")).unwrap());
-                match mode {
-                    Mode::NewInodeNewBody => {
-                        let body = b"{\"user\":\"new-inode-must-survive\"}\n";
-                        fs::remove_file(&staged_file).unwrap();
-                        fs::write(&staged_file, body).unwrap();
-                        expected_id = platform::file_identity(&staged_file);
-                        expected_body = body.to_vec();
-                    }
-                    Mode::NewInodeSameBody => {
-                        fs::remove_file(&staged_file).unwrap();
-                        fs::write(&staged_file, &orig_bytes).unwrap();
-                        expected_id = platform::file_identity(&staged_file);
-                        expected_body = orig_bytes.clone();
-                    }
-                    Mode::InPlaceEdit => {
-                        let body = b"{\"user\":\"inplace-edit-must-survive\"}\n";
-                        fs::write(&staged_file, body).unwrap();
-                        expected_id = platform::file_identity(&staged_file);
-                        expected_body = body.to_vec();
-                    }
-                    Mode::Symlink => {
-                        fs::remove_file(&staged_file).unwrap();
-                        symlink(&outside_secret, &staged_file).unwrap();
-                    }
-                }
-            },
-        );
-        assert_eq!(out.code, 0, "{tag}: {} {}", out.out, out.err);
-        let notes = out.json["notes"].as_array().expect("notes array");
-        assert!(
-            notes.iter().any(|n| n
-                .as_str()
-                .is_some_and(|s| s.contains("disk/preserved") && s.contains(&run_id))),
-            "{tag}: expected preserved note in {notes:?}"
-        );
-        assert!(
-            fs::read_dir(repo.data_dir().join("disk/prune-stage"))
-                .unwrap()
-                .next()
-                .is_none(),
-            "{tag}: prune-stage should be drained"
-        );
-        assert!(
-            fs::read_dir(repo.data_dir().join("disk/quarantine"))
-                .unwrap()
-                .next()
-                .is_none(),
-            "{tag}: quarantine should be empty"
-        );
-
-        let preserved_file = repo
-            .data_dir()
-            .join("disk/preserved")
-            .join(format!("recovered-{run_id}"))
-            .join("files")
-            .join(&rel);
-        match mode {
-            Mode::Symlink => {
-                assert!(
-                    fs::symlink_metadata(&preserved_file)
-                        .unwrap()
-                        .file_type()
-                        .is_symlink()
-                );
-                assert_eq!(
-                    fs::read_to_string(&outside_secret).unwrap(),
-                    "must-not-touch\n"
-                );
-            }
-            Mode::NewInodeNewBody | Mode::NewInodeSameBody | Mode::InPlaceEdit => {
-                assert_eq!(fs::read(&preserved_file).unwrap(), expected_body, "{tag}");
-                assert_eq!(
-                    platform::file_identity(&preserved_file),
-                    expected_id,
-                    "{tag}: new inode identity must survive intact"
-                );
-            }
-        }
-
-        assert_eq!(
-            repo.aigit_plain(&repo.repo, &["disk", "clean", "--now", "--json"], &[], None)
-                .code,
-            0
-        );
-        assert_eq!(
-            repo.aigit_plain(
-                &repo.repo,
-                &["disk", "prune", "--expire", "now", "--json"],
-                &[],
-                None
-            )
-            .code,
-            0
-        );
-        assert!(fs::symlink_metadata(&preserved_file).is_ok(), "{tag}");
-    }
-
-    // 2. 原子隔离后、删除前崩溃 -> 下轮 prepare_workspace 将隔离槽原样转入 preserved/，绝不清空。
-    let repo = setup_lab("recover-qcrash");
+fn prune_recovery_preserves_modified_or_symlinked_staged_files_after_worktree_remove() {
+    let repo = setup_lab("recover-modified");
     let wt_keep = repo.connect("wt-keep");
-    let (_run_id, staged_file, rel) = stage_after_worktree_remove(&repo, "wt-gone");
-    let body = b"{\"user\":\"crash-after-quarantine\"}\n";
-    fs::remove_file(&staged_file).unwrap();
+    repo.write(&wt_keep, "keep.txt", "keep\n");
+    let (run_id, staged_file, rel) = stage_after_worktree_remove(&repo, "wt-gone");
+    let body = b"{\"user\":\"edited-must-survive\"}\n";
     fs::write(&staged_file, body).unwrap();
-    let new_id = platform::file_identity(&staged_file).unwrap();
 
-    // 经隔离路径触发崩溃：先不改文件，在 before_prune_quarantine 替换并设 after_prune_quarantine 崩溃。
-    let repo2 = setup_lab("recover-qcrash-real");
-    let wt_keep2 = repo2.connect("wt-keep");
-    let (_run_id2, staged_file2, rel2) = stage_after_worktree_remove(&repo2, "wt-gone");
-    let pause = PauseGuard::new(repo2.root.join("p-qcrash"));
-    let spec = pause.spec("before_prune_quarantine");
-    let child = spawn_prune_with_env(
-        &repo2,
-        &wt_keep2,
-        &[
-            ("AIGIT_DISK_TEST_PAUSE", &spec),
-            ("AIGIT_DISK_FAILPOINT", "after_prune_quarantine"),
-        ],
+    let out = prune_one(&repo, &wt_keep, false);
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    let notes = out.json["notes"].as_array().expect("notes array");
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("disk/preserved") && s.contains(&run_id))),
+        "expected preserved note in {notes:?}"
     );
-    pause.wait_reached();
-    fs::remove_file(&staged_file2).unwrap();
-    fs::write(&staged_file2, body).unwrap();
-    let crash_id = platform::file_identity(&staged_file2).unwrap();
-    pause.release();
-    assert_eq!(finish_child(child).code, 99);
+    assert!(
+        fs::read_dir(repo.data_dir().join("disk/prune-stage"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "prune-stage should be drained"
+    );
 
-    let next = prune_one(&repo2, &wt_keep2, false);
-    assert_eq!(next.code, 0, "{} {}", next.out, next.err);
-    let preserved_root = repo2.data_dir().join("disk/preserved");
-    let q_saved = fs::read_dir(&preserved_root)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("quarantined-"))
-        })
-        .expect("quarantined slot must be preserved");
-    let inner_run = fs::read_dir(&q_saved)
-        .unwrap()
-        .next()
-        .expect("quarantined run dir")
-        .unwrap()
-        .path();
-    let recovered = inner_run.join("files").join(&rel2);
-    assert_eq!(fs::read(&recovered).unwrap(), body);
-    assert_eq!(platform::file_identity(&recovered), Some(crash_id));
-
-    // 第一个 repo2/repo 的清理校验：修改后直接重跑 prune（不经屏障）也原样保全。
-    let direct = prune_one(&repo, &wt_keep, false);
-    assert_eq!(direct.code, 0, "{} {}", direct.out, direct.err);
-    let saved_direct = fs::read_dir(repo.data_dir().join("disk/preserved"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
+    let saved = repo
+        .data_dir()
+        .join("disk/preserved")
+        .join(&run_id)
         .join("wt-gone")
         .join(&rel);
-    assert_eq!(fs::read(&saved_direct).unwrap(), body);
-    assert_eq!(platform::file_identity(&saved_direct), Some(new_id));
+    assert_eq!(fs::read(&saved).unwrap(), body);
+
+    // 后续 clean 与 prune 不得清空持久 preserved/。
+    assert_eq!(
+        repo.aigit_plain(&repo.repo, &["disk", "clean", "--json"], &[], None)
+            .code,
+        0
+    );
+    assert_eq!(prune_one(&repo, &wt_keep, false).code, 0);
+    assert!(wt_keep.is_dir());
+    assert_eq!(fs::read(&saved).unwrap(), body);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let repo_sym = setup_lab("recover-symlink");
+        let wt_keep2 = repo_sym.connect("wt-keep");
+        repo_sym.write(&wt_keep2, "keep.txt", "keep\n");
+        let (run_id2, staged_file2, rel2) = stage_after_worktree_remove(&repo_sym, "wt-gone");
+        let outside_secret = repo_sym.root.join("outside-secret.txt");
+        fs::write(&outside_secret, "must-not-touch\n").unwrap();
+        fs::remove_file(&staged_file2).unwrap();
+        symlink(&outside_secret, &staged_file2).unwrap();
+
+        let out2 = prune_one(&repo_sym, &wt_keep2, false);
+        assert_eq!(out2.code, 0, "{} {}", out2.out, out2.err);
+        let saved_sym = repo_sym
+            .data_dir()
+            .join("disk/preserved")
+            .join(&run_id2)
+            .join("wt-gone")
+            .join(&rel2);
+        assert!(
+            fs::symlink_metadata(&saved_sym)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "must-not-touch\n"
+        );
+    }
 }

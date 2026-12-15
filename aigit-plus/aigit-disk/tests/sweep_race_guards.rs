@@ -1,17 +1,27 @@
-//! 回归测试：覆盖目录句柄清理锁与删除路径的核心竞态——
-//! 1) 工作目录或其父目录在复核后/改名前被换成新目录或指向外部受害目录的软链接；
-//! 2) `trash/`、`staging/`、`disk/` 被软链接替换并在连续多轮下保持外部目录无损；
-//! 3) 最终复核与自底向上删除之间及删除中途的并发改动或目录替换。
-
-#![cfg(target_os = "linux")]
+//! 回归测试：覆盖跨平台不跟软链接删除路径的核心安全与竞态边界——
+//! 1) 工作目录、父目录或中心 owner 在复核后被替换成新目录或软链接时中止并返回 `busy`；
+//! 2) `disk/`、`disk/trash`、`disk/lock`、`disk/state.json` 为软链接时失败关闭且不触碰外部目标；
+//! 3) 缓存内部软链接仅解除链接本身，不触碰外部目标；
+//! 4) 部分清理后遇并发变化返回 `busy` 并准确落盘，跨文件系统与同文件系统缓存一同清理；
+//! 5) 复核后出现活跃 `cwd` 进程时保留缓存；非 Linux 无进程表时放行常规手动清理、拒绝 `--now`。
 
 mod common;
 
-use aigit_plugin_kit::{fsutil, platform, testing::wait_for_ok};
-use common::{DISK, Lab, Out, make_tagged_cache, set_tree_age};
+use aigit_plugin_kit::platform::{self, ProcessGroupChild};
+use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
+use common::{DISK, Lab, Out, make_tagged_cache};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+struct ChildGuard(ProcessGroupChild);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill_tree();
+    }
+}
 
 fn paused_at<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -> T) -> (Out, T) {
     static GATE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -65,28 +75,6 @@ fn assert_failed_closed(out: &Out) {
     assert_eq!(out.json["ok"], false, "{}", out.out);
 }
 
-fn single_child(dir: &Path) -> PathBuf {
-    let entries: Vec<PathBuf> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(
-        entries.len(),
-        1,
-        "expected 1 entry in {}: {entries:?}",
-        dir.display()
-    );
-    entries.into_iter().next().unwrap()
-}
-
-fn assert_dir_empty_or_absent(dir: &Path) {
-    assert!(
-        !dir.exists() || fs::read_dir(dir).unwrap().count() == 0,
-        "expected empty dir: {}",
-        dir.display()
-    );
-}
-
 fn add_nested_worktree(
     lab: &Lab,
     box_name: &str,
@@ -108,17 +96,12 @@ fn worktree_parent_replaced_with_new_dir_after_verify_is_preserved() {
     let lab = Lab::new("guard-wt-parent-dir");
     let (wt_box, wt) = add_nested_worktree(&lab, "wt-box", "worker", "box-dir-wt");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_review_verify",
-        || {
-            let moved = lab.root.join("moved-box");
-            fs::rename(&wt_box, &moved).unwrap();
-            fs::create_dir(&wt_box).unwrap();
-            fs::rename(moved.join("worker"), &wt).unwrap();
-        },
-    )
+    let out = paused_at(&lab, &["clean", "--json"], "after_review_verify", || {
+        let moved = lab.root.join("moved-box");
+        fs::rename(&wt_box, &moved).unwrap();
+        fs::create_dir(&wt_box).unwrap();
+        fs::rename(moved.join("worker"), &wt).unwrap();
+    })
     .0;
     assert_busy_without_failure(&out, &lab);
     assert!(cache.join("debug/artifact.bin").is_file());
@@ -131,19 +114,13 @@ fn worktree_parent_replaced_with_symlink_after_verify_is_preserved() {
     let (wt_box, wt) = add_nested_worktree(&lab, "wt-box", "worker", "box-link-wt");
     make_tagged_cache(&wt, "target", 20_000, 4096);
     let moved = lab.root.join("moved-box");
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_review_verify",
-        || {
-            fs::rename(&wt_box, &moved).unwrap();
-            std::os::unix::fs::symlink(&moved, &wt_box).unwrap();
-        },
-    )
+    let out = paused_at(&lab, &["clean", "--json"], "after_review_verify", || {
+        fs::rename(&wt_box, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &wt_box).unwrap();
+    })
     .0;
     assert_busy_without_failure(&out, &lab);
     assert!(moved.join("worker/target/debug/artifact.bin").is_file());
-    assert_dir_empty_or_absent(&lab.data_dir().join("disk/staging"));
 }
 
 #[cfg(unix)]
@@ -153,142 +130,70 @@ fn worktree_replaced_with_symlink_after_verify_is_preserved() {
     let wt = lab.connect("worker");
     make_tagged_cache(&wt, "target", 20_000, 4096);
     let moved = lab.root.join("moved-worker");
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_review_verify",
-        || {
-            fs::rename(&wt, &moved).unwrap();
-            std::os::unix::fs::symlink(&moved, &wt).unwrap();
-        },
-    )
+    let out = paused_at(&lab, &["clean", "--json"], "after_review_verify", || {
+        fs::rename(&wt, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &wt).unwrap();
+    })
     .0;
     assert_busy_without_failure(&out, &lab);
     assert!(moved.join("target/debug/artifact.bin").is_file());
-    assert_dir_empty_or_absent(&lab.data_dir().join("disk/staging"));
 }
 
 #[cfg(unix)]
 #[test]
-fn worktree_symlink_swap_to_external_victim_before_rename_never_moves_or_deletes_victim() {
-    let lab = Lab::new("guard-wt-pre-rename-victim");
+fn center_owner_replaced_with_symlink_after_verify_is_preserved() {
+    let lab = Lab::new("guard-center-post-verify");
+    let owner = lab.data_dir().join("plugin");
+    make_tagged_cache(&owner, "sub/target", 20_000, 4096);
+    let moved = lab.root.join("moved-plugin");
+    let out = paused_at(&lab, &["clean", "--json"], "after_review_verify", || {
+        fs::rename(&owner, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &owner).unwrap();
+    })
+    .0;
+    assert_busy_without_failure(&out, &lab);
+    assert!(moved.join("sub/target/debug/artifact.bin").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_trash_dir_fails_closed_across_consecutive_rounds() {
+    let lab = Lab::new("guard-trash-link");
     let wt = lab.connect("worker");
-    make_tagged_cache(&wt, "target", 20_000, 4096);
-    let moved = lab.root.join("moved-worker");
-    let outside = lab.root.join("outside-victim");
-    let victim_cache = make_tagged_cache(&outside, "target", 20_000, 128);
-    fs::write(victim_cache.join("precious.txt"), "must-stay-outside").unwrap();
+    let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
 
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "before_cache_rename",
-        || {
-            fs::rename(&wt, &moved).unwrap();
-            std::os::unix::fs::symlink(&outside, &wt).unwrap();
-        },
-    )
-    .0;
-    assert_busy_without_failure(&out, &lab);
-    assert_dir_empty_or_absent(&lab.data_dir().join("disk/staging"));
-    assert_dir_empty_or_absent(&lab.data_dir().join("disk/trash"));
-    // 外部受害目录未被移动、未被删除，原缓存也被无覆盖放回原 inode。
-    assert_eq!(
-        fs::read_to_string(victim_cache.join("precious.txt")).unwrap(),
-        "must-stay-outside"
-    );
-    assert!(moved.join("target/debug/artifact.bin").is_file());
+    let outside = lab.root.join("outside-trash");
+    fs::create_dir_all(outside.join("keep-dir")).unwrap();
+    fs::write(outside.join("keep.txt"), "precious").unwrap();
+    fs::write(outside.join("keep-dir/data.bin"), "keep-me").unwrap();
 
-    // 第二轮在软链接仍在的情况下再跑，外部受害目录依旧毫发无损。
-    let round2 = lab.disk(&["clean", "--now", "--json"]);
-    assert_eq!(round2.code, 0, "{} {}", round2.out, round2.err);
-    assert_eq!(
-        fs::read_to_string(victim_cache.join("precious.txt")).unwrap(),
-        "must-stay-outside"
-    );
-}
+    let disk_dir = lab.data_dir().join("disk");
+    fs::create_dir_all(&disk_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, disk_dir.join("trash")).unwrap();
 
-#[cfg(unix)]
-#[test]
-fn worktree_parent_symlink_swap_to_external_victim_before_rename_never_moves_or_deletes_victim() {
-    let lab = Lab::new("guard-parent-pre-rename-victim");
-    let (wt_box, wt) = add_nested_worktree(&lab, "wt-box", "worker", "pre-rename-parent");
-    make_tagged_cache(&wt, "target", 20_000, 4096);
-    let moved = lab.root.join("moved-box");
-    let outside_box = lab.root.join("outside-box");
-    let victim_cache = make_tagged_cache(&outside_box.join("worker"), "target", 20_000, 128);
-    fs::write(victim_cache.join("precious.txt"), "parent-victim").unwrap();
+    let dry = lab.disk(&["clean", "-n", "--json"]);
+    assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
+    assert_eq!(dry.json["dry_run"], true);
+    assert_eq!(dry.json["cleaned"].as_array().unwrap().len(), 1);
 
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "before_cache_rename",
-        || {
-            fs::rename(&wt_box, &moved).unwrap();
-            std::os::unix::fs::symlink(&outside_box, &wt_box).unwrap();
-        },
-    )
-    .0;
-    assert_busy_without_failure(&out, &lab);
-    assert_dir_empty_or_absent(&lab.data_dir().join("disk/staging"));
-    assert_eq!(
-        fs::read_to_string(victim_cache.join("precious.txt")).unwrap(),
-        "parent-victim"
-    );
-    assert!(moved.join("worker/target/debug/artifact.bin").is_file());
-
-    // 连续第二轮仍不能触及外部受害目录。
-    let round2 = lab.disk(&["clean", "--now", "--json"]);
-    assert_eq!(round2.code, 0, "{} {}", round2.out, round2.err);
-    assert_eq!(
-        fs::read_to_string(victim_cache.join("precious.txt")).unwrap(),
-        "parent-victim"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn symlink_trash_and_staging_dirs_fail_closed_across_consecutive_rounds() {
-    for subdir in ["trash", "staging"] {
-        let lab = Lab::new(&format!("guard-{subdir}-link"));
-        let wt = lab.connect("worker");
-        let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
-
-        let outside = lab.root.join(format!("outside-{subdir}"));
-        fs::create_dir_all(outside.join("keep-dir")).unwrap();
-        fs::write(outside.join("keep.txt"), "precious").unwrap();
-        fs::write(outside.join("keep-dir/data.bin"), "keep-me").unwrap();
-
-        let disk_dir = lab.data_dir().join("disk");
-        fs::create_dir_all(&disk_dir).unwrap();
-        std::os::unix::fs::symlink(&outside, disk_dir.join(subdir)).unwrap();
-
-        // dry-run 保持只读可用，不触碰外部目录与缓存。
-        let dry = lab.disk(&["clean", "-n", "--now", "--json"]);
-        assert_eq!(dry.code, 0, "{subdir}: {} {}", dry.out, dry.err);
-        assert_eq!(dry.json["dry_run"], true);
-        assert_eq!(dry.json["cleaned"].as_array().unwrap().len(), 1);
-
-        // 连续两轮真实清理都必须失败关闭，绝不清空或移入外部目录。
-        for round in 1..=2 {
-            let real = lab.disk(&["clean", "--now", "--json"]);
-            assert_failed_closed(&real);
-            assert_eq!(
-                real.json["error"], "unsafe_path",
-                "{subdir} round {round}: {}",
-                real.out
-            );
-            assert_eq!(
-                fs::read_to_string(outside.join("keep.txt")).unwrap(),
-                "precious"
-            );
-            assert_eq!(
-                fs::read_to_string(outside.join("keep-dir/data.bin")).unwrap(),
-                "keep-me"
-            );
-            assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
-            assert!(cache.join("debug/artifact.bin").is_file());
-        }
+    for round in 1..=2 {
+        let real = lab.disk(&["clean", "--json"]);
+        assert_failed_closed(&real);
+        assert_eq!(
+            real.json["error"], "unsafe_path",
+            "round {round}: {}",
+            real.out
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "precious"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("keep-dir/data.bin")).unwrap(),
+            "keep-me"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
+        assert!(cache.join("debug/artifact.bin").is_file());
     }
 }
 
@@ -308,184 +213,188 @@ fn symlink_disk_state_dir_fails_closed_without_touching_external_dir() {
     std::os::unix::fs::symlink(&outside, &disk_dir).unwrap();
 
     for _ in 0..2 {
-        let clean = lab.disk(&["clean", "--now", "--json"]);
+        let clean = lab.disk(&["clean", "--json"]);
         assert_failed_closed(&clean);
         assert_eq!(clean.json["error"], "unsafe_path", "{}", clean.out);
     }
-    let sweep = lab.sweep();
-    assert_ne!(sweep.code, 0, "{} {}", sweep.out, sweep.err);
+    if platform::supports_process_table() {
+        let sweep = lab.sweep();
+        assert_ne!(sweep.code, 0, "{} {}", sweep.out, sweep.err);
+    }
 
     assert_eq!(
         fs::read_to_string(outside.join("trash/precious.bin")).unwrap(),
         "untouched"
     );
     assert!(!outside.join("lock").exists());
-    assert!(!outside.join("staging").exists());
     assert!(!outside.join("state.json").exists());
     assert!(cache.join("debug/artifact.bin").is_file());
 }
 
 #[cfg(unix)]
 #[test]
-fn staging_symlink_swap_after_verify_never_deletes_external_dir() {
-    let lab = Lab::new("guard-staging-swap-delete");
-    make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let staging = lab.data_dir().join("disk/staging");
-    let outside = lab.root.join("outside-victim");
-    let moved_staging = lab.root.join("moved-staging");
+fn symlink_disk_lock_and_state_files_fail_closed_without_touching_external_target() {
+    for entry in ["lock", "state.json"] {
+        let lab = Lab::new(&format!("disk-link-{entry}"));
+        let wt = lab.connect("worker");
+        let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
+        let outside = lab.root.join("outside-target.txt");
+        fs::write(&outside, "do-not-overwrite").unwrap();
 
-    let (out, staged_name) = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_verify_before_delete",
-        || {
-            let entry = single_child(&staging);
-            let name = entry.file_name().unwrap().to_os_string();
-            let fake_target = outside.join(&name);
-            fs::create_dir_all(&fake_target).unwrap();
-            fs::write(fake_target.join("precious.txt"), "must-survive").unwrap();
-            fs::rename(&staging, &moved_staging).unwrap();
-            std::os::unix::fs::symlink(&outside, &staging).unwrap();
-            name
-        },
-    );
-    assert_failed_closed(&out);
+        let disk_dir = lab.data_dir().join("disk");
+        fs::create_dir_all(&disk_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, disk_dir.join(entry)).unwrap();
+
+        let out = lab.disk(&["clean", "--json"]);
+        assert_failed_closed(&out);
+        assert_eq!(out.json["error"], "unsafe_path", "{entry}: {}", out.out);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "do-not-overwrite");
+        assert!(cache.join("debug/artifact.bin").is_file());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_propagates_unsafe_trash_symlink_error() {
+    let lab = Lab::new("prune-unsafe-trash");
+    let wt = lab.connect("prune-wt");
+    make_tagged_cache(&wt, "target", 20_000, 4096);
+
+    let outside = lab.root.join("outside-trash");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "prune-untouched").unwrap();
+
+    let disk_dir = lab.data_dir().join("disk");
+    fs::create_dir_all(&disk_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, disk_dir.join("trash")).unwrap();
+
+    let dry = lab.disk(&["prune", "-n", "--expire", "0s", "--json"]);
+    assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
+
+    let real = lab.disk(&["prune", "--expire", "0s", "--json"]);
+    assert_failed_closed(&real);
+    assert_eq!(real.json["error"], "unsafe_path", "{}", real.out);
     assert_eq!(
-        fs::read_to_string(outside.join(&staged_name).join("precious.txt")).unwrap(),
-        "must-survive"
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "prune-untouched"
     );
+    assert!(wt.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_inside_cache_is_unlinked_without_touching_external_target() {
+    let lab = Lab::new("guard-inner-symlink");
+    let wt = lab.connect("worker");
+    let outside = lab.root.join("outside-inner-link");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious.txt"), "keep-outside").unwrap();
+
+    let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
+    std::os::unix::fs::symlink(&outside, cache.join("link-out")).unwrap();
+    lab.config_set("aigit-disk.idle", "0");
+
+    let res = lab.disk(&["clean", "--json"]);
+    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
+    assert_eq!(res.json["cleaned"].as_array().unwrap().len(), 1);
+    assert!(!cache.exists());
+    assert_eq!(
+        fs::read_to_string(outside.join("precious.txt")).unwrap(),
+        "keep-outside"
+    );
+}
+
+#[test]
+fn partial_cleanup_before_busy_records_cleaned_item_and_state_json() {
+    let lab = Lab::new("partial-busy-state");
+    let wt1 = lab.connect("wt-old");
+    let wt2 = lab.connect("wt-new");
+    let cache1 = make_tagged_cache(&wt1, "target", 30_000, 4096);
+    let cache2 = make_tagged_cache(&wt2, "target", 20_000, 8192);
+
+    let out = paused_at(&lab, &["clean", "--json"], "after_one_cleaned", || {
+        fs::write(cache2.join("debug/artifact.bin"), b"changed-second").unwrap();
+    })
+    .0;
+
+    assert_busy_without_failure(&out, &lab);
+    let cleaned = out.json["cleaned"].as_array().unwrap();
+    assert_eq!(cleaned.len(), 1, "{}", out.out);
     assert!(
-        moved_staging
-            .join(&staged_name)
-            .join("debug/artifact.bin")
-            .is_file()
+        cleaned[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("wt-old/target"),
+        "{}",
+        out.out
     );
-    // 连续第二轮仍失败关闭且不触碰外部目录。
-    let round2 = lab.disk(&["clean", "--now", "--json"]);
-    assert_failed_closed(&round2);
+    let freed = out.json["freed"].as_u64().unwrap();
+    assert!(freed > 0, "{}", out.out);
+    assert!(!cache1.exists());
     assert_eq!(
-        fs::read_to_string(outside.join(&staged_name).join("precious.txt")).unwrap(),
-        "must-survive"
+        fs::read(cache2.join("debug/artifact.bin")).unwrap(),
+        b"changed-second"
     );
+
+    let state_raw = fs::read_to_string(lab.data_dir().join("disk/state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+    assert_eq!(state["last"]["cleaned"], 1, "{state}");
+    assert_eq!(state["last"]["freed"], freed, "{state}");
+    assert_eq!(state["caches"]["count"], 1, "{state}");
+    assert!(state["caches"]["bytes"].as_u64().unwrap() > 0, "{state}");
+    assert!(state.get("round_failure").is_none(), "{state}");
 }
 
 #[test]
-fn new_file_after_final_verify_before_delete_is_restored() {
-    let lab = Lab::new("guard-new-file-delete");
-    let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let staging = lab.data_dir().join("disk/staging");
-    let out = paused_at(
+fn active_process_cwd_in_worktree_root_protects_cache_after_verify() {
+    if !platform::supports_process_table() {
+        return;
+    }
+    let lab = Lab::new("post-verify-cwd-root");
+    let wt = lab.connect("wt-cwd");
+    let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
+    let wt_norm = fsutil::normalize_path(&wt);
+
+    let (out, _sleeper) = paused_at(
         &lab,
         &["clean", "--now", "--json"],
-        "after_verify_before_delete",
+        "after_review_verify",
         || {
-            let moved = single_child(&staging);
-            fs::write(moved.join("debug/fresh.bin"), b"new-concurrent-file").unwrap();
+            let (prog, args) = platform::sleep_command(60);
+            let mut cmd = Command::new(&prog);
+            cmd.args(&args)
+                .current_dir(&wt)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let guard = ChildGuard(ProcessGroupChild::spawn(&mut cmd).unwrap());
+            let pid = guard.0.id();
+            wait_for_ok("进程表已可见工作目录根 cwd 进程", || {
+                let table = platform::list_processes().ok_or("no proc table")?;
+                table
+                    .procs
+                    .iter()
+                    .any(|p| p.pid == pid && p.cwd.as_deref() == Some(wt_norm.as_path()))
+                    .then_some(())
+                    .ok_or("等待 cwd 进程就绪")
+            });
+            guard
         },
-    )
-    .0;
-    assert_busy_without_failure(&out, &lab);
-    assert_eq!(
-        fs::read(cache.join("debug/fresh.bin")).unwrap(),
-        b"new-concurrent-file"
     );
+
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    assert!(
+        out.json["cleaned"].as_array().unwrap().is_empty(),
+        "{}",
+        out.out
+    );
+    assert_eq!(out.json["kept"][0]["reason"], "cwd", "{}", out.out);
     assert!(cache.join("debug/artifact.bin").is_file());
-    assert_dir_empty_or_absent(&staging);
 }
 
 #[test]
-fn modified_file_after_final_verify_before_delete_is_restored() {
-    let lab = Lab::new("guard-mod-file-delete");
-    let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let staging = lab.data_dir().join("disk/staging");
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_verify_before_delete",
-        || {
-            let moved = single_child(&staging);
-            fs::write(moved.join("debug/artifact.bin"), vec![b'm'; 4096]).unwrap();
-        },
-    )
-    .0;
-    assert_busy_without_failure(&out, &lab);
-    assert_eq!(
-        fs::read(cache.join("debug/artifact.bin")).unwrap(),
-        vec![b'm'; 4096]
-    );
-    assert_dir_empty_or_absent(&staging);
-}
-
-#[test]
-fn swapped_staged_dir_after_final_verify_never_deletes_victim() {
-    let lab = Lab::new("guard-swap-staged");
-    make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let staging = lab.data_dir().join("disk/staging");
-    let (out, staged_path) = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_verify_before_delete",
-        || {
-            let moved = single_child(&staging);
-            let backup = lab.root.join("real-staged");
-            let victim = lab.root.join("victim-dir");
-            fs::create_dir_all(&victim).unwrap();
-            fs::write(victim.join("precious.txt"), "victim-data").unwrap();
-            fs::rename(&moved, &backup).unwrap();
-            fs::rename(&victim, &moved).unwrap();
-            moved
-        },
-    );
-    assert_failed_closed(&out);
-    assert_eq!(
-        fs::read_to_string(staged_path.join("precious.txt")).unwrap(),
-        "victim-data"
-    );
-    // 下一轮会把 staging 中的未知项迁到持久 preserved/，绝不删除。
-    let next = lab.disk(&["clean", "--now", "--json"]);
-    assert_eq!(next.code, 0, "{} {}", next.out, next.err);
-    let saved = single_child(&lab.data_dir().join("disk/preserved"));
-    assert_eq!(
-        fs::read_to_string(saved.join("precious.txt")).unwrap(),
-        "victim-data"
-    );
-}
-
-#[test]
-fn new_file_mid_verified_delete_is_preserved_in_preserved_dir() {
-    let lab = Lab::new("guard-mid-delete");
-    let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    fs::write(cache.join("debug/second.bin"), vec![b's'; 1024]).unwrap();
-    set_tree_age(&cache, 20_000);
-    let staging = lab.data_dir().join("disk/staging");
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "mid_verified_delete",
-        || {
-            let moved = single_child(&staging);
-            fs::write(moved.join("debug/late.bin"), b"do-not-lose").unwrap();
-        },
-    )
-    .0;
-    assert_busy_without_failure(&out, &lab);
-    assert_dir_empty_or_absent(&staging);
-    let preserved = single_child(&lab.data_dir().join("disk/preserved"));
-    assert_eq!(
-        fs::read(preserved.join("debug/late.bin")).unwrap(),
-        b"do-not-lose"
-    );
-    let next = lab.disk(&["clean", "--now", "--json"]);
-    assert_eq!(next.code, 0, "{} {}", next.out, next.err);
-    assert_eq!(
-        fs::read(preserved.join("debug/late.bin")).unwrap(),
-        b"do-not-lose"
-    );
-}
-
-#[test]
-fn cross_fs_fails_closed_while_same_fs_cache_cleans_and_state_accounts_both() {
-    let lab = Lab::new("guard-xfs-fail-closed");
+fn cross_fs_and_same_fs_caches_both_clean_and_state_accounts_both() {
+    let lab = Lab::new("guard-xfs-clean");
     let shm = Path::new("/dev/shm");
     if !shm.is_dir() {
         return;
@@ -521,30 +430,29 @@ fn cross_fs_fails_closed_while_same_fs_cache_cleans_and_state_accounts_both() {
     let local_wt = lab.connect("local-wt");
     let local_cache = make_tagged_cache(&local_wt, "target", 20_000, 4096);
 
-    let out = lab.disk(&["clean", "--now", "--json"]);
+    let out = lab.disk(&["clean", "--json"]);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     assert_eq!(
         out.json["cleaned"].as_array().unwrap().len(),
-        1,
+        2,
         "{}",
         out.out
     );
-    assert_eq!(
-        out.json["failed"].as_array().unwrap().len(),
-        1,
+    assert!(
+        out.json["failed"].as_array().unwrap().is_empty(),
         "{}",
         out.out
     );
     assert!(!local_cache.exists());
-    assert!(xfs_cache.join("debug/artifact.bin").is_file());
+    assert!(!xfs_cache.exists());
 
     let state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(lab.data_dir().join("disk/state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["last"]["cleaned"], 1, "{state}");
-    assert_eq!(state["caches"]["count"], 1, "{state}");
-    assert!(state["caches"]["bytes"].as_u64().unwrap() > 0, "{state}");
-    assert_eq!(state["failures"].as_object().unwrap().len(), 1, "{state}");
+    assert_eq!(state["last"]["cleaned"], 2, "{state}");
+    assert_eq!(state["caches"]["count"], 0, "{state}");
+    assert_eq!(state["caches"]["bytes"], 0, "{state}");
+    assert!(state["failures"].as_object().unwrap().is_empty(), "{state}");
 
     let _ = lab.git_try(
         &lab.repo(),
@@ -552,47 +460,37 @@ fn cross_fs_fails_closed_while_same_fs_cache_cleans_and_state_accounts_both() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "linux"))]
 #[test]
-fn symlink_inside_cache_is_unlinked_without_touching_external_target() {
-    let lab = Lab::new("guard-inner-symlink");
+fn non_linux_allows_idle_clean_and_expire_prune_while_rejecting_now_without_procs() {
+    let lab = Lab::new("non-linux-portable");
     let wt = lab.connect("worker");
-    let outside = lab.root.join("outside-inner-link");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("precious.txt"), "keep-outside").unwrap();
-
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
-    std::os::unix::fs::symlink(&outside, cache.join("link-out")).unwrap();
-    set_tree_age(&cache, 20_000);
 
-    let res = lab.disk(&["clean", "--now", "--json"]);
-    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
-    assert_eq!(res.json["cleaned"].as_array().unwrap().len(), 1);
+    for args in [
+        &["clean", "--now", "--json"][..],
+        &["prune", "--expire", "now", "--json"][..],
+    ] {
+        let out = lab.disk(args);
+        assert_failed_closed(&out);
+        assert_eq!(out.json["error"], "unsupported", "{args:?}: {}", out.out);
+    }
+    assert!(cache.join("debug/artifact.bin").is_file());
+
+    let clean = lab.disk(&["clean", "--json"]);
+    assert_eq!(clean.code, 0, "{} {}", clean.out, clean.err);
+    assert_eq!(clean.json["ok"], true, "{}", clean.out);
+    assert_eq!(clean.json["cleaned"].as_array().unwrap().len(), 1);
     assert!(!cache.exists());
-    assert_eq!(
-        fs::read_to_string(outside.join("precious.txt")).unwrap(),
-        "keep-outside"
-    );
-}
 
-#[cfg(unix)]
-#[test]
-fn center_owner_replaced_with_symlink_after_verify_is_preserved() {
-    let lab = Lab::new("guard-center-post-verify");
-    let owner = lab.data_dir().join("plugin");
-    make_tagged_cache(&owner, "sub/target", 20_000, 4096);
-    let moved = lab.root.join("moved-plugin");
-    let out = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_review_verify",
-        || {
-            fs::rename(&owner, &moved).unwrap();
-            std::os::unix::fs::symlink(&moved, &owner).unwrap();
-        },
-    )
-    .0;
-    assert_busy_without_failure(&out, &lab);
-    assert!(moved.join("sub/target/debug/artifact.bin").is_file());
-    assert_dir_empty_or_absent(&lab.data_dir().join("disk/staging"));
+    for args in [
+        &["clean", "-n", "--json"][..],
+        &["prune", "-n", "--json"][..],
+        &["du", "--json"][..],
+        &["status", "--json"][..],
+    ] {
+        let out = lab.disk(args);
+        assert_eq!(out.code, 0, "{args:?}: {} {}", out.out, out.err);
+        assert_eq!(out.json["ok"], true, "{args:?}: {}", out.out);
+    }
 }

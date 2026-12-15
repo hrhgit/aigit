@@ -72,14 +72,6 @@ impl Repo {
         self.state_dir.join("trash")
     }
 
-    pub fn staging_dir(&self) -> PathBuf {
-        self.state_dir.join("staging")
-    }
-
-    pub fn quarantine_dir(&self) -> PathBuf {
-        self.state_dir.join("quarantine")
-    }
-
     pub fn prune_stage_dir(&self) -> PathBuf {
         self.state_dir.join("prune-stage")
     }
@@ -94,24 +86,6 @@ impl Repo {
 
     pub fn sweep_log_path(&self) -> PathBuf {
         self.state_dir.join("sweep.log")
-    }
-}
-
-/// 校验当前平台是否支持经过实机验证的目录句柄安全清理（当前仅 Linux）。
-/// 非 Linux 平台对会删除或改写路径的 `clean`/`sweep`/`prune` 直接返回 `unsupported`，
-/// 在拒绝前不建锁、不建 `staging`、不写状态；只读命令（`du`/`status`）与 `-n`/`--dry-run` 保持可用。
-pub fn require_destructive_support() -> Result<()> {
-    check_destructive_support(aigit_plugin_kit::platform::supports_pinned_dir_ops())
-}
-
-pub(crate) fn check_destructive_support(supported: bool) -> Result<()> {
-    if supported {
-        Ok(())
-    } else {
-        err(
-            "unsupported",
-            "当前平台尚未提供经过实机验证的目录句柄安全清理原语，仅 Linux 支持写盘清理（可使用 -n/--dry-run、du、status 只读查看）",
-        )
     }
 }
 
@@ -132,21 +106,5 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KIB)
     } else {
         format!("{bytes} B")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn destructive_platform_gate_rejects_unsupported_platforms() {
-        assert!(check_destructive_support(true).is_ok());
-        let err = check_destructive_support(false).unwrap_err();
-        assert!(err.is_code("unsupported"), "got {:?}", err);
-        assert_eq!(
-            require_destructive_support().is_ok(),
-            cfg!(target_os = "linux")
-        );
     }
 }

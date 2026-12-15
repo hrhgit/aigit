@@ -52,7 +52,7 @@ fn is_state_tight_now(cfg: &Config, st: &State) -> bool {
 /// 处理 `aigit-disk on-event`：不扫目录、不调 aigit；门槛通过则脱开起 `aigit-disk sweep`。
 pub fn handle(repo: &Repo) -> Result<()> {
     let cfg = Config::load(repo)?;
-    if !cfg.auto || !platform::supports_process_table() || !platform::supports_pinned_dir_ops() {
+    if !cfg.auto || !platform::supports_process_table() {
         return Ok(());
     }
 

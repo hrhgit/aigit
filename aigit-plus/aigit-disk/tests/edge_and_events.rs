@@ -89,7 +89,7 @@ fn symlink_cache_root_is_untouched_and_reported_as_link() {
 }
 
 #[test]
-fn cross_filesystem_cache_fails_closed_preserves_source_and_records_state() {
+fn cross_filesystem_cache_cleans_in_place_without_following_symlinks() {
     let lab = Lab::new("cross-fs");
     let shm = Path::new("/dev/shm");
     if !shm.is_dir() {
@@ -132,33 +132,41 @@ fn cross_filesystem_cache_fails_closed_preserves_source_and_records_state() {
     );
     let cache = make_tagged_cache(&shm_wt, "target", 20_000, 16_384);
 
+    let outside = lab.root.join("outside-xfs-victim");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious.txt"), "must-stay").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, cache.join("escape")).unwrap();
+        // 新建符号链接自身的 mtime 为当前时间，idle=0 让本次清理直接触及跨设备原地删。
+        lab.config_set("aigit-disk.idle", "0");
+    }
+
     let res = lab.disk(&["clean", "--json"]);
     assert_eq!(res.code, 0, "{} {}", res.out, res.err);
-    assert!(
-        res.json["cleaned"].as_array().unwrap().is_empty(),
-        "cross-fs EXDEV must fail closed and not clean: {}",
+    assert_eq!(
+        res.json["cleaned"].as_array().unwrap().len(),
+        1,
+        "cross-fs cache should clean in-place safely: {}",
         res.out
     );
-    let failed = res.json["failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 1, "{}", res.out);
     assert!(
-        failed[0]["error"].as_str().unwrap().contains("EXDEV"),
+        res.json["failed"].as_array().unwrap().is_empty(),
         "{}",
         res.out
     );
-    assert!(
-        cache.join("debug/artifact.bin").is_file(),
-        "cross-fs source cache must be preserved untouched"
+    assert!(!cache.exists(), "cross-fs cache should be removed");
+    assert_eq!(
+        fs::read_to_string(outside.join("precious.txt")).unwrap(),
+        "must-stay"
     );
 
     let state_raw = fs::read_to_string(lab.data_dir().join("disk/state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
-    assert_eq!(state["last"]["cleaned"], 0, "{state}");
-    assert_eq!(state["caches"]["count"], 1, "{state}");
-    assert!(state["caches"]["bytes"].as_u64().unwrap() > 0, "{state}");
-    let failures = state["failures"].as_object().unwrap();
-    assert_eq!(failures.len(), 1, "{state}");
-    assert_eq!(failures.values().next().unwrap()["count"], 1, "{state}");
+    assert_eq!(state["last"]["cleaned"], 1, "{state}");
+    assert_eq!(state["caches"]["count"], 0, "{state}");
+    assert_eq!(state["caches"]["bytes"], 0, "{state}");
+    assert!(state["failures"].as_object().unwrap().is_empty(), "{state}");
 
     // 卸载 worktree 记录后再让 Drop 删目录。
     let _ = lab.git_try(

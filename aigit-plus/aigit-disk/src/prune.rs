@@ -85,9 +85,6 @@ impl LivePruneState {
 
 /// 执行一次 `aigit disk prune`。
 pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcome> {
-    if !opts.dry_run {
-        crate::require_destructive_support()?;
-    }
     let has_procs = platform::supports_process_table();
     if !has_procs && opts.expire.is_now() {
         return err(
@@ -100,7 +97,7 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         (None, None)
     } else {
         let disk =
-            remove::PinnedDisk::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
+            remove::DiskWorkspace::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
         let Some(lock) = disk.try_lock().map_err(remove::map_error)? else {
             return Ok(PruneOutcome::Busy);
         };
@@ -108,13 +105,10 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         (Some(disk), Some(lock))
     };
 
-    let mut notes = if opts.dry_run {
+    let notes = if opts.dry_run {
         Vec::new()
     } else {
-        prune_stage::recover_interrupted_in_disk(
-            disk.as_ref().expect("non-dry-run prune holds pinned disk"),
-            &repo.common_dir,
-        )
+        prune_stage::recover_interrupted_locked(&repo.state_dir, &repo.common_dir)
     };
 
     let all_wts = repo.worktrees()?;
@@ -155,11 +149,6 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         .as_ref()
         .and_then(Option::as_ref)
         .map(|t| t.skipped);
-    if let Some(n) = skipped_procs
-        && n > 0
-    {
-        notes.push(crate::du::format_skipped_procs_note(n));
-    }
 
     Ok(PruneOutcome::Done(PruneReport {
         dry_run: opts.dry_run,
@@ -222,7 +211,7 @@ fn process_worktree(
     all_wt_norms: &[PathBuf],
     main_commit: Option<&str>,
     start_norm: &Path,
-    disk: Option<&remove::PinnedDisk>,
+    disk: Option<&remove::DiskWorkspace>,
     live: &mut LivePruneState,
 ) -> Result<PruneDirEntry> {
     let branch = short_branch(wt.branch.as_deref());
@@ -284,7 +273,7 @@ fn process_worktree(
         &branch,
         all_wt_norms,
         ignored,
-        disk.expect("non-dry-run prune holds pinned disk"),
+        disk.expect("non-dry-run prune holds disk workspace"),
     )?;
     if let Err(mut entry) = removed {
         entry.written.get_or_insert(written);
