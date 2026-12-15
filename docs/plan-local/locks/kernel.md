@@ -10,18 +10,18 @@
 
 ## 队列与检查
 
-[请求入口](../../../crates/aigit-core/src/request/mod.rs)在 `queue.lock` 下核对主干、执行相应写请求和推进队列。[pass](../../../crates/aigit-core/src/queue/pass.rs) 仍在锁内计算候选。主干提交按旧值更新。外部检查在内核锁外进行，冲突刷新也在释放队列锁后处理。
+[请求入口](../../../crates/aigit-core/src/request/mod.rs)在 `queue.lock` 下核对主干、执行相应写请求和推进队列。主干提交按旧值更新，外部检查在内核锁外进行，冲突刷新也在释放队列锁后处理。
+
+为缩短 `queue.lock` 持锁时间并消除锁内 WAL 自动检查点停顿，已实施四项优化：
+
+1. **WAL 自动检查点外移**：[store](../../../crates/aigit-core/src/store/mod.rs) 将 `LOG_PAGES` 调至 `512`（约 2 MiB），持有 `queue.lock` 期间用 `WalCheckpointDefer` 暂设 `PRAGMA wal_autocheckpoint=0`，释锁后恢复并在锁外写路径完成检查点；向外部交出事件序号前仍由 `ensure_events_durable` 落盘，保留 `AGENTS.md` 持久化要求。
+2. **首次合并锁外预计算**：`enqueue` 在取 `queue.lock` 前通过 [prepare_land_merge](../../../crates/aigit-core/src/queue/mod.rs) 只读预算候选树，不写 SQLite；进锁后重读主干、规则与队列并直接复用预算结果，合并缓存随候选入库同一事务落盘（不再单开事务），冲突或未命中时在锁外刷盘。
+3. **消除锁内冗余工作**：首轮 `pass_locked` 跳过已在 `opening_reconcile` 刷新的配置与合并规则重读；落地后原子删去 `cand/<id>` 引用时经 `record_main_after_land` 跳过重复删引用调用。
+4. **释放锁即刻解锁**：[LockGuard::drop](../../../crates/aigit-core/src/platform_locks.rs) 在关闭句柄前显式调用 `file.unlock()`，避免多线程进程在 `fork..execve` 窗口内把 `flock` 泄漏到释放之后。
 
 [CLI 派发](../../../crates/aigit/src/queue/checks.rs)以 `runner.lock` 保护短暂的选择，并以条目锁覆盖重读、调用 `pre-land`、重问和写回。不同条目可并发，同一条目仍按原顺序处理。进程退出后后续调用可接手未完成工作。
 
-[两轮小仓库实测](measurements.md#队列持锁时间)中，SQLite 显式事务提交占累计持锁时间的 42.7% 和 53.4%。优先试验 `record_main` 的提交和 WAL 检查点时机，核对事件序号交付前的持久化与中断后的主干恢复。外部检查的等待仍需单独测量。首次合并外移按以下顺序验证。
-
-1. 锁外读取主干、队列、版本、规则和检查结论，计算可重放的候选。
-2. 在队列锁内重读主干、条目、取消、版本和规则。输入过期就弃用结果。保留队列次序、候选引用和主干旧值检查。
-3. 对检查派发另做试验。先验证独立候选和同一候选重复请求的边界，再决定能否分组。外部副作用、重问和迟到结论都要有回归用例。
-4. 只在检查放行、输入仍匹配时推进主干。释放后复查待办，避免最后一次请求被遗漏。
-
-若现有请求无法表达并发前提，列出具体出错顺序、第二个用途和可复用的请求，由主持方按内核接口三问决定。
+改造前后同机对照数据见[实测记录](measurements.md#队列持锁时间)。若现有请求无法表达并发前提，列出具体出错顺序、第二个用途和可复用的请求，由主持方按内核接口三问决定。
 
 ## 冲突重算
 

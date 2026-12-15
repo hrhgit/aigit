@@ -38,7 +38,7 @@
 
 [`aigit-test`](../../../aigit-plus/aigit-test/src/worker.rs) 的 `worker.lock` 仍覆盖整轮测试。同一仓库的各块共用检出目录、JUnit 输出、读集和一行 `running` 记录。另一块提前检出或清理会改掉第一块正在读写的文件。按块并行需要先隔离这些资源，再按轮次复核结果、进程组与通知回执。
 
-[`aigit-mergedriver`](../../../aigit-plus/aigit-mergedriver/src/record.rs) 在 `log.lock` 内轮转和追加。读取两代日志时已有锁就取共享锁。锁文件缺失时先只读，读完或读失败后再查一次锁。若写者已建锁，就持共享锁重读两代，避免第一次轮转恰好落在两次读取之间。解析 JSON 时已放锁。
+[`aigit-mergedriver`](../../../aigit-plus/aigit-mergedriver/src/record.rs) 使用标准阻塞 `File::lock()` 在 `log.lock` 内轮转和追加。读取两代日志时若 `log.lock` 已存在则取共享锁（`File::lock_shared()`），锁文件缺失时直接只读且不创建锁文件；解析 JSON 在放锁后进行。统计日志属尽力记录，去掉忙等重试和首次建锁双读后保持简洁与写前只读语义。
 
 ## 安装、升级和卸载的目标
 

@@ -26,7 +26,13 @@ fn lock_is_free(path: &Path) -> bool {
         .write(true)
         .open(path)
         .or_else(|_| File::open(path))
-        .map_or(true, |f| f.try_lock().is_ok())
+        .map_or(true, |f| match f.try_lock() {
+            Ok(()) => {
+                let _ = f.unlock();
+                true
+            }
+            Err(_) => false,
+        })
 }
 
 /// 检查 `<data_dir>/event-locks/*.event.lock` 是否全部空闲；目录不存在时直接返回 true，避免无谓扫描。
@@ -40,6 +46,20 @@ fn dynamic_event_locks_free(data_dir: &Path) -> bool {
             .to_str()
             .is_some_and(|n| n.ends_with(".event.lock"));
         !is_event_lock || lock_is_free(&entry.path())
+    })
+}
+
+/// 检查 `<data_dir>/runner-locks/*.lock` 是否全部空闲；目录不存在时直接返回 true。
+fn dynamic_runner_locks_free(data_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("runner-locks")) else {
+        return true;
+    };
+    entries.flatten().all(|entry| {
+        let is_runner_lock = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".lock"));
+        !is_runner_lock || lock_is_free(&entry.path())
     })
 }
 
@@ -64,6 +84,7 @@ fn center_locks_free(data_dir: &Path) -> bool {
         .iter()
         .all(|name| lock_is_free(&data_dir.join(name)))
         && dynamic_event_locks_free(data_dir)
+        && dynamic_runner_locks_free(data_dir)
         && workdir_locks_free(data_dir)
 }
 
@@ -258,6 +279,7 @@ mod tests {
         file.lock().unwrap();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
+            let _ = file.unlock();
             drop(file);
         });
         let started = std::time::Instant::now();
@@ -289,10 +311,21 @@ mod tests {
             let held = File::create(gitdir.join("aigit-work.lock")).unwrap();
             held.lock().unwrap();
             assert!(!super::center_locks_free(&data));
+            let _ = held.unlock();
             drop(held);
             assert!(super::center_locks_free(&data));
         }
-        drop(retired);
+        let runner_locks = data.join("runner-locks");
+        std::fs::create_dir_all(&runner_locks).unwrap();
+        let entry_held = File::create(runner_locks.join("7.lock")).unwrap();
+        entry_held.lock().unwrap();
+        assert!(!super::center_locks_free(&data));
+        let _ = entry_held.unlock();
+        drop(entry_held);
+        assert!(super::center_locks_free(&data));
+        for file in retired {
+            let _ = file.unlock();
+        }
         std::fs::remove_dir_all(common).unwrap();
     }
 
@@ -314,6 +347,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
             released_child.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = file.unlock();
             drop(file);
         });
         wait_center_idle(&dir, &[], Duration::from_secs(2));

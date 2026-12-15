@@ -114,7 +114,8 @@ pub(crate) fn advance(
 
     for attempt in 0..TRIES {
         if attempt > 0 {
-            let (m, moved) = store.opening_reconcile_locked()?;
+            let mut batch = crate::merges::MergeBatch::default();
+            let (m, moved) = store.opening_reconcile_locked(&mut batch)?;
             *cur_main = m;
             *main_moved |= moved;
         }

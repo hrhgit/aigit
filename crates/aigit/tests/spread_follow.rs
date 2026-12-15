@@ -4,7 +4,8 @@ mod common;
 
 use common::{Lab, ReleaseGate, landed, strings};
 use serde_json::Value;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
@@ -420,4 +421,78 @@ fn queue_run_brings_a_directory_released_after_the_last_landing() {
 
     let idle = lab.ok(&repo, &["queue", "run"]);
     assert_eq!(brought(&idle), [""; 0], "{idle}");
+}
+
+#[test]
+fn publish_json_exposes_dir_id_and_inventory_prunes_removed_worktrees() {
+    let lab = Lab::new("s-dir-id-prune");
+    let repo = lab.repo();
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    let gitdir_of = |dir: &Path| PathBuf::from(lab.git(dir, &["rev-parse", "--absolute-git-dir"]));
+    let w1_id = fs::read_to_string(gitdir_of(&w1).join("aigit-dir-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let w2_id = fs::read_to_string(gitdir_of(&w2).join("aigit-dir-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let w3_id = fs::read_to_string(gitdir_of(&w3).join("aigit-dir-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // `publish --json` and `status --json` expose stable `dir_id` for tracked dirs,
+    // and `null` for an untracked plain git worktree.
+    lab.set_line(&w1, "f.txt", 2, "v1");
+    let pub_r = lab.ok(&w1, &["publish"]);
+    assert_eq!(pub_r["dir_id"], w1_id.as_str(), "{pub_r}");
+    let st_r = lab.ok(&w1, &["status", "--no-plugins"]);
+    assert_eq!(st_r["dir_id"], w1_id.as_str(), "{st_r}");
+    let plain = lab.root.join("plain-wt");
+    lab.git(
+        &repo,
+        &["worktree", "add", "-q", plain.to_str().unwrap(), "HEAD"],
+    );
+    let plain_st = lab.ok(&plain, &["status", "--no-plugins"]);
+    assert!(plain_st["dir_id"].is_null(), "{plain_st}");
+
+    // Land once so w1, w2, w3 all exist in `follow_dir`.
+    land(&lab, &w1);
+    let db = rusqlite::Connection::open(lab.data().join("cli/state.db")).unwrap();
+    let follow_ids = || -> Vec<String> {
+        let mut s = db
+            .prepare("SELECT dir_id FROM follow_dir ORDER BY dir_id")
+            .unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert!(follow_ids().contains(&w2_id));
+    assert!(follow_ids().contains(&w3_id));
+
+    // Remove w2 completely (Gone) and temporarily hide w3's root (Unreachable, gitdir kept).
+    fs::remove_dir_all(&w2).unwrap();
+    lab.git(&repo, &["worktree", "prune"]);
+    let w3_moved = lab.root.join("w3-away");
+    fs::rename(&w3, &w3_moved).unwrap();
+
+    // Next landing runs full inventory: Gone w2 is pruned, Unreachable w3 is retained.
+    lab.set_line(&w1, "f.txt", 2, "v2");
+    land(&lab, &w1);
+    let after = follow_ids();
+    assert!(
+        !after.contains(&w2_id),
+        "pruned Gone worktree must be removed: {after:?}"
+    );
+    assert!(
+        after.contains(&w3_id),
+        "temporarily Unreachable worktree must be retained: {after:?}"
+    );
+    assert!(
+        after.contains(&w1_id),
+        "live worktree must be retained: {after:?}"
+    );
+    fs::rename(&w3_moved, &w3).unwrap();
 }

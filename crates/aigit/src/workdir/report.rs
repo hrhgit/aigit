@@ -49,6 +49,7 @@ pub fn status_command(
             let queue = view::cli_queue(&center.ask(json!({"op": "queue", "all": false}))?);
             let r = json!({
                 "workdir": Value::Null,
+                "dir_id": Value::Null,
                 "branch": Value::Null,
                 "main": info.main,
                 "machine": info.machine,
@@ -432,11 +433,12 @@ fn report_listing(
     // Freeze the checkout and mirror together. The catch-up walk also asks
     // which heads are live: a later `land` could change that answer.
     let snapshot = if mode == ReportMode::Status {
+        let dir_id = super::origin::dir_id(&wd.gitdir);
         let position = wd.position()?;
         let under_catch_up = commits_under_catch_up(center, &position.0, &main)?;
         let mirror = mirror::state_at(center, Some(&main))?;
         wd.lock = None;
-        Some((position, under_catch_up, mirror))
+        Some((dir_id, position, under_catch_up, mirror))
     } else {
         None
     };
@@ -458,21 +460,23 @@ fn report_listing(
         base == main,
         mode,
     );
-    let ((head, branch), under_catch_up, mirror) = match snapshot {
-        Some((position, under, mirror)) => (position, under, Some(mirror)),
+    let (dir_id, (head, branch), under_catch_up, mirror) = match snapshot {
+        Some((dir_id, position, under, mirror)) => (dir_id, position, under, Some(mirror)),
         None => {
             wd.save_if_dirty()?;
+            let dir_id = super::origin::dir_id(&wd.gitdir);
             let position = wd.position()?;
             let under = if mode == ReportMode::Publish {
                 Value::Null
             } else {
                 commits_under_catch_up(center, &position.0, &main)?
             };
-            (position, under, None)
+            (dir_id, position, under, None)
         }
     };
     let mut report = json!({
         "workdir": wd.root.to_string_lossy(),
+        "dir_id": dir_id,
         "branch": branch,
         "main": main,
         "machine": machine,

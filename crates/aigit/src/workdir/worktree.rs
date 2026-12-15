@@ -4,7 +4,13 @@
 //! Every caller that asks whether a worktree exists, where its root lives,
 //! whether `<root>/.git` still points back to its gitdir, or whether git is
 //! halfway through an operation goes through this module.
-use super::origin::{DIR_ID, DirIdentity, read_dir_id, tracked_identity};
+mod identity;
+
+pub(crate) use identity::{
+    is_gitdir_gone, locate_ticket, unique_tracked, unique_tracked_status, verify_dir_identity,
+};
+
+use super::origin::{DIR_ID, read_dir_id};
 use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::Git;
@@ -273,92 +279,6 @@ fn locate_gitdir_path(center: &Center, gitdir: &Path, id: Option<&str>) -> Locat
     locate_gitdir_detail(center, gitdir, id).0
 }
 
-fn linked_belongs_to_center(
-    center: &Center,
-    gitdir: &Path,
-    gitdir_real: &Path,
-    common_real: &Path,
-) -> bool {
-    let Ok(worktrees_real) = fs::canonicalize(center.git.common.join("worktrees")) else {
-        return false;
-    };
-    if gitdir_real.parent() != Some(worktrees_real.as_path()) {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(gitdir.join("commondir")) else {
-        return false;
-    };
-    let trimmed = raw.trim_end_matches(['\n', '\r']);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let pointed = join_relative(gitdir, Path::new(trimmed));
-    fs::canonicalize(&pointed).ok().as_deref() == Some(common_real)
-}
-
-fn dot_git_target(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    let meta = fs::metadata(&dot_git).ok()?;
-    if meta.is_dir() {
-        Some(dot_git)
-    } else if meta.is_file() {
-        let text = fs::read_to_string(&dot_git).ok()?;
-        parse_dot_git_pointer(root, &text)
-    } else {
-        None
-    }
-}
-
-/// Re-verify that `gitdir` still belongs to `center`, corresponds both ways
-/// with `expected_root`, and still matches `expected` without mutating disk or
-/// spawning `git` for linked worktrees.
-pub(crate) fn verify_dir_identity(
-    center: &Center,
-    expected_root: &Path,
-    gitdir: &Path,
-    expected: &DirIdentity,
-) -> bool {
-    if !center.dir.is_dir() || check_gitdir(gitdir).is_some() {
-        return false;
-    }
-    let (Ok(common_real), Ok(gitdir_real)) = (
-        fs::canonicalize(&center.git.common),
-        fs::canonicalize(gitdir),
-    ) else {
-        return false;
-    };
-    let is_main = gitdir_real == common_real;
-    if !is_main && !linked_belongs_to_center(center, gitdir, &gitdir_real, &common_real) {
-        return false;
-    }
-    let (Location::Live { root: live_root }, explicit_wt) =
-        locate_gitdir_detail(center, gitdir, Some(&expected.0))
-    else {
-        return false;
-    };
-    if !same_dir(&live_root, expected_root) {
-        return false;
-    }
-    let (Ok(live_root_real), Ok(expected_root_real)) = (
-        fs::canonicalize(&live_root),
-        fs::canonicalize(expected_root),
-    ) else {
-        return false;
-    };
-    if live_root_real != expected_root_real {
-        return false;
-    }
-    if !explicit_wt {
-        let Some(target) = dot_git_target(&expected_root_real) else {
-            return false;
-        };
-        if fs::canonicalize(&target).ok().as_deref() != Some(gitdir_real.as_path()) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Locate a worktree by its `git_dir` (relative to `center.git.common`) and
 /// optional `aigit-dir-id`.
 pub(crate) fn locate_gitdir(center: &Center, git_dir: &str, id: Option<&str>) -> Location {
@@ -409,40 +329,6 @@ pub(crate) fn locate_from_root(center: &Center, root: &Path) -> Result<(PathBuf,
         Location::Gone => err("not_a_workdir", format!("{} 不是工作目录", root.display())),
         Location::Unreachable { why } => err("worktree_missing", why),
     }
-}
-
-/// Never choose a winner for an ambiguous identity. Both automatic follow and
-/// closing finished work must exclude every copy, including the first seen.
-pub(crate) fn unique_tracked(center: &Center) -> Result<Vec<(Worktree, DirIdentity)>> {
-    let mut dirs: Vec<_> = list(center)?
-        .into_iter()
-        .filter_map(|wt| {
-            let id = tracked_identity(&wt.gitdir)?;
-            Some((wt, id))
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let mut duplicates = HashSet::new();
-    for (_, id) in &dirs {
-        if !seen.insert(&id.0) {
-            duplicates.insert(id.0.clone());
-        }
-    }
-    dirs.retain(|(wt, id)| {
-        if duplicates.contains(&id.0) {
-            warn_unreachable_once(
-                &wt.gitdir,
-                &format!(
-                    "{} 的 {DIR_ID} 重复（{}），暂停自动处理",
-                    wt.root.display(),
-                    id.0
-                ),
-            );
-            return false;
-        }
-        true
-    });
-    Ok(dirs)
 }
 
 /// Enumerate every live worktree registered under `center.git.common`.

@@ -35,6 +35,24 @@ use std::time::Duration;
 
 const EVENTS_DURABLE: &str = "events_durable";
 
+/// Guard that suppresses SQLite's synchronous WAL auto-checkpoint while
+/// `queue.lock` is held so `tx.commit()` inside the lock never stalls on
+/// `fsync(state.db)`. Restores `wal_autocheckpoint` when dropped so the
+/// subsequent out-of-lock commit (`finish_conflicts` / `ensure_events_durable`)
+/// checkpoints normally outside `queue.lock`.
+pub(crate) struct WalCheckpointDefer<'a> {
+    store: &'a Store,
+}
+
+impl Drop for WalCheckpointDefer<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .store
+            .db
+            .execute_batch(&format!("PRAGMA wal_autocheckpoint={};", schema::LOG_PAGES));
+    }
+}
+
 pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
@@ -269,6 +287,13 @@ impl Store {
             .execute([EVENTS_DURABLE])?;
             Ok(())
         })
+    }
+
+    /// Suppress automatic WAL checkpoints on this connection until the returned
+    /// guard is dropped (used while holding `queue.lock`).
+    pub(crate) fn defer_wal_checkpoint(&self) -> Result<WalCheckpointDefer<'_>> {
+        self.db.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
+        Ok(WalCheckpointDefer { store: self })
     }
 
     /// Run one write transaction with `PRAGMA synchronous=FULL`, restoring

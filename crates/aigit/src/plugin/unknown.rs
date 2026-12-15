@@ -147,7 +147,7 @@ fn looks_like_plugin(
     has_command_hint: bool,
     has_similar: bool,
 ) -> bool {
-    if why.kind != InfraKind::NotFound || why.message.contains("登记时记下的程序") {
+    if why.kind != InfraKind::NotFound || why.configured {
         return true;
     }
     if is_registered_plugin(git, name) || KNOWN_PLUGINS.contains(&name) {
@@ -203,6 +203,7 @@ mod tests {
     fn missing(name: &str) -> Missing {
         Missing {
             kind: InfraKind::NotFound,
+            configured: false,
             message: format!(
                 "没有找到程序 aigit-{name}；若它不在 PATH 里，可把所在目录加进 aigit.pluginPath：git config --add aigit.pluginPath <目录>"
             ),

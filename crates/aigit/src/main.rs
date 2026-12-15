@@ -451,7 +451,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             }
         }
         Cmd::Dirs { status } => {
-            let center = session.prepare()?;
+            let center = session.prepare_readonly()?;
             let r = workdir::dirs(center, status)?;
             told(r, dirs_text)
         }

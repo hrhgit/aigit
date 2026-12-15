@@ -426,3 +426,25 @@ fn a_program_that_answers_at_once_is_not_waited_for_a_whole_step() {
         began.elapsed()
     );
 }
+
+#[test]
+fn queue_run_reports_running_when_entry_lock_is_held_and_queue_has_no_askable_work() {
+    let lab = Lab::new("runner-entry-busy");
+    let locks_dir = lab.data().join("runner-locks");
+    std::fs::create_dir_all(&locks_dir).unwrap();
+    let held_path = locks_dir.join("99.lock");
+    let held = std::fs::File::create(&held_path).unwrap();
+    held.lock().unwrap();
+
+    let busy = lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(busy["running"], true, "{busy}");
+    assert_eq!(busy["processed"], 0, "{busy}");
+    assert!(held_path.exists());
+
+    let _ = held.unlock();
+    drop(held);
+    let idle = lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(idle["running"], false, "{idle}");
+    assert_eq!(idle["processed"], 0, "{idle}");
+    assert!(!held_path.exists(), "released entry lock should be swept");
+}

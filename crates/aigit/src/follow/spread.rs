@@ -278,11 +278,31 @@ impl Pages {
 struct Batch<'a> {
     goal: &'a Target,
     skip: &'a [PathBuf],
-    live: HashMap<String, Worktree>,
+    live: Option<HashMap<String, Worktree>>,
     pages: Mutex<Pages>,
 }
 
 impl Batch<'_> {
+    fn resolve_worktree(&self, center: &Center, row: &Ticket) -> Result<Option<Worktree>> {
+        if let Some(live) = &self.live {
+            if let Some(wt) = live.get(&row.id) {
+                return Ok(Some(wt.clone()));
+            }
+        } else if let Some(os) = platform::os_str_from_bytes(&row.gitdir)
+            && let Some(wt) = worktree::locate_ticket(center, Path::new(&os), &row.id)
+        {
+            return Ok(Some(wt));
+        }
+        if !row.requested() {
+            return Ok(None);
+        }
+        // A connection or move may have become visible after the scan.
+        Ok(worktree::unique_tracked(center)?
+            .into_iter()
+            .find(|(_, id)| id.0 == row.id)
+            .map(|(wt, _)| wt))
+    }
+
     fn work(&self, center: &Center) -> Result<Vec<String>> {
         let mut brought = Vec::new();
         loop {
@@ -294,27 +314,11 @@ impl Batch<'_> {
                 .expect("ticket cursor")
                 .next(center, self.goal)?;
             let Some(row) = next else { break };
-            let wt = match self.live.get(&row.id) {
-                Some(wt) => wt.clone(),
-                None if row.requested() => {
-                    // A connection may have become visible after the scan.
-                    let current = worktree::unique_tracked(center)?
-                        .into_iter()
-                        .find(|(_, id)| id.0 == row.id);
-                    let Some((wt, _)) = current else {
-                        center
-                            .cli
-                            .settle(self.goal, &row, Some("unavailable"), None)?;
-                        continue;
-                    };
-                    wt
-                }
-                None => {
-                    center
-                        .cli
-                        .settle(self.goal, &row, Some("unavailable"), None)?;
-                    continue;
-                }
+            let Some(wt) = self.resolve_worktree(center, &row)? else {
+                center
+                    .cli
+                    .settle(self.goal, &row, Some("unavailable"), None)?;
+                continue;
             };
             if row.gitdir != platform::path_bytes(wt.gitdir.as_os_str())?
                 || self.skip.contains(&wt.root)
@@ -370,27 +374,33 @@ impl Batch<'_> {
     }
 }
 
-/// Cover the inventory once per target. Concurrent connect writes its own poke.
-/// A ticket missing from our earlier scan must be located again before it can
-/// be marked unavailable, in case it was just connected by another command.
-pub(super) fn run_pass(center: &Center, skip: &[PathBuf], recheck: bool) -> Result<SpreadOutcome> {
-    let Some(target) = scheduler::observe(center)? else {
-        return Ok(SpreadOutcome::default());
-    };
-    let mut outcome = SpreadOutcome {
-        start_main: Some(target.main.clone()),
-        ..Default::default()
-    };
-    let due = center.cli.due(&target)?;
-    if !due && !recheck {
-        return Ok(outcome);
+fn collect_gone_dirs(
+    center: &Center,
+    live: &HashMap<String, Worktree>,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut prune = Vec::new();
+    for (id, gitdir_bytes) in center.cli.all_follow_dirs()? {
+        if live.contains_key(&id) {
+            continue;
+        }
+        if let Some(os) = platform::os_str_from_bytes(&gitdir_bytes)
+            && worktree::is_gitdir_gone(Path::new(&os), &id)
+        {
+            prune.push((id, gitdir_bytes));
+        }
     }
-    if due {
-        test_pause("spread");
-    }
-    let mut live = HashMap::new();
-    let mut paths = Vec::new();
-    for (wt, id) in worktree::unique_tracked(center)? {
+    Ok(prune)
+}
+
+fn run_inventory(
+    center: &Center,
+    target: &Target,
+    recheck: bool,
+) -> Result<Option<HashMap<String, Worktree>>> {
+    let (tracked, has_issues) = worktree::unique_tracked_status(center)?;
+    let mut live = HashMap::with_capacity(tracked.len());
+    let mut paths = Vec::with_capacity(tracked.len());
+    for (wt, id) in tracked {
         let check = recheck
             && target.inventory_round == target.round
             && !settled_at(center, &wt.gitdir, &target.main);
@@ -401,9 +411,59 @@ pub(super) fn run_pass(center: &Center, skip: &[PathBuf], recheck: bool) -> Resu
         ));
         live.insert(id.0, wt);
     }
-    if !center.cli.inventory(&target, &paths)? {
+    let prune = collect_gone_dirs(center, &live)?;
+    if !center
+        .cli
+        .inventory_with(target, &paths, &prune, has_issues)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(live))
+}
+
+/// Cover the inventory once per target (and on explicit recalibration when
+/// previous inventory saw duplicate/unreadable identities or `identity`/
+/// `unavailable` rows). Otherwise avoid enumerating all worktrees: inspect
+/// only deferred rows on calibration and resolve tickets directly by `gitdir`.
+pub(super) fn run_pass(center: &Center, skip: &[PathBuf], recheck: bool) -> Result<SpreadOutcome> {
+    let Some(target) = scheduler::observe(center)? else {
+        return Ok(SpreadOutcome::default());
+    };
+    let mut outcome = SpreadOutcome {
+        start_main: Some(target.main.clone()),
+        ..Default::default()
+    };
+    let mut force_rescan =
+        target.inventory_round != target.round || (recheck && target.inventory_issues);
+    let due = center.cli.due(&target)?;
+    if !due && !recheck && !force_rescan {
         return Ok(outcome);
     }
+    if !force_rescan && recheck {
+        for (_, gitdir_bytes, reason) in center.cli.deferred_dirs(&target)? {
+            if matches!(reason.as_str(), "identity" | "unavailable")
+                || platform::os_str_from_bytes(&gitdir_bytes)
+                    .is_some_and(|os| !settled_at(center, Path::new(&os), &target.main))
+            {
+                force_rescan = true;
+                break;
+            }
+        }
+    }
+    if !due && !force_rescan {
+        return Ok(outcome);
+    }
+    if due {
+        test_pause("spread");
+    }
+    let live = if force_rescan {
+        let Some(live) = run_inventory(center, &target, recheck)? else {
+            return Ok(outcome);
+        };
+        Some(live)
+    } else {
+        None
+    };
     let pages = Pages::load(center, &target, Cursor::default())?;
     let workers = pages.rows.len().min(SPREAD_WORKERS);
     if workers > 0 {

@@ -19,7 +19,7 @@ pub(crate) mod rollback;
 mod state;
 pub(crate) mod verdicts;
 
-pub(crate) use candidate::Made;
+pub(crate) use candidate::{Made, prepare_land_merge};
 pub(crate) use ops::{
     Asked, cancel, enqueue_land, enqueue_revert, enqueue_rollback, read_entry, safe_rev, verdict,
 };

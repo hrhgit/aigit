@@ -13,7 +13,6 @@ use crate::{Error, Result, git};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// 清单在工作目录 git 目录里的文件名。
@@ -362,15 +361,14 @@ pub fn save(worktree: &Path, owner: &str, files: Vec<OwnedFile>) -> Result<bool>
     Ok(changed)
 }
 
-/// 文件内容摘要：`sha256:<十六进制>`。
+/// 文件内容摘要：`sha256:<十六进制>`（流式读取，不将整文件载入内存）。
 pub fn file_digest(path: &Path) -> std::io::Result<String> {
     digest_reader(fs::File::open(path)?)
 }
 
-fn digest_reader(mut f: fs::File) -> std::io::Result<String> {
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(bytes_digest(&buf))
+fn digest_reader(f: fs::File) -> std::io::Result<String> {
+    let hex = crate::hash::Sha256::digest_reader(f)?;
+    Ok(format!("sha256:{hex}"))
 }
 
 /// 一段字节的摘要：`sha256:<十六进制>`。

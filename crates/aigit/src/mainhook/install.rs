@@ -64,9 +64,7 @@ enum PostCommit {
 }
 
 fn wrapper(original: Option<&str>) -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| platform::shell_path(&path));
+    let exe = crate::plugin::exec::invoked_exe().and_then(|path| platform::shell_path(&path));
     post_commit::build_script(exe.as_deref(), original)
 }
 

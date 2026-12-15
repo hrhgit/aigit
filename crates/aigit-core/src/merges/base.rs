@@ -163,13 +163,15 @@ pub(crate) fn effective_base(
     Ok(if moved.clean() { moved.tree } else { base_tree })
 }
 
-/// Merge one version onto a tree (usually the tree of main).
+/// Merge one version onto a tree (usually the tree of main), accumulating
+/// cache writes in `batch` so callers under `queue.lock` avoid an extra commit.
 pub(crate) fn merge_onto(
     store: &Store,
     v: &VersionSnap,
     onto_tree: &str,
     verified: Option<&str>,
+    batch: &mut super::MergeBatch,
 ) -> Result<Merge> {
     let base_tree = effective_base(store, &v.change, Some(v.seq), &v.base, None)?;
-    store.merge_with_known_tree(&base_tree, &v.tree, onto_tree, verified)
+    store.merge_with_known_tree_batched(&base_tree, &v.tree, onto_tree, verified, batch)
 }

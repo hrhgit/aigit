@@ -8,7 +8,8 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS follow_target(
     id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL,
     round INTEGER NOT NULL, main TEXT NOT NULL, config TEXT NOT NULL,
-    inventory_round INTEGER NOT NULL DEFAULT 0);
+    inventory_round INTEGER NOT NULL DEFAULT 0,
+    inventory_issues INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS follow_dir(
     dir_id TEXT PRIMARY KEY, gitdir BLOB NOT NULL, checked INTEGER NOT NULL DEFAULT 0,
     poke TEXT, reason TEXT, dependency BLOB, wait_id TEXT);
@@ -23,6 +24,7 @@ pub(super) struct Target {
     pub main: String,
     pub config: String,
     pub inventory_round: i64,
+    pub inventory_issues: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -48,10 +50,19 @@ pub(super) struct Cursor {
     behind: (i64, String),
 }
 
+fn is_missing_schema(e: &rusqlite::Error) -> bool {
+    is_missing_table(e)
+        || matches!(
+            e,
+            rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such column")
+        )
+}
+
 fn read_target(db: &Connection) -> Result<Option<Target>> {
     let result = db
         .query_row(
-            "SELECT epoch,round,main,config,inventory_round FROM follow_target WHERE id=1
+            "SELECT epoch,round,main,config,inventory_round,inventory_issues
+             FROM follow_target WHERE id=1
              AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='follow_dir')",
             [],
             |r| {
@@ -61,12 +72,13 @@ fn read_target(db: &Connection) -> Result<Option<Target>> {
                     main: r.get(2)?,
                     config: r.get(3)?,
                     inventory_round: r.get(4)?,
+                    inventory_issues: r.get::<_, i64>(5)? != 0,
                 })
             },
         )
         .optional();
     match result {
-        Err(e) if is_missing_table(&e) => Ok(None),
+        Err(e) if is_missing_schema(&e) => Ok(None),
         other => other.map_err(db_err),
     }
 }
@@ -95,9 +107,9 @@ impl CliDb {
                 return Ok(None);
             }
             if old.is_none() {
-                db.execute_batch(SCHEMA).map_err(db_err)?;
-                db.execute("DELETE FROM follow_target", [])
+                db.execute("DROP TABLE IF EXISTS follow_target", [])
                     .map_err(db_err)?;
+                db.execute_batch(SCHEMA).map_err(db_err)?;
                 db.execute(
                     "UPDATE follow_dir SET checked=0, reason=NULL, dependency=NULL, wait_id=NULL",
                     [],
@@ -125,9 +137,9 @@ impl CliDb {
         let poke = names::new_id()?;
         self.write(|db| {
             if read_target(db)?.is_none() {
-                db.execute_batch(SCHEMA).map_err(db_err)?;
-                db.execute("DELETE FROM follow_target", [])
+                db.execute("DROP TABLE IF EXISTS follow_target", [])
                     .map_err(db_err)?;
+                db.execute_batch(SCHEMA).map_err(db_err)?;
             }
             db.execute(
                 "INSERT INTO follow_dir(dir_id,gitdir,poke) VALUES(?1,?2,?3)
@@ -139,10 +151,82 @@ impl CliDb {
         })
     }
 
+    pub(super) fn all_follow_dirs(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let rows = self.with_read(|db| {
+            let mut stmt = db
+                .prepare_cached("SELECT dir_id,gitdir FROM follow_dir WHERE poke IS NULL")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+        })?;
+        Ok(rows.unwrap_or_default())
+    }
+
+    /// Directories checked on `target.round` that still carry a deferral reason
+    /// (`held`, `blocked`, `busy`, `deferred`, `identity`, `unavailable`, `error`).
+    pub(super) fn deferred_dirs(&self, target: &Target) -> Result<Vec<(String, Vec<u8>, String)>> {
+        let rows = self.with_read(|db| {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT dir_id,gitdir,reason FROM follow_dir
+                     WHERE checked=?1 AND poke IS NULL AND reason IS NOT NULL",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([target.round], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+        })?;
+        Ok(rows.unwrap_or_default())
+    }
+
+    /// Record a freshly connected directory whose HEAD already matches `main`
+    /// without waking the background runner; if `follow_target` has already
+    /// moved ahead of `head`, poke the directory instead.
+    pub(super) fn record_connected(&self, id: &str, gitdir: &[u8], head: &str) -> Result<()> {
+        let poke = names::new_id()?;
+        self.write(|db| {
+            let Some(target) = read_target(db)? else {
+                return Ok(());
+            };
+            if target.main == head {
+                db.execute(
+                    "INSERT INTO follow_dir(dir_id,gitdir,checked) VALUES(?1,?2,?3)
+                    ON CONFLICT(dir_id) DO UPDATE SET gitdir=excluded.gitdir,
+                    checked=CASE WHEN poke IS NULL AND reason IS NULL
+                        THEN MAX(checked, excluded.checked) ELSE checked END",
+                    params![id, gitdir, target.round],
+                )
+                .map_err(db_err)?;
+            } else {
+                db.execute(
+                    "INSERT INTO follow_dir(dir_id,gitdir,poke) VALUES(?1,?2,?3)
+                    ON CONFLICT(dir_id) DO UPDATE SET poke=excluded.poke,gitdir=excluded.gitdir",
+                    params![id, gitdir, poke],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn inventory(
         &self,
         target: &Target,
         dirs: &[(String, Vec<u8>, bool)],
+    ) -> Result<bool> {
+        self.inventory_with(target, dirs, &[], false)
+    }
+
+    pub(super) fn inventory_with(
+        &self,
+        target: &Target,
+        dirs: &[(String, Vec<u8>, bool)],
+        prune: &[(String, Vec<u8>)],
+        has_issues: bool,
     ) -> Result<bool> {
         self.write(|db| {
             if read_target(db)?.as_ref() != Some(target) {
@@ -169,10 +253,20 @@ impl CliDb {
                         .map_err(db_err)?;
                 }
             }
-            if target.inventory_round != target.round {
+            if !prune.is_empty() {
+                let mut remove = db
+                    .prepare_cached(
+                        "DELETE FROM follow_dir WHERE dir_id=?1 AND gitdir=?2 AND poke IS NULL",
+                    )
+                    .map_err(db_err)?;
+                for (id, path) in prune {
+                    remove.execute(params![id, path]).map_err(db_err)?;
+                }
+            }
+            if target.inventory_round != target.round || target.inventory_issues != has_issues {
                 db.execute(
-                    "UPDATE follow_target SET inventory_round=round WHERE id=1",
-                    [],
+                    "UPDATE follow_target SET inventory_round=round, inventory_issues=?1 WHERE id=1",
+                    [i64::from(has_issues)],
                 )
                 .map_err(db_err)?;
             }

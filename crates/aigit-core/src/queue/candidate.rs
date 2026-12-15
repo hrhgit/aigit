@@ -5,7 +5,7 @@ use super::order::newer_than;
 use super::rollback::{self, Back};
 use crate::error::{Result, err};
 use crate::git::Merge;
-use crate::merges;
+use crate::merges::{self, MergeBatch};
 use crate::message;
 use crate::names::{self, Who};
 use crate::publish::VersionSnap;
@@ -129,6 +129,37 @@ pub(super) fn initiator(store: &Store, said: Option<Who>) -> Who {
     })
 }
 
+/// Best-effort pre-lock speculative merge for `op: "enqueue"` (`kind = land`).
+/// Runs the 3-way `git merge-tree` outside `queue.lock` into an in-memory
+/// `MergeBatch` (zero SQLite writes before the lock); if `main` or merge rules
+/// change before `pass_locked`, `MergeBatch` safely misses and falls back.
+pub(crate) fn prepare_land_merge(store: &Store, req: &Value) -> MergeBatch {
+    let mut batch = MergeBatch::default();
+    let Some(change_prefix) = req.get("change").and_then(Value::as_str) else {
+        return batch;
+    };
+    let Some(version) = req.get("version").and_then(Value::as_str) else {
+        return batch;
+    };
+    let Ok(Some(main)) = store.git.ref_commit(crate::store::MAIN) else {
+        return batch;
+    };
+    let Ok(change) = crate::publish::resolve(&store.db, change_prefix) else {
+        return batch;
+    };
+    let Ok(Some(v)) = Version::read(&store.db, &change, version) else {
+        return batch;
+    };
+    if v.latest.base == main {
+        return batch;
+    }
+    let Ok(main_tree) = store.git.tree_of(&main) else {
+        return batch;
+    };
+    let _ = merges::merge_onto(store, &v.latest, &main_tree, None, &mut batch);
+    batch
+}
+
 /// Work out what the candidate would contain without creating a commit, or decide that
 /// the entry ends immediately (`conflict`, `noop`, `missing`, `replaced`).
 pub(super) fn evaluate(
@@ -136,13 +167,14 @@ pub(super) fn evaluate(
     entry: &Entry,
     main: &str,
     main_tree: &str,
+    batch: &mut MergeBatch,
 ) -> Result<BuildOutcome> {
     let made = match entry.kind {
-        Kind::Land => match make_land(store, entry, main, main_tree)? {
+        Kind::Land => match make_land(store, entry, main, main_tree, batch)? {
             Ok(m) => m,
             Err(end) => return Ok(end),
         },
-        Kind::Revert => match make_revert(store, entry, main, main_tree)? {
+        Kind::Revert => match make_revert(store, entry, main, main_tree, batch)? {
             Ok(m) => m,
             Err(end) => return Ok(end),
         },
@@ -163,6 +195,7 @@ pub(super) fn evaluate(
                 main,
                 main_tree,
                 entry.verified_tree(),
+                batch,
             )? {
                 Ok(m) => m,
                 Err((outcome, reason, detail)) => {
@@ -240,6 +273,7 @@ fn make_land(
     entry: &Entry,
     main: &str,
     main_tree: &str,
+    batch: &mut MergeBatch,
 ) -> Result<std::result::Result<Made, BuildOutcome>> {
     let Some(v) = Version::read(&store.db, &entry.change, &entry.version)? else {
         let detail = json!({"message": "中心里已经没有这个版本了", "infra": true});
@@ -257,7 +291,7 @@ fn make_land(
         }));
     }
     crate::store::test_pause("before_merge_onto");
-    let merged = merges::merge_onto(store, &v.latest, main_tree, entry.verified_tree())?;
+    let merged = merges::merge_onto(store, &v.latest, main_tree, entry.verified_tree(), batch)?;
     let changed = if entry.files > 0 && merged.clean() {
         store.changed_paths(main_tree, &merged.tree)?
     } else {
@@ -291,6 +325,7 @@ fn make_revert(
     entry: &Entry,
     main: &str,
     main_tree: &str,
+    batch: &mut MergeBatch,
 ) -> Result<std::result::Result<Made, BuildOutcome>> {
     let Some(landing) = entry.reverts.as_deref() else {
         return err("db", format!("排队记录 {} 缺少撤回信息", entry.id));
@@ -323,8 +358,13 @@ fn make_revert(
         None => store.git.empty_tree()?,
     };
     let who = initiator(store, entry.who.clone());
-    let merged =
-        store.merge_with_known_tree(&landed.tree, &before, main_tree, entry.verified_tree())?;
+    let merged = store.merge_with_known_tree_batched(
+        &landed.tree,
+        &before,
+        main_tree,
+        entry.verified_tree(),
+        batch,
+    )?;
     let text = message::revert(
         &entry.message,
         &entry.change,

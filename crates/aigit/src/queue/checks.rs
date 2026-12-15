@@ -35,13 +35,21 @@ pub(super) fn try_runner_lock(data_dir: &Path) -> Result<Option<LockGuard>> {
     LockGuard::try_take(&data_dir.join(RUNNER_LOCK))
 }
 
+struct SelectionTurn(File);
+
+impl Drop for SelectionTurn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 // Serialize only opening, probing and removing entry files. A second selector
 // must get its turn even when both runners saw exactly the same queue. Keep
 // runner.lock nonblocking for inherited contexts and external lock holders.
-fn selection_turn(data_dir: &Path) -> Result<File> {
+fn selection_turn(data_dir: &Path) -> Result<SelectionTurn> {
     let turn = lock_at(&data_dir.join("runner-selection.lock"))?;
     turn.lock()?;
-    Ok(turn)
+    Ok(SelectionTurn(turn))
 }
 
 fn entry_lock(data_dir: &Path, id: i64) -> PathBuf {
@@ -50,23 +58,43 @@ fn entry_lock(data_dir: &Path, id: i64) -> PathBuf {
 
 // Under the selection turn no other selector can open the old inode between
 // unlock and unlink. Normal completion removes its own file in the same way.
-fn sweep_entries(data_dir: &Path) -> Result<()> {
+// Returns `true` when at least one entry lock is currently held by another
+// runner, and fast-returns `Ok(false)` without creating `runner-locks/` when
+// absent.
+fn sweep_entries(data_dir: &Path) -> Result<bool> {
     let dir = data_dir.join("runner-locks");
-    fs::create_dir_all(&dir)?;
-    for file in fs::read_dir(dir)? {
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let mut any_busy = false;
+    for file in entries {
         let path = file?.path();
         if path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_suffix(".lock"))
             .is_some_and(|id| id.parse::<i64>().is_ok())
-            && let Some(lock) = LockGuard::try_take_private(&path)?
         {
-            drop(lock);
-            let _ = fs::remove_file(path);
+            if let Some(lock) = LockGuard::try_take_private(&path)? {
+                drop(lock);
+                let _ = fs::remove_file(path);
+            } else {
+                any_busy = true;
+            }
         }
     }
-    Ok(())
+    Ok(any_busy)
+}
+
+/// Whether any active (`queued`/`waiting`) queue entry currently has an empty
+/// or null `candidate` (candidate build in flight under `queue.lock`).
+fn has_in_flight_candidate(q: &Value) -> bool {
+    q["entries"].as_array().into_iter().flatten().any(|entry| {
+        entry["state"].as_str().is_some_and(workdir::is_in_line)
+            && entry["candidate"].as_str().is_none_or(str::is_empty)
+    })
 }
 
 fn askable<'a>(
@@ -185,8 +213,14 @@ pub(super) fn dispatch(center: &Center, reasked: &mut Reasked) -> Result<Batch> 
     loop {
         let mut items = work(center, &q, reasked).peekable();
         if items.peek().is_none() {
+            let _turn = selection_turn(&center.dir)?;
             match try_runner_lock(&center.dir)? {
-                Some(lock) => drop(lock),
+                Some(lock) => {
+                    if sweep_entries(&center.dir)? || has_in_flight_candidate(&q) {
+                        batch.busy = true;
+                    }
+                    drop(lock);
+                }
                 None => batch.busy = true,
             }
             break;
@@ -200,8 +234,9 @@ pub(super) fn dispatch(center: &Center, reasked: &mut Reasked) -> Result<Batch> 
             first = false;
             // Old hook-<entry> files belonged to the exclusive runner.
             exec::sweep(&center.dir, "hook-", Duration::ZERO);
-            sweep_entries(&center.dir)?;
+            let _ = sweep_entries(&center.dir)?;
         }
+        fs::create_dir_all(center.dir.join("runner-locks"))?;
         let mut selected = None;
         for item in items {
             let path = entry_lock(&center.dir, item.id);
@@ -267,7 +302,10 @@ fn ask_current(
 
 #[cfg(test)]
 mod tests {
-    use super::{Reasked, askable, try_runner_lock};
+    use super::{
+        Reasked, askable, entry_lock, has_in_flight_candidate, sweep_entries, try_runner_lock,
+    };
+    use aigit_core::platform::LockGuard;
     use serde_json::json;
 
     #[test]
@@ -343,5 +381,49 @@ mod tests {
         drop(first);
         assert!(try_runner_lock(&dir).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_entries_fast_returns_when_missing_and_detects_held_entry_locks() {
+        let dir =
+            std::env::temp_dir().join(format!("aigit-test-runner-entries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!sweep_entries(&dir).unwrap());
+        assert!(!dir.join("runner-locks").exists());
+
+        std::fs::create_dir_all(dir.join("runner-locks")).unwrap();
+        let idle = entry_lock(&dir, 1);
+        std::fs::write(&idle, "").unwrap();
+        let held_path = entry_lock(&dir, 2);
+        let held = LockGuard::try_take_private(&held_path).unwrap().unwrap();
+
+        assert!(sweep_entries(&dir).unwrap());
+        assert!(!idle.exists(), "stale idle lock must be cleaned");
+        assert!(held_path.exists(), "held entry lock must stay");
+
+        drop(held);
+        assert!(!sweep_entries(&dir).unwrap());
+        assert!(!held_path.exists(), "released entry lock must be cleaned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_in_flight_candidate_detects_empty_or_null_active_candidates() {
+        assert!(!has_in_flight_candidate(&serde_json::Value::Null));
+        assert!(!has_in_flight_candidate(&json!({
+            "entries": [
+                {"entry": 1, "state": "queued", "candidate": "abc"},
+                {"entry": 2, "state": "landed", "candidate": null},
+                {"entry": 3, "state": "rejected", "candidate": ""},
+            ]
+        })));
+        assert!(has_in_flight_candidate(&json!({
+            "entries": [{"entry": 4, "state": "queued", "candidate": null}]
+        })));
+        assert!(has_in_flight_candidate(&json!({
+            "entries": [{"entry": 5, "state": "waiting", "candidate": ""}]
+        })));
     }
 }

@@ -269,8 +269,9 @@ pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
 }
 
 /// How long SQLite's log may grow before it is folded into the database.
-/// A command writes a few pages; a fold waits on the disk twice.
-const LOG_PAGES: u32 = 64;
+/// Kept large enough to avoid checkpoint + WAL-restart fsync storms on every
+/// few landings while keeping cold-open WAL index recovery sub-millisecond.
+pub(super) const LOG_PAGES: u32 = 512;
 
 /// Open `state.db` without changing its journal mode or writing anything.
 pub(super) fn open_raw(dir: &Path) -> Result<Connection> {

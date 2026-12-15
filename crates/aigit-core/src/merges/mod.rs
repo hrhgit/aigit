@@ -82,6 +82,11 @@ impl MergeBatch {
         Ok(())
     }
 
+    /// Whether any newly computed or touched cache rows await a SQLite flush.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.touched.is_empty()
+    }
+
     /// Whether this refresh added merges to remember.
     pub(crate) fn wrote(&self) -> bool {
         self.written > 0 || !self.pending.is_empty()
@@ -118,21 +123,28 @@ impl Store {
         theirs: &str,
         verified: Option<&str>,
     ) -> Result<Merge> {
-        let ask = MergeAsk::new(base, ours, theirs);
         let mut batch = MergeBatch::default();
-        let answer = self
-            .merge_batched(
-                std::slice::from_ref(&ask),
-                &mut batch,
-                MergeNeed::Tree(verified),
-            )
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| crate::error::err("git", "合并没有结果"))?;
-        if !batch.pending.is_empty() || !batch.touched.is_empty() {
+        let answer =
+            self.merge_with_known_tree_batched(base, ours, theirs, verified, &mut batch)?;
+        if batch.has_pending() {
             self.write(|db| batch.flush(db))?;
         }
         Ok(answer)
+    }
+
+    pub(crate) fn merge_with_known_tree_batched(
+        &self,
+        base: &str,
+        ours: &str,
+        theirs: &str,
+        verified: Option<&str>,
+        batch: &mut MergeBatch,
+    ) -> Result<Merge> {
+        let ask = MergeAsk::new(base, ours, theirs);
+        self.merge_batched(std::slice::from_ref(&ask), batch, MergeNeed::Tree(verified))
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| crate::error::err("git", "合并没有结果"))
     }
 
     fn remembered(&self, key: &str, ask: &MergeAsk) -> Result<Option<(Merge, i64)>> {

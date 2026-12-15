@@ -18,6 +18,7 @@ mod spec;
 pub(crate) use dispatch::{events_ask, kinds};
 
 use crate::error::Result;
+use crate::merges::MergeBatch;
 use crate::platform::LockGuard;
 use crate::queue;
 use crate::store::Store;
@@ -96,8 +97,14 @@ fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
     } else {
         None
     };
+    let mut merge_batch = if spec.op == "enqueue" {
+        queue::prepare_land_merge(store, req)
+    } else {
+        MergeBatch::default()
+    };
     let lock = LockGuard::take(&store.dir.join("queue.lock"))?;
-    let (mut cur_main, mut main_moved) = store.opening_reconcile_locked()?;
+    let defer = store.defer_wal_checkpoint()?;
+    let (mut cur_main, mut main_moved) = store.opening_reconcile_locked(&mut merge_batch)?;
     let res = execute_locked(
         store,
         spec.op,
@@ -109,7 +116,11 @@ fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
     let outcome = match res {
         Ok(outcome) => outcome,
         Err(error) => {
+            drop(defer);
             drop(lock);
+            if merge_batch.has_pending() {
+                let _ = store.write(|db| merge_batch.flush(db));
+            }
             store.finish_conflicts(cur_main, main_moved)?;
             return Err(error);
         }
@@ -118,7 +129,7 @@ fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
         LockedOutcome::Done(value) => Ok(value),
         LockedOutcome::PostPass(how) => {
             // Single post-op pass call site (`"pass_at"` failpoints).
-            match queue::pass_locked(store, &cur_main, "pass_at") {
+            match queue::pass_locked(store, &cur_main, "pass_at", &mut merge_batch, true) {
                 Ok((final_main, p_moved)) => {
                     cur_main = final_main;
                     main_moved |= p_moved;
@@ -141,7 +152,11 @@ fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
             }
         }
     };
+    drop(defer);
     drop(lock);
+    if merge_batch.has_pending() {
+        let _ = store.write(|db| merge_batch.flush(db));
+    }
     store.finish_conflicts(cur_main, main_moved)?;
     reply
 }

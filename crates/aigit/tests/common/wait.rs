@@ -52,7 +52,13 @@ fn path_lock_free(path: &Path) -> bool {
         .write(true)
         .open(path)
         .or_else(|_| fs::File::open(path));
-    lock.map_or(true, |lock| lock.try_lock().is_ok())
+    lock.map_or(true, |lock| match lock.try_lock() {
+        Ok(()) => {
+            let _ = lock.unlock();
+            true
+        }
+        Err(_) => false,
+    })
 }
 
 /// Dynamic per-subscriber locks under `<data_dir>/event-locks/*.event.lock`.
@@ -68,6 +74,23 @@ fn dynamic_event_locks(data_dir: &Path) -> Vec<(String, std::path::PathBuf)> {
             let text = name.to_str()?;
             text.ends_with(".event.lock")
                 .then(|| (format!("event-locks/{text}"), entry.path()))
+        })
+        .collect()
+}
+
+/// Dynamic per-entry runner locks under `<data_dir>/runner-locks/*.lock`.
+/// Returns empty immediately when `runner-locks/` does not exist.
+fn dynamic_runner_locks(data_dir: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(entries) = fs::read_dir(data_dir.join("runner-locks")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            text.ends_with(".lock")
+                .then(|| (format!("runner-locks/{text}"), entry.path()))
         })
         .collect()
 }
@@ -121,6 +144,7 @@ pub(super) fn drain_locks(
             .iter()
             .map(|name| (name.to_string(), data_dir.join(name)))
             .chain(dynamic_event_locks(data_dir))
+            .chain(dynamic_runner_locks(data_dir))
             .chain(writers)
             .filter_map(|(name, path)| (!path_lock_free(&path)).then_some(name))
             .collect();

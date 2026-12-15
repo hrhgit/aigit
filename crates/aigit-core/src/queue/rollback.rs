@@ -2,7 +2,7 @@
 //! what happened on main's first-parent line after `target` up to `upto` is
 //! undone by one new commit on main.
 use crate::error::Result;
-
+use crate::merges::MergeBatch;
 use crate::names::Who;
 use crate::queue::Made;
 use crate::store::Store;
@@ -45,6 +45,7 @@ pub(crate) fn make(
     main: &str,
     main_tree: &str,
     verified: Option<&str>,
+    batch: &mut MergeBatch,
 ) -> Result<std::result::Result<Made, Ended>> {
     let Some(landings) = rollback_landings(store, back, main)? else {
         let detail = json!({
@@ -55,7 +56,13 @@ pub(crate) fn make(
     };
     let upto_tree = store.git.tree_of(&back.upto)?;
     let target_tree = store.git.tree_of(&back.target)?;
-    let merged = store.merge_with_known_tree(&upto_tree, &target_tree, main_tree, verified)?;
+    let merged = store.merge_with_known_tree_batched(
+        &upto_tree,
+        &target_tree,
+        main_tree,
+        verified,
+        batch,
+    )?;
     let always = !landings.is_empty();
     let who = super::candidate::initiator(store, back.who.clone());
     let text = if merged.clean() && (merged.tree != main_tree || always) {

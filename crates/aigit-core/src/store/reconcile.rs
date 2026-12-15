@@ -12,6 +12,7 @@ use super::{MAIN, Store, failpoint, test_pause};
 use crate::error::{Error, Result, err};
 use crate::git::history::build_step_batches;
 use crate::git::{Git, StepBatch, StepCommit};
+use crate::merges::MergeBatch;
 use crate::queue;
 use rusqlite::Connection;
 use serde_json::json;
@@ -70,8 +71,13 @@ fn start_main(git: &Git, branch: &str) -> Result<String> {
     }
 }
 
-fn opening_pass_locked(store: &Store, main: &str) -> Result<(String, bool)> {
-    queue::pass_locked(store, main, "pass_before_at")
+fn opening_pass_locked(
+    store: &Store,
+    main: &str,
+    batch: &mut MergeBatch,
+    fresh_config: bool,
+) -> Result<(String, bool)> {
+    queue::pass_locked(store, main, "pass_before_at", batch, fresh_config)
 }
 
 impl Store {
@@ -98,23 +104,29 @@ impl Store {
         }
         let (mut main, mut main_moved) = self.record_main()?;
         let mut queue_empty = false;
+        let mut merge_batch = MergeBatch::default();
         if main_moved || force_pass {
             if !queue::has_active(&self.db)? {
                 queue_empty = true;
             } else if force_pass {
                 if let Some(_lock) = self.try_take_lock("queue.lock")? {
+                    let _defer = self.defer_wal_checkpoint()?;
                     let cur = self.meta("last_main")?.unwrap_or(main);
-                    let (fm, moved) = opening_pass_locked(self, &cur)?;
+                    let (fm, moved) = opening_pass_locked(self, &cur, &mut merge_batch, false)?;
                     main = fm;
                     main_moved |= moved;
                 }
             } else {
                 let _lock = crate::platform::LockGuard::take(&self.dir.join("queue.lock"))?;
+                let _defer = self.defer_wal_checkpoint()?;
                 let cur = self.meta("last_main")?.unwrap_or(main);
-                let (fm, moved) = opening_pass_locked(self, &cur)?;
+                let (fm, moved) = opening_pass_locked(self, &cur, &mut merge_batch, false)?;
                 main = fm;
                 main_moved |= moved;
             }
+        }
+        if merge_batch.has_pending() {
+            let _ = self.write(|db| merge_batch.flush(db));
         }
         let main = self.finish_conflicts(main, main_moved)?;
         Ok((main, queue_empty))
@@ -128,9 +140,15 @@ impl Store {
             return Ok((cached, true));
         }
         if let Some(_lock) = self.try_take_lock("queue.lock")? {
+            let mut merge_batch = MergeBatch::default();
+            let _defer = self.defer_wal_checkpoint()?;
             let cur = self.meta("last_main")?.unwrap_or(cached);
-            let (fm, moved) = opening_pass_locked(self, &cur)?;
+            let (fm, moved) = opening_pass_locked(self, &cur, &mut merge_batch, false)?;
+            drop(_defer);
             drop(_lock);
+            if merge_batch.has_pending() {
+                let _ = self.write(|db| merge_batch.flush(db));
+            }
             if moved {
                 return Ok((self.recorded(fm)?, false));
             }
@@ -140,7 +158,10 @@ impl Store {
     }
 
     /// Opening reconcile + opening `pass` while the caller already holds `queue.lock`.
-    pub(crate) fn opening_reconcile_locked(&self) -> Result<(String, bool)> {
+    pub(crate) fn opening_reconcile_locked(
+        &self,
+        batch: &mut MergeBatch,
+    ) -> Result<(String, bool)> {
         // The caller may have waited for queue.lock while settings changed.
         self.git.refresh_config();
         if self.sync_merge_rules()? {
@@ -148,7 +169,7 @@ impl Store {
         }
         let (mut main, mut main_moved) = self.record_main()?;
         if main_moved && queue::has_active(&self.db)? {
-            let (fm, p_moved) = opening_pass_locked(self, &main)?;
+            let (fm, p_moved) = opening_pass_locked(self, &main, batch, true)?;
             main = fm;
             main_moved |= p_moved;
         }
@@ -176,10 +197,21 @@ impl Store {
     /// Reconcile `refs/aigit/main` into SQLite without computing conflicts.
     /// Returns `(main, needs_refresh)`.
     pub(crate) fn record_main(&self) -> Result<(String, bool)> {
-        self.record_main_for(false)
+        self.record_main_inner(false, None)
+    }
+
+    pub(crate) fn record_main_after_land(
+        &self,
+        dropped_cand: Option<i64>,
+    ) -> Result<(String, bool)> {
+        self.record_main_inner(false, dropped_cand)
     }
 
     pub(crate) fn record_main_for(&self, shared: bool) -> Result<(String, bool)> {
+        self.record_main_inner(shared, None)
+    }
+
+    fn record_main_inner(&self, shared: bool, dropped_cand: Option<i64>) -> Result<(String, bool)> {
         let tries = if std::env::var_os("AIGIT_TEST_HELD").is_some() {
             0
         } else {
@@ -193,7 +225,9 @@ impl Store {
             let main_moved = seen.last.as_deref() != Some(seen.main.as_str());
             if let Some((settled, changed)) = self.write(|db| self.record(db, &seen, shared))? {
                 for id in settled {
-                    queue::delete_cand_ref(self, id);
+                    if dropped_cand != Some(id) {
+                        queue::delete_cand_ref(self, id);
+                    }
                 }
                 self.reconciled_main.borrow_mut().take();
                 if main_moved {
@@ -214,7 +248,9 @@ impl Store {
             Ok((seen.main, main_moved, changed, settled))
         })?;
         for id in settled {
-            queue::delete_cand_ref(self, id);
+            if dropped_cand != Some(id) {
+                queue::delete_cand_ref(self, id);
+            }
         }
         if main_moved || changed {
             self.reconciled_main.borrow_mut().take();

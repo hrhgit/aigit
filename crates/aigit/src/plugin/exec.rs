@@ -61,6 +61,7 @@ impl InfraKind {
 #[derive(Clone, Debug)]
 pub(crate) struct Missing {
     pub(super) kind: InfraKind,
+    pub(super) configured: bool,
     pub(crate) message: String,
 }
 
@@ -108,11 +109,13 @@ fn resolve_with_dirs(
     let path = if name.is_empty() {
         platform::find_hook(&center.dir.join("hooks"), point).ok_or_else(|| Missing {
             kind: InfraKind::NotFound,
+            configured: false,
             message: format!("hooks/{point} 不见了"),
         })
     } else if !plain(&name) {
         Err(Missing {
             kind: InfraKind::BadConfig,
+            configured: false,
             message: bad_name_message(&format!("配置 {key} 里的名字"), &name),
         })
     } else {
@@ -221,9 +224,45 @@ pub(crate) enum Called {
     Follow,
 }
 
+pub(crate) fn invoked_exe() -> Option<PathBuf> {
+    let real = std::env::current_exe().ok()?;
+    let arg0 = std::env::args_os().next();
+    Some(resolve_exe_from(arg0.as_deref().map(Path::new), &real))
+}
+
+/// Prefer the invoked path (e.g. `<prefix>/current/bin/aigit`) over
+/// `current_exe()`'s symlink-dereferenced target when both point to the same
+/// file identity, so plugins and hooks survive symlink-based upgrades.
+fn resolve_exe_from(arg0: Option<&Path>, real: &Path) -> PathBuf {
+    let Some(real_id) = platform::file_identity(real) else {
+        return real.to_path_buf();
+    };
+    if let Some(arg0) = arg0.filter(|a| !a.as_os_str().is_empty())
+        && let Some(cand) = resolve_arg0(arg0)
+        && platform::file_identity(&cand) == Some(real_id)
+    {
+        return cand;
+    }
+    real.to_path_buf()
+}
+
+fn resolve_arg0(arg0: &Path) -> Option<PathBuf> {
+    if arg0.components().count() > 1 {
+        let abs = std::path::absolute(arg0).ok()?;
+        if abs.is_file() {
+            return Some(abs);
+        }
+        let parent = abs.parent()?;
+        let name = abs.file_name()?.to_str()?;
+        platform::find_hook(parent, name)
+    } else {
+        platform::find_program_with(&[], arg0.to_str()?)
+    }
+}
+
 /// Environment for an external subcommand `aigit [-C <dir>] <name> …`.
 pub(super) fn as_command(cmd: &mut Command, switched_dir: bool) {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = invoked_exe() {
         cmd.env("AIGIT_EXE", exe);
     }
     cmd.env_remove("AIGIT_DIR");
@@ -240,7 +279,7 @@ impl Called {
     }
 
     fn prepare_inner(self, cmd: &mut Command, at: &Places, lock_env: Option<&str>) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = invoked_exe() {
             cmd.env("AIGIT_EXE", exe);
         }
         for key in git::LOCATION_VARS {
@@ -470,5 +509,31 @@ mod tests {
             code_hook, doc_hook,
             "hook env vars drifted from environment.md"
         );
+    }
+
+    #[test]
+    fn resolve_exe_from_preserves_matching_alias_and_falls_back_on_mismatch() {
+        let base = std::env::temp_dir().join(format!(
+            "aigit-exec-invoked-{}-{}",
+            std::process::id(),
+            platform::now()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let v1 = base.join("install-v1").join("bin");
+        let cur = base.join("current").join("bin");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&cur).unwrap();
+        let real = v1.join("aigit");
+        let alias = cur.join("aigit");
+        let other = cur.join("other");
+        std::fs::write(&real, "v1").unwrap();
+        std::fs::hard_link(&real, &alias).unwrap();
+        std::fs::write(&other, "other").unwrap();
+
+        assert_eq!(resolve_exe_from(Some(&alias), &real), alias);
+        assert_eq!(resolve_exe_from(Some(&other), &real), real);
+        assert_eq!(resolve_exe_from(Some(&cur.join("missing")), &real), real);
+        assert_eq!(resolve_exe_from(None, &real), real);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

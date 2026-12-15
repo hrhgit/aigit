@@ -10,6 +10,7 @@ use super::candidate::{self, BuildOutcome, Entry};
 use super::state::{End, end_entry};
 use super::{Kind, required_checks, verdicts};
 use crate::error::{Error, Result};
+use crate::merges::MergeBatch;
 use crate::names::Who;
 use crate::store::{MAIN, Store, event, failpoint, parsed, rows, test_pause};
 use rusqlite::params;
@@ -103,10 +104,14 @@ fn verify_tips(store: &Store, active: &mut [Entry], main: &str) -> Result<()> {
 pub(super) fn recheck_target(store: &Store, commit: &str, main: &str) -> Result<()> {
     let filter = "outcome IS NULL AND (candidate=?1 OR (kind='land' AND version=?1))";
     let mut tree = None;
+    let mut batch = MergeBatch::default();
     let mut active = entries(store, filter, [commit])?;
     verify_tips(store, &mut active, main)?;
     for mut entry in active {
-        ensure_candidate(store, &mut entry, main, &mut tree)?;
+        ensure_candidate(store, &mut entry, main, &mut tree, &mut batch)?;
+    }
+    if batch.has_pending() {
+        store.write(|db| batch.flush(db))?;
     }
     Ok(())
 }
@@ -114,17 +119,24 @@ pub(super) fn recheck_target(store: &Store, commit: &str, main: &str) -> Result<
 /// Run the pass loop while the caller holds `queue.lock`.
 /// `failpoint_prefix` is chosen by the two call sites in `request` (`"pass_before_at"`
 /// for the opening pass, `"pass_at"` for the post-write pass).
+/// When `fresh_config` is true, the caller already refreshed config and merge
+/// rules under this `queue.lock` hold. Any un-flushed merge cache entries remain
+/// in `batch` for the caller to flush outside `queue.lock`.
 /// Returns `(final_main, main_moved_during_pass)`.
 pub(crate) fn pass_locked(
     store: &Store,
     main: &str,
     failpoint_prefix: &str,
+    batch: &mut MergeBatch,
+    fresh_config: bool,
 ) -> Result<(String, bool)> {
     // Drop any cached git config snapshot before reading `aigit.preLand`: a
     // long-lived `Store` (e.g. `aigit events --wait` exiting into `finish()` or
     // `aigit queue wait`) must never bypass a newly added `pre-land` check.
-    store.git.refresh_config();
-    store.sync_merge_rules()?;
+    if !fresh_config {
+        store.git.refresh_config();
+        store.sync_merge_rules()?;
+    }
     let required = required_checks(store)?;
     let mut cur_main = main.to_string();
     let mut main_moved = false;
@@ -140,7 +152,8 @@ pub(crate) fn pass_locked(
         let mut restart = false;
 
         for mut entry in active {
-            let Some(cand) = ensure_candidate(store, &mut entry, &cur_main, &mut main_tree)? else {
+            let Some(cand) = ensure_candidate(store, &mut entry, &cur_main, &mut main_tree, batch)?
+            else {
                 continue;
             };
             if reject_if_failed(store, &entry, &required, &cand, &cur_main)? {
@@ -158,7 +171,7 @@ pub(crate) fn pass_locked(
                 &mut land_idx,
             )? {
                 LandStep::Landed => {
-                    let (next_main, news) = store.record_main()?;
+                    let (next_main, news) = store.record_main_after_land(Some(entry.id))?;
                     cur_main = next_main;
                     main_moved |= news;
                     guard_landed_progress(store, &entry, &cand, &cur_main)?;
@@ -253,6 +266,7 @@ fn ensure_candidate(
     entry: &mut Entry,
     cur_main: &str,
     main_tree: &mut Option<String>,
+    batch: &mut MergeBatch,
 ) -> Result<Option<String>> {
     let old_cand = entry.candidate.clone();
     let tree = match main_tree {
@@ -262,7 +276,7 @@ fn ensure_candidate(
             main_tree.insert(t).as_str()
         }
     };
-    let outcome = match candidate::evaluate(store, entry, cur_main, tree) {
+    let outcome = match candidate::evaluate(store, entry, cur_main, tree, batch) {
         Ok(outcome) => outcome,
         Err(error) => {
             end_with_error(store, entry, cur_main, &error)?;
@@ -305,6 +319,9 @@ fn ensure_candidate(
                 .update_ref(&cand_ref, &candidate, None, None)?
                 .require_moved(&cand_ref)?;
             store.write(|db| {
+                if batch.has_pending() {
+                    batch.flush(db)?;
+                }
                 if let Some(old) = old_cand.as_deref() {
                     verdicts::delete_for_commit(db, old)?;
                 }

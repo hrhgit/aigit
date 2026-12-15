@@ -11,16 +11,16 @@ use aigit_core::platform;
 use std::path::Path;
 
 pub(crate) fn connected(center: &Center, gitdir: &Path, head: &str) -> Result<()> {
-    // Enlistment is durable before this read. A later advance discovers the
-    // directory in its inventory, while an earlier one needs a targeted poke.
-    if center.git.ref_commit(MAIN)?.as_deref() == Some(head) {
-        return Ok(());
-    }
+    // Enlistment is durable before this read. Register the directory in
+    // `follow_dir` immediately when already at `main` (without waking the
+    // runner), or poke it when behind so it catches up without a full scan.
     let id = workdir::tracked_identity(gitdir)
         .ok_or_else(|| Error::new("workdir", "接入后未找到工作目录号"))?;
-    center
-        .cli
-        .poke_follow_dir(&id.0, &platform::path_bytes(gitdir.as_os_str())?)
+    let bytes = platform::path_bytes(gitdir.as_os_str())?;
+    if center.git.ref_commit(MAIN)?.as_deref() == Some(head) {
+        return center.cli.record_connected(&id.0, &bytes, head);
+    }
+    center.cli.poke_follow_dir(&id.0, &bytes)
 }
 
 /// A competing publisher can change either the target or its inventory

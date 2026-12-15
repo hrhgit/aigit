@@ -288,15 +288,19 @@ fn parse_cat_file_batch(stdout: &[u8], expected: usize) -> Result<Vec<Option<Vec
     Ok(results)
 }
 
-/// 一条带来源的 git 配置项（来自 `git config --includes --show-origin --null --list`）。
+/// 一条带作用域与来源的 git 配置项（来自 `git config --includes --show-scope --show-origin --null --list`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigOriginEntry {
+    /// 作用域标签：`system` / `global` / `local` / `worktree` / `command` / `submodule` 等。
+    pub scope: String,
     /// 来源标签：通常为 `file:<path>`、`command line:`、`blob:<oid>` 等。
     pub origin: String,
-    /// 小写完整键名（如 `aigit-agent.alarmafter`、`include.path`）。
+    /// 完整键名（节名与变量名小写，子节名保持原大小写，如 `aigit-agent.host.demo.path`）。
     pub key: String,
-    /// 配置值（无值布尔键为空字符串，保留多行值）。
+    /// 配置值（UTF-8 有损视图，无值布尔键为空字符串，保留多行值）。
     pub value: String,
+    /// 配置值的原始字节（供需要严格校验 UTF-8 路径的调用方使用）。
+    pub raw_value: Vec<u8>,
 }
 
 impl ConfigOriginEntry {
@@ -304,14 +308,27 @@ impl ConfigOriginEntry {
     pub fn file_path(&self) -> Option<PathBuf> {
         self.origin.strip_prefix("file:").map(PathBuf::from)
     }
+
+    /// 若配置值原始字节本身是有效 UTF-8，返回其切片；非 UTF-8 返回 `None`。
+    pub fn value_utf8(&self) -> Option<&str> {
+        std::str::from_utf8(&self.raw_value).ok()
+    }
 }
 
-/// 一次 `git config --includes --show-origin --null --list` 读取全部生效配置及来源文件，
-/// 供配置缓存校验与按前缀筛选共用。配置文件语法损坏时返回 `Err("config", …)`。
-/// 不注入 `-c core.quotePath=false`，避免在 `--show-origin` 中混入伪 `command line:` 条目。
+/// 一次 `git config --includes --show-scope --show-origin --null --list` 读取全部生效配置、
+/// 作用域与来源文件，供配置缓存校验、按前缀筛选与本地宿主登记共用。配置文件语法损坏时返回
+/// `Err("config", …)`。不注入 `-c core.quotePath=false`，避免在 `--show-origin` 中混入伪
+/// `command line:` 条目。
 pub fn config_list_with_origin_at(dirs: &RepoDirs) -> Result<Vec<ConfigOriginEntry>> {
     let mut cmd = super::discover::command_for_config(dirs);
-    cmd.args(["config", "--includes", "--show-origin", "--null", "--list"]);
+    cmd.args([
+        "config",
+        "--includes",
+        "--show-scope",
+        "--show-origin",
+        "--null",
+        "--list",
+    ]);
     let out = output(&mut cmd, None)?;
     if out.code != 0 {
         return err("config", format!("读配置失败：{}", out.stderr.trim()));
@@ -325,20 +342,72 @@ fn parse_config_origin_records(stdout: &[u8]) -> Result<Vec<ConfigOriginEntry>> 
     }
     let mut parts = stdout.split(|&b| b == 0).peekable();
     let mut entries = Vec::new();
-    while let Some(origin_bytes) = parts.next() {
-        if origin_bytes.is_empty() && parts.peek().is_none() {
+    while let Some(scope_bytes) = parts.next() {
+        if scope_bytes.is_empty() && parts.peek().is_none() {
             break;
         }
+        let Some(origin_bytes) = parts.next() else {
+            break;
+        };
         let Some(kv_bytes) = parts.next() else {
             break;
         };
+        let scope = String::from_utf8_lossy(scope_bytes).into_owned();
         let origin = String::from_utf8_lossy(origin_bytes).into_owned();
-        let kv = String::from_utf8_lossy(kv_bytes);
-        let (key, value) = match kv.split_once('\n') {
-            Some((k, v)) => (k.to_string(), v.to_string()),
-            None => (kv.into_owned(), String::new()),
+        let (key, raw_value) = match kv_bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => (
+                String::from_utf8_lossy(&kv_bytes[..pos]).into_owned(),
+                kv_bytes[pos + 1..].to_vec(),
+            ),
+            None => (String::from_utf8_lossy(kv_bytes).into_owned(), Vec::new()),
         };
-        entries.push(ConfigOriginEntry { origin, key, value });
+        let value = String::from_utf8_lossy(&raw_value).into_owned();
+        entries.push(ConfigOriginEntry {
+            scope,
+            origin,
+            key,
+            value,
+            raw_value,
+        });
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod config_origin_tests {
+    use super::*;
+
+    #[test]
+    fn parse_config_origin_records_preserves_scope_origin_and_raw_bytes() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"global\0file:/home/u/.gitconfig\0aigit-agent.host.out.path\n/nope\0",
+        );
+        raw.extend_from_slice(b"local\0file:.git/config\0aigit-agent.host.Bad.path\n/bin/x\xff\0");
+        raw.extend_from_slice(b"local\0file:.git/config\0aigit-agent.wake\0");
+        raw.extend_from_slice(
+            b"worktree\0file:.git/worktrees/a/config.worktree\0aigit-agent.check\na\nb\0",
+        );
+
+        let entries = parse_config_origin_records(&raw).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].scope, "global");
+        assert_eq!(
+            entries[0].file_path(),
+            Some(PathBuf::from("/home/u/.gitconfig"))
+        );
+        assert_eq!(entries[0].value_utf8(), Some("/nope"));
+
+        assert_eq!(entries[1].scope, "local");
+        assert_eq!(entries[1].key, "aigit-agent.host.Bad.path");
+        assert_eq!(entries[1].raw_value, b"/bin/x\xff");
+        assert_eq!(entries[1].value_utf8(), None);
+
+        assert_eq!(entries[2].key, "aigit-agent.wake");
+        assert!(entries[2].raw_value.is_empty());
+        assert_eq!(entries[2].value_utf8(), Some(""));
+
+        assert_eq!(entries[3].scope, "worktree");
+        assert_eq!(entries[3].value, "a\nb");
+    }
 }

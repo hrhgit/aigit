@@ -87,7 +87,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 `main` 分支上用 git 做的提交不绕过主干：提交一完成，就拿它和主干比一次。
 
-- **怎么接上。** `aigit init` 在仓库共用的 git hooks 目录（`<git-common-dir>/hooks`）里装主检出钩子（`post-commit`），所有工作目录共用这一份；对已经建好的中心再跑 `aigit init` 会补装并补写 `aigit.mainHookChained`，装过的不重复装。钩子调用 `aigit main-hook`，先看当前在不在 `aigit.main` 指的那个分支上，不在就什么都不做。仓库原来有 `post-commit` 钩子的，改名保留为同目录下的 `post-commit.aigit-orig`（已存在则依次加数字后缀），先照常运行原来的，再做这一步；是否串联原钩子记在本地 git 配置 `aigit.mainHookChained` 里。设了 `core.hooksPath` 的仓库（钩子目录在别处，可能跟着仓库内容走，或者管着别的仓库）不装，`aigit init` 和 `status` 均说明原因。关掉见“开关和报告”。
+- **怎么接上。** `aigit init` 在仓库共用的 git hooks 目录（`<git-common-dir>/hooks`）里装主检出钩子（`post-commit`），所有工作目录共用这一份，并在脚本中保留调用时的软链路径（如 `current/bin/aigit`）以便软链升级零变动；对已经建好的中心再跑 `aigit init` 会补装并补写 `aigit.mainHookChained`，装过的不重复装。钩子调用 `aigit main-hook`，先看当前在不在 `aigit.main` 指的那个分支上，不在就什么都不做。仓库原来有 `post-commit` 钩子的，改名保留为同目录下的 `post-commit.aigit-orig`（已存在则依次加数字后缀），先照常运行原来的，再做这一步；是否串联原钩子记在本地 git 配置 `aigit.mainHookChained` 里。设了 `core.hooksPath` 的仓库（钩子目录在别处，可能跟着仓库内容走，或者管着别的仓库）不装，`aigit init` 和 `status` 均说明原因。关掉见“开关和报告”。
 - **合得上：接到主干后面。** 主干在上次对齐之后且在这个提交的父提交之后又往前走了：按 `FollowSteps` 依次跨过本目录错过的自身落地再到主干，把提交链做三方合并做成新提交（父提交是目标，作者、提交者、时间含时区和说明照旧）；提交链首步按文件分基线——本次提交没碰过的文件以提交树为准（取主干内容，不把未提交的自身落地误判成撤回），碰过的文件用内核按目录带着的那一版算出的有效基线，后面几步照旧对父提交和目标树做三方合并；先把目录、起点、目标、暂存区条目和要移动的引用写入 `mainhook.json`，移动分支前再记下确切的目标提交，再更新工作树、索引和分支。中断后按 `workdir.md` “并入主干”的三种办法恢复：分支已到目标（或从它往前接着提交）只做收尾再删记录；确实没动成（没记下目标，或分支回到了原处）才在该目录回退这一步写的且之后没人动过的文件与暂存区条目，删记录后由下一条命令照常对齐；证据不够就保留现场和记录、说明卡在哪。于是 `main` 分支只比主干多这一个提交，主干直接走到它（“git 这一边怎么进主干”的第一种），两边不分叉，也不多出合并提交。效果和 `git pull --rebase` 一样：提交的号会变，git 打印的是原来的号。主干自上次对齐后没动过时（包括 `commit --amend` 和 `reset` 后提交）钩子不动这个提交，留给下一条 aigit 命令对齐。
 - **和主干冲突：不动，告诉提交的人。** 这个提交和主干改了同一处：钩子不动这个提交，在提交人的终端里说哪些文件和主干冲突，请运行 `git merge aigit/main` 解决后提交。这期间按“冲突”一节办：主干不收它，`main` 分支停在这个提交上，别人的落地照常进行；他解完提交之后，下一条 aigit 命令按“有人把主干并进了分支”收进主干。aigit 不替他撤销提交。
 - **被没提交的修改挡住：不算冲突。** 主干改到的文件，正是这个目录里没提交、正在改的文件，或有未跟踪文件、被 git 忽略的文件挡在主干新增文件的位置上：文件没法更新（也不盖掉被忽略的文件），钩子不动这个提交。它照“两边都动了”进主干（合得起来就加一个合并提交）；这个目录的文件等那些修改提交了再跟上，`status` 里说明，和现在一样。
@@ -98,7 +98,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## 开关和报告
 
-- `aigit status --json` 在共用钩子需要处理时给出 `main_hook.state` 和 `why`。`missing` 表示尚未安装，`outdated` 表示脚本或执行权限需要更新，`invalid` 表示无法安全核对，`skipped` 表示仓库另设了 `core.hooksPath`。脚本正常时省略 `main_hook`。
+- `aigit status --json` 与 `aigit setup --check --json` 在共用钩子需要处理时给出一致的 `main_hook.state` 和 `why`（`setup --check` 与 `--dry-run` 零写入直查钩子文件）。`missing` 表示尚未安装，`outdated` 表示脚本或执行权限需要更新，`invalid` 表示无法安全核对，`skipped` 表示仓库另设了 `core.hooksPath`。脚本正常时省略 `main_hook`。
 - `git config aigit.follow false`：落地不再带动 `main` 分支，检出它的目录不会自己变，别的工作目录也不会（见 `workdir.md` 的“工作目录跟上主干”）；要跟上时在那里跑 `aigit sync`。git 这一边进主干不受这个开关影响。
 - `git config aigit.mainHook false`：`main` 分支上的主检出钩子（`post-commit`）不再做事（钩子还在），提交照“谁动了，怎么办”处理。
 - 对齐是每条普通命令开始时做的，只看不改的普通命令（`status`、`ls`、`show`）也做（`aigit request` 原样转发，发请求前不顺手对齐；在主检出里运行 `aigit abandon` 时同样跳过对齐，避免顺手把未收编的普通提交收进主干）。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件；其中 `status` 遇到主检出存在中断写盘、`merging`/`following` 或损坏的 `aigit-work.json` 时跳过主检出对齐，不恢复、不收尾、不改名状态文件。

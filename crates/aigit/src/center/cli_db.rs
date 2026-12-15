@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);";
-const LOG_PAGES: u32 = 64;
+const LOG_PAGES: u32 = 512;
 
 pub(crate) fn db_err(e: rusqlite::Error) -> Error {
     Error::new("db", format!("命令行状态库出错：{e}"))

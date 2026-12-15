@@ -22,11 +22,11 @@
 
 回执不能证明外部副作用恰好发生一次。宿主适配器要按回执身份幂等，底座要把“已送出但未确认”和“明确拒绝”分开保存。迟到回执不能确认新会话，也不能清除新回合产生的待办。
 
-`turn_wait` 的[等待落地路径](../../../aigit-plus/aigit-agent/src/core/turn_wait.rs)在 `landing::wait` 期间、等待完成后的 `aigit status` 中心查询以及缺少 `detail.paths` 时的拒绝文件 `git diff` 期间都放开底座状态锁。查询前捕获状态文件戳（`FileStamp`）及会话/事件/仓库摘要（`session.id`、`session_gen`、`hook_seq`、`ended`、`stir_seq`、`event_seq`、`repo.change`、`repo.version`、`repo.main`），重新取锁核对一致后才在短锁内纯内存应用 `settle_waited_precomputed`。查询期间若有并发写入，一律丢弃旧快照；仅当当前回合仍有效，或新会话仍在同一 `(change, version)` 且未结束（需按 S-12 保留 `land-env` 而不打印旧回合告警）时有限次重查，否则直接退出不覆盖新状态。[并发回归](../../../aigit-plus/aigit-agent/tests/turn_wait_lock.rs)以确定性屏障覆盖锁外并发写入、迟到快照丢弃和 S-12 场景。
+`turn_wait` 的[等待落地路径](../../../aigit-plus/aigit-agent/src/core/turn_wait.rs)在 `landing::wait` 期间、等待完成后的 `aigit status` 中心查询以及缺少 `detail.paths` 时的拒绝文件 `git diff` 期间都放开底座状态锁。放锁前捕获会话与快照字段（`session.id`、`hook_seq`、`repo.change`、`repo.version`、`repo.main`、`stir_seq`），重新取锁后经 `turn_is_fresh` / `can_settle_waited` 核对一致再纯内存应用 `settle_waited_precomputed`，仅归并本等待负责的字段，让并发 `tell` 附注与新 `on-event` 主干推进自然保留而不丢弃重试；若已被新会话或新版本取代则退出，其中新会话仍处同一 `(change, version)` 且未结束时按 S-12 保留 `land-env` 不打印旧回合告警。[并发回归](../../../aigit-plus/aigit-agent/tests/turn_wait_lock.rs)以确定性屏障覆盖锁外并发写入、迟到快照丢弃和 S-12 场景。
 
 ## 会话与宿主解析
 
-[`SessionEnd`](../../../aigit-plus/aigit-agent/src/core/session/mod.rs) 先在目录状态锁内释放本会话的占位、关闭会话并保存。新会话可以复用同名占位，所以释放必须在交接前完成。随后放锁查询 `aigit status`，再轻量取锁。只有状态文件戳、会话身份和代数、结束时间、宿主与绑定、`hook_seq` 都一致时，才结算撤回和落地结果。查询失败时会话已经关闭。查询期间若有新写入，就丢弃旧结果，后续事件或刷新可以再核对中心。
+[`SessionEnd`](../../../aigit-plus/aigit-agent/src/core/session/mod.rs) 先在目录状态锁内释放本会话的占位、关闭会话并保存。新会话可以复用同名占位，所以释放必须在交接前完成。随后放锁查询 `aigit status`，再轻量取锁。核对 `SessionGuard`（会话身份、代数、结束状态、宿主与绑定）与 `hook_seq` 一致（不再用文件戳拦截并发 `tell`），即可结算撤回和落地结果；期间若主干已由并发更新推进则以 `MainGuard::Preserve` 保留新主干。查询失败时会话已经关闭。查询期间若发生会话切换或新 hook，就丢弃旧结果，后续事件或刷新可以再核对中心。
 
 [并发回归](../../../aigit-plus/aigit-agent/tests/session_end_lock.rs) 在实际 `status` 已读完中心、尚未返回时检查目录锁可用，覆盖撤回附注、查询失败、异名与同名会话重开，以及只写入 `tell` 而 `hook_seq` 未变的情况。
 

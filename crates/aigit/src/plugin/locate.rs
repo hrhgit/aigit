@@ -189,6 +189,7 @@ pub(super) fn locate_with_dirs(
                     }
                     return Err(Missing {
                         kind: InfraKind::NotFound,
+                        configured: true,
                         message: if explicit {
                             format!(
                                 "配置 {key} 的程序 {} 不在了，请修复路径或移除该配置",
@@ -206,6 +207,7 @@ pub(super) fn locate_with_dirs(
                 Err(e) => {
                     return Err(Missing {
                         kind: InfraKind::BadConfig,
+                        configured: true,
                         message: format!("读不出配置 {key}：{}", e.message),
                     });
                 }
@@ -214,6 +216,7 @@ pub(super) fn locate_with_dirs(
     }
     find_in_dirs(dirs, &program).ok_or_else(|| Missing {
         kind: InfraKind::NotFound,
+        configured: false,
         message: not_found_message(&program),
     })
 }

@@ -118,6 +118,6 @@ Aigit-Label: task=login
 
 **格式号。** 中心只接受 `meta["format"]` 为 `"3"` 的数据库。打开和 `aigit init` 都在切换日志模式、补表或写数据前检查格式。缺少 `meta` 表、缺少格式号或格式不符时返回 `format`，保留原文件，不读取旧表或迁移。`init` 可以继续初始化还没有任何表的空库，损坏的非 SQLite 文件返回 `db`。
 
-**WAL 与表结构号。** 库用 WAL 模式打开，最后一个关库的进程不并日志、不删日志；日志攒到 64 页时由写的进程并进去。`init` 把 `SCHEMA` 的结构号记入 `PRAGMA user_version`。打开中心时若结构号不同，就检查所需的表和索引，按需补齐；补建了缺的 `trunk_landings`/`trunk_positions` 时同时清掉 `trunk_main`/`trunk_step` 水位，下次从 git 全量重算。只读请求保留库中原有的 `user_version`。
+**WAL 与表结构号。** 库用 WAL 模式打开，最后一个关库的进程不并日志、不删日志；日志攒到 512 页时由写的进程并进去（内核持有 `queue.lock` 期间暂缓自动检查点，释锁后在锁外写路径完成；命令行 `cli/state.db` 同为 512 页）。`init` 把 `SCHEMA` 的结构号记入 `PRAGMA user_version`。打开中心时若结构号不同，就检查所需的表和索引，按需补齐；补建了缺的 `trunk_landings`/`trunk_positions` 时同时清掉 `trunk_main`/`trunk_step` 水位，下次从 git 全量重算。只读请求保留库中原有的 `user_version`。
 
 **配置与插件查找。** 配置全部存在 git 配置里（共 22 项 `aigit.*`，均有默认值，完整清单及内核/命令行读取归属见 `../plugins/kernel-interface/README.md`）：内核读 `aigit.main`、`aigit.name`、`aigit.email`、`aigit.machineName`、`aigit.preLand` 5 项；命令行读 `aigit.hookTimeout`、`aigit.reaskAfter`、`aigit.queueAlarm`、`aigit.onEvent`、`aigit.eventTimeout`、`aigit.eventRetry`、`aigit.status`、`aigit.pluginStatusTimeout`、`aigit.pluginPath`、`aigit.<名字>.program`、`aigit.<名字>.registered`、`aigit.<名字>.events`、`aigit.follow`、`aigit.followCommand`、`aigit.followTimeout`、`aigit.mainHook`、`aigit.mainHookChained` 17 项。**hook** 是数据目录里的 `.git/aigit/hooks/{pre-land,on-event,status}`；**插件**是叫 `aigit-<名字>` 的程序，由命令行按 `aigit.<名字>.program` → `aigit.<名字>.registered` → `aigit.pluginPath` → `PATH` 四级查找，见 `plugins.md`。

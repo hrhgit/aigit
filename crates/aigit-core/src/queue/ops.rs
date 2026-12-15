@@ -72,7 +72,11 @@ fn matching_end(
         }
         if evaluated.is_none() {
             let tree = store.git.tree_of(main)?;
-            evaluated = Some(candidate::evaluate(store, &entry, main, &tree)?);
+            let mut batch = crate::merges::MergeBatch::default();
+            evaluated = Some(candidate::evaluate(store, &entry, main, &tree, &mut batch)?);
+            if batch.has_pending() {
+                store.write(|db| batch.flush(db))?;
+            }
         }
         if let Some(candidate::BuildOutcome::Ended {
             outcome: o,
