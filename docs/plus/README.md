@@ -37,7 +37,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-web` | 网页总览与操作入口 | 不装：包里带着，要用时 `aigit web install` | `web.md` |
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
-| `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存（第一版已做，第二版未做） | 没定 | `disk/README.md` |
+| `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收整目录（`du`/`clean`/`prune` 已做，`dedup` 未做） | 没定 | `disk/README.md` |
 
 ## 一圈怎么转
 
@@ -52,9 +52,9 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | 验 | 落地之后在主干上跑测试，坏了找出是哪次落地 | `aigit-test` |
 | 回 | 冲突、没落成、弄坏了主干，这些话交回给那个 agent，它接着改 | `aigit-agent` |
 
-处理不了的事变成警报挂着，不停在等谁的地方。多机同步插件 `aigit-upstream` 现已停用
-（多机搁置，重做前不编、不测、不打包，见 `../plan.md` 和 `upstream/README.md`；重做的方案在
-`../multi/README.md`）。一键初始化
+处理不了的事变成警报挂着，不停在等谁的地方。旧多机同步插件 `aigit-upstream` 已停用
+（不编、不测、不打包，见 `upstream/README.md`）；新的多机同步归 `aigit-pro/aigit-multi`，
+第 0–1 步底线已可用（见 `../multi/README.md`）。一键初始化
 中心、安装各插件并接入 agent 宿主 hook 由 `aigit-setup`（`aigit setup`）完成，见 `setup.md`。
 
 **警报。** 每个插件自己记警报：出现时记下，解决了自己撤掉，并在各自的 `status --json`
@@ -85,7 +85,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 3. 用真的 agent 跑几圈（已完成，量出来的数见 `../ideas.md`）。
 4. 按跑出来的情况加厚：`aigit-crosscheck`、`aigit-mergedriver`（见 `mergedriver.md`）、
    热点文件榜（见 `bigfile.md`）、共用依赖图（见 `graph.md`）。
-5. 多机同步：`aigit-upstream`，见 `upstream/README.md`（已停用，多机搁置、重做前不编不测不打包，见 `../plan.md`；重做的方案见 `../multi/README.md`）。
+5. 多机同步：旧 `aigit-upstream` 已停用（见 `upstream/README.md`），新方案改由 `aigit-pro/aigit-multi` 实现，第 0–1 步底线已做通可用（见 `../multi/README.md`）。
 6. 网页总览：`aigit-web`，见 `web.md`（第一版只看不动手、第二版能动手都已完成）。
 7. 给以后派活留的接口：`aigit agent status` 输出读过、改过的路径（已完成，见 `agent/hooks.md`）。
 

@@ -4,9 +4,9 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 
 ## 目录追平和数据边界
 
-2026-12-13 已将[目录调度](follow/scheduling.md)接入手动队列与后台。主干公布目标，CLI 在本机按目录独立尝试和确认，每进程最多 4 个工作线程。某个目录的回调暂停，另一个目录仍能跟上两笔落地。没有常驻进程，通知缺失时靠下一次命令核对 Git。仍要枚举登记目录，慢回调仍持有本目录的写锁。详见[实施和验收](follow/implementation.md)及[锁清单](locks/README.md)。
+2026-12-13 已将[目录调度](follow/scheduling.md)接入手动队列与后台，2026-12-14 补齐空闲 `queue run` 跳过全量枚举与失效目录清理。主干公布目标，CLI 在本机按目录独立尝试和确认，每进程最多 4 个工作线程。某个目录的回调暂停，另一个目录仍能跟上两笔落地。没有常驻进程，通知缺失时靠下一次命令核对 Git。新轮次或有异常/未追平暂缓目录时仍需枚举工作树，慢回调仍持有本目录的写锁。详见[实施和验收](follow/implementation.md)及[锁清单](locks/README.md)。
 
-**旧数据不兼容、不迁移，不支持新旧程序混跑。** 已删除中心升级入口、工作目录旧状态转换、宿主旧格式读取和安装旧配置的自动迁移。遇到不支持的格式拒绝处理并保留现场。当前格式的写盘恢复、派生索引重建、会话归属与迟到回执检查继续保留。下文早期版本的演练只记录当时的观察。
+**旧数据不兼容、不迁移，不支持新旧程序混跑。** 已删除中心升级入口、工作目录旧状态转换、宿主旧格式读取和安装旧配置的自动迁移。遇到不支持的格式默认拒绝并保留现场（显式 `aigit setup --remove --purge` 可就地清除旧中心并保留工作树文件）。当前格式的写盘恢复、派生索引重建、会话归属与迟到回执检查继续保留。下文早期版本的演练只记录当时的观察。
 
 ## 按计划书核对进度
 
@@ -18,6 +18,15 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 | 2 | 合并重算、测试块证据、落地请求结局、宿主事件契约与释放后补跟 | 按计划规模测量冲突通知和补跟延迟 |
 | 3 | 候选重判、检查链和任务关联、独立第五家、拆锁和订阅者投递 | 在实际并发负载下复测落地时机、消息延迟与吞吐 |
 | 4 | Claude Code、Codex、agy 和 dsh 均由各自的独立程序处理事件、叫醒和装卸，写出后确认 | 四家均已在代码中切换。仍要核实多范围安装时的实际触发次数、真实客户端叫醒和跨平台表现 |
+
+### 2026-12-14 效率与便捷性收口改造
+
+- **原则、边界与硬性约束**：在 `AGENTS.md` 明确“效率和便捷性第一位”的本机单用户信任边界（不把本机同用户进程、已登记宿主或本地回环当成恶意攻击者来防，守住用户手编/Git 跟踪文件、不经软链越界删除与独有改动保护，同协议版本补丁升级尽量无感续跑），并新增全仓 `no_prose_match` 硬性检查（`crates/aigit/tests/no_prose_match.rs` 覆盖全部 20 个工作区 crate，禁止生产代码匹配给人看的文本，`KNOWN_EXTERNAL_MATCHES` 豁免名单为空）。
+- **回收精简与统一跨平台（`aigit-disk` / `aigit-readfs`）**：`prune_recover*` 合并精简（1,886 → 406 生产行，-78.5%），保留 `disk/lock`、精确工作树身份核对、不覆盖恢复、流式 SHA-256（复用到 `aigit-plugin-kit/src/hash.rs` 与 `owned.rs`）和 `preserved/` 兜底；将 Linux 专用 `remove/*` 与 `sweep/portable.rs` 统一为单一跨平台 `aigit-disk/src/remove.rs`（459 行，相对基线净减约 3,300 行），解除 Linux `EXDEV` 跨挂载点缓存清理阻塞与平台拦截；清理已冻结 `aigit-readfs/src/lower/prune` 死代码并修复冷却期漏检。
+- **队列锁、跟随与条目锁修复（`aigit-core` / `aigit` / `mergedriver`）**：`queue.lock` 内 `fsync` 与 `merge-tree` 降为 0（`state.db` `wal_autocheckpoint` 64 → 512、RAII 延后 checkpoint、锁外预判只读 `prepare_land_merge` 与批量合并，`ensure_events_durable()` 保持锁外落盘）；release 基准 `queue_seq` P50 54.48 → 31.35 ms（-42%）、`queue_conc` P50 71.13 → 39.57 ms（-44%）、`queue_stream` P50 47.06 → 22.91 ms（-51%，2.05×）。`follow` 惰性重校与 `Gone` 清理使 `follow_24_idle` P50 24.30 → 9.85 ms（-59%）、`follow_24_full` -14%；`publish/status/sync/land --json` 新增 `dir_id`；`aigit-mergedriver/src/record.rs` 精简（575 → 322 行）；修复 `platform_locks.rs` 多线程 `flock` 释放遗漏与 `queue/checks.rs` 分拆条目锁后 `runner-locks/*.lock` 忙态及在建候选漏判（同步补齐测试 `drain_locks`/`center_locks_free`），并完成 `crates/aigit*` 全部超 600 行文件拆分。
+- **安装、升级与单趟预演（`aigit-setup` / `host-kit` / 四家适配器）**：解耦 `aigit-setup` 与适配程序（公用原语迁入 `host-kit/src/setup/`）；四家随包宿主全局包经托管摘要标记支持原地自升级，旧路径/过期缓存不再阻塞 `--remove`（手编内容、额外文件与软链仍保护）；去掉 Codex TOML 固定键数断言与 Agy `README.md`/`logo.svg` 阻塞，Agy 旧版无主 `hooks.json` 改走备份替换；支持 `aigit setup --remove --purge` 就地清除旧格式中心、自动清理过时 `aigit-setup.generated`、新增 `aigit setup --repair [--dry-run]`；`--dry-run`/`--check` 真正零写入（含 `main_hook`、只读 `aigit request` 与 DSH 零写入）；装卸改为失败响应带结构化 `written: bool` 的单趟执行（Claude 幂等重跑 `claude plugin list` 由 2 次降为 1 次），钩子与程序定位保留 `current/bin/aigit` 软链。
+- **宿主热路径与会话连续性（`aigit-agent` / 适配器）**：随包四家 Rust 适配器默认经 `extension/inproc.rs` 进程内直连底座、`agy wake` 进程内直读 `wake-token`（保留 `host-wire v1` 与四家独立可执行文件）；会话绑定移除 `FileStamp`/`caller_file` 与叫醒后二次校验（保留协议版本与 `SessionGuard`/`hook_seq` 防迟到回执）；精简 `core/turn_wait.rs`（-119 行，默认 `turnEndWait` 20s → 4s）、修复 `WakeOutcome::Unconfirmed` 漏待办、为 `outcome::settle` 补上 `MainGuard` 防 `repo.main` 回退、精简 `adapters/agy/src/wake/response.rs`（405 → 170 行）、`config-cache.json` 热路径 0 `git config` 且冷未命中由 2 次合为 1 次（`--show-scope --show-origin --null --list`）、单复用 `HookIo` 线程与按需 `ack` 回执；同步修复 `cli_db.rs` `wal_autocheckpoint` 512、`aigit dirs` 只读准备与 `invoked_exe` 软链保留。
+- **全仓与基准验证（WSL2 Ubuntu 24.04）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`no_prose_match`（2/2，0 豁免）、15× 连续 `AIGIT_NO_LIB=1 kernel_hooks` 与 5 阶段 `release/tests/offline_walkthrough.py`（含 `format` 拒绝与 `--remove --purge` 就地清理）全部通过；全仓 441 个默认级测试程序并行运行，内置 Git 库（含文档测试）与 `AIGIT_NO_LIB=1` 各 **3,281 / 3,281 通过，0 失败、0 忽略**。发布版 `hookbench.py`（10 文件、0 待办、每模式 2×20 样本，WSL2 合成事件）验证四家随包宿主：`pre_tool` 均保持 1 进程（中位 1.3–1.9 ms，P95 3.0–3.8 ms）；`post_read` 从 3 进程降回 **1 进程**（0 `aigit-agent`、0 `git`，中位 2.3–4.6 ms，P95 5.1–5.7 ms）；`post_edit`（内置 Git 库）从 4 进程降回 **2 进程**（0 `aigit-agent`、1 `aigit`、0 `git`，中位 / P95：`claude` 20.6 / 37.2 ms、`codex` 25.9 / 44.7 ms、`agy` 23.6 / 32.5 ms、`dsh` 27.5 / 42.3 ms；纯 Git 均从 54 进程降回 52 进程，P95 173.1–183.7 ms）。全仓改动 260 文件净减约 326 行，且全部触及源码 `<= 600` 行、文档 `<= 200` 行。真实客户端、Windows/macOS 与 `AIGIT_TEST_LONG=1` 仍待后续实测。
 
 ### 2026-12-13 本轮局部开发
 
@@ -38,7 +47,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 - **隔离副本走查。** 将 `e7014111b` 的项目文件在临时目录重新建库，接入 A、B、C。A 占位，主检出执行普通 `git commit`，提交刚结束时中心仍在原提交。B 下一次查询及队列处理后主干包含该提交。B 独立落地，C 跟上，A 保持原位。A 释放占位后执行 `publish --catch-up` 即追平。两种 Git 模式下四个检出目录都干净，两份内容都在。该场景保留实际钩子，未手动移动引用。尚未验证原有自用中心的升级。
 - **P5 正式入口**由各家的[独立程序](../../aigit-plus/aigit-agent/adapters/)处理 `hook`、`wake` 和 `setup`。底座不再转发原生宿主事件。宿主 hook 在安装时绑定选定程序的绝对路径。随包清单从适配器目录声明编译生成，过滤规则由各自程序提供。
 - **P6 安装与失败恢复**在 Linux 离线安装走查中使用真实 `setup`、`agent`、`disk` 和模拟 Claude CLI。安装后的市场清单、十个事件的命令和过滤条件都与发行包核对。验证项目级自动安装、用户修改保留、目录回收和卸载。多个启用范围下的实际触发次数仍待真实客户端确认。
-- **P7 会话交接**验证过三代任务、跨目录警告、迟到回执、反向叫醒及调用期间的 `current` 切换。Rust 客户端传 `caller_file`，底座在处理事件前核对。叫醒子进程启动后，底座在写入前再核对文件戳。未传调用者标识的旧程序、两次核对之间换走又换回同一文件、Windows 平台仍有验证缺口。
+- **P7 会话交接**验证过三代任务、跨目录警告、迟到回执、反向叫醒及调用期间的 `current` 切换。2026-12-13 初版曾用 `caller_file` 与叫醒后文件戳二次核对；2026-12-14 效率收口已简化为按协议版本与 `SessionGuard`/`hook_seq` 防迟到回执（同协议版本补丁升级无需重开会话，见上节）。真实客户端与 Windows 平台仍有验证缺口。
 - **P8 其余宿主**先核实原生证据。Codex 与 agy 拒绝自父、非法深度等矛盾记录。agy 和 dsh 区分任务号与所属会话号。dsh 对直接根会话有证据时才带根号，更深层只传直接上级。子任务销毁不会重开已结束的任务。Codex 的八个事件已交给[独立程序](../../aigit-plus/aigit-agent/adapters/codex/src/main.rs)。[agy](../../aigit-plus/aigit-agent/adapters/agy/) 和 [dsh](../../aigit-plus/aigit-agent/adapters/dsh/) 各自处理原生输入，底座按会话绑定执行公共决策。
 
 ### agy 和 dsh 并行迁出
@@ -104,7 +113,7 @@ Git `main` 从 `9a3d59315` 起的本地开发版本。参见[计划书](plan.md)
 
 ## 怎样复测和退回
 
-- [离线安装走查](../../release/tests/README.md)验证包校验、安装目录切换、两个工作目录协作与卸载。两个包复用同一批可执行文件，只检验程序包的切换。数据只用当前格式验证中断恢复。遇到不支持的中心格式，六种命令均须拒绝并保全原仓库。
+- [离线安装走查](../../release/tests/README.md)验证包校验、安装目录切换、两个工作目录协作与卸载。两个包复用同一批可执行文件，只检验程序包的切换。数据只用当前格式验证中断恢复。遇到不支持的中心格式，非清除命令（`init`、`setup`、预演、检查、单宿主安装与普通 `--remove`）均拒绝并保全原仓库，显式 `setup --remove --purge` 就地清除中心并保留工作树未提交文件。
 - [冲突到回话的测量](../../aigit-plus/aigit-agent/bench/conflict_latency.md)覆盖 1、8、16 个目录。小样本只核对能否测量。正式比较需要同机交替跑基线和候选版，保留失败样本与负载记录。
 - 当前验证环境为 WSL Ubuntu 24.04。宿主适配器样例、静态录制回放和真实宿主运行分别记结果。完整发布前仍需全量级、其他平台及各家真实安装验证。
 

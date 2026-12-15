@@ -135,11 +135,11 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 
 - **强制校验**：读取或下载压缩包后必须核对 SHA256；校验文件缺失或摘要不对时立即停下，不改动现有安装。
 - **PATH 配置与下一步提示**：Linux/macOS 首次安装把 `~/.local/aigit/current/bin` 同时写进交互 shell 启动文件（`~/.bashrc`、`~/.zshrc` 或 fish 配置）和 `~/.profile`（登录 shell 与多数桌面会话读它；默认 shell 本身就是 `sh` 时只写 `~/.profile` 一处）；Windows 写用户 PATH。写入前明说改了哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 两处都不改。装完结尾统一提示下一步（在目标仓库运行 `aigit setup` 自动完成中心、插件和 `hosts/` 宿主 hook 配置；若当前终端尚未把安装目录加进 `PATH`，一并给出立即可执行与持久化加入 `PATH` 的命令）。
-- **图形界面与 IDE 宿主**通常要重新登录或重启后才看得到新的 PATH。Claude Code 的本地市场使用 `aigit-agent-claude` 的登记绝对路径。挪动安装目录或切换版本后，请用 `aigit setup --host claude --check` 核对登记和缓存，重开会话。详见[安装说明](../aigit-plus/aigit-agent/hosts/claude/README.md)。
+- **图形界面与 IDE 宿主**通常要重新登录或重启后才看得到新的 PATH。同协议版本的补丁升级经 `current` 软链尽量无感续跑，四家随包宿主的托管全局包（Claude Code、Codex、Antigravity、`dsh`）在 `aigit setup` 时支持原地自升级；仅当挪动安装目录或协议不兼容时，再运行 `aigit setup` / `aigit setup --host <id> --check` 核对登记与缓存并重开会话。详见[Claude Code 安装说明](../aigit-plus/aigit-agent/hosts/claude/README.md)与[配置说明](plus/setup.md)。
 - **幂等与保留**：重跑同一版本不覆盖已有文件、不重复改 PATH；默认保留最近 3 个版本（`--keep N` 可调），多余的旧版本在新安装时自动清理。
 - **旧包删减程序的处理**：每个版本装在独立目录、`current` 整份原子切换（`--force` 整目录替换），从带 `aigit-readfs`、`aigit-multi` 等程序的旧包升级到不再包含它们的新包时，旧程序随旧版本目录一起换下，不会留在 `current/bin` 混充新版，安装脚本也会在输出里列出已换下的程序名；若旧版本尚未清理，`--rollback` 仍可整份退回。
 - **升级与退回**都通过安装脚本切换程序。新版本打包进 `~/aigit-releases/<版本>/` 后重跑安装脚本即可升级，`--rollback` 切回上一版。两种操作都不转换仓库数据。
-- **只支持当前中心格式。** 遇到 `format` 错误会保留原中心，`aigit init` 不迁移、不覆盖。需要使用新版时，保留原仓库和工作目录，从所需的 Git 分支另行克隆，在新克隆里运行 `aigit setup`。克隆不会带走原目录未提交的文件、队列或仅在中心内部引用上的提交，先核对要保留的内容。切换程序前先结束旧会话。
+- **只支持当前中心格式。** 遇到 `format` 错误时，`aigit init`、普通 `aigit setup`、预演、`--check` 与不带 `--purge` 的 `--remove` 均明确拒绝并保留原中心和用户文件。需要切到新版时，可在先核对保留未提交改动、队列与中心内部引用后，显式运行 `aigit setup --remove --purge` 就地清除旧中心、内部引用、钩子与插件登记（保留工作树文件），再运行 `aigit setup` 重建；或保留原仓库不动，从所需的 Git 分支另行克隆后运行 `aigit setup`。
 - **失败说清**：任一步失败立即中止，输出卡在哪一步以及处理建议，不悄悄降级。
 
 ## 以后要放到网上时改哪几处

@@ -4,9 +4,9 @@
 
 设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`，`aigit-pro/<插件>` 对 `multi/`（多机同步 `aigit-multi` 已可用，见 `multi/usage.md`）。怎么装、怎么卸的说明跟着插件包放，不在这里。
 
-排进计划、正在做的事，记在 `plan.md`。落地被撤回以后的目录行为、通知和实测见 `plan-revert.md`。想过、值得做、但还没排进计划的事，记在 `ideas.md`。稳定版的版本号、打包、安装与退回流程见 `release.md`。
+已完结的前期计划记在 `plan.md`（本机五步与 `v0.3.0`）、`plan-kernel-tighten.md`（内核格式 3 收紧）和 `plan-revert.md`（落地被撤回以后的目录行为、通知和实测）。想过、值得做、但还没排进计划的事，记在 `ideas.md`。稳定版的版本号、打包、安装与退回流程见 `release.md`。
 
-2026-12-13 修订的[本机并行协作架构](plan-local/README.md)从工作目录、内核和插件三侧梳理职责。[实施计划书](plan-local/plan.md)列出第四批的分工、宿主切换与退回条件。[目录独立追平提案](plan-local/follow/README.md)说明主干怎样公布目标、各目录怎样自主更新和恢复。[进展记录](plan-local/progress.md)列出已验证的行为和待完成的迁移。
+2026-12-14 推进中的[本机并行协作架构](plan-local/README.md)从工作目录、内核和插件三侧梳理职责：[实施计划书](plan-local/plan.md)列四批改造与验收条件，[目录独立追平](plan-local/follow/README.md)与[锁重设计](plan-local/locks/README.md)记录并发调度优化，[进展记录](plan-local/progress.md)跟踪四家宿主迁出、效率收口与待补的跨平台/真机验收。
 
 ## 内核：`core/`
 
@@ -55,11 +55,14 @@
 | `agent/landing.md` | 落地边界、验证过的版本、按内核现状算落地结果、冲突与主干并入 |
 | `agent/holds.md` | 目录占位（`hold`）与回合结束统一决策表 |
 | `agent/state.md` | 状态文件、侧车、单条读路径、损坏重建、锁、配置和 `status` |
+| `agent/context.md` | 中心级共用上下文的第一阶段命令、边界和后续注入建议 |
 | `agent/subagents.md` | 子 agent 唯一登记表 `session.agents`、遗忘淘汰与单遍目录定位 |
 | `agent/delivery.md` | 统一送话队列、`Note::finished()`、主干并入与动态警报 |
 | `agent/premise.md` | 话看的是哪一版：`--version`、`--main` 和 `--checking`，前提变了先等说话的插件确认 |
 | `agent/wake.md` | 叫醒闲着的会话：规则、口令与局限 |
 | `agent/hosts/` | 四家宿主唯一对照表（`README.md`）与各家适配细节 |
+| `agent/host-wire.md` | 外部宿主子插件协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
+| `agent/host-setup.md` | 外部宿主批量装卸协议（`aigit-agent host setup`） |
 | `test.md` | `aigit-test`：落地之后测试 |
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
 | `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |
@@ -69,15 +72,16 @@
 | `cow/` | `aigit-readfs cow`：写时复制的工作目录（已冻结，默认不装）。`README.md` 讲分层、开目录与构建实测；`follow.md` 讲 `cow connect`/`unmount`/`prune`、下层锁协议与在线跟主干；`lifecycle.md` 讲统一收场、挂载点认领、层身份核对、配置读法与安全校验 |
 | `disk/` | `aigit-disk`：把工作目录里能还的空间还回去（已做 `du`、`clean`、`prune`、`status` 和警报，以及 `aigit.generated` 约定；总览在 `README.md`，规则、JSON 与性能各一篇） |
 | `setup.md` | `aigit-setup`：一键初始化中心、安装插件并接入各家宿主 hook |
+| `setup-extra-hosts.md` | `aigit setup --host <id>`：单独接入与管理额外或随包宿主 |
 | `performance/` | aigit-plus 插件实测（`aigit-graph`、`aigit-readfs`） |
 | `upstream/README.md` | `aigit-upstream`：多机同步（已停用，搁置重做，见 `plan.md`；重做的方案在 `multi/`） |
 | `upstream/impl.md` | `aigit-upstream` 停用前的实现记录（不编、不测、不打包） |
 | `upstream/gaps.md` | Lean 模型找出的多机同步缺口记录（供重做参考） |
 | `web.md` | `aigit-web`：网页总览（第一版只看、第二版能动手，都已做） |
 
-## 多机（aigit-pro，在做）：`multi/`
+## 多机（aigit-pro，第 0–1 步底线已可用）：`multi/`
 
-多机 2026-12-10 开工，归 aigit-pro 系列，代码在 `aigit-pro/aigit-multi/`，做到哪见 `multi/README.md` 的“先后”。这里是同一天写下的重做方案：各台机器照常在本机落地，机器之间只搬 git 的提交和引用，靠一个普通的 git 远端就能跑通。要本机的接口补什么，在 `plugins/multi-machine.md`。
+多机 2026-12-10 开工，归 aigit-pro 系列，代码在 `aigit-pro/aigit-multi/`，第 0–1 步底线已做通可用（第 2–4 步待做，详见 `multi/README.md` 的“先后”）。各台机器照常在本机落地，机器之间只搬 git 的提交和引用，靠一个普通的 git 远端就能跑通。本机接口补齐记录见 `plugins/multi-machine.md`。
 
 | 篇 | 讲什么 |
 |---|---|
@@ -90,3 +94,5 @@
 | `plugins.md` | 这个系列（aigit-pro）拆成哪几个插件：和远端推拉的只有一个、GitHub 上的小件、智能体通信的方向 |
 | `usage.md` | 上手、命令、配置、状态和警报 |
 | `testing.md` | 怎么证，怎么测：模型、模拟、要测的情况、要量的 |
+| `model-findings.md` | Lean 多机模型前两轮找出的协议缺口与修补记录 |
+| `revert-findings.md` | 单机落地被撤回后的早期实测记录（现行方案见 `plan-revert.md`） |

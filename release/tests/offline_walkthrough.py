@@ -272,11 +272,15 @@ def check_unsupported_center(root: Path, env: dict[str, str]) -> None:
 
     before = snapshot()
     for args in (["init"], ["setup", "--dry-run"], ["setup"], ["setup", "--check"],
-                 ["setup", "--host", "demo"], ["setup", "--remove", "--purge"]):
+                 ["setup", "--host", "demo"], ["setup", "--remove"]):
         code, response = run_json(["aigit", "--json", *args], repo, env, ok=False)
         error = response.get("center", response).get("error")
         check(code != 0 and error == "format", f"{args} 应明确拒绝未知格式：{response}")
         check(snapshot() == before, f"{args} 拒绝格式后不应改动仓库")
+    _, purge = run_json(["aigit", "--json", "setup", "--remove", "--purge"], repo, env)
+    check(purge.get("ok") is True and not data.exists(), f"setup --remove --purge 应清除未知格式中心：{purge}")
+    check((repo / "uncommitted.txt").read_text(encoding="utf-8") == "keep\n",
+          "setup --remove --purge 不应改动工作树里的未提交文件")
 
 
 def stage_two_workdirs_and_skills(root: Path, env: dict[str, str]) -> tuple[Path, Path, Path]:
