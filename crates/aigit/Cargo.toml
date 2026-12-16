@@ -15,6 +15,7 @@ clap.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
+aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit" }
 proptest = "1"
 
 [lints.cargo]

@@ -26,10 +26,10 @@ aigit connect ../w1
 
 ## 两台机器上手
 
-通过一个普通 git 远端同步（GitHub 私有仓库或空裸仓库，远端不装 aigit；详看 [docs/multi/usage.md](docs/multi/usage.md)）：
+下面用允许共享草稿的专用裸仓库。普通远端初次接入默认会交换工作目录信息和未落地的版本。只允许主分支时，两台机器都用 `--main-only`。要共用测试结论并把草稿留在本机，用 `--no-drafts`。详见 [多机上手](docs/multi/usage.md)。
 
 ```sh
-# 服务器建空裸仓库（须带 --initial-branch=main，或直接用 GitHub 私有仓库）：
+# 服务器建空裸仓库
 git init --bare --initial-branch=main /srv/demo.git
 
 # 机器 1（已有仓库与初始提交；新建仓库时分支名须与远端一致，如 git init -b main；不传 --machine-name 默认用主机名）：
@@ -38,6 +38,8 @@ aigit setup --remote /srv/demo.git --machine-name laptop
 # 机器 2：
 git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine-name desktop
 ```
+
+自建服务器可配置 [变化通知、局域网直连与接收检查](docs/multi/server.md)。使用 GitHub 可配置 [私有仓库与候选检查](docs/multi/github.md)。各机默认独立测试，也可 [指定一台运行机](docs/multi/facts.md)。
 
 ## 文档
 

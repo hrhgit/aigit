@@ -16,6 +16,7 @@ pub(crate) struct DryRunInput<'a> {
     pub remote_refs: &'a RemoteRefs,
     pub notices: &'a [String],
     pub already_installed: bool,
+    pub current: &'a crate::config::Config,
     pub effective_versions: bool,
     pub will_set_github_interval: bool,
 }
@@ -24,7 +25,7 @@ pub(crate) struct InstallSummary<'a> {
     pub opts: &'a InstallOpts,
     pub remote_url: &'a str,
     pub effective_versions: bool,
-    pub global_versions_off: bool,
+    pub inherited_main_only: bool,
     pub poll_interval: u64,
     pub running: bool,
     pub notices: &'a [String],
@@ -52,6 +53,13 @@ pub(crate) fn dry_run_report(repo: &Repo, input: &DryRunInput<'_>) -> Result<(Va
 
     let actions = build_dry_run_actions(repo, input)?;
     let running = repo.is_daemon_running()?;
+    let mut also = input.current.also.clone();
+    for source in &input.opts.also {
+        if !also.contains(source) {
+            also.push(source.clone());
+        }
+    }
+    also.retain(|s| s != &input.opts.remote);
     let out = json!({
         "ok": true,
         "installed": input.already_installed,
@@ -62,6 +70,10 @@ pub(crate) fn dry_run_report(repo: &Repo, input: &DryRunInput<'_>) -> Result<(Va
         "url": input.remote_url,
         "site": repo.site(),
         "versions": input.effective_versions,
+        "drafts": input.effective_versions && input.opts.provider(input.current).is_some(),
+        "service":input.opts.service || input.current.service,
+        "notify": input.opts.notify || input.current.notify,
+        "also":also,
         "github_push_interval": input.will_set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
         "notices": input.notices,
         "actions": actions,
@@ -102,6 +114,21 @@ fn build_dry_run_actions(repo: &Repo, input: &DryRunInput<'_>) -> Result<Vec<Str
     if input.opts.main_only {
         config_writes.push("aigit-multi.versions = false".to_string());
     }
+    if input.opts.drafts || input.opts.no_drafts {
+        config_writes.push("aigit-multi.versions = true".into());
+    }
+    if input.opts.drafts && input.current.drafts.is_none() {
+        config_writes.push("aigit-multi.drafts = v1:versions".into());
+    }
+    if input.opts.no_drafts {
+        config_writes.push("aigit-multi.drafts = off".into());
+    }
+    if input.opts.notify {
+        config_writes.push("aigit-multi.notify = true".into());
+    }
+    for source in &input.opts.also {
+        config_writes.push(format!("aigit-multi.also = {source}"));
+    }
     if input.will_set_github_interval {
         config_writes.push(format!(
             "aigit-multi.pushInterval = {GITHUB_PUSH_INTERVAL}（远端为 github.com）"
@@ -110,7 +137,9 @@ fn build_dry_run_actions(repo: &Repo, input: &DryRunInput<'_>) -> Result<Vec<Str
     actions.push(format!("写入 git 配置：{}", config_writes.join("；")));
     actions.push("登记到 aigit.onEvent 和 aigit.status".to_string());
 
-    let mode_desc = if input.effective_versions {
+    let mode_desc = if input.effective_versions && input.opts.provider(input.current).is_none() {
+        "含现状单与插件结论，草稿同步已停用"
+    } else if input.effective_versions {
         "含现状单与版本"
     } else {
         "仅共用主干"
@@ -123,6 +152,9 @@ fn build_dry_run_actions(repo: &Repo, input: &DryRunInput<'_>) -> Result<Vec<Str
         ),
         Some(_) => format!("执行第一轮同步（{mode_desc}），并在后台启动同步程序"),
     };
+    if input.opts.service || input.current.service {
+        actions.push("登记用户登录时启动的同步服务".into());
+    }
     actions.push(step5_desc);
     Ok(actions)
 }
@@ -137,7 +169,7 @@ fn render_dry_run_text(input: &DryRunInput<'_>, actions: &[String]) -> String {
     }
     if !input.opts.main_only && !input.effective_versions {
         lines
-            .push("  提示：上级 git 配置已将 aigit-multi.versions 设为 false，将仅共用主干".into());
+            .push("  提示：现有 git 配置已将 aigit-multi.versions 设为 false，将仅共用主干".into());
     }
     for (idx, a) in actions.iter().enumerate() {
         lines.push(format!("  {}. {a}", idx + 1));
@@ -147,6 +179,15 @@ fn render_dry_run_text(input: &DryRunInput<'_>, actions: &[String]) -> String {
 
 pub(crate) fn render_install_text(s: &InstallSummary<'_>) -> String {
     let mut lines = s.notices.to_vec();
+    if s.opts.service {
+        lines.push("已登记用户登录时启动的同步服务".into());
+    }
+    if s.opts.notify {
+        lines.push("已启用远端通知，可在 status 查看连接状态".into());
+    }
+    if !s.opts.also.is_empty() {
+        lines.push(format!("只拉来源 {}", s.opts.also.join("、")));
+    }
     let mode = if !s.effective_versions {
         "（仅共用主干）"
     } else {
@@ -156,15 +197,14 @@ pub(crate) fn render_install_text(s: &InstallSummary<'_>) -> String {
         "aigit-multi：已接上远端 {}（{}）{mode}",
         s.opts.remote, s.remote_url
     ));
-    if s.global_versions_off {
+    if s.inherited_main_only {
         lines.push(
-            "提示：全局或系统 git 配置已设 aigit-multi.versions=false，当前仅共用主干；要共享版本请先改掉该配置"
-                .into(),
+            "提示：当前沿用仅共用主干的配置。需要共享版本时可在 install 中指定 --drafts".into(),
         );
     }
     if s.set_github_interval {
         lines.push(format!(
-            "远端是 github.com，已将 aigit-multi.pushInterval 设为 {GITHUB_PUSH_INTERVAL} 秒（GitHub 建议每分钟最多 6 次推送）"
+            "远端是 github.com，已将 aigit-multi.pushInterval 设为 {GITHUB_PUSH_INTERVAL} 秒"
         ));
     }
     match s.rel {

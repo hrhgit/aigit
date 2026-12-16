@@ -248,7 +248,8 @@ pub(crate) fn ensure_daemon_meta_unlocked(
     }
     let mut st = match State::read(&repo.state_path()) {
         Ok(Some(s)) => s,
-        _ => State::default(),
+        Ok(None) => State::default(),
+        Err(_) => return,
     };
     let mut dirty = false;
     if st.daemon_version.as_deref() != Some(version) {
@@ -303,7 +304,8 @@ pub(crate) fn record_daemon_error(repo: &Repo, cfg: &Config, code: &str, msg: &s
         let remote = cfg.remote.as_deref().unwrap_or("");
         let mut st = match State::read(&repo.state_path()) {
             Ok(Some(s)) => s,
-            _ => State::default(),
+            Ok(None) => State::default(),
+            Err(_) => return,
         };
         st.daemon_version = Some(version.to_string());
         st.daemon_pid = Some(std::process::id());

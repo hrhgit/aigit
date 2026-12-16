@@ -43,3 +43,5 @@ import AigitFormal.Multi.F05RemoteReset
 import AigitFormal.Multi.Witnesses
 import AigitFormal.Multi.Exhaustive
 import AigitFormal.Multi.ExhaustiveFaults
+import AigitFormal.Multi.Exchange
+import AigitFormal.Multi.Schedule

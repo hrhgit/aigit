@@ -364,6 +364,14 @@ fn scenario3_partial_yield_keeps_earlier_non_conflicting_landing() {
         "{rb_msg}"
     );
 
+    assert!(
+        rb_msg.contains(&format!(
+            "从 {} 到 {} 共撤下 2 次落地",
+            aigit_multi::short_id(&l2_conflict),
+            aigit_multi::short_id(&l3_after)
+        )),
+        "{rb_msg}"
+    );
     let rb2 = b.run_once_ok();
     assert_eq!(rb2["merged_main"], true, "{rb2}");
     a.run_once_ok();
@@ -450,4 +458,71 @@ fn scenario3_second_conflict_falls_back_to_merge_base() {
         ),
         "# alpha readme\nline2\nline3"
     );
+}
+
+/// 两端都先在本机打开，再收到对方的同文件版本。只在一台机器的编辑结果里说一次。
+#[test]
+fn two_centers_choose_the_same_side_for_peer_notes() {
+    let c = Cluster::new("peer-order", &["alpha", "beta"]);
+    let agent = agent_bin();
+    let host = aigit_plugin_kit::testing::build_bin(
+        Path::new(MULTI),
+        "aigit-host-claude",
+        "aigit-agent-claude",
+    );
+    let mut work = Vec::new();
+    for m in &c.machines {
+        m.inner.link_bin(&m.inner.aigit, "aigit");
+        m.inner.link_bin(&agent, "aigit-agent");
+        let adapter = m.inner.link_bin(&host, "aigit-agent-claude");
+        m.config("aigit-agent.host.claude.path", adapter.to_str().unwrap());
+        m.install_origin();
+        let installed = m.inner.aigit_plain(
+            m.repo(),
+            &["agent", "install", "--json"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
+        assert_eq!(installed.code, 0, "{installed:?}");
+        let wt = m.connect(&m.name);
+        run_agent_hook(
+            m,
+            &adapter,
+            "SessionStart",
+            &json!({"cwd":wt,"session_id":m.name,"hook_event_name":"SessionStart","source":"startup"}),
+        );
+        m.write(&wt, "shared.txt", &format!("{}\nbase line 2\n", m.name));
+        let edit = json!({"cwd":wt,"session_id":m.name,"hook_event_name":"PostToolUse","tool_name":"Edit","tool_input":{"file_path":wt.join("shared.txt")}});
+        run_agent_hook(m, &adapter, "PostToolUse", &edit);
+        let id = m.open_changes()[0]["id"].as_str().unwrap().to_string();
+        work.push((wt, adapter, edit, id));
+    }
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    a.run_once_ok();
+    b.run_once_ok();
+    a.run_once_ok();
+    for (i, m) in c.machines.iter().enumerate() {
+        let (wt, adapter, edit, id) = &work[i];
+        m.run_queue();
+        m.write(
+            wt,
+            "shared.txt",
+            &format!("{} again\nbase line 2\n", m.name),
+        );
+        let response = run_agent_hook(m, adapter, "PostToolUse", edit);
+        let text = response["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default();
+        let status =
+            m.inner
+                .aigit_plain(wt, &["status", "--json"], &[("AIGIT_NO_RUNNER", "1")], None);
+        assert_eq!(
+            text.contains("也在改"),
+            id > &work[1 - i].3,
+            "{response} {} {:?}",
+            status.out,
+            m.open_changes()
+        );
+    }
+    c.stop_and_assert_clean();
 }

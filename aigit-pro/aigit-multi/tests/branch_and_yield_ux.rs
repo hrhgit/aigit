@@ -21,6 +21,12 @@ fn run_multi_on(r: &TestRepo, args: &[&str], no_runner: bool) -> Out {
 
 fn init_machine_on_branch(tag: &str, branch: &str, remote: &std::path::Path) -> TestRepo {
     let r = TestRepo::new(tag, branch, MULTI);
+    let versions = aigit_plugin_kit::testing::build_bin(
+        std::path::Path::new(MULTI),
+        "aigit-versions",
+        "aigit-versions",
+    );
+    r.link_bin(versions, "aigit-versions");
     // TestRepo::new 默认建了 main 分支且没提交；切到目标分支再初始提交。
     r.git(&r.repo, &["checkout", "-q", "-b", branch]);
     r.write(&r.repo, "f.txt", "base\n");

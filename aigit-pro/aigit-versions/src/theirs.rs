@@ -4,35 +4,12 @@
 
 use crate::manifest::{self, Manifest, ParsedManifest};
 use crate::refs;
-use crate::remote::SyncError;
-use crate::state::{AppliedPeer, PeerError};
 use crate::theirs_receive::{self, PendingVersion};
 use crate::{CenterConn, Repo, Result, change_owner, now, short_id};
+use aigit_multi_kit::versions::{AppliedPeer, PeerError, TheirsResult, close_changes};
 use aigit_plugin_kit::git::trailers;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
-
-/// 这一步执行完的结果摘要。
-#[derive(Debug, Default)]
-pub struct TheirsResult {
-    /// 每台处理过的机器对应的最新应用记录；`None` 表示因排队/缺失/出错未完成，下次活动轮重试。
-    pub applied_updates: Vec<(String, Option<AppliedPeer>)>,
-    pub published: Vec<(String, String)>,
-    pub closed: Vec<String>,
-    pub waiting: usize,
-    pub peer_errors: Vec<PeerError>,
-}
-
-/// `close_changes` 批量关闭的结果。
-#[derive(Debug, Default)]
-pub struct CloseBatchResult {
-    pub closed: Vec<String>,
-    /// 是否有改动因本机正排着它的落地（`expect.queued: false` 返回 `changed`）而暂未关闭。
-    pub had_queued: bool,
-    /// 非 `changed` 的逐条出错说明（不阻断同批其它改动）。
-    pub errors: Vec<String>,
-}
 
 pub(crate) struct OpenInfo {
     pub(crate) latest: Option<String>,
@@ -55,57 +32,6 @@ pub(crate) struct PeerApplyCtx<'a> {
     pub(crate) staging: BTreeMap<String, String>,
 }
 
-/// 唯一一处关闭对端改动的函数（对面关了、被注销、`forget` 本机先关都调它）。
-pub fn close_changes(
-    repo: &Repo,
-    remote_name: &str,
-    center: &mut CenterConn,
-    targets: &[(String, &'static str)],
-    staging: &BTreeMap<String, String>,
-) -> Result<CloseBatchResult> {
-    let mut out = CloseBatchResult::default();
-    for (cid, reason) in targets {
-        let req = json!({
-            "op": "close",
-            "change": cid,
-            "reason": reason,
-            "expect": {"queued": false},
-        });
-        match center.answer(&req)? {
-            Ok(_) => {
-                out.closed.push(cid.clone());
-                theirs_receive::delete_staging_for_change(repo, remote_name, cid, None, staging)?;
-            }
-            Err(r) if r.code == "changed" => out.had_queued = true,
-            Err(r) => out
-                .errors
-                .push(format!("关闭改动 {} 失败：{}", short_id(cid), r.message)),
-        }
-    }
-    Ok(out)
-}
-
-/// 批量查中心哪些改动在本机已关闭（`theirs` 与 `status` 共用，避免重复实现）。
-pub fn find_closed_locally(
-    center: &mut CenterConn,
-    ids: &[String],
-    on_disk: bool,
-) -> Result<BTreeSet<String>> {
-    let mut closed = BTreeSet::new();
-    if ids.is_empty() {
-        return Ok(closed);
-    }
-    for item in center.changes_by_ids(ids, &[], on_disk)? {
-        if item["ok"] == true
-            && item["state"].as_str() == Some("closed")
-            && let Some(id) = item["id"].as_str()
-        {
-            closed.insert(id.to_string());
-        }
-    }
-    Ok(closed)
-}
-
 enum PeerWork {
     Unsupported,
     Forgotten,
@@ -123,16 +49,15 @@ pub struct TheirsInput<'a> {
     pub open_changes: &'a [Value],
     pub targets: &'a [(String, String)],
     pub all_accepted: &'a BTreeMap<String, String>,
-    pub timeout: Option<Duration>,
 }
 
-/// 按机器隔离处理本轮需要核对的对端机器：先把各台缺失版本合并成一次 `git fetch`，再逐台记入中心与关改动。
+/// 按机器隔离处理本轮需要核对的对端机器：用底座已拉到本机的对象，逐台记入中心与关改动。
 pub fn apply(
     repo: &Repo,
     center: &mut CenterConn,
     input: &TheirsInput<'_>,
     parsed_cache: &mut BTreeMap<String, ParsedManifest>,
-) -> std::result::Result<TheirsResult, SyncError> {
+) -> Result<TheirsResult> {
     let mut out = TheirsResult::default();
     let pctx = PeerApplyCtx {
         repo,
@@ -143,17 +68,6 @@ pub fn apply(
     };
 
     let planned = plan_peer_works(&pctx, center, input.targets, parsed_cache, &mut out)?;
-
-    let fetch_items: Vec<(&str, &str)> = planned
-        .iter()
-        .filter_map(|(_, _, w)| match w {
-            PeerWork::Active { to_receive, .. } => Some(to_receive),
-            _ => None,
-        })
-        .flatten()
-        .map(|item| (item.cid.as_str(), item.ver.as_str()))
-        .collect();
-    theirs_receive::fetch_missing_versions(repo, input.remote_name, &fetch_items, input.timeout)?;
 
     for (machine_id, acc_oid, work) in planned {
         let update = match work {
@@ -244,6 +158,7 @@ fn plan_peer_works<'a>(
         let work = match parsed {
             ParsedManifest::UnsupportedFormat { .. } => PeerWork::Unsupported,
             ParsedManifest::Forgotten(_) => PeerWork::Forgotten,
+            ParsedManifest::Active(m) if m.drafts_paused => continue,
             ParsedManifest::Active(m) => {
                 let to_receive = theirs_receive::collect_to_receive(pctx, center, &m)?;
                 PeerWork::Active {

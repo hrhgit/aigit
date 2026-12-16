@@ -2,13 +2,12 @@
 //!
 //! 1. 加：主干（只往后接）和新的版本引用。任何版本引用没进去就不换单、照实报错；
 //!    主干因非快进被拒不算错，转为落后或分叉。
-//! 2. 换单：带条件地换本机现状单（不先写本地 `refs/aigit/machines/<本机>`）。没换成不删任何引用；
+//! 2. 换单：带条件地换本机现状单。没换成不删任何引用；
 //!    遇 `StaleLease` 拉回交给统一判定函数。
 //! 3. 删：上一份在远端、新一份不需要的本机版本引用。删不掉不算本轮失败，由每日清扫补齐。
 
 use crate::config::Config;
 use crate::identity;
-use crate::manifest;
 use crate::own::{OwnPlan, PendingManifest};
 use crate::refs;
 use crate::remote::{self, FetchSpec, PushItemStatus, PushOp, RejectKind, map_push_rejection};
@@ -44,21 +43,31 @@ pub(crate) fn execute(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
     local_main: &str,
-    trunk_push: Option<TrunkPush>,
+    mut trunk_push: Option<TrunkPush>,
     own_plan: &OwnPlan,
     st: &mut State,
     respect_push_interval: bool,
 ) -> Result<Step5Outcome> {
+    if trunk_push.is_none() || ctx.cfg.check.is_none() {
+        st.check = None;
+    }
     if trunk_push.is_none() && !own_plan.has_push() {
         st.push_deferred = false;
         return Ok(Step5Outcome::default());
     }
     if should_defer(ctx.cfg, st, respect_push_interval, ctx.started_at) {
+        own_plan.advertise(ctx.repo)?;
         st.push_deferred = true;
         return Ok(Step5Outcome {
             deferred: true,
             ..Step5Outcome::default()
         });
+    }
+
+    crate::check::prepare(ctx, st, &mut trunk_push)?;
+    if trunk_push.is_none() && !own_plan.has_push() {
+        st.push_deferred = false;
+        return Ok(Step5Outcome::default());
     }
 
     // 只要真正准备发推送，就记下“上次试推时间”（哪怕被拒或失败，也防止常驻空转）。
@@ -68,7 +77,7 @@ pub(crate) fn execute(
     let mut out = Step5Outcome::default();
 
     // 1. 加：主干（领先或合并提交）+ 本机新版本引用；合并提交推成后立即 advance 本机主干。
-    step1_add(
+    if let Err(e) = step1_add(
         ctx,
         center,
         local_main,
@@ -76,7 +85,10 @@ pub(crate) fn execute(
         &own_plan.add_version_ops,
         st,
         &mut out,
-    )?;
+    ) {
+        own_plan.advertise(ctx.repo)?;
+        return Err(e);
+    }
 
     // 2. 换单：带条件替换本机现状单（同步写入第 1 步刚推进的主干与 synced_shared）。
     if let Some(pending) = own_plan.manifest.resolve_after_step1(
@@ -239,7 +251,7 @@ fn step2_replace_manifest(
     st: &mut State,
     out: &mut Step5Outcome,
 ) -> Result<()> {
-    let oid = manifest::write_active_commit(ctx.repo, &pending.manifest)?;
+    let oid = crate::own::advertise(ctx.repo, pending)?;
     let own_ref = refs::machine_ref(&ctx.main_info.machine);
     let op = PushOp::ReplaceWithLease {
         commit: oid.clone(),

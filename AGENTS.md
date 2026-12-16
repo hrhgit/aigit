@@ -7,8 +7,8 @@
 - `crates/aigit-core`：内核库。操作一个数据目录（`.git/aigit/`），不知道工作目录里的文件；库级集成测试在 `crates/aigit-core/tests`。
 - `crates/aigit`：命令行程序 `aigit`，以及工作目录这一边（记版本、并入主干），经固定边界和请求与内核来往（见 `docs/core/kernel-line.md`）。测试在 `crates/aigit/tests`，用真实的 `aigit` 程序在临时仓库里跑场景。
 - `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（工作区里现在有 `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`、`aigit-disk`、`aigit-graph`、`aigit-mergedriver`、`aigit-readfs`、`aigit-setup`、`aigit-test`、`aigit-web`；另有 `aigit-upstream`，已停用，不在工作区里，代码和文档留作材料）。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`），各自测试在自己的 `tests/` 下；加一个插件就在这里加一个目录，并加进工作区成员。各家宿主的插件包和安装说明放在 `aigit-agent/hosts/<家>/` 下。`aigit-plus/aigit-plugin-kit` 是插件共用的库（找仓库、调 git 和 aigit、内核请求客户端与流式封装、登记各插件点、跨平台原语、公共选项和出错格式），省得每个插件各抄一份；它不依赖内核和任何插件，只编进各插件，插件仍各自运行。
-- `aigit-pro/`：安装包 aigit-pro 的插件（多机），和 `aigit-plus/` 一样一个插件一个目录，用同一个共用库 `aigit-plugin-kit`。现在有 `aigit-multi`（多机同步程序，第 0–1 步底线已可用，第 2–4 步待做，见 `docs/multi/`）。
-- `formal/`：Lean 4 写的参考模型和证明（新内核的排队模型 `QueueV3`、多机协议模型 `Multi`、已停用多机同步留作参考的 `Upstream`，加上旧版服务器留下的 `Queue`/`Order`/`Parallel`），证明单独用 `formal/check.sh` 检查、不进 `cargo test`，`QueueV3` 生成的对照轨迹 `formal/queue-v3-golden.jsonl` 由默认级 `cargo test` 在真程序上逐步重放，说明在 `formal/README.md`。
+- `aigit-pro/`：安装包 aigit-pro 的插件（多机），和 `aigit-plus/` 一样一个插件一个目录，用同一个共用库 `aigit-plugin-kit`。现有 `aigit-multi`（主干和推拉）、`aigit-versions`（草稿）、`aigit-server`（自建远端）、`aigit-github`（GitHub）以及共用库 `aigit-multi-kit`，见 `docs/multi/`。
+- `formal/`：Lean 4 写的参考模型和证明（新内核的排队模型 `QueueV3`、多机协议模型 `Multi`、已停用多机同步留作参考的 `Upstream`，加上旧版服务器留下的 `Queue`/`Order`/`Parallel`），证明单独用 `formal/check.sh` 检查、不进 `cargo test`，`QueueV3` 和 `Multi` 生成的对照轨迹 `formal/queue-v3-golden.jsonl` 和 `formal/multi-golden.jsonl` 由默认级 `cargo test` 在真程序上逐步重放，说明在 `formal/README.md`。
 - `release/`：稳定版打包脚本（`package.sh`）和安装/升级/退回脚本（`install.sh`、`install.ps1`），说明见 `docs/release.md`。
 - `docs/`：设计文档，分层和代码对应：`core/` 是内核，`plugins/` 是插件接口，`plus/` 是 aigit-plus，`multi/` 是多机（aigit-pro 系列）的设计与使用文档。一篇讲一个主题，太长、讲了几件事就拆成一个目录，目录下的 `README.md` 讲总的。拆分、挪动文档时内容不改，验收测试的编号不变，代码和测试里引用的文档路径跟着改。
 - `worklog/`：开发过程的工作记录与代码行数记录。
@@ -21,6 +21,11 @@
 - 全量级测试（含重度压测、大批量差分、外部宿主冒烟与高用例数属性测试）：`AIGIT_TEST_LONG=1 cargo test`
 - 不用内置 git 库（纯 `git` 进程，可与以上各级组合）：`AIGIT_NO_LIB=1 cargo test` / `AIGIT_NO_LIB=1 AIGIT_TEST_LONG=1 cargo test`
 - 单个场景：`cargo test --test <文件名> <测试名>`（详见 `docs/core/testing.md`）
+
+## 开发顺序
+
+- **先做主流程，收尾时再讨论防护和兜底。** 开发中先实现并验证本次要求的功能。遇到漏洞、异常情况或边界风险，在任务记录里简记触发条件和可能后果，继续推进主流程，不顺手加防护或兜底代码。
+- **动手前停下来请负责人确认。** 本次任务的主流程跑通后，由主持方汇总各方记录，合并同类问题，说明建议做哪些、为什么、对性能和复杂度有什么影响。等负责人明确确认后，只实施确认过的项。拆分任务时，子任务完成不算整体收尾。
 
 ## 并行开发的验收
 

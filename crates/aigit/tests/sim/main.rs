@@ -10,6 +10,7 @@ mod common;
 mod faults;
 mod history;
 mod invariants;
+mod multi;
 mod ops;
 mod races;
 mod rng;

@@ -263,12 +263,14 @@ mod tests {
             site: site.into(),
             written: 100,
             seq: 10,
-            branch: Some("main".into()),
+            branch: "main".into(),
             main: "0000".into(),
             synced_shared: None,
             merge_rules: "1111".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),
+            drafts_paused: false,
+            facts: BTreeMap::new(),
         }
     }
 

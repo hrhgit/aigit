@@ -22,6 +22,30 @@ pub fn render(report: &Value) -> String {
     let now_secs = now();
     let mut lines = vec![render_headline(report, now_secs)];
     render_daemon_section(report, now_secs, &mut lines);
+    match report["notification"].as_str() {
+        Some("listening") => lines.push("通知连接已建立".into()),
+        Some("connecting") => lines.push("正在连接通知程序".into()),
+        Some("unavailable") => lines.push("没有通知，按轮询间隔同步".into()),
+        _ => {}
+    }
+    if let Some(sources) = report["sources"].as_object() {
+        for (name, source) in sources {
+            let count = source["selected"].as_array().map_or(0, Vec::len);
+            let detail = source["error"]
+                .as_str()
+                .map_or_else(|| format!("本轮采用 {count} 台机器的现状单"), String::from);
+            lines.push(format!("只拉来源 {name}：{detail}"));
+        }
+    }
+    if let Some(check) = report["check"].as_object()
+        && check["decision"] == "pending"
+    {
+        let commit = short_id(check["commit"].as_str().unwrap_or(""));
+        lines.push(format!(
+            "正在等提交 {commit} 的推前检查。{}",
+            check["detail"].as_str().unwrap_or("")
+        ));
+    }
     render_trunk_section(report, &mut lines);
     render_recent_yields_line(report, now_secs, &mut lines);
     render_machines_section(report, now_secs, &mut lines);
@@ -133,6 +157,9 @@ fn render_headline(report: &Value, now_secs: i64) -> String {
     if versions {
         let (active, forgotten) = count_status_machines(report);
         head.push(format_machine_counts(active, forgotten));
+        if report["drafts"] == false {
+            head.push("草稿同步已停用".to_string());
+        }
     }
     if paused {
         head.push("已停".to_string());
@@ -237,7 +264,7 @@ fn render_recent_yields_line(report: &Value, now_secs: i64, lines: &mut Vec<Stri
         ));
     } else {
         lines.push(format!(
-            "近期让路：落地 {landing}（{where_desc}）等 {} 次因冲突已撤下；git show {landing} 看最新原改动，各目录运行 aigit status 看全部",
+            "近期让路：落地 {landing}（{where_desc}）等 {} 次被成段撤下，其中可能含后续独立落地。此处最多列 10 次，git show {landing} 看原改动",
             yields.len()
         ));
     }
@@ -299,7 +326,7 @@ fn render_lists_and_alarms(report: &Value, lines: &mut Vec<String>) {
     if let Some(closed_here) = report["closed_here"].as_array()
         && !closed_here.is_empty()
     {
-        lines.push("本机已手动关闭、不再收新版本的别的机器的改动：".to_string());
+        lines.push("这些外机改动在本机已关闭，后续版本会跳过：".to_string());
         for c in closed_here {
             lines.push(format!(
                 "  - 改动 {}（机器 {}）",

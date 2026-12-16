@@ -1,0 +1,131 @@
+//! 普通外部程序只需本机登记、一个 blob 与 JSON 交接即可参加同步。
+mod common;
+
+use common::{Cluster, Machine, has_alarm};
+use serde_json::{Value, json};
+use std::fs;
+
+fn write_fact(m: &Machine, name: &str, body: &[u8]) -> String {
+    let file = m.inner.root.join("data");
+    fs::write(&file, body).unwrap();
+    let oid = m
+        .inner
+        .git(m.repo(), &["hash-object", "-w", file.to_str().unwrap()]);
+    m.inner.git(
+        m.repo(),
+        &["update-ref", &format!("refs/aigit/facts/{name}"), &oid],
+    );
+    oid
+}
+
+fn receiver(m: &Machine, name: &str, protocol: u32) {
+    let bin = m.inner.bin_dir.join(format!("aigit-{name}"));
+    let reply = json!({"protocol":protocol,"op":"receive","ok":true,"result":{}});
+    m.inner.write_exec(
+        &bin,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+test "$1" = "multi-facts"
+test "$2" = "--json"
+cat > "$0.input"
+printf '%s\n' '{reply}'
+"#
+        ),
+    );
+}
+
+fn read(m: &Machine, name: &str) -> Value {
+    let path = m.inner.bin_dir.join(format!("aigit-{name}.input"));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn local_capabilities_select_the_recipient_and_one_bad_reply_does_not_hide_the_other() {
+    let c = Cluster::new("fact-capabilities", &["publisher", "reader"]);
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    for name in ["first", "second", "private"] {
+        a.config(&format!("aigit-multi.fact.{name}"), "v1:publish");
+        write_fact(a, name, name.as_bytes());
+    }
+    let oid = write_fact(a, "second", b"evidence\n");
+    let unused = write_fact(a, "undeclared", b"draft\n");
+    a.run_once_ok();
+    let sheet = c.remote_manifest_json(&a.machine_id());
+    assert_eq!(sheet["facts"]["second"], oid);
+    assert!(sheet["facts"]["undeclared"].is_null());
+    receiver(b, "private", 1);
+    receiver(b, "first", 2);
+    receiver(b, "second", 1);
+    b.config("aigit-multi.fact.first", "v1:receive");
+    b.config("aigit-multi.fact.second", "v1:both");
+    let bad = b.run_once();
+    assert_eq!(bad.json["error"], "fact_plugin", "{bad:?}");
+    assert!(has_alarm(&b.status_json(), "fact_plugin"));
+    assert!(!b.inner.bin_dir.join("aigit-private.input").exists());
+    let request = read(b, "second");
+    assert_eq!(
+        request,
+        json!({"protocol":1,"op":"receive","machine":b.machine_id(),
+        "main":b.main_commit(),"sources":{(a.machine_id()):oid}})
+    );
+    assert_eq!(
+        b.inner.git(b.repo(), &["cat-file", "blob", &oid]),
+        "evidence"
+    );
+    assert_ne!(
+        b.inner.git_try(b.repo(), &["cat-file", "-e", &unused]).code,
+        0
+    );
+    receiver(b, "first", 1);
+    b.run_once_ok();
+    assert!(!has_alarm(&b.status_json(), "fact_plugin"));
+    assert_eq!(
+        read(b, "first")["sources"][&a.machine_id()],
+        sheet["facts"]["first"]
+    );
+    a.config_unset("aigit-multi.fact.second");
+    a.run_once_ok();
+    b.run_once_ok();
+    assert_eq!(read(b, "second")["sources"], json!({}));
+    c.stop_and_assert_clean();
+}
+
+#[test]
+fn missing_or_incompatible_version_providers_are_reported_before_install() {
+    let c = Cluster::new("fact-protocol", &["a"]);
+    let m = &c.machines[0];
+    let before = c.remote_refs();
+    for (key, option, code) in [
+        ("aigit-multi.fact.extra", "v2:both", "protocol"),
+        ("aigit-multi.drafts", "v1:missing", "plugin_not_found"),
+        ("aigit-multi.check", "v2:example", "protocol"),
+    ] {
+        m.config(key, option);
+        let result = m.multi(&["install", "origin", "--json"]);
+        assert_eq!(result.json["error"], code, "{result:?}");
+        m.config_unset(key);
+        assert!(!m.status_json()["installed"].as_bool().unwrap());
+        assert_eq!(before, c.remote_refs());
+    }
+    m.config("aigit-multi.drafts", "v1:custom");
+    m.inner.write_exec(
+        m.inner.bin_dir.join("aigit-custom"),
+        r#"#!/bin/sh
+cat > "$0.input"
+printf '%s\n' '{"protocol":1,"ok":true,"op":"offer","result":{"changes":{},"landed":{}}}'
+"#,
+    );
+    m.install_origin();
+    assert_eq!(read(m, "custom")["op"], "offer");
+    assert_eq!(read(m, "custom")["machine"], m.machine_id());
+    let result = m.multi(&["uninstall", "--json"]);
+    assert_eq!(result.code, 0, "{result:?}");
+    assert_eq!(
+        m.inner.git(m.repo(), &["config", "aigit-multi.drafts"]),
+        "v1:custom"
+    );
+    c.stop_and_assert_clean();
+}

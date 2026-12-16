@@ -43,6 +43,8 @@ pub struct RunReport {
     pub ok: bool,
     pub skipped: bool,
     pub notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<crate::shared::SharedStatus>,
     pub commit: Option<String>,
     pub passed: bool,
     pub units: Vec<UnitSummary>,
@@ -153,6 +155,7 @@ pub fn test_commit(
     )?;
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
     commit_round(db, &round, main_commit, gone_cutoff)?;
+    crate::shared::publish(repo, db, config, main_commit, &round)?;
     let note = flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
 
@@ -188,6 +191,7 @@ fn finish_report(
     Ok(RunReport {
         ok: true,
         skipped: false,
+        shared: None,
         notice,
         commit: Some(main_commit.to_string()),
         passed,

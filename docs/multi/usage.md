@@ -1,12 +1,12 @@
 # 上手、命令、配置、状态和警报
 
-这一篇记 `aigit-multi`（插件名 `multi`，代码在 `aigit-pro/aigit-multi/`）当前的命令、配置、状态和警报；还没做的项在表里标明“还没做”。
+`aigit-multi` 负责主干和传输。需要共享草稿、共用主干测试或配置远端检查时，可分别接入 [版本](versions.md)、[测试](facts.md)、[自建远端](server.md) 和 [GitHub](github.md)。
 
 ## 上手：每件事一条命令
 
 装 aigit 时用带 `aigit-multi` 的包（`release/package.sh --with-multi`，支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后即可直接用，升级和退回时随 `current` 一起切换。升级后同步程序下一轮自己换成新版本，不用手工停。
 
-两台机器上手各一条命令（远端用 GitHub 私有仓库，或服务器上的空裸仓库，上面不装 aigit）：
+两台机器可从一个空的专用裸仓库开始。下面用两台都能访问的路径演示，远程机器可换成 SSH 地址。
 
 ```sh
 # 远端建空裸仓库（须带 --initial-branch=main，否则默认 HEAD 指向 master）：
@@ -16,19 +16,26 @@ git init --bare --initial-branch=main /srv/demo.git
 aigit setup --remote /srv/demo.git --machine-name laptop
 
 # 机器 2（克隆后一条命令配齐中心、插件、机器名与多机同步）：
-git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine-name desktop
+git clone /srv/demo.git demo
+cd demo
+aigit setup --remote origin --machine-name desktop
 ```
 
 两台都通过 `aigit setup` 接入，本机插件（含 `aigit-mergedriver`）自动装成一致，合并规则指纹自然对齐。机器名存在本仓库 `aigit.machineName`（不传 `--machine-name` 时沿用已有配置或默认主机名），随时可用 `git config aigit.machineName <名字>` 修改（详见 `../core/names.md`）。
 
-| 要做的事 | 命令 | 状态 |
-|---|---|---|
-| 新仓库或新机器一条命令配好并接上远端 | `aigit setup --remote <远端或地址> [--machine-name <名>]` | 已做 |
-| 把一个已经在用 aigit 的仓库接上远端 | `aigit multi install <远端>` | 已做 |
-| 只共用主干，在做的内容不上远端 | `aigit multi install <远端> --main-only`（`plugins.md`） | 已做 |
-| 退出 | `aigit multi uninstall` | 已做 |
-| 放远端的地方 | 没有命令：GitHub 建私有仓库，或服务器上 `git init --bare --initial-branch=main`（不带的话 `HEAD` 指向 `master`，别的机器 `git clone` 下来是空的 `master`），上面不装 aigit | — |
-| 系统服务 / 通知程序 | `install --service`、`aigit-multi wait` | 还没做 |
+## 选模式
+
+| 接入命令示例 | 效果 |
+|---|---|
+| `aigit setup --remote origin --main-only` | 仅推送主干，适合只允许主分支的远端 |
+| `aigit setup --remote origin --no-drafts` | 共用主干、现状单和已登记的事实，例如测试结论 |
+| `aigit setup --remote origin --drafts` | 还会共享未落地版本和工作目录信息，能提前发现冲突 |
+| `aigit multi install origin --notify --also laptop --service` | 已有中心接入，监听变化，增设只拉来源，登录时启动 |
+| `aigit multi install origin -n` | 预演，输出计划和机器信息 |
+
+普通远端初次安装默认共享草稿，`setup --remote` 和 `multi install` 重跑时沿用原选择。切换模式请明确给出一个模式选项。`--main-only` 限制以后的收发，早先已推到远端的引用仍然存在。需要清掉原来的草稿与现状单时，在仍启用现状单时先 `multi uninstall`，再按所需模式接入。启用 `--also` 和推前候选检查需要现状单。
+
+`--also` 可重复指定，先用 `git remote add` 登记对应远端。通知失败时回到轮询。`--service` 登记到当前用户的 Linux systemd、macOS LaunchAgents 或 Windows 登录计划任务，按仓库区分。暂停期间登录也保持暂停，卸载时一并撤掉。服务管理器报错时按提示修正后重跑。也可以只用默认的后台进程。
 
 `aigit multi install <远端>` 里的 `<远端>` 是 git 远端名（传 URL 且未配置该远端时报 `usage`）。按五步执行，报错均带步骤号并停在当步，不悄悄降级；重跑幂等补齐；`--dry-run` 不写任何引用或配置，JSON 带 `changed: false`：
 
@@ -48,27 +55,30 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 
 | 命令 | 做什么 | 状态 |
 |---|---|---|
-| `aigit multi install <远端> [--dry-run] [--moved] [--main-only]` | 接上远端并写 `aigit-multi.remote`，登记 `aigit.onEvent` 和 `aigit.status`，跑第一轮并拉起后台常驻（`--service` 还没做） | 已做 |
-| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 登记，再持 `round.lock` 注销并清扫远端引用、清掉 `aigit-multi.remote` 等配置并删整个 `multi/` 目录；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
+| `aigit multi install <远端> [--dry-run] [--moved] [--main-only]`（完整模式选项见上表） | 接上远端并写 `aigit-multi.remote`，登记 `aigit.onEvent` 和 `aigit.status`，跑第一轮并拉起后台常驻。需要服务时加 `--service` | 已做 |
+| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 登记，再持 `round.lock` 注销并清扫所管理的远端引用、清掉 `aigit-multi.remote` 等配置和 `multi/` 目录。独立的子插件登记由各家管理；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
 | `aigit multi stop [--json]` | 写本机 `aigit-multi.paused=true`，等常驻正常放锁退出后返回（保留配置与远端身份，可重跑） | 已做 |
 | `aigit multi start [--json]` | 清掉 `aigit-multi.paused` 并启动后台常驻，下一轮照常补齐停着期间两边内容（可重跑） | 已做 |
 | `aigit multi run [--once [--json]]` | 同步程序。前台跑时在标准错误先印远端、问远端间隔和 Ctrl-C 退出提示；已有常驻在跑时说“同步程序已在运行（PID n）”并退出 0。`--once` 等 `round.lock`（最多 30 秒）自己跑一轮，不因常驻在跑就跳过；常驻模式不收 `--json` | 已做 |
 | `aigit multi status [--json]` | 全的状态（不碰远端、不写插件文件；问中心走 `aigit request`，和任何 `aigit` 命令一样会顺带向已登记插件投递欠着的事件） | 已做 |
 | `aigit multi forget <机器> [--json]` | 持 `round.lock` 注销一台对端机器（排除本机同名），换已注销单并删/清扫其远端引用、关本机手里它的改动；重跑也会补扫残留引用 | 已做 |
-| `aigit-multi wait <仓库>` | 服务器通知程序（`server.md`、`plugins.md`） | 还没做 |
+| `aigit-multi wait <仓库> [--once]` | 监听分支、现状单和事实变化，输出 v1 JSON 行（`server.md`） | 已做 |
 
 ## 同步程序、两把锁与 `multi/` 目录
 
 - **两把锁**：`<数据目录>/multi/daemon.lock`（同时只跑一个常驻，活着就拿着）；`<数据目录>/multi/round.lock`（跑一轮、`forget`、`uninstall`、`install` 写阶段拿，最多等 30 秒，等不到报 `busy`）。
 - **拉起（`on-event`）**：读完标准输入，探测 `daemon.lock`；已在跑时立即退出（0 个 git 进程）；未停用（`aigit-multi.paused` 不为 `true`）且没人拿锁即脱开拉起后台 `aigit-multi run`。被事件拉起的 `run` 若见 `daemon.lock` 正被拿着，等 1 秒再看一次，仍被拿着才退出。
-- **常驻循环**：只有一处算“下次何时醒”，间隔不低于 `pollInterval`，任何出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；默认 `idleExit = 0` 不因闲着退出，设非 0 时有出错或欠推（`push_deferred`）也不退；每轮醒来比对启动时的程序文件（保留 `current` 软链/联接路径，先用文件身份+长度+修改时间快判，有变再算 FNV-1a-64 内容摘要），已换成新版本就记日志放锁退出、下一次事件拉起新程序（读不到文件时不退出）；找本机 `aigit` 优先用 `AIGIT_EXE`，其次同目录，最后查 `PATH`；起中心流失败时同一原因记一次日志、写入 `last_round`（错码 `center`）并出 `center` 警报；轮询中心用 `AIGIT_NO_RUNNER=1` 只读流，每轮独立开流、跑完即关，不留僵尸子进程；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；发现不再登记、`aigit-multi.remote` 没了或 `aigit-multi.paused=true` 即正常放锁退出。
+- **常驻循环**：只有一处算“下次何时醒”，正常轮询按 `pollInterval`，本机事件与远端通知可以提前唤醒。连接正常每分钟核对一次，欠推时按节流间隔再试。出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；默认 `idleExit = 0` 不因闲着退出，设非 0 时有出错或欠推（`push_deferred`）也不退；每轮醒来比对启动时的程序文件（保留 `current` 软链/联接路径，先用文件身份+长度+修改时间快判，有变再算 FNV-1a-64 内容摘要），已换成新版本就记日志放锁退出、下一次事件拉起新程序（读不到文件时不退出）；找本机 `aigit` 优先用 `AIGIT_EXE`，其次同目录，最后查 `PATH`；起中心流失败时同一原因记一次日志、写入 `last_round`（错码 `center`）并出 `center` 警报；轮询中心用 `AIGIT_NO_RUNNER=1` 只读流，每轮独立开流、跑完即关，不留僵尸子进程；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；发现不再登记、`aigit-multi.remote` 没了或 `aigit-multi.paused=true` 即正常放锁退出。
 - **`<数据目录>/multi/` 目录**（`uninstall` 全删）：`daemon.lock`、`round.lock`、`state.json`、`daemon.log`（超过 1 MiB 原地截掉前半）。
 
-`state.json` 保存 14 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
+`state.json` 保存运行记录，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
 
 | 字段 | 记什么 | 丢了会怎样 |
 |---|---|---|
 | `fingerprint` | 上一完整轮开头的输入指纹（事件序号、主干、合并规则、机器名、位置 `site`、配置、`ls-remote`） | 下一轮多做一次完整核对，结果不变 |
+| `machine_counts` | 活跃和已注销的机器数，只在指纹命中时复用 | 重算一次 |
+| `sources`、`notification` | 只拉来源与通知连接的状态 | 下一轮更新 |
+| `check` | 待推提交、候选分支、检查进度、说明和时间 | 根据远端候选分支重新核对 |
 | `last_round` | 上一轮远端、时间、耗时、成败、错误码/说明、`peer_errors` 及该轮结束时的主干快照（`shared_main`、`synced_shared`） | `status` 暂不显示上一轮记录与瞬时远端错，下一轮重新记上 |
 | `offline_since` | 按远端记下连续离线起点时间 | `status` 暂不显示离线起点，下一轮离线重新记上 |
 | `applied` | 每台对端机器上次用过的现状单 OID、当时本机主干、是否用完整 | 下一轮对各台重核一次（`publish`/`close` 均幂等） |
@@ -91,7 +101,7 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 |---|---|---|---|
 | `aigit-multi.remote` | 定先后的远端（git 远端名） | `install` 写 | 已做 |
 | `aigit-multi.paused` | 是否停用同步（`stop` 写 `true`，`start` 清除）；停着时事件不拉起常驻且不出未运行警报 | `false` | 已做 |
-| `aigit-multi.versions` | 是否同步在做的版本；`false` 时远端只有 `main` | `true`（`--main-only` 写 `false`） | 已做 |
+| `aigit-multi.versions` | 是否启用现状单，`false` 时只同步主干 | `true`（`--main-only` 写 `false`） | 已做 |
 | `aigit-multi.pollInterval` | 无通知时隔几秒问一次远端 | `5` | 已做 |
 | `aigit-multi.pushInterval` | 两次试推之间至少隔几秒 | `2`（`github.com` 写 `30`） | 已做 |
 | `aigit-multi.idleExit` | 本机多少秒无事件自动退出（有错或欠推时不退）；`0` 不退 | `0` | 已做 |
@@ -99,7 +109,13 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 | `aigit-multi.staleDays` | 机器多少天没来标 `stale: true`；`0` 关闭标记 | `30` | 已做 |
 | `aigit-multi.alarmAfter` | 远端连得上时，本机落地多少秒还没进共有主干才报 `not_shared`；`0` 关闭 | `600` | 已做 |
 | `aigit-multi.remoteTimeout` | 单条远端 git 命令的时限（秒），超时强杀整棵进程树并记 `timeout`；`0` 不限 | `120` | 已做 |
-| `aigit-multi.also` | 只拉来源（不止一个远端） | 无 | 还没做 |
+| `aigit-multi.also` | 只拉的远端名，可多值 | 无 | 已做 |
+| `aigit-multi.notify` | 启用变化通知 | `false` | 已做 |
+| `aigit-multi.waitCommand` | 自定义等待命令，每条连接通过 `AIGIT_MULTI_REMOTE` 标明远端 | 无 | 已做 |
+| `aigit-multi.service` | 登录服务的登记标记，由安装和卸载命令维护 | 无 | 已做 |
+| `aigit-multi.drafts` | 版本提供方，`off` 停用 | `v1:versions` | 已做 |
+| `aigit-multi.fact.<名字>` | `v1:publish`、`v1:receive` 或 `v1:both` | 无 | 已做 |
+| `aigit-multi.check` | 共有主干推前检查，`v1:<名字>` 或 `off` | 无 | 已做 |
 
 ## 状态与 `--json`
 
@@ -108,12 +124,14 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 ```json
 {"ok": true, "installed": true, "paused": false, "remote": "origin", "versions": true, "running": true,
  "version": "aigit-multi 0.3.0 (…)", "daemon_version": "aigit-multi 0.3.0 (…)", "daemon_outdated": false,
+ "drafts": true, "service": false, "sources": {}, "notification": "listening", "check": null,
  "last_round": {"at": 0, "ms": 0, "ok": true, "error_code": null, "error": null},
  "current_round": null,
  "offline_since": null,
  "trunk": {"local": "<提交>", "shared": "<提交或 null>", "synced_shared": "<提交或 null>",
            "relation": "same", "unshared_landings": 0, "pending_yield_rollbacks": []},
  "machines": [{"machine": "…", "name": "…", "site": "…", "branch": "main", "self": false, "written": 0, "seq": 0,
+               "main": "…", "synced_shared": "…", "drafts": true, "facts": ["test"],
                "changes": 0, "stale": false, "forgotten": false, "missing_on_remote": false}],
  "waiting": [{"change": "…", "machine": "…", "commit": "…", "base": "…"}],
  "closed_here": [{"change": "…", "machine": "…"}],
@@ -133,6 +151,8 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 | `not_running` | 已接上远端、未停用（`paused=false`）且常驻同步程序没在跑 | 运行 `aigit multi start` | 已做 |
 | `auth` | 远端拒绝（无权限、只读、主机密钥不对、仓库不存在等） | 修好权限或认证 | 已做 |
 | `refs_refused` | 连接和其它引用正常，仅 `refs/aigit/*` 被拒 | 换远端或改用 `--main-only` | 已做 |
+| `gate` | 服务器接收检查拒绝或候选检查失败 | 按说明继续修正或撤回，再同步 | 已做 |
+| `fact_plugin` | 已登记的子插件无法给出结果 | 核对程序、登记和插件状态 | 已做 |
 | `remote_error` | 其它未归类远端错误（原样带 git 报错） | 按报错排查远端 | 已做 |
 | `duplicate_machine` | 另一处用同一机器号 | 拷贝则重 `aigit init`；搬家则 `install --moved` | 已做 |
 | `forgotten` | 本机已被注销 | 重跑 `aigit multi install <远端>` 接回 | 已做 |
@@ -149,33 +169,4 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 
 不报警的：断网与远端命令超时（均写 `offline_since`，`last_round.error_code` 记 `offline` 或 `timeout`）、主干因别人先推被拒（落后/分叉）、`waiting`、`stale`。
 
-## 经 ssh 的远端
-
-经 SSH 连远端时，未开复用前每条远端 git 命令都要单独握手（实测可达 4–5 秒）；另外 `ServerAliveInterval` 只在登录完成后生效，握手中途被网络丢掉的连接它管不到，需同时配 `ConnectTimeout`（以及 `aigit-multi.remoteTimeout` 兜底）。
-
-建议在 `~/.ssh/config` 给远端主机加上：
-
-```sshconfig
-Host your-git-host
-    ConnectTimeout 15
-    ServerAliveInterval 15
-    ServerAliveCountMax 3
-    # 以下三行仅 Linux / macOS：复用连接，一轮只握手一次
-    ControlMaster auto
-    ControlPath ~/.ssh/cm-%C
-    ControlPersist 10m
-```
-
-**Windows 注意**：Windows 自带的 OpenSSH 不支持 `ControlMaster` 复用连接，不要写上述三行 `Control*` 配置（仍建议保留 `ConnectTimeout` 与 `ServerAliveInterval`）。
-
-同一轮里能合并的 `fetch` 已合并，当前各场景执行的远端 git 命令次数（未开连接复用时即 SSH 连接数）：
-
-| 场景 | 远端命令次数与序列 |
-|---|---|
-| 空转一轮 | 1：`ls-remote` |
-| 拿到一次落地的一轮 | 3：`ls-remote`、`fetch`、`push` |
-| 推一次版本的一轮（新变动 v1 / 更新 v1→v2） | 3：`ls-remote`、`push`、`push` / 4：`ls-remote`、`push`、`push`、`push` |
-| 推一次落地的一轮 | 3：`ls-remote`、`push`、`push` |
-| 收 1 台或 2 台对端新版（无主干变化） | 3：`ls-remote`、`fetch`、`fetch` |
-| 收 2 台对端新版 + 1 次落地 | 4：`ls-remote`、`fetch`、`push`、`fetch` |
-| 首次 `install`（第 1 台 / 第 2 台，已有克隆） | 3：`ls-remote`、`push`、`ls-remote` / 4：`ls-remote`、`fetch`、`push`、`ls-remote` |
+SSH 的连接设置与各场景远端命令次数见 [经 SSH 的远端](ssh.md)。

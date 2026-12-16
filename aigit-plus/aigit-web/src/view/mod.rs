@@ -57,6 +57,10 @@ pub fn build(raw: &Raw, now: i64) -> Value {
         "ok": true,
         "time": now,
         "machines": machines,
+        "sync": ctx.plugin("multi").map(|m|json!({
+            "remote":m["remote"],"shared":m["trunk"]["shared"],"relation":m["trunk"]["relation"],
+            "running":m["running"],"paused":m["paused"],"offline_since":m["offline_since"],"notification":m["notification"]
+        })),
         "conflicts": conflicts,
         "crosscheck": dirs::crosscheck(&ctx),
         "main": main,

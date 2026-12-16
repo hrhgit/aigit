@@ -96,6 +96,45 @@ fn scenario1_main_only_advances_when_behind() {
     assert_eq!(b.status_json()["trunk"]["synced_shared"], alpha_main);
 }
 
+/// 分支先经 git pull 拿到他机落地，保留原提交，等正常的共享主干推进。
+#[test]
+fn git_pull_then_sync_preserves_the_shared_landing_and_clears_the_alarm() {
+    let c = Cluster::new("pull-shared", &["alpha", "beta"]);
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    let before = b.main_commit();
+    let work = a.connect("work");
+    a.write(&work, "pulled.txt", "remote\n");
+    a.land(&work);
+    a.run_once_ok();
+    let shared = a.main_commit();
+    b.inner
+        .git(b.repo(), &["pull", "--ff-only", "origin", "main"]);
+    let inspect = || {
+        let result = b
+            .inner
+            .aigit_plain(b.repo(), &["ls"], &[("AIGIT_NO_RUNNER", "1")], None);
+        assert_eq!(result.code, 0, "{result:?}");
+        b.request(&serde_json::json!({"op":"main"}))
+    };
+    let pending = inspect();
+    assert_eq!(pending["main"], before, "{pending}");
+    assert_eq!(pending["mirror"]["at"], shared, "{pending}");
+    assert_eq!(pending["mirror"]["reason"], "landing_outside");
+    let why = pending["mirror"]["why"].as_str().unwrap();
+    assert!(
+        why.contains(&shared[..8]) && why.contains("共有主干"),
+        "{why}"
+    );
+    assert!(!why.contains("改掉提交说明"), "{why}");
+    b.run_once_ok();
+    let caught_up = inspect();
+    assert_eq!(caught_up["main"], shared);
+    assert_eq!(caught_up["mirror"]["state"], "level", "{caught_up}");
+    assert_eq!(b.inner.git(b.repo(), &["rev-parse", "HEAD"]), shared);
+}
+
 /// 场景 2：甲乙各落一个不冲突的，几轮后两台主干是同一个提交、第一父线上是甲的落地与并入、
 /// 两边落地都在；之后两台不动再跑几轮不再产生新合并提交（收敛）。
 #[test]

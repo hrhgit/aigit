@@ -7,7 +7,8 @@
 //!   third time an alarm. More files in conflict make it a new conflict,
 //!   counted and said from the start.
 //! - With another change not landed yet: a note hung on the files both
-//!   change, only for the side that started later.
+//!   change. Within a center tell the later starter, across centers use the
+//!   same stable ordering of change IDs on both sides.
 
 use super::delivery::note::{CORE, MAIN, Note, PerFile};
 use super::peer::{self, InspectResult, PeerMeta};
@@ -157,14 +158,19 @@ pub fn peers(
         let key = peer::key_for(&p.with);
         let existing = state.note(CORE, &key).is_some();
         let touched = p.paths.iter().any(|path| files.contains(path));
-        if !existing && (!touched || !started_later(state, &own, &p.with)) {
+        let peer = by_id.get(&p.with);
+        let remote = peer
+            .and_then(|ch| ch["dir"]["machine"].as_str())
+            .zip(snap.machine.as_deref())
+            .is_some_and(|(other, local)| !other.is_empty() && other != local);
+        if !existing && (!touched || !notify_side(state, &own, &p.with, remote)) {
             continue;
         }
         if let InspectResult::Visible(meta) = peer::inspect(
             place,
             my_head.as_deref(),
             &p.with,
-            by_id.get(&p.with),
+            peer,
             at,
             &mut alarm_after,
         ) {
@@ -198,13 +204,8 @@ fn peer_query_ids<'a>(
         if !existing && !touched {
             continue;
         }
-        if !existing
-            && state.repo.opened.contains_key(own)
-            && state.repo.opened.contains_key(&p.with)
-            && !started_later(state, own, &p.with)
-        {
-            continue;
-        }
+        // A lower local opened_seq can just mean that the peer arrived
+        // over the network. Query its directory before choosing a side.
         if !state.repo.opened.contains_key(own) {
             need_own = true;
         }
@@ -244,9 +245,12 @@ fn put_peer_notes(state: &mut DirState, active_notes: Vec<(String, Vec<String>, 
     }
 }
 
-/// This change started after the other one. Unknown order: say it did, so
-/// that someone is told.
-fn started_later(state: &DirState, own: &str, other: &str) -> bool {
+/// Local event sequences only order work started at the same center.
+/// A remote change can arrive as its latest version, with no first version.
+fn notify_side(state: &DirState, own: &str, other: &str, remote: bool) -> bool {
+    if remote {
+        return own > other;
+    }
     match (state.repo.opened.get(own), state.repo.opened.get(other)) {
         (Some(a), Some(b)) => a > b,
         _ => true,

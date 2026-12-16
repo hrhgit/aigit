@@ -39,6 +39,9 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
 }
 .card h2 .n { color: var(--muted); font-weight: normal; }
 .body { padding: 8px 12px; overflow-x: auto; }
+.sync-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; padding: 4px 0 8px; border-bottom: 1px solid var(--line); }
+.machine { overflow-wrap: anywhere; }
+.machine .muted + .muted { margin-left: 8px; }
 .empty { color: var(--muted); padding: 4px 0; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 4px 8px 4px 0; vertical-align: top; border-bottom: 1px solid var(--line); }

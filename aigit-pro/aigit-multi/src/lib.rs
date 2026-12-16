@@ -4,22 +4,21 @@
 
 pub mod alarms;
 pub mod branch_check;
-mod center;
+pub mod check;
 pub mod config;
 pub mod control;
 pub mod daemon;
 mod daemon_support;
 pub mod events;
+pub mod facts;
 pub mod forget;
 pub mod identity;
 pub mod install;
 mod install_report;
-pub mod landed;
-pub mod manifest;
+pub mod notify;
 pub mod own;
 pub mod peer_sync;
 pub mod recent_yields;
-pub mod refs;
 pub mod remote;
 mod remote_fault;
 pub mod remote_parse;
@@ -27,24 +26,26 @@ pub mod round;
 mod round_fetch;
 mod round_outcome;
 pub mod round_push;
+mod service;
+mod sources;
 pub mod state;
 pub mod status;
 mod status_render;
 pub mod sweep;
-pub mod theirs;
-pub mod theirs_receive;
 pub mod trunk;
 pub mod trunk_segment;
 pub mod uninstall;
+mod versions;
 pub mod yield_msg;
 
+pub use aigit_multi_kit::{
+    CenterConn, MANIFEST_FORMAT, MainInfo, change_owner, is_own_change, landed, manifest, refs,
+};
 pub use aigit_plugin_kit::aigit::Point;
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::{Git, normalize_repo_path};
 use aigit_plugin_kit::platform;
 pub use aigit_plugin_kit::{Error, Result, err, format_age, format_duration, now, short_id};
-pub use center::{CenterConn, MainInfo};
-use serde_json::Value;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -58,10 +59,6 @@ pub fn current_version() -> String {
         .text()
 }
 
-/// 现状单格式号。
-pub const MANIFEST_FORMAT: u32 = 1;
-
-/// `round.lock` 的最长等待时间（秒）。
 pub const ROUND_LOCK_WAIT_SECS: u64 = 30;
 
 /// `install` / `uninstall` 登记的钩子点清单。
@@ -76,21 +73,6 @@ pub const SUBSCRIBED_EVENTS: &[&str] = &[
     "reverted",
     "main_advanced",
 ];
-
-/// 一个改动归哪台机器：全包唯一一处归属判定，只看中心返回的 `dir.machine`
-/// （`dir` 为 `null`、缺少 `machine`、空串或等于本机机器号都归本机；别的号归那台机器）。
-/// 从不查看提交上的 `Aigit-Machine`。
-pub fn change_owner<'a>(ch: &'a Value, self_machine: &'a str) -> &'a str {
-    match ch["dir"]["machine"].as_str() {
-        None | Some("") => self_machine,
-        Some(m) => m,
-    }
-}
-
-/// 判断中心返回的改动是否归本机。
-pub fn is_own_change(ch: &Value, self_machine: &str) -> bool {
-    change_owner(ch, self_machine) == self_machine
-}
 
 /// 拿 `round.lock`（最多等 30 秒，拿不到显式报 `busy`）。
 pub fn acquire_round_lock(repo: &Repo) -> Result<FileLock> {

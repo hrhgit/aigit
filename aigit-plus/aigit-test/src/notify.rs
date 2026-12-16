@@ -130,21 +130,30 @@ fn preview_names(tests: &[String]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirMiss {
     pub reason: &'static str,
-    /// Known path from `aigit show --json` (e.g. for `dir_remote` or `dir_gone`), if any.
+    /// The landing can arrive on main before the corresponding draft (or without one).
+    pub unseen: bool,
+    /// Known path reported by the local center, if any.
     pub path: Option<String>,
+}
+
+impl DirMiss {
+    pub(crate) fn belongs_elsewhere(&self, config: &crate::config::Config) -> bool {
+        config.runner.is_some() && (self.reason == "dir_remote" || self.unseen)
+    }
 }
 
 /// Local working directory of `change` from `aigit show --json`.
 /// Returns `Err(DirMiss)` for `dir_gone`, `dir_remote`, or `dir_unknown`.
 pub fn dir_of(repo: &Repo, change: &str) -> Result<String, DirMiss> {
-    let shown = aigit::json(&repo.common_dir, &["show", change, "--json"]).filter(|(ok, _)| *ok);
-    let dir = shown
-        .as_ref()
-        .map_or(&serde_json::Value::Null, |(_, shown)| &shown["dir"]);
+    let response =
+        aigit_plugin_kit::center::changes(&repo.common_dir, &[change], false).unwrap_or_default();
+    let entry = &response["changes"][0];
+    let dir = &entry["dir"];
     match aigit::parse_change_dir(dir) {
         Ok(path) => Ok(path),
         Err(reason) => Err(DirMiss {
             reason,
+            unseen: entry["error"] == "not_found",
             path: dir["path"].as_str().map(str::to_string),
         }),
     }

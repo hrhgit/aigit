@@ -36,7 +36,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     #[command(about = install_about())]
-    Install,
+    Install {
+        /// 共享主干结论。self 在本机测，完整机器号指定运行机，local 恢复各自测
+        #[arg(long)]
+        runner: Option<String>,
+        /// 共享测试环境名称，默认操作系统和架构
+        #[arg(long, requires = "runner")]
+        environment: Option<String>,
+    },
+    #[command(hide = true)]
+    MultiFacts,
     #[command(about = uninstall_about())]
     Uninstall,
     /// 查看测试状态、待测落地、已知失败和警报
@@ -79,11 +88,42 @@ fn dispatch(cli: &Cli) -> Result<i32> {
 
     // What to say: as JSON, as text, and the exit code.
     let (said, text, code) = match &cli.cmd {
-        Cmd::Install | Cmd::Uninstall => {
-            let install = matches!(cli.cmd, Cmd::Install);
-            let said = repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
+        Cmd::MultiFacts => {
+            let request = serde_json::from_reader(std::io::stdin().lock())?;
+            let reply = aigit_test::shared::receive(&repo, request)?;
+            (reply.to_string(), reply.to_string(), 0)
+        }
+        Cmd::Install { .. } | Cmd::Uninstall => {
+            let install = matches!(cli.cmd, Cmd::Install { .. });
+            let sharing = match &cli.cmd {
+                Cmd::Install {
+                    runner: Some(runner),
+                    environment,
+                } => Some((runner.as_str(), environment.as_deref())),
+                Cmd::Uninstall => Some(("local", None)),
+                _ => None,
+            };
+            let changed = sharing
+                .map(|(runner, environment)| {
+                    aigit_test::shared::configure(&repo, runner, environment)
+                })
+                .transpose()?
+                .unwrap_or(false);
+            let mut said =
+                repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
+            if let Some((runner, _)) = sharing {
+                said["changed"] = serde_json::json!(changed || said["changed"] == true);
+                said["runner"] = serde_json::json!(runner);
+            }
             let keys = format_point_keys(REGISTER_POINTS);
             let text = match (install, said["changed"] == true) {
+                (true, _)
+                    if let Some((runner, _)) = sharing
+                        && runner != "local"
+                        && runner != "self" =>
+                {
+                    format!("aigit-test：接收机器 {runner} 的主干测试结论")
+                }
                 (true, false) => format!("aigit-test：已经登记在 {keys}"),
                 (true, true) => format!("aigit-test：已登记到 {keys}，落地后会在后台自动测试主干"),
                 (false, _) => format!("aigit-test：已从 {keys} 撤掉登记"),
@@ -140,14 +180,19 @@ fn render_run_text(r: &RunReport) -> String {
         );
     }
     let commit = r.commit.as_deref().map(short_id).unwrap_or("无");
-    let head = if r.passed {
+    let mut head = if r.passed {
         format!("aigit-test：主干 {commit} 测试通过")
     } else if let Some(notice) = &r.notice {
         format!("aigit-test：主干 {commit} 待复核（{notice}）")
     } else {
         format!("aigit-test：主干 {commit} 测试失败")
     };
-    if r.units.is_empty() {
+    if let Some(shared) = &r.shared {
+        head.push_str(&format!(
+            "（复用运行机 {} 的结论，环境 {}）",
+            shared.runner, shared.environment
+        ));
+    } else if r.units.is_empty() {
         return format!("{head}（自上次测试以来无相关改动）");
     }
     let mut lines = vec![head];

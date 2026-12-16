@@ -23,10 +23,58 @@ pub const MULTI_MISSING_MSG: &str =
 pub const MULTI_MISSING_HINT: &str =
     "重新打包时加 --with-multi（release/package.sh --with-multi），装好后再重跑同一条命令";
 
+#[derive(clap::Args, Clone, Default)]
+pub struct Options {
+    /// 仅共用主干，首次同步起就只推主干
+    #[arg(long, requires = "remote")]
+    main_only: bool,
+    /// 共享现状单和插件结论，停用草稿同步
+    #[arg(long, requires = "remote", conflicts_with = "main_only")]
+    no_drafts: bool,
+    /// 共享现状单和草稿，适用于从仅主干切换
+    #[arg(long, requires="remote",conflicts_with_all=["main_only","no_drafts"])]
+    drafts: bool,
+    /// 增加只拉来源，可重复（先用 git remote add 登记）
+    #[arg(long, requires = "remote", conflicts_with = "main_only")]
+    also: Vec<String>,
+    /// 监听主远端和各只拉来源的变化通知
+    #[arg(long, requires = "remote")]
+    notify: bool,
+    /// 登录时启动同步服务
+    #[arg(long, requires = "remote")]
+    service: bool,
+}
+
+impl Options {
+    fn args(&self, existing_main_only: bool) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.main_only || (existing_main_only && !self.no_drafts && !self.drafts) {
+            args.push("--main-only".into());
+        }
+        if self.drafts {
+            args.push("--drafts".into());
+        }
+        if self.no_drafts {
+            args.push("--no-drafts".into());
+        }
+        for source in &self.also {
+            args.extend(["--also".to_string(), source.clone()]);
+        }
+        if self.notify {
+            args.push("--notify".into());
+        }
+        if self.service {
+            args.push("--service".into());
+        }
+        args
+    }
+}
+
 /// `aigit-multi` 在当前仓库的只读检查结果。
 #[derive(Debug, Clone)]
 pub struct MultiInspection {
     pub on_path: bool,
+    pub main_only: bool,
     pub path: Option<PathBuf>,
     pub registered: bool,
     pub remote: Option<String>,
@@ -67,6 +115,7 @@ pub fn inspect_multi(ctx: &RepoContext, center_initialized: bool) -> Result<Mult
     };
     let mut insp = MultiInspection {
         on_path,
+        main_only: false,
         path: res.effective.clone(),
         registered: false,
         remote: None,
@@ -82,6 +131,7 @@ pub fn inspect_multi(ctx: &RepoContext, center_initialized: bool) -> Result<Mult
         return Ok(insp);
     };
 
+    insp.main_only = !git.config_bool("aigit-multi.versions", true)?;
     insp.remote = git
         .config(KEY_MULTI_REMOTE)?
         .map(|s| s.trim().to_string())
@@ -157,28 +207,51 @@ fn query_multi_status(cwd: &Path, insp: &mut MultiInspection) {
     }
 }
 
-/// 构造 `aigit multi install <remote_name>` 规划步骤。
-pub(crate) fn make_multi_install_step(
-    remote_name: &str,
+fn install_problem(
     insp: &MultiInspection,
-    force_resync: bool,
-) -> PlannedStep {
-    let command = format!("aigit multi install {remote_name}");
+    options: &Options,
+) -> Option<(&'static str, String, String)> {
+    if insp.main_only && !options.also.is_empty() && !options.drafts && !options.no_drafts {
+        return Some((
+            "config",
+            "当前仅共用主干，增加只拉来源需要共享现状单".into(),
+            "用 --no-drafts 保留草稿在本机，或用 --drafts 共享草稿".into(),
+        ));
+    }
     if !insp.on_path || insp.blocked_custom {
         let code = if insp.blocked_custom {
             "config"
         } else {
             "plugin_not_found"
         };
-        let msg = insp
-            .problem
-            .clone()
-            .unwrap_or_else(|| MULTI_MISSING_MSG.into());
-        let hint = insp
-            .hint
-            .clone()
-            .unwrap_or_else(|| MULTI_MISSING_HINT.into());
-        let rec = StepRecord::simple(
+        return Some((
+            code,
+            insp.problem
+                .clone()
+                .unwrap_or_else(|| MULTI_MISSING_MSG.into()),
+            insp.hint
+                .clone()
+                .unwrap_or_else(|| MULTI_MISSING_HINT.into()),
+        ));
+    }
+    None
+}
+
+/// 构造 `aigit multi install <remote_name>` 规划步骤。
+pub(crate) fn make_multi_install_step(
+    remote_name: &str,
+    insp: &MultiInspection,
+    force_resync: bool,
+    options: &Options,
+) -> PlannedStep {
+    let args = options.args(insp.main_only);
+    let mut command = format!("aigit multi install {remote_name}");
+    for arg in &args {
+        command.push(' ');
+        command.push_str(arg);
+    }
+    if let Some((code, msg, hint)) = install_problem(insp, options) {
+        let record = StepRecord::simple(
             MULTI_NAME,
             "plugin_install",
             MULTI_NAME,
@@ -191,7 +264,7 @@ pub(crate) fn make_multi_install_step(
         ])
         .with_error(Some(code.into()), Some(msg), Some(hint));
         return PlannedStep {
-            record: rec,
+            record,
             action: None,
             disclose_global: false,
         };
@@ -201,7 +274,13 @@ pub(crate) fn make_multi_install_step(
         && insp.remote.as_deref() == Some(remote_name)
         && !insp.needs_reinstall
         && !insp.forgotten
-        && !force_resync;
+        && !force_resync
+        && (!options.main_only || insp.main_only)
+        && !options.drafts
+        && !options.no_drafts
+        && !options.notify
+        && !options.service
+        && options.also.is_empty();
     if already_ready {
         let rec = StepRecord::simple(
             MULTI_NAME,
@@ -243,6 +322,7 @@ pub(crate) fn make_multi_install_step(
         record: rec,
         action: Some(Action::InstallMulti {
             remote_name: remote_name.to_string(),
+            args,
         }),
         disclose_global: false,
     }
@@ -252,6 +332,7 @@ pub(crate) fn make_multi_install_step(
 pub fn install_multi(
     ctx: &RepoContext,
     remote_name: &str,
+    options: &[String],
 ) -> std::result::Result<(PluginActionOutcome, Vec<String>), (Error, Option<String>)> {
     let res = program::resolve(ctx.git.as_ref(), MULTI_NAME).map_err(|e| (e, None))?;
     if res.is_blocked_custom() {
@@ -272,8 +353,10 @@ pub fn install_multi(
             Some(MULTI_MISSING_HINT.into()),
         ));
     }
+    let mut args = vec!["install", remote_name, "--json"];
+    args.extend(options.iter().map(String::as_str));
     let out = res
-        .run_plugin(ctx.aigit_cwd(), &["install", remote_name, "--json"])
+        .run_plugin(ctx.aigit_cwd(), &args)
         .map_err(|e| (e, None))?;
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     if out.status.success() && val["ok"] == true {
@@ -283,7 +366,7 @@ pub fn install_multi(
         let changed = refreshed || val["changed"] == true;
         let url = val["url"].as_str().unwrap_or("");
         let mut notices = Vec::new();
-        if val["versions"] == true {
+        if val["drafts"] == true {
             notices.push(format!(
                 "这个仓库里每个工作目录正在做的内容（包括还没提交的）会推到远端 {remote_name}（{url}）。如不想上传未落地版本，请运行 aigit multi install {remote_name} --main-only。"
             ));

@@ -112,6 +112,12 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
 
 #[test]
 fn package_script_dry_run_multi_defaults_and_flag() {
+    let pro = [
+        "aigit-multi",
+        "aigit-versions",
+        "aigit-github",
+        "aigit-server",
+    ];
     let lab = Lab::empty("package-multi-opts");
     let dry_rel = lab.root.join("dry-rel");
     let dry_rel_str = dry_rel.to_str().unwrap();
@@ -141,10 +147,12 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         for host_pkg in ["hosts/agy", "hosts/codex"] {
             assert!(out.split_whitespace().any(|s| s == host_pkg), "{out}");
         }
-        assert!(
-            !inc.contains("aigit-multi"),
-            "default {target} package must exclude aigit-multi: {inc}"
-        );
+        for name in pro {
+            assert!(
+                !inc.split_whitespace().any(|bin| bin == name),
+                "{target}: {inc}"
+            );
+        }
         assert!(
             out.contains("排除程序：")
                 && out.contains("aigit-multi")
@@ -159,10 +167,12 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         );
         assert_eq!(code, 0, "target={target} --with-multi out={out} err={err}");
         let inc = included_line(&out);
-        assert!(
-            inc.contains("aigit-multi"),
-            "--with-multi on {target} must include aigit-multi: {inc}"
-        );
+        for name in pro {
+            assert!(
+                inc.split_whitespace().any(|bin| bin == name),
+                "{target}: {inc}"
+            );
+        }
         assert!(
             !out.contains("aigit-multi (默认不包含"),
             "--with-multi on {target} must not exclude aigit-multi:\n{out}"
@@ -614,7 +624,14 @@ fn package_script_real_linux_multi_build_and_install() {
     );
     assert_eq!(code, 0, "--with-multi package.sh failed:\n{out}\n{err}");
     let entries = verify_archive_sha(&out_multi, &archive_name);
-    assert!(entries.contains("/bin/aigit-multi\n"), "{entries}");
+    for name in [
+        "aigit-multi",
+        "aigit-versions",
+        "aigit-github",
+        "aigit-server",
+    ] {
+        assert!(entries.contains(&format!("/bin/{name}\n")), "{entries}");
+    }
     assert!(!entries.contains("/bin/aigit-readfs\n"), "{entries}");
 
     let release_txt = read_archive_release_txt(&out_multi.join(&archive_name), &pkg_root);
@@ -639,7 +656,17 @@ fn package_script_real_linux_multi_build_and_install() {
         ],
     );
     assert_eq!(code, 0, "install failed: out={out} err={err}");
-    assert_installed_versions(&home, &["aigit", "aigit-agent", "aigit-multi"]);
+    assert_installed_versions(
+        &home,
+        &[
+            "aigit",
+            "aigit-agent",
+            "aigit-multi",
+            "aigit-versions",
+            "aigit-github",
+            "aigit-server",
+        ],
+    );
 
     let bin_dir = home.join(".local/aigit/current/bin");
     let base_path = std::env::var("PATH").unwrap_or_default();

@@ -35,6 +35,7 @@ pub struct SetupOpts {
     pub repair: bool,
     pub main_branch: Option<String>,
     pub remote: Option<String>,
+    pub multi: multi::Options,
     pub machine_name: Option<String>,
     /// `--host <id>`：只接入（或预演）这一家额外宿主。
     pub host: Option<String>,
@@ -63,6 +64,7 @@ pub(crate) enum Action {
     },
     InstallMulti {
         remote_name: String,
+        args: Vec<String>,
     },
     /// 一次批量调用底座处理额外宿主。
     ExtraHosts(crate::ext_hosts::Call),
@@ -263,7 +265,7 @@ fn build_setup_plan(
         });
         let force_resync = machine_name.will_change || plugin_will_change;
         let mut multi_step =
-            multi::make_multi_install_step(&rp.remote_name, &multi_insp, force_resync);
+            multi::make_multi_install_step(&rp.remote_name, &multi_insp, force_resync, &opts.multi);
         let remote_blocked = steps
             .iter()
             .any(|s| s.record.id == "remote" && s.record.status == StepStatus::Blocked);
@@ -571,8 +573,8 @@ fn run_one_action(
         Action::RefreshOwned { dirs, repair } => {
             owned_step::run(&dirs, repair).map_err(|e| (e, None))
         }
-        Action::InstallMulti { remote_name } => {
-            let (out, notices) = multi::install_multi(ctx, &remote_name)?;
+        Action::InstallMulti { remote_name, args } => {
+            let (out, notices) = multi::install_multi(ctx, &remote_name, &args)?;
             effects.multi_notices.extend(notices);
             Ok((out.changed, out.note))
         }

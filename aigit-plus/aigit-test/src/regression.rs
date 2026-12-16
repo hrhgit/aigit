@@ -8,7 +8,8 @@
 use crate::Result;
 use crate::bisect::EvalCtx;
 use crate::case_store::{GoneHeld, StoredTestCase};
-use crate::config::TestUnit;
+use crate::config::{Config, TestUnit};
+use crate::git::Repo;
 use crate::git::trailers;
 use crate::junit::{CaseStatus, TestCase};
 use crate::notify;
@@ -142,10 +143,12 @@ pub enum GoneDelivery {
         paths: Vec<String>,
     },
     Hold(GoneHeld),
+    Remote,
 }
 
 /// Staged `tests_gone` alarm to persist inside the atomic round transaction.
 pub struct GonePlan {
+    pub created_at: i64,
     pub display_name: String,
     pub culprit: String,
     pub alarm_text: String,
@@ -188,25 +191,14 @@ pub fn plan_passing_report(
             &diff.gone,
             &diff.skipped,
         )?;
-        let note_text =
-            notify::format_gone_text(&unit.name, &culprit, &diff.gone, &diff.skipped, &diff.added);
-        let alarm_text = notify::format_gone_alarm_text(
-            &unit.name,
-            &culprit,
-            &diff.gone,
-            &diff.skipped,
-            &diff.added,
-        );
-        let delivery = plan_gone_delivery(ctx, unit, &culprit, note_text, &diff.gone_files);
-        Some(GonePlan {
-            display_name: unit.name.clone(),
+        Some(plan_gone(
+            ctx.repo,
+            ctx.config,
+            unit,
             culprit,
-            alarm_text,
-            gone: diff.gone,
-            skipped: diff.skipped,
-            added: diff.added,
-            delivery,
-        })
+            diff,
+            crate::now(),
+        ))
     } else {
         None
     };
@@ -218,15 +210,45 @@ pub fn plan_passing_report(
     })
 }
 
+pub(crate) fn plan_gone(
+    repo: &Repo,
+    config: &Config,
+    unit: &TestUnit,
+    culprit: String,
+    diff: CaseDiff,
+    created_at: i64,
+) -> GonePlan {
+    let note_text =
+        notify::format_gone_text(&unit.name, &culprit, &diff.gone, &diff.skipped, &diff.added);
+    let alarm_text = notify::format_gone_alarm_text(
+        &unit.name,
+        &culprit,
+        &diff.gone,
+        &diff.skipped,
+        &diff.added,
+    );
+    let delivery = plan_gone_delivery(repo, config, unit, &culprit, note_text, &diff.gone_files);
+    GonePlan {
+        created_at,
+        display_name: unit.name.clone(),
+        culprit,
+        alarm_text,
+        gone: diff.gone,
+        skipped: diff.skipped,
+        added: diff.added,
+        delivery,
+    }
+}
+
 fn plan_gone_delivery(
-    ctx: &EvalCtx<'_>,
+    repo: &Repo,
+    config: &Config,
     unit: &TestUnit,
     culprit: &str,
     text: String,
     junit_files: &[String],
 ) -> GoneDelivery {
-    let mut paths: BTreeSet<String> = ctx
-        .repo
+    let mut paths: BTreeSet<String> = repo
         .commit_paths(culprit)
         .unwrap_or_default()
         .into_iter()
@@ -237,7 +259,7 @@ fn plan_gone_delivery(
     }
     let paths: Vec<String> = paths.into_iter().collect();
 
-    let msg = ctx.repo.commit_message(culprit).unwrap_or_default();
+    let msg = repo.commit_message(culprit).unwrap_or_default();
     let Some(change) = trailers(&msg, "Aigit-Change").pop() else {
         return GoneDelivery::Hold(GoneHeld {
             dir: None,
@@ -247,8 +269,9 @@ fn plan_gone_delivery(
             reason: "external_commit".to_string(),
         });
     };
-    let dir = match notify::dir_of(ctx.repo, &change) {
+    let dir = match notify::dir_of(repo, &change) {
         Ok(dir) => dir,
+        Err(miss) if miss.belongs_elsewhere(config) => return GoneDelivery::Remote,
         Err(miss) => {
             return GoneDelivery::Hold(GoneHeld {
                 dir: miss.path,

@@ -503,3 +503,91 @@ exit 1
     guard.cleanup_now();
     assert_no_multi_daemon_running(&env.repo.repo);
 }
+
+#[test]
+fn main_only_applies_before_the_first_push_and_survives_a_setup_refresh() {
+    let m = Env::new("multi-main-only");
+    m.link_multi();
+    let bare = init_bare_remote(&m, "only.git");
+    let mut guard = MultiGuard::new();
+    guard.track(&m, m.repo.repo.clone());
+    let args = [
+        "--remote",
+        bare.to_str().unwrap(),
+        "--main-only",
+        "--notify",
+    ];
+    let dry = m.setup(&[&args[..], &["--dry-run"]].concat());
+    assert_eq!(dry.code, 0, "{}", dry.out);
+    assert!(dry.out.contains("--main-only"));
+    for params in [
+        &args[..],
+        &["--remote", "origin", "--machine-name", "renamed"][..],
+    ] {
+        let result = m.setup(params);
+        assert_eq!(result.code, 0, "{} {}", result.out, result.err);
+        assert_eq!(
+            m.repo.git(&bare, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
+        assert_eq!(
+            m.repo
+                .git(&m.repo.repo, &["config", "aigit-multi.versions"]),
+            "false"
+        );
+        assert_eq!(
+            m.repo.git(&m.repo.repo, &["config", "aigit-multi.notify"]),
+            "true"
+        );
+    }
+    let extra = init_bare_remote(&m, "peer.git");
+    m.repo.git(
+        &m.repo.repo,
+        &["remote", "add", "peer", extra.to_str().unwrap()],
+    );
+    let blocked = m.setup(&["--remote", "origin", "--also", "peer"]);
+    assert_ne!(blocked.code, 0, "{blocked:?}");
+    assert_eq!(
+        m.repo.git(&bare, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main"
+    );
+    let preview = m.setup(&[
+        "--remote",
+        "origin",
+        "--also",
+        "peer",
+        "--no-drafts",
+        "--dry-run",
+    ]);
+    assert_eq!(preview.code, 0, "{preview:?}");
+    assert!(preview.out.contains("--no-drafts"));
+    assert_eq!(
+        m.repo
+            .git(&m.repo.repo, &["config", "aigit-multi.versions"]),
+        "false"
+    );
+    m.remove_bin("aigit-versions");
+    for _ in 0..2 {
+        let facts = m.setup(&["--remote", "origin", "--also", "peer", "--no-drafts"]);
+        assert_eq!(facts.code, 0, "{facts:?}");
+        assert_eq!(
+            m.repo.git(&m.repo.repo, &["config", "aigit-multi.drafts"]),
+            "off"
+        );
+        assert_eq!(
+            m.repo
+                .git(&m.repo.repo, &["config", "--get-all", "aigit-multi.also"]),
+            "peer"
+        );
+        let refs = m.repo.git(&bare, &["for-each-ref", "--format=%(refname)"]);
+        assert!(refs.contains("refs/aigit/machines/"), "{refs}");
+        assert!(!refs.contains("refs/aigit/v/"), "{refs}");
+    }
+    m.link_multi();
+    let all = m.setup(&["--remote", "origin", "--drafts"]);
+    assert_eq!(all.code, 0, "{all:?}");
+    assert_eq!(
+        m.repo.git(&m.repo.repo, &["config", "aigit-multi.drafts"]),
+        "v1:versions"
+    );
+}

@@ -62,7 +62,7 @@ pub fn ask(
     branch: &str,
     timeout: Option<Duration>,
 ) -> std::result::Result<RemoteRefs, RemoteError> {
-    ask_inner(repo, remote, branch, false, timeout)
+    ask_inner(repo, remote, branch, false, None, timeout)
 }
 
 /// `install` 专用问远端：一次 `ls-remote` 同时拿回全部 `refs/heads/*` 与 `refs/aigit/machines/*`，
@@ -73,7 +73,18 @@ pub fn ask_for_install(
     branch: &str,
     timeout: Option<Duration>,
 ) -> std::result::Result<RemoteRefs, RemoteError> {
-    ask_inner(repo, remote, branch, true, timeout)
+    ask_inner(repo, remote, branch, true, None, timeout)
+}
+
+pub(crate) fn ask_with_candidate(
+    repo: &Repo,
+    remote: &str,
+    branch: &str,
+    machine: &str,
+    timeout: Option<Duration>,
+) -> std::result::Result<RemoteRefs, RemoteError> {
+    let candidate = remote_main_ref(&crate::check::branch(machine));
+    ask_inner(repo, remote, branch, false, Some(&candidate), timeout)
 }
 
 fn ask_inner(
@@ -81,6 +92,7 @@ fn ask_inner(
     remote: &str,
     branch: &str,
     all_heads: bool,
+    candidate: Option<&str>,
     timeout: Option<Duration>,
 ) -> std::result::Result<RemoteRefs, RemoteError> {
     let call_n = ASK_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
@@ -95,12 +107,9 @@ fn ask_inner(
         main_ref.as_str()
     };
     let label = format!("git ls-remote {remote}");
-    let out = run_remote_git(
-        repo,
-        &label,
-        &["ls-remote", remote, heads_pattern, REMOTE_MACHINES_GLOB],
-        timeout,
-    )?;
+    let mut args = vec!["ls-remote", remote, heads_pattern, REMOTE_MACHINES_GLOB];
+    args.extend(candidate);
+    let out = run_remote_git(repo, &label, &args, timeout)?;
 
     apply_after_fault(fault, "ask")?;
     maybe_pause("after_ask", call_n);
@@ -323,6 +332,11 @@ pub fn push(
         apply_after_fault(fault, "push")?;
         maybe_pause("after_push", call_n);
 
+        if out.code != 0
+            && let Some(e) = crate::remote_parse::server_error(&out.stderr)
+        {
+            return Err(e);
+        }
         let items = parse_push_porcelain(&String::from_utf8_lossy(&out.stdout));
         if !out.stderr.is_empty() {
             if !report.stderr.is_empty() {

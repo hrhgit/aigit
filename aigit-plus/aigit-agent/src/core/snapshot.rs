@@ -288,6 +288,8 @@ impl LandingView {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// Center that produced this workdir snapshot.
+    pub machine: Option<String>,
     /// The directory's persistent id when supplied by `aigit publish`/`status`.
     pub dir_id: Option<String>,
     /// The directory's open change.
@@ -376,6 +378,7 @@ impl Snapshot {
         let status = &value["status"];
         let open = status["change"]["state"] == "open";
         let mut snap = Snapshot {
+            machine: text(&status["machine"]).or_else(|| text(&value["machine"])),
             dir_id: text(&value["dir_id"]).filter(|s| !s.is_empty()),
             change: open.then(|| text(&status["change"]["id"])).flatten(),
             change_opened_seq: open

@@ -10,16 +10,16 @@ use crate::manifest::ParsedManifest;
 use crate::own::{self, OwnInput, OwnPlan};
 use crate::peer_sync::PeerSyncOutcome;
 use crate::refs;
-use crate::remote::{self, RemoteRefs};
+use crate::remote::RemoteRefs;
 use crate::round_fetch;
 use crate::round_outcome::{count_remote_machines, record_remote_error};
 use crate::round_push::{self, Step5Outcome};
+use crate::sources;
 use crate::state::{PeerError, RoundFingerprint, State};
 use crate::sweep;
-use crate::theirs::{self, TheirsInput, TheirsResult};
 use crate::trunk::{self, Relation, TrunkInput, TrunkStep};
 use crate::{CenterConn, Error, Repo, Result, now};
-use serde_json::Value;
+use aigit_multi_kit::versions::TheirsResult;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -59,6 +59,9 @@ pub fn run_one_with_refs(
     let started_at = now();
     let mut st = State::read(&repo.state_path())?.unwrap_or_default();
     st.round_started_at = Some(started_at);
+    if let Some(mode) = opts.notification {
+        st.notification = mode;
+    }
     // 尽力先把本轮开始时间落盘，让卡在一轮里时 status 看得出来；写盘失败不掩盖主流程。
     let _ = st.write(&repo.state_path());
 
@@ -71,6 +74,22 @@ pub fn run_one_with_refs(
     };
     let res = run_one_body(repo, cfg, center, run, &mut st);
     match res {
+        Err(e)
+            if matches!(
+                e.code.as_ref(),
+                "protocol" | "plugin_not_found" | "fact_plugin"
+            ) =>
+        {
+            st.record_error(
+                remote_name,
+                started_at,
+                started.elapsed().as_millis() as u64,
+                "fact_plugin",
+                e.message.clone(),
+            );
+            st.write(&repo.state_path())?;
+            Err(e)
+        }
         Err(e) if e.code == "aigit" => {
             let ms = started.elapsed().as_millis() as u64;
             st.record_error(remote_name, started_at, ms, "center", e.message.clone());
@@ -96,28 +115,8 @@ fn run_one_body(
 ) -> Result<RoundOutcome> {
     let main_info = center.main_info(false)?;
 
-    // 1. 问远端（只问共有主干和现状单；若调用方刚问过则直接复用）。
-    let remote_refs = match run.prefetched_refs {
-        Some(r) => r,
-        None => match remote::ask(
-            repo,
-            run.remote_name,
-            &main_info.branch,
-            cfg.remote_timeout_duration(),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                return record_remote_error(
-                    repo,
-                    run.remote_name,
-                    st,
-                    run.started_at,
-                    run.started,
-                    e,
-                );
-            }
-        },
-    };
+    let found = sources::discover(repo, cfg, &main_info, run.prefetched_refs, st)?;
+    let remote_refs = found.refs;
 
     let machine_name = cfg.effective_machine_name(&main_info.machine);
     let self_site = repo.site();
@@ -133,6 +132,12 @@ fn run_one_body(
         keep_days: cfg.keep_days,
         remote_main: remote_refs.main.clone(),
         remote_machines: remote_refs.machines.clone(),
+        also: cfg.also.clone(),
+        drafts: cfg.drafts.clone(),
+        check: cfg.check.clone(),
+        facts: crate::facts::outgoing(repo, cfg)?,
+        providers: cfg.facts.clone(),
+        receiver_config: crate::facts::receiver_config(repo, cfg),
     };
 
     let ctx = RoundCtx {
@@ -143,15 +148,74 @@ fn run_one_body(
         machine_name,
         self_site,
         remote_refs: &remote_refs,
+        routes: found.routes,
         fingerprint,
         started_at: run.started_at,
         started: run.started,
     };
 
-    if !run.opts.force_full && can_skip_idle(&ctx, st) {
-        return finish_idle(&ctx, st);
+    if let Some(e) = found.primary_error {
+        if cfg.versions {
+            exchange_offline(&ctx, center, st)?;
+        }
+        return record_remote_error(repo, run.remote_name, st, run.started_at, run.started, e);
+    }
+    if !run.opts.force_full
+        && can_skip_idle(&ctx, st)
+        && let Some(counts) = st.machine_counts
+    {
+        return finish_idle(&ctx, st, counts);
     }
     run_active_steps(&ctx, center, run.opts, st)
+}
+
+/// 主远端离线时照常发布本机现状单、接收直连版本。保留主远端的回执和主干位置。
+fn exchange_offline(ctx: &RoundCtx<'_>, center: &mut CenterConn, st: &mut State) -> Result<()> {
+    let machine = &ctx.main_info.machine;
+    let copy_ref = refs::local_remote_machine_ref(ctx.remote_name, machine);
+    let copy = crate::manifest::read_ref(ctx.repo, &copy_ref)?;
+    let previous = copy.as_ref().map(|(_, m)| m);
+    let sync = SelfSync {
+        state: crate::identity::classify_self_manifest(previous, machine, &ctx.self_site),
+        remote_oid: copy.as_ref().map(|(oid, _)| oid.clone()),
+        prev_seq: previous.and_then(ParsedManifest::seq),
+        rolled_back: false,
+    };
+    let local_main = &ctx.main_info.main;
+    let shared = st.synced_shared_for(ctx.remote_name);
+    let plan = own::plan(
+        ctx,
+        center,
+        &OwnInput {
+            local_main,
+            shared_main: shared,
+            synced_shared: shared,
+            self_sync: &sync,
+            opts: RoundOpts::default(),
+        },
+    )?;
+    plan.advertise(ctx.repo)?;
+    if !ctx.routes.is_empty() {
+        let plan = crate::peer_sync::plan_peer_fetches(
+            ctx.repo,
+            ctx.remote_name,
+            machine,
+            ctx.remote_refs,
+            true,
+        )?;
+        let mut peers = crate::peer_sync::finish_peers(
+            ctx.repo,
+            ctx.remote_name,
+            machine,
+            ctx.remote_refs,
+            plan,
+        )?;
+        let received = step6_theirs(ctx, local_main, &mut peers, st)?;
+        record_applied(st, received.applied_updates);
+        crate::facts::receive(ctx, local_main, &mut peers)?;
+    }
+    st.fingerprint = None;
+    Ok(())
 }
 
 fn can_skip_idle(ctx: &RoundCtx<'_>, st: &State) -> bool {
@@ -185,23 +249,14 @@ fn can_skip_idle(ctx: &RoundCtx<'_>, st: &State) -> bool {
     true
 }
 
-fn finish_idle(ctx: &RoundCtx<'_>, st: &mut State) -> Result<RoundOutcome> {
+fn finish_idle(
+    ctx: &RoundCtx<'_>,
+    st: &mut State,
+    (active_machines, forgotten_machines): (usize, usize),
+) -> Result<RoundOutcome> {
     let ms = ctx.started.elapsed().as_millis() as u64;
-    let shared_ref = refs::local_shared_main_ref(ctx.remote_name, &ctx.main_info.branch);
-    let shared_main = ctx.repo.read_ref(&shared_ref)?;
-    let synced_shared = st.synced_shared_for(ctx.remote_name).map(str::to_string);
-    // 空转的轮不动 last_expire_check_at、last_sweep_at 与 fingerprint，同步记下主干快照。
-    st.record_ok_with_snapshot(
-        ctx.remote_name,
-        ctx.started_at,
-        ms,
-        Vec::new(),
-        shared_main,
-        synced_shared,
-    );
+    st.record_ok(ctx.remote_name, ctx.started_at, ms, Vec::new());
     st.write(&ctx.repo.state_path())?;
-    let (active_machines, forgotten_machines) =
-        count_remote_machines(ctx.repo, ctx.remote_name, ctx.cfg.versions, None)?;
     Ok(RoundOutcome {
         noop: true,
         remote_machines: active_machines,
@@ -220,7 +275,7 @@ fn run_active_steps(
     st: &mut State,
 ) -> Result<RoundOutcome> {
     // 2. 拉共有主干、本机现状单和对端现状单（合并成一次 fetch，拉入 seen 校验后才收下）。
-    let mut step2 = round_fetch::run(ctx, opts.reuse_fetched_peers, st)?;
+    let mut step2 = round_fetch::run(ctx, opts.reuse_fetched_peers || !ctx.routes.is_empty(), st)?;
 
     // 3. 主干这一步（改写检查、落后快进、分叉合并或抢输让路）。
     let trunk_step = step3_trunk(
@@ -234,7 +289,7 @@ fn run_active_steps(
     let mut synced_shared = trunk_step.synced_shared.clone();
 
     // 4. 本机的改动（versions 开着才做）。
-    let (own_plan, open_cache) = step4_own(
+    let own_plan = step4_own(
         ctx,
         center,
         &trunk_step,
@@ -267,21 +322,17 @@ fn run_active_steps(
     }
     let cur_shared_main = push_res.new_shared_main.clone().or(step2.shared_main);
     let final_rel = push_res.updated_relation.unwrap_or(trunk_step.relation);
-    let trunk_needs_retry = trunk_step.needs_retry || push_res.trunk_needs_retry;
+    let trunk_needs_retry = trunk_step.needs_retry
+        || push_res.trunk_needs_retry
+        || st.check.as_ref().is_some_and(crate::check::Check::waiting);
     if ctx.cfg.versions && !push_res.deferred {
         st.last_expire_check_at = Some(ctx.started_at);
     }
 
     // 6. 别的机器的改动（versions 开着才做；按机器隔离，单台出错记警报不挡别的）。
-    let theirs_open = (!push_res.advanced_main).then_some(open_cache).flatten();
-    let theirs_res = step6_theirs(
-        ctx,
-        center,
-        &cur_main,
-        theirs_open,
-        &mut step2.peer_sync,
-        st,
-    )?;
+    let theirs_res = step6_theirs(ctx, &cur_main, &mut step2.peer_sync, st)?;
+
+    crate::facts::receive(ctx, &cur_main, &mut step2.peer_sync)?;
 
     // 7. 每日孤儿引用清扫（versions 开着、本轮没延推、到点或 state.json 丢失时执行）。
     let swept_refs = step7_sweep(ctx, center, &own_plan, &push_res, st)?;
@@ -356,11 +407,10 @@ fn step4_own(
     self_sync: Option<&SelfSync>,
     opts: RoundOpts,
     st: &mut State,
-) -> Result<(OwnPlan, Option<Vec<Value>>)> {
+) -> Result<OwnPlan> {
     let Some(self_sync) = self_sync else {
-        return Ok((OwnPlan::default(), None));
+        return Ok(OwnPlan::default());
     };
-    let (_, _, open) = center.open_changes(&["dir"], false)?;
     let plan = own::plan(
         ctx,
         center,
@@ -368,7 +418,6 @@ fn step4_own(
             local_main: &trunk_step.local_main,
             shared_main,
             synced_shared: trunk_step.synced_shared.as_deref(),
-            open_changes: &open,
             self_sync,
             opts,
         },
@@ -376,24 +425,19 @@ fn step4_own(
     if let Some((code, msg)) = &plan.blocked {
         return ctx.record_and_err(st, code, msg.clone());
     }
-    Ok((plan, Some(open)))
+    Ok(plan)
 }
 
 fn step6_theirs(
     ctx: &RoundCtx<'_>,
-    center: &mut CenterConn,
     local_main: &str,
-    open_cache: Option<Vec<Value>>,
     peer_sync: &mut PeerSyncOutcome,
     st: &mut State,
 ) -> Result<TheirsResult> {
-    if !ctx.cfg.versions {
+    if !ctx.cfg.versions || ctx.cfg.drafts.is_none() {
+        st.applied.clear();
         return Ok(TheirsResult::default());
     }
-    let open = match open_cache {
-        Some(v) => v,
-        None => center.open_changes(&["dir"], false)?.2,
-    };
     let targets = select_theirs_targets(
         &ctx.main_info.machine,
         local_main,
@@ -401,20 +445,7 @@ fn step6_theirs(
         peer_sync,
         st,
     );
-    match theirs::apply(
-        ctx.repo,
-        center,
-        &TheirsInput {
-            remote_name: ctx.remote_name,
-            self_machine: &ctx.main_info.machine,
-            local_main,
-            open_changes: &open,
-            targets: &targets,
-            all_accepted: &peer_sync.accepted,
-            timeout: ctx.timeout(),
-        },
-        &mut peer_sync.parsed_cache,
-    ) {
+    match crate::versions::receive(ctx, local_main, &targets, peer_sync) {
         Ok(r) => Ok(r),
         Err(e) => ctx.fail_sync(st, e),
     }
@@ -482,6 +513,16 @@ fn step7_sweep(
     }
 }
 
+fn record_applied(st: &mut State, updates: Vec<(String, Option<crate::state::AppliedPeer>)>) {
+    for (machine, progress) in updates {
+        if let Some(progress) = progress {
+            st.applied.insert(machine, progress);
+        } else {
+            st.applied.remove(&machine);
+        }
+    }
+}
+
 struct FinishSummary {
     rel: Relation,
     shared_main: Option<String>,
@@ -503,16 +544,7 @@ fn finish_round(
 ) -> Result<RoundOutcome> {
     let present: BTreeSet<&String> = ctx.remote_refs.machines.keys().collect();
     st.applied.retain(|m, _| present.contains(m));
-    for (m, update) in s.theirs_res.applied_updates {
-        match update {
-            Some(ap) => {
-                st.applied.insert(m, ap);
-            }
-            None => {
-                st.applied.remove(&m);
-            }
-        }
-    }
+    record_applied(st, s.theirs_res.applied_updates);
     s.peer_errors.extend(s.theirs_res.peer_errors);
 
     // 只有这一轮完整做完（无延推、无对端报错、主干无待续步）才把开头算的指纹记下。
@@ -532,13 +564,10 @@ fn finish_round(
         s.shared_main,
         synced_shared,
     );
+    let (active_machines, forgotten_machines) =
+        count_remote_machines(ctx.repo, ctx.remote_name, ctx.cfg.versions, parsed_cache)?;
+    st.machine_counts = Some((active_machines, forgotten_machines));
     st.write(&ctx.repo.state_path())?;
-    let (active_machines, forgotten_machines) = count_remote_machines(
-        ctx.repo,
-        ctx.remote_name,
-        ctx.cfg.versions,
-        Some(parsed_cache),
-    )?;
 
     Ok(RoundOutcome {
         noop: false,
@@ -550,6 +579,8 @@ fn finish_round(
         pushed_versions: s.push_res.pushed_versions,
         deleted_refs: s.push_res.deleted_refs,
         push_deferred: s.push_res.deferred,
+        needs_retry: s.trunk_needs_retry,
+        check: st.check.clone(),
         trunk_relation: Some(s.rel),
         remote_machines: active_machines,
         active_machines,

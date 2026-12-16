@@ -96,6 +96,8 @@ pub enum RemoteError {
     Timeout(String),
     /// 连上了但整件事不让做（没权限、认证失败、主机密钥不对、仓库不存在、只读）。
     Auth(String),
+    /// 自托管门禁的结构化拒绝，保留检查程序给出的原因。
+    Gate(String),
     /// 连接和别的引用都好，只是 `refs/aigit/*` 不收。
     RefsRefused(String),
     /// 认不出来的远端错误，原样带上 git 的话，不归到 `offline`。
@@ -110,6 +112,7 @@ impl RemoteError {
             Self::Offline(_) => "offline",
             Self::Timeout(_) => "timeout",
             Self::Auth(_) => "auth",
+            Self::Gate(_) => "gate",
             Self::RefsRefused(_) => "refs_refused",
             Self::RemoteError(_) | Self::MissingRef(_) => "remote_error",
         }
@@ -119,6 +122,7 @@ impl RemoteError {
         match self {
             Self::Offline(m)
             | Self::Timeout(m)
+            | Self::Gate(m)
             | Self::Auth(m)
             | Self::RefsRefused(m)
             | Self::RemoteError(m)
@@ -243,6 +247,28 @@ fn classify_reject_summary(summary: &str) -> RejectKind {
     } else {
         RejectKind::Other
     }
+}
+
+/// Git 的 sideband 可给每一行加前缀，只识别服务端约定的 v1 JSON 标记。
+pub(crate) fn server_error(stderr: &str) -> Option<RemoteError> {
+    for line in stderr.lines() {
+        let Some((_, body)) = line.split_once("AIGIT-REJECT ") else {
+            continue;
+        };
+        let Ok(reply) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+            continue;
+        };
+        if reply["protocol"] != 1 {
+            continue;
+        }
+        let message = reply["message"].as_str()?.to_string();
+        return Some(match reply["error"].as_str()? {
+            "identity" => RemoteError::Auth(message),
+            "gate" | "protected" | "check_error" => RemoteError::Gate(message),
+            _ => RemoteError::RemoteError(message),
+        });
+    }
+    None
 }
 
 /// 唯一一处把单条推送拒绝映射成 `RemoteError`（`auth` / `refs_refused` / `remote_error`）。

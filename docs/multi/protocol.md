@@ -1,0 +1,68 @@
+# 多机子插件接口 v1
+
+`aigit-multi` 负责向 Git 远端问、拉、推，维护现状单并推进主干。版本、通用事实与主干检查通过本机程序交接。接口只用命令和 JSON，Rust 实现可复用 `aigit-pro/aigit-multi-kit`。安装包从工作区选择可执行程序，新增提供方无须重编底座。
+
+## 登记和调用
+
+| 本机 Git 配置 | 可用值 | 操作 |
+|---|---|---|
+| `aigit-multi.drafts` | `v1:<名字>`，默认 `v1:versions`，`off` 停用 | `offer` 和 `receive`，各一家 |
+| `aigit-multi.fact.<名字>` | `v1:publish`、`v1:receive` 或 `v1:both` | 发方写本机引用，收方处理 `receive`。多家可并存 |
+| `aigit-multi.check` | `v1:<名字>` 或 `off`，默认关闭 | `check`，一家汇总本机要求的全部检查 |
+
+名字由小写字母、数字和连字符组成，首字符为字母或数字。按本机插件定位规则和安装目录找 `aigit-<名字>`。程序在仓库的公共 Git 目录里运行，命令为 `aigit-<名字> multi-facts --json`。可通过 `AIGIT_EXE` 调用本机中心。
+
+每次调用从标准输入读一个 JSON 对象，标准输出写一个对象。成功须退出 0，回显 `protocol: 1` 和相同的 `op`。失败带 `ok: false`、`error` 和 `message`。未知协议、缺程序或答复不匹配会报错。`message`、`detail` 只给人看。
+
+```json
+{"protocol":1,"op":"receive","machine":"本机号","main":"本机主干提交号","sources":{"来源机器号":"该插件的 blob 对象号"}}
+```
+
+```json
+{"ok":true,"protocol":1,"op":"receive","result":"settled"}
+```
+
+示例中的机器号实际为完整 32 位十六进制串，提交和对象号为完整 Git 对象号。交接允许重复，收方按对象、主干和本机配置判定是否还需处理。程序与同步轮共用 `aigit-multi.remoteTimeout` 的单次时限。
+
+## 通用事实
+
+1. 提供方在本机写不可变的 Git blob，用 `git update-ref refs/aigit/facts/<名字> <对象号>` 整份替换。停发可删除自己的本机引用或撤掉发布能力。
+2. 底座只读取本机授权发布的引用。现状单里的 `facts.<名字>` 记录对象号，同一提交树根下的 `fact-<名字>` 指向该 blob。这样一次 Git 传输同时带齐单子和数据，远端也有可达引用。
+3. 底座从各机器已接受的现状单按名字收集 `sources`，仅调用本机登记为接收的提供方。空集合也会交接。某家出错时仍调用其余各家，最后汇总失败，下一轮重试。
+4. 提供方读 `git cat-file blob <对象号>`，自行解释格式、选择可信来源、核对适用对象、记录结果、通知本机目录。发送的内容没有本地执行权限。主干变化或接收端配置变化时可以再收到同一批对象。
+
+例子见 [共享测试](facts.md) 和 `aigit-pro/aigit-multi/tests/facts.rs`。单个名字使用一个 blob，内容格式和升级由提供方负责。旧数据或协议不受支持时应明确报错。
+
+## 版本
+
+版本要用 Git 提交的树和父提交，且有关闭、基线等待和保留期，故直接使用版本引用。`offer` 的请求另带 `shared`（共有主干或 null）、`keep_days`、`now`（Unix 秒），返回 `result.changes` 和 `result.landed`，字段见 [现状单](remote.md)。
+
+底座按来源合批取回缺少的版本提交，向版本提供方发 `receive`。此时 `remote` 是主远端名，`sources` 是所有已接受的机器号到现状单提交号的映射，`targets` 为本轮要处理的 `[机器号, 现状单提交号]` 数组。版本提供方只操作本机的对象、中心和暂存引用。
+
+```json
+{
+  "ok": true, "protocol": 1, "op": "receive",
+  "result": {
+    "applied_updates": [["机器号", {"oid":"现状单提交号","main":"本机主干","complete":true}]],
+    "published": [["改动号","版本提交号"]],
+    "closed": ["改动号"], "waiting": 0, "peer_errors": []
+  }
+}
+```
+
+`complete: false` 表示等待基线或主干推进，记录为 null 表示下轮重试。`peer_errors` 每项含 `machine`、`text`、`since`。接收和关闭的规则见 [版本](versions.md)。
+
+## 共有主干检查
+
+```json
+{"protocol":1,"op":"check","machine":"本机号","remote":"origin","branch":"main","candidate":"aigit-check/本机号","commit":"待推完整提交号","published":true}
+```
+
+```json
+{"ok":true,"protocol":1,"op":"check","result":{"commit":"待推完整提交号","decision":"pending","detail":"等待检查"}}
+```
+
+- `published: false` 时仅接受 `publish`。底座按远端原值带条件地推到该机的候选分支。
+- `published: true` 时接受 `pending`、`failed` 或 `passed`。答复必须对应同一个 `commit`。等待和失败仅拦主干，版本和现状单继续同步。
+- 候选合并的父提交和树一致时沿用已有提交号。别人先推进了主干，下一轮按新父提交重算、重新检查。
+- 这里的检查对象是要进入共有主干的实际提交。内核落地前临时构造的候选由本机检查。自建远端的接收钩子另有 [服务端接口](server.md)。

@@ -23,6 +23,9 @@ use std::time::Duration;
 pub fn uninstall(repo: &Repo) -> Result<(Value, String)> {
     // 严格读配置：配置写错直接报 config 错，不静默跳过清理（F-26）。
     let cfg = Config::load(repo)?;
+    if cfg.service {
+        crate::service::configure(repo, true)?;
+    }
 
     // 先撤登记（常驻程序看到不再登记后会自己退出，且新事件不再拉起它）。
     let reg = set_registered_points_with_events(
@@ -54,6 +57,10 @@ pub fn uninstall(repo: &Repo) -> Result<(Value, String)> {
         Err(e) => return Err(e),
     };
 
+    if let Some(info) = &main_info {
+        repo.delete_ref(&refs::machine_ref(&info.machine))?;
+    }
+
     let (remote_cleaned, deleted_refs, warning, can_clear_config) =
         cleanup_remote_if_needed(repo, &cfg, &mut center, main_info.as_ref());
 
@@ -61,6 +68,9 @@ pub fn uninstall(repo: &Repo) -> Result<(Value, String)> {
     if can_clear_config {
         if let Some(remote_name) = cfg.remote.as_deref() {
             delete_local_remote_refs(repo, remote_name)?;
+        }
+        for source in &cfg.also {
+            delete_local_remote_refs(repo, source)?;
         }
         cfg_changed = unset_local_multi_config(repo)?;
     }
@@ -200,11 +210,15 @@ fn unset_local_multi_config(repo: &Repo) -> Result<bool> {
     }
     let mut seen = BTreeSet::new();
     for (k, _) in pairs {
-        if seen.insert(k.clone()) {
+        // 由各提供方自行登记和撤销，重装同步程序后仍应生效。
+        if !k.starts_with("aigit-multi.fact.")
+            && !matches!(k.as_str(), "aigit-multi.drafts" | "aigit-multi.check")
+            && seen.insert(k.clone())
+        {
             repo.unset_local_config(&k)?;
         }
     }
-    Ok(true)
+    Ok(!seen.is_empty())
 }
 
 fn cleanup_multi_dir(repo: &Repo) {
@@ -219,7 +233,7 @@ fn cleanup_multi_dir(repo: &Repo) {
         // 清理残留文件失败（例如刚被外部删掉或 Windows 锁未彻底释放）不阻塞卸载收尾。
         let _ = fsutil::remove_file_with_retry(&path);
     }
-    match fs::remove_dir_all(&repo.state_dir) {
+    match fs::remove_dir(&repo.state_dir) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         // 目录里若有外部残留或仍被占的锁，不让已撤登记的 uninstall 报错失败。

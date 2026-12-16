@@ -296,6 +296,11 @@ pub(crate) fn unit_def(config: &Config, unit: &TestUnit) -> String {
     for field in [DEF_VERSION, &unit.key, &unit.cmd] {
         push_field(&mut buf, field);
     }
+    // The runner's cache and the receiving machine must agree on the environment.
+    if config.runner.is_some() {
+        push_field(&mut buf, "environment");
+        push_field(&mut buf, &config.environment);
+    }
     let lists: [(&str, &[String]); 3] = if unit.key == "@all" {
         [("report", &unit.report), ("paths", &[]), ("global", &[])]
     } else {
@@ -346,6 +351,8 @@ mod tests {
             report: vec![],
         };
         Config {
+            runner: None,
+            environment: String::new(),
             mode: Mode::Part,
             cmd: Some("make test".to_string()),
             report: vec![],

@@ -53,6 +53,7 @@ pub(crate) struct RoundPlan {
     pub part_round: bool,
     /// The configuration this round ran under (`meta['config_def']`).
     pub config_def: String,
+    pub received: Option<crate::shared::Received>,
     pub passed: bool,
     /// Optional human-facing notice when a round ran but stayed inconclusive.
     pub notice: Option<String>,
@@ -294,9 +295,21 @@ pub(crate) fn commit_round(
         Ok(())
     };
 
-    for key in &round.pruned_keys {
-        let cleared = case_store::delete_block_tx(&tx, key)?;
+    if let Some(result) = &round.received {
+        // Remote block_state holds only failures. A passing block can still have
+        // active JUnit alarms, whose lifetime is set by the runner's snapshot.
+        for key in &round.pruned_keys {
+            tx.execute("DELETE FROM block_state WHERE block_key=?1", [key])?;
+        }
+        let cleared = gone_store::remove_gone_alarms_tx(&tx, &result.removed)?;
         enqueue_gone_clear(cleared)?;
+        for (key, alarm) in &result.added {
+            commit_gone_plan(&tx, key, alarm, main_commit)?;
+        }
+    } else {
+        for key in &round.pruned_keys {
+            enqueue_gone_clear(case_store::delete_block_tx(&tx, key)?)?;
+        }
     }
     for rec in round.upserts.values() {
         state::upsert_block_tx(&tx, rec)?;
@@ -330,6 +343,17 @@ pub(crate) fn commit_round(
         &round.unverified,
         round.part_round.then_some(main_commit),
     )?;
+    if let Some(result) = &round.received {
+        state::set_meta_tx(&tx, "received_oid", &result.oid)?;
+        state::set_meta_tx(&tx, "received_status", "settled")?;
+        state::set_meta_tx(&tx, "received_for", main_commit)?;
+        if !round.passed {
+            tx.execute(
+                "DELETE FROM meta WHERE key='last_passed' AND value=?1",
+                [main_commit],
+            )?;
+        }
+    }
     state::set_meta_tx(&tx, "last_tested", main_commit)?;
     if round.passed {
         state::set_meta_tx(&tx, "last_passed", main_commit)?;
@@ -393,62 +417,51 @@ fn commit_gone_plan(
     g: &regression::GonePlan,
     main_commit: &str,
 ) -> Result<()> {
-    match &g.delivery {
-        GoneDelivery::Hold(held) => {
-            gone_store::add_gone_alarm_tx(
-                tx,
-                &NewGoneAlarm {
-                    block_key,
-                    display_name: &g.display_name,
-                    commit_sha: &g.culprit,
-                    text: &g.alarm_text,
-                    gone_tests: &g.gone,
-                    skipped_tests: &g.skipped,
-                    added_tests: &g.added,
-                    held: Some(held),
-                    told_dir: None,
-                },
-            )?;
-        }
-        GoneDelivery::Send {
-            dir,
-            change,
-            text,
-            paths,
-        } => {
-            let alarm_id = gone_store::add_gone_alarm_tx(
-                tx,
-                &NewGoneAlarm {
-                    block_key,
-                    display_name: &g.display_name,
-                    commit_sha: &g.culprit,
-                    text: &g.alarm_text,
-                    gone_tests: &g.gone,
-                    skipped_tests: &g.skipped,
-                    added_tests: &g.added,
-                    held: None,
-                    told_dir: Some(dir),
-                },
-            )?;
-            let payload = serde_json::to_string(&PendingGoneSend {
-                alarm_id,
-                text: text.clone(),
-                paths: paths.clone(),
-                dir: dir.clone(),
-                change: change.clone(),
-            })?;
-            deliver::upsert_pending_tell_tx(
-                tx,
-                &PendingTell {
-                    target_dir: dir.clone(),
-                    tell_key: notify::gone_key(&g.display_name),
-                    action: "gone_send".to_string(),
-                    main_commit: main_commit.to_string(),
-                    new_blocks: Vec::new(),
-                    payload: Some(payload),
-                },
-            )?;
-        }
+    let (held, told_dir) = match &g.delivery {
+        GoneDelivery::Hold(held) => (Some(held), None),
+        GoneDelivery::Send { dir, .. } => (None, Some(dir.as_str())),
+        GoneDelivery::Remote => (None, None),
+    };
+    let alarm_id = gone_store::add_gone_alarm_tx(
+        tx,
+        &NewGoneAlarm {
+            created_at: g.created_at,
+            block_key,
+            display_name: &g.display_name,
+            commit_sha: &g.culprit,
+            text: &g.alarm_text,
+            gone_tests: &g.gone,
+            skipped_tests: &g.skipped,
+            added_tests: &g.added,
+            held,
+            told_dir,
+        },
+    )?;
+    if let GoneDelivery::Send {
+        dir,
+        change,
+        text,
+        paths,
+    } = &g.delivery
+    {
+        let payload = serde_json::to_string(&PendingGoneSend {
+            alarm_id,
+            text: text.clone(),
+            paths: paths.clone(),
+            dir: dir.clone(),
+            change: change.clone(),
+        })?;
+        deliver::upsert_pending_tell_tx(
+            tx,
+            &PendingTell {
+                target_dir: dir.clone(),
+                tell_key: notify::gone_key(&g.display_name),
+                action: "gone_send".to_string(),
+                main_commit: main_commit.to_string(),
+                new_blocks: Vec::new(),
+                payload: Some(payload),
+            },
+        )?;
     }
     Ok(())
 }

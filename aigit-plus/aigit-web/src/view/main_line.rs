@@ -96,7 +96,7 @@ fn tests(ctx: &Ctx, landings: Option<&Value>) -> Value {
             "unknown"
         };
         return json!({
-            "source": "aigit-test", "state": state, "tested": t["last_tested"],
+            "source": "aigit-test", "state": state, "tested": t["last_tested"], "shared":t["shared"],
             "passed": t["last_passed"], "running": t["running"], "untested": t["untested"]["count"],
             "failures": failures, "configured": t["configured"],
         });

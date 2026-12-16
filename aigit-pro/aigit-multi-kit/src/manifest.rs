@@ -85,10 +85,7 @@ pub struct Manifest {
     pub site: String,
     pub written: i64,
     pub seq: i64,
-    /// 兼容过渡：早期格式 1 现状单未写 `branch` 字段，缺省按 `None` 读入（见 `docs/multi/remote.md`）。
-    /// 删除条件：升至格式 2 或所有旧版现状单不再需要兼容时改为必填 `String`。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
+    pub branch: String,
     pub main: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_shared: Option<String>,
@@ -97,6 +94,12 @@ pub struct Manifest {
     pub changes: BTreeMap<String, ChangeEntry>,
     #[serde(default)]
     pub landed: BTreeMap<String, LandedEntry>,
+    /// 子插件提交的 blob，和 manifest.json 一起装进现状单的树。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: BTreeMap<String, String>,
+    /// 暂停草稿时没有声明开关的变化，不能按空清单关掉所有改动。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drafts_paused: bool,
 }
 
 impl Manifest {
@@ -112,6 +115,8 @@ impl Manifest {
             && self.merge_rules == other.merge_rules
             && self.changes == other.changes
             && self.landed == other.landed
+            && self.facts == other.facts
+            && self.drafts_paused == other.drafts_paused
     }
 
     /// 这份现状单声明“本机名下应该在远端上的版本引用”集合：`changes.*.latest` 加上 `landed.*.commit`。
@@ -208,7 +213,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedManifest> {
         .and_then(Value::as_u64)
         .ok_or_else(|| Error::new("manifest", "现状单缺少整数 format 字段"))?;
     let format = u32::try_from(fmt).unwrap_or(u32::MAX);
-    if format > MANIFEST_FORMAT {
+    if format != MANIFEST_FORMAT {
         return Ok(ParsedManifest::UnsupportedFormat {
             format,
             machine: obj
@@ -251,21 +256,28 @@ pub fn next_seq(now_secs: i64, prev_seq: Option<i64>) -> i64 {
 /// 把一份正常现状单写成无父提交并返回提交号（树里只有一个文件 `manifest.json`）。
 pub fn write_active_commit(repo: &Repo, manifest: &Manifest) -> Result<String> {
     let json = serde_json::to_vec_pretty(manifest)?;
-    write_raw_commit(repo, &json)
+    write_raw_commit(repo, &json, &manifest.facts)
 }
 
 /// 把一份已注销现状单写成无父提交并返回提交号。
 pub fn write_forgotten_commit(repo: &Repo, manifest: &ForgottenManifest) -> Result<String> {
     let json = serde_json::to_vec_pretty(manifest)?;
-    write_raw_commit(repo, &json)
+    write_raw_commit(repo, &json, &BTreeMap::new())
 }
 
-fn write_raw_commit(repo: &Repo, payload: &[u8]) -> Result<String> {
+fn write_raw_commit(
+    repo: &Repo,
+    payload: &[u8],
+    facts: &BTreeMap<String, String>,
+) -> Result<String> {
     let blob = repo
         .run_input(&["hash-object", "-w", "--stdin"], Some(payload))?
         .checked(|| "git hash-object 写现状单".into())?
         .text();
-    let tree_entry = format!("100644 blob {blob}\tmanifest.json\n");
+    let mut tree_entry = format!("100644 blob {blob}\tmanifest.json\n");
+    for (name, oid) in facts {
+        tree_entry.push_str(&format!("100644 blob {oid}\tfact-{name}\n"));
+    }
     let tree = repo
         .run_input(&["mktree"], Some(tree_entry.as_bytes()))?
         .checked(|| "git mktree 写现状单".into())?
@@ -375,12 +387,14 @@ mod tests {
             site: "laptop:/work/demo".into(),
             written: 1_700_000_000,
             seq,
-            branch: Some("main".into()),
+            branch: "main".into(),
             main: "0000".into(),
             synced_shared: Some("0000".into()),
             merge_rules: "0123456789abcdef".into(),
             changes,
             landed,
+            drafts_paused: false,
+            facts: BTreeMap::new(),
         }
     }
 
@@ -414,15 +428,11 @@ mod tests {
         let parsed_no_seq = parse(future_no_seq).unwrap();
         assert!(is_newer(&parsed_no_seq, Some(&ParsedManifest::Active(m))));
 
-        // 旧版现状单（没有 branch 字段）照旧可解析，branch 为 None。
         let legacy_no_branch = br#"{
             "format": 1, "machine": "m1", "name": "box", "site": "box:/r",
             "written": 100, "seq": 100, "main": "0000", "merge_rules": "1111"
         }"#;
-        match parse(legacy_no_branch).unwrap() {
-            ParsedManifest::Active(lm) => assert_eq!(lm.branch, None),
-            other => panic!("expected Active, got {other:?}"),
-        }
+        assert!(parse(legacy_no_branch).is_err());
     }
 
     #[test]

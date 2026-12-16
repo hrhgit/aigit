@@ -46,6 +46,7 @@ impl Alarm {
 pub struct AlarmInput<'a> {
     pub remote: &'a str,
     pub versions: bool,
+    pub check: Option<&'a crate::check::Check>,
     pub running: bool,
     pub paused: bool,
     pub local_branch: &'a str,
@@ -150,6 +151,19 @@ fn push_state_alarms(input: &AlarmInput<'_>, alarms: &mut Vec<Alarm>) {
         });
     }
 
+    if let Some(check) = input.check
+        && check.decision == crate::check::Decision::Failed
+    {
+        alarms.push(Alarm {
+            kind: "gate",
+            text: format!(
+                "提交 {} 的推前检查未通过，修好后继续落地。{}",
+                short_id(&check.commit),
+                check.detail
+            ),
+            since: check.since,
+        });
+    }
     if !input.paused {
         push_not_shared_alarm(input, alarms);
     }
@@ -205,6 +219,11 @@ fn last_round_error_alarm(
             };
             ("refs_refused", text)
         }
+        "gate" => (
+            "gate",
+            format!("共有主干未接收本机落地，修好后继续落地或用 aigit revert 撤回。{detail}"),
+        ),
+        "fact_plugin" => ("fact_plugin", detail.to_string()),
         "remote_error" => {
             let text = if detail.is_empty() {
                 format!("访问远端 {remote} 出错")
@@ -330,6 +349,7 @@ mod tests {
             compute(&AlarmInput {
                 remote: "origin",
                 versions: false,
+                check: None,
                 running: true,
                 paused: false,
                 local_branch: "main",

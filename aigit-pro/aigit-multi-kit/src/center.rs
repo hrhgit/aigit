@@ -19,7 +19,7 @@ pub struct MainInfo {
 
 /// 中心里归本机的一笔落地记录摘要（供 `landed` 与 `trunk_segment` 共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OwnLandingRecord {
+pub struct OwnLandingRecord {
     pub version: String,
     pub live: bool,
 }
@@ -144,7 +144,7 @@ impl CenterConn {
     }
 
     /// 批量查归本机的落地映射：`(change_id, main_commit) -> OwnLandingRecord`（`landed` 与 `trunk_segment` 共用）。
-    pub(crate) fn own_landings_map(
+    pub fn own_landings_map(
         &mut self,
         self_machine: &str,
         change_ids: &[String],

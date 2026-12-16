@@ -9,10 +9,10 @@ use crate::peer_sync;
 use crate::refs;
 use crate::remote::{self, PushItemStatus, PushOp, RejectKind, map_push_rejection};
 use crate::sweep;
-use crate::theirs;
 use crate::{
     CenterConn, Error, Repo, Result, acquire_round_lock, change_owner, err, now, short_id,
 };
+use aigit_multi_kit::versions::close_changes;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -334,7 +334,7 @@ fn close_peer_open(
         .filter(|ch| change_owner(ch, self_machine) == target_id)
         .filter_map(|ch| ch["id"].as_str().map(|id| (id.to_string(), "closed")))
         .collect();
-    let res = theirs::close_changes(repo, remote_name, center, &targets, &staging)?;
+    let res = close_changes(repo, remote_name, center, &targets, &staging)?;
     if let Some(first_err) = res.errors.into_iter().next() {
         return err("aigit", first_err);
     }

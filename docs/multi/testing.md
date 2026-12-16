@@ -6,7 +6,17 @@
 
 Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 
-模型里有：几台机器，各有一条主干和一个中心；一个远端，是一组引用，只会“接在后面才收”；每台机器的同步程序。动作包括本机落地、撤回、记版本、关改动，以及一轮内的每一步；任何两步之间可插入别机动作、被杀、推送做成但回答丢、远端换空。
+2026-12-10 的两轮模型和复审保存在 [模型记录](model-findings.md)。现行的 `Exchange.lean` 和 `Schedule.lean` 证明下表性质的部分环节。重放、故障注入和真仓库场景接着检查实现。复现命令从仓库根目录运行。
+
+```sh
+formal/check.sh
+cargo build
+cargo test -p aigit-multi
+cargo test -p aigit --test sim multi
+cargo test -p aigit-web --test multi
+cargo test -p aigit-setup --test multi
+AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
+```
 
 要证的：
 
@@ -23,10 +33,18 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 
 反例（把做法改错一点就坏）：先改本机主干再推、各保第一父提交线、靠版本引用在不在关改动、现状单不带序号。模型证不了的：git 合并结果、远端限额、时间。
 
+### 2026-12-15 的适用范围
+
+- 公有历史用追加的批次表示，父位置用历史长度表示。`Schedule.converges` 对任意交错证明，有限批次停止增长后，若每批以后都还有机会在本机中断之间完成读与发送，最终历史稳定且含每批，下一次跟进的机器能追上。允许任意多次抢输，未保证持续增加新工作的各方按时得到推送机会。
+- `Exchange.accounted` 给定切分位置，核对生效的前缀与退回的后缀合起来完整。冲突位置和 Git 合并行为靠真程序重放，主干上的落地记录靠真中心核对。对定局、可达历史和各台归因，仍有旧模型的提交级性质和单独的侧边合并回归。
+- `Exchange.accept` 与 `deliver` 只看一项改动，收到不同来源的单子按序号认新，未到基线等，暂停保留，已在本机关掉的保持关闭。主干检查与测试结论分别绑定候选和测试上下文。永久断网、人工改写、持续拒收、同号重装、进程杀死时磁盘上的中间状态各由对应场景界定。
+- `formal/verify_exchange.py` 改坏 19 处动作或条件，逐条要求 Lean 在指定定理内报错。`formal/multi-golden.jsonl` 保存五种分叉。`formal/check.sh` 核对轨迹并跑变异，默认级 Rust 测试只读轨迹。
+
 ## 模拟：真程序，假网络
 
 - 远端调用只在 `src/remote.rs` 一处（强制 `LC_ALL=C`），分问（`ls-remote`）、拉（`fetch`）、推（`push`）；故障注入与暂停协议在 `src/remote_fault.rs`（`AIGIT_TEST_ERRORPOINT`、`AIGIT_TEST_PAUSE`）。测试全部用本地临时裸仓库，不连任何真实远端。
-- 随机 3 机收敛场景已在 `tests/trunk_three_machines.rs`；内核六条不变量联动核对与模型轨迹重放等模型照改过协议重做后接入。
+- 随机 3 机收敛见 `tests/trunk_three_machines.rs`。`crates/aigit/tests/sim/multi.rs` 用两台真中心演练中间一次落地冲突、后面还有独立改动的交错，逐步查内核六条不变量。
+- 对应的扩展包回归还有 `aigit-setup/tests/multi.rs`、`aigit-web/tests/multi.rs`、`aigit-{test,web,crosscheck}/tests/merge_trunk.rs`、`crates/aigit/tests/release/package.rs`，分别检查接入、总览、侧边归因和各发行包。
 
 ## 当前测试套（`aigit-pro/aigit-multi/`）
 
@@ -34,7 +52,7 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 
 | 测试文件 | 覆盖范围 |
 |---|---|
-| `src/*` 单元测试 | 配置解析与默认值（含 `alarmAfter`）、GitHub URL、现状单序列化（含 `synced_shared`）与 `next_seq`/`is_newer`、`identity` 五态分类、故障规则解析、`landed` 线性/合并带入时间与 `keepDays=0`、让路退回说明格式与识别、常驻调度/`read_daemon_pid` 存活核对与 `daemon.log` 截断、`state.json` 独立 `config_error`/按远端 `offline_since`/旧格式兼容、`alarms` 现算 |
+| `src/*` 单元测试 | 配置解析与默认值（含 `alarmAfter`）、GitHub URL、现状单序列化（含 `synced_shared`）与 `next_seq`/`is_newer`、`identity` 五态分类、故障规则解析、`landed` 线性/合并带入时间与 `keepDays=0`、让路退回说明格式与识别、常驻调度/`read_daemon_pid` 存活核对与 `daemon.log` 截断、`state.json` 独立 `config_error`/按远端 `offline_since`/旧格式拒绝、`alarms` 现算 |
 | `tests/remote_unit.rs` | `ls-remote`/`push --porcelain` 解析、全部远端错误分类（离线/权限/只读/`chmod 000`/钩子拒收） |
 | `tests/versions_sync.rs` | 双方改同文件算冲突（1）、换新版删旧引用、基线未到 `waiting`（9 前半）、对面关了与排队保护（11 前半）、`landed` 未进本机主干不关、本地手动关 `closed_here`、远端换空恢复（12） |
 | `tests/identity_and_faults.rs` | 重号停机与 `--moved`（13）、`forget` 与重装接回（14）、旧现状单不盖新单（20）、`format`/`merge_rules` 警报、每两步间被杀恢复（7）、推送成功回答丢失（8）、断网重连（6） |
@@ -45,8 +63,8 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 | `tests/regressions_push_and_sweep.rs` | 三步推每两步及超 150 条批间强杀/丢回复恢复、每日清扫（删本机孤儿、保留未知改动与他机引用） |
 | `tests/regressions_f21_f25.rs` | F-21…F-25 回归（回拨/重装 `seq` 不倒退、`StaleLease` 高格式与拉取错分类、空远端不复活过期落地、`forget` 分批失败与重跑补扫、中文 locale/只读裸仓/主干钩子拒收） |
 | `tests/regressions_daemon_and_state.rs` | F-11…F-20 与 F-26…F-33 回归（`keepDays` 变更与每小时计时、收对端时并发本机发布、全拒不空转计数、`push_deferred` 下 `idleExit` 不提前退、坏配置不刷屏且独立 `config_error` 不盖成功轮、`state.json` 删除不丢 `forgotten` 警报、`versions` 切换恢复 `waiting`、`uninstall` 坏配置与离线重跑、坏对端隔离/切远端/消失机器/孤儿暂存清理） |
-| `tests/trunk_follow_and_merge.rs` | 落后跟上（含工作目录盘上内容与 `--main-only`）、并行无冲突分叉合并（父提交顺序与说明）及静默收敛 |
-| `tests/trunk_yield.rs` | 抢输让路（`Aigit-Multi-Yield` 退回提交、保留先到内容、`aigit-agent` 转述撤回）、多笔只退最早冲突落地、二次冲突退回 `merge-base` |
+| `tests/trunk_follow_and_merge.rs` | 落后跟上（含工作目录盘上内容、先手动 `git pull` 保留原提交与 `--main-only`）、并行无冲突分叉合并（父提交顺序与说明）及静默收敛 |
+| `tests/trunk_yield.rs` | 抢输让路（`Aigit-Multi-Yield` 退回提交、保留先到内容、`aigit-agent` 转述撤回）、从最早改到冲突文件的落地起整段退回、二次冲突退回 `merge-base` |
 | `tests/trunk_main_conflict.rs` | `main` 手工提交/人工 `aigit revert` 冲突停下报 `main_conflict`（版本照推照收、`git revert` 后恢复）、`alarmAfter`/`not_shared` 警报 |
 | `tests/trunk_rewritten.rs` | 远端强推改写 `status` 现算 `remote_rewritten`（含丢 `state.json` 后即刻从现状单识别）、收版本关闭等待 `synced_shared` 与未同步撤回（`model-findings.md` 第 3 处）、空转指纹含 `site` 与按远端 `offline_since` 跨切换保留 |
 | `tests/trunk_faults.rs` | 推合并提交后 `advance` 前强杀恢复无多余合并提交、并发新落地重并收敛、排着让路退回不重复排且 `status` 展示 |
@@ -56,9 +74,16 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 | `tests/ux_lifecycle_and_messages.rs` | `install` 后后台常驻自启且不靠本机事件收对端落地、未运行报 `not_running`、`stop`/`start` 停用不被事件拉起与恢复补齐、`run` 两种情形输出、`merge_rules` 警报与改齐自动重发、`--dry-run` 顺序/机器计数不含已注销/进行中快照一致/“等下一轮推上去”、让路提交分段与只含让路的合并说明 |
 | `tests/version.rs` | `version` 文本与 JSON 契约 |
 | `tests/bench_large.rs`（`AIGIT_TEST_LONG=1`） | 3 机 × 200 改动（600 改动）量空转耗时/进程数、1 版收发耗时/进程数与远端字节数（实测结果见 `versions.md`） |
+| `tests/exchange_model.rs` | 五种模型分叉，核对父提交、退回范围、工作树、落地记录、事件、队列、重跑 |
+| `tests/sources.rs` | 只拉来源与主远端同时提供同一张单，断网、恢复、晚到、关闭、仅主干隔离 |
+| `tests/notify.rs` | 19，通知早于下一次轮询、主远端断开后直连、通知中断回轮询和重连 |
+| `tests/service.rs` | 登录启动预演、登记、重跑、卸载与文件归属 |
+| `tests/facts.rs` | 多家提供方、选择方向、独立失败、卸装与 v1 接口 |
+| `tests/shared_tests.rs` | 指定运行机、三机红绿、作者待办、JUnit 消失和恢复、过期、环境、超时、运行机切换、未见草稿的落地和自动测试 |
+| `tests/server.rs` | 裸仓库预演与创建，重复安装，快进、拒收、临时对象、最终提交、身份、通知 |
+| `tests/github.rs` | GitHub 私有仓库、规则集、重跑、候选和抢先后换提交，使用模拟 `gh` 与本地裸仓库 |
 
-## 留待后续轮次测的情况
+## 真机与测量
 
-- **模型轨迹重放与内核六条不变量联动核对**：等下一轮 Lean 模型照改过协议重做后接入。
-- **19, 21**：服务器通知程序 `wait` 与降级轮询、新机器 `aigit setup --remote` 零基础全流程演练。
-- **持续要量的**：不同远端（含 GitHub）端到端延迟、对象增长与回收、GitHub 限额、抢输收敛耗时。
+- 21，`aigit setup --remote` 从空裸仓库和新克隆接入。Linux 和 Windows 临时路径下安装发行包，跑预演、重复接入、共享草稿、暂停、追上、共享测试和卸载。Linux 另用 OpenSSH 回环、两个身份与临时裸仓库验证通知。机器与命令的实测记录见 [工作记录](../../worklog/2026/2026-12-15-multi.md)。
+- 性能脚本统计 600 个改动下的空转、发送、接收、Git 进程数与远端对象增量，见 [版本交换](versions.md)。远端命令次数见 [SSH](ssh.md)。公网延时、GitHub 限额与云端 Actions、macOS 登录实际启动仍需对应环境测量。

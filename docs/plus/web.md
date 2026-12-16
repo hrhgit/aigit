@@ -20,6 +20,7 @@
 
 ## 页面上有什么
 
+- **多机同步。** 从本机的 `aigit multi status` 读取共有主干和各机器的位置。现状单里仍活跃的机器即使没有工作目录也会列出，显示最近更新时间、滞后和过期情况。测试区显示配置的运行机、环境与等待原因。见 [共用测试](../multi/facts.md)。
 - **谁在改什么。** 按机器、目录列出：谁（名字三段，见 `../core/names.md`）、在改哪些文件、闲着、忙着还是卡住了。
 - **会撞的地方。** 改动之间、改动和主干之间的冲突，交叉检查挑出来的会坏的调用。
 - **主干。** 排着的条目、最近的落地和结果；主干的测试好没好，坏了是哪次落地、谁在修。
@@ -93,6 +94,7 @@
 `/api/state` 的字段固定，只加不改：
 
 - `seq`：总览看到第几个事件；`time`；`repo`。
+- `machines[].sync` 来自现状单，含 `written`、`main`、`synced_shared`、`stale`、`missing`、`forgotten`、`facts`。`main.tests.shared` 来自 `aigit-test`。多机页面和接口用例见 `aigit-plus/aigit-web/tests/multi.rs`。
 - `machines`：每台机器 `machine`（机器号，本机直接从中心 `{"op":"main"}` 的 `machine` 拿，不知道在哪的是 `null`）、`name`（三段名字里的机器名，没有是 `null`）、`local`、`dirs`。每个目录 `dir`、`branch`、`change`、`title`、`who`、`who_text`（照 `../core/names.md` 的写法，没有 `who` 退回 `name`）、`files`、`files_total`、`conflicts`、`versions`、`landed`、`updated`、`gone`、`agent`、`state`。本机的目录来自 `aigit dirs`，闲着的也列；别的机器上的、目录已经没了的进行中的改动按 `show` 的 `dir.machine` 分，未知机器改动始终 `local: false`。
 - 每个目录还有 `version`、`version_seq`：改动最新的一版和它的序号（第二版加的，落地按钮用）。
 - `state`：`busy`、`idle`、`stuck`（按现状：有报警、和主干冲突或有未完成的要办话 `todo: true`；`agent.blocked` 只是历史累计次数，不把健康目录标成 `stuck`，页面上只作统计提示）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲直接看 `aigit agent status` 的 `idle`（有时间戳为 `idle`，否则为 `busy`）。

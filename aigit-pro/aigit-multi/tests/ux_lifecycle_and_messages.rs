@@ -465,8 +465,11 @@ fn assert_yield_commit_format_and_trailers(
     );
 
     // 3. 让路说明本身用 git interpret-trailers --parse 认得出 Aigit-Multi-Yield 尾注。
-    let formatted =
-        aigit_multi::yield_msg::format_yield_message(&["shared.txt".into()], &b.machine_id());
+    let formatted = aigit_multi::yield_msg::format_yield_message(
+        &["shared.txt".into()],
+        &b.machine_id(),
+        &[beta_short],
+    );
     let out = b.inner.exec(
         platform::git_program(),
         b.repo(),
@@ -484,7 +487,7 @@ fn assert_yield_commit_format_and_trailers(
 }
 
 #[test]
-fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() {
+fn yield_commit_paragraphs_interpret_trailers_and_merge_subject() {
     let cluster = Cluster::new("ux-yield-msg", &["alpha", "beta"]);
     let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
     a.install_origin();

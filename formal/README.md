@@ -6,7 +6,7 @@
 cd formal && ./check.sh
 ```
 
-`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v3-golden.jsonl` 与模型生成的一样，并运行 `verify_queue_v3_golden.py` 按内容模型独立复算每条 `QueueV3` 轨迹。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
+`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v3-golden.jsonl` 与模型生成的一样，并运行 `verify_queue_v3_golden.py` 按内容模型独立复算每条 `QueueV3` 轨迹。多机部分另核对 `multi-golden.jsonl`，运行 `verify_exchange.py` 验证关键动作或条件改错后，相应定理的证明失败。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
 
 ## 旧版的（对的是旧版服务器）
 
@@ -78,7 +78,14 @@ cd formal && ./check.sh
 
 扩展只模拟单文件的一个差异块，冲突路径固定为 `f`，提交说明与身份由测试固定。`clean_unique` 证明给定三方内容时这两种规则若都产生候选，内容相同。候选实质变化由换版或父提交改变覆盖。一般多文件冲突明细、同输入产生不同干净树的自定义驱动、外部配置与引用并发写、对象回收、权限、数据库迁移和锁竞争留给真实仓库专项测试。固定模型的 `reachable_inv`、全动作幂等和崩溃重试等定理仍以原 `Step` 为范围，扩展没有证明所有可达状态都满足 `Inv` 或任意交错下最终落地。
 
-## 多机（`AigitFormal/Multi/`，对的是 `docs/multi/` 与 `docs/plugins/multi-machine.md`，第二轮）
+## 多机交换与并推（`AigitFormal/Multi/`，2026-12-15）
+
+- `Exchange.lean` 把每个改动投影到现状单序号、最新版本、所需基线和暂停开关。已知位置追上后再应用。另核对测试机、提交、定义与环境，以及是否超时和核实。主干模型把本机一段落地按冲突位置切成生效前缀和退回后缀。检查结果绑定候选及其父位置。
+- `Schedule.lean` 将读、带父位置发送、中断、空转分成动作。固定有限批次，允许任意交错。批次号指代固定的 Git 提交。每次成功追加都减少缺少的批次数，所以远端最终稳定。公平只要求每批在任何时刻之后都还有不被本机中断打断的读和发送机会。在稳定后完成一次这样的尝试，远端必定含有这个批次。之后只含这些批次和初始历史的机器下一次拉取即可跟上。`fair_pair` 给出两方的公平计划，`race_recovery` 核对并推、抢输、中断和重发的具体步骤。
+- `Golden.lean` 生成五种分叉，`aigit-pro/aigit-multi/tests/exchange_model.rs` 用真程序重放。每次调整模型后从 `formal/` 运行 `lake env lean --run AigitFormal/Multi/Golden.lean > multi-golden.jsonl`，核对差异，再跑 `./check.sh` 与重放测试。
+- `verify_exchange.py` 逐个替换动作、删除条件，检查 Lean 的结构化错误落在指定定理中。模型的适用范围、尚需真程序验证的部分见 [验证](../docs/multi/testing.md)。旧模型的补请与回目录假设见 [历史复审](../docs/multi/model-findings.md)。
+
+## 多机历史模型（`AigitFormal/Multi/`，第二轮）
 
 照 2026-12-10 新多机方案与第二轮规则改法（抢输改退回、补请须主干已合上共有主干、撤回统一提交级、落地不关改动、现状单 `changes` + `landed` 与 `forgotten seq`、持久化 `acceptedSheets`、`site`+CAS 与 `pre-land` 挡退回）建模与证明（45 个模块文件 + `Multi.lean`，零 `sorry`、零自定义公理、零 `native_decide`，`Axioms.lean` 核验全部 117 条 `Multi.*` 声明；这一轮不生成对照轨迹）：
 
@@ -147,7 +154,3 @@ cd formal && ./check.sh
 24. **`serve` 在查过之后被杀，没经服务器的取消之后，孤儿写进队落地。** `serve` 拿着写锁、请求过了会话检查，交给它起的 `aigit request` 子进程写；`serve` 被杀，锁跟着放掉，子进程之后才写。这中间服务器上还查不到这个请求，三种取消都不经服务器、不进 `withdrawn_requests`：下一次同步的阶段 B 再送被判太旧、记 `older`，`pre-land` 凭这条不放行落地（`orphan_lands_after_denial`），或取消阶段凭它直接放行（`orphan_lands_after_denied_cancel`）；同步拿着 `pass.lock` 时来的取消记进 `want_cancel`，阶段 B 查不到，只在本机取消（`orphan_lands_after_wanted_cancel`）。孤儿写落下后请求进队落地，本机条目已取消或不放行。经服务器的取消内核会拒掉孤儿写（`orphan_write_fenced`、`withdrawn_never_requester`）。没有写锁、查和写分两步时一样（`unlocked_lands_after_denied_cancel`）。代码：`server/mod.rs` `handle_in_session`（写锁随 `serve` 进程放掉，子进程照写）、`land.rs` `pre_land_cancel`（有 `denial_for` 即放行，不连服务器）、`up/requests/reconcile.rs` `send_one`（有 `want_cancel` 时 `cancel_local_entry`，不问服务器）。代码已按统一作废入口（`up/requests/mod.rs::retire_request`，全部作废路径与旧格式请求号一律先向服务器发 `cancel {if_request}` 了结后再写 `denials`）改（upfinish），模型待重证。
 25. **`server.db` 丢了以后会话号从 1 重来，旧连接的写和新会话撞号。** 旧连接还开着，拿着丢之前的会话号；丢了以后同一台机器 `hello` 又从 1 数起。比较是 `<` 时，号比新会话大的旧写都过（`stale_alarm_after_loss_lt`）；upwire3 改成 `≠` 后挡住这些（`stale_alarm_after_loss_ne`），号正好相等的照样过：旧的清警报抹掉新报的 `apart`（`stale_alarm_after_loss_ne_equal`）。阶段 B 只在本机办的取消靠同步的 `hello` 让路上的写过期，撞号后旧的送出照样写进去，请求落地（`wanted_cancel_lands_after_loss`，`<`、`≠` 都是）。代码：`server_state.rs` `next_session`（没有记录时 `VALUES(?1, 1, ?2)`）、`server/session.rs` `check_session`（只比 `epoch == cur`，不看 `instance_id`）、`up/requests/reconcile.rs` `send_one`。代码已按每次 `hello` 生成随机 128 位会话号取代顺序计数器（`server_state.rs::next_session`、`server/session.rs::check_session`，升级时旧连接一律算过期）改（upfinish），模型待重证。
 26. **阶段 B 只在本机办的取消，`canceled` 拒绝丢了以后请求又被送出。** 同步拿着 `pass.lock` 时来了取消，记进 `want_cancel`；阶段 B 在服务器上查不到这个请求，先清 `want_cancel`，再 `cancel_local_entry`：写 `canceled` 拒绝、再经本机链接取消。在写下拒绝之后、本机取消之前断电，`state.db` 丢了后写的拒绝、留下先写的清除：本机条目还在等，`want_cancel`、拒绝都没了，服务器上也没有记录（`withdrawn_requests` 里没有，不是哪条的请求者），下一次同步的阶段 B 把它当成新请求送出，落地（`deny_cancel_lost_unseen`）。阶段 A 经服务器办的取消没有这个问题：服务器记着，下一次同步重写拒绝（`deny_cancel_lost_redone`、`cancel_redone`）。upreq2 之前（`envCancel`）同一处是当场取消，模型里没有这个窗口。代码：`up/requests/reconcile.rs` `send_one`（`clear_want_cancel` 在 `cancel_local_entry` 前）、`up/requests/mod.rs` `cancel_local_entry`（`set_canceled_denial` 后才 `op: cancel`）。代码已按 `retire_request` 先经服务器 `cancel {if_request}` 了结、再在单笔事务（`State::record_settled`）里删 `want_cancel` 并写 `denials` 改（upfinish），模型待重证。
-
-## 下一步
-
-- 已停用的 `aigit-upstream` 不再生成对照文件或重放测试；等以后按外置服务重做多机同步时再另建模型与对照轨迹（见 `docs/plugins/multi-machine.md`）。

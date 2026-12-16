@@ -100,6 +100,8 @@ pub struct StatusReport {
     pub held: Vec<HeldInfo>,
     pub alarms: Vec<AlarmInfo>,
     pub notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<crate::shared::SharedStatus>,
 }
 
 /// Collect live repository, config, lock, and state information into a `StatusReport`.
@@ -107,7 +109,11 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
     let config = Config::load(repo)?;
     let configured = config.is_configured();
     let main = repo.main_commit()?;
-    let db = StateDb::open_if_exists(&repo.state_dir)?;
+    let mut db = StateDb::open_if_exists(&crate::shared::db_dir(repo, &config))?;
+    let shared = crate::shared::status(db.as_ref(), &config, main.as_deref())?;
+    if config.receives() && shared.as_ref().is_some_and(|s| s.state != "settled") {
+        db = None;
+    }
     let meta = |key| db.as_ref().map(|db| db.get_meta(key)).transpose();
     let (last_tested, last_passed) = (
         meta("last_tested")?.flatten(),
@@ -182,6 +188,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         held,
         alarms,
         notice,
+        shared,
     })
 }
 
@@ -364,6 +371,20 @@ pub fn render_text(s: &StatusReport) -> String {
         s.mode,
         s.registration.format_status()
     )];
+    if let Some(shared) = &s.shared {
+        let state = match shared.state.as_str() {
+            "settled" => "已复用本次主干结论",
+            "publishing" => "本机运行并发布结论",
+            "different_suite" => "测试定义不同，等待匹配的结论",
+            "different_environment" => "测试环境不同，等待匹配的结论",
+            "unverified" => "运行机尚未测出结论",
+            _ => "等待当前主干的测试结论",
+        };
+        lines.push(format!(
+            "运行机 {}（{}）  {state}",
+            shared.runner, shared.environment
+        ));
+    }
     if let Some(notice) = &s.notice {
         lines.push(format!("提示：{notice}"));
     }

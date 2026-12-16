@@ -53,6 +53,21 @@ enum Cmd {
         /// 只共用主干，写 aigit-multi.versions=false，不上传未落地版本与现状单
         #[arg(long = "main-only")]
         main_only: bool,
+        /// 共享现状单与插件结论，关闭草稿传输
+        #[arg(long, conflicts_with = "main_only")]
+        no_drafts: bool,
+        /// 启用现状单和草稿传输
+        #[arg(long, conflicts_with_all=["main_only","no_drafts"])]
+        drafts: bool,
+        /// 额外的只拉远端，可重复
+        #[arg(long, conflicts_with = "main_only")]
+        also: Vec<String>,
+        /// 启用主远端和各只拉来源的通知连接
+        #[arg(long)]
+        notify: bool,
+        /// 安装用户登录时启动的同步服务
+        #[arg(long)]
+        service: bool,
     },
     #[command(about = uninstall_about())]
     Uninstall,
@@ -65,6 +80,18 @@ enum Cmd {
         /// 只走一轮就退出
         #[arg(long)]
         once: bool,
+        #[arg(long, hide = true, conflicts_with = "once")]
+        login: bool,
+    },
+    /// 监听仓库的引用变化，输出 v1 JSON 行，供通知连接使用
+    Wait {
+        /// 服务器上的裸仓库或工作目录
+        repository: std::path::PathBuf,
+        /// 第一次变化后返回
+        #[arg(long)]
+        once: bool,
+        #[arg(long, hide = true)]
+        connected: bool,
     },
     /// 只读查看同步状态、机器列表、等主干改动与警报（不碰远端）
     Status,
@@ -88,6 +115,14 @@ fn main() {
 
 fn dispatch(cli: &Cli) -> Result<()> {
     let start = cli.global.start()?;
+    if let Cmd::Wait {
+        repository,
+        once,
+        connected,
+    } = &cli.cmd
+    {
+        return aigit_multi::notify::serve(&start.join(repository), *once, *connected);
+    }
     let repo = Repo::discover(&start)?;
 
     match &cli.cmd {
@@ -96,6 +131,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
             dry_run,
             moved,
             main_only,
+            notify,
+            also,
+            service,
+            no_drafts,
+            drafts,
         } => {
             let (val, text) = install::install(
                 &repo,
@@ -104,6 +144,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     dry_run: *dry_run,
                     moved: *moved,
                     main_only: *main_only,
+                    no_drafts: *no_drafts,
+                    drafts: *drafts,
+                    also: also.clone(),
+                    notify: *notify,
+                    service: *service,
                 },
             )?;
             cli.global.say(val, text);
@@ -120,7 +165,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let (val, text) = control::start(&repo)?;
             cli.global.say(val, text);
         }
-        Cmd::Run { once } => {
+        Cmd::Run { once, login } => {
             if *once {
                 let outcome = daemon::run_once(&repo)?;
                 cli.global.say(outcome.to_json(), outcome.render_text());
@@ -131,9 +176,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
                         "常驻模式的 aigit multi run 不支持 --json；单轮输出请加 --once",
                     );
                 }
-                daemon::run_daemon(&repo)?;
+                daemon::run_daemon(&repo, *login)?;
             }
         }
+        Cmd::Wait { .. } => unreachable!(),
         Cmd::Status => {
             let report = status::collect(&repo)?;
             let text = status::render(&report);

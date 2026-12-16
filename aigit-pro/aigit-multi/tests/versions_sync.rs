@@ -251,10 +251,10 @@ fn landed_version_stays_in_landed_and_keep_days_zero_drops_shared() {
     );
     assert_eq!(m_json["landed"][&landing_sha]["change"], c0);
     assert_eq!(m_json["landed"][&landing_sha]["commit"], v0);
-    assert!(
-        a.local_refs(&format!("refs/aigit/machines/{}", a.machine_id()))
-            .is_empty(),
-        "local refs/aigit/machines/<self> must not exist"
+    let direct = format!("refs/aigit/machines/{}", a.machine_id());
+    assert_eq!(
+        a.local_refs(&direct)[&direct],
+        cluster.remote_refs()[&direct]
     );
 
     // keepDays = 0：进了共有主干就不留，下一轮自动删掉远端版本引用。

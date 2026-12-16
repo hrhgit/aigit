@@ -242,7 +242,14 @@ pub fn handle_conflict(
         )));
     };
 
-    let msg = format_yield_message(conflicts, self_machine);
+    let affected = segment
+        .commits
+        .iter()
+        .skip_while(|c| c.first_parent.as_deref() != Some(&target))
+        .filter(|c| matches!(c.kind, SegmentCommitKind::OwnLanding { live: true, .. }))
+        .map(|c| short_id(&c.sha))
+        .collect::<Vec<_>>();
+    let msg = format_yield_message(conflicts, self_machine, &affected);
     let req = json!({
         "op": "enqueue",
         "to": target,

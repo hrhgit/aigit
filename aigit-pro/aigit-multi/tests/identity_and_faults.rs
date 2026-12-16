@@ -196,12 +196,14 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
             site: "h:/p".into(),
             written: 1_700_000_000 + seq,
             seq,
-            branch: Some("main".into()),
+            branch: "main".into(),
             main: "0000".into(),
             synced_shared: None,
             merge_rules: "1111".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            drafts_paused: false,
         })
     };
     assert!(manifest::is_newer(&mk(20), Some(&mk(15))));
@@ -267,7 +269,7 @@ fn format_and_merge_rules_alarms_appear_in_status() {
     );
     let diff_rules_oid = write_manifest_commit(
         a,
-        br#"{"format":1,"machine":"other001","name":"other","site":"h:/o","written":1700000000,"seq":2,"main":"0000","merge_rules":"deadbeef00000000","changes":{},"landed":{}}"#,
+        br#"{"format":1,"machine":"other001","branch":"main","name":"other","site":"h:/o","written":1700000000,"seq":2,"main":"0000","merge_rules":"deadbeef00000000","changes":{},"landed":{}}"#,
     );
     a.inner.git(
         a.repo(),

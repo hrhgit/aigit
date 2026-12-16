@@ -57,9 +57,15 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
     );
     assert_eq!(switch_mode.json["changed"], true);
     assert_eq!(switch_mode.json["versions"], false);
-    let back_full = a.multi(&["install", "origin", "--json"]);
+    // 刷新沿用仅主干，显式切换 --drafts 后重新共享草稿。
+    let refresh = a.multi(&["install", "origin", "--json"]);
+    assert_eq!(refresh.code, 0, "{refresh:?}");
+    assert_eq!(refresh.json["versions"], false);
+    assert_eq!(refresh.json["changed"], false);
+    let back_full = a.multi(&["install", "origin", "--drafts", "--json"]);
     assert_eq!(back_full.code, 0, "{} {}", back_full.out, back_full.err);
     assert_eq!(back_full.json["changed"], true);
+    assert_eq!(back_full.json["drafts"], true);
 
     // 卸载后撤干净，multi/ 整个目录删除，本机中心和主干不动。
     let main_before = a.main_commit();
@@ -414,8 +420,7 @@ fn assert_install_config_and_events(a: &common::Machine) -> (BTreeSet<String>, B
 fn assert_help_texts_match(a: &common::Machine, hook_added: &BTreeSet<String>) {
     let top_help = a.inner.exec(MULTI, a.repo(), &["--help"], &[], None);
     assert_eq!(top_help.code, 0);
-    assert!(!top_help.out.contains("--service"));
-    assert!(!top_help.out.contains("wait "));
+    assert!(top_help.out.contains("wait "));
 
     let install_line = top_help
         .out
@@ -434,6 +439,9 @@ fn assert_help_texts_match(a: &common::Machine, hook_added: &BTreeSet<String>) {
         .inner
         .exec(MULTI, a.repo(), &["uninstall", "--help"], &[], None);
     assert_eq!(install_help.code, 0);
+    for option in ["--service", "--also", "--notify", "--main-only"] {
+        assert!(install_help.out.contains(option), "{}", install_help.out);
+    }
     assert_eq!(uninstall_help.code, 0);
 
     for text in [

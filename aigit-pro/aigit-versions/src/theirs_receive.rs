@@ -1,40 +1,20 @@
-//! 收别的机器的新版本：筛选待拉列表、抗单条缺失批量拉取、验基线并记进本机中心。
+//! 收别的机器的新版本：筛选待收列表、验基线并记进本机中心。
 
 use crate::manifest::{self, ChangeEntry, Manifest, ManifestDir, ParsedManifest};
 use crate::refs;
-use crate::remote::{self, FetchSpec, SyncError};
-use crate::state::PeerError;
-use crate::theirs::{PeerApplyCtx, PeerStepFlags, TheirsResult, find_closed_locally};
+use crate::theirs::{PeerApplyCtx, PeerStepFlags};
 use crate::{CenterConn, Repo, Result, now, short_id};
+use aigit_multi_kit::versions::{
+    PeerError, TheirsResult, delete_staging_for_change, find_closed_locally,
+};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 /// 待接收的一条对端版本（已拥有数据，便于跨多台对端合并成一次 `git fetch`）。
 pub(crate) struct PendingVersion {
     pub(crate) cid: String,
     pub(crate) ver: String,
     pub(crate) entry: ChangeEntry,
-}
-
-/// 核对版本提交的唯一基线是否已在本机主干历史里（`theirs_receive` 与 `status` 共用）：
-/// - `Ok(Some(base))`：是单父提交但基线 `base` 尚未进入 `local_main`（即 `waiting`）；
-/// - `Ok(None)`：基线已在主干里，或非单父提交。
-pub(crate) fn waiting_base_on_main(
-    repo: &Repo,
-    local_main: &str,
-    commit: &str,
-) -> Result<Option<String>> {
-    let parents = repo.commit_parents(commit)?;
-    if parents.len() != 1 {
-        return Ok(None);
-    }
-    let base = parents.into_iter().next().expect("single parent");
-    if repo.is_reachable_ancestor(&base, local_main)? {
-        Ok(None)
-    } else {
-        Ok(Some(base))
-    }
 }
 
 /// 挑出对端现状单里需要拉取与接收的改动，跳过已最新和本机手动关闭的改动。
@@ -78,36 +58,6 @@ pub(crate) fn collect_to_receive(
         to_receive.push(item);
     }
     Ok(to_receive)
-}
-
-/// 把本轮所有对端机器缺失的版本合并成一次 `git fetch` 拉下来（遇 `MissingRef` 退回逐条跳过）。
-pub(crate) fn fetch_missing_versions(
-    repo: &Repo,
-    remote_name: &str,
-    items: &[(&str, &str)],
-    timeout: Option<Duration>,
-) -> std::result::Result<(), SyncError> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let all_commits: Vec<String> = items.iter().map(|(_, v)| (*v).to_string()).collect();
-    let missing: BTreeSet<String> = repo.missing_commits(&all_commits)?.into_iter().collect();
-    let mut seen_refs: BTreeSet<String> = BTreeSet::new();
-    let mut specs = Vec::new();
-    for &(cid, ver) in items {
-        if !missing.contains(ver) {
-            continue;
-        }
-        let remote_ref = refs::version_ref(cid, ver);
-        if seen_refs.insert(remote_ref.clone()) {
-            specs.push(FetchSpec {
-                remote_ref,
-                local_ref: refs::local_remote_version_ref(remote_name, cid, ver),
-            });
-        }
-    }
-    remote::fetch_resilient(repo, remote_name, &specs, timeout)?;
-    Ok(())
 }
 
 /// 逐条核对已拉取版本的基线并记进本机中心；单条异常记为 `peer_errors` 不挡其它条目。
@@ -244,24 +194,6 @@ fn publish_to_center(
                 since: now(),
             });
             flags.retry_next = true;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn delete_staging_for_change(
-    repo: &Repo,
-    remote_name: &str,
-    change: &str,
-    keep_commit: Option<&str>,
-    staging: &BTreeMap<String, String>,
-) -> Result<()> {
-    let prefix = refs::local_remote_change_versions_prefix(remote_name, change);
-    for refname in staging.keys() {
-        if let Some(commit) = refname.strip_prefix(&prefix)
-            && keep_commit != Some(commit)
-        {
-            repo.delete_ref(refname)?;
         }
     }
     Ok(())

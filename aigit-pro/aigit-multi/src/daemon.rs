@@ -2,7 +2,7 @@
 //! - `daemon.lock` 保证一个仓库同时只有一个常驻程序；
 //! - `round.lock` 串行化每一轮、`forget`、`uninstall` 和 `install` 写操作（最多等 30 秒）；
 //! - `run --once` 拿 `round.lock` 自己做一轮，不因常驻在跑而跳过；
-//! - 只有一处算“下次什么时候醒”，最短不低于 `pollInterval`，任何情况不空转；
+//! - 只有一处算“下次何时醒”，等待外部检查时按正常轮询间隔再查；
 //! - 每轮醒来比较启动时的程序文件，发现已升级替换就记一行日志、正常放锁退出；
 //! - 轮询本机事件用 `AIGIT_NO_RUNNER=1` 只读流，每轮用独立 `CenterConn` 跑完即关，不留 `[aigit] <defunct>` 僵尸；
 //! - 起中心流失败时同一原因只记一次日志、写入 `last_round`（错码 `center`）；
@@ -39,6 +39,7 @@ pub fn run_once(repo: &Repo) -> Result<RoundOutcome> {
         &cfg,
         &mut center,
         RoundOpts {
+            notification: None,
             respect_push_interval: false,
             force_full: false,
             allow_rejoin: false,
@@ -53,6 +54,7 @@ struct DaemonCtx {
     cfg: Config,
     config_error: Option<String>,
     poll_center: CenterConn,
+    notifications: crate::notify::Notifications,
     exe_watch: Option<ExeWatch>,
     version: String,
     last_center_error: Option<String>,
@@ -63,6 +65,7 @@ struct DaemonCtx {
     last_round_ok: bool,
     consecutive_errors: u32,
     push_deferred: bool,
+    awaiting_check: bool,
     last_local_activity: Instant,
     skip_initial_round: bool,
 }
@@ -85,8 +88,8 @@ fn can_keep_running(installed: bool, cfg: &Config) -> bool {
 
 /// 执行常驻 `aigit multi run`：未安装或已停用不建锁直接退；已有常驻在跑时前台说明 PID 并退出 0；
 /// 前台跑时在标准错误先印一行启动信息；`on-event` 拉起遇 `daemon.lock` 忙等 1 秒再看一次。
-pub fn run_daemon(repo: &Repo) -> Result<()> {
-    let background = std::env::var_os(ENV_BACKGROUND).is_some();
+pub fn run_daemon(repo: &Repo, login: bool) -> Result<()> {
+    let background = login || std::env::var_os(ENV_BACKGROUND).is_some();
     let from_event = std::env::var_os(ENV_FROM_EVENT).is_some();
     let after_install = std::env::var_os(ENV_AFTER_INSTALL).is_some();
     let is_foreground = !background && !from_event;
@@ -219,6 +222,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         };
 
     Some(DaemonCtx {
+        notifications: crate::notify::Notifications::open(repo, &cfg),
         cfg_watch,
         cfg,
         config_error: None,
@@ -233,6 +237,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         last_round_ok: true,
         consecutive_errors: 0,
         push_deferred: false,
+        awaiting_check: false,
         last_local_activity: now_inst,
         skip_initial_round,
     })
@@ -292,11 +297,20 @@ enum WaitEvent {
 
 fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
     let schedule = DaemonSchedule {
-        poll_interval: Duration::from_secs(ctx.cfg.poll_interval),
+        poll_interval: ctx.notifications.interval(
+            &ctx.cfg,
+            !ctx.last_round_ok || ctx.awaiting_check,
+            ctx.push_deferred,
+        ),
         idle_exit: Duration::from_secs(ctx.cfg.idle_exit),
         last_round_at: ctx.last_round_at,
         last_round_ok: ctx.last_round_ok,
-        consecutive_errors: ctx.consecutive_errors,
+        // 主远端掉线时，每轮仍要从在线的直连来源接收。
+        consecutive_errors: if ctx.cfg.versions && !ctx.cfg.also.is_empty() {
+            1
+        } else {
+            ctx.consecutive_errors
+        },
         push_deferred: ctx.push_deferred,
         last_local_activity: ctx.last_local_activity,
     };
@@ -313,6 +327,11 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
             ConfigCheck::Unchanged => {}
         }
 
+        if ctx.notifications.changed() {
+            return WaitEvent::Run {
+                woke_by_local: false,
+            };
+        }
         if poll_center_for_events(repo, ctx) {
             return WaitEvent::Run {
                 woke_by_local: true,
@@ -323,6 +342,7 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
         let due = match next {
             NextAction::RunAt(d) => {
                 if now_inst >= d {
+                    ctx.notifications.on_poll(repo, &ctx.cfg);
                     return WaitEvent::Run {
                         woke_by_local: false,
                     };
@@ -366,6 +386,7 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
             if ctx.config_error.take().is_some() {
                 set_config_error(repo, None, &ctx.version);
             }
+            ctx.notifications = crate::notify::Notifications::open(repo, &new_cfg);
             ctx.cfg = new_cfg;
             if !can_keep_running(installed, &ctx.cfg) {
                 ConfigCheck::Stop
@@ -440,6 +461,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
         &ctx.cfg,
         &mut round_center,
         RoundOpts {
+            notification: Some(ctx.notifications.mode()),
             respect_push_interval: true,
             force_full: false,
             allow_rejoin: false,
@@ -456,7 +478,13 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
             ctx.cursor = ctx.cursor.max(outcome.start_event);
             ctx.last_round_ok = true;
             ctx.consecutive_errors = 0;
-            ctx.push_deferred = outcome.push_deferred;
+            ctx.push_deferred = outcome.push_deferred || outcome.needs_retry;
+            // 检查结束不一定会动远端引用。照常轮询，避免当作欠推每秒问一次。
+            ctx.awaiting_check = !outcome.push_deferred
+                && outcome
+                    .check
+                    .as_ref()
+                    .is_some_and(crate::check::Check::waiting);
             // 同步常驻版本、PID 与独立 config_error（若配置仍损坏则保留警报而不覆盖真实 last_round）。
             ensure_daemon_meta_unlocked(
                 repo,

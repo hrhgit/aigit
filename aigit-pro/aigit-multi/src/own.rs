@@ -2,20 +2,19 @@
 //! 并拆出“加版本 / 换现状单 / 删旧引用”三步推送计划。
 
 use crate::identity::{SelfManifestState, SelfSync};
-use crate::landed::{self, LandedQuery};
-use crate::manifest::{self, ChangeEntry, Manifest, ManifestDir};
+use crate::manifest::{self, Manifest};
 use crate::refs;
 use crate::remote::PushOp;
 use crate::round::{RoundCtx, RoundOpts};
-use crate::{CenterConn, MANIFEST_FORMAT, Result, is_own_change};
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{CenterConn, MANIFEST_FORMAT, Repo, Result, is_own_change};
+use std::collections::BTreeSet;
 
-/// 准备好的本机现状单更新（只造提交对象按提交号推送，不写本地 `refs/aigit/machines/<本机>`）。
+/// 本机现状单与主远端上次确认的提交号。
 #[derive(Debug, Clone)]
 pub struct PendingManifest {
     pub manifest: Manifest,
     pub lease: Option<String>,
+    pub previous_seq: Option<i64>,
 }
 
 /// 第 2 步换单策略：直接换单、仅在主干第 1 步变化时补换、或不换。
@@ -73,6 +72,13 @@ pub struct OwnPlan {
 }
 
 impl OwnPlan {
+    pub(crate) fn advertise(&self, repo: &Repo) -> Result<()> {
+        if let ManifestPlan::Always(pending) = &self.manifest {
+            advertise(repo, pending)?;
+        }
+        Ok(())
+    }
+
     pub fn has_push(&self) -> bool {
         !self.add_version_ops.is_empty()
             || matches!(self.manifest, ManifestPlan::Always(_))
@@ -85,7 +91,6 @@ pub(crate) struct OwnInput<'a> {
     pub local_main: &'a str,
     pub shared_main: Option<&'a str>,
     pub synced_shared: Option<&'a str>,
-    pub open_changes: &'a [Value],
     pub self_sync: &'a SelfSync,
     pub opts: RoundOpts,
 }
@@ -111,19 +116,7 @@ pub(crate) fn plan(
         }
     };
 
-    let changes = build_open_changes(input.open_changes, &ctx.main_info.machine);
-    let landed_calc = landed::compute(
-        ctx.repo,
-        center,
-        &LandedQuery {
-            self_machine: &ctx.main_info.machine,
-            local_main: input.local_main,
-            shared_main: input.shared_main,
-            keep_days: ctx.cfg.keep_days,
-            now_secs: ctx.started_at,
-            on_disk: false,
-        },
-    )?;
+    let offer = crate::versions::offer(ctx, input.local_main, input.shared_main)?;
 
     let desired = Manifest {
         format: MANIFEST_FORMAT,
@@ -132,16 +125,20 @@ pub(crate) fn plan(
         site: ctx.self_site.clone(),
         written: ctx.started_at,
         seq: manifest::next_seq(ctx.started_at, input.self_sync.prev_seq),
-        branch: Some(ctx.main_info.branch.clone()),
+        branch: ctx.main_info.branch.clone(),
         main: input.local_main.to_string(),
         synced_shared: input.synced_shared.map(str::to_string),
         merge_rules: ctx.main_info.merge_rules.clone(),
-        changes,
-        landed: landed_calc.entries,
+        changes: offer.changes,
+        landed: offer.landed,
+        drafts_paused: ctx.cfg.drafts.is_none(),
+        facts: ctx.fingerprint.facts.clone(),
     };
     let desired_refs = desired.desired_version_refs();
 
+    let advertised = ctx.repo.read_ref(&refs::machine_ref(&desired.machine))?;
     if !policy.force_rewrite
+        && advertised == policy.lease
         && let Some(rm) = policy.prev_remote
         && rm.same_content(&desired)
     {
@@ -149,6 +146,7 @@ pub(crate) fn plan(
             manifest: ManifestPlan::IfTrunkChanges(PendingManifest {
                 manifest: desired,
                 lease: policy.lease,
+                previous_seq: input.self_sync.prev_seq,
             }),
             current_remote_refs: desired_refs,
             ..OwnPlan::default()
@@ -173,10 +171,28 @@ pub(crate) fn plan(
         manifest: ManifestPlan::Always(PendingManifest {
             manifest: desired,
             lease: policy.lease,
+            previous_seq: input.self_sync.prev_seq,
         }),
         delete_version_refs,
         current_remote_refs: desired_refs,
     })
+}
+
+/// 本机供直连读取的单子独立于主远端的已确认抄本。两条路共用一个序号空间。
+pub(crate) fn advertise(repo: &Repo, pending: &PendingManifest) -> Result<String> {
+    let desired = &pending.manifest;
+    let refname = refs::machine_ref(&desired.machine);
+    let mut next = desired.clone();
+    if let Some((oid, manifest::ParsedManifest::Active(prev))) = manifest::read_ref(repo, &refname)?
+    {
+        if prev.same_content(desired) && pending.previous_seq.is_none_or(|seq| prev.seq > seq) {
+            return Ok(oid);
+        }
+        next.seq = desired.seq.max(prev.seq.saturating_add(1));
+    }
+    let oid = manifest::write_active_commit(repo, &next)?;
+    repo.update_ref(&refname, &oid)?;
+    Ok(oid)
 }
 
 struct SelfPolicy<'a> {
@@ -238,37 +254,6 @@ fn resolve_self_policy<'a>(
     }
 }
 
-fn build_open_changes(open_changes: &[Value], self_machine: &str) -> BTreeMap<String, ChangeEntry> {
-    let mut changes = BTreeMap::new();
-    for ch in open_changes {
-        // 没有目录挂着的改动（落地被撤回、内核重开时目录早已收尾）不是谁在做的活，
-        // 命令行下一次收尾就关掉它；推出去会在对端闪现一个“进行中的改动”。
-        if !is_own_change(ch, self_machine) || ch["dir"]["attached"] == Value::Bool(false) {
-            continue;
-        }
-        let Some(cid) = ch["id"].as_str() else {
-            continue;
-        };
-        let Some(latest_commit) = ch["latest"]["commit"].as_str() else {
-            continue;
-        };
-        let head = ch["latest"]["head"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let dir = ManifestDir::from_center_dir(&ch["dir"]);
-        changes.insert(
-            cid.to_string(),
-            ChangeEntry {
-                latest: Some(latest_commit.to_string()),
-                head,
-                dir,
-            },
-        );
-    }
-    changes
-}
-
 fn build_add_ops(
     desired_refs: &BTreeSet<String>,
     on_remote_refs: &BTreeSet<String>,
@@ -325,18 +310,4 @@ fn build_delete_refs(
         .filter(|(_, cid)| own_ids.contains(cid))
         .map(|(remote_ref, _)| remote_ref)
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_change_no_directory_holds_is_not_listed_as_in_progress() {
-        let held = json!({"id": "c1", "latest": {"commit": "v1"}, "dir": {"machine": "m", "attached": true}});
-        let reopened = json!({"id": "c2", "latest": {"commit": "v2"}, "dir": {"machine": "m", "attached": false}});
-        let changes = build_open_changes(&[held, reopened], "m");
-        assert_eq!(changes.keys().collect::<Vec<_>>(), ["c1"]);
-    }
 }

@@ -1,0 +1,198 @@
+//! 子插件交一份不可变的 blob，跟本机现状单同一次推送、同一个序号。
+//! 只调本机主动登记的程序。收到的单子既不能指定程序，也不能指定操作。
+use crate::config::Config;
+use crate::manifest::{self, ParsedManifest};
+use crate::peer_sync::PeerSyncOutcome;
+use crate::round_outcome::RoundCtx;
+use crate::{Error, Repo, Result, err};
+use aigit_plugin_kit::{
+    aigit,
+    platform::{self, TimedOutput},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    Publish,
+    Receive,
+    Both,
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || name.starts_with('-')
+    {
+        return err("config", format!("无效的事实提供方名称 {name}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn provider(key: &str, value: Option<&str>) -> Result<Option<String>> {
+    match value {
+        Some("off") => Ok(None),
+        Some(value) if let Some(name) = value.strip_prefix("v1:") => {
+            validate_name(name)?;
+            Ok(Some(name.into()))
+        }
+        _ => err("protocol", format!("{key} 需要 v1:<插件名> 或 off")),
+    }
+}
+
+impl Capability {
+    pub(crate) fn parse(name: &str, value: Option<&str>) -> Result<Self> {
+        validate_name(name)?;
+        match value {
+            Some("v1:publish") => Ok(Self::Publish),
+            Some("v1:receive") => Ok(Self::Receive),
+            Some("v1:both") => Ok(Self::Both),
+            _ => err(
+                "protocol",
+                format!("aigit-multi.fact.{name} 需要 v1:publish、v1:receive 或 v1:both"),
+            ),
+        }
+    }
+}
+
+pub(crate) fn receiver_config(
+    repo: &Repo,
+    cfg: &Config,
+) -> Vec<Option<aigit_plugin_kit::platform::FileStamp>> {
+    if !cfg.versions || cfg.facts.values().all(|cap| *cap == Capability::Publish) {
+        return Vec::new();
+    }
+    aigit_plugin_kit::git::ConfigWatch::<()>::new(&repo.common_dir)
+        .paths()
+        .iter()
+        .map(|p| aigit_plugin_kit::platform::file_stamp(p))
+        .collect()
+}
+
+pub(crate) fn outgoing(repo: &Repo, cfg: &Config) -> Result<BTreeMap<String, String>> {
+    if !cfg.versions || !cfg.facts.values().any(|cap| *cap != Capability::Receive) {
+        return Ok(BTreeMap::new());
+    }
+    let local = repo.list_refs("refs/aigit/facts/")?;
+    let mut result = BTreeMap::new();
+    for (name, cap) in &cfg.facts {
+        if *cap != Capability::Receive
+            && let Some(oid) = local.get(&format!("refs/aigit/facts/{name}"))
+        {
+            result.insert(name.clone(), oid.clone());
+        }
+    }
+    Ok(result)
+}
+
+/// 只从收下的现状单取事实。缺失、注销、乱序的单子照常走 peer_sync 的规则。
+pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcome) -> Result<()> {
+    if !ctx.cfg.versions
+        || !ctx
+            .cfg
+            .facts
+            .values()
+            .any(|cap| *cap != Capability::Publish)
+    {
+        return Ok(());
+    }
+    let missing: Vec<_> = peers
+        .accepted
+        .values()
+        .filter(|oid| !peers.parsed_cache.contains_key(*oid))
+        .cloned()
+        .collect();
+    for (oid, record) in manifest::read_commits_map(ctx.repo, &missing)? {
+        if let Ok(parsed) = record {
+            peers.parsed_cache.insert(oid, parsed);
+        }
+    }
+
+    let mut failures = Vec::new();
+    for (name, cap) in &ctx.cfg.facts {
+        if *cap == Capability::Publish {
+            continue;
+        }
+        let mut sources = BTreeMap::new();
+        for (machine, oid) in &peers.accepted {
+            if machine == &ctx.main_info.machine {
+                continue;
+            }
+            if let Some(ParsedManifest::Active(record)) = peers.parsed_cache.get(oid)
+                && let Some(blob) = record.facts.get(name)
+            {
+                sources.insert(machine, blob);
+            }
+        }
+        let args = json!({"protocol":1,"op":"receive","machine":ctx.main_info.machine,"main":main,"sources":sources});
+        if let Err(e) = invoke(ctx, name, &args) {
+            failures.push(e.message);
+        }
+    }
+    if !failures.is_empty() {
+        return err("fact_plugin", failures.join("\n"));
+    }
+    Ok(())
+}
+
+/// 登录服务的 PATH 往往不含用户的 bin 目录，仍能从本仓库登记的同步程序旁找到随包子插件。
+pub(crate) fn locate(repo: &Repo, name: &str) -> Result<std::path::PathBuf> {
+    let locator = aigit::PluginLocator::load(repo);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let sibling = locator
+        .find(crate::NAME)
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let search = std::env::join_paths(std::env::split_paths(&path).chain(sibling)).unwrap_or(path);
+    locator.find_with_path(name, Some(&search)).ok_or_else(|| {
+        Error::new(
+            "plugin_not_found",
+            format!("找不到已选用的提供方 aigit-{name}，请安装该程序或调整 aigit-multi 的登记"),
+        )
+    })
+}
+
+pub(crate) fn invoke(ctx: &RoundCtx<'_>, name: &str, args: &Value) -> Result<Value> {
+    let input = serde_json::to_vec(args)?;
+    let program = locate(ctx.repo, name)?;
+    let mut command = aigit::command_with(&ctx.repo.common_dir, Some(program.as_os_str()));
+    command
+        .env("AIGIT_EXE", aigit::exe())
+        .args(["multi-facts", "--json"]);
+    let output =
+        platform::run_with_timeout(&mut command, Some(&input), ctx.timeout()).map_err(|e| {
+            Error::new(
+                "fact_plugin",
+                format!("无法调用 aigit {name} multi-facts：{e}"),
+            )
+        })?;
+    let TimedOutput::Completed(out) = output else {
+        return err("fact_plugin", format!("aigit {name} multi-facts 超时"));
+    };
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    if !out.status.success() || reply["ok"] != true {
+        let detail = reply["message"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).to_string());
+        let code = if reply["error"] == "aigit" {
+            "aigit"
+        } else {
+            "fact_plugin"
+        };
+        return err(code, format!("aigit {name} multi-facts 失败：{detail}"));
+    }
+    if reply["protocol"] != 1 || reply["op"] != args["op"] {
+        return err(
+            "protocol",
+            format!(
+                "aigit {name} 需要支持 multi-facts v1 的 {} 操作",
+                args["op"]
+            ),
+        );
+    }
+    Ok(reply["result"].clone())
+}

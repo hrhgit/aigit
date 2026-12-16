@@ -38,9 +38,7 @@ pub fn collect_peer_mismatches(
         let ParsedManifest::Active(m) = parsed else {
             continue;
         };
-        let Some(peer_branch) = m.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) else {
-            continue;
-        };
+        let peer_branch = m.branch.as_str();
         if peer_branch != local_branch {
             out.push(PeerBranchMismatch {
                 machine_id: machine_id.clone(),
@@ -70,8 +68,16 @@ pub fn check_install_branch(
         );
     }
 
-    if !remote_heads.is_empty() && !remote_heads.contains_key(local_branch) {
-        let branches: BTreeSet<&str> = remote_heads.keys().map(String::as_str).collect();
+    // 空仓库的第一次送检完成前，远端可能只有候选分支。
+    if !remote_heads.contains_key(local_branch) {
+        let branches: BTreeSet<&str> = remote_heads
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !crate::check::is_candidate(name))
+            .collect();
+        if branches.is_empty() {
+            return Ok(());
+        }
         return err(
             "branch_mismatch",
             format_install_heads_mismatch(local_branch, remote_name, &branches),
@@ -155,7 +161,7 @@ mod tests {
     use super::*;
     use crate::manifest::{ForgottenManifest, Manifest};
 
-    fn active(machine: &str, name: &str, branch: Option<&str>) -> ParsedManifest {
+    fn active(machine: &str, name: &str, branch: &str) -> ParsedManifest {
         ParsedManifest::Active(Manifest {
             format: 1,
             machine: machine.into(),
@@ -163,19 +169,21 @@ mod tests {
             site: format!("{name}:/repo"),
             written: 1000,
             seq: 1000,
-            branch: branch.map(str::to_string),
+            branch: branch.to_string(),
             main: "1111".into(),
             synced_shared: None,
             merge_rules: "aaaa".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),
+            drafts_paused: false,
+            facts: BTreeMap::new(),
         })
     }
 
     #[test]
     fn install_check_blocks_peer_branch_mismatch_and_remote_other_heads() {
         let mut peers = BTreeMap::new();
-        peers.insert("m1".into(), active("m1", "laptop", Some("master")));
+        peers.insert("m1".into(), active("m1", "laptop", "master"));
         let mut heads = BTreeMap::new();
         heads.insert("master".into(), "1111".into());
         heads.insert("main".into(), "2222".into());
@@ -193,7 +201,7 @@ mod tests {
         // 本机与对端同为 master -> 通过。
         check_install_branch("master", "m2", "origin", &peers, &heads).unwrap();
 
-        // 无现状单（如 --main-only 或旧版现状单无 branch）且远端只有 master、无 main -> 停下。
+        // 无现状单（如 --main-only）且远端只有 master、无 main -> 停下。
         let mut only_master = BTreeMap::new();
         only_master.insert("master".into(), "1111".into());
         let e2 = check_install_branch("main", "m2", "origin", &BTreeMap::new(), &only_master)
@@ -216,9 +224,9 @@ mod tests {
     #[test]
     fn alarms_report_only_visible_active_mismatched_peers() {
         let mut accepted = BTreeMap::new();
-        accepted.insert("m1".into(), active("m1", "laptop", Some("master")));
-        accepted.insert("m2".into(), active("m2", "desktop", Some("main")));
-        accepted.insert("m3".into(), active("m3", "gone", Some("dev")));
+        accepted.insert("m1".into(), active("m1", "laptop", "master"));
+        accepted.insert("m2".into(), active("m2", "desktop", "main"));
+        accepted.insert("m3".into(), active("m3", "gone", "dev"));
 
         let mut seen = BTreeSet::new();
         seen.insert("m1".into());

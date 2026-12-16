@@ -28,7 +28,7 @@ usage() {
                             macOS（aarch64-apple-darwin / x86_64-apple-darwin，需在 macOS 或配好交叉工具链）
   --out <目录>              输出目录（默认 ~/aigit-releases/<版本>/，可用 AIGIT_RELEASE_DIR 改根目录）
   --with-readfs             把已冻结的 aigit-readfs 一并打进包（默认所有目标都不带；仅限 Linux 目标）
-  --with-multi              把多机同步插件 aigit-multi 一并打进包（默认所有目标都不带；支持 Linux、Windows、macOS 目标）
+  --with-multi              把 aigit-pro 多机插件一并打进包（默认所有目标都不带；支持 Linux、Windows、macOS 目标）
   --native-glibc            Linux gnu 目标改用本机 cargo build，不走 cargo zigbuild（会在 RELEASE.txt 写明实际最低 glibc）
   --dry-run                 只打印打包计划，不编译、不写文件
   --allow-version-mismatch  允许 --version 与 Cargo.toml 版本不同（仅供测试）
@@ -182,7 +182,7 @@ if [ "$IS_LINUX_GNU" -eq 1 ] && [ "$NATIVE_GLIBC" -eq 0 ]; then
     CARGO_BUILD_TARGET="${TARGET}.${LINUX_GLIBC_VERSION}"
 fi
 
-# 解析全部 workspace 可执行目标：每行 "<package>\t<bin>"。
+# 解析全部 workspace 可执行目标：每行 "<package>\t<bin>\t<series>"。
 ALL_BINS="$(printf '%s' "$METADATA_JSON" | python3 -c '
 import json, sys
 m = json.load(sys.stdin)
@@ -193,19 +193,20 @@ for p in m["packages"]:
         continue
     for t in p["targets"]:
         if "bin" in t["kind"]:
-            rows.append((p["name"], t["name"]))
+            path = p["manifest_path"].replace("\\", "/")
+            rows.append((p["name"], t["name"], "pro" if "/aigit-pro/" in path else "local"))
 rows.sort()
-for pkg, b in rows:
-    print(f"{pkg}\t{b}")
+for pkg, b, series in rows:
+    print(f"{pkg}\t{b}\t{series}")
 ')"
 
 INCLUDED_PKGS=()
 INCLUDED_BINS=()
 EXCLUDED_LINES=()
 
-while IFS=$'\t' read -r pkg bin; do
+while IFS=$'\t' read -r pkg bin series; do
     [ -n "$pkg" ] || continue
-    if [ "$pkg" = "aigit-multi" ] && [ "$WITH_MULTI" -eq 0 ]; then
+    if [ "$series" = "pro" ] && [ "$WITH_MULTI" -eq 0 ]; then
         EXCLUDED_LINES+=("$bin (默认不包含；属于 aigit-pro 系列，如需带上请传 --with-multi)")
         continue
     fi

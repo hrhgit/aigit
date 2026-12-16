@@ -145,6 +145,8 @@ impl Env {
     /// 按需链接真实 `aigit-multi` 程序到隔离 `bin/`。
     pub fn link_multi(&self) {
         link_bin(&self.repo.bin_dir, cached_multi_bin(), "aigit-multi");
+        let versions = build_bin(Path::new(SETUP_BIN), "aigit-versions", "aigit-versions");
+        link_bin(&self.repo.bin_dir, &versions, "aigit-versions");
     }
 
     pub fn remove_bin(&self, bin_name: &str) {

@@ -29,7 +29,9 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
     }
     match Config::load(repo) {
         Err(e) => eprintln!("aigit-test: {}", e.message),
-        Ok(config) if config.is_active() && !is_worker_locked(&repo.state_dir)? => {
+        Ok(config)
+            if config.is_active() && !config.receives() && !is_worker_locked(&repo.state_dir)? =>
+        {
             spawn_worker(repo)?;
         }
         Ok(_) => {}
@@ -56,7 +58,7 @@ pub fn spawn_worker(repo: &Repo) -> Result<()> {
 /// testing is on and a round is due (main is new, or the configuration changed).
 fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
     let config = Config::load(repo)?;
-    if !config.is_active() {
+    if !config.is_active() || config.receives() {
         return Ok(None);
     }
     let Some(main) = repo.main_commit()? else {
@@ -74,7 +76,7 @@ fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
 /// or quarantining outside `worker.lock`.
 fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
     let config = Config::load(repo)?;
-    if !config.is_active() {
+    if !config.is_active() || config.receives() {
         return Ok(None);
     }
     let Some(main) = repo.main_commit()? else {
@@ -150,6 +152,7 @@ fn skipped_report(repo: &Repo, notice: &str) -> Result<RunReport> {
     Ok(RunReport {
         ok: true,
         skipped: true,
+        shared: None,
         notice: Some(notice.to_string()),
         commit: repo.main_commit()?,
         passed: true,
@@ -204,6 +207,9 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
             "主干 refs/aigit/main 不存在，请先运行 aigit init",
         );
     };
+    if config.receives() {
+        return crate::shared::report(repo, &config, &main, opts);
+    }
     let db = StateDb::open(&repo.state_dir)?;
     cleanup_stale_running(&db);
     let res = engine::test_commit(repo, &db, &config, &main, opts);

@@ -326,7 +326,7 @@ mod tests {
             "land c3\n\nAigit-Change: c3333333",
             now_ts - 30,
         );
-        let repo = Repo::discover(&dir).unwrap();
+        let repo = Repo::discover(&dir, false).unwrap();
 
         let c = collect_candidates(&repo, &l3, Some(&l3), 1, now_ts).unwrap();
         assert!(!c.by_commit.contains_key(&l1), "l1 should expire: {c:?}");
@@ -373,7 +373,7 @@ mod tests {
             "land c2\n\nAigit-Change: c2222222",
             now_ts - 60,
         );
-        let repo = Repo::discover(&dir).unwrap();
+        let repo = Repo::discover(&dir, false).unwrap();
 
         // 侧枝提交 l_side 写着 2020 年，但由今天的合并提交带进主干第一父提交线 -> 保留期内。
         isolated_git(&dir, &cfg, &["checkout", "-q", "-b", "side", &l1], &[]);

@@ -208,16 +208,25 @@ fn run_core_advance(
         Err(e) if e.code == "unrelated" => {
             note_advance_failure(center, main, branch, seen, "unrelated", None, &[], "")
         }
-        Err(e) if e.code == "landing_outside" => note_advance_failure(
-            center,
-            main,
-            branch,
-            seen,
-            "apart",
-            Some("landing_outside"),
-            &[],
-            &e.message,
-        ),
+        Err(e) if e.code == "landing_outside" => {
+            let commits = crate::workdir::items(&e.data["commits"])
+                .map(crate::text::short)
+                .collect::<Vec<_>>()
+                .join("、");
+            let why = format!(
+                "提交 {commits} 带有落地或撤回说明，分支对齐已暂停。若来自共有主干，请保留原提交，由同步程序带入；本机手写的说明行请核对来源。"
+            );
+            note_advance_failure(
+                center,
+                main,
+                branch,
+                seen,
+                "apart",
+                Some("landing_outside"),
+                &[],
+                &why,
+            )
+        }
         Err(e) => Err(e),
     }
 }

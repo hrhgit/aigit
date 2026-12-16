@@ -59,7 +59,7 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
 | `kernel-interface/README.md` | 内核接口清单：总览与配置（读请求、写请求、事件、错码在同目录下各一篇） |
-| `multi-machine.md` | 多机要本机提供什么（给以后重做多机的人看） |
+| `multi-machine.md` | 多机使用的本机接口、侧边落地与本机目录归属。跨机交接见 [多机子插件接口](../multi/protocol.md) |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |
 | `example-tell.md` | 一个完整的例子：`aigit-tell` |

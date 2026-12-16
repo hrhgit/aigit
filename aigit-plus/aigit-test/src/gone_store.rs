@@ -26,6 +26,7 @@ pub struct GoneTarget {
 
 /// Parameters for inserting a new row into `gone_alarms`.
 pub struct NewGoneAlarm<'a> {
+    pub created_at: i64,
     pub block_key: &'a str,
     pub display_name: &'a str,
     pub commit_sha: &'a str,
@@ -77,6 +78,7 @@ impl StateDb {
         add_gone_alarm_tx(
             &tx,
             &NewGoneAlarm {
+                created_at: crate::now(),
                 block_key,
                 display_name,
                 commit_sha,
@@ -161,7 +163,7 @@ pub(crate) fn add_gone_alarm_tx(tx: &Transaction<'_>, a: &NewGoneAlarm<'_>) -> R
             serde_json::to_string(a.gone_tests)?,
             serde_json::to_string(a.skipped_tests)?,
             serde_json::to_string(a.added_tests)?,
-            crate::now(),
+            a.created_at,
             a.held.map(|h| h.text.as_str()),
             a.held.map(|h| h.reason.as_str()),
             held_paths,
@@ -293,6 +295,36 @@ pub(crate) fn prune_expired_gone_alarms_tx(
     drop(stmt);
     tx.execute("DELETE FROM gone_alarms WHERE created_at < ?1", [cutoff])?;
     filter_cleared_gone_targets(tx, candidates)
+}
+
+pub(crate) fn remove_gone_alarms_tx(
+    tx: &Transaction<'_>,
+    removed: &[i64],
+) -> Result<Vec<GoneTarget>> {
+    let mut targets = BTreeSet::new();
+    for id in removed {
+        let dir = tx.query_row(
+            "DELETE FROM gone_alarms WHERE id=?1 RETURNING block_key, display_name, told_dir",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )?;
+        if let (key, display_name, Some(told_dir)) = dir {
+            targets.insert((
+                key,
+                GoneTarget {
+                    display_name,
+                    told_dir,
+                },
+            ));
+        }
+    }
+    filter_cleared_gone_targets(tx, targets.into_iter().collect())
 }
 
 fn filter_cleared_gone_targets(

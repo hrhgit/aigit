@@ -4,9 +4,10 @@
 //! 若两处都没有则退到 `merge-base`（此时认不出刚发生过的强推改写）。
 
 use crate::Result;
+use crate::sources::SourceStatus;
+pub use aigit_multi_kit::versions::{AppliedPeer, PeerError};
 use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -16,26 +17,29 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundFingerprint {
     pub last_event: i64,
-    #[serde(default)]
     pub branch: String,
     pub main: String,
     pub merge_rules: String,
     pub machine_name: String,
-    #[serde(default)]
     pub site: String,
     pub remote: String,
     pub versions: bool,
     pub keep_days: u64,
     pub remote_main: Option<String>,
     pub remote_machines: BTreeMap<String, String>,
-}
-
-/// 一台对端机器在收/关或解析现状单时出的错（不挡其它机器，供 `status` 报警）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerError {
-    pub machine: String,
-    pub text: String,
-    pub since: i64,
+    #[serde(default)]
+    pub also: Vec<String>,
+    #[serde(default)]
+    pub drafts: Option<String>,
+    #[serde(default)]
+    pub check: Option<String>,
+    #[serde(default)]
+    pub facts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, crate::facts::Capability>,
+    /// 收件方换了本机配置，原来的单子也要按新条件再交一次。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_config: Vec<Option<aigit_plugin_kit::platform::FileStamp>>,
 }
 
 /// 上一轮的摘要记录（只记真实同步轮与中心连不上的结果，不被配置写坏覆写；
@@ -62,17 +66,6 @@ pub struct LastRound {
     pub synced_shared: Option<String>,
 }
 
-/// 对端机器“上次把哪份现状单用到中心里”的记录。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppliedPeer {
-    /// 已应用的现状单提交号。
-    pub oid: String,
-    /// 应用当时本机主干提交号。
-    pub main: String,
-    /// 是否完整用完（有基线未到或落地未到本机主干时为 `false`，本机主干前进后会重用）。
-    pub complete: bool,
-}
-
 /// 主干这一步停下时记下的阻断警报（`main_conflict`；`remote_rewritten` 改为 `status` 现算；版本照推照收）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrunkAlarm {
@@ -92,9 +85,18 @@ pub struct ConfigError {
 /// `<数据目录>/multi/state.json` 的运行记录（不含能从本机抄本现算的冗余缓存）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<crate::check::Check>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, SourceStatus>,
+    #[serde(default)]
+    pub notification: crate::notify::Mode,
     /// 上一次完整一轮开头读到的输入指纹。
     #[serde(default)]
     pub fingerprint: Option<RoundFingerprint>,
+    /// 仅当完整输入指纹仍匹配时复用，避免空转轮逐张解析所有现状单。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_counts: Option<(usize, usize)>,
     /// 上一轮结果（含所属远端、耗时、错误码/消息和按机器记录的出错）。
     #[serde(default)]
     pub last_round: Option<LastRound>,
@@ -136,79 +138,19 @@ pub struct State {
     pub daemon_pid: Option<u32>,
 }
 
-/// 过渡兼容旧版 `state.json` 读取（全包唯一兼容入口）：
-/// 1. 旧版顶层 `offline_since` 为单值整数或 `null`（而非按远端分桶的映射）时，挂到 `last_round.remote` 下或清空；
-/// 2. 旧版没有 `config_error` 字段而复用 `last_round.error_code == "config"` 时，提取为独立 `config_error`；
-/// 3. 旧版 `fingerprint` 缺少 `site` 时按默认空串读入，下一轮自然刷新。
-///
-/// 删除条件：所有机器升级到本版本并至少写盘过一次新版 `state.json`（或下一大版本清理兼容层）后删除。
-fn parse_state_json(text: &str) -> std::result::Result<State, serde_json::Error> {
-    let mut val: Value = serde_json::from_str(text)?;
-    if let Some(obj) = val.as_object_mut() {
-        migrate_legacy_offline_since(obj);
-        migrate_legacy_config_error(obj);
-    }
-    serde_json::from_value(val)
-}
-
-fn migrate_legacy_offline_since(obj: &mut Map<String, Value>) {
-    match obj.get("offline_since") {
-        Some(Value::Null) => {
-            obj.insert("offline_since".to_string(), Value::Object(Map::new()));
-        }
-        Some(Value::Number(n)) if n.is_i64() => {
-            let ts = n.clone();
-            let remote = obj
-                .get("last_round")
-                .and_then(|lr| lr.get("remote"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let mut map = Map::new();
-            if let Some(r) = remote {
-                map.insert(r, Value::Number(ts));
-            }
-            obj.insert("offline_since".to_string(), Value::Object(map));
-        }
-        _ => {}
-    }
-}
-
-fn migrate_legacy_config_error(obj: &mut Map<String, Value>) {
-    if obj.get("config_error").is_some_and(|v| !v.is_null()) {
-        return;
-    }
-    let Some(lr) = obj.get("last_round").and_then(Value::as_object) else {
-        return;
-    };
-    if lr.get("error_code").and_then(Value::as_str) != Some("config") {
-        return;
-    }
-    let text = lr
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let since = lr
-        .get("error_since")
-        .and_then(Value::as_i64)
-        .or_else(|| lr.get("at").and_then(Value::as_i64))
-        .unwrap_or(0);
-    obj.insert(
-        "config_error".to_string(),
-        serde_json::json!({"text": text, "since": since}),
-    );
-}
-
 impl State {
-    /// 只读读取；文件不存在返回 `Ok(None)`；内容损坏按“可随时丢弃的状态文件”返回 `Ok(None)` 以便下一轮重建。
+    /// 状态丢失可重建。格式无法识别时保留现场，退出读写流程。
     pub fn read(path: &Path) -> Result<Option<Self>> {
         match fs::read_to_string(path) {
-            Ok(text) => match parse_state_json(&text) {
-                Ok(st) => Ok(Some(st)),
-                // state.json 约定随时可丢弃重算，损坏时视为缺失由下一轮整份重写。
-                Err(_) => Ok(None),
-            },
+            Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+                crate::Error::new(
+                    "format",
+                    format!(
+                        "无法读取 {}，请检查同步程序版本或移走该状态文件后重试：{e}",
+                        path.display()
+                    ),
+                )
+            }),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -431,34 +373,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_state_json_migrates_offline_since_config_error_and_missing_site() {
-        let old_offline = r#"{
-            "last_round": {"remote": "origin", "at": 500, "ms": 12, "ok": false, "error_code": "offline", "error": "net"},
-            "offline_since": 450,
-            "fingerprint": {
-                "last_event": 3, "branch": "main", "main": "aaa", "merge_rules": "r",
-                "machine_name": "m1", "remote": "origin", "versions": true, "keep_days": 14,
-                "remote_main": "aaa", "remote_machines": {}
-            }
-        }"#;
-        let st1 = parse_state_json(old_offline).expect("parse legacy offline_since");
-        assert_eq!(st1.offline_since_for("origin"), Some(450));
-        assert_eq!(st1.offline_since_for("other"), None);
-        assert_eq!(st1.config_error, None);
-        assert_eq!(st1.fingerprint.as_ref().unwrap().site, "");
-
-        let old_null_and_cfg = r#"{
-            "last_round": {"remote": "origin", "at": 600, "ms": 0, "ok": false, "error_code": "config", "error": "bad key", "error_since": 580},
-            "offline_since": null
-        }"#;
-        let st2 = parse_state_json(old_null_and_cfg).expect("parse legacy config + null offline");
-        assert!(st2.offline_since.is_empty());
-        assert_eq!(
-            st2.config_error,
-            Some(ConfigError {
-                text: "bad key".into(),
-                since: 580,
-            })
-        );
+    fn legacy_state_is_rejected_and_preserved() {
+        let path =
+            std::env::temp_dir().join(format!("aigit-old-state-{}.json", std::process::id()));
+        let old = r#"{"offline_since":450}"#;
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(State::read(&path).unwrap_err().code, "format");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        std::fs::remove_file(path).unwrap();
     }
 }

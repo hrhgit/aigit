@@ -1,6 +1,6 @@
 //! 配置：全部存在 git 配置里（`aigit-multi.*`），每项都有默认值；写错的值显式报 `config` 错。
 
-use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err, short_id};
+use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, short_id};
 use aigit_plugin_kit::git::parse_bool;
 use aigit_plugin_kit::platform;
 use std::collections::BTreeMap;
@@ -27,6 +27,15 @@ pub const DEFAULT_REMOTE_TIMEOUT: u64 = 120;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub remote: Option<String>,
+    /// 只拉来源，保留配置顺序。主干始终只认 remote。
+    pub also: Vec<String>,
+    pub facts: BTreeMap<String, crate::facts::Capability>,
+    /// 具备 offer 和 receive 两种能力的版本提供方。off 时仍可收发其余事实。
+    pub drafts: Option<String>,
+    pub check: Option<String>,
+    pub notify: bool,
+    pub service: bool,
+    pub wait_command: Option<String>,
     pub paused: bool,
     pub versions: bool,
     pub poll_interval: u64,
@@ -46,6 +55,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             remote: None,
+            also: Vec::new(),
+            facts: BTreeMap::new(),
+            drafts: Some("versions".into()),
+            check: None,
+            notify: false,
+            service: false,
+            wait_command: None,
             paused: false,
             versions: true,
             poll_interval: DEFAULT_POLL_INTERVAL,
@@ -105,20 +121,48 @@ impl Config {
     /// 从配置键值对解析 `Config`（单值项取最后一个，与 git config 优先级一致）。
     pub fn from_pairs(pairs: &[(String, Option<String>)]) -> Result<Self> {
         let mut last: BTreeMap<String, Option<&str>> = BTreeMap::new();
-        for (key, val) in pairs {
-            last.insert(key.to_ascii_lowercase(), val.as_deref());
-        }
         let mut cfg = Self::default();
+        for (key, val) in pairs {
+            if key.eq_ignore_ascii_case("aigit-multi.also") {
+                let source = parse_remote("aigit-multi.also", val.as_deref())?;
+                if !cfg.also.contains(&source) {
+                    cfg.also.push(source);
+                }
+            } else {
+                last.insert(key.to_ascii_lowercase(), val.as_deref());
+            }
+        }
         for (key, val) in last {
             cfg.apply_pair(&key, val)?;
         }
+        cfg.also.retain(|name| cfg.remote.as_ref() != Some(name));
         Ok(cfg)
     }
 
     fn apply_pair(&mut self, key: &str, val: Option<&str>) -> Result<()> {
+        if let Some(name) = key.strip_prefix("aigit-multi.fact.") {
+            self.facts.insert(
+                name.to_string(),
+                crate::facts::Capability::parse(name, val)?,
+            );
+            return Ok(());
+        }
         match key {
             "aigit-multi.remote" => {
                 self.remote = Some(parse_remote("aigit-multi.remote", val)?);
+            }
+            "aigit-multi.check" => self.check = crate::facts::provider(key, val)?,
+            "aigit-multi.drafts" => {
+                self.drafts = crate::facts::provider("aigit-multi.drafts", val)?;
+            }
+            "aigit-multi.service" => self.service = val.is_some_and(|v| !v.is_empty()),
+            "aigit-multi.notify" => self.notify = parse_bool("aigit-multi.notify", val)?,
+            "aigit-multi.waitcommand" => {
+                self.wait_command = Some(
+                    val.filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| bad_config("aigit-multi.waitCommand", val, "需要通知命令"))?
+                        .to_string(),
+                );
             }
             "aigit-multi.paused" => {
                 self.paused = parse_bool("aigit-multi.paused", val)?;
@@ -197,45 +241,6 @@ impl Config {
             .clone()
             .or_else(platform::hostname)
             .unwrap_or_else(|| short_id(machine_id).to_string())
-    }
-}
-
-/// 计算去掉本仓库 `--local` 覆写之后，`aigit-multi.versions` 的生效值（给 `install --dry-run` 用）。
-pub fn effective_versions_without_local(repo: &Repo) -> Result<bool> {
-    let out = repo.run(&[
-        "config",
-        "--null",
-        "--show-scope",
-        "--get-all",
-        "aigit-multi.versions",
-    ])?;
-    match out.code {
-        1 => Ok(true),
-        0 => {
-            let mut last_non_local: Option<Option<String>> = None;
-            let mut it = out.stdout.split(|&b| b == 0);
-            while let Some(scope_bytes) = it.next() {
-                if scope_bytes.is_empty() {
-                    break;
-                }
-                let Some(val_bytes) = it.next() else {
-                    break;
-                };
-                let scope = String::from_utf8_lossy(scope_bytes);
-                if scope != "local" && scope != "worktree" {
-                    let val = String::from_utf8_lossy(val_bytes).into_owned();
-                    last_non_local = Some(Some(val));
-                }
-            }
-            match last_non_local {
-                Some(v) => parse_bool("aigit-multi.versions", v.as_deref()),
-                None => Ok(true),
-            }
-        }
-        _ => err(
-            "config",
-            format!("读配置 aigit-multi.versions 失败：{}", out.stderr.trim()),
-        ),
     }
 }
 

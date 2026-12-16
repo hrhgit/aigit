@@ -43,6 +43,8 @@ pub struct BlockConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub mode: Mode,
+    pub runner: Option<String>,
+    pub environment: String,
     pub cmd: Option<String>,
     pub report: Vec<String>,
     pub blocks: BTreeMap<String, BlockConfig>,
@@ -108,10 +110,16 @@ pub enum SelectScope<'a> {
 }
 
 impl Config {
+    pub fn receives(&self) -> bool {
+        self.runner.as_deref().is_some_and(|id| id != "self")
+    }
+
     /// Load `aigit-test.*` configuration strictly from git config (never from checked-out files).
     pub fn load(repo: &Repo) -> Result<Self> {
         let mut config = Config {
             mode: Mode::Part,
+            runner: None,
+            environment: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             cmd: None,
             report: Vec::new(),
             blocks: BTreeMap::new(),
@@ -145,6 +153,8 @@ impl Config {
             let non_negative = |key: &str| parse_u64(key, val, false);
             match key.to_ascii_lowercase().as_str() {
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
+                "aigit-test.runner" => config.runner = crate::shared::parse_runner(val)?,
+                "aigit-test.environment" if !val.is_empty() => config.environment = val.to_string(),
                 "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
                 "aigit-test.report" if !val.is_empty() => config.report.push(val.to_string()),
                 "aigit-test.global" if !val.is_empty() => config.globals.push(val.to_string()),

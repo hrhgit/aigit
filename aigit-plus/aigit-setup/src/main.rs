@@ -28,6 +28,9 @@ struct Cli {
     #[arg(long, value_name = "远端", conflicts_with_all = ["check", "remove"])]
     remote: Option<String>,
 
+    #[command(flatten)]
+    multi: aigit_setup::multi::Options,
+
     /// 设置本机机器名（写入本仓库 aigit.machineName；不给时沿用已有配置或默认主机名）
     #[arg(long = "machine-name", value_name = "名", conflicts_with_all = ["check", "remove"])]
     machine_name: Option<String>,
@@ -189,6 +192,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             repair: cli.repair,
             main_branch: cli.main.clone(),
             remote: cli.remote.clone(),
+            multi: cli.multi.clone(),
             machine_name: cli.machine_name.clone(),
             host: cli.host.clone(),
         },

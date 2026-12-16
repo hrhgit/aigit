@@ -28,7 +28,7 @@
 - **体验修复（ux1–ux3）**：新用户从零走查（含 Windows `install.ps1`）并修完 12 项体验问题，包括 `aigit-readfs` `mount_claim` 测试防卡死隔离、`rejected` 统一译作“被拒”、`aigit agent status` 待送附注口径统一、落后且已知冲突时直接指引 `aigit merge`、`aigit land` 默认说明口径统一等。
 - **内核收紧与 `v0.3.0` 发布（2026-12-11）**：多机接口合入后经两轮独立复审并按 [plan-kernel-tighten.md](plan-kernel-tighten.md) 收紧为格式 3（`418f8704`，全量级双 Git 模式各 2,192 过 0 败、fmt/clippy 干净），本仓库自用升级并本地打 tag `v0.3.0`。
 - **撤回方案改道**：早先“被撤内容回到原目录”的 `revsimple*` 方案经多轮复审仍有丢内容路径，随后正式改为“不回目录、照平常跟主干、按 `git show` 查原提交”并在主干落地，详见 [plan-revert.md](plan-revert.md)。
-- **留待多机全面启用前收尾的一条**：插件里只沿第一父提交线看主干的地方（`aigit-test` 的 `first_parent_chain` 与二分、`aigit-web` 的落地列表、`aigit-crosscheck` 找作者与落地归属），在多机开始往本机主干带入侧边合并提交前须改为按可达历史处理（单机无影响）。
+- **侧边合并的插件核对（2026-12-15）**　`aigit-test` 二分先按主干步找变化，再沿合入的一侧找落地。`aigit-web` 展开同一步带入的落地，`aigit-crosscheck` 按可达历史认作者。三家的 `merge_trunk.rs` 和多机 `shared_tests.rs` 覆盖侧边归因。
 
 ### 第 2 步：修剪
 
@@ -87,7 +87,7 @@
 ## 五步之外在做的
 
 - 磁盘插件 `aigit-disk`（看占用、清没人用的缓存、回收整目录）：方案与现状见 `plus/disk/README.md`。`du`、`clean`、`prune`、`status` 和跨平台回收均已完成，仅 `dedup` 未做。
-- 多机（aigit-pro 系列）：2026-12-10 开工，第 0–1 步底线（内核三项接口 + `aigit-pro/aigit-multi` 单远端同步）已做通可用，第 2–4 步待做，详见 `multi/README.md` 的“先后”。多机仍在内核外面，各台机器照常在本机落地。
+- 多机（aigit-pro 系列）第 0–4 步已实现。各机照常本地落地，`aigit-multi` 统一推拉，`aigit-versions` 共享草稿，`aigit-test` 可共用运行机，`aigit-web` 看各机进度。远端可用 `aigit-server` 或 `aigit-github` 把关。方案和验收范围见 [多机](multi/README.md)、[验证](multi/testing.md)。
 
 ## 没排进去的
 

@@ -10,11 +10,11 @@ use crate::manifest::{self, ParsedManifest};
 use crate::recent_yields;
 use crate::refs;
 use crate::state::{LastRound, State};
-use crate::theirs;
-use crate::theirs_receive;
 use crate::trunk::{self, Relation};
 use crate::trunk_segment;
+use crate::versions;
 use crate::{CenterConn, MainInfo, Repo, Result, now};
+use aigit_multi_kit::versions::find_closed_locally;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,6 +66,11 @@ fn collect_uninstalled(
         "installed": false,
         "paused": cfg.paused,
         "remote": cfg.remote,
+        "sources": {},
+        "check":Value::Null,
+        "drafts": cfg.versions && cfg.drafts.is_some(),
+        "service": cfg.service,
+        "notification": "poll",
         "versions": cfg.versions,
         "running": running,
         "version": version,
@@ -177,9 +182,13 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
     .map(recent_yields::RecentYield::to_json)
     .collect();
 
+    let check = state
+        .and_then(|s| s.check.as_ref())
+        .filter(|c| c.remote == remote_name && cfg.check.as_deref() == Some(c.provider.as_str()));
     let alarms_json: Vec<Value> = alarms::compute(&AlarmInput {
         remote: remote_name,
         versions: cfg.versions,
+        check,
         running,
         paused: cfg.paused,
         local_branch: &main_info.branch,
@@ -204,6 +213,11 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         "installed": true,
         "paused": cfg.paused,
         "remote": remote_name,
+        "service": cfg.service,
+        "notification": state.filter(|_| running).map(|s| s.notification).unwrap_or_default(),
+        "drafts": cfg.versions && cfg.drafts.is_some(),
+        "check": check,
+        "sources": state.map(|s| &s.sources).cloned().unwrap_or_default(),
         "versions": cfg.versions,
         "running": running,
         "version": version,
@@ -340,14 +354,18 @@ fn collect_versions_view(
         cfg.stale_days,
         now_secs,
     );
-    let (waiting, closed_here) = compute_waiting_and_closed_here(
-        repo,
-        remote_name,
-        center,
-        &main_info.machine,
-        &main_info.main,
-        &accepted,
-    )?;
+    let (waiting, closed_here) = if cfg.drafts.is_some() {
+        compute_waiting_and_closed_here(
+            repo,
+            remote_name,
+            center,
+            &main_info.machine,
+            &main_info.main,
+            &accepted,
+        )?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(VersionsView {
         accepted,
         corrupt_accepted,
@@ -414,7 +432,7 @@ fn build_machines_json(
             ParsedManifest::Active(m) => (
                 m.name.as_str(),
                 m.site.as_str(),
-                m.branch.as_deref(),
+                Some(m.branch.as_str()),
                 m.written,
                 m.seq,
                 m.changes.len(),
@@ -450,6 +468,10 @@ fn build_machines_json(
                 "written": written,
                 "seq": seq,
                 "changes": changes,
+                "main": if let ParsedManifest::Active(m)=parsed {Some(&m.main)} else {None},
+                "synced_shared": if let ParsedManifest::Active(m)=parsed {m.synced_shared.as_ref()} else {None},
+                "drafts":matches!(parsed,ParsedManifest::Active(m) if !m.drafts_paused),
+                "facts": if let ParsedManifest::Active(m)=parsed {m.facts.keys().collect::<Vec<_>>()} else {Vec::new()},
                 "stale": stale,
                 "forgotten": forgotten,
                 "missing_on_remote": missing_on_remote,
@@ -493,7 +515,7 @@ fn compute_waiting_and_closed_here(
             }
         }
     }
-    let closed_set = theirs::find_closed_locally(center, &candidate_closed, true)?;
+    let closed_set = find_closed_locally(center, &candidate_closed, true)?;
 
     let mut waiting = Vec::new();
     let mut closed_here = Vec::new();
@@ -520,7 +542,7 @@ fn compute_waiting_and_closed_here(
             if !exists {
                 continue;
             }
-            if let Some(base) = theirs_receive::waiting_base_on_main(repo, local_main, commit)? {
+            if let Some(base) = versions::waiting_base_on_main(repo, local_main, commit)? {
                 waiting.push(json!({
                     "change": cid,
                     "machine": mid,

@@ -91,6 +91,12 @@ impl Cluster {
     fn make_machine(seed: &Path, remote: &Path, tag: &str, name: &str) -> Machine {
         let mut inner = TestRepo::new("aigit-multi-m", &format!("{tag}-{name}"), MULTI);
         inner.link_bin(MULTI, "aigit-multi");
+        let versions = aigit_plugin_kit::testing::build_bin(
+            Path::new(MULTI),
+            "aigit-versions",
+            "aigit-versions",
+        );
+        inner.link_bin(versions, "aigit-versions");
         inner.add_extra_lock(inner.data_dir().join("multi").join("daemon.lock"));
         inner.add_extra_lock(inner.data_dir().join("multi").join("round.lock"));
         fs::remove_dir_all(&inner.repo).unwrap();

@@ -54,7 +54,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 
 处理不了的事变成警报挂着，不停在等谁的地方。旧多机同步插件 `aigit-upstream` 已停用
 （不编、不测、不打包，见 `upstream/README.md`）；新的多机同步归 `aigit-pro/aigit-multi`，
-第 0–1 步底线已可用（见 `../multi/README.md`）。一键初始化
+可选 [共享草稿、共用测试、登录启动和远端检查](../multi/README.md)。一键初始化
 中心、安装各插件并接入 agent 宿主 hook 由 `aigit-setup`（`aigit setup`）完成，见 `setup.md`。
 
 **警报。** 每个插件自己记警报：出现时记下，解决了自己撤掉，并在各自的 `status --json`
@@ -85,7 +85,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 3. 用真的 agent 跑几圈（已完成，量出来的数见 `../ideas.md`）。
 4. 按跑出来的情况加厚：`aigit-crosscheck`、`aigit-mergedriver`（见 `mergedriver.md`）、
    热点文件榜（见 `bigfile.md`）、共用依赖图（见 `graph.md`）。
-5. 多机同步：旧 `aigit-upstream` 已停用（见 `upstream/README.md`），新方案改由 `aigit-pro/aigit-multi` 实现，第 0–1 步底线已做通可用（见 `../multi/README.md`）。
+5. 多机同步：旧 `aigit-upstream` 已停用（见 `upstream/README.md`），现行方案见 [aigit-pro 的插件分工](../multi/plugins.md)。
 6. 网页总览：`aigit-web`，见 `web.md`（第一版只看不动手、第二版能动手都已完成）。
 7. 给以后派活留的接口：`aigit agent status` 输出读过、改过的路径（已完成，见 `agent/hooks.md`）。
 

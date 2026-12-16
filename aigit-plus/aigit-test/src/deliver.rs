@@ -74,6 +74,7 @@ pub fn stage_failure_delivery(
     let lookup = match &change {
         None => Err(DirMiss {
             reason: "external_commit",
+            unseen: false,
             path: None,
         }),
         Some(ch) => notify::dir_of(repo, ch),
@@ -93,8 +94,14 @@ pub fn stage_failure_delivery(
             ))
         }
         Err(miss) => {
+            let remote = miss.belongs_elsewhere(config);
             rec.culprit_dir = miss.path;
-            revert_block_to_held(repo, config, rec, miss.reason, prev_held_since);
+            if remote {
+                rec.told_dir = None;
+                rec.clear_held();
+            } else {
+                revert_block_to_held(repo, config, rec, miss.reason, prev_held_since);
+            }
             None
         }
     }

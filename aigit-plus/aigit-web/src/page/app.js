@@ -43,10 +43,30 @@ function files(list, total) {
 
 const STATE_TEXT = { busy: "忙着", idle: "闲着", stuck: "卡住了", none: "没有会话" };
 
+function syncSummary() {
+  const s = state.sync;
+  if (!s) return "";
+  const status = s.paused ? "已暂停" : !s.running ? "已停止" :
+    s.offline_since ? "离线，" + ago(s.offline_since) + "断开" :
+    s.notification === "listening" ? "已连接通知" : "定时同步";
+  return `<div class="sync-summary">共有主干 <b>${esc(s.remote)}</b> <span class="mono">${esc(short(s.shared))}</span>
+    <span class="muted">${esc(status)}</span></div>`;
+}
+
+function machineSummary(m) {
+  const sync = m.sync;
+  if (!sync) return "";
+  const warning = sync.forgotten ? "已注销" : sync.missing ? "来源未见" : sync.stale ? "现状单已过期" : "";
+  const info = [short(m.machine), sync.main && "主干 " + short(sync.main),
+    sync.written && "更新于 " + ago(sync.written), sync.facts?.includes("test") && "发布测试结论"];
+  return `<span class="muted">${esc(info.filter(Boolean).join(" · "))}</span>
+    ${warning ? `<span class="chip warn">${esc(warning)}</span>` : ""}`;
+}
+
 function renderWho() {
   const machines = state.machines || [];
   const withAgent = installed("agent");
-  if (!machines.length) return NONE("没有工作目录");
+  if (!machines.length) return syncSummary() + NONE("没有工作目录");
   let busy = 0;
   const parts = machines.map((m) => {
     const label = m.name || (m.machine ? `机器 ${short(m.machine)}` : "不知道在哪台机器");
@@ -72,11 +92,14 @@ function renderWho() {
         <td>${ch} ${conf}${gone}${held}<div>${meta}</div>${acts}</td>
         <td class="files">${files(d.files, d.files_total)}</td></tr>`;
     }).join("");
-    return `<div class="machine">${esc(label)}${m.local ? ' <span class="muted">（本机）</span>' : ""} <span class="muted">${m.dirs.length} 个目录</span></div>
-      <table><thead><tr><th>目录</th><th>谁</th>${withAgent ? "<th>状态</th>" : ""}<th>改动</th><th>在改的文件</th></tr></thead><tbody>${rows}</tbody></table>`;
+    const header = `<div class="machine">${esc(label)}${m.local ? ' <span class="muted">（本机）</span>' : ""}
+      <span class="muted">${m.dirs.length} 个目录</span> ${machineSummary(m)}</div>`;
+    if (!rows) return header;
+    return header + `<table><thead><tr><th>目录</th><th>谁</th>${withAgent ? "<th>状态</th>" : ""}<th>改动</th><th>在改的文件</th></tr></thead><tbody>${rows}</tbody></table>`;
   });
-  setCount("who", withAgent ? `${busy} 个忙着` : "");
-  return parts.join("");
+  const counts = [state.sync && `${machines.length} 台机器`, withAgent && `${busy} 个忙着`];
+  setCount("who", counts.filter(Boolean).join(" · "));
+  return syncSummary() + parts.join("");
 }
 
 // 这一行能做的事：落地页面上看到的这一版；本机装了 aigit-agent 的目录可以挂一句话。
@@ -124,11 +147,18 @@ function renderMain() {
   const t = m.tests;
   if (t) {
     const word = { pass: "测试通过", fail: "测试坏了", flaky: "测试时好时坏", unknown: "测试结果不明" }[t.state] || esc(t.state);
+    const shared = t.shared;
+    const source = shared && (state.machines || []).find(m => m.machine === shared.runner);
+    const reason = { different_suite: "测试定义不同", different_environment: "测试环境不同", unverified: "待复核" };
+    const origin = shared ? [
+      shared.runner === "self" ? "本机运行" : "运行机 " + (source?.name || short(shared.runner)),
+      shared.environment, reason[shared.state] || (shared.state === "settled" ? "已复用" : "")
+    ].filter(Boolean).join(" · ") : "";
     const running = t.running ? `<span class="chip">在测 ${esc(short(t.running.commit))}</span>` : "";
     const untested = t.untested ? `<span class="chip">${t.untested} 个没测</span>` : "";
     html += `<div class="tests ${esc(t.state)}"><span class="big">${word}</span>
       <span class="muted mono">${esc(short(t.tested))}</span>${running}${untested}
-      <span class="muted">${t.source === "note" ? "（来自主干上的说明）" : ""}</span></div>`;
+      <span class="muted">${t.source === "note" ? "（来自主干上的说明）" : esc(origin)}</span></div>`;
     for (const f of t.failures || []) {
       if (f.state === "flaky") {
         html += `<div class="item"><span class="chip warn">${esc(f.block)}</span> 时好时坏（不怪某次落地）</div>`;

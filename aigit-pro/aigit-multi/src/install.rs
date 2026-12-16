@@ -1,25 +1,24 @@
 //! `aigit multi install`：五步上手（核对本机与配置、核对远端、核对历史、写配置与登记、
 //! 走第一轮），每步不成就停在该步并标出步骤号；不再单独推空现状单试写。
 
-use crate::branch_check;
-use crate::config::{self, Config, GITHUB_PUSH_INTERVAL, is_github_url};
+mod history;
+use crate::config::{Config, GITHUB_PUSH_INTERVAL, is_github_url};
 use crate::daemon_support;
 use crate::install_report::{DryRunInput, InstallSummary, dry_run_report, render_install_text};
-use crate::manifest::{self, ParsedManifest};
 use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteRefs};
+use crate::remote::{self, RemoteRefs};
 use crate::round::{self, RoundOpts};
 use crate::trunk::Relation;
 use crate::{
     CenterConn, Error, MainInfo, NAME, REGISTER_POINTS, Repo, Result, SUBSCRIBED_EVENTS,
-    acquire_round_lock, err, short_id,
+    acquire_round_lock, err,
 };
 use aigit_plugin_kit::aigit::{
     find_plugin_in_dirs, plugin_paths, set_registered_points_with_events,
 };
 use aigit_plugin_kit::fsutil::FileLock;
+pub(crate) use history::read_local_peer_manifests;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -33,6 +32,34 @@ pub struct InstallOpts {
     pub dry_run: bool,
     pub moved: bool,
     pub main_only: bool,
+    pub no_drafts: bool,
+    pub drafts: bool,
+    pub also: Vec<String>,
+    pub notify: bool,
+    pub service: bool,
+}
+
+impl InstallOpts {
+    fn sheets(&self) -> Option<bool> {
+        if self.main_only {
+            Some(false)
+        } else if self.drafts || self.no_drafts {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn provider<'a>(&self, current: &'a Config) -> Option<&'a str> {
+        if self.no_drafts {
+            None
+        } else {
+            current
+                .drafts
+                .as_deref()
+                .or(self.drafts.then_some("versions"))
+        }
+    }
 }
 
 struct Step4Result {
@@ -53,10 +80,29 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     let mut center = CenterConn::new(&repo.common_dir);
     let main_info = step1_check_local(repo, &mut center, opts.dry_run)?;
 
+    let effective_versions = opts.sheets().unwrap_or(existing_cfg.versions);
+    if !effective_versions && !opts.also.is_empty() {
+        return err(
+            "config",
+            "步骤 1（核对本机）失败：当前只共用主干。增加只拉来源时请用 --no-drafts 共享现状单，或用 --drafts 同时共享草稿",
+        );
+    }
+    if let Some(name) = &existing_cfg.check {
+        crate::check::require_sheets(effective_versions)
+            .map_err(|e| step_err(1, "核对推前检查", e))?;
+        crate::facts::locate(repo, name).map_err(|e| step_err(1, "核对推前检查", e))?;
+    }
+    if effective_versions && let Some(name) = opts.provider(&existing_cfg) {
+        crate::facts::locate(repo, name).map_err(|e| step_err(1, "核对版本提供方", e))?;
+    }
+
     // 第 2 步：核对远端存在且可连。
     let timeout = existing_cfg.remote_timeout_duration();
     let (remote_url, remote_refs) =
         step2_check_remote(repo, &opts.remote, &main_info.branch, timeout)?;
+    for source in &opts.also {
+        resolve_remote_url(repo, source)?;
+    }
     let raw_url = repo
         .config(&format!("remote.{}.url", opts.remote))
         .map_err(|e| step_err(2, "核对远端", e))?;
@@ -64,13 +110,14 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     let will_set_github_interval = github && !existing_cfg.has_explicit_push_interval;
 
     if opts.dry_run {
-        let effective_versions = if opts.main_only {
-            false
-        } else {
-            config::effective_versions_without_local(repo)
-                .map_err(|e| step_err(1, "核对本机", e))?
-        };
-        let notices = build_notices(effective_versions, &opts.remote, &remote_url, &repo.site());
+        let drafts = opts.provider(&existing_cfg).is_some();
+        let notices = build_notices(
+            effective_versions,
+            drafts,
+            &opts.remote,
+            &remote_url,
+            &repo.site(),
+        );
         return dry_run_report(
             repo,
             &DryRunInput {
@@ -81,19 +128,24 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
                 notices: &notices,
                 already_installed,
                 effective_versions,
+                current: &existing_cfg,
                 will_set_github_interval,
             },
         );
     }
 
     // 第 3 步：核对历史（有远端主干且本机缺提交时才拉取，无共同提交停下报 unrelated）。
-    step3_check_history(repo, &opts.remote, &main_info, &remote_refs, timeout)?;
+    history::check(repo, &opts.remote, &main_info, &remote_refs, timeout)?;
 
     // 写配置、登记和第一轮同步都在 round.lock 下串行执行；第一轮结束后放锁再拉起常驻。
     let round_lock = acquire_round_lock(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
 
     // 第 4 步：写配置与登记插件，重读生效配置（全局 versions=false 时照实反映）。
     let step4 = step4_configure_and_register(repo, opts, will_set_github_interval)?;
+
+    if !step4.cfg.versions {
+        repo.delete_ref(&refs::machine_ref(&main_info.machine))?;
+    }
 
     // 第 5 步：跑第一轮，复用第 2 步已问到的远端引用，第一份主干与现状单按三步顺序写出，完成后拉起常驻。
     step5_finish_install(
@@ -120,6 +172,7 @@ fn step5_finish_install(
         cfg,
         center,
         RoundOpts {
+            notification: None,
             respect_push_interval: false,
             force_full: true,
             allow_rejoin: true,
@@ -132,6 +185,9 @@ fn step5_finish_install(
 
     // 第一轮已写完并落盘，释放 round.lock 再后台拉起常驻，避免新常驻等待本进程放锁。
     drop(round_lock);
+    let service = opts.service || cfg.service;
+    let service_changed = service
+        && crate::service::configure(repo, false).map_err(|e| step_err(5, "登记用户服务", e))?;
     let running = if cfg.paused {
         false
     } else {
@@ -141,20 +197,30 @@ fn step5_finish_install(
     };
 
     let site = repo.site();
-    let notices = build_notices(cfg.versions, &opts.remote, remote_url, &site);
+    let notices = build_notices(
+        cfg.versions,
+        cfg.drafts.is_some(),
+        &opts.remote,
+        remote_url,
+        &site,
+    );
     let final_rel = outcome.trunk_relation.unwrap_or(Relation::Same);
-    let global_versions_off = !opts.main_only && !cfg.versions;
+    let inherited_main_only = !opts.main_only && !cfg.versions;
 
     let out = json!({
         "ok": true,
         "installed": true,
-        "changed": step4.changed,
+        "changed": step4.changed || service_changed,
+        "service": service,
+        "also": cfg.also,
+        "notify": cfg.notify,
         "dry_run": false,
         "running": running,
         "remote": opts.remote,
         "url": remote_url,
         "site": site,
         "versions": cfg.versions,
+        "drafts": cfg.versions && cfg.drafts.is_some(),
         "github_push_interval": step4.set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
         "notices": notices,
         "actions": [],
@@ -170,7 +236,7 @@ fn step5_finish_install(
         opts,
         remote_url,
         effective_versions: cfg.versions,
-        global_versions_off,
+        inherited_main_only,
         poll_interval: cfg.poll_interval,
         running,
         notices: &notices,
@@ -242,151 +308,6 @@ fn step2_check_remote(
     Ok((remote_url, remote_refs))
 }
 
-fn step3_check_history(
-    repo: &Repo,
-    remote_name: &str,
-    main_info: &MainInfo,
-    remote_refs: &RemoteRefs,
-    timeout: Option<Duration>,
-) -> Result<()> {
-    let peer_manifests = load_peer_manifests_for_install(
-        repo,
-        remote_name,
-        &main_info.machine,
-        remote_refs,
-        timeout,
-    )?;
-    branch_check::check_install_branch(
-        &main_info.branch,
-        &main_info.machine,
-        remote_name,
-        &peer_manifests,
-        &remote_refs.heads,
-    )
-    .map_err(|e| step_err(3, "核对历史", e))?;
-
-    let Some(remote_main) = &remote_refs.main else {
-        return Ok(());
-    };
-    let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
-    let already_has = repo
-        .has_commit(remote_main)
-        .map_err(|e| step_err(3, "核对历史", e))?;
-    if !already_has {
-        let main_ref = refs::remote_main_ref(&main_info.branch);
-        remote::fetch(
-            repo,
-            remote_name,
-            &[FetchSpec {
-                remote_ref: main_ref,
-                local_ref: shared_ref.clone(),
-            }],
-            timeout,
-        )
-        .map_err(|e| {
-            Error::new(
-                e.code(),
-                format!("步骤 3（核对历史）失败：拉取远端主干失败：{}", e.message()),
-            )
-        })?;
-    }
-    let related = repo
-        .merge_base_exists(&main_info.main, remote_main)
-        .map_err(|e| step_err(3, "核对历史", e))?;
-    if !related {
-        return err(
-            "unrelated",
-            format!(
-                "步骤 3（核对历史）失败：本机主干（{}）与远端 {}（{}）没有共同的提交，请先人工决定留哪一边",
-                short_id(&main_info.main),
-                main_info.branch,
-                short_id(remote_main)
-            ),
-        );
-    }
-    if already_has {
-        let local_shared = repo
-            .read_ref(&shared_ref)
-            .map_err(|e| step_err(3, "核对历史", e))?;
-        if local_shared.as_deref() != Some(remote_main.as_str()) {
-            repo.update_ref(&shared_ref, remote_main)
-                .map_err(|e| step_err(3, "核对历史", e))?;
-        }
-    }
-    Ok(())
-}
-
-/// 批量读取本地对象库中已存在的对端现状单（`install` 步骤 3 与 `--dry-run` 预检共用）。
-pub(crate) fn read_local_peer_manifests(
-    repo: &Repo,
-    self_machine: &str,
-    remote_refs: &RemoteRefs,
-) -> Result<BTreeMap<String, ParsedManifest>> {
-    let peers: Vec<(&String, &String)> = remote_refs
-        .machines
-        .iter()
-        .filter(|(mid, _)| mid.as_str() != self_machine)
-        .collect();
-    if peers.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let oids: Vec<String> = peers.iter().map(|(_, oid)| (*oid).clone()).collect();
-    let missing: BTreeSet<String> = repo.missing_commits(&oids)?.into_iter().collect();
-    let present: Vec<String> = oids
-        .into_iter()
-        .filter(|oid| !missing.contains(oid))
-        .collect();
-    let batch = manifest::read_commits_map(repo, &present)?;
-    let mut out = BTreeMap::new();
-    for (mid, oid) in peers {
-        if let Some(Ok(parsed)) = batch.get(oid) {
-            out.insert(mid.clone(), parsed.clone());
-        }
-    }
-    Ok(out)
-}
-
-/// 仅把缺失的对端现状单对象拉进对象库（不写本机引用与 `FETCH_HEAD`），供 `install` 步骤 3 核对主分支名。
-fn load_peer_manifests_for_install(
-    repo: &Repo,
-    remote_name: &str,
-    self_machine: &str,
-    remote_refs: &RemoteRefs,
-    timeout: Option<Duration>,
-) -> Result<BTreeMap<String, ParsedManifest>> {
-    let peers: Vec<(&String, &String)> = remote_refs
-        .machines
-        .iter()
-        .filter(|(mid, _)| mid.as_str() != self_machine)
-        .collect();
-    let oids: Vec<String> = peers.iter().map(|(_, oid)| (*oid).clone()).collect();
-    let missing: BTreeSet<String> = repo
-        .missing_commits(&oids)
-        .map_err(|e| step_err(3, "核对历史", e))?
-        .into_iter()
-        .collect();
-    let missing_refs: Vec<String> = peers
-        .iter()
-        .filter(|(_, oid)| missing.contains(*oid))
-        .map(|(mid, _)| refs::machine_ref(mid))
-        .collect();
-    if !missing_refs.is_empty() {
-        remote::fetch_objects_resilient(repo, remote_name, &missing_refs, timeout).map_err(
-            |e| {
-                Error::new(
-                    e.code(),
-                    format!(
-                        "步骤 3（核对历史）失败：拉取对端现状单失败：{}",
-                        e.message()
-                    ),
-                )
-            },
-        )?;
-    }
-    read_local_peer_manifests(repo, self_machine, remote_refs)
-        .map_err(|e| step_err(3, "核对历史", e))
-}
-
 fn step4_configure_and_register(
     repo: &Repo,
     opts: &InstallOpts,
@@ -403,19 +324,35 @@ fn step4_configure_and_register(
         changed = true;
     }
 
-    let prev_versions = repo
-        .config_local_all("aigit-multi.versions")
-        .map_err(|e| step_err(4, "写配置与登记", e))?;
-    if opts.main_only {
-        if prev_versions != ["false"] {
-            repo.set_local_config("aigit-multi.versions", "false")
+    if let Some(enabled) = opts.sheets() {
+        let value = if enabled { "true" } else { "false" };
+        if repo.config_local_all("aigit-multi.versions")? != [value] {
+            repo.set_local_config("aigit-multi.versions", value)
                 .map_err(|e| step_err(4, "写配置与登记", e))?;
             changed = true;
         }
-    } else if !prev_versions.is_empty() {
-        repo.unset_local_config("aigit-multi.versions")
-            .map_err(|e| step_err(4, "写配置与登记", e))?;
+    }
+    if opts.no_drafts && repo.config("aigit-multi.drafts")?.as_deref() != Some("off") {
+        repo.set_local_config("aigit-multi.drafts", "off")?;
         changed = true;
+    }
+    if opts.drafts && repo.config("aigit-multi.drafts")?.as_deref() == Some("off") {
+        repo.set_local_config("aigit-multi.drafts", "v1:versions")?;
+        changed = true;
+    }
+    if opts.notify && !repo.config_bool("aigit-multi.notify", false)? {
+        repo.set_local_config("aigit-multi.notify", "true")?;
+        changed = true;
+    }
+    if !opts.also.is_empty() {
+        let mut sources = repo.config_all("aigit-multi.also")?;
+        for source in &opts.also {
+            if source != &opts.remote && !sources.contains(source) {
+                repo.checked(&["config", "--local", "--add", "aigit-multi.also", source])?;
+                sources.push(source.clone());
+                changed = true;
+            }
+        }
     }
 
     let (_, paused_changed) =
@@ -555,9 +492,20 @@ fn looks_like_url_or_path(s: &str) -> bool {
         || Path::new(s).exists()
 }
 
-fn build_notices(versions: bool, remote_name: &str, url: &str, site: &str) -> Vec<String> {
+fn build_notices(
+    versions: bool,
+    drafts: bool,
+    remote_name: &str,
+    url: &str,
+    site: &str,
+) -> Vec<String> {
     if !versions {
         return Vec::new();
+    }
+    if !drafts {
+        return vec![format!(
+            "现状单会写入本机主机名与仓库路径（{site}），共享已登记的插件结论，草稿同步已停用。"
+        )];
     }
     vec![
         format!(

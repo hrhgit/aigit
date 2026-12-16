@@ -20,6 +20,7 @@ pub(crate) struct RoundCtx<'a> {
     pub machine_name: String,
     pub self_site: String,
     pub remote_refs: &'a RemoteRefs,
+    pub routes: BTreeMap<String, String>,
     pub fingerprint: RoundFingerprint,
     pub started_at: i64,
     pub started: Instant,
@@ -64,6 +65,7 @@ impl RoundCtx<'_> {
 /// 一轮的运行选项。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RoundOpts {
+    pub notification: Option<crate::notify::Mode>,
     /// 是否遵守 `aigit-multi.pushInterval`（常驻循环开，手动 `--once` 和 `install` 关）。
     pub respect_push_interval: bool,
     /// 强制跳过开头指纹空转快路径。
@@ -88,6 +90,8 @@ pub struct RoundOutcome {
     pub pushed_versions: usize,
     pub deleted_refs: usize,
     pub push_deferred: bool,
+    pub needs_retry: bool,
+    pub check: Option<crate::check::Check>,
     pub trunk_relation: Option<Relation>,
     pub remote_machines: usize,
     pub active_machines: usize,
@@ -116,6 +120,7 @@ impl RoundOutcome {
             "pushed_versions": self.pushed_versions,
             "deleted_refs": self.deleted_refs,
             "push_deferred": self.push_deferred,
+            "check":self.check,
             "trunk_relation": self.trunk_relation.map(Relation::as_str),
             "remote_machines": self.remote_machines,
             "active_machines": self.active_machines,
@@ -156,7 +161,7 @@ pub(crate) fn count_remote_machines(
     repo: &Repo,
     remote_name: &str,
     versions: bool,
-    parsed_cache: Option<&BTreeMap<String, ParsedManifest>>,
+    parsed_cache: &BTreeMap<String, ParsedManifest>,
 ) -> Result<(usize, usize)> {
     if !versions {
         return Ok((0, 0));
@@ -182,7 +187,7 @@ pub(crate) fn count_remote_machines(
         .collect();
     let uncached: Vec<String> = present_oids
         .iter()
-        .filter(|oid| !parsed_cache.is_some_and(|c| c.contains_key(*oid)))
+        .filter(|oid| !parsed_cache.contains_key(*oid))
         .cloned()
         .collect();
     let freshly_read = manifest::read_commits_map(repo, &uncached)?;
@@ -191,7 +196,7 @@ pub(crate) fn count_remote_machines(
     let mut forgotten = 0usize;
     for oid in &present_oids {
         let parsed = parsed_cache
-            .and_then(|c| c.get(oid))
+            .get(oid)
             .or_else(|| freshly_read.get(oid).and_then(|r| r.as_ref().ok()));
         match parsed {
             Some(ParsedManifest::Forgotten(_)) => forgotten += 1,
@@ -217,13 +222,13 @@ pub(crate) fn record_remote_error<T>(
         RemoteError::Timeout(msg) => {
             st.record_unreachable(remote_name, started_at, ms, "timeout", msg.clone())
         }
-        RemoteError::Auth(msg) => st.record_error(remote_name, started_at, ms, "auth", msg.clone()),
-        RemoteError::RefsRefused(msg) => {
-            st.record_error(remote_name, started_at, ms, "refs_refused", msg.clone())
-        }
-        RemoteError::RemoteError(msg) | RemoteError::MissingRef(msg) => {
-            st.record_error(remote_name, started_at, ms, "remote_error", msg.clone())
-        }
+        _ => st.record_error(
+            remote_name,
+            started_at,
+            ms,
+            err.code(),
+            err.message().to_string(),
+        ),
     }
     let _ = st.write(&repo.state_path());
     Err(err.into_error())

@@ -1,0 +1,9 @@
+[package]
+name = "aigit-multi-kit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit" }

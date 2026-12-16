@@ -60,6 +60,23 @@ pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
         };
         machines.entry(key).or_default().push(row);
     }
+    let mut reports = BTreeMap::new();
+    if let Some(multi) = ctx.plugin("multi") {
+        for m in multi["machines"].as_array().into_iter().flatten() {
+            let Some(id) = m["machine"].as_str() else {
+                continue;
+            };
+            let key = if Some(id) == local_machine.as_deref() {
+                MachineKey::Local
+            } else {
+                MachineKey::Remote(id.into())
+            };
+            if m["forgotten"] != true {
+                machines.entry(key).or_default();
+            }
+            reports.insert(id, m);
+        }
+    }
     let list: Vec<Value> = machines
         .into_iter()
         .map(|(key, dirs)| {
@@ -68,8 +85,17 @@ pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
                 MachineKey::Remote(m) => (Some(m), false),
                 MachineKey::Unknown => (None, false),
             };
-            let name = machine_name(&dirs);
-            json!({"machine": id, "name": name, "local": local, "dirs": dirs})
+            let mut row=json!({"machine":id,"name":machine_name(&dirs),"local":local,"dirs":dirs});
+            if let Some(m)=id.as_deref().and_then(|id|reports.get(id)) {
+                if m["name"].as_str().is_some_and(|s|!s.is_empty()) {
+                    row["name"]=m["name"].clone();
+                }
+                row["sync"]=json!({
+                    "written":m["written"],"main":m["main"],"synced_shared":m["synced_shared"],
+                    "stale":m["stale"],"missing":m["missing_on_remote"],"forgotten":m["forgotten"],"facts":m["facts"]
+                });
+            }
+            row
         })
         .collect();
     (Value::Array(list), conflicts(ctx))

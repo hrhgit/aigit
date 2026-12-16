@@ -1,5 +1,35 @@
 -- Axioms the main results rest on; check.sh fails if any of them needs `sorryAx`.
 import AigitFormal
+#print axioms Exchange.newest
+#print axioms Exchange.late
+#print axioms Exchange.monotone
+#print axioms Exchange.paths_agree
+#print axioms Exchange.owner_decides
+#print axioms Exchange.pending_then_ready
+#print axioms Exchange.paused_keeps
+#print axioms Exchange.locally_closed
+#print axioms Exchange.exact_result
+#print axioms Exchange.exact_check
+#print axioms Exchange.check_again
+#print axioms Exchange.accounted
+#print axioms Exchange.published
+#print axioms Exchange.first_parent
+#print axioms Exchange.stable
+#print axioms Exchange.retry
+#print axioms Exchange.race
+#print axioms Exchange.retains
+#print axioms Exchange.drained
+#print axioms Exchange.caught_up
+#print axioms Exchange.Schedule.consumes
+#print axioms Exchange.Schedule.change
+#print axioms Exchange.Schedule.stabilizes
+#print axioms Exchange.Schedule.observed
+#print axioms Exchange.Schedule.keeps
+#print axioms Exchange.Schedule.retains_initial
+#print axioms Exchange.Schedule.all_sent
+#print axioms Exchange.Schedule.converges
+#print axioms Exchange.Schedule.race_recovery
+#print axioms Exchange.Schedule.fair_pair
 #print axioms Queue.eventually_leaves
 #print axioms Order.no_cycle
 #print axioms Order.someone_free

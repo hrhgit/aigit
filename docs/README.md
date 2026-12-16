@@ -39,7 +39,7 @@
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
 | `kernel-interface/` | 内核接口清单：总表与配置在 `README.md`，读请求、写请求、事件、错码各一篇 |
-| `multi-machine.md` | 多机要本机的接口提供什么：现在有的、要补的三样、还没想清的 |
+| `multi-machine.md` | 多机使用的本机接口、侧边落地与本机目录归属 |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |
 | `example-tell.md` | 一个完整的例子：`aigit-tell` |
@@ -79,20 +79,23 @@
 | `upstream/gaps.md` | Lean 模型找出的多机同步缺口记录（供重做参考） |
 | `web.md` | `aigit-web`：网页总览（第一版只看、第二版能动手，都已做） |
 
-## 多机（aigit-pro，第 0–1 步底线已可用）：`multi/`
+## 多机（aigit-pro）：`multi/`
 
-多机 2026-12-10 开工，归 aigit-pro 系列，代码在 `aigit-pro/aigit-multi/`，第 0–1 步底线已做通可用（第 2–4 步待做，详见 `multi/README.md` 的“先后”）。各台机器照常在本机落地，机器之间只搬 git 的提交和引用，靠一个普通的 git 远端就能跑通。本机接口补齐记录见 `plugins/multi-machine.md`。
+各机照常在本机落地，由一个普通的 Git 远端确定共有主干的顺序。第 0–4 步的程序在 `aigit-pro/`。从 [上手](multi/usage.md) 选择只共用主干、再共享结论或同时共享草稿。验证范围见 [测试](multi/testing.md)。本机接口见 [多机与本机](plugins/multi-machine.md)。
 
 | 篇 | 讲什么 |
 |---|---|
-| `README.md` | 要做到的、六条规矩、形状、一轮、和以前定的不一样的地方、先后、要负责人定的 |
+| `README.md` | 要做到的、六条规矩、形状、一轮、和以前定的不一样的地方、先后与部署时的选择 |
 | `remote.md` | 远端上放什么：三种引用、现状单、留多久、机器号重了、远端是 GitHub 时 |
 | `versions.md` | 在做的版本怎么互相看见：推什么、怎么收、基线没到、对面关了 |
 | `trunk.md` | 主干怎么合到一起：一轮里主干这一步、抢输、两级落地、人自己用 git |
 | `facts.md` | 机器之间只搬事实，不带话；两台机器怎么算出同一个答案；结论怎么共用 |
-| `server.md` | 可选的四样：通知、把关和认人、一台常开的普通机器、不止一个远端 |
+| `protocol.md` | 版本、事实与主干检查的 v1 JSON 接口 |
+| `server.md` | 自建服务器、接收检查、身份、通知、直连和测试机 |
+| `github.md` | GitHub 私有仓库、规则集与候选检查 |
+| `ssh.md` | SSH 连接和各场景的远端命令次数 |
 | `plugins.md` | 这个系列（aigit-pro）拆成哪几个插件：和远端推拉的只有一个、GitHub 上的小件、智能体通信的方向 |
 | `usage.md` | 上手、命令、配置、状态和警报 |
 | `testing.md` | 怎么证，怎么测：模型、模拟、要测的情况、要量的 |
-| `model-findings.md` | Lean 多机模型前两轮找出的协议缺口与修补记录 |
+| `model-findings.md` | Lean 多机模型的历史复审、现行证明及其前提 |
 | `revert-findings.md` | 单机落地被撤回后的早期实测记录（现行方案见 `plan-revert.md`） |

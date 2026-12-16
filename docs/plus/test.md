@@ -4,6 +4,12 @@
 
 测试只在落地之后对主干跑，不挡落地。aigit-plus 不在落地前跑测试，也不在版本一出来就先测：那只会多出测试量。暂时的坏是 agent 实时协作的代价，工作目录照旧跟最新的主干。
 
+## 多机共用测试
+
+默认每台机器独立测。共用时，在运行机执行 `aigit test install --runner self --environment linux-ci`，在接收机执行 `aigit test install --runner <完整机器号> --environment linux-ci`。参与者都需交换现状单并使用相同的套件定义。只共享主干和测试时可以用 `aigit setup --remote origin --no-drafts`。
+
+运行机按下面的规则选块、二分和读 JUnit。接收机核对运行机、主干提交、定义指纹、环境与是否核实，单独在 `test/received/state.db` 结算，按本机目录投递或撤销提示。接收机的 `test run` 等待时返回 2，强制重测在运行机进行。`aigit test install --runner local` 切回独立测试。配置、失效和查状态见 [共用测试](../multi/facts.md)。
+
 ## 测多少：一个开关
 
 `aigit-test.mode`：
@@ -72,8 +78,8 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit test install` | 经 `aigit plugin add test --on-event --status` 把 `test` 登记到 `aigit.onEvent` 和 `aigit.status`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
-| `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status` 撤掉 `test`（加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test install`（运行机选项见上文） | 经 `aigit plugin add test --on-event --status` 把 `test` 登记到 `aigit.onEvent` 和 `aigit.status`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
 | `aigit test run [--all] [--fresh] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑；`--fresh` 这一次不用缓存的结果，`part` 下连同所有命名块一起重跑、`all`/`--all` 下重跑整套，跑出来的照样存进缓存，块通过时同时重建该块的 `read_sets`）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
 | `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时确保有一个后台测试进程在跑，然后马上退出 0 |
