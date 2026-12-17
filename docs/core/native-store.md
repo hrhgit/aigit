@@ -1,17 +1,12 @@
 # 自研存储引擎
 
-自研引擎为内核数据提供同机、单用户的索引存储。Git 对象和引用仍是主干内容与历史的依据。引擎目前是实验后端，默认构建和安装包仍使用 SQLite。
+自研引擎为内核数据提供同机、单用户的索引存储。Git 对象和引用仍是主干内容与历史的依据。引擎现在作为 workspace 中的正式研究组件参与构建和测试，默认内核后端仍是 SQLite。
 
 ## 构建与测试
 
-    cargo build -p aigit --features native-store
     cargo test -p aigit-store
-    cargo test -p aigit --features native-store --test kernel_events
-    cargo test -p aigit --features native-store --test kernel_verdicts
-    cargo test -p aigit --features native-store --test kernel_requests
-    cargo test -p aigit --features native-store --test queue_golden
 
-`native-store` 在编译时选择内核后端，不能在同一个程序运行期间逐中心选择。新建实验中心时写入 AIGITDB1。SQLite 中心由 native 构建明确拒绝，不做迁移。命令行自己的 `cli/state.db` 仍为 SQLite。
+`aigit-store` 目前独立验证 AIGITDB1 的事务、快照、并发写入和持久化水位。它尚未作为 `aigit-core` 的可选后端接线，因此不会改变现有中心格式。内核和命令行自己的 `cli/state.db` 仍使用 SQLite。
 
 ## 文件与索引
 
@@ -26,14 +21,14 @@
 - 有序单键读取、正反向区间扫描、限量读取、覆盖和删除。
 - 一个事务中的多条变更、嵌套保存点、读快照、事件序号与持久化水位。
 - 多进程写锁和固定旧根的并发读取。
-- 内核发布、队列、事件、冲突、落地记录、差异缓存和合并缓存的 native 适配。
-- Native 队列轨迹、请求、事件、结论、落地事实以及真实 aigit 六档目录并发测试。
+- 存储引擎本身的有序索引、事务、快照、并发写入和持久化水位测试。
+- Native 适配代码和对照测试作为下一阶段接线材料保留在仓库中，当前不参与默认内核构建。
 
-目前默认路径仍是 SQLite。试验仓库应使用新建临时中心，不与 SQLite 中心共用数据目录。
+目前内核路径仍是 SQLite。Native store 的内核后端接线和格式切换另列为下一阶段，在语义回归通过前不改变中心默认格式。
 
 ## 尚未处理的事项
 
-这些事项先记在这里，进入最终收尾阶段前再与负责人确认处理范围。
+这些事项先记在这里，按主线收益逐步推进，不阻塞当前研究组件进入 workspace。
 
 - 进程或断电中断时日志尾部、已发布长度及持久化水位的检查和恢复。
 - 日志记录校验、损坏时的诊断和修复入口。

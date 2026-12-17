@@ -255,6 +255,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-store"
+version = "0.3.0"
+dependencies = [
+ "memmap2",
+ "rusqlite",
+ "tempfile",
+]
+
+[[package]]
 name = "aigit-test"
 version = "0.3.0"
 dependencies = [

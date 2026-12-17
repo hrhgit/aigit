@@ -2,6 +2,7 @@
 members = [
     "crates/aigit-core",
     "crates/aigit",
+    "crates/aigit-store",
     "aigit-plus/aigit-agent",
     "aigit-plus/aigit-agent/host-kit",
     "aigit-plus/aigit-agent/adapters/agy",
