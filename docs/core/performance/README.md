@@ -29,5 +29,6 @@
 | `queue.md` | 一批落地时冲突在锁外算一次 |
 | `first-parent.md` | 第一父提交线单遍遍历与队列 `kind` 列 |
 | `loose-refs.md` | 常驻松散引用直读（跳过重复刷新 `packed-refs`） |
+| `parallel-wave.md` | 并行引擎中心波次接收、吞吐和历史视图实测 |
 
 aigit-plus 插件的实测在 `../../plus/performance/graph.md`、`../../plus/performance/readfs.md`。

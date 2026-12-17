@@ -1,0 +1,693 @@
+{
+  "schema": "parallel-phase6-v1",
+  "aigit": "/srv/aigit/target/release/aigit",
+  "batch_size": 8,
+  "rounds": 3,
+  "mode": "center-wave",
+  "concurrency": {
+    "1": [
+      {
+        "size": 1,
+        "round": 1,
+        "batch_size": 8,
+        "stream_launch_ms": 7.831608993001282,
+        "initial": {
+          "batches": 1,
+          "resources": 8,
+          "wall_ms": 1.077400054782629,
+          "batch_throughput": 928.1603389204905,
+          "resource_throughput": 7425.282711363924,
+          "batch_p95_ms": 1.077400054782629,
+          "changes": 1
+        },
+        "incremental": {
+          "batches": 1,
+          "resources": 8,
+          "wall_ms": 0.9697610512375832,
+          "batch_throughput": 1031.18185528675,
+          "resource_throughput": 8249.454842294,
+          "batch_p95_ms": 0.9697610512375832,
+          "changes": 1
+        },
+        "first_view_ms": 6.795248948037624,
+        "first_view_frontier": 1,
+        "first_view_resources": 8,
+        "incremental_view_ms": 4.570001037791371,
+        "incremental_view_frontier": 2,
+        "incremental_view_resources": 16,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 1,
+        "round": 2,
+        "batch_size": 8,
+        "stream_launch_ms": 10.13003394473344,
+        "initial": {
+          "batches": 1,
+          "resources": 8,
+          "wall_ms": 2.7995100244879723,
+          "batch_throughput": 357.2053649577122,
+          "resource_throughput": 2857.6429196616978,
+          "batch_p95_ms": 2.7995100244879723,
+          "changes": 1
+        },
+        "incremental": {
+          "batches": 1,
+          "resources": 8,
+          "wall_ms": 2.2080520866438746,
+          "batch_throughput": 452.8878671154667,
+          "resource_throughput": 3623.1029369237335,
+          "batch_p95_ms": 2.2080520866438746,
+          "changes": 1
+        },
+        "first_view_ms": 4.8031320329755545,
+        "first_view_frontier": 1,
+        "first_view_resources": 8,
+        "incremental_view_ms": 3.5590309416875243,
+        "incremental_view_frontier": 2,
+        "incremental_view_resources": 16,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 1,
+        "round": 3,
+        "batch_size": 8,
+        "stream_launch_ms": 3.6149530205875635,
+        "initial": {
+          "batches": 1,
+          "resources": 8,
+          "wall_ms": 2.3362550418823957,
+          "batch_throughput": 428.03545934534094,
+          "resource_throughput": 3424.2836747627275,
+          "batch_p95_ms": 2.3362550418823957,
+          "changes": 1
+        },
+        "incremental": {
+          "batches": 1,
+          "resources": 8,
+          "wall_ms": 2.7332560857757926,
+          "batch_throughput": 365.8639983293645,
+          "resource_throughput": 2926.911986634916,
+          "batch_p95_ms": 2.7332560857757926,
+          "changes": 1
+        },
+        "first_view_ms": 3.7628879072144628,
+        "first_view_frontier": 1,
+        "first_view_resources": 8,
+        "incremental_view_ms": 4.584935028105974,
+        "incremental_view_frontier": 2,
+        "incremental_view_resources": 16,
+        "incremental_view_conflicts": 0
+      }
+    ],
+    "8": [
+      {
+        "size": 8,
+        "round": 1,
+        "batch_size": 8,
+        "stream_launch_ms": 5.515789962373674,
+        "initial": {
+          "batches": 8,
+          "resources": 64,
+          "wall_ms": 2.485200995579362,
+          "batch_throughput": 3219.055526788489,
+          "resource_throughput": 25752.44421430791,
+          "batch_p95_ms": 2.485200995579362,
+          "changes": 8
+        },
+        "incremental": {
+          "batches": 8,
+          "resources": 64,
+          "wall_ms": 5.919831921346486,
+          "batch_throughput": 1351.3897195548034,
+          "resource_throughput": 10811.117756438427,
+          "batch_p95_ms": 5.919831921346486,
+          "changes": 8
+        },
+        "first_view_ms": 15.244954032823443,
+        "first_view_frontier": 8,
+        "first_view_resources": 64,
+        "incremental_view_ms": 8.790225023403764,
+        "incremental_view_frontier": 16,
+        "incremental_view_resources": 128,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 8,
+        "round": 2,
+        "batch_size": 8,
+        "stream_launch_ms": 3.5022880183532834,
+        "initial": {
+          "batches": 8,
+          "resources": 64,
+          "wall_ms": 2.632878953590989,
+          "batch_throughput": 3038.4989743219235,
+          "resource_throughput": 24307.991794575388,
+          "batch_p95_ms": 2.632878953590989,
+          "changes": 8
+        },
+        "incremental": {
+          "batches": 8,
+          "resources": 64,
+          "wall_ms": 4.347509006038308,
+          "batch_throughput": 1840.1341984314931,
+          "resource_throughput": 14721.073587451945,
+          "batch_p95_ms": 4.347509006038308,
+          "changes": 8
+        },
+        "first_view_ms": 6.72559707891196,
+        "first_view_frontier": 8,
+        "first_view_resources": 64,
+        "incremental_view_ms": 8.273996063508093,
+        "incremental_view_frontier": 16,
+        "incremental_view_resources": 128,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 8,
+        "round": 3,
+        "batch_size": 8,
+        "stream_launch_ms": 7.9379999078810215,
+        "initial": {
+          "batches": 8,
+          "resources": 64,
+          "wall_ms": 7.5809749541804194,
+          "batch_throughput": 1055.2732397023044,
+          "resource_throughput": 8442.185917618435,
+          "batch_p95_ms": 7.5809749541804194,
+          "changes": 8
+        },
+        "incremental": {
+          "batches": 8,
+          "resources": 64,
+          "wall_ms": 5.976459011435509,
+          "batch_throughput": 1338.5852700892947,
+          "resource_throughput": 10708.682160714357,
+          "batch_p95_ms": 5.976459011435509,
+          "changes": 8
+        },
+        "first_view_ms": 15.020909020677209,
+        "first_view_frontier": 8,
+        "first_view_resources": 64,
+        "incremental_view_ms": 10.614007944241166,
+        "incremental_view_frontier": 16,
+        "incremental_view_resources": 128,
+        "incremental_view_conflicts": 0
+      }
+    ],
+    "16": [
+      {
+        "size": 16,
+        "round": 1,
+        "batch_size": 8,
+        "stream_launch_ms": 5.11606503278017,
+        "initial": {
+          "batches": 16,
+          "resources": 128,
+          "wall_ms": 3.3612559782341123,
+          "batch_throughput": 4760.1254125268515,
+          "resource_throughput": 38081.00330021481,
+          "batch_p95_ms": 3.3612559782341123,
+          "changes": 16
+        },
+        "incremental": {
+          "batches": 16,
+          "resources": 128,
+          "wall_ms": 2.727785031311214,
+          "batch_throughput": 5865.564850727621,
+          "resource_throughput": 46924.51880582097,
+          "batch_p95_ms": 2.727785031311214,
+          "changes": 16
+        },
+        "first_view_ms": 20.015863934531808,
+        "first_view_frontier": 16,
+        "first_view_resources": 128,
+        "incremental_view_ms": 12.653063982725143,
+        "incremental_view_frontier": 32,
+        "incremental_view_resources": 256,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 16,
+        "round": 2,
+        "batch_size": 8,
+        "stream_launch_ms": 8.401772007346153,
+        "initial": {
+          "batches": 16,
+          "resources": 128,
+          "wall_ms": 11.892589973285794,
+          "batch_throughput": 1345.3755688155936,
+          "resource_throughput": 10763.004550524749,
+          "batch_p95_ms": 11.892589973285794,
+          "changes": 16
+        },
+        "incremental": {
+          "batches": 16,
+          "resources": 128,
+          "wall_ms": 8.40142194647342,
+          "batch_throughput": 1904.4395224925179,
+          "resource_throughput": 15235.516179940143,
+          "batch_p95_ms": 8.40142194647342,
+          "changes": 16
+        },
+        "first_view_ms": 22.72886806167662,
+        "first_view_frontier": 16,
+        "first_view_resources": 128,
+        "incremental_view_ms": 21.832954953424633,
+        "incremental_view_frontier": 32,
+        "incremental_view_resources": 256,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 16,
+        "round": 3,
+        "batch_size": 8,
+        "stream_launch_ms": 8.679874939844012,
+        "initial": {
+          "batches": 16,
+          "resources": 128,
+          "wall_ms": 11.898007011041045,
+          "batch_throughput": 1344.76303343513,
+          "resource_throughput": 10758.10426748104,
+          "batch_p95_ms": 11.898007011041045,
+          "changes": 16
+        },
+        "incremental": {
+          "batches": 16,
+          "resources": 128,
+          "wall_ms": 8.95260798279196,
+          "batch_throughput": 1787.1887198405218,
+          "resource_throughput": 14297.509758724174,
+          "batch_p95_ms": 8.95260798279196,
+          "changes": 16
+        },
+        "first_view_ms": 10.750571032986045,
+        "first_view_frontier": 16,
+        "first_view_resources": 128,
+        "incremental_view_ms": 14.3427379662171,
+        "incremental_view_frontier": 32,
+        "incremental_view_resources": 256,
+        "incremental_view_conflicts": 0
+      }
+    ],
+    "32": [
+      {
+        "size": 32,
+        "round": 1,
+        "batch_size": 8,
+        "stream_launch_ms": 9.205762995406985,
+        "initial": {
+          "batches": 32,
+          "resources": 256,
+          "wall_ms": 17.038441030308604,
+          "batch_throughput": 1878.1060980331022,
+          "resource_throughput": 15024.848784264817,
+          "batch_p95_ms": 17.038441030308604,
+          "changes": 32
+        },
+        "incremental": {
+          "batches": 32,
+          "resources": 256,
+          "wall_ms": 12.920236913487315,
+          "batch_throughput": 2476.7347699789852,
+          "resource_throughput": 19813.878159831882,
+          "batch_p95_ms": 12.920236913487315,
+          "changes": 32
+        },
+        "first_view_ms": 20.241655060090125,
+        "first_view_frontier": 32,
+        "first_view_resources": 256,
+        "incremental_view_ms": 19.922341918572783,
+        "incremental_view_frontier": 64,
+        "incremental_view_resources": 512,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 32,
+        "round": 2,
+        "batch_size": 8,
+        "stream_launch_ms": 5.577365052886307,
+        "initial": {
+          "batches": 32,
+          "resources": 256,
+          "wall_ms": 16.664264956489205,
+          "batch_throughput": 1920.2767168880696,
+          "resource_throughput": 15362.213735104557,
+          "batch_p95_ms": 16.664264956489205,
+          "changes": 32
+        },
+        "incremental": {
+          "batches": 32,
+          "resources": 256,
+          "wall_ms": 13.180929003283381,
+          "batch_throughput": 2427.7499705846813,
+          "resource_throughput": 19421.99976467745,
+          "batch_p95_ms": 13.180929003283381,
+          "changes": 32
+        },
+        "first_view_ms": 13.662814046256244,
+        "first_view_frontier": 32,
+        "first_view_resources": 256,
+        "incremental_view_ms": 23.88855698518455,
+        "incremental_view_frontier": 64,
+        "incremental_view_resources": 512,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 32,
+        "round": 3,
+        "batch_size": 8,
+        "stream_launch_ms": 6.492524989880621,
+        "initial": {
+          "batches": 32,
+          "resources": 256,
+          "wall_ms": 16.422744025476277,
+          "batch_throughput": 1948.5172484183543,
+          "resource_throughput": 15588.137987346834,
+          "batch_p95_ms": 16.422744025476277,
+          "changes": 32
+        },
+        "incremental": {
+          "batches": 32,
+          "resources": 256,
+          "wall_ms": 13.260395964607596,
+          "batch_throughput": 2413.200939505048,
+          "resource_throughput": 19305.607516040385,
+          "batch_p95_ms": 13.260395964607596,
+          "changes": 32
+        },
+        "first_view_ms": 13.83606600575149,
+        "first_view_frontier": 32,
+        "first_view_resources": 256,
+        "incremental_view_ms": 25.22331604268402,
+        "incremental_view_frontier": 64,
+        "incremental_view_resources": 512,
+        "incremental_view_conflicts": 0
+      }
+    ],
+    "64": [
+      {
+        "size": 64,
+        "round": 1,
+        "batch_size": 8,
+        "stream_launch_ms": 10.046388022601604,
+        "initial": {
+          "batches": 64,
+          "resources": 512,
+          "wall_ms": 27.910338947549462,
+          "batch_throughput": 2293.057068216623,
+          "resource_throughput": 18344.456545732985,
+          "batch_p95_ms": 27.910338947549462,
+          "changes": 64
+        },
+        "incremental": {
+          "batches": 64,
+          "resources": 512,
+          "wall_ms": 23.467962979339063,
+          "batch_throughput": 2727.1220794214178,
+          "resource_throughput": 21816.976635371342,
+          "batch_p95_ms": 23.467962979339063,
+          "changes": 64
+        },
+        "first_view_ms": 15.606504050083458,
+        "first_view_frontier": 64,
+        "first_view_resources": 512,
+        "incremental_view_ms": 22.581632947549224,
+        "incremental_view_frontier": 128,
+        "incremental_view_resources": 1024,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 64,
+        "round": 2,
+        "batch_size": 8,
+        "stream_launch_ms": 8.691080030985177,
+        "initial": {
+          "batches": 64,
+          "resources": 512,
+          "wall_ms": 23.240902926772833,
+          "batch_throughput": 2753.765643342277,
+          "resource_throughput": 22030.125146738217,
+          "batch_p95_ms": 23.240902926772833,
+          "changes": 64
+        },
+        "incremental": {
+          "batches": 64,
+          "resources": 512,
+          "wall_ms": 24.291676003485918,
+          "batch_throughput": 2634.647357836315,
+          "resource_throughput": 21077.17886269052,
+          "batch_p95_ms": 24.291676003485918,
+          "changes": 64
+        },
+        "first_view_ms": 21.88318397384137,
+        "first_view_frontier": 64,
+        "first_view_resources": 512,
+        "incremental_view_ms": 22.14477793313563,
+        "incremental_view_frontier": 128,
+        "incremental_view_resources": 1024,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 64,
+        "round": 3,
+        "batch_size": 8,
+        "stream_launch_ms": 7.812871015630662,
+        "initial": {
+          "batches": 64,
+          "resources": 512,
+          "wall_ms": 27.911404031328857,
+          "batch_throughput": 2292.9695664239566,
+          "resource_throughput": 18343.756531391653,
+          "batch_p95_ms": 27.911404031328857,
+          "changes": 64
+        },
+        "incremental": {
+          "batches": 64,
+          "resources": 512,
+          "wall_ms": 16.38719206675887,
+          "batch_throughput": 3905.4891002237573,
+          "resource_throughput": 31243.91280179006,
+          "batch_p95_ms": 16.38719206675887,
+          "changes": 64
+        },
+        "first_view_ms": 24.812181945890188,
+        "first_view_frontier": 64,
+        "first_view_resources": 512,
+        "incremental_view_ms": 29.833993990905583,
+        "incremental_view_frontier": 128,
+        "incremental_view_resources": 1024,
+        "incremental_view_conflicts": 0
+      }
+    ],
+    "128": [
+      {
+        "size": 128,
+        "round": 1,
+        "batch_size": 8,
+        "stream_launch_ms": 5.0136069767177105,
+        "initial": {
+          "batches": 128,
+          "resources": 1024,
+          "wall_ms": 34.91445700637996,
+          "batch_throughput": 3666.10312675378,
+          "resource_throughput": 29328.82501403024,
+          "batch_p95_ms": 34.91445700637996,
+          "changes": 128
+        },
+        "incremental": {
+          "batches": 128,
+          "resources": 1024,
+          "wall_ms": 23.969892994500697,
+          "batch_throughput": 5340.032182428451,
+          "resource_throughput": 42720.25745942761,
+          "batch_p95_ms": 23.969892994500697,
+          "changes": 128
+        },
+        "first_view_ms": 38.67289703339338,
+        "first_view_frontier": 128,
+        "first_view_resources": 1024,
+        "incremental_view_ms": 30.794476973824203,
+        "incremental_view_frontier": 256,
+        "incremental_view_resources": 2048,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 128,
+        "round": 2,
+        "batch_size": 8,
+        "stream_launch_ms": 9.270587004721165,
+        "initial": {
+          "batches": 128,
+          "resources": 1024,
+          "wall_ms": 42.43319993838668,
+          "batch_throughput": 3016.505947839356,
+          "resource_throughput": 24132.047582714848,
+          "batch_p95_ms": 42.43319993838668,
+          "changes": 128
+        },
+        "incremental": {
+          "batches": 128,
+          "resources": 1024,
+          "wall_ms": 24.518129066564143,
+          "batch_throughput": 5220.626731040263,
+          "resource_throughput": 41765.0138483221,
+          "batch_p95_ms": 24.518129066564143,
+          "changes": 128
+        },
+        "first_view_ms": 22.93804008513689,
+        "first_view_frontier": 128,
+        "first_view_resources": 1024,
+        "incremental_view_ms": 30.601327074691653,
+        "incremental_view_frontier": 256,
+        "incremental_view_resources": 2048,
+        "incremental_view_conflicts": 0
+      },
+      {
+        "size": 128,
+        "round": 3,
+        "batch_size": 8,
+        "stream_launch_ms": 8.662770967930555,
+        "initial": {
+          "batches": 128,
+          "resources": 1024,
+          "wall_ms": 30.04146192688495,
+          "batch_throughput": 4260.777997806065,
+          "resource_throughput": 34086.22398244852,
+          "batch_p95_ms": 30.04146192688495,
+          "changes": 128
+        },
+        "incremental": {
+          "batches": 128,
+          "resources": 1024,
+          "wall_ms": 36.02125495672226,
+          "batch_throughput": 3553.4575392719,
+          "resource_throughput": 28427.6603141752,
+          "batch_p95_ms": 36.02125495672226,
+          "changes": 128
+        },
+        "first_view_ms": 23.45646999310702,
+        "first_view_frontier": 128,
+        "first_view_resources": 1024,
+        "incremental_view_ms": 33.906852011568844,
+        "incremental_view_frontier": 256,
+        "incremental_view_resources": 2048,
+        "incremental_view_conflicts": 0
+      }
+    ]
+  },
+  "summary": [
+    {
+      "size": 1,
+      "rounds": 3,
+      "batch_throughput_median": 428.03545934534094,
+      "resource_throughput_median": 3424.2836747627275,
+      "batch_p95_ms_median": 2.3362550418823957,
+      "incremental_batch_throughput_median": 452.8878671154667,
+      "first_view_ms_median": 4.8031320329755545,
+      "incremental_view_ms_median": 4.570001037791371
+    },
+    {
+      "size": 8,
+      "rounds": 3,
+      "batch_throughput_median": 3038.4989743219235,
+      "resource_throughput_median": 24307.991794575388,
+      "batch_p95_ms_median": 2.632878953590989,
+      "incremental_batch_throughput_median": 1351.3897195548034,
+      "first_view_ms_median": 15.020909020677209,
+      "incremental_view_ms_median": 8.790225023403764
+    },
+    {
+      "size": 16,
+      "rounds": 3,
+      "batch_throughput_median": 1345.3755688155936,
+      "resource_throughput_median": 10763.004550524749,
+      "batch_p95_ms_median": 11.892589973285794,
+      "incremental_batch_throughput_median": 1904.4395224925179,
+      "first_view_ms_median": 20.015863934531808,
+      "incremental_view_ms_median": 14.3427379662171
+    },
+    {
+      "size": 32,
+      "rounds": 3,
+      "batch_throughput_median": 1920.2767168880696,
+      "resource_throughput_median": 15362.213735104557,
+      "batch_p95_ms_median": 16.664264956489205,
+      "incremental_batch_throughput_median": 2427.7499705846813,
+      "first_view_ms_median": 13.83606600575149,
+      "incremental_view_ms_median": 23.88855698518455
+    },
+    {
+      "size": 64,
+      "rounds": 3,
+      "batch_throughput_median": 2293.057068216623,
+      "resource_throughput_median": 18344.456545732985,
+      "batch_p95_ms_median": 27.910338947549462,
+      "incremental_batch_throughput_median": 2727.1220794214178,
+      "first_view_ms_median": 21.88318397384137,
+      "incremental_view_ms_median": 22.581632947549224
+    },
+    {
+      "size": 128,
+      "rounds": 3,
+      "batch_throughput_median": 3666.10312675378,
+      "resource_throughput_median": 29328.82501403024,
+      "batch_p95_ms_median": 34.91445700637996,
+      "incremental_batch_throughput_median": 5220.626731040263,
+      "first_view_ms_median": 23.45646999310702,
+      "incremental_view_ms_median": 30.794476973824203
+    }
+  ],
+  "history_growth": [
+    {
+      "target_frontier": 1,
+      "frontier": 1,
+      "operations": 8,
+      "resources": 8,
+      "view_ms": 7.949716993607581,
+      "steady_view_ms": 1.776240998879075,
+      "steady_frontier": 1,
+      "changes": 1
+    },
+    {
+      "target_frontier": 8,
+      "frontier": 8,
+      "operations": 64,
+      "resources": 64,
+      "view_ms": 17.579416977241635,
+      "steady_view_ms": 0.92950405087322,
+      "steady_frontier": 8,
+      "changes": 1
+    },
+    {
+      "target_frontier": 32,
+      "frontier": 32,
+      "operations": 256,
+      "resources": 256,
+      "view_ms": 20.185342989861965,
+      "steady_view_ms": 1.982875051908195,
+      "steady_frontier": 32,
+      "changes": 1
+    },
+    {
+      "target_frontier": 128,
+      "frontier": 128,
+      "operations": 1024,
+      "resources": 1024,
+      "view_ms": 36.36522695887834,
+      "steady_view_ms": 1.1737950844690204,
+      "steady_frontier": 128,
+      "changes": 1
+    },
+    {
+      "target_frontier": 512,
+      "frontier": 512,
+      "operations": 4096,
+      "resources": 4096,
+      "view_ms": 51.55359802301973,
+      "steady_view_ms": 3.137218998745084,
+      "steady_frontier": 512,
+      "changes": 1
+    }
+  ]
+}

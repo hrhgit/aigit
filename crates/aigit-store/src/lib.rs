@@ -1,0 +1,254 @@
+//! A process-local handle to a shared, append-only ordered store.
+//! The event sequence, records and all secondary indexes advance together.
+//! A reader pins the root, not the writer. Nested writes are savepoints.
+mod index;
+mod journal;
+
+use index::{Changes, Tree};
+use journal::{Journal, Snapshot};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::Range;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    Buffered,
+    Sync,
+}
+
+pub type Record = (Vec<u8>, Vec<u8>);
+
+#[derive(Default)]
+struct View {
+    snapshot: Snapshot,
+    durable: u64,
+    sequence: u64,
+    layers: Vec<Changes>,
+}
+
+impl View {
+    fn tree(&self) -> Tree<'_> {
+        Tree::open(self.snapshot.bytes())
+    }
+
+    fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        for layer in self.layers.iter().rev() {
+            if let Some(value) = layer.get(key) {
+                return value.as_deref();
+            }
+        }
+        self.tree().get(key)
+    }
+
+    fn scan(&self, range: Range<&[u8]>, reverse: bool, limit: usize) -> Vec<Record> {
+        if limit == 0 || range.start >= range.end {
+            return Vec::new();
+        }
+        let mut pending = BTreeMap::new();
+        for layer in &self.layers {
+            for (key, value) in layer.range::<[u8], _>((
+                std::ops::Bound::Included(range.start),
+                std::ops::Bound::Excluded(range.end),
+            )) {
+                pending.insert(key.as_slice(), value.as_deref());
+            }
+        }
+        let mut rows = Vec::new();
+        let mut drain_until = |until: Option<&[u8]>, rows: &mut Vec<Record>| {
+            while rows.len() < limit {
+                let next = if reverse {
+                    pending.last_entry()
+                } else {
+                    pending.first_entry()
+                };
+                let Some(entry) = next else { break };
+                if until.is_some_and(|key| {
+                    if reverse {
+                        *entry.key() < key
+                    } else {
+                        *entry.key() > key
+                    }
+                }) {
+                    break;
+                }
+                let (key, value) = entry.remove_entry();
+                if let Some(value) = value {
+                    rows.push((key.to_vec(), value.to_vec()));
+                }
+                if Some(key) == until {
+                    return true;
+                }
+            }
+            false
+        };
+        self.tree().visit(range, reverse, |key, value| {
+            let replaced = drain_until(Some(key), &mut rows);
+            if !replaced && rows.len() < limit {
+                rows.push((key.to_vec(), value.to_vec()));
+            }
+            rows.len() < limit
+        });
+        drain_until(None, &mut rows);
+        rows
+    }
+}
+
+pub struct Database {
+    journal: Journal,
+    view: RefCell<View>,
+    pinned: Cell<bool>,
+}
+
+impl Database {
+    pub fn open(path: &Path, create: bool) -> io::Result<Self> {
+        Ok(Self {
+            journal: Journal::open(path, create)?,
+            view: RefCell::default(),
+            pinned: Cell::new(false),
+        })
+    }
+
+    fn refresh(&self) -> io::Result<()> {
+        if self.pinned.get() {
+            return Ok(());
+        }
+        let mut view = self.view.borrow_mut();
+        self.journal.refresh(&mut view.snapshot)?;
+        view.sequence = view.tree().sequence;
+        view.durable = self.journal.durable().min(view.sequence);
+        Ok(())
+    }
+
+    /// Pin both the record index and event watermarks for the closure.
+    pub fn read<T, E: From<io::Error>>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if self.pinned.get() {
+            return f(self);
+        }
+        self.refresh()?;
+        self.pinned.set(true);
+        let _pin = Pin(self);
+        f(self)
+    }
+
+    /// Conditions are evaluated against the latest committed root under
+    /// the writer lock. A failed sub-request discards only its own edits.
+    pub fn write<T, E: From<io::Error>>(
+        &self,
+        durability: Durability,
+        f: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if self.pinned.get() {
+            assert_eq!(durability, Durability::Buffered);
+            return self.savepoint(f);
+        }
+        let writer = self.journal.writer()?;
+        self.refresh()?;
+        self.pinned.set(true);
+        let _pin = Pin(self);
+        self.view.borrow_mut().layers.push(Changes::new());
+        let result = f(self)?;
+        let mut view = self.view.borrow_mut();
+        let edits = view.layers.pop().unwrap();
+        let sequence = view.sequence;
+        let changed = !edits.is_empty() || sequence != view.tree().sequence;
+        if changed {
+            let frame = view.tree().frame(edits, sequence);
+            self.journal.append(&writer, &view.snapshot, &frame)?;
+        }
+        drop(writer);
+        if durability == Durability::Sync && (changed || sequence > view.durable) {
+            self.journal.sync(sequence)?;
+        }
+        Ok(result)
+    }
+
+    fn savepoint<T, E>(&self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
+        let sequence = {
+            let mut view = self.view.borrow_mut();
+            assert!(!view.layers.is_empty(), "write inside a read snapshot");
+            view.layers.push(Changes::new());
+            view.sequence
+        };
+        let result = f(self);
+        let mut view = self.view.borrow_mut();
+        let edits = view.layers.pop().unwrap();
+        if result.is_ok() {
+            view.layers.last_mut().unwrap().extend(edits);
+        } else {
+            view.sequence = sequence;
+        }
+        result
+    }
+
+    pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self.refresh()?;
+        Ok(self.view.borrow().get(key).map(<[u8]>::to_vec))
+    }
+
+    /// Half-open interval in byte order. Limits apply after overlaying
+    /// uncommitted replacements and deletions, in either direction.
+    pub fn scan(
+        &self,
+        range: Range<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> io::Result<Vec<Record>> {
+        self.refresh()?;
+        Ok(self.view.borrow().scan(range, reverse, limit))
+    }
+
+    pub fn put(&self, key: Vec<u8>, value: Vec<u8>) {
+        self.stage(key, Some(value));
+    }
+
+    pub fn delete(&self, key: Vec<u8>) {
+        self.stage(key, None);
+    }
+
+    fn stage(&self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let mut view = self.view.borrow_mut();
+        view.layers
+            .last_mut()
+            .expect("write transaction")
+            .insert(key, value);
+    }
+
+    pub fn next_event(&self) -> u64 {
+        let mut view = self.view.borrow_mut();
+        assert!(!view.layers.is_empty(), "event outside a write transaction");
+        view.sequence += 1;
+        view.sequence
+    }
+
+    /// (last event visible in this snapshot, last event confirmed on disk).
+    pub fn watermarks(&self) -> io::Result<(u64, u64)> {
+        self.refresh()?;
+        let view = self.view.borrow();
+        Ok((view.sequence, view.durable))
+    }
+
+    pub fn sync_events(&self) -> io::Result<()> {
+        self.refresh()?;
+        let view = self.view.borrow();
+        // A savepoint can still roll back numbers allocated in this transaction.
+        let committed = view.tree().sequence;
+        if committed > view.durable {
+            self.journal.sync(committed)?;
+        }
+        Ok(())
+    }
+}
+
+struct Pin<'a>(&'a Database);
+
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        self.0.view.borrow_mut().layers.clear();
+        self.0.pinned.set(false);
+    }
+}

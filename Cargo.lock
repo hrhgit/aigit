@@ -87,6 +87,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-github"
+version = "0.3.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-graph"
 version = "0.3.0"
 dependencies = [
@@ -172,10 +182,31 @@ dependencies = [
 name = "aigit-multi"
 version = "0.3.0"
 dependencies = [
- "aigit-multi-kit", "aigit-plugin-kit",
+ "aigit-multi-kit",
+ "aigit-plugin-kit",
  "clap",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "aigit-multi-kit"
+version = "0.3.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aigit-parallel"
+version = "0.3.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -202,6 +233,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-server"
+version = "0.3.0"
+dependencies = [
+ "aigit-multi-kit",
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-setup"
 version = "0.3.0"
 dependencies = [
@@ -221,6 +263,17 @@ dependencies = [
  "clap",
  "proptest",
  "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aigit-versions"
+version = "0.3.0"
+dependencies = [
+ "aigit-multi-kit",
+ "aigit-plugin-kit",
+ "clap",
  "serde",
  "serde_json",
 ]
@@ -2366,44 +2419,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "aigit-github"
-version = "0.3.0"
-dependencies = [
- "aigit-plugin-kit",
- "clap",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aigit-multi-kit"
-version = "0.3.0"
-dependencies = [
- "aigit-plugin-kit",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aigit-server"
-version = "0.3.0"
-dependencies = [
- "aigit-multi-kit",
- "aigit-plugin-kit",
- "clap",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aigit-versions"
-version = "0.3.0"
-dependencies = [
- "aigit-multi-kit",
- "aigit-plugin-kit",
- "clap",
- "serde",
- "serde_json",
-]

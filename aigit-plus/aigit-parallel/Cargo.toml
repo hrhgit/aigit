@@ -1,0 +1,20 @@
+[package]
+name = "aigit-parallel"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "aigit-parallel"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -31,7 +31,7 @@ OLD_VER = "0.2.9"
 CUR_VER = "0.3.0"
 BASE_BINS = (
     "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile",
-    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-setup", "aigit-test",
+    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-setup", "aigit-test",
 )
 EXTRA_CUR_BIN = "aigit-web"
 ALL_CUR_BINS = BASE_BINS + (EXTRA_CUR_BIN,)

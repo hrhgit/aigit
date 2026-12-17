@@ -4,7 +4,7 @@
 
 ## 准备离线程序
 
-脚本直接使用本地的 debug 或 release 程序。走查用到的 13 个程序可离线编译。
+脚本直接使用本地的 debug 或 release 程序。走查用到的 14 个程序可离线编译。
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -13,7 +13,7 @@ export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4
 
 cargo build --offline --locked \
   -p aigit -p aigit-agent -p aigit-host-agy -p aigit-host-claude -p aigit-host-codex -p aigit-host-dsh -p aigit-bigfile -p aigit-crosscheck -p aigit-disk \
-  -p aigit-graph -p aigit-mergedriver -p aigit-setup -p aigit-test -p aigit-web
+  -p aigit-graph -p aigit-mergedriver -p aigit-parallel -p aigit-setup -p aigit-test -p aigit-web
 ```
 
 ## 运行方式
