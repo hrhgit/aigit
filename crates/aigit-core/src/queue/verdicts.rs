@@ -7,8 +7,9 @@
 //! `cand fail > ver fail > cand pass > ver pass > cand pending > ver pending > none`.
 use super::Kind;
 use crate::error::{Result, err};
+use crate::store::Connection;
 use crate::store::{Store, now, one, parsed, rows};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 

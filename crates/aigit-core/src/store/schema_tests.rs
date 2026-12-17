@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::Connection;
+use crate::store::Connection;
 
 // 缺了主干事实表的中心（手工删表或别的程序建的）补建空表时，水位作废，
 // 下次核对从 git 全量重算，不把空表当成算到了主干（复审 M-03）。

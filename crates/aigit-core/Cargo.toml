@@ -3,13 +3,19 @@ name = "aigit-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["native-store"]
+native-store = ["dep:aigit-store"]
+
 [dependencies]
 serde_json.workspace = true
+serde.workspace = true
 rusqlite.workspace = true
 # `index`: the index is read here to write its tree (`inside/tree.rs`).
 gix = { workspace = true, features = ["index"] }
 filetime = "0.2"
 getrandom = "0.4"
+aigit-store = { path = "../aigit-store", optional = true }
 
 [dev-dependencies]
 proptest = "1"

@@ -7,7 +7,8 @@ use crate::git::StepBatch;
 use crate::names::{Who, opt_who};
 use crate::store::db::{column, event, one, row, rows};
 use crate::store::trunk_step::BatchPlan;
-use rusqlite::{Connection, params, params_from_iter};
+use crate::store::Connection;
+use rusqlite::{params, params_from_iter};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 

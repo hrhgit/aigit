@@ -1,6 +1,12 @@
 //! Duty 1: record the versions of a change and what each is based on.
+#[cfg(not(feature = "native-store"))]
+mod changes;
+#[cfg(feature = "native-store")]
+#[path = "changes/native_query.rs"]
 mod changes;
 mod filter;
+#[cfg(feature = "native-store")]
+mod native;
 mod query;
 pub(crate) use changes::{changes, one_change_in};
 pub(crate) use filter::{ChangesAsk, With};
@@ -12,12 +18,14 @@ use crate::message::trailers;
 use crate::names::parse_label;
 use crate::queue::{self, End};
 use crate::request::LockedOutcome;
+use crate::store::Connection;
 use crate::store::{Store, event, failpoint, mark_stale, now, one, row, rows, test_pause};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Row, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// What a merge or conflict pass needs to know about one version.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct VersionSnap {
     pub change: String,
     pub version: String,
@@ -44,12 +52,14 @@ impl TryFrom<&Row<'_>> for VersionSnap {
 }
 
 /// The newest version of one change.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn latest_version(db: &Connection, change: &str) -> Result<Option<VersionSnap>> {
     let sql = format!("{VERSION_SNAP} WHERE v.change_id=?1 ORDER BY v.seq DESC LIMIT 1");
     row(db, &sql, [change])
 }
 
 /// The newest version of every open change.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn latest_open(db: &Connection) -> Result<Vec<VersionSnap>> {
     let sql = format!(
         "{VERSION_SNAP} JOIN changes c ON c.id=v.change_id WHERE c.state='open'
@@ -57,6 +67,9 @@ pub(crate) fn latest_open(db: &Connection) -> Result<Vec<VersionSnap>> {
     );
     rows(db, &sql, [])
 }
+
+#[cfg(feature = "native-store")]
+pub(crate) use native::{latest_open, latest_version};
 
 /// Change ids are lowercase hex, so they are safe inside ref names.
 pub(crate) fn check_id(id: &str) -> Result<()> {
@@ -159,9 +172,12 @@ fn prepare_publish(store: &Store, main: &str, ask: PublishAsk<'_>) -> Result<Pre
     }
     // Reject already-closed changes before writing a version ref so a stale
     // caller does not leave an orphan `refs/aigit/v/<change>/<commit>` behind.
-    if one::<String>(&store.db, "SELECT state FROM changes WHERE id=?1", [change])?
-        .is_some_and(|s| s != "open")
-    {
+    #[cfg(feature = "native-store")]
+    let closed = native::change_state(&store.db, change)?.is_some_and(|s| s != "open");
+    #[cfg(not(feature = "native-store"))]
+    let closed = one::<String>(&store.db, "SELECT state FROM changes WHERE id=?1", [change])?
+        .is_some_and(|s| s != "open");
+    if closed {
         return err("closed", "这个改动已经关闭，不能再发布版本");
     }
     // The ref first: a ref without a row is harmless, a row without a ref could
@@ -190,6 +206,7 @@ fn prepare_publish(store: &Store, main: &str, ask: PublishAsk<'_>) -> Result<Pre
     })
 }
 
+#[cfg(not(feature = "native-store"))]
 fn upsert_change_for_publish(
     db: &Connection,
     p: &PreparedPublish,
@@ -273,6 +290,7 @@ fn upsert_change_for_publish(
 
 /// Phase 2 of `publish`: pure-SQLite write transaction recording the version.
 /// Returns `(added, promoted_pending)`.
+#[cfg(not(feature = "native-store"))]
 fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<(bool, bool)> {
     let change = p.change.as_str();
     let sql = "SELECT change_id FROM versions WHERE commit_sha=?1";
@@ -354,6 +372,7 @@ fn after_publish(store: &Store, change: &str, added: bool, promoted: bool) {
 
 /// Record where `change` was last published from (`dir` of `publish`), and that
 /// the directory there is at work on it (`attached`) until closed (`commit_close`).
+#[cfg(not(feature = "native-store"))]
 fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()> {
     let Some(dir) = dir else {
         return Ok(());
@@ -397,6 +416,7 @@ pub(crate) fn close_change(
 }
 
 /// Pure-SQLite close transaction; returns canceled active `land` entry ids.
+#[cfg(not(feature = "native-store"))]
 fn commit_close(
     db: &Connection,
     change: &str,
@@ -450,6 +470,97 @@ fn commit_close(
         }
     }
     event(db, "closed", Some(change), json!({"reason": reason}))?;
+    conflict::purge(db)?;
+    Ok(canceled)
+}
+
+#[cfg(feature = "native-store")]
+fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<(bool, bool)> {
+    if let Some(owner) = native::version_owner(db, &p.commit)? {
+        if owner.0 != p.change {
+            return err("invalid", "这个提交已经是另一个改动的版本");
+        }
+        if native::change_state(db, &p.change)?.as_deref() != Some("open") {
+            return err("closed", "这个改动已经关闭，不能再发布版本");
+        }
+        native::update_head(db, &p.commit, &p.change, p.head.as_deref().unwrap_or(""))?;
+        native::note_origin(db, &p.change, p.dir.as_ref())?;
+        return Ok((false, false));
+    }
+    let who = p.who.to_json();
+    let now_ts = now();
+    native::upsert_change_for_publish(db, p, &who, now_ts)?;
+    let latest = native::latest_version(db, &p.change)?;
+    if let Some(expected) = &p.expect_latest {
+        let actual = latest.as_ref().map(|v| v.version.as_str());
+        if actual != expected.as_deref() {
+            return Err(crate::request::expect::changed(
+                "latest",
+                json!(actual),
+                "这个改动已经有了更新的版本，先接上它再发布",
+            ));
+        }
+    }
+    let seq = latest.map_or(1, |v| v.seq + 1);
+    native::insert_version(db, p, seq, now_ts)?;
+    event(
+        db,
+        "version",
+        Some(&p.change),
+        json!({
+            "version": p.commit, "seq": seq, "base": p.base, "tree": p.tree, "who": who
+        }),
+    )?;
+    let promoted = crate::store::landings::promote_on_publish(db, &p.change, &p.commit)?;
+    mark_stale(db, if promoted { "" } else { &p.change })?;
+    Ok((true, promoted))
+}
+
+#[cfg(feature = "native-store")]
+fn upsert_change_for_publish(
+    db: &Connection,
+    p: &PreparedPublish,
+    who: &Value,
+    time: i64,
+) -> Result<()> {
+    native::upsert_change_for_publish(db, p, who, time)
+}
+
+#[cfg(feature = "native-store")]
+fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()> {
+    native::note_origin(db, change, dir)
+}
+
+#[cfg(feature = "native-store")]
+fn commit_close(
+    db: &Connection,
+    change: &str,
+    reason: &str,
+    expect_not_queued: bool,
+    cur_main: &str,
+) -> Result<Vec<i64>> {
+    if expect_not_queued && !queue::active_land_ids(db, change)?.is_empty() {
+        return Err(crate::request::expect::changed(
+            "queued",
+            json!(true),
+            "这个改动还有没结束的落地请求，未关闭",
+        ));
+    }
+    if !native::close(db, change, reason)? {
+        return Ok(Vec::new());
+    }
+    let mut canceled = Vec::new();
+    for id in queue::active_land_ids(db, change)? {
+        let end = End {
+            outcome: "canceled",
+            reason: "closed",
+            detail: &Value::Null,
+            main_at: Some(cur_main),
+        };
+        if queue::end_entry_in(db, id, end)? {
+            canceled.push(id);
+        }
+    }
     conflict::purge(db)?;
     Ok(canceled)
 }

@@ -6,15 +6,18 @@
 //! mark is missing or does not lead to the current main (non-ancestor move,
 //! unknown fork step), reconciliation takes the single full-rebuild path from
 //! git history.
-use super::db::{event, mark_stale, meta_get, meta_set};
+#[cfg(not(feature = "native-store"))]
 use super::history::{ReconcileMode, apply_reconcile};
+#[cfg(feature = "native-store")]
+use super::history_native::{ReconcileMode, apply_reconcile};
 use super::{MAIN, Store, failpoint, test_pause};
 use crate::error::{Error, Result, err};
 use crate::git::history::build_step_batches;
 use crate::git::{Git, StepBatch, StepCommit};
 use crate::merges::MergeBatch;
 use crate::queue;
-use rusqlite::Connection;
+use crate::store::Connection;
+use crate::store::{event, mark_stale, meta_get, meta_set};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -409,11 +412,20 @@ impl Store {
         let fork_step = fork
             .filter(|(n, fp)| *fp && (1..=step).contains(n))
             .map(|(n, _)| n);
-        let old_ids = super::column(
-            &self.db,
-            "SELECT sha FROM trunk_positions WHERE step>?1",
-            [fork_step.unwrap_or(0)],
-        )?;
+        let old_ids = {
+            #[cfg(feature = "native-store")]
+            {
+                super::landings::positions_above(&self.db, fork_step.unwrap_or(0))?
+            }
+            #[cfg(not(feature = "native-store"))]
+            {
+                super::column(
+                    &self.db,
+                    "SELECT sha FROM trunk_positions WHERE step>?1",
+                    [fork_step.unwrap_or(0)],
+                )?
+            }
+        };
         let boundary = boundary.map(str::to_owned);
         commits.extend(self.git.commits_by_id(&old_ids)?);
         let stop = fork_step.and(boundary.as_deref());

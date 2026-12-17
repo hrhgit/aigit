@@ -1,7 +1,7 @@
 //! Queue records, with an ordered active set and exact reverse lookups for
 //! candidates and requested work. Queue transitions run under queue.lock.
+use super::Selection;
 use super::candidate::Entry;
-use super::pass::Selection;
 use super::{
     ActiveKeys, ActiveLand, End, EndFields, EntryFields, Kind, LandMatch, NewEntry, TerminalRow,
     format_entry,
@@ -212,6 +212,35 @@ pub(super) fn candidate_ids(db: &Connection, commit: &str) -> Result<Vec<i64>> {
     active_ids(db, Index::Candidate.text(commit))
 }
 
+pub(super) fn candidate_matches(
+    db: &Connection,
+    commit: &str,
+    request: &LandMatch<'_>,
+) -> Result<Vec<i64>> {
+    let ids = candidate_ids(db, commit)?;
+    Ok(ids
+        .into_iter()
+        .filter(|id| {
+            let Ok(Some(row)) = get(db, *id) else {
+                return false;
+            };
+            match request {
+                LandMatch::Land { change, version } => {
+                    row.kind == "land" && row.change_id == *change && row.version == *version
+                }
+                LandMatch::Revert { landing } => {
+                    row.kind == "revert" && row.reverts.as_deref() == Some(*landing)
+                }
+                LandMatch::Rollback { target, upto } => {
+                    row.kind == "rollback"
+                        && row.to.as_deref() == Some(*target)
+                        && row.upto.as_deref() == Some(*upto)
+                }
+            }
+        })
+        .collect())
+}
+
 pub(super) fn issued(db: &Connection, commit: &str, change: Option<&str>) -> Result<bool> {
     Ok(Index::Candidate.text(commit).exists(db)?
         || Index::CandidateEvent
@@ -268,7 +297,7 @@ pub(crate) fn active_keys(
     Ok(matched)
 }
 
-pub(super) fn newer(
+pub(crate) fn newer(
     db: &Connection,
     change: &str,
     but: Option<i64>,

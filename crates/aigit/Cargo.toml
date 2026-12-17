@@ -3,12 +3,16 @@ name = "aigit"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["native-store"]
+native-store = ["aigit-core/native-store"]
+
 [[bin]]
 name = "aigit"
 path = "src/main.rs"
 
 [dependencies]
-aigit-core = { path = "../aigit-core" }
+aigit-core = { path = "../aigit-core", default-features = false }
 serde = { workspace = true }
 serde_json.workspace = true
 clap.workspace = true

@@ -2,25 +2,37 @@
 //!
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
+#[cfg(not(feature = "native-store"))]
 mod db;
+#[cfg(not(feature = "native-store"))]
 mod history;
 mod history_diff;
+#[cfg(feature = "native-store")]
+mod history_native;
 pub(crate) mod landings;
+#[cfg(feature = "native-store")]
+pub(crate) mod native;
 mod origins;
 mod reconcile;
+#[cfg(not(feature = "native-store"))]
 mod schema;
 mod trunk_step;
 
 pub(crate) use crate::git::MAIN;
 pub(crate) use crate::platform::{failpoint, now, test_pause, usable_dir};
+#[cfg(not(feature = "native-store"))]
 pub(crate) use db::{
+    column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
+};
+#[cfg(feature = "native-store")]
+pub(crate) use native::{
     column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
 };
 pub(crate) use origins::origin_json;
 pub(crate) use reconcile::{MainTransition, TRUNK_MAIN};
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-store")))]
 pub(crate) use schema::SCHEMA;
-pub(crate) use schema::schema_mark;
+#[cfg(not(feature = "native-store"))]
 use schema::{
     check_db_format, check_existing_db_format, configure_wal, connect, ensure_schema, open_raw,
     schema_is_current,
@@ -28,11 +40,58 @@ use schema::{
 
 use crate::error::{Error, Result, err};
 use crate::git::Git;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+#[cfg(feature = "native-store")]
+use aigit_store::Database;
+#[cfg(not(feature = "native-store"))]
+use rusqlite::{Transaction, TransactionBehavior};
+#[cfg(feature = "native-store")]
+pub(crate) type Connection = Database;
+#[cfg(not(feature = "native-store"))]
+pub(crate) type Connection = rusqlite::Connection;
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(feature = "native-store")]
+fn init_backend(dir: &Path) -> Result<Connection> {
+    native::init(dir)
+}
+
+#[cfg(feature = "native-store")]
+fn check_existing_backend(dir: &Path) -> Result<()> {
+    native::check_existing_db_format(dir)
+}
+
+#[cfg(not(feature = "native-store"))]
+fn check_existing_backend(dir: &Path) -> Result<()> {
+    schema::check_existing_db_format(dir)
+}
+
+#[cfg(not(feature = "native-store"))]
+fn init_backend(dir: &Path) -> Result<Connection> {
+    let db = schema::connect(dir)?;
+    schema::ensure_schema(&db, true)?;
+    Ok(db)
+}
+
+#[cfg(feature = "native-store")]
+fn open_backend(dir: &Path) -> Result<Connection> {
+    native::open(dir)
+}
+
+#[cfg(not(feature = "native-store"))]
+fn open_backend(dir: &Path) -> Result<Connection> {
+    let db = schema::open_raw(dir)?;
+    schema::check_db_format(&db, false)?;
+    schema::configure_wal(&db)?;
+    let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if mark != schema::schema_mark() && !schema::schema_is_current(&db)? {
+        schema::ensure_schema(&db, false)?;
+    }
+    Ok(db)
+}
+
+#[cfg(not(feature = "native-store"))]
 const EVENTS_DURABLE: &str = "events_durable";
 
 /// Guard that suppresses SQLite's synchronous WAL auto-checkpoint while
@@ -40,10 +99,12 @@ const EVENTS_DURABLE: &str = "events_durable";
 /// `fsync(state.db)`. Restores `wal_autocheckpoint` when dropped so the
 /// subsequent out-of-lock commit (`finish_conflicts` / `ensure_events_durable`)
 /// checkpoints normally outside `queue.lock`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) struct WalCheckpointDefer<'a> {
     store: &'a Store,
 }
 
+#[cfg(not(feature = "native-store"))]
 impl Drop for WalCheckpointDefer<'_> {
     fn drop(&mut self) {
         let _ = self
@@ -106,7 +167,7 @@ impl Store {
         let git = Git::new(common);
         let dir = common.join("aigit");
         if dir.join("state.db").is_file() {
-            check_existing_db_format(&dir)?;
+            check_existing_backend(&dir)?;
         }
         let had_main_ref = git.ref_commit(MAIN)?.is_some();
         let set = git.config("aigit.main")?;
@@ -152,13 +213,15 @@ impl Store {
             branch
         };
         std::fs::create_dir_all(dir.join("hooks"))?;
-        let db = connect(&dir)?;
-        ensure_schema(&db, true)?;
+        let db = init_backend(&dir)?;
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
         store.reconcile()?;
         // Events the opening reconcile wrote leave through this command, not a request.
+        #[cfg(not(feature = "native-store"))]
         store.ensure_events_durable()?;
+        #[cfg(feature = "native-store")]
+        store.flush_events()?;
         Ok(store)
     }
 
@@ -195,15 +258,9 @@ impl Store {
                 "这个仓库还没有 aigit 中心，先运行 aigit init",
             );
         }
-        let db = open_raw(&dir)?;
-        check_db_format(&db, false)?;
-        configure_wal(&db)?;
         // Only run DDL if required tables, columns, or indexes are actually
         // missing; never rewrite `PRAGMA user_version` on open (R-45).
-        let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if mark != schema_mark() && !schema_is_current(&db)? {
-            ensure_schema(&db, false)?;
-        }
+        let db = open_backend(&dir)?;
         let main_branch = git.config("aigit.main")?.unwrap_or_else(|| "main".into());
         Ok(Store::with(git, dir, db, main_branch))
     }
@@ -242,6 +299,7 @@ impl Store {
     }
 
     /// Single-query summary for `op: "main"`: `(last_event, wanted, events_durable, machine_id)`.
+    #[cfg(not(feature = "native-store"))]
     pub(crate) fn main_summary(&self) -> Result<(i64, i64, i64, String)> {
         let sql = "SELECT COALESCE((SELECT MAX(seq) FROM events), 0),
                           (SELECT COUNT(*) FROM queue WHERE outcome IS NULL),
@@ -262,6 +320,7 @@ impl Store {
     }
 
     /// Single-query `(MAX(events.seq), meta['events_durable'])` watermark lookup.
+    #[cfg(not(feature = "native-store"))]
     pub(crate) fn event_watermarks_in(db: &Connection) -> Result<(i64, i64)> {
         let sql = "SELECT COALESCE((SELECT MAX(seq) FROM events), 0),
                           COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0)";
@@ -279,6 +338,7 @@ impl Store {
     /// event row in `events` is newer than `meta['events_durable']`, flush the
     /// WAL with `PRAGMA synchronous=FULL` and advance `events_durable` to
     /// `MAX(seq)`. No-op when `MAX(seq) <= events_durable`.
+    #[cfg(not(feature = "native-store"))]
     pub(crate) fn ensure_events_durable(&self) -> Result<()> {
         let (newest, durable) = Self::event_watermarks_in(&self.db)?;
         if newest <= 0 || newest <= durable {
@@ -301,6 +361,7 @@ impl Store {
 
     /// Suppress automatic WAL checkpoints on this connection until the returned
     /// guard is dropped (used while holding `queue.lock`).
+    #[cfg(not(feature = "native-store"))]
     pub(crate) fn defer_wal_checkpoint(&self) -> Result<WalCheckpointDefer<'_>> {
         self.db.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
         Ok(WalCheckpointDefer { store: self })
@@ -308,6 +369,7 @@ impl Store {
 
     /// Run one write transaction with `PRAGMA synchronous=FULL`, restoring
     /// `NORMAL` afterward so everything written up to commit is on disk.
+    #[cfg(not(feature = "native-store"))]
     fn write_full(&self, f: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
         // The level of waiting is the connection's, taken at commit: an
         // outer write would commit without it.
@@ -321,6 +383,7 @@ impl Store {
     /// One read: all of `f` sees the database as it was at one moment (one WAL
     /// snapshot), whatever others write meanwhile. Inside a write it is that
     /// write's view already.
+    #[cfg(not(feature = "native-store"))]
     pub(crate) fn read_snapshot<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let tx = self
             .db
@@ -336,6 +399,7 @@ impl Store {
     }
 
     /// Run `f` as one write transaction. Nested writes use savepoints.
+    #[cfg(not(feature = "native-store"))]
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         if self.db.is_autocommit() {
             let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;

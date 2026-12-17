@@ -3,8 +3,9 @@ use super::announce;
 use crate::error::Result;
 use crate::merges::MergeBatch;
 use crate::publish::latest_open;
+use crate::store::Connection;
 use crate::store::{mark_stale, now, rows};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) struct Found {
@@ -65,7 +66,7 @@ impl Computed {
     }
 }
 
-type ExistingRow = (String, String, String, String, String);
+pub(super) type ExistingRow = (String, String, String, String, String);
 type Open = HashMap<String, String>;
 
 /// Writes what was worked out outside the write lock: new and changed

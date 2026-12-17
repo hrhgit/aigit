@@ -2,10 +2,11 @@
 //!
 //! Every kernel subsystem (`queue`, `merges`, `publish`, `names`, `store`)
 //! asks landing/revert questions exclusively through this module (`trunk_landings`).
-use super::db::{column, event, one, row, rows};
 use crate::error::Result;
 use crate::names::{Who, opt_who};
-use rusqlite::{Connection, params, params_from_iter};
+use crate::store::Connection;
+use crate::store::{column, event, one, row, rows};
+use rusqlite::{params, params_from_iter};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 
@@ -100,6 +101,7 @@ macro_rules! last_landing_join_sql {
 pub(crate) use {change_landing_count_sql, last_landing_join_sql, latest_version_landed_sql};
 
 /// Whether `(change, version)` exists in `versions`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn has_version(db: &Connection, change: &str, version: &str) -> Result<bool> {
     Ok(one::<i64>(
         db,
@@ -110,6 +112,7 @@ pub(crate) fn has_version(db: &Connection, change: &str, version: &str) -> Resul
 }
 
 /// Commit-level lookup in `trunk_landings` (primary key).
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn commit_landing(db: &Connection, commit: &str) -> Result<Option<CommitLanding>> {
     type Raw = (String, String, Option<String>, i64, i64, i64);
     let sql = "SELECT change_id, version, reverted_by, step_no, batch_ord, on_first_parent
@@ -128,6 +131,7 @@ pub(crate) fn commit_landing(db: &Connection, commit: &str) -> Result<Option<Com
 }
 
 /// Revert details for one landing commit, if reverted in `trunk_landings`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn commit_revert_info(db: &Connection, commit: &str) -> Result<Option<RevertInfo>> {
     type Raw = (Option<String>, Option<i64>, Option<i64>, i64, i64);
     let sql = "SELECT reverted_by, reverted_step, reverted_ord, step_no, batch_ord
@@ -147,6 +151,7 @@ pub(crate) fn commit_revert_info(db: &Connection, commit: &str) -> Result<Option
 }
 
 /// Whether `commit` is a trunk landing commit not yet directly reverted.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn is_commit_live(db: &Connection, commit: &str) -> Result<bool> {
     Ok(one::<i64>(
         db,
@@ -157,6 +162,7 @@ pub(crate) fn is_commit_live(db: &Connection, commit: &str) -> Result<bool> {
 }
 
 /// Whether `commit` is any landing commit recorded on trunk (reverted or live).
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn commit_exists(db: &Connection, commit: &str) -> Result<bool> {
     Ok(one::<i64>(
         db,
@@ -167,6 +173,7 @@ pub(crate) fn commit_exists(db: &Connection, commit: &str) -> Result<bool> {
 }
 
 /// Three-part author identity (`Who`) recorded on a trunk landing commit.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn landing_who(db: &Connection, commit: &str) -> Result<Option<Who>> {
     let sql = "SELECT name, email, machine, machine_id, agent
                FROM trunk_landings WHERE main_commit=?1";
@@ -174,6 +181,7 @@ pub(crate) fn landing_who(db: &Connection, commit: &str) -> Result<Option<Who>> 
 }
 
 /// Latest live landing commit for known `(change, version)` in trunk order.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn latest_known_live_for_version(
     db: &Connection,
     change: &str,
@@ -191,6 +199,7 @@ pub(crate) fn latest_known_live_for_version(
 
 /// Live landing snapshot for one commit if present and unreverted (`known_only`
 /// filters to rows whose `(change_id, version)` exists in `versions`).
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn live_commit_snapshot(
     db: &Connection,
     commit: &str,
@@ -233,6 +242,7 @@ pub(crate) fn live_commit_snapshot(
 }
 
 /// All live rows currently in `trunk_landings`, returning `(known_live, all_live_changes)`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn all_live_from_trunk(
     db: &Connection,
 ) -> Result<(BTreeMap<String, LiveLanding>, BTreeMap<String, String>)> {
@@ -283,6 +293,7 @@ pub(crate) fn all_live_from_trunk(
 }
 
 /// Commit SHAs affected by undoing steps strictly above `fork_step`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn commits_above_step(db: &Connection, fork_step: i64) -> Result<Vec<String>> {
     let mut out = column::<String>(
         db,
@@ -300,12 +311,14 @@ pub(crate) fn commits_above_step(db: &Connection, fork_step: i64) -> Result<Vec<
 /// "Live at the trunk step bound to parameter `?n`": landed at or before that
 /// step and not reverted by then. With the step `i64::MAX` this is "live now"
 /// (`reverted_by IS NULL`).
+#[cfg(not(feature = "native-store"))]
 fn live_at(n: u8) -> String {
     format!("tl.step_no<=?{n} AND (tl.reverted_by IS NULL OR tl.reverted_step>?{n})")
 }
 
 /// Landing commits of `(change, version)` live at trunk step `at`, with their
 /// trunk positions `(main_commit, step_no, on_first_parent)`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn version_live_commits(
     db: &Connection,
     change: &str,
@@ -333,6 +346,7 @@ pub(crate) type LiveLandedVersionRow = (String, String, String, String, i64, i64
 /// Latest landed version of `change` with `versions.seq <= ceiling` live at
 /// trunk step `at`, ordered strictly by trunk position (`step_no DESC,
 /// batch_ord DESC`, R-22).
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn latest_live_landed_version(
     db: &Connection,
     change: &str,
@@ -353,6 +367,7 @@ pub(crate) fn latest_live_landed_version(
 /// An ancestor reached through another parent can have a different history
 /// than the first-parent step that introduced it. Supply only the candidate
 /// rows of this change. Reachability decides which ones belong to that view.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn side_candidates(
     db: &Connection,
     change: &str,
@@ -390,6 +405,7 @@ pub(crate) type EarlierLandingRow = (String, i64, String, Option<String>, Option
 /// `base` before `before_seq`, newest landing first, with their reverts
 /// whenever made: whether one counts is judged against the base it is moved
 /// onto, which may hold a landing that is reverted later.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn earlier_landings_on(
     db: &Connection,
     change: &str,
@@ -410,6 +426,7 @@ pub(crate) fn earlier_landings_on(
 
 /// Distinct workdir `head` commits recorded on known live landed versions of
 /// `change` with `versions.seq < before_seq`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn live_landed_heads_before(
     db: &Connection,
     change: &str,
@@ -424,6 +441,7 @@ pub(crate) fn live_landed_heads_before(
 }
 
 /// Newest known live landed version of `change` with `versions.seq > seq`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn newer_live_landing(
     db: &Connection,
     change: &str,
@@ -449,6 +467,7 @@ const LANDED_HERE: &str = "tl.machine_id=(SELECT value FROM meta WHERE key='mach
 /// shared-trunk merge sits in its revert's step once the steps are counted
 /// again, yet readers here saw it live. Both rules read only trunk history and
 /// this center's own machine id, so a rebuilt center lists the same.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn batch_change_landings(
     db: &Connection,
     change_ids: &[&str],
@@ -491,6 +510,7 @@ pub(crate) fn batch_change_landings(
 }
 
 /// First step reaching this commit, and whether the commit itself is on main's first-parent line.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn trunk_position(db: &Connection, sha: &str) -> Result<Option<(i64, bool)>> {
     row(
         db,
@@ -501,6 +521,7 @@ pub(crate) fn trunk_position(db: &Connection, sha: &str) -> Result<Option<(i64, 
 
 /// Both endpoints are on the indexed first-parent line. A side landing enters
 /// the interval at the step of the merge that first brought it onto main.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn live_between_steps(db: &Connection, from: i64, to: i64) -> Result<Vec<String>> {
     column(
         db,
@@ -515,6 +536,7 @@ pub(crate) fn live_between_steps(db: &Connection, from: i64, to: i64) -> Result<
 /// landings of that version that reached trunk before the version reached this
 /// center become known now. Emits `landed` for each one still live, in trunk
 /// order. Returns whether there were any.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn promote_on_publish(db: &Connection, change: &str, version: &str) -> Result<bool> {
     type Pending = (String, Option<String>, OptWhoRow);
     let sql = "SELECT main_commit, reverted_by, name, email, machine, machine_id, agent
@@ -543,3 +565,8 @@ pub(crate) fn promote_on_publish(db: &Connection, change: &str, version: &str) -
     }
     Ok(!pending.is_empty())
 }
+
+#[cfg(feature = "native-store")]
+mod native;
+#[cfg(feature = "native-store")]
+pub(crate) use native::*;

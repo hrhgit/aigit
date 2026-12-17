@@ -1,8 +1,14 @@
 //! Kernel event stream reads (`events`).
 use crate::error::Result;
+use crate::store::Connection;
 use crate::store::{Store, parsed, rows, test_pause};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
+
+#[cfg(feature = "native-store")]
+mod native;
+#[cfg(feature = "native-store")]
+use native::query_events as native_query_events;
 
 type EventRow = (i64, i64, String, Option<String>, String);
 
@@ -37,6 +43,7 @@ impl Kinds<'_> {
     }
 }
 
+#[cfg(not(feature = "native-store"))]
 fn query_events_unfiltered(
     db: &Connection,
     since: i64,
@@ -87,6 +94,7 @@ fn query_events_unfiltered(
     }
 }
 
+#[cfg(not(feature = "native-store"))]
 fn build_kind_filter<'a>(kinds: Kinds<'a>) -> (String, Vec<&'a str>) {
     let marks = |n: usize| vec!["?"; n].join(", ");
     // SQLite matches the partial indexes `events_non_main` and
@@ -113,6 +121,7 @@ fn build_kind_filter<'a>(kinds: Kinds<'a>) -> (String, Vec<&'a str>) {
     (filter, rest_skip)
 }
 
+#[cfg(not(feature = "native-store"))]
 fn query_changes_only(
     db: &Connection,
     since: i64,
@@ -170,6 +179,7 @@ fn query_changes_only(
     Ok(combined)
 }
 
+#[cfg(not(feature = "native-store"))]
 fn query_events(
     db: &Connection,
     since: i64,
@@ -235,6 +245,18 @@ fn query_events(
     Ok(iter.collect::<rusqlite::Result<_>>()?)
 }
 
+#[cfg(feature = "native-store")]
+fn query_events(
+    db: &Connection,
+    since: i64,
+    upto: Option<i64>,
+    scope: Scope<'_>,
+    capped: i64,
+    kinds: Kinds<'_>,
+) -> Result<Vec<EventRow>> {
+    native_query_events(db, since, upto.unwrap_or(i64::MAX), scope, capped, kinds)
+}
+
 fn rows_to_json(found: Vec<EventRow>) -> Vec<Value> {
     found
         .into_iter()
@@ -274,11 +296,15 @@ pub(crate) fn read_in(db: &Connection, durable: i64, ask: &Ask<'_>) -> Result<Va
     // making other readers' events durable is not this reader's to pay for.
     let max_seq = if ask.kinds.any() && (found.len() as i64) < capped {
         test_pause("events_exclude_after_select");
-        Some(db.query_row(
+        #[cfg(feature = "native-store")]
+        let max = native::max_seq(db, ask.since, durable)?;
+        #[cfg(not(feature = "native-store"))]
+        let max = db.query_row(
             "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",
             params![ask.since, durable],
             |r| r.get::<_, i64>(0),
-        )?)
+        )?;
+        Some(max)
     } else {
         None
     };
@@ -303,7 +329,7 @@ pub(crate) fn events(store: &Store, ask: &Ask<'_>) -> Result<(Value, bool)> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-store")))]
 mod tests {
     use super::*;
 

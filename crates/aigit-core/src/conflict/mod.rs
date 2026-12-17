@@ -2,17 +2,29 @@
 //!
 //! Everything here is advice. The check that counts is made again when a
 //! candidate is formed in the queue.
+#[cfg(not(feature = "native-store"))]
 mod apply;
 mod filter;
+#[cfg(feature = "native-store")]
+mod native_refresh;
+#[cfg(not(feature = "native-store"))]
 mod pairs;
+#[cfg(not(feature = "native-store"))]
 mod refresh;
+#[cfg(not(feature = "native-store"))]
 mod shape;
 
+#[cfg(feature = "native-store")]
+mod native;
+
+#[cfg(feature = "native-store")]
+pub(crate) use native_refresh::{catch_up, refresh};
+#[cfg(not(feature = "native-store"))]
 pub(crate) use refresh::{catch_up, refresh};
 
 use crate::error::Result;
+use crate::store::Connection;
 use crate::store::{event, rows};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 
 /// One event per change involved, so each author's event stream is complete.
@@ -45,6 +57,7 @@ pub(super) fn announce(
 }
 
 /// Drop conflicts that involve a change which is no longer open.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn purge(db: &Connection) -> Result<()> {
     let open = "(SELECT id FROM changes WHERE state='open')";
     let sql =
@@ -59,6 +72,7 @@ pub(crate) fn purge(db: &Connection) -> Result<()> {
 /// The same current view for detail and counts. With unfinished work, a
 /// new version may have arrived without a matching comparison. A full
 /// invalidation (main or rules) retires all rows until the writeback.
+#[cfg(not(feature = "native-store"))]
 pub(crate) const CURRENT: &str = "(SELECT * FROM conflicts x
     WHERE x.a_version<>'' AND ((SELECT MAX(id) FROM stale) IS NULL OR (
         NOT EXISTS (SELECT 1 FROM stale WHERE change_id='')
@@ -67,6 +81,7 @@ pub(crate) const CURRENT: &str = "(SELECT * FROM conflicts x
     )))";
 
 /// Current conflicts of one change, for display.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
     let sql = format!(
         "SELECT CASE WHEN x.a=?1 THEN x.b ELSE x.a END, x.paths, x.since,
@@ -117,3 +132,8 @@ pub(crate) fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
+
+#[cfg(feature = "native-store")]
+pub(crate) use native::{current_count, of_change, purge};
+#[cfg(feature = "native-store")]
+pub(crate) const CURRENT: &str = "";

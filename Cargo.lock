@@ -55,11 +55,13 @@ dependencies = [
 name = "aigit-core"
 version = "0.3.0"
 dependencies = [
+ "aigit-store",
  "filetime",
  "getrandom",
  "gix",
  "proptest",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 

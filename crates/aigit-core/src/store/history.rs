@@ -11,7 +11,8 @@ use crate::error::Result;
 use crate::git::StepBatch;
 use crate::message::CommitKind;
 use crate::queue::{self, LandMatch};
-use rusqlite::{Connection, params};
+use crate::store::Connection;
+use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How `apply_reconcile` updates `trunk_landings`: either incremental from a

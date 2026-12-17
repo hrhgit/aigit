@@ -6,25 +6,80 @@
 //! `pass` under `queue.lock`.
 use crate::error::{Error, Result, err};
 use crate::platform;
+use crate::store::Connection;
 use crate::store::{Store, parsed};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
 mod candidate;
+#[cfg(feature = "native-store")]
+mod native_ops;
+#[cfg(feature = "native-store")]
+mod native_pass;
+#[cfg(feature = "native-store")]
+mod native_state;
+#[cfg(not(feature = "native-store"))]
 mod ops;
 mod order;
+#[cfg(not(feature = "native-store"))]
 mod pass;
 pub(crate) mod rollback;
+#[cfg(not(feature = "native-store"))]
 mod state;
+#[cfg(not(feature = "native-store"))]
 pub(crate) mod verdicts;
+#[cfg(feature = "native-store")]
+pub(crate) mod verdicts {
+    include!("native_verdicts.rs");
+}
+#[cfg(feature = "native-store")]
+mod native;
+#[cfg(feature = "native-store")]
+pub(crate) use native::active_keys;
+#[cfg(feature = "native-store")]
+pub(crate) use native::active_land_ids;
+#[cfg(feature = "native-store")]
+pub(crate) use native::has_active;
+#[cfg(feature = "native-store")]
+pub(crate) use native::{entry_json, last_entry};
 
 pub(crate) use candidate::{Made, prepare_land_merge};
+#[cfg(feature = "native-store")]
+pub(crate) use native_ops::{
+    Asked, cancel, enqueue_land, enqueue_revert, enqueue_rollback, read_entry, safe_rev, verdict,
+};
+#[cfg(feature = "native-store")]
+pub(crate) use native_pass::pass_locked;
+#[cfg(feature = "native-store")]
+pub(crate) use native_state::{End, LandMatch, end_entry_in, settle_landed};
+#[cfg(not(feature = "native-store"))]
 pub(crate) use ops::{
     Asked, cancel, enqueue_land, enqueue_revert, enqueue_rollback, read_entry, safe_rev, verdict,
 };
+#[cfg(not(feature = "native-store"))]
 pub(crate) use pass::pass_locked;
+#[cfg(not(feature = "native-store"))]
 pub(crate) use state::{End, LandMatch, end_entry_in, settle_landed};
+
+pub(crate) type ActiveLand = (i64, String, Option<String>);
+pub(crate) type EndFields = (String, String, String, Option<String>);
+pub(crate) type TerminalRow = (i64, String, String, String);
+pub(crate) enum Selection<'a> {
+    Id(i64),
+    Active { head_only: bool },
+    Target(&'a str),
+}
+
+pub(crate) struct NewEntry<'a> {
+    pub request: LandMatch<'a>,
+    pub change: &'a str,
+    pub version: &'a str,
+    pub message: &'a str,
+    pub files: i64,
+    pub who: Option<&'a str>,
+}
 
 /// Check name for `<data-dir>/hooks/pre-land`.
 pub(crate) const PRE_LAND_HOOK: &str = "pre-land";
@@ -76,6 +131,7 @@ pub(crate) fn required_checks(store: &Store) -> Result<Vec<String>> {
 }
 
 /// Whether there is at least one active (`outcome IS NULL`) queue entry.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn has_active(db: &Connection) -> Result<bool> {
     let found: i64 = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM queue WHERE outcome IS NULL)")?
@@ -91,6 +147,7 @@ pub(crate) struct ActiveKeys {
     pub lands: HashSet<(String, String)>,
 }
 
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn active_keys(db: &Connection) -> Result<ActiveKeys> {
     let mut keys = ActiveKeys {
         candidates: HashSet::new(),
@@ -148,6 +205,7 @@ type RawEntryRow = (
 
 /// Single structured representation used to format both `queue` rows and
 /// external landings without a `queue` row into the canonical entry JSON.
+#[derive(Serialize, Deserialize)]
 pub(super) struct EntryFields {
     pub entry: Option<i64>,
     pub kind: String,
@@ -170,6 +228,26 @@ pub(super) struct EntryFields {
     pub who: Value,
 }
 
+#[cfg(feature = "native-store")]
+pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String]) -> Result<Value> {
+    let ver_for_checks = (f.kind == "land" && !f.version.is_empty()).then_some(f.version.as_str());
+    let (checks, state) = verdicts::checks_and_state(
+        db,
+        required,
+        f.outcome.as_deref(),
+        f.candidate.as_deref(),
+        ver_for_checks,
+    )?;
+    Ok(json!({
+        "entry": f.entry, "kind": f.kind, "change": (!f.change_id.is_empty()).then_some(f.change_id),
+        "version": f.version, "message": f.message, "state": state, "reason": f.reason,
+        "detail": f.detail, "candidate": f.candidate, "main": f.main, "attempts": f.attempts,
+        "enqueued": f.enqueued, "ended": f.ended, "reverts": f.reverts, "to": f.to,
+        "upto": f.upto, "files": f.files, "head": f.head, "who": f.who, "checks": checks
+    }))
+}
+
+#[cfg(not(feature = "native-store"))]
 pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String]) -> Result<Value> {
     let ver_for_checks = (f.kind == "land" && !f.version.is_empty()).then_some(f.version.as_str());
     let (checks, state) = verdicts::checks_and_state(
@@ -278,6 +356,7 @@ fn read_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntryRow> {
 }
 
 /// Format one queue entry as JSON (`op: "queue"` item).
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn entry_json(db: &Connection, id: i64, required: &[String]) -> Result<Option<Value>> {
     let sql = format!("{ENTRY_SELECT} WHERE q.id=?1");
     let raw = db
@@ -288,6 +367,7 @@ pub(crate) fn entry_json(db: &Connection, id: i64, required: &[String]) -> Resul
 }
 
 /// The change's latest `land` queue entry (if any), formatted for `changes` `with: ["queue"]`.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn last_entry(
     db: &Connection,
     change: &str,
@@ -304,6 +384,17 @@ pub(crate) fn last_entry(
 
 /// Read-time state for a change's latest `land` entry (used by `changes` without
 /// fetching the full `queue` object).
+#[cfg(not(feature = "native-store"))]
+pub(crate) fn compute_active_land_state(
+    db: &Connection,
+    required: &[String],
+    candidate: Option<&str>,
+    version: Option<&str>,
+) -> Result<&'static str> {
+    verdicts::compute_active_state(db, required, candidate, version)
+}
+
+#[cfg(feature = "native-store")]
 pub(crate) fn compute_active_land_state(
     db: &Connection,
     required: &[String],
@@ -315,6 +406,7 @@ pub(crate) fn compute_active_land_state(
 
 /// `op: "queue"` query: active entries by default, all with `all: true`, or a
 /// single entry when `entry` is given.
+#[cfg(not(feature = "native-store"))]
 pub(crate) fn list(store: &Store, all: bool, entry_id: Option<i64>) -> Result<Value> {
     let required = required_checks(store)?;
     store.read_snapshot(|db| {
@@ -334,5 +426,18 @@ pub(crate) fn list(store: &Store, all: bool, entry_id: Option<i64>) -> Result<Va
             entries.push(decode_entry(db, raw, &required)?);
         }
         Ok(json!({"entries": entries}))
+    })
+}
+
+#[cfg(feature = "native-store")]
+pub(crate) fn list(store: &Store, all: bool, entry_id: Option<i64>) -> Result<Value> {
+    let required = required_checks(store)?;
+    store.read_snapshot(|db| {
+        if let Some(id) = entry_id {
+            let item = entry_json(db, id, &required)?
+                .ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))?;
+            return Ok(json!({"entries": [item]}));
+        }
+        Ok(json!({"entries": native::list_entries(db, all, &required)?}))
     })
 }

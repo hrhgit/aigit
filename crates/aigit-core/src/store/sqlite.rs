@@ -5,7 +5,8 @@ use super::schema::{
     schema_mark,
 };
 use crate::error::Result;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use crate::store::Connection;
+use rusqlite::{Transaction, TransactionBehavior};
 use std::path::Path;
 
 pub(super) fn init(dir: &Path) -> Result<Connection> {

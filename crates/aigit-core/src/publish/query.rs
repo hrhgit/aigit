@@ -2,8 +2,9 @@
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::names::Who;
+use crate::store::Connection;
 use crate::store::{column, one, parsed};
-use rusqlite::{Connection, Row};
+use rusqlite::Row;
 use serde_json::{Value, json};
 
 pub(super) const VERSION_COLS: &str = "commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent, head";
@@ -47,16 +48,23 @@ pub(super) fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<Vers
 pub(super) fn opened_seq(db: &Connection, change: &str) -> Result<Option<i64>> {
     // Walks the change's events in order and stops at the first `opened`,
     // which comes first: one index step, however long its history.
-    one(
-        db,
-        "SELECT seq FROM events WHERE change_id=?1 AND kind='opened' ORDER BY seq LIMIT 1",
-        [change],
-    )
+    #[cfg(feature = "native-store")]
+    {
+        return Ok(crate::store::native::Index::Opened.text(change).get(db)?);
+    }
+    #[cfg(not(feature = "native-store"))]
+    {
+        one(
+            db,
+            "SELECT seq FROM events WHERE change_id=?1 AND kind='opened' ORDER BY seq LIMIT 1",
+            [change],
+        )
+    }
 }
 
 /// What `change` is in conflict with (`conflict::of_change`), each other
 /// change with its `opened_seq` (`null` for main).
-pub(super) fn conflicts_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
+pub(crate) fn conflicts_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
     let mut found = conflict::of_change(db, change)?;
     for item in &mut found {
         let other = item["with"].as_str().map(str::to_string);
@@ -92,8 +100,21 @@ pub(crate) fn resolve(db: &Connection, prefix: &str) -> Result<String> {
     // gives the exact exclusive upper bound for a PK index range seek.
     *upper.last_mut().unwrap() += 1;
     let upper = String::from_utf8(upper).unwrap();
-    let sql = "SELECT id FROM changes WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 11";
-    let mut ids = column::<String>(db, sql, [lower, upper])?;
+    #[cfg(feature = "native-store")]
+    let mut ids: Vec<String> = crate::store::native::Index::Change
+        .key()
+        .all::<crate::store::native::Change>(db)?
+        .into_iter()
+        .filter(|c| c.id.starts_with(&lower))
+        .take(11)
+        .map(|c| c.id)
+        .collect();
+    #[cfg(not(feature = "native-store"))]
+    let mut ids = column::<String>(
+        db,
+        "SELECT id FROM changes WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 11",
+        [lower, upper],
+    )?;
     match ids.len() {
         1 => Ok(ids.remove(0)),
         0 => err("not_found", format!("没有改动 {prefix}")),

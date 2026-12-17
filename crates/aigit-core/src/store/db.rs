@@ -1,7 +1,8 @@
 //! Low-level SQLite helpers shared across the kernel.
 use crate::error::Result;
 use crate::platform::now;
-use rusqlite::{Connection, OptionalExtension, Params, Row, params};
+use crate::store::Connection;
+use rusqlite::{OptionalExtension, Params, Row, params};
 use serde_json::Value;
 
 /// FNV-1a: a stable hash, the same in every build.

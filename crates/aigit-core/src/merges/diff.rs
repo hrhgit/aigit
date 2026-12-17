@@ -17,7 +17,35 @@ impl Store {
         if let Some(cached) = self.git.cached_diff(a, b) {
             return Ok(cached);
         }
+        #[cfg(feature = "native-store")]
+        if let Some((paths, links, kinds)) = crate::merges::native::diff(&self.db, a, b)? {
+            let paths: Vec<String> = serde_json::from_str(&paths)?;
+            let links: HashSet<String> = serde_json::from_str(&links)?;
+            if kinds.len() == paths.len() {
+                let entries: Vec<DiffEntry> = paths
+                    .into_iter()
+                    .zip(kinds.bytes())
+                    .map(|(path, k)| {
+                        let kind = match k {
+                            b'A' => DiffKind::Added,
+                            b'D' => DiffKind::Deleted,
+                            _ => DiffKind::Modified,
+                        };
+                        DiffEntry {
+                            link: links.contains(&path),
+                            path,
+                            kind,
+                        }
+                    })
+                    .collect();
+                let shared: Arc<[DiffEntry]> = Arc::from(entries);
+                self.git.remember_diff(a, b, shared.clone());
+                return Ok(shared);
+            }
+        }
+        #[cfg(not(feature = "native-store"))]
         let sql = "SELECT paths, links, kinds FROM diffs WHERE a=?1 AND b=?2";
+        #[cfg(not(feature = "native-store"))]
         if let Some((paths, links, kinds)) = row::<(String, String, String)>(&self.db, sql, [a, b])?
         {
             let paths: Vec<String> = serde_json::from_str(&paths)?;
@@ -57,6 +85,9 @@ impl Store {
             })
             .collect();
         let (paths, links) = (json!(paths).to_string(), json!(links).to_string());
+        #[cfg(feature = "native-store")]
+        self.write(|db| crate::merges::native::save_diff(db, a, b, (&paths, &links, &kinds)))?;
+        #[cfg(not(feature = "native-store"))]
         self.db
             .prepare_cached(
                 "INSERT OR IGNORE INTO diffs(a, b, paths, links, kinds, time)

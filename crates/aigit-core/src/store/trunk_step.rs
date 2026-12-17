@@ -9,6 +9,7 @@ use crate::message::CommitKind;
 #[cfg(test)]
 use crate::message::CommitTrailers;
 use crate::names::{Who, from_commit};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Commit-level state of a previously recorded landing in `trunk_landings`.
@@ -26,7 +27,7 @@ pub(crate) trait PriorTrunk {
 }
 
 /// One landing commit inserted into `trunk_landings` by a batch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BatchInsert {
     pub main_commit: String,
     pub change_id: String,

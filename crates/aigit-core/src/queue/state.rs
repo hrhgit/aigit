@@ -7,8 +7,9 @@
 //! `refs/aigit/cand/<id>`, and events stay consistent.
 use super::verdicts;
 use crate::error::Result;
+use crate::store::Connection;
 use crate::store::{Store, column, event, now, one, row};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 
 /// Every valid `(outcome, reason)` pair the kernel writes.

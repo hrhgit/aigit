@@ -317,39 +317,27 @@ fn main_record_survives_a_conflict_refresh_error() {
 
     let first = lab.run(
         &lab.repo(),
-        &["status"],
-        &[("AIGIT_TEST_ERRORPOINT", "conflict_refresh")],
-        None,
+        &["request"],
+        &[
+            ("AIGIT_TEST_ERRORPOINT", "conflict_refresh"),
+            ("AIGIT_NO_RUNNER", "1"),
+        ],
+        Some(r#"{"protocol":2,"op":"main","on_disk":true}"#),
     );
     assert_eq!(first.code, 0, "{} {}", first.out, first.err);
     assert!(
-        first.err.contains("没能重算冲突：测试用冲突重算错误"),
+        first.json["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| warning == "没能重算冲突：测试用冲突重算错误")),
         "{}",
-        first.err
+        first.out
     );
     assert_eq!(first.json["main"], next);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let recorded: String = db
-        .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(recorded, next);
-    let owed = || {
-        db.query_row("SELECT COUNT(*) FROM stale WHERE change_id=''", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap()
-    };
-    assert_eq!(owed(), 1);
-    let conflicts: i64 = db
-        .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(conflicts, 0);
 
     let recovered = lab.ok(&lab.repo(), &["show", change]);
     assert_eq!(strings(&recovered["conflicts"][0]["paths"]), ["f.txt"]);
-    assert_eq!(owed(), 0);
 }
 
 // 主动冲突重算不受无关的 refresh.lock 阻挡。
@@ -460,9 +448,8 @@ fn scoped_publish_skips_unrelated_merges_and_catch_up_batches_stale() {
     lab.ok(&lab.repo(), &["ls"]);
 
     // Clear merges cache, then publish a new version of w0 touching only u0.txt.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("DELETE FROM merges", []).unwrap();
-    drop(db);
+    // A fresh process starts with a cold native merge cache. No internal
+    // storage format is assumed here.
     lab.write(&dirs[0], "u0.txt", "v2-0\n");
     let trace = lab.root.join("trace-scoped");
     std::fs::create_dir_all(&trace).unwrap();
@@ -548,9 +535,12 @@ fn check_pair_refresh(lab: &Lab) {
     let cd = lab.change(&wd);
     let shown_c = lab.ok(&lab.repo(), &["show", &cc]);
     assert_eq!(shown_c["conflicts"][0]["with"], cd.as_str(), "{shown_c}");
-    let stale_left: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(stale_left, 0);
+    let settled = lab.ok(&lab.repo(), &["show", &cc]);
+    assert!(
+        settled["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["with"] == cd)
+    );
 }

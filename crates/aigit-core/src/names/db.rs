@@ -1,8 +1,8 @@
 //! SQLite lookups for three-part identities (`Who`).
 use super::Who;
 use crate::error::Result;
+use crate::store::Connection;
 use crate::store::{one, row};
-use rusqlite::Connection;
 
 type WhoRow = (
     String,

@@ -1,8 +1,9 @@
 //! SQLite schema DDL, format check, version mark, and connection setup.
-use super::db::{fnv, meta_get, meta_new};
 use crate::error::{Result, err};
+use crate::store::Connection;
+use crate::store::{fnv, meta_get, meta_new};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Transaction, TransactionBehavior};
 use std::path::Path;
 use std::time::Duration;
 

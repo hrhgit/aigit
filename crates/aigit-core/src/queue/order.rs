@@ -3,8 +3,12 @@
 //! entry or a live (unreverted) landing are rejected (`replaced`); a version
 //! that already has a live landing is not re-enqueued.
 use crate::error::{Error, Result};
-use crate::store::{landings, one, row};
-use rusqlite::{Connection, params};
+use crate::store::Connection;
+use crate::store::landings;
+#[cfg(not(feature = "native-store"))]
+use crate::store::{one, row};
+#[cfg(not(feature = "native-store"))]
+use rusqlite::params;
 use serde_json::{Value, json};
 
 /// A newer version of `change` than `seq`: in an active `land` entry other than
@@ -15,16 +19,27 @@ pub(crate) fn newer_than(
     but: Option<i64>,
     seq: i64,
 ) -> Result<Option<Value>> {
-    let sql = "SELECT q.id, q.version FROM queue q JOIN versions v ON v.commit_sha=q.version
+    #[cfg(feature = "native-store")]
+    {
+        if let Some((by, version)) = crate::queue::native::newer(db, change, but, seq)? {
+            return Ok(Some(json!({"by": by, "version": version})));
+        }
+        let landed = landings::newer_live_landing(db, change, seq)?;
+        return Ok(landed.map(|(main, version)| json!({"landed": main, "version": version})));
+    }
+    #[cfg(not(feature = "native-store"))]
+    {
+        let sql = "SELECT q.id, q.version FROM queue q JOIN versions v ON v.commit_sha=q.version
                WHERE q.change_id=?1 AND q.id<>?2 AND v.seq>?3
                  AND q.outcome IS NULL AND q.kind='land'
                ORDER BY q.id DESC LIMIT 1";
-    let but = but.unwrap_or(0);
-    if let Some((by, version)) = row::<(i64, String)>(db, sql, params![change, but, seq])? {
-        return Ok(Some(json!({"by": by, "version": version})));
+        let but = but.unwrap_or(0);
+        if let Some((by, version)) = row::<(i64, String)>(db, sql, params![change, but, seq])? {
+            return Ok(Some(json!({"by": by, "version": version})));
+        }
+        let landed = landings::newer_live_landing(db, change, seq)?;
+        Ok(landed.map(|(main, version)| json!({"landed": main, "version": version})))
     }
-    let landed = landings::newer_live_landing(db, change, seq)?;
-    Ok(landed.map(|(main, version)| json!({"landed": main, "version": version})))
 }
 
 /// Whether `(change, version)` currently has a live (unreverted) landing on
@@ -44,13 +59,20 @@ pub(crate) fn landed_entry_id(
     change: &str,
     main_commit: &str,
 ) -> Result<Option<i64>> {
-    one(
-        db,
-        "SELECT id FROM queue
+    #[cfg(feature = "native-store")]
+    {
+        return crate::queue::native::landed_entry_id(db, change, main_commit);
+    }
+    #[cfg(not(feature = "native-store"))]
+    {
+        one(
+            db,
+            "SELECT id FROM queue
          WHERE change_id=?1 AND candidate=?2 AND kind='land' AND outcome='landed'
          ORDER BY id DESC LIMIT 1",
-        [change, main_commit],
-    )
+            [change, main_commit],
+        )
+    }
 }
 
 /// Error returned when a request asks to land a version older than `newer`.

@@ -5,13 +5,16 @@
 //! so it is part of the three trees already (`git/merge.rs`).
 mod base;
 mod diff;
+#[cfg(feature = "native-store")]
+pub(crate) mod native;
 
 pub(crate) use base::{effective_base, merge_onto};
 
 use crate::error::Result;
 use crate::git::{Merge, MergeAsk, MergePolicy};
+use crate::store::Connection;
 use crate::store::{Store, mark_stale, meta_get, meta_set, now, row, test_pause};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -59,27 +62,39 @@ impl MergeBatch {
     /// Inside a write: what this refresh worked out, and what it used.
     /// Rows of rules that are no longer the ones in effect are not written.
     pub(crate) fn flush(&mut self, db: &Connection) -> Result<()> {
-        let ts = now();
-        for (key, ask, merged) in &self.pending {
-            db.prepare_cached(INSERT)?.execute(params![
-                key,
-                ask.base,
-                ask.ours,
-                ask.theirs,
-                merged.tree,
-                serde_json::to_string(&merged.conflicts)?,
-                ts
-            ])?;
+        #[cfg(feature = "native-store")]
+        {
+            let written = self.pending.len();
+            crate::merges::native::flush(db, self)?;
+            self.written += written;
+            self.pending.clear();
+            self.touched.clear();
+            return Ok(());
         }
-        for (key, ask) in &self.touched {
-            db.prepare_cached(TOUCH)?
-                .execute(params![key, ask.base, ask.ours, ask.theirs, ts])?;
+        #[cfg(not(feature = "native-store"))]
+        {
+            let ts = now();
+            for (key, ask, merged) in &self.pending {
+                db.prepare_cached(INSERT)?.execute(params![
+                    key,
+                    ask.base,
+                    ask.ours,
+                    ask.theirs,
+                    merged.tree,
+                    serde_json::to_string(&merged.conflicts)?,
+                    ts
+                ])?;
+            }
+            for (key, ask) in &self.touched {
+                db.prepare_cached(TOUCH)?
+                    .execute(params![key, ask.base, ask.ours, ask.theirs, ts])?;
+            }
+            // Kept until written: a write that fails is tried again later.
+            self.written += self.pending.len();
+            self.pending.clear();
+            self.touched.clear();
+            Ok(())
         }
-        // Kept until written: a write that fails is tried again later.
-        self.written += self.pending.len();
-        self.pending.clear();
-        self.touched.clear();
-        Ok(())
     }
 
     /// Whether any newly computed or touched cache rows await a SQLite flush.
@@ -148,16 +163,21 @@ impl Store {
     }
 
     fn remembered(&self, key: &str, ask: &MergeAsk) -> Result<Option<(Merge, i64)>> {
-        let found = row::<(String, String, i64)>(
-            &self.db,
-            LOOKUP,
-            [key, &ask.base, &ask.ours, &ask.theirs],
-        )?;
-        let Some((tree, conflicts, time)) = found else {
-            return Ok(None);
-        };
-        let conflicts = serde_json::from_str(&conflicts)?;
-        Ok(Some((Merge { tree, conflicts }, time)))
+        #[cfg(feature = "native-store")]
+        return crate::merges::native::remembered(&self.db, key, ask);
+        #[cfg(not(feature = "native-store"))]
+        {
+            let found = row::<(String, String, i64)>(
+                &self.db,
+                LOOKUP,
+                [key, &ask.base, &ask.ours, &ask.theirs],
+            )?;
+            let Some((tree, conflicts, time)) = found else {
+                return Ok(None);
+            };
+            let conflicts = serde_json::from_str(&conflicts)?;
+            Ok(Some((Merge { tree, conflicts }, time)))
+        }
     }
 
     /// Look up cached merges, checking objects only when needed, then
@@ -324,6 +344,9 @@ impl Store {
             self.write(|db| {
                 let noted = meta_get(db, RULES)?;
                 if noted.as_deref() != Some(mark) {
+                    #[cfg(feature = "native-store")]
+                    crate::merges::native::rules_changed(db, mark)?;
+                    #[cfg(not(feature = "native-store"))]
                     db.execute("DELETE FROM merges WHERE rules <> ?1", [mark])?;
                     // Treat a missing `meta["merge_rules"]` key conservatively as a
                     // rule change so conflicts are always recomputed when lost.
@@ -343,11 +366,17 @@ impl Store {
     /// used over `MAX_CACHE_ROWS` (counted after expired rows are removed),
     /// at most `TRIM_STEP` rows per step per table.
     pub(crate) fn trim_caches(&self) -> Result<()> {
-        let old = now() - 2 * 86400;
-        self.write(|db| trim_caches_in(db, old))
+        #[cfg(feature = "native-store")]
+        return crate::merges::native::trim(self, now() - 2 * 86400);
+        #[cfg(not(feature = "native-store"))]
+        {
+            let old = now() - 2 * 86400;
+            self.write(|db| trim_caches_in(db, old))
+        }
     }
 }
 
+#[cfg(not(feature = "native-store"))]
 fn trim_caches_in(db: &Connection, old: i64) -> Result<()> {
     for table in ["merges", "diffs"] {
         db.execute(
@@ -392,7 +421,7 @@ fn trivial_merge(base: &str, ours: &str, theirs: &str) -> Option<Merge> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-store")))]
 mod tests {
     use super::*;
     use crate::store::SCHEMA;

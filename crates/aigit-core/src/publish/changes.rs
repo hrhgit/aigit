@@ -6,8 +6,9 @@ use crate::events;
 use crate::names::opt_who;
 use crate::queue;
 use crate::request::events_ask;
+use crate::store::Connection;
 use crate::store::{Store, landings, meta_get, origin_json};
-use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
+use rusqlite::{OptionalExtension, Row, params_from_iter};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 

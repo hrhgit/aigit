@@ -229,12 +229,21 @@ fn guard_landed_progress(store: &Store, entry: &Entry, cand: &str, cur_main: &st
         );
         return crate::error::err("reconcile", msg);
     }
-    let still_active = crate::store::one::<i64>(
-        &store.db,
-        "SELECT 1 FROM queue WHERE id=?1 AND outcome IS NULL",
-        [entry.id],
-    )?
-    .is_some();
+    let still_active = {
+        #[cfg(feature = "native-store")]
+        {
+            super::native::is_active(&store.db, entry.id)?
+        }
+        #[cfg(not(feature = "native-store"))]
+        {
+            crate::store::one::<i64>(
+                &store.db,
+                "SELECT 1 FROM queue WHERE id=?1 AND outcome IS NULL",
+                [entry.id],
+            )?
+            .is_some()
+        }
+    };
     if still_active {
         let msg = format!(
             "候选提交 {} 已落到主干，但排队条目 {} 未结算，停止排队",
