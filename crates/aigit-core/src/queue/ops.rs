@@ -5,8 +5,7 @@
 use super::state::{End, end_entry};
 use super::verdicts::{self, VerdictWrite};
 use super::{
-    EntryFields, Kind, candidate, delete_cand_ref, entry_json, format_entry, order, pass,
-    required_checks, rollback,
+    EntryFields, Kind, candidate, entry_json, format_entry, order, pass, required_checks, rollback,
 };
 use crate::error::{Error, Result, err};
 use crate::names::{self, Who};
@@ -237,7 +236,7 @@ pub(crate) fn enqueue_land(
             event(db, "enqueued", Some(&change), data)?;
             Ok(())
         })?;
-        delete_cand_ref(store, id);
+        store.delete_candidate_ref(id);
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(id)));
     }
     if let Some(id) = matching_end(

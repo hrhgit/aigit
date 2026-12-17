@@ -43,6 +43,37 @@ struct Seen {
     plan: ReconcilePlan,
 }
 
+/// Facts that vary when the center records one new `refs/aigit/main` tip.
+/// The transition itself is always the same Git-to-index projection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MainTransition {
+    pub(crate) shared: bool,
+    pub(crate) dropped_cand: Option<i64>,
+}
+
+impl MainTransition {
+    pub(crate) const fn normal() -> Self {
+        Self {
+            shared: false,
+            dropped_cand: None,
+        }
+    }
+
+    pub(crate) const fn shared() -> Self {
+        Self {
+            shared: true,
+            dropped_cand: None,
+        }
+    }
+
+    pub(crate) const fn after_land(entry: i64) -> Self {
+        Self {
+            shared: false,
+            dropped_cand: Some(entry),
+        }
+    }
+}
+
 /// Main was found missing: it starts where `branch` is. Git is asked to make
 /// the ref only if there is none: of two programs that both find none, one
 /// starts it and the other finds it started.
@@ -92,17 +123,17 @@ impl Store {
     pub(crate) fn opening_reconcile_unlocked(&self, force_pass: bool) -> Result<(String, bool)> {
         let rules_changed = self.sync_merge_rules()?;
         if rules_changed {
-            self.reconciled_main.take();
+            self.request.reconciled_main.take();
         } else {
-            let cached = self.reconciled_main.borrow().clone();
+            let cached = self.request.reconciled_main.borrow().clone();
             if let Some(cached) = cached {
                 if self.git.ref_commit(MAIN)?.as_deref() == Some(cached.as_str()) {
                     return self.finish_cached_reconcile(cached, force_pass);
                 }
-                self.reconciled_main.take();
+                self.request.reconciled_main.take();
             }
         }
-        let (mut main, mut main_moved) = self.record_main()?;
+        let (mut main, mut main_moved) = self.record_main_transition(MainTransition::normal())?;
         let mut queue_empty = false;
         let mut merge_batch = MergeBatch::default();
         if main_moved || force_pass {
@@ -165,9 +196,9 @@ impl Store {
         // The caller may have waited for queue.lock while settings changed.
         self.git.refresh_config();
         if self.sync_merge_rules()? {
-            self.reconciled_main.take();
+            self.request.reconciled_main.take();
         }
-        let (mut main, mut main_moved) = self.record_main()?;
+        let (mut main, mut main_moved) = self.record_main_transition(MainTransition::normal())?;
         if main_moved && queue::has_active(&self.db)? {
             let (fm, p_moved) = opening_pass_locked(self, &main, batch, true)?;
             main = fm;
@@ -184,10 +215,10 @@ impl Store {
         match crate::conflict::catch_up(self) {
             Err(e) => self.note_refresh_error(e),
             Ok(false) => {
-                self.reconciled_main.take();
+                self.request.reconciled_main.take();
             }
-            Ok(true) if !main.is_empty() && self.refresh_errors.borrow().is_empty() => {
-                *self.reconciled_main.borrow_mut() = Some(main.clone());
+            Ok(true) if !main.is_empty() && self.request.refresh_errors.borrow().is_empty() => {
+                *self.request.reconciled_main.borrow_mut() = Some(main.clone());
             }
             Ok(true) => {}
         }
@@ -196,22 +227,18 @@ impl Store {
 
     /// Reconcile `refs/aigit/main` into SQLite without computing conflicts.
     /// Returns `(main, needs_refresh)`.
-    pub(crate) fn record_main(&self) -> Result<(String, bool)> {
-        self.record_main_inner(false, None)
-    }
-
-    pub(crate) fn record_main_after_land(
+    /// Record one observed movement of `refs/aigit/main` and settle the
+    /// corresponding queue entries.  All callers use this transition, whether
+    /// the movement came from the queue, an external first-parent advance, or
+    /// a shared-trunk advance.  Keeping the mode and candidate cleanup in one
+    /// value makes it harder for a new caller to bypass the normal projection
+    /// and recovery path.
+    pub(crate) fn record_main_transition(
         &self,
-        dropped_cand: Option<i64>,
+        transition: MainTransition,
     ) -> Result<(String, bool)> {
-        self.record_main_inner(false, dropped_cand)
-    }
-
-    pub(crate) fn record_main_for(&self, shared: bool) -> Result<(String, bool)> {
-        self.record_main_inner(shared, None)
-    }
-
-    fn record_main_inner(&self, shared: bool, dropped_cand: Option<i64>) -> Result<(String, bool)> {
+        let shared = transition.shared;
+        let dropped_cand = transition.dropped_cand;
         let tries = if std::env::var_os("AIGIT_TEST_HELD").is_some() {
             0
         } else {
@@ -226,10 +253,10 @@ impl Store {
             if let Some((settled, changed)) = self.write(|db| self.record(db, &seen, shared))? {
                 for id in settled {
                     if dropped_cand != Some(id) {
-                        queue::delete_cand_ref(self, id);
+                        self.delete_candidate_ref(id);
                     }
                 }
-                self.reconciled_main.borrow_mut().take();
+                self.request.reconciled_main.borrow_mut().take();
                 if main_moved {
                     failpoint("after_main");
                 }
@@ -249,16 +276,27 @@ impl Store {
         })?;
         for id in settled {
             if dropped_cand != Some(id) {
-                queue::delete_cand_ref(self, id);
+                self.delete_candidate_ref(id);
             }
         }
         if main_moved || changed {
-            self.reconciled_main.borrow_mut().take();
+            self.request.reconciled_main.borrow_mut().take();
         }
         if main_moved {
             failpoint("after_main");
         }
         Ok((main, main_moved || changed))
+    }
+
+    /// Delete the queue candidate ref after its durable SQLite transition.
+    /// Candidate refs are Git projections owned by the center, rather than a
+    /// queue implementation detail, so cleanup stays beside the transition
+    /// that returns settled entry ids.
+    pub(crate) fn delete_candidate_ref(&self, id: i64) {
+        let name = format!("refs/aigit/cand/{id}");
+        if self.git.has_ref(&name).unwrap_or(true) {
+            self.git.delete_ref(&name);
+        }
     }
 
     fn look(&self) -> Result<Seen> {
@@ -467,15 +505,15 @@ impl Store {
     }
 
     pub(crate) fn note_refresh_error(&self, error: Error) {
-        self.reconciled_main.take();
-        self.refresh_errors.borrow_mut().push(error);
+        self.request.reconciled_main.take();
+        self.request.refresh_errors.borrow_mut().push(error);
     }
 
     pub(crate) fn recorded(&self, main: String) -> Result<String> {
         if let Err(error) = crate::conflict::refresh(self, None) {
             self.note_refresh_error(error);
-        } else if self.refresh_errors.borrow().is_empty() {
-            *self.reconciled_main.borrow_mut() = Some(main.clone());
+        } else if self.request.refresh_errors.borrow().is_empty() {
+            *self.request.reconciled_main.borrow_mut() = Some(main.clone());
         }
         Ok(main)
     }

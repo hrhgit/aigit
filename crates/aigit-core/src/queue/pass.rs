@@ -171,7 +171,9 @@ pub(crate) fn pass_locked(
                 &mut land_idx,
             )? {
                 LandStep::Landed => {
-                    let (next_main, news) = store.record_main_after_land(Some(entry.id))?;
+                    let (next_main, news) = store.record_main_transition(
+                        crate::store::MainTransition::after_land(entry.id),
+                    )?;
                     cur_main = next_main;
                     main_moved |= news;
                     guard_landed_progress(store, &entry, &cand, &cur_main)?;
@@ -179,7 +181,8 @@ pub(crate) fn pass_locked(
                     break;
                 }
                 LandStep::Raced => {
-                    let (next_main, news) = store.record_main()?;
+                    let (next_main, news) =
+                        store.record_main_transition(crate::store::MainTransition::normal())?;
                     cur_main = next_main;
                     main_moved |= news;
                     restart = true;
@@ -197,7 +200,7 @@ pub(crate) fn pass_locked(
 
 /// Hard anti-spin guard (K-11, R-23): only fires when `cur_main == cand`
 /// (main was not externally rewritten away from `cand` between `update_and_drop`
-/// and `record_main`). If a landed revert left its target commit still live, or
+/// and `record_main_transition`). If a landed revert left its target commit still live, or
 /// a landed candidate failed to settle its own queue entry, end the entry with
 /// error and stop immediately instead of spinning.
 fn guard_landed_progress(store: &Store, entry: &Entry, cand: &str, cur_main: &str) -> Result<()> {

@@ -391,7 +391,7 @@ pub(crate) fn close_change(
         Ok((out, canceled))
     })?;
     for id in canceled {
-        queue::delete_cand_ref(store, id);
+        store.delete_candidate_ref(id);
     }
     Ok(LockedOutcome::Done(out))
 }

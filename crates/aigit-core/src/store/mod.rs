@@ -17,7 +17,7 @@ pub(crate) use db::{
     column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
 };
 pub(crate) use origins::origin_json;
-pub(crate) use reconcile::TRUNK_MAIN;
+pub(crate) use reconcile::{MainTransition, TRUNK_MAIN};
 #[cfg(test)]
 pub(crate) use schema::SCHEMA;
 pub(crate) use schema::schema_mark;
@@ -57,19 +57,32 @@ pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
     pub(crate) db: Connection,
-    refresh_errors: RefCell<Vec<Error>>,
-    /// The merge-rules fingerprint last verified against `meta.merge_rules`
-    /// (`merges/`). Cleared by `done()` together with `git.rest()`.
-    pub(crate) rules_checked: RefCell<Option<String>>,
+    /// State that belongs to one request/stream turn. It is deliberately
+    /// grouped apart from the durable database handle so the request
+    /// boundary is visible in the type rather than spread across fields.
+    pub(crate) request: RequestState,
     /// Immutable center machine UUID (`meta.machine`), cached for this process.
     machine_id: OnceCell<String>,
-    /// The `refs/aigit/main` commit this process has already reconciled (with
-    /// clean conflict refresh). Cleared when main moves or `done()` is called.
-    reconciled_main: RefCell<Option<String>>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror/` there).
     pub(crate) main_branch: String,
+}
+
+#[derive(Default)]
+pub(crate) struct RequestState {
+    pub(crate) refresh_errors: RefCell<Vec<Error>>,
+    /// Merge-rules fingerprint last checked against `meta.merge_rules`.
+    pub(crate) rules_checked: RefCell<Option<String>>,
+    /// Main commit already reconciled with a clean conflict refresh.
+    pub(crate) reconciled_main: RefCell<Option<String>>,
+}
+
+impl RequestState {
+    fn clear(&self) {
+        self.rules_checked.borrow_mut().take();
+        self.reconciled_main.borrow_mut().take();
+    }
 }
 
 impl Store {
@@ -154,10 +167,8 @@ impl Store {
             git,
             dir,
             db,
-            refresh_errors: RefCell::default(),
-            rules_checked: RefCell::default(),
+            request: RequestState::default(),
             machine_id: OnceCell::new(),
-            reconciled_main: RefCell::default(),
             main_branch,
         }
     }
@@ -167,8 +178,7 @@ impl Store {
     /// caches: reconcile cache, checked merge-rules mark, and `Git`'s
     /// config/merge-policy cache.
     pub fn done(&self) {
-        self.reconciled_main.borrow_mut().take();
-        self.rules_checked.borrow_mut().take();
+        self.request.clear();
         self.git.rest();
     }
 
@@ -385,6 +395,6 @@ impl Store {
     /// Advisory failures after main was recorded, drained at the end of each
     /// kernel request and attached as `warnings`.
     pub(crate) fn take_refresh_errors(&self) -> Vec<Error> {
-        self.refresh_errors.take()
+        self.request.refresh_errors.take()
     }
 }

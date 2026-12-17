@@ -1,11 +1,11 @@
 //! Unified session lifecycle shared by single CLI commands and
 //! `aigit request --stream`.
 //!
-//! Normal commands call `prepare()` once (open center, register any missing
+//! Normal commands call `open(PrepareMode::Normal)` once (open center, register any missing
 //! `on-event` cursors such as `hooks/on-event`, align the mirrored `main`
 //! branch, close gone worktree changes) and `finish()` once at exit.
 //! `aigit request` (single and `--stream`) is a raw passthrough to the kernel:
-//! it calls `open_for_request()` (only opening/reopening the center when
+//! it calls `open(PrepareMode::Request)` (only opening/reopening the center when
 //! `state.db`, `cli/state.db`, or git config/hooks stamps change) and then runs
 //! the same `finish()` after writing and flushing each answer.
 use crate::center::{self, Center};
@@ -15,24 +15,39 @@ use aigit_core::platform::{self, FileIdentity, FileStamp};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PrepareAlign {
+pub enum PrepareMode {
     Normal,
     Readonly,
     ForAbandon,
+    Request,
 }
 
-/// Options controlling which parts of `CenterSession::finish` run.
-#[derive(Clone, Copy, Default)]
-pub struct FinishOpts {
-    /// Current command is itself `aigit queue run` (do not re-kick runner).
-    pub queue_run: bool,
-    /// Current command is itself `aigit plugin run` (do not re-kick event delivery).
-    pub handing_events: bool,
-    /// Current command is an internal git hook (`main-hook`).
-    pub is_hook: bool,
-    /// Current command writes repository/workdir state (eligible to close clean
-    /// changes already on main).
-    pub writing: bool,
+/// Explicit lifecycle of the work done by a command before its session closes.
+/// One mode avoids invalid combinations of independent flags.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FinishMode {
+    Normal { writing: bool },
+    QueueRun,
+    PluginRun,
+    Hook,
+}
+
+impl FinishMode {
+    pub const fn normal() -> Self {
+        Self::Normal { writing: false }
+    }
+
+    fn allows_runner(self) -> bool {
+        !matches!(self, Self::QueueRun | Self::Hook)
+    }
+
+    fn allows_events(self) -> bool {
+        !matches!(self, Self::PluginRun | Self::Hook)
+    }
+
+    fn writing(self) -> bool {
+        matches!(self, Self::Normal { writing: true })
+    }
 }
 
 /// Long- or short-lived center session shared across single commands and stream lines.
@@ -74,56 +89,38 @@ impl CenterSession {
         self.center.as_ref().expect("initialized center")
     }
 
-    /// Prepare the center and take the latest `AlignResult` (used by `queue run`).
-    pub fn prepare_with_align(&mut self) -> Result<(&Center, mirror::AlignResult)> {
-        let _ = self.prepare()?;
+    /// Open the center and take the latest alignment result (used by `queue run`).
+    pub fn open_with_align(&mut self) -> Result<(&Center, mirror::AlignResult)> {
+        let _ = self.open(PrepareMode::Normal)?;
         let aligned = std::mem::take(&mut self.align_result);
         Ok((self.center.as_ref().expect("opened center"), aligned))
     }
 
-    /// Open (or reopen on DB/config change) the center for a raw `aigit request`
-    /// call without registering event cursors, aligning `main`, or closing gone
-    /// worktree changes.
-    pub fn open_for_request(&mut self) -> Result<&Center> {
-        self.open_center()
+    /// Open the center for one of the explicit command lifecycle modes.
+    pub fn open(&mut self, mode: PrepareMode) -> Result<&Center> {
+        match mode {
+            PrepareMode::Request => self.open_center(),
+            PrepareMode::Normal | PrepareMode::Readonly | PrepareMode::ForAbandon => {
+                self.prepare_inner(mode)
+            }
+        }
     }
 
-    /// Prepare the center for a normal CLI command: open center, notice any
-    /// unregistered `on-event` hooks/plugins, align `aigit.main`, and close
-    /// gone worktree changes.
-    pub fn prepare(&mut self) -> Result<&Center> {
-        self.prepare_inner(PrepareAlign::Normal)
-    }
-
-    /// Read-only prepare for `aigit status`: skips pending write-journal
-    /// recovery, settling `merging`/`following`, and renaming corrupt state
-    /// files on the main checkout (X22).
-    pub fn prepare_readonly(&mut self) -> Result<&Center> {
-        self.prepare_inner(PrepareAlign::Readonly)
-    }
-
-    /// Prepare for `aigit abandon`: skips `mirror::align` when `self.dir` is
-    /// checked out on `aigit.main` so un-ingested commits there are never
-    /// silently ingested into `refs/aigit/main` before `abandon` checks them (X38).
-    pub fn prepare_for_abandon(&mut self) -> Result<&Center> {
-        self.prepare_inner(PrepareAlign::ForAbandon)
-    }
-
-    fn prepare_inner(&mut self, align: PrepareAlign) -> Result<&Center> {
+    fn prepare_inner(&mut self, align: PrepareMode) -> Result<&Center> {
         self.ordinary = true;
         self.open_center()?;
         let center = self.center.as_ref().expect("opened center");
         if let Err(e) = plugin::ensure_noticed(center, &self.on_event_names) {
             eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
-        let skip_align = align == PrepareAlign::ForAbandon && is_dir_on_main(center, &self.dir);
+        let skip_align = align == PrepareMode::ForAbandon && is_dir_on_main(center, &self.dir);
         if !skip_align {
             let mode = if self.background {
                 mirror::AlignMode::Background
             } else {
                 mirror::AlignMode::Foreground
             };
-            let readonly = align == PrepareAlign::Readonly;
+            let readonly = align == PrepareMode::Readonly;
             match mirror::align_prepare_opts(center, mode, true, readonly) {
                 Ok(res) => self.align_result = res,
                 Err(e) => {
@@ -186,12 +183,12 @@ impl CenterSession {
     /// 1. Let the kernel run `queue::pass` when entries are waiting.
     /// 2. Close detached/gone changes (and, for writing commands, clean changes at main).
     /// 3. Re-read fresh main to decide whether to kick `queue run` and `plugin run`.
-    pub fn finish(&mut self, opts: FinishOpts) {
+    pub fn finish(&mut self, mode: FinishMode) {
         let Some(center) = self.center.as_ref() else {
             return;
         };
-        let need_runner = !opts.queue_run && !opts.is_hook;
-        let need_events = !opts.handing_events && !opts.is_hook && !self.on_event_names.is_empty();
+        let need_runner = mode.allows_runner();
+        let need_events = mode.allows_events() && !self.on_event_names.is_empty();
         // When an unfiltered `on-event` plugin is registered, ask without
         // `on_disk` so `last_event` is exact (0 fsync when idle).
         let exact_events = need_events && plugin::has_unfiltered(center, &self.on_event_names);
@@ -206,7 +203,7 @@ impl CenterSession {
         };
         if self.ordinary {
             workdir::close_gone(center);
-            if opts.writing {
+            if mode.writing() {
                 let _ = workdir::close_done_at_main(center, false);
             }
         }

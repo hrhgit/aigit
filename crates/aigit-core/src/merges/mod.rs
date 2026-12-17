@@ -316,7 +316,7 @@ impl Store {
     pub(crate) fn sync_merge_rules(&self) -> Result<bool> {
         let policy = self.policy()?;
         let mark = policy.key.as_str();
-        if self.rules_checked.borrow().as_deref() == Some(mark) {
+        if self.request.rules_checked.borrow().as_deref() == Some(mark) {
             return Ok(false);
         }
         let mut changed = false;
@@ -334,7 +334,7 @@ impl Store {
                 Ok(())
             })?;
         }
-        *self.rules_checked.borrow_mut() = Some(mark.to_string());
+        *self.request.rules_checked.borrow_mut() = Some(mark.to_string());
         Ok(changed)
     }
 

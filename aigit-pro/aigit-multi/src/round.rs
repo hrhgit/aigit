@@ -285,6 +285,7 @@ fn run_active_steps(
         step2.self_sync.as_ref(),
         st,
     )?;
+    apply_trunk_state(ctx, st, &trunk_step);
     let mut cur_main = trunk_step.local_main.clone();
     let mut synced_shared = trunk_step.synced_shared.clone();
 
@@ -361,7 +362,7 @@ fn step3_trunk(
     center: &mut CenterConn,
     shared_main: Option<&str>,
     self_sync: Option<&SelfSync>,
-    st: &mut State,
+    st: &State,
 ) -> Result<TrunkStep> {
     let self_manifest = self_sync.and_then(|s| match &s.state {
         SelfManifestState::Own(m) => Some(m.as_ref()),
@@ -379,24 +380,27 @@ fn step3_trunk(
             self_manifest,
         },
     )?;
-    // remote_rewritten 改由 status 现算，不再落盘到 trunk_alarm；只留开销大的 main_conflict。
+    Ok(trunk_step)
+}
+
+/// Apply the trunk stage's durable observations at one outer boundary.
+///
+/// Trunk planning is read-only. Keeping alarm and `synced_shared` updates here
+/// prevents the planner from partially mutating the round state before the
+/// later push and manifest stages have accepted its result.
+fn apply_trunk_state(ctx: &RoundCtx<'_>, st: &mut State, trunk_step: &TrunkStep) {
     match &trunk_step.alarm {
-        Some(("main_conflict", text)) => {
-            st.set_trunk_alarm(
-                ctx.remote_name,
-                "main_conflict",
-                text.clone(),
-                ctx.started_at,
-            );
-        }
-        _ => {
-            st.clear_trunk_alarm(ctx.remote_name);
-        }
+        Some(("main_conflict", text)) => st.set_trunk_alarm(
+            ctx.remote_name,
+            "main_conflict",
+            text.clone(),
+            ctx.started_at,
+        ),
+        _ => st.clear_trunk_alarm(ctx.remote_name),
     }
     if let Some(ss) = &trunk_step.synced_shared {
         st.set_synced_shared(ctx.remote_name, ss.clone());
     }
-    Ok(trunk_step)
 }
 
 fn step4_own(

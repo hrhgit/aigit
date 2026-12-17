@@ -3,7 +3,7 @@
 use crate::manifest::Manifest;
 use crate::refs;
 use crate::remote::PushOp;
-use crate::state::State;
+use crate::state::{LastRound, State};
 use crate::trunk_segment::{self, ConflictResolution};
 use crate::{CenterConn, Error, MainInfo, Repo, Result};
 use serde_json::json;
@@ -100,6 +100,29 @@ pub struct TrunkStep {
     pub yielded: bool,
 }
 
+/// Status and round use the same pair of trunk observations.
+///
+/// `shared_main` is the current shared ref while a round is idle. During a
+/// running round, status may instead use the snapshot written by the previous
+/// completed round so its fields remain self-consistent. `synced_shared`
+/// follows one fallback order in both callers: the round snapshot, state,
+/// local manifest, then merge-base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrunkSnapshot {
+    pub shared_main: Option<String>,
+    pub synced_shared: Option<String>,
+}
+
+pub struct TrunkSnapshotInput<'a> {
+    pub remote_name: &'a str,
+    pub local_main: &'a str,
+    pub shared_main: Option<&'a str>,
+    pub state: Option<&'a State>,
+    pub self_manifest: Option<&'a Manifest>,
+    pub last_round: Option<&'a LastRound>,
+    pub round_busy: bool,
+}
+
 /// 调用 `advance`（`shared: true`）的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvanceOutcome {
@@ -130,6 +153,11 @@ pub fn relation(repo: &Repo, local_main: &str, shared_main: Option<&str>) -> Res
 /// 1. `state.json` 里记下的；
 /// 2. 丢了则从远端本机现状单抄本取；
 /// 3. 也没有则回退到两边 `merge-base`（此时认不出强推改写）。
+/// Resolve only the durable `synced_shared` fallback chain.
+///
+/// Prefer [`resolve_trunk_snapshot`] for callers that also need the shared
+/// main snapshot. This narrower entry remains public for existing plugin
+/// integrations.
 pub fn resolve_synced_shared(
     repo: &Repo,
     remote_name: &str,
@@ -148,6 +176,42 @@ pub fn resolve_synced_shared(
         return repo.merge_base(local_main, sm);
     }
     Ok(None)
+}
+
+/// Resolve the trunk snapshot used by both `round` and `status`.
+pub fn resolve_trunk_snapshot(
+    repo: &Repo,
+    input: &TrunkSnapshotInput<'_>,
+) -> Result<TrunkSnapshot> {
+    if input.round_busy
+        && let Some(last_round) = input
+            .last_round
+            .filter(|lr| lr.shared_main.is_some() || lr.synced_shared.is_some())
+    {
+        let synced_shared = last_round.synced_shared.clone().or_else(|| {
+            input
+                .state
+                .and_then(|state| state.synced_shared_for(input.remote_name))
+                .map(str::to_string)
+        });
+        return Ok(TrunkSnapshot {
+            shared_main: last_round.shared_main.clone(),
+            synced_shared,
+        });
+    }
+
+    let synced_shared = resolve_synced_shared(
+        repo,
+        input.remote_name,
+        input.state,
+        input.self_manifest,
+        input.local_main,
+        input.shared_main,
+    )?;
+    Ok(TrunkSnapshot {
+        shared_main: input.shared_main.map(str::to_string),
+        synced_shared,
+    })
 }
 
 /// 核对共有主干是否被强推改写（全包唯一实现，供 `prepare_step` 与 `status` 现算共用）：
@@ -234,14 +298,19 @@ pub fn prepare_step(
 ) -> Result<TrunkStep> {
     let main_info = input.main_info;
     let shared_main = input.shared_main;
-    let known_synced = resolve_synced_shared(
+    let snapshot = resolve_trunk_snapshot(
         repo,
-        input.remote_name,
-        Some(input.state),
-        input.self_manifest,
-        &main_info.main,
-        shared_main,
+        &TrunkSnapshotInput {
+            remote_name: input.remote_name,
+            local_main: &main_info.main,
+            shared_main,
+            state: Some(input.state),
+            self_manifest: input.self_manifest,
+            last_round: None,
+            round_busy: false,
+        },
     )?;
+    let known_synced = snapshot.synced_shared;
 
     // 1. 共有主干被改写核对：拉下来的共有主干必须是 synced_shared 的后代。
     if let Some(text) = check_remote_rewritten(

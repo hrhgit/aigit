@@ -25,7 +25,7 @@ use crate::error::{Error, Result, err};
 use crate::names::{Who, store_local_who};
 use crate::queue;
 use crate::request::{LockedOutcome, PostPassReply, expect};
-use crate::store::{MAIN, Store, failpoint, now};
+use crate::store::{MAIN, MainTransition, Store, failpoint, now};
 use serde_json::json;
 
 /// How often it starts over when an external ref move races `update_ref`.
@@ -71,7 +71,7 @@ pub(crate) fn prepare_shared(
     if from == to {
         return Ok(None);
     }
-    let verified = store.read_snapshot(|db| {
+    let verified = store.read_snapshot(|db| -> Result<Option<(String, Result<bool>)>> {
         if store.meta(crate::store::TRUNK_MAIN)?.as_deref() != Some(from.as_str())
             || crate::store::landings::trunk_position(db, to)?.is_some()
         {
@@ -144,7 +144,12 @@ pub(crate) fn advance(
             .require_moved(MAIN)?
         {
             failpoint("advance_ref");
-            let (after, news2) = store.record_main_for(ask.shared)?;
+            let transition = if ask.shared {
+                MainTransition::shared()
+            } else {
+                MainTransition::normal()
+            };
+            let (after, news2) = store.record_main_transition(transition)?;
             let from = std::mem::replace(cur_main, after);
             *main_moved |= news2;
             return Ok(LockedOutcome::PostPass(PostPassReply::Advance {

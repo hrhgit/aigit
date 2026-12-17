@@ -2,7 +2,7 @@
 //! (`CliDb`).
 //!
 //! Command- and stream-level lifecycle orchestration (`CenterSession` /
-//! `FinishOpts`) lives in [`crate::session`]; this module owns only the center
+//! `FinishMode`) lives in [`crate::session`]; this module owns only the center
 //! handle, request boundary, and CLI storage.
 mod cli_db;
 mod handle;

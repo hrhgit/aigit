@@ -38,6 +38,15 @@ pub struct Step5Outcome {
     pub new_synced_shared: Option<String>,
 }
 
+/// Result of the push preflight. No remote operation is performed by the
+/// `Empty` or `Deferred` branches. Keeping this boundary explicit makes the
+/// later add/replace/delete stages consume one accepted plan.
+enum PushPreparation {
+    Empty,
+    Deferred,
+    Ready { trunk_push: Option<TrunkPush> },
+}
+
 /// 执行三步推送（遵守 `pushInterval`，按上次“试推”时间算）。
 pub(crate) fn execute(
     ctx: &RoundCtx<'_>,
@@ -48,32 +57,63 @@ pub(crate) fn execute(
     st: &mut State,
     respect_push_interval: bool,
 ) -> Result<Step5Outcome> {
+    let preparation = prepare_push(ctx, &mut trunk_push, own_plan, st, respect_push_interval)?;
+    let PushPreparation::Ready { trunk_push } = preparation else {
+        return Ok(match preparation {
+            PushPreparation::Empty => Step5Outcome::default(),
+            PushPreparation::Deferred => Step5Outcome {
+                deferred: true,
+                ..Step5Outcome::default()
+            },
+            PushPreparation::Ready { .. } => unreachable!(),
+        });
+    };
+    execute_prepared(ctx, center, local_main, trunk_push, own_plan, st)
+}
+
+fn prepare_push(
+    ctx: &RoundCtx<'_>,
+    trunk_push: &mut Option<TrunkPush>,
+    own_plan: &OwnPlan,
+    st: &mut State,
+    respect_push_interval: bool,
+) -> Result<PushPreparation> {
     if trunk_push.is_none() || ctx.cfg.check.is_none() {
         st.check = None;
     }
     if trunk_push.is_none() && !own_plan.has_push() {
         st.push_deferred = false;
-        return Ok(Step5Outcome::default());
+        return Ok(PushPreparation::Empty);
     }
     if should_defer(ctx.cfg, st, respect_push_interval, ctx.started_at) {
         own_plan.advertise(ctx.repo)?;
         st.push_deferred = true;
-        return Ok(Step5Outcome {
-            deferred: true,
-            ..Step5Outcome::default()
-        });
+        return Ok(PushPreparation::Deferred);
     }
 
-    crate::check::prepare(ctx, st, &mut trunk_push)?;
+    crate::check::prepare(ctx, st, trunk_push)?;
     if trunk_push.is_none() && !own_plan.has_push() {
         st.push_deferred = false;
-        return Ok(Step5Outcome::default());
+        return Ok(PushPreparation::Empty);
     }
 
     // 只要真正准备发推送，就记下“上次试推时间”（哪怕被拒或失败，也防止常驻空转）。
     st.last_push_attempt_at = Some(now());
     st.push_deferred = false;
 
+    Ok(PushPreparation::Ready {
+        trunk_push: trunk_push.take(),
+    })
+}
+
+fn execute_prepared(
+    ctx: &RoundCtx<'_>,
+    center: &mut CenterConn,
+    local_main: &str,
+    trunk_push: Option<TrunkPush>,
+    own_plan: &OwnPlan,
+    st: &mut State,
+) -> Result<Step5Outcome> {
     let mut out = Step5Outcome::default();
 
     // 1. 加：主干（领先或合并提交）+ 本机新版本引用；合并提交推成后立即 advance 本机主干。

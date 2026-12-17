@@ -5,7 +5,7 @@
 //! (`landed`, `rejected`, `noop`, `canceled`) goes through this module so
 //! `outcome`, `reason`, `detail`, `ended`, `candidate`, `main_at`, verdicts,
 //! `refs/aigit/cand/<id>`, and events stay consistent.
-use super::{delete_cand_ref, verdicts};
+use super::verdicts;
 use crate::error::Result;
 use crate::store::{Store, column, event, now, one, row};
 use rusqlite::{Connection, params};
@@ -90,7 +90,7 @@ pub(crate) fn end_entry_in(db: &Connection, id: i64, end: End<'_>) -> Result<boo
 pub(crate) fn end_entry(store: &Store, id: i64, end: End<'_>) -> Result<bool> {
     let moved = store.write(|db| end_entry_in(db, id, end))?;
     if moved {
-        delete_cand_ref(store, id);
+        store.delete_candidate_ref(id);
     }
     Ok(moved)
 }

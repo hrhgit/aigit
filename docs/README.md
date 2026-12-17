@@ -8,6 +8,8 @@
 
 2026-12-14 推进中的[本机并行协作架构](plan-local/README.md)从工作目录、内核和插件三侧梳理职责：[实施计划书](plan-local/plan.md)列四批改造与验收条件，[目录独立追平](plan-local/follow/README.md)与[锁重设计](plan-local/locks/README.md)记录并发调度优化，[进展记录](plan-local/progress.md)跟踪四家宿主迁出、效率收口与待补的跨平台/真机验收。
 
+2026-12-16 的[前 7 条架构复核与整理记录](../worklog/2026/2026-12-16-architecture-review.md)说明了内核主干转移、CLI 会话、多机事实读取和同步轮边界的判断、改动与暂不处理项。第 8 条 native store 不在该记录的实施范围内。
+
 ## 内核：`core/`
 
 | 篇 | 讲什么 |

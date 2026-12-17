@@ -25,7 +25,7 @@ use aigit_core::git;
 use center::Center;
 use cli::{Cli, Cmd, PluginCmd, QueueCmd, has_json_flag};
 use serde_json::{Value, json};
-use session::{CenterSession, FinishOpts};
+use session::{CenterSession, FinishMode, PrepareMode};
 use std::ffi::OsString;
 use std::io::Read;
 use text::{
@@ -108,30 +108,35 @@ fn main() {
         Cmd::External(args) if has_json_flag(args.iter().skip(1).map(OsString::as_os_str))
     );
     let as_json = cli.json || requesting || ext_json;
-    let finish_opts = FinishOpts {
-        queue_run: matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run }),
-        handing_events: matches!(
-            cli.cmd,
-            Cmd::Plugin {
-                cmd: PluginCmd::Run
-            }
-        ),
-        is_hook: matches!(cli.cmd, Cmd::MainHook),
-        writing: matches!(
-            cli.cmd,
-            Cmd::Connect { .. }
-                | Cmd::Sync { .. }
-                | Cmd::Merge(_)
-                | Cmd::Land { .. }
-                | Cmd::Revert { .. }
-                | Cmd::New { .. }
-                | Cmd::Close { .. }
-                | Cmd::Abandon
-                | Cmd::Publish { .. }
-                | Cmd::Queue {
-                    cmd: QueueCmd::Retry { .. } | QueueCmd::Cancel { .. }
-                }
-        ),
+    let finish_mode = if matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run }) {
+        FinishMode::QueueRun
+    } else if matches!(
+        &cli.cmd,
+        Cmd::Plugin {
+            cmd: PluginCmd::Run
+        }
+    ) {
+        FinishMode::PluginRun
+    } else if matches!(cli.cmd, Cmd::MainHook) {
+        FinishMode::Hook
+    } else {
+        FinishMode::Normal {
+            writing: matches!(
+                cli.cmd,
+                Cmd::Connect { .. }
+                    | Cmd::Sync { .. }
+                    | Cmd::Merge(_)
+                    | Cmd::Land { .. }
+                    | Cmd::Revert { .. }
+                    | Cmd::New { .. }
+                    | Cmd::Close { .. }
+                    | Cmd::Abandon
+                    | Cmd::Publish { .. }
+                    | Cmd::Queue {
+                        cmd: QueueCmd::Retry { .. } | QueueCmd::Cancel { .. }
+                    }
+            ),
+        }
     };
     let is_abandon = matches!(cli.cmd, Cmd::Abandon);
     let recovering = matches!(
@@ -151,7 +156,7 @@ fn main() {
         && !skip_finish
         && let Some(mut session) = session
     {
-        session.finish(finish_opts);
+        session.finish(finish_mode);
     }
     std::process::exit(code);
 }
@@ -198,7 +203,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(value, text)
         }
         Cmd::Connect { path, name } => {
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let (value, text) = workdir::connect_command(center, &dir, path, name)?;
             out(value, text)
         }
@@ -208,14 +213,14 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         } => {
             // Never align, recover or start background work before or after
             // inspecting a specific journal, including a stale confirmation.
-            let center = session.open_for_request()?;
+            let center = session.open(PrepareMode::Request)?;
             let mut wd = WorkDir::open_readonly(center, &dir)?;
             let (value, text) = workdir::sync_recover(center, &mut wd, &code)?;
             out(value, text)
         }
         Cmd::Sync { describe: d, .. } | Cmd::Merge(d) => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let mut wd = WorkDir::open(center, &dir)?;
             let mut r = workdir::sync(center, &mut wd, markers, &desc)?;
             let main = r["main"].as_str().map(str::to_string);
@@ -237,7 +242,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             describe: d,
         } => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let mut wd = WorkDir::open(center, &dir)?;
             let mut res = workdir::land(center, &mut wd, message.as_deref(), !no_wait, &desc)?;
             drop(wd);
@@ -267,7 +272,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             message,
             no_wait,
         } => {
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let (value, code) = revert::run(
                 center,
                 &dir,
@@ -283,7 +288,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             no_plugins,
             all_reverted,
         } => {
-            let center = session.prepare_readonly()?;
+            let center = session.open(PrepareMode::Readonly)?;
             let r = workdir::status_command(center, &dir, no_plugins, all_reverted)?;
             let text = if cli.json {
                 String::new()
@@ -302,13 +307,13 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(r, text)
         }
         Cmd::New { title } => {
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let mut wd = WorkDir::open(center, &dir)?;
             let r = workdir::new_change(center, &mut wd, title.as_deref())?;
             out(r, "好，从现在起算另一个改动")
         }
         Cmd::Close { id } => {
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let mut wd = WorkDir::open(center, &dir).ok();
             let r = workdir::close(center, wd.as_mut(), id.as_deref())?;
             let text = format!("已关闭改动 {}", short(&r["change"]["id"]));
@@ -331,7 +336,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(r, text)
         }
         Cmd::Abandon => {
-            let center = session.prepare_for_abandon()?;
+            let center = session.open(PrepareMode::ForAbandon)?;
             let mut wd = WorkDir::open(center, &dir)?;
             let r = workdir::abandon(center, &mut wd)?;
             let backup = r["backup"].as_str().unwrap_or("").to_string();
@@ -351,7 +356,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         } => {
             let mut desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             desc.agent_on_change = agent_on_change;
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let mut wd = WorkDir::open(center, &dir)?;
             let mut r = workdir::publish_only(
                 center,
@@ -374,7 +379,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             kinds,
             exclude,
         } => {
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let ask_for = wait::EventsAsk {
                 since,
                 change,
@@ -389,7 +394,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(r, text)
         }
         Cmd::Ls { all } => {
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let req = if all {
                 json!({"op": "changes", "all": true})
             } else {
@@ -401,7 +406,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(r, text)
         }
         Cmd::Show { id } => {
-            let center = session.prepare()?;
+            let center = session.open(PrepareMode::Normal)?;
             let raw = center.ask(json!({
                 "op": "changes",
                 "ids": [id],
@@ -415,8 +420,9 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         Cmd::Queue { cmd } => {
             // `queue run` takes neither of its locks here: they are tried
             // phase by phase in `queue::run`, and none is held through
-            // `prepare()`, whose alignment may call a slow `followCommand`.
-            let (center, initial) = session.prepare_with_align()?;
+            // `open(PrepareMode::Normal)`, whose alignment may call a slow
+            // `followCommand`.
+            let (center, initial) = session.open_with_align()?;
             match cmd {
                 QueueCmd::Ls { all } => {
                     let raw = center.ask(json!({"op": "queue", "all": all}))?;
@@ -451,13 +457,13 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             }
         }
         Cmd::Dirs { status } => {
-            let center = session.prepare_readonly()?;
+            let center = session.open(PrepareMode::Readonly)?;
             let r = workdir::dirs(center, status)?;
             told(r, dirs_text)
         }
         Cmd::Plugin { cmd } => match cmd {
             PluginCmd::Ls => {
-                let center = session.prepare()?;
+                let center = session.open(PrepareMode::Normal)?;
                 let r = plugin::list(center)?;
                 told(r, plugin::list_text)
             }
@@ -466,7 +472,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                     let r = json!({"running": true, "told": {}});
                     return out(r, "已经有一个程序在送事件");
                 }
-                let center = session.prepare()?;
+                let center = session.open(PrepareMode::Normal)?;
                 let r = plugin::run(center)?;
                 let text = plugin::run_text(&r);
                 out(r, text)
@@ -494,7 +500,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
-            let center = session.open_for_request()?;
+            let center = session.open(PrepareMode::Request)?;
             out(request_cmd::answer(center, &req)?, "")
         }
         Cmd::MainHook => unreachable!("handled before nested check"),

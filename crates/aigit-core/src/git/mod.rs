@@ -95,7 +95,7 @@ pub struct Git {
     /// Structured tree-diff cache keyed by full `(a, b)` tree ids so `changed`
     /// and `added` avoid serializing/deserializing strings on miss or hit.
     diffs: Arc<Mutex<DiffCache>>,
-    /// Per-request trunk history caches so `advance` + `record_main` and
+    /// Per-request trunk history caches so `advance` + `record_main_transition` and
     /// `effective_base` / `conflict::refresh` do not repeat walks (R-28, R-38).
     history_cache: Arc<Mutex<HistoryCache>>,
     /// The git library's view of the same repository. A command asks dozens

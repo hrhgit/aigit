@@ -4,7 +4,7 @@
 //! that forwards requests, a batch of reads) starts one aigit for all of
 //! them. Still no service: it ends when its input does.
 use crate::center::Center;
-use crate::session::{CenterSession, FinishOpts};
+use crate::session::{CenterSession, FinishMode, PrepareMode};
 use crate::workdir::tell_gone;
 use aigit_core::error::{Error, Result};
 use aigit_core::request;
@@ -72,7 +72,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
             Err(e) => (Err(e), false),
             Ok(req) => {
                 let r = session
-                    .open_for_request()
+                    .open(PrepareMode::Request)
                     .and_then(|center| answer(center, &req));
                 (r, true)
             }
@@ -89,7 +89,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
         // this request already did, then stop.
         let broken = writeln!(out, "{value}").and_then(|_| out.flush()).is_err();
         if ran_request {
-            session.finish(FinishOpts::default());
+            session.finish(FinishMode::normal());
             session.done();
         }
         if broken {
@@ -102,7 +102,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
 mod tests {
     use super::*;
     use crate::center;
-    use crate::session::{CenterSession, FinishOpts};
+    use crate::session::{CenterSession, FinishMode, PrepareMode};
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
@@ -168,11 +168,11 @@ mod tests {
 
         let mut session = CenterSession::new(repo.dir.clone(), false);
         let err = session
-            .open_for_request()
+            .open(PrepareMode::Request)
             .err()
             .expect("uninitialized center must fail");
         assert_eq!(err.code, "not_initialized");
-        session.finish(FinishOpts::default());
+        session.finish(FinishMode::normal());
         assert!(!center::is_initialized(&common));
     }
 
@@ -199,12 +199,12 @@ mod tests {
         assert_eq!(wrapped["protocol"], json!(request::PROTOCOL));
         let machine1 = direct["machine"].as_str().unwrap().to_string();
 
-        // Subsequent open_for_request reuses the existing center while DB identity matches.
-        let reused = session.open_for_request().unwrap();
+        // Subsequent request-mode opens reuse the existing center while DB identity matches.
+        let reused = session.open(PrepareMode::Request).unwrap();
         assert_eq!(center::kernel_db_identity(reused), Some(id1));
         let data_dir = reused.dir.clone();
 
-        // Rebuild center while session still holds the old handle; next open_for_request reopens.
+        // Rebuild center while session still holds the old handle; next request-mode open reopens.
         fs::remove_dir_all(&data_dir).unwrap();
         let fresh = Center::init(&common, &repo.dir, Some("main")).unwrap();
         let machine2 = fresh.ask(json!({"op": "main", "on_disk": true})).unwrap()["machine"]
@@ -214,17 +214,13 @@ mod tests {
         assert_ne!(machine2, machine1);
         drop(fresh);
 
-        let reopened = session.open_for_request().unwrap();
+        let reopened = session.open(PrepareMode::Request).unwrap();
         let seen = reopened
             .ask(json!({"op": "main", "on_disk": true}))
             .unwrap();
         assert_eq!(seen["machine"].as_str(), Some(machine2.as_str()));
 
-        session.finish(FinishOpts {
-            queue_run: true,
-            handing_events: true,
-            ..FinishOpts::default()
-        });
+        session.finish(FinishMode::QueueRun);
         session.done();
     }
 }

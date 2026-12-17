@@ -336,11 +336,3 @@ pub(crate) fn list(store: &Store, all: bool, entry_id: Option<i64>) -> Result<Va
         Ok(json!({"entries": entries}))
     })
 }
-
-/// Delete `refs/aigit/cand/<id>` if it exists (no git spawn when absent under `gix`).
-pub(crate) fn delete_cand_ref(store: &Store, id: i64) {
-    let name = format!("refs/aigit/cand/{id}");
-    if store.git.has_ref(&name).unwrap_or(true) {
-        store.git.delete_ref(&name);
-    }
-}
