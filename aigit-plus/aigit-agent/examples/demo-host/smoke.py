@@ -118,13 +118,13 @@ def step_init_and_setup(bin_dir: Path, adapter: Path, root: Path, repo: Path, ho
 
     aigit = str(bin_dir / "aigit")
     # 1. Dry-run (read-only)
-    dry = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--dry-run", "--json"], repo, env)
+    dry = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--project", "--dry-run", "--json"], repo, env)
     check(dry.get("ok") is True, f"setup --dry-run 未成功：{dry}")
     check(not (repo / ".demo-host" / "aigit-agent.json").exists(), "setup --dry-run 不应写入 .demo-host/aigit-agent.json")
     check(not (home / ".demo-host").exists(), "setup --dry-run 不应写入隔离 HOME")
 
     # 2. First install
-    ins1 = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--json"], repo, env)
+    ins1 = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--project", "--json"], repo, env)
     check(ins1.get("ok") is True, f"首次 setup 失败：{ins1}")
     cfg_path = repo / ".demo-host" / "aigit-agent.json"
     check(cfg_path.is_file(), "首次 setup 后缺少 .demo-host/aigit-agent.json（当前二进制可能尚未集成 host setup）")
@@ -135,12 +135,12 @@ def step_init_and_setup(bin_dir: Path, adapter: Path, root: Path, repo: Path, ho
 
     # 3. Second install (idempotent)
     mtime = cfg_path.stat().st_mtime_ns
-    ins2 = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--json"], repo, env)
+    ins2 = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--project", "--json"], repo, env)
     check(ins2.get("ok") is True and ins2.get("changed") is False, f"二次 setup 应幂等无改动：{ins2}")
     check(cfg_path.stat().st_mtime_ns == mtime, "二次 setup 不应重写未变化的 .demo-host/aigit-agent.json")
 
     # 4. Check
-    chk = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--check", "--json"], repo, env)
+    chk = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--project", "--check", "--json"], repo, env)
     check(chk.get("ok") is True, f"setup --check 失败：{chk}")
 
     # 5. Connect workdir wt1 and ensure demo hook is installed there too
@@ -152,7 +152,7 @@ def step_init_and_setup(bin_dir: Path, adapter: Path, root: Path, repo: Path, ho
     while not (wt1 / ".demo-host" / "aigit-agent.json").is_file():
         check(time.monotonic() < deadline, "dir_connected 未给 wt1 安装 .demo-host/aigit-agent.json")
         time.sleep(0.03)
-    chk2 = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--check", "--json"], repo, env)
+    chk2 = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--project", "--check", "--json"], repo, env)
     check(chk2.get("ok") is True, f"接入 wt1 后 setup --check 失败：{chk2}")
     return wt1
 
@@ -365,19 +365,19 @@ def verify_same_path_recreated_protection(aigit: str, repo: Path, wt1: Path, cfg
     cfg.write_bytes(cfg_bytes)
 
     for extra in (["--check"], ["--dry-run"]):
-        r = run([aigit, "-C", str(wt1), "setup", "--host", "demo", *extra, "--json"], wt1, env, ok=False)
+        r = run([aigit, "-C", str(wt1), "setup", "--host", "demo", "--project", *extra, "--json"], wt1, env, ok=False)
         check(r.returncode != 0, f"同路径重建预置同内容配置在 {extra} 下必须报错拒绝：{r.stdout}")
         check(not (wt1_gd / "aigit-agent-demo-owned.json").exists(), f"{extra} 不得写入归属证据")
         check(cfg.read_bytes() == cfg_bytes, f"{extra} 不得改动预置配置")
 
-    rm = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--remove", "--json"], wt1, env)
+    rm = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--project", "--remove", "--json"], wt1, env)
     check(rm.get("ok") is True, f"含无证据预置文件时单家移除不应阻塞：{rm}")
     check(cfg.is_file() and cfg.read_bytes() == cfg_bytes, "移除不得误删同路径重建工作树里的预置同内容配置")
 
     cfg.unlink()
-    reins = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--json"], wt1, env)
+    reins = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--project", "--json"], wt1, env)
     check(reins.get("ok") is True and (wt1_gd / "aigit-agent-demo-owned.json").is_file(), f"清理后重装应成功写回证据：{reins}")
-    rerm = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--remove", "--json"], wt1, env)
+    rerm = run_json([aigit, "-C", str(wt1), "setup", "--host", "demo", "--project", "--remove", "--json"], wt1, env)
     check(rerm.get("ok") is True and not cfg.exists() and not (wt1_gd / "aigit-agent-demo-owned.json").exists(), f"重装后移除应清理配置与证据：{rerm}")
 
 
@@ -396,7 +396,7 @@ def step_remove_single_host(bin_dir: Path, adapter: Path, repo: Path, wt1: Path,
     other_host = wt1 / ".claude" / "user-keep.json"
     other_host.write_text('{"keep":true}\n', encoding="utf-8")
 
-    single = [aigit, "-C", str(repo), "setup", "--host", "demo", "--remove", "--json"]
+    single = [aigit, "-C", str(repo), "setup", "--host", "demo", "--project", "--remove", "--json"]
     rplan = run_json([*single, "--dry-run"], repo, env)
     check(rplan.get("ok") is True, f"单家移除预演失败：{rplan}")
     check((repo / ".demo-host" / "aigit-agent.json").is_file(), "预演不得提前删除文件")
@@ -418,7 +418,7 @@ def step_remove_single_host(bin_dir: Path, adapter: Path, repo: Path, wt1: Path,
     check(reg == str(adapter), f"移除单家宿主不应改用户的 host.demo.path 登记：{reg}")
 
     # Full setup --remove also succeeds cleanly without touching user registration or isolated HOME.
-    full_rm = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--remove", "--json"], repo, env)
+    full_rm = run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--project", "--remove", "--json"], repo, env)
     check(full_rm.get("ok") is True, f"setup --remove 失败：{full_rm}")
     reg2 = run(["git", "config", "--local", "--get", "aigit-agent.host.demo.path"], repo, env).stdout.strip()
     check(reg2 == str(adapter), f"setup --remove 不应改用户的 host.demo.path 登记：{reg2}")

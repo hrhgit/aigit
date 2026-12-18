@@ -120,7 +120,7 @@ pub(super) fn execute(request: &Request, package: &Package) -> Result<Report, Se
     let installed = state.is_installed();
     if request.dirs.is_empty() && request.op == Op::Check && !installed {
         return Err(SetupError::preflight(
-            "agy 尚未在用户全局接入，请使用 --global 安装",
+            "agy 尚未在用户全局接入，请运行 aigit setup --host agy",
         ));
     }
     let note = match state {

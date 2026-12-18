@@ -25,7 +25,7 @@ mkdir -p "$(dirname "$log")"
 printf '%s|%s\n' "$op" "$scope" >> "$log"
 
 if [ "$scope" = "project" ] && [ "@ALLOW_PROJECT@" != "true" ]; then
-  printf '{"version":1,"id":"%s","ok":false,"message":"%s 仅支持 global 范围，请加 --global","items":[],"scopes":@SCOPES@,"wake":{"can_wake":false,"checks_idle":false}}\n' "$id" "$id"
+  printf '{"version":1,"id":"%s","ok":false,"message":"%s 仅支持用户全局范围，请去掉 --project","items":[],"scopes":@SCOPES@,"wake":{"can_wake":false,"checks_idle":false}}\n' "$id" "$id"
   exit 1
 fi
 if [ "$scope" = "global" ] && [ "@ALLOW_GLOBAL@" != "true" ]; then

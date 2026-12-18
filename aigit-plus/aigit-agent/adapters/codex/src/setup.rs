@@ -42,7 +42,7 @@ fn execute(request: &Request) -> Result<Report, SetupError> {
     let installed = state == State::Installed;
     if request.dirs.is_empty() && request.op == Op::Check && !installed {
         return Err(SetupError::preflight(
-            "Codex 尚未接入，请使用 --global 安装",
+            "Codex 尚未接入，请运行 aigit setup --host codex",
         ));
     }
     let note = match state {

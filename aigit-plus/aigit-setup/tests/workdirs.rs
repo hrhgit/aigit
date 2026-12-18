@@ -366,11 +366,11 @@ fn host_summary_and_unconfigured_test_notice_in_setup_and_check() {
     let fail = env.repo.root.join("no-fail.txt");
     write_fake_claude_with_fail_marker(&env, &claude_log, &fail);
 
-    // 1. 默认 local（含 agent 与 test），未配 aigit-test.cmd，本机有 claude+codex、无 agy+dsh。
+    // 1. 项目范围（含 agent 与 test），未配 aigit-test.cmd，本机有 claude+codex、无 agy+dsh。
     let r = env.setup_plain(&env.repo.repo, &[]);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert!(r.out.contains("宿主汇总：已接上 claude"), "{}", r.out);
-    assert!(r.out.contains("需 --global 才能接：codex"), "{}", r.out);
+    assert!(r.out.contains("只支持用户全局：codex"), "{}", r.out);
     assert!(r.out.contains("本机未找到：agy、dsh"), "{}", r.out);
     assert!(
         r.out.contains("落地后不会跑测试") && r.out.contains("aigit-test.cmd"),
@@ -382,7 +382,7 @@ fn host_summary_and_unconfigured_test_notice_in_setup_and_check() {
     let chk = env.setup_plain(&env.repo.repo, &["--check"]);
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     assert!(chk.out.contains("宿主汇总：已接上 claude"), "{}", chk.out);
-    assert!(chk.out.contains("需 --global 才能接：codex"), "{}", chk.out);
+    assert!(chk.out.contains("只支持用户全局：codex"), "{}", chk.out);
     assert!(chk.out.contains("本机未找到：agy、dsh"), "{}", chk.out);
     assert!(
         chk.out.contains("落地后不会跑测试") && chk.out.contains("aigit-test.cmd"),
@@ -501,7 +501,7 @@ exit 1
 "#,
     );
 
-    // 1. 先按默认项目级装好，再补跑 --global，最后 --remove --global：项目级和全局都清干净，git status 空。
+    // 1. 先按项目范围装好，再补跑 --global，最后 --remove --global：项目级和全局都清干净，git status 空。
     assert_eq!(env.setup(&["--only", "agent"]).code, 0);
     assert_eq!(env.setup(&["--only", "agent", "--global"]).code, 0);
     let rm = env.setup(&["--remove", "--global"]);

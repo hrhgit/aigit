@@ -133,7 +133,10 @@ fn handle_empty_dirs(request: &Request, global_installed: bool) -> Result<Report
             notices: Vec::new(),
         });
     }
-    Err("裸仓库没有工作目录，无法安装项目级 agy 插件；请加 --global 或 --skip agent".into())
+    Err(
+        "裸仓库没有工作目录，无法安装项目级 agy 插件；请使用默认的用户全局范围，或 --skip agent"
+            .into(),
+    )
 }
 
 fn inspect_all(

@@ -19,11 +19,11 @@
 
 ```bash
 aigit setup --dry-run
-# 默认项目范围，写入 .claude/settings.json
+# 默认用户全局范围，写入 ~/.claude/settings.json
 aigit setup
 
-# 或装到用户全局（--scope user，写入 ~/.claude/settings.json）
-aigit setup --global
+# 只装在本仓库（--scope project，写入 .claude/settings.json）
+aigit setup --project
 ```
 
 仓库已经装好底座时，可用 `aigit setup --host claude` 单独接入 Claude。全局范围的原生插件由各仓库共用，每个仓库仍需单独登记宿主。请勿再手工添加第二套 hook。
@@ -36,7 +36,7 @@ aigit setup --host claude --check --json
 claude plugin details aigit-agent@aigit
 ```
 
-使用全局范围时给检查命令加 `--global`。在 Claude 的 `/hooks` 或插件详情中核对全部十个事件，每个事件应只有一条 aigit 命令，指向登记的 `aigit-agent-claude hook <事件>`。`aigit-agent hosts --json` 只列底座内置入口。
+默认就是用户全局范围，检查命令无需加 `--global`。只查本仓库时加 `--project`。在 Claude 的 `/hooks` 或插件详情中核对全部十个事件，每个事件应只有一条 aigit 命令，指向登记的 `aigit-agent-claude hook <事件>`。`aigit-agent hosts --json` 只列底座内置入口。
 
 如果检查报告市场来源不符、缓存过期或重复入口，先核对本地市场和客户端缓存，更新插件并重开会话，再复查。底座不转发已撤销的命令。
 
@@ -47,7 +47,7 @@ aigit setup --remove --host claude --dry-run
 aigit setup --remove --host claude
 ```
 
-用户范围卸载时加 `--global`。卸载后会保留仓库登记。确认不再使用这个程序时，可运行 `git config --local --unset-all aigit-agent.host.claude.path`。
+默认卸载用户全局接入。只卸载本仓库的项目接入时加 `--project`。卸载后会保留仓库登记。确认不再使用这个程序时，可运行 `git config --local --unset-all aigit-agent.host.claude.path`。
 
 ## 闲着时叫醒
 

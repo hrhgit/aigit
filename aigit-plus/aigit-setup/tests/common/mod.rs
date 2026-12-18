@@ -184,23 +184,53 @@ impl Env {
         self.repo.root.join("codex.log")
     }
 
-    /// 运行 `aigit --json setup <args…>`。
+    /// 运行项目范围的 `aigit --json setup <args…>`。
+    ///
+    /// 这里保留项目范围是为了让已有场景继续验证它们原本关注的目录文件。
+    /// 真正的默认范围由 `setup_default` 覆盖。
     pub fn setup_in(&self, dir: &Path, args: &[&str]) -> RunOut {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push("setup");
+        if !args
+            .iter()
+            .any(|arg| matches!(*arg, "--global" | "--project"))
+            && !matches!(args.first(), Some(&"status" | &"on-event"))
+        {
+            full.push("--project");
+        }
+        full.extend_from_slice(args);
+        self.repo.aigit_raw(dir, &full, &[], None)
+    }
+
+    /// 在 `self.repo.repo` 运行项目范围的 `aigit --json setup <args…>`。
+    pub fn setup(&self, args: &[&str]) -> RunOut {
+        self.setup_in(&self.repo.repo, args)
+    }
+
+    /// 运行不带范围参数的真实默认 `aigit --json setup <args…>`。
+    pub fn setup_default_in(&self, dir: &Path, args: &[&str]) -> RunOut {
         let mut full = Vec::with_capacity(args.len() + 1);
         full.push("setup");
         full.extend_from_slice(args);
         self.repo.aigit_raw(dir, &full, &[], None)
     }
 
-    /// 在 `self.repo.repo` 运行 `aigit --json setup <args…>`。
-    pub fn setup(&self, args: &[&str]) -> RunOut {
-        self.setup_in(&self.repo.repo, args)
+    /// 在 `self.repo.repo` 运行不带范围参数的真实默认 `aigit --json setup <args…>`。
+    pub fn setup_default(&self, args: &[&str]) -> RunOut {
+        self.setup_default_in(&self.repo.repo, args)
     }
 
-    /// 运行给人看的 `aigit setup <args…>`（不加 `--json`）。
+    /// 运行给人看的项目范围 `aigit setup <args…>`（不加 `--json`）。
     pub fn setup_plain(&self, dir: &Path, args: &[&str]) -> RunOut {
         let mut full = Vec::with_capacity(args.len() + 1);
         full.push("setup");
+        if !args
+            .iter()
+            .any(|arg| matches!(*arg, "--global" | "--project"))
+            && !matches!(args.first(), Some(&"status" | &"on-event"))
+        {
+            full.push("--project");
+        }
         full.extend_from_slice(args);
         self.repo.aigit_plain(dir, &full, &[], None)
     }

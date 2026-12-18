@@ -82,10 +82,10 @@
 
 | 宿主 | 安装与启用方式 |
 |---|---|
-| Claude Code | `aigit setup`（项目级）或 `--global`（用户级）；市场名 `aigit`，包名 `aigit-agent`。无逐条 hook 信任步骤 |
-| Codex | `aigit setup --global`（仅支持 `$CODEX_HOME` 全局）；装后 8 条 hook 默认 `untrusted`，需在 `/hooks` 信任或用 `--dangerously-bypass-hook-trust` |
-| agy | `aigit setup`（或 `--host agy`，经 `aigit-agent-agy` 渲染绝对路径并写入 `.agents/plugins/aigit-agent/`）或 `--global`（`agy plugin install`）。无单独 hook 信任步骤 |
-| dsh | `aigit setup --global`（或 `--global --host dsh`，经 `aigit-agent-dsh` 按 `aigit-setup.dshProfiles` 装入，默认 `headless,web`，仅支持全局；已全局安装时项目级 `aigit setup` 补登记）；桌面端 `desktop` profile 由桌面应用管理 |
+| Claude Code | `aigit setup`（用户级）或 `--project`（本仓库）；市场名 `aigit`，包名 `aigit-agent`。无逐条 hook 信任步骤 |
+| Codex | `aigit setup`（仅支持 `$CODEX_HOME` 全局，也可写 `--global`）；装后 8 条 hook 默认 `untrusted`，需在 `/hooks` 信任或用 `--dangerously-bypass-hook-trust` |
+| agy | `aigit setup`（用户级）或 `--project`（经 `aigit-agent-agy` 渲染绝对路径并写入 `.agents/plugins/aigit-agent/`）。无单独 hook 信任步骤 |
+| dsh | `aigit setup`（或 `--global --host dsh`，经 `aigit-agent-dsh` 按 `aigit-setup.dshProfiles` 装入，默认 `headless,web`，仅支持全局）；桌面端 `desktop` profile 由桌面应用管理 |
 
 ## 前端支持
 

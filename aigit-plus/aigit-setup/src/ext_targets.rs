@@ -13,7 +13,7 @@ pub(crate) fn global_only(id: &str) -> bool {
 }
 
 pub(crate) fn global_hint(id: &str) -> String {
-    format!("仅支持用户全局安装，如需接入请运行 aigit setup --global --host {id}")
+    format!("仅支持用户全局安装，如需接入请运行 aigit setup --host {id}")
 }
 
 /// 已有登记（含坏登记）始终交给底座按原路径核对。预演和登记共用一次选定的候选路径。

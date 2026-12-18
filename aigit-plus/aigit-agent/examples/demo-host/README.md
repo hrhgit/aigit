@@ -28,17 +28,17 @@ git -C /tmp/my-repo config --local aigit-agent.host.demo.path /abs/path/to/aigit
 登记后即可通过 `aigit setup` 预演、安装、检查和移除（所有演示务必在临时仓库与隔离 `HOME` 中进行）：
 
 ```sh
-aigit -C /tmp/my-repo setup --only agent --dry-run   # 只读预演，不写任何文件
-aigit -C /tmp/my-repo setup --only agent             # 首次安装 .demo-host/aigit-agent.json
-aigit -C /tmp/my-repo setup --only agent             # 二次安装幂等（changed=false）
-aigit -C /tmp/my-repo setup --only agent --check     # 只读检查配置完整性
-aigit -C /tmp/my-repo setup --only agent --remove    # 卸载（不改用户的 host.demo.path 登记）
+aigit -C /tmp/my-repo setup --only agent --project --dry-run   # 只读预演，不写任何文件
+aigit -C /tmp/my-repo setup --only agent --project             # 首次安装 .demo-host/aigit-agent.json
+aigit -C /tmp/my-repo setup --only agent --project             # 二次安装幂等（changed=false）
+aigit -C /tmp/my-repo setup --only agent --project --check     # 只读检查配置完整性
+aigit -C /tmp/my-repo setup --only agent --project --remove    # 卸载（不改用户的 host.demo.path 登记）
 ```
 
 仅移除 `demo` 单家（保留仓库级 `aigit-agent` 登记与其他宿主）：
 
 ```sh
-aigit -C /tmp/my-repo setup --host demo --remove
+aigit -C /tmp/my-repo setup --host demo --project --remove
 ```
 
 ### 文件归属、独立证据与私密配置保护

@@ -35,7 +35,7 @@
 三件互不相干的事，一件一轮：
 
 - **主干只往前加。** 主干现在有四种退法：撤回一次落地、退回到某个提交、在 `main` 分支上用 git `reset`/`--amend`/`rebase`、多机用的非快进挪动（`advance` 的 `rewind`）。前两种是在主干上加一个撤回提交，历史不改，留着。后两种改写历史：在 `main` 上改写以后不再让主干跟着退，要退用 `aigit revert`。能删的是记“被退掉的落地”的那一块（`dropped.rs` 356 行、一张表）和核对主干时应付改写的代码。
-- **删兼容旧格式的代码。** 内核 `store/compat.rs` 和它的测试 749 行，命令行 `compat.rs` 105 行。注明的删除条件是提一次数据目录的格式号（`FORMAT`）。提之前先定现有的中心怎么过去。
+- **删兼容旧格式的代码。** 内核 `store/compat.rs` 和它的测试 749 行，命令行 `compat.rs` 105 行。删除条件是提高数据目录的格式号（`FORMAT`）。旧中心直接删除后按发布说明重建，不做数据迁移。
 - **请求并少。** 读改动的四个（`status`、`show`、`changes`、`latest`）并成一个，读队列的两个（`queue`、`entry`）并成一个，差别用参数。带条件的写五种写法（`publish` 的 `previous`、`close` 的 `unless_queued`、`revert` 的 `upto`、`cancel` 的 `if_request`、`advance` 的 `base`）并成一种。旧名字留一阵当别名，调用的都改完再删。
 
 ### 第 3 步：画线

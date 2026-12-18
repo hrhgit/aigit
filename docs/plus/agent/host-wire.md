@@ -17,9 +17,9 @@
 git -C "$REPO" config --local aigit-agent.host.demo.path /abs/path/to/aigit-agent-demo
 ```
 
-- **宿主名**匹配 `[a-z][a-z0-9-]{0,47}`，不再保留任何内置宿主名。底座已移除原生 `aigit-agent hook` 命令（旧调用提示已迁入宿主适配器并以 `2` 退出）；`aigit-agent hosts --json` 列出四家随包宿主名，`aigit-agent hosts --emit-matchers` 从同目录随包适配程序的 `metadata` 子命令读取过滤规则。四家随包宿主（`claude`、`codex`、`agy`、`dsh`）均通过 `aigit-agent.host.<id>.path` 登记。检查单家可用 `aigit setup --host claude --check`、`aigit setup --host agy --check`、`aigit setup --global --host codex --check` 或 `aigit setup --global --host dsh --check`。
+- **宿主名**匹配 `[a-z][a-z0-9-]{0,47}`，不再保留任何内置宿主名。底座已移除原生 `aigit-agent hook` 命令（旧调用提示已迁入宿主适配器并以 `2` 退出）；`aigit-agent hosts --json` 列出四家随包宿主名，`aigit-agent hosts --emit-matchers` 从同目录随包适配程序的 `metadata` 子命令读取过滤规则。四家随包宿主（`claude`、`codex`、`agy`、`dsh`）均通过 `aigit-agent.host.<id>.path` 登记。检查单家默认用 `aigit setup --host <id> --check`，只查项目范围时加 `--project`。
 - **路径约束**：单宿主只允许一个值，须为 UTF-8、存在的常规可执行文件绝对路径；重复、缺失、目录或不可执行均报错。
-- **装卸与接入**：首次建中心并接入用 `aigit -C "$REPO" setup --only agent`；仅操作单家（不动中心、插件与其他宿主）用 `aigit -C "$REPO" setup --host demo [--dry-run|--check|--remove] [--global]`；`aigit connect` 新接目录时自动对该目录批量 `install`。
+- **装卸与接入**：首次建中心并接入用 `aigit -C "$REPO" setup --only agent`，默认使用用户全局范围；仅操作单家（不动中心、插件与其他宿主）用 `aigit -C "$REPO" setup --host <id> [--dry-run|--check|--remove] [--project|--global]`；`aigit connect` 新接目录时自动对该目录批量 `install`。
 - **适配器 `setup` 子命令**：底座以仓库为工作目录直接启动 `<program> setup`（无额外参数），stdin 一行 JSON + EOF，stdout 一行 JSON，限时 **5 秒**（超时杀进程组），帧上限 **4 MiB**。执行 `install`/`remove` 时底座先取宿主锁并复核登记路径，经只读 `plan`/`remove_plan` 预演通过后执行目标操作，返回后复核 `scopes`、`wake`（`can_wake` 与 `checks_idle` 均须显式布尔值）与每目录 `installed`。明细见 [host-setup.md](host-setup.md)。
 - **归属与彻底撤除**：原生 hook 须按原样写入请求里的 `program` 绝对路径；原生文件保护与 `info/exclude` 归适配器自管。装卸保留登记键；彻底移除须先 `--remove` 成功，再执行 `git -C "$REPO" config --local --unset-all aigit-agent.host.demo.path`。
 
@@ -105,10 +105,10 @@ aigit-agent host hook <id> <已登记的绝对路径>
 ```sh
 # 1) 登记、建中心并接入工作目录（connect 触发异步 dir_connected 补装；--host 可同步对齐单家）
 git -C "$REPO" config --local aigit-agent.host.demo.path "$ADAPTER"
-aigit -C "$REPO" setup --only agent --json
+aigit -C "$REPO" setup --project --only agent --json
 aigit -C "$REPO" connect "$WT"
-aigit -C "$REPO" setup --host demo --json
-aigit -C "$REPO" setup --host demo --check --json
+aigit -C "$REPO" setup --project --host demo --json
+aigit -C "$REPO" setup --project --host demo --check --json
 
 # 2) 正向 session_start（最小合法帧；仅开场提醒时 ack=false）
 printf '{"version":1,"event":{"host":"demo","moment":"session_start","session":"s1"},"replies":{"context":true},"wake":{"can_wake":true,"checks_idle":true},"wake_witness":{"kind":"address","address":"%s"}}\n' "$INBOX" \

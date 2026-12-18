@@ -7,7 +7,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit-setup`（作为 `aigit setup` 运行）把这些步骤收成一条幂等、遇错即停、可预览、
 可检查、可卸载的命令。它只经命令和 JSON 与 `aigit`、各插件来往，不依赖内核或别的插件代码。
 
-遇到不支持的中心格式，`--check` 在 `center.error` 报 `format`。普通 `setup`、预演和不带 `--purge` 的 `--remove` 都在写入前停止并保留原目录；显式运行 `aigit setup --remove --purge` 可就地清除旧中心数据、钩子与插件登记后再建中心，或在独立克隆里运行 `aigit setup`（见[升级与退回](../release.md)）。
+遇到不支持的中心格式，`--check` 在 `center.error` 报 `format`。普通 `setup`、预演和不带 `--purge` 的 `--remove` 都在写入前停止并保留原目录。切换到新版时，运行 `aigit setup --remove --purge` 直接清除旧中心数据、钩子与插件登记，再运行新版 `aigit setup` 重建。Git 工作树和用户文件会保留，旧中心状态不迁移（见[升级与退回](../release.md)）。
 
 已有中心升级程序后，`aigit setup --dry-run` 和 `--check` 均零写入核对共用 `post-commit` 钩子（不触发主干对齐）。`aigit init` 与 `aigit setup` 在钩子中保留稳定软链路径（如 `current/bin/aigit`），补装缺失钩子、更新过期脚本和执行权限；用户原有钩子保留并串联，串联记录损坏时停止并说明原因，另设 `core.hooksPath` 的仓库跳过（`--check` 记为 `skipped` 且通过）。
 
@@ -55,37 +55,37 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 实装登记 `aigit-agent.host.claude.path`。已安装底座的仓库可用 `aigit setup --host claude`
 单独接入，再用 `aigit setup --host claude --check` 核对。详见[Claude Code 安装说明](../../aigit-plus/aigit-agent/hosts/claude/README.md)。
 
-发现 `codex` 后，`aigit setup --global --host codex` 通过 `aigit-agent-codex` 安装用户级市场和插件。已全局安装时，在别的仓库运行项目级 `aigit setup` 即可核对并补登记。全局安装后须在 Codex 审阅和信任八个 hook。详见[Codex 安装说明](../../aigit-plus/aigit-agent/hosts/codex/README.md)。
+发现 `codex` 后，默认的 `aigit setup` 通过 `aigit-agent-codex` 安装用户级市场和插件。Codex 只支持用户全局安装。`aigit setup --project` 只核对现有安装，已装好时补上仓库登记。全局安装后须在 Codex 审阅和信任八个 hook。详见[Codex 安装说明](../../aigit-plus/aigit-agent/hosts/codex/README.md)。
 
 发现 `agy` 后，安装程序选择同目录的 `aigit-agent-agy`，实装登记 `aigit-agent.host.agy.path` 并按登记路径渲染五条 hook 命令（支持项目级与 `--global`），见[Antigravity 安装说明](../../aigit-plus/aigit-agent/hosts/agy/README.md)。
 
-发现 `dsh` 后，`aigit setup --global --host dsh`（或 `aigit setup --global`）选择同目录的 `aigit-agent-dsh`，登记 `aigit-agent.host.dsh.path` 并按 `aigit-setup.dshProfiles`（默认 `headless,web`）安装 profile bundle（按 `AIGIT_AGENT_DSH_PACKAGE`、程序同级 `../hosts/dsh`、源码 `hosts/dsh` 顺序找包）。已全局安装时，在别的仓库运行项目级 `aigit setup` 即可只读核对并补登记，见[DSH 安装说明](../../aigit-plus/aigit-agent/hosts/dsh/README.md)与[dsh 适配器说明](agent/hosts/dsh/README.md)。
+发现 `dsh` 后，默认的 `aigit setup`（只装这一家用 `aigit setup --host dsh`）选择同目录的 `aigit-agent-dsh`，登记 `aigit-agent.host.dsh.path` 并按 `aigit-setup.dshProfiles`（默认 `headless,web`）安装 profile bundle（按 `AIGIT_AGENT_DSH_PACKAGE`、程序同级 `../hosts/dsh`、源码 `hosts/dsh` 顺序找包）。dsh 只支持用户全局安装。`aigit setup --project` 只核对现有安装，已装好时补上仓库登记。详见[DSH 安装说明](../../aigit-plus/aigit-agent/hosts/dsh/README.md)与[dsh 适配器说明](agent/hosts/dsh/README.md)。
 
-四家随包宿主（Claude Code、Codex、Antigravity、`dsh`）与用户另行登记的额外宿主均不再走内置入口，统一由底座 `aigit-agent host setup` 批量接入（找不到同目录随包程序时报 `host_package_not_found`），见[额外宿主](setup-extra-hosts.md)。**默认只启用本仓库的 hook**。Claude Code 还可能在用户目录登记本地市场。
+四家随包宿主（Claude Code、Codex、Antigravity、`dsh`）与用户另行登记的额外宿主均不再走内置入口，统一由底座 `aigit-agent host setup` 批量接入（找不到同目录随包程序时报 `host_package_not_found`），见[额外宿主](setup-extra-hosts.md)。**默认启用用户全局范围**。需要只在本仓库启用时使用 `--project`。Claude Code 还可能在用户目录登记本地市场。
 
 `--check --json` 的 `hosts[].scope` 沿用本次检查的判断。`active_scopes` 列出探测到的启用范围，可能包括 `project`、`local` 和 `global`。多目录检查时顶层取并集，各目录看 `dirs[].active_scopes`。没探测到启用范围时省略该字段。多个范围同时启用并不能证明客户端执行了几次 hook。
 
-Claude Code 在每个工作目录依次看 `.claude/settings.local.json`、`.claude/settings.json` 和用户配置。目录内显式停用时，重装和新目录自动接入保留原设置，`--check` 点出停用的目录。`--check --global` 单独核对用户范围。已接通的 `local` 无需再装一份 `project`。列表项缺 `scope` 或 `enabled` 时不能据此卸载，缺项目路径时只用对应层的配置核对。`--remove` 不卸载 `local`。
+Claude Code 在每个工作目录依次看 `.claude/settings.local.json`、`.claude/settings.json` 和用户配置。目录内显式停用时，重装和新目录自动接入保留原设置，`--check --project` 点出停用的目录。`--check` 默认核对用户范围。已接通的 `local` 无需再装一份 `project`。列表项缺 `scope` 或 `enabled` 时不能据此卸载，缺项目路径时只用对应层的配置核对。`--remove` 不卸载 `local`。
 
 项目停用、个人在 `local` 启用时，若查不到本地安装，不能靠改写团队的项目设置补齐。反过来，个人停用也不会阻止 `--remove` 卸掉能核实的项目级安装。两种情况下都保留个人设置。
 
 四家随包宿主生成的全局包（`${CLAUDE_CONFIG_DIR:-~/.claude}/aigit-marketplace`、`$CODEX_HOME/aigit-marketplace`、`~/.gemini/config/plugins/aigit-agent`、`$DSH_HOME/aigit-agent-dsh`）均带托管摘要标记：程序路径或版本升级时只要文件未被手改即可原地自升级，旧路径或过期缓存不阻塞 `--remove`；手改、额外用户文件、符号链接与同名外来来源一律保留并拒绝覆盖。Claude 适配程序在本地市场写入十个事件的绝对路径命令，重复缓存项仍阻断安装；`agy` 项目级核对全局安装时只验功能文件（`plugin.json`、`hooks.json`），不因 `README.md`/`logo.svg` 差异报错。
 
-全局启用必须显式加 `--global`，执行前在终端明示将改动的文件。
+安装、检查、预演和卸载默认使用用户全局范围，等同于显式指定 `--global`。全局卸载会影响共用插件的其他仓库。只操作当前仓库请使用 `--project`，两个范围参数不能同时使用。
 
-| 宿主 | 默认（本仓库） | `--global`（用户全局） |
+| 宿主 | 默认（用户全局） | `--project`（本仓库） |
 |---|---|---|
-| `claude` | `claude plugin install aigit-agent --marketplace <包> --scope project`（市场名 `aigit`，写入 `.claude/settings.json`） | `--scope user`（写入 `~/.claude/settings.json`） |
-| `agy` | 复制插件包到 `.agents/plugins/aigit-agent/`（只比对随包文件，额外文件不触发更新。包内文件缺失、内容不同或被换成软链接时检查不通过；挡在包内路径上又不能证明归属的文件先挪到 `<数据目录>/setup/backup/`，包里没有的文件原样留下） | `agy plugin install <包>`（写入 `~/.gemini/config/plugins/aigit-agent/`） |
-| `codex` | 已全局装好时补仓库登记，否则提示 `--global` | `codex plugin marketplace add <包>` + `codex plugin add aigit-agent@aigit`（装后需在 `/hooks` 信任） |
-| `dsh` | 已全局装好时补仓库登记，否则提示 `--global`（按 `$DSH_HOME/profiles/<profile>` 全局管理） | 经 `aigit-agent-dsh` 对 `aigit-setup.dshProfiles`（默认 `headless,web`）逐个运行 `dsh plugin --profile <name> add <包>` |
+| `claude` | `--scope user`（写入 `~/.claude/settings.json`） | `claude plugin install aigit-agent --marketplace <包> --scope project`（市场名 `aigit`，写入 `.claude/settings.json`） |
+| `agy` | `agy plugin install <包>`（写入 `~/.gemini/config/plugins/aigit-agent/`） | 复制插件包到 `.agents/plugins/aigit-agent/`（只比对随包文件，额外文件不触发更新。包内文件缺失、内容不同或被换成软链接时检查不通过；挡在包内路径上又不能证明归属的文件先挪到 `<数据目录>/setup/backup/`，包里没有的文件原样留下） |
+| `codex` | `codex plugin marketplace add <包>` + `codex plugin add aigit-agent@aigit`（装后需在 `/hooks` 信任） | 已全局装好时补仓库登记 |
+| `dsh` | 经 `aigit-agent-dsh` 对 `aigit-setup.dshProfiles`（默认 `headless,web`）逐个运行 `dsh plugin --profile <name> add <包>` | 已全局装好时补仓库登记 |
 
 围绕多工作目录的三件事：
 
 - **新工作目录自动接入**：非裸仓库含 `agent` 时，`aigit setup` 登记自己到 `aigit.onEvent`
-  与 `aigit.status`。此后每次 `aigit connect` 触发 `dir_connected` 时自动装上项目级宿主
-  hook（已装用户全局则跳过）；失败不挡 `connect`，记入 `<数据目录>/setup/alarms.json`。
-- **已有工作目录补装与检查**：从关联工作目录运行也会包含主检出。安装范围包括主检出、执行命令的工作树和 `aigit dirs` 列出的本机目录，按真实路径去重，跳过已删除的目录和其他未接入的 Git 工作树。重跑 `aigit setup` 逐个补装所有本机工作目录；`--check` 逐个检查并列出缺失或漂移目录；`--remove` 同步清理所有本机目录。
+  与 `aigit.status`。此后每次 `aigit connect` 触发 `dir_connected` 时，支持项目范围的宿主会补到新目录，
+  已装用户全局的宿主会跳过；失败不挡 `connect`，记入 `<数据目录>/setup/alarms.json`。
+- **已有工作目录补装与检查**：从关联工作目录运行也会包含主检出。安装范围包括主检出、执行命令的工作树和 `aigit dirs` 列出的本机目录，按真实路径去重，跳过已删除的目录和其他未接入的 Git 工作树。重跑 `aigit setup --project` 逐个补装本机工作目录。带上 `--check` 可列出缺失或漂移目录，带上 `--remove` 可清理各目录的项目接入。
 - **只忽略装上的文件**：项目级安装只把实际要装（或盘上还留着）的宿主生成物写进公共 `info/exclude`
   的标记块（`# aigit-setup start` / `# aigit-setup end`），写成根锚定、已转义的精确路径：`claude` 是
   `/.claude/settings.json`，`agy` 是 `/.agents/plugins/aigit-agent/`。不整棵忽略 `.claude/`、`.agents/`，
@@ -107,7 +107,7 @@ Claude Code 在每个工作目录依次看 `.claude/settings.local.json`、`.cla
 
 ## 汇总与提示
 
-- **宿主一行汇总**：`setup` 与 `--check` 结束输出一行宿主汇总（已接上、未接全、需 `--global`、
+- **宿主一行汇总**：`setup` 与 `--check` 结束输出一行宿主汇总（已接上、未接全、只支持用户全局、
   未找到），接上 `codex` 时注明还需在 `/hooks` 信任。
 - **未配测试命令提示**：装了 `test` 但 `configured: false` 时给出一行提示，不算失败。
 
@@ -115,12 +115,12 @@ Claude Code 在每个工作目录依次看 `.claude/settings.local.json`、`.cla
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit setup [--remote <远端>] [--machine-name <名>] [--skip/--only/--no-skip/--no-only]` | 无中心先 `aigit init`（在非 git 目录或空仓库里自动新建 git 仓库、空提交时会在输出里照实说明分支名与提交号），装本机插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；带 `--remote` 时最后接上多机同步；重跑幂等（旧的 `--role client`/`server` 已停用并提示改用 `--remote`） |
+| `aigit setup [--remote <远端>] [--machine-name <名>] [--skip/--only/--no-skip/--no-only]` | 无中心先 `aigit init`（在非 git 目录或空仓库里自动新建 git 仓库、空提交时会在输出里照实说明分支名与提交号），装本机插件、登记 `dir_connected`，并默认接入用户全局宿主 hook；带 `--project` 时只接入当前仓库，带 `--remote` 时最后接上多机同步；重跑幂等（旧的 `--role client`/`server` 已停用并提示改用 `--remote`） |
 | `aigit setup --repair [--dry-run]` | 在 `setup` 基础上补认领未跟踪的纯插件宿主配置并同步 `info/exclude`，同时清除失效的本地标准名 `aigit.<插件>.program`（不触碰用户编辑或自定义脚本） |
 | `aigit setup --dry-run [--remote <远端>]` | 只读预览计划与影响文件（零写入、不对齐主干），前置条件不满足时标 `blocked` 并退出 1 |
 | `aigit setup --check` | 只读检查中心、主检出钩子（`main_hook`）、插件（接了多机时含 `multi`）、事件登记、各工作目录宿主 hook 与版本一致性 |
 | `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心（含就地清除不支持格式的旧中心） |
-| `aigit setup --host <id> [--dry-run\|--check\|--remove] [--global]` | 只接入、预演、检查或移除这一家宿主的原生 hook（随包四家与额外宿主均适用），不碰别的宿主、插件和中心（见 [额外宿主](setup-extra-hosts.md)） |
+| `aigit setup --host <id> [--dry-run\|--check\|--remove] [--project\|--global]` | 只接入、预演、检查或移除这一家宿主的原生 hook（默认用户全局，`--project` 改为当前仓库；随包四家与额外宿主均适用），不碰别的宿主、插件和中心（见 [额外宿主](setup-extra-hosts.md)） |
 | `aigit setup status [--json]` | 只读报告 `setup` 的 `installed`、`registration`、`alarms`、`held` |
 | `aigit setup --version [--json]` | 打印版本号（`--json` 输出 `{"name","version","commit","dirty"}`） |
 

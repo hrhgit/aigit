@@ -20,14 +20,14 @@
 并将渲染好绝对入口路径的插件包安装到项目目录或用户全局（详情见 `docs/plus/setup.md`）：
 
 ```sh
-# 装在本仓库（写入 .agents/plugins/aigit-agent/，不碰用户全局配置）
+# 默认装到用户全局（运行 agy plugin install，写入 ~/.gemini/config/plugins/aigit-agent/）
 aigit setup
 
-# 只处理 agy（支持 --dry-run、--check、--remove、--global）
-aigit setup --host agy
+# 只装在本仓库（写入 .agents/plugins/aigit-agent/）
+aigit setup --project
 
-# 或装到用户全局（运行 agy plugin install，写入 ~/.gemini/config/plugins/aigit-agent/）
-aigit setup --global
+# 只处理 agy（支持 --dry-run、--check、--remove、--project、--global）
+aigit setup --host agy
 ```
 
 如果仓库已有旧版或手工安装的 `.agents/plugins/aigit-agent/hooks.json`（没有生成物清单），

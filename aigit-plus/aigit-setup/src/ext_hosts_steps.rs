@@ -14,7 +14,8 @@ use aigit_plugin_kit::git::Git;
 use std::path::{Path, PathBuf};
 
 const STEP_ID: &str = "extra-hosts";
-const NO_WORKDIR: &str = "没有工作目录，跳过项目级宿主（如需接入用户全局请加 --global）";
+const NO_WORKDIR: &str =
+    "没有工作目录，跳过项目级宿主；如需接入用户全局，请使用默认范围（或显式加 --global）";
 const GLOBAL_PRE_RUN_AFFECTS: &str =
     "由外部宿主适配器自行管理（具体路径以适配器返回为准，可先用 --dry-run 预览）";
 
@@ -71,7 +72,7 @@ pub(crate) fn plan_step(
         && call.expect.iter().all(|id| ext_targets::global_only(id))
     {
         rec.status = StepStatus::Skip;
-        rec.note = Some("仅支持用户全局安装，卸载请加 --global".into());
+        rec.note = Some("仅支持用户全局安装，本次项目范围不处理；如需卸载请去掉 --project".into());
         return Ok(Some(ExtStep {
             record: rec,
             call: None,
@@ -251,10 +252,10 @@ fn step_affects(batch: &Batch, scope: Scope) -> Vec<String> {
 
 fn setup_cmd(remove: bool, scope: Scope) -> &'static str {
     match (remove, scope) {
-        (false, Scope::Project) => "setup",
-        (false, Scope::Global) => "setup --global",
-        (true, Scope::Project) => "setup --remove",
-        (true, Scope::Global) => "setup --remove --global",
+        (false, Scope::Project) => "setup --project",
+        (false, Scope::Global) => "setup",
+        (true, Scope::Project) => "setup --remove --project",
+        (true, Scope::Global) => "setup --remove",
     }
 }
 

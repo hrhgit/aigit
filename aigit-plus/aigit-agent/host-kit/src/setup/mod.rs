@@ -152,7 +152,9 @@ fn read_request(
     }
     if !scopes.contains(&request.scope) {
         return Err(match request.scope {
-            Scope::Project => format!("{label} 只支持全局装卸，请使用 --global"),
+            Scope::Project => {
+                format!("{label} 只支持用户全局装卸，请去掉 --project（也可显式加 --global）")
+            }
             Scope::Global => format!("{label} 不支持全局装卸"),
         });
     }

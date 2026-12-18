@@ -65,7 +65,7 @@ Bundle 转发的事件如下：
 
 ## 3. Setup
 
-从仓库根目录使用 `aigit setup --host dsh --global`，或 `--dry-run`、`--check`、`--remove`。
+从仓库根目录使用 `aigit setup --host dsh`，或加上 `--dry-run`、`--check`、`--remove`。默认接入用户全局范围，`--global` 仍可显式写出。
 DSH 只支持全局接入；adapter 收到一条 host-wire v1 setup 请求后，逐 profile 调用 DSH CLI：
 
 - 安装：`dsh plugin --profile <profile> add <bundle-path>`

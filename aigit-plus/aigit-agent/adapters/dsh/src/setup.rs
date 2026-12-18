@@ -40,7 +40,9 @@ fn execute(request: &Request) -> Result<Report, SetupError> {
         && request.dirs.is_empty()
         && before.iter().any(|state| *state != State::Installed)
     {
-        return Err(SetupError::preflight("DSH 尚未接入，请使用 --global 安装"));
+        return Err(SetupError::preflight(
+            "DSH 尚未接入，请运行 aigit setup --host dsh",
+        ));
     }
     let pending: Vec<_> = names
         .iter()

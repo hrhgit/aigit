@@ -103,7 +103,7 @@ sequenceDiagram
 
 **Claude Code 的入口随宿主包交付。** 十个原生事件均由 `aigit-agent-claude hook <事件>` 接管，安装与叫醒也经同一独立程序。安装检查核对本地市场与缓存，无法确认入口唯一时停止切换。底座已移除 Claude 内置入口。`claude-code` 仅用于独立的 Python 对照样例。
 
-**Codex 只支持用户全局安装。** 八个原生事件由 `aigit-agent-codex hook <事件>` 处理。四家共用 `host-kit` 的进程入口、回执与按需查询。项目安装可以在确认全局包已就绪后补仓库登记。全局装卸须显式指定 `--global`。
+**Codex 只支持用户全局安装。** 八个原生事件由 `aigit-agent-codex hook <事件>` 处理。四家共用 `host-kit` 的进程入口、回执与按需查询。项目安装可以在确认全局包已就绪后补仓库登记。`aigit setup` 默认使用用户全局范围，`--global` 是显式写法。
 
 **Antigravity 支持项目和全局安装。** `aigit-agent-agy` 绑定五个事件，解析后台工具、父子会话和回复。项目包仅认领有来源证据的文件。详见[安装说明](../../aigit-plus/aigit-agent/hosts/agy/README.md)。
 

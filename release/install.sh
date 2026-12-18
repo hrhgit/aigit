@@ -238,7 +238,7 @@ list_removed_bins() {
     for _rb_f in "$_rb_old"/*; do
         [ -f "$_rb_f" ] || [ -L "$_rb_f" ] || continue
         _rb_name="$(basename "$_rb_f")"
-        [ -e "$_rb_new/$_rb_name" ] || [ -L "$_rb_new/$_rb_name" ] || _rb_out="${_rb_out:+$_rb_out、}$_rb_name"
+        [ -e "$_rb_new/$_rb_name" ] || [ -L "$_rb_new/$_rb_name" ] || _rb_out="${_rb_out:+${_rb_out}、}$_rb_name"
     done
     printf '%s' "$_rb_out"
 }

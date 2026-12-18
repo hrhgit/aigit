@@ -16,7 +16,7 @@ Native store 是 aigit 内核的默认存储后端。它保持内核命令短命
 
     cargo test -p aigit --no-default-features
 
-这个路径是兼容验证入口，不是新中心的默认格式。Native 中心的数据文件仍叫 `.git/aigit/state.db`，文件内容是 AIGITDB1。它不能按 SQLite 打开，也不读取旧 SQLite 中心。打开格式不匹配的中心会明确报错并保留原文件。旧中心需要另行迁移或重新初始化，当前没有静默双写或旧格式兼容读取。
+这个路径是兼容验证入口，不是新中心的默认格式。Native 中心的数据文件仍叫 `.git/aigit/state.db`，文件内容是 AIGITDB1。它不能按 SQLite 打开，也不读取旧 SQLite 中心。打开格式不匹配的中心会明确报错并保留原文件。切换到 Native 时，直接删除旧中心并重新初始化，当前没有静默双写、旧格式兼容读取或数据迁移。
 
 ## 文件与索引
 

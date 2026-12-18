@@ -37,11 +37,13 @@ Cordis 事件，按会话串行处理，需决策时启动独立适配器 `aigit
 `aigit`、`aigit-agent`、`aigit-agent-dsh` 和 `dsh`。在已接入 `aigit-agent` 的目标仓库运行：
 
 ```sh
-aigit setup --global --host dsh
-aigit setup --global --host dsh --check
+aigit setup --host dsh
+aigit setup --host dsh --check
 ```
 
-DSH 按用户全局接入。安装程序在仓库本地的 `aigit-agent.host.dsh.path` 登记适配器绝对路径，
+DSH 只支持用户全局安装，也可显式加 `--global`。使用 `--project` 时，安装命令只核对已有全局插件并在已装好时补上仓库登记，卸载命令跳过全局插件。
+
+安装程序在仓库本地的 `aigit-agent.host.dsh.path` 登记适配器绝对路径，
 已有登记时复用该路径。组合包优先原样使用 profile 中 `id: aigit-agent` 的 `executable`
 配置，请填与登记值一致的绝对路径。省略时从 DSH 进程的 `PATH` 查找 `aigit-agent-dsh`。
 
@@ -75,7 +77,7 @@ dsh --profile headless --dump-config-schema
 
 ## 卸载
 
-在目标仓库运行 `aigit setup --global --host dsh --remove`。手动卸载时逐个指定 profile。
+在目标仓库运行 `aigit setup --remove --host dsh`。手动卸载时逐个指定 profile。
 
 ```sh
 dsh plugin --profile headless remove aigit-agent

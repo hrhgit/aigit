@@ -38,7 +38,7 @@ impl HostSummary {
     }
 }
 
-/// 渲染成一行简洁中文宿主汇总（接上了哪几家、哪几家未接全、哪几家要 `--global`、哪几家本机没有；
+/// 渲染成一行简洁中文宿主汇总（接上了哪几家、哪几家未接全、哪几家只支持用户全局、哪几家本机没有；
 /// Codex 装完说明需在 `/hooks` 里手动信任）。
 pub fn format_host_summary(s: &HostSummary) -> String {
     let mut parts = Vec::new();
@@ -52,7 +52,7 @@ pub fn format_host_summary(s: &HostSummary) -> String {
         parts.push(format!("未接全：{}", s.incomplete.join("、")));
     }
     if !s.needs_global.is_empty() {
-        parts.push(format!("需 --global 才能接：{}", s.needs_global.join("、")));
+        parts.push(format!("只支持用户全局：{}", s.needs_global.join("、")));
     }
     if !s.not_found.is_empty() {
         parts.push(format!("本机未找到：{}", s.not_found.join("、")));

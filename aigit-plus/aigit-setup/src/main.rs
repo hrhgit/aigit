@@ -51,9 +51,13 @@ struct Cli {
     #[arg(long = "no-skip", conflicts_with = "skip")]
     no_skip: bool,
 
-    /// 把 agent 宿主 hook 装到用户全局（或从用户全局卸掉）；默认只改本仓库
-    #[arg(long = "global")]
+    /// 把 agent 宿主 hook 装到用户全局（或从用户全局卸掉）；默认就是用户全局
+    #[arg(long = "global", conflicts_with = "project_scope")]
     global_scope: bool,
+
+    /// 把 agent 宿主 hook 装到当前仓库（或从当前仓库卸掉）
+    #[arg(long = "project", conflicts_with = "global_scope")]
+    project_scope: bool,
 
     /// 只列出要做的每一步，不动手
     #[arg(long, conflicts_with = "check")]
@@ -119,6 +123,7 @@ fn main() {
 
 fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
     let start = cli.global.start()?;
+    let global_scope = cli.global_scope || !cli.project_scope;
     if let Some(cmd) = &cli.cmd {
         return match cmd {
             Cmd::Status => {
@@ -148,7 +153,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             skip: cli.skip.clone(),
             no_only: cli.no_only,
             no_skip: cli.no_skip,
-            global: cli.global_scope,
+            global: global_scope,
             host: cli.host.clone(),
         })?;
         cli.global.say(
@@ -167,7 +172,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
                 skip: cli.skip.clone(),
                 no_only: cli.no_only,
                 no_skip: cli.no_skip,
-                global: cli.global_scope,
+                global: global_scope,
                 dry_run: cli.dry_run,
                 purge: cli.purge,
                 host: cli.host.clone(),
@@ -187,7 +192,7 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             skip: cli.skip.clone(),
             no_only: cli.no_only,
             no_skip: cli.no_skip,
-            global: cli.global_scope,
+            global: global_scope,
             dry_run: cli.dry_run,
             repair: cli.repair,
             main_branch: cli.main.clone(),

@@ -21,7 +21,7 @@
 
 ## 代价
 
-切换程序不会转换中心数据。跨格式时保留原仓库，在独立的 Git 克隆里建中心，见 [release.md](release.md)。
+切换程序不会转换中心数据。跨格式时直接运行 `aigit setup --remove --purge` 删除旧中心，再运行新版 `aigit setup` 重建。Git 工作树和用户文件保留，见 [release.md](release.md)。
 
 ## 做完的样子
 

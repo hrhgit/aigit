@@ -82,7 +82,7 @@ fn fake_claude_project_scope_rerun_check_and_remove() {
     let log = env.repo.root.join("claude.log");
     write_fake_claude(&env, &log);
 
-    // 1. 默认项目级安装：调用 --scope project，传渲染后的市场绝对路径。
+    // 1. 项目范围安装：调用 --scope project，传渲染后的市场绝对路径。
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
@@ -135,6 +135,43 @@ fn fake_claude_project_scope_rerun_check_and_remove() {
 }
 
 #[test]
+fn setup_without_scope_uses_global_scope() {
+    let env = Env::new("fake-claude-default-global");
+    let log = env.repo.root.join("claude.log");
+    write_fake_claude(&env, &log);
+
+    let installed = env.setup_default(&["--only", "agent"]);
+    assert_eq!(installed.code, 0, "{} {}", installed.out, installed.err);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("plugin install aigit-agent --marketplace")
+            && logged.contains("--scope user"),
+        "default setup did not use the user scope:\n{logged}"
+    );
+    assert!(!env.repo.repo.join(".claude/settings.json").exists());
+    assert!(env.repo.root.join(".claude/settings.json").is_file());
+
+    let checked = env.setup_default(&["--check"]);
+    assert_eq!(checked.code, 0, "{} {}", checked.out, checked.err);
+    let claude = checked.json["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["installed"], true);
+    assert_eq!(claude["scope"], "global");
+
+    let removed = env.setup_default(&["--remove"]);
+    assert_eq!(removed.code, 0, "{} {}", removed.out, removed.err);
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("plugin uninstall aigit-agent@aigit --scope user")
+    );
+}
+
+#[test]
 fn agy_project_copy_detects_drift_and_removes_cleanly() {
     let env = Env::new("fake-agy");
     env.copy_host_package("agy");
@@ -167,7 +204,7 @@ exit 1
         &fake_agy.replace("@LOG@", &log.display().to_string()),
     );
 
-    // 1. 默认项目级安装复制到 .agents/plugins/aigit-agent/，不调全局 agy plugin install。
+    // 1. 项目范围安装复制到 .agents/plugins/aigit-agent/，不调全局 agy plugin install。
     let r1 = env.setup(&["--only", "agent"]);
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert_eq!(step_status(&r1.json, "extra-hosts"), Some("done"));
@@ -254,7 +291,7 @@ fn codex_requires_global_and_discloses_files_before_modifying() {
     let codex_log = env.fake_codex();
     let home = env.repo.root.join(".codex");
 
-    // 1. 不加 --global：不改全局，跳过并提示，--check 照常通过。
+    // 1. 项目范围：不改全局，跳过并提示，--check 照常通过。
     let r_local = env.setup(&["--only", "agent"]);
     assert_eq!(r_local.code, 0, "{} {}", r_local.out, r_local.err);
     let local = step(&r_local.json, "extra-hosts");

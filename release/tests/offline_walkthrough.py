@@ -358,21 +358,21 @@ def stage_mount_standalone_demo(root: Path, repo: Path, wt1: Path, wt2: Path, ad
         shutil.copytree(pkg_src, ext_dir / "demo_host", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
     # 失败对照：未登记时 --host demo 必须明确拒绝
-    rc_unreg, unreg = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env, ok=False)
+    rc_unreg, unreg = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--project", "--json"], repo, env, ok=False)
     check(rc_unreg != 0 and unreg.get("error") == "host_not_registered", f"未登记 demo 应报 host_not_registered：{unreg}")
 
     # 显式登记独立适配器 -> 单家预演 -> 整套 setup 安装 -> 幂等检查 -> 最小 hook 连通
     run(["git", "-C", str(repo), "config", "--local", "aigit-agent.host.demo.path", str(demo_bin)], repo, env)
-    _, dry = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--dry-run", "--json"], repo, env)
+    _, dry = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--project", "--dry-run", "--json"], repo, env)
     check(dry.get("ok") is True and all(not (d / ".demo-host").exists() for d in (repo, wt1, wt2)), f"demo 预演不应写盘：{dry}")
-    _, ins = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, env)
+    _, ins = run_json(["aigit", "-C", str(repo), "setup", "--project", "--json"], repo, env)
     check(ins.get("ok") is True, f"接入 demo 后 setup 失败：{ins}")
     for d in (repo, wt1, wt2):
         cfg = json.loads((d / ".demo-host" / "aigit-agent.json").read_text(encoding="utf-8"))
         check(cfg.get("program") == str(demo_bin), f"{d} 的 demo 配置未指向绝对路径：{cfg}")
-    _, rerun = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env)
+    _, rerun = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--project", "--json"], repo, env)
     check(rerun.get("ok") is True and rerun.get("changed") is False, f"demo 重跑应幂等：{rerun}")
-    _, chk = run_json(["aigit", "-C", str(repo), "setup", "--check", "--json"], repo, env)
+    _, chk = run_json(["aigit", "-C", str(repo), "setup", "--project", "--check", "--json"], repo, env)
     demo_entry = next((h for h in chk.get("hosts", []) if h.get("name") == "demo"), None)
     check(chk.get("ok") is True and demo_entry and demo_entry.get("external") is True and demo_entry.get("installed") is True, f"check 未报出外部 demo：{chk}")
 
@@ -391,11 +391,11 @@ def stage_mount_standalone_demo(root: Path, repo: Path, wt1: Path, wt2: Path, ad
     edited_cfg = wt1 / ".demo-host" / "aigit-agent.json"
     edited_text = '{"managed_by":"aigit-agent-demo","user_custom":true}\n'
     edited_cfg.write_text(edited_text, encoding="utf-8")
-    rc_ow, ow = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env, ok=False)
+    rc_ow, ow = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--project", "--json"], repo, env, ok=False)
     check(rc_ow != 0 and edited_cfg.read_text(encoding="utf-8") == edited_text, f"demo 不得覆盖手编配置：{ow}")
-    _, rm_dry = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--host", "demo", "--dry-run", "--json"], repo, env)
+    _, rm_dry = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--host", "demo", "--project", "--dry-run", "--json"], repo, env)
     check(rm_dry.get("ok") is True and (wt2 / ".demo-host" / "aigit-agent.json").is_file(), f"卸载预演不应删除文件：{rm_dry}")
-    _, rm = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--host", "demo", "--json"], repo, env)
+    _, rm = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--host", "demo", "--project", "--json"], repo, env)
     check(rm.get("ok") is True and not (wt2 / ".demo-host" / "aigit-agent.json").exists(), f"单家卸载未清理 wt2 独占文件：{rm}")
     check(user_note.read_text(encoding="utf-8") == "keep-demo-note\n", "单家卸载不应删同目录用户文件")
     check(edited_cfg.read_text(encoding="utf-8") == edited_text, "单家卸载必须保留手编配置")
@@ -406,7 +406,7 @@ def stage_mount_standalone_demo(root: Path, repo: Path, wt1: Path, wt2: Path, ad
 
     # 清理手编冲突后重新装回 demo，供后续退回阶段验证 --check
     edited_cfg.unlink()
-    _, reinstall_demo = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--json"], repo, env)
+    _, reinstall_demo = run_json(["aigit", "-C", str(repo), "setup", "--host", "demo", "--project", "--json"], repo, env)
     check(reinstall_demo.get("ok") is True, f"重新接入 demo 失败：{reinstall_demo}")
     return demo_bin
 
@@ -602,7 +602,7 @@ def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archi
     check((prefix / CUR_VER / "bin" / "aigit").is_file(), "退回不应删除 0.3.0 版本目录")
 
     # 3. 退回后程序仍能正常检查并操作既有中心与 demo 登记
-    _, chk_old = run_json(["aigit", "-C", str(repo_a), "setup", "--check", "--json"], repo_a, env)
+    _, chk_old = run_json(["aigit", "-C", str(repo_a), "setup", "--project", "--check", "--json"], repo_a, env)
     check(chk_old.get("ok") is True, f"退回 0.2.9 后既有仓库 setup --check 失败：{chk_old}")
     _, st_old = run_json(["aigit", "-C", str(repo_a), "status", "--no-plugins", "--json"], repo_a, env)
     check(st_old.get("ok") is True, f"退回 0.2.9 后 aigit status 失败：{st_old}")
@@ -620,7 +620,7 @@ def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archi
     for rc in (home / ".bashrc", home / ".profile"):
         lines = [ln for ln in rc.read_text(encoding="utf-8").splitlines() if bin_marker in ln]
         check(len(lines) == 1, f"重装与退回后 {rc.name} PATH 行重复：{lines}")
-    _, full_rm = run_json(["aigit", "-C", str(repo_a), "setup", "--remove", "--json"], repo_a, env)
+    _, full_rm = run_json(["aigit", "-C", str(repo_a), "setup", "--project", "--remove", "--json"], repo_a, env)
     check(full_rm.get("ok") is True and (repo_a / ".git" / "aigit").is_dir(), f"setup --remove 应成功且默认保留中心：{full_rm}")
     reg = run(["git", "-C", str(repo_a), "config", "--local", "--get", "aigit-agent.host.demo.path"], repo_a, env).stdout.strip()
     check(reg == str(demo_bin), f"全套 setup --remove 仍应保留用户登记：{reg}")
