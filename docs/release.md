@@ -80,6 +80,7 @@ release/package.sh --dry-run
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 下包含：
   - `bin/`：当前平台适用的全部可执行程序；
   - `hosts/`：照 `aigit-plus/aigit-agent/hosts/` 原样带上的各家宿主插件包（`agy/`、`claude/`、`codex/`、`dsh/`，含隐藏配置目录）；
+  - `skills/`：照 `skills/` 带上的全局 AI 技能（`aigit/SKILL.md`）；
   - `RELEASE.txt`：版本号、提交号、目标平台、Linux 最低 glibc 要求、包含与排除的程序清单（含未带原因及 `--with-readfs` / `--with-multi` 说明）、安装命令（含指定安装目录参数）及装完后的下一步提示。
 
 各目标平台情况：
@@ -127,13 +128,17 @@ sh release/install.sh --version 0.1.0 --base-url <下载基地址>
 
 # 不改 shell 启动文件（交互 shell 配置与 ~/.profile 都不改）
 sh release/install.sh --no-modify-path
+
+# 不安装/更新全局 AI 技能（SKILL.md）
+sh release/install.sh --no-install-skill
 ```
 
-Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-releases\` 找本机 `.zip` 最新版，支持 `AIGIT_RELEASE_DIR` 及参数 `-From`、`-Version`、`-Rollback`、`-BaseUrl`、`-Keep`、`-NoModifyPath`、`-DryRun`）。
+Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-releases\` 找本机 `.zip` 最新版，支持 `AIGIT_RELEASE_DIR` 及参数 `-From`、`-Version`、`-Rollback`、`-BaseUrl`、`-Keep`、`-NoModifyPath`、`-NoInstallSkill`、`-DryRun`）。
 
 **行为约定**：
 
 - **强制校验**：读取或下载压缩包后必须核对 SHA256；校验文件缺失或摘要不对时立即停下，不改动现有安装。
+- **全局技能安装**：包内含 `skills/` 时，安装、升级、切换版本与退回默认把技能同步到 `~/.agents/skills/`，以及已存在的 `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/`、`${CODEX_HOME:-~/.codex}/skills/`（设 `AIGIT_SKILLS_DIR` 时只装到该目录；传 `--no-install-skill` / `-NoInstallSkill` 跳过）。目标目录写入 `.aigit-managed` 摘要记录：未手改的受管技能自动随版本更新，已被手改、含额外文件、符号链接或同名外来技能一律保留并提示，不静默覆盖。
 - **PATH 配置与下一步提示**：Linux/macOS 首次安装把 `~/.local/aigit/current/bin` 同时写进交互 shell 启动文件（`~/.bashrc`、`~/.zshrc` 或 fish 配置）和 `~/.profile`（登录 shell 与多数桌面会话读它；默认 shell 本身就是 `sh` 时只写 `~/.profile` 一处）；Windows 写用户 PATH。写入前明说改了哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 两处都不改。装完结尾统一提示下一步（在目标仓库运行 `aigit setup` 自动完成中心、插件和 `hosts/` 宿主 hook 配置；若当前终端尚未把安装目录加进 `PATH`，一并给出立即可执行与持久化加入 `PATH` 的命令）。
 - **图形界面与 IDE 宿主**通常要重新登录或重启后才看得到新的 PATH。同协议版本的补丁升级经 `current` 软链尽量无感续跑，四家随包宿主的托管全局包（Claude Code、Codex、Antigravity、`dsh`）在 `aigit setup` 时支持原地自升级；仅当挪动安装目录或协议不兼容时，再运行 `aigit setup` / `aigit setup --host <id> --check` 核对登记与缓存并重开会话。详见[Claude Code 安装说明](../aigit-plus/aigit-agent/hosts/claude/README.md)与[配置说明](plus/setup.md)。
 - **幂等与保留**：重跑同一版本不覆盖已有文件、不重复改 PATH；默认保留最近 3 个版本（`--keep N` 可调），多余的旧版本在新安装时自动清理。

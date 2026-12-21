@@ -17,6 +17,7 @@ SHA256_FILE=""
 KEEP=3
 ROLLBACK=0
 NO_MODIFY_PATH=0
+NO_INSTALL_SKILL=0
 FORCE=0
 DRY_RUN=0
 
@@ -45,6 +46,7 @@ usage() {
   --keep <N>                    最多保留最近 N 个版本（默认 3）
   --install-dir <目录>          安装根目录（默认 $AIGIT_INSTALL_ROOT 或 ~/.local/aigit）
   --no-modify-path              不修改 shell 启动文件（交互 shell 配置与 ~/.profile 都不改）
+  --no-install-skill            不安装/更新全局 AI 技能（SKILL.md）
   --force                       即使同一版本已装好也重新安装
   --dry-run                     只打印将要执行的步骤，不改动磁盘
   -h, --help                    显示本说明
@@ -346,6 +348,139 @@ ensure_path() {
     if [ "$rc_file" != "$profile_file" ]; then append_path_line "$profile_file" "$posix_line" "$bin_dir" "$display_bin"; fi
 }
 
+# 生成目录内全部常规文件的 "<sha256>  <相对路径>" 清单（不含 .aigit-managed），严格只读。
+skill_dir_manifest() {
+    _sdm_dir="${1%/}"
+    if [ -n "$(find "$_sdm_dir" ! -type d ! -type f -print 2>/dev/null | head -n 1)" ]; then
+        return 1
+    fi
+    _sdm_prefix="${_sdm_dir}/"
+    find "$_sdm_dir" -type f ! -name '.aigit-managed' | LC_ALL=C sort | while IFS= read -r _sdm_path; do
+        [ -n "$_sdm_path" ] || continue
+        _sdm_rel="${_sdm_path#"$_sdm_prefix"}"
+        _sdm_hash="$(compute_sha256 "$_sdm_path")"
+        printf '%s  %s\n' "$_sdm_hash" "$_sdm_rel"
+    done
+}
+
+skill_dir_has_special() {
+    [ -n "$(find "$1" ! -type d ! -type f -print 2>/dev/null | head -n 1)" ]
+}
+
+skill_target_roots() {
+    if [ -n "${AIGIT_SKILLS_DIR:-}" ]; then
+        printf '%s\n' "${AIGIT_SKILLS_DIR%/}"
+        return 0
+    fi
+    printf '%s\n' "$HOME/.agents/skills"
+    _str_claude="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    if [ -d "$_str_claude" ]; then printf '%s\n' "${_str_claude%/}/skills"; fi
+    _str_codex="${CODEX_HOME:-$HOME/.codex}"
+    if [ -d "$_str_codex" ]; then printf '%s\n' "${_str_codex%/}/skills"; fi
+}
+
+install_one_skill_to() {
+    _ios_src="$1"; _ios_dst_root="$2"; _ios_name="$3"
+    _ios_dst="$_ios_dst_root/$_ios_name"
+    if [ -L "$_ios_dst" ]; then
+        printf '跳过全局技能 %s：目标是符号链接，已保留。\n' "$_ios_dst"
+        return 0
+    fi
+    if [ -e "$_ios_dst" ] && [ ! -d "$_ios_dst" ]; then
+        printf '跳过全局技能 %s：目标已存在且不是目录，已保留。\n' "$_ios_dst"
+        return 0
+    fi
+    if [ -d "$_ios_dst" ] && skill_dir_has_special "$_ios_dst"; then
+        printf '跳过全局技能 %s：目录含符号链接或非常规文件，已保留。\n' "$_ios_dst"
+        return 0
+    fi
+    _ios_src_m="$(skill_dir_manifest "$_ios_src")" || {
+        printf '跳过全局技能 %s：源目录 %s 含符号链接或无法读取。\n' "$_ios_dst" "$_ios_src"
+        return 0
+    }
+    if [ -d "$_ios_dst" ]; then
+        _ios_cur_m="$(skill_dir_manifest "$_ios_dst")" || {
+            printf '跳过全局技能 %s：无法读取现有内容，已保留。\n' "$_ios_dst"
+            return 0
+        }
+        if [ "$_ios_cur_m" = "$_ios_src_m" ]; then
+            if [ "$DRY_RUN" -eq 1 ]; then
+                printf '[dry-run] 全局技能已是最新：%s\n' "$_ios_dst"
+            fi
+            return 0
+        fi
+        _ios_marker="$_ios_dst/.aigit-managed"
+        if [ ! -f "$_ios_marker" ] || [ "$(cat "$_ios_marker")" != "$_ios_cur_m" ]; then
+            printf '跳过全局技能 %s：检测到手改、额外文件或同名外来技能，已保留。\n' "$_ios_dst"
+            return 0
+        fi
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] 将更新受管全局技能：%s\n' "$_ios_dst"
+            return 0
+        fi
+    else
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] 将安装全局技能：%s\n' "$_ios_dst"
+            return 0
+        fi
+    fi
+    mkdir -p "$_ios_dst_root" || { printf '警告：无法创建技能目录 %s，跳过。\n' "$_ios_dst_root" >&2; return 0; }
+    _ios_stage="$_ios_dst_root/.${_ios_name}.staging.$$"
+    _ios_backup="$_ios_dst_root/.${_ios_name}.old.$$"
+    rm -rf "$_ios_stage" "$_ios_backup" 2>/dev/null || true
+    cp -R "$_ios_src" "$_ios_stage" || { rm -rf "$_ios_stage" 2>/dev/null || true; printf '警告：复制技能到 %s 失败，跳过。\n' "$_ios_dst" >&2; return 0; }
+    printf '%s\n' "$_ios_src_m" > "$_ios_stage/.aigit-managed" || { rm -rf "$_ios_stage" 2>/dev/null || true; printf '警告：写入技能标记失败（%s），跳过。\n' "$_ios_dst" >&2; return 0; }
+    if [ -d "$_ios_dst" ]; then
+        if mv "$_ios_dst" "$_ios_backup" && mv "$_ios_stage" "$_ios_dst"; then
+            rm -rf "$_ios_backup" 2>/dev/null || true
+            printf '已更新全局技能：%s\n' "$_ios_dst"
+        else
+            [ -d "$_ios_backup" ] && [ ! -e "$_ios_dst" ] && mv "$_ios_backup" "$_ios_dst" 2>/dev/null || true
+            rm -rf "$_ios_stage" 2>/dev/null || true
+            printf '警告：替换技能目录 %s 失败，已保留原目录。\n' "$_ios_dst" >&2
+        fi
+    else
+        if mv "$_ios_stage" "$_ios_dst"; then
+            printf '已安装全局技能：%s\n' "$_ios_dst"
+        else
+            rm -rf "$_ios_stage" 2>/dev/null || true
+            printf '警告：写入技能目录 %s 失败，跳过。\n' "$_ios_dst" >&2
+        fi
+    fi
+}
+
+install_skills() {
+    _is_src_root="$1"
+    if [ "$NO_INSTALL_SKILL" -eq 1 ]; then
+        printf '已指定 --no-install-skill，跳过全局 AI 技能安装。\n'
+        return 0
+    fi
+    if [ ! -d "$_is_src_root" ]; then
+        return 0
+    fi
+    _is_roots="$(skill_target_roots)"
+    for _is_skill_dir in "$_is_src_root"/*; do
+        [ -d "$_is_skill_dir" ] && [ -f "$_is_skill_dir/SKILL.md" ] || continue
+        _is_skill_name="$(basename "$_is_skill_dir")"
+        printf '%s\n' "$_is_roots" | while IFS= read -r _is_root; do
+            [ -n "$_is_root" ] || continue
+            install_one_skill_to "$_is_skill_dir" "$_is_root" "$_is_skill_name"
+        done
+    done
+}
+
+install_skills_dry_run_hint() {
+    if [ "$NO_INSTALL_SKILL" -eq 1 ]; then
+        printf '已指定 --no-install-skill，跳过全局 AI 技能安装。\n'
+        return 0
+    fi
+    _isdh_roots="$(skill_target_roots)"
+    printf '%s\n' "$_isdh_roots" | while IFS= read -r _isdh_root; do
+        [ -n "$_isdh_root" ] || continue
+        printf '[dry-run] 若安装包包含 skills/，将同步全局技能到：%s\n' "$_isdh_root"
+    done
+}
+
 print_next_steps() {
     bin_dir="$INSTALL_ROOT/current/bin"
     if [ "$bin_dir" = "$HOME/.local/aigit/current/bin" ]; then display_bin='$HOME/.local/aigit/current/bin'; else display_bin="$bin_dir"; fi
@@ -384,6 +519,7 @@ while [ $# -gt 0 ]; do
         --keep) require_arg "$1" $#; KEEP="$2"; shift 2 ;;
         --install-dir) require_arg "$1" $#; INSTALL_ROOT="$2"; shift 2 ;;
         --no-modify-path) NO_MODIFY_PATH=1; shift ;;
+        --no-install-skill) NO_INSTALL_SKILL=1; shift ;;
         --force) FORCE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -413,11 +549,12 @@ if [ "$ROLLBACK" -eq 1 ]; then
     fi
     [ -n "$prev" ] || die "退回版本" "没有可退回的上一版本（当前版本：$cur）" "如需切换其他已装版本，请运行 --version <版本号>"
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] 将从版本 %s 退回到上一版 %s\n' "$cur" "$prev"; atomic_switch_current "$prev"; exit 0
+        printf '[dry-run] 将从版本 %s 退回到上一版 %s\n' "$cur" "$prev"; atomic_switch_current "$prev"; install_skills "$INSTALL_ROOT/$prev/skills"; exit 0
     fi
     removed_bins="$(list_removed_bins "$INSTALL_ROOT/$cur/bin" "$INSTALL_ROOT/$prev/bin")"
     atomic_switch_current "$prev"
     if [ -f "$hist" ]; then write_filtered_history "$cur" ""; fi
+    install_skills "$INSTALL_ROOT/current/skills"
     printf '已从 %s 退回到 %s（%s/current -> %s）。\n' "$cur" "$prev" "$INSTALL_ROOT" "$prev"
     report_removed_bins "$cur" "$prev" "$removed_bins"
     exit 0
@@ -426,15 +563,16 @@ fi
 # 路径二：仅指定 --version 且该版本已安装（无 --from、无 --force）
 if [ -z "$FROM" ] && [ -n "$REQ_VERSION" ] && [ "$FORCE" -eq 0 ] && is_installed_ver "$REQ_VERSION"; then
     cur="$(current_version || true)"
-    if [ "$cur" = "$REQ_VERSION" ]; then printf '版本 %s 已是当前版本，无需改动。\n' "$REQ_VERSION"; ensure_path; print_next_steps; exit 0; fi
+    if [ "$cur" = "$REQ_VERSION" ]; then printf '版本 %s 已是当前版本，无需改动。\n' "$REQ_VERSION"; ensure_path; install_skills "$INSTALL_ROOT/current/skills"; print_next_steps; exit 0; fi
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] 版本 %s 已安装在 %s/%s，将直接切换（不重新下载）\n' "$REQ_VERSION" "$INSTALL_ROOT" "$REQ_VERSION"
-        atomic_switch_current "$REQ_VERSION"; ensure_path; exit 0
+        atomic_switch_current "$REQ_VERSION"; ensure_path; install_skills "$INSTALL_ROOT/$REQ_VERSION/skills"; exit 0
     fi
     removed_bins=""; if [ -n "$cur" ]; then removed_bins="$(list_removed_bins "$INSTALL_ROOT/$cur/bin" "$INSTALL_ROOT/$REQ_VERSION/bin")"; fi
     atomic_switch_current "$REQ_VERSION"
     write_filtered_history "" "$REQ_VERSION"
     ensure_path
+    install_skills "$INSTALL_ROOT/current/skills"
     printf '已切换到已安装版本 %s。\n' "$REQ_VERSION"
     report_removed_bins "$cur" "$REQ_VERSION" "$removed_bins"
     print_next_steps
@@ -496,7 +634,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     else
         printf '[dry-run] 将原子切换符号链接：%s/current -> <版本>\n' "$INSTALL_ROOT"
     fi
-    ensure_path; exit 0
+    ensure_path; install_skills_dry_run_hint; exit 0
 fi
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/aigit-install.XXXXXX")"
@@ -541,7 +679,7 @@ if [ -n "$INFERRED_VER" ]; then
     cur="$(current_version || true)"
     if [ "$FORCE" -eq 0 ] && [ "$cur" = "$INFERRED_VER" ] && is_installed_ver "$INFERRED_VER"; then
         printf '版本 %s 已是当前版本，无需改动。\n' "$INFERRED_VER"
-        ensure_path; print_next_steps; exit 0
+        ensure_path; install_skills "$INSTALL_ROOT/current/skills"; print_next_steps; exit 0
     fi
 fi
 
@@ -572,7 +710,7 @@ validate_version "$VERSION"
 cur="$(current_version || true)"
 if [ "$FORCE" -eq 0 ] && [ "$cur" = "$VERSION" ] && is_installed_ver "$VERSION"; then
     printf '版本 %s 已是当前版本，无需改动。\n' "$VERSION"
-    ensure_path; print_next_steps; exit 0
+    ensure_path; install_skills "$INSTALL_ROOT/current/skills"; print_next_steps; exit 0
 fi
 
 for f in "$EXTRACTED_ROOT/bin"/*; do
@@ -606,6 +744,7 @@ atomic_switch_current "$VERSION"
 write_filtered_history "" "$VERSION"
 prune_old_versions "$VERSION"
 ensure_path
+install_skills "$INSTALL_ROOT/current/skills"
 
 printf '已安装 aigit %s 到 %s（current -> %s）。\n' "$VERSION" "$DEST_DIR" "$VERSION"
 report_removed_bins "$PREV_VER" "$VERSION" "$REMOVED_BINS"

@@ -22,6 +22,7 @@ param(
     [int]$Keep = 3,
     [string]$InstallDir = "",
     [switch]$NoModifyPath,
+    [switch]$NoInstallSkill,
     [switch]$Force,
     [switch]$DryRun,
     [switch]$Help
@@ -47,6 +48,7 @@ function Show-Usage {
   -Keep <N>                    最多保留最近 N 个版本（默认 3）
   -InstallDir <目录>           安装根目录（默认 AIGIT_INSTALL_ROOT 或 ~/.local/aigit）
   -NoModifyPath                不修改 Windows 用户 PATH
+  -NoInstallSkill              不安装/更新全局 AI 技能（SKILL.md）
   -Force                       即使同一版本已装好也重新安装
   -DryRun                      只打印将要执行的步骤，不改动磁盘或 PATH
   -Help                        显示本说明
@@ -359,6 +361,141 @@ function Write-NextSteps {
     }
 }
 
+function Get-SkillTargetRoots {
+    if ($env:AIGIT_SKILLS_DIR) {
+        return @($env:AIGIT_SKILLS_DIR.TrimEnd('\', '/'))
+    }
+    $roots = New-Object System.Collections.Generic.List[string]
+    $roots.Add((Join-Path $HOME ".agents\skills"))
+    $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME ".claude" }
+    if (Test-Path -LiteralPath $claudeDir -PathType Container) { $roots.Add((Join-Path $claudeDir "skills")) }
+    $codexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
+    if (Test-Path -LiteralPath $codexDir -PathType Container) { $roots.Add((Join-Path $codexDir "skills")) }
+    return @($roots)
+}
+
+function Test-SkillDirHasSpecial {
+    param([string]$Dir)
+    foreach ($item in @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction Stop)) {
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $true }
+    }
+    return $false
+}
+
+function Get-SkillDirManifest {
+    param([string]$Dir)
+    $rootFull = (Resolve-Path -LiteralPath $Dir).Path.TrimEnd('\', '/')
+    $rows = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -File -ErrorAction Stop)) {
+        if ($item.Name -eq ".aigit-managed") { continue }
+        $rel = $item.FullName.Substring($rootFull.Length).TrimStart('\', '/').Replace('\', '/')
+        $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $rows.Add("$hash  $rel")
+    }
+    $sorted = @($rows | Sort-Object { $_ })
+    if ($sorted.Count -eq 0) { return "" }
+    return ($sorted -join "`n") + "`n"
+}
+
+function Write-Utf8NoBom {
+    param([string]$Path, [string]$Text)
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Text, $enc)
+}
+
+function Install-OneSkillTo {
+    param([string]$SrcDir, [string]$DstRoot, [string]$Name)
+    $dst = Join-Path $DstRoot $Name
+    if (Test-Path -LiteralPath $dst) {
+        $item = Get-Item -LiteralPath $dst -Force
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Write-Host "跳过全局技能 ${dst}：目标是符号链接或联接，已保留。"
+            return
+        }
+        if (-not $item.PSIsContainer) {
+            Write-Host "跳过全局技能 ${dst}：目标已存在且不是目录，已保留。"
+            return
+        }
+        if (Test-SkillDirHasSpecial $dst) {
+            Write-Host "跳过全局技能 ${dst}：目录含符号链接或联接，已保留。"
+            return
+        }
+    }
+    if (Test-SkillDirHasSpecial $SrcDir) {
+        Write-Host "跳过全局技能 ${dst}：源目录含符号链接或联接。"
+        return
+    }
+    $srcManifest = Get-SkillDirManifest $SrcDir
+    $isUpdate = $false
+    if (Test-Path -LiteralPath $dst -PathType Container) {
+        $curManifest = Get-SkillDirManifest $dst
+        if ($curManifest -eq $srcManifest) {
+            if ($DryRun) { Write-Host "[dry-run] 全局技能已是最新：$dst" }
+            return
+        }
+        $markerPath = Join-Path $dst ".aigit-managed"
+        $markerText = ""
+        if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+            $markerText = [System.IO.File]::ReadAllText($markerPath).Replace("`r`n", "`n")
+        }
+        if (-not $markerText -or $markerText -ne $curManifest) {
+            Write-Host "跳过全局技能 ${dst}：检测到手改、额外文件或同名外来技能，已保留。"
+            return
+        }
+        $isUpdate = $true
+        if ($DryRun) { Write-Host "[dry-run] 将更新受管全局技能：$dst"; return }
+    } elseif ($DryRun) {
+        Write-Host "[dry-run] 将安装全局技能：$dst"
+        return
+    }
+    New-Item -ItemType Directory -Path $DstRoot -Force | Out-Null
+    $stage = Join-Path $DstRoot (".$Name.staging-$PID")
+    $backup = Join-Path $DstRoot (".$Name.old-$PID")
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+    try {
+        Copy-Item -LiteralPath $SrcDir -Destination $stage -Recurse -Force -ErrorAction Stop
+        Write-Utf8NoBom (Join-Path $stage ".aigit-managed") $srcManifest
+        if ($isUpdate) {
+            Move-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction Stop
+            try {
+                Move-Item -LiteralPath $stage -Destination $dst -Force -ErrorAction Stop
+            } catch {
+                try { Move-Item -LiteralPath $backup -Destination $dst -Force -ErrorAction Stop } catch {}
+                throw
+            }
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "已更新全局技能：$dst"
+        } else {
+            Move-Item -LiteralPath $stage -Destination $dst -Force -ErrorAction Stop
+            Write-Host "已安装全局技能：$dst"
+        }
+    } catch {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+        [Console]::Error.WriteLine("警告：写入技能目录 $dst 失败（$($_.Exception.Message)），已保留原状。")
+    }
+}
+
+function Install-Skills {
+    param([string]$SkillsRoot)
+    if ($NoInstallSkill) { Write-Host "已指定 -NoInstallSkill，跳过全局 AI 技能安装。"; return }
+    if (-not (Test-Path -LiteralPath $SkillsRoot -PathType Container)) { return }
+    $roots = @(Get-SkillTargetRoots)
+    foreach ($skillDir in @(Get-ChildItem -LiteralPath $SkillsRoot -Directory -ErrorAction SilentlyContinue)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $skillDir.FullName "SKILL.md") -PathType Leaf)) { continue }
+        foreach ($r in $roots) {
+            if ($r) { Install-OneSkillTo $skillDir.FullName $r $skillDir.Name }
+        }
+    }
+}
+
+function Show-SkillsDryRunHint {
+    if ($NoInstallSkill) { Write-Host "已指定 -NoInstallSkill，跳过全局 AI 技能安装。"; return }
+    foreach ($r in @(Get-SkillTargetRoots)) {
+        if ($r) { Write-Host "[dry-run] 若安装包包含 skills\，将同步全局技能到：$r" }
+    }
+}
+
 function Download-ToFile {
     param([string]$Url, [string]$Dest, [string]$Step)
     if ($Url -match '^file://') {
@@ -415,12 +552,13 @@ if ($Rollback) {
         Fail-Step "退回版本" "没有可退回的上一版本（当前版本：$cur）" "如需切换其他已装版本，请使用 -Version <版本号>"
     }
     if ($DryRun) {
-        Write-Host "[dry-run] 将从版本 $cur 退回到上一版 $prev"; Switch-CurrentJunction $InstallDir $prev; exit 0
+        Write-Host "[dry-run] 将从版本 $cur 退回到上一版 $prev"; Switch-CurrentJunction $InstallDir $prev; Install-Skills (Join-Path (Join-Path $InstallDir $prev) "skills"); exit 0
     }
     $removedBins = @(Get-RemovedBins (Join-Path (Join-Path $InstallDir $cur) "bin") (Join-Path (Join-Path $InstallDir $prev) "bin"))
     Switch-CurrentJunction $InstallDir $prev
     $nextHist = @(Read-History $InstallDir | Where-Object { $_ -ne $cur -and (Test-InstalledVersion $InstallDir $_) })
     Write-History $InstallDir $nextHist
+    Install-Skills (Join-Path (Join-Path $InstallDir "current") "skills")
     Write-Host "已从 $cur 退回到 $prev（$InstallDir\current -> $prev）。"
     Write-RemovedBinsNotice $cur $prev $removedBins
     exit 0
@@ -429,15 +567,16 @@ if ($Rollback) {
 # 路径二：仅指定 -Version 且该版本已安装
 if (-not $From -and $ReqVersion -and -not $Force -and (Test-InstalledVersion $InstallDir $ReqVersion)) {
     $cur = Get-CurrentVersion $InstallDir
-    if ($cur -eq $ReqVersion) { Write-Host "版本 $ReqVersion 已是当前版本，无需改动。"; Ensure-UserPath $InstallDir; Write-NextSteps $InstallDir; exit 0 }
+    if ($cur -eq $ReqVersion) { Write-Host "版本 $ReqVersion 已是当前版本，无需改动。"; Ensure-UserPath $InstallDir; Install-Skills (Join-Path (Join-Path $InstallDir "current") "skills"); Write-NextSteps $InstallDir; exit 0 }
     if ($DryRun) {
         Write-Host "[dry-run] 版本 $ReqVersion 已安装在 $InstallDir\$ReqVersion，将直接切换（不重新下载）"
-        Switch-CurrentJunction $InstallDir $ReqVersion; Ensure-UserPath $InstallDir; exit 0
+        Switch-CurrentJunction $InstallDir $ReqVersion; Ensure-UserPath $InstallDir; Install-Skills (Join-Path (Join-Path $InstallDir $ReqVersion) "skills"); exit 0
     }
     $removedBins = if ($cur) { @(Get-RemovedBins (Join-Path (Join-Path $InstallDir $cur) "bin") (Join-Path (Join-Path $InstallDir $ReqVersion) "bin")) } else { @() }
     Switch-CurrentJunction $InstallDir $ReqVersion
     Push-History $InstallDir $ReqVersion
     Ensure-UserPath $InstallDir
+    Install-Skills (Join-Path (Join-Path $InstallDir "current") "skills")
     Write-Host "已切换到已安装版本 $ReqVersion。"
     Write-RemovedBinsNotice $cur $ReqVersion $removedBins
     Write-NextSteps $InstallDir
@@ -500,6 +639,7 @@ if ($DryRun) {
         Write-Host "[dry-run] 将切换目录联接：$InstallDir\current -> <版本>"
     }
     Ensure-UserPath $InstallDir
+    Show-SkillsDryRunHint
     exit 0
 }
 
@@ -553,6 +693,7 @@ try {
         if (-not $Force -and $cur -eq $inferredVer -and (Test-InstalledVersion $InstallDir $inferredVer)) {
             Write-Host "版本 $inferredVer 已是当前版本，无需改动。"
             Ensure-UserPath $InstallDir
+            Install-Skills (Join-Path (Join-Path $InstallDir "current") "skills")
             Write-NextSteps $InstallDir
             exit 0
         }
@@ -597,6 +738,7 @@ try {
     if (-not $Force -and $cur -eq $finalVer -and (Test-InstalledVersion $InstallDir $finalVer)) {
         Write-Host "版本 $finalVer 已是当前版本，无需改动。"
         Ensure-UserPath $InstallDir
+        Install-Skills (Join-Path (Join-Path $InstallDir "current") "skills")
         Write-NextSteps $InstallDir
         exit 0
     }
@@ -633,6 +775,7 @@ try {
     Push-History $InstallDir $finalVer
     Prune-OldVersions $InstallDir $finalVer
     Ensure-UserPath $InstallDir
+    Install-Skills (Join-Path (Join-Path $InstallDir "current") "skills")
 
     Write-Host "已安装 aigit $finalVer 到 $destDir（current -> $finalVer）。"
     Write-RemovedBinsNotice $cur $finalVer $removedBins

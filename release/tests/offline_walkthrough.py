@@ -25,6 +25,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SH = REPO_ROOT / "release" / "install.sh"
 HOSTS_SRC = REPO_ROOT / "aigit-plus" / "aigit-agent" / "hosts"
+SKILLS_SRC = REPO_ROOT / "skills"
 DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-host" / "aigit-agent-demo"
 
 OLD_VER = "0.2.9"
@@ -171,6 +172,8 @@ def build_local_archive(bin_dir: Path, out_dir: Path, ver: str, target: str, bin
             shutil.copy2(bin_dir / name, dst)
             dst.chmod(0o755)
         shutil.copytree(HOSTS_SRC, pkg_dir / "hosts")
+        if SKILLS_SRC.is_dir():
+            shutil.copytree(SKILLS_SRC, pkg_dir / "skills")
         lines = [f"aigit {ver}", f"target: {target}", "mode: simulated-local-offline", "", f"binaries ({len(bins)}):"]
         lines.extend(f"  - {b}" for b in bins)
         (pkg_dir / "RELEASE.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -236,6 +239,8 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     check(not (home / ".bashrc").exists() and not (home / ".profile").exists(), "--no-modify-path 不应改写启动文件")
     for h in ("agy", "claude", "codex", "dsh"):
         check((prefix / "current" / "hosts" / h).is_dir(), f"安装包缺少 hosts/{h}")
+    check((prefix / "current" / "skills" / "aigit" / "SKILL.md").is_file(), "安装包缺少 skills/aigit/SKILL.md")
+    check((home / ".agents" / "skills" / "aigit" / "SKILL.md").is_file(), "install.sh 未安装全局技能到 ~/.agents/skills/aigit/SKILL.md")
     check_codex_package(prefix / "current")
 
     run(["sh", str(INSTALL_SH), "--install-dir", str(prefix)], root, base_env)

@@ -259,12 +259,18 @@ ARCHIVE_NAME="${PKG_ROOT}.${ARCHIVE_EXT}"
 ARCHIVE_PATH="${OUT_DIR%/}/${ARCHIVE_NAME}"
 SHA_PATH="${ARCHIVE_PATH}.sha256"
 
-# 预演和 RELEASE.txt 共用宿主目录清单，避免依赖 macOS find 不支持的 -printf。
+# 预演和 RELEASE.txt 共用宿主目录与技能目录清单，避免依赖 macOS find 不支持的 -printf。
 HOSTS_SRC="$REPO_ROOT/aigit-plus/aigit-agent/hosts"
 HOSTS_LIST=()
 for host_dir in "$HOSTS_SRC"/*; do
     [ -d "$host_dir" ] || continue
     HOSTS_LIST+=("hosts/${host_dir##*/}")
+done
+SKILLS_SRC="$REPO_ROOT/skills"
+SKILLS_LIST=()
+for skill_dir in "$SKILLS_SRC"/*; do
+    [ -d "$skill_dir" ] && [ -f "$skill_dir/SKILL.md" ] || continue
+    SKILLS_LIST+=("skills/${skill_dir##*/}")
 done
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -286,6 +292,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         done
     fi
     echo "  宿主包：  ${HOSTS_LIST[*]:-无}"
+    echo "  技能包：  ${SKILLS_LIST[*]:-无}"
     echo "  输出包：  $ARCHIVE_PATH"
     echo "  校验文件：$SHA_PATH"
     exit 0
@@ -389,6 +396,14 @@ done
 
 if [ -d "$HOSTS_SRC" ]; then
     cp -a "$HOSTS_SRC/." "$PKG_DIR/hosts/"
+fi
+
+if [ "${#SKILLS_LIST[@]}" -gt 0 ]; then
+    mkdir -p "$PKG_DIR/skills"
+    for skill_rel in "${SKILLS_LIST[@]}"; do
+        skill_name="${skill_rel#skills/}"
+        cp -a "$SKILLS_SRC/$skill_name" "$PKG_DIR/skills/$skill_name"
+    done
 fi
 
 GLIBC_NOTE=""
@@ -505,6 +520,13 @@ fi
         echo "hosts:"
         for h in "${HOSTS_LIST[@]}"; do
             echo "  - $h"
+        done
+    fi
+    if [ "${#SKILLS_LIST[@]}" -gt 0 ]; then
+        echo ""
+        echo "skills:"
+        for s in "${SKILLS_LIST[@]}"; do
+            echo "  - $s"
         done
     fi
     echo ""
