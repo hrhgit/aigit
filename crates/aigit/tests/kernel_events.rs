@@ -1,15 +1,11 @@
 //! Kernel event stream filtering and snapshot consistency (`publish::events`).
 mod common;
 
-use common::Lab;
-use serde_json::json;
+#[path = "kernel_events/native.rs"]
+mod storage;
 
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
+use common::{Lab, event_storage::EventStorage};
+use serde_json::json;
 
 // 大量全仓 main_advanced 事件不会挤掉工作目录 status/sync 的 200 条事件窗口。
 #[test]
@@ -21,35 +17,30 @@ fn events_exclude_prevents_main_advanced_starvation_in_report() {
     let change = lab.change(&w);
 
     // Inject >210 durable main_advanced events followed by a change-specific event.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let mut last_seq = 0i64;
+    let mut events = Vec::with_capacity(217);
     for i in 0..215 {
-        db.execute(
-            "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'main_advanced', NULL, ?2)",
-            rusqlite::params![unix_now(), format!(r#"{{"to":"m{i}"}}"#)],
-        )
-        .unwrap();
-        last_seq = db.last_insert_rowid();
+        events.push((
+            "main_advanced".to_owned(),
+            None,
+            format!(r#"{{"to":"m{i}"}}"#),
+        ));
     }
-    db.execute(
-        "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'conflict_found', ?2, ?3)",
-        rusqlite::params![unix_now(), &change, r#"{"paths":["f.txt"],"with":null}"#],
-    )
-    .unwrap();
-    let conflict_seq = db.last_insert_rowid();
+    events.push((
+        "conflict_found".to_owned(),
+        Some(change.clone()),
+        r#"{"paths":["f.txt"],"with":null}"#.to_owned(),
+    ));
+    let conflict_index = events.len() - 1;
     // Trailing main_advanced after conflict_found.
-    db.execute(
-        "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'main_advanced', NULL, ?2)",
-        rusqlite::params![unix_now(), r#"{"to":"m_tail"}"#],
-    )
-    .unwrap();
-    let tail_seq = db.last_insert_rowid();
-    db.execute(
-        "INSERT INTO meta(key, value) VALUES('events_durable', ?1) ON CONFLICT(key) DO UPDATE SET value=?1",
-        [tail_seq.to_string()],
-    )
-    .unwrap();
-    drop(db);
+    events.push((
+        "main_advanced".to_owned(),
+        None,
+        r#"{"to":"m_tail"}"#.to_owned(),
+    ));
+    let seqs = storage::append_many(&lab, &events, true);
+    let last_seq = seqs[214];
+    let conflict_seq = seqs[conflict_index];
+    let tail_seq = *seqs.last().unwrap();
     assert!(conflict_seq > last_seq);
 
     // Read-only status still sees conflict_found despite 215 preceding main_advanced events.
@@ -85,14 +76,11 @@ fn events_exclude_uses_one_snapshot_and_does_not_skip_concurrent_events() {
     let change = lab.change(&w);
 
     // Seed a trailing excluded event so query 2 advances `next` past it.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute(
-        "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'main_advanced', NULL, '{}')",
-        [unix_now()],
-    )
-    .unwrap();
-    let before_seq = db.last_insert_rowid();
-    drop(db);
+    let before_seq = storage::append_many(
+        &lab,
+        &[("main_advanced".to_owned(), None, "{}".to_owned())],
+        false,
+    )[0];
 
     let gate = lab.root.join("events-snap-gate");
     std::fs::create_dir_all(&gate).unwrap();
@@ -125,14 +113,15 @@ fn events_exclude_uses_one_snapshot_and_does_not_skip_concurrent_events() {
         assert!(gate.join("reached").exists(), "pause point must be hit");
 
         // Another writer commits a non-excluded event while reader is between query 1 and query 2.
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        db.execute(
-            "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'conflict_found', ?2, '{\"paths\":[\"f.txt\"]}')",
-            rusqlite::params![unix_now(), &change],
-        )
-        .unwrap();
-        let concurrent_seq = db.last_insert_rowid();
-        drop(db);
+        let concurrent_seq = storage::append_many(
+            &lab,
+            &[(
+                "conflict_found".to_owned(),
+                Some(change.clone()),
+                r#"{"paths":["f.txt"]}"#.to_owned(),
+            )],
+            false,
+        )[0];
 
         std::fs::write(gate.join("go"), "").unwrap();
         (reader.join().unwrap(), concurrent_seq)
@@ -170,32 +159,14 @@ fn events_exclude_uses_one_snapshot_and_does_not_skip_concurrent_events() {
 /// Events put straight into the data, as nothing else hands them out:
 /// none of them is on the disk yet (`events_durable` stays where it was).
 fn seed_events(lab: &Lab, n: usize) -> (i64, i64) {
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let durable: i64 = db
-        .query_row(
-            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    for _ in 0..n {
-        db.execute(
-            "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'note', NULL, '{}')",
-            [unix_now()],
-        )
-        .unwrap();
-    }
-    (durable, db.last_insert_rowid())
+    let low = durable(lab);
+    let notes = vec![("note".to_owned(), None, "{}".to_owned()); n];
+    let seqs = storage::append_many(lab, &notes, false);
+    (low, seqs.last().copied().unwrap_or(low))
 }
 
 fn durable(lab: &Lab) -> i64 {
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.query_row(
-        "SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
+    storage::durable(lab)
 }
 
 // M11: a reader that saw the durable mark low and was overtaken while it
@@ -253,17 +224,17 @@ fn status_with_events_reads_once_and_writes_nothing_when_all_is_on_disk() {
     assert!(evs.iter().any(|e| e["kind"] == "opened"), "{}", first.out);
     assert_eq!(first.json["changes"][0]["id"], change);
     let next = first.json["next"].as_i64().unwrap();
-    assert!(durable(&lab) >= next);
-
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let version = |db: &rusqlite::Connection| -> i64 {
-        db.query_row("PRAGMA data_version", [], |r| r.get(0))
-            .unwrap()
-    };
-    let before = version(&db);
+    let store = EventStorage::open(&lab);
+    assert!(store.durable() >= next);
+    let version = store.data_version();
     let again = lab.request(ask);
+    assert_eq!(again.code, 0, "{}", again.out);
     assert_eq!(again.json["events"], first.json["events"], "{}", again.out);
-    assert_eq!(version(&db), before, "a read with all on the disk wrote");
+    assert_eq!(
+        store.data_version(),
+        version,
+        "a read with all on the disk wrote"
+    );
 
     let bad = lab.request(json!({"op": "changes", "ids": [change], "events": 3}));
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);

@@ -1,4 +1,4 @@
-//! Reconciling SQLite state with `refs/aigit/main`: the single recovery path.
+//! Reconciling stored state with `refs/aigit/main`: the single recovery path.
 //!
 //! `meta["trunk_main"]` and `meta["trunk_step"]` record which trunk commit and
 //! first-parent step `trunk_landings` reflects. They are written in the same
@@ -6,10 +6,7 @@
 //! mark is missing or does not lead to the current main (non-ancestor move,
 //! unknown fork step), reconciliation takes the single full-rebuild path from
 //! git history.
-#[cfg(not(feature = "native-store"))]
 use super::history::{ReconcileMode, apply_reconcile};
-#[cfg(feature = "native-store")]
-use super::history_native::{ReconcileMode, apply_reconcile};
 use super::{MAIN, Store, failpoint, test_pause};
 use crate::error::{Error, Result, err};
 use crate::git::history::build_step_batches;
@@ -144,7 +141,6 @@ impl Store {
                 queue_empty = true;
             } else if force_pass {
                 if let Some(_lock) = self.try_take_lock("queue.lock")? {
-                    let _defer = self.defer_wal_checkpoint()?;
                     let cur = self.meta("last_main")?.unwrap_or(main);
                     let (fm, moved) = opening_pass_locked(self, &cur, &mut merge_batch, false)?;
                     main = fm;
@@ -152,7 +148,6 @@ impl Store {
                 }
             } else {
                 let _lock = crate::platform::LockGuard::take(&self.dir.join("queue.lock"))?;
-                let _defer = self.defer_wal_checkpoint()?;
                 let cur = self.meta("last_main")?.unwrap_or(main);
                 let (fm, moved) = opening_pass_locked(self, &cur, &mut merge_batch, false)?;
                 main = fm;
@@ -175,10 +170,8 @@ impl Store {
         }
         if let Some(_lock) = self.try_take_lock("queue.lock")? {
             let mut merge_batch = MergeBatch::default();
-            let _defer = self.defer_wal_checkpoint()?;
             let cur = self.meta("last_main")?.unwrap_or(cached);
             let (fm, moved) = opening_pass_locked(self, &cur, &mut merge_batch, false)?;
-            drop(_defer);
             drop(_lock);
             if merge_batch.has_pending() {
                 let _ = self.write(|db| merge_batch.flush(db));
@@ -228,7 +221,7 @@ impl Store {
         Ok(main)
     }
 
-    /// Reconcile `refs/aigit/main` into SQLite without computing conflicts.
+    /// Reconcile `refs/aigit/main` into the store without computing conflicts.
     /// Returns `(main, needs_refresh)`.
     /// Record one observed movement of `refs/aigit/main` and settle the
     /// corresponding queue entries.  All callers use this transition, whether
@@ -291,7 +284,7 @@ impl Store {
         Ok((main, main_moved || changed))
     }
 
-    /// Delete the queue candidate ref after its durable SQLite transition.
+    /// Delete the queue candidate ref after its durable transition.
     /// Candidate refs are Git projections owned by the center, rather than a
     /// queue implementation detail, so cleanup stays beside the transition
     /// that returns settled entry ids.
@@ -412,20 +405,7 @@ impl Store {
         let fork_step = fork
             .filter(|(n, fp)| *fp && (1..=step).contains(n))
             .map(|(n, _)| n);
-        let old_ids = {
-            #[cfg(feature = "native-store")]
-            {
-                super::landings::positions_above(&self.db, fork_step.unwrap_or(0))?
-            }
-            #[cfg(not(feature = "native-store"))]
-            {
-                super::column(
-                    &self.db,
-                    "SELECT sha FROM trunk_positions WHERE step>?1",
-                    [fork_step.unwrap_or(0)],
-                )?
-            }
-        };
+        let old_ids = super::landings::positions_above(&self.db, fork_step.unwrap_or(0))?;
         let boundary = boundary.map(str::to_owned);
         commits.extend(self.git.commits_by_id(&old_ids)?);
         let stop = fork_step.and(boundary.as_deref());

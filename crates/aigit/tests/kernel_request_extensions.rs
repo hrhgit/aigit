@@ -3,23 +3,12 @@
 //! durability), and per-request advisory `warnings`.
 mod common;
 
-use common::{Lab, helper_version, landed};
-use rusqlite::Connection;
+use common::{Lab, helper_version, landed, native_durable_events as read_events_durable};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-
-fn read_events_durable(lab: &Lab) -> i64 {
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    db.query_row(
-        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0)",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
 
 fn dir_id_of(lab: &Lab, worktree: &std::path::Path) -> String {
     let gitdir = lab.git(worktree, &["rev-parse", "--absolute-git-dir"]);

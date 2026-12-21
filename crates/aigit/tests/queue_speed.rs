@@ -7,6 +7,23 @@ use common::{Lab, helper_version};
 use serde_json::json;
 use std::time::Instant;
 
+fn conflict_snapshot(lab: &Lab, change: &str) -> (usize, usize) {
+    let db = common::native_db(lab);
+    db.read(|db| {
+        let stale = db.scan(&[29]..&[30], false, usize::MAX)?.len();
+        let with_change = db
+            .scan(&[27]..&[28], false, usize::MAX)?
+            .into_iter()
+            .filter(|(_, bytes)| {
+                let row: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                row["a"].as_str() == Some(change) || row["b"].as_str() == Some(change)
+            })
+            .count();
+        Ok::<_, std::io::Error>((stale, with_change))
+    })
+    .unwrap()
+}
+
 /// `open` changes that are only published and `queued` changes that are
 /// asked to land, each in a file of its own. Returns the queued changes.
 fn changes(lab: &Lab, open: usize, queued: usize) -> Vec<String> {
@@ -60,13 +77,8 @@ fn conflicts_are_up_to_date_after_a_batch() {
     assert_eq!(r.code, 0, "{}", r.out);
     run_ms(&lab);
     // Read before any other command, which would catch up by itself.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let owed: i64 = db
-        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
-        .unwrap();
+    let (owed, with_late) = conflict_snapshot(&lab, &late);
     assert_eq!(owed, 0, "the conflicts were worked out after the batch");
-    let sql = "SELECT COUNT(*) FROM conflicts WHERE a=?1 OR b=?1";
-    let with_late: i64 = db.query_row(sql, [&late], |r| r.get(0)).unwrap();
     assert_eq!(with_late, 1, "its conflict, with main as it is now");
     for change in &queued {
         let st = lab

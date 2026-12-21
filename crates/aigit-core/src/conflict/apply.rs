@@ -1,11 +1,10 @@
-//! Applying a precomputed conflict diff sparsely inside SQLite's write lock (#21).
-use super::announce;
+//! Applying a precomputed conflict diff sparsely inside the write lock (#21).
+use super::{announce, records};
 use crate::error::Result;
 use crate::merges::MergeBatch;
 use crate::publish::latest_open;
 use crate::store::Connection;
-use crate::store::{mark_stale, now, rows};
-use rusqlite::params;
+use crate::store::mark_stale;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) struct Found {
@@ -16,7 +15,7 @@ pub(super) struct Found {
     pub(super) paths: Vec<String>,
 }
 
-/// Output of conflict computation outside SQLite's write lock, applied sparsely.
+/// Output of conflict computation outside the write lock, applied sparsely.
 #[derive(Default)]
 pub(super) struct Computed {
     pub(super) active: BTreeMap<(String, String), Found>,
@@ -80,19 +79,7 @@ pub(super) fn apply_computed(
         .into_iter()
         .map(|l| (l.change, l.version))
         .collect();
-    let existing: Vec<ExistingRow> = if scopes.len() == 1 {
-        rows(
-            db,
-            "SELECT a, b, a_version, b_version, paths FROM conflicts WHERE a=?1 OR b=?1",
-            [&scopes[0]],
-        )?
-    } else {
-        rows(
-            db,
-            "SELECT a, b, a_version, b_version, paths FROM conflicts",
-            [],
-        )?
-    };
+    let existing = records::existing(db, scopes)?;
     write_active(db, computed, &current_open, &existing)?;
     clear_gone(db, scopes, computed, &current_open, &existing)?;
     computed.retry(db, &current_open)
@@ -125,33 +112,12 @@ fn write_active(
         let paths = serde_json::to_string(&f.paths)?;
         match existing_map.get(&(f.a.as_str(), f.b.as_str())) {
             None => {
-                db.prepare_cached(
-                    "INSERT INTO conflicts(a, b, a_version, b_version, paths, since)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                )?
-                .execute(params![
-                    f.a,
-                    f.b,
-                    f.a_version,
-                    f.b_version,
-                    paths,
-                    now()
-                ])?;
+                records::save(db, f, &paths, true)?;
                 announce(db, "conflict_found", &f.a, &f.b, &f.paths)?;
             }
             Some(&(old_av, old_bv, old_paths)) => {
                 if old_av != f.a_version || old_bv != f.b_version || old_paths != paths {
-                    db.prepare_cached(
-                        "UPDATE conflicts SET a_version=?3, b_version=?4, paths=?5
-                         WHERE a=?1 AND b=?2",
-                    )?
-                    .execute(params![
-                        f.a,
-                        f.b,
-                        f.a_version,
-                        f.b_version,
-                        paths
-                    ])?;
+                    records::save(db, f, &paths, false)?;
                     if old_paths != paths {
                         announce(db, "conflict_found", &f.a, &f.b, &f.paths)?;
                     }
@@ -199,14 +165,12 @@ fn clear_gone(
                 // Keep paths and since for event comparison. Withhold the
                 // endorsement even if only the merge rules changed.
                 if !av.is_empty() {
-                    db.prepare_cached("UPDATE conflicts SET a_version='' WHERE a=?1 AND b=?2")?
-                        .execute([a, b])?;
+                    records::hide(db, a, b)?;
                 }
                 continue;
             }
         }
-        db.prepare_cached("DELETE FROM conflicts WHERE a=?1 AND b=?2")?
-            .execute([a, b])?;
+        records::remove(db, a, b)?;
         announce(db, "conflict_cleared", a, b, &[])?;
     }
     Ok(())

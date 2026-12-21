@@ -56,25 +56,7 @@ pub(super) fn emit_state_diff(
     for ch in lost_changes {
         // Keep `close_reason='landed'` to preserve `formal/queue-v3-golden.jsonl`
         // Scenario #18 (`closed_change_refused`).
-        #[cfg(not(feature = "native-store"))]
-        let reopened = db.execute(
-            "UPDATE changes SET state='open', closed=NULL, close_reason=NULL
-             WHERE id=?1 AND state='closed' AND close_reason='landed'",
-            [ch],
-        )? > 0;
-        #[cfg(feature = "native-store")]
-        let reopened = if let Some(mut row) = crate::store::native::Change::get(db, ch)? {
-            if row.closed.is_some() && row.close_reason.as_deref() == Some("landed") {
-                row.closed = None;
-                row.close_reason = None;
-                row.save(db, row.dir_id.as_deref())?;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let reopened = crate::publish::reopen(db, ch)?;
         if reopened {
             reopened_changes.insert(ch.to_string());
         }

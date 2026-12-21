@@ -7,7 +7,6 @@
 #![cfg(unix)]
 use crate::common::{AIGIT, Lab, helper_version, test_path, write_exec};
 use crate::tree_of;
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
@@ -69,24 +68,24 @@ fn key_after(lab: &Lab, dir: &Path, path: &OsString, exec: Option<&Path>, req: &
         "{req}: {said} {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    db(lab)
-        .query_row("SELECT value FROM meta WHERE key='merge_rules'", [], |r| {
-            r.get(0)
-        })
-        .unwrap()
+    merge_rules(lab)
 }
 
-fn db(lab: &Lab) -> Connection {
-    Connection::open(lab.data().join("state.db")).unwrap()
+fn merge_rules(lab: &Lab) -> String {
+    crate::common::native_json(
+        lab,
+        &crate::common::native_key(1, &[crate::common::NativeKeyPart::Text("merge_rules")]),
+    )
+    .and_then(|v| v.as_str().map(str::to_owned))
+    .unwrap()
 }
 
 fn cached_keys(lab: &Lab) -> Vec<String> {
-    db(lab)
-        .prepare("SELECT DISTINCT rules FROM merges")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
+    crate::common::native_json_rows(lab, 30)
+        .into_iter()
+        .map(|(key, _)| crate::common::native_key_texts(&key, 4)[0].clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 

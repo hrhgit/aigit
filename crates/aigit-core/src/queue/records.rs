@@ -212,35 +212,6 @@ pub(super) fn candidate_ids(db: &Connection, commit: &str) -> Result<Vec<i64>> {
     active_ids(db, Index::Candidate.text(commit))
 }
 
-pub(super) fn candidate_matches(
-    db: &Connection,
-    commit: &str,
-    request: &LandMatch<'_>,
-) -> Result<Vec<i64>> {
-    let ids = candidate_ids(db, commit)?;
-    Ok(ids
-        .into_iter()
-        .filter(|id| {
-            let Ok(Some(row)) = get(db, *id) else {
-                return false;
-            };
-            match request {
-                LandMatch::Land { change, version } => {
-                    row.kind == "land" && row.change_id == *change && row.version == *version
-                }
-                LandMatch::Revert { landing } => {
-                    row.kind == "revert" && row.reverts.as_deref() == Some(*landing)
-                }
-                LandMatch::Rollback { target, upto } => {
-                    row.kind == "rollback"
-                        && row.to.as_deref() == Some(*target)
-                        && row.upto.as_deref() == Some(*upto)
-                }
-            }
-        })
-        .collect())
-}
-
 pub(super) fn issued(db: &Connection, commit: &str, change: Option<&str>) -> Result<bool> {
     Ok(Index::Candidate.text(commit).exists(db)?
         || Index::CandidateEvent
@@ -431,7 +402,7 @@ fn targets(db: &Connection, commit: &str) -> Result<BTreeSet<i64>> {
     Ok(ids)
 }
 
-type VerdictEntry = (i64, String, String, String, Option<String>);
+use super::VerdictEntry;
 
 pub(super) fn verdict_entries(db: &Connection, commit: &str) -> Result<Vec<VerdictEntry>> {
     let mut rows = Vec::new();

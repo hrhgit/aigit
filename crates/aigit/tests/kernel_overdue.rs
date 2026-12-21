@@ -3,44 +3,47 @@
 //! (`docs/core/merge.md`, "谁来推动队列" and section 4).
 mod common;
 
-use common::{Lab, queued};
-use serde_json::Value;
+use common::{Lab, event_storage::EventStorage, queued};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-fn db(lab: &Lab) -> rusqlite::Connection {
-    rusqlite::Connection::open(lab.data().join("state.db")).unwrap()
-}
-
-/// Make it look as if `col` of request `id` was written `secs` ago.
-fn age(lab: &Lab, id: i64, col: &str, secs: i64) {
-    let sql = format!("UPDATE queue SET {col} = {col} - ?2 WHERE id=?1");
-    db(lab).execute(&sql, [id, secs]).unwrap();
+/// Make it look as if request `id` joined the queue `secs` ago.
+fn age_enqueue(lab: &Lab, id: i64, secs: i64) {
+    common::native_update_rows(lab, 20, |row| {
+        if row["entry"].as_i64() == Some(id) {
+            row["enqueued"] = json!(row["enqueued"].as_i64().unwrap() - secs);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Make it look as if check `by`'s verdict on request `id` (candidate or version)
 /// was recorded `secs` ago.
 fn age_verdict(lab: &Lab, id: i64, by: &str, secs: i64) {
-    let conn = db(lab);
-    let (cand, ver): (Option<String>, String) = conn
-        .query_row(
-            "SELECT candidate, version FROM queue WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let queue = common::native_json_rows(lab, 20)
+        .into_iter()
+        .find_map(|(_, row)| (row["entry"].as_i64() == Some(id)).then_some(row))
         .unwrap();
-    let mut updated = 0usize;
-    for commit in cand.into_iter().chain(std::iter::once(ver)) {
-        if commit.is_empty() {
-            continue;
+    let cand = queue["candidate"].as_str().map(str::to_owned);
+    let ver = queue["version"].as_str().map(str::to_owned);
+    let mut updated = 0;
+    common::native_update_rows(lab, 26, |row| {
+        if row["by"].as_str() == Some(by)
+            && [cand.as_deref(), ver.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|commit| row["commit"].as_str() == Some(commit))
+        {
+            row["time"] = json!(row["time"].as_i64().unwrap() - secs);
+            updated += 1;
+            true
+        } else {
+            false
         }
-        updated += conn
-            .execute(
-                "UPDATE verdicts SET time = time - ?1 WHERE by = ?2 AND commit_sha = ?3",
-                rusqlite::params![secs, by, commit],
-            )
-            .unwrap();
-    }
+    });
     assert!(updated > 0, "no verdict row aged for entry {id} by {by}");
 }
 
@@ -140,7 +143,7 @@ fn a_request_in_line_too_long_is_alarmed_about_on_status() {
 
     // Half an hour by default, counted from when it was put in line; the one
     // that waits is the one said, not the one behind it.
-    age(&lab, id, "enqueued", 1801);
+    age_enqueue(&lab, id, 1801);
     let said = alarms(&lab);
     assert_eq!(said.len(), 1, "{said:?}");
     let a = &said[0];
@@ -162,7 +165,7 @@ fn a_request_in_line_too_long_is_alarmed_about_on_status() {
     assert_eq!(lab.count("queue_alarm", None), 0);
 
     // The one behind, queued: where it is in line.
-    age(&lab, behind, "enqueued", 1900);
+    age_enqueue(&lab, behind, 1900);
     let said = alarms(&lab);
     assert_eq!(said.len(), 2, "{said:?}");
     assert_eq!(
@@ -198,7 +201,7 @@ fn asking_again_for_a_change_in_line_keeps_its_count_and_its_time() {
     let (w, _change, first) = queued(&lab, "w1", 2, "v1");
     let id = first["entry"].as_i64().unwrap();
     lab.quiet(&lab.repo(), &["queue", "run"]);
-    age(&lab, id, "enqueued", 100);
+    age_enqueue(&lab, id, 100);
     let before = lab.entry(id);
     assert_eq!(before["attempts"], 1);
 
@@ -259,22 +262,15 @@ fn a_cancel_that_does_not_happen_says_why() {
     );
 }
 
-/// What each connection to the database has seen committed: unchanged
-/// when nobody else wrote.
-fn data_version(db: &rusqlite::Connection) -> i64 {
-    db.query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap()
-}
-
 // 161
 #[test]
 fn a_command_exit_with_nothing_due_writes_nothing() {
     let lab = Lab::new("exit-quiet");
-    let look = db(&lab);
+    let store = EventStorage::open(&lab);
     lab.ok(&lab.repo(), &["queue", "ls"]);
-    let before = data_version(&look);
+    let before = store.data_version();
     lab.ok(&lab.repo(), &["queue", "ls"]);
-    assert_eq!(data_version(&look), before, "an empty queue was written");
+    assert_eq!(store.data_version(), before, "an empty queue was written");
     assert!(!lab.data().join("queue.log").exists());
 
     // A request that waits, neither due to be asked again nor to be said.
@@ -282,9 +278,13 @@ fn a_command_exit_with_nothing_due_writes_nothing() {
     let (_w, _, entry) = queued(&lab, "w1", 2, "two");
     lab.quiet(&lab.repo(), &["queue", "run"]);
     lab.ok(&lab.repo(), &["queue", "ls"]);
-    let before = data_version(&look);
+    let before = store.data_version();
     lab.ok(&lab.repo(), &["queue", "ls"]);
-    assert_eq!(data_version(&look), before, "a request not due was written");
+    assert_eq!(
+        store.data_version(),
+        before,
+        "a request not due was written"
+    );
     assert!(
         !lab.data().join("queue.log").exists(),
         "a runner was started"
@@ -292,26 +292,26 @@ fn a_command_exit_with_nothing_due_writes_nothing() {
 
     // Even when an alarm is overdue, queue ls and status compute alarms on read
     // and never write to the database.
-    age(&lab, entry["entry"].as_i64().unwrap(), "enqueued", 1801);
-    let before = data_version(&look);
+    age_enqueue(&lab, entry["entry"].as_i64().unwrap(), 1801);
+    let before = store.data_version();
     lab.ok(&lab.repo(), &["queue", "ls"]);
     assert_eq!(
-        data_version(&look),
+        store.data_version(),
         before,
         "overdue alarm must not write DB"
     );
     let r = lab.quiet(&lab.repo(), &["status", "--no-plugins"]);
     assert_eq!(r["queue_alarms"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(
-        data_version(&look),
+        store.data_version(),
         before,
         "status reading alarms must not write DB"
     );
 }
 
-// 外置插件退出不私自开库（#12）；正常打开中心的命令在 user_version 对不上时补建缺的表并拉起处理程序推进队列。
+// #12 外置插件退出不写中心、不拉起处理程序。正常的 ls 则会推进队列。
 #[test]
-fn external_plugin_does_not_open_center_while_ls_updates_schema_and_kicks_runner() {
+fn external_plugin_leaves_center_unchanged_while_ls_kicks_runner() {
     let lab = Lab::new("ext-plugin-no-open");
     // With a pre-land check configured, `enqueue` keeps the entry queued for the runner.
     lab.hook("cat > /dev/null; exit 0");
@@ -319,55 +319,32 @@ fn external_plugin_does_not_open_center_while_ls_updates_schema_and_kicks_runner
     let id = entry["entry"].as_i64().unwrap();
     assert_eq!(entry["state"], "queued", "{entry}");
 
-    // Drop the recomputable `diffs` table and reset `user_version` so opening the center
-    // leaves an observable mark (`diffs` recreated).
-    let conn = db(&lab);
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
-    conn.execute_batch("DROP TABLE diffs; PRAGMA user_version=0;")
-        .unwrap();
-    drop(conn);
-
-    // An external plugin command does not open the center or touch SQLite on exit (#12).
     lab.plugin("noop", "exit 0");
+    let store = EventStorage::open(&lab);
+    let before = store.data_version();
+    let main = lab.main();
+    let log = lab.data().join("queue.log");
+    assert!(!log.exists());
     let out = lab.run(&lab.repo(), &["noop"], &[], None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
-    let conn = db(&lab);
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
-    let has_diffs_after_ext: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='diffs')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    drop(conn);
-    assert!(
-        !has_diffs_after_ext,
-        "external plugin exit must not open or update state.db"
+    assert_eq!(
+        store.data_version(),
+        before,
+        "external plugin wrote the center"
     );
+    assert!(!log.exists(), "external plugin started a runner");
+    assert_eq!(lab.main(), main, "external plugin advanced main");
 
-    // A command that opens the center recreates missing tables and kicks the runner.
     let out = lab.run(&lab.repo(), &["ls"], &[], None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
-    let conn = db(&lab);
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
-    let has_diffs: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='diffs')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    drop(conn);
-    assert!(has_diffs, "missing table must be recreated on open");
+    assert!(log.exists(), "ls did not start a runner");
 
+    // Poll passively so a queue read cannot finish the work on behalf of ls.
     lab.wait_until("runner to land queued entry", || {
-        lab.entry(id)["state"] == "landed"
+        store.latest_event_seq("landed").is_some()
     });
-    lab.settle();
+    lab.wait_idle();
+    assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.main_line("f.txt", 2), "two");
 }
 
@@ -431,9 +408,7 @@ exit 0"#,
         runner.join().unwrap()
     });
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    let q = lab
-        .request(serde_json::json!({"op": "queue", "entry": 1}))
-        .json;
+    let q = lab.request(json!({"op": "queue", "entry": 1})).json;
     let e = &q["entries"][0];
     assert_eq!(e["state"], "landed", "{e}");
     assert_eq!(e["attempts"], 2, "{e}");
@@ -471,7 +446,7 @@ fn a_rollback_asked_again_is_about_no_change() {
         log.display()
     ));
     let cur = lab.main();
-    let r = lab.request(serde_json::json!({
+    let r = lab.request(json!({
         "op": "enqueue",
         "to": start,
         "expect": {"main": cur}
@@ -485,8 +460,10 @@ fn a_rollback_asked_again_is_about_no_change() {
     assert_eq!(enq.len(), 1, "{enq:?}");
     assert!(enq[0]["change"].is_null(), "{}", enq[0]);
     let seq = enq[0]["seq"].as_i64().unwrap();
-    let sql = "SELECT change_id IS NULL FROM events WHERE seq=?1";
-    let stored: bool = db(&lab).query_row(sql, [seq], |r| r.get(0)).unwrap();
+    let stored = common::native_json_rows(&lab, 14)
+        .into_iter()
+        .find_map(|(_, row)| (row[0].as_i64() == Some(seq)).then_some(row[3].is_null()))
+        .unwrap();
     assert!(stored, "kept as no change, not as an empty one");
 
     lab.quiet(&lab.repo(), &["queue", "run"]);
@@ -499,7 +476,7 @@ fn a_rollback_asked_again_is_about_no_change() {
 }
 
 // 多条排队请求同时超期时，status 现算出的 queue_alarms 的 ahead 计数与排队顺序一致，
-// 且读取不开启 SQLite 写事务。
+// 且读取不写中心。
 #[test]
 fn multiple_overdue_entries_report_exact_ahead_and_skip_writes_when_not_due() {
     let mut lab = Lab::new("overdue-ahead-batch");
@@ -517,19 +494,19 @@ fn multiple_overdue_entries_report_exact_ahead_and_skip_writes_when_not_due() {
 
     // Warm up status once, then confirm reading status does zero DB writes.
     assert!(alarms(&lab).is_empty());
-    let probe = db(&lab);
-    let ver_before = data_version(&probe);
+    let store = EventStorage::open(&lab);
+    let ver_before = store.data_version();
     assert!(alarms(&lab).is_empty());
     assert_eq!(
-        data_version(&probe),
+        store.data_version(),
         ver_before,
         "status must not write DB when nothing is overdue"
     );
 
     // Age e1 (ahead=0) and e3 (ahead=2), leaving e2 fresh in the middle.
-    age(&lab, id1, "enqueued", 120);
-    age(&lab, id3, "enqueued", 120);
-    let ver_before = data_version(&probe);
+    age_enqueue(&lab, id1, 120);
+    age_enqueue(&lab, id3, 120);
+    let ver_before = store.data_version();
     let list = alarms(&lab);
     let pairs: Vec<(i64, i64)> = list
         .iter()
@@ -537,7 +514,7 @@ fn multiple_overdue_entries_report_exact_ahead_and_skip_writes_when_not_due() {
         .collect();
     assert_eq!(pairs, vec![(id1, 0), (id3, 2)], "{list:?}");
     assert_eq!(
-        data_version(&probe),
+        store.data_version(),
         ver_before,
         "status computing overdue alarms must not write DB"
     );

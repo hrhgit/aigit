@@ -17,6 +17,7 @@ version = "0.3.0"
 dependencies = [
  "aigit-core",
  "aigit-plugin-kit",
+ "aigit-store",
  "clap",
  "proptest",
  "rusqlite",
@@ -60,7 +61,6 @@ dependencies = [
  "getrandom",
  "gix",
  "proptest",
- "rusqlite",
  "serde",
  "serde_json",
 ]

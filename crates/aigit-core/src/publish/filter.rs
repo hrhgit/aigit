@@ -1,7 +1,6 @@
-//! Parsing and SQL filter building for `op: "changes"`.
+//! Request parsing and filters for `op: "changes"`.
 use crate::error::{Result, err};
 use crate::request::kinds;
-use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -62,7 +61,7 @@ pub(super) struct EventsOpt {
     pub top_on_disk: bool,
 }
 
-/// Additional SQL filters on `op: "changes"` (`attached`, `dir_id`, `heads`).
+/// Additional filters on `op: "changes"` (`attached`, `dir_id`, `heads`).
 #[derive(Default)]
 pub(super) struct ChangesFilter {
     pub attached: bool,
@@ -172,74 +171,4 @@ impl ChangesAsk {
             events,
         })
     }
-}
-
-/// Build the SQL `WHERE ... [ORDER BY ...]` suffix and bound values for a
-/// `changes` query. `inline_heads` / `id_subset` are mutually exclusive:
-/// small `heads` lists inline a covering-index subquery, while large `heads`
-/// lists pre-resolve matching `change_id`s in chunks and pass `id_subset`.
-pub(super) fn build_where(
-    exact_id: Option<&str>,
-    only_open: bool,
-    filter: &ChangesFilter,
-    machine: Option<&str>,
-    inline_heads: Option<&[String]>,
-    id_subset: Option<&[String]>,
-    ordered: bool,
-) -> (String, Vec<SqlValue>) {
-    let mut conds: Vec<String> = Vec::new();
-    let mut params: Vec<SqlValue> = Vec::new();
-
-    if let Some(id) = exact_id {
-        conds.push("c.id=?".into());
-        params.push(SqlValue::Text(id.to_string()));
-    }
-    if filter.attached {
-        conds.push("c.attached=1".into());
-        conds.push("c.machine=?".into());
-        params.push(SqlValue::Text(
-            machine.expect("machine_id for attached filter").to_string(),
-        ));
-        conds.push("c.state='open'".into());
-    } else if only_open {
-        conds.push("c.state='open'".into());
-    }
-    if let Some(dir_id) = filter.dir_id.as_deref() {
-        conds.push("c.dir_id=?".into());
-        params.push(SqlValue::Text(dir_id.to_string()));
-    }
-    if let Some(heads) = inline_heads {
-        let marks = vec!["?"; heads.len()].join(",");
-        if exact_id.is_some() {
-            conds.push(format!(
-                "EXISTS(SELECT 1 FROM versions vh WHERE vh.change_id=c.id AND vh.head IS NOT NULL AND vh.head IN ({marks}))"
-            ));
-        } else {
-            conds.push(format!(
-                "c.id IN (SELECT change_id FROM versions WHERE head IS NOT NULL AND head IN ({marks}))"
-            ));
-        }
-        for h in heads {
-            params.push(SqlValue::Text(h.clone()));
-        }
-    }
-    if let Some(ids) = id_subset {
-        let marks = vec!["?"; ids.len()].join(",");
-        conds.push(format!("c.id IN ({marks})"));
-        for id in ids {
-            params.push(SqlValue::Text(id.clone()));
-        }
-    }
-    let mut clause = String::new();
-    if !conds.is_empty() {
-        clause.push_str("WHERE ");
-        clause.push_str(&conds.join(" AND "));
-    }
-    if ordered {
-        if !clause.is_empty() {
-            clause.push(' ');
-        }
-        clause.push_str("ORDER BY c.created, c.id");
-    }
-    (clause, params)
 }

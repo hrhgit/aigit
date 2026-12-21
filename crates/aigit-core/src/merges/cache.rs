@@ -73,7 +73,7 @@ pub(super) fn flush(db: &Connection, batch: &MergeBatch) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn rules_changed(db: &Connection, _: &str) -> Result<()> {
+pub(super) fn rules_changed(db: &Connection) -> Result<()> {
     Index::Merge.key().clear(db)?;
     Index::MergeAge.key().clear(db)?;
     Index::Meta.text("merges").delete(db);

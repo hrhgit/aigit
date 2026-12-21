@@ -1,7 +1,7 @@
 //! Regression tests for kernel consolidation Sections 4–5 (unified entry endings,
 //! active-only landing settlement, and single-point fixes).
+use crate::commit_on;
 use crate::common::{Lab, MAIN, helper_version};
-use crate::{commit_on, open_db};
 use serde_json::json;
 
 #[test]
@@ -131,28 +131,26 @@ fn missing_last_main_triggers_full_reread_and_missing_merge_rules_marks_stale() 
     let landed_main = lab.main();
 
     // 1. Delete `meta['last_main']` and the trunk facts: next request must full-reread and restore them.
-    let db = open_db(&lab);
-    db.execute("DELETE FROM meta WHERE key='last_main'", [])
-        .unwrap();
-    db.execute("DELETE FROM trunk_landings", []).unwrap();
-    drop(db);
+    {
+        crate::common::native_delete_key(
+            &lab,
+            crate::common::native_key(1, &[crate::common::NativeKeyPart::Text("last_main")]),
+        );
+        for tag in [8, 9, 10, 11, 12, 13, 35] {
+            crate::common::native_delete_tag(&lab, tag);
+        }
+    }
     let m = lab.request(json!({"op": "main"}));
     assert_eq!(m.code, 0, "{}", m.out);
     assert_eq!(m.json["main"], landed_main);
-    let db = open_db(&lab);
-    let count: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM trunk_landings WHERE main_commit=?1",
-            [&landed_main],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let count = crate::common::native_json_rows(&lab, 10)
+        .into_iter()
+        .filter(|(_, value)| value["row"]["main_commit"] == landed_main)
+        .count() as i64;
     assert_eq!(
         count, 1,
         "missing last_main must trigger full re-read restoring trunk_landings"
     );
-    drop(db);
-
     // 2. Delete `meta['merge_rules']` and switch merge rule to `merge=ours` to resolve a conflict.
     let (wa, wb) = (lab.connect("wa"), lab.connect("wb"));
     lab.set_line(&wa, "f.txt", 3, "a-line");
@@ -169,10 +167,10 @@ fn missing_last_main_triggers_full_reread_and_missing_merge_rules_marks_stale() 
         1
     );
 
-    let db = open_db(&lab);
-    db.execute("DELETE FROM meta WHERE key='merge_rules'", [])
-        .unwrap();
-    drop(db);
+    crate::common::native_delete_key(
+        &lab,
+        crate::common::native_key(1, &[crate::common::NativeKeyPart::Text("merge_rules")]),
+    );
     lab.git(&lab.repo(), &["config", "merge.keepours.driver", "true"]);
     std::fs::write(
         lab.repo().join(".git/info/attributes"),
@@ -332,9 +330,6 @@ fn advance_outside_only_and_reconcile_share_trailer_parser() {
     lab.git(&lab.repo(), &["update-ref", MAIN, &partial, &m0]);
     let m = lab.request(json!({"op": "main"}));
     assert_eq!(m.json["main"], partial);
-    let db = open_db(&lab);
-    let landings: i64 = db
-        .query_row("SELECT COUNT(*) FROM trunk_landings", [], |r| r.get(0))
-        .unwrap();
+    let landings = crate::common::native_json_rows(&lab, 10).len() as i64;
     assert_eq!(landings, 0);
 }

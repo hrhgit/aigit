@@ -291,7 +291,7 @@ fn global_only_host_discloses_affects_and_reports_supports_project_false() {
     );
     assert!(!g.global_cfg.exists(), "dry-run must be read-only");
 
-    // 未装前 --check --global：supports_project=false，提示带 --global。
+    // 未装前 --check --global：supports_project=false，给出默认全局安装命令。
     let chk_before = env.setup(&["--check", "--global", "--host", "only-global"]);
     assert_ne!(chk_before.code, 0, "{}", chk_before.out);
     let hb = find_host(&chk_before.json, "only-global");
@@ -300,7 +300,7 @@ fn global_only_host_discloses_affects_and_reports_supports_project_false() {
         hb["hint"]
             .as_str()
             .unwrap()
-            .contains("--global --host only-global")
+            .contains("aigit setup --host only-global")
     );
 
     // 整套 --only agent --global 安装：执行前披露全局影响，执行后展示声明路径。

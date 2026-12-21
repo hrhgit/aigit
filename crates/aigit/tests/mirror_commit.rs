@@ -183,7 +183,7 @@ fn conflicting_commit_is_kept_and_settled_with_git_merge() {
     let start = lab.main();
     lab.set_line(&repo, "f.txt", 5, "local five");
     lab.set_line(&w1, "f.txt", 5, "landed five");
-    let r = lab.ok(&w1, &["land"]);
+    let r = lab.quiet(&w1, &["land"]);
     assert!(landed(&r), "{r}");
     let change = r["entry"]["change"].as_str().unwrap().to_string();
     lab.settle();

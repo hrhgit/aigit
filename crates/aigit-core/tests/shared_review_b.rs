@@ -4,7 +4,7 @@ mod common;
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::Repo;
+use common::{Repo, clear_trunk_landings, set_meta};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -194,7 +194,7 @@ fn k07_duplicate_revert_of_already_reverted_does_not_break_settle() {
 
 #[test]
 fn k08_db_without_trunk_landings_rebuilds_pending_and_side_branch() {
-    let (repo, store, base) = init_one("k08-old-f2");
+    let (repo, store, base) = init_one("k08-missing-landings");
     let ch_p = "81111111111111111111111111111111";
     let ch_s = "82222222222222222222222222222222";
     let vp = make_ver(&store, &repo, ch_p, &base, &[("p.txt", "p\n")], "vp", false);
@@ -220,21 +220,11 @@ fn k08_db_without_trunk_landings_rebuilds_pending_and_side_branch() {
     let m = raw_commit(&store, &tm, &[&lp, &ls], "merge", 1_700_000_020);
     repo.git(&["update-ref", MAIN, &m]);
 
-    // A center whose `trunk_landings` and watermark are gone and whose structure mark differs.
-    {
-        let db = rusqlite::Connection::open(repo.dir().join(".git/aigit/state.db")).unwrap();
-        db.execute_batch(
-            "DROP TABLE IF EXISTS trunk_landings;
-             DELETE FROM meta WHERE key IN ('trunk_main', 'trunk_step');
-             PRAGMA user_version = 1185966960;",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('last_main', ?1)",
-            [&m],
-        )
-        .unwrap();
-    }
+    // The landing facts and their watermark are gone, but last_main is current.
+    clear_trunk_landings(&store);
+    set_meta(&store, "trunk_main", None);
+    set_meta(&store, "trunk_step", None);
+    set_meta(&store, "last_main", Some(&m));
 
     let reopened = Store::open(&repo.dir().join(".git")).unwrap();
     // Side-branch known landing `ls` must be recovered immediately.

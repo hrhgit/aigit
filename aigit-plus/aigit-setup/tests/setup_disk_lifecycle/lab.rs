@@ -262,8 +262,8 @@ impl LifecycleLab {
     }
 
     pub fn setup_in(&self, dir: &Path, args: &[&str]) -> RunOut {
-        let mut full = Vec::with_capacity(args.len() + 1);
-        full.push("setup");
+        let mut full = Vec::with_capacity(args.len() + 2);
+        full.extend(["setup", "--project"]);
         full.extend_from_slice(args);
         self.repo.aigit_raw(dir, &full, &[], None)
     }

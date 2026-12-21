@@ -5,7 +5,7 @@
 use crate::common::Lab;
 use crate::history::{LandingMap, RevertedMap, parse_main_history};
 pub use crate::snapshot::{capture_recovery_snapshot, check_recovery_idempotent};
-use rusqlite::Connection;
+use crate::storage;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,10 +24,6 @@ pub struct ObservedEvent {
     pub kind: String,
     pub change: Option<String>,
     pub data: Value,
-}
-
-fn open_db(lab: &Lab) -> Connection {
-    Connection::open(lab.data().join("state.db")).expect("open state.db")
 }
 
 /// Invariant 1: 主干只往前走到后代（不要求留在旧的第一父提交线上）。
@@ -63,50 +59,36 @@ fn check_db_landings(
     expected_reverted: &RevertedMap,
 ) -> Result<(), String> {
     let current_main = lab.main();
-    let db = open_db(lab);
-    let last_main: Option<String> = db
-        .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
-            r.get(0)
-        })
-        .ok();
+    let last_main = storage::meta(lab, "last_main");
     if last_main.as_deref() != Some(current_main.as_str()) {
         return Err(format!(
             "meta.last_main ({last_main:?}) != refs/aigit/main ({current_main})"
         ));
     }
-    let mut stmt = db
-        .prepare(
-            "SELECT tl.main_commit, tl.change_id, tl.version
-             FROM trunk_landings tl
-             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id",
-        )
-        .map_err(|e| e.to_string())?;
-    let db_landings: LandingMap = stmt
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| e.to_string())?;
+    let known: BTreeSet<(String, String)> = storage::versions(lab)
+        .into_iter()
+        .map(|row| (row.change, row.commit))
+        .collect();
+    let db_landings: LandingMap = storage::landings(lab)
+        .into_iter()
+        .filter(|row| known.contains(&(row.change.clone(), row.version.clone())))
+        .map(|row| (row.main_commit, (row.change, row.version)))
+        .collect();
     if &db_landings != expected_landings {
         return Err(format!(
-            "SQLite landings mismatch main first-parent history:\n  db={db_landings:?}\n  main={expected_landings:?}"
+            "Recorded landings mismatch main first-parent history:\n  db={db_landings:?}\n  main={expected_landings:?}"
         ));
     }
-    let mut stmt = db
-        .prepare(
-            "SELECT tl.main_commit, tl.reverted_by
-             FROM trunk_landings tl
-             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.reverted_by IS NOT NULL",
-        )
-        .map_err(|e| e.to_string())?;
-    let db_reverted: RevertedMap = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| e.to_string())?;
+    let db_reverted: RevertedMap = storage::landings(lab)
+        .into_iter()
+        .filter(|row| {
+            known.contains(&(row.change.clone(), row.version.clone())) && row.reverted_by.is_some()
+        })
+        .filter_map(|row| row.reverted_by.map(|rev| (row.main_commit, rev)))
+        .collect();
     if &db_reverted != expected_reverted {
         return Err(format!(
-            "SQLite reverted mismatch main first-parent history:\n  db={db_reverted:?}\n  main={expected_reverted:?}"
+            "Recorded reverts mismatch main first-parent history:\n  db={db_reverted:?}\n  main={expected_reverted:?}"
         ));
     }
     Ok(())
@@ -201,15 +183,10 @@ pub fn check_recorded_versions_not_lost(
     recorded: &[RecordedVersion],
     power_lost_commits: &BTreeSet<String>,
 ) -> Result<(), String> {
-    let db = open_db(lab);
-    let mut stmt = db
-        .prepare("SELECT commit_sha, change_id, tree FROM versions")
-        .map_err(|e| e.to_string())?;
-    let db_versions: BTreeMap<String, (String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| e.to_string())?;
+    let db_versions: BTreeMap<String, (String, String)> = storage::versions(lab)
+        .into_iter()
+        .map(|row| (row.commit, (row.change, row.tree)))
+        .collect();
 
     let mut show_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for rv in recorded {
@@ -220,7 +197,7 @@ pub fn check_recorded_versions_not_lost(
             Some((ch, tree)) if ch == &rv.change && tree == &rv.tree => {}
             other => {
                 return Err(format!(
-                    "recorded version {rv:?} missing or altered in SQLite versions: found={other:?}"
+                    "recorded version {rv:?} missing or altered in center versions: found={other:?}"
                 ));
             }
         }
@@ -290,19 +267,14 @@ pub fn check_event_seqs_monotonic_unique(
         }
     }
 
-    let db = open_db(lab);
-    let mut stmt = db
-        .prepare("SELECT seq FROM events ORDER BY rowid")
-        .map_err(|e| e.to_string())?;
-    let db_seqs: Vec<i64> = stmt
-        .query_map([], |r| r.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| e.to_string())?;
+    let db_seqs: Vec<i64> = storage::events(lab)
+        .into_iter()
+        .map(|row| row.seq)
+        .collect();
     let cli_seqs: Vec<i64> = by_seq.keys().copied().collect();
     if db_seqs != cli_seqs {
         return Err(format!(
-            "SQLite events seq order {db_seqs:?} differs from CLI events {cli_seqs:?}"
+            "center events seq order {db_seqs:?} differs from CLI events {cli_seqs:?}"
         ));
     }
 
@@ -320,15 +292,7 @@ pub fn check_event_seqs_monotonic_unique(
     }
 
     if let Some(max_seen) = previously_seen.iter().map(|e| e.seq).max() {
-        let durable: i64 = db
-            .query_row(
-                "SELECT value FROM meta WHERE key='events_durable'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let durable = storage::durable_events(lab);
         if durable < max_seen {
             return Err(format!(
                 "events_durable ({durable}) < max handed-out event seq ({max_seen})"
@@ -357,16 +321,12 @@ pub fn check_queue_drains_when_hook_resolves(lab: &Lab) -> Result<(), String> {
             return Err(format!("queue entry did not reach terminal state: {e}"));
         }
     }
-    let db = open_db(lab);
-    let stuck: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM queue WHERE outcome IS NULL",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let stuck = storage::queue(lab)
+        .into_iter()
+        .filter(|row| row.state == "active")
+        .count() as i64;
     if stuck != 0 {
-        return Err(format!("SQLite queue still has {stuck} non-terminal rows"));
+        return Err(format!("center queue still has {stuck} non-terminal rows"));
     }
     Ok(())
 }

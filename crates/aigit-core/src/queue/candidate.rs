@@ -10,8 +10,7 @@ use crate::message;
 use crate::names::{self, Who};
 use crate::publish::VersionSnap;
 use crate::store::Connection;
-use crate::store::{Store, now, one, parsed, row};
-use rusqlite::params;
+use crate::store::{Store, now, parsed};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -79,77 +78,19 @@ struct Version {
 
 impl Version {
     fn read(db: &Connection, change: &str, version: &str) -> Result<Option<Version>> {
-        #[cfg(feature = "native-store")]
-        {
-            let Some(v) = crate::store::native::Version::get(db, version)? else {
-                return Ok(None);
-            };
-            if v.change != change {
-                return Ok(None);
-            }
-            return Ok(Some(Version {
-                latest: v.snapshot(),
-                head: v.head,
-                who: v.who,
-                title: v.title,
-                labels: parsed(v.labels),
-            }));
+        let Some(v) = crate::store::native::Version::get(db, version)? else {
+            return Ok(None);
+        };
+        if v.change != change {
+            return Ok(None);
         }
-        #[cfg(not(feature = "native-store"))]
-        {
-            let sql =
-            "SELECT seq, tree, base, name, email, machine, machine_id, agent, title, labels, head
-             FROM versions WHERE commit_sha=?1";
-            type VersionRow = (
-                i64,
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                Option<String>,
-            );
-            let found = row::<VersionRow>(db, sql, [version])?;
-            Ok(found.map(
-                |(
-                    seq,
-                    tree,
-                    base,
-                    name,
-                    email,
-                    machine,
-                    machine_id,
-                    agent,
-                    title,
-                    labels,
-                    head,
-                )| {
-                    Version {
-                        latest: VersionSnap {
-                            change: change.to_string(),
-                            version: version.to_string(),
-                            seq,
-                            tree,
-                            base,
-                        },
-                        head,
-                        who: Who {
-                            name,
-                            email,
-                            machine,
-                            machine_id,
-                            agent,
-                        },
-                        title,
-                        labels: parsed(labels),
-                    }
-                },
-            ))
-        }
+        Ok(Some(Version {
+            latest: v.snapshot(),
+            head: v.head,
+            who: v.who,
+            title: v.title,
+            labels: parsed(v.labels),
+        }))
     }
 }
 
@@ -163,7 +104,7 @@ pub(super) fn initiator(store: &Store, said: Option<Who>) -> Who {
 
 /// Best-effort pre-lock speculative merge for `op: "enqueue"` (`kind = land`).
 /// Runs the 3-way `git merge-tree` outside `queue.lock` into an in-memory
-/// `MergeBatch` (zero SQLite writes before the lock); if `main` or merge rules
+/// `MergeBatch` (no storage writes before the lock); if `main` or merge rules
 /// change before `pass_locked`, `MergeBatch` safely misses and falls back.
 pub(crate) fn prepare_land_merge(store: &Store, req: &Value) -> MergeBatch {
     let mut batch = MergeBatch::default();
@@ -286,17 +227,7 @@ pub(super) fn commit_unique_candidate(
             store
                 .git
                 .commit_tree(&made.merged.tree, &[main], &made.message, &ident, ts)?;
-        #[cfg(feature = "native-store")]
-        let issued = crate::queue::native::issued(&store.db, &candidate, entry.said_of())?;
-        #[cfg(not(feature = "native-store"))]
-        let issued = one::<i64>(
-            &store.db,
-            "SELECT 1 FROM queue WHERE candidate=?1
-             UNION ALL SELECT 1 FROM events WHERE change_id IS ?2 AND kind='candidate'
-             AND json_extract(data,'$.candidate')=?1 LIMIT 1",
-            params![candidate, entry.said_of()],
-        )?
-        .is_some();
+        let issued = super::records::issued(&store.db, &candidate, entry.said_of())?;
         if !issued {
             return Ok(candidate);
         }

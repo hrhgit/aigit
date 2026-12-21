@@ -4,7 +4,7 @@
 //! is blocked by uncommitted edits (#55).
 mod common;
 
-use common::{Lab, landed};
+use common::{Lab, event_storage::EventStorage, landed};
 use serde_json::json;
 
 fn note(lab: &Lab, commit: &str, text: &str) {
@@ -33,38 +33,16 @@ fn status_shows_landed_immediately_without_sync() {
     assert_eq!(run["processed"], 1, "{run}");
     let main = lab.main();
 
-    // `queue run` (`op: "verdict"`) already flushed `landed` to disk, so `events_durable`
-    // covers it immediately. To also prove high-frequency `publish` keeps `on_disk: true`
-    // without flushing, rewind `events_durable` below `landed`'s seq before testing `publish` vs `status`.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let landed_seq: i64 = db
-        .query_row(
-            "SELECT seq FROM events WHERE kind='landed' ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let dur_after_run: i64 = db
-        .query_row(
-            "SELECT value FROM meta WHERE key='events_durable'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .unwrap()
-        .parse()
-        .unwrap();
+    let store = EventStorage::open(&lab);
+    let landed_seq = store.latest_event_seq("landed").expect("landed event");
     assert!(
-        dur_after_run >= landed_seq,
-        "verdict landing must flush landed event (seq={landed_seq}) before returning, durable={dur_after_run}"
+        store.durable() >= landed_seq,
+        "queue run must flush the landed event before returning"
     );
-    db.execute(
-        "UPDATE meta SET value=?1 WHERE key='events_durable'",
-        [(landed_seq - 1).to_string()],
-    )
-    .unwrap();
-    drop(db);
+    let rewound = landed_seq - 1;
+    store.set_durable(rewound);
+    assert_eq!(store.durable(), rewound);
 
-    // High-frequency `publish` keeps `on_disk: true` and does not force a flush.
     let pub_after = lab.quiet(&w, &["publish"]);
     assert!(
         pub_after["events"]
@@ -72,20 +50,18 @@ fn status_shows_landed_immediately_without_sync() {
             .unwrap()
             .iter()
             .all(|e| e["kind"] != "landed"),
-        "publish must keep on_disk: true without flushing: {pub_after}"
+        "{pub_after}"
     );
+    assert_eq!(store.durable(), rewound, "publish must not flush landed");
 
-    // `status` flushes and immediately returns the `landed` event.
     let st = lab.quiet(&w, &["status"]);
-    let has_landed_ev = st["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["kind"] == "landed" && e["data"]["main"] == main.as_str());
     assert!(
-        has_landed_ev,
+        st["events"].as_array().unwrap().iter().any(|e| {
+            e["seq"] == landed_seq && e["kind"] == "landed" && e["data"]["main"] == main.as_str()
+        }),
         "status must flush and return landed event immediately: {st}"
     );
+    assert!(store.durable() >= landed_seq);
 
     // Human-readable `status` shows both the current landed status and the landed event.
     let text = lab.text(&w, &["status"]);

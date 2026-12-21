@@ -7,6 +7,8 @@ mod model;
 mod observe;
 mod replay;
 mod rules;
+#[path = "native.rs"]
+mod storage;
 
 use model::{Scenario, load_scenarios};
 use replay::Replay;

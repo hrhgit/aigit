@@ -1,6 +1,6 @@
 //! Recovery snapshot capture and idempotency comparison (Invariant 5).
 use crate::common::Lab;
-use rusqlite::Connection;
+use crate::storage;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ pub struct WorkdirSnap {
     pub conflicts: Value,
 }
 
-/// A row from SQLite `queue` table for idempotency comparison.
+/// A queue entry snapshot for idempotency comparison.
 pub type QueueRow = (
     i64,
     String,
@@ -51,78 +51,53 @@ pub fn capture_recovery_snapshot(
 ) -> RecoverySnapshot {
     let main = lab.main();
     let branch_main = follow.then(|| lab.branch_main());
-    let db = Connection::open(lab.data().join("state.db")).expect("open state.db");
-
-    let landings = db
-        .prepare(
-            "SELECT tl.main_commit, tl.change_id, tl.version
-             FROM trunk_landings tl
-             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             ORDER BY tl.main_commit",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let reverted = db
-        .prepare(
-            "SELECT tl.main_commit, tl.reverted_by
-             FROM trunk_landings tl
-             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.reverted_by IS NOT NULL ORDER BY tl.main_commit",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let changes = db
-        .prepare("SELECT id, state, close_reason FROM changes ORDER BY id")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let versions = db
-        .prepare(
-            "SELECT commit_sha, change_id, seq, tree, base FROM versions ORDER BY change_id, seq",
-        )
-        .unwrap()
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    let version_rows = storage::versions(lab);
+    let known_versions: std::collections::BTreeSet<(String, String)> = version_rows
+        .iter()
+        .map(|row| (row.change.clone(), row.commit.clone()))
+        .collect();
+    let mut landings: Vec<_> = storage::landings(lab)
+        .into_iter()
+        .filter(|row| known_versions.contains(&(row.change.clone(), row.version.clone())))
+        .map(|row| (row.main_commit, row.change, row.version))
+        .collect();
+    landings.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut reverted: Vec<_> = storage::landings(lab)
+        .into_iter()
+        .filter(|row| {
+            known_versions.contains(&(row.change.clone(), row.version.clone()))
+                && row.reverted_by.is_some()
         })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let queue = db
-        .prepare(
-            "SELECT id, change_id, version, COALESCE(outcome, 'active'), reason, candidate, main_at, attempts
-             FROM queue ORDER BY id",
-        )
-        .unwrap()
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
+        .filter_map(|row| row.reverted_by.map(|rev| (row.main_commit, rev)))
+        .collect();
+    reverted.sort_by(|a, b| a.0.cmp(&b.0));
+    let changes = storage::changes(lab)
+        .into_iter()
+        .map(|row| (row.id, row.state, row.close_reason))
+        .collect();
+    let versions = version_rows
+        .into_iter()
+        .map(|row| (row.commit, row.change, row.seq, row.tree, row.base))
+        .collect();
+    let queue = storage::queue(lab)
+        .into_iter()
+        .map(|row| {
+            (
+                row.id,
+                row.change,
+                row.version,
+                row.state,
+                row.reason,
+                row.candidate,
+                row.main,
+                row.attempts,
+            )
         })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let events = db
-        .prepare("SELECT seq, kind, change_id, data FROM events ORDER BY seq")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
+        .collect();
+    let events = storage::events(lab)
+        .into_iter()
+        .map(|row| (row.seq, row.kind, row.change, row.data))
+        .collect();
 
     let workdirs = active_workdirs
         .iter()

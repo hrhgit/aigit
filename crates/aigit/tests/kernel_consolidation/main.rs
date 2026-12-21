@@ -13,12 +13,7 @@ mod single_points;
 mod small_fixes;
 
 use common::{Lab, MAIN};
-use rusqlite::Connection;
 use serde_json::{Value, json};
-
-pub(crate) fn open_db(lab: &Lab) -> Connection {
-    Connection::open(lab.data().join("state.db")).unwrap()
-}
 
 pub(crate) fn commit_on(
     lab: &Lab,
@@ -247,23 +242,23 @@ fn stranded_stale_is_consumed_by_queue_and_close_writes() {
     let c3 = lab.change(&w3);
 
     // Simulate a crashed earlier refresh: wipe `conflicts` and leave `stale` mark behind.
-    let db = open_db(&lab);
-    db.execute("DELETE FROM conflicts", []).unwrap();
-    db.execute("INSERT OR IGNORE INTO stale(change_id) VALUES('')", [])
-        .unwrap();
-    drop(db);
+    {
+        common::native_delete_tag(&lab, 27);
+        common::native_put_json(
+            &lab,
+            common::native_key(29, &[common::NativeKeyPart::Text("")]),
+            &json!(["", 0]),
+        );
+    }
 
     // Closing an unrelated change (main didn't move, rules didn't change) must still catch up `stale`.
     let closed = lab.request(json!({"op": "close", "change": c3}));
     assert_eq!(closed.code, 0, "{}", closed.out);
 
-    let db = open_db(&lab);
-    let stale_left: i64 = db
-        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
-        .unwrap();
-    let conflicts: i64 = db
-        .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
-        .unwrap();
+    let (stale_left, conflicts) = (
+        common::native_json_rows(&lab, 29).len() as i64,
+        common::native_json_rows(&lab, 27).len() as i64,
+    );
     assert_eq!(stale_left, 0, "close must consume stranded stale marks");
     assert!(
         conflicts > 0,
@@ -322,16 +317,12 @@ fn changes_with_events_keeps_last_event_not_less_than_opened_seq_or_next() {
 
     // Lower `events_durable` below `opened_seq` and ask `events.since = max_event`
     // (empty returned events) to reproduce A.2 #13.
-    let db = open_db(&lab);
-    let max_ev: i64 = db
-        .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
-        .unwrap();
-    db.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('events_durable', ?1)",
-        [(opened - 1).max(0).to_string()],
-    )
-    .unwrap();
-    drop(db);
+    let max_ev = common::native_event_max(&lab);
+    common::native_put_json(
+        &lab,
+        common::native_key(1, &[common::NativeKeyPart::Text("events_durable")]),
+        &json!((opened - 1).max(0).to_string()),
+    );
 
     let r = lab.request(json!({
         "op": "changes", "ids": [c1], "events": {"since": max_ev}

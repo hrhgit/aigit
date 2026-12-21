@@ -1,5 +1,4 @@
-use crate::common::{Lab, MAIN};
-use rusqlite::Connection;
+use crate::common::{self, Lab, MAIN};
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::PathBuf, process::Stdio};
 
@@ -30,9 +29,11 @@ impl Center {
             .output()
             .unwrap();
         assert!(init.status.success(), "{init:?}");
-        let db = Connection::open(lab.data().join("state.db")).unwrap();
-        db.execute("UPDATE meta SET value='12345678' WHERE key='machine'", [])
-            .unwrap();
+        common::native_put_json(
+            &lab,
+            common::native_key(1, &[common::NativeKeyPart::Text("machine")]),
+            &json!("12345678"),
+        );
         let base = lab.git(&repo, &["rev-parse", MAIN]);
         let versions = (0..3)
             .map(|i| {

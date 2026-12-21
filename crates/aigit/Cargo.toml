@@ -3,16 +3,12 @@ name = "aigit"
 version.workspace = true
 edition.workspace = true
 
-[features]
-default = ["native-store"]
-native-store = ["aigit-core/native-store"]
-
 [[bin]]
 name = "aigit"
 path = "src/main.rs"
 
 [dependencies]
-aigit-core = { path = "../aigit-core", default-features = false }
+aigit-core = { path = "../aigit-core" }
 serde = { workspace = true }
 serde_json.workspace = true
 clap.workspace = true
@@ -20,6 +16,7 @@ rusqlite.workspace = true
 
 [dev-dependencies]
 aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit" }
+aigit-store = { path = "../aigit-store" }
 proptest = "1"
 
 [lints.cargo]

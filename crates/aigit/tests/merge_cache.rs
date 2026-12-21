@@ -7,6 +7,7 @@ mod merging;
 
 use common::{LINES, Lab};
 use merging::{make_commit, publish_raw};
+use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const C1: &str = "11111111111111111111111111111111";
@@ -50,78 +51,132 @@ fn trimmed_after_refresh_keeping_what_was_used() {
     );
     publish_raw(&lab, C1, &v);
 
-    let mut db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let real: i64 = db
-        .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
-        .unwrap();
-    assert!(real >= 1, "the merge onto main is remembered");
     let t = now();
-    // The real ones were last used two hours ago: the oldest of all.
-    db.execute("UPDATE merges SET time=?1", [t - 7200]).unwrap();
-    let rules: String = db
-        .query_row("SELECT rules FROM merges LIMIT 1", [], |r| r.get(0))
+    let tree = lab.git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let (real, _rules) = {
+        let existing = common::native_json_rows(&lab, 30);
+        let real = existing.len() as i64;
+        assert!(real >= 1, "the merge onto main is remembered");
+        let rules = common::native_json(
+            &lab,
+            &common::native_key(1, &[common::NativeKeyPart::Text("merge_rules")]),
+        )
+        .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap();
-    let tx = db.transaction().unwrap();
-    {
-        let mut insert = tx
-            .prepare(
-                "INSERT INTO merges(rules, base, ours, theirs, tree, conflicts, time)
-                 VALUES(?1, ?2, 'o', 't', 'x', '[]', ?3)",
-            )
-            .unwrap();
-        // Filler, newer than the real ones; the first STEP are the oldest.
+        let mut rows = Vec::new();
+        for (key, _) in existing {
+            let texts = common::native_key_texts(&key, 4);
+            let merge_key = common::native_key(
+                30,
+                &[
+                    common::NativeKeyPart::Text(&texts[0]),
+                    common::NativeKeyPart::Text(&texts[1]),
+                    common::NativeKeyPart::Text(&texts[2]),
+                    common::NativeKeyPart::Text(&texts[3]),
+                ],
+            );
+            rows.push((merge_key.clone(), json!([tree, [], t - 7200])));
+            rows.push((
+                common::native_key(
+                    32,
+                    &[
+                        common::NativeKeyPart::Number(t - 7200),
+                        common::NativeKeyPart::Raw(&merge_key),
+                    ],
+                ),
+                json!(null),
+            ));
+        }
         for i in 0..CAP + STEP {
-            insert
-                .execute(rusqlite::params![
-                    rules,
-                    format!("fill{i:06}"),
-                    t - 7100 + i / 1000
-                ])
-                .unwrap();
+            let base = format!("fill{i:06}");
+            let merge_key = common::native_key(
+                30,
+                &[
+                    common::NativeKeyPart::Text(&rules),
+                    common::NativeKeyPart::Text(&base),
+                    common::NativeKeyPart::Text("o"),
+                    common::NativeKeyPart::Text("t"),
+                ],
+            );
+            let time = t - 7100 + i / 1000;
+            rows.push((merge_key.clone(), json!([tree, [], time])));
+            rows.push((
+                common::native_key(
+                    32,
+                    &[
+                        common::NativeKeyPart::Number(time),
+                        common::NativeKeyPart::Raw(&merge_key),
+                    ],
+                ),
+                json!(null),
+            ));
         }
-        // Expired: older than two days.
         for i in 0..5 {
-            insert
-                .execute(rusqlite::params![
-                    rules,
-                    format!("expired{i}"),
-                    t - 3 * 86400
-                ])
-                .unwrap();
+            let base = format!("expired{i}");
+            let merge_key = common::native_key(
+                30,
+                &[
+                    common::NativeKeyPart::Text(&rules),
+                    common::NativeKeyPart::Text(&base),
+                    common::NativeKeyPart::Text("o"),
+                    common::NativeKeyPart::Text("t"),
+                ],
+            );
+            let time = t - 3 * 86400;
+            rows.push((merge_key.clone(), json!([tree, [], time])));
+            rows.push((
+                common::native_key(
+                    32,
+                    &[
+                        common::NativeKeyPart::Number(time),
+                        common::NativeKeyPart::Raw(&merge_key),
+                    ],
+                ),
+                json!(null),
+            ));
         }
-    }
-    tx.commit().unwrap();
-    db.execute("INSERT INTO stale(change_id) VALUES('')", [])
-        .unwrap();
-    drop(db);
+        common::native_batch_put_json(&lab, rows);
+        common::native_put_json(
+            &lab,
+            common::native_key(1, &[common::NativeKeyPart::Text("merges")]),
+            &json!(real + CAP + STEP + 5),
+        );
+        common::native_put_json(
+            &lab,
+            common::native_key(29, &[common::NativeKeyPart::Text("")]),
+            &json!(["", 0]),
+        );
+        (real, rules)
+    };
 
     lab.quiet(&repo, &["ls"]);
 
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert_eq!(
-        count("SELECT COUNT(*) FROM merges WHERE base LIKE 'expired%'"),
-        0
-    );
+    let rows = common::native_json_rows(&lab, 30);
+    let count = |kind: &str| -> i64 {
+        rows.iter()
+            .filter(|(key, value)| {
+                let base = common::native_key_texts(key, 4)[1].clone();
+                match kind {
+                    "expired" => base.starts_with("expired"),
+                    "kept" => !base.starts_with("fill"),
+                    "touched" => !base.starts_with("fill") && value[2].as_i64().unwrap() > t - 60,
+                    "total" => true,
+                    "old_fill" => base.starts_with("fill") && base.as_str() < "fill002000",
+                    _ => false,
+                }
+            })
+            .count() as i64
+    };
+    {
+        assert_eq!(count("expired"), 0);
+        assert_eq!(count("kept"), real);
+        assert_eq!(count("touched"), real);
+        assert_eq!(count("total"), CAP + real);
+        assert_eq!(count("old_fill"), 0);
+    }
     // Used again by the refresh, so touched, so kept.
-    assert_eq!(
-        count("SELECT COUNT(*) FROM merges WHERE base NOT LIKE 'fill%'"),
-        real
-    );
-    assert_eq!(
-        count(&format!(
-            "SELECT COUNT(*) FROM merges WHERE base NOT LIKE 'fill%' AND time > {}",
-            t - 60
-        )),
-        real
-    );
     // Over the cap by real + 5 + STEP: the expired, then at most STEP of
     // the least recently used.
-    assert_eq!(count("SELECT COUNT(*) FROM merges"), CAP + real);
-    assert_eq!(
-        count("SELECT COUNT(*) FROM merges WHERE base < 'fill002000' AND base LIKE 'fill%'"),
-        0
-    );
 }
 
 // A cached comparison outlives its (unreferenced) result tree. The very

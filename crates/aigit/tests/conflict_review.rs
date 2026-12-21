@@ -3,6 +3,8 @@
 //! (default and `AIGIT_NO_LIB=1`). See docs/core/merge-check.md.
 mod common;
 mod merging;
+#[path = "conflict_oracle/native.rs"]
+mod storage;
 
 use common::Lab;
 use merging::{
@@ -15,6 +17,10 @@ use std::path::PathBuf;
 const C1: &str = "11111111111111111111111111111111";
 const C2: &str = "22222222222222222222222222222222";
 const C3: &str = "33333333333333333333333333333333";
+
+fn stale_count(lab: &Lab) -> i64 {
+    common::native_json_rows(lab, 29).len() as i64
+}
 
 /// A lab whose main is one commit with `files`, read by the center.
 fn seeded(name: &str, files: &[(&str, &str)]) -> (Lab, PathBuf, String) {
@@ -263,13 +269,8 @@ fn s5_refresh_under_old_rules_does_not_overwrite_conflicts() {
         "{:?}",
         conflicts_of(&lab, C2)
     );
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let stale: i64 = db
-        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
-        .unwrap();
-    let rows: i64 = db
-        .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
-        .unwrap();
+    let stale = stale_count(&lab);
+    let rows = storage::all_conflict_pairs(&lab).len();
     assert_eq!((stale, rows), (0, 0));
 }
 
@@ -377,10 +378,11 @@ fn s7_ignore_case_filters_and_git_version_count() {
 }
 
 fn rules_key(lab: &Lab) -> String {
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.query_row("SELECT value FROM meta WHERE key='merge_rules'", [], |r| {
-        r.get(0)
-    })
+    common::native_json(
+        lab,
+        &common::native_key(1, &[common::NativeKeyPart::Text("merge_rules")]),
+    )
+    .and_then(|v| v.as_str().map(str::to_owned))
     .unwrap()
 }
 
@@ -539,17 +541,11 @@ fn m4_main_deleting_elsewhere_in_a_shared_top_directory_needs_no_merges() {
             let v = make_commit(&lab, &repo, &m0, &id, &[(path.as_str(), Some("new\n"))]);
             publish_raw(&lab, &id, &v);
         }
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        db.execute("DELETE FROM merges", []).unwrap();
-        db.execute("INSERT INTO stale(change_id) VALUES('')", [])
-            .unwrap();
-        drop(db);
+        storage::clear_merge_cache(&lab);
+        storage::insert_stale(&lab);
         let mt = merge_trees_started(&lab, &repo, "t-m4", &["ls"]);
         assert_eq!(mt, 0, "main deletes: {main_deletes}");
-        let n: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
-            .unwrap();
+        let n = storage::all_conflict_pairs(&lab).len();
         assert_eq!(n, 0);
     }
 }

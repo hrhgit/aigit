@@ -7,38 +7,13 @@ mod common;
 
 #[cfg(unix)]
 use common::AIGIT;
-use common::{Lab, landed};
+use common::{Lab, event_storage::EventStorage, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn db(lab: &Lab) -> rusqlite::Connection {
-    rusqlite::Connection::open(lab.data().join("state.db")).unwrap()
-}
-
 fn work_json_path(lab: &Lab, dir: &Path) -> PathBuf {
     PathBuf::from(lab.git(dir, &["rev-parse", "--absolute-git-dir"])).join("aigit-work.json")
-}
-
-fn data_version(conn: &rusqlite::Connection) -> i64 {
-    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap()
-}
-
-fn durable_events(conn: &rusqlite::Connection) -> i64 {
-    conn.query_row(
-        "SELECT value FROM meta WHERE key='events_durable'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .and_then(|v| v.parse().ok())
-    .unwrap_or(0)
-}
-
-fn max_event(conn: &rusqlite::Connection) -> i64 {
-    conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
-        .unwrap()
 }
 
 /// W04 #3: `aigit status` never writes `aigit-work.json` across `last_landed`,
@@ -179,28 +154,29 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
 
     lab.set_line(&w1, "f.txt", 2, "w1-two");
     lab.quiet(&w1, &["sync"]);
-    let conn = db(&lab);
-    assert_eq!(durable_events(&conn), max_event(&conn));
+    let store = EventStorage::open(&lab);
+    let (top, durable) = store.watermarks();
+    assert_eq!(durable, top);
 
     lab.set_line(&w2, "g.txt", 1, "w2-g");
     let first = lab.quiet(&w2, &["publish"]);
     let opened = first["status"]["change"]["opened_seq"].as_i64().unwrap();
-    let dur0 = durable_events(&conn);
+    let dur0 = store.durable();
     assert!(dur0 >= opened, "{first}");
     lab.set_line(&w2, "g.txt", 1, "w2-g2");
     lab.quiet(&w2, &["publish"]);
-    let dur1 = durable_events(&conn);
-    assert_eq!(dur1, max_event(&conn));
+    let (top, dur1) = store.watermarks();
+    assert_eq!(dur1, top);
     assert!(dur1 > dur0);
-    let dv1 = data_version(&conn);
+    let version = store.data_version();
     let wf_bytes = fs::read(&wf1).unwrap();
 
     // Case A: 0 visible events and all events already durable -> neither state.db nor aigit-work.json changes.
     let st1 = lab.quiet(&w1, &["status", "--no-plugins"]);
     assert_eq!(st1["events"].as_array().unwrap().len(), 0, "{st1}");
     assert_eq!(st1["main"], st1["status"]["main"]);
-    assert_eq!(durable_events(&conn), dur1);
-    assert_eq!(data_version(&conn), dv1);
+    assert_eq!(store.durable(), dur1);
+    assert_eq!(store.data_version(), version);
     assert_eq!(fs::read(&wf1).unwrap(), wf_bytes);
 
     // Case B: rewound cursor with only already-durable events -> no DB or work.json write.
@@ -208,11 +184,10 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
     state["cursor"] = json!(0);
     fs::write(&wf1, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
     let wf_bytes_b = fs::read(&wf1).unwrap();
-    let dv2 = data_version(&conn);
     let st2 = lab.quiet(&w1, &["status", "--no-plugins"]);
     assert!(!st2["events"].as_array().unwrap().is_empty(), "{st2}");
-    assert_eq!(durable_events(&conn), dur1);
-    assert_eq!(data_version(&conn), dv2);
+    assert_eq!(store.durable(), dur1);
+    assert_eq!(store.data_version(), version);
     assert_eq!(fs::read(&wf1).unwrap(), wf_bytes_b);
 
     // Case C: unflushed events in DB -> `status` (non-`on_disk`) flushes `events_durable` to `MAX(seq)`.
@@ -229,15 +204,18 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
     lab.quiet(&lab.repo(), &["queue", "run"]);
     lab.set_line(&w2, "g.txt", 1, "w2-g-later");
     lab.quiet(&w2, &["publish"]);
-    let max_after_w2 = max_event(&conn);
-    assert_eq!(durable_events(&conn), max_after_w2);
+    let (max_after_w2, durable) = store.watermarks();
+    assert_eq!(durable, max_after_w2);
+    assert!(max_after_w2 > dur1);
+    assert_ne!(
+        store.data_version(),
+        version,
+        "the writes must be observable"
+    );
 
-    // Rewind `events_durable` to simulate unflushed events prior to `status`.
-    conn.execute(
-        "UPDATE meta SET value=?1 WHERE key='events_durable'",
-        [dur1.to_string()],
-    )
-    .unwrap();
+    // Rewind the watermark to simulate unflushed events before status.
+    store.set_durable(dur1);
+    assert_eq!(store.watermarks(), (max_after_w2, dur1));
     let st3 = lab.quiet(&w1, &["status", "--no-plugins"]);
     let landed_seq = st3["events"]
         .as_array()
@@ -246,8 +224,8 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
         .find(|e| e["kind"] == "landed")
         .and_then(|e| e["seq"].as_i64())
         .unwrap_or_else(|| panic!("expected landed event: {st3}"));
-    let dur3 = durable_events(&conn);
-    assert!(dur3 >= landed_seq && dur3 == max_after_w2);
+    assert!(landed_seq > dur1 && landed_seq <= max_after_w2);
+    assert_eq!(store.watermarks(), (max_after_w2, max_after_w2));
 }
 
 #[cfg(unix)]

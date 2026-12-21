@@ -15,7 +15,6 @@ mod reverts_and_recovery;
 mod review_bugs;
 
 use common::{Lab, MAIN, Run};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -156,17 +155,26 @@ pub struct LandingSnapshot {
 }
 
 pub fn capture_landing_snapshot(lab: &Lab) -> LandingSnapshot {
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    let trunk_landings = db
-        .prepare(
-            "SELECT main_commit, change_id, version, reverted_by
-             FROM trunk_landings ORDER BY step_no, batch_ord, main_commit",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let trunk_landings = {
+        let mut rows: Vec<(i64, i64, TrunkLandingRow)> = common::native_json_rows(lab, 10)
+            .into_iter()
+            .map(|(_, value)| {
+                let row = &value["row"];
+                (
+                    row["step_no"].as_i64().unwrap(),
+                    row["batch_ord"].as_i64().unwrap(),
+                    (
+                        row["main_commit"].as_str().unwrap().to_owned(),
+                        row["change_id"].as_str().unwrap().to_owned(),
+                        row["version"].as_str().unwrap().to_owned(),
+                        row["reverted_by"].as_str().map(str::to_owned),
+                    ),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| (a.0, a.1, &a.2.0).cmp(&(b.0, b.1, &b.2.0)));
+        rows.into_iter().map(|(_, _, row)| row).collect()
+    };
     let resp = lab.request(json!({"op": "changes", "all": true, "with": ["landings"]}));
     assert_eq!(resp.code, 0, "{}", resp.out);
     let mut changes = BTreeMap::new();
@@ -192,12 +200,15 @@ pub fn capture_landing_snapshot(lab: &Lab) -> LandingSnapshot {
 pub fn assert_rebuild_matches(lab: &Lab, label: &str) {
     let before = capture_landing_snapshot(lab);
     {
-        let db = Connection::open(lab.data().join("state.db")).unwrap();
-        db.execute_batch(
-            "DELETE FROM trunk_landings;
-             DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step');",
-        )
-        .unwrap();
+        for tag in [8, 9, 10, 11, 12, 13, 35] {
+            common::native_delete_tag(lab, tag);
+        }
+        for key in ["last_main", "trunk_main", "trunk_step"] {
+            common::native_delete_key(
+                lab,
+                common::native_key(1, &[common::NativeKeyPart::Text(key)]),
+            );
+        }
     }
     let ping = lab.request(json!({"op": "main"}));
     assert_eq!(ping.code, 0, "{label}: {}", ping.out);

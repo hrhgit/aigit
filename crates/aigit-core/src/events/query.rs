@@ -4,10 +4,6 @@ use crate::store::Connection;
 use crate::store::native::{Index, Key, decode, suffix};
 use std::collections::BTreeSet;
 
-pub(super) fn max_seq(_: &Connection, since: i64, durable: i64) -> Result<i64> {
-    Ok(since.max(durable))
-}
-
 impl Kinds<'_> {
     fn accepts(&self, kind: &str) -> bool {
         (self.only.is_empty() || self.only.contains(&kind)) && !self.skip.contains(&kind)

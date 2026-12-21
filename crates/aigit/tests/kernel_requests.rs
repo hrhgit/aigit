@@ -3,6 +3,9 @@
 //! docs/core/commands.md).
 mod common;
 
+#[path = "kernel_requests/native.rs"]
+mod storage;
+
 use common::{Lab, helper_version, queued};
 use serde_json::json;
 
@@ -136,12 +139,7 @@ fn a_refused_request_does_nothing_first() {
     let rid_num = lab.request(json!({"op": "main", "request_id": 7}));
     assert_eq!(rid_num.json["error"], "usage", "{}", rid_num.out);
 
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let state: String = db
-        .query_row("SELECT state FROM changes WHERE id=?1", [&change], |r| {
-            r.get(0)
-        })
-        .unwrap();
+    let state = storage::change_state(&lab, &change);
     assert_eq!(
         state, "open",
         "none of them got as far as ending the change"
@@ -377,9 +375,6 @@ fn publish_crash_after_version_backfills_conflicts_on_next_command() {
         "next command must backfill fresh conflicts: {}",
         read.out
     );
-    let stale_left: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
-        .unwrap();
+    let stale_left = storage::stale_count(&lab);
     assert_eq!(stale_left, 0, "next command must clear stale");
 }

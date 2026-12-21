@@ -18,13 +18,6 @@ fn conflicts(lab: &Lab, change: &str, incomplete: bool) -> Value {
     paths.clone()
 }
 
-fn stale(lab: &Lab) -> i64 {
-    rusqlite::Connection::open(lab.data().join("state.db"))
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
-        .unwrap()
-}
-
 fn hide_tree(lab: &Lab, version: &str) -> impl FnOnce() + use<> {
     let id = lab.git(&lab.repo(), &["rev-parse", &format!("{version}^{{tree}}")]);
     let path = lab
@@ -60,14 +53,14 @@ fn a_failed_pair_does_not_lose_other_advice_or_its_retry() {
     let restore = hide_tree(&lab, &other);
     let r = publish_raw(&lab, C1, &next);
     assert!(r.get("warnings").is_some(), "{r}");
-    assert!(stale(&lab) > 0);
+    assert!(stale_count(&lab) > 0);
     let current = conflicts(&lab, C1, true);
     assert_eq!(current.as_array().unwrap().len(), 1, "{current}");
     assert_eq!(current[0]["with"], C3);
     assert_eq!(conflicts(&lab, C2, true), json!([]));
     restore();
     assert_eq!(conflicts(&lab, C1, false).as_array().unwrap().len(), 2);
-    assert_eq!(stale(&lab), 0);
+    assert_eq!(stale_count(&lab), 0);
     assert_eq!(lab.count("conflict_found", Some(C1)), 2);
     assert_eq!(lab.count("conflict_cleared", Some(C2)), 0);
 }
@@ -84,13 +77,13 @@ fn rule_change_while_a_pair_is_unreadable_waits_to_announce_the_clear() {
     fs::write(repo.join(".git/info/attributes"), "f merge=union\n").unwrap();
     assert_eq!(conflicts(&lab, C1, true), json!([]));
     assert_eq!(conflicts(&lab, C2, true), json!([]));
-    assert!(stale(&lab) > 0);
+    assert!(stale_count(&lab) > 0);
     assert_eq!(lab.count("conflict_cleared", Some(C1)), 0);
     restore();
     assert_eq!(conflicts(&lab, C1, false), json!([]));
     assert_eq!(conflicts(&lab, C2, false), json!([]));
     assert_eq!(lab.count("conflict_cleared", Some(C1)), 1);
-    assert_eq!(stale(&lab), 0);
+    assert_eq!(stale_count(&lab), 0);
 }
 
 // A late, failed comparison must not withdraw the result published by a
@@ -130,6 +123,6 @@ fn a_late_failure_cannot_hide_a_newer_comparison() {
     assert_eq!(late.code, 0, "{}", late.out);
     assert_eq!(late.json["conflict_count"], 1, "{}", late.out);
     assert!(late.json.get("warnings").is_none(), "{}", late.out);
-    assert_eq!(stale(&lab), 0);
+    assert_eq!(stale_count(&lab), 0);
     assert_eq!(lab.count("conflict_found", Some(C1)), 1);
 }

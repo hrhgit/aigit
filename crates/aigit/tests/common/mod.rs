@@ -1,8 +1,17 @@
 //! A throw-away repository and helpers to drive the real `aigit` program on it.
 #![allow(dead_code, unused_imports)]
+pub mod event_storage;
 mod follow;
+mod native_storage;
 mod path;
 mod wait;
+pub use native_storage::{
+    NativeKeyPart, native_batch_put_json, native_clear_durable_events, native_db,
+    native_delete_change, native_delete_key, native_delete_rows, native_delete_tag,
+    native_delete_versions, native_durable_events, native_event_max, native_event_seq_for_entry,
+    native_json, native_json_rows, native_key, native_key_texts, native_put_json,
+    native_update_rows,
+};
 pub use path::test_path;
 pub use wait::{ReleaseGate, WAIT_LIMIT, next_second, wait_child_output, wait_locks_free};
 

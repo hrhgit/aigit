@@ -1,10 +1,13 @@
-//! After a power cut. The center may lose its newest writes (SQLite does not
-//! wait for each to reach the disk, as git does not), and a work directory's
-//! own file may be cut short. What is lost is worked out again; nothing is
-//! taken for something it is not.
+//! Recovery after a power cut that loses recent center writes or interrupts
+//! a work directory's state update.
 mod common;
 
-use common::{Lab, helper_version};
+use common::{
+    Lab, helper_version, native_clear_durable_events as clear_durable,
+    native_delete_change as delete_change, native_delete_versions as delete_versions,
+    native_durable_events as durable, native_event_max as event_max,
+    native_event_seq_for_entry as event_seq_for_entry,
+};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -18,10 +21,6 @@ fn versions(lab: &Lab, change: &str) -> Vec<String> {
     all.iter()
         .map(|v| v["commit"].as_str().unwrap_or("").to_string())
         .collect()
-}
-
-fn db(lab: &Lab) -> rusqlite::Connection {
-    rusqlite::Connection::open(lab.data().join("state.db")).unwrap()
 }
 
 /// A work directory with two versions recorded: line 2, then line 3.
@@ -48,9 +47,7 @@ fn shows(lab: &Lab, version: &str, line: &str) -> bool {
 fn a_version_the_center_lost_is_recorded_again() {
     let lab = Lab::new("lost-version");
     let (w, change, had) = two_versions(&lab);
-    db(&lab)
-        .execute("DELETE FROM versions WHERE commit_sha=?1", [&had[1]])
-        .unwrap();
+    delete_versions(&lab, Some(&had[1]), None);
 
     let r = lab.ok(&w, &["sync"]);
     assert_eq!(lab.read(&w, "f.txt").lines().nth(2), Some("three"), "{r}");
@@ -65,9 +62,7 @@ fn a_version_the_center_lost_is_recorded_again() {
 fn a_version_the_center_lost_is_recorded_again_by_publish() {
     let lab = Lab::new("lost-version-publish");
     let (w, change, had) = two_versions(&lab);
-    db(&lab)
-        .execute("DELETE FROM versions WHERE commit_sha=?1", [&had[1]])
-        .unwrap();
+    delete_versions(&lab, Some(&had[1]), None);
 
     lab.set_line(&w, "f.txt", 4, "four");
     lab.ok(&w, &["publish"]);
@@ -84,11 +79,8 @@ fn a_change_the_center_lost_is_recorded_again() {
     lab.set_line(&w, "f.txt", 2, "two");
     lab.ok(&w, &["publish"]);
     let change = lab.change(&w);
-    let db = db(&lab);
-    db.execute("DELETE FROM versions WHERE change_id=?1", [&change])
-        .unwrap();
-    db.execute("DELETE FROM changes WHERE id=?1", [&change])
-        .unwrap();
+    delete_versions(&lab, None, Some(&change));
+    delete_change(&lab, &change);
 
     lab.ok(&w, &["sync"]);
     assert_eq!(lab.change(&w), change);
@@ -140,31 +132,18 @@ fn event_numbers_are_on_the_disk_before_they_are_handed_out() {
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     lab.ok(&w, &["publish"]);
-    let newest: i64 = db(&lab)
-        .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
-        .unwrap();
-    let durable = |lab: &Lab| -> Option<String> {
-        db(lab)
-            .query_row(
-                "SELECT value FROM meta WHERE key='events_durable'",
-                [],
-                |r| r.get(0),
-            )
-            .ok()
-    };
+    let newest = event_max(&lab);
     // Commands may have handed some out already: start again from none.
-    db(&lab)
-        .execute("DELETE FROM meta WHERE key='events_durable'", [])
-        .unwrap();
+    clear_durable(&lab);
     // Asking with `on_disk: true` does not flush and only returns already-durable events (none).
     let on_disk = lab.request(json!({"op": "events", "since": 0, "on_disk": true}));
     assert_eq!(on_disk.json["events"], json!([]), "{}", on_disk.out);
     assert_eq!(on_disk.json["next"], 0, "{}", on_disk.out);
-    assert_eq!(durable(&lab), None);
+    assert_eq!(durable(&lab), 0);
     // Asking without `on_disk` flushes all events to disk before replying.
     let r = lab.request(json!({"op": "events", "since": 0}));
     assert_eq!(r.json["next"], newest, "{}", r.out);
-    assert_eq!(durable(&lab), Some(newest.to_string()));
+    assert_eq!(durable(&lab), newest);
 }
 
 // 中心丢了这个目录最近记的一版，之后帮手在中心还有的那一版上又发了一版：作者 sync 时把帮手改的
@@ -173,9 +152,7 @@ fn event_numbers_are_on_the_disk_before_they_are_handed_out() {
 fn a_helpers_version_on_what_the_center_kept_is_taken_in() {
     let lab = Lab::new("lost-then-helper");
     let (w, change, had) = two_versions(&lab);
-    db(&lab)
-        .execute("DELETE FROM versions WHERE commit_sha=?1", [&had[1]])
-        .unwrap();
+    delete_versions(&lab, Some(&had[1]), None);
     let v1 = &had[0];
     let repo = lab.repo();
     let base = lab.git(&repo, &["rev-parse", &format!("{v1}^")]);
@@ -206,9 +183,7 @@ fn a_helpers_version_on_what_the_center_kept_is_taken_in() {
 fn a_lost_version_is_recorded_again_with_nothing_changed() {
     let lab = Lab::new("lost-version-same");
     let (w, change, had) = two_versions(&lab);
-    db(&lab)
-        .execute("DELETE FROM versions WHERE commit_sha=?1", [&had[1]])
-        .unwrap();
+    delete_versions(&lab, Some(&had[1]), None);
     let r = lab.ok(&w, &["publish"]);
     let now = versions(&lab, &change);
     assert_eq!(now.len(), 2, "{now:?} {r}");
@@ -220,28 +195,8 @@ fn a_lost_version_is_recorded_again_with_nothing_changed() {
 #[test]
 fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
     let lab = Lab::new("queue-durable");
-    let durable = |lab: &Lab| -> i64 {
-        db(lab)
-            .query_row(
-                "SELECT value FROM meta WHERE key='events_durable'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    };
     // The newest event about entry `id`, as the database has it.
-    let said = |lab: &Lab, id: i64| -> i64 {
-        db(lab)
-            .query_row(
-                "SELECT MAX(seq) FROM events WHERE json_extract(data, '$.entry')=?1",
-                [id],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .unwrap()
-            .unwrap_or(i64::MAX)
-    };
+    let said = |lab: &Lab, id: i64| -> i64 { event_seq_for_entry(lab, id) };
     // With a pre-land check, the first enqueue stays queued so we can test both
     // initial durability, in-place replacement durability, and revert durability.
     lab.hook("cat > /dev/null; exit 0");
@@ -269,20 +224,7 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
 #[test]
 fn verdict_and_second_publish_are_durable_before_returning() {
     let lab = Lab::new("verdict-pub2-durable");
-    let durable = |lab: &Lab| -> i64 {
-        db(lab)
-            .query_row(
-                "SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-    };
-    let max_event = |lab: &Lab| -> i64 {
-        db(lab)
-            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
-            .unwrap()
-    };
+    let max_event = |lab: &Lab| -> i64 { event_max(lab) };
 
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "v1");

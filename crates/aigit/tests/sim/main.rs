@@ -16,6 +16,7 @@ mod races;
 mod rng;
 mod runner;
 mod snapshot;
+mod storage;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};

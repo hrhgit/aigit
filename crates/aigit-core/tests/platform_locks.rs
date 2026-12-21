@@ -417,7 +417,7 @@ fn same_process_concurrent_stores_independent_reads_and_parallel_writes() {
                 .unwrap();
                 assert!(changes["changes"].is_array(), "{changes}");
 
-                // 2. Concurrent parallel publishes (contends on SQLite + refresh.lock).
+                // 2. Concurrent publishes contend on storage and conflict refresh locks.
                 write_ref.wait();
                 let pub_res = request::handle(
                     &store,

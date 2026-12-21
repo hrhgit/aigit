@@ -4,6 +4,7 @@ mod common;
 
 use common::{Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path, step};
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::process::Command;
 
 const PLUGIN_ONLY: &str = "{\"enabledPlugins\":{\"aigit-agent@aigit\":true}}\n";
@@ -14,19 +15,26 @@ fn remove_purge_clears_unsupported_format_center_while_normal_commands_refuse() 
     let env = Env::new("purge-unsupported-format");
     let repo = &env.repo.repo;
     assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    env.repo.settle();
 
-    // 模拟不兼容的旧版中心格式（state.db 中 meta.format = '2'）。
+    // 模拟一个明确不兼容的中心格式。Native 存储的格式标识在文件头，
+    // 改动临时仓库刚生成的副本，不把 Native 文件当作 SQLite 读取。
     let db = env.repo.data_dir().join("state.db");
     assert!(db.is_file());
-    let py = Command::new("python3")
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE meta SET value='2' WHERE key='format'\"); c.commit(); c.close()",
-            db.to_str().unwrap(),
-        ])
-        .status()
-        .expect("python3 sqlite3");
-    assert!(py.success());
+    let original = fs::read(&db).unwrap();
+    assert!(original.starts_with(b"AIGITDB1"));
+    let mut unsupported = original.clone();
+    unsupported[..8].copy_from_slice(b"AIGITDB0");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&db)
+        .unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(&unsupported[..8]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(fs::read(&db).unwrap(), unsupported);
 
     // 1. `--check` 报告 `format` 错误并给出 `--remove --purge` 恢复提示。
     let chk = env.setup(&["--check"]);
@@ -51,6 +59,11 @@ fn remove_purge_clears_unsupported_format_center_while_normal_commands_refuse() 
         assert_eq!(out.code, 1, "{args:?}: {}", out.out);
         assert_eq!(out.json["error"], "format", "{args:?}: {}", out.out);
         assert!(db.is_file(), "{args:?} must preserve unsupported center");
+        assert_eq!(
+            fs::read(&db).unwrap(),
+            unsupported,
+            "{args:?} rewrote the center"
+        );
     }
 
     // 3. `--remove --purge --dry-run` 预演可清除，不动磁盘。
@@ -58,6 +71,7 @@ fn remove_purge_clears_unsupported_format_center_while_normal_commands_refuse() 
     assert_eq!(purge_dry.code, 0, "{} {}", purge_dry.out, purge_dry.err);
     assert_eq!(step(&purge_dry.json, "purge")["status"], "planned");
     assert!(db.is_file());
+    assert_eq!(fs::read(&db).unwrap(), unsupported);
 
     // 4. `--remove --purge` 就地清干净中心、refs/aigit/*、钩子与插件登记，之后 `aigit setup` 一条命令重建。
     let purge = env.setup(&["--remove", "--purge"]);

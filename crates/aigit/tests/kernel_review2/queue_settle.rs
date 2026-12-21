@@ -1,7 +1,6 @@
 //! Settling queue entries from what reaches main (复审二轮 R-03/R-04/R-11).
 use crate::common::{AIGIT, Lab, helper_version};
 use crate::{ask, commit_tree, landing_msg, tree_of};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -122,13 +121,22 @@ fn settle_with_external_copy(external_first: bool) {
         settled["candidate"], candidate,
         "external_first={external_first}: settled on the other landing: {settled}"
     );
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    let verdicts: Vec<(String, String)> = db
-        .prepare("SELECT by, decision FROM verdicts WHERE commit_sha=?1")
-        .unwrap()
-        .query_map([&candidate], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
+    let verdicts: Vec<(String, String)> = crate::common::native_json_rows(&lab, 26)
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let parts = crate::common::native_key_texts(&key, 2);
+            (parts[0] == candidate).then(|| {
+                (
+                    value["by"].as_str().unwrap().to_owned(),
+                    match value["decision"].as_str().unwrap() {
+                        "Pass" => "pass".to_owned(),
+                        "Fail" => "fail".to_owned(),
+                        "Pending" => "pending".to_owned(),
+                        other => other.to_owned(),
+                    },
+                )
+            })
+        })
         .collect();
     assert_eq!(verdicts, vec![("ci".to_string(), "pass".to_string())]);
     let landed: Vec<(Value, Value)> = lab
@@ -212,21 +220,22 @@ fn entry_without_candidate_is_settled_by_an_external_landing() {
     assert!(gate.join("reached").exists(), "enqueue never paused");
     enqueue.kill().unwrap();
     enqueue.wait().unwrap();
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    let rows: Vec<(i64, Option<String>, Option<String>)> = db
-        .prepare("SELECT id, outcome, candidate FROM queue")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let rows: Vec<(i64, Option<String>, Option<String>)> =
+        crate::common::native_json_rows(&lab, 20)
+            .into_iter()
+            .map(|(_, value)| {
+                (
+                    value["entry"].as_i64().unwrap(),
+                    value["outcome"].as_str().map(str::to_owned),
+                    value["candidate"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
     assert_eq!(
         rows,
         vec![(1, None, None)],
         "entry left without a candidate"
     );
-    drop(db);
-
     let external = commit_tree(
         &lab,
         &tree_of(&lab, &version),

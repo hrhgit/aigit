@@ -13,8 +13,7 @@ mod common;
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::{Repo, expensive};
-use rusqlite::Connection;
+use common::{Repo, clear_trunk_landings, expensive, set_meta, trunk_snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -85,17 +84,7 @@ struct Snap {
 }
 
 fn snapshot(center: &Center) -> Snap {
-    let db = Connection::open(center.store.dir.join("state.db")).unwrap();
-    let trunk = db
-        .prepare(
-            "SELECT main_commit, change_id, version, reverted_by
-             FROM trunk_landings ORDER BY step_no, batch_ord, main_commit",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let trunk = trunk_snapshot(&center.store);
     let view = req(
         &center.store,
         json!({"op": "changes", "all": true, "with": ["landings"]}),
@@ -122,13 +111,9 @@ fn assert_watermark_rebuild_eq(center: &Center, ctx: &str) {
         .as_array()
         .unwrap()
         .len();
-    {
-        let db = Connection::open(center.store.dir.join("state.db")).unwrap();
-        db.execute_batch(
-            "DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step');",
-        )
-        .unwrap();
-    }
+    set_meta(&center.store, "last_main", None);
+    set_meta(&center.store, "trunk_main", None);
+    set_meta(&center.store, "trunk_step", None);
     center.store.done();
     req(&center.store, json!({"op": "main"}));
     let after = snapshot(center);
@@ -145,14 +130,10 @@ fn assert_watermark_rebuild_eq(center: &Center, ctx: &str) {
 
 fn assert_wipe_rebuild_eq(center: &Center, ctx: &str) {
     let before = snapshot(center);
-    {
-        let db = Connection::open(center.store.dir.join("state.db")).unwrap();
-        db.execute_batch(
-            "DELETE FROM trunk_landings;
-             DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step');",
-        )
-        .unwrap();
-    }
+    clear_trunk_landings(&center.store);
+    set_meta(&center.store, "last_main", None);
+    set_meta(&center.store, "trunk_main", None);
+    set_meta(&center.store, "trunk_step", None);
     center.store.done();
     req(&center.store, json!({"op": "main"}));
     let after = snapshot(center);

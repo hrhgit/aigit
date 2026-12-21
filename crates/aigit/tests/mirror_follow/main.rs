@@ -239,7 +239,7 @@ fn what_cannot_be_joined_is_settled_on_the_branch() {
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&repo, "f.txt", 5, "local five");
     lab.set_line(&w1, "f.txt", 5, "landed five");
-    let r = lab.ok(&w1, &["land"]);
+    let r = lab.quiet(&w1, &["land"]);
     assert!(landed(&r), "{r}");
     let change = r["entry"]["change"].as_str().unwrap().to_string();
     lab.settle();

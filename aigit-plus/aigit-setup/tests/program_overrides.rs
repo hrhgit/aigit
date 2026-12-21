@@ -45,7 +45,7 @@ fn custom_wrappers_third_party_plugins_and_explicit_paths_are_not_migrated() {
     env.set_local("aigit.agent.program", custom_agent.to_str().unwrap());
 
     // 升级时 setup 迁移到 v2，自定义 agent、第三方插件与 demo path 原样保留。
-    let dry = env.run_setup_bin(
+    let dry = env.run_setup_bin_project(
         &v2_setup,
         &env.v2_bin,
         &["--only", "agent", "--dry-run", "--json"],
@@ -54,7 +54,7 @@ fn custom_wrappers_third_party_plugins_and_explicit_paths_are_not_migrated() {
     assert_eq!(step(&dry.json, "plugin:agent")["status"], "skip");
     assert_eq!(step(&dry.json, "setup:on-event")["status"], "planned");
 
-    let run = env.run_setup_bin(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
+    let run = env.run_setup_bin_project(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
     assert_eq!(run.code, 0, "{} {}", run.out, run.err);
     assert_eq!(step(&run.json, "plugin:agent")["status"], "skip");
     assert_eq!(step(&run.json, "setup:on-event")["status"], "done");
@@ -74,7 +74,7 @@ fn custom_wrappers_third_party_plugins_and_explicit_paths_are_not_migrated() {
         env.run_aigit(
             &env.v2_bin,
             &env.repo.repo,
-            &["setup", "--only", "agent", "--check", "--json"],
+            &["setup", "--project", "--only", "agent", "--check", "--json"],
         )
         .code,
         0
@@ -84,7 +84,7 @@ fn custom_wrappers_third_party_plugins_and_explicit_paths_are_not_migrated() {
     let custom_setup = env.repo.root.join("wrappers").join("my-setup-wrapper");
     write_wrapper(&custom_setup, &env.setup_bin);
     env.set_local("aigit.setup.program", custom_setup.to_str().unwrap());
-    let r_setup = env.run_setup_bin(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
+    let r_setup = env.run_setup_bin_project(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
     assert_eq!(r_setup.code, 0, "{} {}", r_setup.out, r_setup.err);
     assert_eq!(step(&r_setup.json, "setup:on-event")["status"], "skip");
     assert_eq!(
@@ -92,7 +92,7 @@ fn custom_wrappers_third_party_plugins_and_explicit_paths_are_not_migrated() {
         Some(custom_setup.to_str().unwrap())
     );
     assert_eq!(
-        env.run_setup_bin(
+        env.run_setup_bin_project(
             &v2_setup,
             &env.v2_bin,
             &["--only", "agent", "--check", "--json"],

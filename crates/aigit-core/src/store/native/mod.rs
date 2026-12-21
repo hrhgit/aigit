@@ -1,5 +1,4 @@
-//! Kernel indexes backed by aigit-store. Compiled in place of the SQLite
-//! adapter for experimental builds. All rows in a request share one root.
+//! Kernel indexes backed by aigit-store. Each read snapshot uses one root.
 mod keys;
 mod versions;
 
@@ -14,34 +13,12 @@ pub(crate) fn parsed(text: String) -> Value {
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
 
-pub(crate) fn event(db: &Connection, kind: &str, change: Option<&str>, data: Value) -> Result<i64> {
-    append_event(db, crate::platform::now(), kind, change, &data)
-}
-
-pub(crate) fn one<T>(_db: &Connection, _sql: &str, _params: impl Sized) -> Result<Option<T>> {
-    Err(Error::new("unsupported", "Native 后端不接受 SQL 查询"))
-}
-
-pub(crate) fn row<T>(_db: &Connection, _sql: &str, _params: impl Sized) -> Result<Option<T>> {
-    Err(Error::new("unsupported", "Native 后端不接受 SQL 查询"))
-}
-
-pub(crate) fn rows<T>(_db: &Connection, _sql: &str, _params: impl Sized) -> Result<Vec<T>> {
-    Err(Error::new("unsupported", "Native 后端不接受 SQL 查询"))
-}
-
-pub(crate) fn column<T>(_db: &Connection, _sql: &str, _params: impl Sized) -> Result<Vec<T>> {
-    Err(Error::new("unsupported", "Native 后端不接受 SQL 查询"))
-}
-
 pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 pub(crate) use versions::{Change, Version};
-
-pub(crate) struct WalCheckpointDefer;
 
 fn connect(dir: &Path, create: bool) -> Result<Connection> {
     Connection::open(&dir.join("state.db"), create).map_err(|e| {
@@ -57,6 +34,12 @@ fn connect(dir: &Path, create: bool) -> Result<Connection> {
 }
 
 pub(super) fn check_existing_db_format(dir: &Path) -> Result<()> {
+    // `init` may have been interrupted immediately after creating the file.
+    // An empty file has no format to reject and `Connection::open(..., true)`
+    // will write the native header before the store is used.
+    if dir.join("state.db").metadata()?.len() == 0 {
+        return Ok(());
+    }
     open(dir).map(drop)
 }
 
@@ -77,12 +60,11 @@ impl Store {
         self.db.write(Durability::Sync, f)
     }
 
+    /// Sync visible events before a command hands out their sequence numbers.
     pub(crate) fn ensure_events_durable(&self) -> Result<()> {
+        // Another reader may advance the durable watermark before this sync.
+        crate::platform::test_pause("durable_checked");
         self.flush_events()
-    }
-
-    pub(crate) fn defer_wal_checkpoint(&self) -> Result<WalCheckpointDefer> {
-        Ok(WalCheckpointDefer)
     }
 
     pub(crate) fn read_snapshot<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

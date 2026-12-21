@@ -8,7 +8,7 @@
 mod common;
 
 use aigit_plugin_kit::testing::wait_for_ok;
-use common::setup_lab::{find_dir, prune, run_setup, setup_lab};
+use common::setup_lab::{find_dir, prune, run_setup, setup_lab, setup_project};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -286,7 +286,7 @@ fn prune_does_not_trust_another_worktree_or_a_recreated_one_at_the_same_path() {
 fn prune_keeps_lookalike_settings_that_existed_before_setup() {
     let repo = setup_lab("lookalike");
     // 先在主检出建立真实市场入口，随后创建的目录还没有安装记录。
-    let host = repo.aigit_raw(&repo.repo, &["setup", "--host", "claude"], &[], None);
+    let host = setup_project(&repo, &repo.repo, &["--host", "claude"]);
     assert_eq!(host.code, 0, "{} {}", host.out, host.err);
     let wt_empty = repo.connect("wt-empty");
     let wt_same = repo.connect("wt-same");

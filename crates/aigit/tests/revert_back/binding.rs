@@ -72,16 +72,13 @@ fn failed_cleanup_warns_after_a_successful_revert_and_the_next_command_retries()
     lab.write(&author, "file", "landed");
     let entry = super::land(&lab, &author);
     let id = entry["change"].as_str().unwrap();
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER fail_close BEFORE UPDATE OF close_reason ON changes
-        WHEN NEW.close_reason = 'reverted' BEGIN SELECT RAISE(ABORT, 'test close failed'); END;",
-    )
-    .unwrap();
     let rev = lab.run(
         &lab.repo(),
         &["revert", id],
-        &[("AIGIT_NO_RUNNER", "1")],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_TEST_ERRORPOINT", "close_change"),
+        ],
         None,
     );
     assert_eq!(rev.code, 0, "{} {}", rev.out, rev.err);
@@ -91,7 +88,6 @@ fn failed_cleanup_warns_after_a_successful_revert_and_the_next_command_retries()
         lab.git(&lab.repo(), &["show", "-s", "--format=%B", &lab.main()])
             .contains("撤回")
     );
-    db.execute_batch("DROP TRIGGER fail_close").unwrap();
     let report = super::show(&lab, id);
     assert_eq!(report["change"]["close_reason"], "reverted");
 }

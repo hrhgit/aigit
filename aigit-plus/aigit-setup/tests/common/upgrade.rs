@@ -116,6 +116,20 @@ impl UpgradeEnv {
         self.exec_with_path(setup_bin, path_dir, &self.repo.repo, args)
     }
 
+    /// Run the setup binary for the current repository, explicitly selecting
+    /// the project scope for tests that install project-only hosts.
+    pub fn run_setup_bin_project(
+        &self,
+        setup_bin: &Path,
+        path_dir: &Path,
+        args: &[&str],
+    ) -> RunOut {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push("--project");
+        full.extend_from_slice(args);
+        self.run_setup_bin(setup_bin, path_dir, &full)
+    }
+
     pub fn register_demo(&self) -> PathBuf {
         let adapter = self.repo.root.join("adapters").join("aigit-agent-demo");
         write_exec(&adapter, DEMO_ADAPTER);

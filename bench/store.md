@@ -5,7 +5,7 @@
 ## 环境与程序
 
 - WSL2 Ubuntu 24.04、Linux `6.18.58.1-microsoft-standard-WSL2`、32 个逻辑 CPU。
-- 2026-12-15 的当前工作树，release、无插桩程序。
+- 2026-12-15 的工作树，release、无插桩程序。
 - SQLite 程序：`aigit-sqlite-current`，SHA-256 `61be7acc546f9a5c6d171386d876374ae54d8d1681a3a7edca0d63ab8fd57363`。
 - Native 程序：`aigit-native-current`，SHA-256 `5a73853f56e79f543e419078a1786efbf380c73b5e5e429054e1c2946458828f`。
 - 每个落地轮次使用新仓库。发布与同步使用同档预热中心。每个工作目录写入不同的小文件，落地没有前置检查。
@@ -62,6 +62,7 @@ Native 的主要优势在读取、缓冲写入和小型同步事务。128 条同
 
 ## 重跑
 
+使用已保存的历史 SQLite 基线 `aigit-sqlite-current` 和当前构建的 Native 程序。
+
     cargo build -p aigit --release
-    cargo build -p aigit --release --features native-store
-    python3 bench/store.py /abs/path/aigit-sqlite /abs/path/aigit-native --out /tmp/store.json
+    python3 bench/store.py /abs/path/aigit-sqlite-current target/release/aigit --out /tmp/store.json

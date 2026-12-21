@@ -2,7 +2,6 @@
 use crate::model::{ActiveObs, CheckObs, Obs, RuleObs};
 use crate::observe::check_eq;
 use crate::replay::Replay;
-use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -117,14 +116,7 @@ impl Replay {
     }
 
     fn decision(&self, by: &str, commit: &str) -> Option<String> {
-        self.db
-            .query_row(
-                "SELECT decision FROM verdicts WHERE by=?1 AND commit_sha=?2",
-                [by, commit],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap()
+        self.db.decision(by, commit)
     }
 
     fn verify_stored_checks(&self, entry: &ActiveObs, required: &[String], ctx: &str) {

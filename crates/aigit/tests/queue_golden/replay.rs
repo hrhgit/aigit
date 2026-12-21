@@ -1,6 +1,7 @@
 //! Driving the real `aigit` program through one `QueueV3` model trace.
 use crate::common::{Lab, MAIN, Run};
 use crate::model::{MergeRule, Scenario};
+use crate::storage;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -10,7 +11,7 @@ pub type CandSnapshot = BTreeMap<i64, (Option<String>, Option<String>)>;
 
 pub struct Replay {
     pub lab: Lab,
-    pub db: rusqlite::Connection,
+    pub db: storage::Db,
     pub sym_to_sha: HashMap<String, String>,
     pub sha_to_sym: HashMap<String, String>,
     pub rules: Vec<MergeRule>,
@@ -57,7 +58,7 @@ impl Replay {
             }
         }
 
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        let db = storage::Db::open(&lab.data().join("state.db"));
         let mut r = Replay {
             lab,
             db,
@@ -338,12 +339,7 @@ impl Replay {
     }
 
     pub fn snapshot_active(&self) -> CandSnapshot {
-        let sql = "SELECT id, candidate, main_at FROM queue WHERE outcome IS NULL ORDER BY id";
-        let mut stmt = self.db.prepare(sql).unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
+        self.db.active()
     }
 
     pub fn exec_step(&mut self, st: &Value, ctx: &str) {
@@ -412,12 +408,7 @@ impl Replay {
         let entry = st["entry"].as_i64().unwrap();
         let mut req = json!({"op": "cancel", "entry": entry});
         if let Some(exp_ver) = st.pointer("/expect/version").and_then(Value::as_u64) {
-            let ch: Option<String> = self
-                .db
-                .query_row("SELECT change_id FROM queue WHERE id=?1", [entry], |r| {
-                    r.get(0)
-                })
-                .ok();
+            let ch = self.db.change_of(entry);
             let ver_sha = match ch.filter(|c| !c.is_empty()) {
                 Some(cid) => {
                     let cnum = Self::parse_change_id(&cid);

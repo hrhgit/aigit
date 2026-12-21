@@ -5,11 +5,10 @@
 //! (`landed`, `rejected`, `noop`, `canceled`) goes through this module so
 //! `outcome`, `reason`, `detail`, `ended`, `candidate`, `main_at`, verdicts,
 //! `refs/aigit/cand/<id>`, and events stay consistent.
-use super::verdicts;
+use super::{records, verdicts};
 use crate::error::Result;
 use crate::store::Connection;
-use crate::store::{Store, column, event, now, one, row};
-use rusqlite::params;
+use crate::store::{Store, event};
 use serde_json::{Value, json};
 
 /// Every valid `(outcome, reason)` pair the kernel writes.
@@ -51,25 +50,13 @@ pub(crate) fn end_entry_in(db: &Connection, id: i64, end: End<'_>) -> Result<boo
         end.outcome,
         end.reason
     );
-    let Some((kind, change_id, version, old_cand)) = row::<(String, String, String, Option<String>)>(
-        db,
-        "SELECT kind, change_id, version, candidate FROM queue WHERE id=?1 AND outcome IS NULL",
-        [id],
-    )?
-    else {
+    let Some((kind, change_id, version, old_cand)) = records::end_fields(db, id)? else {
         return Ok(false);
     };
     if let Some(old) = old_cand.as_deref() {
         verdicts::delete_for_commit(db, old)?;
     }
-    let detail_text = end.detail.to_string();
-    let moved = db.execute(
-        "UPDATE queue
-         SET outcome=?2, reason=?3, detail=?4, candidate=NULL,
-             main_at=COALESCE(?5, main_at), ended=?6
-         WHERE id=?1 AND outcome IS NULL",
-        params![id, end.outcome, end.reason, detail_text, end.main_at, now()],
-    )?;
+    let moved = records::end(db, id, &end)?;
     if moved == 0 {
         return Ok(false);
     }
@@ -97,6 +84,7 @@ pub(crate) fn end_entry(store: &Store, id: i64, end: End<'_>) -> Result<bool> {
 }
 
 /// Which active peer entries ask for the same landing/revert/rollback on main.
+#[derive(Clone, Copy)]
 pub(crate) enum LandMatch<'a> {
     Land { change: &'a str, version: &'a str },
     Revert { landing: &'a str },
@@ -115,38 +103,14 @@ pub(crate) fn settle_landed(
     prev_main: Option<&str>,
     peer: LandMatch<'_>,
 ) -> Result<(Option<i64>, Vec<i64>)> {
-    let made = column::<i64>(
-        db,
-        "SELECT id FROM queue WHERE candidate=?1 AND outcome IS NULL ORDER BY id",
-        [commit],
-    )?;
+    let made = records::candidate_ids(db, commit)?;
     let mut settled_made = Vec::new();
     for &id in &made {
         if settle_one_landed_in(db, id, commit, prev_main)? {
             settled_made.push(id);
         }
     }
-    let asked = match peer {
-        LandMatch::Land { change, version } => column::<i64>(
-            db,
-            "SELECT id FROM queue
-             WHERE change_id=?1 AND version=?2 AND kind='land' AND outcome IS NULL
-             ORDER BY id",
-            [change, version],
-        )?,
-        LandMatch::Revert { landing } => column::<i64>(
-            db,
-            "SELECT id FROM queue WHERE kind='revert' AND reverts=?1 AND outcome IS NULL ORDER BY id",
-            [landing],
-        )?,
-        LandMatch::Rollback { target, upto } => column::<i64>(
-            db,
-            "SELECT id FROM queue
-             WHERE kind='rollback' AND target=?1 AND upto=?2 AND outcome IS NULL
-             ORDER BY id",
-            [target, upto],
-        )?,
-    };
+    let asked = records::active_matches(db, peer)?;
     let mut settled_peer = Vec::new();
     for &id in &asked {
         if settle_one_landed_in(db, id, commit, prev_main)? {
@@ -165,15 +129,7 @@ fn settle_one_landed_in(
     landed_commit: &str,
     prev_main: Option<&str>,
 ) -> Result<bool> {
-    let old_cand: Option<String> =
-        one::<Option<String>>(db, "SELECT candidate FROM queue WHERE id=?1", [id])?.flatten();
-    let moved = db.execute(
-        "UPDATE queue
-         SET outcome='landed', reason='', detail='null',
-             candidate=?2, main_at=COALESCE(?3, main_at), ended=?4
-         WHERE id=?1 AND outcome IS NULL",
-        params![id, landed_commit, prev_main, now()],
-    )? > 0;
+    let (moved, old_cand) = records::settle(db, id, landed_commit, prev_main)?;
     if moved
         && let Some(old) = old_cand.as_deref()
         && old != landed_commit

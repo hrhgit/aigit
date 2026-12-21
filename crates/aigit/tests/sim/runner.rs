@@ -8,7 +8,7 @@ use crate::invariants::{
     check_recovery_idempotent,
 };
 use crate::rng::Scenario;
-use rusqlite::Connection;
+use crate::storage;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -142,18 +142,10 @@ impl SimState {
         file
     }
 
-    /// Record any newly-committed versions from SQLite into `recorded_versions`.
+    /// Record any newly-committed versions from the center into `recorded_versions`.
     pub fn sync_recorded_from_db(&mut self) {
-        let db = Connection::open(self.lab.data().join("state.db")).unwrap();
-        let mut stmt = db
-            .prepare("SELECT commit_sha, change_id, tree FROM versions")
-            .unwrap();
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        for (commit, change, tree) in rows {
+        for row in storage::versions(&self.lab) {
+            let (commit, change, tree) = (row.commit, row.change, row.tree);
             if self.recorded_set.insert(commit.clone()) {
                 self.recorded_versions.push(RecordedVersion {
                     change,

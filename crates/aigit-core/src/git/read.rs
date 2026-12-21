@@ -468,7 +468,7 @@ impl Git {
             .cloned()
     }
 
-    /// Populate the shared in-memory diff cache (e.g. from SQLite `diffs`).
+    /// Populate the shared in-memory diff cache from a known diff.
     pub(crate) fn remember_diff(&self, a: &str, b: &str, entries: Arc<[DiffEntry]>) {
         if !(is_id(a) && is_id(b)) {
             return;

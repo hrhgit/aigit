@@ -1,14 +1,7 @@
 //! Refresh debt is one generation per scope. Completing an old computation
 //! cannot acknowledge a newer invalidation for the same change.
 use super::announce;
-pub(super) struct Found {
-    pub a: String,
-    pub b: String,
-    pub a_version: String,
-    pub b_version: String,
-    pub paths: Vec<String>,
-}
-type ExistingRow = (String, String, String, String, String);
+use super::apply::{ExistingRow, Found};
 use crate::error::Result;
 use crate::store::native::{Change, Index, Version};
 use crate::store::{Connection, now, parsed};
@@ -141,6 +134,9 @@ fn current(db: &Connection, change: &str) -> Result<Vec<Conflict>> {
         return Ok(Vec::new());
     }
     let stale = Index::Stale.key().exists(db)?;
+    if stale && Index::Stale.text("").exists(db)? {
+        return Ok(Vec::new());
+    }
     let matches = |id: &str, version: &str| -> Result<bool> {
         Ok(Version::latest(db, id)?.is_some_and(|v| v.commit == version))
     };

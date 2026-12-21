@@ -102,9 +102,9 @@ fn registered_dsh_invalid_profile_fails_single_and_full_checks() {
         let problem = host["problem"].as_str().unwrap();
         assert!(problem.contains("../outside"), "{problem}");
         let rerun = if args.contains(&"--global") {
-            "aigit setup --global --host dsh"
-        } else {
             "aigit setup --host dsh"
+        } else {
+            "aigit setup --project --host dsh"
         };
         assert!(host["hint"].as_str().unwrap().contains(rerun), "{host}");
         assert_eq!(

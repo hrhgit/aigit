@@ -5,8 +5,7 @@ use aigit_core::git::MAIN;
 use aigit_core::platform::{lock_at, try_take};
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::Repo;
-use rusqlite::Connection;
+use common::{Repo, durable_events, meta_value, set_meta};
 use serde_json::json;
 use std::fs;
 
@@ -191,13 +190,10 @@ fn reconcile_cache_short_circuits_until_main_moves_or_cleared() {
             .is_at_target()
     );
     assert_eq!(main_of(), m1);
-    let db = Connection::open(store.dir.join("state.db")).unwrap();
-    let last_main: String = db
-        .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(last_main, m1);
+    assert_eq!(
+        meta_value(&store, "last_main").as_deref(),
+        Some(m1.as_str())
+    );
 
     // Explicit invalidation (e.g. `request --stream` between lines) forces fresh check.
     store.done();
@@ -321,15 +317,27 @@ fn connect_flushes_seq_and_request_clears_warnings_per_call() {
     assert!(seq > 0, "{conn}");
     assert!(conn.get("warnings").is_none(), "{conn}");
 
-    let db = Connection::open(store.dir.join("state.db")).unwrap();
-    let durable: i64 = db
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let durable = durable_events(&store);
     assert!(durable >= seq, "events_durable {durable} < seq {seq}");
+}
+
+#[test]
+fn machine_id_is_cached_per_store() {
+    let repo = Repo::new("store-machine-cache");
+    let _ = repo.commit("base");
+    let common = repo.dir().join(".git");
+    let store = Store::init(&common, &repo.dir(), Some("main")).unwrap();
+    let main = json!({"protocol": 2, "op": "main", "on_disk": true});
+    let machine = |store: &Store| request::handle(store, &main).unwrap()["machine"].clone();
+    let original = machine(&store);
+
+    let replacement = "0123456789abcdef0123456789abcdef";
+    assert_ne!(original, replacement);
+    set_meta(&store, "machine", Some(replacement));
+    store.done();
+
+    assert_eq!(machine(&store), original);
+    assert_eq!(machine(&Store::open(&common).unwrap()), replacement);
 }
 
 #[test]

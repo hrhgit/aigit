@@ -1,15 +1,15 @@
-//! Recomputing active conflicts outside SQLite's write lock and applying the
+//! Recomputing active conflicts outside the write lock and applying the
 //! sparse diff inside it. Every merge is git's (`git merge-tree`); a
 //! refresh asks them in a few rounds, each round in as few gits as it can
 //! (docs/core/merge-check.md).
 use super::apply::{Computed, Found, apply_computed};
 use super::pairs::eval_pairs;
+use super::records;
 use super::shape::{Context, Onto, Shape};
 use crate::error::{Result, err};
 use crate::git::MergePolicy;
 use crate::publish::{VersionSnap, latest_open};
-use crate::store::{Store, column, meta_get, test_pause};
-use rusqlite::params;
+use crate::store::{Store, meta_get, test_pause};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,9 +127,7 @@ fn refresh_once(store: &Store, scopes: &[String]) -> Result<()> {
     if std::env::var("AIGIT_TEST_ERRORPOINT").is_ok_and(|point| point == "conflict_refresh") {
         return err("test_refresh", "测试用冲突重算错误");
     }
-    let owed: i64 = store
-        .db
-        .query_row("SELECT COALESCE(MAX(id), 0) FROM stale", [], |r| r.get(0))?;
+    let owed = records::generation(&store.db)?;
     let Some(main) = store.meta("last_main")? else {
         return Ok(());
     };
@@ -150,15 +148,7 @@ fn refresh_once(store: &Store, scopes: &[String]) -> Result<()> {
         }
         // Consume only work held at the start. Another refresh may have
         // finished it while we computed: a late failure cannot undo its work.
-        let mut removed = 0;
-        if scopes.is_empty() {
-            removed = db.execute("DELETE FROM stale WHERE id<=?1", [owed])?;
-        } else {
-            let mut stmt = db.prepare_cached("DELETE FROM stale WHERE id<=?1 AND change_id=?2")?;
-            for change in scopes {
-                removed += stmt.execute(params![owed, change])?;
-            }
-        }
+        let removed = records::consume(db, owed, scopes)?;
         if removed == 0 {
             return Ok(false);
         }
@@ -178,7 +168,7 @@ fn refresh_once(store: &Store, scopes: &[String]) -> Result<()> {
 /// the caller's failure; the note stays and the next command tries again.
 /// Return false when busy, so this session will look again next time.
 pub fn catch_up(store: &Store) -> Result<bool> {
-    let owed = column::<String>(&store.db, "SELECT DISTINCT change_id FROM stale", [])?;
+    let owed = records::pending(&store.db)?;
     if owed.is_empty() {
         return Ok(true);
     }

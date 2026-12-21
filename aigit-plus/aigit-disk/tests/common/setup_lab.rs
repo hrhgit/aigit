@@ -150,9 +150,17 @@ pub fn setup_lab(name: &str) -> TestRepo {
     repo
 }
 
-/// 运行 `aigit setup --only agent`，断言成功。
+/// 显式选择项目级宿主配置，覆盖安装、检查、预演和卸载。
+pub fn setup_project(repo: &TestRepo, dir: &Path, args: &[&str]) -> RunOut {
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.extend(["setup", "--project"]);
+    full.extend_from_slice(args);
+    repo.aigit_raw(dir, &full, &[], None)
+}
+
+/// 运行 `aigit setup --project --only agent`，断言成功。
 pub fn run_setup(repo: &TestRepo) -> RunOut {
-    let out = repo.aigit_raw(&repo.repo, &["setup", "--only", "agent"], &[], None);
+    let out = setup_project(repo, &repo.repo, &["--only", "agent"]);
     assert_eq!(out.code, 0, "aigit setup failed: {} {}", out.out, out.err);
     assert!(
         !repo.root.join("codex.calls").exists(),

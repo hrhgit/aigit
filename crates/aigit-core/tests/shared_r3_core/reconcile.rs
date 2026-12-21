@@ -42,17 +42,8 @@ fn r02_and_r03_init_scans_preexisting_history_and_never_writes_negative_step() {
     );
     assert_eq!(adv["advanced"], true, "{adv}");
 
-    let db = Connection::open(store.dir.join("state.db")).unwrap();
-    let min_step: i64 = db
-        .query_row("SELECT MIN(step_no) FROM trunk_landings", [], |r| r.get(0))
-        .unwrap();
-    let trunk_step: i64 = db
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='trunk_step'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let min_step = min_trunk_step(&store);
+    let trunk_step: i64 = meta_value(&store, "trunk_step").unwrap().parse().unwrap();
     assert!(min_step >= 1, "negative/zero step_no: {min_step}");
     assert!(trunk_step >= 1, "negative/zero trunk_step: {trunk_step}");
 }
@@ -262,13 +253,8 @@ fn r08_rebuild_when_last_main_equals_main_refreshes_stale_conflicts() {
     let t0 = repo.git(&["rev-parse", &format!("{c0}^{{tree}}")]);
     let r1 = commit_tree_parents(&repo, &t0, &[&l1], &format!("rev\n\nAigit-Revert: {l1}\n"));
     repo.git(&["update-ref", MAIN, &r1]);
-    {
-        let db = Connection::open(store.dir.join("state.db")).unwrap();
-        db.execute("UPDATE meta SET value=?1 WHERE key='last_main'", [&r1])
-            .unwrap();
-        db.execute("DELETE FROM meta WHERE key='trunk_main'", [])
-            .unwrap();
-    }
+    set_meta(&store, "last_main", Some(&r1));
+    set_meta(&store, "trunk_main", None);
     store.done();
     // Opening read triggers `old == main` FullRebuild -> reopens ch1 AND must refresh conflicts with ch2!
     let view = req(

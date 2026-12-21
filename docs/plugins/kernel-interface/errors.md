@@ -14,7 +14,7 @@
 
 | 错码 | 什么时候报 | `data` |
 |---|---|---|
-| `reconcile` | 核对主干时发现候选已落地但排队未结算，停止本次请求。升级时也报此码：格式 1 旧记录和主干核对不符；格式 2 库里既没有 git 里还在的 `last_main`，又没有主干引用（主干挪过了 `last_main` 不报：升级在 `last_main` 上重算，收尾时照普通核对跟上；`last_main` 已被 git 清掉的，从主干引用重算）。 | `null` |
+| `reconcile` | 候选已落地且仍是主干头。排队条目未结算或撤回目标仍然生效，停止本次队列推进。 | `null` |
 | `protocol` | `protocol` 不是 `2`（缺失视作 `1`，过大整数按比中心新拒） | `{"protocol":<请求值>,"oldest":2,"newest":2}` |
 | `usage` | 缺字段、顶层或嵌套字段类型不对、写了不认识的顶层参数或 `with`/`expect`/`changes.events`/`publish.dir`/`who` 键、参数组合互斥、传了已去掉的旧操作或旧参数、或改动前缀匹配多个改动 | `null`；改动前缀歧义时为 `{"candidates":[<改动号>…]}`（最多 10 个） |
 | `changed` | `expect` 条件写与现状不符（含写了不存在的提交） | 与 `expect` 同键给出当前值：`{"latest"}`、`{"queued":true}`、`{"main"}`、`{"queue"}` 或 `{"version"}` |
@@ -37,13 +37,13 @@
 | `path` | 改到或冲突涉及非 UTF-8 路径、或树编辑遇到非法路径 | `null` |
 | `nested` | 尝试获取已被 `AIGIT_LOCKS` 中存活祖先进程持有的排他锁 | `{"lock","path","pid"}`（`pid` 是持锁进程号） |
 | `git` | 底层 git 库或 git 进程调用失败 | `null`；更新引用时引用锁忙为 `{"detail":<git 原话>}` |
-| `db` | SQLite 读写失败或库内记录损坏 | `null` |
+| `db` | 库内记录缺失或不一致，例如索引指向的记录不存在 | `null` |
 | `io` | 文件系统读写失败 | `null` |
 | `json` | JSON 序列化或反序列化失败 | `null` |
 
-## 中心生命周期与升级错码
+## 中心生命周期错码
 
-以下错误码在打开、建立或升级中心（而非 `request::handle`）时由内核库返回：
+以下错误码由内核库在打开或建立中心时返回。
 
 | 错码 | 什么时候报 | `data` |
 |---|---|---|
@@ -52,7 +52,6 @@
 | `exists` | 已有中心再跑 `init --main <别的分支>` | `null` |
 | `no_branch` | `init` 时 HEAD 分离未给 `--main`，或指定分支不存在 | `null` |
 | `name` | 仓库已有叫 `aigit/main` 的分支，与主干简写重名 | `null` |
-| `format` | `state.db` 格式号不是 `3`（格式 1、2 提示升级）或缺少 `meta` 表（`Store::open_with` 与 `Store::init` 统一报 `format`；`init` 对无任何表的空库仍放行重建） | `null` |
-| `active_queue` | 格式 1→3 升级时队列仍有未结束条目（过渡；格式 2 的队列不用排空） | `{"active_count","entries":[…]}` |
+| `format` | `state.db` 缺少有效的 `AIGITDB1` 页头，打开或初始化时保留原文件。零字节文件可由 `aigit init` 继续初始化。 | `null` |
 
 命令行自己的错码（如 `aigit queue cancel` 的 `cannot_cancel`、找不到插件的 `plugin_not_found`、工作目录层的 `not_a_workdir`/`odd_head`/`worktree_missing`/`unresolved`/`stale`）不在上表内，内核不返回它们。

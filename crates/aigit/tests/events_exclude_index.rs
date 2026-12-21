@@ -1,7 +1,8 @@
 //! Indexed `events` queries excluding `main_advanced` (W21).
 mod common;
+#[path = "kernel_events/native.rs"]
+mod storage;
 use common::*;
-use rusqlite::Connection;
 use serde_json::json;
 
 fn quiet_lab(name: &str) -> Lab {
@@ -19,47 +20,25 @@ fn events_exclude_main_advanced_returns_exact_results_over_large_log() {
     lab.quiet(&w, &["sync"]);
     let change = lab.change(&w);
 
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    let before_seq: i64 = db
-        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
-        .unwrap();
-    {
-        let tx = db.unchecked_transaction().unwrap();
-        let mut stmt = tx
-            .prepare("INSERT INTO events(time, kind, change_id, data) VALUES(1, ?1, ?2, ?3)")
-            .unwrap();
-        for _ in 0..2500 {
-            stmt.execute(rusqlite::params!["main_advanced", None::<&str>, "{}"])
-                .unwrap();
-        }
-        stmt.execute(rusqlite::params![
-            "conflict_found",
-            Some(change.as_str()),
-            "{\"paths\":[\"f.txt\"]}"
-        ])
-        .unwrap();
-        for _ in 0..2500 {
-            stmt.execute(rusqlite::params!["main_advanced", None::<&str>, "{}"])
-                .unwrap();
-        }
-        stmt.execute(rusqlite::params![
-            "dir_connected",
-            None::<&str>,
-            "{\"dir\":\"/tmp/x\"}"
-        ])
-        .unwrap();
-        drop(stmt);
-        tx.commit().unwrap();
+    let before_seq = storage::durable(&lab);
+    let mut events = Vec::with_capacity(5002);
+    for _ in 0..2500 {
+        events.push(("main_advanced".to_owned(), None, "{}".to_owned()));
     }
-    let last_seq: i64 = db
-        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
-        .unwrap();
-    db.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('events_durable', ?1)",
-        [last_seq.to_string()],
-    )
-    .unwrap();
-    drop(db);
+    events.push((
+        "conflict_found".to_owned(),
+        Some(change.clone()),
+        r#"{"paths":["f.txt"]}"#.to_owned(),
+    ));
+    for _ in 0..2500 {
+        events.push(("main_advanced".to_owned(), None, "{}".to_owned()));
+    }
+    events.push((
+        "dir_connected".to_owned(),
+        None,
+        r#"{"dir":"/tmp/x"}"#.to_owned(),
+    ));
+    let last_seq = *storage::append_many(&lab, &events, true).last().unwrap();
 
     // Global query excluding `main_advanced` returns both non-main events and advances `next`.
     let global = lab.request(json!({

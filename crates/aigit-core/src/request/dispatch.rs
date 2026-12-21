@@ -362,14 +362,7 @@ fn version_seq(store: &Store, change: &str, version: &str) -> Result<i64> {
         .git
         .rev(version)?
         .unwrap_or_else(|| version.to_string());
-    #[cfg(feature = "native-store")]
-    let owner = crate::store::native::Version::get(&store.db, &sha)?.map(|v| (v.change, v.seq));
-    #[cfg(not(feature = "native-store"))]
-    let owner: Option<(String, i64)> = crate::store::row(
-        &store.db,
-        "SELECT change_id, seq FROM versions WHERE commit_sha=?1",
-        [&sha],
-    )?;
+    let owner = publish::version_owner(&store.db, &sha)?;
     match owner {
         Some((c, seq)) if c == change => Ok(seq),
         _ => err("not_found", "这个改动没有这个版本"),

@@ -2,7 +2,6 @@
 mod common;
 
 use common::{AIGIT, Lab, MAIN, test_path};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -111,10 +110,14 @@ fn changes_name_follows_latest_author_and_rejects_bad_labels() {
     assert_eq!(cf["who"]["name"], "Bob");
 
     // Even if an old DB row still has stale `changes.name`, reads derive from latest `who.name`.
-    let conn = Connection::open(lab.data().join("state.db")).unwrap();
-    conn.execute("UPDATE changes SET name='OldStale' WHERE id=?1", [&cid])
-        .unwrap();
-    drop(conn);
+    common::native_update_rows(&lab, 2, |row| {
+        if row["id"].as_str() == Some(cid.as_str()) {
+            row["name"] = json!("OldStale");
+            true
+        } else {
+            false
+        }
+    });
     let shown_stale = lab.ok(&repo, &["show", &cid]);
     assert_eq!(shown_stale["change"]["name"], "Bob");
     let ls_stale = lab.ok(&repo, &["ls"]);

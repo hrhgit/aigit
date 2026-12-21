@@ -45,17 +45,17 @@
 
 **幂等与条件写（`expect`）。** 写请求不再使用 `request_id`，各自靠内容幂等：同一提交 `publish` 两次、同一版 `enqueue` 两次、重复 `cancel`、`close` 或 `verdict` 都直接返回现状。带条件的写统一放在请求里的 `expect` 对象里（键不在该请求认的集合里或类型不对报 `usage`），与现状不符（含不存在的提交）时统一报 `changed`，`data` 用和 `expect` 相同的键给出当前值：`publish` 支持 `expect.latest`；`close` 支持 `expect.queued: false`；`enqueue` 退回到某个提交（`to`）必须带 `expect.main`；`advance` 支持 `expect.main`；`cancel` 支持 `expect.version`。全部 12 个请求都拒绝不认识的参数（含旧操作 `status`/`show`/`latest`/`entry`/`revert`/`retry` 和旧参数 `request_id`/`previous`/`unless_queued`/`if_request`/`request_prefix`/`base`/`upto`），报 `usage`。`publish` 和 `close` 的回答和 `op:"changes"` 的单项一致（含 `conflicts`、`landings`、`queue`）另加顶层 `main`（`publish` 另加 `added`，并在冲突重算完之后现算回答）。
 
-只读操作 `changes`、`events`、`queue`、`main`、`merge` 每次查询当前状态（统一的核对主干、推进排队与落盘规则见 `../plugins/kernel-interface/README.md`）。`publish` 先核对改动未关，再建立按提交号命名的版本引用；若写事务拒收（如并发 `closed`、`changed`），删掉本次新建的版本引用，不留孤立引用；已关闭改动的同提交重发直接报 `closed`（不改写 `changes.attached`）；已关闭改动的幂等 `close` 照样把 `changes.attached` 清为 0。`merge` 可能留下按内容寻址的对象，重发时以当时的主干或 `theirs` 重新算。`enqueue`、`cancel`、`verdict`、`advance` 和 `close` 在 `queue.lock` 内修改队列或改动。
+只读操作 `changes`、`events`、`queue`、`main`、`merge` 每次查询当前状态（统一的核对主干、推进排队与落盘规则见 `../plugins/kernel-interface/README.md`）。`publish` 先核对改动未关，再建立按提交号命名的版本引用；若写事务拒收（如并发 `closed`、`changed`），删掉本次新建的版本引用，不留孤立引用；已关闭改动的同提交重发直接报 `closed`（不会重新挂上目录）；已关闭改动的幂等 `close` 照样清掉目录附着状态。`merge` 可能留下按内容寻址的对象，重发时以当时的主干或 `theirs` 重新算。`enqueue`、`cancel`、`verdict`、`advance` 和 `close` 在 `queue.lock` 内修改队列或改动。
 
-**改动是从哪个工作目录交上来的。** `publish` 可以带 `dir`：一个对象，说这个版本是从哪个工作目录交上来的。中心按拆出的列（`machine`、`path`、`git_dir`、`dir_id`）存下每个改动最近一次说的那个，改动关了也留着；`op:"changes"` 带 `with: ["dir"]` 时拼出 `dir`（四项全空是 `null`）。命令行在工作目录里发版本时写上 `machine`（哪台机器：本机中心第一次用时起的一个随机号）、`path`（目录）、`git_dir`（它的 git 目录，相对仓库的 git 公共目录）、`id`（目录自己的号，认出删掉又建的同名目录）。目录还在不在只有它那台机器看得出，所以由命令行这一层在 `op:"changes"`（带 `dir`）和 `show` 的 `dir` 里加上 `gone`：`true` 是 git 已经没有这个目录、那里现在是后来建的同名目录、或者目录本身没了；`false` 是还在；别的机器上的目录是 `null`。`dir` 不是对象报 `usage`。
+**改动是从哪个工作目录交上来的。** `publish` 可以带 `dir`：一个对象，说这个版本是从哪个工作目录交上来的。中心按字段（`machine`、`path`、`git_dir`、`dir_id`）存下每个改动最近一次说的那个，改动关了也留着；`op:"changes"` 带 `with: ["dir"]` 时拼出 `dir`（四项全空是 `null`）。命令行在工作目录里发版本时写上 `machine`（哪台机器：本机中心第一次用时起的一个随机号）、`path`（目录）、`git_dir`（它的 git 目录，相对仓库的 git 公共目录）、`id`（目录自己的号，认出删掉又建的同名目录）。目录还在不在只有它那台机器看得出，所以由命令行这一层在 `op:"changes"`（带 `dir`）和 `show` 的 `dir` 里加上 `gone`：`true` 是 git 已经没有这个目录、那里现在是后来建的同名目录、或者目录本身没了；`false` 是还在；别的机器上的目录是 `null`。`dir` 不是对象报 `usage`。
 
 `close` 带 `"expect": {"queued": false}` 时：改动还有排着的 `land` 条目（撤回条目不算）就不关，报错误码 `changed`（`data.queued: true`）；查和关在 `queue.lock` 与同一个写事务里。目录消失或无人挂着的撤回重开改动都用这个条件关闭。关掉改动不取消它的撤回条目。
 
-**统一读改动：`changes`。** `{"protocol":2,"op":"changes",…}` 取代原来的 `status`、`show`、`changes`、`latest` 四个请求，统一在单个 WAL 快照里返回：
+**统一读改动：`changes`。** `{"protocol":2,"op":"changes",…}` 取代原来的 `status`、`show`、`changes`、`latest` 四个请求，统一在同一个存储快照里返回：
 
 - 选哪些与筛选：`ids`（改动号或前缀列表，最多 1000 个，回答按问的次序一项一个，找不到或写法不对的项为 `{"id","ok":false,"error","message","data"?}` 不连累别的）、`open: true`（所有开着的改动，按 `created, id` 升序）、`all: true`（全部改动）最多写一个；另可配筛选 `attached: true`（本机仍附着且开着）、`dir_id`（指定工作目录）、`heads`（至少有一版的 `head` 在其中），可以组合（逻辑与），作用域和筛选至少写一个，否则报 `usage`。`ids` 与筛选联用时，已有但不满足筛选条件的改动直接略过。
 - 要哪些明细（可选 `with` 字符串列表，不认识的名字报 `usage`）：`versions`、`conflicts`、`landings`、`queue`、`dir`。完整字段表见 `../plugins/kernel-interface/reads.md`。
-- 同快照附带事件（可选 `events` 对象：`since`、`limit`、`kinds`、`exclude`、`on_disk`）：回答多出 `events` 和 `next`（带 `ids` 时只含所命中且通过筛选的改动的事件、不含 `change_id IS NULL` 中心级事件；`open`/`all` 或仅带筛选条件的非 `ids` 查询含中心全部事件）。顶层 `last_event` 始终为快照内最新事件序号；带 `on_disk: true`（仅 5 个读请求接受，写请求一律拒收；`changes` 顶层或 `events.on_disk` 写 `true` 均生效）时，只读已落盘事件并把交出的序号（`next`、`last_event`、未落盘的 `opened_seq`）截到 `events_durable` 不刷盘，否则在回答离开前只要有新事件就统一落盘（见 `merge.md`）。
+- 同快照附带事件（可选 `events` 对象：`since`、`limit`、`kinds`、`exclude`、`on_disk`）：回答多出 `events` 和 `next`（带 `ids` 时只含所命中且通过筛选的改动的事件、不含中心级事件；`open`/`all` 或仅带筛选条件的非 `ids` 查询含中心全部事件）。顶层 `last_event` 始终为快照内最新事件序号；带 `on_disk: true`（仅 5 个读请求接受，写请求一律拒收；`changes` 顶层或 `events.on_disk` 写 `true` 均生效）时，只读已落盘事件并把交出的序号（`next`、`last_event`、未落盘的 `opened_seq`）截到 `events_durable` 不刷盘，否则在回答离开前只要有新事件就统一落盘（见 `merge.md`）。
 
 命令行 `status`、`show`、`ls`、`dirs --status`、`publish`、`sync`、`land`、`close` 都发 `op:"changes"`，在命令行层把回答对回各自的 `--json` 旧字段名（如 `version`/`all_versions`/`landed`/`last_landed`），命令行 `--json` 输出保持不变。
 

@@ -9,6 +9,92 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
+fn native_event_seq(key: &[u8]) -> i64 {
+    i64::from_be_bytes(key[key.len() - 8..].try_into().unwrap()) ^ i64::MIN
+}
+
+fn native_insert_test_event(lab: &Lab) -> i64 {
+    use aigit_store::Durability;
+
+    let db = common::native_db(lab);
+    db.write(Durability::Buffered, |db| -> std::io::Result<i64> {
+        let seq = db.next_event() as i64;
+        let event = json!([seq, 0, "version", Value::Null, "{}"]);
+        db.put(
+            common::native_key(14, &[common::NativeKeyPart::Number(seq)]),
+            serde_json::to_vec(&event).unwrap(),
+        );
+        for (tag, parts) in [
+            (
+                15,
+                vec![
+                    common::NativeKeyPart::Text(""),
+                    common::NativeKeyPart::Number(seq),
+                ],
+            ),
+            (
+                17,
+                vec![
+                    common::NativeKeyPart::Text(""),
+                    common::NativeKeyPart::Number(seq),
+                ],
+            ),
+        ] {
+            db.put(
+                common::native_key(tag, &parts),
+                serde_json::to_vec(&json!("version")).unwrap(),
+            );
+        }
+        db.put(
+            common::native_key(16, &[common::NativeKeyPart::Number(seq)]),
+            serde_json::to_vec(&json!("version")).unwrap(),
+        );
+        Ok(seq)
+    })
+    .unwrap()
+}
+
+fn native_drop_events_after(lab: &Lab, durable: i64) -> usize {
+    use aigit_store::Durability;
+
+    let db = common::native_db(lab);
+    db.write(Durability::Buffered, |db| -> std::io::Result<usize> {
+        let mut dropped = 0;
+        for (key, _) in db.scan(&[14]..&[15], false, usize::MAX)? {
+            if native_event_seq(&key) <= durable {
+                continue;
+            }
+            let seq = native_event_seq(&key);
+            db.delete(key);
+            for (tag, parts) in [
+                (
+                    15,
+                    vec![
+                        common::NativeKeyPart::Text(""),
+                        common::NativeKeyPart::Number(seq),
+                    ],
+                ),
+                (
+                    17,
+                    vec![
+                        common::NativeKeyPart::Text(""),
+                        common::NativeKeyPart::Number(seq),
+                    ],
+                ),
+            ] {
+                db.delete(common::native_key(tag, &parts));
+            }
+            db.delete(common::native_key(
+                16,
+                &[common::NativeKeyPart::Number(seq)],
+            ));
+            dropped += 1;
+        }
+        Ok(dropped)
+    })
+    .unwrap()
+}
+
 fn remove_cli_db(lab: &Lab) {
     let dir = lab.data().join("cli");
     for name in ["state.db", "state.db-wal", "state.db-shm"] {
@@ -21,10 +107,6 @@ fn cli_val(lab: &Lab, key: &str) -> Option<String> {
     db.query_row("SELECT value FROM state WHERE key=?1", [key], |r| r.get(0))
         .ok()
         .filter(|s: &String| !s.is_empty())
-}
-
-fn kernel_db(lab: &Lab) -> rusqlite::Connection {
-    rusqlite::Connection::open(lab.data().join("state.db")).unwrap()
 }
 
 fn head(lab: &Lab, dir: &Path) -> String {
@@ -426,10 +508,8 @@ fn events_request_handed_out_seqs_survive_power_cut() {
     lab.set_line(&w1, "f.txt", 2, "v1");
     lab.quiet(&w1, &["publish"]);
 
-    // Reset durable watermark to simulate freshly written WAL events not yet flushed.
-    kernel_db(&lab)
-        .execute("DELETE FROM meta WHERE key='events_durable'", [])
-        .unwrap();
+    // Reset durable watermark to simulate freshly written events not yet flushed.
+    common::native_clear_durable_events(&lab);
 
     // Ask `op: "events"` for the events; returning guarantees durability up to `next`.
     let r = lab.request(json!({"op": "events", "since": 0}));
@@ -443,9 +523,7 @@ fn events_request_handed_out_seqs_survive_power_cut() {
     // `events_durable` before returning, so v2 is already durable on disk.
     lab.set_line(&w1, "f.txt", 3, "v2-durable");
     lab.quiet(&w1, &["publish"]);
-    let raw_max: i64 = kernel_db(&lab)
-        .query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))
-        .unwrap();
+    let raw_max = common::native_event_max(&lab);
     assert!(
         raw_max > handed_out,
         "expected a new event after {handed_out}"
@@ -453,33 +531,23 @@ fn events_request_handed_out_seqs_survive_power_cut() {
 
     // Simulate power cut mid-request (before `ensure_events_durable`): insert one
     // unflushed event row above `events_durable`, then drop everything above `durable`.
-    let db = kernel_db(&lab);
-    let durable: i64 = db
-        .query_row(
-            "SELECT value FROM meta WHERE key='events_durable'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap()
-        .parse()
-        .unwrap();
+    let durable = common::native_db(&lab).watermarks().unwrap().1 as i64;
     assert!(
         durable >= raw_max && durable >= handed_out,
         "publish must persist events_durable >= {raw_max} (handed_out={handed_out}), got {durable}"
     );
-    db.execute(
-        "INSERT INTO events(kind, change_id, time, data) VALUES('version', NULL, 0, '{}')",
-        [],
-    )
-    .unwrap();
-    let dropped = db
-        .execute("DELETE FROM events WHERE seq > ?1", [durable])
-        .unwrap();
+    let dropped = {
+        let inserted = native_insert_test_event(&lab);
+        assert!(
+            inserted > durable,
+            "synthetic event must be above durable watermark"
+        );
+        native_drop_events_after(&lab, durable)
+    };
     assert_eq!(
         dropped, 1,
         "unflushed tail above durable={durable} must be dropped"
     );
-    drop(db);
 
     // Every event handed out by `op: "events"` is still intact with identical seqs and content.
     let after = lab.request(json!({"op": "events", "since": 0}));

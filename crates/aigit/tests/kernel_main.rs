@@ -1,5 +1,5 @@
 //! Publishing/syncing versions, helper adoption and crash recall, reconciling
-//! external commits and rewritten main history, and schema migration
+//! external commits and rewritten main history
 //! (docs/core/acceptance/README.md #9, #10, #11, #14, #26, #27, #33, #34, #123;
 //! docs/core/merge.md, docs/core/storage.md).
 mod common;
@@ -222,85 +222,6 @@ fn rewritten_main_is_read_again() {
     assert_eq!(lab.on_main("a.txt"), "a");
     assert_eq!(lab.on_main("b.txt"), "b");
     assert_eq!(lab.commits_on_main(), 2);
-}
-
-// 旧版本建的中心没有后来才加的表：打开时补上，照常工作。
-#[test]
-fn a_center_made_by_an_older_version_gets_the_newer_table() {
-    let lab = Lab::new("older");
-    let db = lab.data().join("state.db");
-    let tables = || -> i64 {
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='diffs'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(tables(), 1);
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch("DROP TABLE diffs; PRAGMA user_version=0;")
-        .unwrap();
-    assert_eq!(tables(), 0);
-
-    let w = lab.connect("w1");
-    lab.set_line(&w, "f.txt", 2, "two");
-    let r = lab.ok(&w, &["land"]);
-    assert_eq!(r["entry"]["state"], "landed", "{r}");
-    lab.settle();
-    assert_eq!(lab.main_line("f.txt", 2), "two");
-    assert_eq!(tables(), 1);
-}
-
-// 旧版本建的中心缺少新增索引：打开时 `schema_mark` 不同，自动补建全部 5 条索引。
-#[test]
-fn an_older_center_gains_the_new_indexes_on_open() {
-    let lab = Lab::new("older-indexes");
-    let db_path = lab.data().join("state.db");
-    let expected = [
-        "changes_state",
-        "queue_change",
-        "queue_candidate",
-        "queue_reverts",
-        "conflicts_b",
-    ];
-    let present = || -> usize {
-        let db = rusqlite::Connection::open(&db_path).unwrap();
-        expected
-            .iter()
-            .filter(|name| {
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
-                    [*name],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap()
-            })
-            .count()
-    };
-    assert_eq!(present(), expected.len());
-    rusqlite::Connection::open(&db_path)
-        .unwrap()
-        .execute_batch(
-            "DROP INDEX changes_state;
-             DROP INDEX queue_change;
-             DROP INDEX queue_candidate;
-             DROP INDEX queue_reverts;
-             DROP INDEX conflicts_b;
-             PRAGMA user_version=1100204805;",
-        )
-        .unwrap();
-    assert_eq!(present(), 0);
-
-    lab.ok(&lab.repo(), &["ls"]);
-    assert_eq!(
-        present(),
-        expected.len(),
-        "opening an older center must recreate all 5 indexes"
-    );
 }
 
 // 发布记下了、这个目录没来得及记住就断了，之后别人又接着发了一版：作者再发布时，

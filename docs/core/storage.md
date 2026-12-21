@@ -1,6 +1,6 @@
 # 数据怎么存
 
-尽量用 git 自己的东西存，SQLite 只存 git 存不了的。
+提交、树和引用用 Git 保存，中心另用 Native store 保存索引、缓存、队列与事件。
 
 ## git 对象与引用
 
@@ -37,7 +37,7 @@ Aigit-Label: task=login
 
 ## 主干提交说明行与落地事实
 
-每次落地在主干上加一个提交。只有 aigit 在落地时，历史是一条直线；`main` 分支上用 git 做的提交也会到主干上，两边都有新提交时主干上还有一个把它们接起来的合并提交。落地提交的说明是排入落地时给的 `message`，没给就用版本提交的标题（`versions.title`；也空时回退 `aigit: <前 8 位改动号>`）。一次落地带进来的这个目录自己的提交（这个版本有、主干和这个改动上次还算数的落地都没有、排除 `Aigit-Catch-Up` 并入提交）多于一个时，第一行照旧，正文按提交先后列出每个提交的标题（`- <标题>`）；只有一个或没有时不变。末尾写着它来自哪个版本、三段名字和标签：
+每次落地在主干上加一个提交。只有 aigit 在落地时，历史是一条直线；`main` 分支上用 git 做的提交也会到主干上，两边都有新提交时主干上还有一个把它们接起来的合并提交。落地提交的说明是排入落地时给的 `message`，没给就用版本提交的标题（标题为空时用 `aigit: <前 8 位改动号>`）。一次落地带进来的这个目录自己的提交（这个版本有、主干和这个改动上次还算数的落地都没有、排除 `Aigit-Catch-Up` 并入提交）多于一个时，第一行照旧，正文按提交先后列出每个提交的标题（`- <标题>`）；只有一个或没有时不变。末尾写着它来自哪个版本、三段名字和标签：
 
 ```
 Aigit-Change: 3f9a…
@@ -49,17 +49,15 @@ Aigit-Label: task=login
 
 撤回一次落地也是主干上新加的一个提交（没给 `message` 时标题是“撤回：”加被撤回的那次落地提交自己的标题行；那一行为空时改用前 8 位改动号或落地提交前 12 位），末尾写 `Aigit-Revert: <那次落地的提交>` 及发起方的 `Aigit-Machine`、`Aigit-Agent`；退回到某个提交的撤回提交末尾写 `Aigit-Rollback: <目标提交>`、`Aigit-Rollback-Upto: <upto>`、这段里每次生效落地的 `Aigit-Revert: <落地提交>`，以及发起方的 `Aigit-Machine`、`Aigit-Agent`（见 `merge.md`）。
 
-`trunk_landings` 以落地提交为主键，记录改动、版本、到达的第一父步和批内先后。一次合并带入的提交在同一步求值。`reverted_by` 为空表示仍然生效，其余行记着撤回提交、步号和批内先后。两次落同一版分记两笔。`trunk_positions` 按 SHA 索引所有可达提交的步号和第一父线标志，供合并基线、退回及主干核对使用。
+落地记录以落地提交为键，记录改动、版本、到达的第一父步和批内先后。一次合并带入的提交在同一步求值。仍生效的落地没有撤回记录，失效的落地记着撤回提交、步号和批内先后。两次落同一版分记两笔。位置索引按提交号记录主干可达提交的步号和第一父线标志，供合并基线、退回及主干核对使用。
 
 每个第一父步比较观察前后的生效落地。已知版本按落地提交发 `landed` 和 `reverted`。以 `landed` 关闭的改动失去任意生效落地就重开，含待认落地。待认版本随后发布时，仍生效的每笔补发 `landed`。
 
-水位 `trunk_main`、`trunk_step` 和事实在同一事务写。水位和 `last_main` 一致、步号有效时，主干前进就从水位和当时已知的版本接着算后续步；水位缺失、步号失效或主干改写，都从 git 主干全量重算。新建中心包含主干已有历史，初次建表不发历史事件。可信水位上的侧边合并只重排涉及的步。`changes` 的 `landings` 按主干顺序，详见 `../plugins/kernel-interface/reads.md`。
+水位 `trunk_main`、`trunk_step` 和事实在同一事务写。水位和 `last_main` 一致、步号有效时，主干前进就从水位和当时已知的版本接着算后续步；水位缺失、步号失效或主干改写，都从 git 主干全量重算。初始化从已有主干历史建索引，不补发历史事件。可信水位上的侧边合并只重排涉及的步。`changes` 的 `landings` 按主干顺序，详见 `../plugins/kernel-interface/reads.md`。
 
 内核请求用位置索引找第一父分叉点。
 
-2026-12-10 在 WSL 上用 release 程序测量。主干从 100 步加到 10,000 步，第一父线上落后一步的普通基线合并耗时从 4.10 到 4.41 ms，纯 git 从 13.13 到 12.77 ms。纯 git 拒绝孤儿提交从 12.45 到 12.58 ms。200 个改动、每个有一笔落地，`changes` 加 `landings` 从 6.08 到 6.08 ms，纯 git 从 8.55 到 9.07 ms。两种读法都按最多 400 个改动一批查表。
-
-发版、落地每次写多少 WAL 帧只在格式 2 时量过，当时还有行数计数器和旧表投影；格式 3 去掉了这两样，还没有重量。
+2026-12-10 在 WSL 上用当时的 SQLite release 程序测量。主干从 100 步加到 10,000 步，第一父线上落后一步的普通基线合并耗时从 4.10 到 4.41 ms，纯 git 从 13.13 到 12.77 ms。纯 git 拒绝孤儿提交从 12.45 到 12.58 ms。200 个改动、每个有一笔落地，`changes` 加 `landings` 从 6.08 到 6.08 ms，纯 git 从 8.55 到 9.07 ms。两种读法都按最多 400 个改动一批查表。
 
 **aigit 不看 `git replace`。** 它启动的每个 git 都带着 `GIT_NO_REPLACE_OBJECTS=1`，编在程序里的 git 库也关掉了替换。**标签**是一组“键=值”，内核只存、只展示，不解释，键不能空。标签、标题和落地说明都按写的原样记，不改写；内核只认提交说明最后一段里的 `Aigit-` 行。
 
@@ -67,7 +65,7 @@ Aigit-Label: task=login
 
 | 路径 | 归谁 | 存什么 |
 |---|---|---|
-| `state.db`（及 `-wal`/`-shm`） | 内核 | 内核 SQLite 库（12 张表，见下节） |
+| `state.db` | 内核 | AIGITDB1 日志与索引 |
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
 | `runner.lock`、`runner-selection.lock`、`runner-locks/<entry>.lock`、`branch.lock`、`event-locks/<编码>.event.lock` | 命令行 | 检查派发选择、条目检查、`main` 分支对齐和每个订阅者各自的投递锁。自动跟随按工作目录使用各自的 `aigit-work.lock` |
@@ -77,30 +75,26 @@ Aigit-Label: task=login
 | `hooks/pre-land`、`hooks/on-event`、`hooks/status` | 仓库 | 三个数据目录 hook 程序（不在工作目录里，改动碰不到） |
 | `<插件名>/`（含 `<插件名>/status.json`） | 各插件 | 各插件状态目录与 `aigit status` 原子状态文件 |
 
-## 内核 SQLite（`.git/aigit/state.db`）
+## 内核 Native store（`.git/aigit/state.db`）
 
-共 12 张表（另 `versions` 含 `UNIQUE(change_id, seq)`）：
+主记录和次级索引按字节排序，共用一棵 B+ 树。键的首字节标明索引，后面编码改动号、提交号或序号等查询条件。一次事务同时更新记录与索引，读取时固定已发布的根快照。见 [自研存储引擎](native-store.md)。
 
-| 表 | 存什么 | 显式索引 |
-|---|---|---|
-| `meta` | 内核自己的水位和配置键：`format`、`machine`、`last_main`、`trunk_main`、`trunk_step`、`merge_rules`、`events_durable` | 无 |
-| `changes` | 改动索引，并入工作目录列（`time`、`machine`、`path`、`dir_id`、`git_dir`、`attached`，改动关了仍保留） | `changes_state(state)`、`origins_attached(machine, dir_id) WHERE attached=1`、`changes_dir(dir_id, created, id)`（按目录列改动，含已关的） |
-| `versions` | 版本索引（`UNIQUE(change_id, seq)`） | `versions_head(head, change_id) WHERE head IS NOT NULL` |
-| `trunk_positions` | 主干可达提交的位置 | 主键 `sha`、`trunk_positions_step(step)` |
-| `trunk_landings` | 主干够得着的每笔落地与其撤回提交、步号和先后 | 主键 `main_commit`、`trunk_landings_change`、`trunk_landings_step`、部分索引 `trunk_landings_rev_step` |
-| `events` | 全局递增序号事件流 | `events_change_kind(change_id, seq, kind)`、`events_non_main(seq, kind) WHERE kind<>'main_advanced'`、`events_change_non_main(change_id, seq, kind) WHERE kind<>'main_advanced'` |
-| `conflicts` | 当前冲突 | `conflicts_b(b)` |
-| `stale` | “冲突要重算”记号 | 无 |
-| `queue` | 队列（合入落地、撤回和退回，只存未结束或四种结局） | `queue_active(id) WHERE outcome IS NULL`、`queue_change(change_id, id)`、`queue_candidate(candidate) WHERE candidate IS NOT NULL`、`queue_reverts(reverts) WHERE reverts IS NOT NULL`、`queue_rollback(target, upto) WHERE target IS NOT NULL` |
-| `verdicts` | 检查结论，主键 `(by, commit_sha)`，存 `decision`/`message`/`paths`/`auto`/`infra`/`time` | `verdicts_commit(commit_sha)` |
-| `merges` | 三方合并缓存，主键含合并规则指纹 | `merges_time(time)` |
-| `diffs` | 树差异缓存 | `diffs_time(time)` |
+| 记录 | 查询所用的键 |
+|---|---|
+| 元数据 | 机器号、主干水位、合并规则标记等元数据名 |
+| 改动与版本 | 改动号、开着的改动、目录号、版本提交与 `head` |
+| 主干历史 | 提交号与步号，落地也可按改动号、版本号、撤回步查 |
+| 事件 | 全局事件序号与改动号，另有跳过 `main_advanced` 的索引 |
+| 队列与结论 | 条目号、仍在排的条目、改动、候选、撤回目标与退回范围，结论按提交和检查程序保存 |
+| 冲突与缓存 | 冲突按两个改动查，合并与差异缓存按输入树查，并用时间索引裁剪 |
 
-排除 `main_advanced` 时，`op: "events"` 按改动读用 `UNION ALL` 走部分索引 `events_change_non_main`（`op: "changes"` 按 `ids` 读直接走该索引或分块 `IN`），全局排除走 `events_non_main`；不排除时走 `events_change_kind`。`merges` 与 `diffs` 缓存丢了可重算，超过 2 天或 5 万条时在冲突重算写完后用短事务裁剪：每表先删最多 2000 条过期行，再按删完过期行后的超量数删最多 2000 条最旧行（单表一次最多删 4000 行；`merges` 命中距上次记时间超一小时刷新 `time`，`diffs` 按写入时间）。
+只有完整写入的帧才会发布。事件序号随事务递增，回答对外交出尚未落盘的序号前同步日志并推进事件落盘水位。断电丢失普通写入后，按 Git 主干与目录现状恢复业务状态，见 [合并与落地的恢复说明](merge.md)。
+
+打开中心或运行 `aigit init` 时，若已存在的 `state.db` 格式不受支持，返回 `format` 并保留原文件。上次初始化留下的零字节文件可由 `aigit init` 继续建立。
 
 ## 命令行 SQLite（`.git/aigit/cli/state.db`）
 
-命令行在键值表 `state(key TEXT PRIMARY KEY, value TEXT NOT NULL)` 中记录分支、投递和检查状态。记录缺失时按下表处理。
+命令行在键值表 `state(key TEXT PRIMARY KEY, value TEXT NOT NULL)` 中记录分支、投递和检查状态。SQLite 使用 WAL 模式，日志满 512 页时由写进程触发检查点。记录缺失时按下表处理。
 
 | 键 | 记什么 | 没有或为空串时当什么 |
 |---|---|---|
@@ -114,10 +108,6 @@ Aigit-Label: task=login
 
 目录跟随另用两张表，内容从 Git 和已接入的目录重新核对。`follow_target` 保存中心当前观察到的主干和轮次。`follow_dir` 按 `dir_id` 记录管理目录、已检查的轮次 `checked`、待处理的定向请求 `poke` 和暂缓原因。已检查可能表示受阻，是否真正追平仍要核对目录基线。确认时须匹配目标代数、轮次、目录身份及先前的 `checked` 和 `poke`。迟到的结果不能确认下一轮或清掉后来请求。表丢失时按现状重建，不能用调度记录裁定未完成的写盘操作。
 
-## 格式号、WAL 与配置
-
-**格式号。** 中心只接受 `meta["format"]` 为 `"3"` 的数据库。打开和 `aigit init` 都在切换日志模式、补表或写数据前检查格式。缺少 `meta` 表、缺少格式号或格式不符时返回 `format`，保留原文件，不读取旧表或迁移。`init` 可以继续初始化还没有任何表的空库，损坏的非 SQLite 文件返回 `db`。
-
-**WAL 与表结构号。** 库用 WAL 模式打开，最后一个关库的进程不并日志、不删日志；日志攒到 512 页时由写的进程并进去（内核持有 `queue.lock` 期间暂缓自动检查点，释锁后在锁外写路径完成；命令行 `cli/state.db` 同为 512 页）。`init` 把 `SCHEMA` 的结构号记入 `PRAGMA user_version`。打开中心时若结构号不同，就检查所需的表和索引，按需补齐；补建了缺的 `trunk_landings`/`trunk_positions` 时同时清掉 `trunk_main`/`trunk_step` 水位，下次从 git 全量重算。只读请求保留库中原有的 `user_version`。
+## 配置与插件查找
 
 **配置与插件查找。** 配置全部存在 git 配置里（共 22 项 `aigit.*`，均有默认值，完整清单及内核/命令行读取归属见 `../plugins/kernel-interface/README.md`）：内核读 `aigit.main`、`aigit.name`、`aigit.email`、`aigit.machineName`、`aigit.preLand` 5 项；命令行读 `aigit.hookTimeout`、`aigit.reaskAfter`、`aigit.queueAlarm`、`aigit.onEvent`、`aigit.eventTimeout`、`aigit.eventRetry`、`aigit.status`、`aigit.pluginStatusTimeout`、`aigit.pluginPath`、`aigit.<名字>.program`、`aigit.<名字>.registered`、`aigit.<名字>.events`、`aigit.follow`、`aigit.followCommand`、`aigit.followTimeout`、`aigit.mainHook`、`aigit.mainHookChained` 17 项。**hook** 是数据目录里的 `.git/aigit/hooks/{pre-land,on-event,status}`；**插件**是叫 `aigit-<名字>` 的程序，由命令行按 `aigit.<名字>.program` → `aigit.<名字>.registered` → `aigit.pluginPath` → `PATH` 四级查找，见 `plugins.md`。

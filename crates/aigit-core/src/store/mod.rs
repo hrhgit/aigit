@@ -1,118 +1,27 @@
 //! The data directory: `<git-common-dir>/aigit`. One per repository.
 //!
-//! git objects and refs are the facts; SQLite holds what git cannot (order,
-//! queue, events) and can always be checked against the history of main.
-#[cfg(not(feature = "native-store"))]
-mod db;
-#[cfg(not(feature = "native-store"))]
+//! Git objects and refs hold the history of main. The store keeps queue,
+//! version and event records and rebuilds trunk indexes from that history.
 mod history;
 mod history_diff;
-#[cfg(feature = "native-store")]
-mod history_native;
 pub(crate) mod landings;
-#[cfg(feature = "native-store")]
 pub(crate) mod native;
 mod origins;
 mod reconcile;
-#[cfg(not(feature = "native-store"))]
-mod schema;
 mod trunk_step;
 
 pub(crate) use crate::git::MAIN;
 pub(crate) use crate::platform::{failpoint, now, test_pause, usable_dir};
-#[cfg(not(feature = "native-store"))]
-pub(crate) use db::{
-    column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
-};
-#[cfg(feature = "native-store")]
-pub(crate) use native::{
-    column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
-};
+pub(crate) use native::{fnv, mark_stale, meta_get, meta_new, meta_set, parsed};
 pub(crate) use origins::origin_json;
 pub(crate) use reconcile::{MainTransition, TRUNK_MAIN};
-#[cfg(all(test, not(feature = "native-store")))]
-pub(crate) use schema::SCHEMA;
-#[cfg(not(feature = "native-store"))]
-use schema::{
-    check_db_format, check_existing_db_format, configure_wal, connect, ensure_schema, open_raw,
-    schema_is_current,
-};
 
 use crate::error::{Error, Result, err};
 use crate::git::Git;
-#[cfg(feature = "native-store")]
-use aigit_store::Database;
-#[cfg(not(feature = "native-store"))]
-use rusqlite::{Transaction, TransactionBehavior};
-#[cfg(feature = "native-store")]
-pub(crate) type Connection = Database;
-#[cfg(not(feature = "native-store"))]
-pub(crate) type Connection = rusqlite::Connection;
+pub(crate) use aigit_store::Database as Connection;
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-#[cfg(feature = "native-store")]
-fn init_backend(dir: &Path) -> Result<Connection> {
-    native::init(dir)
-}
-
-#[cfg(feature = "native-store")]
-fn check_existing_backend(dir: &Path) -> Result<()> {
-    native::check_existing_db_format(dir)
-}
-
-#[cfg(not(feature = "native-store"))]
-fn check_existing_backend(dir: &Path) -> Result<()> {
-    schema::check_existing_db_format(dir)
-}
-
-#[cfg(not(feature = "native-store"))]
-fn init_backend(dir: &Path) -> Result<Connection> {
-    let db = schema::connect(dir)?;
-    schema::ensure_schema(&db, true)?;
-    Ok(db)
-}
-
-#[cfg(feature = "native-store")]
-fn open_backend(dir: &Path) -> Result<Connection> {
-    native::open(dir)
-}
-
-#[cfg(not(feature = "native-store"))]
-fn open_backend(dir: &Path) -> Result<Connection> {
-    let db = schema::open_raw(dir)?;
-    schema::check_db_format(&db, false)?;
-    schema::configure_wal(&db)?;
-    let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if mark != schema::schema_mark() && !schema::schema_is_current(&db)? {
-        schema::ensure_schema(&db, false)?;
-    }
-    Ok(db)
-}
-
-#[cfg(not(feature = "native-store"))]
-const EVENTS_DURABLE: &str = "events_durable";
-
-/// Guard that suppresses SQLite's synchronous WAL auto-checkpoint while
-/// `queue.lock` is held so `tx.commit()` inside the lock never stalls on
-/// `fsync(state.db)`. Restores `wal_autocheckpoint` when dropped so the
-/// subsequent out-of-lock commit (`finish_conflicts` / `ensure_events_durable`)
-/// checkpoints normally outside `queue.lock`.
-#[cfg(not(feature = "native-store"))]
-pub(crate) struct WalCheckpointDefer<'a> {
-    store: &'a Store,
-}
-
-#[cfg(not(feature = "native-store"))]
-impl Drop for WalCheckpointDefer<'_> {
-    fn drop(&mut self) {
-        let _ = self
-            .store
-            .db
-            .execute_batch(&format!("PRAGMA wal_autocheckpoint={};", schema::LOG_PAGES));
-    }
-}
 
 pub struct Store {
     pub git: Git,
@@ -147,12 +56,6 @@ impl RequestState {
 }
 
 impl Store {
-    /// The shared git directory of the repository that contains `start`.
-    #[cfg(test)]
-    pub(crate) fn common_dir(start: &Path) -> Result<PathBuf> {
-        Store::common_of(&Git::around(start), start)
-    }
-
     fn common_of(git: &Git, start: &Path) -> Result<PathBuf> {
         let Some(found) = git.discover_repo()? else {
             return err("not_a_repo", format!("{} 不在 git 仓库里", start.display()));
@@ -167,7 +70,7 @@ impl Store {
         let git = Git::new(common);
         let dir = common.join("aigit");
         if dir.join("state.db").is_file() {
-            check_existing_backend(&dir)?;
+            native::check_existing_db_format(&dir)?;
         }
         let had_main_ref = git.ref_commit(MAIN)?.is_some();
         let set = git.config("aigit.main")?;
@@ -213,14 +116,11 @@ impl Store {
             branch
         };
         std::fs::create_dir_all(dir.join("hooks"))?;
-        let db = init_backend(&dir)?;
+        let db = native::init(&dir)?;
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
         store.reconcile()?;
         // Events the opening reconcile wrote leave through this command, not a request.
-        #[cfg(not(feature = "native-store"))]
-        store.ensure_events_durable()?;
-        #[cfg(feature = "native-store")]
         store.flush_events()?;
         Ok(store)
     }
@@ -258,9 +158,7 @@ impl Store {
                 "这个仓库还没有 aigit 中心，先运行 aigit init",
             );
         }
-        // Only run DDL if required tables, columns, or indexes are actually
-        // missing; never rewrite `PRAGMA user_version` on open (R-45).
-        let db = open_backend(&dir)?;
+        let db = native::open(&dir)?;
         let main_branch = git.config("aigit.main")?.unwrap_or_else(|| "main".into());
         Ok(Store::with(git, dir, db, main_branch))
     }
@@ -298,127 +196,9 @@ impl Store {
         self.write(|db| event(db, "dir_connected", None, data))
     }
 
-    /// Single-query summary for `op: "main"`: `(last_event, wanted, events_durable, machine_id)`.
-    #[cfg(not(feature = "native-store"))]
-    pub(crate) fn main_summary(&self) -> Result<(i64, i64, i64, String)> {
-        let sql = "SELECT COALESCE((SELECT MAX(seq) FROM events), 0),
-                          (SELECT COUNT(*) FROM queue WHERE outcome IS NULL),
-                          COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0),
-                          (SELECT value FROM meta WHERE key='machine')";
-        let (last_event, wanted, durable, machine): (i64, i64, i64, Option<String>) = self
-            .db
-            .prepare_cached(sql)?
-            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        let machine = match machine {
-            Some(id) => {
-                let _ = self.machine_id.set(id.clone());
-                id
-            }
-            None => self.machine_id()?,
-        };
-        Ok((last_event, wanted, durable, machine))
-    }
-
-    /// Single-query `(MAX(events.seq), meta['events_durable'])` watermark lookup.
-    #[cfg(not(feature = "native-store"))]
-    pub(crate) fn event_watermarks_in(db: &Connection) -> Result<(i64, i64)> {
-        let sql = "SELECT COALESCE((SELECT MAX(seq) FROM events), 0),
-                          COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0)";
-        Ok(db
-            .prepare_cached(sql)?
-            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
-    }
-
     /// Whether `commit` is an active (unreverted) landing commit on trunk.
     pub(crate) fn is_live_landing(&self, commit: &str) -> Result<bool> {
         landings::is_commit_live(&self.db, commit)
-    }
-
-    /// Single durability gate before a reply leaves `request::handle`: if any
-    /// event row in `events` is newer than `meta['events_durable']`, flush the
-    /// WAL with `PRAGMA synchronous=FULL` and advance `events_durable` to
-    /// `MAX(seq)`. No-op when `MAX(seq) <= events_durable`.
-    #[cfg(not(feature = "native-store"))]
-    pub(crate) fn ensure_events_durable(&self) -> Result<()> {
-        let (newest, durable) = Self::event_watermarks_in(&self.db)?;
-        if newest <= 0 || newest <= durable {
-            return Ok(());
-        }
-        test_pause("durable_checked");
-        // Only ever raised, checked again inside the write lock (M11).
-        self.write_full(|db| {
-            db.prepare_cached(
-                "INSERT INTO meta(key, value)
-                 SELECT ?1, CAST(top AS TEXT)
-                 FROM (SELECT COALESCE(MAX(seq), 0) AS top FROM events)
-                 WHERE top > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1), 0)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            )?
-            .execute([EVENTS_DURABLE])?;
-            Ok(())
-        })
-    }
-
-    /// Suppress automatic WAL checkpoints on this connection until the returned
-    /// guard is dropped (used while holding `queue.lock`).
-    #[cfg(not(feature = "native-store"))]
-    pub(crate) fn defer_wal_checkpoint(&self) -> Result<WalCheckpointDefer<'_>> {
-        self.db.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
-        Ok(WalCheckpointDefer { store: self })
-    }
-
-    /// Run one write transaction with `PRAGMA synchronous=FULL`, restoring
-    /// `NORMAL` afterward so everything written up to commit is on disk.
-    #[cfg(not(feature = "native-store"))]
-    fn write_full(&self, f: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
-        // The level of waiting is the connection's, taken at commit: an
-        // outer write would commit without it.
-        debug_assert!(self.db.is_autocommit(), "write_full inside a write");
-        self.db.execute_batch("PRAGMA synchronous=FULL")?;
-        let written = self.write(f);
-        self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
-        written
-    }
-
-    /// One read: all of `f` sees the database as it was at one moment (one WAL
-    /// snapshot), whatever others write meanwhile. Inside a write it is that
-    /// write's view already.
-    #[cfg(not(feature = "native-store"))]
-    pub(crate) fn read_snapshot<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let tx = self
-            .db
-            .is_autocommit()
-            .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Deferred))
-            .transpose()?;
-        let db: &Connection = tx.as_deref().unwrap_or(&self.db);
-        let value = f(db)?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
-        Ok(value)
-    }
-
-    /// Run `f` as one write transaction. Nested writes use savepoints.
-    #[cfg(not(feature = "native-store"))]
-    pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        if self.db.is_autocommit() {
-            let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-            let value = f(&tx)?;
-            tx.commit()?;
-            return Ok(value);
-        }
-        // SQLite resolves a repeated savepoint name to the innermost one.
-        self.db.execute_batch("SAVEPOINT aigit_write")?;
-        let result = f(&self.db).and_then(|value| {
-            self.db.execute_batch("RELEASE aigit_write")?;
-            Ok(value)
-        });
-        if result.is_err() {
-            let _ = self
-                .db
-                .execute_batch("ROLLBACK TO aigit_write; RELEASE aigit_write");
-        }
-        result
     }
 
     /// Try to exclusively lock `name` in the data directory without blocking.
@@ -461,4 +241,36 @@ impl Store {
     pub(crate) fn take_refresh_errors(&self) -> Vec<Error> {
         self.request.refresh_errors.take()
     }
+}
+
+/// Attribute events to their version, falling back to the latest author.
+pub(crate) fn event(
+    db: &Connection,
+    kind: &str,
+    change: Option<&str>,
+    mut data: serde_json::Value,
+) -> Result<i64> {
+    use serde_json::Value;
+    let change = change.filter(|c| !c.is_empty());
+    if let Some(change) = change
+        && let Some(map) = data.as_object_mut()
+        && !map.contains_key("who")
+    {
+        let version = map
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        let mut who = match version {
+            Some(v) => crate::names::version_who(db, v)?,
+            None => None,
+        };
+        if who.is_none() {
+            who = crate::names::change_who(db, change)?;
+        }
+        map.insert(
+            "who".to_string(),
+            who.map(|w| w.to_json()).unwrap_or(Value::Null),
+        );
+    }
+    native::append_event(db, now(), kind, change, &data)
 }

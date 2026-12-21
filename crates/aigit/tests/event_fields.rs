@@ -1,8 +1,10 @@
 //! Queue event field symmetry (`entry`, `kind`, `auto`, `detail.message`)
 //! across all emitters (`docs/plugins/on-event.md`).
 mod common;
+#[path = "event_fields/native.rs"]
+mod storage;
+use common::event_storage::EventStorage;
 use common::*;
-use rusqlite::Connection;
 use serde_json::{Value, json};
 
 const ASK: &str = "aigit.preLand";
@@ -40,13 +42,7 @@ fn waiting_canceled_and_queue_alarms_always_carry_entry_and_kind() {
     assert_eq!(w_ev["data"]["auto"], true, "{w_ev}");
 
     // 2. On-read `status.queue_alarms` carries `kind`, and no `queue_alarm` kernel event is emitted.
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute(
-        "UPDATE queue SET enqueued = enqueued - 2000 WHERE id=?1",
-        [id1],
-    )
-    .unwrap();
-    drop(db);
+    storage::age_queue(&lab, id1, 2000);
     let st = lab.quiet(&lab.repo(), &["status", "--no-plugins"]);
     let qa = &st["queue_alarms"][0];
     assert_eq!(qa["entry"], id1, "{qa}");
@@ -175,67 +171,39 @@ fn conflict_and_in_place_replace_events_have_complete_fields() {
     assert_eq!(enq_ev["data"]["replaces"], v1, "{enq_ev}");
 }
 
-fn durable_events(conn: &Connection) -> i64 {
-    conn.query_row(
-        "SELECT value FROM meta WHERE key='events_durable'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .and_then(|v| v.parse().ok())
-    .unwrap_or(0)
-}
-
-fn data_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap()
-}
-
 #[test]
-fn on_disk_requests_never_flush_wal_and_cap_handed_out_seqs() {
+fn on_disk_requests_do_not_flush_events_and_cap_handed_out_seqs() {
     let lab = quiet_lab("on-disk-cap");
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "v1");
     lab.quiet(&w, &["sync"]);
     let change = lab.change(&w);
 
-    let conn = Connection::open(lab.data().join("state.db")).unwrap();
-    let top: i64 = conn
-        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
-        .unwrap();
-    let opened: i64 = conn
-        .query_row(
-            "SELECT seq FROM events WHERE change_id=?1 AND kind='opened'",
-            [&change],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let store = EventStorage::open(&lab);
+    let (top, _) = store.watermarks();
+    let opened = storage::opened_seq(&lab, &change);
     // Simulate unflushed events in `(durable, top]` with `opened > durable`.
     let fake_durable = (opened - 1).max(0);
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('events_durable', ?1)",
-        [fake_durable.to_string()],
-    )
-    .unwrap();
+    store.set_durable(fake_durable);
     assert!(top > fake_durable);
-    let dv0 = data_version(&conn);
+    let version = store.data_version();
 
     // 1. `op:"events"` with `on_disk: true` and `since` in `(durable, top]`:
-    //    must clamp `next` to `durable` and not flush WAL.
+    //    must clamp `next` to `durable` and not flush events.
     let ev = lab.request(json!({
         "op": "events", "since": opened, "on_disk": true
     }));
     assert_eq!(ev.code, 0, "{}", ev.out);
     assert_eq!(ev.json["next"], fake_durable, "{}", ev.out);
-    assert_eq!(durable_events(&conn), fake_durable);
-    assert_eq!(data_version(&conn), dv0);
+    assert_eq!(store.durable(), fake_durable);
+    assert_eq!(store.data_version(), version);
 
     // 2. `op:"main"` with `on_disk: true`: clamps `last_event` to `durable`.
     let main = lab.request(json!({"op": "main", "on_disk": true}));
     assert_eq!(main.code, 0, "{}", main.out);
     assert_eq!(main.json["last_event"], fake_durable, "{}", main.out);
-    assert_eq!(durable_events(&conn), fake_durable);
-    assert_eq!(data_version(&conn), dv0);
+    assert_eq!(store.durable(), fake_durable);
+    assert_eq!(store.data_version(), version);
 
     // 3. `op:"changes"` with `on_disk: true` (and `events.on_disk: true`):
     //    masks `opened_seq > durable` to null, clamps `next` and `last_event`, and does not flush.
@@ -247,8 +215,8 @@ fn on_disk_requests_never_flush_wal_and_cap_handed_out_seqs() {
     assert!(st.json["changes"][0]["opened_seq"].is_null(), "{}", st.out);
     assert_eq!(st.json["next"], fake_durable, "{}", st.out);
     assert_eq!(st.json["last_event"], fake_durable, "{}", st.out);
-    assert_eq!(durable_events(&conn), fake_durable);
-    assert_eq!(data_version(&conn), dv0);
+    assert_eq!(store.durable(), fake_durable);
+    assert_eq!(store.data_version(), version);
 }
 
 #[test]
@@ -278,17 +246,7 @@ fn superseded_rejection_uses_last_entry_state_beyond_200_event_window() {
 
     // Push >210 events for this change AFTER the rejection so the later `landed`
     // falls outside the 200-event page starting at the workdir's cursor.
-    {
-        let conn = Connection::open(lab.data().join("state.db")).unwrap();
-        let mut stmt = conn
-            .prepare(
-                "INSERT INTO events(time, kind, change_id, data) VALUES(1, 'version', ?1, '{}')",
-            )
-            .unwrap();
-        for _ in 0..210 {
-            stmt.execute([&change]).unwrap();
-        }
-    }
+    storage::append_filler(&lab, &change, 210);
 
     // Remove failing hook and land the version in a second entry.
     std::fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();

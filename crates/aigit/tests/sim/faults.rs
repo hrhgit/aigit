@@ -3,7 +3,7 @@ use crate::common::Lab;
 use crate::races::inject_pause_race;
 use crate::rng::{FaultPlan, HookPlan, KernelFailpoint, PowerCut, WorkdirFailpoint};
 use crate::runner::SimState;
-use rusqlite::Connection;
+use crate::storage;
 use std::fs;
 use std::path::Path;
 
@@ -237,10 +237,7 @@ fn inject_power_cut(sim: &mut SimState, cut: PowerCut) -> Result<(), String> {
             let p = sim.wd_path(wd);
             sim.lab.write(&p, &file, &format!("{marker}\n"));
             let (_, ver) = sim.publish_wd(wd, false)?;
-            let db = Connection::open(sim.lab.data().join("state.db")).unwrap();
-            let deleted = db
-                .execute("DELETE FROM versions WHERE commit_sha=?1", [&ver])
-                .unwrap();
+            let deleted = storage::delete_versions(&sim.lab, Some(&ver), None);
             if deleted != 1 {
                 return Err(format!("expected to delete 1 version row, got {deleted}"));
             }
@@ -259,11 +256,8 @@ fn inject_power_cut(sim: &mut SimState, cut: PowerCut) -> Result<(), String> {
             let file = format!("power-c-w{wd}.txt");
             sim.lab.write(&p, &file, &format!("{marker}\n"));
             let (change, ver) = sim.publish_wd(wd, false)?;
-            let db = Connection::open(sim.lab.data().join("state.db")).unwrap();
-            db.execute("DELETE FROM versions WHERE change_id=?1", [&change])
-                .unwrap();
-            db.execute("DELETE FROM changes WHERE id=?1", [&change])
-                .unwrap();
+            storage::delete_versions(&sim.lab, None, Some(&change));
+            storage::delete_change(&sim.lab, &change);
             sim.power_lost_commits.insert(ver);
             sim.power_expected_files.push((wd, file, marker));
             sim.power_expected_changes.push((wd, change.clone()));
@@ -288,50 +282,21 @@ fn inject_power_cut(sim: &mut SimState, cut: PowerCut) -> Result<(), String> {
             sim.log(format!("power cut: {cut:?} on w{wd} (change={change})"));
             Ok(())
         }
-        PowerCut::StaleSqliteMain => inject_stale_sqlite_main(sim),
+        PowerCut::StaleMain => inject_stale_main(sim),
         PowerCut::LostUnflushedEvents => inject_lost_unflushed_events(sim),
     }
 }
 
-fn inject_stale_sqlite_main(sim: &mut SimState) -> Result<(), String> {
+fn inject_stale_main(sim: &mut SimState) -> Result<(), String> {
     sim.land_clean_prep_now("power-stale-main")?;
     let tip = sim.lab.main();
     let parent = sim
         .lab
         .git(&sim.lab.repo(), &["rev-parse", &format!("{tip}~1")]);
-    let db = Connection::open(sim.lab.data().join("state.db")).unwrap();
-    let durable: i64 = db
-        .query_row(
-            "SELECT value FROM meta WHERE key='events_durable'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    db.execute(
-        "INSERT INTO meta(key, value) VALUES('last_main', ?1)
-         ON CONFLICT(key) DO UPDATE SET value=?1",
-        [&parent],
-    )
-    .unwrap();
-    db.execute("DELETE FROM trunk_landings WHERE main_commit=?1", [&tip])
-        .unwrap();
-    db.execute(
-        "UPDATE trunk_landings SET reverted_by=NULL, reverted_step=NULL, reverted_ord=NULL
-         WHERE reverted_by=?1",
-        [&tip],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE queue SET outcome=NULL, ended=NULL WHERE candidate=?1 AND outcome='landed'",
-        [&tip],
-    )
-    .unwrap();
-    db.execute("DELETE FROM events WHERE seq > ?1", [durable])
-        .unwrap();
+    let durable = storage::durable_events(&sim.lab);
+    storage::rewind_main(&sim.lab, &tip, &parent, durable);
     sim.log(format!(
-        "power cut: rewound SQLite last_main to {parent} (git main={tip}, durable_events={durable})"
+        "power cut: rewound center last_main to {parent} (git main={tip}, durable_events={durable})"
     ));
     Ok(())
 }
@@ -341,27 +306,11 @@ fn inject_lost_unflushed_events(sim: &mut SimState) -> Result<(), String> {
     let wd = sim.ensure_live_wd(0);
     sim.edit_private(wd, "power-unflushed-ev");
     sim.publish_wd(wd, false)?;
-    let db = Connection::open(sim.lab.data().join("state.db")).unwrap();
-    let durable: i64 = db
-        .query_row(
-            "SELECT value FROM meta WHERE key='events_durable'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let durable = storage::durable_events(&sim.lab);
     // Every non-`on_disk` request now flushes `events_durable` before returning.
-    // Simulate a mid-request crash (after SQLite write, before `ensure_events_durable`)
+    // Simulate a mid-request crash (after the store write, before `ensure_events_durable`)
     // by inserting an unflushed row above `durable` and dropping everything above `durable`.
-    db.execute(
-        "INSERT INTO events(kind, change_id, time, data) VALUES('version', NULL, 0, '{}')",
-        [],
-    )
-    .unwrap();
-    let dropped = db
-        .execute("DELETE FROM events WHERE seq > ?1", [durable])
-        .unwrap();
+    let dropped = storage::inject_unflushed_event_and_drop(&sim.lab, durable);
     if dropped == 0 {
         return Err("expected at least 1 unflushed event above events_durable".to_string());
     }

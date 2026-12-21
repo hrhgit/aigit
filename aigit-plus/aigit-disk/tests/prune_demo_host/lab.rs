@@ -1,7 +1,7 @@
 //! `demo-host` + `aigit-disk` 交叉联测共用测试夹具：复用 `common::setup_lab` 的预编译二进制与隔离 `PATH`，
 //! 剥离假 `claude` 使内置对照只保留 `agy`，并将家目录环境变量隔离到独立空目录。
 
-use crate::common::setup_lab::{find_dir, setup_lab};
+use crate::common::setup_lab::{find_dir, setup_lab, setup_project};
 use aigit_plugin_kit::testing::{RunOut, TestRepo};
 use serde_json::Value;
 use std::fs;
@@ -97,10 +97,7 @@ impl DemoLab {
     }
 
     pub fn setup_in(&self, dir: &Path, args: &[&str]) -> RunOut {
-        let mut full = Vec::with_capacity(args.len() + 1);
-        full.push("setup");
-        full.extend_from_slice(args);
-        self.repo.aigit_raw(dir, &full, &[], None)
+        setup_project(&self.repo, dir, args)
     }
 
     pub fn setup(&self, args: &[&str]) -> RunOut {

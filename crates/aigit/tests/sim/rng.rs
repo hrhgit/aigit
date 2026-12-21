@@ -177,7 +177,7 @@ pub enum PowerCut {
     LostNewestChange,
     CutWorkStateFile,
     RemoveWorkStateFile,
-    StaleSqliteMain,
+    StaleMain,
     LostUnflushedEvents,
 }
 
@@ -310,7 +310,7 @@ fn gen_fault_plan(seed: u64, rng: &mut Rng) -> FaultPlan {
             PowerCut::LostNewestChange,
             PowerCut::CutWorkStateFile,
             PowerCut::RemoveWorkStateFile,
-            PowerCut::StaleSqliteMain,
+            PowerCut::StaleMain,
             PowerCut::LostUnflushedEvents,
         ])),
         _ => FaultPlan::Pause {

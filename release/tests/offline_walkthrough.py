@@ -508,12 +508,12 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
     repo, wt_pure, wt_edited = root / "repo-hosts", root / "wt-pure", root / "wt-edited"
     init_sample_repo(repo, host_env, {"README.md": "hosts\n"})
 
-    _, ins = run_json(["aigit", "-C", str(repo), "setup", "--json"], repo, host_env)
+    _, ins = run_json(["aigit", "-C", str(repo), "setup", "--project", "--json"], repo, host_env)
     check(ins.get("ok") is True, f"隔离假宿主下 setup 失败：{ins}")
-    _, report = run_json(["aigit", "setup", "--check", "--json"], repo, host_env)
+    _, report = run_json(["aigit", "setup", "--project", "--check", "--json"], repo, host_env)
     codex = [h for h in report["hosts"] if h["name"] == "codex"]
     check(len(codex) == 1 and codex[0]["ok"] and codex[0]["installed"] is False
-          and codex[0]["supports_project"] is False and "--global" in (codex[0].get("note") or ""),
+          and codex[0]["supports_project"] is False and "全局" in (codex[0].get("note") or ""),
           f"项目检查应提示 Codex 仅支持全局安装：{codex}")
     used_mp = Path(mp_log.read_text(encoding="utf-8").strip())
     want_mp = Path(host_env["CLAUDE_CONFIG_DIR"]) / "aigit-marketplace"
@@ -573,7 +573,7 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
     calls = codex_log.read_bytes()
 
     # 卸载：保留手编配置里的用户键和用户文件，清理从零创建的纯生成物
-    _, rm = run_json(["aigit", "-C", str(repo), "setup", "--remove", "--json"], repo, host_env)
+    _, rm = run_json(["aigit", "-C", str(repo), "setup", "--project", "--remove", "--json"], repo, host_env)
     check(rm.get("ok") is True, f"repo-hosts setup --remove 失败：{rm}")
     check(codex_log.read_bytes() == calls, "项目卸载调用了全局 Codex CLI")
     after_cfg = json.loads((wt_edited / ".claude" / "settings.json").read_text(encoding="utf-8"))

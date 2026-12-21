@@ -1,7 +1,6 @@
 //! Version-targeted verdicts when a custom Git merge driver turns a pending
 //! `land` from new content into a main-identical `noop` (`version_noop_unused`).
 use super::common::Lab;
-use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -97,29 +96,27 @@ impl DriverFixture {
         (code == 0).then_some(out)
     }
 
-    fn db(&self) -> Connection {
-        Connection::open(self.lab.data().join("state.db")).unwrap()
-    }
-
     fn verdict(&self, by: &str, commit: &str) -> Option<String> {
-        self.db()
-            .query_row(
-                "SELECT decision FROM verdicts WHERE by=?1 AND commit_sha=?2",
-                [by, commit],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap()
+        crate::common::native_json_rows(&self.lab, 26)
+            .into_iter()
+            .find_map(|(key, value)| {
+                let parts = crate::common::native_key_texts(&key, 2);
+                (parts[0] == commit && parts[1] == by).then(|| {
+                    match value["decision"].as_str().unwrap() {
+                        "Pass" => "pass".to_owned(),
+                        "Fail" => "fail".to_owned(),
+                        "Pending" => "pending".to_owned(),
+                        other => other.to_owned(),
+                    }
+                })
+            })
     }
 
     fn verdict_count(&self, commit: &str) -> i64 {
-        self.db()
-            .query_row(
-                "SELECT COUNT(*) FROM verdicts WHERE commit_sha=?1",
-                [commit],
-                |r| r.get(0),
-            )
-            .unwrap()
+        crate::common::native_json_rows(&self.lab, 26)
+            .into_iter()
+            .filter(|(key, _)| crate::common::native_key_texts(key, 2)[0] == commit)
+            .count() as i64
     }
 
     fn set_attrs(&self, attrs: &str) {

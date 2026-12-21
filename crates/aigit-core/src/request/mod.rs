@@ -8,8 +8,8 @@
 //!    `pass` if main moved, or always on `op: "queue"` unless locked/empty).
 //! 3. Execute the op (for queue-locked ops, optionally followed by the single
 //!    post-op `pass` and conflict refresh/catch-up after dropping `queue.lock`).
-//! 4. Unless `on_disk: true` (read ops only), flush WAL to `MAX(events.seq)`
-//!    whenever newer than `events_durable`.
+//! 4. Make events durable before exposing their sequence numbers, and skip
+//!    that sync for requests restricted to already durable events.
 //! 5. Attach any advisory conflict-refresh warnings under `"warnings"`.
 mod dispatch;
 pub(crate) mod expect;
@@ -103,7 +103,6 @@ fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
         MergeBatch::default()
     };
     let lock = LockGuard::take(&store.dir.join("queue.lock"))?;
-    let defer = store.defer_wal_checkpoint()?;
     let (mut cur_main, mut main_moved) = store.opening_reconcile_locked(&mut merge_batch)?;
     let res = execute_locked(
         store,
@@ -116,7 +115,6 @@ fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
     let outcome = match res {
         Ok(outcome) => outcome,
         Err(error) => {
-            drop(defer);
             drop(lock);
             if merge_batch.has_pending() {
                 let _ = store.write(|db| merge_batch.flush(db));
@@ -152,7 +150,6 @@ fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
             }
         }
     };
-    drop(defer);
     drop(lock);
     if merge_batch.has_pending() {
         let _ = store.write(|db| merge_batch.flush(db));

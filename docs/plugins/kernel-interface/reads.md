@@ -20,7 +20,7 @@
 | `machine` | string | 本机中心的持久随机机器号（UUID） |
 | `merge_rules` | string | 当前合并规则的 16 位十六进制 FNV-1a 指纹 |
 | `last_event` | i64 | 最新事件序号（`on_disk: true` 时截到 `events_durable`） |
-| `wanted` | i64 | 当前排着的条目数（`queue` 表 `outcome IS NULL` 行数） |
+| `wanted` | i64 | 当前排着的条目数 |
 
 命令行包装层 `aigit request` 在上述回答之上另补 `mirror` 对象（`main` 分支对齐状态，见 `../../core/main-branch.md`）；直接调用内核 `request::handle` 不含 `mirror`。
 
@@ -28,7 +28,7 @@
 
 ## `changes`
 
-在单个 WAL 快照里统一读改动，可按筛选组合并同快照附带事件。
+在同一个存储快照里统一读改动，可按筛选组合并同快照附带事件。
 
 | 参数 | 类型 | 必填 | 默认值 | 含义 |
 |---|---|---|---|---|
@@ -106,7 +106,7 @@
 
 每条有以下 20 个键：`entry`（i64 \| null）、`kind`（`land`\|`revert`\|`rollback`）、`change`（string \| null）、`version`（string，退回为空串）、`message`（string）、`state`、`reason`（string，未结束为 `""`）、`detail`（object \| null）、`candidate`（string \| null）、`main`（string \| null，做候选或结算时的主干）、`attempts`（i64，做过几次候选）、`enqueued`（i64）、`ended`（i64 \| null）、`reverts`（string \| null）、`to`（string \| null）、`upto`（string \| null）、`files`（i64）、`head`（string \| null）、`who`（Who \| null）、`checks`（数组）。
 
-`state` 共 6 种：`queued`（排着，无 `pending` 结论）、`waiting`（排着，至少一个必需检查程序的生效结论是 `pending`）、`landed`、`rejected`、`noop`、`canceled`。前两种读时现算，库里 `outcome` 均为 `NULL`。
+`state` 共 6 种：`queued`（排着，无 `pending` 结论）、`waiting`（排着，至少一个必需检查程序的生效结论是 `pending`）、`landed`、`rejected`、`noop`、`canceled`。前两种读时现算，两种条目的 `outcome` 均为空。
 
 `checks[*]` 对应当前配置的每个必需检查程序（`hooks/pre-land` 排最先且 `by` 为 `"pre-land"`，后接 `aigit.preLand`），每项固定 9 个键：`by`（string）、`decision`（`pass`\|`fail`\|`pending`\|`null`）、`about`（`candidate`\|`version`\|`null`）、`commit`（string \| null）、`message`（string，无结论为 `""`）、`paths`（string[] \| null）、`auto`（bool）、`infra`（string \| null）、`time`（i64 \| null）。
 

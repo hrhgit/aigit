@@ -53,9 +53,9 @@
 
 ## 随机场景
 
-并发和断电叠在一起的情况，靠人挑场景测不全。内核要调 git 进程和 SQLite，把时钟、磁盘、调度全换成假的等于重写，所以不做完整的确定性模拟，在现有的故障点（`AIGIT_FAILPOINT`）和暂停点（`AIGIT_TEST_PAUSE`）上加随机，测试在 `crates/aigit/tests/sim/`（`cargo test --test sim`）：
+并发和断电叠在一起的情况，靠人挑场景测不全。内核要调 Git 进程并访问实际的存储文件，把时钟、磁盘、调度全换成假的等于重写，所以不做完整的确定性模拟，在现有的故障点（`AIGIT_FAILPOINT`）和暂停点（`AIGIT_TEST_PAUSE`）上加随机，测试在 `crates/aigit/tests/sim/`（`cargo test --test sim`）：
 
-- 一个 `u64` 种子决定整个场景（`rng.rs`）：2～4 个工作目录交替记版本、请求落地、撤回（取消排队或撤回已落地）、关掉（`close`/`abandon`/删工作树）、同步与读事件；hook 确定性地答放行、不放行或还要等（放开后转成终态）；随机挑内核/工作目录的全部故障点中途退出、模拟断电（丢掉未落盘的最新版本/改动/事件尾、截断或删除 `aigit-work.json`、回退 SQLite 里的 `last_main`，做法同 `power.rs`），或通过暂停点把并发进程排好先后（不靠 `sleep`，部分并发场景还会叠加故障点）；之后跑两遍恢复。
+- 一个 `u64` 种子决定整个场景（`rng.rs`）：2～4 个工作目录交替记版本、请求落地、撤回（取消排队或撤回已落地）、关掉（`close`/`abandon`/删工作树）、同步与读事件；hook 确定性地答放行、不放行或还要等（放开后转成终态）；随机挑内核/工作目录的全部故障点中途退出、模拟断电（丢掉未落盘的最新版本/改动/事件尾、截断或删除 `aigit-work.json`、回退中心的 `last_main` 水位，做法同 `power.rs`），或通过暂停点把并发进程排好先后（不靠 `sleep`，部分并发场景还会叠加故障点）；之后跑两遍恢复。
 - 每个场景跑完调六条独立的不变量函数（`invariants.rs`、`snapshot.rs`，以后多机同步的模拟也能复用）：主干只往前走到后代（`check_main_descendant_monotonic`，不要求留在旧的第一父提交线上）；落地记录和主干够得着的历史按批规则对得上；记过的版本不丢；事件序号只增、不重复；恢复跑两遍和跑一遍结果一样；hook 最终会回答时，排队的请求最终都离开队列。
 - 失败时打印种子、完整操作序列、执行轨迹和重放命令。用 `AIGIT_SIM_SEED=<种子> cargo test --test sim -- --nocapture` 重放出同样的操作和故障。
 - 轮数控制：默认级跑 12 个场景，全量级（`AIGIT_TEST_LONG=1`）跑 64 个场景，整夜长跑用 `AIGIT_SIM_COUNT=<数>`（也可与 `AIGIT_SIM_SEED` 合用，从该种子起连续跑多轮）。
@@ -71,7 +71,7 @@
 
 ## 测试稳定性四条规则
 
-1. **停住短暂状态再测**：测“正在落地”“还在排队”等后台随时会变的状态时，靠不放行的 `pre-land` 钩子、拿住对应锁或停掉后台 runner（`AIGIT_NO_RUNNER=1`）让它真的停在那里，不抢时机也不用 SQL 改库伪造。
+1. **停住短暂状态再测**：测“正在落地”“还在排队”等后台随时会变的状态时，靠不放行的 `pre-land` 钩子、拿住对应锁或停掉后台 runner（`AIGIT_NO_RUNNER=1`）让它真的停在那里，不抢时机也不用直接改库来伪造。
 2. **等看得见的条件**：用测试公共帮手里的统一截止时间（`WAIT_LIMIT = 120s`，如 `wait_for_ok` / `wait_until_ok`）轮询目标条件并在超时时报出所等条件与最后状态，不用固定 `sleep` 当同步，断言“某事没发生”也等到进程退出或锁释放等确定时刻再看。
 3. **测试与环境无关**：子进程一律跑本次编译出的 `aigit` 和插件（不从宿主 `PATH` 找），时间取自单一来源且避开整秒边界，并隔离用户的全局与系统 git 配置。
 4. **外部阻塞自带截止时间**：可能卡在 FUSE 挂载、子进程等外部资源上的步骤（如 `run_output_timeout`、`wait_child_output`）必须设截止时间，到点杀掉并报出卡在哪。
@@ -81,7 +81,7 @@
 - **少用固定 `sleep`**：等后台状态或跨进程同步用轮询条件或门控文件（`reached`/`go`），需要跨 Unix 秒边界时用 `common::next_second()`，避免硬睡整秒。
 - **防后台 runner 竞态**：凡未带 `AIGIT_NO_RUNNER=1` 的 `aigit` 命令（不仅 `land`/`revert`，也包括 `init`、`connect`、刚把主干往前带或刚删 `cli/state.db` 后的 `ls`/`status`、以及触发 `on-event` 的命令）返回时，后台队列处理程序（`aigit queue run`）或事件投递程序（`aigit plugin run`）可能仍在持锁对齐分支、铺主干或写状态。紧接着若要做下面任一件，必须先等它们结束（`lab.settle()` / `scene.settle()` / `drain_plugins()` / `settle_repo()`，或在搭建与纯手驱步骤里传 `AIGIT_NO_RUNNER=1`）：
   1. 直接跑会改引用、分支、索引或工作树的 git 命令（`commit`、`reset`、`update-ref`、`checkout`/`switch`、`rebase`、`merge`、`pack-refs`、`worktree remove`）或直接写/删工作目录里的文件；
-  2. 修改或删除 `.git/aigit/` 里的文件、钩子、SQLite 状态库或切换 `aigit.*` 配置；
+  2. 修改或删除 `.git/aigit/` 里的文件、钩子、状态库或切换 `aigit.*` 配置；
   3. 删除/卸载工作目录或裸中心（含自定义路径中心在 `Drop` 前）；
   4. 断言“主干 / 分支 / 记号 / 目录**还没**变”；
   5. 断言“紧接着的这一条命令当场对齐了分支、当场说了某句话、或当场跑完 `queue run` / `plugin run`”，或给该命令挂 `GIT_TRACE2_EVENT`、故障点（`AIGIT_FAILPOINT`）或暂停点（`AIGIT_TEST_PAUSE`）。

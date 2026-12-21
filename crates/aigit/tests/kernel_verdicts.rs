@@ -5,23 +5,15 @@
 //! `expect` write guards (`enqueue to`, `advance`, `cancel`).
 mod common;
 
+#[path = "kernel_verdicts/native.rs"]
+mod storage;
+
 use common::{Lab, MAIN, queued};
-use rusqlite::Connection;
 use serde_json::json;
 use std::fs;
 
-fn db(lab: &Lab) -> Connection {
-    Connection::open(lab.data().join("state.db")).unwrap()
-}
-
 fn verdict_count(lab: &Lab, commit: &str) -> i64 {
-    db(lab)
-        .query_row(
-            "SELECT COUNT(*) FROM verdicts WHERE commit_sha=?1",
-            [commit],
-            |r| r.get(0),
-        )
-        .unwrap()
+    storage::verdict_count(lab, commit)
 }
 
 fn quiet_lab(name: &str) -> Lab {

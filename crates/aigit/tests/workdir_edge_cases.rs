@@ -6,6 +6,22 @@ use common::{Lab, MAIN, landed};
 use serde_json::json;
 use std::fs;
 
+fn dir_meta_count(lab: &Lab) -> usize {
+    aigit_store::Database::open(&lab.data().join("state.db"), false)
+        .unwrap()
+        .scan(&[1]..&[2], false, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|(key, _)| {
+            key.len() >= 9
+                && usize::try_from(u64::from_be_bytes(key[1..9].try_into().unwrap()))
+                    .ok()
+                    .and_then(|len| key.get(9..9 + len))
+                    .is_some_and(|name| name.starts_with(b"dir:"))
+        })
+        .count()
+}
+
 /// Create a landing commit directly on `refs/aigit/main` without going through
 /// the center's queue (simulating remote fetch/push to `refs/aigit/main`).
 fn advance_main_with_landing(lab: &Lab, change: &str, version: &str) -> String {
@@ -30,7 +46,7 @@ fn readonly_requests_reconcile_main_updates() {
         let change = lab.change(&w);
         let version = p["published"].as_str().unwrap().to_string();
 
-        // Advance `refs/aigit/main` directly with a landing commit (SQLite `last_main` is stale).
+        // Advance `refs/aigit/main` directly with a landing commit (the center's `last_main` is stale).
         let landed_main = advance_main_with_landing(&lab, &change, &version);
 
         match op {
@@ -209,16 +225,11 @@ fn no_dir_meta_and_reopened_change_closes_when_gone() {
     lab.ok(&w, &["publish"]);
 
     // No `dir:*` rows should be written to `meta` on publish either.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let dir_meta_count: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM meta WHERE key LIKE 'dir:%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(dir_meta_count, 0, "CLI must not write meta[\"dir:*\"]");
-    drop(db);
+    assert_eq!(
+        dir_meta_count(&lab),
+        0,
+        "CLI must not write meta[\"dir:*\"]"
+    );
 
     let landed = lab.ok(&w, &["land"]);
     let change = landed["entry"]["change"].as_str().unwrap().to_string();

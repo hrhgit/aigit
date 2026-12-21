@@ -6,6 +6,8 @@
 //! `AIGIT_TEST_LONG=1` (docs/core/merge-check.md).
 mod common;
 mod merging;
+#[path = "conflict_oracle/native.rs"]
+mod storage;
 
 use common::{Lab, proptest_config};
 use merging::{git_bytes, make_commit, publish_raw};
@@ -267,21 +269,11 @@ fn check(main_ops: &[Op], changes: &[(bool, Vec<Op>)]) {
         }
     }
 
-    let read = || -> BTreeSet<(String, String)> {
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        let mut stmt = db.prepare("SELECT a, b FROM conflicts").unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
+    let read = || -> BTreeSet<(String, String)> { storage::all_conflict_pairs(&lab) };
     assert_eq!(read(), want, "after each publish (scoped refreshes)");
     // And worked out all at once.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("DELETE FROM merges", []).unwrap();
-    db.execute("INSERT INTO stale(change_id) VALUES('')", [])
-        .unwrap();
-    drop(db);
+    storage::clear_merge_cache(&lab);
+    storage::insert_stale(&lab);
     lab.quiet(&repo, &["ls"]);
     assert_eq!(read(), want, "after a full refresh");
 }

@@ -5,16 +5,15 @@
 //! it. Precedence across candidate and version verdicts matches
 //! `QueueV3/Types.lean` (`effVerdictAbout`):
 //! `cand fail > ver fail > cand pass > ver pass > cand pending > ver pending > none`.
-use super::Kind;
+use super::{Kind, records};
 use crate::error::{Result, err};
 use crate::store::Connection;
-use crate::store::{Store, now, one, parsed, rows};
-use rusqlite::params;
+use crate::store::{Store, now};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// Decision recorded in `verdicts.decision`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Decision {
     Pass,
     Fail,
@@ -60,9 +59,10 @@ impl About {
 }
 
 /// One row read from `verdicts`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct VerdictRow {
     pub by: String,
+    #[serde(rename = "commit")]
     pub commit_sha: String,
     pub decision: Decision,
     pub message: String,
@@ -81,52 +81,6 @@ pub(crate) struct VerdictWrite<'a> {
     pub paths: Option<Vec<String>>,
     pub auto: bool,
     pub infra: Option<&'a str>,
-}
-
-type RawVerdictRow = (
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    i64,
-    Option<String>,
-    i64,
-);
-
-fn decode_row(r: RawVerdictRow) -> Result<VerdictRow> {
-    let (by, commit_sha, dec, message, paths_raw, auto, infra, time) = r;
-    let paths = paths_raw.and_then(|s| match parsed(s) {
-        Value::Array(arr) => Some(
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect(),
-        ),
-        _ => None,
-    });
-    Ok(VerdictRow {
-        by,
-        commit_sha,
-        decision: Decision::parse(&dec)?,
-        message,
-        paths,
-        auto: auto != 0,
-        infra: infra.filter(|s| !s.is_empty()),
-        time,
-    })
-}
-
-/// Load all verdicts stored for `commit_sha`, keyed by `by`.
-pub(crate) fn by_commit(db: &Connection, commit_sha: &str) -> Result<HashMap<String, VerdictRow>> {
-    let sql = "SELECT by, commit_sha, decision, message, paths, auto, infra, time
-               FROM verdicts WHERE commit_sha=?1";
-    let list: Vec<RawVerdictRow> = rows(db, sql, [commit_sha])?;
-    let mut map = HashMap::with_capacity(list.len());
-    for raw in list {
-        let v = decode_row(raw)?;
-        map.insert(v.by.clone(), v);
-    }
-    Ok(map)
 }
 
 /// Load candidate and version verdict maps for one entry.
@@ -329,57 +283,30 @@ pub(crate) fn detail_from_verdict(row: &VerdictRow, candidate: Option<&str>) -> 
     said
 }
 
-/// Delete all verdicts stored on `commit_sha` (candidate cleanup only).
-pub(crate) fn delete_for_commit(db: &Connection, commit_sha: &str) -> Result<()> {
-    db.prepare_cached("DELETE FROM verdicts WHERE commit_sha=?1")?
-        .execute([commit_sha])?;
-    Ok(())
+fn by_commit(db: &Connection, commit: &str) -> Result<HashMap<String, VerdictRow>> {
+    let rows = crate::store::native::Index::Verdict
+        .text(commit)
+        .all::<VerdictRow>(db)?;
+    Ok(rows.into_iter().map(|row| (row.by.clone(), row)).collect())
 }
 
-/// Whether `commit_sha` is currently the candidate or land-version commit of
-/// any active (`outcome IS NULL`) queue entry (`verdict` reply `used`).
-pub(crate) fn is_active_verdict_target(db: &Connection, commit_sha: &str) -> Result<bool> {
-    let found: i64 = db
-        .prepare_cached(
-            "SELECT EXISTS(
-           SELECT 1 FROM queue
-           WHERE outcome IS NULL
-             AND (candidate=?1 OR (kind='land' AND version=?1))
-         )",
-        )?
-        .query_row([commit_sha], |r| r.get(0))?;
-    Ok(found != 0)
+pub(crate) fn delete_for_commit(db: &Connection, commit: &str) -> Result<()> {
+    crate::store::native::Index::Verdict.text(commit).clear(db)
 }
 
-/// Whether `commit_sha` (already verified to exist in git) is a recognized
-/// verdict target: a recorded version, a commit on main's first-parent line,
-/// or an active entry's candidate.
-pub(crate) fn is_verdict_target(store: &Store, commit_sha: &str, main: &str) -> Result<bool> {
-    if commit_sha == main {
-        return Ok(true);
-    }
-    if one::<i64>(
-        &store.db,
-        "SELECT 1 FROM versions WHERE commit_sha=?1",
-        [commit_sha],
-    )?
-    .is_some()
+pub(crate) fn is_active_verdict_target(db: &Connection, commit: &str) -> Result<bool> {
+    Ok(!records::verdict_entries(db, commit)?.is_empty())
+}
+
+pub(crate) fn is_verdict_target(store: &Store, commit: &str, main: &str) -> Result<bool> {
+    if commit == main
+        || crate::publish::version_owner(&store.db, commit)?.is_some()
+        || crate::store::landings::commit_exists(&store.db, commit)?
+        || !records::candidate_ids(&store.db, commit)?.is_empty()
     {
         return Ok(true);
     }
-    if crate::store::landings::commit_exists(&store.db, commit_sha)? {
-        return Ok(true);
-    }
-    if one::<i64>(
-        &store.db,
-        "SELECT 1 FROM queue WHERE candidate=?1 AND outcome IS NULL LIMIT 1",
-        [commit_sha],
-    )?
-    .is_some()
-    {
-        return Ok(true);
-    }
-    super::rollback::on_main_line(store, commit_sha, main)
+    super::rollback::on_main_line(store, commit, main)
 }
 
 /// Inside a write transaction: persist or withdraw one verdict and emit
@@ -387,46 +314,29 @@ pub(crate) fn is_verdict_target(store: &Store, commit_sha: &str, main: &str) -> 
 /// `write.commit` when `decision` is `Pending`.
 pub(crate) fn commit_verdict_in(db: &Connection, w: &VerdictWrite<'_>) -> Result<()> {
     let Some(dec) = w.decision else {
-        db.prepare_cached("DELETE FROM verdicts WHERE by=?1 AND commit_sha=?2")?
-            .execute(params![w.by, w.commit])?;
+        crate::store::native::Index::Verdict
+            .text(w.commit)
+            .text(w.by)
+            .delete(db);
         return Ok(());
     };
     let ts = now();
-    let paths_json = w.paths.as_ref().map(|p| json!(p).to_string());
-    db.prepare_cached(
-        "INSERT OR REPLACE INTO verdicts(by, commit_sha, decision, message, paths, auto, infra, time)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?
-    .execute(params![
-        w.by,
-        w.commit,
-        dec.as_str(),
-        w.message,
-        paths_json,
-        i64::from(w.auto),
-        w.infra,
-        ts,
-    ])?;
-
+    let row = VerdictRow {
+        by: w.by.to_string(),
+        commit_sha: w.commit.to_string(),
+        decision: dec,
+        message: w.message.to_string(),
+        paths: w.paths.clone(),
+        auto: w.auto,
+        infra: w.infra.map(str::to_string),
+        time: ts,
+    };
+    crate::store::native::Index::Verdict
+        .text(w.commit)
+        .text(w.by)
+        .put(db, &row)?;
     if dec == Decision::Pending {
-        let row = VerdictRow {
-            by: w.by.to_string(),
-            commit_sha: w.commit.to_string(),
-            decision: dec,
-            message: w.message.to_string(),
-            paths: w.paths.clone(),
-            auto: w.auto,
-            infra: w.infra.map(str::to_string),
-            time: ts,
-        };
-        let matching: Vec<(i64, String, String, String, Option<String>)> = rows(
-            db,
-            "SELECT id, kind, change_id, version, candidate
-             FROM queue
-             WHERE outcome IS NULL AND (candidate=?1 OR (kind='land' AND version=?1))
-             ORDER BY id",
-            [w.commit],
-        )?;
+        let matching = records::verdict_entries(db, w.commit)?;
         for (id, kind_str, change_id, version, cand) in matching {
             let kind = Kind::parse(&kind_str)?;
             let said_of = match kind {
@@ -434,6 +344,7 @@ pub(crate) fn commit_verdict_in(db: &Connection, w: &VerdictWrite<'_>) -> Result
                 Kind::Land | Kind::Revert => Some(change_id.as_str()).filter(|c| !c.is_empty()),
             };
             let mut data = detail_from_verdict(&row, cand.as_deref());
+            data["commit"] = json!(w.commit);
             data["entry"] = json!(id);
             data["kind"] = json!(kind.as_str());
             data["version"] = json!(version);

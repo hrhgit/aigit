@@ -1,8 +1,9 @@
-//! Checking real kernel SQLite state, `queue` request replies, and mainline git
+//! Checking real kernel storage state, `queue` request replies, and mainline git
 //! history against each `QueueV3` model observation.
 use crate::common::MAIN;
 use crate::model::{ActiveObs, CheckObs, EndedObs, Obs};
 use crate::replay::Replay;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -14,58 +15,35 @@ pub fn check_eq<T: PartialEq + Debug>(actual: &T, expected: &T, label: &str, ctx
     );
 }
 
-#[derive(Debug)]
-struct DbRow {
-    id: i64,
-    kind: String,
-    change: String,
-    version: String,
-    reverts: Option<String>,
-    target: Option<String>,
-    upto: Option<String>,
-    candidate: Option<String>,
-    main_at: Option<String>,
-    outcome: Option<String>,
-    reason: String,
-    detail: Value,
-    attempts: i64,
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DbRow {
+    #[serde(alias = "entry")]
+    pub id: i64,
+    pub kind: String,
+    #[serde(alias = "change_id")]
+    pub change: String,
+    pub version: String,
+    pub reverts: Option<String>,
+    #[serde(alias = "to")]
+    pub target: Option<String>,
+    pub upto: Option<String>,
+    pub candidate: Option<String>,
+    #[serde(alias = "main")]
+    pub main_at: Option<String>,
+    pub outcome: Option<String>,
+    pub reason: String,
+    pub detail: Value,
+    pub attempts: i64,
 }
 
 impl Replay {
     fn all_queue_rows(&self) -> Vec<DbRow> {
-        let sql = "SELECT id, kind, change_id, version, reverts, target, upto,
-                          candidate, main_at, outcome, reason, detail, attempts
-                   FROM queue ORDER BY id";
-        let mut stmt = self.db.prepare(sql).unwrap();
-        stmt.query_map([], |r| {
-            let detail_raw: String = r.get(11)?;
-            Ok(DbRow {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                change: r.get(2)?,
-                version: r.get(3)?,
-                reverts: r.get(4)?,
-                target: r.get(5)?,
-                upto: r.get(6)?,
-                candidate: r.get(7)?,
-                main_at: r.get(8)?,
-                outcome: r.get(9)?,
-                reason: r.get(10)?,
-                detail: serde_json::from_str(&detail_raw).unwrap_or(Value::Null),
-                attempts: r.get(12)?,
-            })
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+        self.db.queue()
     }
 
     fn db_main(&self) -> String {
-        self.db
-            .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
-                r.get(0)
-            })
-            .unwrap()
+        self.db.main()
     }
 
     pub fn verify_step(&mut self, st: &Value, expected: &Obs, ctx: &str) {
@@ -169,14 +147,11 @@ impl Replay {
             ctx,
         );
 
-        let mut stmt = self
+        let actual_closed: BTreeSet<usize> = self
             .db
-            .prepare("SELECT id FROM changes WHERE state='closed'")
-            .unwrap();
-        let actual_closed: BTreeSet<usize> = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .map(|r| Replay::parse_change_id(&r.unwrap()))
+            .closed()
+            .iter()
+            .map(|id| Replay::parse_change_id(id))
             .collect();
         let exp_closed: BTreeSet<usize> = expected.closed.iter().copied().collect();
         check_eq(&actual_closed, &exp_closed, "closed changes", ctx);
@@ -377,19 +352,10 @@ impl Replay {
     }
 
     fn verify_landings_and_reverted(&self, expected: &Obs, ctx: &str) {
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT tl.main_commit, tl.change_id, tl.version
-                 FROM trunk_landings tl
-                 JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-                 ORDER BY tl.step_no, tl.batch_ord",
-            )
-            .unwrap();
-        let actual_landings: Vec<(String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(Result::unwrap)
+        let landings = self.db.landings();
+        let actual_landings: Vec<(String, String, String)> = landings
+            .iter()
+            .map(|(main, change, version, _)| (main.clone(), change.clone(), version.clone()))
             .collect();
         let exp_landings: Vec<(String, String, String)> = expected
             .landings
@@ -404,19 +370,10 @@ impl Replay {
             .collect();
         check_eq(&actual_landings, &exp_landings, "landings", ctx);
 
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT tl.main_commit
-                 FROM trunk_landings tl
-                 JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-                 WHERE tl.reverted_by IS NOT NULL",
-            )
-            .unwrap();
-        let actual_rev: BTreeSet<String> = stmt
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
+        let actual_rev: BTreeSet<String> = landings
+            .into_iter()
+            .filter(|(_, _, _, reverted)| *reverted)
+            .map(|(main, _, _, _)| main)
             .collect();
         let exp_rev: BTreeSet<String> = expected
             .reverted
@@ -426,7 +383,7 @@ impl Replay {
         check_eq(&actual_rev, &exp_rev, "reverted", ctx);
     }
 
-    /// Dropped/stale candidates never retain verdicts in SQLite; landed candidates keep theirs.
+    /// Dropped/stale candidates never retain verdicts in storage; landed candidates keep theirs.
     fn verify_verdict_cleanup(&self, expected: &Obs, ctx: &str) {
         let keep: BTreeSet<String> = expected
             .queue
@@ -444,14 +401,7 @@ impl Replay {
             if keep.contains(cand) {
                 continue;
             }
-            let n: i64 = self
-                .db
-                .query_row(
-                    "SELECT COUNT(*) FROM verdicts WHERE commit_sha=?1",
-                    [cand],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let n = self.db.verdicts(cand).len();
             assert_eq!(
                 n, 0,
                 "{ctx}: stale/non-landed candidate {cand} still has {n} verdicts"
@@ -464,7 +414,7 @@ impl Replay {
         if expected.main != expected.ref_main {
             // `op: "queue"` reconciles `refs/aigit/main` and runs `pass` before reading,
             // so calling it right after a crash step (`pass_at:0` / `advance_ref`) where
-            // `refs/aigit/main` is ahead of SQLite would reconcile before the next trace
+            // `refs/aigit/main` is ahead of storage would reconcile before the next trace
             // step tests recovery. DB state was already verified above.
             return;
         }

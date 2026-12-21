@@ -169,25 +169,25 @@ fn unsupported_format_leaves_the_repo_untouched() {
     fs::write(&hook, "user hook\n").unwrap();
     let config_before = fs::read(&config).unwrap();
     let db_path = data.join("state.db");
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
-        .unwrap();
-    for format in ["1", "2", "future"] {
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('format', ?1)",
-            [format],
-        )
-        .unwrap();
-        let before = fs::read(&db_path).unwrap();
+    let mut sqlite = [0; 4096];
+    let sqlite_header = b"SQLite format 3\0";
+    sqlite[..sqlite_header.len()].copy_from_slice(sqlite_header);
+    let mut future = [0; 4096];
+    future[..8].copy_from_slice(b"AIGITDB2");
+    for (format, before) in [
+        ("SQLite", sqlite.as_slice()),
+        ("future Native", future.as_slice()),
+        ("truncated Native", b"AIGITDB1".as_slice()),
+    ] {
+        fs::write(&db_path, before).unwrap();
         for args in [
             &["status", "--no-plugins"][..],
             &["init"],
             &["plugin", "run"],
         ] {
             let r = lab.run(&repo, args, &[], None);
-            assert_eq!(r.code, 1, "{args:?}: {}", r.out);
-            assert_eq!(r.json["error"], "format", "{args:?}: {}", r.out);
-            assert!(r.json["message"].as_str().unwrap().contains(format));
+            assert_eq!(r.code, 1, "{format} {args:?}: {}", r.out);
+            assert_eq!(r.json["error"], "format", "{format} {args:?}: {}", r.out);
             assert_eq!(fs::read(&db_path).unwrap(), before);
             assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
             assert_eq!(fs::read(&config).unwrap(), config_before);

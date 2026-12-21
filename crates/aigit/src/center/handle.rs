@@ -127,7 +127,7 @@ impl Center {
         if Self::request_may_write(req) {
             self.invalidate_caches();
         }
-        // Each worker owns its own `Center` and SQLite connection. Shared
+        // Each worker owns its own `Center` and kernel store handle. Shared
         // resources are serialized by their actual kernel/file locks
         // (`queue.lock`, `refresh.lock`, and the Git dot-locks), so requests
         // from independent directories must not queue behind a process-wide

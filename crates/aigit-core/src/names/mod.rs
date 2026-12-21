@@ -4,17 +4,11 @@
 //! Owner comes from the commit author; machine (`Aigit-Machine: <id> <name>`)
 //! and agent (`Aigit-Agent: <vendor>/<session>`) live as trailers on the
 //! version commit and are copied onto the landing commit.
-#[cfg(not(feature = "native-store"))]
 mod db;
-#[cfg(feature = "native-store")]
-mod native_db;
 #[cfg(test)]
 mod tests;
 
-#[cfg(not(feature = "native-store"))]
-pub(crate) use db::{change_who, landing_who, opt_who, version_who, who_or_name};
-#[cfg(feature = "native-store")]
-pub(crate) use native_db::{change_who, landing_who, opt_who, version_who, who_or_name};
+pub(crate) use db::{change_who, landing_who, opt_who, version_who};
 
 use crate::error::{Result, err};
 use crate::git::{Git, Ident, trailers};

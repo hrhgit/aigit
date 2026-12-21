@@ -4,6 +4,7 @@
 mod common;
 mod to;
 
+use aigit_store::{Database, Durability};
 use common::{Lab, MAIN};
 use serde_json::{Value, json};
 
@@ -58,6 +59,27 @@ fn revert(lab: &Lab, req: Value) -> Value {
 
 fn run(lab: &Lab) {
     lab.settle();
+}
+
+fn delete_version_records(lab: &Lab) {
+    // Remove the version and change records with their derived indexes.
+    const CHANGE: u8 = 2;
+    const OPEN: u8 = 3;
+    const DIR: u8 = 4;
+    const HEAD: u8 = 5;
+    const VERSION: u8 = 6;
+    const BY_CHANGE: u8 = 7;
+    const OPENED: u8 = 18;
+    let db = Database::open(&lab.data().join("state.db"), false).unwrap();
+    db.write(Durability::Buffered, |db| -> std::io::Result<()> {
+        for tag in [CHANGE, OPEN, DIR, HEAD, VERSION, BY_CHANGE, OPENED] {
+            for (key, _) in db.scan(&[tag]..&[tag + 1], false, usize::MAX)? {
+                db.delete(key);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -454,10 +476,7 @@ fn a_landing_whose_version_record_is_lost_can_be_taken_back() {
     let c1 = land(&lab, "w1", 2, "two");
     lab.settle();
     let landing = landing_of(&lab, &c1);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("DELETE FROM versions", []).unwrap();
-    db.execute("DELETE FROM changes", []).unwrap();
-    drop(db);
+    delete_version_records(&lab);
     let r = revert(&lab, json!({"landing": landing}));
     run(&lab);
     let done = lab.entry(r["entry"].as_i64().unwrap());

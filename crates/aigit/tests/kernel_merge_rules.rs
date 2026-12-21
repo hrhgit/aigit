@@ -5,6 +5,14 @@ mod common;
 
 use common::Lab;
 
+fn mark_all_stale(lab: &Lab) {
+    common::native_put_json(
+        lab,
+        common::native_key(29, &[common::NativeKeyPart::Text("")]),
+        &serde_json::json!(["", 0]),
+    );
+}
+
 // 装上合并驱动、拿掉合并驱动，已经算出的冲突马上按新的规则重算。
 #[test]
 fn a_merge_driver_takes_effect_at_once() {
@@ -294,10 +302,7 @@ fn concurrent_rule_switch_cannot_poison_merges_cache() {
     assert_eq!(p1.code, 0, "{} {}", p1.out, p1.err);
 
     // Force full conflict refresh under R2: must NOT see R1's poisoned conflict!
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("INSERT INTO stale(change_id) VALUES('')", [])
-        .unwrap();
-    drop(db);
+    mark_all_stale(&lab);
     lab.ok(&repo, &["ls"]);
     let st = lab.ok(&repo, &["show", w2_change]);
     assert!(
@@ -343,10 +348,7 @@ fn enable_fallback_mode(lab: &mut Lab, mode: &str) {
 }
 
 fn conflict_rows(lab: &Lab) -> i64 {
-    rusqlite::Connection::open(lab.data().join("state.db"))
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
-        .unwrap()
+    common::native_json_rows(lab, 27).len() as i64
 }
 
 // W13: AIGIT_NO_LIB=1、includeIf、extensions.worktreeConfig 下切换合并规则后，

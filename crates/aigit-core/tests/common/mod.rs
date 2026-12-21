@@ -1,6 +1,9 @@
 //! Shared throw-away repository and comparison helpers for `aigit-core` git tests.
 #![allow(dead_code)]
 use aigit_core::Git;
+use aigit_core::store::Store;
+use aigit_store::{Database, Durability};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,6 +135,126 @@ pub fn logged(answer: aigit_core::Result<Vec<aigit_core::git::Logged>>) -> Strin
 
 pub fn text(path: &Path) -> String {
     path.to_str().unwrap().to_string()
+}
+
+// Match the kernel's private index tags when probing or removing stored facts.
+const META: u8 = 1;
+const LANDING: u8 = 10;
+const LANDING_BY_CHANGE: u8 = 11;
+const LANDING_BY_STEP: u8 = 12;
+const REVERTED_AT: u8 = 13;
+const LANDING_BY_VERSION: u8 = 35;
+
+fn text_key(tag: u8, value: &str) -> Vec<u8> {
+    let mut key = vec![tag];
+    key.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    key.extend_from_slice(value.as_bytes());
+    key
+}
+
+fn database(store: &Store) -> Database {
+    Database::open(&store.dir.join("state.db"), false).unwrap()
+}
+
+/// Read a scalar metadata value without running reconciliation.
+pub fn meta_value(store: &Store, key: &str) -> Option<String> {
+    database(store)
+        .get(&text_key(META, key))
+        .unwrap()
+        .map(|value| serde_json::from_slice(&value).unwrap())
+}
+
+/// Set or remove a metadata value for a recovery test.
+pub fn set_meta(store: &Store, key: &str, value: Option<&str>) {
+    database(store)
+        .write(Durability::Buffered, |db| -> std::io::Result<()> {
+            let key = text_key(META, key);
+            if let Some(value) = value {
+                db.put(key, serde_json::to_vec(value).unwrap());
+            } else {
+                db.delete(key);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Remove landing facts and their indexes while retaining trunk positions.
+pub fn clear_trunk_landings(store: &Store) {
+    database(store)
+        .write(Durability::Buffered, |db| -> std::io::Result<()> {
+            for tag in [
+                LANDING,
+                LANDING_BY_CHANGE,
+                LANDING_BY_STEP,
+                REVERTED_AT,
+                LANDING_BY_VERSION,
+            ] {
+                for (key, _) in db.scan(&[tag]..&[tag + 1], false, usize::MAX)? {
+                    db.delete(key);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Minimum recorded trunk step, used by the non-negative-step invariant.
+pub fn min_trunk_step(store: &Store) -> i64 {
+    database(store)
+        .scan(&[LANDING]..&[LANDING + 1], false, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|(_, value)| {
+            let fact: Value = serde_json::from_slice(&value).unwrap();
+            fact["row"]["step_no"].as_i64().unwrap()
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Count a landing fact by its exact main commit.
+pub fn trunk_landing_count(store: &Store, commit: &str) -> i64 {
+    i64::from(
+        database(store)
+            .get(&text_key(LANDING, commit))
+            .unwrap()
+            .is_some(),
+    )
+}
+
+/// Trunk landing facts in step and batch order, from one snapshot.
+pub fn trunk_snapshot(store: &Store) -> Vec<(String, String, String, Option<String>)> {
+    database(store)
+        .read(|db| -> std::io::Result<_> {
+            let rows = db
+                .scan(
+                    &[LANDING_BY_STEP]..&[LANDING_BY_STEP + 1],
+                    false,
+                    usize::MAX,
+                )?
+                .into_iter()
+                .map(|(_, value)| {
+                    let commit: String = serde_json::from_slice(&value).unwrap();
+                    let fact = db.get(&text_key(LANDING, &commit))?.unwrap();
+                    let fact: Value = serde_json::from_slice(&fact).unwrap();
+                    let row = &fact["row"];
+                    Ok((
+                        row["main_commit"].as_str().unwrap().to_owned(),
+                        row["change_id"].as_str().unwrap().to_owned(),
+                        row["version"].as_str().unwrap().to_owned(),
+                        row["reverted_by"].as_str().map(str::to_owned),
+                    ))
+                })
+                .collect::<std::io::Result<_>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+/// The durable event watermark as recorded in the journal.
+pub fn durable_events(store: &Store) -> i64 {
+    database(store).watermarks().unwrap().1 as i64
 }
 
 /// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`,

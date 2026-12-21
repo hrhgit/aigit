@@ -9,61 +9,11 @@
 use super::candidate::{self, BuildOutcome, Entry};
 use super::state::{End, end_entry};
 use super::{Kind, required_checks, verdicts};
+use super::{Selection, records};
 use crate::error::{Error, Result};
 use crate::merges::MergeBatch;
-use crate::names::Who;
-use crate::store::{MAIN, Store, event, failpoint, parsed, rows, test_pause};
-use rusqlite::params;
+use crate::store::{MAIN, Store, event, failpoint, test_pause};
 use serde_json::json;
-
-type RawRow = (
-    i64,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    i64,
-    Option<String>,
-    Option<String>,
-);
-
-pub(super) fn entries(
-    store: &Store,
-    filter: &str,
-    args: impl rusqlite::Params,
-) -> Result<Vec<Entry>> {
-    let sql = format!(
-        "SELECT id, kind, change_id, version, reverts, target, upto, who,
-                      message, files, candidate, main_at
-               FROM queue WHERE {filter} ORDER BY id"
-    );
-    let raw: Vec<RawRow> = rows(&store.db, &sql, args)?;
-    let mut out = Vec::with_capacity(raw.len());
-    for (id, kind, change, version, reverts, target, upto, who, message, files, cand, main_at) in
-        raw
-    {
-        out.push(Entry {
-            id,
-            kind: Kind::parse(&kind)?,
-            change,
-            version,
-            reverts,
-            target,
-            upto,
-            who: who.and_then(|s| Who::from_json(&parsed(s))),
-            message,
-            files,
-            candidate: cand,
-            verified: None,
-            main_at,
-        });
-    }
-    Ok(out)
-}
 
 /// Ask Git about all the waiting commits in one batch on this main.
 fn verify_tips(store: &Store, active: &mut [Entry], main: &str) -> Result<()> {
@@ -80,12 +30,7 @@ fn verify_tips(store: &Store, active: &mut [Entry], main: &str) -> Result<()> {
     // the candidate tree check instead of spawning rev-parse per base.
     let mut bases = Vec::new();
     if !store.git.has_library() {
-        bases = crate::store::column(
-            &store.db,
-            "SELECT DISTINCT v.base FROM queue q JOIN versions v ON v.commit_sha=q.version
-             WHERE q.outcome IS NULL AND q.kind='land' AND q.main_at=?1",
-            [main],
-        )?;
+        bases = records::active_bases(&store.db, main)?;
         bases.push(main.to_owned());
     }
     let mut tips = store.git.commit_tips(PREFIX, &names, &bases)?;
@@ -102,10 +47,9 @@ fn verify_tips(store: &Store, active: &mut [Entry], main: &str) -> Result<()> {
 /// Revalidate only the addressed candidate before interpreting a verdict.
 /// Running a full pass here could land with a vote being withdrawn.
 pub(super) fn recheck_target(store: &Store, commit: &str, main: &str) -> Result<()> {
-    let filter = "outcome IS NULL AND (candidate=?1 OR (kind='land' AND version=?1))";
     let mut tree = None;
     let mut batch = MergeBatch::default();
-    let mut active = entries(store, filter, [commit])?;
+    let mut active = records::entries(store, Selection::Target(commit))?;
     verify_tips(store, &mut active, main)?;
     for mut entry in active {
         ensure_candidate(store, &mut entry, main, &mut tree, &mut batch)?;
@@ -143,7 +87,7 @@ pub(crate) fn pass_locked(
     let mut land_idx: usize = 0;
 
     loop {
-        let mut active = entries(store, "outcome IS NULL", [])?;
+        let mut active = records::entries(store, Selection::Active { head_only: false })?;
         if active.is_empty() {
             break;
         }
@@ -229,22 +173,7 @@ fn guard_landed_progress(store: &Store, entry: &Entry, cand: &str, cur_main: &st
         );
         return crate::error::err("reconcile", msg);
     }
-    let still_active = {
-        #[cfg(feature = "native-store")]
-        {
-            super::native::is_active(&store.db, entry.id)?
-        }
-        #[cfg(not(feature = "native-store"))]
-        {
-            crate::store::one::<i64>(
-                &store.db,
-                "SELECT 1 FROM queue WHERE id=?1 AND outcome IS NULL",
-                [entry.id],
-            )?
-            .is_some()
-        }
-    };
-    if still_active {
+    if records::is_active(&store.db, entry.id)? {
         let msg = format!(
             "候选提交 {} 已落到主干，但排队条目 {} 未结算，停止排队",
             super::rollback::short(cand),
@@ -337,11 +266,7 @@ fn ensure_candidate(
                 if let Some(old) = old_cand.as_deref() {
                     verdicts::delete_for_commit(db, old)?;
                 }
-                db.execute(
-                    "UPDATE queue SET candidate=?2, main_at=?3, attempts=attempts+1
-                     WHERE id=?1 AND outcome IS NULL",
-                    params![entry.id, candidate, cur_main],
-                )?;
+                records::set_candidate(db, entry.id, &candidate, cur_main)?;
                 let data = json!({
                     "entry": entry.id,
                     "version": entry.version,

@@ -2,16 +2,12 @@
 //! simulation invariants, reusing `aigit_core::CommitTrailers::parse` (R-37).
 
 use crate::common::{Lab, MAIN};
+use crate::storage;
 use aigit_core::{CommitKind, CommitTrailers};
-use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type LandingMap = BTreeMap<String, (String, String)>;
 pub type RevertedMap = BTreeMap<String, String>;
-
-fn open_db(lab: &Lab) -> Connection {
-    Connection::open(lab.data().join("state.db")).expect("open state.db")
-}
 
 fn in_batch_ancestors(
     idx: usize,
@@ -116,13 +112,9 @@ fn step_sim_batch(st: &mut SimHistoryState, raw: &str) {
 /// Parse main's reachable history along first-parent steps using pure commit-level
 /// batch semantics matching `aigit_core::store::trunk_step::eval_batch`.
 pub fn parse_main_history(lab: &Lab) -> (LandingMap, RevertedMap, BTreeSet<String>) {
-    let db = open_db(lab);
-    let known: BTreeSet<(String, String)> = db
-        .prepare("SELECT change_id, commit_sha FROM versions")
-        .unwrap()
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
+    let known: BTreeSet<(String, String)> = storage::versions(lab)
+        .into_iter()
+        .map(|row| (row.change, row.commit))
         .collect();
     let fp_raw = lab.git(
         &lab.repo(),

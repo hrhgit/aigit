@@ -146,7 +146,7 @@ fn concurrent_demo_install_and_setup_apply_reverse_order_across_worktrees() {
         &env,
         &env.repo.bin_dir.join("aigit-setup"),
         &wt2,
-        &["--only", "agent", "--json"],
+        &["--project", "--only", "agent", "--json"],
         &[(
             "AIGIT_SETUP_EXCLUDE_TEST_PAUSE",
             format!("after_plan:{}", barrier_setup.display()),

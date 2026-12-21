@@ -1,7 +1,7 @@
 //! Individual operation handlers executed during a randomized scenario.
 use crate::rng::{CloseKind, EditTarget, StepOp};
 use crate::runner::SimState;
-use rusqlite::Connection;
+use crate::storage;
 use serde_json::{Value, json};
 
 impl SimState {
@@ -183,20 +183,18 @@ impl SimState {
     }
 
     fn op_revert(&mut self, step: usize, pick: usize, by_change: bool) {
-        let db = Connection::open(self.lab.data().join("state.db")).unwrap();
-        let live_landings: Vec<(String, String)> = db
-            .prepare(
-                "SELECT tl.main_commit, tl.change_id
-                 FROM trunk_landings tl
-                 JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-                 WHERE tl.reverted_by IS NULL
-                 ORDER BY tl.step_no, tl.batch_ord",
-            )
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
+        let known: std::collections::BTreeSet<(String, String)> = storage::versions(&self.lab)
+            .into_iter()
+            .map(|row| (row.change, row.commit))
+            .collect();
+        let live_landings: Vec<(String, String)> = storage::landings(&self.lab)
+            .into_iter()
+            .filter(|row| {
+                row.reverted_by.is_none()
+                    && known.contains(&(row.change.clone(), row.version.clone()))
+            })
+            .map(|row| (row.main_commit, row.change))
+            .collect();
         if live_landings.is_empty() {
             self.log(format!("step {step:02}: revert skipped (no live landings)"));
             return;

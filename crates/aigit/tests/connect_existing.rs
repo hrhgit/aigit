@@ -6,21 +6,12 @@
 //! - full from-scratch end-to-end scenario verifying read-only `status`.
 mod common;
 
-use common::{Lab, landed};
+use common::{Lab, event_storage::EventStorage, landed};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 fn work_json(lab: &Lab, dir: &Path) -> PathBuf {
     PathBuf::from(lab.git(dir, &["rev-parse", "--absolute-git-dir"])).join("aigit-work.json")
-}
-
-fn db(lab: &Lab) -> rusqlite::Connection {
-    rusqlite::Connection::open(lab.data().join("state.db")).unwrap()
-}
-
-fn data_version(conn: &rusqlite::Connection) -> i64 {
-    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap()
 }
 
 #[test]
@@ -263,8 +254,8 @@ fn from_scratch_connect_existing_publish_land_sync_and_readonly_status() {
 
     let wf2 = work_json(&lab, &w2);
     let wf2_before = fs::read(&wf2).unwrap();
-    let conn = db(&lab);
-    let dv_before = data_version(&conn);
+    let store = EventStorage::open(&lab);
+    let state_before = store.data_version();
     let st_w2 = lab.quiet(&w2, &["status", "--no-plugins"]);
     assert_eq!(st_w2["behind"], false, "{st_w2}");
     assert_eq!(
@@ -273,8 +264,8 @@ fn from_scratch_connect_existing_publish_land_sync_and_readonly_status() {
         "status must not write aigit-work.json"
     );
     assert_eq!(
-        data_version(&conn),
-        dv_before,
+        store.data_version(),
+        state_before,
         "status must not write state.db"
     );
 }

@@ -5,13 +5,13 @@
 use super::state::{End, end_entry};
 use super::verdicts::{self, VerdictWrite};
 use super::{
-    EntryFields, Kind, candidate, entry_json, format_entry, order, pass, required_checks, rollback,
+    EntryFields, Kind, LandMatch, NewEntry, Selection, candidate, entry_json, format_entry, order,
+    pass, records, required_checks, rollback,
 };
 use crate::error::{Error, Result, err};
 use crate::names::{self, Who};
 use crate::request::{LockedOutcome, PostPassReply, expect};
-use crate::store::{Store, event, now, one, row, rows};
-use rusqlite::params;
+use crate::store::{Store, event};
 use serde_json::{Value, json};
 
 /// Safely resolve a commit name to a full commit SHA (`None` when invalid or missing).
@@ -34,23 +34,17 @@ pub(crate) struct Asked<'a> {
 /// only for a still-required check that rejected this exact version.
 fn matching_end(
     store: &Store,
-    filter: &str,
-    args: impl rusqlite::Params,
+    request: LandMatch<'_>,
     main: &str,
     checks: &[String],
 ) -> Result<Option<i64>> {
-    let sql = format!(
-        "SELECT id, outcome, reason, detail FROM queue WHERE {filter}
-         AND (outcome='noop' OR (outcome='rejected' AND reason IN ('conflict','hook')))
-         ORDER BY id DESC"
-    );
-    let ends: Vec<(i64, String, String, String)> = rows(&store.db, &sql, args)?;
+    let ends = records::terminal(&store.db, request, main)?;
     let Some(&(last, ..)) = ends.first() else {
         return Ok(None);
     };
     // Each filter selects one logical request. All its terminal rows share
     // the version (or revert target and range), regardless of the message.
-    let Some(entry) = pass::entries(store, "id=?1", [last])?.pop() else {
+    let Some(entry) = records::entries(store, Selection::Id(last))?.pop() else {
         return Ok(None);
     };
     let mut evaluated = None;
@@ -103,12 +97,7 @@ fn external_landed_entry(
     main_commit: &str,
     created: i64,
 ) -> Result<Value> {
-    let head = one::<Option<String>>(
-        &store.db,
-        "SELECT head FROM versions WHERE commit_sha=?1",
-        [version],
-    )?
-    .flatten();
+    let head = records::head(&store.db, version)?;
     let prev_main = store
         .git
         .commit_info(main_commit)?
@@ -161,19 +150,11 @@ pub(crate) fn enqueue_land(
 ) -> Result<LockedOutcome> {
     let required = required_checks(store)?;
     let change = crate::publish::resolve(&store.db, change_prefix)?;
-    let owner: Option<(String, i64)> = row(
-        &store.db,
-        "SELECT change_id, seq FROM versions WHERE commit_sha=?1",
-        [version],
-    )?;
+    let owner = crate::publish::version_owner(&store.db, version)?;
     let Some(seq) = owner.filter(|(c, _)| c == &change).map(|(_, seq)| seq) else {
         return err("not_found", "这个改动没有这个版本");
     };
-    let state: Option<String> = one(
-        &store.db,
-        "SELECT state FROM changes WHERE id=?1",
-        [&change],
-    )?;
+    let state = crate::publish::change_state(&store.db, &change)?;
     if state.as_deref() != Some("open") {
         return err("closed", "这个改动已经关闭");
     }
@@ -193,13 +174,7 @@ pub(crate) fn enqueue_land(
             ));
         }
     }
-    let active: Vec<(i64, String, Option<String>)> = rows(
-        &store.db,
-        "SELECT id, version, candidate FROM queue
-         WHERE change_id=?1 AND outcome IS NULL AND kind='land'
-         ORDER BY id",
-        [&change],
-    )?;
+    let active = records::active_land(&store.db, &change)?;
     if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(*id)));
     }
@@ -224,12 +199,7 @@ pub(crate) fn enqueue_land(
             if let Some(old) = old_cand.as_deref() {
                 verdicts::delete_for_commit(db, old)?;
             }
-            db.execute(
-                "UPDATE queue
-                 SET version=?2, message=?3, files=?4, candidate=NULL, main_at=NULL
-                 WHERE id=?1 AND outcome IS NULL",
-                params![id, version, asked.message, asked.files],
-            )?;
+            records::replace(db, id, version, asked.message, asked.files)?;
             let data = json!({
                 "entry": id, "kind": "land", "version": version, "replaces": old_ver,
             });
@@ -239,22 +209,25 @@ pub(crate) fn enqueue_land(
         store.delete_candidate_ref(id);
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(id)));
     }
-    if let Some(id) = matching_end(
-        store,
-        "kind='land' AND change_id=?1 AND version=?2 AND main_at=?3",
-        params![change, version, cur_main],
-        cur_main,
-        &required,
-    )? {
+    let request = LandMatch::Land {
+        change: &change,
+        version,
+    };
+    if let Some(id) = matching_end(store, request, cur_main, &required)? {
         return Ok(LockedOutcome::Done(read_entry(store, id)?));
     }
     let id = store.write(|db| {
-        db.execute(
-            "INSERT INTO queue(kind, change_id, version, message, files, enqueued)
-             VALUES('land', ?1, ?2, ?3, ?4, ?5)",
-            params![change, version, asked.message, asked.files, now()],
+        let id = records::insert(
+            db,
+            NewEntry {
+                request,
+                change: &change,
+                version,
+                message: asked.message,
+                files: asked.files,
+                who: None,
+            },
         )?;
-        let id = db.last_insert_rowid();
         let data = json!({"entry": id, "kind": "land", "version": version});
         event(db, "enqueued", Some(&change), data)?;
         Ok(id)
@@ -288,20 +261,14 @@ pub(crate) fn enqueue_revert(
         let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
         return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
     }
-    if let Some(id) = one::<i64>(
-        &store.db,
-        "SELECT id FROM queue WHERE kind='revert' AND reverts=?1 AND outcome IS NULL LIMIT 1",
-        [&landing],
-    )? {
+    let request = LandMatch::Revert { landing: &landing };
+    if let Some(id) = records::active_matches(&store.db, request)?
+        .into_iter()
+        .next()
+    {
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(id)));
     }
-    if let Some(id) = matching_end(
-        store,
-        "kind='revert' AND reverts=?1 AND main_at=?2",
-        params![landing, cur_main],
-        cur_main,
-        &[],
-    )? {
+    if let Some(id) = matching_end(store, request, cur_main, &[])? {
         return Ok(LockedOutcome::Done(read_entry(store, id)?));
     }
     let initiator = match who {
@@ -310,12 +277,17 @@ pub(crate) fn enqueue_revert(
     };
     let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
-        db.execute(
-            "INSERT INTO queue(kind, change_id, version, reverts, who, message, files, enqueued)
-             VALUES('revert', ?1, ?2, ?3, ?4, ?5, 0, ?6)",
-            params![change, version, landing, who_text, message, now()],
+        let id = records::insert(
+            db,
+            NewEntry {
+                request,
+                change: &change,
+                version: &version,
+                message,
+                files: 0,
+                who: Some(&who_text),
+            },
         )?;
-        let id = db.last_insert_rowid();
         let data = json!({"entry": id, "kind": "revert", "version": version, "reverts": landing});
         event(db, "enqueued", Some(&change), data)?;
         Ok(id)
@@ -352,22 +324,17 @@ pub(crate) fn enqueue_rollback(
         let text = format!("{at} 不在主干的第一父提交这条线上，主干退不到那里");
         return Err(Error::new("not_on_main", text).with(json!({"to": target, "main": cur_main})));
     }
-    if let Some(id) = one::<i64>(
-        &store.db,
-        "SELECT id FROM queue
-         WHERE kind='rollback' AND target=?1 AND upto=?2 AND outcome IS NULL
-         LIMIT 1",
-        params![target, cur_main],
-    )? {
+    let request = LandMatch::Rollback {
+        target: &target,
+        upto: cur_main,
+    };
+    if let Some(id) = records::active_matches(&store.db, request)?
+        .into_iter()
+        .next()
+    {
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(id)));
     }
-    if let Some(id) = matching_end(
-        store,
-        "kind='rollback' AND target=?1 AND upto=?2 AND main_at=?2",
-        params![target, cur_main],
-        cur_main,
-        &[],
-    )? {
+    if let Some(id) = matching_end(store, request, cur_main, &[])? {
         return Ok(LockedOutcome::Done(read_entry(store, id)?));
     }
     let initiator = match who {
@@ -376,12 +343,17 @@ pub(crate) fn enqueue_rollback(
     };
     let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
-        db.execute(
-            "INSERT INTO queue(kind, change_id, version, target, upto, who, message, files, enqueued)
-             VALUES('rollback', '', '', ?1, ?2, ?3, ?4, 0, ?5)",
-            params![target, cur_main, who_text, message, now()],
+        let id = records::insert(
+            db,
+            NewEntry {
+                request,
+                change: "",
+                version: "",
+                message,
+                files: 0,
+                who: Some(&who_text),
+            },
         )?;
-        let id = db.last_insert_rowid();
         let data = json!({
             "entry": id, "kind": "rollback", "version": "", "to": target, "upto": cur_main,
         });
@@ -398,13 +370,7 @@ pub(crate) fn cancel(
     expect_version: Option<Option<&str>>,
     cur_main: &str,
 ) -> Result<LockedOutcome> {
-    type Row = (String, String, Option<String>);
-    let Some((kind_str, version, outcome)) = row::<Row>(
-        &store.db,
-        "SELECT kind, version, outcome FROM queue WHERE id=?1",
-        [id],
-    )?
-    else {
+    let Some((kind_str, version, outcome)) = records::cancel_fields(&store.db, id)? else {
         return err("not_found", format!("没有排队记录 {id}"));
     };
     let kind = Kind::parse(&kind_str)?;

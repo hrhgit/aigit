@@ -1,4 +1,4 @@
-//! A contended publisher offers its prepared SQL work to the next writer.
+//! A contended publisher offers its prepared write to the next writer.
 //! The owner keeps its request open with a shared lock while it waits. A
 //! request with no owner is never work for a later command. Only the owner
 //! touches its Git ref, runs post-publish checks and builds the reply.

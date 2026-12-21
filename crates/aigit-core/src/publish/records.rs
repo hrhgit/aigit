@@ -25,8 +25,8 @@ pub(crate) fn latest_open(db: &Connection) -> Result<Vec<VersionSnap>> {
     Index::Open.key().all(db)
 }
 
-pub(super) fn prefixes(db: &Connection, lower: String, _: String) -> Result<Vec<String>> {
-    Ok(Change::key(&lower)
+pub(super) fn prefixes(db: &Connection, lower: &str) -> Result<Vec<String>> {
+    Ok(Change::key(lower)
         .values::<Change>(db, false, 11)?
         .into_iter()
         .map(|c| c.id)
@@ -131,6 +131,10 @@ pub(super) fn active_land_ids(db: &Connection, change: &str) -> Result<Vec<i64>>
 pub(super) fn close(db: &Connection, id: &str, reason: &str) -> Result<bool> {
     let mut change: Change = Change::key(id).required(db)?;
     if change.closed.is_some() {
+        if change.attached {
+            change.attached = false;
+            change.save(db, change.dir_id.as_deref())?;
+        }
         return Ok(false);
     }
     change.attached = false;

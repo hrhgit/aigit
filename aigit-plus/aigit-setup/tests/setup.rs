@@ -307,11 +307,13 @@ fn remove_keeps_center_and_purge_deletes_center() {
 #[test]
 fn version_flag_supports_plain_and_json() {
     let env = Env::empty("version");
-    let plain = env.setup_plain(&env.repo.repo, &["--version"]);
+    let plain = env
+        .repo
+        .aigit_plain(&env.repo.repo, &["setup", "--version"], &[], None);
     assert_eq!(plain.code, 0, "{} {}", plain.out, plain.err);
     assert!(plain.out.trim().starts_with("aigit-setup "));
 
-    let json = env.setup(&["--version"]);
+    let json = env.setup_default(&["--version"]);
     assert_eq!(json.code, 0, "{} {}", json.out, json.err);
     assert_eq!(json.json["name"], "aigit-setup");
     assert_eq!(json.json["version"], env!("CARGO_PKG_VERSION"));

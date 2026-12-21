@@ -1,10 +1,10 @@
-//! Applying `trunk_step::eval_batch_parsed` plans to SQLite `trunk_landings`,
+//! Applying `trunk_step::eval_batch_parsed` plans to the landing indexes,
 //! settling active queue entries, and emitting per-landing-commit state-diff
 //! events and change reopens.
 use super::history_diff::{LiveMap, emit_state_diff};
 use super::landings;
 use super::trunk_step::{
-    BatchPlan, BatchRevertSettle, PriorCommit, PriorTrunk, RevertSettleKind, eval_batch_parsed,
+    BatchRevertSettle, PriorCommit, PriorTrunk, RevertSettleKind, eval_batch_parsed,
 };
 use super::{failpoint, now};
 use crate::error::Result;
@@ -12,10 +12,9 @@ use crate::git::StepBatch;
 use crate::message::CommitKind;
 use crate::queue::{self, LandMatch};
 use crate::store::Connection;
-use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// How `apply_reconcile` updates `trunk_landings`: either incremental from a
+/// How `apply_reconcile` updates the landing indexes: either incremental from a
 /// trusted trunk watermark or the single unified full-rebuild path.
 #[derive(Clone, Copy)]
 pub(super) enum ReconcileMode {
@@ -169,18 +168,15 @@ fn apply_transition(
     // A landing found again keeps the time it was first recorded (M-17).
     let created = match mode {
         ReconcileMode::Incremental { undo: false, .. } => HashMap::new(),
-        _ => landing_times_above(db, start_step)?,
+        _ => landings::landing_times_above(db, start_step)?,
     };
 
     match mode {
         ReconcileMode::Incremental {
             fork_step,
             undo: true,
-        } => undo_above_step(db, fork_step)?,
-        ReconcileMode::FullRebuild => {
-            db.execute("DELETE FROM trunk_landings", [])?;
-            db.execute("DELETE FROM trunk_positions", [])?;
-        }
+        } => landings::undo_above_step(db, fork_step)?,
+        ReconcileMode::FullRebuild => landings::clear_trunk(db)?,
         ReconcileMode::Incremental { undo: false, .. } => {}
     }
 
@@ -193,14 +189,9 @@ fn apply_transition(
     for (i, (batch, kinds)) in batches.iter().zip(parsed_batches).enumerate() {
         cur_step = start_step + (i as i64) + 1;
         let plan = eval_batch_parsed(&DbPriorTrunk(db), batch, kinds, cur_step, new_set)?;
-        let mut position = db.prepare_cached(
-            "INSERT INTO trunk_positions(sha, step, first_parent) VALUES(?1,?2,?3)",
-        )?;
-        for commit in &batch.commits {
-            position.execute(params![commit.id, cur_step, commit.id == batch.tip_id])?;
-        }
+        landings::insert_positions(db, batch, cur_step)?;
         external += plan.external;
-        apply_plan_to_trunk(db, &plan, ts, &created)?;
+        landings::apply_plan_to_trunk(db, &plan, ts, &created)?;
         for ins in &plan.inserts {
             insert_prev_main.insert(ins.main_commit.clone(), ins.prev_main.clone());
         }
@@ -329,75 +320,6 @@ fn capture_after(
     }
 }
 
-fn undo_above_step(db: &Connection, fork_step: i64) -> Result<()> {
-    db.execute("DELETE FROM trunk_positions WHERE step>?1", [fork_step])?;
-    db.prepare_cached("DELETE FROM trunk_landings WHERE step_no>?1")?
-        .execute([fork_step])?;
-    db.prepare_cached(
-        "UPDATE trunk_landings
-         SET reverted_by=NULL, reverted_step=NULL, reverted_ord=NULL
-         WHERE reverted_step>?1",
-    )?
-    .execute([fork_step])?;
-    Ok(())
-}
-
-fn landing_times_above(db: &Connection, step: i64) -> Result<HashMap<String, i64>> {
-    let mut stmt =
-        db.prepare_cached("SELECT main_commit, created FROM trunk_landings WHERE step_no>?1")?;
-    let rows = stmt.query_map([step], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn apply_plan_to_trunk(
-    db: &Connection,
-    plan: &BatchPlan,
-    ts: i64,
-    old_created: &HashMap<String, i64>,
-) -> Result<()> {
-    let mut ins_stmt = db.prepare_cached(
-        "INSERT INTO trunk_landings(
-           main_commit, change_id, version, step_no, batch_ord, on_first_parent,
-           reverted_by, reverted_step, reverted_ord,
-           created, name, email, machine, machine_id, agent)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-    )?;
-    for ins in &plan.inserts {
-        let created = old_created.get(&ins.main_commit).copied().unwrap_or(ts);
-        ins_stmt.execute(params![
-            ins.main_commit,
-            ins.change_id,
-            ins.version,
-            ins.step_no,
-            ins.batch_ord,
-            i64::from(ins.on_first_parent),
-            ins.reverted_by,
-            ins.reverted_step,
-            ins.reverted_ord,
-            created,
-            ins.who.name,
-            ins.who.email,
-            ins.who.machine,
-            ins.who.machine_id,
-            ins.who.agent,
-        ])?;
-    }
-    let mut cr_stmt = db.prepare_cached(
-        "UPDATE trunk_landings
-         SET reverted_by=?2, reverted_step=?3, reverted_ord=?4
-         WHERE main_commit=?1 AND reverted_by IS NULL",
-    )?;
-    for cr in &plan.prior_commit_reverts {
-        cr_stmt.execute(params![
-            cr.target,
-            cr.reverted_by,
-            cr.reverted_step,
-            cr.reverted_ord,
-        ])?;
-    }
-    Ok(())
-}
-
 type SettleSummary = (Vec<i64>, HashMap<String, i64>, HashMap<String, i64>);
 
 fn settle_queue(
@@ -412,7 +334,7 @@ fn settle_queue(
     }
     // Only landings an active entry can match are looked up: one query per
     // landing made a change with many landings quadratic (M-20).
-    let active = queue::active_keys(db)?;
+    let active = queue::active_keys(db, after_known)?;
     let mut settled_ids = Vec::new();
     let mut rev_entries = HashMap::new();
     for rs in revert_settles {

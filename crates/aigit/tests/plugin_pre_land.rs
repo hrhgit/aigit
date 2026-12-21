@@ -436,10 +436,9 @@ fn missing_rejections_mark_detail_infra() {
         .as_i64()
         .unwrap();
     let miss_change = lab.change(&w_miss);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("DELETE FROM versions WHERE change_id=?1", [&miss_change])
-        .unwrap();
-    drop(db);
+    common::native_delete_rows(&lab, 6, |row| {
+        row["change"].as_str() == Some(miss_change.as_str())
+    });
     // Advance main externally so pass must rebuild miss_id's candidate and hit `missing`.
     let tree = lab.git(&repo, &["rev-parse", &format!("{middle}^{{tree}}")]);
     let bumped = lab.git(&repo, &["commit-tree", &tree, "-p", &middle, "-m", "bump"]);

@@ -3,6 +3,8 @@
 //! asymmetric landing order (both directions), and phantom rename/delete.
 mod common;
 mod merging;
+#[path = "conflict_oracle/native.rs"]
+mod storage;
 
 use common::Lab;
 use merging::{conflict_partners, make_commit, publish_raw};
@@ -67,10 +69,7 @@ fn cross_baseline_rename_reports_pair_conflict_in_both_orders() {
                 lab.git(&repo, &["update-ref", "refs/aigit/main", &m1]);
                 lab.quiet(&repo, &["ls"]);
                 publish_raw(&lab, c2, &v2);
-                let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-                db.execute("INSERT INTO stale(change_id) VALUES('')", [])
-                    .unwrap();
-                drop(db);
+                storage::insert_stale(&lab);
                 lab.quiet(&repo, &["ls"]);
             }
         }
@@ -374,26 +373,14 @@ fn indexed_refresh_matches_full_pairwise_oracle() {
     );
 
     // Compare actual DB conflicts after incremental scoped publishes AND after a full refresh.
-    let read_actual = || -> BTreeSet<(String, String)> {
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        let mut stmt = db
-            .prepare("SELECT a, b FROM conflicts WHERE b<>''")
-            .unwrap();
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
+    let read_actual = || -> BTreeSet<(String, String)> { storage::all_conflict_pairs(&lab) };
     assert_eq!(
         read_actual(),
         oracle_pairs,
         "scoped publish conflicts diverged from full pairwise oracle"
     );
 
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("INSERT INTO stale(change_id) VALUES('')", [])
-        .unwrap();
-    drop(db);
+    storage::insert_stale(&lab);
     lab.quiet(&repo, &["ls"]);
     assert_eq!(
         read_actual(),
@@ -457,16 +444,7 @@ fn hotspot_refresh_batches_merges_while_adjacent_still_conflicts() {
     let adj_body = edit_line(1, "ADJ");
     let adj_v = make_commit(&lab, &repo, &m0, &adj_cid, &[("hot.txt", Some(&adj_body))]);
     publish_raw(&lab, &adj_cid, &adj_v);
-    let pairs: Vec<(String, String)> = {
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        let mut s = db
-            .prepare("SELECT a, b FROM conflicts WHERE b<>'' ORDER BY a, b")
-            .unwrap();
-        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
+    let pairs: Vec<(String, String)> = storage::all_conflict_pairs(&lab).into_iter().collect();
     assert_eq!(
         pairs,
         vec![(format!("{:032x}", 1), adj_cid)],

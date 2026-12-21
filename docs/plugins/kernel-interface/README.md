@@ -2,7 +2,7 @@
 
 内核是管主干的程序库，给命令行和插件调，分三类来往：
 
-- **读现状**：除 `main`、`merge` 外，单次库读走同一个 WAL 快照；`changes` 可同快照附带事件。
+- **读现状**：除 `main`、`merge` 外，单次查询使用同一个存储快照；`changes` 可同快照附带事件。
 - **带条件地写**：每种写按内容幂等，不再使用 `request_id`；防并发覆盖统一用 `expect` 对象。
 - **等变化**：事件按序号读（`events`），或登记 `on-event` 被推送。
 
@@ -44,7 +44,7 @@
 
 1. **开头核对一次主干并同步合并规则**：每个请求开头都查合并规则并与 `refs/aigit/main` 核对一次（`close`/`enqueue`/`cancel`/`verdict`/`advance` 在 `queue.lock` 内核对，其余在锁外核对；长开着的把手在同一进程内主干和规则未变时复用核对结果）。主干动了且队列里有排着的条目时，拿 `queue.lock` 推进一趟排队（`queue::pass`）；放开 `queue.lock` 后补算冲突。
 2. **推进排队**：除主干动了触发开场 `pass` 外，`queue` 每次读之前都会先尝试推进一趟 `pass`（队列为空时不拿 `queue.lock`，锁忙或被祖先进程持有时跳过 `pass` 直接读）；可能改变队列进展的写操作（`enqueue` 新增、换版或命中排着的条目、`verdict`、`advance`）在锁内写完后再推进一趟 `pass`。
-3. **交出回答前按事件水位落盘**：非 `on_disk: true` 的请求在回答返回前，只要库里存在比 `events_durable` 更新的事件（`MAX(events.seq) > events_durable`），就统一以 `PRAGMA synchronous=FULL` 落盘并抬高 `events_durable` 到 `MAX(seq)`；事件已全部落盘的读请求或未产生新事件的写（例如仍需等别的检查程序放行的 `verdict` 或撤回结论）不触发额外落盘，产生新事件的写（含各版 `publish`、发 `waiting` 或触发 `pass` 产生事件的 `verdict`、`connect`、`enqueue`、`cancel`、`close`、`advance`）返回前各落盘一次。`on_disk: true` 只有 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）接受，7 个写请求一律拒收（报 `usage`）：它会跳过返回前的事件落盘，对返回事件或事件序号的请求（`main`、`changes`、`events`）改为只读已落盘内容并将 `last_event`/`next`/`opened_seq` 截到 `events_durable`（`changes` 顶层 `on_disk: true` 或 `events.on_disk: true` 均生效）。
+3. **交出回答前按事件水位落盘**：非 `on_disk: true` 的请求在回答返回前，只要最新事件序号高于落盘水位 `events_durable`，就同步已发布的追加日志，再推进落盘水位；事件已全部落盘的读请求或未产生新事件的写（例如仍需等别的检查程序放行的 `verdict` 或撤回结论）不触发额外落盘，产生新事件的写（含各版 `publish`、发 `waiting` 或触发 `pass` 产生事件的 `verdict`、`connect`、`enqueue`、`cancel`、`close`、`advance`）返回前各落盘一次。`on_disk: true` 只有 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）接受，7 个写请求一律拒收（报 `usage`）：它会跳过返回前的事件落盘，对返回事件或事件序号的请求（`main`、`changes`、`events`）改为只读已落盘内容并将 `last_event`/`next`/`opened_seq` 截到 `events_durable`（`changes` 顶层 `on_disk: true` 或 `events.on_disk: true` 均生效）。
 
 ## 配置（`aigit.*`）
 

@@ -1,22 +1,14 @@
 # 自研存储引擎
 
-Native store 是 aigit 内核的默认存储后端。它保持内核命令短命，每条命令打开中心、完成一次请求后退出，不引入常驻内核服务。Git 对象和引用仍是主干内容与历史的依据，Native store 只保存 Git 之外的队列、事件、冲突和索引事实。
+aigit 内核用 Native store 保存队列、事件、冲突和索引。主干的内容与历史以 Git 对象和引用为准。每条内核命令打开中心、完成请求后退出。
 
 ## 构建与测试
 
-默认构建直接启用 `native-store`：
+运行 `cargo test` 验证工作区。只测内核、命令行和存储引擎时用下面的命令。
 
-    cargo test
+    cargo test -p aigit -p aigit-core -p aigit-store
 
-也可以显式指定：
-
-    cargo test -p aigit --features native-store
-
-旧 SQLite 后端仍可用来跑尚未迁移的 SQLite 内部格式回归：
-
-    cargo test -p aigit --no-default-features
-
-这个路径是兼容验证入口，不是新中心的默认格式。Native 中心的数据文件仍叫 `.git/aigit/state.db`，文件内容是 AIGITDB1。它不能按 SQLite 打开，也不读取旧 SQLite 中心。打开格式不匹配的中心会明确报错并保留原文件。切换到 Native 时，直接删除旧中心并重新初始化，当前没有静默双写、旧格式兼容读取或数据迁移。
+中心使用 `.git/aigit/state.db`，格式标识为 `AIGITDB1`。打开或初始化遇到旧 SQLite 中心或未知格式时返回 `format`，保留原文件。初始化中断后留下的零字节文件可由 `aigit init` 继续建立。命令行的状态库位于 `.git/aigit/cli/state.db`，使用 SQLite。
 
 ## 文件与索引
 
@@ -26,21 +18,10 @@ AIGITDB1 文件由 4 KiB 页头和追加区组成。页头含格式标识、当�
 
 索引行沿用 JSON 值编码。事件序号在同一事务内递增。普通写可只发布到进程可见，交付事件序号的请求会在响应前同步日志；同步写在释放写锁后调用 `sync_data`。
 
-## 已接入范围
+## 待验证与改进
 
-Native 适配已经接入 `aigit-core` 的中心初始化、打开、元数据、事件和事件水位、发布、队列、候选、落地、外部主干推进、历史投影、冲突刷新、合并和差异缓存、结论存储与等待状态。所有这些写入都经过 `Store::write`，内核没有常驻进程路径。
-
-`aigit` 和 `aigit-core` 的默认 feature 已切到 Native。SQLite 代码仍保留在同一接口之后，便于兼容回归和逐步移除直接查询 SQLite 内部表的旧测试。测试中直接打开 `state.db` 做 SQLite introspection 的场景必须使用 `--no-default-features`，或改用内核请求和 Native 索引读取。
-
-## 尚未处理的事项
-
-这些事项不阻塞 Native 作为默认主线后端，但需要单独的验收工作：
-
-- 进程或断电中断时日志尾部、已发布长度及持久化水位的检查和恢复。
+- 实际断电时日志尾部、已发布长度与事件水位的检查和恢复。
 - 日志记录校验、损坏时的诊断和修复入口。
 - 追加日志的回收与压实。Copy-on-Write 会重复写受影响的索引页，文件会持续增长。
 - Windows、macOS 和不同文件系统上的映射、锁与同步行为验证。
-- 仍直接查询 SQLite 内部表的旧测试迁移为请求级或 Native 索引断言。
 - 发布及入队临时请求、回执在进程中断后的识别与清理。
-
-这些边界没有在本次接入中加重型防护或常驻恢复服务。遇到不支持的旧格式会明确拒绝，不覆盖原数据。

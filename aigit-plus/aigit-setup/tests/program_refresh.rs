@@ -54,7 +54,7 @@ fn cross_dir_upgrade_refreshes_programs_checks_truthfully_and_connects_new_dir()
     let v2_setup = env.v2_bin.join(bin_name("aigit-setup"));
 
     // 1. 升级前检查：必须暴露旧登记与版本提交不一致，绝不误报 ok:true。
-    let chk_before = env.run_setup_bin(
+    let chk_before = env.run_setup_bin_project(
         &v2_setup,
         &env.v2_bin,
         &["--only", "agent", "--check", "--json"],
@@ -72,7 +72,7 @@ fn cross_dir_upgrade_refreshes_programs_checks_truthfully_and_connects_new_dir()
     assert_eq!(agent_chk["ok"], false, "{agent_chk}");
 
     // 2. 预演：计划刷新 plugin:agent 与 setup:on-event，严格只读。
-    let dry = env.run_setup_bin(
+    let dry = env.run_setup_bin_project(
         &v2_setup,
         &env.v2_bin,
         &["--only", "agent", "--dry-run", "--json"],
@@ -85,7 +85,7 @@ fn cross_dir_upgrade_refreshes_programs_checks_truthfully_and_connects_new_dir()
     assert!(!wt1.join(".demo-hook.json").exists());
 
     // 3. 正式升级：刷新登记到 install-v2/bin、装好 demo、保留显式 demo.path，且旧版零调用。
-    let up = env.run_setup_bin(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
+    let up = env.run_setup_bin_project(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
     assert_eq!(up.code, 0, "{} {}", up.out, up.err);
     assert_eq!(up.json["changed"], true);
     assert_eq!(step(&up.json, "plugin:agent")["status"], "done");
@@ -103,7 +103,7 @@ fn cross_dir_upgrade_refreshes_programs_checks_truthfully_and_connects_new_dir()
     let chk_after = env.run_aigit(
         &env.v2_bin,
         &env.repo.repo,
-        &["setup", "--only", "agent", "--check", "--json"],
+        &["setup", "--project", "--only", "agent", "--check", "--json"],
     );
     assert_eq!(chk_after.code, 0, "{} {}", chk_after.out, chk_after.err);
     assert_eq!(chk_after.json["ok"], true);
@@ -114,7 +114,7 @@ fn cross_dir_upgrade_refreshes_programs_checks_truthfully_and_connects_new_dir()
     let rerun = env.run_aigit(
         &env.v2_bin,
         &env.repo.repo,
-        &["setup", "--only", "agent", "--json"],
+        &["setup", "--project", "--only", "agent", "--json"],
     );
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["changed"], false, "{}", rerun.out);
@@ -154,7 +154,7 @@ fn recovery_after_deleting_old_setup_binary() {
         .unwrap();
     assert_eq!(setup_st["ok"], false, "{setup_st}");
 
-    let chk_bad = env.run_setup_bin(
+    let chk_bad = env.run_setup_bin_project(
         &v2_setup,
         &env.v2_bin,
         &["--only", "agent", "--check", "--json"],
@@ -172,7 +172,7 @@ fn recovery_after_deleting_old_setup_binary() {
     );
 
     // 2. 预演计划修复且不改配置；实跑恢复并让 wt3 自动接入 demo。
-    let dry = env.run_setup_bin(
+    let dry = env.run_setup_bin_project(
         &v2_setup,
         &env.v2_bin,
         &["--only", "agent", "--dry-run", "--json"],
@@ -186,7 +186,7 @@ fn recovery_after_deleting_old_setup_binary() {
             .is_some_and(|p| p.contains("install-v1"))
     );
 
-    let fix = env.run_setup_bin(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
+    let fix = env.run_setup_bin_project(&v2_setup, &env.v2_bin, &["--only", "agent", "--json"]);
     assert_eq!(fix.code, 0, "{} {}", fix.out, fix.err);
     assert_registered_to(&env, &env.v2_bin);
 
@@ -206,7 +206,7 @@ fn recovery_after_deleting_old_setup_binary() {
         env.run_aigit(
             &env.v2_bin,
             &env.repo.repo,
-            &["setup", "--only", "agent", "--check", "--json"],
+            &["setup", "--project", "--only", "agent", "--check", "--json"],
         )
         .code,
         0

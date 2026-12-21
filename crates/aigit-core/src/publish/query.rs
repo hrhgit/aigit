@@ -3,11 +3,7 @@ use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::names::Who;
 use crate::store::Connection;
-use crate::store::{column, one, parsed};
-use rusqlite::Row;
 use serde_json::{Value, json};
-
-pub(super) const VERSION_COLS: &str = "commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent, head";
 
 pub(super) struct VersionRow {
     pub(super) json: Value,
@@ -15,51 +11,11 @@ pub(super) struct VersionRow {
     pub(super) who: Value,
 }
 
-pub(super) fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<VersionRow> {
-    let base: String = r.get(off + 4)?;
-    let name: String = r.get(off + 5)?;
-    let who = Who {
-        name: name.clone(),
-        email: r.get(off + 6)?,
-        machine: r.get(off + 10)?,
-        machine_id: r.get(off + 11)?,
-        agent: r.get(off + 12)?,
-    }
-    .to_json();
-    let json = json!({
-        "commit": r.get::<_, String>(off)?,
-        "change": r.get::<_, String>(off + 1)?,
-        "seq": r.get::<_, i64>(off + 2)?,
-        "tree": r.get::<_, String>(off + 3)?,
-        "base": base,
-        "name": name,
-        "who": who,
-        "title": r.get::<_, String>(off + 7)?,
-        "labels": parsed(r.get(off + 8)?),
-        "created": r.get::<_, i64>(off + 9)?,
-        "head": r.get::<_, Option<String>>(off + 13)?,
-    });
-    Ok(VersionRow { json, base, who })
-}
-
 /// The sequence number of the event that opened `change` (`opened`), if it
 /// is still kept. A reader that remembers one change's place in the events
 /// learns from it which of two changes began first, with no events read.
 pub(super) fn opened_seq(db: &Connection, change: &str) -> Result<Option<i64>> {
-    // Walks the change's events in order and stops at the first `opened`,
-    // which comes first: one index step, however long its history.
-    #[cfg(feature = "native-store")]
-    {
-        return Ok(crate::store::native::Index::Opened.text(change).get(db)?);
-    }
-    #[cfg(not(feature = "native-store"))]
-    {
-        one(
-            db,
-            "SELECT seq FROM events WHERE change_id=?1 AND kind='opened' ORDER BY seq LIMIT 1",
-            [change],
-        )
-    }
+    crate::store::native::Index::Opened.text(change).get(db)
 }
 
 /// What `change` is in conflict with (`conflict::of_change`), each other
@@ -94,27 +50,7 @@ pub(crate) fn resolve(db: &Connection, prefix: &str) -> Result<String> {
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
         return err("invalid", format!("改动号不合法：{prefix}"));
     }
-    let lower = prefix.to_ascii_lowercase();
-    let mut upper = lower.clone().into_bytes();
-    // Every byte is ASCII hex ('0'..'9', 'a'..'f'), so incrementing the last byte
-    // gives the exact exclusive upper bound for a PK index range seek.
-    *upper.last_mut().unwrap() += 1;
-    let upper = String::from_utf8(upper).unwrap();
-    #[cfg(feature = "native-store")]
-    let mut ids: Vec<String> = crate::store::native::Index::Change
-        .key()
-        .all::<crate::store::native::Change>(db)?
-        .into_iter()
-        .filter(|c| c.id.starts_with(&lower))
-        .take(11)
-        .map(|c| c.id)
-        .collect();
-    #[cfg(not(feature = "native-store"))]
-    let mut ids = column::<String>(
-        db,
-        "SELECT id FROM changes WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 11",
-        [lower, upper],
-    )?;
+    let mut ids = super::records::prefixes(db, &prefix.to_ascii_lowercase())?;
     match ids.len() {
         1 => Ok(ids.remove(0)),
         0 => err("not_found", format!("没有改动 {prefix}")),

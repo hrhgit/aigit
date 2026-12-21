@@ -318,7 +318,7 @@ impl WorkDir {
             }
             // Local change id never reached center (no `last_version` recorded).
             // When `last_version` is present, keep it so power-cut recovery can
-            // re-record a change lost by SQLite (`tests/power.rs`).
+            // re-record a change lost by the center (`tests/power.rs`).
             None if self.state.last_version.is_none() => {
                 self.forget();
                 self.state_dirty.set(true);

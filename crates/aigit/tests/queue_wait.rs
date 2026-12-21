@@ -2,8 +2,9 @@
 //! vs `auto: true` waiting, `AIGIT_HOOK` re-entrancy guard, and unified queue
 //! work detection (`overdue::has_work_now`).
 mod common;
+#[path = "queue_wait/native.rs"]
+mod storage;
 use common::*;
-use rusqlite::Connection;
 use serde_json::json;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -153,11 +154,8 @@ fn queue_wait_keeps_waiting_for_auto_pending_until_settled_or_timeout() {
 
     // Once the plugin finishes (e.g. reask/retry allows it), `queue wait` settles with code 0.
     fs::write(&reply, json!({"decision": "allow"}).to_string()).unwrap();
+    storage::age_verdicts(&lab, 5);
     lab.git(&lab.repo(), &["config", "aigit.reaskAfter", "1"]);
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("UPDATE verdicts SET time = time - 5", [])
-        .unwrap();
-    drop(db);
 
     let settled = lab.run(
         &lab.repo(),
@@ -191,11 +189,8 @@ fn overdue_waiting_entry_crash_after_land_still_triggers_spread() {
     lab.quiet(&lab.repo(), &["queue", "run"]);
     assert_eq!(lab.entry(id)["state"], "waiting");
 
-    // Age `waiting` past `reaskAfter` and switch hook to `allow`.
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("UPDATE verdicts SET time = time - 10", [])
-        .unwrap();
-    drop(db);
+    // Age the waiting verdict past the configured retry interval and switch the hook to `allow`.
+    storage::age_verdicts(&lab, 10);
     fs::write(&reply, json!({"decision": "allow"}).to_string()).unwrap();
 
     // Crash right after advancing main: the published follow target still trails `main`, so

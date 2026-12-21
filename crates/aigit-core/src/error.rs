@@ -45,11 +45,6 @@ impl From<std::io::Error> for Error {
         Error::new("io", e.to_string())
     }
 }
-impl From<rusqlite::Error> for Error {
-    fn from(e: rusqlite::Error) -> Self {
-        Error::new("db", e.to_string())
-    }
-}
 impl From<serde_json::Error> for Error {
     fn from(e: serde_json::Error) -> Self {
         Error::new("json", e.to_string())

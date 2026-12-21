@@ -1,6 +1,7 @@
 //! Passive reads of the AIGITDB1 primary records. Check the facts independently
 //! of the kernel's secondary indexes, including immediately after a crash step.
 use crate::observe::DbRow;
+use crate::replay::CandSnapshot;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -17,6 +18,7 @@ const VERDICT: u8 = 26;
 pub struct Db(aigit_store::Database);
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
 struct Landing {
     main_commit: String,
     change_id: String,
@@ -50,6 +52,21 @@ impl Db {
         key.extend_from_slice(&(name.len() as u64).to_be_bytes());
         key.extend_from_slice(name);
         serde_json::from_slice(&self.0.get(&key).unwrap().unwrap()).unwrap()
+    }
+
+    pub fn active(&self) -> CandSnapshot {
+        self.queue()
+            .into_iter()
+            .filter(|r| r.outcome.is_none())
+            .map(|r| (r.id, (r.candidate, r.main_at)))
+            .collect()
+    }
+
+    pub fn change_of(&self, entry: i64) -> Option<String> {
+        self.queue()
+            .into_iter()
+            .find(|r| r.id == entry)
+            .map(|r| r.change)
     }
 
     pub fn closed(&self) -> Vec<String> {
@@ -95,13 +112,17 @@ impl Db {
     pub fn verdicts(&self, commit: &str) -> BTreeMap<String, String> {
         self.rows::<Value>(VERDICT)
             .into_iter()
-            .filter(|v| v[1] == commit)
+            .filter(|v| v["commit"] == commit)
             .map(|v| {
                 (
-                    v[0].as_str().unwrap().to_string(),
-                    v[2].as_str().unwrap().to_string(),
+                    v["by"].as_str().unwrap().to_string(),
+                    v["decision"].as_str().unwrap().to_lowercase(),
                 )
             })
             .collect()
+    }
+
+    pub fn decision(&self, by: &str, commit: &str) -> Option<String> {
+        self.verdicts(commit).get(by).cloned()
     }
 }

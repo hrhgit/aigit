@@ -223,7 +223,7 @@ fn concurrent_setup_and_claude_preserve_both_setup_block_roots() {
         &env,
         &env.repo.bin_dir.join("aigit-setup"),
         &env.repo.repo,
-        &["--only", "agent", "--json"],
+        &["--project", "--only", "agent", "--json"],
         &[(
             "AIGIT_SETUP_EXCLUDE_TEST_PAUSE",
             format!("in_lock:{}", b_setup.display()),

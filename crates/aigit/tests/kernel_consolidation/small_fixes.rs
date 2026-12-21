@@ -378,20 +378,31 @@ fn full_rebuild_keeps_landing_times() {
     let repo = lab.repo();
     crate::common::queued(&lab, "w1", 2, "one");
     lab.quiet(&repo, &["queue", "run"]);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute_batch(
-        "UPDATE trunk_landings SET created=1234;
-         DELETE FROM meta WHERE key='trunk_main';",
-    )
-    .unwrap();
+    {
+        crate::common::native_update_rows(&lab, 10, |value| {
+            value["created"] = serde_json::json!(1234);
+            true
+        });
+        crate::common::native_delete_key(
+            &lab,
+            crate::common::native_key(1, &[crate::common::NativeKeyPart::Text("trunk_main")]),
+        );
+    }
     lab.quiet(&repo, &["ls"]);
-    let (rebuilt, times): (i64, String) = db
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM meta WHERE key='trunk_main'),
-                    (SELECT group_concat(created) FROM trunk_landings)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
+    let (rebuilt, times): (i64, String) = {
+        let rebuilt = i64::from(
+            crate::common::native_json(
+                &lab,
+                &crate::common::native_key(1, &[crate::common::NativeKeyPart::Text("trunk_main")]),
+            )
+            .is_some(),
+        );
+        let times = crate::common::native_json_rows(&lab, 10)
+            .into_iter()
+            .map(|(_, value)| value["created"].as_i64().unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        (rebuilt, times)
+    };
     assert_eq!((rebuilt, times.as_str()), (1, "1234"));
 }

@@ -2,7 +2,6 @@
 //! infinite loop on revert).
 use crate::common::{AIGIT, Lab, MAIN};
 use crate::land_line;
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -50,22 +49,31 @@ fn request_with_timeout(lab: &Lab, body: Value, limit: Duration) -> (Option<i32>
 }
 
 #[test]
-fn k11_old_binary_writes_without_trunk_landings_do_not_infinite_loop_on_revert() {
+fn k11_revert_rebuilds_missing_landing_records_without_looping() {
     let lab = Lab::new("k11-no-loop");
     let (ch, _v1, l_mid) = land_line(&lab, "w1", 2, "two");
     let before_count = lab.commits_on_main();
 
-    // A center whose `meta.last_main` already covers `l_mid` but whose `trunk_landings`
-    // rows and `trunk_main` watermark are gone (the K-11 case once came from an old
-    // format-2 binary; format 3 refuses those, the lost-facts shape stays tested).
+    // Keep `last_main` at `l_mid` and remove the landing records and their watermarks.
     {
-        let db = Connection::open(lab.data().join("state.db")).unwrap();
-        db.execute_batch(
-            "DELETE FROM trunk_landings;
-             DELETE FROM meta WHERE key IN ('trunk_main', 'trunk_step');
-             PRAGMA user_version = 1185966960;",
+        for tag in [10, 11, 12, 13, 35] {
+            crate::common::native_delete_tag(&lab, tag);
+        }
+        for key in ["trunk_main", "trunk_step"] {
+            crate::common::native_delete_key(
+                &lab,
+                crate::common::native_key(1, &[crate::common::NativeKeyPart::Text(key)]),
+            );
+        }
+    }
+
+    {
+        let last_main = crate::common::native_json(
+            &lab,
+            &crate::common::native_key(1, &[crate::common::NativeKeyPart::Text("last_main")]),
         )
-        .unwrap();
+        .and_then(|value| value.as_str().map(str::to_owned));
+        assert_eq!(last_main.as_deref(), Some(l_mid.as_str()));
     }
 
     // Reopen via `op: "main"` — must rebuild `trunk_landings` cleanly.

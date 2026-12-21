@@ -1,4 +1,4 @@
-//! Directory attachment, cleanup and split origin columns.
+//! Directory attachment, origin reporting, and cleanup.
 mod common;
 
 use common::{Lab, landed};
@@ -8,19 +8,44 @@ use std::process::{Command, Stdio};
 
 const QUIET: &[(&str, &str)] = &[("AIGIT_NO_RUNNER", "1")];
 
-fn db(lab: &Lab) -> rusqlite::Connection {
-    rusqlite::Connection::open(lab.data().join("state.db")).unwrap()
+fn meta(lab: &Lab, key: &str) -> Option<String> {
+    common::native_json(
+        lab,
+        &common::native_key(1, &[common::NativeKeyPart::Text(key)]),
+    )
+    .and_then(|v| v.as_str().map(str::to_owned))
 }
 
-fn meta(lab: &Lab, key: &str) -> Option<String> {
-    db(lab)
-        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-        .ok()
+fn attached(lab: &Lab, change: &str) -> i64 {
+    common::native_json(
+        lab,
+        &common::native_key(2, &[common::NativeKeyPart::Raw(change.as_bytes())]),
+    )
+    .and_then(|v| v["attached"].as_bool())
+    .map(|v| if v { 1 } else { 0 })
+    .unwrap()
+}
+
+fn set_attached(lab: &Lab, change: &str, value: bool) {
+    common::native_update_rows(lab, 2, |row| {
+        if row["id"].as_str() == Some(change) {
+            row["attached"] = json!(value);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn clear_events(lab: &Lab) {
+    for tag in [14_u8, 15, 16, 17, 18, 19] {
+        common::native_delete_tag(lab, tag);
+    }
 }
 
 /// W03 #1: idempotent `op:"publish"` with `dir` on an already-closed change must
-/// return `closed` without resetting `changes.attached = 1`; idempotent
-/// `op:"close"` (when `UPDATE changes` touches 0 rows) must still detach.
+/// return `closed` without reattaching the change. Repeating `op:"close"`
+/// must detach the change even if its closed state already matches.
 #[test]
 fn closed_change_idempotent_publish_rejects_and_close_idempotently_detaches() {
     let lab = Lab::new("bind-w03-1-closed");
@@ -40,13 +65,7 @@ fn closed_change_idempotent_publish_rejects_and_close_idempotently_detaches() {
 
     let closed = lab.request(json!({"op": "close", "change": c1, "reason": "abandoned"}));
     assert_eq!(closed.code, 0, "{}", closed.out);
-    let attached = |lab: &Lab| -> i64 {
-        db(lab)
-            .query_row("SELECT attached FROM changes WHERE id=?1", [&c1], |r| {
-                r.get(0)
-            })
-            .unwrap()
-    };
+    let attached = |lab: &Lab| -> i64 { attached(lab, &c1) };
     assert_eq!(attached(&lab), 0);
 
     let repub = lab.request(json!({
@@ -61,9 +80,7 @@ fn closed_change_idempotent_publish_rejects_and_close_idempotently_detaches() {
     );
 
     // Simulate stale attached=1 on a closed change: idempotent close clears it.
-    db(&lab)
-        .execute("UPDATE changes SET attached=1 WHERE id=?1", [&c1])
-        .unwrap();
+    set_attached(&lab, &c1, true);
     let close2 = lab.request(json!({"op": "close", "change": c1, "reason": "abandoned"}));
     assert_eq!(close2.code, 0, "{}", close2.out);
     assert_eq!(attached(&lab), 0, "idempotent close must clear attached=0");
@@ -107,42 +124,15 @@ fn closed_publish_leaves_no_orphan_version_ref() {
     );
 }
 
-/// W03 #5: `changes` stores split origin columns (`machine`, `path`, `git_dir`, `dir_id`)
-/// with no separate `origins` table or `dir` JSON column; `show` and `changes` read from them.
+/// W03 #5: `show` and `changes` report the same directory origin.
 #[test]
-fn changes_stores_split_dir_columns_without_origins_table() {
-    let lab = Lab::new("bind-w03-5-split-cols");
+fn show_and_changes_report_the_same_directory_origin() {
+    let lab = Lab::new("bind-w03-5-origin");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "v1");
     lab.ok(&w1, &["publish"]);
     let c1 = lab.change(&w1);
-
-    let conn = db(&lab);
-    let has_origins: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='origins')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!has_origins, "origins table must be merged into changes");
-    let mut stmt = conn.prepare("PRAGMA table_info(changes)").unwrap();
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert!(
-        !cols.iter().any(|c| c == "dir"),
-        "changes.dir JSON column must not exist: {cols:?}"
-    );
-    for col in ["time", "machine", "path", "dir_id", "git_dir", "attached"] {
-        assert!(
-            cols.iter().any(|c| c == col),
-            "changes must carry merged origin column {col}: {cols:?}"
-        );
-    }
 
     let shown = lab.ok(&repo, &["show", &c1]);
     assert!(shown["dir"]["machine"].is_string(), "{shown}");
@@ -179,13 +169,13 @@ fn reopened_and_finished_changes_work_without_events_and_odd_origins_refused() {
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
     // Finished (landed) change stays unbound even if events table is cleared.
-    db(&lab).execute("DELETE FROM events", []).unwrap();
+    clear_events(&lab);
     let synced_done = lab.ok(&w1, &["sync"]);
     assert!(synced_done["status"].is_null(), "{synced_done}");
 
     assert!(landed(&lab.ok(&repo, &["revert", &c1])));
     lab.settle();
-    db(&lab).execute("DELETE FROM events", []).unwrap();
+    clear_events(&lab);
     let synced = lab.quiet(&w1, &["sync"]);
     assert!(synced["status"].is_null());
     assert_eq!(synced["reverted"][0]["change"], c1);

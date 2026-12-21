@@ -208,7 +208,7 @@ impl WorkDir {
     }
 
     /// Read the active change's current `(title, labels)` from the center
-    /// (falling back to the git version commit if center SQLite lost the row).
+    /// (falling back to the git version commit if the center lost the record).
     fn current_meta(
         &self,
         center: &Center,

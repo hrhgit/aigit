@@ -5,7 +5,7 @@ mod common;
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::{How, Repo, library_is_off};
+use common::{How, Repo, library_is_off, trunk_landing_count};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -289,14 +289,7 @@ fn k25_empty_version_trailer_ignored_and_same_batch_double_revert_not_external()
         &store,
         json!({"op": "advance", "commit": bad, "shared": true}),
     );
-    let cnt: i64 = rusqlite::Connection::open(repo.dir().join(".git/aigit/state.db"))
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM trunk_landings WHERE main_commit=?1",
-            [&bad],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let cnt = trunk_landing_count(&store, &bad);
     assert_eq!(cnt, 0, "empty Aigit-Version must not enter trunk_landings");
 
     let v1 = make_ver(&store, &repo, ch, &bad, &[("a.txt", "v1\n")], "v1", true);
