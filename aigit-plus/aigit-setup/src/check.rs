@@ -160,6 +160,17 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
                 .unwrap_or_else(|| "aigit 中心未就绪".into()),
         );
     }
+    if center.initialized
+        && let Some(step) = crate::project_policy::plan(
+            &ctx,
+            &center,
+            None,
+            resolved.plugins.contains(&Plugin::Test),
+        )?
+        && step.record.status == crate::steps::StepStatus::Planned
+    {
+        problems.push("仓库检查或测试命令未按主干登记，请重跑 aigit setup".into());
+    }
 
     let main_hook = if center.initialized {
         let check = main_hook::inspect(&ctx)?.into_check();

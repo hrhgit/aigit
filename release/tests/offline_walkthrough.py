@@ -136,6 +136,7 @@ def check_codex_package(package_dir: Path) -> None:
     program = package_dir / "bin" / "aigit-agent-codex"
     check(program.is_file() and os.access(program, os.X_OK), f"缺少可执行程序 {program}")
     template = package_dir / "hosts/codex"
+    check((template / "hooks/wsl_bridge.py").is_file(), "安装包缺少 Codex WSL 转接脚本")
     for name in (".codex-plugin/plugin.json", ".agents/plugins/marketplace.json", "hooks/hooks.json"):
         check((template / name).is_file(), f"安装包缺少 hosts/codex/{name}")
     hooks = json.loads((template / "hooks/hooks.json").read_text(encoding="utf-8"))

@@ -26,6 +26,7 @@ pub mod platform;
 pub mod plugins;
 pub mod program;
 mod program_ops;
+mod project_policy;
 pub mod remote;
 mod remote_preflight;
 pub mod remove;

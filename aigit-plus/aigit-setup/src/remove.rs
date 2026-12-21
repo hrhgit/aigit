@@ -38,6 +38,7 @@ pub(crate) enum RemoveAction {
     UnregisterDirHook,
     Plugin(Plugin),
     ClearConfig,
+    ProjectPolicy,
     PurgeCenter,
     /// 一次批量调用底座撤额外宿主。
     ExtraHosts(ext_hosts::Call),
@@ -266,6 +267,21 @@ fn build_remove_plan(
 
     // 3. 整套卸载只清除角色和插件选择。
     if !partial {
+        if crate::project_policy::is_registered(git)? {
+            let record = StepRecord::simple(
+                "project-policy",
+                "project_policy",
+                "include.path",
+                StepStatus::Planned,
+                "撤销仓库检查和测试命令的登记",
+            )
+            .with_affects(vec![".git/config".into()]);
+            steps.push(PlannedRemove {
+                record,
+                action: Some(RemoveAction::ProjectPolicy),
+                disclose_global: false,
+            });
+        }
         let has_saved = saved.role.is_some()
             || saved.only.is_some()
             || saved.skip.is_some()
@@ -531,6 +547,9 @@ pub(crate) fn execute(
             Ok(out.changed)
         }
         RemoveAction::ClearConfig => config::clear(git).map_err(|e| (e, None)),
+        RemoveAction::ProjectPolicy => {
+            crate::project_policy::unregister(git).map_err(|e| (e, None))
+        }
         RemoveAction::PurgeCenter => repo::purge_center(git).map_err(|e| (e, None)),
         RemoveAction::ExtraHosts(call) => {
             let (changed, _) = ext_hosts_steps::execute(&call, ctx, rec)?;

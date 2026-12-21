@@ -14,6 +14,7 @@ use crate::plan_steps::{
     make_generated_step, make_init_step, make_owned_step, make_plugin_install_step,
 };
 use crate::plugins;
+use crate::project_policy;
 use crate::remote::{self, MachineNamePlan};
 use crate::remote_preflight;
 use crate::repo::{self, RepoContext};
@@ -48,6 +49,7 @@ pub(crate) enum Action {
     },
     AddOriginRemote(String),
     SaveConfig,
+    ProjectPolicy(Option<project_policy::Policy>),
     SetMachineName(String),
     UninstallPlugin(Plugin),
     Remove(crate::remove::RemoveAction),
@@ -237,6 +239,14 @@ fn build_setup_plan(
     // Keep the previous managed list until all removals succeed. On an
     // interruption the next invocation must be able to plan them again.
     steps.push(make_config_step(cfg));
+    if let Some(step) = project_policy::plan(
+        ctx,
+        &center,
+        opts.main_branch.as_deref(),
+        cfg.plugins.contains(&Plugin::Test),
+    )? {
+        steps.push(step);
+    }
 
     let inspected: Vec<Result<plugins::PluginInspection>> = map_parallel(&cfg.plugins, |&plugin| {
         plugins::inspect_plugin_for(ctx, plugin, opts.repair)
@@ -407,7 +417,9 @@ fn execute_setup_plan(
             ));
         }
         match &action {
-            Action::Init { .. } | Action::InstallPlugin(Plugin::Test) => {
+            Action::Init { .. }
+            | Action::InstallPlugin(Plugin::Test)
+            | Action::ProjectPolicy(_) => {
                 effects.recheck_test = true;
             }
             _ => {}
@@ -522,6 +534,15 @@ fn run_one_action(
                 .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
             let changed = config::save(git, cfg).map_err(|e| (e, None))?;
             Ok((changed, None))
+        }
+        Action::ProjectPolicy(policy) => {
+            let git = ctx
+                .git
+                .as_ref()
+                .expect("a project policy requires a repository");
+            project_policy::apply(git, policy)
+                .map(|changed| (changed, None))
+                .map_err(|e| (e, None))
         }
         Action::SetMachineName(name) => {
             let git = ctx

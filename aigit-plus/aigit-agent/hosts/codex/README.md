@@ -35,6 +35,16 @@ codex plugin list --json
 
 检查发现同名异源、用户停用、旧入口或已改动的文件时，先按报错路径核对配置和缓存。旧版直接从发行目录安装的市场须由原安装方撤除。若本次中断在市场登记完成后，重跑原命令可接着完成装卸。
 
+### Windows 桌面端访问 WSL 仓库
+
+Windows 原生 Codex 和 WSL 内的 Codex 使用各自的配置。Windows 桌面端使用 WSL 仓库时，可在 Windows 本地插件包的八个 hook 中用下面的命令模板调用随包的 `hooks/wsl_bridge.py`。发行包中它位于 `<prefix>/current/hosts/codex/hooks/`。
+
+```text
+wsl.exe --distribution Ubuntu-24.04 --cd / --exec /usr/bin/python3 /home/user/.local/aigit/current/hosts/codex/hooks/wsl_bridge.py Stop
+```
+
+按实际发行版和安装目录替换命令中的路径，每条命令最后传各自的事件名。保留包模板里的 matcher 和超时设置。在 WSL 仓库登记 Linux 的 `aigit-agent-codex`，并在 Windows 桌面端审阅和信任这些命令。脚本把当前发行版的 Windows 路径换成 WSL 路径，再用 Linux 适配器处理事件。
+
 ## 卸载
 
 全局卸载会影响共用该插件的所有仓库。先预演，再移除插件、市场登记和专用市场目录。

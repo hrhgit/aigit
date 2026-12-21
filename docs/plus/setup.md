@@ -38,6 +38,12 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 跨目录升级直接运行新目录里的 `aigit-setup`。`--check` 核对实际分派的程序与版本，`--dry-run` 只列计划。安装目标先查 `aigit.pluginPath`，然后查本安装目录和 `PATH`。新版直接启动所选程序，把 `AIGIT_DEFER_PROGRAM` 设为这一个插件的名字，让它先登记插件点，成功后再写入自动路径。安装失败保留原路径，已经写入的插件点可重跑补齐。稳定软链仍指向目标时无需改写。外部宿主的 `aigit-agent.host.<id>.path` 由用户单独管理。
 
+### 仓库自己的检查
+
+`aigit setup` 从主干提交读取 `.aigit/setup.json`。初建中心时读取作为主干起点的提交。`pre_land` 按顺序列检查名，对应同一提交中 `.aigit/checks/<名字>.sh` 的脚本。`test_command` 在安装 `aigit-test` 时提供整套测试命令，本机显式设置的 `aigit-test.cmd` 优先。当前 aigit 仓库登记 Rust 格式检查和编译检查，并以 `cargo test` 作为落地后的测试命令。
+
+安装把脚本和 Git 配置副本写入 `.git/aigit/setup/`，用本仓库的 `include.path` 生效。修改检查规则后先落地，再重跑 setup。`--dry-run` 列出安装计划，`--check` 核对副本与登记，整套 `--remove` 撤掉配置引用，`--purge` 一并清掉生成副本。重建时重新从主干安装。脚本的编译缓存、工作目录和日志放在 `.git/aigit/precheck/`。
+
 ## 多机同步与机器名
 
 传入 `--remote <远端>` 时，`aigit setup` 在装好中心、本机插件和宿主 hook 之后，最后一步通过命令和 JSON 调用 `aigit multi install <远端名>`，把“接上多机同步”并进一条命令（详看 `../multi/usage.md`）：
