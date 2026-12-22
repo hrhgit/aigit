@@ -201,7 +201,7 @@ fn update_check_outcome_ignores_stale_and_missing_start_checks() {
 }
 
 #[test]
-fn may_land_blocks_helper_at_all_moments() {
+fn may_land_allows_independent_actor_roles_at_all_moments() {
     let helper = ActorRole::Helper("sub-1".into());
     let lead = ActorRole::Lead {
         id: String::new(),
@@ -219,7 +219,7 @@ fn may_land_blocks_helper_at_all_moments() {
             turn_end: None,
             raw: json!({}),
         };
-        assert!(!may_land(&helper, &ev));
+        assert!(may_land(&helper, &ev));
         assert!(may_land(&lead, &ev));
     }
 }

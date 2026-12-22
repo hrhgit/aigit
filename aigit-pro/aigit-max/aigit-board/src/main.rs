@@ -1,17 +1,16 @@
-//! 共享黑板与智能体直连消息的命令行工具。
+//! 共享黑板插件。
 mod provider;
 mod store;
 
-use aigit_max_kit::SharedState;
 use aigit_plugin_kit::{Global, Result, err, git::Git};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::Path;
 
-const FACT_KEY: &str = "aigit-multi.fact.max";
+const FACT_KEY: &str = "aigit-multi.fact.board";
 
 #[derive(Parser)]
-#[command(name = "aigit-max", version, about = "共享黑板与智能体通信")]
+#[command(name = "aigit-board", version, about = "跨机器共享黑板")]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -21,29 +20,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 启用或停用共享黑板与消息交换
+    /// 启用或停用共享黑板
     Setup {
         #[arg(long)]
         dry_run: bool,
         #[arg(long, conflicts_with = "dry_run")]
         remove: bool,
     },
-    /// 读写所有已接入机器共享的键值板
-    Board {
-        #[command(subcommand)]
-        command: BoardCommand,
-    },
-    /// 给另一台机器上的智能体发消息并列出本机收件箱
-    Message {
-        #[command(subcommand)]
-        command: MessageCommand,
-    },
-    #[command(hide = true)]
-    MultiFacts,
-}
-
-#[derive(Subcommand)]
-enum BoardCommand {
     Read {
         key: String,
     },
@@ -77,29 +60,15 @@ enum BoardCommand {
         #[arg(long)]
         note: Option<String>,
     },
-}
-
-#[derive(Subcommand)]
-enum MessageCommand {
-    Send {
-        to_machine: String,
-        body: String,
-        #[arg(long)]
-        to_agent: Option<String>,
-        #[arg(long)]
-        from_agent: Option<String>,
-    },
-    Inbox {
-        #[arg(long)]
-        agent: Option<String>,
-    },
+    #[command(hide = true)]
+    MultiFacts,
 }
 
 fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let cli: Cli = aigit_plugin_kit::cli::parse(&["multi-facts"]);
     if let Err(error) = dispatch(&cli) {
-        cli.global.fail("aigit-max", &error, 1);
+        cli.global.fail("aigit-board", &error, 1);
     }
 }
 
@@ -113,12 +82,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
     }
     let git = Git::discover(Path::new(&start), false)?;
     match &cli.command {
-        Command::Setup { dry_run, remove } => setup(cli, &git, *dry_run, *remove)?,
-        Command::Board { command } => board(cli, &git, command)?,
-        Command::Message { command } => message(cli, &git, command)?,
+        Command::Setup { dry_run, remove } => setup(cli, &git, *dry_run, *remove),
         Command::MultiFacts => unreachable!(),
+        command => board(cli, &git, command),
     }
-    Ok(())
 }
 
 fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
@@ -150,10 +117,10 @@ fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
     }
     let report = json!({"ok":true,"changed":changed,"enabled":!remove,"dry_run":dry_run});
     let text = match (dry_run, remove) {
-        (true, false) => "将启用共享黑板和消息同步",
-        (false, false) => "已启用共享黑板和消息同步",
-        (true, true) => "将停用共享黑板和消息同步",
-        (false, true) => "已停用共享黑板和消息同步",
+        (true, false) => "将启用共享黑板同步",
+        (false, false) => "已启用共享黑板同步",
+        (true, true) => "将停用共享黑板同步",
+        (false, true) => "已停用共享黑板同步",
     };
     cli.global.say(report, text);
     Ok(())
@@ -182,10 +149,10 @@ fn sync_once(start: &Path) -> std::result::Result<(), String> {
     }
 }
 
-fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
+fn board(cli: &Cli, git: &Git, command: &Command) -> Result<()> {
     let local_machine = machine_id(&cli.global.start()?)?;
     match command {
-        BoardCommand::Read { key } => {
+        Command::Read { key } => {
             let sync_error = sync_once(&cli.global.start()?).err();
             let state = store::read(git)?;
             let value = state.board_value(key);
@@ -196,7 +163,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             }
             cli.global.say(report, text);
         }
-        BoardCommand::List => {
+        Command::List => {
             let sync_error = sync_once(&cli.global.start()?).err();
             let state = store::read(git)?;
             let board = state.visible_board();
@@ -207,7 +174,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             }
             cli.global.say(report, text);
         }
-        BoardCommand::Write { key, value, note } => {
+        Command::Write { key, value, note } => {
             if key.is_empty() {
                 return err("argument", "黑板键不能为空");
             }
@@ -236,7 +203,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             }
             cli.global.say(report, text);
         }
-        BoardCommand::Delete { key, note } => {
+        Command::Delete { key, note } => {
             let agent = std::env::var("AIGIT_AGENT").ok();
             let note = note.clone().unwrap_or_else(|| format!("delete {key}"));
             let change = store::update(git, &mut |state| {
@@ -262,7 +229,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             }
             cli.global.say(report, text);
         }
-        BoardCommand::Log { key } => {
+        Command::Log { key } => {
             let sync_error = sync_once(&cli.global.start()?).err();
             let state = store::read(git)?;
             let changes = state.board_log(key.as_deref());
@@ -275,7 +242,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
                 text,
             );
         }
-        BoardCommand::Show { id } => {
+        Command::Show { id } => {
             let state = store::read(git)?;
             let change = state
                 .board_change(id)
@@ -291,7 +258,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
                 ),
             );
         }
-        BoardCommand::At { id } => {
+        Command::At { id } => {
             let state = store::read(git)?;
             let board = state
                 .board_at(id)
@@ -301,7 +268,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
                 format!("历史版本 {id} 有 {} 个键", board.len()),
             );
         }
-        BoardCommand::Restore { id, note } => {
+        Command::Restore { id, note } => {
             let state = store::read(git)?;
             let target = state
                 .board_change(id)
@@ -329,54 +296,7 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             );
             cli.global.say(report, text);
         }
-    }
-    Ok(())
-}
-
-fn message(cli: &Cli, git: &Git, command: &MessageCommand) -> Result<()> {
-    let local_machine = machine_id(&cli.global.start()?)?;
-    match command {
-        MessageCommand::Send {
-            to_machine,
-            body,
-            to_agent,
-            from_agent,
-        } => {
-            if to_machine.len() != 32 || !to_machine.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return err("argument", "收件机器需要完整的 32 位机器号");
-            }
-            let from_agent = from_agent
-                .clone()
-                .or_else(|| std::env::var("AIGIT_AGENT").ok());
-            let sent = store::update(git, &mut |state| {
-                Ok(state.send(
-                    &local_machine,
-                    from_agent.clone(),
-                    to_machine.clone(),
-                    to_agent.clone(),
-                    body.clone(),
-                ))
-            })?;
-            let sync_after = sync_once(&cli.global.start()?).err();
-            let report = json!({"ok":true,"message":sent,"sync_after":sync_after.clone()});
-            let text = sync_after.map_or_else(
-                || format!("已发送消息 {}", sent.id),
-                |error| format!("消息 {} 已保存在本机，尚未同步：{error}", sent.id),
-            );
-            cli.global.say(report, text);
-        }
-        MessageCommand::Inbox { agent } => {
-            let sync_error = sync_once(&cli.global.start()?).err();
-            let current_agent = agent.clone().or_else(|| std::env::var("AIGIT_AGENT").ok());
-            let state: SharedState = store::read(git)?;
-            let messages = state.inbox(&local_machine, current_agent.as_deref());
-            let report = json!({"ok":true,"messages":messages,"fresh":sync_error.is_none(),"sync_error":sync_error.clone()});
-            let mut text = format!("收件箱有 {} 条消息", messages.len());
-            if let Some(error) = sync_error {
-                text.push_str(&format!("，当前结果可能不是最新的：{error}"));
-            }
-            cli.global.say(report, text);
-        }
+        Command::Setup { .. } | Command::MultiFacts => unreachable!(),
     }
     Ok(())
 }

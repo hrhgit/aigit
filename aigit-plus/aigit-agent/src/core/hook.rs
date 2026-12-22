@@ -38,6 +38,7 @@ pub(super) fn decide_with(
     ticket: &Ticket,
 ) -> Result<Reply, String> {
     let event = &input.event;
+    ticket.set_actor(&agent_of(event));
     if event.moment == Moment::BeforeTool {
         return match event.tool.as_ref() {
             Some(tool) => before_tool(input, resolvers, tool),

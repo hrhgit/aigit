@@ -10,7 +10,7 @@
 //!   change. Within a center tell the later starter, across centers use the
 //!   same stable ordering of change IDs on both sides.
 
-use super::delivery::note::{CORE, MAIN, Note, PerFile};
+use super::delivery::note::{CORE, Note, PerFile};
 use super::peer::{self, InspectResult, PeerMeta};
 use super::place::Place;
 use super::run::now;
@@ -71,13 +71,13 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
 /// The end of a turn with the conflict still there: ask for the merge, unless
 /// the first note, not delivered yet and deliverable to this turn's owner (`mine`),
 /// asks for it already.
-pub fn at_turn_end(state: &mut DirState, mine: impl Fn(Option<&str>) -> bool) {
+pub fn at_turn_end(state: &mut DirState, mine: impl Fn(&Note) -> bool) {
     if state.repo.main_conflict.is_none() {
         return;
     }
     let first_waits = state
         .note(CORE, FIRST)
-        .is_some_and(|w| !w.finished() && mine(w.owner.as_deref()));
+        .is_some_and(|w| !w.finished() && mine(w));
     if !first_waits {
         again(state);
     }
@@ -89,8 +89,7 @@ fn again(state: &mut DirState) {
         return;
     };
     let text = texts::main_conflict_again(&conflict.paths);
-    let mut note = Note::new(CORE, AGAIN, true, Vec::new(), text);
-    note.owner = Some(MAIN.into());
+    let note = Note::new(CORE, AGAIN, true, Vec::new(), text);
     state.put(note, false);
 }
 

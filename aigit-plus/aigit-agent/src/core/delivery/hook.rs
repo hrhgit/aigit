@@ -62,6 +62,11 @@ pub(in crate::core) fn say_read<'t>(
     let can = carry.replies.context;
     let at = now();
     let audience = Audience::of(state, event, agent, at);
+    let mut touched = changed.to_vec();
+    touched.extend(read.iter().cloned());
+    touched.extend(read_ranges.iter().map(|(path, _, _)| path.clone()));
+    touched.sort();
+    touched.dedup();
     let mut message = Message::default();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
@@ -77,7 +82,7 @@ pub(in crate::core) fn say_read<'t>(
         }
         if w.is_unattached_core_note() {
             if !in_flight && can && add_note(&mut message, w, &[], "") {
-                state.mark_said(i, carry.ticket, &[], true, at);
+                state.mark_said(i, carry.ticket, &[], true, at, Some(agent));
             }
             continue;
         }
@@ -90,18 +95,19 @@ pub(in crate::core) fn say_read<'t>(
                 ))
         {
             if !in_flight {
-                deliver_boundary_todo(state, i, carry, at, &mut wait, &mut message);
+                deliver_boundary_todo(state, i, carry, agent, at, &mut wait, &mut message);
             }
             continue;
         }
         if peer::is_peer_note(w) {
-            collect_peer_hit(state, i, agent, changed, can, in_flight, &mut peer_hits);
+            collect_peer_hit(state, i, &touched, can, in_flight, &mut peer_hits);
             continue;
         }
         deliver_path_note(
             state,
             i,
             agent,
+            &touched,
             changed,
             read,
             read_ranges,
@@ -127,6 +133,7 @@ fn deliver_boundary_todo(
     state: &mut DirState,
     i: usize,
     carry: Carry<'_>,
+    agent: &str,
     at: u64,
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
@@ -139,7 +146,7 @@ fn deliver_boundary_todo(
         return;
     };
     if add_note(message, &state.inbox.notes[i], &[], suffix) {
-        state.mark_said(i, carry.ticket, &[], true, at);
+        state.mark_said(i, carry.ticket, &[], true, at, Some(agent));
     }
 }
 
@@ -165,6 +172,7 @@ fn deliver_path_note(
     state: &mut DirState,
     i: usize,
     agent: &str,
+    triggered: &[String],
     changed: &[String],
     read: &[String],
     read_ranges: &[(String, usize, usize)],
@@ -174,32 +182,32 @@ fn deliver_path_note(
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
 ) {
-    apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
-    if !record_path_trigger(state, i, changed) || in_flight {
+    if !record_path_trigger(state, i, triggered) || in_flight {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
-    state.inbox.notes[i]
-        .owner
-        .get_or_insert_with(|| agent.to_string());
     if !carry.replies.context {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
     let PremiseDelivery::Ready(suffix) = check_premise(state, &state.inbox.notes[i], wait, at)
     else {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     };
     let mentioned = collect_due_mentioned(&state.inbox.notes[i]);
     if mentioned.is_empty() || !add_note(message, &state.inbox.notes[i], &mentioned, suffix) {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
     let whole = state.inbox.notes[i].todo || state.inbox.notes[i].once;
-    state.mark_said(i, carry.ticket, &mentioned, whole, at);
+    state.mark_said(i, carry.ticket, &mentioned, whole, at, Some(agent));
+    apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
 }
 
 fn collect_peer_hit(
     state: &mut DirState,
     i: usize,
-    agent: &str,
     changed: &[String],
     carry: bool,
     in_flight: bool,
@@ -209,7 +217,6 @@ fn collect_peer_hit(
         return;
     }
     let w = &mut state.inbox.notes[i];
-    w.owner.get_or_insert_with(|| agent.to_string());
     if !carry {
         return;
     }
@@ -235,7 +242,7 @@ fn flush_peer_hits(
             break;
         }
         for idx in group.note_indices {
-            state.mark_said(idx, ticket, &group.files, false, at);
+            state.mark_said(idx, ticket, &group.files, false, at, None);
         }
     }
 }
@@ -332,7 +339,7 @@ pub(in crate::core) fn deliver_notes(
         let i = state.queue_unattached_note(&agent, text.clone());
         let note = &state.inbox.notes[i];
         if can && is_deliverable(state, note, at) && add_note(&mut message, note, &[], "") {
-            state.mark_said(i, Some(call.ticket), &[], true, at);
+            state.mark_said(i, Some(call.ticket), &[], true, at, Some(&agent));
         }
     }
     if let Err(e) = locked.save(false) {

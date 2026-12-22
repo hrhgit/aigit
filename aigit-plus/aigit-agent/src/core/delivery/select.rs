@@ -1,10 +1,9 @@
 //! Shared delivery selection, audience identity, path matching, message
 //! rendering, and todo picking used across `hook`, `turn`, and `wake`.
 
-use super::note::{MAIN, Note, TELL, keep_in, path_matches};
+use super::note::{Note, TELL, keep_in, path_matches};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use crate::contract::HookEvent;
-use crate::core::agents::ActorRole;
 use crate::core::landing;
 use crate::core::state::DirState;
 use crate::core::texts::Message;
@@ -25,36 +24,18 @@ pub(super) fn is_deliverable(state: &DirState, note: &Note, at: u64) -> bool {
 /// Resolved hook actor audience, computed once per hook delivery pass.
 pub(super) struct Audience<'a> {
     agent: &'a str,
-    standalone_lead: bool,
 }
 
 impl<'a> Audience<'a> {
     pub(super) fn of(state: &DirState, event: &HookEvent, agent: &'a str, at: u64) -> Self {
-        let standalone_lead = event.subagent.is_some()
-            && matches!(
-                state.actor_role(event, at),
-                ActorRole::Lead {
-                    is_subagent: true,
-                    ..
-                }
-            );
-        Self {
-            agent,
-            standalone_lead,
-        }
+        let _ = (state, event, at);
+        Self { agent }
     }
 
-    /// Whether this actor is allowed to hear `note`.
-    /// `read_clears` (`caught-up`) and unattached one-shot core notes belong
-    /// strictly to their owning agent; standalone `Lead` subagents (no main
-    /// session) also hear `owner == Some(MAIN)` (matching `turn.rs`, F46).
-    pub(super) fn hears(&self, state: &DirState, note: &Note) -> bool {
-        if (note.read_clears || note.is_unattached_core_note()) && note.owner.is_some() {
-            note.owner.as_deref() == Some(self.agent)
-        } else {
-            state.hears(self.agent, note.owner.as_deref())
-                || (self.standalone_lead && note.owner.as_deref() == Some(MAIN))
-        }
+    /// Whether this actor is an explicitly selected recipient. A path-bound
+    /// `Accessor` note is further limited by the path hit in the hook pass.
+    pub(super) fn hears(&self, _state: &DirState, note: &Note) -> bool {
+        note.to.matches(self.agent) && !note.was_read_by(self.agent)
     }
 }
 
@@ -63,7 +44,8 @@ pub(super) fn matching_untold_paths(note: &Note, changed: &[String]) -> Vec<Stri
     note.paths
         .iter()
         .filter(|target| {
-            changed.iter().any(|f| path_matches(f, target)) && !note.told.contains(target)
+            changed.iter().any(|f| path_matches(f, target))
+                && (note.has_explicit_recipients() || !note.told.contains(target))
         })
         .cloned()
         .collect()
@@ -95,7 +77,7 @@ pub(super) fn record_path_trigger(state: &mut DirState, i: usize, changed: &[Str
 pub(super) fn collect_due_mentioned(note: &Note) -> Vec<String> {
     let mut mentioned = Vec::new();
     for p in &note.due {
-        if !note.told.contains(p) && !mentioned.contains(p) {
+        if (note.has_explicit_recipients() || !note.told.contains(p)) && !mentioned.contains(p) {
             mentioned.push(p.clone());
         }
     }
@@ -170,7 +152,7 @@ pub(super) fn compose<'a>(
 /// turn-end handover (`waking = false`) and idle wake (`waking = true`).
 pub(super) fn pick_todos(
     state: &DirState,
-    mine: impl Fn(Option<&str>) -> bool,
+    mine: impl Fn(&Note) -> bool,
     wait: Wait,
     at: u64,
     waking: bool,
@@ -178,11 +160,7 @@ pub(super) fn pick_todos(
     let mut picked = Vec::new();
     let mut message = Message::default();
     for (i, w) in state.inbox.notes.iter().enumerate() {
-        if (waking && w.wake_unconfirmed)
-            || !w.todo
-            || !is_deliverable(state, w, at)
-            || !mine(w.owner.as_deref())
-        {
+        if (waking && w.wake_unconfirmed) || !w.todo || !is_deliverable(state, w, at) || !mine(w) {
             continue;
         }
         let PremiseDelivery::Ready(suffix) = check_premise(state, w, || wait, at) else {

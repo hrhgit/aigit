@@ -213,7 +213,7 @@ pub fn has_retained_task_in_subtree(state: &DirState, actor: &str, at: u64) -> b
     state.session.holds.iter().any(|h| {
         h.is_live(at)
             && !is_visitor_agent(&h.agent)
-            && state.hears(actor, Some(&h.agent))
+            && h.agent == actor
             && (has_live_confirmed_source(h, at) || is_promotable_async_fg(h))
     })
 }
@@ -236,7 +236,7 @@ fn subtree_hold_agents(state: &DirState, actor: &str) -> BTreeSet<String> {
         .holds
         .iter()
         .map(|h| h.agent.as_str())
-        .filter(|a| !is_visitor_agent(a) && state.hears(actor, Some(a)))
+        .filter(|a| !is_visitor_agent(a) && *a == actor)
         .map(str::to_string)
         .collect()
 }

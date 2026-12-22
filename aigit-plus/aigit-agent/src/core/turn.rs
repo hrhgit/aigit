@@ -8,7 +8,7 @@
 use super::agents::ActorRole;
 use super::config::Config;
 use super::conflict;
-use super::delivery::note::{CORE, MAIN, Note, mains};
+use super::delivery::note::{CORE, MAIN, Note};
 use super::delivery::premise::Wait;
 use super::delivery::{refresh::refresh, turn as delivery_turn};
 use super::hold;
@@ -177,7 +177,7 @@ fn finish_helper(
             settle_helper_owned_rejection(call, &mut locked.state, agent);
             main_after_landing(&call.place, &mut locked.state);
             let wait = confirm_wait(call, &locked.state);
-            let its_own = |owner: Option<&str>| owner == Some(agent);
+            let its_own = |note: &Note| note.to.matches(agent) && !note.was_read_by(agent);
             let reply = delivery_turn::hand_over(
                 &mut locked.state,
                 call.carry(),
@@ -193,8 +193,7 @@ fn finish_helper(
                 return reply;
             }
         }
-        let heir = locked.state.live_heir(agent);
-        locked.state.end_agent(agent, &heir);
+        locked.state.end_agent(agent, agent);
         Reply::Nothing
     } else {
         record_agent_head(&mut locked.state, agent, call.place.head_fast().as_deref());
@@ -226,15 +225,14 @@ fn settle_helper_owned_rejection(call: &Call, state: &mut DirState, agent: &str)
     let Some(files) = landing::prefetch_failure_files(&call.place, &view) else {
         return;
     };
-    if state.owner_of(&files).as_deref() == Some(agent) {
-        landing::settle_precomputed(
-            state,
-            &view,
-            Some(&files),
-            SettleAt::Boundary,
-            landing::MainGuard::Advance(Some(&call.place)),
-        );
-    }
+    let _ = agent;
+    landing::settle_precomputed(
+        state,
+        &view,
+        Some(&files),
+        SettleAt::Boundary,
+        landing::MainGuard::Advance(Some(&call.place)),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,9 +332,9 @@ fn hand_over_turn<'a>(
     snap_seq: u64,
     get_config: &impl Fn() -> &'a Config,
 ) -> Option<(Locked, Reply)> {
-    let mine = |owner: Option<&str>| match standalone_agent {
-        None => mains(owner),
-        Some(agent) => owner.is_none() || owner == Some(agent) || owner == Some(MAIN),
+    let mine = |note: &Note| match standalone_agent {
+        None => note.to.matches(MAIN) && !note.was_read_by(MAIN),
+        Some(agent) => note.to.matches(agent) && !note.was_read_by(agent),
     };
     let bg_waiting = plan.bg_running
         || call.event.turn_end.as_ref().is_some_and(|t| {
@@ -391,7 +389,7 @@ fn hang_publish_failed(state: &mut DirState, actor_id: &str, error: Option<&str>
     if let Some(error) = error {
         let text = super::texts::publish_failed(error);
         let mut note = Note::new(CORE, PUBLISH_FAILED, true, Vec::new(), text);
-        note.owner = Some(actor_id.to_string());
+        note.to_ids([actor_id.to_string()]);
         state.put(note, false);
     }
 }
@@ -407,8 +405,7 @@ fn finalize_turn_state(
 ) {
     if let Some(agent) = standalone_agent {
         if sub_ending && plan.can_continue && *reply == Reply::Nothing {
-            state.end_agent(agent, MAIN);
-            state.session.ended = Some(now());
+            state.end_agent(agent, agent);
         }
         state.session.idle = IdleState::Busy;
         return;
@@ -418,7 +415,8 @@ fn finalize_turn_state(
             w.todo
                 && !w.finished()
                 && !landing::is_suppressed_by_main_conflict(state, w)
-                && mains(w.owner.as_deref())
+                && w.to.matches(MAIN)
+                && !w.was_read_by(MAIN)
         });
     match plan.idle {
         IdleMark::Idle { confirmed }

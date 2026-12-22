@@ -1,11 +1,9 @@
-//! Subagent registry (`session.agents`), word ownership resolution, actor roles,
-//! and unified agent cleanup (`forget_agent`). Per-agent file `seen`/`writers`
+//! Optional actor metadata (`session.agents`) and per-agent file `seen`/`writers`
 //! LRU tracking lives in [`super::agents_seen`].
 //!
 //! `session.agents` (`id -> {parent, last_seen, ended, lineage_unknown}`) is the
-//! single source of truth for which subagents are alive and who sits above whom.
-//! Other tables (`holds`, `last_files`, `writers`, `words.owner`) only reference
-//! agent ids and never participate in deciding liveness.
+//! records host-provided parent data when available. It is not a routing table.
+//! Notes carry their own recipient addresses and are never reassigned here.
 
 use super::delivery::note::{MAIN, drop_note};
 use super::run::now;
@@ -189,9 +187,8 @@ impl DirState {
         }
     }
 
-    /// Whose a word on `paths` is: whoever changed them (exact file or any
-    /// file under a directory prefix); several agents: the nearest one above
-    /// all of them; nobody: not decided yet.
+    /// Return the writer recorded for a path, when there is exactly one. This
+    /// is historical metadata only. It never selects a note recipient.
     pub fn owner_of(&self, paths: &[String]) -> Option<String> {
         let mut owners: Vec<&String> = Vec::new();
         for p in paths {
@@ -209,114 +206,32 @@ impl DirState {
         owners.sort();
         owners.dedup();
         let first = owners.first()?;
-        let common = self
-            .chain(first)
-            .into_iter()
-            .find(|a| owners.iter().all(|o| self.chain(o).contains(a)));
-        Some(common.unwrap_or_else(|| MAIN.into()))
+        Some((*first).clone())
     }
 
-    /// An agent and those above it, nearest first, ending with the main
-    /// agent. Above a subagent whose superior is unknown, only the main
-    /// agent is known.
+    /// The optional parent chain is retained as metadata only. Delivery never
+    /// walks it.
     pub fn chain(&self, agent: &str) -> Vec<String> {
-        let mut out = vec![agent.to_string()];
-        let mut at = agent;
-        while at != MAIN && out.len() <= 32 {
-            at = self
-                .session
-                .agents
-                .entry(at)
-                .map_or(MAIN, |e| e.parent.as_str());
-            if out.iter().any(|a| a == at) {
-                break;
-            }
-            out.push(at.to_string());
-        }
-        if !out.iter().any(|a| a == MAIN) {
-            out.push(MAIN.into());
-        }
-        out
+        vec![agent.to_string()]
     }
 
-    /// `agent` is told words owned by `owner`: its own, those of agents
-    /// below it, and words nobody owns yet. Zero-allocation walk matching `chain`.
+    /// Legacy metadata query retained for callers that inspect the registry.
+    /// It is an exact identity check and has no hierarchy fallback.
     pub fn hears(&self, agent: &str, owner: Option<&str>) -> bool {
-        let Some(owner) = owner else {
-            return true;
-        };
-        if owner == agent || agent == MAIN {
-            return true;
-        }
-        let mut at = owner;
-        for _ in 0..32 {
-            if at == MAIN {
-                return false;
-            }
-            at = self
-                .session
-                .agents
-                .entry(at)
-                .map_or(MAIN, |e| e.parent.as_str());
-            if at == agent {
-                return true;
-            }
-        }
-        false
+        owner.is_none_or(|owner| owner == agent)
     }
 
-    /// Nearest living superior above `agent` (skipping ended ancestors), falling back to `MAIN`.
+    /// Compatibility helper. A finished actor has no automatic heir.
     pub fn live_heir(&self, agent: &str) -> String {
-        let start = self
-            .session
-            .agents
-            .entry(agent)
-            .map_or(MAIN, |e| e.parent.as_str());
-        self.resolve_live_heir(agent, start)
+        agent.to_string()
     }
 
-    fn resolve_live_heir(&self, agent: &str, preferred: &str) -> String {
-        let mut at = preferred;
-        for _ in 0..32 {
-            if at.is_empty() || at == MAIN || at == agent {
-                return MAIN.to_string();
-            }
-            match self.session.agents.entry(at) {
-                Some(entry) if !entry.ended => return at.to_string(),
-                Some(entry) => at = entry.parent.as_str(),
-                None => return at.to_string(),
-            }
-        }
-        MAIN.to_string()
-    }
-
-    /// The single cleanup function for removing a subagent's data across all
-    /// tables: hands its todos to `heir`, drops its notes, transfers `writers`,
-    /// and clears its `seen`, `last_files`, `holds`, and `agent_heads`.
-    fn clear_agent_data(&mut self, agent: &str, heir: &str) {
-        let at = now();
-        self.inbox.notes.retain_mut(|w| {
-            if w.owner.as_deref() != Some(agent) {
-                return true;
-            }
-            if w.todo {
-                w.owner = Some(heir.to_string());
-                w.due.clear();
-                w.set_due_tree(None);
-                return true;
-            }
-            drop_note(w, at)
-        });
-        let mut writers_changed = false;
-        for writer in self.session.writers.values_mut() {
-            if writer == agent {
-                *writer = heir.to_string();
-                writers_changed = true;
-            }
-        }
+    /// Remove transient observations for an ended actor. Notes, file writers,
+    /// and explicit recipients are deliberately left untouched.
+    fn clear_agent_data(&mut self, agent: &str) {
         let removed_seen = self.session.seen.remove(agent).is_some();
         let removed_order = self.session.seen_order.remove(agent).is_some();
-        if writers_changed || removed_seen || removed_order {
+        if removed_seen || removed_order {
             self.session.seen_dirty = true;
         }
         self.session.last_files.remove(agent);
@@ -325,89 +240,39 @@ impl DirState {
     }
 
     /// Completely forget `id`: clean up all its data across every table,
-    /// hand its todos to its living superior, reparent any remaining children,
-    /// and remove its entry from `session.agents`.
+    /// Forget registry metadata only. It does not move notes or file history.
     pub fn forget_agent(&mut self, id: &str) {
-        let heir = self.live_heir(id);
-        self.forget_agent_to(id, &heir);
-    }
-
-    fn forget_agent_to(&mut self, id: &str, heir: &str) {
-        self.clear_agent_data(id, heir);
+        self.clear_agent_data(id);
         self.session.agents.remove(id);
-        for entry in self.session.agents.values_mut() {
-            if entry.parent == id {
-                entry.parent = heir.to_string();
-            }
-        }
     }
 
-    /// Mark a subagent finished: run the unified cleanup (handing todos to its
-    /// nearest living superior `heir` and dropping notes/side-data) and record
-    /// `ended = true` in `session.agents` so descendant lineage stays intact
-    /// until evicted or the session ends.
+    /// Mark a subagent finished. The address remains valid for notifications,
+    /// so no note or writer is moved to another actor.
     pub fn end_agent(&mut self, agent: &str, heir: &str) {
-        let resolved = self.resolve_live_heir(agent, heir);
-        self.clear_agent_data(agent, &resolved);
+        let _ = heir;
+        self.clear_agent_data(agent);
         if let Some(entry) = self.session.agents.entry_mut(agent) {
             entry.ended = true;
         }
     }
 
-    /// Determine whether the actor of `event` owns this workdir's full turn-end
-    /// lifecycle (`Lead`) or shares it with a live main session, live superior,
-    /// or another live sibling subagent (`Helper`). Reads ONLY `session.agents`.
+    /// Every hook actor has the same turn rights. Parent and sibling metadata
+    /// never changes delivery or landing behavior.
     pub fn actor_role(&self, event: &HookEvent, at: u64) -> ActorRole {
         let _ = at;
-        if event.subagent.is_none() {
-            return ActorRole::Lead {
-                id: MAIN.to_string(),
-                is_subagent: false,
-            };
-        }
         let agent = super::delivery::note::agent_of(event);
-        if self.session.id.is_some() && self.session.ended.is_none() {
-            return ActorRole::Helper(agent);
-        }
-        let has_live_superior = self.chain(&agent).into_iter().any(|sup| {
-            sup != agent && sup != MAIN && self.session.agents.entry(&sup).is_some_and(|e| !e.ended)
-        });
-        if has_live_superior {
-            return ActorRole::Helper(agent);
-        }
-        let has_live_sibling = self
-            .session
-            .agents
-            .iter()
-            .any(|(other, e)| !e.ended && other != &agent && !self.hears(&agent, Some(other)));
-        if has_live_sibling {
-            ActorRole::Helper(agent)
-        } else {
-            ActorRole::Lead {
-                id: agent,
-                is_subagent: true,
-            }
-        }
+        ActorRole::Lead { id: agent, is_subagent: event.subagent.is_some() }
     }
 
-    /// Forget every subagent in `session.agents` except `keep`, handing their
-    /// todos and writers to `keep`.
+    /// Kept as a no-op compatibility hook. Session cleanup never transfers
+    /// work between independent actors.
     pub fn forget_other_agents(&mut self, keep: &str) {
-        let subs: Vec<String> = self
-            .session
-            .agents
-            .keys()
-            .filter(|id| id.as_str() != MAIN && id.as_str() != keep)
-            .cloned()
-            .collect();
-        for sub in subs {
-            self.forget_agent_to(&sub, keep);
-        }
+        let _ = keep;
     }
 
-    /// Every subagent in `session.agents` is over: forget all of them to `MAIN`.
+    /// Child-session completion is owned by the host and is not a directory
+    /// routing event.
     pub fn end_subagents(&mut self) {
-        self.forget_other_agents(MAIN);
     }
 
     /// Drop one-step-late windows and unattached one-shot core notes when a
@@ -446,6 +311,10 @@ impl DirState {
                 w.due.clear();
                 w.set_due_tree(None);
                 true
+            } else if w.has_explicit_recipients() {
+                w.due.clear();
+                w.set_due_tree(None);
+                true
             } else {
                 drop_note(w, at)
             }
@@ -472,12 +341,12 @@ mod tests {
 
         assert_eq!(s.owner_of(&["x".into()]).as_deref(), Some("b"));
         assert_eq!(s.owner_of(&["x".into(), "y".into()]).as_deref(), Some("a"));
-        assert_eq!(s.owner_of(&["x".into(), "z".into()]).as_deref(), Some(MAIN));
+        assert_eq!(s.owner_of(&["x".into(), "z".into()]).as_deref(), Some("b"));
         assert_eq!(s.owner_of(&["untouched".into()]), None);
 
         assert!(s.hears("b", Some("b")));
-        assert!(s.hears("a", Some("b")));
-        assert!(s.hears(MAIN, Some("b")));
+        assert!(!s.hears("a", Some("b")));
+        assert!(!s.hears(MAIN, Some("b")));
         assert!(!s.hears("c", Some("b")));
         assert!(!s.hears("b", Some("a")));
         assert!(!s.hears("b", Some(MAIN)));
@@ -494,19 +363,17 @@ mod tests {
         s.note_seen(MAIN, "h1", &["m".into()]);
         s.set_last_files("b", vec!["x".into()]);
         s.set_last_files(MAIN, vec!["m".into()]);
-        s.put(
-            Note::new(TELL, "t", true, vec!["x".into()], "do".into()),
-            false,
-        );
-        s.put(
-            Note::new(TELL, "n", false, vec!["x".into()], "fyi".into()),
-            false,
-        );
+        let mut todo = Note::new(TELL, "t", true, vec!["x".into()], "do".into());
+        todo.to_ids(["b"]);
+        s.put(todo, false);
+        let mut info = Note::new(TELL, "n", false, vec!["x".into()], "fyi".into());
+        info.to_ids(["b"]);
+        s.put(info, false);
 
         s.end_agent("b", "a");
-        assert_eq!(s.note(TELL, "t").unwrap().owner.as_deref(), Some("a"));
-        assert!(s.note(TELL, "n").unwrap().finished());
-        assert_eq!(s.session.writers.get("x").map(String::as_str), Some("a"));
+        assert!(s.note(TELL, "t").unwrap().to.matches("b"));
+        assert!(!s.note(TELL, "n").unwrap().finished());
+        assert_eq!(s.session.writers.get("x").map(String::as_str), Some("b"));
         assert!(s.session.agents.entry("b").unwrap().ended);
         assert!(!s.session.seen.contains_key("b"));
         assert!(s.session.seen.contains_key(MAIN));
@@ -526,7 +393,7 @@ mod tests {
         for &actor in &agents {
             assert!(s.hears(actor, None));
             for &owner in &agents {
-                let expected = s.chain(owner).iter().any(|a| a == actor);
+                let expected = owner == actor;
                 assert_eq!(
                     s.hears(actor, Some(owner)),
                     expected,
@@ -557,12 +424,12 @@ mod tests {
         s.register_agent("extra-1", None, true, false, 999);
         assert!(!s.session.agents.contains_key("old-ended"));
         assert!(s.session.agents.contains_key("P"));
-        assert!(s.hears("GP", Some("G")));
+        assert!(!s.hears("GP", Some("G")));
 
         // Next insertion evicts `newer-ended`, still preserving `P`!
         s.register_agent("extra-2", None, true, false, 1000);
         assert!(!s.session.agents.contains_key("newer-ended"));
         assert!(s.session.agents.contains_key("P"));
-        assert!(s.hears("GP", Some("G")));
+        assert!(!s.hears("GP", Some("G")));
     }
 }

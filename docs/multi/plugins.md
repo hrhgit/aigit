@@ -9,8 +9,9 @@
 | `aigit-multi` | 参与同步的每台机器 | 主干合并与让路、现状单、按来源取对象、推送、通知、登录启动、状态 |
 | `aigit-versions` | 共享草稿的每台机器 | 收集本机版本和落地保留清单，按对方现状单在本机发布、等待或关闭 |
 | `aigit-server` | 自建 Git 远端 | [裸仓库安装、接收检查和 SSH 传输身份](server.md) |
-| `aigit-max-kit` | 编入使用它的程序 | 远端无关的共享黑板与消息数据模型 |
-| `aigit-max` | 参与共享的每台机器 | [共享黑板和智能体消息](max.md)，通过现有事实接口传递数据 |
+| `aigit-max/aigit-max-kit` | 编入使用它的程序 | 远端无关的共享黑板与消息数据模型 |
+| `aigit-max/aigit-board` | 需要黑板的每台机器 | [共享黑板](max.md)，通过独立事实接口传递数据 |
+| `aigit-max/aigit-message` | 需要消息的每台机器 | [智能体消息](max.md)，通过独立事实接口传递数据 |
 | `aigit-github` | 选用 GitHub 接入的每台机器 | [私有仓库、规则集、候选检查和查询](github.md)，代码位于 `aigit-integrations/`；目前暂停扩展 |
 | `aigit-test`、`aigit-web` | 需要它们的机器 | aigit-plus 的现有插件。测试程序按配置发布或接收结论，网页从本机中心和插件读机器总览 |
 
@@ -30,11 +31,11 @@
 
 ## 装卸与升级
 
-- 发行包用 `release/package.sh --with-multi` 带上多机程序和 `aigit-max`。`multi install` 按所选能力核对本机程序，缺少所需程序会在安装时说明。
+- 发行包用 `release/package.sh --with-multi` 带上多机程序、`aigit-board` 和 `aigit-message`。`multi install` 按所选能力核对本机程序，缺少所需程序会在安装时说明。
 - `aigit versions uninstall` 暂停本机草稿收发，下轮现状单写 `drafts_paused`。其它机器暂存已见的改动，收到新单后按最新状态接续。`aigit versions install` 恢复。
 - `aigit test install --runner local` 恢复各机单独测试。`aigit github uninstall` 撤掉本机的 GitHub 接入和检查登记。远端管理员管理服务器的钩子与规则集。
 - 可执行程序独立升级。v1 的调用者检查操作名和协议号，按结构化结果处理。各程序的进程、远端连接、状态文件和安装位置见 [上手](usage.md)。
 
 ## 智能体通信
 
-共享黑板和点对点消息由 `aigit-max` 提供，当前通过 `aigit-multi` 的事实接口交换。详细命令、合并规则和可见范围见[黑板与消息](max.md)。它不会替另一台机器的 agent 执行命令，也不改变多机主干同步流程。
+共享黑板和点对点消息由 `aigit-board` 与 `aigit-message` 提供，当前通过 `aigit-multi` 的两个事实接口交换。详细命令、合并规则和可见范围见[黑板与消息](max.md)。消息收件后经统一的 `aigit agent tell` 交给本机 agent，不改变多机主干同步流程。

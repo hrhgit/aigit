@@ -250,7 +250,7 @@ fn upsert_agent_caught_up(
         if !kept_old {
             note.since = now();
         }
-        note.owner = Some(agent.to_string());
+        note.to_ids([agent.to_string()]);
         note.read_clears = true;
         note.per_file = Some(PerFile {
             template: texts::CAUGHT_UP_TEMPLATE.into(),
@@ -269,7 +269,7 @@ fn upsert_agent_caught_up(
     let files: Vec<String> = spots.keys().cloned().collect();
     let text = texts::caught_up(&files, &spots);
     let mut note = Note::new(CORE, &key, false, files, text);
-    note.owner = Some(agent.to_string());
+    note.to_ids([agent.to_string()]);
     note.read_clears = true;
     note.per_file = Some(PerFile {
         template: texts::CAUGHT_UP_TEMPLATE.into(),

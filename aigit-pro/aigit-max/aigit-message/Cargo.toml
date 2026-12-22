@@ -1,0 +1,11 @@
+[package]
+name = "aigit-message"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-max-kit = { path = "../aigit-max-kit" }
+aigit-plugin-kit = { path = "../../../aigit-plus/aigit-plugin-kit" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

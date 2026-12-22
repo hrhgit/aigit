@@ -1,6 +1,7 @@
 //! Shared assertions and test utilities across `aigit-agent` integration tests.
 
 use super::{Scene, WAIT_LIMIT, wait_center_idle, wait_for_ok, wake::tell_cmd};
+use aigit_plugin_kit::fsutil::try_lock_exclusive_checked;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -153,6 +154,21 @@ pub fn wait_hook_seq_after(scene: &Scene, dir: &str, seq_before: u64) {
             Ok(())
         } else {
             Err(format!("dir={dir} hook_seq={seq} <= {seq_before}"))
+        }
+    });
+}
+
+/// Wait until a turn-end hook has released the directory lock after writing
+/// the state that the test is about to confirm.
+pub fn wait_state_lock_free(scene: &Scene, dir: &str) {
+    let lock_path = scene.state_file(dir).with_extension("lock");
+    wait_for_ok("回合结束释放目录锁", || {
+        let lock = try_lock_exclusive_checked(&lock_path).map_err(|e| e.to_string())?;
+        if let Some(lock) = lock {
+            drop(lock);
+            Ok(())
+        } else {
+            Err(format!("仍在占用 {}", lock_path.display()))
         }
     });
 }

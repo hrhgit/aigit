@@ -203,6 +203,7 @@ impl DirState {
         }
         if moved {
             w.invalidate_inflight();
+            w.read_by.clear();
         }
     }
 

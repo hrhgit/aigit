@@ -113,7 +113,8 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
 #[test]
 fn package_script_dry_run_multi_defaults_and_flag() {
     let pro = [
-        "aigit-max",
+        "aigit-board",
+        "aigit-message",
         "aigit-multi",
         "aigit-versions",
         "aigit-github",
@@ -626,7 +627,8 @@ fn package_script_real_linux_multi_build_and_install() {
     assert_eq!(code, 0, "--with-multi package.sh failed:\n{out}\n{err}");
     let entries = verify_archive_sha(&out_multi, &archive_name);
     for name in [
-        "aigit-max",
+        "aigit-board",
+        "aigit-message",
         "aigit-multi",
         "aigit-versions",
         "aigit-github",
@@ -663,7 +665,8 @@ fn package_script_real_linux_multi_build_and_install() {
         &[
             "aigit",
             "aigit-agent",
-            "aigit-max",
+            "aigit-board",
+            "aigit-message",
             "aigit-multi",
             "aigit-versions",
             "aigit-github",

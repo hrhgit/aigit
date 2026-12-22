@@ -69,7 +69,8 @@ fn two_file_caught_up() -> Note {
         paths,
         "`f.txt`、`g.txt` 变了".into(),
     );
-    w.owner = Some(MAIN.into());
+    w.to_ids([MAIN.to_string()]);
+    w.keep = true;
     w.read_clears = true;
     w.per_file = Some(PerFile {
         template: "{files} 变了".into(),
@@ -117,7 +118,8 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
         matches!(&r1, Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt"))
     );
     assert!(t1.marked.borrow().is_empty());
-    // Re-editing f.txt stays silent while editing g.txt settles g.txt immediately.
+    // Once the recipient has seen the note, another attached file does not
+    // return it again.
     assert_eq!(
         say(
             &mut base,
@@ -137,11 +139,8 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
         &["g.txt".into()],
         Wait::default,
     );
-    assert!(
-        matches!(&r2, Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")),
-        "{r2:?}"
-    );
-    assert!(base.note(CORE, "caught-up").is_none());
+    assert_eq!(r2, Reply::Nothing);
+    assert!(base.note(CORE, "caught-up").is_some_and(Note::finished));
 }
 
 #[test]
@@ -162,21 +161,19 @@ fn caught_up_read_clears_remaining_file_after_first_file_settled() {
         Reply::Nothing
     );
     assert!(t1.marked.borrow().is_empty());
-    assert_eq!(
-        say_read(
-            &mut s,
-            loud(None),
-            &after,
-            MAIN,
-            &[],
-            &["g.txt".into()],
-            &[],
-            false,
-            Wait::default,
-        ),
-        Reply::Nothing
+    let read_reply = say_read(
+        &mut s,
+        loud(None),
+        &after,
+        MAIN,
+        &[],
+        &["g.txt".into()],
+        &[],
+        false,
+        Wait::default,
     );
-    assert!(s.note(CORE, "caught-up").is_none());
+    assert_eq!(read_reply, Reply::Nothing);
+    assert!(s.note(CORE, "caught-up").is_some_and(Note::finished));
 }
 
 #[test]
@@ -492,6 +489,7 @@ fn legacy_receipt_over_missing_path() -> (DirState, Ticket) {
         of: fp,
         told: vec!["Cargo.toml".into()],
         whole: false,
+        recipient: None,
     });
     ticket
         .marked
@@ -506,10 +504,10 @@ fn missing_path_is_not_pruned_while_write_receipt_is_in_flight() {
     s.prune_missing_note_paths();
     assert_eq!(s.inbox.notes[0].paths.len(), 2);
     assert!(try_confirm_all(&mut s, &ticket));
-    assert_eq!(s.inbox.notes[0].told, ["Cargo.toml"]);
-    s.prune_missing_note_paths();
-    assert_eq!(s.inbox.notes[0].paths, ["Cargo.toml"]);
-    assert!(s.inbox.notes[0].finished());
+    // A confirmed one-shot note is removed by the same tidy pass used by the
+    // production receipt path. The missing path was protected while the
+    // receipt was still in flight above.
+    assert!(s.inbox.notes.is_empty());
 }
 
 #[test]

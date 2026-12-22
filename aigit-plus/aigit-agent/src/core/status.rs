@@ -315,7 +315,7 @@ fn undelivered(
             "reason": reason,
             "since": note.since,
             "from": note.from,
-            "owner": note.owner,
+            "to": note.to,
             "version": note.version(),
             "main": note.main(),
             "checking": note.checking(),

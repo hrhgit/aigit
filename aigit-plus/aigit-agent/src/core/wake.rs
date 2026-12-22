@@ -3,7 +3,7 @@
 
 use super::alarms;
 use super::config::Config;
-use super::delivery::note::{CORE, mains};
+use super::delivery::note::{CORE, MAIN};
 use super::delivery::wake::{self as delivery_wake, PickedNote, PreparedRefresh};
 use super::place::Place;
 use super::run::now;
@@ -270,7 +270,13 @@ fn run_wake_pass(
         return Ok(PassOutcome::Done(locked));
     };
     let at = now();
-    let Some((picked_idx, text)) = delivery_wake::pick_todos(&locked.state, mains, config.wait, at)
+    let Some((picked_idx, text)) =
+        delivery_wake::pick_todos(
+            &locked.state,
+            |note| note.to.matches(MAIN) && !note.was_read_by(MAIN),
+            config.wait,
+            at,
+        )
     else {
         let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
         if locked.state.inbox.wake_dirty || newly_stirred {

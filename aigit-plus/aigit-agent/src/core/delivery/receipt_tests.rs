@@ -132,6 +132,7 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
         of: fp,
         told: vec!["f.txt".into()],
         whole: false,
+        recipient: None,
     });
 
     // Control: live legacy receipt blocks duplicate delivery until expired.

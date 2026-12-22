@@ -53,6 +53,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-board"
+version = "0.3.0"
+dependencies = [
+ "aigit-max-kit",
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-core"
 version = "0.3.0"
 dependencies = [
@@ -171,21 +182,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-max"
-version = "0.3.0"
-dependencies = [
- "aigit-max-kit",
- "aigit-plugin-kit",
- "clap",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "aigit-max-kit"
 version = "0.3.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -195,6 +196,17 @@ dependencies = [
  "aigit-plugin-kit",
  "clap",
  "proptest",
+ "serde_json",
+]
+
+[[package]]
+name = "aigit-message"
+version = "0.3.0"
+dependencies = [
+ "aigit-max-kit",
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
  "serde_json",
 ]
 

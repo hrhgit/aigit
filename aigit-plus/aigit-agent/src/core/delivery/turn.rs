@@ -15,7 +15,8 @@ use crate::core::state::DirState;
 /// reply that never got written is handed over again at the next turn.
 fn finish_todos(state: &mut DirState, picked: &[usize], ticket: Option<&Ticket>, at: u64) {
     for &i in picked {
-        state.mark_said(i, ticket, &[], true, at);
+        let recipient = ticket.and_then(Ticket::actor);
+        state.mark_said(i, ticket, &[], true, at, recipient.as_deref());
     }
     state.tidy();
 }
@@ -28,7 +29,7 @@ pub(in crate::core) fn hand_over<'t>(
     state: &mut DirState,
     carry: impl Into<Carry<'t>>,
     event: &HookEvent,
-    mine: impl Fn(Option<&str>) -> bool,
+    mine: impl Fn(&super::note::Note) -> bool,
     wait: Wait,
 ) -> Reply {
     if event.turn_end.as_ref().is_some_and(|t| t.continued) {
@@ -52,7 +53,7 @@ pub(in crate::core) fn hand_over<'t>(
 /// mark it `due_next_turn` so the next turn start / before-model delivers it (Req 6, F21).
 pub(in crate::core) fn mark_due_next_turn(
     state: &mut DirState,
-    mine: impl Fn(Option<&str>) -> bool,
+    mine: impl Fn(&super::note::Note) -> bool,
     background: bool,
 ) {
     if background {
@@ -64,7 +65,7 @@ pub(in crate::core) fn mark_due_next_turn(
             w.todo
                 && !w.finished()
                 && !landing::is_suppressed_by_main_conflict(state, w)
-                && mine(w.owner.as_deref())
+                && mine(w)
         };
         if mark {
             state.inbox.notes[i].due_next_turn = true;

@@ -16,7 +16,7 @@ struct Request {
 pub fn receive(start: &Path, request: Value) -> Result<Value> {
     let request: Request = serde_json::from_value(request)?;
     if request.protocol != 1 || request.op != "receive" {
-        return err("protocol", "aigit-max 需要 multi-facts v1 receive");
+        return err("protocol", "aigit-message 需要 multi-facts v1 receive");
     }
     let git = Git::discover(start, false)?;
     let sources: Vec<_> = request.sources.into_iter().collect();

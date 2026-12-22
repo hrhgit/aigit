@@ -210,9 +210,6 @@ impl Scene {
     pub fn host_reply(&self, host: &str, payload: &Value) -> Value {
         let name = payload["hook_event_name"].as_str().unwrap_or("");
         let out = self.host_hook(host, name, payload);
-        if !out.stderr.is_empty() {
-            eprintln!("DBG host {host} {name} stderr: {}", String::from_utf8_lossy(&out.stderr));
-        }
         assert!(out.status.success(), "{host} {name} failed: {out:?}");
         let text = String::from_utf8_lossy(&out.stdout);
         if text.trim().is_empty() {

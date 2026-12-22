@@ -40,3 +40,18 @@ fn note_new_keep_in_and_done_handle_2000_paths_linearly() {
     let kept = keep_in(&w.told, &subset);
     assert_eq!(kept.len(), 1000);
 }
+
+#[test]
+fn ended_recipient_stays_addressable_without_transfer() {
+    let mut s = DirState::fresh("/w");
+    s.register_agent("ended-agent", None, true, false, 1);
+    let mut note = Note::new(TELL, "ended", false, vec!["src/lib.rs".into()], "看一下".into());
+    note.to_ids(["ended-agent"]);
+    s.put(note, false);
+    s.end_agent("ended-agent", MAIN);
+
+    let note = s.note(TELL, "ended").expect("note remains queued");
+    assert!(note.to.matches("ended-agent"));
+    assert!(!note.finished());
+    assert!(s.session.agents.entry("ended-agent").unwrap().ended);
+}

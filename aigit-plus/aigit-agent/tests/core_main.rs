@@ -5,7 +5,9 @@
 mod common;
 
 use common::wake::tell_cmd;
-use common::{Scene, tell as tell_dir, undelivered, wait_for, wait_hook_seq_after};
+use common::{
+    Scene, tell as tell_dir, undelivered, wait_for, wait_hook_seq_after, wait_state_lock_free,
+};
 use serde_json::Value;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -136,29 +138,20 @@ fn never_confirmed_it_is_handed_over_after_the_wait_marked_as_maybe_stale() {
 
 #[test]
 fn the_end_of_a_turn_waits_for_the_confirmation() {
-    let start = Instant::now();
     let (scene, _) = scene_with_todo("main-turn-confirmed");
-    eprintln!("DBG scene {:?}", start.elapsed());
     let m2 = advance_main(&scene, "h.txt");
-    eprintln!("DBG advanced {:?}", start.elapsed());
     scene.prompt("a", "s1");
-    eprintln!("DBG prompt {:?}", start.elapsed());
     let seq_before = scene.state("a")["session"]["hook_seq"].as_u64().unwrap();
     let answer = std::thread::scope(|s| {
         let stop = s.spawn(|| scene.stop("a", "s1", None, false));
-        eprintln!("DBG spawned {:?}", start.elapsed());
         wait_hook_seq_after(&scene, "a", seq_before);
-        eprintln!("DBG seq {:?}", start.elapsed());
         wait_for("turn end records the moved main", || {
             scene.state("a")["repo"]["main"].as_str() == Some(m2.as_str())
         });
-        eprintln!("DBG sees m2 {:?}", start.elapsed());
-        let confirmed = tell(&scene, &["--key", "t", "--main", &m2]);
-        eprintln!("DBG tell done {:?} {confirmed}", start.elapsed());
-        eprintln!("DEBUG confirmed={confirmed} state={}", scene.state("a"));
+        wait_state_lock_free(&scene, "a");
+        tell(&scene, &["--key", "t", "--main", &m2]);
         stop.join().unwrap()
     });
-    eprintln!("DBG stop done {:?} {answer}", start.elapsed());
     assert_eq!(answer["decision"], "block", "{answer}");
     assert_eq!(answer["reason"], format!("aigit 转交：{TODO}"));
 }

@@ -1,14 +1,13 @@
 //! 本机共享状态与 Git 事实引用的读写。
-use aigit_max_kit::FORMAT;
-use aigit_max_kit::SharedState;
+use aigit_max_kit::{MESSAGE_FORMAT, MessageState};
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git};
 use std::path::PathBuf;
 
-const REF: &str = "refs/aigit/facts/max";
-const LOCK_KEY: &str = "aigit-max-state";
+const REF: &str = "refs/aigit/facts/message";
+const LOCK_KEY: &str = "aigit-message-state";
 
 fn state_path(git: &Git) -> PathBuf {
-    git.data_dir.join("max").join("state.json")
+    git.data_dir.join("message").join("state.json")
 }
 
 fn lock(git: &Git) -> Result<aigit_plugin_kit::fsutil::FileLock> {
@@ -17,12 +16,12 @@ fn lock(git: &Git) -> Result<aigit_plugin_kit::fsutil::FileLock> {
     fsutil::lock_exclusive_checked(&path).map_err(|error| Error::new("io", error.to_string()))
 }
 
-fn read_file(git: &Git) -> Result<SharedState> {
+fn read_file(git: &Git) -> Result<MessageState> {
     let path = state_path(git);
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SharedState::default());
+            return Ok(MessageState::default());
         }
         Err(error) => return Err(Error::new("io", error.to_string())),
     };
@@ -33,11 +32,11 @@ fn read_file(git: &Git) -> Result<SharedState> {
     Ok(state)
 }
 
-pub fn read(git: &Git) -> Result<SharedState> {
+pub fn read(git: &Git) -> Result<MessageState> {
     read_file(git)
 }
 
-pub fn update<T>(git: &Git, change: &mut impl FnMut(&mut SharedState) -> Result<T>) -> Result<T> {
+pub fn update<T>(git: &Git, change: &mut impl FnMut(&mut MessageState) -> Result<T>) -> Result<T> {
     let _lock = lock(git)?;
     let mut state = read_file(git)?;
     let result = change(&mut state)?;
@@ -63,10 +62,10 @@ pub fn merge_sources(git: &Git, sources: &[(String, String)]) -> Result<usize> {
     Ok(merged)
 }
 
-fn decode_state(bytes: &[u8]) -> Result<SharedState> {
+fn decode_state(bytes: &[u8]) -> Result<MessageState> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    if value["format"].as_u64() != Some(u64::from(FORMAT)) {
-        return err("format", "共享黑板需要格式 2，旧数据已保留但未载入");
+    if value["format"].as_u64() != Some(u64::from(MESSAGE_FORMAT)) {
+        return err("format", "消息数据格式不受支持，旧数据已保留但未载入");
     }
     serde_json::from_value(value).map_err(|error| Error::new("format", error.to_string()))
 }
@@ -157,13 +156,13 @@ mod tests {
 
     #[test]
     fn old_state_format_is_rejected_without_reading_its_previous_layout() {
-        let error =
-            decode_state(br#"{"format":1,"clock":1,"board":{},"messages":{}}"#).unwrap_err();
+        let error = decode_state(br#"{"format":2,"clock":1,"board_history":{},"messages":{}}"#)
+            .unwrap_err();
         assert_eq!(error.code, "format");
     }
 }
 
-fn persist(git: &Git, state: &SharedState) -> Result<()> {
+fn persist(git: &Git, state: &MessageState) -> Result<()> {
     let path = state_path(git);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| Error::new("io", error.to_string()))?;
@@ -173,11 +172,11 @@ fn persist(git: &Git, state: &SharedState) -> Result<()> {
         .map_err(|error| Error::new("io", error.to_string()))
 }
 
-fn publish(git: &Git, state: &SharedState) -> Result<()> {
+fn publish(git: &Git, state: &MessageState) -> Result<()> {
     let bytes = serde_json::to_vec(state)?;
     let output = git
         .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
-        .checked(|| "写入共享黑板事实".into())?;
+        .checked(|| "写入消息事实".into())?;
     let oid = output.text();
     if oid.is_empty() {
         return err("git", "Git 没有返回共享事实对象号");

@@ -2,7 +2,7 @@
 //! outside the directory lock, leasing todos across external wake I/O, and
 //! settling or releasing leased todos by content fingerprint and lease match.
 
-use super::note::{CORE, Note};
+use super::note::{CORE, MAIN, Note, RecipientSpec};
 use super::premise::Wait;
 use super::receipt;
 use super::refresh::{apply_snapshot_header, probe_publish_settled};
@@ -95,6 +95,7 @@ pub(in crate::core) struct PickedNote {
     key: String,
     of: u64,
     waking_until: Option<u64>,
+    recipient: Option<String>,
 }
 
 impl PickedNote {
@@ -110,7 +111,7 @@ impl PickedNote {
 /// in-flight or waiting for premise confirmation.
 pub(in crate::core) fn pick_todos(
     state: &DirState,
-    mine: impl Fn(Option<&str>) -> bool,
+    mine: impl Fn(&Note) -> bool,
     wait: Wait,
     at: u64,
 ) -> Option<(Vec<usize>, String)> {
@@ -136,6 +137,10 @@ pub(in crate::core) fn snapshot_picked(state: &DirState, indices: &[usize]) -> V
             key: w.key.clone(),
             of: receipt::fingerprint(w),
             waking_until: w.waking_until,
+            recipient: match &w.to {
+                RecipientSpec::Accessor => Some(MAIN.to_string()),
+                RecipientSpec::Ids { ids } => ids.iter().find(|id| id.as_str() == MAIN).cloned(),
+            },
         })
         .collect()
 }
@@ -169,6 +174,9 @@ pub(in crate::core) fn finish_picked(state: &mut DirState, picked: &[PickedNote]
         if let Some(w) = item.current(state)
             && !w.finished()
         {
+            if let Some(recipient) = item.recipient.as_deref() {
+                w.mark_read_by(recipient);
+            }
             w.finish(at);
         }
     }

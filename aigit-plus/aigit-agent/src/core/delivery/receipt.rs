@@ -46,6 +46,9 @@ pub struct Pending {
     /// Said as a whole (todos, one-shot and unattached notes): finished once confirmed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub whole: bool,
+    /// Actor that received this handoff. Plain in-memory tests may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
 }
 
 impl Pending {
@@ -67,6 +70,7 @@ pub struct Ticket {
     place: RefCell<Option<(PathBuf, String)>>,
     /// `(from, key)` of every note marked under this ticket.
     marked: RefCell<Vec<(String, String)>>,
+    actor: RefCell<Option<String>>,
 }
 
 impl Ticket {
@@ -82,6 +86,7 @@ impl Ticket {
             pid,
             place: RefCell::new(None),
             marked: RefCell::new(Vec::new()),
+            actor: RefCell::new(None),
         }
     }
 
@@ -89,6 +94,14 @@ impl Ticket {
     pub(in crate::core) fn bind(&self, place: &Place) {
         let dir = place.root.to_string_lossy().into_owned();
         *self.place.borrow_mut() = Some((place.data(), dir));
+    }
+
+    pub(in crate::core) fn set_actor(&self, actor: &str) {
+        *self.actor.borrow_mut() = Some(actor.to_string());
+    }
+
+    pub(super) fn actor(&self) -> Option<String> {
+        self.actor.borrow().clone()
     }
 }
 
@@ -120,7 +133,8 @@ impl<'a> hook::Call<'a> {
     }
 }
 
-/// What a note says as handed out: its text, files, premise, owner and creation time.
+/// What a note says as handed out: its text, files, recipient, premise and
+/// creation time.
 /// Shared by external receipts ([`Pending`]) and wake leases (`delivery::wake::PickedNote`).
 pub(super) fn fingerprint(note: &Note) -> u64 {
     let mut h = Fnv1a64::new();
@@ -130,10 +144,21 @@ pub(super) fn fingerprint(note: &Note) -> u64 {
         h.update(b"\0").update(p.as_bytes());
     }
     // Equal words can be a new instruction for a different version, main
-    // commit or owner. Ignore transient delivery bookkeeping itself.
+    // commit or recipient. Ignore transient delivery bookkeeping itself.
     h.update(&note.since.to_be_bytes());
+    match &note.to {
+        super::note::RecipientSpec::Accessor => {
+            h.update(b"accessor");
+        }
+        super::note::RecipientSpec::Ids { ids } => {
+            h.update(b"ids");
+            for id in ids {
+                h.update(&(id.len() as u64).to_be_bytes())
+                    .update(id.as_bytes());
+            }
+        }
+    };
     for field in [
-        note.owner.as_deref(),
         note.premise.as_ref().and_then(|p| p.version.as_deref()),
         note.premise
             .as_ref()
@@ -174,8 +199,22 @@ impl Note {
 
     /// Single delivery-settlement path shared by direct native delivery, merged
     /// peer delivery, and confirmed external write receipts.
+    #[cfg(test)]
     pub(super) fn apply_delivered(&mut self, mentioned: &[String], whole: bool, at: u64) {
+        self.apply_delivered_for(mentioned, whole, at, None);
+    }
+
+    fn apply_delivered_for(
+        &mut self,
+        mentioned: &[String],
+        whole: bool,
+        at: u64,
+        recipient: Option<&str>,
+    ) {
         self.invalidate_inflight();
+        if let Some(agent) = recipient {
+            self.mark_read_by(agent);
+        }
         for p in mentioned {
             if !self.told.contains(p) {
                 self.told.push(p.clone());
@@ -185,7 +224,7 @@ impl Note {
         if self.due.is_empty() {
             self.set_due_tree(None);
         }
-        if whole {
+        if whole && self.all_explicit_recipients_read() {
             self.finish(at);
         } else {
             self.said.get_or_insert(at);
@@ -204,9 +243,13 @@ impl DirState {
         mentioned: &[String],
         whole: bool,
         at: u64,
+        recipient: Option<&str>,
     ) {
+        let recipient = recipient
+            .map(str::to_string)
+            .or_else(|| ticket.and_then(Ticket::actor));
         let Some(ticket) = ticket.filter(|_| self.inbox.notes[i].todo) else {
-            self.inbox.notes[i].apply_delivered(mentioned, whole, at);
+            self.inbox.notes[i].apply_delivered_for(mentioned, whole, at, recipient.as_deref());
             return;
         };
         let session_gen = self.session.session_gen;
@@ -237,6 +280,7 @@ impl DirState {
                     of: fingerprint(w),
                     told: mentioned.to_vec(),
                     whole,
+                    recipient: ticket.actor(),
                 });
                 let mut marked = ticket.marked.borrow_mut();
                 let who = (w.from.clone(), w.key.clone());
@@ -280,7 +324,12 @@ impl Receipt {
                 continue;
             };
             if pending.can_confirm(w, session_gen) {
-                w.apply_delivered(&pending.told, pending.whole, at);
+                w.apply_delivered_for(
+                    &pending.told,
+                    pending.whole,
+                    at,
+                    pending.recipient.as_deref(),
+                );
             } else {
                 all = false;
             }
@@ -336,6 +385,7 @@ pub fn decide_bound(
         return Err("事件缺少宿主标识（event.host）".into());
     }
     let ticket = Ticket::new();
+    ticket.set_actor(&super::note::agent_of(&input.event));
     let reply = hook::decide_with(input, resolvers, &ticket)?;
     let notes = ticket.marked.take();
     let receipt = match ticket.place.take() {

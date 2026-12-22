@@ -1,11 +1,11 @@
 //! Notes for the agent: one record for what the core has to say and for
 //! what other plugins pass on with `aigit agent tell`, and one set of rules
-//! for whose they are and when they are done.
+//! for who receives them and when they are done.
 //!
-//! A note hangs on files (`paths`) and belongs to the agent that changed
-//! them (`owner`). It is delivered when that agent, or one above it, changes
-//! one of the files (`delivery/hook.rs`); a note to act on (`todo`) that was
-//! never delivered is handed over when its owner's turn is over (`turn.rs`).
+//! A note can hang on files (`paths`) or name explicit recipients (`to`). A
+//! path-bound note is delivered when an actor reads or changes one of those
+//! files (`delivery/hook.rs`). A note to act on (`todo`) is handed over at the
+//! recipient's turn boundary (`turn.rs`).
 //! A note with no files can only be a todo (`tell` refuses plain notes without files).
 
 use super::receipt::Pending;
@@ -29,8 +29,6 @@ pub const CORE: &str = "aigit-agent";
 pub const TELL: &str = "tell";
 /// The shared identity used when a host does not provide a separate actor id.
 pub const MAIN: &str = "";
-/// A subagent the host gave no id for.
-pub const UNNAMED: &str = "?";
 
 /// Premise tracking for words tied to a version (`tell --version`), main
 /// commit (`tell --main`), or active teller re-check (`tell --checking`).
@@ -144,9 +142,14 @@ pub struct Note {
     pub to: RecipientSpec,
     pub text: String,
     pub since: u64,
-    /// Files it has been delivered at.
+    /// Files it has been delivered at. Kept for path rendering and the
+    /// `Accessor` route.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<String>,
+    /// The note fingerprint last read by each recipient. An ended recipient
+    /// is still a valid address, so its marker is retained.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub read_by: BTreeMap<String, u64>,
     /// Files to take as changed at the next moment that can carry notes:
     /// changed one step before the note was hung, or changed at a moment
     /// the host could not carry notes.
@@ -237,6 +240,35 @@ impl Note {
         self.to = RecipientSpec::Accessor;
     }
 
+    pub fn has_explicit_recipients(&self) -> bool {
+        matches!(&self.to, RecipientSpec::Ids { ids } if !ids.is_empty())
+    }
+
+    pub fn was_read_by(&self, agent: &str) -> bool {
+        if !self.has_explicit_recipients() {
+            return false;
+        }
+        self.read_by
+            .get(agent)
+            .is_some_and(|revision| *revision == super::receipt::fingerprint(self))
+    }
+
+    pub fn mark_read_by(&mut self, agent: &str) {
+        if !self.has_explicit_recipients() {
+            return;
+        }
+        self.read_by
+            .insert(agent.to_string(), super::receipt::fingerprint(self));
+    }
+
+    pub(super) fn all_explicit_recipients_read(&self) -> bool {
+        match &self.to {
+            RecipientSpec::Accessor => true,
+            RecipientSpec::Ids { ids } if ids.is_empty() => true,
+            RecipientSpec::Ids { ids } => ids.iter().all(|id| self.was_read_by(id)),
+        }
+    }
+
     pub fn premise_mut(&mut self) -> &mut Premise {
         self.premise.get_or_insert_with(Premise::default)
     }
@@ -292,25 +324,15 @@ impl Note {
         }
     }
 
-    /// Single completion rule: todos, `once` notes, and unattached notes finish
-    /// once delivered (`said.is_some()`); per-file notes finish once every path is told.
+    /// An attached note finishes once its accessor has read it. An explicitly
+    /// addressed note finishes once every named recipient has read this revision.
     pub fn finished(&self) -> bool {
-        if self.todo || self.once || self.paths.is_empty() {
-            return self.said.is_some();
+        if self.peer.is_some() {
+            return self.paths.iter().all(|path| self.told.contains(path));
         }
-        if self.told.len() < self.paths.len() {
-            return false;
-        }
-        // Fast O(P) zero-allocation check: `Note::finish` sets `told = paths.clone()`,
-        // so finished `keep=true` notes avoid building a `HashSet` on every hook.
-        if self.told == self.paths {
-            return true;
-        }
-        if self.paths.len() <= 32 {
-            self.paths.iter().all(|p| self.told.contains(p))
-        } else {
-            let told: HashSet<&str> = self.told.iter().map(String::as_str).collect();
-            self.paths.iter().all(|p| told.contains(p.as_str()))
+        match &self.to {
+            RecipientSpec::Ids { ids } if !ids.is_empty() => self.all_explicit_recipients_read(),
+            _ => self.said.is_some(),
         }
     }
 
@@ -390,7 +412,7 @@ impl Note {
 pub fn agent_of(event: &HookEvent) -> String {
     match &event.subagent {
         None => MAIN.into(),
-        Some(sub) => sub.id.clone().unwrap_or_else(|| UNNAMED.into()),
+        Some(sub) => sub.id.clone().unwrap_or_else(|| MAIN.into()),
     }
 }
 
@@ -427,17 +449,29 @@ impl DirState {
         note.since = at;
         if let Some(o) = &old {
             if carry {
+                let to = if matches!(&note.to, RecipientSpec::Accessor) {
+                    o.to.clone()
+                } else {
+                    note.to.clone()
+                };
                 note.since = o.since;
                 note.told = keep_in(&o.told, &note.paths);
                 note.said = o.said;
-                note.to = o.to.clone();
+                if to == o.to {
+                    note.read_by = o.read_by.clone();
+                }
+                note.to = to;
             }
             super::select::inherit_replaced_triggers(&mut note, o);
         }
         // A note's recipient is supplied by its sender. The next read or write
         // only triggers delivery and never claims ownership of the note.
         self.apply_last_files_due(&mut note);
-        if self.session.ended.is_some() && !note.todo && !reverted::is_note(&note) {
+        if self.session.ended.is_some()
+            && !note.todo
+            && !note.has_explicit_recipients()
+            && !reverted::is_note(&note)
+        {
             if note.from == CORE {
                 return false;
             }
@@ -482,18 +516,11 @@ impl DirState {
         true
     }
 
-    /// Queue any path of `note` that its owner changed on the immediately
-    /// preceding step into `note.due` (shared by `put` and direct `caught_up` updates).
+    /// Queue any path of `note` changed on the immediately preceding step into
+    /// `note.due` (shared by `put` and direct `caught_up` updates). The writer
+    /// is only a trigger fact. It never changes the note's recipient.
     pub(in crate::core) fn apply_last_files_due(&self, note: &mut Note) {
-        let last_files: Vec<&String> = match note.owner.as_deref() {
-            Some(owner) => self
-                .session
-                .last_files
-                .get(owner)
-                .map(|v| v.iter().collect())
-                .unwrap_or_default(),
-            None => self.session.last_files.values().flatten().collect(),
-        };
+        let last_files: Vec<&String> = self.session.last_files.values().flatten().collect();
         let mut added_due = false;
         for p in &note.paths {
             if last_files.iter().any(|f| path_matches(f, p))
@@ -515,10 +542,7 @@ impl DirState {
     /// for `agent`'s next hook that can carry `Context` (and dropped at turn end).
     pub fn queue_unattached_note(&mut self, agent: &str, text: String) -> usize {
         if let Some(i) = self.inbox.notes.iter().position(|w| {
-            w.is_unattached_core_note()
-                && !w.finished()
-                && w.owner.as_deref() == Some(agent)
-                && w.text == text
+            w.is_unattached_core_note() && !w.finished() && w.to.matches(agent) && w.text == text
         }) {
             return i;
         }
@@ -532,7 +556,7 @@ impl DirState {
         };
         let mut w = Note::new(CORE, &key, false, Vec::new(), text);
         w.since = now();
-        w.owner = Some(agent.to_string());
+        w.to_ids([agent.to_string()]);
         self.inbox.notes.push(w);
         self.inbox.notes.len() - 1
     }

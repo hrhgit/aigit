@@ -1,9 +1,13 @@
-//! 与具体远端无关的共享板和智能体消息模型。
+//! 黑板与消息插件共用的数据模型和确定性合并规则。
+//!
+//! 两个插件共用记录类型，但各自保存状态、事实引用和逻辑序号。这样只安装
+//! 一个插件时，不会读写另一个插件的数据。
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const FORMAT: u32 = 2;
+pub const BOARD_FORMAT: u32 = 1;
+pub const MESSAGE_FORMAT: u32 = 1;
 
 /// 一次不可变的黑板更新。父编号组成与 Git 类似的历史图。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,42 +24,29 @@ pub struct BoardChange {
     pub at: i64,
 }
 
+/// 黑板插件自己的状态文件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Message {
-    pub id: String,
-    pub clock: u64,
-    pub from_machine: String,
-    pub from_agent: Option<String>,
-    pub to_machine: String,
-    pub to_agent: Option<String>,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SharedState {
+pub struct BoardState {
     pub format: u32,
     pub clock: u64,
     pub board_history: BTreeMap<String, BoardChange>,
-    pub messages: BTreeMap<String, Message>,
 }
 
-impl Default for SharedState {
+impl Default for BoardState {
     fn default() -> Self {
         Self {
-            format: FORMAT,
+            format: BOARD_FORMAT,
             clock: 0,
             board_history: BTreeMap::new(),
-            messages: BTreeMap::new(),
         }
     }
 }
 
-impl SharedState {
+impl BoardState {
     pub fn validate(&self) -> Result<(), String> {
-        if self.format != FORMAT {
-            return Err(format!("共享数据格式 {} 不受支持", self.format));
+        if self.format != BOARD_FORMAT {
+            return Err(format!("黑板数据格式 {} 不受支持", self.format));
         }
         for (id, change) in &self.board_history {
             if id != &change.id
@@ -76,23 +67,6 @@ impl SharedState {
                 }
             }
         }
-        if self
-            .board_history
-            .keys()
-            .any(|id| self.messages.contains_key(id))
-        {
-            return Err("黑板历史和消息编号重复".into());
-        }
-        for (id, message) in &self.messages {
-            if id != &message.id
-                || id != &message_id(&message.from_machine, message.clock)
-                || message.clock == 0
-                || message.clock > self.clock
-                || message.to_machine.is_empty()
-            {
-                return Err("消息编号与发送方信息不一致".into());
-            }
-        }
         Ok(())
     }
 
@@ -106,11 +80,10 @@ impl SharedState {
         at: i64,
     ) -> BoardChange {
         let clock = self.tick();
-        let parents = self.board_heads();
         let change = BoardChange {
             id: message_id(machine, clock),
             clock,
-            parents,
+            parents: self.board_heads(),
             machine: machine.into(),
             agent,
             key,
@@ -122,31 +95,8 @@ impl SharedState {
         change
     }
 
-    pub fn send(
-        &mut self,
-        from_machine: &str,
-        from_agent: Option<String>,
-        to_machine: String,
-        to_agent: Option<String>,
-        body: String,
-    ) -> Message {
-        let clock = self.tick();
-        let message = Message {
-            id: message_id(from_machine, clock),
-            clock,
-            from_machine: from_machine.into(),
-            from_agent,
-            to_machine,
-            to_agent,
-            body,
-        };
-        self.messages.insert(message.id.clone(), message.clone());
-        message
-    }
-
     pub fn merge(&mut self, other: Self) -> Result<(), String> {
         other.validate()?;
-        let remote_clock = other.clock;
         for (id, change) in other.board_history {
             match self.board_history.get(&id) {
                 Some(old) if old != &change => return Err("同一黑板版本编号对应不同内容".into()),
@@ -156,18 +106,8 @@ impl SharedState {
                 }
             }
         }
-        for (id, message) in other.messages {
-            match self.messages.get(&id) {
-                Some(old) if old != &message => return Err("同一消息编号对应不同内容".into()),
-                Some(_) => {}
-                None => {
-                    self.messages.insert(id, message);
-                }
-            }
-        }
-        self.clock = self.clock.max(remote_clock);
-        self.validate()?;
-        Ok(())
+        self.clock = self.clock.max(other.clock);
+        self.validate()
     }
 
     pub fn board_value(&self, key: &str) -> Option<&str> {
@@ -202,7 +142,7 @@ impl SharedState {
     }
 
     pub fn board_heads(&self) -> Vec<String> {
-        let parents: std::collections::BTreeSet<_> = self
+        let parents: BTreeSet<_> = self
             .board_history
             .values()
             .flat_map(|change| change.parents.iter().map(String::as_str))
@@ -233,7 +173,7 @@ impl SharedState {
         if !self.board_history.contains_key(id) {
             return Err("黑板历史版本不存在".into());
         }
-        let mut ancestors = std::collections::BTreeSet::new();
+        let mut ancestors = BTreeSet::new();
         let mut pending = vec![id.to_string()];
         while let Some(current) = pending.pop() {
             if !ancestors.insert(current.clone()) {
@@ -266,6 +206,100 @@ impl SharedState {
             .collect())
     }
 
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+}
+
+/// 一条跨机器消息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    pub id: String,
+    pub clock: u64,
+    pub from_machine: String,
+    pub from_agent: Option<String>,
+    pub to_machine: String,
+    pub to_agent: Option<String>,
+    pub body: String,
+}
+
+/// 消息插件自己的状态文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageState {
+    pub format: u32,
+    pub clock: u64,
+    pub messages: BTreeMap<String, Message>,
+}
+
+impl Default for MessageState {
+    fn default() -> Self {
+        Self {
+            format: MESSAGE_FORMAT,
+            clock: 0,
+            messages: BTreeMap::new(),
+        }
+    }
+}
+
+impl MessageState {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.format != MESSAGE_FORMAT {
+            return Err(format!("消息数据格式 {} 不受支持", self.format));
+        }
+        for (id, message) in &self.messages {
+            if id != &message.id
+                || id != &message_id(&message.from_machine, message.clock)
+                || message.from_machine.is_empty()
+                || message.clock == 0
+                || message.clock > self.clock
+                || message.to_machine.is_empty()
+            {
+                return Err("消息编号与发送方信息不一致".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn send(
+        &mut self,
+        from_machine: &str,
+        from_agent: Option<String>,
+        to_machine: String,
+        to_agent: Option<String>,
+        body: String,
+    ) -> Message {
+        let clock = self.tick();
+        let message = Message {
+            id: message_id(from_machine, clock),
+            clock,
+            from_machine: from_machine.into(),
+            from_agent,
+            to_machine,
+            to_agent,
+            body,
+        };
+        self.messages.insert(message.id.clone(), message.clone());
+        message
+    }
+
+    pub fn merge(&mut self, other: Self) -> Result<(), String> {
+        other.validate()?;
+        for (id, message) in other.messages {
+            match self.messages.get(&id) {
+                Some(old) if old != &message => return Err("同一消息编号对应不同内容".into()),
+                Some(_) => {}
+                None => {
+                    self.messages.insert(id, message);
+                }
+            }
+        }
+        self.clock = self.clock.max(other.clock);
+        self.validate()
+    }
+
     pub fn inbox(&self, machine: &str, agent: Option<&str>) -> Vec<&Message> {
         self.messages
             .values()
@@ -294,7 +328,7 @@ mod tests {
 
     #[test]
     fn board_merge_is_order_independent_and_delete_is_a_tombstone() {
-        let mut first = SharedState::default();
+        let mut first = BoardState::default();
         first.write_board(
             "a",
             None,
@@ -303,7 +337,7 @@ mod tests {
             "first write".into(),
             1,
         );
-        let mut second = SharedState::default();
+        let mut second = BoardState::default();
         second.write_board(
             "b",
             None,
@@ -326,7 +360,7 @@ mod tests {
 
     #[test]
     fn history_keeps_branches_and_reconstructs_past_snapshots() {
-        let mut first = SharedState::default();
+        let mut first = BoardState::default();
         let root = first.write_board(
             "machine-a",
             None,
@@ -364,8 +398,8 @@ mod tests {
 
     #[test]
     fn a_new_change_joins_all_heads_after_branches_merge() {
-        let mut first = SharedState::default();
-        let mut second = SharedState::default();
+        let mut first = BoardState::default();
+        let mut second = BoardState::default();
         let a = first.write_board("a", None, "a".into(), Some("1".into()), "a".into(), 1);
         let b = second.write_board("b", None, "b".into(), Some("1".into()), "b".into(), 1);
         first.merge(second).unwrap();
@@ -376,7 +410,7 @@ mod tests {
 
     #[test]
     fn messages_merge_once_and_inbox_filters_by_machine_and_agent() {
-        let mut sender = SharedState::default();
+        let mut sender = MessageState::default();
         let message = sender.send(
             "machine-a",
             Some("codex/session-a".into()),
@@ -384,7 +418,7 @@ mod tests {
             Some("claude/session-b".into()),
             "hello".into(),
         );
-        let mut receiver = SharedState::default();
+        let mut receiver = MessageState::default();
         receiver.merge(sender.clone()).unwrap();
         receiver.merge(sender).unwrap();
         assert!(
@@ -400,9 +434,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_formats_are_rejected() {
-        let mut state = SharedState::default();
-        state.format = 1;
-        assert!(state.validate().is_err());
+    fn board_and_message_states_have_separate_shapes() {
+        let board = serde_json::to_value(BoardState::default()).unwrap();
+        let messages = serde_json::to_value(MessageState::default()).unwrap();
+        assert!(serde_json::from_value::<MessageState>(board).is_err());
+        assert!(serde_json::from_value::<BoardState>(messages).is_err());
+
+        let mut board = BoardState::default();
+        board.format = 99;
+        let mut messages = MessageState::default();
+        messages.format = 99;
+        assert!(board.validate().is_err());
+        assert!(messages.validate().is_err());
     }
 }

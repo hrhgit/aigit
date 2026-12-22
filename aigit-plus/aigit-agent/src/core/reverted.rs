@@ -55,7 +55,7 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
             text,
         );
         note.once = true;
-        note.owner = Some(MAIN.into());
+        note.to_ids([MAIN.to_string()]);
         put_without_last_files_due(state, note);
         overflow_files.extend(rev.files.iter().cloned());
         new_count += 1;
@@ -76,7 +76,7 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
                 texts::reverted_overflow(extra),
             );
             note.once = true;
-            note.owner = Some(MAIN.into());
+            note.to_ids([MAIN.to_string()]);
             put_without_last_files_due(state, note);
         }
     }

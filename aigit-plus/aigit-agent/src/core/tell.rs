@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> [--todo] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
+pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> [--to <接收者>]... [--todo] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
 
 /// A failure, as aigit reports one.
 pub fn failure(code: &'static str, message: impl Into<String>) -> Value {
@@ -35,6 +35,7 @@ struct TellArgs {
     todo: bool,
     raw_paths: Vec<String>,
     paths_from: Vec<String>,
+    to: Vec<String>,
     version: Option<String>,
     main: Option<String>,
 }
@@ -57,7 +58,7 @@ fn commit_arg(option: &str, value: Option<&String>) -> Result<(), Value> {
 /// Which form the options make; anything that fits none is refused.
 fn form_of(a: &TellArgs, text: Option<String>, clear: bool, checking: bool) -> Result<Form, Value> {
     let premise = a.version.is_some() || a.main.is_some();
-    let marked = a.todo || !a.raw_paths.is_empty() || !a.paths_from.is_empty();
+    let marked = a.todo || !a.raw_paths.is_empty() || !a.paths_from.is_empty() || !a.to.is_empty();
     match (text, clear, checking) {
         (Some(text), false, false) => Ok(Form::Say(text)),
         (None, true, false) if !premise => Ok(Form::Clear),
@@ -87,6 +88,7 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
     let mut checking = false;
     let mut raw_paths = Vec::new();
     let mut paths_from = Vec::new();
+    let mut to = Vec::new();
     let mut version = None;
     let mut main = None;
 
@@ -103,7 +105,7 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
             ("--checking", None) => checking = true,
             // `tell` always prints JSON.
             ("--json", None) => {}
-            ("--key" | "--text" | "--path" | "--paths-from" | "--version" | "--main", _) => {
+            ("--key" | "--text" | "--path" | "--paths-from" | "--to" | "--version" | "--main", _) => {
                 let value = match inline {
                     Some(value) => value.to_string(),
                     None => iter.next().cloned().ok_or_else(|| {
@@ -115,6 +117,12 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
                     "--text" => text = Some(value),
                     "--path" => raw_paths.push(value),
                     "--paths-from" => paths_from.push(value),
+                    "--to" => {
+                        if value.is_empty() {
+                            return Err(failure("usage", "--to 后面要给接收者地址"));
+                        }
+                        to.push(value);
+                    }
                     "--version" => version = Some(value),
                     _ => main = Some(value),
                 }
@@ -140,10 +148,14 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
         todo,
         raw_paths,
         paths_from,
+        to,
         version,
         main,
     };
     parsed.form = form_of(&parsed, text, clear, checking)?;
+    if !parsed.to.is_empty() && !matches!(parsed.form, Form::Say(_)) {
+        return Err(failure("usage", "--to 只能和 --text 一起用"));
+    }
     commit_arg("--version", parsed.version.as_ref())?;
     commit_arg("--main", parsed.main.as_ref())?;
     Ok(parsed)
@@ -321,6 +333,9 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             if let Some(m) = &main {
                 note.premise_mut().main = Some(m.clone());
             }
+            if !parsed.to.is_empty() {
+                note.to_ids(parsed.to.clone());
+            }
             // Once the session has ended, a plain note is kept as delivered (see `put`).
             waiting = state.put(note, false);
             should_wake = todo && waiting;
@@ -338,7 +353,6 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
                 confirmed = parsed.form == Form::Confirm;
                 checking = parsed.form == Form::Checking;
                 should_wake = todo && confirmed && waiting;
-                eprintln!("DBG tell pid={} dir={} key={} done={done:?} confirmed={} waiting={} repo_main={:?} note_main={:?}", std::process::id(), root, key, confirmed, waiting, state.repo.main, note.premise.as_ref().and_then(|p| p.main.clone()));
             }
         }
     }
@@ -371,6 +385,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         "key": key,
         "todo": todo,
         "paths": paths,
+        "to": parsed.to,
         "version": version.as_ref().map(|(commit, _)| commit),
         "main": main,
         "waiting": waiting,
@@ -389,6 +404,30 @@ pub const REGISTER_POINTS: &[aigit_plugin_kit::aigit::Point] = &[
     aigit_plugin_kit::aigit::Point::OnEvent,
     aigit_plugin_kit::aigit::Point::Status,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn explicit_recipients_keep_unknown_addresses_and_allow_multiple_targets() {
+        let parsed = parse_tell_args(&args(&[
+            "--key", "k", "--text", "hello", "--to", "ended-session", "--to=worker-2",
+        ]))
+        .expect("explicit addresses are accepted without a registry lookup");
+        assert_eq!(parsed.to, ["ended-session", "worker-2"]);
+    }
+
+    #[test]
+    fn explicit_recipients_only_apply_when_saying_a_note() {
+        assert!(parse_tell_args(&args(&["--key", "k", "--clear", "--to", "a"]))
+            .is_err());
+    }
+}
 
 /// `install`: register all points in [`REGISTER_POINTS`].
 /// `uninstall`: remove them. Host hooks are installed via each host's own

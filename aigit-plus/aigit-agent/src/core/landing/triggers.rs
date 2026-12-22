@@ -34,16 +34,14 @@ pub(in crate::core) struct TurnEndLanding {
 }
 
 /// Single landing gate shared by every landing entry point (`AfterTool`,
-/// `TaskUpdate`, and `TurnEnd`): a shared-directory subagent (`Helper`) can
-/// never land anywhere.
+/// `TaskUpdate`, and `TurnEnd`). Every actor gets the same gate. The actor
+/// role carries identity metadata only and does not impose a hierarchy.
 fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
-    match actor {
-        ActorRole::Helper(_) => false,
-        ActorRole::Lead { .. } => matches!(
-            event.moment,
-            Moment::AfterTool | Moment::TaskUpdate { .. } | Moment::TurnEnd
-        ),
-    }
+    let _ = actor;
+    matches!(
+        event.moment,
+        Moment::AfterTool | Moment::TaskUpdate { .. } | Moment::TurnEnd
+    )
 }
 
 /// Evaluate turn-end landing once `turn.rs` has updated holds and published

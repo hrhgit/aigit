@@ -108,7 +108,7 @@
 - 第 2 步支持 `--also` 只拉来源、`--notify` 变化通知和 `--service` 登录启动。主远端断开时，可以继续从可达的来源收版本。
 - 第 3 步拆出 `aigit-versions`。`aigit-test` 可以指定运行机，按提交、套件定义和环境复用结论。`aigit-web` 列出没有工作目录的机器、主干位置与运行机。
 - 第 4 步在自建裸仓库用 `aigit-server` 做接收检查与传输身份核对。`aigit-github` 能建立私有仓库、登记规则集、读取候选检查。GitHub 验收使用模拟 API 和本地 Git 远端。
-- `aigit-max` 通过现状单里的不可变事实共享黑板和直接消息。GitHub 插件已移到 `aigit-integrations/` 独立目录，本轮不扩展 GitHub 专属能力。
+- `aigit-board` 和 `aigit-message` 通过现状单里的独立不可变事实共享黑板和直接消息。GitHub 插件已移到 `aigit-integrations/` 独立目录，本轮不扩展 GitHub 专属能力。
 
 ## 不做的
 

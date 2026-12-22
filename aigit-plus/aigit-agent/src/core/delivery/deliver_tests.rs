@@ -85,17 +85,47 @@ fn per_file_note_names_only_touched_and_due_files() {
     ));
     assert_eq!(got, "（aigit 附注）`a.rs`、`c.rs` 变了");
 
-    // Remaining file b.rs is still undelivered and named alone when touched.
-    let got = text(say(
+    // One access marks the whole note as read for this accessor.
+    let got = say(
         &mut s,
         loud,
         &event(),
         MAIN,
         &["b.rs".into()],
         Wait::default,
-    ));
-    assert_eq!(got, "（aigit 附注）`b.rs` 变了");
+    );
+    assert_eq!(got, Reply::Nothing);
     assert!(s.note(CORE, "k").is_none());
+}
+
+#[test]
+fn multi_recipient_note_is_read_once_by_each_address() {
+    let mut s = DirState::fresh("/w");
+    let mut note = Note::new(TELL, "multi", false, vec!["src/lib.rs".into()], "请看这处".into());
+    note.to_ids(["ended-agent", "worker-2"]);
+    s.put(note, false);
+
+    let first = say(
+        &mut s,
+        caps(true),
+        &event(),
+        "ended-agent",
+        &["src/lib.rs".into()],
+        Wait::default,
+    );
+    assert!(matches!(first, Reply::Context { ref text } if text.contains("请看这处")));
+    assert!(!s.note(TELL, "multi").unwrap().finished());
+
+    let second = say(
+        &mut s,
+        caps(true),
+        &event(),
+        "worker-2",
+        &["src/lib.rs".into()],
+        Wait::default,
+    );
+    assert!(matches!(second, Reply::Context { ref text } if text.contains("请看这处")));
+    assert!(s.note(TELL, "multi").unwrap().finished());
 }
 
 #[test]
@@ -121,37 +151,32 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
 
     let loud = caps(true);
     let read_a = ["a.rs".to_string()];
-    // Reading a.rs silently clears a.rs from caught-up without saying anything.
-    assert_eq!(
-        say_read(
-            &mut s,
-            loud,
-            &event(),
-            MAIN,
-            &[],
-            &read_a,
-            &[],
-            false,
-            Wait::default
-        ),
-        Reply::Nothing
-    );
-    // Editing a.rs afterwards says only the unrelated note, not caught-up.
-    let got = text(say(&mut s, loud, &event(), MAIN, &read_a, Wait::default));
-    assert_eq!(got, "（aigit 附注）别的");
-    // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the note.
-    let got = text(say(
+    // Reading a.rs also returns the attached notes. The read marker is applied
+    // at the same time, so the same actor will not see it again.
+    let got = text(say_read(
+        &mut s,
+        loud,
+        &event(),
+        MAIN,
+        &[],
+        &read_a,
+        &[],
+        false,
+        Wait::default,
+    ));
+    assert!(got.contains("`a.rs` 刚被主干的新内容改过"), "{got}");
+    assert!(got.contains("别的"), "{got}");
+    assert_eq!(say(&mut s, loud, &event(), MAIN, &read_a, Wait::default), Reply::Nothing);
+    // The first read marked the complete attached note as read.
+    let got = say(
         &mut s,
         loud,
         &event(),
         MAIN,
         &["b.rs".into()],
         Wait::default,
-    ));
-    assert!(
-        got.contains("`b.rs` 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"),
-        "{got}"
     );
+    assert_eq!(got, Reply::Nothing);
     assert!(s.note(CORE, "caught-up").is_none());
 }
 
