@@ -8,7 +8,7 @@
 use super::alarms;
 use super::caught_up;
 use super::config::Config;
-use super::delivery::note::{CORE, Note, RecipientSpec, path_matches};
+use super::delivery::note::CORE;
 use super::delivery::refresh;
 use super::footprint::{self, Footprint};
 use super::hold;
@@ -249,32 +249,6 @@ struct Undelivered {
     top: Vec<Value>,
 }
 
-/// Preserve the status JSON `owner` field while routing uses `to`.
-/// Accessor notes report the last writer remembered for their paths. A single
-/// explicit recipient maps directly to the historical field.
-fn legacy_owner(state: &DirState, note: &Note) -> Option<String> {
-    match &note.to {
-        RecipientSpec::Ids { ids } if ids.len() == 1 => ids.first().cloned(),
-        RecipientSpec::Accessor if !note.paths.is_empty() => state.owner_of(&note.paths).or_else(|| {
-            let mut owners: Vec<String> = state
-                .session
-                .last_files
-                .iter()
-                .filter(|(_, files)| {
-                    files
-                        .iter()
-                        .any(|file| note.paths.iter().any(|path| path_matches(file, path)))
-                })
-                .map(|(agent, _)| agent.clone())
-                .collect();
-            owners.sort();
-            owners.dedup();
-            owners.into_iter().next()
-        }),
-        _ => None,
-    }
-}
-
 /// Undelivered notes, the core's and other plugins'.
 /// `reason` is `unconfirmed` while notes wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
@@ -340,7 +314,6 @@ fn undelivered(
             "reason": reason,
             "since": note.since,
             "from": note.from,
-            "owner": legacy_owner(s, note),
             "to": note.to,
             "version": note.version(),
             "main": note.main(),

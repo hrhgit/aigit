@@ -1,7 +1,7 @@
-//! Where notes are said (docs/plus/agent/delivery.md): in the result
-//! of the call that changes one of their files; a step late when hung on
-//! files the call just before changed; untouched todos at the end of the
-//! turn, untouched notes never.
+//! Where notes are said (docs/plus/agent/delivery.md): in the result of a call
+//! that reads or changes one of their files; a step late when hung on files
+//! the call just before changed; untouched todos at the end of the turn,
+//! untouched notes never.
 
 mod common;
 
@@ -24,7 +24,7 @@ const TODO: &[&str] = &[
 ];
 
 #[test]
-fn a_word_is_said_only_in_the_result_of_a_change_to_one_of_its_files() {
+fn a_word_is_said_when_one_of_its_files_is_read() {
     let scene = Scene::new("hung", &["a"]);
     scene.session_start("a", "s1");
     tell(&scene, NOTE);
@@ -33,9 +33,22 @@ fn a_word_is_said_only_in_the_result_of_a_change_to_one_of_its_files() {
         "nothing before a tool"
     );
     assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
-    assert!(Scene::said(&scene.read_file("a", "s1", "g.txt")).is_empty());
+    let said = Scene::said(&scene.read_file("a", "s1", "g.txt"));
+    assert_eq!(said, "（aigit 转交）aigit-x：注意 g");
     assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f\n")).is_empty());
     assert!(Scene::said(&scene.bash("a", "s1", "ls")).is_empty());
+    assert!(Scene::said(&scene.read_file("a", "s1", "g.txt")).is_empty());
+    assert!(Scene::said(&scene.edit("a", "s1", "g.txt", "g2\n")).is_empty());
+}
+
+#[test]
+fn a_word_is_said_when_one_of_its_files_is_changed() {
+    let scene = Scene::new("changed", &["a"]);
+    scene.session_start("a", "s1");
+    tell(&scene, NOTE);
+    assert!(scene.pre_edit("a", "s1", "g.txt").is_null());
+    assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
+    assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f\n")).is_empty());
     let said = Scene::said(&scene.edit("a", "s1", "g.txt", "g2\n"));
     assert_eq!(said, "（aigit 转交）aigit-x：注意 g");
     assert!(Scene::said(&scene.edit("a", "s1", "g.txt", "g3\n")).is_empty());
@@ -208,19 +221,19 @@ fn first_shell_edit_on_new_change_preserves_step_files() {
         &scene,
         &[
             "--key",
-            "owner-g",
+            "access-g",
             "--path",
             "g.txt",
             "--text",
-            "owner check on g.txt",
+            "access check on g.txt",
         ],
     );
     let held = undelivered(&scene, "a");
     assert_eq!(
         held.iter()
-            .find(|h| h["key"] == "owner-g")
-            .and_then(|h| h["owner"].as_str()),
-        Some(""),
+            .find(|h| h["key"] == "access-g")
+            .and_then(|h| h["to"]["mode"].as_str()),
+        Some("accessor"),
         "{held:?}"
     );
 

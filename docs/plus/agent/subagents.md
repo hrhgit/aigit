@@ -19,27 +19,27 @@
 “谁还活着”“有没有活着的上级或兄弟子 agent”一律只读 `session.agents`，
 不扫占位、`last_files`、`seen`、`writers` 或待办表：
 
-- 别的表（占位、`last_files`、`writers`、`agent_heads`、话的 `owner`）只按 agent id 引用，
-  不参与存活判断（JSON 字段 `owner` 保持原样）。
+- 别的表（占位、`last_files`、`writers`、`agent_heads` 和话的接收地址）只按 agent id 引用，
+  不参与存活判断。话的接收地址保存在各自的 `to` 字段里，接收者结束后仍保留原地址。
 - **`actor_role`（`ActorRole`）**：
   - 主 agent 恒为 `Lead`；
   - 子 agent 只要主会话活着、或 `session.agents` 里有活着的直系上级、或有活着的非下级
     兄弟子 agent，就是 `Helper`（不落地，只管自身占位与待办）；
   - 否则作为独立工作目录里的唯一活跃者成为 `Lead`。
-- **归属与听话**：话挂上时看文件最后修改者，多 agent 改过归最近公共上级，找不到归主 agent。
-  agent 自己和各级上级听得到它名下的话；血缘未知的子 agent 只有自己和主 agent 听得到。
+- **话的接收地址**：话不再按文件最后修改者或父子关系改派。发送者写明 `to` 地址时，
+  只按这些地址送；默认 `accessor` 时，由读到或改到关联文件的 agent 接收。没有独立 ID 的
+  子 agent 使用主会话身份。登记表里的结束标记不会让地址失效，也不会触发自动移交。
 
 ## 统一遗忘与淘汰
 
-- **单入口清理**：`forget_agent(id)` 与标记结束的 `end_agent` 共用同一清理逻辑：
-  把该 agent 名下的待办交给最近活着的上级（清掉 `due`/`due_tree` 避免中途插话），
-  丢掉它名下的附注，把 `writers` 改记给上级，清掉它在 `seen`/`seen_order`/`last_files`/
-  `holds`/`agent_heads` 中的数据；`forget_agent` 同时把挂在它名下的子孙改挂给上级并删条目。
+- **清理**：`end_agent(id)` 清掉该 agent 的临时记录并标记结束；`forget_agent(id)` 清掉临时
+  记录并移除登记项。两者都不改写 `Note.to`、不移交待办、不改记文件作者，也不改写其他
+  agent 的父级。宿主提供的父级和结束信息只作为可选记录，不是通知投递的前提。
 - **表满 512 淘汰**：优先淘汰 `ended == true` 的条目，按 `last_seen` 从旧到新经
-  `forget_agent` 一起清全表；**只要某个中间父节点在表里还有子孙，就不淘汰它**，
-  避免打断主 agent → 子 agent → 子 agent 的子 agent 血缘链。
-- **回合与会话结束**：主 agent 正常完成回合（`TurnDisposition::Complete`）或会话结束时，
-  经 `session.agents` 忘掉全部子 agent；独立子 agent 作为 `Lead` 正常完成时忘掉其余子 agent。
+  `forget_agent` 清除；有子级的条目暂不淘汰，以保留可用的父级记录。该表只保存宿主提供的
+  关系信息，不决定谁接收通知。
+- **回合与会话结束**：结束信号只影响对应会话的记录和临时状态，不会自动改派通知或把待办
+  转交给其他 agent。
 
 ## 单遍目录定位（`where_dir::resolve`）
 

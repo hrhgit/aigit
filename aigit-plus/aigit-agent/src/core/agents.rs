@@ -187,28 +187,6 @@ impl DirState {
         }
     }
 
-    /// Return the writer recorded for a path, when there is exactly one. This
-    /// is historical metadata only. It never selects a note recipient.
-    pub fn owner_of(&self, paths: &[String]) -> Option<String> {
-        let mut owners: Vec<&String> = Vec::new();
-        for p in paths {
-            if let Some(w) = self.session.writers.get(p) {
-                owners.push(w);
-            }
-            let prefix = format!("{p}/");
-            for (k, w) in self.session.writers.range(prefix.clone()..) {
-                if !k.starts_with(&prefix) {
-                    break;
-                }
-                owners.push(w);
-            }
-        }
-        owners.sort();
-        owners.dedup();
-        let first = owners.first()?;
-        Some((*first).clone())
-    }
-
     /// The optional parent chain is retained as metadata only. Delivery never
     /// walks it.
     pub fn chain(&self, agent: &str) -> Vec<String> {
@@ -332,19 +310,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owners_and_who_hears() {
+    fn hears_uses_exact_identity_without_hierarchy_fallback() {
         let mut s = DirState::fresh("/w");
         s.register_agent("a", None, true, false, 1);
         s.register_agent("b", Some("a"), false, false, 2);
         s.register_agent("c", None, true, false, 3);
-        s.wrote("b", &["x".into()]);
-        s.wrote("a", &["y".into()]);
-        s.wrote("c", &["z".into()]);
-
-        assert_eq!(s.owner_of(&["x".into()]).as_deref(), Some("b"));
-        assert_eq!(s.owner_of(&["x".into(), "y".into()]).as_deref(), Some("a"));
-        assert_eq!(s.owner_of(&["x".into(), "z".into()]).as_deref(), Some("b"));
-        assert_eq!(s.owner_of(&["untouched".into()]), None);
 
         assert!(s.hears("b", Some("b")));
         assert!(!s.hears("a", Some("b")));
@@ -356,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_ending_hands_todos_up_and_drops_notes() {
+    fn ending_a_subagent_does_not_move_explicit_notification_addresses() {
         let mut s = DirState::fresh("/w");
         s.register_agent("a", None, true, false, 1);
         s.register_agent("b", Some("a"), false, false, 2);
