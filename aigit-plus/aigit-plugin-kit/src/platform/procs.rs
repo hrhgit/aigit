@@ -108,9 +108,9 @@ pub fn complete_process_table() -> Result<ProcessTable, ProcessIssue> {
     }
 }
 
-/// 仅供无需区分失败原因的只读调用者。
+/// 供可以保守处理不完整快照的只读调用者；可用条目会保留，`skipped` 表示仍有盲区。
 pub fn list_processes() -> Option<ProcessTable> {
-    complete_process_table().ok()
+    read_process_table().ok()
 }
 
 /// 当前是否运行在 WSL 环境里（Linux 上检查 `/proc/version` 是否含 `microsoft`）。

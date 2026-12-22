@@ -96,6 +96,16 @@ fn last_error() -> io::Error {
     }
 }
 
+fn errno_error() -> Option<io::Error> {
+    // SAFETY: __error returns this thread's readable errno slot on macOS.
+    let code = unsafe { *libc::__error() };
+    (code != 0).then(|| io::Error::from_raw_os_error(code))
+}
+
+fn zero_result_error() -> Option<io::Error> {
+    errno_error()
+}
+
 fn clear_errno() {
     // SAFETY: __error returns this thread's writable errno slot on macOS.
     unsafe { *libc::__error() = 0 };
@@ -249,6 +259,9 @@ fn all_pids(uid: u32) -> io::Result<Vec<libc::pid_t>> {
     if bytes < 0 {
         return Err(last_error());
     }
+    if let Some(error) = zero_result_error().filter(|_| bytes == 0) {
+        return Err(error);
+    }
     let mut capacity = (bytes as usize / std::mem::size_of::<libc::pid_t>() + 64).max(256);
     loop {
         let mut pids = vec![0; capacity];
@@ -264,6 +277,9 @@ fn all_pids(uid: u32) -> io::Result<Vec<libc::pid_t>> {
         };
         if written < 0 {
             return Err(last_error());
+        }
+        if let Some(error) = zero_result_error().filter(|_| written == 0) {
+            return Err(error);
         }
         let count = written as usize / std::mem::size_of::<libc::pid_t>();
         if count < pids.len() {
@@ -285,6 +301,9 @@ fn fd_list(pid: libc::pid_t) -> io::Result<Read<Vec<libc::proc_fdinfo>>> {
     let required = unsafe { libc::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     if required < 0 {
         return classify_error(last_error());
+    }
+    if let Some(error) = zero_result_error().filter(|_| required == 0) {
+        return classify_error(error);
     }
     let mut capacity = required as usize;
     loop {
@@ -308,6 +327,9 @@ fn fd_list(pid: libc::pid_t) -> io::Result<Read<Vec<libc::proc_fdinfo>>> {
         };
         if written < 0 {
             return classify_error(last_error());
+        }
+        if let Some(error) = zero_result_error().filter(|_| written == 0) {
+            return classify_error(error);
         }
         if written as usize >= slots * PROC_PIDLISTFD_SIZE {
             capacity = slots

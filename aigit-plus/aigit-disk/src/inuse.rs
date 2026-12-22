@@ -111,12 +111,10 @@ pub fn decide(
     match procs {
         Some(table) => {
             if table.skipped > 0 {
-                if !allow_no_procs {
-                    return Verdict::Keep {
-                        reason: REASON_NO_PROCS,
-                        pids: Vec::new(),
-                    };
-                }
+                return Verdict::Keep {
+                    reason: REASON_NO_PROCS,
+                    pids: Vec::new(),
+                };
             } else if let Some(verdict) = check_dir_processes(
                 &cache.candidate.path,
                 cache.candidate.scope.cwd_scope_dir(),
@@ -549,6 +547,18 @@ mod tests {
             decide(&recent, None, &ignored, false, true, true, idle, now),
             Verdict::Keep {
                 reason: REASON_RECENT,
+                pids: vec![]
+            }
+        );
+
+        let partial = ProcessTable {
+            procs: Vec::new(),
+            skipped: 1,
+        };
+        assert_eq!(
+            decide(&old, Some(&partial), &ignored, false, false, true, idle, now),
+            Verdict::Keep {
+                reason: REASON_NO_PROCS,
                 pids: vec![]
             }
         );

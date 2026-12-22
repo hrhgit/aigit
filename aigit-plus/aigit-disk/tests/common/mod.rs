@@ -34,6 +34,7 @@ impl Lab {
     /// 创建一个已 `aigit init` 的临时仓库，PATH 上有 `aigit-disk`（尚未 `install`）。
     pub fn new(name: &str) -> Self {
         let mut inner = TestRepo::new("aigit-disk-it", name, DISK);
+        inner.set_env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1");
         inner.link_bin(DISK, "aigit-disk");
         inner.add_extra_lock(inner.data_dir().join("disk").join("lock"));
         let lab = Self { inner };

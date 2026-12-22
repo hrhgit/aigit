@@ -27,11 +27,6 @@ impl LiveChecks {
         }
     }
 
-    pub(super) fn prime_processes(&mut self, table: ProcessTable) {
-        self.ignored = inuse::ancestor_pids(&table, std::process::id());
-        self.procs = Some((Some(table), self.seq));
-    }
-
     pub(super) fn begin_item(&mut self) {
         self.seq = self.seq.saturating_add(1);
     }

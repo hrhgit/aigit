@@ -348,7 +348,7 @@ fn partial_cleanup_before_busy_records_cleaned_item_and_state_json() {
 
 #[test]
 fn active_process_cwd_in_worktree_root_protects_cache_after_verify() {
-    if !platform::supports_process_table() {
+    if !platform::complete_process_table().is_ok() {
         return;
     }
     let lab = Lab::new("post-verify-cwd-root");
@@ -467,7 +467,7 @@ fn idle_cleanup_is_portable_and_immediate_cleanup_requires_process_table() {
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
 
-    let has_procs = platform::supports_process_table();
+    let has_procs = platform::complete_process_table().is_ok();
     for mut args in [
         vec!["clean", "--now", "--json"],
         vec!["prune", "--expire", "now", "--json"],

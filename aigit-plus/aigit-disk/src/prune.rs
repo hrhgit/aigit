@@ -68,10 +68,6 @@ impl LivePruneState {
         self.changes = None;
     }
 
-    fn prime_processes(&mut self, table: ProcessTable) {
-        self.procs = Some(Some(table));
-    }
-
     fn procs(&mut self, repo: &Repo, request_permission: bool) -> Result<Option<&ProcessTable>> {
         if self.procs.is_none() {
             let table = if request_permission {
@@ -132,9 +128,6 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
     let start_norm = normalize_path(&opts.start);
 
     let mut live = LivePruneState::new();
-    if opts.expire.is_now() {
-        live.prime_processes(crate::process::complete_for_manual_cleanup(repo)?);
-    }
     let mut entries = Vec::with_capacity(targets.len());
     let mut total_freed = 0u64;
 
@@ -483,35 +476,35 @@ pub(crate) fn check_active_signals(
     let now_secs = now();
     let ignored_pids = live.ignored_pids.clone();
     let process_table = live.procs(repo, require_processes)?;
-    if process_table.is_none() && require_processes {
-        return Ok(Some(PruneDirEntry::keep(
-            dir_str,
-            branch_owned,
-            inuse::REASON_NO_PROCS,
-            inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
-        )));
-    }
-    if process_table.is_some_and(|table| table.skipped > 0) && require_processes {
-        return Ok(Some(PruneDirEntry::keep(
-            dir_str,
-            branch_owned,
-            inuse::REASON_NO_PROCS,
-            inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
-        )));
-    }
-    if let Some(table) = process_table.filter(|table| table.skipped == 0)
-        && let Some(Verdict::Keep { reason, pids }) =
+    if let Some(table) = process_table {
+        if table.skipped > 0 {
+            return Ok(Some(PruneDirEntry::keep(
+                dir_str,
+                branch_owned,
+                inuse::REASON_NO_PROCS,
+                inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
+            )));
+        }
+        if let Some(Verdict::Keep { reason, pids }) =
             inuse::check_dir_processes(&wt.path, &wt.path, table, &ignored_pids, None, now_secs)
-    {
-        let msg = if reason == REASON_CWD {
-            let pid_list: Vec<String> = pids.iter().map(u32::to_string).collect();
-            format!("有进程当前目录在里面（pid {}）", pid_list.join("、"))
-        } else {
-            inuse::describe_reason(Some(reason), &pids)
-        };
-        let mut entry = PruneDirEntry::keep(dir_str, branch_owned, reason, msg);
-        entry.pids = pids;
-        return Ok(Some(entry));
+        {
+            let msg = if reason == REASON_CWD {
+                let pid_list: Vec<String> = pids.iter().map(u32::to_string).collect();
+                format!("有进程当前目录在里面（pid {}）", pid_list.join("、"))
+            } else {
+                inuse::describe_reason(Some(reason), &pids)
+            };
+            let mut entry = PruneDirEntry::keep(dir_str, branch_owned, reason, msg);
+            entry.pids = pids;
+            return Ok(Some(entry));
+        }
+    } else if require_processes {
+        return Ok(Some(PruneDirEntry::keep(
+            dir_str,
+            branch_owned,
+            inuse::REASON_NO_PROCS,
+            inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
+        )));
     }
     Ok(None)
 }

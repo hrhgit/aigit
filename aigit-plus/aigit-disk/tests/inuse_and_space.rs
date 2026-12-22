@@ -33,7 +33,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
     // 2. hold 占着 -> held 挡住（连 --now 也挡住）。
     let h = lab.aigit(&wt, &["hold", "build-job", "--for", "600"]);
     assert_eq!(h["held"], true);
-    let r2 = if platform::supports_process_table() {
+    let r2 = if platform::complete_process_table().is_ok() {
         lab.disk(&["clean", "--now", "-n", "--json"])
     } else {
         lab.disk(&["clean", "-n", "--json"])
@@ -43,7 +43,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
     assert_eq!(r2.json["kept"][0]["reason"], "held");
     lab.aigit(&wt, &["hold", "--release", "build-job"]);
 
-    if platform::supports_process_table() {
+    if platform::complete_process_table().is_ok() {
         // 3. 有进程开着缓存里的文件 -> open 挡住并列出 pid。
         let open_file = File::open(cache.join("debug/artifact.bin")).unwrap();
         let (prog, args) = platform::sleep_command(60);
@@ -160,7 +160,7 @@ fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
     }
 
     // --now 会把剩下两块 recent 缓存也清掉，但无进程表的平台会明确拒绝。
-    if platform::supports_process_table() {
+    if platform::complete_process_table().is_ok() {
         let now_res = lab.disk(&["clean", "--now", "--json"]).json;
         assert_eq!(now_res["cleaned"].as_array().unwrap().len(), 2, "{now_res}");
         assert!(!c2.exists());
