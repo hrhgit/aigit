@@ -48,19 +48,23 @@ pub fn isolate_test_env(cmd: &mut Command) {
     // The host can inject Git configuration through a counted environment
     // block.  Test repositories must not inherit those entries because they
     // bypass the isolated global config above.
-    for name in [
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_LOCAL",
-        "GIT_CONFIG_COUNT",
-    ] {
-        cmd.env_remove(name);
-    }
-    for index in 0..100 {
-        cmd.env_remove(format!("GIT_CONFIG_KEY_{index}"));
-        cmd.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
+    for (name, _) in std::env::vars_os() {
+        let Some(name_text) = name.to_str() else {
+            continue;
+        };
+        if matches!(
+            name_text,
+            "GIT_CONFIG"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_SYSTEM"
+                | "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_LOCAL"
+                | "GIT_CONFIG_COUNT"
+        ) || name_text.starts_with("GIT_CONFIG_KEY_")
+            || name_text.starts_with("GIT_CONFIG_VALUE_")
+        {
+            cmd.env_remove(name);
+        }
     }
 }
 

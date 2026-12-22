@@ -35,27 +35,7 @@ impl Repo {
 
     /// Another git process, as any other program on the machine would start one.
     pub fn git(&self, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .current_dir(self.dir())
-            .env("HOME", &self.root)
-            .env("XDG_CONFIG_HOME", self.root.join(".config"))
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env_remove("GIT_CONFIG_LOCAL")
-            .env_remove("GIT_CONFIG_COUNT")
-            .args((0..100).flat_map(|i| {
-                [
-                    (format!("GIT_CONFIG_KEY_{i}"), None::<String>),
-                    (format!("GIT_CONFIG_VALUE_{i}"), None::<String>),
-                ]
-            }))
-            .args(args)
-            .output()
-            .unwrap();
+        let out = self.git_command(&self.dir()).args(args).output().unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -66,18 +46,44 @@ impl Repo {
 
     /// What a git started in `dir` prints, or `None` when it fails there.
     pub fn git_at(&self, dir: &Path, args: &[&str]) -> Option<String> {
-        let out = Command::new("git")
+        let out = self
+            .git_command(&self.root)
             .arg("-C")
             .arg(dir)
-            .env("HOME", &self.root)
-            .env("XDG_CONFIG_HOME", self.root.join(".config"))
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(args)
             .output()
             .unwrap();
         let printed = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
         out.status.success().then_some(printed)
+    }
+
+    fn git_command(&self, dir: &Path) -> Command {
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            let Some(name_text) = name.to_str() else {
+                continue;
+            };
+            if matches!(
+                name_text,
+                "GIT_CONFIG"
+                    | "GIT_CONFIG_PARAMETERS"
+                    | "GIT_CONFIG_SYSTEM"
+                    | "GIT_CONFIG_GLOBAL"
+                    | "GIT_CONFIG_LOCAL"
+                    | "GIT_CONFIG_COUNT"
+            ) || name_text.starts_with("GIT_CONFIG_KEY_")
+                || name_text.starts_with("GIT_CONFIG_VALUE_")
+            {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(dir)
+            .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join(".config"))
+            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
     }
 
     pub fn commit(&self, text: &str) -> String {

@@ -87,11 +87,6 @@ impl Lab {
 
     pub fn command(&self, program: &str, dir: &Path) -> Command {
         let mut c = Command::new(program);
-        c.current_dir(dir)
-            .env("HOME", &self.root)
-            .env("XDG_CONFIG_HOME", self.root.join(".config"))
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1");
         // The plugins of this lab (`plugin`) are found, and nobody else's.
         c.env("PATH", test_path([self.root.join("bin")]));
         for k in [
@@ -128,10 +123,21 @@ impl Lab {
         ] {
             c.env_remove(k);
         }
-        for index in 0..100 {
-            c.env_remove(format!("GIT_CONFIG_KEY_{index}"));
-            c.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
+        for (name, _) in std::env::vars_os() {
+            let Some(name_text) = name.to_str() else {
+                continue;
+            };
+            if name_text.starts_with("GIT_CONFIG_KEY_")
+                || name_text.starts_with("GIT_CONFIG_VALUE_")
+            {
+                c.env_remove(name);
+            }
         }
+        c.current_dir(dir)
+            .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join(".config"))
+            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1");
         for (k, v) in &self.env {
             c.env(k, v);
         }

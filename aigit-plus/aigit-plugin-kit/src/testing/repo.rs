@@ -133,6 +133,7 @@ impl TestRepo {
     /// 使用只含 `<root>/bin`（不含宿主机 aigit）的 `PATH`。
     pub fn command(&self, program: impl AsRef<Path>, dir: &Path) -> Command {
         let mut cmd = Command::new(program.as_ref());
+        super::isolate_test_env(&mut cmd);
         cmd.current_dir(dir)
             .env("HOME", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join(".config"))
@@ -140,7 +141,6 @@ impl TestRepo {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("PATH", test_path([self.bin_dir.clone()]))
             .stdin(Stdio::null());
-        super::isolate_test_env(&mut cmd);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }

@@ -83,6 +83,7 @@ impl UpgradeEnv {
     pub fn exec_with_path(&self, bin: &Path, path_dir: &Path, dir: &Path, args: &[&str]) -> RunOut {
         let path_env = self.path_with(path_dir);
         let mut cmd = Command::new(bin);
+        aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
         cmd.args(args)
             .current_dir(dir)
             .env("HOME", &self.repo.root)
@@ -94,7 +95,6 @@ impl UpgradeEnv {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
         let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();

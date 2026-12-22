@@ -1,6 +1,7 @@
 //! 清什么、留什么、配置 `aigit-disk.cache`、`clean -n`、`clean <工作目录>` 和 `du`（方案第 1、2、3、8 条）。
 
 mod common;
+use aigit_plugin_kit::platform;
 use common::{Lab, make_plain_dir, make_tagged_cache, set_tree_age};
 use std::fs;
 
@@ -42,8 +43,13 @@ fn cleans_tagged_ignored_and_center_caches_while_preserving_other_files() {
     assert_eq!(c0["why"], "tag");
     assert!(c0.get("pattern").is_none(), "tag cache must omit pattern");
     assert!(c0.get("owner").is_none(), "worktree cache must omit owner");
-    assert_eq!(c0["verdict"], "clean");
-    assert!(c0["reason"].is_null());
+    if platform::supports_process_table() {
+        assert_eq!(c0["verdict"], "clean");
+        assert!(c0["reason"].is_null());
+    } else {
+        assert_eq!(c0["verdict"], "keep");
+        assert_eq!(c0["reason"], "no_procs");
+    }
     assert!(
         wt_row["untracked"]["bytes"].as_u64().unwrap() > 0,
         "unignored tagged dir must stay in untracked: {wt_row}"
@@ -63,8 +69,14 @@ fn cleans_tagged_ignored_and_center_caches_while_preserving_other_files() {
         "disk/ must be skipped: {center_caches:?}"
     );
     assert_eq!(center_caches[0]["owner"], "test");
-    assert_eq!(center_caches[0]["verdict"], "clean");
-    assert!(du.json["totals"]["cleanable"].as_u64().unwrap() > 0);
+    if platform::supports_process_table() {
+        assert_eq!(center_caches[0]["verdict"], "clean");
+        assert!(du.json["totals"]["cleanable"].as_u64().unwrap() > 0);
+    } else {
+        assert_eq!(center_caches[0]["verdict"], "keep");
+        assert_eq!(center_caches[0]["reason"], "no_procs");
+        assert_eq!(du.json["totals"]["cleanable"], 0);
+    }
 
     // 跑 clean -n：什么都不改，也不建 state.json 或 lock。
     let dry = lab.disk(&["clean", "-n", "--json"]);
@@ -227,7 +239,11 @@ fn cache_containing_worktree_is_protected_even_with_now() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["dir"].as_str().unwrap() == repo.to_string_lossy())
+        .find(|d| {
+            d["dir"]
+                .as_str()
+                .is_some_and(|path| std::fs::canonicalize(path).ok() == repo.canonicalize().ok())
+        })
         .expect("main repo in du")["caches"]
         .as_array()
         .unwrap();
@@ -235,20 +251,40 @@ fn cache_containing_worktree_is_protected_even_with_now() {
     assert_eq!(main_caches[0]["verdict"], "keep");
     assert_eq!(main_caches[0]["reason"], "worktree");
 
-    let dry_txt = lab.disk(&["clean", "-n", "--now"]);
-    assert_eq!(dry_txt.code, 0, "{} {}", dry_txt.out, dry_txt.err);
-    assert!(
-        dry_txt.out.contains("里面有工作目录，不动"),
-        "{}",
-        dry_txt.out
-    );
+    let now_supported = platform::supports_process_table();
+    if now_supported {
+        let dry_txt = lab.disk(&["clean", "-n", "--now"]);
+        assert_eq!(dry_txt.code, 0, "{} {}", dry_txt.out, dry_txt.err);
+        assert!(
+            dry_txt.out.contains("里面有工作目录，不动"),
+            "{}",
+            dry_txt.out
+        );
+    } else {
+        let dry_txt = lab.disk(&["clean", "-n", "--now", "--json"]);
+        assert_ne!(dry_txt.code, 0, "{} {}", dry_txt.out, dry_txt.err);
+        assert_eq!(dry_txt.json["error"], "unsupported", "{}", dry_txt.out);
+    }
 
-    // clean --now：带工作目录的那块留着，普通那块照常清掉。
-    let res = lab.disk(&["clean", "--now", "--json"]);
+    // 有进程表时 `--now` 可用。没有进程表时它明确拒绝，普通 clean 仍保护工作目录。
+    let plain_tmp_path = plain_tmp
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let res = if now_supported {
+        lab.disk(&["clean", "--now", "--json"])
+    } else {
+        let rejected = lab.disk(&["clean", "--now", "--json"]);
+        assert_ne!(rejected.code, 0, "{} {}", rejected.out, rejected.err);
+        assert_eq!(rejected.json["error"], "unsupported", "{}", rejected.out);
+        assert!(wt_inside.is_dir());
+        lab.disk(&["clean", "--json"])
+    };
     assert_eq!(res.code, 0, "{} {}", res.out, res.err);
     let cleaned = res.json["cleaned"].as_array().unwrap();
     assert_eq!(cleaned.len(), 1, "{}", res.out);
-    assert_eq!(cleaned[0]["path"], plain_tmp.to_string_lossy().as_ref());
+    assert_eq!(cleaned[0]["path"], plain_tmp_path);
     assert!(!plain_tmp.exists());
 
     let kept = res.json["kept"].as_array().unwrap();
@@ -286,6 +322,20 @@ fn center_cache_containing_worktree_is_protected_even_with_now() {
     set_tree_age(&center_cache, 20_000);
 
     let res = lab.disk(&["clean", "--now", "--json"]);
+    if !platform::supports_process_table() {
+        assert_ne!(res.code, 0, "{} {}", res.out, res.err);
+        assert_eq!(res.json["error"], "unsupported", "{}", res.out);
+        assert!(center_wt.is_dir());
+        let normal = lab.disk(&["clean", "--json"]);
+        assert_eq!(normal.code, 0, "{} {}", normal.out, normal.err);
+        assert!(normal.json["cleaned"].as_array().unwrap().is_empty());
+        let kept = normal.json["kept"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{}", normal.out);
+        assert_eq!(kept[0]["verdict"], "keep");
+        assert_eq!(kept[0]["reason"], "worktree");
+        assert_eq!(fs::read_to_string(&wip).unwrap(), "keep center work\n");
+        return;
+    }
     assert_eq!(res.code, 0, "{} {}", res.out, res.err);
     assert!(
         res.json["cleaned"].as_array().unwrap().is_empty(),
