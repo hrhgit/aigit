@@ -374,7 +374,7 @@ fn connect_relative_parent_path_prints_simplified_absolute_path() {
     let repo = lab.repo();
 
     let text = lab.text(&repo, &["connect", "../w1"]);
-    let expected = lab.root.join("w1");
+    let expected = lab.root.canonicalize().unwrap().join("w1");
     let expected_str = expected.to_string_lossy();
     assert!(
         text.contains(&format!("已建好工作目录 {expected_str}（分支 aigit/w1）")),
@@ -388,7 +388,7 @@ fn connect_relative_parent_path_prints_simplified_absolute_path() {
     // JSON `path` also simplifies `..` (including with `worktree.useRelativePaths = true`).
     lab.git(&repo, &["config", "worktree.useRelativePaths", "true"]);
     let r2 = lab.ok(&repo, &["connect", "../w2"]);
-    let expected2 = lab.root.join("w2");
+    let expected2 = lab.root.canonicalize().unwrap().join("w2");
     assert_eq!(r2["path"], expected2.to_string_lossy().as_ref(), "{r2}");
     assert!(!r2["path"].as_str().unwrap().contains(".."), "{r2}");
 }
