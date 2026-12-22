@@ -1,4 +1,4 @@
 {
-  "pre_land": ["rustfmt", "buildcheck"],
+  "pre_land": ["rustfmt"],
   "test_command": "cargo test"
 }

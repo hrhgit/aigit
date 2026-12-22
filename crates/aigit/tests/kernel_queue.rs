@@ -318,7 +318,7 @@ exit 0"#,
         let running =
             s.spawn(|| lab.run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None));
         lab.wait_until("first candidate to be asked", || {
-            gate.join("reached").exists() || running.is_finished()
+            gate.join("reached").exists()
         });
         lab.set_line(&w, "f.txt", 2, "new");
         newer = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();

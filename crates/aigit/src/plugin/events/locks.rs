@@ -249,6 +249,7 @@ mod tests {
         let holder = File::options().read(true).write(true).open(&path).unwrap();
         holder.lock().unwrap();
         assert!(is_busy(&dir, "watch"));
+        holder.unlock().unwrap();
         drop(holder);
         assert!(!is_busy(&dir, "watch"));
 
