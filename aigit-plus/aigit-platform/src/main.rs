@@ -25,6 +25,16 @@ enum Cmd {
     Check,
     /// 比较两个已有目录的实际位置，不授予写入权限
     SameDir { first: PathBuf, second: PathBuf },
+    /// 内部接口：在需要时请求一次只读进程快照。
+    #[command(hide = true)]
+    ProcessTable {
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long, conflicts_with = "elevated")]
+        request_permission: bool,
+        #[arg(long, hide = true)]
+        elevated: bool,
+    },
 }
 
 fn main() {
@@ -48,6 +58,98 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
         global.say(
             json!({"ok":true, "same":same}),
             if same { "同一目录" } else { "不同目录" },
+        );
+        return Ok(());
+    }
+    if let Cmd::ProcessTable {
+        uid,
+        request_permission,
+        elevated,
+    } = cmd
+    {
+        let uid = uid.unwrap_or_else(platform::current_uid);
+        let table = if elevated {
+            #[cfg(unix)]
+            if platform::current_uid() != 0 {
+                return aigit_plugin_kit::err(
+                    "permission_denied",
+                    "进程快照辅助程序必须以管理员权限运行",
+                );
+            }
+            let table = platform::read_process_table_for_uid(uid).map_err(|issue| {
+                aigit_plugin_kit::Error::new(issue.code(), issue.description())
+            })?;
+            if table.skipped > 0 {
+                return aigit_plugin_kit::err(
+                    "permission_denied",
+                    "管理员权限仍无法读取完整的当前账号进程信息",
+                );
+            }
+            table
+        } else {
+            match platform::complete_process_table() {
+                Ok(table) => table,
+                Err(issue) if request_permission => {
+                    if std::env::var_os("AIGIT_PLATFORM_NO_ADMIN_PROMPT").is_some() {
+                        return aigit_plugin_kit::err(
+                            "permission_denied",
+                            "测试环境已关闭管理员授权窗口",
+                        );
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let exe = std::env::current_exe()?;
+                        let uid_text = uid.to_string();
+                        let dir_text = dir.to_str().ok_or_else(|| {
+                            aigit_plugin_kit::Error::new(
+                                "permission_denied",
+                                "仓库路径不是 UTF-8，无法请求系统授权",
+                            )
+                        })?;
+                        let out = platform::run_with_admin(
+                            &exe,
+                            &[
+                                "-C",
+                                dir_text,
+                                "process-table",
+                                "--uid",
+                                &uid_text,
+                                "--elevated",
+                                "--json",
+                            ],
+                        )?;
+                        if !out.status.success() {
+                            let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            return aigit_plugin_kit::err(
+                                "permission_denied",
+                                if reason.is_empty() {
+                                    "未获管理员授权，未执行需要完整进程检查的操作".into()
+                                } else {
+                                    format!("未获管理员授权，未执行需要完整进程检查的操作：{reason}")
+                                },
+                            );
+                        }
+                        let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+                            .map_err(|e| aigit_plugin_kit::Error::new("process_table", e.to_string()))?;
+                        let table: platform::ProcessTable = serde_json::from_value(
+                            value.get("process_table").cloned().unwrap_or_default(),
+                        )
+                        .map_err(|e| aigit_plugin_kit::Error::new("process_table", e.to_string()))?;
+                        table
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        return aigit_plugin_kit::err(issue.code(), issue.description());
+                    }
+                }
+                Err(issue) => {
+                    return aigit_plugin_kit::err(issue.code(), issue.description());
+                }
+            }
+        };
+        global.say(
+            json!({"ok":true, "process_table": table}),
+            format!("已读取 {} 个进程", table.procs.len()),
         );
         return Ok(());
     }

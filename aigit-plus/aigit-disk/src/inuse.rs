@@ -110,7 +110,14 @@ pub fn decide(
 
     match procs {
         Some(table) => {
-            if let Some(verdict) = check_dir_processes(
+            if table.skipped > 0 {
+                if !allow_no_procs {
+                    return Verdict::Keep {
+                        reason: REASON_NO_PROCS,
+                        pids: Vec::new(),
+                    };
+                }
+            } else if let Some(verdict) = check_dir_processes(
                 &cache.candidate.path,
                 cache.candidate.scope.cwd_scope_dir(),
                 table,

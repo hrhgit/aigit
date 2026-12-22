@@ -1,7 +1,7 @@
 //! 清理循环内的短期缓存（进程表、占位结果与复核状态）。
 
 use super::snapshot;
-use crate::Result;
+use crate::{Repo, Result};
 use crate::inuse;
 use aigit_plugin_kit::fsutil::DirMap;
 use aigit_plugin_kit::platform::{self, ProcessTable};
@@ -44,9 +44,27 @@ impl LiveChecks {
 
     pub(super) fn ensure_procs(
         &mut self,
+        repo: &Repo,
         need_fresh: bool,
-    ) -> (Option<&ProcessTable>, &HashSet<u32>) {
-        self.ensure_procs_with(need_fresh, platform::list_processes)
+        request_permission: bool,
+    ) -> Result<(Option<&ProcessTable>, &HashSet<u32>)> {
+        let is_fresh = self.procs.as_ref().is_some_and(|(_, s)| *s == self.seq);
+        if self.procs.is_none() || (need_fresh && !is_fresh) {
+            let table = if request_permission {
+                Some(crate::process::complete_for_manual_cleanup(repo)?)
+            } else {
+                platform::list_processes()
+            };
+            self.ignored = table
+                .as_ref()
+                .map(|t| inuse::ancestor_pids(t, std::process::id()))
+                .unwrap_or_default();
+            self.procs = Some((table, self.seq));
+        }
+        Ok((
+            self.procs.as_ref().and_then(|(t, _)| t.as_ref()),
+            &self.ignored,
+        ))
     }
 
     fn ensure_procs_with<F>(

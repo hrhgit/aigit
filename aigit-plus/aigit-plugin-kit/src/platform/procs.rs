@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 /// 进程表中的单条进程信息。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
@@ -20,7 +20,7 @@ pub struct ProcessInfo {
 }
 
 /// 当前账号进程的一次快照。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcessTable {
     pub procs: Vec<ProcessInfo>,
     /// 当前账号中因权限不足未能完整读取的进程数。
@@ -82,6 +82,20 @@ pub fn read_process_table() -> Result<ProcessTable, ProcessIssue> {
         return Err(ProcessIssue::Unavailable);
     }
     Ok(table)
+}
+
+/// Read the process table for a selected account. This is available only on macOS and is
+/// intended for the platform helper after an explicit administrator authorization prompt.
+pub fn read_process_table_for_uid(uid: u32) -> Result<ProcessTable, ProcessIssue> {
+    #[cfg(target_os = "macos")]
+    {
+        return imp::snapshot_for_uid(uid).map_err(Into::into);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = uid;
+        Err(ProcessIssue::Unsupported)
+    }
 }
 
 /// 读取完整的当前账号进程表；信息不全时返回 `Partial`。

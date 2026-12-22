@@ -242,9 +242,7 @@ pub(super) fn probe() -> io::Result<()> {
     Ok(())
 }
 
-fn all_pids() -> io::Result<Vec<libc::pid_t>> {
-    // SAFETY: geteuid has no preconditions and returns the current account's UID.
-    let uid = unsafe { libc::geteuid() };
+fn all_pids(uid: u32) -> io::Result<Vec<libc::pid_t>> {
     clear_errno();
     // SAFETY: a null buffer asks libproc for the current byte size.
     let bytes = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
@@ -477,9 +475,14 @@ fn read_process(pid: libc::pid_t) -> io::Result<Read<(ProcessInfo, bool)>> {
 }
 
 pub(super) fn snapshot() -> io::Result<ProcessTable> {
+    // SAFETY: geteuid has no preconditions and returns the current account's UID.
+    snapshot_for_uid(unsafe { libc::geteuid() })
+}
+
+pub(super) fn snapshot_for_uid(uid: u32) -> io::Result<ProcessTable> {
     let mut procs = Vec::new();
     let mut skipped = 0usize;
-    for pid in all_pids()? {
+    for pid in all_pids(uid)? {
         match read_process(pid)? {
             Read::Found((info, incomplete)) => {
                 skipped += usize::from(incomplete);

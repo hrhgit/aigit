@@ -163,6 +163,7 @@ fn register_all_filesystems(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_single(
+    repo: &Repo,
     cfg: &Config,
     opts: &SweepOptions,
     m: &MeasuredCache,
@@ -178,7 +179,7 @@ fn evaluate_single(
     };
     let tight_or_now =
         opts.now_mode || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
-    let (procs, ignored) = checks.ensure_procs(force_fresh);
+    let (procs, ignored) = checks.ensure_procs(repo, force_fresh, opts.now_mode)?;
     Ok(inuse::decide(
         m,
         procs,
@@ -246,7 +247,16 @@ fn process_one(
             .scope
             .worktree()
             .is_some_and(|wt| filter_dirs.iter().any(|f| fsutil::same_dir(wt, f)));
-    let verdict = evaluate_single(cfg, opts, m, acc.total_cache_bytes, tracker, checks, false)?;
+    let verdict = evaluate_single(
+        repo,
+        cfg,
+        opts,
+        m,
+        acc.total_cache_bytes,
+        tracker,
+        checks,
+        false,
+    )?;
     if !in_scope || !verdict.is_clean() {
         acc.kept.push(CacheReport::from_measured(m, &verdict));
         return Ok(ItemStep::Continue);
@@ -276,8 +286,16 @@ fn process_one(
         return Ok(ItemStep::Changed);
     }
     checks.invalidate();
-    let fresh_verdict =
-        evaluate_single(cfg, opts, m, acc.total_cache_bytes, tracker, checks, true)?;
+    let fresh_verdict = evaluate_single(
+        repo,
+        cfg,
+        opts,
+        m,
+        acc.total_cache_bytes,
+        tracker,
+        checks,
+        true,
+    )?;
     if !fresh_verdict.is_clean() {
         acc.kept.push(CacheReport::from_measured(m, &fresh_verdict));
         return Ok(ItemStep::Continue);
@@ -355,12 +373,7 @@ pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
     }
 
     let initial_procs = if opts.now_mode {
-        Some(platform::complete_process_table().map_err(|issue| {
-            crate::Error::new(
-                "unsupported",
-                format!("{}，无法确认此刻有没有人在用，不支持 --now", issue.description()),
-            )
-        })?)
+        Some(crate::process::complete_for_manual_cleanup(repo)?)
     } else {
         None
     };

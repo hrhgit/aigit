@@ -21,7 +21,7 @@ pub use dirfs::{
 pub use exe::{ExeStatus, ExeWatch, invoked_exe};
 pub use procs::{
     ProcessInfo, ProcessIssue, ProcessTable, complete_process_table, is_wsl, list_processes,
-    probe_process_table, read_process_table, supports_process_table,
+    probe_process_table, read_process_table, read_process_table_for_uid, supports_process_table,
 };
 pub use run::{TimedOutput, run_with_timeout};
 pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};
@@ -30,7 +30,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -353,4 +355,40 @@ pub struct TestLocalSocket {
 /// 测试辅助：在 `path` 上绑定本机监听套接字；非 Unix 平台返回 `None`。
 pub fn bind_test_local_socket(path: &Path) -> Option<TestLocalSocket> {
     imp::bind_test_local_socket(path).map(|_inner| TestLocalSocket { _inner })
+}
+
+/// Current effective user ID on Unix-like systems.
+#[cfg(unix)]
+pub fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// Run a read-only helper after an explicit macOS administrator authorization prompt.
+/// Other platforms return `Unsupported` until they have an equivalent public API.
+pub fn run_with_admin(exe: &Path, args: &[&str]) -> io::Result<Output> {
+    #[cfg(target_os = "macos")]
+    {
+        let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executable path is not UTF-8"))?;
+        let command = std::iter::once(exe)
+            .chain(args.iter().copied())
+            .map(shell_quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let applescript = format!(
+            "do shell script \"{}\" with administrator privileges",
+            command.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        return Command::new("/usr/bin/osascript")
+            .args(["-e", &applescript])
+            .output();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (exe, args);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
