@@ -36,6 +36,7 @@ dependencies = [
  "aigit-host-kit",
  "aigit-plugin-kit",
  "getrandom",
+ "gix",
  "proptest",
  "serde",
  "serde_json",

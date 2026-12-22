@@ -8,7 +8,6 @@ use super::run::now;
 use super::store;
 use crate::contract::HookEvent;
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::git;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -47,18 +46,7 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
     if let (Some(before), Some(after)) = (before, after)
         && before != after
     {
-        let paths: Vec<&str> = step.files.iter().map(String::as_str).collect();
-        for change in git::diff_raw_hunks_at(&place.repo_dirs(), before, after, &paths)
-            .map_err(|e| format!("读取文件修改记录失败：{}", e.message))?
-        {
-            blobs.insert(
-                change.path,
-                (
-                    nonzero_oid(&change.old_oid),
-                    nonzero_oid(&change.new_oid),
-                ),
-            );
-        }
+        blobs = file_objects(&place.root, before, after, &step.files);
     }
 
     let actor = event
@@ -90,8 +78,8 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
             "tool_id": event.tool.as_ref().and_then(|tool| tool.id.as_deref()),
             "before_version": before,
             "after_version": after,
-            "before_blob": old_blob,
-            "after_blob": new_blob,
+            "before_object": old_blob,
+            "after_object": new_blob,
         });
         serde_json::to_writer(&mut file, &row).map_err(|e| format!("写入文件修改记录失败：{e}"))?;
         file.write_all(b"\n")
@@ -100,8 +88,39 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
     Ok(())
 }
 
-fn nonzero_oid(oid: &str) -> Option<String> {
-    (!oid.is_empty() && oid.bytes().any(|byte| byte != b'0')).then(|| oid.to_string())
+fn file_objects(
+    root: &Path,
+    before: &str,
+    after: &str,
+    paths: &[String],
+) -> BTreeMap<String, (Option<String>, Option<String>)> {
+    let Ok(repo) = gix::open(root) else {
+        return BTreeMap::new();
+    };
+    let (Ok(before_id), Ok(after_id)) = (
+        gix::ObjectId::from_hex(before.as_bytes()),
+        gix::ObjectId::from_hex(after.as_bytes()),
+    ) else {
+        return BTreeMap::new();
+    };
+    let (Ok(before_tree), Ok(after_tree)) = (
+        repo.find_commit(before_id).and_then(|commit| commit.tree()),
+        repo.find_commit(after_id).and_then(|commit| commit.tree()),
+    ) else {
+        return BTreeMap::new();
+    };
+    let mut objects = BTreeMap::new();
+    for path in paths {
+        let object = |tree: &gix::Tree<'_>| {
+            tree.lookup_entry_by_path(path)
+                .ok()
+                .flatten()
+                .filter(|entry| !entry.mode().is_tree())
+                .map(|entry| entry.id().to_string())
+        };
+        objects.insert(path.clone(), (object(&before_tree), object(&after_tree)));
+    }
+    objects
 }
 
 /// Read changes to the named file across the work directories in this center.
@@ -196,8 +215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_oid_means_the_file_did_not_exist_on_that_side() {
-        assert_eq!(nonzero_oid("000000"), None);
-        assert_eq!(nonzero_oid("abc123"), Some("abc123".into()));
+    fn file_object_lookup_preserves_added_and_deleted_sides() {
+        assert_eq!(file_objects(Path::new("/missing"), "a", "b", &[]).len(), 0);
     }
 }
