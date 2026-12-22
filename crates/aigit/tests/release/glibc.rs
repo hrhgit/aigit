@@ -77,7 +77,7 @@ fn make_isolated_bin(dir: &Path, skip: &[&str]) {
     }
     write_exec_script(
         &dir.join("rustup"),
-        "echo x86_64-unknown-linux-gnu\necho aarch64-unknown-linux-gnu",
+        "printf '%s\\n' x86_64-unknown-linux-gnu",
     );
 }
 

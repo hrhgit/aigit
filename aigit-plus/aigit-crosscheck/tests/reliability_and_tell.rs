@@ -26,6 +26,7 @@ fn run_crosscheck_raw(lab: &Lab, args: &[&str]) -> std::process::Output {
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| keep(d)),
     );
     let mut c = Command::new(CROSSCHECK);
+    aigit_plugin_kit::testing::isolate_test_env(&mut c);
     c.current_dir(lab.repo())
         .args(args)
         .env("HOME", &lab.root)
