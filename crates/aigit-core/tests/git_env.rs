@@ -112,6 +112,10 @@ fn every_configuration_key_reads_the_same() {
     }
     let repo = Repo::new("config-everywhere");
     repo.commit("one");
+    // macOS installations may enable a system credential helper. Keep the
+    // parity check independent of that machine-wide integration while still
+    // exercising an explicitly present, empty config value.
+    repo.git(&["config", "credential.helper", ""]);
     repo.git(&["config", "aigit.main", "main"]);
     repo.git(&["config", "--add", "aigit.twice", "first"]);
     repo.git(&["config", "--add", "aigit.twice", "second"]);
