@@ -460,8 +460,9 @@ fn interrupted_tell_leaves_a_key_for_the_next_clear() {
     block_tell(&lab);
     let mut child = start(&lab, "check", "sender", "tell");
     wait_at(&lab, &mut child, "sender");
+    let user_key = user.canonicalize().unwrap();
     assert_eq!(
-        state(&lab)["told_keys"][user.to_str().unwrap()],
+        state(&lab)["told_keys"][user_key.to_str().unwrap()],
         json!(["aigit-crosscheck:note:src/use.rs"])
     );
     child.kill().unwrap();
@@ -497,7 +498,8 @@ echo '{"ok":true}'
         serde_json::from_slice(&fs::read(lab.root.join(name)).unwrap()).unwrap()
     };
     assert_eq!(read("status.json")["summary"]["active"], 1);
-    let lock_key = dir_lock_key(user.to_str().unwrap());
+    let user_key = user.canonicalize().unwrap();
+    let lock_key = dir_lock_key(user_key.to_str().unwrap());
     for name in ["nested-check.json", "nested-uninstall.json"] {
         let nested = read(name);
         assert_eq!(nested["error"], "nested", "{name}: {nested}");
@@ -510,7 +512,7 @@ echo '{"ok":true}'
     assert_eq!(lab.status()["installed"], true);
     assert_eq!(state(&lab)["held"], json!([]));
     assert_eq!(
-        state(&lab)["told_keys"][user.to_str().unwrap()],
+        state(&lab)["told_keys"][user_key.to_str().unwrap()],
         json!(["aigit-crosscheck:note:src/use.rs"])
     );
 }
