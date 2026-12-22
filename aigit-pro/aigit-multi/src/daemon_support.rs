@@ -6,7 +6,7 @@ use crate::state::State;
 use crate::{Repo, Result, err, now};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::platform;
-use std::ffi::OsStr;
+use clap::ValueEnum;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
@@ -18,9 +18,14 @@ const DAEMON_LOG_KEEP: usize = fsutil::DEFAULT_LOG_KEEP;
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub(crate) const MIN_WAKE_STEP: Duration = Duration::from_millis(100);
 pub(crate) const START_WAIT_LIMIT: Duration = Duration::from_secs(5);
-pub(crate) const ENV_BACKGROUND: &str = "AIGIT_MULTI_BACKGROUND";
-pub(crate) const ENV_FROM_EVENT: &str = "AIGIT_MULTI_FROM_EVENT";
-pub(crate) const ENV_AFTER_INSTALL: &str = "AIGIT_MULTI_AFTER_INSTALL";
+/// Passed only to the daemon's own command line, so child commands do not
+/// inherit how the daemon was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BackgroundMode {
+    Start,
+    Event,
+    Install,
+}
 
 /// 决定常驻循环下一次唤醒时刻的输入快照（纯函数可单测）。
 #[derive(Debug, Clone)]
@@ -106,25 +111,17 @@ pub(crate) fn read_daemon_pid_with_retry(repo: &Repo) -> Option<u32> {
 }
 
 /// 脱开拉起后台常驻 `aigit-multi run`（`on-event`、`install`、`start` 共用）。
-pub(crate) fn spawn_background_daemon(
-    repo: &Repo,
-    from_event: bool,
-    after_install: bool,
-) -> Result<u32> {
+pub(crate) fn spawn_background_daemon(repo: &Repo, mode: BackgroundMode) -> Result<u32> {
     let exe = platform::invoked_exe()?;
-    let mut envs: Vec<(&str, &OsStr)> = vec![(ENV_BACKGROUND, OsStr::new("1"))];
-    if from_event {
-        envs.push((ENV_FROM_EVENT, OsStr::new("1")));
-    }
-    if after_install {
-        envs.push((ENV_AFTER_INSTALL, OsStr::new("1")));
-    }
+    let arg = mode
+        .to_possible_value()
+        .expect("background mode has a CLI value");
     let pid = platform::spawn_detached(
         &exe,
-        &["run"],
+        &["run", "--background", arg.get_name()],
         &repo.common_dir,
         &repo.daemon_log_path(),
-        &envs,
+        &[],
     )?;
     Ok(pid)
 }
@@ -140,12 +137,12 @@ pub(crate) fn format_already_running(pid: Option<u32>) -> String {
 /// 确保后台常驻在跑：若已在跑直接返回 `(false, pid)`；否则脱开拉起并等到 `daemon.lock` 被拿住。
 pub(crate) fn ensure_daemon_started(
     repo: &Repo,
-    after_install: bool,
+    mode: BackgroundMode,
 ) -> Result<(bool, Option<u32>)> {
     if repo.is_daemon_running()? {
         return Ok((false, read_daemon_pid_with_retry(repo)));
     }
-    let spawned_pid = spawn_background_daemon(repo, false, after_install)?;
+    let spawned_pid = spawn_background_daemon(repo, mode)?;
     let deadline = Instant::now() + START_WAIT_LIMIT;
     loop {
         if repo.is_daemon_running()? {

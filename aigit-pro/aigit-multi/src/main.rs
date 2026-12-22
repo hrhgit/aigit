@@ -1,7 +1,9 @@
 //! `aigit-multi`：多机同步插件命令行入口（命令分发）。
 
 use aigit_multi::{
-    REGISTER_POINTS, Repo, Result, control, daemon, err, events, forget,
+    REGISTER_POINTS, Repo, Result, control,
+    daemon::{self, BackgroundMode},
+    err, events, forget,
     install::{self, InstallOpts},
     status, uninstall,
 };
@@ -82,6 +84,8 @@ enum Cmd {
         once: bool,
         #[arg(long, hide = true, conflicts_with = "once")]
         login: bool,
+        #[arg(long, value_enum, hide = true, conflicts_with_all = ["once", "login"])]
+        background: Option<BackgroundMode>,
     },
     /// 监听仓库的引用变化，输出 v1 JSON 行，供通知连接使用
     Wait {
@@ -165,7 +169,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let (val, text) = control::start(&repo)?;
             cli.global.say(val, text);
         }
-        Cmd::Run { once, login } => {
+        Cmd::Run {
+            once,
+            login,
+            background,
+        } => {
             if *once {
                 let outcome = daemon::run_once(&repo)?;
                 cli.global.say(outcome.to_json(), outcome.render_text());
@@ -176,7 +184,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                         "常驻模式的 aigit multi run 不支持 --json；单轮输出请加 --once",
                     );
                 }
-                daemon::run_daemon(&repo, *login)?;
+                daemon::run_daemon(&repo, background.or(login.then_some(BackgroundMode::Start)))?;
             }
         }
         Cmd::Wait { .. } => unreachable!(),

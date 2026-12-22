@@ -2,7 +2,7 @@
 //!
 //! 常驻已运行时仅探测锁，不调 aigit、不碰远端、不起 git 进程（仓库由免子进程快路径发现）。
 
-use crate::daemon_support::spawn_background_daemon;
+use crate::daemon_support::{BackgroundMode, spawn_background_daemon};
 use crate::{Repo, Result};
 
 /// 处理 `aigit-multi on-event`：`daemon.lock` 没被拿着且未停用时脱开拉起 `aigit-multi run`。
@@ -20,6 +20,6 @@ pub fn handle(repo: &Repo) -> Result<()> {
     {
         return Ok(());
     }
-    spawn_background_daemon(repo, true, false)?;
+    spawn_background_daemon(repo, BackgroundMode::Event)?;
     Ok(())
 }

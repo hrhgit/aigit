@@ -1,7 +1,9 @@
 //! `aigit multi stop` 与 `aigit multi start`：保留配置与远端身份地暂停和恢复多机同步。
 
 use crate::config::Config;
-use crate::daemon_support::{ensure_daemon_started, format_already_running, wait_daemon_stopped};
+use crate::daemon_support::{
+    BackgroundMode, ensure_daemon_started, format_already_running, wait_daemon_stopped,
+};
 use crate::{ROUND_LOCK_WAIT_SECS, Repo, Result, err};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -62,7 +64,7 @@ pub fn start(repo: &Repo) -> Result<(Value, String)> {
     let prev_cfg = require_installed(repo)?;
     let (cfg, changed) = clear_paused(repo)?;
 
-    let (started, pid) = ensure_daemon_started(repo, false)?;
+    let (started, pid) = ensure_daemon_started(repo, BackgroundMode::Start)?;
     let remote = cfg.remote.as_deref().unwrap_or("");
     let out = json!({
         "ok": true,

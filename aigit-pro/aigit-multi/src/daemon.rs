@@ -8,14 +8,13 @@
 //! - 起中心流失败时同一原因只记一次日志、写入 `last_round`（错码 `center`）；
 //! - 配置写坏时保留旧配置、记一次日志和 `config` 警报，配置文件再变才重读。
 
-pub use crate::daemon_support::{DAEMON_LOG_MAX, trim_log_if_large};
+pub use crate::daemon_support::{BackgroundMode, DAEMON_LOG_MAX, trim_log_if_large};
 
 use crate::config::{Config, NOT_INSTALLED_REMOTE_MSG};
 use crate::daemon_support::{
-    DaemonSchedule, ENV_AFTER_INSTALL, ENV_BACKGROUND, ENV_FROM_EVENT, MIN_WAKE_STEP, NextAction,
-    clear_config_error_unlocked, compute_next_action, ensure_daemon_meta_unlocked,
-    format_already_running, log_daemon, read_daemon_pid_with_retry, record_daemon_error,
-    set_config_error, set_daemon_meta, write_daemon_pid,
+    DaemonSchedule, MIN_WAKE_STEP, NextAction, clear_config_error_unlocked, compute_next_action,
+    ensure_daemon_meta_unlocked, format_already_running, log_daemon, read_daemon_pid_with_retry,
+    record_daemon_error, set_config_error, set_daemon_meta, write_daemon_pid,
 };
 use crate::round::{self, RoundOpts, RoundOutcome};
 use crate::state::State;
@@ -88,11 +87,10 @@ fn can_keep_running(installed: bool, cfg: &Config) -> bool {
 
 /// 执行常驻 `aigit multi run`：未安装或已停用不建锁直接退；已有常驻在跑时前台说明 PID 并退出 0；
 /// 前台跑时在标准错误先印一行启动信息；`on-event` 拉起遇 `daemon.lock` 忙等 1 秒再看一次。
-pub fn run_daemon(repo: &Repo, login: bool) -> Result<()> {
-    let background = login || std::env::var_os(ENV_BACKGROUND).is_some();
-    let from_event = std::env::var_os(ENV_FROM_EVENT).is_some();
-    let after_install = std::env::var_os(ENV_AFTER_INSTALL).is_some();
-    let is_foreground = !background && !from_event;
+pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()> {
+    let is_foreground = background.is_none();
+    let from_event = background == Some(BackgroundMode::Event);
+    let after_install = background == Some(BackgroundMode::Install);
 
     // 先检查是否已安装及是否停用，避免未安装/停用仓库空建 multi/ 和 daemon.lock。
     let (initial_cfg, installed) = Config::load_with_installed(repo)?;

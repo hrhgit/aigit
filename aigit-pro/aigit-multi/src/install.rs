@@ -191,7 +191,7 @@ fn step5_finish_install(
     let running = if cfg.paused {
         false
     } else {
-        daemon_support::ensure_daemon_started(repo, true)
+        daemon_support::ensure_daemon_started(repo, daemon_support::BackgroundMode::Install)
             .map_err(|e| step_err(5, "第一轮同步", e))?;
         true
     };

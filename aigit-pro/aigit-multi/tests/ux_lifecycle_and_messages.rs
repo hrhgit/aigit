@@ -190,8 +190,15 @@ fn foreground_run_prints_startup_line_and_second_run_reports_pid_exit_zero() {
     });
     let pid = a.daemon_pid().unwrap();
 
-    // 已有常驻在跑时再跑 aigit multi run：在 stderr 说出 PID 并退出 0。
-    let second = a.multi(&["run"]);
+    // 旧常驻发起的主干测试可能继承这些变量。前台 run 仍须报告 PID。
+    let second = a.multi_env(
+        &["run"],
+        &[
+            ("AIGIT_MULTI_BACKGROUND", "1"),
+            ("AIGIT_MULTI_FROM_EVENT", "1"),
+            ("AIGIT_MULTI_AFTER_INSTALL", "1"),
+        ],
+    );
     assert_eq!(second.code, 0, "{} {}", second.out, second.err);
     assert!(
         second
