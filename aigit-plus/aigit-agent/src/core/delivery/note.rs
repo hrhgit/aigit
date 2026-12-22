@@ -3,9 +3,10 @@
 //! for who receives them and when they are done.
 //!
 //! A note can hang on files (`paths`) or name explicit recipients (`to`). A
-//! path-bound note is delivered when an actor reads or changes one of those
-//! files (`delivery/hook.rs`). A note to act on (`todo`) is handed over at the
-//! recipient's turn boundary (`turn.rs`).
+//! path-bound note is delivered when an actor changes one of those files
+//! (`delivery/hook.rs`); reading only clears notes marked `read_clears`. A note
+//! to act on (`todo`) is handed over at the recipient's turn boundary
+//! (`turn.rs`).
 //! A note with no files can only be a todo (`tell` refuses plain notes without files).
 
 use super::receipt::Pending;
@@ -140,6 +141,10 @@ pub struct Note {
     /// from a file writer.
     #[serde(default, skip_serializing_if = "is_accessor")]
     pub to: RecipientSpec,
+    /// Historical owner metadata retained for state and JSON compatibility.
+    /// Delivery uses `to` and never consults this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub text: String,
     pub since: u64,
     /// Files it has been delivered at. Kept for path rendering and the
@@ -234,6 +239,12 @@ impl Note {
         S: Into<String>,
     {
         self.to = RecipientSpec::ids(ids);
+        if self.owner.is_none()
+            && let RecipientSpec::Ids { ids } = &self.to
+            && ids.len() == 1
+        {
+            self.owner = ids.first().cloned();
+        }
     }
 
     pub fn for_accessor(&mut self) {
@@ -416,6 +427,25 @@ pub fn agent_of(event: &HookEvent) -> String {
     }
 }
 
+fn legacy_owner_from_state(state: &DirState, paths: &[String]) -> Option<String> {
+    state.owner_of(paths).or_else(|| {
+        let mut owners: Vec<String> = state
+            .session
+            .last_files
+            .iter()
+            .filter(|(_, files)| {
+                files
+                    .iter()
+                    .any(|file| paths.iter().any(|path| path_matches(file, path)))
+            })
+            .map(|(agent, _)| agent.clone())
+            .collect();
+        owners.sort();
+        owners.dedup();
+        owners.into_iter().next()
+    })
+}
+
 impl DirState {
     pub fn note(&self, from: &str, key: &str) -> Option<&Note> {
         self.find(from, key).map(|i| &self.inbox.notes[i])
@@ -463,6 +493,12 @@ impl DirState {
                 note.to = to;
             }
             super::select::inherit_replaced_triggers(&mut note, o);
+        }
+        if note.owner.is_none()
+            && matches!(&note.to, RecipientSpec::Accessor)
+            && !note.paths.is_empty()
+        {
+            note.owner = legacy_owner_from_state(self, &note.paths);
         }
         // A note's recipient is supplied by its sender. The next read or write
         // only triggers delivery and never claims ownership of the note.

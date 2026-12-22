@@ -333,13 +333,13 @@ fn say_visitor_respects_live_receipt_and_ignores_stale_session_gen() {
     };
     // Control: live receipt in the current session_gen suppresses duplicate visitor delivery.
     assert_eq!(
-        say_visitor(&s, ctx, &["f.txt".into()], Wait::default),
+        say_visitor(&mut s, MAIN, ctx, &["f.txt".into()], Wait::default),
         Reply::Nothing
     );
 
     // After session_gen moves on, the stale receipt cannot confirm and does not block visitor delivery.
     s.session.session_gen = 2;
-    let got = say_visitor(&s, ctx, &["f.txt".into()], Wait::default);
+    let got = say_visitor(&mut s, MAIN, ctx, &["f.txt".into()], Wait::default);
     assert!(
         matches!(&got, Reply::Context { text } if text.contains("注意 f")),
         "stale session_gen receipt must not block visitor delivery: {got:?}"

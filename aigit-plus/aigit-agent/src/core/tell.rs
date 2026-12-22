@@ -105,7 +105,10 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
             ("--checking", None) => checking = true,
             // `tell` always prints JSON.
             ("--json", None) => {}
-            ("--key" | "--text" | "--path" | "--paths-from" | "--to" | "--version" | "--main", _) => {
+            (
+                "--key" | "--text" | "--path" | "--paths-from" | "--to" | "--version" | "--main",
+                _,
+            ) => {
                 let value = match inline {
                     Some(value) => value.to_string(),
                     None => iter.next().cloned().ok_or_else(|| {
@@ -416,7 +419,13 @@ mod tests {
     #[test]
     fn explicit_recipients_keep_unknown_addresses_and_allow_multiple_targets() {
         let parsed = parse_tell_args(&args(&[
-            "--key", "k", "--text", "hello", "--to", "ended-session", "--to=worker-2",
+            "--key",
+            "k",
+            "--text",
+            "hello",
+            "--to",
+            "ended-session",
+            "--to=worker-2",
         ]))
         .expect("explicit addresses are accepted without a registry lookup");
         assert_eq!(parsed.to, ["ended-session", "worker-2"]);
@@ -424,8 +433,7 @@ mod tests {
 
     #[test]
     fn explicit_recipients_only_apply_when_saying_a_note() {
-        assert!(parse_tell_args(&args(&["--key", "k", "--clear", "--to", "a"]))
-            .is_err());
+        assert!(parse_tell_args(&args(&["--key", "k", "--clear", "--to", "a"])).is_err());
     }
 }
 

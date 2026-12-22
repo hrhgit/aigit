@@ -18,3 +18,6 @@ pub(in crate::core) mod wake;
 
 #[cfg(test)]
 mod deliver_tests;
+
+#[cfg(test)]
+mod protocol_tests;

@@ -9,7 +9,7 @@ use super::note::{CORE, Note, agent_of};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
-    Audience, add_note, collect_due_mentioned, compose, is_active, is_deliverable,
+    Audience, add_note, collect_due_mentioned, is_active, is_deliverable,
     matching_untold_paths, record_path_trigger,
 };
 use crate::contract::{HookEvent, HostBinding, Moment, Reply, ReplyCapabilities};
@@ -24,8 +24,8 @@ use crate::core::texts::Message;
 use std::path::Path;
 
 /// At a moment that can carry words (after a tool, before a model call, at
-/// the start of a turn): the words `agent` hears whose files `changed`
-/// touched, and those due. When the host cannot carry words at this moment,
+/// the start of a turn): the words `agent` hears whose files changed, and
+/// those due. When the host cannot carry words at this moment,
 /// or a word waits for its teller to confirm it (`premise.rs`), the touched
 /// files wait as due. `wait` is evaluated lazily only when a word actually
 /// awaits confirmation (M-08).
@@ -100,7 +100,7 @@ pub(in crate::core) fn say_read<'t>(
             continue;
         }
         if peer::is_peer_note(w) {
-            collect_peer_hit(state, i, &touched, can, in_flight, &mut peer_hits);
+            collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
             continue;
         }
         deliver_path_note(
@@ -118,7 +118,7 @@ pub(in crate::core) fn say_read<'t>(
             &mut message,
         );
     }
-    flush_peer_hits(state, &peer_hits, carry.ticket, at, &mut message);
+    flush_peer_hits(state, &peer_hits, carry.ticket, agent, at, &mut message);
     state.tidy();
     if message.is_empty() {
         Reply::Nothing
@@ -186,6 +186,9 @@ fn deliver_path_note(
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
+    if state.inbox.notes[i].owner.is_none() {
+        state.inbox.notes[i].owner = Some(agent.to_string());
+    }
     if !carry.replies.context {
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
@@ -220,7 +223,7 @@ fn collect_peer_hit(
     if !carry {
         return;
     }
-    let mentioned = collect_due_mentioned(w);
+    let mentioned = w.paths.clone();
     if !mentioned.is_empty() {
         peer_hits.push((i, mentioned));
     }
@@ -230,6 +233,7 @@ fn flush_peer_hits(
     state: &mut DirState,
     peer_hits: &[(usize, Vec<String>)],
     ticket: Option<&Ticket>,
+    agent: &str,
     at: u64,
     message: &mut Message,
 ) {
@@ -242,33 +246,34 @@ fn flush_peer_hits(
             break;
         }
         for idx in group.note_indices {
-            state.mark_said(idx, ticket, &group.files, false, at, None);
+            let paths = state.inbox.notes[idx].paths.clone();
+            state.mark_said(idx, ticket, &paths, true, at, Some(agent));
         }
     }
 }
 
-/// Read-only delivery for a visitor cross-directory write: report active
-/// notes directly hung on `changed` files when the host can carry `Context`,
-/// without mutating target-directory session, `told`, `said`, `due`, or `owner`.
+/// Deliver notes directly hung on files read or changed by a visitor, while
+/// honoring the note's address and recording that recipient's read.
 pub(in crate::core) fn say_visitor(
-    state: &DirState,
+    state: &mut DirState,
+    agent: &str,
     replies: ReplyCapabilities,
-    changed: &[String],
+    touched: &[String],
     mut wait: impl FnMut() -> Wait,
 ) -> Reply {
-    if changed.is_empty() || !replies.context {
+    if touched.is_empty() || !replies.context {
         return Reply::Nothing;
     }
     let at = now();
     let workdir = Path::new(&state.dir);
     let check_exists = workdir.is_dir();
-    let mut matched: Vec<(&Note, Vec<String>, &'static str)> = Vec::new();
+    let mut matched: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for (idx, w) in state.inbox.notes.iter().enumerate() {
-        if w.read_clears || !is_deliverable(state, w, at) {
+        if !w.to.matches(agent) || w.was_read_by(agent) || !is_deliverable(state, w, at) {
             continue;
         }
-        let mut hit = matching_untold_paths(w, changed);
+        let mut hit = matching_untold_paths(w, touched);
         if w.prunes_missing_paths() && check_exists {
             hit.retain(|target| std::fs::symlink_metadata(workdir.join(target)).is_ok());
         }
@@ -279,20 +284,30 @@ pub(in crate::core) fn say_visitor(
             continue;
         };
         if peer::is_peer_note(w) {
-            peer_hits.push((idx, hit));
+            peer_hits.push((idx, w.paths.clone()));
         } else {
-            matched.push((w, hit, suffix));
+            matched.push((idx, w.paths.clone(), suffix));
         }
     }
-    let mut message = compose(
-        matched
-            .iter()
-            .map(|(w, files, suffix)| (*w, files.as_slice(), *suffix)),
-    );
+    let mut message = Message::default();
+    let mut delivered = Vec::new();
+    for (idx, paths, suffix) in matched {
+        if add_note(&mut message, &state.inbox.notes[idx], &paths, suffix) {
+            delivered.push((idx, paths));
+        } else {
+            break;
+        }
+    }
     for group in peer::group_peer_hits(&state.dir, &state.inbox.notes, &peer_hits) {
         if !message.add(false, false, &group.text) {
             break;
         }
+        for idx in group.note_indices {
+            delivered.push((idx, state.inbox.notes[idx].paths.clone()));
+        }
+    }
+    for (idx, paths) in delivered {
+        state.mark_said(idx, None, &paths, true, at, Some(agent));
     }
     if message.is_empty() {
         Reply::Nothing
@@ -303,8 +318,9 @@ pub(in crate::core) fn say_visitor(
     }
 }
 
-/// The target lock has been released. A visitor never consumes the target's
-/// notes. Its own main-checkout warnings belong to the originating session.
+/// The target lock has been released. Main-checkout warnings belong to the
+/// originating session. Notes delivered from the target directory were
+/// already marked read by their addressed visitor.
 pub(in crate::core) fn deliver_notes(
     call: &Call,
     reply: Reply,

@@ -8,7 +8,7 @@
 use super::alarms;
 use super::caught_up;
 use super::config::Config;
-use super::delivery::note::CORE;
+use super::delivery::note::{CORE, Note, RecipientSpec, path_matches};
 use super::delivery::refresh;
 use super::footprint::{self, Footprint};
 use super::hold;
@@ -249,8 +249,40 @@ struct Undelivered {
     top: Vec<Value>,
 }
 
-/// Undelivered notes, the core's and other plugins', with whose they are
-/// (`owner`: `null` nobody's yet, `""` the main agent, else a subagent).
+/// Preserve the historical `owner` status field while routing uses `to`.
+/// Accessor notes report the writer remembered for their paths, and a single
+/// explicit recipient maps directly. This is display metadata only and never
+/// changes who may receive a note.
+fn legacy_owner(state: &DirState, note: &Note) -> Option<String> {
+    if note.owner.is_some() {
+        return note.owner.clone();
+    }
+    match &note.to {
+        RecipientSpec::Ids { ids } if ids.len() == 1 => ids.first().cloned(),
+        RecipientSpec::Accessor if !note.paths.is_empty() => {
+            state.owner_of(&note.paths).or_else(|| {
+                let mut owners: Vec<String> = state
+                    .session
+                    .last_files
+                    .iter()
+                    .filter(|(_, files)| {
+                        files
+                            .iter()
+                            .any(|file| note.paths.iter().any(|path| path_matches(file, path)))
+                    })
+                    .map(|(agent, _)| agent.clone())
+                    .collect();
+                owners.sort();
+                owners.dedup();
+                owners.into_iter().next()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Undelivered notes, the core's and other plugins'. `owner` is retained as
+/// legacy display metadata alongside the new `to` recipient description.
 /// `reason` is `unconfirmed` while notes wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
 /// else `waiting`. Emitted under the fixed JSON key `"held"`.
@@ -315,6 +347,7 @@ fn undelivered(
             "reason": reason,
             "since": note.since,
             "from": note.from,
+            "owner": legacy_owner(s, note),
             "to": note.to,
             "version": note.version(),
             "main": note.main(),

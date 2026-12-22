@@ -344,10 +344,7 @@ pub(super) fn wait_confirmed(
             .notes
             .iter()
             .filter(|w| {
-                w.todo
-                    && !w.finished()
-                    && mine(w)
-                    && locked.state.is_unconfirmed(w, wait, at)
+                w.todo && !w.finished() && mine(w) && locked.state.is_unconfirmed(w, wait, at)
             })
             .map(|w| (w.from.clone(), w.key.clone()))
             .collect();
@@ -372,14 +369,8 @@ pub(super) fn wait_confirmed(
             let cur_stamp = file_stamp(&state_path);
             if cur_stamp != last_stamp {
                 last_stamp = cur_stamp;
-                let status = probe_watched_items(
-                    &state_path,
-                    &watched,
-                    wait,
-                    now(),
-                    snap_session,
-                    snap_seq,
-                );
+                let status =
+                    probe_watched_items(&state_path, &watched, wait, now(), snap_session, snap_seq);
                 match status {
                     Some(ProbeStatus::StillWaiting) => {
                         step = Duration::from_millis(50);

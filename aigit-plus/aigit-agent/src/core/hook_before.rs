@@ -278,7 +278,8 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
         conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
         record::observe(state, snap, snap.head.clone());
     }
-    delivery::hook::say_visitor(state, call.replies, &step.files, || {
+    let agent = agent_of(call.event);
+    delivery::hook::say_visitor(state, &agent, call.replies, &step.files, || {
         Config::load_for(&call.place).wait
     })
 }

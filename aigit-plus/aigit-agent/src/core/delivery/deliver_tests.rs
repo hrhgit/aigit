@@ -101,7 +101,13 @@ fn per_file_note_names_only_touched_and_due_files() {
 #[test]
 fn multi_recipient_note_is_read_once_by_each_address() {
     let mut s = DirState::fresh("/w");
-    let mut note = Note::new(TELL, "multi", false, vec!["src/lib.rs".into()], "请看这处".into());
+    let mut note = Note::new(
+        TELL,
+        "multi",
+        false,
+        vec!["src/lib.rs".into()],
+        "请看这处".into(),
+    );
     note.to_ids(["ended-agent", "worker-2"]);
     s.put(note, false);
 
@@ -167,14 +173,7 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
         Reply::Nothing
     );
     // Editing a.rs afterwards says only the unrelated note, not caught-up.
-    let got = text(say(
-        &mut s,
-        loud,
-        &event(),
-        MAIN,
-        &read_a,
-        Wait::default,
-    ));
+    let got = text(say(&mut s, loud, &event(), MAIN, &read_a, Wait::default));
     assert_eq!(got, "（aigit 附注）别的");
     // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the note.
     let got = text(say(
@@ -577,7 +576,7 @@ fn say_visitor_checks_premise_lazily_only_on_matching_files() {
 
     let mut wait_calls = 0usize;
     assert_eq!(
-        say_visitor(&s, caps(true), &["unrelated.rs".into()], || {
+        say_visitor(&mut s, MAIN, caps(true), &["unrelated.rs".into()], || {
             wait_calls += 1;
             Wait {
                 confirm: 60,
@@ -593,7 +592,7 @@ fn say_visitor_checks_premise_lazily_only_on_matching_files() {
 
     // Matching file while unconfirmed waits; with zero wait delivers with stale suffix.
     assert_eq!(
-        say_visitor(&s, caps(true), &["a.rs".into()], || {
+        say_visitor(&mut s, MAIN, caps(true), &["a.rs".into()], || {
             wait_calls += 1;
             Wait {
                 confirm: 60,
@@ -603,7 +602,13 @@ fn say_visitor_checks_premise_lazily_only_on_matching_files() {
         Reply::Nothing
     );
     assert_eq!(wait_calls, 1);
-    let got = text(say_visitor(&s, caps(true), &["a.rs".into()], Wait::default));
+    let got = text(say_visitor(
+        &mut s,
+        MAIN,
+        caps(true),
+        &["a.rs".into()],
+        Wait::default,
+    ));
     assert!(
         got.contains("注意 a") && got.contains(texts::MAYBE_STALE_MAIN),
         "{got}"

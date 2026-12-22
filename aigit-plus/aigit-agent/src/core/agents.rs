@@ -261,7 +261,10 @@ impl DirState {
     pub fn actor_role(&self, event: &HookEvent, at: u64) -> ActorRole {
         let _ = at;
         let agent = super::delivery::note::agent_of(event);
-        ActorRole::Lead { id: agent, is_subagent: event.subagent.is_some() }
+        ActorRole::Lead {
+            id: agent,
+            is_subagent: event.subagent.is_some(),
+        }
     }
 
     /// Kept as a no-op compatibility hook. Session cleanup never transfers
@@ -272,8 +275,7 @@ impl DirState {
 
     /// Child-session completion is owned by the host and is not a directory
     /// routing event.
-    pub fn end_subagents(&mut self) {
-    }
+    pub fn end_subagents(&mut self) {}
 
     /// Drop one-step-late windows and unattached one-shot core notes when a
     /// turn or session ends.

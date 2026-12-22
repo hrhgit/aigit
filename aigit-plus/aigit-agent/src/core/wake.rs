@@ -270,14 +270,12 @@ fn run_wake_pass(
         return Ok(PassOutcome::Done(locked));
     };
     let at = now();
-    let Some((picked_idx, text)) =
-        delivery_wake::pick_todos(
-            &locked.state,
-            |note| note.to.matches(MAIN) && !note.was_read_by(MAIN),
-            config.wait,
-            at,
-        )
-    else {
+    let Some((picked_idx, text)) = delivery_wake::pick_todos(
+        &locked.state,
+        |note| note.to.matches(MAIN) && !note.was_read_by(MAIN),
+        config.wait,
+        at,
+    ) else {
         let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
         if locked.state.inbox.wake_dirty || newly_stirred {
             return Ok(PassOutcome::Continue(locked));

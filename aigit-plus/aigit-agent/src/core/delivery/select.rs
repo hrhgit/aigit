@@ -76,9 +76,11 @@ pub(super) fn record_path_trigger(state: &mut DirState, i: usize, changed: &[Str
 /// deterministic rendering.
 pub(super) fn collect_due_mentioned(note: &Note) -> Vec<String> {
     let mut mentioned = Vec::new();
-    for p in &note.due {
-        if (note.has_explicit_recipients() || !note.told.contains(p)) && !mentioned.contains(p) {
-            mentioned.push(p.clone());
+    for path in &note.due {
+        if (note.has_explicit_recipients() || !note.told.contains(path))
+            && !mentioned.contains(path)
+        {
+            mentioned.push(path.clone());
         }
     }
     mentioned.sort();
@@ -132,19 +134,6 @@ pub(super) fn add_note(
     let mut text = note.text_for(changed);
     text.push_str(suffix);
     message.add(note.todo, note.from == TELL, &text)
-}
-
-/// Render several notes into one message: todos first, then plain notes.
-pub(super) fn compose<'a>(
-    notes: impl IntoIterator<Item = (&'a Note, &'a [String], &'static str)>,
-) -> Message {
-    let mut message = Message::default();
-    for (note, changed, suffix) in notes {
-        if !add_note(&mut message, note, changed, suffix) {
-            break;
-        }
-    }
-    message
 }
 
 /// Pick undelivered todos owned by `mine` that are deliverable and whose

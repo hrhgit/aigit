@@ -62,10 +62,7 @@ pub(in crate::core) fn mark_due_next_turn(
     for i in 0..state.inbox.notes.len() {
         let mark = {
             let w = &state.inbox.notes[i];
-            w.todo
-                && !w.finished()
-                && !landing::is_suppressed_by_main_conflict(state, w)
-                && mine(w)
+            w.todo && !w.finished() && !landing::is_suppressed_by_main_conflict(state, w) && mine(w)
         };
         if mark {
             state.inbox.notes[i].due_next_turn = true;
