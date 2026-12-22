@@ -245,7 +245,7 @@ fn assert_claude_uninstall_preserves_user_content(lab: &LifecycleLab, wt_user: &
     assert!(lab.exclude_text().starts_with(USER_EXCLUDE_HEADER));
     assert!(lab.is_ignored(wt_user, CLAUDE_CFG));
 
-    // 卸载幂等重跑 + 卸载后实跑 prune --expire now 仍保留含用户内容的 wt-user。
+    // 卸载幂等重跑 + 卸载后实跑 prune 仍保留含用户内容的 wt-user。
     let rm_again = lab.setup(&["--remove"]);
     assert_eq!(rm_again.code, 0, "{} {}", rm_again.out, rm_again.err);
     assert_eq!(rm_again.json["changed"], false, "{}", rm_again.out);
@@ -277,7 +277,7 @@ fn claude_project_install_dry_run_rerun_user_settings_prune_and_uninstall() {
     assert_claude_dry_run_readonly(&lab, &dirs);
     assert_claude_installed_and_idempotent(&lab, &dirs, &wt_clean);
 
-    // 2. 在 wt-user 手加用户设置：预演与实跑 prune --expire now 回收 wt-clean、保留 wt-user。
+    // 2. 在 wt-user 手加用户设置：预演与实跑 prune 回收 wt-clean、保留 wt-user。
     let mixed = concat!(
         "{\"enabledPlugins\":{\"aigit-agent@aigit\":true,\"other@mkt\":true},",
         "\"permissions\":{\"allow\":[\"Bash(ls)\"]},\"model\":\"user-claude\"}\n"
