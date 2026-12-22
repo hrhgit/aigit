@@ -40,9 +40,26 @@ fn machines_share_board_values_and_direct_messages() {
 
     let write = assert_ok(&max(sender, &["board", "write", "plan", "shared-v1"]));
     assert_eq!(write["key"], "plan");
+    let first_id = write["change"]["id"].as_str().unwrap().to_string();
+    assert_eq!(write["change"]["parents"].as_array().unwrap().len(), 0);
+    let write_again = assert_ok(&max(sender, &["board", "write", "plan", "shared-v2"]));
+    assert_eq!(write_again["change"]["parents"][0], first_id);
     let read = assert_ok(&max(receiver, &["board", "read", "plan"]));
-    assert_eq!(read["value"], "shared-v1");
+    assert_eq!(read["value"], "shared-v2");
     assert_eq!(read["fresh"], true);
+    let history = assert_ok(&max(receiver, &["board", "log", "plan"]));
+    assert_eq!(history["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(history["changes"][0]["value"], "shared-v2");
+    let past = assert_ok(&max(receiver, &["board", "at", &first_id]));
+    assert_eq!(past["board"]["plan"], "shared-v1");
+
+    let restored = assert_ok(&max(receiver, &["board", "restore", &first_id]));
+    assert_eq!(restored["restored"], first_id);
+    assert_ne!(restored["change"]["id"], first_id);
+    let current = assert_ok(&max(receiver, &["board", "read", "plan"]));
+    assert_eq!(current["value"], "shared-v1");
+    let full_history = assert_ok(&max(receiver, &["board", "log"]));
+    assert_eq!(full_history["changes"].as_array().unwrap().len(), 3);
 
     let recipient = receiver.machine_id();
     let sent = assert_ok(&max(

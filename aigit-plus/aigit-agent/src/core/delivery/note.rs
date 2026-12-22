@@ -27,7 +27,7 @@ pub fn path_matches(file: &str, target: &str) -> bool {
 }
 pub const CORE: &str = "aigit-agent";
 pub const TELL: &str = "tell";
-/// The main agent, as an owner or as the agent behind a call.
+/// The shared identity used when a host does not provide a separate actor id.
 pub const MAIN: &str = "";
 /// A subagent the host gave no id for.
 pub const UNNAMED: &str = "?";
@@ -84,6 +84,47 @@ pub struct PerFile {
     pub hunks: BTreeMap<String, Vec<FileHunk>>,
 }
 
+/// Who receives a note. This is a routing choice, not an ownership or
+/// hierarchy relation. `Accessor` lets the actor that touches an attached
+/// path receive the note. `Ids` keeps the exact addresses supplied by the
+/// sender, including addresses that are currently offline or ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RecipientSpec {
+    #[default]
+    Accessor,
+    Ids {
+        ids: Vec<String>,
+    },
+}
+
+fn is_accessor(to: &RecipientSpec) -> bool {
+    matches!(to, RecipientSpec::Accessor)
+}
+
+impl RecipientSpec {
+    pub fn ids<I, S>(ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut unique = Vec::new();
+        for id in ids.into_iter().map(Into::into) {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        Self::Ids { ids: unique }
+    }
+
+    pub fn matches(&self, agent: &str) -> bool {
+        match self {
+            Self::Accessor => true,
+            Self::Ids { ids } => ids.iter().any(|id| id == agent),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Note {
@@ -96,10 +137,11 @@ pub struct Note {
     /// The files it hangs on (relative to the workdir, deduplicated).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    /// Whose it is: `None` while nobody has changed its files (the first
-    /// agent that does claims it), `""` the main agent, else a subagent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
+    /// Explicit recipients or the actor that accesses an attached path.
+    /// This never changes because a file was edited and is never inferred
+    /// from a file writer.
+    #[serde(default, skip_serializing_if = "is_accessor")]
+    pub to: RecipientSpec,
     pub text: String,
     pub since: u64,
     /// Files it has been delivered at.
@@ -181,6 +223,18 @@ impl Note {
             keep: from == TELL,
             ..Note::default()
         }
+    }
+
+    pub fn to_ids<I, S>(&mut self, ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.to = RecipientSpec::ids(ids);
+    }
+
+    pub fn for_accessor(&mut self) {
+        self.to = RecipientSpec::Accessor;
     }
 
     pub fn premise_mut(&mut self) -> &mut Premise {
@@ -330,17 +384,14 @@ impl Note {
     }
 }
 
-/// The agent behind a call: `""` for the main agent.
+/// The actor behind a call. A child without its own id shares the current
+/// session identity, represented by `MAIN`, so it can still receive notes and
+/// participate in file access without creating a hierarchy entry.
 pub fn agent_of(event: &HookEvent) -> String {
     match &event.subagent {
         None => MAIN.into(),
         Some(sub) => sub.id.clone().unwrap_or_else(|| UNNAMED.into()),
     }
-}
-
-/// Words the main agent owns or that nobody owns yet.
-pub fn mains(owner: Option<&str>) -> bool {
-    owner.is_none_or(|o| o == MAIN)
 }
 
 impl DirState {
@@ -379,15 +430,12 @@ impl DirState {
                 note.since = o.since;
                 note.told = keep_in(&o.told, &note.paths);
                 note.said = o.said;
-                note.owner = o.owner.clone();
+                note.to = o.to.clone();
             }
             super::select::inherit_replaced_triggers(&mut note, o);
         }
-        if note.owner.is_none() {
-            note.owner = self.owner_of(&note.paths);
-        }
-        // Changed by the step just before by this note's owner (or any agent if
-        // unowned): delivered at the next step.
+        // A note's recipient is supplied by its sender. The next read or write
+        // only triggers delivery and never claims ownership of the note.
         self.apply_last_files_due(&mut note);
         if self.session.ended.is_some() && !note.todo && !reverted::is_note(&note) {
             if note.from == CORE {

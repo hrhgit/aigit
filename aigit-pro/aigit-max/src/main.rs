@@ -44,10 +44,39 @@ enum Command {
 
 #[derive(Subcommand)]
 enum BoardCommand {
-    Read { key: String },
+    Read {
+        key: String,
+    },
     List,
-    Write { key: String, value: String },
-    Delete { key: String },
+    Write {
+        key: String,
+        value: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Delete {
+        key: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// 查看完整历史或某个键的历史
+    Log {
+        key: Option<String>,
+    },
+    /// 查看一次历史更新
+    Show {
+        id: String,
+    },
+    /// 查看指定历史版本时的整个黑板
+    At {
+        id: String,
+    },
+    /// 把某次更新写成新的当前更新
+    Restore {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -178,17 +207,25 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             }
             cli.global.say(report, text);
         }
-        BoardCommand::Write { key, value } => {
+        BoardCommand::Write { key, value, note } => {
             if key.is_empty() {
                 return err("argument", "黑板键不能为空");
             }
-            let clock = store::update(git, &mut |state| {
-                state.set(&local_machine, key.clone(), value.clone());
-                Ok(state.clock)
+            let agent = std::env::var("AIGIT_AGENT").ok();
+            let note = note.clone().unwrap_or_else(|| format!("set {key}"));
+            let change = store::update(git, &mut |state| {
+                Ok(state.write_board(
+                    &local_machine,
+                    agent.clone(),
+                    key.clone(),
+                    Some(value.clone()),
+                    note.clone(),
+                    aigit_plugin_kit::now(),
+                ))
             })?;
             let sync_after = sync_once(&cli.global.start()?).err();
             let effective_value = store::read(git)?.board_value(key).map(str::to_string);
-            let report = json!({"ok":true,"key":key,"value":value,"effective_value":effective_value,"clock":clock,"sync_after":sync_after.clone()});
+            let report = json!({"ok":true,"change":change,"key":key,"value":value,"effective_value":effective_value,"sync_after":sync_after.clone()});
             let mut text = if effective_value.as_deref() == Some(value.as_str()) {
                 format!("已写入黑板键 {key}")
             } else {
@@ -199,14 +236,22 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             }
             cli.global.say(report, text);
         }
-        BoardCommand::Delete { key } => {
-            let clock = store::update(git, &mut |state| {
-                state.delete(&local_machine, key.clone());
-                Ok(state.clock)
+        BoardCommand::Delete { key, note } => {
+            let agent = std::env::var("AIGIT_AGENT").ok();
+            let note = note.clone().unwrap_or_else(|| format!("delete {key}"));
+            let change = store::update(git, &mut |state| {
+                Ok(state.write_board(
+                    &local_machine,
+                    agent.clone(),
+                    key.clone(),
+                    None,
+                    note.clone(),
+                    aigit_plugin_kit::now(),
+                ))
             })?;
             let sync_after = sync_once(&cli.global.start()?).err();
             let deleted = store::read(git)?.board_value(key).is_none();
-            let report = json!({"ok":true,"key":key,"deleted":deleted,"clock":clock,"sync_after":sync_after.clone()});
+            let report = json!({"ok":true,"change":change,"key":key,"deleted":deleted,"sync_after":sync_after.clone()});
             let mut text = if deleted {
                 format!("已删除黑板键 {key}")
             } else {
@@ -215,6 +260,73 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
             if let Some(error) = sync_after {
                 text.push_str(&format!("，同步未完成：{error}"));
             }
+            cli.global.say(report, text);
+        }
+        BoardCommand::Log { key } => {
+            let sync_error = sync_once(&cli.global.start()?).err();
+            let state = store::read(git)?;
+            let changes = state.board_log(key.as_deref());
+            let mut text = format!("黑板历史有 {} 条记录", changes.len());
+            if let Some(error) = &sync_error {
+                text.push_str(&format!("，当前结果可能不是最新的：{error}"));
+            }
+            cli.global.say(
+                json!({"ok":true,"changes":changes,"fresh":sync_error.is_none(),"sync_error":sync_error.clone()}),
+                text,
+            );
+        }
+        BoardCommand::Show { id } => {
+            let state = store::read(git)?;
+            let change = state
+                .board_change(id)
+                .ok_or_else(|| aigit_plugin_kit::Error::new("not_found", "黑板历史版本不存在"))?;
+            cli.global.say(
+                json!({"ok":true,"change":change}),
+                format!(
+                    "{} {} = {} ({})",
+                    change.id,
+                    change.key,
+                    change.value.as_deref().unwrap_or("（已删除）"),
+                    change.note
+                ),
+            );
+        }
+        BoardCommand::At { id } => {
+            let state = store::read(git)?;
+            let board = state
+                .board_at(id)
+                .map_err(|message| aigit_plugin_kit::Error::new("not_found", message))?;
+            cli.global.say(
+                json!({"ok":true,"at":id,"board":board}),
+                format!("历史版本 {id} 有 {} 个键", board.len()),
+            );
+        }
+        BoardCommand::Restore { id, note } => {
+            let state = store::read(git)?;
+            let target = state
+                .board_change(id)
+                .cloned()
+                .ok_or_else(|| aigit_plugin_kit::Error::new("not_found", "黑板历史版本不存在"))?;
+            let agent = std::env::var("AIGIT_AGENT").ok();
+            let note = note
+                .clone()
+                .unwrap_or_else(|| format!("restore {}", target.id));
+            let change = store::update(git, &mut |state| {
+                Ok(state.write_board(
+                    &local_machine,
+                    agent.clone(),
+                    target.key.clone(),
+                    target.value.clone(),
+                    note.clone(),
+                    aigit_plugin_kit::now(),
+                ))
+            })?;
+            let sync_after = sync_once(&cli.global.start()?).err();
+            let report = json!({"ok":true,"restored":target.id,"change":change,"sync_after":sync_after.clone()});
+            let text = sync_after.map_or_else(
+                || format!("已恢复 {} 的值，新记录为 {}", target.key, change.id),
+                |error| format!("已保存恢复记录 {}，尚未同步：{error}", change.id),
+            );
             cli.global.say(report, text);
         }
     }

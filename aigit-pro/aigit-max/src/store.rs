@@ -1,4 +1,5 @@
 //! 本机共享状态与 Git 事实引用的读写。
+use aigit_max_kit::FORMAT;
 use aigit_max_kit::SharedState;
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git};
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ fn read_file(git: &Git) -> Result<SharedState> {
         }
         Err(error) => return Err(Error::new("io", error.to_string())),
     };
-    let state: SharedState = serde_json::from_slice(&bytes)?;
+    let state = decode_state(&bytes)?;
     state
         .validate()
         .map_err(|message| Error::new("format", message))?;
@@ -51,7 +52,7 @@ pub fn merge_sources(git: &Git, sources: &[(String, String)]) -> Result<usize> {
     let blobs = read_source_blobs(git, sources)?;
     let mut merged = 0;
     for blob in blobs {
-        let remote: SharedState = serde_json::from_slice(&blob)?;
+        let remote = decode_state(&blob)?;
         state
             .merge(remote)
             .map_err(|message| Error::new("format", message))?;
@@ -60,6 +61,14 @@ pub fn merge_sources(git: &Git, sources: &[(String, String)]) -> Result<usize> {
     persist(git, &state)?;
     publish(git, &state)?;
     Ok(merged)
+}
+
+fn decode_state(bytes: &[u8]) -> Result<SharedState> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if value["format"].as_u64() != Some(u64::from(FORMAT)) {
+        return err("format", "共享黑板需要格式 2，旧数据已保留但未载入");
+    }
+    serde_json::from_value(value).map_err(|error| Error::new("format", error.to_string()))
 }
 
 fn read_source_blobs(git: &Git, sources: &[(String, String)]) -> Result<Vec<Vec<u8>>> {
@@ -121,7 +130,7 @@ fn valid_oid(oid: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_batch_output;
+    use super::{decode_state, parse_batch_output};
 
     #[test]
     fn batch_reader_uses_object_lengths_instead_of_line_splitting() {
@@ -144,6 +153,13 @@ mod tests {
         let sources = vec![("first".into(), "a".repeat(40))];
         let bytes = format!("{} blob 1\nx\n", "b".repeat(40));
         assert!(parse_batch_output(bytes.as_bytes(), &sources).is_err());
+    }
+
+    #[test]
+    fn old_state_format_is_rejected_without_reading_its_previous_layout() {
+        let error =
+            decode_state(br#"{"format":1,"clock":1,"board":{},"messages":{}}"#).unwrap_err();
+        assert_eq!(error.code, "format");
     }
 }
 

@@ -26,10 +26,19 @@ aigit max setup --remove
 aigit max board write task "检查同步状态"
 aigit max board read task
 aigit max board list
+aigit max board log
+aigit max board log task
+aigit max board show <历史版本号>
+aigit max board at <历史版本号>
+aigit max board restore <历史版本号>
 aigit max board delete task
 ```
 
 黑板是共享键值表。每次写入或删除会推进逻辑序号。并发写同一个键时，所有机器按逻辑序号再按机器号选出同一个值。删除会作为一条记录传播，避免旧值在之后的合并中重新出现。
+
+每次写入和删除都有不可变的历史记录，含编号、作者机器、agent、说明、父版本和内容。`log` 按新到旧列出记录，带键名时只看这个键；`show` 查看一次更新，`at` 查看该版本及其父版本合成的整张黑板。断网期间的更新会保留为并行分支，下次同步后都能在历史里看到，后续更新会同时接在各个分支后面。
+
+`restore` 会把指定历史记录里的键值再写一次，并在新历史记录中指明来源。它不会抹掉后来写入的记录。这样恢复本身也能审阅和再次恢复。
 
 ## 直接消息
 
@@ -52,4 +61,4 @@ aigit max message inbox
 
 `aigit-max-kit` 只保存键值和消息模型、确定性合并规则。`aigit-max` 通过已有的 `multi-facts v1` 接口读写 Git 对象，不知道自建服务器的钩子或 GitHub API。后续增加某种远端方式时，可以复用这份结构，再把服务特有的接入方式留在独立适配插件里。
 
-当前数据格式为 v1。遇到无法解析或不支持的格式会报错并保留原文件。黑板记录和消息不会自动清理。
+当前数据格式为 v2。遇到无法解析或不支持的格式会报错并保留原文件，旧格式不会自动转换。黑板记录和消息不会自动清理。
