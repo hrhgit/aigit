@@ -88,7 +88,7 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
         } else {
             match platform::complete_process_table() {
                 Ok(table) => table,
-                Err(issue) if request_permission => {
+                Err(_issue) if request_permission => {
                     if std::env::var_os("AIGIT_PLATFORM_NO_ADMIN_PROMPT").is_some() {
                         return aigit_plugin_kit::err(
                             "permission_denied",

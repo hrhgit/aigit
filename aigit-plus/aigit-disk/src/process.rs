@@ -27,7 +27,13 @@ pub(crate) fn complete_for_manual_cleanup(repo: &Repo) -> Result<ProcessTable> {
     let value: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| Error::new("process_table", format!("读取平台进程结果失败：{e}")))?;
     if out.code != 0 || value["ok"] != true {
-        let code = value["error"].as_str().unwrap_or("permission_denied");
+        let code = match value["error"].as_str() {
+            Some("unsupported") => "unsupported",
+            Some("permission_denied") => "permission_denied",
+            Some("unavailable") => "unavailable",
+            Some("partial") => "partial",
+            _ => "process_table",
+        };
         let message = value["message"]
             .as_str()
             .filter(|text| !text.is_empty())
