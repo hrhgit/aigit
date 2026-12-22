@@ -70,7 +70,6 @@ pub struct Ticket {
     place: RefCell<Option<(PathBuf, String)>>,
     /// `(from, key)` of every note marked under this ticket.
     marked: RefCell<Vec<(String, String)>>,
-    actor: RefCell<Option<String>>,
 }
 
 impl Ticket {
@@ -86,7 +85,6 @@ impl Ticket {
             pid,
             place: RefCell::new(None),
             marked: RefCell::new(Vec::new()),
-            actor: RefCell::new(None),
         }
     }
 
@@ -94,14 +92,6 @@ impl Ticket {
     pub(in crate::core) fn bind(&self, place: &Place) {
         let dir = place.root.to_string_lossy().into_owned();
         *self.place.borrow_mut() = Some((place.data(), dir));
-    }
-
-    pub(in crate::core) fn set_actor(&self, actor: &str) {
-        *self.actor.borrow_mut() = Some(actor.to_string());
-    }
-
-    pub(super) fn actor(&self) -> Option<String> {
-        self.actor.borrow().clone()
     }
 }
 
@@ -243,13 +233,10 @@ impl DirState {
         mentioned: &[String],
         whole: bool,
         at: u64,
-        recipient: Option<&str>,
+        recipient: &str,
     ) {
-        let recipient = recipient
-            .map(str::to_string)
-            .or_else(|| ticket.and_then(Ticket::actor));
         let Some(ticket) = ticket.filter(|_| self.inbox.notes[i].todo) else {
-            self.inbox.notes[i].apply_delivered_for(mentioned, whole, at, recipient.as_deref());
+            self.inbox.notes[i].apply_delivered_for(mentioned, whole, at, Some(recipient));
             return;
         };
         let session_gen = self.session.session_gen;
@@ -280,7 +267,7 @@ impl DirState {
                     of: fingerprint(w),
                     told: mentioned.to_vec(),
                     whole,
-                    recipient,
+                    recipient: Some(recipient.to_owned()),
                 });
                 let mut marked = ticket.marked.borrow_mut();
                 let who = (w.from.clone(), w.key.clone());
@@ -385,7 +372,6 @@ pub fn decide_bound(
         return Err("事件缺少宿主标识（event.host）".into());
     }
     let ticket = Ticket::new();
-    ticket.set_actor(&super::note::recipient_of(&input.event));
     let reply = hook::decide_with(input, resolvers, &ticket)?;
     let notes = ticket.marked.take();
     let receipt = match ticket.place.take() {

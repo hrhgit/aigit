@@ -279,7 +279,7 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
         record::observe(state, snap, snap.head.clone());
     }
     let recipient = recipient_of(call.event);
-    delivery::hook::say_visitor(state, &recipient, call.replies, &step.files, || {
+    delivery::hook::say_visitor(state, recipient, call.replies, &step.files, || {
         Config::load_for(&call.place).wait
     })
 }

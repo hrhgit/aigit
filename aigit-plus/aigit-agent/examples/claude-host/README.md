@@ -45,17 +45,17 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 git -C "$REPO" config --local aigit-agent.host.claude-code.path "$DEST/aigit-agent-claude-code"
 
 # 2) 未手动配置前：dry-run / check 如实报告缺失，install 拒绝谎报
-aigit -C "$REPO" setup --host claude-code --dry-run --json
-aigit -C "$REPO" setup --host claude-code --check --json
+aigit -C "$REPO" setup --project --host claude-code --dry-run --json
+aigit -C "$REPO" setup --project --host claude-code --check --json
 
 # 3) 按下方参考片段手动写入各工作目录的 .claude/settings.json，再核对接入
-aigit -C "$REPO" setup --host claude-code --json
-aigit -C "$REPO" setup --host claude-code --check --json
+aigit -C "$REPO" setup --project --host claude-code --json
+aigit -C "$REPO" setup --project --host claude-code --check --json
 
-# 4) 升级：原地替换（file_stamp 变化需新 SessionStart）或切到新目录并同步更新配置与登记
+# 4) 升级：同协议原地替换（保留现有会话和未读附注）或切到新目录并同步更新配置与登记
 
 # 5) 卸载：先手动移除两份设置中本插件的条目，再执行 --remove 与撤登记
-aigit -C "$REPO" setup --host claude-code --remove --json
+aigit -C "$REPO" setup --project --host claude-code --remove --json
 git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
 ```
 

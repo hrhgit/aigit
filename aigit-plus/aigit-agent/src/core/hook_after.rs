@@ -155,7 +155,7 @@ pub(super) fn after_tool(
     let reply = deliver_after_tool(
         call,
         state,
-        &recipient,
+        recipient,
         &step.files,
         commit_boundary,
         &reads,

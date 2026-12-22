@@ -36,7 +36,7 @@ fn f22_helper_writer_and_unverified_stop_still_delivers_to_main() {
 
     scene.session_start("a", "s1");
     scene.sub_edit("a", "s1", helper, "f.txt", "one\nh-v1\nthree\n");
-    // Unverified Stop (background_tasks omitted) lands L1 without calling `end_subagents()`.
+    // Unverified Stop (background_tasks omitted) lands L1.
     assert!(scene.stop("a", "s1", None, false).is_null());
     wait_dir_caught_up(&scene, "a");
     let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);

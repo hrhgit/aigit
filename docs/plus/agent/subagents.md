@@ -30,8 +30,8 @@
 
 ## 统一遗忘与淘汰
 
-- **清理**：`end_agent(id)` 清掉该 agent 的临时记录并标记结束（无移交参数）；`forget_agent(id)`
-  清掉临时记录并移除登记项；原有的空操作 `forget_other_agents` / `end_subagents` 已移除。
+- **清理**时，`end_agent(id)` 清掉该 agent 的临时记录并标记结束，`forget_agent(id)`
+  清掉临时记录并移除登记项。
   两者都不改写 `Note.to`、不移交待办、不改记文件作者，也不改写其他 agent 的父级。
   宿主提供的父级和结束信息只作为可选记录，不是通知投递的前提。
 - **表满 512 淘汰**：优先淘汰 `ended == true` 的条目，按 `last_seen` 从旧到新经

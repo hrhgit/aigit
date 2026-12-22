@@ -460,7 +460,7 @@ pub fn agent_of(event: &HookEvent) -> String {
 /// The notification actor identity for a hook event: a subagent with its own
 /// non-empty id uses that id; otherwise the current session id is used when
 /// present, falling back to `MAIN` (`""`) for unnamed sessions.
-pub fn recipient_of(event: &HookEvent) -> String {
+pub fn recipient_of(event: &HookEvent) -> &str {
     event
         .subagent
         .as_ref()
@@ -468,7 +468,6 @@ pub fn recipient_of(event: &HookEvent) -> String {
         .filter(|id| !id.is_empty())
         .or_else(|| event.session.as_deref().filter(|id| !id.is_empty()))
         .unwrap_or(MAIN)
-        .to_string()
 }
 
 /// Whether `event` represents the current session itself (no independent
@@ -505,8 +504,8 @@ impl DirState {
     /// old one still counts for the files both have (the same thing, its
     /// files changed); otherwise the new note starts undelivered.
     ///
-    /// A plain note hung while the session is closed is not kept: nobody would
-    /// read it (the core's is dropped, another plugin's is kept as delivered).
+    /// An explicit address remains valid after session end. Only unaddressed
+    /// plain notes are dropped or counted as delivered when the session is closed.
     /// Returns whether the note waits to be delivered.
     pub fn put(&mut self, mut note: Note, carry: bool) -> bool {
         let at = now();

@@ -123,20 +123,26 @@ fn partial_missing_paths_keep_existing_files_and_drop_deleted_ones() {
         "external tell notes must keep caller-supplied paths: {told}"
     );
 
-    // Editing `g.txt` delivers caught-up only for `g.txt`, never mentioning `f.txt`.
+    // Only caught-up prunes deleted files. The sender's note lists its full group.
     let reply = scene.edit("a", "sa", "g.txt", "a edits g\n");
     let said = Scene::said(&reply);
+    let mut lines = said.lines();
+    let update = lines.next().expect("caught-up for g.txt");
     assert!(
-        said.contains("g.txt") && said.contains("外部插件的附注"),
+        update.contains("g.txt") && !update.contains("f.txt"),
         "{said}"
     );
-    assert!(
-        !said.contains("f.txt"),
-        "must not mention missing f.txt: {said}"
+    assert_eq!(
+        lines.next(),
+        Some("（aigit 转交）外部插件的附注（涉及文件：`f.txt`、`g.txt`）"),
+        "{said}"
     );
+    assert_eq!(lines.next(), None, "{said}");
     let held_after = scene.agent_status("a")["held"].as_array().cloned().unwrap();
     assert!(
-        !held_after.iter().any(|w| w["key"] == "caught-up"),
-        "caught-up must be finished after g.txt is delivered: {held_after:?}"
+        !held_after
+            .iter()
+            .any(|w| w["key"] == "caught-up" || w["key"] == "note-two"),
+        "both notes must be finished after g.txt is delivered: {held_after:?}"
     );
 }

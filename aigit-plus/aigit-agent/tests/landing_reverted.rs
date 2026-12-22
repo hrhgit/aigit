@@ -126,13 +126,20 @@ fn mid_turn_revert_speaks_at_turn_end_listing_reverted_files_only() {
     );
 
     // Subsequent mid-turn tool calls (read and edit on `g.txt`) must NOT interrupt!
-    let read_out = scene.read("a", "s1");
+    let read_out = scene.read_file("a", "s1", "g.txt");
     assert!(Scene::said(&read_out).is_empty(), "{read_out}");
     let edit_g2 = scene.edit("a", "s1", "g.txt", "g-edit-2\n");
     assert!(Scene::said(&edit_g2).is_empty(), "{edit_g2}");
+    let held = undelivered(&scene, "a");
+    let pending: Vec<_> = held.iter().filter(|item| item["todo"] == true).collect();
+    assert_eq!(
+        pending.len(),
+        1,
+        "expected one pending revert todo: {held:?}"
+    );
     assert!(
-        undelivered(&scene, "a").len() == 1,
-        "the event must persist its todo before the next boundary"
+        pending[0]["key"].as_str().unwrap().starts_with("reverted:"),
+        "{held:?}"
     );
 
     // TurnEnd boundary: does NOT silently re-land `f.txt`, blocks Stop to deliver todo listing `f.txt`.

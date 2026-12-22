@@ -436,7 +436,7 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
             state,
             call.carry(),
             call.event,
-            &recipient,
+            recipient,
             &[],
             || Config::load_for(&call.place).wait,
         ));
@@ -448,7 +448,7 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
         return Ok(Reply::Nothing);
     }
     if let Reply::Context { text } =
-        delivery::hook::say(state, call.carry(), call.event, &recipient, &[], || {
+        delivery::hook::say(state, call.carry(), call.event, recipient, &[], || {
             Config::load_for(&call.place).wait
         })
     {

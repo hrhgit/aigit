@@ -5,11 +5,11 @@
 //! The cost of a call does not grow with what is held: one pass over the
 //! notes, no aigit command.
 
-use super::note::{CORE, Note, recipient_of};
+use super::note::{CORE, Note, is_session_self_for, recipient_of};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
-    Audience, add_note, collect_due_mentioned, is_active, is_deliverable, matching_untold_paths,
+    add_note, collect_due_mentioned, is_active, is_deliverable, matching_untold_paths,
     record_path_trigger,
 };
 use crate::contract::{HookEvent, HostBinding, Moment, Reply, ReplyCapabilities};
@@ -61,7 +61,7 @@ pub(in crate::core) fn say_read<'t>(
     let carry: Carry = carry.into();
     let can = carry.replies.context;
     let at = now();
-    let audience = Audience::of(state, event, agent, at);
+    let self_session = is_session_self_for(event, agent);
     let mut touched = changed.to_vec();
     touched.extend(read.iter().cloned());
     touched.extend(read_ranges.iter().map(|(path, _, _)| path.clone()));
@@ -74,7 +74,7 @@ pub(in crate::core) fn say_read<'t>(
         if !is_active(state, w) {
             continue;
         }
-        let Some(settle_as) = audience.recipient_for(w) else {
+        let Some(settle_as) = w.recipient_if_unread(agent, self_session) else {
             continue;
         };
         let in_flight = w.in_flight(state.session.session_gen, at);
@@ -85,7 +85,7 @@ pub(in crate::core) fn say_read<'t>(
         }
         if w.is_unattached_core_note() {
             if !in_flight && can && add_note(&mut message, w, &[], "") {
-                state.mark_said(i, carry.ticket, &[], true, at, Some(settle_as));
+                state.mark_said(i, carry.ticket, &[], true, at, settle_as);
             }
             continue;
         }
@@ -149,7 +149,7 @@ fn deliver_boundary_todo(
         return;
     };
     if add_note(message, &state.inbox.notes[i], &[], suffix) {
-        state.mark_said(i, carry.ticket, &[], true, at, Some(agent));
+        state.mark_said(i, carry.ticket, &[], true, at, agent);
     }
 }
 
@@ -185,8 +185,15 @@ fn deliver_path_note(
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
 ) {
-    let per_file = state.inbox.notes[i].read_clears;
-    let triggered = if per_file { changed } else { touched };
+    let note = &state.inbox.notes[i];
+    let per_file = note.read_clears;
+    // One read queues the entire group. Only a later edit of a related file
+    // can change the version the sender needs to confirm for a queued note.
+    let triggered = if per_file || !note.due.is_empty() {
+        changed
+    } else {
+        touched
+    };
     if !record_path_trigger(state, i, triggered) || in_flight || !carry.replies.context {
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
@@ -205,7 +212,7 @@ fn deliver_path_note(
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
-    state.mark_said(i, carry.ticket, &mentioned, !per_file, at, Some(agent));
+    state.mark_said(i, carry.ticket, &mentioned, !per_file, at, agent);
     apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
 }
 
@@ -254,7 +261,7 @@ fn flush_peer_hits(
                 .cloned()
                 .collect();
             if !paths.is_empty() {
-                state.mark_said(idx, ticket, &paths, false, at, Some(agent));
+                state.mark_said(idx, ticket, &paths, false, at, agent);
             }
         }
     }
@@ -350,10 +357,10 @@ pub(in crate::core) fn deliver_notes(
     let mut message = Message::default();
     call.ticket.bind(origin);
     for text in notes {
-        let i = state.queue_unattached_note(&agent, text.clone());
+        let i = state.queue_unattached_note(agent, text.clone());
         let note = &state.inbox.notes[i];
         if can && is_deliverable(state, note, at) && add_note(&mut message, note, &[], "") {
-            state.mark_said(i, Some(call.ticket), &[], true, at, Some(&agent));
+            state.mark_said(i, Some(call.ticket), &[], true, at, agent);
         }
     }
     if let Err(e) = locked.save(false) {

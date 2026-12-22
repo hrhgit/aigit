@@ -100,7 +100,7 @@ def step_init_and_verify_setup_states(bin_dir: Path, adapter_v1: Path, root: Pat
     repo_before = (repo / ".claude" / "settings.json").read_text(encoding="utf-8")
 
     builtin = run_json([str(bin_dir / "aigit-agent"), "hosts", "--json"], repo, env)
-    check(builtin.get("hosts") == ["agy", "dsh"], f"内置名单异常：{builtin}")
+    check(builtin.get("hosts") == ["claude", "codex", "agy", "dsh"], f"内置名单异常：{builtin}")
 
     aigit = str(bin_dir / "aigit")
     check(run_json([aigit, "-C", str(repo), "setup", "--only", "agent", "--json"], repo, env).get("ok") is True, "初始化 agent 失败")
@@ -110,28 +110,28 @@ def step_init_and_verify_setup_states(bin_dir: Path, adapter_v1: Path, root: Pat
     run(["git", "config", "--local", "aigit-agent.host.claude-code.path", str(adapter_v1)], repo, env)
 
     # 1. Missing state: plan/check report installed=false; install MUST fail; remove succeeds; zero writes.
-    p_miss = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--dry-run", "--json"], repo, env)
+    p_miss = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--dry-run", "--json"], repo, env)
     check(p_miss.get("ok") is True and p_miss.get("changed") is False, f"缺失态 plan 异常：{p_miss}")
-    c_miss = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--check", "--json"], repo, env, ok=False)
+    c_miss = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--check", "--json"], repo, env, ok=False)
     check(c_miss.get("ok") is False and (c_miss.get("hosts") or [{}])[0].get("installed") is False, f"缺失态 check 不应报已接入：{c_miss}")
-    i_miss = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--json"], repo, env, ok=False)
+    i_miss = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--json"], repo, env, ok=False)
     check(i_miss.get("ok") is False, f"缺失态 install 不应谎报成功：{i_miss}")
-    r_miss = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--remove", "--json"], repo, env)
+    r_miss = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--remove", "--json"], repo, env)
     check(r_miss.get("ok") is True and r_miss.get("changed") is False, f"缺失态 remove 应成功：{r_miss}")
     check((repo / ".claude" / "settings.json").read_text(encoding="utf-8") == repo_before, "缺失态 setup 不得改动 .claude/settings.json")
     check(not (wt1 / ".claude").exists() and not (home / ".claude").exists(), "缺失态 setup 不得写任何文件")
 
     # 2. Partial state (3/9 hooks in wt1): install and remove BOTH must refuse honestly.
     write_manual_settings(wt1, str(adapter_v1), hooks=("SessionStart", "Stop", "SessionEnd"))
-    check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--json"], repo, env, ok=False).get("ok") is False, "残缺配置 install 不应成功")
-    check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--remove", "--json"], repo, env, ok=False).get("ok") is False, "残缺配置 remove 不应谎报已卸载")
+    check(run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--json"], repo, env, ok=False).get("ok") is False, "残缺配置 install 不应成功")
+    check(run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--remove", "--json"], repo, env, ok=False).get("ok") is False, "残缺配置 remove 不应谎报已卸载")
 
     # 3. The sample must preserve unrelated entries, including bundled claude.
     for d in (repo, wt1, wt2):
         write_manual_settings(d, str(adapter_v1))
-    s_plan = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--dry-run", "--json"], repo, env)
-    s_ins = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--json"], repo, env)
-    s_chk = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--check", "--json"], repo, env)
+    s_plan = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--dry-run", "--json"], repo, env)
+    s_ins = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--json"], repo, env)
+    s_chk = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--check", "--json"], repo, env)
     check(s_plan.get("ok") is True and s_ins.get("ok") is True and s_ins.get("changed") is False, f"已接态 setup 异常：{s_ins}")
     h0 = (s_chk.get("hosts") or [{}])[0]
     check(s_chk.get("ok") is True and h0.get("external") is True and h0.get("supports_project") is True and h0.get("installed") is True, f"已接态 check 异常：{s_chk}")
@@ -215,37 +215,53 @@ def step_hooks_and_builtin_coexistence(bin_dir: Path, adapter: Path, root: Path,
 
 def step_upgrade_and_manual_uninstall(bin_dir: Path, adapter_v1: Path, root: Path, repo: Path, wt1: Path, wt2: Path, env: dict) -> None:
     aigit = str(bin_dir / "aigit")
-    # 1. In-place upgrade changes file_stamp -> active session must re-start with SessionStart.
+    # 1. A same-protocol replacement preserves the session and pending addresses.
     call_hook(adapter_v1, "SessionStart", {"hook_event_name": "SessionStart", "session_id": "cc-s2", "cwd": str(wt1), "source": "startup"}, wt1, env)
+    run_json([aigit, "-C", str(wt1), "agent", "tell", "--key", "upgrade-note", "--to", "cc-s2",
+              "--path", "src/a.txt", "--path", "src/b.txt", "--text", "升级前的附注"], wt1, env)
     v2_tmp = adapter_v1.with_suffix(".v2")
     v2_tmp.write_text(adapter_v1.read_text(encoding="utf-8") + "# upgraded v2\n", encoding="utf-8")
     v2_tmp.chmod(adapter_v1.stat().st_mode)
     os.replace(str(v2_tmp), str(adapter_v1))
-    check(call_hook(adapter_v1, "UserPromptSubmit", {"hook_event_name": "UserPromptSubmit", "session_id": "cc-s2", "cwd": str(wt1)}, wt1, env, expect_ok=False).returncode != 0, "升级后旧会话非 SessionStart 应被拒")
+    call_hook(adapter_v1, "UserPromptSubmit", {"hook_event_name": "UserPromptSubmit", "session_id": "cc-s2", "cwd": str(wt1)}, wt1, env)
+    for path in ("src/a.txt", "src/b.txt"):
+        result = call_hook(adapter_v1, "PostToolUse", {
+            "hook_event_name": "PostToolUse", "session_id": "cc-s2", "cwd": str(wt1),
+            "tool_name": "Read", "tool_input": {"file_path": path},
+            "tool_response": {"file": {"startLine": 1, "numLines": 2, "totalLines": 2}},
+        }, wt1, env)
+        if path == "src/a.txt":
+            text = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+            check(all(part in text for part in ("升级前的附注", "src/a.txt", "src/b.txt")), f"升级后附注不完整：{text}")
+        else:
+            check(result.stdout == "", f"同组第二次读取重复提示：{result.stdout}")
+    check("upgrade-note" not in held_info(bin_dir, wt1, env)[1], "升级前的附注应已读")
     call_hook(adapter_v1, "SessionStart", {"hook_event_name": "SessionStart", "session_id": "cc-s3", "cwd": str(wt1), "source": "startup"}, wt1, env)
+    late = call_hook(adapter_v1, "UserPromptSubmit", {"hook_event_name": "UserPromptSubmit", "session_id": "cc-s2", "cwd": str(wt1)}, wt1, env, expect_ok=False)
+    check(late.returncode != 0, "换会话后应拒绝旧会话的迟到事件")
     call_hook(adapter_v1, "SessionEnd", {"hook_event_name": "SessionEnd", "session_id": "cc-s3", "cwd": str(wt1)}, wt1, env)
 
     # 2. Path upgrade drift check: registering plugin-v2 while settings still point to plugin-v1 must fail check/install.
     adapter_v2 = copy_runtime_bundle(BUNDLE_DIR, root / "plugin-v2")
     run(["git", "-C", str(repo), "config", "--local", "aigit-agent.host.claude-code.path", str(adapter_v2)], repo, env)
-    check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--check", "--json"], repo, env, ok=False).get("ok") is False, "路径漂移时 check 必须失败")
+    check(run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--check", "--json"], repo, env, ok=False).get("ok") is False, "路径漂移时 check 必须失败")
     for d in (repo, wt1, wt2):
         write_manual_settings(d, str(adapter_v2))
-    check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--check", "--json"], repo, env).get("ok") is True, "更新路径后 check 应通过")
+    check(run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--check", "--json"], repo, env).get("ok") is True, "更新路径后 check 应通过")
 
     # 3. Honest remove refusal while hooks exist -> manual removal -> clean remove -> unset.
-    check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--remove", "--dry-run", "--json"], repo, env).get("ok") is True, "remove --dry-run 应只读成功")
-    check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--remove", "--json"], repo, env, ok=False).get("ok") is False, "hook 仍存在时 --remove 绝不能谎报已卸载")
+    check(run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--remove", "--dry-run", "--json"], repo, env).get("ok") is True, "remove --dry-run 应只读成功")
+    check(run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--remove", "--json"], repo, env, ok=False).get("ok") is False, "hook 仍存在时 --remove 绝不能谎报已卸载")
     for d in (repo, wt1, wt2):
         write_manual_settings(d, program=None)
-    rem = run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--remove", "--json"], repo, env)
+    rem = run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--remove", "--json"], repo, env)
     check(rem.get("ok") is True and rem.get("changed") is False, f"手动清理后 --remove 应成功：{rem}")
     cfg_after = json.loads((repo / ".claude" / "settings.json").read_text(encoding="utf-8"))
     check(cfg_after.get("user") is True and "SessionStart" in cfg_after.get("hooks", {}), "手动卸载后用户配置与随包 hook 应保留")
     check(run(["git", "-C", str(repo), "config", "--local", "--get", "aigit-agent.host.claude-code.path"], repo, env).stdout.strip() == str(adapter_v2), "remove 必须保留本地登记键")
 
     run(["git", "-C", str(repo), "config", "--local", "--unset-all", "aigit-agent.host.claude-code.path"], repo, env)
-    check(run_json([aigit, "-C", str(repo), "setup", "--host", "claude-code", "--check", "--json"], repo, env, ok=False).get("error") == "host_not_registered", "撤登记后应报 host_not_registered")
+    check(run_json([aigit, "-C", str(repo), "setup", "--project", "--host", "claude-code", "--check", "--json"], repo, env, ok=False).get("error") == "host_not_registered", "撤登记后应报 host_not_registered")
     check(run([str(bin_dir / "aigit-agent-claude"), "hook", "SessionStart"], wt1, env, inp=json.dumps({"hook_event_name": "SessionStart", "session_id": "bundled-final", "cwd": str(wt1)})).returncode == 0, "撤除后随包 claude 应照常工作")
     check(held_info(bin_dir, wt1, env)[0].get("session") == "bundled-final", "随包 claude 应可接管新会话")
 

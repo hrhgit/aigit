@@ -178,7 +178,7 @@ fn finish_helper(
             main_after_landing(&call.place, &mut locked.state);
             let wait = confirm_wait(call, &locked.state);
             let recipient = recipient_of(call.event);
-            let its_own = |note: &Note| note.hears_actor(&recipient, false);
+            let its_own = |note: &Note| note.hears_actor(recipient, false);
             let reply = delivery_turn::hand_over(
                 &mut locked.state,
                 call.carry(),
@@ -328,7 +328,7 @@ fn hand_over_turn<'a>(
 ) -> Option<(Locked, Reply)> {
     let recipient = recipient_of(call.event);
     let self_session = standalone_agent.is_none() && is_session_self(call.event);
-    let mine = |note: &Note| note.hears_actor(&recipient, self_session);
+    let mine = |note: &Note| note.hears_actor(recipient, self_session);
     let bg_waiting = plan.bg_running
         || call.event.turn_end.as_ref().is_some_and(|t| {
             matches!(

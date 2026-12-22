@@ -339,7 +339,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             if !parsed.to.is_empty() {
                 note.to_ids(parsed.to.clone());
             }
-            // Once the session has ended, a plain note is kept as delivered (see `put`).
+            // Explicit addresses stay eligible even after their session ends.
             waiting = state.put(note, false);
             should_wake = todo && waiting;
         }

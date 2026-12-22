@@ -117,13 +117,23 @@ def verify_scene_state(bins, env, host, w, nfiles, nwords, delivered_ctx, expect
     unpub = cst.get('unpublished') or {}
     if unpub.get('files', 0) != 0 or unpub.get('commits', 0) != 0:
         raise BenchFailure(f'{host}: unexpected unpublished edits remaining: {unpub!r}')
-    inner = cst.get('status') if isinstance(cst.get('status'), dict) else {}
-    versions = inner.get('versions')
+    # Each scene owns an isolated repository. A subagent can land and close a
+    # change during the run, so include closed changes in the publication count.
+    history = parse_json_obj(run([aigit_bin, '-C', w, 'ls', '--all', '--json'], w, env).stdout, f'{host}/aigit ls')
+    changes = history.get('changes')
+    if history.get('ok') is not True or not isinstance(changes, list):
+        raise BenchFailure(f'{host}: cannot verify published changes: {history!r}')
+    versions = 0
+    for change in changes:
+        count = change.get('versions')
+        if not isinstance(count, int) or count < 1:
+            raise BenchFailure(f'{host}: invalid version count: {count!r}')
+        versions += count
+        who_agent = (change.get('who') or {}).get('agent')
+        if not (isinstance(who_agent, str) and who_agent.startswith(f'{host}/')):
+            raise BenchFailure(f'{host}: expected change who.agent prefix {host}/, got {who_agent!r} (adapter path may have been bypassed)')
     if versions != expected_versions:
         raise BenchFailure(f'{host}: expected {expected_versions} published versions, got {versions!r} (possible swallowed edit/publish)')
-    who_agent = ((inner.get('change') or {}).get('who') or {}).get('agent')
-    if not (isinstance(who_agent, str) and who_agent.startswith(f'{host}/')):
-        raise BenchFailure(f'{host}: expected change who.agent prefix {host}/, got {who_agent!r} (adapter path may have been bypassed)')
 
 
 def run_entry(root, spec, rt, sysbin, sysbin_no_git, strace_bin, strace_err, files_list, words_list, reps, warmup, subagent=False, git_mode=None):

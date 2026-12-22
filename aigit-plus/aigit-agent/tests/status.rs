@@ -238,7 +238,8 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
     // first: a slow `status` (many git processes under `AIGIT_NO_LIB=1` or a
     // loaded machine) must not let the new turn count as dormant by time again.
     scene.config("aigit-agent.alarmAfter", "3600");
-    scene.read_file("a", "sa", "g.txt");
+    let unrelated = scene.read_file("a", "sa", "src/lib.rs");
+    assert!(Scene::said(&unrelated).is_empty(), "{unrelated}");
     assert!(
         scene.state("a")["session"]["idle"].is_null(),
         "new turn must clear idle state: {}",

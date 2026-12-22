@@ -1,7 +1,7 @@
 //! Optional actor metadata (`session.agents`) and per-agent file `seen`/`writers`
 //! LRU tracking lives in [`super::agents_seen`].
 //!
-//! `session.agents` (`id -> {parent, last_seen, ended, lineage_unknown}`) is the
+//! `session.agents` (`id -> {parent, last_seen, ended, lineage_unknown}`)
 //! records host-provided parent data when available. It is not a routing table.
 //! Notes carry their own recipient addresses and are never reassigned here.
 
@@ -200,8 +200,7 @@ impl DirState {
         self.session.agent_heads.remove(agent);
     }
 
-    /// Completely forget `id`: clean up all its data across every table,
-    /// Forget registry metadata only. It does not move notes or file history.
+    /// Drop registry metadata and transient observations without moving notes or file history.
     pub fn forget_agent(&mut self, id: &str) {
         self.clear_agent_data(id);
         self.session.agents.remove(id);

@@ -1,9 +1,8 @@
 //! Shared delivery selection, audience identity, path matching, message
 //! rendering, and todo picking used across `hook`, `turn`, and `wake`.
 
-use super::note::{Note, TELL, is_session_self_for, keep_in, path_matches};
+use super::note::{Note, TELL, keep_in, path_matches};
 use super::premise::{PremiseDelivery, Wait, check_premise};
-use crate::contract::HookEvent;
 use crate::core::landing;
 use crate::core::state::DirState;
 use crate::core::texts::Message;
@@ -19,29 +18,6 @@ pub(super) fn is_active(state: &DirState, note: &Note) -> bool {
 /// delivering.
 pub(super) fn is_deliverable(state: &DirState, note: &Note, at: u64) -> bool {
     is_active(state, note) && !note.in_flight(state.session.session_gen, at)
-}
-
-/// Resolved hook actor audience, computed once per hook delivery pass.
-pub(super) struct Audience<'a> {
-    agent: &'a str,
-    is_session_self: bool,
-}
-
-impl<'a> Audience<'a> {
-    pub(super) fn of(state: &DirState, event: &HookEvent, agent: &'a str, at: u64) -> Self {
-        let _ = (state, at);
-        Self {
-            agent,
-            is_session_self: is_session_self_for(event, agent),
-        }
-    }
-
-    /// Return the concrete recipient key if this actor matches and has not yet
-    /// read the note. A path-bound `Accessor` note is further limited by the
-    /// path hit in the hook pass.
-    pub(super) fn recipient_for(&self, note: &Note) -> Option<&'a str> {
-        note.recipient_if_unread(self.agent, self.is_session_self)
-    }
 }
 
 /// Paths of `note` that match any changed file and have not been told yet.

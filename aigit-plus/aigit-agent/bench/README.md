@@ -15,7 +15,7 @@
 
 随包程序 `agy`、`claude`、`codex`、`dsh` 以及外部程序 `demo`、`claude-code` 仅在各自的临时仓库写入 `git config --local aigit-agent.host.<id>.path <绝对路径>`。默认从对应 `bin_dir` 调用 `aigit-agent-<id> hook <事件>`。四家普通工具短路均在独立程序内完成，进程统计应为 `entry=1`、`aigit_agent=0`。迁出前基线通过 `--compare-legacy-builtin` 调用旧版 `aigit-agent hook <宿主> <事件>`，计数按实际入口区分。
 
-`claude-code` 与 `claude` 共享完全一致的 Claude Code 原生事件载荷与回复格式。启用 `--subagent` 时，在两条路上按完全相同的子任务元数据（`<transcript>/s1/subagents/agent-<id>.meta.json`）追加验证 `sub_pre_tool`、`sub_post_edit_first`（新子任务触发按需 `lineage` 补查）、`sub_post_edit_cached`（已缓存子任务免补查）、`sub_stop` 与交接归属核对。
+`claude-code` 与 `claude` 共享完全一致的 Claude Code 原生事件载荷与回复格式。启用 `--subagent` 时，在两条路上按完全相同的子任务元数据（`<transcript>/s1/subagents/agent-<id>.meta.json`）追加验证 `sub_pre_tool`、`sub_post_edit_first`（新子任务触发按需 `lineage` 补查）、`sub_post_edit_cached`（已缓存子任务免补查）、`sub_stop` 与指定地址投递核对。
 
 | 场景时刻 | `claude` / `claude-code` / `codex` | `agy` | `dsh` | 外部 `demo`（`--demo-program`） |
 |---|---|---|---|---|
@@ -33,7 +33,7 @@
   - `strace` 不可用或受限时，POSIX 退回到 `aigit-agent`/`aigit`/`git` 计数垫片（`method: "shims"`，仅能统计经 `PATH`/`AIGIT_EXE` 启动的这三类程序；替换 `git` 垫片会使 `gix` 每次 `aigit` 调用多发 1 次 `git config -lz` 探测，对双侧等量叠加，`git_diff` 不受影响）。
   - 无法追踪或垫片无法观测入口时，明确输出 `available: false`、`reason` 且未测得的计数为 `null`，**绝不虚报 `0`**。
 - **普通 `BeforeTool` 短路独立核对**（`pre_tool.short_circuit_check`）：在进程统计之外独立再跑一次 `pre_tool`，将 `PATH`、`AIGIT_AGENT_BIN`、`AIGIT_EXE` 全部指向陷阱脚本（非 POSIX 指向不存在路径且移出 `bin_dir`）；若触发任何 `aigit-agent`/`aigit`/`git` 启动、非零退出或输出非预期空回复，立即判定失败。同时交叉核对 `procs` 中 `extra_base == 0`（外部宿主另要求 `aigit_agent == 0`、内置要求 `aigit_agent == 1`）、`aigit == 0`、`git == 0`，且 `strace` 模式下 `total == 1`（杜绝额外子进程）。
-- **失败绝不记为成功**：缺少程序、外部适配器非绝对路径或不可执行、`--entry` 绕过外部适配程序、参数无效时以退出码 `2` 报错退出；运行中出现非零退出码、非空 `stderr`、原生回复格式不匹配、短路违规、写操作/`sub_stop` 未启动 `aigit`、外部适配器非短路未启动底座、子任务的待办交错上级或未在上级回话后结清、终态 `aigit agent status --json` 存在 `unconfirmed`/`rejected`/`alarms` 或 `src/m0.txt` 附注未结算仍在 `held`、或 `aigit status --json` 的 `status.versions` 少于预期发布次数 / 存在 `unpublished` 改动 / `who.agent` 宿主前缀不符时，写入 `"ok": false` 报告并以退出码 `1` 退出。
+- **失败绝不记为成功**：缺少程序、外部适配器非绝对路径或不可执行、`--entry` 绕过外部适配程序、参数无效时以退出码 `2` 报错退出；运行中出现非零退出码、非空 `stderr`、原生回复格式不匹配、短路违规、写操作/`sub_stop` 未启动 `aigit`、外部适配器非短路未启动底座、待办被其他地址代收或原地址收到后未结清、终态 `aigit agent status --json` 存在 `unconfirmed`/`rejected`/`alarms` 或 `src/m0.txt` 附注未结算仍在 `held`、或 `aigit ls --all --json` 中全部改动的版本总数与预期发布次数不符 / 存在 `unpublished` 改动 / `who.agent` 宿主前缀不符时，写入 `"ok": false` 报告并以退出码 `1` 退出。
 
 ## 用法
 
