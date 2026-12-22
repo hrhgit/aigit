@@ -151,32 +151,44 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
 
     let loud = caps(true);
     let read_a = ["a.rs".to_string()];
-    // Reading a.rs also returns the attached notes. The read marker is applied
-    // at the same time, so the same actor will not see it again.
-    let got = text(say_read(
+    // Reading a.rs silently clears a.rs from caught-up without saying anything.
+    assert_eq!(
+        say_read(
+            &mut s,
+            loud,
+            &event(),
+            MAIN,
+            &[],
+            &read_a,
+            &[],
+            false,
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+    // Editing a.rs afterwards says only the unrelated note, not caught-up.
+    let got = text(say(
         &mut s,
         loud,
         &event(),
         MAIN,
-        &[],
         &read_a,
-        &[],
-        false,
         Wait::default,
     ));
-    assert!(got.contains("`a.rs` 刚被主干的新内容改过"), "{got}");
-    assert!(got.contains("别的"), "{got}");
-    assert_eq!(say(&mut s, loud, &event(), MAIN, &read_a, Wait::default), Reply::Nothing);
-    // The first read marked the complete attached note as read.
-    let got = say(
+    assert_eq!(got, "（aigit 附注）别的");
+    // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the note.
+    let got = text(say(
         &mut s,
         loud,
         &event(),
         MAIN,
         &["b.rs".into()],
         Wait::default,
+    ));
+    assert!(
+        got.contains("`b.rs` 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"),
+        "{got}"
     );
-    assert_eq!(got, Reply::Nothing);
     assert!(s.note(CORE, "caught-up").is_none());
 }
 

@@ -107,7 +107,7 @@ pub(in crate::core) fn say_read<'t>(
             state,
             i,
             agent,
-            &touched,
+            changed,
             changed,
             read,
             read_ranges,
