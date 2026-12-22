@@ -4,7 +4,6 @@
 
 use super::place::Place;
 use super::record::Step;
-use super::run::now;
 use super::store;
 use crate::contract::HookEvent;
 use aigit_plugin_kit::fsutil;
@@ -37,11 +36,22 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
     let before = step.before.as_deref().or_else(|| {
         step.snapshot.as_ref().and_then(|snapshot| {
             (snapshot.version_seq == 1)
-                .then_some(snapshot.version_base.as_deref().or(snapshot.base.as_deref()))
+                .then_some(
+                    snapshot
+                        .version_base
+                        .as_deref()
+                        .or(snapshot.base.as_deref()),
+                )
                 .flatten()
         })
     });
-    let after = step.snapshot.as_ref().and_then(|snapshot| snapshot.version.as_deref());
+    let after = step
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.version.as_deref());
+    if before.is_some() && before == after {
+        return Ok(());
+    }
     let mut blobs = BTreeMap::new();
     if let (Some(before), Some(after)) = (before, after)
         && before != after
@@ -68,18 +78,28 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
         .map_err(|e| format!("打开文件修改记录失败：{e}"))?;
     for path in &step.files {
         let (old_blob, new_blob) = blobs.get(path).cloned().unwrap_or_default();
+        if blobs.contains_key(path) && old_blob == new_blob {
+            continue;
+        }
         let row = json!({
-            "at": now(),
+            "at": now_millis(),
             "path": path,
+            "workdir": place.root.to_string_lossy(),
             "host": event.host.as_str(),
             "session": event.session.as_deref(),
             "actor": actor,
             "tool": event.tool.as_ref().map(|tool| tool.name.as_str()),
+            "path_source": match event.tool.as_ref().and_then(|tool| tool.writes.as_ref()) {
+                Some(_) => "tool_report",
+                None => "version_diff",
+            },
             "tool_id": event.tool.as_ref().and_then(|tool| tool.id.as_deref()),
             "before_version": before,
             "after_version": after,
-            "before_object": old_blob,
-            "after_object": new_blob,
+            "before_object": old_blob.as_ref().map(|object| &object.0),
+            "after_object": new_blob.as_ref().map(|object| &object.0),
+            "before_mode": old_blob.as_ref().map(|object| &object.1),
+            "after_mode": new_blob.as_ref().map(|object| &object.1),
         });
         serde_json::to_writer(&mut file, &row).map_err(|e| format!("写入文件修改记录失败：{e}"))?;
         file.write_all(b"\n")
@@ -93,7 +113,7 @@ fn file_objects(
     before: &str,
     after: &str,
     paths: &[String],
-) -> BTreeMap<String, (Option<String>, Option<String>)> {
+) -> BTreeMap<String, (Option<(String, String)>, Option<(String, String)>)> {
     let Ok(repo) = gix::open(root) else {
         return BTreeMap::new();
     };
@@ -116,7 +136,7 @@ fn file_objects(
                 .ok()
                 .flatten()
                 .filter(|entry| !entry.mode().is_tree())
-                .map(|entry| entry.id().to_string())
+                .map(|entry| (entry.id().to_string(), format!("{:?}", entry.mode())))
         };
         objects.insert(path.clone(), (object(&before_tree), object(&after_tree)));
     }
@@ -153,8 +173,10 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
 
 fn read_entries(dir: &Path, wanted: &str) -> std::io::Result<Vec<Value>> {
     let mut entries = Vec::new();
-    let Ok(files) = fs::read_dir(dir) else {
-        return Ok(entries);
+    let files = match fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) => return Err(error),
     };
     for entry in files {
         let entry = entry?;
@@ -192,21 +214,84 @@ fn failure(code: &str, message: impl Into<String>) -> Value {
 
 pub fn text(value: &Value) -> String {
     let Some(entries) = value["entries"].as_array() else {
-        return value["message"].as_str().unwrap_or("读取文件修改记录失败").to_string();
+        return value["message"]
+            .as_str()
+            .unwrap_or("读取文件修改记录失败")
+            .to_string();
     };
     if entries.is_empty() {
-        return format!("{}：暂时没有 hook 记录的修改", value["path"].as_str().unwrap_or(""));
+        return format!(
+            "{}：暂时没有 hook 记录的修改",
+            value["path"].as_str().unwrap_or("")
+        );
     }
-    let mut lines = vec![format!("{}：{} 条修改记录", value["path"].as_str().unwrap_or(""), entries.len())];
+    let mut lines = vec![format!(
+        "{}：{} 条修改记录",
+        value["path"].as_str().unwrap_or(""),
+        entries.len()
+    )];
     for row in entries {
         let actor = row["actor"].as_str().filter(|s| !s.is_empty());
-        let session = row["session"].as_str().filter(|s| !s.is_empty()).unwrap_or("会话未知");
-        let who = actor.map_or_else(|| session.to_string(), |id| format!("{session} / 子智能体 {id}"));
+        let session = row["session"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("会话未知");
+        let host = row["host"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("宿主未知");
+        let who = actor.map_or_else(
+            || format!("{host}/{session}"),
+            |id| format!("{host}/{session} / 子智能体 {id}"),
+        );
         let tool = row["tool"].as_str().unwrap_or("工具未知");
+        let path_source = match row["path_source"].as_str() {
+            Some("tool_report") => "工具报告路径",
+            Some("version_diff") => "按版本差异推断路径",
+            _ => "路径来源未知",
+        };
         let version = row["after_version"].as_str().unwrap_or("未关联版本");
-        lines.push(format!("- {who}，{tool}，版本 {version}"));
+        let workdir = row["workdir"].as_str().unwrap_or("工作目录未知");
+        let at = row["at"]
+            .as_u64()
+            .map(timestamp)
+            .unwrap_or_else(|| "时间未知".into());
+        lines.push(format!(
+            "- {at}，{who}，{tool}，{path_source}，工作目录 {workdir}，版本 {version}"
+        ));
     }
     lines.join("\n")
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn timestamp(millis: u64) -> String {
+    let seconds = millis / 1_000;
+    let days = (seconds / 86_400) as i64;
+    let within_day = seconds % 86_400;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+    let month = month_part + if month_part < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03} UTC",
+        within_day / 3_600,
+        within_day / 60 % 60,
+        within_day % 60,
+        millis % 1_000
+    )
 }
 
 #[cfg(test)]
@@ -214,7 +299,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_object_lookup_preserves_added_and_deleted_sides() {
+    fn missing_repository_has_no_file_objects() {
         assert_eq!(file_objects(Path::new("/missing"), "a", "b", &[]).len(), 0);
+    }
+
+    #[test]
+    fn timestamp_is_readable_utc() {
+        assert_eq!(timestamp(0), "1970-01-01 00:00:00.000 UTC");
     }
 }

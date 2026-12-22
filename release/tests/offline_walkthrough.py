@@ -31,11 +31,11 @@ DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-
 OLD_VER = "0.2.9"
 CUR_VER = "0.3.0"
 BASE_BINS = (
-    "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-who", "aigit-bigfile",
+    "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile",
     "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
 )
 EXTRA_CUR_BINS = ("aigit-web", "aigit-who")
-ALL_CUR_BINS = BASE_BINS + ("aigit-web",)
+ALL_CUR_BINS = BASE_BINS + EXTRA_CUR_BINS
 
 SYS_TOOLS = (
     "sh", "bash", "env", "git", "python3", "tar", "gzip", "sha256sum", "shasum",
@@ -45,7 +45,7 @@ SYS_TOOLS = (
 )
 FORBIDDEN_IN_SYSBIN = ("aigit", "claude", "codex", "agy", "dsh", "curl", "wget")
 PROOF_BOUNDARIES = [
-    "旧包 0.2.9 与当前包 0.3.0 使用同一批离线编译程序打包（仅 0.2.9 省略 aigit-web 以验证换下程序清理与提示）。",
+    "旧包 0.2.9 与当前包 0.3.0 使用对应的离线编译程序打包，验证升级时新增程序、退回清理与提示。",
     "本次程序退回严格证明：install.sh 的 SemVer 发现、SHA256 校验、版本目录隔离、current 原子切换、.history 退回、换下程序移除及退回后对既有中心的操作。",
     "本次不证明：跨编译期旧版二进制行为差异、网络下载与跨平台打包（Windows install.ps1 / zigbuild glibc 约束）。",
 ]
@@ -313,7 +313,8 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
           f"缺少 find 时应明确跳过技能且不能写空摘要：{r_no_find.stdout} {r_no_find.stderr}")
     run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--no-modify-path"], root, base_env)
     check(os.readlink(prefix / "current") == OLD_VER, "首次安装 current 应指向 0.2.9")
-    check(not (prefix / "current" / "bin" / EXTRA_CUR_BIN).exists(), "0.2.9 包不应含 aigit-web")
+    check(all(not (prefix / "current" / "bin" / binary).exists() for binary in EXTRA_CUR_BINS),
+          "0.2.9 包不应含新版新增程序")
     check(not (home / ".bashrc").exists() and not (home / ".profile").exists(), "--no-modify-path 不应改写启动文件")
     for h in ("agy", "claude", "codex", "dsh"):
         check((prefix / "current" / "hosts" / h).is_dir(), f"安装包缺少 hosts/{h}")
@@ -327,7 +328,8 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
 
     run(["sh", str(INSTALL_SH), "--install-dir", str(prefix)], root, base_env)
     check(os.readlink(prefix / "current") == CUR_VER, "无参重跑应按 SemVer 升级到 0.3.0")
-    check((prefix / "current" / "bin" / EXTRA_CUR_BIN).is_file(), "升级到 0.3.0 后应出现 aigit-web")
+    check(all((prefix / "current" / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS),
+          "升级到 0.3.0 后应出现新版新增程序")
     check_codex_package(prefix / "current")
     bin_marker = str(prefix / "current" / "bin")
     for rc in (home / ".bashrc", home / ".profile"):
@@ -679,16 +681,18 @@ def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archi
     r_same = run(["sh", str(INSTALL_SH)], root, env)
     check("已是当前版本" in r_same.stdout and os.readlink(prefix / "current") == CUR_VER, f"同版本重装应幂等：{r_same.stdout}")
     r_force = run(["sh", str(INSTALL_SH), "--from", str(cur_archive), "--force"], root, env)
-    check(os.readlink(prefix / "current") == CUR_VER and (prefix / "current" / "bin" / EXTRA_CUR_BIN).is_file(), f"--from --force 重装失败：{r_force.stdout}")
+    check(os.readlink(prefix / "current") == CUR_VER and all((prefix / "current" / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS), f"--from --force 重装失败：{r_force.stdout}")
 
-    # 2. --rollback 预演与实跑（从 0.3.0 退回 0.2.9，换下 aigit-web，不删 0.3.0 目录）
+    # 2. --rollback 预演与实跑（从 0.3.0 退回 0.2.9，换下新版新增程序，不删 0.3.0 目录）
     r_rb_dry = run(["sh", str(INSTALL_SH), "--rollback", "--dry-run"], root, env)
     check("[dry-run]" in r_rb_dry.stdout and os.readlink(prefix / "current") == CUR_VER, f"--rollback --dry-run 不应切换：{r_rb_dry.stdout}")
     r_rb = run(["sh", str(INSTALL_SH), "--rollback"], root, env)
     check(os.readlink(prefix / "current") == OLD_VER, f"退回后 current 应指向 {OLD_VER}：{r_rb.stdout}")
     check((prefix / "current" / "RELEASE.txt").read_text(encoding="utf-8").splitlines()[0] == f"aigit {OLD_VER}", "退回后 RELEASE.txt 不符")
-    check(not (prefix / "current" / "bin" / EXTRA_CUR_BIN).exists(), "退回 0.2.9 后 current/bin 不应残留 aigit-web")
-    check(EXTRA_CUR_BIN in r_rb.stdout and "未留在 current/bin" in r_rb.stdout, f"退回应报告已换下 {EXTRA_CUR_BIN}：{r_rb.stdout}")
+    check(all(not (prefix / "current" / "bin" / binary).exists() for binary in EXTRA_CUR_BINS),
+          "退回 0.2.9 后 current/bin 不应残留新版新增程序")
+    check(all(binary in r_rb.stdout for binary in EXTRA_CUR_BINS) and "未留在 current/bin" in r_rb.stdout,
+          f"退回应报告已换下新增程序：{r_rb.stdout}")
     check((prefix / CUR_VER / "bin" / "aigit").is_file(), "退回不应删除 0.3.0 版本目录")
 
     # 3. 退回后程序仍能正常检查并操作既有中心与 demo 登记
@@ -702,7 +706,8 @@ def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archi
     check(r_rb2.returncode != 0 and os.readlink(prefix / "current") == OLD_VER, f"无更早版本时 --rollback 应失败：{r_rb2.stderr}")
     r_back = run(["sh", str(INSTALL_SH), "--version", CUR_VER], root, env)
     check("已切换到已安装版本" in r_back.stdout and os.readlink(prefix / "current") == CUR_VER, f"切回 0.3.0 失败：{r_back.stdout}")
-    check((prefix / "current" / "bin" / EXTRA_CUR_BIN).is_file(), "切回 0.3.0 后 aigit-web 应恢复")
+    check(all((prefix / "current" / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS),
+          "切回 0.3.0 后新版新增程序应恢复")
 
     # 5. --keep 1 清理多余旧版、PATH 启动文件无重复行、全套卸载保留 demo 登记与中心
     r_keep = run(["sh", str(INSTALL_SH), "--version", CUR_VER, "--force", "--keep", "1"], root, env)

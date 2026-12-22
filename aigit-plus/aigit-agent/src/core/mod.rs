@@ -47,8 +47,8 @@ mod texts;
 mod turn;
 mod turn_wait;
 mod wake;
-mod who;
 mod where_dir;
+mod who;
 
 use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::out::line;

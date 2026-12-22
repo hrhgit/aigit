@@ -6,6 +6,13 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut args = vec!["who".to_string()];
     args.extend(std::env::args().skip(1));
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("{}", aigit_agent::core::WHO_USAGE);
+        return ExitCode::SUCCESS;
+    }
     let json = args.iter().any(|arg| arg == "--json");
     match core::command_with_json(&args, json) {
         Some(0) => ExitCode::SUCCESS,
