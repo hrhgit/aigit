@@ -2,7 +2,9 @@
 //! 隔离宿主机 `aigit*` 与真实宿主 CLI，使用本次构建目录里的真实 `aigit`、`aigit-setup`、
 //! `aigit-agent`、`aigit-disk` 与 `examples/demo-host/aigit-agent-demo`，并预置隔离家目录设置以核对零丢失。
 
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, link_bin, wait_for_ok, write_exec};
+use aigit_plugin_kit::testing::{
+    RunOut, TestRepo, build_bin, link_bin, link_python3, wait_for_ok, write_exec,
+};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -167,6 +169,7 @@ impl LifecycleLab {
         let agy = build_bin(Path::new(SETUP_BIN), "aigit-host-agy", "aigit-agent-agy");
         link_bin(&repo.bin_dir, &agy, "aigit-agent-agy");
         link_bin(&repo.bin_dir, disk_bin, "aigit-disk");
+        let _ = link_python3(&repo.bin_dir);
         let path_env = isolated_path(&repo.bin_dir);
         repo.set_env("PATH", path_env.to_string_lossy().into_owned());
 
@@ -188,7 +191,15 @@ impl LifecycleLab {
                 "CLAUDE_CONFIG_DIR",
                 home.join(".claude").display().to_string(),
             ),
-            ("CODEX_HOME", home.join(".codex").display().to_string()),
+            (
+                "CODEX_HOME",
+                repo.root
+                    .canonicalize()
+                    .unwrap()
+                    .join("home/.codex")
+                    .display()
+                    .to_string(),
+            ),
             ("DSH_HOME", home.join(".dsh").display().to_string()),
             ("AIGIT_DEMO_HOST_ID", "demo".into()),
             ("AIGIT_DEMO_DROP_ACK", String::new()),

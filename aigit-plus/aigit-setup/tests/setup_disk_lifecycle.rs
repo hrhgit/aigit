@@ -246,6 +246,8 @@ fn finished_worktrees_via_demo_hooks_protect_user_edits_and_prune_after_uninstal
     // 3. 卸载 demo 前：du 分块正确，已完成工作树按规则保守保留。
     let all_wts: [&Path; 5] = [&wt_hook, &wt_full, &wt_mixed, &wt_staged, &wt_unlanded];
     assert_pre_uninstall_du_and_prune(&lab, &all_wts);
+    // 无进程表平台的预演会把候选工作目录拨旧。恢复 wt_full 的新时间，供后续 recent 检查使用。
+    set_worktree_age(&wt_full, 0);
 
     // 4. 单家卸载 demo：wt-done-hook 凭清单回收；wt-done-full-rm 在 --expire 1h 下先按 recent 保留。
     assert_eq!(lab.setup(&["--host", "demo", "--remove"]).code, 0);

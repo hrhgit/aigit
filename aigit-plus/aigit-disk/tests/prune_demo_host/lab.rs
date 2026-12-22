@@ -49,7 +49,15 @@ impl DemoLab {
                 "CLAUDE_CONFIG_DIR",
                 home.join(".claude").display().to_string(),
             ),
-            ("CODEX_HOME", home.join(".codex").display().to_string()),
+            (
+                "CODEX_HOME",
+                repo.root
+                    .canonicalize()
+                    .unwrap()
+                    .join("home/.codex")
+                    .display()
+                    .to_string(),
+            ),
             ("DSH_HOME", home.join(".dsh").display().to_string()),
             ("AIGIT_DEMO_HOST_ID", "demo".into()),
             ("AIGIT_DEMO_DROP_ACK", String::new()),

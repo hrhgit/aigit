@@ -4,7 +4,7 @@
 use super::DISK;
 use super::set_worktree_age;
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, write_exec};
+use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, link_python3, write_exec};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
@@ -121,6 +121,7 @@ pub fn setup_lab(name: &str) -> TestRepo {
     for (name, path) in cached_bins() {
         repo.link_bin(path, name);
     }
+    let _ = link_python3(&repo.bin_dir);
     let path_env = isolated_path(&repo.bin_dir);
     repo.set_env("PATH", path_env.to_string_lossy().into_owned());
     repo.set_env(
@@ -130,7 +131,15 @@ pub fn setup_lab(name: &str) -> TestRepo {
             .to_string_lossy()
             .into_owned(),
     );
-    repo.set_env("CODEX_HOME", repo.root.join(".codex").display().to_string());
+    repo.set_env(
+        "CODEX_HOME",
+        repo.root
+            .canonicalize()
+            .unwrap()
+            .join(".codex")
+            .display()
+            .to_string(),
+    );
     repo.set_env("DSH_HOME", repo.root.join(".dsh").display().to_string());
     for host in ["claude", "codex", "agy"] {
         copy_tree(

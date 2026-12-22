@@ -125,6 +125,69 @@ pub fn link_bin(bin_dir: &Path, src: impl AsRef<Path>, name: &str) -> PathBuf {
     dst
 }
 
+/// 在隔离的测试 `PATH` 中放入一个可用的 Python 3.10+，供带 Python shebang 的测试宿主使用。
+pub fn link_python3(bin_dir: &Path) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let mut candidates = Vec::new();
+    for dir in std::env::split_paths(&path) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| {
+                let stem = name
+                    .strip_suffix(std::env::consts::EXE_SUFFIX)
+                    .unwrap_or(name);
+                stem == "python3"
+                    || stem.strip_prefix("python3.").is_some_and(|minor| {
+                        !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+            .collect();
+        names.sort_by_key(|name| name != "python3");
+        candidates.extend(
+            names
+                .into_iter()
+                .filter_map(|name| crate::platform::find_in_dir(&dir, &name)),
+        );
+    }
+    for candidate in candidates {
+        let works = std::process::Command::new(&candidate)
+            .args([
+                "-c",
+                "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if works {
+            let Ok(target) = candidate.canonicalize() else {
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                let quoted = format!("'{}'", target.to_string_lossy().replace('\'', "'\\''"));
+                write_exec(
+                    bin_dir.join("python3"),
+                    &format!("#!/bin/sh\nexec {quoted} \"$@\"\n"),
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                link_bin(bin_dir, target, "python3");
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// 写入脚本并设为可执行（Unix `0o755`，Windows 无操作）。
 pub fn write_exec(path: impl AsRef<Path>, content: &str) {
     let path = path.as_ref();

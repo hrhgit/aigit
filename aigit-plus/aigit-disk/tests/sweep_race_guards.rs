@@ -9,7 +9,7 @@ mod common;
 
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
-use common::{DISK, Lab, Out, make_tagged_cache};
+use common::{DISK, Lab, Out, make_tagged_cache, set_worktree_age};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -259,6 +259,7 @@ fn prune_propagates_unsafe_trash_symlink_error() {
     let lab = Lab::new("prune-unsafe-trash");
     let wt = lab.connect("prune-wt");
     make_tagged_cache(&wt, "target", 20_000, 4096);
+    set_worktree_age(&wt, 10);
 
     let outside = lab.root.join("outside-trash");
     fs::create_dir_all(&outside).unwrap();
@@ -268,10 +269,10 @@ fn prune_propagates_unsafe_trash_symlink_error() {
     fs::create_dir_all(&disk_dir).unwrap();
     std::os::unix::fs::symlink(&outside, disk_dir.join("trash")).unwrap();
 
-    let dry = lab.disk(&["prune", "-n", "--expire", "0s", "--json"]);
+    let dry = lab.disk(&["prune", "-n", "--expire", "1s", "--json"]);
     assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
 
-    let real = lab.disk(&["prune", "--expire", "0s", "--json"]);
+    let real = lab.disk(&["prune", "--expire", "1s", "--json"]);
     assert_failed_closed(&real);
     assert_eq!(real.json["error"], "unsafe_path", "{}", real.out);
     assert_eq!(

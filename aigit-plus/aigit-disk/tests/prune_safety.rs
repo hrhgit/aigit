@@ -321,7 +321,11 @@ fn prune_keeps_moved_or_corrupt_manifest_custom_root_and_moved_open_or_held() {
 
 fn start_paused_rebase(lab: &Lab, wt: &Path) {
     let seq_script = lab.root.join("seq-break.sh");
-    fs::write(&seq_script, "#!/bin/sh\nsed -i '1i break' \"$1\"\n").unwrap();
+    fs::write(
+        &seq_script,
+        "#!/bin/sh\ntmp=\"$1.aigit-test-tmp\"\n{ printf 'break\\n'; cat \"$1\"; } > \"$tmp\" && mv \"$tmp\" \"$1\"\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

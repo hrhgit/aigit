@@ -1,6 +1,7 @@
 //! `install` / `uninstall`、事件订阅、`--help` 一致性、只读 `status`（第 10 条）与非法配置报错。
 
 mod common;
+use aigit_plugin_kit::platform;
 use common::{DISK, Lab, TestRepo};
 use serde_json::json;
 
@@ -47,8 +48,13 @@ fn install_uninstall_idempotent_and_subscribes_events() {
 
     let st = lab.disk(&["status", "--json"]).json;
     assert_eq!(st["installed"], true);
-    assert_eq!(st["auto"]["on"], true);
-    assert!(st["auto"]["why"].is_null());
+    if platform::supports_process_table() {
+        assert_eq!(st["auto"]["on"], true);
+        assert!(st["auto"]["why"].is_null());
+    } else {
+        assert_eq!(st["auto"]["on"], false);
+        assert!(st["auto"]["why"].as_str().unwrap().contains("进程"));
+    }
 
     // 卸载后全部撤干净。
     let off = lab.disk(&["uninstall", "--json"]);

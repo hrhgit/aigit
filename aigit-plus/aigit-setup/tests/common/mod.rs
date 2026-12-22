@@ -109,7 +109,12 @@ impl Env {
         );
         repo.set_env(
             "CODEX_HOME",
-            repo.root.join(".codex").to_string_lossy().into_owned(),
+            repo.root
+                .canonicalize()
+                .unwrap()
+                .join(".codex")
+                .to_string_lossy()
+                .into_owned(),
         );
         repo.set_env(
             "DSH_HOME",
