@@ -19,6 +19,7 @@ fn program_help() -> String {
   tell        给工作目录里的 agent 挂话、确认前提或撤回
   context     读写同一中心各 agent 共用的上下文
   wake-token  打印叫醒口令（默认缺少时新建，--if-exists 只读）
+  sessions    读取各宿主保存的历史会话元数据
   hosts       列出随包宿主或输出工具匹配表
   host        独立宿主子插件的安装和事件入口
   hook        旧入口已停用，请使用宿主包提供的 hook 命令
@@ -65,6 +66,7 @@ pub fn text(command: Option<&str>) -> String {
         Some("wake-token") => {
             "用法：aigit agent wake-token [--if-exists] [--json]：默认缺少时新建口令；--if-exists 只读，缺少时 token 为 null".into()
         }
+        Some("sessions") => "用法：aigit agent sessions [--json]：读取各宿主保存的历史会话元数据".into(),
         Some("install") => format!(
             "用法：aigit agent install [--json]：登记到 {}",
             format_point_keys(crate::core::REGISTER_POINTS)

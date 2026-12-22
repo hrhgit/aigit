@@ -1,15 +1,18 @@
 //! 跨机器消息插件。
 mod provider;
+mod sessions;
 mod store;
 
 use aigit_max_kit::{AgentSession, MessageState, split_address};
 use aigit_plugin_kit::aigit::{TellAction, TellOutcome, TellReq, TellTarget, send_tell};
-use aigit_plugin_kit::{Global, Result, err, git::Git, now};
+use aigit_plugin_kit::{Global, Result, err, git::Git};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::path::Path;
 
 const FACT_KEY: &str = "aigit-multi.fact.message";
+const REFRESH_KEY: &str = "aigit-multi.factRefresh.message";
+const REFRESH_SECONDS: &str = "60";
 
 #[derive(Parser)]
 #[command(name = "aigit-message", version, about = "跨机器发送智能体消息")]
@@ -125,14 +128,20 @@ fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
         store::read(git)?;
     }
     let current = git.config(FACT_KEY)?;
-    let changed = current.as_deref().unwrap_or("off") != wanted;
-    if changed && !dry_run {
+    let fact_changed = current.as_deref().unwrap_or("off") != wanted;
+    let interval = if remove { "0" } else { REFRESH_SECONDS };
+    let refresh_changed = git.config(REFRESH_KEY)?.as_deref().unwrap_or("0") != interval;
+    if fact_changed && !dry_run {
         git.set_local_config(FACT_KEY, wanted)?;
     }
     if !remove && !dry_run {
         let start = cli.global.start()?;
-        refresh_local_sessions(git, &start, &machine_id(&start)?)?;
+        sessions::refresh(git, &start, &machine_id(&start)?)?;
     }
+    if refresh_changed && !dry_run {
+        git.set_local_config(REFRESH_KEY, interval)?;
+    }
+    let changed = fact_changed || refresh_changed;
     let report = json!({"ok":true,"changed":changed,"enabled":!remove,"dry_run":dry_run});
     let text = match (dry_run, remove) {
         (true, false) => "将启用消息同步",
@@ -196,9 +205,7 @@ fn send(
     if to_session == Some("") {
         return err("argument", "收件会话号不能为空");
     }
-    let sessions = current_sessions(&start);
     let sent = store::update(git, &mut |state| {
-        state.set_sessions(local_machine.clone(), sessions.clone(), now());
         Ok(state.send(
             &local_machine,
             from_agent.clone(),
@@ -221,7 +228,6 @@ fn send(
 fn inbox(cli: &Cli, git: &Git, agent: Option<&str>) -> Result<()> {
     let start = cli.global.start()?;
     let local_machine = machine_id(&start)?;
-    refresh_local_sessions(git, &start, &local_machine)?;
     let sync_error = sync_once(&start).err();
     let env_agent = std::env::var("AIGIT_AGENT").ok();
     let current_agent = agent.or(env_agent.as_deref());
@@ -246,7 +252,7 @@ fn sessions(
 ) -> Result<()> {
     let start = cli.global.start()?;
     let local_machine = machine_id(&start)?;
-    refresh_local_sessions(git, &start, &local_machine)?;
+    let history_errors = sessions::refresh(git, &start, &local_machine)?;
     let sync_error = sync_once(&start).err();
     let state = store::read(git)?;
     let query = search.map(str::to_lowercase);
@@ -284,6 +290,7 @@ fn sessions(
         "sessions": &entries,
         "fresh": sync_error.is_none(),
         "sync_error": sync_error.clone(),
+        "history_errors": &history_errors,
     });
     let mut text = if entries.is_empty() {
         "没有找到已上报的会话".to_string()
@@ -292,7 +299,7 @@ fn sessions(
             .iter()
             .map(|entry| {
                 let state = if entry["idle_since"].is_null() {
-                    "忙碌"
+                    "状态未知"
                 } else {
                     "闲置"
                 };
@@ -311,47 +318,11 @@ fn sessions(
     if let Some(error) = sync_error {
         text.push_str(&format!("\n同步未完成，会话列表可能不是最新的：{error}"));
     }
+    if !history_errors.is_empty() {
+        text.push_str(&format!("\n{} 个宿主历史读取有误", history_errors.len()));
+    }
     cli.global.say(report, text);
     Ok(())
-}
-
-fn refresh_local_sessions(git: &Git, start: &Path, machine: &str) -> Result<()> {
-    let sessions = current_sessions(start);
-    store::update(git, &mut |state| {
-        state.set_sessions(machine.to_owned(), sessions.clone(), now());
-        Ok(())
-    })?;
-    Ok(())
-}
-
-fn current_sessions(start: &Path) -> Vec<AgentSession> {
-    let Some((_, status)) = aigit_plugin_kit::aigit::json(start, &["agent", "status", "--json"])
-    else {
-        return Vec::new();
-    };
-    status["dirs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let session = entry["session"].as_str()?.trim();
-            let agent = entry["agent"].as_str()?.trim();
-            let dir = entry["dir"].as_str()?.trim();
-            if session.is_empty()
-                || agent.is_empty()
-                || dir.is_empty()
-                || !entry["session_ended"].is_null()
-            {
-                return None;
-            }
-            Some(AgentSession {
-                agent: agent.to_string(),
-                session: session.to_string(),
-                dir: dir.to_string(),
-                idle_since: entry["idle"].as_i64(),
-            })
-        })
-        .collect()
 }
 
 fn deliver_messages(
@@ -361,7 +332,7 @@ fn deliver_messages(
 ) -> Vec<Value> {
     // 同步可能花一段时间，实际投递只用此刻本机仍登记的会话。
     let filter = agent_filter.map(split_address);
-    let local = current_sessions(start);
+    let local = sessions::live(start);
     messages
         .iter()
         .map(|message| {

@@ -114,6 +114,13 @@ fn run_one_body(
     st: &mut State,
 ) -> Result<RoundOutcome> {
     let main_info = center.main_info(false)?;
+    let fact_failures = crate::facts::refresh(
+        repo,
+        cfg,
+        &main_info.machine,
+        run.started_at,
+        &mut st.fact_refresh_at,
+    );
 
     let found = sources::discover(repo, cfg, &main_info, run.prefetched_refs, st)?;
     let remote_refs = found.refs;
@@ -160,13 +167,18 @@ fn run_one_body(
         }
         return record_remote_error(repo, run.remote_name, st, run.started_at, run.started, e);
     }
-    if !run.opts.force_full
+    let outcome = if !run.opts.force_full
         && can_skip_idle(&ctx, st)
         && let Some(counts) = st.machine_counts
     {
-        return finish_idle(&ctx, st, counts);
+        finish_idle(&ctx, st, counts)
+    } else {
+        run_active_steps(&ctx, center, run.opts, st)
+    }?;
+    if !fact_failures.is_empty() {
+        return crate::err("fact_plugin", fact_failures.join("\n"));
     }
-    run_active_steps(&ctx, center, run.opts, st)
+    Ok(outcome)
 }
 
 /// 主远端离线时照常发布本机现状单、接收直连版本。保留主远端的回执和主干位置。

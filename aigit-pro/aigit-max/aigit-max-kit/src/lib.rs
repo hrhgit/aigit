@@ -241,7 +241,7 @@ impl Message {
     }
 }
 
-/// 本机最近上报的未结束会话。
+/// 一条已发现的会话元数据。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSession {
@@ -311,6 +311,13 @@ impl MessageState {
     }
 
     pub fn set_sessions(&mut self, machine: String, sessions: Vec<AgentSession>, seen_at: i64) {
+        if self
+            .sessions
+            .get(&machine)
+            .is_some_and(|current| current.sessions == sessions)
+        {
+            return;
+        }
         let seen_at = self.sessions.get(&machine).map_or(seen_at, |current| {
             seen_at.max(current.seen_at.saturating_add(1))
         });

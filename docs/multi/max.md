@@ -57,7 +57,11 @@ aigit message send <完整机器号> "请继续检查" --to-agent codex --to-ses
 aigit message inbox
 ```
 
-从 `aigit multi status --json` 或 `aigit message sessions` 取得收件机器号。会话列表包含机器、Agent 类型、会话号、工作目录和闲置状态。可以组合使用 `--machine`、`--agent` 和 `--search` 来查找。每台机器在运行 `message setup`、`sessions`、`send` 或 `inbox` 时记录本机未结束的会话，随后通过多机同步共享。`snapshot_at` 表示记录时间，离线机器的列表可能过期。
+从 `aigit multi status --json` 或 `aigit message sessions` 取得收件机器号。会话列表包含机器、Agent 类型、会话号、工作目录和已知的闲置时间。可以组合使用 `--machine`、`--agent` 和 `--search` 来查找。`snapshot_at` 表示列表上次变化的时间。
+
+`aigit agent sessions --json` 通过宿主适配器读取 Codex、Claude Code、Antigravity 和 DSH 保存的会话元数据，按当前仓库的工作树路径取出相关条目。历史会话和本机登记的活跃会话合在一份列表里，通过消息事实共享。会话正文留在宿主存储。适配器读取其运行环境可访问的宿主目录，例如 WSL 中的 Codex 和 Windows 桌面版 Codex 可以使用各自的存储。
+
+升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
 
 发送时必须给机器号。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。
 

@@ -7,6 +7,7 @@
 
 mod bg;
 mod lineage;
+mod sessions;
 mod wake;
 
 use self::bg::{
@@ -44,6 +45,10 @@ pub fn pre_tool_matcher() -> String {
 }
 
 impl Host for Agy {
+    fn sessions(&self) -> std::result::Result<Value, String> {
+        sessions::response()
+    }
+
     fn root_session(&self, event: &HookEvent) -> Option<String> {
         trim_non_empty(event.raw["rootConversationId"].as_str()?)
     }

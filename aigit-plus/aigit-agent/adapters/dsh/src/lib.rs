@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod metadata;
+mod sessions;
 mod tools;
 mod wake;
 use tools::{HOLD_SPEC, parse_tool};
@@ -22,6 +23,10 @@ use tools::{HOLD_SPEC, parse_tool};
 pub struct Dsh;
 
 impl Host for Dsh {
+    fn sessions(&self) -> std::result::Result<Value, String> {
+        sessions::response()
+    }
+
     fn root_session(&self, event: &HookEvent) -> Option<String> {
         let child = event.subagent.as_ref()?;
         if !child.parent_is_root {

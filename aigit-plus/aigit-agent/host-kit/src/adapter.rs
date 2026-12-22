@@ -140,6 +140,10 @@ pub fn run_with_hook(
             frame::send(&mut io::stdout().lock(), &metadata(host))?;
             Ok(0)
         }
+        Some("sessions") if args.len() == 1 => {
+            frame::send(&mut io::stdout().lock(), &host.sessions()?)?;
+            Ok(0)
+        }
         Some("setup") if args.len() == 1 => setup(),
         Some("hook") if args.len() <= 2 => {
             let mut raw = Vec::new();
@@ -150,7 +154,7 @@ pub fn run_with_hook(
         }
         Some("wake") if args.len() == 1 => wake(host),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | metadata",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | metadata | sessions",
             host.name()
         )),
     }

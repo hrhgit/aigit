@@ -115,6 +115,7 @@ aigit setup --remote origin --machine-name desktop
 | `aigit-multi.service` | 登录服务的登记标记，由安装和卸载命令维护 | 无 | 已做 |
 | `aigit-multi.drafts` | 版本提供方，`off` 停用 | `v1:versions` | 已做 |
 | `aigit-multi.fact.<名字>` | `v1:publish`、`v1:receive` 或 `v1:both` | 无 | 已做 |
+| `aigit-multi.factRefresh.<名字>` | 对已登记发布的事实提供方调用 `refresh` 的最短间隔，单位为秒 | `0` 表示不调用 | 已做 |
 | `aigit-multi.check` | 共有主干推前检查，`v1:<名字>` 或 `off` | 无 | 已做 |
 
 ## 状态与 `--json`

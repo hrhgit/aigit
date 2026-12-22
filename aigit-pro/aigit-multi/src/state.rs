@@ -118,6 +118,8 @@ pub struct State {
     /// 上次清扫远端孤儿引用的时间（Unix 秒；每天一次，空转的轮不动它）。
     #[serde(default)]
     pub last_sweep_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fact_refresh_at: BTreeMap<String, i64>,
     /// 按远端名记下上次合上共有主干的提交号（认强推改写用）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub synced_shared: BTreeMap<String, String>,

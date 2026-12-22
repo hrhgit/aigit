@@ -44,3 +44,16 @@ pub(crate) fn selected_cached(cwd: &Path, id: &str) -> Result<PathBuf, String> {
         },
     }
 }
+
+/// Read one host's persisted session metadata through its adapter.
+pub fn sessions(cwd: &Path, id: &str) -> Result<serde_json::Value, String> {
+    let program = selected_cached(cwd, id)?;
+    let reply: serde_json::Value = process::query(&program, "sessions", cwd)?;
+    if reply["version"] != crate::contract::CONTRACT_VERSION
+        || reply["id"].as_str() != Some(id)
+        || !reply["sessions"].is_array()
+    {
+        return Err(format!("{id} 宿主会话历史响应格式无效"));
+    }
+    Ok(reply)
+}

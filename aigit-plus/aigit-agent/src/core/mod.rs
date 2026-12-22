@@ -37,6 +37,7 @@ mod reverted;
 mod run;
 mod seen_store;
 mod session;
+mod sessions;
 mod snapshot;
 pub mod state;
 mod status;
@@ -115,6 +116,16 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
             let value = wake::token_cmd(&cwd, rest);
             Some(finish(&value, json, |v| {
                 v["token"].as_str().unwrap_or("").to_string()
+            }))
+        }
+        "sessions" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = sessions::command(&cwd);
+            Some(finish(&value, json, |v| {
+                format!(
+                    "已读取 {} 条历史会话",
+                    v["sessions"].as_array().map_or(0, Vec::len)
+                )
             }))
         }
         _ => None,

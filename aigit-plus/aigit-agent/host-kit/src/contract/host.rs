@@ -89,6 +89,12 @@ pub trait Host {
     /// Host id used for repository registration.
     fn name(&self) -> &'static str;
 
+    /// Read persisted session metadata without starting a model or returning
+    /// transcript contents.
+    fn sessions(&self) -> Result<Value, String> {
+        Err(format!("{} 不支持读取会话历史", self.name()))
+    }
+
     /// Extract structured fields from `payload` without cloning `payload` into
     /// `raw`. `hook` is the hook name given on the command line.
     /// `Ok(None)`: a hook this adapter does not use.

@@ -1,5 +1,6 @@
 //! Codex CLI host adapter (verified against `codex-cli 0.173.0`).
 
+mod history;
 mod lineage;
 mod wake;
 
@@ -26,6 +27,10 @@ const READ_ONLY_TOOLS: &str = "read_file list_dir grep_files find_files view_ima
 impl Host for Codex {
     fn name(&self) -> &'static str {
         aigit_host_kit::Bundled::Codex.as_str()
+    }
+
+    fn sessions(&self) -> Result<Value, String> {
+        serde_json::to_value(history::response()?).map_err(|error| error.to_string())
     }
 
     fn parse_fields(

@@ -31,6 +31,59 @@ fn assert_ok(output: &Out) -> Value {
 }
 
 #[test]
+fn background_sync_exchanges_new_history_in_both_directions() {
+    let cluster = Cluster::new("max-session-history", &["first", "second"]);
+    for (index, machine) in cluster.machines.iter().enumerate() {
+        link_plugins(machine);
+        machine.install_origin();
+        assert_ok(&run(machine, "message", &["setup"]));
+        let history = serde_json::json!({
+            "ok": true, "errors": [],
+            "sessions": [{
+                "dir": machine.repo(), "agent": "codex", "session": format!("history-{index}"),
+                "ended_at": 123
+            }]
+        });
+        machine.inner.write_exec(
+            &machine.inner.bin_dir.join("aigit-agent"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nstatus) printf '%s\\n' '{{\"ok\":true,\"dirs\":[]}}' ;;\nesac\n",
+                history
+            ),
+        );
+        machine.start_sync();
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if cluster.machines.iter().all(|machine| {
+            let path = machine.repo().join(".git/aigit/message/state.json");
+            let snapshot = std::fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            snapshot.is_some_and(|state| {
+                state["sessions"].as_object().is_some_and(|machines| {
+                    (0..2).all(|index| {
+                        machines.values().any(|snapshot| {
+                            snapshot["sessions"].as_array().is_some_and(|sessions| {
+                                sessions
+                                    .iter()
+                                    .any(|session| session["session"] == format!("history-{index}"))
+                            })
+                        })
+                    })
+                })
+            })
+        }) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "历史未双向同步");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    cluster.stop_and_assert_clean();
+}
+
+#[test]
 fn machines_share_board_values_and_direct_messages() {
     let cluster = Cluster::new("max-board-message", &["sender", "receiver"]);
     let sender = &cluster.machines[0];

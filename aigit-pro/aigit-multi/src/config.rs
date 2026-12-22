@@ -30,6 +30,7 @@ pub struct Config {
     /// 只拉来源，保留配置顺序。主干始终只认 remote。
     pub also: Vec<String>,
     pub facts: BTreeMap<String, crate::facts::Capability>,
+    pub fact_refresh: BTreeMap<String, u64>,
     /// 具备 offer 和 receive 两种能力的版本提供方。off 时仍可收发其余事实。
     pub drafts: Option<String>,
     pub check: Option<String>,
@@ -57,6 +58,7 @@ impl Default for Config {
             remote: None,
             also: Vec::new(),
             facts: BTreeMap::new(),
+            fact_refresh: BTreeMap::new(),
             drafts: Some("versions".into()),
             check: None,
             notify: false,
@@ -140,6 +142,14 @@ impl Config {
     }
 
     fn apply_pair(&mut self, key: &str, val: Option<&str>) -> Result<()> {
+        if let Some(name) = key.strip_prefix("aigit-multi.factrefresh.") {
+            crate::facts::validate_name(name)?;
+            let seconds = parse_u64(key, val, "需要非负整数秒")?;
+            if seconds != 0 {
+                self.fact_refresh.insert(name.into(), seconds);
+            }
+            return Ok(());
+        }
         if let Some(name) = key.strip_prefix("aigit-multi.fact.") {
             self.facts.insert(
                 name.to_string(),

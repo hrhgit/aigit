@@ -7,6 +7,7 @@
 
 mod wake;
 pub use wake::wake;
+pub mod session_history;
 
 use aigit_host_kit::contract::{
     HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
@@ -21,6 +22,24 @@ use std::path::{Path, PathBuf};
 pub struct Claude;
 
 impl Host for Claude {
+    fn sessions(&self) -> Result<Value, String> {
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| aigit_plugin_kit::platform::home_dir().map(|home| home.join(".claude")))
+            .ok_or("找不到 Claude Code 配置目录")?;
+        let mut scopes = Vec::new();
+        if let Some(extra) = std::env::var_os("AIGIT_SESSION_ROOTS") {
+            scopes.extend(std::env::split_paths(&extra));
+        }
+        scopes.sort();
+        scopes.dedup();
+        let sessions = session_history::scan_scopes(&config_dir, &scopes)?;
+        Ok(serde_json::json!({
+            "version": aigit_host_kit::contract::CONTRACT_VERSION,
+            "id": "claude",
+            "sessions": sessions,
+        }))
+    }
     fn name(&self) -> &'static str {
         aigit_host_kit::Bundled::Claude.as_str()
     }

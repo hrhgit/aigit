@@ -21,7 +21,7 @@ pub enum Capability {
     Both,
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
         || !name
             .bytes()
@@ -31,6 +31,40 @@ fn validate_name(name: &str) -> Result<()> {
         return err("config", format!("无效的事实提供方名称 {name}"));
     }
     Ok(())
+}
+
+pub(crate) fn refresh(
+    repo: &Repo,
+    cfg: &Config,
+    machine: &str,
+    now: i64,
+    last: &mut BTreeMap<String, i64>,
+) -> Vec<String> {
+    last.retain(|name, _| cfg.fact_refresh.contains_key(name));
+    let mut failures = Vec::new();
+    if !cfg.versions {
+        return failures;
+    }
+    for (name, seconds) in &cfg.fact_refresh {
+        if !matches!(
+            cfg.facts.get(name),
+            Some(Capability::Publish | Capability::Both)
+        ) {
+            continue;
+        }
+        if last.get(name).is_some_and(|previous| {
+            let elapsed = now.saturating_sub(*previous);
+            elapsed >= 0 && (elapsed as u64) < *seconds
+        }) {
+            continue;
+        }
+        let args = json!({"protocol":1,"op":"refresh","machine":machine});
+        if let Err(error) = invoke_provider(repo, name, &args, cfg.remote_timeout_duration()) {
+            failures.push(error.message);
+        }
+        last.insert(name.clone(), now);
+    }
+    failures
 }
 
 pub(crate) fn provider(key: &str, value: Option<&str>) -> Result<Option<String>> {
@@ -156,19 +190,27 @@ pub(crate) fn locate(repo: &Repo, name: &str) -> Result<std::path::PathBuf> {
 }
 
 pub(crate) fn invoke(ctx: &RoundCtx<'_>, name: &str, args: &Value) -> Result<Value> {
+    invoke_provider(ctx.repo, name, args, ctx.timeout())
+}
+
+fn invoke_provider(
+    repo: &Repo,
+    name: &str,
+    args: &Value,
+    timeout: Option<std::time::Duration>,
+) -> Result<Value> {
     let input = serde_json::to_vec(args)?;
-    let program = locate(ctx.repo, name)?;
-    let mut command = aigit::command_with(&ctx.repo.common_dir, Some(program.as_os_str()));
+    let program = locate(repo, name)?;
+    let mut command = aigit::command_with(&repo.common_dir, Some(program.as_os_str()));
     command
         .env("AIGIT_EXE", aigit::exe())
         .args(["multi-facts", "--json"]);
-    let output =
-        platform::run_with_timeout(&mut command, Some(&input), ctx.timeout()).map_err(|e| {
-            Error::new(
-                "fact_plugin",
-                format!("无法调用 aigit {name} multi-facts：{e}"),
-            )
-        })?;
+    let output = platform::run_with_timeout(&mut command, Some(&input), timeout).map_err(|e| {
+        Error::new(
+            "fact_plugin",
+            format!("无法调用 aigit {name} multi-facts：{e}"),
+        )
+    })?;
     let TimedOutput::Completed(out) = output else {
         return err("fact_plugin", format!("aigit {name} multi-facts 超时"));
     };
