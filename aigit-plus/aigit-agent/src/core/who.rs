@@ -66,18 +66,25 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
         .as_ref()
         .and_then(|sub| sub.id.clone())
         .filter(|id| !id.trim().is_empty());
+    let data = place.data();
+    let dir = place.root.to_string_lossy();
+    let path = log_path(&data, &dir);
+    fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("创建文件修改记录目录失败：{e}"))?;
+    let _lock = fsutil::lock_exclusive_checked(&lock_path(&data, &dir))
+        .map_err(|e| format!("锁定文件修改记录失败：{e}"))?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_path(&place.data(), &place.root.to_string_lossy()))
+        .open(path)
         .map_err(|e| format!("打开文件修改记录失败：{e}"))?;
     for path in &step.files {
         let (old_blob, new_blob) = blobs.get(path).cloned().unwrap_or_default();
         let row = json!({
             "at": now(),
             "path": path,
-            "host": event.host,
-            "session": event.session,
+            "host": event.host.as_str(),
+            "session": event.session.as_deref(),
             "actor": actor,
             "tool": event.tool.as_ref().map(|tool| tool.name.as_str()),
             "tool_id": event.tool.as_ref().and_then(|tool| tool.id.as_deref()),
@@ -119,18 +126,10 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
     };
     let data = place.data();
     let dir = place.root.to_string_lossy();
-    let lock = match fsutil::lock_shared_checked(&lock_path(&data, &dir)) {
-        Ok(lock) => lock,
-        Err(e) => return failure("io", format!("读取文件修改记录失败：{e}")),
-    };
     let entries = match read_entries(&log_dir(&data), &relative) {
         Ok(entries) => entries,
-        Err(e) => {
-            drop(lock);
-            return failure("io", format!("读取文件修改记录失败：{e}"));
-        }
+        Err(e) => return failure("io", format!("读取文件修改记录失败：{e}")),
     };
-    drop(lock);
     json!({"ok": true, "path": relative, "entries": entries})
 }
 
@@ -141,10 +140,17 @@ fn read_entries(dir: &Path, wanted: &str) -> std::io::Result<Vec<Value>> {
     };
     for entry in files {
         let entry = entry?;
-        if entry.path().extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
             continue;
         }
-        let file = match fs::File::open(entry.path()) {
+        let lock_file = path.with_extension("lock");
+        let _lock = match fsutil::lock_shared_checked(&lock_file) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),

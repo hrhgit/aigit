@@ -13,6 +13,7 @@ use super::looklog;
 use super::record;
 use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};
+use super::who;
 use crate::contract::{Reply, Tool};
 
 /// Whether `refresh` on `snap` could read `session.seen` or `session.writers`.
@@ -104,6 +105,9 @@ pub(super) fn after_tool(
 
     let (reads, read_ranges) = collect_reads(call, tool);
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
+    if let Err(e) = who::record(&call.place, &step, call.event) {
+        eprintln!("aigit-agent: {e}");
+    }
     if need_seen_for_after_tool(call, &locked.state, &reads, &read_ranges, &step) {
         locked.ensure_seen_loaded()?;
     }

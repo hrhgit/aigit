@@ -54,6 +54,8 @@ use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
+pub const WHO_USAGE: &str = who::USAGE;
+
 pub use context::CONTEXT_USAGE;
 pub use events::SUBSCRIBED_EVENTS;
 pub use tell::{NAME, REGISTER_POINTS, TELL_USAGE};
