@@ -2,6 +2,7 @@
 
 mod common;
 use common::{Lab, lines, text_of};
+use std::path::Path;
 
 const NOTICE_BIG: &str = "aigit-bigfile:notice:src/big.rs";
 const NOTICE_MORE: &str = "aigit-bigfile:notice:src/more.rs";
@@ -34,10 +35,11 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
             && call.iter().any(|a| a == "stdin=src/big.rs"),
         "附注要挂在文件上：{call:?}"
     );
-    assert_eq!(
-        lab.agent_cwds().last().map(String::as_str),
-        Some(a.to_str().unwrap()),
-        "经 -C 切到工作目录"
+    let agent_cwd = lab.agent_cwds().pop().expect("agent command was run");
+    assert!(
+        aigit_plugin_kit::fsutil::same_dir(Path::new(&agent_cwd), &a),
+        "经 -C 切到工作目录：expected {}, got {agent_cwd}",
+        a.display()
     );
     let text = text_of(call).unwrap();
     assert!(text.starts_with("aigit-bigfile："), "{text}");
