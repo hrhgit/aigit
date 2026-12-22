@@ -498,7 +498,7 @@ echo '{"ok":true,"token":"query-sentinel"}'
     cmd.env_clear()
         .current_dir(tmp.path())
         .env("AIGIT_AGENT_BIN", &base)
-        .env("EXPECTED_DIR", &dir)
+        .env("EXPECTED_DIR", fs::canonicalize(&dir).unwrap())
         .env("GIT_DIR", tmp.path())
         .env("GIT_WORK_TREE", tmp.path())
         .env("GIT_COMMON_DIR", tmp.path())
