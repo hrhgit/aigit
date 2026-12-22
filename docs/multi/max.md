@@ -61,6 +61,12 @@ aigit message inbox
 
 `aigit agent sessions --json` 通过宿主适配器读取 Codex、Claude Code、Antigravity 和 DSH 保存的会话元数据，按当前仓库的工作树路径取出相关条目。历史会话和本机登记的活跃会话合在一份列表里，通过消息事实共享。会话正文留在宿主存储。适配器读取其运行环境可访问的宿主目录，例如 WSL 中的 Codex 和 Windows 桌面版 Codex 可以使用各自的存储。
 
+仓库迁到新路径后，可以用本仓库的 `aigit-agent.host.<宿主>.historyRoot` 登记旧工作目录的绝对路径。这个键可重复添加，默认只读取当前工作树的会话。额外目录只用于指定宿主的历史列表，记录保留宿主保存的原路径和标题。例如在 Windows 原生克隆内登记 Codex 曾经使用的 WSL 目录：
+
+```powershell
+git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubuntu-24.04\srv\aigit'
+```
+
 升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
 
 消息事实会携带会话标题。旧版接收端会拒绝带标题的事实。启用标题前，请一起升级参与消息同步的机器。
