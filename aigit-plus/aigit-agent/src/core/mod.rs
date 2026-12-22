@@ -39,6 +39,7 @@ mod seen_store;
 mod session;
 mod sessions;
 mod snapshot;
+mod start;
 pub mod state;
 mod status;
 mod store;
@@ -55,6 +56,7 @@ use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
 pub const WHO_USAGE: &str = who::USAGE;
+pub const START_USAGE: &str = start::USAGE;
 
 pub use context::CONTEXT_USAGE;
 pub use events::SUBSCRIBED_EVENTS;
@@ -131,6 +133,7 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
                 )
             }))
         }
+        "start" => Some(start::command(&cwd, rest, leading_json)),
         "who" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = who::command(&cwd, rest);

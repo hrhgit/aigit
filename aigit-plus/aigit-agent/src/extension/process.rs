@@ -81,7 +81,7 @@ pub(super) enum CallError {
 }
 
 impl CallError {
-    fn message(self) -> String {
+    pub(super) fn message(self) -> String {
         match self {
             Self::NotSent(why) | Self::Started(why) => why,
         }

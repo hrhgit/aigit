@@ -12,12 +12,20 @@ fn main() {
     let mut args = env::args_os();
     let program = PathBuf::from(args.next().unwrap());
     let arg = args.next().unwrap();
+    if arg == "native" {
+        let argv: Vec<_> = args.map(|arg| arg.into_string().unwrap()).collect();
+        fs::write("native.argv", argv.join("\0")).unwrap();
+        let mut input = Vec::new();
+        io::stdin().read_to_end(&mut input).unwrap();
+        fs::write("native.stdin", input).unwrap();
+        return;
+    }
     assert!(args.next().is_none());
     if arg == "sleep" {
         std::thread::sleep(Duration::from_secs(30));
         return;
     }
-    assert!(arg == "setup" || arg == "wake");
+    assert!(arg == "setup" || arg == "wake" || arg == "metadata" || arg == "launch");
     let n = (0..)
         .find(|n| !program.with_extension(format!("{n}.in")).exists())
         .unwrap();

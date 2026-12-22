@@ -11,9 +11,11 @@ use aigit_host_kit::contract::{
     TurnEnd, WakeCall, WakeOutcome,
 };
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64};
+use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+pub mod launch;
 mod metadata;
 mod sessions;
 mod tools;
@@ -23,6 +25,14 @@ use tools::{HOLD_SPEC, parse_tool};
 pub struct Dsh;
 
 impl Host for Dsh {
+    fn can_launch(&self) -> bool {
+        true
+    }
+
+    fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+        launch::plan(request)
+    }
+
     fn sessions(&self) -> std::result::Result<Value, String> {
         sessions::response()
     }

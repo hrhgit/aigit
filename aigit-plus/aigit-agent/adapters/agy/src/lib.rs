@@ -6,6 +6,7 @@
 //! protojson stdout contract.
 
 mod bg;
+mod launch;
 mod lineage;
 mod sessions;
 mod wake;
@@ -20,6 +21,7 @@ use aigit_host_kit::contract::{
 use aigit_host_kit::fields::{
     self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64, trim_non_empty,
 };
+use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -45,6 +47,14 @@ pub fn pre_tool_matcher() -> String {
 }
 
 impl Host for Agy {
+    fn can_launch(&self) -> bool {
+        true
+    }
+
+    fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+        launch::plan(request)
+    }
+
     fn sessions(&self) -> std::result::Result<Value, String> {
         sessions::response()
     }

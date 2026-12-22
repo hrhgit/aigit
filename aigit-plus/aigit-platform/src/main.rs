@@ -144,7 +144,7 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        return aigit_plugin_kit::err(issue.code(), issue.description());
+                        return aigit_plugin_kit::err(_issue.code(), _issue.description());
                     }
                 }
                 Err(issue) => {

@@ -96,6 +96,17 @@
 | agy | CLI 与 TUI 生效 | Antigravity App 生效（共用 `~/.gemini/config/plugins/`） | Antigravity IDE、VS Code/VS/Eclipse 扩展与本机 `agy acp` 生效；`--remote-agent` 不带本机插件 |
 | dsh | `headless` profile 生效；无内置 TUI | Desktop profile 生效（由桌面应用管理安装） | Web、ACP、SDK profile 分别装入即生效；无独立官方 IDE 插件包 |
 
+## 前台启动与续开
+
+用 [aigit agent start](../launch.md) 指定宿主。模型和强度可在新开或续开时传入，具体取值由安装的宿主及模型决定。
+
+| 宿主 ID | 新开与续开 | 模型和思考强度 |
+|---|---|---|
+| `codex` | 前台 Codex CLI。`--resume` 使用会话 UUID | `--model` 接受 Codex 模型名，`--effort` 使用该模型的思考强度 |
+| `claude` | 前台 Claude Code CLI。`--resume` 使用会话 UUID | `--model` 接受模型名或 `sonnet` 等别名，`--effort` 使用 `low`、`medium`、`high`、`xhigh` 或 `max` |
+| `agy` | 前台 Antigravity CLI。`--resume` 使用会话 UUID | `--model` 接受 Antigravity 模型名，`--effort` 使用 `none`、`low`、`medium`、`high`、`xhigh` 或 `max` |
+| `dsh` | DSH headless 在前台运行单轮，须传 `--prompt`。`--resume` 使用 `session-<UUID>` | `--model` 使用 `<提供方>/<模型>`。传 `--effort` 时须同时指定模型 |
+
 ## 子 agent 对照
 
 | 宿主 | 认出子 agent | 认出上级 | 子 agent 结束 hook | 能让它接着做 | 工具结果进谁的上下文 |

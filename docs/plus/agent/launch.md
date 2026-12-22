@@ -1,0 +1,55 @@
+# 启动与续开宿主会话
+
+在接入 aigit 的工作目录中运行 `aigit agent start`，直接指定宿主 ID。默认新开会话。`--resume` 使用该宿主保存的原会话 ID，保留会话上下文。`--model` 和 `--effort` 为本次启动指定模型和思考强度，省略时由宿主决定。
+
+```text
+aigit agent start <宿主ID> [--resume <原会话ID>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--dry-run [--json]]
+```
+
+在当前目录打开 Codex，或为 Claude Code 选择模型和思考强度。
+
+```sh
+aigit agent start codex
+aigit agent start claude --model sonnet --effort high
+```
+
+退出原会话后，在原工作目录用同一会话 ID 续开。将示例中的 `SESSION_ID` 换成实际会话 ID。
+
+```sh
+aigit agent start claude --resume SESSION_ID --model sonnet --effort medium
+aigit agent start codex --prompt "总结工作区最近的改动"
+```
+
+续开时指定的选项用于后续轮次。宿主仍在运行时，可以在会话里用宿主原生的模型选择控件。模型名称和强度值由宿主及模型决定，见[随包宿主的启动选项](hosts/README.md#前台启动与续开)。
+
+命令使用 Windows 原生或 WSL 当前环境里的宿主程序，在当前终端前台运行。可以用 `aigit -C <工作目录> agent start` 选择另一个工作目录。每个工作目录的当前会话由收到的宿主 `session_start` 确定，需并行工作时可为新会话指定另一个已接入的工作目录。
+
+`--dry-run` 预览所选的可执行文件及参数。`--dry-run --json` 输出机器可读的启动计划，两种模式均不启动宿主。
+
+```sh
+aigit agent start claude --model sonnet --effort high --dry-run --json
+```
+
+## 宿主适配协议
+
+底座沿用[宿主子插件协议 v1](host-wire.md)的登记和随包查找规则选择适配器。支持本操作的适配器在 `metadata` 响应里加 `"session_launch":true`。未声明时底座报告该宿主不支持会话启动。
+
+底座以目标工作目录为 `cwd` 运行 `<program> launch`。请求是 stdin 的一行 JSON，响应是 stdout 的一行 JSON。成功计划和结构化拒绝均在写出响应后以 `0` 退出。复用已有调用的 5 秒时限和 4 MiB 帧上限。适配器在这一步只生成启动计划。
+
+```json
+{"version":1,"id":"demo","session":null,"model":"demo-model","effort":"high","prompt":null}
+```
+
+`version` 和 `id` 必填。其余四个字段为字符串或 `null`。`session:null` 表示新会话，非空字符串表示续开该会话。`model`、`effort` 或 `prompt` 为 `null` 时省略相应的原生参数。适配器负责把选项映射到本家宿主支持的形式。
+
+```json
+{"version":1,"id":"demo","ok":true,"plan":{"program":"/usr/local/bin/demo","args":["--model","demo-model","--effort","high"]}}
+```
+
+`plan.program` 是可执行文件的绝对路径。`plan.args` 是按传入顺序排列的参数数组。底座校验响应版本及宿主 ID，在同一工作目录直接执行计划并继承终端。计划中的每个参数都是直接传给宿主的原始值。适配器负责按宿主的参数语法传递首条消息和会话 ID。启动计划不会作为消息发给模型，生成计划也不修改配置。
+
+遇到不支持的选项或无法找到宿主程序时，适配器返回结构化错误。底座向用户显示 `message`。
+
+```json
+{"version":1,"id":"demo","ok":false,"error":"unsupported","message":"该宿主不支持指定思考强度"}
+```

@@ -5,6 +5,7 @@
 //! `PostToolUseFailure`, `SubagentStop`, `Stop`, `StopFailure`) to and from the
 //! unified `aigit-agent` contract (`aigit_host_kit::contract`).
 
+mod launch;
 mod wake;
 pub use wake::wake;
 pub mod session_history;
@@ -15,6 +16,7 @@ use aigit_host_kit::contract::{
 };
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use aigit_host_kit::files::read_json;
+use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,14 @@ use std::path::{Path, PathBuf};
 pub struct Claude;
 
 impl Host for Claude {
+    fn can_launch(&self) -> bool {
+        true
+    }
+
+    fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+        launch::launch(request)
+    }
+
     fn sessions(&self) -> Result<Value, String> {
         let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)

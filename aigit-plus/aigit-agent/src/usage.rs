@@ -20,6 +20,7 @@ fn program_help() -> String {
   context     读写同一中心各 agent 共用的上下文
   wake-token  打印叫醒口令（默认缺少时新建，--if-exists 只读）
   sessions    读取各宿主保存的历史会话元数据
+  start       指定宿主启动新会话或续开已有会话
   who         查看文件记录到的修改者
   hosts       列出随包宿主或输出工具匹配表
   host        独立宿主子插件的安装和事件入口
@@ -68,6 +69,7 @@ pub fn text(command: Option<&str>) -> String {
             "用法：aigit agent wake-token [--if-exists] [--json]：默认缺少时新建口令；--if-exists 只读，缺少时 token 为 null".into()
         }
         Some("sessions") => "用法：aigit agent sessions [--json]：读取各宿主保存的历史会话元数据".into(),
+        Some("start") => crate::core::START_USAGE.into(),
         Some("who") => crate::core::WHO_USAGE.into(),
         Some("install") => format!(
             "用法：aigit agent install [--json]：登记到 {}",
@@ -97,7 +99,7 @@ pub fn asked(args: &[String]) -> bool {
         match arg.as_str() {
             "--help" | "-h" => return true,
             "--key" | "--text" | "--expect" | "--path" | "--paths-from" | "--version"
-            | "--main" => {
+            | "--main" | "--resume" | "--model" | "--effort" | "--prompt" => {
                 rest.next();
             }
             _ => {}

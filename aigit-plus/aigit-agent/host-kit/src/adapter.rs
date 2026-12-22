@@ -3,7 +3,9 @@
 use crate::{
     client,
     contract::{CONTRACT_VERSION, HookEvent, Host, Output, WakeCall},
-    frame, native, replay,
+    frame,
+    launch::LaunchFrame,
+    native, replay,
     wire::{WakeRequest, WakeResponse},
 };
 use aigit_plugin_kit::platform;
@@ -115,12 +117,37 @@ fn wake(host: &dyn Host) -> Result<i32, String> {
 fn metadata(host: &dyn Host) -> Value {
     let mut matchers = json!(host.before_tool_spec());
     let text = host.render_matchers(&mut matchers);
-    json!({
+    let mut metadata = json!({
         "version": CONTRACT_VERSION,
         "id": host.name(),
         "matchers": matchers,
         "text": text,
-    })
+    });
+    if host.can_launch() {
+        metadata["session_launch"] = json!(true);
+    }
+    metadata
+}
+
+fn launch(host: &dyn Host) -> Result<i32, String> {
+    let frame: LaunchFrame = frame::read_line(&mut io::stdin().lock(), "读取会话启动请求")?;
+    if frame.version != CONTRACT_VERSION || frame.id != host.name() {
+        return Err("会话启动请求的宿主名或版本不匹配".into());
+    }
+    let mut reply = json!({"version": CONTRACT_VERSION, "id": host.name()});
+    match host.launch(&frame.request) {
+        Ok(plan) => {
+            reply["ok"] = json!(true);
+            reply["plan"] = json!(plan);
+        }
+        Err(error) => {
+            reply["ok"] = json!(false);
+            reply["error"] = json!(error.code);
+            reply["message"] = json!(error.message);
+        }
+    }
+    frame::send(&mut io::stdout().lock(), &reply)?;
+    Ok(0)
 }
 
 /// Run a standalone native adapter using the common command-line protocol.
@@ -145,6 +172,7 @@ pub fn run_with_hook(
             Ok(0)
         }
         Some("setup") if args.len() == 1 => setup(),
+        Some("launch") if args.len() == 1 => launch(host),
         Some("hook") if args.len() <= 2 => {
             let mut raw = Vec::new();
             io::stdin()
@@ -154,7 +182,7 @@ pub fn run_with_hook(
         }
         Some("wake") if args.len() == 1 => wake(host),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | metadata | sessions",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | metadata | sessions | launch",
             host.name()
         )),
     }

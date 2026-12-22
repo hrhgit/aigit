@@ -7,6 +7,8 @@ use aigit_plugin_kit::testing::{RunOut, TestRepo};
 use serde_json::{Value, json};
 #[path = "host_extensions/fixture.rs"]
 mod fixture;
+#[path = "host_extensions/launch.rs"]
+mod launch;
 #[path = "host_extensions/validation.rs"]
 mod validation;
 use fixture::{recorded, script};

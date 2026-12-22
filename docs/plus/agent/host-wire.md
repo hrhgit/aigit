@@ -171,7 +171,11 @@ PY
    - `"uncertain"`，或非零退出/超时/格式错/必填字段重复/版本或 `id` 不符/未知 `outcome`：按未确认（`Unconfirmed`）处理——保留本次待办并置 `wake_unconfirmed:true` 与 `due_next_turn:true`（**不再自动重叫该条**，留待下次正常 hook 送出），同时**保留会话空闲态**（不误翻 `Busy`，新到的无关待办仍可正常叫醒），记 `woken.ok = false`。
 4. **并发与代际**：在途待办挂 **30 秒** `waking_until` 租约；回写前核对 `session_gen`、`session.id`、`ended` 与待办指纹/租约。`on-event` 多目录唤醒总预算 10 秒，连续 4 轮未收敛挂 `wake_failed` 警报。
 
-## 7. 诊断、边界与性能取舍
+## 7. 前台启动与续开
+
+适配器可声明启动能力，提供本机宿主的启动参数。见[会话启动协议](launch.md#宿主适配协议)。
+
+## 8. 诊断、边界与性能取舍
 
 - **诊断**：`aigit setup --host <id> --check --json` 看 `hosts[]`（含 `program`、`dirs`、`missing_dirs`，用户另行登记的额外宿主带 `external:true`）及 `host_not_registered`/`host_setup_unsupported`/`host_setup_protocol`/`extra_host_failed`；`aigit agent status --json` 看 `session`、`idle`、`woken`、`alarms` 与 `held[]` 的 `sent`（待回执）、`wake_unconfirmed`（唤醒未确认）。`setup`/`wake` 非零退出且 stdout 无非空 `message` 时，底座截取最多 **4096 字节** stderr。端到端自检见 `python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py --bin-dir <debug目录> --json`。
 - **已知边界**：`written:true` 仅证明交到宿主通道，不证明模型已读；写出原生回复后发回执前崩溃会触发至少一次投递（但绝不重复发布/入队）；无常驻服务，不可唤醒或 `wake_unconfirmed` 的待办留待下次 hook；适配器子进程不得继承管道句柄（否则 5 秒读完等待超时并杀进程组）；仅协议大版本变化时要求新 `session_start`。

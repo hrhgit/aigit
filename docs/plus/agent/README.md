@@ -19,6 +19,7 @@
 | [state.md](state.md) | 状态文件、侧车、单条读路径、损坏重建、锁、配置与 `status` |
 | [context.md](context.md) | 中心级共用上下文的第一阶段命令、边界和后续注入建议 |
 | [subagents.md](subagents.md) | 子 agent 唯一登记表 `session.agents`、遗忘淘汰与单遍目录定位 |
+| [launch.md](launch.md) | 指定宿主启动或续开会话，选择模型与思考强度 |
 | [wake.md](wake.md) | 叫醒闲着的会话：触发、新鲜度、4 轮警报、口令与局限 |
 | [hosts/README.md](hosts/README.md) | 四家随包宿主对照表（回话能力、回合判定、叫醒、前端与子 agent） |
 | [host-wire.md](host-wire.md) | 外部宿主子插件协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |

@@ -10,6 +10,7 @@ pub mod contract;
 pub mod fields;
 pub mod files;
 pub mod frame;
+pub mod launch;
 pub mod native;
 pub mod replay;
 pub mod setup;

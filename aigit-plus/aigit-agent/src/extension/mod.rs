@@ -2,12 +2,14 @@
 
 mod hook;
 mod inproc;
+mod launch;
 mod process;
 mod setup;
 mod wake;
 
 pub use hook::serve;
 pub use inproc::run_bundled_hook;
+pub(crate) use launch::launch_plan;
 pub(crate) use process::query;
 pub use process::{InvokeError, invoke, invoke_with_reply};
 pub use setup::setup;

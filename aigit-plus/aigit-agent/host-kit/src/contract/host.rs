@@ -306,6 +306,22 @@ pub trait Host {
         false
     }
 
+    /// Whether this adapter can prepare native commands for opening sessions.
+    fn can_launch(&self) -> bool {
+        false
+    }
+
+    /// Plan a new session or a resume without starting the host process.
+    fn launch(
+        &self,
+        _request: &crate::launch::LaunchRequest,
+    ) -> Result<crate::launch::LaunchPlan, crate::launch::LaunchError> {
+        Err(crate::launch::LaunchError::new(
+            "launch_unsupported",
+            "这个宿主不支持从 aigit 启动会话",
+        ))
+    }
+
     /// Whether `wake` itself makes sure the session is idle (or holds the notes
     /// until the running turn is over), so the core may wake after an unverified
     /// turn end. Hosts that would cut into a busy session say `false` and are

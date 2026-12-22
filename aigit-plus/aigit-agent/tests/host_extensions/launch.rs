@@ -1,0 +1,136 @@
+use super::{AGENT, adapter, recorded, repository, script};
+use aigit_plugin_kit::testing::TestRepo;
+use serde_json::json;
+use std::fs;
+
+fn initialized() -> TestRepo {
+    let repo = repository();
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    repo.init_aigit();
+    repo.link_bin(AGENT, "aigit-agent");
+    repo
+}
+
+#[test]
+fn launch_dry_run_and_foreground_preserve_the_selected_host_and_arguments() {
+    let repo = initialized();
+    let demo = adapter(&repo, "demo");
+    let other = adapter(&repo, "other");
+    let native = repo.link_bin(&demo, "native host");
+    let dir = repo.repo.join("nested dir");
+    fs::create_dir(&dir).unwrap();
+
+    let session = "e6a1402b-b6b5-4013-80d8-000000000001";
+    let prompt = "--请解释引号 \"与空格\" & > should-not-exist";
+    let request = json!({
+        "version":1, "id":"demo", "session":session,
+        "model":"picked-model", "effort":"high", "prompt":prompt
+    });
+    let argv = [
+        "native",
+        "--session",
+        session,
+        "--model",
+        "picked-model",
+        "--effort",
+        "high",
+        "--",
+        prompt,
+    ];
+    let plan = json!({"program":native,"args":argv});
+    let metadata = json!({"version":1,"id":"demo","session_launch":true});
+    let response = json!({"version":1,"id":"demo","ok":true,"plan":plan});
+    for index in [0, 2] {
+        script(&demo, index, "", &metadata);
+        script(&demo, index + 1, "", &response);
+    }
+    let args = [
+        "-C",
+        dir.to_str().unwrap(),
+        "agent",
+        "start",
+        "demo",
+        "--resume",
+        session,
+        "--model",
+        "picked-model",
+        "--effort",
+        "high",
+        "--prompt",
+        prompt,
+    ];
+    let dry_args = [args.as_slice(), &["--dry-run", "--json"]].concat();
+    let dry = repo.aigit_plain(&repo.root, &dry_args, &[], None);
+    assert_eq!(dry.code, 0, "{dry:?}");
+    assert_eq!(dry.json["ok"], true);
+    assert_eq!(dry.json["agent"], "demo");
+    assert_eq!(dry.json["plan"], plan);
+    assert!(fs::read(demo.with_extension("0.in")).unwrap().is_empty());
+    assert_eq!(recorded(&demo, 1), request);
+    assert!(
+        !dir.join("native.argv").exists(),
+        "dry run launched native host"
+    );
+
+    let terminal_input = b"next turn input\n";
+    let out = repo.aigit_plain(&repo.root, &args, &[], Some(terminal_input));
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(recorded(&demo, 3), request);
+    assert_eq!(
+        fs::read_to_string(dir.join("native.argv")).unwrap(),
+        argv[1..].join("\0")
+    );
+    assert_eq!(fs::read(dir.join("native.stdin")).unwrap(), terminal_input);
+    assert!(!dir.join("should-not-exist").exists());
+    assert!(!other.with_extension("0.in").exists());
+}
+
+#[test]
+fn launch_stops_when_capability_is_absent_or_the_adapter_refuses() {
+    let repo = initialized();
+    let legacy = adapter(&repo, "legacy");
+    let demo = adapter(&repo, "demo");
+    let native = repo.link_bin(&demo, "native host");
+    script(&legacy, 0, "", &json!({"version":1,"id":"legacy"}));
+    let metadata = json!({"version":1,"id":"demo","session_launch":true});
+    let refused = json!({
+        "version":1, "id":"demo", "ok":false, "error":"unsupported_effort",
+        "message":"adapter rejected requested effort",
+        "plan":{"program":native,"args":["native"]}
+    });
+    for index in [0, 2] {
+        script(&demo, index, "", &metadata);
+        script(&demo, index + 1, "", &refused);
+    }
+
+    let start = |id: &str, args: &[&str]| {
+        let args = [&["agent", "start", id, "--dry-run"][..], args].concat();
+        let out = repo.aigit_raw(&repo.repo, &args, &[], None);
+        assert_eq!(out.code, 1, "{out:?}");
+        assert_eq!(out.json["ok"], false);
+        out.json
+    };
+    assert_eq!(start("legacy", &[])["error"], "launch_unsupported");
+    assert!(!legacy.with_extension("1.in").exists());
+
+    assert_eq!(
+        start("demo", &["--effort", "unknown"])["error"],
+        "unsupported_effort"
+    );
+    assert_eq!(
+        recorded(&demo, 1),
+        json!({
+            "version":1, "id":"demo", "session":null, "model":null,
+            "effort":"unknown", "prompt":null
+        })
+    );
+    let out = repo.aigit_plain(
+        &repo.repo,
+        &["agent", "start", "demo", "--effort", "unknown"],
+        &[],
+        None,
+    );
+    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(recorded(&demo, 3), recorded(&demo, 1));
+    assert!(!repo.repo.join("native.argv").exists());
+}
