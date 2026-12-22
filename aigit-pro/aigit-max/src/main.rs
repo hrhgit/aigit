@@ -94,8 +94,17 @@ fn dispatch(cli: &Cli) -> Result<()> {
 
 fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
     let wanted = if remove { "off" } else { "v1:both" };
+    if !remove && git.config("aigit-multi.remote")?.is_none() {
+        return err("config", "请先运行 aigit multi install 接入多机远端");
+    }
     if !remove && !git.config_bool("aigit-multi.versions", true)? {
-        return err("config", "当前只共享主干，请先运行 aigit multi install --no-drafts");
+        return err(
+            "config",
+            "当前只共享主干，请先运行 aigit multi install --no-drafts",
+        );
+    }
+    if !remove && !dry_run {
+        store::read(git)?;
     }
     let current = git.config(FACT_KEY)?;
     let changed = current.as_deref().unwrap_or("off") != wanted;
@@ -104,9 +113,9 @@ fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
     }
     if !remove && !dry_run {
         store::update(git, &mut |state| {
-            state.validate().map_err(|message| {
-                aigit_plugin_kit::Error::new("format", message)
-            })?;
+            state
+                .validate()
+                .map_err(|message| aigit_plugin_kit::Error::new("format", message))?;
             Ok(())
         })?;
     }
@@ -131,18 +140,43 @@ fn machine_id(start: &Path) -> Result<String> {
         .ok_or_else(|| aigit_plugin_kit::Error::new("aigit", "aigit status 未返回机器号"))
 }
 
+fn sync_once(start: &Path) -> std::result::Result<(), String> {
+    let output = aigit_plugin_kit::aigit::run(start, &["multi", "run", "--once", "--json"], None)
+        .ok_or_else(|| "无法启动 aigit multi".to_string())?;
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    if output.status.success() && response["ok"] == true {
+        Ok(())
+    } else {
+        let code = response["error"].as_str().unwrap_or("sync");
+        let message = response["message"].as_str().unwrap_or("同步未完成");
+        Err(format!("{code}: {message}"))
+    }
+}
+
 fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
     let local_machine = machine_id(&cli.global.start()?)?;
     match command {
         BoardCommand::Read { key } => {
+            let sync_error = sync_once(&cli.global.start()?).err();
             let state = store::read(git)?;
             let value = state.board_value(key);
-            cli.global.say(json!({"ok":true,"key":key,"value":value}), value.unwrap_or("（没有这个键）"));
+            let report = json!({"ok":true,"key":key,"value":value,"fresh":sync_error.is_none(),"sync_error":sync_error.clone()});
+            let mut text = value.unwrap_or("（没有这个键）").to_string();
+            if let Some(error) = sync_error {
+                text.push_str(&format!("\n同步未完成，当前显示本机已有内容：{error}"));
+            }
+            cli.global.say(report, text);
         }
         BoardCommand::List => {
+            let sync_error = sync_once(&cli.global.start()?).err();
             let state = store::read(git)?;
             let board = state.visible_board();
-            cli.global.say(json!({"ok":true,"board":board}), format!("共享板有 {} 项", board.len()));
+            let report = json!({"ok":true,"board":board,"fresh":sync_error.is_none(),"sync_error":sync_error.clone()});
+            let mut text = format!("共享板有 {} 项", board.len());
+            if let Some(error) = sync_error {
+                text.push_str(&format!("，当前显示本机已有内容：{error}"));
+            }
+            cli.global.say(report, text);
         }
         BoardCommand::Write { key, value } => {
             if key.is_empty() {
@@ -152,14 +186,36 @@ fn board(cli: &Cli, git: &Git, command: &BoardCommand) -> Result<()> {
                 state.set(&local_machine, key.clone(), value.clone());
                 Ok(state.clock)
             })?;
-            cli.global.say(json!({"ok":true,"key":key,"value":value,"clock":clock}), format!("已写入黑板键 {key}"));
+            let sync_after = sync_once(&cli.global.start()?).err();
+            let effective_value = store::read(git)?.board_value(key).map(str::to_string);
+            let report = json!({"ok":true,"key":key,"value":value,"effective_value":effective_value,"clock":clock,"sync_after":sync_after.clone()});
+            let mut text = if effective_value.as_deref() == Some(value.as_str()) {
+                format!("已写入黑板键 {key}")
+            } else {
+                format!("已保存黑板键 {key}，合并后当前值不同")
+            };
+            if let Some(error) = sync_after {
+                text.push_str(&format!("，同步未完成：{error}"));
+            }
+            cli.global.say(report, text);
         }
         BoardCommand::Delete { key } => {
             let clock = store::update(git, &mut |state| {
                 state.delete(&local_machine, key.clone());
                 Ok(state.clock)
             })?;
-            cli.global.say(json!({"ok":true,"key":key,"deleted":true,"clock":clock}), format!("已删除黑板键 {key}"));
+            let sync_after = sync_once(&cli.global.start()?).err();
+            let deleted = store::read(git)?.board_value(key).is_none();
+            let report = json!({"ok":true,"key":key,"deleted":deleted,"clock":clock,"sync_after":sync_after.clone()});
+            let mut text = if deleted {
+                format!("已删除黑板键 {key}")
+            } else {
+                format!("已保存删除记录，合并后该键仍有值")
+            };
+            if let Some(error) = sync_after {
+                text.push_str(&format!("，同步未完成：{error}"));
+            }
+            cli.global.say(report, text);
         }
     }
     Ok(())
@@ -174,7 +230,12 @@ fn message(cli: &Cli, git: &Git, command: &MessageCommand) -> Result<()> {
             to_agent,
             from_agent,
         } => {
-            let from_agent = from_agent.clone().or_else(|| std::env::var("AIGIT_AGENT").ok());
+            if to_machine.len() != 32 || !to_machine.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return err("argument", "收件机器需要完整的 32 位机器号");
+            }
+            let from_agent = from_agent
+                .clone()
+                .or_else(|| std::env::var("AIGIT_AGENT").ok());
             let sent = store::update(git, &mut |state| {
                 Ok(state.send(
                     &local_machine,
@@ -184,15 +245,25 @@ fn message(cli: &Cli, git: &Git, command: &MessageCommand) -> Result<()> {
                     body.clone(),
                 ))
             })?;
-            cli.global.say(json!({"ok":true,"message":sent}), format!("已发送消息 {}", sent.id));
+            let sync_after = sync_once(&cli.global.start()?).err();
+            let report = json!({"ok":true,"message":sent,"sync_after":sync_after.clone()});
+            let text = sync_after.map_or_else(
+                || format!("已发送消息 {}", sent.id),
+                |error| format!("消息 {} 已保存在本机，尚未同步：{error}", sent.id),
+            );
+            cli.global.say(report, text);
         }
         MessageCommand::Inbox { agent } => {
-            let current_agent = agent
-                .clone()
-                .or_else(|| std::env::var("AIGIT_AGENT").ok());
+            let sync_error = sync_once(&cli.global.start()?).err();
+            let current_agent = agent.clone().or_else(|| std::env::var("AIGIT_AGENT").ok());
             let state: SharedState = store::read(git)?;
             let messages = state.inbox(&local_machine, current_agent.as_deref());
-            cli.global.say(json!({"ok":true,"messages":messages}), format!("收件箱有 {} 条消息", messages.len()));
+            let report = json!({"ok":true,"messages":messages,"fresh":sync_error.is_none(),"sync_error":sync_error.clone()});
+            let mut text = format!("收件箱有 {} 条消息", messages.len());
+            if let Some(error) = sync_error {
+                text.push_str(&format!("，当前结果可能不是最新的：{error}"));
+            }
+            cli.global.say(report, text);
         }
     }
     Ok(())

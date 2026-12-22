@@ -1,6 +1,6 @@
 //! aigit-multi 的事实提供方接口。
 use crate::store;
-use aigit_plugin_kit::{Error, Result, git::Git, err};
+use aigit_plugin_kit::{Result, err, git::Git};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -22,19 +22,4 @@ pub fn receive(start: &Path, request: Value) -> Result<Value> {
     let sources: Vec<_> = request.sources.into_iter().collect();
     let merged = store::merge_sources(&git, &sources)?;
     Ok(json!({"ok":true,"protocol":1,"op":"receive","result":{"merged_sources":merged}}))
-}
-
-pub fn main_request(git: &Git) -> Result<(String, String)> {
-    let output = aigit_plugin_kit::aigit::json(
-        &git.common_dir,
-        &["request", "--json"],
-    )
-    .ok_or_else(|| Error::new("aigit", "无法取得本机机器号"))?;
-    if !output.0 || output.1["machine"].as_str().is_none() {
-        return err("aigit", "aigit request 未返回本机机器号");
-    }
-    Ok((
-        output.1["machine"].as_str().unwrap().into(),
-        output.1["main"].as_str().unwrap_or_default().into(),
-    ))
 }

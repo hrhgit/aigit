@@ -2,7 +2,7 @@
 
 先读 `core/README.md`：目标、内核只做四件事、名词、本机和多机。再按要做的事读下面对应的篇。
 
-设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`，`aigit-pro/<插件>` 对 `multi/`（多机同步 `aigit-multi` 已可用，见 `multi/usage.md`）。怎么装、怎么卸的说明跟着插件包放，不在这里。
+设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`，`aigit-pro/<插件>` 对 `multi/`（多机同步 `aigit-multi` 已可用，见 `multi/usage.md`）。独立外部服务插件放在 `aigit-integrations/`。怎么装、怎么卸的说明跟着插件包放，不在这里。
 
 已完结的前期计划记在 `plan.md`（本机五步与 `v0.3.0`）、`plan-kernel-tighten.md`（内核格式 3 收紧）和 `plan-revert.md`（落地被撤回以后的目录行为、通知和实测）。想过、值得做、但还没排进计划的事，记在 `ideas.md`。稳定版的版本号、打包、安装与退回流程见 `release.md`。
 
@@ -97,7 +97,8 @@
 | `server.md` | 自建服务器、接收检查、身份、通知、直连和测试机 |
 | `github.md` | GitHub 私有仓库、规则集与候选检查 |
 | `ssh.md` | SSH 连接和各场景的远端命令次数 |
-| `plugins.md` | 这个系列（aigit-pro）拆成哪几个插件：和远端推拉的只有一个、GitHub 上的小件、智能体通信的方向 |
+| `plugins.md` | 这个系列（aigit-pro）拆成哪几个插件：多机推拉、数据模型、共享黑板、消息和独立外部集成 |
+| `max.md` | 共享黑板与智能体消息的命令、合并方式、可见范围和扩展边界 |
 | `usage.md` | 上手、命令、配置、状态和警报 |
 | `testing.md` | 怎么证，怎么测：模型、模拟、要测的情况、要量的 |
 | `model-findings.md` | Lean 多机模型的历史复审、现行证明及其前提 |

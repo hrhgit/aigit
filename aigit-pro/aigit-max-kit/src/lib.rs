@@ -50,8 +50,20 @@ impl SharedState {
         if self.format != FORMAT {
             return Err(format!("共享数据格式 {} 不受支持", self.format));
         }
+        if self
+            .board
+            .values()
+            .any(|entry| entry.machine.is_empty() || entry.clock == 0 || entry.clock > self.clock)
+        {
+            return Err("黑板条目与共享逻辑序号不一致".into());
+        }
         for (id, message) in &self.messages {
-            if id != &message.id || id != &message_id(&message.from_machine, message.clock) {
+            if id != &message.id
+                || id != &message_id(&message.from_machine, message.clock)
+                || message.clock == 0
+                || message.clock > self.clock
+                || message.to_machine.is_empty()
+            {
                 return Err("消息编号与发送方信息不一致".into());
             }
         }
@@ -108,6 +120,7 @@ impl SharedState {
 
     pub fn merge(&mut self, other: Self) -> Result<(), String> {
         other.validate()?;
+        let remote_clock = other.clock;
         for (key, entry) in other.board {
             let replace = self
                 .board
@@ -126,7 +139,7 @@ impl SharedState {
                 }
             }
         }
-        self.clock = self.clock.max(other.clock);
+        self.clock = self.clock.max(remote_clock);
         Ok(())
     }
 
@@ -137,7 +150,12 @@ impl SharedState {
     pub fn visible_board(&self) -> BTreeMap<String, String> {
         self.board
             .iter()
-            .filter_map(|(key, entry)| entry.value.as_ref().map(|value| (key.clone(), value.clone())))
+            .filter_map(|(key, entry)| {
+                entry
+                    .value
+                    .as_ref()
+                    .map(|value| (key.clone(), value.clone()))
+            })
             .collect()
     }
 
@@ -197,8 +215,15 @@ mod tests {
         let mut receiver = SharedState::default();
         receiver.merge(sender.clone()).unwrap();
         receiver.merge(sender).unwrap();
-        assert!(receiver.inbox("machine-b", Some("codex/session-b")).is_empty());
-        assert_eq!(receiver.inbox("machine-b", Some("claude/session-b"))[0], &message);
+        assert!(
+            receiver
+                .inbox("machine-b", Some("codex/session-b"))
+                .is_empty()
+        );
+        assert_eq!(
+            receiver.inbox("machine-b", Some("claude/session-b"))[0],
+            &message
+        );
         assert!(receiver.inbox("machine-a", None).is_empty());
     }
 

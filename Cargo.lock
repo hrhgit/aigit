@@ -171,6 +171,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-max"
+version = "0.3.0"
+dependencies = [
+ "aigit-max-kit",
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aigit-max-kit"
+version = "0.3.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "aigit-mergedriver"
 version = "0.3.0"
 dependencies = [

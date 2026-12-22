@@ -30,7 +30,7 @@
   - `0.MINOR.PATCH`（修订号 +1）：向后兼容的新功能、新插件、JSON 只加字段、缺陷修复和性能优化。
 - **1.0 之后**：严格遵循 SemVer（`MAJOR` 不兼容、`MINOR` 兼容新增、`PATCH` 兼容修复）。
 
-`aigit`、各 `aigit-plus/` 插件与 `aigit-pro/` 各程序的 `--version`（及 `-V`）使用同一格式：
+`aigit`、各 `aigit-plus/` 和 `aigit-pro/` 插件，以及 `aigit-integrations/` 下的程序，其 `--version`（及 `-V`）使用同一格式：
 
 - 文本：`<程序名> <版本> (<提交号前 8 位>[, dirty])`，例如 `aigit 0.1.0 (b69ff26b)` 或 `aigit-agent 0.1.0 (b69ff26b, dirty)`。
 - JSON（`--version --json` 或 `--json --version`）：`{"name","version","commit","dirty"}`。
@@ -42,10 +42,10 @@
 直接运行 `release/package.sh` 即可按目标平台自动执行 release 编译并打包，**不需要事先运行 `cargo build --release`**（`cargo build --release` 输出在 `target/release/`，而带 `--target` 的构建输出在 `target/<triple>/release/`，提前手编会白编一遍）。
 
 ```sh
-# 打包本机 Linux 版（默认走 cargo zigbuild，要求 glibc 2.28 以上；默认不含 aigit-readfs、aigit-pro 系列）
+# 打包本机 Linux 版（默认走 cargo zigbuild，要求 glibc 2.28 以上；默认不含 aigit-readfs、多机和外部集成程序）
 release/package.sh --target x86_64-unknown-linux-gnu
 
-# 带上 aigit-multi、aigit-versions、aigit-server、aigit-github（Linux、Windows、macOS 目标均支持）
+# 带上多机工具（含 aigit-max 与独立目录中的 aigit-github；Linux、Windows、macOS 目标均支持）
 release/package.sh --target x86_64-unknown-linux-gnu --with-multi
 release/package.sh --target x86_64-pc-windows-gnu --with-multi
 
@@ -55,7 +55,7 @@ release/package.sh --target x86_64-unknown-linux-gnu --with-readfs
 # 显式改用本机 cargo build（不走 zigbuild；会在 RELEASE.txt 写明实测最低 glibc）
 release/package.sh --target x86_64-unknown-linux-gnu --native-glibc
 
-# 交叉打包 Windows 版（默认不含 aigit-pro 系列），同样落到 ~/aigit-releases/<版本>/
+# 交叉打包 Windows 版（默认不含多机和外部集成程序），同样落到 ~/aigit-releases/<版本>/
 release/package.sh --target x86_64-pc-windows-gnu
 
 # 预演打包计划，不编译、不写文件
@@ -75,7 +75,7 @@ release/package.sh --dry-run
   - 编译完成后，脚本自动用 `objdump -T`（或 `readelf`）检查包内每个 ELF 程序所需的最高 `GLIBC_x.y`：默认模式下超过 `2.28`（或含 `GLIBC_PRIVATE`）直接失败；通过后在 `RELEASE.txt` 写明 `Linux 需要 glibc 2.28 以上`（`--native-glibc` 模式下写明实测最低 glibc 版本）。
 
 - **默认输出位置**：不给 `--out` 时默认输出到 `~/aigit-releases/<版本>/`（可用 `AIGIT_RELEASE_DIR` 改根目录，或用 `--out <目录>` 直接指定目录），压缩包和 `.sha256` 并排放。
-- **动态程序清单、`--with-multi` 与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；后续加入 workspace 的插件（如 `aigit-setup`）自动进入发行包。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。通过工作区路径识别 `aigit-pro/` 下的可执行程序。传 `--with-multi` 时一并带上 `aigit-multi`、`aigit-versions`、`aigit-server` 和 `aigit-github`，见 [多机插件](multi/plugins.md)（Linux、Windows、macOS 目标均支持）。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
+- **动态程序清单、`--with-multi` 与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；后续加入 workspace 的插件（如 `aigit-setup`）自动进入发行包。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。通过工作区路径识别 `aigit-pro/` 和 `aigit-integrations/` 下的可执行程序。传 `--with-multi` 时一并带上多机工具、`aigit-max` 与独立集成目录中的 `aigit-github`，见 [多机插件](multi/plugins.md)（Linux、Windows、macOS 目标均支持）。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
 - **产物**：输出 `aigit-<版本>-<目标>.tar.gz`（Windows 为 `.zip`）及同目录的 `<压缩包>.sha256`。
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 下包含：
   - `bin/`：当前平台适用的全部可执行程序；

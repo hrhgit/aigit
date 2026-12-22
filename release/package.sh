@@ -194,7 +194,8 @@ for p in m["packages"]:
     for t in p["targets"]:
         if "bin" in t["kind"]:
             path = p["manifest_path"].replace("\\", "/")
-            rows.append((p["name"], t["name"], "pro" if "/aigit-pro/" in path else "local"))
+            series = "pro" if "/aigit-pro/" in path or "/aigit-integrations/" in path else "local"
+            rows.append((p["name"], t["name"], series))
 rows.sort()
 for pkg, b, series in rows:
     print(f"{pkg}\t{b}\t{series}")
@@ -207,7 +208,7 @@ EXCLUDED_LINES=()
 while IFS=$'\t' read -r pkg bin series; do
     [ -n "$pkg" ] || continue
     if [ "$series" = "pro" ] && [ "$WITH_MULTI" -eq 0 ]; then
-        EXCLUDED_LINES+=("$bin (默认不包含；属于 aigit-pro 系列，如需带上请传 --with-multi)")
+        EXCLUDED_LINES+=("$bin (默认不包含；属于多机或外部集成程序，如需带上请传 --with-multi)")
         continue
     fi
     if [ "$pkg" = "aigit-readfs" ] && [ "$WITH_READFS" -eq 0 ]; then
