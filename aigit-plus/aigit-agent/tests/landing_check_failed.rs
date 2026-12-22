@@ -2,7 +2,7 @@
 //! command failed, timing signals (TurnEnd, Signal 4 new area, Signal 5 idle
 //! steps) do not auto-land until the agent commits or a check passes; versions
 //! that never ran a check still land; failure state persists across sessions;
-//! and when blocked, a once-only plain note is delivered on the next edit to
+//! and when blocked, a once-only plain note is delivered on the next read or edit of
 //! any file of that version.
 
 mod common;
@@ -105,7 +105,7 @@ fn agy_stop(scene: &Scene, conv: &str) -> Value {
 }
 
 #[test]
-fn failed_check_blocks_turn_end_and_delivers_notice_once_on_next_edit() {
+fn failed_check_blocks_turn_end_and_delivers_notice_once_on_first_access() {
     let scene = Scene::new("check-failed-turn-end", &["a"]);
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn broken() {}\n");
@@ -131,17 +131,19 @@ fn failed_check_blocks_turn_end_and_delivers_notice_once_on_next_edit() {
         scene.queue()
     );
 
-    // Reading the file or editing an unrelated file does not deliver the notice.
-    assert!(Scene::said(&scene.read_file("a", "s1", "src/lib.rs")).is_empty());
+    // Unrelated tools must not consume the file group's notice.
+    assert!(Scene::said(&scene.read_file("a", "s1", "g.txt")).is_empty());
     assert!(Scene::said(&scene.edit("a", "s1", "g.txt", "unrelated\n")).is_empty());
 
-    // Next edit to a file of that version delivers the notice once.
-    let edit1 = scene.edit("a", "s1", "src/lib.rs", "pub fn fixing() {}\n");
-    let text1 = Scene::said(&edit1);
+    // The first successful read delivers it. Neither a later read nor a write repeats it.
+    let text1 = Scene::said(&scene.read_file("a", "s1", "src/lib.rs"));
     assert!(
         text1.contains(EXPECTED_NOTICE),
-        "expected notice on next edit to version file, got: {text1}"
+        "expected notice on first read of a version file, got: {text1}"
     );
+    assert!(Scene::said(&scene.read_file("a", "s1", "src/other.rs")).is_empty());
+    let edit1 = scene.edit("a", "s1", "src/lib.rs", "pub fn fixing() {}\n");
+    assert!(Scene::said(&edit1).is_empty(), "{edit1}");
 
     // Editing another file of the same version must NOT repeat it.
     let edit2 = scene.edit("a", "s1", "src/other.rs", "pub fn other2() {}\n");
