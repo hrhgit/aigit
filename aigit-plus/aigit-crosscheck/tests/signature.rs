@@ -34,6 +34,9 @@ fn sig_hits(lab: &Lab) -> Vec<serde_json::Value> {
 
 /// 对目录 `dir` 说过的全部记录（mock agent 日志里的每一条，可能跨多行）。
 fn told_entries(lab: &Lab, dir: &Path) -> Vec<String> {
+    // macOS exposes temporary paths through both `/var` and `/private/var`.
+    // The child process reports the canonical spelling in `$PWD`.
+    let dir = dir.canonicalize().unwrap();
     let cwd = format!("cwd={} ", dir.display());
     let log = format!("\n{}", lab.agent_log());
     log.split("\ncwd=")

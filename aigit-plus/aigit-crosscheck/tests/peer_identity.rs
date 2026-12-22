@@ -5,8 +5,14 @@ mod common;
 use common::{Lab, next_second};
 use std::path::Path;
 
+fn wire_path(dir: &Path) -> String {
+    dir.canonicalize().unwrap().to_string_lossy().into_owned()
+}
+
 fn told_text_for(lab: &Lab, dir: &Path) -> String {
-    let cwd = format!("cwd={} ", dir.display());
+    // macOS exposes temporary paths through both `/var` and `/private/var`.
+    // The child process reports the canonical spelling in `$PWD`.
+    let cwd = format!("cwd={} ", wire_path(dir));
     format!("\n{}", lab.agent_log())
         .rsplit("\ncwd=")
         .map(|e| format!("cwd={e}"))
@@ -34,9 +40,9 @@ fn name_hit_names_peer_dir_and_change_then_main_commit() {
     let hits = lab.active();
     assert_eq!(hits.len(), 1, "{}", lab.status());
     assert_eq!(hits[0]["change"], c_upwire.as_str());
-    assert_eq!(hits[0]["dir"], upwire.to_str().unwrap());
+    assert_eq!(hits[0]["dir"], wire_path(&upwire));
     assert_eq!(hits[0]["other"], c_uprole.as_str());
-    assert_eq!(hits[0]["other_dir"], uprole.to_str().unwrap());
+    assert_eq!(hits[0]["other_dir"], wire_path(&uprole));
     assert!(hits[0]["other_commit"].is_null());
 
     let peer = format!("目录 uprole（{}）", &c_uprole[..8]);
@@ -52,7 +58,7 @@ fn name_hit_names_peer_dir_and_change_then_main_commit() {
     let hits2 = lab.active();
     assert_eq!(hits2.len(), 1, "{}", lab.status());
     assert_eq!(hits2[0]["other_commit"], landing.as_str());
-    assert_eq!(hits2[0]["dir"], upwire.to_str().unwrap());
+    assert_eq!(hits2[0]["dir"], wire_path(&upwire));
 
     let main_tag = format!("主干的 {}", &landing[..8]);
     let msg2 = told_text_for(&lab, &upwire);
@@ -80,8 +86,8 @@ fn signature_hit_and_widen_note_name_peer_dir_then_main_commit() {
     lab.check();
     let hits = lab.active();
     assert_eq!(hits.len(), 1, "{}", lab.status());
-    assert_eq!(hits[0]["dir"], upwire.to_str().unwrap());
-    assert_eq!(hits[0]["other_dir"], uprole.to_str().unwrap());
+    assert_eq!(hits[0]["dir"], wire_path(&upwire));
+    assert_eq!(hits[0]["other_dir"], wire_path(&uprole));
 
     let uprole_tag = format!("目录 uprole（{}）", &c_uprole[..8]);
     let upwire_tag = format!("目录 upwire（{}）", &c_upwire[..8]);
@@ -102,7 +108,7 @@ fn signature_hit_and_widen_note_name_peer_dir_then_main_commit() {
     let hits2 = lab.active();
     assert_eq!(hits2.len(), 1, "{}", lab.status());
     assert_eq!(hits2[0]["deletes"], true);
-    assert_eq!(hits2[0]["dir"], uprole.to_str().unwrap());
+    assert_eq!(hits2[0]["dir"], wire_path(&uprole));
     assert_eq!(hits2[0]["other_commit"], landing.as_str());
 
     let msg_main = told_text_for(&lab, &uprole);
@@ -147,9 +153,9 @@ fn unique_hit_names_peer_dir_and_change_then_main_commit() {
     let hits = lab.active();
     assert_eq!(hits.len(), 1, "{}", lab.status());
     assert_eq!(hits[0]["change"], c_upwire.as_str());
-    assert_eq!(hits[0]["dir"], upwire.to_str().unwrap());
+    assert_eq!(hits[0]["dir"], wire_path(&upwire));
     assert_eq!(hits[0]["other"], c_uprole.as_str());
-    assert_eq!(hits[0]["other_dir"], uprole.to_str().unwrap());
+    assert_eq!(hits[0]["other_dir"], wire_path(&uprole));
 
     let msg = told_text_for(&lab, &upwire);
     assert!(

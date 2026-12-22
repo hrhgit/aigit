@@ -9,6 +9,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+fn wire_path(dir: &Path) -> String {
+    dir.canonicalize().unwrap().to_string_lossy().into_owned()
+}
+
 fn run_crosscheck_raw(lab: &Lab, args: &[&str]) -> std::process::Output {
     let aigit_exe = common::aigit_bin();
     let mut path = vec![lab.root.join("bin")];
@@ -443,7 +447,7 @@ fn held_reports_no_agent_tell_failed_dir_gone_and_by_within_excludes_signature()
         held[0]["key"], "aigit-crosscheck:todo:src/extra.rs",
         "{held:?}"
     );
-    assert_eq!(held[0]["dir"], b.to_str().unwrap(), "{held:?}");
+    assert_eq!(held[0]["dir"], wire_path(&b), "{held:?}");
     let text_out = lab.crosscheck_text(&["status"]);
     assert!(
         text_out.contains("没交出去的话") && text_out.contains("no_agent"),

@@ -14,6 +14,11 @@ use common::barrier::{
 };
 use serde_json::json;
 use std::fs;
+use std::path::Path;
+
+fn wire_path(dir: &Path) -> String {
+    dir.canonicalize().unwrap().to_string_lossy().into_owned()
+}
 
 #[test]
 fn slow_dir_a_tell_releases_check_lock_so_dir_b_and_state_commit_finish_first() {
@@ -44,10 +49,7 @@ echo '{"ok":true}'
     let mut sender_a = start(
         &lab,
         "check",
-        &[
-            ("BLOCK_TAG", "slow_a"),
-            ("BLOCK_DIR", dir_a.to_str().unwrap()),
-        ],
+        &[("BLOCK_TAG", "slow_a"), ("BLOCK_DIR", &wire_path(&dir_a))],
     );
     wait_at(&lab, &mut sender_a, "slow_a");
     assert!(
@@ -70,7 +72,7 @@ echo '{"ok":true}'
             let log = lab.agent_log();
             let st = state(&lab);
             log.contains("aigit-crosscheck:note:src/use_b.rs")
-                && st["told_keys"][dir_b.to_str().unwrap()]
+                && st["told_keys"][wire_path(&dir_b)]
                     == json!(["aigit-crosscheck:note:src/use_b.rs"])
                 && st["hits"]
                     .as_array()
@@ -88,11 +90,11 @@ echo '{"ok":true}'
     assert_eq!(finish(check_b)["active"], 2);
     let final_st = state(&lab);
     assert_eq!(
-        final_st["told_keys"][dir_a.to_str().unwrap()],
+        final_st["told_keys"][wire_path(&dir_a)],
         json!(["aigit-crosscheck:note:src/use_a.rs"])
     );
     assert_eq!(
-        final_st["told_keys"][dir_b.to_str().unwrap()],
+        final_st["told_keys"][wire_path(&dir_b)],
         json!(["aigit-crosscheck:note:src/use_b.rs"])
     );
     assert_eq!(final_st["held"], json!([]));
@@ -282,7 +284,7 @@ echo '{"ok":true}'
 
     let final_st = state(&lab);
     assert_eq!(
-        final_st["told_keys"][user.to_str().unwrap()],
+        final_st["told_keys"][wire_path(&user)],
         json!(["aigit-crosscheck:note:src/use.rs"])
     );
     assert_eq!(
@@ -307,9 +309,9 @@ fn corrupt_state_recovery_uses_lock_free_agent_status_and_per_dir_clear_lock() {
     let status_json = json!({
         "ok": true,
         "dirs": [{
-            "dir": b.to_str().unwrap(),
+            "dir": wire_path(&b),
             "held": [{
-                "dir": b.to_str().unwrap(),
+                "dir": wire_path(&b),
                 "key": "aigit-crosscheck:todo:src/orphan.rs",
                 "todo": true,
                 "paths": ["src/orphan.rs"],

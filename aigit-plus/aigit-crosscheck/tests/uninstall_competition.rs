@@ -16,7 +16,11 @@ use common::barrier::{
 };
 use serde_json::{Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn wire_path(dir: &Path) -> String {
+    dir.canonicalize().unwrap().to_string_lossy().into_owned()
+}
 
 fn two_key_conflict(name: &str) -> (Lab, PathBuf) {
     let lab = Lab::new(name);
@@ -145,7 +149,7 @@ echo '{"ok":true}'
             .contains("tag=post_uninstall args=tell --key aigit-crosscheck:note:src/a.rs")
     );
     assert_eq!(
-        state(&lab)["told_keys"][user.to_str().unwrap()],
+        state(&lab)["told_keys"][wire_path(&user)],
         json!([
             "aigit-crosscheck:note:src/a.rs",
             "aigit-crosscheck:note:src/b.rs"
@@ -273,7 +277,7 @@ fn concurrent_checks_and_events_during_install_are_not_blocked() {
             && lab.agent_log().contains("aigit-crosscheck:note:src/b.rs")
     );
     assert_eq!(
-        state(&lab)["told_keys"][user.to_str().unwrap()],
+        state(&lab)["told_keys"][wire_path(&user)],
         json!([
             "aigit-crosscheck:note:src/a.rs",
             "aigit-crosscheck:note:src/b.rs"

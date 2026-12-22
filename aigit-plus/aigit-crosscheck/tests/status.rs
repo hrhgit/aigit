@@ -2,6 +2,11 @@
 
 mod common;
 use common::{Lab, MAIN};
+use std::path::Path;
+
+fn wire_path(dir: &Path) -> String {
+    dir.canonicalize().unwrap().to_string_lossy().into_owned()
+}
 
 /// a 删掉 `old_helper`，b 还在用；a 先落地，b 再落地。
 fn break_main(lab: &Lab) -> (String, String) {
@@ -184,7 +189,7 @@ fn tell_is_on_by_default() {
 
     // 不写配置就说，经 -C 切到用了被删名字的那个目录，按文件分键挂在用到名字的文件上。
     let log = lab.agent_log();
-    assert!(log.contains(&format!("cwd={}", b.display())), "{log}");
+    assert!(log.contains(&format!("cwd={}", wire_path(&b))), "{log}");
     assert!(
         log.contains("args=tell --key aigit-crosscheck:note:src/extra.rs --paths-from - --text")
             && log.contains("stdin=src/extra.rs,"),
@@ -490,14 +495,14 @@ fn doc_and_comment_mentions_do_not_hide_real_code_use() {
     assert!(
         log.contains(&format!(
             "cwd={} args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --paths-from -",
-            b.display()
+            wire_path(&b)
         )) && log.contains("stdin=src/extra.rs,"),
         "文档提及不能吞掉真实代码调用的 --todo：{log}"
     );
     assert!(
         log.contains(&format!(
             "cwd={} args=tell --key aigit-crosscheck:todo:src/app.c --todo --paths-from -",
-            c.display()
+            wire_path(&c)
         )) && log.contains("stdin=src/app.c,"),
         "前置注释不能吞掉后续代码行的 --todo：{log}"
     );
