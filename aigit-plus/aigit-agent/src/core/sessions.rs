@@ -1,76 +1,139 @@
 //! Read the persisted session indexes exposed by the bundled host adapters.
 
 use crate::{extension, hosts};
-use aigit_plugin_kit::git::{Git, normalize_repo_path};
+use aigit_plugin_kit::{
+    Result, err,
+    git::{Git, normalize_repo_path},
+};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Query every bundled host. One unavailable host does not hide records from
 /// the other hosts, while the structured error remains visible to callers.
 pub fn command(cwd: &Path) -> Value {
-    let roots = match Git::discover(cwd, false).and_then(|git| git.worktrees()) {
-        Ok(worktrees) => worktrees
-            .into_iter()
-            .map(|worktree| normalize_repo_path(worktree.path))
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            return json!({"ok":false,"error":error.code,"message":error.message,"sessions":[],"errors":[]});
-        }
-    };
+    collect(cwd).unwrap_or_else(|error| {
+        json!({"ok":false,"error":error.code,"message":error.message,"sessions":[],"errors":[]})
+    })
+}
+
+fn collect(cwd: &Path) -> Result<Value> {
+    let git = Git::discover(cwd, false)?;
+    let roots: Vec<_> = git
+        .worktrees()?
+        .into_iter()
+        .map(|worktree| normalize_repo_path(worktree.path))
+        .collect();
+    let history_roots = history_roots(&git)?;
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
     for id in hosts::names() {
-        match extension::sessions(cwd, id) {
-            Ok(reply) => {
-                if let Some(items) = reply["sessions"].as_array() {
-                    for item in items {
-                        let Some(object) = item.as_object() else {
-                            errors.push(json!({"agent": id, "error": "会话历史条目不是对象"}));
-                            continue;
-                        };
-                        let Some(session) = object.get("session").and_then(Value::as_str) else {
-                            errors.push(json!({"agent": id, "error": "会话历史缺少 session"}));
-                            continue;
-                        };
-                        let Some(dir) = object.get("dir").and_then(Value::as_str) else {
-                            errors.push(json!({"agent": id, "error": "会话历史缺少 dir"}));
-                            continue;
-                        };
-                        if session.is_empty() || dir.is_empty() {
-                            errors.push(
-                                json!({"agent": id, "error": "会话历史的 session 或 dir 为空"}),
-                            );
-                            continue;
-                        }
-                        if in_worktree(Path::new(dir), &roots) {
-                            sessions.push(json!({
-                                "agent": id,
-                                "session": session,
-                                "dir": dir,
-                                "title": item["title"].as_str(),
-                                "updated_at": item["updated_at"].as_i64(),
-                                "ended_at": item["ended_at"].as_i64(),
-                                "archived": item["archived"].as_bool().unwrap_or(false),
-                                "idle_since": item["idle_since"].as_i64(),
-                            }));
-                        }
-                    }
-                }
+        let extra_roots = history_roots.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let reply = match extension::sessions(cwd, id) {
+            Ok(reply) => reply,
+            Err(error) => {
+                errors.push(json!({"agent": id, "error": error}));
+                continue;
             }
-            Err(error) => errors.push(json!({"agent": id, "error": error})),
+        };
+        let items = reply["sessions"].as_array().expect("validated host reply");
+        for item in items {
+            match session_entry(item, id, &roots, extra_roots) {
+                Ok(Some(entry)) => sessions.push(entry),
+                Ok(None) => {}
+                Err(error) => errors.push(json!({"agent": id, "error": error})),
+            }
         }
     }
-    json!({"ok": true, "sessions": sessions, "errors": errors})
+    Ok(json!({"ok": true, "sessions": sessions, "errors": errors}))
 }
 
-fn in_worktree(path: &Path, roots: &[PathBuf]) -> bool {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-    {
-        return false;
+fn history_roots(git: &Git) -> Result<BTreeMap<String, Vec<PathBuf>>> {
+    let mut roots = BTreeMap::<String, Vec<PathBuf>>::new();
+    for (key, value) in git.config_local_regexp(r"^aigit-agent\.host\..*\.historyroot$")? {
+        let Some(id) = key
+            .strip_prefix("aigit-agent.host.")
+            .and_then(|rest| rest.strip_suffix(".historyroot"))
+        else {
+            continue;
+        };
+        let path = PathBuf::from(value);
+        if !absolute_history_path(&path) {
+            return err("config", format!("{key} 需要不含上级跳转的绝对目录"));
+        }
+        roots
+            .entry(id.to_owned())
+            .or_default()
+            .push(normalize_repo_path(path));
+    }
+    Ok(roots)
+}
+
+fn session_entry(
+    item: &Value,
+    id: &str,
+    roots: &[PathBuf],
+    extra_roots: &[PathBuf],
+) -> std::result::Result<Option<Value>, &'static str> {
+    let object = item.as_object().ok_or("会话历史条目不是对象")?;
+    let session = object
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("会话历史缺少 session")?;
+    let dir = object
+        .get("dir")
+        .and_then(Value::as_str)
+        .ok_or("会话历史缺少 dir")?;
+    if session.is_empty() || dir.is_empty() {
+        return Err("会话历史的 session 或 dir 为空");
+    }
+    let path = Path::new(dir);
+    if !absolute_history_path(path) {
+        return Ok(None);
     }
     let path = normalize_repo_path(path.to_owned());
-    roots.iter().any(|root| path.starts_with(root))
+    if !roots
+        .iter()
+        .chain(extra_roots)
+        .any(|root| path.starts_with(root))
+    {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "agent": id,
+        "session": session,
+        "dir": dir,
+        "title": item["title"].as_str(),
+        "updated_at": item["updated_at"].as_i64(),
+        "ended_at": item["ended_at"].as_i64(),
+        "archived": item["archived"].as_bool().unwrap_or(false),
+        "idle_since": item["idle_since"].as_i64(),
+    })))
+}
+
+fn absolute_history_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_root_preserves_original_directory_and_title() {
+        let base = std::env::current_dir().unwrap();
+        let root = base.join("former-worktree");
+        let cwd = root.join("subdir");
+        let item = json!({"session": "old", "dir": cwd, "title": "Saved title"});
+
+        assert!(session_entry(&item, "claude", &[], &[]).unwrap().is_none());
+        let record = session_entry(&item, "codex", &[], &[root])
+            .unwrap()
+            .unwrap();
+        assert_eq!(record["dir"], item["dir"]);
+        assert_eq!(record["title"], item["title"]);
+    }
 }
