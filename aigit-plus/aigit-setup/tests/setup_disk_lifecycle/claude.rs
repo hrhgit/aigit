@@ -251,7 +251,7 @@ fn assert_claude_uninstall_preserves_user_content(lab: &LifecycleLab, wt_user: &
     assert_eq!(rm_again.json["changed"], false, "{}", rm_again.out);
     assert_eq!(lab.claude_log().len(), 5, "{:?}", lab.claude_log());
 
-    let pr_after_rm = lab.prune("now", false);
+    let pr_after_rm = lab.prune_one_ready(wt_user);
     let kept_rm = assert_kept(&pr_after_rm.json, "wt-user", "other_ignored");
     assert_eq!(kept_rm["ignored"], json!([CLAUDE_CFG]), "{kept_rm}");
     assert_claude_user_settings_intact(wt_user, false);
@@ -288,14 +288,14 @@ fn claude_project_install_dry_run_rerun_user_settings_prune_and_uninstall() {
     assert_eq!(chk_edited.json["unclaimed"][0]["path"], CLAUDE_CFG);
     assert_eq!(chk_edited.json["unclaimed"][0]["why"], "changed");
 
-    let pr_dry = lab.prune("now", true);
+    let pr_dry = lab.prune_ready(&[&wt_clean], true);
     assert_eq!(find_dir(&pr_dry.json, "wt-clean")["verdict"], "prune");
     let dry_user = assert_kept(&pr_dry.json, "wt-user", "generated_unproven");
     assert_eq!(dry_user["unproven"][0]["path"], CLAUDE_CFG, "{dry_user}");
     assert_eq!(dry_user["unproven"][0]["why"], "changed", "{dry_user}");
     assert!(wt_clean.is_dir(), "dry-run prune must not delete wt-clean");
 
-    let pr_real = lab.prune("now", false);
+    let pr_real = lab.prune_ready(&[&wt_clean], false);
     assert_eq!(find_dir(&pr_real.json, "wt-clean")["pruned"], true);
     assert!(!wt_clean.exists() && lab.branch_exists(&clean_branch));
     assert_kept(&pr_real.json, "wt-user", "generated_unproven");
@@ -315,7 +315,7 @@ fn claude_project_install_dry_run_rerun_user_settings_prune_and_uninstall() {
     assert!(lab.manifest_of(&lab.repo.repo).is_file());
     assert_claude_user_settings_intact(&wt_user, true);
 
-    let pr_after_rerun = lab.prune("now", false);
+    let pr_after_rerun = lab.prune_one_ready(&wt_user);
     let kept_rerun = assert_kept(&pr_after_rerun.json, "wt-user", "other_ignored");
     assert_eq!(kept_rerun["ignored"], json!([CLAUDE_CFG]), "{kept_rerun}");
     assert_claude_user_settings_intact(&wt_user, true);

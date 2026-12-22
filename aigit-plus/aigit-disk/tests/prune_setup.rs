@@ -84,7 +84,7 @@ fn prune_deletes_setup_hooked_worktree_blocks_preexisting_env_and_du_splits_gene
     let du_txt = repo.aigit_plain(&repo.repo, &["disk", "du"], &[], None);
     assert!(du_txt.out.contains("生成物"), "{}", du_txt.out);
 
-    let pr = prune(&repo, false);
+    let pr = prune(&repo, &[&wt_hook], false);
     let r_hook = find_dir(&pr.json, "wt-hook-only");
     assert_eq!(r_hook["verdict"], "prune", "{r_hook}");
     assert_eq!(r_hook["pruned"], true, "{r_hook}");
@@ -128,7 +128,7 @@ fn prune_keeps_unproven_generated_files_and_rechecks_after_dry_run() {
     );
     repo.write(&wt_pure, "target/out.bin", "rebuildable\n");
 
-    let dry = prune(&repo, true);
+    let dry = prune(&repo, &[&wt_pure, &wt_late], true);
     assert_eq!(
         find_dir(&dry.json, "wt-pure")["verdict"],
         "prune",
@@ -161,7 +161,7 @@ fn prune_keeps_unproven_generated_files_and_rechecks_after_dry_run() {
     // 预演说能删之后又改了：实跑必须重新核对并留下。
     repo.write(&wt_late, ".claude/settings.json", mixed);
 
-    let pr = prune(&repo, false);
+    let pr = prune(&repo, &[&wt_pure], false);
     assert_eq!(find_dir(&pr.json, "wt-pure")["pruned"], true);
     assert!(!wt_pure.exists());
     for (name, reason) in [
@@ -201,7 +201,7 @@ fn prune_blocks_legacy_aigit_generated_without_manifest() {
     for pat in [".claude/settings.json", ".agents/plugins/aigit-agent/"] {
         repo.git(&repo.repo, &["config", "--add", "aigit.generated", pat]);
     }
-    let dry = prune(&repo, true);
+    let dry = prune(&repo, &[], true);
     let d = find_dir(&dry.json, "wt-legacy");
     assert_eq!(d["verdict"], "keep", "{d}");
     assert_eq!(d["reason"], "generated_unproven", "{d}");
@@ -253,7 +253,7 @@ fn prune_does_not_trust_another_worktree_or_a_recreated_one_at_the_same_path() {
     }
 
     for dry_run in [true, false] {
-        let pr = prune(&repo, dry_run);
+        let pr = prune(&repo, &[], dry_run);
         for name in ["wt-a", "wt-b"] {
             let d = find_dir(&pr.json, name);
             assert_eq!(d["verdict"], "keep", "{d}");
@@ -271,7 +271,7 @@ fn prune_does_not_trust_another_worktree_or_a_recreated_one_at_the_same_path() {
             ".claude/settings.json",
         ],
     );
-    let pr_cfg = prune(&repo, false);
+    let pr_cfg = prune(&repo, &[], false);
     for name in ["wt-a", "wt-b"] {
         let d = find_dir(&pr_cfg.json, name);
         assert_eq!(d["verdict"], "keep", "{d}");
@@ -303,7 +303,7 @@ fn prune_keeps_lookalike_settings_that_existed_before_setup() {
     run_setup(&repo);
     assert_eq!(repo.read(&wt_empty, ".claude/settings.json"), PLUGIN_ONLY);
     for dry_run in [true, false] {
-        let pr = prune(&repo, dry_run);
+        let pr = prune(&repo, &[&wt_fresh], dry_run);
         for name in ["wt-empty", "wt-same"] {
             let d = find_dir(&pr.json, name);
             assert_eq!(d["verdict"], "keep", "{d}");
@@ -347,7 +347,7 @@ fn prune_recognizes_dir_connected_manifest_and_keeps_mixed_after_setup_rerun() {
     repo.write(&wt_mixed, ".claude/settings.json", mixed);
     run_setup(&repo);
 
-    let pr = prune(&repo, false);
+    let pr = prune(&repo, &[&wt_conn], false);
     assert_eq!(find_dir(&pr.json, "wt-conn")["pruned"], true);
     assert!(!wt_conn.exists());
     let kept = find_dir(&pr.json, "wt-mixed");
@@ -369,7 +369,7 @@ fn prune_does_not_walk_a_plugin_dir_reached_through_a_symlink() {
     std::os::unix::fs::symlink(&outside, wt.join(".agents/plugins")).unwrap();
 
     // 软链接本身 git 看得见（目录不干净）；不论按哪条理由，都不能顺着它删那头的文件。
-    let pr = prune(&repo, false);
+    let pr = prune(&repo, &[], false);
     let d = find_dir(&pr.json, "wt-dirlink");
     assert_eq!(d["verdict"], "keep", "{d}");
     assert!(wt.join(".agents/plugins").is_symlink());
@@ -388,7 +388,7 @@ fn prune_keeps_generated_file_replaced_by_symlink() {
     fs::remove_file(&hooks).unwrap();
     std::os::unix::fs::symlink(&outside, &hooks).unwrap();
 
-    let pr = prune(&repo, false);
+    let pr = prune(&repo, &[], false);
     let d = find_dir(&pr.json, "wt-link");
     assert_eq!(d["reason"], "generated_unproven", "{d}");
     let why: Vec<&str> = d["unproven"]

@@ -31,12 +31,12 @@ fn verify_builtin_agy_prune_control() {
     assert!(du["generated"]["files"].as_u64().unwrap() >= 2, "{du}");
     assert_eq!(du["ignored"]["files"], 0, "{du}");
     assert_eq!(
-        find_dir(&prune(&agy.repo, true).json, "wt-agy")["verdict"],
+        find_dir(&prune(&agy.repo, &[&wt_agy], true).json, "wt-agy")["verdict"],
         "prune"
     );
     assert!(wt_agy.is_dir(), "dry-run must not delete wt-agy");
     assert_eq!(
-        find_dir(&prune(&agy.repo, false).json, "wt-agy")["pruned"],
+        find_dir(&prune(&agy.repo, &[&wt_agy], false).json, "wt-agy")["pruned"],
         true
     );
     assert!(!wt_agy.exists() && agy.branch_exists(&branch));
@@ -85,7 +85,7 @@ fn demo_single_host_install_is_conservatively_kept_by_prune_unlike_builtin_agy()
     assert_eq!(du["generated"]["files"], 0, "{du}");
     assert_eq!(du["ignored"]["files"], 1, "{du}");
     for dry_run in [true, false] {
-        let pr = prune(&demo.repo, dry_run);
+        let pr = prune(&demo.repo, &[], dry_run);
         let row = assert_kept(&pr.json, "wt-demo", "other_ignored");
         assert_eq!(row["ignored"], json!([DEMO_CFG]), "{row}");
     }
@@ -105,11 +105,11 @@ fn demo_single_host_install_is_conservatively_kept_by_prune_unlike_builtin_agy()
     demo.assert_demo_registration();
 
     assert_eq!(
-        find_dir(&prune(&demo.repo, true).json, "wt-demo")["verdict"],
+        find_dir(&prune(&demo.repo, &[&wt_demo], true).json, "wt-demo")["verdict"],
         "prune"
     );
     assert_eq!(
-        find_dir(&prune(&demo.repo, false).json, "wt-demo")["pruned"],
+        find_dir(&prune(&demo.repo, &[&wt_demo], false).json, "wt-demo")["pruned"],
         true
     );
     assert!(!wt_demo.exists() && demo.branch_exists(&branch));
@@ -149,7 +149,7 @@ fn coexisting_demo_and_agy_blocks_prune_until_demo_single_host_uninstall() {
 
     // 卸载 demo 前两目录均被保守保留，且不破坏内置 agy 文件。
     for dry_run in [true, false] {
-        let pr = prune(&lab.repo, dry_run);
+        let pr = prune(&lab.repo, &[], dry_run);
         for name in ["wt-both", "wt-conn"] {
             let row = assert_kept(&pr.json, name, "other_ignored");
             assert_eq!(row["ignored"], json!([DEMO_CFG]), "{row}");
@@ -170,8 +170,8 @@ fn coexisting_demo_and_agy_blocks_prune_until_demo_single_host_uninstall() {
     lab.assert_demo_registration();
 
     // 卸载 demo 后只剩清单作证的 agy 生成物，两目录均可安全回收。
-    let dry_after = prune(&lab.repo, true);
-    let pr_after = prune(&lab.repo, false);
+    let dry_after = prune(&lab.repo, &[&wt_both, &wt_conn], true);
+    let pr_after = prune(&lab.repo, &[&wt_both, &wt_conn], false);
     for name in ["wt-both", "wt-conn"] {
         assert_eq!(find_dir(&dry_after.json, name)["verdict"], "prune");
         assert_eq!(find_dir(&pr_after.json, name)["pruned"], true);
@@ -208,7 +208,7 @@ fn hand_edited_and_mixed_demo_config_survives_setup_uninstall_and_prune_vs_agy()
 
     // 卸载前 dry-run 与实跑均保留：demo 手改按 other_ignored，同目录用户文件按 dirty，agy 带 changed。
     for dry_run in [true, false] {
-        let pre = prune(&lab.repo, dry_run);
+        let pre = prune(&lab.repo, &[], dry_run);
         assert_kept(&pre.json, "wt-demo-edit", "other_ignored");
         assert_kept(&pre.json, "wt-demo-sibling", "dirty");
         let pre_agy = assert_kept(&pre.json, "wt-agy-edit", "other_ignored");
@@ -223,13 +223,13 @@ fn hand_edited_and_mixed_demo_config_survives_setup_uninstall_and_prune_vs_agy()
     assert_eq!(lab.repo.git(&wt_demo_edit, &["status", "--porcelain"]), "");
 
     // 卸载 demo 后预演再后手改 wt-agy-late：实跑必须重扫复核并挡住删除。
-    let mid_dry = prune(&lab.repo, true);
+    let mid_dry = prune(&lab.repo, &[&wt_clean, &wt_agy_late], true);
     assert_eq!(find_dir(&mid_dry.json, "wt-demo-clean")["verdict"], "prune");
     assert_eq!(find_dir(&mid_dry.json, "wt-agy-late")["verdict"], "prune");
     assert_kept(&mid_dry.json, "wt-agy-edit", "generated_unproven");
 
     lab.repo.write(&wt_agy_late, AGY_HOOKS, mixed_agy);
-    let mid = prune(&lab.repo, false);
+    let mid = prune(&lab.repo, &[&wt_clean], false);
     assert_eq!(find_dir(&mid.json, "wt-demo-clean")["pruned"], true);
     assert!(!wt_clean.exists());
     for (name, reason) in [
@@ -248,7 +248,7 @@ fn hand_edited_and_mixed_demo_config_survives_setup_uninstall_and_prune_vs_agy()
             .contains("/.agents/plugins/aigit-agent/hooks.json")
     );
     assert!(lab.exclude_text().contains("/.demo-host/aigit-agent.json"));
-    let final_pr = prune(&lab.repo, false);
+    let final_pr = prune(&lab.repo, &[], false);
     for (name, reason) in [
         ("wt-demo-edit", "other_ignored"),
         ("wt-demo-sibling", "dirty"),
@@ -312,7 +312,7 @@ fn same_path_recreated_worktree_protects_unknown_and_mixed_configs_for_demo_and_
         "wt-demo-lookalike",
     ];
     for dry_run in [true, false] {
-        let pr = prune(&lab.repo, dry_run);
+        let pr = prune(&lab.repo, &[], dry_run);
         for name in names {
             assert_kept(&pr.json, name, "other_ignored");
         }
@@ -325,7 +325,7 @@ fn same_path_recreated_worktree_protects_unknown_and_mixed_configs_for_demo_and_
         "aigit.generated",
         ".agents/plugins/aigit-agent/",
     ]);
-    let pr_legacy = prune(&lab.repo, true);
+    let pr_legacy = prune(&lab.repo, &[], true);
     assert_kept(&pr_legacy.json, "wt-agy-same", "generated_unproven");
     assert_kept(&pr_legacy.json, "wt-copied-manifest", "generated_unproven");
     lab.git(&["config", "--unset-all", "aigit.generated"]);
@@ -340,7 +340,7 @@ fn same_path_recreated_worktree_protects_unknown_and_mixed_configs_for_demo_and_
         lab.setup_in(&wt_agy, &["--only", "agent", "--remove"]).code,
         0
     );
-    let pr_after = prune(&lab.repo, false);
+    let pr_after = prune(&lab.repo, &[], false);
     for name in names {
         assert_eq!(find_dir(&pr_after.json, name)["verdict"], "keep");
     }
@@ -410,7 +410,7 @@ fn preexisting_unowned_files_missing_adapter_and_partial_setup_are_preserved() {
     }
 
     for dry_run in [true, false] {
-        let pr = prune(&lab.repo, dry_run);
+        let pr = prune(&lab.repo, &[], dry_run);
         assert_kept(&pr.json, "wt-pre-demo", "dirty");
         assert_kept(&pr.json, "wt-pre-agy", "dirty");
     }
@@ -427,7 +427,7 @@ fn preexisting_unowned_files_missing_adapter_and_partial_setup_are_preserved() {
     assert_ne!(rm.code, 0, "{}", rm.out);
     assert_eq!(rm.json["error"], "extra_host_failed", "{}", rm.out);
     for dry_run in [true, false] {
-        let pr = prune(&gone.repo, dry_run);
+        let pr = prune(&gone.repo, &[], dry_run);
         let row = assert_kept(&pr.json, "wt-gone-bin", "other_ignored");
         assert_eq!(row["ignored"], json!([DEMO_CFG]), "{row}");
     }
@@ -470,7 +470,7 @@ fn symlinked_demo_config_is_rejected_by_setup_and_preserved_by_prune() {
     assert!(!wt_agy_link.join(DEMO_CFG).exists());
 
     for dry_run in [true, false] {
-        let pr = prune(&lab.repo, dry_run);
+        let pr = prune(&lab.repo, &[], dry_run);
         assert_kept(&pr.json, "wt-demo-link", "other_ignored");
         let d_agy = assert_kept(&pr.json, "wt-agy-link", "generated_unproven");
         assert!(unproven_entries(d_agy).contains(&(AGY_HOOKS.into(), "not_file".into())));

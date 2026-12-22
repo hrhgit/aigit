@@ -58,31 +58,41 @@ fn prune_keeps_for_every_condition_and_dry_run_touches_nothing() {
     let wt_held = lab.connect("wt-held");
     lab.aigit(&wt_held, &["hold", "busy-job", "--for", "600"]);
 
-    // 2c. 有进程打开里面的文件（条件 2：open）。
     let wt_open_fd = lab.connect("wt-open-fd");
-    let open_file = File::open(wt_open_fd.join("README.md")).unwrap();
-    let (prog, args) = platform::sleep_command(60);
-    let mut open_cmd = Command::new(&prog);
-    open_cmd
-        .args(&args)
-        .stdin(Stdio::from(open_file))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let open_guard = ChildGuard(ProcessGroupChild::spawn(&mut open_cmd).unwrap());
-    let open_pid = open_guard.0.id();
-
-    // 2d. 有进程当前目录在里面（条件 2：cwd）。
     let wt_cwd = lab.connect("wt-cwd");
-    let (prog2, args2) = platform::sleep_command(60);
-    let mut cwd_cmd = Command::new(&prog2);
-    cwd_cmd
-        .args(&args2)
-        .current_dir(&wt_cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let cwd_guard = ChildGuard(ProcessGroupChild::spawn(&mut cwd_cmd).unwrap());
-    let cwd_pid = cwd_guard.0.id();
+    let (open_guard, open_pid, cwd_guard, cwd_pid) = if platform::supports_process_table() {
+        // 2c. 有进程打开里面的文件（条件 2：open）。
+        let open_file = File::open(wt_open_fd.join("README.md")).unwrap();
+        let (prog, args) = platform::sleep_command(60);
+        let mut open_cmd = Command::new(&prog);
+        open_cmd
+            .args(&args)
+            .stdin(Stdio::from(open_file))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let open_guard = ChildGuard(ProcessGroupChild::spawn(&mut open_cmd).unwrap());
+        let open_pid = open_guard.0.id();
+
+        // 2d. 有进程当前目录在里面（条件 2：cwd）。
+        let (prog2, args2) = platform::sleep_command(60);
+        let mut cwd_cmd = Command::new(&prog2);
+        cwd_cmd
+            .args(&args2)
+            .current_dir(&wt_cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let cwd_guard = ChildGuard(ProcessGroupChild::spawn(&mut cwd_cmd).unwrap());
+        let cwd_pid = cwd_guard.0.id();
+        (
+            Some(open_guard),
+            Some(open_pid),
+            Some(cwd_guard),
+            Some(cwd_pid),
+        )
+    } else {
+        (None, None, None, None)
+    };
 
     // 3a/3b. 工作区不干净：改了没提交 / 有未跟踪文件（条件 3：dirty）。
     let wt_dirty_mod = lab.connect("wt-dirty-mod");
@@ -145,29 +155,31 @@ fn prune_keeps_for_every_condition_and_dry_run_touches_nothing() {
     // 2b: held。
     assert_eq!(find_dir(&dry.json, "wt-held")["reason"], "held");
 
-    // 2c: open。
-    let row_open = find_dir(&dry.json, "wt-open-fd");
-    assert_eq!(row_open["reason"], "open");
-    assert!(
-        row_open["pids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p.as_u64() == Some(u64::from(open_pid))),
-        "{row_open}"
-    );
+    if let (Some(open_pid), Some(cwd_pid)) = (open_pid, cwd_pid) {
+        // 2c: open。
+        let row_open = find_dir(&dry.json, "wt-open-fd");
+        assert_eq!(row_open["reason"], "open");
+        assert!(
+            row_open["pids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_u64() == Some(u64::from(open_pid))),
+            "{row_open}"
+        );
 
-    // 2d: cwd。
-    let row_cwd = find_dir(&dry.json, "wt-cwd");
-    assert_eq!(row_cwd["reason"], "cwd");
-    assert!(
-        row_cwd["pids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p.as_u64() == Some(u64::from(cwd_pid))),
-        "{row_cwd}"
-    );
+        // 2d: cwd。
+        let row_cwd = find_dir(&dry.json, "wt-cwd");
+        assert_eq!(row_cwd["reason"], "cwd");
+        assert!(
+            row_cwd["pids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_u64() == Some(u64::from(cwd_pid))),
+            "{row_cwd}"
+        );
+    }
 
     // 3: dirty。
     assert_eq!(find_dir(&dry.json, "wt-dirty-mod")["reason"], "dirty");
@@ -216,13 +228,18 @@ fn prune_keeps_for_every_condition_and_dry_run_touches_nothing() {
     );
 
     // 在 wt-old-ready 目录里直接运行 prune，自己站在这个目录里时也挡下（cwd）。
+    let self_expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        "1h"
+    };
     let self_in = lab.disk_in(
         &wt_old_ready,
         &[
             "prune",
             "-n",
             "--expire",
-            "now",
+            self_expire,
             wt_old_ready.to_str().unwrap(),
             "--json",
         ],
@@ -320,7 +337,13 @@ fn prune_removes_catchup_worktree_with_cache_keeps_branch_closed_change_and_othe
     );
 
     // 4. 运行文字版 prune -n 验证输出里提示分支名和 git worktree add。
-    let dry_txt = lab.disk(&["prune", "-n", "--expire", "now", wt_done.to_str().unwrap()]);
+    let expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        set_worktree_age(&wt_done, 7_200);
+        "1h"
+    };
+    let dry_txt = lab.disk(&["prune", "-n", "--expire", expire, wt_done.to_str().unwrap()]);
     assert_eq!(dry_txt.code, 0, "{} {}", dry_txt.out, dry_txt.err);
     assert!(
         dry_txt.out.contains("aigit/wt-done") && dry_txt.out.contains("git worktree add"),
@@ -332,7 +355,7 @@ fn prune_removes_catchup_worktree_with_cache_keeps_branch_closed_change_and_othe
     let res = lab.disk(&[
         "prune",
         "--expire",
-        "now",
+        expire,
         wt_done.to_str().unwrap(),
         "--json",
     ]);
@@ -487,10 +510,18 @@ fn prune_handles_unmerged_head_content_in_trunk_and_protects_unlanded_overwrite(
     assert_eq!(find_dir(&du, "wt-merged")["in_trunk"], true, "{du}");
     assert_eq!(find_dir(&du, "wt-unlanded")["in_trunk"], false, "{du}");
 
+    let expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        for wt in [&wt_same, &wt_later, &wt_merged] {
+            set_worktree_age(wt, 7_200);
+        }
+        "1h"
+    };
     let res = lab.disk(&[
         "prune",
         "--expire",
-        "now",
+        expire,
         wt_same.to_str().unwrap(),
         wt_later.to_str().unwrap(),
         wt_merged.to_str().unwrap(),
@@ -551,10 +582,16 @@ fn prune_reports_git_refusal_without_force_validates_args_and_respects_lock() {
         ],
     );
 
+    let expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        set_worktree_age(&wt_sub, 7_200);
+        "1h"
+    };
     let res = lab.disk(&[
         "prune",
         "--expire",
-        "now",
+        expire,
         wt_sub.to_str().unwrap(),
         "--json",
     ]);
@@ -581,7 +618,12 @@ fn prune_reports_git_refusal_without_force_validates_args_and_respects_lock() {
     // 3. 锁忙时直接退出 0 并报 busy: true。
     let lock_path = lab.data_dir().join("disk/lock");
     let _held_lock = fsutil::lock_exclusive(&lock_path).unwrap();
-    let busy = lab.disk(&["prune", "--expire", "now", "--json"]);
+    let busy_expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        "1h"
+    };
+    let busy = lab.disk(&["prune", "--expire", busy_expire, "--json"]);
     assert_eq!(busy.code, 0, "{} {}", busy.out, busy.err);
     assert_eq!(busy.json["busy"], true, "{}", busy.out);
     assert!(Path::new(&wt_sub).is_dir());

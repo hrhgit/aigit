@@ -2,7 +2,8 @@
 
 mod common;
 
-use common::Lab;
+use aigit_plugin_kit::platform;
+use common::{Lab, set_worktree_age};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -190,10 +191,18 @@ fn du_and_prune_recognize_side_branch_content_in_shared_trunk_merges() {
         du.out
     );
 
+    let expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        for wt in [&wt_side_overwritten, &wt_side_reverted, &wt_side_merged] {
+            set_worktree_age(wt, 7_200);
+        }
+        "1h"
+    };
     let pruned = lab.disk(&[
         "prune",
         "--expire",
-        "now",
+        expire,
         wt_side_overwritten.to_str().unwrap(),
         wt_side_reverted.to_str().unwrap(),
         wt_side_merged.to_str().unwrap(),

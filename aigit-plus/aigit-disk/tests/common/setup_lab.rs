@@ -2,6 +2,8 @@
 //! 假的 `claude`、`agy` 和可发现但项目操作不得调用的 `codex`，宿主插件包放在 `<root>/hosts/`。
 
 use super::DISK;
+use super::set_worktree_age;
+use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, write_exec};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -173,9 +175,23 @@ pub fn run_setup(repo: &TestRepo) -> RunOut {
     out
 }
 
-/// 运行 `aigit disk prune --expire now [-n] --json`。
-pub fn prune(repo: &TestRepo, dry_run: bool) -> RunOut {
-    let mut args = vec!["disk", "prune", "--expire", "now", "--json"];
+pub fn prune_expire(candidates: &[&Path]) -> &'static str {
+    if platform::supports_process_table() {
+        "now"
+    } else {
+        for wt in candidates {
+            if wt.is_dir() {
+                set_worktree_age(wt, 7_200);
+            }
+        }
+        "1h"
+    }
+}
+
+/// 运行 `aigit disk prune`，只将显式候选目录视为已过期。
+pub fn prune(repo: &TestRepo, candidates: &[&Path], dry_run: bool) -> RunOut {
+    let expire = prune_expire(candidates);
+    let mut args = vec!["disk", "prune", "--expire", expire, "--json"];
     if dry_run {
         args.push("-n");
     }

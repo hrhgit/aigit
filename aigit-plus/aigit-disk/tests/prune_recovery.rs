@@ -4,7 +4,9 @@
 mod common;
 
 use aigit_plugin_kit::fsutil;
+use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::{RunOut, TestRepo, wait_for_ok};
+use common::set_worktree_age;
 use common::setup_lab::{find_dir, run_setup, setup_lab};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,12 +55,18 @@ fn spawn_prune_with_env(
     wt: &Path,
     extra_env: &[(&str, &str)],
 ) -> std::process::Child {
+    let expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        set_worktree_age(wt, 7_200);
+        "1h"
+    };
     let mut cmd = repo.command(&repo.aigit, &repo.repo);
     cmd.args([
         "disk",
         "prune",
         "--expire",
-        "now",
+        expire,
         wt.to_str().unwrap(),
         "--json",
     ])
@@ -102,7 +110,13 @@ fn run_paused_prune(
 }
 
 fn prune_one(repo: &TestRepo, wt: &Path, dry_run: bool) -> RunOut {
-    let mut args = vec!["disk", "prune", "--expire", "now", wt.to_str().unwrap()];
+    let expire = if platform::supports_process_table() {
+        "now"
+    } else {
+        set_worktree_age(wt, 7_200);
+        "1h"
+    };
+    let mut args = vec!["disk", "prune", "--expire", expire, wt.to_str().unwrap()];
     if dry_run {
         args.push("-n");
     }
