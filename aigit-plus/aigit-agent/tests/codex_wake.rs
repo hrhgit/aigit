@@ -362,9 +362,8 @@ fn nonzero_codex_exit_records_stderr_reason_and_keeps_word() {
 fn app_server_socket_adds_remote_unix_flag() {
     let scene = Scene::new("codex-wake-remote", &["a"]);
     let fake = FakeCodex::in_scene(&scene);
-    // Keep the Unix socket path short so `app-server-control/app-server-control.sock`
-    // stays well under Linux's 108-byte SUN_LEN limit.
-    let codex_home = std::env::temp_dir().join(format!("aigit-cx-{}", std::process::id()));
+    // Keep the Unix socket path short enough on macOS and Linux.
+    let codex_home = Path::new("/tmp").join(format!("aigit-cx-{}", std::process::id()));
     let _ = fs::remove_dir_all(&codex_home);
     let session = "thr-daemon-1";
     let _lock = hold_writer_lock(&codex_home, session);
