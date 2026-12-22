@@ -70,6 +70,7 @@ pub(crate) fn recheck_before_remove(
     main_commit: Option<&str>,
     start_norm: &Path,
     live: &mut LivePruneState,
+    require_processes: bool,
 ) -> Result<Option<PruneDirEntry>> {
     testhook::pause("before_stage");
     let dir_str = wt.path.to_string_lossy().into_owned();
@@ -82,7 +83,7 @@ pub(crate) fn recheck_before_remove(
         )));
     }
     live.invalidate();
-    if let Some(entry) = check_active_signals(repo, wt, branch.as_deref(), start_norm, live)? {
+    if let Some(entry) = check_active_signals(repo, wt, branch.as_deref(), start_norm, live, require_processes)? {
         return Ok(Some(entry));
     }
     if let Some(entry) = check_clean_and_not_busy(&wt.path, &verified.admin_dir, &dir_str, branch)?

@@ -60,7 +60,7 @@ fn symlink_cache_root_is_untouched_and_reported_as_link() {
     let res = if platform::supports_process_table() {
         lab.disk(&["clean", "--now", "--json"])
     } else {
-        // macOS cannot establish that a cache is unused. Ordinary clean still
+        // Without a process table, ordinary clean still
         // reports structural symlink protection, while --now is unsupported.
         let now = lab.disk(&["clean", "--now", "--json"]);
         assert_ne!(now.code, 0, "{} {}", now.out, now.err);

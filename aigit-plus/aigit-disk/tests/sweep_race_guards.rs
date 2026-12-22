@@ -3,7 +3,7 @@
 //! 2) `disk/`、`disk/trash`、`disk/lock`、`disk/state.json` 为软链接时失败关闭且不触碰外部目标；
 //! 3) 缓存内部软链接仅解除链接本身，不触碰外部目标；
 //! 4) 部分清理后遇并发变化返回 `busy` 并准确落盘，跨文件系统与同文件系统缓存一同清理；
-//! 5) 复核后出现活跃 `cwd` 进程时保留缓存；非 Linux 无进程表时放行常规手动清理、拒绝 `--now`。
+//! 5) 复核后出现活跃 `cwd` 进程时保留缓存。常规手动清理可用，即时清理须能读取进程表。
 
 mod common;
 
@@ -461,20 +461,29 @@ fn cross_fs_and_same_fs_caches_both_clean_and_state_accounts_both() {
     );
 }
 
-#[cfg(not(target_os = "linux"))]
 #[test]
-fn non_linux_allows_idle_clean_and_expire_prune_while_rejecting_now_without_procs() {
-    let lab = Lab::new("non-linux-portable");
+fn idle_cleanup_is_portable_and_immediate_cleanup_requires_process_table() {
+    let lab = Lab::new("process-table-cleanup");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
 
-    for args in [
-        &["clean", "--now", "--json"][..],
-        &["prune", "--expire", "now", "--json"][..],
+    let has_procs = platform::supports_process_table();
+    for mut args in [
+        vec!["clean", "--now", "--json"],
+        vec!["prune", "--expire", "now", "--json"],
     ] {
-        let out = lab.disk(args);
-        assert_failed_closed(&out);
-        assert_eq!(out.json["error"], "unsupported", "{args:?}: {}", out.out);
+        if has_procs {
+            // Preview supported operations so the ordinary clean below sees the same cache.
+            args.push("-n");
+            let out = lab.disk(&args);
+            assert_eq!(out.code, 0, "{args:?}: {} {}", out.out, out.err);
+            assert_eq!(out.json["ok"], true, "{args:?}: {}", out.out);
+            assert_eq!(out.json["dry_run"], true, "{args:?}: {}", out.out);
+        } else {
+            let out = lab.disk(&args);
+            assert_failed_closed(&out);
+            assert_eq!(out.json["error"], "unsupported", "{args:?}: {}", out.out);
+        }
     }
     assert!(cache.join("debug/artifact.bin").is_file());
 

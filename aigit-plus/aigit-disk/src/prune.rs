@@ -137,6 +137,7 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
             &start_norm,
             disk.as_ref(),
             &mut live,
+            opts.expire.is_now(),
         )?;
         if entry.verdict == "prune" {
             total_freed = total_freed.saturating_add(entry.freed);
@@ -213,6 +214,7 @@ fn process_worktree(
     start_norm: &Path,
     disk: Option<&remove::DiskWorkspace>,
     live: &mut LivePruneState,
+    require_processes: bool,
 ) -> Result<PruneDirEntry> {
     let branch = short_branch(wt.branch.as_deref());
     let dir_str = wt.path.to_string_lossy().into_owned();
@@ -226,6 +228,7 @@ fn process_worktree(
         main_commit,
         start_norm,
         live,
+        require_processes,
     )? {
         EvalResult::Eligible {
             verified,
@@ -260,6 +263,7 @@ fn process_worktree(
         main_commit,
         start_norm,
         live,
+        require_processes,
     )? {
         return Ok(keep);
     }
@@ -302,6 +306,7 @@ fn evaluate_worktree(
     main_commit: Option<&str>,
     start_norm: &Path,
     live: &mut LivePruneState,
+    require_processes: bool,
 ) -> Result<EvalResult> {
     let dir_str = wt.path.to_string_lossy().into_owned();
     let branch_owned = branch.map(str::to_string);
@@ -321,7 +326,7 @@ fn evaluate_worktree(
         )));
     }
     // 条件 2：没有开着的改动、没被 hold 占着、没有进程在里面。
-    if let Some(keep) = check_active_signals(repo, wt, branch, start_norm, live)? {
+    if let Some(keep) = check_active_signals(repo, wt, branch, start_norm, live, require_processes)? {
         return Ok(EvalResult::Keep(keep));
     }
     // 条件 3：没有进行中的 git 操作，且工作区干净（含索引暂存与跳过标记检查）。
@@ -427,6 +432,7 @@ pub(crate) fn check_active_signals(
     branch: Option<&str>,
     start_norm: &Path,
     live: &mut LivePruneState,
+    require_processes: bool,
 ) -> Result<Option<PruneDirEntry>> {
     let dir_str = wt.path.to_string_lossy().into_owned();
     let branch_owned = branch.map(str::to_string);
@@ -463,7 +469,16 @@ pub(crate) fn check_active_signals(
 
     let now_secs = now();
     let ignored_pids = live.ignored_pids.clone();
-    if let Some(table) = live.procs()
+    let process_table = live.procs();
+    if process_table.is_none() && require_processes {
+        return Ok(Some(PruneDirEntry::keep(
+            dir_str,
+            branch_owned,
+            inuse::REASON_NO_PROCS,
+            inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
+        )));
+    }
+    if let Some(table) = process_table
         && let Some(Verdict::Keep { reason, pids }) =
             inuse::check_dir_processes(&wt.path, &wt.path, table, &ignored_pids, None, now_secs)
     {

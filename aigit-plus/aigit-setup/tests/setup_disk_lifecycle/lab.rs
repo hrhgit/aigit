@@ -2,6 +2,7 @@
 //! 隔离宿主机 `aigit*` 与真实宿主 CLI，使用本次构建目录里的真实 `aigit`、`aigit-setup`、
 //! `aigit-agent`、`aigit-disk` 与 `examples/demo-host/aigit-agent-demo`，并预置隔离家目录设置以核对零丢失。
 
+use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::{
     RunOut, TestRepo, build_bin, link_bin, link_python3, wait_for_ok, write_exec,
 };
@@ -300,29 +301,27 @@ impl LifecycleLab {
         out
     }
 
-    /// 按平台规则执行“不因 recent 阻塞”的 prune：Linux 用 `--expire now`，
-    /// 无进程表的 Unix 平台将指定工作树拨旧后用 `--expire 1h`。
-    pub fn prune_ready(&self, wts: &[&Path], dry_run: bool) -> RunOut {
-        if cfg!(target_os = "linux") {
-            self.prune("now", dry_run)
-        } else {
-            for wt in wts {
-                if wt.is_dir() {
-                    set_worktree_age(wt, 7200);
-                }
-            }
-            self.prune("1h", dry_run)
+    /// 有进程表时可立即回收。否则将指定工作目录的时间拨旧，满足一小时的过期条件。
+    fn prune_expire(wts: &[&Path]) -> &'static str {
+        if platform::supports_process_table() {
+            return "now";
         }
+        for wt in wts {
+            if wt.is_dir() {
+                set_worktree_age(wt, 7200);
+            }
+        }
+        "1h"
+    }
+
+    pub fn prune_ready(&self, wts: &[&Path], dry_run: bool) -> RunOut {
+        self.prune(Self::prune_expire(wts), dry_run)
     }
 
     /// 按平台规则定向回收单个工作目录。
     pub fn prune_one_ready(&self, wt: &Path) -> RunOut {
-        let out = if cfg!(target_os = "linux") {
-            self.disk(&["prune", "--expire", "now", "--json", wt.to_str().unwrap()])
-        } else {
-            set_worktree_age(wt, 7200);
-            self.disk(&["prune", "--expire", "1h", "--json", wt.to_str().unwrap()])
-        };
+        let expire = Self::prune_expire(&[wt]);
+        let out = self.disk(&["prune", "--expire", expire, "--json", wt.to_str().unwrap()]);
         assert_eq!(
             out.code, 0,
             "disk prune one failed: {} {}",

@@ -32,7 +32,7 @@ OLD_VER = "0.2.9"
 CUR_VER = "0.3.0"
 BASE_BINS = (
     "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile",
-    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-setup", "aigit-test",
+    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
 )
 EXTRA_CUR_BIN = "aigit-web"
 ALL_CUR_BINS = BASE_BINS + (EXTRA_CUR_BIN,)
@@ -337,6 +337,9 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     installed_env = dict(base_env, PATH=f"{prefix / 'current' / 'bin'}{os.pathsep}{sysbin}")
     _, ver_json = run_json(["aigit", "--version", "--json"], root, installed_env)
     check(ver_json.get("ok") is True and ver_json.get("name") == "aigit", f"已装 aigit --version 异常：{ver_json}")
+    _, platform_ver = run_json(["aigit", "platform", "--version", "--json"], root, installed_env)
+    check(platform_ver.get("ok") is True and platform_ver.get("name") == "aigit-platform",
+          f"未接入仓库时应能直接运行已安装的 aigit platform：{platform_ver}")
     return installed_env, cur_archive
 
 

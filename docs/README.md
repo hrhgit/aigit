@@ -70,6 +70,7 @@
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
 | `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |
 | `graph.md` | `aigit-graph`：代码里谁引用谁，几个插件共用（库和命令已做，已接进 `aigit-crosscheck` 和 `aigit-test`） |
+| `platform.md` | `aigit platform`：查看本机能力、Git 文件设置和当前账号的进程检查状态 |
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
 | `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步；已冻结，默认不装） |
 | `cow/` | `aigit-readfs cow`：写时复制的工作目录（已冻结，默认不装）。`README.md` 讲分层、开目录与构建实测；`follow.md` 讲 `cow connect`/`unmount`/`prune`、下层锁协议与在线跟主干；`lifecycle.md` 讲统一收场、挂载点认领、层身份核对、配置读法与安全校验 |

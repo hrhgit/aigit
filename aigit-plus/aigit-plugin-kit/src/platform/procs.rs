@@ -1,6 +1,6 @@
 //! 进程表快照与 WSL 检测（由 `platform/mod.rs` 导出）。
 //!
-//! Linux 从 `/proc` 读取进程表；macOS 与 Windows 暂返回 `None`（不加额外依赖、不起外部程序）。
+//! 轻量探测只用于状态与事件。决定文件是否在用时，应以当次快照为准。
 
 use std::path::PathBuf;
 
@@ -11,30 +11,79 @@ pub struct ProcessInfo {
     pub ppid: u32,
     /// 启动时间（Unix 秒）。
     pub start_time: i64,
-    /// 程序文件路径（`/proc/<pid>/exe`）。
+    /// 程序文件路径。
     pub exe: Option<PathBuf>,
-    /// 当前工作目录（`/proc/<pid>/cwd`）。
+    /// 当前工作目录。
     pub cwd: Option<PathBuf>,
     /// 打开的文件及映射进来的文件路径（已去重）。
     pub open_files: Vec<PathBuf>,
 }
 
-/// 一次进程表快照。
+/// 当前账号进程的一次快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessTable {
     pub procs: Vec<ProcessInfo>,
-    /// 因权限不足未能完整读取的进程数（通常是其它用户的进程）。
+    /// 当前账号中因权限不足未能完整读取的进程数。
     pub skipped: usize,
 }
 
-/// 当前平台是否能读取进程表（不扫 `/proc`，供只读状态快速查询）。
-pub fn supports_process_table() -> bool {
-    imp::supports_process_table()
+/// 进程占用信息不可用的原因。权限不足和系统未实现需要不同的处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessIssue {
+    Unsupported,
+    PermissionDenied,
+    Unavailable,
 }
 
-/// 读取当前进程表快照；当前系统不支持时返回 `None`。
+impl From<std::io::Error> for ProcessIssue {
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::Unsupported => Self::Unsupported,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl ProcessIssue {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::PermissionDenied => "permission_denied",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Unsupported => "当前平台尚未实现进程占用检查",
+            Self::PermissionDenied => "系统拒绝读取进程信息，请检查当前运行环境的权限",
+            Self::Unavailable => "当前无法读取进程信息",
+        }
+    }
+}
+
+/// 不枚举进程，也不保证之后一定能取得完整快照。
+pub fn probe_process_table() -> Result<(), ProcessIssue> {
+    imp::probe().map_err(Into::into)
+}
+
+pub fn supports_process_table() -> bool {
+    probe_process_table().is_ok()
+}
+
+/// 空表或看不到自身不能证明没有人使用目录。
+pub fn read_process_table() -> Result<ProcessTable, ProcessIssue> {
+    let table = imp::snapshot()?;
+    if !table.procs.iter().any(|p| p.pid == std::process::id()) {
+        return Err(ProcessIssue::Unavailable);
+    }
+    Ok(table)
+}
+
+/// 仅供无需区分失败原因的只读调用者。
 pub fn list_processes() -> Option<ProcessTable> {
-    imp::list_processes()
+    read_process_table().ok().filter(|table| table.skipped == 0)
 }
 
 /// 当前是否运行在 WSL 环境里（Linux 上检查 `/proc/version` 是否含 `microsoft`）。
@@ -120,29 +169,15 @@ mod imp {
     use std::collections::HashSet;
     use std::fs;
     use std::io::{self, ErrorKind};
-    use std::path::{Path, PathBuf};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
     use std::sync::OnceLock;
 
-    pub fn supports_process_table() -> bool {
-        Path::new("/proc").is_dir()
-    }
-
-    pub fn is_wsl() -> bool {
-        fs::read_to_string("/proc/version")
-            .ok()
-            .is_some_and(|s| is_wsl_version(&s))
-    }
-
-    fn boot_time_and_ticks() -> Option<(u64, u64)> {
-        static INFO: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-        *INFO.get_or_init(|| {
-            let stat = fs::read_to_string("/proc/stat").ok()?;
-            let btime = parse_proc_btime(&stat)?;
-            // SAFETY: `sysconf(_SC_CLK_TCK)` is thread-safe and reads a kernel constant.
-            let raw_hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-            let hz = u64::try_from(raw_hz).ok().filter(|&v| v > 0)?;
-            Some((btime, hz))
-        })
+    pub(super) fn probe() -> io::Result<()> {
+        let (boot, hz) = boot_time_and_ticks()?;
+        let _ = (boot, hz);
+        fs::read_dir("/proc")?;
+        Ok(())
     }
 
     fn is_gone(err: &io::Error) -> bool {
@@ -152,6 +187,12 @@ mod imp {
     fn is_denied(err: &io::Error) -> bool {
         err.kind() == ErrorKind::PermissionDenied
             || matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+    }
+
+    fn is_current_user_process(pid: u32) -> io::Result<bool> {
+        let metadata = fs::metadata(format!("/proc/{pid}"))?;
+        // SAFETY: geteuid has no preconditions and reads the current process's effective UID.
+        Ok(metadata.uid() == unsafe { libc::geteuid() })
     }
 
     enum ReadOutcome<T> {
@@ -234,36 +275,51 @@ mod imp {
         }))
     }
 
-    pub fn list_processes() -> Option<ProcessTable> {
+    pub(super) fn snapshot() -> io::Result<ProcessTable> {
         let (btime, hz) = boot_time_and_ticks()?;
-        let entries = fs::read_dir("/proc").ok()?;
+        let entries = fs::read_dir("/proc")?;
         let mut procs = Vec::new();
         let mut skipped = 0usize;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
+        for entry in entries {
+            let name = entry?.file_name();
             let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
+            match is_current_user_process(pid) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) if is_gone(&e) => continue,
+                Err(e) if is_denied(&e) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(_) => continue,
+            }
             match read_process(pid, btime, hz) {
                 ReadOutcome::Ok(Some(info)) => procs.push(info),
                 ReadOutcome::Ok(None) | ReadOutcome::Gone => {}
                 ReadOutcome::Denied => skipped += 1,
             }
         }
-        Some(ProcessTable { procs, skipped })
+        Ok(ProcessTable { procs, skipped })
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[path = "procs_macos.rs"]
+mod imp;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
     use super::ProcessTable;
+    use std::io;
 
-    pub fn supports_process_table() -> bool {
-        false
+    pub(super) fn probe() -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
-    pub fn list_processes() -> Option<ProcessTable> {
-        None
+    pub(super) fn snapshot() -> io::Result<ProcessTable> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub fn is_wsl() -> bool {

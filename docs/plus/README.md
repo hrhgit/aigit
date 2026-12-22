@@ -31,6 +31,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-test` | 落地之后测主干，坏了二分归因并通知作者 | 装 | `test.md` |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
+| `aigit-platform` | 查看本机能力、Git 文件设置与进程占用检查状态 | 不用装：发行包里带着，没有要登记的东西 | `platform.md` |
 | `aigit-graph` | 共用代码依赖图 | 不用装：包里带着，没有要登记的东西，库编进用它的插件，命令 `aigit graph` 直接能用 | `graph.md` |
 | `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 装 | `mergedriver.md` |
 | `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 包里带着，就是 `aigit setup` 这条命令 | `setup.md` |
