@@ -209,8 +209,7 @@ impl DirState {
 
     /// Mark a subagent finished. The address remains valid for notifications,
     /// so no note or writer is moved to another actor.
-    pub fn end_agent(&mut self, agent: &str, heir: &str) {
-        let _ = heir;
+    pub fn end_agent(&mut self, agent: &str) {
         self.clear_agent_data(agent);
         if let Some(entry) = self.session.agents.entry_mut(agent) {
             entry.ended = true;
@@ -228,16 +227,6 @@ impl DirState {
         }
     }
 
-    /// Kept as a no-op compatibility hook. Session cleanup never transfers
-    /// work between independent actors.
-    pub fn forget_other_agents(&mut self, keep: &str) {
-        let _ = keep;
-    }
-
-    /// Child-session completion is owned by the host and is not a directory
-    /// routing event.
-    pub fn end_subagents(&mut self) {}
-
     /// Drop one-step-late windows and unattached one-shot core notes when a
     /// turn or session ends.
     pub fn clear_due(&mut self) {
@@ -250,10 +239,9 @@ impl DirState {
         }
     }
 
-    /// The session ended: end all subagents, drop session notes, clear pending
-    /// `due`/`due_tree` on remaining todos, and reset session scope.
+    /// The session ended: drop session notes, clear pending `due`/`due_tree`
+    /// on remaining todos, and reset session scope.
     pub fn close_session(&mut self) {
-        self.end_subagents();
         let at = now();
         self.inbox.notes.retain_mut(|w| {
             // No receipt from the ended generation can still be confirmed.
@@ -309,7 +297,7 @@ mod tests {
         info.to_ids(["b"]);
         s.put(info, false);
 
-        s.end_agent("b", "a");
+        s.end_agent("b");
         assert!(s.note(TELL, "t").unwrap().to.matches("b"));
         assert!(!s.note(TELL, "n").unwrap().finished());
         assert_eq!(s.session.writers.get("x").map(String::as_str), Some("b"));
@@ -327,11 +315,11 @@ mod tests {
         s.register_agent("P", Some("GP"), false, false, 2);
         s.register_agent("G", Some("P"), false, false, 3);
         // Mark P ended at t=2: it STILL has descendant G in the table so MUST NOT be evicted!
-        s.end_agent("P", "GP");
+        s.end_agent("P");
         s.register_agent("old-ended", None, true, false, 10);
-        s.end_agent("old-ended", MAIN);
+        s.end_agent("old-ended");
         s.register_agent("newer-ended", None, true, false, 20);
-        s.end_agent("newer-ended", MAIN);
+        s.end_agent("newer-ended");
         for i in 0..(MAX_AGENTS - 5) {
             s.register_agent(&format!("live-{i:04}"), None, true, false, 100 + i as u64);
         }

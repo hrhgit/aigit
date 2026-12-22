@@ -504,10 +504,6 @@ impl DirState {
         let had_session = self.session.id.is_some();
         if had_session && self.session.ended.is_none() {
             self.close_session();
-        } else {
-            // Standalone subagents (session.id == None) or late subagents after
-            // SessionEnd may still own todos, writers, or lineage.
-            self.end_subagents();
         }
         self.session.reset_for(new_id);
         landing::on_session_reset(self);

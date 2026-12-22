@@ -400,3 +400,45 @@ fn session_ended_alarm_clears_after_commits_land_cleanly() {
     assert!(alarm_kinds_from(&st).is_empty(), "{st}");
     assert!(undelivered_from(&st).is_empty(), "{st}");
 }
+
+#[test]
+fn session_start_delivers_explicit_session_due_next_turn_todo_once_only_to_that_session() {
+    let scene = Scene::new("session-start-to", &["a"]);
+    scene.session_start("a", "s1");
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "t-s1",
+            "--to",
+            "s1",
+            "--todo",
+            "--text",
+            "aigit-x：只给 s1 的待办",
+        ],
+    );
+    // A continued stop defers the unfinished todo to the next turn opening.
+    assert!(scene.stop("a", "s1", None, true).is_null());
+    assert_eq!(scene.state("a")["inbox"]["notes"][0]["due_next_turn"], true);
+
+    // Another session opening (or ending) must never receive s1's todo.
+    let other_open = Scene::said(&scene.session_start("a", "s2"));
+    assert!(!other_open.contains("只给 s1 的待办"), "{other_open}");
+    assert!(scene.stop("a", "s2", None, false).is_null());
+    assert_eq!(
+        undelivered(&scene, "a")[0]["to"]["ids"],
+        serde_json::json!(["s1"])
+    );
+
+    // Re-entering s1 defers again via continued stop, then s1's SessionStart delivers
+    // once and confirms via receipt so a second SessionStart does not repeat it.
+    scene.session_start("a", "s1");
+    assert!(scene.stop("a", "s1", None, true).is_null());
+    assert_eq!(scene.state("a")["inbox"]["notes"][0]["due_next_turn"], true);
+    let first = Scene::said(&scene.session_start("a", "s1"));
+    assert!(first.contains("只给 s1 的待办"), "{first}");
+    assert!(undelivered(&scene, "a").is_empty());
+    let second = Scene::said(&scene.session_start("a", "s1"));
+    assert!(!second.contains("只给 s1 的待办"), "{second}");
+}

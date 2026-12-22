@@ -36,14 +36,11 @@ impl<'a> Audience<'a> {
         }
     }
 
-    /// Whether this actor is an explicitly selected recipient. A path-bound
-    /// `Accessor` note is further limited by the path hit in the hook pass.
-    pub(super) fn hears(&self, _state: &DirState, note: &Note) -> bool {
-        note.hears_actor(self.agent, self.is_session_self)
-    }
-
-    pub(super) fn recipient_for(&self, note: &Note) -> Option<String> {
-        note.matched_recipient(self.agent, self.is_session_self)
+    /// Return the concrete recipient key if this actor matches and has not yet
+    /// read the note. A path-bound `Accessor` note is further limited by the
+    /// path hit in the hook pass.
+    pub(super) fn recipient_for(&self, note: &Note) -> Option<&'a str> {
+        note.recipient_if_unread(self.agent, self.is_session_self)
     }
 }
 

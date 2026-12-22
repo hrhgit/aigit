@@ -26,8 +26,8 @@ fn finish_todos(
     for &i in picked {
         let settle_as = state.inbox.notes[i]
             .matched_recipient(&recipient, self_session)
-            .unwrap_or_else(|| recipient.clone());
-        state.mark_said(i, ticket, &[], true, at, Some(&settle_as));
+            .unwrap_or(&recipient);
+        state.mark_said(i, ticket, &[], true, at, Some(settle_as));
     }
     state.tidy();
 }

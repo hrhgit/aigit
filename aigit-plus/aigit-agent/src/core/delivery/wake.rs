@@ -138,7 +138,7 @@ pub(in crate::core) fn snapshot_picked(state: &DirState, indices: &[usize]) -> V
             key: w.key.clone(),
             of: receipt::fingerprint(w),
             waking_until: w.waking_until,
-            recipient: w.matched_recipient(session, true),
+            recipient: w.matched_recipient(session, true).map(str::to_string),
         })
         .collect()
 }

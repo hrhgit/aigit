@@ -71,9 +71,12 @@ pub(in crate::core) fn say_read<'t>(
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
-        if !is_active(state, w) || !audience.hears(state, w) {
+        if !is_active(state, w) {
             continue;
         }
+        let Some(settle_as) = audience.recipient_for(w) else {
+            continue;
+        };
         let in_flight = w.in_flight(state.session.session_gen, at);
         let at_boundary =
             (commit || event.moment == Moment::SessionStart) && w.from == CORE && w.todo;
@@ -82,10 +85,7 @@ pub(in crate::core) fn say_read<'t>(
         }
         if w.is_unattached_core_note() {
             if !in_flight && can && add_note(&mut message, w, &[], "") {
-                let settle_as = audience
-                    .recipient_for(w)
-                    .unwrap_or_else(|| agent.to_string());
-                state.mark_said(i, carry.ticket, &[], true, at, Some(&settle_as));
+                state.mark_said(i, carry.ticket, &[], true, at, Some(settle_as));
             }
             continue;
         }
@@ -98,10 +98,7 @@ pub(in crate::core) fn say_read<'t>(
                 ))
         {
             if !in_flight {
-                let settle_as = audience
-                    .recipient_for(w)
-                    .unwrap_or_else(|| agent.to_string());
-                deliver_boundary_todo(state, i, carry, &settle_as, at, &mut wait, &mut message);
+                deliver_boundary_todo(state, i, carry, settle_as, at, &mut wait, &mut message);
             }
             continue;
         }
@@ -109,13 +106,10 @@ pub(in crate::core) fn say_read<'t>(
             collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
             continue;
         }
-        let settle_as = audience
-            .recipient_for(w)
-            .unwrap_or_else(|| agent.to_string());
         deliver_path_note(
             state,
             i,
-            &settle_as,
+            settle_as,
             &touched,
             changed,
             read,

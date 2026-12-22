@@ -249,25 +249,35 @@ impl Note {
     /// Core internal reminders addressed to `MAIN` (`""`) match only the
     /// session itself (`is_session_self`), never a subagent with its own id,
     /// and never make `""` a wildcard for `tell` notes.
-    pub fn matched_recipient(&self, actor: &str, is_session_self: bool) -> Option<String> {
+    pub fn matched_recipient<'a>(&self, actor: &'a str, is_session_self: bool) -> Option<&'a str> {
         match &self.to {
-            RecipientSpec::Accessor => Some(actor.to_string()),
+            RecipientSpec::Accessor => Some(actor),
             RecipientSpec::Ids { ids } => {
-                if let Some(exact) = ids.iter().find(|id| id.as_str() == actor) {
-                    return Some(exact.clone());
+                if ids.iter().any(|id| id == actor) {
+                    return Some(actor);
                 }
                 if is_session_self && self.from == CORE && ids.iter().any(String::is_empty) {
-                    return Some(MAIN.to_string());
+                    return Some(MAIN);
                 }
                 None
             }
         }
     }
 
+    /// Return the matched recipient address when `actor` has not yet read this
+    /// revision.
+    pub fn recipient_if_unread<'a>(
+        &self,
+        actor: &'a str,
+        is_session_self: bool,
+    ) -> Option<&'a str> {
+        self.matched_recipient(actor, is_session_self)
+            .filter(|key| !self.was_read_by(key))
+    }
+
     /// Whether `actor` matches this note and has not yet read this revision.
     pub fn hears_actor(&self, actor: &str, is_session_self: bool) -> bool {
-        self.matched_recipient(actor, is_session_self)
-            .is_some_and(|key| !self.was_read_by(&key))
+        self.recipient_if_unread(actor, is_session_self).is_some()
     }
 
     pub fn was_read_by(&self, agent: &str) -> bool {

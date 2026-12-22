@@ -54,7 +54,7 @@ fn ended_recipient_stays_addressable_without_transfer() {
     );
     note.to_ids(["ended-agent"]);
     s.put(note, false);
-    s.end_agent("ended-agent", MAIN);
+    s.end_agent("ended-agent");
 
     let note = s.note(TELL, "ended").expect("note remains queued");
     assert!(note.to.matches("ended-agent"));

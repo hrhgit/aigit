@@ -194,7 +194,7 @@ fn finish_helper(
                 return reply;
             }
         }
-        locked.state.end_agent(agent, agent);
+        locked.state.end_agent(agent);
         Reply::Nothing
     } else {
         record_agent_head(&mut locked.state, agent, call.place.head_fast().as_deref());
@@ -278,13 +278,6 @@ fn finish_lead<'a>(
     }
     landing::report_boundary(&mut locked.state);
 
-    if confirmed_idle {
-        if is_subagent {
-            locked.state.forget_other_agents(actor_id);
-        } else {
-            locked.state.end_subagents();
-        }
-    }
     if plan.can_continue {
         locked.state.session.last_files.clear();
     }
@@ -405,7 +398,7 @@ fn finalize_turn_state(
 ) {
     if let Some(agent) = standalone_agent {
         if sub_ending && plan.can_continue && *reply == Reply::Nothing {
-            state.end_agent(agent, agent);
+            state.end_agent(agent);
         }
         state.session.idle = IdleState::Busy;
         return;

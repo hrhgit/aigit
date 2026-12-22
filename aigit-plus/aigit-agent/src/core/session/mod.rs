@@ -8,7 +8,7 @@ use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage
 use super::alarms;
 use super::config::Config;
 use super::delivery;
-use super::delivery::note::{CORE, agent_of};
+use super::delivery::note::{CORE, agent_of, recipient_of};
 use super::hold;
 use super::hook::{Call, record_agent_head, snapshot_now};
 use super::landing;
@@ -430,12 +430,13 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
     }
     state.session.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
+    let recipient = recipient_of(call.event);
     if state.session.reminded.as_deref() == Some(session.as_str()) {
         return Ok(delivery::hook::say(
             state,
             call.carry(),
             call.event,
-            &agent,
+            &recipient,
             &[],
             || Config::load_for(&call.place).wait,
         ));
@@ -447,7 +448,7 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
         return Ok(Reply::Nothing);
     }
     if let Reply::Context { text } =
-        delivery::hook::say(state, call.carry(), call.event, &agent, &[], || {
+        delivery::hook::say(state, call.carry(), call.event, &recipient, &[], || {
             Config::load_for(&call.place).wait
         })
     {
