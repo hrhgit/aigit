@@ -57,7 +57,16 @@ fn symlink_cache_root_is_untouched_and_reported_as_link() {
     let center_link = center_owner.join("link_target");
     std::os::unix::fs::symlink(&external, &center_link).unwrap();
 
-    let res = lab.disk(&["clean", "--now", "--json"]);
+    let res = if platform::supports_process_table() {
+        lab.disk(&["clean", "--now", "--json"])
+    } else {
+        // macOS cannot establish that a cache is unused. Ordinary clean still
+        // reports structural symlink protection, while --now is unsupported.
+        let now = lab.disk(&["clean", "--now", "--json"]);
+        assert_ne!(now.code, 0, "{} {}", now.out, now.err);
+        assert_eq!(now.json["error"], "unsupported", "{}", now.out);
+        lab.disk(&["clean", "--json"])
+    };
     assert_eq!(res.code, 0, "{} {}", res.out, res.err);
     assert!(
         res.json["cleaned"].as_array().unwrap().is_empty(),
@@ -222,6 +231,17 @@ fn on_event_gate_skips_within_interval_and_spawns_only_when_allowed() {
     );
     assert!(cache.exists(), "interval 内未触发 sweep，缓存应仍在");
 
+    if !platform::supports_process_table() {
+        let st = lab.disk(&["status", "--json"]).json;
+        assert_eq!(st["auto"]["on"], false, "{st}");
+        assert!(st["auto"]["why"].as_str().is_some(), "{st}");
+        assert!(
+            !lab.data_dir().join("disk/sweep.log").exists(),
+            "unsupported platforms must not start an automatic sweep"
+        );
+        return;
+    }
+
     // 即使空间紧（minFree=100%），因为上一圈 cleaned == 0，照样等 interval，不触发 sweep！
     lab.config_set("aigit-disk.minFree", "100%");
     let trace_dir2 = lab.root.join("trace-gate-tight-zero");
@@ -266,6 +286,19 @@ fn end_to_end_auto_sweep_triggered_by_real_aigit_event() {
     lab.aigit(&wt, &["publish"]);
     lab.deliver();
 
+    if !platform::supports_process_table() {
+        let st = lab.disk(&["status", "--json"]).json;
+        assert_eq!(st["auto"]["on"], false, "{st}");
+        assert!(st["auto"]["why"].as_str().is_some(), "{st}");
+        assert!(
+            cache.exists(),
+            "automatic cleanup is disabled without a process table"
+        );
+        assert!(!lab.data_dir().join("disk/state.json").exists());
+        assert!(!lab.data_dir().join("disk/sweep.log").exists());
+        return;
+    }
+
     // 等待脱开的 aigit-disk sweep 跑完把旧缓存清掉并写出 state.json。
     wait_for_ok("自动 sweep 清掉旧缓存并写状态", || {
         if !cache.exists() && lab.data_dir().join("disk/state.json").is_file() {
@@ -288,6 +321,18 @@ fn end_to_end_auto_sweep_triggered_by_real_aigit_event() {
 fn round_failure_waits_interval_alarms_at_three_and_clears_on_recovery() {
     let lab = Lab::new("round-fail");
     lab.install();
+    if !platform::supports_process_table() {
+        let st = lab.disk(&["status", "--json"]).json;
+        assert_eq!(st["auto"]["on"], false, "{st}");
+        let sweep = lab.sweep();
+        assert_eq!(sweep.code, 0, "{} {}", sweep.out, sweep.err);
+        assert!(
+            sweep.out.is_empty(),
+            "unsupported automatic sweep is silent"
+        );
+        assert!(!lab.data_dir().join("disk/state.json").exists());
+        return;
+    }
     let wt = lab.connect("wt-fail");
     let state_path = lab.data_dir().join("disk/state.json");
 
@@ -407,6 +452,14 @@ fn corrupted_state_json_reports_status_error_and_auto_sweep_recovers() {
     let ev = [json!({"seq": 1, "kind": "version", "time": 1, "change": null, "data": {}})];
     let ev_out = lab.on_event_env(&ev, &[]);
     assert_eq!(ev_out.code, 0, "{} {}", ev_out.out, ev_out.err);
+    if !platform::supports_process_table() {
+        let still_broken = lab.disk(&["status", "--json"]);
+        assert_ne!(still_broken.code, 0);
+        assert_eq!(still_broken.json["error"], "state", "{}", still_broken.out);
+        assert_eq!(fs::read(&state_path).unwrap(), b"{not-valid-json");
+        assert!(!lab.data_dir().join("disk/sweep.log").exists());
+        return;
+    }
     wait_for_ok("损坏的 state.json 被自动 sweep 重写好", || {
         let st = lab.disk(&["status", "--json"]);
         if st.code == 0 && st.json["ok"] == true && st.json["last"].is_object() {

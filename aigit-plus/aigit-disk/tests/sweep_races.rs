@@ -2,7 +2,7 @@
 
 mod common;
 
-use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
+use aigit_plugin_kit::{fsutil, platform, testing::wait_for_ok};
 use common::{DISK, Lab, Out, make_tagged_cache};
 use std::fs;
 
@@ -56,7 +56,7 @@ fn competing_clean_wins_and_old_plan_cannot_overwrite_or_clean_again() {
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
     let state = lab.data_dir().join("disk/state.json");
     let mut winner = Vec::new();
-    let old = paused(&lab, &["clean", "--now", "--json"], || {
+    let old = paused(&lab, &["clean", "--json"], || {
         let clean = lab.disk(&["clean", "--json"]);
         assert_eq!(
             clean.json["cleaned"].as_array().unwrap().len(),
@@ -81,19 +81,26 @@ fn competing_clean_wins_and_old_plan_cannot_overwrite_or_clean_again() {
 #[test]
 fn changed_sweep_plan_returns_busy_without_failure_record() {
     let lab = Lab::new("sweep-error");
+    let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let state = lab.data_dir().join("disk/state.json");
     let mut winner = Vec::new();
-    let old = paused(&lab, &["sweep", "--json"], || {
-        assert_eq!(lab.sweep().code, 0);
+    let old = paused(&lab, &["clean", "--json"], || {
+        let clean = lab.disk(&["clean", "--json"]);
+        assert_eq!(clean.code, 0, "{} {}", clean.out, clean.err);
+        assert_eq!(clean.json["cleaned"].as_array().unwrap().len(), 1);
         winner = fs::read(&state).unwrap();
         lab.config_set("aigit-disk.idle", "invalid");
     });
     assert_busy_without_failure(&old, &lab);
     assert_eq!(fs::read(state).unwrap(), winner);
+    assert!(!cache.exists());
 }
 
 #[test]
 fn shrink_in_another_worktree_does_not_override_idle() {
+    if !platform::supports_process_table() {
+        return;
+    }
     let lab = Lab::new("sweep-size");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "128k");
@@ -112,11 +119,11 @@ fn shrink_in_another_worktree_does_not_override_idle() {
 }
 
 #[test]
-fn same_size_replacement_is_preserved_even_with_now() {
+fn same_size_replacement_is_preserved() {
     let lab = Lab::new("sweep-replace");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let file = cache.join("debug/artifact.bin");
-    let old = paused(&lab, &["clean", "--now", "--json"], || {
+    let old = paused(&lab, &["clean", "--json"], || {
         let parent = fs::File::open(file.parent().unwrap()).unwrap();
         let before = parent.metadata().unwrap().modified().unwrap();
         let new = lab.root.join("replacement");
@@ -137,7 +144,7 @@ fn same_cache_under_a_replaced_parent_is_preserved() {
     let lab = Lab::new("sweep-parent");
     let owner = lab.data_dir().join("plugin");
     let cache = make_tagged_cache(&owner, "target", 20_000, 4096);
-    let old = paused(&lab, &["clean", "--now", "--json"], || {
+    let old = paused(&lab, &["clean", "--json"], || {
         let moved = lab.root.join("moved");
         fs::rename(&owner, &moved).unwrap();
         fs::create_dir(&owner).unwrap();
@@ -151,7 +158,7 @@ fn same_cache_under_a_replaced_parent_is_preserved() {
 fn tracked_file_in_old_cache_blocks_deletion() {
     let lab = Lab::new("sweep-index");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let old = paused(&lab, &["clean", "--now", "--json"], || {
+    let old = paused(&lab, &["clean", "--json"], || {
         lab.git(&lab.repo(), &["add", "-f", "target/debug/artifact.bin"]);
     });
     assert_busy_without_failure(&old, &lab);
@@ -163,7 +170,7 @@ fn hold_acquired_after_measurement_protects_worktree() {
     let lab = Lab::new("sweep-held");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
-    let old = paused(&lab, &["clean", "--now", "--json"], || {
+    let old = paused(&lab, &["clean", "--json"], || {
         lab.aigit(&wt, &["hold", "building", "--for", "600"]);
     });
     assert_eq!(
@@ -195,7 +202,8 @@ fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
     assert!(!cache.exists());
     assert!(!lab.data_dir().join("disk/state.json").exists());
     make_tagged_cache(&lab.repo(), "target", 0, 8192);
-    assert_eq!(lab.sweep().code, 0);
+    let retry = lab.disk(&["clean", "--json"]);
+    assert_eq!(retry.code, 0, "{} {}", retry.out, retry.err);
     assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
     assert!(cache.is_dir());
     assert!(lab.data_dir().join("disk/state.json").is_file());
@@ -208,7 +216,7 @@ fn swapped_owner_cannot_move_cleanup_outside_center() {
     let owner = lab.data_dir().join("plugin");
     make_tagged_cache(&owner, "target", 20_000, 4096);
     let moved = lab.root.join("moved");
-    let old = paused(&lab, &["sweep", "--json"], || {
+    let old = paused(&lab, &["clean", "--json"], || {
         fs::rename(&owner, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &owner).unwrap();
     });
@@ -220,7 +228,7 @@ fn swapped_owner_cannot_move_cleanup_outside_center() {
 fn lock_contention_returns_busy_without_state_or_deletion() {
     let lab = Lab::new("sweep-lock-busy");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
-    let (out, held) = paused_with(&lab, &["sweep", "--json"], "before_sweep_lock", || {
+    let (out, held) = paused_with(&lab, &["clean", "--json"], "before_sweep_lock", || {
         fsutil::try_lock_exclusive(&lab.data_dir().join("disk/lock"))
             .unwrap()
             .expect("test lock acquired")
@@ -234,6 +242,8 @@ fn lock_contention_returns_busy_without_state_or_deletion() {
 #[test]
 fn changed_cache_at_locked_size_barrier_returns_busy() {
     let lab = Lab::new("sweep-size-barrier");
+    // 让目标工作树缓存按 idle 规则可清，避免依赖进程表里的紧空间判断。
+    lab.config_set("aigit-disk.idle", "200");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "128k");
     let wt = lab.connect("worker");
@@ -253,7 +263,7 @@ fn worktree_locked_after_scan_returns_busy() {
     let lab = Lab::new("sweep-worktree-locked");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
-    let out = paused(&lab, &["clean", "--now", "--json"], || {
+    let out = paused(&lab, &["clean", "--json"], || {
         lab.git(&lab.repo(), &["worktree", "lock", wt.to_str().unwrap()]);
     });
     assert_busy_without_failure(&out, &lab);
