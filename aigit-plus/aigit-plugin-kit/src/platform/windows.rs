@@ -226,6 +226,13 @@ pub fn git_printed_path(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(super::normalize_windows_verbatim(text)))
 }
 
+/// Windows has no fixed `/var`-style system alias that needs to be crossed
+/// while validating an application home directory.
+pub fn is_system_path_alias(path: &Path) -> bool {
+    let _ = path;
+    false
+}
+
 /// 后台进程自己一个没窗口的控制台；不拿我们的标准输入输出，见 [`keep_std_handles`]
 /// （每个插件启动时已调过，这里给没调的库调用方再做一次）。
 pub fn detach(cmd: &mut Command) {
