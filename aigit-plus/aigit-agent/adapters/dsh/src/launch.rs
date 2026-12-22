@@ -1,11 +1,12 @@
 //! Runs a foreground DeepSeek Harness turn using the installed headless profile.
 
-use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest, is_session_uuid};
+use aigit_host_kit::launch::{
+    LaunchError, LaunchPlan, LaunchRequest, is_session_uuid, native_program,
+};
 use aigit_plugin_kit::platform;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 pub const RUN_COMMAND: &str = "run-session";
@@ -44,7 +45,7 @@ pub(super) fn plan(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         .filter(|prompt| !prompt.trim().is_empty())
         .ok_or_else(|| LaunchError::new("prompt_required", "DSH headless 需要提供 --prompt"))?;
     let selection = selection(request)?;
-    let native = native_program().ok_or_else(|| {
+    let native = dsh_program().ok_or_else(|| {
         LaunchError::new("host_program_unavailable", "找不到可直接运行的 dsh CLI")
     })?;
     let program = std::env::current_exe()
@@ -87,21 +88,15 @@ fn selection(request: &LaunchRequest) -> Result<Option<Selection>, LaunchError> 
     }))
 }
 
-fn native_program() -> Option<LaunchPlan> {
-    if !cfg!(windows) {
+fn dsh_program() -> Option<LaunchPlan> {
+    if let Ok(program) = native_program("dsh") {
         return Some(LaunchPlan {
-            program: platform::on_path("dsh")?
-                .into_os_string()
-                .into_string()
-                .ok()?,
+            program,
             args: Vec::new(),
         });
     }
-    if let Some(launcher) = windows_program("dsh.exe") {
-        return Some(LaunchPlan {
-            program: launcher.into_os_string().into_string().ok()?,
-            args: Vec::new(),
-        });
+    if !cfg!(windows) {
+        return None;
     }
     // npm's Windows launcher is a cmd shim. Run the adjacent CLI entry with
     // Node so user input can be passed without shell parsing.
@@ -113,18 +108,8 @@ fn native_program() -> Option<LaunchPlan> {
         return None;
     }
     Some(LaunchPlan {
-        program: windows_program("node.exe")?
-            .into_os_string()
-            .into_string()
-            .ok()?,
+        program: native_program("node").ok()?,
         args: vec![script.into_os_string().into_string().ok()?],
-    })
-}
-
-fn windows_program(name: &str) -> Option<PathBuf> {
-    platform::on_path(name).filter(|path| {
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     })
 }
 
