@@ -128,16 +128,17 @@ impl WorkDir {
         if !temp.had_private {
             return Ok((temp, false));
         }
+        let Some(trust) = self.state.index.get() else {
+            // An untrusted private index can still hold staged user changes
+            // needed by recovery. Preserve the old seed behavior until a
+            // trusted index proves that HEAD has moved since its snapshot.
+            return Ok((temp, true));
+        };
         let index = temp.tmp_path.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         let head = self.head_opt()?;
-        if let Some(head) = head {
-            if self
-                .state
-                .index
-                .get()
-                .is_some_and(|trust| trust.head == head)
-            {
+        if let Some(head) = head.as_ref() {
+            if trust.head == *head {
                 return Ok((temp, true));
             }
             check_wt_on_err(

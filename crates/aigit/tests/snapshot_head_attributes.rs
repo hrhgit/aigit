@@ -12,6 +12,10 @@ fn publish_keeps_committed_mode_when_filemode_detection_is_disabled() {
     let repo = lab.repo();
     lab.git(&repo, &["config", "core.fileMode", "false"]);
     lab.quiet(&repo, &["publish"]);
+    // Publish an edit, then run a no-op publish to record trust for the index.
+    lab.write(&repo, "f.txt", "warm trusted private index\n");
+    lab.quiet(&repo, &["publish"]);
+    lab.quiet(&repo, &["publish"]);
     let private_index = repo.join(".git/aigit-index");
     assert!(
         private_index.is_file(),
@@ -52,6 +56,10 @@ fn publish_keeps_committed_symlink_when_symlink_detection_is_disabled() {
     let lab = Lab::new("snapshot-head-symlinks");
     let repo = lab.repo();
     lab.git(&repo, &["config", "core.symlinks", "false"]);
+    lab.quiet(&repo, &["publish"]);
+    // Publish an edit, then run a no-op publish to record trust for the index.
+    lab.write(&repo, "f.txt", "warm trusted private index\n");
+    lab.quiet(&repo, &["publish"]);
     lab.quiet(&repo, &["publish"]);
     let private_index = repo.join(".git/aigit-index");
     assert!(private_index.is_file());
