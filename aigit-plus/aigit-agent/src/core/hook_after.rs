@@ -5,7 +5,7 @@
 use super::config::Config;
 use super::conflict;
 use super::delivery;
-use super::delivery::note::agent_of;
+use super::delivery::note::{agent_of, recipient_of};
 use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::landing;
@@ -151,10 +151,11 @@ pub(super) fn after_tool(
     let final_head = state.repo.head.clone().or(observed_head);
     record_agent_head(state, &agent, final_head.as_deref());
 
+    let recipient = recipient_of(call.event);
     let reply = deliver_after_tool(
         call,
         state,
-        &agent,
+        &recipient,
         &step.files,
         commit_boundary,
         &reads,

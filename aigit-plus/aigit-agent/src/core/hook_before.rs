@@ -6,7 +6,7 @@ use super::caught_up;
 use super::config::Config;
 use super::conflict;
 use super::delivery;
-use super::delivery::note::{CORE, agent_of, path_matches};
+use super::delivery::note::{CORE, agent_of, path_matches, recipient_of};
 use super::hold::{self, BgSource};
 use super::hook::{Call, record_agent_head, snapshot_now_at};
 use super::place::Place;
@@ -278,8 +278,8 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
         conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
         record::observe(state, snap, snap.head.clone());
     }
-    let agent = agent_of(call.event);
-    delivery::hook::say_visitor(state, &agent, call.replies, &step.files, || {
+    let recipient = recipient_of(call.event);
+    delivery::hook::say_visitor(state, &recipient, call.replies, &step.files, || {
         Config::load_for(&call.place).wait
     })
 }

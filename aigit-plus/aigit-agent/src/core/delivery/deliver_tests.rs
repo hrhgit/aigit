@@ -219,6 +219,59 @@ fn deferred_explicit_note_is_delivered_only_to_its_recipient() {
 }
 
 #[test]
+fn core_main_reminder_matches_named_session_but_not_independent_subagent() {
+    let mut s = DirState::fresh("/w");
+    let mut core_note = Note::new(
+        CORE,
+        "internal",
+        false,
+        vec!["a.rs".into()],
+        "内部提醒".into(),
+    );
+    core_note.to_ids([MAIN]);
+    s.put(core_note, false);
+
+    let mut tell_empty = Note::new(TELL, "empty", false, vec!["a.rs".into()], "空地址".into());
+    tell_empty.to_ids([MAIN]);
+    s.put(tell_empty, false);
+
+    let mut sub_event = event();
+    sub_event.session = Some("root".into());
+    sub_event.subagent = Some(crate::contract::Subagent {
+        id: Some("worker".into()),
+        kind: None,
+        parent: None,
+        parent_is_root: false,
+        moment: None,
+    });
+    assert_eq!(
+        say(
+            &mut s,
+            caps(true),
+            &sub_event,
+            "worker",
+            &["a.rs".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+
+    let mut root_event = event();
+    root_event.session = Some("root".into());
+    let got = text(say(
+        &mut s,
+        caps(true),
+        &root_event,
+        "root",
+        &["a.rs".into()],
+        Wait::default,
+    ));
+    assert_eq!(got, "（aigit 附注）内部提醒");
+    assert!(s.note(CORE, "internal").is_none());
+    assert!(!s.note(TELL, "empty").unwrap().finished());
+}
+
+#[test]
 fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
     let mut s = DirState::fresh("/w");
     let paths = vec!["a.rs".into(), "b.rs".into()];

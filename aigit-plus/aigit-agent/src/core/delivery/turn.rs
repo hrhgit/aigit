@@ -2,6 +2,7 @@
 //! request (`hand_over`) and deferring undeliverable todos to the next turn
 //! (`mark_due_next_turn`).
 
+use super::note::{is_session_self, recipient_of};
 use super::premise::Wait;
 use super::receipt::{Carry, Ticket};
 use super::select;
@@ -13,10 +14,20 @@ use crate::core::state::DirState;
 /// Mark the picked todos as handed over and drop finished non-kept notes.
 /// Held for a write receipt, `mark_said` keeps `due_next_turn` set so a
 /// reply that never got written is handed over again at the next turn.
-fn finish_todos(state: &mut DirState, picked: &[usize], ticket: Option<&Ticket>, at: u64) {
+fn finish_todos(
+    state: &mut DirState,
+    picked: &[usize],
+    ticket: Option<&Ticket>,
+    event: &HookEvent,
+    at: u64,
+) {
+    let recipient = recipient_of(event);
+    let self_session = is_session_self(event);
     for &i in picked {
-        let recipient = ticket.and_then(Ticket::actor);
-        state.mark_said(i, ticket, &[], true, at, recipient.as_deref());
+        let settle_as = state.inbox.notes[i]
+            .matched_recipient(&recipient, self_session)
+            .unwrap_or_else(|| recipient.clone());
+        state.mark_said(i, ticket, &[], true, at, Some(&settle_as));
     }
     state.tidy();
 }
@@ -44,7 +55,7 @@ pub(in crate::core) fn hand_over<'t>(
     if !carry.replies.allows(&reply) {
         return Reply::Nothing;
     }
-    finish_todos(state, &picked, carry.ticket, at);
+    finish_todos(state, &picked, carry.ticket, event, at);
     reply
 }
 

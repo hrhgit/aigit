@@ -5,7 +5,7 @@
 //! The cost of a call does not grow with what is held: one pass over the
 //! notes, no aigit command.
 
-use super::note::{CORE, Note, agent_of};
+use super::note::{CORE, Note, recipient_of};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
@@ -82,7 +82,10 @@ pub(in crate::core) fn say_read<'t>(
         }
         if w.is_unattached_core_note() {
             if !in_flight && can && add_note(&mut message, w, &[], "") {
-                state.mark_said(i, carry.ticket, &[], true, at, Some(agent));
+                let settle_as = audience
+                    .recipient_for(w)
+                    .unwrap_or_else(|| agent.to_string());
+                state.mark_said(i, carry.ticket, &[], true, at, Some(&settle_as));
             }
             continue;
         }
@@ -95,7 +98,10 @@ pub(in crate::core) fn say_read<'t>(
                 ))
         {
             if !in_flight {
-                deliver_boundary_todo(state, i, carry, agent, at, &mut wait, &mut message);
+                let settle_as = audience
+                    .recipient_for(w)
+                    .unwrap_or_else(|| agent.to_string());
+                deliver_boundary_todo(state, i, carry, &settle_as, at, &mut wait, &mut message);
             }
             continue;
         }
@@ -103,10 +109,13 @@ pub(in crate::core) fn say_read<'t>(
             collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
             continue;
         }
+        let settle_as = audience
+            .recipient_for(w)
+            .unwrap_or_else(|| agent.to_string());
         deliver_path_note(
             state,
             i,
-            agent,
+            &settle_as,
             &touched,
             changed,
             read,
@@ -275,7 +284,7 @@ pub(in crate::core) fn say_visitor(
     let mut matched: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for (idx, w) in state.inbox.notes.iter().enumerate() {
-        if !w.to.matches(agent) || w.was_read_by(agent) || !is_deliverable(state, w, at) {
+        if !w.hears_actor(agent, false) || !is_deliverable(state, w, at) {
             continue;
         }
         let mut hit = matching_untold_paths(w, touched);
@@ -341,7 +350,7 @@ pub(in crate::core) fn deliver_notes(
     if !session::owns_visit(&state.session, call.event, binding) {
         return inline_warnings(call.replies, reply, notes);
     }
-    let agent = agent_of(call.event);
+    let agent = recipient_of(call.event);
     let can = call.replies.context && matches!(reply, Reply::Nothing | Reply::Context { .. });
     let at = now();
     let mut message = Message::default();

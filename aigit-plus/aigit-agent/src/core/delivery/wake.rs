@@ -2,7 +2,7 @@
 //! outside the directory lock, leasing todos across external wake I/O, and
 //! settling or releasing leased todos by content fingerprint and lease match.
 
-use super::note::{CORE, MAIN, Note, RecipientSpec};
+use super::note::{CORE, MAIN, Note};
 use super::premise::Wait;
 use super::receipt;
 use super::refresh::{apply_snapshot_header, probe_publish_settled};
@@ -129,6 +129,7 @@ pub(in crate::core) fn mark_waking(state: &mut DirState, indices: &[usize], unti
 
 /// Snapshot the identities of notes at `indices`.
 pub(in crate::core) fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedNote> {
+    let session = state.session.id.as_deref().unwrap_or(MAIN);
     indices
         .iter()
         .filter_map(|&i| state.inbox.notes.get(i))
@@ -137,10 +138,7 @@ pub(in crate::core) fn snapshot_picked(state: &DirState, indices: &[usize]) -> V
             key: w.key.clone(),
             of: receipt::fingerprint(w),
             waking_until: w.waking_until,
-            recipient: match &w.to {
-                RecipientSpec::Accessor => Some(MAIN.to_string()),
-                RecipientSpec::Ids { ids } => ids.iter().find(|id| id.as_str() == MAIN).cloned(),
-            },
+            recipient: w.matched_recipient(session, true),
         })
         .collect()
 }

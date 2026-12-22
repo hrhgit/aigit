@@ -2,7 +2,7 @@
 
 use super::config::Config;
 use super::delivery;
-use super::delivery::note::{CORE, agent_of};
+use super::delivery::note::{CORE, agent_of, recipient_of};
 use super::delivery::premise::Wait;
 use super::delivery::receipt::Ticket;
 use super::hold;
@@ -38,7 +38,7 @@ pub(super) fn decide_with(
     ticket: &Ticket,
 ) -> Result<Reply, String> {
     let event = &input.event;
-    ticket.set_actor(&agent_of(event));
+    ticket.set_actor(&recipient_of(event));
     if event.moment == Moment::BeforeTool {
         return match event.tool.as_ref() {
             Some(tool) => before_tool(input, resolvers, tool),
@@ -240,11 +240,12 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
             record_agent_head(&mut locked.state, &agent, Some(h));
         }
     }
+    let recipient = recipient_of(call.event);
     Ok(delivery::hook::say(
         &mut locked.state,
         call.carry(),
         call.event,
-        &agent,
+        &recipient,
         &[],
         || Config::load_for(&call.place).wait,
     ))

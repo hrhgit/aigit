@@ -1,7 +1,7 @@
 //! Shared delivery selection, audience identity, path matching, message
 //! rendering, and todo picking used across `hook`, `turn`, and `wake`.
 
-use super::note::{Note, TELL, keep_in, path_matches};
+use super::note::{Note, TELL, is_session_self_for, keep_in, path_matches};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use crate::contract::HookEvent;
 use crate::core::landing;
@@ -24,18 +24,26 @@ pub(super) fn is_deliverable(state: &DirState, note: &Note, at: u64) -> bool {
 /// Resolved hook actor audience, computed once per hook delivery pass.
 pub(super) struct Audience<'a> {
     agent: &'a str,
+    is_session_self: bool,
 }
 
 impl<'a> Audience<'a> {
     pub(super) fn of(state: &DirState, event: &HookEvent, agent: &'a str, at: u64) -> Self {
-        let _ = (state, event, at);
-        Self { agent }
+        let _ = (state, at);
+        Self {
+            agent,
+            is_session_self: is_session_self_for(event, agent),
+        }
     }
 
     /// Whether this actor is an explicitly selected recipient. A path-bound
     /// `Accessor` note is further limited by the path hit in the hook pass.
     pub(super) fn hears(&self, _state: &DirState, note: &Note) -> bool {
-        note.to.matches(self.agent) && !note.was_read_by(self.agent)
+        note.hears_actor(self.agent, self.is_session_self)
+    }
+
+    pub(super) fn recipient_for(&self, note: &Note) -> Option<String> {
+        note.matched_recipient(self.agent, self.is_session_self)
     }
 }
 

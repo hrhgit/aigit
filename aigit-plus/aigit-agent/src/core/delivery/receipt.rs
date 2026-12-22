@@ -280,7 +280,7 @@ impl DirState {
                     of: fingerprint(w),
                     told: mentioned.to_vec(),
                     whole,
-                    recipient: ticket.actor(),
+                    recipient,
                 });
                 let mut marked = ticket.marked.borrow_mut();
                 let who = (w.from.clone(), w.key.clone());
@@ -385,7 +385,7 @@ pub fn decide_bound(
         return Err("事件缺少宿主标识（event.host）".into());
     }
     let ticket = Ticket::new();
-    ticket.set_actor(&super::note::agent_of(&input.event));
+    ticket.set_actor(&super::note::recipient_of(&input.event));
     let reply = hook::decide_with(input, resolvers, &ticket)?;
     let notes = ticket.marked.take();
     let receipt = match ticket.place.take() {

@@ -245,6 +245,31 @@ impl Note {
         matches!(&self.to, RecipientSpec::Ids { ids } if !ids.is_empty())
     }
 
+    /// Resolve the concrete recipient address stored on this note for `actor`.
+    /// Core internal reminders addressed to `MAIN` (`""`) match only the
+    /// session itself (`is_session_self`), never a subagent with its own id,
+    /// and never make `""` a wildcard for `tell` notes.
+    pub fn matched_recipient(&self, actor: &str, is_session_self: bool) -> Option<String> {
+        match &self.to {
+            RecipientSpec::Accessor => Some(actor.to_string()),
+            RecipientSpec::Ids { ids } => {
+                if let Some(exact) = ids.iter().find(|id| id.as_str() == actor) {
+                    return Some(exact.clone());
+                }
+                if is_session_self && self.from == CORE && ids.iter().any(String::is_empty) {
+                    return Some(MAIN.to_string());
+                }
+                None
+            }
+        }
+    }
+
+    /// Whether `actor` matches this note and has not yet read this revision.
+    pub fn hears_actor(&self, actor: &str, is_session_self: bool) -> bool {
+        self.matched_recipient(actor, is_session_self)
+            .is_some_and(|key| !self.was_read_by(&key))
+    }
+
     pub fn was_read_by(&self, agent: &str) -> bool {
         if !self.has_explicit_recipients() {
             return false;
@@ -317,10 +342,14 @@ impl Note {
     }
 
     /// Text to deliver when `paths` triggered this note: rendered from
-    /// `per_file` for just those files if set, otherwise the whole `text`.
+    /// `per_file` for just those files if set; otherwise `text` (appending the
+    /// full file group for multi-file plain `tell` notes without truncation).
     pub fn text_for(&self, paths: &[String]) -> String {
         match &self.per_file {
             Some(pf) if !paths.is_empty() => texts::fill_at(&pf.template, paths, &pf.spots),
+            _ if self.from == TELL && !self.todo && paths.len() > 1 => {
+                format!("{}（涉及文件：{}）", self.text, texts::all_files(paths))
+            }
             _ => self.text.clone(),
         }
     }
@@ -416,6 +445,36 @@ pub fn agent_of(event: &HookEvent) -> String {
         None => MAIN.into(),
         Some(sub) => sub.id.clone().unwrap_or_else(|| MAIN.into()),
     }
+}
+
+/// The notification actor identity for a hook event: a subagent with its own
+/// non-empty id uses that id; otherwise the current session id is used when
+/// present, falling back to `MAIN` (`""`) for unnamed sessions.
+pub fn recipient_of(event: &HookEvent) -> String {
+    event
+        .subagent
+        .as_ref()
+        .and_then(|sub| sub.id.as_deref())
+        .filter(|id| !id.is_empty())
+        .or_else(|| event.session.as_deref().filter(|id| !id.is_empty()))
+        .unwrap_or(MAIN)
+        .to_string()
+}
+
+/// Whether `event` represents the current session itself (no independent
+/// subagent id).
+pub fn is_session_self(event: &HookEvent) -> bool {
+    event
+        .subagent
+        .as_ref()
+        .and_then(|sub| sub.id.as_deref())
+        .is_none_or(str::is_empty)
+}
+
+/// Whether `actor` stands for `event`'s own session (supports both live hook
+/// calls resolved via `recipient_of` and unit tests passing `MAIN` directly).
+pub fn is_session_self_for(event: &HookEvent, actor: &str) -> bool {
+    is_session_self(event) && (actor == MAIN || event.session.as_deref() == Some(actor))
 }
 
 impl DirState {

@@ -3,7 +3,7 @@
 
 use super::alarms;
 use super::config::Config;
-use super::delivery::note::{CORE, MAIN};
+use super::delivery::note::CORE;
 use super::delivery::wake::{self as delivery_wake, PickedNote, PreparedRefresh};
 use super::place::Place;
 use super::run::now;
@@ -272,7 +272,7 @@ fn run_wake_pass(
     let at = now();
     let Some((picked_idx, text)) = delivery_wake::pick_todos(
         &locked.state,
-        |note| note.to.matches(MAIN) && !note.was_read_by(MAIN),
+        |note| note.hears_actor(&session, true),
         config.wait,
         at,
     ) else {

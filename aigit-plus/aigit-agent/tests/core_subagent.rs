@@ -33,15 +33,6 @@ const NOTE: &[&str] = &[
     "--text",
     "aigit-x：注意 g",
 ];
-const TODO: &[&str] = &[
-    "--key",
-    "t",
-    "--todo",
-    "--path",
-    "g.txt",
-    "--text",
-    "aigit-x：要办 g",
-];
 
 /// `sub` changed g.txt, then f.txt (so g.txt is not the last call's).
 fn worked(scene: &Scene, sub: Sub) {
@@ -91,7 +82,20 @@ fn an_explicit_address_is_not_changed_by_parentage() {
 fn a_subagent_ending_with_an_unsaid_todo_is_kept_going_once() {
     let scene = Scene::new("sub-end", &["a"]);
     worked(&scene, ONE);
-    tell(&scene, TODO);
+    tell(
+        &scene,
+        &[
+            "--key",
+            "t",
+            "--to",
+            "one",
+            "--todo",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：要办 g",
+        ],
+    );
     // The main agent's turn end is not its time.
     assert!(scene.stop("a", "s1", None, false).is_null());
     let answer = scene.sub_stop("a", "s1", ONE, false);
@@ -239,15 +243,32 @@ fn ending_a_lone_subagent_keeps_its_explicit_address_from_main() {
 }
 
 #[test]
-fn a_complete_main_turn_end_ends_every_subagent() {
+fn main_turn_end_does_not_take_over_a_subagents_explicit_todo() {
     let scene = Scene::new("sub-complete", &["a"]);
     worked(&scene, TWO);
-    tell(&scene, TODO);
-    // Background work still running: the subagent may still be at work.
+    tell(
+        &scene,
+        &[
+            "--key",
+            "t",
+            "--to",
+            "two",
+            "--todo",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：要办 g",
+        ],
+    );
+    // Main ending (with background unknown or 0) must never take over `two`'s todo.
     assert!(scene.stop("a", "s1", None, false).is_null());
-    let answer = scene.stop("a", "s1", Some(0), false);
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["two"]));
+    let answer = scene.sub_stop("a", "s1", TWO, false);
     assert_eq!(answer["decision"], "block", "{answer}");
     assert!(Scene::said(&answer).contains("aigit-x：要办 g"), "{answer}");
+    assert!(scene.sub_stop("a", "s1", TWO, true).is_null());
+    assert!(undelivered(&scene, "a").is_empty());
 }
 
 #[test]

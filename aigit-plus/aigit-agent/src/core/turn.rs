@@ -8,7 +8,7 @@
 use super::agents::ActorRole;
 use super::config::Config;
 use super::conflict;
-use super::delivery::note::{CORE, MAIN, Note};
+use super::delivery::note::{CORE, MAIN, Note, is_session_self, recipient_of};
 use super::delivery::premise::Wait;
 use super::delivery::{refresh::refresh, turn as delivery_turn};
 use super::hold;
@@ -177,7 +177,8 @@ fn finish_helper(
             settle_helper_owned_rejection(call, &mut locked.state, agent);
             main_after_landing(&call.place, &mut locked.state);
             let wait = confirm_wait(call, &locked.state);
-            let its_own = |note: &Note| note.to.matches(agent) && !note.was_read_by(agent);
+            let recipient = recipient_of(call.event);
+            let its_own = |note: &Note| note.hears_actor(&recipient, false);
             let reply = delivery_turn::hand_over(
                 &mut locked.state,
                 call.carry(),
@@ -332,10 +333,9 @@ fn hand_over_turn<'a>(
     snap_seq: u64,
     get_config: &impl Fn() -> &'a Config,
 ) -> Option<(Locked, Reply)> {
-    let mine = |note: &Note| match standalone_agent {
-        None => note.to.matches(MAIN) && !note.was_read_by(MAIN),
-        Some(agent) => note.to.matches(agent) && !note.was_read_by(agent),
-    };
+    let recipient = recipient_of(call.event);
+    let self_session = standalone_agent.is_none() && is_session_self(call.event);
+    let mine = |note: &Note| note.hears_actor(&recipient, self_session);
     let bg_waiting = plan.bg_running
         || call.event.turn_end.as_ref().is_some_and(|t| {
             matches!(
@@ -410,13 +410,13 @@ fn finalize_turn_state(
         state.session.idle = IdleState::Busy;
         return;
     }
+    let main_recipient = state.session.id.as_deref().unwrap_or(MAIN);
     let skipped_todos = continued
         && state.inbox.notes.iter().any(|w| {
             w.todo
                 && !w.finished()
                 && !landing::is_suppressed_by_main_conflict(state, w)
-                && w.to.matches(MAIN)
-                && !w.was_read_by(MAIN)
+                && w.hears_actor(main_recipient, true)
         });
     match plan.idle {
         IdleMark::Idle { confirmed }

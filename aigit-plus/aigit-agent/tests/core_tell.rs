@@ -3,8 +3,8 @@
 
 mod common;
 
-use common::Scene;
 use common::wake::tell_cmd;
+use common::{Scene, Sub, tell, undelivered};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -537,4 +537,110 @@ fn install_and_uninstall_report_changed_and_status_tracks_installed() {
         false,
         false,
     );
+}
+
+#[test]
+fn group_is_listed_in_real_tell_reply_even_without_template() {
+    let scene = Scene::new("group-check", &["a"]);
+    scene.session_start("a", "root");
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "batch",
+            "--path",
+            "f.txt",
+            "--path",
+            "g.txt",
+            "--text",
+            "check the interface",
+        ],
+    );
+    let text = Scene::said(&scene.read_file("a", "root", "g.txt"));
+    assert!(
+        text.contains("check the interface") && text.contains("f.txt") && text.contains("g.txt"),
+        "{text}"
+    );
+    assert!(Scene::said(&scene.edit("a", "root", "f.txt", "saved\n")).is_empty());
+    assert_eq!(
+        fs::read_to_string(scene.dir("a").join("f.txt")).unwrap(),
+        "saved\n"
+    );
+}
+
+#[test]
+fn explicit_session_address_matches_own_read() {
+    let scene = Scene::new("id-check", &["a"]);
+    scene.session_start("a", "root");
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "id",
+            "--path",
+            "f.txt",
+            "--to",
+            "root",
+            "--text",
+            "session-only",
+        ],
+    );
+    assert!(
+        Scene::said(&scene.sub_read(
+            "a",
+            "root",
+            Sub {
+                id: "worker",
+                parent: None,
+            },
+            "f.txt",
+        ))
+        .is_empty()
+    );
+    let text = Scene::said(&scene.read_file("a", "root", "f.txt"));
+    assert!(
+        text.contains("session-only"),
+        "actual reply={text:?}, pending={:?}",
+        undelivered(&scene, "a")
+    );
+    assert!(Scene::said(&scene.read_file("a", "root", "f.txt")).is_empty());
+}
+
+#[test]
+fn each_explicit_recipient_gets_one_whole_message() {
+    let scene = Scene::new("address-check", &["a"]);
+    scene.session_start("a", "root");
+    let w = Sub {
+        id: "first",
+        parent: None,
+    };
+    let x = Sub {
+        id: "second",
+        parent: Some("first"),
+    };
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "multi",
+            "--path",
+            "f.txt",
+            "--path",
+            "g.txt",
+            "--to",
+            "first",
+            "--to",
+            "second",
+            "--text",
+            "both should see",
+        ],
+    );
+    assert!(Scene::said(&scene.sub_read("a", "root", w, "f.txt")).contains("both should see"));
+    assert!(Scene::said(&scene.sub_edit("a", "root", w, "g.txt", "file\n")).is_empty());
+    assert_eq!(undelivered(&scene, "a").len(), 1);
+    assert!(Scene::said(&scene.sub_read("a", "root", x, "g.txt")).contains("both should see"));
+    assert!(undelivered(&scene, "a").is_empty());
 }
