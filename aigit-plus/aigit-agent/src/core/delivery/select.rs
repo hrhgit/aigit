@@ -72,21 +72,6 @@ pub(super) fn record_path_trigger(state: &mut DirState, i: usize, changed: &[Str
     !state.inbox.notes[i].due.is_empty()
 }
 
-/// Untold paths currently queued in `note.due`, deduplicated and sorted for
-/// deterministic rendering.
-pub(super) fn collect_due_mentioned(note: &Note) -> Vec<String> {
-    let mut mentioned = Vec::new();
-    for path in &note.due {
-        if (note.has_explicit_recipients() || !note.told.contains(path))
-            && !mentioned.contains(path)
-        {
-            mentioned.push(path.clone());
-        }
-    }
-    mentioned.sort();
-    mentioned
-}
-
 /// Carry unsatisfied delivery triggers (`due`, safe `due_tree`, and
 /// `due_next_turn`) from an unfinished replaced note under the same `(from, key)`
 /// without inheriting in-flight leases (`pending`/`waking_until`) or spilling

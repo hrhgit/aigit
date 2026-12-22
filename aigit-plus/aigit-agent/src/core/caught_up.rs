@@ -1,14 +1,11 @@
 //! Main caught up into the directory: a per-agent note hung on files that agent
 //! had already read or written before the new main arrived, whose content in
-//! the directory then changed; delivered when that agent edits one of them
-//! without re-reading it first, and cleared silently when that agent reads the
-//! file whole.
+//! the directory then changed. Reading or changing any attached file delivers
+//! the full note once to that address.
 
-use super::caught_up_diff::{
-    FileSpot, StepSpot, caught_up_spots, subtract_read_range, where_text_for_file_hunks,
-};
+use super::caught_up_diff::{FileSpot, StepSpot, caught_up_spots};
 use super::config::Config;
-use super::delivery::note::{CORE, MAIN, Note, PerFile, path_matches};
+use super::delivery::note::{CORE, MAIN, Note, PerFile};
 use super::place::Place;
 use super::run::now;
 use super::snapshot::Snapshot;
@@ -251,7 +248,6 @@ fn upsert_agent_caught_up(
             note.since = now();
         }
         note.to_ids([agent.to_string()]);
-        note.read_clears = true;
         note.per_file = Some(PerFile {
             template: texts::CAUGHT_UP_TEMPLATE.into(),
             spots,
@@ -270,7 +266,6 @@ fn upsert_agent_caught_up(
     let text = texts::caught_up(&files, &spots);
     let mut note = Note::new(CORE, &key, false, files, text);
     note.to_ids([agent.to_string()]);
-    note.read_clears = true;
     note.per_file = Some(PerFile {
         template: texts::CAUGHT_UP_TEMPLATE.into(),
         spots,
@@ -294,77 +289,4 @@ fn split_file_spots(
         }
     }
     (spots, hunks)
-}
-
-/// Silently clear files from a `read_clears` (`caught-up`) note when read whole.
-pub fn clear_read_paths(w: &mut Note, read: &[String], changed: &[String]) {
-    let cleared: Vec<String> = w
-        .paths
-        .iter()
-        .filter(|target| {
-            read.iter().any(|f| path_matches(f, target))
-                && !changed.iter().any(|f| path_matches(f, target))
-                && !w.told.contains(target)
-        })
-        .cloned()
-        .collect();
-    for p in cleared {
-        w.told.push(p.clone());
-        w.due.retain(|d| d != &p);
-    }
-}
-
-/// Subtract partially-read line ranges from a `read_clears` (`caught-up`) note,
-/// clearing any file whose hunks are all covered and recomputing spot text for
-/// files with remaining unread hunks.
-pub fn clear_read_ranges(w: &mut Note, ranges: &[(String, usize, usize)], changed: &[String]) {
-    let Some(pf) = w.per_file.as_mut() else {
-        return;
-    };
-    let mut cleared = Vec::new();
-    let mut updated = false;
-    for target in &w.paths {
-        if w.told.contains(target) || changed.iter().any(|f| path_matches(f, target)) {
-            continue;
-        }
-        let Some(hunks) = pf.hunks.get_mut(target) else {
-            continue;
-        };
-        if hunks.is_empty() {
-            continue;
-        }
-        let mut touched = false;
-        for (path, start, end) in ranges {
-            if path_matches(path, target) && subtract_read_range(hunks, *start, *end) {
-                touched = true;
-            }
-        }
-        if !touched {
-            continue;
-        }
-        updated = true;
-        if hunks.is_empty() {
-            pf.hunks.remove(target);
-            pf.spots.remove(target);
-            cleared.push(target.clone());
-        } else {
-            pf.spots
-                .insert(target.clone(), where_text_for_file_hunks(hunks));
-        }
-    }
-    for p in cleared {
-        w.told.push(p.clone());
-        w.due.retain(|d| d != &p);
-    }
-    if updated && let Some(pf) = w.per_file.as_ref() {
-        let remaining: Vec<String> = w
-            .paths
-            .iter()
-            .filter(|p| !w.told.contains(p))
-            .cloned()
-            .collect();
-        if !remaining.is_empty() {
-            w.text = texts::fill_at(&pf.template, &remaining, &pf.spots);
-        }
-    }
 }

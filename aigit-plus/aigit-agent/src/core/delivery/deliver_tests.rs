@@ -41,7 +41,7 @@ fn text(reply: Reply) -> String {
 }
 
 #[test]
-fn per_file_note_names_only_touched_and_due_files() {
+fn first_touch_delivers_all_files_in_a_per_file_note() {
     let mut s = DirState::fresh("/w");
     let paths = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
     let template = "{files} 变了";
@@ -73,7 +73,7 @@ fn per_file_note_names_only_touched_and_due_files() {
         Reply::Nothing
     );
 
-    // Next call can carry and also touches c.rs: says a.rs and c.rs, not b.rs.
+    // Next call can carry and touches c.rs: the complete attached group is delivered.
     let loud = caps(true);
     let got = text(say(
         &mut s,
@@ -83,7 +83,7 @@ fn per_file_note_names_only_touched_and_due_files() {
         &["c.rs".into()],
         Wait::default,
     ));
-    assert_eq!(got, "（aigit 附注）`a.rs`、`c.rs` 变了");
+    assert_eq!(got, "（aigit 附注）`a.rs`、`b.rs`、`c.rs` 变了");
 
     // One access marks the whole note as read for this accessor.
     let got = say(
@@ -135,7 +135,7 @@ fn multi_recipient_note_is_read_once_by_each_address() {
 }
 
 #[test]
-fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
+fn reading_a_caught_up_file_delivers_the_whole_note_once() {
     let mut s = DirState::fresh("/w");
     let paths = vec!["a.rs".into(), "b.rs".into()];
     let mut w = Note::new(
@@ -145,50 +145,40 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
         paths.clone(),
         texts::caught_up(&paths, &Default::default()),
     );
-    w.read_clears = true;
+    w.to_ids([MAIN.to_string()]);
     w.per_file = Some(PerFile {
         template: texts::CAUGHT_UP_TEMPLATE.into(),
         spots: Default::default(),
         hunks: Default::default(),
     });
     s.put(w, false);
-    let other = Note::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
-    s.put(other, false);
 
-    let loud = caps(true);
-    let read_a = ["a.rs".to_string()];
-    // Reading a.rs silently clears a.rs from caught-up without saying anything.
+    let read = ["a.rs".to_string()];
+    let got = text(say_read(
+        &mut s,
+        caps(true),
+        &event(),
+        MAIN,
+        &[],
+        &read,
+        &[],
+        false,
+        Wait::default,
+    ));
+    assert!(got.contains("`a.rs`"), "{got}");
+    assert!(got.contains("`b.rs`"), "{got}");
+    assert!(s.note(CORE, "caught-up").is_none());
     assert_eq!(
-        say_read(
+        say(
             &mut s,
-            loud,
+            caps(true),
             &event(),
             MAIN,
-            &[],
-            &read_a,
-            &[],
-            false,
+            &["b.rs".into()],
             Wait::default
         ),
         Reply::Nothing
     );
-    // Editing a.rs afterwards says only the unrelated note, not caught-up.
-    let got = text(say(&mut s, loud, &event(), MAIN, &read_a, Wait::default));
-    assert_eq!(got, "（aigit 附注）别的");
-    // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the note.
-    let got = text(say(
-        &mut s,
-        loud,
-        &event(),
-        MAIN,
-        &["b.rs".into()],
-        Wait::default,
-    ));
-    assert!(
-        got.contains("`b.rs` 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"),
-        "{got}"
-    );
-    assert!(s.note(CORE, "caught-up").is_none());
 }
 
 #[test]

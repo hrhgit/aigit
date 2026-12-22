@@ -307,7 +307,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let main = main.map(|m| main_commit(&place, m)).transpose()?;
     let state_error = |e| failure("state", e);
     let mut locked = state::lock_light(&place.data(), &root).map_err(state_error)?;
-    // Only putting a note on paths consults the last writers for ownership.
+    // Load recent file changes so a new note can include the immediately preceding step.
     if matches!(parsed.form, Form::Say(_)) && !paths.is_empty() {
         locked.ensure_seen_loaded().map_err(state_error)?;
     }

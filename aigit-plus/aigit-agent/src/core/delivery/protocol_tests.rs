@@ -30,6 +30,13 @@ fn carry() -> Carry<'static> {
     }
 }
 
+fn capabilities() -> ReplyCapabilities {
+    ReplyCapabilities {
+        context: true,
+        ..ReplyCapabilities::default()
+    }
+}
+
 fn message(reply: Reply) -> String {
     match reply {
         Reply::Context { text } => text,
@@ -74,7 +81,7 @@ fn reading_an_attached_file_delivers_the_note_and_marks_it_read() {
             &["src/a.rs".into()],
             &[],
             false,
-            Wait::default,
+            Wait::default
         ),
         Reply::Nothing
     );
@@ -114,49 +121,56 @@ fn any_attached_file_delivers_the_whole_note_once() {
             &event(),
             MAIN,
             &["src/b.rs".into()],
-            Wait::default,
+            Wait::default
         ),
         Reply::Nothing
     );
 }
 
 #[test]
-fn visitor_delivery_is_addressed_and_consumed_for_that_recipient() {
+fn read_notification_is_limited_to_its_address_and_marked_read() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
         TELL,
         "addressed-note",
         false,
-        vec!["src/a.rs".into()],
+        vec!["src/a.rs".into(), "src/b.rs".into()],
         "只发给目标地址".into(),
     );
+    note.per_file = Some(PerFile {
+        template: "{files} 只发给目标地址".into(),
+        ..PerFile::default()
+    });
     note.to_ids(["target-agent"]);
     state.put(note, false);
-    let capabilities = ReplyCapabilities {
-        context: true,
-        ..ReplyCapabilities::default()
-    };
 
     assert_eq!(
-        say_visitor(
+        say_read(
             &mut state,
+            carry(),
+            &event(),
             "other-agent",
-            capabilities,
+            &[],
             &["src/a.rs".into()],
-            Wait::default,
+            &[],
+            false,
+            Wait::default
         ),
         Reply::Nothing
     );
-    assert!(
-        message(say_visitor(
-            &mut state,
-            "target-agent",
-            capabilities,
-            &["src/a.rs".into()],
-            Wait::default,
-        ))
-        .contains("只发给目标地址")
-    );
+    let reply = message(say_read(
+        &mut state,
+        carry(),
+        &event(),
+        "target-agent",
+        &[],
+        &["src/a.rs".into()],
+        &[],
+        false,
+        Wait::default,
+    ));
+    assert!(reply.contains("只发给目标地址"));
+    assert!(reply.contains("src/b.rs"));
     assert!(
         state
             .note(TELL, "addressed-note")
@@ -164,12 +178,64 @@ fn visitor_delivery_is_addressed_and_consumed_for_that_recipient() {
             .was_read_by("target-agent")
     );
     assert_eq!(
+        say(
+            &mut state,
+            carry(),
+            &event(),
+            "target-agent",
+            &["src/b.rs".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+}
+
+#[test]
+fn visitor_delivery_uses_the_address_and_consumes_the_note() {
+    let mut state = DirState::fresh("/w");
+    let mut note = Note::new(
+        TELL,
+        "visitor-note",
+        false,
+        vec!["src/a.rs".into()],
+        "跨目录提醒".into(),
+    );
+    note.to_ids(["target-agent"]);
+    state.put(note, false);
+
+    assert_eq!(
+        say_visitor(
+            &mut state,
+            "other-agent",
+            capabilities(),
+            &["src/a.rs".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+    assert!(
+        message(say_visitor(
+            &mut state,
+            "target-agent",
+            capabilities(),
+            &["src/a.rs".into()],
+            Wait::default
+        ))
+        .contains("跨目录提醒")
+    );
+    assert!(
+        state
+            .note(TELL, "visitor-note")
+            .unwrap()
+            .was_read_by("target-agent")
+    );
+    assert_eq!(
         say_visitor(
             &mut state,
             "target-agent",
-            capabilities,
+            capabilities(),
             &["src/a.rs".into()],
-            Wait::default,
+            Wait::default
         ),
         Reply::Nothing
     );
