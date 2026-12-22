@@ -1,6 +1,6 @@
 //! Read the first metadata record from DSH's persisted session logs.
 
-use aigit_host_kit::contract::CONTRACT_VERSION;
+use aigit_host_kit::{contract::CONTRACT_VERSION, files::read_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File, ReadDir};
@@ -15,16 +15,53 @@ struct Session {
     session: String,
     dir: String,
     updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Header {
     #[serde(rename = "type")]
     kind: String,
+    version: Option<u32>,
     id: String,
     cwd: Option<String>,
     #[serde(rename = "createdAt")]
     created_at: u64,
+    #[serde(rename = "isSeeded", default)]
+    is_seeded: bool,
+}
+
+#[derive(Deserialize)]
+struct Checkpoint {
+    record: CheckpointRecord,
+}
+
+#[derive(Deserialize)]
+struct CheckpointRecord {
+    identity: CheckpointIdentity,
+    rows: TitleRows,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointIdentity {
+    format_version: u32,
+    created_at: u64,
+    cwd: Option<String>,
+    #[serde(default)]
+    is_seeded: bool,
+}
+
+#[derive(Deserialize)]
+struct TitleRows {
+    title: Option<TitleRow>,
+}
+
+#[derive(Deserialize)]
+struct TitleRow {
+    ver: u32,
+    val: Option<String>,
 }
 
 pub(crate) fn response() -> Result<Value, String> {
@@ -34,8 +71,8 @@ pub(crate) fn response() -> Result<Value, String> {
         .or_else(|| aigit_plugin_kit::platform::home_dir().map(|home| home.join(".dsh")))
         .filter(|path| path.is_absolute())
         .ok_or("DSH_HOME 需要是绝对路径")?;
-    let sessions = list_sessions(&root.join("sessions"))
-        .map_err(|error| format!("读取 DSH 会话目录失败：{error}"))?;
+    let sessions =
+        list_sessions(&root).map_err(|error| format!("读取 DSH 会话目录失败：{error}"))?;
     Ok(json!({"version": CONTRACT_VERSION, "id": "dsh", "sessions": sessions}))
 }
 
@@ -49,7 +86,8 @@ fn entries(path: &Path) -> io::Result<Option<ReadDir>> {
 
 fn list_sessions(root: &Path) -> io::Result<Vec<Session>> {
     let mut sessions = Vec::new();
-    for project in entries(root)?.into_iter().flatten() {
+    let titles = root.join("storages/session_projcache/sessions");
+    for project in entries(&root.join("sessions"))?.into_iter().flatten() {
         let project = project?;
         if !project.file_type()?.is_dir() {
             continue;
@@ -59,7 +97,7 @@ fn list_sessions(root: &Path) -> io::Result<Vec<Session>> {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            if let Some(session) = read_session(&entry.path())? {
+            if let Some(session) = read_session(&entry.path(), &titles)? {
                 sessions.push(session);
             }
         }
@@ -73,7 +111,7 @@ fn list_sessions(root: &Path) -> io::Result<Vec<Session>> {
     Ok(sessions)
 }
 
-fn read_session(dir: &Path) -> io::Result<Option<Session>> {
+fn read_session(dir: &Path, titles: &Path) -> io::Result<Option<Session>> {
     // DSH retains older format generations during migration. The highest
     // committed generation supplies the authoritative session identity.
     let mut latest = None;
@@ -109,16 +147,42 @@ fn read_session(dir: &Path) -> io::Result<Option<Session>> {
         read_header(file)?
     };
     Ok(header.and_then(|header| {
-        let dir = header.cwd?;
-        if dir.is_empty() || header.id.is_empty() || header.kind != "session" {
+        let cwd = header.cwd.as_ref()?;
+        if cwd.is_empty() || header.id.is_empty() || header.kind != "session" {
             return None;
         }
+        let title = read_title(titles, dir, &header);
         Some(Session {
             session: header.id,
-            dir,
+            dir: cwd.clone(),
             updated_at: updated.unwrap_or(header.created_at / 1000) as i64,
+            title,
         })
     }))
+}
+
+fn read_title(titles: &Path, dir: &Path, header: &Header) -> Option<String> {
+    // DSH's listing uses its persisted title projection. Read it only when
+    // it belongs to this log's lifecycle, without replaying conversation data.
+    let session_dir = dir.file_name()?.to_str()?;
+    if session_dir != header.id {
+        return None;
+    }
+    let checkpoint: Checkpoint = read_json(&titles.join(format!("{session_dir}.json")), false)?;
+    let CheckpointRecord { identity, rows } = checkpoint.record;
+    let title = rows.title?;
+    if header.version != Some(identity.format_version)
+        || identity.created_at != header.created_at
+        || identity.cwd != header.cwd
+        || identity.is_seeded != header.is_seeded
+        || title.ver != 1
+    {
+        return None;
+    }
+    title
+        .val
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn log_format(name: &str) -> Option<(u32, bool)> {
@@ -155,16 +219,18 @@ mod tests {
     #[test]
     fn reads_first_record_of_all_committed_session_formats() {
         let root = tempdir().unwrap();
-        let compressed = root.path().join("project/session-compressed");
-        let plain = root.path().join("project/session-plain");
+        let compressed = root.path().join("sessions/project/session-compressed");
+        let plain = root.path().join("sessions/project/session-plain");
+        let titles = root.path().join("storages/session_projcache/sessions");
         fs::create_dir_all(&compressed).unwrap();
         fs::create_dir_all(&plain).unwrap();
+        fs::create_dir_all(&titles).unwrap();
         fs::write(
             compressed.join("session.v3.jsonl"),
             b"{\"type\":\"session\",\"id\":\"wrong\",\"cwd\":\"/old\",\"createdAt\":1100}\n",
         )
         .unwrap();
-        let payload = b"{\"type\":\"session\",\"id\":\"session-compressed\",\"cwd\":\"/work/here\",\"createdAt\":1100}\n{\"private\":\"body\"}\n";
+        let payload = b"{\"type\":\"session\",\"version\":4,\"id\":\"session-compressed\",\"cwd\":\"/work/here\",\"createdAt\":1100}\n{\"private\":\"body\"}\n";
         fs::write(
             compressed.join("session.v4.jsonl.zstd"),
             zstd::stream::encode_all(&payload[..], 1).unwrap(),
@@ -172,14 +238,35 @@ mod tests {
         .unwrap();
         fs::write(
             plain.join("session.jsonl"),
-            b"{\"type\":\"session\",\"id\":\"session-plain\",\"cwd\":\"/work/other\",\"createdAt\":1100}\n",
+            b"{\"type\":\"session\",\"version\":4,\"id\":\"session-plain\",\"cwd\":\"/work/other\",\"createdAt\":1100}\n",
+        )
+        .unwrap();
+        let checkpoint = |cwd, created_at, title| {
+            json!({
+                "version": 7,
+                "record": {
+                    "identity": {"formatVersion": 4, "createdAt": created_at, "cwd": cwd},
+                    "rows": {"title": {"ver": 1, "seq": 30, "val": title}, "titleInput": {"val": "private prompt"}}
+                }
+            })
+        };
+        fs::write(
+            titles.join("session-compressed.json"),
+            checkpoint("/work/here", 1100, " Plan release ").to_string(),
+        )
+        .unwrap();
+        fs::write(
+            titles.join("session-plain.json"),
+            checkpoint("/work/other", 1000, "Stale title").to_string(),
         )
         .unwrap();
         let found = list_sessions(root.path()).unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].session, "session-compressed");
         assert_eq!(found[0].dir, "/work/here");
+        assert_eq!(found[0].title.as_deref(), Some("Plan release"));
         assert_eq!(found[1].session, "session-plain");
+        assert_eq!(found[1].title, None);
         assert!(!serde_json::to_string(&found).unwrap().contains("private"));
     }
 }

@@ -47,6 +47,7 @@ pub fn command(cwd: &Path) -> Value {
                                 "agent": id,
                                 "session": session,
                                 "dir": dir,
+                                "title": item["title"].as_str(),
                                 "updated_at": item["updated_at"].as_i64(),
                                 "ended_at": item["ended_at"].as_i64(),
                                 "archived": item["archived"].as_bool().unwrap_or(false),

@@ -1,7 +1,7 @@
 //! Read the local Codex thread index without starting Codex.
 //!
-//! The state database query selects thread identifiers, directories, and
-//! timestamps. Rollout headers supplement threads missing from the index.
+//! The state database and legacy session index supply persisted thread names.
+//! Rollout headers supplement threads missing from the database.
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ const MAX_HEADER_BYTES: u64 = 1024 * 1024;
 struct SessionRecord {
     session: String,
     dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     updated_at: Option<i64>,
     ended_at: Option<i64>,
     archived: bool,
@@ -33,14 +35,25 @@ pub(super) struct SessionResponse {
 pub(super) fn response() -> Result<SessionResponse, String> {
     let home = resolve_home()?;
     let roots = scope_roots()?;
-    let mut sessions = BTreeMap::new();
-    read_state_databases(&home, &roots, &mut sessions);
-    read_rollout_headers(&home, &roots, &mut sessions);
+    let sessions = read_sessions(&home, &roots);
     Ok(SessionResponse {
         version: VERSION,
         id: "codex",
         sessions: sessions.into_values().collect(),
     })
+}
+
+fn read_sessions(home: &Path, roots: &[PathBuf]) -> BTreeMap<String, SessionRecord> {
+    let mut sessions = BTreeMap::new();
+    read_state_databases(home, roots, &mut sessions);
+    read_rollout_headers(home, roots, &mut sessions);
+    let legacy_names = read_legacy_names(home);
+    for (id, session) in &mut sessions {
+        if session.title.is_none() {
+            session.title = legacy_names.get(id).cloned();
+        }
+    }
+    sessions
 }
 
 fn resolve_home() -> Result<PathBuf, String> {
@@ -95,8 +108,13 @@ fn read_state_databases(
         let Ok(db) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
             continue;
         };
-        let Ok(mut query) =
-            db.prepare("SELECT id, cwd, updated_at, archived, archived_at FROM threads")
+        // The historical `title` column can be a copy of the first prompt.
+        // `name` is the stored thread name. Older databases may lack it.
+        let Ok(mut query) = db
+            .prepare("SELECT id, cwd, updated_at, archived, archived_at, name FROM threads")
+            .or_else(|_| {
+                db.prepare("SELECT id, cwd, updated_at, archived, archived_at, NULL FROM threads")
+            })
         else {
             continue;
         };
@@ -107,12 +125,13 @@ fn read_state_databases(
                 row.get::<_, Option<i64>>(2)?,
                 row.get::<_, bool>(3)?,
                 row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         }) else {
             continue;
         };
         for row in rows.flatten() {
-            let (session, dir, updated_at, archived, archived_at) = row;
+            let (session, dir, updated_at, archived, archived_at, title) = row;
             if !in_scope(&dir, roots) {
                 continue;
             }
@@ -120,6 +139,7 @@ fn read_state_databases(
             let value = SessionRecord {
                 session,
                 dir,
+                title: title.and_then(nonblank_title),
                 updated_at,
                 ended_at: if live {
                     None
@@ -131,6 +151,30 @@ fn read_state_databases(
             insert_newer(sessions, value);
         }
     }
+}
+
+#[derive(Deserialize)]
+struct LegacyName {
+    id: String,
+    thread_name: String,
+}
+
+fn read_legacy_names(home: &Path) -> BTreeMap<String, String> {
+    let Ok(file) = File::open(home.join("session_index.jsonl")) else {
+        return BTreeMap::new();
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| {
+            let entry: LegacyName = serde_json::from_str(&line).ok()?;
+            Some((entry.id, nonblank_title(entry.thread_name)?))
+        })
+        .collect()
+}
+
+fn nonblank_title(value: String) -> Option<String> {
+    (!value.trim().is_empty()).then_some(value)
 }
 
 fn read_rollout_headers(
@@ -224,6 +268,7 @@ fn read_rollout_header(
     Some(SessionRecord {
         session,
         dir: metadata.cwd,
+        title: None,
         updated_at,
         ended_at,
         archived,
@@ -313,6 +358,7 @@ mod tests {
             SessionRecord {
                 session: "same".into(),
                 dir: "/repo".into(),
+                title: None,
                 updated_at: Some(20),
                 ended_at: None,
                 archived: false,
@@ -323,6 +369,7 @@ mod tests {
             SessionRecord {
                 session: "same".into(),
                 dir: "/repo".into(),
+                title: None,
                 updated_at: Some(10),
                 ended_at: None,
                 archived: false,
@@ -354,6 +401,7 @@ mod tests {
             SessionRecord {
                 session: "indexed".into(),
                 dir: repo.to_string_lossy().into_owned(),
+                title: None,
                 updated_at: Some(5),
                 ended_at: Some(8),
                 archived: true,
@@ -365,6 +413,38 @@ mod tests {
         assert_eq!(found["indexed"].updated_at, Some(5));
         assert!(found["legacy"].archived);
         assert!(found["legacy"].ended_at.is_some());
+        assert!(!serde_json::to_string(&found).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn reads_native_names_and_latest_legacy_names_without_falling_back_to_prompts() {
+        let home = tempdir().unwrap();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, cwd TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                archived INTEGER NOT NULL, archived_at INTEGER, name TEXT, title TEXT
+            );
+            INSERT INTO threads VALUES
+                ('named', '/repo', 1, 0, NULL, 'Native name', 'private prompt'),
+                ('legacy', '/repo', 2, 0, NULL, NULL, 'private prompt'),
+                ('untitled', '/repo', 3, 0, NULL, '  ', 'private prompt');",
+        )
+        .unwrap();
+        fs::write(
+            home.path().join("session_index.jsonl"),
+            r#"{"id":"named","thread_name":"Stale name"}
+{"id":"legacy","thread_name":"Old name"}
+{"id":"legacy","thread_name":"Renamed session"}
+{"id":"legacy","thread_name":"   "}
+"#,
+        )
+        .unwrap();
+
+        let found = read_sessions(home.path(), &[]);
+        assert_eq!(found["named"].title.as_deref(), Some("Native name"));
+        assert_eq!(found["legacy"].title.as_deref(), Some("Renamed session"));
+        assert!(found["untitled"].title.is_none());
         assert!(!serde_json::to_string(&found).unwrap().contains("private"));
     }
 }

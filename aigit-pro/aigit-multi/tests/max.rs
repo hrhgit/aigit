@@ -41,14 +41,21 @@ fn background_sync_exchanges_new_history_in_both_directions() {
             "ok": true, "errors": [],
             "sessions": [{
                 "dir": machine.repo(), "agent": "codex", "session": format!("history-{index}"),
-                "ended_at": 123
+                "ended_at": 123,
+                "title": if index == 0 { "History-1" } else { "Other title" }
+            }]
+        });
+        let status = serde_json::json!({
+            "ok": true, "dirs": [{
+                "dir": machine.repo(), "agent": "codex", "session": format!("history-{index}"),
+                "idle": 456
             }]
         });
         machine.inner.write_exec(
             &machine.inner.bin_dir.join("aigit-agent"),
             &format!(
-                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nstatus) printf '%s\\n' '{{\"ok\":true,\"dirs\":[]}}' ;;\nesac\n",
-                history
+                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nstatus) printf '%s\\n' '{}' ;;\nesac\n",
+                history, status
             ),
         );
         machine.start_sync();
@@ -66,9 +73,16 @@ fn background_sync_exchanges_new_history_in_both_directions() {
                     (0..2).all(|index| {
                         machines.values().any(|snapshot| {
                             snapshot["sessions"].as_array().is_some_and(|sessions| {
-                                sessions
-                                    .iter()
-                                    .any(|session| session["session"] == format!("history-{index}"))
+                                sessions.iter().any(|session| {
+                                    session["session"] == format!("history-{index}")
+                                        && session["title"]
+                                            == if index == 0 {
+                                                "History-1"
+                                            } else {
+                                                "Other title"
+                                            }
+                                        && session["idle_since"] == 456
+                                })
                             })
                         })
                     })
@@ -80,6 +94,18 @@ fn background_sync_exchanges_new_history_in_both_directions() {
         assert!(std::time::Instant::now() < deadline, "历史未双向同步");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    let destination = &cluster.machines[1];
+    let found = assert_ok(&run(
+        destination,
+        "message",
+        &["sessions", "--search", "HISTORY-1"],
+    ));
+    let entries = found["sessions"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["session"], "history-0");
+    assert_eq!(entries[0]["title"], "History-1");
+    assert_eq!(entries[0]["local"], false);
+    assert_eq!(entries[1]["session"], "history-1");
     cluster.stop_and_assert_clean();
 }
 

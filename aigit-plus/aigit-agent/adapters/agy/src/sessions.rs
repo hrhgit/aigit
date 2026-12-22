@@ -13,6 +13,8 @@ pub(crate) struct Session {
     pub session: String,
     pub dir: String,
     pub updated_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 pub(crate) fn response() -> Result<Value, String> {
@@ -35,6 +37,7 @@ fn read_indexes(gemini_dir: &Path) -> Result<Vec<Session>, String> {
         (&a.session, &a.dir)
             .cmp(&(&b.session, &b.dir))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.title.is_some().cmp(&a.title.is_some()))
     });
     sessions.dedup_by(|a, b| a.session == b.session && a.dir == b.dir);
     Ok(sessions)
@@ -54,7 +57,7 @@ fn read_db(path: &Path) -> Result<Vec<Session>, String> {
     .map_err(|error| db_error(error.to_string()))?;
     let mut query = conn
         .prepare(
-            "SELECT conversation_id, workspace_uris, unixepoch(last_modified_time) \
+            "SELECT conversation_id, workspace_uris, unixepoch(last_modified_time), title \
              FROM conversation_summaries",
         )
         .map_err(|error| db_error(error.to_string()))?;
@@ -63,12 +66,18 @@ fn read_db(path: &Path) -> Result<Vec<Session>, String> {
             let id: String = row.get(0)?;
             let workspace: String = row.get(1)?;
             let updated: Option<i64> = row.get(2)?;
-            Ok((id, workspace, updated.filter(|time| *time > 0)))
+            let title: Option<String> = row.get(3)?;
+            Ok((id, workspace, updated.filter(|time| *time > 0), title))
         })
         .map_err(|error| db_error(error.to_string()))?;
     let mut sessions = Vec::new();
     for row in rows {
-        let (id, workspace, updated_at) = row.map_err(|error| db_error(error.to_string()))?;
+        let (id, workspace, updated_at, title) =
+            row.map_err(|error| db_error(error.to_string()))?;
+        let title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
         let paths: Vec<String> =
             serde_json::from_str(&workspace).map_err(|error| db_error(error.to_string()))?;
         for dir in paths.iter().filter_map(|uri| file_path(uri, cfg!(windows))) {
@@ -76,6 +85,7 @@ fn read_db(path: &Path) -> Result<Vec<Session>, String> {
                 session: id.clone(),
                 dir,
                 updated_at,
+                title: title.map(str::to_owned),
             });
         }
     }
@@ -142,7 +152,8 @@ mod tests {
             "CREATE TABLE conversation_summaries (
                 conversation_id text, workspace_uris text, last_modified_time datetime, title text, preview text);
              INSERT INTO conversation_summaries VALUES
-                ('saved','[\"file:///tmp/a%20b\",\"file:///srv/aigit\"]','2026-01-02 03:04:05+00:00','private title','private text');",
+                ('saved','[\"file:///tmp/a%20b\",\"file:///srv/aigit\"]','2026-01-02 03:04:05+00:00','  Plan release  ','private preview'),
+                ('untitled','[\"file:///srv/aigit\"]','2026-01-03 03:04:05+00:00','  ','private preview');",
         )
         .unwrap();
         drop(conn);
@@ -150,11 +161,14 @@ mod tests {
         fs::create_dir(&cli).unwrap();
         fs::copy(path, cli.join("conversation_summaries.db")).unwrap();
         let sessions = read_indexes(home.path()).unwrap();
-        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions.len(), 3);
         assert_eq!(sessions[0].session, "saved");
         assert_eq!(sessions[0].dir, "/srv/aigit");
         assert_eq!(sessions[1].dir, "/tmp/a b");
         assert_eq!(sessions[1].updated_at, Some(1767323045));
+        assert_eq!(sessions[0].title.as_deref(), Some("Plan release"));
+        assert_eq!(sessions[1].title.as_deref(), Some("Plan release"));
+        assert_eq!(sessions[2].title, None);
         assert!(
             !serde_json::to_string(&sessions)
                 .unwrap()

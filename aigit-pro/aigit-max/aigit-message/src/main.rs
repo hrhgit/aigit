@@ -50,12 +50,13 @@ enum Command {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// 列出或搜索各机器最近上报的会话。
+    /// 列出各机器上报的会话，优先按标题查找。
     Sessions {
         #[arg(long)]
         machine: Option<String>,
         #[arg(long)]
         agent: Option<String>,
+        /// 搜索标题、会话号、宿主、机器号或工作目录。
         #[arg(long)]
         search: Option<String>,
     },
@@ -255,7 +256,10 @@ fn sessions(
     let history_errors = sessions::refresh(git, &start, &local_machine)?;
     let sync_error = sync_once(&start).err();
     let state = store::read(git)?;
-    let query = search.map(str::to_lowercase);
+    let query = search
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
     let mut entries = Vec::new();
     for (machine_id, snapshot) in &state.sessions {
         if machine.is_some_and(|wanted| wanted != machine_id) {
@@ -266,25 +270,27 @@ fn sessions(
                 continue;
             }
             let address = format!("{}/{}", session.agent, session.session);
-            let haystack = format!("{machine_id} {address} {}", session.dir).to_lowercase();
-            if query
-                .as_ref()
-                .is_some_and(|wanted| !haystack.contains(wanted))
-            {
+            let Some(rank) = sessions::search_rank(session, machine_id, query.as_deref()) else {
                 continue;
-            }
-            entries.push(json!({
-                "machine": machine_id,
-                "agent": session.agent,
-                "session": session.session,
-                "to_agent": address,
-                "dir": session.dir,
-                "idle_since": session.idle_since,
-                "snapshot_at": snapshot.seen_at,
-                "local": machine_id == &local_machine,
-            }));
+            };
+            entries.push((
+                rank,
+                json!({
+                    "machine": machine_id,
+                    "agent": session.agent,
+                    "session": session.session,
+                    "title": session.title,
+                    "to_agent": address,
+                    "dir": session.dir,
+                    "idle_since": session.idle_since,
+                    "snapshot_at": snapshot.seen_at,
+                    "local": machine_id == &local_machine,
+                }),
+            ));
         }
     }
+    entries.sort_by_key(|(rank, _)| *rank);
+    let entries: Vec<_> = entries.into_iter().map(|(_, entry)| entry).collect();
     let report = json!({
         "ok": true,
         "sessions": &entries,
@@ -303,10 +309,19 @@ fn sessions(
                 } else {
                     "闲置"
                 };
+                let address = entry["to_agent"].as_str().unwrap_or("");
+                let label = match entry["title"].as_str() {
+                    Some(title) => {
+                        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let title = title.replace(char::is_control, "");
+                        format!("{title} ({address})")
+                    }
+                    None => address.to_owned(),
+                };
                 format!(
-                    "{} {} {} {} snapshot_at={}",
+                    "{}  {}  {}  {}  snapshot_at={}",
+                    label,
                     entry["machine"].as_str().unwrap_or(""),
-                    entry["to_agent"].as_str().unwrap_or(""),
                     state,
                     entry["dir"].as_str().unwrap_or(""),
                     entry["snapshot_at"].as_i64().unwrap_or_default(),
