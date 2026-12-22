@@ -79,9 +79,12 @@ fn an_explicit_address_is_not_changed_by_parentage() {
         &scene,
         &["--key", "m", "--path", "g.txt", "--text", "aigit-x：又一条"],
     );
-    worked(&scene, CHILD);
-    let said = Scene::said(&scene.edit("a", "s1", "g.txt", "main\n"));
+    let said = Scene::said(&scene.sub_edit("a", "s1", CHILD, "g.txt", "child\n"));
     assert!(said.contains("又一条"), "{said}");
+    scene.sub_edit("a", "s1", CHILD, "f.txt", "child\n");
+    // The first accessor consumes the whole file-group note for everyone.
+    let said = Scene::said(&scene.edit("a", "s1", "g.txt", "main\n"));
+    assert!(said.is_empty(), "{said}");
 }
 
 #[test]

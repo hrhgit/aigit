@@ -92,10 +92,10 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
     assert_eq!(held[0]["todo"], false);
     assert_eq!(held[0]["reason"], "waiting");
     assert_eq!(held[0]["from"], "tell");
-    // A read is enough to deliver the current replacement.
-    let said = Scene::said(&scene.read_file("a", "s1", "src/lib.rs"));
+    // Not said on a read; said when the agent changes the file.
+    assert!(Scene::said(&scene.read_file("a", "s1", "src/lib.rs")).is_empty());
+    let said = Scene::said(&edit_lib(&scene));
     assert_eq!(said, "（aigit 转交）aigit-bigfile：src/lib.rs 有 1200 行了");
-    assert!(Scene::said(&edit_lib(&scene)).is_empty());
     assert!(Scene::said(&edit_lib(&scene)).is_empty(), "once");
     // The same words and paths again are not said again; changed paths or words are.
     let same = tell_value(
@@ -455,13 +455,11 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
     }
     let item = &status["held"][0];
     for field in [
-        "dir", "key", "todo", "paths", "text", "reason", "since", "from", "to",
+        "dir", "key", "todo", "paths", "text", "reason", "since", "from", "owner",
     ] {
         assert!(item.get(field).is_some(), "{field} in {item}");
     }
     assert_eq!(item["paths"], json!(["f.txt"]));
-    assert_eq!(item["to"]["mode"], "accessor");
-    assert!(item.get("owner").is_none(), "{item}");
     assert_eq!(item["reason"], "waiting");
     assert_eq!(common::alarm_kinds(&scene, "a"), ["waiting"]);
 

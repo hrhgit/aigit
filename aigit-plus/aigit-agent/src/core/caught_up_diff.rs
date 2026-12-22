@@ -427,6 +427,56 @@ pub fn where_text_for_file_hunks(file_hunks: &[FileHunk]) -> String {
     where_text(&hunks, &unique_headings)
 }
 
+/// Remove or shrink hunks covered by a 1-based inclusive line read `start..=end`.
+/// Returns `true` if `hunks` changed.
+pub fn subtract_read_range(hunks: &mut Vec<FileHunk>, start: usize, end: usize) -> bool {
+    if start == 0 || end < start || hunks.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let mut next = Vec::with_capacity(hunks.len());
+    for h in hunks.drain(..) {
+        if h.len == 0 {
+            let covered = if h.start == 0 {
+                start <= 1
+            } else {
+                start <= h.start && end >= h.start
+            };
+            if covered {
+                changed = true;
+            } else {
+                next.push(h);
+            }
+            continue;
+        }
+        let lo = h.start;
+        let hi = h.start.saturating_add(h.len - 1);
+        if end < lo || start > hi {
+            next.push(h);
+            continue;
+        }
+        changed = true;
+        if start > lo {
+            next.push(FileHunk {
+                start: lo,
+                len: start - lo,
+                removed: h.removed,
+                heading: h.heading.clone(),
+            });
+        }
+        if end < hi {
+            next.push(FileHunk {
+                start: end + 1,
+                len: hi - end,
+                removed: 0,
+                heading: h.heading,
+            });
+        }
+    }
+    *hunks = next;
+    changed
+}
+
 /// The title of a Markdown heading line.
 fn heading(line: &str) -> Option<String> {
     let level = line.chars().take_while(|c| *c == '#').count();

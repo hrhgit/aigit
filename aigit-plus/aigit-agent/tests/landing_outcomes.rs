@@ -210,7 +210,8 @@ fn rejected_detail_paths_narrow_land_failed_to_blamed_files() {
         json!(["g.txt"]),
         "detail.paths must narrow land-failed to blamed g.txt only: {lf}"
     );
-    assert_eq!(lf["to"]["mode"], "accessor", "{lf}");
+    // Accessor is the default and is omitted from the persisted note.
+    assert!(lf["to"].is_null(), "{lf}");
 }
 
 /// Environment fault classification uses `detail.infra` only — spoofed Chinese

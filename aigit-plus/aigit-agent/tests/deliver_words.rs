@@ -66,7 +66,7 @@ fn multifile_todo_finishes_once_delivered_in_full_across_all_readers() {
 }
 
 #[test]
-fn multi_path_note_finishes_after_any_attached_path_is_touched() {
+fn per_file_note_waits_for_all_paths_while_unattached_note_finishes_once() {
     let scene = Scene::new("note-completion", &["a"]);
     scene.session_start("a", "s1");
     let tell = scene.agent(
@@ -85,17 +85,18 @@ fn multi_path_note_finishes_after_any_attached_path_is_touched() {
     );
     assert_eq!(tell["waiting"], true);
 
-    // Touching f.txt returns the whole note and completes its file group.
+    // Touching f.txt says the note once, but g.txt still waits.
     assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f1\n")).contains("note both"));
+    assert_eq!(scene.agent_status("a")["held"].as_array().unwrap().len(), 1);
+
+    // Touching g.txt says the note on g.txt and finishes it.
+    assert!(Scene::said(&scene.edit("a", "s1", "g.txt", "g1\n")).contains("note both"));
     assert!(
         scene.agent_status("a")["held"]
             .as_array()
             .unwrap()
             .is_empty()
     );
-
-    // Another file in that group does not repeat the message.
-    assert!(Scene::said(&scene.edit("a", "s1", "g.txt", "g1\n")).is_empty());
 }
 
 #[test]

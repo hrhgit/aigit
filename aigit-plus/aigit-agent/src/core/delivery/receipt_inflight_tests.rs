@@ -71,6 +71,7 @@ fn two_file_caught_up() -> Note {
     );
     w.to_ids([MAIN.to_string()]);
     w.keep = true;
+    w.read_clears = true;
     w.per_file = Some(PerFile {
         template: "{files} 变了".into(),
         ..PerFile::default()
@@ -114,7 +115,7 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
         Wait::default,
     );
     assert!(
-        matches!(&r1, Reply::Context { text } if text.contains("f.txt") && text.contains("g.txt"))
+        matches!(&r1, Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt"))
     );
     assert!(t1.marked.borrow().is_empty());
     // Once the recipient has seen the note, another attached file does not
@@ -143,7 +144,7 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
 }
 
 #[test]
-fn caught_up_read_delivers_all_attached_files_once() {
+fn caught_up_read_clears_remaining_file_after_first_file_settled() {
     let mut s = DirState::fresh("/w");
     s.put(two_file_caught_up(), false);
     let after = moment_event(Moment::AfterTool);
@@ -176,7 +177,7 @@ fn caught_up_read_delivers_all_attached_files_once() {
 }
 
 #[test]
-fn multifile_peer_delivers_all_attached_files_immediately_without_receipt() {
+fn multifile_peer_settles_each_file_immediately_without_receipt() {
     let mut s = DirState::fresh("/wt/me");
     let mut w = Note::new(
         CORE,
@@ -198,20 +199,13 @@ fn multifile_peer_delivers_all_attached_files_immediately_without_receipt() {
     let t1 = Ticket::new();
     assert!(matches!(
         say(&mut s, loud(Some(&t1)), &after, MAIN, &["f.txt".into()], Wait::default),
-        Reply::Context { text } if text.contains("f.txt") && text.contains("g.txt")
+        Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt")
     ));
     assert!(t1.marked.borrow().is_empty());
-    assert_eq!(
-        say(
-            &mut s,
-            loud(Some(&Ticket::new())),
-            &after,
-            MAIN,
-            &["g.txt".into()],
-            Wait::default
-        ),
-        Reply::Nothing
-    );
+    assert!(matches!(
+        say(&mut s, loud(Some(&Ticket::new())), &after, MAIN, &["g.txt".into()], Wait::default),
+        Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")
+    ));
 }
 
 #[test]

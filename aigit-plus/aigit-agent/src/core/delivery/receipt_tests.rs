@@ -139,18 +139,18 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
     assert!(s.inbox.notes[0].in_flight(0, now()));
     assert_eq!(edit(&mut s, loud(None)), Reply::Nothing);
 
-    // Simulate an expired receipt, then deliver the complete attached group.
+    // Simulate expired receipt, then delivery of f.txt while g.txt remains untold.
     s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
     let native = edit(&mut s, loud(None));
     assert!(matches!(&native, Reply::Context { text } if text.contains("f.txt")));
     let note = s.note(CORE, "peer:11111111aaaa").expect("peer note kept");
-    assert_eq!(note.told, vec!["f.txt", "g.txt"]);
+    assert_eq!(note.told, vec!["f.txt"]);
     assert!(note.due.is_empty());
     assert!(
         note.pending.is_none(),
         "peer delivery must clear expired pending receipt: {note:?}"
     );
-    // Another path in the same group does not repeat the note.
+    // Remaining file g.txt still delivers normally.
     let next = say(
         &mut s,
         loud(None),
@@ -159,7 +159,7 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
         &["g.txt".into()],
         Wait::default,
     );
-    assert_eq!(next, Reply::Nothing);
+    assert!(matches!(&next, Reply::Context { text } if text.contains("g.txt")));
 }
 
 #[test]
