@@ -73,5 +73,8 @@ fn child() {
     // 即使在目标仓库目录里设了外部 `AIGIT_DIR`，`Repo::discover` 也始终用 `<git 公共目录>/aigit`。
     std::env::set_current_dir(lab.repo()).unwrap();
     let discovered = Repo::discover(&lab.repo()).unwrap();
-    assert_eq!(discovered.cache_dir(), lab.cache_dir());
+    assert_eq!(
+        std::fs::canonicalize(discovered.cache_dir()).unwrap(),
+        std::fs::canonicalize(lab.cache_dir()).unwrap()
+    );
 }
