@@ -40,7 +40,12 @@ impl FakeDsh {
         let handle = std::thread::spawn(move || {
             while !stop_ref.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => handle_conn(stream, &reply, &reqs_ref),
+                    Ok((stream, _)) => {
+                        // Keep the listener nonblocking while making each
+                        // accepted connection's request read blocking.
+                        stream.set_nonblocking(false).unwrap();
+                        handle_conn(stream, &reply, &reqs_ref);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                     }

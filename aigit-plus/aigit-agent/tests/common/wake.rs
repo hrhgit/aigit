@@ -46,7 +46,10 @@ impl FakeAgy {
         let handle = std::thread::spawn(move || {
             while !stop_ref.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => handle_conn(stream, &expected, &reqs_ref),
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        handle_conn(stream, &expected, &reqs_ref);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                     }

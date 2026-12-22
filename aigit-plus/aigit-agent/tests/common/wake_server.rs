@@ -42,6 +42,10 @@ impl<T: Send + Clone + 'static> ScriptedServer<T> {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // On macOS/BSD an accepted socket can inherit the
+                        // listener's nonblocking mode. Request reads need to
+                        // wait for the client line after accept.
+                        stream.set_nonblocking(false).unwrap();
                         let action = queue
                             .pop_front()
                             .unwrap_or_else(|| ReplyAction::Bytes(Vec::new()));

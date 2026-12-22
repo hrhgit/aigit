@@ -67,6 +67,7 @@ impl WakeCounter {
             while stop_bg.load(Ordering::Relaxed) == 0 {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = [0u8; 2048];
                         let _ = stream.read(&mut buf);

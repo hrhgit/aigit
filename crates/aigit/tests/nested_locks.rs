@@ -177,6 +177,23 @@ fn exported_lock_paths(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn peer_event_lock_free(lab: &Lab) -> bool {
+    let Ok(entries) = fs::read_dir(lab.data().join("event-locks")) else {
+        return false;
+    };
+    let Some(path) = entries.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        (name.starts_with("p-peer-") && name.ends_with(".event.lock")).then(|| entry.path())
+    }) else {
+        return false;
+    };
+    fs::File::options()
+        .read(true)
+        .open(path)
+        .is_ok_and(|file| file.try_lock_shared().is_ok())
+}
+
 #[test]
 fn on_event_exports_subscriber_lock_and_allows_status_publish_and_plugin_run() {
     let lab = Lab::new("nested-on-event");
@@ -280,6 +297,15 @@ fn on_event_nested_plugin_run_serves_idle_peer_without_exporting_peer_lock() {
         let h = scope.spawn(|| lab.quiet(&repo, &["plugin", "run"]));
         lab.wait_until("watcher paused and peer done batch 1", || {
             entered.exists() && fs::read_to_string(&peer_out).is_ok_and(|s| !s.is_empty())
+        });
+        let mut idle_rounds = 0;
+        lab.wait_until("peer callback lock released", || {
+            idle_rounds = if peer_event_lock_free(&lab) {
+                idle_rounds + 1
+            } else {
+                0
+            };
+            idle_rounds >= 2
         });
         lab.set_line(&w, "f.txt", 4, "third-event");
         lab.quiet(&w, &["publish"]);

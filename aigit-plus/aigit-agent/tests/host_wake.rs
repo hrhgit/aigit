@@ -221,6 +221,7 @@ impl UnixLineSink {
             while !stop_ref.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let lines: Vec<String> = BufReader::new(stream)
                             .lines()

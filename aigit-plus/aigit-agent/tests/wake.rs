@@ -52,6 +52,7 @@ impl OneShotServer {
             while !stop_bg.load(Ordering::Relaxed) && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                         let mut buf = [0u8; 4096];
                         let _ = stream.read(&mut buf);
