@@ -11,6 +11,7 @@
 | 篇 | 讲什么 |
 |---|---|
 | [hooks.md](hooks.md) | 接进宿主、hook 时刻表、热路径开销、`aigit agent tell` 与读记录 |
+| [who.md](who.md) | 查询 hook 记录到的文件修改者、前后文件内容标识和关联版本 |
 | [landing.md](landing.md) | 落地原则与六个时机、同一版本不重交、成功不出声与退回只在边界说、冲突与主干并入 |
 | [holds.md](holds.md) | 目录占位（`hold`）规则与回合结束统一决策表 |
 | [delivery.md](delivery.md) | 不插话原则、唯一队列 `inbox.notes`、`Note::finished()` 与动态警报 |

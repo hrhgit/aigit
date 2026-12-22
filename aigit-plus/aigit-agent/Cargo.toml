@@ -10,6 +10,10 @@ path = "src/lib.rs"
 name = "aigit-agent"
 path = "src/main.rs"
 
+[[bin]]
+name = "aigit-who"
+path = "src/who_main.rs"
+
 [dependencies]
 aigit-host-kit = { path = "host-kit" }
 aigit-plugin-kit = { path = "../aigit-plugin-kit", default-features = false }
