@@ -102,29 +102,53 @@ fn a_subagent_ending_with_an_unsaid_todo_is_kept_going_once() {
 }
 
 #[test]
-fn a_subagent_already_kept_going_hands_todos_up_and_drops_notes() {
-    let scene = Scene::new("sub-up", &["a"]);
+fn ending_a_subagent_does_not_drop_or_reassign_its_addressed_notes_and_todos() {
+    let scene = Scene::new("sub-keep", &["a"]);
     scene.sub_read("a", "s1", ONE, "f.txt");
     worked(&scene, CHILD);
-    tell(&scene, TODO);
     tell(
         &scene,
-        &["--key", "n", "--path", "f.txt", "--text", "aigit-x：注意 f"],
+        &[
+            "--key",
+            "t",
+            "--to",
+            "child",
+            "--todo",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：要办 g",
+        ],
+    );
+    tell(
+        &scene,
+        &[
+            "--key",
+            "n",
+            "--to",
+            "child",
+            "--path",
+            "f.txt",
+            "--text",
+            "aigit-x：注意 f",
+        ],
     );
     assert_eq!(undelivered(&scene, "a").len(), 2);
     assert!(scene.sub_stop("a", "s1", CHILD, true).is_null());
     let left = undelivered(&scene, "a");
-    assert_eq!(left.len(), 1, "{left:?}");
-    assert_eq!(left[0]["key"], "t");
-    assert_eq!(left[0]["to"]["mode"], "accessor", "default address");
-    // The superior ends: kept going for it.
-    let said = Scene::said(&scene.sub_stop("a", "s1", ONE, false));
-    assert_eq!(said, "aigit 转交：aigit-x：要办 g");
+    assert_eq!(left.len(), 2, "{left:?}");
+    for item in &left {
+        assert_eq!(item["to"]["ids"], json!(["child"]), "{left:?}");
+    }
+    // The superior does not receive or consume the ended child's note or todo.
+    assert!(Scene::said(&scene.sub_read("a", "s1", ONE, "f.txt")).is_empty());
+    assert!(scene.sub_stop("a", "s1", ONE, false).is_null());
+    assert_eq!(undelivered(&scene, "a").len(), 2);
 }
 
 #[test]
-fn codex_nested_subagent_hands_todo_to_its_immediate_parent_once() {
-    let scene = Scene::new("codex-sub-up", &["a"]);
+fn codex_nested_subagent_keeps_addressed_todo_without_parent_handover() {
+    let scene = Scene::new("codex-sub-keep", &["a"]);
     let dir = scene.dir("a");
     let send = |payload| scene.host_reply("codex", &payload);
     send(base(&dir, "s1", "SessionStart"));
@@ -158,8 +182,21 @@ fn codex_nested_subagent_hands_todo_to_its_immediate_parent_once() {
         edit["transcript_path"] = json!(child);
         send(edit);
     }
-    tell(&scene, TODO);
-    assert_eq!(undelivered(&scene, "a")[0]["to"]["mode"], "accessor");
+    tell(
+        &scene,
+        &[
+            "--key",
+            "t",
+            "--to",
+            "child",
+            "--todo",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：要办 g",
+        ],
+    );
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["child"]));
     let mut stop = base(&dir, "s1", "SubagentStop");
     stop["agent_id"] = json!("child");
     stop["transcript_path"] = json!(parent);
@@ -168,28 +205,37 @@ fn codex_nested_subagent_hands_todo_to_its_immediate_parent_once() {
     assert!(send(stop).is_null());
     let left = undelivered(&scene, "a");
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0]["to"]["mode"], "accessor", "{left:?}");
+    assert_eq!(left[0]["to"]["ids"], json!(["child"]), "{left:?}");
 
     let mut stop = base(&dir, "s1", "SubagentStop");
     stop["agent_id"] = json!("one");
     stop["agent_transcript_path"] = json!(parent);
-    let reply = send(stop.clone());
-    assert_eq!(reply["decision"], "block", "{reply}");
-    assert_eq!(Scene::said(&reply), "aigit 转交：aigit-x：要办 g");
-    assert!(undelivered(&scene, "a").is_empty());
-    stop["stop_hook_active"] = json!(true);
     assert!(send(stop).is_null());
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["child"]));
 }
 
 #[test]
-fn todos_of_a_subagent_above_which_nothing_is_known_go_to_the_main_agent() {
-    let scene = Scene::new("sub-main", &["a"]);
+fn ending_a_lone_subagent_keeps_its_explicit_address_from_main() {
+    let scene = Scene::new("sub-main-keep", &["a"]);
     worked(&scene, ONE);
-    tell(&scene, TODO);
+    tell(
+        &scene,
+        &[
+            "--key",
+            "t",
+            "--to",
+            "one",
+            "--todo",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：要办 g",
+        ],
+    );
     assert!(scene.sub_stop("a", "s1", ONE, true).is_null());
-    assert_eq!(undelivered(&scene, "a")[0]["to"]["mode"], "accessor");
-    let said = Scene::said(&scene.stop("a", "s1", None, false));
-    assert_eq!(said, "aigit 转交：aigit-x：要办 g");
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["one"]));
+    assert!(scene.stop("a", "s1", None, false).is_null());
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["one"]));
 }
 
 #[test]

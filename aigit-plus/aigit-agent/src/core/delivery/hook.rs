@@ -40,11 +40,11 @@ pub(in crate::core) fn say<'t>(
     say_read(state, carry, event, agent, changed, &[], &[], false, wait)
 }
 
-/// The same, after a call that also read `read` whole or `read_ranges` partially:
-/// words with `read_clears` (`caught-up`) silently clear files the owning agent
-/// just read whole, and exclude hunks covered by partial reads (clearing the file
-/// when all hunks are covered). What goes out is settled through
-/// `DirState::mark_said`: held until the native write is confirmed.
+/// The same after a call that read `read` whole or `read_ranges` partially:
+/// ordinary path-bound notes return the complete note and file group on any
+/// read or change to an attached file (once per recipient address, or once
+/// overall for `accessor`); notes with `read_clears` (`caught-up`) silently
+/// clear files read whole and exclude hunks covered by partial reads.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::core) fn say_read<'t>(
     state: &mut DirState,
@@ -62,6 +62,11 @@ pub(in crate::core) fn say_read<'t>(
     let can = carry.replies.context;
     let at = now();
     let audience = Audience::of(state, event, agent, at);
+    let mut touched = changed.to_vec();
+    touched.extend(read.iter().cloned());
+    touched.extend(read_ranges.iter().map(|(path, _, _)| path.clone()));
+    touched.sort();
+    touched.dedup();
     let mut message = Message::default();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
@@ -102,7 +107,7 @@ pub(in crate::core) fn say_read<'t>(
             state,
             i,
             agent,
-            changed,
+            &touched,
             changed,
             read,
             read_ranges,
@@ -167,7 +172,7 @@ fn deliver_path_note(
     state: &mut DirState,
     i: usize,
     agent: &str,
-    triggered: &[String],
+    touched: &[String],
     changed: &[String],
     read: &[String],
     read_ranges: &[(String, usize, usize)],
@@ -177,14 +182,9 @@ fn deliver_path_note(
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
 ) {
-    if !record_path_trigger(state, i, triggered) || in_flight {
-        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
-        return;
-    }
-    if state.inbox.notes[i].owner.is_none() {
-        state.inbox.notes[i].owner = Some(agent.to_string());
-    }
-    if !carry.replies.context {
+    let per_file = state.inbox.notes[i].read_clears;
+    let triggered = if per_file { changed } else { touched };
+    if !record_path_trigger(state, i, triggered) || in_flight || !carry.replies.context {
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
@@ -193,18 +193,16 @@ fn deliver_path_note(
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     };
-    let mentioned = collect_due_mentioned(&state.inbox.notes[i]);
+    let mentioned = if per_file {
+        collect_due_mentioned(&state.inbox.notes[i])
+    } else {
+        state.inbox.notes[i].paths.clone()
+    };
     if mentioned.is_empty() || !add_note(message, &state.inbox.notes[i], &mentioned, suffix) {
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
-    let note = &state.inbox.notes[i];
-    let per_file = note.read_clears || peer::is_peer_note(note);
-    let whole = note.todo
-        || note.once
-        || (!per_file && note.has_explicit_recipients())
-        || (!per_file && note.from == CORE);
-    state.mark_said(i, carry.ticket, &mentioned, whole, at, Some(agent));
+    state.mark_said(i, carry.ticket, &mentioned, !per_file, at, Some(agent));
     apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
 }
 

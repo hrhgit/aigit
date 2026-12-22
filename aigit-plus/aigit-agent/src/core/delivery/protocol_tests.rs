@@ -45,7 +45,7 @@ fn message(reply: Reply) -> String {
 }
 
 #[test]
-fn reading_an_attached_file_does_not_deliver_an_ordinary_note() {
+fn reading_an_attached_file_delivers_the_note_and_marks_it_read() {
     let mut state = DirState::fresh("/w");
     state.put(
         Note::new(
@@ -64,24 +64,12 @@ fn reading_an_attached_file_does_not_deliver_an_ordinary_note() {
         &event(),
         MAIN,
         &[],
-        &["src/a.rs".into()],
         &[],
+        &[("src/a.rs".into(), 1, 10)],
         false,
         Wait::default,
     );
-    assert_eq!(reply, Reply::Nothing);
-    assert!(!state.note(TELL, "read-note").unwrap().finished());
-    assert!(
-        message(say(
-            &mut state,
-            carry(),
-            &event(),
-            MAIN,
-            &["src/a.rs".into()],
-            Wait::default,
-        ))
-        .contains("先看这条提醒")
-    );
+    assert!(message(reply).contains("先看这条提醒"));
     assert!(state.note(TELL, "read-note").unwrap().finished());
     assert_eq!(
         say_read(
@@ -100,7 +88,7 @@ fn reading_an_attached_file_does_not_deliver_an_ordinary_note() {
 }
 
 #[test]
-fn attached_note_settles_each_file_when_that_file_changes() {
+fn any_attached_file_delivers_the_whole_note_once() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
         TELL,
@@ -124,22 +112,23 @@ fn attached_note_settles_each_file_when_that_file_changes() {
         Wait::default,
     ));
     assert!(reply.contains("src/a.rs"), "{reply}");
-    assert!(!reply.contains("src/b.rs"), "{reply}");
-    assert!(!state.note(TELL, "batch-note").unwrap().finished());
-    let next = message(say(
-        &mut state,
-        carry(),
-        &event(),
-        MAIN,
-        &["src/b.rs".into()],
-        Wait::default,
-    ));
-    assert!(next.contains("src/b.rs"), "{next}");
+    assert!(reply.contains("src/b.rs"), "{reply}");
     assert!(state.note(TELL, "batch-note").unwrap().finished());
+    assert_eq!(
+        say(
+            &mut state,
+            carry(),
+            &event(),
+            MAIN,
+            &["src/b.rs".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
 }
 
 #[test]
-fn explicit_note_waits_for_a_change_by_its_address() {
+fn read_notification_is_limited_to_its_address_and_marked_read() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
         TELL,
@@ -169,31 +158,20 @@ fn explicit_note_waits_for_a_change_by_its_address() {
         ),
         Reply::Nothing
     );
-    assert_eq!(
-        say_read(
-            &mut state,
-            carry(),
-            &event(),
-            "target-agent",
-            &[],
-            &["src/a.rs".into()],
-            &[],
-            false,
-            Wait::default,
-        ),
-        Reply::Nothing
-    );
-    let reply = message(say(
+    let reply = message(say_read(
         &mut state,
         carry(),
         &event(),
         "target-agent",
+        &[],
         &["src/a.rs".into()],
+        &[],
+        false,
         Wait::default,
     ));
     assert!(reply.contains("只发给目标地址"));
     assert!(reply.contains("src/a.rs"));
-    assert!(!reply.contains("src/b.rs"));
+    assert!(reply.contains("src/b.rs"));
     assert!(
         state
             .note(TELL, "addressed-note")

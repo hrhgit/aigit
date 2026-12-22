@@ -187,45 +187,6 @@ impl DirState {
         }
     }
 
-    /// Return the remembered writer for attached paths when they agree. This
-    /// is historical status metadata and never chooses a delivery recipient.
-    pub fn owner_of(&self, paths: &[String]) -> Option<String> {
-        let mut owners: Vec<&String> = Vec::new();
-        for path in paths {
-            if let Some(writer) = self.session.writers.get(path) {
-                owners.push(writer);
-            }
-            let prefix = format!("{path}/");
-            for (candidate, writer) in self.session.writers.range(prefix.clone()..) {
-                if !candidate.starts_with(&prefix) {
-                    break;
-                }
-                owners.push(writer);
-            }
-        }
-        owners.sort();
-        owners.dedup();
-        let first = owners.first()?;
-        Some((*first).clone())
-    }
-
-    /// The optional parent chain is retained as metadata only. Delivery never
-    /// walks it.
-    pub fn chain(&self, agent: &str) -> Vec<String> {
-        vec![agent.to_string()]
-    }
-
-    /// Legacy metadata query retained for callers that inspect the registry.
-    /// It is an exact identity check and has no hierarchy fallback.
-    pub fn hears(&self, agent: &str, owner: Option<&str>) -> bool {
-        owner.is_none_or(|owner| owner == agent)
-    }
-
-    /// Compatibility helper. A finished actor has no automatic heir.
-    pub fn live_heir(&self, agent: &str) -> String {
-        agent.to_string()
-    }
-
     /// Remove transient observations for an ended actor. Notes, file writers,
     /// and explicit recipients are deliberately left untouched.
     fn clear_agent_data(&mut self, agent: &str) {
@@ -332,22 +293,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hears_uses_exact_identity_without_hierarchy_fallback() {
-        let mut s = DirState::fresh("/w");
-        s.register_agent("a", None, true, false, 1);
-        s.register_agent("b", Some("a"), false, false, 2);
-        s.register_agent("c", None, true, false, 3);
-
-        assert!(s.hears("b", Some("b")));
-        assert!(!s.hears("a", Some("b")));
-        assert!(!s.hears(MAIN, Some("b")));
-        assert!(!s.hears("c", Some("b")));
-        assert!(!s.hears("b", Some("a")));
-        assert!(!s.hears("b", Some(MAIN)));
-        assert!(s.hears("b", None));
-    }
-
-    #[test]
     fn ending_a_subagent_does_not_move_explicit_notification_addresses() {
         let mut s = DirState::fresh("/w");
         s.register_agent("a", None, true, false, 1);
@@ -376,28 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn hears_matches_chain_including_cycles_and_unknown_parent() {
-        let mut s = DirState::fresh("/w");
-        s.register_agent("a", None, true, false, 1);
-        s.register_agent("b", Some("a"), false, false, 2);
-        s.register_agent("c", Some("b"), false, false, 3);
-        s.register_agent("x", Some("y"), false, false, 4);
-        s.register_agent("y", Some("x"), false, false, 5);
-        let agents = [MAIN, "a", "b", "c", "x", "y", "orphan"];
-        for &actor in &agents {
-            assert!(s.hears(actor, None));
-            for &owner in &agents {
-                let expected = owner == actor;
-                assert_eq!(
-                    s.hears(actor, Some(owner)),
-                    expected,
-                    "actor={actor} owner={owner}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn eviction_prefers_ended_oldest_and_protects_intermediate_parents() {
         let mut s = DirState::fresh("/w");
         s.register_agent("GP", None, true, false, 1);
@@ -418,12 +341,10 @@ mod tests {
         s.register_agent("extra-1", None, true, false, 999);
         assert!(!s.session.agents.contains_key("old-ended"));
         assert!(s.session.agents.contains_key("P"));
-        assert!(!s.hears("GP", Some("G")));
 
         // Next insertion evicts `newer-ended`, still preserving `P`!
         s.register_agent("extra-2", None, true, false, 1000);
         assert!(!s.session.agents.contains_key("newer-ended"));
         assert!(s.session.agents.contains_key("P"));
-        assert!(!s.hears("GP", Some("G")));
     }
 }

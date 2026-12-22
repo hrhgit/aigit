@@ -212,7 +212,7 @@ impl Note {
         recipient: Option<&str>,
     ) {
         self.invalidate_inflight();
-        if let Some(agent) = recipient {
+        if whole && let Some(agent) = recipient {
             self.mark_read_by(agent);
         }
         for p in mentioned {

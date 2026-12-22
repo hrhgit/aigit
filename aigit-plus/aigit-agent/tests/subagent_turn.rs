@@ -183,11 +183,10 @@ fn standalone_workdir_subagent_unlanded_exit_raises_session_ended_alarm() {
     );
 }
 
-/// Failed subagent Stop does not return `Continue`, hands its todo up to main,
-/// and clears `due` so main's unrelated `PreInvocation` is not interrupted
-/// mid-turn while main's `TurnEnd` still receives the handed-up todo.
+/// Failed subagent Stop does not return `Continue` and keeps its explicitly
+/// addressed todo pinned to the subagent without handing it up to main.
 #[test]
-fn failed_subagent_hands_todo_up_without_due_interruption_to_superior() {
+fn failed_subagent_keeps_addressed_todo_without_handing_up_to_superior() {
     let scene = Scene::new("sub-failed-handover", &["a"]);
     let dir_a = scene.dir("a");
     let agy_start = json!({
@@ -225,6 +224,8 @@ fn failed_subagent_hands_todo_up_without_due_interruption_to_superior() {
         &[
             "--key",
             "t-err",
+            "--to",
+            "conv-sub-err",
             "--todo",
             "--path",
             "f.txt",
@@ -250,7 +251,11 @@ fn failed_subagent_hands_todo_up_without_due_interruption_to_superior() {
     assert!(body.get("decision").is_none(), "{body}");
     let held_a = undelivered(&scene, "a");
     assert_eq!(held_a.len(), 1, "{held_a:?}");
-    assert_eq!(held_a[0]["to"]["mode"], "accessor", "{held_a:?}");
+    assert_eq!(
+        held_a[0]["to"]["ids"],
+        json!(["conv-sub-err"]),
+        "{held_a:?}"
+    );
 
     let main_pre = json!({
         "hookEventName": "PreInvocation",
@@ -264,7 +269,7 @@ fn failed_subagent_hands_todo_up_without_due_interruption_to_superior() {
     assert!(pre_out.status.success(), "{pre_out:?}");
     assert!(
         !String::from_utf8_lossy(&pre_out.stdout).contains("需要修 f"),
-        "end_agent must clear due so superior's unrelated PreInvocation is not interrupted"
+        "superior's PreInvocation must not receive subagent's addressed todo"
     );
 
     let main_stop = json!({
@@ -281,8 +286,12 @@ fn failed_subagent_hands_todo_up_without_due_interruption_to_superior() {
     let stop_out = scene.host_hook("agy", "Stop", &main_stop);
     assert!(stop_out.status.success(), "{stop_out:?}");
     assert!(
-        String::from_utf8_lossy(&stop_out.stdout).contains("需要修 f"),
-        "superior's TurnEnd must still receive handed-up todo"
+        !String::from_utf8_lossy(&stop_out.stdout).contains("需要修 f"),
+        "superior's TurnEnd must not receive subagent's addressed todo"
+    );
+    assert_eq!(
+        undelivered(&scene, "a")[0]["to"]["ids"],
+        json!(["conv-sub-err"])
     );
 }
 

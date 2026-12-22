@@ -41,7 +41,7 @@ fn text(reply: Reply) -> String {
 }
 
 #[test]
-fn per_file_note_names_only_touched_and_due_files() {
+fn first_touch_delivers_all_files_in_a_per_file_note() {
     let mut s = DirState::fresh("/w");
     let paths = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
     let template = "{files} 变了";
@@ -73,7 +73,7 @@ fn per_file_note_names_only_touched_and_due_files() {
         Reply::Nothing
     );
 
-    // Next call can carry and also touches c.rs: says a.rs and c.rs, not b.rs.
+    // Next call can carry and touches c.rs: the complete attached group is delivered.
     let loud = caps(true);
     let got = text(say(
         &mut s,
@@ -83,7 +83,7 @@ fn per_file_note_names_only_touched_and_due_files() {
         &["c.rs".into()],
         Wait::default,
     ));
-    assert_eq!(got, "（aigit 附注）`a.rs`、`c.rs` 变了");
+    assert_eq!(got, "（aigit 附注）`a.rs`、`b.rs`、`c.rs` 变了");
 
     // One access marks the whole note as read for this accessor.
     let got = say(
@@ -135,6 +135,90 @@ fn multi_recipient_note_is_read_once_by_each_address() {
 }
 
 #[test]
+fn same_key_and_text_with_new_recipient_delivers_to_new_address() {
+    let mut s = DirState::fresh("/w");
+    let mut first = Note::new(TELL, "k", false, vec!["a.rs".into()], "同一段话".into());
+    first.to_ids(["old-agent"]);
+    s.put(first, false);
+
+    assert!(matches!(
+        say(&mut s, caps(true), &event(), "old-agent", &["a.rs".into()], Wait::default),
+        Reply::Context { ref text } if text.contains("同一段话")
+    ));
+    assert!(s.note(TELL, "k").unwrap().finished());
+
+    let mut second = Note::new(TELL, "k", false, vec!["a.rs".into()], "同一段话".into());
+    second.to_ids(["new-agent"]);
+    assert!(s.put(second, false));
+    assert_eq!(
+        say(
+            &mut s,
+            caps(true),
+            &event(),
+            "old-agent",
+            &["a.rs".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+    assert!(matches!(
+        say(&mut s, caps(true), &event(), "new-agent", &["a.rs".into()], Wait::default),
+        Reply::Context { ref text } if text.contains("同一段话")
+    ));
+    assert!(s.note(TELL, "k").unwrap().finished());
+}
+
+#[test]
+fn deferred_explicit_note_is_delivered_only_to_its_recipient() {
+    let mut s = DirState::fresh("/w");
+    let mut note = Note::new(
+        TELL,
+        "deferred",
+        false,
+        vec!["a.rs".into(), "b.rs".into()],
+        "延后通知".into(),
+    );
+    note.per_file = Some(PerFile {
+        template: "{files} 延后通知".into(),
+        ..PerFile::default()
+    });
+    note.to_ids(["target"]);
+    s.put(note, false);
+
+    // Partial read when host cannot carry context queues `due`.
+    assert_eq!(
+        say_read(
+            &mut s,
+            caps(false),
+            &event(),
+            "target",
+            &[],
+            &[],
+            &[("a.rs".into(), 1, 5)],
+            false,
+            Wait::default,
+        ),
+        Reply::Nothing
+    );
+    // Unaddressed actor cannot consume the deferred note.
+    assert_eq!(
+        say(&mut s, caps(true), &event(), "other", &[], Wait::default),
+        Reply::Nothing
+    );
+    // Target receives the full file group once.
+    let got = text(say(
+        &mut s,
+        caps(true),
+        &event(),
+        "target",
+        &[],
+        Wait::default,
+    ));
+    assert_eq!(got, "（aigit 转交）`a.rs`、`b.rs` 延后通知");
+    assert!(s.note(TELL, "deferred").unwrap().finished());
+}
+
+#[test]
 fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
     let mut s = DirState::fresh("/w");
     let paths = vec!["a.rs".into(), "b.rs".into()];
@@ -157,24 +241,24 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
 
     let loud = caps(true);
     let read_a = ["a.rs".to_string()];
-    // Reading a.rs silently clears a.rs from caught-up without saying anything.
+    // Reading a.rs silently clears a.rs from caught-up while delivering the ordinary note.
+    let got = text(say_read(
+        &mut s,
+        loud,
+        &event(),
+        MAIN,
+        &[],
+        &read_a,
+        &[],
+        false,
+        Wait::default,
+    ));
+    assert_eq!(got, "（aigit 附注）别的");
+    // Editing a.rs afterwards says neither caught-up nor the already-read ordinary note.
     assert_eq!(
-        say_read(
-            &mut s,
-            loud,
-            &event(),
-            MAIN,
-            &[],
-            &read_a,
-            &[],
-            false,
-            Wait::default
-        ),
+        say(&mut s, loud, &event(), MAIN, &read_a, Wait::default),
         Reply::Nothing
     );
-    // Editing a.rs afterwards says only the unrelated note, not caught-up.
-    let got = text(say(&mut s, loud, &event(), MAIN, &read_a, Wait::default));
-    assert_eq!(got, "（aigit 附注）别的");
     // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the note.
     let got = text(say(
         &mut s,

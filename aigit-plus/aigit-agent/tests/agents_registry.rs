@@ -78,15 +78,18 @@ fn forget_agent_removes_registry_data_but_preserves_history_and_addresses() {
     assert!(!st.session.seen.contains_key("p"));
     assert!(!st.session.last_files.contains_key("p"));
     assert!(!st.session.agent_heads.contains_key("p"));
+    let t1 = st
+        .note(aigit_agent::core::delivery::note::TELL, "t1")
+        .unwrap();
     assert_eq!(
-        st.note(aigit_agent::core::delivery::note::TELL, "t1")
-            .unwrap()
-            .owner
-            .as_deref(),
-        Some("p")
+        t1.to,
+        aigit_agent::core::delivery::note::RecipientSpec::Accessor
     );
     assert!(
-        st.inbox.notes.iter().any(|w| w.text == "note for p"),
+        st.inbox
+            .notes
+            .iter()
+            .any(|w| w.text == "note for p" && w.to.matches("p") && !w.finished()),
         "forgetting registry metadata must preserve the note address"
     );
 }

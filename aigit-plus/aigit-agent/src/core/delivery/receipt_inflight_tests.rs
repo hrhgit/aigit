@@ -118,8 +118,7 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
         matches!(&r1, Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt"))
     );
     assert!(t1.marked.borrow().is_empty());
-    // Once the recipient has seen the note, another attached file does not
-    // return it again.
+    // Each file in a `read_clears` (`caught-up`) note settles independently.
     assert_eq!(
         say(
             &mut base,
@@ -139,7 +138,10 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
         &["g.txt".into()],
         Wait::default,
     );
-    assert_eq!(r2, Reply::Nothing);
+    assert!(
+        matches!(&r2, Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")),
+        "{r2:?}"
+    );
     assert!(base.note(CORE, "caught-up").is_some_and(Note::finished));
 }
 
