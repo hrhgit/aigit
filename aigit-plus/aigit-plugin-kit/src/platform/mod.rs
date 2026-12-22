@@ -370,9 +370,9 @@ pub fn run_with_admin(exe: &Path, args: &[&str]) -> io::Result<Output> {
     #[cfg(target_os = "macos")]
     {
         let shell_quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-        let exe = exe
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executable path is not UTF-8"))?;
+        let exe = exe.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "executable path is not UTF-8")
+        })?;
         let command = std::iter::once(exe)
             .chain(args.iter().copied())
             .map(shell_quote)

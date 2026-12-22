@@ -76,9 +76,8 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
                     "进程快照辅助程序必须以管理员权限运行",
                 );
             }
-            let table = platform::read_process_table_for_uid(uid).map_err(|issue| {
-                aigit_plugin_kit::Error::new(issue.code(), issue.description())
-            })?;
+            let table = platform::read_process_table_for_uid(uid)
+                .map_err(|issue| aigit_plugin_kit::Error::new(issue.code(), issue.description()))?;
             if table.skipped > 0 {
                 return aigit_plugin_kit::err(
                     "permission_denied",
@@ -125,16 +124,22 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
                                 if reason.is_empty() {
                                     "未获管理员授权，未执行需要完整进程检查的操作".into()
                                 } else {
-                                    format!("未获管理员授权，未执行需要完整进程检查的操作：{reason}")
+                                    format!(
+                                        "未获管理员授权，未执行需要完整进程检查的操作：{reason}"
+                                    )
                                 },
                             );
                         }
                         let value: serde_json::Value = serde_json::from_slice(&out.stdout)
-                            .map_err(|e| aigit_plugin_kit::Error::new("process_table", e.to_string()))?;
+                            .map_err(|e| {
+                                aigit_plugin_kit::Error::new("process_table", e.to_string())
+                            })?;
                         let table: platform::ProcessTable = serde_json::from_value(
                             value.get("process_table").cloned().unwrap_or_default(),
                         )
-                        .map_err(|e| aigit_plugin_kit::Error::new("process_table", e.to_string()))?;
+                        .map_err(|e| {
+                            aigit_plugin_kit::Error::new("process_table", e.to_string())
+                        })?;
                         table
                     }
                     #[cfg(not(target_os = "macos"))]

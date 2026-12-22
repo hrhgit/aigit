@@ -380,7 +380,14 @@ pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
 
     let started_at = now();
     if opts.dry_run {
-        return execute(repo, opts, prepare(repo, opts)?, None, started_at, initial_procs);
+        return execute(
+            repo,
+            opts,
+            prepare(repo, opts)?,
+            None,
+            started_at,
+            initial_procs,
+        );
     }
 
     // 锁外扫盘、持锁复核并清理；同一时间窗内先落盘的另一圈优先，迟到失败不覆盖其状态。

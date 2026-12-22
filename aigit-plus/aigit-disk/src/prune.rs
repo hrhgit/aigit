@@ -68,11 +68,20 @@ impl LivePruneState {
         self.changes = None;
     }
 
-    fn procs(&mut self) -> Option<&ProcessTable> {
+    fn prime_processes(&mut self, table: ProcessTable) {
+        self.procs = Some(Some(table));
+    }
+
+    fn procs(&mut self, repo: &Repo, request_permission: bool) -> Result<Option<&ProcessTable>> {
         if self.procs.is_none() {
-            self.procs = Some(platform::list_processes());
+            let table = if request_permission {
+                Some(crate::process::complete_for_manual_cleanup(repo)?)
+            } else {
+                platform::list_processes()
+            };
+            self.procs = Some(table);
         }
-        self.procs.as_ref().and_then(Option::as_ref)
+        Ok(self.procs.as_ref().and_then(Option::as_ref))
     }
 
     fn changes(&mut self, repo: &Repo) -> Result<&DirMap<Option<String>>> {
@@ -123,6 +132,9 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
     let start_norm = normalize_path(&opts.start);
 
     let mut live = LivePruneState::new();
+    if opts.expire.is_now() {
+        live.prime_processes(crate::process::complete_for_manual_cleanup(repo)?);
+    }
     let mut entries = Vec::with_capacity(targets.len());
     let mut total_freed = 0u64;
 
@@ -470,7 +482,7 @@ pub(crate) fn check_active_signals(
 
     let now_secs = now();
     let ignored_pids = live.ignored_pids.clone();
-    let process_table = live.procs();
+    let process_table = live.procs(repo, require_processes)?;
     if process_table.is_none() && require_processes {
         return Ok(Some(PruneDirEntry::keep(
             dir_str,
@@ -479,7 +491,15 @@ pub(crate) fn check_active_signals(
             inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
         )));
     }
-    if let Some(table) = process_table
+    if process_table.is_some_and(|table| table.skipped > 0) && require_processes {
+        return Ok(Some(PruneDirEntry::keep(
+            dir_str,
+            branch_owned,
+            inuse::REASON_NO_PROCS,
+            inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
+        )));
+    }
+    if let Some(table) = process_table.filter(|table| table.skipped == 0)
         && let Some(Verdict::Keep { reason, pids }) =
             inuse::check_dir_processes(&wt.path, &wt.path, table, &ignored_pids, None, now_secs)
     {

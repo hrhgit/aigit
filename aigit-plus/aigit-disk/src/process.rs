@@ -3,7 +3,6 @@
 use crate::{Error, Repo, Result};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::platform::{self, ProcessTable};
-use std::path::Path;
 
 /// Get a complete current-account snapshot, asking the platform helper for temporary access only
 /// when the ordinary snapshot is partial.
@@ -43,6 +42,5 @@ pub(crate) fn complete_for_manual_cleanup(repo: &Repo) -> Result<ProcessTable> {
             "系统仍拒绝读取部分当前账号进程，未执行即时清理",
         ));
     }
-    let _ = Path::new(start);
     Ok(table)
 }

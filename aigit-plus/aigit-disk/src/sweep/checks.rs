@@ -1,8 +1,8 @@
 //! 清理循环内的短期缓存（进程表、占位结果与复核状态）。
 
 use super::snapshot;
-use crate::{Repo, Result};
 use crate::inuse;
+use crate::{Repo, Result};
 use aigit_plugin_kit::fsutil::DirMap;
 use aigit_plugin_kit::platform::{self, ProcessTable};
 use std::collections::HashSet;
