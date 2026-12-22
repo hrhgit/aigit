@@ -60,6 +60,20 @@ pub fn git_printed_path(path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
+pub fn is_system_path_alias(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let var = Path::new("/var");
+        return path == var
+            && std::fs::canonicalize(var).is_ok_and(|real| real == Path::new("/private/var"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 pub fn detach(cmd: &mut Command) {
     cmd.process_group(0);
 }

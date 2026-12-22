@@ -121,6 +121,12 @@ pub fn git_printed_path(path: &Path) -> Option<PathBuf> {
     imp::git_printed_path(path)
 }
 
+/// Whether a symlink is an operating-system path alias that is safe to cross
+/// while validating an application home directory.
+pub fn is_system_path_alias(path: &Path) -> bool {
+    imp::is_system_path_alias(path)
+}
+
 /// 去掉 Windows `\\?\` / `\\?\UNC\` 前缀并把反斜杠转为正斜杠（供跨平台代码与测试共用）。
 pub fn normalize_windows_verbatim(text: &str) -> String {
     let stripped = match text.strip_prefix(r"\\?\UNC\") {

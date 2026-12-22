@@ -5,7 +5,7 @@
 use aigit_host_kit::setup::{
     BundleState, dir_matches_marker, inspect_bundle, remove_bundle, write_bundle,
 };
-use aigit_plugin_kit::owned::parents_real;
+use aigit_plugin_kit::{owned::parents_real, platform};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -181,6 +181,9 @@ fn is_single_codex_hooks(doc: &Value) -> bool {
 pub(super) fn directory(path: &Path) -> Result<bool, String> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(meta) if meta.file_type().is_symlink() && platform::is_system_path_alias(path) => {
+            Ok(true)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         _ => Err(format!("Codex 目录含链接或异常，保留 {}", path.display())),
     }
