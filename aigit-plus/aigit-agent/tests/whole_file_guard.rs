@@ -101,6 +101,52 @@ fn claude_write_blocks_unread_caught_up_then_allows_after_read_and_new_file() {
     );
 }
 
+#[test]
+fn reading_one_file_settles_a_group_note_but_keeps_the_other_file_protected() {
+    let scene = Scene::new("group-note-guard", &["a", "b"]);
+    scene.session_start("a", "sa");
+    for file in ["f.txt", "g.txt"] {
+        scene.read_file("a", "sa", file);
+        scene.edit("b", "sb", file, "new contents\n");
+    }
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    for file in ["f.txt", "g.txt"] {
+        wait_caught_up(&scene, "a", file, "new contents\n");
+    }
+    common::tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "group",
+            "--path",
+            "f.txt",
+            "--path",
+            "g.txt",
+            "--text",
+            "both changed",
+        ],
+    );
+    let text = Scene::said(&scene.read_file("a", "sa", "f.txt"));
+    for part in ["both changed", "f.txt", "g.txt"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(
+        !common::undelivered(&scene, "a")
+            .iter()
+            .any(|note| note["key"] == "group")
+    );
+
+    // Receiving the group message did not show us the new contents of g.txt.
+    let mut pre = base(&scene.dir("a"), "sa", "PreToolUse");
+    pre["tool_name"] = json!("Write");
+    pre["tool_use_id"] = json!("write-g");
+    pre["tool_input"] = json!({"file_path": scene.dir("a").join("g.txt"), "content": "old g\n"});
+    assert_pre_tool_denied(&scene.hook(&pre), "g.txt", "第 1 行");
+    assert!(!Scene::said(&scene.read_file("a", "sa", "g.txt")).contains("both changed"));
+    assert!(scene.hook(&pre).is_null());
+}
+
 fn codex_pre(scene: &Scene, s: &str, id: &str, name: &str, input: Value) -> Value {
     hook_json(
         scene,

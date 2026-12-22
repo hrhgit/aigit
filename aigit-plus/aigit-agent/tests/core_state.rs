@@ -24,11 +24,12 @@ fn many_processes_write_one_directory_state_at_once() {
                 assert_eq!(out["ok"], true, "{out}");
             });
         }
-        // Hooks in the same directory at the same time.
+        // Concurrent hooks share the state file. Reading an unrelated file
+        // keeps the twelve messages pending until we can check their keys.
         for _ in 0..4 {
             let scene = &scene;
             s.spawn(move || {
-                scene.read("a", "s1");
+                assert!(Scene::said(&scene.read_file("a", "s1", "g.txt")).is_empty());
             });
         }
     });
@@ -46,6 +47,25 @@ fn many_processes_write_one_directory_state_at_once() {
             "missing or corrupted {key}: {held:?}"
         );
     }
+    // A race between readers of the attached file must neither lose nor
+    // duplicate any of the original messages.
+    let replies = thread::scope(|s| {
+        let readers: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| Scene::said(&scene.read("a", "s1"))))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| reader.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut delivered: Vec<_> = replies.iter().flat_map(|reply| reply.lines()).collect();
+    let mut expected: Vec<_> = (0..12)
+        .map(|i| format!("（aigit 转交）message {i}"))
+        .collect();
+    delivered.sort();
+    expected.sort();
+    assert_eq!(delivered, expected);
+    assert!(common::undelivered(&scene, "a").is_empty());
     assert!(
         !scene
             .data()
