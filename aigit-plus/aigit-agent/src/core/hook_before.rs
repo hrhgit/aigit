@@ -279,22 +279,7 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
         record::observe(state, snap, snap.head.clone());
     }
     let agent = agent_of(call.event);
-    let mut touched = step.files;
-    if tool.ok == Some(true) {
-        touched.extend(
-            tool.reads
-                .iter()
-                .filter_map(|path| call.place.relative(path)),
-        );
-        touched.extend(
-            tool.read_ranges
-                .iter()
-                .filter_map(|range| call.place.relative(&range.path)),
-        );
-    }
-    touched.sort();
-    touched.dedup();
-    delivery::hook::say_visitor(state, &agent, call.replies, &touched, || {
+    delivery::hook::say_visitor(state, &agent, call.replies, &step.files, || {
         Config::load_for(&call.place).wait
     })
 }

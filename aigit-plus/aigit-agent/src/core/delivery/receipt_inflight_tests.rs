@@ -507,6 +507,7 @@ fn missing_path_is_not_pruned_while_write_receipt_is_in_flight() {
     // A confirmed one-shot note is removed by the same tidy pass used by the
     // production receipt path. The missing path was protected while the
     // receipt was still in flight above.
+    s.tidy();
     assert!(s.inbox.notes.is_empty());
 }
 

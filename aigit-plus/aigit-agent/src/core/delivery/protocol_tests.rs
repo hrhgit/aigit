@@ -45,7 +45,7 @@ fn message(reply: Reply) -> String {
 }
 
 #[test]
-fn reading_an_attached_file_delivers_the_note_and_marks_it_read() {
+fn reading_an_attached_file_does_not_deliver_an_ordinary_note() {
     let mut state = DirState::fresh("/w");
     state.put(
         Note::new(
@@ -69,7 +69,19 @@ fn reading_an_attached_file_delivers_the_note_and_marks_it_read() {
         false,
         Wait::default,
     );
-    assert!(message(reply).contains("先看这条提醒"));
+    assert_eq!(reply, Reply::Nothing);
+    assert!(!state.note(TELL, "read-note").unwrap().finished());
+    assert!(
+        message(say(
+            &mut state,
+            carry(),
+            &event(),
+            MAIN,
+            &["src/a.rs".into()],
+            Wait::default,
+        ))
+        .contains("先看这条提醒")
+    );
     assert!(state.note(TELL, "read-note").unwrap().finished());
     assert_eq!(
         say_read(
@@ -88,7 +100,7 @@ fn reading_an_attached_file_delivers_the_note_and_marks_it_read() {
 }
 
 #[test]
-fn any_attached_file_delivers_the_whole_note_once() {
+fn attached_note_settles_each_file_when_that_file_changes() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
         TELL,
@@ -112,23 +124,22 @@ fn any_attached_file_delivers_the_whole_note_once() {
         Wait::default,
     ));
     assert!(reply.contains("src/a.rs"), "{reply}");
-    assert!(reply.contains("src/b.rs"), "{reply}");
+    assert!(!reply.contains("src/b.rs"), "{reply}");
+    assert!(!state.note(TELL, "batch-note").unwrap().finished());
+    let next = message(say(
+        &mut state,
+        carry(),
+        &event(),
+        MAIN,
+        &["src/b.rs".into()],
+        Wait::default,
+    ));
+    assert!(next.contains("src/b.rs"), "{next}");
     assert!(state.note(TELL, "batch-note").unwrap().finished());
-    assert_eq!(
-        say(
-            &mut state,
-            carry(),
-            &event(),
-            MAIN,
-            &["src/b.rs".into()],
-            Wait::default
-        ),
-        Reply::Nothing
-    );
 }
 
 #[test]
-fn read_notification_is_limited_to_its_address_and_marked_read() {
+fn explicit_note_waits_for_a_change_by_its_address() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
         TELL,
@@ -158,19 +169,31 @@ fn read_notification_is_limited_to_its_address_and_marked_read() {
         ),
         Reply::Nothing
     );
-    let reply = message(say_read(
+    assert_eq!(
+        say_read(
+            &mut state,
+            carry(),
+            &event(),
+            "target-agent",
+            &[],
+            &["src/a.rs".into()],
+            &[],
+            false,
+            Wait::default,
+        ),
+        Reply::Nothing
+    );
+    let reply = message(say(
         &mut state,
         carry(),
         &event(),
         "target-agent",
-        &[],
         &["src/a.rs".into()],
-        &[],
-        false,
         Wait::default,
     ));
     assert!(reply.contains("只发给目标地址"));
-    assert!(reply.contains("src/b.rs"));
+    assert!(reply.contains("src/a.rs"));
+    assert!(!reply.contains("src/b.rs"));
     assert!(
         state
             .note(TELL, "addressed-note")
@@ -191,7 +214,7 @@ fn read_notification_is_limited_to_its_address_and_marked_read() {
 }
 
 #[test]
-fn visitor_delivery_uses_the_address_and_consumes_the_note() {
+fn visitor_delivery_uses_the_address_without_consuming_the_note() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
         TELL,
@@ -223,20 +246,68 @@ fn visitor_delivery_uses_the_address_and_consumes_the_note() {
         ))
         .contains("跨目录提醒")
     );
+    let note = state.note(TELL, "visitor-note").unwrap();
+    assert!(!note.was_read_by("target-agent"));
+    assert!(note.told.is_empty());
+    assert!(!note.finished());
     assert!(
-        state
-            .note(TELL, "visitor-note")
-            .unwrap()
-            .was_read_by("target-agent")
-    );
-    assert_eq!(
-        say_visitor(
+        message(say_visitor(
             &mut state,
             "target-agent",
             capabilities(),
             &["src/a.rs".into()],
             Wait::default
+        ))
+        .contains("跨目录提醒")
+    );
+}
+
+#[test]
+fn reading_clears_only_notes_marked_for_silent_read_clearing() {
+    let mut state = DirState::fresh("/w");
+    let mut note = Note::new(
+        TELL,
+        "caught-up-test",
+        false,
+        vec!["src/a.rs".into(), "src/b.rs".into()],
+        "主干更新".into(),
+    );
+    note.read_clears = true;
+    note.to_ids([MAIN]);
+    state.put(note, false);
+
+    assert_eq!(
+        say_read(
+            &mut state,
+            carry(),
+            &event(),
+            MAIN,
+            &[],
+            &["src/a.rs".into()],
+            &[],
+            false,
+            Wait::default,
         ),
         Reply::Nothing
     );
+    let note = state.note(TELL, "caught-up-test").unwrap();
+    assert!(note.told.contains(&"src/a.rs".into()));
+    assert!(!note.told.contains(&"src/b.rs".into()));
+    assert!(!note.finished());
+
+    assert_eq!(
+        say_read(
+            &mut state,
+            carry(),
+            &event(),
+            MAIN,
+            &[],
+            &["src/b.rs".into()],
+            &[],
+            false,
+            Wait::default,
+        ),
+        Reply::Nothing
+    );
+    assert!(state.note(TELL, "caught-up-test").unwrap().finished());
 }

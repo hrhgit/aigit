@@ -48,7 +48,7 @@ fn liveness_uses_only_session_agents_so_lone_surviving_subagent_becomes_lead() {
 }
 
 #[test]
-fn forget_agent_clears_all_tables_and_reparents_descendants() {
+fn forget_agent_removes_registry_data_but_preserves_history_and_addresses() {
     let mut st = aigit_agent::core::state::DirState::fresh("/w");
     st.register_agent("p", None, true, false, 10);
     st.register_agent("c", Some("p"), false, false, 20);
@@ -70,8 +70,11 @@ fn forget_agent_clears_all_tables_and_reparents_descendants() {
 
     st.forget_agent("p");
     assert!(st.session.agents.entry("p").is_none());
-    assert_eq!(st.session.agents.entry("c").unwrap().parent, "");
-    assert_eq!(st.session.writers.get("a.rs").map(String::as_str), Some(""));
+    assert_eq!(st.session.agents.entry("c").unwrap().parent, "p");
+    assert_eq!(
+        st.session.writers.get("a.rs").map(String::as_str),
+        Some("p")
+    );
     assert!(!st.session.seen.contains_key("p"));
     assert!(!st.session.last_files.contains_key("p"));
     assert!(!st.session.agent_heads.contains_key("p"));
@@ -80,11 +83,11 @@ fn forget_agent_clears_all_tables_and_reparents_descendants() {
             .unwrap()
             .owner
             .as_deref(),
-        Some("")
+        Some("p")
     );
     assert!(
-        st.inbox.notes.iter().all(|w| w.text != "note for p"),
-        "forgetting agent must drop its unattached notes"
+        st.inbox.notes.iter().any(|w| w.text == "note for p"),
+        "forgetting registry metadata must preserve the note address"
     );
 }
 

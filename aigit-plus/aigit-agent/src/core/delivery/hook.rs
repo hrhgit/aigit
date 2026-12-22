@@ -5,13 +5,15 @@
 //! The cost of a call does not grow with what is held: one pass over the
 //! notes, no aigit command.
 
-use super::note::{CORE, agent_of};
+use super::note::{CORE, Note, agent_of};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
-    Audience, add_note, is_active, is_deliverable, matching_untold_paths, record_path_trigger,
+    Audience, add_note, collect_due_mentioned, is_active, is_deliverable, matching_untold_paths,
+    record_path_trigger,
 };
 use crate::contract::{HookEvent, HostBinding, Moment, Reply, ReplyCapabilities};
+use crate::core::caught_up::{clear_read_paths, clear_read_ranges};
 use crate::core::hook::Call;
 use crate::core::peer;
 use crate::core::place::Place;
@@ -38,8 +40,11 @@ pub(in crate::core) fn say<'t>(
     say_read(state, carry, event, agent, changed, &[], &[], false, wait)
 }
 
-/// The same after a call that read files whole or in ranges. Any read or
-/// changed attached file triggers the complete note.
+/// The same, after a call that also read `read` whole or `read_ranges` partially:
+/// words with `read_clears` (`caught-up`) silently clear files the owning agent
+/// just read whole, and exclude hunks covered by partial reads (clearing the file
+/// when all hunks are covered). What goes out is settled through
+/// `DirState::mark_said`: held until the native write is confirmed.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::core) fn say_read<'t>(
     state: &mut DirState,
@@ -57,11 +62,6 @@ pub(in crate::core) fn say_read<'t>(
     let can = carry.replies.context;
     let at = now();
     let audience = Audience::of(state, event, agent, at);
-    let mut touched = changed.to_vec();
-    touched.extend(read.iter().cloned());
-    touched.extend(read_ranges.iter().map(|(path, _, _)| path.clone()));
-    touched.sort();
-    touched.dedup();
     let mut message = Message::default();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
@@ -95,14 +95,17 @@ pub(in crate::core) fn say_read<'t>(
             continue;
         }
         if peer::is_peer_note(w) {
-            collect_peer_hit(state, i, &touched, can, in_flight, &mut peer_hits);
+            collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
             continue;
         }
         deliver_path_note(
             state,
             i,
             agent,
-            &touched,
+            changed,
+            changed,
+            read,
+            read_ranges,
             carry,
             in_flight,
             at,
@@ -142,29 +145,66 @@ fn deliver_boundary_todo(
     }
 }
 
+fn apply_read_clears(
+    note: &mut Note,
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
+    changed: &[String],
+) {
+    if !note.read_clears {
+        return;
+    }
+    if !read.is_empty() {
+        clear_read_paths(note, read, changed);
+    }
+    if !read_ranges.is_empty() {
+        clear_read_ranges(note, read_ranges, changed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn deliver_path_note(
     state: &mut DirState,
     i: usize,
     agent: &str,
     triggered: &[String],
+    changed: &[String],
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
     carry: Carry<'_>,
     in_flight: bool,
     at: u64,
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
 ) {
-    if !record_path_trigger(state, i, triggered) || in_flight || !carry.replies.context {
+    if !record_path_trigger(state, i, triggered) || in_flight {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
+        return;
+    }
+    if state.inbox.notes[i].owner.is_none() {
+        state.inbox.notes[i].owner = Some(agent.to_string());
+    }
+    if !carry.replies.context {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
     let PremiseDelivery::Ready(suffix) = check_premise(state, &state.inbox.notes[i], wait, at)
     else {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     };
-    let mentioned = state.inbox.notes[i].paths.clone();
+    let mentioned = collect_due_mentioned(&state.inbox.notes[i]);
     if mentioned.is_empty() || !add_note(message, &state.inbox.notes[i], &mentioned, suffix) {
+        apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
-    state.mark_said(i, carry.ticket, &mentioned, true, at, Some(agent));
+    let note = &state.inbox.notes[i];
+    let whole = note.has_explicit_recipients()
+        || note.todo
+        || note.once
+        || (note.from == CORE && !note.read_clears && !peer::is_peer_note(note));
+    state.mark_said(i, carry.ticket, &mentioned, whole, at, Some(agent));
+    apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
 }
 
 fn collect_peer_hit(
@@ -182,7 +222,7 @@ fn collect_peer_hit(
     if !carry {
         return;
     }
-    let mentioned = w.paths.clone();
+    let mentioned = collect_due_mentioned(w);
     if !mentioned.is_empty() {
         peer_hits.push((i, mentioned));
     }
@@ -205,14 +245,21 @@ fn flush_peer_hits(
             break;
         }
         for idx in group.note_indices {
-            let paths = state.inbox.notes[idx].paths.clone();
-            state.mark_said(idx, ticket, &paths, true, at, Some(agent));
+            let paths: Vec<String> = group
+                .files
+                .iter()
+                .filter(|path| state.inbox.notes[idx].paths.contains(path))
+                .cloned()
+                .collect();
+            if !paths.is_empty() {
+                state.mark_said(idx, ticket, &paths, false, at, Some(agent));
+            }
         }
     }
 }
 
-/// Deliver notes attached to files read or changed by a visitor, using the
-/// same address and one-read behavior as local delivery.
+/// Report notes directly hung on files written by a visitor without consuming
+/// or otherwise changing the target directory's notes.
 pub(in crate::core) fn say_visitor(
     state: &mut DirState,
     agent: &str,
@@ -243,17 +290,14 @@ pub(in crate::core) fn say_visitor(
             continue;
         };
         if peer::is_peer_note(w) {
-            peer_hits.push((idx, w.paths.clone()));
+            peer_hits.push((idx, hit));
         } else {
             matched.push((idx, w.paths.clone(), suffix));
         }
     }
     let mut message = Message::default();
-    let mut delivered = Vec::new();
     for (idx, paths, suffix) in matched {
-        if add_note(&mut message, &state.inbox.notes[idx], &paths, suffix) {
-            delivered.push((idx, paths));
-        } else {
+        if !add_note(&mut message, &state.inbox.notes[idx], &paths, suffix) {
             break;
         }
     }
@@ -261,12 +305,6 @@ pub(in crate::core) fn say_visitor(
         if !message.add(false, false, &group.text) {
             break;
         }
-        for idx in group.note_indices {
-            delivered.push((idx, state.inbox.notes[idx].paths.clone()));
-        }
-    }
-    for (idx, paths) in delivered {
-        state.mark_said(idx, None, &paths, true, at, Some(agent));
     }
     if message.is_empty() {
         Reply::Nothing
@@ -277,8 +315,8 @@ pub(in crate::core) fn say_visitor(
     }
 }
 
-/// The target lock has been released. A visitor never consumes the target's
-/// notes. Its own main-checkout warnings belong to the originating session.
+/// The target lock has been released. Main-checkout warnings belong to the
+/// originating session. Visitor reports never change target note state.
 pub(in crate::core) fn deliver_notes(
     call: &Call,
     reply: Reply,

@@ -187,6 +187,28 @@ impl DirState {
         }
     }
 
+    /// Return the remembered writer for attached paths when they agree. This
+    /// is historical status metadata and never chooses a delivery recipient.
+    pub fn owner_of(&self, paths: &[String]) -> Option<String> {
+        let mut owners: Vec<&String> = Vec::new();
+        for path in paths {
+            if let Some(writer) = self.session.writers.get(path) {
+                owners.push(writer);
+            }
+            let prefix = format!("{path}/");
+            for (candidate, writer) in self.session.writers.range(prefix.clone()..) {
+                if !candidate.starts_with(&prefix) {
+                    break;
+                }
+                owners.push(writer);
+            }
+        }
+        owners.sort();
+        owners.dedup();
+        let first = owners.first()?;
+        Some((*first).clone())
+    }
+
     /// The optional parent chain is retained as metadata only. Delivery never
     /// walks it.
     pub fn chain(&self, agent: &str) -> Vec<String> {

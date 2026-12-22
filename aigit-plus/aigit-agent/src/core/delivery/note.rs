@@ -335,15 +335,18 @@ impl Note {
         }
     }
 
-    /// An attached note finishes once its accessor has read it. An explicitly
-    /// addressed note finishes once every named recipient has read this revision.
+    /// Attached notes are settled per file for the accessor route. Explicitly
+    /// addressed notes finish once every named recipient has received them.
     pub fn finished(&self) -> bool {
-        if self.peer.is_some() {
+        if self.peer.is_some() || self.read_clears {
             return self.paths.iter().all(|path| self.told.contains(path));
         }
         match &self.to {
             RecipientSpec::Ids { ids } if !ids.is_empty() => self.all_explicit_recipients_read(),
-            _ => self.said.is_some(),
+            _ if self.from == CORE || self.todo || self.once || self.paths.is_empty() => {
+                self.said.is_some()
+            }
+            _ => self.paths.iter().all(|path| self.told.contains(path)),
         }
     }
 
