@@ -83,7 +83,14 @@ pub(crate) fn recheck_before_remove(
         )));
     }
     live.invalidate();
-    if let Some(entry) = check_active_signals(repo, wt, branch.as_deref(), start_norm, live, require_processes)? {
+    if let Some(entry) = check_active_signals(
+        repo,
+        wt,
+        branch.as_deref(),
+        start_norm,
+        live,
+        require_processes,
+    )? {
         return Ok(Some(entry));
     }
     if let Some(entry) = check_clean_and_not_busy(&wt.path, &verified.admin_dir, &dir_str, branch)?

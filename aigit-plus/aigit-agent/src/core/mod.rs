@@ -47,6 +47,7 @@ mod texts;
 mod turn;
 mod turn_wait;
 mod wake;
+mod who;
 mod where_dir;
 
 use aigit_plugin_kit::aigit::format_point_keys;
@@ -127,6 +128,11 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
                     v["sessions"].as_array().map_or(0, Vec::len)
                 )
             }))
+        }
+        "who" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = who::command(&cwd, rest);
+            Some(finish(&value, json, who::text))
         }
         _ => None,
     }

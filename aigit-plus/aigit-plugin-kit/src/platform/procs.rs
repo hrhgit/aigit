@@ -32,6 +32,7 @@ pub struct ProcessTable {
 pub enum ProcessIssue {
     Unsupported,
     PermissionDenied,
+    Partial,
     Unavailable,
 }
 
@@ -50,6 +51,7 @@ impl ProcessIssue {
         match self {
             Self::Unsupported => "unsupported",
             Self::PermissionDenied => "permission_denied",
+            Self::Partial => "partial",
             Self::Unavailable => "unavailable",
         }
     }
@@ -58,6 +60,7 @@ impl ProcessIssue {
         match self {
             Self::Unsupported => "当前平台尚未实现进程占用检查",
             Self::PermissionDenied => "系统拒绝读取进程信息，请检查当前运行环境的权限",
+            Self::Partial => "当前账号的进程信息读取不完整",
             Self::Unavailable => "当前无法读取进程信息",
         }
     }
@@ -81,9 +84,19 @@ pub fn read_process_table() -> Result<ProcessTable, ProcessIssue> {
     Ok(table)
 }
 
+/// 读取完整的当前账号进程表；信息不全时返回 `Partial`。
+pub fn complete_process_table() -> Result<ProcessTable, ProcessIssue> {
+    let table = read_process_table()?;
+    if table.skipped == 0 {
+        Ok(table)
+    } else {
+        Err(ProcessIssue::Partial)
+    }
+}
+
 /// 仅供无需区分失败原因的只读调用者。
 pub fn list_processes() -> Option<ProcessTable> {
-    read_process_table().ok().filter(|table| table.skipped == 0)
+    complete_process_table().ok()
 }
 
 /// 当前是否运行在 WSL 环境里（Linux 上检查 `/proc/version` 是否含 `microsoft`）。
@@ -170,14 +183,34 @@ mod imp {
     use std::fs;
     use std::io::{self, ErrorKind};
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
     pub(super) fn probe() -> io::Result<()> {
-        let (boot, hz) = boot_time_and_ticks()?;
-        let _ = (boot, hz);
+        boot_time_and_ticks()?;
         fs::read_dir("/proc")?;
         Ok(())
+    }
+
+    pub(super) fn is_wsl() -> bool {
+        fs::read_to_string("/proc/version")
+            .ok()
+            .is_some_and(|s| is_wsl_version(&s))
+    }
+
+    fn boot_time_and_ticks() -> io::Result<(u64, u64)> {
+        static INFO: OnceLock<(u64, u64)> = OnceLock::new();
+        if let Some(info) = INFO.get() {
+            return Ok(*info);
+        }
+        let stat = fs::read_to_string("/proc/stat")?;
+        let btime = parse_proc_btime(&stat).ok_or(ErrorKind::InvalidData)?;
+        // SAFETY: sysconf reads a kernel constant.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz <= 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(*INFO.get_or_init(|| (btime, hz as u64)))
     }
 
     fn is_gone(err: &io::Error) -> bool {

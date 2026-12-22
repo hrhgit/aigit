@@ -245,6 +245,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-platform"
+version = "0.3.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-plugin-kit"
 version = "0.3.0"
 dependencies = [

@@ -20,8 +20,8 @@ pub use dirfs::{
 };
 pub use exe::{ExeStatus, ExeWatch, invoked_exe};
 pub use procs::{
-    ProcessInfo, ProcessIssue, ProcessTable, is_wsl, list_processes, probe_process_table,
-    read_process_table, supports_process_table,
+    ProcessInfo, ProcessIssue, ProcessTable, complete_process_table, is_wsl, list_processes,
+    probe_process_table, read_process_table, supports_process_table,
 };
 pub use run::{TimedOutput, run_with_timeout};
 pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};

@@ -326,7 +326,8 @@ fn evaluate_worktree(
         )));
     }
     // 条件 2：没有开着的改动、没被 hold 占着、没有进程在里面。
-    if let Some(keep) = check_active_signals(repo, wt, branch, start_norm, live, require_processes)? {
+    if let Some(keep) = check_active_signals(repo, wt, branch, start_norm, live, require_processes)?
+    {
         return Ok(EvalResult::Keep(keep));
     }
     // 条件 3：没有进行中的 git 操作，且工作区干净（含索引暂存与跳过标记检查）。

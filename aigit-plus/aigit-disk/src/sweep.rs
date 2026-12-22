@@ -354,9 +354,20 @@ pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         }
     }
 
+    let initial_procs = if opts.now_mode {
+        Some(platform::complete_process_table().map_err(|issue| {
+            crate::Error::new(
+                "unsupported",
+                format!("{}，无法确认此刻有没有人在用，不支持 --now", issue.description()),
+            )
+        })?)
+    } else {
+        None
+    };
+
     let started_at = now();
     if opts.dry_run {
-        return execute(repo, opts, prepare(repo, opts)?, None, started_at);
+        return execute(repo, opts, prepare(repo, opts)?, None, started_at, initial_procs);
     }
 
     // 锁外扫盘、持锁复核并清理；同一时间窗内先落盘的另一圈优先，迟到失败不覆盖其状态。
@@ -374,7 +385,7 @@ pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         .prepare_workspace()
         .map_err(remove::map_error)
         .and(plan)
-        .and_then(|plan| execute(repo, opts, plan, Some(&disk), started_at));
+        .and_then(|plan| execute(repo, opts, plan, Some(&disk), started_at, initial_procs));
     match result {
         Err(e) if e.is_code("changed") => Ok(SweepOutcome::Busy),
         Err(e) => {
@@ -396,6 +407,7 @@ fn execute(
     plan: Plan,
     disk: Option<&DiskWorkspace>,
     started_at: i64,
+    initial_procs: Option<ProcessTable>,
 ) -> Result<SweepOutcome> {
     let Plan {
         cfg,
@@ -424,6 +436,9 @@ fn execute(
             .max_size
             .is_some_and(|limit| acc.total_cache_bytes > limit);
     let mut checks = LiveChecks::new();
+    if let Some(table) = initial_procs {
+        checks.prime_processes(table);
+    }
     checks.review.check_config(repo, cfg)?;
     let mut interrupted_at: Option<usize> = None;
     for (idx, sample) in samples.iter().enumerate() {
