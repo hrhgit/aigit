@@ -276,8 +276,9 @@ fn w14_w26_dir_id_discovery_and_duplicate_attached() {
     let v2_msg = format!("second\n\nAigit-Change: {c2}\n");
     let v2 = lab2.git(&repo2, &["commit-tree", &tree, "-p", &base, "-m", &v2_msg]);
     let machine = p1["machine"].as_str().unwrap().to_string();
+    let common_gitdir = repo2.join(".git").canonicalize().unwrap();
     let rel_gd = gd2
-        .strip_prefix(repo2.join(".git"))
+        .strip_prefix(common_gitdir)
         .unwrap()
         .to_string_lossy()
         .into_owned();

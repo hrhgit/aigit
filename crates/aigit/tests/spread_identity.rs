@@ -64,8 +64,9 @@ fn plant_recoverable_journal(
     let from_tree = lab.git(&lab.repo(), &["rev-parse", &format!("{from}^{{tree}}")]);
     let to_tree = lab.git(&lab.repo(), &["rev-parse", &format!("{to}^{{tree}}")]);
     lab.write(wt, staged_file, staged_content);
+    let common_gitdir = lab.repo().join(".git").canonicalize().unwrap();
     let journal = json!({
-        "git_dir": gitdir.strip_prefix(lab.repo().join(".git")).unwrap(),
+        "git_dir": gitdir.strip_prefix(common_gitdir).unwrap(),
         "branch": branch,
         "from": from,
         "to": to,

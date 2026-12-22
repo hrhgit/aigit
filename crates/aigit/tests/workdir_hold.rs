@@ -227,13 +227,14 @@ fn hold_ignores_dotfiles_and_cleans_stale_temp_files() {
     let stale = hold_dir.join(".stale.222");
     std::fs::write(&fresh, &future).unwrap();
     std::fs::write(&stale, &future).unwrap();
-    // Backdate `.stale.222` to 2 minutes ago so hold::current() cleans it up.
-    let status = std::process::Command::new("touch")
-        .args(["-d", "2 minutes ago"])
-        .arg(&stale)
-        .status()
+    // Backdate `.stale.222` so hold::current() cleans it up on every Unix.
+    let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
         .unwrap();
-    assert!(status.success());
 
     let listed = lab.ok(&w2, &["hold"]);
     assert_eq!(
