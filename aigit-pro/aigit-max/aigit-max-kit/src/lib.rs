@@ -222,7 +222,41 @@ pub struct Message {
     pub from_agent: Option<String>,
     pub to_machine: String,
     pub to_agent: Option<String>,
+    pub to_session: Option<String>,
     pub body: String,
+}
+
+impl Message {
+    /// 会话号只在各自的宿主内有意义。只提供其中一项时，另一项不限。
+    pub fn matches(&self, agent: &str, session: Option<&str>) -> bool {
+        let address = self.to_agent.as_deref().map(split_address);
+        let target = self
+            .to_session
+            .as_deref()
+            .or_else(|| address.and_then(|(_, id)| id));
+        address.is_none_or(|(host, _)| host == agent)
+            && target
+                .zip(session)
+                .is_none_or(|(id, current)| id == current)
+    }
+}
+
+/// 本机最近上报的未结束会话。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSession {
+    pub agent: String,
+    pub session: String,
+    pub dir: String,
+    pub idle_since: Option<i64>,
+}
+
+/// 一台机器最近上报的会话列表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSnapshot {
+    pub seen_at: i64,
+    pub sessions: Vec<AgentSession>,
 }
 
 /// 消息插件自己的状态文件。
@@ -232,6 +266,8 @@ pub struct MessageState {
     pub format: u32,
     pub clock: u64,
     pub messages: BTreeMap<String, Message>,
+    #[serde(default)]
+    pub sessions: BTreeMap<String, SessionSnapshot>,
 }
 
 impl Default for MessageState {
@@ -240,6 +276,7 @@ impl Default for MessageState {
             format: MESSAGE_FORMAT,
             clock: 0,
             messages: BTreeMap::new(),
+            sessions: BTreeMap::new(),
         }
     }
 }
@@ -260,7 +297,25 @@ impl MessageState {
                 return Err("消息编号与发送方信息不一致".into());
             }
         }
+        for (machine, snapshot) in &self.sessions {
+            if machine.is_empty()
+                || snapshot.seen_at <= 0
+                || snapshot.sessions.iter().any(|session| {
+                    session.agent.is_empty() || session.session.is_empty() || session.dir.is_empty()
+                })
+            {
+                return Err("会话列表快照信息不完整".into());
+            }
+        }
         Ok(())
+    }
+
+    pub fn set_sessions(&mut self, machine: String, sessions: Vec<AgentSession>, seen_at: i64) {
+        let seen_at = self.sessions.get(&machine).map_or(seen_at, |current| {
+            seen_at.max(current.seen_at.saturating_add(1))
+        });
+        self.sessions
+            .insert(machine, SessionSnapshot { seen_at, sessions });
     }
 
     pub fn send(
@@ -269,6 +324,7 @@ impl MessageState {
         from_agent: Option<String>,
         to_machine: String,
         to_agent: Option<String>,
+        to_session: Option<String>,
         body: String,
     ) -> Message {
         let clock = self.tick();
@@ -279,6 +335,7 @@ impl MessageState {
             from_agent,
             to_machine,
             to_agent,
+            to_session,
             body,
         };
         self.messages.insert(message.id.clone(), message.clone());
@@ -296,18 +353,26 @@ impl MessageState {
                 }
             }
         }
+        for (machine, snapshot) in other.sessions {
+            let replace = self.sessions.get(&machine).is_none_or(|current| {
+                snapshot.seen_at > current.seen_at
+                    || (snapshot.seen_at == current.seen_at && snapshot.sessions > current.sessions)
+            });
+            if replace {
+                self.sessions.insert(machine, snapshot);
+            }
+        }
         self.clock = self.clock.max(other.clock);
         self.validate()
     }
 
     pub fn inbox(&self, machine: &str, agent: Option<&str>) -> Vec<&Message> {
+        let filter = agent.map(split_address);
         self.messages
             .values()
             .filter(|message| {
                 message.to_machine == machine
-                    && (message.to_agent.is_none()
-                        || agent.is_none()
-                        || message.to_agent.as_deref() == agent)
+                    && filter.is_none_or(|(host, id)| message.matches(host, id))
             })
             .collect()
     }
@@ -315,6 +380,13 @@ impl MessageState {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
+    }
+}
+
+pub fn split_address(address: &str) -> (&str, Option<&str>) {
+    match address.split_once('/') {
+        Some((host, id)) => (host, Some(id)),
+        None => (address, None),
     }
 }
 
@@ -416,6 +488,7 @@ mod tests {
             Some("codex/session-a".into()),
             "machine-b".into(),
             Some("claude/session-b".into()),
+            None,
             "hello".into(),
         );
         let mut receiver = MessageState::default();
@@ -431,6 +504,83 @@ mod tests {
             &message
         );
         assert!(receiver.inbox("machine-a", None).is_empty());
+    }
+
+    #[test]
+    fn session_snapshots_merge_by_machine_and_can_target_agent_or_session() {
+        let mut first = MessageState::default();
+        first.set_sessions(
+            "machine-a".into(),
+            vec![AgentSession {
+                agent: "codex".into(),
+                session: "session-a".into(),
+                dir: "/work/a".into(),
+                idle_since: Some(10),
+            }],
+            100,
+        );
+        let mut second = MessageState::default();
+        second.set_sessions(
+            "machine-a".into(),
+            vec![AgentSession {
+                agent: "claude".into(),
+                session: "session-b".into(),
+                dir: "/work/b".into(),
+                idle_since: None,
+            }],
+            101,
+        );
+        let mut left = first.clone();
+        left.merge(second.clone()).unwrap();
+        let mut right = second;
+        right.merge(first).unwrap();
+        assert_eq!(left.sessions, right.sessions);
+        assert_eq!(left.sessions["machine-a"].sessions[0].session, "session-b");
+
+        let mut receiver = MessageState::default();
+        receiver.send(
+            "sender",
+            None,
+            "machine-a".into(),
+            Some("codex".into()),
+            None,
+            "hello all codex sessions".into(),
+        );
+        assert_eq!(
+            receiver.inbox("machine-a", Some("codex/session-a")).len(),
+            1
+        );
+        assert_eq!(
+            receiver.inbox("machine-a", Some("claude/session-a")).len(),
+            0
+        );
+        assert_eq!(
+            receiver.inbox("machine-a", Some("claude/session-b")).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn session_only_matches_the_exact_id_even_if_it_is_also_an_agent_name() {
+        let mut state = MessageState::default();
+        state.send(
+            "a",
+            None,
+            "b".into(),
+            None,
+            Some("codex".into()),
+            "hi".into(),
+        );
+        assert_eq!(state.inbox("b", Some("claude/codex")).len(), 1);
+        assert!(state.inbox("b", Some("codex/other")).is_empty());
+    }
+
+    #[test]
+    fn message_state_without_session_snapshots_remains_readable() {
+        let old = r#"{"format":1,"clock":0,"messages":{}}"#;
+        let state: MessageState = serde_json::from_str(old).unwrap();
+        assert!(state.sessions.is_empty());
+        state.validate().unwrap();
     }
 
     #[test]

@@ -2,12 +2,12 @@
 mod provider;
 mod store;
 
-use aigit_max_kit::MessageState;
+use aigit_max_kit::{AgentSession, MessageState, split_address};
 use aigit_plugin_kit::aigit::{TellAction, TellOutcome, TellReq, TellTarget, send_tell};
-use aigit_plugin_kit::{Global, Result, err, git::Git};
+use aigit_plugin_kit::{Global, Result, err, git::Git, now};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const FACT_KEY: &str = "aigit-multi.fact.message";
 
@@ -29,17 +29,32 @@ enum Command {
         #[arg(long, conflicts_with = "dry_run")]
         remove: bool,
     },
+    /// 给机器、某类 Agent 或指定会话发送消息
     Send {
         to_machine: String,
         body: String,
+        /// Agent 类型，或完整的 Agent/会话号。
         #[arg(long)]
         to_agent: Option<String>,
+        /// 精确的会话号，可与 --to-agent 组合。
+        #[arg(long)]
+        to_session: Option<String>,
         #[arg(long)]
         from_agent: Option<String>,
     },
+    /// 查看收件箱，交给本机匹配的会话
     Inbox {
         #[arg(long)]
         agent: Option<String>,
+    },
+    /// 列出或搜索各机器最近上报的会话。
+    Sessions {
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
     },
     #[command(hide = true)]
     MultiFacts,
@@ -68,6 +83,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             to_machine,
             body,
             to_agent,
+            to_session,
             from_agent,
         } => send(
             cli,
@@ -75,9 +91,21 @@ fn dispatch(cli: &Cli) -> Result<()> {
             to_machine,
             body,
             to_agent.as_deref(),
+            to_session.as_deref(),
             from_agent.as_deref(),
         ),
         Command::Inbox { agent } => inbox(cli, &git, agent.as_deref()),
+        Command::Sessions {
+            machine,
+            agent,
+            search,
+        } => sessions(
+            cli,
+            &git,
+            machine.as_deref(),
+            agent.as_deref(),
+            search.as_deref(),
+        ),
         Command::MultiFacts => unreachable!(),
     }
 }
@@ -102,12 +130,8 @@ fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
         git.set_local_config(FACT_KEY, wanted)?;
     }
     if !remove && !dry_run {
-        store::update(git, &mut |state| {
-            state
-                .validate()
-                .map_err(|message| aigit_plugin_kit::Error::new("format", message))?;
-            Ok(())
-        })?;
+        let start = cli.global.start()?;
+        refresh_local_sessions(git, &start, &machine_id(&start)?)?;
     }
     let report = json!({"ok":true,"changed":changed,"enabled":!remove,"dry_run":dry_run});
     let text = match (dry_run, remove) {
@@ -149,6 +173,7 @@ fn send(
     to_machine: &str,
     body: &str,
     to_agent: Option<&str>,
+    to_session: Option<&str>,
     from_agent: Option<&str>,
 ) -> Result<()> {
     let start = cli.global.start()?;
@@ -159,12 +184,27 @@ fn send(
     let from_agent = from_agent
         .map(str::to_string)
         .or_else(|| std::env::var("AIGIT_AGENT").ok());
+    if let Some(agent) = to_agent {
+        let (host, id) = split_address(agent);
+        if host.is_empty() || id == Some("") || (id.is_some() && to_session.is_some()) {
+            return err(
+                "argument",
+                "请使用 --to-agent 类型 --to-session 会话号，或 --to-agent 类型/会话号",
+            );
+        }
+    }
+    if to_session == Some("") {
+        return err("argument", "收件会话号不能为空");
+    }
+    let sessions = current_sessions(&start);
     let sent = store::update(git, &mut |state| {
+        state.set_sessions(local_machine.clone(), sessions.clone(), now());
         Ok(state.send(
             &local_machine,
             from_agent.clone(),
             to_machine.to_string(),
             to_agent.map(str::to_string),
+            to_session.map(str::to_string),
             body.to_string(),
         ))
     })?;
@@ -180,8 +220,9 @@ fn send(
 
 fn inbox(cli: &Cli, git: &Git, agent: Option<&str>) -> Result<()> {
     let start = cli.global.start()?;
-    let sync_error = sync_once(&start).err();
     let local_machine = machine_id(&start)?;
+    refresh_local_sessions(git, &start, &local_machine)?;
+    let sync_error = sync_once(&start).err();
     let env_agent = std::env::var("AIGIT_AGENT").ok();
     let current_agent = agent.or(env_agent.as_deref());
     let state: MessageState = store::read(git)?;
@@ -196,71 +237,170 @@ fn inbox(cli: &Cli, git: &Git, agent: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn sessions(
+    cli: &Cli,
+    git: &Git,
+    machine: Option<&str>,
+    agent: Option<&str>,
+    search: Option<&str>,
+) -> Result<()> {
+    let start = cli.global.start()?;
+    let local_machine = machine_id(&start)?;
+    refresh_local_sessions(git, &start, &local_machine)?;
+    let sync_error = sync_once(&start).err();
+    let state = store::read(git)?;
+    let query = search.map(str::to_lowercase);
+    let mut entries = Vec::new();
+    for (machine_id, snapshot) in &state.sessions {
+        if machine.is_some_and(|wanted| wanted != machine_id) {
+            continue;
+        }
+        for session in &snapshot.sessions {
+            if agent.is_some_and(|wanted| wanted != session.agent) {
+                continue;
+            }
+            let address = format!("{}/{}", session.agent, session.session);
+            let haystack = format!("{machine_id} {address} {}", session.dir).to_lowercase();
+            if query
+                .as_ref()
+                .is_some_and(|wanted| !haystack.contains(wanted))
+            {
+                continue;
+            }
+            entries.push(json!({
+                "machine": machine_id,
+                "agent": session.agent,
+                "session": session.session,
+                "to_agent": address,
+                "dir": session.dir,
+                "idle_since": session.idle_since,
+                "snapshot_at": snapshot.seen_at,
+                "local": machine_id == &local_machine,
+            }));
+        }
+    }
+    let report = json!({
+        "ok": true,
+        "sessions": &entries,
+        "fresh": sync_error.is_none(),
+        "sync_error": sync_error.clone(),
+    });
+    let mut text = if entries.is_empty() {
+        "没有找到已上报的会话".to_string()
+    } else {
+        entries
+            .iter()
+            .map(|entry| {
+                let state = if entry["idle_since"].is_null() {
+                    "忙碌"
+                } else {
+                    "闲置"
+                };
+                format!(
+                    "{} {} {} {} snapshot_at={}",
+                    entry["machine"].as_str().unwrap_or(""),
+                    entry["to_agent"].as_str().unwrap_or(""),
+                    state,
+                    entry["dir"].as_str().unwrap_or(""),
+                    entry["snapshot_at"].as_i64().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if let Some(error) = sync_error {
+        text.push_str(&format!("\n同步未完成，会话列表可能不是最新的：{error}"));
+    }
+    cli.global.say(report, text);
+    Ok(())
+}
+
+fn refresh_local_sessions(git: &Git, start: &Path, machine: &str) -> Result<()> {
+    let sessions = current_sessions(start);
+    store::update(git, &mut |state| {
+        state.set_sessions(machine.to_owned(), sessions.clone(), now());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn current_sessions(start: &Path) -> Vec<AgentSession> {
+    let Some((_, status)) = aigit_plugin_kit::aigit::json(start, &["agent", "status", "--json"])
+    else {
+        return Vec::new();
+    };
+    status["dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let session = entry["session"].as_str()?.trim();
+            let agent = entry["agent"].as_str()?.trim();
+            let dir = entry["dir"].as_str()?.trim();
+            if session.is_empty()
+                || agent.is_empty()
+                || dir.is_empty()
+                || !entry["session_ended"].is_null()
+            {
+                return None;
+            }
+            Some(AgentSession {
+                agent: agent.to_string(),
+                session: session.to_string(),
+                dir: dir.to_string(),
+                idle_since: entry["idle"].as_i64(),
+            })
+        })
+        .collect()
+}
+
 fn deliver_messages(
     start: &Path,
     messages: &[&aigit_max_kit::Message],
     agent_filter: Option<&str>,
 ) -> Vec<Value> {
-    let dirs = local_agent_dirs(start, agent_filter);
+    // 同步可能花一段时间，实际投递只用此刻本机仍登记的会话。
+    let filter = agent_filter.map(split_address);
+    let local = current_sessions(start);
     messages
         .iter()
         .map(|message| {
-            let target = message.to_agent.as_deref().or(agent_filter);
+            let text = format_message(message);
+            let key = format!("aigit-message:{}", message.id);
             let mut attempts = Vec::new();
-            for (dir, session) in &dirs {
-                if target.is_some_and(|target| !matches_agent(target, session.as_deref())) {
+            for recipient in &local {
+                let AgentSession {
+                    agent,
+                    session,
+                    dir,
+                    ..
+                } = recipient;
+                if filter
+                    .is_some_and(|(host, id)| host != agent || id.is_some_and(|id| id != session))
+                    || !message.matches(agent, Some(session))
+                {
                     continue;
                 }
-                let text = format_message(message);
-                let key = format!("aigit-message:{}", message.id);
-                let dir_text = dir.to_string_lossy().into_owned();
                 let request = TellReq {
-                    target: TellTarget::LocalDir(&dir_text),
+                    target: TellTarget::LocalDir(dir),
                     key: &key,
-                    action: TellAction::Say { text: &text, todo: true, paths: &[], version: None, main: None },
+                    action: TellAction::Say {
+                        text: &text,
+                        todo: true,
+                        paths: &[],
+                        version: None,
+                        main: None,
+                    },
                 };
                 let result = send_tell(start, &request);
-                attempts.push(json!({"dir":dir,"session":session,"outcome":tell_outcome(&result.outcome),"answer":result.answer}));
+                attempts.push(json!({
+                    "dir": dir, "agent": agent, "session": session,
+                    "outcome": tell_outcome(&result.outcome), "answer": result.answer,
+                }));
             }
             json!({"id":message.id,"attempts":attempts})
         })
         .collect()
-}
-
-fn local_agent_dirs(start: &Path, agent_filter: Option<&str>) -> Vec<(PathBuf, Option<String>)> {
-    let mut found = Vec::new();
-    if let Some((_, status)) = aigit_plugin_kit::aigit::json(start, &["agent", "status", "--json"])
-        && let Some(dirs) = status["dirs"].as_array()
-    {
-        for entry in dirs {
-            let Some(dir) = entry["dir"].as_str() else {
-                continue;
-            };
-            let session = entry["session"].as_str().map(str::to_string);
-            if agent_filter.is_some_and(|target| !matches_agent(target, session.as_deref())) {
-                continue;
-            }
-            found.push((PathBuf::from(dir), session));
-        }
-    }
-    if found.is_empty()
-        && let Ok(agent) = std::env::var("AIGIT_AGENT")
-        && agent_filter
-            .is_none_or(|target| target == agent || target.ends_with(agent.trim_start_matches('/')))
-    {
-        found.push((start.to_path_buf(), Some(agent)));
-    }
-    found
-}
-
-fn matches_agent(target: &str, session: Option<&str>) -> bool {
-    let Some(session) = session.filter(|session| !session.is_empty()) else {
-        return false;
-    };
-    target == session
-        || target
-            .rsplit_once('/')
-            .is_some_and(|(_, suffix)| suffix == session)
 }
 
 fn format_message(message: &aigit_max_kit::Message) -> String {

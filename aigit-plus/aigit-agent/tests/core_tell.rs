@@ -441,6 +441,7 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
     let status = scene.agent_status("a");
     for field in [
         "dir",
+        "agent",
         "session",
         "session_ended",
         "last_hook",

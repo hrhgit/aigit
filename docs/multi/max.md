@@ -4,6 +4,8 @@
 
 ## 启用
 
+在需要读写黑板、发送消息或接收消息的工作机上安装相应插件。自建服务器上的裸 Git 仓库只保存版本和引用，不展开工作目录。原有的 `aigit-server` 负责接收检查，`aigit-multi wait` 可通知客户端有变化。服务器只承担这两项工作时，无需安装黑板和消息插件。
+
 每台参加共享的机器先接入同一多机远端，并启用现状单。自建裸仓库可按现有用法运行 `aigit multi install origin --no-drafts`，然后分别启用需要的插件：
 
 ```sh
@@ -13,7 +15,9 @@ aigit message setup
 
 两个命令分别登记 `aigit-multi.fact.board=v1:both` 和 `aigit-multi.fact.message=v1:both`，并创建各自的本机状态。读黑板或收件箱前会尝试拉取最新内容，写入或发消息后会尝试推送。已有登录服务也会按自己的同步周期交换内容。若同步暂时失败，本机写入仍保留，JSON 结果会带同步错误，之后可以重试。
 
-停止其中一项交换：
+黑板读写和消息命令会调用 `aigit multi run --once`。即使已经用 `aigit multi stop` 暂停后台同步，单次同步仍会同时交换主干和已启用的草稿。两个插件的 `setup` 只做本机登记。
+
+可分别停止交换。
 
 ```sh
 aigit board setup --remove
@@ -46,12 +50,25 @@ aigit board delete task
 
 ```sh
 aigit multi status --json
+aigit message sessions
+aigit message sessions --machine <完整机器号> --agent codex --search review
 aigit message send <完整机器号> "请看一下共享板里的方案"
-aigit message send <完整机器号> "结果已更新" --to-agent codex/session-id
+aigit message send <完整机器号> "请继续检查" --to-agent codex --to-session session-id
 aigit message inbox
 ```
 
-收件机器号从 `aigit multi status --json` 的机器列表取得。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。`--to-agent` 为空时，收件机上所有已登记的本地 agent 都会收到同一条待办。消息插件在 `inbox` 时先保存消息，再通过 `aigit-plugin-kit` 的统一 `aigit agent tell` 接口把它交给本机 agent，不直接适配 Claude、Codex、agy 或 dsh。没有匹配的本地会话时，消息仍保留在收件箱里。
+从 `aigit multi status --json` 或 `aigit message sessions` 取得收件机器号。会话列表包含机器、Agent 类型、会话号、工作目录和闲置状态。可以组合使用 `--machine`、`--agent` 和 `--search` 来查找。每台机器在运行 `message setup`、`sessions`、`send` 或 `inbox` 时记录本机未结束的会话，随后通过多机同步共享。`snapshot_at` 表示记录时间，离线机器的列表可能过期。
+
+发送时必须给机器号。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。
+
+| 机器号后的收件参数 | 收件范围 |
+| --- | --- |
+| 省略 | 该机器上已登记、未结束的会话 |
+| `--to-agent codex` | 该机器上所有 Codex 会话 |
+| `--to-session session-id` | 该机器上会话号相同的会话 |
+| `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
+
+收件机运行 `aigit message inbox` 时，插件通过统一的 `aigit agent tell` 把待办交给仍然匹配的会话。闲置会话能否被主动唤醒取决于[宿主支持](../plus/agent/wake.md)。没有匹配会话时，消息留在收件箱，不会创建新会话。
 
 消息通过现状单和 Git 对象传递。发送命令会在保存后尝试同步，收件箱也会先尝试同步。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
 

@@ -413,6 +413,7 @@ fn dir_json(
     DirReport {
         json: json!({
             "dir": s.dir,
+            "agent": s.session.host,
             "session": s.session.id,
             "session_ended": s.session.ended,
             "last_hook": s.session.last_hook,

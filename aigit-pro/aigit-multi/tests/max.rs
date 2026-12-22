@@ -98,7 +98,13 @@ fn message_inbox_uses_the_common_agent_tell_entrypoint() {
     let status = serde_json::json!({
         "ok": true,
         "installed": true,
-        "dirs": [{"dir": receiver.repo(), "session": session, "held": [], "alarms": []}],
+        "dirs": [
+            {"dir": receiver.repo(), "agent": "codex", "session": session, "session_ended": null, "idle": 123},
+            {"dir": receiver.repo().join("elsewhere"), "agent": "claude", "session": session},
+            {"dir": receiver.repo().join("busy"), "agent": "codex", "session": "busy"},
+            {"dir": receiver.repo().join("closed"), "agent": "codex", "session": session, "session_ended": 456},
+            {"dir": receiver.repo().join("empty"), "agent": "codex", "session": null}
+        ],
         "alarms": [],
         "held": []
     });
@@ -120,6 +126,31 @@ fn message_inbox_uses_the_common_agent_tell_entrypoint() {
     );
 
     let recipient = receiver.machine_id();
+    let local = assert_ok(&run(
+        receiver,
+        "message",
+        &["sessions", "--machine", &recipient],
+    ));
+    assert_eq!(local["sessions"].as_array().unwrap().len(), 3);
+    let sessions = assert_ok(&run(
+        sender,
+        "message",
+        &[
+            "sessions",
+            "--machine",
+            &recipient,
+            "--agent",
+            "codex",
+            "--search",
+            "SESSION-B",
+        ],
+    ));
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["machine"], recipient);
+    assert_eq!(sessions["sessions"][0]["agent"], "codex");
+    assert_eq!(sessions["sessions"][0]["to_agent"], "codex/session-b");
+    assert_eq!(sessions["sessions"][0]["idle_since"], 123);
+    assert_eq!(sessions["sessions"][0]["local"], false);
     assert_ok(&run(
         sender,
         "message",
@@ -128,10 +159,17 @@ fn message_inbox_uses_the_common_agent_tell_entrypoint() {
             &recipient,
             "Please review the plan",
             "--to-agent",
-            "codex/session-b",
+            "codex",
+            "--to-session",
+            "session-b",
         ],
     ));
     let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
+    let attempts = inbox["deliveries"][0]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["dir"], serde_json::json!(receiver.repo()));
+    assert_eq!(attempts[0]["agent"], "codex");
+    assert_eq!(attempts[0]["session"], session);
     assert_eq!(
         inbox["deliveries"][0]["attempts"][0]["outcome"]["status"],
         "delivered"
