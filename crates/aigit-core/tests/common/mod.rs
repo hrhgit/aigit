@@ -41,6 +41,18 @@ impl Repo {
             .env("XDG_CONFIG_HOME", self.root.join(".config"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_LOCAL")
+            .env_remove("GIT_CONFIG_COUNT")
+            .args((0..100).flat_map(|i| {
+                [
+                    (format!("GIT_CONFIG_KEY_{i}"), None::<String>),
+                    (format!("GIT_CONFIG_VALUE_{i}"), None::<String>),
+                ]
+            }))
             .args(args)
             .output()
             .unwrap();

@@ -45,6 +45,23 @@ pub fn isolate_test_env(cmd: &mut Command) {
     ] {
         cmd.env_remove(name);
     }
+    // The host can inject Git configuration through a counted environment
+    // block.  Test repositories must not inherit those entries because they
+    // bypass the isolated global config above.
+    for name in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_LOCAL",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(name);
+    }
+    for index in 0..100 {
+        cmd.env_remove(format!("GIT_CONFIG_KEY_{index}"));
+        cmd.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
+    }
 }
 
 /// 测试专用的 `PATH`：把测试自己的程序目录放最前面，后面接继承的 `PATH`，

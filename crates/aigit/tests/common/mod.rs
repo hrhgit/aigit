@@ -113,6 +113,12 @@ impl Lab {
             "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             "GIT_PREFIX",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_LOCAL",
+            "GIT_CONFIG_COUNT",
             "GIT_QUARANTINE_PATH",
             "GIT_NAMESPACE",
             "GIT_SHALLOW_FILE",
@@ -121,6 +127,10 @@ impl Lab {
             "GIT_SUPER_PREFIX",
         ] {
             c.env_remove(k);
+        }
+        for index in 0..100 {
+            c.env_remove(format!("GIT_CONFIG_KEY_{index}"));
+            c.env_remove(format!("GIT_CONFIG_VALUE_{index}"));
         }
         for (k, v) in &self.env {
             c.env(k, v);
