@@ -144,7 +144,6 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
         return failure("path", format!("{given} 不在这个仓库的工作目录里"));
     };
     let data = place.data();
-    let dir = place.root.to_string_lossy();
     let entries = match read_entries(&log_dir(&data), &relative) {
         Ok(entries) => entries,
         Err(e) => return failure("io", format!("读取文件修改记录失败：{e}")),

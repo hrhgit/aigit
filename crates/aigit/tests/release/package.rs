@@ -139,6 +139,7 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         for bin in [
             "aigit",
             "aigit-agent",
+            "aigit-who",
             "aigit-agent-agy",
             "aigit-agent-claude",
             "aigit-agent-codex",
@@ -462,6 +463,7 @@ pub(super) fn assert_default_linux_archive(
     for needle in [
         "/bin/aigit\n",
         "/bin/aigit-agent\n",
+        "/bin/aigit-who\n",
         "/bin/aigit-agent-agy\n",
         "/bin/aigit-agent-claude\n",
         "/bin/aigit-agent-codex\n",
@@ -597,6 +599,7 @@ fn package_script_real_linux_build_and_install() {
         &home,
         &[
             "aigit-agent-agy",
+            "aigit-who",
             "aigit-agent-claude",
             "aigit-agent-codex",
             "aigit-agent-dsh",
