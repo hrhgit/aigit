@@ -21,11 +21,19 @@ fn publish_keeps_committed_mode_when_filemode_detection_is_disabled() {
         private_index.is_file(),
         "the first publish should warm the cache"
     );
+    let state_path = repo.join(".git/aigit-work.json");
+    let old_head = lab.git(&repo, &["rev-parse", "HEAD"]);
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state["index_head"], old_head);
 
     // Record the mode change in Git's index even though this filesystem is
     // configured to ignore chmod-based worktree detection.
     lab.git(&repo, &["update-index", "--chmod=+x", "f.txt"]);
     lab.git(&repo, &["commit", "-qm", "make tracked file executable"]);
+    let new_head = lab.git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(new_head, old_head);
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state["index_head"], old_head);
     assert_eq!(
         lab.git(&repo, &["ls-tree", "HEAD", "f.txt"])
             .split_whitespace()

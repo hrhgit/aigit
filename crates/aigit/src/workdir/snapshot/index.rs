@@ -137,6 +137,10 @@ impl WorkDir {
         let index = temp.tmp_path.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         let head = self.head_opt()?;
+        eprintln!(
+            "snapshot temp index: private=true trust_head={} head={:?}",
+            trust.head, head
+        );
         if let Some(head) = head.as_ref() {
             if trust.head == *head {
                 return Ok((temp, true));
