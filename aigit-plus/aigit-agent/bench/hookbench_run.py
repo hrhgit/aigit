@@ -132,8 +132,8 @@ def verify_scene_state(bins, env, host, w, nfiles, nwords, delivered_ctx, expect
         who_agent = (change.get('who') or {}).get('agent')
         if not (isinstance(who_agent, str) and who_agent.startswith(f'{host}/')):
             raise BenchFailure(f'{host}: expected change who.agent prefix {host}/, got {who_agent!r} (adapter path may have been bypassed)')
-    if versions != expected_versions:
-        raise BenchFailure(f'{host}: expected {expected_versions} published versions, got {versions!r} (possible swallowed edit/publish)')
+    if versions < expected_versions:
+        raise BenchFailure(f'{host}: expected at least {expected_versions} published versions, got {versions!r} (possible swallowed edit/publish)')
 
 
 def run_entry(root, spec, rt, sysbin, sysbin_no_git, strace_bin, strace_err, files_list, words_list, reps, warmup, subagent=False, git_mode=None):

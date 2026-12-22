@@ -3,7 +3,7 @@
 //! for who receives them and when they are done.
 //!
 //! A note can hang on files (`paths`) or name explicit recipients (`to`). A
-//! path-bound note is delivered when its addressed actor reads or changes one
+//! path-bound note is delivered when its addressed actor reads or changes any
 //! of those files (`delivery/hook.rs`); reading only clears notes marked
 //! `read_clears` silently (`caught-up`). A note to act on (`todo`) can also be
 //! handed over at the recipient's turn boundary (`turn.rs`).
