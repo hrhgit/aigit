@@ -249,6 +249,8 @@ pub struct AgentSession {
     pub session: String,
     pub dir: String,
     pub idle_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// 一台机器最近上报的会话列表。
@@ -523,6 +525,7 @@ mod tests {
                 session: "session-a".into(),
                 dir: "/work/a".into(),
                 idle_since: Some(10),
+                title: None,
             }],
             100,
         );
@@ -534,6 +537,7 @@ mod tests {
                 session: "session-b".into(),
                 dir: "/work/b".into(),
                 idle_since: None,
+                title: None,
             }],
             101,
         );

@@ -23,14 +23,28 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
     };
     let failed_hosts: BTreeSet<_> = errors.iter().filter_map(|e| e["agent"].as_str()).collect();
     let mut sessions = BTreeMap::new();
-    for entry in records.into_iter().chain(live(start)) {
+    let mut titles = BTreeMap::new();
+    for entry in records {
+        if let Some(title) = &entry.title {
+            titles.insert((entry.agent.clone(), entry.session.clone()), title.clone());
+        }
+        sessions.insert(key(&entry), entry);
+    }
+    for mut entry in live(start) {
+        entry.title = titles
+            .get(&(entry.agent.clone(), entry.session.clone()))
+            .cloned()
+            .or(entry.title);
         sessions.insert(key(&entry), entry);
     }
     store::update(git, &mut |state| {
         if let Some(previous) = state.sessions.get(machine) {
             for entry in &previous.sessions {
                 if unavailable || failed_hosts.contains(entry.agent.as_str()) {
-                    sessions.entry(key(entry)).or_insert_with(|| entry.clone());
+                    let collected = sessions.entry(key(entry)).or_insert_with(|| entry.clone());
+                    if collected.title.is_none() {
+                        collected.title.clone_from(&entry.title);
+                    }
                 }
             }
         }
@@ -59,6 +73,27 @@ pub fn live(start: &Path) -> Vec<AgentSession> {
     entries(&status["dirs"], |entry| entry["session_ended"].is_null())
 }
 
+/// A title match outranks a match on addressing or directory metadata.
+pub fn search_rank(entry: &AgentSession, machine: &str, query: Option<&str>) -> Option<u8> {
+    let Some(query) = query else {
+        return Some(u8::from(entry.title.is_none()));
+    };
+    if let Some(title) = &entry.title {
+        let title = title.to_lowercase();
+        if title == query {
+            return Some(0);
+        }
+        if title.starts_with(query) {
+            return Some(1);
+        }
+        if title.contains(query) {
+            return Some(2);
+        }
+    }
+    let details = format!("{machine} {}/{} {}", entry.agent, entry.session, entry.dir);
+    details.to_lowercase().contains(query).then_some(3)
+}
+
 fn entries(source: &Value, include: impl Fn(&Value) -> bool) -> Vec<AgentSession> {
     source
         .as_array()
@@ -76,6 +111,11 @@ fn entries(source: &Value, include: impl Fn(&Value) -> bool) -> Vec<AgentSession
                 agent: agent.into(),
                 session: session.into(),
                 dir: dir.into(),
+                title: entry["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned),
                 idle_since: entry["idle_since"]
                     .as_i64()
                     .or_else(|| entry["idle"].as_i64()),

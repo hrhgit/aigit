@@ -1,24 +1,27 @@
 //! Read Claude Code's persisted session metadata.
 //!
 //! Claude stores one JSONL transcript per session under
-//! `<config>/projects/<project-key>`.  This module only reads the bounded
-//! metadata prefix and file timestamps.  It never returns transcript text.
+//! `<config>/projects/<project-key>`. This module reads bounded metadata
+//! windows and file timestamps. It never returns transcript text.
 
 use aigit_host_kit::files::scan_dir_sorted;
 use aigit_plugin_kit::fsutil::normalize_path;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const MAX_HEAD_BYTES: usize = 1024 * 1024;
+const TITLE_WINDOW_BYTES: u64 = 64 * 1024;
 
 /// A session record passed to the multi-machine message provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HistoricalSession {
     pub session: String,
     pub dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub updated_at: i64,
     pub ended_at: Option<i64>,
     pub archived: bool,
@@ -93,6 +96,7 @@ pub fn scan_scopes(
             result.push(HistoricalSession {
                 session: session.to_string(),
                 dir,
+                title: read_title(&path),
                 updated_at,
                 ended_at: (!is_live).then_some(updated_at),
                 archived: !is_live,
@@ -164,6 +168,58 @@ fn read_cwd(path: &Path) -> Option<String> {
     None
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum TitleEntry {
+    #[serde(rename = "custom-title")]
+    Custom {
+        #[serde(rename = "customTitle")]
+        title: String,
+    },
+    #[serde(rename = "ai-title")]
+    Generated {
+        #[serde(rename = "aiTitle")]
+        title: String,
+    },
+    #[serde(rename = "summary")]
+    Summary { summary: String },
+}
+
+fn read_title(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut head = Vec::new();
+    (&mut file)
+        .take(TITLE_WINDOW_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    let mut tail = Vec::new();
+    if size > TITLE_WINDOW_BYTES {
+        // Start one byte before the tail window so a record exactly on the
+        // boundary can be read after discarding the partial first line.
+        file.seek(SeekFrom::Start(size - TITLE_WINDOW_BYTES - 1))
+            .ok()?;
+        file.take(TITLE_WINDOW_BYTES + 1)
+            .read_to_end(&mut tail)
+            .ok()?;
+    }
+    let head_lines = head.split(|&byte| byte == b'\n');
+    let tail_lines = tail.split(|&byte| byte == b'\n').skip(1);
+    let (mut custom, mut generated, mut summary) = (None, None, None);
+    for line in head_lines.chain(tail_lines) {
+        let (slot, title) = match serde_json::from_slice::<TitleEntry>(line) {
+            Ok(TitleEntry::Custom { title }) => (&mut custom, title),
+            Ok(TitleEntry::Generated { title }) => (&mut generated, title),
+            Ok(TitleEntry::Summary { summary: title }) => (&mut summary, title),
+            Err(_) => continue,
+        };
+        if !title.trim().is_empty() {
+            *slot = Some(title);
+        }
+    }
+    custom.or(generated).or(summary)
+}
+
 fn read_live_sessions(path: &Path) -> std::collections::BTreeMap<String, LiveSession> {
     let mut result = std::collections::BTreeMap::new();
     let Ok(files) = scan_dir_sorted(path, false, None, |name, _| name.ends_with(".json")) else {
@@ -214,8 +270,46 @@ mod tests {
         let result = scan(home.path(), Path::new("/srv/aigit")).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].dir, "/srv/aigit");
+        assert!(result[0].title.is_none());
         assert!(result[0].archived);
         assert!(result[0].ended_at.is_some());
+    }
+
+    #[test]
+    fn latest_custom_title_takes_priority_over_generated_title() {
+        let home = tempdir().unwrap();
+        let store = home.path().join("projects/store");
+        fs::create_dir_all(&store).unwrap();
+        let path = store.join("12345678-1234-1234-1234-123456789abc.jsonl");
+        let contents = format!(
+            "{{\"type\":\"user\",\"cwd\":\"/srv/aigit\"}}\n\
+             {{\"type\":\"custom-title\",\"customTitle\":\"Old name\"}}\n\
+             {{\"type\":\"user\",\"message\":\"{}\"}}\n\
+             {{\"type\":\"custom-title\",\"customTitle\":\"Newest name\"}}\n\
+             {{\"type\":\"ai-title\",\"aiTitle\":\"Generated name\"}}\n\
+             {{\"type\":\"summary\",\"summary\":\"Summary\"}}\n",
+            "x".repeat(TITLE_WINDOW_BYTES as usize * 2)
+        );
+        fs::write(path, contents).unwrap();
+        let result = scan(home.path(), Path::new("/srv/aigit")).unwrap();
+        assert_eq!(result[0].title.as_deref(), Some("Newest name"));
+    }
+
+    #[test]
+    fn uses_generated_title_or_saved_summary_when_unnamed() {
+        let home = tempdir().unwrap();
+        let path = home.path().join("session.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"ai-title","aiTitle":"Generated name"}
+{"type":"summary","summary":"Legacy summary"}
+{"type":"user","summary":"user payload"}
+"#,
+        )
+        .unwrap();
+        assert_eq!(read_title(&path).as_deref(), Some("Generated name"));
+        fs::write(&path, r#"{"type":"summary","summary":"Legacy summary"}"#).unwrap();
+        assert_eq!(read_title(&path).as_deref(), Some("Legacy summary"));
     }
 
     #[test]
