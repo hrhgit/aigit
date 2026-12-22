@@ -176,11 +176,17 @@ fn catch_up_lock_busy_reports_behind_and_recovers_without_losing_edits() {
         assert_eq!(gitdir.join("aigit-apply.json").exists(), !follow_cmd);
         if !main_checkout {
             let dirs = lab.quiet(&lab.repo(), &["dirs", "--status"]);
+            let canonical = a.canonicalize().unwrap();
             let row = dirs["dirs"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|d| d["dir"] == a.to_string_lossy().as_ref())
+                .find(|d| {
+                    d["dir"]
+                        .as_str()
+                        .and_then(|path| Path::new(path).canonicalize().ok())
+                        .is_some_and(|path| path == canonical)
+                })
                 .unwrap();
             assert_eq!(row["base"], m0, "{name}: {row}");
         }

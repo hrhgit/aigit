@@ -255,11 +255,17 @@ fn dirs_shows_kernel_title_and_hides_externally_closed_changes() {
     let change = lab.change(&w);
 
     let row_of = |listed: &serde_json::Value| {
+        let canonical = w.canonicalize().unwrap();
         listed["dirs"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| std::path::Path::new(r["dir"].as_str().unwrap_or("")) == w)
+            .find(|r| {
+                r["dir"]
+                    .as_str()
+                    .and_then(|path| std::path::Path::new(path).canonicalize().ok())
+                    .is_some_and(|path| path == canonical)
+            })
             .cloned()
             .unwrap()
     };

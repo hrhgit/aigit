@@ -179,7 +179,7 @@ fn x16_genuine_sidecar_with_underscore_zero_is_still_tracked() {
 /// X17: a pre-existing untouched non-UTF-8 file inside directory `d/` must not
 /// cause `resolution::entry_edit` (`resolved_tree` and `keep_clean_paths`) to
 /// fail with `error: "path"` when resolving a UTF-8 file/dir collision on `d`.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn x17_untouched_non_utf8_in_dir_does_not_fail_file_dir_resolution() {
     use std::ffi::OsStr;

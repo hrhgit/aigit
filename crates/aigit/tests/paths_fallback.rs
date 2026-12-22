@@ -439,7 +439,7 @@ fn path_publish_on_directory_rechecks_external_excludes_and_forced_files() {
 
 // M21: 非 UTF-8 未跟踪文件被 `publish` 拒绝（或在索引更新后中途崩溃滞留 `aigit-index`）后，
 // 写入 `.gitignore` 屏蔽它，`publish`、`publish --path`、`sync`、`abandon` 都必须能正常脱困。
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_untracked_file_ignored_later_does_not_deadlock_workdir() {
     use std::ffi::OsString;

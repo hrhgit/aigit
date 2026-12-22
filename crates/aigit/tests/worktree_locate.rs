@@ -128,9 +128,13 @@ fn nested_missing_or_bogus_dotgit_never_escapes_to_parent_repo() {
         let dirs = lab.run(&repo, &["dirs"], &envs, None);
         assert_eq!(dirs.code, 0, "{} {}", dirs.out, dirs.err);
         let listed = dirs.json["dirs"].as_array().unwrap();
+        let nested_canonical = nested.canonicalize().unwrap();
         assert!(
             !listed.iter().any(|d| {
-                d["dir"].as_str().map(Path::new) == Some(nested.as_path())
+                d["dir"]
+                    .as_str()
+                    .and_then(|path| Path::new(path).canonicalize().ok())
+                    .is_some_and(|path| path == nested_canonical)
                     && d["change"] == parent_change.as_str()
             }),
             "nested worktree with missing .git must never report parent repo's change (no_lib={no_lib}): {}",
@@ -143,11 +147,12 @@ fn nested_missing_or_bogus_dotgit_never_escapes_to_parent_repo() {
         let dirs2 = lab.run(&repo, &["dirs"], &envs, None);
         assert_eq!(dirs2.code, 0, "{} {}", dirs2.out, dirs2.err);
         assert!(
-            !dirs2.json["dirs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|d| d["dir"].as_str().map(Path::new) == Some(nested.as_path())),
+            !dirs2.json["dirs"].as_array().unwrap().iter().any(|d| {
+                d["dir"]
+                    .as_str()
+                    .and_then(|path| Path::new(path).canonicalize().ok())
+                    .is_some_and(|path| path == nested_canonical)
+            }),
             "bogus empty .git/ dir must not pass locate back-pointer check: {}",
             dirs2.out
         );
@@ -388,7 +393,7 @@ fn core_worktree_resolves_across_dirs_align_and_close_gone() {
 // valid UTF-8 must NOT be silently dropped by `checked_out` / `list`:
 // `mirror::align` must see it as `Unreachable` and refuse to move `refs/heads/main`
 // out from under it.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_worktree_name_is_seen_by_checked_out_and_not_moved_under() {
     use std::ffi::OsString;

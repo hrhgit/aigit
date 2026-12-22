@@ -412,8 +412,14 @@ fn the_work_directories_are_listed_with_what_is_done_in_them() {
     assert!(!change.is_empty());
     let all = lab.ok(&lab.repo(), &["dirs"]);
     let row = |dir: &Path| {
+        let canonical = dir.canonicalize().unwrap();
         let rows = all["dirs"].as_array().cloned().unwrap_or_default();
-        let same = |row: &Value| row["dir"].as_str().is_some_and(|at| Path::new(at) == dir);
+        let same = |row: &Value| {
+            row["dir"]
+                .as_str()
+                .and_then(|at| Path::new(at).canonicalize().ok())
+                .is_some_and(|at| at == canonical)
+        };
         rows.into_iter().find(same).unwrap_or(Value::Null)
     };
     assert_eq!(row(&a)["change"], change, "{all}");

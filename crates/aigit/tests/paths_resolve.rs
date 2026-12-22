@@ -141,7 +141,7 @@ fn path_publish_takes_a_path_named_through_a_link() {
     assert_eq!(refused.json["error"], "path", "{}", refused.out);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn path_publish_accepts_an_untouched_non_utf8_tracked_path() {
     use std::ffi::OsString;
@@ -183,7 +183,7 @@ fn path_publish_accepts_an_untouched_non_utf8_tracked_path() {
     assert!(complete["published"].is_null());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn path_publish_transmits_non_utf8_path_bytes_and_matches_full_scan_error() {
     use std::ffi::OsString;

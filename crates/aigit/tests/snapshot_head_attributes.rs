@@ -41,11 +41,13 @@ fn publish_keeps_committed_mode_when_filemode_detection_is_disabled() {
         Some("100755")
     );
 
-    let result = lab.quiet(&repo, &["publish"]);
+    let run = lab.run(&repo, &["publish"], &[], None);
+    let result = run.json;
 
     assert!(
         result["published"].is_null(),
-        "an unchanged worktree must not publish the stale cached mode: {result}"
+        "an unchanged worktree must not publish the stale cached mode: {result}, stderr={}",
+        run.err
     );
     assert_eq!(
         lab.git(&repo, &["ls-tree", "HEAD", "f.txt"])

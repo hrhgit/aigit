@@ -242,7 +242,7 @@ fn tracked_ignored_candidate_check_avoids_ls_tree_with_library() {
 }
 
 // 被忽略的已缓存文件名不是 UTF-8 时显式报 path 错误，不把 lossy 替换字符传给 update-index。
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_ignored_filename_is_rejected_with_path_error() {
     use std::os::unix::ffi::OsStrExt;

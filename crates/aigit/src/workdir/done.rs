@@ -109,15 +109,22 @@ pub(crate) fn reached_main(
     if wd.state.change.is_none() || center.git.ref_commit(MAIN)?.as_deref() != Some(main) {
         return Ok(None);
     }
-    let owned_tree;
-    let tree = match tree {
-        Some(t) => t,
-        None => {
-            owned_tree = wd.peek_tree(center)?;
-            &owned_tree
-        }
+    let staged = if tree.is_none() {
+        Some(wd.stage_snapshot(center)?)
+    } else {
+        None
+    };
+    let tree = match (tree, staged.as_ref()) {
+        (Some(tree), _) => tree,
+        (None, Some(staged)) => staged.tree(),
+        (None, None) => unreachable!(),
     };
     let ended = end_if_done(center, wd, tree, main)?;
+    if ended.is_some()
+        && let Some(staged) = staged
+    {
+        staged.commit(wd)?;
+    }
     if let Some(ref closed) = ended {
         wd.closed_change = Some((closed.change.clone(), closed.reason.clone()));
     }
@@ -185,8 +192,12 @@ pub(crate) fn close_if_done_at_main(
     {
         return Ok(None);
     }
-    let tree = wd.peek_tree(center)?;
-    reached_main(center, wd, Some(&tree), main, true)
+    let staged = wd.stage_snapshot(center)?;
+    let ended = reached_main(center, wd, Some(staged.tree()), main, true)?;
+    if ended.is_some() {
+        staged.commit(wd)?;
+    }
+    Ok(ended)
 }
 
 /// Close any live tracked worktree's open change whose HEAD is already on

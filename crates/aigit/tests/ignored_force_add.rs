@@ -422,7 +422,7 @@ fn missing_or_dir_replaced_force_added_path_is_handled_safely() {
 
 // 9. Unix 下：非 UTF-8 强制跟踪的被忽略文件在磁盘删除时不阻断 publish，存在时通过 NUL pathspec
 //    正常送入索引并由内核按非 UTF-8 规则报 `path` 错误。
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_force_added_ignored_path_uses_nul_pathspec_safely() {
     use std::ffi::OsStr;

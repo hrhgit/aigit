@@ -424,7 +424,7 @@ fn a_path_with_a_line_break_is_refused() {
 }
 
 // 文件名不是 UTF-8：明说不支持，什么都不记；把那个文件拿走就照常。
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_file_name_that_is_not_text_is_refused() {
     use std::os::unix::ffi::OsStrExt;

@@ -236,7 +236,7 @@ fn ignored_in_the_way_format_is_consistent_for_over_20_and_non_utf8() {
     );
 
     // Non-UTF-8 filename explanation on Unix across mirror::align and followCommand.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;

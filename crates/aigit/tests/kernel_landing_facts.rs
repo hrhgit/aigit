@@ -226,7 +226,8 @@ fn dirs_status_and_latest_queue_return_batch_state_in_one_read() {
     assert_eq!(dirs["main"].as_str(), Some(main1.as_str()));
     let list = dirs["dirs"].as_array().unwrap();
     let find = |p: &std::path::Path| -> &Value {
-        let s = p.to_string_lossy();
+        let canonical = p.canonicalize().unwrap();
+        let s = canonical.to_string_lossy();
         list.iter()
             .find(|d| d["dir"].as_str() == Some(s.as_ref()))
             .unwrap_or_else(|| panic!("missing dir {s} in {dirs}"))

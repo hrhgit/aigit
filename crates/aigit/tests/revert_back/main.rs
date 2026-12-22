@@ -69,11 +69,17 @@ fn case1_idle_author_follows_like_every_other_directory() {
     assert_eq!(rev["files"], json!(["f.txt"]));
     assert!(!rev["title"].as_str().unwrap().is_empty());
     let dirs = lab.quiet(&author, &["dirs", "--status"]);
+    let author_canonical = author.canonicalize().unwrap();
     let dir = dirs["dirs"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["dir"] == author.to_str().unwrap())
+        .find(|d| {
+            d["dir"]
+                .as_str()
+                .and_then(|path| std::path::Path::new(path).canonicalize().ok())
+                .is_some_and(|path| path == author_canonical)
+        })
         .unwrap();
     assert_eq!(dir["reverted"], st["reverted"]);
     assert!(dir["change"].is_null());

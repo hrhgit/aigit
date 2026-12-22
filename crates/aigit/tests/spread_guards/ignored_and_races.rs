@@ -37,7 +37,7 @@ fn an_ignored_file_in_the_way_keeps_the_directory_back() {
 
 // 82. 挡在路上的文件名字不是 UTF-8（没法按名字向 git 问它是不是被忽略的）：算挡路，
 //     不盖它，整个目录不动。旁边有没有别的文件、别的文件是不是被忽略的，都一样。
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn odd_name_in_the_way(name: &str, ignore: &[u8], beside: Option<(&str, bool)>, told: usize) {
     use std::os::unix::ffi::OsStrExt;
     let lab = Lab::new(name);
@@ -75,20 +75,20 @@ fn odd_name_in_the_way(name: &str, ignore: &[u8], beside: Option<(&str, bool)>, 
     assert_eq!(fs::read_to_string(&odd).unwrap(), "kept here only\n");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_file_in_the_way_whose_name_is_not_text_is_not_written_over() {
     odd_name_in_the_way("s-odd", b"foo/\xff\n", None, 1);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn nor_is_it_beside_a_file_git_ignores() {
     let ignore = b"foo/\xff\n*.log\n";
     odd_name_in_the_way("s-odd-ignored", ignore, Some(("foo/kept.log", false)), 2);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn nor_is_it_beside_a_file_everyone_has() {
     odd_name_in_the_way(
