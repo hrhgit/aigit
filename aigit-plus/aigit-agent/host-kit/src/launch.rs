@@ -1,5 +1,6 @@
 //! The adapter plans the native command. The caller runs it in the terminal.
 
+use aigit_plugin_kit::platform;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -37,6 +38,30 @@ pub struct LaunchFrame {
     pub id: String,
     #[serde(flatten)]
     pub request: LaunchRequest,
+}
+
+/// Resolve a native CLI for a launch plan. On Windows use its executable
+/// directly so the argument list does not go through a batch launcher.
+pub fn native_program(name: &str) -> Result<String, LaunchError> {
+    let executable = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    platform::on_path(&executable)
+        .filter(|path| {
+            !cfg!(windows)
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        })
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or_else(|| {
+            LaunchError::new(
+                "host_program_unavailable",
+                format!("在 PATH 上找不到可直接运行的 {executable}"),
+            )
+        })
 }
 
 /// Recognize a canonical UUID so a native resume argument cannot become a title.

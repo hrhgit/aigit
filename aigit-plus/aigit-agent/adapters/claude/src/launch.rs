@@ -1,29 +1,12 @@
 //! Plans a foreground Claude Code invocation without starting a session.
 
-use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest, is_session_uuid};
-use aigit_plugin_kit::platform;
+use aigit_host_kit::launch::{
+    LaunchError, LaunchPlan, LaunchRequest, is_session_uuid, native_program,
+};
 
 pub(super) fn launch(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
     let args = args(request)?;
-    let executable = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
-    let program = platform::on_path(executable)
-        .filter(|path| {
-            !cfg!(windows)
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        })
-        .and_then(|path| path.into_os_string().into_string().ok())
-        .ok_or_else(|| {
-            LaunchError::new(
-                "host_program_unavailable",
-                format!("在 PATH 上找不到可直接运行的 {executable}"),
-            )
-        })?;
+    let program = native_program("claude")?;
     Ok(LaunchPlan { program, args })
 }
 
