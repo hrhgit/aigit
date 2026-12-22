@@ -83,7 +83,7 @@ def verify_subagent_result(host, kind, res, allow_context=False, assert_context_
     if kind == 'sub_stop':
         if expect_block:
             if not out:
-                raise BenchFailure(f'{ctx}: expected block reply for handed-off todo, got empty stdout')
+                raise BenchFailure(f'{ctx}: expected block reply for explicitly addressed todo, got empty stdout')
             obj = parse_json_obj(out, ctx)
             reason = obj.get('reason')
             if obj.get('decision') != 'block' or not isinstance(reason, str) or not reason.strip():
@@ -126,34 +126,71 @@ def _read_subagent_status(aigit_bin, w, env, host):
     return held_by_key
 
 
-def _verify_handoff(
-    aigit_bin, w, env, host, file_path, invoke_sub,
-    agent_id, key, text, expected_owner, *, edit_kind,
-):
-    append_text(file_path, f'{key}-edit\n')
-    invoke_sub(edit_kind, agent_id, allow_ctx=True)
-    run(
-        [aigit_bin, '-C', w, 'agent', 'tell', '--key', key,
-         '--todo', '--path', 'src/m0.txt', '--text', text],
+def _read_session_agents(w, env, host):
+    common = run(
+        ['git', '-C', w, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
         w, env,
-    )
-    invoke_sub('sub_stop', agent_id, allow_ctx=False, stop_hook_active=True)
-    held_by_key = _read_subagent_status(aigit_bin, w, env, host)
-    item = held_by_key.get(key)
-    if item is None or item.get('todo') is not True:
-        raise BenchFailure(f'{host}/subagent parity ({agent_id}): expected handoff todo {key!r}, got {item!r}')
-    if item.get('sent') is not False:
-        raise BenchFailure(f'{host}/subagent parity ({agent_id}): handoff todo {key!r} unexpectedly sent: {item!r}')
-    owner = item.get('owner')
-    if owner != expected_owner:
+    ).stdout.strip()
+    dirs_path = os.path.join(common, 'aigit', 'agent', 'dirs')
+    w_real = os.path.realpath(w)
+    if os.path.isdir(dirs_path):
+        for name in os.listdir(dirs_path):
+            if not name.endswith('.json') or name.endswith('.seen.json'):
+                continue
+            with open(os.path.join(dirs_path, name), encoding='utf-8') as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and os.path.realpath(data.get('dir', '')) == w_real:
+                agents = (data.get('session') or {}).get('agents')
+                return agents if isinstance(agents, dict) else {}
+    raise BenchFailure(f'{host}/subagent parity: state file missing under {dirs_path}')
+
+
+def _assert_lineage_entry(agents, host, agent_id, expected_parent):
+    entry = agents.get(agent_id)
+    if not isinstance(entry, dict):
+        raise BenchFailure(f'{host}/subagent parity ({agent_id}): lineage mismatch, missing from session.agents')
+    parent = entry.get('parent')
+    unknown = bool(entry.get('lineage_unknown', False))
+    if parent != expected_parent or unknown:
         raise BenchFailure(
             f'{host}/subagent parity ({agent_id}): lineage mismatch, '
-            f'expected handoff owner={expected_owner!r}, got owner={owner!r}'
+            f'expected parent={expected_parent!r} unknown=False, got parent={parent!r} unknown={unknown!r}'
         )
 
 
+def _assert_explicit_to(held_by_key, host, agent_id, key, label):
+    item = held_by_key.get(key)
+    if item is None or item.get('todo') is not True:
+        raise BenchFailure(f'{host}/subagent parity ({agent_id}): expected todo {key!r} ({label}), got {item!r}')
+    if item.get('sent') is not False:
+        raise BenchFailure(f'{host}/subagent parity ({agent_id}): todo {key!r} unexpectedly sent ({label}): {item!r}')
+    expected_to = {'mode': 'ids', 'ids': [agent_id]}
+    if item.get('to') != expected_to:
+        raise BenchFailure(
+            f'{host}/subagent parity ({agent_id}): {label} expected to={expected_to!r}, got to={item.get("to")!r}'
+        )
+    if 'owner' in item:
+        raise BenchFailure(f'{host}/subagent parity ({agent_id}): unexpected legacy owner field: {item!r}')
+
+
+def _verify_retained_to(
+    aigit_bin, w, env, host, file_path, invoke_sub,
+    agent_id, key, text, expected_parent, *, edit_kind,
+):
+    append_text(file_path, f'{key}-edit\n')
+    invoke_sub(edit_kind, agent_id, allow_ctx=True)
+    _assert_lineage_entry(_read_session_agents(w, env, host), host, agent_id, expected_parent)
+    run(
+        [aigit_bin, '-C', w, 'agent', 'tell', '--key', key,
+         '--to', agent_id, '--todo', '--path', 'src/m0.txt', '--text', text],
+        w, env,
+    )
+    invoke_sub('sub_stop', agent_id, allow_ctx=False, stop_hook_active=True)
+    _assert_explicit_to(_read_subagent_status(aigit_bin, w, env, host), host, agent_id, key, 'after stop')
+
+
 def verify_subagent_lineage_parity(bins, env, host, w, file_path, invoke_sub, reps):
-    """Prove both built-in and external paths resolve nested lineage and parent handoff identically."""
+    """Verify real `session.agents` lineage facts and explicit `--to` retention identically."""
     aigit_bin = os.path.join(bins, exe_name('aigit'))
     child_checks = [
         # Reuses cached parent recorded during counted `sub_post_edit_first` without re-querying.
@@ -163,48 +200,54 @@ def verify_subagent_lineage_parity(bins, env, host, w, file_path, invoke_sub, re
     ]
 
     for agent_id, key, text, edit_kind in child_checks:
-        _verify_handoff(
+        _verify_retained_to(
             aigit_bin, w, env, host, file_path, invoke_sub,
             agent_id, key, text, 'sub-root', edit_kind=edit_kind,
         )
 
-    # Unrelated sibling (`sub-hot`, also under `sub-root`) must not receive `sub-root`'s handed-off todos.
-    invoke_sub('sub_stop', 'sub-hot', allow_ctx=False, stop_hook_active=False)
-    held_after_sib = _read_subagent_status(aigit_bin, w, env, host)
-    for agent_id, key, _, _ in child_checks:
-        item = held_after_sib.get(key)
-        if item is None or item.get('owner') != 'sub-root':
-            raise BenchFailure(
-                f'{host}/subagent parity ({agent_id}): sibling stop disturbed handed-off todo {key!r}: {item!r}'
-            )
-
-    # Real parent (`sub-root`) must receive all handed-off todos in its SubagentStop reply and settle them.
-    _, reason = invoke_sub('sub_stop', 'sub-root', allow_ctx=False, stop_hook_active=False, expect_block=True)
-    for agent_id, _, text, _ in child_checks:
-        if text not in reason:
-            raise BenchFailure(
-                f'{host}/subagent parity ({agent_id}): parent sub-root SubagentStop reply missing {text!r}: {reason[:240]!r}'
-            )
-    held_after_parent = _read_subagent_status(aigit_bin, w, env, host)
-    for agent_id, key, _, _ in child_checks:
-        if key in held_after_parent:
-            raise BenchFailure(
-                f'{host}/subagent parity ({agent_id}): todo {key!r} still held after parent sub-root reply: {held_after_parent[key]!r}'
-            )
-
-    # Depth-1 peer (`parentAgentId=""`, `spawnDepth=1`) must hand off to main `""` (catches hardcoded non-root parent).
-    _verify_handoff(
+    # Depth-1 peer (`parentAgentId=""`, `spawnDepth=1`) must record parent="" (catches hardcoded non-root parent).
+    _verify_retained_to(
         aigit_bin, w, env, host, file_path, invoke_sub,
         'sub-peer', 'bench-sub-peer-handoff', 'root peer lineage check', '', edit_kind='sub_post_edit_first',
     )
 
+    all_checks = [*child_checks, ('sub-peer', 'bench-sub-peer-handoff', 'root peer lineage check', 'sub_post_edit_first')]
+
+    # Neither sibling (`sub-hot`) nor parent (`sub-root`) may receive any child's explicit `--to` todo.
+    invoke_sub('sub_stop', 'sub-hot', allow_ctx=False, stop_hook_active=False)
+    invoke_sub('sub_stop', 'sub-root', allow_ctx=False, stop_hook_active=False)
+    held_after_others = _read_subagent_status(aigit_bin, w, env, host)
+    for agent_id, key, _, _ in all_checks:
+        _assert_explicit_to(held_after_others, host, agent_id, key, 'after sibling and parent stop')
+
+    # Each original explicit address still receives only its own todo once and settles it.
+    for agent_id, key, text, _ in all_checks:
+        _, reason = invoke_sub('sub_stop', agent_id, allow_ctx=False, stop_hook_active=False, expect_block=True)
+        if text not in reason:
+            raise BenchFailure(
+                f'{host}/subagent parity ({agent_id}): SubagentStop reply missing {text!r}: {reason[:240]!r}'
+            )
+        for other_id, _, other_text, _ in all_checks:
+            if other_id != agent_id and other_text in reason:
+                raise BenchFailure(
+                    f'{host}/subagent parity ({agent_id}): received foreign todo {other_text!r}: {reason[:240]!r}'
+                )
+        held_after = _read_subagent_status(aigit_bin, w, env, host)
+        if key in held_after:
+            raise BenchFailure(
+                f'{host}/subagent parity ({agent_id}): todo {key!r} still held after own reply: {held_after[key]!r}'
+            )
+
     return {
         'ok': True,
-        'handoff_owner': 'sub-root',
-        'root_handoff_owner': '',
+        'parents': {
+            **{agent_id: 'sub-root' for agent_id, _, _, _ in child_checks},
+            'sub-peer': '',
+        },
         'checked_agents': [agent_id for agent_id, _, _, _ in child_checks],
-        'parent_received_handoff': True,
-        'verified_via': 'agent_status_held_owner_and_parent_stop_reply',
+        'retained_explicit_to': True,
+        'parent_did_not_receive_child_todo': True,
+        'verified_via': 'session_agents_lineage_and_explicit_to_status_and_stop_reply',
     }
 
 

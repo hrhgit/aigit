@@ -83,7 +83,7 @@ def _normalize_held(entry: dict) -> list[dict]:
             "text": raw.get("text"),
             "reason": raw.get("reason"),
             "from": raw.get("from"),
-            "owner": raw.get("owner"),
+            "to": raw.get("to"),
             "sent": raw.get("sent"),
             "wake_unconfirmed": raw.get("wake_unconfirmed"),
         })
@@ -148,8 +148,10 @@ class HostSide:
             self.repo, self.env,
         )
 
-    def tell_todo(self, key: str, text: str, paths: list[str] | None = None) -> None:
+    def tell_todo(self, key: str, text: str, paths: list[str] | None = None, to: list[str] | None = None) -> None:
         args = [self.aigit, "-C", str(self.wt), "agent", "tell", "--key", key, "--todo"]
+        for recipient in to or ():
+            args.extend(["--to", recipient])
         for path in paths or ():
             args.extend(["--path", path])
         args.extend(["--text", text])
@@ -474,7 +476,7 @@ def run_mode(bin_dir: Path, adapter: Path, root: Path, git_mode: str, lineage: b
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Bundled `claude` vs sample `claude-code` parity replay")
     ap.add_argument("--bin-dir", required=True, help="Directory with prebuilt " + ", ".join(REQUIRED_BINS))
-    ap.add_argument("--lineage", action="store_true", help="Also replay the standalone adapter's three-level handoffs and missing evidence")
+    ap.add_argument("--lineage", action="store_true", help="Also replay the standalone adapter's lineage registration, explicit recipient routing, and missing evidence")
     ap.add_argument(
         "--adapter",
         help="Path to standalone adapter executable to test as `claude-code` (default: copy Python sample bundle)",

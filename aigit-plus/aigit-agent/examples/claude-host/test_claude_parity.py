@@ -136,12 +136,15 @@ class ClaudeParityUnitTests(unittest.TestCase):
     def test_normalization_and_stdout_parsing(self):
         raw_entry = {
             "held": [
-                {"dir": "/tmp/a", "since": 123, "key": "k2", "todo": True, "paths": [], "text": "t2", "reason": "waiting", "from": "user", "owner": "", "sent": False, "wake_unconfirmed": False},
-                {"dir": "/tmp/b", "since": 999, "key": "k1", "todo": True, "paths": ["src/a.txt"], "text": "t1", "reason": "waiting", "from": "user", "owner": "", "sent": False, "wake_unconfirmed": False},
+                {"dir": "/tmp/a", "since": 123, "key": "k2", "todo": True, "paths": [], "text": "t2", "reason": "waiting", "from": "user", "to": {"mode": "accessor"}, "sent": False, "wake_unconfirmed": False},
+                {"dir": "/tmp/b", "since": 999, "key": "k1", "todo": True, "paths": ["src/a.txt"], "text": "t1", "reason": "waiting", "from": "user", "to": {"mode": "ids", "ids": ["sub-1"]}, "sent": False, "wake_unconfirmed": False},
             ]
         }
         norm = sp._normalize_held(raw_entry)
         self.assertEqual([h["key"] for h in norm], ["k1", "k2"])
+        self.assertEqual(norm[0]["to"], {"mode": "ids", "ids": ["sub-1"]})
+        self.assertEqual(norm[1]["to"], {"mode": "accessor"})
+        self.assertNotIn("owner", norm[0])
         self.assertNotIn("dir", norm[0])
         self.assertNotIn("since", norm[0])
 

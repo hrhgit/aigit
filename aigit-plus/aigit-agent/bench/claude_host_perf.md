@@ -24,7 +24,7 @@
 | 子任务（命中缓存） | `sub_post_edit_cached` | 已登记 `agent_id`（`sub-hot`）的后续 `PostToolUse`（`Edit`） | 两条路径均命中 `session.agents` 缓存，跳过 `lineage` 补查与额外登记核对 |
 | 子任务收尾 | `sub_stop` | 对应 `agent_id` 的 `SubagentStop`（`stop_hook_active=false`, `background_tasks=[]`） | 结束该子任务，核对空输出与进程开销 |
 
-每个 `(files, words)` 场景在计时结束后运行 `subagent_parity_check`。在进程计数、最后一轮计时和新建的子任务上分别挂待办。子任务收尾后核对 `held.owner` 指向直接上级，兄弟任务收尾时待办仍在，上级的 `SubagentStop` 必须实际收到三条待办并结清。另测直属子任务交回主会话。Git 进程数保留作开销指标，两次计数相同也可以通过。
+每个 `(files, words)` 场景在计时结束后运行 `subagent_parity_check`。直接读取隔离仓库的 `session.agents` 核对 `sub-count-first`、最后一轮计时子任务、`sub-handoff` 的 `parent` 为 `sub-root` 且直属子任务 `sub-peer` 的 `parent` 为 `""`（均 `lineage_unknown == false`）。同时用 `tell --to <id>` 在各子任务上挂待办，子任务收尾后核对 `held[].to` 仍为原地址（无旧 `owner` 字段），兄弟和上级 `sub-root` 收尾均不会收到子任务待办，最后由原地址各自收到一次并结清。Git 进程数保留作开销指标，两次计数相同也可以通过。
 
 ## 运行命令
 

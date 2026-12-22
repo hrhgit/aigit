@@ -98,7 +98,7 @@ if FAULT == "skip_main_rep_publish" and hook_name == "PostToolUse" and payload.g
             sys.exit(0)
 
 if FAULT == "drop_first_lineage_only" and hook_name == "PostToolUse" and payload.get("agent_id") == "sub-count-first":
-    # Even if an extra git process runs, skipping lineage lookup on sub-count-first must fail real handoff.
+    # Even if an extra git process runs, skipping lineage lookup on sub-count-first must fail session.agents check.
     subprocess.run(["git", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     orig_build = h.build_hook_request
     def patched_build_first(hn, pl):
@@ -144,7 +144,7 @@ if FAULT == "fake_delivery_no_ack" and hook_name == "PostToolUse":
     h.build_hook_request = patched_no_ack
 
 if FAULT == "drop_lineage":
-    # Still runs lookup handshake, but returns null lineage so handoff falls back to root instead of sub-root.
+    # Still runs lookup handshake, but returns null lineage so session.agents records unknown instead of sub-root.
     from claude_host import lineage
     lineage.resolve_claude_lineage = lambda _pl: None
 
@@ -399,9 +399,10 @@ class HookbenchTests(unittest.TestCase):
                 row['sub_post_edit_cached']['procs']['git'],
             )
         parity = row['subagent_parity_check']
-        self.assertEqual(parity['handoff_owner'], 'sub-root')
-        self.assertEqual(parity['root_handoff_owner'], '')
-        self.assertTrue(parity['parent_received_handoff'])
+        self.assertEqual(parity['parents']['sub-count-first'], 'sub-root')
+        self.assertEqual(parity['parents']['sub-peer'], '')
+        self.assertTrue(parity['retained_explicit_to'])
+        self.assertTrue(parity['parent_did_not_receive_child_todo'])
         self.assertIn('sub-count-first', parity['checked_agents'])
 
     def test_short_circuit_unexpected_child_process_fails(self):
@@ -511,9 +512,10 @@ class HookbenchTests(unittest.TestCase):
             for row, brow, drow in zip(m['rows'], m['compare']['rows'], m['compare']['delta']):
                 for side_row in (row, brow):
                     parity = side_row['subagent_parity_check']
-                    self.assertEqual(parity['handoff_owner'], 'sub-root')
-                    self.assertEqual(parity['root_handoff_owner'], '')
-                    self.assertTrue(parity['parent_received_handoff'])
+                    self.assertEqual(parity['parents']['sub-count-first'], 'sub-root')
+                    self.assertEqual(parity['parents']['sub-peer'], '')
+                    self.assertTrue(parity['retained_explicit_to'])
+                    self.assertTrue(parity['parent_did_not_receive_child_todo'])
                     self.assertEqual(parity['checked_agents'], ['sub-count-first', 'sub-rep-1', 'sub-handoff'])
                 for k in ALL_METRICS:
                     self.assertEqual(row[k]['samples'], 4)
