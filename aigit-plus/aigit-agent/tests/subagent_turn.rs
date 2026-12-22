@@ -250,7 +250,7 @@ fn failed_subagent_hands_todo_up_without_due_interruption_to_superior() {
     assert!(body.get("decision").is_none(), "{body}");
     let held_a = undelivered(&scene, "a");
     assert_eq!(held_a.len(), 1, "{held_a:?}");
-    assert_eq!(held_a[0]["owner"], "", "{held_a:?}");
+    assert_eq!(held_a[0]["to"]["mode"], "accessor", "{held_a:?}");
 
     let main_pre = json!({
         "hookEventName": "PreInvocation",
@@ -334,5 +334,5 @@ fn subagent_with_active_background_work_stays_open_across_dsh_and_claude() {
     bg_sub_stop["background_tasks"] = json!([{"id": "task-1"}]);
     let bg_sub_stop = scene.sent_by(bg_sub_stop, sub_b);
     assert!(scene.hook(&bg_sub_stop).is_null());
-    assert_eq!(undelivered(&scene, "b")[0]["owner"], "sb-1");
+    assert_eq!(undelivered(&scene, "b")[0]["to"]["mode"], "accessor");
 }

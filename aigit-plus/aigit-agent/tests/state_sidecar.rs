@@ -145,7 +145,7 @@ fn stale_sidecar_from_prior_session_does_not_pollute_new_session() {
         .into_iter()
         .find(|w| w["key"] == "k2")
         .expect("k2 undelivered");
-    assert_ne!(k2["owner"].as_str(), Some("sub1"), "{k2}");
+    assert_eq!(k2["to"]["mode"], "accessor", "{k2}");
 
     scene.edit("a", "s2", "g.txt", "v1\n");
     let s2_old = fs::read(&sidecar_path).expect("s2 sidecar exists");
@@ -212,7 +212,7 @@ fn recovered_state_ignores_orphan_sidecar_and_switch_session_ends_subagents() {
     );
     let st = scene.agent_status("a");
     assert_eq!(st["recovered"], true, "{st}");
-    assert!(st["held"][0]["owner"].is_null());
+    assert_eq!(st["held"][0]["to"]["mode"], "accessor");
     assert!(!sidecar_path.exists());
 
     let scene2 = Scene::new("switch-ends-sub", &["a"]);
@@ -239,9 +239,9 @@ fn recovered_state_ignores_orphan_sidecar_and_switch_session_ends_subagents() {
             "must reach s2",
         ],
     );
-    assert_eq!(undelivered(&scene2, "a")[0]["owner"], "sub-orphan");
+    assert_eq!(undelivered(&scene2, "a")[0]["to"]["mode"], "accessor");
     scene2.session_start("a", "s2");
-    assert_eq!(undelivered(&scene2, "a")[0]["owner"], "");
+    assert_eq!(undelivered(&scene2, "a")[0]["to"]["mode"], "accessor");
 }
 
 #[test]

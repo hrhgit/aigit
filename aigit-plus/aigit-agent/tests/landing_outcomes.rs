@@ -210,10 +210,7 @@ fn rejected_detail_paths_narrow_land_failed_to_blamed_files() {
         json!(["g.txt"]),
         "detail.paths must narrow land-failed to blamed g.txt only: {lf}"
     );
-    assert_eq!(
-        lf["owner"], "sub-g",
-        "blamed g.txt must attribute ownership to sub-g, not main who edited f.txt: {lf}"
-    );
+    assert_eq!(lf["to"]["mode"], "accessor", "{lf}");
 }
 
 /// Environment fault classification uses `detail.infra` only — spoofed Chinese

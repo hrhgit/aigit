@@ -400,7 +400,7 @@ fn write_legacy_format_fixture(path: &std::path::Path, format: u32) -> Vec<u8> {
         st["inbox"]["notes"] = json!([
             {
                 "key": "main-conflict", "from": "aigit-agent", "todo": true,
-                "paths": ["f.txt"], "owner": "", "text": "主干冲突",
+                "paths": ["f.txt"], "text": "主干冲突",
                 "since": 100, "said": 120, "keep": true, "blocked": 3
             },
             {

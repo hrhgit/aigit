@@ -1,8 +1,5 @@
-//! Subagents are agents of their own (docs/plus/agent/subagents.md):
-//! a note belongs to the agent that changed its files; that agent or one
-//! above it hears it. A subagent that ends with todos unsaid is kept going
-//! once if the host can, else its todos go to its superior; its notes are
-//! dropped.
+//! Parent and sibling metadata do not route notes. Explicit addresses are
+//! stored on each note, and the default accessor route follows file access.
 
 mod common;
 
@@ -26,7 +23,16 @@ fn tell(scene: &Scene, args: &[&str]) {
     tell_dir(scene, "a", args);
 }
 
-const NOTE: &[&str] = &["--key", "n", "--path", "g.txt", "--text", "aigit-x：注意 g"];
+const NOTE: &[&str] = &[
+    "--key",
+    "n",
+    "--to",
+    "one",
+    "--path",
+    "g.txt",
+    "--text",
+    "aigit-x：注意 g",
+];
 const TODO: &[&str] = &[
     "--key",
     "t",
@@ -44,13 +50,13 @@ fn worked(scene: &Scene, sub: Sub) {
 }
 
 #[test]
-fn a_subagents_word_is_not_told_to_another_agent() {
+fn an_explicitly_addressed_note_is_not_sent_to_other_agents() {
     let scene = Scene::new("sub-own", &["a"]);
     scene.session_start("a", "s1");
     worked(&scene, ONE);
     tell(&scene, NOTE);
-    assert_eq!(undelivered(&scene, "a")[0]["owner"], "one");
-    // Another subagent, or one below it, changing the file: not told.
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["one"]));
+    // Other addresses do not receive the note, regardless of parentage.
     assert!(Scene::said(&scene.sub_edit("a", "s1", TWO, "g.txt", "two\n")).is_empty());
     assert!(Scene::said(&scene.sub_edit("a", "s1", CHILD, "g.txt", "c\n")).is_empty());
     // The subagent itself is.
@@ -59,16 +65,16 @@ fn a_subagents_word_is_not_told_to_another_agent() {
 }
 
 #[test]
-fn an_agent_above_hears_when_it_changes_the_file() {
+fn an_explicit_address_is_not_changed_by_parentage() {
     let scene = Scene::new("sub-above", &["a"]);
     worked(&scene, CHILD);
-    // `child` is seen under `one`; `one` is seen under the main agent.
+    // The note is addressed to `one`, even though `child` wrote the file.
     scene.sub_read("a", "s1", ONE, "f.txt");
     tell(&scene, NOTE);
-    assert_eq!(undelivered(&scene, "a")[0]["owner"], "child");
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["one"]));
     let said = Scene::said(&scene.sub_edit("a", "s1", ONE, "g.txt", "one\n"));
     assert_eq!(said, "（aigit 转交）aigit-x：注意 g");
-    // The main agent is above everyone.
+    // With the default accessor address, the actor touching the file receives it.
     tell(
         &scene,
         &["--key", "m", "--path", "g.txt", "--text", "aigit-x：又一条"],
@@ -107,7 +113,7 @@ fn a_subagent_already_kept_going_hands_todos_up_and_drops_notes() {
     let left = undelivered(&scene, "a");
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!(left[0]["key"], "t");
-    assert_eq!(left[0]["owner"], "one", "its superior");
+    assert_eq!(left[0]["to"]["mode"], "accessor", "default address");
     // The superior ends: kept going for it.
     let said = Scene::said(&scene.sub_stop("a", "s1", ONE, false));
     assert_eq!(said, "aigit 转交：aigit-x：要办 g");
@@ -150,7 +156,7 @@ fn codex_nested_subagent_hands_todo_to_its_immediate_parent_once() {
         send(edit);
     }
     tell(&scene, TODO);
-    assert_eq!(undelivered(&scene, "a")[0]["owner"], "child");
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["mode"], "accessor");
     let mut stop = base(&dir, "s1", "SubagentStop");
     stop["agent_id"] = json!("child");
     stop["transcript_path"] = json!(parent);
@@ -159,7 +165,7 @@ fn codex_nested_subagent_hands_todo_to_its_immediate_parent_once() {
     assert!(send(stop).is_null());
     let left = undelivered(&scene, "a");
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0]["owner"], "one", "{left:?}");
+    assert_eq!(left[0]["to"]["mode"], "accessor", "{left:?}");
 
     let mut stop = base(&dir, "s1", "SubagentStop");
     stop["agent_id"] = json!("one");
@@ -178,7 +184,7 @@ fn todos_of_a_subagent_above_which_nothing_is_known_go_to_the_main_agent() {
     worked(&scene, ONE);
     tell(&scene, TODO);
     assert!(scene.sub_stop("a", "s1", ONE, true).is_null());
-    assert_eq!(undelivered(&scene, "a")[0]["owner"], "");
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["mode"], "accessor");
     let said = Scene::said(&scene.stop("a", "s1", None, false));
     assert_eq!(said, "aigit 转交：aigit-x：要办 g");
 }

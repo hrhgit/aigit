@@ -265,7 +265,6 @@ fn w21_format9_state_is_rejected_and_preserved_without_migration() {
         "from": "aigit-agent",
         "todo": true,
         "paths": ["f.txt"],
-        "owner": "",
         "text": "legacy undelivered with due",
         "since": 1000,
         "due": ["f.txt"],
