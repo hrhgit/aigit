@@ -194,7 +194,11 @@ fn a_name_that_is_not_text_is_refused_either_way() {
     let repo = Repo::new("bytes");
     let one = repo.commit("one");
     let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
-    fs::write(repo.dir().join(odd), "x\n").unwrap();
+    if fs::write(repo.dir().join(odd), "x\n").is_err() {
+        // Some Unix filesystems, including the default macOS filesystem,
+        // reject names that are not valid UTF-8.
+        return;
+    }
     repo.git(&["add", "-A"]);
     repo.git(&["commit", "-q", "-m", "an odd name"]);
     let two = repo.git(&["rev-parse", "HEAD"]);

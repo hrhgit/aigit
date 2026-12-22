@@ -96,6 +96,84 @@ fn install_script_dry_run_install_rerun_upgrade_and_rollback() {
 }
 
 #[test]
+fn install_script_dry_runs_preserve_existing_install_history_and_skills() {
+    let lab = Lab::empty("install-dry-run-existing");
+    let pkgs = lab.root.join("pkgs");
+    fs::create_dir_all(&pkgs).unwrap();
+    let (v1, _) = make_fake_archive(&pkgs, "0.1.0");
+    let (v2, _) = make_fake_archive(&pkgs, "0.2.0");
+
+    let home = lab.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let root = home.join(".local/aigit");
+    for archive in [&v1, &v2] {
+        let (code, out, err) = run_install(
+            &home,
+            &[
+                "--no-modify-path",
+                "--no-install-skill",
+                "--from",
+                archive.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 0, "out={out} err={err}");
+    }
+    assert_eq!(
+        fs::read_link(root.join("current")).unwrap(),
+        PathBuf::from("0.2.0")
+    );
+
+    // Give both installed versions skills so dry-run has work it could plan.
+    for version in ["0.1.0", "0.2.0"] {
+        let skills = root.join(version).join("skills");
+        fs::create_dir_all(skills.join("aigit")).unwrap();
+        fs::write(
+            skills.join("aigit/SKILL.md"),
+            format!("version {version}\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(skills.join("aigit-extra")).unwrap();
+        fs::write(
+            skills.join("aigit-extra/SKILL.md"),
+            format!("extra {version}\n"),
+        )
+        .unwrap();
+    }
+    let user_skill = home.join(".agents/skills/aigit");
+    fs::create_dir_all(&user_skill).unwrap();
+    fs::write(user_skill.join("SKILL.md"), "user-edited\n").unwrap();
+    let history_before = fs::read(root.join(".history")).unwrap();
+    let user_skill_before = fs::read(user_skill.join("SKILL.md")).unwrap();
+
+    for args in [
+        vec!["--version", "0.1.0", "--dry-run"],
+        vec!["--version", "0.2.0", "--dry-run"],
+        vec!["--rollback", "--dry-run"],
+        vec!["--from", v1.to_str().unwrap(), "--dry-run"],
+    ] {
+        let (code, out, err) = run_install(&home, &args);
+        assert_eq!(code, 0, "args={args:?} out={out} err={err}");
+        assert!(out.contains("[dry-run]"), "args={args:?} out={out}");
+        assert_eq!(
+            fs::read_link(root.join("current")).unwrap(),
+            PathBuf::from("0.2.0"),
+            "args={args:?} changed current"
+        );
+        assert_eq!(fs::read(root.join(".history")).unwrap(), history_before);
+        assert_eq!(
+            fs::read(user_skill.join("SKILL.md")).unwrap(),
+            user_skill_before
+        );
+        assert!(
+            !home.join(".agents/skills/aigit-extra").exists(),
+            "args={args:?} installed a skill during dry-run"
+        );
+        assert!(!home.join(".bashrc").exists());
+        assert!(!home.join(".profile").exists());
+    }
+}
+
+#[test]
 fn install_script_upgrade_drops_removed_readfs_and_reports_it() {
     let lab = Lab::empty("install-upgrade-readfs");
     let pkgs = lab.root.join("pkgs");

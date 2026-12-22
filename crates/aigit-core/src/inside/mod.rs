@@ -29,7 +29,7 @@ pub(crate) struct Inside {
 
 /// Things in the environment that change what git reads, which the library
 /// does not follow in the same way. With any of them set, git is asked.
-const ODD_ENVIRONMENT: [&str; 9] = [
+const ODD_ENVIRONMENT: [&str; 10] = [
     "AIGIT_NO_LIB", // tests: everything must also work with the library off
     "GIT_NAMESPACE",
     "GIT_SHALLOW_FILE",
@@ -39,6 +39,7 @@ const ODD_ENVIRONMENT: [&str; 9] = [
     "GIT_REPLACE_REF_BASE",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
 ];
 
 /// More of them, which change where git looks for a repository.
