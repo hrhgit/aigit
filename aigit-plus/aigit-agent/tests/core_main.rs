@@ -143,6 +143,9 @@ fn the_end_of_a_turn_waits_for_the_confirmation() {
     let answer = std::thread::scope(|s| {
         let stop = s.spawn(|| scene.stop("a", "s1", None, false));
         wait_hook_seq_after(&scene, "a", seq_before);
+        wait_for("turn end records the moved main", || {
+            scene.state("a")["repo"]["main"].as_str() == Some(m2.as_str())
+        });
         tell(&scene, &["--key", "t", "--main", &m2]);
         stop.join().unwrap()
     });

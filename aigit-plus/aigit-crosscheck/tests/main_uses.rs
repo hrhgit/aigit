@@ -53,7 +53,11 @@ fn deleter_in_flight_is_told_to_fix_main_use() {
 
     // 要它办的事，挂在 src/lib.rs 上，写明看的是 a 的哪一版。
     let log = lab.agent_log();
-    assert!(log.contains(&format!("cwd={}", a.display())), "{log}");
+    // macOS exposes the temporary directory through both `/var` and
+    // `/private/var`.  The child process reports the canonical spelling.
+    let a_key = a.canonicalize().unwrap();
+    let b_key = b.canonicalize().unwrap();
+    assert!(log.contains(&format!("cwd={}", a_key.display())), "{log}");
     assert!(
         log.contains(
             "args=tell --key aigit-crosscheck:todo:src/lib.rs --todo --paths-from - --text"
@@ -64,7 +68,7 @@ fn deleter_in_flight_is_told_to_fix_main_use() {
         log.contains(&format!("--version {}", version_of(&lab, &a))),
         "{log}"
     );
-    assert!(!log.contains(&format!("cwd={}", b.display())), "{log}");
+    assert!(!log.contains(&format!("cwd={}", b_key.display())), "{log}");
 }
 
 #[test]
@@ -195,10 +199,11 @@ fn main_doc_mention_does_not_hide_main_code_use() {
     assert_eq!(hits[0]["other_at"]["file"], "src/caller.rs", "{hits:?}");
     assert_eq!(hits[0]["within"], "code", "{hits:?}");
     let log = lab.agent_log();
+    let a_key = a.canonicalize().unwrap();
     assert!(
         log.contains(&format!(
             "cwd={} args=tell --key aigit-crosscheck:todo:src/lib.rs --todo --paths-from -",
-            a.display()
+            a_key.display()
         )) && log.contains("stdin=src/lib.rs,"),
         "主干文档提及不能吞掉删名方的 --todo：{log}"
     );
