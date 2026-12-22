@@ -199,10 +199,11 @@ fn deliver_path_note(
         return;
     }
     let note = &state.inbox.notes[i];
-    let whole = note.has_explicit_recipients()
-        || note.todo
+    let per_file = note.read_clears || peer::is_peer_note(note);
+    let whole = note.todo
         || note.once
-        || (note.from == CORE && !note.read_clears && !peer::is_peer_note(note));
+        || (!per_file && note.has_explicit_recipients())
+        || (!per_file && note.from == CORE);
     state.mark_said(i, carry.ticket, &mentioned, whole, at, Some(agent));
     apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
 }

@@ -45,7 +45,8 @@ pub(super) fn matching_untold_paths(note: &Note, changed: &[String]) -> Vec<Stri
         .iter()
         .filter(|target| {
             changed.iter().any(|f| path_matches(f, target))
-                && (note.has_explicit_recipients() || !note.told.contains(target))
+                && ((note.has_explicit_recipients() && !note.read_clears)
+                    || !note.told.contains(target))
         })
         .cloned()
         .collect()
