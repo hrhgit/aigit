@@ -33,18 +33,18 @@ impl View {
         Tree::open(self.snapshot.bytes())
     }
 
-    fn get(&self, key: &[u8]) -> Option<&[u8]> {
+    fn get(&self, key: &[u8]) -> io::Result<Option<&[u8]>> {
         for layer in self.layers.iter().rev() {
             if let Some(value) = layer.get(key) {
-                return value.as_deref();
+                return Ok(value.as_deref());
             }
         }
-        self.tree().get(key)
+        self.tree().get_checked(key)
     }
 
-    fn scan(&self, range: Range<&[u8]>, reverse: bool, limit: usize) -> Vec<Record> {
+    fn scan(&self, range: Range<&[u8]>, reverse: bool, limit: usize) -> io::Result<Vec<Record>> {
         if limit == 0 || range.start >= range.end {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut pending = BTreeMap::new();
         for layer in &self.layers {
@@ -89,9 +89,9 @@ impl View {
                 rows.push((key.to_vec(), value.to_vec()));
             }
             rows.len() < limit
-        });
+        })?;
         drain_until(None, &mut rows);
-        rows
+        Ok(rows)
     }
 }
 
@@ -114,10 +114,13 @@ impl Database {
         if self.pinned.get() {
             return Ok(());
         }
+        let durable = self.journal.durable();
         let mut view = self.view.borrow_mut();
         self.journal.refresh(&mut view.snapshot)?;
-        view.sequence = view.tree().sequence;
-        view.durable = self.journal.durable().min(view.sequence);
+        let tree = view.tree();
+        tree.validate(durable)?;
+        view.sequence = tree.sequence;
+        view.durable = durable;
         Ok(())
     }
 
@@ -157,7 +160,7 @@ impl Database {
         let sequence = view.sequence;
         let changed = !edits.is_empty() || sequence != view.tree().sequence;
         if changed {
-            let frame = view.tree().frame(edits, sequence);
+            let frame = view.tree().frame(edits, sequence)?;
             self.journal.append(&writer, &view.snapshot, &frame)?;
         }
         drop(writer);
@@ -187,7 +190,7 @@ impl Database {
 
     pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.refresh()?;
-        Ok(self.view.borrow().get(key).map(<[u8]>::to_vec))
+        Ok(self.view.borrow().get(key)?.map(<[u8]>::to_vec))
     }
 
     /// Half-open interval in byte order. Limits apply after overlaying
@@ -199,7 +202,7 @@ impl Database {
         limit: usize,
     ) -> io::Result<Vec<Record>> {
         self.refresh()?;
-        Ok(self.view.borrow().scan(range, reverse, limit))
+        self.view.borrow().scan(range, reverse, limit)
     }
 
     pub fn put(&self, key: Vec<u8>, value: Vec<u8>) {

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check that the published version compiles. Keep Cargo and Git checkout state in the center.
+# Check that the merged candidate compiles. Keep Cargo and Git checkout state in the center.
 export PATH="$HOME/.cargo/bin:$PATH"
 python=python3
 command -v "$python" >/dev/null 2>&1 || python=python
@@ -16,7 +16,7 @@ import time
 
 
 def answer(decision, reason="", *, infra=False, paths=()):
-    reply = {"decision": decision, "about": "version"}
+    reply = {"decision": decision, "about": "candidate"}
     if reason:
         reply["reason"] = reason
     if infra:
@@ -59,7 +59,7 @@ def diagnostics(log):
     return "\n".join(messages[-20:])[-3000:], paths
 
 
-def check(root, version, cargo):
+def check(root, candidate, cargo):
     work = root / "work"
     work.mkdir(exist_ok=True)
     log = root / "last.log"
@@ -69,11 +69,11 @@ def check(root, version, cargo):
     checkout_env = dict(env, GIT_WORK_TREE=str(work), GIT_INDEX_FILE=str(root / "index"))
     with log.open("wb") as output:
         checkout = subprocess.run(
-            ["git", "read-tree", "--reset", "-u", version],
+            ["git", "read-tree", "--reset", "-u", candidate],
             env=checkout_env, stdout=output, stderr=subprocess.STDOUT,
         )
         if checkout.returncode:
-            answer("deny", f"检出 {version} 失败", infra=True)
+            answer("deny", f"检出候选 {candidate} 失败", infra=True)
             return
         env.pop("GIT_DIR", None)
         env["CARGO_TARGET_DIR"] = str(root / "target")
@@ -89,18 +89,22 @@ def check(root, version, cargo):
     status = "pass" if result.returncode == 0 else f"fail({result.returncode})"
     with (root / "history.log").open("a", encoding="utf-8") as history:
         stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-        print(f"{stamp} {status} {version} {int(time.monotonic() - start)}s", file=history)
+        print(f"{stamp} {status} {candidate} {int(time.monotonic() - start)}s", file=history)
     if result.returncode == 0:
         answer("allow")
     else:
         text, paths = diagnostics(log)
-        reason = "这一版编译不过（cargo check --workspace --all-targets）"
+        reason = "合并候选编译不过（cargo check --workspace --all-targets）"
         answer("deny", f"{reason}\n{text}", paths=paths)
 
 
 def main():
     request = json.load(sys.stdin)
-    if request.get("kind") != "land" or not request.get("version"):
+    if request.get("kind") != "land":
+        return
+    candidate = request.get("candidate")
+    if not candidate:
+        answer("deny", "落地请求缺少 candidate，无法检查编译", infra=True)
         return
     cargo = shutil.which("cargo")
     if cargo is None:
@@ -110,7 +114,7 @@ def main():
     root.mkdir(exist_ok=True)
     with (root / "lock").open("a+b") as lock:
         lock_checkout(lock)
-        check(root, request["version"], cargo)
+        check(root, candidate, cargo)
 
 
 main()

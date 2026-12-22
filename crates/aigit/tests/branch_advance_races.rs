@@ -101,8 +101,13 @@ fn main_checkout_land_no_wait_then_queue_run_updates_branch_seen_and_closes_chan
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
+    let repo_canonical = repo.canonicalize().unwrap();
     assert!(
-        brought.iter().any(|p| std::path::Path::new(p) == repo),
+        brought.iter().any(|path| {
+            std::path::Path::new(path)
+                .canonicalize()
+                .is_ok_and(|path| path == repo_canonical)
+        }),
         "{run}"
     );
     let m1 = lab.main();

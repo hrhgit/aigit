@@ -10,8 +10,9 @@ use crate::repo::{RepoContext, extract_error_message};
 use crate::steps::{StepRecord, StepStatus};
 use crate::versions::{ProgramVersion, probe_binary_version};
 use crate::{Error, Result};
-use aigit_plugin_kit::git::Git;
+use aigit_plugin_kit::git::{Git, normalize_repo_path};
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const KEY_MULTI_REMOTE: &str = "aigit-multi.remote";
@@ -353,6 +354,7 @@ pub fn install_multi(
             Some(MULTI_MISSING_HINT.into()),
         ));
     }
+    announce_before_multi_install(ctx, remote_name, options).map_err(|e| (e, None))?;
     let mut args = vec!["install", remote_name, "--json"];
     args.extend(options.iter().map(String::as_str));
     let out = res
@@ -402,6 +404,71 @@ pub fn install_multi(
     let msg = extract_error_message(&val, &out.stderr, &fallback);
     let hint = hint_for_multi_error(code, remote_name);
     Err((Error::new(code, msg), hint))
+}
+
+fn announce_before_multi_install(
+    ctx: &RepoContext,
+    remote_name: &str,
+    options: &[String],
+) -> Result<()> {
+    let Some(git) = &ctx.git else {
+        return Ok(());
+    };
+    let has_option = |name: &str| options.iter().any(|option| option == name);
+    let main_only = has_option("--main-only");
+    let no_drafts = has_option("--no-drafts");
+    let explicit_drafts = has_option("--drafts");
+    let versions = if main_only {
+        false
+    } else if no_drafts || explicit_drafts {
+        true
+    } else {
+        match git.config_bool("aigit-multi.versions", true) {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        }
+    };
+    if !versions {
+        return Ok(());
+    }
+    let drafts = if no_drafts {
+        false
+    } else if explicit_drafts {
+        true
+    } else {
+        match git.config("aigit-multi.drafts") {
+            Ok(value) => !value.is_some_and(|value| value.trim() == "off"),
+            Err(_) => return Ok(()),
+        }
+    };
+
+    let url = git
+        .config(&format!("remote.{remote_name}.url"))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| remote_name.to_string());
+    let mut notices = Vec::new();
+    if drafts {
+        notices.push(format!(
+            "这个仓库里每个工作目录正在做的内容（包括还没提交的）会推到远端 {remote_name}（{url}）。如不想上传未落地版本，请运行 aigit multi install {remote_name} --main-only。"
+        ));
+    }
+    let repo_root = ctx.worktree_root.as_deref().unwrap_or(&ctx.start);
+    let site = format!(
+        "{}:{}",
+        aigit_plugin_kit::platform::hostname().unwrap_or_else(|| "unknown".into()),
+        normalize_repo_path(repo_root.to_path_buf()).display()
+    );
+    notices.push(format!("现状单里会写入本机主机名与仓库路径（{site}）。"));
+
+    let mut stderr = std::io::stderr().lock();
+    for notice in notices {
+        writeln!(stderr, "说明：{notice}")
+            .map_err(|e| Error::new("output", format!("无法在多机同步前显示数据共享提示：{e}")))?;
+    }
+    stderr
+        .flush()
+        .map_err(|e| Error::new("output", format!("无法在多机同步前显示数据共享提示：{e}")))
 }
 
 fn map_multi_error_code(raw: Option<&str>) -> &'static str {

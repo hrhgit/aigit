@@ -39,9 +39,9 @@ ALL_CUR_BINS = BASE_BINS + (EXTRA_CUR_BIN,)
 
 SYS_TOOLS = (
     "sh", "bash", "env", "git", "python3", "tar", "gzip", "sha256sum", "shasum",
-    "awk", "sed", "grep", "cut", "tr", "basename", "dirname", "readlink", "mktemp",
+    "awk", "sed", "grep", "cut", "tr", "basename", "dirname", "readlink", "mktemp", "find",
     "mkdir", "rm", "mv", "cp", "ln", "chmod", "tail", "uname", "cat", "sort",
-    "head", "wc", "true", "false", "sleep",
+    "head", "wc", "true", "false", "sleep", "cargo", "rustc",
 )
 FORBIDDEN_IN_SYSBIN = ("aigit", "claude", "codex", "agy", "dsh", "curl", "wget")
 PROOF_BOUNDARIES = [
@@ -130,6 +130,77 @@ def build_sandbox(root: Path) -> tuple[Path, Path, Path, Path, dict[str, str]]:
     }
     (root / "tmp").mkdir()
     return home, prefix, releases, sysbin, env
+
+
+def environment_without_tool(env: dict[str, str], sysbin: Path, root: Path, tool: str) -> dict[str, str]:
+    no_tool = root / f"sysbin-without-{tool}"
+    no_tool.mkdir()
+    for entry in sysbin.iterdir():
+        if entry.name != tool:
+            os.symlink(entry.resolve(), no_tool / entry.name)
+    return dict(env, PATH=str(no_tool))
+
+
+def check_preland_scripts(root: Path, env: dict[str, str]) -> None:
+    rustfmt_script = REPO_ROOT / ".aigit" / "checks" / "rustfmt.sh"
+    missing_rustfmt_env = dict(env, HOME=str(root / "no-rustfmt-home"))
+    (root / "no-rustfmt-home").mkdir()
+    result = run(["sh", str(rustfmt_script)], root, missing_rustfmt_env,
+                 inp=json.dumps({"kind": "land"}), ok=False)
+    try:
+        reply = json.loads(result.stdout)
+    except json.JSONDecodeError as err:
+        raise WalkthroughError(f"缺少 rustfmt 时未返回 JSON：{result.stdout!r} {result.stderr!r}") from err
+    check(result.returncode == 0 and reply.get("decision") == "deny" and reply.get("infra") is True,
+          f"缺少 rustfmt 应以环境故障拒绝，而不是放行：{reply} {result.stderr}")
+
+    repo = root / "buildcheck-repo"
+    repo.mkdir()
+    run(["git", "init", "-q", "-b", "main"], repo, env)
+    (repo / "Cargo.toml").write_text(
+        '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2024"\n', encoding="utf-8"
+    )
+    (repo / "src").mkdir()
+    (repo / "src/lib.rs").write_text("pub fn value() -> i32 { 1 }\n", encoding="utf-8")
+    (repo / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    run(["git", "add", "."], repo, env)
+    run(["git", "commit", "-qm", "base"], repo, env)
+    base = run(["git", "rev-parse", "HEAD"], repo, env).stdout.strip()
+
+    # The author's version compiles. The merged candidate adds a caller that
+    # still expects the old return type, so only checking `version` misses it.
+    (repo / "src/lib.rs").write_text("pub fn value() -> bool { true }\n", encoding="utf-8")
+    run(["git", "add", "src/lib.rs"], repo, env)
+    run(["git", "commit", "-qm", "version"], repo, env)
+    version = run(["git", "rev-parse", "HEAD"], repo, env).stdout.strip()
+    (repo / "src/main.rs").write_text("fn main() { let _: i32 = sample::value(); }\n", encoding="utf-8")
+    run(["git", "add", "src/main.rs"], repo, env)
+    run(["git", "commit", "-qm", "merged candidate"], repo, env)
+    candidate = run(["git", "rev-parse", "HEAD"], repo, env).stdout.strip()
+    data = repo / ".git" / "aigit"
+    data.mkdir()
+    build_env = dict(env, AIGIT_DIR=str(data), GIT_DIR=str(repo / ".git"))
+    buildcheck = REPO_ROOT / ".aigit" / "checks" / "buildcheck.sh"
+
+    def run_buildcheck(checked_candidate: str) -> dict:
+        request = {"kind": "land", "main": base, "version": version, "candidate": checked_candidate}
+        checked = run(["sh", str(buildcheck)], repo, build_env, inp=json.dumps(request), ok=False)
+        try:
+            return json.loads(checked.stdout)
+        except json.JSONDecodeError as err:
+            raise WalkthroughError(
+                f"合并候选编译检查未返回 JSON：{checked.stdout!r} {checked.stderr!r}"
+            ) from err
+
+    version_reply = run_buildcheck(version)
+    check(version_reply.get("decision") == "allow",
+          f"作者版本应能通过编译检查：{version_reply}")
+    build_reply = run_buildcheck(candidate)
+    check(build_reply.get("decision") == "deny"
+          and build_reply.get("about", "candidate") == "candidate",
+          f"编译检查必须拒绝不能编译的合并候选：{build_reply}")
+    check(any("src/main.rs" in path for path in build_reply.get("paths", [])),
+          f"编译拒绝应指出合并候选中的文件：{build_reply}")
 
 
 def check_codex_package(package_dir: Path) -> None:
@@ -234,6 +305,12 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     # 预演只读 -> 首次安装旧版 0.2.9（--no-modify-path） -> 默认按 SemVer 自动升级到 0.3.0
     r_dry = run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--dry-run"], root, base_env)
     check("[dry-run]" in r_dry.stdout and not prefix.exists(), f"--dry-run 不应写入磁盘：{r_dry.stdout}")
+    missing_find_env = environment_without_tool(base_env, sysbin, root, "find")
+    r_no_find = run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--no-modify-path"],
+                    root, missing_find_env)
+    skills_dir = home / ".agents" / "skills" / "aigit"
+    check("可能缺少 find" in r_no_find.stdout and not skills_dir.exists(),
+          f"缺少 find 时应明确跳过技能且不能写空摘要：{r_no_find.stdout} {r_no_find.stderr}")
     run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--no-modify-path"], root, base_env)
     check(os.readlink(prefix / "current") == OLD_VER, "首次安装 current 应指向 0.2.9")
     check(not (prefix / "current" / "bin" / EXTRA_CUR_BIN).exists(), "0.2.9 包不应含 aigit-web")
@@ -242,6 +319,10 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
         check((prefix / "current" / "hosts" / h).is_dir(), f"安装包缺少 hosts/{h}")
     check((prefix / "current" / "skills" / "aigit" / "SKILL.md").is_file(), "安装包缺少 skills/aigit/SKILL.md")
     check((home / ".agents" / "skills" / "aigit" / "SKILL.md").is_file(), "install.sh 未安装全局技能到 ~/.agents/skills/aigit/SKILL.md")
+    skill_marker = home / ".agents" / "skills" / "aigit" / ".aigit-managed"
+    expected_manifest = f"{sha256_file(SKILLS_SRC / 'aigit' / 'SKILL.md')}  SKILL.md\n"
+    check(skill_marker.read_text(encoding="utf-8") == expected_manifest,
+          f"技能受管摘要必须包含真实 SHA256，不能是空值：{skill_marker.read_text(encoding='utf-8')!r}")
     check_codex_package(prefix / "current")
 
     run(["sh", str(INSTALL_SH), "--install-dir", str(prefix)], root, base_env)
@@ -661,6 +742,8 @@ def main() -> int:
     steps: list[str] = []
     try:
         home, prefix, releases, sysbin, base_env = build_sandbox(root)
+        check_preland_scripts(root, base_env)
+        steps.append("preland_scripts_fail_closed_and_check_merged_candidate")
         installed_env, cur_archive = stage_install_and_failures(root, home, prefix, releases, sysbin, bin_dir, target, base_env)
         check_unsupported_center(root, installed_env)
         steps.append("install_failures_dry_run_upgrade_path")

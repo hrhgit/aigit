@@ -4,8 +4,11 @@ use aigit_store::{
     Record,
 };
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, Write};
 use std::process::Command;
+
+const HEADER_BYTES: u64 = 4096;
 
 #[test]
 fn snapshot_and_rollback_cover_indexes_and_event_sequence() -> io::Result<()> {
@@ -176,5 +179,133 @@ fn processes_assign_unique_events_and_check_the_previous_value() -> io::Result<(
     }
     assert_eq!(counts.len(), 8);
     assert!(counts.values().all(|n| *n == 20));
+    Ok(())
+}
+
+#[test]
+fn corrupted_zero_root_footer_is_rejected_without_losing_the_tree() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    let db = Database::open(&path, true)?;
+    db.write(Sync, |tx| -> io::Result<()> {
+        tx.put(b"retained".to_vec(), b"value".to_vec());
+        Ok(())
+    })?;
+    drop(db);
+
+    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+    file.seek(std::io::SeekFrom::Start(8))?;
+    let mut raw_end = [0; 8];
+    file.read_exact(&mut raw_end)?;
+    let end = u64::from_ne_bytes(raw_end);
+    assert!(end > 16);
+    file.seek(std::io::SeekFrom::Start(HEADER_BYTES + end - 16))?;
+    file.write_all(&[0; 16])?;
+    file.sync_all()?;
+
+    let reopened = Database::open(&path, false)?;
+    let error = reopened
+        .get(b"retained")
+        .expect_err("zeroing a non-empty tree footer must not look empty");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
+
+#[test]
+fn truncated_published_frame_is_rejected_without_panicking() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    let db = Database::open(&path, true)?;
+    db.write(Sync, |tx| -> io::Result<()> {
+        tx.put(b"retained".to_vec(), b"value".to_vec());
+        tx.next_event();
+        Ok(())
+    })?;
+    drop(db);
+
+    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+    file.seek(std::io::SeekFrom::Start(8))?;
+    let mut raw_end = [0; 8];
+    file.read_exact(&mut raw_end)?;
+    let end = u64::from_ne_bytes(raw_end);
+    assert!(end > 16);
+    file.set_len(HEADER_BYTES + end - 1)?;
+    drop(file);
+
+    let reopened = Database::open(&path, false)?;
+    let error = reopened
+        .get(b"retained")
+        .expect_err("a truncated published frame must be rejected");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
+
+#[test]
+fn empty_tree_and_event_only_frames_remain_valid() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    let db = Database::open(&path, true)?;
+    db.write(Sync, |tx| -> io::Result<()> {
+        tx.next_event();
+        Ok(())
+    })?;
+    assert_eq!(db.watermarks()?, (1, 1));
+    assert!(db.scan(b""..b"\xff", false, 8)?.is_empty());
+
+    db.write(Sync, |tx| -> io::Result<()> {
+        tx.put(b"temporary".to_vec(), b"value".to_vec());
+        Ok(())
+    })?;
+    db.write(Sync, |tx| -> io::Result<()> {
+        tx.delete(b"temporary".to_vec());
+        Ok(())
+    })?;
+    assert_eq!(db.get(b"temporary")?, None);
+    assert_eq!(db.watermarks()?, (1, 1));
+    Ok(())
+}
+
+#[test]
+fn damaged_root_and_child_offsets_return_storage_errors() -> io::Result<()> {
+    for damage_child in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.db");
+        let db = Database::open(&path, true)?;
+        db.write(Sync, |tx| -> io::Result<()> {
+            for number in 0u32..100 {
+                tx.put(number.to_be_bytes().to_vec(), vec![number as u8]);
+            }
+            Ok(())
+        })?;
+        drop(db);
+
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.seek(std::io::SeekFrom::Start(8))?;
+        let mut raw_end = [0; 8];
+        file.read_exact(&mut raw_end)?;
+        let end = u64::from_ne_bytes(raw_end);
+        let footer = HEADER_BYTES + end - 16;
+        file.seek(std::io::SeekFrom::Start(footer))?;
+        let mut raw_root = [0; 8];
+        file.read_exact(&mut raw_root)?;
+        let root = u64::from_ne_bytes(raw_root);
+        assert!(root > 0);
+        if damage_child {
+            // Internal page entry layout is [minimum-record, child-page].
+            file.seek(std::io::SeekFrom::Start(HEADER_BYTES + root + 10))?;
+            file.write_all(&u64::MAX.to_ne_bytes())?;
+        } else {
+            file.seek(std::io::SeekFrom::Start(footer))?;
+            file.write_all(&u64::MAX.to_ne_bytes())?;
+        }
+        file.sync_all()?;
+        drop(file);
+
+        let reopened = Database::open(&path, false)?;
+        let error = reopened
+            .scan(b""..b"\xff", false, usize::MAX)
+            .expect_err("damaged index offsets must not be read as records");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
     Ok(())
 }

@@ -13,6 +13,7 @@ fn do_link(a: &Path, b: &Path) -> Result<()> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn failed_create_rename_exchange_link_do_not_pollute_upper() {
     let dir = TempDir::new("no-pollute");
     dir.write("lower/a.txt", "a\n");
@@ -262,6 +263,7 @@ fn m26_large_directory_merge_dedups_and_applies_whiteouts_in_linear_time() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn crash_rollforward_preserves_chmodded_empty_upper_dir() {
     let dir = TempDir::new("rollforward-chmod");
     dir.write("old/d/a.txt", "v1\n");

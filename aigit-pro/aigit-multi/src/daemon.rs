@@ -131,7 +131,10 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
     }
 
     if !ctx.skip_initial_round {
-        run_daemon_round(repo, &mut ctx);
+        if !run_daemon_round(repo, &mut ctx) {
+            set_daemon_meta(repo, None, None);
+            return Ok(());
+        }
         if exe_changed(&ctx.exe_watch) {
             return exit_for_upgrade(repo);
         }
@@ -154,7 +157,10 @@ fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) 
                 if woke_by_local {
                     ctx.last_local_activity = Instant::now();
                 }
-                run_daemon_round(repo, ctx);
+                if !run_daemon_round(repo, ctx) {
+                    set_daemon_meta(repo, None, None);
+                    return Ok(());
+                }
                 if exe_changed(&ctx.exe_watch) {
                     return exit_for_upgrade(repo);
                 }
@@ -175,7 +181,10 @@ fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) 
                         return exit_for_upgrade(repo);
                     }
                     ctx.last_local_activity = Instant::now();
-                    run_daemon_round(repo, ctx);
+                    if !run_daemon_round(repo, ctx) {
+                        set_daemon_meta(repo, None, None);
+                        return Ok(());
+                    }
                     continue;
                 }
                 set_daemon_meta(repo, None, None);
@@ -439,7 +448,7 @@ fn has_unseen_event(ctx: &mut DaemonCtx) -> bool {
         .is_ok_and(|info| info.last_event > ctx.cursor)
 }
 
-fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
+fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
     let _round_lock = match acquire_round_lock(repo) {
         Ok(l) => l,
         Err(e) => {
@@ -447,9 +456,39 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
             ctx.last_round_at = Instant::now();
             ctx.last_round_ok = false;
             ctx.consecutive_errors = ctx.consecutive_errors.saturating_add(1);
-            return;
+            return true;
         }
     };
+
+    // Install and uninstall write configuration while holding round.lock. The
+    // daemon may have noticed an intermediate config before waiting for this
+    // lock, so compare the config stamp again after acquiring it and use the
+    // completed configuration for this round.
+    let (loaded, changed) = match ctx.cfg_watch.get_or_load_changed(|| {
+        Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo))
+    }) {
+        Ok((loaded, changed)) => (loaded.clone(), changed),
+        Err(_) => return false,
+    };
+    let (cfg, installed) = match loaded {
+        Ok(pair) => pair,
+        Err(e) => {
+            log_daemon(repo, &format!("配置读取失败（停止同步）：{}", e.message));
+            ctx.config_error = Some(e.message.clone());
+            set_config_error(repo, Some(&e.message), &ctx.version);
+            return false;
+        }
+    };
+    if changed {
+        if ctx.config_error.take().is_some() {
+            set_config_error(repo, None, &ctx.version);
+        }
+        ctx.notifications = crate::notify::Notifications::open(repo, &cfg);
+        ctx.cfg = cfg;
+    }
+    if !can_keep_running(installed, &ctx.cfg) {
+        return false;
+    }
 
     // 每轮起独立的 CenterConn，跑完立刻关闭回收 `aigit request --stream`，
     // 防止它 finish() 时拉起的后台 `aigit` 子进程长期挂成 `[aigit] <defunct>` 僵尸。
@@ -490,6 +529,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
                 Some(std::process::id()),
                 ctx.config_error.as_deref(),
             );
+            true
         }
         Err(e) => {
             if e.code == "center" {
@@ -509,6 +549,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
                 Some(std::process::id()),
                 ctx.config_error.as_deref(),
             );
+            true
         }
     }
 }

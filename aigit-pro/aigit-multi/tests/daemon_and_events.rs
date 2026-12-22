@@ -117,6 +117,84 @@ fn event_driven_sync_across_two_machines_and_locks() {
 }
 
 #[test]
+fn daemon_uses_final_config_after_waiting_for_round_lock() {
+    let cluster = Cluster::new("config-switch-race", &["alpha"]);
+    let a = &cluster.machines[0];
+    a.install_origin();
+
+    let work = a.connect("draft");
+    a.write(&work, "draft.txt", "must stay local\n");
+    a.publish(&work);
+
+    let next_remote = cluster.root.join("main-only.git");
+    let init = a.inner.git_try(
+        &cluster.root,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            next_remote.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(init.code, 0, "{} {}", init.out, init.err);
+    a.inner.git(
+        a.repo(),
+        &["remote", "add", "main-only", next_remote.to_str().unwrap()],
+    );
+    a.inner.git(a.repo(), &["push", "-q", "main-only", "main"]);
+
+    a.config_unset("aigit-multi.paused");
+    a.config("aigit-multi.pushInterval", "0");
+
+    // The daemon reads the new remote with the old versions setting, then
+    // waits here while the final main-only setting is written.
+    let round_lock = aigit_plugin_kit::fsutil::try_lock_exclusive(
+        &a.data_dir().join("multi").join("round.lock"),
+    )
+    .unwrap()
+    .expect("hold round.lock");
+    a.config("aigit-multi.remote", "main-only");
+    let child = spawn_daemon(a, &[]);
+    crate::common::wait_until(
+        "daemon is started and waiting for round.lock",
+        WAIT_LIMIT,
+        || a.status_json()["running"] == true,
+    );
+    a.config("aigit-multi.versions", "false");
+    drop(round_lock);
+
+    wait_for_ok("daemon completes the main-only round", || {
+        let status = a.status_json();
+        if status["remote"] == "main-only"
+            && status["versions"] == false
+            && status["last_round"]["ok"] == true
+        {
+            Ok(())
+        } else {
+            Err(format!("status={status}"))
+        }
+    });
+
+    let refs = a
+        .inner
+        .git(&next_remote, &["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        !refs.lines().any(|name| name.starts_with("refs/aigit/")),
+        "main-only remote must receive no aigit draft or machine refs: {refs}"
+    );
+    a.stop_sync();
+    let output = child.wait_output("main-only config switch", WAIT_LIMIT);
+    assert!(
+        output.status.success(),
+        "daemon failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn daemon_exits_automatically_after_idle_exit() {
     let cluster = Cluster::new("idle-exit", &["alpha"]);
     let a = &cluster.machines[0];

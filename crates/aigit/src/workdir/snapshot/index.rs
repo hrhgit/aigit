@@ -120,6 +120,40 @@ impl StagedSnapshot {
 }
 
 impl WorkDir {
+    /// Rebase a reused private index when its recorded worktree HEAD is stale.
+    /// A stale index may retain file modes or entry types that the current Git
+    /// configuration intentionally cannot infer from the filesystem.
+    fn prepare_temp_index(&self) -> Result<(TempIndex, bool)> {
+        let temp = TempIndex::prepare(&self.gitdir);
+        if !temp.had_private {
+            return Ok((temp, false));
+        }
+        let index = temp.tmp_path.to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        let head = self.head_opt()?;
+        if let Some(head) = head {
+            if self
+                .state
+                .index
+                .get()
+                .is_some_and(|trust| trust.head == head)
+            {
+                return Ok((temp, true));
+            }
+            check_wt_on_err(
+                self,
+                self.git
+                    .run_env(&["read-tree", "--reset", &head], &env, None),
+            )?;
+        } else {
+            check_wt_on_err(
+                self,
+                self.git.run_env(&["read-tree", "--empty"], &env, None),
+            )?;
+        }
+        Ok((temp, false))
+    }
+
     /// Remove the private snapshot index file if present (e.g. after a
     /// rejected publish left unpublishable entries in `aigit-index`).
     pub(in crate::workdir) fn drop_private_index(&self) {
@@ -165,11 +199,11 @@ impl WorkDir {
     }
 
     pub(super) fn build_full_temp_index(&self) -> Result<StagedSnapshot> {
-        let tmp = TempIndex::prepare(&self.gitdir);
+        let (tmp, reuse_private) = self.prepare_temp_index()?;
         let index = tmp.tmp_path.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         check_wt_on_err(self, self.git.run_env(&["add", "-A"], &env, None))?;
-        let synced = check_wt_on_err(self, self.sync_real_ignored(&index, tmp.had_private))?;
+        let synced = check_wt_on_err(self, self.sync_real_ignored(&index, reuse_private))?;
         check_wt_on_err(self, self.drop_newly_ignored(&index, None, synced.cache))?;
         let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
         Ok(StagedSnapshot {
@@ -198,7 +232,7 @@ impl WorkDir {
     }
 
     fn stage_named_temp_index(&self, specs: &[Vec<u8>]) -> Result<Option<StagedSnapshot>> {
-        let tmp = TempIndex::prepare(&self.gitdir);
+        let (tmp, _) = self.prepare_temp_index()?;
         let index = tmp.tmp_path.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         let input = pack_nul_paths(specs.iter().map(Vec::as_slice));

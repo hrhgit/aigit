@@ -420,12 +420,16 @@ mod tests {
 
     #[test]
     fn resolves_relative_gitdir_pointer() {
-        let base = Path::new("/tmp/repo/.git/worktrees/w2");
-        let got = resolve_gitdir_pointer(base, "../../../../w2/.git\n");
-        assert_eq!(got, PathBuf::from("/tmp/w2/.git"));
+        let root = crate::testutil::TempDir::new("gitdir-pointer");
+        let base = root.0.join("repo/.git/worktrees/w2");
+        let got = resolve_gitdir_pointer(&base, "../../../../w2/.git\n");
+        assert_eq!(got, fsutil::normalize_path(&root.0.join("w2/.git")));
         let from_dotgit =
-            resolve_gitdir_pointer(Path::new("/tmp/w2"), "gitdir: ../repo/.git/worktrees/w2\n");
-        assert_eq!(from_dotgit, PathBuf::from("/tmp/repo/.git/worktrees/w2"));
+            resolve_gitdir_pointer(&root.0.join("w2"), "gitdir: ../repo/.git/worktrees/w2\n");
+        assert_eq!(
+            from_dotgit,
+            fsutil::normalize_path(&root.0.join("repo/.git/worktrees/w2"))
+        );
     }
 
     #[test]

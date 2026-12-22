@@ -19,6 +19,7 @@ use aigit_plugin_kit::aigit::{
 use aigit_plugin_kit::fsutil::FileLock;
 pub(crate) use history::read_local_peer_manifests;
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -143,6 +144,15 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     // 第 4 步：写配置与登记插件，重读生效配置（全局 versions=false 时照实反映）。
     let step4 = step4_configure_and_register(repo, opts, will_set_github_interval)?;
 
+    let notices = build_notices(
+        step4.cfg.versions,
+        step4.cfg.drafts.is_some(),
+        &opts.remote,
+        &remote_url,
+        &repo.site(),
+    );
+    announce_before_sync(&notices)?;
+
     if !step4.cfg.versions {
         repo.delete_ref(&refs::machine_ref(&main_info.machine))?;
     }
@@ -153,6 +163,7 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
         opts,
         &mut center,
         &step4,
+        notices,
         (&remote_url, remote_refs),
         round_lock,
     )
@@ -163,6 +174,7 @@ fn step5_finish_install(
     opts: &InstallOpts,
     center: &mut CenterConn,
     step4: &Step4Result,
+    notices: Vec<String>,
     (remote_url, remote_refs): (&str, RemoteRefs),
     round_lock: FileLock,
 ) -> Result<(Value, String)> {
@@ -197,13 +209,6 @@ fn step5_finish_install(
     };
 
     let site = repo.site();
-    let notices = build_notices(
-        cfg.versions,
-        cfg.drafts.is_some(),
-        &opts.remote,
-        remote_url,
-        &site,
-    );
     let final_rel = outcome.trunk_relation.unwrap_or(Relation::Same);
     let inherited_main_only = !opts.main_only && !cfg.versions;
 
@@ -239,7 +244,8 @@ fn step5_finish_install(
         inherited_main_only,
         poll_interval: cfg.poll_interval,
         running,
-        notices: &notices,
+        // The notices were already printed to stderr before the first sync.
+        notices: &[],
         set_github_interval: step4.set_github_interval,
         rel: final_rel,
         active_machines: outcome.active_machines,
@@ -249,6 +255,20 @@ fn step5_finish_install(
         pushed_versions: outcome.pushed_versions,
     });
     Ok((out, text))
+}
+
+fn announce_before_sync(notices: &[String]) -> Result<()> {
+    if notices.is_empty() {
+        return Ok(());
+    }
+    let mut stderr = std::io::stderr().lock();
+    for notice in notices {
+        writeln!(stderr, "提示：{notice}")
+            .map_err(|e| Error::new("output", format!("无法在同步前显示数据共享提示：{e}")))?;
+    }
+    stderr
+        .flush()
+        .map_err(|e| Error::new("output", format!("无法在同步前显示数据共享提示：{e}")))
 }
 
 fn step1_check_local(repo: &Repo, center: &mut CenterConn, on_disk: bool) -> Result<MainInfo> {
@@ -323,7 +343,6 @@ fn step4_configure_and_register(
             .map_err(|e| step_err(4, "写配置与登记", e))?;
         changed = true;
     }
-
     if let Some(enabled) = opts.sheets() {
         let value = if enabled { "true" } else { "false" };
         if repo.config_local_all("aigit-multi.versions")? != [value] {

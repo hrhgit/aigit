@@ -17,6 +17,11 @@ def main():
         return
     rustfmt = shutil.which("rustfmt")
     if rustfmt is None:
+        print(json.dumps({
+            "decision": "deny",
+            "reason": "找不到 rustfmt，无法检查格式",
+            "infra": True,
+        }))
         return
     candidate = request["candidate"]
     base = request["main"]

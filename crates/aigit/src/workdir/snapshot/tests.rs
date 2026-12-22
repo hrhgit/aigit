@@ -193,3 +193,43 @@ fn read_only_and_uncommitted_staged_snapshots_preserve_private_index_and_trust()
     assert_ne!(fs::read(&idx_path).unwrap(), idx_before);
     assert_eq!(wd.trusted_prev_tree(&head, &head), None);
 }
+
+#[test]
+fn full_snapshot_rebuilds_a_private_index_when_head_is_unborn() {
+    let tmp = TempRepo::new("unborn-head");
+    let center = tmp.init_center();
+    let mut wd = WorkDir::open(&center, &tmp.root).unwrap();
+
+    // Warm aigit-index and its trust record, then make an unborn branch.
+    let head = wd.head().unwrap();
+    let seed_tree = wd.snapshot(&center).unwrap();
+    wd.state.change = Some("c1".into());
+    wd.state.last_version = Some("v1".into());
+    wd.state.last_tree = Some(seed_tree.clone());
+    wd.state.last_base = Some(head.clone());
+    wd.remember_index_snapshot(&seed_tree, &head, &head)
+        .unwrap();
+    tmp.git(&["checkout", "--orphan", "empty"]);
+    tmp.git(&["rm", "-rf", "."]);
+    assert!(wd.head_opt().unwrap().is_none());
+
+    let empty = wd.snapshot(&center).unwrap();
+    let listed = wd
+        .git
+        .exec_bytes(&["ls-tree", "-r", "--name-only", "-z", &empty], &[], None)
+        .unwrap();
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    assert!(listed.stdout.is_empty());
+    let index_path = wd.gitdir.join(INDEX);
+    let index = index_path.to_string_lossy().into_owned();
+    let entries = wd
+        .git
+        .exec_bytes(
+            &["ls-files", "--cached", "-z"],
+            &[("GIT_INDEX_FILE", &index)],
+            None,
+        )
+        .unwrap();
+    assert_eq!(entries.code, 0, "{}", entries.stderr);
+    assert!(entries.stdout.is_empty());
+}

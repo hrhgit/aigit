@@ -87,21 +87,33 @@ impl Journal {
         Ok(Writer(&self.file))
     }
 
-    pub fn end(&self) -> usize {
-        self.word(END).load(Ordering::Acquire) as usize
-    }
-
     pub fn durable(&self) -> u64 {
         self.word(DURABLE).load(Ordering::Acquire)
     }
 
     pub fn refresh(&self, snapshot: &mut Snapshot) -> io::Result<()> {
-        let end = self.end();
+        let end = usize::try_from(self.word(END).load(Ordering::Acquire))
+            .map_err(|_| invalid_data("published journal length is not representable"))?;
+        let file_len = self.file.metadata()?.len();
+        if file_len < HEADER as u64 {
+            return Err(invalid_data("journal header is truncated"));
+        }
+        let available = file_len - HEADER as u64;
+        if end as u64 > available {
+            return Err(invalid_data("published journal length exceeds file length"));
+        }
+        if end != 0 && end < 16 {
+            return Err(invalid_data("published journal is shorter than its footer"));
+        }
         if end > snapshot.capacity() {
             let mapping = MmapOptions::new()
                 .offset(HEADER as u64)
                 .map_raw_read_only(&self.file)?;
-            assert!(end <= mapping.len());
+            if end > mapping.len() {
+                return Err(invalid_data(
+                    "published journal length exceeds mapped file length",
+                ));
+            }
             snapshot.data = Some(mapping);
         }
         snapshot.end = end;
@@ -128,4 +140,8 @@ impl Journal {
         self.word(DURABLE).fetch_max(sequence, Ordering::Release);
         Ok(())
     }
+}
+
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }

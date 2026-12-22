@@ -452,6 +452,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn claim_waits_for_active_clean_instead_of_skipping_to_slot_one() {
         let dir = crate::testutil::TempDir::new("clean-wait");
         let base = dir.path().join("base");

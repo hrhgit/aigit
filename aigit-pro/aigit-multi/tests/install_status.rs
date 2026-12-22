@@ -1,7 +1,7 @@
 //! `install` / `uninstall`（场景 18、22 的一半）、只读 `status`、非法配置报错与 `--help` 一致性。
 
 mod common;
-use common::{Cluster, MULTI, TestRepo, collect_git_trace};
+use common::{Cluster, MULTI, TestRepo, WAIT_LIMIT, collect_git_trace};
 use std::collections::BTreeSet;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -78,6 +78,88 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
     assert_eq!(a.main_commit(), main_before);
     assert!(!a.data_dir().join("multi").exists());
     assert_eq!(a.status_json()["installed"], false);
+}
+
+#[test]
+fn install_warns_before_first_push_and_keeps_json_stdout_clean() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let cluster = Cluster::new_with_remote_main("inst-notice-order", &["a"], false);
+    let a = &cluster.machines[0];
+    let entered = cluster.root.join("push-entered");
+    let release = cluster.root.join("push-release");
+    let hook = cluster.remote.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\n",
+            entered.display(),
+            release.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut command = a.inner.command(MULTI, a.repo());
+    command
+        .args(["install", "origin", "--json"])
+        .env("AIGIT_NO_RUNNER", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut notice = String::new();
+    let notice_before_push = match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(line) => {
+            notice = line;
+            true
+        }
+        Err(_) => false,
+    };
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !entered.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let push_started = entered.exists();
+
+    // Always release the temporary receiver, including when the notice regresses.
+    fs::write(&release, "continue\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    a.stop_sync();
+
+    assert!(
+        push_started,
+        "the first push never reached the gated receiver"
+    );
+    assert!(
+        notice_before_push && notice.contains("正在做的内容") && notice.contains("会推到远端"),
+        "the sharing notice must be available before the receiver is released: {notice:?}"
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("--json stdout must contain only the final JSON object");
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["notices"].as_array().unwrap().len(), 2);
 }
 
 #[test]

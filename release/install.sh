@@ -351,16 +351,36 @@ ensure_path() {
 # 生成目录内全部常规文件的 "<sha256>  <相对路径>" 清单（不含 .aigit-managed），严格只读。
 skill_dir_manifest() {
     _sdm_dir="${1%/}"
+    command -v find >/dev/null 2>&1 || return 1
+    command -v sort >/dev/null 2>&1 || return 1
+    _sdm_work="$(mktemp -d "${TMPDIR:-/tmp}/aigit-skill-manifest.XXXXXX")" || return 1
     if [ -n "$(find "$_sdm_dir" ! -type d ! -type f -print 2>/dev/null | head -n 1)" ]; then
+        rm -rf "$_sdm_work"
         return 1
     fi
     _sdm_prefix="${_sdm_dir}/"
-    find "$_sdm_dir" -type f ! -name '.aigit-managed' | LC_ALL=C sort | while IFS= read -r _sdm_path; do
+    if ! find "$_sdm_dir" -type f ! -name '.aigit-managed' -print > "$_sdm_work/paths" 2>/dev/null; then
+        rm -rf "$_sdm_work"
+        return 1
+    fi
+    if ! LC_ALL=C sort "$_sdm_work/paths" > "$_sdm_work/sorted"; then
+        rm -rf "$_sdm_work"
+        return 1
+    fi
+    : > "$_sdm_work/manifest" || { rm -rf "$_sdm_work"; return 1; }
+    while IFS= read -r _sdm_path; do
         [ -n "$_sdm_path" ] || continue
         _sdm_rel="${_sdm_path#"$_sdm_prefix"}"
-        _sdm_hash="$(compute_sha256 "$_sdm_path")"
-        printf '%s  %s\n' "$_sdm_hash" "$_sdm_rel"
-    done
+        _sdm_hash="$(compute_sha256 "$_sdm_path")" || { rm -rf "$_sdm_work"; return 1; }
+        printf '%s  %s\n' "$_sdm_hash" "$_sdm_rel" >> "$_sdm_work/manifest" || {
+            rm -rf "$_sdm_work"
+            return 1
+        }
+    done < "$_sdm_work/sorted"
+    cat "$_sdm_work/manifest"
+    _sdm_status=$?
+    rm -rf "$_sdm_work"
+    return "$_sdm_status"
 }
 
 skill_dir_has_special() {
@@ -395,7 +415,7 @@ install_one_skill_to() {
         return 0
     fi
     _ios_src_m="$(skill_dir_manifest "$_ios_src")" || {
-        printf '跳过全局技能 %s：源目录 %s 含符号链接或无法读取。\n' "$_ios_dst" "$_ios_src"
+        printf '跳过全局技能 %s：无法核对源目录 %s（可能缺少 find 或摘要工具）。\n' "$_ios_dst" "$_ios_src"
         return 0
     }
     if [ -d "$_ios_dst" ]; then
@@ -547,7 +567,7 @@ if [ "$ROLLBACK" -eq 1 ]; then
             if [ "$v" != "$cur" ] && is_installed_ver "$v"; then prev="$v"; break; fi
         done
     fi
-    [ -n "$prev" ] || die "退回版本" "没有可退回的上一版本（当前版本：$cur）" "如需切换其他已装版本，请运行 --version <版本号>"
+    [ -n "$prev" ] || die "退回版本" "没有可退回的上一版本（当前版本：${cur}）" "如需切换其他已装版本，请运行 --version <版本号>"
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] 将从版本 %s 退回到上一版 %s\n' "$cur" "$prev"; atomic_switch_current "$prev"; install_skills "$INSTALL_ROOT/$prev/skills"; exit 0
     fi
@@ -586,17 +606,17 @@ BASE_URL="${BASE_URL%/}"
 if [ -z "$FROM" ]; then
     if [ -n "$BASE_URL" ]; then
         [ -n "$REQ_VERSION" ] || die "确定安装来源" \
-            "已指定下载基地址（$BASE_URL），但未指定版本号（--version）" \
-            "从网络安装请加上 --version <X.Y.Z>，或去掉 --base-url / AIGIT_RELEASE_URL 从本机目录（$RELEASE_DIR）安装"
+            "已指定下载基地址（${BASE_URL}），但未指定版本号（--version）" \
+            "从网络安装请加上 --version <X.Y.Z>，或去掉 --base-url / AIGIT_RELEASE_URL 从本机目录（${RELEASE_DIR}）安装"
         FROM="${BASE_URL}/v${REQ_VERSION}/aigit-${REQ_VERSION}-${TARGET}.tar.gz"
     elif [ -n "$REQ_VERSION" ]; then
         FROM="$(find_local_version_archive "$RELEASE_DIR" "$REQ_VERSION" "$TARGET" || true)"
         [ -n "$FROM" ] || die "查找本机发行包" \
-            "在 $RELEASE_DIR 下未找到版本 $REQ_VERSION（目标平台 $TARGET）的发行包（已查找 $RELEASE_DIR/$REQ_VERSION/aigit-${REQ_VERSION}-${TARGET}.tar.gz）" \
+            "在 $RELEASE_DIR 下未找到版本 ${REQ_VERSION}（目标平台 ${TARGET}）的发行包（已查找 $RELEASE_DIR/$REQ_VERSION/aigit-${REQ_VERSION}-${TARGET}.tar.gz）" \
             "请先在仓库根目录运行 release/package.sh --target $TARGET 打包，或用 --from 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / --base-url 指定来源"
     else
         [ -d "$RELEASE_DIR" ] || die "查找本机发行包" \
-            "本机发行目录不存在：$RELEASE_DIR（目标平台：$TARGET）" \
+            "本机发行目录不存在：${RELEASE_DIR}（目标平台：${TARGET}）" \
             "请先在仓库根目录运行 release/package.sh --target $TARGET 打包到 ~/aigit-releases/<版本>/，或用 --from 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / --base-url 指定来源"
         best_entry="$(find_latest_local_archive "$RELEASE_DIR" "$TARGET" || true)"
         [ -n "$best_entry" ] || die "查找本机发行包" \
@@ -669,7 +689,7 @@ esac
 
 SHA256_ACTUAL="$(compute_sha256 "$ARCHIVE_LOCAL")"
 [ "$SHA256_ACTUAL" = "$SHA256_EXPECT" ] || die "核对 sha256" \
-    "校验不通过！期望：$SHA256_EXPECT，实际：$SHA256_ACTUAL" \
+    "校验不通过！期望：${SHA256_EXPECT}，实际：$SHA256_ACTUAL" \
     "安装包可能已损坏或被篡改，已拒绝安装；请重新下载后重试"
 printf 'SHA256 校验通过：%s\n' "$SHA256_ACTUAL"
 
