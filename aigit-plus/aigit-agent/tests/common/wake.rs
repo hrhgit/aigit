@@ -231,6 +231,9 @@ pub fn tell_cmd(scene: &Scene, dir: &str, args: &[&str]) -> (i32, Value) {
         .stderr(Stdio::piped());
     scene.env(&mut cmd);
     let out = cmd.output().expect("run tell");
+    if !out.stderr.is_empty() {
+        eprintln!("DBG tell stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
     let value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
         panic!(
             "tell {args:?}: {}{}",

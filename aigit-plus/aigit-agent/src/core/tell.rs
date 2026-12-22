@@ -338,6 +338,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
                 confirmed = parsed.form == Form::Confirm;
                 checking = parsed.form == Form::Checking;
                 should_wake = todo && confirmed && waiting;
+                eprintln!("DBG tell pid={} dir={} key={} done={done:?} confirmed={} waiting={} repo_main={:?} note_main={:?}", std::process::id(), root, key, confirmed, waiting, state.repo.main, note.premise.as_ref().and_then(|p| p.main.clone()));
             }
         }
     }

@@ -361,6 +361,7 @@ pub(super) fn wait_confirmed(
             }
             saved_initial = true;
         }
+        eprintln!("DBG wait begin pid={} dir={} watched={:?} state_main={:?} note={:?}", std::process::id(), dir, watched, locked.state.repo.main, locked.state.inbox.notes.iter().find(|n| n.key == "t").and_then(|n| n.premise.as_ref().and_then(|p| p.main.clone())));
         let mut last_stamp = file_stamp(&state_path);
         drop(locked);
 
@@ -372,14 +373,16 @@ pub(super) fn wait_confirmed(
             let cur_stamp = file_stamp(&state_path);
             if cur_stamp != last_stamp {
                 last_stamp = cur_stamp;
-                match probe_watched_items(
+                let status = probe_watched_items(
                     &state_path,
                     &watched,
                     wait,
                     now(),
                     snap_session,
                     snap_seq,
-                ) {
+                );
+                eprintln!("DBG probe pid={} status={status:?} stamp={last_stamp:?}", std::process::id());
+                match status {
                     Some(ProbeStatus::StillWaiting) => {
                         step = Duration::from_millis(50);
                         continue;
@@ -397,6 +400,7 @@ pub(super) fn wait_confirmed(
                 return None;
             }
         };
+        eprintln!("DBG reacquire pid={} main={:?} note={:?} fresh={}", std::process::id(), locked.state.repo.main, locked.state.inbox.notes.iter().find(|n| n.key == "t").and_then(|n| n.premise.as_ref().and_then(|p| p.main.clone())), turn_is_fresh(&locked.state, snap_session, snap_seq));
         if !turn_is_fresh(&locked.state, snap_session, snap_seq) {
             return None;
         }
