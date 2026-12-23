@@ -2,7 +2,7 @@
 //!
 //! Every intermediate directory segment must be a real directory (no lexical
 //! `..` cancellation over files or non-existent segments) and no segment may
-//! point to or traverse through `.git` / the repository git directories.
+//! point to or traverse through Git metadata inside the worktree.
 use super::WorkDir;
 use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Paths that belong to git internals and must never be entered or crossed.
 struct GitBoundary {
-    top_dotgit: PathBuf,
+    top: PathBuf,
     gitdir: PathBuf,
     common: PathBuf,
 }
@@ -22,18 +22,20 @@ struct GitBoundary {
 impl GitBoundary {
     fn new(top: &Path, gitdir: &Path, common: &Path) -> Self {
         Self {
-            top_dotgit: top.join(".git"),
+            top: top.to_path_buf(),
             gitdir: fs::canonicalize(gitdir).unwrap_or_else(|_| gitdir.to_path_buf()),
             common: fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf()),
         }
     }
 
     fn enters(&self, path: &Path) -> bool {
-        path == self.top_dotgit
-            || path.starts_with(&self.top_dotgit)
-            || path == self.gitdir
+        // An independent checkout can live below another repository's .git.
+        // Check each segment at its resolved location, including before '..'.
+        let dotgit = path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"));
+        (dotgit && !self.top.starts_with(path))
             || path.starts_with(&self.gitdir)
-            || path == self.common
             || path.starts_with(&self.common)
     }
 }
@@ -97,34 +99,34 @@ fn resolve_dir_parts(
     Some((cur, missing))
 }
 
-fn clean_components(path: &Path) -> Vec<Component<'_>> {
-    path.components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect()
-}
-
 fn join_missing(base: PathBuf, missing: Vec<OsString>) -> PathBuf {
     missing.into_iter().fold(base, |p, part| p.join(part))
 }
 
 /// Resolve parent directory segments strictly, keeping the final normal name
 /// as written (so trailing symlinks and removed files stay intact).
-fn real_path(path: &Path, fold: bool, forbid: &GitBoundary) -> Option<PathBuf> {
-    let comps = clean_components(path);
-    let last = comps.last()?;
-    let Component::Normal(name) = last else {
-        let (cur, missing) = resolve_dir_parts(&comps, forbid)?;
-        return Some(join_missing(cur, missing));
-    };
-    let parent_comps = &comps[..comps.len() - 1];
-    let (canon_parent, missing) = resolve_dir_parts(parent_comps, forbid)?;
-    if missing.is_empty() {
-        let final_name =
-            kept(&canon_parent.join(name), fold).unwrap_or_else(|| name.to_os_string());
-        Some(canon_parent.join(final_name))
-    } else {
-        Some(join_missing(canon_parent, missing).join(name))
+fn real_path(base: &Path, path: &Path, fold: bool, forbid: &GitBoundary) -> Option<PathBuf> {
+    // Joining onto a Windows verbatim path would collapse '..' before we can
+    // check the preceding directory. Keep the input components intact.
+    let mut parts = Vec::new();
+    if !path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(_))) {
+        parts.extend(base.components());
     }
+    parts.extend(path.components().filter(|part| *part != Component::CurDir));
+    let (dirs, leaf) = match parts.split_last() {
+        Some((Component::Normal(name), dirs)) if !explicit_dir(path) => (dirs, Some(*name)),
+        _ => (parts.as_slice(), None),
+    };
+    let (mut found, missing) = resolve_dir_parts(dirs, forbid)?;
+    let keep_case = fold && missing.is_empty();
+    found = join_missing(found, missing);
+    if let Some(name) = leaf {
+        found.push(name);
+        if let Some(name) = kept(&found, keep_case) {
+            found.set_file_name(name);
+        }
+    }
+    Some(found)
 }
 
 /// The last name of a path as the file system keeps it, where that may not be
@@ -157,33 +159,10 @@ fn explicit_dir(path: &Path) -> bool {
     bytes.len() >= 2 && bytes.ends_with(b".") && is_sep(bytes[bytes.len() - 2])
 }
 
-/// Resolve every component as a directory (following a trailing symlink too,
-/// rejecting dangling symlinks, non-directories, and `.git`).
-fn resolve_dir_path(path: &Path, forbid: &GitBoundary) -> Option<PathBuf> {
-    let comps = clean_components(path);
-    if comps.is_empty() {
-        return None;
-    }
-    let (cur, missing) = resolve_dir_parts(&comps, forbid)?;
-    Some(join_missing(cur, missing))
-}
-
 /// Resolve a caller-named path relative to the canonical top of the worktree.
-fn inside(
-    top: &Path,
-    path: &Path,
-    fold: bool,
-    traverse: bool,
-    forbid: &GitBoundary,
-) -> Option<PathBuf> {
-    if traverse {
-        let found = resolve_dir_path(path, forbid)?;
-        if forbid.enters(&found) {
-            return None;
-        }
-        return found.strip_prefix(top).ok().map(Path::to_path_buf);
-    }
-    let found = real_path(path, fold, forbid)?;
+fn inside(base: &Path, path: &Path, fold: bool, forbid: &GitBoundary) -> Option<PathBuf> {
+    let top = &forbid.top;
+    let found = real_path(base, path, fold, forbid)?;
     if forbid.enters(&found) {
         return None;
     }
@@ -222,12 +201,7 @@ impl WorkDir {
         let fold = platform::NAMES_FOLD || self.git.config_bool("core.ignoreCase", false);
         let mut found = BTreeMap::new();
         for path in paths {
-            if has_dotgit_component(path) {
-                return err("path", format!("路径不能指向或穿过 .git 目录：{path:?}"));
-            }
-            let traverse = explicit_dir(path);
-            let joined = base_dir.join(path);
-            let relative = inside(&top, &joined, fold, traverse, &forbid).ok_or_else(|| {
+            let relative = inside(&base_dir, path, fold, &forbid).ok_or_else(|| {
                 Error::new("path", format!("路径不合法或不在这个工作目录里：{path:?}"))
             })?;
             if has_dotgit_component(&relative) {

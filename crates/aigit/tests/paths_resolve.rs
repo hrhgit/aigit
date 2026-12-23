@@ -28,6 +28,37 @@ fn full_publish_tree(lab: &Lab, dir: &Path, title: &str) -> String {
 }
 
 #[test]
+fn path_publish_checks_git_directories_relative_to_the_checkout() {
+    let lab = Lab::new("paths-under-outer-git");
+    let work = lab.connect("outer/.git/scratch/checkout");
+    lab.write(&work, "f.txt", "seed\n");
+    full_publish_tree(&lab, &work, "seed");
+    lab.write(&work, "f.txt", "updated\n");
+    lab.write(&work, "unlisted.txt", "unlisted\n");
+
+    let absolute = work.join("f.txt").display().to_string();
+    let (commit, mode) = publish_tree(&lab, &work, &[absolute], "absolute");
+    assert_eq!(mode, "paths");
+    assert_eq!(
+        lab.git(&work, &["show", &format!("{commit}:f.txt")]),
+        "updated"
+    );
+    assert_eq!(lab.git(&work, &["ls-tree", &commit, "unlisted.txt"]), "");
+
+    fs::create_dir_all(work.join("nested/.git")).unwrap();
+    for path in [".git/config", "nested/.git/../../f.txt", "missing/../f.txt"] {
+        let named = work.join(path);
+        let result = lab.run(
+            &work,
+            &["publish", "--path", named.to_str().unwrap()],
+            &[],
+            None,
+        );
+        assert_eq!(result.json["error"], "path", "{path}: {}", result.out);
+    }
+}
+
+#[test]
 fn path_publish_rejects_paths_outside_workdir() {
     let lab = Lab::new("paths-outside");
     let work = lab.connect("work");
