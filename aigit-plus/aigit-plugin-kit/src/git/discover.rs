@@ -143,6 +143,11 @@ fn discover_fast(start: &Path) -> Fast {
     };
 
     for dir in anchor.ancestors() {
+        // Even with repository location overrides cleared, the Git search
+        // ceiling still applies when leaving the starting directory.
+        if dir != anchor && std::env::var_os("GIT_CEILING_DIRECTORIES").is_some() {
+            return Fast::AskGit;
+        }
         let dot = dir.join(".git");
         match dot.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {

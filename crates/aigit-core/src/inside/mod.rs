@@ -55,11 +55,16 @@ fn any_set(keys: &[&str]) -> bool {
 pub(crate) fn locate(start: &Path) -> Option<(Located, Inside)> {
     use gix::discover::repository::Path as Found;
     use gix::discover::upwards::{Options, TrustPolicy};
-    if any_set(&ODD_ENVIRONMENT) || any_set(&ODD_SEARCH) {
+    if any_set(&ODD_ENVIRONMENT) {
         return None;
     }
     let start = std::fs::canonicalize(start).ok()?;
     if !start.is_dir() {
+        return None;
+    }
+    // Git's search limits govern the ascent, never the starting directory.
+    // Only ask Git to interpret them when discovery needs to climb.
+    if any_set(&ODD_SEARCH) && !start.join(".git").try_exists().ok()? {
         return None;
     }
     let options = Options {
