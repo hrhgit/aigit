@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use aigit_plugin_kit::{fsutil::try_lock_exclusive_checked, platform::file_stamp};
 use common::{

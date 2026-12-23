@@ -1,7 +1,7 @@
 //! Standalone-workdir subagent turn-end landing/alarms and shared-workdir
 //! subagent failure, background-task, and `due`-clearing handover rules.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::Host;
 use aigit_host_dsh::Dsh;

@@ -1,7 +1,7 @@
 //! Parent and sibling metadata do not route notes. Explicit addresses are
 //! stored on each note, and the default accessor route follows file access.
 
-mod common;
+use crate::common;
 
 use common::{Scene, Sub, base, post_tool, tell as tell_dir, undelivered};
 use serde_json::json;

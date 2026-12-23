@@ -8,7 +8,7 @@
 //!   never clear failed checks or trigger check-pass landing;
 //! - Custom `aigit-agent.check` prefixes participate by their own prefix.
 
-mod common;
+use crate::common;
 
 use common::{Scene, base, post_tool};
 use serde_json::{Value, json};

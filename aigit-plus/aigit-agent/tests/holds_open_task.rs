@@ -6,7 +6,7 @@
 //! by Signal 5 while it still ran) and upreq2 (`task-346`, a 4m40s test run
 //! that ended with code 1).
 
-mod common;
+use crate::common;
 
 use common::{Scene, WAIT_LIMIT, kernel_holds as held, wait_center_idle, wait_for};
 use serde_json::{Value, json};

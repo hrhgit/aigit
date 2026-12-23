@@ -2,7 +2,7 @@
 //! background-hold landing parity, same-version rejection deduplication across all
 //! triggers, and boundary-only rejection delivery.
 
-mod common;
+use crate::common;
 
 use common::{Scene, WAIT_LIMIT, base, post_tool, wait_center_idle, wait_for};
 use serde_json::{Value, json};

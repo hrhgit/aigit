@@ -2,7 +2,7 @@
 //! batched `cat-file --batch` for Markdown headings, `detail.paths` normalization,
 //! and catch-up subprocess count bounds.
 
-mod common;
+use crate::common;
 
 use common::{Scene, collect_git_trace as collect_trace_git_cmds, wait_caught_up};
 use serde_json::json;

@@ -1,7 +1,7 @@
 //! The state kept between hook calls: written by many processes at once,
 //! and read back after a power cut lost its last writes.
 
-mod common;
+use crate::common;
 
 use common::Scene;
 use std::fs;

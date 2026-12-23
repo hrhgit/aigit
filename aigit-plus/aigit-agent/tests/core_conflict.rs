@@ -1,7 +1,7 @@
 //! Who is told about conflicts, and how (docs/plus/agent/landing.md,
 //! "冲突告诉谁", and docs/plus/agent/delivery.md).
 
-mod common;
+use crate::common;
 
 use aigit_plugin_kit::aigit::MERGE_MAIN;
 use common::{Scene, alarm_kinds, tell, undelivered, wait_for};

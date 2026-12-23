@@ -1,5 +1,5 @@
 //! Integration tests for W16, W17, W18, W19, W20, and W21.
-mod common;
+use crate::common;
 
 use common::{Scene, base, wait_for};
 use serde_json::{Value, json};

@@ -2,7 +2,7 @@
 //! cleanup, `SessionEnd` during wake I/O, and idempotent `on-event` redelivery
 //! without rewriting `stirred` or fsyncing.
 
-mod common;
+use crate::common;
 
 use common::wake::{
     FakeAgy, agy_edit, agy_session_start, agy_stop, tell_cmd, wake_token_raw, write_agy_log,

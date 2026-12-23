@@ -7,7 +7,7 @@
 //! - `aigit_agent::core::delivery::note::{Note, TELL}`
 //! - `common::native_hosts`
 
-mod common;
+use crate::common;
 
 use aigit_agent::core::area::{Kind, is_new_area, kind, parent};
 use aigit_agent::core::delivery::note::{Note, TELL};

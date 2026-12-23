@@ -2,11 +2,10 @@
 //! dedup window, session switch during wake, wake-lock failure isolation,
 //! `wake_dirty` recheck pass, and post-write read-timeout deferral.
 
-mod common;
+use crate::common;
 #[path = "wake_concurrency/read_timeout.rs"]
 mod read_timeout;
-#[path = "common/wake_server.rs"]
-mod wake_server;
+use crate::wake_server;
 
 use common::wake::{FakeAgy, agy_session_start, agy_stop, tell_cmd, wake_token_raw, write_agy_log};
 use common::{Scene, tell, undelivered};

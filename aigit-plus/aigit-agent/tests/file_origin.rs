@@ -1,5 +1,5 @@
 //! Sources follow the work, and only appear on a relevant tool call.
-mod common;
+use crate::common;
 
 use common::{Scene, wait_caught_up};
 use serde_json::json;

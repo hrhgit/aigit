@@ -1,11 +1,9 @@
 //! End-to-end wire tests. Real agent and repositories, standalone fake adapter.
-mod common;
-#[path = "host_extensions/fixture.rs"]
-mod fixture;
+use crate::common;
+use crate::fixture;
 #[path = "host_wire/late_events.rs"]
 mod late_events;
-#[path = "host_extensions/wire.rs"]
-mod wire;
+use crate::wire;
 
 use common::{Scene, tell, wait_for};
 use fixture::{adapter, recorded};

@@ -1,5 +1,5 @@
 //! Priority, ownership, cleanup, eviction, and peer conflict caching.
-mod common;
+use crate::common;
 
 use common::{Scene, Sub, undelivered, wait_dir_caught_up, wait_for};
 use serde_json::{Value, json};

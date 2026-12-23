@@ -1,7 +1,7 @@
 //! Hold concurrency, session boundaries, per-agent isolation, visitor holds,
 //! release ordering, and wrong-format recovery tests (`#02` #6–9).
 
-mod common;
+use crate::common;
 
 use common::{
     Scene, base, hold_keys, kernel_holds as held, post_tool, tell, wait_for, wait_hook_seq_after,

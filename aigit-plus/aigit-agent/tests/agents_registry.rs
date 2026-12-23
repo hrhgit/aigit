@@ -3,7 +3,7 @@
 //! single-pass `where_dir` without an 8-path cap, and `agy` visitor main-checkout
 //! warning deferral.
 
-mod common;
+use crate::common;
 
 use common::{Scene, Sub};
 use serde_json::{Value, json};

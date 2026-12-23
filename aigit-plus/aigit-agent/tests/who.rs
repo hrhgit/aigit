@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{Scene, post_tool};
 use serde_json::json;

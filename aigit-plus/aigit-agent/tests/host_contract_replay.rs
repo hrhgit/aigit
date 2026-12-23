@@ -2,7 +2,7 @@
 //! lock-free deferred lineage, four-host rendering/decision parity, and
 //! fictional in-memory fifth-host forward driving.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, Host, HostCapabilities, Moment, NoResolvers, Reply,

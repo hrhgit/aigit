@@ -2,7 +2,7 @@
 //! (default 2s) and does not scale linearly with the number of work directories
 //! (`docs/plus/agent/state.md`).
 
-mod common;
+use crate::common;
 
 use common::{Scene, bin_dir, wait_for};
 use serde_json::Value;

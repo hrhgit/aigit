@@ -12,7 +12,7 @@
 
 ```sh
 cargo test -p aigit-host-agy
-cargo test -p aigit-agent --test agy_events --test agy_tools --test agy_reply --test agy_e2e --test agy_wake --test host_parity_replay
+cargo test -p aigit-agent --test all -- agy_events:: agy_tools:: agy_reply:: agy_e2e:: agy_wake:: host_parity_replay::
 cargo test -p aigit-setup --test agy_preserve --test claims --test hosts --test scale --test workdirs
 ```
 

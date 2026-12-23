@@ -2,11 +2,9 @@
 //! timeout, abnormal exit, malformed/truncated JSON, explicit/pre-spawn not-sent,
 //! confirmed delivery, no blind relaunch, session isolation, and next-hook delivery.
 
-mod common;
-#[path = "host_extensions/fixture.rs"]
-mod fixture;
-#[path = "host_extensions/wire.rs"]
-mod wire;
+use crate::common;
+use crate::fixture;
+use crate::wire;
 
 use aigit_plugin_kit::platform;
 use common::{Scene, wait_for};

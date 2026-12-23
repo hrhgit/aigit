@@ -1,7 +1,7 @@
 //! `aigit-agent status` top-level alarm attribution, current-directory-first
 //! ordering, and state-file vs `status` consistency for undelivered notes.
 
-mod common;
+use crate::common;
 
 use common::{Scene, undelivered};
 use serde_json::Value;

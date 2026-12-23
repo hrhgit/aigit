@@ -2,7 +2,7 @@
 //! staleness checks, dynamically computed alarms (no `inbox.alarms`), and
 //! `is_idle_without_work` skipping new `caught-up` notes on idle directories.
 
-mod common;
+use crate::common;
 
 use common::{Scene, WAIT_LIMIT, post_tool, wait_center_idle, wait_for_ok};
 use serde_json::{Value, json};

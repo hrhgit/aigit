@@ -5,7 +5,7 @@
 //! and when blocked, a once-only plain note is delivered on the next read or edit of
 //! any file of that version.
 
-mod common;
+use crate::common;
 
 use common::{Scene, base, post_tool};
 use serde_json::{Value, json};

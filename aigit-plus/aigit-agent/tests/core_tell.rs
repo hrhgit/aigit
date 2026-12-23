@@ -1,7 +1,7 @@
 //! `aigit -C <dir> agent tell` and `aigit agent status`
 //! (docs/plus/agent/hooks.md, `aigit agent tell`).
 
-mod common;
+use crate::common;
 
 use common::wake::tell_cmd;
 use common::{Scene, Sub, tell, undelivered};

@@ -2,7 +2,7 @@
 //! "回合结束等待"); landings in the middle of a turn do not wait, and
 //! a failure is a todo hung on the files of that landing.
 
-mod common;
+use crate::common;
 
 use common::{Scene, base, tell, undelivered, wait_for};
 use std::time::Instant;

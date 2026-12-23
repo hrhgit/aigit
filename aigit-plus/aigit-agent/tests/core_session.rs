@@ -3,7 +3,7 @@
 //! the next session, with an alarm meanwhile, and are handed over at the end
 //! of a turn there, not at its start.
 
-mod common;
+use crate::common;
 
 use common::{Scene, alarm_kinds_from, tell, undelivered, undelivered_from, wait_for};
 use serde_json::Value;

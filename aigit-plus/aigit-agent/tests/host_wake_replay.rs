@@ -1,7 +1,7 @@
 //! Replay tests for Phase 1 reverse-wake boundary (`WakeAdapter` / `WakeRegistry`)
 //! and lock-free deferred lineage / wake-address resolution with session-switch guards.
 
-mod common;
+use crate::common;
 #[path = "host_wake_replay/deferred.rs"]
 mod deferred;
 

@@ -1,7 +1,7 @@
 //! Deferred delivery at session and turn boundaries:
 //! every host (`claude`, `codex`, `agy`, `dsh`) has a working delivery path both
 //! on normal `TurnEnd` AND when `TurnEnd` cannot deliver (next turn start delivers!).
-mod common;
+use crate::common;
 
 use common::wake::{agy_edit, agy_session_start, agy_stop};
 use common::{Scene, base, wait_dir_caught_up, wait_for};

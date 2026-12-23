@@ -4,7 +4,7 @@
 //! - Codex `--ephemeral` / missing `sessions/` refuses wake without `CODEX_HOME` fallback;
 //! - `SessionEnd` clears `session.wake_to`.
 
-mod common;
+use crate::common;
 
 use common::Scene;
 use common::wake::{

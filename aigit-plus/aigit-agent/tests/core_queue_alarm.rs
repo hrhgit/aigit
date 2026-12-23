@@ -4,7 +4,7 @@
 //! (never blocking Stop or waking an idle session), and withdrawn once the
 //! entry finishes.
 
-mod common;
+use crate::common;
 
 use common::{Scene, undelivered, wait_for};
 use serde_json::{Value, json};

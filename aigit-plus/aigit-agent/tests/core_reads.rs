@@ -2,7 +2,7 @@
 //! work later (`aigit agent status`: `read`, `wrote`, `--path`). Only
 //! recorded; nothing is said to the agent because of it.
 
-mod common;
+use crate::common;
 
 use common::{Scene, post_tool};
 use serde_json::{Value, json};

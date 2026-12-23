@@ -2,7 +2,7 @@
 //! they were worked out from, and words their teller is checking again
 //! (docs/plus/agent/premise.md).
 
-mod common;
+use crate::common;
 
 use common::wake::tell_cmd;
 use common::{

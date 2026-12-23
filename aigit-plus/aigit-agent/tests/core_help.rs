@@ -1,6 +1,6 @@
 //! `--help` after any command prints its usage and does nothing else.
 
-mod common;
+use crate::common;
 
 use common::{Scene, bin_dir};
 use serde_json::Value;

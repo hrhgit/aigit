@@ -3,7 +3,7 @@
 //! - two-machine same-path regression (`parse_change_dir` ignores remote `gone: null` changes);
 //! - `conflict::peers` reporting `latest` errors instead of swallowing them.
 
-mod common;
+use crate::common;
 
 #[cfg(unix)]
 use common::Scene;

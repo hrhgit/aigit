@@ -1,12 +1,7 @@
 //! Host adapters count notes as delivered after a native write.
 //! Exercise both the protocol receipt and real hook pipes in temporary repositories.
 
-mod common;
-#[allow(dead_code)]
-#[path = "host_extensions/fixture.rs"]
-mod fixture;
-#[path = "host_extensions/wire.rs"]
-mod wire;
+use crate::common;
 
 #[path = "host_receipts/mod.rs"]
 mod repro;

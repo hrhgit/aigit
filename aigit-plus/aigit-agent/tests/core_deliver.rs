@@ -3,7 +3,7 @@
 //! the call just before changed; untouched todos at the end of the turn,
 //! untouched notes never.
 
-mod common;
+use crate::common;
 
 use common::{Scene, tell as tell_dir, undelivered};
 use serde_json::{Value, json};

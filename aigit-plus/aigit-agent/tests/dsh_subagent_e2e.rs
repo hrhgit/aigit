@@ -1,5 +1,5 @@
 //! End-to-end JS plugin bridge tests for dsh subagent lineage and subagent end flows.
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{HookEvent, Host, Moment, Subagent, SubagentMoment};
 use aigit_host_dsh::Dsh;

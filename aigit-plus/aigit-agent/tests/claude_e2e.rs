@@ -1,5 +1,5 @@
 //! End-to-end CLI hook flow and offline validation of `hosts/claude/`.
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd, TurnOutcome};
 use aigit_plugin_kit::aigit::MERGE_MAIN;

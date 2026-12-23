@@ -2,6 +2,7 @@
 name = "aigit-agent"
 version.workspace = true
 edition.workspace = true
+autotests = false
 
 [lib]
 path = "src/lib.rs"
@@ -29,3 +30,7 @@ aigit-host-codex = { path = "adapters/codex" }
 aigit-host-dsh = { path = "adapters/dsh" }
 proptest = "1"
 tempfile = "3"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

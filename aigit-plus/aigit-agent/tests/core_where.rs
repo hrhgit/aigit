@@ -1,7 +1,7 @@
 //! Which work directory a hook call is about (docs/plus/agent/subagents.md,
 //! `where_dir::resolve`): the one holding the files the call names, else the session's.
 
-mod common;
+use crate::common;
 
 use common::{Scene, hook_git_trace, post_tool, tell, undelivered};
 use serde_json::json;

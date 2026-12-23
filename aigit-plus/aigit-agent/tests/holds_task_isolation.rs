@@ -5,7 +5,7 @@
 //! - scoped M-06 reclaim (reclaims only unidentified foreground holds on
 //!   `!before_model` hosts) and reliable-identity promotion target.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, Moment, NoResolvers, Reply, ReplyCapabilities,

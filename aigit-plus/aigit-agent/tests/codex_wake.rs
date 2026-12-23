@@ -1,6 +1,6 @@
 //! Integration tests for waking an idle Codex session via `codex queue`.
 
-mod common;
+use crate::common;
 #[path = "codex_wake/timeout.rs"]
 mod timeout;
 

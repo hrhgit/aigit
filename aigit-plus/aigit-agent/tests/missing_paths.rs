@@ -1,7 +1,7 @@
 //! Missing/deleted paths are dropped from plain notes before delivery and
 //! before `status` lists `held` (agentfix16 #5).
 
-mod common;
+use crate::common;
 
 use common::{Scene, tell, wait_caught_up, wait_for};
 

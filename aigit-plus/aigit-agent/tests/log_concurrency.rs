@@ -2,7 +2,7 @@
 //! processes must produce one complete JSON object per line with no interleaved
 //! lines or stray blank lines.
 
-mod common;
+use crate::common;
 
 use common::TempDirGuard;
 use serde_json::{Value, json};

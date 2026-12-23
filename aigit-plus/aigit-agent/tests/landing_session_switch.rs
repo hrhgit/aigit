@@ -4,7 +4,7 @@
 //! different changes, and unlanded work) still follow the normal landing plan
 //! (docs/plus/agent/landing.md).
 
-mod common;
+use crate::common;
 
 use common::{Scene, post_tool};
 use serde_json::json;

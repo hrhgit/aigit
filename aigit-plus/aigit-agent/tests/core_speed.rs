@@ -1,6 +1,6 @@
 //! How many gits a hook starts: the hook runs at every step of the agent.
 
-mod common;
+use crate::common;
 
 #[cfg(unix)]
 use common::bin_dir;

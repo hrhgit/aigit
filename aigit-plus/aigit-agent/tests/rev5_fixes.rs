@@ -1,5 +1,5 @@
 //! Regression tests for review items X26, X27, X28, X31, X35, X36, X37, and X42.
-mod common;
+use crate::common;
 
 use common::{Scene, base, wait_for};
 use serde_json::{Value, json};

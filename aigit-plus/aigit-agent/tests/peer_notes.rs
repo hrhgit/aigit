@@ -4,7 +4,7 @@
 //! - multiple active peers on the same file combine into one sentence naming each directory;
 //! - mixed active + stale peers combine into one sentence, and gone dirs fall back to change id.
 
-mod common;
+use crate::common;
 
 use common::Scene;
 use serde_json::{Value, json};

@@ -1,7 +1,7 @@
 //! Native adapter receipts for broken stdout writes and delayed confirmations.
 
+use super::super::held;
 use crate::common::{Scene, base, post_tool, tell};
-use crate::held;
 use serde_json::{Value, json};
 
 fn stop_payload(scene: &Scene, dir: &str, session: &str) -> Value {

@@ -2,7 +2,7 @@
 //! single `may_land` gate, and unified late-after-end handling
 //! (docs/plus/agent/landing.md, "落地边界").
 
-mod common;
+use crate::common;
 
 use common::wake::{agy_edit, agy_hook, agy_session_start};
 use common::{Scene, Sub, base, kernel_holds as held, main_subject, post_tool, wait_caught_up};

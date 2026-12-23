@@ -1,7 +1,7 @@
 //! Per-agent `caught-up` isolation, ancestor verification, secondary catch-up
 //! `due` preservation, and partial/unconfirmed read exclusion.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::Host;
 use aigit_host_agy::Agy;

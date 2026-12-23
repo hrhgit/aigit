@@ -2,7 +2,7 @@
 //! version (agentfix16 #4), verified across all four hosts: Claude Code, Codex,
 //! agy, and dsh.
 
-mod common;
+use crate::common;
 
 use common::wake::agy_hook;
 use common::{Scene, base, kernel_holds, wait_caught_up};

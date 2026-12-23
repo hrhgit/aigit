@@ -1,14 +1,13 @@
 //! External host setup through the real agent entry point, in isolated Git repositories.
 
-mod common;
+use crate::common;
 
 use aigit_agent::extension::{invoke, selected};
 use aigit_plugin_kit::testing::{RunOut, TestRepo};
 use serde_json::{Value, json};
 #[path = "host_extensions/direct.rs"]
 mod direct;
-#[path = "host_extensions/fixture.rs"]
-mod fixture;
+use crate::fixture;
 #[path = "host_extensions/launch.rs"]
 mod launch;
 #[path = "host_extensions/validation.rs"]

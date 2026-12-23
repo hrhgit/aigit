@@ -53,6 +53,7 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
     let mut capabilities = Map::new();
+    let mut current_sessions = Map::new();
     let selected = match wanted {
         Some(ids) => ids
             .iter()
@@ -79,6 +80,12 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
         if let Some(value) = reply.get("capabilities").filter(|value| value.is_object()) {
             capabilities.insert(id.to_owned(), value.clone());
         }
+        // An absent key means the adapter cannot identify the calling session.
+        if let Some(current) = reply.get("current_session")
+            && (current.is_null() || current.is_string())
+        {
+            current_sessions.insert(id.to_owned(), current.clone());
+        }
         let items = reply["sessions"].as_array().expect("validated host reply");
         for item in items {
             if let Some(ids) = wanted
@@ -104,6 +111,7 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
         "sessions": sessions,
         "errors": errors,
         "capabilities": capabilities,
+        "current_sessions": current_sessions,
     }))
 }
 

@@ -2,7 +2,7 @@
 //! orphan `config.worktree` handling, lock-free wake refresh, and
 //! lightweight `turn_wait` polling.
 
-mod common;
+use crate::common;
 
 use common::{Scene, hook_git_trace, post_tool};
 use serde_json::json;

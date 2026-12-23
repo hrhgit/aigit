@@ -3,7 +3,7 @@
 //! Runs the real `aigit` binary dispatching to the same-build `aigit-agent`
 //! plugin across temporary repositories and work directories.
 
-mod common;
+use crate::common;
 
 use common::{Scene, bin_dir};
 use serde_json::Value;

@@ -1,6 +1,6 @@
 //! Once-only notification of reverted landings (#196).
 //! (docs/plan-revert.md §4-§5).
-mod common;
+use crate::common;
 
 use common::wake::{FakeAgy, agy_edit, agy_session_start, agy_stop, wake_token_raw, write_agy_log};
 use common::{Scene, undelivered, wait_dir_caught_up, wait_for};

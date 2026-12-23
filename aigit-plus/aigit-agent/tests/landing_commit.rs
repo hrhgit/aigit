@@ -1,7 +1,7 @@
 //! Clean agent commit landing boundary, `Aigit-Catch-Up` trailer detection,
 //! and external/human commit non-misattribution (docs/plus/agent/landing.md, "落地边界").
 
-mod common;
+use crate::common;
 
 use common::wake::agy_hook;
 use common::{Scene, base, main_subject, post_tool, wait_caught_up, wait_for};

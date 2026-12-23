@@ -1,7 +1,7 @@
 //! `BeforeTool` single-table rules, `hosts --emit-matchers` parity, unified
 //! hook-name conflict checks, and single parse-path verification.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::Host;
 use aigit_host_agy::Agy;

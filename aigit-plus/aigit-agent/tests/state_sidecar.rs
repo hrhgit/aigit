@@ -1,7 +1,7 @@
 //! Sidecar `<key>.seen.json`, looklog `reads/<key>.log` generation/identity,
 //! bounded finished notes, light-lock sidecar skipping, and sidecar error handling.
 
-mod common;
+use crate::common;
 
 use common::{Scene, Sub, base, kernel_holds, post_tool, tell, undelivered};
 use serde_json::{Value, json};

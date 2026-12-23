@@ -1,7 +1,7 @@
 //! End-to-end binary hook flow, JS plugin bridge, stderr forwarding, and
 //! offline verification of `hosts/dsh/`.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply};
 use common::TempDirGuard;

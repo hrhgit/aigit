@@ -1,7 +1,7 @@
 //! Real wave4-log replay tests, agy `task_id` / `schedule` / `manage_task`
 //! guards (II.6), and `agy/bg.rs` header-only classification tests (II.7).
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::Host;
 use common::{Scene, WAIT_LIMIT, kernel_holds as held, wait_center_idle, wait_for};

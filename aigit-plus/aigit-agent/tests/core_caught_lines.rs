@@ -3,7 +3,7 @@
 //! where in the file main changed it; not when the agent's own command
 //! changes files; also when the agent reads the file again.
 
-mod common;
+use crate::common;
 
 use common::{Scene, wait_caught_up};
 

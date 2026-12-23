@@ -2,7 +2,7 @@
 //! cross-session messaging Unix socket.
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use aigit_plugin_kit::testing::socket_temp_root;
 use common::Scene;

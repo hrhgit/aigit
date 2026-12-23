@@ -2,7 +2,7 @@
 //! `on-event` single-call batch view lookup, `detail.infra`-only env fault classification,
 //! and regression guards for coherence audit #03 (items #1–#8), #112, and S-12.
 
-mod common;
+use crate::common;
 #[path = "landing_outcomes/merge_rules.rs"]
 mod merge_rules;
 #[cfg(unix)]

@@ -1,11 +1,7 @@
 //! External host protocol IO lifecycle tests: real `aigit` and `aigit-agent`
 //! processes over real OS pipes in isolated temporary repositories.
-mod common;
-#[allow(dead_code)]
-#[path = "host_extensions/fixture.rs"]
-mod fixture;
-#[path = "host_extensions/wire.rs"]
-mod wire;
+use crate::common;
+use crate::wire;
 
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::{isolate_test_env, wait_until};
@@ -27,7 +23,7 @@ const SINGLE_TIMEOUT_BOUND: Duration = Duration::from_secs(9);
 const PROMPT_BOUND: Duration = Duration::from_secs(3);
 
 impl Host<'_> {
-    fn quiet(&self, moment: &str) {
+    fn quiet_bounded(&self, moment: &str) {
         let mut child = self.start(&self.request(moment));
         let reply = read_json(&mut child);
         assert_eq!(reply["ok"], true, "{reply}");
@@ -170,8 +166,8 @@ fn unread_large_reply_exits_within_single_timeout_keeps_todo_and_other_dir_works
     let scene = Scene::new("wire-io-unread-large", &["a", "b"]);
     let a = Host::new(&scene, "a", "alpha");
     let b = Host::new(&scene, "b", "beta");
-    a.quiet("session_start");
-    b.quiet("session_start");
+    a.quiet_bounded("session_start");
+    b.quiet_bounded("session_start");
     a.send("work", &large_todo_text());
 
     let started = Instant::now();
@@ -200,7 +196,7 @@ fn unread_large_reply_exits_within_single_timeout_keeps_todo_and_other_dir_works
 fn half_drained_reply_resumed_after_timeout_cannot_emit_ghost_ok_frame() {
     let scene = Scene::new("wire-io-half-resume", &["a"]);
     let a = Host::new(&scene, "a", "alpha");
-    a.quiet("session_start");
+    a.quiet_bounded("session_start");
     a.send("work", &large_todo_text());
 
     let (mut child, mut rx, prefill) = spawn_with_stdout_free(&a, &a.request("turn_end"), 4096);
@@ -240,8 +236,8 @@ fn small_half_frame_read_and_half_frame_stdin_exit_bounded_and_keep_todo() {
     let scene = Scene::new("wire-io-half-frames", &["a", "b"]);
     let a = Host::new(&scene, "a", "alpha");
     let b = Host::new(&scene, "b", "beta");
-    a.quiet("session_start");
-    b.quiet("session_start");
+    a.quiet_bounded("session_start");
+    b.quiet_bounded("session_start");
     a.send("work", "keep me safe");
 
     // 1) Half-frame stdout read on small reply (40 bytes read, never sends ack).
@@ -285,8 +281,8 @@ fn never_ack_and_late_stdin_close_release_pending_and_keep_other_dir_usable() {
     let scene = Scene::new("wire-io-ack-lifecycle", &["a", "b"]);
     let a = Host::new(&scene, "a", "alpha");
     let b = Host::new(&scene, "b", "beta");
-    a.quiet("session_start");
-    b.quiet("session_start");
+    a.quiet_bounded("session_start");
+    b.quiet_bounded("session_start");
     a.send("work", "stay pending");
 
     // 1) Never send ack; keep stdin open past timeout and close late.
@@ -327,7 +323,7 @@ fn never_ack_and_late_stdin_close_release_pending_and_keep_other_dir_usable() {
 fn confirmed_write_blocks_preserve_settlement_and_broken_stdout_recovers() {
     let scene = Scene::new("wire-io-confirm-write", &["a"]);
     let a = Host::new(&scene, "a", "alpha");
-    a.quiet("session_start");
+    a.quiet_bounded("session_start");
 
     // Measure exact reply line length so reply 1 fits with 8 bytes free, blocking reply 2 (~45 B).
     a.send("work", "exact-fit-todo");
@@ -437,8 +433,8 @@ fn reverse_wake_half_frame_and_held_stdout_bound_exit_kill_group_and_keep_todo()
         Host::with_program(&scene, "b", "beta", pb),
     );
     for h in [&a, &b] {
-        h.quiet("session_start");
-        h.quiet("turn_end");
+        h.quiet_bounded("session_start");
+        h.quiet_bounded("turn_end");
     }
 
     // 1) Wake returns half JSON frame and exits 0 -> Unconfirmed, todo kept.
@@ -449,7 +445,7 @@ fn reverse_wake_half_frame_and_held_stdout_bound_exit_kill_group_and_keep_todo()
 
     // 2) Wake prints delivered JSON then leaves grandchild holding stdout -> timeout kills group,
     //    todo kept (not falsely delivered), and dir b wakes normally concurrently.
-    a.quiet("turn_end");
+    a.quiet_bounded("turn_end");
     fs::write(a.program.with_extension("mode"), "hold-stdout").unwrap();
     fs::write(b.program.with_extension("mode"), "ok").unwrap();
     let started = Instant::now();

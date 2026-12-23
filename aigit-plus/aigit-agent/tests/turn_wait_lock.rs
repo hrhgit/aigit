@@ -5,7 +5,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use common::{Scene, base, bin_dir, tell, wait_for, write_exec, write_stdin};
 use serde_json::{Value, json};

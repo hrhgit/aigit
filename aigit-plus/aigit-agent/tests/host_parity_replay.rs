@@ -1,7 +1,7 @@
 //! Four-host normalization, rendering positive/negative replay, and
 //! same-facts decision parity across Claude Code, Codex, agy, and dsh.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{CONTRACT_VERSION, HookInput, Host, Output, Reply, WakeWitness};
 use aigit_host_agy::Agy;

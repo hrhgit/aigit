@@ -1,7 +1,7 @@
 //! Output into a pipe whose reader went away ends quietly, as git does.
 //! (Git-directory discovery tests now live in `tests/repo_discover.rs`.)
 
-mod common;
+use crate::common;
 
 use common::Scene;
 use std::process::{Command, Stdio};

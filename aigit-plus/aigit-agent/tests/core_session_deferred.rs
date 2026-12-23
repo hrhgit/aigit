@@ -2,7 +2,7 @@
 //! host takeover during deferred wake discovery and foreign mid-session attach
 //! during deferred lineage resolution, paired with same-host controls.
 
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, HookResolvers, HostBinding, Lineage, Moment,

@@ -3,7 +3,7 @@
 //! commits of this directory, it is a landing boundary and lands immediately
 //! using the unlanded commit title(s), never the merge commit's own title.
 
-mod common;
+use crate::common;
 
 use common::wake::agy_hook;
 use common::{Scene, main_subject};

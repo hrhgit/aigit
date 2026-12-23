@@ -1,5 +1,5 @@
 //! End-to-end binary hook flow and offline validation of `hosts/codex/`.
-mod common;
+use crate::common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd, TurnOutcome};
 use serde_json::{Value, json};

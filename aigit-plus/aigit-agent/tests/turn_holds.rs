@@ -3,7 +3,7 @@
 //! background holds, host-agnostic dsh/Claude/Codex parity, and pre-enqueue
 //! release ordering (coherence audit #02 items #2–#5, S-05, M-06).
 
-mod common;
+use crate::common;
 
 use common::{Scene, Sub, base, hold_keys, kernel_holds as held, post_tool};
 use serde_json::json;

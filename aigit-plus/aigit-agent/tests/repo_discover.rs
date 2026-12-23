@@ -2,7 +2,7 @@
 //! override handling, `reftable` `head_fast`, symlink + `..` path containment,
 //! and rejecting `.git/...` paths in `tell`.
 
-mod common;
+use crate::common;
 
 use common::{Scene, collect_git_trace};
 use serde_json::{Value, json};

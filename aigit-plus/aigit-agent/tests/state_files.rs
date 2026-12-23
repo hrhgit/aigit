@@ -1,7 +1,7 @@
 //! State files (`<key>.json`), single read path, corruption/format checks,
 //! `0600` privacy, locking, symlink key normalization, and `prune_missing`.
 
-mod common;
+use crate::common;
 
 use common::{Scene, tell, wait_for};
 use serde_json::{Value, json};

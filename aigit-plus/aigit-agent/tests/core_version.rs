@@ -1,7 +1,7 @@
 //! `agent tell --version`: words that hold only for the version they were
 //! worked out from (docs/plus/agent/premise.md).
 
-mod common;
+use crate::common;
 
 use common::wake::tell_cmd;
 use common::{Scene, tell as tell_dir, undelivered, wait_for_ok, wait_hook_seq_after};

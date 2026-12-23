@@ -3,7 +3,7 @@
 //! `unfinished`, and `declined` plus inspectable exit paths (matching completion,
 //! explicit idle Stop, SessionEnd, and bounded independent expiry).
 
-mod common;
+use crate::common;
 
 use common::{Scene, hold_keys, kernel_holds as held, wait_for_ok};
 use serde_json::{Value, json};

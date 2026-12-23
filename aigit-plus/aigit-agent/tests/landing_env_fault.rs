@@ -1,7 +1,7 @@
 //! Landing environment faults (`land_env`), turn-end publish failures, and
 //! recovery of externally triggered or post-crash rejected queue entries.
 
-mod common;
+use crate::common;
 
 use common::{Scene, alarm_kinds_from, base, undelivered_from, wait_for};
 use serde_json::json;

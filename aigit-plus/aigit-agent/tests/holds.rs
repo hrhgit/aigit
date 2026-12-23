@@ -6,7 +6,7 @@
 //!   pending keyed by `call:<seq>`).
 //! - Promoting `K` foreground holds calls `aigit hold` once.
 
-mod common;
+use crate::common;
 
 use common::{
     Scene, WAIT_LIMIT, base, hold_keys, kernel_holds as held, post_tool, wait_center_idle,

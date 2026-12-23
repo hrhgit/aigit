@@ -3,7 +3,7 @@
 //! directory changed, not on its own work coming back from main; said when
 //! the agent changes one of them or reads it again, once.
 
-mod common;
+use crate::common;
 
 use common::{Scene, wait_caught_up, wait_dir_caught_up, wait_for_ok};
 

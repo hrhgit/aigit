@@ -1,7 +1,7 @@
 //! `on-event` handling: skipping idle 0-todo wake, single-dir lock failure
 //! isolation, symlinked workdir matching, and `closed` event cleanup.
 
-mod common;
+use crate::common;
 
 #[cfg(unix)]
 use common::bin_dir;

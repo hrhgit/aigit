@@ -32,6 +32,8 @@ pub(super) struct SessionResponse {
     id: &'static str,
     session_queue: bool,
     session_steer: bool,
+    // Null when queried outside a Codex tool call, e.g. by the sync service.
+    current_session: Option<String>,
     sessions: Vec<SessionRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<Value>,
@@ -46,6 +48,9 @@ pub(super) fn response() -> Result<SessionResponse, String> {
         id: "codex",
         session_queue: true,
         session_steer: true,
+        current_session: std::env::var("CODEX_THREAD_ID")
+            .ok()
+            .filter(|id| aigit_host_kit::launch::is_session_uuid(id)),
         sessions: sessions.into_values().collect(),
         capabilities: read_capabilities(&home),
     })
