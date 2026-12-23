@@ -168,7 +168,7 @@ pub(super) fn after_tool(
         &read_ranges,
         main_warnings,
     );
-    let hits = origin::collect(call, state, recipient, &step.files);
+    let hits = origin::collect(call, state, &agent, &step.files);
     record_seen(
         call,
         state,
