@@ -29,10 +29,27 @@ pub fn resolve(
         return Err(Error::new("argument", "收件机器或会话标题不能为空"));
     }
 
-    if is_machine_id(destination) {
-        return resolve_known_machine(state, destination.to_owned(), session_query, to_agent, true);
+    if let Some(machine) = find_machine(start, destination)? {
+        return resolve_known_machine(
+            state,
+            machine,
+            session_query,
+            to_agent,
+            is_machine_id(destination),
+        );
+    }
+    if session_query.is_some() {
+        return Err(unknown_machine(destination));
     }
 
+    resolve_global_title(state, destination, to_agent)
+}
+
+/// 查询和发送共用同一份机器目录。只有发送时可以把未命中的名称当作会话标题。
+pub fn find_machine(start: &Path, destination: &str) -> Result<Option<String>> {
+    if is_machine_id(destination) {
+        return Ok(Some(destination.to_owned()));
+    }
     let machines = machine_list(start)?;
     let named: Vec<_> = machines
         .iter()
@@ -51,18 +68,14 @@ pub fn resolve(
             ),
         ));
     }
-    if let Some(machine) = named.first() {
-        return resolve_known_machine(state, machine.id.clone(), session_query, to_agent, false);
-    }
+    Ok(named.first().map(|machine| machine.id.clone()))
+}
 
-    if session_query.is_some() {
-        return Err(Error::new(
-            "target_not_found",
-            format!("没有找到机器名 {destination}，请先运行 aigit multi status --json 查看机器名"),
-        ));
-    }
-
-    resolve_global_title(state, destination, to_agent)
+pub fn unknown_machine(destination: &str) -> Error {
+    Error::new(
+        "target_not_found",
+        format!("没有找到机器名 {destination}，请先运行 aigit multi status --json 查看机器名"),
+    )
 }
 
 pub fn is_machine_id(value: &str) -> bool {

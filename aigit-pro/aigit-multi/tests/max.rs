@@ -268,6 +268,15 @@ fn messages_resolve_machine_names_and_session_titles() {
     assert_eq!(records[0]["dir"], receiver.repo().to_str().unwrap());
     assert_eq!(records[0]["idle_since"], 456);
 
+    let receiver_id = receiver.machine_id();
+    for machine in ["receiver", receiver_id.as_str()] {
+        let filtered = assert_ok(&run(sender, "message", &["sessions", "--machine", machine]));
+        let sessions = filtered["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{filtered}");
+        assert_eq!(sessions[0]["machine"], receiver_id);
+        assert_eq!(sessions[0]["title"], "Remote communication test");
+    }
+
     let named = assert_ok(&run(
         sender,
         "message",

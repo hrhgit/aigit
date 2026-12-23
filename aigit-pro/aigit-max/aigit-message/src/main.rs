@@ -40,7 +40,7 @@ enum Command {
         /// Agent 类型，或完整的 Agent/会话号。
         #[arg(long)]
         to_agent: Option<String>,
-        /// 精确的会话号，可与 --to-agent 组合。
+        /// 会话号或会话标题，可与 --to-agent 组合。
         #[arg(long)]
         to_session: Option<String>,
         #[arg(long)]
@@ -53,6 +53,7 @@ enum Command {
     },
     /// 列出各机器上报的会话，优先按标题查找。
     Sessions {
+        /// 机器名或完整机器号。
         #[arg(long)]
         machine: Option<String>,
         #[arg(long)]
@@ -262,13 +263,19 @@ fn sessions(
     let history_errors = sessions::refresh(git, &start, &local_machine)?;
     let sync_error = sync_once(&start).err();
     let state = sessions::directory(git)?;
+    let machine = match machine.map(str::trim) {
+        Some(name) => {
+            Some(target::find_machine(&start, name)?.ok_or_else(|| target::unknown_machine(name))?)
+        }
+        None => None,
+    };
     let query = search
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_lowercase);
     let mut entries = Vec::new();
     for (machine_id, snapshot) in &state.sessions {
-        if machine.is_some_and(|wanted| wanted != machine_id) {
+        if machine.as_ref().is_some_and(|wanted| wanted != machine_id) {
             continue;
         }
         for session in &snapshot.sessions {

@@ -51,7 +51,7 @@ aigit board delete task
 ```sh
 aigit multi status --json
 aigit message sessions
-aigit message sessions --machine <完整机器号> --agent codex --search review
+aigit message sessions --machine <机器名或完整机器号> --agent codex --search review
 aigit message send <完整机器号> "请看一下共享板里的方案"
 aigit message send <完整机器号> "请继续检查" --to-agent codex --to-session session-id
 aigit message send <机器名> "请继续检查" --to-session "会话标题"
