@@ -36,11 +36,17 @@ pub struct TestRepo {
     wait_idle: bool,
 }
 
+// Use the same root as Git even when the system temporary directory is an alias.
+fn test_root(prefix: &str, name: &str) -> PathBuf {
+    let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    crate::git::normalize_repo_path(std::env::temp_dir())
+        .join(format!("{prefix}-{}-{n}-{name}", std::process::id()))
+}
+
 impl TestRepo {
     /// 创建一个新的隔离临时目录与空的 git 仓库（`main` 分支），尚未提交也尚未 `aigit init`。
     pub fn new(prefix: &str, name: &str, plugin_bin: impl AsRef<Path>) -> Self {
-        let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!("{prefix}-{}-{n}-{name}", std::process::id()));
+        let root = test_root(prefix, name);
         let _ = fs::remove_dir_all(&root);
         let bin_dir = root.join("bin");
         let repo = root.join("repo");
@@ -69,8 +75,7 @@ impl TestRepo {
 
     /// 仅创建一个空的隔离临时目录（不建 git 仓库、不定位 `aigit`），适合非仓库测试（如 `aigit-readfs`）。
     pub fn scratch(prefix: &str, name: &str) -> Self {
-        let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!("{prefix}-{}-{n}-{name}", std::process::id()));
+        let root = test_root(prefix, name);
         let _ = fs::remove_dir_all(&root);
         let bin_dir = root.join("bin");
         let repo = root.join("repo");

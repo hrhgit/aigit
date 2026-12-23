@@ -95,15 +95,15 @@ fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
 
 /// If a previous worker crashed or was killed mid-command, terminate its
 /// orphaned test-command process group before touching the shared test dir.
-fn cleanup_stale_running(db: &StateDb) {
-    if let Ok(Some(prev)) = db.get_running() {
-        if prev.pid != std::process::id()
-            && let Some(pgid) = prev.child_pgid
-        {
-            platform::terminate_stale_group(pgid, prev.started_at);
+fn cleanup_stale_running(db: &StateDb, repo: &Repo) -> Result<()> {
+    if let Some(prev) = db.get_running()? {
+        if let Some(pgid) = prev.child_pgid {
+            platform::terminate_stale_group(pgid, prev.started_at)?;
+            crate::owned::recover(&repo.state_dir, prev.pid)?;
         }
-        let _ = db.clear_running();
+        db.clear_running()?;
     }
+    Ok(())
 }
 
 /// Background worker loop: holds `worker.lock`, tests latest `refs/aigit/main`
@@ -115,7 +115,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         };
         let tested = (|| -> Result<()> {
             if let Ok(db) = StateDb::open(&repo.state_dir) {
-                cleanup_stale_running(&db);
+                cleanup_stale_running(&db, repo)?;
                 round_commit::flush_pending_note(repo, &db)?;
                 if let Ok(config) = Config::load(repo) {
                     deliver::flush_pending_tells(repo, &db, &config)?;
@@ -127,7 +127,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
             Ok(())
         })();
         if let Ok(db) = StateDb::open(&repo.state_dir) {
-            let _ = db.clear_running();
+            db.clear_finished()?;
         }
         drop(lock);
         tested?;
@@ -211,9 +211,9 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
         return crate::shared::report(repo, &config, &main, opts);
     }
     let db = StateDb::open(&repo.state_dir)?;
-    cleanup_stale_running(&db);
+    cleanup_stale_running(&db, repo)?;
     let res = engine::test_commit(repo, &db, &config, &main, opts);
-    let _ = db.clear_running();
+    db.clear_finished()?;
     drop(db);
     drop(lock);
     // Wake the background worker if a newer landing arrived while we held the

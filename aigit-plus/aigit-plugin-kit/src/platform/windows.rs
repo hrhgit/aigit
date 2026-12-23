@@ -314,6 +314,24 @@ pub fn spawn_in_group(cmd: &mut Command) -> io::Result<(Child, ProcessGroup)> {
 }
 
 impl ProcessGroup {
+    pub fn require_job(&self) -> io::Result<()> {
+        if self.job.is_null() {
+            return Err(io::Error::other(
+                "未能建立独立的 Windows 作业，未启动测试命令",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self, child: &mut Child, _grace: Duration) -> io::Result<()> {
+        self.require_job()?;
+        // SAFETY: the job belongs to this invocation, including after its leader exits.
+        if unsafe { TerminateJobObject(self.job, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        child.wait().map(|_| ())
+    }
+
     pub fn kill_tree(&mut self, child: &mut Child) -> io::Result<()> {
         if !self.job.is_null() {
             // SAFETY: `self.job` is a valid Job Object handle; terminating it kills all processes in the tree.

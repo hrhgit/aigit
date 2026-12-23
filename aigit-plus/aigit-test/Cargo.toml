@@ -11,6 +11,7 @@ name = "aigit-test"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3"
 clap.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -20,3 +21,6 @@ aigit-graph = { path = "../aigit-graph" }
 
 [dev-dependencies]
 proptest = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -315,10 +315,12 @@ dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
  "clap",
+ "libc",
  "proptest",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -50,6 +50,17 @@ enum Cmd {
     Uninstall,
     /// 查看测试状态、待测落地、已知失败和警报
     Status,
+    /// 在当前目录运行一次测试并收回它的进程和临时文件，不登记主干测试结果
+    Exec {
+        #[arg(last = true, required = true, value_name = "命令及参数")]
+        command: Vec<std::ffi::OsString>,
+    },
+    #[cfg(windows)]
+    #[command(name = "_launch", hide = true)]
+    Launch {
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// 前台立刻测一次最新主干
     Run {
         /// 忽略 aigit-test.mode，强制整套跑
@@ -76,7 +87,7 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             // `run` 出错就是没测成，和测试失败分开。
-            let is_run = matches!(cli.cmd, Cmd::Run { .. });
+            let is_run = matches!(cli.cmd, Cmd::Run { .. } | Cmd::Exec { .. });
             cli.global
                 .fail("aigit-test", &e, if is_run { EXIT_NOT_TESTED } else { 1 });
         }
@@ -84,16 +95,33 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<i32> {
-    let repo = Repo::discover(&cli.global.start()?)?;
+    let start = cli.global.start()?;
+    let discover = || Repo::discover(&start);
 
     // What to say: as JSON, as text, and the exit code.
     let (said, text, code) = match &cli.cmd {
+        Cmd::Exec { command } => return aigit_test::owned::exec(&start, command, cli.global.json),
+        #[cfg(windows)]
+        Cmd::Launch { command } => {
+            use std::io::Read;
+            let mut gate = [0u8];
+            std::io::stdin().read_exact(&mut gate)?;
+            if gate != [1] {
+                return aigit_test::err("exec", "测试进程尚未加入作业");
+            }
+            let status = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .stdin(std::process::Stdio::null())
+                .status()?;
+            return Ok(aigit_test::platform::exit_code(status));
+        }
         Cmd::MultiFacts => {
             let request = serde_json::from_reader(std::io::stdin().lock())?;
-            let reply = aigit_test::shared::receive(&repo, request)?;
+            let reply = aigit_test::shared::receive(&discover()?, request)?;
             (reply.to_string(), reply.to_string(), 0)
         }
         Cmd::Install { .. } | Cmd::Uninstall => {
+            let repo = discover()?;
             let install = matches!(cli.cmd, Cmd::Install { .. });
             let sharing = match &cli.cmd {
                 Cmd::Install {
@@ -131,7 +159,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             (said.to_string(), text, 0)
         }
         Cmd::Status => {
-            let report = status::collect(&repo)?;
+            let report = status::collect(&discover()?)?;
             let text = status::render_text(&report);
             (serde_json::to_string(&report)?, text, 0)
         }
@@ -140,12 +168,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 force_all: *all,
                 fresh: *fresh,
             };
-            let report = worker::run_foreground(&repo, opts)?;
+            let report = worker::run_foreground(&discover()?, opts)?;
             let (text, code) = (render_run_text(&report), run_exit_code(&report));
             (serde_json::to_string(&report)?, text, code)
         }
-        Cmd::OnEvent => return worker::handle_on_event(&repo).map(|()| 0),
-        Cmd::Worker => return worker::run_worker(&repo).map(|()| 0),
+        Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),
+        Cmd::Worker => return worker::run_worker(&discover()?).map(|()| 0),
     };
     cli.global.say(said, text);
     Ok(code)

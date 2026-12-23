@@ -17,6 +17,7 @@ pub mod gone_store;
 pub mod hash;
 pub mod junit;
 pub mod notify;
+pub mod owned;
 pub mod platform;
 pub mod readset;
 pub mod regression;

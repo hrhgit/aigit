@@ -22,7 +22,7 @@ pub(crate) fn process_snapshot(
 > {
     use aigit_plugin_kit::platform::ProcessIssue;
     let root = PathBuf::from(std::env::var_os("AIGIT_DISK_TEST_ROOT")?);
-    if !root.starts_with(std::env::temp_dir())
+    if !fsutil::dir_key(&root).starts_with(fsutil::dir_key(&std::env::temp_dir()))
         || !fsutil::same_dir(&root.join("repo/.git"), &repo.common_dir)
     {
         return None;

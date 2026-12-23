@@ -88,3 +88,25 @@ fn process_probe_keeps_denied_access_distinct_from_unsupported() {
     let unsupported = require_probe::<()>(Read::Incomplete, "incomplete").unwrap_err();
     assert_eq!(unsupported.kind(), std::io::ErrorKind::Unsupported);
 }
+
+#[test]
+fn finished_group_with_unreaped_leader_is_not_a_permission_failure() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = child.id();
+    assert!(!group_finished(pgid).unwrap());
+    child.kill().unwrap();
+    crate::testing::wait_for("group leader has exited but has not been reaped", || {
+        matches!(process_info(pgid as i32), Ok(Read::Gone))
+    });
+    let finished = group_finished(pgid);
+    let recovered = crate::platform::finish_orphan_group(pgid, 0, std::time::Duration::ZERO);
+    child.wait().unwrap();
+    assert!(finished.unwrap());
+    recovered.unwrap();
+}

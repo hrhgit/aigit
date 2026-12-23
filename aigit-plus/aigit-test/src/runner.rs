@@ -2,12 +2,12 @@
 //! process-tree termination, `AIGIT_TEST_JOBS`, and bounded tail capture.
 
 use crate::junit::TestCase;
-use crate::{Error, Result, platform};
+use crate::{Error, Result, owned, platform};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Keep at most this many lines from the tail of test command output.
 const TAIL_LINES: usize = 40;
@@ -15,9 +15,6 @@ const TAIL_LINES: usize = 40;
 const TAIL_READ_BYTES: u64 = 64 * 1024;
 /// Cap stored output tail at this many UTF-8 characters.
 const TAIL_MAX_CHARS: usize = 4000;
-
-const FIRST_POLL: Duration = Duration::from_millis(2);
-const MAX_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
@@ -45,21 +42,18 @@ pub struct RunEnv<'a> {
 /// timeout. Kills the entire child process group on timeout and reports the
 /// active child PGID via `on_pgid` for crash recovery.
 pub fn execute_command(
-    mut cmd: Command,
+    cmd: Command,
     test_dir: &Path,
     state_dir: &Path,
     env: &RunEnv<'_>,
-    mut on_pgid: impl FnMut(Option<u32>),
+    on_pgid: impl FnMut(Option<u32>) -> Result<()>,
 ) -> Result<RunOutcome> {
     fs::create_dir_all(state_dir)?;
-    let out_path = state_dir.join(format!("run-{}.out", std::process::id()));
-    let out_file = File::create(&out_path)?;
-    let err_file = out_file.try_clone()?;
-
+    let output = tempfile::tempfile()?;
+    let mut cmd = platform::prepare(cmd)?;
     cmd.current_dir(test_dir)
-        .stdin(Stdio::null())
-        .stdout(out_file)
-        .stderr(err_file)
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
         .env("AIGIT_TEST_JOBS", env.jobs.to_string())
         .env("AIGIT_TEST_COMMIT", env.commit)
         .env("AIGIT_TEST_BLOCK", env.block_name);
@@ -71,46 +65,20 @@ pub fn execute_command(
 
     aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
 
-    platform::own_group(&mut cmd);
-    let spawned = cmd.spawn();
-    drop(cmd);
-
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = fs::remove_file(&out_path);
-            return Err(Error::new("exec", format!("无法启动测试命令：{e}")));
-        }
-    };
-    on_pgid(Some(child.id()));
-
-    let deadline = Instant::now() + Duration::from_secs(env.timeout_secs);
-    let mut poll = FIRST_POLL;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                platform::kill_tree(&mut child);
-                break None;
-            }
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(poll.min(remaining));
-                poll = (poll * 2).min(MAX_POLL);
-            }
-            Err(e) => {
-                platform::kill_tree(&mut child);
-                on_pgid(None);
-                let _ = fs::remove_file(&out_path);
-                return Err(e.into());
-            }
-        }
-    };
-    on_pgid(None);
-
-    let tail = read_tail(&out_path);
-    let _ = fs::remove_file(&out_path);
-    let Some(status) = status else {
+    let end = owned::run(
+        cmd,
+        Some(state_dir),
+        Some(Duration::from_secs(env.timeout_secs)),
+        on_pgid,
+    )?;
+    if let owned::End::Interrupted(signal) = end {
+        return Err(Error::new(
+            "interrupted",
+            format!("测试收到中断信号 {signal}"),
+        ));
+    }
+    let tail = read_tail(output);
+    let owned::End::Exited(status) = end else {
         let note = format!("测试命令超时（超过 {} 秒），已终止子进程", env.timeout_secs);
         let output_tail = if tail.is_empty() {
             note
@@ -134,13 +102,14 @@ pub fn execute_command(
     })
 }
 
-fn read_tail(path: &Path) -> String {
-    let Ok(mut file) = File::open(path) else {
-        return String::new();
-    };
+fn read_tail(mut file: File) -> String {
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > TAIL_READ_BYTES {
-        let _ = file.seek(SeekFrom::Start(len - TAIL_READ_BYTES));
+    // try_clone shares the writer's file offset even for a short test log.
+    if file
+        .seek(SeekFrom::Start(len.saturating_sub(TAIL_READ_BYTES)))
+        .is_err()
+    {
+        return String::new();
     }
     let mut buf = Vec::new();
     if file.read_to_end(&mut buf).is_err() {

@@ -9,6 +9,9 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
+#[cfg(unix)]
+pub use imp::finish_orphan_group;
+
 mod dirfs;
 mod exe;
 mod procs;
@@ -217,6 +220,29 @@ impl ProcessGroupChild {
         self.child.wait()
     }
 
+    /// 收回本次启动的整组进程，包括主命令已经退出时留下的后台进程。
+    /// 调用方先保存主命令的退出结果，收尾不会改变它。
+    pub fn finish(mut self, grace: Duration) -> io::Result<()> {
+        self.group.finish(&mut self.child, grace)
+    }
+
+    /// Windows 启动器在收到一个字节之前不执行用户命令。先确认已加入作业，
+    /// 避免命令在分组之前已派生出不受管理的子进程。
+    #[cfg(windows)]
+    pub fn start_gated(cmd: &mut Command) -> io::Result<Self> {
+        use std::io::Write;
+        let mut child = Self::spawn(cmd.stdin(Stdio::piped()))?;
+        let start = child
+            .group
+            .require_job()
+            .and_then(|()| child.take_stdin().expect("piped stdin").write_all(&[1]));
+        if let Err(error) = start {
+            let _ = child.kill_tree();
+            return Err(error);
+        }
+        Ok(child)
+    }
+
     /// 强行终止该进程及其整个进程组/作业对象里的子孙进程，并回收直接子进程句柄。
     pub fn kill_tree(&mut self) -> io::Result<()> {
         self.group.kill_tree(&mut self.child)
@@ -382,9 +408,9 @@ pub fn run_with_admin(exe: &Path, args: &[&str]) -> io::Result<Output> {
             "do shell script \"{}\" with administrator privileges",
             command.replace('\\', "\\\\").replace('"', "\\\"")
         );
-        return Command::new("/usr/bin/osascript")
+        Command::new("/usr/bin/osascript")
             .args(["-e", &applescript])
-            .output();
+            .output()
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -89,7 +89,7 @@ pub fn read_process_table() -> Result<ProcessTable, ProcessIssue> {
 pub fn read_process_table_for_uid(uid: u32) -> Result<ProcessTable, ProcessIssue> {
     #[cfg(target_os = "macos")]
     {
-        return imp::snapshot_for_uid(uid).map_err(Into::into);
+        imp::snapshot_for_uid(uid).map_err(Into::into)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -366,6 +366,9 @@ mod imp {
 #[cfg(target_os = "macos")]
 #[path = "procs_macos.rs"]
 mod imp;
+
+#[cfg(target_os = "macos")]
+pub(super) use imp::group_finished;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {

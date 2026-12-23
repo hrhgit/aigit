@@ -64,8 +64,8 @@ pub fn is_system_path_alias(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         let var = Path::new("/var");
-        return path == var
-            && std::fs::canonicalize(var).is_ok_and(|real| real == Path::new("/private/var"));
+        path == var
+            && std::fs::canonicalize(var).is_ok_and(|real| real == Path::new("/private/var"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -93,6 +93,11 @@ pub fn spawn_in_group(cmd: &mut Command) -> io::Result<(Child, ProcessGroup)> {
 }
 
 impl ProcessGroup {
+    pub fn finish(&self, child: &mut Child, grace: Duration) -> io::Result<()> {
+        stop_group(self.pgid, Some(child), grace)?;
+        child.wait().map(|_| ())
+    }
+
     pub fn kill_tree(&mut self, child: &mut Child) -> io::Result<()> {
         if self.pgid > 1 {
             // SAFETY: `self.pgid > 1`, so `-pgid < -1` targets only the child's process group.
@@ -103,6 +108,67 @@ impl ProcessGroup {
         let _ = child.kill();
         let _ = child.wait();
         Ok(())
+    }
+}
+
+/// 已经持有原工作进程的互斥锁，接管它留下的一组测试进程。
+pub fn finish_orphan_group(id: u32, started_at: i64, grace: Duration) -> io::Result<()> {
+    let Some(pgid) = valid_pid(id) else {
+        return Ok(());
+    };
+    if started_at > 0
+        && let Ok(stat) = std::fs::read_to_string("/proc/stat")
+        && let Some(boot) = stat.lines().find_map(|line| line.strip_prefix("btime "))
+        && boot
+            .trim()
+            .parse::<i64>()
+            .is_ok_and(|time| started_at < time)
+    {
+        return Ok(());
+    }
+    stop_group(pgid, None, grace)
+}
+
+/// 只操作指定组。组长退出后，其余组员仍可按组号回收。
+fn stop_group(pgid: libc::pid_t, mut child: Option<&mut Child>, grace: Duration) -> io::Result<()> {
+    // SAFETY: getpgrp takes no arguments. Never target all processes or our own group.
+    if pgid <= 1 || pgid == unsafe { libc::getpgrp() } {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "无效的子进程组",
+        ));
+    }
+    let signal = |sig| {
+        // SAFETY: -pgid < -1 targets only this process group.
+        if unsafe { libc::kill(-pgid, sig) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        if error.raw_os_error() == Some(libc::EPERM) && super::procs::group_finished(pgid as u32)? {
+            return Ok(false);
+        }
+        Err(error)
+    };
+    if !signal(libc::SIGTERM)? {
+        return Ok(());
+    }
+    let start = Instant::now();
+    loop {
+        // A zombie leader still keeps its group alive until we reap it.
+        if let Some(child) = child.as_deref_mut() {
+            child.try_wait()?;
+        }
+        if !signal(0)? {
+            return Ok(());
+        }
+        if start.elapsed() >= grace {
+            return signal(libc::SIGKILL).map(|_| ());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

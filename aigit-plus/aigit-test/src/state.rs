@@ -282,6 +282,13 @@ impl StateDb {
         Ok(())
     }
 
+    /// Keep a failed cleanup visible to the next owner of worker.lock.
+    pub fn clear_finished(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM running WHERE id=1 AND child_pgid IS NULL", [])?;
+        Ok(())
+    }
+
     pub fn clear_running(&self) -> Result<()> {
         self.conn.execute("DELETE FROM running WHERE id=1", [])?;
         Ok(())

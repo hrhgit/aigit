@@ -1,22 +1,23 @@
 //! The only file in aigit-test allowed to use OS-specific interfaces.
 //!
-//! Covers: process-group management and process-tree termination on timeout,
+//! Covers: command startup, interrupts and recovery of owned process groups,
 //! and git alternates path formatting. Shell discovery, detached spawning,
 //! process liveness checks, and single-PID killing are delegated to
 //! `aigit_plugin_kit::platform`.
 
+use aigit_plugin_kit::platform::ProcessGroupChild;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// Grace period after `SIGTERM` before escalating to `SIGKILL` on Unix.
 /// Longer than `aigit-readfs`'s 2s `STOP_GRACE` so FUSE unmounts cleanly.
-const TERM_GRACE: Duration = Duration::from_millis(3500);
+pub(crate) const TERM_GRACE: Duration = Duration::from_millis(3500);
 
 pub use aigit_plugin_kit::platform::{is_process_alive, kill_pid, shell_program as shell};
-pub use imp::{alternates_path, own_group};
+pub use imp::{Interrupts, alternates_path, exit_code, prepare, spawn, terminate_stale_group};
 
 /// Default job count: half of available CPU parallelism, at least 1.
 pub fn default_jobs() -> usize {
@@ -43,164 +44,123 @@ pub fn spawn_detached(
     aigit_plugin_kit::platform::spawn_detached(exe, args, cwd, log, envs).map(|_| ())
 }
 
-/// Terminate a child started with `own_group`, along with all its descendants.
-/// On Unix, sends `SIGTERM` to the process group and waits up to `TERM_GRACE`
-/// (giving wrappers like `aigit-readfs` time to stop descendants and unmount)
-/// before escalating to `SIGKILL`.
-pub fn kill_tree(child: &mut Child) {
-    imp::kill_tree(child, TERM_GRACE);
-}
-
-/// Terminate an orphaned test-command process group left behind when a prior
-/// worker crashed or was killed abruptly, skipping pre-boot / invalid PGIDs.
-pub fn terminate_stale_group(pgid: u32, started_at: i64) {
-    if pgid == 0 || pgid == std::process::id() {
-        return;
-    }
-    imp::terminate_stale_group(pgid, started_at, TERM_GRACE);
-}
-
-/// Run `program args…` with nothing in or out; whether it succeeded.
-fn quietly(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 #[cfg(unix)]
 mod imp {
-    use super::quietly;
-    use std::os::unix::process::CommandExt;
-    use std::path::Path;
-    use std::process::{Child, Command};
-    use std::time::{Duration, Instant};
+    use super::*;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
-    pub fn own_group(cmd: &mut Command) {
-        cmd.process_group(0);
+    pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
     }
 
-    fn terminate_group(pid: u32) {
-        if pid == 0 {
-            return;
-        }
-        quietly("kill", &["-s", "TERM", "--", &format!("-{pid}")]);
+    pub fn prepare(cmd: Command) -> io::Result<Command> {
+        Ok(cmd)
     }
 
-    fn kill_group(pid: u32) {
-        if pid == 0 {
-            return;
-        }
-        quietly("kill", &["-s", "KILL", "--", &format!("-{pid}")]);
+    pub fn spawn(cmd: &mut Command) -> io::Result<ProcessGroupChild> {
+        ProcessGroupChild::spawn(cmd.stdin(std::process::Stdio::null()))
     }
 
-    fn is_group_alive(pid: u32) -> bool {
-        pid > 0 && quietly("kill", &["-0", "--", &format!("-{pid}")])
-    }
-
-    fn boot_time_secs() -> Option<i64> {
-        let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        stat.lines()
-            .find_map(|l| l.strip_prefix("btime "))
-            .and_then(|v| v.trim().parse::<i64>().ok())
-    }
-
-    pub fn kill_tree(child: &mut Child, grace: Duration) {
-        let pgid = child.id();
-        if pgid == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        }
-        terminate_group(pgid);
-        let deadline = Instant::now() + grace;
-        let mut exited = false;
-        while Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    exited = true;
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
-            }
-        }
-        if !exited {
-            kill_group(pgid);
-            let _ = child.kill();
-            let _ = child.wait();
-        } else if is_group_alive(pgid) {
-            kill_group(pgid);
-        }
-    }
-
-    pub fn terminate_stale_group(pgid: u32, started_at: i64, grace: Duration) {
-        if started_at > 0
-            && let Some(btime) = boot_time_secs()
-            && started_at < btime
-        {
-            return;
-        }
-        if !is_group_alive(pgid) {
-            return;
-        }
-        terminate_group(pgid);
-        let deadline = Instant::now() + grace;
-        while Instant::now() < deadline && is_group_alive(pgid) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if is_group_alive(pgid) {
-            kill_group(pgid);
-        }
+    pub fn terminate_stale_group(id: u32, started_at: i64) -> io::Result<()> {
+        aigit_plugin_kit::platform::finish_orphan_group(id, started_at, TERM_GRACE)
     }
 
     pub fn alternates_path(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
+
+    // The CLI runs one command at a time. Keep cancellation local to its lifetime.
+    static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn interrupted(signal: i32) {
+        SIGNAL.store(signal, Ordering::Relaxed);
+    }
+
+    pub struct Interrupts(Vec<(i32, libc::sigaction)>);
+
+    impl Interrupts {
+        pub fn install() -> io::Result<Self> {
+            SIGNAL.store(0, Ordering::Relaxed);
+            let mut guard = Self(Vec::new());
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: the handler only sets an atomic flag. Both actions are
+                // initialized here and the old action is restored on drop.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = interrupted as *const () as libc::sighandler_t;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old = std::mem::zeroed();
+                    if libc::sigaction(signal, &action, &mut old) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    guard.0.push((signal, old));
+                }
+            }
+            Ok(guard)
+        }
+
+        pub fn received(&self) -> Option<i32> {
+            let sig = SIGNAL.load(Ordering::Relaxed);
+            (sig != 0).then_some(sig)
+        }
+    }
+
+    impl Drop for Interrupts {
+        fn drop(&mut self) {
+            for (signal, old) in &self.0 {
+                // SAFETY: this restores the action returned by sigaction above.
+                unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::quietly;
-    use std::os::windows::process::CommandExt;
-    use std::path::Path;
-    use std::process::{Child, Command};
-    use std::time::Duration;
+    use super::*;
 
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
-    pub fn own_group(cmd: &mut Command) {
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+        status.code().unwrap_or(1)
     }
 
-    pub fn kill_tree(child: &mut Child, _grace: Duration) {
-        kill_group(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
+    // Start a waiting copy of this executable first. No user code runs until
+    // the parent has put the launcher into its per-command kill-on-close job.
+    pub fn prepare(cmd: Command) -> io::Result<Command> {
+        let mut launcher = Command::new(std::env::current_exe()?);
+        launcher
+            .arg("_launch")
+            .arg("--")
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        Ok(launcher)
     }
 
-    pub fn terminate_stale_group(pgid: u32, _started_at: i64, _grace: Duration) {
-        if super::is_process_alive(pgid) {
-            kill_group(pgid);
+    pub fn spawn(cmd: &mut Command) -> io::Result<ProcessGroupChild> {
+        ProcessGroupChild::start_gated(cmd)
+    }
+
+    // Closing the worker's last job handle also terminates its children.
+    // A PID read from a previous worker may already belong to another program.
+    pub fn terminate_stale_group(_id: u32, _started_at: i64) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub struct Interrupts;
+
+    impl Interrupts {
+        pub fn install() -> io::Result<Self> {
+            Ok(Self)
         }
-    }
 
-    fn kill_group(pid: u32) {
-        if pid == 0 {
-            return;
+        pub fn received(&self) -> Option<i32> {
+            None
         }
-        quietly("taskkill", &["/T", "/F", "/PID", &pid.to_string()]);
     }
 
     pub fn alternates_path(path: &Path) -> String {
-        let text = path.to_string_lossy();
-        let stripped = match text.strip_prefix(r"\\?\UNC\") {
-            Some(rest) => format!(r"\\{rest}"),
-            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
-        };
-        stripped.replace('\\', "/")
+        aigit_plugin_kit::platform::normalize_windows_verbatim(&path.to_string_lossy())
     }
 }

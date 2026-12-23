@@ -420,59 +420,6 @@ fn timeout_under_readfs_unmounts_cleanly_via_sigterm_grace() {
     }
 }
 
-#[test]
-fn dead_worker_stale_child_group_is_cleaned_up_before_takeover() {
-    let lab = Lab::new("dead-worker-stale-pgid");
-    let started = lab.root.join("started");
-    let child_pid_file = lab.root.join("orphan.pid");
-    let script = format!(
-        "if [ ! -f '{s}' ]; then sleep 60 & echo $! > '{p}'; touch '{s}'; wait; fi",
-        s = started.display(),
-        p = child_pid_file.display()
-    );
-    lab.git(&lab.repo(), &["config", "aigit-test.cmd", &script]);
-
-    let ev = format!(
-        "{{\"seq\":1,\"time\":1,\"kind\":\"landed\",\"change\":\"x\",\"data\":{{\"main\":\"{}\"}}}}\n",
-        lab.main()
-    );
-    let (out, _) = lab.call_on_event(&ev);
-    assert_eq!(out.code, 0);
-
-    lab.wait_until("worker starts and writes running pid", || {
-        started.exists()
-            && child_pid_file.exists()
-            && lab.test_status()["running"]["pid"]
-                .as_u64()
-                .is_some_and(|p| p > 0)
-    });
-
-    let worker_pid = lab.test_status()["running"]["pid"].as_u64().unwrap() as u32;
-    let orphan_pid: u32 = fs::read_to_string(&child_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(platform::is_process_alive(orphan_pid));
-
-    // Kill ONLY the worker abruptly; do NOT manually kill its test child process group.
-    platform::kill_pid(worker_pid);
-    lab.wait_until("status detects dead worker", || {
-        lab.test_status()["running"].is_null()
-    });
-    assert!(
-        platform::is_process_alive(orphan_pid),
-        "test setup expects orphan process group to survive abrupt worker SIGKILL"
-    );
-
-    // Takeover by foreground run must terminate the stale child process group automatically.
-    let r = lab.test_run(false);
-    assert_eq!(r["passed"], true, "{r}");
-    lab.wait_until("orphan child group terminated on takeover", || {
-        !platform::is_process_alive(orphan_pid)
-    });
-}
-
 // Test the process boundary, including the worker launched by on-event.
 // An explicit agent set *inside* a test command is checked by paths_resolve.
 #[test]

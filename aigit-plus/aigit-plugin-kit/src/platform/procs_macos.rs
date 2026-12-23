@@ -10,6 +10,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+const PROC_PGRP_ONLY: u32 = 2;
 const PROC_UID_ONLY: u32 = 4;
 const PROC_PIDLISTFDS: i32 = 1;
 const PROC_PIDFDVNODEPATHINFO: i32 = 2;
@@ -266,10 +267,10 @@ pub(super) fn probe() -> io::Result<()> {
     Ok(())
 }
 
-fn all_pids(uid: u32) -> io::Result<Vec<libc::pid_t>> {
+fn list_pids(kind: u32, id: u32) -> io::Result<Vec<libc::pid_t>> {
     clear_errno();
     // SAFETY: a null buffer asks libproc for the current byte size.
-    let bytes = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+    let bytes = unsafe { libc::proc_listpids(kind, id, std::ptr::null_mut(), 0) };
     if bytes < 0 {
         return Err(last_error());
     }
@@ -283,8 +284,8 @@ fn all_pids(uid: u32) -> io::Result<Vec<libc::pid_t>> {
         // SAFETY: pids is writable for its full byte capacity.
         let written = unsafe {
             libc::proc_listpids(
-                PROC_UID_ONLY,
-                uid,
+                kind,
+                id,
                 pids.as_mut_ptr().cast(),
                 (capacity * std::mem::size_of::<libc::pid_t>()) as i32,
             )
@@ -307,6 +308,19 @@ fn all_pids(uid: u32) -> io::Result<Vec<libc::pid_t>> {
             .checked_mul(2)
             .ok_or_else(|| io::Error::other("macOS process list is too large to represent"))?;
     }
+}
+
+/// Darwin can report EPERM for a group consisting only of zombies. Query
+/// just this group and process states, never the account's files or paths.
+pub(in crate::platform) fn group_finished(pgid: u32) -> io::Result<bool> {
+    for pid in list_pids(PROC_PGRP_ONLY, pgid)? {
+        match process_info(pid)? {
+            Read::Gone => {}
+            Read::Found(info) if info.pbi_status == ZOMBIE || info.pbi_pgid != pgid => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 fn fd_list(pid: libc::pid_t) -> io::Result<Read<Vec<libc::proc_fdinfo>>> {
@@ -538,7 +552,7 @@ pub(super) fn snapshot() -> io::Result<ProcessTable> {
 pub(super) fn snapshot_for_uid(uid: u32) -> io::Result<ProcessTable> {
     let mut procs = Vec::new();
     let mut skipped = 0usize;
-    for pid in all_pids(uid)? {
+    for pid in list_pids(PROC_UID_ONLY, uid)? {
         match read_process(pid) {
             Ok(Read::Found((info, incomplete))) => {
                 skipped += usize::from(incomplete);

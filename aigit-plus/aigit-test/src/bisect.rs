@@ -20,7 +20,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// `v3`: auto-block dependency sets and missing-file presence enter cache keys.
 /// `v4`: the unit's definition (`evidence::unit_def`) enters the key, so a
 /// result is reused only under the definition it was made with.
-pub const CACHE_VERSION: &str = concat!("v4/", env!("CARGO_PKG_VERSION"));
+/// `v5`: each command owns its temporary directory and background processes.
+pub const CACHE_VERSION: &str = concat!("v5/", env!("CARGO_PKG_VERSION"));
 
 pub struct EvalCtx<'a> {
     pub repo: &'a Repo,
@@ -247,7 +248,7 @@ impl<'a> EvalCtx<'a> {
         };
         let run = |cmd| {
             runner::execute_command(cmd, dir, state, &run_env, |pgid| {
-                let _ = db.set_running_child_pgid(pgid);
+                db.set_running_child_pgid(pgid)
             })
         };
         let plain = || platform::shell_command(&unit.cmd);
