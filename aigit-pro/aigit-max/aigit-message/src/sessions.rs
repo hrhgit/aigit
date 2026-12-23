@@ -1,7 +1,7 @@
 //! Publish a repository's session directory and read live delivery targets.
 
 use crate::store;
-use aigit_max_kit::AgentSession;
+use aigit_max_kit::{AgentCapabilities, AgentSession};
 use aigit_plugin_kit::{Result, aigit, git::Git, now};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,7 @@ use std::path::Path;
 
 pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
     let history = aigit::json(start, &["agent", "sessions", "--json"]);
-    let (records, errors, unavailable) = match history {
+    let (records, errors, unavailable) = match &history {
         Some((true, reply)) if reply["ok"] == true => (
             entries(&reply["sessions"], |_| true),
             reply["errors"].as_array().cloned().unwrap_or_default(),
@@ -20,6 +20,12 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
             vec![json!({"error":"agent_history","message":"无法读取 aigit agent sessions"})],
             true,
         ),
+    };
+    let capabilities: BTreeMap<String, AgentCapabilities> = match &history {
+        Some((true, reply)) if reply["ok"] == true => {
+            serde_json::from_value(reply["capabilities"].clone()).unwrap_or_default()
+        }
+        _ => BTreeMap::new(),
     };
     let failed_hosts: BTreeSet<_> = errors.iter().filter_map(|e| e["agent"].as_str()).collect();
     let mut sessions = BTreeMap::new();
@@ -38,6 +44,18 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         sessions.insert(key(&entry), entry);
     }
     store::update(git, &mut |state| {
+        let mut capabilities = capabilities.clone();
+        if let Some(previous) = state.capabilities.get(machine) {
+            if unavailable {
+                capabilities = previous.agents.clone();
+            } else {
+                for agent in &failed_hosts {
+                    if let Some(old) = previous.agents.get(*agent) {
+                        capabilities.insert((*agent).to_owned(), old.clone());
+                    }
+                }
+            }
+        }
         if let Some(previous) = state.sessions.get(machine) {
             for entry in &previous.sessions {
                 if unavailable || failed_hosts.contains(entry.agent.as_str()) {
@@ -48,9 +66,10 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
                 }
             }
         }
-        state.set_sessions(
+        state.set_sessions_with_capabilities(
             machine.to_owned(),
             sessions.values().cloned().collect(),
+            capabilities,
             now(),
         );
         Ok(())

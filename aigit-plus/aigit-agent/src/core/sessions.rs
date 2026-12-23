@@ -5,7 +5,7 @@ use aigit_plugin_kit::{
     Result, err,
     git::{Git, normalize_repo_path},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,7 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
     let history_roots = history_roots(&git)?;
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
+    let mut capabilities = Map::new();
     let selected = match wanted {
         Some(ids) => ids
             .iter()
@@ -75,6 +76,9 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
                 continue;
             }
         };
+        if let Some(value) = reply.get("capabilities").filter(|value| value.is_object()) {
+            capabilities.insert(id.to_owned(), value.clone());
+        }
         let items = reply["sessions"].as_array().expect("validated host reply");
         for item in items {
             if let Some(ids) = wanted
@@ -95,7 +99,12 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"ok": true, "sessions": sessions, "errors": errors}))
+    Ok(json!({
+        "ok": true,
+        "sessions": sessions,
+        "errors": errors,
+        "capabilities": capabilities,
+    }))
 }
 
 fn history_roots(git: &Git) -> Result<BTreeMap<String, Vec<PathBuf>>> {

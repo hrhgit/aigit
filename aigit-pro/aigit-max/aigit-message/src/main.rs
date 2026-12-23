@@ -300,6 +300,7 @@ fn sessions(
     let report = json!({
         "ok": true,
         "sessions": &entries,
+        "capabilities": &state.capabilities,
         "fresh": sync_error.is_none(),
         "sync_error": sync_error.clone(),
         "history_errors": &history_errors,
