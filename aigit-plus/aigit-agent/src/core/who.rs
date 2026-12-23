@@ -49,15 +49,15 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
         .snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.version.as_deref());
-    if before.is_some() && before == after {
-        return Ok(());
-    }
-    let mut blobs = BTreeMap::new();
-    if let (Some(before), Some(after)) = (before, after)
-        && before != after
-    {
-        blobs = file_objects(&place.root, before, after, &step.files);
-    }
+    let tool = event.tool.as_ref();
+    let reported = tool.is_some_and(|tool| tool.writes.is_some());
+    // Another tool's snapshot may already include this write. A successful
+    // report is still evidence for its own paths, even with no new version.
+    let keep_unchanged = reported && tool.is_some_and(|tool| tool.ok != Some(false));
+    let blobs = match (before, after) {
+        (Some(before), Some(after)) => file_objects(&place.root, before, after, &step.files),
+        _ => BTreeMap::new(),
+    };
 
     let actor = event
         .subagent
@@ -69,7 +69,7 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
     let at = now_millis();
     for path in &step.files {
         let (old_blob, new_blob) = match blobs.get(path) {
-            Some((old, new)) if old == new => continue,
+            Some((old, new)) if old == new && !keep_unchanged => continue,
             Some((old, new)) => (old.as_ref(), new.as_ref()),
             None => (None, None),
         };
@@ -80,12 +80,9 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
             "host": event.host.as_str(),
             "session": event.session.as_deref(),
             "actor": actor,
-            "tool": event.tool.as_ref().map(|tool| tool.name.as_str()),
-            "path_source": match event.tool.as_ref().and_then(|tool| tool.writes.as_ref()) {
-                Some(_) => "tool_report",
-                None => "version_diff",
-            },
-            "tool_id": event.tool.as_ref().and_then(|tool| tool.id.as_deref()),
+            "tool": tool.map(|tool| tool.name.as_str()),
+            "path_source": if reported { "tool_report" } else { "version_diff" },
+            "tool_id": tool.and_then(|tool| tool.id.as_deref()),
             "before_version": before,
             "after_version": after,
             "before_object": old_blob.map(|object| &object.0),
@@ -143,17 +140,20 @@ pub(super) fn file_objects(
     let Ok(repo) = gix::open(root) else {
         return BTreeMap::new();
     };
-    let (Ok(before_id), Ok(after_id)) = (
-        gix::ObjectId::from_hex(before.as_bytes()),
-        gix::ObjectId::from_hex(after.as_bytes()),
-    ) else {
+    let tree = |version: &str| {
+        let id = gix::ObjectId::from_hex(version.as_bytes()).ok()?;
+        repo.find_commit(id).ok()?.tree().ok()
+    };
+    let Some(after_tree) = tree(after) else {
         return BTreeMap::new();
     };
-    let (Ok(before_tree), Ok(after_tree)) = (
-        repo.find_commit(before_id).and_then(|commit| commit.tree()),
-        repo.find_commit(after_id).and_then(|commit| commit.tree()),
-    ) else {
-        return BTreeMap::new();
+    let before_tree = if before == after {
+        None
+    } else {
+        let Some(tree) = tree(before) else {
+            return BTreeMap::new();
+        };
+        Some(tree)
     };
     let mut objects = BTreeMap::new();
     for path in paths {
@@ -164,7 +164,9 @@ pub(super) fn file_objects(
                 .filter(|entry| !entry.mode().is_tree())
                 .map(|entry| (entry.id().to_string(), format!("{:?}", entry.mode())))
         };
-        objects.insert(path.clone(), (object(&before_tree), object(&after_tree)));
+        let new = object(&after_tree);
+        let old = before_tree.as_ref().map_or_else(|| new.clone(), object);
+        objects.insert(path.clone(), (old, new));
     }
     objects
 }

@@ -1,6 +1,7 @@
 mod common;
 
-use common::Scene;
+use common::{Scene, post_tool};
+use serde_json::json;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -20,24 +21,25 @@ fn who_lists_hook_sessions_and_version_file_objects() {
     let scene = Scene::new("who-history", &["a"]);
     scene.edit("a", "session-one", "src/lib.rs", "pub fn x() { 1; }\n");
     scene.edit("a", "session-one", "src/lib.rs", "pub fn x() { 1; }\n");
-    let unchanged = scene.aigit(&scene.repo, &["who", "src/lib.rs"]);
-    assert_eq!(
-        unchanged["entries"].as_array().unwrap().len(),
-        1,
-        "{unchanged}"
-    );
     scene.session_start("a", "session-two");
     scene.edit("a", "session-two", "src/lib.rs", "pub fn x() { 2; }\n");
 
     let answer = scene.aigit(&scene.repo, &["who", "src/lib.rs"]);
     assert_eq!(answer["ok"], true, "{answer}");
     let entries = answer["entries"].as_array().expect("entries");
-    assert_eq!(entries.len(), 2, "{entries:#?}");
+    assert_eq!(entries.len(), 3, "{entries:#?}");
     assert_eq!(entries[0]["session"], "session-one", "{entries:#?}");
-    assert_eq!(entries[1]["session"], "session-two", "{entries:#?}");
-    assert_eq!(entries[0]["path_source"], "tool_report", "{entries:#?}");
-    assert_ne!(entries[0]["after_version"], entries[1]["after_version"]);
+    assert_eq!(entries[1]["session"], "session-one", "{entries:#?}");
+    assert_eq!(entries[2]["session"], "session-two", "{entries:#?}");
+    assert_eq!(entries[0]["after_version"], entries[1]["before_version"]);
+    assert_eq!(entries[1]["before_version"], entries[1]["after_version"]);
+    assert_eq!(entries[0]["after_object"], entries[1]["before_object"]);
+    assert_eq!(entries[1]["before_object"], entries[1]["after_object"]);
+    assert_eq!(entries[0]["after_mode"], entries[1]["after_mode"]);
+    assert_ne!(entries[1]["after_version"], entries[2]["after_version"]);
     for entry in entries {
+        assert_eq!(entry["path_source"], "tool_report", "{entry}");
+        assert!(entry["after_mode"].is_string(), "{entry}");
         assert!(entry["before_version"].is_string(), "{entry}");
         assert!(entry["after_version"].is_string(), "{entry}");
         assert!(entry["before_object"].is_string(), "{entry}");
@@ -45,6 +47,38 @@ fn who_lists_hook_sessions_and_version_file_objects() {
     }
     let through_agent = scene.aigit(&scene.repo, &["agent", "who", "src/lib.rs"]);
     assert_eq!(through_agent["entries"], answer["entries"]);
+}
+
+#[test]
+fn who_keeps_both_writers_when_the_first_snapshot_includes_both_edits() {
+    let scene = Scene::new("who-shared-version", &["a"]);
+    let dir = scene.dir("a");
+    let edits = [("f.txt", "writer-f"), ("g.txt", "writer-g")];
+    // Both writes finish before either tool reports. The first publish sees both.
+    for (path, actor) in edits {
+        scene.write("a", path, actor);
+    }
+    for (path, actor) in edits {
+        let mut report = post_tool(&dir, "parent", "Edit", json!({"file_path": dir.join(path)}));
+        report["agent_id"] = json!(actor);
+        scene.hook(&report);
+    }
+
+    let [first, second] = edits.map(|(path, actor)| {
+        let answer = scene.aigit(&scene.repo, &["who", path]);
+        let rows = answer["entries"].as_array().expect("entries");
+        assert_eq!(rows.len(), 1, "{answer}");
+        let row = &rows[0];
+        assert_eq!(row["session"], "parent", "{row}");
+        assert_eq!(row["actor"], actor, "{row}");
+        assert_eq!(row["path_source"], "tool_report", "{row}");
+        let version = row["after_version"].as_str().expect("version");
+        let object = scene.git(&dir, &["rev-parse", &format!("{version}:{path}")]);
+        assert_eq!(row["after_object"], object, "{row}");
+        assert!(row["after_mode"].is_string(), "{row}");
+        version.to_owned()
+    });
+    assert_eq!(first, second);
 }
 
 #[test]
