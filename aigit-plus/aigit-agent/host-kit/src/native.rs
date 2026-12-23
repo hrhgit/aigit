@@ -45,7 +45,9 @@ pub fn parse(
     };
     let noop_hook = resolve_noop_hook(host, hook, &payload);
     match host.parse_owned(hook, payload) {
-        Ok(Some(event)) if preview_only && !event.tool.as_ref().is_some_and(|t| t.has_write_paths()) => {
+        Ok(Some(event))
+            if preview_only && !event.tool.as_ref().is_some_and(|t| t.has_write_paths()) =>
+        {
             Err(host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing))
         }
         Ok(Some(event)) => Ok(event),

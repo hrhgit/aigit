@@ -58,9 +58,24 @@ pub(in crate::core) fn say_read<'t>(
     commit: bool,
     wait: impl FnMut() -> Wait,
 ) -> Reply {
-    let context = compose(state, carry.into(), event, agent, changed, read, read_ranges, commit, wait, None);
-    if context.message.is_empty() { Reply::Nothing } else {
-        Reply::Context { text: context.message.text() }
+    let context = compose(
+        state,
+        carry.into(),
+        event,
+        agent,
+        changed,
+        read,
+        read_ranges,
+        commit,
+        wait,
+        None,
+    );
+    if context.message.is_empty() {
+        Reply::Nothing
+    } else {
+        Reply::Context {
+            text: context.message.text(),
+        }
     }
 }
 
@@ -73,8 +88,18 @@ pub(in crate::core) fn say_files(
     read_ranges: &[(String, usize, usize)],
     commit: bool,
 ) -> Context {
-    compose(state, call.carry(), call.event, recipient_of(call.event), changed, read, read_ranges,
-        commit, || crate::core::config::Config::load_for(&call.place).wait, Some(&call.place))
+    compose(
+        state,
+        call.carry(),
+        call.event,
+        recipient_of(call.event),
+        changed,
+        read,
+        read_ranges,
+        commit,
+        || crate::core::config::Config::load_for(&call.place).wait,
+        Some(&call.place),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,6 +193,7 @@ fn compose(
         }
     }
     flush_peer_hits(state, &peer_hits, carry.ticket, agent, at, message);
+    access::settle(state);
     state.tidy();
     context
 }

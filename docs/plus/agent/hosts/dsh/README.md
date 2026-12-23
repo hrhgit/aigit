@@ -32,8 +32,7 @@ Bundle 转发的事件如下：
 - `agent/created` / 无错 `compaction/end` → `session-start`（`Context` 调 `agent.inject`）
 - `session/disposed` → `session-end`（仅观察）
 - `agent/pre-step`（`step == 1` → `turn-start`，`step >= 2` → `before-model`；`Context` 追加到 `messages`）
-- `tools/pre-execute` → `before-tool`（按 `aigit-agent-dsh` 的 hold 表，仅转发前台占位工具、整文件写工具
-  `write` 和 `run_in_background === true` 的调用；收到 `{"action":"deny","reason":"..."}` 时返回
+- `tools/pre-execute` → `before-tool`（桥把可改文件的操作事实交给公共底座，由底座按路径决定是否送话；只读操作不转发。收到 `{"action":"deny","reason":"..."}` 时返回
   `{ kind: 'deny', reason }`，拦下未读整文件覆写，包括 `write` 与 `apply_patch` 的 `*** Add File:`）
 - `tools/post-execute` → `after-tool`（不绑 `exec.signal`；`Context` 追加到 `additionalContexts`）
 - `agent/turn-stopping` / 未经前者上报的 `turn/end` / 未去重的 `subagent/end` → `turn-end`

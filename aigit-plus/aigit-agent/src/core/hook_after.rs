@@ -170,7 +170,14 @@ pub(super) fn after_tool(
     for warn in main_warnings {
         state.queue_unattached_note(recipient, warn.clone());
     }
-    let reply = delivery::hook::say_files(state, call, &step.files, &reads, &read_ranges, commit_boundary);
+    let reply = delivery::hook::say_files(
+        state,
+        call,
+        &step.files,
+        &reads,
+        &read_ranges,
+        commit_boundary,
+    );
     record_seen(
         call,
         state,

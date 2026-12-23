@@ -177,7 +177,8 @@ pub struct Tool {
 
 impl Tool {
     pub fn has_write_paths(&self) -> bool {
-        self.writes.as_ref().is_some_and(|paths| !paths.is_empty()) || !self.whole_file_writes.is_empty()
+        self.writes.as_ref().is_some_and(|paths| !paths.is_empty())
+            || !self.whole_file_writes.is_empty()
     }
 }
 

@@ -53,8 +53,8 @@
 ## 时刻与回话能力
 
 `N` = `Reply::Nothing`，`C` = `Reply::Context`，`D` = `Reply::Deny`，`K` = `Reply::Continue`。
-**核心在 `BeforeTool` 仅对未读 `caught-up` 的整文件覆写回 `D`**（其余情形恒回 `N`，下表注明的 `C`
-仅指适配器渲染能力）；普通工具经各适配器 `ToolHoldSpec` 与轻量 serde 窥探短路，
+**核心在 `BeforeTool` 对未读 `caught-up` 的整文件覆写回 `D`，并可按已报告的写入路径回 `C`**。
+此处不由某个宿主的占位清单决定是否交付；无写入路径的普通调用仍可快速跳过，
 `aigit-agent hosts --emit-matchers` 从同目录四家随包适配程序的 `metadata` 子命令读取过滤清单
 （`agy` 的 `hooks.json` `matcher` 与 `aigit_host_agy::pre_tool_matcher()`、`dsh` 的 `hosts/dsh/src/index.ts` 工具表均据此对齐）。
 
@@ -64,7 +64,7 @@
 | `SessionEnd` | N | N | 无原生 hook（调用则 N） | N |
 | `TurnStart` | N、C | N、C | 无原生 hook（调用则 N） | N、C |
 | `BeforeModel` | N（`PostToolBatch`，不可回话） | N（未登记 `PreModelRequest`） | N、C（`PreInvocation`） | N、C（`pre-step` `step>=2`） |
-| `BeforeTool` | N、D（适配器支持 C） | N、D（适配器支持 C） | N、D | N、D（适配器支持 C） |
+| `BeforeTool` | N、C、D（写入路径命中时 C） | N、C、D（写入路径命中时 C） | N、D | N、C、D（写入路径命中时 C） |
 | `AfterTool` | N、C | N、C | N（留到下次 `BeforeModel`） | N、C |
 | `TaskUpdate` | 无 | 无 | N（`manage_task` 译入） | 无 |
 | `TurnEnd` | `Stop`/`SubagentStop` N、K；`StopFailure` N | `Stop`/`SubagentStop` N、K；`Interrupt` N | `Stop` N、K | `turn-stopping` N、K；事后 `turn/end`、`subagent/end` N |

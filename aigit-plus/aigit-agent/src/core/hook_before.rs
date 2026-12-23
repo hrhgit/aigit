@@ -59,23 +59,36 @@ pub(super) fn before_tool(
     }
     let at = now();
     let mut locked = state::lock_light(&place.data(), &place.root.to_string_lossy())?;
+    if visitor && !needs_hold {
+        return Ok(Reply::Nothing);
+    }
     if visitor {
         hold::expire_stale(&mut locked.state, at);
-        acquire_before_tool_hold(&mut locked.state, place, tool, &visitor_agent(event), true, at);
+        acquire_before_tool_hold(
+            &mut locked.state,
+            place,
+            tool,
+            &visitor_agent(event),
+            true,
+            at,
+        );
         locked.save(false)?;
         return Ok(Reply::Nothing);
     }
-    let Some(mut locked) = session::preflight(locked, place, event, resolvers.binding(), at)? else {
+    let Some(mut locked) = session::preflight(locked, place, event, resolvers.binding(), at)?
+    else {
         return Ok(Reply::Nothing);
     };
     let agent = agent_of(event);
     if !existing.is_empty() {
         locked.ensure_seen_loaded()?;
     }
-    let refresh_guard = !existing.is_empty() && needs_snapshot(&locked.state, place, &agent, &existing);
+    let refresh_guard =
+        !existing.is_empty() && needs_snapshot(&locked.state, place, &agent, &existing);
     if needs_hold || refresh_guard {
         hold::expire_stale(&mut locked.state, at);
-        let Some(next) = session::enter(locked, place, input, resolvers, at, !existing.is_empty())? else {
+        let Some(next) = session::enter(locked, place, input, resolvers, at, !existing.is_empty())?
+        else {
             return Ok(Reply::Nothing);
         };
         locked = next;
@@ -83,9 +96,10 @@ pub(super) fn before_tool(
     // A follow can have written the new file before updating the local HEAD.
     // Read the actual follow interval when either ref has advanced.
     let repo = &locked.state.repo;
-    let refresh_files = preview && (locked.state.inbox.stirred.is_some()
-        || (repo.head.is_some() && place.head_fast() != repo.head)
-        || (repo.main.is_some() && place.main_fast() != repo.main));
+    let refresh_files = preview
+        && (locked.state.inbox.stirred.is_some()
+            || (repo.head.is_some() && place.head_fast() != repo.head)
+            || (repo.main.is_some() && place.main_fast() != repo.main));
     if refresh_files || refresh_guard {
         locked.ensure_seen_loaded()?;
         snapshot_now_at(place, &call.aigit, &mut locked.state);
@@ -96,7 +110,9 @@ pub(super) fn before_tool(
         locked.state.prune_missing_note_paths();
         save |= before != locked.state.inbox.notes.len();
         if let Some(reason) = caught_up_block_reason(&locked.state, &agent, &existing) {
-            if save { locked.save(false)?; }
+            if save {
+                locked.save(false)?;
+            }
             return Ok(Reply::Deny { reason });
         }
     }
@@ -115,7 +131,9 @@ pub(super) fn before_tool(
     } else {
         Default::default()
     };
-    if save { locked.save(false)?; }
+    if save {
+        locked.save(false)?;
+    }
     drop(locked);
     Ok(context.reply(place))
 }

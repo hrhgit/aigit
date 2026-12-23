@@ -43,10 +43,16 @@ fn arbitrary_host_can_preview_a_write_by_path_without_a_hold() {
     common::wait_caught_up(&scene, "b", "shared.txt", "new\n");
     let mut pre = host.request("before_tool");
     pre["foreground_hold"] = json!(false);
-    pre["event"]["tool"] = json!({"name":"custom_editor","background":false,"writes":["shared.txt"]});
+    pre["event"]["tool"] =
+        json!({"name":"custom_editor","background":false,"writes":["shared.txt"]});
     let reply = host.response(&pre, true);
     assert_eq!(reply["ack"], false);
-    assert!(reply["reply"]["text"].as_str().is_some_and(|text| text.contains("shared source")), "{reply}");
+    assert!(
+        reply["reply"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("shared source")),
+        "{reply}"
+    );
     assert!(!common::kernel_holds(&scene, "b"));
     assert_eq!(host.response(&pre, true)["reply"]["kind"], "nothing");
 }

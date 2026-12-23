@@ -66,6 +66,8 @@ interface BridgeRuntime extends SubagentTracker {
   stateOf: (session: DshSession | undefined) => SessionState
 }
 
+// This filters out confirmed read-only work. The shared core decides whether
+// any parsed write path has a note to deliver.
 function shouldForwardBeforeTool(toolName: string, toolInput: Record<string, unknown>): boolean {
   if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY) return true
   if (BACKGROUND_BOOL_KEYS.some(key => toolInput[key] === true)) return true

@@ -134,11 +134,17 @@ fn single_file_writes_preview_once_per_reader_without_a_hold() {
         pre["tool_input"] = json!({"file_path":scene.dir("b").join(&file)});
         let reply = scene.hook(&pre);
         let text = Scene::said(&reply);
-        assert!(text.contains("add shared rule") && text.contains("Shared rule"), "{reply}");
+        assert!(
+            text.contains("add shared rule") && text.contains("Shared rule"),
+            "{reply}"
+        );
         assert!(reply["hookSpecificOutput"]["permissionDecision"].is_null());
         assert!(!common::kernel_holds(&scene, "b"));
         assert!(Scene::said(&scene.hook(&pre)).is_empty());
-        let child = common::Sub { id: "child", parent: None };
+        let child = common::Sub {
+            id: "child",
+            parent: None,
+        };
         let note = Scene::said(&scene.sub_read("b", "reader", child, &file));
         assert!(note.contains("add shared rule"), "{note}");
         assert!(Scene::said(&scene.sub_read("b", "reader", child, &file)).is_empty());
@@ -154,7 +160,12 @@ fn read_without_a_reply_channel_delivers_once_before_the_model() {
     let dir = scene.dir("b");
     let mut event = json!({"cwd":dir,"workspacePaths":[dir],"conversationId":"reader",
         "rootConversationId":"reader", "hookEventName":"SessionStart"});
-    assert!(scene.host_hook("agy", "SessionStart", &event).status.success());
+    assert!(
+        scene
+            .host_hook("agy", "SessionStart", &event)
+            .status
+            .success()
+    );
     scene.write("a", "guide.md", "# Reading guide\n");
     scene.aigit(&scene.dir("a"), &["land", "-m", "add handbook"]);
     wait_caught_up(&scene, "b", "guide.md", "# Reading guide\n");
@@ -169,7 +180,10 @@ fn read_without_a_reply_channel_delivers_once_before_the_model() {
     event["invocationNum"] = json!(1);
     let out = scene.host_hook("agy", "PreInvocation", &event);
     let message = String::from_utf8_lossy(&out.stdout);
-    assert!(message.contains("add handbook") && message.contains("Reading guide"), "{out:?}");
+    assert!(
+        message.contains("add handbook") && message.contains("Reading guide"),
+        "{out:?}"
+    );
     let again = scene.host_hook("agy", "PreInvocation", &event);
     assert!(!String::from_utf8_lossy(&again.stdout).contains("add handbook"));
 }

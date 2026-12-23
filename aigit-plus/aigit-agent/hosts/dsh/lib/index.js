@@ -11,6 +11,8 @@ const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_cod
 const BACKGROUND_HOLD_TOOLS = new Set([]);
 const BACKGROUND_BOOL_KEYS = ['run_in_background'];
 const WHOLE_FILE_WRITE_TOOLS = new Set(['write']);
+// This filters out confirmed read-only work. The shared core decides whether
+// any parsed write path has a note to deliver.
 function shouldForwardBeforeTool(toolName, toolInput) {
     if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY)
         return true;

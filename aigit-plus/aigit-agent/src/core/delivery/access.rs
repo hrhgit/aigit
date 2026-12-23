@@ -18,10 +18,14 @@ struct Access {
 impl Access {
     fn new(place: &Place, event: &HookEvent, touched: &[String]) -> Self {
         let mut access = Self::default();
-        let Some(tool) = &event.tool else { return access };
+        let Some(tool) = &event.tool else {
+            return access;
+        };
         if event.moment == Moment::BeforeTool {
             let paths = tool.writes.iter().flatten().chain(&tool.whole_file_writes);
-            access.files.extend(paths.filter_map(|path| place.relative(path)));
+            access
+                .files
+                .extend(paths.filter_map(|path| place.relative(path)));
             return access;
         }
         if tool.ok == Some(false) {
@@ -105,20 +109,28 @@ pub(super) fn queue(state: &mut DirState, place: &Place, event: &HookEvent, touc
     }
     let recipient = recipient_of(event);
     let seen = state.session.seen.get(&agent_of(event));
-    let existing: BTreeSet<_> = state.inbox.notes.iter()
+    let existing: BTreeSet<_> = state
+        .inbox
+        .notes
+        .iter()
         .filter(|note| note.to.matches(recipient))
-        .filter_map(|note| note.access.as_deref()).collect();
+        .filter_map(|note| note.access.as_deref())
+        .collect();
     let mut notes = Vec::new();
     for group in &state.session.origins {
-        if existing.contains(group.id.as_str()) {
+        if group.was_read_by(recipient) || existing.contains(group.id.as_str()) {
             continue;
         }
-        let paths: Vec<_> = group.paths().filter(|(path, always)| {
-            // A regular modification of an already seen file is handled by
-            // caught-up. Explicit browsing never clears that protection.
-            let known = !always && seen.is_some_and(|files| files.contains_key(*path));
-            access.matches(path, known)
-        }).map(|(path, _)| path.to_owned()).collect();
+        let paths: Vec<_> = group
+            .paths()
+            .filter(|(path, always)| {
+                // A regular modification of an already seen file is handled by
+                // caught-up. Explicit browsing never clears that protection.
+                let known = !always && seen.is_some_and(|files| files.contains_key(*path));
+                access.matches(path, known)
+            })
+            .map(|(path, _)| path.to_owned())
+            .collect();
         if paths.is_empty() {
             continue;
         }
@@ -136,18 +148,58 @@ pub(super) fn queue(state: &mut DirState, place: &Place, event: &HookEvent, touc
 /// Retire superseded sources and update the text of queued notes. A reader
 /// who already received a group stays done when only some paths are replaced.
 pub(in crate::core) fn refresh(state: &mut DirState) {
-    let groups: BTreeMap<_, _> = state.session.origins.iter()
-        .map(|group| (group.id.as_str(), group)).collect();
+    let groups: BTreeMap<_, _> = state
+        .session
+        .origins
+        .iter()
+        .map(|group| (group.id.as_str(), group))
+        .collect();
     state.inbox.notes.retain_mut(|note| {
         let Some(id) = &note.access else { return true };
-        let Some(group) = groups.get(id.as_str()) else { return false };
-        if note.finished() { return true; }
+        let Some(group) = groups.get(id.as_str()) else {
+            return false;
+        };
         note.due.retain(|path| group.contains(path));
-        if note.due.is_empty() { return false; }
+        if note.due.is_empty() {
+            return false;
+        }
         note.paths.clone_from(&note.due);
         note.text = group.describe();
         true
     });
+}
+
+/// Transfer completed source reads to the sidecar and remove their temporary
+/// inbox notes. The next lookup of the same source stays silent.
+pub(super) fn settle(state: &mut DirState) {
+    let completed: Vec<_> = state
+        .inbox
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(_, note)| note.access.is_some() && note.finished())
+        .map(|(index, note)| {
+            (
+                index,
+                note.access.clone().unwrap(),
+                note.read_by.keys().cloned().collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    for (index, id, readers) in completed {
+        if let Some(group) = state
+            .session
+            .origins
+            .iter_mut()
+            .find(|group| group.id == id)
+        {
+            for reader in readers {
+                group.mark_read_by(&reader);
+            }
+            state.session.seen_dirty = true;
+        }
+        state.inbox.notes[index].access = None;
+    }
 }
 
 /// Only supplement lines already accepted by Message::add. Resolve titles
@@ -168,12 +220,20 @@ impl Context {
             return Reply::Nothing;
         }
         if !self.details.is_empty() {
-            let titles = crate::core::sessions::titles(&place.root, self.details.iter()
-                .filter_map(|(_, group)| group.agent.as_deref()).collect());
+            let titles = crate::core::sessions::titles(
+                &place.root,
+                self.details
+                    .iter()
+                    .filter_map(|(_, group)| group.agent.as_deref())
+                    .collect(),
+            );
             for (line, group) in self.details {
-                self.message.extend_note(line, &group.details(place, &titles));
+                self.message
+                    .extend_note(line, &group.details(place, &titles));
             }
         }
-        Reply::Context { text: self.message.text() }
+        Reply::Context {
+            text: self.message.text(),
+        }
     }
 }

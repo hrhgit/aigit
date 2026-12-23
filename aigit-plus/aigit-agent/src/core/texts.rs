@@ -322,7 +322,11 @@ impl Message {
         let mut line = format!("{prefix}{text}");
         let mut size = line.chars().count();
         if self.is_empty() && size > Self::MAX_CHARS {
-            line = line.chars().take(Self::MAX_CHARS - 1).chain(['…']).collect();
+            line = line
+                .chars()
+                .take(Self::MAX_CHARS - 1)
+                .chain(['…'])
+                .collect();
             size = Self::MAX_CHARS;
         }
         size += usize::from(!self.is_empty());

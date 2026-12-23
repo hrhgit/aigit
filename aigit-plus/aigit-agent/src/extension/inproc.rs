@@ -6,7 +6,9 @@
 
 use super::hook::{same_program_path, validate_event_fields};
 use super::{process, selected_cached};
-use crate::contract::{CONTRACT_VERSION, HookEvent, Host, HostBinding, HostHookResolvers, Moment, Reply};
+use crate::contract::{
+    CONTRACT_VERSION, HookEvent, Host, HostBinding, HostHookResolvers, Moment, Reply,
+};
 use crate::core;
 use aigit_plugin_kit::platform;
 use std::io::{self, Write};
@@ -57,15 +59,24 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
     validate_event_fields(&facts.event)?;
     // A preview alone cannot start a session. With no directory state there
     // are no notes to deliver and no need to query the host registry.
-    if event.moment == Moment::BeforeTool && !facts.foreground_hold
-        && event.tool.as_ref().is_some_and(|tool| tool.background == Some(false)
-            && tool.whole_file_writes.is_empty())
+    if event.moment == Moment::BeforeTool
+        && !facts.foreground_hold
+        && event
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.background == Some(false) && tool.whole_file_writes.is_empty())
         && core::place::Place::locate(&cwd).is_none_or(|place| {
             !core::state::state_path(&place.data(), &place.root.to_string_lossy()).exists()
         })
     {
         let out = host.render_hook(Some(event), None, &Reply::Nothing);
-        print!("{}", out.stdout);
+        io::stdout()
+            .write_all(out.stdout.as_bytes())
+            .and_then(|()| io::stdout().flush())
+            .map_err(|err| err.to_string())?;
+        if !out.stderr.is_empty() {
+            eprint!("{}", out.stderr);
+        }
         return Ok(Some(out.code));
     }
     let repository = aigit_host_kit::hook_repository(&cwd, &facts.event).unwrap_or(cwd);

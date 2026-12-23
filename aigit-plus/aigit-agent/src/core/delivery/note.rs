@@ -678,7 +678,7 @@ impl DirState {
 
     /// Forget what is finished, except what is kept (bounded to `MAX_KEPT_DONE`).
     pub fn tidy(&mut self) {
-        self.inbox.notes.retain(|w| w.keep || w.access.is_some() || !w.finished());
+        self.inbox.notes.retain(|w| w.keep || !w.finished());
         self.trim_kept_done();
     }
 

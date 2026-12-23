@@ -283,7 +283,8 @@ fn undelivered(
     let mut all = Vec::new();
     let mut top = Vec::new();
     for w in &s.inbox.notes {
-        if w.access.is_some() || w.finished()
+        if w.access.is_some()
+            || w.finished()
             || landing::is_stale_landing_note(w, view)
             || landing::is_suppressed_by_main_conflict(s, w)
             || refresh::is_stale_publish_failed(w, publish_settled)

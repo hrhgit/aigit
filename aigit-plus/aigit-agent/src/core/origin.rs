@@ -19,6 +19,8 @@ pub(super) struct Origin {
     pub(super) agent: Option<String>,
     subject: Option<String>,
     paths: BTreeMap<String, Kind>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    read_by: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,14 +59,22 @@ pub(super) fn apply(state: &mut DirState, updates: Vec<Origin>) {
 }
 
 impl Origin {
+    pub(super) fn was_read_by(&self, agent: &str) -> bool {
+        self.read_by.contains(agent)
+    }
+
+    pub(super) fn mark_read_by(&mut self, agent: &str) {
+        self.read_by.insert(agent.to_owned());
+    }
+
     pub(super) fn contains(&self, path: &str) -> bool {
         self.paths.contains_key(path)
     }
 
     pub(super) fn paths(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.paths.iter().map(|(path, kind)| {
-            (path.as_str(), self.local || *kind == Kind::Added)
-        })
+        self.paths
+            .iter()
+            .map(|(path, kind)| (path.as_str(), self.local || *kind == Kind::Added))
     }
 
     pub(super) fn describe(&self) -> String {
@@ -105,6 +115,10 @@ impl Origin {
             context.push(format!("关联会话标题“{title}”"));
         }
         context.extend(clues::details(place, self));
-        if context.is_empty() { String::new() } else { texts::quoted(&context.join("，")) }
+        if context.is_empty() {
+            String::new()
+        } else {
+            texts::quoted(&context.join("，"))
+        }
     }
 }

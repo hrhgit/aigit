@@ -45,7 +45,9 @@ pub(super) fn decide_with(
     let (place, visitor) = match resolved.target {
         Target::Local(place) => (place, false),
         Target::Visitor(place) => (place, true),
-        Target::OutsideMainWrite if event.moment == Moment::BeforeTool => return Ok(Reply::Nothing),
+        Target::OutsideMainWrite if event.moment == Moment::BeforeTool => {
+            return Ok(Reply::Nothing);
+        }
         Target::OutsideMainWrite => {
             return Ok(delivery::hook::inline_warnings(
                 input.replies,
@@ -243,10 +245,23 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<delivery::access::Co
             record_agent_head(&mut locked.state, &agent, Some(h));
         }
     }
-    if locked.state.inbox.notes.iter().any(|note| note.access.is_some() && !note.finished()) {
+    if locked
+        .state
+        .inbox
+        .notes
+        .iter()
+        .any(|note| note.access.is_some() && !note.finished())
+    {
         locked.ensure_seen_loaded()?;
     }
-    Ok(delivery::hook::say_files(&mut locked.state, call, &[], &[], &[], false))
+    Ok(delivery::hook::say_files(
+        &mut locked.state,
+        call,
+        &[],
+        &[],
+        &[],
+        false,
+    ))
 }
 
 pub(super) fn has_due_landing_failure(state: &DirState) -> bool {
