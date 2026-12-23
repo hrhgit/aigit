@@ -164,6 +164,51 @@ fn who_reads_only_complete_lines_and_recovers_after_interrupted_append() {
 }
 
 #[test]
+fn concurrent_hooks_keep_complete_histories_while_who_reads() {
+    let scene = Scene::new("who-concurrent", &["a", "b"]);
+    let paths = ["src/lib.rs", "src/file447.rs"]; // Same shard in each directory.
+    let dirs = ["a", "b"];
+    let rounds = 4;
+    let check = |path: &str| {
+        let answer = scene.aigit(&scene.repo, &["who", path]);
+        let rows = answer["entries"].as_array().expect("entries");
+        for row in rows {
+            assert_eq!(row["path"], path);
+            assert!(row["after_version"].is_string(), "{row}");
+        }
+        dirs.map(|dir| rows.iter().filter(|row| row["session"] == dir).count())
+    };
+    for i in 0..rounds {
+        // A full snapshot can pick up both files at once. Use shell hooks so
+        // both paths in that snapshot are reported, whichever hook runs first.
+        for dir in dirs {
+            for path in paths {
+                scene.write(dir, path, &format!("{dir}-{path}-{i}\n"));
+            }
+        }
+        let start = std::sync::Barrier::new(dirs.len() * paths.len() + 1);
+        std::thread::scope(|scope| {
+            for dir in dirs {
+                for path in paths {
+                    let (scene, start) = (&scene, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        scene.bash(dir, dir, &format!("generate {path}"));
+                    });
+                }
+            }
+            start.wait();
+            for count in check(paths[0]) {
+                assert!(count == i || count == i + 1);
+            }
+        });
+        for path in paths {
+            assert_eq!(check(path), [i + 1; 2]);
+        }
+    }
+}
+
+#[test]
 fn who_rejects_unsharded_history_without_modifying_it() {
     let scene = Scene::new("who-unsharded", &[]);
     let root = scene.data().join("agent/who");
