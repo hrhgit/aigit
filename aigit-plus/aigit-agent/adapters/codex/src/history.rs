@@ -94,42 +94,6 @@ fn read_capabilities(home: &Path) -> Option<Value> {
     }))
 }
 
-fn read_capabilities(home: &Path) -> Option<Value> {
-    let catalog = ["magpie-desktop-models.json", "models_cache.json"]
-        .iter()
-        .map(|name| home.join(name))
-        .find_map(|path| {
-            let bytes = fs::read(path).ok()?;
-            serde_json::from_slice::<Value>(&bytes).ok()
-        })?;
-    let mut models = Vec::new();
-    let mut efforts = std::collections::BTreeSet::new();
-    for model in catalog["models"].as_array()? {
-        let Some(slug) = model["slug"].as_str().filter(|slug| !slug.is_empty()) else {
-            continue;
-        };
-        models.push(slug.to_owned());
-        if let Some(levels) = model["supported_reasoning_levels"].as_array() {
-            efforts.extend(
-                levels
-                    .iter()
-                    .filter_map(|level| level["effort"].as_str())
-                    .filter(|effort| !effort.is_empty())
-                    .map(str::to_owned),
-            );
-        }
-    }
-    if models.is_empty() && efforts.is_empty() {
-        return None;
-    }
-    models.sort();
-    models.dedup();
-    Some(json!({
-        "models": models,
-        "reasoning_efforts": efforts.into_iter().collect::<Vec<_>>(),
-    }))
-}
-
 fn read_sessions(home: &Path, roots: &[PathBuf]) -> BTreeMap<String, SessionRecord> {
     let mut sessions = BTreeMap::new();
     read_state_databases(home, roots, &mut sessions);
@@ -554,27 +518,6 @@ mod tests {
             serde_json::json!({
                 "models": ["gpt-a", "gpt-b"],
                 "reasoning_efforts": ["low", "high"],
-            })
-        );
-    }
-
-    #[test]
-    fn reads_available_models_and_reasoning_efforts_from_catalog() {
-        let home = tempdir().unwrap();
-        fs::write(
-            home.path().join("models_cache.json"),
-            r#"{"models":[
-                {"slug":"gpt-a","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"}]},
-                {"slug":"gpt-b","supported_reasoning_levels":[{"effort":"high"}]}
-            ]}"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            read_capabilities(home.path()).unwrap(),
-            serde_json::json!({
-                "models": ["gpt-a", "gpt-b"],
-                "reasoning_efforts": ["high", "low"],
             })
         );
     }
