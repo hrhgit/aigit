@@ -67,7 +67,13 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
         elevated,
     } = cmd
     {
-        let uid = uid.unwrap_or_else(platform::current_uid);
+        let uid = match uid {
+            Some(uid) => uid,
+            #[cfg(unix)]
+            None => platform::current_uid(),
+            #[cfg(not(unix))]
+            None => 0,
+        };
         let table = if elevated {
             #[cfg(unix)]
             if platform::current_uid() != 0 {
