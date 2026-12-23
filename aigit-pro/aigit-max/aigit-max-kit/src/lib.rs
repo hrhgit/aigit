@@ -266,6 +266,24 @@ pub struct SessionSnapshot {
     pub sessions: Vec<AgentSession>,
 }
 
+/// Models and reasoning levels available from one host on a machine.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCapabilities {
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+}
+
+/// The latest capability report for one machine.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitySnapshot {
+    pub seen_at: i64,
+    pub agents: BTreeMap<String, AgentCapabilities>,
+}
+
 /// 消息插件自己的状态文件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -275,6 +293,8 @@ pub struct MessageState {
     pub messages: BTreeMap<String, Message>,
     #[serde(default)]
     pub sessions: BTreeMap<String, SessionSnapshot>,
+    #[serde(default)]
+    pub capabilities: BTreeMap<String, CapabilitySnapshot>,
 }
 
 impl Default for MessageState {
@@ -284,6 +304,7 @@ impl Default for MessageState {
             clock: 0,
             messages: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
         }
     }
 }
@@ -314,14 +335,45 @@ impl MessageState {
                 return Err("会话列表快照信息不完整".into());
             }
         }
+        for (machine, snapshot) in &self.capabilities {
+            if machine.is_empty()
+                || snapshot.seen_at <= 0
+                || snapshot.agents.iter().any(|(agent, capabilities)| {
+                    agent.is_empty()
+                        || capabilities.models.iter().any(String::is_empty)
+                        || capabilities.reasoning_efforts.iter().any(String::is_empty)
+                })
+            {
+                return Err("模型能力快照信息不完整".into());
+            }
+        }
         Ok(())
     }
 
     pub fn set_sessions(&mut self, machine: String, sessions: Vec<AgentSession>, seen_at: i64) {
+        let capabilities = self
+            .capabilities
+            .get(&machine)
+            .map(|snapshot| snapshot.agents.clone())
+            .unwrap_or_default();
+        self.set_sessions_with_capabilities(machine, sessions, capabilities, seen_at);
+    }
+
+    pub fn set_sessions_with_capabilities(
+        &mut self,
+        machine: String,
+        sessions: Vec<AgentSession>,
+        capabilities: BTreeMap<String, AgentCapabilities>,
+        seen_at: i64,
+    ) {
         if self
             .sessions
             .get(&machine)
             .is_some_and(|current| current.sessions == sessions)
+            && self
+                .capabilities
+                .get(&machine)
+                .is_some_and(|current| current.agents == capabilities)
         {
             return;
         }
@@ -329,7 +381,14 @@ impl MessageState {
             seen_at.max(current.seen_at.saturating_add(1))
         });
         self.sessions
-            .insert(machine, SessionSnapshot { seen_at, sessions });
+            .insert(machine.clone(), SessionSnapshot { seen_at, sessions });
+        self.capabilities.insert(
+            machine,
+            CapabilitySnapshot {
+                seen_at,
+                agents: capabilities,
+            },
+        );
     }
 
     pub fn send(
@@ -374,6 +433,15 @@ impl MessageState {
             });
             if replace {
                 self.sessions.insert(machine, snapshot);
+            }
+        }
+        for (machine, snapshot) in other.capabilities {
+            let replace = self.capabilities.get(&machine).is_none_or(|current| {
+                snapshot.seen_at > current.seen_at
+                    || (snapshot.seen_at == current.seen_at && snapshot.agents > current.agents)
+            });
+            if replace {
+                self.capabilities.insert(machine, snapshot);
             }
         }
         self.clock = self.clock.max(other.clock);
