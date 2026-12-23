@@ -44,3 +44,23 @@ fn directory_identity_uses_the_caller_directory() {
     assert_eq!(run(&["same-dir", "-C", "src", ".", "../src"])["same"], true);
     assert_eq!(run(&["same-dir", "src", "tests"])["same"], false);
 }
+
+#[test]
+fn permission_request_can_be_disabled_without_showing_a_system_prompt() {
+    if aigit_plugin_kit::platform::complete_process_table().is_ok() {
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_aigit-platform"))
+        .args(["process-table", "--request-permission", "--caller-pid"])
+        .arg(std::process::id().to_string())
+        .arg("--json")
+        .env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1")
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], false, "{value}");
+    assert!(
+        ["permission_denied", "unsupported"].contains(&value["error"].as_str().unwrap_or("")),
+        "{value}"
+    );
+}

@@ -4,7 +4,7 @@ use super::snapshot;
 use crate::inuse;
 use crate::{Repo, Result};
 use aigit_plugin_kit::fsutil::DirMap;
-use aigit_plugin_kit::platform::{self, ProcessTable};
+use aigit_plugin_kit::platform::ProcessTable;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -48,7 +48,7 @@ impl LiveChecks {
             let table = if request_permission {
                 Some(crate::process::complete_for_manual_cleanup(repo)?)
             } else {
-                platform::list_processes()
+                crate::process::read_for_cleanup()?
             };
             self.ignored = table
                 .as_ref()
@@ -62,6 +62,7 @@ impl LiveChecks {
         ))
     }
 
+    #[cfg(test)]
     fn ensure_procs_with<F>(
         &mut self,
         need_fresh: bool,

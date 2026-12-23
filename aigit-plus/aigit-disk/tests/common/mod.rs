@@ -7,12 +7,32 @@ use std::fs::{self, File, OpenOptions};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 pub mod setup_lab;
 
 pub const DISK: &str = env!("CARGO_BIN_EXE_aigit-disk");
 pub const TAG_LINE: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+/// Process-sensitive integration scenarios require a complete process list.
+/// macOS may deny access to some same-user processes, so these scenarios report
+/// that limitation instead of treating missing entries as idle.
+pub fn process_table_is_incomplete() -> bool {
+    static PARTIAL: OnceLock<bool> = OnceLock::new();
+    let partial = *PARTIAL.get_or_init(|| match aigit_plugin_kit::platform::read_process_table() {
+        Ok(table) => table.skipped > 0,
+        Err(aigit_plugin_kit::platform::ProcessIssue::Unsupported) => false,
+        Err(_) => true,
+    });
+    if partial {
+        static NOTICE: OnceLock<()> = OnceLock::new();
+        NOTICE.get_or_init(|| {
+            eprintln!("process-dependent integration scenarios skipped: process list is incomplete")
+        });
+    }
+    partial
+}
 
 pub fn aigit_bin() -> &'static Path {
     aigit_plugin_kit::testing::aigit_bin(DISK)

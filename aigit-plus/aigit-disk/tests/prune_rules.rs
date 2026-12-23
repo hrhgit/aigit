@@ -32,6 +32,9 @@ fn find_dir<'a>(json: &'a Value, suffix: &str) -> &'a Value {
 
 #[test]
 fn prune_keeps_for_every_condition_and_dry_run_touches_nothing() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-keep-all");
 
     // 1. 锁住的工作目录（条件 1：locked）。
@@ -283,6 +286,9 @@ fn prune_keeps_for_every_condition_and_dry_run_touches_nothing() {
 
 #[test]
 fn prune_removes_catchup_worktree_with_cache_keeps_branch_closed_change_and_others() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-catchup");
     lab.config_add("aigit-disk.cache", "node_modules");
 
@@ -420,6 +426,9 @@ fn prune_removes_catchup_worktree_with_cache_keeps_branch_closed_change_and_othe
 
 #[test]
 fn prune_handles_unmerged_head_content_in_trunk_and_protects_unlanded_overwrite() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-content-check");
     // 关掉自动跟主干，构造“提交内容已进主干但工作目录 HEAD 没并入主干”的真实场景。
     lab.config_set("aigit.follow", "false");
@@ -542,6 +551,9 @@ fn prune_handles_unmerged_head_content_in_trunk_and_protects_unlanded_overwrite(
 
 #[test]
 fn prune_reports_git_refusal_without_force_validates_args_and_respects_lock() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-errors");
 
     // 1. 在主仓提交一个子模块并推进 refs/aigit/main，再从该提交建工作目录并初始化子模块，
@@ -627,4 +639,21 @@ fn prune_reports_git_refusal_without_force_validates_args_and_respects_lock() {
     assert_eq!(busy.code, 0, "{} {}", busy.out, busy.err);
     assert_eq!(busy.json["busy"], true, "{}", busy.out);
     assert!(Path::new(&wt_sub).is_dir());
+}
+
+#[test]
+fn partial_process_snapshot_keeps_expired_worktree() {
+    if !common::process_table_is_incomplete() {
+        return;
+    }
+    let lab = Lab::new("prune-partial-process-table");
+    let wt = lab.connect("worker");
+    set_worktree_age(&wt, 8 * 24 * 60 * 60);
+
+    let result = lab.disk(&["prune", "--expire", "7d", "--json"]);
+    assert_eq!(result.code, 0, "{} {}", result.out, result.err);
+    let row = find_dir(&result.json, "worker");
+    assert_eq!(row["verdict"], "keep", "{}", result.out);
+    assert_eq!(row["reason"], "no_procs", "{}", result.out);
+    assert!(wt.is_dir());
 }

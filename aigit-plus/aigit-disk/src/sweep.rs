@@ -171,6 +171,7 @@ fn evaluate_single(
     tracker: &mut SpaceTracker,
     checks: &mut LiveChecks,
     force_fresh: bool,
+    request_permission: bool,
 ) -> Result<Verdict> {
     let allow_no_procs = opts.manual && !opts.now_mode;
     let held = match m.candidate.scope.worktree() {
@@ -179,7 +180,34 @@ fn evaluate_single(
     };
     let tight_or_now =
         opts.now_mode || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
-    let (procs, ignored) = checks.ensure_procs(repo, force_fresh, opts.now_mode)?;
+    if m.candidate.is_symlink || m.has_mount || m.candidate.has_worktree || held {
+        return Ok(inuse::decide(
+            m,
+            None,
+            &HashSet::new(),
+            held,
+            tight_or_now,
+            allow_no_procs,
+            cfg.idle,
+            now(),
+        ));
+    }
+    let now_secs = now();
+    let idle_i64 = i64::try_from(cfg.idle).unwrap_or(i64::MAX);
+    if !tight_or_now && now_secs.saturating_sub(m.written) < idle_i64 {
+        return Ok(Verdict::Keep {
+            reason: inuse::REASON_RECENT,
+            pids: Vec::new(),
+        });
+    }
+    if opts.now_mode && !force_fresh && !opts.dry_run {
+        // A real `--now` clean performs its process check immediately before
+        // removal. Deferring the query avoids asking for access when planning
+        // later rejects the candidate and avoids two prompts for one item.
+        return Ok(Verdict::Clean);
+    }
+    let (procs, ignored) =
+        checks.ensure_procs(repo, force_fresh, opts.now_mode && request_permission)?;
     Ok(inuse::decide(
         m,
         procs,
@@ -188,7 +216,7 @@ fn evaluate_single(
         tight_or_now,
         allow_no_procs,
         cfg.idle,
-        now(),
+        now_secs,
     ))
 }
 
@@ -256,6 +284,7 @@ fn process_one(
         tracker,
         checks,
         false,
+        in_scope,
     )?;
     if !in_scope || !verdict.is_clean() {
         acc.kept.push(CacheReport::from_measured(m, &verdict));
@@ -294,6 +323,7 @@ fn process_one(
         acc.total_cache_bytes,
         tracker,
         checks,
+        true,
         true,
     )?;
     if !fresh_verdict.is_clean() {
@@ -359,12 +389,13 @@ fn apply_remove_result(
 
 /// 执行一圈清理（自动 `sweep`、手动 `clean` 或 `clean -n`）。
 pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
-    let has_procs = platform::supports_process_table();
+    let process_probe = platform::probe_process_table();
+    let has_procs = process_probe.is_ok();
     if !has_procs {
         if !opts.manual {
             return Ok(SweepOutcome::SkippedNoProcs);
         }
-        if opts.now_mode {
+        if opts.now_mode && matches!(process_probe, Err(platform::ProcessIssue::Unsupported)) {
             return err(
                 "unsupported",
                 "这个系统上看不到进程，无法判断此刻有没有人在用，不支持 --now",
@@ -609,8 +640,16 @@ mod tests {
         .unwrap() else {
             panic!("expected Done");
         };
-        assert_eq!(report.cleaned.len(), 1, "{report:?}");
-        assert!(!cache.exists());
+        let partial = platform::read_process_table().is_ok_and(|table| table.skipped > 0);
+        assert_eq!(
+            report.cleaned.len(),
+            if partial { 0 } else { 1 },
+            "{report:?}"
+        );
+        assert_eq!(cache.exists(), partial);
+        if partial {
+            assert_eq!(report.kept[0].reason, Some(inuse::REASON_NO_PROCS));
+        }
         assert!(repo.state_path().is_file());
     }
 }

@@ -156,6 +156,9 @@ fn setup_shared_merge_history(
 
 #[test]
 fn du_and_prune_recognize_side_branch_content_in_shared_trunk_merges() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("disk-side-trunk");
     lab.config_set("aigit.follow", "false");
 

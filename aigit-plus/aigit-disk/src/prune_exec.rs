@@ -90,6 +90,7 @@ pub(crate) fn recheck_before_remove(
         start_norm,
         live,
         require_processes,
+        true,
     )? {
         return Ok(Some(entry));
     }

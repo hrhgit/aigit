@@ -73,6 +73,9 @@ fn make_other_repo_worktree(lab: &Lab) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn prune_never_follows_symlink_worktree_or_alias_to_delete_another_worktree() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-symlink-target");
     let wt_runner = lab.connect("wt-runner");
     let wt_victim = lab.connect("wt-victim");
@@ -118,6 +121,9 @@ fn prune_never_follows_symlink_worktree_or_alias_to_delete_another_worktree() {
 #[cfg(unix)]
 #[test]
 fn prune_never_wipes_main_locked_or_other_repo_cache_via_replaced_worktree() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-replaced-wt");
     let wt_runner = lab.connect("wt-runner");
     let wt_locked = lab.connect("wt-locked");
@@ -242,6 +248,9 @@ fn move_worktree(lab: &Lab, src: &Path, dst_name: &str) -> PathBuf {
 
 #[test]
 fn prune_keeps_moved_or_corrupt_manifest_custom_root_and_moved_open_or_held() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-moved-manifest");
     lab.config_add("aigit.generated", ".custom/gen.json");
     fs::write(lab.repo().join(".git/info/exclude"), "/.custom/gen.json\n").unwrap();
@@ -343,6 +352,9 @@ fn start_paused_rebase(lab: &Lab, wt: &Path) {
 
 #[test]
 fn prune_protects_staged_restored_index_and_untracked_config() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-staged-restored");
 
     let wt_staged = lab.connect("wt-staged-restored");
@@ -404,6 +416,9 @@ fn prune_protects_staged_restored_index_and_untracked_config() {
 
 #[test]
 fn prune_protects_skip_worktree_assume_unchanged_and_git_busy_with_sparse_control() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-flags-busy");
     lab.write(&lab.repo(), "README.md", "# demo v2\n");
     lab.git(&lab.repo(), &["add", "README.md"]);
@@ -474,6 +489,9 @@ fn prune_protects_skip_worktree_assume_unchanged_and_git_busy_with_sparse_contro
 
 #[test]
 fn preserved_staged_generated_file_survives_subsequent_clean_and_keeps_rel_path() {
+    if common::process_table_is_incomplete() {
+        return;
+    }
     let lab = Lab::new("prune-preserve-survive");
     let wt = lab.connect("wt-pres");
     let rel = ".claude/settings.json";

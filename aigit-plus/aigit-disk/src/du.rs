@@ -153,7 +153,8 @@ pub struct DuReport {
 pub fn collect(repo: &Repo) -> Result<DuReport> {
     let cfg = Config::load(repo)?;
     let discover = find::discover_all(repo, &cfg)?;
-    let procs = platform::list_processes();
+    let process_read = platform::read_process_table();
+    let procs = process_read.as_ref().ok();
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
     let (held_map, all_measured) = measure_all_caches(&discover)?;
@@ -174,7 +175,7 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
     let evaluated = sweep::evaluate_plan(
         all_measured,
         &cfg,
-        procs.as_ref(),
+        procs,
         &held_map,
         &mut tracker,
         false,
@@ -223,7 +224,12 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
         })
         .collect();
     let procs_skipped = procs.as_ref().map(|p| p.skipped);
-    let notes = build_notes(platform::is_wsl(), cfg.max_size.is_some(), procs_skipped);
+    let notes = build_notes(
+        platform::is_wsl(),
+        cfg.max_size.is_some(),
+        procs_skipped,
+        process_read.is_err(),
+    );
     let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
 
     let json = json!({
@@ -250,10 +256,15 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
 }
 
 pub fn format_skipped_procs_note(n: usize) -> String {
-    format!("读取进程表时跳过了 {n} 个无权限访问的进程（通常是其他用户或内核进程）")
+    format!("进程表有 {n} 个进程的信息未能完整读取")
 }
 
-pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<DuNote> {
+pub fn build_notes(
+    is_wsl: bool,
+    has_max_size: bool,
+    procs_skipped: Option<usize>,
+    process_table_unavailable: bool,
+) -> Vec<DuNote> {
     let mut notes = Vec::new();
     if is_wsl && !has_max_size {
         notes.push(DuNote {
@@ -269,12 +280,13 @@ pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize
             });
         }
         Some(_) => {}
-        None => {
+        None if process_table_unavailable => {
             notes.push(DuNote {
-                text: "当前系统不支持读取进程表，仅能按写入时间与占位判断".into(),
+                text: "当前无法读取完整进程表，清理判断会保留目标".into(),
                 verbose_only: false,
             });
         }
+        None => {}
     }
     notes
 }
@@ -344,12 +356,12 @@ fn measure_ignored(wt: &WorktreeScan, exclude_paths: &[PathBuf]) -> (TreeStats, 
     (total, top)
 }
 
-/// 渲染给人看的 `du` 文字版（默认静默跳过无权限进程的正常提示）。
+/// 渲染给人看的 `du` 文字版（默认不显示进程表部分缺项的提示）。
 pub fn render(report: &DuReport) -> String {
     render_with_verbose(report, false)
 }
 
-/// 渲染给人看的 `du` 文字版；`verbose = true` 时照实输出读取进程表跳过的无权限进程数。
+/// 渲染给人看的 `du` 文字版；`verbose = true` 时显示进程表部分缺项的数量。
 pub fn render_with_verbose(report: &DuReport, verbose: bool) -> String {
     let now_secs = now();
     let json = &report.json;
@@ -485,24 +497,24 @@ mod tests {
 
     #[test]
     fn notes_report_wsl_without_max_size_and_skipped_procs() {
-        let n1 = build_notes(true, false, Some(12));
+        let n1 = build_notes(true, false, Some(12), false);
         assert_eq!(n1.len(), 2);
         assert!(
             !n1[0].verbose_only && n1[0].text.contains("WSL") && n1[0].text.contains("maxSize")
         );
         assert!(n1[1].verbose_only && n1[1].text.contains("12"));
 
-        let n2 = build_notes(true, true, Some(0));
+        let n2 = build_notes(true, true, Some(0), false);
         assert!(n2.is_empty());
 
-        let n3 = build_notes(false, false, None);
+        let n3 = build_notes(false, false, None, true);
         assert_eq!(n3.len(), 1);
         assert!(!n3[0].verbose_only && n3[0].text.contains("进程表"));
     }
 
     #[test]
     fn render_hides_skipped_procs_by_default_and_shows_when_verbose() {
-        let notes = build_notes(true, false, Some(41));
+        let notes = build_notes(true, false, Some(41), false);
         let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
         let report = DuReport {
             json: json!({
@@ -519,12 +531,12 @@ mod tests {
         let normal = render(&report);
         assert!(normal.contains("WSL"), "非进程跳过提示应保留：\n{normal}");
         assert!(
-            !normal.contains("无权限访问的进程"),
-            "默认文本输出不应打印跳过无权限进程提示：\n{normal}"
+            !normal.contains("信息未能完整读取"),
+            "默认文本输出不应打印进程表部分缺项提示：\n{normal}"
         );
         let verbose = render_with_verbose(&report, true);
         assert!(
-            verbose.contains("跳过了 41 个无权限访问的进程"),
+            verbose.contains("41 个进程的信息未能完整读取"),
             "--verbose 文本输出应照实打印：\n{verbose}"
         );
     }
