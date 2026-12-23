@@ -508,6 +508,7 @@ impl DirState {
     /// Unfinished todos from the last session count as unsaid and are delivered
     /// again by the usual rules.
     pub fn switch_session(&mut self, new_id: String) {
+        self.inbox.notes.retain(|note| note.access.is_none());
         let had_session = self.session.id.is_some();
         if had_session && self.session.ended.is_none() {
             self.close_session();

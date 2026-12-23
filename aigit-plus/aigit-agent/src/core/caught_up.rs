@@ -170,7 +170,7 @@ pub fn apply_caught_up(state: &mut DirState, plan: CaughtUpPlan) {
             per_agent,
             errors,
         } => {
-            super::origin::apply(&mut state.session, origins);
+            super::origin::apply(state, origins);
             for err in errors {
                 eprintln!("aigit-agent: {err}");
             }

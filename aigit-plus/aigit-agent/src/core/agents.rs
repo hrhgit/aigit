@@ -233,6 +233,9 @@ impl DirState {
             !(w.from == super::delivery::note::CORE && !w.todo && w.paths.is_empty() && !w.keep)
         });
         for w in &mut self.inbox.notes {
+            if w.access.is_some() {
+                continue;
+            }
             w.due.clear();
             w.set_due_tree(None);
         }
@@ -243,6 +246,9 @@ impl DirState {
     pub fn close_session(&mut self) {
         let at = now();
         self.inbox.notes.retain_mut(|w| {
+            if w.access.is_some() {
+                return false;
+            }
             // No receipt from the ended generation can still be confirmed.
             w.pending = None;
             w.waking_until = None;

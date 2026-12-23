@@ -10,12 +10,11 @@ use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::landing;
 use super::looklog;
-use super::origin;
 use super::record;
 use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};
 use super::who;
-use crate::contract::{Reply, Tool};
+use crate::contract::Tool;
 
 /// Whether `refresh` on `snap` could read `session.seen` or `session.writers`.
 fn needs_seen_for_refresh(state: &DirState, snap: &Snapshot) -> bool {
@@ -88,9 +87,9 @@ pub(super) fn after_tool(
     locked: &mut Locked,
     at: u64,
     main_warnings: &[String],
-) -> Result<(Reply, Vec<origin::Origin>), String> {
+) -> Result<delivery::access::Context, String> {
     let Some(tool) = call.event.tool.as_ref() else {
-        return Ok((Reply::Nothing, Vec::new()));
+        return Ok(Default::default());
     };
     let agent = agent_of(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
@@ -168,21 +167,10 @@ pub(super) fn after_tool(
     record_agent_head(state, &agent, final_head.as_deref());
 
     let recipient = recipient_of(call.event);
-    let reply = deliver_after_tool(
-        call,
-        state,
-        recipient,
-        &step.files,
-        commit_boundary,
-        &reads,
-        &read_ranges,
-        main_warnings,
-    );
-    let hits = if call.replies.context {
-        origin::collect(&call.place, tool, state, &agent, &step.files)
-    } else {
-        Vec::new()
-    };
+    for warn in main_warnings {
+        state.queue_unattached_note(recipient, warn.clone());
+    }
+    let reply = delivery::hook::say_files(state, call, &step.files, &reads, &read_ranges, commit_boundary);
     record_seen(
         call,
         state,
@@ -193,34 +181,7 @@ pub(super) fn after_tool(
         &step.files,
     );
     state.set_last_files(&agent, step.files);
-    Ok((reply, hits))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn deliver_after_tool(
-    call: &Call,
-    state: &mut DirState,
-    agent: &str,
-    step_files: &[String],
-    commit_boundary: bool,
-    reads: &[String],
-    read_ranges: &[(String, usize, usize)],
-    main_warnings: &[String],
-) -> Reply {
-    for warn in main_warnings {
-        state.queue_unattached_note(agent, warn.clone());
-    }
-    delivery::hook::say_read(
-        state,
-        call.carry(),
-        call.event,
-        agent,
-        step_files,
-        reads,
-        read_ranges,
-        commit_boundary,
-        || Config::load_for(&call.place).wait,
-    )
+    Ok(reply)
 }
 
 /// Fetch `Snapshot` for a read-only tool when events marked the directory or HEAD

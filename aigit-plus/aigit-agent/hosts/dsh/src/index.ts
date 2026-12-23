@@ -69,6 +69,7 @@ interface BridgeRuntime extends SubagentTracker {
 function shouldForwardBeforeTool(toolName: string, toolInput: Record<string, unknown>): boolean {
   if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY) return true
   if (BACKGROUND_BOOL_KEYS.some(key => toolInput[key] === true)) return true
+  if (toolName === 'edit' || (toolName === 'str_replace_editor' && toolInput.command !== 'view')) return true
   return (
     FOREGROUND_HOLD_TOOLS.has(toolName) ||
     BACKGROUND_HOLD_TOOLS.has(toolName) ||

@@ -94,7 +94,6 @@ fn parse(log: &str, mut visible: BTreeSet<String>) -> Vec<Origin> {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string),
                 paths,
-                read_by: BTreeSet::new(),
             });
         }
     }
@@ -148,7 +147,6 @@ pub(in crate::core) fn handoff(state: &mut DirState, place: &Place, snap: &Snaps
                 agent: Some(format!("{host}/{session}")),
                 subject: None,
                 paths: BTreeMap::new(),
-                read_by: BTreeSet::new(),
             });
         group.paths.insert(
             path,
@@ -159,5 +157,5 @@ pub(in crate::core) fn handoff(state: &mut DirState, place: &Place, snap: &Snaps
             },
         );
     }
-    super::apply(&mut state.session, groups.into_values().collect());
+    super::apply(state, groups.into_values().collect());
 }

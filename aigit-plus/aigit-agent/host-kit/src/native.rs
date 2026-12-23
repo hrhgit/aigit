@@ -15,16 +15,18 @@ use serde_json::Value;
 /// to write immediately when the call short-circuits, is an unused hook, or
 /// fails validation/JSON decoding.
 ///
-/// When `fast` is `true`, non-hold `BeforeTool` payloads may short-circuit via
-/// [`before_tool_peek::check`] without allocating a [`Value`] tree.
+/// A non-hold call can still report a planned write. Only hosts unable to
+/// return context can discard all such calls before parsing tool facts.
 pub fn parse(
     host: &dyn Host,
     hook: Option<&str>,
     raw: &[u8],
     fast: bool,
 ) -> Result<HookEvent, Output> {
+    let mut preview_only = false;
     if fast {
         match before_tool_peek::check(host, hook, raw) {
+            Peek::Skip(_) if host.capabilities().context_before_tool => preview_only = true,
             Peek::Skip(resolved) => {
                 return Err(host.render_hook(None, Some(&resolved), &Reply::Nothing));
             }
@@ -43,6 +45,9 @@ pub fn parse(
     };
     let noop_hook = resolve_noop_hook(host, hook, &payload);
     match host.parse_owned(hook, payload) {
+        Ok(Some(event)) if preview_only && !event.tool.as_ref().is_some_and(|t| t.has_write_paths()) => {
+            Err(host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing))
+        }
         Ok(Some(event)) => Ok(event),
         Ok(None) => Err(host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing)),
         Err(e) if e.starts_with(USAGE_ERR_PREFIX) => Err(usage_error(host, &e)),

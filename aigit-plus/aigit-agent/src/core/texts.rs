@@ -295,6 +295,17 @@ pub struct Message {
 }
 
 impl Message {
+    const MAX_CHARS: usize = 9000;
+
+    /// Optional details may only use space left after all accepted notes.
+    pub fn extend_note(&mut self, index: usize, extra: &str) {
+        let size = extra.chars().count();
+        if self.chars + size <= Self::MAX_CHARS {
+            self.notes[index].push_str(extra);
+            self.chars += size;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.todos.is_empty() && self.notes.is_empty()
     }
@@ -310,12 +321,12 @@ impl Message {
         };
         let mut line = format!("{prefix}{text}");
         let mut size = line.chars().count();
-        if self.is_empty() && size > 9000 {
-            line = line.chars().take(8999).chain(['…']).collect();
-            size = 9000;
+        if self.is_empty() && size > Self::MAX_CHARS {
+            line = line.chars().take(Self::MAX_CHARS - 1).chain(['…']).collect();
+            size = Self::MAX_CHARS;
         }
         size += usize::from(!self.is_empty());
-        if self.chars + size > 9000 {
+        if self.chars + size > Self::MAX_CHARS {
             return false;
         }
         self.chars += size;

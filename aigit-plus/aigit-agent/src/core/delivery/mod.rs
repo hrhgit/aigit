@@ -7,6 +7,7 @@
 //! - [`wake`]: lock-free stirred refresh and wake todo leasing/settlement
 //! - [`refresh`]: snapshot refresh and `publish-failed` settlement checks
 
+pub(in crate::core) mod access;
 pub(in crate::core) mod hook;
 pub mod note;
 pub mod premise;

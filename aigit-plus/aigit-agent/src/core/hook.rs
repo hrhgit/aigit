@@ -2,7 +2,7 @@
 
 use super::config::Config;
 use super::delivery;
-use super::delivery::note::{CORE, agent_of, recipient_of};
+use super::delivery::note::{CORE, agent_of};
 use super::delivery::premise::Wait;
 use super::delivery::receipt::Ticket;
 use super::hold;
@@ -38,12 +38,6 @@ pub(super) fn decide_with(
     ticket: &Ticket,
 ) -> Result<Reply, String> {
     let event = &input.event;
-    if event.moment == Moment::BeforeTool {
-        return match event.tool.as_ref() {
-            Some(tool) => before_tool(input, resolvers, tool),
-            None => Ok(Reply::Nothing),
-        };
-    }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(resolved) = where_dir::resolve(event, cwd) else {
         return Ok(Reply::Nothing);
@@ -51,6 +45,7 @@ pub(super) fn decide_with(
     let (place, visitor) = match resolved.target {
         Target::Local(place) => (place, false),
         Target::Visitor(place) => (place, true),
+        Target::OutsideMainWrite if event.moment == Moment::BeforeTool => return Ok(Reply::Nothing),
         Target::OutsideMainWrite => {
             return Ok(delivery::hook::inline_warnings(
                 input.replies,
@@ -67,6 +62,12 @@ pub(super) fn decide_with(
         aigit: Client::new(&place.root),
         place,
     };
+    if event.moment == Moment::BeforeTool {
+        return match event.tool.as_ref() {
+            Some(tool) => before_tool(&call, input, resolvers, tool, visitor),
+            None => Ok(Reply::Nothing),
+        };
+    }
     let dir = call.place.root.to_string_lossy().into_owned();
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers`.
@@ -121,7 +122,7 @@ fn decide_visitor(
 }
 
 fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {
-    let mut origins = Vec::new();
+    let mut context = None;
     let reply = match &call.event.moment {
         Moment::SessionStart => match session::on_start(call, &mut locked) {
             Ok(reply) => reply,
@@ -131,23 +132,21 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
             }
         },
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
-        Moment::TurnStart | Moment::BeforeModel => match due(call, &mut locked, at) {
-            Ok(reply) => reply,
-            Err(e) => {
-                eprintln!("aigit-agent: {e}");
-                return Reply::Nothing;
+        Moment::TurnStart | Moment::BeforeModel | Moment::AfterTool => {
+            let result = if call.event.moment == Moment::AfterTool {
+                after_tool(call, &mut locked, at, main_warnings)
+            } else {
+                due(call, &mut locked, at)
+            };
+            match result {
+                Ok(message) => context = Some(message),
+                Err(e) => {
+                    eprintln!("aigit-agent: {e}");
+                    return Reply::Nothing;
+                }
             }
-        },
-        Moment::AfterTool => match after_tool(call, &mut locked, at, main_warnings) {
-            Ok((reply, hits)) => {
-                origins = hits;
-                reply
-            }
-            Err(e) => {
-                eprintln!("aigit-agent: {e}");
-                return Reply::Nothing;
-            }
-        },
+            Reply::Nothing
+        }
         Moment::TaskUpdate { task_id, state } => {
             let agent = agent_of(call.event);
             let held_before = hold::has_open_task(&locked.state, at);
@@ -177,7 +176,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         eprintln!("aigit-agent: {e}");
     }
     drop(locked);
-    super::origin::append(&call.place, call.replies, reply, origins)
+    context.map_or(reply, |context| context.reply(&call.place))
 }
 
 /// Record the HEAD observed by `agent` at an admitted hook (read directly from
@@ -213,7 +212,7 @@ pub(super) fn snapshot_now_at(
 /// record current HEAD directly from `.git` (so external commits between turns
 /// are never misattributed as agent commits), and deliver due notes without
 /// reading `.seen.json` on ordinary `BeforeModel` calls.
-fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
+fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<delivery::access::Context, String> {
     let agent = agent_of(call.event);
     if call.event.moment == Moment::TurnStart {
         hold::on_turn_start(&mut locked.state, &call.place, &agent, at);
@@ -244,15 +243,10 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
             record_agent_head(&mut locked.state, &agent, Some(h));
         }
     }
-    let recipient = recipient_of(call.event);
-    Ok(delivery::hook::say(
-        &mut locked.state,
-        call.carry(),
-        call.event,
-        recipient,
-        &[],
-        || Config::load_for(&call.place).wait,
-    ))
+    if locked.state.inbox.notes.iter().any(|note| note.access.is_some() && !note.finished()) {
+        locked.ensure_seen_loaded()?;
+    }
+    Ok(delivery::hook::say_files(&mut locked.state, call, &[], &[], &[], false))
 }
 
 pub(super) fn has_due_landing_failure(state: &DirState) -> bool {

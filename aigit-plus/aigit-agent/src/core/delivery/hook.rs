@@ -5,6 +5,7 @@
 //! The cost of a call does not grow with what is held: one pass over the
 //! notes, no aigit command.
 
+use super::access::{self, Context};
 use super::note::{CORE, Note, is_session_self_for, recipient_of};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
@@ -55,10 +56,44 @@ pub(in crate::core) fn say_read<'t>(
     read: &[String],
     read_ranges: &[(String, usize, usize)],
     commit: bool,
-    mut wait: impl FnMut() -> Wait,
+    wait: impl FnMut() -> Wait,
 ) -> Reply {
-    state.prune_missing_note_paths();
-    let carry: Carry = carry.into();
+    let context = compose(state, carry.into(), event, agent, changed, read, read_ranges, commit, wait, None);
+    if context.message.is_empty() { Reply::Nothing } else {
+        Reply::Context { text: context.message.text() }
+    }
+}
+
+/// Planned writes, observed file access and delayed replies share one queue.
+pub(in crate::core) fn say_files(
+    state: &mut DirState,
+    call: &Call,
+    changed: &[String],
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
+    commit: bool,
+) -> Context {
+    compose(state, call.carry(), call.event, recipient_of(call.event), changed, read, read_ranges,
+        commit, || crate::core::config::Config::load_for(&call.place).wait, Some(&call.place))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose(
+    state: &mut DirState,
+    carry: Carry<'_>,
+    event: &HookEvent,
+    agent: &str,
+    changed: &[String],
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
+    commit: bool,
+    mut wait: impl FnMut() -> Wait,
+    place: Option<&Place>,
+) -> Context {
+    let preview = event.moment == Moment::BeforeTool;
+    if !preview {
+        state.prune_missing_note_paths();
+    }
     let can = carry.replies.context;
     let at = now();
     let self_session = is_session_self_for(event, agent);
@@ -67,11 +102,15 @@ pub(in crate::core) fn say_read<'t>(
     touched.extend(read_ranges.iter().map(|(path, _, _)| path.clone()));
     touched.sort();
     touched.dedup();
-    let mut message = Message::default();
+    if let Some(place) = place {
+        access::queue(state, place, event, &touched);
+    }
+    let mut context = Context::default();
+    let message = &mut context.message;
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
-        if !is_active(state, w) {
+        if (preview && w.access.is_none()) || !is_active(state, w) {
             continue;
         }
         let Some(settle_as) = w.recipient_if_unread(agent, self_session) else {
@@ -84,7 +123,7 @@ pub(in crate::core) fn say_read<'t>(
             continue;
         }
         if w.is_unattached_core_note() {
-            if !in_flight && can && add_note(&mut message, w, &[], "") {
+            if !in_flight && can && add_note(message, w, &[], "") {
                 state.mark_said(i, carry.ticket, &[], true, at, settle_as);
             }
             continue;
@@ -98,7 +137,7 @@ pub(in crate::core) fn say_read<'t>(
                 ))
         {
             if !in_flight {
-                deliver_boundary_todo(state, i, carry, settle_as, at, &mut wait, &mut message);
+                deliver_boundary_todo(state, i, carry, settle_as, at, &mut wait, message);
             }
             continue;
         }
@@ -106,6 +145,7 @@ pub(in crate::core) fn say_read<'t>(
             collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
             continue;
         }
+        let line = message.notes.len();
         deliver_path_note(
             state,
             i,
@@ -118,18 +158,18 @@ pub(in crate::core) fn say_read<'t>(
             in_flight,
             at,
             &mut wait,
-            &mut message,
+            message,
         );
-    }
-    flush_peer_hits(state, &peer_hits, carry.ticket, agent, at, &mut message);
-    state.tidy();
-    if message.is_empty() {
-        Reply::Nothing
-    } else {
-        Reply::Context {
-            text: message.text(),
+        if message.notes.len() > line
+            && let Some(id) = &state.inbox.notes[i].access
+            && let Some(group) = state.session.origins.iter().find(|group| &group.id == id)
+        {
+            context.details.push((line, group.clone()));
         }
     }
+    flush_peer_hits(state, &peer_hits, carry.ticket, agent, at, message);
+    state.tidy();
+    context
 }
 
 fn deliver_boundary_todo(
@@ -285,7 +325,7 @@ pub(in crate::core) fn say_visitor(
     let mut matched: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for (idx, w) in state.inbox.notes.iter().enumerate() {
-        if !w.hears_actor(agent, false) || !is_deliverable(state, w, at) {
+        if w.access.is_some() || !w.hears_actor(agent, false) || !is_deliverable(state, w, at) {
             continue;
         }
         let mut hit = matching_untold_paths(w, touched);

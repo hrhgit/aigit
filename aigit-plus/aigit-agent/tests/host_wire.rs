@@ -34,6 +34,24 @@ impl Host<'_> {
 }
 
 #[test]
+fn arbitrary_host_can_preview_a_write_by_path_without_a_hold() {
+    let scene = Scene::new("wire-preview", &["a", "b"]);
+    let host = Host::new(&scene, "b", "alpha");
+    host.quiet("session_start");
+    scene.write("a", "shared.txt", "new\n");
+    scene.aigit(&scene.dir("a"), &["land", "-m", "shared source"]);
+    common::wait_caught_up(&scene, "b", "shared.txt", "new\n");
+    let mut pre = host.request("before_tool");
+    pre["foreground_hold"] = json!(false);
+    pre["event"]["tool"] = json!({"name":"custom_editor","background":false,"writes":["shared.txt"]});
+    let reply = host.response(&pre, true);
+    assert_eq!(reply["ack"], false);
+    assert!(reply["reply"]["text"].as_str().is_some_and(|text| text.contains("shared source")), "{reply}");
+    assert!(!common::kernel_holds(&scene, "b"));
+    assert_eq!(host.response(&pre, true)["reply"]["kind"], "nothing");
+}
+
+#[test]
 fn upgraded_v1_adapter_continues_active_session_and_wake_without_restart() {
     let scene = Scene::new("wire-live-upgrade", &["a"]);
     let host = Host::new(&scene, "a", "alpha");

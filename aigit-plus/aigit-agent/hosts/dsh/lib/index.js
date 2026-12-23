@@ -16,6 +16,8 @@ function shouldForwardBeforeTool(toolName, toolInput) {
         return true;
     if (BACKGROUND_BOOL_KEYS.some(key => toolInput[key] === true))
         return true;
+    if (toolName === 'edit' || (toolName === 'str_replace_editor' && toolInput.command !== 'view'))
+        return true;
     return (FOREGROUND_HOLD_TOOLS.has(toolName) ||
         BACKGROUND_HOLD_TOOLS.has(toolName) ||
         WHOLE_FILE_WRITE_TOOLS.has(toolName));

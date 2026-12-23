@@ -249,7 +249,7 @@ test('missing jobs service reports active_jobs=0 while throwing jobs.list report
   assert.equal(brokenPayloads[0].active_jobs, null, 'throwing jobs.list must report null')
 })
 
-test('tools/pre-execute forwards held, background, and whole-file write tools only', async t => {
+test('tools/pre-execute forwards holds and write intents and injects context', async t => {
   const savedLog = process.env.AIGIT_AGENT_LOG
   const savedReply = process.env.AIGIT_AGENT_REPLY
   delete process.env.AIGIT_AGENT_LOG
@@ -262,18 +262,22 @@ test('tools/pre-execute forwards held, background, and whole-file write tools on
   const { ctx, handlers, close } = createHarness()
   t.after(close)
   const seenTools = []
+  const injected = []
   wire(ctx, async (hook, payload) => {
     if (hook === 'before-tool') seenTools.push(payload.tool_name)
+    if (payload.tool_name === 'edit') return { action: 'context', text: 'new source' }
     return { action: 'nothing' }
   })
 
   const session = { id: 'sess-pre', header: { cwd: '/tmp' } }
-  const agent = { id: session.id, session }
+  const agent = { id: session.id, session, inject: message => injected.push(message) }
   const preTool = handlers.get('tools/pre-execute')
 
   for (const [name, args] of [
     ['read', { file_path: 'a.txt' }],
     ['edit', { file_path: 'a.txt' }],
+    ['str_replace_editor', { command: 'view', path: 'a.txt' }],
+    ['str_replace_editor', { command: 'insert', path: 'a.txt' }],
     ['write', { file_path: 'a.txt' }],
     ['bash', { command: 'cargo test' }],
     ['pwsh', { command: 'Get-ChildItem' }],
@@ -286,7 +290,11 @@ test('tools/pre-execute forwards held, background, and whole-file write tools on
     await preTool({ name, callId: `c-${name}`, arguments: args, agent }, async () => ({ kind: 'allow' }))
   }
 
+  assert.equal(injected.length, 1)
+  assert.match(JSON.stringify(injected), /new source/)
   assert.deepEqual(seenTools, [
+    'edit',
+    'str_replace_editor',
     'write',
     'bash',
     'pwsh',

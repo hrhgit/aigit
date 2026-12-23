@@ -136,6 +136,10 @@ pub struct Note {
     /// The files it hangs on (relative to the workdir, deduplicated).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// A session-scoped annotation materialized for a particular reader.
+    /// The source stays in the sidecar, the inbox owns delivery and read state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
     /// Explicit recipients or the actor that accesses an attached path.
     /// This never changes because a file was edited and is never inferred
     /// from a file writer.
@@ -394,7 +398,7 @@ impl Note {
     /// Reverted landings legitimately delete newly added files, so reverted
     /// notices stay attached to those paths until touched or recreated.
     pub fn prunes_missing_paths(&self) -> bool {
-        self.from == CORE && !self.todo && !reverted::is_note(self)
+        self.from == CORE && !self.todo && self.access.is_none() && !reverted::is_note(self)
     }
 
     /// Drop missing workdir paths from a core plain note; returns `false` if
@@ -674,7 +678,7 @@ impl DirState {
 
     /// Forget what is finished, except what is kept (bounded to `MAX_KEPT_DONE`).
     pub fn tidy(&mut self) {
-        self.inbox.notes.retain(|w| w.keep || !w.finished());
+        self.inbox.notes.retain(|w| w.keep || w.access.is_some() || !w.finished());
         self.trim_kept_done();
     }
 

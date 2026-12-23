@@ -157,7 +157,7 @@ pub struct Tool {
     /// Paths this call reads or searches, whole or in part (files, or the
     /// directories a search or listing looks in), as the host gave them:
     /// what `aigit agent status` lists as read. A search not given a path
-    /// names none. Only recorded, never used to say anything.
+    /// names none. A browsing hint cannot prove a file was read in full.
     #[serde(default)]
     pub looks: Vec<PathBuf>,
     /// The command line, for shell-like tools.
@@ -173,6 +173,12 @@ pub struct Tool {
     /// payload (e.g. agy `<conversationId>/task-<stepIdx>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+}
+
+impl Tool {
+    pub fn has_write_paths(&self) -> bool {
+        self.writes.as_ref().is_some_and(|paths| !paths.is_empty()) || !self.whole_file_writes.is_empty()
+    }
 }
 
 /// How the turn itself stopped, independent of whether background work remains.
