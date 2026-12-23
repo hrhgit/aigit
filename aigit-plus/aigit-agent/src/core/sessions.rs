@@ -6,18 +6,43 @@ use aigit_plugin_kit::{
     git::{Git, normalize_repo_path},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Query every bundled host. One unavailable host does not hide records from
 /// the other hosts, while the structured error remains visible to callers.
 pub fn command(cwd: &Path) -> Value {
-    collect(cwd).unwrap_or_else(|error| {
+    collect(cwd, None).unwrap_or_else(|error| {
         json!({"ok":false,"error":error.code,"message":error.message,"sessions":[],"errors":[]})
     })
 }
 
-fn collect(cwd: &Path) -> Result<Value> {
+/// Use the same repository scope as the public history command. A commit
+/// only provides a session reference, not proof of who edited each file.
+pub(super) fn titles(cwd: &Path, wanted: BTreeSet<&str>) -> BTreeMap<String, String> {
+    let mut titles = BTreeMap::new();
+    if wanted.is_empty() {
+        return titles;
+    }
+    let Ok(index) = collect(cwd, Some(&wanted)) else {
+        return titles;
+    };
+    for item in index["sessions"].as_array().into_iter().flatten() {
+        if let (Some(host), Some(id), Some(title)) = (
+            item["agent"].as_str(),
+            item["session"].as_str(),
+            item["title"].as_str(),
+        ) {
+            let name = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !name.is_empty() {
+                titles.insert(format!("{host}/{id}"), name);
+            }
+        }
+    }
+    titles
+}
+
+fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
     let git = Git::discover(cwd, false)?;
     let roots: Vec<_> = git
         .worktrees()?
@@ -27,9 +52,21 @@ fn collect(cwd: &Path) -> Result<Value> {
     let history_roots = history_roots(&git)?;
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
-    for id in hosts::names() {
+    let selected: BTreeSet<_> = match wanted {
+        Some(ids) => ids
+            .iter()
+            .filter_map(|id| id.split_once('/').map(|(host, _)| host))
+            .collect(),
+        None => hosts::names().into_iter().collect(),
+    };
+    for id in selected {
         let extra_roots = history_roots.get(id).map(Vec::as_slice).unwrap_or(&[]);
-        let reply = match extension::sessions(cwd, id) {
+        let response = if wanted.is_some() {
+            extension::session_index(cwd, id)
+        } else {
+            extension::sessions(cwd, id)
+        };
+        let reply = match response {
             Ok(reply) => reply,
             Err(error) => {
                 errors.push(json!({"agent": id, "error": error}));
@@ -38,6 +75,13 @@ fn collect(cwd: &Path) -> Result<Value> {
         };
         let items = reply["sessions"].as_array().expect("validated host reply");
         for item in items {
+            if let Some(ids) = wanted
+                && !item["session"]
+                    .as_str()
+                    .is_some_and(|session| ids.contains(format!("{id}/{session}").as_str()))
+            {
+                continue;
+            }
             match session_entry(item, id, &roots, extra_roots) {
                 Ok(Some(mut entry)) => {
                     entry["session_queue"] = json!(reply["session_queue"] == true);

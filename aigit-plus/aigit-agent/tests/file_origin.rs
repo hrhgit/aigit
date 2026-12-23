@@ -13,7 +13,11 @@ fn named_session(scene: &Scene) {
     fs::create_dir_all(&store).unwrap();
     let first = json!({"type":"user", "cwd":scene.dir("a"), "message":"hidden-prompt"});
     let name = json!({"type":"custom-title", "customTitle":"调整附注的触发条件"});
-    fs::write(store.join(format!("{AUTHOR}.jsonl")), format!("{first}\n{name}\n")).unwrap();
+    fs::write(
+        store.join(format!("{AUTHOR}.jsonl")),
+        format!("{first}\n{name}\n"),
+    )
+    .unwrap();
     scene.session_start("a", AUTHOR);
 }
 
@@ -42,7 +46,10 @@ fn other_session_in_same_directory_before_landing() {
     scene.edit("a", AUTHOR, "src/protocol_tests.rs", RULE);
     scene.session_start("a", "reader");
     let note = Scene::said(&scene.bash("a", "reader", "git status --short"));
-    assert!(note.contains("本目录其他会话") && note.contains("新增"), "{note}");
+    assert!(
+        note.contains("本目录其他会话") && note.contains("新增"),
+        "{note}"
+    );
     assert!(note.contains("reading_delivers_the_whole_group"), "{note}");
     assert!(note.contains("调整附注的触发条件"), "{note}");
     assert!(Scene::said(&scene.read_file("a", "reader", "src/protocol_tests.rs")).is_empty());
@@ -57,6 +64,33 @@ fn shell_names_an_unseen_modified_file() {
     wait_caught_up(&scene, "b", "g.txt", "new rule\n");
     assert!(Scene::said(&scene.bash("b", "reader", "ls src")).is_empty());
     let note = Scene::said(&scene.bash("b", "reader", "sed -n '1,80p' g.txt"));
-    assert!(note.contains("show notes when reading") && note.contains("修改"), "{note}");
+    assert!(
+        note.contains("show notes when reading") && note.contains("修改"),
+        "{note}"
+    );
     assert!(Scene::said(&scene.bash("b", "reader", "git status")).is_empty());
+}
+
+#[test]
+fn codex_before_patch_reports_the_source_without_denying() {
+    let scene = Scene::new("origin-before", &["a", "b"]);
+    let cwd = scene.dir("b");
+    scene.host_reply("codex", &common::base(&cwd, "reader", "SessionStart"));
+    scene.write("a", "guide.md", "# 按文件交接\n");
+    scene.aigit(&scene.dir("a"), &["land", "-m", "add guide"]);
+    wait_caught_up(&scene, "b", "guide.md", "# 按文件交接\n");
+    let mut patch = common::base(&cwd, "reader", "PreToolUse");
+    patch["tool_name"] = json!("apply_patch");
+    patch["tool_use_id"] = json!("patch");
+    patch["tool_input"] = json!({"input":"*** Begin Patch\n*** Update File: guide.md\n@@\n-# 按文件交接\n+# Guide\n*** End Patch"});
+    let result = scene.host_reply("codex", &patch);
+    let note = Scene::said(&result);
+    assert!(
+        note.contains("add guide") && note.contains("按文件交接"),
+        "{result}"
+    );
+    assert!(result["hookSpecificOutput"]["permissionDecision"].is_null());
+    patch["hook_event_name"] = json!("PostToolUse");
+    patch["tool_response"] = json!({"success":true});
+    assert!(Scene::said(&scene.host_reply("codex", &patch)).is_empty());
 }

@@ -63,10 +63,16 @@ pub fn analyze_lazy<'a>(
 /// Literal arguments of one simple foreground command, for matching file
 /// annotations only. An argument cannot prove that a file was read in full.
 pub(super) fn simple_words(command: &str) -> Option<Vec<String>> {
-    let mut scanner = Scanner { src: command, b: command.as_bytes(), i: 0 };
+    let mut scanner = Scanner {
+        src: command,
+        b: command.as_bytes(),
+        i: 0,
+    };
     let mut words = Vec::new();
     while scanner.skip_ws(true) {
-        let Tok::Word(word) = scanner.next_token()? else { return None };
+        let Tok::Word(word) = scanner.next_token()? else {
+            return None;
+        };
         if !word.is_env_assign || !words.is_empty() {
             words.push(word.text);
         }

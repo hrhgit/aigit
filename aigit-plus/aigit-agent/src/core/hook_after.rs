@@ -44,7 +44,8 @@ fn need_seen_for_after_tool(
     step: &record::Step,
     moved: bool,
 ) -> bool {
-    moved || state.session.has_origins
+    moved
+        || state.session.has_origins
         || !reads.is_empty()
         || !read_ranges.is_empty()
         || !step.files.is_empty()
@@ -112,7 +113,11 @@ pub(super) fn after_tool(
         eprintln!("aigit-agent: {e}");
     }
     let head = step.snapshot.as_ref().and_then(|snap| snap.head.clone());
-    let fast_head = if head.is_none() { call.place.head_fast() } else { None };
+    let fast_head = if head.is_none() {
+        call.place.head_fast()
+    } else {
+        None
+    };
     let current = head.as_deref().or(fast_head.as_deref());
     let moved = matches!((current, locked.state.repo.head.as_deref()), (Some(new), Some(old)) if new != old);
     if need_seen_for_after_tool(call, &locked.state, &reads, &read_ranges, &step, moved) {
@@ -173,7 +178,11 @@ pub(super) fn after_tool(
         &read_ranges,
         main_warnings,
     );
-    let hits = origin::collect(call, state, &agent, &step.files);
+    let hits = if call.replies.context {
+        origin::collect(&call.place, tool, state, &agent, &step.files)
+    } else {
+        Vec::new()
+    };
     record_seen(
         call,
         state,
@@ -238,7 +247,10 @@ fn resolve_after_tool_snapshot(
             })
         });
     if snap.is_none()
-        && (state.inbox.stirred.is_some() || moved || reread_after_move || has_due_landing_failure(state))
+        && (state.inbox.stirred.is_some()
+            || moved
+            || reread_after_move
+            || has_due_landing_failure(state))
     {
         snap = call.aigit.status().ok().map(|v| Snapshot::from(&v));
     }

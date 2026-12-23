@@ -1,5 +1,6 @@
 //! Paths named by a tool. Shell arguments are hints only, never added to seen.
-use crate::core::{check_cmd, hook::Call, place::Place};
+use crate::contract::Tool;
+use crate::core::{check_cmd, place::Place};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -10,14 +11,18 @@ pub(super) struct Access {
 }
 
 impl Access {
-    pub(super) fn new(call: &Call, changed: &[String]) -> Self {
+    pub(super) fn new(place: &Place, tool: &Tool, changed: &[String]) -> Self {
         let mut access = Self::default();
-        let Some(tool) = &call.event.tool else { return access };
-        if tool.ok == Some(false) { return access }
+        if tool.ok == Some(false) {
+            return access;
+        }
         access.files.extend(changed.iter().cloned());
-        let place = &call.place;
         if tool.ok == Some(true) {
-            for path in tool.reads.iter().chain(tool.read_ranges.iter().map(|r| &r.path)) {
+            for path in tool
+                .reads
+                .iter()
+                .chain(tool.read_ranges.iter().map(|r| &r.path))
+            {
                 if let Some(path) = place.relative(path) {
                     access.files.insert(path);
                 }
@@ -43,11 +48,19 @@ impl Access {
     }
 
     fn command(&mut self, place: &Place, words: &[String]) {
-        let Some((program, args)) = words.split_first() else { return };
+        let Some((program, args)) = words.split_first() else {
+            return;
+        };
         match program.as_str() {
-            "git" if args.first().is_some_and(|arg| matches!(arg.as_str(), "status" | "diff" | "ls-files")) => {
+            "git"
+                if args
+                    .first()
+                    .is_some_and(|arg| matches!(arg.as_str(), "status" | "diff" | "ls-files")) =>
+            {
                 if let Some(split) = args.iter().position(|word| word == "--") {
-                    for path in &args[split + 1..] { self.scope(place, Path::new(path)); }
+                    for path in &args[split + 1..] {
+                        self.scope(place, Path::new(path));
+                    }
                 } else if args[1..].iter().all(|arg| arg.starts_with('-')) {
                     self.scopes.insert(String::new());
                 }
@@ -70,8 +83,10 @@ impl Access {
     }
 
     pub(super) fn matches(&self, path: &str, known: bool) -> bool {
-        (!known && self.files.contains(path)) || self.scopes.iter().any(|scope| {
-            scope.is_empty() || Path::new(path).starts_with(scope)
-        })
+        (!known && self.files.contains(path))
+            || self
+                .scopes
+                .iter()
+                .any(|scope| scope.is_empty() || Path::new(path).starts_with(scope))
     }
 }

@@ -200,14 +200,19 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
 }
 
 /// Read each relevant shard once when a session takes over the directory.
-pub(super) fn latest_in_dir(place: &Place, files: &[String]) -> io::Result<BTreeMap<String, Value>> {
+pub(super) fn latest_in_dir(
+    place: &Place,
+    files: &[String],
+) -> io::Result<BTreeMap<String, Value>> {
     let dir = log_root(&place.data()).join(store::key(&place.root.to_string_lossy()));
     let mut latest = BTreeMap::new();
     let paths: std::collections::BTreeSet<_> = files.iter().map(String::as_str).collect();
     let shards: std::collections::BTreeSet<_> = paths.iter().map(|path| path_shard(path)).collect();
     for shard in shards {
         read_shard(&dir.join(shard_name(shard)), |row| {
-            if let Some(path) = row["path"].as_str() && paths.contains(path) {
+            if let Some(path) = row["path"].as_str()
+                && paths.contains(path)
+            {
                 latest.insert(path.to_owned(), row);
             }
         })?;

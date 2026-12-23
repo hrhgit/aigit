@@ -9,6 +9,7 @@ use super::delivery;
 use super::delivery::note::{CORE, agent_of, path_matches, recipient_of};
 use super::hold::{self, BgSource};
 use super::hook::{Call, record_agent_head, snapshot_now_at};
+use super::origin;
 use super::place::Place;
 use super::record;
 use super::run::now;
@@ -155,9 +156,30 @@ fn prepare_tool(
         }
         agent
     };
+    let mut origins = Vec::new();
+    if !visitor
+        && input.replies.context
+        && let Some(paths) = tool.writes.as_ref().filter(|p| !p.is_empty())
+    {
+        let moved = locked.state.repo.head.is_some() && place.head_fast() != locked.state.repo.head;
+        if moved || locked.state.session.has_origins {
+            locked.ensure_seen_loaded()?;
+            if moved {
+                let _ = snapshot_now_at(place, &Client::new(&place.root), &mut locked.state);
+            }
+            let writes: Vec<_> = paths.iter().filter_map(|p| place.relative(p)).collect();
+            origins = origin::collect(place, tool, &mut locked.state, &agent, &writes);
+        }
+    }
     acquire_before_tool_hold(&mut locked.state, place, tool, &agent, visitor, at);
     locked.save(false)?;
-    Ok(Reply::Nothing)
+    drop(locked);
+    Ok(origin::append(
+        place,
+        input.replies,
+        Reply::Nothing,
+        origins,
+    ))
 }
 
 fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {

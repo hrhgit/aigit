@@ -177,7 +177,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         eprintln!("aigit-agent: {e}");
     }
     drop(locked);
-    super::origin::append(call, reply, origins)
+    super::origin::append(&call.place, call.replies, reply, origins)
 }
 
 /// Record the HEAD observed by `agent` at an admitted hook (read directly from

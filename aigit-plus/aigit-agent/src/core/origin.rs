@@ -6,11 +6,10 @@ mod clues;
 mod history;
 
 use super::delivery::hook::inline_warnings;
-use super::hook::Call;
 use super::place::Place;
 use super::state::{DirState, Session};
 use super::texts;
-use crate::contract::Reply;
+use crate::contract::{Reply, ReplyCapabilities, Tool};
 use aigit_plugin_kit::short_id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,8 +42,14 @@ pub(super) fn apply(session: &mut Session, updates: Vec<Origin>) {
     }
     let mut grouped = Vec::new();
     let mut replaced = BTreeSet::new();
-    for mut group in updates.into_iter().rev().chain(session.origins.drain(..).rev()) {
-        group.paths.retain(|path, kind| replaced.insert(path.clone()) && *kind != Kind::Deleted);
+    for mut group in updates
+        .into_iter()
+        .rev()
+        .chain(session.origins.drain(..).rev())
+    {
+        group
+            .paths
+            .retain(|path, kind| replaced.insert(path.clone()) && *kind != Kind::Deleted);
         if !group.paths.is_empty() {
             grouped.push(group);
         }
@@ -57,12 +62,18 @@ pub(super) fn apply(session: &mut Session, updates: Vec<Origin>) {
 
 /// Collect the groups hit by this tool under the normal workdir lock. Do not
 /// mark a directory listing as having read the files for overwrite checks.
-pub(super) fn collect(call: &Call, state: &mut DirState, actor: &str, changed: &[String]) -> Vec<Origin> {
+pub(super) fn collect(
+    place: &Place,
+    tool: &Tool,
+    state: &mut DirState,
+    actor: &str,
+    changed: &[String],
+) -> Vec<Origin> {
     let session = &mut state.session;
-    if !call.replies.context || session.origins.is_empty() {
+    if session.origins.is_empty() {
         return Vec::new();
     }
-    let access = access::Access::new(call, changed);
+    let access = access::Access::new(place, tool, changed);
     let seen = session.seen.get(actor);
     let mut hits = Vec::new();
     for group in &mut session.origins {
@@ -72,7 +83,8 @@ pub(super) fn collect(call: &Call, state: &mut DirState, actor: &str, changed: &
         // A known file already has a precise caught-up warning. Preserve
         // silent re-reads of that file, including partial reads.
         let hit = group.paths.iter().any(|(path, kind)| {
-            let known = *kind == Kind::Modified && seen.is_some_and(|files| files.contains_key(path));
+            let known =
+                *kind == Kind::Modified && seen.is_some_and(|files| files.contains_key(path));
             access.matches(path, known && !group.local)
         });
         if hit {
@@ -86,34 +98,26 @@ pub(super) fn collect(call: &Call, state: &mut DirState, actor: &str, changed: &
 
 /// Look up only the hosts represented in the delivered groups, once each,
 /// after the workdir lock was released. Session names can change over time.
-pub(super) fn append(call: &Call, reply: Reply, hits: Vec<Origin>) -> Reply {
+pub(super) fn append(
+    place: &Place,
+    replies: ReplyCapabilities,
+    reply: Reply,
+    hits: Vec<Origin>,
+) -> Reply {
     if hits.is_empty() {
         return reply;
     }
-    let titles = session_titles(&call.place, &hits);
-    let lines = hits.iter().map(|group| group.describe(&call.place, &titles)).collect::<Vec<_>>();
-    inline_warnings(call.replies, reply, &lines)
-}
-
-fn session_titles(place: &Place, hits: &[Origin]) -> BTreeMap<String, String> {
-    let mut hosts = BTreeSet::new();
-    for group in hits {
-        if let Some((host, _)) = group.agent.as_deref().and_then(|id| id.split_once('/')) {
-            hosts.insert(host);
-        }
-    }
-    let mut titles = BTreeMap::new();
-    for host in hosts {
-        let Ok(index) = crate::extension::session_index(&place.root, host) else { continue };
-        for item in index["sessions"].as_array().into_iter().flatten() {
-            let (Some(id), Some(title)) = (item["session"].as_str(), item["title"].as_str()) else { continue };
-            let name = title.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !name.is_empty() {
-                titles.insert(format!("{host}/{id}"), name);
-            }
-        }
-    }
-    titles
+    let titles = super::sessions::titles(
+        &place.root,
+        hits.iter()
+            .filter_map(|group| group.agent.as_deref())
+            .collect(),
+    );
+    let lines = hits
+        .iter()
+        .map(|group| group.describe(place, &titles))
+        .collect::<Vec<_>>();
+    inline_warnings(replies, reply, &lines)
 }
 
 impl Origin {
@@ -125,7 +129,12 @@ impl Origin {
             format!("主干同步了提交 {id}")
         };
         for (kind, verb) in [(Kind::Added, "新增"), (Kind::Modified, "修改")] {
-            let files: Vec<_> = self.paths.iter().filter(|(_, k)| **k == kind).map(|(p,_)| p.clone()).collect();
+            let files: Vec<_> = self
+                .paths
+                .iter()
+                .filter(|(_, k)| **k == kind)
+                .map(|(p, _)| p.clone())
+                .collect();
             if !files.is_empty() {
                 text.push_str(&format!("，{verb}了{}", texts::files(&files)));
             }
