@@ -98,6 +98,9 @@ fn local_exec_and_worker_remove_only_their_own_temp_files() {
         test "$TEMP" = "$TMP" && test "$TEMP" = "$TMPDIR"
         echo "$TMPDIR" > '{}'
         mkdir "$TMPDIR/nested"
+        if git -C "$TMPDIR/nested" rev-parse --git-dir >/dev/null 2>&1; then exit 1; fi
+        git -C "$TMPDIR/nested" init -q
+        git -C "$TMPDIR/nested" rev-parse --git-dir
         echo sample > "$TMPDIR/nested/file"
         "#,
         record.display()

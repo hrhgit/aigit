@@ -27,6 +27,17 @@ pub(crate) fn run(
     for name in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(name, scratch.path());
     }
+    // A worker's scratch space lives under the outer repository's git dir.
+    // Git must still find repositories created by tests, but stop above them.
+    if let Some(dir) = state_dir {
+        let boundary = aigit_plugin_kit::git::normalize_repo_path(dir.to_path_buf());
+        let inherited = std::env::var_os("GIT_CEILING_DIRECTORIES");
+        let ceilings =
+            std::iter::once(boundary).chain(inherited.iter().flat_map(std::env::split_paths));
+        let paths = std::env::join_paths(ceilings)
+            .map_err(|e| Error::new("exec", format!("无法设置测试目录的 Git 查找边界：{e}")))?;
+        cmd.env("GIT_CEILING_DIRECTORIES", paths);
+    }
     let mut child = platform::spawn(&mut cmd)
         .map_err(|e| Error::new("exec", format!("无法启动测试命令：{e}")))?;
     drop(cmd);
