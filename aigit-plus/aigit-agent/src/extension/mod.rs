@@ -1,5 +1,6 @@
 //! Repository-local host adapters. Selection never starts the selected program.
 
+mod direct;
 mod hook;
 mod inproc;
 mod launch;
@@ -7,6 +8,8 @@ mod process;
 mod setup;
 mod wake;
 
+pub(crate) use direct::{Delivery, SessionMessage};
+pub use direct::{queue, steer};
 pub use hook::serve;
 pub use inproc::run_bundled_hook;
 pub(crate) use launch::launch_plan;
@@ -14,7 +17,6 @@ pub(crate) use process::query;
 pub use process::{InvokeError, invoke, invoke_with_reply};
 pub use setup::setup;
 pub(crate) use wake::adapter;
-pub use wake::queue;
 
 use aigit_host_kit::{Bundled, IdKind, Registry, check_program, classify_id};
 use aigit_plugin_kit::git;

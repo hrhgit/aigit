@@ -54,6 +54,20 @@ fn edit_lib(scene: &Scene) -> Value {
 }
 
 #[test]
+fn note_and_tell_address_the_same_pending_item() {
+    let scene = Scene::new("note-command", &["a"]);
+    let reply = scene.aigit_quiet(
+        &scene.dir("a"),
+        &[
+            "agent", "note", "--key", "k", "--path", "f.txt", "--text", "later",
+        ],
+    );
+    assert_eq!(reply["waiting"], true, "{reply}");
+    let clear = tell(&scene, "a", &["--key", "k", "--clear"]);
+    assert_eq!(clear["cleared"], true, "{clear}");
+}
+
+#[test]
 fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
     let scene = Scene::new("tell-note", &["a"]);
     let told = tell_value(

@@ -16,7 +16,9 @@ fn program_help() -> String {
   install     登记到 {keys}
   uninstall   从 {keys} 撤掉登记
   status      查看各目录没送的话、警报、读过和改过的路径
-  tell        给工作目录里的 agent 挂话、确认前提或撤回
+  steer       给指定会话正在进行的这一轮插话
+  queue       给指定会话排一条下一轮处理的消息
+  note        给工作目录里的 agent 挂话、确认前提或撤回（也可用 tell）
   context     读写同一中心各 agent 共用的上下文
   wake-token  打印叫醒口令（默认缺少时新建，--if-exists 只读）
   sessions    读取各宿主保存的历史会话元数据
@@ -53,12 +55,15 @@ pub fn text(command: Option<&str>) -> String {
             "aigit-agent hook 已迁入各宿主适配器，请使用宿主包提供的 hook 入口".into()
         }
         Some("host") => {
-            "aigit-agent host setup、aigit-agent host queue 或 aigit-agent host hook <宿主名> <登记的绝对路径>，标准输入和输出使用 v1 JSON".into()
+            "aigit-agent host setup、aigit-agent host queue、aigit-agent host steer 或 aigit-agent host hook <宿主名> <登记的绝对路径>，标准输入和输出使用 v1 JSON".into()
         }
         Some("hosts") => {
             "aigit-agent hosts [--emit-matchers] [--json]：列出随包宿主或输出其工具匹配表"
                 .into()
         }
+        Some("steer") => "用法：aigit agent steer <宿主名> <会话号> --text <正文> [--turn <预期回合号>] [--json]\n把消息送入正在进行的回合。会话空闲或回合号已变化时停止。".into(),
+        Some("queue") => "用法：aigit agent queue <宿主名> <会话号> --text <正文> [--json]\n给指定会话排一条下一轮处理的消息。".into(),
+        Some("note") => crate::core::TELL_USAGE.replace("agent tell", "agent note"),
         Some("tell") => crate::core::TELL_USAGE.into(),
         Some("context") => crate::core::CONTEXT_USAGE.into(),
         Some("status") => {
@@ -98,8 +103,8 @@ pub fn asked(args: &[String]) -> bool {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--help" | "-h" => return true,
-            "--key" | "--text" | "--expect" | "--path" | "--paths-from" | "--version"
-            | "--main" | "--resume" | "--model" | "--effort" | "--prompt" => {
+            "--key" | "--text" | "--turn" | "--expect" | "--path" | "--paths-from"
+            | "--version" | "--main" | "--resume" | "--model" | "--effort" | "--prompt" => {
                 rest.next();
             }
             _ => {}

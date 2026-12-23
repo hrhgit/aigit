@@ -18,6 +18,7 @@ pub(crate) mod config_cache;
 mod conflict;
 mod context;
 pub mod delivery;
+mod direct;
 mod events;
 mod events_targets;
 mod footprint;
@@ -84,7 +85,8 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
     let cwd = std::env::current_dir().unwrap_or_default();
     match name {
         "on-event" => Some(events::on_event()),
-        "tell" => {
+        "queue" | "steer" => Some(direct::command(name, rest, leading_json)),
+        "note" | "tell" => {
             let value = tell::tell(&cwd, rest).unwrap_or_else(|refused| refused);
             Some(print_json(&value))
         }

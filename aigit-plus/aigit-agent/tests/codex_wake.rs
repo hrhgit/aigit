@@ -99,6 +99,49 @@ impl FakeCodex {
     }
 }
 
+#[test]
+fn direct_steer_requires_a_server_and_only_explicit_queue_can_resume() {
+    let scene = Scene::new("direct-message", &["a"]);
+    let fake = FakeCodex::in_scene(&scene);
+    let session = "018fa7a3-77c6-7000-8000-0123456789ab";
+    let run = |op: &str, host: &str| {
+        let mut cmd = Command::new(common::bin_dir().join("aigit"));
+        scene.env(&mut cmd);
+        let out = cmd
+            .current_dir(scene.dir("a"))
+            .args(["agent", op, host, session, "--text", "--help", "--json"])
+            .env(
+                "PATH",
+                common::test_path([fake.bin_dir.clone(), common::bin_dir()]),
+            )
+            .env("CODEX_HOME", &scene.home)
+            .env_remove("AIGIT_CODEX_APP_SERVER")
+            .output()
+            .unwrap();
+        let reply: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        assert_eq!(out.status.success(), reply["ok"] == true);
+        reply
+    };
+    assert_eq!(run("steer", "claude")["error"], "steer_unsupported");
+    assert_eq!(run("steer", "codex")["error"], "server_unavailable");
+    assert!(fake.calls().is_empty());
+    assert_eq!(run("queue", "codex"), json!({"ok":true, "queued":true}));
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].args,
+        [
+            "queue",
+            "--thread",
+            session,
+            "--message",
+            "--help",
+            "--resume"
+        ]
+    );
+}
+
 fn hold_writer_lock(codex_home: &Path, session: &str) -> File {
     let locks = codex_home.join("thread-writer-locks");
     fs::create_dir_all(&locks).unwrap();

@@ -2,7 +2,7 @@
 
 use super::event::{HookEvent, Moment, Tool};
 use super::forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
-use super::wake::{WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
+use super::wake::{SteerOutcome, WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
 use serde_json::Value;
 
 /// What the adapter prints and the exit code.
@@ -310,6 +310,16 @@ pub trait Host {
     /// Hosts that implement this advertise session_queue in their sessions reply.
     fn queue(&self, _call: &WakeCall) -> WakeOutcome {
         WakeOutcome::Failed("这个宿主不支持向已有会话排入消息".into())
+    }
+
+    fn can_steer(&self) -> bool {
+        false
+    }
+
+    /// Resolve the active turn, check the optional caller expectation, and
+    /// deliver only to that turn. Never enqueue or start a turn here.
+    fn steer(&self, _call: &WakeCall, _expected_turn: Option<&str>) -> SteerOutcome {
+        SteerOutcome::failed("steer_unsupported", "这个宿主不支持向当前回合插话")
     }
 
     /// Whether this adapter can prepare native commands for opening sessions.

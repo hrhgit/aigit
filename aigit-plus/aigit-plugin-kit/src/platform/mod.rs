@@ -351,6 +351,17 @@ pub fn is_process_alive(pid: u32) -> bool {
     imp::is_process_alive(pid)
 }
 
+/// 打开双向本地连接。调用者负责整个会话的生命周期。
+#[cfg(unix)]
+pub fn open_local_socket(path: &Path) -> io::Result<impl io::Read + io::Write> {
+    std::os::unix::net::UnixStream::connect(path)
+}
+
+#[cfg(windows)]
+pub fn open_local_socket(_path: &Path) -> io::Result<impl io::Read + io::Write> {
+    Err::<std::net::TcpStream, _>(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// 探测本机 Unix 域套接字是否真有监听进程（非阻塞连接加超时，不起分离线程）。
 /// 非 Unix 平台返回 `false`。
 pub fn local_socket_connectable(path: &Path, timeout: Duration) -> bool {

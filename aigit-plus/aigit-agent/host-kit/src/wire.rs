@@ -1,7 +1,7 @@
 //! Messages shared by the Rust ends of the v1 host protocol.
 //! Session bindings and the base's private wake state never go on this wire.
 
-use crate::contract::{CONTRACT_VERSION, WakeCall, WakeOutcome};
+use crate::contract::{CONTRACT_VERSION, SteerOutcome, WakeCall, WakeOutcome};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -26,6 +26,8 @@ pub struct WakeRequest {
     pub dir: PathBuf,
     pub address: Option<String>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 impl WakeRequest {
@@ -37,8 +39,17 @@ impl WakeRequest {
             dir: call.dir.to_owned(),
             address: call.address.map(str::to_owned),
             text: call.text.to_owned(),
+            turn: None,
         }
     }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SteerResponse {
+    pub version: u32,
+    pub id: String,
+    #[serde(flatten)]
+    pub result: SteerOutcome,
 }
 
 #[derive(Deserialize, Serialize)]

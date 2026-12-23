@@ -5,6 +5,8 @@ mod common;
 use aigit_agent::extension::{invoke, selected};
 use aigit_plugin_kit::testing::{RunOut, TestRepo};
 use serde_json::{Value, json};
+#[path = "host_extensions/direct.rs"]
+mod direct;
 #[path = "host_extensions/fixture.rs"]
 mod fixture;
 #[path = "host_extensions/launch.rs"]

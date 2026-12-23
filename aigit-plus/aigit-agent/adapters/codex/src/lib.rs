@@ -1,13 +1,14 @@
 //! Codex CLI host adapter (verified against `codex-cli 0.173.0`).
 
+mod app_server;
 mod history;
 mod launch;
 mod lineage;
 mod wake;
 
 use aigit_host_kit::contract::{
-    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
-    WakeCall, WakeOutcome,
+    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, SteerOutcome, Tool, ToolHoldSpec,
+    TurnEnd, WakeCall, WakeOutcome,
 };
 use aigit_host_kit::fields::{
     self, Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty,
@@ -98,6 +99,14 @@ impl Host for Codex {
 
     fn queue(&self, call: &WakeCall) -> WakeOutcome {
         wake::queue(call)
+    }
+
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    fn steer(&self, call: &WakeCall, turn: Option<&str>) -> SteerOutcome {
+        app_server::steer(call, turn)
     }
 }
 

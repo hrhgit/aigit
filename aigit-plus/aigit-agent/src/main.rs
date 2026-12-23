@@ -32,8 +32,13 @@ fn main() {
             line(response);
             std::process::exit(i32::from(!success));
         }
-        Some("host") if args.get(1).is_some_and(|op| op == "queue") => {
-            let response = extension::queue(std::io::stdin().lock());
+        Some("host") if matches!(args.get(1).map(String::as_str), Some("queue" | "steer")) => {
+            let input = std::io::stdin().lock();
+            let response = if args[1] == "steer" {
+                extension::steer(input)
+            } else {
+                extension::queue(input)
+            };
             let success = response["ok"] == true;
             line(response);
             std::process::exit(i32::from(!success));

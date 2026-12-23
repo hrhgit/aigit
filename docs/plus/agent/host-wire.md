@@ -175,6 +175,16 @@ PY
 
 适配器在 `sessions` 的响应顶层声明 `"session_queue":true`，表示能够按会话号排入消息，在当前回合结束后交给原会话。底座把这项能力列在 `aigit agent sessions --json` 的各条记录中。调用方从本机记录中选取会话，经 `aigit agent host queue` 的标准输入传入 `{"version":1,"id":"demo","session":"s1","text":"..."}`。底座调用本机登记的 `<program> queue`，请求和响应沿用上面的 `wake` 格式，`dir` 为本次调用的目录，`address` 为 `null`。适配器按自己的会话索引定位原会话。
 
+### 给当前回合插话
+
+适配器在 `metadata` 和 `sessions` 顶层声明 `"session_steer":true`。底座把该能力列在各条会话记录中。插件通过 `aigit agent host steer` 标准输入发送 `{"version":1,"id":"demo","session":"s1","text":"先检查日志"}`。可加 `"turn":"t1"` 要求只送给指定回合。
+
+底座核对 `metadata` 后调用 `<program> steer`，补上调用目录 `dir` 和 `address:null`。适配器查当前回合，核对可选的 `turn`，投递时由宿主再次核对目标回合。响应均带 `version:1` 和 `id`。
+
+- `{"outcome":"delivered","turn":"t1"}` 表示宿主已确认接收，底座返回 `{"ok":true,"steered":true,"turn":"t1"}`。
+- `{"outcome":"failed","error":"no_active_turn","message":"..."}` 表示明确失败。回合不符用 `turn_changed`，适配器未声明能力时底座返回 `steer_unsupported`。
+- `{"outcome":"uncertain","message":"..."}` 表示投递后缺少可靠回执。上述失败和未确认均返回 `ok:false`、`error` 和 `message`，调用到此结束。
+
 ## 7. 前台启动与续开
 
 适配器可声明启动能力，提供本机宿主的启动参数。见[会话启动协议](launch.md#宿主适配协议)。

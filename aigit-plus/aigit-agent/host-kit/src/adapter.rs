@@ -6,7 +6,7 @@ use crate::{
     frame,
     launch::LaunchFrame,
     native, replay,
-    wire::{WakeRequest, WakeResponse},
+    wire::{SteerResponse, WakeRequest, WakeResponse},
 };
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
@@ -95,7 +95,7 @@ fn hook(
     Ok(code)
 }
 
-fn deliver(host: &dyn Host, queue: bool) -> Result<i32, String> {
+fn deliver(host: &dyn Host, op: &str) -> Result<i32, String> {
     let request: WakeRequest = frame::read_line(&mut io::stdin().lock(), "读取会话消息请求")?;
     if request.version != CONTRACT_VERSION || request.id != host.name() {
         return Err("会话消息请求的宿主名或版本不匹配".into());
@@ -106,16 +106,33 @@ fn deliver(host: &dyn Host, queue: bool) -> Result<i32, String> {
         address: request.address.as_deref(),
         text: &request.text,
     };
-    let result = if queue {
-        host.queue(&call)
-    } else {
-        host.wake(&call)
-    };
-    frame::send(
-        &mut io::stdout().lock(),
-        &WakeResponse::new(host.name(), result),
-    )?;
+    let mut output = io::stdout().lock();
+    match op {
+        "steer" => {
+            let reply = SteerResponse {
+                version: CONTRACT_VERSION,
+                id: request.id,
+                result: host.steer(&call, request.turn.as_deref()),
+            };
+            frame::send(&mut output, &reply)?;
+        }
+        "queue" => frame::send(
+            &mut output,
+            &WakeResponse::new(host.name(), host.queue(&call)),
+        )?,
+        "wake" => frame::send(
+            &mut output,
+            &WakeResponse::new(host.name(), host.wake(&call)),
+        )?,
+        _ => unreachable!(),
+    }
     Ok(0)
+}
+
+fn add_steer_capability(host: &dyn Host, reply: &mut Value) {
+    if host.can_steer() {
+        reply["session_steer"] = json!(true);
+    }
 }
 
 fn metadata(host: &dyn Host) -> Value {
@@ -130,6 +147,7 @@ fn metadata(host: &dyn Host) -> Value {
     if host.can_launch() {
         metadata["session_launch"] = json!(true);
     }
+    add_steer_capability(host, &mut metadata);
     metadata
 }
 
@@ -172,7 +190,9 @@ pub fn run_with_hook(
             Ok(0)
         }
         Some("sessions") if args.len() == 1 => {
-            frame::send(&mut io::stdout().lock(), &host.sessions()?)?;
+            let mut sessions = host.sessions()?;
+            add_steer_capability(host, &mut sessions);
+            frame::send(&mut io::stdout().lock(), &sessions)?;
             Ok(0)
         }
         Some("setup") if args.len() == 1 => setup(),
@@ -184,9 +204,9 @@ pub fn run_with_hook(
                 .map_err(|e| e.to_string())?;
             hook(host, args.get(1).map(String::as_str), &raw, inproc)
         }
-        Some("wake" | "queue") if args.len() == 1 => deliver(host, args[0] == "queue"),
+        Some(op @ ("wake" | "queue" | "steer")) if args.len() == 1 => deliver(host, op),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | metadata | sessions | launch",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | sessions | launch",
             host.name()
         )),
     }

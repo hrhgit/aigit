@@ -90,6 +90,12 @@
   没有确认过的后台占位或保留中的异步占位时回合结束照常落当前版本，且因 Codex 标明
   `wake_checks_idle`（`codex queue` 不打断进行中的回合），此时照常叫醒。
 
+### 向当前回合插话（`steer`）
+
+`aigit agent steer codex <会话号> --text "先检查日志"` 需要连接到实际运行该会话的 Codex app-server。默认连接 `$CODEX_HOME/app-server-control/app-server-control.sock`。如果宿主通过本机 WebSocket 提供服务，可设置 `AIGIT_CODEX_APP_SERVER=ws://127.0.0.1:4500`，端口以宿主实际监听的端口为准。Windows 可用这种连接方式。
+
+适配器调用 `thread/turns/list` 仅读取最近一轮的状态和编号，确认正在运行后，以该编号作为 `expectedTurnId` 调用 `turn/steer`。回执须确认同一个回合号。仅能查到历史记录的会话需要先有可连接的宿主服务才能插话。
+
 ## 4. 已知局限
 
 - 插件 hook 装后默认 `untrusted`，需人工 `/hooks` 信任或 `--dangerously-bypass-hook-trust`。

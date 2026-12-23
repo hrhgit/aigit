@@ -139,9 +139,7 @@ fn check_session_alive(codex_home: &Path, session: &str) -> Result<(), String> {
 /// Whether the user's app-server daemon control socket under `$CODEX_HOME` is
 /// actually accepting connections (rejecting stale socket files left by a crash).
 fn app_server_socket_exists(codex_home: &Path) -> bool {
-    let sock = codex_home
-        .join("app-server-control")
-        .join("app-server-control.sock");
+    let sock = super::app_server::control_socket(codex_home);
     platform::local_socket_connectable(&sock, Duration::from_millis(200))
 }
 

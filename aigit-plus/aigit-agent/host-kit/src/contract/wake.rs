@@ -42,6 +42,24 @@ pub enum WakeOutcome {
     Unconfirmed(String),
 }
 
+/// Delivery to an active turn requires confirmation of the actual turn id.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SteerOutcome {
+    Delivered { turn: String },
+    Failed { error: String, message: String },
+    Uncertain { message: String },
+}
+
+impl SteerOutcome {
+    pub fn failed(error: &str, message: impl Into<String>) -> Self {
+        Self::Failed {
+            error: error.to_owned(),
+            message: message.into(),
+        }
+    }
+}
+
 impl From<Result<(), String>> for WakeOutcome {
     fn from(res: Result<(), String>) -> Self {
         match res {

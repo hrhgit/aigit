@@ -16,7 +16,7 @@ pub use event::{
 pub use forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
 
 // Reverse-wake contract.
-pub use wake::{WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
+pub use wake::{SteerOutcome, WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
 
 // Native host adapter trait and rendering surface.
 pub use host::{Host, HostCapabilities, Output, ToolHoldSpec};

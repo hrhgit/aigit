@@ -6,6 +6,18 @@
 底座 `aigit-agent` 配四家随包宿主：[Claude Code](../../../aigit-plus/aigit-agent/adapters/claude/README.md)、[Codex](hosts/codex.md)、[Antigravity（`agy`）](../../../aigit-plus/aigit-agent/adapters/agy/README.md) 和 [`dsh`](hosts/dsh/README.md)。四家均为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），统一经[宿主子插件协议 v1](host-wire.md) 接入，底座不再保留内置宿主入口或保留宿主名。
 核心只经命令和 JSON 与 `aigit` 来往，不依赖内核源码，也不起常驻服务。
 
+## 给会话发消息
+
+用 `aigit agent sessions --json` 查看本项目的会话号。以 Codex 为例，`session_steer` 和 `session_queue` 分别表示宿主提供插话和排队能力。是否有正在进行的回合，由宿主在发送时核实。
+
+```sh
+aigit agent steer codex <会话号> --text "先看 Windows 上的失败用例"
+aigit agent queue codex <会话号> --text "这轮结束后再跑一次测试"
+aigit agent note --key windows --path src/lib.rs --text "改到这个文件时留意 Windows 路径"
+```
+
+`steer` 把话送入当前回合，可加 `--turn <回合号>` 限定目标。会话空闲或已换轮时停止。`queue` 把消息排到下一轮。`note` 与 `tell` 共用挂话、替换、撤回规则。自动提醒仍按文件和轮末时机交付。
+
 ## 分篇地图
 
 | 篇 | 讲什么 |
