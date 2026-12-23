@@ -24,7 +24,7 @@ fn empties_leftover_trash_and_leaves_worktree_clean() {
     let r = lab.disk(&["clean", "--json"]);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert!(!leftover.exists(), "leftover trash must be emptied");
-    assert_eq!(cache.exists(), common::process_table_is_incomplete());
+    assert!(!cache.exists());
 
     // 工作目录里不能多出改名残留，git status 和 aigit status 干净。
     assert_eq!(lab.git(&wt, &["status", "--porcelain"]), "");
@@ -57,7 +57,16 @@ fn symlink_cache_root_is_untouched_and_reported_as_link() {
     let center_link = center_owner.join("link_target");
     std::os::unix::fs::symlink(&external, &center_link).unwrap();
 
-    let res = lab.disk(&["clean", "--now", "--json"]);
+    let res = if platform::supports_process_table() {
+        lab.disk(&["clean", "--now", "--json"])
+    } else {
+        // Without a process table, ordinary clean still
+        // reports structural symlink protection, while --now is unsupported.
+        let now = lab.disk(&["clean", "--now", "--json"]);
+        assert_ne!(now.code, 0, "{} {}", now.out, now.err);
+        assert_eq!(now.json["error"], "unsupported", "{}", now.out);
+        lab.disk(&["clean", "--json"])
+    };
     assert_eq!(res.code, 0, "{} {}", res.out, res.err);
     assert!(
         res.json["cleaned"].as_array().unwrap().is_empty(),
@@ -195,9 +204,6 @@ fn concurrent_lock_exits_busy_immediately() {
 
 #[test]
 fn on_event_gate_skips_within_interval_and_spawns_only_when_allowed() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("event-gate");
     lab.install();
     let wt = lab.connect("wt-gate");
@@ -293,24 +299,6 @@ fn end_to_end_auto_sweep_triggered_by_real_aigit_event() {
         return;
     }
 
-    if common::process_table_is_incomplete() {
-        wait_for_ok(
-            "自动 sweep 记录不完整进程表并保留缓存",
-            || {
-                if cache.exists() && lab.data_dir().join("disk/state.json").is_file() {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "cache_exists={}, state_exists={}",
-                        cache.exists(),
-                        lab.data_dir().join("disk/state.json").is_file()
-                    ))
-                }
-            },
-        );
-        return;
-    }
-
     // 等待脱开的 aigit-disk sweep 跑完把旧缓存清掉并写出 state.json。
     wait_for_ok("自动 sweep 清掉旧缓存并写状态", || {
         if !cache.exists() && lab.data_dir().join("disk/state.json").is_file() {
@@ -331,9 +319,6 @@ fn end_to_end_auto_sweep_triggered_by_real_aigit_event() {
 
 #[test]
 fn round_failure_waits_interval_alarms_at_three_and_clears_on_recovery() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("round-fail");
     lab.install();
     if !platform::supports_process_table() {

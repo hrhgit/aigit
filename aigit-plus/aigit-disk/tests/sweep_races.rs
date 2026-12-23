@@ -51,9 +51,6 @@ fn assert_busy_without_failure(out: &Out, lab: &Lab) {
 
 #[test]
 fn competing_clean_wins_and_old_plan_cannot_overwrite_or_clean_again() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-race");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
@@ -83,9 +80,6 @@ fn competing_clean_wins_and_old_plan_cannot_overwrite_or_clean_again() {
 
 #[test]
 fn changed_sweep_plan_returns_busy_without_failure_record() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-error");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let state = lab.data_dir().join("disk/state.json");
@@ -104,7 +98,7 @@ fn changed_sweep_plan_returns_busy_without_failure_record() {
 
 #[test]
 fn shrink_in_another_worktree_does_not_override_idle() {
-    if common::process_table_is_incomplete() || !platform::complete_process_table().is_ok() {
+    if !platform::supports_process_table() {
         return;
     }
     let lab = Lab::new("sweep-size");
@@ -126,9 +120,6 @@ fn shrink_in_another_worktree_does_not_override_idle() {
 
 #[test]
 fn same_size_replacement_is_preserved() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-replace");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let file = cache.join("debug/artifact.bin");
@@ -150,9 +141,6 @@ fn same_size_replacement_is_preserved() {
 
 #[test]
 fn same_cache_under_a_replaced_parent_is_preserved() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-parent");
     let owner = lab.data_dir().join("plugin");
     let cache = make_tagged_cache(&owner, "target", 20_000, 4096);
@@ -168,9 +156,6 @@ fn same_cache_under_a_replaced_parent_is_preserved() {
 
 #[test]
 fn tracked_file_in_old_cache_blocks_deletion() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-index");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let old = paused(&lab, &["clean", "--json"], || {
@@ -182,9 +167,6 @@ fn tracked_file_in_old_cache_blocks_deletion() {
 
 #[test]
 fn hold_acquired_after_measurement_protects_worktree() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-held");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
@@ -201,9 +183,6 @@ fn hold_acquired_after_measurement_protects_worktree() {
 
 #[test]
 fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-retry");
     lab.config_set("aigit-disk.minFree", "0%");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
@@ -233,9 +212,6 @@ fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
 #[cfg(unix)]
 #[test]
 fn swapped_owner_cannot_move_cleanup_outside_center() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-owner");
     let owner = lab.data_dir().join("plugin");
     make_tagged_cache(&owner, "target", 20_000, 4096);
@@ -250,9 +226,6 @@ fn swapped_owner_cannot_move_cleanup_outside_center() {
 
 #[test]
 fn lock_contention_returns_busy_without_state_or_deletion() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-lock-busy");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let (out, held) = paused_with(&lab, &["clean", "--json"], "before_sweep_lock", || {
@@ -268,9 +241,6 @@ fn lock_contention_returns_busy_without_state_or_deletion() {
 
 #[test]
 fn changed_cache_at_locked_size_barrier_returns_busy() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-size-barrier");
     // 让目标工作树缓存按 idle 规则可清，避免依赖进程表里的紧空间判断。
     lab.config_set("aigit-disk.idle", "200");
@@ -290,9 +260,6 @@ fn changed_cache_at_locked_size_barrier_returns_busy() {
 
 #[test]
 fn worktree_locked_after_scan_returns_busy() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("sweep-worktree-locked");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);

@@ -17,9 +17,6 @@ impl Drop for ChildGuard {
 
 #[test]
 fn four_inuse_signals_block_and_self_command_does_not_block() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("inuse");
     let wt = lab.connect("wt-use");
 
@@ -36,7 +33,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
     // 2. hold 占着 -> held 挡住（连 --now 也挡住）。
     let h = lab.aigit(&wt, &["hold", "build-job", "--for", "600"]);
     assert_eq!(h["held"], true);
-    let r2 = if platform::complete_process_table().is_ok() {
+    let r2 = if platform::supports_process_table() {
         lab.disk(&["clean", "--now", "-n", "--json"])
     } else {
         lab.disk(&["clean", "-n", "--json"])
@@ -46,7 +43,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
     assert_eq!(r2.json["kept"][0]["reason"], "held");
     lab.aigit(&wt, &["hold", "--release", "build-job"]);
 
-    if platform::complete_process_table().is_ok() {
+    if platform::supports_process_table() {
         // 3. 有进程开着缓存里的文件 -> open 挡住并列出 pid。
         let open_file = File::open(cache.join("debug/artifact.bin")).unwrap();
         let (prog, args) = platform::sleep_command(60);
@@ -58,6 +55,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
             .stderr(Stdio::null());
         let holder = ChildGuard(ProcessGroupChild::spawn(&mut holder_cmd).unwrap());
         let holder_pid = holder.0.id();
+        common::process_snapshot(&lab, &[holder_pid], 0);
         let r3 = lab.disk(&["clean", "--now", "-n", "--json"]);
         assert_eq!(r3.code, 0, "{} {}", r3.out, r3.err);
         assert!(r3.json["cleaned"].as_array().unwrap().is_empty());
@@ -84,6 +82,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
             .stderr(Stdio::null());
         let cwd_proc = ChildGuard(ProcessGroupChild::spawn(&mut cwd_cmd).unwrap());
         let cwd_pid = cwd_proc.0.id();
+        common::process_snapshot(&lab, &[cwd_pid], 0);
         let r4 = lab.disk(&["clean", "--now", "-n", "--json"]);
         assert_eq!(r4.code, 0, "{} {}", r4.out, r4.err);
         assert!(r4.json["cleaned"].as_array().unwrap().is_empty());
@@ -110,6 +109,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
             }
         });
         drop(cwd_proc);
+        common::process_snapshot(&lab, &[], 0);
         lab.config_unset("aigit-disk.idle");
     }
 
@@ -122,9 +122,6 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
 
 #[test]
 fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("maxsize");
     // 即使没有进程表，仍用 idle 规则支持的旧缓存验证容量处理。
     lab.config_set("aigit-disk.idle", "200");
@@ -166,7 +163,7 @@ fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
     }
 
     // --now 会把剩下两块 recent 缓存也清掉，但无进程表的平台会明确拒绝。
-    if platform::complete_process_table().is_ok() {
+    if platform::supports_process_table() {
         let now_res = lab.disk(&["clean", "--now", "--json"]).json;
         assert_eq!(now_res["cleaned"].as_array().unwrap().len(), 2, "{now_res}");
         assert!(!c2.exists());
@@ -174,6 +171,7 @@ fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
     } else {
         let now_res = lab.disk(&["clean", "--now", "--json"]);
         assert_ne!(now_res.code, 0, "{}", now_res.out);
+        assert_eq!(now_res.json["error"], "unsupported", "{}", now_res.out);
         assert!(c2.exists());
         assert!(c3.exists());
     }
@@ -231,9 +229,6 @@ fn clean_failed_alarm_after_three_consecutive_failures_and_clears_after_fix() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("clean-failed");
     let wt = lab.connect("wt-ro");
     // 在 sub/ 下放一个被跟踪文件，使 git 把 sub/target/ 当作被忽略候选目录。

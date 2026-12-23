@@ -40,9 +40,6 @@ fn ignored_paths(entry: &Value) -> Vec<String> {
 
 #[test]
 fn prune_deletes_setup_hooked_worktree_blocks_preexisting_env_and_du_splits_generated() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("generated");
     // 1) wt-hook-only：只有 aigit setup 装的 hook；2) wt-with-env：装 hook 前已有 .env；
     // 3) wt-claude-extra：.claude/ 里另有用户自己的 local-secret.json。
@@ -106,9 +103,6 @@ fn prune_deletes_setup_hooked_worktree_blocks_preexisting_env_and_du_splits_gene
 
 #[test]
 fn prune_keeps_unproven_generated_files_and_rechecks_after_dry_run() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("unproven");
     let wt_pure = repo.connect("wt-pure");
     let wt_edited = repo.connect("wt-edited");
@@ -199,9 +193,6 @@ fn prune_keeps_unproven_generated_files_and_rechecks_after_dry_run() {
 
 #[test]
 fn prune_blocks_legacy_aigit_generated_without_manifest() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("legacy-config");
     let wt_legacy = repo.connect("wt-legacy");
     run_setup(&repo);
@@ -220,9 +211,6 @@ fn prune_blocks_legacy_aigit_generated_without_manifest() {
 
 #[test]
 fn prune_does_not_trust_another_worktree_or_a_recreated_one_at_the_same_path() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("same-path");
     let wt_a = repo.connect("wt-a");
     run_setup(&repo);
@@ -296,9 +284,6 @@ fn prune_does_not_trust_another_worktree_or_a_recreated_one_at_the_same_path() {
 
 #[test]
 fn prune_keeps_lookalike_settings_that_existed_before_setup() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("lookalike");
     // 先在主检出建立真实市场入口，随后创建的目录还没有安装记录。
     let host = setup_project(&repo, &repo.repo, &["--host", "claude"]);
@@ -334,9 +319,6 @@ fn prune_keeps_lookalike_settings_that_existed_before_setup() {
 
 #[test]
 fn prune_recognizes_dir_connected_manifest_and_keeps_mixed_after_setup_rerun() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("dir-conn-rerun");
     let wt_mixed = repo.connect("wt-mixed");
     run_setup(&repo);
@@ -397,9 +379,6 @@ fn prune_does_not_walk_a_plugin_dir_reached_through_a_symlink() {
 #[cfg(unix)]
 #[test]
 fn prune_keeps_generated_file_replaced_by_symlink() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("symlink");
     let wt = repo.connect("wt-link");
     run_setup(&repo);

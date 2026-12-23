@@ -55,7 +55,7 @@ fn spawn_prune_with_env(
     wt: &Path,
     extra_env: &[(&str, &str)],
 ) -> std::process::Child {
-    let expire = if platform::complete_process_table().is_ok() {
+    let expire = if platform::supports_process_table() {
         "now"
     } else {
         set_worktree_age(wt, 7_200);
@@ -110,7 +110,7 @@ fn run_paused_prune(
 }
 
 fn prune_one(repo: &TestRepo, wt: &Path, dry_run: bool) -> RunOut {
-    let expire = if platform::complete_process_table().is_ok() {
+    let expire = if platform::supports_process_table() {
         "now"
     } else {
         set_worktree_age(wt, 7_200);
@@ -142,9 +142,6 @@ fn first_staged_rel(repo: &TestRepo) -> String {
 
 #[test]
 fn prune_blocks_replacements_commits_locks_and_staged_restored_between_eval_and_stage() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("race-before-stage");
     let wt_edit = repo.connect("wt-edit");
     let wt_dir = repo.connect("wt-dir-replace");
@@ -243,9 +240,6 @@ fn prune_blocks_replacements_commits_locks_and_staged_restored_between_eval_and_
 
 #[test]
 fn prune_recovers_interrupted_stage_across_clean_dry_run_and_rerun() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("interrupt-recover");
     let wt_crash = repo.connect("wt-crash-edited");
     let wt_after_rm = repo.connect("wt-crash-after-rm");
@@ -319,9 +313,6 @@ fn prune_recovers_interrupted_stage_across_clean_dry_run_and_rerun() {
 
 #[test]
 fn prune_preserves_staged_file_in_durable_location_recoverable_by_user() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("preserve-e2e");
     let wt = repo.connect("wt-pres-e2e");
     run_setup(&repo);
@@ -373,9 +364,6 @@ fn prune_preserves_staged_file_in_durable_location_recoverable_by_user() {
 #[cfg(unix)]
 #[test]
 fn prune_restore_never_writes_through_symlinked_parent_dir() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("preserve-symlink-parent");
     let wt_sym = repo.connect("wt-pres-sym");
     run_setup(&repo);
@@ -424,9 +412,6 @@ fn stage_after_worktree_remove(repo: &TestRepo, wt_name: &str) -> (String, PathB
 
 #[test]
 fn prune_recovery_preserves_modified_or_symlinked_staged_files_after_worktree_remove() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let repo = setup_lab("recover-modified");
     let wt_keep = repo.connect("wt-keep");
     repo.write(&wt_keep, "keep.txt", "keep\n");

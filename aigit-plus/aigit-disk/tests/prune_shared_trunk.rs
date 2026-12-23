@@ -156,9 +156,6 @@ fn setup_shared_merge_history(
 
 #[test]
 fn du_and_prune_recognize_side_branch_content_in_shared_trunk_merges() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = Lab::new("disk-side-trunk");
     lab.config_set("aigit.follow", "false");
 
@@ -194,7 +191,7 @@ fn du_and_prune_recognize_side_branch_content_in_shared_trunk_merges() {
         du.out
     );
 
-    let expire = if platform::complete_process_table().is_ok() {
+    let expire = if platform::supports_process_table() {
         "now"
     } else {
         for wt in [&wt_side_overwritten, &wt_side_reverted, &wt_side_merged] {

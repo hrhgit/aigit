@@ -19,9 +19,6 @@ use serde_json::json;
 use std::fs;
 
 fn verify_builtin_agy_prune_control() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let agy = DemoLab::new("agy-control", false, false);
     let wt_agy = agy.repo.connect("wt-agy");
     let branch = agy
@@ -48,9 +45,6 @@ fn verify_builtin_agy_prune_control() {
 
 #[test]
 fn demo_single_host_install_is_conservatively_kept_by_prune_unlike_builtin_agy() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let demo = DemoLab::new("demo-single", true, false);
     let wt_demo = demo.repo.connect("wt-demo");
     let branch = demo
@@ -124,9 +118,6 @@ fn demo_single_host_install_is_conservatively_kept_by_prune_unlike_builtin_agy()
 
 #[test]
 fn coexisting_demo_and_agy_blocks_prune_until_demo_single_host_uninstall() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = DemoLab::new("coexist", true, false);
     let wt_both = lab.repo.connect("wt-both");
     run_setup(&lab.repo);
@@ -191,9 +182,6 @@ fn coexisting_demo_and_agy_blocks_prune_until_demo_single_host_uninstall() {
 
 #[test]
 fn hand_edited_and_mixed_demo_config_survives_setup_uninstall_and_prune_vs_agy() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = DemoLab::new("mixed", true, false);
     let wt_clean = lab.repo.connect("wt-demo-clean");
     let wt_demo_edit = lab.repo.connect("wt-demo-edit");
@@ -281,9 +269,6 @@ fn hand_edited_and_mixed_demo_config_survives_setup_uninstall_and_prune_vs_agy()
 
 #[test]
 fn same_path_recreated_worktree_protects_unknown_and_mixed_configs_for_demo_and_agy() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = DemoLab::new("recreate", true, false);
     let wt_pruned = lab.repo.connect("wt-pruned-rebuild");
     let wt_agy = lab.repo.connect("wt-agy-same");
@@ -371,9 +356,6 @@ fn same_path_recreated_worktree_protects_unknown_and_mixed_configs_for_demo_and_
 
 #[test]
 fn preexisting_unowned_files_missing_adapter_and_partial_setup_are_preserved() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     // 1. 安装前已有来源不明的 demo 配置与同内容 agy 包：setup 遇 demo 冲突停下，已有文件全部保留。
     let lab = DemoLab::new("preexisting", true, false);
     let wt_pre_demo = lab.repo.connect("wt-pre-demo");
@@ -456,9 +438,6 @@ fn preexisting_unowned_files_missing_adapter_and_partial_setup_are_preserved() {
 #[cfg(unix)]
 #[test]
 fn symlinked_demo_config_is_rejected_by_setup_and_preserved_by_prune() {
-    if common::process_table_is_incomplete() {
-        return;
-    }
     let lab = DemoLab::new("symlink-demo", true, false);
     let wt_demo_link = lab.repo.connect("wt-demo-link");
     let wt_agy_link = lab.repo.connect("wt-agy-link");

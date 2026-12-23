@@ -123,7 +123,7 @@ impl DemoLab {
     }
 
     pub fn prune_one(&self, wt: &Path) -> RunOut {
-        let expire = if platform::complete_process_table().is_ok() {
+        let expire = if platform::supports_process_table() {
             "now"
         } else {
             set_worktree_age(wt, 7_200);
