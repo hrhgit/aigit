@@ -6,25 +6,28 @@ use super::place::Place;
 use super::record::Step;
 use super::store;
 use crate::contract::HookEvent;
-use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "用法：aigit who <文件> [--json]：查看 hook 记录到的文件修改者和对应版本";
 
-fn log_dir(data: &Path) -> PathBuf {
-    data.join("agent").join("who")
+const PATH_SHARDS: usize = 256;
+
+fn log_dir(data: &Path, dir: &str) -> PathBuf {
+    data.join("agent")
+        .join("who")
+        .join(store::key(dir))
 }
 
-fn log_path(data: &Path, dir: &str) -> PathBuf {
-    log_dir(data).join(format!("{}.jsonl", store::key(dir)))
+fn path_shard(path: &str) -> usize {
+    (aigit_plugin_kit::util::fnv1a64(path.as_bytes()) as usize) % PATH_SHARDS
 }
 
-fn lock_path(data: &Path, dir: &str) -> PathBuf {
-    log_dir(data).join(format!("{}.lock", store::key(dir)))
+fn log_path(data: &Path, dir: &str, file: &str) -> PathBuf {
+    log_dir(data, dir).join(format!("{:02x}.jsonl", path_shard(file)))
 }
 
 /// Save each path a successful hook reports as changed. Version commits are
@@ -66,23 +69,15 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
         .filter(|id| !id.trim().is_empty());
     let data = place.data();
     let dir = place.root.to_string_lossy();
-    let path = log_path(&data, &dir);
-    fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))
-        .map_err(|e| format!("创建文件修改记录目录失败：{e}"))?;
-    let _lock = fsutil::lock_exclusive_checked(&lock_path(&data, &dir))
-        .map_err(|e| format!("锁定文件修改记录失败：{e}"))?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| format!("打开文件修改记录失败：{e}"))?;
+    let mut batch = Vec::new();
+    let at = now_millis();
     for path in &step.files {
         let (old_blob, new_blob) = blobs.get(path).cloned().unwrap_or_default();
         if blobs.contains_key(path) && old_blob == new_blob {
             continue;
         }
         let row = json!({
-            "at": now_millis(),
+            "at": at,
             "path": path,
             "workdir": place.root.to_string_lossy(),
             "host": event.host.as_str(),
@@ -101,11 +96,41 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
             "before_mode": old_blob.as_ref().map(|object| &object.1),
             "after_mode": new_blob.as_ref().map(|object| &object.1),
         });
-        serde_json::to_writer(&mut file, &row).map_err(|e| format!("写入文件修改记录失败：{e}"))?;
-        file.write_all(b"\n")
-            .map_err(|e| format!("写入文件修改记录失败：{e}"))?;
+        serde_json::to_writer(&mut batch, &row)
+            .map_err(|e| format!("整理文件修改记录失败：{e}"))?;
+        batch.push(b'\n');
     }
-    Ok(())
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let path = log_path(&data, &dir, &step.files[0]);
+    fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("创建文件修改记录目录失败：{e}"))?;
+    append_batch(&path, &batch).map_err(|e| format!("写入文件修改记录失败：{e}"))
+}
+
+/// Append a complete tool result in one write. The existing work-directory
+/// lock serializes writers for this log. If a prior process stopped mid-line,
+/// separate its incomplete row from the next complete one.
+fn append_batch(path: &Path, batch: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let needs_separator = match file.metadata()?.len() {
+        0 => false,
+        _ => {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            last[0] != b'\n'
+        }
+    };
+    if needs_separator {
+        file.write_all(b"\n")?;
+    }
+    file.write_all(batch)
 }
 
 fn file_objects(
@@ -164,7 +189,7 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
         return failure("path", format!("{given} 不在这个仓库的工作目录里"));
     };
     let data = place.data();
-    let entries = match read_entries(&log_dir(&data), &relative) {
+    let entries = match read_entries(&log_dir(&data, &place.root.to_string_lossy()), &relative) {
         Ok(entries) => entries,
         Err(e) => return failure("io", format!("读取文件修改记录失败：{e}")),
     };
@@ -178,26 +203,24 @@ fn read_entries(dir: &Path, wanted: &str) -> std::io::Result<Vec<Value>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
         Err(error) => return Err(error),
     };
+    let shard = format!("{:02x}.jsonl", path_shard(wanted));
     for entry in files {
         let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
-        let lock_file = path.with_extension("lock");
-        let _lock = match fsutil::lock_shared_checked(&lock_file) {
-            Ok(lock) => lock,
+        let path = entry.path().join(&shard);
+        let data = match fs::read(path) {
+            Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if let Ok(row) = serde_json::from_str::<Value>(&line)
+        for line in data.split_inclusive(|byte| *byte == b'\n') {
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            let line = &line[..line.len() - 1];
+            if let Ok(row) = serde_json::from_slice::<Value>(line)
                 && row["path"].as_str() == Some(wanted)
             {
                 entries.push(row);
