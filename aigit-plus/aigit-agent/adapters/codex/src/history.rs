@@ -48,7 +48,9 @@ pub(super) fn response() -> Result<SessionResponse, String> {
 fn read_sessions(home: &Path, roots: &[PathBuf]) -> BTreeMap<String, SessionRecord> {
     let mut sessions = BTreeMap::new();
     read_state_databases(home, roots, &mut sessions);
-    read_rollout_headers(home, roots, &mut sessions);
+    if std::env::var_os("AIGIT_SESSION_INDEX_ONLY").is_none() {
+        read_rollout_headers(home, roots, &mut sessions);
+    }
     let legacy_names = read_legacy_names(home);
     for (id, session) in &mut sessions {
         if session.title.is_none() {

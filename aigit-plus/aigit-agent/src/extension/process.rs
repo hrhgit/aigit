@@ -60,7 +60,7 @@ pub fn invoke_with_reply(
         message: format!("{} {op} {why}", program.display()),
         reply: None,
     })?;
-    run_with_reply(program, op, cwd, bytes)
+    run_with_reply(program, op, cwd, bytes, false)
 }
 
 /// A read-only adapter command with no request frame. Keep the same process
@@ -71,6 +71,10 @@ pub(crate) fn query<T: DeserializeOwned>(
     cwd: &Path,
 ) -> Result<T, String> {
     run(program, op, cwd, Vec::new()).map_err(CallError::message)
+}
+
+pub(super) fn session_index(program: &Path, cwd: &Path) -> Result<Value, String> {
+    run_with_reply(program, "sessions", cwd, Vec::new(), true).map_err(|e| e.message)
 }
 
 /// Until we start writing the request, a wake cannot have delivered its text.
@@ -105,7 +109,7 @@ fn run<T: DeserializeOwned>(
     cwd: &Path,
     bytes: Vec<u8>,
 ) -> Result<T, CallError> {
-    run_with_reply(program, op, cwd, bytes).map_err(|e| {
+    run_with_reply(program, op, cwd, bytes, false).map_err(|e| {
         if e.started {
             CallError::Started(e.message)
         } else {
@@ -119,6 +123,7 @@ fn run_with_reply<T: DeserializeOwned>(
     op: &str,
     cwd: &Path,
     bytes: Vec<u8>,
+    index_only: bool,
 ) -> Result<T, InvokeError> {
     let not_sent = |message: String| InvokeError {
         started: false,
@@ -134,6 +139,9 @@ fn run_with_reply<T: DeserializeOwned>(
     let call = format!("{} {op}", program.display());
     aigit_host_kit::check_program(program).map_err(not_sent)?;
     let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
+    if index_only {
+        cmd.env("AIGIT_SESSION_INDEX_ONLY", "1");
+    }
     cmd.arg(op)
         .env(PARENT, &call)
         .stdin(Stdio::piped())

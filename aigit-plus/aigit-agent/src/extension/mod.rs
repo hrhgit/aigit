@@ -50,8 +50,20 @@ pub(crate) fn selected_cached(cwd: &Path, id: &str) -> Result<PathBuf, String> {
 
 /// Read one host's persisted session metadata through its adapter.
 pub fn sessions(cwd: &Path, id: &str) -> Result<serde_json::Value, String> {
+    session_records(cwd, id, false)
+}
+
+pub(crate) fn session_index(cwd: &Path, id: &str) -> Result<serde_json::Value, String> {
+    session_records(cwd, id, true)
+}
+
+fn session_records(cwd: &Path, id: &str, index_only: bool) -> Result<serde_json::Value, String> {
     let program = selected_cached(cwd, id)?;
-    let reply: serde_json::Value = process::query(&program, "sessions", cwd)?;
+    let reply = if index_only {
+        process::session_index(&program, cwd)?
+    } else {
+        process::query(&program, "sessions", cwd)?
+    };
     if reply["version"] != crate::contract::CONTRACT_VERSION
         || reply["id"].as_str() != Some(id)
         || !reply["sessions"].is_array()
