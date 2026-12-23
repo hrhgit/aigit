@@ -1,6 +1,19 @@
 mod common;
 
 use common::Scene;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
+fn only_log_dir(scene: &Scene) -> PathBuf {
+    let dirs = fs::read_dir(scene.data().join("agent/who"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert!(dirs[0].is_dir());
+    dirs[0].clone()
+}
 
 #[test]
 fn who_lists_hook_sessions_and_version_file_objects() {
@@ -91,4 +104,74 @@ fn who_accepts_absolute_paths_and_returns_an_empty_history() {
     );
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["entries"], serde_json::json!([]));
+}
+
+#[test]
+fn one_tool_groups_paths_and_who_filters_collisions() {
+    let scene = Scene::new("who-shards", &["a"]);
+    // The first two paths share shard 3a. The third belongs to 3f.
+    let files = ["src/lib.rs", "src/file447.rs", "f.txt"];
+    for path in files {
+        scene.write("a", path, "changed\n");
+    }
+    scene.bash("a", "multi", "generate files");
+    let dir = only_log_dir(&scene);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    let shared = fs::read_to_string(dir.join("3a.jsonl")).unwrap();
+    assert_eq!(shared.lines().count(), 2);
+    let mut at = None;
+    for path in files {
+        let answer = scene.aigit(&scene.dir("a"), &["who", path]);
+        let rows = answer["entries"].as_array().expect("entries");
+        assert_eq!(rows.len(), 1, "{answer}");
+        assert_eq!(rows[0]["path"], path);
+        assert_eq!(rows[0]["session"], "multi");
+        let time = rows[0]["at"].as_u64().unwrap();
+        assert_eq!(*at.get_or_insert(time), time);
+    }
+    // A query must not even open a different shard.
+    fs::remove_file(dir.join("3f.jsonl")).unwrap();
+    fs::create_dir(dir.join("3f.jsonl")).unwrap();
+    let answer = scene.aigit(&scene.repo, &["who", "src/lib.rs"]);
+    assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
+}
+
+#[test]
+fn who_reads_only_complete_lines_and_recovers_after_interrupted_append() {
+    let scene = Scene::new("who-interrupted", &["a"]);
+    scene.edit("a", "writer", "f.txt", "first\n");
+    let path = only_log_dir(&scene).join("3f.jsonl");
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    // Even valid JSON is invisible until the writer finishes the line.
+    writer
+        .write_all(br#"{"path":"f.txt","session":"pending"}"#)
+        .unwrap();
+    let answer = scene.aigit(&scene.repo, &["who", "f.txt"]);
+    assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
+    writer
+        .write_all(b"\n{\"path\":\"f.txt\",\"session\":\"\xe4")
+        .unwrap();
+    drop(writer);
+    let answer = scene.aigit(&scene.repo, &["who", "f.txt"]);
+    assert_eq!(answer["entries"].as_array().unwrap().len(), 2, "{answer}");
+    scene.edit("a", "writer", "f.txt", "second\n");
+    let answer = scene.aigit(&scene.repo, &["who", "f.txt"]);
+    let rows = answer["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{answer}");
+    assert_eq!(rows[0]["session"], "pending");
+    assert_eq!(rows[1]["after_object"], rows[2]["before_object"]);
+    assert!(rows[2]["after_object"].is_string());
+}
+
+#[test]
+fn who_rejects_unsharded_history_without_modifying_it() {
+    let scene = Scene::new("who-unsharded", &[]);
+    let root = scene.data().join("agent/who");
+    fs::create_dir_all(&root).unwrap();
+    let old = root.join("0123456789abcdef.jsonl");
+    let original = b"{\"path\":\"f.txt\"}\n";
+    fs::write(&old, original).unwrap();
+    let answer = scene.aigit(&scene.repo, &["who", "f.txt"]);
+    assert_eq!(answer["error"], "format", "{answer}");
+    assert_eq!(fs::read(old).unwrap(), original);
 }

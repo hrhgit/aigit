@@ -1,6 +1,6 @@
 //! File changes observed by host hooks, separate from the agent that records
-//! an aigit version. A log is kept per work directory and shared by all of its
-//! sessions.
+//! an aigit version. Each work directory shares its logs across sessions,
+//! split by repository-relative path so a lookup reads one shard per directory.
 
 use super::place::Place;
 use super::record::Step;
@@ -9,25 +9,22 @@ use crate::contract::HookEvent;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "用法：aigit who <文件> [--json]：查看 hook 记录到的文件修改者和对应版本";
 
-const PATH_SHARDS: usize = 256;
-
-fn log_dir(data: &Path, dir: &str) -> PathBuf {
-    data.join("agent")
-        .join("who")
-        .join(store::key(dir))
+fn log_root(data: &Path) -> PathBuf {
+    store::home(data).join("who")
 }
 
-fn path_shard(path: &str) -> usize {
-    (aigit_plugin_kit::util::fnv1a64(path.as_bytes()) as usize) % PATH_SHARDS
+/// The low byte selects one of 256 shards. Paths are still compared in full.
+fn path_shard(path: &str) -> u8 {
+    aigit_plugin_kit::util::fnv1a64(path.as_bytes()) as u8
 }
 
-fn log_path(data: &Path, dir: &str, file: &str) -> PathBuf {
-    log_dir(data, dir).join(format!("{:02x}.jsonl", path_shard(file)))
+fn shard_name(shard: u8) -> String {
+    format!("{shard:02x}.jsonl")
 }
 
 /// Save each path a successful hook reports as changed. Version commits are
@@ -65,21 +62,21 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
     let actor = event
         .subagent
         .as_ref()
-        .and_then(|sub| sub.id.clone())
+        .and_then(|sub| sub.id.as_deref())
         .filter(|id| !id.trim().is_empty());
-    let data = place.data();
     let dir = place.root.to_string_lossy();
-    let mut batch = Vec::new();
+    let mut batches = BTreeMap::<u8, Vec<u8>>::new();
     let at = now_millis();
     for path in &step.files {
-        let (old_blob, new_blob) = blobs.get(path).cloned().unwrap_or_default();
-        if blobs.contains_key(path) && old_blob == new_blob {
-            continue;
-        }
+        let (old_blob, new_blob) = match blobs.get(path) {
+            Some((old, new)) if old == new => continue,
+            Some((old, new)) => (old.as_ref(), new.as_ref()),
+            None => (None, None),
+        };
         let row = json!({
             "at": at,
             "path": path,
-            "workdir": place.root.to_string_lossy(),
+            "workdir": dir,
             "host": event.host.as_str(),
             "session": event.session.as_deref(),
             "actor": actor,
@@ -91,28 +88,32 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
             "tool_id": event.tool.as_ref().and_then(|tool| tool.id.as_deref()),
             "before_version": before,
             "after_version": after,
-            "before_object": old_blob.as_ref().map(|object| &object.0),
-            "after_object": new_blob.as_ref().map(|object| &object.0),
-            "before_mode": old_blob.as_ref().map(|object| &object.1),
-            "after_mode": new_blob.as_ref().map(|object| &object.1),
+            "before_object": old_blob.map(|object| &object.0),
+            "after_object": new_blob.map(|object| &object.0),
+            "before_mode": old_blob.map(|object| &object.1),
+            "after_mode": new_blob.map(|object| &object.1),
         });
-        serde_json::to_writer(&mut batch, &row)
+        let batch = batches.entry(path_shard(path)).or_default();
+        serde_json::to_writer(&mut *batch, &row)
             .map_err(|e| format!("整理文件修改记录失败：{e}"))?;
         batch.push(b'\n');
     }
-    if batch.is_empty() {
+    if batches.is_empty() {
         return Ok(());
     }
-    let path = log_path(&data, &dir, &step.files[0]);
-    fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))
-        .map_err(|e| format!("创建文件修改记录目录失败：{e}"))?;
-    append_batch(&path, &batch).map_err(|e| format!("写入文件修改记录失败：{e}"))
+    let log_dir = log_root(&place.data()).join(store::key(&dir));
+    fs::create_dir_all(&log_dir).map_err(|e| format!("创建文件修改记录目录失败：{e}"))?;
+    for (shard, batch) in batches {
+        append_batch(&log_dir.join(shard_name(shard)), &batch)
+            .map_err(|e| format!("写入文件修改记录失败：{e}"))?;
+    }
+    Ok(())
 }
 
-/// Append a complete tool result in one write. The existing work-directory
+/// Append one shard's rows together. The existing work-directory
 /// lock serializes writers for this log. If a prior process stopped mid-line,
 /// separate its incomplete row from the next complete one.
-fn append_batch(path: &Path, batch: &[u8]) -> std::io::Result<()> {
+fn append_batch(path: &Path, batch: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -188,39 +189,52 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
     let Some(relative) = place.relative(Path::new(given)) else {
         return failure("path", format!("{given} 不在这个仓库的工作目录里"));
     };
-    let data = place.data();
-    let entries = match read_entries(&log_dir(&data, &place.root.to_string_lossy()), &relative) {
+    let entries = match read_entries(&log_root(&place.data()), &relative) {
         Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return failure("format", e.to_string());
+        }
         Err(e) => return failure("io", format!("读取文件修改记录失败：{e}")),
     };
     json!({"ok": true, "path": relative, "entries": entries})
 }
 
-fn read_entries(dir: &Path, wanted: &str) -> std::io::Result<Vec<Value>> {
+fn read_entries(root: &Path, wanted: &str) -> io::Result<Vec<Value>> {
     let mut entries = Vec::new();
-    let files = match fs::read_dir(dir) {
+    let dirs = match fs::read_dir(root) {
         Ok(files) => files,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(entries),
         Err(error) => return Err(error),
     };
-    let shard = format!("{:02x}.jsonl", path_shard(wanted));
-    for entry in files {
+    let shard = shard_name(path_shard(wanted));
+    let mut line = Vec::new();
+    for entry in dirs {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
+            if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "不支持未分组的文件修改记录，原文件已保留：{}",
+                        entry.path().display()
+                    ),
+                ));
+            }
             continue;
         }
-        let path = entry.path().join(&shard);
-        let data = match fs::read(path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+        let mut reader = match fs::File::open(entry.path().join(&shard)) {
+            Ok(file) => BufReader::new(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        for line in data.split_inclusive(|byte| *byte == b'\n') {
-            if !line.ends_with(b"\n") {
-                continue;
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            // A concurrent append may have exposed only part of its last row.
+            if line.last() != Some(&b'\n') {
+                break;
             }
-            let line = &line[..line.len() - 1];
-            if let Ok(row) = serde_json::from_slice::<Value>(line)
+            if let Ok(row) = serde_json::from_slice::<Value>(&line)
                 && row["path"].as_str() == Some(wanted)
             {
                 entries.push(row);
