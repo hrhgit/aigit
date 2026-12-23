@@ -65,6 +65,36 @@ fn on_event_in_the_git_directory_marks_dirs_with_zero_git_subprocesses() {
     );
 }
 
+#[test]
+fn search_ceiling_stops_ascent_but_allows_the_starting_repository() {
+    let scene = Scene::new("discover-ceiling", &[]);
+    let src = scene.repo.join("src");
+    for (start, ceiling, found) in [
+        (&scene.repo, &scene.repo, true),
+        (&src, &scene.repo, false),
+        (&src, &scene.root, true),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        scene.env(&mut cmd);
+        let out = cmd
+            .args(["status", "--json"])
+            .current_dir(start)
+            .env("GIT_CEILING_DIRECTORIES", ceiling)
+            .output()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            out.status.success(),
+            found,
+            "{start:?} {ceiling:?} {status}"
+        );
+        assert_eq!(status["ok"], found, "{status}");
+        if !found {
+            assert_eq!(status["error"], "not_aigit", "{status}");
+        }
+    }
+}
+
 /// Regression for #10 item 9 / #11 inconsistency #6: when `GIT_DIR` + `GIT_WORK_TREE`
 /// are set from an outside cwd, `aigit-agent` asks git once with those vars preserved
 /// and passes explicit `--git-dir=`/`--work-tree=` on subsequent git calls.
