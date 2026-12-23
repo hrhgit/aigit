@@ -405,11 +405,10 @@ fn nonzero_codex_exit_records_stderr_reason_and_keeps_word() {
 fn app_server_socket_adds_remote_unix_flag() {
     let scene = Scene::new("codex-wake-remote", &["a"]);
     let fake = FakeCodex::in_scene(&scene);
-    // Keep the Unix socket path short enough on macOS and Linux.
-    let codex_home = Path::new("/tmp").join(format!("aigit-cx-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&codex_home);
+    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let codex_home = sockets.path();
     let session = "thr-daemon-1";
-    let _lock = hold_writer_lock(&codex_home, session);
+    let _lock = hold_writer_lock(codex_home, session);
 
     let sock_dir = codex_home.join("app-server-control");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -417,12 +416,7 @@ fn app_server_socket_adds_remote_unix_flag() {
     // Stale regular file at the socket path must NOT trigger `--remote unix://`.
     fs::write(&sock_path, "").unwrap();
 
-    codex_session_start(
-        &scene,
-        "a",
-        session,
-        &transcript_under(&codex_home, session),
-    );
+    codex_session_start(&scene, "a", session, &transcript_under(codex_home, session));
     assert_eq!(codex_stop(&scene, "a", session, None), Value::Null);
 
     let (code, told) = tell_with_fake_codex(
@@ -485,8 +479,6 @@ fn app_server_socket_adds_remote_unix_flag() {
         assert!(st["idle"].is_null(), "{st}");
         assert_eq!(st["held"], json!([]), "{st}");
     }
-    drop(_lock);
-    let _ = fs::remove_dir_all(&codex_home);
 }
 
 #[test]

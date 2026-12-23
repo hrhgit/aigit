@@ -130,9 +130,8 @@ fn unified_security_rejects_0500_and_world_writable_parent() {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    let root = std::env::temp_dir().join(format!("aigit-readfs-sec-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let root = sockets.path();
 
     // 1. 0500 目录：create_private_dir 与 verify_socket_safe 均拒绝。
     let d500 = root.join("d500");
@@ -173,8 +172,6 @@ fn unified_security_rejects_0500_and_world_writable_parent() {
     ));
     super::cleanup_dead_socket_file(&dead_sock);
     assert!(!dead_sock.exists());
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

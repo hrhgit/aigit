@@ -433,7 +433,8 @@ impl Drop for TestLocalSocket {
 
 pub fn bind_test_local_socket(path: &Path) -> Option<TestLocalSocket> {
     let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path).ok()?;
+    let listener = UnixListener::bind(path)
+        .unwrap_or_else(|e| panic!("bind test socket {}: {e}", path.display()));
     Some(TestLocalSocket {
         _listener: listener,
         path: path.to_path_buf(),

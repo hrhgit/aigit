@@ -13,7 +13,7 @@ use common::wake::{
 use serde_json::{Value, json};
 use std::fs::{self, File};
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[test]
@@ -195,7 +195,6 @@ fn codex_ephemeral_does_not_fall_back_to_caller_codex_home_env() {
 
 #[cfg(unix)]
 struct UnixLineSink {
-    path: PathBuf,
     received: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -210,7 +209,6 @@ impl UnixLineSink {
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
-        let _ = fs::remove_file(sock);
         let listener = UnixListener::bind(sock).unwrap();
         listener.set_nonblocking(true).unwrap();
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -237,7 +235,6 @@ impl UnixLineSink {
             }
         });
         Self {
-            path: sock.to_path_buf(),
             received,
             stop,
             handle: Some(handle),
@@ -256,16 +253,7 @@ impl Drop for UnixLineSink {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        let _ = fs::remove_file(&self.path);
     }
-}
-
-#[cfg(unix)]
-fn short_socket_path(label: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    Path::new("/tmp").join(format!("aigit-{}-{id}-{label}.sock", std::process::id()))
 }
 
 #[cfg(unix)]
@@ -287,8 +275,9 @@ fn run_claude_with_socket(scene: &Scene, hook: &str, payload: &Value, sock_path:
 #[test]
 fn claude_wake_direct_pid_lookup_and_unbounded_scan_past_128_files() {
     let scene = Scene::new("host-wake-claude-direct", &["a"]);
-    let sock = short_socket_path("direct");
-    let sock_fallback = short_socket_path("fallback");
+    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let sock = sockets.path().join("direct.sock");
+    let sock_fallback = sockets.path().join("fallback.sock");
     let sink_direct = UnixLineSink::start(&sock);
     let sink_fb = UnixLineSink::start(&sock_fallback);
 

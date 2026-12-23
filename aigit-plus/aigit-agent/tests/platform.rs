@@ -6,11 +6,8 @@ use std::time::Duration;
 
 #[test]
 fn home_dir_respects_env_and_local_socket_rejects_missing_or_regular_files() {
-    let dir = std::env::temp_dir().join(format!("aigit-agent-plat-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let sock = dir.join("ctrl.sock");
+    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let sock = sockets.path().join("ctrl.sock");
     assert!(!platform::local_socket_connectable(
         &sock,
         Duration::from_millis(100)
@@ -45,6 +42,4 @@ fn home_dir_respects_env_and_local_socket_rejects_missing_or_regular_files() {
         platform::send_local_socket(&sock, b"hello", Duration::from_millis(200)).unwrap();
         assert_eq!(reader.join().unwrap(), "hello");
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

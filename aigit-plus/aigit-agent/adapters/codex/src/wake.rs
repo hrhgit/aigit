@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn build_queue_args_adds_remote_only_when_control_socket_is_live() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
         assert_eq!(
             build_queue_args(tmp.path(), "thr-42", "hello"),
             vec!["queue", "--thread", "thr-42", "--message", "hello"]

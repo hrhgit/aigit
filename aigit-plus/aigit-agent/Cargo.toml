@@ -28,3 +28,4 @@ aigit-host-claude = { path = "adapters/claude" }
 aigit-host-codex = { path = "adapters/codex" }
 aigit-host-dsh = { path = "adapters/dsh" }
 proptest = "1"
+tempfile = "3"

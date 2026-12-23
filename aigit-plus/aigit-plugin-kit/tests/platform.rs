@@ -111,7 +111,8 @@ fn local_socket_sends_and_times_out_without_detached_thread() {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
 
-    let root = temp_root("sock");
+    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let root = sockets.path();
     let sock_path = root.join("wake.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     assert!(platform::local_socket_connectable(
@@ -150,8 +151,6 @@ fn local_socket_sends_and_times_out_without_detached_thread() {
     let too_long = root.join("a".repeat(200));
     let err = platform::send_local_socket(&too_long, b"x", Duration::from_millis(50)).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]

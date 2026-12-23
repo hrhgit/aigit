@@ -24,6 +24,16 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command};
 
+/// 供 tempfile::tempdir_in 创建独立的通信目录。Unix 套接字的完整路径
+/// 必须装进 sockaddr_un，不能带上测试工作目录里任意深的 TMPDIR 前缀。
+pub fn socket_temp_root() -> PathBuf {
+    if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 /// 被测命令和临时仓库都从自己的现场出发。工具链、宿主配置目录和
 /// AIGIT_TEST_* 保留。需要特定作者或 hook 的用例在这之后显式传入。
 pub fn isolate_test_env(cmd: &mut Command) {

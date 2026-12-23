@@ -4,6 +4,7 @@
 
 mod common;
 
+use aigit_plugin_kit::testing::socket_temp_root;
 use common::Scene;
 use common::wake::tell_cmd;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ use std::time::Duration;
 
 /// A local fake Claude Code cross-session messaging Unix socket server.
 struct FakeClaude {
+    _sockets: tempfile::TempDir,
     path: PathBuf,
     messages: Arc<Mutex<Vec<Vec<Value>>>>,
     stop: Arc<AtomicBool>,
@@ -26,8 +28,9 @@ struct FakeClaude {
 }
 
 impl FakeClaude {
-    fn start(path: PathBuf) -> FakeClaude {
-        let _ = fs::remove_file(&path);
+    fn start() -> FakeClaude {
+        let sockets = tempfile::tempdir_in(socket_temp_root()).unwrap();
+        let path = sockets.path().join("m.sock");
         let listener = UnixListener::bind(&path)
             .unwrap_or_else(|e| panic!("bind fake claude socket {}: {e}", path.display()));
         listener.set_nonblocking(true).unwrap();
@@ -53,6 +56,7 @@ impl FakeClaude {
         });
 
         FakeClaude {
+            _sockets: sockets,
             path,
             messages,
             stop,
@@ -71,7 +75,6 @@ impl Drop for FakeClaude {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -191,12 +194,12 @@ fn claude_edit(
 #[test]
 fn idle_tell_todo_wakes_claude_with_auth_and_user_lines() {
     let scene = Scene::new("cw-ok", &["a"]);
-    let sock = scene.root.join("m.sock");
-    let fake = FakeClaude::start(sock.clone());
+    let fake = FakeClaude::start();
+    let sock = &fake.path;
     let token = "claude-session-token-123";
     let messaging = Some((sock.as_path(), token));
 
-    write_claude_session(&scene, 4242, "sess-c1", &sock, "idle", &scene.dir("a"));
+    write_claude_session(&scene, 4242, "sess-c1", sock, "idle", &scene.dir("a"));
     claude_session_start(&scene, "a", "sess-c1", messaging);
     assert!(claude_stop(&scene, "a", "sess-c1", 0, messaging).is_null());
     assert!(scene.agent_status("a")["idle"].is_u64());
@@ -263,11 +266,11 @@ fn idle_tell_todo_wakes_claude_with_auth_and_user_lines() {
 #[test]
 fn busy_session_file_does_not_send_and_records_failure() {
     let scene = Scene::new("cw-busy", &["a"]);
-    let sock = scene.root.join("m.sock");
-    let fake = FakeClaude::start(sock.clone());
+    let fake = FakeClaude::start();
+    let sock = &fake.path;
     let messaging = Some((sock.as_path(), "tok-busy"));
 
-    write_claude_session(&scene, 5001, "sess-busy", &sock, "busy", &scene.dir("a"));
+    write_claude_session(&scene, 5001, "sess-busy", sock, "busy", &scene.dir("a"));
     claude_session_start(&scene, "a", "sess-busy", messaging);
     assert!(claude_stop(&scene, "a", "sess-busy", 0, messaging).is_null());
     assert!(scene.agent_status("a")["idle"].is_u64());
@@ -293,8 +296,8 @@ fn busy_session_file_does_not_send_and_records_failure() {
 #[test]
 fn mismatched_session_id_does_not_send_and_records_failure() {
     let scene = Scene::new("cw-sess", &["a"]);
-    let sock = scene.root.join("m.sock");
-    let fake = FakeClaude::start(sock.clone());
+    let fake = FakeClaude::start();
+    let sock = &fake.path;
     let messaging = Some((sock.as_path(), "tok-clear"));
 
     // Session cleared: same socket path, but registration now has a new sessionId.
@@ -302,7 +305,7 @@ fn mismatched_session_id_does_not_send_and_records_failure() {
         &scene,
         5002,
         "sess-after-clear",
-        &sock,
+        sock,
         "idle",
         &scene.dir("a"),
     );
@@ -333,10 +336,10 @@ fn mismatched_session_id_does_not_send_and_records_failure() {
 #[test]
 fn missing_env_vars_does_not_send_and_records_failure() {
     let scene = Scene::new("cw-noenv", &["a"]);
-    let sock = scene.root.join("m.sock");
-    let fake = FakeClaude::start(sock.clone());
+    let fake = FakeClaude::start();
+    let sock = &fake.path;
 
-    write_claude_session(&scene, 5003, "sess-noenv", &sock, "idle", &scene.dir("a"));
+    write_claude_session(&scene, 5003, "sess-noenv", sock, "idle", &scene.dir("a"));
     claude_session_start(&scene, "a", "sess-noenv", None);
     assert!(claude_stop(&scene, "a", "sess-noenv", 0, None).is_null());
 
@@ -364,7 +367,8 @@ fn missing_env_vars_does_not_send_and_records_failure() {
 #[test]
 fn dead_socket_records_failure_and_keeps_word() {
     let scene = Scene::new("cw-dead", &["a"]);
-    let sock = scene.root.join("dead.sock");
+    let sockets = tempfile::tempdir_in(socket_temp_root()).unwrap();
+    let sock = sockets.path().join("dead.sock");
     {
         // Bind and drop without removing the socket file, simulating a stale socket.
         let _listener = UnixListener::bind(&sock).expect("bind temporary socket");
@@ -393,11 +397,11 @@ fn dead_socket_records_failure_and_keeps_word() {
 #[test]
 fn not_idle_session_does_not_send() {
     let scene = Scene::new("cw-active", &["a"]);
-    let sock = scene.root.join("m.sock");
-    let fake = FakeClaude::start(sock.clone());
+    let fake = FakeClaude::start();
+    let sock = &fake.path;
     let messaging = Some((sock.as_path(), "tok-active"));
 
-    write_claude_session(&scene, 5005, "sess-act", &sock, "idle", &scene.dir("a"));
+    write_claude_session(&scene, 5005, "sess-act", sock, "idle", &scene.dir("a"));
     claude_session_start(&scene, "a", "sess-act", messaging);
 
     // 1. Mid-turn (after PostToolUse, before Stop).
@@ -439,12 +443,12 @@ fn not_idle_session_does_not_send() {
 #[test]
 fn unconfirmed_idle_stop_without_background_tasks_checks_session_and_wakes() {
     let scene = Scene::new("cw-unconfirmed", &["a"]);
-    let sock = scene.root.join("m.sock");
-    let fake = FakeClaude::start(sock.clone());
+    let fake = FakeClaude::start();
+    let sock = &fake.path;
     let token = "tok-unconfirmed";
     let messaging = Some((sock.as_path(), token));
 
-    write_claude_session(&scene, 5006, "sess-un", &sock, "busy", &scene.dir("a"));
+    write_claude_session(&scene, 5006, "sess-un", sock, "busy", &scene.dir("a"));
     claude_session_start(&scene, "a", "sess-un", messaging);
 
     // Stop without `background_tasks` -> TurnDisposition::Unverified (unconfirmed idle).
@@ -466,7 +470,7 @@ fn unconfirmed_idle_stop_without_background_tasks_checks_session_and_wakes() {
     assert!(st["idle"].is_u64(), "{st}");
 
     // Once session file flips to idle, a new tell wakes immediately.
-    write_claude_session(&scene, 5006, "sess-un", &sock, "idle", &scene.dir("a"));
+    write_claude_session(&scene, 5006, "sess-un", sock, "idle", &scene.dir("a"));
     let (code, told) = tell_cmd(
         &scene,
         "a",
@@ -495,7 +499,8 @@ fn claude_wake_persists_claude_config_dir_across_processes() {
     let custom_cfg = scene.root.join("my-claude-cfg");
     let sessions_dir = custom_cfg.join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
-    let sock_path = scene.root.join("cc.sock");
+    let sockets = tempfile::tempdir_in(socket_temp_root()).unwrap();
+    let sock_path = sockets.path().join("cc.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
     let (msg_tx, msg_rx) = mpsc::channel::<Vec<Value>>();
