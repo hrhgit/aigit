@@ -10,7 +10,7 @@ fn state_path(git: &Git) -> PathBuf {
     git.data_dir.join("message").join("state.json")
 }
 
-fn lock(git: &Git) -> Result<aigit_plugin_kit::fsutil::FileLock> {
+pub fn lock(git: &Git) -> Result<aigit_plugin_kit::fsutil::FileLock> {
     let path = fsutil::common_file_lock_path(&git.common_dir, LOCK_KEY)
         .map_err(|error| Error::new("io", error.to_string()))?;
     fsutil::lock_exclusive_checked(&path).map_err(|error| Error::new("io", error.to_string()))
@@ -45,21 +45,19 @@ pub fn update<T>(git: &Git, change: &mut impl FnMut(&mut MessageState) -> Result
     Ok(result)
 }
 
-pub fn merge_sources(git: &Git, sources: &[(String, String)]) -> Result<usize> {
+pub fn merge_sources(git: &Git, sources: &[(String, String)]) -> Result<MessageState> {
     let _lock = lock(git)?;
     let mut state = read_file(git)?;
     let blobs = read_source_blobs(git, sources)?;
-    let mut merged = 0;
     for blob in blobs {
         let remote = decode_state(&blob)?;
         state
             .merge(remote)
             .map_err(|message| Error::new("format", message))?;
-        merged += 1;
     }
     persist(git, &state)?;
     publish(git, &state)?;
-    Ok(merged)
+    Ok(state)
 }
 
 fn decode_state(bytes: &[u8]) -> Result<MessageState> {

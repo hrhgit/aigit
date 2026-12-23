@@ -171,6 +171,10 @@ PY
    - `"uncertain"`，或非零退出/超时/格式错/必填字段重复/版本或 `id` 不符/未知 `outcome`：按未确认（`Unconfirmed`）处理——保留本次待办并置 `wake_unconfirmed:true` 与 `due_next_turn:true`（**不再自动重叫该条**，留待下次正常 hook 送出），同时**保留会话空闲态**（不误翻 `Busy`，新到的无关待办仍可正常叫醒），记 `woken.ok = false`。
 4. **并发与代际**：在途待办挂 **30 秒** `waking_until` 租约；回写前核对 `session_gen`、`session.id`、`ended` 与待办指纹/租约。`on-event` 多目录唤醒总预算 10 秒，连续 4 轮未收敛挂 `wake_failed` 警报。
 
+### 给已有会话排入消息
+
+适配器在 `sessions` 的响应顶层声明 `"session_queue":true`，表示能够按会话号排入消息，在当前回合结束后交给原会话。底座把这项能力列在 `aigit agent sessions --json` 的各条记录中。调用方从本机记录中选取会话，经 `aigit agent host queue` 的标准输入传入 `{"version":1,"id":"demo","session":"s1","text":"..."}`。底座调用本机登记的 `<program> queue`，请求和响应沿用上面的 `wake` 格式，`dir` 为本次调用的目录，`address` 为 `null`。适配器按自己的会话索引定位原会话。
+
 ## 7. 前台启动与续开
 
 适配器可声明启动能力，提供本机宿主的启动参数。见[会话启动协议](launch.md#宿主适配协议)。

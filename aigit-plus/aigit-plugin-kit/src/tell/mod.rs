@@ -19,6 +19,8 @@ pub enum TellTarget<'a> {
     Change(&'a str),
     /// 调用方已知本机工作目录，直接走 `aigit -C <目录> agent tell`。
     LocalDir(&'a str),
+    /// 只交给这个会话。目录切换会话后，后来的会话不会拿到这句话。
+    LocalSession { dir: &'a str, session: &'a str },
 }
 
 /// 要对这个键做什么。
@@ -129,10 +131,13 @@ pub fn send_tell_with<F>(cwd: &Path, req: &TellReq<'_>, mut run: F) -> TellRepor
 where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
-    let (tell_args, stdin_text) = match build_tell_args(req.key, req.action) {
+    let (mut tell_args, stdin_text) = match build_tell_args(req.key, req.action) {
         Ok(built) => built,
         Err(report) => return *report,
     };
+    if let TellTarget::LocalSession { session, .. } = req.target {
+        tell_args.extend(["--to", session]);
+    }
     let dir = match resolve_target(cwd, req.target, &mut run) {
         Ok(dir) => dir,
         Err(report) => return *report,
@@ -204,7 +209,7 @@ where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
     match target {
-        TellTarget::LocalDir(dir) => Ok(dir.to_string()),
+        TellTarget::LocalDir(dir) | TellTarget::LocalSession { dir, .. } => Ok(dir.to_string()),
         TellTarget::Change(change) => {
             let exec = match run(cwd, &["show", change, "--json"], None) {
                 Ok(exec) => exec,

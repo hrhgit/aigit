@@ -40,10 +40,30 @@ pub(super) fn wake(call: &WakeCall) -> WakeOutcome {
     if let Err(reason) = check_session_alive(&codex_home, call.session) {
         return WakeOutcome::Failed(reason);
     }
+    enqueue(call, &codex_home, false)
+}
+
+/// Direct messages target a saved thread. The queue holds the next turn even
+/// when the desktop app has no writer lock for this thread at the moment.
+pub(super) fn queue(call: &WakeCall) -> WakeOutcome {
+    if !aigit_host_kit::launch::is_session_uuid(call.session) {
+        return WakeOutcome::Failed("需要 Codex 会话的完整 UUID".into());
+    }
+    let home = match super::history::resolve_home() {
+        Ok(home) => home,
+        Err(reason) => return WakeOutcome::Failed(reason),
+    };
+    enqueue(call, &home, true)
+}
+
+fn enqueue(call: &WakeCall, codex_home: &Path, resume: bool) -> WakeOutcome {
     let mut cmd = Command::new("codex");
-    cmd.args(build_queue_args(&codex_home, call.session, call.text))
+    cmd.args(build_queue_args(codex_home, call.session, call.text))
         .current_dir(call.dir)
-        .env("CODEX_HOME", &codex_home);
+        .env("CODEX_HOME", codex_home);
+    if resume {
+        cmd.arg("--resume");
+    }
     // The v1 caller owns a process group and a five-second deadline covering
     // the entire adapter. Starting a nested group lets queue escape that kill.
     let standalone = std::env::var_os("AIGIT_AGENT_HOST_CALL").is_none();

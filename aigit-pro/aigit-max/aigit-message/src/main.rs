@@ -1,10 +1,10 @@
 //! 跨机器消息插件。
+mod delivery;
 mod provider;
 mod sessions;
 mod store;
 
-use aigit_max_kit::{AgentSession, MessageState, split_address};
-use aigit_plugin_kit::aigit::{TellAction, TellOutcome, TellReq, TellTarget, send_tell};
+use aigit_max_kit::{MessageState, split_address};
 use aigit_plugin_kit::{Global, Result, err, git::Git};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ enum Command {
         #[arg(long)]
         from_agent: Option<String>,
     },
-    /// 查看收件箱，交给本机匹配的会话
+    /// 查看消息与投递结果，收取未指定会话的消息
     Inbox {
         #[arg(long)]
         agent: Option<String>,
@@ -234,7 +234,7 @@ fn inbox(cli: &Cli, git: &Git, agent: Option<&str>) -> Result<()> {
     let current_agent = agent.or(env_agent.as_deref());
     let state: MessageState = store::read(git)?;
     let messages = state.inbox(&local_machine, current_agent);
-    let deliveries = deliver_messages(&start, &messages, current_agent);
+    let deliveries = delivery::deliver(git, &start, &messages, current_agent)?;
     let report = json!({"ok":true,"messages":messages,"deliveries":deliveries,"fresh":sync_error.is_none(),"sync_error":sync_error.clone()});
     let mut text = format!("收件箱有 {} 条消息", messages.len());
     if let Some(error) = sync_error {
@@ -338,75 +338,4 @@ fn sessions(
     }
     cli.global.say(report, text);
     Ok(())
-}
-
-fn deliver_messages(
-    start: &Path,
-    messages: &[&aigit_max_kit::Message],
-    agent_filter: Option<&str>,
-) -> Vec<Value> {
-    // 同步可能花一段时间，实际投递只用此刻本机仍登记的会话。
-    let filter = agent_filter.map(split_address);
-    let local = sessions::live(start);
-    messages
-        .iter()
-        .map(|message| {
-            let text = format_message(message);
-            let key = format!("aigit-message:{}", message.id);
-            let mut attempts = Vec::new();
-            for recipient in &local {
-                let AgentSession {
-                    agent,
-                    session,
-                    dir,
-                    ..
-                } = recipient;
-                if filter
-                    .is_some_and(|(host, id)| host != agent || id.is_some_and(|id| id != session))
-                    || !message.matches(agent, Some(session))
-                {
-                    continue;
-                }
-                let request = TellReq {
-                    target: TellTarget::LocalDir(dir),
-                    key: &key,
-                    action: TellAction::Say {
-                        text: &text,
-                        todo: true,
-                        paths: &[],
-                        version: None,
-                        main: None,
-                    },
-                };
-                let result = send_tell(start, &request);
-                attempts.push(json!({
-                    "dir": dir, "agent": agent, "session": session,
-                    "outcome": tell_outcome(&result.outcome), "answer": result.answer,
-                }));
-            }
-            json!({"id":message.id,"attempts":attempts})
-        })
-        .collect()
-}
-
-fn format_message(message: &aigit_max_kit::Message) -> String {
-    let sender = message.from_agent.as_deref().map_or_else(
-        || message.from_machine.clone(),
-        |agent| format!("{} / {agent}", message.from_machine),
-    );
-    format!("来自 {sender} 的跨机器消息：{}", message.body)
-}
-
-fn tell_outcome(outcome: &TellOutcome) -> Value {
-    match outcome {
-        TellOutcome::Delivered { confirmed } => json!({"status":"delivered","confirmed":confirmed}),
-        TellOutcome::NoAgent => json!({"status":"no_agent"}),
-        TellOutcome::NoPaths => json!({"status":"no_paths"}),
-        TellOutcome::DirGone => json!({"status":"dir_gone"}),
-        TellOutcome::DirRemote => json!({"status":"dir_remote"}),
-        TellOutcome::DirUnknown => json!({"status":"dir_unknown"}),
-        TellOutcome::Failed { code, message } => {
-            json!({"status":"failed","code":code,"message":message})
-        }
-    }
 }

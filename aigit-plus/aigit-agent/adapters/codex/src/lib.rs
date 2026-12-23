@@ -95,6 +95,10 @@ impl Host for Codex {
     fn wake(&self, call: &WakeCall) -> WakeOutcome {
         wake::wake(call)
     }
+
+    fn queue(&self, call: &WakeCall) -> WakeOutcome {
+        wake::queue(call)
+    }
 }
 
 /// Single-source `BeforeTool` hold table maintained right beside [`parse_tool`] (L-12).

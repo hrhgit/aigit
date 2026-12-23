@@ -1,5 +1,5 @@
 //! aigit-multi 的事实提供方接口。
-use crate::{sessions, store};
+use crate::{delivery, sessions, store};
 use aigit_plugin_kit::{Result, err, git::Git};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,10 +25,15 @@ pub fn receive(start: &Path, request: Value) -> Result<Value> {
     let result = match request.op.as_str() {
         "receive" => {
             let sources: Vec<_> = request.sources.into_iter().collect();
-            json!({"merged_sources": store::merge_sources(&git, &sources)?})
+            let state = store::merge_sources(&git, &sources)?;
+            let deliveries = delivery::automatic(&git, start, &state, &request.machine)?;
+            json!({"merged_sources":sources.len(),"deliveries":deliveries})
         }
         "refresh" if !request.machine.is_empty() => {
-            json!({"history_errors": sessions::refresh(&git, start, &request.machine)?})
+            let errors = sessions::refresh(&git, start, &request.machine)?;
+            let deliveries =
+                delivery::automatic(&git, start, &store::read(&git)?, &request.machine)?;
+            json!({"history_errors":errors,"deliveries":deliveries})
         }
         _ => {
             return err(

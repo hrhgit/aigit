@@ -58,17 +58,54 @@ impl WakeAdapter for External {
                 self.id, self.binding.version
             ));
         }
-        let program = match selected_cached(call.dir, &self.id) {
-            Ok(path) => path,
-            Err(why) => return WakeOutcome::Failed(why),
-        };
-        let input = WakeRequest::new(&self.id, call);
-        match process::invoke_typed(&program, "wake", call.dir, &input) {
-            Ok(answer) => classify(&self.id, answer),
-            Err(CallError::NotSent(why)) => WakeOutcome::Failed(why),
-            Err(CallError::Started(why)) => {
-                WakeOutcome::Unconfirmed(format!("未取得 {} 的唤醒回执：{why}", self.id))
-            }
+        deliver(&self.id, "wake", call)
+    }
+}
+
+/// Forward an explicit session address through the locally selected adapter.
+pub fn queue(input: impl std::io::Read) -> serde_json::Value {
+    use serde_json::json;
+    #[derive(serde::Deserialize)]
+    struct Request {
+        version: u32,
+        id: String,
+        session: String,
+        text: String,
+    }
+    let Ok(request) = serde_json::from_reader::<_, Request>(input) else {
+        return json!({"ok":false,"error":"protocol","message":"会话消息格式无效"});
+    };
+    if request.version != CONTRACT_VERSION || request.session.is_empty() || request.text.is_empty()
+    {
+        return json!({"ok":false,"error":"protocol","message":"需要有效的版本、会话号和正文"});
+    }
+    let Ok(dir) = std::env::current_dir() else {
+        return json!({"ok":false,"error":"io","message":"无法取得当前目录"});
+    };
+    let call = WakeCall {
+        session: &request.session,
+        dir: &dir,
+        address: None,
+        text: &request.text,
+    };
+    match deliver(&request.id, "queue", &call) {
+        WakeOutcome::Delivered => json!({"ok": true,"queued":true}),
+        WakeOutcome::Failed(why) => json!({"ok":false,"error":"queue_failed","message":why}),
+        WakeOutcome::Unconfirmed(why) => json!({"ok":false,"error":"uncertain","message":why}),
+    }
+}
+
+fn deliver(id: &str, op: &str, call: &WakeCall) -> WakeOutcome {
+    let program = match selected_cached(call.dir, id) {
+        Ok(path) => path,
+        Err(why) => return WakeOutcome::Failed(why),
+    };
+    let input = WakeRequest::new(id, call);
+    match process::invoke_typed(&program, op, call.dir, &input) {
+        Ok(answer) => classify(id, answer),
+        Err(CallError::NotSent(why)) => WakeOutcome::Failed(why),
+        Err(CallError::Started(why)) => {
+            WakeOutcome::Unconfirmed(format!("未取得 {id} 的 {op} 回执：{why}"))
         }
     }
 }

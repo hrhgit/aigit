@@ -73,6 +73,16 @@ pub fn live(start: &Path) -> Vec<AgentSession> {
     entries(&status["dirs"], |entry| entry["session_ended"].is_null())
 }
 
+/// Shared snapshots may be stale. Look up actual recipients locally.
+pub fn queueable(start: &Path) -> Vec<AgentSession> {
+    let Some((true, reply)) = aigit::json(start, &["agent", "sessions", "--json"]) else {
+        return Vec::new();
+    };
+    entries(&reply["sessions"], |entry| {
+        entry["session_queue"] == true && entry["archived"] != true
+    })
+}
+
 /// A title match outranks a match on addressing or directory metadata.
 pub fn search_rank(entry: &AgentSession, machine: &str, query: Option<&str>) -> Option<u8> {
     let Some(query) = query else {

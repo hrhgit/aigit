@@ -14,6 +14,7 @@ pub(crate) use process::query;
 pub use process::{InvokeError, invoke, invoke_with_reply};
 pub use setup::setup;
 pub(crate) use wake::adapter;
+pub use wake::queue;
 
 use aigit_host_kit::{Bundled, IdKind, Registry, check_program, classify_id};
 use aigit_plugin_kit::git;

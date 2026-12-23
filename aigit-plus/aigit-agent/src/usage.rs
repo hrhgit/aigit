@@ -53,7 +53,7 @@ pub fn text(command: Option<&str>) -> String {
             "aigit-agent hook 已迁入各宿主适配器，请使用宿主包提供的 hook 入口".into()
         }
         Some("host") => {
-            "aigit-agent host setup 或 aigit-agent host hook <宿主名> <登记的绝对路径>，标准输入和输出使用 v1 JSON".into()
+            "aigit-agent host setup、aigit-agent host queue 或 aigit-agent host hook <宿主名> <登记的绝对路径>，标准输入和输出使用 v1 JSON".into()
         }
         Some("hosts") => {
             "aigit-agent hosts [--emit-matchers] [--json]：列出随包宿主或输出其工具匹配表"

@@ -80,7 +80,11 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 | `--to-session session-id` | 该机器上会话号相同的会话 |
 | `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
 
-收件机运行 `aigit message inbox` 时，插件通过统一的 `aigit agent tell` 把待办交给仍然匹配的会话。闲置会话能否被主动唤醒取决于[宿主支持](../plus/agent/wake.md)。没有匹配会话时，消息留在收件箱，不会创建新会话。
+**指定会话时，收件机在同步时自动投递。** 对支持消息排队的宿主，收件机根据本机的会话记录核对仓库、宿主和会话号。Codex 通过 `codex queue --thread <会话号> --message <正文> --resume` 将消息排入原会话，正在处理的回合可以先结束。已登记的旧目录也能匹配。其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
+
+双向通信时，两端都要装支持自动投递的插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。未指定会话的消息仍在运行 `aigit message inbox` 时交给匹配的活跃会话。
+
+`aigit message inbox --json` 可查看 `deliveries[].attempts[]`。投递结果 `queued` 表示宿主接受了排队请求，实际恢复会话和回信取决于宿主。每台收件机按消息号和目标宿主保存本地投递记录，重复同步和查看收件箱时沿用已有结果。投递过程中断、无法确认是否已经排入时标记 `uncertain`，避免重复发起对话。
 
 消息通过现状单和 Git 对象传递。发送命令会在保存后尝试同步，收件箱也会先尝试同步。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
 

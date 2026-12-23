@@ -227,15 +227,20 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn target_session(&self) -> Option<&str> {
+        self.to_session.as_deref().or_else(|| {
+            self.to_agent
+                .as_deref()
+                .and_then(|address| split_address(address).1)
+        })
+    }
+
     /// 会话号只在各自的宿主内有意义。只提供其中一项时，另一项不限。
     pub fn matches(&self, agent: &str, session: Option<&str>) -> bool {
         let address = self.to_agent.as_deref().map(split_address);
-        let target = self
-            .to_session
-            .as_deref()
-            .or_else(|| address.and_then(|(_, id)| id));
         address.is_none_or(|(host, _)| host == agent)
-            && target
+            && self
+                .target_session()
                 .zip(session)
                 .is_none_or(|(id, current)| id == current)
     }

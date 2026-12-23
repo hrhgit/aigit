@@ -161,6 +161,78 @@ fn machines_share_board_values_and_direct_messages() {
 }
 
 #[test]
+fn direct_messages_queue_in_the_original_thread_during_sync_once_each_way() {
+    let mut cluster = Cluster::new("max-direct-queue", &["first", "second"]);
+    let ids = [
+        "019f05d4-7bd4-7612-8e27-487bd87f0e41",
+        "019f05d4-7bd4-7612-8e27-487bd87f0e42",
+    ];
+    for (machine, id) in cluster.machines.iter_mut().zip(ids) {
+        link_plugins(machine);
+        machine.install_origin();
+        for (package, bin) in [
+            ("aigit-agent", "aigit-agent"),
+            ("aigit-host-codex", "aigit-agent-codex"),
+        ] {
+            let binary = aigit_plugin_kit::testing::build_bin(Path::new(MULTI), package, bin);
+            machine.inner.link_bin(binary, bin);
+        }
+        let home = machine.inner.root.join("saved-threads");
+        machine.inner.set_env("CODEX_HOME", home.to_str().unwrap());
+        let old_dir = machine.inner.root.join("former-worktree");
+        machine.config(
+            "aigit-agent.host.codex.historyRoot",
+            old_dir.to_str().unwrap(),
+        );
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let header = serde_json::json!({"type":"session_meta", "payload":{"cwd":old_dir, "id":id}});
+        std::fs::write(home.join("sessions/thread.jsonl"), header.to_string()).unwrap();
+        machine.inner.write_exec(
+            machine.inner.bin_dir.join("codex"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$CODEX_HOME/queued\"\n",
+        );
+        assert_ok(&run(machine, "message", &["setup"]));
+    }
+    for (index, text) in ["ping", "pong"].into_iter().enumerate() {
+        let sender = &cluster.machines[index];
+        let receiver = &cluster.machines[1 - index];
+        let target = ids[1 - index];
+        let address = format!("codex/{target}");
+        let dest = receiver.machine_id();
+        let args = if index == 0 {
+            vec![
+                "send",
+                &dest,
+                text,
+                "--to-agent",
+                "codex",
+                "--to-session",
+                target,
+            ]
+        } else {
+            vec!["send", &dest, text, "--to-agent", &address]
+        };
+        let sent = assert_ok(&run(sender, "message", &args));
+        assert_eq!(sent["sync_after"], Value::Null);
+        receiver.run_once_ok();
+        let log = receiver.inner.root.join("saved-threads/queued");
+        let before = std::fs::read_to_string(&log).expect("sync must deliver before inbox");
+        let args: Vec<_> = before.lines().collect();
+        assert_eq!(&args[..4], &["queue", "--thread", target, "--message"]);
+        assert!(args[4].ends_with(text));
+        assert_eq!(&args[5..], &["--resume"]);
+        receiver.run_once_ok();
+        let inbox = assert_ok(&run(receiver, "message", &["inbox", "--agent", &address]));
+        assert_eq!(
+            inbox["deliveries"][0]["attempts"][0]["outcome"]["status"],
+            "queued"
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap(), before);
+    }
+    cluster.stop_and_assert_clean();
+}
+
+#[test]
 fn message_inbox_uses_the_common_agent_tell_entrypoint() {
     let cluster = Cluster::new("max-message-tell", &["sender", "receiver"]);
     let sender = &cluster.machines[0];

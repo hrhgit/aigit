@@ -306,6 +306,12 @@ pub trait Host {
         false
     }
 
+    /// Queue a direct message to a saved session, including while a turn is busy.
+    /// Hosts that implement this advertise session_queue in their sessions reply.
+    fn queue(&self, _call: &WakeCall) -> WakeOutcome {
+        WakeOutcome::Failed("这个宿主不支持向已有会话排入消息".into())
+    }
+
     /// Whether this adapter can prepare native commands for opening sessions.
     fn can_launch(&self) -> bool {
         false

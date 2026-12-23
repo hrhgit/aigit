@@ -29,6 +29,7 @@ struct SessionRecord {
 pub(super) struct SessionResponse {
     version: u32,
     id: &'static str,
+    session_queue: bool,
     sessions: Vec<SessionRecord>,
 }
 
@@ -39,6 +40,7 @@ pub(super) fn response() -> Result<SessionResponse, String> {
     Ok(SessionResponse {
         version: VERSION,
         id: "codex",
+        session_queue: true,
         sessions: sessions.into_values().collect(),
     })
 }
@@ -56,7 +58,7 @@ fn read_sessions(home: &Path, roots: &[PathBuf]) -> BTreeMap<String, SessionReco
     sessions
 }
 
-fn resolve_home() -> Result<PathBuf, String> {
+pub(super) fn resolve_home() -> Result<PathBuf, String> {
     if let Some(value) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(value));
     }

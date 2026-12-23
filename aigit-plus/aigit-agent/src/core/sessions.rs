@@ -39,7 +39,10 @@ fn collect(cwd: &Path) -> Result<Value> {
         let items = reply["sessions"].as_array().expect("validated host reply");
         for item in items {
             match session_entry(item, id, &roots, extra_roots) {
-                Ok(Some(entry)) => sessions.push(entry),
+                Ok(Some(mut entry)) => {
+                    entry["session_queue"] = json!(reply["session_queue"] == true);
+                    sessions.push(entry);
+                }
                 Ok(None) => {}
                 Err(error) => errors.push(json!({"agent": id, "error": error})),
             }

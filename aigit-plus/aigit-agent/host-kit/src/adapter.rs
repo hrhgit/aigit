@@ -95,10 +95,10 @@ fn hook(
     Ok(code)
 }
 
-fn wake(host: &dyn Host) -> Result<i32, String> {
-    let request: WakeRequest = frame::read_line(&mut io::stdin().lock(), "读取叫醒请求")?;
+fn deliver(host: &dyn Host, queue: bool) -> Result<i32, String> {
+    let request: WakeRequest = frame::read_line(&mut io::stdin().lock(), "读取会话消息请求")?;
     if request.version != CONTRACT_VERSION || request.id != host.name() {
-        return Err("叫醒请求的宿主名或版本不匹配".into());
+        return Err("会话消息请求的宿主名或版本不匹配".into());
     }
     let call = WakeCall {
         session: &request.session,
@@ -106,7 +106,11 @@ fn wake(host: &dyn Host) -> Result<i32, String> {
         address: request.address.as_deref(),
         text: &request.text,
     };
-    let result = host.wake(&call);
+    let result = if queue {
+        host.queue(&call)
+    } else {
+        host.wake(&call)
+    };
     frame::send(
         &mut io::stdout().lock(),
         &WakeResponse::new(host.name(), result),
@@ -180,9 +184,9 @@ pub fn run_with_hook(
                 .map_err(|e| e.to_string())?;
             hook(host, args.get(1).map(String::as_str), &raw, inproc)
         }
-        Some("wake") if args.len() == 1 => wake(host),
+        Some("wake" | "queue") if args.len() == 1 => deliver(host, args[0] == "queue"),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | metadata | sessions | launch",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | metadata | sessions | launch",
             host.name()
         )),
     }
