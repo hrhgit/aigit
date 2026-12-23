@@ -74,12 +74,10 @@ impl LivePruneState {
 
     fn procs(&mut self, repo: &Repo) -> Result<Option<&ProcessTable>> {
         if self.procs.is_none() {
-            let table = if self.request_permission {
-                Some(crate::process::complete_for_manual_cleanup(repo)?)
-            } else {
-                crate::process::read_for_cleanup()?
-            };
-            self.procs = Some(table);
+            self.procs = Some(crate::process::read_for_cleanup(
+                repo,
+                self.request_permission,
+            )?);
         }
         Ok(self.procs.as_ref().and_then(Option::as_ref))
     }
@@ -335,9 +333,15 @@ fn evaluate_worktree(
         )));
     }
     // 条件 2：没有开着的改动、没被 hold 占着、没有进程在里面。
-    if let Some(keep) =
-        check_active_signals(repo, wt, branch, start_norm, live, require_processes, false)?
-    {
+    if let Some(keep) = check_active_signals(
+        repo,
+        wt,
+        branch,
+        start_norm,
+        live,
+        require_processes,
+        !opts.request_permission,
+    )? {
         return Ok(EvalResult::Keep(keep));
     }
     // 条件 3：没有进行中的 git 操作，且工作区干净（含索引暂存与跳过标记检查）。
@@ -384,7 +388,7 @@ fn evaluate_worktree(
     // For a real explicit `--expire now`, defer the process snapshot until the
     // final pre-removal check so an administrator prompt cannot appear for a
     // directory that already failed a later eligibility rule.
-    if opts.dry_run || !opts.request_permission {
+    if opts.dry_run && opts.request_permission {
         if let Some(keep) =
             check_active_signals(repo, wt, branch, start_norm, live, require_processes, true)?
         {

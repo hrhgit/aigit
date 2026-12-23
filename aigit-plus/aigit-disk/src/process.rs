@@ -4,11 +4,29 @@ use crate::{Error, Repo, Result};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::platform::{self, ProcessTable};
 
-/// A missing platform implementation may use the existing time-based policy.
-/// A denied or failed read must stop the caller instead of looking like an
-/// unsupported platform, because that would allow old targets to be removed.
-pub(crate) fn read_for_cleanup() -> Result<Option<ProcessTable>> {
-    match platform::read_process_table() {
+/// 统计、预演和实际清理使用相同的进程来源。
+pub(crate) fn snapshot(repo: &Repo) -> std::result::Result<ProcessTable, platform::ProcessIssue> {
+    #[cfg(debug_assertions)]
+    if let Some(result) = crate::testhook::process_snapshot(repo) {
+        return result;
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = repo;
+    platform::read_process_table()
+}
+
+/// 只在明确要求即时清理且缺少权限时调用平台助手。
+pub(crate) fn read_for_cleanup(
+    repo: &Repo,
+    request_permission: bool,
+) -> Result<Option<ProcessTable>> {
+    match snapshot(repo) {
+        Ok(table) if request_permission && table.skipped > 0 => request_snapshot(repo).map(Some),
+        Err(platform::ProcessIssue::Partial | platform::ProcessIssue::PermissionDenied)
+            if request_permission =>
+        {
+            request_snapshot(repo).map(Some)
+        }
         Ok(table) => Ok(Some(table)),
         Err(issue) => no_table_for_issue(issue),
     }
@@ -22,22 +40,7 @@ fn no_table_for_issue(issue: platform::ProcessIssue) -> Result<Option<ProcessTab
     }
 }
 
-/// Get a complete current-account snapshot, asking the platform helper for temporary access only
-/// when the ordinary snapshot is partial.
-pub(crate) fn complete_for_manual_cleanup(repo: &Repo) -> Result<ProcessTable> {
-    match platform::complete_process_table() {
-        Ok(table) => return Ok(table),
-        Err(issue)
-            if !matches!(
-                issue,
-                platform::ProcessIssue::Partial | platform::ProcessIssue::PermissionDenied
-            ) =>
-        {
-            return Err(Error::new(issue.code(), issue.description()));
-        }
-        Err(_) => {}
-    }
-
+fn request_snapshot(repo: &Repo) -> Result<ProcessTable> {
     let start = repo.common_dir.parent().unwrap_or(&repo.common_dir);
     let mut cmd = aigit::command(start);
     let caller_pid = std::process::id().to_string();

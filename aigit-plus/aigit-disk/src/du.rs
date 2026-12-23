@@ -153,8 +153,7 @@ pub struct DuReport {
 pub fn collect(repo: &Repo) -> Result<DuReport> {
     let cfg = Config::load(repo)?;
     let discover = find::discover_all(repo, &cfg)?;
-    let process_read = platform::read_process_table();
-    let procs = process_read.as_ref().ok();
+    let procs = crate::process::snapshot(repo).ok();
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
     let (held_map, all_measured) = measure_all_caches(&discover)?;
@@ -175,7 +174,7 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
     let evaluated = sweep::evaluate_plan(
         all_measured,
         &cfg,
-        procs,
+        procs.as_ref(),
         &held_map,
         &mut tracker,
         false,
@@ -224,12 +223,7 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
         })
         .collect();
     let procs_skipped = procs.as_ref().map(|p| p.skipped);
-    let notes = build_notes(
-        platform::is_wsl(),
-        cfg.max_size.is_some(),
-        procs_skipped,
-        process_read.is_err(),
-    );
+    let notes = build_notes(platform::is_wsl(), cfg.max_size.is_some(), procs_skipped);
     let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
 
     let json = json!({
@@ -259,12 +253,7 @@ pub fn format_skipped_procs_note(n: usize) -> String {
     format!("进程表有 {n} 个进程的信息未能完整读取")
 }
 
-pub fn build_notes(
-    is_wsl: bool,
-    has_max_size: bool,
-    procs_skipped: Option<usize>,
-    process_table_unavailable: bool,
-) -> Vec<DuNote> {
+pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<DuNote> {
     let mut notes = Vec::new();
     if is_wsl && !has_max_size {
         notes.push(DuNote {
@@ -280,13 +269,12 @@ pub fn build_notes(
             });
         }
         Some(_) => {}
-        None if process_table_unavailable => {
+        None => {
             notes.push(DuNote {
-                text: "当前无法读取完整进程表，清理判断会保留目标".into(),
+                text: "当前无法读取进程表，统计时未将缓存计为可清理".into(),
                 verbose_only: false,
             });
         }
-        None => {}
     }
     notes
 }
@@ -497,24 +485,24 @@ mod tests {
 
     #[test]
     fn notes_report_wsl_without_max_size_and_skipped_procs() {
-        let n1 = build_notes(true, false, Some(12), false);
+        let n1 = build_notes(true, false, Some(12));
         assert_eq!(n1.len(), 2);
         assert!(
             !n1[0].verbose_only && n1[0].text.contains("WSL") && n1[0].text.contains("maxSize")
         );
         assert!(n1[1].verbose_only && n1[1].text.contains("12"));
 
-        let n2 = build_notes(true, true, Some(0), false);
+        let n2 = build_notes(true, true, Some(0));
         assert!(n2.is_empty());
 
-        let n3 = build_notes(false, false, None, true);
+        let n3 = build_notes(false, false, None);
         assert_eq!(n3.len(), 1);
         assert!(!n3[0].verbose_only && n3[0].text.contains("进程表"));
     }
 
     #[test]
     fn render_hides_skipped_procs_by_default_and_shows_when_verbose() {
-        let notes = build_notes(true, false, Some(41), false);
+        let notes = build_notes(true, false, Some(41));
         let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
         let report = DuReport {
             json: json!({

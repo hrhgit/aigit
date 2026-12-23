@@ -29,7 +29,11 @@ pub fn process_snapshot(repo: &TestRepo, pids: &[u32], skipped: usize) {
     if !pids.is_empty() {
         let table = platform::read_process_table().unwrap();
         for pid in pids {
-            let p = table.procs.iter().find(|p| p.pid == *pid).expect("测试子进程应可见");
+            let p = table
+                .procs
+                .iter()
+                .find(|p| p.pid == *pid)
+                .expect("测试子进程应可见");
             procs.push(p.clone());
         }
     }

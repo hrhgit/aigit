@@ -188,6 +188,7 @@ fn invalid_config_fails_with_config_error_code() {
 #[test]
 fn du_hides_skipped_procs_note_by_default_and_keeps_it_in_verbose_and_json() {
     let lab = Lab::new("du-verbose");
+    common::process_snapshot(&lab, &[], 3);
     let plain = lab.disk(&["du"]);
     assert_eq!(plain.code, 0, "{} {}", plain.out, plain.err);
     assert!(
@@ -201,6 +202,9 @@ fn du_hides_skipped_procs_note_by_default_and_keeps_it_in_verbose_and_json() {
     let json_res = lab.disk(&["du", "--json"]);
     assert_eq!(json_res.code, 0, "{} {}", json_res.out, json_res.err);
     assert!(json_res.json["notes"].is_array(), "{}", json_res.out);
+    if cfg!(debug_assertions) && platform::supports_process_table() {
+        assert_eq!(json_res.json["skipped_procs"], 3);
+    }
     if let Some(n) = json_res.json["skipped_procs"].as_u64()
         && n > 0
     {

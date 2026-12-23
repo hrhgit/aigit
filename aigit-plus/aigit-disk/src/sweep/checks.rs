@@ -43,13 +43,27 @@ impl LiveChecks {
         need_fresh: bool,
         request_permission: bool,
     ) -> Result<(Option<&ProcessTable>, &HashSet<u32>)> {
-        let is_fresh = self.procs.as_ref().is_some_and(|(_, s)| *s == self.seq);
-        if self.procs.is_none() || (need_fresh && !is_fresh) {
-            let table = if request_permission {
-                Some(crate::process::complete_for_manual_cleanup(repo)?)
-            } else {
-                crate::process::read_for_cleanup()?
-            };
+        self.ensure_procs_with(need_fresh, request_permission, || {
+            crate::process::read_for_cleanup(repo, request_permission)
+        })
+    }
+
+    fn ensure_procs_with<F>(
+        &mut self,
+        need_fresh: bool,
+        request_permission: bool,
+        fetch: F,
+    ) -> Result<(Option<&ProcessTable>, &HashSet<u32>)>
+    where
+        F: FnOnce() -> Result<Option<ProcessTable>>,
+    {
+        // 范围外的预演可能只读到了部分记录，不能代替后续目标的完整检查。
+        let reusable = self.procs.as_ref().is_some_and(|(table, seq)| {
+            (!need_fresh || *seq == self.seq)
+                && (!request_permission || table.as_ref().is_some_and(|t| t.skipped == 0))
+        });
+        if !reusable {
+            let table = fetch()?;
             self.ignored = table
                 .as_ref()
                 .map(|t| inuse::ancestor_pids(t, std::process::id()))
@@ -60,30 +74,6 @@ impl LiveChecks {
             self.procs.as_ref().and_then(|(t, _)| t.as_ref()),
             &self.ignored,
         ))
-    }
-
-    #[cfg(test)]
-    fn ensure_procs_with<F>(
-        &mut self,
-        need_fresh: bool,
-        fetch: F,
-    ) -> (Option<&ProcessTable>, &HashSet<u32>)
-    where
-        F: FnOnce() -> Option<ProcessTable>,
-    {
-        let is_fresh = self.procs.as_ref().is_some_and(|(_, s)| *s == self.seq);
-        if self.procs.is_none() || (need_fresh && !is_fresh) {
-            let table = fetch();
-            self.ignored = table
-                .as_ref()
-                .map(|t| inuse::ancestor_pids(t, std::process::id()))
-                .unwrap_or_default();
-            self.procs = Some((table, self.seq));
-        }
-        (
-            self.procs.as_ref().and_then(|(t, _)| t.as_ref()),
-            &self.ignored,
-        )
     }
 
     pub(super) fn held_for(&mut self, wt: &Path, need_fresh: bool) -> Result<bool> {
@@ -124,10 +114,11 @@ mod tests {
         let (mut proc_calls, mut held_calls) = (0usize, 0usize);
         let (wt1, wt2) = (Path::new("/tmp/wt-live-1"), Path::new("/tmp/wt-live-2"));
         let check = |c: &mut LiveChecks, wt: &Path, fresh: bool, pc: &mut usize, hc: &mut usize| {
-            let _ = c.ensure_procs_with(fresh, || {
+            c.ensure_procs_with(fresh, false, || {
                 *pc += 1;
-                empty_procs()
-            });
+                Ok(empty_procs())
+            })
+            .unwrap();
             assert!(
                 !c.held_for_with(wt, fresh, |_| {
                     *hc += 1;
