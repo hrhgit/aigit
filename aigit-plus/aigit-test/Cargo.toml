@@ -19,8 +19,5 @@ serde_json.workspace = true
 aigit-plugin-kit = { path = "../aigit-plugin-kit", features = ["sqlite"] }
 aigit-graph = { path = "../aigit-graph" }
 
-[dev-dependencies]
-proptest = "1"
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

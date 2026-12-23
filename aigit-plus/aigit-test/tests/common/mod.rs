@@ -442,22 +442,6 @@ impl Lab {
     }
 }
 
-/// Proptest configuration scaled by test tier (`AIGIT_TEST_LONG=1` / `PROPTEST_CASES`).
-pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
-    let mut c = proptest::test_runner::Config {
-        failure_persistence: None,
-        ..proptest::test_runner::Config::default()
-    };
-    if std::env::var_os("PROPTEST_CASES").is_none() {
-        c.cases = if expensive() {
-            long_cases
-        } else {
-            default_cases
-        };
-    }
-    c
-}
-
 /// Exit code `aigit test run` should return for its JSON report:
 /// 0 passed, 1 failed, 2 not tested (skipped or every failing unit timed out).
 pub fn expected_run_code(r: &Value) -> i32 {

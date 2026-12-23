@@ -1,7 +1,7 @@
 //! 用真的 `aigit` 和 `aigit-crosscheck` 在临时仓库里跑场景。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, TestRepo, expensive};
+pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, TestRepo};
 use serde_json::Value;
 use std::fs;
 use std::ops::Deref;
@@ -224,22 +224,6 @@ pub fn next_second() {
     while now_sec() == start {
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// Proptest configuration scaled by test tier (`AIGIT_TEST_LONG=1` / `PROPTEST_CASES`).
-pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
-    let mut c = proptest::test_runner::Config {
-        failure_persistence: None,
-        ..proptest::test_runner::Config::default()
-    };
-    if std::env::var_os("PROPTEST_CASES").is_none() {
-        c.cases = if expensive() {
-            long_cases
-        } else {
-            default_cases
-        };
-    }
-    c
 }
 
 #[cfg(unix)]

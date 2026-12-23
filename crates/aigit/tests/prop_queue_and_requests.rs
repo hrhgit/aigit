@@ -5,13 +5,75 @@ mod common;
 
 use common::{Lab, MAIN};
 use proptest::prelude::*;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
 struct Job {
     line: usize,
     cancel_before_run: bool,
+}
+
+// B09：固定覆盖所有协议拒绝分支，再核对省略协议号与按内容幂等。
+#[test]
+fn b09_protocol_validation_and_content_idempotency() {
+    let lab = Lab::new("b09");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "payload");
+    let ver = lab.quiet(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ch = lab.change(&w);
+    let before_events = lab.events().len();
+
+    for (protocol, expected_error) in [
+        (json!(0), "protocol"),
+        (json!(-1), "protocol"),
+        (json!(1), "protocol"),
+        (json!(3), "protocol"),
+        (json!(999_999_999_999_999i64), "protocol"),
+        (json!("2"), "usage"),
+    ] {
+        let bad = lab.raw_request(json!({
+            "protocol": protocol,
+            "op": "enqueue",
+            "change": ch,
+            "version": ver,
+        }));
+        assert_ne!(bad.code, 0, "{}", bad.json);
+        assert_eq!(bad.json["error"], expected_error, "{}", bad.json);
+        assert_eq!(bad.json["protocol"].as_i64(), Some(2), "{}", bad.json);
+        assert_eq!(lab.events().len(), before_events);
+        assert!(lab.entries().is_empty());
+    }
+
+    let omitted = lab.raw_request(json!({"op": "enqueue", "change": ch, "version": ver}));
+    assert_ne!(omitted.code, 0);
+    assert_eq!(omitted.json["error"], "protocol", "{}", omitted.json);
+    assert_eq!(
+        omitted.json["protocol"].as_i64(),
+        Some(2),
+        "{}",
+        omitted.json
+    );
+    assert_eq!(lab.events().len(), before_events);
+    assert!(lab.entries().is_empty());
+
+    let request = || {
+        lab.request(json!({
+            "op": "enqueue",
+            "change": ch,
+            "version": ver,
+            "message": "m1",
+        }))
+    };
+    let first = request();
+    let replay = request();
+    assert_eq!(first.code, 0, "{} {}", first.out, first.err);
+    assert_eq!(replay.code, 0, "{} {}", replay.out, replay.err);
+    assert_eq!(replay.json, first.json);
+    assert_eq!(lab.entries().len(), 1);
 }
 
 fn arb_job() -> impl Strategy<Value = Job> {
@@ -171,72 +233,6 @@ proptest! {
         });
 
         check_drained_queue(&lab, &tracked)?;
-    }
-
-    // B09：请求的格式版本（只认第 2 版）与按内容幂等（commands.md“请求的格式有版本号”“拒绝之前什么都不做”）：
-    // 协议号不是 2 或不是整数、带了去掉的 request_id 时拒绝且什么都不做，回答里带着 protocol: 2；
-    // 同一个版本重复 enqueue 只排一次、回答一致。
-    #[test]
-    fn b09_protocol_validation_and_content_idempotency(
-        bad_proto in prop_oneof![
-            Just(json!(0)),
-            Just(json!(-1)),
-            Just(json!(1)),
-            Just(json!(3)),
-            Just(json!(999_999_999_999_999i64)),
-            Just(json!("2")),
-        ],
-        replays in 2usize..=4,
-    ) {
-        let lab = Lab::new("prop-b09");
-        let w = lab.connect("w1");
-        lab.set_line(&w, "f.txt", 2, "payload");
-        let ver = lab.quiet(&w, &["publish"])["published"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let ch = lab.change(&w);
-
-        let before_events = lab.events().len();
-        let bad = lab.raw_request(json!({
-            "protocol": bad_proto,
-            "op": "enqueue",
-            "change": ch,
-            "version": ver,
-        }));
-        prop_assert_ne!(bad.code, 0);
-        let want = if bad_proto.is_string() { "usage" } else { "protocol" };
-        prop_assert_eq!(&bad.json["error"], want, "{}", bad.json);
-        prop_assert_eq!(bad.json["protocol"].as_i64(), Some(2), "{}", bad.json);
-        prop_assert_eq!(lab.events().len(), before_events);
-        prop_assert!(lab.entries().is_empty());
-
-        let omitted = lab.raw_request(json!({
-            "op": "enqueue",
-            "change": ch,
-            "version": ver,
-        }));
-        prop_assert_ne!(omitted.code, 0);
-        prop_assert_eq!(&omitted.json["error"], "protocol", "{}", omitted.json);
-        prop_assert_eq!(omitted.json["protocol"].as_i64(), Some(2), "{}", omitted.json);
-        prop_assert_eq!(lab.events().len(), before_events);
-        prop_assert!(lab.entries().is_empty());
-
-        let mut first_answer: Option<Value> = None;
-        for _ in 0..replays {
-            let r = lab.request(json!({
-                "op": "enqueue",
-                "change": ch,
-                "version": ver,
-                "message": "m1",
-            }));
-            prop_assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-            match &first_answer {
-                None => first_answer = Some(r.json),
-                Some(prev) => prop_assert_eq!(&r.json, prev),
-            }
-        }
-        prop_assert_eq!(lab.entries().len(), 1);
     }
 
     // B10：撤回和退回（merge.md“撤回一次落地”“退回到某个提交”）：

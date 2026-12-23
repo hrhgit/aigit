@@ -253,3 +253,63 @@ fn render_run_text(r: &RunReport) -> String {
     }
     lines.join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::run_exit_code;
+    use aigit_test::engine::{RunReport, UnitSummary};
+
+    fn report(skipped: bool, passed: bool, units: &[(&str, bool)]) -> RunReport {
+        RunReport {
+            ok: true,
+            skipped,
+            notice: None,
+            shared: None,
+            commit: None,
+            passed,
+            units: units
+                .iter()
+                .map(|(state, timed_out)| UnitSummary {
+                    block: "test".into(),
+                    state: (*state).into(),
+                    cached: false,
+                    timed_out: *timed_out,
+                    culprit: None,
+                    failed_tests: Vec::new(),
+                    report_error: None,
+                    unverified: false,
+                })
+                .collect(),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn run_exit_code_covers_report_outcomes() {
+        let cases = [
+            (report(true, false, &[]), 2, "skipped"),
+            (report(false, true, &[]), 0, "passed"),
+            (report(false, false, &[]), 1, "failed without unit details"),
+            (
+                report(false, false, &[("timeout", true)]),
+                2,
+                "timeout only",
+            ),
+            (
+                report(false, false, &[("timeout", true), ("timeout", true)]),
+                2,
+                "all failed units timed out",
+            ),
+            (
+                report(false, false, &[("timeout", true), ("fail", false)]),
+                1,
+                "real failure beside timeout",
+            ),
+            (report(false, false, &[("fail", false)]), 1, "real failure"),
+        ];
+
+        for (input, expected, case) in cases {
+            assert_eq!(run_exit_code(&input), expected, "{case}");
+        }
+    }
+}

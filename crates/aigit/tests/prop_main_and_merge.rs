@@ -131,40 +131,6 @@ proptest! {
         prop_assert_eq!(reported, on_line);
     }
 
-    // B02：提交说明里的 Aigit-* 行只认最后一个段落（storage.md：落地提交“末尾写着它来自哪个版本”），
-    // 正文前面段落里的同样字样不是落地说明行：这个提交照常进主干，不算落地（来源：215fc81）。
-    #[test]
-    fn b02_non_trailer_aigit_lines_ignored(
-        prefix in "[a-zA-Z0-9][a-zA-Z0-9 ]{0,11}",
-        tail in "[a-zA-Z0-9][a-zA-Z0-9 ]{0,11}",
-    ) {
-        let lab = Lab::new("prop-b02");
-        let w = lab.connect("w1");
-        lab.set_line(&w, "f.txt", 2, "edit");
-        let ver = lab.quiet(&w, &["publish"])["published"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let ch = lab.change(&w);
-
-        // 在 main 分支提交说明的非末尾段落里写上真实存在的改动号和版本号。
-        let repo = lab.repo();
-        lab.write(&repo, "g.txt", &format!("{prefix}\n{tail}\n"));
-        lab.git(&repo, &["add", "g.txt"]);
-        let msg = format!("{prefix}\n\nAigit-Change: {ch}\nAigit-Version: {ver}\n\nfooter: {tail}");
-        lab.git(&repo, &["commit", "-q", "-m", &msg]);
-        let commit = lab.git(&repo, &["rev-parse", "HEAD"]);
-
-        let show = lab.ok(&repo, &["show", &ch]);
-        // 这个提交不是落地提交：不按 landing_outside 拒收，照常进主干。
-        let on_main = lab.git_code(&repo, &["merge-base", "--is-ancestor", &commit, MAIN]).0;
-        prop_assert_eq!(on_main, 0, "a commit without Aigit-* trailers must reach main");
-        prop_assert!(
-            show["landed"].as_array().unwrap().is_empty(),
-            "non-trailer Aigit-* lines must not count as landed: {show}"
-        );
-    }
-
     // B03：合并基础的例外（merge.md“合并只有一条规则”）：同一改动较早的一版已落地、这一版的基线
     // 不含那次落地时，基础是“这一版的基线加上已落地的那一版”。先落一部分、接着改（含跟上主干后
     // 在别人改过的文件上接着改）不和自己冲突，二次落地后主干保留三方的修改（来源：904bcdc）。

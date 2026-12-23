@@ -501,7 +501,14 @@ fn non_trailer_aigit_lines_in_plain_commit_are_ignored() {
     lab.git(&repo, &["add", "g.txt"]);
     let msg = format!("subject\n\nAigit-Change: {ch}\nAigit-Version: {ver}\n\nfooter: plain");
     lab.git(&repo, &["commit", "-q", "-m", &msg]);
+    let commit = lab.git(&repo, &["rev-parse", "HEAD"]);
     let show = lab.ok(&repo, &["show", &ch]);
+    assert_eq!(
+        lab.git_code(&repo, &["merge-base", "--is-ancestor", &commit, MAIN])
+            .0,
+        0,
+        "plain commit without trailer metadata must remain on main"
+    );
     assert!(
         show["landed"].as_array().unwrap().is_empty(),
         "non-trailer Aigit-* lines must not count as landed: {show}"
