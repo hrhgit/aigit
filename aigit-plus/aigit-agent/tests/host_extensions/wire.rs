@@ -110,7 +110,7 @@ impl<'a> Host<'a> {
         tell(
             self.scene,
             self.dir,
-            &["--key", key, "--text", text, "--todo"],
+            &["--key", key, "--text", text, "--todo", "--to-responsible"],
         );
     }
 

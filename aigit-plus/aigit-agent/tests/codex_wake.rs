@@ -268,6 +268,7 @@ fn idle_codex_tell_todo_wakes_with_inferred_codex_home_and_marks_said() {
             "--key",
             "test-fail",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：主干坏了，请修",
         ],
@@ -319,7 +320,14 @@ fn missing_or_unlocked_lock_file_skips_codex_and_keeps_word() {
         &scene,
         &fake,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：会话不在"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：会话不在",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(told["ok"], true, "{told}");
@@ -342,7 +350,14 @@ fn missing_or_unlocked_lock_file_skips_codex_and_keeps_word() {
         &scene,
         &fake,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：锁没被占"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：锁没被占",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(
@@ -383,7 +398,14 @@ fn nonzero_codex_exit_records_stderr_reason_and_keeps_word() {
         &scene,
         &fake,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：队列报错"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：队列报错",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(told["ok"], true, "{told}");
@@ -423,7 +445,14 @@ fn app_server_socket_adds_remote_unix_flag() {
         &scene,
         &fake,
         "a",
-        &["--key", "k0", "--todo", "--text", "aigit-test：坏 socket"],
+        &[
+            "--key",
+            "k0",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：坏 socket",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     let stale_calls = fake.calls();
@@ -454,7 +483,14 @@ fn app_server_socket_adds_remote_unix_flag() {
             &scene,
             &fake,
             "a",
-            &["--key", "k1", "--todo", "--text", "aigit-test：走 daemon"],
+            &[
+                "--key",
+                "k1",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "aigit-test：走 daemon",
+            ],
         );
         assert_eq!(code, 0, "{told}");
 
@@ -502,7 +538,14 @@ fn busy_codex_session_does_not_wake() {
         &scene,
         &fake,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：忙时来了"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：忙时来了",
+        ],
     );
     assert!(fake.calls().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -515,7 +558,14 @@ fn busy_codex_session_does_not_wake() {
         &scene,
         &fake,
         "a",
-        &["--key", "k2", "--todo", "--text", "aigit-test：续行中"],
+        &[
+            "--key",
+            "k2",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：续行中",
+        ],
     );
     assert!(fake.calls().is_empty());
 
@@ -527,7 +577,14 @@ fn busy_codex_session_does_not_wake() {
         &scene,
         &fake,
         "a",
-        &["--key", "k3", "--todo", "--text", "aigit-test：后台还在跑"],
+        &[
+            "--key",
+            "k3",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：后台还在跑",
+        ],
     );
     assert!(fake.calls().is_empty());
     assert!(scene.agent_status("a")["woken"].is_null());
@@ -551,7 +608,14 @@ fn busy_codex_session_does_not_wake() {
         &scene,
         &fake,
         "a",
-        &["--key", "k4", "--todo", "--text", "aigit-test：刚被打断"],
+        &[
+            "--key",
+            "k4",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：刚被打断",
+        ],
     );
     assert!(fake.calls().is_empty());
     assert!(scene.agent_status("a")["woken"].is_null());
@@ -572,7 +636,14 @@ fn ephemeral_or_missing_sessions_transcript_refuses_wake_without_home_fallback()
         &scene,
         &fake,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：临时会话"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：临时会话",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(

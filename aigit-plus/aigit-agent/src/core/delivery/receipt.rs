@@ -137,8 +137,8 @@ pub(super) fn fingerprint(note: &Note) -> u64 {
     // commit or recipient. Ignore transient delivery bookkeeping itself.
     h.update(&note.since.to_be_bytes());
     match &note.to {
-        super::note::RecipientSpec::Accessor => {
-            h.update(b"accessor");
+        super::note::RecipientSpec::Shared => {
+            h.update(b"shared");
         }
         super::note::RecipientSpec::Ids { ids } => {
             h.update(b"ids");
@@ -189,10 +189,6 @@ impl Note {
 
     /// Single delivery-settlement path shared by direct native delivery, merged
     /// peer delivery, and confirmed external write receipts.
-    #[cfg(test)]
-    pub(super) fn apply_delivered(&mut self, mentioned: &[String], whole: bool, at: u64) {
-        self.apply_delivered_for(mentioned, whole, at, None);
-    }
 
     fn apply_delivered_for(
         &mut self,
@@ -202,6 +198,9 @@ impl Note {
         recipient: Option<&str>,
     ) {
         self.invalidate_inflight();
+        if let Some(id) = recipient {
+            self.before_model.remove(id);
+        }
         if whole && let Some(agent) = recipient {
             self.mark_read_by(agent);
         }

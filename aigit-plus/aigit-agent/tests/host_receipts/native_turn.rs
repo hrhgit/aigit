@@ -24,7 +24,14 @@ fn setup_broken_stop(host: &str, label: &str) -> (Scene, Value, usize) {
     tell(
         &scene,
         "a",
-        &["--key", "t", "--todo", "--text", "retry-stop"],
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "retry-stop",
+        ],
     );
     let payload = stop_payload(&scene, "a", "sa");
 
@@ -123,7 +130,14 @@ fn broken_agy_stop_and_pre_invocation_stdout_retry_without_double_landing() {
     tell(
         &scene,
         "a",
-        &["--key", "t", "--todo", "--text", "retry-agy-stop"],
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "retry-agy-stop",
+        ],
     );
     let stop = json!({
         "hookEventName": "Stop",
@@ -197,7 +211,14 @@ fn same_session_id_on_agy_and_dsh_keeps_late_receipts_in_their_directories() {
     tell(
         &scene,
         "a",
-        &["--key", "shared", "--todo", "--text", "agy only"],
+        &[
+            "--key",
+            "shared",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "agy only",
+        ],
     );
     dsh.send("shared", "dsh only");
     let stop = json!({

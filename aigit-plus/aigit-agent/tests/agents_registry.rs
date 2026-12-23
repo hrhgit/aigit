@@ -54,11 +54,11 @@ fn forget_agent_removes_registry_data_but_preserves_history_and_addresses() {
     st.register_agent("c", Some("p"), false, false, 20);
     st.wrote("p", &["a.rs".into()]);
     st.note_seen("p", "h1", &["a.rs".into()]);
-    st.set_last_files("p", vec!["a.rs".into()]);
     st.session.agent_heads.insert("p".into(), "h1".into());
     st.queue_unattached_note("p", "note for p".into());
     st.put(
         aigit_agent::core::delivery::note::Note::new(
+            aigit_agent::core::delivery::note::RecipientSpec::one("p"),
             aigit_agent::core::delivery::note::TELL,
             "t1",
             true,
@@ -76,14 +76,13 @@ fn forget_agent_removes_registry_data_but_preserves_history_and_addresses() {
         Some("p")
     );
     assert!(!st.session.seen.contains_key("p"));
-    assert!(!st.session.last_files.contains_key("p"));
     assert!(!st.session.agent_heads.contains_key("p"));
     let t1 = st
         .note(aigit_agent::core::delivery::note::TELL, "t1")
         .unwrap();
     assert_eq!(
         t1.to,
-        aigit_agent::core::delivery::note::RecipientSpec::Accessor
+        aigit_agent::core::delivery::note::RecipientSpec::one("p")
     );
     assert!(
         st.inbox

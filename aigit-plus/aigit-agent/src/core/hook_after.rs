@@ -187,7 +187,7 @@ pub(super) fn after_tool(
         &reads,
         &step.files,
     );
-    state.set_last_files(&agent, step.files);
+
     Ok(reply)
 }
 

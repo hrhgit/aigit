@@ -47,7 +47,14 @@ fn wake_io_releases_directory_lock_for_concurrent_tell() {
             tell_cmd(
                 scene_ref,
                 "a",
-                &["--key", "k-wake", "--todo", "--text", "slow wake"],
+                &[
+                    "--key",
+                    "k-wake",
+                    "--todo",
+                    "--to-responsible",
+                    "--text",
+                    "slow wake",
+                ],
             )
         });
         arrived_rx
@@ -63,6 +70,7 @@ fn wake_io_releases_directory_lock_for_concurrent_tell() {
                 "k-concurrent",
                 "--path",
                 "f.txt",
+                "--to-responsible",
                 "--text",
                 "note while waking",
             ],
@@ -127,6 +135,7 @@ fn inflight_wake_window_dedups_concurrent_hook_and_clears_on_failure() {
                     "--todo",
                     "--path",
                     "f.txt",
+                    "--to-responsible",
                     "--text",
                     "inflight-msg",
                 ],
@@ -188,7 +197,14 @@ fn session_switch_during_wake_does_not_swallow_new_session_todo() {
             tell_cmd(
                 scene_ref,
                 "a",
-                &["--key", "shared-k", "--todo", "--text", "same text"],
+                &[
+                    "--key",
+                    "shared-k",
+                    "--todo",
+                    "--to-responsible",
+                    "--text",
+                    "same text",
+                ],
             )
         });
         arrived_rx
@@ -229,7 +245,14 @@ fn tell_still_succeeds_when_wake_lock_fails() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "must save despite wake"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "must save despite wake",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(told["ok"], true, "{told}");
@@ -280,7 +303,14 @@ fn concurrent_todo_during_failed_wake_triggers_recheck_via_wake_dirty() {
             tell_cmd(
                 scene_ref,
                 "a",
-                &["--key", "k1", "--todo", "--text", "todo-one"],
+                &[
+                    "--key",
+                    "k1",
+                    "--todo",
+                    "--to-responsible",
+                    "--text",
+                    "todo-one",
+                ],
             )
         });
         first_arrived_rx
@@ -290,7 +320,14 @@ fn concurrent_todo_during_failed_wake_triggers_recheck_via_wake_dirty() {
         let (c2, t2) = tell_cmd(
             scene_ref,
             "a",
-            &["--key", "k2", "--todo", "--text", "todo-two"],
+            &[
+                "--key",
+                "k2",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "todo-two",
+            ],
         );
         assert_eq!(c2, 0, "{t2}");
         assert_eq!(scene_ref.state("a")["inbox"]["wake_dirty"], true);

@@ -49,6 +49,7 @@ fn reading_an_attached_file_delivers_the_note_and_marks_it_read() {
     let mut state = DirState::fresh("/w");
     state.put(
         Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
             TELL,
             "read-note",
             false,
@@ -91,6 +92,7 @@ fn reading_an_attached_file_delivers_the_note_and_marks_it_read() {
 fn any_attached_file_delivers_the_whole_note_once() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "batch-note",
         false,
@@ -131,6 +133,7 @@ fn any_attached_file_delivers_the_whole_note_once() {
 fn read_notification_is_limited_to_its_address_and_marked_read() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "addressed-note",
         false,
@@ -195,6 +198,7 @@ fn read_notification_is_limited_to_its_address_and_marked_read() {
 fn visitor_delivery_uses_the_address_without_consuming_the_note() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "visitor-note",
         false,
@@ -244,6 +248,7 @@ fn visitor_delivery_uses_the_address_without_consuming_the_note() {
 fn reading_clears_only_notes_marked_for_silent_read_clearing() {
     let mut state = DirState::fresh("/w");
     let mut note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "caught-up-test",
         false,

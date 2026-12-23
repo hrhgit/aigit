@@ -26,8 +26,7 @@ pub(super) fn matching_untold_paths(note: &Note, changed: &[String]) -> Vec<Stri
         .iter()
         .filter(|target| {
             changed.iter().any(|f| path_matches(f, target))
-                && ((note.has_explicit_recipients() && !note.read_clears)
-                    || !note.told.contains(target))
+                && ((note.peer.is_none() && !note.read_clears) || !note.told.contains(target))
         })
         .cloned()
         .collect()
@@ -74,7 +73,7 @@ pub(super) fn collect_due_mentioned(note: &Note) -> Vec<String> {
 /// without inheriting in-flight leases (`pending`/`waking_until`) or spilling
 /// triggers onto unrelated paths.
 pub(super) fn inherit_replaced_triggers(note: &mut Note, old: &Note) {
-    if old.finished() {
+    if old.finished() || old.to != note.to {
         return;
     }
     note.due = keep_in(&old.due, &note.paths);
@@ -84,7 +83,7 @@ pub(super) fn inherit_replaced_triggers(note: &mut Note, old: &Note) {
     {
         note.set_due_tree(Some(tree.to_string()));
     }
-    if note.todo && old.due_next_turn {
+    if old.due_next_turn {
         note.due_next_turn = true;
     }
 }
@@ -118,10 +117,9 @@ pub(super) fn add_note(
     message.add(note.todo, note.from == TELL, &text)
 }
 
-/// Pick undelivered todos owned by `mine` that are deliverable and whose
-/// premise allows delivery at `at`, rendering them into one message. Shared by
-/// turn-end handover (`waking = false`) and idle wake (`waking = true`).
-pub(super) fn pick_todos(
+/// At turn end include addressed reminders alongside todos. Only todos can
+/// wake an idle session. Shared notes and file diffs require actual access.
+pub(super) fn pick_handover(
     state: &DirState,
     mine: impl Fn(&Note) -> bool,
     wait: Wait,
@@ -131,13 +129,19 @@ pub(super) fn pick_todos(
     let mut picked = Vec::new();
     let mut message = Message::default();
     for (i, w) in state.inbox.notes.iter().enumerate() {
-        if (waking && w.wake_unconfirmed) || !w.todo || !is_deliverable(state, w, at) || !mine(w) {
+        if !w.has_explicit_recipients()
+            || (waking && w.wake_unconfirmed)
+            || (!w.todo && (waking || w.peer.is_some() || w.read_clears || w.once))
+            || !is_deliverable(state, w, at)
+            || !mine(w)
+        {
             continue;
         }
         let PremiseDelivery::Ready(suffix) = check_premise(state, w, || wait, at) else {
             continue;
         };
-        if !add_note(&mut message, w, &[], suffix) {
+        let paths = if w.todo { &[][..] } else { &w.paths };
+        if !add_note(&mut message, w, paths, suffix) {
             break;
         }
         picked.push(i);

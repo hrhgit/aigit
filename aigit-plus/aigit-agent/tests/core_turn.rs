@@ -135,6 +135,8 @@ fn session_start_reminds_to_commit_and_hands_over_nothing() {
             "--key",
             "k",
             "--todo",
+            "--to",
+            "s2",
             "--text",
             "aigit-test：主干坏了",
         ],
@@ -157,6 +159,8 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
             "--key",
             "t",
             "--todo",
+            "--to",
+            "s2",
             "--text",
             "aigit-test：主干坏了",
         ],
@@ -435,7 +439,9 @@ fn stale_stop_after_pause_does_not_overwrite_new_session() {
         tell(
             scene_ref,
             "a",
-            &["--key", "s2-todo", "--todo", "--text", "for s2"],
+            &[
+                "--key", "s2-todo", "--todo", "--to", "s2", "--text", "for s2",
+            ],
         );
         let mut pre_bg = base(&scene_ref.dir("a"), "s2", "PreToolUse");
         pre_bg["tool_name"] = serde_json::json!("Bash");

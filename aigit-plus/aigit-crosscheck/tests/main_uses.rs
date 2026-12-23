@@ -60,7 +60,7 @@ fn deleter_in_flight_is_told_to_fix_main_use() {
     assert!(log.contains(&format!("cwd={}", a_key.display())), "{log}");
     assert!(
         log.contains(
-            "args=tell --key aigit-crosscheck:todo:src/lib.rs --todo --paths-from - --text"
+            "args=tell --key aigit-crosscheck:todo:src/lib.rs --to-responsible --todo --paths-from - --text"
         ) && log.contains("stdin=src/lib.rs,"),
         "{log}"
     );
@@ -202,7 +202,7 @@ fn main_doc_mention_does_not_hide_main_code_use() {
     let a_key = a.canonicalize().unwrap();
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/lib.rs --todo --paths-from -",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/lib.rs --to-responsible --todo --paths-from -",
             a_key.display()
         )) && log.contains("stdin=src/lib.rs,"),
         "主干文档提及不能吞掉删名方的 --todo：{log}"

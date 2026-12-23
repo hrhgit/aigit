@@ -1,4 +1,4 @@
-//! Per-agent file context (`seen`, `writers`, `last_files`) with bounded LRU eviction.
+//! Per-agent file context (`seen`, `writers`) with bounded LRU eviction.
 
 use super::state::DirState;
 use std::collections::BTreeMap;
@@ -83,16 +83,6 @@ impl DirState {
         }
         if dirty {
             self.session.seen_dirty = true;
-        }
-    }
-
-    /// Record the files `agent`'s most recent tool call changed (or clear its
-    /// entry when the call changed nothing) for one-step-late delivery.
-    pub fn set_last_files(&mut self, agent: &str, files: Vec<String>) {
-        if files.is_empty() {
-            self.session.last_files.remove(agent);
-        } else {
-            self.session.last_files.insert(agent.to_string(), files);
         }
     }
 

@@ -30,7 +30,14 @@ echo "$$ $!" >> "$CODEX_HOME/queue.pids"
 wait
 "#,
     );
-    let args = ["--key", "pending", "--todo", "--text", "queue-timeout"];
+    let args = [
+        "--key",
+        "pending",
+        "--todo",
+        "--to-responsible",
+        "--text",
+        "queue-timeout",
+    ];
     let (code, told) = tell_with_fake_codex(&scene, &fake, "a", &args);
     assert_eq!(code, 0, "{told}");
     let pid_file = home.join("queue.pids");

@@ -431,7 +431,7 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
     } else {
         record_agent_head(state, &agent, call.place.head_fast().as_deref());
     }
-    state.session.last_files.clear();
+
     let session = call.event.session.clone().unwrap_or_default();
     let recipient = recipient_of(call.event);
     if state.session.reminded.as_deref() == Some(session.as_str()) {

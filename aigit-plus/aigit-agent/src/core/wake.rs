@@ -469,7 +469,17 @@ mod tests {
             confirmed: true,
         };
         st.session.hook_seq = 10;
-        st.put(Note::new(TELL, "k", true, vec![], "do it".into()), false);
+        st.put(
+            Note::new(
+                crate::core::delivery::note::RecipientSpec::one("s2"),
+                TELL,
+                "k",
+                true,
+                vec![],
+                "do it".into(),
+            ),
+            false,
+        );
         let picked = delivery_wake::snapshot_picked(&st, &[0]);
 
         record_wake_outcome(&mut st, "s1", 10, &picked, 205, WakeOutcome::Delivered);
@@ -502,7 +512,14 @@ mod tests {
     fn identical_todo_reissued_during_wake_does_not_inherit_the_old_receipt() {
         let mut state = DirState::fresh("/tmp");
         state.session.id = Some("s".into());
-        let note = Note::new(TELL, "test", true, vec![], "same".into());
+        let note = Note::new(
+            crate::core::delivery::note::RecipientSpec::one("s"),
+            TELL,
+            "test",
+            true,
+            vec![],
+            "same".into(),
+        );
         state.put(note.clone(), false);
         delivery_wake::mark_waking(&mut state, &[0], 120);
         let picked = delivery_wake::snapshot_picked(&state, &[0]);
@@ -521,9 +538,29 @@ mod tests {
             confirmed: true,
         };
         st.session.hook_seq = 10;
-        st.put(Note::new(TELL, "k1", true, vec![], "sent".into()), false);
+        st.put(
+            Note::new(
+                crate::core::delivery::note::RecipientSpec::one("s1"),
+                TELL,
+                "k1",
+                true,
+                vec![],
+                "sent".into(),
+            ),
+            false,
+        );
         let picked = delivery_wake::snapshot_picked(&st, &[0]);
-        st.put(Note::new(TELL, "k2", true, vec![], "later".into()), false);
+        st.put(
+            Note::new(
+                crate::core::delivery::note::RecipientSpec::one("s1"),
+                TELL,
+                "k2",
+                true,
+                vec![],
+                "later".into(),
+            ),
+            false,
+        );
 
         record_wake_outcome(
             &mut st,

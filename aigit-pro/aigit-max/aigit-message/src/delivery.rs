@@ -145,13 +145,10 @@ fn dispatch(
         }
     } else {
         let request = TellReq {
-            target: if directed {
-                TellTarget::LocalSession { dir, session }
-            } else {
-                TellTarget::LocalDir(dir)
-            },
+            target: TellTarget::LocalDir(dir),
             key: &format!("aigit-message:{}", message.id),
             action: TellAction::Say {
+                to: aigit_plugin_kit::tell::TellRecipient::Id(session),
                 text: &text,
                 todo: true,
                 paths: &[],

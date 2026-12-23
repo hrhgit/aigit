@@ -47,6 +47,7 @@ fn idle_tell_todo_wakes_agy_with_same_text_as_turn_end() {
             "--key",
             "test-fail",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：主干坏了，请修",
         ],
@@ -93,7 +94,14 @@ fn busy_session_is_not_woken() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：忙时来了"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：忙时来了",
+        ],
     );
     assert!(fake.take().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -107,7 +115,14 @@ fn busy_session_is_not_woken() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "k2", "--todo", "--text", "aigit-test：还在等后台"],
+        &[
+            "--key",
+            "k2",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：还在等后台",
+        ],
     );
     assert!(fake.take().is_empty());
 
@@ -118,7 +133,14 @@ fn busy_session_is_not_woken() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "k3", "--todo", "--text", "aigit-test：续行中"],
+        &[
+            "--key",
+            "k3",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：续行中",
+        ],
     );
     assert!(fake.take().is_empty());
     assert_eq!(undelivered(&scene, "a").len(), 1);
@@ -153,6 +175,7 @@ fn idle_note_does_not_wake() {
             "big",
             "--path",
             "f.txt",
+            "--to-responsible",
             "--text",
             "aigit-bigfile：文件偏大",
         ],
@@ -177,7 +200,14 @@ fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_note() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：请修"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：请修",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(told["ok"], true);
@@ -204,7 +234,14 @@ fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_note() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：401 测"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：401 测",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(fake.take().len(), 1);
@@ -222,7 +259,14 @@ fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_note() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：缺端口"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：缺端口",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     let st = scene.agent_status("a");
@@ -257,6 +301,7 @@ fn unconfirmed_version_todo_waits_and_wakes_once_confirmed() {
             "--todo",
             "--version",
             &v1,
+            "--to-responsible",
             "--text",
             "aigit-crosscheck：改一下 g.txt",
         ],
@@ -291,7 +336,14 @@ fn wake_config_false_disables_waking() {
     let (code, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：关掉了"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：关掉了",
+        ],
     );
     assert_eq!(code, 0);
     assert!(fake.take().is_empty());
@@ -370,7 +422,14 @@ fn second_tell_immediately_after_wake_does_not_wake_again() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "first", "--todo", "--text", "aigit-test：第一条"],
+        &[
+            "--key",
+            "first",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：第一条",
+        ],
     );
     assert_eq!(fake.take().len(), 1);
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -378,7 +437,14 @@ fn second_tell_immediately_after_wake_does_not_wake_again() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "second", "--todo", "--text", "aigit-test：第二条"],
+        &[
+            "--key",
+            "second",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：第二条",
+        ],
     );
     assert!(fake.take().is_empty());
     let held = undelivered(&scene, "a");
@@ -408,7 +474,11 @@ fn unconfirmed_idle_does_not_wake_a_host_that_would_cut_in() {
     );
     assert!(scene.agent_status("a")["idle"].is_u64());
 
-    let (code, told) = tell_cmd(&scene, "a", &["--key", "k", "--todo", "--text", "去修"]);
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "k", "--todo", "--to-responsible", "--text", "去修"],
+    );
     assert_eq!(code, 0, "{told}");
     assert!(
         fake.take().is_empty(),
@@ -454,7 +524,14 @@ fn agy_wake_uses_app_data_dir_from_artifact_directory_path() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "ide-k", "--todo", "--text", "aigit-test：IDE 叫醒"],
+        &[
+            "--key",
+            "ide-k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：IDE 叫醒",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     let reqs = fake.take();

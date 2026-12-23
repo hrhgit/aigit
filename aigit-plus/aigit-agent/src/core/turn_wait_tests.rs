@@ -100,7 +100,14 @@ fn probe_watched_items_tracks_only_watched_note_and_freshness_without_seen_sidec
     st.session.id = Some("s1".into());
     st.session.hook_seq = 3;
     st.repo.main = Some("m2".into());
-    let mut w = Note::new(TELL, "tests", true, vec!["a.rs".into()], "fix".into());
+    let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "tests",
+        true,
+        vec!["a.rs".into()],
+        "fix".into(),
+    );
     w.since = 1000;
     w.premise_mut().main = Some("m1".into());
     st.inbox.notes.push(w);
@@ -147,14 +154,26 @@ fn main_after_landing_refreshes_only_when_an_unfinished_main_note_exists() {
     // No unfinished `--main` note: skips reading `refs/aigit/main`.
     let mut st = DirState::fresh(root.to_str().unwrap());
     st.repo.main = Some(m1.into());
-    st.inbox
-        .notes
-        .push(Note::new(TELL, "plain", true, vec![], "fix".into()));
+    st.inbox.notes.push(Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "plain",
+        true,
+        vec![],
+        "fix".into(),
+    ));
     main_after_landing(&place, &mut st);
     assert_eq!(st.repo.main.as_deref(), Some(m1));
 
     // Finished `--main` note: also skips reading `refs/aigit/main`.
-    let mut done = Note::new(TELL, "done", true, vec![], "fix".into());
+    let mut done = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "done",
+        true,
+        vec![],
+        "fix".into(),
+    );
     done.premise_mut().main = Some(m1.into());
     done.finish(100);
     st.inbox.notes.push(done);
@@ -162,7 +181,14 @@ fn main_after_landing_refreshes_only_when_an_unfinished_main_note_exists() {
     assert_eq!(st.repo.main.as_deref(), Some(m1));
 
     // Unfinished `--main` note: refreshes `state.repo.main` from `refs/aigit/main`.
-    let mut live = Note::new(TELL, "live", true, vec![], "fix".into());
+    let mut live = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "live",
+        true,
+        vec![],
+        "fix".into(),
+    );
     live.premise_mut().main = Some(m1.into());
     st.inbox.notes.push(live);
     main_after_landing(&place, &mut st);
@@ -314,7 +340,14 @@ fn reconcile_after_wait_merges_without_retry_when_on_event_and_tell_update_durin
             ..MainConflict::default()
         });
         other.state.put(
-            Note::new(TELL, "during-fetch", true, vec![], "check me".into()),
+            Note::new(
+                crate::core::delivery::note::RecipientSpec::one(""),
+                TELL,
+                "during-fetch",
+                true,
+                vec![],
+                "check me".into(),
+            ),
             false,
         );
         other.save(false).unwrap();

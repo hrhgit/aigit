@@ -31,6 +31,8 @@ fn session_ended_with_only_notes_left_raises_no_alarm() {
             "k",
             "--path",
             "src/lib.rs",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：知道就行",
         ],
@@ -60,7 +62,15 @@ fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session
     tell(
         &scene,
         "a",
-        &["--key", "t", "--todo", "--text", "aigit-test：主干坏了"],
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to",
+            "s2",
+            "--text",
+            "aigit-test：主干坏了",
+        ],
     );
     tell(
         &scene,
@@ -70,6 +80,8 @@ fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session
             "n",
             "--path",
             "f.txt",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：知道就行",
         ],
@@ -117,6 +129,8 @@ fn notes_after_the_session_ended_are_not_kept() {
             "n",
             "--path",
             "f.txt",
+            "--to",
+            "s2",
             "--text",
             "aigit-bigfile：知道就行",
         ],
@@ -135,7 +149,15 @@ fn notes_after_the_session_ended_are_not_kept() {
     let told = tell(
         &scene,
         "a",
-        &["--key", "t", "--todo", "--text", "aigit-test：主干坏了"],
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to",
+            "s2",
+            "--text",
+            "aigit-test：主干坏了",
+        ],
     );
     assert_eq!(told["waiting"], true, "{told}");
     // A new session: only the reminder at its start, and notes are kept again.
@@ -153,6 +175,8 @@ fn notes_after_the_session_ended_are_not_kept() {
             "m",
             "--path",
             "f.txt",
+            "--to",
+            "s2",
             "--text",
             "aigit-bigfile：又一条",
         ],
@@ -241,6 +265,8 @@ fn subagent_session_start_is_ignored_and_due_clears_on_turn_end() {
             "n-due",
             "--path",
             "g.txt",
+            "--to",
+            "s1",
             "--text",
             "aigit-x：旧回合的附注",
         ],
@@ -305,6 +331,8 @@ fn session_switch_without_end_drops_old_notes() {
             "n1",
             "--path",
             "g.txt",
+            "--to",
+            "s1",
             "--text",
             "aigit-x：旧附注",
         ],

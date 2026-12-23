@@ -337,6 +337,7 @@ mod tests {
         st.landing.reported_env_entry = Some(9);
         st.put(
             Note::new(
+                crate::core::delivery::note::RecipientSpec::one(""),
                 CORE,
                 CHECK_FAILED_NOTE,
                 false,
@@ -346,11 +347,19 @@ mod tests {
             false,
         );
         st.put(
-            Note::new(CORE, "land-failed:7", true, vec!["a.rs".into()], "y".into()),
+            Note::new(
+                crate::core::delivery::note::RecipientSpec::one(""),
+                CORE,
+                "land-failed:7",
+                true,
+                vec!["a.rs".into()],
+                "y".into(),
+            ),
             false,
         );
         st.put(
             Note::new(
+                crate::core::delivery::note::RecipientSpec::one(""),
                 CORE,
                 "queue-alarm:7",
                 false,

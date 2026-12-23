@@ -115,7 +115,7 @@ pub(in crate::core) fn pick_todos(
     wait: Wait,
     at: u64,
 ) -> Option<(Vec<usize>, String)> {
-    select::pick_todos(state, mine, wait, at, true)
+    select::pick_handover(state, mine, wait, at, true)
 }
 
 /// Mark `indices` as currently in-flight for an external wake call until `until`.
@@ -175,7 +175,11 @@ pub(in crate::core) fn finish_picked(state: &mut DirState, picked: &[PickedNote]
             if let Some(recipient) = item.recipient.as_deref() {
                 w.mark_read_by(recipient);
             }
-            w.finish(at);
+            if w.all_explicit_recipients_read() {
+                w.finish(at);
+            } else {
+                w.waking_until = None;
+            }
         }
     }
     state.tidy();

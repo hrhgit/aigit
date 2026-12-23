@@ -210,6 +210,7 @@ fn idle_tell_todo_wakes_dsh_with_same_text_as_turn_end() {
             "--key",
             "test-fail",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：主干坏了，请修",
         ],
@@ -246,7 +247,14 @@ fn rejected_wake_records_reason_and_keeps_word_and_idle() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：请看下"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：请看下",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(told["ok"], true, "{told}");
@@ -279,7 +287,14 @@ fn missing_aigit_wake_records_failure_without_connecting() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：没入口"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：没入口",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(told["ok"], true, "{told}");
@@ -310,7 +325,14 @@ fn closed_endpoint_records_connection_failure() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：dsh 退了"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：dsh 退了",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(told["ok"], true, "{told}");
@@ -348,7 +370,14 @@ fn busy_dsh_session_does_not_connect() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：忙时来了"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：忙时来了",
+        ],
     );
     assert!(fake.take().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -369,7 +398,14 @@ fn busy_dsh_session_does_not_connect() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "k2", "--todo", "--text", "aigit-test：后台还在跑"],
+        &[
+            "--key",
+            "k2",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：后台还在跑",
+        ],
     );
     assert!(fake.take().is_empty());
 
@@ -380,7 +416,14 @@ fn busy_dsh_session_does_not_connect() {
     tell_cmd(
         &scene,
         "a",
-        &["--key", "k3", "--todo", "--text", "aigit-test：续行中"],
+        &[
+            "--key",
+            "k3",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：续行中",
+        ],
     );
     assert!(fake.take().is_empty());
 
@@ -419,6 +462,7 @@ fn busy_dsh_session_does_not_connect() {
             "--key",
             "k4",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：子 agent 刚动过",
         ],
@@ -498,7 +542,7 @@ await handlers.get('agent/turn-stopping')({ agent, turn: 1 })
 const tellOut = await new Promise((resolve, reject) => {
   const child = spawn(
     aigitExe,
-    ['-C', workDir, 'agent', 'tell', '--key', 'k1', '--todo', '--text', 'aigit-test：从真桥接叫醒'],
+    ['-C', workDir, 'agent', 'tell', '--key', 'k1', '--todo', '--to-responsible', '--text', 'aigit-test：从真桥接叫醒'],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
   let stdout = ''

@@ -156,6 +156,7 @@ fn check_block_fallback_path(host: &str) {
     assert_eq!(lab.test_run(false)["passed"], true);
 
     let w2 = lab.connect("w2");
+    let adapter = lab.start_session(&w2, host, "s-fallback");
     advance_main_empty_for_change(&lab, &w2);
     fs::write(&report_src, ONE_TEST_XML).unwrap();
     assert_eq!(
@@ -187,7 +188,6 @@ fn check_block_fallback_path(host: &str) {
 
     // End-to-end delivery check (#19): editing sibling prefix `ab/other.txt` must NOT
     // trigger the directory-prefix note, while editing `a/scratch.txt` MUST deliver it.
-    let adapter = lab.register_host(host);
     let hook_edit = |rel: &str| {
         lab.write(&w2, rel, "edited\n");
         let abs = w2.join(rel);
@@ -393,6 +393,7 @@ fn checking_is_cleared_when_run_units_errors() {
     assert_eq!(lab.test_run(false)["passed"], true);
 
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     let m1 = lab.land_keep_change(&w1, "a/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
 

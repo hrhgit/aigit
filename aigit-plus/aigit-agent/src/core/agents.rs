@@ -195,7 +195,7 @@ impl DirState {
         if removed_seen || removed_order {
             self.session.seen_dirty = true;
         }
-        self.session.last_files.remove(agent);
+
         self.session.holds.retain(|h| h.agent != agent);
         self.session.agent_heads.remove(agent);
     }
@@ -226,7 +226,7 @@ impl DirState {
         }
     }
 
-    /// Drop one-step-late windows and unattached one-shot core notes when a
+    /// Drop unreturned host results and unattached one-shot core notes when a
     /// turn or session ends.
     pub fn clear_due(&mut self) {
         self.inbox.notes.retain(|w| {
@@ -236,6 +236,7 @@ impl DirState {
             if w.access.is_some() {
                 continue;
             }
+            w.before_model.clear();
             w.due.clear();
             w.set_due_tree(None);
         }
@@ -250,6 +251,7 @@ impl DirState {
                 return false;
             }
             // No receipt from the ended generation can still be confirmed.
+            w.before_model.clear();
             w.pending = None;
             w.waking_until = None;
             w.wake_unconfirmed = false;
@@ -267,7 +269,7 @@ impl DirState {
                 w.due.clear();
                 w.set_due_tree(None);
                 true
-            } else if w.has_explicit_recipients() {
+            } else if w.has_explicit_recipients() || w.from == super::delivery::note::TELL {
                 w.due.clear();
                 w.set_due_tree(None);
                 true
@@ -293,12 +295,25 @@ mod tests {
         s.wrote("b", &["x".into()]);
         s.note_seen("b", "h1", &["x".into()]);
         s.note_seen(MAIN, "h1", &["m".into()]);
-        s.set_last_files("b", vec!["x".into()]);
-        s.set_last_files(MAIN, vec!["m".into()]);
-        let mut todo = Note::new(TELL, "t", true, vec!["x".into()], "do".into());
+
+        let mut todo = Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "t",
+            true,
+            vec!["x".into()],
+            "do".into(),
+        );
         todo.to_ids(["b"]);
         s.put(todo, false);
-        let mut info = Note::new(TELL, "n", false, vec!["x".into()], "fyi".into());
+        let mut info = Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "n",
+            false,
+            vec!["x".into()],
+            "fyi".into(),
+        );
         info.to_ids(["b"]);
         s.put(info, false);
 
@@ -309,8 +324,6 @@ mod tests {
         assert!(s.session.agents.entry("b").unwrap().ended);
         assert!(!s.session.seen.contains_key("b"));
         assert!(s.session.seen.contains_key(MAIN));
-        assert!(!s.session.last_files.contains_key("b"));
-        assert!(s.session.last_files.contains_key(MAIN));
     }
 
     #[test]

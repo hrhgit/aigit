@@ -20,16 +20,6 @@ pub fn is_note(note: &Note) -> bool {
     note.from == CORE && is_key(&note.key)
 }
 
-fn put_without_last_files_due(state: &mut DirState, note: Note) {
-    let key = note.key.clone();
-    if state.put(note, false)
-        && let Some(i) = state.find(CORE, &key)
-    {
-        state.inbox.notes[i].due.clear();
-        state.inbox.notes[i].set_due_tree(None);
-    }
-}
-
 pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
     let current: BTreeSet<_> = items.iter().map(|r| r.revert_commit.clone()).collect();
     let prev_total = state.inbox.reverted_total.replace(total);
@@ -48,6 +38,7 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
     {
         let text = texts::reverted_landing(&rev.title, &rev.reason, &rev.files, &rev.landing);
         let mut note = Note::new(
+            crate::core::delivery::note::RecipientSpec::one(MAIN),
             CORE,
             &format!("reverted:{}:{}", rev.revert_commit, rev.landing),
             active_session,
@@ -55,8 +46,8 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
             text,
         );
         note.once = true;
-        note.to_ids([MAIN.to_string()]);
-        put_without_last_files_due(state, note);
+
+        state.put(note, false);
         overflow_files.extend(rev.files.iter().cloned());
         new_count += 1;
     }
@@ -69,6 +60,7 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
             let files: Vec<String> = overflow_files.into_iter().collect();
             let key = format!("reverted-overflow:{base_total}:{total}");
             let mut note = Note::new(
+                crate::core::delivery::note::RecipientSpec::one(MAIN),
                 CORE,
                 &key,
                 active_session,
@@ -76,8 +68,8 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
                 texts::reverted_overflow(extra),
             );
             note.once = true;
-            note.to_ids([MAIN.to_string()]);
-            put_without_last_files_due(state, note);
+
+            state.put(note, false);
         }
     }
 }

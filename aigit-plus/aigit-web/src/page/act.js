@@ -42,13 +42,16 @@ const PLANS = {
   tell: (ds) => ({
     title: "给这个目录挂一句话",
     body: `<p>挂在 <span class="mono">${esc(ds.dir || short(ds.change))}</span> 上，由 aigit-agent 在合适的时候交给那里的 agent，不打断它（<code>aigit agent tell</code>）。</p>
+      <p><input type="text" id="tell-to" placeholder="接收者编号（不填文件时必填）"></p>
       <p><textarea id="tell-text" rows="4" placeholder="要说的话"></textarea></p>
       <p><label><input type="checkbox" id="tell-todo" checked> 要它办的事（不挂文件时这一轮做完时交）</label></p>
-      <p><input type="text" id="tell-paths" placeholder="挂在哪些文件上，空格隔开，从仓库顶层算（可以不填）"></p>`,
+      <p><input type="text" id="tell-paths" placeholder="仓库内的文件，空格隔开。未指定接收者时发给最近修改者"></p>`,
     ok: "挂上",
     req: () => {
       const paths = $("tell-paths").value.split(/\s+/).filter(Boolean);
       const req = { op: "tell", text: $("tell-text").value, todo: $("tell-todo").checked, paths };
+      const to = $("tell-to").value.trim();
+      if (to) req.to = to;
       if (ds.change) req.change = ds.change;
       else req.dir = ds.dir;
       return req;

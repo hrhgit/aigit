@@ -93,6 +93,7 @@ pub fn tell(
             target: aigit::TellTarget::LocalDir(dir),
             key,
             action: aigit::TellAction::Say {
+                to: aigit_plugin_kit::tell::TellRecipient::Responsible,
                 text,
                 todo,
                 paths,

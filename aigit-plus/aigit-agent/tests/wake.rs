@@ -118,7 +118,18 @@ fn wake_exhaustion_clears_wake_dirty_and_raises_wake_failed_alarm() {
     let scene = setup_idle_agy("wake-exhaust", "s-exhaust", server.port);
     *state_slot.lock().unwrap() = Some(scene.state_file("a"));
 
-    let (code, out) = tell_cmd(&scene, "a", &["--todo", "--key", "w1", "--text", "wake me"]);
+    let (code, out) = tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--todo",
+            "--key",
+            "w1",
+            "--to-responsible",
+            "--text",
+            "wake me",
+        ],
+    );
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         server.hits.load(Ordering::Relaxed),
@@ -183,7 +194,14 @@ fn session_end_during_wake_io_does_not_finish_todo_or_write_woken() {
     let (code, out) = tell_cmd(
         &scene,
         "a",
-        &["--todo", "--key", "w-end", "--text", "do work"],
+        &[
+            "--todo",
+            "--key",
+            "w-end",
+            "--to-responsible",
+            "--text",
+            "do work",
+        ],
     );
     assert_eq!(code, 0, "{out}");
     assert_eq!(server.hits.load(Ordering::Relaxed), 1);
@@ -331,7 +349,14 @@ fn unknown_host_idle_todo_does_not_wake_or_record_woken() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：未知宿主不叫"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：未知宿主不叫",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     let st = scene.agent_status("a");

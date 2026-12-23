@@ -214,7 +214,7 @@ fn upsert_agent_caught_up(
 ) {
     let key = key_for(agent);
     if let Some(i) = state.find(CORE, &key) {
-        let mut note = std::mem::take(&mut state.inbox.notes[i]);
+        let note = &mut state.inbox.notes[i];
         let old_pf = note.per_file.as_ref();
         let mut kept_old = false;
         let mut file_spots: BTreeMap<String, FileSpot> = BTreeMap::new();
@@ -253,15 +253,14 @@ fn upsert_agent_caught_up(
         if !kept_old {
             note.since = now();
         }
-        note.to_ids([agent.to_string()]);
+
         note.read_clears = true;
         note.per_file = Some(PerFile {
             template: texts::CAUGHT_UP_TEMPLATE.into(),
             spots,
             hunks,
         });
-        state.apply_last_files_due(&mut note);
-        state.inbox.notes[i] = note;
+
         return;
     }
     let file_spots: BTreeMap<String, FileSpot> = step_map
@@ -271,8 +270,15 @@ fn upsert_agent_caught_up(
     let (spots, hunks) = split_file_spots(file_spots);
     let files: Vec<String> = spots.keys().cloned().collect();
     let text = texts::caught_up(&files, &spots);
-    let mut note = Note::new(CORE, &key, false, files, text);
-    note.to_ids([agent.to_string()]);
+    let mut note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(agent),
+        CORE,
+        &key,
+        false,
+        files,
+        text,
+    );
+
     note.read_clears = true;
     note.per_file = Some(PerFile {
         template: texts::CAUGHT_UP_TEMPLATE.into(),

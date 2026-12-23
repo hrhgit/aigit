@@ -109,19 +109,17 @@ fn session_start_core_todo_lost_receipt_retries_on_next_turn_start() {
     assert_eq!(send_ack(&mut ts1.0, 1, false)["confirmed"], false);
     assert!(ts1.0.wait().unwrap().success());
 
-    // Repro: switching to s2 hands land-failed:1 on SessionStart with ack=true.
-    // After written=false, the next TurnStart must retry per docs/plus/agent/host-wire.md.
+    // Repro: switching to s2 must not hand s1's core todo to the new session.
+    // The note stays pending for s1 and is not acknowledged by s2.
     let mut start2 = Guard(alpha.start(&alpha.request_for("session_start", "s2")));
     let start_msg = read_json(&mut start2.0);
-    assert_eq!(start_msg["ack"], true, "{start_msg}");
     assert!(
-        start_msg["reply"]["text"]
+        !start_msg["reply"]["text"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .contains("lint failed"),
-        "{start_msg}"
+        "s2 must not receive s1's core todo: {start_msg}"
     );
-    assert_eq!(send_ack(&mut start2.0, 1, false)["confirmed"], false);
     assert!(start2.0.wait().unwrap().success());
 
     let mut ts2 = Guard(alpha.start(&alpha.request_for("turn_start", "s2")));
@@ -133,9 +131,22 @@ fn session_start_core_todo_lost_receipt_retries_on_next_turn_start() {
 
     assert_eq!(
         ts2_msg["ack"],
-        true,
-        "lost SessionStart receipt for core todo must retry on next TurnStart: \
+        false,
+        "s2 must not receive s1's core todo after a session switch: \
          reply={ts2_msg}, notes={}",
         scene.state("a")["inbox"]["notes"]
+    );
+    assert!(
+        !ts2_msg["reply"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lint failed"),
+        "s2 must not receive s1's core todo: {ts2_msg}"
+    );
+    assert!(
+        scene.state("a")["inbox"]["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().any(|n| n["key"] == "land-failed:1")),
+        "s1's core todo must remain pending for its addressed session"
     );
 }

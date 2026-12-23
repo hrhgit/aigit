@@ -140,7 +140,18 @@ fn run_inflight_timeout_with_followups(
     std::thread::scope(|s| {
         let w1 = s.spawn(move || {
             let started = Instant::now();
-            let res = tell_cmd(scene, "a", &["--key", "k1", "--todo", "--text", k1_text]);
+            let res = tell_cmd(
+                scene,
+                "a",
+                &[
+                    "--key",
+                    "k1",
+                    "--todo",
+                    "--to-responsible",
+                    "--text",
+                    k1_text,
+                ],
+            );
             (res, started.elapsed())
         });
         arrived_rx
@@ -148,7 +159,18 @@ fn run_inflight_timeout_with_followups(
             .unwrap_or_else(|e| panic!("{label}: first wake request must arrive: {e}"));
 
         // Concurrent todo arrives while w1 holds `.wake.lock`, marking `wake_dirty`.
-        let (c2, t2) = tell_cmd(scene, "a", &["--key", "k2", "--todo", "--text", k2_text]);
+        let (c2, t2) = tell_cmd(
+            scene,
+            "a",
+            &[
+                "--key",
+                "k2",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                k2_text,
+            ],
+        );
         assert_eq!(c2, 0, "{label}: {t2}");
         assert_eq!(t2["ok"], true, "{label}: {t2}");
         assert_eq!(scene.state("a")["inbox"]["wake_dirty"], true, "{label}");
@@ -164,10 +186,32 @@ fn run_inflight_timeout_with_followups(
     });
     let _ = release_tx.send(());
 
-    let (c_dup, t_dup) = tell_cmd(scene, "a", &["--key", "k1", "--todo", "--text", k1_text]);
+    let (c_dup, t_dup) = tell_cmd(
+        scene,
+        "a",
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            k1_text,
+        ],
+    );
     assert_eq!(c_dup, 0, "{label}: {t_dup}");
     assert_eq!(t_dup["ok"], true, "{label}: {t_dup}");
-    let (c3, t3) = tell_cmd(scene, "a", &["--key", "k3", "--todo", "--text", k3_text]);
+    let (c3, t3) = tell_cmd(
+        scene,
+        "a",
+        &[
+            "--key",
+            "k3",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            k3_text,
+        ],
+    );
     assert_eq!(c3, 0, "{label}: {t3}");
     assert_eq!(t3["ok"], true, "{label}: {t3}");
 }

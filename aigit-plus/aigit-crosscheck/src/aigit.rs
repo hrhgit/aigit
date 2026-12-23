@@ -101,6 +101,7 @@ pub fn tell(
     };
     let action = match words {
         Some(w) => aigit::TellAction::Say {
+            to: aigit_plugin_kit::tell::TellRecipient::Responsible,
             text: w.text,
             todo: w.todo,
             paths: w.paths,

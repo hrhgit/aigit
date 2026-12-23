@@ -24,6 +24,8 @@ fn note(scene: &Scene, version: &str) -> Value {
             "k",
             "--path",
             "f.txt",
+            "--to",
+            "s1",
             "--text",
             "aigit-crosscheck：f.txt 和别人撞上了",
             "--version",
@@ -96,6 +98,8 @@ fn words_for_the_newest_version_and_without_one_are_said_at_once() {
             "plain",
             "--path",
             "g.txt",
+            "--to",
+            "s1",
             "--text",
             "不带版本的话",
         ],
@@ -164,6 +168,8 @@ fn todo_then_newer(label: &str) -> (Scene, String) {
             "--key",
             "t",
             "--todo",
+            "--to",
+            "s1",
             "--text",
             "aigit-crosscheck：落地前把 g.txt 也改了",
             "--version",
@@ -188,6 +194,8 @@ fn the_end_of_a_turn_waits_for_the_confirmation() {
                 "--key",
                 "t",
                 "--todo",
+                "--to",
+                "s1",
                 "--text",
                 "aigit-crosscheck：落地前把 g.txt 也改了",
                 "--version",
@@ -230,7 +238,17 @@ fn the_end_of_a_turn_says_nothing_when_the_todo_is_taken_back() {
 #[test]
 fn tell_refuses_what_is_not_a_version() {
     let (scene, v1) = scene_with_version("version-bad");
-    let base = ["--key", "k", "--path", "f.txt", "--text", "x", "--version"];
+    let base = [
+        "--key",
+        "k",
+        "--path",
+        "f.txt",
+        "--to",
+        "s1",
+        "--text",
+        "x",
+        "--version",
+    ];
     let (code, out) = tell_cmd(&scene, "a", &[&base[..], &["zzz"]].concat());
     assert_eq!((code, out["error"].as_str()), (1, Some("usage")), "{out}");
     let init = scene.git(&scene.repo, &["rev-parse", "HEAD"]);
@@ -252,6 +270,8 @@ fn a_state_file_written_before_versions_is_read_as_it_was() {
             "old",
             "--path",
             "f.txt",
+            "--to",
+            "s1",
             "--text",
             "旧状态文件里的话",
         ],
@@ -297,6 +317,8 @@ fn lazy_confirm_wait_loads_after_due_tree_update_in_same_second() {
             "f.txt",
             "--path",
             "g.txt",
+            "--to",
+            "sa",
             "--text",
             "aigit-x：v1 需要核对",
         ],
@@ -327,6 +349,8 @@ fn reverting_files_clears_stale_since_and_drops_maybe_stale() {
             &v1,
             "--path",
             "f.txt",
+            "--to",
+            "sa",
             "--text",
             "aigit-x：v1 附注",
         ],

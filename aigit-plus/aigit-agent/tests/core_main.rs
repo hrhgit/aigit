@@ -45,7 +45,17 @@ fn scene_with_todo(label: &str) -> (Scene, String) {
     let m1 = main_now(&scene);
     let told = tell(
         &scene,
-        &["--key", "t", "--todo", "--text", TODO, "--main", &m1[..10]],
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to",
+            "s1",
+            "--text",
+            TODO,
+            "--main",
+            &m1[..10],
+        ],
     );
     assert_eq!(told["main"], m1.as_str(), "the full commit: {told}");
     (scene, m1)
@@ -91,7 +101,7 @@ fn a_note_for_an_older_main_is_said_at_its_file_only_once_confirmed() {
     tell(
         &scene,
         &[
-            "--key", "n", "--path", "f.txt", "--text", text, "--main", &m1,
+            "--key", "n", "--path", "f.txt", "--to", "s1", "--text", text, "--main", &m1,
         ],
     );
     let m2 = advance_main(&scene, "h.txt");
@@ -101,7 +111,7 @@ fn a_note_for_an_older_main_is_said_at_its_file_only_once_confirmed() {
     let again = tell(
         &scene,
         &[
-            "--key", "n", "--path", "f.txt", "--text", text, "--main", &m2,
+            "--key", "n", "--path", "f.txt", "--to", "s1", "--text", text, "--main", &m2,
         ],
     );
     assert_eq!(again["waiting"], true, "{again}");
@@ -216,7 +226,7 @@ fn main_moved_by_an_after_tool_synchronous_landing_holds_stale_path_note() {
     tell(
         &scene,
         &[
-            "--key", "n", "--path", "f.txt", "--text", text, "--main", &m1,
+            "--key", "n", "--path", "f.txt", "--to", "s1", "--text", text, "--main", &m1,
         ],
     );
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
@@ -294,7 +304,9 @@ fn a_checking_todo_does_not_starve_a_second_unconfirmed_todo_at_turn_end() {
     let second = "aigit-test：另一条未确认待办，请修。";
     tell(
         &scene,
-        &["--key", "t2", "--todo", "--text", second, "--main", &m1],
+        &[
+            "--key", "t2", "--todo", "--to", "s1", "--text", second, "--main", &m1,
+        ],
     );
     advance_main(&scene, "h.txt");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
@@ -357,8 +369,24 @@ fn words_without_a_main_are_not_held_when_main_moves() {
     let scene = Scene::new("main-plain", &["a", "b"]);
     scene.config("aigit-agent.confirmWait", "60");
     let text = "不带前提的话";
-    tell(&scene, &["--key", "p", "--path", "f.txt", "--text", text]);
-    tell(&scene, &["--key", "q", "--todo", "--text", "不带前提的事"]);
+    tell(
+        &scene,
+        &[
+            "--key", "p", "--path", "f.txt", "--to", "s1", "--text", text,
+        ],
+    );
+    tell(
+        &scene,
+        &[
+            "--key",
+            "q",
+            "--todo",
+            "--to",
+            "s1",
+            "--text",
+            "不带前提的事",
+        ],
+    );
     advance_main(&scene, "h.txt");
     let said = Scene::said(&scene.edit("a", "s1", "f.txt", "fixed\n"));
     assert_eq!(said, format!("（aigit 转交）{text}"));
@@ -372,7 +400,9 @@ fn tell_refuses_what_is_not_on_main_and_forms_that_do_not_fit() {
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
     let version = scene.version("a");
     let m1 = main_now(&scene);
-    let say = ["--key", "k", "--todo", "--text", "x", "--main"];
+    let say = [
+        "--key", "k", "--todo", "--to", "s1", "--text", "x", "--main",
+    ];
     let refused = |args: &[&str], error: &str| {
         let (code, out) = tell_cmd(&scene, "a", args);
         assert_eq!(
@@ -385,7 +415,10 @@ fn tell_refuses_what_is_not_on_main_and_forms_that_do_not_fit() {
     // A commit that is not on main: a version of a's change.
     refused(&[&say[..], &[version.as_str()]].concat(), "unknown_main");
     refused(&["--key", "k", "--clear", "--main", &m1], "usage");
-    refused(&["--key", "k", "--checking", "--text", "x"], "usage");
+    refused(
+        &["--key", "k", "--checking", "--to", "s1", "--text", "x"],
+        "usage",
+    );
     refused(&["--key", "k", "--checking", "--main", &m1], "usage");
     refused(&["--key", "k", "--todo", "--main", &m1], "usage");
     refused(&["--key", "k"], "usage");

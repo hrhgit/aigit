@@ -60,6 +60,7 @@ fn pruned_block_survives_run_units_error_and_clears_tell_on_next_success() {
     assert_eq!(lab.test_run(false)["passed"], true);
 
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     let m1 = lab.land_keep_change(&w1, "b/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
     assert_eq!(agent_words(&lab, &w1, "aigit-test").len(), 1);
@@ -114,6 +115,7 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
 
     // Break both block `a` and block `b` from w1 -> combined `a+b` tell on m1.
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     lab.write(&w1, "a/file.txt", "bad\n");
     let m1 = lab.land_keep_change(&w1, "b/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
@@ -225,6 +227,7 @@ fn pending_clear_survives_crash_and_flushes_on_same_commit() {
     assert_eq!(lab.test_run(false)["passed"], true);
 
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     let m1 = lab.land_keep_change(&w1, "a/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
     assert_eq!(agent_words(&lab, &w1, "aigit-test").len(), 1);
@@ -305,6 +308,7 @@ fn tests_gone_note_clears_on_restore_keeps_until_all_restored() {
     );
 
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     let three =
         r#"<testsuite><testcase name="t1"/><testcase name="t2"/><testcase name="t3"/></testsuite>"#;
     let drop_t2 = r#"<testsuite><testcase name="t1"/><testcase name="t3"/></testsuite>"#;
@@ -362,6 +366,7 @@ fn tests_gone_note_clears_on_block_delete_and_expiry() {
     );
 
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     let two = r#"<testsuite><testcase name="t1"/><testcase name="t2"/></testsuite>"#;
     let one = r#"<testsuite><testcase name="t1"/></testsuite>"#;
     lab.write(&w1, "a/report.xml", two);

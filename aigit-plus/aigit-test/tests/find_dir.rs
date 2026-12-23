@@ -47,7 +47,7 @@ fn one_step_land_still_finds_the_directory() {
     let log = norm(&lab.agent_log());
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-test --todo --paths-from -",
+            "cwd={} args=tell --key aigit-test --to-responsible --todo --paths-from -",
             norm(dir)
         )),
         "expected tell via -C to {dir} in agent log:\n{log}"

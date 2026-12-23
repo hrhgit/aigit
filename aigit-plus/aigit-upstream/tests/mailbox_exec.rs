@@ -278,6 +278,7 @@ fn kit_tell_passes_resolved_remote_target_so_at_skips_second_show() {
         target: TellTarget::Change(&ca[..8]),
         key: "k-test",
         action: TellAction::Say {
+            to: aigit_plugin_kit::tell::TellRecipient::Responsible,
             text: "fix please",
             todo: true,
             paths: &paths,

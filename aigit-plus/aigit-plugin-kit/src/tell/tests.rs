@@ -21,6 +21,7 @@ fn local_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
         target: TellTarget::LocalDir("/work/a"),
         key: "demo",
         action: TellAction::Say {
+            to: TellRecipient::Responsible,
             text: "please fix",
             todo: true,
             paths,
@@ -35,6 +36,7 @@ fn change_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
         target: TellTarget::Change("12345678"),
         key: "k",
         action: TellAction::Say {
+            to: TellRecipient::Responsible,
             text: "hi",
             todo: true,
             paths,
@@ -74,6 +76,7 @@ fn send_tell_local_passes_paths_via_stdin_and_records_json_command() {
             "tell",
             "--key",
             "demo",
+            "--to-responsible",
             "--todo",
             "--paths-from",
             "-",
@@ -100,6 +103,7 @@ fn send_tell_local_classifies_no_paths_no_agent_and_failures() {
         target: TellTarget::LocalDir("/work/a"),
         key: "demo",
         action: TellAction::Say {
+            to: TellRecipient::Responsible,
             text: "note",
             todo: false,
             paths: &[],

@@ -19,7 +19,9 @@ fn many_processes_write_one_directory_state_at_once() {
                 let text = format!("message {i}");
                 let out = scene.agent(
                     dir,
-                    &["tell", "--key", &key, "--path", "f.txt", "--text", &text],
+                    &[
+                        "tell", "--key", &key, "--path", "f.txt", "--to", "s1", "--text", &text,
+                    ],
                 );
                 assert_eq!(out["ok"], true, "{out}");
             });
@@ -151,7 +153,9 @@ fn an_older_format_state_file_is_rejected_and_preserved() {
 
     let tell_out = scene.agent(
         &scene.dir("a"),
-        &["tell", "--key", "k1", "--todo", "--text", "fix"],
+        &[
+            "tell", "--key", "k1", "--todo", "--to", "s1", "--text", "fix",
+        ],
     );
     assert_eq!(tell_out["ok"], false, "{tell_out}");
     assert_eq!(fs::read_to_string(&state_path).unwrap(), legacy);

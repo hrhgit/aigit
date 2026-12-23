@@ -96,7 +96,10 @@ fn test_pass_to_fail_lists_failed_tests_in_please_fix() {
 
     let log = norm_str(&lab.agent_log());
     assert!(log.contains(&format!("cwd={}", norm(&w1))), "{log}");
-    assert!(log.contains("--key aigit-test --todo"), "{log}");
+    assert!(
+        log.contains("--key aigit-test --to-responsible --todo"),
+        "{log}"
+    );
     assert!(log.contains("math::test_sub"), "{log}");
     assert!(!log.contains("math::test_add"), "{log}");
     assert!(log.contains("a/sub.rs"), "{log}");
@@ -109,6 +112,7 @@ fn test_disappeared_sends_note_raises_alarm_and_expires_after_gone_days() {
     setup_block_a_junit(&lab);
 
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     let baseline_xml = r#"<testsuite name="math">
   <testcase classname="math" name="test_add" file="a/add.rs"/>
   <testcase classname="math" name="test_sub" file="a/sub.rs"/>

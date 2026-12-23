@@ -45,6 +45,7 @@ fn agy_caches_port_in_wake_to_and_rescans_when_cached_port_is_unreachable() {
             "--key",
             "k1",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：命中缓存端口",
         ],
@@ -73,7 +74,14 @@ fn agy_caches_port_in_wake_to_and_rescans_when_cached_port_is_unreachable() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k2", "--todo", "--text", "aigit-test：重扫新端口"],
+        &[
+            "--key",
+            "k2",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：重扫新端口",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(
@@ -172,6 +180,7 @@ fn codex_ephemeral_does_not_fall_back_to_caller_codex_home_env() {
             "--key",
             "k1",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：临时会话不回退",
         ])
@@ -321,7 +330,14 @@ fn claude_wake_direct_pid_lookup_and_unbounded_scan_past_128_files() {
         tell_cmd(
             &scene,
             "a",
-            &["--key", "k1", "--todo", "--text", "直接找到"]
+            &[
+                "--key",
+                "k1",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "直接找到"
+            ]
         )
         .0,
         0
@@ -342,7 +358,14 @@ fn claude_wake_direct_pid_lookup_and_unbounded_scan_past_128_files() {
         tell_cmd(
             &scene,
             "a",
-            &["--key", "k2", "--todo", "--text", "越过128上限"]
+            &[
+                "--key",
+                "k2",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "越过128上限"
+            ]
         )
         .0,
         0
@@ -401,7 +424,14 @@ fn agy_wake_address_preserves_custom_app_dir_when_stop_omits_artifact_path() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "IDE 缓存端口"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "IDE 缓存端口",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert_eq!(fake.take().len(), 1);

@@ -202,6 +202,8 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
             "extra-note",
             "--path",
             "g.txt",
+            "--to",
+            "s1",
             "--text",
             "补充提示",
         ],

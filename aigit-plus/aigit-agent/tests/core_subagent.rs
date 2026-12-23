@@ -1,5 +1,5 @@
 //! Parent and sibling metadata do not route notes. Explicit addresses are
-//! stored on each note, and the default accessor route follows file access.
+//! stored on each note, and shared notes track each reader separately.
 
 use crate::common;
 
@@ -65,17 +65,26 @@ fn an_explicit_address_is_not_changed_by_parentage() {
     assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["one"]));
     let said = Scene::said(&scene.sub_edit("a", "s1", ONE, "g.txt", "one\n"));
     assert_eq!(said, "（aigit 转交）aigit-x：注意 g");
-    // With the default accessor address, the actor touching the file receives it.
+    // Each reader can see a shared note once.
     tell(
         &scene,
-        &["--key", "m", "--path", "g.txt", "--text", "aigit-x：又一条"],
+        &[
+            "--shared",
+            "--key",
+            "m",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：又一条",
+        ],
     );
     let said = Scene::said(&scene.sub_edit("a", "s1", CHILD, "g.txt", "child\n"));
     assert!(said.contains("又一条"), "{said}");
     scene.sub_edit("a", "s1", CHILD, "f.txt", "child\n");
-    // The first accessor consumes the whole file-group note for everyone.
+    assert!(Scene::said(&scene.sub_read("a", "s1", CHILD, "g.txt")).is_empty());
     let said = Scene::said(&scene.edit("a", "s1", "g.txt", "main\n"));
-    assert!(said.is_empty(), "{said}");
+    assert!(said.contains("又一条"), "{said}");
+    assert!(Scene::said(&scene.read_file("a", "s1", "g.txt")).is_empty());
 }
 
 #[test]
@@ -272,7 +281,7 @@ fn main_turn_end_does_not_take_over_a_subagents_explicit_todo() {
 }
 
 #[test]
-fn last_files_is_per_agent_so_subagent_read_does_not_wipe_main_one_step_late() {
+fn last_writer_is_fixed_even_when_a_sibling_edits_next() {
     let scene = Scene::new("sub-last-files", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "f.txt", "main edit f\n");
@@ -290,12 +299,17 @@ fn last_files_is_per_agent_so_subagent_read_does_not_wipe_main_one_step_late() {
         &[
             "--key",
             "late-f",
+            "--to-writers",
             "--path",
             "f.txt",
             "--text",
             "aigit-x：f.txt 刚改完有说明",
         ],
     );
-    let said = Scene::said(&scene.read_file("a", "sa", "g.txt"));
+    assert_eq!(undelivered(&scene, "a")[0]["to"]["ids"], json!(["sa"]));
+    assert!(Scene::said(&scene.sub_read("a", "sa", ONE, "g.txt")).is_empty());
+    assert!(Scene::said(&scene.sub_edit("a", "sa", ONE, "f.txt", "other\n")).is_empty());
+    assert!(Scene::said(&scene.read_file("a", "sa", "g.txt")).is_empty());
+    let said = Scene::said(&scene.read_file("a", "sa", "f.txt"));
     assert!(said.contains("f.txt 刚改完有说明"), "{said}");
 }

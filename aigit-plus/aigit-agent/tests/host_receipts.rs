@@ -113,7 +113,16 @@ fn note_out(scene: &Scene, label: &str) -> Receipt {
     tell(
         scene,
         "a",
-        &["--key", "k", "--todo", "--text", label, "--path", "f.txt"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            label,
+            "--path",
+            "f.txt",
+        ],
     );
     let (reply, receipt) = edit(scene, 1, "f.txt", CTX);
     assert!(text(&reply).contains(label), "{reply:?}");
@@ -128,7 +137,15 @@ fn non_todo_note_settles_in_single_lock_without_receipt() {
     tell(
         &scene,
         "a",
-        &["--key", "info", "--text", "普通附注", "--path", "f.txt"],
+        &[
+            "--key",
+            "info",
+            "--to-responsible",
+            "--text",
+            "普通附注",
+            "--path",
+            "f.txt",
+        ],
     );
     let (reply, receipt) = edit(&scene, 1, "f.txt", CTX);
     assert!(text(&reply).contains("普通附注"), "{reply:?}");
@@ -163,7 +180,7 @@ fn a_lost_receipt_lets_the_next_hook_say_it_again() {
     let back = held(&scene, "k").expect("kept undelivered");
     assert_eq!(back["sent"], false, "{back}");
     // Due from the lost reply: said at the next hook that can carry it.
-    let (reply, receipt) = edit(&scene, 2, "g.txt", CTX);
+    let (reply, receipt) = edit(&scene, 2, "f.txt", CTX);
     assert!(text(&reply).contains("附注乙"), "{reply:?}");
     assert_eq!(receipt.expect("receipt").confirm(), Ok(true));
     assert!(held(&scene, "k").is_none());
@@ -176,7 +193,16 @@ fn a_note_told_again_or_rebuilt_before_the_receipt_is_said_again() {
     tell(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "新话", "--path", "f.txt"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "新话",
+            "--path",
+            "f.txt",
+        ],
     );
     assert_eq!(
         receipt.confirm(),
@@ -194,7 +220,16 @@ fn a_note_told_again_or_rebuilt_before_the_receipt_is_said_again() {
     tell(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "新话", "--path", "f.txt"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "新话",
+            "--path",
+            "f.txt",
+        ],
     );
     assert_eq!(receipt.expect("receipt").confirm(), Ok(false));
     assert_eq!(
@@ -208,7 +243,18 @@ fn a_continue_lost_before_the_receipt_comes_at_the_next_turn_without_landing_twi
     let scene = Scene::new("receipt-turn-end", &["a"]);
     start(&scene, "s1");
     edit(&scene, 0, "f.txt", ReplyCapabilities::default());
-    tell(&scene, "a", &["--key", "t", "--todo", "--text", "待办甲"]);
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "待办甲",
+        ],
+    );
     let (reply, receipt) = ext(&turn_end(&scene, "s1"));
     assert!(
         matches!(&reply, Reply::Continue { reason } if reason.contains("待办甲")),
@@ -237,13 +283,36 @@ fn a_receipt_after_the_session_changed_is_not_confirmed() {
     let scene = Scene::new("receipt-session", &["a"]);
     start(&scene, "s1");
     edit(&scene, 0, "f.txt", ReplyCapabilities::default());
-    tell(&scene, "a", &["--key", "t", "--todo", "--text", "待办乙"]);
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "待办乙",
+        ],
+    );
     let (_, receipt) = ext(&turn_end(&scene, "s1"));
     let receipt = receipt.expect("receipt");
     start(&scene, "s2");
     assert_eq!(receipt.confirm(), Ok(false));
-    assert!(held(&scene, "t").is_some(), "the new session still gets it");
+    assert!(
+        held(&scene, "t").is_some(),
+        "the note remains pending for s1"
+    );
     let (reply, receipt) = ext(&turn_end(&scene, "s2"));
+    assert!(
+        !text(&reply).contains("待办乙"),
+        "foreign session must not receive it: {reply:?}"
+    );
+    assert!(receipt.is_none(), "foreign session must not get a receipt");
+
+    // Returning to the addressed session is the legal delivery path.
+    start(&scene, "s1");
+    let (reply, receipt) = ext(&turn_end(&scene, "s1"));
     assert!(text(&reply).contains("待办乙"), "{reply:?}");
     assert_eq!(receipt.expect("receipt").confirm(), Ok(true));
 }
@@ -253,7 +322,18 @@ fn replay_receiver_confirms_after_consuming_the_reply() {
     let scene = Scene::new("receipt-native", &["a"]);
     start(&scene, "s1");
     edit(&scene, 0, "f.txt", ReplyCapabilities::default());
-    tell(&scene, "a", &["--key", "t", "--todo", "--text", "待办丙"]);
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "待办丙",
+        ],
+    );
     let reply = common::replay::input(&turn_end(&scene, "s1"), &NoResolvers);
     assert!(text(&reply).contains("待办丙"), "{reply:?}");
     assert!(held(&scene, "t").is_none());
@@ -283,7 +363,14 @@ fn broken_native_stdout_keeps_the_todo_for_the_next_hook() {
             &scene,
             "a",
             &[
-                "--key", "k", "--todo", "--text", "retry-me", "--path", "f.txt",
+                "--key",
+                "k",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "retry-me",
+                "--path",
+                "f.txt",
             ],
         );
         let path = scene.write("a", "f.txt", "one edit\n");

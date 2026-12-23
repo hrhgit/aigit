@@ -112,7 +112,16 @@ fn orphan_worktree_config_without_extension_is_ignored() {
     .unwrap();
     let told = scene.agent(
         &scene.dir("a"),
-        &["tell", "--key", "k", "--todo", "--text", "please check"],
+        &[
+            "tell",
+            "--key",
+            "k",
+            "--todo",
+            "--to",
+            "s1",
+            "--text",
+            "please check",
+        ],
     );
     assert_eq!(told["ok"], true, "{told}");
 

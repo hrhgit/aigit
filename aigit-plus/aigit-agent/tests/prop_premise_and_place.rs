@@ -153,7 +153,7 @@ proptest! {
         let mut s = DirState::fresh("/w");
         s.repo.version_tree = Some("t0".into());
         s.repo.main = Some("m0".into());
-        let mut w = Note::new(TELL, "k", true, vec!["f.txt".into()], "fix".into());
+        let mut w = Note::new(aigit_agent::core::delivery::note::RecipientSpec::one(""),TELL, "k", true, vec!["f.txt".into()], "fix".into());
         w.since = 1000;
         if track_version {
             let p = w.premise_mut();
@@ -309,10 +309,10 @@ proptest! {
         let note_keys: BTreeSet<String> = notes.into_iter().map(|n| format!("n-{n}")).collect();
         let todo_keys: BTreeSet<String> = todos.into_iter().map(|t| format!("t-{t}")).collect();
         for k in &note_keys {
-            tell(&scene, "a", &["--key", k, "--path", "f.txt", "--text", &format!("note {k}")]);
+            tell(&scene, "a", &["--key", k, "--path", "f.txt", "--to","s1","--text", &format!("note {k}")]);
         }
         for k in &todo_keys {
-            tell(&scene, "a", &["--key", k, "--todo", "--path", "f.txt", "--text", &format!("todo {k}")]);
+            tell(&scene, "a", &["--key", k, "--todo", "--path", "f.txt", "--to","s1","--text", &format!("todo {k}")]);
         }
         let before: BTreeSet<String> = undelivered(&scene, "a")
             .iter()
@@ -325,7 +325,7 @@ proptest! {
         let late = tell(
             &scene,
             "a",
-            &["--key", "after-note", "--path", "f.txt", "--text", "late note"],
+            &["--key", "after-note", "--path", "f.txt", "--to","s1","--text", "late note"],
         );
         prop_assert_eq!(&late["waiting"], &json!(false), "{}", late);
         let held: BTreeSet<String> = undelivered(&scene, "a")
@@ -351,7 +351,7 @@ proptest! {
         scene.edit("a", "sa", "src/lib.rs", &format!("pub fn x() {{ /* v1-{content} */ }}\n"));
         let ver1 = scene.version("a");
         let main1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
-        tell(&scene, "a", &["--key", "main-fix", "--todo", "--main", &main1, "--text", "fix main"]);
+        tell(&scene, "a", &["--key", "main-fix", "--todo", "--main", &main1, "--to","s1","--text", "fix main"]);
 
         // b 落地，主干前进；a 在同一个文件上再写一步，从 publish 得知主干变了。
         scene.edit("b", "sb", "g.txt", &format!("b-{content}\n"));
@@ -369,8 +369,8 @@ proptest! {
 
         // 看的是最新那一版：照常说（文件上一步刚改过，下一次能带话的时候说）；
         // 看的是树已变的旧版：先不说，held 里 reason 是 unconfirmed。
-        tell(&scene, "a", &["--key", "ver-new", "--version", &ver2, "--path", "src/lib.rs", "--text", "about lib"]);
-        tell(&scene, "a", &["--key", "ver-old", "--version", &ver1, "--path", "src/lib.rs", "--text", "about old lib"]);
+        tell(&scene, "a", &["--key", "ver-new", "--version", &ver2, "--path", "src/lib.rs", "--to","s1","--text", "about lib"]);
+        tell(&scene, "a", &["--key", "ver-old", "--version", &ver1, "--path", "src/lib.rs", "--to","s1","--text", "about old lib"]);
         let said = Scene::said(&scene.read_file("a", "sa", "g.txt"));
         prop_assert!(said.contains("about lib"), "a note on the latest version is said: {said}");
         prop_assert!(!said.contains("about old lib"), "a note on an older tree waits: {said}");

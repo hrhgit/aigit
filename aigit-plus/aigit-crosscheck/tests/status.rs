@@ -191,7 +191,7 @@ fn tell_is_on_by_default() {
     let log = lab.agent_log();
     assert!(log.contains(&format!("cwd={}", wire_path(&b))), "{log}");
     assert!(
-        log.contains("args=tell --key aigit-crosscheck:note:src/extra.rs --paths-from - --text")
+        log.contains("args=tell --key aigit-crosscheck:note:src/extra.rs --to-responsible --paths-from - --text")
             && log.contains("stdin=src/extra.rs,"),
         "{log}"
     );
@@ -204,7 +204,7 @@ fn tell_is_on_by_default() {
     let log = lab.agent_log();
     assert!(
         log.contains(
-            "args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --paths-from - --text"
+            "args=tell --key aigit-crosscheck:todo:src/extra.rs --to-responsible --todo --paths-from - --text"
         ) && log.contains("stdin=src/extra.rs,"),
         "另一方落地后要加 --todo：{log}"
     );
@@ -494,14 +494,14 @@ fn doc_and_comment_mentions_do_not_hide_real_code_use() {
     let log = lab.agent_log();
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --paths-from -",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/extra.rs --to-responsible --todo --paths-from -",
             wire_path(&b)
         )) && log.contains("stdin=src/extra.rs,"),
         "文档提及不能吞掉真实代码调用的 --todo：{log}"
     );
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/app.c --todo --paths-from -",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/app.c --to-responsible --todo --paths-from -",
             wire_path(&c)
         )) && log.contains("stdin=src/app.c,"),
         "前置注释不能吞掉后续代码行的 --todo：{log}"

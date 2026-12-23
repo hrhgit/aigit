@@ -42,7 +42,14 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
         return;
     }
     let text = texts::main_conflict(&paths);
-    let first = Note::new(CORE, FIRST, true, paths.clone(), text);
+    let first = Note::new(
+        state.responsible(&paths),
+        CORE,
+        FIRST,
+        true,
+        paths.clone(),
+        text,
+    );
     match &mut state.repo.main_conflict {
         // The same conflict, maybe with fewer files: undelivered notes name the
         // files as they are now; what was delivered of them stays delivered.
@@ -89,7 +96,14 @@ fn again(state: &mut DirState) {
         return;
     };
     let text = texts::main_conflict_again(&conflict.paths);
-    let note = Note::new(CORE, AGAIN, true, Vec::new(), text);
+    let note = Note::new(
+        state.responsible(&conflict.paths),
+        CORE,
+        AGAIN,
+        true,
+        Vec::new(),
+        text,
+    );
     state.put(note, false);
 }
 
@@ -228,7 +242,14 @@ fn put_peer_notes(state: &mut DirState, active_notes: Vec<(String, Vec<String>, 
         .map(|(key, paths, meta)| {
             let template = texts::peer_group_template(&[meta], &all_dirs);
             let text = texts::fill_at(&template, paths, &BTreeMap::new());
-            let mut note = Note::new(CORE, key, false, paths.clone(), text);
+            let mut note = Note::new(
+                state.responsible(&paths),
+                CORE,
+                key,
+                false,
+                paths.clone(),
+                text,
+            );
             note.keep = true;
             note.peer = Some(meta.clone());
             note.per_file = Some(PerFile {

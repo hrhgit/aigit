@@ -33,6 +33,7 @@ fn setup_v1_note(
             "f.txt",
             "--version",
             &v1,
+            "--to-responsible",
             "--text",
             text,
         ],
@@ -48,12 +49,31 @@ fn alpha_for(scene: &Scene) -> Host<'_> {
     Host::with_program(scene, "a", "alpha", prog)
 }
 
+/// Touch the attached file without changing the version. Hosts that cannot
+/// return context from AfterTool defer the note to the following BeforeModel.
+fn silent_read(host: &Host<'_>, id: &str, file: &str) -> serde_json::Value {
+    let mut ev = host.request_for("after_tool", "shared");
+    ev["replies"] = serde_json::json!({});
+    ev["event"]["tool"] = serde_json::json!({
+        "name": "read",
+        "id": id,
+        "writes": [],
+        "reads": [host.scene.dir(host.dir).join(file)],
+        "looks": [],
+        "command": null,
+        "ok": true,
+        "background": false
+    });
+    ev
+}
+
 #[test]
 fn inflight_versioned_note_reedit_updates_due_tree_so_failed_receipt_waits_for_confirm() {
     // Control: with no receipt in flight, editing f.txt to v2 updates due_tree to T2,
     // so BeforeModel waits during confirmWait=60 instead of delivering stale v1 as fresh.
     let (ctrl, _) = setup_v1_note("receipt-due-tree-ctrl", Some("60"), "k", "v1问题");
     let alpha_ctrl = alpha_for(&ctrl);
+    alpha_ctrl.response(&silent_read(&alpha_ctrl, "r1", "f.txt"), true);
     alpha_ctrl.response(
         &silent_after_edit(&alpha_ctrl, "shared", "e2", "f.txt", "v2\n"),
         true,
@@ -69,6 +89,7 @@ fn inflight_versioned_note_reedit_updates_due_tree_so_failed_receipt_waits_for_c
     // BeforeModel #2 must wait during confirmWait instead of delivering stale v1 as fresh.
     let (scene, v1) = setup_v1_note("receipt-due-tree-repro", Some("60"), "k", "v1问题");
     let alpha = alpha_for(&scene);
+    alpha.response(&silent_read(&alpha, "r1", "f.txt"), true);
     let mut bm1 = Guard(alpha.start(&alpha.request("before_model")));
     let r1 = read_json(&mut bm1.0);
     assert_eq!(r1["ack"], true, "{r1}");
@@ -85,6 +106,10 @@ fn inflight_versioned_note_reedit_updates_due_tree_so_failed_receipt_waits_for_c
     assert_eq!(send_ack(&mut bm1.0, 1, false)["confirmed"], false);
     assert!(bm1.0.wait().unwrap().success());
 
+    // A path-bound reminder is delivered only after the addressed file is
+    // accessed again. The replacement must still be visible at that legal
+    // boundary.
+    alpha.response(&silent_read(&alpha, "r2", "f.txt"), true);
     let mut bm2 = Guard(alpha.start(&alpha.request("before_model")));
     let r2 = read_json(&mut bm2.0);
     if r2["ack"] == true {
@@ -105,6 +130,7 @@ fn replacing_inflight_plain_note_with_new_version_text_does_not_swallow_it() {
     // Control: premise-only confirmation (--version v2) keeps `due=["f.txt"]` and delivers.
     let (ctrl, _) = setup_v1_note("receipt-replace-plain-ctrl", None, "k", "同文提示");
     let alpha_ctrl = alpha_for(&ctrl);
+    alpha_ctrl.response(&silent_read(&alpha_ctrl, "r1", "f.txt"), true);
     let mut c1 = Guard(alpha_ctrl.start(&alpha_ctrl.request("before_model")));
     assert_eq!(read_json(&mut c1.0)["ack"], true);
     alpha_ctrl.response(
@@ -122,6 +148,7 @@ fn replacing_inflight_plain_note_with_new_version_text_does_not_swallow_it() {
     // moved `last_files` to g.txt. After R1 fails, BeforeModel must still deliver "v2新提示".
     let (scene, _) = setup_v1_note("receipt-replace-plain-repro", None, "k", "v1旧提示");
     let alpha = alpha_for(&scene);
+    alpha.response(&silent_read(&alpha, "r1", "f.txt"), true);
     let mut bm1 = Guard(alpha.start(&alpha.request("before_model")));
     assert_eq!(read_json(&mut bm1.0)["ack"], true);
 
@@ -141,6 +168,7 @@ fn replacing_inflight_plain_note_with_new_version_text_does_not_swallow_it() {
             "f.txt",
             "--version",
             &v2,
+            "--to-responsible",
             "--text",
             "v2新提示",
         ],
@@ -148,6 +176,7 @@ fn replacing_inflight_plain_note_with_new_version_text_does_not_swallow_it() {
     assert_eq!(send_ack(&mut bm1.0, 1, false)["confirmed"], false);
     assert!(bm1.0.wait().unwrap().success());
 
+    alpha.response(&silent_read(&alpha, "r2", "f.txt"), true);
     let mut bm2 = Guard(alpha.start(&alpha.request("before_model")));
     let r2 = read_json(&mut bm2.0);
     if r2["ack"] == true {
@@ -184,6 +213,7 @@ fn replacing_inflight_turn_end_todo_with_new_text_retries_on_turn_start() {
             "--todo",
             "--version",
             &v1_ctrl,
+            "--to-responsible",
             "--text",
             "同文待办",
         ],
@@ -214,14 +244,32 @@ fn replacing_inflight_turn_end_todo_with_new_text_retries_on_turn_start() {
     tell(
         &scene,
         "a",
-        &["--key", "t", "--todo", "--version", &v1, "--text", "v1待办"],
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--version",
+            &v1,
+            "--to-responsible",
+            "--text",
+            "v1待办",
+        ],
     );
     let mut end = Guard(alpha.start(&alpha.request("turn_end")));
     assert_eq!(read_json(&mut end.0)["ack"], true);
     tell(
         &scene,
         "a",
-        &["--key", "t", "--todo", "--version", &v1, "--text", "v2待办"],
+        &[
+            "--key",
+            "t",
+            "--todo",
+            "--version",
+            &v1,
+            "--to-responsible",
+            "--text",
+            "v2待办",
+        ],
     );
     assert_eq!(send_ack(&mut end.0, 1, false)["confirmed"], false);
     assert!(end.0.wait().unwrap().success());

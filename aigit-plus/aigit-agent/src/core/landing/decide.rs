@@ -314,6 +314,7 @@ fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
         return;
     }
     let mut note = Note::new(
+        state.responsible(&files),
         CORE,
         CHECK_FAILED_NOTE,
         false,
@@ -323,10 +324,6 @@ fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
     note.keep = true;
     note.once = true;
     state.put(note, false);
-    if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
-        state.inbox.notes[i].due.clear();
-        state.inbox.notes[i].set_due_tree(None);
-    }
 }
 
 /// Wait once. The boundary reads the current directory snapshot after relocking.

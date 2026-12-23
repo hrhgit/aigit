@@ -21,12 +21,20 @@ fn own_command_after_main_came_in_does_not_tell_mains_files() {
     scene.write("b", "src/lib.rs", "pub fn x() {\n    2;\n}\n");
     let said = Scene::said(&scene.bash("b", "sb", "cargo fmt"));
     assert!(said.is_empty(), "{said}");
-    let state = scene.state("b");
-    assert_eq!(
-        state["session"]["last_files"][""],
-        serde_json::json!(["src/lib.rs"]),
-        "{state}"
+    let target = common::tell(
+        &scene,
+        "b",
+        &[
+            "--key",
+            "writer",
+            "--to-writers",
+            "--path",
+            "src/lib.rs",
+            "--text",
+            "writer",
+        ],
     );
+    assert_eq!(target["to"], serde_json::json!(["sb"]));
     // A command that changes nothing says nothing either.
     let said = Scene::said(&scene.bash("b", "sb", "cargo check"));
     assert!(said.is_empty(), "{said}");

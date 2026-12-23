@@ -109,7 +109,18 @@ fn agy_post_send_ambiguous_replies_are_unconfirmed_and_never_re_wake() {
             setup_idle_with_fallback(&format!("agy-tr-{label}"), &session, server.port);
         let msg = format!("aigit-test：修复 {label}");
 
-        let (c1, t1) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", &msg]);
+        let (c1, t1) = tell_cmd(
+            &scene,
+            "a",
+            &[
+                "--key",
+                "work",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                &msg,
+            ],
+        );
         assert_eq!(c1, 0, "{label}: {t1}");
         assert_eq!(t1["ok"], true, "{label}: {t1}");
 
@@ -124,7 +135,18 @@ fn agy_post_send_ambiguous_replies_are_unconfirmed_and_never_re_wake() {
         assert_unconfirmed(&scene, "work", label);
 
         // Next tell for the same todo MUST NOT automatically resend it.
-        let (c2, t2) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", &msg]);
+        let (c2, t2) = tell_cmd(
+            &scene,
+            "a",
+            &[
+                "--key",
+                "work",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                &msg,
+            ],
+        );
         assert_eq!(c2, 0, "{label}: {t2}");
         assert_eq!(
             server.requests().len(),
@@ -172,6 +194,7 @@ fn agy_explicit_refusal_allows_retry_to_chunked_200_without_fallback() {
             "--key",
             "work",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：明确拒绝对照",
         ],
@@ -196,6 +219,7 @@ fn agy_explicit_refusal_allows_retry_to_chunked_200_without_fallback() {
             "--key",
             "work",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：明确拒绝对照",
         ],
@@ -222,7 +246,14 @@ fn agy_connect_failure_keeps_idle_and_retries_after_fresh_log() {
     let (c1, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：连接失败对照"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：连接失败对照",
+        ],
     );
     assert_eq!(c1, 0);
     let st = scene.agent_status("a");
@@ -239,7 +270,14 @@ fn agy_connect_failure_keeps_idle_and_retries_after_fresh_log() {
     let (c2, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：连接失败对照"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：连接失败对照",
+        ],
     );
     assert_eq!(c2, 0);
     assert_eq!(live.take().len(), 1);
@@ -270,7 +308,14 @@ fn agy_concurrent_wake_dirty_wakes_only_new_todo_after_post_send_eof() {
             tell_cmd(
                 scene_ref,
                 "a",
-                &["--key", "work", "--todo", "--text", "first-eof-todo"],
+                &[
+                    "--key",
+                    "work",
+                    "--todo",
+                    "--to-responsible",
+                    "--text",
+                    "first-eof-todo",
+                ],
             )
         });
         arrived_rx
@@ -280,7 +325,14 @@ fn agy_concurrent_wake_dirty_wakes_only_new_todo_after_post_send_eof() {
         let (c2, t2) = tell_cmd(
             scene_ref,
             "a",
-            &["--key", "later", "--todo", "--text", "later-todo"],
+            &[
+                "--key",
+                "later",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "later-todo",
+            ],
         );
         assert_eq!(c2, 0, "{t2}");
         let _ = release_tx.send(());
@@ -318,7 +370,14 @@ fn agy_unconfirmed_todo_delivers_on_direct_stop() {
     let (c, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "work", "--todo", "--text", "deliver-on-stop"],
+        &[
+            "--key",
+            "work",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "deliver-on-stop",
+        ],
     );
     assert_eq!(c, 0);
     assert_unconfirmed(&scene, "work", "stop-deliver");
@@ -354,7 +413,11 @@ fn agy_read_timeout_is_unconfirmed_never_re_wakes_and_delivers_once_on_hook() {
     let msg = "aigit-test：agy 读超时后保留待办";
 
     let started = Instant::now();
-    let (c1, t1) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    let (c1, t1) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "work", "--todo", "--to-responsible", "--text", msg],
+    );
     let elapsed = started.elapsed();
     let _ = release_tx.send(());
     assert_eq!(c1, 0, "{t1}");
@@ -387,7 +450,11 @@ fn agy_read_timeout_is_unconfirmed_never_re_wakes_and_delivers_once_on_hook() {
     );
 
     // Next tell for the same todo MUST NOT re-wake.
-    let (c2, t2) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    let (c2, t2) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "work", "--todo", "--to-responsible", "--text", msg],
+    );
     assert_eq!(c2, 0, "{t2}");
     assert_eq!(t2["ok"], true, "{t2}");
     assert_eq!(

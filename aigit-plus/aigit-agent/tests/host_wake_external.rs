@@ -219,7 +219,14 @@ fn explicit_failed_and_pre_spawn_rejections_keep_idle_and_allow_retry_to_deliver
         .arg("-C")
         .arg(scene.dir("a"))
         .args([
-            "agent", "tell", "--key", "work", "--todo", "--text", "retry-me",
+            "agent",
+            "tell",
+            "--key",
+            "work",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "retry-me",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

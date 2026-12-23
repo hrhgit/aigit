@@ -92,7 +92,8 @@ fn bisect_finds_middle_culprit_and_only_runs_broken_block() {
         "{agent_log}"
     );
     assert!(
-        agent_log.contains("args=tell --key aigit-test --todo --paths-from - --text"),
+        agent_log
+            .contains("args=tell --key aigit-test --to-responsible --todo --paths-from - --text"),
         "{agent_log}"
     );
     assert!(agent_log.contains("stdin=a/file.txt,"), "{agent_log}");

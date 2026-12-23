@@ -35,10 +35,20 @@ fn a_file_written_in_another_work_directory_is_recorded_there() {
         "Edit",
         json!({"file_path": "f.txt"}),
     ));
-    assert_eq!(
-        scene.state("a")["session"]["last_files"][""],
-        json!(["f.txt"])
+    let target = common::tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "writer",
+            "--to-writers",
+            "--path",
+            "f.txt",
+            "--text",
+            "writer",
+        ],
     );
+    assert_eq!(target["to"], json!(["sa"]));
 }
 
 #[test]
@@ -171,6 +181,8 @@ fn cross_dir_read_does_not_hijack_target_session_or_looklog() {
             "keep-note",
             "--path",
             "f.txt",
+            "--to",
+            "sb",
             "--text",
             "aigit-x：留给 b 的附注",
         ],
@@ -183,6 +195,7 @@ fn cross_dir_read_does_not_hijack_target_session_or_looklog() {
             "note-g",
             "--path",
             "g.txt",
+            "--shared",
             "--text",
             "aigit-x：g.txt 附注",
         ],
@@ -225,6 +238,8 @@ fn cross_dir_write_records_without_hijacking_target_session_or_looklog() {
             "keep-note",
             "--path",
             "f.txt",
+            "--to",
+            "sb",
             "--text",
             "aigit-x：留给 b 的附注",
         ],
@@ -237,6 +252,7 @@ fn cross_dir_write_records_without_hijacking_target_session_or_looklog() {
             "note-g",
             "--path",
             "g.txt",
+            "--shared",
             "--text",
             "aigit-x：g.txt 附注",
         ],

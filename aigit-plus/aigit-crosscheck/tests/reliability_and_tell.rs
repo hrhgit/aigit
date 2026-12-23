@@ -102,8 +102,9 @@ fn per_file_keys_isolate_todo_from_note_and_omit_jargon() {
     let note_a = entries
         .iter()
         .find(|e| {
-            e.contains("--key aigit-crosscheck:note:src/a.rs --paths-from - --text")
-                && e.contains("stdin=src/a.rs,")
+            e.contains(
+                "--key aigit-crosscheck:note:src/a.rs --to-responsible --paths-from - --text",
+            ) && e.contains("stdin=src/a.rs,")
         })
         .unwrap_or_else(|| panic!("应为 src/a.rs 单独发 note 键：{entries:?}"));
     assert!(
@@ -118,7 +119,7 @@ fn per_file_keys_isolate_todo_from_note_and_omit_jargon() {
     let todo_b = entries
         .iter()
         .find(|e| {
-            e.contains("--key aigit-crosscheck:todo:src/b.rs --todo --paths-from - --text")
+            e.contains("--key aigit-crosscheck:todo:src/b.rs --to-responsible --todo --paths-from - --text")
                 && e.contains("stdin=src/b.rs,")
         })
         .unwrap_or_else(|| panic!("应为 src/b.rs 单独发 todo 键：{entries:?}"));
@@ -168,7 +169,8 @@ fn uninstall_clears_told_todos_before_removing_on_event() {
 
     let before = lab.agent_log();
     assert!(
-        before.contains("args=tell --key aigit-crosscheck:todo:src/extra.rs --todo"),
+        before
+            .contains("args=tell --key aigit-crosscheck:todo:src/extra.rs --to-responsible --todo"),
         "{before}"
     );
 

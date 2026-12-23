@@ -183,7 +183,18 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
     );
     common::replay::input(&s_a, &NoResolvers);
     common::replay::input(&stop_a_unverified, &NoResolvers);
-    tell(&scene, "a", &["--key", "k1", "--todo", "--text", "todo-a"]);
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "todo-a",
+        ],
+    );
     let root_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     core::wake_dir_with(&scene.data(), &root_a, &registry).unwrap();
     assert!(log.lock().unwrap().is_empty());
@@ -219,7 +230,18 @@ fn fictional_fifth_host_reverse_wake_checks_idle_and_outcomes() {
     );
     common::replay::input(&s_b, &NoResolvers);
     common::replay::input(&stop_b_unverified, &NoResolvers);
-    tell(&scene, "b", &["--key", "kb", "--todo", "--text", "todo-b"]);
+    tell(
+        &scene,
+        "b",
+        &[
+            "--key",
+            "kb",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "todo-b",
+        ],
+    );
     let root_b = scene.git(&scene.dir("b"), &["rev-parse", "--show-toplevel"]);
     core::wake_dir_with(&scene.data(), &root_b, &registry).unwrap();
     assert_eq!(undelivered(&scene, "b").len(), 1);
@@ -272,7 +294,18 @@ fn fictional_fifth_host_reverse_wake_isolation_and_nowake() {
     );
     common::replay::input(&s_c, &NoResolvers);
     common::replay::input(&stop_c, &NoResolvers);
-    tell(&scene, "c", &["--key", "kc", "--todo", "--text", "todo-c"]);
+    tell(
+        &scene,
+        "c",
+        &[
+            "--key",
+            "kc",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "todo-c",
+        ],
+    );
     let root_c = scene.git(&scene.dir("c"), &["rev-parse", "--show-toplevel"]);
     core::wake_dir_with(&scene.data(), &root_c, &registry).unwrap();
     assert!(log.lock().unwrap().is_empty());
@@ -294,7 +327,14 @@ fn fictional_fifth_host_reverse_wake_isolation_and_nowake() {
     tell(
         &scene,
         "a",
-        &["--key", "k-miss", "--todo", "--text", "miss"],
+        &[
+            "--key",
+            "k-miss",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "miss",
+        ],
     );
     let root_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     core::wake_dir_with(&scene.data(), &root_a, &empty_reg).unwrap();

@@ -1,4 +1,4 @@
-//! Turn-end delivery role: turning undelivered todos into a continuation
+//! Turn-end delivery role: turning undelivered addressed notes into a continuation
 //! request (`hand_over`) and deferring undeliverable todos to the next turn
 //! (`mark_due_next_turn`).
 
@@ -11,10 +11,10 @@ use crate::core::landing;
 use crate::core::run::now;
 use crate::core::state::DirState;
 
-/// Mark the picked todos as handed over and drop finished non-kept notes.
+/// Mark the picked notes as handed over and drop finished non-kept notes.
 /// Held for a write receipt, `mark_said` keeps `due_next_turn` set so a
 /// reply that never got written is handed over again at the next turn.
-fn finish_todos(
+fn finish_handover(
     state: &mut DirState,
     picked: &[usize],
     ticket: Option<&Ticket>,
@@ -32,7 +32,7 @@ fn finish_todos(
     state.tidy();
 }
 
-/// At the end of a turn: hand over, as one request to go on, the todos `mine`
+/// At the end of a turn: hand over, as one request to go on, the notes `mine`
 /// picks that were never said, except those waiting for their teller to confirm
 /// them (`premise.rs`). Not when the turn was itself kept going, or the host
 /// cannot keep it going: they wait for the next end.
@@ -47,7 +47,7 @@ pub(in crate::core) fn hand_over<'t>(
         return Reply::Nothing;
     }
     let at = now();
-    let Some((picked, reason)) = select::pick_todos(state, mine, wait, at, false) else {
+    let Some((picked, reason)) = select::pick_handover(state, mine, wait, at, false) else {
         return Reply::Nothing;
     };
     let reply = Reply::Continue { reason };
@@ -55,7 +55,7 @@ pub(in crate::core) fn hand_over<'t>(
     if !carry.replies.allows(&reply) {
         return Reply::Nothing;
     }
-    finish_todos(state, &picked, carry.ticket, event, at);
+    finish_handover(state, &picked, carry.ticket, event, at);
     reply
 }
 

@@ -28,6 +28,8 @@ fn multifile_todo_finishes_once_delivered_in_full_across_all_readers() {
             "f.txt",
             "--path",
             "g.txt",
+            "--to",
+            "s1",
             "--text",
             "fix both files",
         ],
@@ -79,6 +81,8 @@ fn multi_path_note_finishes_after_any_attached_path_is_touched() {
             "f.txt",
             "--path",
             "g.txt",
+            "--to",
+            "s1",
             "--text",
             "note both",
         ],
@@ -116,6 +120,8 @@ fn say_visitor_appends_maybe_stale_under_pure_premise_without_stale_since() {
             &old_head,
             "--path",
             "f.txt",
+            "--to",
+            "sa",
             "--text",
             "check note",
         ],
@@ -219,7 +225,9 @@ fn caught_up_skip_and_status_hide_agree_via_is_idle_without_work() {
     // Trigger refresh while `a` is idle: caught_up skips writing note AND status shows none.
     scene.agent(
         &scene.dir("a"),
-        &["tell", "--todo", "--key", "ping", "--text", "ping"],
+        &[
+            "tell", "--todo", "--key", "ping", "--to", "s1", "--text", "ping",
+        ],
     );
     let words = scene.state("a")["inbox"]["notes"]
         .as_array()

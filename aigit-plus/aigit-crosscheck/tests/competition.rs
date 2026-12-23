@@ -234,7 +234,7 @@ fn landing_during_analysis_sends_only_the_current_todo() {
     let log = lab.agent_log();
     assert_eq!(log.matches("--text").count(), 1, "{log}");
     assert!(
-        log.contains("aigit-crosscheck:todo:src/use.rs --todo"),
+        log.contains("aigit-crosscheck:todo:src/use.rs --to-responsible --todo"),
         "{log}"
     );
     assert!(

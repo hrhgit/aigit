@@ -19,8 +19,15 @@ pub enum TellTarget<'a> {
     Change(&'a str),
     /// 调用方已知本机工作目录，直接走 `aigit -C <目录> agent tell`。
     LocalDir(&'a str),
-    /// 只交给这个会话。目录切换会话后，后来的会话不会拿到这句话。
-    LocalSession { dir: &'a str, session: &'a str },
+}
+
+/// 工作目录只决定把请求送到哪里。收件人在写入提醒时确定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TellRecipient<'a> {
+    Id(&'a str),
+    Writers,
+    Responsible,
+    Shared,
 }
 
 /// 要对这个键做什么。
@@ -28,6 +35,7 @@ pub enum TellTarget<'a> {
 pub enum TellAction<'a> {
     /// 交一句话（`--text`），可选 `--todo`、挂接路径（自动走 `--paths-from -`）与前提（`--version`/`--main`）。
     Say {
+        to: TellRecipient<'a>,
         text: &'a str,
         todo: bool,
         paths: &'a [String],
@@ -131,13 +139,11 @@ pub fn send_tell_with<F>(cwd: &Path, req: &TellReq<'_>, mut run: F) -> TellRepor
 where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
-    let (mut tell_args, stdin_text) = match build_tell_args(req.key, req.action) {
+    let (tell_args, stdin_text) = match build_tell_args(req.key, req.action) {
         Ok(built) => built,
         Err(report) => return *report,
     };
-    if let TellTarget::LocalSession { session, .. } = req.target {
-        tell_args.extend(["--to", session]);
-    }
+
     let dir = match resolve_target(cwd, req.target, &mut run) {
         Ok(dir) => dir,
         Err(report) => return *report,
@@ -154,6 +160,7 @@ fn build_tell_args<'a>(
     let mut stdin_text = None;
     match action {
         TellAction::Say {
+            to,
             text,
             todo,
             paths,
@@ -170,6 +177,12 @@ fn build_tell_args<'a>(
                     }),
                     command: None,
                 }));
+            }
+            match to {
+                TellRecipient::Id(id) => args.extend(["--to", id]),
+                TellRecipient::Writers => args.push("--to-writers"),
+                TellRecipient::Responsible => args.push("--to-responsible"),
+                TellRecipient::Shared => args.push("--shared"),
             }
             if todo {
                 args.push("--todo");
@@ -209,7 +222,7 @@ where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
     match target {
-        TellTarget::LocalDir(dir) | TellTarget::LocalSession { dir, .. } => Ok(dir.to_string()),
+        TellTarget::LocalDir(dir) => Ok(dir.to_string()),
         TellTarget::Change(change) => {
             let exec = match run(cwd, &["show", change, "--json"], None) {
                 Ok(exec) => exec,

@@ -26,7 +26,7 @@ fn help_prints_usage_and_runs_nothing() {
         "install",
         "uninstall",
         "status",
-        "tell",
+        "note",
         "context",
         "wake-token",
         "on-event",
@@ -99,7 +99,9 @@ fn help_prints_usage_and_runs_nothing() {
     // `--help` as the value of an option is a value.
     let out = scene.agent(
         &dir,
-        &["tell", "--key", "k", "--todo", "--text", "--help", "--json"],
+        &[
+            "tell", "--key", "k", "--todo", "--to", "s1", "--text", "--help", "--json",
+        ],
     );
     assert_eq!(out["ok"], true, "{out}");
 }
@@ -114,7 +116,7 @@ fn leading_json_and_human_error_contract() {
         &["--json", "agent", "status"],
         &["--json", "agent", "wake-token"],
         &[
-            "--json", "agent", "tell", "--key", "k1", "--todo", "--text", "fix",
+            "--json", "agent", "tell", "--key", "k1", "--todo", "--to", "s1", "--text", "fix",
         ],
         &["--json", "agent", "uninstall"],
     ] {

@@ -560,6 +560,7 @@ mod tests {
         for (field, expected) in [
             (r#""format":9,"#.to_owned(), "9".to_owned()),
             (r#""format":10,"#.to_owned(), "10".to_owned()),
+            (r#""format":11,"#.to_owned(), "11".to_owned()),
             (
                 format!(r#""format":{},"#, FORMAT + 1),
                 (FORMAT + 1).to_string(),

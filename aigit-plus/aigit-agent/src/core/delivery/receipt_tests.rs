@@ -33,6 +33,7 @@ fn loud(ticket: Option<&Ticket>) -> Carry<'_> {
 
 fn peer(id: &str, dir: &str) -> Note {
     let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         CORE,
         &format!("peer:{id}"),
         false,
@@ -75,7 +76,14 @@ fn merged_peer_notes_settle_immediately_without_write_receipt() {
 fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
     let mut s = DirState::fresh("/w");
     s.put(
-        Note::new(CORE, "k", true, vec!["f.txt".into()], "话".into()),
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            CORE,
+            "k",
+            true,
+            vec!["f.txt".into()],
+            "话".into(),
+        ),
         false,
     );
     let ticket = Ticket::new();
@@ -89,8 +97,11 @@ fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
     s.inbox.notes[0].pending.as_mut().unwrap().pid = std::process::id();
     s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
     assert!(!s.inbox.notes[0].in_flight(0, now()), "overdue");
-    // Said again from `due`, now directly.
-    let again = say(&mut s, loud(None), &event(), MAIN, &[], Wait::default);
+    assert_eq!(
+        say(&mut s, loud(None), &event(), MAIN, &[], Wait::default),
+        Reply::Nothing
+    );
+    let again = edit(&mut s, loud(None));
     assert!(matches!(&again, Reply::Context { text } if text.contains("话")));
     // Said in full: a finished core todo is tidied away.
     assert!(s.note(CORE, "k").is_none(), "{:?}", s.inbox.notes);
@@ -99,7 +110,17 @@ fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
 #[test]
 fn a_changed_note_does_not_match_its_receipt() {
     let mut s = DirState::fresh("/w");
-    s.put(Note::new(CORE, "k", true, vec![], "办这件".into()), false);
+    s.put(
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            CORE,
+            "k",
+            true,
+            vec![],
+            "办这件".into(),
+        ),
+        false,
+    );
     s.inbox.notes[0].due_next_turn = true;
     let ticket = Ticket::new();
     let mut ev = event();
@@ -166,7 +187,14 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
 fn premise_move_invalidates_inflight_receipt_and_same_premise_preserves_it() {
     let mut s = DirState::fresh("/w");
     s.repo.main = Some("m1".into());
-    let mut w = Note::new(TELL, "tests", true, vec![], "请修测试".into());
+    let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "tests",
+        true,
+        vec![],
+        "请修测试".into(),
+    );
     w.since = now();
     w.due_next_turn = true;
     w.premise_mut().main = Some("m1".into());
@@ -220,7 +248,14 @@ fn premise_move_invalidates_inflight_receipt_and_same_premise_preserves_it() {
 fn stale_session_gen_pending_does_not_block_current_session_delivery() {
     let mut s = DirState::fresh("/w");
     s.session.session_gen = 1;
-    let mut w = Note::new(CORE, "k", true, vec![], "办这件".into());
+    let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        CORE,
+        "k",
+        true,
+        vec![],
+        "办这件".into(),
+    );
     w.due_next_turn = true;
     s.inbox.notes.push(w);
 
@@ -279,7 +314,14 @@ fn stale_session_gen_pending_does_not_block_current_session_delivery() {
 fn premise_move_invalidates_wake_lease_while_same_premise_preserves_it() {
     let mut s = DirState::fresh("/w");
     s.repo.main = Some("m1".into());
-    let mut w = Note::new(TELL, "tests", true, vec![], "请修测试".into());
+    let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "tests",
+        true,
+        vec![],
+        "请修测试".into(),
+    );
     w.since = now();
     w.premise_mut().main = Some("m1".into());
     s.inbox.notes.push(w);
@@ -321,7 +363,14 @@ fn say_visitor_respects_live_receipt_and_ignores_stale_session_gen() {
     let mut s = DirState::fresh("/w");
     s.session.session_gen = 1;
     s.put(
-        Note::new(TELL, "k", true, vec!["f.txt".into()], "注意 f".into()),
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "k",
+            true,
+            vec!["f.txt".into()],
+            "注意 f".into(),
+        ),
         false,
     );
     let ticket = Ticket::new();

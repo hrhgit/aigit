@@ -47,7 +47,7 @@ fn bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
 
     let dirs_home = scene.data().join("agent/dirs");
     // Truncated JSON (power cut) counts as corrupt and rebuilds cleanly.
-    fs::write(&state_path, br#"{"format":11,"dir":"#).unwrap();
+    fs::write(&state_path, br#"{"format":12,"dir":"#).unwrap();
 
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let alarm = st["alarms"]
@@ -167,7 +167,7 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
         &scene,
         "b",
         &[
-            "--todo", "--key", "t1", "--path", "f.txt", "--text", "fix b",
+            "--todo", "--key", "t1", "--path", "f.txt", "--to", "s1", "--text", "fix b",
         ],
     );
     scene.session_end("b", "sb");
@@ -249,7 +249,11 @@ fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");
     scene.session_start("c", "sc");
-    tell(&scene, "c", &["--key", "fix-c", "--todo", "--text", "修 c"]);
+    tell(
+        &scene,
+        "c",
+        &["--key", "fix-c", "--todo", "--to", "s1", "--text", "修 c"],
+    );
 
     let b_state_path = scene.state_file("b");
     let c_state_path = scene.state_file("c");
@@ -469,7 +473,16 @@ fn format9_format10_and_future_states_are_rejected_and_preserved_without_auto_cl
         // `tell` fails explicitly and preserves state + sidecars untouched.
         let tell_out = scene.agent(
             &a,
-            &["tell", "--key", "k1", "--todo", "--text", "must fail"],
+            &[
+                "tell",
+                "--key",
+                "k1",
+                "--todo",
+                "--to",
+                "s1",
+                "--text",
+                "must fail",
+            ],
         );
         assert_eq!(tell_out["ok"], false, "{tell_out}");
         let tell_msg = tell_out["message"].as_str().unwrap_or("");

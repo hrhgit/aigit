@@ -185,6 +185,7 @@ pub fn send_tell(
         dir,
         TELL_KEY,
         TellAction::Say {
+            to: aigit_plugin_kit::tell::TellRecipient::Responsible,
             text,
             todo: true,
             paths,
@@ -231,6 +232,7 @@ pub fn send_gone_note_key(
         dir,
         key,
         TellAction::Say {
+            to: aigit_plugin_kit::tell::TellRecipient::Responsible,
             text,
             todo: false,
             paths,
@@ -290,6 +292,7 @@ pub fn release_checking(repo: &Repo, dir: &str, texts: &[String], paths: &[Strin
             dir,
             TELL_KEY,
             TellAction::Say {
+                to: aigit_plugin_kit::tell::TellRecipient::Responsible,
                 text: &joined,
                 todo: true,
                 paths,

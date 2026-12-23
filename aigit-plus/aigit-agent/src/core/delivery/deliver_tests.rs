@@ -46,6 +46,7 @@ fn first_touch_delivers_all_files_in_a_per_file_note() {
     let paths = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
     let template = "{files} 变了";
     let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         CORE,
         "k",
         false,
@@ -102,6 +103,7 @@ fn first_touch_delivers_all_files_in_a_per_file_note() {
 fn multi_recipient_note_is_read_once_by_each_address() {
     let mut s = DirState::fresh("/w");
     let mut note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "multi",
         false,
@@ -137,7 +139,14 @@ fn multi_recipient_note_is_read_once_by_each_address() {
 #[test]
 fn same_key_and_text_with_new_recipient_delivers_to_new_address() {
     let mut s = DirState::fresh("/w");
-    let mut first = Note::new(TELL, "k", false, vec!["a.rs".into()], "同一段话".into());
+    let mut first = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "k",
+        false,
+        vec!["a.rs".into()],
+        "同一段话".into(),
+    );
     first.to_ids(["old-agent"]);
     s.put(first, false);
 
@@ -147,7 +156,14 @@ fn same_key_and_text_with_new_recipient_delivers_to_new_address() {
     ));
     assert!(s.note(TELL, "k").unwrap().finished());
 
-    let mut second = Note::new(TELL, "k", false, vec!["a.rs".into()], "同一段话".into());
+    let mut second = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "k",
+        false,
+        vec!["a.rs".into()],
+        "同一段话".into(),
+    );
     second.to_ids(["new-agent"]);
     assert!(s.put(second, false));
     assert_eq!(
@@ -172,6 +188,7 @@ fn same_key_and_text_with_new_recipient_delivers_to_new_address() {
 fn deferred_explicit_note_is_delivered_only_to_its_recipient() {
     let mut s = DirState::fresh("/w");
     let mut note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "deferred",
         false,
@@ -211,7 +228,7 @@ fn deferred_explicit_note_is_delivered_only_to_its_recipient() {
         caps(true),
         &event(),
         "target",
-        &[],
+        &["b.rs".into()],
         Wait::default,
     ));
     assert_eq!(got, "（aigit 转交）`a.rs`、`b.rs` 延后通知");
@@ -222,6 +239,7 @@ fn deferred_explicit_note_is_delivered_only_to_its_recipient() {
 fn core_main_reminder_matches_named_session_but_not_independent_subagent() {
     let mut s = DirState::fresh("/w");
     let mut core_note = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         CORE,
         "internal",
         false,
@@ -231,7 +249,14 @@ fn core_main_reminder_matches_named_session_but_not_independent_subagent() {
     core_note.to_ids([MAIN]);
     s.put(core_note, false);
 
-    let mut tell_empty = Note::new(TELL, "empty", false, vec!["a.rs".into()], "空地址".into());
+    let mut tell_empty = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "empty",
+        false,
+        vec!["a.rs".into()],
+        "空地址".into(),
+    );
     tell_empty.to_ids([MAIN]);
     s.put(tell_empty, false);
 
@@ -276,6 +301,7 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
     let mut s = DirState::fresh("/w");
     let paths = vec!["a.rs".into(), "b.rs".into()];
     let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         CORE,
         "caught-up",
         false,
@@ -289,7 +315,14 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
         hunks: Default::default(),
     });
     s.put(w, false);
-    let other = Note::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
+    let other = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        CORE,
+        "o",
+        false,
+        vec!["a.rs".into()],
+        "别的".into(),
+    );
     s.put(other, false);
 
     let loud = caps(true);
@@ -332,6 +365,7 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
 fn directory_prefix_note_matches_files_under_directory_not_siblings() {
     let mut s = DirState::fresh("/w");
     let w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "tests",
         false,
@@ -382,7 +416,14 @@ fn maybe_stale_distinguishes_files_main_and_both_premises() {
     let mut s = DirState::fresh("/w");
     s.repo.version_tree = Some("t1".into());
     s.repo.main = Some("m1".into());
-    let mut w = Note::new(TELL, "k", true, vec![], "请修".into());
+    let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "k",
+        true,
+        vec![],
+        "请修".into(),
+    );
     {
         let p = w.premise_mut();
         p.version = Some("v1".into());
@@ -409,6 +450,7 @@ fn once_plain_note_finishes_all_paths_on_first_delivery() {
     let mut s = DirState::fresh("/w");
     let loud = caps(true);
     let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         CORE,
         "check-failed",
         false,
@@ -476,7 +518,7 @@ fn truncated_handover_only_finishes_notices_in_the_message() {
     reverted::notify(&mut state, &items, items.len());
     let mut told = std::collections::BTreeSet::new();
     while let Some((indices, text)) =
-        select::pick_todos(&state, |_| true, Default::default(), 1, false)
+        select::pick_handover(&state, |_| true, Default::default(), 1, false)
     {
         assert!(indices.len() < 20);
         for i in &indices {
@@ -498,7 +540,14 @@ fn revert_touched_at_a_silent_tool_waits_for_a_boundary_or_the_same_path() {
     let mut s = DirState::fresh("/w");
     let paths = vec!["f".into()];
     s.put(
-        Note::new(CORE, "reverted:1", true, paths.clone(), "撤回".into()),
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            CORE,
+            "reverted:1",
+            true,
+            paths.clone(),
+            "撤回".into(),
+        ),
         false,
     );
     assert_eq!(
@@ -506,17 +555,11 @@ fn revert_touched_at_a_silent_tool_waits_for_a_boundary_or_the_same_path() {
         Reply::Nothing
     );
     let loud = caps(true);
-    assert!(
-        text(say(
-            &mut s,
-            loud,
-            &event(),
-            MAIN,
-            &["g".into()],
-            Wait::default
-        ))
-        .contains("撤回")
+    assert_eq!(
+        say(&mut s, loud, &event(), MAIN, &["g".into()], Wait::default),
+        Reply::Nothing
     );
+    assert!(text(say(&mut s, loud, &event(), MAIN, &paths, Wait::default)).contains("撤回"));
     let mut next = event();
     next.moment = Moment::TurnStart;
     assert_eq!(
@@ -531,6 +574,7 @@ fn peer_notes_on_same_file_merge_into_one_sentence_even_across_due_delivery() {
     let mut s = DirState::fresh("/wt/me");
     let make_peer = |id: &str, dir: &str, activity: PeerActivity| {
         let mut w = Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
             CORE,
             &format!("peer:{id}"),
             false,
@@ -571,7 +615,14 @@ fn peer_notes_on_same_file_merge_into_one_sentence_even_across_due_delivery() {
 
     // Next loud hook delivers both peers merged into a single sentence.
     let loud = caps(true);
-    let got = text(say(&mut s, loud, &event(), MAIN, &[], Wait::default));
+    let got = text(say(
+        &mut s,
+        loud,
+        &event(),
+        MAIN,
+        &["f.txt".into()],
+        Wait::default,
+    ));
     assert_eq!(got.lines().count(), 1, "must merge into one line: {got}");
     assert_eq!(
         got,
@@ -670,7 +721,14 @@ fn idle_without_work_is_false_while_task_hold_is_open() {
 fn due_next_turn_todo_waits_while_premise_unconfirmed_and_delivers_once_confirmed() {
     let mut s = DirState::fresh("/w");
     s.repo.main = Some("m2".into());
-    let mut w = Note::new(TELL, "tests", true, vec!["f.txt".into()], "请修测试".into());
+    let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "tests",
+        true,
+        vec!["f.txt".into()],
+        "请修测试".into(),
+    );
     w.since = now();
     w.due_next_turn = true;
     w.premise_mut().main = Some("m1".into());
@@ -706,7 +764,14 @@ fn due_next_turn_todo_waits_while_premise_unconfirmed_and_delivers_once_confirme
 fn say_visitor_checks_premise_lazily_only_on_matching_files() {
     let mut s = DirState::fresh("/w");
     s.repo.main = Some("m2".into());
-    let mut w = Note::new(TELL, "n", false, vec!["a.rs".into()], "注意 a".into());
+    let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "n",
+        false,
+        vec!["a.rs".into()],
+        "注意 a".into(),
+    );
     w.since = now();
     w.premise_mut().main = Some("m1".into());
     s.inbox.notes.push(w);

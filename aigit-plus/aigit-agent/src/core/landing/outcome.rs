@@ -397,7 +397,14 @@ fn apply_env_fault(
     } else if state.note(CORE, &key).is_none() {
         let files = resolve_files(entry);
         if !files.is_empty() {
-            let mut note = Note::new(CORE, &key, false, files, texts::land_env_note(&shown));
+            let mut note = Note::new(
+                state.responsible(&files),
+                CORE,
+                &key,
+                false,
+                files,
+                texts::land_env_note(&shown),
+            );
             note.keep = true;
             state.put(note, false);
         }
@@ -421,7 +428,7 @@ fn apply_land_failed(
     if state.note(CORE, &key).is_none() {
         let files = resolve_files(entry);
         let text = format!("{}\n{}", texts::not_landed(""), texts::quoted(shown));
-        let mut note = Note::new(CORE, &key, true, files, text);
+        let mut note = Note::new(state.responsible(&files), CORE, &key, true, files, text);
         note.keep = true;
         note.conflict_rejection = entry.is_conflict();
         state.put(note, false);
@@ -525,7 +532,7 @@ fn sync_queue_alarms_with(
             alarm.by.as_deref(),
             alarm.message.as_deref(),
         );
-        let mut note = Note::new(CORE, &key, false, paths, text);
+        let mut note = Note::new(state.responsible(&paths), CORE, &key, false, paths, text);
         note.keep = true;
         state.put(note, false);
     }

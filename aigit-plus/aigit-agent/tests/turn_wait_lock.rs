@@ -141,6 +141,8 @@ fn post_wait_status_releases_lock_for_concurrent_tell_and_retains_note() {
             "--key",
             "during-status",
             "--todo",
+            "--to",
+            "s1",
             "--text",
             "arrived during post-wait status",
         ],

@@ -44,7 +44,7 @@ pub(in crate::core) fn say<'t>(
 /// The same after a call that read `read` whole or `read_ranges` partially:
 /// ordinary path-bound notes return the complete note and file group on any
 /// read or change to an attached file (once per recipient address, or once
-/// overall for `accessor`); notes with `read_clears` (`caught-up`) silently
+/// per reader for shared notes); notes with `read_clears` (`caught-up`) silently
 /// clear files read whole and exclude hunks covered by partial reads.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::core) fn say_read<'t>(
@@ -166,7 +166,20 @@ fn compose(
             }
             continue;
         }
-        if peer::is_peer_note(w) {
+        let per_file = peer::is_peer_note(w) || w.read_clears;
+        let paths = if per_file { changed } else { &touched };
+        let current = !matching_untold_paths(w, paths).is_empty();
+        let resume = event.moment == Moment::BeforeModel && w.before_model.contains(settle_as);
+        if w.access.is_none() && !current && !resume {
+            apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
+            continue;
+        }
+        if current && !can && event.moment == Moment::AfterTool {
+            state.inbox.notes[i]
+                .before_model
+                .insert(settle_as.to_string());
+        }
+        if peer::is_peer_note(&state.inbox.notes[i]) {
             collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
             continue;
         }
@@ -253,8 +266,9 @@ fn deliver_path_note(
 ) {
     let note = &state.inbox.notes[i];
     let per_file = note.read_clears;
-    // One read queues the entire group. Only a later edit of a related file
-    // can change the version the sender needs to confirm for a queued note.
+    // A path access starts a pending delivery. Once it is pending, a later
+    // read must not move the premise's reference tree again. Only a new edit
+    // can establish a newer source version for the sender to confirm.
     let triggered = if per_file || !note.due.is_empty() {
         changed
     } else {

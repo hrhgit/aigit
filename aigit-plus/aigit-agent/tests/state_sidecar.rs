@@ -137,6 +137,7 @@ fn stale_sidecar_from_prior_session_does_not_pollute_new_session() {
             "--todo",
             "--path",
             "f.txt",
+            "--to-responsible",
             "--text",
             "fix f in s2",
         ],
@@ -145,7 +146,7 @@ fn stale_sidecar_from_prior_session_does_not_pollute_new_session() {
         .into_iter()
         .find(|w| w["key"] == "k2")
         .expect("k2 undelivered");
-    assert_eq!(k2["to"]["mode"], "accessor", "{k2}");
+    assert_eq!(k2["to"]["ids"], serde_json::json!(["s2"]), "{k2}");
 
     scene.edit("a", "s2", "g.txt", "v1\n");
     let s2_old = fs::read(&sidecar_path).expect("s2 sidecar exists");
@@ -207,12 +208,12 @@ fn recovered_state_ignores_orphan_sidecar_and_switch_session_ends_subagents() {
         &scene,
         "a",
         &[
-            "--key", "k1", "--todo", "--path", "f.txt", "--text", "fix f",
+            "--key", "k1", "--todo", "--path", "f.txt", "--to", "s1", "--text", "fix f",
         ],
     );
     let st = scene.agent_status("a");
     assert_eq!(st["recovered"], true, "{st}");
-    assert_eq!(st["held"][0]["to"]["mode"], "accessor");
+    assert_eq!(st["held"][0]["to"]["ids"], serde_json::json!(["s1"]));
     assert!(!sidecar_path.exists());
 
     let scene2 = Scene::new("switch-ends-sub", &["a"]);
@@ -235,13 +236,20 @@ fn recovered_state_ignores_orphan_sidecar_and_switch_session_ends_subagents() {
             "--todo",
             "--path",
             "f.txt",
+            "--to-responsible",
             "--text",
-            "must reach s2",
+            "must stay with the original writer",
         ],
     );
-    assert_eq!(undelivered(&scene2, "a")[0]["to"]["mode"], "accessor");
+    assert_eq!(
+        undelivered(&scene2, "a")[0]["to"]["ids"],
+        serde_json::json!(["sub-orphan"])
+    );
     scene2.session_start("a", "s2");
-    assert_eq!(undelivered(&scene2, "a")[0]["to"]["mode"], "accessor");
+    assert_eq!(
+        undelivered(&scene2, "a")[0]["to"]["ids"],
+        serde_json::json!(["sub-orphan"])
+    );
 }
 
 #[test]
@@ -266,7 +274,15 @@ fn sidecar_load_propagates_io_error_and_recovers_corrupt_json() {
     let told = scene2.agent(
         &scene2.dir("a"),
         &[
-            "tell", "--key", "k", "--todo", "--path", "f.txt", "--text", "hi",
+            "tell",
+            "--key",
+            "k",
+            "--todo",
+            "--path",
+            "f.txt",
+            "--to-responsible",
+            "--text",
+            "hi",
         ],
     );
     assert_eq!(told["ok"], false, "{told}");
@@ -298,7 +314,15 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
     tell(
         &scene,
         "a",
-        &["--key", "keep-todo", "--todo", "--text", "important todo"],
+        &[
+            "--key",
+            "keep-todo",
+            "--todo",
+            "--to",
+            "sa",
+            "--text",
+            "important todo",
+        ],
     );
     scene.session_end("a", "sa");
 
@@ -325,7 +349,9 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
         tell(
             &scene,
             "a",
-            &["--key", &key, "--path", "f.txt", "--text", &msg],
+            &[
+                "--key", &key, "--path", "f.txt", "--to", "sa", "--text", &msg,
+            ],
         );
     }
     let st = scene.state("a");

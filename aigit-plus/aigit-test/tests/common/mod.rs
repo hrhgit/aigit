@@ -84,6 +84,25 @@ impl Lab {
         self.data().join("test")
     }
 
+    pub fn start_session(&self, dir: &Path, host: &str, id: &str) -> PathBuf {
+        let adapter = self.register_host(host);
+        let payload = serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "cwd": dir,
+            "session_id": id
+        });
+        let out = self.run_program(
+            &adapter,
+            dir,
+            &["hook", "SessionStart"],
+            &[],
+            Some(&payload.to_string()),
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+        adapter
+    }
+
     pub fn register_host(&self, host: &str) -> PathBuf {
         let bin = format!("aigit-agent-{host}");
         let program = aigit_plugin_kit::testing::build_bin(

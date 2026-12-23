@@ -84,24 +84,20 @@ pub struct PerFile {
 }
 
 /// Who receives a note. This is a routing choice, not an ownership or
-/// hierarchy relation. `Accessor` lets the actor that touches an attached
+/// hierarchy relation. `Shared` lets the actor that touches an attached
 /// path receive the note. `Ids` keeps the exact addresses supplied by the
 /// sender, including addresses that are currently offline or ended.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RecipientSpec {
-    #[default]
-    Accessor,
-    Ids {
-        ids: Vec<String>,
-    },
-}
-
-fn is_accessor(to: &RecipientSpec) -> bool {
-    matches!(to, RecipientSpec::Accessor)
+    Shared,
+    Ids { ids: Vec<String> },
 }
 
 impl RecipientSpec {
+    pub fn one(id: &str) -> Self {
+        Self::ids([id])
+    }
     pub fn ids<I, S>(ids: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -118,14 +114,13 @@ impl RecipientSpec {
 
     pub fn matches(&self, agent: &str) -> bool {
         match self {
-            Self::Accessor => true,
+            Self::Shared => true,
             Self::Ids { ids } => ids.iter().any(|id| id == agent),
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     /// What it is about; with `from`, a newer note replaces the older one.
     pub key: String,
@@ -134,53 +129,53 @@ pub struct Note {
     /// Something to act on, rather than a plain note to read.
     pub todo: bool,
     /// The files it hangs on (relative to the workdir, deduplicated).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// A session-scoped annotation materialized for a particular reader.
     /// The source stays in the sidecar, the inbox owns delivery and read state.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
     /// Explicit recipients or the actor that accesses an attached path.
     /// This never changes because a file was edited and is never inferred
     /// from a file writer.
-    #[serde(default, skip_serializing_if = "is_accessor")]
     pub to: RecipientSpec,
     pub text: String,
     pub since: u64,
     /// Files it has been delivered at. Kept for path rendering and the
-    /// `Accessor` route.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// `Shared` route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<String>,
     /// The note fingerprint last read by each recipient. An ended recipient
     /// is still a valid address, so its marker is retained.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub read_by: BTreeMap<String, u64>,
-    /// Files to take as changed at the next moment that can carry notes:
-    /// changed one step before the note was hung, or changed at a moment
-    /// the host could not carry notes.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Paths awaiting confirmation of a version or a host write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub due: Vec<String>,
+    /// The host can only display this tool's result before its next model call.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub before_model: std::collections::BTreeSet<String>,
     /// When it was first delivered.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<u64>,
     /// Kept once done, until withdrawn.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
     /// Reading a file silently clears it (e.g. `caught-up`).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_clears: bool,
     /// Delivered at most once across all attached `paths`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
     /// Optional per-file template & spots rendering.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_file: Option<PerFile>,
     /// Optional version/main/checking premise state.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premise: Option<Premise>,
     /// Short in-flight waking window (seconds since epoch) while `host.wake()`
     /// runs outside the directory lock, preventing duplicate delivery.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waking_until: Option<u64>,
     /// No confirmation of a reverse call: deliver in context, don't wake again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -206,7 +201,14 @@ const MAX_KEPT_DONE: usize = 256;
 
 impl Note {
     /// A note from `from` under `key`, not delivered yet.
-    pub fn new(from: &str, key: &str, todo: bool, paths: Vec<String>, text: String) -> Note {
+    pub fn new(
+        to: RecipientSpec,
+        from: &str,
+        key: &str,
+        todo: bool,
+        paths: Vec<String>,
+        text: String,
+    ) -> Note {
         let mut unique = Vec::with_capacity(paths.len());
         if paths.len() <= 32 {
             for p in paths {
@@ -223,13 +225,30 @@ impl Note {
             }
         }
         Note {
+            to,
             key: key.into(),
             from: from.into(),
             todo,
             paths: unique,
             text,
             keep: from == TELL,
-            ..Note::default()
+            before_model: Default::default(),
+            since: 0,
+            access: None,
+            told: vec![],
+            read_by: BTreeMap::new(),
+            due: vec![],
+            said: None,
+            read_clears: false,
+            once: false,
+            per_file: None,
+            premise: None,
+            waking_until: None,
+            wake_unconfirmed: false,
+            pending: None,
+            due_next_turn: false,
+            peer: None,
+            conflict_rejection: false,
         }
     }
 
@@ -239,10 +258,6 @@ impl Note {
         S: Into<String>,
     {
         self.to = RecipientSpec::ids(ids);
-    }
-
-    pub fn for_accessor(&mut self) {
-        self.to = RecipientSpec::Accessor;
     }
 
     pub fn has_explicit_recipients(&self) -> bool {
@@ -255,7 +270,7 @@ impl Note {
     /// and never make `""` a wildcard for `tell` notes.
     pub fn matched_recipient<'a>(&self, actor: &'a str, is_session_self: bool) -> Option<&'a str> {
         match &self.to {
-            RecipientSpec::Accessor => Some(actor),
+            RecipientSpec::Shared => Some(actor),
             RecipientSpec::Ids { ids } => {
                 if ids.iter().any(|id| id == actor) {
                     return Some(actor);
@@ -285,25 +300,19 @@ impl Note {
     }
 
     pub fn was_read_by(&self, agent: &str) -> bool {
-        if !self.has_explicit_recipients() {
-            return false;
-        }
         self.read_by
             .get(agent)
             .is_some_and(|revision| *revision == super::receipt::fingerprint(self))
     }
 
     pub fn mark_read_by(&mut self, agent: &str) {
-        if !self.has_explicit_recipients() {
-            return;
-        }
         self.read_by
             .insert(agent.to_string(), super::receipt::fingerprint(self));
     }
 
     pub(super) fn all_explicit_recipients_read(&self) -> bool {
         match &self.to {
-            RecipientSpec::Accessor => true,
+            RecipientSpec::Shared => false,
             RecipientSpec::Ids { ids } if ids.is_empty() => true,
             RecipientSpec::Ids { ids } => ids.iter().all(|id| self.was_read_by(id)),
         }
@@ -377,13 +386,20 @@ impl Note {
         }
         match &self.to {
             RecipientSpec::Ids { ids } if !ids.is_empty() => self.all_explicit_recipients_read(),
+            RecipientSpec::Shared => false,
             _ => self.said.is_some(),
         }
     }
 
     /// Said as a whole (at the end of a turn), or taken as said (dropped).
     pub fn finish(&mut self, at: u64) {
+        if let RecipientSpec::Ids { ids } = &self.to {
+            for id in ids.clone() {
+                self.mark_read_by(&id);
+            }
+        }
         self.told = self.paths.clone();
+        self.before_model.clear();
         self.due.clear();
         self.due_next_turn = false;
         self.set_due_tree(None);
@@ -491,6 +507,34 @@ pub fn is_session_self_for(event: &HookEvent, actor: &str) -> bool {
 }
 
 impl DirState {
+    pub fn writers_for(&self, paths: &[String]) -> Vec<String> {
+        let mut ids = std::collections::BTreeSet::new();
+        for path in paths {
+            for (file, writer) in self
+                .session
+                .writers
+                .range(path.clone()..)
+                .take_while(|(file, _)| file.starts_with(path))
+            {
+                if path_matches(file, path) {
+                    let id = if writer.is_empty() {
+                        self.session.id.as_deref().unwrap_or(MAIN)
+                    } else {
+                        writer
+                    };
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+        ids.into_iter().collect()
+    }
+    pub fn responsible(&self, paths: &[String]) -> RecipientSpec {
+        let mut ids = self.writers_for(paths);
+        if ids.is_empty() {
+            ids.push(self.session.id.clone().unwrap_or_default());
+        }
+        RecipientSpec::ids(ids)
+    }
     pub fn note(&self, from: &str, key: &str) -> Option<&Note> {
         self.find(from, key).map(|i| &self.inbox.notes[i])
     }
@@ -522,35 +566,16 @@ impl DirState {
         let old = old.map(|i| self.inbox.notes.remove(i));
         note.since = at;
         if let Some(o) = &old {
-            if carry {
-                let to = if matches!(&note.to, RecipientSpec::Accessor) {
-                    o.to.clone()
-                } else {
-                    note.to.clone()
-                };
+            if carry && note.to == o.to {
                 note.since = o.since;
                 note.told = keep_in(&o.told, &note.paths);
                 note.said = o.said;
-                if to == o.to {
-                    note.read_by = o.read_by.clone();
-                }
-                note.to = to;
+                note.read_by = o.read_by.clone();
             }
             super::select::inherit_replaced_triggers(&mut note, o);
         }
         // A note's recipient is supplied by its sender. The next read or write
         // only triggers delivery and never claims ownership of the note.
-        self.apply_last_files_due(&mut note);
-        if self.session.ended.is_some()
-            && !note.todo
-            && !note.has_explicit_recipients()
-            && !reverted::is_note(&note)
-        {
-            if note.from == CORE {
-                return false;
-            }
-            note.finish(at);
-        }
         let waits = !note.finished();
         self.inbox.notes.push(note);
         if !waits {
@@ -591,26 +616,6 @@ impl DirState {
         true
     }
 
-    /// Queue any path of `note` changed on the immediately preceding step into
-    /// `note.due` (shared by `put` and direct `caught_up` updates). The writer
-    /// is only a trigger fact. It never changes the note's recipient.
-    pub(in crate::core) fn apply_last_files_due(&self, note: &mut Note) {
-        let last_files: Vec<&String> = self.session.last_files.values().flatten().collect();
-        let mut added_due = false;
-        for p in &note.paths {
-            if last_files.iter().any(|f| path_matches(f, p))
-                && !note.told.contains(p)
-                && !note.due.contains(p)
-            {
-                note.due.push(p.clone());
-                added_due = true;
-            }
-        }
-        if added_due && note.premise.is_some() {
-            note.set_due_tree(self.repo.version_tree.clone());
-        }
-    }
-
     /// Queue an unattached one-shot core note for `agent` in `inbox.notes`,
     /// deduplicating identical unfinished notes already queued for that agent.
     /// Delivered on the current hook when the host can carry `Context`, or kept
@@ -629,9 +634,16 @@ impl DirState {
             }
             idx += 1;
         };
-        let mut w = Note::new(CORE, &key, false, Vec::new(), text);
+        let mut w = Note::new(
+            RecipientSpec::ids([agent]),
+            CORE,
+            &key,
+            false,
+            Vec::new(),
+            text,
+        );
         w.since = now();
-        w.to_ids([agent.to_string()]);
+
         self.inbox.notes.push(w);
         self.inbox.notes.len() - 1
     }
@@ -648,7 +660,14 @@ impl DirState {
             return;
         }
         let at = now();
-        let mut w = Note::new(CORE, key, false, Vec::new(), text);
+        let mut w = Note::new(
+            RecipientSpec::ids([MAIN]),
+            CORE,
+            key,
+            false,
+            Vec::new(),
+            text,
+        );
         w.since = at;
         w.keep = true;
         w.finish(at);

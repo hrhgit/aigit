@@ -1,7 +1,7 @@
 //! Commands for people and other plugins: `aigit agent tell`, `install`,
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
-use super::delivery::note::{CORE, Note, TELL};
+use super::delivery::note::{CORE, Note, RecipientSpec, TELL};
 use super::place::Place;
 use super::run::{MAIN_REF, now};
 use super::state;
@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> [--to <接收者>]... [--todo] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
+pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> (--to <接收者>... | --to-writers | --to-responsible | --shared) [--todo] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
 
 /// A failure, as aigit reports one.
 pub fn failure(code: &'static str, message: impl Into<String>) -> Value {
@@ -36,6 +36,9 @@ struct TellArgs {
     raw_paths: Vec<String>,
     paths_from: Vec<String>,
     to: Vec<String>,
+    writers: bool,
+    responsible: bool,
+    shared: bool,
     version: Option<String>,
     main: Option<String>,
 }
@@ -89,6 +92,7 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
     let mut raw_paths = Vec::new();
     let mut paths_from = Vec::new();
     let mut to = Vec::new();
+    let (mut writers, mut responsible, mut shared) = (false, false, false);
     let mut version = None;
     let mut main = None;
 
@@ -101,6 +105,9 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
         };
         match (name, inline) {
             ("--todo", None) => todo = true,
+            ("--to-writers", None) => writers = true,
+            ("--to-responsible", None) => responsible = true,
+            ("--shared", None) => shared = true,
             ("--clear", None) => clear = true,
             ("--checking", None) => checking = true,
             // `tell` always prints JSON.
@@ -121,7 +128,7 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
                     "--path" => raw_paths.push(value),
                     "--paths-from" => paths_from.push(value),
                     "--to" => {
-                        if value.is_empty() {
+                        if value.trim().is_empty() {
                             return Err(failure("usage", "--to 后面要给接收者地址"));
                         }
                         to.push(value);
@@ -152,12 +159,25 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
         raw_paths,
         paths_from,
         to,
+        writers,
+        responsible,
+        shared,
         version,
         main,
     };
     parsed.form = form_of(&parsed, text, clear, checking)?;
-    if !parsed.to.is_empty() && !matches!(parsed.form, Form::Say(_)) {
-        return Err(failure("usage", "--to 只能和 --text 一起用"));
+    let modes = [!parsed.to.is_empty(), writers, responsible, shared]
+        .into_iter()
+        .filter(|v| *v)
+        .count();
+    if modes > 1 || (modes > 0 && !matches!(parsed.form, Form::Say(_))) {
+        return Err(failure("usage", "发送新提醒时只能选一种收件方式"));
+    }
+    if shared && todo {
+        return Err(failure(
+            "usage",
+            "共享提醒只供读改相关文件时查看，待办请指定接收者",
+        ));
     }
     commit_arg("--version", parsed.version.as_ref())?;
     commit_arg("--main", parsed.main.as_ref())?;
@@ -286,12 +306,23 @@ fn main_commit(place: &Place, given: &str) -> Result<(String, String), Value> {
 /// them again; they wait (`premise.rs`). `--clear` takes back what has not
 /// been said (and forgets what has, so the same words would be said again).
 pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
-    let parsed = parse_tell_args(args)?;
+    let mut parsed = parse_tell_args(args)?;
     let paths = collect_paths(&parsed.raw_paths, &parsed.paths_from)?;
     if matches!(parsed.form, Form::Say(_)) && !parsed.todo && paths.is_empty() {
         return Err(failure(
             "no_paths",
             "知道就行的话要挂在文件上，请加 --path 或 --paths-from；要 agent 办的事请加 --todo",
+        ));
+    }
+    if matches!(parsed.form, Form::Say(_))
+        && !parsed.shared
+        && !parsed.writers
+        && !parsed.responsible
+        && parsed.to.is_empty()
+    {
+        return Err(failure(
+            "no_recipient",
+            "请用 --to 指定接收者，按文件找修改者用 --to-writers，共享附注用 --shared",
         ));
     }
     let Some(place) = Place::locate(cwd) else {
@@ -307,8 +338,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let main = main.map(|m| main_commit(&place, m)).transpose()?;
     let state_error = |e| failure("state", e);
     let mut locked = state::lock_light(&place.data(), &root).map_err(state_error)?;
-    // Load recent file changes so a new note can include the immediately preceding step.
-    if matches!(parsed.form, Form::Say(_)) && !paths.is_empty() {
+    if (parsed.writers || parsed.responsible) && !paths.is_empty() {
         locked.ensure_seen_loaded().map_err(state_error)?;
     }
     let state = &mut locked.state;
@@ -327,7 +357,24 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
                 || (super::reverted::is_key(&key) && state.withdraw(CORE, &key));
         }
         Form::Say(text) => {
-            let mut note = Note::new(TELL, &key, todo, paths.clone(), text);
+            if parsed.writers || parsed.responsible {
+                parsed.to = state.writers_for(&paths);
+                if parsed.responsible && parsed.to.is_empty() {
+                    parsed.to.extend(state.session.id.clone());
+                }
+                if parsed.to.is_empty() || parsed.to.iter().any(String::is_empty) {
+                    return Err(failure(
+                        "no_recipient",
+                        "找不到接收者，请指定会话或子任务编号",
+                    ));
+                }
+            }
+            let to = if parsed.shared {
+                RecipientSpec::Shared
+            } else {
+                RecipientSpec::ids(parsed.to.clone())
+            };
+            let mut note = Note::new(to, TELL, &key, todo, paths.clone(), text);
             if let Some((commit, tree)) = &version {
                 let p = note.premise_mut();
                 p.version = Some(commit.clone());
@@ -336,9 +383,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             if let Some(m) = &main {
                 note.premise_mut().main = Some(m.clone());
             }
-            if !parsed.to.is_empty() {
-                note.to_ids(parsed.to.clone());
-            }
+
             // Explicit addresses stay eligible even after their session ends.
             waiting = state.put(note, false);
             should_wake = todo && waiting;
@@ -388,7 +433,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         "key": key,
         "todo": todo,
         "paths": paths,
-        "to": parsed.to,
+        "to": parsed.to, "shared":parsed.shared,
         "version": version.as_ref().map(|(commit, _)| commit),
         "main": main,
         "waiting": waiting,

@@ -158,7 +158,9 @@ fn race_with_end(next: Option<&str>) {
             let told = tell(
                 &scene,
                 "a",
-                &["--todo", "--key", "late", "--text", "new task"],
+                &[
+                    "--todo", "--key", "late", "--to", "s1", "--text", "new task",
+                ],
             );
             assert_eq!(told["waiting"], true, "{told}");
             let state = scene.state("a");
@@ -218,7 +220,9 @@ fn concurrent_tell_during_session_end_preserves_both_tell_and_revert_note() {
         let told = tell(
             &scene,
             "a",
-            &["--todo", "--key", "late", "--text", "new task"],
+            &[
+                "--todo", "--key", "late", "--to", "s1", "--text", "new task",
+            ],
         );
         assert_eq!(told["waiting"], true, "{told}");
     });

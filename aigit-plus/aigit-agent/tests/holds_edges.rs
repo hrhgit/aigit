@@ -31,6 +31,7 @@ fn stale_stop_after_wait_confirmed_does_not_release_new_session_hold() {
             &v1,
             "--path",
             "f.txt",
+            "--to-responsible",
             "--text",
             "fix v1",
         ],
@@ -445,7 +446,18 @@ fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
             .status
             .success()
     );
-    let told = scene.agent(&dir, &["tell", "--key", "k", "--todo", "--text", "fix me"]);
+    let told = scene.agent(
+        &dir,
+        &[
+            "tell",
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "fix me",
+        ],
+    );
     assert_eq!(told["ok"], true, "{told}");
 
     let codex_stop = json!({
@@ -524,7 +536,7 @@ fn unsupported_format_preserved_corrupt_rebuilt_and_background_hold_clamped() {
     assert_eq!(fs::read(&state_path).unwrap(), wrong_fmt);
 
     // Truncated JSON (power cut) still recovers cleanly with `recovered = true`.
-    fs::write(&state_path, br#"{"format":11,"dir":"#).unwrap();
+    fs::write(&state_path, br#"{"format":12,"dir":"#).unwrap();
     scene.edit("a", "s1", "src/lib.rs", "pub fn ok() {}\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(

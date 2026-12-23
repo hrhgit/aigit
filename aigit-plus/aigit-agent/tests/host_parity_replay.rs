@@ -315,6 +315,7 @@ fn verify_host_parity(f: &HostFixture) {
                 "n1",
                 "--path",
                 "f.txt",
+                "--to-responsible",
                 "--text",
                 "aigit-test：留意 f",
             ],
@@ -346,7 +347,14 @@ fn verify_host_parity(f: &HostFixture) {
         tell(
             scene,
             "a",
-            &["--key", "t1", "--todo", "--text", "aigit-test：收尾待办"],
+            &[
+                "--key",
+                "t1",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "aigit-test：收尾待办",
+            ],
         );
     }
     let (no_cont_reply, _) = replay_one(f.stop_no_continue);

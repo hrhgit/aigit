@@ -278,9 +278,6 @@ fn finish_lead<'a>(
     }
     landing::report_boundary(&mut locked.state);
 
-    if plan.can_continue {
-        locked.state.session.last_files.clear();
-    }
     locked.state.clear_due();
     hang_publish_failed(&mut locked.state, actor_id, publish_error.as_deref());
 
@@ -381,8 +378,15 @@ fn hang_publish_failed(state: &mut DirState, actor_id: &str, error: Option<&str>
     }
     if let Some(error) = error {
         let text = super::texts::publish_failed(error);
-        let mut note = Note::new(CORE, PUBLISH_FAILED, true, Vec::new(), text);
-        note.to_ids([actor_id.to_string()]);
+        let note = Note::new(
+            crate::core::delivery::note::RecipientSpec::one(actor_id),
+            CORE,
+            PUBLISH_FAILED,
+            true,
+            Vec::new(),
+            text,
+        );
+
         state.put(note, false);
     }
 }

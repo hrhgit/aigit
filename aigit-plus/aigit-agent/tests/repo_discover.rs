@@ -30,7 +30,10 @@ fn status_and_wake_token_run_in_the_git_directory() {
     let token = scene.agent(&gitdir, &["wake-token", "--json"]);
     assert_eq!(token["ok"], true, "{token}");
     // Telling is about one work directory: not the git directory.
-    let told = scene.agent(&gitdir, &["tell", "--key", "k", "--todo", "--text", "x"]);
+    let told = scene.agent(
+        &gitdir,
+        &["tell", "--key", "k", "--todo", "--to", "s1", "--text", "x"],
+    );
     assert_eq!(told["error"], "not_aigit", "{told}");
 }
 
@@ -216,7 +219,17 @@ fn tell_rejects_dot_git_paths() {
     for bad in [".git", ".git/config", "./.git/HEAD", r".git\index"] {
         let res = scene.agent(
             &scene.dir("a"),
-            &["tell", "--key", "k", "--path", bad, "--text", "never fires"],
+            &[
+                "tell",
+                "--key",
+                "k",
+                "--path",
+                bad,
+                "--to",
+                "s1",
+                "--text",
+                "never fires",
+            ],
         );
         assert_eq!(res["ok"], false, "expected error for {bad}: {res}");
         assert_eq!(res["error"], "usage", "expected usage for {bad}: {res}");
@@ -287,7 +300,16 @@ fn aigit_dir_env_is_always_ignored_in_favor_of_common_aigit() {
         run_with_dir(
             &scene.dir("a"),
             &custom,
-            &["tell", "--key", "k", "--todo", "--text", "common dir"],
+            &[
+                "tell",
+                "--key",
+                "k",
+                "--todo",
+                "--to",
+                "s1",
+                "--text",
+                "common dir"
+            ],
         )
         .status
         .success()

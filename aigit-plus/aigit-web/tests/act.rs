@@ -247,7 +247,8 @@ fn when_a_command_fails_the_page_gets_the_reason() {
     for bad in [
         json!({"op": "land", "change": "--to=HEAD"}),
         json!({"op": "explode"}),
-        json!({"op": "tell", "dir": "/nowhere", "text": "hi"}),
+        json!({"op": "tell", "dir": "/nowhere", "to":"s1", "text": "hi"}),
+        json!({"op": "tell", "dir": a.to_string_lossy(), "text": "missing recipient"}),
         json!({"op": "tell", "dir": a.to_string_lossy(), "text": "  "}),
     ] {
         let (code, out) = act(addr, &token, &bad);
@@ -286,6 +287,7 @@ fn a_note_for_a_dir_goes_through_agent_tell() {
     let args = std::fs::read_to_string(&log).unwrap();
     let args: Vec<&str> = args.lines().collect();
     assert_eq!(args[0], "tell");
+    assert!(args.contains(&"--to-writers"), "{args:?}");
     assert!(
         args.windows(2)
             .any(|w| w[0] == "--key" && w[1].starts_with("web-")),
@@ -371,7 +373,7 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
     );
     assert!(!ran_flag.exists(), "没找到程序时插件不该跑过");
 
-    let tell_body = json!({"op": "tell", "dir": a.to_string_lossy(), "text": "hello"});
+    let tell_body = json!({"op": "tell", "dir": a.to_string_lossy(), "to":"s1", "text": "hello"});
     let (_, tell_out) = act(addr, &token, &tell_body);
     let tell_msg = tell_out["message"].as_str().unwrap_or("");
     assert_eq!(tell_out["ok"], false, "{tell_out}");

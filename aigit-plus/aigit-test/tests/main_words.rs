@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 fn lab_with_agent(name: &str) -> (Lab, PathBuf) {
     let lab = Lab::new(name);
     lab.link_bin(agent_bin(), "aigit-agent");
-    lab.register_host("claude");
     let gate = lab.root.join("gate");
     fs::write(&gate, "").unwrap();
     let cmd = format!(
@@ -79,6 +78,7 @@ fn turn_end(lab: &Lab, dir: &Path) -> String {
 /// `w1` lands a change that breaks block `a`; aigit-test tells it, for that main.
 fn broken(lab: &Lab) -> (PathBuf, String) {
     let w1 = lab.connect("w1");
+    lab.start_session(&w1, "claude", "s1");
     let m1 = lab.land_keep_change(&w1, "a/file.txt", "bad\n");
     lab.wait_tested(&m1);
     let t = told(lab, &w1);
@@ -143,6 +143,7 @@ fn regression_tells_only_culprit_dir_on_changed_files_and_clears_on_fix() {
     let (lab, _gate) = lab_with_agent("main-words-culprit-only");
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");
+    lab.register_host("claude");
     // Ensure both directories have active agent states before the failure.
     assert!(turn_end(&lab, &w1).is_empty());
     assert!(turn_end(&lab, &w2).is_empty());

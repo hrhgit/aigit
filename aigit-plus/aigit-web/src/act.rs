@@ -213,6 +213,14 @@ fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
         target,
         key: &key,
         action: TellAction::Say {
+            to: match req.get("to") {
+                None if !paths.is_empty() => aigit_plugin_kit::tell::TellRecipient::Writers,
+                None => return usage("tell", "没有填写文件时，请指定接收者编号"),
+                Some(Value::String(id)) if !id.trim().is_empty() => {
+                    aigit_plugin_kit::tell::TellRecipient::Id(id.trim())
+                }
+                _ => return usage("tell", "请填写接收者编号"),
+            },
             text: &prefixed,
             todo,
             paths: &paths,

@@ -108,7 +108,18 @@ fn dsh_post_send_ambiguous_replies_are_unconfirmed_and_never_re_wake() {
         let scene = setup_idle_dsh(&format!("dsh-tr-{label}"), &session, server.port, token);
         let msg = format!("aigit-test：dsh 修复 {label}");
 
-        let (c1, t1) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", &msg]);
+        let (c1, t1) = tell_cmd(
+            &scene,
+            "a",
+            &[
+                "--key",
+                "work",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                &msg,
+            ],
+        );
         assert_eq!(c1, 0, "{label}: {t1}");
         assert_eq!(t1["ok"], true, "{label}: {t1}");
 
@@ -124,7 +135,18 @@ fn dsh_post_send_ambiguous_replies_are_unconfirmed_and_never_re_wake() {
         assert_unconfirmed(&scene, "work", label);
 
         // Next tell for the same todo MUST NOT automatically resend it.
-        let (c2, t2) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", &msg]);
+        let (c2, t2) = tell_cmd(
+            &scene,
+            "a",
+            &[
+                "--key",
+                "work",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                &msg,
+            ],
+        );
         assert_eq!(c2, 0, "{label}: {t2}");
         assert_eq!(
             server.requests().len(),
@@ -163,7 +185,14 @@ fn dsh_unconfirmed_stays_suppressed_after_reidle_while_fresh_todo_can_wake() {
     let (c1, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "old", "--todo", "--text", "hold-for-hook"],
+        &[
+            "--key",
+            "old",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "hold-for-hook",
+        ],
     );
     assert_eq!(c1, 0);
     assert_eq!(server.requests().len(), 1);
@@ -177,7 +206,14 @@ fn dsh_unconfirmed_stays_suppressed_after_reidle_while_fresh_todo_can_wake() {
     let (c2, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "old", "--todo", "--text", "hold-for-hook"],
+        &[
+            "--key",
+            "old",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "hold-for-hook",
+        ],
     );
     assert_eq!(c2, 0);
     assert_eq!(server.requests().len(), 1);
@@ -186,7 +222,14 @@ fn dsh_unconfirmed_stays_suppressed_after_reidle_while_fresh_todo_can_wake() {
     let (c3, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "fresh", "--todo", "--text", "fresh-only"],
+        &[
+            "--key",
+            "fresh",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "fresh-only",
+        ],
     );
     assert_eq!(c3, 0);
     let reqs = server.requests();
@@ -227,7 +270,14 @@ fn dsh_explicit_refusal_connect_failure_and_success_keep_semantics() {
     let (c1, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "work", "--todo", "--text", "dsh-retry-me"],
+        &[
+            "--key",
+            "work",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "dsh-retry-me",
+        ],
     );
     assert_eq!(c1, 0);
     let st1 = scene.agent_status("a");
@@ -239,7 +289,14 @@ fn dsh_explicit_refusal_connect_failure_and_success_keep_semantics() {
     let (c2, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "work", "--todo", "--text", "dsh-retry-me"],
+        &[
+            "--key",
+            "work",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "dsh-retry-me",
+        ],
     );
     assert_eq!(c2, 0);
     let st2 = scene.agent_status("a");
@@ -251,7 +308,14 @@ fn dsh_explicit_refusal_connect_failure_and_success_keep_semantics() {
     let (c3, _) = tell_cmd(
         &scene,
         "a",
-        &["--key", "work", "--todo", "--text", "dsh-retry-me"],
+        &[
+            "--key",
+            "work",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "dsh-retry-me",
+        ],
     );
     assert_eq!(c3, 0);
     assert_eq!(server.requests().len(), 3);
@@ -269,7 +333,14 @@ fn dsh_explicit_refusal_connect_failure_and_success_keep_semantics() {
     let (c4, _) = tell_cmd(
         &scene_conn,
         "a",
-        &["--key", "k", "--todo", "--text", "dsh-conn-retry"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "dsh-conn-retry",
+        ],
     );
     assert_eq!(c4, 0);
     let st4 = scene_conn.agent_status("a");
@@ -285,7 +356,14 @@ fn dsh_explicit_refusal_connect_failure_and_success_keep_semantics() {
     let (c5, _) = tell_cmd(
         &scene_conn,
         "a",
-        &["--key", "k", "--todo", "--text", "dsh-conn-retry"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "dsh-conn-retry",
+        ],
     );
     assert_eq!(c5, 0);
     assert_eq!(live.take().len(), 1);
@@ -318,7 +396,14 @@ fn dsh_concurrent_wake_dirty_wakes_only_new_todo_after_post_send_eof() {
             tell_cmd(
                 scene_ref,
                 "a",
-                &["--key", "work", "--todo", "--text", "dsh-first-eof"],
+                &[
+                    "--key",
+                    "work",
+                    "--todo",
+                    "--to-responsible",
+                    "--text",
+                    "dsh-first-eof",
+                ],
             )
         });
         arrived_rx
@@ -328,7 +413,14 @@ fn dsh_concurrent_wake_dirty_wakes_only_new_todo_after_post_send_eof() {
         let (c2, t2) = tell_cmd(
             scene_ref,
             "a",
-            &["--key", "later", "--todo", "--text", "dsh-later-todo"],
+            &[
+                "--key",
+                "later",
+                "--todo",
+                "--to-responsible",
+                "--text",
+                "dsh-later-todo",
+            ],
         );
         assert_eq!(c2, 0, "{t2}");
         let _ = release_tx.send(());
@@ -388,7 +480,11 @@ fn dsh_read_timeout_is_unconfirmed_never_re_wakes_and_delivers_once_on_hook() {
     let msg = "aigit-test：dsh 读超时后保留待办";
 
     let started = Instant::now();
-    let (c1, t1) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    let (c1, t1) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "work", "--todo", "--to-responsible", "--text", msg],
+    );
     let elapsed = started.elapsed();
     let _ = release_tx.send(());
     assert_eq!(c1, 0, "{t1}");
@@ -421,7 +517,11 @@ fn dsh_read_timeout_is_unconfirmed_never_re_wakes_and_delivers_once_on_hook() {
     );
 
     // Next tell for the same todo (and even after re-idle) MUST NOT re-wake.
-    let (c2, t2) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    let (c2, t2) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "work", "--todo", "--to-responsible", "--text", msg],
+    );
     assert_eq!(c2, 0, "{t2}");
     assert_eq!(t2["ok"], true, "{t2}");
     assert_eq!(
@@ -432,7 +532,11 @@ fn dsh_read_timeout_is_unconfirmed_never_re_wakes_and_delivers_once_on_hook() {
 
     assert_eq!(dsh_quiet_turn_end(&scene, session, wake), Value::Null);
     assert!(scene.agent_status("a")["idle"].is_u64());
-    let (c3, t3) = tell_cmd(&scene, "a", &["--key", "work", "--todo", "--text", msg]);
+    let (c3, t3) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "work", "--todo", "--to-responsible", "--text", msg],
+    );
     assert_eq!(c3, 0, "{t3}");
     assert_eq!(t3["ok"], true, "{t3}");
     assert_eq!(

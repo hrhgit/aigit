@@ -211,6 +211,7 @@ fn idle_tell_todo_wakes_claude_with_auth_and_user_lines() {
             "--key",
             "test-fail",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：主干坏了，请修",
         ],
@@ -252,6 +253,7 @@ fn idle_tell_todo_wakes_claude_with_auth_and_user_lines() {
             "--key",
             "test-fail",
             "--todo",
+            "--to-responsible",
             "--text",
             "aigit-test：主干坏了，请修",
         ],
@@ -278,7 +280,14 @@ fn busy_session_file_does_not_send_and_records_failure() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：正在忙"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：正在忙",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(fake.take().is_empty(), "must not send when session is busy");
@@ -315,7 +324,14 @@ fn mismatched_session_id_does_not_send_and_records_failure() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：会话已清空"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：会话已清空",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(
@@ -346,7 +362,14 @@ fn missing_env_vars_does_not_send_and_records_failure() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：没环境变量"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：没环境变量",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(fake.take().is_empty());
@@ -383,7 +406,14 @@ fn dead_socket_records_failure_and_keeps_word() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：没人听"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：没人听",
+        ],
     );
     assert_eq!(code, 0, "{told}");
 
@@ -416,7 +446,14 @@ fn not_idle_session_does_not_send() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：回合中"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：回合中",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(fake.take().is_empty());
@@ -431,7 +468,14 @@ fn not_idle_session_does_not_send() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k2", "--todo", "--text", "aigit-test：后台未完"],
+        &[
+            "--key",
+            "k2",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：后台未完",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(fake.take().is_empty());
@@ -461,7 +505,14 @@ fn unconfirmed_idle_stop_without_background_tasks_checks_session_and_wakes() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：不确定闲着"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：不确定闲着",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     assert!(fake.take().is_empty());
@@ -474,7 +525,14 @@ fn unconfirmed_idle_stop_without_background_tasks_checks_session_and_wakes() {
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：现在闲着了"],
+        &[
+            "--key",
+            "k1",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：现在闲着了",
+        ],
     );
     assert_eq!(code, 0, "{told}");
     let conns = fake.take();
@@ -559,6 +617,7 @@ fn claude_wake_persists_claude_config_dir_across_processes() {
             "--key",
             "k",
             "--todo",
+            "--to-responsible",
             "--text",
             "cross-proc",
         ])

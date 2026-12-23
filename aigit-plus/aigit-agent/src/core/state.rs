@@ -34,7 +34,7 @@ pub use super::store::{
 
 /// The only accepted on-disk format for per-directory state files.
 /// Any other format version is rejected explicitly and preserved untouched.
-pub const FORMAT: u32 = 11;
+pub const FORMAT: u32 = 12;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -275,10 +275,6 @@ pub struct Session {
     /// Unique subagent registry (`id -> {parent, last_seen, ended}`).
     #[serde(skip_serializing_if = "AgentRegistry::is_empty")]
     pub agents: AgentRegistry,
-    /// Files each agent's last tool call changed (for one-step-late delivery,
-    /// keyed by agent id so concurrent subagents do not overwrite each other).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub last_files: BTreeMap<String, Vec<String>>,
     /// Last HEAD observed by each agent (`""` = main) at any admitted hook,
     /// used to detect agent-initiated commits without misattributing external commits.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -315,7 +311,7 @@ impl Session {
         self.writers_order.clear();
         self.seen_dirty = true;
         self.agents.clear();
-        self.last_files.clear();
+
         self.agent_heads.clear();
     }
 

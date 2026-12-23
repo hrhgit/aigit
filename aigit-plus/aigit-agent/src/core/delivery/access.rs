@@ -135,8 +135,15 @@ pub(super) fn queue(state: &mut DirState, place: &Place, event: &HookEvent, touc
             continue;
         }
         let key = format!("access:{}:{recipient}", group.id);
-        let mut note = Note::new(CORE, &key, false, paths, group.describe());
-        note.to_ids([recipient]);
+        let mut note = Note::new(
+            crate::core::delivery::note::RecipientSpec::one(recipient),
+            CORE,
+            &key,
+            false,
+            paths,
+            group.describe(),
+        );
+
         note.access = Some(group.id.clone());
         note.due = note.paths.clone();
         note.since = now();

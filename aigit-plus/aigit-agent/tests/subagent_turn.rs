@@ -324,7 +324,7 @@ fn subagent_with_active_background_work_stays_open_across_dsh_and_claude() {
         parent: None,
     };
     scene.sub_edit("b", "sb", sub_b, "g.txt", "sub b edit\n");
-    scene.sub_edit("b", "sb", sub_b, "f.txt", "move last_files away\n");
+    scene.sub_edit("b", "sb", sub_b, "f.txt", "unrelated edit\n");
     tell(
         &scene,
         "b",
@@ -334,6 +334,8 @@ fn subagent_with_active_background_work_stays_open_across_dsh_and_claude() {
             "--todo",
             "--path",
             "g.txt",
+            "--to",
+            sub_b.id,
             "--text",
             "aigit-x：bg 待办",
         ],
@@ -343,5 +345,5 @@ fn subagent_with_active_background_work_stays_open_across_dsh_and_claude() {
     bg_sub_stop["background_tasks"] = json!([{"id": "task-1"}]);
     let bg_sub_stop = scene.sent_by(bg_sub_stop, sub_b);
     assert!(scene.hook(&bg_sub_stop).is_null());
-    assert_eq!(undelivered(&scene, "b")[0]["to"]["mode"], "accessor");
+    assert_eq!(undelivered(&scene, "b")[0]["to"]["ids"], json!([sub_b.id]));
 }

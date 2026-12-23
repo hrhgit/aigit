@@ -59,7 +59,7 @@ fn note_and_tell_address_the_same_pending_item() {
     let reply = scene.aigit_quiet(
         &scene.dir("a"),
         &[
-            "agent", "note", "--key", "k", "--path", "f.txt", "--text", "later",
+            "agent", "note", "--key", "k", "--path", "f.txt", "--to", "s1", "--text", "later",
         ],
     );
     assert_eq!(reply["waiting"], true, "{reply}");
@@ -78,6 +78,8 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
             "big",
             "--path",
             "./src/lib.rs",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：src/lib.rs 快 1000 行了",
         ],
@@ -96,6 +98,8 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
             "big",
             "--path",
             "src/lib.rs",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：src/lib.rs 有 1200 行了",
         ],
@@ -120,6 +124,8 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
             "big",
             "--path",
             "src/lib.rs",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：src/lib.rs 有 1200 行了",
         ],
@@ -137,6 +143,8 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
             "src/lib.rs",
             "--path",
             "f.txt",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：src/lib.rs 有 1200 行了",
         ],
@@ -152,6 +160,8 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
             "big",
             "--path",
             "src/lib.rs",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：拆好了",
         ],
@@ -166,9 +176,18 @@ fn tell_defers_sidecar_recovery_until_it_needs_writers() {
     let sidecar = scene.state_file("a").with_extension("seen.json");
     let original = fs::read(&sidecar).unwrap();
     let main = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
-    let note = &["--key", "k", "--todo", "--path", "f.txt", "--text", "fix"];
+    let note = &[
+        "--key",
+        "k",
+        "--todo",
+        "--path",
+        "f.txt",
+        "--to-responsible",
+        "--text",
+        "fix",
+    ];
     assert_eq!(tell_value(&scene, "a", note)["waiting"], true);
-    let todo = &["--key", "t", "--todo", "--text", "next"];
+    let todo = &["--key", "t", "--todo", "--to", "s1", "--text", "next"];
     assert_eq!(tell_value(&scene, "a", todo)["waiting"], true);
     assert_eq!(fs::read(&sidecar).unwrap(), original);
 
@@ -206,7 +225,15 @@ fn tell_loads_seen_before_wake_and_can_retry_on_io_error() {
     let path = scene.state_file("a");
     let sidecar = path.with_extension("seen.json");
     fs::create_dir(&sidecar).unwrap();
-    let args = &["--key", "k", "--todo", "--text", "wake"];
+    let args = &[
+        "--key",
+        "k",
+        "--todo",
+        "--to",
+        "sess-tell",
+        "--text",
+        "wake",
+    ];
     let mut state = scene.state("a");
     for stirred in [Value::Null, json!(1)] {
         state["inbox"]["stirred"] = stirred;
@@ -233,7 +260,15 @@ fn clear_takes_back_what_was_not_handed_over() {
     tell_value(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：主干坏了"],
+        &[
+            "--key",
+            "k",
+            "--todo",
+            "--to",
+            "s1",
+            "--text",
+            "aigit-test：主干坏了",
+        ],
     );
     let cleared = tell_value(&scene, "a", &["--key", "k", "--clear"]);
     assert_eq!(cleared["cleared"], true, "{cleared}");
@@ -260,6 +295,8 @@ fn a_todo_is_marked_as_aigit_and_keeps_the_turn_going() {
             "--key",
             "test",
             "--todo",
+            "--to",
+            "s1",
             "--text",
             "aigit-test：主干在 abc123 坏了，请修",
         ],
@@ -275,19 +312,23 @@ fn a_todo_is_marked_as_aigit_and_keeps_the_turn_going() {
             "note",
             "--path",
             "f.txt",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：知道就行",
         ],
     );
-    // Untouched, at the end of a turn only the todo is said: it keeps the
-    // turn going; the note waits for a change of its file.
+    // Both addressed items are handed over together exactly once.
     let answer = scene.stop("a", "s1", None, false);
     assert_eq!(answer["decision"], "block", "{answer}");
     let reason = answer["reason"].as_str().unwrap();
-    assert_eq!(reason, "aigit 转交：aigit-test：主干在 abc123 坏了，请修");
+    assert_eq!(
+        reason,
+        "aigit 转交：aigit-test：主干在 abc123 坏了，请修\n（aigit 转交）aigit-bigfile：知道就行"
+    );
     assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
     let said = Scene::said(&scene.edit("a", "s1", "f.txt", "changed\n"));
-    assert_eq!(said, "（aigit 转交）aigit-bigfile：知道就行");
+    assert!(said.is_empty(), "{said}");
 }
 
 #[test]
@@ -296,7 +337,16 @@ fn several_messages_at_once_become_one() {
     tell_value(
         &scene,
         "a",
-        &["--key", "one", "--path", "f.txt", "--text", "第一条"],
+        &[
+            "--key",
+            "one",
+            "--path",
+            "f.txt",
+            "--to",
+            "s1",
+            "--text",
+            "第一条",
+        ],
     );
     tell_value(
         &scene,
@@ -307,6 +357,8 @@ fn several_messages_at_once_become_one() {
             "--todo",
             "--path",
             "f.txt",
+            "--to",
+            "s1",
             "--text",
             "第二条",
         ],
@@ -329,6 +381,8 @@ fn tell_supports_paths_from_stdin_and_subdirectory() {
             "-",
             "--path",
             "./g.txt",
+            "--to",
+            "s1",
             "--text",
             "aigit-bigfile：注意这几个文件",
         ],
@@ -351,7 +405,7 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
     let (code, out) = tell_raw(
         &scene,
         &scene.dir("a"),
-        &["--key", "k", "--text", "只有一句话"],
+        &["--key", "k", "--to", "s1", "--text", "只有一句话"],
         None,
     );
     assert_eq!(code, 1, "{out}");
@@ -365,7 +419,16 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
     let (code, out) = tell_raw(
         &scene,
         &scene.dir("a"),
-        &["--key", "k", "--paths-from", "-", "--text", "只有一句话"],
+        &[
+            "--key",
+            "k",
+            "--paths-from",
+            "-",
+            "--to",
+            "s1",
+            "--text",
+            "只有一句话",
+        ],
         Some("\n  \n"),
     );
     assert_eq!(code, 1, "{out}");
@@ -375,7 +438,16 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
     let (code, out) = tell_raw(
         &scene,
         &scene.dir("a"),
-        &["--key", "k", "--path", "../outside.rs", "--text", "x"],
+        &[
+            "--key",
+            "k",
+            "--path",
+            "../outside.rs",
+            "--to",
+            "s1",
+            "--text",
+            "x",
+        ],
         None,
     );
     assert_eq!(code, 1, "{out}");
@@ -383,7 +455,16 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
     let (code, out) = tell_raw(
         &scene,
         &scene.dir("a"),
-        &["--key", "k", "--path", "a/../../outside.rs", "--text", "x"],
+        &[
+            "--key",
+            "k",
+            "--path",
+            "a/../../outside.rs",
+            "--to",
+            "s1",
+            "--text",
+            "x",
+        ],
         None,
     );
     assert_eq!(code, 1, "{out}");
@@ -391,7 +472,16 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
     let (code, out) = tell_raw(
         &scene,
         &scene.dir("a"),
-        &["--key", "k", "--path", "/etc/hosts", "--text", "x"],
+        &[
+            "--key",
+            "k",
+            "--path",
+            "/etc/hosts",
+            "--to",
+            "s1",
+            "--text",
+            "x",
+        ],
         None,
     );
     assert_eq!(code, 1, "{out}");
@@ -401,7 +491,7 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
     let (code, out) = tell_raw(
         &scene,
         &scene.home,
-        &["--key", "k", "--todo", "--text", "x"],
+        &["--key", "k", "--todo", "--to", "s1", "--text", "x"],
         None,
     );
     assert_eq!(code, 1, "{out}");
@@ -416,7 +506,9 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
     let (code, out) = tell_raw(
         &scene,
         &scene.dir("a"),
-        &["--key", "k", "--todo", "--text", "x", "--clear"],
+        &[
+            "--key", "k", "--todo", "--to", "s1", "--text", "x", "--clear",
+        ],
         None,
     );
     assert_eq!(code, 1, "{out}");
@@ -433,6 +525,8 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
             "--key",
             "k",
             "--todo",
+            "--to",
+            "s1",
             "--text",
             "x",
         ],
@@ -450,7 +544,9 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
     tell_value(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--path", "f.txt", "--text", "x"],
+        &[
+            "--key", "k", "--todo", "--path", "f.txt", "--to", "s1", "--text", "x",
+        ],
     );
     let status = scene.agent_status("a");
     for field in [
@@ -475,7 +571,7 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
         assert!(item.get(field).is_some(), "{field} in {item}");
     }
     assert_eq!(item["paths"], json!(["f.txt"]));
-    assert_eq!(item["to"]["mode"], "accessor");
+    assert_eq!(item["to"], json!({"mode":"ids","ids":["s1"]}));
     assert!(item.get("owner").is_none(), "{item}");
     assert_eq!(item["reason"], "waiting");
     assert_eq!(common::alarm_kinds(&scene, "a"), ["waiting"]);
@@ -567,6 +663,8 @@ fn group_is_listed_in_real_tell_reply_even_without_template() {
             "f.txt",
             "--path",
             "g.txt",
+            "--to",
+            "root",
             "--text",
             "check the interface",
         ],

@@ -51,7 +51,7 @@ fn try_confirm_all(s: &mut DirState, ticket: &Ticket) -> bool {
             continue;
         };
         if p.can_confirm(w, session_gen) {
-            w.apply_delivered(&p.told, p.whole, 1);
+            w.apply_delivered_for(&p.told, p.whole, 1, p.recipient.as_deref());
         } else {
             all = false;
         }
@@ -63,6 +63,7 @@ fn try_confirm_all(s: &mut DirState, ticket: &Ticket) -> bool {
 fn two_file_caught_up() -> Note {
     let paths = vec!["f.txt".into(), "g.txt".into()];
     let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         CORE,
         "caught-up",
         false,
@@ -82,18 +83,24 @@ fn two_file_caught_up() -> Note {
 fn inflight_v1_state() -> (DirState, Ticket) {
     let mut s = DirState::fresh("/w");
     s.repo.version_tree = Some("t1".into());
-    let mut v1 = Note::new(TELL, "k", true, vec!["f.txt".into()], "旧提示".into());
+    let mut v1 = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
+        TELL,
+        "k",
+        true,
+        vec!["f.txt".into()],
+        "旧提示".into(),
+    );
     v1.premise_mut().version = Some("v1".into());
     v1.premise_mut().version_tree = Some("t1".into());
-    s.set_last_files(MAIN, vec!["f.txt".into()]);
     s.put(v1, false);
     let t1 = Ticket::new();
     let r = say(
         &mut s,
         loud(Some(&t1)),
-        &moment_event(Moment::BeforeModel),
+        &moment_event(Moment::AfterTool),
         MAIN,
-        &[],
+        &["f.txt".into()],
         Wait::default,
     );
     assert_ne!(r, Reply::Nothing);
@@ -182,6 +189,7 @@ fn caught_up_read_clears_remaining_file_after_first_file_settled() {
 fn multifile_peer_settles_each_file_immediately_without_receipt() {
     let mut s = DirState::fresh("/wt/me");
     let mut w = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         CORE,
         "peer:11111111aaaa",
         false,
@@ -215,6 +223,7 @@ fn boundary_todo_external_receipt_retries_on_loss_and_clears_on_confirm() {
     let mut s = DirState::fresh("/w");
     s.put(
         Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
             CORE,
             "land-failed:1",
             true,
@@ -269,6 +278,7 @@ fn boundary_todo_external_receipt_retries_on_loss_and_clears_on_confirm() {
     let mut commit_dir = DirState::fresh("/w");
     commit_dir.put(
         Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
             CORE,
             "land-failed:2",
             true,
@@ -349,9 +359,15 @@ fn inflight_reedit_updates_due_tree_and_replacement_scopes_due_and_premise() {
 
     // Replacing with an unrelated file must not spill f.txt's due onto h.txt.
     let mut unrelated = s.clone();
-    unrelated.set_last_files(MAIN, vec!["g.txt".into()]);
     unrelated.put(
-        Note::new(TELL, "k", false, vec!["h.txt".into()], "无关文件".into()),
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "k",
+            false,
+            vec!["h.txt".into()],
+            "无关文件".into(),
+        ),
         false,
     );
     assert!(!try_confirm_all(&mut unrelated, &t1));
@@ -370,8 +386,8 @@ fn inflight_reedit_updates_due_tree_and_replacement_scopes_due_and_premise() {
     // Adding an untracked path h.txt drops old due_tree so stale v1 waits.
     let mut expanded = s.clone();
     expanded.inbox.notes[0].set_due_tree(Some("t1".into()));
-    expanded.set_last_files(MAIN, vec!["g.txt".into()]);
     let mut stale = Note::new(
+        crate::core::delivery::note::RecipientSpec::one(""),
         TELL,
         "k",
         false,
@@ -400,10 +416,16 @@ fn inflight_reedit_updates_due_tree_and_replacement_scopes_due_and_premise() {
 #[test]
 fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
     let (mut cleared, t1) = inflight_v1_state();
-    cleared.set_last_files(MAIN, vec!["g.txt".into()]);
     assert!(cleared.withdraw(TELL, "k"));
     cleared.put(
-        Note::new(TELL, "k", false, vec!["f.txt".into()], "撤后重挂".into()),
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "k",
+            false,
+            vec!["f.txt".into()],
+            "撤后重挂".into(),
+        ),
         false,
     );
     assert!(!try_confirm_all(&mut cleared, &t1));
@@ -420,7 +442,17 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
     );
 
     let mut todo_dir = DirState::fresh("/w");
-    todo_dir.put(Note::new(TELL, "t", true, vec![], "旧待办".into()), false);
+    todo_dir.put(
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "t",
+            true,
+            vec![],
+            "旧待办".into(),
+        ),
+        false,
+    );
     let mut stop = moment_event(Moment::TurnEnd);
     stop.turn_end = Some(TurnEnd {
         outcome: TurnOutcome::Normal,
@@ -443,7 +475,17 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
 
     // Replacing todo with new todo keeps due_next_turn; downgrading to plain note drops it.
     let mut replaced_todo = todo_dir.clone();
-    replaced_todo.put(Note::new(TELL, "t", true, vec![], "新待办".into()), false);
+    replaced_todo.put(
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "t",
+            true,
+            vec![],
+            "新待办".into(),
+        ),
+        false,
+    );
     assert!(!try_confirm_all(&mut replaced_todo, &tt));
     assert!(matches!(
         say(&mut replaced_todo, loud(None), &moment_event(Moment::TurnStart), MAIN, &[], Wait::default),
@@ -452,7 +494,14 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
 
     let mut downgraded = todo_dir;
     downgraded.put(
-        Note::new(TELL, "t", false, vec!["h.txt".into()], "改成附注".into()),
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            TELL,
+            "t",
+            false,
+            vec!["h.txt".into()],
+            "改成附注".into(),
+        ),
         false,
     );
     assert!(!try_confirm_all(&mut downgraded, &tt));
@@ -475,7 +524,14 @@ fn legacy_receipt_over_missing_path() -> (DirState, Ticket) {
     let mut s = DirState::fresh(env!("CARGO_MANIFEST_DIR"));
     let paths = vec!["Cargo.toml".into(), "Cargo.toml/missing".into()];
     s.put(
-        Note::new(CORE, "change", false, paths, "files changed".into()),
+        Note::new(
+            crate::core::delivery::note::RecipientSpec::one(""),
+            CORE,
+            "change",
+            false,
+            paths,
+            "files changed".into(),
+        ),
         false,
     );
     let ticket = Ticket::new();
@@ -490,8 +546,8 @@ fn legacy_receipt_over_missing_path() -> (DirState, Ticket) {
         session_gen,
         of: fp,
         told: vec!["Cargo.toml".into()],
-        whole: false,
-        recipient: None,
+        whole: true,
+        recipient: Some(MAIN.into()),
     });
     ticket
         .marked

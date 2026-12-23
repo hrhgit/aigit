@@ -385,6 +385,8 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
             "--key",
             "skipped-todo",
             "--todo",
+            "--to",
+            "s1",
             "--text",
             "aigit-x：跳过的待办",
         ],
