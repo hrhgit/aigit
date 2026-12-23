@@ -81,6 +81,49 @@ fn read_capabilities(home: &Path) -> Option<Value> {
     }
     models.sort();
     models.dedup();
+    let mut reasoning_efforts = Vec::new();
+    for effort in ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+        if efforts.remove(effort) {
+            reasoning_efforts.push(effort.to_owned());
+        }
+    }
+    reasoning_efforts.extend(efforts);
+    Some(json!({
+        "models": models,
+        "reasoning_efforts": reasoning_efforts,
+    }))
+}
+
+fn read_capabilities(home: &Path) -> Option<Value> {
+    let catalog = ["magpie-desktop-models.json", "models_cache.json"]
+        .iter()
+        .map(|name| home.join(name))
+        .find_map(|path| {
+            let bytes = fs::read(path).ok()?;
+            serde_json::from_slice::<Value>(&bytes).ok()
+        })?;
+    let mut models = Vec::new();
+    let mut efforts = std::collections::BTreeSet::new();
+    for model in catalog["models"].as_array()? {
+        let Some(slug) = model["slug"].as_str().filter(|slug| !slug.is_empty()) else {
+            continue;
+        };
+        models.push(slug.to_owned());
+        if let Some(levels) = model["supported_reasoning_levels"].as_array() {
+            efforts.extend(
+                levels
+                    .iter()
+                    .filter_map(|level| level["effort"].as_str())
+                    .filter(|effort| !effort.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    if models.is_empty() && efforts.is_empty() {
+        return None;
+    }
+    models.sort();
+    models.dedup();
     Some(json!({
         "models": models,
         "reasoning_efforts": efforts.into_iter().collect::<Vec<_>>(),
@@ -492,6 +535,27 @@ mod tests {
         assert_eq!(found["legacy"].title.as_deref(), Some("Renamed session"));
         assert!(found["untitled"].title.is_none());
         assert!(!serde_json::to_string(&found).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn reads_available_models_and_reasoning_efforts_from_catalog() {
+        let home = tempdir().unwrap();
+        fs::write(
+            home.path().join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-a","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"}]},
+                {"slug":"gpt-b","supported_reasoning_levels":[{"effort":"high"}]}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_capabilities(home.path()).unwrap(),
+            serde_json::json!({
+                "models": ["gpt-a", "gpt-b"],
+                "reasoning_efforts": ["low", "high"],
+            })
+        );
     }
 
     #[test]
