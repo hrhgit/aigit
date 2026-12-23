@@ -1,7 +1,7 @@
 //! Publish a repository's session directory and read live delivery targets.
 
 use crate::store;
-use aigit_max_kit::{AgentCapabilities, AgentSession, MessageState};
+use aigit_max_kit::{AgentCapabilities, AgentSession, Directory};
 use aigit_plugin_kit::aigit::SessionDelivery;
 use aigit_plugin_kit::{Result, aigit, git::Git, now};
 use serde_json::{Value, json};
@@ -36,27 +36,25 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
     let failed_hosts: BTreeSet<_> = errors.iter().filter_map(|e| e["agent"].as_str()).collect();
     let live = live(start);
     store::update(git, &mut |state| {
-        let mut capabilities = capabilities.clone();
-        let previous_capabilities = state.capabilities();
-        let previous_sessions = state.sessions();
-        if let Some(previous) = previous_capabilities.get(machine) {
+        let seen_at = now();
+        state.update_capabilities(machine, seen_at, |previous| {
             if unavailable {
-                capabilities = previous.agents.clone();
-            } else {
-                for agent in &failed_hosts {
-                    if let Some(old) = previous.agents.get(*agent) {
-                        capabilities.insert((*agent).to_owned(), old.clone());
-                    }
+                return previous.clone();
+            }
+            let mut next = capabilities.clone();
+            for (agent, old) in previous {
+                if failed_hosts.contains(agent.as_str()) {
+                    next.insert(agent.clone(), old.clone());
                 }
             }
-        }
-        let retained = previous_sessions
-            .get(machine)
-            .into_iter()
-            .flat_map(|previous| &previous.sessions)
-            .filter(|entry| unavailable || failed_hosts.contains(entry.agent.as_str()));
-        let sessions = by_address(retained.chain(&records).chain(&live).cloned());
-        state.set_sessions_with_capabilities(machine.to_owned(), sessions, capabilities, now());
+            next
+        });
+        state.update_sessions(machine, seen_at, |previous| {
+            let retained = previous
+                .iter()
+                .filter(|entry| unavailable || failed_hosts.contains(entry.agent.as_str()));
+            by_address(retained.chain(&records).chain(&live).cloned())
+        });
         Ok(())
     })?;
     Ok(errors)
@@ -79,14 +77,10 @@ fn by_address(entries: impl IntoIterator<Item = AgentSession>) -> Vec<AgentSessi
 }
 
 /// Apply the same rule to snapshots already received from other machines.
-pub fn directory(git: &Git) -> Result<MessageState> {
-    let mut state = store::read(git)?;
-    let mut snapshots = state.sessions();
-    for snapshot in snapshots.values_mut() {
+pub fn directory(git: &Git) -> Result<Directory> {
+    let mut state = store::read(git)?.directory();
+    for snapshot in state.sessions.values_mut() {
         snapshot.sessions = by_address(std::mem::take(&mut snapshot.sessions));
-    }
-    for (machine, snapshot) in snapshots {
-        state.set_sessions(machine, snapshot.sessions, snapshot.seen_at);
     }
     Ok(state)
 }
@@ -157,6 +151,5 @@ fn entry(entry: &Value) -> Option<AgentSession> {
         idle_since: entry["idle_since"]
             .as_i64()
             .or_else(|| entry["idle"].as_i64()),
-        extensions: BTreeMap::new(),
     })
 }

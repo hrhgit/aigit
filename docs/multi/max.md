@@ -74,8 +74,6 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
 
-消息和会话标题、可选模型等信息一起同步。遇到不认识的字段，旧版可能拒收整批数据。请一起升级各机的多机安装包。主干提交号相同也可能使用不同版本的程序，可用 `aigit message --version` 和 `aigit multi status --json` 中的 `daemon_version` 核对。
-
 发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。无论使用机器名、标题还是机器号，消息事实内部都保存解析后的准确机器号和会话号。
 
 | 目标后的收件参数 | 收件范围 |
@@ -85,7 +83,7 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 | `--to-session session-id` | 该机器上会话号相同的会话 |
 | `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
 
-**发送方核对收件机器。** `send` 的 `ok` 表示本机已保存消息。`aigit message status <消息号> --json` 尝试同步一次，按收件机器号读取它自己上报的消息记录，核对编号和完整内容。其他机器转存的副本不算。结果 `machine_received` 表示已确认收件机有这条消息，`unconfirmed` 表示缺少确认。同步失败时 `fresh` 为假，结果来自此前的记录。这个命令不能证明目标会话已读。
+**发送方核对收件机器。** `send` 的 `ok` 表示本机已保存消息。`aigit message status <消息号> --json` 尝试同步一次，按收件机器号读取它自己上报的消息记录，核对编号、序号、收发双方、目标会话和正文。附加说明有差异不影响确认。其他机器转存的副本不算。结果 `machine_received` 表示已确认收件机有这条消息，`unconfirmed` 表示缺少确认。同步失败时 `fresh` 为假，结果来自此前的记录。这个命令不能证明目标会话已读。
 
 **指定会话时，收件机在同步时自动投递。** 收件机根据本机记录核对仓库、宿主和会话号，已登记的旧目录也能匹配。插件共用 `SessionDelivery`，按宿主声明的能力选择方式，无需定位窗口。
 
@@ -98,6 +96,21 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 收件机用 `aigit message inbox --json` 查看 `deliveries[].attempts[]`。`outcome.status` 为 `steered` 表示宿主确认收到插话，`answer.turn` 是接收消息的回合号。`queued` 表示宿主已接收下一轮的消息，何时处理由宿主决定。由插话转排队时 `steer_error` 保留原因。投递失败时可查看 `answer.error`。收件机按消息号和目标宿主保存本地回执。已插话、已排队、已交待办或结果未知（`uncertain`）时，重复同步和查看收件箱都会沿用已有回执。
 
 消息通过现状单和 Git 对象传递。发送命令会在保存后尝试同步，收件箱也会先尝试同步。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
+
+## 消息的基础协议与可选信息
+
+从本版起，消息按 `multi-facts` 接口版本和消息数据的 `format` 判断能否互通。两者当前都是 1。各机的插件版本号和构建提交号可以不同。以前发布的程序不在这项约定内。
+
+最小的消息记录只需要下面这些字段。外层 `clock` 是已见的最大序号，消息编号由发件机器号和消息序号组成。示例用 `a`、`b` 代替机器号。
+
+```json
+{"format":1,"clock":1,"messages":{"a:1":{"id":"a:1","clock":1,"from_machine":"a","to_machine":"b","body":"你好"}}}
+```
+
+- `from_agent`、`to_agent`、`to_session` 可以省略，但有值时决定发件身份和收件范围。转发不能去掉或改变这些限制。基础格式不支持、必填字段缺失或同一编号指向不同内容时，拒绝本批并保留原记录。
+- 会话目录 `sessions`、模型及推理强度目录 `capabilities` 都可独立省略。标题、路径、闲置时间也随目录走。某台机器的某份目录读不懂时，保留并转发原数据，只跳过这份目录的查询。`aigit message sessions --json` 的 `extension_errors` 列出目录名和机器号，整项目录无法识别时机器号为 `null`。仍可按完整机器号和会话号发信。
+- 新增的单条消息附加字段按字段名保留，不参与消息去重或收件确认。新增的顶层信息按「扩展名 → 机器号 → 整份报告」组织，报告带 `seen_at`。同一机器的同一项只取较新的整份报告，时间相同时按 JSON 的稳定顺序取较大者。单条消息同名附加字段冲突时也按此顺序取舍。
+- 省略表示没有提供更新。撤回目录内容时，发布 `seen_at` 更大的空列表或空表。含义或结构不兼容的改动使用新的扩展名。会改变收件范围、执行方式等必须由双方理解的变更需要升级相应协议，不能作为可忽略的说明。
 
 ## 共享范围
 

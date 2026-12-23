@@ -1,6 +1,6 @@
 //! Resolve human-facing machine and session names to exact message targets.
 
-use aigit_max_kit::{AgentSession, MessageState, split_address};
+use aigit_max_kit::{AgentSession, Directory, split_address};
 use aigit_plugin_kit::{Error, Result, aigit};
 use std::path::Path;
 
@@ -19,7 +19,7 @@ pub struct Resolved {
 
 pub fn resolve(
     start: &Path,
-    state: &MessageState,
+    state: &Directory,
     destination: &str,
     session_query: Option<&str>,
     to_agent: Option<&str>,
@@ -134,7 +134,7 @@ fn machine_list(start: &Path) -> Result<Vec<Machine>> {
 }
 
 fn resolve_known_machine(
-    state: &MessageState,
+    state: &Directory,
     machine: String,
     session_query: Option<&str>,
     to_agent: Option<&str>,
@@ -154,18 +154,18 @@ fn resolve_known_machine(
     let address = to_agent.map(split_address);
     let host = address.map(|(host, _)| host);
     let exact_session = address.and_then(|(_, session)| session);
-    let snapshots = state.sessions();
-    let sessions = snapshots
+    let sessions = state
+        .sessions
         .get(&machine)
         .map(|snapshot| snapshot.sessions.as_slice())
         .unwrap_or(&[]);
-    if let Some(session) = exact_session {
-        if session != query {
-            return Err(Error::new(
-                "argument",
-                "--to-agent 已包含会话号，不能再用不同的 --to-session",
-            ));
-        }
+    if let Some(session) = exact_session
+        && session != query
+    {
+        return Err(Error::new(
+            "argument",
+            "--to-agent 已包含会话号，不能再用不同的 --to-session",
+        ));
     }
 
     let session_ids: Vec<_> = sessions
@@ -215,7 +215,7 @@ fn resolve_known_machine(
 }
 
 fn resolve_global_title(
-    state: &MessageState,
+    state: &Directory,
     title: &str,
     to_agent: Option<&str>,
 ) -> Result<Resolved> {
@@ -223,7 +223,7 @@ fn resolve_global_title(
     let host = address.map(|(host, _)| host);
     let exact_session = address.and_then(|(_, session)| session);
     let mut matches = Vec::new();
-    for (machine, snapshot) in &state.sessions() {
+    for (machine, snapshot) in &state.sessions {
         for session in &snapshot.sessions {
             if host.is_some_and(|wanted| wanted != session.agent)
                 || exact_session.is_some_and(|wanted| wanted != session.session)
@@ -286,8 +286,8 @@ mod tests {
     use super::*;
     use aigit_max_kit::SessionSnapshot;
 
-    fn state() -> MessageState {
-        let mut state = MessageState::default();
+    fn state() -> Directory {
+        let mut state = Directory::default();
         state.sessions.insert(
             "machine-a".into(),
             SessionSnapshot {
@@ -315,6 +315,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.machine, "machine-a");
+        assert_eq!(resolved.to_agent.as_deref(), Some("codex"));
+        assert_eq!(resolved.to_session.as_deref(), Some("session-a"));
+    }
+
+    #[test]
+    fn exact_address_works_without_a_directory() {
+        let machine = "1234567890abcdef1234567890abcdef";
+        let resolved = resolve(
+            Path::new("."),
+            &Directory::default(),
+            machine,
+            Some("session-a"),
+            Some("codex"),
+        )
+        .unwrap();
+        assert_eq!(resolved.machine, machine);
         assert_eq!(resolved.to_agent.as_deref(), Some("codex"));
         assert_eq!(resolved.to_session.as_deref(), Some("session-a"));
     }

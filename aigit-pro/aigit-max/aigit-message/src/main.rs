@@ -250,7 +250,10 @@ fn status(cli: &Cli, git: &Git, id: &str) -> Result<()> {
     };
     let oid = target::message_oid(&start, &message.to_machine)?;
     let observed = match &oid {
-        Some(oid) => store::published(git, oid)?.messages.get(id) == Some(message),
+        Some(oid) => store::published(git, oid)?
+            .messages
+            .get(id)
+            .is_some_and(|published| published.same_message(message)),
         None => false,
     };
     let mut text = if observed {
@@ -313,7 +316,7 @@ fn sessions(
         .filter(|value| !value.is_empty())
         .map(str::to_lowercase);
     let mut entries = Vec::new();
-    for (machine_id, snapshot) in &state.sessions() {
+    for (machine_id, snapshot) in &state.sessions {
         if machine.as_ref().is_some_and(|wanted| wanted != machine_id) {
             continue;
         }
@@ -336,7 +339,7 @@ fn sessions(
                     "dir": session.dir,
                     "idle_since": session.idle_since,
                     "snapshot_at": snapshot.seen_at,
-                    "local": machine_id == local_machine,
+                    "local": machine_id == &local_machine,
                 }),
             ));
         }
@@ -346,10 +349,11 @@ fn sessions(
     let report = json!({
         "ok": true,
         "sessions": &entries,
-        "capabilities": state.capabilities(),
+        "capabilities": &state.capabilities,
         "fresh": sync_error.is_none(),
         "sync_error": sync_error.clone(),
         "history_errors": &history_errors,
+        "extension_errors": &state.errors,
     });
     let mut text = if entries.is_empty() {
         "没有找到已上报的会话".to_string()
@@ -385,6 +389,12 @@ fn sessions(
     };
     if let Some(error) = sync_error {
         text.push_str(&format!("\n同步未完成，会话列表可能不是最新的：{error}"));
+    }
+    if !state.errors.is_empty() {
+        text.push_str(&format!(
+            "\n{} 项会话或模型信息无法读取，详见 --json 的 extension_errors",
+            state.errors.len()
+        ));
     }
     if !history_errors.is_empty() {
         text.push_str(&format!("\n{} 个宿主历史读取有误", history_errors.len()));

@@ -3,8 +3,12 @@
 //! 两个插件共用记录类型，但各自保存状态、事实引用和逻辑序号。这样只安装
 //! 一个插件时，不会读写另一个插件的数据。
 
+mod directory;
+mod message;
+
+pub use directory::*;
+pub use message::*;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const BOARD_FORMAT: u32 = 1;
@@ -213,322 +217,6 @@ impl BoardState {
     }
 }
 
-/// 一条跨机器消息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Message {
-    pub id: String,
-    pub clock: u64,
-    pub from_machine: String,
-    pub from_agent: Option<String>,
-    pub to_machine: String,
-    pub to_agent: Option<String>,
-    pub to_session: Option<String>,
-    pub body: String,
-    /// Fields introduced by newer protocol peers remain intact while relayed.
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
-}
-
-impl Message {
-    pub fn target_session(&self) -> Option<&str> {
-        self.to_session.as_deref().or_else(|| {
-            self.to_agent
-                .as_deref()
-                .and_then(|address| split_address(address).1)
-        })
-    }
-
-    /// 会话号只在各自的宿主内有意义。只提供其中一项时，另一项不限。
-    pub fn matches(&self, agent: &str, session: Option<&str>) -> bool {
-        let address = self.to_agent.as_deref().map(split_address);
-        address.is_none_or(|(host, _)| host == agent)
-            && self
-                .target_session()
-                .zip(session)
-                .is_none_or(|(id, current)| id == current)
-    }
-}
-
-/// 一条已发现的会话元数据。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSession {
-    pub agent: String,
-    pub session: String,
-    pub dir: String,
-    pub idle_since: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
-}
-
-/// 一台机器最近上报的会话列表。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionSnapshot {
-    pub seen_at: i64,
-    pub sessions: Vec<AgentSession>,
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
-}
-
-/// Models and reasoning levels available from one host on a machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentCapabilities {
-    #[serde(default)]
-    pub models: Vec<String>,
-    #[serde(default)]
-    pub reasoning_efforts: Vec<String>,
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
-}
-
-/// The latest capability report for one machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CapabilitySnapshot {
-    pub seen_at: i64,
-    pub agents: BTreeMap<String, AgentCapabilities>,
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
-}
-
-/// 消息插件自己的状态文件。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageState {
-    pub format: u32,
-    pub clock: u64,
-    pub messages: BTreeMap<String, Message>,
-    /// Optional protocol data such as session directories and model lists.
-    /// Keeping it opaque lets peers with a narrower schema relay it unchanged.
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
-}
-
-impl Default for MessageState {
-    fn default() -> Self {
-        Self {
-            format: MESSAGE_FORMAT,
-            clock: 0,
-            messages: BTreeMap::new(),
-            extensions: BTreeMap::new(),
-        }
-    }
-}
-
-impl MessageState {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.format != MESSAGE_FORMAT {
-            return Err(format!("消息数据格式 {} 不受支持", self.format));
-        }
-        for (id, message) in &self.messages {
-            if id != &message.id
-                || id != &message_id(&message.from_machine, message.clock)
-                || message.from_machine.is_empty()
-                || message.clock == 0
-                || message.clock > self.clock
-                || message.to_machine.is_empty()
-            {
-                return Err("消息编号与发送方信息不一致".into());
-            }
-        }
-        for (machine, snapshot) in &self.sessions() {
-            if machine.is_empty()
-                || snapshot.seen_at <= 0
-                || snapshot.sessions.iter().any(|session| {
-                    session.agent.is_empty() || session.session.is_empty() || session.dir.is_empty()
-                })
-            {
-                return Err("会话列表快照信息不完整".into());
-            }
-        }
-        for (machine, snapshot) in &self.capabilities() {
-            if machine.is_empty()
-                || snapshot.seen_at <= 0
-                || snapshot.agents.iter().any(|(agent, capabilities)| {
-                    agent.is_empty()
-                        || capabilities.models.iter().any(String::is_empty)
-                        || capabilities.reasoning_efforts.iter().any(String::is_empty)
-                })
-            {
-                return Err("模型能力快照信息不完整".into());
-            }
-        }
-        Ok(())
-    }
-
-    pub fn sessions(&self) -> BTreeMap<String, SessionSnapshot> {
-        self.extension("sessions")
-    }
-
-    pub fn capabilities(&self) -> BTreeMap<String, CapabilitySnapshot> {
-        self.extension("capabilities")
-    }
-
-    fn extension<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> T {
-        self.extensions
-            .get(key)
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn set_sessions(&mut self, machine: String, sessions: Vec<AgentSession>, seen_at: i64) {
-        let capabilities = self
-            .capabilities()
-            .get(&machine)
-            .map(|snapshot| snapshot.agents.clone())
-            .unwrap_or_default();
-        self.set_sessions_with_capabilities(machine, sessions, capabilities, seen_at);
-    }
-
-    pub fn set_sessions_with_capabilities(
-        &mut self,
-        machine: String,
-        sessions: Vec<AgentSession>,
-        capabilities: BTreeMap<String, AgentCapabilities>,
-        seen_at: i64,
-    ) {
-        let mut sessions_by_machine = self.sessions();
-        let mut capabilities_by_machine = self.capabilities();
-        if sessions_by_machine
-            .get(&machine)
-            .is_some_and(|current| current.sessions == sessions)
-            && capabilities_by_machine
-                .get(&machine)
-                .is_some_and(|current| current.agents == capabilities)
-        {
-            return;
-        }
-        let seen_at = sessions_by_machine
-            .get(&machine)
-            .map_or(seen_at, |current| {
-                seen_at.max(current.seen_at.saturating_add(1))
-            });
-        sessions_by_machine.insert(
-            machine.clone(),
-            SessionSnapshot {
-                seen_at,
-                sessions,
-                extensions: BTreeMap::new(),
-            },
-        );
-        capabilities_by_machine.insert(
-            machine,
-            CapabilitySnapshot {
-                seen_at,
-                agents: capabilities,
-                extensions: BTreeMap::new(),
-            },
-        );
-        self.extensions.insert(
-            "sessions".into(),
-            serde_json::to_value(sessions_by_machine).unwrap(),
-        );
-        self.extensions.insert(
-            "capabilities".into(),
-            serde_json::to_value(capabilities_by_machine).unwrap(),
-        );
-    }
-
-    pub fn send(
-        &mut self,
-        from_machine: &str,
-        from_agent: Option<String>,
-        to_machine: String,
-        to_agent: Option<String>,
-        to_session: Option<String>,
-        body: String,
-    ) -> Message {
-        let clock = self.tick();
-        let message = Message {
-            id: message_id(from_machine, clock),
-            clock,
-            from_machine: from_machine.into(),
-            from_agent,
-            to_machine,
-            to_agent,
-            to_session,
-            body,
-            extensions: BTreeMap::new(),
-        };
-        self.messages.insert(message.id.clone(), message.clone());
-        message
-    }
-
-    pub fn merge(&mut self, other: Self) -> Result<(), String> {
-        other.validate()?;
-        let other_sessions = other.sessions();
-        let other_capabilities = other.capabilities();
-        for (id, message) in other.messages {
-            match self.messages.get(&id) {
-                Some(old) if old != &message => return Err("同一消息编号对应不同内容".into()),
-                Some(_) => {}
-                None => {
-                    self.messages.insert(id, message);
-                }
-            }
-        }
-        let mut sessions = self.sessions();
-        for (machine, snapshot) in other_sessions {
-            let replace = sessions.get(&machine).is_none_or(|current| {
-                snapshot.seen_at > current.seen_at
-                    || (snapshot.seen_at == current.seen_at
-                        && serde_json::to_string(&snapshot).unwrap()
-                            > serde_json::to_string(current).unwrap())
-            });
-            if replace {
-                sessions.insert(machine, snapshot);
-            }
-        }
-        let mut capabilities = self.capabilities();
-        for (machine, snapshot) in other_capabilities {
-            let replace = capabilities.get(&machine).is_none_or(|current| {
-                snapshot.seen_at > current.seen_at
-                    || (snapshot.seen_at == current.seen_at
-                        && serde_json::to_string(&snapshot).unwrap()
-                            > serde_json::to_string(current).unwrap())
-            });
-            if replace {
-                capabilities.insert(machine, snapshot);
-            }
-        }
-        if !sessions.is_empty() {
-            self.extensions
-                .insert("sessions".into(), serde_json::to_value(sessions).unwrap());
-        }
-        if !capabilities.is_empty() {
-            self.extensions.insert(
-                "capabilities".into(),
-                serde_json::to_value(capabilities).unwrap(),
-            );
-        }
-        self.clock = self.clock.max(other.clock);
-        self.validate()
-    }
-
-    pub fn inbox(&self, machine: &str, agent: Option<&str>) -> Vec<&Message> {
-        let filter = agent.map(split_address);
-        self.messages
-            .values()
-            .filter(|message| {
-                message.to_machine == machine
-                    && filter.is_none_or(|(host, id)| message.matches(host, id))
-            })
-            .collect()
-    }
-
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
-}
-
-pub fn split_address(address: &str) -> (&str, Option<&str>) {
-    match address.split_once('/') {
-        Some((host, id)) => (host, Some(id)),
-        None => (address, None),
-    }
-}
-
 pub fn message_id(machine: &str, clock: u64) -> String {
     format!("{machine}:{clock}")
 }
@@ -648,35 +336,34 @@ mod tests {
     #[test]
     fn session_snapshots_merge_by_machine_and_can_target_agent_or_session() {
         let mut first = MessageState::default();
-        first.set_sessions(
-            "machine-a".into(),
+        first.update_sessions("machine-a", 100, |_| {
             vec![AgentSession {
                 agent: "codex".into(),
                 session: "session-a".into(),
                 dir: "/work/a".into(),
                 idle_since: Some(10),
                 title: None,
-            }],
-            100,
-        );
+            }]
+        });
         let mut second = MessageState::default();
-        second.set_sessions(
-            "machine-a".into(),
+        second.update_sessions("machine-a", 101, |_| {
             vec![AgentSession {
                 agent: "claude".into(),
                 session: "session-b".into(),
                 dir: "/work/b".into(),
                 idle_since: None,
                 title: None,
-            }],
-            101,
-        );
+            }]
+        });
         let mut left = first.clone();
         left.merge(second.clone()).unwrap();
         let mut right = second;
         right.merge(first).unwrap();
-        assert_eq!(left.sessions, right.sessions);
-        assert_eq!(left.sessions["machine-a"].sessions[0].session, "session-b");
+        assert_eq!(left.directory().sessions, right.directory().sessions);
+        assert_eq!(
+            left.directory().sessions["machine-a"].sessions[0].session,
+            "session-b"
+        );
 
         let mut receiver = MessageState::default();
         receiver.send(
@@ -718,10 +405,47 @@ mod tests {
 
     #[test]
     fn message_state_without_session_snapshots_remains_readable() {
-        let old = r#"{"format":1,"clock":0,"messages":{}}"#;
-        let state: MessageState = serde_json::from_str(old).unwrap();
-        assert!(state.sessions.is_empty());
+        let minimal = r#"{"format":1,"clock":1,"messages":{"m:1":{"id":"m:1","clock":1,"from_machine":"m","to_machine":"n","body":"hi"}}}"#;
+        let state: MessageState = serde_json::from_str(minimal).unwrap();
+        assert!(state.directory().sessions.is_empty());
         state.validate().unwrap();
+        assert_eq!(state.messages["m:1"].to_agent, None);
+        assert_eq!(state.messages["m:1"].body, "hi");
+    }
+
+    #[test]
+    fn optional_fields_survive_and_do_not_change_base_message_identity() {
+        let basic: MessageState = serde_json::from_str(
+            r#"{"format":1,"clock":1,"messages":{"m:1":{"id":"m:1","clock":1,"from_machine":"m","to_machine":"n","body":"hi"}},"future":{"x":1}}"#,
+        )
+        .unwrap();
+        let extended: MessageState = serde_json::from_str(
+            r#"{"format":1,"clock":1,"messages":{"m:1":{"id":"m:1","clock":1,"from_machine":"m","to_machine":"n","body":"hi","trace":{"id":"abc"}}},"future":{"x":2}}"#,
+        )
+        .unwrap();
+        assert!(basic.messages["m:1"].same_message(&extended.messages["m:1"]));
+        let mut merged = basic;
+        merged.merge(extended).unwrap();
+        let encoded = serde_json::to_value(merged).unwrap();
+        assert_eq!(encoded["messages"]["m:1"]["trace"]["id"], "abc");
+        assert_eq!(encoded["future"]["x"], 2);
+        assert_eq!(encoded["messages"]["m:1"]["body"], "hi");
+    }
+
+    #[test]
+    fn optional_directory_changes_do_not_reject_messages_or_other_machines() {
+        let mut state: MessageState = serde_json::from_str(
+            r#"{"format":1,"clock":0,"messages":{},"sessions":{"a":{"seen_at":5,"sessions":[],"future":7},"b":{"new_shape":true}},"capabilities":{"a":{"seen_at":5,"agents":{}}},"unrelated":{"kept":true}}"#,
+        )
+        .unwrap();
+        state.validate().unwrap();
+        assert!(state.directory().sessions.contains_key("a"));
+        assert!(!state.directory().sessions.contains_key("b"));
+        state.update_sessions("a", 6, |_| Vec::new());
+        let encoded = serde_json::to_value(state).unwrap();
+        assert_eq!(encoded["sessions"]["b"]["new_shape"], true);
+        assert_eq!(encoded["sessions"]["a"]["future"], 7);
+        assert_eq!(encoded["unrelated"]["kept"], true);
     }
 
     #[test]
@@ -731,10 +455,14 @@ mod tests {
         assert!(serde_json::from_value::<MessageState>(board).is_err());
         assert!(serde_json::from_value::<BoardState>(messages).is_err());
 
-        let mut board = BoardState::default();
-        board.format = 99;
-        let mut messages = MessageState::default();
-        messages.format = 99;
+        let board = BoardState {
+            format: 99,
+            ..Default::default()
+        };
+        let messages = MessageState {
+            format: 99,
+            ..Default::default()
+        };
         assert!(board.validate().is_err());
         assert!(messages.validate().is_err());
     }
