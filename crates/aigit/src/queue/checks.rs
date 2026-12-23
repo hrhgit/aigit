@@ -201,7 +201,25 @@ pub(super) struct Batch {
     pub busy: bool,
 }
 
+#[cfg(not(test))]
 pub(super) fn dispatch(center: &Center, reasked: &mut Reasked) -> Result<Batch> {
+    dispatch_inner(center, reasked)
+}
+
+#[cfg(test)]
+pub(super) fn dispatch_with_hook(
+    center: &Center,
+    reasked: &mut Reasked,
+    on_empty_locked: &mut dyn FnMut(),
+) -> Result<Batch> {
+    dispatch_inner(center, reasked, on_empty_locked)
+}
+
+fn dispatch_inner(
+    center: &Center,
+    reasked: &mut Reasked,
+    #[cfg(test)] on_empty_locked: &mut dyn FnMut(),
+) -> Result<Batch> {
     let mut batch = Batch::default();
     exec::sweep_dead(&center.dir, pre_land::POINT);
     let mut q = if center.main_info(true)?.wanted > 0 {
@@ -219,6 +237,8 @@ pub(super) fn dispatch(center: &Center, reasked: &mut Reasked) -> Result<Batch> 
                     if sweep_entries(&center.dir)? || has_in_flight_candidate(&q) {
                         batch.busy = true;
                     }
+                    #[cfg(test)]
+                    on_empty_locked();
                     drop(lock);
                 }
                 None => batch.busy = true,

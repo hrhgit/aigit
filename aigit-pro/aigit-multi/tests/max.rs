@@ -304,6 +304,118 @@ fn messages_resolve_machine_names_and_session_titles() {
 }
 
 #[test]
+fn only_the_addressed_machine_can_confirm_receipt() {
+    let cluster = Cluster::new("max-receipt", &["sender", "native", "wsl"]);
+    for machine in &cluster.machines {
+        link_plugins(machine);
+        machine.install_origin();
+        assert_ok(&run(machine, "message", &["setup"]));
+    }
+    let [sender, native, wsl] = cluster.machines.as_slice() else {
+        unreachable!()
+    };
+    let dest = native.machine_id();
+    let sent = assert_ok(&run(
+        sender,
+        "message",
+        &["send", &dest, "test", "--to-agent", "demo/s1"],
+    ));
+    let id = sent["message"]["id"].as_str().unwrap();
+    let status = || assert_ok(&run(sender, "message", &["status", id]));
+    wsl.run_once_ok();
+    wsl.run_once_ok();
+    let before = status();
+    assert_eq!(before["fresh"], true);
+    assert_eq!(before["status"], "unconfirmed");
+    assert_eq!(before["to_machine"], dest);
+    assert_eq!(before["to_session"], "s1");
+    native.run_once_ok();
+    native.run_once_ok();
+    let after = status();
+    assert_eq!(after["status"], "machine_received", "{after}");
+    assert!(after["target_fact"].is_string());
+    assert_ne!(before["target_fact"], after["target_fact"]);
+    cluster.stop_and_assert_clean();
+}
+
+fn saved_thread(machine: &mut Machine, id: &str) {
+    link_plugins(machine);
+    machine.install_origin();
+    for (package, bin) in [
+        ("aigit-agent", "aigit-agent"),
+        ("aigit-host-codex", "aigit-agent-codex"),
+    ] {
+        let binary = aigit_plugin_kit::testing::build_bin(Path::new(MULTI), package, bin);
+        machine.inner.link_bin(binary, bin);
+    }
+    let home = machine.inner.root.join("saved-threads");
+    machine.inner.set_env("CODEX_HOME", home.to_str().unwrap());
+    let old_dir = machine.inner.root.join("former-worktree");
+    machine.config(
+        "aigit-agent.host.codex.historyRoot",
+        old_dir.to_str().unwrap(),
+    );
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    let header = serde_json::json!({"type":"session_meta", "payload":{"cwd":old_dir, "id":id}});
+    std::fs::write(home.join("sessions/thread.jsonl"), header.to_string()).unwrap();
+    assert_ok(&run(machine, "message", &["setup"]));
+}
+
+#[test]
+fn saved_session_without_control_connection_queues_once_during_sync() {
+    let mut cluster = Cluster::new("max-saved-session", &["sender", "receiver"]);
+    let [sender, receiver] = cluster.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    link_plugins(sender);
+    sender.install_origin();
+    assert_ok(&run(sender, "message", &["setup"]));
+    let session = "019f05d4-7bd4-7612-8e27-487bd87f0e43";
+    let executable = receiver
+        .inner
+        .bin_dir
+        .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    let mut compiler = std::process::Command::new("rustc");
+    aigit_plugin_kit::testing::isolate_test_env(&mut compiler);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/max/queue.rs");
+    assert!(
+        compiler
+            .arg(source)
+            .arg("-o")
+            .arg(executable)
+            .status()
+            .unwrap()
+            .success()
+    );
+    saved_thread(receiver, session);
+    let dest = receiver.machine_id();
+    assert_ok(&run(
+        sender,
+        "message",
+        &["send", &dest, "下一轮", "--to-session", session],
+    ));
+
+    receiver.run_once_ok();
+    let log = receiver.inner.root.join("saved-threads/queue.log");
+    assert!(log.is_file(), "sync did not queue the message");
+    receiver.run_once_ok();
+    for _ in 0..2 {
+        let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
+        let attempt = &inbox["deliveries"][0]["attempts"][0];
+        assert_eq!(attempt["outcome"]["status"], "queued", "{attempt}");
+        assert_eq!(attempt["answer"]["queued"], true);
+        assert_eq!(attempt["steer_error"], "server_unavailable");
+    }
+    let body = format!("来自 {} 的跨机器消息：下一轮", sender.machine_id());
+    let args = std::fs::read_to_string(log).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        ["queue", "--thread", session, "--message", &body, "--resume"]
+    );
+    cluster.stop_and_assert_clean();
+}
+
+#[test]
 fn direct_messages_steer_the_current_turn_during_sync_once_each_way() {
     let mut cluster = Cluster::new("max-direct-steer", &["first", "second"]);
     let ids = [
@@ -312,26 +424,7 @@ fn direct_messages_steer_the_current_turn_during_sync_once_each_way() {
     ];
     let mut servers = Vec::new();
     for (machine, id) in cluster.machines.iter_mut().zip(ids) {
-        link_plugins(machine);
-        machine.install_origin();
-        for (package, bin) in [
-            ("aigit-agent", "aigit-agent"),
-            ("aigit-host-codex", "aigit-agent-codex"),
-        ] {
-            let binary = aigit_plugin_kit::testing::build_bin(Path::new(MULTI), package, bin);
-            machine.inner.link_bin(binary, bin);
-        }
-        let home = machine.inner.root.join("saved-threads");
-        machine.inner.set_env("CODEX_HOME", home.to_str().unwrap());
-        let old_dir = machine.inner.root.join("former-worktree");
-        machine.config(
-            "aigit-agent.host.codex.historyRoot",
-            old_dir.to_str().unwrap(),
-        );
-        std::fs::create_dir_all(home.join("sessions")).unwrap();
-        let header = serde_json::json!({"type":"session_meta", "payload":{"cwd":old_dir, "id":id}});
-        std::fs::write(home.join("sessions/thread.jsonl"), header.to_string()).unwrap();
-        assert_ok(&run(machine, "message", &["setup"]));
+        saved_thread(machine, id);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         machine

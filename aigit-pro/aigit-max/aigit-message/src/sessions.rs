@@ -2,6 +2,7 @@
 
 use crate::store;
 use aigit_max_kit::{AgentCapabilities, AgentSession, MessageState};
+use aigit_plugin_kit::aigit::SessionDelivery;
 use aigit_plugin_kit::{Result, aigit, git::Git, now};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +12,12 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
     let history = aigit::json(start, &["agent", "sessions", "--json"]);
     let (records, errors, unavailable) = match &history {
         Some((true, reply)) if reply["ok"] == true => (
-            entries(&reply["sessions"], |_| true),
+            reply["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(entry)
+                .collect(),
             reply["errors"].as_array().cloned().unwrap_or_default(),
             false,
         ),
@@ -84,17 +90,26 @@ pub fn live(start: &Path) -> Vec<AgentSession> {
     let Some((true, status)) = aigit::json(start, &["agent", "status", "--json"]) else {
         return Vec::new();
     };
-    entries(&status["dirs"], |entry| entry["session_ended"].is_null())
+    status["dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["session_ended"].is_null())
+        .filter_map(entry)
+        .collect()
 }
 
 /// Shared snapshots may be stale. Look up actual recipients locally.
-pub fn steerable(start: &Path) -> Vec<AgentSession> {
+pub fn direct(start: &Path) -> Vec<(AgentSession, SessionDelivery)> {
     let Some((true, reply)) = aigit::json(start, &["agent", "sessions", "--json"]) else {
         return Vec::new();
     };
-    entries(&reply["sessions"], |entry| {
-        entry["session_steer"] == true && entry["archived"] != true
-    })
+    reply["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((entry(row)?, SessionDelivery::from_session(row)?)))
+        .collect()
 }
 
 /// A title match outranks a match on addressing or directory metadata.
@@ -118,32 +133,24 @@ pub fn search_rank(entry: &AgentSession, machine: &str, query: Option<&str>) -> 
     details.to_lowercase().contains(query).then_some(3)
 }
 
-fn entries(source: &Value, include: impl Fn(&Value) -> bool) -> Vec<AgentSession> {
-    source
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| include(entry))
-        .filter_map(|entry| {
-            let session = entry["session"].as_str()?;
-            let agent = entry["agent"].as_str()?;
-            let dir = entry["dir"].as_str()?;
-            if session.trim().is_empty() || agent.trim().is_empty() || dir.trim().is_empty() {
-                return None;
-            }
-            Some(AgentSession {
-                agent: agent.into(),
-                session: session.into(),
-                dir: dir.into(),
-                title: entry["title"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map(str::to_owned),
-                idle_since: entry["idle_since"]
-                    .as_i64()
-                    .or_else(|| entry["idle"].as_i64()),
-            })
-        })
-        .collect()
+fn entry(entry: &Value) -> Option<AgentSession> {
+    let session = entry["session"].as_str()?;
+    let agent = entry["agent"].as_str()?;
+    let dir = entry["dir"].as_str()?;
+    if session.trim().is_empty() || agent.trim().is_empty() || dir.trim().is_empty() {
+        return None;
+    }
+    Some(AgentSession {
+        agent: agent.into(),
+        session: session.into(),
+        dir: dir.into(),
+        title: entry["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned),
+        idle_since: entry["idle_since"]
+            .as_i64()
+            .or_else(|| entry["idle"].as_i64()),
+    })
 }

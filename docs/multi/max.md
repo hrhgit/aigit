@@ -56,6 +56,7 @@ aigit message send <完整机器号> "请看一下共享板里的方案"
 aigit message send <完整机器号> "请继续检查" --to-agent codex --to-session session-id
 aigit message send <机器名> "请继续检查" --to-session "会话标题"
 aigit message send "会话标题" "请继续检查"
+aigit message status <消息号>
 aigit message inbox
 ```
 
@@ -73,7 +74,7 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
 
-消息事实会携带会话标题。旧版接收端会拒绝带标题的事实。启用标题前，请一起升级参与消息同步的机器。
+消息和会话标题、可选模型等信息一起同步。遇到不认识的字段，旧版可能拒收整批数据。请一起升级各机的多机安装包。主干提交号相同也可能使用不同版本的程序，可用 `aigit message --version` 和 `aigit multi status --json` 中的 `daemon_version` 核对。
 
 发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。无论使用机器名、标题还是机器号，消息事实内部都保存解析后的准确机器号和会话号。
 
@@ -84,11 +85,17 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 | `--to-session session-id` | 该机器上会话号相同的会话 |
 | `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
 
-**指定会话时，收件机在同步时自动投递。** 收件机根据本机记录核对仓库、宿主和会话号，已登记的旧目录也能匹配。会话声明 `session_steer` 时，收件机调用 `aigit agent host steer` 向当前回合插话。Codex 需要连接到管理该会话的 [app-server](../plus/agent/hosts/codex.md)。会话空闲、回合已切换或服务不可用时，本次投递失败，后续同步会重新核对。其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
+**发送方核对收件机器。** `send` 的 `ok` 表示本机已保存消息。`aigit message status <消息号> --json` 尝试同步一次，按收件机器号读取它自己上报的消息记录，核对编号和完整内容。其他机器转存的副本不算。结果 `machine_received` 表示已确认收件机有这条消息，`unconfirmed` 表示缺少确认。同步失败时 `fresh` 为假，结果来自此前的记录。这个命令不能证明目标会话已读。
+
+**指定会话时，收件机在同步时自动投递。** 收件机根据本机记录核对仓库、宿主和会话号，已登记的旧目录也能匹配。插件共用 `SessionDelivery`，按宿主声明的能力选择方式，无需定位窗口。
+
+- 支持 `session_steer` 时先向当前回合插话。Codex 通过管理该会话的 [app-server](../plus/agent/hosts/codex.md) 确认回合号。
+- 仅支持 `session_queue` 时直接排入下一轮。两项都支持时，仅在明确没有活动回合、回合切换或控制服务不可用时改为排队。明确拒绝或插话结果未知时不转排队。
+- 其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
 
 双向通信时，两端都要装支持自动投递的插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。未指定会话的消息仍在运行 `aigit message inbox` 时交给匹配的活跃会话。
 
-`aigit message inbox --json` 可查看 `deliveries[].attempts[]`。`outcome.status` 为 `steered` 表示宿主确认收到插话，`answer.turn` 是接收消息的回合号。投递失败时可查看 `answer.error`。收件机按消息号和目标宿主保存本地回执。已确认送达或投递中断、结果未知（`uncertain`）时，重复同步和查看收件箱都会沿用已有回执。
+收件机用 `aigit message inbox --json` 查看 `deliveries[].attempts[]`。`outcome.status` 为 `steered` 表示宿主确认收到插话，`answer.turn` 是接收消息的回合号。`queued` 表示宿主已接收下一轮的消息，何时处理由宿主决定。由插话转排队时 `steer_error` 保留原因。投递失败时可查看 `answer.error`。收件机按消息号和目标宿主保存本地回执。已插话、已排队、已交待办或结果未知（`uncertain`）时，重复同步和查看收件箱都会沿用已有回执。
 
 消息通过现状单和 Git 对象传递。发送命令会在保存后尝试同步，收件箱也会先尝试同步。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
 

@@ -25,7 +25,11 @@ fn read_file(git: &Git) -> Result<MessageState> {
         }
         Err(error) => return Err(Error::new("io", error.to_string())),
     };
-    let state = decode_state(&bytes)?;
+    validated_state(&bytes)
+}
+
+fn validated_state(bytes: &[u8]) -> Result<MessageState> {
+    let state = decode_state(bytes)?;
     state
         .validate()
         .map_err(|message| Error::new("format", message))?;
@@ -34,6 +38,18 @@ fn read_file(git: &Git) -> Result<MessageState> {
 
 pub fn read(git: &Git) -> Result<MessageState> {
     read_file(git)
+}
+
+/// Read the destination's own published snapshot. A merged inbox can contain
+/// the sender's copy or a copy from an unrelated machine.
+pub fn published(git: &Git, oid: &str) -> Result<MessageState> {
+    if !valid_oid(oid) {
+        return err("protocol", "消息事实的 Git 对象号无效");
+    }
+    let blob = git
+        .run(&["cat-file", "blob", oid])?
+        .checked(|| "读取收件机器的消息记录".into())?;
+    validated_state(&blob.stdout)
 }
 
 pub fn update<T>(git: &Git, change: &mut impl FnMut(&mut MessageState) -> Result<T>) -> Result<T> {

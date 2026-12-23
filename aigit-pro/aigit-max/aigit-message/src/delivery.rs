@@ -2,7 +2,9 @@
 //! same local receipt, even when the session has since changed directories.
 use crate::{sessions, store};
 use aigit_max_kit::{AgentSession, Message, MessageState, split_address};
-use aigit_plugin_kit::aigit::{self, TellAction, TellOutcome, TellReq, TellTarget, send_tell};
+use aigit_plugin_kit::aigit::{
+    SessionDelivery, TellAction, TellOutcome, TellReq, TellTarget, send_tell,
+};
 use aigit_plugin_kit::{Error, Result, fsutil, git::Git};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -41,7 +43,7 @@ fn record(git: &Git, id: &str, agent: &str, attempt: &Value, claim: bool) -> Res
     }
     if matches!(
         attempt["outcome"]["status"].as_str(),
-        Some("steered" | "delivered" | "uncertain")
+        Some("steered" | "queued" | "delivered" | "uncertain")
     ) {
         recipients.insert(agent.to_owned(), attempt.clone());
     } else {
@@ -80,17 +82,20 @@ pub fn deliver(
         if attempts.is_empty() || message.to_agent.is_none() {
             let mut targets = BTreeMap::new();
             for recipient in live.get_or_insert_with(|| sessions::live(start)).iter() {
-                targets.insert((&recipient.agent, &recipient.session), (recipient, false));
+                targets.insert((&recipient.agent, &recipient.session), (recipient, None));
             }
             if directed {
-                for recipient in history
-                    .get_or_insert_with(|| sessions::steerable(start))
+                for (recipient, delivery) in history
+                    .get_or_insert_with(|| sessions::direct(start))
                     .iter()
                 {
-                    targets.insert((&recipient.agent, &recipient.session), (recipient, true));
+                    targets.insert(
+                        (&recipient.agent, &recipient.session),
+                        (recipient, Some(*delivery)),
+                    );
                 }
             }
-            for ((agent, session), (recipient, steer)) in targets {
+            for ((agent, session), (recipient, delivery)) in targets {
                 if !message.matches(agent, Some(session))
                     || filter.is_some_and(|(host, id)| {
                         host != agent || id.is_some_and(|id| id != session)
@@ -101,7 +106,7 @@ pub fn deliver(
                 {
                     continue;
                 }
-                attempts.push(dispatch(git, start, message, recipient, steer)?);
+                attempts.push(dispatch(git, start, message, recipient, delivery)?);
             }
         }
         results.push(json!({"id": message.id, "attempts": attempts}));
@@ -114,7 +119,7 @@ fn dispatch(
     start: &Path,
     message: &Message,
     recipient: &AgentSession,
-    steer: bool,
+    delivery: Option<SessionDelivery>,
 ) -> Result<Value> {
     let AgentSession {
         agent,
@@ -131,25 +136,13 @@ fn dispatch(
         return Ok(existing);
     }
     let text = format_message(message);
-    if steer {
-        let input = json!({"version":1,"id":agent,"session":session,"text":text});
-        let response = aigit::run(
-            start,
-            &["agent", "host", "steer", "--json"],
-            Some(&serde_json::to_vec(&input)?),
-        );
-        let answer: Value = response
-            .and_then(|out| serde_json::from_slice(&out.stdout).ok())
-            .unwrap_or(Value::Null);
-        let status = if answer["ok"] == true && answer["steered"] == true {
-            "steered"
-        } else if answer["ok"] == false && answer["error"] != "uncertain" {
-            "failed"
-        } else {
-            "uncertain"
-        };
-        attempt["outcome"] = json!({"status":status});
-        attempt["answer"] = answer;
+    if let Some(delivery) = delivery {
+        let report = delivery.send(start, agent, session, &text);
+        attempt["outcome"] = json!(report.outcome);
+        attempt["answer"] = report.answer;
+        if let Some(code) = report.steer_error {
+            attempt["steer_error"] = Value::String(code);
+        }
     } else {
         let request = TellReq {
             target: if directed {

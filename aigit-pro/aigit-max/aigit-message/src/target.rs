@@ -82,20 +82,45 @@ pub fn is_machine_id(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn machine_list(start: &Path) -> Result<Vec<Machine>> {
-    let (_, status) = aigit::json(start, &["multi", "status", "--json"]).ok_or_else(|| {
+fn machine_entries(start: &Path) -> Result<Vec<serde_json::Value>> {
+    let (_, mut status) = aigit::json(start, &["multi", "status", "--json"]).ok_or_else(|| {
         Error::new(
             "target_lookup",
             "无法读取机器列表，请先运行 aigit multi status --json",
         )
     })?;
-    let Some(entries) = status["machines"].as_array() else {
+    let serde_json::Value::Array(entries) = status["machines"].take() else {
         return Err(Error::new(
             "target_lookup",
             "机器列表格式无效，请先运行 aigit multi status --json",
         ));
     };
-    let machines = entries
+    Ok(entries)
+}
+
+pub fn message_oid(start: &Path, id: &str) -> Result<Option<String>> {
+    let Some(entry) = machine_entries(start)?
+        .into_iter()
+        .find(|row| row["machine"] == id)
+    else {
+        return Ok(None);
+    };
+    let oid = entry["fact_oids"]["message"].as_str();
+    if oid.is_none()
+        && entry["facts"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == "message"))
+    {
+        return Err(Error::new(
+            "protocol",
+            "本机 aigit-multi 未提供消息对象号，请与 aigit-message 一起更新",
+        ));
+    }
+    Ok(oid.map(str::to_owned))
+}
+
+fn machine_list(start: &Path) -> Result<Vec<Machine>> {
+    let machines = machine_entries(start)?
         .iter()
         .filter_map(|entry| {
             Some(Machine {

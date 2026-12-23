@@ -1,0 +1,207 @@
+//! Message a saved session using the capabilities in `aigit agent sessions`.
+//! Explicit `host steer` and `host queue` keep their single-operation semantics.
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDelivery {
+    Steer,
+    Queue,
+    SteerOrQueue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SessionOutcome {
+    Steered,
+    Queued,
+    Failed,
+    Uncertain,
+}
+
+#[derive(Debug)]
+pub struct SessionReport {
+    pub outcome: SessionOutcome,
+    pub answer: Value,
+    /// Why the active turn could not be used before trying the queue.
+    pub steer_error: Option<String>,
+}
+
+impl SessionDelivery {
+    pub fn from_session(entry: &Value) -> Option<Self> {
+        if entry["archived"] == true {
+            return None;
+        }
+        match (
+            entry["session_steer"] == true,
+            entry["session_queue"] == true,
+        ) {
+            (true, true) => Some(Self::SteerOrQueue),
+            (true, false) => Some(Self::Steer),
+            (false, true) => Some(Self::Queue),
+            (false, false) => None,
+        }
+    }
+
+    pub fn send(self, cwd: &Path, agent: &str, session: &str, text: &str) -> SessionReport {
+        let input = json!({"version":1,"id":agent,"session":session,"text":text}).to_string();
+        self.send_with(|operation| {
+            super::run(
+                cwd,
+                &["agent", "host", operation, "--json"],
+                Some(input.as_bytes()),
+            )
+            .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+            .unwrap_or(Value::Null)
+        })
+    }
+
+    fn send_with(self, mut invoke: impl FnMut(&str) -> Value) -> SessionReport {
+        let mut steer_error = None;
+        if self != Self::Queue {
+            let answer = invoke("steer");
+            // Only a definite miss allows a second operation. A lost reply may
+            // mean that the active turn already received this exact message.
+            match (self, answer["ok"].as_bool(), answer["error"].as_str()) {
+                (
+                    Self::SteerOrQueue,
+                    Some(false),
+                    Some(code @ ("no_active_turn" | "turn_changed" | "server_unavailable")),
+                ) => {
+                    steer_error = Some(code.to_owned());
+                }
+                _ => {
+                    let confirmed = answer["steered"] == true
+                        && answer["turn"]
+                            .as_str()
+                            .is_some_and(|turn| !turn.trim().is_empty());
+                    return report(answer, confirmed, SessionOutcome::Steered, None);
+                }
+            }
+        }
+        let answer = invoke("queue");
+        let confirmed = answer["queued"] == true;
+        report(answer, confirmed, SessionOutcome::Queued, steer_error)
+    }
+}
+
+fn report(
+    answer: Value,
+    confirmed: bool,
+    success: SessionOutcome,
+    steer_error: Option<String>,
+) -> SessionReport {
+    let outcome = match (answer["ok"].as_bool(), answer["error"].as_str()) {
+        (Some(true), _) if confirmed => success,
+        (Some(false), Some(code)) if !code.is_empty() && code != "uncertain" => {
+            SessionOutcome::Failed
+        }
+        _ => SessionOutcome::Uncertain,
+    };
+    SessionReport {
+        outcome,
+        answer,
+        steer_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_session_capabilities_are_independent_of_idle_time_and_directory() {
+        for (steer, queue, expected) in [
+            (true, true, Some(SessionDelivery::SteerOrQueue)),
+            (true, false, Some(SessionDelivery::Steer)),
+            (false, true, Some(SessionDelivery::Queue)),
+            (false, false, None),
+        ] {
+            let mut row = json!({"session_steer":steer,"session_queue":queue});
+            assert_eq!(SessionDelivery::from_session(&row), expected);
+            row["idle_since"] = json!(123);
+            assert_eq!(SessionDelivery::from_session(&row), expected);
+            row["archived"] = json!(true);
+            assert_eq!(SessionDelivery::from_session(&row), None);
+        }
+    }
+
+    #[test]
+    fn confirmed_steer_refusal_and_missing_reply_never_enqueue() {
+        for (answer, expected) in [
+            (
+                json!({"ok":true,"steered":true,"turn":"t"}),
+                SessionOutcome::Steered,
+            ),
+            (
+                json!({"ok":false,"error":"steer_rejected"}),
+                SessionOutcome::Failed,
+            ),
+            (
+                json!({"ok":false,"error":"protocol"}),
+                SessionOutcome::Failed,
+            ),
+            (
+                json!({"ok":false,"error":"uncertain"}),
+                SessionOutcome::Uncertain,
+            ),
+            (json!({"ok":true,"steered":true}), SessionOutcome::Uncertain),
+            (Value::Null, SessionOutcome::Uncertain),
+        ] {
+            let result = SessionDelivery::SteerOrQueue.send_with(|op| {
+                assert_eq!(op, "steer");
+                answer.clone()
+            });
+            assert_eq!(result.outcome, expected);
+            assert_eq!(result.answer, answer);
+            assert!(result.steer_error.is_none());
+        }
+    }
+
+    #[test]
+    fn a_definite_miss_queues_once_and_preserves_both_results() {
+        for code in ["no_active_turn", "turn_changed", "server_unavailable"] {
+            for (answer, expected) in [
+                (json!({"ok":true, "queued":true}), SessionOutcome::Queued),
+                (
+                    json!({"ok":false,"error":"queue_failed"}),
+                    SessionOutcome::Failed,
+                ),
+                (
+                    json!({"ok":false,"error":"uncertain"}),
+                    SessionOutcome::Uncertain,
+                ),
+                (Value::Null, SessionOutcome::Uncertain),
+            ] {
+                let mut ops = vec![];
+                let result = SessionDelivery::SteerOrQueue.send_with(|op| {
+                    ops.push(op.to_owned());
+                    if op == "steer" {
+                        json!({"ok":false, "error":code})
+                    } else {
+                        answer.clone()
+                    }
+                });
+                assert_eq!(ops, ["steer", "queue"]);
+                assert_eq!(result.steer_error.as_deref(), Some(code));
+                assert_eq!(result.outcome, expected);
+                assert_eq!(result.answer, answer);
+            }
+        }
+    }
+
+    #[test]
+    fn single_capability_hosts_use_only_the_declared_operation() {
+        let result = SessionDelivery::Queue.send_with(|op| {
+            assert_eq!(op, "queue");
+            json!({"ok":true,"queued":true})
+        });
+        assert_eq!(result.outcome, SessionOutcome::Queued);
+        let result = SessionDelivery::Steer.send_with(|op| {
+            assert_eq!(op, "steer");
+            json!({"ok":false,"error":"no_active_turn"})
+        });
+        assert_eq!(result.outcome, SessionOutcome::Failed);
+    }
+}

@@ -457,6 +457,7 @@ fn build_machines_json(
                 "synced_shared": if let ParsedManifest::Active(m)=parsed {m.synced_shared.as_ref()} else {None},
                 "drafts":matches!(parsed,ParsedManifest::Active(m) if !m.drafts_paused),
                 "facts": if let ParsedManifest::Active(m)=parsed {m.facts.keys().collect::<Vec<_>>()} else {Vec::new()},
+                "fact_oids": if let ParsedManifest::Active(m)=parsed {Some(&m.facts)} else {None},
                 "stale": stale,
                 "forgotten": forgotten,
                 "missing_on_remote": missing_on_remote,

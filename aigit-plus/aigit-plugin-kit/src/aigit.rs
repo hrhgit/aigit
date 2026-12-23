@@ -7,6 +7,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+mod session;
+pub use session::{SessionDelivery, SessionOutcome, SessionReport};
+
 pub use crate::plugin_path::{
     PLUGIN_PATH_KEY, PluginLocator, find_plugin, find_plugin_in_dirs, parse_plugin_paths,
     plugin_paths,

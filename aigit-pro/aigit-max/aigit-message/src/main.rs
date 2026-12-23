@@ -51,6 +51,8 @@ enum Command {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// 核对收件机器上报的记录中是否已有这条消息
+    Status { id: String },
     /// 列出各机器上报的会话，优先按标题查找。
     Sessions {
         /// 机器名或完整机器号。
@@ -101,6 +103,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             from_agent.as_deref(),
         ),
         Command::Inbox { agent } => inbox(cli, &git, agent.as_deref()),
+        Command::Status { id } => status(cli, &git, id),
         Command::Sessions {
             machine,
             agent,
@@ -226,10 +229,46 @@ fn send(
     let sync_after = sync_once(&start).err();
     let report = json!({"ok":true,"message":sent,"sync_after":sync_after.clone()});
     let text = sync_after.map_or_else(
-        || format!("已发送消息 {}", sent.id),
+        || {
+            format!(
+                "消息 {} 已保存，同步命令已完成。用 aigit message status {} 核对收件机器",
+                sent.id, sent.id
+            )
+        },
         |error| format!("消息 {} 已保存在本机，尚未同步：{error}", sent.id),
     );
     cli.global.say(report, text);
+    Ok(())
+}
+
+fn status(cli: &Cli, git: &Git, id: &str) -> Result<()> {
+    let start = cli.global.start()?;
+    let sync_error = sync_once(&start).err();
+    let state = store::read(git)?;
+    let Some(message) = state.messages.get(id) else {
+        return err("message_not_found", format!("本机没有消息 {id}"));
+    };
+    let oid = target::message_oid(&start, &message.to_machine)?;
+    let observed = match &oid {
+        Some(oid) => store::published(git, oid)?.messages.get(id) == Some(message),
+        None => false,
+    };
+    let mut text = if observed {
+        format!("收件机器已上报消息 {id}，会话是否读到仍需对方确认")
+    } else {
+        format!("尚未从收件机器的记录确认消息 {id}")
+    };
+    if let Some(error) = &sync_error {
+        text.push_str(&format!("，当前结果可能不是最新的：{error}"));
+    }
+    cli.global.say(
+        json!({
+            "ok":true,"id":id,"to_machine":message.to_machine,"to_session":message.target_session(),
+            "status":if observed {"machine_received"} else {"unconfirmed"},
+            "target_fact":oid,"fresh":sync_error.is_none(),"sync_error":sync_error
+        }),
+        text,
+    );
     Ok(())
 }
 
