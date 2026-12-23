@@ -136,7 +136,7 @@ fn session_start_reminds_to_commit_and_hands_over_nothing() {
             "k",
             "--todo",
             "--to",
-            "s2",
+            "s1",
             "--text",
             "aigit-test：主干坏了",
         ],

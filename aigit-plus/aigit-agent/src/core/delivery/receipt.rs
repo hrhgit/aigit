@@ -188,9 +188,8 @@ impl Note {
     }
 
     /// Single delivery-settlement path shared by direct native delivery, merged
-    /// peer delivery, and confirmed external write receipts.
-
-    fn apply_delivered_for(
+    /// peer delivery, confirmed external write receipts and confirmed wakes.
+    pub(super) fn apply_delivered_for(
         &mut self,
         mentioned: &[String],
         whole: bool,
@@ -202,7 +201,7 @@ impl Note {
             self.before_model.remove(id);
         }
         if whole && let Some(agent) = recipient {
-            self.mark_read_by(agent);
+            self.mark_read_by(agent, at);
         }
         for p in mentioned {
             if !self.told.contains(p) {

@@ -173,6 +173,7 @@ fn cross_dir_read_does_not_hijack_target_session_or_looklog() {
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");
     scene.read_file("b", "sb", "f.txt");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
     tell(
         &scene,
         "b",
@@ -200,7 +201,6 @@ fn cross_dir_read_does_not_hijack_target_session_or_looklog() {
             "aigit-x：g.txt 附注",
         ],
     );
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
 
     let read_b = post_tool(
         &scene.dir("a"),
@@ -230,6 +230,7 @@ fn cross_dir_write_records_without_hijacking_target_session_or_looklog() {
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");
     scene.read_file("b", "sb", "f.txt");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
     tell(
         &scene,
         "b",
@@ -257,7 +258,6 @@ fn cross_dir_write_records_without_hijacking_target_session_or_looklog() {
             "aigit-x：g.txt 附注",
         ],
     );
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
 
     let path_g = scene.write("b", "g.txt", "visitor edit from a\n");
     let edit_b = post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path_g}));

@@ -130,6 +130,7 @@ pub(super) fn pick_handover(
     let mut message = Message::default();
     for (i, w) in state.inbox.notes.iter().enumerate() {
         if !w.has_explicit_recipients()
+            || w.access.is_some()
             || (waking && w.wake_unconfirmed)
             || (!w.todo && (waking || w.peer.is_some() || w.read_clears || w.once))
             || !is_deliverable(state, w, at)

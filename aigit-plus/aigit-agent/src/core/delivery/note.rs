@@ -145,8 +145,8 @@ pub struct Note {
     /// `Shared` route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<String>,
-    /// The note fingerprint last read by each recipient. An ended recipient
-    /// is still a valid address, so its marker is retained.
+    /// One marker per reader of this message. Only replacing the message
+    /// resets the readers. A newer premise invalidates outstanding receipts only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub read_by: BTreeMap<String, u64>,
     /// Paths awaiting confirmation of a version or a host write.
@@ -300,14 +300,11 @@ impl Note {
     }
 
     pub fn was_read_by(&self, agent: &str) -> bool {
-        self.read_by
-            .get(agent)
-            .is_some_and(|revision| *revision == super::receipt::fingerprint(self))
+        self.read_by.contains_key(agent)
     }
 
-    pub fn mark_read_by(&mut self, agent: &str) {
-        self.read_by
-            .insert(agent.to_string(), super::receipt::fingerprint(self));
+    pub(super) fn mark_read_by(&mut self, agent: &str, at: u64) {
+        self.read_by.entry(agent.to_owned()).or_insert(at);
     }
 
     pub(super) fn all_explicit_recipients_read(&self) -> bool {
@@ -394,8 +391,8 @@ impl Note {
     /// Said as a whole (at the end of a turn), or taken as said (dropped).
     pub fn finish(&mut self, at: u64) {
         if let RecipientSpec::Ids { ids } = &self.to {
-            for id in ids.clone() {
-                self.mark_read_by(&id);
+            for id in ids {
+                self.read_by.entry(id.clone()).or_insert(at);
             }
         }
         self.told = self.paths.clone();
@@ -570,7 +567,15 @@ impl DirState {
                 note.since = o.since;
                 note.told = keep_in(&o.told, &note.paths);
                 note.said = o.said;
-                note.read_by = o.read_by.clone();
+                if note.text == o.text
+                    && note.todo == o.todo
+                    && note.paths == o.paths
+                    && note.once == o.once
+                    && note.read_clears == o.read_clears
+                    && note.per_file == o.per_file
+                {
+                    note.read_by = o.read_by.clone();
+                }
             }
             super::select::inherit_replaced_triggers(&mut note, o);
         }

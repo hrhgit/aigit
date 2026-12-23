@@ -172,14 +172,7 @@ pub(in crate::core) fn finish_picked(state: &mut DirState, picked: &[PickedNote]
         if let Some(w) = item.current(state)
             && !w.finished()
         {
-            if let Some(recipient) = item.recipient.as_deref() {
-                w.mark_read_by(recipient);
-            }
-            if w.all_explicit_recipients_read() {
-                w.finish(at);
-            } else {
-                w.waking_until = None;
-            }
+            w.apply_delivered_for(&[], true, at, item.recipient.as_deref());
         }
     }
     state.tidy();

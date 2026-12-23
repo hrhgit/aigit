@@ -198,18 +198,11 @@ impl DirState {
     /// fingerprint can no longer confirm and is cleared immediately.
     pub fn settle(&mut self, i: usize, moved: bool) {
         let w = &mut self.inbox.notes[i];
-        let was_finished = w.finished();
         if let Some(p) = &mut w.premise {
             p.checking = None;
         }
         if moved {
             w.invalidate_inflight();
-            // A premise refresh does not reopen a note that every addressed
-            // recipient already received. Unfinished multi-recipient notes
-            // must still be offered to the remaining recipients.
-            if !was_finished {
-                w.read_by.clear();
-            }
         }
     }
 

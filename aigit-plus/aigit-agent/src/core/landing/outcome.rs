@@ -534,6 +534,7 @@ fn sync_queue_alarms_with(
         );
         let mut note = Note::new(state.responsible(&paths), CORE, &key, false, paths, text);
         note.keep = true;
+        note.once = true;
         state.put(note, false);
     }
 }

@@ -161,8 +161,8 @@ fn conflict_with_main_is_handed_over_at_turn_end_counts_and_alarms() {
     let scene = conflicted();
     // Nothing is refused or said before a tool runs.
     assert!(scene.pre_edit("b", "sb", "f.txt").is_null());
-    // Reading, or changing another file, does not say it.
-    assert!(Scene::said(&scene.read("b", "sb")).is_empty());
+    // Reading or editing an unrelated file does not deliver the conflict.
+    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
     assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "g-b\n")).is_empty());
     let entries = scene.queue().len();
     // Landing moment 1: the turn ends. No landing; the conflict, never
@@ -386,7 +386,7 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
             "skipped-todo",
             "--todo",
             "--to",
-            "s1",
+            "sa-dsh",
             "--text",
             "aigit-x：跳过的待办",
         ],

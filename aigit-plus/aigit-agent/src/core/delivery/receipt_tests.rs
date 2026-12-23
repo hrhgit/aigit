@@ -394,3 +394,105 @@ fn say_visitor_respects_live_receipt_and_ignores_stale_session_gen() {
         "stale session_gen receipt must not block visitor delivery: {got:?}"
     );
 }
+
+#[test]
+fn wake_and_file_delivery_keep_each_reader_across_confirmation() {
+    use super::super::note::RecipientSpec;
+    let mut state = DirState::fresh("/work");
+    state.session.id = Some("s1".into());
+    state.repo.main = Some("m1".into());
+    let mut note = Note::new(
+        RecipientSpec::ids(["s1", "s2"]),
+        TELL,
+        "multi",
+        true,
+        vec!["f.txt".into()],
+        "fix f".into(),
+    );
+    note.premise_mut().main = Some("m1".into());
+    note.before_model.insert("s1".into());
+    state.put(note, false);
+    let at = now();
+    let (indices, _) = wake::pick_todos(&state, |_| true, Wait::default(), at).unwrap();
+    wake::mark_waking(&mut state, &indices, at + 30);
+    let picked = wake::snapshot_picked(&state, &indices);
+    wake::finish_picked(&mut state, &picked, at);
+    let note = state.note(TELL, "multi").unwrap();
+    assert!(note.was_read_by("s1") && !note.was_read_by("s2"));
+    assert!(!note.before_model.contains("s1"));
+
+    state.repo.main = Some("m2".into());
+    assert_eq!(
+        state.confirm(TELL, "multi", None, Some("m2".into())),
+        Some(true)
+    );
+    assert_eq!(
+        say(
+            &mut state,
+            loud(None),
+            &event(),
+            "s1",
+            &["f.txt".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+    assert!(matches!(
+        say(
+            &mut state,
+            loud(None),
+            &event(),
+            "s2",
+            &["f.txt".into()],
+            Wait::default
+        ),
+        Reply::Context { .. }
+    ));
+    assert_eq!(
+        state.confirm(TELL, "multi", None, Some("m3".into())),
+        Some(false)
+    );
+    let mut replacement = Note::new(
+        RecipientSpec::ids(["s1", "s2"]),
+        TELL,
+        "multi",
+        true,
+        vec!["f.txt".into()],
+        "different request".into(),
+    );
+    replacement.premise_mut().main = Some("m3".into());
+    assert!(state.put(replacement, false));
+    let replacement = state.note(TELL, "multi").unwrap();
+    assert!(!replacement.was_read_by("s1") && !replacement.was_read_by("s2"));
+}
+
+#[test]
+fn carrying_file_progress_does_not_carry_readers_to_replaced_text() {
+    use super::super::note::RecipientSpec;
+    let mut state = DirState::fresh("/work");
+    let mut old = Note::new(
+        RecipientSpec::ids(["s1", "s2"]),
+        TELL,
+        "multi",
+        false,
+        vec!["f.txt".into()],
+        "old note".into(),
+    );
+    old.mark_read_by("s1", now());
+    old.told.push("f.txt".into());
+    state.put(old, false);
+
+    let replacement = Note::new(
+        RecipientSpec::ids(["s1", "s2"]),
+        TELL,
+        "multi",
+        false,
+        vec!["f.txt".into()],
+        "new note".into(),
+    );
+    state.put(replacement, true);
+
+    let note = state.note(TELL, "multi").unwrap();
+    assert!(!note.was_read_by("s1"));
+    assert_eq!(note.told, ["f.txt"]);
+}

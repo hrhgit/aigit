@@ -1,7 +1,5 @@
-//! The end of a session (docs/plus/agent/delivery.md): notes are dropped,
-//! nobody would read them; todos wait for
-//! the next session, with an alarm meanwhile, and are handed over at the end
-//! of a turn there, not at its start.
+//! Addressed notes survive a session switch and stay with their recipient.
+//! Only outstanding todos raise an alarm when a session ends.
 
 use crate::common;
 
@@ -37,8 +35,8 @@ fn session_ended_with_only_notes_left_raises_no_alarm() {
             "aigit-bigfile：知道就行",
         ],
     );
-    // The turn ends, the commit lands; the notes cannot be said there.
-    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    // A continued turn cannot hand over the note a second time.
+    assert!(scene.stop("a", "s1", Some(0), true).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 1; }\n");
     // The plugin's note waits for a change of its file. Landing says nothing.
     let before = undelivered_from(&scene.agent_status("a"));
@@ -46,7 +44,7 @@ fn session_ended_with_only_notes_left_raises_no_alarm() {
     assert!(before.iter().all(|p| p["todo"] == false), "{before:?}");
     scene.session_end("a", "s1");
     let status = scene.agent_status("a");
-    assert!(undelivered_from(&status).is_empty(), "{status}");
+    assert_eq!(undelivered_from(&status).len(), 1, "{status}");
     assert!(alarm_kinds_from(&status).is_empty(), "{status}");
     // The next session hears only the reminder.
     let said = Scene::said(&scene.session_start("a", "s2"));
@@ -92,8 +90,15 @@ fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session
     let text = status["alarms"][0]["text"].as_str().unwrap();
     assert!(text.contains("要它办的事"), "{text}");
     let left = undelivered_from(&status);
-    assert_eq!(left.len(), 1, "{status}");
-    assert_eq!(left[0]["todo"], true);
+    assert_eq!(left.len(), 2, "{status}");
+    assert!(
+        left.iter()
+            .any(|w| w["todo"] == true && w["to"]["ids"] == serde_json::json!(["s2"]))
+    );
+    assert!(
+        left.iter()
+            .any(|w| w["todo"] == false && w["to"]["ids"] == serde_json::json!(["s1"]))
+    );
     // The new session starts with the reminder only.
     let said = Scene::said(&scene.session_start("a", "s2"));
     assert!(said.contains("git commit"), "{said}");
@@ -112,7 +117,7 @@ fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session
 }
 
 #[test]
-fn notes_after_the_session_ended_are_not_kept() {
+fn notes_after_the_session_ended_wait_for_the_specified_address() {
     let scene = Scene::new("end-later", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.session_start("a", "s1");
@@ -120,7 +125,7 @@ fn notes_after_the_session_ended_are_not_kept() {
     scene.git(&scene.dir("a"), &["commit", "-qam", "x two"]);
     scene.bash("a", "s1", "git commit -am 'x two'");
     scene.session_end("a", "s1");
-    // A note from another plugin: not kept.
+    // A plugin may address a session which has not started yet.
     let told = tell(
         &scene,
         "a",
@@ -135,14 +140,13 @@ fn notes_after_the_session_ended_are_not_kept() {
             "aigit-bigfile：知道就行",
         ],
     );
-    assert_eq!(told["waiting"], false, "{told}");
-    // The landing's result comes in through the event reader: "landed" is
-    // a note, not kept either.
+    assert_eq!(told["waiting"], true, "{told}");
+    // Landing should neither add a note nor discard the addressed one.
     scene.settle();
     scene.drain_plugins();
     wait_for("a marked", || scene.state("a")["inbox"]["stirred"].is_u64());
     let status = scene.agent_status("a");
-    assert!(undelivered_from(&status).is_empty(), "{status}");
+    assert_eq!(undelivered_from(&status).len(), 1, "{status}");
     assert!(status["landing"].as_array().unwrap().is_empty(), "{status}");
     assert!(alarm_kinds_from(&status).is_empty(), "{status}");
     // A todo is kept.
@@ -184,7 +188,7 @@ fn notes_after_the_session_ended_are_not_kept() {
     assert_eq!(told["waiting"], true, "{told}");
     let said = Scene::said(&scene.edit("a", "s2", "f.txt", "changed\n"));
     assert!(
-        said.contains("又一条") && !said.contains("主干坏了"),
+        said.contains("又一条") && said.contains("知道就行") && !said.contains("主干坏了"),
         "{said}"
     );
     let answer = scene.stop("a", "s2", None, false);
@@ -308,7 +312,7 @@ fn subagent_session_start_is_ignored_and_due_clears_on_turn_end() {
 }
 
 #[test]
-fn session_switch_without_end_drops_old_notes() {
+fn session_switch_without_end_keeps_notes_at_the_original_address() {
     let scene = Scene::new("switch-no-end", &["a"]);
     let dir = scene.dir("a");
     let start1 = serde_json::json!({
@@ -332,7 +336,7 @@ fn session_switch_without_end_drops_old_notes() {
             "--path",
             "g.txt",
             "--to",
-            "s1",
+            "main-1",
             "--text",
             "aigit-x：旧附注",
         ],
@@ -351,7 +355,10 @@ fn session_switch_without_end_drops_old_notes() {
             .status
             .success()
     );
-    assert!(undelivered(&scene, "a").is_empty());
+    assert_eq!(
+        undelivered(&scene, "a")[0]["to"]["ids"],
+        serde_json::json!(["main-1"])
+    );
 }
 
 #[test]
