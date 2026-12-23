@@ -24,6 +24,8 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SeenFile {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    origins: Vec<super::origin::Origin>,
     /// Session id owning this sidecar (`None` for standalone subagent dirs).
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<String>,
@@ -50,6 +52,8 @@ pub fn sidecar_path(state_path: &Path) -> PathBuf {
 }
 
 fn clear_seen(session: &mut Session) {
+    session.origins.clear();
+    session.has_origins = false;
     session.seen.clear();
     session.seen_order.clear();
     session.writers.clear();
@@ -93,6 +97,8 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
 }
 
 fn apply_sidecar(file: SeenFile, session: &mut Session) {
+    session.origins = file.origins;
+    session.has_origins = !session.origins.is_empty();
     session.seen.clear();
     session.seen_order.clear();
     for (agent, items) in file.seen {
@@ -137,12 +143,13 @@ pub fn save_if_dirty(
     }
     let path = sidecar_path(state_path);
     let has_seen = session.seen.values().any(|m| !m.is_empty());
-    if !has_seen && session.writers.is_empty() {
+    if !has_seen && session.writers.is_empty() && session.origins.is_empty() {
         return remove(state_path, sync_parent);
     }
     let mut head_idx: HashMap<&str, u32> = HashMap::new();
     let mut agent_idx: HashMap<&str, u32> = HashMap::new();
     let mut file = SeenFile {
+        origins: session.origins.clone(),
         session: session.id.clone(),
         session_gen: session.session_gen,
         ..SeenFile::default()

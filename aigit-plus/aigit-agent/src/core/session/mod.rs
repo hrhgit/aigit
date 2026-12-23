@@ -422,7 +422,10 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
     }
     locked.ensure_seen_loaded()?;
     let state = &mut locked.state;
-    if snapshot_now(call, state).is_some() {
+    if let Some(snap) = snapshot_now(call, state) {
+        if state.session.reminded.is_none() && snap.landing_view().has_unlanded_work() {
+            super::origin::handoff(state, &call.place, &snap);
+        }
         let h = state.repo.head.clone();
         record_agent_head(state, &agent, h.as_deref());
     } else {

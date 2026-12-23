@@ -51,6 +51,7 @@ pub enum CaughtUpPlan {
     WithdrawAll,
     ClearTold,
     Advance {
+        origins: Vec<super::origin::Origin>,
         told: Option<(String, String)>,
         per_agent: BTreeMap<String, BTreeMap<String, Vec<StepSpot>>>,
         errors: Vec<String>,
@@ -82,13 +83,6 @@ pub fn plan_caught_up(
     if start == base {
         return CaughtUpPlan::Noop;
     }
-    if state.session.seen.values().all(BTreeMap::is_empty) {
-        return CaughtUpPlan::Advance {
-            told: Some((from, base)),
-            per_agent: BTreeMap::new(),
-            errors: Vec::new(),
-        };
-    }
     let mut per_agent: BTreeMap<String, BTreeMap<String, Vec<StepSpot>>> = BTreeMap::new();
     let mut errors = Vec::new();
     let mut seen_before = HashMap::new();
@@ -105,7 +99,8 @@ pub fn plan_caught_up(
         .iter()
         .rposition(|s| s.main == start)
         .map_or(0, |i| i + 1);
-    for step in &steps[begin..] {
+    let origins = super::origin::followed(state, place, &steps[begin..]);
+    for step in steps[begin..].iter().filter(|_| !paths.is_empty()) {
         let (old_main, new_main, old_tree, new_tree) = (
             step.base.as_str(),
             step.main.as_str(),
@@ -151,6 +146,7 @@ pub fn plan_caught_up(
     }
     let told = errors.is_empty().then_some((from, base));
     CaughtUpPlan::Advance {
+        origins,
         told,
         per_agent,
         errors,
@@ -164,10 +160,12 @@ pub fn apply_caught_up(state: &mut DirState, plan: CaughtUpPlan) {
         CaughtUpPlan::WithdrawAll => withdraw_all(state),
         CaughtUpPlan::ClearTold => state.repo.caught_told = None,
         CaughtUpPlan::Advance {
+            origins,
             told,
             per_agent,
             errors,
         } => {
+            super::origin::apply(&mut state.session, origins);
             for err in errors {
                 eprintln!("aigit-agent: {err}");
             }

@@ -206,6 +206,11 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    /// File sources observed during this session, stored with seen paths.
+    #[serde(skip)]
+    pub(super) origins: Vec<super::origin::Origin>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) has_origins: bool,
     /// The session last seen working here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -303,6 +308,8 @@ impl Session {
         self.holds
             .retain(|h| super::hold::is_visitor_agent(&h.agent));
         self.writers.clear();
+        self.origins.clear();
+        self.has_origins = false;
         self.seen.clear();
         self.seen_order.clear();
         self.writers_order.clear();

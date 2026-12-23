@@ -121,6 +121,7 @@ fn decide_visitor(
 }
 
 fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {
+    let mut origins = Vec::new();
     let reply = match &call.event.moment {
         Moment::SessionStart => match session::on_start(call, &mut locked) {
             Ok(reply) => reply,
@@ -138,7 +139,10 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
             }
         },
         Moment::AfterTool => match after_tool(call, &mut locked, at, main_warnings) {
-            Ok(reply) => reply,
+            Ok((reply, hits)) => {
+                origins = hits;
+                reply
+            }
             Err(e) => {
                 eprintln!("aigit-agent: {e}");
                 return Reply::Nothing;
@@ -172,7 +176,8 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
-    reply
+    drop(locked);
+    super::origin::append(call, reply, origins)
 }
 
 /// Record the HEAD observed by `agent` at an admitted hook (read directly from

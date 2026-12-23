@@ -10,6 +10,7 @@ use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::landing;
 use super::looklog;
+use super::origin;
 use super::record;
 use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};
@@ -42,7 +43,8 @@ fn need_seen_for_after_tool(
     read_ranges: &[(String, usize, usize)],
     step: &record::Step,
 ) -> bool {
-    !reads.is_empty()
+    state.session.has_origins
+        || !reads.is_empty()
         || !read_ranges.is_empty()
         || !step.files.is_empty()
         || state.inbox.stirred.is_some()
@@ -84,9 +86,9 @@ pub(super) fn after_tool(
     locked: &mut Locked,
     at: u64,
     main_warnings: &[String],
-) -> Result<Reply, String> {
+) -> Result<(Reply, Vec<origin::Origin>), String> {
     let Some(tool) = call.event.tool.as_ref() else {
-        return Ok(Reply::Nothing);
+        return Ok((Reply::Nothing, Vec::new()));
     };
     let agent = agent_of(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
@@ -166,6 +168,7 @@ pub(super) fn after_tool(
         &read_ranges,
         main_warnings,
     );
+    let hits = origin::collect(call, state, recipient, &step.files);
     record_seen(
         call,
         state,
@@ -176,7 +179,7 @@ pub(super) fn after_tool(
         &step.files,
     );
     state.set_last_files(&agent, step.files);
-    Ok(reply)
+    Ok((reply, hits))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,8 +237,10 @@ fn resolve_after_tool_snapshot(
                     .any(|p| seen.get(p).is_some_and(|old| old != h))
             })
         });
+    let moved = cur_head.is_some() && cur_head != state.repo.head.as_deref()
+        && state.repo.head.is_some();
     if snap.is_none()
-        && (state.inbox.stirred.is_some() || reread_after_move || has_due_landing_failure(state))
+        && (state.inbox.stirred.is_some() || moved || reread_after_move || has_due_landing_failure(state))
     {
         snap = call.aigit.status().ok().map(|v| Snapshot::from(&v));
     }

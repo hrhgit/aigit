@@ -134,7 +134,7 @@ fn append_batch(path: &Path, batch: &[u8]) -> io::Result<()> {
     file.write_all(batch)
 }
 
-fn file_objects(
+pub(super) fn file_objects(
     root: &Path,
     before: &str,
     after: &str,
@@ -199,6 +199,22 @@ pub fn command(cwd: &Path, args: &[String]) -> Value {
     json!({"ok": true, "path": relative, "entries": entries})
 }
 
+/// Read each relevant shard once when a session takes over the directory.
+pub(super) fn latest_in_dir(place: &Place, files: &[String]) -> io::Result<BTreeMap<String, Value>> {
+    let dir = log_root(&place.data()).join(store::key(&place.root.to_string_lossy()));
+    let mut latest = BTreeMap::new();
+    let paths: std::collections::BTreeSet<_> = files.iter().map(String::as_str).collect();
+    let shards: std::collections::BTreeSet<_> = paths.iter().map(|path| path_shard(path)).collect();
+    for shard in shards {
+        read_shard(&dir.join(shard_name(shard)), |row| {
+            if let Some(path) = row["path"].as_str() && paths.contains(path) {
+                latest.insert(path.to_owned(), row);
+            }
+        })?;
+    }
+    Ok(latest)
+}
+
 fn read_entries(root: &Path, wanted: &str) -> io::Result<Vec<Value>> {
     let mut entries = Vec::new();
     let dirs = match fs::read_dir(root) {
@@ -207,7 +223,6 @@ fn read_entries(root: &Path, wanted: &str) -> io::Result<Vec<Value>> {
         Err(error) => return Err(error),
     };
     let shard = shard_name(path_shard(wanted));
-    let mut line = Vec::new();
     for entry in dirs {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -222,27 +237,34 @@ fn read_entries(root: &Path, wanted: &str) -> io::Result<Vec<Value>> {
             }
             continue;
         }
-        let mut reader = match fs::File::open(entry.path().join(&shard)) {
-            Ok(file) => BufReader::new(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        loop {
-            line.clear();
-            reader.read_until(b'\n', &mut line)?;
-            // A concurrent append may have exposed only part of its last row.
-            if line.last() != Some(&b'\n') {
-                break;
-            }
-            if let Ok(row) = serde_json::from_slice::<Value>(&line)
-                && row["path"].as_str() == Some(wanted)
-            {
+        read_shard(&entry.path().join(&shard), |row| {
+            if row["path"].as_str() == Some(wanted) {
                 entries.push(row);
             }
-        }
+        })?;
     }
     entries.sort_by_key(|row| row["at"].as_u64().unwrap_or(0));
     Ok(entries)
+}
+
+fn read_shard(path: &Path, mut accept: impl FnMut(Value)) -> io::Result<()> {
+    let mut reader = match fs::File::open(path) {
+        Ok(file) => BufReader::new(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        reader.read_until(b'\n', &mut line)?;
+        // A concurrent append may have exposed only part of its last row.
+        if line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        if let Ok(row) = serde_json::from_slice(&line) {
+            accept(row);
+        }
+    }
 }
 
 fn failure(code: &str, message: impl Into<String>) -> Value {
