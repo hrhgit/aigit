@@ -3,7 +3,6 @@
 mod common;
 
 use common::{AIGIT, Lab};
-#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 

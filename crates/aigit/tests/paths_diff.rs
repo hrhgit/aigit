@@ -211,30 +211,34 @@ fn path_publish_treats_pathspecs_as_literal() {
     let lab = Lab::new("paths-literal");
     let fast = lab.connect("fast");
     let full = lab.connect("full");
+    // Brackets are valid on every supported filesystem. Windows reserves
+    // '*' and ':', so exercise those extra Git patterns where names allow it.
+    let cases = [
+        ("item[12].txt", "item1.txt"),
+        #[cfg(unix)]
+        ("wild*.txt", "wild-file.txt"),
+        #[cfg(unix)]
+        (":(glob)target.txt", "target.txt"),
+    ];
     for dir in [&fast, &full] {
-        lab.write(dir, "wild*.txt", "before\n");
-        lab.write(dir, "wild-file.txt", "other\n");
-        lab.write(dir, ":(glob)target.txt", "before magic\n");
-        lab.write(dir, "target.txt", "glob target\n");
+        for (literal, matching) in cases {
+            lab.write(dir, literal, "before\n");
+            lab.write(dir, matching, "other\n");
+        }
         full_publish_tree(&lab, dir, "seed");
     }
-    // Edit both `wild*.txt` and `wild-file.txt` in `fast`, but pass only literal `wild*.txt`:
-    // `wild-file.txt` must NOT be picked up as a glob match.
-    lab.write(&fast, "wild*.txt", "after wild\n");
-    lab.write(&fast, "wild-file.txt", "unlisted edit\n");
-    lab.write(&full, "wild*.txt", "after wild\n");
-    let (tree, mode) = publish_tree(&lab, &fast, &["wild*.txt".to_string()], "literal-wild");
-    let expected = full_publish_tree(&lab, &full, "complete-wild");
-    assert_eq!(tree, expected);
-    assert_eq!(mode, "paths");
-
-    // Also test pathspec magic prefix `:(glob)`.
-    lab.write(&fast, ":(glob)target.txt", "after magic\n");
-    lab.write(&full, ":(glob)target.txt", "after magic\n");
-    let (tree, mode) = publish_tree(&lab, &fast, &[":(glob)target.txt".to_string()], "literal");
-    let expected = full_publish_tree(&lab, &full, "complete");
-    assert_eq!(tree, expected);
-    assert_eq!(mode, "paths");
+    for (literal, matching) in cases {
+        lab.write(&fast, literal, "after\n");
+        lab.write(&fast, matching, "unlisted edit\n");
+        lab.write(&full, literal, "after\n");
+        let (tree, mode) = publish_tree(&lab, &fast, &[literal.to_string()], "literal");
+        assert_eq!(
+            tree,
+            full_publish_tree(&lab, &full, "complete"),
+            "{literal}"
+        );
+        assert_eq!(mode, "paths");
+    }
 }
 
 #[test]
