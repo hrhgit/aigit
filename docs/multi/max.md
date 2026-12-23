@@ -54,10 +54,14 @@ aigit message sessions
 aigit message sessions --machine <完整机器号> --agent codex --search review
 aigit message send <完整机器号> "请看一下共享板里的方案"
 aigit message send <完整机器号> "请继续检查" --to-agent codex --to-session session-id
+aigit message send <机器名> "请继续检查" --to-session "会话标题"
+aigit message send "会话标题" "请继续检查"
 aigit message inbox
 ```
 
 从 `aigit multi status --json` 或 `aigit message sessions` 取得收件机器号。会话列表优先显示宿主保存的标题，没有标题时显示宿主和会话号。`--search` 忽略大小写，先列标题命中，再列会话号、宿主、机器号或工作目录命中。可以组合使用 `--machine` 和 `--agent` 缩小范围。JSON 的 `title` 可能为 `null`，`snapshot_at` 表示列表上次变化的时间。
+
+发送时也可以使用 `aigit multi status --json` 中的机器名。`--to-session` 接受精确会话号或该机器上的会话标题，标题解析后会写入准确的会话号。省略机器名时，第一个位置参数按全局会话标题查找，标题在所有机器上唯一才会发送。标题或机器名重名时命令会列出候选，并提示使用完整机器号、机器名加 `--to-session` 会话号以及必要的 `--to-agent`。找不到时命令会停止并给出查询命令，不会广播消息。
 
 `aigit agent sessions --json` 通过宿主适配器读取 Codex、Claude Code、Antigravity 和 DSH 保存的会话元数据，按当前仓库的工作树路径取出相关条目。历史会话和本机登记的活跃会话合在一份列表里，通过消息事实共享。会话正文留在宿主存储。适配器读取其运行环境可访问的宿主目录，例如 WSL 中的 Codex 和 Windows 桌面版 Codex 可以使用各自的存储。
 
@@ -71,9 +75,9 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 消息事实会携带会话标题。旧版接收端会拒绝带标题的事实。启用标题前，请一起升级参与消息同步的机器。
 
-发送时必须给机器号。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。
+发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。无论使用机器名、标题还是机器号，消息事实内部都保存解析后的准确机器号和会话号。
 
-| 机器号后的收件参数 | 收件范围 |
+| 目标后的收件参数 | 收件范围 |
 | --- | --- |
 | 省略 | 该机器上已登记、未结束的会话 |
 | `--to-agent codex` | 该机器上所有 Codex 会话 |

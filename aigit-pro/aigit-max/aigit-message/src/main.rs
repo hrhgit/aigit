@@ -3,6 +3,7 @@ mod delivery;
 mod provider;
 mod sessions;
 mod store;
+mod target;
 
 use aigit_max_kit::{MessageState, split_address};
 use aigit_plugin_kit::{Global, Result, err, git::Git};
@@ -187,10 +188,6 @@ fn send(
     from_agent: Option<&str>,
 ) -> Result<()> {
     let start = cli.global.start()?;
-    let local_machine = machine_id(&start)?;
-    if to_machine.len() != 32 || !to_machine.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return err("argument", "收件机器需要完整的 32 位机器号");
-    }
     let from_agent = from_agent
         .map(str::to_string)
         .or_else(|| std::env::var("AIGIT_AGENT").ok());
@@ -206,13 +203,22 @@ fn send(
     if to_session == Some("") {
         return err("argument", "收件会话号不能为空");
     }
+    if !target::is_machine_id(to_machine) || to_session.is_some() {
+        let _ = sync_once(&start);
+    }
+    let state = store::read(git)?;
+    let target = target::resolve(&start, &state, to_machine, to_session, to_agent)?;
+    if !target::is_machine_id(&target.machine) {
+        return err("target_lookup", "收件机器没有有效的 32 位机器号");
+    }
+    let local_machine = machine_id(&start)?;
     let sent = store::update(git, &mut |state| {
         Ok(state.send(
             &local_machine,
             from_agent.clone(),
-            to_machine.to_string(),
-            to_agent.map(str::to_string),
-            to_session.map(str::to_string),
+            target.machine.clone(),
+            target.to_agent.clone(),
+            target.to_session.clone(),
             body.to_string(),
         ))
     })?;

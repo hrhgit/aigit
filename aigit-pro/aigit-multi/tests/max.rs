@@ -161,6 +161,80 @@ fn machines_share_board_values_and_direct_messages() {
 }
 
 #[test]
+fn messages_resolve_machine_names_and_session_titles() {
+    let cluster = Cluster::new("max-message-named-target", &["sender", "receiver"]);
+    let sender = &cluster.machines[0];
+    let receiver = &cluster.machines[1];
+    for (index, machine) in [sender, receiver].into_iter().enumerate() {
+        link_plugins(machine);
+        machine.install_origin();
+        let agent = machine.inner.bin_dir.join("aigit-agent");
+        let title = if index == 0 {
+            "Sender session"
+        } else {
+            "Remote communication test"
+        };
+        let history = serde_json::json!({
+            "ok": true,
+            "errors": [],
+            "sessions": [{
+                "dir": machine.repo(),
+                "agent": "codex",
+                "session": "session-named",
+                "ended_at": 123,
+                "title": title
+            }]
+        });
+        let status = serde_json::json!({
+            "ok": true,
+            "dirs": [{
+                "dir": machine.repo(),
+                "agent": "codex",
+                "session": "session-named",
+                "session_ended": null,
+                "idle": 456
+            }]
+        });
+        machine.inner.write_exec(
+            &agent,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nstatus) printf '%s\\n' '{}' ;;\nesac\n",
+                history, status
+            ),
+        );
+        assert_ok(&run(machine, "message", &["setup"]));
+    }
+    sender.run_once_ok();
+    receiver.run_once_ok();
+    sender.run_once_ok();
+
+    let named = assert_ok(&run(
+        sender,
+        "message",
+        &[
+            "send",
+            "receiver",
+            "你好",
+            "--to-session",
+            "Remote communication test",
+        ],
+    ));
+    assert_eq!(named["message"]["to_machine"], receiver.machine_id());
+    assert_eq!(named["message"]["to_agent"], "codex");
+    assert_eq!(named["message"]["to_session"], "session-named");
+
+    let title_only = assert_ok(&run(
+        sender,
+        "message",
+        &["send", "Remote communication test", "你好 again"],
+    ));
+    assert_eq!(title_only["message"]["to_machine"], receiver.machine_id());
+    assert_eq!(title_only["message"]["to_agent"], "codex");
+    assert_eq!(title_only["message"]["to_session"], "session-named");
+    cluster.stop_and_assert_clean();
+}
+
+#[test]
 fn direct_messages_queue_in_the_original_thread_during_sync_once_each_way() {
     let mut cluster = Cluster::new("max-direct-queue", &["first", "second"]);
     let ids = [
