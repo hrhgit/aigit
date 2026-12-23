@@ -46,6 +46,7 @@ pub(in crate::core) fn followed(
         "--no-relative",
         "--no-color",
         "--no-show-signature",
+        "--no-notes",
         "--format=%x00%H%x00%B",
         "-z",
         "--name-status",

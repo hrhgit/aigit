@@ -52,12 +52,14 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
     let history_roots = history_roots(&git)?;
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
-    let selected: BTreeSet<_> = match wanted {
+    let selected = match wanted {
         Some(ids) => ids
             .iter()
             .filter_map(|id| id.split_once('/').map(|(host, _)| host))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect(),
-        None => hosts::names().into_iter().collect(),
+        None => hosts::names(),
     };
     for id in selected {
         let extra_roots = history_roots.get(id).map(Vec::as_slice).unwrap_or(&[]);

@@ -94,3 +94,28 @@ fn codex_before_patch_reports_the_source_without_denying() {
     patch["tool_response"] = json!({"success":true});
     assert!(Scene::said(&scene.host_reply("codex", &patch)).is_empty());
 }
+
+#[test]
+fn different_commits_do_not_share_a_title_and_the_latest_update_wins() {
+    let scene = Scene::new("origin-batch", &["a", "b"]);
+    scene.session_start("b", "reader");
+    for (file, content, title) in [
+        ("src/one.rs", "// first\n", "initial version"),
+        ("src/two.rs", "// second\n", "second source"),
+        ("src/one.rs", "// latest\n", "updated first source"),
+    ] {
+        scene.write("a", file, content);
+        scene.aigit(&scene.dir("a"), &["land", "-m", title]);
+        wait_caught_up(&scene, "b", file, content);
+    }
+    let second = Scene::said(&scene.read_file("b", "reader", "src/two.rs"));
+    assert!(
+        second.contains("second source") && !second.contains("first source"),
+        "{second}"
+    );
+    let first = Scene::said(&scene.read_file("b", "reader", "src/one.rs"));
+    assert!(
+        first.contains("updated first source") && !first.contains("initial version"),
+        "{first}"
+    );
+}

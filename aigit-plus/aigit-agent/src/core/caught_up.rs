@@ -100,7 +100,12 @@ pub fn plan_caught_up(
         .rposition(|s| s.main == start)
         .map_or(0, |i| i + 1);
     let origins = super::origin::followed(state, place, &steps[begin..]);
-    for step in steps[begin..].iter().filter(|_| !paths.is_empty()) {
+    let changed_steps = if paths.is_empty() {
+        &[][..]
+    } else {
+        &steps[begin..]
+    };
+    for step in changed_steps {
         let (old_main, new_main, old_tree, new_tree) = (
             step.base.as_str(),
             step.main.as_str(),
