@@ -3,7 +3,57 @@ mod common;
 
 use common::{Cluster, MULTI, Machine, Out};
 use serde_json::Value;
+use std::net::TcpListener;
 use std::path::Path;
+use std::thread::JoinHandle;
+use tungstenite::Message;
+
+fn request(socket: &mut tungstenite::WebSocket<std::net::TcpStream>) -> Value {
+    let frame = socket.read().unwrap();
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+}
+
+fn app_server(listener: TcpListener, session: &str, body: &str) -> JoinHandle<()> {
+    let session = session.to_owned();
+    let body = body.to_owned();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let initialize = request(&mut socket);
+        assert_eq!(initialize["method"], "initialize");
+        socket
+            .send(Message::text(
+                serde_json::json!({"id":initialize["id"],"result":{}}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(request(&mut socket)["method"], "initialized");
+        let turns = request(&mut socket);
+        assert_eq!(turns["method"], "thread/turns/list");
+        assert_eq!(turns["params"]["threadId"], session);
+        socket
+            .send(Message::text(
+                serde_json::json!({
+                    "id":turns["id"],
+                    "result":{"data":[{"id":"current-turn","status":"inProgress"}]}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let steer = request(&mut socket);
+        assert_eq!(steer["method"], "turn/steer");
+        assert_eq!(steer["params"]["threadId"], session);
+        assert_eq!(steer["params"]["expectedTurnId"], "current-turn");
+        assert_eq!(steer["params"]["input"][0]["text"], body);
+        socket
+            .send(Message::text(
+                serde_json::json!({
+                    "id":steer["id"],"result":{"turnId":"current-turn"}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+    })
+}
 
 fn link_plugins(machine: &Machine) {
     for (package, bin) in [
@@ -235,12 +285,13 @@ fn messages_resolve_machine_names_and_session_titles() {
 }
 
 #[test]
-fn direct_messages_queue_in_the_original_thread_during_sync_once_each_way() {
-    let mut cluster = Cluster::new("max-direct-queue", &["first", "second"]);
+fn direct_messages_steer_the_current_turn_during_sync_once_each_way() {
+    let mut cluster = Cluster::new("max-direct-steer", &["first", "second"]);
     let ids = [
         "019f05d4-7bd4-7612-8e27-487bd87f0e41",
         "019f05d4-7bd4-7612-8e27-487bd87f0e42",
     ];
+    let mut servers = Vec::new();
     for (machine, id) in cluster.machines.iter_mut().zip(ids) {
         link_plugins(machine);
         machine.install_origin();
@@ -261,11 +312,13 @@ fn direct_messages_queue_in_the_original_thread_during_sync_once_each_way() {
         std::fs::create_dir_all(home.join("sessions")).unwrap();
         let header = serde_json::json!({"type":"session_meta", "payload":{"cwd":old_dir, "id":id}});
         std::fs::write(home.join("sessions/thread.jsonl"), header.to_string()).unwrap();
-        machine.inner.write_exec(
-            machine.inner.bin_dir.join("codex"),
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$CODEX_HOME/queued\"\n",
-        );
         assert_ok(&run(machine, "message", &["setup"]));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        machine
+            .inner
+            .set_env("AIGIT_CODEX_APP_SERVER", format!("ws://{address}"));
+        servers.push(Some(listener));
     }
     for (index, text) in ["ping", "pong"].into_iter().enumerate() {
         let sender = &cluster.machines[index];
@@ -288,20 +341,20 @@ fn direct_messages_queue_in_the_original_thread_during_sync_once_each_way() {
         };
         let sent = assert_ok(&run(sender, "message", &args));
         assert_eq!(sent["sync_after"], Value::Null);
+        let body = format!("来自 {} 的跨机器消息：{text}", sender.machine_id());
+        let server = app_server(servers[1 - index].take().unwrap(), target, &body);
         receiver.run_once_ok();
-        let log = receiver.inner.root.join("saved-threads/queued");
-        let before = std::fs::read_to_string(&log).expect("sync must deliver before inbox");
-        let args: Vec<_> = before.lines().collect();
-        assert_eq!(&args[..4], &["queue", "--thread", target, "--message"]);
-        assert!(args[4].ends_with(text));
-        assert_eq!(&args[5..], &["--resume"]);
+        server.join().unwrap();
         receiver.run_once_ok();
         let inbox = assert_ok(&run(receiver, "message", &["inbox", "--agent", &address]));
         assert_eq!(
             inbox["deliveries"][0]["attempts"][0]["outcome"]["status"],
-            "queued"
+            "steered"
         );
-        assert_eq!(std::fs::read_to_string(log).unwrap(), before);
+        assert_eq!(
+            inbox["deliveries"][0]["attempts"][0]["answer"]["turn"],
+            "current-turn"
+        );
     }
     cluster.stop_and_assert_clean();
 }

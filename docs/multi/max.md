@@ -84,11 +84,11 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 | `--to-session session-id` | 该机器上会话号相同的会话 |
 | `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
 
-**指定会话时，收件机在同步时自动投递。** 对支持消息排队的宿主，收件机根据本机的会话记录核对仓库、宿主和会话号。Codex 通过 `codex queue --thread <会话号> --message <正文> --resume` 将消息排入原会话，正在处理的回合可以先结束。已登记的旧目录也能匹配。其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
+**指定会话时，收件机在同步时自动投递。** 收件机根据本机记录核对仓库、宿主和会话号，已登记的旧目录也能匹配。会话声明 `session_steer` 时，收件机调用 `aigit agent host steer` 向当前回合插话。Codex 需要连接到管理该会话的 [app-server](../plus/agent/hosts/codex.md)。会话空闲、回合已切换或服务不可用时，本次投递失败，后续同步会重新核对。其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
 
 双向通信时，两端都要装支持自动投递的插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。未指定会话的消息仍在运行 `aigit message inbox` 时交给匹配的活跃会话。
 
-`aigit message inbox --json` 可查看 `deliveries[].attempts[]`。投递结果 `queued` 表示宿主接受了排队请求，实际恢复会话和回信取决于宿主。每台收件机按消息号和目标宿主保存本地投递记录，重复同步和查看收件箱时沿用已有结果。投递过程中断、无法确认是否已经排入时标记 `uncertain`，避免重复发起对话。
+`aigit message inbox --json` 可查看 `deliveries[].attempts[]`。`outcome.status` 为 `steered` 表示宿主确认收到插话，`answer.turn` 是接收消息的回合号。投递失败时可查看 `answer.error`。收件机按消息号和目标宿主保存本地回执。已确认送达或投递中断、结果未知（`uncertain`）时，重复同步和查看收件箱都会沿用已有回执。
 
 消息通过现状单和 Git 对象传递。发送命令会在保存后尝试同步，收件箱也会先尝试同步。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
 

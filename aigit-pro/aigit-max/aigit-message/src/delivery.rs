@@ -41,7 +41,7 @@ fn record(git: &Git, id: &str, agent: &str, attempt: &Value, claim: bool) -> Res
     }
     if matches!(
         attempt["outcome"]["status"].as_str(),
-        Some("queued" | "delivered" | "uncertain")
+        Some("steered" | "delivered" | "uncertain")
     ) {
         recipients.insert(agent.to_owned(), attempt.clone());
     } else {
@@ -84,13 +84,13 @@ pub fn deliver(
             }
             if directed {
                 for recipient in history
-                    .get_or_insert_with(|| sessions::queueable(start))
+                    .get_or_insert_with(|| sessions::steerable(start))
                     .iter()
                 {
                     targets.insert((&recipient.agent, &recipient.session), (recipient, true));
                 }
             }
-            for ((agent, session), (recipient, queue)) in targets {
+            for ((agent, session), (recipient, steer)) in targets {
                 if !message.matches(agent, Some(session))
                     || filter.is_some_and(|(host, id)| {
                         host != agent || id.is_some_and(|id| id != session)
@@ -101,7 +101,7 @@ pub fn deliver(
                 {
                     continue;
                 }
-                attempts.push(dispatch(git, start, message, recipient, queue)?);
+                attempts.push(dispatch(git, start, message, recipient, steer)?);
             }
         }
         results.push(json!({"id": message.id, "attempts": attempts}));
@@ -114,7 +114,7 @@ fn dispatch(
     start: &Path,
     message: &Message,
     recipient: &AgentSession,
-    queue: bool,
+    steer: bool,
 ) -> Result<Value> {
     let AgentSession {
         agent,
@@ -126,23 +126,23 @@ fn dispatch(
     let mut attempt =
         json!({"dir":dir, "agent":agent, "session":session, "outcome":{"status":"uncertain"}});
     // Reserve before calling the host. A concurrent inbox read or a lost reply
-    // must not start a second turn. Release the state lock during host I/O.
+    // must not send the same message twice. Release the lock during host I/O.
     if directed && let Some(existing) = record(git, &message.id, agent, &attempt, true)? {
         return Ok(existing);
     }
     let text = format_message(message);
-    if queue {
+    if steer {
         let input = json!({"version":1,"id":agent,"session":session,"text":text});
         let response = aigit::run(
             start,
-            &["agent", "host", "queue", "--json"],
+            &["agent", "host", "steer", "--json"],
             Some(&serde_json::to_vec(&input)?),
         );
         let answer: Value = response
             .and_then(|out| serde_json::from_slice(&out.stdout).ok())
             .unwrap_or(Value::Null);
-        let status = if answer["ok"] == true && answer["queued"] == true {
-            "queued"
+        let status = if answer["ok"] == true && answer["steered"] == true {
+            "steered"
         } else if answer["ok"] == false && answer["error"] != "uncertain" {
             "failed"
         } else {

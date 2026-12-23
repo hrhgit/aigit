@@ -16,3 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit" }
 aigit-multi-kit = { path = "../aigit-multi-kit" }
+
+[dev-dependencies]
+tungstenite = "0.30"

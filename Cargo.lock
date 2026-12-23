@@ -224,6 +224,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "tungstenite",
 ]
 
 [[package]]

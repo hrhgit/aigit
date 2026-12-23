@@ -74,12 +74,12 @@ pub fn live(start: &Path) -> Vec<AgentSession> {
 }
 
 /// Shared snapshots may be stale. Look up actual recipients locally.
-pub fn queueable(start: &Path) -> Vec<AgentSession> {
+pub fn steerable(start: &Path) -> Vec<AgentSession> {
     let Some((true, reply)) = aigit::json(start, &["agent", "sessions", "--json"]) else {
         return Vec::new();
     };
     entries(&reply["sessions"], |entry| {
-        entry["session_queue"] == true && entry["archived"] != true
+        entry["session_steer"] == true && entry["archived"] != true
     })
 }
 

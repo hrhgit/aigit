@@ -30,6 +30,7 @@ pub(super) struct SessionResponse {
     version: u32,
     id: &'static str,
     session_queue: bool,
+    session_steer: bool,
     sessions: Vec<SessionRecord>,
 }
 
@@ -41,6 +42,7 @@ pub(super) fn response() -> Result<SessionResponse, String> {
         version: VERSION,
         id: "codex",
         session_queue: true,
+        session_steer: true,
         sessions: sessions.into_values().collect(),
     })
 }
