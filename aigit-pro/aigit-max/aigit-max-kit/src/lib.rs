@@ -4,6 +4,7 @@
 //! 一个插件时，不会读写另一个插件的数据。
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const BOARD_FORMAT: u32 = 1;
@@ -214,7 +215,6 @@ impl BoardState {
 
 /// 一条跨机器消息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Message {
     pub id: String,
     pub clock: u64,
@@ -224,6 +224,9 @@ pub struct Message {
     pub to_agent: Option<String>,
     pub to_session: Option<String>,
     pub body: String,
+    /// Fields introduced by newer protocol peers remain intact while relayed.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
 }
 
 impl Message {
@@ -247,8 +250,7 @@ impl Message {
 }
 
 /// 一条已发现的会话元数据。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSession {
     pub agent: String,
     pub session: String,
@@ -256,45 +258,49 @@ pub struct AgentSession {
     pub idle_since: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
 }
 
 /// 一台机器最近上报的会话列表。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionSnapshot {
     pub seen_at: i64,
     pub sessions: Vec<AgentSession>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
 }
 
 /// Models and reasoning levels available from one host on a machine.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCapabilities {
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
 }
 
 /// The latest capability report for one machine.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySnapshot {
     pub seen_at: i64,
     pub agents: BTreeMap<String, AgentCapabilities>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
 }
 
 /// 消息插件自己的状态文件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MessageState {
     pub format: u32,
     pub clock: u64,
     pub messages: BTreeMap<String, Message>,
-    #[serde(default)]
-    pub sessions: BTreeMap<String, SessionSnapshot>,
-    #[serde(default)]
-    pub capabilities: BTreeMap<String, CapabilitySnapshot>,
+    /// Optional protocol data such as session directories and model lists.
+    /// Keeping it opaque lets peers with a narrower schema relay it unchanged.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
 }
 
 impl Default for MessageState {
@@ -303,8 +309,7 @@ impl Default for MessageState {
             format: MESSAGE_FORMAT,
             clock: 0,
             messages: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            capabilities: BTreeMap::new(),
+            extensions: BTreeMap::new(),
         }
     }
 }
@@ -325,7 +330,7 @@ impl MessageState {
                 return Err("消息编号与发送方信息不一致".into());
             }
         }
-        for (machine, snapshot) in &self.sessions {
+        for (machine, snapshot) in &self.sessions() {
             if machine.is_empty()
                 || snapshot.seen_at <= 0
                 || snapshot.sessions.iter().any(|session| {
@@ -335,7 +340,7 @@ impl MessageState {
                 return Err("会话列表快照信息不完整".into());
             }
         }
-        for (machine, snapshot) in &self.capabilities {
+        for (machine, snapshot) in &self.capabilities() {
             if machine.is_empty()
                 || snapshot.seen_at <= 0
                 || snapshot.agents.iter().any(|(agent, capabilities)| {
@@ -350,9 +355,25 @@ impl MessageState {
         Ok(())
     }
 
+    pub fn sessions(&self) -> BTreeMap<String, SessionSnapshot> {
+        self.extension("sessions")
+    }
+
+    pub fn capabilities(&self) -> BTreeMap<String, CapabilitySnapshot> {
+        self.extension("capabilities")
+    }
+
+    fn extension<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> T {
+        self.extensions
+            .get(key)
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default()
+    }
+
     pub fn set_sessions(&mut self, machine: String, sessions: Vec<AgentSession>, seen_at: i64) {
         let capabilities = self
-            .capabilities
+            .capabilities()
             .get(&machine)
             .map(|snapshot| snapshot.agents.clone())
             .unwrap_or_default();
@@ -366,28 +387,45 @@ impl MessageState {
         capabilities: BTreeMap<String, AgentCapabilities>,
         seen_at: i64,
     ) {
-        if self
-            .sessions
+        let mut sessions_by_machine = self.sessions();
+        let mut capabilities_by_machine = self.capabilities();
+        if sessions_by_machine
             .get(&machine)
             .is_some_and(|current| current.sessions == sessions)
-            && self
-                .capabilities
+            && capabilities_by_machine
                 .get(&machine)
                 .is_some_and(|current| current.agents == capabilities)
         {
             return;
         }
-        let seen_at = self.sessions.get(&machine).map_or(seen_at, |current| {
-            seen_at.max(current.seen_at.saturating_add(1))
-        });
-        self.sessions
-            .insert(machine.clone(), SessionSnapshot { seen_at, sessions });
-        self.capabilities.insert(
+        let seen_at = sessions_by_machine
+            .get(&machine)
+            .map_or(seen_at, |current| {
+                seen_at.max(current.seen_at.saturating_add(1))
+            });
+        sessions_by_machine.insert(
+            machine.clone(),
+            SessionSnapshot {
+                seen_at,
+                sessions,
+                extensions: BTreeMap::new(),
+            },
+        );
+        capabilities_by_machine.insert(
             machine,
             CapabilitySnapshot {
                 seen_at,
                 agents: capabilities,
+                extensions: BTreeMap::new(),
             },
+        );
+        self.extensions.insert(
+            "sessions".into(),
+            serde_json::to_value(sessions_by_machine).unwrap(),
+        );
+        self.extensions.insert(
+            "capabilities".into(),
+            serde_json::to_value(capabilities_by_machine).unwrap(),
         );
     }
 
@@ -410,6 +448,7 @@ impl MessageState {
             to_agent,
             to_session,
             body,
+            extensions: BTreeMap::new(),
         };
         self.messages.insert(message.id.clone(), message.clone());
         message
@@ -417,6 +456,8 @@ impl MessageState {
 
     pub fn merge(&mut self, other: Self) -> Result<(), String> {
         other.validate()?;
+        let other_sessions = other.sessions();
+        let other_capabilities = other.capabilities();
         for (id, message) in other.messages {
             match self.messages.get(&id) {
                 Some(old) if old != &message => return Err("同一消息编号对应不同内容".into()),
@@ -426,23 +467,39 @@ impl MessageState {
                 }
             }
         }
-        for (machine, snapshot) in other.sessions {
-            let replace = self.sessions.get(&machine).is_none_or(|current| {
+        let mut sessions = self.sessions();
+        for (machine, snapshot) in other_sessions {
+            let replace = sessions.get(&machine).is_none_or(|current| {
                 snapshot.seen_at > current.seen_at
-                    || (snapshot.seen_at == current.seen_at && snapshot.sessions > current.sessions)
+                    || (snapshot.seen_at == current.seen_at
+                        && serde_json::to_string(&snapshot).unwrap()
+                            > serde_json::to_string(current).unwrap())
             });
             if replace {
-                self.sessions.insert(machine, snapshot);
+                sessions.insert(machine, snapshot);
             }
         }
-        for (machine, snapshot) in other.capabilities {
-            let replace = self.capabilities.get(&machine).is_none_or(|current| {
+        let mut capabilities = self.capabilities();
+        for (machine, snapshot) in other_capabilities {
+            let replace = capabilities.get(&machine).is_none_or(|current| {
                 snapshot.seen_at > current.seen_at
-                    || (snapshot.seen_at == current.seen_at && snapshot.agents > current.agents)
+                    || (snapshot.seen_at == current.seen_at
+                        && serde_json::to_string(&snapshot).unwrap()
+                            > serde_json::to_string(current).unwrap())
             });
             if replace {
-                self.capabilities.insert(machine, snapshot);
+                capabilities.insert(machine, snapshot);
             }
+        }
+        if !sessions.is_empty() {
+            self.extensions
+                .insert("sessions".into(), serde_json::to_value(sessions).unwrap());
+        }
+        if !capabilities.is_empty() {
+            self.extensions.insert(
+                "capabilities".into(),
+                serde_json::to_value(capabilities).unwrap(),
+            );
         }
         self.clock = self.clock.max(other.clock);
         self.validate()

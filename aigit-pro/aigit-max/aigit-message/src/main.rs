@@ -313,7 +313,7 @@ fn sessions(
         .filter(|value| !value.is_empty())
         .map(str::to_lowercase);
     let mut entries = Vec::new();
-    for (machine_id, snapshot) in &state.sessions {
+    for (machine_id, snapshot) in &state.sessions() {
         if machine.as_ref().is_some_and(|wanted| wanted != machine_id) {
             continue;
         }
@@ -336,7 +336,7 @@ fn sessions(
                     "dir": session.dir,
                     "idle_since": session.idle_since,
                     "snapshot_at": snapshot.seen_at,
-                    "local": machine_id == &local_machine,
+                    "local": machine_id == local_machine,
                 }),
             ));
         }
@@ -346,7 +346,7 @@ fn sessions(
     let report = json!({
         "ok": true,
         "sessions": &entries,
-        "capabilities": &state.capabilities,
+        "capabilities": state.capabilities(),
         "fresh": sync_error.is_none(),
         "sync_error": sync_error.clone(),
         "history_errors": &history_errors,

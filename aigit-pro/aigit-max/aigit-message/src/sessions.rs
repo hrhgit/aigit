@@ -37,7 +37,9 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
     let live = live(start);
     store::update(git, &mut |state| {
         let mut capabilities = capabilities.clone();
-        if let Some(previous) = state.capabilities.get(machine) {
+        let previous_capabilities = state.capabilities();
+        let previous_sessions = state.sessions();
+        if let Some(previous) = previous_capabilities.get(machine) {
             if unavailable {
                 capabilities = previous.agents.clone();
             } else {
@@ -48,8 +50,7 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
                 }
             }
         }
-        let retained = state
-            .sessions
+        let retained = previous_sessions
             .get(machine)
             .into_iter()
             .flat_map(|previous| &previous.sessions)
@@ -80,8 +81,12 @@ fn by_address(entries: impl IntoIterator<Item = AgentSession>) -> Vec<AgentSessi
 /// Apply the same rule to snapshots already received from other machines.
 pub fn directory(git: &Git) -> Result<MessageState> {
     let mut state = store::read(git)?;
-    for snapshot in state.sessions.values_mut() {
+    let mut snapshots = state.sessions();
+    for snapshot in snapshots.values_mut() {
         snapshot.sessions = by_address(std::mem::take(&mut snapshot.sessions));
+    }
+    for (machine, snapshot) in snapshots {
+        state.set_sessions(machine, snapshot.sessions, snapshot.seen_at);
     }
     Ok(state)
 }
@@ -152,5 +157,6 @@ fn entry(entry: &Value) -> Option<AgentSession> {
         idle_since: entry["idle_since"]
             .as_i64()
             .or_else(|| entry["idle"].as_i64()),
+        extensions: BTreeMap::new(),
     })
 }

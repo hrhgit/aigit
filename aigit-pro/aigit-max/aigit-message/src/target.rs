@@ -154,8 +154,8 @@ fn resolve_known_machine(
     let address = to_agent.map(split_address);
     let host = address.map(|(host, _)| host);
     let exact_session = address.and_then(|(_, session)| session);
-    let sessions = state
-        .sessions
+    let snapshots = state.sessions();
+    let sessions = snapshots
         .get(&machine)
         .map(|snapshot| snapshot.sessions.as_slice())
         .unwrap_or(&[]);
@@ -223,7 +223,7 @@ fn resolve_global_title(
     let host = address.map(|(host, _)| host);
     let exact_session = address.and_then(|(_, session)| session);
     let mut matches = Vec::new();
-    for (machine, snapshot) in &state.sessions {
+    for (machine, snapshot) in &state.sessions() {
         for session in &snapshot.sessions {
             if host.is_some_and(|wanted| wanted != session.agent)
                 || exact_session.is_some_and(|wanted| wanted != session.session)
