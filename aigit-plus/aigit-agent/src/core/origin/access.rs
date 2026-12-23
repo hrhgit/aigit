@@ -16,14 +16,16 @@ impl Access {
         if tool.ok == Some(false) { return access }
         access.files.extend(changed.iter().cloned());
         let place = &call.place;
-        for path in tool.reads.iter().chain(tool.read_ranges.iter().map(|r| &r.path)) {
-            if let Some(path) = place.relative(path) {
-                access.files.insert(path);
+        if tool.ok == Some(true) {
+            for path in tool.reads.iter().chain(tool.read_ranges.iter().map(|r| &r.path)) {
+                if let Some(path) = place.relative(path) {
+                    access.files.insert(path);
+                }
             }
-        }
-        for path in &tool.looks {
-            if place.absolute(path).is_dir() {
-                access.scope(place, path);
+            for path in &tool.looks {
+                if place.absolute(path).is_dir() {
+                    access.scope(place, path);
+                }
             }
         }
         if let Some(words) = tool.command.as_deref().and_then(check_cmd::simple_words) {

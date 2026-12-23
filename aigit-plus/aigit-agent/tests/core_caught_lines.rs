@@ -124,7 +124,8 @@ fn first_read_after_catch_up_does_not_warn_on_edit() {
     wait_caught_up(&scene, "b", "g.txt", &body_g);
 
     // Whole read after catch-up, then edit -> no caught-up note.
-    assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
+    let source = Scene::said(&scene.read_file("b", "sb", "f.txt"));
+    assert!(source.contains("主干同步了提交") && !source.contains("重新读"), "{source}");
     let said_f = Scene::said(&scene.edit("b", "sb", "f.txt", &format!("{body_f}end\n")));
     assert!(
         said_f.is_empty(),
@@ -289,7 +290,8 @@ fn own_landing_after_unrelated_catch_up_excludes_own_lines_and_names_only_peer()
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     wait_caught_up(&scene, "a", "g.txt", "unrelated M1\n");
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
-    assert!(Scene::said(&scene.read_file("a", "sa", "g.txt")).is_empty());
+    let source = Scene::said(&scene.read_file("a", "sa", "g.txt"));
+    assert!(source.contains("`g.txt`") && !source.contains("`f.txt`"), "{source}");
 
     // Now a's already-recorded V1 (based on M0) lands via queue enqueue as M2
     // (exactly as `timing::land` enqueues without clearing `caught_up_from`),

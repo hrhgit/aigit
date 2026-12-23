@@ -478,7 +478,7 @@ pub fn subtract_read_range(hunks: &mut Vec<FileHunk>, start: usize, end: usize) 
 }
 
 /// The title of a Markdown heading line.
-fn heading(line: &str) -> Option<String> {
+pub(super) fn heading(line: &str) -> Option<String> {
     let level = line.chars().take_while(|c| *c == '#').count();
     let rest = &line[level..];
     if !(1..=6).contains(&level) || !(rest.is_empty() || rest.starts_with(' ')) {

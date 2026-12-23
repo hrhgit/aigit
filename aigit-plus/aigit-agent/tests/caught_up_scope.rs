@@ -25,7 +25,8 @@ fn caught_up_verifies_is_ancestor_even_when_eff_start_equals_start() {
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     wait_caught_up(&scene, "b", "g.txt", "a1\n");
     assert!(Scene::said(&scene.prompt("b", "sb")).is_empty());
-    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
+    let origin = Scene::said(&scene.read_file("b", "sb", "g.txt"));
+    assert!(origin.contains("主干同步了提交") && !origin.contains("重新读"), "{origin}");
 
     scene.edit("a", "sa", "g.txt", "a2\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
@@ -61,8 +62,10 @@ fn caught_up_is_isolated_per_agent_between_main_and_subagent() {
     assert!(Scene::said(&scene.prompt("b", "sb")).is_empty());
 
     // Main reading `g.txt` must not clear S1's `caught-up`; S1 reading `f.txt` must not clear Main's.
-    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
-    assert!(Scene::said(&scene.sub_read("b", "sb", s1, "f.txt")).is_empty());
+    for origin in [scene.read_file("b", "sb", "g.txt"), scene.sub_read("b", "sb", s1, "f.txt")] {
+        let said = Scene::said(&origin);
+        assert!(said.contains("主干同步了提交") && !said.contains("重新读"), "{said}");
+    }
 
     let s1_reply = scene.sub_edit("b", "sb", s1, "g.txt", "s1 overwrite g\n");
     let s1_said = Scene::said(&s1_reply);

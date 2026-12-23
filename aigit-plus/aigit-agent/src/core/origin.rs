@@ -2,6 +2,7 @@
 //! queue. A source describes a visible change, never an instruction to act.
 
 mod access;
+mod clues;
 mod history;
 
 use super::delivery::hook::inline_warnings;
@@ -90,7 +91,7 @@ pub(super) fn append(call: &Call, reply: Reply, hits: Vec<Origin>) -> Reply {
         return reply;
     }
     let titles = session_titles(&call.place, &hits);
-    let lines = hits.iter().map(|group| group.describe(&titles)).collect::<Vec<_>>();
+    let lines = hits.iter().map(|group| group.describe(&call.place, &titles)).collect::<Vec<_>>();
     inline_warnings(call.replies, reply, &lines)
 }
 
@@ -116,7 +117,7 @@ fn session_titles(place: &Place, hits: &[Origin]) -> BTreeMap<String, String> {
 }
 
 impl Origin {
-    fn describe(&self, titles: &BTreeMap<String, String>) -> String {
+    fn describe(&self, place: &Place, titles: &BTreeMap<String, String>) -> String {
         let id = short_id(&self.id);
         let mut text = if self.local {
             format!("本目录其他会话留下的修改（记录 {id}）")
@@ -140,6 +141,7 @@ impl Origin {
         if let Some(subject) = &self.subject {
             context.push(format!("提交标题“{subject}”"));
         }
+        context.extend(clues::details(place, self));
         if !context.is_empty() {
             text.push_str(&texts::quoted(&context.join("，")));
         }

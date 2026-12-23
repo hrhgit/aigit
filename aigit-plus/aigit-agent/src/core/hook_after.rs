@@ -42,8 +42,9 @@ fn need_seen_for_after_tool(
     reads: &[String],
     read_ranges: &[(String, usize, usize)],
     step: &record::Step,
+    moved: bool,
 ) -> bool {
-    state.session.has_origins
+    moved || state.session.has_origins
         || !reads.is_empty()
         || !read_ranges.is_empty()
         || !step.files.is_empty()
@@ -110,7 +111,11 @@ pub(super) fn after_tool(
     if let Err(e) = who::record(&call.place, &step, call.event) {
         eprintln!("aigit-agent: {e}");
     }
-    if need_seen_for_after_tool(call, &locked.state, &reads, &read_ranges, &step) {
+    let head = step.snapshot.as_ref().and_then(|snap| snap.head.clone());
+    let fast_head = if head.is_none() { call.place.head_fast() } else { None };
+    let current = head.as_deref().or(fast_head.as_deref());
+    let moved = matches!((current, locked.state.repo.head.as_deref()), (Some(new), Some(old)) if new != old);
+    if need_seen_for_after_tool(call, &locked.state, &reads, &read_ranges, &step, moved) {
         locked.ensure_seen_loaded()?;
     }
     note_looks(call, &mut locked.state, &agent, tool);
@@ -118,15 +123,15 @@ pub(super) fn after_tool(
     let state = &mut locked.state;
     let actor = state.actor_role(call.event, at);
     state.wrote(&agent, &step.files);
-    let head = step.snapshot.as_ref().and_then(|snap| snap.head.clone());
-    let (mut snap, fast_head) = resolve_after_tool_snapshot(
+    let mut snap = resolve_after_tool_snapshot(
         call,
         state,
         &agent,
         &step,
         &reads,
         &read_ranges,
-        head.as_deref(),
+        current,
+        moved,
     );
     let observed_head = head
         .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
@@ -218,15 +223,10 @@ fn resolve_after_tool_snapshot(
     step: &record::Step,
     reads: &[String],
     read_ranges: &[(String, usize, usize)],
-    head: Option<&str>,
-) -> (Option<Snapshot>, Option<String>) {
+    cur_head: Option<&str>,
+    moved: bool,
+) -> Option<Snapshot> {
     let mut snap = step.snapshot.clone();
-    let fast_head = if head.is_some() {
-        None
-    } else {
-        call.place.head_fast()
-    };
-    let cur_head = head.or(fast_head.as_deref());
     let reread_after_move = snap.is_none()
         && cur_head.is_some_and(|h| {
             state.session.seen.get(agent).is_some_and(|seen| {
@@ -237,8 +237,6 @@ fn resolve_after_tool_snapshot(
                     .any(|p| seen.get(p).is_some_and(|old| old != h))
             })
         });
-    let moved = cur_head.is_some() && cur_head != state.repo.head.as_deref()
-        && state.repo.head.is_some();
     if snap.is_none()
         && (state.inbox.stirred.is_some() || moved || reread_after_move || has_due_landing_failure(state))
     {
@@ -248,7 +246,7 @@ fn resolve_after_tool_snapshot(
         delivery::refresh::refresh(state, &call.place, &call.aigit, snap);
         conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
     }
-    (snap, fast_head)
+    snap
 }
 
 /// Record what this step read or wrote AFTER `refresh` and `say_read`, so

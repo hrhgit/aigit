@@ -31,6 +31,7 @@ fn new_file_on_first_read_has_session_name_and_commit() {
     assert!(note.contains(&head[..8]) && note.contains("新增"), "{note}");
     assert!(note.contains("调整附注的触发条件"), "{note}");
     assert!(!note.contains("hidden-prompt"), "{note}");
+    assert!(note.contains("reading_delivers_the_whole_group"), "{note}");
     assert!(Scene::said(&scene.read_file("b", "reader", "src/protocol_tests.rs")).is_empty());
 }
 
@@ -42,6 +43,7 @@ fn other_session_in_same_directory_before_landing() {
     scene.session_start("a", "reader");
     let note = Scene::said(&scene.bash("a", "reader", "git status --short"));
     assert!(note.contains("本目录其他会话") && note.contains("新增"), "{note}");
+    assert!(note.contains("reading_delivers_the_whole_group"), "{note}");
     assert!(note.contains("调整附注的触发条件"), "{note}");
     assert!(Scene::said(&scene.read_file("a", "reader", "src/protocol_tests.rs")).is_empty());
 }
