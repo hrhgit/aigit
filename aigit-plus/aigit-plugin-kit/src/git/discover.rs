@@ -29,16 +29,17 @@ impl RepoDirs {
     }
 }
 
-/// 这些环境变量会改变 `git` 查找仓库的位置或边界；`keep_env` 为真且出现它们时必须问 `git`。
-const DISCOVERY_ENV_VARS: [&str; 7] = [
+/// 这些变量可以改变起点本身对应的仓库或配置。
+const DISCOVERY_ENV_VARS: [&str; 5] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
 ];
+
+/// 仅在向上查找时生效，清理仓库定位变量后仍然有效。
+const SEARCH_LIMITS: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
 
 /// 把 `git rev-parse` 或本地发现得到的路径统一规范为 `canonicalize() + git_printed_path()`，
 /// 保证快路径与问 `git` 路径算出完全相同的路径键。
@@ -143,9 +144,11 @@ fn discover_fast(start: &Path) -> Fast {
     };
 
     for dir in anchor.ancestors() {
-        // Even with repository location overrides cleared, the Git search
-        // ceiling still applies when leaving the starting directory.
-        if dir != anchor && std::env::var_os("GIT_CEILING_DIRECTORIES").is_some() {
+        if dir != anchor
+            && SEARCH_LIMITS
+                .iter()
+                .any(|key| std::env::var_os(key).is_some())
+        {
             return Fast::AskGit;
         }
         let dot = dir.join(".git");
