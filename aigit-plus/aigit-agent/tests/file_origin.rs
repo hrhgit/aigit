@@ -1,0 +1,60 @@
+//! Sources follow the work, and only appear on a relevant tool call.
+mod common;
+
+use common::{Scene, wait_caught_up};
+use serde_json::json;
+use std::fs;
+
+const AUTHOR: &str = "12345678-1234-1234-1234-123456789abc";
+const RULE: &str = "#[test]\nfn reading_delivers_the_whole_group() {}\n";
+
+fn named_session(scene: &Scene) {
+    let store = scene.home.join(".claude/projects/sample");
+    fs::create_dir_all(&store).unwrap();
+    let first = json!({"type":"user", "cwd":scene.dir("a"), "message":"hidden-prompt"});
+    let name = json!({"type":"custom-title", "customTitle":"调整附注的触发条件"});
+    fs::write(store.join(format!("{AUTHOR}.jsonl")), format!("{first}\n{name}\n")).unwrap();
+    scene.session_start("a", AUTHOR);
+}
+
+#[test]
+fn new_file_on_first_read_has_session_name_and_commit() {
+    let scene = Scene::new("origin-title", &["a", "b"]);
+    scene.session_start("b", "reader");
+    named_session(&scene);
+    scene.edit("a", AUTHOR, "src/protocol_tests.rs", RULE);
+    scene.stop("a", AUTHOR, Some(0), false);
+    wait_caught_up(&scene, "b", "src/protocol_tests.rs", RULE);
+    assert!(Scene::said(&scene.read("b", "reader")).is_empty());
+    let note = Scene::said(&scene.read_file("b", "reader", "src/protocol_tests.rs"));
+    let head = scene.git(&scene.dir("b"), &["rev-parse", "HEAD"]);
+    assert!(note.contains(&head[..8]) && note.contains("新增"), "{note}");
+    assert!(note.contains("调整附注的触发条件"), "{note}");
+    assert!(!note.contains("hidden-prompt"), "{note}");
+    assert!(Scene::said(&scene.read_file("b", "reader", "src/protocol_tests.rs")).is_empty());
+}
+
+#[test]
+fn other_session_in_same_directory_before_landing() {
+    let scene = Scene::new("origin-local", &["a"]);
+    named_session(&scene);
+    scene.edit("a", AUTHOR, "src/protocol_tests.rs", RULE);
+    scene.session_start("a", "reader");
+    let note = Scene::said(&scene.bash("a", "reader", "git status --short"));
+    assert!(note.contains("本目录其他会话") && note.contains("新增"), "{note}");
+    assert!(note.contains("调整附注的触发条件"), "{note}");
+    assert!(Scene::said(&scene.read_file("a", "reader", "src/protocol_tests.rs")).is_empty());
+}
+
+#[test]
+fn shell_names_an_unseen_modified_file() {
+    let scene = Scene::new("origin-shell", &["a", "b"]);
+    scene.session_start("b", "reader");
+    scene.write("a", "g.txt", "new rule\n");
+    scene.aigit(&scene.dir("a"), &["land", "-m", "show notes when reading"]);
+    wait_caught_up(&scene, "b", "g.txt", "new rule\n");
+    assert!(Scene::said(&scene.bash("b", "reader", "ls src")).is_empty());
+    let note = Scene::said(&scene.bash("b", "reader", "sed -n '1,80p' g.txt"));
+    assert!(note.contains("show notes when reading") && note.contains("修改"), "{note}");
+    assert!(Scene::said(&scene.bash("b", "reader", "git status")).is_empty());
+}
