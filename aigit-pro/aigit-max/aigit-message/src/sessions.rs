@@ -1,7 +1,7 @@
 //! Publish a repository's session directory and read live delivery targets.
 
 use crate::store;
-use aigit_max_kit::{AgentCapabilities, AgentSession};
+use aigit_max_kit::{AgentCapabilities, AgentSession, MessageState};
 use aigit_plugin_kit::{Result, aigit, git::Git, now};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,21 +28,7 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         _ => BTreeMap::new(),
     };
     let failed_hosts: BTreeSet<_> = errors.iter().filter_map(|e| e["agent"].as_str()).collect();
-    let mut sessions = BTreeMap::new();
-    let mut titles = BTreeMap::new();
-    for entry in records {
-        if let Some(title) = &entry.title {
-            titles.insert((entry.agent.clone(), entry.session.clone()), title.clone());
-        }
-        sessions.insert(key(&entry), entry);
-    }
-    for mut entry in live(start) {
-        entry.title = titles
-            .get(&(entry.agent.clone(), entry.session.clone()))
-            .cloned()
-            .or(entry.title);
-        sessions.insert(key(&entry), entry);
-    }
+    let live = live(start);
     store::update(git, &mut |state| {
         let mut capabilities = capabilities.clone();
         if let Some(previous) = state.capabilities.get(machine) {
@@ -56,33 +42,42 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
                 }
             }
         }
-        if let Some(previous) = state.sessions.get(machine) {
-            for entry in &previous.sessions {
-                if unavailable || failed_hosts.contains(entry.agent.as_str()) {
-                    let collected = sessions.entry(key(entry)).or_insert_with(|| entry.clone());
-                    if collected.title.is_none() {
-                        collected.title.clone_from(&entry.title);
-                    }
-                }
-            }
-        }
-        state.set_sessions_with_capabilities(
-            machine.to_owned(),
-            sessions.values().cloned().collect(),
-            capabilities,
-            now(),
-        );
+        let retained = state
+            .sessions
+            .get(machine)
+            .into_iter()
+            .flat_map(|previous| &previous.sessions)
+            .filter(|entry| unavailable || failed_hosts.contains(entry.agent.as_str()));
+        let sessions = by_address(retained.chain(&records).chain(&live).cloned());
+        state.set_sessions_with_capabilities(machine.to_owned(), sessions, capabilities, now());
         Ok(())
     })?;
     Ok(errors)
 }
 
-fn key(entry: &AgentSession) -> (String, String, String) {
-    (
-        entry.agent.clone(),
-        entry.session.clone(),
-        entry.dir.clone(),
-    )
+/// Delivery identifies a session by host and ID within one machine. The live
+/// directory wins even if history used a different spelling or an old path.
+fn by_address(entries: impl IntoIterator<Item = AgentSession>) -> Vec<AgentSession> {
+    let mut sessions = BTreeMap::<_, AgentSession>::new();
+    for mut entry in entries {
+        let address = (entry.agent.clone(), entry.session.clone());
+        if entry.title.is_none()
+            && let Some(previous) = sessions.get_mut(&address)
+        {
+            entry.title = previous.title.take();
+        }
+        sessions.insert(address, entry);
+    }
+    sessions.into_values().collect()
+}
+
+/// Apply the same rule to snapshots already received from other machines.
+pub fn directory(git: &Git) -> Result<MessageState> {
+    let mut state = store::read(git)?;
+    for snapshot in state.sessions.values_mut() {
+        snapshot.sessions = by_address(std::mem::take(&mut snapshot.sessions));
+    }
+    Ok(state)
 }
 
 pub fn live(start: &Path) -> Vec<AgentSession> {

@@ -51,14 +51,21 @@ pub(super) fn response() -> Result<SessionResponse, String> {
     })
 }
 
+fn model_catalog(home: &Path) -> Option<Value> {
+    let read = |path| serde_json::from_slice(&fs::read(path).ok()?).ok();
+    if let Ok(text) = fs::read_to_string(home.join("config.toml")) {
+        let config = toml_edit::Document::parse(text).ok()?;
+        if let Some(path) = config.get("model_catalog_json") {
+            return read(home.join(path.as_str()?));
+        }
+    }
+    ["magpie-desktop-models.json", "models_cache.json"]
+        .into_iter()
+        .find_map(|name| read(home.join(name)))
+}
+
 fn read_capabilities(home: &Path) -> Option<Value> {
-    let catalog = ["magpie-desktop-models.json", "models_cache.json"]
-        .iter()
-        .map(|name| home.join(name))
-        .find_map(|path| {
-            let bytes = fs::read(path).ok()?;
-            serde_json::from_slice::<Value>(&bytes).ok()
-        })?;
+    let catalog = model_catalog(home)?;
     let mut models = Vec::new();
     let mut efforts = std::collections::BTreeSet::new();
     for model in catalog["models"].as_array()? {
@@ -499,6 +506,33 @@ mod tests {
         assert_eq!(found["legacy"].title.as_deref(), Some("Renamed session"));
         assert!(found["untitled"].title.is_none());
         assert!(!serde_json::to_string(&found).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn configured_catalog_takes_precedence_over_cached_models() {
+        let home = tempdir().unwrap();
+        let custom = home.path().join("custom models.json");
+        fs::write(
+            home.path().join("config.toml"),
+            format!("model_catalog_json = {}", serde_json::json!(custom)),
+        )
+        .unwrap();
+        fs::write(
+            home.path().join("models_cache.json"),
+            r#"{"models":[{"slug":"old"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            custom,
+            r#"{"models":[{"slug":"configured","supported_reasoning_levels":[{"effort":"max"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_capabilities(home.path()),
+            Some(json!({
+                "models": ["configured"], "reasoning_efforts": ["max"]
+            }))
+        );
     }
 
     #[test]

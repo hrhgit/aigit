@@ -206,7 +206,7 @@ fn send(
     if !target::is_machine_id(to_machine) || to_session.is_some() {
         let _ = sync_once(&start);
     }
-    let state = store::read(git)?;
+    let state = sessions::directory(git)?;
     let target = target::resolve(&start, &state, to_machine, to_session, to_agent)?;
     if !target::is_machine_id(&target.machine) {
         return err("target_lookup", "收件机器没有有效的 32 位机器号");
@@ -261,7 +261,7 @@ fn sessions(
     let local_machine = machine_id(&start)?;
     let history_errors = sessions::refresh(git, &start, &local_machine)?;
     let sync_error = sync_once(&start).err();
-    let state = store::read(git)?;
+    let state = sessions::directory(git)?;
     let query = search
         .map(str::trim)
         .filter(|value| !value.is_empty())

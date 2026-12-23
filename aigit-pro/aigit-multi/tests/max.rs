@@ -228,7 +228,7 @@ fn messages_resolve_machine_names_and_session_titles() {
             "ok": true,
             "errors": [],
             "sessions": [{
-                "dir": machine.repo(),
+                "dir": machine.repo().join("earlier-directory"),
                 "agent": "codex",
                 "session": "session-named",
                 "ended_at": 123,
@@ -257,6 +257,16 @@ fn messages_resolve_machine_names_and_session_titles() {
     sender.run_once_ok();
     receiver.run_once_ok();
     sender.run_once_ok();
+
+    let found = assert_ok(&run(
+        sender,
+        "message",
+        &["sessions", "--search", "Remote communication test"],
+    ));
+    let records = found["sessions"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["dir"], receiver.repo().to_str().unwrap());
+    assert_eq!(records[0]["idle_since"], 456);
 
     let named = assert_ok(&run(
         sender,
