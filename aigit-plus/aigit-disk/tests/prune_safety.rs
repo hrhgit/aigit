@@ -24,7 +24,7 @@ fn find_dir<'a>(json: &'a Value, suffix: &str) -> &'a Value {
 }
 
 fn expire_for_prune(candidates: &[&Path]) -> &'static str {
-    if platform::complete_process_table().is_ok() {
+    if platform::supports_process_table() {
         "now"
     } else {
         for wt in candidates {

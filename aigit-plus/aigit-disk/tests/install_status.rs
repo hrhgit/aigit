@@ -188,11 +188,12 @@ fn invalid_config_fails_with_config_error_code() {
 #[test]
 fn du_hides_skipped_procs_note_by_default_and_keeps_it_in_verbose_and_json() {
     let lab = Lab::new("du-verbose");
+    common::process_snapshot(&lab, &[], 3);
     let plain = lab.disk(&["du"]);
     assert_eq!(plain.code, 0, "{} {}", plain.out, plain.err);
     assert!(
-        !plain.out.contains("无权限访问的进程"),
-        "默认 du 文本不应打印无权限进程提示：\n{}",
+        !plain.out.contains("信息未能完整读取"),
+        "默认 du 文本不应打印进程表部分缺项提示：\n{}",
         plain.out
     );
 
@@ -201,6 +202,9 @@ fn du_hides_skipped_procs_note_by_default_and_keeps_it_in_verbose_and_json() {
     let json_res = lab.disk(&["du", "--json"]);
     assert_eq!(json_res.code, 0, "{} {}", json_res.out, json_res.err);
     assert!(json_res.json["notes"].is_array(), "{}", json_res.out);
+    if cfg!(debug_assertions) && platform::supports_process_table() {
+        assert_eq!(json_res.json["skipped_procs"], 3);
+    }
     if let Some(n) = json_res.json["skipped_procs"].as_u64()
         && n > 0
     {
@@ -209,13 +213,13 @@ fn du_hides_skipped_procs_note_by_default_and_keeps_it_in_verbose_and_json() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|v| v.as_str().is_some_and(|s| s.contains("无权限访问的进程"))),
-            "--json 的 notes 应照实带出跳过的无权限进程数：{}",
+                .any(|v| v.as_str().is_some_and(|s| s.contains("信息未能完整读取"))),
+            "--json 的 notes 应照实带出进程表部分缺项数：{}",
             json_res.out
         );
         assert!(
-            verbose.out.contains("无权限访问的进程"),
-            "--verbose 文本应照实打印跳过的无权限进程数：\n{}",
+            verbose.out.contains("信息未能完整读取"),
+            "--verbose 文本应照实打印进程表部分缺项数：\n{}",
             verbose.out
         );
     }

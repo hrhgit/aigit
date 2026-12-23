@@ -153,7 +153,7 @@ pub struct DuReport {
 pub fn collect(repo: &Repo) -> Result<DuReport> {
     let cfg = Config::load(repo)?;
     let discover = find::discover_all(repo, &cfg)?;
-    let procs = platform::list_processes();
+    let procs = crate::process::snapshot(repo).ok();
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
     let (held_map, all_measured) = measure_all_caches(&discover)?;
@@ -250,7 +250,7 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
 }
 
 pub fn format_skipped_procs_note(n: usize) -> String {
-    format!("读取进程表时跳过了 {n} 个无权限访问的进程（通常是其他用户或内核进程）")
+    format!("进程表有 {n} 个进程的信息未能完整读取")
 }
 
 pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<DuNote> {
@@ -271,7 +271,7 @@ pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize
         Some(_) => {}
         None => {
             notes.push(DuNote {
-                text: "当前系统不支持读取进程表，仅能按写入时间与占位判断".into(),
+                text: "当前无法读取进程表，统计时未将缓存计为可清理".into(),
                 verbose_only: false,
             });
         }
@@ -344,12 +344,12 @@ fn measure_ignored(wt: &WorktreeScan, exclude_paths: &[PathBuf]) -> (TreeStats, 
     (total, top)
 }
 
-/// 渲染给人看的 `du` 文字版（默认静默跳过无权限进程的正常提示）。
+/// 渲染给人看的 `du` 文字版（默认不显示进程表部分缺项的提示）。
 pub fn render(report: &DuReport) -> String {
     render_with_verbose(report, false)
 }
 
-/// 渲染给人看的 `du` 文字版；`verbose = true` 时照实输出读取进程表跳过的无权限进程数。
+/// 渲染给人看的 `du` 文字版；`verbose = true` 时显示进程表部分缺项的数量。
 pub fn render_with_verbose(report: &DuReport, verbose: bool) -> String {
     let now_secs = now();
     let json = &report.json;
@@ -519,12 +519,12 @@ mod tests {
         let normal = render(&report);
         assert!(normal.contains("WSL"), "非进程跳过提示应保留：\n{normal}");
         assert!(
-            !normal.contains("无权限访问的进程"),
-            "默认文本输出不应打印跳过无权限进程提示：\n{normal}"
+            !normal.contains("信息未能完整读取"),
+            "默认文本输出不应打印进程表部分缺项提示：\n{normal}"
         );
         let verbose = render_with_verbose(&report, true);
         assert!(
-            verbose.contains("跳过了 41 个无权限访问的进程"),
+            verbose.contains("41 个进程的信息未能完整读取"),
             "--verbose 文本输出应照实打印：\n{verbose}"
         );
     }

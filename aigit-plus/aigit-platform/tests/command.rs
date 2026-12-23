@@ -44,3 +44,33 @@ fn directory_identity_uses_the_caller_directory() {
     assert_eq!(run(&["same-dir", "-C", "src", ".", "../src"])["same"], true);
     assert_eq!(run(&["same-dir", "src", "tests"])["same"], false);
 }
+
+#[test]
+fn permission_request_can_be_disabled_without_showing_a_system_prompt() {
+    let out = Command::new(env!("CARGO_BIN_EXE_aigit-platform"))
+        .args(["process-table", "--request-permission", "--caller-pid"])
+        .arg(std::process::id().to_string())
+        .arg("--json")
+        .env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1")
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], out.status.success());
+    if out.status.success() {
+        let table = &value["process_table"];
+        assert_eq!(table["skipped"], 0);
+        assert!(
+            table["procs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["pid"] == std::process::id())
+        );
+    } else {
+        match value["error"].as_str() {
+            Some("permission_denied" | "unsupported" | "unavailable") => {}
+            Some("partial") if !cfg!(target_os = "macos") => {}
+            other => panic!("unexpected process query error {other:?}"),
+        }
+    }
+}

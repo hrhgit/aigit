@@ -116,7 +116,7 @@ fn isolated_path(own: &Path) -> OsString {
 /// `aigit`/`aigit-disk`/`aigit-setup`/`aigit-agent` 与假 `claude`/`codex`/`agy` 的临时仓库。
 pub fn setup_lab(name: &str) -> TestRepo {
     let mut repo = TestRepo::new("aigit-disk-setup-it", name, DISK);
-    repo.set_env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1");
+    super::configure_processes(&mut repo);
     repo.link_bin(&repo.aigit, "aigit");
     repo.link_bin(DISK, "aigit-disk");
     for (name, path) in cached_bins() {
@@ -186,7 +186,7 @@ pub fn run_setup(repo: &TestRepo) -> RunOut {
 }
 
 pub fn prune_expire(candidates: &[&Path]) -> &'static str {
-    if platform::complete_process_table().is_ok() {
+    if platform::supports_process_table() {
         "now"
     } else {
         for wt in candidates {

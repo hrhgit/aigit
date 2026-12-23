@@ -85,6 +85,18 @@ enum Read<T> {
     Found(T),
     Gone,
     Denied,
+    Incomplete,
+    Stale,
+}
+
+fn require_probe<T>(read: Read<T>, description: &'static str) -> io::Result<T> {
+    match read {
+        Read::Found(value) => Ok(value),
+        Read::Denied => Err(io::Error::new(io::ErrorKind::PermissionDenied, description)),
+        Read::Gone | Read::Incomplete | Read::Stale => {
+            Err(io::Error::new(io::ErrorKind::Unsupported, description))
+        }
+    }
 }
 
 fn last_error() -> io::Error {
@@ -214,23 +226,23 @@ fn executable(pid: libc::pid_t) -> io::Result<Read<Option<PathBuf>>> {
 
 pub(super) fn probe() -> io::Result<()> {
     let pid = unsafe { libc::getpid() };
+    let description = "macOS libproc cannot inspect this process";
+    require_probe(process_info(pid)?, description)?;
+    if require_probe(cwd(pid)?, description)?.is_none() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, description));
+    }
     let mut mapped = HashSet::new();
-    if !matches!(process_info(pid)?, Read::Found(_))
-        || !matches!(cwd(pid)?, Read::Found(Some(_)))
-        || !matches!(mapped_paths(pid, &mut mapped)?, Read::Found(()))
-        || mapped.is_empty()
-    {
+    require_probe(mapped_paths(pid, &mut mapped)?, description)?;
+    if mapped.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "macOS libproc cannot inspect this process's mapped files",
         ));
     }
-    let Read::Found(fds) = fd_list(pid)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "macOS libproc cannot enumerate this process's file descriptors",
-        ));
-    };
+    let fds = require_probe(
+        fd_list(pid)?,
+        "macOS libproc cannot enumerate this process's file descriptors",
+    )?;
     let mut has_vnode = false;
     let mut denied = false;
     for fd in fds {
@@ -239,6 +251,8 @@ pub(super) fn probe() -> io::Result<()> {
             match fd_path(pid, fd)? {
                 Read::Found(_) => return Ok(()),
                 Read::Denied => denied = true,
+                Read::Incomplete => denied = true,
+                Read::Stale => {}
                 Read::Gone => {}
             }
         }
@@ -378,13 +392,16 @@ fn fd_path(pid: libc::pid_t, fd: libc::proc_fdinfo) -> io::Result<Read<Option<Pa
         )
     };
     if read == std::mem::size_of::<VnodeFdInfoWithPath>() as i32 {
-        return Ok(Read::Found(path_from_buffer(&info.vnode.path)));
+        return Ok(match path_from_buffer(&info.vnode.path) {
+            Some(path) => Read::Found(Some(path)),
+            None => Read::Incomplete,
+        });
     }
     let error = last_error();
-    if matches!(error.raw_os_error(), Some(libc::EBADF | libc::EINVAL)) {
+    if error.raw_os_error() == Some(libc::EBADF) {
         // The process is still live, but this descriptor closed or changed
         // after fd_list took its snapshot.
-        Ok(Read::Found(None))
+        Ok(Read::Stale)
     } else {
         classify_error(error)
     }
@@ -437,49 +454,66 @@ fn read_process(pid: libc::pid_t) -> io::Result<Read<(ProcessInfo, bool)>> {
     let bsd = match process_info(pid)? {
         Read::Found(info) => info,
         Read::Gone => return Ok(Read::Gone),
-        Read::Denied => return Ok(Read::Denied),
+        Read::Denied | Read::Incomplete | Read::Stale => return Ok(Read::Denied),
     };
     if bsd.pbi_status == ZOMBIE {
         return Ok(Read::Gone);
     }
     let mut incomplete = false;
-    let exe = match executable(pid)? {
-        Read::Found(path) => path,
-        Read::Denied => {
+    let exe = match executable(pid) {
+        Ok(Read::Found(Some(path))) => Some(path),
+        Ok(Read::Found(None)) | Err(_) => {
             incomplete = true;
             None
         }
-        Read::Gone => return Ok(Read::Gone),
+        Ok(Read::Denied | Read::Incomplete | Read::Stale) => {
+            incomplete = true;
+            None
+        }
+        Ok(Read::Gone) => return Ok(Read::Gone),
     };
-    let cwd = match cwd(pid)? {
-        Read::Found(path) => path,
-        Read::Denied => {
+    let cwd = match cwd(pid) {
+        Ok(Read::Found(Some(path))) => Some(path),
+        Ok(Read::Found(None)) | Err(_) => {
             incomplete = true;
             None
         }
-        Read::Gone => return Ok(Read::Gone),
+        Ok(Read::Denied) => {
+            incomplete = true;
+            None
+        }
+        Ok(Read::Incomplete | Read::Stale) => {
+            incomplete = true;
+            None
+        }
+        Ok(Read::Gone) => return Ok(Read::Gone),
     };
     let mut open_files = HashSet::new();
-    match fd_list(pid)? {
-        Read::Found(fds) => {
+    match fd_list(pid) {
+        Ok(Read::Found(fds)) => {
             for fd in fds {
-                match fd_path(pid, fd)? {
-                    Read::Found(Some(path)) => {
+                if fd.proc_fdtype != PROC_FILETYPE_VNODE {
+                    continue;
+                }
+                match fd_path(pid, fd) {
+                    Ok(Read::Found(Some(path))) => {
                         open_files.insert(path);
                     }
-                    Read::Found(None) => {}
-                    Read::Denied => incomplete = true,
-                    Read::Gone => return Ok(Read::Gone),
+                    Ok(Read::Found(None)) | Ok(Read::Incomplete) | Err(_) | Ok(Read::Denied) => {
+                        incomplete = true
+                    }
+                    Ok(Read::Stale) => {}
+                    Ok(Read::Gone) => return Ok(Read::Gone),
                 }
             }
         }
-        Read::Denied => incomplete = true,
-        Read::Gone => return Ok(Read::Gone),
+        Ok(Read::Denied | Read::Incomplete | Read::Stale) | Err(_) => incomplete = true,
+        Ok(Read::Gone) => return Ok(Read::Gone),
     }
-    match mapped_paths(pid, &mut open_files)? {
-        Read::Found(()) => {}
-        Read::Denied => incomplete = true,
-        Read::Gone => return Ok(Read::Gone),
+    match mapped_paths(pid, &mut open_files) {
+        Ok(Read::Found(())) => {}
+        Ok(Read::Denied | Read::Incomplete | Read::Stale) | Err(_) => incomplete = true,
+        Ok(Read::Gone) => return Ok(Read::Gone),
     }
     let mut open_files: Vec<_> = open_files.into_iter().collect();
     open_files.sort();
@@ -505,13 +539,13 @@ pub(super) fn snapshot_for_uid(uid: u32) -> io::Result<ProcessTable> {
     let mut procs = Vec::new();
     let mut skipped = 0usize;
     for pid in all_pids(uid)? {
-        match read_process(pid)? {
-            Read::Found((info, incomplete)) => {
+        match read_process(pid) {
+            Ok(Read::Found((info, incomplete))) => {
                 skipped += usize::from(incomplete);
                 procs.push(info);
             }
-            Read::Gone => {}
-            Read::Denied => skipped += 1,
+            Ok(Read::Gone) => {}
+            Ok(Read::Denied | Read::Incomplete | Read::Stale) | Err(_) => skipped += 1,
         }
     }
     Ok(ProcessTable { procs, skipped })
@@ -522,74 +556,5 @@ pub(super) fn is_wsl() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::c_void;
-    use std::fs::{self, File};
-    use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-    struct Mapping {
-        address: *mut c_void,
-        length: usize,
-    }
-
-    impl Drop for Mapping {
-        fn drop(&mut self) {
-            // SAFETY: this guard owns the exact mapping returned by mmap.
-            unsafe { libc::munmap(self.address, self.length) };
-        }
-    }
-
-    #[test]
-    fn snapshot_finds_open_and_fd_closed_mapped_files() {
-        probe().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "aigit-procs-macos-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        let open_path = root.join("open-file");
-        let mapped_path = root.join("mapped-only-file");
-        fs::write(&open_path, b"open").unwrap();
-        fs::write(&mapped_path, vec![b'm'; 4096]).unwrap();
-        let open_path = fs::canonicalize(open_path).unwrap();
-        let mapped_path = fs::canonicalize(mapped_path).unwrap();
-        let open_file = File::open(&open_path).unwrap();
-        let mapped_file = File::open(&mapped_path).unwrap();
-        // SAFETY: the mapped file contains 4096 bytes and remains mapped until
-        // the Mapping guard is dropped after the process snapshot.
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                mapped_file.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(address, -1isize as *mut c_void);
-        let mapping = Mapping {
-            address,
-            length: 4096,
-        };
-        drop(mapped_file);
-
-        let table = snapshot().unwrap();
-        let self_info = table
-            .procs
-            .iter()
-            .find(|process| process.pid == std::process::id())
-            .expect("the process table includes this test process");
-        assert!(self_info.open_files.contains(&open_path));
-        assert!(self_info.open_files.contains(&mapped_path));
-
-        drop(mapping);
-        drop(open_file);
-        fs::remove_dir_all(root).unwrap();
-    }
-}
+#[path = "procs_macos_tests.rs"]
+mod tests;

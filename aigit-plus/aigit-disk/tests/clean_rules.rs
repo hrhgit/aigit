@@ -43,7 +43,7 @@ fn cleans_tagged_ignored_and_center_caches_while_preserving_other_files() {
     assert_eq!(c0["why"], "tag");
     assert!(c0.get("pattern").is_none(), "tag cache must omit pattern");
     assert!(c0.get("owner").is_none(), "worktree cache must omit owner");
-    if platform::complete_process_table().is_ok() {
+    if platform::supports_process_table() {
         assert_eq!(c0["verdict"], "clean");
         assert!(c0["reason"].is_null());
     } else {
@@ -69,7 +69,7 @@ fn cleans_tagged_ignored_and_center_caches_while_preserving_other_files() {
         "disk/ must be skipped: {center_caches:?}"
     );
     assert_eq!(center_caches[0]["owner"], "test");
-    if platform::complete_process_table().is_ok() {
+    if platform::supports_process_table() {
         assert_eq!(center_caches[0]["verdict"], "clean");
         assert!(du.json["totals"]["cleanable"].as_u64().unwrap() > 0);
     } else {
@@ -251,7 +251,7 @@ fn cache_containing_worktree_is_protected_even_with_now() {
     assert_eq!(main_caches[0]["verdict"], "keep");
     assert_eq!(main_caches[0]["reason"], "worktree");
 
-    let now_supported = platform::complete_process_table().is_ok();
+    let now_supported = platform::supports_process_table();
     if now_supported {
         let dry_txt = lab.disk(&["clean", "-n", "--now"]);
         assert_eq!(dry_txt.code, 0, "{} {}", dry_txt.out, dry_txt.err);
@@ -322,7 +322,7 @@ fn center_cache_containing_worktree_is_protected_even_with_now() {
     set_tree_age(&center_cache, 20_000);
 
     let res = lab.disk(&["clean", "--now", "--json"]);
-    if !platform::complete_process_table().is_ok() {
+    if !platform::supports_process_table() {
         assert_ne!(res.code, 0, "{} {}", res.out, res.err);
         assert_eq!(res.json["error"], "unsupported", "{}", res.out);
         assert!(center_wt.is_dir());

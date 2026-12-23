@@ -30,6 +30,8 @@ enum Cmd {
     ProcessTable {
         #[arg(long)]
         uid: Option<u32>,
+        #[arg(long, hide = true)]
+        caller_pid: Option<u32>,
         #[arg(long, conflicts_with = "elevated")]
         request_permission: bool,
         #[arg(long, hide = true)]
@@ -63,18 +65,19 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
     }
     if let Cmd::ProcessTable {
         uid,
+        caller_pid,
         request_permission,
         elevated,
     } = cmd
     {
-        let uid = match uid {
-            Some(uid) => uid,
-            #[cfg(unix)]
-            None => platform::current_uid(),
-            #[cfg(not(unix))]
-            None => 0,
-        };
+        #[cfg(unix)]
+        let uid = uid.unwrap_or_else(platform::current_uid);
+        #[cfg(not(unix))]
+        let uid = uid.unwrap_or_default();
         let table = if elevated {
+            let caller_pid = caller_pid.ok_or_else(|| {
+                aigit_plugin_kit::Error::new("usage", "提权进程快照必须指定发起清理的进程")
+            })?;
             #[cfg(unix)]
             if platform::current_uid() != 0 {
                 return aigit_plugin_kit::err(
@@ -84,6 +87,12 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
             }
             let table = platform::read_process_table_for_uid(uid)
                 .map_err(|issue| aigit_plugin_kit::Error::new(issue.code(), issue.description()))?;
+            if !table.procs.iter().any(|process| process.pid == caller_pid) {
+                return aigit_plugin_kit::err(
+                    "unavailable",
+                    "系统未返回发起清理进程的信息，未执行即时清理",
+                );
+            }
             if table.skipped > 0 {
                 return aigit_plugin_kit::err(
                     "permission_denied",
@@ -94,17 +103,28 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
         } else {
             match platform::complete_process_table() {
                 Ok(table) => table,
-                Err(_issue) if request_permission => {
-                    if std::env::var_os("AIGIT_PLATFORM_NO_ADMIN_PROMPT").is_some() {
-                        return aigit_plugin_kit::err(
-                            "permission_denied",
-                            "测试环境已关闭管理员授权窗口",
-                        );
-                    }
+                Err(issue)
+                    if request_permission
+                        && matches!(
+                            issue,
+                            platform::ProcessIssue::Partial
+                                | platform::ProcessIssue::PermissionDenied
+                        ) =>
+                {
                     #[cfg(target_os = "macos")]
                     {
+                        let caller_pid = caller_pid.ok_or_else(|| {
+                            aigit_plugin_kit::Error::new("usage", "即时清理请求必须指定发起进程")
+                        })?;
+                        if std::env::var_os("AIGIT_PLATFORM_NO_ADMIN_PROMPT").is_some() {
+                            return aigit_plugin_kit::err(
+                                "permission_denied",
+                                "测试环境已关闭管理员授权窗口",
+                            );
+                        }
                         let exe = std::env::current_exe()?;
                         let uid_text = uid.to_string();
+                        let caller_text = caller_pid.to_string();
                         let dir_text = dir.to_str().ok_or_else(|| {
                             aigit_plugin_kit::Error::new(
                                 "permission_denied",
@@ -119,6 +139,8 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
                                 "process-table",
                                 "--uid",
                                 &uid_text,
+                                "--caller-pid",
+                                &caller_text,
                                 "--elevated",
                                 "--json",
                             ],
@@ -128,10 +150,10 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
                             return aigit_plugin_kit::err(
                                 "permission_denied",
                                 if reason.is_empty() {
-                                    "未获管理员授权，未执行需要完整进程检查的操作".into()
+                                    "管理员辅助读取未完成或系统仍拒绝读取，未执行即时清理".into()
                                 } else {
                                     format!(
-                                        "未获管理员授权，未执行需要完整进程检查的操作：{reason}"
+                                        "管理员辅助读取未完成或系统仍拒绝读取，未执行即时清理：{reason}"
                                     )
                                 },
                             );
@@ -150,7 +172,7 @@ fn run(global: &Global, cmd: Cmd) -> Result<()> {
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        return aigit_plugin_kit::err(_issue.code(), _issue.description());
+                        return aigit_plugin_kit::err(issue.code(), issue.description());
                     }
                 }
                 Err(issue) => {

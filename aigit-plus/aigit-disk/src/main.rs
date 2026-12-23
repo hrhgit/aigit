@@ -47,7 +47,7 @@ enum Cmd {
     Uninstall,
     /// 查看各工作目录、缓存与中心数据目录的占用
     Du {
-        /// 显示附加诊断提示（如读取进程表时跳过的无权限进程数）
+        /// 显示附加诊断提示（如进程信息不完整的数量）
         #[arg(short = 'v', long)]
         verbose: bool,
     },
@@ -70,7 +70,7 @@ enum Cmd {
         /// 多久没人碰才能删（支持 now、7d、24h 等；不给则用 aigit-disk.pruneExpire，默认 7d）
         #[arg(long)]
         expire: Option<String>,
-        /// 显示附加诊断提示（如读取进程表时跳过的无权限进程数）
+        /// 显示附加诊断提示（如进程信息不完整的数量）
         #[arg(short = 'v', long)]
         verbose: bool,
         /// 只检查指定工作目录（不给则看全部工作目录）
@@ -154,6 +154,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 Some(raw) => parse_prune_expire("--expire", Some(raw), "usage")?,
                 None => cfg.prune_expire.clone(),
             };
+            let request_permission = expire.is_some() && effective_expire.is_now();
             let resolved_dirs: Vec<PathBuf> = dirs
                 .iter()
                 .map(|d| {
@@ -170,6 +171,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 &PruneOptions {
                     dry_run: *dry_run,
                     expire: effective_expire,
+                    request_permission,
                     filter_dirs: resolved_dirs,
                     start,
                 },

@@ -57,7 +57,7 @@ fn symlink_cache_root_is_untouched_and_reported_as_link() {
     let center_link = center_owner.join("link_target");
     std::os::unix::fs::symlink(&external, &center_link).unwrap();
 
-    let res = if platform::complete_process_table().is_ok() {
+    let res = if platform::supports_process_table() {
         lab.disk(&["clean", "--now", "--json"])
     } else {
         // Without a process table, ordinary clean still

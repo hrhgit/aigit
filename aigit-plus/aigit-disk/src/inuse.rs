@@ -259,7 +259,7 @@ pub fn describe_reason(reason: Option<&str>, pids: &[u32]) -> String {
         Some(REASON_LINK) => "缓存根是软链接，不动".into(),
         Some(REASON_MOUNT) => "里面挂着别的文件系统，不动".into(),
         Some(REASON_WORKTREE) => "里面有工作目录，不动".into(),
-        Some(REASON_NO_PROCS) => "当前系统看不到进程".into(),
+        Some(REASON_NO_PROCS) => "进程信息不完整，不能确认安全".into(),
         Some(other) => other.to_string(),
     }
 }
@@ -556,7 +556,16 @@ mod tests {
             skipped: 1,
         };
         assert_eq!(
-            decide(&old, Some(&partial), &ignored, false, false, true, idle, now),
+            decide(
+                &old,
+                Some(&partial),
+                &ignored,
+                false,
+                false,
+                true,
+                idle,
+                now
+            ),
             Verdict::Keep {
                 reason: REASON_NO_PROCS,
                 pids: vec![]

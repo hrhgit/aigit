@@ -14,6 +14,33 @@ pub mod setup_lab;
 pub const DISK: &str = env!("CARGO_BIN_EXE_aigit-disk");
 pub const TAG_LINE: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
 
+/// 测试仓库只模拟本场景的进程，不依赖测试机上无关程序的可见性。
+fn configure_processes(repo: &mut TestRepo) {
+    repo.set_env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1");
+    if cfg!(debug_assertions) && aigit_plugin_kit::platform::supports_process_table() {
+        repo.set_env("AIGIT_DISK_TEST_ROOT", repo.root.display().to_string());
+        process_snapshot(repo, &[], 0);
+    }
+}
+
+pub fn process_snapshot(repo: &TestRepo, pids: &[u32], skipped: usize) {
+    use aigit_plugin_kit::platform::{self, ProcessTable};
+    let mut procs = Vec::new();
+    if !pids.is_empty() {
+        let table = platform::read_process_table().unwrap();
+        for pid in pids {
+            let p = table
+                .procs
+                .iter()
+                .find(|p| p.pid == *pid)
+                .expect("测试子进程应可见");
+            procs.push(p.clone());
+        }
+    }
+    let bytes = serde_json::to_vec(&ProcessTable { procs, skipped }).unwrap();
+    fs::write(repo.root.join("processes.json"), bytes).unwrap();
+}
+
 pub fn aigit_bin() -> &'static Path {
     aigit_plugin_kit::testing::aigit_bin(DISK)
 }
@@ -34,7 +61,7 @@ impl Lab {
     /// 创建一个已 `aigit init` 的临时仓库，PATH 上有 `aigit-disk`（尚未 `install`）。
     pub fn new(name: &str) -> Self {
         let mut inner = TestRepo::new("aigit-disk-it", name, DISK);
-        inner.set_env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1");
+        configure_processes(&mut inner);
         inner.link_bin(DISK, "aigit-disk");
         inner.add_extra_lock(inner.data_dir().join("disk").join("lock"));
         let lab = Self { inner };

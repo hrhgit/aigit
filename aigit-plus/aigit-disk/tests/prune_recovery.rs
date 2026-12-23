@@ -55,7 +55,7 @@ fn spawn_prune_with_env(
     wt: &Path,
     extra_env: &[(&str, &str)],
 ) -> std::process::Child {
-    let expire = if platform::complete_process_table().is_ok() {
+    let expire = if platform::supports_process_table() {
         "now"
     } else {
         set_worktree_age(wt, 7_200);
@@ -110,7 +110,7 @@ fn run_paused_prune(
 }
 
 fn prune_one(repo: &TestRepo, wt: &Path, dry_run: bool) -> RunOut {
-    let expire = if platform::complete_process_table().is_ok() {
+    let expire = if platform::supports_process_table() {
         "now"
     } else {
         set_worktree_age(wt, 7_200);

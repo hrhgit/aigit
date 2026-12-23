@@ -462,7 +462,7 @@ fn fs_space_and_file_disk_info_report_usage_and_hardlinks() {
 }
 
 #[test]
-fn process_table_includes_self_and_open_file_on_linux() {
+fn process_table_includes_self_and_open_file() {
     let root = temp_root("procs");
     let marker = root.join("held-open.txt");
     let _file = fs::File::create(&marker).unwrap();
@@ -470,7 +470,7 @@ fn process_table_includes_self_and_open_file_on_linux() {
     let self_pid = std::process::id();
 
     if platform::supports_process_table() {
-        let table = platform::list_processes().expect("linux process table");
+        let table = platform::read_process_table().expect("process table includes visible entries");
         let me = table
             .procs
             .iter()

@@ -98,7 +98,7 @@ fn changed_sweep_plan_returns_busy_without_failure_record() {
 
 #[test]
 fn shrink_in_another_worktree_does_not_override_idle() {
-    if !platform::complete_process_table().is_ok() {
+    if !platform::supports_process_table() {
         return;
     }
     let lab = Lab::new("sweep-size");

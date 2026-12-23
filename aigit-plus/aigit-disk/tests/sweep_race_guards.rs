@@ -348,7 +348,7 @@ fn partial_cleanup_before_busy_records_cleaned_item_and_state_json() {
 
 #[test]
 fn active_process_cwd_in_worktree_root_protects_cache_after_verify() {
-    if !platform::complete_process_table().is_ok() {
+    if !platform::supports_process_table() {
         return;
     }
     let lab = Lab::new("post-verify-cwd-root");
@@ -371,7 +371,7 @@ fn active_process_cwd_in_worktree_root_protects_cache_after_verify() {
             let guard = ChildGuard(ProcessGroupChild::spawn(&mut cmd).unwrap());
             let pid = guard.0.id();
             wait_for_ok("进程表已可见工作目录根 cwd 进程", || {
-                let table = platform::list_processes().ok_or("no proc table")?;
+                let table = platform::read_process_table().map_err(|_| "no proc table")?;
                 table
                     .procs
                     .iter()
@@ -379,6 +379,7 @@ fn active_process_cwd_in_worktree_root_protects_cache_after_verify() {
                     .then_some(())
                     .ok_or("等待 cwd 进程就绪")
             });
+            common::process_snapshot(&lab, &[pid], 0);
             guard
         },
     );
@@ -467,7 +468,7 @@ fn idle_cleanup_is_portable_and_immediate_cleanup_requires_process_table() {
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
 
-    let has_procs = platform::complete_process_table().is_ok();
+    let has_procs = platform::supports_process_table();
     for mut args in [
         vec!["clean", "--now", "--json"],
         vec!["prune", "--expire", "now", "--json"],

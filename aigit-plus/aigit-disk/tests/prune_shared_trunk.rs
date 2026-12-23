@@ -191,7 +191,7 @@ fn du_and_prune_recognize_side_branch_content_in_shared_trunk_merges() {
         du.out
     );
 
-    let expire = if platform::complete_process_table().is_ok() {
+    let expire = if platform::supports_process_table() {
         "now"
     } else {
         for wt in [&wt_side_overwritten, &wt_side_reverted, &wt_side_merged] {
