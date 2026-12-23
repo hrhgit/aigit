@@ -38,8 +38,23 @@ const DISCOVERY_ENV_VARS: [&str; 5] = [
     "GIT_CONFIG_COUNT",
 ];
 
-/// 仅在向上查找时生效，清理仓库定位变量后仍然有效。
-const SEARCH_LIMITS: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
+/// Git 只在离开起点后检查边界。空项会改变后续路径的解析方式，
+/// 这种列表和跨文件系统的规则交给 Git 自己处理。
+fn search_ceilings() -> Option<Vec<PathBuf>> {
+    if std::env::var_os("GIT_DISCOVERY_ACROSS_FILESYSTEM").is_some() {
+        return None;
+    }
+    let mut ceilings = Vec::new();
+    if let Some(paths) = std::env::var_os("GIT_CEILING_DIRECTORIES") {
+        for path in std::env::split_paths(&paths) {
+            if !path.is_absolute() {
+                return None;
+            }
+            ceilings.push(platform::git_printed_path(&path.canonicalize().ok()?)?);
+        }
+    }
+    Some(ceilings)
+}
 
 /// 把 `git rev-parse` 或本地发现得到的路径统一规范为 `canonicalize() + git_printed_path()`，
 /// 保证快路径与问 `git` 路径算出完全相同的路径键。
@@ -143,13 +158,15 @@ fn discover_fast(start: &Path) -> Fast {
         canon_start.as_path()
     };
 
+    let ceilings = std::cell::LazyCell::new(search_ceilings);
     for dir in anchor.ancestors() {
-        if dir != anchor
-            && SEARCH_LIMITS
-                .iter()
-                .any(|key| std::env::var_os(key).is_some())
-        {
-            return Fast::AskGit;
+        if dir != anchor {
+            let Some(paths) = ceilings.as_ref() else {
+                return Fast::AskGit;
+            };
+            if paths.iter().any(|path| path == dir) {
+                return Fast::NotRepo;
+            }
         }
         let dot = dir.join(".git");
         match dot.symlink_metadata() {
