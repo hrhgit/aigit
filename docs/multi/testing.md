@@ -44,6 +44,8 @@ AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 
 - 远端调用只在 `src/remote.rs` 一处（强制 `LC_ALL=C`），分问（`ls-remote`）、拉（`fetch`）、推（`push`）；故障注入与暂停协议在 `src/remote_fault.rs`（`AIGIT_TEST_ERRORPOINT`、`AIGIT_TEST_PAUSE`）。测试全部用本地临时裸仓库，不连任何真实远端。
 - 随机 3 机收敛见 `tests/trunk_three_machines.rs`。`crates/aigit/tests/sim/multi.rs` 用两台真中心演练中间一次落地冲突、后面还有独立改动的交错，逐步查内核六条不变量。
+- 小型手动同步场景可用 `Cluster::replay_cases`。停掉后台同步后，把各轮相同的准备步骤做一次，再逐轮从同一份状态开始。保存和还原前都检查进程和锁。远端、各台机器的仓库、中心、工作目录和配置一起在原路径还原，只有只读的程序目录留在原处。每一轮仍运行真实命令。设了 `AIGIT_TEST_KEEP` 时每轮都单独建仓，方便检查各轮现场。
+- 目前只有 12 个中断点和 5 条模型轨迹复用准备步骤。快照把普通文件内容留在内存里，重建时保留文件权限和修改时间。涉及大仓库、符号链接、程序升级、文件身份、计时或后台并发的测试各自新建试验场。
 - 对应的扩展包回归还有 `aigit-setup/tests/multi.rs`、`aigit-web/tests/multi.rs`、`aigit-{test,web,crosscheck}/tests/merge_trunk.rs`、`crates/aigit/tests/release/package.rs`，分别检查接入、总览、侧边归因和各发行包。
 
 ## 当前测试套（`aigit-pro/aigit-multi/`）
@@ -55,6 +57,7 @@ AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 | `src/*` 单元测试 | 配置解析与默认值（含 `alarmAfter`）、GitHub URL、现状单序列化（含 `synced_shared`）与 `next_seq`/`is_newer`、`identity` 五态分类、故障规则解析、`landed` 线性/合并带入时间与 `keepDays=0`、让路退回说明格式与识别、常驻调度/`read_daemon_pid` 存活核对与 `daemon.log` 截断、`state.json` 独立 `config_error`/按远端 `offline_since`/旧格式拒绝、`alarms` 现算 |
 | `tests/remote_unit.rs` | `ls-remote`/`push --porcelain` 解析、全部远端错误分类（离线/权限/只读/`chmod 000`/钩子拒收） |
 | `tests/versions_sync.rs` | 双方改同文件算冲突（1）、换新版删旧引用、基线未到 `waiting`（9 前半）、对面关了与排队保护（11 前半）、`landed` 未进本机主干不关、本地手动关 `closed_here`、远端换空恢复（12） |
+| `tests/cluster_replay.rs` | 跨轮还原远端引用、机器身份、中心、工作树、配置、删改的文件和空目录，核对结束时的清理 |
 | `tests/identity_and_faults.rs` | 重号停机与 `--moved`（13）、`forget` 与重装接回（14）、旧现状单不盖新单（20）、`format`/`merge_rules` 警报、每两步间被杀恢复（7）、推送成功回答丢失（8）、断网重连（6） |
 | `tests/install_status.rs` | `install` 五步报错码与步骤号、`--dry-run`（含 `changed: false`）、幂等重跑、失效 `program`/多值配置/全局 `versions=false`/`github.com` 保留用户 `pushInterval`、`--main-only`（22 前半）、`status` 只读不碰远端、`--help`/文档/登记点一致 |
 | `tests/daemon_and_events.rs` | `on-event` 0 git 进程、事件拉起双机同步与两把锁（`run --once` 不跳过）、`idleExit` 自动退出、暂停强杀恢复 |

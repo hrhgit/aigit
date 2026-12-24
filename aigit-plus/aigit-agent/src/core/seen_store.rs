@@ -51,15 +51,6 @@ pub fn sidecar_path(state_path: &Path) -> PathBuf {
     state_path.with_extension("seen.json")
 }
 
-fn clear_seen(session: &mut Session) {
-    session.origins.clear();
-    session.has_origins = false;
-    session.seen.clear();
-    session.seen_order.clear();
-    session.writers.clear();
-    session.writers_order.clear();
-}
-
 /// Load `<key>.seen.json` into `session`.
 ///
 /// Returns `Ok(true)` when the sidecar contained corrupt JSON and was discarded
@@ -71,8 +62,7 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            clear_seen(session);
-            session.seen_dirty = false;
+            session.reset_file_context(Vec::new(), false);
             return Ok(false);
         }
         Err(e) => return Err(format!("没能读 {}：{e}", path.display())),
@@ -80,16 +70,14 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
     let file = match serde_json::from_slice::<SeenFile>(&bytes) {
         Ok(file) => file,
         Err(_) => {
-            clear_seen(session);
-            session.seen_dirty = true;
+            session.reset_file_context(Vec::new(), true);
             return Ok(true);
         }
     };
     if file.session != session.id || file.session_gen != session.session_gen {
         // S-18: stale sidecar from a different session or generation — ignore
         // it and schedule overwrite/removal on next save.
-        clear_seen(session);
-        session.seen_dirty = true;
+        session.reset_file_context(Vec::new(), true);
         return Ok(false);
     }
     apply_sidecar(file, session);
@@ -97,10 +85,7 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
 }
 
 fn apply_sidecar(file: SeenFile, session: &mut Session) {
-    session.origins = file.origins;
-    session.has_origins = !session.origins.is_empty();
-    session.seen.clear();
-    session.seen_order.clear();
+    session.reset_file_context(file.origins, false);
     for (agent, items) in file.seen {
         let mut map = BTreeMap::new();
         let mut order = Vec::with_capacity(items.len());
@@ -117,8 +102,6 @@ fn apply_sidecar(file: SeenFile, session: &mut Session) {
             session.seen_order.insert(agent, order);
         }
     }
-    session.writers.clear();
-    session.writers_order.clear();
     for (rel, idx) in file.writers {
         let Some(agent) = file.agents.get(idx as usize) else {
             continue;
@@ -127,7 +110,6 @@ fn apply_sidecar(file: SeenFile, session: &mut Session) {
             session.writers_order.push(rel);
         }
     }
-    session.seen_dirty = false;
 }
 
 /// Persist `<key>.seen.json` atomically when `session.seen_dirty` is set
@@ -225,4 +207,57 @@ pub fn remove(state_path: &Path, sync_parent: bool) -> Result<(), String> {
         let _ = fsutil::sync_dir(parent);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::state::DirState;
+    use serde_json::json;
+
+    #[test]
+    fn reload_and_new_session_replace_file_context_and_preserve_their_save_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut state = DirState::fresh("/w");
+        state.note_seen("a", "head", &["old".into()]);
+        state.wrote("a", &["old".into()]);
+        let session = &mut state.session;
+        let file = json!({
+            "session_gen": session.session_gen,
+            "origins": [{"id":"source","local":true,"paths":{"new":"Added"}}],
+            "heads": ["base"], "seen": {"b":[["new",0]]},
+            "agents": ["b"], "writers": [["new",0]]
+        });
+        fs::write(sidecar_path(&path), serde_json::to_vec(&file).unwrap()).unwrap();
+        assert!(!load(&path, session).unwrap());
+        assert!(session.has_origins && session.origins.len() == 1);
+        assert_eq!(session.seen.len(), 1);
+        assert_eq!(session.seen["b"]["new"], "base");
+        assert_eq!(session.seen_order.len(), 1);
+        assert_eq!(session.seen_order["b"], ["new"]);
+        assert_eq!(session.writers.len(), 1);
+        assert_eq!(session.writers["new"], "b");
+        assert_eq!(session.writers_order, ["new"]);
+        assert!(!session.seen_dirty);
+
+        let mut missing = session.clone();
+        assert!(!load(&dir.path().join("absent.json"), &mut missing).unwrap());
+        assert!(!missing.seen_dirty);
+        let mut stale = session.clone();
+        stale.session_gen += 1;
+        assert!(!load(&path, &mut stale).unwrap());
+        assert!(stale.seen_dirty);
+        let mut corrupt = session.clone();
+        fs::write(sidecar_path(&path), b"{").unwrap();
+        assert!(load(&path, &mut corrupt).unwrap());
+        assert!(corrupt.seen_dirty);
+        session.reset_session_generation();
+        assert!(session.seen_dirty);
+        for cleared in [&missing, &stale, &corrupt, &*session] {
+            assert!(!cleared.has_origins && cleared.origins.is_empty());
+            assert!(cleared.seen.is_empty() && cleared.seen_order.is_empty());
+            assert!(cleared.writers.is_empty() && cleared.writers_order.is_empty());
+        }
+    }
 }

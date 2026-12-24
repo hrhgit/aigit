@@ -34,6 +34,21 @@ impl ManagedChild {
         }
     }
 
+    /// 只用于等待这个子进程独自负责的结果。先看退出状态再查结果，避免漏掉退出前的最后一次写入。
+    pub fn wait_for_result(&mut self, what: &str, mut ready: impl FnMut() -> bool) {
+        let child = self.child.as_mut().expect("managed child already waited");
+        crate::common::wait_for(what, || {
+            let exit = child.try_wait().unwrap();
+            if ready() {
+                return true;
+            }
+            if let Some(status) = exit {
+                panic!("等待 {what} 时子进程已退出（pid={}，{status}）", child.id());
+            }
+            false
+        });
+    }
+
     /// 限时等待子进程结束并收集输出；超时则强杀整棵进程树并 panic 报出卡在哪。
     pub fn wait_output(mut self, what: &str, limit: Duration) -> Output {
         let mut child = self.child.take().expect("managed child already waited");

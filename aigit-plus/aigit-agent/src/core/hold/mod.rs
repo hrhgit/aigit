@@ -206,6 +206,18 @@ pub fn has_open_task(state: &DirState, at: u64) -> bool {
         .any(|h| !is_visitor_agent(&h.agent) && h.is_open_task(at))
 }
 
+/// Compare the live holds at the same instant on both sides of a local event.
+/// Visitor events update their holds without triggering local landing.
+pub(super) fn released_last_task(
+    state: &mut DirState,
+    at: u64,
+    update: impl FnOnce(&mut DirState),
+) -> bool {
+    let held = has_open_task(state, at);
+    update(state);
+    held && !has_open_task(state, at)
+}
+
 /// Whether `actor` or any of its local descendants holds a live confirmed
 /// background hold or a live retained async-capable foreground hold
 /// (`may_promote_async` with reliable identity).

@@ -18,6 +18,7 @@ members = [
     "aigit-plus/aigit-platform",
     "aigit-plus/aigit-plugin-kit",
     "aigit-plus/aigit-readfs",
+    "aigit-plus/aigit-review",
     "aigit-plus/aigit-setup",
     "aigit-plus/aigit-test",
     "aigit-plus/aigit-web",

@@ -261,13 +261,10 @@ fn check_after_install_skip(repo: &Repo, cfg: &Config, after_install: bool) -> (
     let Ok(Some(st)) = State::read(&repo.state_path()) else {
         return (false, None);
     };
-    let ok_last = st
-        .last_round_for(remote)
-        .is_some_and(|lr| lr.ok && lr.peer_errors.is_empty());
     let Some(fp) = st.fingerprint.as_ref().filter(|fp| fp.remote == remote) else {
         return (false, None);
     };
-    if ok_last && !st.push_deferred {
+    if st.last_round_complete(remote) {
         (true, Some(fp.last_event))
     } else {
         (false, None)

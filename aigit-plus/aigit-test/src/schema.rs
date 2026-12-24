@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// `state.db` format version stored in `meta['format']`.
 /// Existing databases must also match the schema fingerprint exactly.
-pub const FORMAT: &str = "2";
+pub const FORMAT: &str = "3";
 
 /// Max time to retry `SQLITE_BUSY` / `SQLITE_LOCKED` during concurrent WAL switch or init.
 const INIT_BUSY_WAIT: Duration = Duration::from_secs(30);
@@ -143,6 +143,20 @@ CREATE TABLE IF NOT EXISTS pending_tells (
     payload TEXT,
     PRIMARY KEY (target_dir, tell_key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS run_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    block_key TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    merged INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    cpu_user_ms INTEGER,
+    cpu_sys_ms INTEGER,
+    tested_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_history_time ON run_history(tested_at);
+CREATE INDEX IF NOT EXISTS run_history_block ON run_history(block_key, tested_at);
 ";
 
 /// Stable 31-bit fingerprint of `SCHEMA` stored in `PRAGMA user_version`.

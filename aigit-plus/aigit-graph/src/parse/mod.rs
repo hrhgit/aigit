@@ -40,24 +40,36 @@ pub fn parse_bytes(lang: Lang, bytes: &[u8]) -> FileAnalysis {
 
 /// 复用同一个 `Parser` 解析一份源码字节（适合批量解析）。
 pub fn parse_with_parser(parser: &mut Parser, lang: Lang, bytes: &[u8]) -> FileAnalysis {
+    match parse_with_tree(parser, lang, bytes) {
+        Ok((_, analysis)) => analysis,
+        Err(reason) => FileAnalysis::unknown(reason),
+    }
+}
+
+/// 一次解析同时取得语法树和引用信息，供需要继续分析函数体的调用方复用。
+pub fn parse_with_tree(
+    parser: &mut Parser,
+    lang: Lang,
+    bytes: &[u8],
+) -> Result<(tree_sitter::Tree, FileAnalysis), UnknownReason> {
     if bytes.contains(&0) {
-        return FileAnalysis::unknown(UnknownReason::Binary);
+        return Err(UnknownReason::Binary);
     }
     let Ok(src) = std::str::from_utf8(bytes) else {
-        return FileAnalysis::unknown(UnknownReason::Binary);
+        return Err(UnknownReason::Binary);
     };
     if parser.set_language(&ts_language(lang)).is_err() {
-        return FileAnalysis::unknown(UnknownReason::ParseError);
+        return Err(UnknownReason::ParseError);
     }
     let Some(tree) = parser.parse(src, None) else {
-        return FileAnalysis::unknown(UnknownReason::ParseError);
+        return Err(UnknownReason::ParseError);
     };
 
     let root = tree.root_node();
     let non_ws = count_non_ws(src);
     let errs = collect_error_stats(root, src);
     if is_too_broken(root, &errs, non_ws) {
-        return FileAnalysis::unknown(UnknownReason::ParseError);
+        return Err(UnknownReason::ParseError);
     }
 
     let mut collector = Collector::default();
@@ -74,15 +86,18 @@ pub fn parse_with_parser(parser: &mut Parser, lang: Lang, bytes: &[u8]) -> FileA
         && refs.is_empty()
         && non_ws > 0
     {
-        return FileAnalysis::unknown(UnknownReason::ParseError);
+        return Err(UnknownReason::ParseError);
     }
 
-    FileAnalysis {
-        status: FileStatus::Ok,
-        reason: None,
-        defs,
-        refs,
-    }
+    Ok((
+        tree,
+        FileAnalysis {
+            status: FileStatus::Ok,
+            reason: None,
+            defs,
+            refs,
+        },
+    ))
 }
 
 fn ts_language(lang: Lang) -> Language {

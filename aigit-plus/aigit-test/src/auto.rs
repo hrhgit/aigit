@@ -89,6 +89,20 @@ pub enum RefreshUpdate {
     Increment(u64),
 }
 
+/// A recorded empty read set is still evidence. Only load the paths when
+/// there is no timestamp, borrowing the bisect cache or reading the DB once.
+pub(crate) fn block_is_cold<R: std::borrow::Borrow<Touched>>(
+    block: Option<&BlockRecord>,
+    load: impl FnOnce() -> Result<R>,
+) -> Result<bool> {
+    if block.is_some_and(|b| b.read_set_at.is_some()) {
+        return Ok(false);
+    }
+    let reads = load()?;
+    let reads = reads.borrow();
+    Ok(reads.seen.is_empty() && reads.missing.is_empty())
+}
+
 /// True when any configured named block has never recorded a passing read set.
 pub fn is_cold_start(
     db: &StateDb,
@@ -97,11 +111,7 @@ pub fn is_cold_start(
 ) -> Result<bool> {
     for name in config.blocks.keys() {
         let key = block_key(name);
-        if existing.get(&key).is_some_and(|b| b.read_set_at.is_some()) {
-            continue;
-        }
-        let reads = db.reads(&key)?;
-        if reads.seen.is_empty() && reads.missing.is_empty() {
+        if block_is_cold(existing.get(&key), || db.reads(&key))? {
             return Ok(true);
         }
     }
@@ -307,6 +317,9 @@ fn has_unknown_changed(
         None => None,
     };
     for path in changed {
+        if ctx.config.is_ignored_only(path) {
+            continue;
+        }
         let in_after = after_g.file(path);
         let in_before = before_g.as_ref().and_then(|g| g.file(path));
         if in_after.is_some_and(|f| f.is_unknown())
@@ -332,4 +345,30 @@ fn block_graph_seeds(
             glob::matches_any(paths, p) || reads.seen.contains(p) || reads.missing.contains(p)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_empty_reads_and_missing_files_are_not_cold() {
+        let block = BlockRecord {
+            read_set_at: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            !block_is_cold(Some(&block), || -> Result<Touched> {
+                panic!("a timestamp alone proves the read set was recorded")
+            })
+            .unwrap()
+        );
+        let mut reads = Touched::default();
+        assert!(block_is_cold(None, || Ok(&reads)).unwrap());
+        reads.missing.insert("optional.rs".into());
+        assert!(!block_is_cold(None, || Ok(&reads)).unwrap());
+        reads.missing.clear();
+        reads.seen.insert("lib.rs".into());
+        assert!(!block_is_cold(Some(&BlockRecord::default()), || Ok(reads)).unwrap());
+    }
 }

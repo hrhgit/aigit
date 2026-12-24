@@ -1,6 +1,7 @@
 //! `aigit-multi` 集成测试共用帮手：临时裸远端、多台隔离机器、警报查询、`GIT_TRACE2` 统计。
 #![allow(dead_code, unused_imports)]
 
+mod checkpoint;
 mod machine;
 mod procs;
 
@@ -17,6 +18,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const MULTI: &str = env!("CARGO_BIN_EXE_aigit-multi");
@@ -25,6 +27,16 @@ static CLUSTER_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 pub fn aigit_bin() -> &'static Path {
     aigit_plugin_kit::testing::aigit_bin(MULTI)
+}
+
+/// 每个测试进程对配套程序只查一次源码。显式要求重编时仍交给 build_bin 判断。
+pub fn plugin_bin(cache: &OnceLock<PathBuf>, package: &str, bin: &str) -> PathBuf {
+    let build = || aigit_plugin_kit::testing::build_bin(Path::new(MULTI), package, bin);
+    if std::env::var_os("AIGIT_TEST_REBUILD").is_some() {
+        build()
+    } else {
+        cache.get_or_init(build).clone()
+    }
 }
 
 /// 一套多机试验场：一个临时裸远端 + 若干台各自独立 `aigit init` 的机器（从同一种子克隆）。
@@ -89,27 +101,13 @@ impl Cluster {
     }
 
     fn make_machine(seed: &Path, remote: &Path, tag: &str, name: &str) -> Machine {
-        let mut inner = TestRepo::new("aigit-multi-m", &format!("{tag}-{name}"), MULTI);
+        let mut inner = TestRepo::from_seed("aigit-multi-m", &format!("{tag}-{name}"), MULTI, seed);
         inner.link_bin(MULTI, "aigit-multi");
-        let versions = aigit_plugin_kit::testing::build_bin(
-            Path::new(MULTI),
-            "aigit-versions",
-            "aigit-versions",
-        );
+        static VERSIONS: OnceLock<PathBuf> = OnceLock::new();
+        let versions = plugin_bin(&VERSIONS, "aigit-versions", "aigit-versions");
         inner.link_bin(versions, "aigit-versions");
         inner.add_extra_lock(inner.data_dir().join("multi").join("daemon.lock"));
         inner.add_extra_lock(inner.data_dir().join("multi").join("round.lock"));
-        fs::remove_dir_all(&inner.repo).unwrap();
-        let out = inner.git_try(
-            &inner.root,
-            &[
-                "clone",
-                "-q",
-                seed.to_str().unwrap(),
-                inner.repo.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(out.code, 0, "clone seed: {} {}", out.out, out.err);
         inner.git(
             &inner.repo,
             &["remote", "set-url", "origin", remote.to_str().unwrap()],
@@ -219,16 +217,9 @@ impl Cluster {
         locks
     }
 
-    /// 显式停掉全部机器的常驻同步程序并断言无残留进程。
-    pub fn stop_and_assert_clean(&self) {
-        let roots = self.all_roots();
-        let locks = self.all_multi_locks();
-        procs::stop_cluster_daemons(&self.machines, &roots, &locks);
-        let residual = procs::residual_cluster_processes(&roots, &locks);
-        assert!(
-            residual.is_empty(),
-            "试验场仍有残留进程或未释放锁：{residual:?}"
-        );
+    /// 提前结束试验场。停机和残留断言都由 Drop 执行一次。
+    pub fn stop_and_assert_clean(self) {
+        drop(self);
     }
 }
 
@@ -238,15 +229,15 @@ impl Drop for Cluster {
         let locks = self.all_multi_locks();
         procs::stop_cluster_daemons(&self.machines, &roots, &locks);
         let residual = procs::residual_cluster_processes(&roots, &locks);
-        self.machines.clear();
-        if std::env::var_os("AIGIT_TEST_KEEP").is_none() && !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.root);
-        }
         if !std::thread::panicking() {
             assert!(
                 residual.is_empty(),
                 "测试结束仍有残留进程或未释放锁：{residual:?}"
             );
+        }
+        self.machines.clear();
+        if std::env::var_os("AIGIT_TEST_KEEP").is_none() && !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 }

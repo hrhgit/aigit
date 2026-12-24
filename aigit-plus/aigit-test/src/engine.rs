@@ -5,7 +5,7 @@
 
 use crate::Result;
 use crate::auto;
-use crate::bisect::{EvalCtx, ReadsOutcome};
+use crate::bisect::{EvalCtx, EvalResult, ReadsOutcome};
 use crate::config::{Config, TestUnit};
 use crate::coverage;
 use crate::deliver;
@@ -263,21 +263,17 @@ fn run_units(
     cold_start: bool,
 ) -> Result<RoundPlan> {
     let mut round = RoundPlan::default();
-    for unit in units.iter() {
-        eval_unit(ctx, ev, base, unit, &mut round)?;
-    }
+    crate::merge::run_batch(ctx, ev, base, units, &mut round)?;
     if round.full_cmd_passed && !base.suite_only {
         let extra = ev.after_suite_pass(ctx.config, &base.existing, units, cold_start);
-        for unit in &extra {
-            eval_unit(ctx, ev, base, unit, &mut round)?;
-        }
+        crate::merge::run_batch(ctx, ev, base, &extra, &mut round)?;
         units.extend(extra);
     }
     Ok(round)
 }
 
 /// Evaluate one unit and stage its record, reads, report and delivery.
-fn eval_unit(
+pub(crate) fn eval_unit(
     ctx: &mut EvalCtx<'_>,
     ev: &Evidence,
     base: &RoundBase,
@@ -286,6 +282,19 @@ fn eval_unit(
 ) -> Result<()> {
     let is_recheck = ev.rechecks.contains(&unit.key);
     let eval = ctx.eval_checked(unit, &base.main, "testing", true, is_recheck)?;
+    settle_eval(ctx, ev, base, unit, eval, is_recheck, round)
+}
+
+/// Stage the result of an evaluated (or merged-passing) unit into `round`.
+pub(crate) fn settle_eval(
+    ctx: &mut EvalCtx<'_>,
+    ev: &Evidence,
+    base: &RoundBase,
+    unit: &TestUnit,
+    eval: EvalResult,
+    is_recheck: bool,
+    round: &mut RoundPlan,
+) -> Result<()> {
     let mut prev = base
         .existing
         .get(&unit.key)

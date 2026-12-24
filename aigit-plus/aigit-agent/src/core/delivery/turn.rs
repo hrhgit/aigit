@@ -6,8 +6,7 @@ use super::note::{is_session_self, recipient_of};
 use super::premise::Wait;
 use super::receipt::{Carry, Ticket};
 use super::select;
-use crate::contract::{HookEvent, Reply};
-use crate::core::landing;
+use crate::contract::{HookEvent, Reply, ReplyCapabilities};
 use crate::core::run::now;
 use crate::core::state::DirState;
 
@@ -32,6 +31,11 @@ fn finish_handover(
     state.tidy();
 }
 
+/// A turn can only be extended once, on a host that can carry Continue.
+pub(in crate::core) fn can_hand_over(event: &HookEvent, replies: ReplyCapabilities) -> bool {
+    !event.turn_end.as_ref().is_some_and(|t| t.continued) && replies.continue_turn
+}
+
 /// At the end of a turn: hand over, as one request to go on, the notes `mine`
 /// picks that were never said, except those waiting for their teller to confirm
 /// them (`premise.rs`). Not when the turn was itself kept going, or the host
@@ -43,20 +47,16 @@ pub(in crate::core) fn hand_over<'t>(
     mine: impl Fn(&super::note::Note) -> bool,
     wait: Wait,
 ) -> Reply {
-    if event.turn_end.as_ref().is_some_and(|t| t.continued) {
+    let carry = carry.into();
+    if !can_hand_over(event, carry.replies) {
         return Reply::Nothing;
     }
     let at = now();
     let Some((picked, reason)) = select::pick_handover(state, mine, wait, at, false) else {
         return Reply::Nothing;
     };
-    let reply = Reply::Continue { reason };
-    let carry: Carry = carry.into();
-    if !carry.replies.allows(&reply) {
-        return Reply::Nothing;
-    }
     finish_handover(state, &picked, carry.ticket, event, at);
-    reply
+    Reply::Continue { reason }
 }
 
 /// When `TurnEnd` could not deliver an unfinished todo (e.g. `dsh turn/end`,
@@ -70,13 +70,9 @@ pub(in crate::core) fn mark_due_next_turn(
     if background {
         return;
     }
-    for i in 0..state.inbox.notes.len() {
-        let mark = {
-            let w = &state.inbox.notes[i];
-            w.todo && !w.finished() && !landing::is_suppressed_by_main_conflict(state, w) && mine(w)
-        };
-        if mark {
-            state.inbox.notes[i].due_next_turn = true;
+    for w in &mut state.inbox.notes {
+        if w.is_active_todo(&state.repo) && mine(w) {
+            w.due_next_turn = true;
         }
     }
 }

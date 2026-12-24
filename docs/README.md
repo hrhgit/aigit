@@ -42,6 +42,7 @@
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
 | `kernel-interface/` | 内核接口清单：总表与配置在 `README.md`，读请求、写请求、事件、错码各一篇 |
+| `data-compatibility.md` | 插件数据跨版本兼容草案：基础内容、附加内容与适用边界 |
 | `multi-machine.md` | 多机使用的本机接口、侧边落地与本机目录归属 |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |

@@ -56,7 +56,7 @@ fn is_clean_at_main(place: &Place, snap: &Snapshot) -> bool {
 
 /// Probe `place` and `snap` for positive evidence that `publish-failed` is settled.
 /// Call only when a `publish-failed` note exists so healthy directories incur zero cost.
-pub(super) fn probe_publish_settled(place: &Place, snap: &Snapshot) -> bool {
+fn probe_publish_settled(place: &Place, snap: &Snapshot) -> bool {
     let git_busy = place.git_busy();
     if git_busy || snap.missed_landing.is_some() {
         return false;
@@ -87,6 +87,15 @@ pub(in crate::core) fn is_stale_publish_failed(note: &Note, publish_settled: boo
     publish_settled && note.from == CORE && note.key == PUBLISH_FAILED
 }
 
+/// Wake preparation can run this probe before taking the directory lock.
+pub(super) fn should_withdraw_publish_failed(
+    state: &DirState,
+    place: &Place,
+    snap: &Snapshot,
+) -> bool {
+    state.has_publish_failed() && probe_publish_settled(place, snap)
+}
+
 /// Withdraw `PUBLISH_FAILED` only when [`probe_publish_settled`] finds positive
 /// evidence that the directory's content is already recorded (X27/X28).
 pub(in crate::core) fn maybe_withdraw_publish_failed(
@@ -94,7 +103,7 @@ pub(in crate::core) fn maybe_withdraw_publish_failed(
     place: &Place,
     snap: &Snapshot,
 ) {
-    if state.has_publish_failed() && probe_publish_settled(place, snap) {
+    if should_withdraw_publish_failed(state, place, snap) {
         state.withdraw(CORE, PUBLISH_FAILED);
     }
 }
@@ -128,10 +137,7 @@ pub(in crate::core) fn refresh(
     landing::settle(state, place, &view, SettleAt::MidTurn);
     if snap.has_queue_alarms {
         landing::sync_queue_alarms(state, place, snap);
-    } else if let Some(entry) = snap
-        .last_entry
-        .as_ref()
-        .filter(|e| e.kind == "land" && e.is_active())
+    } else if let Some(entry) = snap.last_entry.as_ref().filter(|e| e.is_active_landing())
         && state
             .find(CORE, &landing::queue_alarm_key(entry.entry))
             .is_none()

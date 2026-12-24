@@ -207,6 +207,53 @@ impl Machine {
         r.json
     }
 
+    /// 连续的请求共用一个进程。流里单条请求被拒绝时进程仍会成功退出，逐条核对回复。
+    pub fn request_batch(&self, requests: impl IntoIterator<Item = Value>) -> Vec<Value> {
+        let mut input = Vec::new();
+        let mut count = 0;
+        for mut req in requests {
+            if req.get("protocol").is_none() {
+                req["protocol"] = json!(2);
+            }
+            serde_json::to_writer(&mut input, &req).unwrap();
+            input.push(b'\n');
+            count += 1;
+        }
+        let mut cmd = self.inner.command(&self.inner.aigit, self.repo());
+        cmd.args(["request", "--stream"])
+            .env("AIGIT_NO_RUNNER", "1");
+        // 大批发布时双方都可能写满管道，写请求和读回复要同时进行。
+        let out = aigit_plugin_kit::aigit::output_result(&mut cmd, Some(&input)).unwrap();
+        assert_eq!(
+            out.code,
+            0,
+            "{} request --stream: {} {}",
+            self.name,
+            out.text(),
+            out.stderr
+        );
+        let mut replies = Vec::with_capacity(count);
+        for line in std::str::from_utf8(&out.stdout).unwrap().lines() {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                reply["ok"],
+                true,
+                "{} request #{}: {reply}",
+                self.name,
+                replies.len() + 1
+            );
+            replies.push(reply);
+        }
+        assert_eq!(
+            replies.len(),
+            count,
+            "{} request --stream: {}",
+            self.name,
+            out.stderr
+        );
+        replies
+    }
+
     /// 经单次 `aigit request --stream` 批量发布 `count` 个独立改动，返回 `(change_id, commit_oid)` 列表。
     pub fn batch_publish(&self, prefix: &str, count: usize) -> Vec<(String, String)> {
         let git = aigit_plugin_kit::platform::git_program();
@@ -216,7 +263,6 @@ impl Machine {
             .git(self.repo(), &["rev-parse", &format!("{base}^{{tree}}")]);
         let mid = self.machine_id();
         let mut created = Vec::with_capacity(count);
-        let mut reqs = String::new();
         for i in 0..count {
             let cid = format!("{prefix}{i:016x}");
             let cid = cid[..32.min(cid.len())].to_string();
@@ -233,44 +279,22 @@ impl Machine {
             );
             assert_eq!(c.code, 0, "commit-tree {i}: {}", c.err);
             let oid = c.out.trim().to_string();
-            reqs.push_str(
-                &json!({"protocol": 2, "op": "publish", "change": cid, "commit": oid, "dir": null})
-                    .to_string(),
-            );
-            reqs.push('\n');
             created.push((cid, oid));
         }
-        let out = self.inner.aigit_plain(
-            self.repo(),
-            &["request", "--stream"],
-            &[("AIGIT_NO_RUNNER", "1")],
-            Some(reqs.as_bytes()),
+        self.request_batch(
+            created.iter().map(
+                |(cid, oid)| json!({"op": "publish", "change": cid, "commit": oid, "dir": null}),
+            ),
         );
-        assert_eq!(out.code, 0, "batch publish stream: {} {}", out.out, out.err);
-        for line in out.out.lines() {
-            let ans: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(ans["ok"], true, "batch publish line failed: {ans}");
-        }
         created
     }
 
     /// 经单次 `aigit request --stream` 批量关闭给定改动。
     pub fn batch_close(&self, cids: &[String]) {
-        let mut reqs = String::new();
-        for cid in cids {
-            reqs.push_str(
-                &json!({"protocol": 2, "op": "close", "change": cid, "reason": "closed"})
-                    .to_string(),
-            );
-            reqs.push('\n');
-        }
-        let out = self.inner.aigit_plain(
-            self.repo(),
-            &["request", "--stream"],
-            &[("AIGIT_NO_RUNNER", "1")],
-            Some(reqs.as_bytes()),
+        self.request_batch(
+            cids.iter()
+                .map(|cid| json!({"op": "close", "change": cid, "reason": "closed"})),
         );
-        assert_eq!(out.code, 0, "batch close stream: {} {}", out.out, out.err);
     }
 
     pub fn land(&self, wt: &Path) -> Value {

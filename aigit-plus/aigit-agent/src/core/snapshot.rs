@@ -97,6 +97,10 @@ impl QueueEntry {
         matches!(self.state.as_str(), "queued" | "waiting")
     }
 
+    pub(super) fn is_active_landing(&self) -> bool {
+        self.kind == "land" && self.is_active()
+    }
+
     /// Whether this entry was rejected with kernel reason code `"conflict"`.
     pub fn is_conflict(&self) -> bool {
         self.reason_code == "conflict"

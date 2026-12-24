@@ -47,6 +47,19 @@ fn touch_lru(order: &mut Vec<String>, file: &str, force_new: bool) -> bool {
 }
 
 impl DirState {
+    pub(super) fn seen_at_other_head<'a>(
+        &self,
+        agent: &str,
+        head: &str,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        self.session.seen.get(agent).is_some_and(|seen| {
+            paths
+                .into_iter()
+                .any(|path| seen.get(path).is_some_and(|old| old != head))
+        })
+    }
+
     /// Record that `agent` read or wrote `files` while `HEAD` was `head`, so
     /// later catch-ups know which files were already in that agent's context.
     /// Evicts by LRU order (`seen_order`).

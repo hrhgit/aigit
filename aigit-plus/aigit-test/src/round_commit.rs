@@ -138,7 +138,7 @@ pub(crate) fn finalize_round(
     };
     let failing: Vec<&BlockRecord> = final_blocks
         .into_iter()
-        .filter(|b| b.state == "failing" || b.state == "flaky")
+        .filter(|b| b.is_problem())
         .collect();
     for b in &failing {
         if outside(b) {

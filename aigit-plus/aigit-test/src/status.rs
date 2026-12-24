@@ -218,7 +218,7 @@ fn collect_block_items(
         if !config.has_unit_key(&b.block_key) {
             continue;
         }
-        if b.state == "failing" || b.state == "flaky" {
+        if b.is_problem() {
             let culprit = b.culprit_commit.as_ref().map(|c| CulpritInfo {
                 commit: c.clone(),
                 change: b.culprit_change.clone(),

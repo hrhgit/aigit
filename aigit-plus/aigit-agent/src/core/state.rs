@@ -282,6 +282,23 @@ pub struct Session {
 }
 
 impl Session {
+    /// Loading the sidecar is read-only. Callers that edit origins mark it dirty.
+    pub(super) fn replace_origins(&mut self, origins: Vec<super::origin::Origin>) {
+        self.has_origins = !origins.is_empty();
+        self.origins = origins;
+    }
+
+    /// Start a fresh file context before loading a sidecar or switching sessions.
+    /// Mark dirty only if the on-disk copy needs replacement or removal.
+    pub(super) fn reset_file_context(&mut self, origins: Vec<super::origin::Origin>, dirty: bool) {
+        self.replace_origins(origins);
+        self.seen.clear();
+        self.seen_order.clear();
+        self.writers.clear();
+        self.writers_order.clear();
+        self.seen_dirty = dirty;
+    }
+
     /// Identity tag written to the read-log header: the main session id when
     /// present, otherwise `agent:<id>` for a standalone subagent.
     pub fn looklog_tag(&self) -> Option<String> {
@@ -303,13 +320,7 @@ impl Session {
         // Preserve cross-directory visitor holds when the local session resets.
         self.holds
             .retain(|h| super::hold::is_visitor_agent(&h.agent));
-        self.writers.clear();
-        self.origins.clear();
-        self.has_origins = false;
-        self.seen.clear();
-        self.seen_order.clear();
-        self.writers_order.clear();
-        self.seen_dirty = true;
+        self.reset_file_context(Vec::new(), true);
         self.agents.clear();
 
         self.agent_heads.clear();
@@ -430,6 +441,14 @@ pub struct Woken {
     pub why: String,
 }
 
+/// The unlanded alarm applies only when no landing or conflict is pending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RepoWork {
+    Clear,
+    Unlanded,
+    LandingOrConflict,
+}
+
 impl DirState {
     pub fn fresh(dir: &str) -> DirState {
         DirState {
@@ -451,7 +470,17 @@ impl DirState {
     /// Whether the kernel view shows an active in-flight landing request.
     pub fn has_active_landing(view: Option<&LandingView>) -> bool {
         view.and_then(|v| v.last_entry.as_ref())
-            .is_some_and(|e| e.kind == "land" && e.is_active())
+            .is_some_and(|e| e.is_active_landing())
+    }
+
+    pub(super) fn repo_work(&self, view: Option<&LandingView>) -> RepoWork {
+        if self.repo.main_conflict.is_some() || Self::has_active_landing(view) {
+            RepoWork::LandingOrConflict
+        } else if self.has_unlanded_work(view) {
+            RepoWork::Unlanded
+        } else {
+            RepoWork::Clear
+        }
     }
 
     pub fn has_publish_failed(&self) -> bool {
@@ -470,11 +499,7 @@ impl DirState {
         at: u64,
         alarm_after: impl FnOnce() -> u64,
     ) -> bool {
-        if self.has_unlanded_work(view)
-            || Self::has_active_landing(view)
-            || self.repo.main_conflict.is_some()
-            || super::hold::has_open_task(self, at)
-        {
+        if self.repo_work(view) != RepoWork::Clear || super::hold::has_open_task(self, at) {
             return false;
         }
         if self.session.idle.is_idle() {
@@ -516,14 +541,12 @@ impl DirState {
             .inbox
             .notes
             .iter_mut()
-            .filter(|w| w.todo && !w.finished())
+            .filter(|w| w.is_unfinished_todo())
         {
             w.due_next_turn = false;
             w.said = None;
             w.told.clear();
-            w.waking_until = None;
-            w.wake_unconfirmed = false;
-            w.pending = None;
+            w.reset_delivery();
         }
         self.clear_due();
         super::caught_up::withdraw_all(self);

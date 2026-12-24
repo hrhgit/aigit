@@ -37,6 +37,9 @@ pub struct BlockConfig {
     pub cmd: String,
     pub paths: Vec<String>,
     pub report: Vec<String>,
+    /// Optional command prefix (`aigit-test.block.<name>.merge`) shared across blocks
+    /// to combine passing runs into a single command invocation.
+    pub merge: Option<String>,
 }
 
 /// Complete `aigit-test.*` configuration loaded from git config.
@@ -49,6 +52,8 @@ pub struct Config {
     pub report: Vec<String>,
     pub blocks: BTreeMap<String, BlockConfig>,
     pub globals: Vec<String>,
+    /// `aigit-test.ignore`: path globs skipped when unmatched by globals and block paths.
+    pub ignores: Vec<String>,
     pub timeout_secs: u64,
     pub jobs: usize,
     pub dir: PathBuf,
@@ -81,12 +86,22 @@ pub struct TestUnit {
     pub paths: Vec<String>,
     /// JUnit XML report path globs relative to the test checkout directory (empty if unused).
     pub report: Vec<String>,
+    /// Optional `(prefix, args)` for combining compatible blocks into one invocation.
+    pub merge: Option<(String, String)>,
 }
 
 impl BlockConfig {
     /// The block as a unit. When `auto_blocks` is off, a block without paths
     /// depends on everything; when on, its read set & graph define its scope.
     fn unit(&self, whole_tree: bool, auto_blocks: bool) -> TestUnit {
+        let merge = self.merge.as_deref().and_then(|prefix| {
+            self.cmd
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_prefix(|c: char| c.is_ascii_whitespace()))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|args| (prefix.to_string(), args.to_string()))
+        });
         TestUnit {
             key: block_key(&self.name),
             name: self.name.clone(),
@@ -94,6 +109,7 @@ impl BlockConfig {
             whole_tree: whole_tree || (!auto_blocks && self.paths.is_empty()),
             paths: self.paths.clone(),
             report: self.report.clone(),
+            merge,
         }
     }
 }
@@ -124,6 +140,7 @@ impl Config {
             report: Vec::new(),
             blocks: BTreeMap::new(),
             globals: Vec::new(),
+            ignores: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             jobs: platform::default_jobs(),
             dir: repo.state_dir.join("work"),
@@ -137,6 +154,7 @@ impl Config {
         };
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_reports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut block_merges: BTreeMap<String, String> = BTreeMap::new();
         for (key, val) in repo.config_regexp(r"^aigit-test\.")? {
             let val = val.trim();
             if let Some(rest) = key.strip_prefix("aigit-test.block.") {
@@ -146,6 +164,7 @@ impl Config {
                     &mut config.blocks,
                     &mut block_paths,
                     &mut block_reports,
+                    &mut block_merges,
                 )?;
                 continue;
             }
@@ -158,6 +177,7 @@ impl Config {
                 "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
                 "aigit-test.report" if !val.is_empty() => config.report.push(val.to_string()),
                 "aigit-test.global" if !val.is_empty() => config.globals.push(val.to_string()),
+                "aigit-test.ignore" if !val.is_empty() => config.ignores.push(val.to_string()),
                 "aigit-test.timeout" => config.timeout_secs = positive("aigit-test.timeout")?,
                 "aigit-test.jobs" => config.jobs = positive("aigit-test.jobs")? as usize,
                 "aigit-test.dir" if !val.is_empty() => config.dir = repo.repo_root.join(val),
@@ -186,6 +206,7 @@ impl Config {
         }
         attach_block_lists(&mut config.blocks, block_paths, "paths")?;
         attach_block_lists(&mut config.blocks, block_reports, "report")?;
+        attach_block_merges(&mut config.blocks, block_merges)?;
         Ok(config)
     }
 
@@ -229,6 +250,7 @@ impl Config {
             whole_tree: true,
             paths: vec![],
             report: self.report.clone(),
+            merge: None,
         })
     }
 
@@ -324,10 +346,23 @@ impl Config {
                 }
             }
             if !matched {
+                if glob::matches_any(&self.ignores, path) {
+                    continue;
+                }
                 return self.full(true);
             }
         }
         hit.into_values().map(|b| b.unit(false, is_auto)).collect()
+    }
+
+    /// True if `path` is ignored and not explicitly claimed by `globals` or any block's `paths`.
+    pub fn is_ignored_only(&self, path: &str) -> bool {
+        glob::matches_any(&self.ignores, path)
+            && !glob::matches_any(&self.globals, path)
+            && !self
+                .blocks
+                .values()
+                .any(|b| glob::matches_any(&b.paths, path))
     }
 }
 
@@ -337,12 +372,13 @@ fn parse_block_entry(
     blocks: &mut BTreeMap<String, BlockConfig>,
     block_paths: &mut BTreeMap<String, Vec<String>>,
     block_reports: &mut BTreeMap<String, Vec<String>>,
+    block_merges: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let Some((name, raw_field)) = rest.rsplit_once('.') else {
         return Ok(());
     };
     let field = raw_field.to_ascii_lowercase();
-    if !matches!(field.as_str(), "cmd" | "paths" | "report") {
+    if !matches!(field.as_str(), "cmd" | "paths" | "report" | "merge") {
         return Ok(());
     }
     if name.is_empty() {
@@ -361,11 +397,54 @@ fn parse_block_entry(
                     cmd: val,
                     paths: vec![],
                     report: vec![],
+                    merge: None,
                 },
             );
         }
         "paths" => block_paths.entry(name).or_default().push(val),
+        "merge" => {
+            block_merges.insert(name, val);
+        }
         _ => block_reports.entry(name).or_default().push(val),
+    }
+    Ok(())
+}
+
+fn attach_block_merges(
+    blocks: &mut BTreeMap<String, BlockConfig>,
+    merges: BTreeMap<String, String>,
+) -> Result<()> {
+    for (name, prefix) in merges {
+        let Some(block) = blocks.get_mut(&name) else {
+            return err(
+                "config",
+                format!("配置错误：块 {name} 配了 merge，但没有配 aigit-test.block.{name}.cmd"),
+            );
+        };
+        let tail = block
+            .cmd
+            .strip_prefix(prefix.as_str())
+            .and_then(|s| s.strip_prefix(|c: char| c.is_ascii_whitespace()))
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let Some(tail) = tail else {
+            return err(
+                "config",
+                format!(
+                    "配置错误：块 {name} 的 cmd（{:?}）必须以 merge（{prefix:?}）开头并带参数",
+                    block.cmd
+                ),
+            );
+        };
+        if tail.contains([';', '|', '&', '>', '<', '`', '\n', '\r']) || tail.contains("$(") {
+            return err(
+                "config",
+                format!(
+                    "配置错误：块 {name} 的 cmd 参数含 shell 组合符号，不能用于 merge：{tail:?}"
+                ),
+            );
+        }
+        block.merge = Some(prefix);
     }
     Ok(())
 }

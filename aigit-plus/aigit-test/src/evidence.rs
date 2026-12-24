@@ -349,6 +349,7 @@ mod tests {
             cmd: "true".to_string(),
             paths: vec!["a/**".to_string()],
             report: vec![],
+            merge: None,
         };
         Config {
             runner: None,
@@ -358,6 +359,7 @@ mod tests {
             report: vec![],
             blocks: BTreeMap::from([("a".to_string(), block)]),
             globals: vec![],
+            ignores: vec![],
             timeout_secs: 1800,
             jobs: 1,
             dir: "work".into(),

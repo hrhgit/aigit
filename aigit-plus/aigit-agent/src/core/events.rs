@@ -324,9 +324,13 @@ fn update_one(
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs.
     let may_wake = wake::may_wake(&locked.state);
-    let has_todo = locked.state.inbox.notes.iter().any(|w| {
-        w.todo && !w.finished() && !landing::is_suppressed_by_main_conflict(&locked.state, w)
-    }) || locked.state.inbox.wake_dirty;
+    let has_todo = locked.state.inbox.wake_dirty
+        || locked
+            .state
+            .inbox
+            .notes
+            .iter()
+            .any(|w| w.is_active_todo(&locked.state.repo));
     let should_wake = has_todo && may_wake;
     if let Err(e) = locked.save_file_durable() {
         eprintln!("aigit-agent: {dir}: {e}");

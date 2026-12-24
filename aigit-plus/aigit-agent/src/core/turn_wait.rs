@@ -4,13 +4,13 @@
 
 use super::delivery::note::Premise;
 use super::delivery::premise::{Wait, premise_unconfirmed};
+use super::delivery::turn::can_hand_over;
 use super::hook::Call;
 use super::landing;
 use super::place::Place;
 use super::run::now;
 use super::snapshot::{LandingView, Snapshot};
 use super::state::{self, DirState, Locked};
-use crate::contract::Reply;
 use aigit_plugin_kit::platform as kit_platform;
 use serde::Deserialize;
 use std::path::Path;
@@ -323,11 +323,7 @@ pub(super) fn wait_confirmed(
     snap_session: &Option<String>,
     snap_seq: u64,
 ) -> Option<Locked> {
-    let carried = Reply::Continue {
-        reason: String::new(),
-    };
-    let continued = call.event.turn_end.as_ref().is_some_and(|t| t.continued);
-    if continued || !call.replies.allows(&carried) {
+    if !can_hand_over(call.event, call.replies) {
         return Some(locked);
     }
     let until = now().saturating_add(wait.confirm);
@@ -344,7 +340,7 @@ pub(super) fn wait_confirmed(
             .notes
             .iter()
             .filter(|w| {
-                w.todo && !w.finished() && mine(w) && locked.state.is_unconfirmed(w, wait, at)
+                w.is_unfinished_todo() && mine(w) && locked.state.is_unconfirmed(w, wait, at)
             })
             .map(|w| (w.from.clone(), w.key.clone()))
             .collect();

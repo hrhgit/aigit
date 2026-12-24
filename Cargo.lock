@@ -282,6 +282,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-review"
+version = "0.3.0"
+dependencies = [
+ "aigit-graph",
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+ "tree-sitter",
+]
+
+[[package]]
 name = "aigit-server"
 version = "0.3.0"
 dependencies = [

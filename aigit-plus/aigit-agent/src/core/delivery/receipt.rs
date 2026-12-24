@@ -187,6 +187,12 @@ impl Note {
         self.waking_until = None;
     }
 
+    /// A completed note or ended session cannot have an unresolved wake.
+    pub(in crate::core) fn reset_delivery(&mut self) {
+        self.invalidate_inflight();
+        self.wake_unconfirmed = false;
+    }
+
     /// Single delivery-settlement path shared by direct native delivery, merged
     /// peer delivery, confirmed external write receipts and confirmed wakes.
     pub(super) fn apply_delivered_for(
@@ -209,9 +215,7 @@ impl Note {
             }
         }
         self.due.retain(|p| !self.told.contains(p));
-        if self.due.is_empty() {
-            self.set_due_tree(None);
-        }
+        self.clear_unused_due_tree();
         if whole && self.all_explicit_recipients_read() {
             self.finish(at);
         } else {

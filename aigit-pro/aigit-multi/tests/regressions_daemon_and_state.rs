@@ -3,7 +3,7 @@
 mod common;
 use common::{
     Cluster, PausedRun, WAIT_LIMIT, collect_git_trace, has_alarm, spawn_daemon,
-    spawn_daemon_with_log, wait_until,
+    spawn_daemon_with_log,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -136,10 +136,8 @@ fn f14_daemon_all_rejected_does_not_busy_spin() {
 
     let trace_dir = cluster.root.join("trace-f14");
     fs::create_dir_all(&trace_dir).unwrap();
-    let child = spawn_daemon(a, &[("GIT_TRACE2_EVENT", trace_dir.to_str().unwrap())]);
-    wait_until("f14 daemon up", WAIT_LIMIT, || {
-        a.status_json()["running"] == true
-    });
+    let mut child = spawn_daemon(a, &[("GIT_TRACE2_EVENT", trace_dir.to_str().unwrap())]);
+    child.wait_for_result("f14 daemon up", || a.status_json()["running"] == true);
     std::thread::sleep(Duration::from_millis(2200));
 
     // 删掉 remote 让守护进程自行退出并统计全部 git 进程数（原缺陷 1.9s 起 352 个）。
@@ -197,10 +195,8 @@ fn f15_daemon_with_deferred_push_does_not_exit_after_idle_exit() {
         .to_string();
     let v2_ref = format!("refs/aigit/v/{c2}/{v2}");
 
-    let child = spawn_daemon(a, &[]);
-    wait_until("f15 daemon up", WAIT_LIMIT, || {
-        a.status_json()["running"] == true
-    });
+    let mut child = spawn_daemon(a, &[]);
+    child.wait_for_result("f15 daemon up", || a.status_json()["running"] == true);
     // 等到超过 idleExit=2 秒：有欠着的推送，守护进程绝不能退出，直到推上远端才空转退出。
     std::thread::sleep(Duration::from_millis(2500));
     if !cluster.remote_refs().contains_key(&v2_ref) {
@@ -210,7 +206,7 @@ fn f15_daemon_with_deferred_push_does_not_exit_after_idle_exit() {
             "daemon exited early with deferred push"
         );
     }
-    wait_until("f15 deferred push landed on remote", WAIT_LIMIT, || {
+    child.wait_for_result("f15 deferred push landed on remote", || {
         cluster.remote_refs().contains_key(&v2_ref)
     });
     let out = child.wait_output("f15 daemon exit", WAIT_LIMIT);
@@ -240,18 +236,16 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
         .append(true)
         .open(&log_path)
         .unwrap();
-    let child = spawn_daemon_with_log(
+    let mut child = spawn_daemon_with_log(
         a,
         log_file,
         &[("GIT_TRACE2_EVENT", trace_dir.to_str().unwrap())],
     );
-    wait_until("f17 daemon up", WAIT_LIMIT, || {
-        a.status_json()["running"] == true
-    });
+    child.wait_for_result("f17 daemon up", || a.status_json()["running"] == true);
 
     // 运行中把 pollInterval 写坏：留用旧好配置、日志只记一次，不每 100ms 刷屏或狂起 git config。
     a.config("aigit-multi.pollInterval", "not-a-number");
-    wait_until("f17 log records config err", WAIT_LIMIT, || {
+    child.wait_for_result("f17 log records config err", || {
         fs::read_to_string(&log_path)
             .map(|s| s.contains("配置"))
             .unwrap_or(false)
@@ -259,7 +253,7 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
     // 配置写坏期间，用旧配置照常跑出一轮真实同步：state.json 保留独立 config_error，不覆盖成功 last_round。
     let wa = a.connect("wa");
     let vref_bad = publish_file_vref(a, &wa, "during_bad_cfg.txt", "syncs with old cfg\n");
-    wait_until("f17 sync with old cfg", WAIT_LIMIT, || {
+    child.wait_for_result("f17 sync with old cfg", || {
         cluster.remote_refs().contains_key(&vref_bad)
     });
     std::thread::sleep(Duration::from_millis(600));
@@ -283,11 +277,11 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
 
     // 修好配置并发布改动，守护进程自动清除 config_error 并同步上远端。
     a.config("aigit-multi.pollInterval", "1");
-    wait_until("f17 config_error cleared", WAIT_LIMIT, || {
+    child.wait_for_result("f17 config_error cleared", || {
         read_state_json(a).is_some_and(|v| v.get("config_error").is_none_or(Value::is_null))
     });
     let vref = publish_file_vref(a, &wa, "ok.txt", "recovered\n");
-    wait_until("f17 recovered sync", WAIT_LIMIT, || {
+    child.wait_for_result("f17 recovered sync", || {
         cluster.remote_refs().contains_key(&vref)
     });
 

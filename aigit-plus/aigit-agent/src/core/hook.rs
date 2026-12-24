@@ -151,16 +151,9 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         }
         Moment::TaskUpdate { task_id, state } => {
             let agent = agent_of(call.event);
-            let held_before = hold::has_open_task(&locked.state, at);
-            hold::on_task_update(
-                &mut locked.state,
-                &call.place,
-                &agent,
-                task_id.as_deref(),
-                *state,
-                at,
-            );
-            let freed = held_before && !hold::has_open_task(&locked.state, at);
+            let freed = hold::released_last_task(&mut locked.state, at, |dir| {
+                hold::on_task_update(dir, &call.place, &agent, task_id.as_deref(), *state, at);
+            });
             if freed && landing::has_deferred_on_task_free(&locked.state) {
                 if let Err(e) = locked.ensure_seen_loaded() {
                     eprintln!("aigit-agent: {e}");

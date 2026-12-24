@@ -1,0 +1,21 @@
+# 958b6feb 综合分前 20 对。左函数	右函数	结论	判断依据与建议
+session/deferred.rs:38:matches	session/mod.rs:124:owns_visit	误报	跨目录归属要有活跃来源，解锁复核允许首次绑定，语义不同。
+caught_up.rs:329:clear_read_ranges	delivery/note.rs:420:prune_missing_paths	命中	两处在文件集合改变后筛掉已告知路径，仅当还有剩余时重建同一段文案。
+session/deferred.rs:128:needs_deferred_lineage	session/mod.rs:303:register_subagent	误报	一个决定是否查找父子关系，另一个合并已知信息和查询结果，允许无编号等不同情况。
+delivery/note.rs:420:prune_missing_paths	delivery/receipt.rs:227:mark_said	误报	删除失效路径与建立送达回执对相同字段的操作不同。
+agents.rs:247:close_session	state.rs:506:switch_session	命中	结束与切换会话都清除旧回执、叫醒期限和未确认标记。仅可共用失效动作，适用对象各自保留。
+origin.rs:35:apply	seen_store.rs:99:apply_sidecar	命中	替换来源集合后两处都重算 has_origins。可共用赋值与重算，保留载入和修改时不同的脏标记。
+status.rs:256:undelivered	turn.rs:394:finalize_turn_state	命中	列表与回合结束都自行拼出未完成且未受主干冲突压制。可复用已有的 is_active。
+session/deferred.rs:38:matches	session/mod.rs:154:assess_ownership	误报	接收入站事件与解锁后复核快照分别考虑宿主切换和版本失效。
+turn_wait.rs:21:turn_is_fresh	wake.rs:367:record_wake_outcome	误报	等待结束检查序号是否仍有效，叫醒回执只用序号决定是否更新空闲状态。
+state.rs:467:is_idle_without_work	status.rs:197:fetch_kernel_views	误报	休眠判断和是否值得读内核的预判不同，预判特意少查一些条件。
+landing/request.rs:313:receipt	snapshot.rs:377:from	误报	回执核对这次请求，状态解析读取当前快照，已共用 QueueEntry 的构造。
+hook_after.rs:196:resolve_after_tool_snapshot	hook_before.rs:154:needs_snapshot	命中	写前与读后都依据此前看过的文件版本是否落后于当前版本决定刷新。只共享版本比较，缺少当前版本时行为不同。
+events.rs:282:update_one	turn.rs:394:finalize_turn_state	命中	事件叫醒与回合空闲判断都自行组合有效待办，回合还要核对收件人。
+status.rs:197:fetch_kernel_views	turn_wait.rs:270:probe_watched_items	误报	一个决定何时读取内核，另一个在等待期间只查指定提醒。
+session/deferred.rs:38:matches	session/mod.rs:72:is_late_after_end	误报	重新加锁后检查身份与拒绝结束后的迟到事件目标不同。
+delivery/note.rs:420:prune_missing_paths	delivery/receipt.rs:192:apply_delivered_for	命中	清理路径和确认已送后都要在 due 清空时清掉对应版本。可共用删除后的收尾。
+state.rs:506:switch_session	turn.rs:394:finalize_turn_state	误报	会话重开重置旧待办，回合结束决定是否空闲。共用未完成待办的部分已被更具体的组覆盖，单独这对不足以统一行为。
+landing/decide.rs:236:already_handled	landing/outcome.rs:132:active_rejection	误报	已经处理包括已落地和已取消，当前拒绝则要排除已落地和已解决的冲突。
+agents.rs:247:close_session	hook.rs:267:has_due_landing_failure	误报	会话关闭保留提醒和主流程决定要不要刷新没有相同决策。
+agents.rs:247:close_session	delivery/note.rs:413:prunes_missing_paths	误报	关闭会话和删除失效路径都区别对待撤回提醒，具体保留条件不同。

@@ -13,7 +13,7 @@ use crate::core::delivery::note::{CORE, Note};
 use crate::core::place::Place;
 use crate::core::reverted;
 use crate::core::snapshot::{LandingView, QueueAlarm, QueueEntry, Snapshot};
-use crate::core::state::DirState;
+use crate::core::state::{DirState, RepoTrack};
 use crate::core::texts;
 use aigit_plugin_kit::git as kit_git;
 use serde_json::Value;
@@ -45,8 +45,8 @@ fn is_land_env_key(key: &str) -> bool {
     key.starts_with(LAND_ENV_PREFIX)
 }
 
-pub(super) fn is_landing_failure_key(key: &str) -> bool {
-    is_land_failed_key(key) || is_land_env_key(key)
+pub(super) fn is_landing_failure(note: &Note) -> bool {
+    note.from == CORE && (is_land_failed_key(&note.key) || is_land_env_key(&note.key))
 }
 
 /// Where [`settle`] is called: only a boundary (clean commit tool call,
@@ -104,10 +104,7 @@ pub(in crate::core) fn withdraw_conflict_land_failed(state: &mut DirState) {
 
 /// Remove every `land-failed*` and `land-env*` note held for this directory.
 pub(super) fn withdraw_landing_notes(state: &mut DirState) {
-    state
-        .inbox
-        .notes
-        .retain(|w| !(w.from == CORE && is_landing_failure_key(&w.key)));
+    state.inbox.notes.retain(|w| !is_landing_failure(w));
 }
 
 /// Remove every `land-env*` note (used after a boundary prints the stderr notice).
@@ -156,22 +153,22 @@ pub(in crate::core) fn active_env_fault(view: &LandingView) -> Option<&QueueEntr
 }
 
 /// Whether `note` is a core `land-failed:*` todo caused by a main conflict.
-pub(in crate::core) fn is_conflict_land_failed(note: &Note) -> bool {
+fn is_conflict_land_failed(note: &Note) -> bool {
     note.from == CORE && is_land_failed_key(&note.key) && note.conflict_rejection
 }
 
 /// Whether `note` is a conflict-rejected `land-failed:*` todo suppressed while
 /// a main conflict is active (the `main-conflict` / `main-conflict-again` todo
 /// already gives the single `aigit merge` + `aigit sync` instruction).
-pub(in crate::core) fn is_suppressed_by_main_conflict(state: &DirState, note: &Note) -> bool {
-    state.repo.main_conflict.is_some() && is_conflict_land_failed(note)
+pub(in crate::core) fn is_suppressed_by_main_conflict(repo: &RepoTrack, note: &Note) -> bool {
+    repo.main_conflict.is_some() && is_conflict_land_failed(note)
 }
 
 /// Whether `note` is a core landing-failure note (`land-failed:*`/`land-env:*`)
 /// that is no longer active against the live kernel `view` (newer version
 /// published, change landed/closed, or superseded by a newer entry).
 pub(in crate::core) fn is_stale_landing_note(note: &Note, view: Option<&LandingView>) -> bool {
-    if note.from != CORE || !is_landing_failure_key(&note.key) {
+    if !is_landing_failure(note) {
         return false;
     }
     let Some(view) = view else {
@@ -330,7 +327,7 @@ fn settle_rejection(
     let active_entry = view
         .last_entry
         .as_ref()
-        .filter(|e| e.kind == "land" && e.is_active())
+        .filter(|e| e.is_active_landing())
         .map(|e| e.entry);
     withdraw_stale_queue_alarms(state, active_entry);
 
@@ -439,7 +436,7 @@ fn retain_only_landing_key(state: &mut DirState, keep_key: &str) {
     state
         .inbox
         .notes
-        .retain(|w| !(w.from == CORE && is_landing_failure_key(&w.key) && w.key != keep_key));
+        .retain(|w| !is_landing_failure(w) || w.key == keep_key);
 }
 
 fn withdraw_stale_queue_alarms(state: &mut DirState, active_entry: Option<i64>) {

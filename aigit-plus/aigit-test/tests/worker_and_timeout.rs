@@ -295,7 +295,7 @@ fn mismatched_state_db_format_errors_without_overwriting() {
     assert!(!state_dir.join("state.db.bad").exists());
     assert_eq!(fs::read(&db_path).unwrap(), before);
 
-    // Deleting state.db lets aigit-test rebuild cleanly at format 2.
+    // Deleting state.db lets aigit-test rebuild cleanly at format 3.
     fs::remove_file(&db_path).unwrap();
     let r = lab.test_run(false);
     assert_eq!(r["passed"], true, "{r}");

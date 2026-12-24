@@ -310,7 +310,7 @@ fn format_and_merge_rules_alarms_appear_in_status() {
 #[test]
 fn crash_between_every_step_recovers_identically() {
     // 覆盖 ask / fetch(step2) / push:1(加版本) / push:2(换现状单) / push:3(删旧版) / fetch(theirs)。
-    for point in [
+    let points = [
         "ask:1=kill_before",
         "ask:1=kill_after",
         "fetch:1=kill_before",
@@ -323,85 +323,101 @@ fn crash_between_every_step_recovers_identically() {
         "push:3=kill_after",
         "fetch:2=kill_before",
         "fetch:2=kill_after",
-    ] {
-        let cluster = Cluster::new("kill-step", &["alpha", "beta"]);
-        let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
-        a.install_origin();
-        b.install_origin();
+    ];
+    Cluster::replay_cases(
+        "kill-step",
+        &["alpha", "beta"],
+        points,
+        prepare_faults,
+        check_recovery,
+    );
+}
 
-        let wa = a.connect("wa");
-        let wb = b.connect("wb");
-        a.write(&wa, "a.txt", "alpha v1\n");
-        let pa = a.publish(&wa);
-        let ca = pa["status"]["change"]["id"].as_str().unwrap().to_string();
-        let va = pa["status"]["version"]["commit"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        a.run_once_ok();
+struct ExpectedRefs {
+    present: [String; 3],
+    removed: String,
+}
 
-        // 乙先推一版 v_old，再改 v_new，确保本轮同时有加版本(push:1)、换单(push:2)、删旧版(push:3)。
-        b.write(&wb, "b.txt", "beta v0\n");
-        let pb0 = b.publish(&wb);
-        let cb = pb0["status"]["change"]["id"].as_str().unwrap().to_string();
-        let vb0 = pb0["status"]["version"]["commit"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        b.run_once_ok();
+fn prepare_faults(cluster: &Cluster) -> ExpectedRefs {
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
 
-        // 甲推一个新改动让乙的 fetch:1 与 fetch:2 也都有活干。
-        let wa2 = a.connect("wa2");
-        a.write(&wa2, "a2.txt", "alpha2\n");
-        let pa2 = a.publish(&wa2);
-        let ca2 = pa2["status"]["change"]["id"].as_str().unwrap().to_string();
-        let va2 = pa2["status"]["version"]["commit"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        a.run_once_ok();
+    let wa = a.connect("wa");
+    let wb = b.connect("wb");
+    a.write(&wa, "a.txt", "alpha v1\n");
+    let pa = a.publish(&wa);
+    let ca = pa["status"]["change"]["id"].as_str().unwrap().to_string();
+    let va = pa["status"]["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.run_once_ok();
 
-        b.write(&wb, "b.txt", "beta v1\n");
-        let vb1 = b.publish(&wb)["status"]["version"]["commit"]
-            .as_str()
-            .unwrap()
-            .to_string();
+    // 乙先推一版 v_old，再改 v_new，确保本轮同时有加版本(push:1)、换单(push:2)、删旧版(push:3)。
+    b.write(&wb, "b.txt", "beta v0\n");
+    let pb0 = b.publish(&wb);
+    let cb = pb0["status"]["change"]["id"].as_str().unwrap().to_string();
+    let vb0 = pb0["status"]["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.run_once_ok();
 
-        let killed = b.multi_env(
-            &["run", "--once", "--json"],
-            &[("AIGIT_TEST_ERRORPOINT", point)],
-        );
-        assert_eq!(
-            killed.code, 86,
-            "point={point}: {} {}",
-            killed.out, killed.err
-        );
+    // 甲推一个新改动让乙的 fetch:1 与 fetch:2 也都有活干。
+    let wa2 = a.connect("wa2");
+    a.write(&wa2, "a2.txt", "alpha2\n");
+    let pa2 = a.publish(&wa2);
+    let ca2 = pa2["status"]["change"]["id"].as_str().unwrap().to_string();
+    let va2 = pa2["status"]["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.run_once_ok();
 
-        // 重跑恢复；删 state.json 顺带触发每日清扫，保证 push:2->3 被杀遗留的 vb0 也被清掉。
-        let _ = fs::remove_file(b.data_dir().join("multi").join("state.json"));
-        b.run_once_ok();
-        a.run_once_ok();
+    b.write(&wb, "b.txt", "beta v1\n");
+    let vb1 = b.publish(&wb)["status"]["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-        let refs = cluster.remote_refs();
-        assert!(
-            refs.contains_key(&format!("refs/aigit/v/{ca}/{va}")),
-            "{point}"
-        );
-        assert!(
-            refs.contains_key(&format!("refs/aigit/v/{ca2}/{va2}")),
-            "{point}"
-        );
-        assert!(
-            refs.contains_key(&format!("refs/aigit/v/{cb}/{vb1}")),
-            "{point}"
-        );
-        assert!(
-            !refs.contains_key(&format!("refs/aigit/v/{cb}/{vb0}")),
-            "point={point}: vb0 leaked"
-        );
-        assert_eq!(a.open_changes().len(), 3, "{point}");
-        assert_eq!(b.open_changes().len(), 3, "{point}");
+    ExpectedRefs {
+        present: [
+            format!("refs/aigit/v/{ca}/{va}"),
+            format!("refs/aigit/v/{ca2}/{va2}"),
+            format!("refs/aigit/v/{cb}/{vb1}"),
+        ],
+        removed: format!("refs/aigit/v/{cb}/{vb0}"),
     }
+}
+
+fn check_recovery(cluster: &Cluster, expected: &ExpectedRefs, point: &str) {
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    let killed = b.multi_env(
+        &["run", "--once", "--json"],
+        &[("AIGIT_TEST_ERRORPOINT", point)],
+    );
+    assert_eq!(
+        killed.code, 86,
+        "point={point}: {} {}",
+        killed.out, killed.err
+    );
+
+    // 重跑恢复；删 state.json 顺带触发每日清扫，保证 push:2->3 被杀遗留的 vb0 也被清掉。
+    let _ = fs::remove_file(b.data_dir().join("multi").join("state.json"));
+    b.run_once_ok();
+    a.run_once_ok();
+
+    let refs = cluster.remote_refs();
+    for name in &expected.present {
+        assert!(refs.contains_key(name), "point={point}: missing {name}");
+    }
+    assert!(
+        !refs.contains_key(&expected.removed),
+        "point={point}: vb0 leaked"
+    );
+    assert_eq!(a.open_changes().len(), 3, "{point}");
+    assert_eq!(b.open_changes().len(), 3, "{point}");
 }
 
 #[test]

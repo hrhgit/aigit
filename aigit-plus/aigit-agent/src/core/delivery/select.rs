@@ -4,20 +4,38 @@
 use super::note::{Note, TELL, keep_in, path_matches};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use crate::core::landing;
-use crate::core::state::DirState;
+use crate::core::snapshot::LandingView;
+use crate::core::state::{DirState, RepoTrack};
 use crate::core::texts::Message;
 use std::collections::HashSet;
 
-/// Whether `note` is unfinished and not suppressed by an active main conflict.
-pub(super) fn is_active(state: &DirState, note: &Note) -> bool {
-    !note.finished() && !landing::is_suppressed_by_main_conflict(state, note)
+impl Note {
+    pub(super) fn is_active(&self, repo: &RepoTrack) -> bool {
+        !self.finished() && !landing::is_suppressed_by_main_conflict(repo, self)
+    }
+
+    pub(in crate::core) fn is_active_todo(&self, repo: &RepoTrack) -> bool {
+        self.todo && self.is_active(repo)
+    }
+
+    /// Status and alarms include pending receipts until delivery is confirmed.
+    pub(in crate::core) fn is_current_for_status(
+        &self,
+        repo: &RepoTrack,
+        view: Option<&LandingView>,
+        publish_settled: bool,
+    ) -> bool {
+        self.is_active(repo)
+            && !landing::is_stale_landing_note(self, view)
+            && !super::refresh::is_stale_publish_failed(self, publish_settled)
+    }
 }
 
 /// Shared base eligibility check for read-only delivery paths (`say_visitor`,
 /// turn-end `hand_over`, and idle `wake`) that cannot record triggers without
 /// delivering.
 pub(super) fn is_deliverable(state: &DirState, note: &Note, at: u64) -> bool {
-    is_active(state, note) && !note.in_flight(state.session.session_gen, at)
+    note.is_active(&state.repo) && !note.in_flight(state.session.session_gen, at)
 }
 
 /// Paths of `note` that match any changed file and have not been told yet.
@@ -26,7 +44,7 @@ pub(super) fn matching_untold_paths(note: &Note, changed: &[String]) -> Vec<Stri
         .iter()
         .filter(|target| {
             changed.iter().any(|f| path_matches(f, target))
-                && ((note.peer.is_none() && !note.read_clears) || !note.told.contains(target))
+                && (!note.settles_per_file() || !note.told.contains(target))
         })
         .cloned()
         .collect()
@@ -132,7 +150,7 @@ pub(super) fn pick_handover(
         if !w.has_explicit_recipients()
             || w.access.is_some()
             || (waking && w.wake_unconfirmed)
-            || (!w.todo && (waking || w.peer.is_some() || w.read_clears || w.once))
+            || (!w.todo && (waking || w.settles_per_file() || w.once))
             || !is_deliverable(state, w, at)
             || !mine(w)
         {

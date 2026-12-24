@@ -156,10 +156,7 @@ pub fn classify_local_segment(
     let mut commits = Vec::with_capacity(raw.len());
     for (c, lp) in raw.into_iter().zip(parsed_landings) {
         let single_parent = c.parents.len() == 1;
-        let kind = if single_parent
-            && is_rollback_commit(&c.message)
-            && is_own_yield_message(&c.message, self_machine)
-        {
+        let kind = if single_parent && is_own_yield_commit(&c.message, self_machine) {
             SegmentCommitKind::OwnYield
         } else if let Some((cid, ver)) = lp
             && let Some(rec) = own_landings.get(&(cid.clone(), c.sha.clone()))
@@ -336,6 +333,11 @@ fn read_first_parent_segment(repo: &Repo, base: &str, local_main: &str) -> Resul
         });
     }
     Ok(commits)
+}
+
+/// 本机的让路标记只有写入实际退回提交后才算让路历史。
+pub(crate) fn is_own_yield_commit(message: &str, self_machine: &str) -> bool {
+    is_rollback_commit(message) && is_own_yield_message(message, self_machine)
 }
 
 /// 严格按内核规则识别退回提交的末段说明行。

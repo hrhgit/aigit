@@ -17,6 +17,8 @@ const DB_FILE: &str = "state.db";
 const LOCK_FILE: &str = "worker.lock";
 /// Prune cached test outcomes older than 30 days.
 const CACHE_TTL_SECS: i64 = 30 * 86400;
+/// Prune `run_history` rows older than 90 days.
+const HISTORY_TTL_SECS: i64 = 90 * 86400;
 
 /// The columns of `block_state`, in the order `row_to_block` reads them.
 const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_tested_commit, \
@@ -115,11 +117,16 @@ pub struct BlockRecord {
     pub failed_files: Vec<String>,
     /// Main commit whose JUnit report last synced `test_cases` for this block.
     pub cases_commit: Option<String>,
-    /// Unix timestamp when a passing run last recorded this block's read set (`None` = cold start).
+    /// Unix timestamp of the last recorded passing read set. If absent, check stored paths.
     pub read_set_at: Option<i64>,
 }
 
 impl BlockRecord {
+    /// Both outcomes count against the round and appear in status.
+    pub(crate) fn is_problem(&self) -> bool {
+        matches!(self.state.as_str(), "failing" | "flaky")
+    }
+
     pub fn new_ok(block_key: String, display_name: String) -> Self {
         let state = "ok".to_string();
         let updated_at = crate::now();
@@ -332,6 +339,9 @@ impl StateDb {
                 output_tail: r.get(2)?,
                 test_cases,
                 report_error: r.get(4)?,
+                duration_ms: 0,
+                cpu_user_ms: None,
+                cpu_sys_ms: None,
             };
             Ok((outcome, r.get::<_, i64>(3)? as u64))
         };
@@ -379,6 +389,43 @@ impl StateDb {
     pub fn delete_cache(&self, cache_key: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM cache WHERE cache_key=?1", [cache_key])?;
+        Ok(())
+    }
+
+    /// Append one command execution (or cache hit) to `run_history` and prune expired rows.
+    pub fn record_run(
+        &self,
+        block_key: &str,
+        commit_sha: &str,
+        phase: &str,
+        merged: bool,
+        outcome: &str,
+        duration_ms: u64,
+        cpu_user_ms: Option<u64>,
+        cpu_sys_ms: Option<u64>,
+    ) -> Result<()> {
+        let now = crate::now();
+        self.conn.execute(
+            "INSERT INTO run_history(
+                block_key, commit_sha, phase, merged, outcome,
+                duration_ms, cpu_user_ms, cpu_sys_ms, tested_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                block_key,
+                commit_sha,
+                phase,
+                i64::from(merged),
+                outcome,
+                duration_ms as i64,
+                cpu_user_ms.map(|v| v as i64),
+                cpu_sys_ms.map(|v| v as i64),
+                now,
+            ],
+        )?;
+        let cutoff = now - HISTORY_TTL_SECS;
+        let _ = self
+            .conn()
+            .execute("DELETE FROM run_history WHERE tested_at < ?1", [cutoff]);
         Ok(())
     }
 }

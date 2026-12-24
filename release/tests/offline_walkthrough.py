@@ -34,7 +34,7 @@ BASE_BINS = (
     "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile",
     "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
 )
-EXTRA_CUR_BINS = ("aigit-web", "aigit-who")
+EXTRA_CUR_BINS = ("aigit-web", "aigit-who", "aigit-review")
 ALL_CUR_BINS = BASE_BINS + EXTRA_CUR_BINS
 
 SYS_TOOLS = (
@@ -342,6 +342,9 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     _, platform_ver = run_json(["aigit", "platform", "--version", "--json"], root, installed_env)
     check(platform_ver.get("ok") is True and platform_ver.get("name") == "aigit-platform",
           f"未接入仓库时应能直接运行已安装的 aigit platform：{platform_ver}")
+    _, review_ver = run_json(["aigit", "review", "--version", "--json"], root, installed_env)
+    check(review_ver.get("ok") is True and review_ver.get("name") == "aigit-review",
+          f"未接入仓库时应能直接运行已安装的 aigit review 版本查询，实际返回 {review_ver}")
     return installed_env, cur_archive
 
 

@@ -154,11 +154,7 @@ fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {
 fn needs_snapshot(state: &DirState, place: &Place, agent: &str, writes: &[String]) -> bool {
     state.inbox.stirred.is_some()
         || place.head_fast().as_deref().is_none_or(|head| {
-            state.session.seen.get(agent).is_some_and(|seen| {
-                writes
-                    .iter()
-                    .any(|p| seen.get(p).is_some_and(|old| old != head))
-            })
+            state.seen_at_other_head(agent, head, writes.iter().map(String::as_str))
         })
 }
 

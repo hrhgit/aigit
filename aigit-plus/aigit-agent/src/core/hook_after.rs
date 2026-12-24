@@ -94,17 +94,17 @@ pub(super) fn after_tool(
     let agent = agent_of(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
     let call_seq = locked.state.session.hook_seq;
-    let held_before = hold::has_open_task(&locked.state, at);
-    hold::on_after_tool(
-        &mut locked.state,
-        &call.place,
-        call.before_model,
-        tool,
-        &agent,
-        at,
-        call_seq,
-    );
-    let freed = held_before && !hold::has_open_task(&locked.state, at);
+    let freed = hold::released_last_task(&mut locked.state, at, |dir| {
+        hold::on_after_tool(
+            dir,
+            &call.place,
+            call.before_model,
+            tool,
+            &agent,
+            at,
+            call_seq,
+        );
+    });
 
     let (reads, read_ranges) = collect_reads(call, tool);
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
@@ -206,13 +206,11 @@ fn resolve_after_tool_snapshot(
     let mut snap = step.snapshot.clone();
     let reread_after_move = snap.is_none()
         && cur_head.is_some_and(|h| {
-            state.session.seen.get(agent).is_some_and(|seen| {
-                reads
-                    .iter()
-                    .map(String::as_str)
-                    .chain(read_ranges.iter().map(|(p, _, _)| p.as_str()))
-                    .any(|p| seen.get(p).is_some_and(|old| old != h))
-            })
+            let paths = reads
+                .iter()
+                .map(String::as_str)
+                .chain(read_ranges.iter().map(|(p, _, _)| p.as_str()));
+            state.seen_at_other_head(agent, h, paths)
         });
     if snap.is_none()
         && (state.inbox.stirred.is_some()

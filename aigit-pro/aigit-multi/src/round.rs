@@ -234,13 +234,7 @@ fn can_skip_idle(ctx: &RoundCtx<'_>, st: &State) -> bool {
     if st.fingerprint.as_ref() != Some(&ctx.fingerprint) {
         return false;
     }
-    let Some(last_r) = &st.last_round else {
-        return false;
-    };
-    if !last_r.ok || last_r.remote != ctx.remote_name || !last_r.peer_errors.is_empty() {
-        return false;
-    }
-    if st.push_deferred {
+    if !st.last_round_complete(ctx.remote_name) {
         return false;
     }
     if ctx.cfg.versions {

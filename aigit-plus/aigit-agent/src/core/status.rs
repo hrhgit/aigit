@@ -8,7 +8,6 @@
 use super::alarms;
 use super::caught_up;
 use super::config::Config;
-use super::delivery::note::CORE;
 use super::delivery::refresh;
 use super::footprint::{self, Footprint};
 use super::hold;
@@ -215,12 +214,7 @@ fn fetch_kernel_views(
             if s.session.ended.is_some() || s.session.idle.is_idle() {
                 return true;
             }
-            let has_caught_up = s
-                .inbox
-                .notes
-                .iter()
-                .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
-            if !has_caught_up || hold::has_open_task(s, read_at) {
+            if !caught_up::has_unfinished(s) || hold::has_open_task(s, read_at) {
                 return false;
             }
             let lim = *alarm_after.get_or_insert_with(|| Config::load_for(place).alarm_after);
@@ -266,12 +260,7 @@ fn undelivered(
             top: Vec::new(),
         };
     }
-    let has_caught_up = s
-        .inbox
-        .notes
-        .iter()
-        .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
-    let dormant_caught_up = has_caught_up
+    let dormant_caught_up = caught_up::has_unfinished(s)
         && (s.session.ended.is_some()
             || s.is_idle_without_work(view, t, || Config::load_for(place).alarm_after));
     let wait = if s.inbox.notes.iter().any(|w| s.awaits(w)) {
@@ -283,12 +272,7 @@ fn undelivered(
     let mut all = Vec::new();
     let mut top = Vec::new();
     for w in &s.inbox.notes {
-        if w.access.is_some()
-            || w.finished()
-            || landing::is_stale_landing_note(w, view)
-            || landing::is_suppressed_by_main_conflict(s, w)
-            || refresh::is_stale_publish_failed(w, publish_settled)
-        {
+        if w.access.is_some() || !w.is_current_for_status(&s.repo, view, publish_settled) {
             continue;
         }
         let mut pruned;
@@ -322,7 +306,7 @@ fn undelivered(
             "sent": note.has_live_receipt(s.session.session_gen, t),
             "wake_unconfirmed": note.wake_unconfirmed,
         });
-        if !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key)) {
+        if !(dormant_caught_up && caught_up::is_note(w)) {
             top.push(item.clone());
         }
         all.push(item);
@@ -352,7 +336,7 @@ fn dir_json(
         .map(|c| json!({"paths": c.paths, "count": c.count, "since": c.since}));
     let landing: Vec<Value> = view
         .and_then(|v| v.last_entry.as_ref())
-        .filter(|e| e.kind == "land" && e.is_active())
+        .filter(|e| e.is_active_landing())
         .map(|e| vec![json!({"entry": e.entry, "version": e.version, "state": e.state})])
         .unwrap_or_default();
     let rejected = view.and_then(landing::active_rejection).map(|e| {

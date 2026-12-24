@@ -10,7 +10,6 @@ mod request;
 mod state;
 mod triggers;
 
-use super::delivery::note::CORE;
 use super::hold;
 use super::snapshot::LandingView;
 use super::state::DirState;
@@ -95,11 +94,7 @@ pub(in crate::core) fn needs_seen_after_tool(
 pub(in crate::core) fn needs_status_view(dir: &DirState) -> bool {
     dir.landing.pending.is_some()
         || dir.landing.request_error.is_some()
-        || dir
-            .inbox
-            .notes
-            .iter()
-            .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key))
+        || dir.inbox.notes.iter().any(outcome::is_landing_failure)
         || (dir.repo.change.is_some() && dir.landing.reported_env_entry.is_some())
 }
 

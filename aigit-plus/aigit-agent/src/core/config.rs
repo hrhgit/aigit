@@ -7,7 +7,7 @@
 //! candidate / included config file plus the resolved `git` executable itself.
 //! On the hook hot path, a cache hit only `stat`s those files (0 `git` processes).
 
-use super::config_cache::{cache_slot_key, read_disk_cache, write_warmed_caches};
+use super::config_cache::{cache_slot_key, disk_cache_dir, read_disk_cache, write_warmed_caches};
 use super::delivery::premise::Wait;
 use super::place::Place;
 use aigit_plugin_kit::git::{self as kit_git, ConfigOriginEntry, RepoDirs};
@@ -142,12 +142,9 @@ impl Config {
     }
 
     fn try_load_dirs(dirs: &RepoDirs) -> Result<Config, String> {
-        let cacheable_env = !has_ephemeral_config_env();
-        let data_dir = dirs.data_dir();
-        let can_disk_cache = cacheable_env && data_dir.is_dir();
-        let slot = can_disk_cache.then(|| cache_slot_key(dirs));
-        if let Some(slot_key) = slot.as_deref()
-            && let Some(hit) = read_disk_cache(&data_dir, slot_key)
+        let slot = disk_cache_dir(|| Some(dirs.data_dir())).map(|dir| (dir, cache_slot_key(dirs)));
+        if let Some((data_dir, slot_key)) = &slot
+            && let Some(hit) = read_disk_cache(data_dir, slot_key)
         {
             return Ok(hit);
         }
@@ -155,7 +152,7 @@ impl Config {
         let entries = kit_git::config_list_with_origin_at(dirs).map_err(|e| e.message)?;
         let (config, all_file_origins) = Self::from_origin_entries(&entries)?;
 
-        if let Some(slot_key) = slot {
+        if let Some((data_dir, slot_key)) = slot {
             write_warmed_caches(
                 &data_dir,
                 dirs,

@@ -19,6 +19,7 @@ use crate::core::check_cmd::{self, CheckRun};
 use crate::core::config::Config;
 use crate::core::delivery::note::CORE;
 use crate::core::delivery::refresh::refresh;
+use crate::core::delivery::turn::mark_due_next_turn;
 use crate::core::hold;
 use crate::core::hook::Call;
 use crate::core::record::{self, Step};
@@ -82,7 +83,7 @@ pub(in crate::core) fn at_turn_end(
 fn active_entry_for_current(snap: &Snapshot) -> Option<i64> {
     snap.last_entry
         .as_ref()
-        .filter(|e| e.kind == "land" && e.is_active() && snap.version.as_ref() == Some(&e.version))
+        .filter(|e| e.is_active_landing() && snap.version.as_ref() == Some(&e.version))
         .map(|e| e.entry)
 }
 
@@ -316,13 +317,7 @@ fn settle_commit_boundary(
     ) {
         outcome::settle_boundary(state, &call.place, &view, true);
     }
-    let has_main_conflict = state.repo.main_conflict.is_some();
-    for w in &mut state.inbox.notes {
-        let suppressed = has_main_conflict && outcome::is_conflict_land_failed(w);
-        if w.from == CORE && w.todo && !w.finished() && !suppressed {
-            w.due_next_turn = true;
-        }
-    }
+    mark_due_next_turn(state, |w| w.from == CORE, false);
     true
 }
 

@@ -3,6 +3,7 @@ use crate::common::{Lab, MAIN, Run};
 use crate::model::{MergeRule, Scenario};
 use crate::storage;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -12,6 +13,7 @@ pub type CandSnapshot = BTreeMap<i64, (Option<String>, Option<String>)>;
 pub struct Replay {
     pub lab: Lab,
     pub db: storage::Db,
+    blobs: RefCell<HashMap<String, String>>,
     pub sym_to_sha: HashMap<String, String>,
     pub sha_to_sym: HashMap<String, String>,
     pub rules: Vec<MergeRule>,
@@ -62,6 +64,7 @@ impl Replay {
         let mut r = Replay {
             lab,
             db,
+            blobs: RefCell::default(),
             sym_to_sha: HashMap::new(),
             sha_to_sym: HashMap::new(),
             rules: Vec::new(),
@@ -125,16 +128,26 @@ impl Replay {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    // Every trace has its own repository. Only reuse immutable objects that
+    // Git already wrote in this trace. Each mktree still checks the objects.
+    fn write_blob(&self, contents: &str) -> String {
+        self.blobs
+            .borrow_mut()
+            .entry(contents.to_owned())
+            .or_insert_with(|| self.git_stdin(&["hash-object", "-w", "--stdin"], contents))
+            .clone()
+    }
+
     fn make_tree(&self, files: &BTreeMap<String, i64>, f: &str) -> String {
         let mut entries = Vec::with_capacity(files.len() + 1);
-        let base_blob = self.git_stdin(&["hash-object", "-w", "--stdin"], "base\n");
+        let base_blob = self.write_blob("base\n");
         entries.push(format!("100644 blob {base_blob}\tbase.txt"));
         if self.shared_file {
-            let blob = self.git_stdin(&["hash-object", "-w", "--stdin"], f);
+            let blob = self.write_blob(f);
             entries.push(format!("100644 blob {blob}\tf"));
         }
         for (name, val) in files {
-            let blob = self.git_stdin(&["hash-object", "-w", "--stdin"], &format!("{val}\n"));
+            let blob = self.write_blob(&format!("{val}\n"));
             entries.push(format!("100644 blob {blob}\t{name}"));
         }
         entries.sort();
@@ -314,7 +327,7 @@ impl Replay {
             .map(str::to_string)
             .collect();
         for (name, val) in &overrides {
-            let blob = self.git_stdin(&["hash-object", "-w", "--stdin"], &format!("{val}\n"));
+            let blob = self.write_blob(&format!("{val}\n"));
             lines.push(format!("100644 blob {blob}\t{name}"));
         }
         lines.sort();

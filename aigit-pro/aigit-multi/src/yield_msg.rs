@@ -80,7 +80,7 @@ pub fn is_own_yield_message(message: &str, self_machine: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trunk_segment::is_rollback_commit;
+    use crate::trunk_segment::{is_own_yield_commit, is_rollback_commit};
 
     #[test]
     fn yield_message_recognizes_only_the_final_trailer_paragraph() {
@@ -97,6 +97,7 @@ mod tests {
         assert!(!is_own_yield_message(&msg, "m-other"));
 
         assert!(!is_rollback_commit(&msg));
+        assert!(!is_own_yield_commit(&msg, "m-123"));
         let separated = format!("{msg}\n\nAigit-Rollback: 11111111");
         assert_eq!(yield_machine(&separated), None);
         let merged_trailer_commit = format!(
@@ -104,6 +105,8 @@ mod tests {
         );
         assert!(is_rollback_commit(&merged_trailer_commit));
         assert!(is_own_yield_message(&merged_trailer_commit, "m-123"));
+        assert!(is_own_yield_commit(&merged_trailer_commit, "m-123"));
+        assert!(!is_own_yield_commit(&merged_trailer_commit, "m-other"));
 
         let quoted_in_body = "普通提交\n\n这里引用了 Aigit-Multi-Yield: m-fake\n\nAigit-Multi-Yield: m-fake\n\n后面的正文段\n";
         assert_eq!(yield_machine(quoted_in_body), None);

@@ -17,7 +17,27 @@ use std::time::Duration;
 pub(crate) const TERM_GRACE: Duration = Duration::from_millis(3500);
 
 pub use aigit_plugin_kit::platform::{is_process_alive, kill_pid, shell_program as shell};
-pub use imp::{Interrupts, alternates_path, exit_code, prepare, spawn, terminate_stale_group};
+pub use imp::{
+    Interrupts, alternates_path, children_cpu, exit_code, prepare, spawn, terminate_stale_group,
+};
+
+/// Cumulative user and system CPU time consumed by reaped child processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuUsage {
+    pub user_ms: u64,
+    pub sys_ms: u64,
+}
+
+/// Difference `(after - before)` when both snapshots are available.
+pub fn cpu_delta(before: Option<CpuUsage>, after: Option<CpuUsage>) -> (Option<u64>, Option<u64>) {
+    match (before, after) {
+        (Some(b), Some(a)) => (
+            Some(a.user_ms.saturating_sub(b.user_ms)),
+            Some(a.sys_ms.saturating_sub(b.sys_ms)),
+        ),
+        _ => (None, None),
+    }
+}
 
 /// Default job count: half of available CPU parallelism, at least 1.
 pub fn default_jobs() -> usize {
@@ -70,6 +90,25 @@ mod imp {
 
     pub fn alternates_path(path: &Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    pub fn children_cpu() -> Option<CpuUsage> {
+        // SAFETY: `getrusage` initializes the provided `rusage` struct for reaped children.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) != 0 {
+                return None;
+            }
+            let to_ms = |tv: libc::timeval| -> u64 {
+                (tv.tv_sec.max(0) as u64)
+                    .saturating_mul(1000)
+                    .saturating_add((tv.tv_usec.max(0) as u64) / 1000)
+            };
+            Some(CpuUsage {
+                user_ms: to_ms(usage.ru_utime),
+                sys_ms: to_ms(usage.ru_stime),
+            })
+        }
     }
 
     // The CLI runs one command at a time. Keep cancellation local to its lifetime.
@@ -162,5 +201,9 @@ mod imp {
 
     pub fn alternates_path(path: &Path) -> String {
         aigit_plugin_kit::platform::normalize_windows_verbatim(&path.to_string_lossy())
+    }
+
+    pub fn children_cpu() -> Option<CpuUsage> {
+        None
     }
 }

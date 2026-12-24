@@ -3,8 +3,8 @@
 pub mod event_storage;
 mod follow;
 mod native_storage;
-mod path;
 mod wait;
+pub use aigit_plugin_kit::testing::test_path;
 pub use native_storage::{
     NativeKeyPart, native_batch_put_json, native_clear_durable_events, native_db,
     native_delete_change, native_delete_key, native_delete_rows, native_delete_tag,
@@ -12,7 +12,6 @@ pub use native_storage::{
     native_json, native_json_rows, native_key, native_key_texts, native_put_json,
     native_update_rows,
 };
-pub use path::test_path;
 pub use wait::{ReleaseGate, WAIT_LIMIT, next_second, wait_child_output, wait_locks_free};
 
 use serde_json::Value;

@@ -409,12 +409,11 @@ fn finalize_turn_state(
     }
     let main_recipient = state.session.id.as_deref().unwrap_or(MAIN);
     let skipped_todos = continued
-        && state.inbox.notes.iter().any(|w| {
-            w.todo
-                && !w.finished()
-                && !landing::is_suppressed_by_main_conflict(state, w)
-                && w.hears_actor(main_recipient, true)
-        });
+        && state
+            .inbox
+            .notes
+            .iter()
+            .any(|w| w.is_active_todo(&state.repo) && w.hears_actor(main_recipient, true));
     match plan.idle {
         IdleMark::Idle { confirmed }
             if !skipped_todos

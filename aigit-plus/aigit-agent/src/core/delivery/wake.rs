@@ -5,7 +5,7 @@
 use super::note::{CORE, MAIN, Note};
 use super::premise::Wait;
 use super::receipt;
-use super::refresh::{apply_snapshot_header, probe_publish_settled};
+use super::refresh::{apply_snapshot_header, should_withdraw_publish_failed};
 use super::select;
 use crate::core::caught_up::{CaughtUpPlan, apply_caught_up, plan_caught_up};
 use crate::core::landing::{self, SettleAt};
@@ -44,8 +44,7 @@ pub(in crate::core) fn prepare_stirred(
     let out = aigit.status().ok()?;
     let snapshot = Snapshot::from(&out);
     let head = snapshot.head.clone();
-    let publish_settled =
-        snap_state.has_publish_failed() && probe_publish_settled(&dir_place, &snapshot);
+    let publish_settled = should_withdraw_publish_failed(snap_state, &dir_place, &snapshot);
     let view = snapshot.landing_view();
     let rejection_files = landing::prefetch_failure_files(&dir_place, &view);
     let queue_alarm_files = landing::prefetch_queue_alarm_files(&dir_place, &snapshot);

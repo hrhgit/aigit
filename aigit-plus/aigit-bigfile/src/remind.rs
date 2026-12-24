@@ -5,7 +5,7 @@
 
 use crate::aigit;
 use crate::config::Config;
-use crate::files::{is_regular, line_counts, lines_on, skipped_path};
+use crate::files::{is_regular, line_counts, lines_on, should_count};
 use crate::git::Repo;
 use crate::live;
 use crate::state::{ChangeRec, Notice};
@@ -39,8 +39,7 @@ pub fn look(repo: &Repo, cfg: &Config, base: &str, version: &str) -> Result<Look
     for c in repo.diff(base, version)? {
         out.paths.insert(c.path.clone());
         let max = cfg.limits(&c.path).max;
-        if max > 0 && !absent(&c.new_oid) && is_regular(&c.new_mode) && !skipped_path(cfg, &c.path)
-        {
+        if max > 0 && !absent(&c.new_oid) && should_count(cfg, &c.new_mode, &c.path) {
             candidates.push((c, max));
         }
     }

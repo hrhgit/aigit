@@ -22,7 +22,7 @@ pub struct RunOut {
     pub json: Value,
 }
 
-/// 隔离的临时测试仓库：自带 `bin/`、`gitconfig`、`repo/`（已 `git init -b main`），
+/// 隔离的临时测试仓库：自带 `bin/`、`gitconfig` 和新建或克隆的 `repo/`，
 /// 屏蔽宿主机 `PATH` 上的 `aigit`/`aigit-*` 与全部 7 个 git 指路变量 / 4 个 hook 变量，
 /// `Drop` 时自动等待中心后台锁释放再清理目录。
 pub struct TestRepo {
@@ -46,30 +46,38 @@ fn test_root(prefix: &str, name: &str) -> PathBuf {
 impl TestRepo {
     /// 创建一个新的隔离临时目录与空的 git 仓库（`main` 分支），尚未提交也尚未 `aigit init`。
     pub fn new(prefix: &str, name: &str, plugin_bin: impl AsRef<Path>) -> Self {
-        let root = test_root(prefix, name);
-        let _ = fs::remove_dir_all(&root);
-        let bin_dir = root.join("bin");
-        let repo = root.join("repo");
-        let gitconfig = root.join("gitconfig");
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&repo).unwrap();
+        let this = Self::isolated(prefix, name, aigit_bin(plugin_bin));
+        fs::create_dir_all(&this.repo).unwrap();
+        this.git(&this.repo, &["init", "-q", "-b", "main"]);
+        this
+    }
+
+    /// 从本地种子仓库直接克隆，沿用新建仓库时的隔离配置和清理流程。
+    pub fn from_seed(prefix: &str, name: &str, plugin_bin: impl AsRef<Path>, seed: &Path) -> Self {
+        let this = Self::isolated(prefix, name, aigit_bin(plugin_bin));
+        this.git(
+            &this.root,
+            &[
+                "clone",
+                "-q",
+                seed.to_str().unwrap(),
+                this.repo.to_str().unwrap(),
+            ],
+        );
+        this
+    }
+
+    // 让 init 和 clone 各自负责创建 repo，避免先初始化再删除同一个目录。
+    fn isolated(prefix: &str, name: &str, aigit: &Path) -> Self {
+        let mut this = Self::scratch(prefix, name);
+        fs::create_dir_all(&this.bin_dir).unwrap();
         fs::write(
-            &gitconfig,
+            &this.gitconfig,
             "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n",
         )
         .unwrap();
-        let aigit = aigit_bin(plugin_bin.as_ref()).to_path_buf();
-        let this = Self {
-            root,
-            repo,
-            bin_dir,
-            gitconfig,
-            aigit,
-            extra_env: Vec::new(),
-            extra_locks: Vec::new(),
-            wait_idle: true,
-        };
-        this.git(&this.repo, &["init", "-q", "-b", "main"]);
+        this.aigit = aigit.to_path_buf();
+        this.wait_idle = true;
         this
     }
 
@@ -325,6 +333,19 @@ mod tests {
     use super::TestRepo;
     use crate::aigit::HOOK_ENV_VARS;
     use crate::git::LOCATION_VARS;
+
+    #[test]
+    fn isolated_environment_leaves_repository_creation_to_git() {
+        let exe = std::env::current_exe().unwrap();
+        let prepared = TestRepo::isolated("aigit-kit-repo-test", "prepared", &exe);
+        assert!(!prepared.repo.exists());
+        assert_eq!(prepared.aigit, exe);
+        assert!(prepared.bin_dir.is_dir() && prepared.gitconfig.is_file());
+        assert!(prepared.wait_idle);
+        let root = prepared.root.clone();
+        drop(prepared);
+        assert_eq!(root.exists(), std::env::var_os("AIGIT_TEST_KEEP").is_some());
+    }
 
     #[test]
     fn command_strips_all_location_and_hook_vars() {

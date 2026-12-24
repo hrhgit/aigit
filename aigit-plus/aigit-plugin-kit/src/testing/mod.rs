@@ -8,17 +8,18 @@
 //! - [`wait_center_idle`]：等待中心、订阅者和各工作目录的后台锁释放。
 
 mod build;
+mod path;
 mod repo;
 mod wait;
 
 pub use build::{aigit_bin, build_bin, is_bin_fresh, use_built_aigit};
+pub use path::test_path;
 pub use repo::{MAIN_REF, RunOut, TestRepo};
 pub use wait::{
     WAIT_LIMIT, run_output_timeout, wait_center_idle, wait_centers_idle, wait_child_output,
     wait_for, wait_for_ok, wait_locks_free, wait_until, wait_until_ok,
 };
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -76,42 +77,6 @@ pub fn isolate_test_env(cmd: &mut Command) {
             cmd.env_remove(name);
         }
     }
-}
-
-/// 测试专用的 `PATH`：把测试自己的程序目录放最前面，后面接继承的 `PATH`，
-/// 但过滤掉任何包含已安装 `aigit` 或 `aigit-*` 程序的目录，防止宿主机上的旧版本混入测试。
-pub fn test_path(own: impl IntoIterator<Item = PathBuf>) -> OsString {
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let kept: Vec<PathBuf> = std::env::split_paths(&inherited)
-        .filter(|dir| !holds_aigit(dir))
-        .collect();
-    for tool in ["git", "sh"] {
-        assert!(
-            kept.iter().any(|dir| has_program(dir, tool)),
-            "{tool} 只出现在含已装 aigit 程序的 PATH 目录里；测试会过滤掉这些目录"
-        );
-    }
-    std::env::join_paths(own.into_iter().chain(kept)).unwrap()
-}
-
-fn holds_aigit(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-        let suffix = std::env::consts::EXE_SUFFIX;
-        let stem = match name.strip_suffix(suffix) {
-            Some(stem) if !suffix.is_empty() => stem,
-            _ => &name,
-        };
-        (stem == "aigit" || stem.starts_with("aigit-")) && e.path().is_file()
-    })
-}
-
-fn has_program(dir: &Path, name: &str) -> bool {
-    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-        .is_file()
 }
 
 /// 是否开启全量/重度测试（`AIGIT_TEST_LONG` 设为非空且非 `0`/`false`/`no`）。

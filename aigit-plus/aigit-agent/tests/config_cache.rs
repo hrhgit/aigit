@@ -258,3 +258,51 @@ fn hot_path_spawns_zero_git_config_when_unconfigured() {
     assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(!scene.queue().is_empty());
 }
+
+#[test]
+fn temporary_alarm_setting_bypasses_warm_cache_without_overwriting_it() {
+    let scene = Scene::new("cfg-ephemeral", &["a"]);
+    scene.config("aigit-agent.alarmAfter", "1800");
+    scene.session_start("a", "s1");
+    let dir = scene.dir("a");
+    let sent = scene.agent(
+        &dir,
+        &[
+            "tell",
+            "--key",
+            "k",
+            "--todo",
+            "--to",
+            "s1",
+            "--text",
+            "please check",
+        ],
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    let waiting = |status: &serde_json::Value| {
+        status["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "waiting")
+    };
+    assert!(!waiting(&scene.agent_status("a")));
+    let cache_file = scene.data().join("agent/config-cache.json");
+    let before = fs::read(&cache_file).unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    scene.env(&mut cmd);
+    let out = cmd
+        .current_dir(&dir)
+        .args(["status", "--json"])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "aigit-agent.alarmAfter")
+        .env("GIT_CONFIG_VALUE_0", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(waiting(&status["dirs"][0]), "{status}");
+    assert_eq!(fs::read(&cache_file).unwrap(), before);
+    assert!(!waiting(&scene.agent_status("a")));
+}

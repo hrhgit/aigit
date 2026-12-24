@@ -10,8 +10,7 @@ use super::note::{CORE, Note, is_session_self_for, recipient_of};
 use super::premise::{PremiseDelivery, Wait, check_premise};
 use super::receipt::{Carry, Ticket};
 use super::select::{
-    add_note, collect_due_mentioned, is_active, is_deliverable, matching_untold_paths,
-    record_path_trigger,
+    add_note, collect_due_mentioned, is_deliverable, matching_untold_paths, record_path_trigger,
 };
 use crate::contract::{HookEvent, HostBinding, Moment, Reply, ReplyCapabilities};
 use crate::core::caught_up::{clear_read_paths, clear_read_ranges};
@@ -135,7 +134,7 @@ fn compose(
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
-        if (preview && w.access.is_none()) || !is_active(state, w) {
+        if (preview && w.access.is_none()) || !w.is_active(&state.repo) {
             continue;
         }
         let Some(settle_as) = w.recipient_if_unread(agent, self_session) else {
@@ -166,8 +165,13 @@ fn compose(
             }
             continue;
         }
-        let per_file = peer::is_peer_note(w) || w.read_clears;
-        let paths = if per_file { changed } else { &touched };
+        // Peer routing uses the core key. Metadata alone only affects settlement.
+        let is_peer = peer::is_peer_note(w);
+        let paths = if is_peer || w.read_clears {
+            changed
+        } else {
+            &touched
+        };
         let current = !matching_untold_paths(w, paths).is_empty();
         let resume = event.moment == Moment::BeforeModel && w.before_model.contains(settle_as);
         if w.access.is_none() && !current && !resume {
@@ -179,7 +183,7 @@ fn compose(
                 .before_model
                 .insert(settle_as.to_string());
         }
-        if peer::is_peer_note(&state.inbox.notes[i]) {
+        if is_peer {
             collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
             continue;
         }

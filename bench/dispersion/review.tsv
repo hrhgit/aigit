@@ -1,0 +1,37 @@
+# 版本 958b6feb。范围	算法	结论	统一后的条件签名	函数和证据行	判断依据与建议
+agent	both	命中	!.finished() !is_stale_landing_note() !is_stale_publish_failed() !is_suppressed_by_main_conflict()	alarms.rs:31:is_active_alarm_todo@38,40,41,42 status.rs:256:undelivered@287,288,289,290	列表与警报共同排除完成、落地过期、发布过期、冲突压下四类。抽出这四项，各自保留来源附注、待办和撤回例外。
+agent	both	命中	!.finished() !is_suppressed_by_main_conflict() .todo	alarms.rs:31:is_active_alarm_todo@37,38,42 delivery/turn.rs:65:mark_due_next_turn@76 events.rs:282:update_one@328 turn.rs:394:finalize_turn_state@413,414,415	事件、回合结束、下轮标记和警报都拼出有效待办。复用已有 is_active 并加 todo，收件人和过期检查留在调用方。
+agent	both	重叠	!.finished() .todo mine()	delivery/turn.rs:65:mark_due_next_turn@76 turn_wait.rs:318:wait_confirmed@347	与有效待办共用未完成的待办和同一收件人闭包。等待另查未确认，延后另查冲突，不能直接统一两边的全部条件。
+agent	flow	命中	!.has_unlanded_work() !.main_conflict.is_some() !has_active_landing()	alarms.rs:47:compute@83,84,91 state.rs:467:is_idle_without_work@473,474,475	警报和休眠判定都查未落地改动、活动落地、主干冲突。共用这三项的组合，分别保留未办提醒或任务占位的判断。
+agent	both	重叠	!.finished() .todo	alarms.rs:31:is_active_alarm_todo@37,38 delivery/turn.rs:65:mark_due_next_turn@76 events.rs:282:update_one@328 landing/triggers.rs:302:settle_commit_boundary@322 state.rs:506:switch_session@519 turn.rs:394:finalize_turn_state@413,414 turn_wait.rs:318:wait_confirmed@347	未完成待办是有效待办的子条件。切换会话和等待确认无须都排除冲突，不应把七个入口改成同一种筛法。
+agent	both	重叠	!.finished() !is_suppressed_by_main_conflict()	alarms.rs:31:is_active_alarm_todo@38,42 delivery/select.rs:12:is_active@13 delivery/turn.rs:65:mark_due_next_turn@76 events.rs:282:update_one@328 status.rs:256:undelivered@287,289 turn.rs:394:finalize_turn_state@414,415	已有 is_active 定义未完成且未压下。其余入口自己又拼了一遍，可与有效待办一起收拢，列表还要覆盖普通附注。
+agent	both	命中	.is_active() .kind=="land"	delivery/refresh.rs:121:refresh@134 landing/outcome.rs:308:settle_rejection@333 landing/triggers.rs:82:active_entry_for_current@85 state.rs:452:has_active_landing@454 status.rs:333:dir_json@355	五处都同时核对落地类型和活动状态。可在 QueueEntry 增加 is_active_landing，当前版本匹配仍由触发处负责。
+agent	both	命中	.from==CORE is_landing_failure_key()	landing/mod.rs:95:needs_status_view@102 landing/outcome.rs:106:withdraw_landing_notes@110 landing/outcome.rs:173:is_stale_landing_note@174 landing/outcome.rs:438:retain_only_landing_key@442	查看、撤回、过期、保留四处都靠核心来源加落地失败键认出同类提醒。把来源检查并入对整条提醒的分类。
+agent	both	误报	!.finished() .from==CORE	landing/triggers.rs:302:settle_commit_boundary@322 status.rs:197:fetch_kernel_views@222 status.rs:256:undelivered@273	提交时标记核心待办，列表只找主干更新附注。共同的两个字段不能确定同一规则。
+agent	both	误报	!.finished() mine()	conflict.rs:81:at_turn_end@87 delivery/turn.rs:65:mark_due_next_turn@76 turn_wait.rs:318:wait_confirmed@347	冲突处只问第一条提示是否还在等这个人，另外两处对所有待办操作。谁能收到已由同一个闭包决定。
+agent	both	命中	!.peer.is_some() !.read_clears	delivery/note.rs:380:finished@381 delivery/select.rs:122:pick_handover@135 delivery/select.rs:24:matching_untold_paths@29	完成判断、未读文件匹配和交接都列出 peer 与 read_clears。可共用逐文件结算的分类，另核对 hook 中用键识别 peer 的前提。
+agent	both	误报	!.todo .from==CORE	delivery/note.rs:360:is_unattached_core_note@361 delivery/note.rs:413:prunes_missing_paths@414 peer.rs:89:is_peer_note@90	未挂文件、允许删失效路径和同伴冲突是三种分类。仅有核心来源和非待办相同。
+agent	both	误报	.from==CORE .todo	delivery/hook.rs:106:compose@146 hook.rs:267:has_due_landing_failure@269 landing/triggers.rs:302:settle_commit_boundary@322	边界能否送话、是否需要刷新、是否延至下轮各有业务条件。仅凭核心待办不能推出同一行为。
+agent	flow	命中	.from==CORE caught_up::is_key()	caught_up.rs:38:withdraw_all@42 status.rs:197:fetch_kernel_views@222 status.rs:256:undelivered@273,325	撤销和列表都用核心来源加 caught_up 的键识别主干更新附注。可共用整条提醒的分类，完成状态另查。
+agent	both	误报	!.access.is_some() is_deliverable()	delivery/hook.rs:352:say_visitor@368 delivery/select.rs:122:pick_handover@133,136	访客展示和回合交接已经共用 is_deliverable。来源附注在访客和交接处各有自己的投递限制。
+agent	flow	误报	!.ended.is_some() !.is_idle_without_work()	caught_up.rs:63:plan_caught_up@69,73 status.rs:256:undelivered@275,276	会话结束要撤回，休眠要保留，列表只决定是否隐藏。休眠规则已经共用，合成一个布尔值会丢掉区别。
+agent	flow	误报	!.idle.is_idle() !has_open_task()	state.rs:467:is_idle_without_work@476,480 status.rs:197:fetch_kernel_views@215,223	预判是否读取内核和判断是否休眠用途不同。提前返回的结果也不同，空闲时预判可直接请求视图。
+agent	flow	误报	!.paths.is_empty() .prunes_missing_paths()	delivery/note.rs:420:prune_missing_paths@421,436 status.rs:256:undelivered@295	列表用这两个条件省去无用的克隆，实际清理由同一个方法执行。没有第二套删除规则。
+agent	both	误报	!.subagent.is_some() .moment==Moment::SessionStart	hook.rs:35:decide_with@96 session/mod.rs:138:is_named_session_start@139	清理旧目录用主会话开始，建立归属还要求会话有名字。两处操作不要求同步改变。
+agent	both	命中	!.todo .paths.is_empty()	agents.rs:231:clear_due@233 delivery/note.rs:360:is_unattached_core_note@361	回合结束清理时再次识别无路径的核心普通附注。可复用 is_unattached_core_note，单独保留 keep 条件。
+agent	flow	命中	!.turn_end.is_some_and(.continued) .replies.allows()	delivery/turn.rs:39:hand_over@46,55 turn_wait.rs:318:wait_confirmed@329,330	等待确认和交接都限制本轮未续行且宿主允许继续。可共用能否续行的判断，避免一次空等。
+agent	flow	命中	!has_ephemeral_config_env() .is_dir()	config.rs:144:try_load_dirs@145,147 config_cache.rs:442:read_local_hosts@443,450	两个配置入口都先排除临时环境，再要求数据目录存在才用磁盘缓存。可共享资格判断，保留各自的读取顺序。
+agent	flow	命中	!has_open_task() has_open_task()	hook.rs:126:dispatch_moment@154,163,164 hook_after.rs:85:after_tool@97,107	任务事件与工具结束都记录更新前有占位、更新后没有占位。可让占位更新统一返回是否刚清空，必须保留前后顺序。
+agent	both	命中	.has_publish_failed() probe_publish_settled()	delivery/refresh.rs:92:maybe_withdraw_publish_failed@97 delivery/wake.rs:34:prepare_stirred@48	普通刷新和叫醒都在已有发布失败且探测已解决时撤回。可共用是否撤回的判断，叫醒仍在锁外探测、锁内应用。
+agent	flow	误报	.is_dir() .prunes_missing_paths()	delivery/hook.rs:352:say_visitor@364,372 delivery/note.rs:420:prune_missing_paths@421	访客临时筛选命中文件，原地清理改存储且要考虑在途回执。两处已经共用清理资格。
+agent	flow	命中	.main_conflict.is_some() is_conflict_land_failed()	landing/outcome.rs:166:is_suppressed_by_main_conflict@167 landing/triggers.rs:302:settle_commit_boundary@319,321	提交边界把主干冲突先存入局部变量，又与同因落地失败组合。可让共同判断接收冲突是否存在，避免可变遍历时借用整个状态。
+agent	predicate	误报	!.paths.is_empty() .prunes_missing_paths()	delivery/note.rs:420:prune_missing_paths@421 status.rs:256:undelivered@295	列表用这两个条件省去无用的克隆，实际清理由同一个方法执行。没有第二套删除规则。
+agent	predicate	误报	.from==CORE is_key()	caught_up.rs:38:withdraw_all@42 reverted.rs:19:is_note@20 status.rs:197:fetch_kernel_views@222 status.rs:256:undelivered@273,325	不同模块的 is_key 识别主干更新与撤回两种提醒，整组混入异类。保留模块名后可拆出正确子组。
+test	flow	误报	!.force_all !.fresh	auto.rs:204:select_units@233,234 shared.rs:442:report@443	运行机决定是否定期重跑，接收机拒绝手动运行选项。参数相同，用途独立。
+test	flow	命中	!.state=="failing" !.state=="flaky"	round_commit.rs:99:finalize_round@141 status.rs:209:collect_block_items@221	结算和状态展示都列举 failing 和 flaky。可共用需要关注的测试状态集合。
+test	flow	命中	.missing.is_empty() .seen.is_empty()	auto.rs:93:is_cold_start@104 bisect.rs:126:is_cold_block@138	首次选择和二分检查都用无记录时间且两类读取记录均空来认定冷启动。保留各自的缓存方式。
+multi	flow	命中	!.drafts !.no_drafts	install.rs:44:sheets@47 install_report.rs:92:build_dry_run_actions@117	安装和预演各自推导是否开启版本记录。可让预演复用实际安装的选项判断。
+multi	flow	命中	.ok .peer_errors.is_empty()	daemon.rs:254:check_after_install_skip@266 round.rs:233:can_skip_idle@240	两处跳过同步都要求上轮成功、无对端错误且无待推送。可以共用这部分，保留各自的指纹检查。
+multi	flow	命中	is_own_yield_message() is_rollback_commit()	recent_yields.rs:111:scan_recent_yield_landings@150 trunk_segment.rs:126:classify_local_segment@160,161	两处都将退回提交和本机让路标记组合来识别本机让路。主干分类还要检查父提交数。
+aigit-graph	flow	误报	!.is_error() !.is_missing()	parse/mod.rs:104:collect_error_stats@125 sig/mod.rs:69:has_header_error@76	一处决定遍历哪些子节点来统计错误，另一处判断函数头是否有错误。遍历范围和目标不同。
+aigit-bigfile	flow	命中	!skipped_path() is_regular()	files.rs:48:lines_on@52 remind.rs:36:look@42 status.rs:145:scan_main@179,180,194 status.rs:231:fill_hot_lines@242 task.rs:12:collect@30	五个函数都只统计普通且未被路径规则排除的文件。可共用版本内的文件资格判断，大小阈值仍在各处。

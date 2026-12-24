@@ -108,6 +108,14 @@ fn cache_lock_path(data: &Path) -> PathBuf {
     state::home(data).join("config-cache.lock")
 }
 
+/// Resolve lazily so temporary Git settings bypass even repository discovery.
+pub(super) fn disk_cache_dir(resolve: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if has_ephemeral_config_env() {
+        return None;
+    }
+    resolve().filter(|path| path.is_dir())
+}
+
 pub(super) fn cache_slot_key(dirs: &RepoDirs) -> String {
     let mut raw = String::new();
     raw.push_str(&dirs.git_dir.to_string_lossy());
@@ -440,16 +448,17 @@ fn write_host_cache(data: &Path, slot_key: String, hosts: &Registry, dirs: &Repo
 /// so warm hooks run 0 `git config` subprocesses and cold cache misses warm BOTH
 /// `hosts` and `aigit-agent.*` config in 1 single `git config` spawn.
 pub(crate) fn read_local_hosts(cwd: &Path) -> Result<Registry, String> {
-    if has_ephemeral_config_env() {
-        return Registry::read(kit_git::command(cwd)).map_err(|e| e.message);
-    }
-    let Ok(dirs) = kit_git::discover_dirs(cwd, false) else {
+    let mut dirs = None;
+    let data = disk_cache_dir(|| {
+        dirs = kit_git::discover_dirs(cwd, false).ok();
+        dirs.as_ref().map(RepoDirs::data_dir)
+    });
+    let Some(dirs) = dirs else {
         return Registry::read(kit_git::command(cwd)).map_err(|e| e.message);
     };
-    let data = dirs.data_dir();
-    if !data.is_dir() {
+    let Some(data) = data else {
         return Registry::read(kit_git::command_for(&dirs)).map_err(|e| e.message);
-    }
+    };
     let host_slot = host_slot_key(&dirs);
     if let Some(hit) = read_host_cache(&data, &host_slot) {
         return Ok(hit);

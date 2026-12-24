@@ -229,16 +229,14 @@ impl DirState {
     /// Drop unreturned host results and unattached one-shot core notes when a
     /// turn or session ends.
     pub fn clear_due(&mut self) {
-        self.inbox.notes.retain(|w| {
-            !(w.from == super::delivery::note::CORE && !w.todo && w.paths.is_empty() && !w.keep)
-        });
+        self.inbox
+            .notes
+            .retain(|w| w.keep || !w.is_unattached_core_note());
         for w in &mut self.inbox.notes {
             if w.access.is_some() {
                 continue;
             }
-            w.before_model.clear();
-            w.due.clear();
-            w.set_due_tree(None);
+            w.clear_turn_triggers();
         }
     }
 
@@ -251,10 +249,7 @@ impl DirState {
                 return false;
             }
             // No receipt from the ended generation can still be confirmed.
-            w.before_model.clear();
-            w.pending = None;
-            w.waking_until = None;
-            w.wake_unconfirmed = false;
+            w.reset_delivery();
             if super::reverted::is_note(w) {
                 if w.finished() {
                     return drop_note(w, at);
@@ -262,20 +257,14 @@ impl DirState {
                 if !w.due_next_turn {
                     w.todo = false;
                 }
-                w.due.clear();
-                w.set_due_tree(None);
-                true
-            } else if w.todo {
-                w.due.clear();
-                w.set_due_tree(None);
-                true
-            } else if w.has_explicit_recipients() || w.from == super::delivery::note::TELL {
-                w.due.clear();
-                w.set_due_tree(None);
-                true
-            } else {
-                drop_note(w, at)
+            } else if !w.todo
+                && !w.has_explicit_recipients()
+                && w.from != super::delivery::note::TELL
+            {
+                return drop_note(w, at);
             }
+            w.clear_turn_triggers();
+            true
         });
         self.session.clear_on_end(at);
         super::landing::on_session_reset(self);

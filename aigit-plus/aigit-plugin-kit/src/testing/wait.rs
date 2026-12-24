@@ -102,8 +102,8 @@ pub fn wait_center_idle(data_dir: &Path, extra_locks: &[PathBuf], limit: Duratio
 }
 
 /// 各中心共用同一个截止时间，连续两次检查中心、订阅者、工作目录及额外的锁。
-/// 供临时仓库收尾使用。业务验收仍须核对提交、目录内容或投递结果。
-pub fn wait_centers_idle(data_dirs: &[PathBuf], extra_locks: &[PathBuf], limit: Duration) {
+/// 收尾时可以在等待结束后继续清理，重放前必须确认返回 true。
+pub fn wait_centers_idle(data_dirs: &[PathBuf], extra_locks: &[PathBuf], limit: Duration) -> bool {
     let until = Instant::now() + limit;
     let mut quiet = 0;
     while quiet < 2 && Instant::now() < until {
@@ -112,6 +112,7 @@ pub fn wait_centers_idle(data_dirs: &[PathBuf], extra_locks: &[PathBuf], limit: 
         quiet = if all { quiet + 1 } else { 0 };
         std::thread::sleep(Duration::from_millis(5));
     }
+    quiet == 2
 }
 
 /// 轮询等待 `done()` 成立，超过 `limit` 则 panic；返回实际耗时。
@@ -320,9 +321,16 @@ mod tests {
         let entry_held = File::create(runner_locks.join("7.lock")).unwrap();
         entry_held.lock().unwrap();
         assert!(!super::center_locks_free(&data));
+        let centers = std::slice::from_ref(&data);
+        assert!(!super::wait_centers_idle(
+            centers,
+            &[],
+            Duration::from_millis(20)
+        ));
         let _ = entry_held.unlock();
         drop(entry_held);
         assert!(super::center_locks_free(&data));
+        assert!(super::wait_centers_idle(centers, &[], WAIT_LIMIT));
         for file in retired {
             let _ = file.unlock();
         }

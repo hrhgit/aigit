@@ -272,6 +272,14 @@ impl State {
         self.last_round.as_ref().filter(|lr| lr.remote == remote)
     }
 
+    /// 安装后的首轮和空转轮都只能复用同一远端已完整同步的结果。
+    pub(crate) fn last_round_complete(&self, remote: &str) -> bool {
+        !self.push_deferred
+            && self
+                .last_round_for(remote)
+                .is_some_and(|lr| lr.ok && lr.peer_errors.is_empty())
+    }
+
     /// 取属于指定远端的连续离线起点。
     pub fn offline_since_for(&self, remote: &str) -> Option<i64> {
         self.offline_since.get(remote).copied()
@@ -328,6 +336,31 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_round_for_the_same_remote_can_be_reused() {
+        let mut st = State::default();
+        assert!(!st.last_round_complete("origin"));
+        st.record_ok("origin", 100, 10, Vec::new());
+        assert!(st.last_round_complete("origin"));
+        assert!(!st.last_round_complete("backup"));
+        st.push_deferred = true;
+        assert!(!st.last_round_complete("origin"));
+        st.push_deferred = false;
+        st.record_ok(
+            "origin",
+            150,
+            10,
+            vec![PeerError {
+                machine: "m2".into(),
+                text: "unavailable".into(),
+                since: 140,
+            }],
+        );
+        assert!(!st.last_round_complete("origin"));
+        st.record_offline("origin", 200, 20, "down".into());
+        assert!(!st.last_round_complete("origin"));
+    }
 
     #[test]
     fn offline_since_is_tracked_per_remote_across_switches() {

@@ -36,7 +36,7 @@
 
 **怎么分块。** 仓库把测试分成几块，每块写两样：跑什么命令，它依赖哪些文件（路径通配）；以后自动算，见下面的“自动分块”。另列一组全局文件（比如 `Cargo.lock`、构建配置、测试工具本身）。这些都写在 git 的配置里，不从落地的内容里读：这次落地跑哪些检查，不由这次改动自己定。改动本来就要放松测试的（删掉测试、改松断言）照常落地；要放松的是检查本身（某块不跑、换命令），就改配置，是单独的一步，不会夹在代码改动里顺带发生。
 
-**`part` 怎么挑。** 和上次 `part` 轮次测过的主干比，某一块依赖的文件内容变了，这一块才跑。改到了不属于任何块的文件，或者改到了全局文件，整套跑；仓库没分块，也是整套跑。
+**`part` 怎么挑。** 和上次 `part` 轮次测过的主干比，某一块依赖的文件内容变了，这一块才跑。改到了全局文件就整套跑；改到了不属于任何块的文件时，如果全部这类文件都命中 `aigit-test.ignore`（默认不配）则跳过不测，否则整套跑。`global` 和显式块 `paths` 优先于 `ignore`。仓库没分块时也是整套跑。
 
 **按块结算：结论要有依据。** “上次测到哪个主干”只说明测试轮次走到哪，每块的结论各自要有依据：这一块的当前定义在某个主干上测出来的结果，而且之后它依赖的东西没变。定义是除文件内容外决定结果的配置：命令、`paths`、全局文件、报告通配和依赖策略（`autoBlocks`、`graphCheck`）；块测出结论时，定义的指纹随本轮状态一起记进 `state.db`（`unit_defs`）。判断集中在一处（`evidence.rs`），按一条规则：
 
@@ -123,7 +123,9 @@
 | `aigit-test.block.<名字>.cmd` | 无 | 分块测试命令；只配块、不配 `aigit-test.cmd` 时，“整套跑”会依次跑全部块 |
 | `aigit-test.block.<名字>.paths` | 无 | 该块依赖的路径通配（可多值，支持 `*`、`?`、`**`、`[...]`、目录前缀） |
 | `aigit-test.block.<名字>.report` | 无 | 该块的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
+| `aigit-test.block.<名字>.merge` | 无 | 可选命令前缀（如 `cargo test`、`pytest`）。同一轮选中多块共享相同前缀（无 JUnit 报告且不走 `aigit-readfs`）时合成一条命令跑；通过则全部记通过并各自缓存，失败或超时则逐块重跑以精确定位 |
 | `aigit-test.global` | 无 | 全局文件路径通配（可多值）；改动命中时触发整套跑，且纳入各块内容缓存键 |
+| `aigit-test.ignore` | 无 | 忽略文件路径通配（可多值）；优先级低于 `global` 和块 `paths`，仅在改到的未归类文件全部命中时跳过测试 |
 | `aigit-test.timeout` | `1800` | 单次测试命令超时秒数；超时算失败、注明超时，Unix 先给进程组发 `SIGTERM` 宽限 3.5 秒（让 `aigit-readfs` 干净卸载）再 `SIGKILL` |
 | `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
@@ -139,8 +141,8 @@
 
 ## 状态与后台进程
 
-- **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"2"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
-- **测试记录。** `state.db` 存分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`）和每块测出结论时的定义指纹（`unit_defs`）。`meta` 另记整套配置的指纹 `config_def`、上一轮没确认的失败 `unverified` 和上一次 `part` 轮次测的主干 `part_tested`。每轮状态改动、定义指纹、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，重启后会继续补写主干说明并发完待同步的通知或撤话。
+- **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"3"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
+- **测试记录。** `state.db` 存分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`）、每次执行与缓存命中的耗时/CPU/结果历史（`run_history`，保留 90 天；Unix 记录子进程 user/sys CPU 毫秒数）和每块测出结论时的定义指纹（`unit_defs`）。`meta` 另记整套配置的指纹 `config_def`、上一轮没确认的失败 `unverified` 和上一次 `part` 轮次测的主干 `part_tested`。每轮状态改动、定义指纹、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，重启后会继续补写主干说明并发完待同步的通知或撤话。
 - **结果缓存。** 整套、`mode=all`、历史改写和自动分块退回全跑时用整树 OID。手动分块用 `paths` 与全局文件的模式、对象号和路径。自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配。临时报告解析失败不进缓存。缓存键还含跑测试的方式号、aigit-test 版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v5/<版本>`）和块的定义指纹。跑法或键结构改了，新程序不用旧结果。
 - 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；前台 `aigit test run` 抢到 `worker.lock` 后会重新加载 git 配置再执行（避免排队等待期间配置变化时沿用旧配置、误删新块或覆写失败），释锁后若持锁期间有新落地或配置变化也会按需唤醒后台进程；进程异常退出时操作系统立即释放锁，新进程拿到锁后先按 `running` 里的记录完成上次收尾，再使用共享测试目录。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。

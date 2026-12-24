@@ -6,6 +6,7 @@ use common::{Cluster, Machine};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
 struct Trace {
@@ -39,17 +40,15 @@ fn round(machine: &Machine) -> Value {
 }
 
 fn snapshot(machine: &Machine) -> Value {
-    let events = machine.request(&json!({"op":"events","since":0}))["events"].clone();
+    let replies = machine.request_batch([json!({"op":"events","since":0}), json!({"op":"queue"})]);
+    let events = &replies[0]["events"];
     let rows = events.as_array().unwrap();
     assert!(!rows.is_empty());
     assert!(
         rows.windows(2)
             .all(|w| w[0]["seq"].as_i64().unwrap() < w[1]["seq"].as_i64().unwrap())
     );
-    assert_eq!(
-        machine.request(&json!({"op":"queue"}))["entries"],
-        json!([])
-    );
+    assert_eq!(replies[1]["entries"], json!([]));
     json!({
         "main": machine.main_commit(),
         "events": events,
@@ -59,23 +58,19 @@ fn snapshot(machine: &Machine) -> Value {
     })
 }
 
-fn replay(trace: Trace) {
-    let cluster = Cluster::new("exchange", &["alpha", "beta"]);
-    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
-    a.install_origin();
-    b.install_origin();
-    let start = a.main_commit();
-    let wa = a.connect("wa");
-    a.write(&wa, "shared.txt", "winner\nbase line 2\n");
-    a.land(&wa);
-    let first = a.main_commit();
-    assert_eq!(round(a)["pushed_main"], true);
+struct Start {
+    base: String,
+    first: String,
+    wb: PathBuf,
+}
 
-    let wb = b.connect("wb");
+fn replay(cluster: &Cluster, initial: &Start, trace: Trace) {
+    let Start { base, first, wb } = initial;
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
     let mut landed = BTreeMap::new();
     for &file in &trace.files {
-        b.write(&wb, &path(file), "other\nbase line 2\n");
-        b.land(&wb);
+        b.write(wb, &path(file), "other\nbase line 2\n");
+        b.land(wb);
         landed.insert(file, b.main_commit());
     }
     let recorded = b.local_refs("refs/aigit/v/");
@@ -93,10 +88,24 @@ fn replay(trace: Trace) {
     }
     assert_eq!(round(b)["merged_main"], true);
     let final_tip = cluster.remote_refs()["refs/heads/main"].clone();
-    assert_ancestor(a, &start, &first);
-    assert_ancestor(b, &first, &final_tip);
+    assert_ancestor(a, base, first);
+    // Walk the shared history once instead of spawning one `git merge-base`
+    // process for the common base and every version commit.
+    let history = b
+        .inner
+        .git(b.repo(), &["rev-list", &final_tip])
+        .lines()
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        history.contains(first),
+        "{first} is not an ancestor of {final_tip}"
+    );
     for sha in landed.values() {
-        assert_ancestor(b, sha, &final_tip);
+        assert!(
+            history.contains(sha),
+            "{sha} is not an ancestor of {final_tip}"
+        );
     }
     assert_eq!(round(a)["advanced_main"], true);
     let steps = a.inner.git(
@@ -105,7 +114,7 @@ fn replay(trace: Trace) {
             "rev-list",
             "--reverse",
             "--first-parent",
-            &format!("{start}..{final_tip}"),
+            &format!("{base}..{final_tip}"),
         ],
     );
     let batches: Vec<_> = steps
@@ -141,9 +150,24 @@ fn replay(trace: Trace) {
     assert!(recorded.iter().all(|(k, v)| versions.get(k) == Some(v)));
 }
 
+fn prepare(cluster: &Cluster) -> Start {
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    let base = a.main_commit();
+    let wa = a.connect("wa");
+    a.write(&wa, "shared.txt", "winner\nbase line 2\n");
+    a.land(&wa);
+    let first = a.main_commit();
+    assert_eq!(round(a)["pushed_main"], true);
+    let wb = b.connect("wb");
+    Start { base, first, wb }
+}
+
 #[test]
 fn model_segments_and_retried_push_agree_with_real_centers() {
-    for line in include_str!("../../../formal/multi-golden.jsonl").lines() {
-        replay(serde_json::from_str(line).unwrap());
-    }
+    let traces = include_str!("../../../formal/multi-golden.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap());
+    Cluster::replay_cases("exchange", &["alpha", "beta"], traces, prepare, replay);
 }

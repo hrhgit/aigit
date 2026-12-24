@@ -145,6 +145,7 @@ fn package_script_dry_run_multi_defaults_and_flag() {
             "aigit-agent-codex",
             "aigit-agent-dsh",
             "aigit-platform",
+            "aigit-review",
         ] {
             assert!(inc.split_whitespace().any(|s| s == bin), "{target}: {inc}");
         }
@@ -470,6 +471,7 @@ pub(super) fn assert_default_linux_archive(
         "/bin/aigit-agent-dsh\n",
         "/bin/aigit-bigfile\n",
         "/bin/aigit-platform\n",
+        "/bin/aigit-review\n",
         "/hosts/agy/plugin.json\n",
         "/hosts/agy/hooks.json\n",
         "/hosts/claude/.claude-plugin/plugin.json\n",
@@ -498,6 +500,7 @@ pub(super) fn assert_default_linux_archive(
         "aigit-agent-codex",
         "aigit-agent-dsh",
         "aigit-platform",
+        "aigit-review",
         "hosts/agy",
         "hosts/codex",
     ] {
@@ -604,6 +607,7 @@ fn package_script_real_linux_build_and_install() {
             "aigit-agent-codex",
             "aigit-agent-dsh",
             "aigit-platform",
+            "aigit-review",
         ],
     );
     assert!(!home.join(".local/aigit/current/bin/aigit-readfs").exists());

@@ -34,12 +34,21 @@ pub fn is_key(key: &str) -> bool {
     key == CAUGHT_UP || key.starts_with(SUB_PREFIX)
 }
 
-/// Withdraw all caught-up notes (main and subagents).
-pub fn withdraw_all(state: &mut DirState) {
+pub(super) fn is_note(note: &Note) -> bool {
+    note.from == CORE && is_key(&note.key)
+}
+
+pub(super) fn has_unfinished(state: &DirState) -> bool {
     state
         .inbox
         .notes
-        .retain(|w| !(w.from == CORE && is_key(&w.key)));
+        .iter()
+        .any(|w| is_note(w) && !w.finished())
+}
+
+/// Withdraw all caught-up notes (main and subagents).
+pub fn withdraw_all(state: &mut DirState) {
+    state.inbox.notes.retain(|w| !is_note(w));
 }
 
 /// Pure in-memory plan computed by [`plan_caught_up`] (using git I/O) and
@@ -365,15 +374,7 @@ pub fn clear_read_ranges(w: &mut Note, ranges: &[(String, usize, usize)], change
         w.told.push(p.clone());
         w.due.retain(|d| d != &p);
     }
-    if updated && let Some(pf) = w.per_file.as_ref() {
-        let remaining: Vec<String> = w
-            .paths
-            .iter()
-            .filter(|p| !w.told.contains(p))
-            .cloned()
-            .collect();
-        if !remaining.is_empty() {
-            w.text = texts::fill_at(&pf.template, &remaining, &pf.spots);
-        }
+    if updated {
+        w.refresh_unread_text();
     }
 }

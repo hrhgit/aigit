@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Keep at most this many lines from the tail of test command output.
 const TAIL_LINES: usize = 40;
@@ -25,6 +25,12 @@ pub struct RunOutcome {
     pub test_cases: Option<Vec<TestCase>>,
     /// Reason why JUnit XML report loading/parsing failed (falls back to exit-code-only).
     pub report_error: Option<String>,
+    /// Wall-clock command duration in milliseconds (`0` for cache hits).
+    pub duration_ms: u64,
+    /// User-mode CPU time of reaped child processes in milliseconds (Unix only).
+    pub cpu_user_ms: Option<u64>,
+    /// Kernel-mode CPU time of reaped child processes in milliseconds (Unix only).
+    pub cpu_sys_ms: Option<u64>,
 }
 
 /// Per-invocation environment and timeout settings for `execute_command`.
@@ -65,12 +71,16 @@ pub fn execute_command(
 
     aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
 
+    let started = Instant::now();
+    let cpu_before = platform::children_cpu();
     let end = owned::run(
         cmd,
         Some(state_dir),
         Some(Duration::from_secs(env.timeout_secs)),
         on_pgid,
     )?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let (cpu_user_ms, cpu_sys_ms) = platform::cpu_delta(cpu_before, platform::children_cpu());
     if let owned::End::Interrupted(signal) = end {
         return Err(Error::new(
             "interrupted",
@@ -91,6 +101,9 @@ pub fn execute_command(
             output_tail,
             test_cases: None,
             report_error: None,
+            duration_ms,
+            cpu_user_ms,
+            cpu_sys_ms,
         });
     };
     Ok(RunOutcome {
@@ -99,6 +112,9 @@ pub fn execute_command(
         output_tail: tail,
         test_cases: None,
         report_error: None,
+        duration_ms,
+        cpu_user_ms,
+        cpu_sys_ms,
     })
 }
 

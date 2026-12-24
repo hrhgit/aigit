@@ -2,8 +2,8 @@
 //!
 //! 直接从本地主干历史与只读中心请求现算，不写任何文件、不碰远端；没有近期让路时仅一次轻量 `git log`。
 
-use crate::trunk_segment::is_rollback_commit;
-use crate::yield_msg::{YIELD_TRAILER_KEY, is_own_yield_message};
+use crate::trunk_segment::is_own_yield_commit;
+use crate::yield_msg::YIELD_TRAILER_KEY;
 use crate::{CenterConn, Repo, Result};
 use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
@@ -147,7 +147,7 @@ fn scan_recent_yield_landings(
         if sha.is_empty() || now_secs.saturating_sub(at) > window_secs {
             continue;
         }
-        if !is_rollback_commit(msg) || !is_own_yield_message(msg, self_machine) {
+        if !is_own_yield_commit(msg, self_machine) {
             continue;
         }
         for landing in trailers(msg, "Aigit-Revert") {

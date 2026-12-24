@@ -9,7 +9,7 @@
 use super::delivery::note::{CORE, Note};
 use super::landing;
 use super::snapshot::LandingView;
-use super::state::DirState;
+use super::state::{DirState, RepoWork};
 use super::texts;
 
 /// Key of the kept finished core note recording repeated wake exhaustion.
@@ -35,11 +35,8 @@ fn is_active_alarm_todo(
     publish_settled: bool,
 ) -> bool {
     w.todo
-        && !w.finished()
         && !super::reverted::is_note(w)
-        && !landing::is_stale_landing_note(w, view)
-        && !super::delivery::refresh::is_stale_publish_failed(w, publish_settled)
-        && !landing::is_suppressed_by_main_conflict(state, w)
+        && w.is_current_for_status(&state.repo, view, publish_settled)
 }
 
 /// Compute all currently active alarms for `state` at timestamp `at`.
@@ -80,15 +77,15 @@ pub fn compute(
         });
     }
 
-    let has_unlanded = state.has_unlanded_work(view);
-    let has_active = DirState::has_active_landing(view);
-    let has_unfinished_todo = state
+    let work = state.repo_work(view);
+    let oldest_todo = state
         .inbox
         .notes
         .iter()
-        .any(|w| is_active_alarm_todo(state, w, view, publish_settled));
-    let unfinished =
-        has_unfinished_todo || has_unlanded || has_active || state.repo.main_conflict.is_some();
+        .filter(|w| is_active_alarm_todo(state, w, view, publish_settled))
+        .map(|w| w.since)
+        .min();
+    let unfinished = oldest_todo.is_some() || work != RepoWork::Clear;
     if let Some(ended) = state.session.ended
         && unfinished
     {
@@ -100,13 +97,6 @@ pub fn compute(
     }
 
     // Plain notes wait for the agent to come near their files, however long: only todos count.
-    let oldest_todo = state
-        .inbox
-        .notes
-        .iter()
-        .filter(|w| is_active_alarm_todo(state, w, view, publish_settled))
-        .map(|w| w.since)
-        .min();
     if let Some(since) = oldest_todo {
         let lim = alarm_after();
         if at.saturating_sub(since) >= lim && at.saturating_sub(state.session.last_hook) >= lim {
@@ -121,9 +111,7 @@ pub fn compute(
     // Idle session holding unlanded changes past `alarmAfter` (e.g. Codex short turn).
     if state.session.ended.is_none()
         && let Some(idle) = state.session.idle.since()
-        && has_unlanded
-        && !has_active
-        && state.repo.main_conflict.is_none()
+        && work == RepoWork::Unlanded
     {
         let lim = alarm_after();
         if at.saturating_sub(idle) >= lim && at.saturating_sub(state.session.last_hook) >= lim {

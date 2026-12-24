@@ -52,8 +52,7 @@ pub(super) fn apply(state: &mut DirState, updates: Vec<Origin>) {
         }
     }
     grouped.reverse();
-    session.origins = grouped;
-    session.has_origins = !session.origins.is_empty();
+    session.replace_origins(grouped);
     session.seen_dirty = true;
     super::delivery::access::refresh(state);
 }

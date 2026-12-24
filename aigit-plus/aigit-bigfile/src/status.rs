@@ -6,7 +6,7 @@
 
 use crate::aigit;
 use crate::config::Config;
-use crate::files::{Over, is_regular, line_counts, skipped_path};
+use crate::files::{Over, line_counts, should_count, skipped_path};
 use crate::git::{Entry, Repo};
 use crate::state::State;
 use crate::{Result, hot, list, live, state, text};
@@ -176,8 +176,7 @@ fn scan_main(
     let mut by_path: HashMap<&str, &Entry> = HashMap::with_capacity(tree.len());
     for e in &tree {
         by_path.insert(e.path.as_str(), e);
-        if is_regular(&e.mode)
-            && !skipped_path(cfg, &e.path)
+        if should_count(cfg, &e.mode, &e.path)
             && Config::min_limit(cfg.limits(&e.path)).is_some_and(|min| e.size > min)
         {
             big_set.insert(e.path.as_str());
@@ -191,7 +190,7 @@ fn scan_main(
             continue;
         }
         match by_path.get(path.as_str()) {
-            Some(e) if is_regular(&e.mode) && !skipped_path(cfg, path) => hot_entries.push(e),
+            Some(e) if should_count(cfg, &e.mode, path) => hot_entries.push(e),
             _ => {
                 checked.insert(path.clone(), None);
             }
@@ -239,7 +238,7 @@ fn fill_hot_lines(
     let mut to_read: Vec<&Entry> = Vec::new();
     for path in missing {
         match by_path.get(path.as_str()) {
-            Some(e) if is_regular(&e.mode) && !skipped_path(cfg, path) => to_read.push(e),
+            Some(e) if should_count(cfg, &e.mode, path) => to_read.push(e),
             _ => {
                 checked.insert(path.clone(), None);
             }

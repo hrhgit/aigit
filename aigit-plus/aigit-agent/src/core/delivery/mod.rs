@@ -18,6 +18,9 @@ pub(in crate::core) mod turn;
 pub(in crate::core) mod wake;
 
 #[cfg(test)]
+mod selection_tests;
+
+#[cfg(test)]
 mod deliver_tests;
 
 #[cfg(test)]

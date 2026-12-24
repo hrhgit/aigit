@@ -27,6 +27,27 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
     );
     assert_eq!(a.status_json()["installed"], false);
 
+    for (flag, versions, drafts) in [
+        ("--main-only", false, false),
+        ("--no-drafts", true, false),
+        ("--drafts", true, true),
+    ] {
+        let preview = a.multi(&["install", "origin", flag, "--dry-run", "--json"]);
+        assert_eq!(preview.code, 0, "{flag} {}", preview.err);
+        assert_eq!(preview.json["versions"], versions, "{flag}");
+        assert_eq!(preview.json["drafts"], drafts, "{flag}");
+        let actions = preview.json["actions"].to_string();
+        assert!(
+            actions.contains(&format!("aigit-multi.versions = {versions}")),
+            "{actions}"
+        );
+        assert_eq!(actions.matches("aigit-multi.versions = ").count(), 1);
+    }
+    assert_eq!(
+        aigit_plugin_kit::testing::local_config_keys(&a.inner),
+        cfg_before
+    );
+
     // 首次真正安装。
     let inst = a.multi(&["install", "origin", "--json"]);
     assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);

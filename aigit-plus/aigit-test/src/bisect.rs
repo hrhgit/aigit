@@ -127,16 +127,8 @@ impl<'a> EvalCtx<'a> {
         if let Some(&cold) = self.cold_blocks.get(block_key) {
             return Ok(cold);
         }
-        let has_stamp = self
-            .db
-            .get_block(block_key)?
-            .is_some_and(|b| b.read_set_at.is_some());
-        let cold = if has_stamp {
-            false
-        } else {
-            let reads = self.block_reads(block_key)?;
-            reads.seen.is_empty() && reads.missing.is_empty()
-        };
+        let block = self.db.get_block(block_key)?;
+        let cold = crate::auto::block_is_cold(block.as_ref(), || self.block_reads(block_key))?;
         self.cold_blocks.insert(block_key.to_string(), cold);
         Ok(cold)
     }
@@ -229,6 +221,52 @@ impl<'a> EvalCtx<'a> {
             .clone()
     }
 
+    pub(crate) fn tracks_reads(&self, unit: &TestUnit) -> bool {
+        !unit.paths.is_empty() || (self.config.auto_blocks && unit.key != "@all")
+    }
+
+    pub(crate) fn run_merged(
+        &mut self,
+        block_label: &str,
+        cmd: &str,
+        commit: &str,
+    ) -> Result<RunOutcome> {
+        self.db.set_running(&RunningInfo {
+            pid: std::process::id(),
+            commit: commit.to_string(),
+            phase: "testing".to_string(),
+            block: block_label.to_string(),
+            started_at: crate::now(),
+            target_commit: Some(self.target_commit.clone()),
+            child_pgid: None,
+        })?;
+        self.repo.checkout_into(&self.config.dir, commit)?;
+        let run_env = RunEnv {
+            commit,
+            block_name: block_label,
+            jobs: self.config.jobs,
+            timeout_secs: self.config.timeout_secs,
+            clean: self.clean,
+        };
+        let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
+        let outcome =
+            runner::execute_command(platform::shell_command(cmd), dir, state, &run_env, |pgid| {
+                db.set_running_child_pgid(pgid)
+            })?;
+        let status = outcome_label(&outcome);
+        self.db.record_run(
+            &format!("merged:{block_label}"),
+            commit,
+            "testing",
+            true,
+            status,
+            outcome.duration_ms,
+            outcome.cpu_user_ms,
+            outcome.cpu_sys_ms,
+        )?;
+        Ok(outcome)
+    }
+
     /// Run `unit`'s command on `commit` (checked out in the test directory),
     /// under `aigit-readfs` when it can mount here. In Step 1 (`autoBlocks = false`),
     /// only named blocks with `paths` run under `aigit-readfs`; when `autoBlocks = true`,
@@ -252,9 +290,7 @@ impl<'a> EvalCtx<'a> {
             })
         };
         let plain = || platform::shell_command(&unit.cmd);
-        let tracks_reads =
-            !unit.paths.is_empty() || (self.config.auto_blocks && unit.key != "@all");
-        if !tracks_reads {
+        if !self.tracks_reads(unit) {
             return Ok((run(plain())?, ReadsOutcome::Disabled));
         }
         let Some(readfs) = self.readfs() else {
@@ -301,12 +337,41 @@ impl<'a> EvalCtx<'a> {
 
     /// Remember `outcome` under `key`, with the timeout it ran under.
     /// Transient JUnit report errors are never cached so they do not stick for 30 days.
-    fn remember(&self, key: &str, unit: &TestUnit, outcome: &RunOutcome) -> Result<()> {
+    pub(crate) fn remember(&self, key: &str, unit: &TestUnit, outcome: &RunOutcome) -> Result<()> {
         if outcome.report_error.is_some() {
             return Ok(());
         }
         self.db
             .put_cache(key, &unit.key, outcome, self.config.timeout_secs)
+    }
+
+    /// Compute `unit`'s cache key and return a reusable cached outcome if one exists.
+    pub(crate) fn cached_result(
+        &mut self,
+        unit: &TestUnit,
+        commit: &str,
+        phase: &str,
+        use_cache: bool,
+        recheck: bool,
+    ) -> Result<(String, Option<RunOutcome>)> {
+        let cache_key = self.cache_key(unit, commit)?;
+        let needs_cold_reads = self.config.auto_blocks
+            && unit.key != "@all"
+            && phase == "testing"
+            && self.is_cold_block(&unit.key)?
+            && self.has_readfs();
+        // A time-out under a shorter limit than now, a recheck time-out, or a
+        // stale cached report_error from an earlier version is never reused.
+        if use_cache
+            && !self.fresh
+            && !needs_cold_reads
+            && let Some((outcome, timeout)) = self.db.get_cache(&cache_key)?
+            && outcome.report_error.is_none()
+            && !(outcome.timed_out && (recheck || timeout < self.config.timeout_secs))
+        {
+            return Ok((cache_key, Some(outcome)));
+        }
+        Ok((cache_key, None))
     }
 
     pub fn eval(
@@ -329,21 +394,10 @@ impl<'a> EvalCtx<'a> {
         use_cache: bool,
         recheck: bool,
     ) -> Result<EvalResult> {
-        let cache_key = self.cache_key(unit, commit)?;
-        let needs_cold_reads = self.config.auto_blocks
-            && unit.key != "@all"
-            && phase == "testing"
-            && self.is_cold_block(&unit.key)?
-            && self.has_readfs();
-        // A time-out under a shorter limit than now, a recheck time-out, or a
-        // stale cached report_error from an earlier version is never reused.
-        if use_cache
-            && !self.fresh
-            && !needs_cold_reads
-            && let Some((outcome, timeout)) = self.db.get_cache(&cache_key)?
-            && outcome.report_error.is_none()
-            && !(outcome.timed_out && (recheck || timeout < self.config.timeout_secs))
-        {
+        let (cache_key, hit) = self.cached_result(unit, commit, phase, use_cache, recheck)?;
+        if let Some(outcome) = hit {
+            self.db
+                .record_run(&unit.key, commit, phase, false, "cached", 0, None, None)?;
             return Ok(EvalResult {
                 outcome,
                 cached: true,
@@ -381,6 +435,16 @@ impl<'a> EvalCtx<'a> {
         if use_cache && !(recheck && outcome.timed_out) {
             self.remember(&cache_key, unit, &outcome)?;
         }
+        self.db.record_run(
+            &unit.key,
+            commit,
+            phase,
+            false,
+            outcome_label(&outcome),
+            outcome.duration_ms,
+            outcome.cpu_user_ms,
+            outcome.cpu_sys_ms,
+        )?;
         // Bisect/confirm probes merge reads immediately (never replacing the main read set).
         if phase != "testing"
             && let ReadsOutcome::Touched(ref touched) = reads
@@ -455,6 +519,16 @@ enum DrillStep {
         outcome: RunOutcome,
     },
     Flaky,
+}
+
+fn outcome_label(outcome: &RunOutcome) -> &'static str {
+    if outcome.timed_out {
+        "timeout"
+    } else if outcome.passed {
+        "pass"
+    } else {
+        "fail"
+    }
 }
 
 fn binary_search_pass_fail(

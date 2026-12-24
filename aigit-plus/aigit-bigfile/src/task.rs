@@ -1,7 +1,7 @@
 //! `aigit bigfile task <文件>`：一份拆分任务，交给哪个 agent 都行。插件自己不拆。
 
 use crate::config::Config;
-use crate::files::{count_lines, is_regular, skipped_path};
+use crate::files::{count_lines, should_count};
 use crate::git::Repo;
 use crate::status::{active_changes, kind_words, row};
 use crate::{Result, err, list, outline, state, text};
@@ -27,7 +27,7 @@ pub fn collect(repo: &Repo, path: &str) -> Result<Value> {
     let Some(entry) = repo.entry(&main, path)? else {
         return no_file();
     };
-    if !is_regular(&entry.mode) || skipped_path(&cfg, path) {
+    if !should_count(&cfg, &entry.mode, path) {
         return no_file();
     }
     let Some(text) = repo.blobs(&[entry.oid])?.pop().flatten() else {

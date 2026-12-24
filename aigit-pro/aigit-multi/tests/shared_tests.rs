@@ -1,9 +1,39 @@
 //! 一台运行机、两台接收机。用真实测试程序和 agent，离线时按同一份提交和环境认结论。
 mod common;
-use aigit_plugin_kit::testing::build_bin;
-use common::{Cluster, MULTI, Machine};
+use common::{Cluster, Machine, plugin_bin};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+fn install_agent(author: &Machine) {
+    static AGENT: OnceLock<PathBuf> = OnceLock::new();
+    let agent = plugin_bin(&AGENT, "aigit-agent", "aigit-agent");
+    author.inner.link_bin(agent, "aigit-agent");
+    call(author, &["agent", "install"], 0);
+}
+
+// 本机作者需要有真实的会话地址，才能接收测试失败和用例消失的通知。
+fn author_worktree(author: &Machine, name: &str) -> PathBuf {
+    static HOST: OnceLock<PathBuf> = OnceLock::new();
+    let work = author.connect(name);
+    let host = plugin_bin(&HOST, "aigit-host-claude", "aigit-agent-claude");
+    author.inner.link_bin(&author.inner.aigit, "aigit");
+    let adapter = author.inner.link_bin(host, "aigit-agent-claude");
+    author.config("aigit-agent.host.claude.path", adapter.to_str().unwrap());
+    let event = json!({
+        "cwd": work, "session_id": "local-author",
+        "hook_event_name": "SessionStart", "source": "startup",
+    });
+    let started = author.inner.exec(
+        adapter,
+        &work,
+        &["hook", "SessionStart"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        Some(event.to_string().as_bytes()),
+    );
+    assert_eq!(started.code, 0, "{started:?}");
+    work
+}
 
 fn call(m: &Machine, args: &[&str], expected: i32) -> Value {
     let mut cmd = args.to_vec();
@@ -48,7 +78,8 @@ fn resume_runner(receiver: &Machine, runner: &Machine) {
 }
 
 fn install(c: &Cluster) {
-    let tests = build_bin(Path::new(MULTI), "aigit-test", "aigit-test");
+    static TESTS: OnceLock<PathBuf> = OnceLock::new();
+    let tests = plugin_bin(&TESTS, "aigit-test", "aigit-test");
     let runner = c.machines[0].machine_id();
     for (i, m) in c.machines.iter().enumerate() {
         m.inner.link_bin(&tests, "aigit-test");
@@ -77,9 +108,7 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     let c = Cluster::new("shared-tests", &["ci", "author", "observer"]);
     let (ci, author, observer) = (&c.machines[0], &c.machines[1], &c.machines[2]);
     install(&c);
-    let agent = build_bin(Path::new(MULTI), "aigit-agent", "aigit-agent");
-    author.inner.link_bin(agent, "aigit-agent");
-    call(author, &["agent", "install"], 0);
+    install_agent(author);
 
     assert_eq!(call(author, &["test", "run"], 2)["skipped"], true);
     assert_eq!(call(ci, &["test", "run"], 0)["passed"], true);
@@ -114,7 +143,7 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     );
     assert!(human.out.contains(&ci.machine_id()), "{human:?}");
 
-    let wt = author.connect("work");
+    let wt = author_worktree(author, "work");
     author.write(&wt, "broken.txt", "regression\n");
     author.publish_id(&wt);
     author.run_once_ok();
@@ -146,6 +175,7 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     assert_eq!(status["held"], json!([]), "{status}");
     let words = notes(author);
     assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(words[0]["to"]["ids"], json!(["local-author"]));
     assert_eq!(words[0]["todo"], true);
     assert_eq!(words[0]["paths"], json!(["broken.txt"]));
     author.run_once_ok();
@@ -180,11 +210,9 @@ fn a_side_landing_never_seen_as_a_draft_is_attributed_and_revertible() {
     let c = Cluster::new("offline-ci", &["ci", "author", "observer"]);
     let (ci, author, observer) = (&c.machines[0], &c.machines[1], &c.machines[2]);
     install(&c);
-    let agent = build_bin(Path::new(MULTI), "aigit-agent", "aigit-agent");
-    author.inner.link_bin(agent, "aigit-agent");
-    call(author, &["agent", "install"], 0);
+    install_agent(author);
     call(observer, &["versions", "uninstall"], 0);
-    let wt = author.connect("offline");
+    let wt = author_worktree(author, "offline");
     author.write(&wt, "broken.txt", "regression\n");
     let change = author.publish_id(&wt);
     author.land(&wt);
@@ -218,6 +246,7 @@ fn a_side_landing_never_seen_as_a_draft_is_attributed_and_revertible() {
     observer.run_once_ok();
     let words = notes(author);
     assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(words[0]["to"]["ids"], json!(["local-author"]));
     assert_eq!(words[0]["paths"], json!(["broken.txt"]));
     for m in [ci, observer] {
         let status = call(m, &["test", "status"], 0);
@@ -369,14 +398,12 @@ fn passing_junit_disappearances_are_local_notes_and_clear_on_restore() {
     let c = Cluster::new("shared-junit", &["ci", "author", "observer"]);
     let (ci, author, observer) = (&c.machines[0], &c.machines[1], &c.machines[2]);
     install(&c);
-    let agent = build_bin(Path::new(MULTI), "aigit-agent", "aigit-agent");
-    author.inner.link_bin(agent, "aigit-agent");
-    call(author, &["agent", "install"], 0);
+    install_agent(author);
     for m in &c.machines {
         m.config("aigit-test.cmd", "cp suite.xml report.xml");
         m.config("aigit-test.report", "report.xml");
     }
-    let wt = author.connect("work");
+    let wt = author_worktree(author, "work");
     let land_report = |xml: &str| {
         author.write(&wt, "suite.xml", xml);
         author.land(&wt);
@@ -407,6 +434,7 @@ fn passing_junit_disappearances_are_local_notes_and_clear_on_restore() {
     let key = "aigit-test-gone:all";
     let words = agent_notes(author, key);
     assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(words[0]["to"]["ids"], json!(["local-author"]));
     assert_eq!(words[0]["todo"], false);
     assert_eq!(words[0]["paths"], json!(["suite.xml"]));
     author.run_once_ok();

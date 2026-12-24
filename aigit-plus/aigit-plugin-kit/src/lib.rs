@@ -21,6 +21,7 @@ pub mod tell;
 pub mod testing;
 pub mod util;
 pub mod version;
+pub mod versioned_json;
 
 pub use util::{format_age, format_duration};
 

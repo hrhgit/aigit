@@ -24,6 +24,11 @@ pub fn skipped_path(cfg: &Config, path: &str) -> bool {
     LOCK_NAMES.iter().any(|p| glob::matches(p, path)) || glob::matches_any(&cfg.exclude, path)
 }
 
+/// 版本中的普通文件还要通过路径筛选，大小门槛由各入口决定。
+pub(crate) fn should_count(cfg: &Config, mode: &str, path: &str) -> bool {
+    is_regular(mode) && !skipped_path(cfg, path)
+}
+
 /// 行数：每个换行算一行，最后一行没有换行也算。含 NUL 的是二进制，给 `None`。
 pub fn count_lines(data: &[u8]) -> Option<u64> {
     if data.contains(&0) {
@@ -49,7 +54,7 @@ pub fn lines_on(repo: &Repo, cfg: &Config, commit: &str, path: &str) -> Result<O
     let Some(e) = repo.entry(commit, path)? else {
         return Ok(None);
     };
-    if !is_regular(&e.mode) || skipped_path(cfg, path) {
+    if !should_count(cfg, &e.mode, path) {
         return Ok(None);
     }
     let Some(bytes) = repo.blobs(std::slice::from_ref(&e.oid))?.pop().flatten() else {
@@ -128,6 +133,9 @@ mod tests {
         assert!(!skipped_path(&cfg, "src/lock.rs"));
         assert!(is_regular("100644") && is_regular("100755"));
         assert!(!is_regular("120000") && !is_regular("160000"));
+        assert!(should_count(&cfg, "100755", "src/lock.rs"));
+        assert!(!should_count(&cfg, "100644", "Cargo.lock"));
+        assert!(!should_count(&cfg, "120000", "link"));
         let l = Limits { warn: 2, max: 4 };
         assert_eq!(Over::of(2, l), Over::None);
         assert_eq!(Over::of(3, l), Over::Warn);

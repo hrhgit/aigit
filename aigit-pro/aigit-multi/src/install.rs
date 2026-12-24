@@ -41,7 +41,7 @@ pub struct InstallOpts {
 }
 
 impl InstallOpts {
-    fn sheets(&self) -> Option<bool> {
+    pub(crate) fn sheets(&self) -> Option<bool> {
         if self.main_only {
             Some(false)
         } else if self.drafts || self.no_drafts {

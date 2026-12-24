@@ -1,0 +1,22 @@
+# 958b6feb  每行用函数内一行定位，最后一列是看分数前的判据
+1	status:289	alarms:40	列表和警报各自排除已完成、过时和冲突压下的提醒，撤回与来源附注的例外各自保留
+1	events:328	delivery/turn:76	事件和下轮交接各自拼出仍有效的待办，是否属于当前人另算
+1	landing/triggers:321	landing/outcome:167	提交时又拼了一次有主干冲突且同因落地失败才压下
+1	state:454	status:355	两边自行认定仍活跃的落地条目，都要核对种类和状态
+1	turn_wait:329	delivery/turn:46	等待和交接都决定本次可否续行，已续行与宿主允许都需要核对
+1	delivery/note:381	delivery/select:29	按文件结算的两类提醒清单同时决定已完成和哪些路径还能触发
+1	hook:154	hook_after:97	两个工具时机都用操作前后是否还有占位判断最后一项刚释放
+0	delivery/turn:50	delivery/wake:118	回合结束和空闲叫醒调用同一个筛选函数，各传自己的场景
+0	delivery/hook:141	delivery/turn:28	挑未读与写回已选地址使用现成的地址判断
+0	wake:275	turn:328	判断谁能收到交给同一个 hears_actor，主会话和当前人参数不同
+0	status:322	delivery/receipt:180	列表只显示写回执，在途还含叫醒，两者共用写回执判断
+0	delivery/turn:79	delivery/wake:163	无法续行和没收到叫醒确认都会延后，触发原因不同
+0	wake:125	alarms:122	能否叫醒和空闲未落地是否报警各有条件
+0	delivery/access:121	delivery/hook:141	来源组要不要生成附注和已有附注能不能交付分属两步
+0	delivery/note:426	delivery/select:20	删除路径与投递都复用在途判断
+0	status:297	delivery/note:692	副本展示和原地清理共用删除路径方法
+0	session/mod:124	session/deferred:45	跨目录来源身份和解锁后快照是否失效是两种核对
+0	delivery/wake:141	delivery/turn:28	叫醒与回合交接共用地址匹配方法
+0	state:519	delivery/wake:163	会话重置和延后叫醒是不同的状态变更
+0	delivery/access:187	hook:253	结清已读来源和检测待发来源分属两步
+0	tell:362	delivery/note:508	选人委托给 writers_for，调用方决定找不到时的做法

@@ -1,5 +1,6 @@
 //! 本机共享状态与 Git 事实引用的读写。
 use aigit_max_kit::{MESSAGE_FORMAT, MessageState};
+use aigit_plugin_kit::versioned_json::VersionedJson;
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git};
 use std::path::PathBuf;
 
@@ -77,10 +78,9 @@ pub fn merge_sources(git: &Git, sources: &[(String, String)]) -> Result<MessageS
 }
 
 fn decode_state(bytes: &[u8]) -> Result<MessageState> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    if value["format"].as_u64() != Some(u64::from(MESSAGE_FORMAT)) {
-        return err("format", "消息数据格式不受支持，旧数据已保留但未载入");
-    }
+    let value = VersionedJson::parse(bytes, "format", &[u64::from(MESSAGE_FORMAT)])
+        .map_err(|_| Error::new("format", "消息数据格式不受支持，旧数据已保留但未载入"))?
+        .into_value();
     serde_json::from_value(value).map_err(|error| Error::new("format", error.to_string()))
 }
 

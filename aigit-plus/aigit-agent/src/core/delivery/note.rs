@@ -352,12 +352,38 @@ impl Note {
         }
     }
 
+    /// Discard this turn's triggers without settling a receipt or a future turn.
+    pub(in crate::core) fn clear_turn_triggers(&mut self) {
+        self.before_model.clear();
+        self.due.clear();
+        self.set_due_tree(None);
+    }
+
+    pub(super) fn clear_unused_due_tree(&mut self) {
+        if self.due.is_empty() {
+            self.set_due_tree(None);
+        }
+    }
+
+    pub(in crate::core) fn refresh_unread_text(&mut self) {
+        let Some(pf) = &self.per_file else { return };
+        let remaining: Vec<String> = self
+            .paths
+            .iter()
+            .filter(|p| !self.told.contains(p))
+            .cloned()
+            .collect();
+        if !remaining.is_empty() {
+            self.text = texts::fill_at(&pf.template, &remaining, &pf.spots);
+        }
+    }
+
     pub fn is_waking(&self, at: u64) -> bool {
         self.waking_until.is_some_and(|until| at < until)
     }
 
     /// Unattached one-shot core plain note (e.g. main-checkout write warning).
-    pub(super) fn is_unattached_core_note(&self) -> bool {
+    pub(in crate::core) fn is_unattached_core_note(&self) -> bool {
         self.from == CORE && !self.todo && self.paths.is_empty()
     }
 
@@ -374,11 +400,19 @@ impl Note {
         }
     }
 
+    pub(super) fn settles_per_file(&self) -> bool {
+        self.peer.is_some() || self.read_clears
+    }
+
+    pub(in crate::core) fn is_unfinished_todo(&self) -> bool {
+        self.todo && !self.finished()
+    }
+
     /// An attached note finishes once its accessor has read it (`peer` and
     /// `read_clears` settle per file). An explicitly addressed note finishes
     /// once every named recipient has read this revision.
     pub fn finished(&self) -> bool {
-        if self.peer.is_some() || self.read_clears {
+        if self.settles_per_file() {
             return self.paths.iter().all(|path| self.told.contains(path));
         }
         match &self.to {
@@ -396,13 +430,9 @@ impl Note {
             }
         }
         self.told = self.paths.clone();
-        self.before_model.clear();
-        self.due.clear();
+        self.clear_turn_triggers();
         self.due_next_turn = false;
-        self.set_due_tree(None);
-        self.waking_until = None;
-        self.wake_unconfirmed = false;
-        self.pending = None;
+        self.reset_delivery();
         self.said.get_or_insert(at);
     }
 
@@ -438,9 +468,7 @@ impl Note {
         }
         self.told = keep_in(&self.told, &self.paths);
         self.due = keep_in(&self.due, &self.paths);
-        if self.due.is_empty() {
-            self.set_due_tree(None);
-        }
+        self.clear_unused_due_tree();
         if let Some(pf) = self.per_file.as_mut() {
             let keep: Option<HashSet<&str>> =
                 (self.paths.len() > 32).then(|| self.paths.iter().map(String::as_str).collect());
@@ -450,15 +478,7 @@ impl Note {
             };
             pf.spots.retain(|p, _| has(p));
             pf.hunks.retain(|p, _| has(p));
-            let remaining: Vec<String> = self
-                .paths
-                .iter()
-                .filter(|p| !self.told.contains(p))
-                .cloned()
-                .collect();
-            if !remaining.is_empty() {
-                self.text = texts::fill_at(&pf.template, &remaining, &pf.spots);
-            }
+            self.refresh_unread_text();
         }
         true
     }

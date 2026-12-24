@@ -111,11 +111,8 @@ fn build_dry_run_actions(repo: &Repo, input: &DryRunInput<'_>) -> Result<Vec<Str
     }
 
     let mut config_writes = vec![format!("aigit-multi.remote = {}", input.opts.remote)];
-    if input.opts.main_only {
-        config_writes.push("aigit-multi.versions = false".to_string());
-    }
-    if input.opts.drafts || input.opts.no_drafts {
-        config_writes.push("aigit-multi.versions = true".into());
+    if let Some(versions) = input.opts.sheets() {
+        config_writes.push(format!("aigit-multi.versions = {versions}"));
     }
     if input.opts.drafts && input.current.drafts.is_none() {
         config_writes.push("aigit-multi.drafts = v1:versions".into());

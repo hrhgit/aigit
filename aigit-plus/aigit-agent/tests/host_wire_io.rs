@@ -300,17 +300,14 @@ fn never_ack_and_late_stdin_close_release_pending_and_keep_other_dir_usable() {
     drop(late_stdin);
     assert_eq!(a.pending("work").unwrap()["sent"], false);
 
-    // 2) Close stdin late BEFORE timeout (0.6 s) -> exits promptly after EOF.
+    // 2) Close stdin while the host is waiting for confirmation, before timeout.
     let mut c2 = a.start(&a.request("turn_end"));
     assert_eq!(read_json(&mut c2)["ack"], true);
-    let s2 = c2.stdin.take().unwrap();
-    let closer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        drop(s2);
-    });
+    assert_eq!(a.pending("work").unwrap()["sent"], true);
+    assert!(c2.try_wait().unwrap().is_none());
+    drop(c2.stdin.take().unwrap());
     let t2 = Instant::now();
     assert!(!wait_bounded(&mut c2, PROMPT_BOUND).success());
-    closer.join().unwrap();
     assert!(t2.elapsed() < PROMPT_BOUND);
     assert_eq!(read_json(&mut c2)["ok"], false);
     assert_eq!(a.pending("work").unwrap()["sent"], false);
