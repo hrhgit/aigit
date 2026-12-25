@@ -1,0 +1,144 @@
+//! User-local distribution packages. Repository registration stays with each plugin.
+
+mod archive;
+mod manifest;
+mod store;
+
+use aigit_plugin_kit::{Global, Result, err, platform};
+use clap::{Args, Parser, Subcommand};
+use semver::Version;
+use serde_json::json;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
+
+const PROGRAM: &str = "aigit-plugins";
+
+#[derive(Parser)]
+#[command(name = PROGRAM, version, about = "管理独立安装的 aigit 插件包")]
+struct Cli {
+    #[command(flatten)]
+    global: Global,
+    /// aigit 安装根目录，默认使用 AIGIT_INSTALL_ROOT 或 ~/.local/aigit
+    #[arg(long, global = true)]
+    install_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// 列出已启用的独立插件
+    List,
+    /// 从本地发行包安装或切换到指定版本
+    Install(Source),
+    /// 升级到本地发行目录中的新版
+    Update(Source),
+    /// 退回到上一次启用的版本
+    Rollback { id: String },
+    /// 卸载独立插件包，保留仓库配置和插件数据
+    Remove { id: String },
+    /// 运行独立包中当前生效的程序
+    Exec {
+        id: String,
+        /// 包内的程序名，省略时使用 aigit-<插件名>
+        #[arg(long)]
+        bin: Option<String>,
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+}
+
+#[derive(Args)]
+struct Source {
+    id: String,
+    /// 指定本地压缩包，校验文件为相邻的 .sha256
+    #[arg(long)]
+    from: Option<PathBuf>,
+    /// 精确选择一个版本
+    #[arg(long)]
+    version: Option<Version>,
+}
+
+fn main() {
+    aigit_plugin_kit::version::handle(PROGRAM, env!("CARGO_PKG_VERSION"));
+    let cli: Cli = aigit_plugin_kit::cli::parse(&[]);
+    match run(&cli) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => cli.global.fail(PROGRAM, &e, 1),
+    }
+}
+
+fn run(cli: &Cli) -> Result<i32> {
+    let start = cli.global.start()?;
+    let install_dir = cli
+        .install_dir
+        .clone()
+        .or_else(|| env_path("AIGIT_INSTALL_ROOT"))
+        .or_else(|| platform::home_dir().map(|home| home.join(".local/aigit")));
+    let Some(install_dir) = install_dir else {
+        return err("install_dir", "找不到用户目录，请指定 --install-dir");
+    };
+    let store = store::Store::new(start.join(install_dir).join("plugins"));
+    let change = match &cli.command {
+        Action::List => {
+            let plugins = store.list()?;
+            let text = plugins
+                .iter()
+                .map(|plugin| format!("{} {}", plugin.id, plugin.version))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = if text.is_empty() {
+                "没有独立安装的插件".into()
+            } else {
+                text
+            };
+            cli.global
+                .say(json!({"ok": true, "plugins": plugins}), text);
+            return Ok(0);
+        }
+        Action::Install(source) => install(&store, &start, source, false)?,
+        Action::Update(source) => install(&store, &start, source, true)?,
+        Action::Rollback { id } => store.rollback(id)?,
+        Action::Remove { id } => store.remove(id)?,
+        Action::Exec { id, bin, args } => {
+            let exe = store.executable(id, bin.as_deref())?;
+            let status = Command::new(exe)
+                .current_dir(start)
+                .env("AIGIT_EXE", aigit_plugin_kit::aigit::exe())
+                .args(args)
+                .status()?;
+            return Ok(status.code().unwrap_or(1));
+        }
+    };
+    cli.global.say(
+        json!({"ok": true, "changed": change.changed, "plugin": change.plugin}),
+        change.text(),
+    );
+    Ok(0)
+}
+
+fn install(
+    store: &store::Store,
+    start: &std::path::Path,
+    source: &Source,
+    update: bool,
+) -> Result<store::Change> {
+    let release = env_path("AIGIT_RELEASE_DIR")
+        .or_else(|| platform::home_dir().map(|home| home.join("aigit-releases")));
+    let release = release.map(|path| start.join(path).join("plugins"));
+    let from = source.from.as_ref().map(|path| start.join(path));
+    store.install(
+        &source.id,
+        from.as_deref(),
+        source.version.as_ref(),
+        release.as_deref(),
+        update,
+    )
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}

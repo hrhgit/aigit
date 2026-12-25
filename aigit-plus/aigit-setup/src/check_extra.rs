@@ -75,8 +75,13 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
             format!("{} 不在 git 仓库里，没有额外宿主可检查", start.display()),
         );
     };
-    let saved = SavedConfig::load(Some(git))?;
-    let resolved = config::resolve(&saved, None, config::FilterArgs::default())?;
+    let saved = SavedConfig::load_at(Some(git), Some(&ctx.start))?;
+    let resolved = config::resolve_at(
+        &saved,
+        None,
+        config::FilterArgs::default(),
+        Some(&ctx.start),
+    )?;
     let dirs = repo::list_workdirs(&ctx);
     let mut notices = Vec::new();
     let hosts = ext_hosts_steps::check(&ctx, &dirs, global, Some(id), &mut notices)?;

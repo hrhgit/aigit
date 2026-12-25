@@ -34,6 +34,10 @@ python3 release/tests/offline_walkthrough.py --bin-dir "$CARGO_TARGET_DIR/debug"
 4. **安装包 `hosts/`、手编配置保护与 `disk prune`**。用隔离的假 `claude`、`agy` 验证 `<prefix>/current/hosts/` 和新目录自动补装。核对项目操作、预演及检查调用假 `codex` 的次数均为零。显式全局装卸时，核对市场和缓存的两份隐藏清单及八条 hook 命令，要求每条命令都使用登记的 `aigit-agent-codex` 绝对路径。手改 `.claude/settings.json` 并放置额外用户文件，验证技能可见、`disk prune`（Linux）回收纯生成目录并保留手编目录、`setup --remove` 保留用户键并清理纯生成空壳。
 5. **重装、程序退回与切回**：验证同版本幂等重装、`--from <包> --force` 覆盖重装、`--rollback --dry-run` 与实跑退回 `0.2.9`（核对 `current`、`RELEASE.txt`、`aigit-web` 随旧版换下且未留在 `current/bin`、不删 `0.3.0` 目录、退回后既有中心 `setup --check` 与 `status` 正常）、无更早版本再次 `--rollback` 报错、`--version 0.3.0` 直接切回、`--keep 1` 清理旧版本、PATH 启动文件无重复行及整套 `aigit setup --remove`。
 
+## 独立插件包测试
+
+`cargo test -p aigit --test release plugins::` 检查 `--plugin` 预演、目标系统和参数约束。加 `AIGIT_TEST_LONG=1` 会实际构建 Linux 的 `disk` 单插件包，核对摘要、归档内容和 `plugin.json`。
+
 ## 隔离与证明边界
 
 - **隔离措施**：全部文件位于 `mktemp` 临时目录；显式覆盖 `HOME`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_NOSYSTEM=1`、`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`DSH_HOME`、`AIGIT_INSTALL_ROOT`、`AIGIT_RELEASE_DIR`；`PATH` 仅暴露白名单系统工具软链接目录（不含 `curl`/`wget`、`aigit*` 及真实 `claude`/`codex`/`agy`/`dsh`）。

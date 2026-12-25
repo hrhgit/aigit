@@ -13,6 +13,7 @@ pub mod ext_hosts_steps;
 mod ext_targets;
 pub mod generated;
 pub mod hosts;
+pub mod installed;
 pub mod main_hook;
 pub mod multi;
 pub mod notices;

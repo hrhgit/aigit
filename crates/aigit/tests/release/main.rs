@@ -7,6 +7,8 @@ mod glibc;
 mod install;
 #[cfg(unix)]
 mod package;
+#[cfg(unix)]
+mod plugins;
 
 use common::{AIGIT, Lab};
 use serde_json::Value;

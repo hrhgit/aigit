@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "graph",
+  "entrypoints": ["aigit-graph"],
+  "interfaces": {},
+  "capabilities": {"commands": ["graph"], "points": []}
+}

@@ -1,0 +1,16 @@
+[package]
+name = "aigit-plugins"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+clap.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }

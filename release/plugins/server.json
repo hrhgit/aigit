@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "server",
+  "entrypoints": ["aigit-server"],
+  "interfaces": {"server_check": 1},
+  "capabilities": {"commands": ["server"], "points": []}
+}

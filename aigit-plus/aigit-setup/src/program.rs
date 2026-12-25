@@ -33,6 +33,7 @@ pub struct ProgramResolution {
     pub name: String,
     pub program: String,
     pub(super) target: Option<PathBuf>,
+    pub(super) package_bin: Option<PathBuf>,
     /// `aigit` 当前实际会分派到的程序路径；若登记路径指向不存在的文件则为 `None`。
     pub effective: Option<PathBuf>,
     pub(super) state: ProgramState,
@@ -254,12 +255,20 @@ pub fn find_runnable_aigit() -> Option<PathBuf> {
 
 /// 解析受管插件（`setup` / 内置 6 插件 / `multi`）的目标程序与 `.git/config` 登记状态。
 pub fn resolve(git: Option<&Git>, name: &str) -> Result<ProgramResolution> {
+    resolve_at(git, name, None)
+}
+
+pub fn resolve_at(
+    git: Option<&Git>,
+    name: &str,
+    start: Option<&Path>,
+) -> Result<ProgramResolution> {
     let own_exe = self_exe();
     let own_dir = own_exe
         .as_deref()
         .filter(|e| is_standard_filename(e, crate::PROGRAM))
         .and_then(Path::parent);
-    resolve_with(git, name, own_dir, own_exe.as_deref())
+    resolve_with_at(git, name, own_dir, own_exe.as_deref(), start)
 }
 
 /// 供 `ext_hosts` 定位底座 `aigit-agent`：保留合法自定义覆盖，否则优先显式 `pluginPath`、本安装目录、`PATH`。
@@ -269,15 +278,37 @@ pub fn resolve_agent_for_extra_hosts(git: Option<&Git>) -> Result<PathBuf> {
         .to_path_buf())
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_with(
     git: Option<&Git>,
     name: &str,
     own_bin_dir: Option<&Path>,
     own_exe: Option<&Path>,
 ) -> Result<ProgramResolution> {
+    resolve_with_at(git, name, own_bin_dir, own_exe, None)
+}
+
+fn resolve_with_at(
+    git: Option<&Git>,
+    name: &str,
+    own_bin_dir: Option<&Path>,
+    own_exe: Option<&Path>,
+    start: Option<&Path>,
+) -> Result<ProgramResolution> {
     let program = format!("aigit-{name}");
     let plugin_paths = git.map(aigit::plugin_paths).unwrap_or_default();
-    let target = find_target(&plugin_paths, own_bin_dir, own_exe, name, &program);
+    let independent = if is_static_program(name) {
+        None
+    } else {
+        crate::installed::installed_plugin_at(name, start)?
+    };
+    let package_bin_candidate = independent
+        .as_ref()
+        .and_then(|plugin| plugin.bin_dir().map(Path::to_path_buf));
+    let target = independent
+        .as_ref()
+        .map(|plugin| plugin.executable.clone())
+        .or_else(|| find_target(&plugin_paths, own_bin_dir, own_exe, name, &program));
 
     let Some(git) = git else {
         let effective = target.clone();
@@ -285,6 +316,7 @@ pub(crate) fn resolve_with(
             name: name.to_string(),
             program,
             target,
+            package_bin: package_bin_candidate,
             effective,
             state: ProgramState::Aligned,
         });
@@ -292,6 +324,7 @@ pub(crate) fn resolve_with(
 
     let key = format!("aigit.{name}.program");
     let pinned = git.config(&key)?.filter(|p| !p.trim().is_empty());
+    let package_bin = pinned.is_none().then_some(package_bin_candidate).flatten();
     let explicit = pinned.is_some();
     let registered = match &pinned {
         Some(pin) => Some(pin.clone()),
@@ -318,6 +351,7 @@ pub(crate) fn resolve_with(
             name: name.to_string(),
             program,
             target,
+            package_bin,
             effective: dispatched,
             state,
         });
@@ -351,9 +385,16 @@ pub(crate) fn resolve_with(
         name: name.to_string(),
         program,
         target,
+        package_bin,
         effective,
         state,
     })
+}
+
+fn is_static_program(name: &str) -> bool {
+    name == crate::NAME
+        || name == "multi"
+        || Plugin::ALL.iter().any(|plugin| plugin.as_str() == name)
 }
 
 fn find_target(

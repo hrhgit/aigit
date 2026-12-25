@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "platform",
+  "entrypoints": ["aigit-platform"],
+  "interfaces": {},
+  "capabilities": {"commands": ["platform"], "points": []}
+}

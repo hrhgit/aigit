@@ -105,8 +105,8 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
         );
     }
     let mut ctx = RepoContext::inspect(&opts.start)?;
-    let saved = SavedConfig::load(ctx.git.as_ref())?;
-    let resolved = config::resolve(
+    let saved = SavedConfig::load_at(ctx.git.as_ref(), Some(&ctx.start))?;
+    let resolved = config::resolve_at(
         &saved,
         opts.role,
         config::FilterArgs {
@@ -115,6 +115,7 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
             no_only: opts.no_only,
             no_skip: opts.no_skip,
         },
+        Some(&ctx.start),
     )?;
     let mode = if opts.dry_run {
         RunMode::DryRun

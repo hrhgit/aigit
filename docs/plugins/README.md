@@ -58,6 +58,7 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
+| `packages.md` | 用 `aigit plugins` 安装、升级与退回独立插件包 |
 | `kernel-interface/README.md` | 内核接口清单：总览与配置（读请求、写请求、事件、错码在同目录下各一篇） |
 | `multi-machine.md` | 多机使用的本机接口、侧边落地与本机目录归属。跨机交接见 [多机子插件接口](../multi/protocol.md) |
 | `conventions.md` | 插件的约定 |

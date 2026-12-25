@@ -60,6 +60,10 @@ release/package.sh --target x86_64-pc-windows-gnu
 
 # 预演打包计划，不编译、不写文件
 release/package.sh --dry-run
+
+# 打一个独立插件包
+release/package.sh --plugin disk --target x86_64-unknown-linux-gnu
+release/package.sh --plugin agent --target x86_64-pc-windows-gnu
 ```
 
 - **Linux 构建前提与 glibc 2.28 基线**：新构建机（如 Ubuntu 24.04，glibc 2.39）直接 `cargo build` 编出的程序在较旧服务器（如 Ubuntu 22.04，glibc 2.35）上会因缺少新版 `GLIBC_x.y` 符号无法启动。打 Linux GNU 目标（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）时，`release/package.sh` 默认改用 `cargo zigbuild --target <triple>.2.28`（产物目录名和包名仍为 `<triple>`），把最低要求钉在 **glibc 2.28**——刚好覆盖 Debian 10、RHEL/Rocky/Alma 8、Ubuntu 20.04/22.04 及之后的常见 Linux 发行版，同时与 Rust 及 `rusqlite`/`gix` 依赖链兼容。平时开发和跑测试照常用 `cargo build` / `cargo test`，只在打包时用 `cargo zigbuild`。
@@ -90,6 +94,14 @@ release/package.sh --dry-run
 | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | 默认排除 `aigit-pro/` 下的程序（传 `--with-multi` 可带入）与 `aigit-readfs`（已冻结，传 `--with-readfs` 可带入）；默认走 `cargo zigbuild --target <triple>.2.28`（需 `cargo-zigbuild` 与 `zig`，要求 glibc 2.28 以上），传 `--native-glibc` 可改用本机 `cargo build` |
 | `x86_64-pc-windows-gnu` | `.zip` | 默认排除 `aigit-pro/` 下的程序（传 `--with-multi` 可带入）与 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；Linux/WSL 下经 mingw-w64 交叉编译 |
 | `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 默认排除 `aigit-pro/` 下的程序（传 `--with-multi` 可带入）与 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；脚本保留目标参数，Linux/WSL 机器无法编译，需在 macOS 上或配好交叉 SDK 的环境构建 |
+
+### 独立插件包
+
+`--plugin <名字>` 从 `release/plugins/<名字>.json` 读发行单元。版本取该单元入口的 Cargo 版本，所有入口须同版。`--dry-run` 可预览选中的程序、资源和产物位置。`--with-multi`、`--with-readfs` 用于聚合包。
+
+- 源清单的 `entrypoints` 列 Cargo 可执行目标名，`interfaces` 记录使用的版本化协议，`capabilities` 列公开命令和 aigit 登记点。`platforms` 可限制系统，例如 `readfs` 只支持 Linux。`assets` 把包内目录名映射到仓库内的资源目录。`agent` 的发行单元含 `aigit-who`、四家适配程序和 `hosts/`。
+- 产物为 `aigit-<名字>-<版本>-<目标平台>.<后缀>` 和对应的 `.sha256`，默认放在 `~/aigit-releases/plugins/<名字>/<版本>/`。`AIGIT_RELEASE_DIR` 可换根目录，`--out` 可指定最终输出目录。
+- 包内 `plugin.json` 带发行版本、构建提交和目标平台。入口路径相对于包根，Windows 路径带 `.exe`。包内还有 `bin/`、清单指定的资源目录和 `RELEASE.txt`。聚合包提供 `aigit plugins`，用来[安装和管理独立插件包](plugins/packages.md)。
 
 ## 安装、升级与退回（`release/install.sh`、`release/install.ps1`）
 

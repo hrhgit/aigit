@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "multi",
+  "entrypoints": ["aigit-multi"],
+  "interfaces": {"kernel_request": 2, "multi_facts": 1},
+  "capabilities": {"commands": ["multi"], "points": ["on-event", "status"]}
+}

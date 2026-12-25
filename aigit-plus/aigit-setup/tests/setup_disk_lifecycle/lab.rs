@@ -132,6 +132,24 @@ fn isolated_path(own: &Path) -> OsString {
     std::env::join_paths(std::iter::once(own.to_path_buf()).chain(kept)).unwrap()
 }
 
+/// `aigit-disk` 的 debug 构建在临时仓库里读这份快照，避免联测依赖宿主机的
+/// `/proc` 可见性和 `aigit-platform` 授权流程。
+fn configure_disk_processes(repo: &mut TestRepo) {
+    repo.set_env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1");
+    if cfg!(debug_assertions) && platform::supports_process_table() {
+        repo.set_env("AIGIT_DISK_TEST_ROOT", repo.root.display().to_string());
+        let table = aigit_plugin_kit::platform::ProcessTable {
+            procs: Vec::new(),
+            skipped: 0,
+        };
+        fs::write(
+            repo.root.join("processes.json"),
+            serde_json::to_vec(&table).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 pub struct LifecycleLab {
     pub repo: TestRepo,
     pub home: PathBuf,
@@ -156,6 +174,7 @@ impl LifecycleLab {
 
     fn build(name: &str, with_agy_and_demo: bool) -> Self {
         let mut repo = TestRepo::new("aigit-setup-disk-it", name, SETUP_BIN);
+        configure_disk_processes(&mut repo);
         let (agent_bin, disk_bin) = cached_real_bins();
         let aigit_bin = repo.aigit.clone();
         repo.link_bin(&aigit_bin, "aigit");

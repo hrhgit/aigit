@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "mergedriver",
+  "entrypoints": ["aigit-mergedriver"],
+  "interfaces": {},
+  "capabilities": {"commands": ["mergedriver"], "points": ["status"]}
+}

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-fn run_package_sh(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+pub(super) fn run_package_sh(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
     let mut cmd = Command::new("bash");
     cmd.arg(repo_root().join("release/package.sh")).args(args);
     for (k, v) in envs {
@@ -20,7 +20,7 @@ fn run_package_sh(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String)
     )
 }
 
-fn included_line(dry_out: &str) -> &str {
+pub(super) fn included_line(dry_out: &str) -> &str {
     dry_out
         .lines()
         .find(|line| line.contains("包含程序"))
@@ -323,7 +323,7 @@ fn install_script_with_multi_dispatches_help_and_follows_upgrade_rollback() {
     assert!(out.contains("aigit-multi 0.2.0 help"), "out={out}");
 }
 
-fn verify_archive_sha(out_dir: &Path, archive_name: &str) -> String {
+pub(super) fn verify_archive_sha(out_dir: &Path, archive_name: &str) -> String {
     let archive = out_dir.join(archive_name);
     let sha = out_dir.join(format!("{archive_name}.sha256"));
     assert!(archive.is_file(), "missing {}", archive.display());
@@ -349,7 +349,7 @@ fn verify_archive_sha(out_dir: &Path, archive_name: &str) -> String {
     String::from_utf8(list.stdout).unwrap()
 }
 
-fn read_archive_file(archive: &Path, pkg_root: &str, relative: &str) -> String {
+pub(super) fn read_archive_file(archive: &Path, pkg_root: &str, relative: &str) -> String {
     let out = Command::new("tar")
         .args(["-xOf"])
         .arg(archive)
@@ -470,6 +470,7 @@ pub(super) fn assert_default_linux_archive(
         "/bin/aigit-agent-dsh\n",
         "/bin/aigit-bigfile\n",
         "/bin/aigit-platform\n",
+        "/bin/aigit-plugins\n",
         "/hosts/agy/plugin.json\n",
         "/hosts/agy/hooks.json\n",
         "/hosts/claude/.claude-plugin/plugin.json\n",
@@ -604,6 +605,7 @@ fn package_script_real_linux_build_and_install() {
             "aigit-agent-codex",
             "aigit-agent-dsh",
             "aigit-platform",
+            "aigit-plugins",
         ],
     );
     assert!(!home.join(".local/aigit/current/bin/aigit-readfs").exists());

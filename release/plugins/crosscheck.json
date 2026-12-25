@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "crosscheck",
+  "entrypoints": ["aigit-crosscheck"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["crosscheck"], "points": ["on-event", "status"]}
+}

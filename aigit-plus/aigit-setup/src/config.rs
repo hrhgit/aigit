@@ -3,7 +3,10 @@
 use crate::{Result, err};
 use aigit_plugin_kit::git::Git;
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+use std::path::Path;
+
+use crate::installed::installed_plugins_at;
 
 pub const KEY_ROLE: &str = "aigit-setup.role";
 pub const KEY_ONLY: &str = "aigit-setup.only";
@@ -64,8 +67,7 @@ impl Role {
 }
 
 /// `aigit-setup` 管理的内置插件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Plugin {
     Agent,
     Crosscheck,
@@ -73,6 +75,14 @@ pub enum Plugin {
     Mergedriver,
     Test,
     Web,
+    /// 从用户本地独立包发现的插件。
+    ///
+    /// 每次发现只为字符串保留一份静态存储，让 setup 现有的数据结构继续保持 `Copy`。
+    /// 发现范围受已安装插件数量限制，setup 进程也会很快退出。
+    Dynamic {
+        id: &'static str,
+        program: &'static str,
+    },
 }
 
 impl Plugin {
@@ -93,6 +103,7 @@ impl Plugin {
             Self::Mergedriver => "mergedriver",
             Self::Test => "test",
             Self::Web => "web",
+            Self::Dynamic { id, .. } => id,
         }
     }
 
@@ -104,6 +115,7 @@ impl Plugin {
             Self::Mergedriver => "aigit-mergedriver",
             Self::Test => "aigit-test",
             Self::Web => "aigit-web",
+            Self::Dynamic { program, .. } => program,
         }
     }
 
@@ -129,6 +141,36 @@ impl Plugin {
             }
         }
     }
+
+    fn dynamic(id: &str) -> Self {
+        let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
+        let program: &'static str = Box::leak(format!("aigit-{id}").into_boxed_str());
+        Self::Dynamic { id, program }
+    }
+}
+
+impl Serialize for Plugin {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+fn parse_available_plugin(raw: &str, available: &[Plugin]) -> Result<Plugin> {
+    match Plugin::parse(raw) {
+        Ok(plugin) => Ok(plugin),
+        Err(error) if error.code == "usage" => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            available
+                .iter()
+                .copied()
+                .find(|plugin| plugin.as_str() == normalized)
+                .ok_or(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// 仓库 git 配置里已经记下的 `aigit-setup.*` 值。
@@ -143,17 +185,23 @@ pub struct SavedConfig {
 impl SavedConfig {
     /// 只读加载 `aigit-setup.*`；如果不在仓库里则返空默认值。
     pub fn load(git: Option<&Git>) -> Result<Self> {
+        Self::load_at(git, None)
+    }
+
+    /// 同 [`Self::load`]，并以 `start` 解析相对的 `AIGIT_INSTALL_ROOT`。
+    pub fn load_at(git: Option<&Git>, start: Option<&Path>) -> Result<Self> {
         let Some(git) = git else {
             return Ok(Self::default());
         };
+        let available = available_plugins_at(start)?;
         let role = match git.config(KEY_ROLE)? {
             Some(v) if !v.trim().is_empty() => Some(Role::parse(&v)?),
             _ => None,
         };
-        let only = parse_saved_plugins(git.config(KEY_ONLY)?, KEY_ONLY)?;
-        let skip = parse_saved_plugins(git.config(KEY_SKIP)?, KEY_SKIP)?;
-        let managed =
-            parse_saved_plugins(git.config(KEY_PLUGINS)?, KEY_PLUGINS)?.unwrap_or_default();
+        let only = parse_saved_plugins(git.config(KEY_ONLY)?, KEY_ONLY, &available)?;
+        let skip = parse_saved_plugins(git.config(KEY_SKIP)?, KEY_SKIP, &available)?;
+        let managed = parse_saved_plugins(git.config(KEY_PLUGINS)?, KEY_PLUGINS, &available)?
+            .unwrap_or_default();
         Ok(Self {
             role,
             only,
@@ -163,7 +211,21 @@ impl SavedConfig {
     }
 }
 
-fn parse_saved_plugins(raw: Option<String>, key: &str) -> Result<Option<Vec<Plugin>>> {
+fn available_plugins_at(start: Option<&Path>) -> Result<Vec<Plugin>> {
+    let mut plugins = Plugin::ALL.to_vec();
+    for installed in installed_plugins_at(start)? {
+        if plugins.iter().all(|plugin| plugin.as_str() != installed.id) {
+            plugins.push(Plugin::dynamic(&installed.id));
+        }
+    }
+    Ok(plugins)
+}
+
+fn parse_saved_plugins(
+    raw: Option<String>,
+    key: &str,
+    available: &[Plugin],
+) -> Result<Option<Vec<Plugin>>> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -177,11 +239,15 @@ fn parse_saved_plugins(raw: Option<String>, key: &str) -> Result<Option<Vec<Plug
     }
     let mut out = Vec::new();
     for item in items {
-        let p = Plugin::parse(item).map_err(|e| {
+        let p = parse_available_plugin(item, available).map_err(|e| {
             if e.code == "disabled" {
                 return e;
             }
-            let valid = Plugin::ALL.map(Plugin::as_str).join("、");
+            let valid = available
+                .iter()
+                .map(|plugin| plugin.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
             crate::Error::new(
                 "config",
                 format!("配置 {key} 里包含不认识的插件名：{item}（可选：{valid}）"),
@@ -222,6 +288,16 @@ pub fn resolve(
     cli_role: Option<Role>,
     filters: FilterArgs<'_>,
 ) -> Result<ResolvedConfig> {
+    resolve_at(saved, cli_role, filters, None)
+}
+
+pub fn resolve_at(
+    saved: &SavedConfig,
+    cli_role: Option<Role>,
+    filters: FilterArgs<'_>,
+    start: Option<&Path>,
+) -> Result<ResolvedConfig> {
+    let available = available_plugins_at(start)?;
     if filters.only.is_some() && filters.skip.is_some() {
         return err("usage", "--only 和 --skip 不能同时使用");
     }
@@ -241,9 +317,9 @@ pub fn resolve(
     let role_switched = cli_role.is_some() && saved.role.is_some_and(|prev| prev != role);
 
     let (only, skip) = if let Some(raw) = filters.only {
-        (parse_cli_plugins(raw)?, None)
+        (parse_cli_plugins(raw, &available)?, None)
     } else if let Some(raw) = filters.skip {
-        (None, parse_cli_plugins(raw)?)
+        (None, parse_cli_plugins(raw, &available)?)
     } else if role_switched {
         // 显式切换角色且未重申 --only/--skip 时，清掉旧角色的筛选，按新角色默认走。
         (None, None)
@@ -267,7 +343,7 @@ pub fn resolve(
         (eff_only, eff_skip)
     };
 
-    let plugins = compute_plugins(role, only.as_deref(), skip.as_deref());
+    let plugins = compute_plugins(role, only.as_deref(), skip.as_deref(), &available);
     let stale_plugins: Vec<Plugin> = saved
         .managed
         .iter()
@@ -289,10 +365,10 @@ pub fn resolve(
     })
 }
 
-fn parse_cli_plugins(raw: &[String]) -> Result<Option<Vec<Plugin>>> {
+fn parse_cli_plugins(raw: &[String], available: &[Plugin]) -> Result<Option<Vec<Plugin>>> {
     let mut out = Vec::new();
     for item in raw.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let p = Plugin::parse(item)?;
+        let p = parse_available_plugin(item, available)?;
         if !out.contains(&p) {
             out.push(p);
         }
@@ -300,9 +376,16 @@ fn parse_cli_plugins(raw: &[String]) -> Result<Option<Vec<Plugin>>> {
     Ok((!out.is_empty()).then_some(out))
 }
 
-fn compute_plugins(role: Role, only: Option<&[Plugin]>, skip: Option<&[Plugin]>) -> Vec<Plugin> {
+fn compute_plugins(
+    role: Role,
+    only: Option<&[Plugin]>,
+    skip: Option<&[Plugin]>,
+    available: &[Plugin],
+) -> Vec<Plugin> {
     match (only, skip) {
-        (Some(only), _) => Plugin::ALL
+        (Some(only), _) => available
+            .iter()
+            .copied()
             .into_iter()
             .filter(|p| only.contains(p))
             .collect(),

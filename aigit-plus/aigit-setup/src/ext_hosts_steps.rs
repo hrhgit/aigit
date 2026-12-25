@@ -331,8 +331,13 @@ pub fn run_single(
         );
     };
     repo::center_for_update(&ctx)?;
-    let saved = SavedConfig::load(Some(git))?;
-    let resolved = config::resolve(&saved, None, config::FilterArgs::default())?;
+    let saved = SavedConfig::load_at(Some(git), Some(&ctx.start))?;
+    let resolved = config::resolve_at(
+        &saved,
+        None,
+        config::FilterArgs::default(),
+        Some(&ctx.start),
+    )?;
     let mode = match (remove, dry_run) {
         (false, false) => RunMode::Setup,
         (false, true) => RunMode::DryRun,
