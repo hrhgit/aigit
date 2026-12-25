@@ -47,7 +47,7 @@ pub(crate) fn plan_step(
         (true, true) => Op::RemovePlan,
     };
     let scope = Scope::of(global);
-    let Some(call) = ext_targets::select(&registry, only, op, scope, dirs, ctx.aigit_cwd())? else {
+    let Some(call) = ext_targets::select(&registry, only, op, scope, dirs, ctx)? else {
         return Ok(None);
     };
     let kind = if remove {
@@ -404,9 +404,7 @@ pub(crate) fn check(
     };
     let registry = Registry::read(git.command())?;
     let scope = Scope::of(global);
-    let Some(mut call) =
-        ext_targets::select(&registry, only, Op::Check, scope, dirs, ctx.aigit_cwd())?
-    else {
+    let Some(mut call) = ext_targets::select(&registry, only, Op::Check, scope, dirs, ctx)? else {
         return Ok(Vec::new());
     };
     if scope == Scope::Project && dirs.is_empty() {

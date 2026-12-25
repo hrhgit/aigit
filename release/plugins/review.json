@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "review",
+  "entrypoints": ["aigit-review"],
+  "interfaces": {},
+  "capabilities": {"commands": ["review"], "points": []}
+}

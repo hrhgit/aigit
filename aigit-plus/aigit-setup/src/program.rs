@@ -1,7 +1,8 @@
 //! 显式 `.program` 固定入口。没有固定入口时，比较当前自动登记与本次安装目标。
-//! 目标按 `aigit.pluginPath`、当前安装目录、`PATH` 排序。归属不靠目录名推断。
+//! 目标按 `aigit.pluginPath`、当前独立包、同级安装目录、`PATH` 排序。
 
 use crate::config::Plugin;
+use crate::installed::{self, InstalledPlugin, PackageVersion};
 use crate::{Result, platform};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
@@ -33,13 +34,23 @@ pub struct ProgramResolution {
     pub name: String,
     pub program: String,
     pub(super) target: Option<PathBuf>,
-    pub(super) package_bin: Option<PathBuf>,
+    package: Option<InstalledPlugin>,
     /// `aigit` 当前实际会分派到的程序路径；若登记路径指向不存在的文件则为 `None`。
     pub effective: Option<PathBuf>,
     pub(super) state: ProgramState,
 }
 
 impl ProgramResolution {
+    pub(super) fn package_bin(&self) -> Option<&Path> {
+        self.package.as_ref()?.bin_dir()
+    }
+
+    pub(crate) fn effective_package_version(&self) -> Option<PackageVersion> {
+        let package = self.package.as_ref()?;
+        let effective = self.effective.as_deref()?;
+        platform::same_path(effective, &package.executable).then(|| package.release.clone())
+    }
+
     /// 当前是否能定位到可执行的程序（用于判断 `setup` 步骤是否被缺失程序阻塞）。
     pub fn can_run(&self) -> bool {
         match &self.state {
@@ -253,7 +264,7 @@ pub fn find_runnable_aigit() -> Option<PathBuf> {
     Some(found)
 }
 
-/// 解析受管插件（`setup` / 内置 6 插件 / `multi`）的目标程序与 `.git/config` 登记状态。
+/// 解析受管插件的目标程序与 `.git/config` 登记状态。
 pub fn resolve(git: Option<&Git>, name: &str) -> Result<ProgramResolution> {
     resolve_at(git, name, None)
 }
@@ -272,8 +283,8 @@ pub fn resolve_at(
 }
 
 /// 供 `ext_hosts` 定位底座 `aigit-agent`：保留合法自定义覆盖，否则优先显式 `pluginPath`、本安装目录、`PATH`。
-pub fn resolve_agent_for_extra_hosts(git: Option<&Git>) -> Result<PathBuf> {
-    Ok(resolve(git, Plugin::Agent.as_str())?
+pub fn resolve_agent_for_extra_hosts(git: Option<&Git>, cwd: &Path) -> Result<PathBuf> {
+    Ok(resolve_at(git, Plugin::Agent.as_str(), Some(cwd))?
         .selected()?
         .to_path_buf())
 }
@@ -297,18 +308,31 @@ fn resolve_with_at(
 ) -> Result<ProgramResolution> {
     let program = format!("aigit-{name}");
     let plugin_paths = git.map(aigit::plugin_paths).unwrap_or_default();
-    let independent = if is_static_program(name) {
-        None
+    let override_path = plugin_paths
+        .iter()
+        .find_map(|dir| aigit_plugin_kit::platform::find_in_dir(dir, &program));
+    let key = format!("aigit.{name}.program");
+    let pinned = git
+        .map(|git| git.config(&key))
+        .transpose()?
+        .flatten()
+        .filter(|path| !path.trim().is_empty());
+    let independent = if override_path.is_none()
+        && pinned
+            .as_ref()
+            .is_none_or(|path| !Path::new(path.trim()).is_file())
+    {
+        installed::installed_plugin_at(name, start)?
     } else {
-        crate::installed::installed_plugin_at(name, start)?
+        None
     };
-    let package_bin_candidate = independent
-        .as_ref()
-        .and_then(|plugin| plugin.bin_dir().map(Path::to_path_buf));
-    let target = independent
-        .as_ref()
-        .map(|plugin| plugin.executable.clone())
-        .or_else(|| find_target(&plugin_paths, own_bin_dir, own_exe, name, &program));
+    let target = override_path
+        .or_else(|| independent.as_ref().map(|plugin| plugin.executable.clone()))
+        .or_else(|| find_bundled_target(own_bin_dir, own_exe, name, &program));
+    let package = if pinned.is_none() { independent } else { None };
+    if let Some(plugin) = &package {
+        plugin.check_interfaces()?;
+    }
 
     let Some(git) = git else {
         let effective = target.clone();
@@ -316,15 +340,12 @@ fn resolve_with_at(
             name: name.to_string(),
             program,
             target,
-            package_bin: package_bin_candidate,
+            package,
             effective,
             state: ProgramState::Aligned,
         });
     };
 
-    let key = format!("aigit.{name}.program");
-    let pinned = git.config(&key)?.filter(|p| !p.trim().is_empty());
-    let package_bin = pinned.is_none().then_some(package_bin_candidate).flatten();
     let explicit = pinned.is_some();
     let registered = match &pinned {
         Some(pin) => Some(pin.clone()),
@@ -351,7 +372,7 @@ fn resolve_with_at(
             name: name.to_string(),
             program,
             target,
-            package_bin,
+            package,
             effective: dispatched,
             state,
         });
@@ -385,31 +406,18 @@ fn resolve_with_at(
         name: name.to_string(),
         program,
         target,
-        package_bin,
+        package,
         effective,
         state,
     })
 }
 
-fn is_static_program(name: &str) -> bool {
-    name == crate::NAME
-        || name == "multi"
-        || Plugin::ALL.iter().any(|plugin| plugin.as_str() == name)
-}
-
-fn find_target(
-    plugin_paths: &[PathBuf],
+fn find_bundled_target(
     own_bin_dir: Option<&Path>,
     own_exe: Option<&Path>,
     name: &str,
     program: &str,
 ) -> Option<PathBuf> {
-    if let Some(p) = plugin_paths
-        .iter()
-        .find_map(|dir| aigit_plugin_kit::platform::find_in_dir(dir, program))
-    {
-        return Some(p);
-    }
     if name == crate::NAME {
         if let Some(exe) = own_exe
             && is_standard_filename(exe, crate::PROGRAM)

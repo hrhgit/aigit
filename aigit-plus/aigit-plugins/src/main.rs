@@ -61,8 +61,8 @@ struct Source {
 }
 
 fn main() {
-    if let Some(id) = launcher_id() {
-        match run_launcher(&id) {
+    if let Some(name) = launcher_name() {
+        match run_launcher(&name) {
             Ok(code) => std::process::exit(code),
             Err(error) => launcher_fail(&error),
         }
@@ -226,23 +226,24 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn launcher_id() -> Option<String> {
+fn launcher_name() -> Option<String> {
     let arg0 = std::env::args_os().next()?;
     let name = PathBuf::from(arg0).file_name()?.to_str()?.to_string();
     let stem = name
         .strip_suffix(std::env::consts::EXE_SUFFIX)
         .unwrap_or(&name);
     let id = stem.strip_prefix("aigit-")?;
-    (id != "plugins" && manifest::valid_id(id)).then(|| id.to_string())
+    (id != "plugins" && manifest::valid_id(id)).then(|| stem.to_string())
 }
 
-fn run_launcher(id: &str) -> Result<i32> {
-    let invoked = std::env::current_exe()?;
+fn run_launcher(name: &str) -> Result<i32> {
+    let invoked = platform::invoked_exe()?;
     let bin = invoked
         .parent()
         .ok_or_else(|| Error::new("launcher", "无法确定独立插件入口目录"))?;
     let current = bin
         .parent()
+        .filter(|path| path.ends_with("current") && bin.ends_with("bin"))
         .ok_or_else(|| Error::new("launcher", "无法确定独立插件当前目录"))?;
     let plugin = current
         .parent()
@@ -251,12 +252,17 @@ fn run_launcher(id: &str) -> Result<i32> {
         .parent()
         .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("plugins"))
         .ok_or_else(|| Error::new("launcher", "独立插件入口目录无效"))?;
+    let id = plugin
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::new("launcher", "独立插件目录名无效"))?;
     let store = store::Store::new(plugins.to_path_buf());
-    let executable = store.executable(id, None)?;
+    let executable = store.executable(id, Some(name))?;
     let mut command = Command::new(executable);
     command
         .current_dir(std::env::current_dir()?)
         .env("AIGIT_EXE", aigit_plugin_kit::aigit::exe())
+        .env(platform::PLUGIN_LAUNCHER_ENV, &invoked)
         .args(std::env::args_os().skip(1));
     let status = command.status()?;
     Ok(status.code().unwrap_or(1))

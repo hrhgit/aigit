@@ -225,7 +225,7 @@ pub fn call(c: &Call) -> Result<Batch> {
 
 /// 同 [`call`]，结合仓库配置识别 `aigit.agent.program` 自定义覆盖、`aigit.pluginPath` 与本安装目录。
 pub fn call_with_git(c: &Call, git: Option<&Git>) -> Result<Batch> {
-    let program = program::resolve_agent_for_extra_hosts(git)?;
+    let program = program::resolve_agent_for_extra_hosts(git, &c.cwd)?;
     let dirs: Vec<String> = c.dirs.iter().map(|d| d.display().to_string()).collect();
     let input = serde_json::to_vec(&Request {
         version: VERSION,

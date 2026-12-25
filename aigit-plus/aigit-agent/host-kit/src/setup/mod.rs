@@ -158,7 +158,10 @@ fn read_request(
             Scope::Global => format!("{label} 不支持全局装卸"),
         });
     }
-    let program = platform::invoked_exe().map_err(|e| e.to_string())?;
+    let program = platform::plugin_launcher()
+        .map(Ok)
+        .unwrap_or_else(platform::invoked_exe)
+        .map_err(|e| e.to_string())?;
     if !program.is_absolute() || program.to_str() != Some(&request.program) {
         return Err("program 必须是调用本宿主的绝对路径".into());
     }

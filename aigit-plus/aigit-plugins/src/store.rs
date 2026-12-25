@@ -1,6 +1,6 @@
 use crate::archive;
 use crate::manifest::{self, Manifest};
-use aigit_plugin_kit::{Error, Result, err, fsutil};
+use aigit_plugin_kit::{Error, Result, err, fsutil, platform};
 use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
@@ -146,6 +146,7 @@ impl Store {
                 let (file, archive_sha256) = prepared;
                 let content = archive::unpack(file, &archive, stage.path())?;
                 let manifest = Manifest::load(&content, id)?;
+                manifest.check_kernel_interface()?;
                 let picked = manifest.version.clone();
                 if expected_version.is_some_and(|requested| requested != picked) {
                     return err("version", format!("包的版本为 {picked}，与所选版本不符"));
@@ -177,8 +178,9 @@ impl Store {
             }
         };
         check_update(&state, &picked, update)?;
-        check_version(&dir, id, &picked)?;
-        self.ensure_launcher(id, &dir)?;
+        let manifest = check_version(&dir, id, &picked)?;
+        manifest.check_kernel_interface()?;
+        self.ensure_launchers(&dir, &manifest)?;
         let changed = state.history.last() != Some(&picked);
         if changed {
             state.history.push(picked.clone());
@@ -200,8 +202,9 @@ impl Store {
         let Some(version) = state.history.last() else {
             return err("no_previous", format!("插件 {id} 没有可回退的版本"));
         };
-        check_version(&dir, id, version)?;
-        self.ensure_launcher(id, &dir)?;
+        let manifest = check_version(&dir, id, version)?;
+        manifest.check_kernel_interface()?;
+        self.ensure_launchers(&dir, &manifest)?;
         save_state(&dir, &state)?;
         Ok(Change {
             changed: true,
@@ -328,7 +331,7 @@ impl Store {
         Ok(fsutil::lock_exclusive_checked(&self.root.join(".lock"))?)
     }
 
-    fn ensure_launcher(&self, id: &str, dir: &Path) -> Result<()> {
+    fn ensure_launchers(&self, dir: &Path, manifest: &Manifest) -> Result<()> {
         let Some(source) = &self.launcher_source else {
             return Ok(());
         };
@@ -341,18 +344,22 @@ impl Store {
                 format!("aigit-plugins 入口不存在：{}", source.display()),
             );
         }
-        let bin = dir.join("current/bin");
+        let current = dir.join("current");
+        let bin = current.join("bin");
         fs::create_dir_all(&bin)?;
-        let target = bin.join(format!("aigit-{id}{}", std::env::consts::EXE_SUFFIX));
         let temp = bin.join(format!(".aigit-plugins-launcher.{}", std::process::id()));
-        let _ = fs::remove_file(&temp);
-        if fs::hard_link(&source, &temp).is_err() {
-            fs::copy(&source, &temp)?;
+        let source_id = platform::file_identity(&source);
+        for path in manifest.entrypoint_paths() {
+            let target = current.join(path);
+            if source_id.is_some() && platform::file_identity(&target) == source_id {
+                continue;
+            }
+            let _ = fs::remove_file(&temp);
+            if fs::hard_link(&source, &temp).is_err() {
+                fs::copy(&source, &temp)?;
+            }
+            fs::rename(&temp, &target)?;
         }
-        if target.exists() {
-            fs::remove_file(&target)?;
-        }
-        fs::rename(temp, target)?;
         Ok(())
     }
 }

@@ -45,6 +45,26 @@ pub fn invoked_exe() -> io::Result<PathBuf> {
     Ok(real)
 }
 
+pub const PLUGIN_LAUNCHER_ENV: &str = "AIGIT_PLUGIN_LAUNCHER";
+
+/// Stable alias supplied by the independent package launcher for this package's executable.
+pub fn plugin_launcher() -> Option<PathBuf> {
+    let launcher = PathBuf::from(std::env::var_os(PLUGIN_LAUNCHER_ENV)?);
+    let real = std::env::current_exe().ok()?;
+    let launcher_bin = launcher.parent()?;
+    let current = launcher_bin.parent()?;
+    let real_bin = real.parent()?;
+    let package = real_bin.parent()?.parent()?;
+    (launcher.is_absolute()
+        && launcher.file_name() == real.file_name()
+        && launcher_bin.ends_with("bin")
+        && real_bin.ends_with("bin")
+        && current.ends_with("current")
+        && launcher.is_file()
+        && crate::fsutil::same_dir(current.parent()?, package))
+    .then_some(launcher)
+}
+
 fn resolve_arg0(arg0: &Path) -> Option<PathBuf> {
     if arg0.components().count() > 1 {
         let abs = if arg0.is_absolute() {

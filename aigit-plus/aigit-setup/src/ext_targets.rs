@@ -1,6 +1,7 @@
 //! 按随包宿主声明的安装范围选择底座请求。项目操作只读核对全局接入。
 
 use crate::ext_hosts::{self, Batch, Call, HostResult, Op, Scope};
+use crate::repo::RepoContext;
 use crate::steps::StepRecord;
 use crate::{Error, Result, platform, program};
 use aigit_host_kit::{Bundled, Registry, path_key};
@@ -23,7 +24,7 @@ pub(crate) fn select(
     op: Op,
     scope: Scope,
     dirs: &[PathBuf],
-    cwd: &Path,
+    ctx: &RepoContext,
 ) -> Result<Option<Call>> {
     let mut expect = match only {
         Some(id) => {
@@ -34,7 +35,24 @@ pub(crate) fn select(
     };
     let mut candidates = BTreeMap::new();
     let remove = matches!(op, Op::Remove | Op::RemovePlan);
-    if !remove && let Some(bin) = program::self_bin_dir() {
+    if !remove {
+        let agent = program::resolve_at(ctx.git.as_ref(), "agent", Some(&ctx.start))?;
+        let agent_bin = agent.package_bin().map(Path::to_path_buf);
+        let bin = agent_bin.or_else(|| {
+            let own = program::self_bin_dir();
+            if own.as_ref().is_some_and(|dir| {
+                aigit_plugin_kit::platform::find_in_dir(dir, "aigit-agent").is_some()
+            }) {
+                own
+            } else {
+                agent
+                    .selected()
+                    .ok()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .or(own)
+            }
+        });
         for host in Bundled::ALL {
             let name = host.adapter();
             let id = host.as_str();
@@ -44,7 +62,8 @@ pub(crate) fn select(
             {
                 continue;
             }
-            let path = aigit_plugin_kit::platform::find_in_dir(&bin, name).ok_or_else(|| {
+            let Some(bin) = &bin else { continue };
+            let path = aigit_plugin_kit::platform::find_in_dir(bin, name).ok_or_else(|| {
                 Error::new(
                     "host_package_not_found",
                     format!("请在 {} 恢复随包宿主 {name}", bin.display()),
@@ -76,7 +95,7 @@ pub(crate) fn select(
         dirs: dirs.to_vec(),
         hosts,
         expect,
-        cwd: cwd.to_path_buf(),
+        cwd: ctx.aigit_cwd().to_path_buf(),
     }))
 }
 

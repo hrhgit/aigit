@@ -189,7 +189,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     if !aigit_ver.on_path {
         problems.push("PATH 上找不到程序 aigit".into());
     }
-    let setup_ver = probe_setup_version(ctx.git.as_ref());
+    let setup_ver = probe_setup_version(ctx.git.as_ref(), &ctx.start)?;
 
     let (plugin_checks, plugin_versions, test_status) =
         check_plugins(&ctx, &resolved, center.initialized, &mut problems)?;
@@ -261,7 +261,8 @@ fn check_plugins(
     let probed: Vec<Result<(PluginInspection, ProgramVersion)>> =
         map_parallel(&resolved.plugins, |&plugin| {
             let insp = plugins::inspect_plugin(ctx, plugin)?;
-            let ver = probe_binary_version(plugin.program_name(), insp.path.as_deref());
+            let ver = probe_binary_version(plugin.program_name(), insp.path.as_deref())
+                .with_package_version(insp.package_version.clone());
             Ok((insp, ver))
         });
     let mut plugin_checks = Vec::with_capacity(probed.len() + 1);

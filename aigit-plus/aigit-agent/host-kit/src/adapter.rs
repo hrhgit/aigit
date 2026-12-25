@@ -74,7 +74,7 @@ fn hook(
     }
     let mut child = command
         .args(["host", "hook", host.name()])
-        .arg(program)
+        .arg(platform::plugin_launcher().unwrap_or(program))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

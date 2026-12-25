@@ -3,6 +3,7 @@
 //! 只经命令和 JSON 与 `aigit`、`aigit-multi` 来往，不依赖 `aigit-multi` 代码。
 
 use crate::check::PluginCheck;
+use crate::installed::PackageVersion;
 use crate::plan::{Action, PlannedStep};
 use crate::plugins::PluginActionOutcome;
 use crate::program;
@@ -77,6 +78,7 @@ pub struct MultiInspection {
     pub on_path: bool,
     pub main_only: bool,
     pub path: Option<PathBuf>,
+    package_version: Option<PackageVersion>,
     pub registered: bool,
     pub remote: Option<String>,
     pub missing_points: Vec<String>,
@@ -101,7 +103,7 @@ pub fn is_multi_configured(git: &Git) -> Result<bool> {
 
 /// 只读检查 `aigit-multi` 在当前仓库的可用性、登记点与状态（绝不碰远端、绝不写文件）。
 pub fn inspect_multi(ctx: &RepoContext, center_initialized: bool) -> Result<MultiInspection> {
-    let res = program::resolve(ctx.git.as_ref(), MULTI_NAME)?;
+    let res = program::resolve_at(ctx.git.as_ref(), MULTI_NAME, Some(&ctx.start))?;
     let on_path = res.can_run();
     let (problem, hint) = if !on_path && !res.is_blocked_custom() {
         (
@@ -118,6 +120,7 @@ pub fn inspect_multi(ctx: &RepoContext, center_initialized: bool) -> Result<Mult
         on_path,
         main_only: false,
         path: res.effective.clone(),
+        package_version: res.effective_package_version(),
         registered: false,
         remote: None,
         missing_points: Vec::new(),
@@ -335,7 +338,8 @@ pub fn install_multi(
     remote_name: &str,
     options: &[String],
 ) -> std::result::Result<(PluginActionOutcome, Vec<String>), (Error, Option<String>)> {
-    let res = program::resolve(ctx.git.as_ref(), MULTI_NAME).map_err(|e| (e, None))?;
+    let res = program::resolve_at(ctx.git.as_ref(), MULTI_NAME, Some(&ctx.start))
+        .map_err(|e| (e, None))?;
     if res.is_blocked_custom() {
         let (msg, hint) = res.problem_and_hint().unwrap_or_else(|| {
             (
@@ -525,7 +529,8 @@ pub fn check_multi_if_configured(
         return Ok(None);
     }
     let insp = inspect_multi(ctx, center_initialized)?;
-    let ver = probe_binary_version(MULTI_PROGRAM, insp.path.as_deref());
+    let ver = probe_binary_version(MULTI_PROGRAM, insp.path.as_deref())
+        .with_package_version(insp.package_version);
     let ok = insp.on_path && insp.registered && !insp.needs_reinstall && !insp.blocked_custom;
     let check = PluginCheck {
         name: MULTI_NAME.into(),

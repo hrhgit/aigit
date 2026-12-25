@@ -91,7 +91,7 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
     add_to_summary(&hosts, &mut summary);
     let versions = summarize_versions(
         probe_aigit_version(),
-        probe_setup_version(ctx.git.as_ref()),
+        probe_setup_version(ctx.git.as_ref(), &ctx.start)?,
         Vec::new(),
     );
     Ok(CheckReport {

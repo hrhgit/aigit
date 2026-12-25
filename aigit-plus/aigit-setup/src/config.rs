@@ -82,6 +82,7 @@ pub enum Plugin {
     Dynamic {
         id: &'static str,
         program: &'static str,
+        command_only: bool,
     },
 }
 
@@ -142,10 +143,24 @@ impl Plugin {
         }
     }
 
-    fn dynamic(id: &str) -> Self {
+    pub fn command_only(self) -> bool {
+        matches!(
+            self,
+            Self::Dynamic {
+                command_only: true,
+                ..
+            }
+        )
+    }
+
+    fn dynamic(id: &str, command_only: bool) -> Self {
         let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
         let program: &'static str = Box::leak(format!("aigit-{id}").into_boxed_str());
-        Self::Dynamic { id, program }
+        Self::Dynamic {
+            id,
+            program,
+            command_only,
+        }
     }
 }
 
@@ -214,8 +229,12 @@ impl SavedConfig {
 fn available_plugins_at(start: Option<&Path>) -> Result<Vec<Plugin>> {
     let mut plugins = Plugin::ALL.to_vec();
     for installed in installed_plugins_at(start)? {
-        if plugins.iter().all(|plugin| plugin.as_str() != installed.id) {
-            plugins.push(Plugin::dynamic(&installed.id));
+        if !matches!(
+            installed.id.as_str(),
+            crate::NAME | crate::multi::MULTI_NAME
+        ) && plugins.iter().all(|plugin| plugin.as_str() != installed.id)
+        {
+            plugins.push(Plugin::dynamic(&installed.id, installed.command_only));
         }
     }
     Ok(plugins)

@@ -1,4 +1,3 @@
-#[cfg(windows)]
 use aigit_plugin_kit::testing::build_bin;
 use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
@@ -6,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const TARGET: &str = env!("AIGIT_PLUGIN_TARGET");
 const SUFFIX: &str = std::env::consts::EXE_SUFFIX;
@@ -96,9 +95,6 @@ impl Lab {
         zipped: bool,
         executable: &[u8],
     ) -> PathBuf {
-        let directory = self.releases.join("plugins/disk").join(version);
-        fs::create_dir_all(&directory).unwrap();
-        let root = format!("aigit-disk-{version}-{TARGET}");
         let relative = format!("bin/aigit-disk{SUFFIX}");
         let manifest = json!({
             "schema": 1,
@@ -111,6 +107,19 @@ impl Lab {
             ("plugin.json".to_string(), manifest.to_string().into_bytes()),
             (relative, executable.to_vec()),
         ];
+        self.archive_files("disk", version, zipped, files)
+    }
+
+    fn archive_files(
+        &self,
+        id: &str,
+        version: &str,
+        zipped: bool,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> PathBuf {
+        let directory = self.releases.join("plugins").join(id).join(version);
+        fs::create_dir_all(&directory).unwrap();
+        let root = format!("aigit-{id}-{version}-{TARGET}");
         let path = if zipped {
             let path = directory.join(format!("{root}.zip"));
             let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
@@ -146,21 +155,20 @@ impl Lab {
     }
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_real_package_refreshes_enabled_repo_after_update_and_rollback() {
+fn real_package_refreshes_enabled_repo_after_update_and_rollback() {
     let lab = Lab::new();
     let manager = Path::new(env!("CARGO_BIN_EXE_aigit-plugins"));
     let disk = build_bin(manager, "aigit-disk", "aigit-disk");
     let executable = fs::read(disk).unwrap();
-    let v1 = lab.archive_bytes("0.3.0", TARGET, true, &executable);
+    let v1 = lab.archive_bytes("0.3.0", TARGET, cfg!(windows), &executable);
     lab.command(&["install", "disk", "--from", v1.to_str().unwrap()]);
     let old = lab
         .install
         .join(format!("plugins/disk/0.3.0/bin/aigit-disk{SUFFIX}"));
     lab.set_registered(&old);
 
-    lab.archive_bytes("0.3.1", TARGET, true, &executable);
+    lab.archive_bytes("0.3.1", TARGET, cfg!(windows), &executable);
     let updated = lab.command(&["update", "disk"]);
     assert_eq!(updated["plugin"]["version"], "0.3.1", "{updated}");
     assert_eq!(updated["registration"]["changed"], true, "{updated}");
@@ -193,6 +201,98 @@ fn windows_real_package_refreshes_enabled_repo_after_update_and_rollback() {
         "{rolled_back}"
     );
     assert_eq!(Path::new(&lab.registered()).canonicalize().unwrap(), stable);
+}
+
+#[test]
+fn agent_package_keeps_adapter_registration_usable_across_version_switches() {
+    let lab = Lab::new();
+    let manager = Path::new(env!("CARGO_BIN_EXE_aigit-plugins"));
+    let fake_host_dir = lab._temp.path().join("host-bin");
+    fs::create_dir(&fake_host_dir).unwrap();
+    let fake_claude = fake_host_dir.join(format!("claude{SUFFIX}"));
+    // A program that exits on unknown arguments keeps Claude probing local to the fixture.
+    fs::copy(manager, &fake_claude).unwrap();
+    let path = std::env::join_paths(std::iter::once(fake_host_dir).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let agent = build_bin(manager, "aigit-agent", "aigit-agent");
+    let adapter = build_bin(manager, "aigit-host-claude", "aigit-agent-claude");
+    let host_resource = include_bytes!("../../aigit-agent/hosts/claude/.claude-plugin/plugin.json");
+    let entrypoints = [
+        ("aigit-agent", fs::read(agent).unwrap()),
+        ("aigit-agent-claude", fs::read(adapter).unwrap()),
+    ];
+    for version in ["0.3.0", "0.3.1"] {
+        let manifest = json!({
+            "schema": 1,
+            "id": "agent",
+            "version": version,
+            "build": {"target": TARGET},
+            "interfaces": {"kernel_request": 2, "host_wire": 1},
+            "entrypoints": entrypoints.iter().map(|(name, _)| {
+                json!({"name": name, "path": format!("bin/{name}{SUFFIX}")})
+            }).collect::<Vec<_>>(),
+            "assets": ["hosts"],
+        });
+        let mut files = vec![
+            ("plugin.json".into(), manifest.to_string().into_bytes()),
+            (
+                "hosts/claude/.claude-plugin/plugin.json".into(),
+                host_resource.to_vec(),
+            ),
+        ];
+        files.extend(
+            entrypoints
+                .iter()
+                .map(|(name, bytes)| (format!("bin/{name}{SUFFIX}"), bytes.clone())),
+        );
+        lab.archive_files("agent", version, cfg!(windows), files);
+    }
+    let launcher = lab.install.join(format!(
+        "plugins/agent/current/bin/aigit-agent-claude{SUFFIX}"
+    ));
+    let calls: [&[&str]; 3] = [
+        &["install", "agent", "--version", "0.3.0"],
+        &["update", "agent"],
+        &["rollback", "agent"],
+    ];
+    for (args, version) in calls.into_iter().zip(["0.3.0", "0.3.1", "0.3.0"]) {
+        let changed = lab.command(args);
+        assert_eq!(changed["plugin"]["version"], version, "{changed}");
+        assert!(
+            lab.install
+                .join(format!(
+                    "plugins/agent/{version}/hosts/claude/.claude-plugin/plugin.json"
+                ))
+                .is_file()
+        );
+
+        let mut adapter = Command::new(&launcher)
+            .args(["setup"])
+            .current_dir(&lab.repo)
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", lab._temp.path().join("claude-config"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = json!({
+            "version": 1,
+            "id": "claude",
+            "program": launcher,
+            "op": "plan",
+            "scope": "project",
+            "dirs": [],
+        });
+        writeln!(adapter.stdin.take().unwrap(), "{request}").unwrap();
+        let out = adapter.wait_with_output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{result}");
+        assert_eq!(result["ok"], true, "{result}");
+    }
+    assert_eq!(lab.command(&["remove", "agent"])["ok"], true);
+    assert!(!launcher.exists());
 }
 
 fn sha_file(path: &Path) -> PathBuf {

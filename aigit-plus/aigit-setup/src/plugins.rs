@@ -2,6 +2,7 @@
 //! （顶层 `installed` 布尔字段）与插件来往，不为单个插件开特例。
 
 use crate::config::Plugin;
+use crate::installed::PackageVersion;
 use crate::program;
 use crate::repo::{RepoContext, extract_error_message, map_error_code};
 use crate::{Error, Result};
@@ -17,6 +18,7 @@ pub struct PluginInspection {
     pub program: &'static str,
     pub on_path: bool,
     pub path: Option<PathBuf>,
+    pub(crate) package_version: Option<PackageVersion>,
     pub registered: bool,
     pub missing_points: Vec<String>,
     pub needs_reinstall: bool,
@@ -37,6 +39,9 @@ pub struct PluginActionOutcome {
 
 /// 安装该插件时会调用的命令说明（给人看和 `--dry-run` 用）。
 pub fn install_command_label(plugin: Plugin) -> String {
+    if plugin.command_only() {
+        return format!("登记 {}", plugin.program_name());
+    }
     match plugin {
         Plugin::Agent => "aigit agent install".into(),
         Plugin::Crosscheck => "aigit crosscheck install".into(),
@@ -50,6 +55,9 @@ pub fn install_command_label(plugin: Plugin) -> String {
 
 /// 卸载该插件时会调用的命令说明。
 pub fn uninstall_command_label(plugin: Plugin) -> String {
+    if plugin.command_only() {
+        return format!("撤销登记 {}", plugin.program_name());
+    }
     match plugin {
         Plugin::Agent => "aigit agent uninstall".into(),
         Plugin::Crosscheck => "aigit crosscheck uninstall".into(),
@@ -99,6 +107,7 @@ pub fn inspect_plugin_for(
         program,
         on_path,
         path: res.effective.clone(),
+        package_version: res.effective_package_version(),
         registered: false,
         missing_points: Vec::new(),
         needs_reinstall: res.needs_refresh() || repairable,
@@ -112,7 +121,9 @@ pub fn inspect_plugin_for(
         return Ok(insp);
     }
 
-    if on_path && !insp.needs_reinstall && !insp.blocked_custom {
+    if on_path && !insp.needs_reinstall && !insp.blocked_custom && plugin.command_only() {
+        insp.registered = res.effective.is_some();
+    } else if on_path && !insp.needs_reinstall && !insp.blocked_custom {
         match query_status(ctx, plugin) {
             StatusQuery::Ok(val) => {
                 insp.registered = val["installed"] == true;
@@ -166,6 +177,11 @@ pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
     let Some(git) = &ctx.git else {
         return Ok(false);
     };
+    if plugin.command_only() {
+        return Ok(git
+            .config_local(&format!("aigit.{}.registered", plugin.as_str()))?
+            .is_some());
+    }
     let res = program::resolve_at(Some(git), plugin.as_str(), Some(&ctx.start))?;
     if res.is_healthy_binding() {
         match query_status(ctx, plugin) {
@@ -224,6 +240,19 @@ pub fn uninstall_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActio
 
 fn change_plugin(ctx: &RepoContext, plugin: Plugin, action: &str) -> Result<PluginActionOutcome> {
     let res = program::resolve_at(ctx.git.as_ref(), plugin.as_str(), Some(&ctx.start))?;
+    if plugin.command_only() {
+        let changed = match (action, ctx.git.as_ref()) {
+            ("install", git) => res.commit_install(git)?,
+            (_, Some(git)) => {
+                git.unset_local_config(&format!("aigit.{}.registered", plugin.as_str()))?
+            }
+            (_, None) => false,
+        };
+        return Ok(PluginActionOutcome {
+            changed,
+            note: None,
+        });
+    }
     let out = res.run_plugin(ctx.aigit_cwd(), &[action, "--json"])?;
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     if !out.status.success() || val["ok"] != true {

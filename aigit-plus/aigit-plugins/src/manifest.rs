@@ -1,7 +1,7 @@
 use aigit_plugin_kit::{Error, Result, err, platform};
 use semver::Version;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,8 @@ pub struct Manifest {
     entrypoints: Vec<Entry>,
     #[serde(default)]
     assets: Vec<String>,
+    #[serde(default)]
+    interfaces: BTreeMap<String, i64>,
 }
 
 #[derive(Deserialize)]
@@ -95,9 +97,29 @@ impl Manifest {
         Ok(manifest)
     }
 
+    pub fn check_kernel_interface(&self) -> Result<()> {
+        let supported = aigit_plugin_kit::center::PROTOCOL;
+        if let Some(required) = self.interfaces.get("kernel_request")
+            && *required != supported
+        {
+            return err(
+                "plugin_interface",
+                format!(
+                    "独立插件 {} {} 要求 kernel_request={required}，当前支持 {supported}",
+                    self.id, self.version
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn entrypoint_paths(&self) -> impl Iterator<Item = &Path> {
+        self.entrypoints.iter().map(|entry| entry.path.as_path())
+    }
+
     pub fn make_executable(&self, dir: &Path) -> Result<()> {
-        for entry in &self.entrypoints {
-            platform::set_executable(&dir.join(&entry.path))?;
+        for path in self.entrypoint_paths() {
+            platform::set_executable(&dir.join(path))?;
         }
         Ok(())
     }

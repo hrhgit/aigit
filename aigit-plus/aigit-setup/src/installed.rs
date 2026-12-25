@@ -3,6 +3,7 @@
 use crate::{Result, err};
 use aigit_plugin_kit::platform;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -10,15 +11,46 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledPlugin {
     pub id: String,
-    pub version: String,
+    pub release: PackageVersion,
     pub path: PathBuf,
     pub executable: PathBuf,
+    pub command_only: bool,
+    interfaces: BTreeMap<String, i64>,
 }
 
 impl InstalledPlugin {
     pub fn bin_dir(&self) -> Option<&Path> {
         self.executable.parent()
     }
+
+    pub fn check_interfaces(&self) -> Result<()> {
+        for (name, supported) in [
+            ("kernel_request", aigit_plugin_kit::center::PROTOCOL),
+            (
+                "host_wire",
+                i64::from(aigit_host_kit::contract::CONTRACT_VERSION),
+            ),
+        ] {
+            if let Some(required) = self.interfaces.get(name)
+                && *required != supported
+            {
+                return err(
+                    "plugin_interface",
+                    format!(
+                        "独立插件 {} {} 要求 {name}={required}，当前 setup 支持 {supported}",
+                        self.id, self.release.version
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageVersion {
+    pub version: String,
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +65,21 @@ struct InstalledManifest {
     id: String,
     version: String,
     entrypoints: Vec<InstalledEntrypoint>,
+    #[serde(default)]
+    build: InstalledBuild,
+    #[serde(default)]
+    interfaces: BTreeMap<String, i64>,
+    capabilities: Option<InstalledCapabilities>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InstalledBuild {
+    commit: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstalledCapabilities {
+    points: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,9 +118,19 @@ pub(crate) fn installed_plugin_at(
     id: &str,
     base: Option<&Path>,
 ) -> Result<Option<InstalledPlugin>> {
-    Ok(installed_plugins_at(base)?
-        .into_iter()
-        .find(|plugin| plugin.id == id))
+    let Some(root) = install_root(base) else {
+        return Ok(None);
+    };
+    if !valid_plugin_id(id) {
+        return Ok(None);
+    }
+    let dir = root.join("plugins").join(id);
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.is_dir() => read_installed(id, &dir),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn installed_plugins_at(base: Option<&Path>) -> Result<Vec<InstalledPlugin>> {
@@ -92,84 +149,96 @@ pub(crate) fn installed_plugins_at(base: Option<&Path>) -> Result<Vec<InstalledP
         if !valid_plugin_id(&id) || !entry.file_type()?.is_dir() {
             continue;
         }
-        let dir = entry.path();
-        let current = dir.join("current.json");
-        if !current.is_file() {
-            continue;
+        if let Some(plugin) = read_installed(&id, &entry.path())? {
+            found.push(plugin);
         }
-        let state: InstalledState = read_json(&current, "state")?;
-        if state.schema != 1 {
-            return err(
-                "state",
-                format!("{} 的安装记录格式不受支持", current.display()),
-            );
-        }
-        let Some(version) = state.history.last() else {
-            return err("state", format!("{} 没有当前版本", current.display()));
-        };
-        let version_path = Path::new(version);
-        if !version_path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-            || version_path.components().count() != 1
-        {
-            return err("state", format!("{} 的版本目录名无效", current.display()));
-        }
-        let path = dir.join(version);
-        if !fs::symlink_metadata(&path)
-            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-        {
-            return err("state", format!("独立插件版本目录无效：{}", path.display()));
-        }
-        let manifest_path = path.join("plugin.json");
-        let manifest: InstalledManifest = read_json(&manifest_path, "manifest")?;
-        if manifest.schema != 1 || manifest.id != id || manifest.version != *version {
-            return err(
-                "manifest",
-                format!("清单 {} 的 schema 或插件名无效", manifest_path.display()),
-            );
-        }
-        let expected_name = format!("aigit-{id}");
-        let expected_path =
-            Path::new("bin").join(format!("{}{}", expected_name, std::env::consts::EXE_SUFFIX));
-        let Some(entrypoint) = manifest
-            .entrypoints
-            .iter()
-            .find(|entry| entry.name == expected_name && entry.path == expected_path)
-        else {
-            return err(
-                "manifest",
-                format!(
-                    "清单 {} 缺少主入口 {expected_name}",
-                    manifest_path.display()
-                ),
-            );
-        };
-        let version_executable = path.join(&entrypoint.path);
-        if !version_executable.is_file() {
-            return err(
-                "manifest",
-                format!("独立插件入口不存在：{}", version_executable.display()),
-            );
-        }
-        let stable = dir.join(format!(
-            "current/bin/aigit-{}{}",
-            id,
-            std::env::consts::EXE_SUFFIX
-        ));
-        let executable = stable
-            .is_file()
-            .then_some(stable)
-            .unwrap_or(version_executable);
-        found.push(InstalledPlugin {
-            id,
-            version: version.clone(),
-            path,
-            executable,
-        });
     }
     found.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(found)
+}
+
+fn read_installed(id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
+    let current = dir.join("current.json");
+    if !current.is_file() {
+        return Ok(None);
+    }
+    let state: InstalledState = read_json(&current, "state")?;
+    if state.schema != 1 {
+        return err(
+            "state",
+            format!("{} 的安装记录格式不受支持", current.display()),
+        );
+    }
+    let Some(version) = state.history.last() else {
+        return err("state", format!("{} 没有当前版本", current.display()));
+    };
+    let version_path = Path::new(version);
+    if !version_path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+        || version_path.components().count() != 1
+    {
+        return err("state", format!("{} 的版本目录名无效", current.display()));
+    }
+    let path = dir.join(version);
+    if !fs::symlink_metadata(&path)
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    {
+        return err("state", format!("独立插件版本目录无效：{}", path.display()));
+    }
+    let manifest_path = path.join("plugin.json");
+    let manifest: InstalledManifest = read_json(&manifest_path, "manifest")?;
+    if manifest.schema != 1 || manifest.id != id || manifest.version != *version {
+        return err(
+            "manifest",
+            format!("清单 {} 的 schema 或插件名无效", manifest_path.display()),
+        );
+    }
+    let expected_name = format!("aigit-{id}");
+    let expected_path =
+        Path::new("bin").join(format!("{}{}", expected_name, std::env::consts::EXE_SUFFIX));
+    let Some(entrypoint) = manifest
+        .entrypoints
+        .iter()
+        .find(|entry| entry.name == expected_name && entry.path == expected_path)
+    else {
+        return err(
+            "manifest",
+            format!(
+                "清单 {} 缺少主入口 {expected_name}",
+                manifest_path.display()
+            ),
+        );
+    };
+    let version_executable = path.join(&entrypoint.path);
+    if !version_executable.is_file() {
+        return err(
+            "manifest",
+            format!("独立插件入口不存在：{}", version_executable.display()),
+        );
+    }
+    let stable = dir.join(format!(
+        "current/bin/aigit-{}{}",
+        id,
+        std::env::consts::EXE_SUFFIX
+    ));
+    let executable = stable
+        .is_file()
+        .then_some(stable)
+        .unwrap_or(version_executable);
+    Ok(Some(InstalledPlugin {
+        id: id.to_string(),
+        release: PackageVersion {
+            version: manifest.version,
+            commit: manifest.build.commit,
+        },
+        path,
+        executable,
+        command_only: manifest
+            .capabilities
+            .is_some_and(|caps| caps.points.is_empty()),
+        interfaces: manifest.interfaces,
+    }))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, kind: &'static str) -> Result<T> {

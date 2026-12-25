@@ -65,7 +65,7 @@ impl ProgramResolution {
         if let Some(bin) = self_bin_dir() {
             path = Some(prepend_path_dir(&bin, path.as_deref())?);
         }
-        if let Some(bin) = &self.package_bin {
+        if let Some(bin) = self.package_bin() {
             path = Some(prepend_path_dir(bin, path.as_deref())?);
         }
         if let Some(path) = path {
