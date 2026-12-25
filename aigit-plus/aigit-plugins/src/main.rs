@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use semver::Version;
 use serde_json::json;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROGRAM: &str = "aigit-plugins";
@@ -90,7 +90,7 @@ fn run(cli: &Cli) -> Result<i32> {
         .ok();
     let store =
         store::Store::new(start.join(install_dir).join("plugins")).with_launcher_source(source);
-    let change = match &cli.command {
+    let (mut change, refresh_id) = match &cli.command {
         Action::List => {
             let plugins = store.list()?;
             let text = plugins
@@ -107,10 +107,16 @@ fn run(cli: &Cli) -> Result<i32> {
                 .say(json!({"ok": true, "plugins": plugins}), text);
             return Ok(0);
         }
-        Action::Install(source) => install(&store, &start, source, false)?,
-        Action::Update(source) => install(&store, &start, source, true)?,
-        Action::Rollback { id } => store.rollback(id)?,
-        Action::Remove { id } => store.remove(id)?,
+        Action::Install(source) => (
+            install(&store, &start, source, false)?,
+            Some(source.id.as_str()),
+        ),
+        Action::Update(source) => (
+            install(&store, &start, source, true)?,
+            Some(source.id.as_str()),
+        ),
+        Action::Rollback { id } => (store.rollback(id)?, Some(id.as_str())),
+        Action::Remove { id } => (store.remove(id)?, None),
         Action::Exec { id, bin, args } => {
             let exe = store.executable(id, bin.as_deref())?;
             let status = Command::new(exe)
@@ -121,11 +127,78 @@ fn run(cli: &Cli) -> Result<i32> {
             return Ok(status.code().unwrap_or(1));
         }
     };
-    cli.global.say(
-        json!({"ok": true, "changed": change.changed, "plugin": change.plugin}),
-        change.text(),
-    );
+    if let Some(id) = refresh_id {
+        if let Some(refresh) = refresh_registered_repo(&start, &store, id)? {
+            change.changed |= refresh.changed;
+            change.registration = Some(refresh);
+        }
+    }
+    let mut response = json!({
+        "ok": true,
+        "changed": change.changed,
+        "plugin": change.plugin,
+    });
+    if let Some(registration) = &change.registration {
+        response["registration"] = serde_json::to_value(registration)?;
+    }
+    cli.global.say(response, change.text());
     Ok(0)
+}
+
+fn refresh_registered_repo(
+    start: &Path,
+    store: &store::Store,
+    id: &str,
+) -> Result<Option<store::RegistrationRefresh>> {
+    let git = match aigit_plugin_kit::git::Git::discover(start, false) {
+        Ok(git) => git,
+        Err(error) if error.code == "not_a_repo" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let program_key = format!("aigit.{id}.program");
+    if git
+        .config(&program_key)?
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let registered_key = format!("aigit.{id}.registered");
+    let Some(recorded) = git.config_local(&registered_key)? else {
+        return Ok(None);
+    };
+    let stable = store.stable_executable(id)?;
+    if !managed_registration_path(store.plugin_dir(id), &recorded) {
+        return Ok(None);
+    }
+    let stable_text = stable
+        .to_str()
+        .ok_or_else(|| Error::new("config", "稳定入口路径不是 UTF-8"))?;
+    let changed = !same_path(&recorded, &stable);
+    if changed {
+        git.set_local_config(&registered_key, stable_text)?;
+    }
+    Ok(Some(store::RegistrationRefresh {
+        changed,
+        path: stable,
+    }))
+}
+
+fn managed_registration_path(plugin_dir: PathBuf, recorded: &str) -> bool {
+    let recorded = Path::new(recorded);
+    let Ok(recorded) = recorded.canonicalize() else {
+        return false;
+    };
+    let Ok(plugin_dir) = plugin_dir.canonicalize() else {
+        return false;
+    };
+    recorded.starts_with(plugin_dir)
+}
+
+fn same_path(recorded: &str, target: &Path) -> bool {
+    Path::new(recorded)
+        .canonicalize()
+        .ok()
+        .is_some_and(|path| path == target)
 }
 
 fn install(

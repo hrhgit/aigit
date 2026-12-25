@@ -13,15 +13,25 @@ struct Lab {
     _temp: tempfile::TempDir,
     install: PathBuf,
     releases: PathBuf,
+    repo: PathBuf,
 }
 
 impl Lab {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let prefix = temp.path().join("install");
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let status = Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
         Self {
             install: prefix,
             releases: temp.path().join("releases"),
+            repo,
             _temp: temp,
         }
     }
@@ -30,6 +40,7 @@ impl Lab {
         let output = Command::new(env!("CARGO_BIN_EXE_aigit-plugins"))
             .env("AIGIT_INSTALL_ROOT", &self.install)
             .env("AIGIT_RELEASE_DIR", &self.releases)
+            .current_dir(&self.repo)
             .args(args)
             .arg("--json")
             .output()
@@ -42,6 +53,30 @@ impl Lab {
         });
         assert_eq!(value["ok"], output.status.success(), "{value}");
         value
+    }
+
+    fn set_registered(&self, path: &Path) {
+        let status = Command::new("git")
+            .current_dir(&self.repo)
+            .args([
+                "config",
+                "--local",
+                "aigit.disk.registered",
+                path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn registered(&self) -> String {
+        let output = Command::new("git")
+            .current_dir(&self.repo)
+            .args(["config", "--local", "--get", "aigit.disk.registered"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
     fn release(&self, version: &str, target: &str) -> PathBuf {
@@ -184,6 +219,36 @@ fn installs_updates_rolls_back_and_removes_only_the_independent_package() {
     assert!(!lab.install.join("plugins/disk").exists());
     assert_eq!(lab.command(&["remove", "disk"])["changed"], false);
     assert_eq!(fs::read(aggregate).unwrap(), b"aggregate");
+}
+
+#[test]
+fn refreshes_enabled_repo_registration_after_update_and_rollback() {
+    let lab = Lab::new();
+    let v1 = lab.release("0.3.0", TARGET);
+    lab.command(&["install", "disk", "--from", v1.to_str().unwrap()]);
+    let old = lab
+        .install
+        .join(format!("plugins/disk/0.3.0/bin/aigit-disk{SUFFIX}"));
+    lab.set_registered(&old);
+
+    lab.release("0.3.1", TARGET);
+    let updated = lab.command(&["update", "disk"]);
+    assert_eq!(updated["plugin"]["version"], "0.3.1", "{updated}");
+    assert_eq!(updated["registration"]["changed"], true, "{updated}");
+    let stable = lab
+        .install
+        .join(format!("plugins/disk/current/bin/aigit-disk{SUFFIX}"));
+    let stable = stable.canonicalize().unwrap();
+    assert_eq!(updated["registration"]["path"], stable.to_str().unwrap());
+    assert_eq!(Path::new(&lab.registered()).canonicalize().unwrap(), stable);
+
+    let rolled_back = lab.command(&["rollback", "disk"]);
+    assert_eq!(rolled_back["plugin"]["version"], "0.3.0", "{rolled_back}");
+    assert_eq!(
+        rolled_back["registration"]["changed"], false,
+        "{rolled_back}"
+    );
+    assert_eq!(Path::new(&lab.registered()).canonicalize().unwrap(), stable);
 }
 
 #[test]

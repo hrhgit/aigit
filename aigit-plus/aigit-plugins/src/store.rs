@@ -41,9 +41,18 @@ pub struct Installed {
     pub path: PathBuf,
 }
 
+#[derive(Serialize)]
 pub struct Change {
     pub changed: bool,
     pub plugin: Option<Installed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration: Option<RegistrationRefresh>,
+}
+
+#[derive(Serialize)]
+pub struct RegistrationRefresh {
+    pub changed: bool,
+    pub path: PathBuf,
 }
 
 impl Change {
@@ -178,6 +187,7 @@ impl Store {
         Ok(Change {
             changed,
             plugin: Some(installed(id, &dir, &picked)),
+            registration: None,
         })
     }
 
@@ -196,6 +206,7 @@ impl Store {
         Ok(Change {
             changed: true,
             plugin: Some(installed(id, &dir, version)),
+            registration: None,
         })
     }
 
@@ -235,6 +246,7 @@ impl Store {
             return Ok(Change {
                 changed: false,
                 plugin: None,
+                registration: None,
             });
         }
         if active {
@@ -277,6 +289,7 @@ impl Store {
         Ok(Change {
             changed: active || !versions.is_empty(),
             plugin: None,
+            registration: None,
         })
     }
 
@@ -290,6 +303,23 @@ impl Store {
         let path = dir.join(version.to_string());
         let manifest = check_version(&dir, id, version)?;
         manifest.executable(&path, bin.unwrap_or(&format!("aigit-{id}")))
+    }
+
+    pub fn stable_executable(&self, id: &str) -> Result<PathBuf> {
+        manifest::check_id(id)?;
+        let path = self
+            .root
+            .join(id)
+            .join("current/bin")
+            .join(format!("aigit-{id}{}", std::env::consts::EXE_SUFFIX));
+        if !path.is_file() {
+            return err("launcher", format!("找不到独立插件 {id} 的稳定入口"));
+        }
+        path.canonicalize().map_err(Into::into)
+    }
+
+    pub fn plugin_dir(&self, id: &str) -> PathBuf {
+        self.root.join(id)
     }
 
     fn lock(&self) -> Result<fsutil::FileLock> {
