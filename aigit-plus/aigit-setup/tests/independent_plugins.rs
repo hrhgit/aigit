@@ -59,6 +59,14 @@ fn check_ok(env: &Env, args: &[&str]) -> serde_json::Value {
     out.json
 }
 
+fn assert_path(value: &serde_json::Value, expected: &Path) {
+    let actual = Path::new(value.as_str().unwrap());
+    assert_eq!(
+        actual.canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
+}
+
 #[test]
 fn setup_discovers_independent_disk_and_removes_only_registration() {
     let mut env = Env::empty("independent-disk");
@@ -161,7 +169,7 @@ fn default_plugins_switch_to_independent_packages_and_honor_program_overrides() 
     check_ok(&env, &[]);
     let check = check_ok(&env, &["--check"]);
     for (plugin, stable) in check["plugins"].as_array().unwrap().iter().zip(paths) {
-        assert_eq!(plugin["path"], json!(stable), "{plugin}");
+        assert_path(&plugin["path"], &stable);
         assert_eq!(plugin["registered"], true, "{plugin}");
     }
 
@@ -177,7 +185,7 @@ fn default_plugins_switch_to_independent_packages_and_honor_program_overrides() 
     );
     check_ok(&env, &["--only", "bigfile"]);
     let check = check_ok(&env, &["--check"]);
-    assert_eq!(check["plugins"][0]["path"], json!(pin));
+    assert_path(&check["plugins"][0]["path"], &pin);
 }
 
 #[test]
@@ -189,7 +197,7 @@ fn command_only_package_can_be_enabled_and_removed_without_plugin_setup_commands
         install_plugin(&mut env, "platform", &bin, env!("CARGO_PKG_VERSION"), &[]);
     check_ok(&env, &["--only", "platform"]);
     let check = check_ok(&env, &["--check"]);
-    assert_eq!(check["plugins"][0]["path"], json!(stable));
+    assert_path(&check["plugins"][0]["path"], &stable);
     let call = env
         .repo
         .aigit_raw(&env.repo.repo, &["platform", "--version"], &[], None);

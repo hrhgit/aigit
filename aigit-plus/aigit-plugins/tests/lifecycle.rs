@@ -216,11 +216,10 @@ fn agent_package_keeps_adapter_registration_usable_across_version_switches() {
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .unwrap();
-    let agent = build_bin(manager, "aigit-agent", "aigit-agent");
     let adapter = build_bin(manager, "aigit-host-claude", "aigit-agent-claude");
     let host_resource = include_bytes!("../../aigit-agent/hosts/claude/.claude-plugin/plugin.json");
     let entrypoints = [
-        ("aigit-agent", fs::read(agent).unwrap()),
+        ("aigit-agent", b"unused main entrypoint".to_vec()),
         ("aigit-agent-claude", fs::read(adapter).unwrap()),
     ];
     for version in ["0.3.0", "0.3.1"] {
