@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use aigit_plugin_kit::testing::build_bin;
 use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -84,6 +86,16 @@ impl Lab {
     }
 
     fn archive(&self, version: &str, target: &str, zipped: bool) -> PathBuf {
+        self.archive_bytes(version, target, zipped, version.as_bytes())
+    }
+
+    fn archive_bytes(
+        &self,
+        version: &str,
+        target: &str,
+        zipped: bool,
+        executable: &[u8],
+    ) -> PathBuf {
         let directory = self.releases.join("plugins/disk").join(version);
         fs::create_dir_all(&directory).unwrap();
         let root = format!("aigit-disk-{version}-{TARGET}");
@@ -95,9 +107,9 @@ impl Lab {
             "build": {"target": target},
             "entrypoints": [{"name": "aigit-disk", "path": relative}],
         });
-        let files = [
-            ("plugin.json", manifest.to_string()),
-            (&relative, version.to_string()),
+        let files = vec![
+            ("plugin.json".to_string(), manifest.to_string().into_bytes()),
+            (relative, executable.to_vec()),
         ];
         let path = if zipped {
             let path = directory.join(format!("{root}.zip"));
@@ -109,7 +121,7 @@ impl Lab {
                         .compression_method(zip::CompressionMethod::Deflated),
                 )
                 .unwrap();
-                zip.write_all(data.as_bytes()).unwrap();
+                zip.write_all(&data).unwrap();
             }
             zip.finish().unwrap();
             path
@@ -123,7 +135,7 @@ impl Lab {
                 header.set_mode(0o644);
                 header.set_cksum();
                 archive
-                    .append_data(&mut header, format!("{root}/{name}"), data.as_bytes())
+                    .append_data(&mut header, format!("{root}/{name}"), data.as_slice())
                     .unwrap();
             }
             archive.into_inner().unwrap().finish().unwrap();
@@ -132,6 +144,55 @@ impl Lab {
         write_checksum(&path);
         path
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_real_package_refreshes_enabled_repo_after_update_and_rollback() {
+    let lab = Lab::new();
+    let manager = Path::new(env!("CARGO_BIN_EXE_aigit-plugins"));
+    let disk = build_bin(manager, "aigit-disk", "aigit-disk");
+    let executable = fs::read(disk).unwrap();
+    let v1 = lab.archive_bytes("0.3.0", TARGET, true, &executable);
+    lab.command(&["install", "disk", "--from", v1.to_str().unwrap()]);
+    let old = lab
+        .install
+        .join(format!("plugins/disk/0.3.0/bin/aigit-disk{SUFFIX}"));
+    lab.set_registered(&old);
+
+    lab.archive_bytes("0.3.1", TARGET, true, &executable);
+    let updated = lab.command(&["update", "disk"]);
+    assert_eq!(updated["plugin"]["version"], "0.3.1", "{updated}");
+    assert_eq!(updated["registration"]["changed"], true, "{updated}");
+    let stable = lab
+        .install
+        .join(format!("plugins/disk/current/bin/aigit-disk{SUFFIX}"))
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        Path::new(updated["registration"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        stable
+    );
+    assert_eq!(Path::new(&lab.registered()).canonicalize().unwrap(), stable);
+
+    let output = Command::new(&stable)
+        .current_dir(&lab.repo)
+        .args(["--version", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let version: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(version["name"], "aigit-disk");
+
+    let rolled_back = lab.command(&["rollback", "disk"]);
+    assert_eq!(rolled_back["plugin"]["version"], "0.3.0", "{rolled_back}");
+    assert_eq!(
+        rolled_back["registration"]["changed"], false,
+        "{rolled_back}"
+    );
+    assert_eq!(Path::new(&lab.registered()).canonicalize().unwrap(), stable);
 }
 
 fn sha_file(path: &Path) -> PathBuf {
