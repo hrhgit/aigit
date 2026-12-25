@@ -4,7 +4,7 @@ mod archive;
 mod manifest;
 mod store;
 
-use aigit_plugin_kit::{Global, Result, err, platform};
+use aigit_plugin_kit::{Error, Global, Result, err, out, platform};
 use clap::{Args, Parser, Subcommand};
 use semver::Version;
 use serde_json::json;
@@ -61,6 +61,12 @@ struct Source {
 }
 
 fn main() {
+    if let Some(id) = launcher_id() {
+        match run_launcher(&id) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => launcher_fail(&error),
+        }
+    }
     aigit_plugin_kit::version::handle(PROGRAM, env!("CARGO_PKG_VERSION"));
     let cli: Cli = aigit_plugin_kit::cli::parse(&[]);
     match run(&cli) {
@@ -79,7 +85,11 @@ fn run(cli: &Cli) -> Result<i32> {
     let Some(install_dir) = install_dir else {
         return err("install_dir", "找不到用户目录，请指定 --install-dir");
     };
-    let store = store::Store::new(start.join(install_dir).join("plugins"));
+    let source = platform::invoked_exe()
+        .or_else(|_| std::env::current_exe())
+        .ok();
+    let store =
+        store::Store::new(start.join(install_dir).join("plugins")).with_launcher_source(source);
     let change = match &cli.command {
         Action::List => {
             let plugins = store.list()?;
@@ -141,4 +151,50 @@ fn env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+fn launcher_id() -> Option<String> {
+    let arg0 = std::env::args_os().next()?;
+    let name = PathBuf::from(arg0).file_name()?.to_str()?.to_string();
+    let stem = name
+        .strip_suffix(std::env::consts::EXE_SUFFIX)
+        .unwrap_or(&name);
+    let id = stem.strip_prefix("aigit-")?;
+    (id != "plugins" && manifest::valid_id(id)).then(|| id.to_string())
+}
+
+fn run_launcher(id: &str) -> Result<i32> {
+    let invoked = std::env::current_exe()?;
+    let bin = invoked
+        .parent()
+        .ok_or_else(|| Error::new("launcher", "无法确定独立插件入口目录"))?;
+    let current = bin
+        .parent()
+        .ok_or_else(|| Error::new("launcher", "无法确定独立插件当前目录"))?;
+    let plugin = current
+        .parent()
+        .ok_or_else(|| Error::new("launcher", "无法确定独立插件目录"))?;
+    let plugins = plugin
+        .parent()
+        .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("plugins"))
+        .ok_or_else(|| Error::new("launcher", "独立插件入口目录无效"))?;
+    let store = store::Store::new(plugins.to_path_buf());
+    let executable = store.executable(id, None)?;
+    let mut command = Command::new(executable);
+    command
+        .current_dir(std::env::current_dir()?)
+        .env("AIGIT_EXE", aigit_plugin_kit::aigit::exe())
+        .args(std::env::args_os().skip(1));
+    let status = command.status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn launcher_fail(error: &Error) -> ! {
+    let wants_json = std::env::args_os().any(|arg| arg == "--json");
+    if wants_json {
+        out::line(error.to_json());
+    } else {
+        eprintln!("aigit-plugins：{}", error.message);
+    }
+    std::process::exit(1)
 }

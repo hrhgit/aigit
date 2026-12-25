@@ -129,7 +129,13 @@ fn installs_deflated_zip_with_package_relative_entrypoints() {
         fs::read(root.join(format!("bin/aigit-disk{SUFFIX}"))).unwrap(),
         b"0.3.0"
     );
+    assert!(
+        lab.install
+            .join(format!("plugins/disk/current/bin/aigit-disk{SUFFIX}"))
+            .is_file()
+    );
     assert_eq!(lab.command(&["remove", "disk"])["changed"], true);
+    assert!(!lab.install.join("plugins/disk/current").exists());
 }
 
 #[test]
@@ -143,6 +149,11 @@ fn installs_updates_rolls_back_and_removes_only_the_independent_package() {
     let response = lab.command(&["install", "disk", "--from", v1.to_str().unwrap()]);
     assert_eq!(response["plugin"]["version"], "0.3.0", "{response}");
     assert_eq!(response["changed"], true);
+    assert!(
+        lab.install
+            .join(format!("plugins/disk/current/bin/aigit-disk{SUFFIX}"))
+            .is_file()
+    );
     assert_eq!(
         lab.command(&["install", "disk", "--version", "0.3.0"])["changed"],
         false
@@ -153,9 +164,19 @@ fn installs_updates_rolls_back_and_removes_only_the_independent_package() {
     let response = lab.command(&["update", "disk"]);
     assert_eq!(response["plugin"]["version"], "0.3.10", "{response}");
     assert_eq!(lab.command(&["list"])["plugins"][0]["version"], "0.3.10");
+    assert!(
+        lab.install
+            .join(format!("plugins/disk/current/bin/aigit-disk{SUFFIX}"))
+            .is_file()
+    );
     assert_eq!(
         lab.command(&["rollback", "disk"])["plugin"]["version"],
         "0.3.0"
+    );
+    assert!(
+        lab.install
+            .join(format!("plugins/disk/current/bin/aigit-disk{SUFFIX}"))
+            .is_file()
     );
     assert_eq!(lab.command(&["rollback", "disk"])["error"], "no_previous");
     assert_eq!(lab.command(&["remove", "disk"])["changed"], true);

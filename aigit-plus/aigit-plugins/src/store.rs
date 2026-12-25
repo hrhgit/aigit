@@ -68,11 +68,20 @@ impl Change {
 
 pub struct Store {
     root: PathBuf,
+    launcher_source: Option<PathBuf>,
 }
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            launcher_source: None,
+        }
+    }
+
+    pub fn with_launcher_source(mut self, source: Option<PathBuf>) -> Self {
+        self.launcher_source = source;
+        self
     }
 
     pub fn list(&self) -> Result<Vec<Installed>> {
@@ -160,6 +169,7 @@ impl Store {
         };
         check_update(&state, &picked, update)?;
         check_version(&dir, id, &picked)?;
+        self.ensure_launcher(id, &dir)?;
         let changed = state.history.last() != Some(&picked);
         if changed {
             state.history.push(picked.clone());
@@ -181,6 +191,7 @@ impl Store {
             return err("no_previous", format!("插件 {id} 没有可回退的版本"));
         };
         check_version(&dir, id, version)?;
+        self.ensure_launcher(id, &dir)?;
         save_state(&dir, &state)?;
         Ok(Change {
             changed: true,
@@ -250,6 +261,10 @@ impl Store {
         if has_record {
             fs::remove_file(dir.join(CURRENT))?;
         }
+        let stable = dir.join("current");
+        if stable.exists() {
+            fs::remove_dir_all(&stable)?;
+        }
         match fs::remove_dir(&dir) {
             Ok(()) => {}
             Err(e)
@@ -281,6 +296,34 @@ impl Store {
         fs::create_dir_all(&self.root)?;
         real_dir_exists(&self.root)?;
         Ok(fsutil::lock_exclusive_checked(&self.root.join(".lock"))?)
+    }
+
+    fn ensure_launcher(&self, id: &str, dir: &Path) -> Result<()> {
+        let Some(source) = &self.launcher_source else {
+            return Ok(());
+        };
+        let source = source
+            .canonicalize()
+            .map_err(|e| Error::new("launcher", format!("读取 aigit-plugins 入口失败：{e}")))?;
+        if !source.is_file() {
+            return err(
+                "launcher",
+                format!("aigit-plugins 入口不存在：{}", source.display()),
+            );
+        }
+        let bin = dir.join("current/bin");
+        fs::create_dir_all(&bin)?;
+        let target = bin.join(format!("aigit-{id}{}", std::env::consts::EXE_SUFFIX));
+        let temp = bin.join(format!(".aigit-plugins-launcher.{}", std::process::id()));
+        let _ = fs::remove_file(&temp);
+        if fs::hard_link(&source, &temp).is_err() {
+            fs::copy(&source, &temp)?;
+        }
+        if target.exists() {
+            fs::remove_file(&target)?;
+        }
+        fs::rename(temp, target)?;
+        Ok(())
     }
 }
 

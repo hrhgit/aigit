@@ -33,6 +33,12 @@ fn install_disk_package(env: &mut Env) {
         r#"{"schema":1,"history":["0.3.0"]}"#,
     )
     .unwrap();
+    fs::create_dir_all(root.join("plugins/disk/current/bin")).unwrap();
+    fs::copy(
+        version_dir.join("bin/aigit-disk"),
+        root.join("plugins/disk/current/bin/aigit-disk"),
+    )
+    .unwrap();
     env.repo
         .set_env("AIGIT_INSTALL_ROOT", root.display().to_string());
 }
@@ -51,13 +57,9 @@ fn setup_discovers_independent_disk_and_removes_only_registration() {
     let check = env.setup(&["--check"]);
     assert_eq!(check.code, 0, "{} {}", check.out, check.err);
     assert_eq!(check.json["ok"], true);
-    assert_eq!(
-        check.json["plugins"][0]["path"]
-            .as_str()
-            .unwrap()
-            .contains("independent-aigit"),
-        true
-    );
+    let path = Path::new(check.json["plugins"][0]["path"].as_str().unwrap());
+    let expected = format!("current/bin/aigit-disk{}", std::env::consts::EXE_SUFFIX);
+    assert!(path.ends_with(Path::new(&expected)), "{path:?}");
 
     let direct = env
         .repo
@@ -71,6 +73,15 @@ fn setup_discovers_independent_disk_and_removes_only_registration() {
         env.repo
             .root
             .join("independent-aigit/plugins/disk/0.3.0/plugin.json")
+            .is_file()
+    );
+    assert!(
+        env.repo
+            .root
+            .join(format!(
+                "independent-aigit/plugins/disk/current/bin/aigit-disk{}",
+                std::env::consts::EXE_SUFFIX
+            ))
             .is_file()
     );
     assert_ne!(

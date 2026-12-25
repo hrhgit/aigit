@@ -145,13 +145,22 @@ pub(crate) fn installed_plugins_at(base: Option<&Path>) -> Result<Vec<InstalledP
                 ),
             );
         };
-        let executable = path.join(&entrypoint.path);
-        if !executable.is_file() {
+        let version_executable = path.join(&entrypoint.path);
+        if !version_executable.is_file() {
             return err(
                 "manifest",
-                format!("独立插件入口不存在：{}", executable.display()),
+                format!("独立插件入口不存在：{}", version_executable.display()),
             );
         }
+        let stable = dir.join(format!(
+            "current/bin/aigit-{}{}",
+            id,
+            std::env::consts::EXE_SUFFIX
+        ));
+        let executable = stable
+            .is_file()
+            .then_some(stable)
+            .unwrap_or(version_executable);
         found.push(InstalledPlugin {
             id,
             version: version.clone(),

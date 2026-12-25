@@ -28,7 +28,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `~/.local/aigit/plugins/<id>/current.json` 指向的版本都必须有有效的 `plugin.json` 和
 `aigit-<id>` 入口。这样安装了 `disk` 独立包后，可以用 `aigit setup --only disk` 启用它，
 `aigit setup --check --only disk` 检查它，启用后直接运行 `aigit disk`。独立包入口目录只在
-这次 setup 调用插件时加入环境，登记的程序路径仍指向当前版本目录。
+这次 setup 调用插件时加入环境，登记的程序路径指向独立包的稳定入口。
 
 `aigit setup --remove --only disk` 只撤销仓库里的插件登记和配置，独立包文件由
 `aigit plugins remove disk` 单独卸载。没有独立清单的名字不会被 setup 解析为插件。
