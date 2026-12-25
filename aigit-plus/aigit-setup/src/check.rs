@@ -137,8 +137,8 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         return crate::check_extra::run_check_single(&opts.start, id, opts.global);
     }
     let ctx = RepoContext::inspect(&opts.start)?;
-    let saved = SavedConfig::load(ctx.git.as_ref())?;
-    let resolved = config::resolve(
+    let saved = SavedConfig::load_at(ctx.git.as_ref(), Some(&ctx.start))?;
+    let resolved = config::resolve_at(
         &saved,
         opts.role,
         config::FilterArgs {
@@ -147,6 +147,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
             no_only: opts.no_only,
             no_skip: opts.no_skip,
         },
+        Some(&ctx.start),
     )?;
 
     let center = repo::inspect_center(&ctx);

@@ -62,8 +62,8 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
             format!("{} 不在 git 仓库里，无需卸载", opts.start.display()),
         );
     };
-    let saved = SavedConfig::load(Some(git))?;
-    let resolved = config::resolve(
+    let saved = SavedConfig::load_at(Some(git), Some(&ctx.start))?;
+    let resolved = config::resolve_at(
         &saved,
         opts.role,
         config::FilterArgs {
@@ -72,6 +72,7 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
             no_only: opts.no_only,
             no_skip: opts.no_skip,
         },
+        Some(&ctx.start),
     )?;
     let partial = opts.only.is_some() || opts.skip.is_some();
     let mode = if opts.dry_run {
@@ -419,7 +420,7 @@ fn make_plugin_remove_step(
             "未登记，跳过",
         ));
     }
-    let res = crate::program::resolve(ctx.git.as_ref(), name)?;
+    let res = crate::program::resolve_at(ctx.git.as_ref(), name, Some(&ctx.start))?;
     let blocked_custom = res.is_blocked_custom();
     let missing_bin = !res.can_run();
     let (err_code, err_msg, err_hint) = if blocked_custom {

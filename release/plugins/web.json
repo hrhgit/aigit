@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "web",
+  "entrypoints": ["aigit-web"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["web"], "points": ["status"]}
+}

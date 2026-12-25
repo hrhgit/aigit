@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "disk",
+  "entrypoints": ["aigit-disk"],
+  "interfaces": {},
+  "capabilities": {"commands": ["disk"], "points": ["on-event", "status"]}
+}

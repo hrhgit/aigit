@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "setup",
+  "entrypoints": ["aigit-setup"],
+  "interfaces": {"kernel_request": 2, "host_wire": 1},
+  "capabilities": {"commands": ["setup"], "points": ["on-event", "status"]}
+}

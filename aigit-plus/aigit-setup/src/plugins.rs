@@ -8,7 +8,7 @@ use crate::{Error, Result};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// 单个插件的只读检查结果。
 #[derive(Debug, Clone)]
@@ -36,26 +36,28 @@ pub struct PluginActionOutcome {
 }
 
 /// 安装该插件时会调用的命令说明（给人看和 `--dry-run` 用）。
-pub fn install_command_label(plugin: Plugin) -> &'static str {
+pub fn install_command_label(plugin: Plugin) -> String {
     match plugin {
-        Plugin::Agent => "aigit agent install",
-        Plugin::Crosscheck => "aigit crosscheck install",
-        Plugin::Bigfile => "aigit bigfile install",
-        Plugin::Mergedriver => "aigit mergedriver install",
-        Plugin::Test => "aigit test install",
-        Plugin::Web => "aigit web install",
+        Plugin::Agent => "aigit agent install".into(),
+        Plugin::Crosscheck => "aigit crosscheck install".into(),
+        Plugin::Bigfile => "aigit bigfile install".into(),
+        Plugin::Mergedriver => "aigit mergedriver install".into(),
+        Plugin::Test => "aigit test install".into(),
+        Plugin::Web => "aigit web install".into(),
+        plugin => format!("aigit {} install", plugin.as_str()),
     }
 }
 
 /// 卸载该插件时会调用的命令说明。
-pub fn uninstall_command_label(plugin: Plugin) -> &'static str {
+pub fn uninstall_command_label(plugin: Plugin) -> String {
     match plugin {
-        Plugin::Agent => "aigit agent uninstall",
-        Plugin::Crosscheck => "aigit crosscheck uninstall",
-        Plugin::Bigfile => "aigit bigfile uninstall",
-        Plugin::Mergedriver => "aigit mergedriver uninstall",
-        Plugin::Test => "aigit test uninstall",
-        Plugin::Web => "aigit web uninstall",
+        Plugin::Agent => "aigit agent uninstall".into(),
+        Plugin::Crosscheck => "aigit crosscheck uninstall".into(),
+        Plugin::Bigfile => "aigit bigfile uninstall".into(),
+        Plugin::Mergedriver => "aigit mergedriver uninstall".into(),
+        Plugin::Test => "aigit test uninstall".into(),
+        Plugin::Web => "aigit web uninstall".into(),
+        plugin => format!("aigit {} uninstall", plugin.as_str()),
     }
 }
 
@@ -72,7 +74,7 @@ pub fn inspect_plugin_for(
     repair: bool,
 ) -> Result<PluginInspection> {
     let program = plugin.program_name();
-    let res = program::resolve(ctx.git.as_ref(), plugin.as_str())?;
+    let res = program::resolve_at(ctx.git.as_ref(), plugin.as_str(), Some(&ctx.start))?;
     let repairable = repair && res.is_repairable_broken_local();
     let on_path = res.can_run() || repairable;
     let blocked_custom = res.is_blocked_custom() && !repairable;
@@ -111,7 +113,7 @@ pub fn inspect_plugin_for(
     }
 
     if on_path && !insp.needs_reinstall && !insp.blocked_custom {
-        match query_status(ctx.aigit_cwd(), plugin) {
+        match query_status(ctx, plugin) {
             StatusQuery::Ok(val) => {
                 insp.registered = val["installed"] == true;
                 if let Some(missing) = val["registration"]["missing"].as_array() {
@@ -164,9 +166,9 @@ pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
     let Some(git) = &ctx.git else {
         return Ok(false);
     };
-    let res = program::resolve(Some(git), plugin.as_str())?;
+    let res = program::resolve_at(Some(git), plugin.as_str(), Some(&ctx.start))?;
     if res.is_healthy_binding() {
-        match query_status(ctx.aigit_cwd(), plugin) {
+        match query_status(ctx, plugin) {
             StatusQuery::Ok(val) => {
                 if val["installed"] == true || val["registration"]["any"] == true {
                     return Ok(true);
@@ -185,11 +187,11 @@ pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
 /// 查询单个插件的 `status --json`（只读）。
 pub fn query_plugin_status(ctx: &RepoContext, plugin: Plugin) -> Option<Value> {
     let git = ctx.git.as_ref()?;
-    let res = program::resolve(Some(git), plugin.as_str()).ok()?;
+    let res = program::resolve_at(Some(git), plugin.as_str(), Some(&ctx.start)).ok()?;
     if !res.is_healthy_binding() {
         return None;
     }
-    match query_status(ctx.aigit_cwd(), plugin) {
+    match query_status(ctx, plugin) {
         StatusQuery::Ok(v) => Some(v),
         StatusQuery::NotInitialized | StatusQuery::Failed(_) => None,
     }
@@ -208,7 +210,7 @@ pub fn install_plugin_for(
 ) -> Result<PluginActionOutcome> {
     let mut cleared = false;
     if repair {
-        let res = program::resolve(ctx.git.as_ref(), plugin.as_str())?;
+        let res = program::resolve_at(ctx.git.as_ref(), plugin.as_str(), Some(&ctx.start))?;
         cleared = res.clear_repairable_local(ctx.git.as_ref())?;
     }
     let mut out = change_plugin(ctx, plugin, "install")?;
@@ -221,7 +223,7 @@ pub fn uninstall_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActio
 }
 
 fn change_plugin(ctx: &RepoContext, plugin: Plugin, action: &str) -> Result<PluginActionOutcome> {
-    let res = program::resolve(ctx.git.as_ref(), plugin.as_str())?;
+    let res = program::resolve_at(ctx.git.as_ref(), plugin.as_str(), Some(&ctx.start))?;
     let out = res.run_plugin(ctx.aigit_cwd(), &[action, "--json"])?;
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     if !out.status.success() || val["ok"] != true {
@@ -245,9 +247,19 @@ enum StatusQuery {
     Failed(String),
 }
 
-fn query_status(cwd: &Path, plugin: Plugin) -> StatusQuery {
+fn query_status(ctx: &RepoContext, plugin: Plugin) -> StatusQuery {
     let args = [plugin.as_str(), "status", "--json"];
-    let Some(out) = aigit::run(cwd, &args, None) else {
+    let mut command = aigit::command(ctx.aigit_cwd());
+    let resolution = match program::resolve_at(ctx.git.as_ref(), plugin.as_str(), Some(&ctx.start))
+    {
+        Ok(resolution) => resolution,
+        Err(error) => return StatusQuery::Failed(error.message),
+    };
+    if let Err(error) = resolution.prepare(&mut command) {
+        return StatusQuery::Failed(error.message);
+    }
+    command.args(args);
+    let Some(out) = aigit::output(&mut command, None) else {
         return StatusQuery::Failed("无法运行 aigit：请确认 aigit 在 PATH 中".into());
     };
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);

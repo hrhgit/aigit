@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "versions",
+  "entrypoints": ["aigit-versions"],
+  "interfaces": {"kernel_request": 2, "multi_facts": 1},
+  "capabilities": {"commands": ["versions"], "points": []}
+}

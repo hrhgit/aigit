@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "parallel",
+  "entrypoints": ["aigit-parallel"],
+  "interfaces": {},
+  "capabilities": {"commands": ["parallel"], "points": []}
+}

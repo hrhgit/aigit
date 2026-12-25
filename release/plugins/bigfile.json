@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "bigfile",
+  "entrypoints": ["aigit-bigfile"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["bigfile"], "points": ["on-event", "status"]}
+}

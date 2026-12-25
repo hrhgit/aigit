@@ -265,8 +265,8 @@ pub fn run_on_event(start: &Path) -> Result<()> {
         return Ok(());
     }
     let git = Git::discover(start, false)?;
-    let saved = SavedConfig::load(Some(&git))?;
-    let resolved = config::resolve(&saved, None, config::FilterArgs::default())?;
+    let saved = SavedConfig::load_at(Some(&git), Some(start))?;
+    let resolved = config::resolve_at(&saved, None, config::FilterArgs::default(), Some(start))?;
     if !resolved.plugins.contains(&Plugin::Agent) {
         return Ok(());
     }

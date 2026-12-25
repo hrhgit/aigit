@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "message",
+  "entrypoints": ["aigit-message"],
+  "interfaces": {"multi_facts": 1},
+  "capabilities": {"commands": ["message"], "points": []}
+}

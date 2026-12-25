@@ -60,12 +60,16 @@ impl ProgramResolution {
         Ok(true)
     }
 
-    fn prepare(&self, cmd: &mut Command) -> Result<()> {
+    pub(crate) fn prepare(&self, cmd: &mut Command) -> Result<()> {
+        let mut path = std::env::var_os("PATH");
         if let Some(bin) = self_bin_dir() {
-            cmd.env(
-                "PATH",
-                prepend_path_dir(&bin, std::env::var_os("PATH").as_deref())?,
-            );
+            path = Some(prepend_path_dir(&bin, path.as_deref())?);
+        }
+        if let Some(bin) = &self.package_bin {
+            path = Some(prepend_path_dir(bin, path.as_deref())?);
+        }
+        if let Some(path) = path {
+            cmd.env("PATH", path);
         }
         Ok(())
     }

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "readfs",
+  "entrypoints": ["aigit-readfs"],
+  "interfaces": {},
+  "capabilities": {"commands": ["readfs"], "points": []},
+  "platforms": ["linux"]
+}

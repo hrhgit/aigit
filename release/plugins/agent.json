@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "agent",
+  "entrypoints": ["aigit-agent", "aigit-who", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh"],
+  "interfaces": {"kernel_request": 2, "host_wire": 1},
+  "capabilities": {"commands": ["agent", "who"], "points": ["on-event", "status"]},
+  "assets": {"hosts": "aigit-plus/aigit-agent/hosts"}
+}

@@ -24,8 +24,17 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 插件接口统一：本机插件均经 `aigit <插件> install`、`uninstall` 和 `status --json`
 顶层的 `installed` 字段（以及 `registration` 逐项核对结果）管理。
 
+`aigit setup` 会在保留聚合包默认清单的同时读取用户本地独立插件目录。每个
+`~/.local/aigit/plugins/<id>/current.json` 指向的版本都必须有有效的 `plugin.json` 和
+`aigit-<id>` 入口。这样安装了 `disk` 独立包后，可以用 `aigit setup --only disk` 启用它，
+`aigit setup --check --only disk` 检查它，启用后直接运行 `aigit disk`。独立包入口目录只在
+这次 setup 调用插件时加入环境，登记的程序路径指向独立包的稳定入口。
+
+`aigit setup --remove --only disk` 只撤销仓库里的插件登记和配置，独立包文件由
+`aigit plugins remove disk` 单独卸载。没有独立清单的名字不会被 setup 解析为插件。
+
 **增删托管插件（`--skip` / `--only` 与 `--no-skip` / `--no-only`）**：
-- 去掉一个或多个插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选 `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test`、`web`）；只装某几个用 `--only <插件…>`（两者互斥）。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
+- 去掉一个或多个内置插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选 `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test`、`web`）；已安装独立包的 ID 也可以传给 `--only <插件…>`（例如 `disk`）。两者互斥。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
 - 装回跳过的插件、恢复默认清单：照 git 列表选项的写法用 `aigit setup --no-skip` 清除记住的 `--skip`，用 `aigit setup --no-only` 清除记住的 `--only`。
 - 开头一行明示：`aigit setup` 与 `aigit setup --check` 开头一行会照实写出当前记住的 `--skip` / `--only` 清单（没有就不写）。
 - 与单独卸载的分工：各插件自己的 `aigit <插件> uninstall` 不改 `aigit-setup.*`；`aigit plugin remove <插件>` 只撤内核插件点而不卸插件自己的 git 配置。若单卸了清单里该有的插件，`aigit setup --check` 会报缺并同时给出两条路：运行 `aigit setup` 补齐，或不想要就运行 `aigit setup --skip <插件>`。
@@ -36,7 +45,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 `aigit.<名字>.program` 由用户指定，优先于安装程序自动写入的 `aigit.<名字>.registered`。仓库内外的显式路径在普通装卸时都保留，指向已删除文件就报错；若确认是旧安装留下的本地标准名 `.program` 键，可运行 `aigit setup --repair` 自动清除并重新登记（自定义非标准包装脚本与仓库外配置仍拒绝覆盖），或用 `git config --local --unset aigit.<名字>.program` 手动解除。`setup` 自己的路径同理。
 
-跨目录升级直接运行新目录里的 `aigit-setup`。`--check` 核对实际分派的程序与版本，`--dry-run` 只列计划。安装目标先查 `aigit.pluginPath`，然后查本安装目录和 `PATH`。新版直接启动所选程序，把 `AIGIT_DEFER_PROGRAM` 设为这一个插件的名字，让它先登记插件点，成功后再写入自动路径。安装失败保留原路径，已经写入的插件点可重跑补齐。稳定软链仍指向目标时无需改写。外部宿主的 `aigit-agent.host.<id>.path` 由用户单独管理。
+跨目录升级直接运行新目录里的 `aigit-setup`。`--check` 核对实际分派的程序与版本，`--dry-run` 只列计划。独立包按当前 `plugin.json` 的入口定位，其他安装目标先查 `aigit.pluginPath`，然后查本安装目录和 `PATH`。新版直接启动所选程序，把 `AIGIT_DEFER_PROGRAM` 设为这一个插件的名字，让它先登记插件点，成功后再写入自动路径。安装失败保留原路径，已经写入的插件点可重跑补齐。稳定软链仍指向目标时无需改写。外部宿主的 `aigit-agent.host.<id>.path` 由用户单独管理。
 
 ### 仓库自己的检查
 
