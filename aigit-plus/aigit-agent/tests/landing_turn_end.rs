@@ -335,11 +335,11 @@ fn check_rejects_trailing_amp_quoted_semicolon_and_concurrent_edit() {
     );
 }
 
-/// #01-3: a shared-directory subagent (`Helper`) can NEVER land at any entry point
-/// (`AfterTool` clean commit OR `SubagentStop`), enforced by the single `may_land` gate.
+/// A shared-directory subagent follows the same landing boundary as any other
+/// hook actor.
 #[test]
-fn helper_subagent_never_lands_at_after_tool_or_turn_end() {
-    let scene = Scene::new("helper-no-land", &["a"]);
+fn shared_directory_subagent_lands_at_after_tool_and_turn_end() {
+    let scene = Scene::new("shared-subagent-land", &["a"]);
     let a = scene.dir("a");
     scene.session_start("a", "s1");
 
@@ -360,23 +360,22 @@ fn helper_subagent_never_lands_at_after_tool_or_turn_end() {
     post_commit["tool_response"] = json!({"stdout": "", "stderr": "", "interrupted": false});
     let post_commit = scene.sent_by(post_commit, helper);
     scene.hook(&post_commit);
-    assert!(
-        scene.queue().is_empty(),
-        "#01-3: Helper clean commit in AfterTool must NEVER land: {:?}",
-        scene.queue()
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn from_helper() {}\n")
     );
 
+    scene.sub_edit("a", "s1", helper, "g.txt", "subagent turn edit\n");
     let mut sub_stop = base(&a, "s1", "SubagentStop");
     sub_stop["stop_hook_active"] = json!(false);
     sub_stop["background_tasks"] = json!([]);
     let sub_stop = scene.sent_by(sub_stop, helper);
     scene.hook(&sub_stop);
-    assert!(
-        scene.queue().is_empty(),
-        "#01-3: Helper SubagentStop must NEVER land: {:?}",
-        scene.queue()
+    assert_eq!(
+        scene.on_main("g.txt").as_deref(),
+        Some("subagent turn edit\n")
     );
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
 }
 
 /// #01-4: late events arriving after `SessionEnd` (`BeforeTool`, `BeforeModel`,

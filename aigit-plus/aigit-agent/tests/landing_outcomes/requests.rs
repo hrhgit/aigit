@@ -443,7 +443,7 @@ fn hook_crash_on_either_side_of_acceptance_recovers_from_state_alone() {
 }
 
 #[test]
-fn recovery_waits_for_open_tasks_and_never_runs_for_helpers() {
+fn recovery_waits_for_open_tasks_across_hook_actors() {
     let scene = edited("held-recovery");
     let version = scene.version("a");
     stop(&scene, "offline");
@@ -451,9 +451,8 @@ fn recovery_waits_for_open_tasks_and_never_runs_for_helpers() {
         id: "helper",
         parent: None,
     };
-    hook(&scene, scene.sent_by(read(&scene), helper), "normal");
-    assert_eq!(calls(&scene).len(), 1);
     assert!(scene.stop("a", "s", Some(1), false).is_null());
+    hook(&scene, scene.sent_by(read(&scene), helper), "normal");
     hook(&scene, read(&scene), "normal");
     assert_eq!(calls(&scene).len(), 1);
     assert!(scene.queue().is_empty());

@@ -12,10 +12,9 @@
 
 所有时机只是触发，统一集中在 `core/landing/`，过 `may_land(actor, event)` 和同一个落地函数
 （`landing::decide::land_version` → `land`），不按时机各写一套规则；外部调用方只上报观测到的事实与版本，不能直接改 `DirState::landing` 字段；
-目录里有开着的后台任务时，这个函数一律不排队（见 [holds.md](holds.md)）。`Helper`（同目录子 agent）
-永不落地；`SessionEnd` 后迟到的同会话事件在入口统一拦截，只放自身占位，不落地也不复活会话。
-独立工作目录里的子 agent 角色为 `Lead`，按同一套规则落地（见 [holds.md](holds.md)
-与 [subagents.md](subagents.md)）。
+目录里有开着的后台任务时，这个函数一律不排队（见 [holds.md](holds.md)）。主 agent 和子 agent 都按同一套
+规则落地（见 [subagents.md](subagents.md)）。`SessionEnd` 后迟到的同会话事件在入口统一拦截，
+只放自身占位，不落地也不复活会话。
 
 1. **做了一次 git 提交或完成并入收尾**：每次放行的 hook 直接读 `.git` 记下该 agent 上次看到的
    HEAD（不起 git 进程），`BeforeTool` 同时按 `(agent, tool_id)` 记下命令开始时的 HEAD。
@@ -27,7 +26,7 @@
      同样算落地边界当场落，标题沿用未落地自有提交的标题，不用合并提交的 `"Merge ..."` 或
      `"aigit: 并入主干 ..."` 标题。用 `Aigit-Catch-Up: <main>` trailer 与 `caught_up_from`
      区分纯后台自动并入。
-2. **每次回合结束**：主 agent（或独立工作目录的 `Lead` 子 agent）的 `TurnEnd`
+2. **每次回合结束**：当前 agent 的 `TurnEnd`
    落当前版本，不看 `TurnDisposition` 是否确认、是不是压缩停顿，也不看回合是否出错
    或被打断。宿主报的这些事实决定占位（有后台就留着后台占位）、标不标闲着、能不能续行
    （见 [holds.md](holds.md)）；先做完占位动作，仍有开着的后台任务就不落。

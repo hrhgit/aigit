@@ -75,7 +75,17 @@ fn before_tool_whole_file_guard_rejects_foreign_or_stale_host_and_allows_owner()
 fn attaching_a_session_invalidates_the_anonymous_receipt_only() {
     let scene = Scene::new("wire-attach", &["a"]);
     let host = Host::new(&scene, "a", "alpha");
-    host.send("work", "reach the owner");
+    let mut start = host.request("session_start");
+    start["event"]["session"] = Value::Null;
+    assert_eq!(host.response(&start, true)["ack"], false);
+    let path = scene.state_file("a");
+    let mut state = scene.state("a");
+    state["inbox"]["notes"] = json!([{
+        "key": "work", "from": "aigit-agent", "todo": true,
+        "to": {"mode": "ids", "ids": [""]},
+        "text": "reach the owner", "since": 0
+    }]);
+    fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
     let mut anonymous = host.request("turn_end");
     anonymous["event"]["session"] = Value::Null;
     let mut old = host.start(&anonymous);

@@ -297,10 +297,9 @@ proptest! {
 
     // B18（delivery.md“新会话与会话结束”；来源：df50d5d）：会话结束丢掉附注、留着未完成的待办；
     // 会话结束后再发一条附注也不留成未送出的话。
-    // 不变量：不管挂了几条附注和待办，会话结束后（含再发普通附注后）`aigit agent status`
-    // 没交出去的话（held）里只剩那几条待办。
+    // 会话结束后，明确指定地址的附注和待办仍出现在 held 中。
     #[test]
-    fn b18_session_end_drops_notes_keeps_todos(
+    fn b18_session_end_keeps_explicit_notes_and_todos(
         notes in prop::collection::btree_set("[a-z]{2,6}", 1..=3),
         todos in prop::collection::btree_set("[a-z]{2,6}", 0..=2),
     ) {
@@ -321,18 +320,21 @@ proptest! {
         prop_assert!(before.is_superset(&note_keys), "notes were hung: {before:?}");
 
         scene.session_end("a", "s1");
-        // 会话结束后再发一条附注，也不应留存为未送出的话。
+        // Explicitly addressed notes remain available after SessionEnd.
         let late = tell(
             &scene,
             "a",
             &["--key", "after-note", "--path", "f.txt", "--to","s1","--text", "late note"],
         );
-        prop_assert_eq!(&late["waiting"], &json!(false), "{}", late);
+        prop_assert_eq!(&late["waiting"], &json!(true), "{}", late);
         let held: BTreeSet<String> = undelivered(&scene, "a")
             .iter()
             .filter_map(|w| w["key"].as_str().map(str::to_string))
             .collect();
-        prop_assert_eq!(&held, &todo_keys, "only the todos are kept after SessionEnd");
+        let mut expected = todo_keys.clone();
+        expected.extend(note_keys.iter().cloned());
+        expected.insert("after-note".to_string());
+        prop_assert_eq!(&held, &expected, "todos and explicit notes remain after SessionEnd");
     }
 
     // B19（端到端，premise.md；来源：W-20261207-002）：
@@ -351,7 +353,7 @@ proptest! {
         scene.edit("a", "sa", "src/lib.rs", &format!("pub fn x() {{ /* v1-{content} */ }}\n"));
         let ver1 = scene.version("a");
         let main1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
-        tell(&scene, "a", &["--key", "main-fix", "--todo", "--main", &main1, "--to","s1","--text", "fix main"]);
+        tell(&scene, "a", &["--key", "main-fix", "--todo", "--main", &main1, "--to","sa","--text", "fix main"]);
 
         // b 落地，主干前进；a 在同一个文件上再写一步，从 publish 得知主干变了。
         scene.edit("b", "sb", "g.txt", &format!("b-{content}\n"));
@@ -367,11 +369,11 @@ proptest! {
         };
         prop_assert_eq!(reason("main-fix"), Some(json!("unconfirmed")));
 
-        // 看的是最新那一版：照常说（文件上一步刚改过，下一次能带话的时候说）；
+        // 看的是最新那一版：读到关联文件时照常说；
         // 看的是树已变的旧版：先不说，held 里 reason 是 unconfirmed。
-        tell(&scene, "a", &["--key", "ver-new", "--version", &ver2, "--path", "src/lib.rs", "--to","s1","--text", "about lib"]);
-        tell(&scene, "a", &["--key", "ver-old", "--version", &ver1, "--path", "src/lib.rs", "--to","s1","--text", "about old lib"]);
-        let said = Scene::said(&scene.read_file("a", "sa", "g.txt"));
+        tell(&scene, "a", &["--key", "ver-new", "--version", &ver2, "--path", "src/lib.rs", "--to","sa","--text", "about lib"]);
+        tell(&scene, "a", &["--key", "ver-old", "--version", &ver1, "--path", "src/lib.rs", "--to","sa","--text", "about old lib"]);
+        let said = Scene::said(&scene.read_file("a", "sa", "src/lib.rs"));
         prop_assert!(said.contains("about lib"), "a note on the latest version is said: {said}");
         prop_assert!(!said.contains("about old lib"), "a note on an older tree waits: {said}");
         prop_assert_eq!(reason("ver-new"), None);

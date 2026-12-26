@@ -453,6 +453,26 @@ pub const REGISTER_POINTS: &[aigit_plugin_kit::aigit::Point] = &[
     aigit_plugin_kit::aigit::Point::Status,
 ];
 
+/// `install`: register all points in [`REGISTER_POINTS`].
+/// `uninstall`: remove them. Host hooks are installed via each host's own
+/// plugin commands, not here.
+pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
+    if args.iter().any(|a| a != "--json") {
+        let cmd = if on { "install" } else { "uninstall" };
+        return failure("usage", format!("用法：aigit agent {cmd} [--json]"));
+    }
+    match aigit_plugin_kit::aigit::set_registered_points_with_events(
+        dir,
+        NAME,
+        REGISTER_POINTS,
+        super::events::SUBSCRIBED_EVENTS,
+        on,
+    ) {
+        Ok(v) => v,
+        Err(e) => e.to_json(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,25 +499,5 @@ mod tests {
     #[test]
     fn explicit_recipients_only_apply_when_saying_a_note() {
         assert!(parse_tell_args(&args(&["--key", "k", "--clear", "--to", "a"])).is_err());
-    }
-}
-
-/// `install`: register all points in [`REGISTER_POINTS`].
-/// `uninstall`: remove them. Host hooks are installed via each host's own
-/// plugin commands, not here.
-pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
-    if args.iter().any(|a| a != "--json") {
-        let cmd = if on { "install" } else { "uninstall" };
-        return failure("usage", format!("用法：aigit agent {cmd} [--json]"));
-    }
-    match aigit_plugin_kit::aigit::set_registered_points_with_events(
-        dir,
-        NAME,
-        REGISTER_POINTS,
-        super::events::SUBSCRIBED_EVENTS,
-        on,
-    ) {
-        Ok(v) => v,
-        Err(e) => e.to_json(),
     }
 }

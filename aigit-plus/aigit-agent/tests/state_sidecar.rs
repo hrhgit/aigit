@@ -335,6 +335,7 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
             "from": "tell",
             "todo": false,
             "paths": ["f.txt"],
+            "to": {"mode": "ids", "ids": ["sa"]},
             "text": format!("note {i}"),
             "since": 100 + i,
             "told": ["f.txt"],
@@ -343,6 +344,7 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
         }));
     }
     fs::write(&st_path, serde_json::to_vec(&raw_st).unwrap()).unwrap();
+    scene.session_start("a", "sa");
     for i in 0..5 {
         let key = format!("done-{i}");
         let msg = format!("note {i}");
@@ -354,6 +356,7 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
             ],
         );
     }
+    scene.read_file("a", "sa", "f.txt");
     let st = scene.state("a");
     let notes = st["inbox"]["notes"].as_array().unwrap();
     assert!(notes.len() <= 257, "got {}", notes.len());

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "用法：aigit who <文件> [--json]：查看 hook 记录到的文件修改者和对应版本";
 
+type FileObject = (Option<(String, String)>, Option<(String, String)>);
+
 fn log_root(data: &Path) -> PathBuf {
     store::home(data).join("who")
 }
@@ -136,7 +138,7 @@ pub(super) fn file_objects(
     before: &str,
     after: &str,
     paths: &[String],
-) -> BTreeMap<String, (Option<(String, String)>, Option<(String, String)>)> {
+) -> BTreeMap<String, FileObject> {
     let Ok(repo) = gix::open(root) else {
         return BTreeMap::new();
     };

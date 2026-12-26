@@ -150,9 +150,9 @@ fn agy_swarm_and_dsh_standalone_subagents_land_at_turn_end() {
 }
 
 /// Standalone subagent whose landing is rejected and exits on `continued: true`
-/// raises `session_ended` alarm so unlanded work is not silently lost.
+/// leaves the rejection visible without synthesizing a session alarm.
 #[test]
-fn standalone_workdir_subagent_unlanded_exit_raises_session_ended_alarm() {
+fn standalone_workdir_subagent_unlanded_exit_keeps_rejection_without_session_alarm() {
     let scene = Scene::new("sub-standalone-rej", &["c"]);
     scene.pre_land("echo 'bad code' >&2; exit 1");
     let dir_c = scene.dir("c");
@@ -174,12 +174,11 @@ fn standalone_workdir_subagent_unlanded_exit_raises_session_ended_alarm() {
     c_stop2["background_tasks"] = json!([]);
     assert!(scene.hook(&c_stop2).is_null());
 
+    assert_eq!(scene.agent_status("c")["rejected"]["reason"], "bad code");
     assert!(
-        alarm_kinds(&scene, "c")
+        !alarm_kinds(&scene, "c")
             .iter()
-            .any(|k| k == "session_ended"),
-        "exited standalone subagent with unlanded work must raise session_ended alarm: {}",
-        scene.agent_status("c")
+            .any(|k| k == "session_ended")
     );
 }
 

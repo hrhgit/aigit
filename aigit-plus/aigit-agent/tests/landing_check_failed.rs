@@ -382,11 +382,12 @@ fn failed_check_persists_across_session_switch_with_and_without_session_end() {
         "new session after SessionEnd must inherit failed-check state"
     );
 
-    // Session 2 editing the file gets the once-only notice.
+    // The failed-check todo remains addressed to session 1 and is not
+    // reassigned to a new session automatically.
     let s2_edit = scene.edit("a", "s2", "src/lib.rs", "pub fn from_s2() {}\n");
     assert!(
-        Scene::said(&s2_edit).contains(EXPECTED_NOTICE),
-        "new session should be told once when editing after blocked TurnEnd: {s2_edit}"
+        !Scene::said(&s2_edit).contains(EXPECTED_NOTICE),
+        "new session must not receive the prior session's addressed notice: {s2_edit}"
     );
 
     // Abrupt switch to session 3 (no SessionEnd, e.g. agy session switch) also preserves it.

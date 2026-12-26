@@ -225,9 +225,32 @@ pub fn has_retained_task_in_subtree(state: &DirState, actor: &str, at: u64) -> b
     state.session.holds.iter().any(|h| {
         h.is_live(at)
             && !is_visitor_agent(&h.agent)
-            && h.agent == actor
+            && belongs_to_subtree(state, actor, &h.agent)
             && (has_live_confirmed_source(h, at) || is_promotable_async_fg(h))
     })
+}
+
+fn belongs_to_subtree(state: &DirState, actor: &str, agent: &str) -> bool {
+    if actor == agent {
+        return true;
+    }
+    let mut current = agent;
+    for _ in 0..512 {
+        let parent = state
+            .session
+            .agents
+            .entry(current)
+            .map(|entry| entry.parent.as_str())
+            .unwrap_or("");
+        if parent == actor {
+            return true;
+        }
+        if parent.is_empty() || parent == current {
+            return actor.is_empty();
+        }
+        current = parent;
+    }
+    false
 }
 
 /// Whether `h` is a background hold with at least one confirmed source whose
@@ -248,7 +271,7 @@ fn subtree_hold_agents(state: &DirState, actor: &str) -> BTreeSet<String> {
         .holds
         .iter()
         .map(|h| h.agent.as_str())
-        .filter(|a| !is_visitor_agent(a) && *a == actor)
+        .filter(|a| !is_visitor_agent(a) && belongs_to_subtree(state, actor, a))
         .map(str::to_string)
         .collect()
 }

@@ -193,6 +193,7 @@ pub(super) fn after_tool(
 
 /// Fetch `Snapshot` for a read-only tool when events marked the directory or HEAD
 /// moved since a read file was last seen, then refresh notes and peers.
+#[allow(clippy::too_many_arguments)]
 fn resolve_after_tool_snapshot(
     call: &Call,
     state: &mut DirState,

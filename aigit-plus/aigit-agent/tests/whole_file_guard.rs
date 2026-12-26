@@ -124,7 +124,7 @@ fn reading_one_file_settles_a_group_note_but_keeps_the_other_file_protected() {
             "--path",
             "g.txt",
             "--to",
-            "s1",
+            "sa",
             "--text",
             "both changed",
         ],

@@ -375,7 +375,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     );
     assert!(scene.agent_status("d")["session_ended"].is_null());
 
-    // `active_jobs: 0, active_subagents: 0` -> `host_bg == Some(false)` -> releases, marks ended!
+    // `active_jobs: 0, active_subagents: 0` -> `host_bg == Some(false)` -> releases.
     let mut dsh_end_zero = dsh_end_null;
     dsh_end_zero["active_jobs"] = json!(0);
     dsh_end_zero["active_subagents"] = json!(0);
@@ -390,7 +390,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn from_dsh() {}\n")
     );
-    assert!(scene.agent_status("d")["session_ended"].is_u64());
+    assert!(scene.agent_status("d")["session_ended"].is_null());
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn claude_standalone_subagent_end_follows_host_bg_uniformly() {
     assert!(scene.hook(&claude_stop_none).is_null());
     assert!(!held(&scene, "c"));
     assert_eq!(scene.on_main("g.txt").as_deref(), Some("from claude sub\n"));
-    assert!(scene.agent_status("c")["session_ended"].is_u64());
+    assert!(scene.agent_status("c")["session_ended"].is_null());
 }
 
 /// #02-5: a standalone subagent with a descendant holding a background hold releases

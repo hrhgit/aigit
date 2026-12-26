@@ -243,7 +243,7 @@ fn put_peer_notes(state: &mut DirState, active_notes: Vec<(String, Vec<String>, 
             let template = texts::peer_group_template(&[meta], &all_dirs);
             let text = texts::fill_at(&template, paths, &BTreeMap::new());
             let mut note = Note::new(
-                state.responsible(&paths),
+                state.responsible(paths),
                 CORE,
                 key,
                 false,

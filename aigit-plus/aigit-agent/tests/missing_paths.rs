@@ -94,7 +94,7 @@ fn partial_missing_paths_keep_existing_files_and_drop_deleted_ones() {
             "--path",
             "g.txt",
             "--to",
-            "s1",
+            "sa",
             "--text",
             "外部插件的附注",
         ],

@@ -285,20 +285,22 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
         "text status must drop to 1 after caught-up delivery:\n{txt1}"
     );
 
-    // SessionEnd drops remaining plain notes in the state file; status drops to 0.
+    // SessionEnd keeps explicitly addressed notes so their original recipient
+    // can still confirm them later.
     scene.session_end("a", "sa");
-    assert_eq!(count_pending_in_state(&scene.state("a")), 0);
-    assert!(undelivered(&scene, "a").is_empty());
+    assert_eq!(count_pending_in_state(&scene.state("a")), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
     assert!(
         run_plugin_status(&scene, "a")["held"]
             .as_array()
             .unwrap()
-            .is_empty()
+            .iter()
+            .any(|w| w["key"] == "extra-note")
     );
     let txt0 = run_status_text(&scene, "a");
     assert!(
-        txt0.contains("0 条话没送"),
-        "text status must drop to 0 after SessionEnd:\n{txt0}"
+        txt0.contains("1 条话没送"),
+        "text status must retain the explicitly addressed note after SessionEnd:\n{txt0}"
     );
 }
 
