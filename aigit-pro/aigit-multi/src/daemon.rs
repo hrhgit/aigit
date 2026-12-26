@@ -202,7 +202,10 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
     let cfg = match reloaded.clone() {
         Ok((new_cfg, installed)) if can_keep_running(installed, &new_cfg) => new_cfg,
         Ok(_) => return None,
-        Err(_) => initial_cfg,
+        Err(_) => {
+            cfg_watch.invalidate();
+            initial_cfg
+        }
     };
     let version = crate::current_version();
     set_daemon_meta(repo, Some(&version), Some(std::process::id()));
@@ -321,7 +324,9 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
     let next = compute_next_action(&schedule);
 
     loop {
-        match check_config_reload(repo, ctx) {
+        match check_config_reload(repo, ctx, |error, version| {
+            set_config_error(repo, error, version);
+        }) {
             ConfigCheck::Stop => return WaitEvent::ConfigStop,
             ConfigCheck::Reloaded => {
                 return WaitEvent::Run {
@@ -375,7 +380,11 @@ enum ConfigCheck {
     Stop,
 }
 
-fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
+fn check_config_reload(
+    repo: &Repo,
+    ctx: &mut DaemonCtx,
+    save_error: impl FnOnce(Option<&str>, &str),
+) -> ConfigCheck {
     if !repo.common_dir.is_dir() {
         return ConfigCheck::Stop;
     }
@@ -388,7 +397,7 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
     match res.clone() {
         Ok((new_cfg, installed)) => {
             if ctx.config_error.take().is_some() {
-                set_config_error(repo, None, &ctx.version);
+                save_error(None, &ctx.version);
             }
             ctx.notifications = crate::notify::Notifications::open(repo, &new_cfg);
             ctx.cfg = new_cfg;
@@ -399,10 +408,12 @@ fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
             }
         }
         Err(e) => {
-            // 配置读不出来：留用上一份好配置，只记一次日志与独立 config_error 字段，不覆盖 last_round。
-            log_daemon(repo, &format!("配置读取失败（留用旧配置）：{}", e.message));
-            ctx.config_error = Some(e.message.clone());
-            set_config_error(repo, Some(&e.message), &ctx.version);
+            // 配置戳变化时更新独立的错误状态，连续无效期间只记一次日志。
+            if ctx.config_error.is_none() {
+                log_daemon(repo, &format!("配置读取失败（留用旧配置）：{}", e.message));
+            }
+            save_error(Some(&e.message), &ctx.version);
+            ctx.config_error = Some(e.message);
             ConfigCheck::Unchanged
         }
     }
@@ -461,29 +472,12 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
     // daemon may have noticed an intermediate config before waiting for this
     // lock, so compare the config stamp again after acquiring it and use the
     // completed configuration for this round.
-    let (loaded, changed) = match ctx.cfg_watch.get_or_load_changed(|| {
-        Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo))
-    }) {
-        Ok((loaded, changed)) => (loaded.clone(), changed),
-        Err(_) => return false,
-    };
-    let (cfg, installed) = match loaded {
-        Ok(pair) => pair,
-        Err(e) => {
-            log_daemon(repo, &format!("配置读取失败（停止同步）：{}", e.message));
-            ctx.config_error = Some(e.message.clone());
-            set_config_error(repo, Some(&e.message), &ctx.version);
-            return false;
-        }
-    };
-    if changed {
-        if ctx.config_error.take().is_some() {
-            set_config_error(repo, None, &ctx.version);
-        }
-        ctx.notifications = crate::notify::Notifications::open(repo, &cfg);
-        ctx.cfg = cfg;
-    }
-    if !can_keep_running(installed, &ctx.cfg) {
+    if matches!(
+        check_config_reload(repo, ctx, |error, version| {
+            ensure_daemon_meta_unlocked(repo, version, Some(std::process::id()), error);
+        }),
+        ConfigCheck::Stop
+    ) {
         return false;
     }
 
