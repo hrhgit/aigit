@@ -30,6 +30,8 @@ pub(super) use scope::{covers, is_local, local_scope};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CheckRun {
     pub scopes: Vec<String>,
+    /// Independent successful blocks of a partially failed local run.
+    pub passed_scopes: Vec<String>,
     pub failure_proven: bool,
 }
 
@@ -64,6 +66,7 @@ pub(super) fn analyze_lazy<'a>(
     }
     (!scopes.is_empty()).then_some(CheckRun {
         scopes,
+        passed_scopes: vec![],
         failure_proven,
     })
 }

@@ -384,11 +384,13 @@ fn local_result_must_be_fresh_and_cover_the_failed_block() {
     let gitdir = scene.git(&dir, &["rev-parse", "--absolute-git-dir"]);
     let result = std::path::Path::new(gitdir.trim()).join("aigit-test-local.json");
     let commit = scene.aigit(&dir, &["status", "--no-plugins"])["base"].clone();
-    let run = |id: &str, block: &str, passed: bool| {
+    let run = |id: &str, results: &[(&str, bool)]| {
+        let passed = results.iter().all(|(_, ok)| *ok);
         let cmd = "aigit test local";
         scene.pre_bash("a", "s", id, cmd);
+        let units:Vec<_> = results.iter().map(|(block,ok)| json!({"cmd":format!("cargo test -p {block}"),"block":block,"passed":ok})).collect();
         let record = json!({"run_id":id,"workdir":dir,"base":commit,"passed":passed,
-            "units":[{"cmd":format!("cargo test -p {block}"),"block":block,"passed":passed}]});
+            "plan":false,"executed":true,"units":units});
         std::fs::write(&result, record.to_string()).unwrap();
         let mut payload = post_tool(&dir, "s", "Bash", json!({"command":cmd}));
         payload["tool_use_id"] = json!(id);
@@ -402,14 +404,42 @@ fn local_result_must_be_fresh_and_cover_the_failed_block() {
     };
     scene.checked_bash("a", "s", "aigit test local --plan");
     assert!(scene.queue().is_empty());
-    run("fail", "api", false);
+    run("fail", &[("api", false)]);
     let failures = scene.state("a")["landing"]["check_failed"].clone();
     assert_eq!(failures.as_array().unwrap().len(), 1);
-    run("other", "ui", true);
+    run("other", &[("ui", true)]);
     scene.checked_bash("a", "s", "aigit test local");
     assert_eq!(scene.state("a")["landing"]["check_failed"], failures);
     assert!(scene.queue().is_empty());
-    run("pass", "api", true);
+    run("mixed", &[("api", true), ("ui", false)]);
+    let mixed = scene.state("a")["landing"]["check_failed"].clone();
+    assert_ne!(mixed, failures);
+    assert_eq!(mixed.as_array().unwrap().len(), 1);
+    run("pass", &[("ui", true)]);
     assert!(scene.state("a")["landing"]["check_failed"].is_null());
+    assert_eq!(scene.queue().len(), 1);
+}
+
+#[test]
+fn exec_failure_only_clears_with_matching_targets() {
+    let scene = Scene::new("exec-scope", &["a"]);
+    scene.session_start("a", "s");
+    scene.edit("a", "s", "f.txt", "work");
+    fail_bash(
+        &scene,
+        "a",
+        "s",
+        "aigit test exec -- cargo test -p api filtered",
+    );
+    for command in [
+        "cargo test -p ui",
+        "cargo test -p api other",
+        "cargo test -p api --no-run",
+        "cargo test --workspace --features new",
+    ] {
+        scene.checked_bash("a", "s", command);
+        assert!(scene.queue().is_empty(), "{command}");
+    }
+    scene.checked_bash("a", "s", "cargo test -p api filtered");
     assert_eq!(scene.queue().len(), 1);
 }

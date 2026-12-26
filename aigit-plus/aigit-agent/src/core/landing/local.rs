@@ -14,6 +14,8 @@ use std::path::PathBuf;
 #[derive(Deserialize)]
 struct Run {
     run_id: String,
+    plan: bool,
+    executed: bool,
     workdir: PathBuf,
     base: String,
     passed: bool,
@@ -64,23 +66,30 @@ pub(super) fn result(
         .and_then(|s| s.base.as_deref())
         .or(state.repo.base.as_deref())?;
     let run = read(place)?;
-    if run.run_id == before
+    if run.plan
+        || !run.executed
+        || run.run_id == before
         || run.run_id.is_empty()
         || run.base != base
-        || run.workdir != place.root
+        || !crate::core::place::same_dir(&run.workdir, &place.root)
         || run.passed != tool.ok?
         || run.passed != run.units.iter().all(|unit| unit.passed)
     {
         return None;
     }
-    let scopes: Vec<_> = run
-        .units
-        .iter()
-        .filter(|u| u.passed == run.passed)
-        .map(|unit| check_cmd::local_scope(&unit.block, &unit.cmd))
-        .collect();
+    let mut scopes = Vec::new();
+    let mut passed_scopes = Vec::new();
+    for unit in run.units {
+        let key = check_cmd::local_scope(&unit.block, &unit.cmd);
+        if unit.passed == run.passed {
+            scopes.push(key);
+        } else {
+            passed_scopes.push(key);
+        }
+    }
     (!scopes.is_empty()).then_some(CheckRun {
         scopes,
+        passed_scopes,
         failure_proven: true,
     })
 }

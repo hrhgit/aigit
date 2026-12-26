@@ -130,5 +130,5 @@ pub(in crate::core) fn covers(passed: &str, failed: &str) -> bool {
         && (failed == kind
             || failed
                 .split_once(" -p ")
-                .is_some_and(|(prefix, _)| prefix == kind))
+                .is_some_and(|(prefix, name)| prefix == kind && !name.contains(' ')))
 }

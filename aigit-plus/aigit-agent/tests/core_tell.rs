@@ -756,3 +756,42 @@ fn each_explicit_recipient_gets_one_whole_message() {
     assert!(Scene::said(&scene.sub_read("a", "root", x, "g.txt")).contains("both should see"));
     assert!(undelivered(&scene, "a").is_empty());
 }
+
+#[test]
+fn new_writer_routes_use_active_addresses_and_confirmed_content_only() {
+    let scene = Scene::new("writer-routing", &["a"]);
+    let dir = scene.dir("a");
+    let who = |target: &str| {
+        let (_, value) = tell_raw(
+            &scene,
+            &dir,
+            &[
+                "--key", "x", target, "--path", "f.txt", "--text", "see file",
+            ],
+            None,
+        );
+        value
+    };
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "f.txt", "owner edit");
+    assert_eq!(who("--to-writers")["to"], json!(["s1"]));
+    scene.session_end("a", "s1");
+    assert_eq!(who("--to-responsible")["error"], "no_recipient");
+    scene.session_start("a", "s2");
+    assert_eq!(who("--to-writers")["error"], "no_recipient");
+    scene.session_start("a", "s1");
+    assert_eq!(who("--to-writers")["to"], json!(["s1"]));
+
+    scene.write("a", "f.txt", "inferred edit");
+    scene.bash("a", "s1", "generate");
+    assert_eq!(who("--to-writers")["error"], "no_recipient");
+    scene.session_end("a", "s1");
+    scene.session_start("a", "s1");
+    assert_eq!(who("--to-writers")["error"], "no_recipient");
+    scene.edit("a", "s1", "f.txt", "observed again");
+    scene.session_end("a", "s1");
+    scene.write("a", "f.txt", "external edit");
+    scene.aigit(&dir, &["publish"]);
+    scene.session_start("a", "s1");
+    assert_eq!(who("--to-writers")["error"], "no_recipient");
+}

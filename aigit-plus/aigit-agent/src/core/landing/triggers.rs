@@ -121,21 +121,7 @@ pub(in crate::core) fn after_tool<'a>(
         )
     };
     let allowed = may_land(actor, call.event);
-    let check = if tool.command.as_deref().is_some_and(check_cmd::is_local) {
-        super::local::result(state, &call.place, tool, &tool_key, step)
-    } else {
-        let mut check = analyze_tool_check(tool, || &config().checks);
-        if call.place.cwd != call.place.root
-            && let Some(run) = check.as_mut()
-        {
-            let cwd = call.place.cwd.to_string_lossy();
-            let hash = aigit_plugin_kit::util::fnv1a64(cwd.as_bytes());
-            for key in &mut run.scopes {
-                key.push_str(&format!(" @{hash:016x}"));
-            }
-        }
-        check
-    };
+    let check = completed_check(call, state, tool, &tool_key, step, || &config().checks);
     let failed_check = update_check_outcome(
         state,
         tool,
@@ -223,6 +209,11 @@ fn update_check_outcome(
     if tool.ok == Some(false) {
         state.landing.checked_version = None;
         state.landing.idle_steps = 0;
+        if step.snapshot.is_some() {
+            for scope in &check.passed_scopes {
+                landing_state::clear_check_kind(state, scope);
+            }
+        }
         if check.failure_proven {
             let cur_snap = step.snapshot.as_ref().or(snap);
             let has_change = cur_snap.map_or(state.repo.change.is_some(), |s| s.change.is_some());
@@ -412,6 +403,28 @@ fn count_step(state: &mut DirState, agent: &str, step: &Step) {
             state.landing.record_batch_step(agent);
         }
     }
+}
+
+fn completed_check<'a>(
+    call: &Call,
+    state: &mut DirState,
+    tool: &Tool,
+    tool_key: &str,
+    step: &Step,
+    checks: impl FnOnce() -> &'a [String],
+) -> Option<CheckRun> {
+    if tool.command.as_deref().is_some_and(check_cmd::is_local) {
+        return super::local::result(state, &call.place, tool, tool_key, step);
+    }
+    let mut run = analyze_tool_check(tool, checks)?;
+    if !crate::core::place::same_dir(&call.place.cwd, &call.place.root) {
+        let cwd = call.place.cwd.to_string_lossy();
+        let hash = aigit_plugin_kit::util::fnv1a64(cwd.as_bytes());
+        for key in &mut run.scopes {
+            key.push_str(&format!(" @{hash:016x}"));
+        }
+    }
+    Some(run)
 }
 
 /// Parse `tool.command` once when `tool` completed in the foreground with a
