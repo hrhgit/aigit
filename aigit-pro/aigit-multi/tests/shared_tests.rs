@@ -46,7 +46,7 @@ fn call(m: &Machine, args: &[&str], expected: i32) -> Value {
 }
 
 fn notes(m: &Machine) -> Vec<Value> {
-    agent_notes(m, "aigit-test")
+    agent_notes(m, "aigit-test:")
 }
 
 fn agent_notes(m: &Machine, key: &str) -> Vec<Value> {
@@ -56,12 +56,7 @@ fn agent_notes(m: &Machine, key: &str) -> Vec<Value> {
         .into_iter()
         .flatten()
         .flat_map(|d| d["held"].as_array().into_iter().flatten())
-        .filter(|w| match key {
-            "aigit-test" => w["key"]
-                .as_str()
-                .is_some_and(|k| k.starts_with("aigit-test:")),
-            _ => w["key"] == key,
-        })
+        .filter(|w| w["key"].as_str().is_some_and(|k| k.starts_with(key)))
         .cloned()
         .collect()
 }
@@ -434,12 +429,10 @@ fn passing_junit_disappearances_are_local_notes_and_clear_on_restore() {
         for key in ["gone_tests", "skipped_tests", "added_tests"] {
             assert_eq!(alarm[key].as_array().unwrap().len(), 1, "{alarm}");
         }
-        // All machines agree on the failure facts. Only the author's center
-        // has a local directory to which this alarm belongs.
+        // Only the author's center has a local destination.
         let mut common = alarm.clone();
         let local_dir = common.as_object_mut().unwrap().remove("dir");
-        let expected = (m.name == author.name).then(|| json!(wt));
-        assert_eq!(local_dir, expected);
+        assert_eq!(local_dir, (m.name == author.name).then(|| json!(wt)));
         assert_eq!(alarms.get_or_insert_with(|| common.clone()), &common);
     }
     let key = "aigit-test-gone:all";
