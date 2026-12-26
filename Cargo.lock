@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aigit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-core",
  "aigit-plugin-kit",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-host-agy",
  "aigit-host-claude",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-bigfile"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-board"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-max-kit",
  "aigit-plugin-kit",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-store",
  "filetime",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-crosscheck"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-disk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-github"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-graph"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-host-agy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-agent",
  "aigit-host-kit",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-host-claude"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-agent",
  "aigit-host-kit",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-host-codex"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-agent",
  "aigit-host-kit",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-host-dsh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-agent",
  "aigit-host-kit",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-host-kit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "serde",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-max-kit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-mergedriver"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-message"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-max-kit",
  "aigit-plugin-kit",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-multi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-multi-kit",
  "aigit-plugin-kit",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-multi-kit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "serde",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-parallel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-plugin-kit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "libc",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-plugins"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-readfs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-review"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-multi-kit",
  "aigit-plugin-kit",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-setup"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-host-kit",
  "aigit-plugin-kit",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "memmap2",
  "rusqlite",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-test"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-versions"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-multi-kit",
  "aigit-plugin-kit",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-web"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
