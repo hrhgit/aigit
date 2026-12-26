@@ -392,7 +392,15 @@ fn align_pass(
                 },
             )?;
             let moved = matches!(out, AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere);
-            Ok((moved.then_some(main), AlignResult::default()))
+            let busy = matches!(out, AdvanceOutcome::Busy { .. })
+                .then(|| BusyLock::detect(center, &center.git.common, Some(&name)));
+            Ok((
+                moved.then_some(main),
+                AlignResult {
+                    busy,
+                    ..AlignResult::default()
+                },
+            ))
         }
         CheckedOut::Unreachable { gitdir, why } => {
             worktree::warn_unreachable_once(&gitdir, &why);

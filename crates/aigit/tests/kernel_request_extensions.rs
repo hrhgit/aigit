@@ -79,7 +79,8 @@ fn changes_attached_and_dir_id_filters_and_reverted_detached() {
     // Land c2 (closes and detaches), then revert it so c2 reopens while staying detached (`attached: false`).
     assert!(landed(&lab.ok(&w2, &["land"])));
     lab.settle();
-    // Observe the kernel reopening before a work-directory command cleans up.
+    // Observe the kernel reopening before automatic work-directory follow closes it.
+    lab.no_follow();
     let reverted = lab.request(json!({"op":"enqueue", "revert":lab.main()}));
     assert_eq!(reverted.json["state"], "landed", "{}", reverted.out);
 

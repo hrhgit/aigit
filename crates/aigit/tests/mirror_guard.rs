@@ -64,7 +64,50 @@ fn a_branch_nobody_has_checked_out_is_moved_as_a_ref() {
     assert!(m["why"].as_str().unwrap_or("").contains("rebase"), "{m}");
     // Done with, the next runner brings the branch forward.
     lab.git(&repo, &["rebase", "--abort"]);
-    lab.ok(&repo, &["queue", "run"]);
+    lab.settle();
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 9), "nine");
+    assert_eq!(lab.status(&repo), "");
+}
+
+// A detached worktree reattaches after the runner picked a ref-only move.
+#[test]
+fn aborting_rebase_during_ref_only_follow_updates_the_checkout() {
+    let lab = Lab::new("m-rebase-race");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    let (code, _) = lab.git_code(&repo, &["rebase", "-q", "--exec", "false", "HEAD~1"]);
+    assert_ne!(code, 0);
+    assert_eq!(lab.branch(&repo), "");
+    let w2 = lab.connect("w2");
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    assert!(landed(&lab.quiet(&w2, &["land"])));
+
+    let gate = lab.root.join("gate-ref-only");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("follow_ref_only={}", gate.display());
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_PAUSE", &pause)],
+                None,
+            )
+        });
+        let release = common::ReleaseGate(&gate);
+        lab.wait_until("runner selected ref-only follow", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        lab.git(&repo, &["rebase", "--abort"]);
+        drop(release);
+        let result = runner.join().unwrap();
+        assert_eq!(result.code, 0, "{} {}", result.out, result.err);
+    });
     assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.line(&repo, "f.txt", 9), "nine");
     assert_eq!(lab.status(&repo), "");

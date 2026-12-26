@@ -394,7 +394,7 @@ fn error_rejection_marks_detail_infra_while_conflict_does_not() {
 
 #[test]
 fn missing_rejections_mark_detail_infra() {
-    let lab = Lab::new("reject-infra-missing");
+    let lab = quiet_lab("reject-infra-missing");
     let repo = lab.repo();
     let start = lab.main();
 

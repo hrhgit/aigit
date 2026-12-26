@@ -255,6 +255,7 @@ fn advance_ref_only(
 ) -> Result<AdvanceOutcome> {
     if req.who == Who::Follow {
         test_pause("follow");
+        test_pause("follow_ref_only");
         if let Some(what) =
             worktree::branch_in_use(center, req.branch, &center.main_branch, Some(req.from))
         {
@@ -265,6 +266,16 @@ fn advance_ref_only(
                 Note::blocked(&why, &[], None, false, true),
             )?;
             return Ok(AdvanceOutcome::Blocked { why, dirty: false });
+        }
+        // A checkout or rebase abort may have reattached HEAD since the
+        // caller selected the ref-only path. Let follow rediscover it.
+        if !matches!(
+            worktree::checked_out(center, req.branch)?,
+            worktree::CheckedOut::Nowhere
+        ) {
+            return Ok(AdvanceOutcome::Busy {
+                detail: "分支已有检出，需要重新检查工作目录".to_string(),
+            });
         }
     }
     let res = center
