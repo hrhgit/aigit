@@ -76,11 +76,10 @@ fn changes_attached_and_dir_id_filters_and_reverted_detached() {
     let ids_d2 = lab.request(json!({"op": "changes", "ids": [&c1, &c2], "dir_id": d2}));
     assert_eq!(change_ids(&ids_d2.json), vec![c2.clone()]);
 
-    // Land c2 (closes and detaches), then revert it so c2 reopens while staying detached (`attached: false`).
-    assert!(landed(&lab.ok(&w2, &["land"])));
+    // Drive the landing without a background runner so the reads below can
+    // observe the kernel reopening c2 before work-directory cleanup closes it.
+    assert!(landed(&lab.quiet(&w2, &["land"])));
     lab.settle();
-    // Observe the kernel reopening before automatic work-directory follow closes it.
-    lab.no_follow();
     let reverted = lab.request(json!({"op":"enqueue", "revert":lab.main()}));
     assert_eq!(reverted.json["state"], "landed", "{}", reverted.out);
 

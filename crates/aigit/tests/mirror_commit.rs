@@ -202,7 +202,7 @@ fn conflicting_commit_is_kept_and_settled_with_git_merge() {
     assert_eq!(strings(&m["paths"]), ["f.txt"]);
 
     lab.set_line(&w2, "f.txt", 9, "nine");
-    assert!(landed(&lab.ok(&w2, &["land"])));
+    assert!(landed(&lab.quiet(&w2, &["land"])));
     lab.settle();
     let before = lab.main();
     assert_ne!(before, landing);
@@ -218,6 +218,7 @@ fn conflicting_commit_is_kept_and_settled_with_git_merge() {
     let settled = lab.branch_main();
     assert_eq!(parents(&lab, &settled), [own, before]);
 
+    lab.settle();
     assert_eq!(mirror(&lab, &w1)["state"], "level");
     assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.main_line("f.txt", 5), "both five");
@@ -235,7 +236,7 @@ fn uncommitted_edit_and_ignored_file_block_without_conflict() {
     let start = lab.main();
     lab.set_line(&repo, "f.txt", 9, "dirty nine");
     lab.set_line(&w1, "f.txt", 2, "two");
-    assert!(landed(&lab.ok(&w1, &["land"])));
+    assert!(landed(&lab.quiet(&w1, &["land"])));
     lab.settle();
     let landing = lab.main();
 
