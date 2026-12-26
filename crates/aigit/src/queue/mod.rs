@@ -189,7 +189,7 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             let repo = root.join("repo");
             fs::create_dir_all(&repo).unwrap();
-            let this = Self {
+            Self {
                 root: root.clone(),
                 repo: repo.clone(),
                 center: {
@@ -202,8 +202,7 @@ mod tests {
                     let common = Center::common_dir(&repo).unwrap();
                     Center::init(&common, &repo, Some("main")).unwrap()
                 },
-            };
-            this
+            }
         }
 
         fn git_at(root: &Path, dir: &Path, args: &[&str]) -> String {

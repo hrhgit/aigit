@@ -56,10 +56,6 @@ impl Store {
         self.db.write(Durability::Buffered, f)
     }
 
-    pub(crate) fn write_durable<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.db.write(Durability::Sync, f)
-    }
-
     /// Sync visible events before a command hands out their sequence numbers.
     pub(crate) fn ensure_events_durable(&self) -> Result<()> {
         // Another reader may advance the durable watermark before this sync.

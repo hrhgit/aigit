@@ -127,6 +127,29 @@ fn valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn persist(git: &Git, state: &BoardState) -> Result<()> {
+    let path = state_path(git);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| Error::new("io", error.to_string()))?;
+    }
+    let bytes = serde_json::to_vec(state)?;
+    fsutil::write_atomic(&path, &bytes, false, false)
+        .map_err(|error| Error::new("io", error.to_string()))
+}
+
+fn publish(git: &Git, state: &BoardState) -> Result<()> {
+    let bytes = serde_json::to_vec(state)?;
+    let output = git
+        .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
+        .checked(|| "写入共享黑板事实".into())?;
+    let oid = output.text();
+    if oid.is_empty() {
+        return err("git", "Git 没有返回共享事实对象号");
+    }
+    git.checked(&["update-ref", REF, &oid])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_state, parse_batch_output};
@@ -160,27 +183,4 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, "format");
     }
-}
-
-fn persist(git: &Git, state: &BoardState) -> Result<()> {
-    let path = state_path(git);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| Error::new("io", error.to_string()))?;
-    }
-    let bytes = serde_json::to_vec(state)?;
-    fsutil::write_atomic(&path, &bytes, false, false)
-        .map_err(|error| Error::new("io", error.to_string()))
-}
-
-fn publish(git: &Git, state: &BoardState) -> Result<()> {
-    let bytes = serde_json::to_vec(state)?;
-    let output = git
-        .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
-        .checked(|| "写入共享黑板事实".into())?;
-    let oid = output.text();
-    if oid.is_empty() {
-        return err("git", "Git 没有返回共享事实对象号");
-    }
-    git.checked(&["update-ref", REF, &oid])?;
-    Ok(())
 }

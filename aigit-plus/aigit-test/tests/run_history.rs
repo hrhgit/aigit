@@ -5,7 +5,9 @@ mod common;
 use common::Lab;
 use std::fs;
 
-fn read_history(lab: &Lab) -> Vec<(String, String, i64, String, i64, Option<i64>, Option<i64>)> {
+type HistoryRow = (String, String, i64, String, i64, Option<i64>, Option<i64>);
+
+fn read_history(lab: &Lab) -> Vec<HistoryRow> {
     let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
     let mut stmt = conn
         .prepare(

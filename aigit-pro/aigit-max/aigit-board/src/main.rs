@@ -222,7 +222,7 @@ fn board(cli: &Cli, git: &Git, command: &Command) -> Result<()> {
             let mut text = if deleted {
                 format!("已删除黑板键 {key}")
             } else {
-                format!("已保存删除记录，合并后该键仍有值")
+                "已保存删除记录，合并后该键仍有值".to_string()
             };
             if let Some(error) = sync_after {
                 text.push_str(&format!("，同步未完成：{error}"));

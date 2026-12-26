@@ -222,10 +222,11 @@ fn read_installed(id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
         id,
         std::env::consts::EXE_SUFFIX
     ));
-    let executable = stable
-        .is_file()
-        .then_some(stable)
-        .unwrap_or(version_executable);
+    let executable = if stable.is_file() {
+        stable
+    } else {
+        version_executable
+    };
     Ok(Some(InstalledPlugin {
         id: id.to_string(),
         release: PackageVersion {

@@ -144,7 +144,7 @@ impl WorkDir {
             check_wt_on_err(
                 self,
                 self.git
-                    .run_env(&["read-tree", "--reset", &head], &env, None),
+                    .run_env(&["read-tree", "--reset", head], &env, None),
             )?;
         } else {
             check_wt_on_err(

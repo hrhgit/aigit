@@ -102,7 +102,7 @@ fn background_sync_exchanges_new_history_in_both_directions() {
             }]
         });
         machine.inner.write_exec(
-            &machine.inner.bin_dir.join("aigit-agent"),
+            machine.inner.bin_dir.join("aigit-agent"),
             &format!(
                 "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nstatus) printf '%s\\n' '{}' ;;\nesac\n",
                 history, status

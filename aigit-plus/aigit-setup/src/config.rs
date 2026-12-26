@@ -405,7 +405,6 @@ fn compute_plugins(
         (Some(only), _) => available
             .iter()
             .copied()
-            .into_iter()
             .filter(|p| only.contains(p))
             .collect(),
         (None, Some(skip)) => role

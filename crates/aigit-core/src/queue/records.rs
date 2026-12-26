@@ -302,17 +302,6 @@ pub(super) fn landed_entry_id(
     Ok(None)
 }
 
-pub(crate) fn fresh_land(db: &Connection, version: Option<&str>) -> Result<bool> {
-    let Some(version) = version else {
-        return Ok(true);
-    };
-    let Some(v) = Version::get(db, version)? else {
-        return Ok(true);
-    };
-    Ok(active_land_ids(db, &v.change)?.is_empty()
-        && !Index::Land.text(&v.change).text(version).exists(db)?)
-}
-
 pub(super) fn terminal(
     db: &Connection,
     request: LandMatch<'_>,

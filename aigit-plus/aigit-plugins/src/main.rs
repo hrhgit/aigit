@@ -127,11 +127,11 @@ fn run(cli: &Cli) -> Result<i32> {
             return Ok(status.code().unwrap_or(1));
         }
     };
-    if let Some(id) = refresh_id {
-        if let Some(refresh) = refresh_registered_repo(&start, &store, id)? {
-            change.changed |= refresh.changed;
-            change.registration = Some(refresh);
-        }
+    if let Some(id) = refresh_id
+        && let Some(refresh) = refresh_registered_repo(&start, &store, id)?
+    {
+        change.changed |= refresh.changed;
+        change.registration = Some(refresh);
     }
     let mut response = json!({
         "ok": true,

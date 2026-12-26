@@ -153,6 +153,7 @@ pub fn relation(repo: &Repo, local_main: &str, shared_main: Option<&str>) -> Res
 /// 1. `state.json` 里记下的；
 /// 2. 丢了则从远端本机现状单抄本取；
 /// 3. 也没有则回退到两边 `merge-base`（此时认不出强推改写）。
+///
 /// Resolve only the durable `synced_shared` fallback chain.
 ///
 /// Prefer [`resolve_trunk_snapshot`] for callers that also need the shared

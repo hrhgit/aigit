@@ -189,10 +189,10 @@ pub fn summarize_versions(
         .chain(std::iter::once(&setup))
         .chain(plugins.iter())
     {
-        if let Some(package) = &item.package_version {
-            if let Some(mismatch) = compare_package_version(item, package) {
-                mismatches.push(mismatch);
-            }
+        if let Some(package) = &item.package_version
+            && let Some(mismatch) = compare_package_version(item, package)
+        {
+            mismatches.push(mismatch);
         }
         match (item.status, item.version.as_deref()) {
             (VersionStatus::Ok, Some(v)) if item.package_version.is_none() => {

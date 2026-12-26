@@ -393,6 +393,7 @@ impl StateDb {
     }
 
     /// Append one command execution (or cache hit) to `run_history` and prune expired rows.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_run(
         &self,
         block_key: &str,
