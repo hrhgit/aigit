@@ -1,0 +1,134 @@
+//! Stable scope keys. Keep common package names legible, but never persist
+//! arbitrary test arguments or environment values (they can contain secrets).
+use super::simple_words;
+use aigit_plugin_kit::util::fnv1a64;
+
+pub(super) fn remember_context(context: &mut Vec<String>, words: &[&str]) {
+    match words {
+        ["cd", "."] => (),
+        ["cd" | "pushd" | "popd" | "export" | "unset", ..] => {
+            context.extend(words.iter().map(|word| word.to_string()));
+        }
+        _ => (),
+    }
+}
+
+/// Parse the aigit global options on either side of the plugin name.
+fn test_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {
+    let (mut tail, mut plugin) = match words {
+        ["aigit", tail @ ..] => (tail, false),
+        ["aigit-test", tail @ ..] => (tail, true),
+        _ => return None,
+    };
+    let mut dir = None;
+    loop {
+        match tail {
+            ["--json", rest @ ..] => tail = rest,
+            ["-C", path, rest @ ..] if dir.is_none() => {
+                dir = Some(*path);
+                tail = rest;
+            }
+            ["test", rest @ ..] if !plugin => {
+                plugin = true;
+                tail = rest;
+            }
+            _ => return plugin.then_some((tail, dir)),
+        }
+    }
+}
+
+pub(super) fn exec_command<'a>(words: &'a [&'a str]) -> (&'a [&'a str], Option<&'a str>) {
+    match test_command(words) {
+        Some((["exec", "--", args @ ..] | ["exec", "--json", "--", args @ ..], dir)) => (args, dir),
+        _ => (words, None),
+    }
+}
+
+pub(in crate::core) fn is_local(command: &str) -> bool {
+    if !command.contains("local") {
+        return false;
+    }
+    let Some(words) = simple_words(command) else {
+        return false;
+    };
+    let args: Vec<_> = words.iter().map(String::as_str).collect();
+    matches!(
+        test_command(&args),
+        Some((["local"] | ["local", "--json"], _))
+    )
+}
+
+pub(in crate::core) fn local_scope(block: &str, cmd: &str) -> String {
+    format!(
+        "aigit test local #{:016x}",
+        fnv1a64(format!("{block}\0{cmd}").as_bytes())
+    )
+}
+
+const CARGO: &[&str] = &["cargo test", "cargo check", "cargo build", "cargo clippy"];
+
+fn package_args(args: &[&str]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut remaining = args;
+    while let [option, tail @ ..] = remaining {
+        let (name, rest) = match (*option, tail) {
+            ("-p" | "--package", [name, rest @ ..]) => (*name, rest),
+            (word, _) => (word.strip_prefix("--package=")?, tail),
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return None;
+        }
+        names.push(name.to_owned());
+        remaining = rest;
+    }
+    Some(names)
+}
+
+pub(super) fn extend(scopes: &mut Vec<String>, kind: &str, words: &[&str], options: &[String]) {
+    let args = &words[kind.split_whitespace().count()..];
+    let mut add = |key: String| {
+        if !scopes.contains(&key) {
+            scopes.push(key);
+        }
+    };
+    if options.is_empty() {
+        if args.is_empty() || (kind.ends_with("pytest") && matches!(args, ["-q"] | ["--quiet"])) {
+            add(kind.to_string());
+            return;
+        }
+        if CARGO.contains(&kind) {
+            if args == ["--workspace"] {
+                add(format!("{kind} --workspace"));
+                return;
+            }
+            if let Some(names) = package_args(args) {
+                for name in names {
+                    add(format!("{kind} -p {name}"));
+                }
+                return;
+            }
+        }
+    }
+    let bytes = serde_json::to_vec(&(options, args)).expect("string lists serialize");
+    add(format!("{kind} #{:016x}", fnv1a64(&bytes)));
+}
+
+pub(in crate::core) fn covers(passed: &str, failed: &str) -> bool {
+    if passed == failed {
+        return true;
+    }
+    // A bare cargo command can select only default-members. Only the
+    // explicit workspace command proves coverage of plain package checks.
+    let Some(kind) = passed.strip_suffix(" --workspace") else {
+        return false;
+    };
+    CARGO.contains(&kind)
+        && (failed == kind
+            || failed
+                .split_once(" -p ")
+                .is_some_and(|(prefix, _)| prefix == kind))
+}

@@ -5,6 +5,7 @@
 //! and read status projections without touching `LandingTrack` fields directly.
 
 mod decide;
+mod local;
 mod outcome;
 mod request;
 mod state;
@@ -39,6 +40,7 @@ pub(in crate::core) fn on_session_reset(dir: &mut DirState) {
 pub(in crate::core) fn on_change_closed(dir: &mut DirState) {
     state::clear_progress(dir);
     dir.landing.check_starts.clear();
+    dir.landing.local_starts.clear();
     dir.landing.reported_env_entry = None;
     outcome::withdraw_queue_alarms(dir);
 }
@@ -46,6 +48,7 @@ pub(in crate::core) fn on_change_closed(dir: &mut DirState) {
 /// Clear in-flight check-start snapshots once a lead turn ends confirmed idle.
 pub(in crate::core) fn on_confirmed_idle(dir: &mut DirState) {
     dir.landing.check_starts.clear();
+    dir.landing.local_starts.clear();
 }
 
 /// Record a `TurnStart` or `BeforeModel` step boundary for `agent`.
@@ -65,8 +68,14 @@ pub(in crate::core) fn on_tool_head(
 }
 
 /// Record the current directory version when a local shell command enters `BeforeTool`.
-pub(in crate::core) fn on_check_start(dir: &mut DirState, agent: &str, tool_id: Option<&str>) {
-    let key = hold::tool_key(agent, tool_id);
+pub(in crate::core) fn on_check_start(
+    dir: &mut DirState,
+    agent: &str,
+    tool: &crate::contract::Tool,
+    place: &super::place::Place,
+) {
+    let key = hold::tool_key(agent, tool.id.as_deref());
+    local::start(&mut dir.landing, place, tool, &key);
     let ver = dir.repo.version.clone().unwrap_or_default();
     dir.landing.record_check_start(key, ver);
 }

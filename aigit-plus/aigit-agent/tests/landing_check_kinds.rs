@@ -38,7 +38,7 @@ fn other_check_kind_passing_does_not_land_until_failed_kind_passes() {
     fail_bash(&scene, "a", "s1", "cargo test -p aigit-agent");
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
-        json!(["cargo test"])
+        json!(["cargo test -p aigit-agent"])
     );
 
     // Passing `cargo clippy` must NOT clear `cargo test` failure or land on Signal 3.
@@ -46,7 +46,7 @@ fn other_check_kind_passing_does_not_land_until_failed_kind_passes() {
     assert!(Scene::said(&clippy_reply).is_empty(), "{clippy_reply}");
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
-        json!(["cargo test"])
+        json!(["cargo test -p aigit-agent"])
     );
     assert!(
         scene.queue().is_empty(),
@@ -65,13 +65,17 @@ fn other_check_kind_passing_does_not_land_until_failed_kind_passes() {
         "TurnEnd must not land after unrelated check passed"
     );
 
-    // Next edit gets the once-only notice; passing `cargo test` then lands immediately.
+    // A different package must not clear the original failure.
+    scene.checked_bash("a", "s1", "cargo test -p aigit-test");
+    assert!(scene.queue().is_empty());
+
+    // Next edit gets the once-only notice; the passing workspace run covers the package.
     let edit_reply = scene.edit("a", "s1", "src/lib.rs", "pub fn fixed_test() {}\n");
     assert!(
         Scene::said(&edit_reply).contains(EXPECTED_NOTICE),
         "expected once-only notice, got: {edit_reply}"
     );
-    let pass_reply = scene.checked_bash("a", "s1", "cargo test");
+    let pass_reply = scene.checked_bash("a", "s1", "cargo test --workspace");
     assert!(Scene::said(&pass_reply).is_empty(), "{pass_reply}");
     assert!(
         !scene.queue().is_empty(),
@@ -125,9 +129,11 @@ fn multiple_failed_check_kinds_stay_blocked_until_every_kind_passes() {
     // Custom `aigit-agent.check` prefix tracks independently from built-in checks.
     scene.edit("a", "s1", "g.txt", "custom check\n");
     fail_bash(&scene, "a", "s1", "./run-checks --unit");
-    assert_eq!(
-        scene.state("a")["landing"]["check_failed"],
-        json!(["./run-checks"])
+    assert!(
+        scene.state("a")["landing"]["check_failed"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("./run-checks ")
     );
     scene.checked_bash("a", "s1", "cargo clippy");
     assert_eq!(
@@ -135,7 +141,9 @@ fn multiple_failed_check_kinds_stay_blocked_until_every_kind_passes() {
         1,
         "cargo clippy must not clear custom check"
     );
-    scene.checked_bash("a", "s1", "./run-checks --all");
+    scene.checked_bash("a", "s1", "./run-checks --other");
+    assert_eq!(scene.queue().len(), 1);
+    scene.checked_bash("a", "s1", "./run-checks --unit");
     assert_eq!(scene.queue().len(), 2, "passing custom check must land");
     scene.settle();
     assert_eq!(scene.on_main("g.txt").as_deref(), Some("custom check\n"));
@@ -265,13 +273,13 @@ fn compound_failure_stays_diagnostic_while_repeated_single_kind_blocks() {
     fail_bash(&scene, "a", "s1", "cargo test -p a && cargo test -p b");
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
-        json!(["cargo test"])
+        json!(["cargo test -p a", "cargo test -p b"])
     );
     // Subsequent compound failure keeps proved `cargo test` and does not add `cargo clippy`.
     fail_bash(&scene, "a", "s1", "cargo test && cargo clippy");
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
-        json!(["cargo test"])
+        json!(["cargo test -p a", "cargo test -p b"])
     );
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene.queue().len(), 1);
@@ -332,12 +340,9 @@ fn non_proved_syntax_never_clears_checks_while_env_and_cd_chains_do() {
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert!(scene.queue().is_empty());
 
-    // Quoted env value and trailing comment must not clear `cargo clippy`!
+    // An environment override cannot prove the original check passed.
     scene.checked_bash("a", "s1", "FOO=\"a && cargo clippy\" cargo test");
-    assert_eq!(
-        scene.state("a")["landing"]["check_failed"],
-        json!(["cargo clippy"])
-    );
+    assert_eq!(scene.state("a")["landing"]["check_failed"], both);
     assert!(scene.queue().is_empty());
 
     // Re-fail `cargo test`; `;` only proves the last statement (`cargo clippy`).
@@ -349,13 +354,18 @@ fn non_proved_syntax_never_clears_checks_while_env_and_cd_chains_do() {
     );
     assert!(scene.queue().is_empty());
 
-    // Re-fail `cargo clippy`; `cd` + quoted env + `env -u` chain clears BOTH and lands.
+    // Re-fail `cargo clippy`; `cd` + quoted env only clears the matching clippy check.
     fail_bash(&scene, "a", "s1", "cargo clippy");
     scene.checked_bash(
         "a",
         "s1",
         "cd . && RUSTFLAGS=\"-D warnings\" env -u AIGIT_AGENT cargo test && cargo clippy",
     );
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
+    scene.checked_bash("a", "s1", "aigit test exec -- cargo test");
     assert!(scene.state("a")["landing"]["check_failed"].is_null());
     assert_eq!(scene.queue().len(), 1);
     scene.settle();
@@ -363,4 +373,43 @@ fn non_proved_syntax_never_clears_checks_while_env_and_cd_chains_do() {
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn guarded() {}\n")
     );
+}
+
+#[test]
+fn local_result_must_be_fresh_and_cover_the_failed_block() {
+    let scene = Scene::new("local-coverage", &["a"]);
+    scene.session_start("a", "s");
+    scene.edit("a", "s", "f.txt", "work");
+    let dir = scene.dir("a");
+    let gitdir = scene.git(&dir, &["rev-parse", "--absolute-git-dir"]);
+    let result = std::path::Path::new(gitdir.trim()).join("aigit-test-local.json");
+    let commit = scene.aigit(&dir, &["status", "--no-plugins"])["base"].clone();
+    let run = |id: &str, block: &str, passed: bool| {
+        let cmd = "aigit test local";
+        scene.pre_bash("a", "s", id, cmd);
+        let record = json!({"run_id":id,"workdir":dir,"base":commit,"passed":passed,
+            "units":[{"cmd":format!("cargo test -p {block}"),"block":block,"passed":passed}]});
+        std::fs::write(&result, record.to_string()).unwrap();
+        let mut payload = post_tool(&dir, "s", "Bash", json!({"command":cmd}));
+        payload["tool_use_id"] = json!(id);
+        if passed {
+            payload["tool_response"] = json!({"stdout":"","stderr":"","interrupted":false});
+        } else {
+            payload["hook_event_name"] = json!("PostToolUseFailure");
+            payload["error"] = json!("exit status 1");
+        }
+        scene.hook(&payload);
+    };
+    scene.checked_bash("a", "s", "aigit test local --plan");
+    assert!(scene.queue().is_empty());
+    run("fail", "api", false);
+    let failures = scene.state("a")["landing"]["check_failed"].clone();
+    assert_eq!(failures.as_array().unwrap().len(), 1);
+    run("other", "ui", true);
+    scene.checked_bash("a", "s", "aigit test local");
+    assert_eq!(scene.state("a")["landing"]["check_failed"], failures);
+    assert!(scene.queue().is_empty());
+    run("pass", "api", true);
+    assert!(scene.state("a")["landing"]["check_failed"].is_null());
+    assert_eq!(scene.queue().len(), 1);
 }

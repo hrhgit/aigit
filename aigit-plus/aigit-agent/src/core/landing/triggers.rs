@@ -121,7 +121,21 @@ pub(in crate::core) fn after_tool<'a>(
         )
     };
     let allowed = may_land(actor, call.event);
-    let check = analyze_tool_check(tool, || &config().checks);
+    let check = if tool.command.as_deref().is_some_and(check_cmd::is_local) {
+        super::local::result(state, &call.place, tool, &tool_key, step)
+    } else {
+        let mut check = analyze_tool_check(tool, || &config().checks);
+        if call.place.cwd != call.place.root
+            && let Some(run) = check.as_mut()
+        {
+            let cwd = call.place.cwd.to_string_lossy();
+            let hash = aigit_plugin_kit::util::fnv1a64(cwd.as_bytes());
+            for key in &mut run.scopes {
+                key.push_str(&format!(" @{hash:016x}"));
+            }
+        }
+        check
+    };
     let failed_check = update_check_outcome(
         state,
         tool,
@@ -198,7 +212,7 @@ fn update_check_outcome(
     step: &Step,
     snap: Option<&Snapshot>,
     start_ver: Option<&str>,
-    check: Option<&CheckRun<'_>>,
+    check: Option<&CheckRun>,
 ) -> bool {
     let Some(check) = check else {
         return false;
@@ -209,20 +223,22 @@ fn update_check_outcome(
     if tool.ok == Some(false) {
         state.landing.checked_version = None;
         state.landing.idle_steps = 0;
-        if let Some(kind) = check.on_fail {
+        if check.failure_proven {
             let cur_snap = step.snapshot.as_ref().or(snap);
             let has_change = cur_snap.map_or(state.repo.change.is_some(), |s| s.change.is_some());
             if has_change {
                 let last_landed = cur_snap
                     .and_then(|s| s.last_landed.as_ref())
                     .map(|ll| ll.version.as_str());
-                state.landing.mark_check_failed(kind, last_landed);
+                for scope in &check.scopes {
+                    state.landing.mark_check_failed(scope, last_landed);
+                }
             }
         }
         return true;
     }
     if tool.ok == Some(true) && step.snapshot.is_some() {
-        for kind in &check.on_pass {
+        for kind in &check.scopes {
             landing_state::clear_check_kind(state, kind);
         }
     }
@@ -400,10 +416,7 @@ fn count_step(state: &mut DirState, agent: &str, step: &Step) {
 
 /// Parse `tool.command` once when `tool` completed in the foreground with a
 /// known exit status (`Some(true)` or `Some(false)`).
-fn analyze_tool_check<'a>(
-    tool: &Tool,
-    checks: impl FnOnce() -> &'a [String],
-) -> Option<CheckRun<'a>> {
+fn analyze_tool_check<'a>(tool: &Tool, checks: impl FnOnce() -> &'a [String]) -> Option<CheckRun> {
     if tool.background == Some(true) || tool.ok.is_none() {
         return None;
     }
@@ -456,7 +469,7 @@ fn is_verified_check(
     step: &Step,
     snap: &Snapshot,
     start_ver: Option<&str>,
-    check: Option<&CheckRun<'_>>,
+    check: Option<&CheckRun>,
 ) -> bool {
     let Some(sv) = start_ver.filter(|s| !s.is_empty()) else {
         return false;

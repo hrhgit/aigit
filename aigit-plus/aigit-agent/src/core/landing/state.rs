@@ -64,7 +64,7 @@ pub(in crate::core) struct LandingTrack {
     /// unchanged from `BeforeTool` to `AfterTool`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) checked_version: Option<String>,
-    /// Check command prefixes (e.g. `"cargo test"`, `"pytest"`) that failed and
+    /// Check scopes (e.g. `"cargo test"`, `"pytest"`) that failed and
     /// have not passed since. Persists across sessions (`reset_session` keeps
     /// it) until every recorded check passes, a newer landing succeeds, or the
     /// change closes.
@@ -79,6 +79,10 @@ pub(in crate::core) struct LandingTrack {
     /// `BeforeTool`, keyed by `hold::tool_key(agent, tool_id)`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) check_starts: BTreeMap<String, String>,
+    /// Last local test run seen before the call. Overlapping runs in one
+    /// directory have no unambiguous result and therefore cannot clear checks.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) local_starts: BTreeMap<String, Option<String>>,
     /// Snapshot of `HEAD` captured when a tool entered `BeforeTool`, keyed by
     /// `hold::tool_key(agent, tool_id)`, so backgrounded commands whose `AfterTool`
     /// arrives after an intervening `BeforeModel` still detect commits they made.
@@ -110,7 +114,8 @@ impl LandingTrack {
     /// Clear check kind `kind` after a passing run. Returns whether all failed
     /// checks are now cleared.
     pub(super) fn clear_check_kind(&mut self, kind: &str) -> bool {
-        self.check_failed.remove(kind);
+        self.check_failed
+            .retain(|failed| !crate::core::check_cmd::covers(kind, failed));
         if self.check_failed.is_empty() {
             self.check_failed_landed = None;
             true
@@ -188,6 +193,7 @@ impl LandingTrack {
         self.batch_step = 0;
         self.batch_agent.clear();
         self.check_starts.clear();
+        self.local_starts.clear();
         self.tool_heads.clear();
         self.last_commit_head = None;
     }

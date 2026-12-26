@@ -126,7 +126,11 @@ pub(super) fn after_tool(
 
     let state = &mut locked.state;
     let actor = state.actor_role(call.event, at);
-    state.wrote(&agent, &step.files);
+    if tool.writes.is_some() {
+        state.wrote(&agent, &step.files);
+    } else {
+        state.forget_writers(&step.files);
+    }
     let mut snap = resolve_after_tool_snapshot(
         call,
         state,

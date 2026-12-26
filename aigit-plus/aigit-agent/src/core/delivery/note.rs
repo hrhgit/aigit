@@ -524,7 +524,17 @@ pub fn is_session_self_for(event: &HookEvent, actor: &str) -> bool {
 }
 
 impl DirState {
+    pub fn active_owner(&self) -> Option<&str> {
+        self.session
+            .id
+            .as_deref()
+            .filter(|_| self.session.ended.is_none())
+    }
+
     pub fn writers_for(&self, paths: &[String]) -> Vec<String> {
+        if self.session.ended.is_some() {
+            return Vec::new();
+        }
         let mut ids = std::collections::BTreeSet::new();
         for path in paths {
             for (file, writer) in self
@@ -536,8 +546,15 @@ impl DirState {
                 if path_matches(file, path) {
                     let id = if writer.is_empty() {
                         self.session.id.as_deref().unwrap_or(MAIN)
-                    } else {
+                    } else if self
+                        .session
+                        .agents
+                        .entry(writer)
+                        .is_some_and(|entry| !entry.ended)
+                    {
                         writer
+                    } else {
+                        continue;
                     };
                     ids.insert(id.to_owned());
                 }
@@ -548,7 +565,7 @@ impl DirState {
     pub fn responsible(&self, paths: &[String]) -> RecipientSpec {
         let mut ids = self.writers_for(paths);
         if ids.is_empty() {
-            ids.push(self.session.id.clone().unwrap_or_default());
+            ids.push(self.active_owner().unwrap_or(MAIN).to_owned());
         }
         RecipientSpec::ids(ids)
     }

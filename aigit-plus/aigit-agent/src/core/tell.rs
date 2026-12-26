@@ -360,7 +360,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             if parsed.writers || parsed.responsible {
                 parsed.to = state.writers_for(&paths);
                 if parsed.responsible && parsed.to.is_empty() {
-                    parsed.to.extend(state.session.id.clone());
+                    parsed.to.extend(state.active_owner().map(str::to_owned));
                 }
                 if parsed.to.is_empty() || parsed.to.iter().any(String::is_empty) {
                     return Err(failure(

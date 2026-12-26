@@ -99,6 +99,22 @@ impl DirState {
         }
     }
 
+    // A diff can show a changed path but cannot prove which overlapping tool
+    // wrote it. Invalidate stale attribution without disturbing who history.
+    pub(super) fn forget_writers(&mut self, paths: &[String]) {
+        let session = &mut self.session;
+        let before = session.writers.len();
+        for path in paths {
+            session.writers.remove(path);
+        }
+        if session.writers.len() != before {
+            session
+                .writers_order
+                .retain(|p| session.writers.contains_key(p));
+            session.seen_dirty = true;
+        }
+    }
+
     /// `agent` changed `files`. Evicts by LRU order (`writers_order`).
     pub fn wrote(&mut self, agent: &str, files: &[String]) {
         let mut dirty = false;

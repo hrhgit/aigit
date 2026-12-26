@@ -306,7 +306,11 @@ mod tests {
         info.to_ids(["b"]);
         s.put(info, false);
 
+        s.session.id = Some("owner".into());
+        assert_eq!(s.writers_for(&["x".into()]), vec!["b"]);
         s.end_agent("b");
+        assert!(s.writers_for(&["x".into()]).is_empty());
+        assert!(s.responsible(&["x".into()]).matches("owner"));
         assert!(s.note(TELL, "t").unwrap().to.matches("b"));
         assert!(!s.note(TELL, "n").unwrap().finished());
         assert_eq!(s.session.writers.get("x").map(String::as_str), Some("b"));

@@ -223,7 +223,7 @@ fn acquire_before_tool_hold(
         config.foreground_hold > 0
     };
     if !visitor && record_start && tool.command.is_some() {
-        super::landing::on_check_start(state, agent, tool.id.as_deref());
+        super::landing::on_check_start(state, agent, tool, place);
     }
 }
 

@@ -178,7 +178,7 @@ fn failed_check_blocks_signal4_and_signal5_and_agy_delivers_once_at_pre_invocati
     assert!(scene.queue().is_empty());
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
-        json!(["cargo test"])
+        json!(["cargo test -p aigit-agent"])
     );
 
     // Signal 5 (idleSteps = 3 reads): must not land.

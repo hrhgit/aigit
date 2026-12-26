@@ -1,4 +1,4 @@
-//! Shell command parsing for Signal 3 (verification commands) and per-kind
+//! Shell command parsing for Signal 3 (verification commands) and per-scope
 //! failure tracking (M-18).
 //!
 //! Recognizes simple foreground commands and `&&` chains whose exit status
@@ -21,42 +21,50 @@ const KEYWORDS: &[&str] = &[
     "select", "function", "[[", "]]", "{", "}",
 ];
 
-/// Proved verification check kinds extracted from a foreground shell command.
+mod scope;
+pub(super) use scope::{covers, is_local, local_scope};
+
+/// Target scopes proved by a passing check. If the whole command failed,
+/// require a successful recheck covering all possible failed targets only
+/// when the failed check family is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckRun<'a> {
-    /// Distinct check prefixes proved to succeed when this command exits 0 (non-empty).
-    pub on_pass: Vec<&'a str>,
-    /// Single check prefix proved to fail on non-zero exit, or `None` when ambiguous.
-    pub on_fail: Option<&'a str>,
+pub(super) struct CheckRun {
+    pub scopes: Vec<String>,
+    pub failure_proven: bool,
 }
 
-/// Analyze a shell command line for proved foreground verification checks,
-/// evaluating `extra` lazily only when built-in `CHECKS` miss a segment (M-21).
-pub fn analyze_lazy<'a>(
+/// Analyze a shell command line, evaluating extra prefixes lazily (M-21).
+pub(super) fn analyze_lazy<'a>(
     command: &str,
     extra: impl FnOnce() -> &'a [String],
-) -> Option<CheckRun<'a>> {
-    let (last, earlier_errexit) = lex_last_statement(command)?;
+) -> Option<CheckRun> {
+    let (last, earlier_errexit, mut context) = lex_last_statement(command)?;
     let segments = parse_and_segments(&last)?;
     let (mut extra_fn, mut extra_slice) = (Some(extra), None);
-    let (mut on_pass, mut all_same, mut single) = (Vec::new(), true, None);
-
+    let mut scopes = Vec::new();
+    let mut single = None;
+    let mut failure_proven = !earlier_errexit;
     for (idx, seg) in segments.iter().enumerate() {
         let words = unwrap_segment(seg, idx + 1 == segments.len())?;
-        match match_segment(&words, &mut extra_fn, &mut extra_slice) {
-            Some(kind) => {
-                if !on_pass.contains(&kind) {
-                    on_pass.push(kind);
-                }
-                all_same &= single.is_none_or(|prev| prev == kind);
-                single.get_or_insert(kind);
+        let wrappers = &seg[..seg.len() - words.len()];
+        let (inner, dir) = scope::exec_command(&words);
+        if let Some(kind) = match_segment(inner, &mut extra_fn, &mut extra_slice) {
+            let mut options = context.clone();
+            options.extend(wrappers.iter().map(|w| w.text.clone()));
+            if let Some(dir) = dir {
+                options.extend(["-C".into(), dir.into()]);
             }
-            None => all_same = false,
+            scope::extend(&mut scopes, kind, inner, &options);
+            failure_proven &= single.is_none_or(|prev| prev == kind);
+            single.get_or_insert(kind);
+        } else {
+            failure_proven = false;
+            scope::remember_context(&mut context, &words);
         }
     }
-    (!on_pass.is_empty()).then(|| CheckRun {
-        on_pass,
-        on_fail: (all_same && !earlier_errexit).then_some(single).flatten(),
+    (!scopes.is_empty()).then_some(CheckRun {
+        scopes,
+        failure_proven,
     })
 }
 
@@ -320,10 +328,10 @@ fn track_nesting(w: &Word, at_cmd: bool, brace: &mut usize, comp: &mut usize) ->
     Some(false)
 }
 
-/// Tokenize `command` and return `(last_statement, earlier_enables_errexit)`.
+/// Keep the final statement and context changes in preceding statements.
 /// Rejects unquoted `&`, heredoc `<<`, unclosed quotes/escapes, unbalanced
 /// blocks, leading `;`, or earlier statements with `exit`/`return`/`exec`.
-fn lex_last_statement(command: &str) -> Option<(Vec<Tok>, bool)> {
+fn lex_last_statement(command: &str) -> Option<(Vec<Tok>, bool, Vec<String>)> {
     let mut sc = Scanner {
         src: command,
         b: command.as_bytes(),
@@ -331,11 +339,18 @@ fn lex_last_statement(command: &str) -> Option<(Vec<Tok>, bool)> {
     };
     let (mut last, mut cur, mut earlier_errexit) = (None, Vec::new(), false);
     let (mut brace, mut comp, mut at_cmd) = (0usize, 0usize, true);
+    let mut context = vec![];
     let mut finish = |stmt: Vec<Tok>| -> Option<()> {
         if let Some(prev) = last.replace(stmt) {
             let (may_exit, errexit) = inspect_earlier_stmt(&prev);
             (!may_exit).then_some(())?;
             earlier_errexit |= errexit;
+            if let Some(segments) = parse_and_segments(&prev) {
+                for seg in segments {
+                    let words: Vec<_> = seg.iter().map(|w| w.text.as_str()).collect();
+                    scope::remember_context(&mut context, &words);
+                }
+            }
         }
         Some(())
     };
@@ -373,7 +388,7 @@ fn lex_last_statement(command: &str) -> Option<(Vec<Tok>, bool)> {
     if !cur.is_empty() {
         finish(cur)?;
     }
-    Some((last?, earlier_errexit))
+    Some((last?, earlier_errexit, context))
 }
 
 struct Scanner<'a> {

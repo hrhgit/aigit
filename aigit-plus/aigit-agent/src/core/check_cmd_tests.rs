@@ -1,14 +1,67 @@
 use super::*;
 
-fn analyze<'a>(command: &str, extra: &'a [String]) -> Option<CheckRun<'a>> {
-    analyze_lazy(command, || extra)
+#[derive(Debug, PartialEq)]
+struct Kinds {
+    on_pass: Vec<String>,
+    on_fail: Option<String>,
 }
 
-fn run<'a>(on_pass: &[&'a str], on_fail: Option<&'a str>) -> Option<CheckRun<'a>> {
-    Some(CheckRun {
-        on_pass: on_pass.to_vec(),
-        on_fail,
+// Keep the original command-classification tests independent of scope keys.
+fn kinds(result: Option<CheckRun>) -> Option<Kinds> {
+    let check = result?;
+    let mut on_pass = vec![];
+    for key in &check.scopes {
+        let kind = key
+            .split(" #")
+            .next()?
+            .split(" -p ")
+            .next()?
+            .trim_end_matches(" --workspace")
+            .to_owned();
+        if !on_pass.contains(&kind) {
+            on_pass.push(kind);
+        }
+    }
+    let on_fail = check.failure_proven.then(|| on_pass[0].clone());
+    Some(Kinds { on_pass, on_fail })
+}
+
+fn analyze(command: &str, extra: &[String]) -> Option<Kinds> {
+    kinds(analyze_lazy(command, || extra))
+}
+
+fn run(on_pass: &[&str], on_fail: Option<&str>) -> Option<Kinds> {
+    Some(Kinds {
+        on_pass: on_pass.iter().map(|s| s.to_string()).collect(),
+        on_fail: on_fail.map(str::to_owned),
     })
+}
+
+#[test]
+fn check_scopes_respect_args_locations_and_exec() {
+    let scopes = |cmd| analyze_lazy(cmd, || &[]).unwrap().scopes;
+    let a = scopes("cargo test -p a");
+    assert_eq!(a, scopes("aigit test exec -- cargo test --package a"));
+    assert_eq!(a, scopes("aigit --json test exec -- cargo test -p a"));
+    for cmd in [
+        "cargo test -p b",
+        "cargo test --features x -p a",
+        "cargo test -p a test_one",
+        "cd sub && cargo test -p a",
+        "cd sub; cargo test -p a",
+        "aigit -C sub test exec -- cargo test -p a",
+        "cargo test -p a --no-run",
+        "env -C sub cargo test -p a",
+    ] {
+        assert_ne!(a, scopes(cmd), "{cmd}");
+    }
+    assert_eq!(
+        scopes("cargo test -p a -p b"),
+        scopes("cargo test -p a && cargo test -p b")
+    );
+    assert!(analyze("aigit test local --plan", &[]).is_none());
+    assert!(analyze("aigit test exec -- echo cargo test", &[]).is_none());
+    assert!(analyze("aigit test exec -- sh -c 'cargo test'", &[]).is_none());
 }
 
 #[test]
@@ -244,20 +297,20 @@ fn rejects_background_pipes_conditionals_quotes_subshells_and_bad_syntax() {
 fn lazy_extra_only_evaluated_when_builtin_misses() {
     let mut called = false;
     assert_eq!(
-        analyze_lazy("cargo test && cargo clippy", || {
+        kinds(analyze_lazy("cargo test && cargo clippy", || {
             called = true;
             &[]
-        }),
+        })),
         run(&["cargo test", "cargo clippy"], None)
     );
     assert!(!called, "all built-in matches must not evaluate extra");
 
     let extra = vec!["./run-checks".to_string(), "./run-checks lint".to_string()];
     assert_eq!(
-        analyze_lazy("./run-checks --fast", || {
+        kinds(analyze_lazy("./run-checks --fast", || {
             called = true;
             &extra
-        }),
+        })),
         run(&["./run-checks"], Some("./run-checks"))
     );
     assert!(called);

@@ -106,7 +106,7 @@ pub(in crate::core) fn handoff(state: &mut DirState, place: &Place, snap: &Snaps
     let (Some(base), Some(version), Some(current)) = (
         snap.version_base.as_deref(),
         snap.version.as_deref(),
-        state.session.id.as_deref(),
+        state.session.id.clone(),
     ) else {
         return;
     };
@@ -136,8 +136,18 @@ pub(in crate::core) fn handoff(state: &mut DirState, place: &Place, snap: &Snaps
         if row["path_source"] != "tool_report"
             || row["after_object"] != *object
             || row["after_mode"] != *mode
-            || (session == current && state.session.host.as_deref() == Some(host))
         {
+            continue;
+        }
+        if session == current && state.session.host.as_deref() == Some(host) {
+            // Resume only a still-active writer of this exact content. A
+            // previous session's report provides context, never an address.
+            let actor = row["actor"].as_str().unwrap_or_default();
+            if !state.session.writers.contains_key(&path)
+                && (actor.is_empty() || state.session.agents.entry(actor).is_some_and(|e| !e.ended))
+            {
+                state.wrote(actor, &[path]);
+            }
             continue;
         }
         let group = groups
