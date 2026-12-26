@@ -187,9 +187,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             cli.global.say(report, text);
         }
         Cmd::OnEvent => {
-            let mut sink = Vec::new();
-            let _ = std::io::stdin().read_to_end(&mut sink);
-            events::handle(&repo)?;
+            let mut input = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut input);
+            events::handle(&repo, &input)?;
         }
         Cmd::Sweep => {
             let outcome = sweep::run(&repo, &SweepOptions::default())?;

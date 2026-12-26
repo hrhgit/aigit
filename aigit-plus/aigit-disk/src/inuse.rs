@@ -54,7 +54,7 @@ impl Verdict {
     }
 }
 
-/// 算出当前进程自己及其全部各级父进程 PID 集合（第 3、4 条排除它们）。
+/// 算出当前进程自己及其全部各级父进程 PID 集合，进程占用判断会排除它们。
 pub fn ancestor_pids(table: &ProcessTable, self_pid: u32) -> HashSet<u32> {
     let ppid_map: HashMap<u32, u32> = table.procs.iter().map(|p| (p.pid, p.ppid)).collect();
     let mut ignored = HashSet::new();
@@ -68,7 +68,7 @@ pub fn ancestor_pids(table: &ProcessTable, self_pid: u32) -> HashSet<u32> {
     ignored
 }
 
-/// 统一判断一块缓存是“清”还是“留”以及原因。
+/// 统一判断一块缓存是“清”还是“留”以及原因。当前进程表用实际打开/执行路径判断占用。
 ///
 /// - `tight_or_now`：此刻空间紧（文件系统低于 `minFree` 或缓存合计超过 `maxSize`）或者 `--now`。
 /// - `allow_no_procs`：手动 `clean`（不含 `--now`）在问不出进程的系统上允许只用第 1、2 条。
@@ -110,24 +110,13 @@ pub fn decide(
 
     match procs {
         Some(table) => {
-            if table.skipped > 0 {
-                return Verdict::Keep {
-                    reason: REASON_NO_PROCS,
-                    pids: Vec::new(),
-                };
-            } else if let Some(verdict) = check_dir_processes(
-                &cache.candidate.path,
-                cache.candidate.scope.cwd_scope_dir(),
-                table,
-                ignored_pids,
-                Some(idle_secs),
-                now_secs,
-            ) {
+            if let Some(verdict) = check_cache_processes(&cache.candidate.path, table, ignored_pids)
+            {
                 return verdict;
             }
         }
         None => {
-            if !allow_no_procs {
+            if !allow_no_procs || idle_secs == 0 {
                 return Verdict::Keep {
                     reason: REASON_NO_PROCS,
                     pids: Vec::new(),
@@ -150,10 +139,9 @@ pub fn decide(
     }
 }
 
-/// 统一检查进程表里是否有非忽略进程占着 `target_dir`（`exe`/`open_files`）或停在 `scope_dir`（`cwd`）。
+/// 检查工作目录是否被进程占着，供 `prune` 删除整个工作目录时使用。
 ///
-/// - `max_cwd_age` 为 `Some(idle)` 时，仅看启动时间在 `idle` 之内的 `cwd` 进程（清缓存用）；
-/// - `max_cwd_age` 为 `None` 时，任何当前目录在 `scope_dir` 里的进程都算占用（删整个工作目录用）。
+/// 缓存清理只用 [`check_cache_processes`]，终端停在工作目录里不妨碍清掉无人使用的缓存。
 pub fn check_dir_processes(
     target_dir: &Path,
     scope_dir: &Path,
@@ -162,28 +150,8 @@ pub fn check_dir_processes(
     max_cwd_age: Option<u64>,
     now_secs: i64,
 ) -> Option<Verdict> {
-    let target_norm = normalize_path(target_dir);
-    let mut open_pids = Vec::new();
-    for p in &table.procs {
-        if ignored_pids.contains(&p.pid) {
-            continue;
-        }
-        let exe_in = p
-            .exe
-            .as_deref()
-            .is_some_and(|e| e.starts_with(&target_norm));
-        let file_in = p.open_files.iter().any(|f| f.starts_with(&target_norm));
-        if exe_in || file_in {
-            open_pids.push(p.pid);
-        }
-    }
-    if !open_pids.is_empty() {
-        open_pids.sort_unstable();
-        open_pids.dedup();
-        return Some(Verdict::Keep {
-            reason: REASON_OPEN,
-            pids: open_pids,
-        });
+    if let Some(verdict) = check_cache_processes(target_dir, table, ignored_pids) {
+        return Some(verdict);
     }
 
     let scope_norm = normalize_path(scope_dir);
@@ -207,6 +175,38 @@ pub fn check_dir_processes(
         return Some(Verdict::Keep {
             reason: REASON_CWD,
             pids: cwd_pids,
+        });
+    }
+    None
+}
+
+/// 只看缓存中的打开文件/映射文件和正在执行的程序；目录里恰好有一个终端不算缓存占用。
+pub fn check_cache_processes(
+    target_dir: &Path,
+    table: &ProcessTable,
+    ignored_pids: &HashSet<u32>,
+) -> Option<Verdict> {
+    let target_norm = normalize_path(target_dir);
+    let mut open_pids = Vec::new();
+    for p in &table.procs {
+        if ignored_pids.contains(&p.pid) {
+            continue;
+        }
+        let exe_in = p
+            .exe
+            .as_deref()
+            .is_some_and(|e| e.starts_with(&target_norm));
+        let file_in = p.open_files.iter().any(|f| f.starts_with(&target_norm));
+        if exe_in || file_in {
+            open_pids.push(p.pid);
+        }
+    }
+    if !open_pids.is_empty() {
+        open_pids.sort_unstable();
+        open_pids.dedup();
+        return Some(Verdict::Keep {
+            reason: REASON_OPEN,
+            pids: open_pids,
         });
     }
     None
@@ -448,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn open_cwd_and_ancestor_exclusions() {
+    fn cache_use_requires_an_open_file_or_executable_path() {
         let now = 100_000;
         let idle = 10_800;
         let old = sample_cache(now - 20_000, false, false);
@@ -490,7 +490,7 @@ mod tests {
             Verdict::Clean
         );
 
-        // 新启动的无关进程（pid 40）在目录里 -> cwd 挡住。
+        // 进程只停在工作目录里，没有打开缓存内容 -> 不挡缓存清理。
         let mut table2 = table.clone();
         table2.procs.push(ProcessInfo {
             pid: 40,
@@ -502,10 +502,7 @@ mod tests {
         });
         assert_eq!(
             decide(&old, Some(&table2), &ignored, false, true, false, idle, now),
-            Verdict::Keep {
-                reason: REASON_CWD,
-                pids: vec![40]
-            }
+            Verdict::Clean
         );
 
         // 即使是老进程，只要开着缓存里的文件 -> open 挡住（且优先于 cwd）。
@@ -518,6 +515,26 @@ mod tests {
             Verdict::Keep {
                 reason: REASON_OPEN,
                 pids: vec![30]
+            }
+        );
+
+        // 执行路径在缓存里同样算占用。
+        let mut table4 = table2;
+        table4.procs[3].exe = Some(PathBuf::from("/wt/a/target/debug/app"));
+        assert_eq!(
+            decide(
+                &old,
+                Some(&table4),
+                &ignored,
+                false,
+                false,
+                false,
+                idle,
+                now
+            ),
+            Verdict::Keep {
+                reason: REASON_OPEN,
+                pids: vec![40]
             }
         );
     }
@@ -566,6 +583,39 @@ mod tests {
                 idle,
                 now
             ),
+            Verdict::Clean
+        );
+        let partial_with_visible_use = ProcessTable {
+            procs: vec![ProcessInfo {
+                pid: 7,
+                ppid: 1,
+                start_time: now,
+                exe: None,
+                cwd: None,
+                open_files: vec![PathBuf::from("/wt/a/target/debug/app")],
+            }],
+            skipped: 1,
+        };
+        assert_eq!(
+            decide(
+                &old,
+                Some(&partial_with_visible_use),
+                &ignored,
+                false,
+                false,
+                true,
+                idle,
+                now
+            ),
+            Verdict::Keep {
+                reason: REASON_OPEN,
+                pids: vec![7]
+            }
+        );
+
+        // Without a process table at all, zero idle cannot prove a cache is unused.
+        assert_eq!(
+            decide(&old, None, &ignored, false, false, true, 0, now),
             Verdict::Keep {
                 reason: REASON_NO_PROCS,
                 pids: vec![]

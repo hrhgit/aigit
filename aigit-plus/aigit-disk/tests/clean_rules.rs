@@ -183,6 +183,7 @@ fn clean_scoped_dirs_and_dry_run_text_explain_every_cache() {
     let c1 = make_tagged_cache(&wt1, "target", 20_000, 8_192);
     let c2 = make_tagged_cache(&wt2, "target", 20_000, 8_192);
     let recent = make_tagged_cache(&lab.repo(), "target", 0, 8_192);
+    lab.config_set("aigit-disk.idle", "10800");
 
     // dry-run 文字版必须对每块说清为什么清、为什么留。
     let dry_txt = lab.disk(&["clean", "-n"]);

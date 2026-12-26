@@ -1,8 +1,7 @@
-//! 四条“在用”信号、空间紧排序与停线、`low_space` / `clean_failed` 警报（方案第 4、5 条）。
+//! 缓存使用信号、空间紧排序与停线、`low_space` / `clean_failed` 警报（方案第 4、5 条）。
 
 mod common;
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
-use aigit_plugin_kit::testing::wait_for_ok;
 use common::{Lab, make_tagged_cache, set_tree_age};
 use std::fs::File;
 use std::process::{Command, Stdio};
@@ -16,9 +15,10 @@ impl Drop for ChildGuard {
 }
 
 #[test]
-fn four_inuse_signals_block_and_self_command_does_not_block() {
+fn hold_open_files_and_self_command_use_precise_cache_signals() {
     let lab = Lab::new("inuse");
     let wt = lab.connect("wt-use");
+    lab.config_set("aigit-disk.idle", "10800");
 
     // 1. 刚写过 -> recent 挡住。
     let cache = make_tagged_cache(&wt, "target", 0, 8_192);
@@ -26,8 +26,9 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
     assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
     assert!(r1.json["cleaned"].as_array().unwrap().is_empty());
     assert_eq!(r1.json["kept"][0]["reason"], "recent");
+    lab.config_unset("aigit-disk.idle");
 
-    // 把缓存变旧（超过默认 10800s idle）。
+    // 把缓存变旧，供占位与打开文件判断测试使用。
     set_tree_age(&cache, 20_000);
 
     // 2. hold 占着 -> held 挡住（连 --now 也挡住）。
@@ -71,7 +72,7 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
         );
         drop(holder);
 
-        // 4. 有刚启动的进程在工作目录里 -> cwd 挡住并列出 pid；超过 idle 启动的不挡。
+        // 4. 进程只停在工作目录里、没有打开缓存文件 -> 不挡缓存清理。
         let (prog2, args2) = platform::sleep_command(60);
         let mut cwd_cmd = Command::new(&prog2);
         cwd_cmd
@@ -85,32 +86,9 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
         common::process_snapshot(&lab, &[cwd_pid], 0);
         let r4 = lab.disk(&["clean", "--now", "-n", "--json"]);
         assert_eq!(r4.code, 0, "{} {}", r4.out, r4.err);
-        assert!(r4.json["cleaned"].as_array().unwrap().is_empty());
-        assert_eq!(r4.json["kept"][0]["reason"], "cwd");
-        assert!(
-            r4.json["kept"][0]["pids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p.as_u64() == Some(u64::from(cwd_pid))),
-            "expected holder pid {cwd_pid} in {:?}",
-            r4.json["kept"][0]["pids"]
-        );
-
-        // 把 idle 调成 1 秒，等该进程启动时间超过 idle 后不再挡。
-        lab.config_set("aigit-disk.idle", "1");
-        wait_for_ok("老进程不再触发 cwd", || {
-            let r = lab.disk(&["clean", "-n", "--json"]);
-            assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-            if r.json["cleaned"].as_array().is_some_and(|a| a.len() == 1) {
-                Ok(())
-            } else {
-                Err(r.out)
-            }
-        });
+        assert_eq!(r4.json["cleaned"].as_array().unwrap().len(), 1);
         drop(cwd_proc);
         common::process_snapshot(&lab, &[], 0);
-        lab.config_unset("aigit-disk.idle");
     }
 
     // 5. 在工作目录里运行 `aigit disk clean`，这条命令自己（及父进程）不算在用，照常清掉。

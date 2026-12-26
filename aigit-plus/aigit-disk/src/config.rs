@@ -4,12 +4,12 @@ use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err};
 use aigit_plugin_kit::aigit::{RegistrationReport, check_points_from_pairs};
 use aigit_plugin_kit::git::parse_bool;
 
-/// 默认多久没被写过算没人用（3 小时）。
-pub const DEFAULT_IDLE: u64 = 10_800;
+/// 默认不按最后写入时间延迟清理；有进程时直接按实际占用判断。
+pub const DEFAULT_IDLE: u64 = 0;
 /// 默认两圈之间至少隔多久（10 分钟）。
 pub const DEFAULT_INTERVAL: u64 = 600;
-/// 默认剩余空间的线：10%（1000 万分比）。
-pub const DEFAULT_MIN_FREE_BPS: u64 = 1_000;
+/// 默认剩余空间的线：2%（200 万分比）。
+pub const DEFAULT_MIN_FREE_BPS: u64 = 200;
 /// 默认工作目录多久没人碰才能整个删（7 天）。
 pub const DEFAULT_PRUNE_EXPIRE_SECS: u64 = 7 * 86_400;
 
@@ -341,6 +341,8 @@ mod tests {
     fn defaults_and_valid_overrides() {
         let def = Config::from_pairs(&[]).unwrap();
         assert_eq!(def, Config::default());
+        assert_eq!(def.idle, 0);
+        assert_eq!(def.min_free, MinFree::PercentBps(200));
 
         let cfg = Config::from_pairs(&pairs(&[
             ("aigit-disk.auto", Some("false")),

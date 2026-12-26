@@ -388,12 +388,12 @@ fn evaluate_worktree(
     // For a real explicit `--expire now`, defer the process snapshot until the
     // final pre-removal check so an administrator prompt cannot appear for a
     // directory that already failed a later eligibility rule.
-    if opts.dry_run && opts.request_permission {
-        if let Some(keep) =
+    if opts.dry_run
+        && opts.request_permission
+        && let Some(keep) =
             check_active_signals(repo, wt, branch, start_norm, live, require_processes, true)?
-        {
-            return Ok(EvalResult::Keep(keep));
-        }
+    {
+        return Ok(EvalResult::Keep(keep));
     }
 
     let freed = measure::measure_path_excluding(&wt.path, &[]).bytes;

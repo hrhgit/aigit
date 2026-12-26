@@ -7,7 +7,7 @@ use common::{Lab, make_tagged_cache, process_snapshot, set_worktree_age};
 use std::fs;
 
 #[test]
-fn incomplete_snapshot_keeps_idle_cache_and_expired_worktree_without_prompting() {
+fn partial_snapshot_uses_visible_cache_processes_but_keeps_prune_conservative() {
     let lab = Lab::new("partial-snapshot");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 700_000, 4096);
@@ -20,10 +20,10 @@ fn incomplete_snapshot_keeps_idle_cache_and_expired_worktree_without_prompting()
 
     let du = lab.disk(&["du", "--json"]);
     assert_eq!(du.json["skipped_procs"], 2, "{}", du.out);
-    assert_eq!(du.json["totals"]["cleanable"], 0);
+    assert!(du.json["totals"]["cleanable"].as_u64().unwrap() > 0);
     let clean = lab.disk(&["clean", "--json"]);
     assert_eq!(clean.code, 0, "{}", clean.out);
-    assert_eq!(clean.json["kept"][0]["reason"], "no_procs");
+    assert_eq!(clean.json["cleaned"].as_array().unwrap().len(), 1);
     assert_eq!(lab.sweep().code, 0);
     lab.config_set("aigit-disk.pruneExpire", "now");
     for args in [
@@ -40,7 +40,7 @@ fn incomplete_snapshot_keeps_idle_cache_and_expired_worktree_without_prompting()
             out.out
         );
     }
-    assert!(cache.join("debug/artifact.bin").is_file());
+    assert!(!cache.exists());
     assert!(!lab.root.join("requested").exists());
 }
 

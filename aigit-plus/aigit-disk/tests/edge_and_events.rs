@@ -275,6 +275,32 @@ fn on_event_gate_skips_within_interval_and_spawns_only_when_allowed() {
 }
 
 #[test]
+fn completion_events_clean_unused_recent_caches_without_waiting_for_interval() {
+    if !platform::supports_process_table() {
+        return;
+    }
+    let lab = Lab::new("completion-event");
+    lab.install();
+    let wt = lab.connect("wt-complete");
+    let initial = lab.disk(&["clean", "--json"]);
+    assert_eq!(initial.code, 0, "{} {}", initial.out, initial.err);
+
+    for kind in ["closed", "landed"] {
+        let cache = make_tagged_cache(&wt, "target", 0, 8_192);
+        let event = [json!({"seq": 1, "kind": kind, "time": 1, "change": null, "data": {}})];
+        let out = lab.on_event_env(&event, &[]);
+        assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+        wait_for_ok(&format!("{kind} event clears the unused cache"), || {
+            if cache.exists() {
+                Err("cache still exists")
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+#[test]
 fn end_to_end_auto_sweep_triggered_by_real_aigit_event() {
     let lab = Lab::new("e2e-auto");
     lab.install();

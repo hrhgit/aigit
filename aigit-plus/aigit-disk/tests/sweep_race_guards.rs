@@ -3,14 +3,14 @@
 //! 2) `disk/`、`disk/trash`、`disk/lock`、`disk/state.json` 为软链接时失败关闭且不触碰外部目标；
 //! 3) 缓存内部软链接仅解除链接本身，不触碰外部目标；
 //! 4) 部分清理后遇并发变化返回 `busy` 并准确落盘，跨文件系统与同文件系统缓存一同清理；
-//! 5) 复核后出现活跃 `cwd` 进程时保留缓存。常规手动清理可用，即时清理须能读取进程表。
+//! 5) 复核后出现打开缓存文件的进程时保留缓存。常规手动清理可用，即时清理须能读取进程表。
 
 mod common;
 
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
 use common::{DISK, Lab, Out, make_tagged_cache, set_worktree_age};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -347,37 +347,43 @@ fn partial_cleanup_before_busy_records_cleaned_item_and_state_json() {
 }
 
 #[test]
-fn active_process_cwd_in_worktree_root_protects_cache_after_verify() {
+fn active_process_open_file_protects_cache_after_verify() {
     if !platform::supports_process_table() {
         return;
     }
     let lab = Lab::new("post-verify-cwd-root");
     let wt = lab.connect("wt-cwd");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
-    let wt_norm = fsutil::normalize_path(&wt);
+    let cache_norm = fsutil::normalize_path(&cache);
 
     let (out, _sleeper) = paused_at(
         &lab,
         &["clean", "--now", "--json"],
         "after_review_verify",
         || {
+            let open_file = File::open(cache.join("debug/artifact.bin")).unwrap();
             let (prog, args) = platform::sleep_command(60);
             let mut cmd = Command::new(&prog);
             cmd.args(&args)
                 .current_dir(&wt)
-                .stdin(Stdio::null())
+                .stdin(Stdio::from(open_file))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             let guard = ChildGuard(ProcessGroupChild::spawn(&mut cmd).unwrap());
             let pid = guard.0.id();
-            wait_for_ok("进程表已可见工作目录根 cwd 进程", || {
+            wait_for_ok("进程表已可见打开缓存文件的进程", || {
                 let table = platform::read_process_table().map_err(|_| "no proc table")?;
                 table
                     .procs
                     .iter()
-                    .any(|p| p.pid == pid && p.cwd.as_deref() == Some(wt_norm.as_path()))
+                    .any(|p| {
+                        p.pid == pid
+                            && p.open_files
+                                .iter()
+                                .any(|file| file.starts_with(&cache_norm))
+                    })
                     .then_some(())
-                    .ok_or("等待 cwd 进程就绪")
+                    .ok_or("等待打开缓存文件的进程就绪")
             });
             common::process_snapshot(&lab, &[pid], 0);
             guard
@@ -390,7 +396,7 @@ fn active_process_cwd_in_worktree_root_protects_cache_after_verify() {
         "{}",
         out.out
     );
-    assert_eq!(out.json["kept"][0]["reason"], "cwd", "{}", out.out);
+    assert_eq!(out.json["kept"][0]["reason"], "open", "{}", out.out);
     assert!(cache.join("debug/artifact.bin").is_file());
 }
 

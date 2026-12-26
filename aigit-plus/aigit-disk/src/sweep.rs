@@ -640,16 +640,8 @@ mod tests {
         .unwrap() else {
             panic!("expected Done");
         };
-        let partial = platform::read_process_table().is_ok_and(|table| table.skipped > 0);
-        assert_eq!(
-            report.cleaned.len(),
-            if partial { 0 } else { 1 },
-            "{report:?}"
-        );
-        assert_eq!(cache.exists(), partial);
-        if partial {
-            assert_eq!(report.kept[0].reason, Some(inuse::REASON_NO_PROCS));
-        }
+        assert_eq!(report.cleaned.len(), 1, "{report:?}");
+        assert!(!cache.exists());
         assert!(repo.state_path().is_file());
     }
 }

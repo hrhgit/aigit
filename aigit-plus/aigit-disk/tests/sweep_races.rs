@@ -102,6 +102,7 @@ fn shrink_in_another_worktree_does_not_override_idle() {
         return;
     }
     let lab = Lab::new("sweep-size");
+    lab.config_set("aigit-disk.idle", "10800");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "128k");
     let wt = lab.connect("worker");
@@ -205,7 +206,7 @@ fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
     let retry = lab.disk(&["clean", "--json"]);
     assert_eq!(retry.code, 0, "{} {}", retry.out, retry.err);
     assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
-    assert!(cache.is_dir());
+    assert!(!cache.exists());
     assert!(lab.data_dir().join("disk/state.json").is_file());
 }
 
