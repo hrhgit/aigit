@@ -12,7 +12,6 @@ use crate::deliver;
 use crate::evidence::Evidence;
 use crate::failed;
 use crate::git::Repo;
-use crate::notify;
 pub use crate::notify::describe_problem;
 use crate::regression;
 use crate::round_commit::{
@@ -135,15 +134,19 @@ pub fn test_commit(
         ctx.fresh = true;
         ctx.clean = true;
     }
-    let told = mark_checking_if_new(repo, &base.existing, base.is_new_commit);
+    if base.is_new_commit {
+        deliver::mark_checking(repo, base.existing.values());
+    }
     let mut round = match run_units(&mut ctx, &mut ev, &base, &mut units, cold_start) {
         Ok(res) => res,
         Err(e) => {
-            deliver::release_checking_on_error(repo, db, config, &told, last_tested.as_deref());
+            if base.is_new_commit {
+                deliver::release_checking_on_error(repo, db, config, base.existing.values());
+            }
             return Err(e);
         }
     };
-    finalize_round(repo, config, &ev, &base, &units, &told, &mut round);
+    finalize_round(repo, config, &ev, &base, &units, &mut round);
     round.config_def = ev.config_def();
     round.refresh_update = plan_refresh(
         &mut ctx,
@@ -231,27 +234,6 @@ fn plan_refresh(
     )
 }
 
-/// Mark every local directory currently told about a failing block as `--checking`.
-fn mark_checking_if_new(
-    repo: &Repo,
-    existing: &BTreeMap<String, BlockRecord>,
-    is_new_commit: bool,
-) -> BTreeSet<String> {
-    let mut told = BTreeSet::new();
-    if is_new_commit {
-        told.extend(
-            existing
-                .values()
-                .filter(|b| b.state == "failing")
-                .filter_map(deliver::told_to),
-        );
-        for dir in &told {
-            notify::mark_checking(repo, dir);
-        }
-    }
-    told
-}
-
 /// Evaluate `units` (and in `part` mode, after a passing `@all`, the named
 /// failures it did not test) on main without writing `block_state`,
 /// `test_cases` or `gone_alarms`; everything is staged in the returned plan.
@@ -331,10 +313,6 @@ pub(crate) fn settle_eval(
     }
     if !passed {
         let failed = failed::eval_failed_unit(ctx, base, unit, prev, eval.cached, eval.outcome)?;
-        if let Some((target, nb)) = failed.delivery {
-            round.changed_dirs.insert(target.clone());
-            round.new_blocks.entry(target).or_default().push(nb);
-        }
         round.upserts.insert(unit.key.clone(), failed.rec);
         round.summaries.push(failed.summary);
         return Ok(());
@@ -344,8 +322,7 @@ pub(crate) fn settle_eval(
         .cases_commit
         .clone()
         .or_else(|| prev.last_passed_commit.clone());
-    let (fresh_rec, was_told) = mark_passed_record(prev, &base.main, Some(report_error.clone()));
-    round.changed_dirs.extend(was_told);
+    let fresh_rec = mark_passed_record(prev, &base.main, Some(report_error.clone()));
     round.upserts.insert(unit.key.clone(), fresh_rec);
     if let Some(cases) = eval.outcome.test_cases {
         let rp = regression::plan_passing_report(

@@ -32,7 +32,12 @@ fn agent_words(lab: &Lab, dir: &Path, key: &str) -> Vec<Value> {
         .flatten()
         .filter(|d| d["dir"] == top.as_str())
         .flat_map(|d| d["held"].as_array().cloned().unwrap_or_default())
-        .filter(|w| w["key"] == key)
+        .filter(|w| match key {
+            "aigit-test" => w["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("aigit-test:")),
+            _ => w["key"] == key,
+        })
         .collect()
 }
 
@@ -113,12 +118,32 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
     lab.git(&repo, &["config", "aigit-test.block.b.paths", "b/**"]);
     assert_eq!(lab.test_run(false)["passed"], true);
 
-    // Break both block `a` and block `b` from w1 -> combined `a+b` tell on m1.
+    // Break both block `a` and block `b` from w1 -> independent tells on m1.
     let w1 = lab.connect("w1");
     lab.start_session(&w1, "claude", "s1");
     lab.write(&w1, "a/file.txt", "bad\n");
     let m1 = lab.land_keep_change(&w1, "b/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
+
+    let words = agent_words(&lab, &w1, "aigit-test");
+    assert_eq!(words.len(), 2, "{words:?}");
+    for (block, other) in [("a", "b"), ("b", "a")] {
+        let key = format!("aigit-test:block:{block}:{m1}");
+        let word = words.iter().find(|w| w["key"] == key).unwrap();
+        assert_eq!(
+            word["paths"],
+            serde_json::json!([format!("{block}/file.txt")])
+        );
+        let text = word["text"].as_str().unwrap();
+        assert!(text.contains(&format!("{block}fail")), "{word}");
+        assert!(!text.contains(&format!("{other}fail")), "{word}");
+    }
+    let status = lab.test_status();
+    assert_eq!(
+        status["notifications"].as_array().unwrap().len(),
+        2,
+        "{status}"
+    );
 
     // Fix `a` with fresh content (not cached) while keeping `b` broken, and poison
     // `.git/index.lock` as a directory right after `a` passes so `checkout_into` for `b` fails.
@@ -133,8 +158,11 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
     assert_eq!(st_err["last_tested"], m1, "{st_err}");
     assert_eq!(st_err["failures"].as_array().unwrap().len(), 2, "{st_err}");
     let words_err = agent_words(&lab, &w1, "aigit-test");
-    assert!(words_err[0]["checking"].is_null(), "{words_err:?}");
-    assert_eq!(words_err[0]["main"], m1.as_str(), "{words_err:?}");
+    assert_eq!(words_err.len(), 2);
+    for word in words_err {
+        assert!(word["checking"].is_null(), "{word}");
+        assert_eq!(word["main"], m1.as_str(), "{word}");
+    }
 
     // Remove poison and re-run on `m2`: `a` passes, `b` stays failing, and agent tell
     // is cleanly rewritten to ONLY mention `b` (no stale `a` text)!
@@ -143,6 +171,11 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
     assert_eq!(lab.test_run(false)["passed"], false);
     let words_ok = agent_words(&lab, &w1, "aigit-test");
     assert_eq!(words_ok.len(), 1, "{words_ok:?}");
+    assert_eq!(words_ok[0]["key"], format!("aigit-test:block:b:{m1}"));
+    let notifications = lab.test_status()["notifications"].clone();
+    assert_eq!(notifications.as_array().unwrap().len(), 1);
+    assert_eq!(notifications[0]["key"], words_ok[0]["key"]);
+    assert_eq!(notifications[0]["main"], m2);
     assert_eq!(words_ok[0]["main"], m2.as_str(), "{words_ok:?}");
     let text = words_ok[0]["text"].as_str().unwrap_or("");
     assert!(text.contains("bfail"), "{text}");
@@ -202,7 +235,13 @@ fn part_mode_retries_held_failure_on_unrun_and_rerun_blocks() {
     fs::remove_file(lab.root.join("bin/aigit-agent")).unwrap();
     lab.land_keep_change(&w2, "b/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
-    assert_eq!(lab.test_status()["held"][0]["block"], "b");
+    let pending = lab.test_status();
+    assert_eq!(pending["held"][0]["block"], "b");
+    assert_eq!(
+        pending["notifications"],
+        serde_json::json!([]),
+        "new main not confirmed"
+    );
     lab.install_mock_agent();
     lab.land_file(&w2, "b/file.txt", "still bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
@@ -243,8 +282,8 @@ fn pending_clear_survives_crash_and_flushes_on_same_commit() {
     .unwrap();
     conn.execute(
         "INSERT OR REPLACE INTO pending_tells(target_dir, tell_key, action, main_commit, new_blocks, payload)
-         VALUES(?1, 'aigit-test', 'sync', ?2, '[]', NULL)",
-        rusqlite::params![w1_top, m1],
+         VALUES(?1, ?3, 'clear', ?2, '[]', NULL)",
+        rusqlite::params![w1_top, m1, format!("aigit-test:block:a:{m1}")],
     )
     .unwrap();
     drop(conn);

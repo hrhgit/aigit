@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::coverage;
 use crate::engine::describe_problem;
 use crate::git::{Repo, short_id};
-use crate::notify::{GONE_TELL_PREFIX, TELL_KEY};
+use crate::notify::{GONE_TELL_PREFIX, failure_key};
 use crate::state::{RunningInfo, StateDb, is_worker_locked};
 use aigit_plugin_kit::aigit::RegistrationReport;
 use serde::Serialize;
@@ -58,7 +58,18 @@ pub struct HeldInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct Notification {
+    pub dir: String,
+    pub main: String,
+    pub key: String,
+    pub block: String,
+    pub culprit_commit: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AlarmInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
     pub kind: String,
     pub text: String,
     pub since: i64,
@@ -99,6 +110,7 @@ pub struct StatusReport {
     pub failures: Vec<FailureInfo>,
     pub held: Vec<HeldInfo>,
     pub alarms: Vec<AlarmInfo>,
+    pub notifications: Vec<Notification>,
     pub notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<crate::shared::SharedStatus>,
@@ -161,7 +173,8 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         untested.count = untested.commits.len();
     }
 
-    let (failures, held, alarms) = collect_state_items(db.as_ref(), &config)?;
+    let mut notifications = Vec::new();
+    let (failures, held, alarms) = collect_state_items(db.as_ref(), &config, &mut notifications)?;
 
     let notice = if !configured {
         Some("没有配测试命令".to_string())
@@ -187,6 +200,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         failures,
         held,
         alarms,
+        notifications,
         notice,
         shared,
     })
@@ -195,12 +209,20 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
 fn collect_state_items(
     db: Option<&StateDb>,
     config: &Config,
+    notifications: &mut Vec<Notification>,
 ) -> Result<(Vec<FailureInfo>, Vec<HeldInfo>, Vec<AlarmInfo>)> {
     let (mut failures, mut held, mut alarms) = (Vec::new(), Vec::new(), Vec::new());
     let Some(db) = db else {
         return Ok((failures, held, alarms));
     };
-    collect_block_items(db, config, &mut failures, &mut held, &mut alarms)?;
+    collect_block_items(
+        db,
+        config,
+        notifications,
+        &mut failures,
+        &mut held,
+        &mut alarms,
+    )?;
     alarms.extend(uncovered_alarms(db, config)?);
     collect_gone_items(db, config, &mut held, &mut alarms)?;
     Ok((failures, held, alarms))
@@ -209,6 +231,7 @@ fn collect_state_items(
 fn collect_block_items(
     db: &StateDb,
     config: &Config,
+    notifications: &mut Vec<Notification>,
     failures: &mut Vec<FailureInfo>,
     held: &mut Vec<HeldInfo>,
     alarms: &mut Vec<AlarmInfo>,
@@ -217,6 +240,20 @@ fn collect_block_items(
     for b in db.list_blocks()? {
         if !config.has_unit_key(&b.block_key) {
             continue;
+        }
+        if !unverified.contains(&b.block_key)
+            && let Some(culprit_commit) = &b.culprit_commit
+            && let Some((dir, key)) = crate::deliver::target(&b)
+            && let Some(main) = db.get_meta(&key)?
+            && std::path::Path::new(&dir).is_dir()
+        {
+            notifications.push(Notification {
+                dir,
+                key,
+                main,
+                block: b.display_name.clone(),
+                culprit_commit: culprit_commit.clone(),
+            });
         }
         if b.is_problem() {
             let culprit = b.culprit_commit.as_ref().map(|c| CulpritInfo {
@@ -242,11 +279,17 @@ fn collect_block_items(
         if let Some(text) = b.held_text {
             held.push(HeldInfo {
                 dir: b.culprit_dir.clone(),
-                key: TELL_KEY.to_string(),
+                key: failure_key(
+                    &b.block_key,
+                    b.culprit_commit.as_deref().unwrap_or_default(),
+                ),
                 todo: true,
                 paths: b.held_paths,
                 text,
-                reason: b.held_reason.unwrap_or_else(|| "unknown".to_string()),
+                reason: b
+                    .held_reason
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
                 since: b.held_since.unwrap_or(b.updated_at),
                 block: b.display_name.clone(),
                 commit: b.culprit_commit.clone(),
@@ -255,6 +298,7 @@ fn collect_block_items(
         }
         if let Some(text) = b.alarm_text {
             alarms.push(AlarmInfo {
+                dir: alarm_dir(b.told_dir, b.culprit_dir, b.held_reason.as_deref()),
                 kind: "failing".to_string(),
                 text,
                 since: b.alarm_since.unwrap_or(b.updated_at),
@@ -269,6 +313,7 @@ fn collect_block_items(
         }
         if let Some(err) = b.report_error {
             alarms.push(AlarmInfo {
+                dir: None,
                 kind: "report_error".to_string(),
                 text: format!(
                     "块 {} 的测试报告解析失败：{}（当前按退出码判断）",
@@ -288,6 +333,16 @@ fn collect_block_items(
     Ok(())
 }
 
+/// A remote path can coincide with a local directory. Only a resolved local
+/// destination or an unsuccessful local delivery gives an alarm a local owner.
+fn alarm_dir(target: Option<String>, held: Option<String>, reason: Option<&str>) -> Option<String> {
+    target
+        .or_else(|| {
+            held.filter(|_| matches!(reason, Some("tell_failed" | "no_agent" | "no_paths")))
+        })
+        .filter(|dir| std::path::Path::new(dir).is_dir())
+}
+
 fn collect_gone_items(
     db: &StateDb,
     config: &Config,
@@ -301,12 +356,15 @@ fn collect_gone_items(
         }
         if let Some(text) = g.held_text {
             held.push(HeldInfo {
-                dir: g.held_dir,
+                dir: g.held_dir.clone(),
                 key: format!("{GONE_TELL_PREFIX}:{}", g.display_name),
                 todo: false,
                 paths: g.held_paths,
                 text,
-                reason: g.held_reason.unwrap_or_else(|| "unknown".to_string()),
+                reason: g
+                    .held_reason
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
                 since: g.created_at,
                 block: g.display_name.clone(),
                 commit: Some(g.commit_sha.clone()),
@@ -314,6 +372,7 @@ fn collect_gone_items(
             });
         }
         alarms.push(AlarmInfo {
+            dir: alarm_dir(g.told_dir, g.held_dir, g.held_reason.as_deref()),
             kind: "tests_gone".to_string(),
             text: g.text,
             since: g.created_at,
@@ -342,6 +401,7 @@ fn uncovered_alarms(db: &StateDb, config: &Config) -> Result<Vec<AlarmInfo>> {
             continue;
         };
         alarms.push(AlarmInfo {
+            dir: None,
             kind: "uncovered".to_string(),
             text: coverage::alarm_text(&block.name, &files),
             since,

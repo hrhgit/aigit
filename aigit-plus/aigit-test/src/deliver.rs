@@ -13,10 +13,9 @@ use crate::notify::{self, DirMiss};
 use crate::state::{BlockRecord, StateDb, upsert_block_tx};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Newly attributed (or retried-held) block inside a `"sync"` pending tell:
-/// if delivery fails, only these blocks revert to `held`.
+/// The affected block and its original held timestamp for a retry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingBlock {
     pub block_key: String,
@@ -39,16 +38,77 @@ pub struct PendingGoneSend {
 pub struct PendingTell {
     pub target_dir: String,
     pub tell_key: String,
-    /// `"sync"`, `"confirm"`, `"gone_send"`, or `"gone_clear"`.
+    /// `"clear"`, `"sync"`, `"confirm"`, `"gone_send"`, or `"gone_clear"`.
     pub action: String,
     pub main_commit: String,
     pub new_blocks: Vec<PendingBlock>,
     pub payload: Option<String>,
 }
 
-/// Who was told about the block's failure, if anyone.
-pub fn told_to(b: &BlockRecord) -> Option<String> {
-    b.told_dir.clone()
+/// A directory may host several authors. Keep each block and landing separate
+/// through checking, confirmation, retry and withdrawal.
+pub(crate) fn target(b: &BlockRecord) -> Option<(String, String)> {
+    if b.state != "failing" {
+        return None;
+    }
+    Some((
+        b.told_dir.clone()?,
+        notify::failure_key(&b.block_key, b.culprit_commit.as_deref()?),
+    ))
+}
+
+/// Compare the complete old and new sets. This also handles a changed culprit,
+/// a deleted block and shared conclusions where a block disappears on pass.
+pub(crate) fn plan_failures<'a>(
+    previous: impl IntoIterator<Item = &'a BlockRecord>,
+    current: impl IntoIterator<Item = &'a BlockRecord>,
+    main: &str,
+    unverified: &BTreeSet<String>,
+    reconfirm: impl Fn(&BlockRecord) -> bool,
+) -> Vec<PendingTell> {
+    let old: BTreeMap<_, _> = previous.into_iter().map(|b| (&b.block_key, b)).collect();
+    let mut removed: BTreeSet<_> = old.values().filter_map(|b| target(b)).collect();
+    let mut pending = Vec::new();
+    for b in current {
+        let Some(address) = target(b) else { continue };
+        let existing = removed.remove(&address);
+        let prev = old.get(&b.block_key);
+        let changed = !existing
+            || prev.is_some_and(|before| {
+                before.failed_files != b.failed_files || before.failed_tests != b.failed_tests
+            });
+        if !changed && !reconfirm(b) {
+            continue;
+        }
+        let anchor = if unverified.contains(&b.block_key) {
+            b.last_tested_commit.as_deref().unwrap_or(main)
+        } else {
+            main
+        };
+        let (target_dir, tell_key) = address;
+        pending.push(PendingTell {
+            target_dir,
+            tell_key,
+            action: if changed { "sync" } else { "confirm" }.into(),
+            main_commit: anchor.into(),
+            new_blocks: vec![PendingBlock {
+                block_key: b.block_key.clone(),
+                prev_held_since: prev.and_then(|before| before.held_since),
+            }],
+            payload: None,
+        });
+    }
+    for (target_dir, tell_key) in removed {
+        pending.push(PendingTell {
+            target_dir,
+            tell_key,
+            action: "clear".into(),
+            main_commit: main.into(),
+            new_blocks: Vec::new(),
+            payload: None,
+        });
+    }
+    pending
 }
 
 /// Whether `rec` is holding a failure whose delivery error is retryable.
@@ -59,13 +119,7 @@ pub fn is_retryable_held(rec: &BlockRecord) -> bool {
 
 /// Resolve the author target of `culprit` and stage `rec`'s culprit/told/held
 /// fields in memory without executing `aigit agent tell` yet.
-/// Returns `Some((dir, PendingBlock))` when `flush_pending_tells` must send.
-pub fn stage_failure_delivery(
-    repo: &Repo,
-    config: &Config,
-    rec: &mut BlockRecord,
-    culprit: &str,
-) -> Option<(String, PendingBlock)> {
+pub fn stage_failure_delivery(repo: &Repo, config: &Config, rec: &mut BlockRecord, culprit: &str) {
     let prev_held_since = rec.held_since;
     let msg = repo.commit_message(culprit).unwrap_or_default();
     let change = trailers(&msg, "Aigit-Change").pop();
@@ -83,15 +137,8 @@ pub fn stage_failure_delivery(
     match lookup {
         Ok(dir) => {
             rec.culprit_dir = Some(dir.clone());
-            rec.told_dir = Some(dir.clone());
+            rec.told_dir = Some(dir);
             rec.clear_held();
-            Some((
-                dir,
-                PendingBlock {
-                    block_key: rec.block_key.clone(),
-                    prev_held_since,
-                },
-            ))
         }
         Err(miss) => {
             let remote = miss.belongs_elsewhere(config);
@@ -102,7 +149,6 @@ pub fn stage_failure_delivery(
             } else {
                 revert_block_to_held(repo, config, rec, miss.reason, prev_held_since);
             }
-            None
         }
     }
 }
@@ -111,57 +157,52 @@ pub fn stage_failure_delivery(
 pub fn flush_pending_tells(repo: &Repo, db: &StateDb, config: &Config) -> Result<()> {
     for p in list_pending_tells(db)? {
         match p.action.as_str() {
-            "confirm" => {
-                if notify::confirm_tell(repo, &p.target_dir, &p.main_commit) {
-                    delete_pending_tell(db, &p.target_dir, &p.tell_key)?;
-                } else {
-                    flush_sync(repo, db, config, &p.target_dir, &p)?;
-                }
-            }
-            "sync" => flush_sync(repo, db, config, &p.target_dir, &p)?,
+            "confirm" | "sync" => flush_failure(repo, db, config, &p)?,
             "gone_send" => flush_gone_send(repo, db, &p.target_dir, &p)?,
-            "gone_clear" => {
+            "gone_clear" | "clear" => {
                 notify::clear_key(repo, &p.target_dir, &p.tell_key);
                 delete_pending_tell(db, &p.target_dir, &p.tell_key)?;
             }
-            _ => delete_pending_tell(db, &p.target_dir, &p.tell_key)?,
+            _ => return crate::err("format", "测试待办的操作类型不受支持"),
         }
     }
     Ok(())
 }
 
-fn flush_sync(
-    repo: &Repo,
-    db: &StateDb,
-    config: &Config,
-    dir: &str,
-    p: &PendingTell,
-) -> Result<()> {
-    let (texts, paths) = dir_failures(repo, db, config, dir, None)?;
-    if texts.is_empty() {
-        notify::clear_tell(repo, dir);
-        return delete_pending_tell(db, &p.target_dir, &p.tell_key);
+fn flush_failure(repo: &Repo, db: &StateDb, config: &Config, p: &PendingTell) -> Result<()> {
+    let [block] = p.new_blocks.as_slice() else {
+        return crate::err("format", "测试待办需要指定一个失败块");
+    };
+    let Some(mut rec) = db.get_block(&block.block_key)? else {
+        return crate::err("format", "测试待办引用的失败块不存在");
+    };
+    let (dir, key) = (&p.target_dir, &p.tell_key);
+    if !target(&rec).is_some_and(|(d, k)| &d == dir && &k == key) {
+        return crate::err("format", "测试待办与失败归属不一致");
     }
-    let joined = texts.join("\n\n---\n\n");
-    match notify::send_tell(repo, dir, &joined, &paths, &p.main_commit) {
-        Ok(()) => delete_pending_tell(db, &p.target_dir, &p.tell_key),
-        Err(reason) if !p.new_blocks.is_empty() => {
-            let tx = db.immediate_tx()?;
-            for nb in &p.new_blocks {
-                if let Some(mut rec) = db.get_block(&nb.block_key)?
-                    && rec.state == "failing"
-                    && rec.told_dir.as_deref() == Some(dir)
-                {
-                    revert_block_to_held(repo, config, &mut rec, reason, nb.prev_held_since);
-                    upsert_block_tx(&tx, &rec)?;
-                }
-            }
-            delete_pending_tell_tx(&tx, &p.target_dir, &p.tell_key)?;
-            tx.commit()?;
-            Ok(())
-        }
-        Err(_) => delete_pending_tell(db, &p.target_dir, &p.tell_key),
+    let sent = if p.action == "confirm" && notify::confirm_tell(repo, dir, key, &p.main_commit) {
+        Ok(())
+    } else {
+        let (text, paths) = failure_message(repo, config, &rec);
+        notify::send_tell(repo, dir, key, &text, &paths, &p.main_commit)
+    };
+    // A failed reconfirmation must retain the previous destination for later
+    // withdrawal. Its old delivery is not an acknowledgement of this main.
+    if p.action == "sync"
+        && let Err(reason) = sent
+    {
+        revert_block_to_held(repo, config, &mut rec, reason, block.prev_held_since);
     }
+    // The acknowledgement and removal of the pending action are one commit.
+    let tx = db.immediate_tx()?;
+    if sent.is_ok() {
+        crate::state::set_meta_tx(&tx, key, &p.main_commit)?;
+    } else if p.action == "sync" {
+        upsert_block_tx(&tx, &rec)?;
+    }
+    delete_pending_tell_tx(&tx, dir, key)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn flush_gone_send(repo: &Repo, db: &StateDb, dir: &str, p: &PendingTell) -> Result<()> {
@@ -200,12 +241,31 @@ fn revert_block_to_held(
     reason: &str,
     prev_held_since: Option<i64>,
 ) {
+    let (text, paths) = failure_message(repo, config, rec);
+    rec.told_dir = None;
+    rec.held_text = Some(text);
+    rec.held_reason = Some(reason.to_string());
+    rec.held_paths = paths;
+    rec.held_since = prev_held_since.or_else(|| Some(crate::now()));
+}
+
+fn failure_message(repo: &Repo, config: &Config, rec: &BlockRecord) -> (String, Vec<String>) {
     let culprit = rec.culprit_commit.as_deref().unwrap_or("");
     let mut paths = if culprit.is_empty() {
         Vec::new()
     } else {
         repo.commit_paths(culprit).unwrap_or_default()
     };
+    // A single commit may contain edits by several actors. Prefer changed
+    // files explicitly associated with this block when they exist.
+    if rec.block_key != "@all"
+        && let Some(block) = config.blocks.get(&rec.display_name)
+    {
+        let belongs = |path: &String| crate::glob::matches_any(&block.paths, path);
+        if paths.iter().any(belongs) {
+            paths.retain(belongs);
+        }
+    }
     paths.extend(rec.failed_files.iter().cloned());
     paths.sort();
     paths.dedup();
@@ -217,70 +277,34 @@ fn revert_block_to_held(
         &rec.failed_tests,
         &rec.output_tail,
     );
-    rec.told_dir = None;
-    rec.held_text = Some(text);
-    rec.held_reason = Some(reason.to_string());
-    rec.held_paths = paths;
-    rec.held_since = prev_held_since.or_else(|| Some(crate::now()));
+    (text, paths)
 }
 
-/// Clear any `--checking` markers sent before `run_units` failed so agent todos
-/// do not stay frozen for up to `checkWait` (30 minutes). Because `block_state`
-/// is untouched until the round succeeds, confirming `prev_main` stays exact.
-pub fn release_checking_on_error(
+pub(crate) fn mark_checking<'a>(repo: &Repo, blocks: impl Iterator<Item = &'a BlockRecord>) {
+    for (dir, key) in blocks.filter_map(target) {
+        notify::mark_checking(repo, &dir, &key);
+    }
+}
+
+/// On error restore each issue on the exact main the agent had before the round.
+pub(crate) fn release_checking_on_error<'a>(
     repo: &Repo,
     db: &StateDb,
     config: &Config,
-    told: &BTreeSet<String>,
-    prev_main: Option<&str>,
+    blocks: impl Iterator<Item = &'a BlockRecord>,
 ) {
-    for dir in told {
-        let rem = dir_failures(repo, db, config, dir, None).ok();
-        if rem.as_ref().is_some_and(|(t, _)| t.is_empty()) {
-            notify::clear_tell(repo, dir);
+    for b in blocks {
+        let Some((dir, key)) = target(b) else {
             continue;
-        }
-        let confirmed = prev_main.is_some_and(|prev| notify::confirm_tell(repo, dir, prev));
-        if !confirmed && let Some((texts, paths)) = rem {
-            notify::release_checking(repo, dir, &texts, &paths);
+        };
+        let Ok(Some(anchor)) = db.get_meta(&key) else {
+            continue;
+        };
+        if !notify::confirm_tell(repo, &dir, &key, &anchor) {
+            let (text, paths) = failure_message(repo, config, b);
+            let _ = notify::send_tell(repo, &dir, &key, &text, &paths, &anchor);
         }
     }
-}
-
-/// Failures currently told to `dir` (except `exclude_key`): texts and changed paths.
-pub fn dir_failures(
-    repo: &Repo,
-    db: &StateDb,
-    config: &Config,
-    dir: &str,
-    exclude_key: Option<&str>,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let mut texts = Vec::new();
-    let mut paths = BTreeSet::new();
-    for b in db.list_blocks()? {
-        if exclude_key == Some(b.block_key.as_str())
-            || b.state != "failing"
-            || b.told_dir.as_deref() != Some(dir)
-        {
-            continue;
-        }
-        let commit = b.culprit_commit.as_deref().unwrap_or("");
-        texts.push(notify::format_failure_text(
-            &b.display_name,
-            commit,
-            b.timed_out,
-            config.timeout_secs,
-            &b.failed_tests,
-            &b.output_tail,
-        ));
-        if !commit.is_empty()
-            && let Ok(changed) = repo.commit_paths(commit)
-        {
-            paths.extend(changed);
-        }
-        paths.extend(b.failed_files.iter().cloned());
-    }
-    Ok((texts, paths.into_iter().collect()))
 }
 
 pub fn list_pending_tells(db: &StateDb) -> Result<Vec<PendingTell>> {
@@ -319,6 +343,8 @@ pub fn delete_pending_tell(db: &StateDb, target_dir: &str, tell_key: &str) -> Re
 }
 
 pub(crate) fn upsert_pending_tell_tx(tx: &Transaction<'_>, p: &PendingTell) -> Result<()> {
+    // Never expose an earlier acknowledgement as evidence for a new send.
+    tx.execute("DELETE FROM meta WHERE key=?1", [&p.tell_key])?;
     tx.execute(
         "INSERT OR REPLACE INTO pending_tells(
             target_dir, tell_key, action, main_commit, new_blocks, payload

@@ -42,7 +42,12 @@ fn told(lab: &Lab, dir: &Path) -> Vec<Value> {
     let found = status["dirs"].as_array().into_iter().flatten();
     let found = found.filter(|d| d["dir"] == dir.as_str());
     let held = found.flat_map(|d| d["held"].as_array().cloned().unwrap_or_default());
-    held.filter(|w| w["key"] == "aigit-test").collect()
+    held.filter(|w| {
+        w["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("aigit-test:"))
+    })
+    .collect()
 }
 
 /// The agent in `dir` ends its turn (Claude Code's Stop, nothing landed):
@@ -177,4 +182,53 @@ fn regression_tells_only_culprit_dir_on_changed_files_and_clears_on_fix() {
         told(&lab, &w1)
     );
     assert!(turn_end(&lab, &w1).is_empty());
+}
+
+#[test]
+fn two_authors_in_one_landing_receive_only_their_own_block() {
+    let lab = Lab::new("main-words-two-authors");
+    lab.link_bin(agent_bin(), "aigit-agent");
+    for block in ["a", "b"] {
+        let cmd = format!("if test -e src/{block}; then echo broken-{block}; exit 1; fi");
+        let prefix = format!("aigit-test.block.{block}");
+        lab.git(&lab.repo(), &["config", &format!("{prefix}.cmd"), &cmd]);
+        lab.git(
+            &lab.repo(),
+            &[
+                "config",
+                &format!("{prefix}.paths"),
+                &format!("src/{block}"),
+            ],
+        );
+    }
+    assert_eq!(lab.test_run(false)["passed"], true);
+    let dir = lab.connect("shared");
+    let adapter = lab.start_session(&dir, "claude", "s1");
+    for block in ["a", "b"] {
+        let path = format!("src/{block}");
+        lab.write(&dir, &path, "changed");
+        let payload = json!({
+            "session_id":"s1", "agent_id": block, "cwd":dir,
+            "hook_event_name":"PostToolUse", "tool_name":"Edit",
+            "tool_input":{"file_path":dir.join(path)}, "tool_response":{"success":true}
+        });
+        let out = lab.run_program(
+            &adapter,
+            &dir,
+            &["hook", "PostToolUse"],
+            &[],
+            Some(&payload.to_string()),
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+    }
+    let main = lab.land_keep_change(&dir, "src/b", "changed");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let words = told(&lab, &dir);
+    assert_eq!(words.len(), 2, "{words:?}");
+    for block in ["a", "b"] {
+        let key = format!("aigit-test:block:{block}:{main}");
+        let word = words.iter().find(|w| w["key"] == key).unwrap();
+        assert_eq!(word["to"]["ids"], json!([block]), "{word}");
+        assert_eq!(word["paths"], json!([format!("src/{block}")]));
+    }
 }

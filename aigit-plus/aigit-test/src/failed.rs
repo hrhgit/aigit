@@ -4,7 +4,7 @@
 use crate::Result;
 use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
 use crate::config::TestUnit;
-use crate::deliver::{self, PendingBlock};
+use crate::deliver;
 use crate::engine::{RoundBase, UnitSummary};
 use crate::regression;
 use crate::round_commit::maybe_set_alarm;
@@ -14,7 +14,6 @@ use crate::state::BlockRecord;
 pub(crate) struct FailedEval {
     pub rec: BlockRecord,
     pub summary: UnitSummary,
-    pub delivery: Option<(String, PendingBlock)>,
 }
 
 /// The failed tests (and their files) of `outcome`'s JUnit report, if any.
@@ -46,13 +45,9 @@ pub(crate) fn eval_failed_unit(
         rec.set_report_error(report_error.clone());
     }
     if rec.state == "failing" {
-        let delivery = continue_failing(ctx, base, unit, &mut rec, outcome)?;
+        continue_failing(ctx, base, unit, &mut rec, outcome)?;
         let summary = summary_from(&rec, cached, report_error);
-        return Ok(FailedEval {
-            rec,
-            summary,
-            delivery,
-        });
+        return Ok(FailedEval { rec, summary });
     }
 
     // Newly failing, or previously `flaky` (re-check so a later deterministic
@@ -64,11 +59,7 @@ pub(crate) fn eval_failed_unit(
         let failed = failed_from(ctx, unit, &outcome)?;
         start_failing(&mut rec, "failing", &base.main, None, outcome, failed);
         let summary = summary_from(&rec, cached, report_error);
-        return Ok(FailedEval {
-            rec,
-            summary,
-            delivery: None,
-        });
+        return Ok(FailedEval { rec, summary });
     };
     let bisected = bisect_unit(ctx, unit, &last_good, &base.main)?;
     let ran = Ran {
@@ -77,13 +68,8 @@ pub(crate) fn eval_failed_unit(
         outcome,
     };
     let since = prev_flaky_since.as_deref();
-    let (summary, delivery) =
-        apply_bisect_result(ctx, base, unit, &mut rec, last_good, since, ran, bisected)?;
-    Ok(FailedEval {
-        rec,
-        summary,
-        delivery,
-    })
+    let summary = apply_bisect_result(ctx, base, unit, &mut rec, last_good, since, ran, bisected)?;
+    Ok(FailedEval { rec, summary })
 }
 
 /// How the failing run on main went.
@@ -103,7 +89,7 @@ fn apply_bisect_result(
     prev_flaky_since: Option<&str>,
     ran: Ran,
     bisected: BisectResult,
-) -> Result<(UnitSummary, Option<(String, PendingBlock)>)> {
+) -> Result<UnitSummary> {
     let Ran {
         cached,
         report_error,
@@ -118,13 +104,13 @@ fn apply_bisect_result(
             rec.culprit_external = false;
             (rec.alarm_text, rec.alarm_since) = (None, None);
             rec.clear_held();
-            Ok((summary_from(rec, cached, report_error), None))
+            Ok(summary_from(rec, cached, report_error))
         }
         BisectResult::HistoryRewritten => {
             let failed = failed_from(ctx, unit, &outcome)?;
             start_failing(rec, "failing", &base.main, Some(last_good), outcome, failed);
             rec.culprit_commit = None;
-            Ok((summary_from(rec, cached, report_error), None))
+            Ok(summary_from(rec, cached, report_error))
         }
         BisectResult::Culprit { commit, outcome } => {
             let (failed_tests, failed_files) = failed_from(ctx, unit, &outcome)?;
@@ -141,13 +127,13 @@ fn apply_bisect_result(
                     report_error,
                     unverified: false,
                 };
-                return Ok((summary, None));
+                return Ok(summary);
             }
             let failed = (failed_tests, failed_files);
             start_failing(rec, "failing", &commit, Some(last_good), outcome, failed);
             rec.culprit_commit = Some(commit.clone());
-            let delivery = deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &commit);
-            Ok((summary_from(rec, cached, report_error), delivery))
+            deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &commit);
+            Ok(summary_from(rec, cached, report_error))
         }
     }
 }
@@ -158,7 +144,7 @@ fn continue_failing(
     unit: &TestUnit,
     rec: &mut BlockRecord,
     outcome: RunOutcome,
-) -> Result<Option<(String, PendingBlock)>> {
+) -> Result<()> {
     let is_new = if base.suite_only {
         base.is_new_commit
     } else {
@@ -180,11 +166,9 @@ fn continue_failing(
     if deliver::is_retryable_held(rec)
         && let Some(culprit) = rec.culprit_commit.clone()
     {
-        return Ok(deliver::stage_failure_delivery(
-            ctx.repo, ctx.config, rec, &culprit,
-        ));
+        deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &culprit);
     }
-    Ok(None)
+    Ok(())
 }
 
 fn tracked_by_named_block(base: &RoundBase, commit: &str) -> bool {

@@ -4,7 +4,7 @@
 //! - consistent relative `aigit-test.dir` across worktree, `_worker`, and bare repo
 //! - pruning deleted config-block zombie rows
 //! - clearing `--checking` when `run_units` errors
-//! - preserving JUnit `failed_files` on resend via `dir_failures`
+//! - preserving JUnit `failed_files` on resend via the per-failure delivery path
 //! - never caching transient `report_error` for 30 days
 //! - accurate `untested` count during bisect
 
@@ -419,7 +419,7 @@ fn checking_is_cleared_when_run_units_errors() {
         .iter()
         .filter(|d| d["dir"] == w1_top.as_str())
         .flat_map(|d| d["held"].as_array().unwrap().iter())
-        .find(|w| w["key"] == "aigit-test")
+        .find(|w| w["key"] == format!("aigit-test:@all:{m1}"))
         .expect("aigit-test todo still present");
     assert!(
         word["checking"].is_null(),
@@ -470,8 +470,8 @@ fn resend_preserves_junit_failed_files() {
     lab.land_keep_change(&w1, "b/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
 
-    // Clear agent log, then fix ONLY block `b` -> `clear_or_update_tell` resends block `a`
-    // via `dir_failures`, which MUST still attach JUnit `a/spec.rs`!
+    // Clear the log, then fix only b. The mock cannot confirm and must resend a
+    // via the per-failure delivery path, which MUST still attach JUnit `a/spec.rs`!
     fs::write(lab.root.join("agent.log"), "").unwrap();
     lab.land_file(&w1, "b/file.txt", "ok\n");
     assert_eq!(lab.test_run(false)["passed"], false);

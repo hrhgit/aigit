@@ -2,7 +2,7 @@
 //! 定位自己的目录、组织提示和 notes，收到的结论永不参加本机的选块、缓存和二分。
 mod gone;
 use crate::config::Config;
-use crate::deliver::{self, PendingTell};
+use crate::deliver;
 use crate::engine::{RunOpts, RunReport, UnitSummary};
 use crate::git::Repo;
 use crate::round_commit::{self, RoundPlan};
@@ -96,8 +96,8 @@ pub fn configure(repo: &Repo, runner: &str, environment: Option<&str>) -> Result
 fn clear_notifications(repo: &Repo, db: &StateDb) -> Result<()> {
     let mut keys = BTreeSet::new();
     for b in db.list_blocks()? {
-        if let Some(dir) = deliver::told_to(&b) {
-            keys.insert((dir, notify::TELL_KEY.to_string()));
+        if let Some(target) = deliver::target(&b) {
+            keys.insert(target);
         }
     }
     for alarm in db.list_gone_alarms(0)? {
@@ -307,14 +307,7 @@ fn waiting(repo: &Repo, db: &StateDb, main: &str, why: &'static str) -> Result<&
     if db.get_meta("received_status")?.as_deref() != Some(why)
         || db.get_meta("received_for")?.as_deref() != Some(main)
     {
-        for dir in db
-            .list_blocks()?
-            .iter()
-            .filter_map(deliver::told_to)
-            .collect::<BTreeSet<_>>()
-        {
-            notify::mark_checking(repo, &dir);
-        }
+        deliver::mark_checking(repo, db.list_blocks()?.iter());
         db.set_meta("received_status", why)?;
         db.set_meta("received_for", main)?;
     }
@@ -347,7 +340,6 @@ fn plan_result(
         .map(|u| (u.key, u.name))
         .collect();
     let old = db.list_blocks()?;
-    let mut changed: BTreeSet<String> = old.iter().filter_map(deliver::told_to).collect();
     for p in result.problems {
         let Some(name) = units.get(&p.key) else {
             return err("format", "结论引用了未配置的测试块");
@@ -369,16 +361,18 @@ fn plan_result(
             if rec.state != "failing" || !repo.is_ancestor(&culprit, &result.commit)? {
                 return err("format", "归因提交不属于该主干");
             }
-            if let Some((dir, block)) =
-                deliver::stage_failure_delivery(repo, config, &mut rec, &culprit)
-            {
-                changed.insert(dir.clone());
-                plan.new_blocks.entry(dir).or_default().push(block);
-            }
+            deliver::stage_failure_delivery(repo, config, &mut rec, &culprit);
         }
         round_commit::maybe_set_alarm(&mut rec, config.alarm_after);
         plan.upserts.insert(p.key, rec);
     }
+    plan.pending_tells = deliver::plan_failures(
+        old.iter(),
+        plan.upserts.values(),
+        &result.commit,
+        &plan.unverified,
+        |_| true,
+    );
     plan.pruned_keys = old
         .into_iter()
         .map(|b| b.block_key)
@@ -388,16 +382,6 @@ fn plan_result(
         &[],
         &plan.upserts.values().collect::<Vec<_>>(),
     ));
-    for dir in changed {
-        plan.pending_tells.push(PendingTell {
-            new_blocks: plan.new_blocks.remove(&dir).unwrap_or_default(),
-            target_dir: dir,
-            tell_key: notify::TELL_KEY.to_string(),
-            action: "sync".into(),
-            main_commit: result.commit.clone(),
-            payload: None,
-        });
-    }
     Ok(plan)
 }
 

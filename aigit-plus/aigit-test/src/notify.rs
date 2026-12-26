@@ -6,7 +6,10 @@ use crate::state::BlockRecord;
 use aigit_plugin_kit::aigit::{self, TellAction, TellReport, TellReq, TellTarget};
 use aigit_plugin_kit::notes;
 
-pub const TELL_KEY: &str = "aigit-test";
+/// One stable identity per failure, even when several blocks broke in the same landing.
+pub fn failure_key(block_key: &str, culprit: &str) -> String {
+    format!("aigit-test:{block_key}:{culprit}")
+}
 pub const GONE_TELL_PREFIX: &str = "aigit-test-gone";
 const MAX_LISTED_TESTS: usize = 20;
 
@@ -176,6 +179,7 @@ fn dispatch(repo: &Repo, dir: &str, key: &str, action: TellAction<'_>) -> TellRe
 pub fn send_tell(
     repo: &Repo,
     dir: &str,
+    key: &str,
     text: &str,
     paths: &[String],
     main: &str,
@@ -183,7 +187,7 @@ pub fn send_tell(
     let report = dispatch(
         repo,
         dir,
-        TELL_KEY,
+        key,
         TellAction::Say {
             to: aigit_plugin_kit::tell::TellRecipient::Responsible,
             text,
@@ -251,65 +255,18 @@ pub fn clear_key(repo: &Repo, dir: &str, key: &str) {
     let _ = dispatch(repo, dir, key, TellAction::Clear);
 }
 
-/// Clear a previously delivered `aigit-test` message on `dir`.
-pub fn clear_tell(repo: &Repo, dir: &str) {
-    clear_key(repo, dir, TELL_KEY);
-}
-
-/// Clear a previously delivered `aigit-test` message on `dir`, or replace it with
-/// remaining failures (seen on `main`) if other blocks blamed on it are still failing.
-pub fn clear_or_update_tell(
-    repo: &Repo,
-    dir: &str,
-    remaining_texts: &[String],
-    remaining_paths: &[String],
-    main: &str,
-) {
-    if remaining_texts.is_empty() {
-        clear_tell(repo, dir);
-    } else {
-        let joined = remaining_texts.join("\n\n---\n\n");
-        let _ = send_tell(repo, dir, &joined, remaining_paths, main);
-    }
-}
-
-/// Main moved on and is being tested: what was told to `dir` may no longer
-/// hold, so the agent waits for the result (`tell --checking`).
-pub fn mark_checking(repo: &Repo, dir: &str) {
-    let _ = dispatch(repo, dir, TELL_KEY, TellAction::Checking);
-}
-
-/// Clear a pending `--checking` state without asserting that an untested main
-/// commit still fails (fallback when `confirm_tell` on the prior main fails,
-/// e.g. after history rewrite).
-pub fn release_checking(repo: &Repo, dir: &str, texts: &[String], paths: &[String]) {
-    if texts.is_empty() {
-        let _ = dispatch(repo, dir, TELL_KEY, TellAction::Clear);
-    } else {
-        let joined = texts.join("\n\n---\n\n");
-        let _ = dispatch(
-            repo,
-            dir,
-            TELL_KEY,
-            TellAction::Say {
-                to: aigit_plugin_kit::tell::TellRecipient::Responsible,
-                text: &joined,
-                todo: true,
-                paths,
-                version: None,
-                main: None,
-            },
-        );
-    }
+/// Hold the matching problem while its next result is being checked.
+pub fn mark_checking(repo: &Repo, dir: &str, key: &str) {
+    let _ = dispatch(repo, dir, key, TellAction::Checking);
 }
 
 /// The failures told to `dir` still hold on `main` (`tell --main` with no
 /// text: the words stay as they were). Returns `true` when confirmed.
-pub fn confirm_tell(repo: &Repo, dir: &str, main: &str) -> bool {
+pub fn confirm_tell(repo: &Repo, dir: &str, key: &str, main: &str) -> bool {
     let report = dispatch(
         repo,
         dir,
-        TELL_KEY,
+        key,
         TellAction::Confirm {
             version: None,
             main: Some(main),

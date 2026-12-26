@@ -84,7 +84,7 @@ fn bisect_finds_middle_culprit_and_only_runs_broken_block() {
         "bisect must only run broken block a:\n{ran_lines}"
     );
 
-    // Verify `aigit -C <dir> agent tell` was called in w3's dir, with key `aigit-test`,
+    // Verify `aigit -C <dir> agent tell` was called in w3's dir, with the failing block and culprit,
     // `--todo`, `--paths-from -`, changed paths on stdin, and failure output.
     let agent_log = norm_str(&lab.agent_log());
     assert!(
@@ -92,8 +92,9 @@ fn bisect_finds_middle_culprit_and_only_runs_broken_block() {
         "{agent_log}"
     );
     assert!(
-        agent_log
-            .contains("args=tell --key aigit-test --to-responsible --todo --paths-from - --text"),
+        agent_log.contains(&format!(
+            "args=tell --key aigit-test:block:a:{c3} --to-responsible --todo --paths-from - --text"
+        )),
         "{agent_log}"
     );
     assert!(agent_log.contains("stdin=a/file.txt,"), "{agent_log}");
@@ -187,7 +188,12 @@ fn bisect_includes_external_git_commits_on_first_parent_line() {
     assert_eq!(st["failures"][0]["culprit"]["commit"], ext_commit, "{st}");
     assert_eq!(st["failures"][0]["culprit"]["external"], true, "{st}");
     assert_eq!(st["held"][0]["reason"], "external_commit", "{st}");
-    assert_eq!(st["held"][0]["key"], "aigit-test", "{st}");
+    assert_eq!(
+        st["held"][0]["key"],
+        format!("aigit-test:@all:{ext_commit}"),
+        "{st}"
+    );
+    assert_eq!(st["notifications"], serde_json::json!([]));
     assert_eq!(st["held"][0]["todo"], true, "{st}");
     assert_eq!(
         st["held"][0]["paths"],
@@ -278,6 +284,16 @@ fn alarm_after_configured_subsequent_failures_and_clear_on_fix() {
     let alarmed = lab.test_status();
     assert_eq!(alarmed["alarms"].as_array().unwrap().len(), 1, "{alarmed}");
     assert_eq!(alarmed["alarms"][0]["kind"], "failing");
+    assert_eq!(
+        norm_str(alarmed["alarms"][0]["dir"].as_str().unwrap()),
+        norm(&w1)
+    );
+    assert_eq!(
+        alarmed["notifications"][0]["dir"],
+        alarmed["alarms"][0]["dir"]
+    );
+    assert_eq!(alarmed["notifications"][0]["main"], alarmed["last_tested"]);
+    assert_eq!(alarmed["notifications"][0]["culprit_commit"], culprit);
     assert_eq!(alarmed["alarms"][0]["block"], "a");
     assert_eq!(alarmed["alarms"][0]["subsequent_failures"], 2);
     assert!(
@@ -313,11 +329,12 @@ fn alarm_after_configured_subsequent_failures_and_clear_on_fix() {
     );
     assert!(cleared["held"].as_array().unwrap().is_empty(), "{cleared}");
     assert_eq!(cleared["last_passed"], fixed_commit);
+    assert_eq!(cleared["notifications"], serde_json::json!([]));
 
     let log = norm_str(&lab.agent_log());
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-test --clear",
+            "cwd={} args=tell --key aigit-test:block:a:{culprit} --clear",
             norm(&w1)
         )),
         "expected --clear via -C in agent log:\n{log}"
@@ -346,7 +363,12 @@ fn missing_agent_and_gone_dir_keep_message_in_status() {
     assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
     assert_eq!(st["held"][0]["reason"], "no_agent", "{st}");
     assert_eq!(st["held"][0]["commit"], c1, "{st}");
-    assert_eq!(st["held"][0]["key"], "aigit-test", "{st}");
+    assert_eq!(
+        st["held"][0]["key"],
+        format!("aigit-test:@all:{c1}"),
+        "{st}"
+    );
+    assert_eq!(st["notifications"], serde_json::json!([]));
     assert_eq!(st["held"][0]["todo"], true, "{st}");
     assert_eq!(
         st["held"][0]["paths"],

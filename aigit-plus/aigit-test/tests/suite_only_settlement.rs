@@ -157,6 +157,7 @@ fn same_commit_config_change_then_run_all_still_settles_via_worker() {
 #[test]
 fn same_commit_run_all_and_mode_all_preserve_carried_over_failure_notes() {
     let lab = Lab::new("settle-gap2-carry");
+    lab.install_mock_agent();
     config(&lab, "aigit-test.cmd", &counted(&lab, "all", "true"));
     let check_a = "if grep -q bad a/file.txt; then echo afail >&2; exit 1; fi";
     let check_b = "if grep -q bad b/file.txt; then echo bfail >&2; exit 1; fi";
@@ -239,6 +240,11 @@ fn same_commit_run_all_and_mode_all_preserve_carried_over_failure_notes() {
     assert_eq!(failure(&st3, "a").unwrap()["unverified"], true, "{st3}");
     assert_eq!(failure(&st3, "b").unwrap()["unverified"], true, "{st3}");
     assert_eq!(lab.test_cmd(&["_worker"]).code, 0);
+    let settled = lab.test_status();
+    assert_eq!(st3["notifications"], serde_json::json!([]));
+    let sent = settled["notifications"].as_array().unwrap();
+    assert_eq!(sent.len(), 2, "{settled}");
+    assert!(sent.iter().all(|n| n["main"] == c3), "{sent:?}");
     let n3 = note(&lab, &c3);
     assert!(n3.contains("- a：失败"), "{n3}");
     assert!(n3.contains(&format!("culprit: {c2}")), "{n3}");

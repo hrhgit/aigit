@@ -9,12 +9,12 @@ use crate::Result;
 use crate::auto::{META_REFRESHED_AT, META_RUNS_SINCE_REFRESH, RefreshUpdate};
 use crate::case_store::{self, GoneTarget};
 use crate::config::{Config, TestUnit};
-use crate::deliver::{self, PendingBlock, PendingGoneSend, PendingTell};
+use crate::deliver::{self, PendingGoneSend, PendingTell};
 use crate::engine::{RoundBase, UnitSummary};
 use crate::evidence::{self, Evidence};
 use crate::git::{Repo, short_id};
 use crate::gone_store::{self, NewGoneAlarm};
-use crate::notify::{self, TELL_KEY};
+use crate::notify;
 use crate::readset::{self, Touched};
 use crate::regression::{self, GoneDelivery, PassingReportPlan};
 use crate::state::{self, BlockRecord, StateDb};
@@ -40,8 +40,6 @@ pub(crate) struct RoundPlan {
     pub upserts: BTreeMap<String, BlockRecord>,
     pub read_updates: Vec<ReadUpdate>,
     pub passing_reports: Vec<PassingReportPlan>,
-    pub changed_dirs: BTreeSet<String>,
-    pub new_blocks: BTreeMap<String, Vec<PendingBlock>>,
     pub pending_tells: Vec<PendingTell>,
     pub full_cmd_passed: bool,
     /// Definitions of the units concluded this round (`unit_defs`).
@@ -62,20 +60,19 @@ pub(crate) struct RoundPlan {
     pub refresh_update: RefreshUpdate,
 }
 
-/// Build the passing `BlockRecord` without touching SQLite; returns previous `told_to`.
+/// Build the passing `BlockRecord` without touching SQLite.
 pub(crate) fn mark_passed_record(
     rec: BlockRecord,
     commit: &str,
     report_error_update: Option<Option<String>>,
-) -> (BlockRecord, Option<String>) {
-    let was_told = deliver::told_to(&rec);
+) -> BlockRecord {
     let mut fresh = rec.restart("ok");
     fresh.last_passed_commit = Some(commit.to_string());
     fresh.last_tested_commit = Some(commit.to_string());
     if let Some(err) = report_error_update {
         fresh.set_report_error(err);
     }
-    (fresh, was_told)
+    fresh
 }
 
 pub(crate) fn maybe_set_alarm(rec: &mut BlockRecord, alarm_after: u32) {
@@ -102,15 +99,9 @@ pub(crate) fn finalize_round(
     ev: &Evidence,
     base: &RoundBase,
     units: &[TestUnit],
-    told: &BTreeSet<String>,
     round: &mut RoundPlan,
 ) {
     round.pruned_keys = base.pruned_keys.iter().cloned().collect();
-    for key in &base.pruned_keys {
-        if let Some(b) = base.existing.get(key) {
-            round.changed_dirs.extend(deliver::told_to(b));
-        }
-    }
     update_unrun_failing_blocks(repo, config, base, units, round);
 
     let final_blocks = collect_final_blocks(base, &round.upserts);
@@ -145,9 +136,11 @@ pub(crate) fn finalize_round(
             round.unverified.insert(b.block_key.clone());
         }
     }
-    let (unverified, problems): (Vec<&BlockRecord>, Vec<&BlockRecord>) = failing
-        .into_iter()
-        .partition(|b| round.unverified.contains(&b.block_key));
+    let problems: Vec<_> = failing
+        .iter()
+        .copied()
+        .filter(|b| !round.unverified.contains(&b.block_key))
+        .collect();
     // Unverified failures (recheck timed out, or named failures skipped by a
     // suite-only round) and `--all` over an unsettled `part` main never write
     // `tests: pass` or advance `last_passed`; a passing/timed-out suite-only
@@ -166,13 +159,15 @@ pub(crate) fn finalize_round(
     let write_note =
         !inconclusive || (!problems.is_empty() && (!base.suite_only || confirmed_by_suite));
     round.note_text = write_note.then(|| notify::build_note(&round.summaries, &problems));
-    round.pending_tells = stage_pending_tells(
-        base,
-        told,
-        &problems,
-        &unverified,
-        &round.changed_dirs,
-        &mut round.new_blocks,
+    round.pending_tells = deliver::plan_failures(
+        base.existing.values(),
+        failing,
+        &base.main,
+        &round.unverified,
+        |b| {
+            base.is_new_commit
+                || (!round.unverified.contains(&b.block_key) && !ev.block_stands_on(b, &base.main))
+        },
     );
 }
 
@@ -190,43 +185,6 @@ fn collect_final_blocks<'a>(
     final_blocks
         .sort_by(|a, b| (&a.display_name, &a.block_key).cmp(&(&b.display_name, &b.block_key)));
     final_blocks
-}
-
-/// Build durable `--confirm` / `--sync` agent tells for this round.
-/// A directory told only about unverified failures is confirmed where they were seen.
-fn stage_pending_tells(
-    base: &RoundBase,
-    told: &BTreeSet<String>,
-    problems: &[&BlockRecord],
-    unverified: &[&BlockRecord],
-    changed_dirs: &BTreeSet<String>,
-    new_blocks: &mut BTreeMap<String, Vec<PendingBlock>>,
-) -> Vec<PendingTell> {
-    let verified: BTreeSet<String> = problems
-        .iter()
-        .filter_map(|b| deliver::told_to(b))
-        .collect();
-    let anchors: BTreeMap<String, String> = unverified
-        .iter()
-        .filter_map(|b| Some((deliver::told_to(b)?, b.last_tested_commit.clone()?)))
-        .collect();
-    let mut pending = Vec::new();
-    for dir in told.union(changed_dirs) {
-        let sync = changed_dirs.contains(dir) || new_blocks.contains_key(dir);
-        let dir_blocks = new_blocks.remove(dir).unwrap_or_default();
-        let anchor = anchors
-            .get(dir)
-            .filter(|_| !sync && !verified.contains(dir));
-        pending.push(PendingTell {
-            target_dir: dir.clone(),
-            tell_key: TELL_KEY.to_string(),
-            action: if sync { "sync" } else { "confirm" }.to_string(),
-            main_commit: anchor.map_or(&base.main, |c| c).clone(),
-            new_blocks: dir_blocks,
-            payload: None,
-        });
-    }
-    pending
 }
 
 /// Failing blocks this round did not run: their inputs did not change, so
@@ -255,12 +213,7 @@ fn update_unrun_failing_blocks(
         if deliver::is_retryable_held(&rec)
             && let Some(culprit) = rec.culprit_commit.clone()
         {
-            if let Some((target, nb)) =
-                deliver::stage_failure_delivery(repo, config, &mut rec, &culprit)
-            {
-                round.changed_dirs.insert(target.clone());
-                round.new_blocks.entry(target).or_default().push(nb);
-            }
+            deliver::stage_failure_delivery(repo, config, &mut rec, &culprit);
             dirty = true;
         }
         if dirty {

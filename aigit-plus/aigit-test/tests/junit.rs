@@ -97,7 +97,9 @@ fn test_pass_to_fail_lists_failed_tests_in_please_fix() {
     let log = norm_str(&lab.agent_log());
     assert!(log.contains(&format!("cwd={}", norm(&w1))), "{log}");
     assert!(
-        log.contains("--key aigit-test --to-responsible --todo"),
+        log.contains(&format!(
+            "--key aigit-test:block:a:{culprit} --to-responsible --todo"
+        )),
         "{log}"
     );
     assert!(log.contains("math::test_sub"), "{log}");
