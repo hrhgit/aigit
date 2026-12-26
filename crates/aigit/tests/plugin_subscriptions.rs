@@ -202,7 +202,7 @@ fn bare_repo_status_shows_center_and_null_workdir() {
     );
     lab.plugin(
         "srv",
-        r#"[ "$1" = status ] && echo '{"alarms":[{"text":"disk full"}]}' || exit 0"#,
+        r#"[ "$1" = status ] && echo '{"alarms":[{"text":"disk full"},{"text":"watch directory","dir":"/home/w1"}]}' || exit 0"#,
     );
     assert_eq!(
         lab.run(
@@ -240,6 +240,8 @@ fn bare_repo_status_shows_center_and_null_workdir() {
     lab.wait_idle_at(&bare.join("aigit"));
     assert!(text.contains("裸仓库中心"), "{text}");
     assert!(text.contains("disk full"), "{text}");
+    assert!(text.contains("watch directory"), "{text}");
+    assert!(!text.contains("其他目录"), "{text}");
     assert!(
         !text.contains("这个目录没有进行中的改动"),
         "bare status text must not show workdir section: {text}"

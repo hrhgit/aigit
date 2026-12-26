@@ -95,8 +95,11 @@ pub(crate) enum Cmd {
         #[arg(long)]
         no_plugins: bool,
         /// 列出全部被撤回的落地（默认只列最近 20 次，且之后已有新落地的旧撤回会收成一行）
-        #[arg(long, visible_alias = "all")]
+        #[arg(long)]
         all_reverted: bool,
+        /// 展开所有目录的警报、主干失败说明和全部撤回记录
+        #[arg(long)]
+        all: bool,
     },
     /// 从现在起算另一个改动
     New { title: Option<String> },

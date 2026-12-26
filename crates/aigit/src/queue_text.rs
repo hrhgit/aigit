@@ -5,6 +5,7 @@ use crate::text::{entry_line, s, short};
 use crate::workdir::items;
 use aigit_core::error::Error;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// How many alarms of one plugin `aigit status` lists; it counts the rest.
@@ -156,14 +157,21 @@ fn queue_alarm_line(a: &Value) -> String {
     format!("  队列：{what}排了 {waited}，{at}")
 }
 
-/// The alarms `aigit status` says, queue, main-branch mirror (formatted via
-/// `text::mirror_line` by the caller), and plugins alike: one line each.
-/// Plugins that could not be asked follow.
-pub(crate) fn alarm_lines(r: &Value, mirror_alarm: Option<String>) -> Vec<String> {
-    let mut alarms: Vec<String> = items(&r["queue_alarms"]).map(queue_alarm_line).collect();
+pub(crate) struct AlarmLines {
+    pub local: Vec<String>,
+    pub center: Vec<String>,
+}
+
+/// Split the human view only. A plugin can report both local issues and
+/// repository-wide issues, so apply the existing display limit separately.
+pub(crate) fn alarm_lines(r: &Value, mirror_alarm: Option<String>, all: bool) -> AlarmLines {
+    let mut local = vec![];
+    let mut center: Vec<String> = items(&r["queue_alarms"]).map(queue_alarm_line).collect();
     if let Some(line) = mirror_alarm {
-        alarms.push(format!("  主干分支：{line}"));
+        center.push(format!("  主干分支：{line}"));
     }
+    let owners = directories(r);
+    let mut elsewhere = 0;
     let mut failed = vec![];
     for p in items(&r["plugins"]) {
         let name = s(&p["name"]);
@@ -174,89 +182,98 @@ pub(crate) fn alarm_lines(r: &Value, mirror_alarm: Option<String>) -> Vec<String
             ));
             continue;
         }
-        let mut said: Vec<&Value> = items(&p["alarms"]).collect();
-        let count = (p["alarm_count"].as_u64().unwrap_or(0) as usize).max(said.len());
-        let whose = Whose::of(&r["workdir"], &said);
-        // This directory's first, so the few shown are the ones about it.
-        said.sort_by_key(|a| !whose.here(a));
-        for a in said.iter().take(SHOWN) {
-            let text = s(&a["text"]).lines().next().unwrap_or("");
-            let text = match text.is_empty() {
-                true => s(&a["kind"]),
-                false => text,
+        let mut local_count = 0;
+        let mut center_count = 0;
+        for a in items(&p["alarms"]) {
+            let (list, count, prefix) = match owners.get(s(&a["dir"])) {
+                Some(Directory::Here) => (&mut local, &mut local_count, "本目录："),
+                Some(Directory::Other(_)) if !all => {
+                    elsewhere += 1;
+                    continue;
+                }
+                Some(Directory::Other(label)) => (&mut center, &mut center_count, label.as_str()),
+                None => (&mut center, &mut center_count, ""),
             };
-            alarms.push(format!("  aigit-{name}：{}", whose.label(a, text)));
+            *count += 1;
+            if all || *count <= SHOWN {
+                let first = s(&a["text"]).lines().next().unwrap_or("");
+                let text = if first.is_empty() {
+                    s(&a["kind"])
+                } else {
+                    first
+                };
+                list.push(format!("  aigit-{name}：{prefix}{text}"));
+            }
         }
-        let shown = said.len().min(SHOWN);
-        if count > shown {
-            let more = count - shown;
-            alarms.push(format!(
-                "  aigit-{name}：还有 {more} 条（aigit {name} status）"
-            ));
+        if !all {
+            for (lines, count) in [(&mut local, local_count), (&mut center, center_count)] {
+                if count > SHOWN {
+                    let more = count - SHOWN;
+                    lines.push(format!(
+                        "  aigit-{name}：还有 {more} 条（aigit {name} status）"
+                    ));
+                }
+            }
         }
     }
-    let mut out = vec![];
-    if !alarms.is_empty() {
-        out.push("警报：".to_string());
-        out.extend(alarms);
+    if !local.is_empty() {
+        local.insert(0, "本目录警报：".to_string());
     }
-    out.extend(failed);
+    if !center.is_empty() {
+        center.insert(0, "警报：".to_string());
+    }
+    center.extend(failed);
     for w in items(&r["plugin_path_warnings"]) {
         if let Some(msg) = w["message"].as_str().filter(|m| !m.is_empty()) {
-            out.push(msg.to_string());
+            center.push(msg.to_string());
         }
     }
-    out
+    if elsewhere > 0 {
+        center.push(format!(
+            "其他目录有 {elsewhere} 条警报，运行 aigit status --all 查看全部。"
+        ));
+    }
+    AlarmLines { local, center }
 }
 
-/// Which directory a plugin's alarm is about (its `dir`, a path; none: the
-/// repository's as a whole): this one, or another one named by the last part
-/// of its path (the whole path where two share that).
-struct Whose {
-    here: Option<PathBuf>,
-    dirs: Vec<String>,
+enum Directory {
+    Here,
+    Other(String),
 }
 
-impl Whose {
-    fn of(workdir: &Value, alarms: &[&Value]) -> Whose {
-        let here = workdir.as_str().map(same_form);
-        let dirs = alarms
-            .iter()
-            .filter_map(|a| a["dir"].as_str().map(str::to_string))
-            .collect();
-        Whose { here, dirs }
+/// Normalize once per distinct directory. Disambiguate duplicate names even
+/// when the alarms are from different plugins or refer to the current root.
+fn directories(r: &Value) -> HashMap<&str, Directory> {
+    let mut dirs: HashSet<_> = items(&r["plugins"])
+        .flat_map(|p| items(&p["alarms"]))
+        .filter_map(|a| a["dir"].as_str().filter(|d| !d.is_empty()))
+        .collect();
+    if dirs.is_empty() {
+        return HashMap::new();
     }
-
-    fn here(&self, a: &Value) -> bool {
-        let dir = a["dir"].as_str().map(same_form);
-        dir.is_some() && dir == self.here
+    let here = r["workdir"].as_str().map(|root| {
+        dirs.insert(root);
+        same_form(root)
+    });
+    let mut names = HashMap::new();
+    for &dir in &dirs {
+        *names.entry(Path::new(dir).file_name()).or_insert(0) += 1;
     }
-
-    fn label(&self, a: &Value, text: &str) -> String {
-        let Some(dir) = a["dir"].as_str() else {
-            return text.to_string();
-        };
-        if self.here(a) {
-            return format!("本目录：{text}");
-        }
-        let base = |d: &str| {
-            Path::new(d)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        };
-        let name = match base(dir) {
-            Some(b)
-                if self
-                    .dirs
-                    .iter()
-                    .all(|d| d == dir || base(d).as_deref() != Some(b.as_str())) =>
-            {
-                b
-            }
-            _ => dir.to_string(),
-        };
-        format!("目录 {name}：{text}")
-    }
+    dirs.into_iter()
+        .map(|dir| {
+            let owner = if here.as_ref().is_some_and(|path| *path == same_form(dir)) {
+                Directory::Here
+            } else {
+                let base = Path::new(dir).file_name();
+                let label = base
+                    .filter(|_| names[&base] == 1)
+                    .and_then(|p| p.to_str())
+                    .unwrap_or(dir);
+                Directory::Other(format!("目录 {label}："))
+            };
+            (dir, owner)
+        })
+        .collect()
 }
 
 /// A path written the one way, so two ways of writing it compare equal.
@@ -281,9 +298,8 @@ mod tests {
         let alarms: Vec<Value> = (1..=5)
             .map(|i| json!({"kind": "k", "text": format!("第 {i} 条\n细节")}))
             .collect();
-        let r =
-            json!({"plugins": [{"name": "agent", "ok": true, "alarm_count": 5, "alarms": alarms}]});
-        let lines = alarm_lines(&r, None);
+        let r = json!({"workdir": "/no/such/w1", "plugins": [{"name": "agent", "ok": true, "alarm_count": 5, "alarms": alarms}]});
+        let lines = alarm_lines(&r, None, false).center;
         assert_eq!(lines[0], "警报：");
         assert_eq!(lines[1], "  aigit-agent：第 1 条");
         assert_eq!(lines[3], "  aigit-agent：第 3 条");
@@ -301,11 +317,21 @@ mod tests {
             {"kind": "k", "text": "这里的", "dir": "/no/such/repo/w1"},
             {"kind": "k", "text": "整个仓库的"},
         ]}]});
-        let lines = alarm_lines(&r, None);
-        assert_eq!(lines[1], "  aigit-agent：本目录：这里的");
-        assert_eq!(lines[2], "  aigit-agent：目录 /no/such/repo/w2：别处的");
-        assert_eq!(lines[3], "  aigit-agent：目录 w3：说过了");
-        assert_eq!(lines[4], "  aigit-agent：还有 2 条（aigit agent status）");
+        let brief = alarm_lines(&r, None, false);
+        assert_eq!(brief.local[1], "  aigit-agent：本目录：这里的");
+        assert_eq!(brief.center[1], "  aigit-agent：整个仓库的");
+        assert_eq!(
+            brief.center[2],
+            "其他目录有 3 条警报，运行 aigit status --all 查看全部。"
+        );
+        assert_eq!(brief.center.len(), 3);
+        let full = alarm_lines(&r, None, true);
+        assert_eq!(full.local, brief.local);
+        let lines = full.center;
+        assert_eq!(lines[1], "  aigit-agent：目录 /no/such/repo/w2：别处的");
+        assert_eq!(lines[2], "  aigit-agent：目录 w3：说过了");
+        assert_eq!(lines[3], "  aigit-agent：目录 /no/such/other/w2：同名");
+        assert_eq!(lines[4], "  aigit-agent：整个仓库的");
     }
 
     #[test]

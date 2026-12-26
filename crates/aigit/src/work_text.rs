@@ -1,6 +1,6 @@
 //! Human-readable formatting for work-directory and bare-center status outputs
 //! (`aigit status`, `aigit sync`, `aigit publish`, `aigit merge`).
-use crate::notes::main_note_lines;
+use crate::notes::{main_note_lines, notified_dirs};
 use crate::text::{
     conflict_lines, conflict_paths, entry_line, event_line, has_main_conflict, lines_or,
     main_checkout_has_conflict, mirror_line, paths, s, short,
@@ -226,7 +226,8 @@ fn bare_center_text(r: &Value) -> String {
     let mut lines = vec![format!("主干 {}（裸仓库中心）", short(&r["main"]))];
     let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
     lines.extend(inline_mirror);
-    lines.extend(main_note_lines(&r["main_note"]));
+    lines.extend(main_note_lines(&r["main_note"], true));
+    lines.extend(notified_dirs(r));
     let entries: Vec<String> = items(&r["queue"]).map(entry_line).collect();
     if entries.is_empty() {
         lines.push("队列是空的。".to_string());
@@ -235,7 +236,7 @@ fn bare_center_text(r: &Value) -> String {
         lines.extend(entries.into_iter().map(|l| format!("  {l}")));
     }
     if has_alarm_section {
-        lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
+        lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm, true).center);
     }
     lines.join("\n")
 }
@@ -245,6 +246,7 @@ pub(crate) struct StatusHints<'a> {
     pub uncommitted: UncommittedHint,
     pub unresolved_on_disk: Option<&'a [String]>,
     pub all_reverted: bool,
+    pub all: bool,
 }
 
 pub(crate) fn work_text(r: &Value) -> String {
@@ -254,6 +256,7 @@ pub(crate) fn work_text(r: &Value) -> String {
         uncommitted: UncommittedHint::Skipped,
         unresolved_on_disk: None,
         all_reverted: false,
+        all: false,
     };
     text_of(r, false, &hints)
 }
@@ -277,12 +280,13 @@ fn text_of(r: &Value, with_reverted: bool, hints: &StatusHints<'_>) -> String {
         r,
         hints.peers,
         hints.unresolved_on_disk,
+        hints.all,
     ));
     lines.join("\n")
 }
 
 pub(super) fn work_details(r: &Value) -> Vec<String> {
-    work_details_with_hints(r, &HashMap::new(), None)
+    work_details_with_hints(r, &HashMap::new(), None, false)
 }
 
 fn covered_main_conflict_paths(r: &Value) -> HashSet<&str> {
@@ -363,6 +367,7 @@ fn work_details_with_hints(
     r: &Value,
     peers: &HashMap<String, PeerHint>,
     unresolved_on_disk: Option<&[String]>,
+    all: bool,
 ) -> Vec<String> {
     let st = &r["status"];
     let mut lines = sync_state_lines(r, unresolved_on_disk);
@@ -378,7 +383,6 @@ fn work_details_with_hints(
         };
         lines.push(line);
     }
-    lines.extend(main_note_lines(&r["main_note"]));
     let shown_main = covered_main_conflict_paths(r);
     let filtered_conflicts = Value::Array(
         items(&st["conflicts"])
@@ -418,7 +422,11 @@ fn work_details_with_hints(
     }
     lines.extend(work_events_lines(r));
     if has_alarm_section {
-        lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
+        let alarms = crate::queue_text::alarm_lines(r, mirror_alarm, all);
+        lines.extend(alarms.local);
+        lines.extend(main_note_lines(&r["main_note"], all));
+        lines.extend(notified_dirs(r));
+        lines.extend(alarms.center);
     }
     lines
 }

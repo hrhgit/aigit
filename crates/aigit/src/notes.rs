@@ -257,7 +257,12 @@ enum NoteGroup<'a> {
     },
 }
 
-fn latest_note_lines(latest: &[Value], fallback_commit: &str, fallback_behind: u64) -> Vec<String> {
+fn latest_note_lines(
+    latest: &[Value],
+    fallback_commit: &str,
+    fallback_behind: u64,
+    details: bool,
+) -> Vec<String> {
     let mut groups: Vec<NoteGroup<'_>> = vec![];
     for item in latest {
         let Some(full) = item["text"].as_str() else {
@@ -276,7 +281,7 @@ fn latest_note_lines(latest: &[Value], fallback_commit: &str, fallback_behind: u
             None => fallback_commit.to_string(),
         };
         let tests_tag = behind > 0 && is_tests_source(item, first);
-        let body = if outcome == Some("fail") {
+        let body = if details && outcome == Some("fail") {
             fail_body_lines(full, &commit)
         } else {
             vec![]
@@ -331,11 +336,11 @@ fn latest_note_lines(latest: &[Value], fallback_commit: &str, fallback_behind: u
     out
 }
 
-/// Format `main_note` for `aigit status`: every `fail` note brings out the
+/// With --all and in bare centers every failed note brings out the
 /// first paragraph of its body (capped at `MAX_FAIL_BODY_LINES` lines with an
 /// overflow pointer to `git notes --ref aigit show <commit>`), while all other
 /// outcomes stay single-line.
-pub(crate) fn main_note_lines(note: &Value) -> Vec<String> {
+pub(crate) fn main_note_lines(note: &Value, details: bool) -> Vec<String> {
     let Some(text) = note["text"].as_str() else {
         return note["error"]
             .as_str()
@@ -345,7 +350,7 @@ pub(crate) fn main_note_lines(note: &Value) -> Vec<String> {
     let fallback_commit = crate::text::short(&note["commit"]);
     let fallback_behind = note["behind"].as_u64().unwrap_or(0);
     if let Some(latest) = note["latest"].as_array().filter(|a| !a.is_empty()) {
-        return latest_note_lines(latest, &fallback_commit, fallback_behind);
+        return latest_note_lines(latest, &fallback_commit, fallback_behind, details);
     }
     let first = text.lines().next().unwrap_or("");
     let (source, outcome) = source_and_outcome(first);
@@ -359,10 +364,49 @@ pub(crate) fn main_note_lines(note: &Value) -> Vec<String> {
         &fallback_commit,
         first,
     )];
-    if outcome == Some("fail") {
+    if details && outcome == Some("fail") {
         out.extend(fail_body_lines(text, &fallback_commit));
     }
     out
+}
+
+/// Join only structured test records. The note can mention several culprit
+/// commits, only some of which have a confirmed delivery for this main.
+pub(crate) fn notified_dirs(r: &Value) -> Vec<String> {
+    use crate::workdir::items;
+    use std::collections::BTreeMap;
+    let Some(note) = items(&r["main_note"]["latest"]).find(|item| {
+        item["source"] == "tests"
+            && item["outcome"] == "fail"
+            && item["behind"] == 0
+            && item["commit"] == r["main"]
+            && item["commit"].is_string()
+    }) else {
+        return vec![];
+    };
+    let culprits: HashSet<&str> = crate::text::s(&note["text"])
+        .lines()
+        .filter_map(|line| line.strip_prefix("culprit: "))
+        .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    let mut sent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for receipt in items(&r["plugins"])
+        .filter(|p| p["name"] == "test" && p["ok"] == true)
+        .flat_map(|p| items(&p["notifications"]))
+    {
+        let field = |key: &str| crate::text::s(&receipt[key]);
+        if receipt["main"] == r["main"]
+            && culprits.contains(field("culprit_commit"))
+            && !field("key").is_empty()
+            && !field("dir").is_empty()
+            && !field("block").is_empty()
+        {
+            sent.entry(field("dir")).or_default().push(field("block"));
+        }
+    }
+    sent.into_iter()
+        .map(|(dir, blocks)| format!("  已通知负责目录 {dir}（测试块 {}）", blocks.join("、")))
+        .collect()
 }
 
 #[cfg(test)]
@@ -464,7 +508,7 @@ mod tests {
 
     #[test]
     fn main_note_lines_shows_fail_first_paragraph_and_keeps_others_single_line() {
-        use super::main_note_lines;
+        let main_note_lines = |note: &serde_json::Value| super::main_note_lines(note, true);
         use serde_json::json;
 
         let older_tests_fail = json!({

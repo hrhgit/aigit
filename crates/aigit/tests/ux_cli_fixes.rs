@@ -21,7 +21,7 @@ fn append_note(lab: &Lab, commit: &str, msg: &str) {
     );
 }
 
-// Item 1 (4.1): `main_note` with `outcome == fail` shows first paragraph of body
+// Item 1 (4.1): `status --all` `main_note` with `outcome == fail` shows first paragraph of body
 // (up to 5 lines + overflow pointer to `git notes --ref aigit show <commit>`),
 // uniformly for all sources; non-fail notes stay single-line.
 #[test]
@@ -44,7 +44,17 @@ fn item1_main_note_fail_shows_first_paragraph_and_overflow() {
     );
     append_note(&lab, &tip, "bench: ok\n- 12ms detail hidden");
 
-    let text = lab.text(&w1, &["status", "--no-plugins"]);
+    let brief = lab.text(&w1, &["status", "--no-plugins"]);
+    assert!(
+        brief.contains("tests: fail") && brief.contains("lint: fail"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("culprit:") && !brief.contains("- err 1"),
+        "{brief}"
+    );
+    assert!(!brief.contains("已通知"), "{brief}");
+    let text = lab.text(&w1, &["status", "--no-plugins", "--all"]);
     assert!(
         text.contains(&format!("主干 {short} 上有说明：tests: fail")),
         "{text}"

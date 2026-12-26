@@ -211,7 +211,7 @@ fn parse_json(name: &str, raw: &str) -> Value {
         (Ok(a), Ok(h)) => (a, h),
         (Err(why), _) | (_, Err(why)) => return fail_entry(name, why),
     };
-    json!({
+    let mut result = json!({
         "name": name,
         "ok": true,
         "error": Value::Null,
@@ -219,7 +219,11 @@ fn parse_json(name: &str, raw: &str) -> Value {
         "alarms": alarms,
         "held_count": held.len(),
         "held": held,
-    })
+    });
+    if val["notifications"].is_array() {
+        result["notifications"] = val["notifications"].clone();
+    }
+    result
 }
 
 fn fail_entry(name: &str, error: String) -> Value {

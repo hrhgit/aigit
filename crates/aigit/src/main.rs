@@ -287,7 +287,9 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         Cmd::Status {
             no_plugins,
             all_reverted,
+            all,
         } => {
+            let all_reverted = all || all_reverted;
             let center = session.open(PrepareMode::Readonly)?;
             let r = workdir::status_command(center, &dir, no_plugins, all_reverted)?;
             let text = if cli.json {
@@ -301,6 +303,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                     uncommitted,
                     unresolved_on_disk: unresolved_on_disk.as_deref(),
                     all_reverted,
+                    all,
                 };
                 work_text::status_text_with_hints(&r, &hints)
             };
