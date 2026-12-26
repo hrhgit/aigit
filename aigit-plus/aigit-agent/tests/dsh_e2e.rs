@@ -57,10 +57,14 @@ impl DshSandbox {
             .env("TMPDIR", &tmp);
     }
 
-    fn run_dsh(&self, args: &[&str]) -> Output {
+    fn dsh_output(&self, args: &[&str]) -> Output {
         let mut cmd = Command::new("dsh");
         self.apply_isolated_env(&mut cmd);
-        let out = cmd.args(args).output().expect("run dsh");
+        cmd.args(args).output().expect("run dsh")
+    }
+
+    fn run_dsh(&self, args: &[&str]) -> Output {
+        let out = self.dsh_output(args);
         assert!(
             out.status.success(),
             "dsh {args:?} failed:\nstdout: {}\nstderr: {}",
@@ -68,6 +72,33 @@ impl DshSandbox {
             String::from_utf8_lossy(&out.stderr)
         );
         out
+    }
+
+    fn dump_schema_metadata(&self) -> Value {
+        let out = self.dsh_output(&["--profile", "headless", "--dump-config-schema"]);
+        let schema: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+            panic!(
+                "dsh schema was not JSON ({error}, {}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        let metadata = &schema["x-cordis"];
+        let diagnostics = metadata["diagnostics"]
+            .as_array()
+            .expect("schema diagnostics");
+        // DSH can return an incomplete schema when a default-profile transform
+        // cannot be projected. The plugin must not introduce new diagnostics.
+        assert!(
+            (out.status.success() && metadata["complete"] == true)
+                || (out.status.code() == Some(1)
+                    && metadata["complete"] == false
+                    && !diagnostics.is_empty()
+                    && diagnostics.iter().all(|item| item["level"] == "warning")),
+            "dsh schema failed ({}): {metadata}",
+            out.status
+        );
+        metadata.clone()
     }
 }
 
@@ -351,6 +382,7 @@ fn verify_dsh_plugin_package_offline_with_temp_home() {
     let sandbox = DshSandbox::new("dsh-cli-verify");
     let pkg_dir = package_dir();
     let pkg_str = pkg_dir.to_str().unwrap();
+    let baseline_schema = sandbox.dump_schema_metadata();
 
     sandbox.run_dsh(&["plugin", "--profile", "headless", "add", pkg_str]);
     let profile_manifest_path = sandbox
@@ -367,11 +399,11 @@ fn verify_dsh_plugin_package_offline_with_temp_home() {
     let dump_yaml = String::from_utf8_lossy(&dump_out.stdout);
     assert!(dump_yaml.contains("aigit-agent") && dump_yaml.contains("id: aigit-agent"));
 
-    let schema_out = sandbox.run_dsh(&["--profile", "headless", "--dump-config-schema"]);
-    let schema_json: Value = serde_json::from_slice(&schema_out.stdout).unwrap();
-    assert_eq!(schema_json["x-cordis"]["complete"], json!(true));
+    let schema = sandbox.dump_schema_metadata();
+    assert_eq!(schema["complete"], baseline_schema["complete"]);
+    assert_eq!(schema["diagnostics"], baseline_schema["diagnostics"]);
     assert!(
-        schema_json["x-cordis"]["entries"]
+        schema["entries"]
             .as_array()
             .unwrap()
             .iter()
