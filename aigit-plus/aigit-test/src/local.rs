@@ -1,0 +1,169 @@
+//! Foreground tests of the current worktree. Only completed runs publish a
+//! worktree-specific receipt for aigit-agent, separate from trunk results.
+
+mod selection;
+mod workspace;
+
+use crate::config::{Config, TestUnit};
+use crate::git::{Repo, short_id};
+use crate::{Result, owned, platform};
+use aigit_plugin_kit::{fsutil, testing};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Serialize)]
+pub struct Report {
+    ok: bool,
+    plan: bool,
+    workdir: PathBuf,
+    base: String,
+    landing: Option<String>,
+    paths: Vec<String>,
+    reason: Option<Reason>,
+    units: Vec<Unit>,
+    executed: bool,
+    passed: Option<bool>,
+    run_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Unit {
+    block: String,
+    cmd: String,
+    passed: Option<bool>,
+    exit_code: Option<i32>,
+}
+
+impl From<TestUnit> for Unit {
+    fn from(value: TestUnit) -> Self {
+        Self {
+            block: value.name,
+            cmd: value.cmd,
+            passed: None,
+            exit_code: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    NoChanges,
+    NoBlocks,
+    Global,
+    InsufficientDependencies,
+    UnknownDependency,
+    Unmatched,
+    Ignored,
+    AllBlocks,
+    FullSuite,
+}
+
+impl Reason {
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::NoChanges => "本目录没有改动和可供复测的自身落地",
+            Self::NoBlocks => "仓库未配置测试块",
+            Self::Global => "改动涉及全局文件",
+            Self::InsufficientDependencies => "自动分块缺少当前定义的依赖记录",
+            Self::UnknownDependency => "依赖图无法确认改动范围",
+            Self::Unmatched => "存在未归入测试块的文件",
+            Self::Ignored => "改动全部命中忽略规则",
+            Self::AllBlocks => "改动涉及全部测试块",
+            Self::FullSuite => "选中的命令与整套测试命令相同",
+        }
+    }
+}
+
+impl Report {
+    pub fn text(&self) -> String {
+        let mut lines = vec![format!("本目录基线 {}", short_id(&self.base))];
+        if let Some(commit) = &self.landing {
+            lines.push(format!("复测最近的自身落地 {}", short_id(commit)));
+        }
+        lines.extend(self.paths.iter().map(|path| format!("  {path}")));
+        if let Some(reason) = self.reason {
+            lines.push(format!(
+                "无法缩小测试范围，未执行测试。{}",
+                reason.explanation()
+            ));
+        }
+        for unit in &self.units {
+            let state = match unit.passed {
+                None => "计划",
+                Some(true) => "通过",
+                Some(false) => "失败",
+            };
+            lines.push(format!("{state} {}  {}", unit.block, unit.cmd));
+        }
+        lines.join("\n")
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self.passed {
+            None if self.plan => 0,
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 2,
+        }
+    }
+}
+
+pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
+    let repo = Repo::discover(start)?;
+    let config = Config::load(&repo)?;
+    let view = workspace::Changes::load(&repo, start)?;
+    let (units, reason) = match selection::choose(&repo, &config, &view)? {
+        Ok(selected) => (selected.into_iter().map(Unit::from).collect(), None),
+        Err(reason) => (vec![], Some(reason)),
+    };
+    let mut report = Report {
+        ok: true,
+        plan,
+        workdir: view.root,
+        base: view.base,
+        landing: view.landing,
+        paths: view.paths,
+        reason,
+        units,
+        executed: false,
+        passed: None,
+        run_id: None,
+    };
+    if plan || report.units.is_empty() {
+        return Ok(report);
+    }
+    for unit in &mut report.units {
+        let mut cmd = platform::prepare(platform::shell_command(&unit.cmd))?;
+        cmd.current_dir(&report.workdir)
+            .env("AIGIT_TEST_JOBS", config.jobs.to_string())
+            .env("AIGIT_TEST_BLOCK", &unit.block);
+        testing::isolate_test_env(&mut cmd);
+        if json {
+            cmd.stdout(std::io::stderr());
+        }
+        let code = match owned::run(cmd, None, None, |_| Ok(()))? {
+            owned::End::Exited(status) => platform::exit_code(status),
+            owned::End::Interrupted(signal) => {
+                return crate::err("interrupted", format!("测试收到中断信号 {signal}"));
+            }
+            owned::End::Timeout => unreachable!("local commands have no deadline"),
+        };
+        unit.passed = Some(code == 0);
+        unit.exit_code = Some(code);
+    }
+    report.executed = true;
+    report.passed = Some(report.units.iter().all(|unit| unit.passed == Some(true)));
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    report.run_id = Some(format!("{}-{}", std::process::id(), at.as_nanos()));
+    fsutil::write_private_atomic(
+        &view.git_dir.join("aigit-test-local.json"),
+        &serde_json::to_vec(&report)?,
+        false,
+        false,
+    )?;
+    Ok(report)
+}

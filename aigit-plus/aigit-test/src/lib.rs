@@ -16,6 +16,7 @@ pub mod glob;
 pub mod gone_store;
 pub mod hash;
 pub mod junit;
+pub mod local;
 pub mod merge;
 pub mod notify;
 pub mod owned;

@@ -50,6 +50,12 @@ enum Cmd {
     Uninstall,
     /// 查看测试状态、待测落地、已知失败和警报
     Status,
+    /// 按本工作目录的修改运行受影响的测试块，无法缩小时说明原因
+    Local {
+        /// 只列出改动路径和将运行的命令
+        #[arg(long)]
+        plan: bool,
+    },
     /// 在当前目录运行一次测试并收回它的进程和临时文件，不登记主干测试结果
     Exec {
         #[arg(last = true, required = true, value_name = "命令及参数")]
@@ -87,7 +93,10 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             // `run` 出错就是没测成，和测试失败分开。
-            let is_run = matches!(cli.cmd, Cmd::Run { .. } | Cmd::Exec { .. });
+            let is_run = matches!(
+                cli.cmd,
+                Cmd::Run { .. } | Cmd::Exec { .. } | Cmd::Local { .. }
+            );
             cli.global
                 .fail("aigit-test", &e, if is_run { EXIT_NOT_TESTED } else { 1 });
         }
@@ -100,6 +109,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
 
     // What to say: as JSON, as text, and the exit code.
     let (said, text, code) = match &cli.cmd {
+        Cmd::Local { plan } => {
+            let report = aigit_test::local::run(&start, *plan, cli.global.json)?;
+            (
+                serde_json::to_string(&report)?,
+                report.text(),
+                report.exit_code(),
+            )
+        }
         Cmd::Exec { command } => return aigit_test::owned::exec(&start, command, cli.global.json),
         #[cfg(windows)]
         Cmd::Launch { command } => {
