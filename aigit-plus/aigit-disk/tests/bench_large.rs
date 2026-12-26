@@ -21,6 +21,8 @@ fn benchmark_20_worktrees_200k_cache_files() {
 
     let lab = Lab::new("bench-200k");
     lab.install();
+    lab.config_set("aigit-disk.idle", "10800");
+    lab.config_set("aigit-disk.minFree", "0%");
 
     let setup_start = Instant::now();
     for w in 0..NUM_WORKTREES {
@@ -39,7 +41,7 @@ fn benchmark_20_worktrees_200k_cache_files() {
     }
     let setup_elapsed = setup_start.elapsed();
 
-    // 1. 一圈（找、量、判断，不删）：所有缓存刚写过且空间不紧，跑真实 clean（不删，顺便写 state.json）。
+    // 1. 在显式写入宽限期内跑一轮真实 clean，衡量查找、计量、判断与状态写入。
     let t_sweep = Instant::now();
     let clean_out = lab.disk(&["clean", "--json"]);
     let sweep_elapsed = t_sweep.elapsed();

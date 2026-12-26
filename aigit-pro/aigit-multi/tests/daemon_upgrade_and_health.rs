@@ -16,15 +16,24 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[cfg(unix)]
-fn copy_with_marker(src: &Path, dst: &Path, marker: Option<&[u8]>) {
+fn copy_with_marker(src: &Path, dst: &Path, marker: Option<&str>) {
     if let Some(p) = dst.parent() {
         fs::create_dir_all(p).unwrap();
     }
-    let mut bytes = fs::read(src).unwrap();
-    if let Some(extra) = marker {
-        bytes.extend_from_slice(extra);
-    }
-    fs::write(dst, bytes).unwrap();
+    // A fork from another test can inherit an open writable executable
+    // until it execs. Keep the write descriptor in a separate process.
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            "cat \"$1\" > \"$2\" && printf '%s' \"$3\" >> \"$2\"",
+            "copy-daemon",
+        ])
+        .arg(src)
+        .arg(dst)
+        .arg(marker.unwrap_or_default())
+        .status()
+        .expect("copy test daemon");
+    assert!(status.success(), "copy test daemon: {status}");
     platform::set_executable(dst).unwrap();
 }
 
@@ -68,7 +77,7 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
     let v1_bin = inst_root.join("0.1.0").join("bin").join("aigit-multi");
     let v2_bin = inst_root.join("0.2.0").join("bin").join("aigit-multi");
     copy_with_marker(Path::new(MULTI), &v1_bin, None);
-    copy_with_marker(Path::new(MULTI), &v2_bin, Some(b"\n#aigit-multi-v2\n"));
+    copy_with_marker(Path::new(MULTI), &v2_bin, Some("\n#aigit-multi-v2\n"));
 
     let cur_link = inst_root.join("current");
     atomic_symlink("0.1.0", &cur_link);
@@ -181,7 +190,7 @@ fn daemon_does_not_exit_when_binary_is_unreadable_then_exits_when_replaced() {
     assert_eq!(a.daemon_pid(), Some(pid));
 
     // 放回一份内容不同的新程序：常驻在一轮内正常退出。
-    copy_with_marker(Path::new(MULTI), &bin_path, Some(b"\n#replacement\n"));
+    copy_with_marker(Path::new(MULTI), &bin_path, Some("\n#replacement\n"));
     let out = daemon.wait_output("daemon exits after replacement", WAIT_LIMIT);
     assert!(
         out.status.success(),

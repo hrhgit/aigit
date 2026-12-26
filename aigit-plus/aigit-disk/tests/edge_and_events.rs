@@ -285,6 +285,7 @@ fn completion_events_clean_unused_recent_caches_without_waiting_for_interval() {
     let initial = lab.disk(&["clean", "--json"]);
     assert_eq!(initial.code, 0, "{} {}", initial.out, initial.err);
 
+    let lock = lab.data_dir().join("disk/lock");
     for kind in ["closed", "landed"] {
         let cache = make_tagged_cache(&wt, "target", 0, 8_192);
         let event = [json!({"seq": 1, "kind": kind, "time": 1, "change": null, "data": {}})];
@@ -293,6 +294,8 @@ fn completion_events_clean_unused_recent_caches_without_waiting_for_interval() {
         wait_for_ok(&format!("{kind} event clears the unused cache"), || {
             if cache.exists() {
                 Err("cache still exists")
+            } else if fsutil::probe_lock_busy(&lock).expect("probe sweep lock") {
+                Err("sweep has not completed")
             } else {
                 Ok(())
             }
