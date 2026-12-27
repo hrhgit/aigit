@@ -82,6 +82,7 @@ mod landing_check_failed;
 mod landing_check_kinds;
 mod landing_commit;
 mod landing_env_fault;
+mod landing_external_hold;
 mod landing_merge_finalize;
 mod landing_outcomes;
 mod landing_reverted;

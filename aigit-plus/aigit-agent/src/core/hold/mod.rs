@@ -67,6 +67,20 @@ pub fn tool_key(agent: &str, tool_id: Option<&str>) -> String {
     }
 }
 
+pub(in crate::core) fn owns_key(key: &str) -> bool {
+    fn hashed(key: &str) -> bool {
+        key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    let suffix = |prefix| {
+        key.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('-'))
+    };
+    [BG_KEY_PREFIX, TOOL_KEY_PREFIX].contains(&key)
+        || suffix(BG_KEY_PREFIX).is_some_and(hashed)
+        || suffix(TOOL_KEY_PREFIX)
+            .is_some_and(|s| hashed(s) || s.strip_prefix('a').is_some_and(hashed))
+}
+
 fn clean_opt(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|v| !v.is_empty())
 }

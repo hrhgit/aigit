@@ -29,8 +29,8 @@ pub(super) enum Landing {
     Nothing,
     /// Version tree already matches main: nothing to land and prior failures cleared.
     SameAsMain,
-    /// A background task is still open in the directory: not asked; the
-    /// task's end report (or the turn end) is the next chance.
+    /// A task or an external timed hold occupies the directory. Keep the
+    /// landing signal for the next opportunity.
     Held,
     /// A landing of this directory is not followed yet and following it did
     /// not get through: not asked, and the moment stays pending.
@@ -186,6 +186,9 @@ fn land(
     if let Some(skipped) = skip_if_unneeded(state, place, snap, version) {
         return skipped;
     }
+    if externally_held(aigit) {
+        return Landing::Held;
+    }
     let result = request::submit(
         locked,
         place,
@@ -215,6 +218,20 @@ fn land(
         );
     }
     result
+}
+
+fn externally_held(aigit: &Client) -> bool {
+    let Ok(report) = aigit.json(&["hold", "--list"]) else {
+        return false;
+    };
+    report["holds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| {
+            item["until"].as_i64().is_some()
+                && item["key"].as_str().is_some_and(|key| !hold::owns_key(key))
+        })
 }
 
 fn skip_if_unneeded(

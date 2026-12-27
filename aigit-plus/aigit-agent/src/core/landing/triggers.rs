@@ -356,15 +356,17 @@ fn maybe_land_idle<'a>(
     if hold::has_open_task(state, now()) {
         return;
     }
-    state.landing.idle_steps = 0;
     ensure_snapshot(call, state, snap);
     if let Some(cur_snap) = snap.as_mut() {
         if cur_snap.version.is_some() {
-            land_with_subject(call, locked, cur_snap, None, false);
+            if land_with_subject(call, locked, cur_snap, None, false) == Landing::Held {
+                return;
+            }
         } else {
             state.landing.clear_batch();
         }
     }
+    locked.state.landing.idle_steps = 0;
 }
 
 /// Only a lead hook without a newer signal may retry. Do not publish again or
