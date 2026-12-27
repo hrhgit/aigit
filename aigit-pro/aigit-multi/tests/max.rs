@@ -1,7 +1,6 @@
 //! 共享黑板和点对点消息分别经各自的多机事实插件传递。
-mod common;
 
-use common::{Cluster, MULTI, Machine, Out};
+use crate::common::{Cluster, MULTI, Machine, Out};
 use serde_json::Value;
 use std::net::TcpListener;
 use std::path::Path;

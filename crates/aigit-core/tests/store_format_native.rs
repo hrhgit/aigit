@@ -1,10 +1,9 @@
 //! AIGITDB1 initialization and format refusal preserve the repository data.
-mod common;
 
+use crate::common::Repo;
 use aigit_core::Git;
 use aigit_core::git::MAIN;
 use aigit_core::store::Store;
-use common::Repo;
 use std::fs;
 
 const MAGIC: &[u8; 8] = b"AIGITDB1";

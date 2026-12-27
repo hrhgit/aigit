@@ -1,8 +1,7 @@
 //! Edge cases for read-only request reconciliation (#13), workdir local state (#9),
 //! and unified change-origin tracking (#19).
-mod common;
 
-use common::{Lab, MAIN, landed};
+use crate::common::{Lab, MAIN, landed};
 use serde_json::json;
 use std::fs;
 

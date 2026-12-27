@@ -1,8 +1,6 @@
 //! `/api/do` 动作回答的条目形状：等（经 `aigit queue wait`）与不等两条路径均返回一致的命令行形状。
 
-mod common;
-
-use common::{Lab, get};
+use crate::common::{Lab, get};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;

@@ -1,7 +1,6 @@
 //! 一个改动分几次落地：它自己早先落地的版本不当成“别人的改动”。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 
 /// 没有一条命中的两方是同一个改动。
 fn assert_no_self_hits(lab: &Lab, change: &str) {

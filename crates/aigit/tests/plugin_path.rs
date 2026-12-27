@@ -1,8 +1,8 @@
 //! `aigit.pluginPath` lookup order, missing-plugin hints, ignored bad entries
 //! reported once in `aigit status`, and kicked queue runners without the dir on `PATH`.
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

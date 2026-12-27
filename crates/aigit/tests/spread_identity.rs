@@ -3,9 +3,8 @@
 //! before/after taking `aigit-work.lock`, `spread` must re-verify center,
 //! worktree<->gitdir pairing, and expected stable directory ID inside the lock
 //! before entering recovery (`WorkDir::with_lock`).
-mod common;
 
-use common::{Lab, ReleaseGate, strings};
+use crate::common::{Lab, ReleaseGate, strings};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

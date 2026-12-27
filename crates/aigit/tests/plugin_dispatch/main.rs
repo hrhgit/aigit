@@ -1,13 +1,11 @@
 //! Per-subscriber ordered event delivery (`docs/plan-local/dispatch.md`,
 //! `docs/plugins/on-event.md`, `docs/core/plugins.md`, #71, #73, #170).
 mod busy_and_timeout;
-#[path = "../common/mod.rs"]
-mod common;
 mod isolation;
 mod lifecycle_races;
 mod stress_races;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

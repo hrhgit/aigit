@@ -3,8 +3,7 @@
 //! 2. 按可见性定范围（私有仅本模块及子模块、`pub(crate)` 仅同包、`pub` 同包加依赖方包）；
 //! 3. 写成路径 `A::B` 时前缀 `A` 必须对上符号所属（类型名或模块名）。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use std::path::Path;
 
 fn write_and_publish(lab: &Lab, wt: &Path, path: &str, body: &str) -> String {

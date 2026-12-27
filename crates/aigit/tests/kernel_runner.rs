@@ -1,8 +1,7 @@
 //! Kernel queue runner recovery, single-runner exclusion, and automatic restart
 //! guards (docs/core/acceptance/README.md #1, #12, #110; docs/core/merge.md).
-mod common;
 
-use common::{Lab, queued};
+use crate::common::{self, Lab, queued};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::{Duration, Instant};

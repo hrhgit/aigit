@@ -2,11 +2,9 @@
 //! trimmed after a conflict refresh in a short write of its own, expired
 //! rows first, then the least recently used over the cap, a step at a time;
 //! a merge that is used again is kept.
-mod common;
-mod merging;
 
-use common::{LINES, Lab};
-use merging::{make_commit, publish_raw};
+use crate::common::{self, LINES, Lab};
+use crate::merging::{make_commit, publish_raw};
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 

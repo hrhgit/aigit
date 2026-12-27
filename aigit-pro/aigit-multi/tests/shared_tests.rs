@@ -1,6 +1,5 @@
 //! 一台运行机、两台接收机。用真实测试程序和 agent，离线时按同一份提交和环境认结论。
-mod common;
-use common::{Cluster, Machine, plugin_bin};
+use crate::common::{self, Cluster, Machine, plugin_bin};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::OnceLock;

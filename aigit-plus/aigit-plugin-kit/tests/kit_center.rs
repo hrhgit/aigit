@@ -182,7 +182,7 @@ print(json.dumps({{"ok": True, "main": "m-head", "last_event": 7, "changes": ite
     let run = |mode: &str, exe: &Path| {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
-                "changes_batches_by_200_and_propagates_errors",
+                "kit_center::changes_batches_by_200_and_propagates_errors",
                 "--exact",
                 "--nocapture",
             ])

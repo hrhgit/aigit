@@ -2,9 +2,8 @@
 //! and synthetic-commit merge fallback
 //! (docs/core/acceptance/README.md #7, #13, #19, #27, #28, #111, #124, #155;
 //! docs/core/merge.md, docs/core/platforms.md).
-mod common;
 
-use common::{Lab, MAIN, strings};
+use crate::common::{self, Lab, MAIN, strings};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 

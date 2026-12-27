@@ -4,13 +4,10 @@
 //! structural shortcuts (paths that do not meet, projection onto the base)
 //! and the batched merges. Few cases by default, many with
 //! `AIGIT_TEST_LONG=1` (docs/core/merge-check.md).
-mod common;
-mod merging;
-#[path = "conflict_oracle/native.rs"]
-mod storage;
+use crate::conflict_storage as storage;
 
-use common::{Lab, proptest_config};
-use merging::{git_bytes, make_commit, publish_raw};
+use crate::common::{Lab, proptest_config};
+use crate::merging::{git_bytes, make_commit, publish_raw};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 

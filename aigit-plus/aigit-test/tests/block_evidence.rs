@@ -5,9 +5,7 @@
 //! pass never clears a named block's failure it did not test, and the result
 //! survives an interrupted note write without testing again.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use serde_json::Value;
 use std::fs;
 

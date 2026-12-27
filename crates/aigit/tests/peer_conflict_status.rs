@@ -1,9 +1,8 @@
 //! `aigit status` peer conflict formatting: directory name, >5-file truncation,
 //! and relay detection (direct ancestor and `git cherry`), while keeping
 //! `status --json` conflicts identical to the kernel.
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{Lab, landed};
 
 #[test]
 fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ancestor_and_cherry() {

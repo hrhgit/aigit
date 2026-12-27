@@ -1,10 +1,10 @@
 //! Second-parent shared-trunk landings and revert-during-hold baseline
 //! verification (`docs/plan-local/plan.md` final integration + `docs/plan-revert.md`).
-use crate::common::{LINES, Lab, landed};
-use crate::{
+use super::{
     NR, assert_trunk_and_main_branch_level, commit_file_on, diff_names, enqueue_and_land, head,
     hold, land_and_settle, make_merge_commit, staged, staged_line,
 };
+use crate::common::{LINES, Lab, landed};
 use serde_json::{Value, json};
 use std::path::Path;
 

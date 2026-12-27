@@ -1,11 +1,9 @@
 //! Guards keeping main from being spread into busy, edited, conflicting, or
 //! blocked work directories (docs/core/workdir.md;
 //! docs/core/acceptance/README.md #54, #55, #57, #82).
-#[path = "../common/mod.rs"]
-mod common;
 mod ignored_and_races;
 
-use common::{Lab, landed, strings};
+use crate::common::{self, Lab, landed, strings};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

@@ -1,6 +1,6 @@
 //! Version-targeted verdicts when a custom Git merge driver turns a pending
 //! `land` from new content into a main-identical `noop` (`version_noop_unused`).
-use super::common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

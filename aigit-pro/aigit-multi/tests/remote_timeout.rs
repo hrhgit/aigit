@@ -1,11 +1,10 @@
 //! 远端命令超时、进程树回收、`status` 卡住提示、常驻退避恢复、异常退出无残留进程与每轮远端命令合并测试。
 
-mod common;
-use aigit_plugin_kit::platform;
-use common::{
+use crate::common::{
     Cluster, Machine, PausedRun, WAIT_LIMIT, collect_git_trace, residual_cluster_processes,
     spawn_daemon, wait_for_ok, wait_until,
 };
+use aigit_plugin_kit::platform;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};

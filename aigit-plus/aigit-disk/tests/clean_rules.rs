@@ -1,8 +1,7 @@
 //! 清什么、留什么、配置 `aigit-disk.cache`、`clean -n`、`clean <工作目录>` 和 `du`（方案第 1、2、3、8 条）。
 
-mod common;
+use crate::common::{Lab, make_plain_dir, make_tagged_cache, set_tree_age};
 use aigit_plugin_kit::platform;
-use common::{Lab, make_plain_dir, make_tagged_cache, set_tree_age};
 use std::fs;
 
 #[test]

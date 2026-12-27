@@ -4,11 +4,11 @@
 //! write complete, or nothing written, the `following` record stays: main's
 //! content in those files is never published as this directory's own edit,
 //! and `aigit sync` brings the rest of main in.
-mod common;
-mod follow_command_support;
 
-use common::{Lab, Run};
-use follow_command_support::{Setup, calls, head, land, set_mode, setup, state, version_paths};
+use crate::common::{Lab, Run};
+use crate::follow_command_support::{
+    Setup, calls, head, land, set_mode, setup, state, version_paths,
+};
 use serde_json::json;
 use std::fs;
 use std::path::Path;

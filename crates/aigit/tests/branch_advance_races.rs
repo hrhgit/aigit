@@ -1,9 +1,8 @@
 //! Concurrency and `branch_seen`/`branch_note` invariants for moving `aigit.main`
 //! inside `branch.lock` (migrated from round-named `mirror_main_races.rs` and
 //! `mirror_main_checkout.rs`).
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{self, Lab, landed};
 
 fn branch_seen(lab: &Lab) -> Option<String> {
     let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).ok()?;

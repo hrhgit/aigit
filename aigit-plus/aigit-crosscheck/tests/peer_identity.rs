@@ -1,8 +1,7 @@
 //! 核实规则三：说到别的目录时写目录名和改动短号（四处文字 + 先扩后收附注），
 //! 主干那边写“主干的 <提交短号>”，JSON 命中条目带 `dir`、`change`、`other_dir`、`other_commit`。
 
-mod common;
-use common::{Lab, next_second};
+use crate::common::{Lab, next_second};
 use std::path::Path;
 
 fn wire_path(dir: &Path) -> String {

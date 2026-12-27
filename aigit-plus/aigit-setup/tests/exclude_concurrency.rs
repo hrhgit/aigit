@@ -5,7 +5,6 @@
 //! 3. 安装/更新与移除组合（双向）以及同块并发重算；
 //! 4. 锁忙超时与符号链接锁必须显式报错，绝不静默跳过；只读预演/检查不创建锁且不被写锁阻塞。
 
-mod common;
 #[path = "exclude_concurrency/harness.rs"]
 mod harness;
 #[path = "exclude_concurrency/lock_errors.rs"]

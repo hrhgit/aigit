@@ -95,12 +95,12 @@
 执行时先跑受影响的目标，再做跨层回归。以下命令从仓库根目录运行，供第一批定位。
 
 ```sh
-cargo test -p aigit --test recover_rollback --test write_step_recovery --test mirror_commit_recovery
-cargo test -p aigit-disk --test prune_setup --test prune_rules
-cargo test -p aigit-setup --test generated --test hosts
-env -u AIGIT_AGENT cargo test -p aigit --test paths_resolve
-AIGIT_AGENT=codex/review cargo test -p aigit --test paths_resolve
-cargo test -p aigit-test --test worker_and_timeout
+cargo test -p aigit --test main_recovery -- recover_rollback:: write_step_recovery:: mirror_commit_recovery::
+cargo test -p aigit-disk --test all -- prune_setup:: prune_rules::
+cargo test -p aigit-setup --test all -- generated:: hosts::
+env -u AIGIT_AGENT cargo test -p aigit --test workdirs paths_resolve::
+AIGIT_AGENT=codex/review cargo test -p aigit --test workdirs paths_resolve::
+cargo test -p aigit-test --test all worker_and_timeout::
 ```
 
 每批运行 `cargo test` 和 `AIGIT_NO_LIB=1 cargo test`。排队语义变化另跑 `formal/check.sh`，核对黄金轨迹与 `queue_golden`。切换前按发布流程补齐 fmt、clippy、两种全量组合与自用验证。新手走查覆盖从零安装、建中心、接入两个目录、编辑、冲突、落地、撤回与重装。见[测试分级](../core/testing.md)、[参考模型](../../formal/README.md)和[稳定版流程](../release.md)。

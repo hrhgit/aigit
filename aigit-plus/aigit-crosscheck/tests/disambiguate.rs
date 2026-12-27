@@ -1,8 +1,7 @@
 //! 名字和签名检查的符号消歧：区分方法调用与自由函数、按语言家族与 Rust crate 路径/Cargo 依赖边界分清定义，
 //! 防止标准库方法（如 `std::fs::File::try_lock()`）撞上其他 crate 里的自定义自由函数 `try_lock`。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use std::path::Path;
 
 /// 在仓库里建一个多 crate Cargo 工作区：

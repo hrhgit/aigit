@@ -2,9 +2,8 @@
 //! operations, concurrent edits and moving main, branch switches, ignored files
 //! in the way, multi-round concurrent landings, and `AIGIT_NO_LIB`
 //! (docs/core/workdir.md; docs/core/acceptance/README.md #16, #17, #22, #23, #25, #31, #57).
-mod common;
 
-use common::{Lab, MAIN, landed, strings};
+use crate::common::{self, Lab, MAIN, landed, strings};
 use std::fs;
 
 // 16. 并入主干在半路被打断：再运行一次就接上，不多出提交，暂存状态和 HEAD 对得上。

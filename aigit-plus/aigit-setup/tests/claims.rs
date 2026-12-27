@@ -3,9 +3,7 @@
 //! 插件配置），以及装好后改过的，重跑、`--check`、卸载都不认领、不删、也不强行忽略；`agy` 插件目录里
 //! 安装前就有的同名文件同理。清单里别的生成者的条目不碰；插件目录经过软链接时不往里写、不往里走。
 
-mod common;
-
-use common::{Env, MERGING_CLAUDE, is_ignored, manifest_path, step};
+use crate::common::{self, Env, MERGING_CLAUDE, is_ignored, manifest_path, step};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

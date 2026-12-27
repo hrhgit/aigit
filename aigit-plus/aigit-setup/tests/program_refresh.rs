@@ -1,10 +1,8 @@
 //! 集成测试：跨目录（非软链）升级前后检查、只读预演、登记刷新、新工作目录接入、
 //! 删旧程序/整目录后的恢复、本安装目录识别与稳定软链对照。
 
-mod common;
-
-use common::step;
-use common::upgrade::{UpgradeEnv, bin_name, replace_v1_with_old_stubs, same_canon};
+use crate::common::step;
+use crate::common::upgrade::{UpgradeEnv, bin_name, replace_v1_with_old_stubs, same_canon};
 use std::fs;
 use std::path::Path;
 

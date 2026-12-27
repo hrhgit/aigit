@@ -1,10 +1,8 @@
 //! Three-part names (owner, machine, agent): docs/core/names.md,
 //! docs/core/acceptance/requests-and-plugins.md #148-#151.
-#[path = "../common/mod.rs"]
-mod common;
 mod cross_repo;
 
-use common::{Lab, MAIN, landed};
+use crate::common::{self, Lab, MAIN, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

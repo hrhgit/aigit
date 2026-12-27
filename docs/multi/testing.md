@@ -13,8 +13,8 @@ formal/check.sh
 cargo build
 cargo test -p aigit-multi
 cargo test -p aigit --test sim multi
-cargo test -p aigit-web --test multi
-cargo test -p aigit-setup --test multi
+cargo test -p aigit-web --test all multi::
+cargo test -p aigit-setup --test all multi::
 AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 ```
 

@@ -1,7 +1,6 @@
 //! 普通外部程序只需本机登记、一个 blob 与 JSON 交接即可参加同步。
-mod common;
 
-use common::{Cluster, Machine, has_alarm};
+use crate::common::{Cluster, Machine, has_alarm};
 use serde_json::{Value, json};
 use std::fs;
 

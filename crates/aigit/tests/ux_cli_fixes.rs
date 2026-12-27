@@ -1,7 +1,6 @@
 //! Default-level integration tests for ux4 / wdux / multiux3 CLI UX and performance fixes.
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{self, Lab, landed};
 use std::fs;
 use std::path::Path;
 

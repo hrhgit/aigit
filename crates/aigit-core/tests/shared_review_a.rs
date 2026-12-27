@@ -1,12 +1,11 @@
 //! Regression tests for review findings K-01 through K-05 (landing/revert state
 //! machine, state-diff events, trunk order on late publish, change reopening,
 //! and parent-order invariance).
-mod common;
 
+use crate::common::Repo;
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::Repo;
 use serde_json::{Value, json};
 use std::fs;
 

@@ -2,9 +2,8 @@
 //! versions of a change land in the order they were published; an older one
 //! does not take the place of a newer one; `changes` (`with: ["queue"]`)'s
 //! `queue` is the change's latest landing request.
-mod common;
 
-use common::{Lab, queued};
+use crate::common::{Lab, queued};
 use serde_json::{Value, json};
 use std::path::Path;
 

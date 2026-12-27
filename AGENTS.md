@@ -23,7 +23,7 @@
 - 默认级测试（平时开发，覆盖全部核心功能与验收编号）：`cargo test`
 - 全量级测试（含重度压测、大批量差分、外部宿主冒烟与高用例数属性测试）：`AIGIT_TEST_LONG=1 cargo test`
 - 不用内置 git 库（纯 `git` 进程，可与以上各级组合）：`AIGIT_NO_LIB=1 cargo test` / `AIGIT_NO_LIB=1 AIGIT_TEST_LONG=1 cargo test`
-- 单个场景：`cargo test --test <文件名> <测试名>`（详见 `docs/core/testing.md`）
+- 单个场景：`cargo test -p <包> --test <入口> <文件名>::<测试名>`（详见 `docs/core/testing.md`）
 
 ## 开发顺序
 

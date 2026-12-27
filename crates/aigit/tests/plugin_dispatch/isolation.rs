@@ -1,7 +1,7 @@
 //! Scratch-file isolation, `hooks/on-event` vs `aigit-hook` identity encoding,
 //! callback recursion, and `AIGIT_LOCKS` isolation.
+use super::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use crate::common::{AIGIT, Lab};
-use crate::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

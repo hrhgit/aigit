@@ -1,11 +1,10 @@
 //! Staged-only content in the real index is part of the write check: automatic
 //! following never overwrites it, a user sync carries it when the merge is
 //! clean and refuses otherwise (docs/core/workdir.md "并入主干").
-mod common;
 #[path = "follow_staged/races.rs"]
 mod races;
 
-use common::{LINES, Lab};
+use crate::common::{self, LINES, Lab};
 use std::fs;
 use std::path::{Path, PathBuf};
 

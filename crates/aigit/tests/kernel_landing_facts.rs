@@ -5,9 +5,7 @@
 //! 3. Catch-up merge commits carry `Aigit-Catch-Up: <full main sha>` trailer.
 //! 4. `latest` `"queue": true` and `aigit dirs --status --json` batch-read directory status.
 
-mod common;
-
-use common::{Lab, MAIN};
+use crate::common::{Lab, MAIN};
 use serde_json::{Value, json};
 
 #[test]

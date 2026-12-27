@@ -5,9 +5,7 @@
 //! - arch #18: durable `pending_tells` crash recovery and `@all` summary state
 //! - arch #20: `tests_gone` notes cleared on restore, expiry, and block delete
 
-mod common;
-
-use common::{Lab, agent_bin};
+use crate::common::{Lab, agent_bin};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

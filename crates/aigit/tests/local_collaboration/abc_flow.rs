@@ -1,12 +1,12 @@
 //! End-to-end replay of `docs/plan-local/README.md` steps 1–3 across three
 //! connected workdirs (A, B, C), `pre-land`, and independent `on-event`
 //! subscribers.
-use crate::common::{Lab, landed};
-use crate::{
+use super::{
     assert_trunk_and_main_branch_level, has_event, head, hold, kept_events, lab_with_ten_line_g,
     land_and_drain_queue, line_of, register_barrier_subscriber, register_keeper,
     register_pre_land_logger, show_line, stage_half, staged, staged_line, wait_events_settled,
 };
+use crate::common::{Lab, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

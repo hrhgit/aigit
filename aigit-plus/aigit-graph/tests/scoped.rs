@@ -1,10 +1,8 @@
 //! 只在一个包里走的传递依赖（`Graph::transitive_dependencies_in_package`）：
 //! 两个包各定义同名的函数，从一个包的测试走下去不会走到另一个包。
 
-mod common;
-
+use crate::common::Lab;
 use aigit_graph::Graph;
-use common::Lab;
 
 #[test]
 fn walks_only_inside_the_package() {

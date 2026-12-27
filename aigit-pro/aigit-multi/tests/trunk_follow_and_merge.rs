@@ -1,7 +1,6 @@
 //! 端到端场景 1、2：主干落后跟上（含工作目录盘上内容更新与 `--main-only`）与并行无冲突分叉合并收敛。
 
-mod common;
-use common::Cluster;
+use crate::common::Cluster;
 use std::fs;
 
 /// 场景 1：甲落地，乙一轮后主干到甲的落地，乙的工作目录跟上后盘上有甲的内容。

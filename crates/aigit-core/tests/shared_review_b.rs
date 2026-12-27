@@ -1,10 +1,9 @@
 //! Regression tests for review findings K-06..K-10 and K-12.
-mod common;
 
+use crate::common::{Repo, clear_trunk_landings, set_meta};
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::{Repo, clear_trunk_landings, set_meta};
 use serde_json::{Value, json};
 use std::fs;
 

@@ -1,9 +1,8 @@
 //! Loose-ref fast path: reading resident loose refs (`refs/aigit/main`,
 //! `refs/heads/main`) directly without re-reading `packed-refs`, while keeping
 //! full parity with git for packed, symbolic, tag, and deleted refs.
-mod common;
 
-use common::{How, Repo, library_is_off, said};
+use crate::common::{How, Repo, library_is_off, said};
 use std::fs;
 
 #[test]

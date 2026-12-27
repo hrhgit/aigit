@@ -1,8 +1,6 @@
 //! Tests for `run_history` metrics (duration, CPU time, outcomes, cache hits, merged runs).
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use std::fs;
 
 type HistoryRow = (String, String, i64, String, i64, Option<i64>, Option<i64>);

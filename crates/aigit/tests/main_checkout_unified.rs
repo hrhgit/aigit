@@ -3,9 +3,8 @@
 //! non-conflicting staged index edits and recording `branch_note` when blocked),
 //! and unified `ignored_in_the_way` formatting across `sync`, `followCommand`,
 //! and `main` branch follow.
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 use std::fs;
 use std::path::Path;

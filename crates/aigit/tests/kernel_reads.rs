@@ -2,9 +2,8 @@
 //! over every open change, events of some kinds, the newest event, when a
 //! change was opened, waiting for a request, and many requests on one
 //! stream (docs/core/acceptance/README.md #163–#167; docs/core/commands.md).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};

@@ -1,7 +1,8 @@
 //! Worktree lock boundaries of read-only `aigit status`.
-mod common;
 
-use common::{Lab, ReleaseGate, WAIT_LIMIT};
+#[cfg(unix)]
+use crate::common::{self, Lab, ReleaseGate, WAIT_LIMIT};
+#[cfg(unix)]
 use std::fs;
 
 /// Two reverted landings require a real `git rev-list` in both Git modes.

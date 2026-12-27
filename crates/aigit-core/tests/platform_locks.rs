@@ -1,13 +1,12 @@
 //! Barrier-synchronized counterexample tests for call-chain lock tracking,
 //! sibling-thread isolation, cross-thread context propagation, lock transfer,
 //! and concurrent same-process `Store` requests (`docs/plan-local/locks/kernel.md`).
-mod common;
 
+use crate::common::Repo;
 use aigit_core::git::MAIN;
 use aigit_core::platform::{self, LockContext, LockGuard, check_not_held, export_env};
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::Repo;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

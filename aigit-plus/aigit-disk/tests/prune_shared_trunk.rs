@@ -1,9 +1,7 @@
 //! `aigit disk du` / `prune` 对合并提交侧边（第二父提交一侧）已进主干内容的识别。
 
-mod common;
-
+use crate::common::{Lab, set_worktree_age};
 use aigit_plugin_kit::platform;
-use common::{Lab, set_worktree_age};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

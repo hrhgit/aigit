@@ -1,11 +1,10 @@
 //! 集成测试：假宿主程序（claude、agy、codex、dsh）、项目级 vs `--global`、
 //! 宿主插件包定位（`../hosts/`）与 `--version --json` 版本一致性检查。
 
-mod common;
 #[path = "hosts/ownership.rs"]
 mod ownership;
 
-use common::{Env, MERGING_CLAUDE, is_ignored, manifest_path, step};
+use crate::common::{Env, MERGING_CLAUDE, is_ignored, manifest_path, step};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

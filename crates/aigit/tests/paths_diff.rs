@@ -1,8 +1,9 @@
 //! Differential tests for `publish --path`: publishing named paths produces
 //! the same tree as a full work-directory scan (docs/core/acceptance/README.md #79).
-mod common;
 
-use common::Lab;
+#[cfg(unix)]
+use crate::common;
+use crate::common::Lab;
 use std::fs;
 use std::path::Path;
 

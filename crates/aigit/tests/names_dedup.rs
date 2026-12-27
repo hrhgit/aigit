@@ -2,9 +2,8 @@
 //! - same tree & base, existing has no agent, new publish carries agent -> record new version;
 //! - same tree & base, different agent -> record new version;
 //! - both absent, both equal, or new publish omits agent -> deduplicate as before.
-mod common;
 
-use common::{Lab, MAIN, landed};
+use crate::common::{Lab, MAIN, landed};
 
 fn trailer(msg: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}: ");

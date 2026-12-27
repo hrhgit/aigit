@@ -1,8 +1,6 @@
 //! Indexed `events` queries excluding `main_advanced` (W21).
-mod common;
-#[path = "kernel_events/native.rs"]
-mod storage;
-use common::*;
+use crate::common::*;
+use crate::event_storage as storage;
 use serde_json::json;
 
 fn quiet_lab(name: &str) -> Lab {

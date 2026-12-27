@@ -1,9 +1,7 @@
 //! 真实进程在扫描和试锁之间相遇，或在移入回收站后中断。
 
-mod common;
-
+use crate::common::{self, DISK, Lab, Out, make_tagged_cache};
 use aigit_plugin_kit::{fsutil, platform, testing::wait_for_ok};
-use common::{DISK, Lab, Out, make_tagged_cache};
 use std::fs;
 
 fn paused_with<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -> T) -> (Out, T) {

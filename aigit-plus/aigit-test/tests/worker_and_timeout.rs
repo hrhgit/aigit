@@ -2,10 +2,10 @@
 //! command timeout + child process-tree kill, dead-worker lock takeover,
 //! and corrupt state DB recovery.
 
-mod common;
-
+#[cfg(target_os = "linux")]
+use crate::common;
+use crate::common::Lab;
 use aigit_test::platform;
-use common::Lab;
 use std::fs;
 use std::time::{Duration, Instant};
 

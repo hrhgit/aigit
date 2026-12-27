@@ -1,8 +1,8 @@
 //! Checking real kernel storage state, `queue` request replies, and mainline git
 //! history against each `QueueV3` model observation.
+use super::model::{ActiveObs, CheckObs, EndedObs, Obs};
+use super::replay::Replay;
 use crate::common::MAIN;
-use crate::model::{ActiveObs, CheckObs, EndedObs, Obs};
-use crate::replay::Replay;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

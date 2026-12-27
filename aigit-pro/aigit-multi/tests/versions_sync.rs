@@ -1,8 +1,7 @@
 //! 在做的版本同步：冲突发现（1）、换新版删旧引用、基线未到（9）、关闭规则（11 前半）、
 //! `landed` 保留期与 `keepDays=0`、本机手动关掉远端改动、远端换空恢复（12）。
 
-mod common;
-use common::Cluster;
+use crate::common::Cluster;
 use serde_json::json;
 
 #[test]

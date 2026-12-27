@@ -1,8 +1,9 @@
 //! 同步程序生命周期：事件拉起、两把锁（`daemon.lock` 与 `round.lock`）、`run --once` 不跳过、
 //! 常驻模式拒收 `--json`、`idleExit` 自动退出、`on-event` 零 git 进程、暂停后强杀恢复。
 
-mod common;
-use common::{Cluster, MULTI, PausedRun, WAIT_LIMIT, collect_git_trace, spawn_daemon, wait_for_ok};
+use crate::common::{
+    Cluster, MULTI, PausedRun, WAIT_LIMIT, collect_git_trace, spawn_daemon, wait_for_ok,
+};
 use std::fs;
 use std::time::{Duration, Instant};
 

@@ -9,9 +9,7 @@
 //! - periodic clean rebuild (by run count or age) cleaning the test checkout,
 //!   setting `AIGIT_TEST_CLEAN=1`, and replacing stale `read_sets`
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

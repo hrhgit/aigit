@@ -1,8 +1,8 @@
 //! Single-path write-step rollback recovery regression tests
 //! (X05, X06, X07, X08, X09, X18, X19, X20, X32).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};

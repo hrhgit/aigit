@@ -1,8 +1,8 @@
 //! What plugins wrote on main's commits, shown by `status`
 //! (docs/core/acceptance/README.md #156).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use std::fs;
 
 fn land(lab: &Lab, name: &str, n: usize, text: &str) -> String {

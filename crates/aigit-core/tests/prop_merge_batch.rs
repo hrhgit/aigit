@@ -6,9 +6,9 @@
 //! cases by default, many with `AIGIT_TEST_LONG=1`. The oracle git is
 //! `AIGIT_TEST_ORACLE_GIT` when set, so the kernel can run an old git
 //! from `PATH` while a new one answers (docs/core/merge-check.md).
-mod common;
 
-use common::Repo;
+use crate::common;
+use crate::common::Repo;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::path::Path;

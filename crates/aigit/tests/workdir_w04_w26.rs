@@ -1,7 +1,6 @@
 //! Default-level tests for W04, W06, W11, W12, W13, W14, W15, and W26.
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};

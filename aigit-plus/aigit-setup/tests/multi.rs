@@ -1,12 +1,10 @@
 //! 端到端集成测试：`aigit setup --remote`、`--machine-name`、重跑幂等、`--dry-run`、
 //! 缺 `aigit-multi` 报错不降级、`origin` 地址冲突不覆盖、以及 `--check` 核对 `aigit-multi` 登记与版本一致性。
 
-mod common;
-
+use crate::common::Env;
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::wait_locks_free;
-use common::Env;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

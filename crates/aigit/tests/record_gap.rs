@@ -1,7 +1,6 @@
 //! CLI record observations and backfill, with no host plugins installed.
-mod common;
 
-use common::{AIGIT, Lab};
+use crate::common::{AIGIT, Lab};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};

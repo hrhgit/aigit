@@ -1,6 +1,5 @@
 //! A checkout advances across its own outstanding landings before following a revert.
-mod common;
-use common::{Lab, write_exec};
+use crate::common::{self, Lab, write_exec};
 use serde_json::json;
 use std::fs;
 

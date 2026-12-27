@@ -1,9 +1,8 @@
 //! Requests that stay: asked again when nobody comes back for them, alarmed
 //! about when in line too long, and what a command's exit costs meanwhile
 //! (`docs/core/merge.md`, "谁来推动队列" and section 4).
-mod common;
 
-use common::{Lab, event_storage::EventStorage, queued};
+use crate::common::{self, Lab, event_storage::EventStorage, queued};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

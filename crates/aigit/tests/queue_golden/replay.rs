@@ -1,7 +1,7 @@
 //! Driving the real `aigit` program through one `QueueV3` model trace.
+use super::model::{MergeRule, Scenario};
+use super::storage;
 use crate::common::{Lab, MAIN, Run};
-use crate::model::{MergeRule, Scenario};
-use crate::storage;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

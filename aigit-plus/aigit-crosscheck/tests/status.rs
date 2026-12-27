@@ -1,7 +1,6 @@
 //! 和落地之后测试的结果对照；接事件；提示开关默认开。
 
-mod common;
-use common::{Lab, MAIN};
+use crate::common::{self, Lab, MAIN};
 use std::path::Path;
 
 fn wire_path(dir: &Path) -> String {

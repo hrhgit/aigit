@@ -1,7 +1,6 @@
 //! Default landing message rules for `aigit land` when `-m` and `--title` are omitted.
-mod common;
 
-use common::{Lab, MAIN, landed};
+use crate::common::{Lab, MAIN, landed};
 
 fn main_subject(lab: &Lab) -> String {
     lab.git(&lab.repo(), &["log", "-1", "--format=%s", MAIN])

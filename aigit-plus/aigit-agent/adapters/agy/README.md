@@ -13,7 +13,8 @@
 ```sh
 cargo test -p aigit-host-agy
 cargo test -p aigit-agent --test all -- agy_events:: agy_tools:: agy_reply:: agy_e2e:: agy_wake:: host_parity_replay::
-cargo test -p aigit-setup --test agy_preserve --test claims --test hosts --test scale --test workdirs
+cargo test -p aigit-setup --test all -- agy_preserve:: claims:: hosts:: workdirs::
+cargo test -p aigit-setup --test scale
 ```
 
 ## 约束与边界

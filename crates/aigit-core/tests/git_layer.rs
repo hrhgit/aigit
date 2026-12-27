@@ -2,10 +2,9 @@
 //! `ident` (`--null` parity), `commit_raw`/`commit_info` resolved SHA,
 //! `discover_repo` caching, `head_position`, `update_ref` CAS states, `last_reflog_message`,
 //! `config_set`/`config_local_*`, and `empty_tree`.
-mod common;
 
+use crate::common::{How, Repo, library_is_off};
 use aigit_core::Git;
-use common::{How, Repo, library_is_off};
 use std::fs;
 
 #[test]

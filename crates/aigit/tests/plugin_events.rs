@@ -1,8 +1,7 @@
 //! Event-delivery plugins (`aigit.onEvent`, `hooks/on-event`), `plugin ls/run`,
 //! `dirs`, and the `aigit-tell` example plugin
 //! (docs/core/plugins.md; docs/core/acceptance/README.md #67-#76, #78, #130).
-mod common;
-use common::*;
+use crate::common::*;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

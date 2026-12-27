@@ -1,8 +1,7 @@
 //! Parity between `gix` in-process reachable trunk history traversal and
 //! spawning `git` (`range_commits`, `step_batches`).
-mod common;
 
-use common::{How, Repo, library_is_off};
+use crate::common::{How, Repo, library_is_off};
 use std::fs;
 
 /// Build a varied DAG containing linear chains, merges, side-branch merges,

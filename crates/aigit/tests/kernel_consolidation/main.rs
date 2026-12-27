@@ -7,12 +7,10 @@
 //! 5. Single-point fixes: missing `last_main` / `merge_rules`, `rollback` first-parent check,
 //!    external landing `main`/`who`, `by: "pre-land"` in detail/events, trailer parsing parity.
 
-#[path = "../common/mod.rs"]
-mod common;
 mod single_points;
 mod small_fixes;
 
-use common::{Lab, MAIN};
+use crate::common::{self, Lab, MAIN};
 use serde_json::{Value, json};
 
 pub(crate) fn commit_on(

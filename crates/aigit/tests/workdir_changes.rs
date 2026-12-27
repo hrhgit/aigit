@@ -2,9 +2,8 @@
 //! snapshots, unsupported inputs, external subcommands, `git replace`, and
 //! platform isolation (docs/core/workdir.md, docs/core/commands.md,
 //! docs/core/platforms.md; docs/core/acceptance/README.md #21, #35, #77, #112).
-mod common;
 
-use common::{Lab, MAIN, landed, strings};
+use crate::common::{self, Lab, MAIN, landed, strings};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

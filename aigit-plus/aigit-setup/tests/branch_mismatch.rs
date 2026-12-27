@@ -4,12 +4,10 @@
 //! 机器 2 `git clone` 落到未出生的空 `main` 后运行 `aigit setup --remote origin`——
 //! 改后必须在动手前停下，两台机器与远端均不被改动；按提示 `git checkout master` 后一条命令接入。
 
-mod common;
-
+use crate::common::Env;
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::wait_locks_free;
-use common::Env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

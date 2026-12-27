@@ -1,8 +1,8 @@
 //! Unified change-id prefix resolution across kernel ops and `aigit revert`
 //! single-pass disambiguation (W17.1, W17.2).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;

@@ -1,9 +1,8 @@
 //! #22（崩溃/损坏恢复/卸载清 todo、I/O 错误不洗白）、#23（实时配置问题/稳定 since/held/by_within/config 报错）
 //! 与 #29（按文件与 todo 分键、话术不泄露内部术语）集成测试。
 
-mod common;
+use crate::common::{self, CROSSCHECK, Lab, next_second};
 use aigit_plugin_kit::aigit::MERGE_MAIN;
-use common::{CROSSCHECK, Lab, next_second};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

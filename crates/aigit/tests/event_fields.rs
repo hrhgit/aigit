@@ -1,10 +1,9 @@
 //! Queue event field symmetry (`entry`, `kind`, `auto`, `detail.message`)
 //! across all emitters (`docs/plugins/on-event.md`).
-mod common;
 #[path = "event_fields/native.rs"]
 mod storage;
-use common::event_storage::EventStorage;
-use common::*;
+use crate::common::event_storage::EventStorage;
+use crate::common::*;
 use serde_json::{Value, json};
 
 const ASK: &str = "aigit.preLand";

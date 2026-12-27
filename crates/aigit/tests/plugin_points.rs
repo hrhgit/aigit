@@ -2,9 +2,9 @@
 //! program is: written down when it is registered, found there by every
 //! command whatever its PATH (docs/core/acceptance/README.md #168, #169;
 //! docs/core/plugins.md).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 

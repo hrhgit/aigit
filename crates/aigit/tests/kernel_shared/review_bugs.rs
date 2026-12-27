@@ -1,7 +1,7 @@
 //! End-to-end regression tests for K-11 (lost trunk facts once caused a pass_locked
 //! infinite loop on revert).
+use super::land_line;
 use crate::common::{AIGIT, Lab, MAIN};
-use crate::land_line;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -192,9 +192,9 @@ fn r23_revert_guard_does_not_false_trigger_on_concurrent_external_rewrite() {
 /// reached this one: the revert lands here, and the center that landed it counts it reverted.
 #[test]
 fn cli_revert_of_a_landing_from_another_center() {
-    let p = crate::Pair::new("rev-foreign");
+    let p = super::Pair::new("rev-foreign");
     let (ch, _ver, la) = land_line(&p.a, "wa", 2, "from-a");
-    assert_eq!(crate::fetch_main(&p.b, &p.a), la);
+    assert_eq!(super::fetch_main(&p.b, &p.a), la);
     let adv =
         p.b.request(json!({"op": "advance", "commit": la, "shared": true}));
     assert_eq!(adv.code, 0, "{} {}", adv.out, adv.err);
@@ -204,7 +204,7 @@ fn cli_revert_of_a_landing_from_another_center() {
     let rb = p.b.main();
     assert_ne!(rb, la);
 
-    assert_eq!(crate::fetch_main(&p.a, &p.b), rb);
+    assert_eq!(super::fetch_main(&p.a, &p.b), rb);
     let adv =
         p.a.request(json!({"op": "advance", "commit": rb, "shared": true}));
     assert_eq!(adv.code, 0, "{} {}", adv.out, adv.err);

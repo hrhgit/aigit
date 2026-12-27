@@ -2,10 +2,8 @@
 //!
 //! 依赖的公开接口：`aigit_core::Git`（对照 `Git::new` 与 `Git::only_git`）。
 
-mod common;
-
+use crate::common::{self, How, Repo, library_is_off, logged, said};
 use aigit_core::RefUpdate;
-use common::{How, Repo, library_is_off, logged, said};
 use proptest::prelude::*;
 use std::fs;
 

@@ -3,9 +3,7 @@
 //! - bisect walks first-parent steps and drills into a merge commit's second-parent branch;
 //! - JUnit `tests_gone` bisect also drills into a merge commit's side branch.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 use std::fs;
 use std::path::Path;

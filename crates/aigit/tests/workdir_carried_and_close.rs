@@ -2,9 +2,8 @@
 //! post-commit per-file effective base (X01), finish queue-pass ordering (X23),
 //! stale merging cleanup on `try_open_at` (X24), state-based change closing
 //! (X25, X39), and recovered `closed` reporting in `sync` (X39).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

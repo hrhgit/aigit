@@ -1,7 +1,5 @@
-mod common;
-
+use crate::common::{Env, SETUP_BIN};
 use aigit_plugin_kit::testing::build_bin;
-use common::{Env, SETUP_BIN};
 use std::fs;
 use std::path::Path;
 

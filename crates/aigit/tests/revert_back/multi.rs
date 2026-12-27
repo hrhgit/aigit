@@ -1,7 +1,7 @@
 //! Multi-landing, rollback (`--to`), main checkout, read-only status, and
 //! normal follow after rollback.
+use super::show;
 use crate::common::{Lab, landed};
-use crate::show;
 use std::fs;
 use std::path::PathBuf;
 

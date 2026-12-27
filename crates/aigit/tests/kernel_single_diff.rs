@@ -1,11 +1,11 @@
 //! Single-center differential against the last pre-shared binary, 6a1fab4bd~1.
 #[path = "kernel_single_diff/center.rs"]
 mod center;
-mod common;
 #[path = "kernel_single_diff/exceptions.rs"]
 mod exceptions;
+use crate::common;
+use crate::common::MAIN;
 use center::{CHANGE, Center};
-use common::MAIN;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 

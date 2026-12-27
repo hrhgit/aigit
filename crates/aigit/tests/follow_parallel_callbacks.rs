@@ -9,9 +9,8 @@
 //!    `aigit queue run` process, each callback exports only its own
 //!    `aigit-work.lock` in `AIGIT_LOCKS` and never inherits its sibling
 //!    workdir's lock.
-mod common;
 
-use common::{Lab, write_exec};
+use crate::common::{Lab, write_exec};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;

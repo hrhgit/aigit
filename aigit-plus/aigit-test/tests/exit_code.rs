@@ -2,9 +2,7 @@
 //! 0 passed, 1 failed, 2 not tested (no command, `mode=off`, timeout).
 //! Other subcommands keep exiting 0.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 
 /// Run `aigit test run` with and without `--json`; return (json code, json, text code).
 fn run_both(lab: &Lab, all: bool) -> (i32, serde_json::Value, i32) {

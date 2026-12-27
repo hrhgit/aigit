@@ -1,8 +1,9 @@
 //! A cached private index must follow Git's authoritative tree attributes when
 //! the worktree's HEAD moves.
-mod common;
 
-use common::Lab;
+#[cfg(unix)]
+use crate::common::Lab;
+#[cfg(unix)]
 use std::fs;
 
 #[cfg(unix)]

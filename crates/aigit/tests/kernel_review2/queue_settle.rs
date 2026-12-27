@@ -1,6 +1,6 @@
 //! Settling queue entries from what reaches main (复审二轮 R-03/R-04/R-11).
+use super::{ask, commit_tree, landing_msg, tree_of};
 use crate::common::{AIGIT, Lab, helper_version};
-use crate::{ask, commit_tree, landing_msg, tree_of};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;

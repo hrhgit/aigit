@@ -5,8 +5,7 @@
 //!    统一后自动消警；
 //! 3. `aigit multi status` 的近期让路提示超过 24 小时窗口后不再常驻。
 
-mod common;
-use common::{Cluster, MULTI, Out, TestRepo, has_alarm};
+use crate::common::{Cluster, MULTI, Out, TestRepo, has_alarm};
 use serde_json::json;
 use std::fs;
 

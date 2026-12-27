@@ -3,11 +3,10 @@
 //! 2. 缓存文件截断、损坏、解析器版本变了：重算，不当成“没有引用”。
 //! 3. 解析不了的文件标成“不知道”，不当成“没有引用”，便于测试分块和交叉检查回退保守做法。
 
-mod common;
-
+use crate::common;
+use crate::common::Lab;
 use aigit_graph::cache;
 use aigit_graph::{BuildOptions, FileStatus, Graph, Lang, UnknownReason};
-use common::Lab;
 use std::fs;
 use std::sync::{Arc, Barrier};
 

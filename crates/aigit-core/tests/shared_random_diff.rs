@@ -8,12 +8,11 @@
 //! 3. Folded incremental `landed`/`reverted` event stream is well-formed (no
 //!    duplicate `landed`, no unmatched `reverted`, `reverted.landing` matches
 //!    prior `landed.main`) AND matches the one-shot fresh center's `landed` events.
-mod common;
 
+use crate::common::{Repo, clear_trunk_landings, expensive, set_meta, trunk_snapshot};
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::{Repo, clear_trunk_landings, expensive, set_meta, trunk_snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

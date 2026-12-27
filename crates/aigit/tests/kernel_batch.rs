@@ -1,9 +1,8 @@
 //! Requests that do one thing for many, or say more about what they did:
 //! `changes` for a batch of changes, and the files a landing names
 //! (docs/core/acceptance/README.md #152, #153; docs/core/commands.md).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 
 // 152. `changes` 一次给出一批改动，按问的次序，一个改动一项；没有的

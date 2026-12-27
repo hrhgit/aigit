@@ -1,10 +1,10 @@
 //! Unified queue waiting loop (`wait::entry`), `queue wait` behavior for manual
 //! vs `auto: true` waiting, `AIGIT_HOOK` re-entrancy guard, and unified queue
 //! work detection (`overdue::has_work_now`).
-mod common;
 #[path = "queue_wait/native.rs"]
 mod storage;
-use common::*;
+use crate::common;
+use crate::common::*;
 use serde_json::json;
 use std::fs;
 use std::time::{Duration, Instant};

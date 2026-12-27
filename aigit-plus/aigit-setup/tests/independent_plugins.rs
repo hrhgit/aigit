@@ -1,9 +1,7 @@
 //! Independent package discovery through `aigit setup`.
 
-mod common;
-
+use crate::common::{Env, SETUP_BIN};
 use aigit_plugin_kit::testing::build_bin;
-use common::{Env, SETUP_BIN};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};

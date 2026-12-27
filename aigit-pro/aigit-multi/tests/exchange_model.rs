@@ -1,8 +1,7 @@
 //! Replay the finite segments emitted by formal/AigitFormal/Multi/Golden.lean.
-mod common;
 
+use crate::common::{Cluster, Machine};
 use aigit_plugin_kit::git::trailers;
-use common::{Cluster, Machine};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

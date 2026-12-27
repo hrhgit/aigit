@@ -1,9 +1,7 @@
 //! Events delivered on either side of the cleanup lock release.
 
-mod common;
-
+use crate::common::{DISK, Lab, make_tagged_cache};
 use aigit_plugin_kit::{fsutil, platform, testing::wait_for_ok};
-use common::{DISK, Lab, make_tagged_cache};
 use serde_json::{Value, json};
 use std::fs;
 

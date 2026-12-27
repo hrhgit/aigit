@@ -1,9 +1,7 @@
 //! 多机共有主干合并提交测试：`aigit-crosscheck` 的 `who_on_main*` 与 `main_log`
 //! 看够得着的全部历史（含合并提交第二父一侧的落地）。
 
-mod common;
-
-use common::{Lab, MAIN};
+use crate::common::{Lab, MAIN};
 use serde_json::json;
 
 fn make_tree(lab: &Lab, base: &str, files: &[(&str, &str)]) -> String {

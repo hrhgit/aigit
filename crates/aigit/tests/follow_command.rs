@@ -2,11 +2,10 @@
 //! (`aigit.followCommand`, docs/core/workdir.md "工作目录跟上主干";
 //! docs/plugins/follow.md). The fake program here is a sh script that does
 //! what its mode file says.
-mod common;
-mod follow_command_support;
 
-use common::landed;
-use follow_command_support::{Setup, calls, head, land, set_mode, setup, state};
+use crate::common;
+use crate::common::landed;
+use crate::follow_command_support::{Setup, calls, head, land, set_mode, setup, state};
 use serde_json::Value;
 use std::time::Instant;
 

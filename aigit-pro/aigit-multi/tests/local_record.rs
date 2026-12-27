@@ -1,7 +1,6 @@
 //! Multi status shows local record observations independently of synchronization.
-mod common;
 
-use common::Cluster;
+use crate::common::Cluster;
 use serde_json::json;
 use std::{fs, path::PathBuf};
 

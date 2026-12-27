@@ -3,13 +3,13 @@
 //! 目录暂存但文件还原 / `status.showUntrackedFiles=no` / `skip-worktree` / `assume-unchanged` /
 //! 进行中 rebase 与 bisect，以及保留位置耐受 `clean`/`prune` 与中断后恢复。
 
-mod common;
-
+#[cfg(unix)]
+use crate::common::make_tagged_cache;
+use crate::common::{Lab, set_worktree_age};
 use aigit_disk::owned::ProvenFile;
 use aigit_disk::prune_stage;
 use aigit_plugin_kit::owned::bytes_digest;
 use aigit_plugin_kit::platform;
-use common::{Lab, make_tagged_cache, set_worktree_age};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

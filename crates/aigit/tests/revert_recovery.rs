@@ -1,7 +1,6 @@
 //! Recovery across a later landing, including interruption before the first write
 //! and a worktree with one of two paths already written.
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 
 #[test]

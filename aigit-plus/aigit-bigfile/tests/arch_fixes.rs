@@ -2,8 +2,7 @@
 //! #21（dir_gone / no_agent / tell_failed 错因区分）、
 //! #30（未送达 split 重试、损坏静默重放清孤儿 todo、git 读错不误撤、锁超时、非法配置显式报错、扫描缓存）。
 
-mod common;
-use common::{Lab, lines};
+use crate::common::{Lab, lines};
 use serde_json::json;
 use std::fs;
 use std::process::Command;

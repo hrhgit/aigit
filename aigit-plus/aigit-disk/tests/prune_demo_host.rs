@@ -8,12 +8,11 @@
 //! - 内置 `agy` 凭绑定到工作目录的 `aigit-generated.json` 安全回收干净目录，并拦截手改、额外文件与同路径重建；
 //! - 任何来源不明、手改或混写配置均不被覆盖或误删，且全程不触碰隔离临时家目录。
 
-mod common;
 #[path = "prune_demo_host/lab.rs"]
 mod lab;
 
+use crate::common::setup_lab::{copy_tree, find_dir, prune, run_setup};
 use aigit_plugin_kit::testing::wait_for_ok;
-use common::setup_lab::{copy_tree, find_dir, prune, run_setup};
 use lab::{AGY_DIR, AGY_HOOKS, DEMO_CFG, DemoLab, assert_kept, host_asset, unproven_entries};
 use serde_json::json;
 use std::fs;

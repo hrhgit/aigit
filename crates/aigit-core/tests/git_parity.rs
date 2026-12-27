@@ -1,9 +1,8 @@
 //! Parity between the in-process git library and spawning git for reads,
 //! non-UTF-8 paths, and writing commits and refs
 //! (docs/core/acceptance/workdir-and-branch.md #25, docs/core/platforms.md).
-mod common;
 
-use common::{How, MAIN, Repo, library_is_off, logged, said};
+use crate::common::{How, MAIN, Repo, library_is_off, logged, said};
 use std::fs;
 
 /// A history with what the questions can run into: files that come and go,

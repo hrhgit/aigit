@@ -7,9 +7,7 @@
 //! 3. Missing evidence stays local to its block, and a suite-only first run
 //!    does not establish a `part` baseline.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use serde_json::Value;
 use std::fs;
 

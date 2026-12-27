@@ -4,9 +4,7 @@
 //! are compared with `aigit-test.block.<name>.paths`; what is not covered
 //! is an `uncovered` alarm in `aigit test status`.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use serde_json::Value;
 use std::fs;
 

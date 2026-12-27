@@ -2,10 +2,9 @@
 //! 一个改动改了签名，另一个在途改动按旧签名新写了调用；改签名的一方先落地、后落地各测一遍，
 //! 验证双方各自所在的文件、签名变化和调用行都能准确找出，且注释/字符串与仅改函数体不误报。
 
-mod common;
-
+use crate::common;
+use crate::common::Lab;
 use aigit_graph::{DefKind, Graph, RefKind, diff_signatures};
-use common::Lab;
 
 #[test]
 fn test_4_signature_change_with_inflight_caller_sig_lands_first() {

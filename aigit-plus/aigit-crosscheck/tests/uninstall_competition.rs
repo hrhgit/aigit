@@ -5,15 +5,13 @@
 //! 4. 普通并发检查与安装期间事件互不误伤。
 #![cfg(unix)]
 
-mod common;
-
+use crate::common::Lab;
+use crate::common::barrier::{
+    check_lock_busy, dir_lock_busy, dir_seq, finish, finish_error, release, start, state, wait_at,
+};
 use aigit_crosscheck::locks::dir_lock_key;
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::testing::wait_for;
-use common::Lab;
-use common::barrier::{
-    check_lock_busy, dir_lock_busy, dir_seq, finish, finish_error, release, start, state, wait_at,
-};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

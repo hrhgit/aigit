@@ -5,10 +5,10 @@
 //! 混写、改过、旧版无清单、多出的文件、软链接替换、预演后又改、同一路径换目录、安装前就有同样内容、
 //! 上层换成软链接与重跑后降级为未认领的文件一律留下。
 
-mod common;
-
+#[cfg(unix)]
+use crate::common;
+use crate::common::setup_lab::{find_dir, prune, run_setup, setup_lab, setup_project};
 use aigit_plugin_kit::testing::wait_for_ok;
-use common::setup_lab::{find_dir, prune, run_setup, setup_lab, setup_project};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

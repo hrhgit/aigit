@@ -1,7 +1,6 @@
 //! 外部工具：配了先交给它；它失败、找不到时退回内置规则。用假的工具脚本。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use std::fs;
 use std::path::Path;
 use std::process::Command;

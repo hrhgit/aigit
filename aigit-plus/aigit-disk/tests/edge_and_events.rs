@@ -1,10 +1,11 @@
 //! 残留 trash、跨文件系统、软链接缓存、事件门槛、并发锁与自动一整条（方案第 6、7、9 条）。
 
-mod common;
+#[cfg(unix)]
+use crate::common;
+use crate::common::{Lab, collect_git_trace, make_tagged_cache};
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::wait_for_ok;
-use common::{Lab, collect_git_trace, make_tagged_cache};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};

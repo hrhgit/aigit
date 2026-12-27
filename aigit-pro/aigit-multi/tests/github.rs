@@ -1,7 +1,6 @@
 //! 临时 Git 远端 + gh 协议替身。用 Git 的 insteadOf 只访问临时裸仓库。
-mod common;
+use crate::common::{Cluster, MULTI, Machine, has_alarm};
 use aigit_plugin_kit::testing::{RunOut, build_bin};
-use common::{Cluster, MULTI, Machine, has_alarm};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 

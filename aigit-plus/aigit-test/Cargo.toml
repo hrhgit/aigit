@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "aigit-test"
 version.workspace = true
 edition.workspace = true
@@ -21,3 +22,7 @@ aigit-graph = { path = "../aigit-graph" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

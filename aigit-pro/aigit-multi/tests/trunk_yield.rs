@@ -1,7 +1,6 @@
 //! 端到端场景 3：抢输让路（单笔冲突 + aigit-agent 通知、多笔只退到最早冲突落地、两步退到 merge-base）。
 
-mod common;
-use common::{Cluster, MULTI, Machine, wait_for};
+use crate::common::{Cluster, MULTI, Machine, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

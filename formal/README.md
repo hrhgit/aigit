@@ -22,7 +22,7 @@ cd formal && ./check.sh
 
 ## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `crates/aigit-core/src/queue/` 与 `docs/core/merge.md`）
 
-默认级测试 `crates/aigit/tests/queue_golden/` 用真 `aigit` 在临时仓库里重放 61 条轨迹、570 步（验收 #162）。前 31 条（273 步）是 2026-12-09 的固定规则模型。后 30 条（297 步）是[合并规则变化方案](../docs/plan-local/merge.md)的验收目标，内核与模型是否一致由 `cargo test -p aigit --test queue_golden` 单独检验。
+默认级测试 `crates/aigit/tests/queue_golden/` 用真 `aigit` 在临时仓库里重放 61 条轨迹、570 步（验收 #162）。前 31 条（273 步）是 2026-12-09 的固定规则模型。后 30 条（297 步）是[合并规则变化方案](../docs/plan-local/merge.md)的验收目标，内核与模型是否一致由 `cargo test -p aigit --test kernel_and_queue queue_golden::` 单独检验。
 
 ### 固定规则模型
 
@@ -63,7 +63,7 @@ cd formal && ./check.sh
 
 ### 合并规则变化（`QueueV3.Rules`）
 
-`Rules.lean` 复用 `State`、入队顺序、结论优先级和从主干补记的函数，另建带合并规则和候选内容的 `World`。`RulesGolden.lean` 在原轨迹后追加种子 200–229 的 30 条定向轨迹、297 步（含种子 220–229 对版本提交 `verdict` 的冲突反例、提前复核与不同版本/未变规则/`revert` 对照）。`verify_queue_v3_golden.py` 和 `queue_v3_content.py` 从输入独立复算每步。单跑这组真程序重放用 `cargo test -p aigit --test queue_golden queue_v3_changing_rules_match_kernel`。
+`Rules.lean` 复用 `State`、入队顺序、结论优先级和从主干补记的函数，另建带合并规则和候选内容的 `World`。`RulesGolden.lean` 在原轨迹后追加种子 200–229 的 30 条定向轨迹、297 步（含种子 220–229 对版本提交 `verdict` 的冲突反例、提前复核与不同版本/未变规则/`revert` 对照）。`verify_queue_v3_golden.py` 和 `queue_v3_content.py` 从输入独立复算每步。单跑这组真程序重放用 `cargo test -p aigit --test kernel_and_queue queue_golden::queue_v3_changing_rules_match_kernel`。
 
 - 顶层 `file: "f"` 表示所有改动都从 `init` 的 `0` 一行出发，版本 `v` 把这一行写成 `v`，`empty_change` 指定的改动把文件清空。生效的上一版可成为新基础。冲突时 union 把我方行放在主干行前。清空文件遇上主干改行时，开 union 得到主干原内容，关掉则冲突，可双向验证旧 `noop` 与旧冲突。撤回与退回读取原提交保存的内容。
 - `set_union` 只切换临时库 `.git/info/attributes` 的 `f merge=union` 与默认规则。`set_checks` 只改 `aigit.preLand`。`main` 是普通读，引用领先数据库时先补记。`queue` 显式跑一遍队列。重放器在这些新轨迹里只按脚本发请求，步间直接核对 SQLite 和 Git，避免观测偷偷推进队列。

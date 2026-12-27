@@ -6,12 +6,11 @@
 //! 5. `--dry-run` 顺序、机器计数不含已注销另列已注销、进行中快照一致与“等下一轮推上去”；
 //! 6. 让路提交三段格式（`git log --oneline` 只有标题、`interpret-trailers`、旧格式兼容）与只含让路的合并说明。
 
-mod common;
-use aigit_plugin_kit::platform;
-use common::{
+use crate::common::{
     Cluster, MULTI, Machine, PausedRun, TestRepo, WAIT_LIMIT, find_alarm, spawn_daemon,
     wait_for_ok, wait_until,
 };
+use aigit_plugin_kit::platform;
 use serde_json::json;
 use std::fs;
 use std::path::Path;

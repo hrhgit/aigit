@@ -1,9 +1,7 @@
 //! 队列交错、取消与中断恢复（B08，docs/core/acceptance/README.md #1, #12, #15, #18, #110）、
 //! 格式版本与已去掉的请求号拒收（B09，#114, #127）、撤回与退回主干（B10，#140）的属性测试。
 
-mod common;
-
-use common::{Lab, MAIN};
+use crate::common::{self, Lab, MAIN};
 use proptest::prelude::*;
 use serde_json::json;
 use std::collections::BTreeMap;

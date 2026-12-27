@@ -1,6 +1,5 @@
 //! Fast compilation must not wait on, or publish results for, the test suite.
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 

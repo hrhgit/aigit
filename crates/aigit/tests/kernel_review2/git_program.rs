@@ -5,8 +5,8 @@
 //! (复审二轮 R-06/R-25/R-26). The search itself is unit-tested in
 //! `platform_util.rs` (`git_helper_dir_in_front_of_path_is_skipped`).
 #![cfg(unix)]
+use super::tree_of;
 use crate::common::{AIGIT, Lab, helper_version, test_path, write_exec};
-use crate::tree_of;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;

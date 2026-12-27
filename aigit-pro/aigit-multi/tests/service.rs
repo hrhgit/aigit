@@ -1,7 +1,6 @@
 //! 接入选项和安装重跑。用隔离的用户服务目录及管理器，不登记到运行测试的用户。
 #![cfg(target_os = "linux")]
-mod common;
-use common::Cluster;
+use crate::common::Cluster;
 use std::fs;
 
 #[test]

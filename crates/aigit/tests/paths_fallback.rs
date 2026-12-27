@@ -1,8 +1,7 @@
 //! Trust-invalidation fallbacks and crash recovery for `publish --path`
 //! (docs/core/acceptance/README.md #79, #80).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

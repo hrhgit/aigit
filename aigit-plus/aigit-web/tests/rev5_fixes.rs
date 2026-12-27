@@ -1,7 +1,6 @@
 //! Regression tests for aigit-web review items X28, X29, and X30.
-mod common;
 
-use common::{Lab, get_json};
+use crate::common::{Lab, get_json};
 use serde_json::{Value, json};
 use std::path::Path;
 

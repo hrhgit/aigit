@@ -7,13 +7,12 @@
 //! 平台说明：隔离边界中断恢复测试跨平台运行；涉及 POSIX `sh` 屏障或假 `aigit` 的跨进程中断测试按
 //! `#[cfg(unix)]` 编入。
 
-mod common;
-use common::{Lab, lines};
+use crate::common::{Lab, lines};
 use serde_json::Value;
 use std::fs;
 
 #[cfg(unix)]
-use common::{BIGFILE, aigit_bin};
+use crate::common::{BIGFILE, aigit_bin};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]

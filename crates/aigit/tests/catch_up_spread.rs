@@ -2,9 +2,8 @@
 //! rewrite guard), index-trust preservation, `hold` non-blocking skip,
 //! `followCommand` error isolation, and missing-worktree recovery during `settle`
 //! (migrated from round-named `spread_and_follow_fixes.rs`).
-mod common;
 
-use common::{AIGIT, Lab, MAIN, ReleaseGate, WAIT_LIMIT, write_exec};
+use crate::common::{AIGIT, Lab, MAIN, ReleaseGate, WAIT_LIMIT, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};

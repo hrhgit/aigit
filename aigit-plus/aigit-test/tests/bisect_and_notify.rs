@@ -1,9 +1,7 @@
 //! End-to-end tests for bisect, flaky detection, `aigit agent tell` & `--clear`,
 //! 3-subsequent-failure alerting, missing agent / gone dir fallback, and external commits.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use std::fs;
 use std::path::Path;
 

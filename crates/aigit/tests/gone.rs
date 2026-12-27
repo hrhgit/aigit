@@ -1,8 +1,8 @@
 //! A change is ended by the side that published it: once its work directory
 //! is gone. A bare repository can be the center.
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::json;
 use std::fs;
 

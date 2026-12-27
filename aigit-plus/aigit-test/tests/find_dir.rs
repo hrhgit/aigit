@@ -1,9 +1,7 @@
 //! Finding the work directory of the landing that broke a test, from
 //! `aigit show --json`, after the change is closed.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 
 fn norm(s: &str) -> String {
     s.replace('\\', "/")

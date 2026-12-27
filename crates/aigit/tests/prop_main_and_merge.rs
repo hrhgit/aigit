@@ -1,10 +1,8 @@
 //! 内核主干历史核对、合并基础、冲突重算、合并规则缓存与说明原样保留的属性测试
 //! （B01–B07，docs/core/acceptance/trunk-and-shared.md #14, #33；docs/core/storage.md、merge.md）。
 
-mod common;
-
+use crate::common::{self, Lab, MAIN};
 use aigit_core::{CommitKind, CommitTrailers};
-use common::{Lab, MAIN};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;

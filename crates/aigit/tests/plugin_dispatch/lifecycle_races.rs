@@ -1,7 +1,7 @@
 //! Lifecycle races: remove + re-add while old callback runs, filter widening,
 //! unlock exit-window events, and crash before cursor confirmation.
+use super::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use crate::common::Lab;
-use crate::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use std::fs;
 use std::path::Path;
 

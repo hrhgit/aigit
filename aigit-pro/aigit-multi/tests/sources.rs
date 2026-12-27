@@ -1,6 +1,5 @@
 //! 主远端、只拉来源和工作机直连共用一份现状单序列。
-mod common;
-use common::{Cluster, Machine};
+use crate::common::{Cluster, Machine};
 use serde_json::json;
 
 fn direct(receiver: &Machine, sender: &Machine) {

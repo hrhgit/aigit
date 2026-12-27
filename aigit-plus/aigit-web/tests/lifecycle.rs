@@ -1,8 +1,6 @@
 //! 服务生命周期与缓存边界：重启窗口旧 `server.json`（#24）与 `Cache.shows` 陈旧刷新。
 
-mod common;
-
-use common::{Lab, get_json};
+use crate::common::{self, Lab, get_json};
 use serde_json::{Value, json};
 use std::fs::{self, File, TryLockError};
 use std::path::Path;

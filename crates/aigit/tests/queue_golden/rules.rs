@@ -1,7 +1,7 @@
 //! Passive observations for traces where an extra `queue` request would change the result.
-use crate::model::{ActiveObs, CheckObs, Obs, RuleObs};
-use crate::observe::check_eq;
-use crate::replay::Replay;
+use super::model::{ActiveObs, CheckObs, Obs, RuleObs};
+use super::observe::check_eq;
+use super::replay::Replay;
 use serde_json::Value;
 use std::collections::BTreeSet;
 

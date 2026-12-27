@@ -1,9 +1,8 @@
 //! Parity between the in-process git library and spawning git for ref hooks,
 //! crossing histories, `merge_rules`, `tree_paths_present`, and `packed-refs`
 //! updates (docs/core/acceptance/workdir-and-branch.md #25, docs/core/platforms.md).
-mod common;
 
-use common::{How, Repo, library_is_off, said, text};
+use crate::common::{How, Repo, library_is_off, said, text};
 use std::fs;
 
 // 仓库装了 git 在引用变动时会叫的 hook：新建引用也交给 git，hook 照样被叫到。

@@ -1,9 +1,8 @@
 //! Concurrency, hooks, and race conditions when aligning the branch `main`
 //! with main (docs/core/main-branch.md; docs/core/acceptance/README.md #44, #45, #46,
 //! #47, #51, #52, #58, #102, #125).
-mod common;
 
-use common::{AIGIT, Lab, MAIN, landed, mirror, moves_of_main, parents};
+use crate::common::{self, AIGIT, Lab, MAIN, landed, mirror, moves_of_main, parents};
 use std::fs;
 
 // 那个目录里正有 aigit 命令在运行：不在它脚下挪，下一个命令再带。

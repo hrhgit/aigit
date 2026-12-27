@@ -1,7 +1,6 @@
 //! 审计报告 F-21…F-25（seq 单调、StaleLease 分类、空远端、forget 补删、locale/只读仓）回归测试。
 
-mod common;
-use common::{Cluster, PausedRun, has_alarm, write_manifest_commit};
+use crate::common::{Cluster, PausedRun, has_alarm, write_manifest_commit};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

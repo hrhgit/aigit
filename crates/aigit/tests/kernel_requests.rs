@@ -1,12 +1,11 @@
 //! Kernel request idempotency, protocol 2 validation, publish conflict refresh,
 //! and pre-check guarantees (docs/core/acceptance/README.md #4, #114, #127;
 //! docs/core/commands.md).
-mod common;
 
 #[path = "kernel_requests/native.rs"]
 mod storage;
 
-use common::{Lab, helper_version, queued};
+use crate::common::{Lab, helper_version, queued};
 use serde_json::json;
 
 // 4. 同一个版本、同一个请求重发，只记一次（幂等靠内容，不用请求号）。

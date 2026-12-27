@@ -1,11 +1,10 @@
 //! Regression tests for review findings K-13..K-15, K-17, K-24, K-25,
 //! K-26(1), and K-28 (split from `shared_review_b.rs`).
-mod common;
 
+use crate::common::{How, Repo, library_is_off, trunk_landing_count};
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::{How, Repo, library_is_off, trunk_landing_count};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

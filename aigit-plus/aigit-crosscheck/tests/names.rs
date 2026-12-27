@@ -1,7 +1,6 @@
 //! 名字交叉检查：命中、不命中；删的一方落地前、落地后。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 
 /// a 删掉 `old_helper`，b 在别的文件里新写了对它的调用。
 fn setup(lab: &Lab) -> (String, String, std::path::PathBuf, std::path::PathBuf) {

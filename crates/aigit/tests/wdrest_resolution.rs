@@ -1,9 +1,8 @@
 //! Regression tests for round-5 merge resolution followups:
 //! X16 (legitimate `<dir>~<7+hex>` filename and `_0` sidecars) and
 //! X17 (untouched non-UTF-8 file in a colliding fallback directory).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 use std::fs;
 use std::path::Path;

@@ -2,9 +2,7 @@
 //! - `mode=all` and rewritten history whole-tree cache scoping (#12)
 //! - flaky blocks re-evaluating on later real failures and 1-retry pre-bisect check
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use std::fs;
 
 #[test]

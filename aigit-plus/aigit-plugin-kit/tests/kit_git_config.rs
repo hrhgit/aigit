@@ -205,7 +205,7 @@ fn config_watch_reloads_only_when_repo_global_or_xdg_config_changes() {
 
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
-            "config_watch_reloads_only_when_repo_global_or_xdg_config_changes",
+            "kit_git_config::config_watch_reloads_only_when_repo_global_or_xdg_config_changes",
             "--exact",
             "--nocapture",
         ])

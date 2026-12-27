@@ -2,9 +2,8 @@
 //! matches current file tree against all versions of the change first, and
 //! falls back to the first version so later collaborator versions are 3-way
 //! merged by `adopt` without overwriting them (`docs/core/merge.md`).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};

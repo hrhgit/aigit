@@ -1,8 +1,9 @@
 //! Only the processes and scratch space of the finished test belong to the runner.
-mod common;
 
+#[cfg(unix)]
+use crate::common;
+use crate::common::Lab;
 use aigit_test::platform;
-use common::Lab;
 use std::fs;
 use std::process::Command;
 

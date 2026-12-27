@@ -2,9 +2,8 @@
 //! `aigit-work.json`, no drift between `dirs`/`show`/`status`, clean clearing
 //! across close/new/abandon/land, and failed-command isolation (migrated and
 //! refactored from `workdir_describe_and_labels.rs`).
-mod common;
 
-use common::{Lab, ReleaseGate, landed};
+use crate::common::{Lab, ReleaseGate, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

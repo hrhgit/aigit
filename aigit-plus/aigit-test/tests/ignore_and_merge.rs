@@ -1,8 +1,6 @@
 //! Integration tests for `aigit-test.ignore` and `aigit-test.block.<name>.merge`.
 
-mod common;
-
-use common::Lab;
+use crate::common::Lab;
 use std::fs;
 
 fn setup_two_blocks(lab: &Lab, log_s: &str, cmd_a: &str, cmd_b: &str) {

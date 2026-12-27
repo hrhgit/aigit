@@ -3,11 +3,9 @@
 //! never move main back), joining or settling divergence, toggling
 //! `aigit.follow`, and centers without remembered state
 //! (docs/core/main-branch.md; docs/core/acceptance/README.md #29, #30, #40, #41, #48, #49, #113).
-#[path = "../common/mod.rs"]
-mod common;
 mod rewrite;
 
-use common::{Lab, MAIN, landed, mirror, moves_of_main, parents, strings};
+use crate::common::{self, Lab, MAIN, landed, mirror, moves_of_main, parents, strings};
 use serde_json::{Value, json};
 
 // 别处落地之后，检出了 main 分支的目录自己跟上：分支、HEAD、文件一起往前，没提交的修改留着。

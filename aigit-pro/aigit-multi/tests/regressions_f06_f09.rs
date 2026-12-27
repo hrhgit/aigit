@@ -1,7 +1,6 @@
 //! 审计报告 F-06…F-09（landed 现算、同改动多次落地、归属唯一规则、手工推 main）回归测试。
 
-mod common;
-use common::{Cluster, Machine, PausedRun};
+use crate::common::{Cluster, Machine, PausedRun};
 use serde_json::json;
 
 fn enqueue_and_land(m: &Machine, cid: &str, ver: &str) -> String {

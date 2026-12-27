@@ -1,8 +1,7 @@
 //! Where a change was published from: `show` says it, after the change is
 //! closed too, and says when that directory is gone.
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{Lab, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

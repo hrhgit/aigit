@@ -1,7 +1,6 @@
 //! Tests for architecture review items #12, #13, #15 and `queue run`'s `brought` field.
-mod common;
 
-use common::{AIGIT, Lab, MAIN, test_path};
+use crate::common::{self, AIGIT, Lab, MAIN, test_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

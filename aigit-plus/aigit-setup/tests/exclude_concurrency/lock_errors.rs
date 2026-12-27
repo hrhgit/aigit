@@ -1,6 +1,6 @@
 //! 锁忙超时、符号链接锁拒绝与只读预演不建锁的边界回归。
 
-use crate::harness::{
+use super::harness::{
     USER_HEADER, demo_setup_payload, exclude_lock_path, exclude_text, parse_json_output,
     setup_dual_host_env, spawn_with_stdin,
 };

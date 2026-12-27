@@ -1,9 +1,8 @@
 //! 机器身份与故障恢复：机器号重复（13）、注销与接回（14）、旧现状单后到（20）、
 //! format/merge_rules 警报、每步之间被杀恢复（7）、推送成功回答丢失（8）、断网重连（6）。
 
-mod common;
+use crate::common::{Cluster, collect_git_trace, write_manifest_commit};
 use aigit_multi::manifest::{self, Manifest, ParsedManifest};
-use common::{Cluster, collect_git_trace, write_manifest_commit};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;

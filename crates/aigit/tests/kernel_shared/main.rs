@@ -7,14 +7,12 @@
 //!
 //! All tests run real `aigit` processes across two independent `aigit init`
 //! centers connected only via `git fetch` (no sync daemon).
-#[path = "../common/mod.rs"]
-mod common;
 
 mod basics;
 mod reverts_and_recovery;
 mod review_bugs;
 
-use common::{Lab, MAIN, Run};
+use crate::common::{self, Lab, MAIN, Run};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;

@@ -1,8 +1,8 @@
 //! Single-path WriteStep rollback recovery, moved-HEAD rollback, read-only status,
 //! and abandon ordering / index.lock consistency (W02, W03, W05, W07, W08, W22, W23, W25).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

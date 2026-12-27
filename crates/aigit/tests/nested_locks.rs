@@ -4,9 +4,8 @@
 //! Covers `{pre-land, followCommand, on-event}` × `{status, publish, queue wait, plugin run}`:
 //! every combination must either succeed immediately or fail immediately with
 //! `nested` naming the held lock and holder PID — never wait until timeout.
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{self, Lab, landed};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

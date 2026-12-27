@@ -1,7 +1,6 @@
 //! Local test selection must be independent of the trunk worker and of peer worktrees.
-mod common;
 
-use common::{Lab, RunOut};
+use crate::common::{Lab, RunOut};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

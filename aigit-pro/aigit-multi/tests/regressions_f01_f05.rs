@@ -1,7 +1,6 @@
 //! 审计报告 F-01…F-05（旧单覆盖、install 空单、非原子删除、版本拒收）回归测试。
 
-mod common;
-use common::{Cluster, PausedRun, has_alarm};
+use crate::common::{Cluster, PausedRun, has_alarm};
 use serde_json::json;
 use std::fs;
 

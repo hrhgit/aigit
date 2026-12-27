@@ -1,8 +1,7 @@
 //! Working-directory status keeps peer alarms out of the task view. Only a
 //! matching tests note and actual plugin receipt justify a delivery label.
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 

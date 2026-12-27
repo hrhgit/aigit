@@ -1,11 +1,9 @@
 //! Real CLI scenarios from docs/multi/revert-findings.md (#193–195).
 mod binding;
 mod blocking;
-#[path = "../common/mod.rs"]
-mod common;
 mod multi;
 mod paths;
-use common::{Lab, landed};
+use crate::common::{Lab, landed};
 use serde_json::{Value, json};
 use std::path::Path;
 

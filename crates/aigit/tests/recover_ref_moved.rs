@@ -3,9 +3,9 @@
 //! files back under a successor commit, and keeps the scene when the evidence
 //! is not enough (docs/core/workdir.md "并入主干"; the cases without enough
 //! evidence are in `recover_unsettled.rs`).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use std::path::{Path, PathBuf};
 
 fn gitdir(lab: &Lab, dir: &Path) -> PathBuf {

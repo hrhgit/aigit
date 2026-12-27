@@ -1,9 +1,7 @@
 //! 集成测试：新工作目录 `dir_connected` 自动接宿主 hook（含失败进 `aigit status` 警报不挡 connect）、
 //! 已有目录重跑补装与 `--check` 检出、`info/exclude` 写入与撤销、宿主汇总与未配 `aigit-test.cmd` 提示。
 
-mod common;
-
-use common::{Env, wait_setup_events};
+use crate::common::{self, Env, wait_setup_events};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

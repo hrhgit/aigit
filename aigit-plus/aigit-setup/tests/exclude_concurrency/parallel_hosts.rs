@@ -1,11 +1,11 @@
 //! 并行宿主安装与跨工作树反向写入的真实进程屏障回归。
 
-use crate::common::Env;
-use crate::harness::{
+use super::harness::{
     DEMO_BLOCK, USER_HEADER, agent_host_setup_payload, demo_setup_payload, exclude_lock_path,
     exclude_text, parse_json_output, prepare_demo_copy, release_barrier, setup_dual_host_env,
     spawn_with_stdin,
 };
+use crate::common::Env;
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_until};
 use std::fs;

@@ -195,7 +195,8 @@ fn cross_process_concurrent_saves_preserve_all_owners_and_paths() {
 
     let tmp = TempDir::new("swarm");
     let (repo, linked_wt) = init_repo_with_worktree(&tmp.0);
-    let test_name = "cross_process_concurrent_saves_preserve_all_owners_and_paths";
+    let test_name =
+        "kit_owned_concurrency::cross_process_concurrent_saves_preserve_all_owners_and_paths";
 
     for (label, target) in [("main", &repo), ("linked", &linked_wt)] {
         let coord = tmp.0.join(format!("coord-{label}"));
@@ -323,7 +324,8 @@ fn cross_process_barrier_serializes_delete_vs_add_and_same_path_claim() {
 
     let tmp = TempDir::new("barrier");
     let (_repo, wt) = init_repo_with_worktree(&tmp.0);
-    let test_name = "cross_process_barrier_serializes_delete_vs_add_and_same_path_claim";
+    let test_name =
+        "kit_owned_concurrency::cross_process_barrier_serializes_delete_vs_add_and_same_path_claim";
     let lock = owned::manifest_lock_path(&wt).unwrap();
 
     // Case 1: holder clears owner-a (deletes manifest) while owner-b waits to add b.txt.

@@ -2,8 +2,8 @@
 //! `followCommand` is paused: both direct landing completion and exact
 //! `landed` event delivery must happen before `followCommand` returns, without
 //! any query command or manual `plugin run` kicking event delivery.
-use super::common::{Lab, ReleaseGate, Run, wait_locks_free};
 use super::{before_follow_returns, head, slow_follow};
+use crate::common::{Lab, ReleaseGate, Run, wait_locks_free};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

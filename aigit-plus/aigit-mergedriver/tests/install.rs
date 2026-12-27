@@ -1,7 +1,7 @@
 //! `install` / `uninstall` 只动 git 的配置；`status --json` 的计数。
 
-mod common;
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 
 const BASE: &str = "a\nb\n";
 

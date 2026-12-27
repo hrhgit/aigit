@@ -1,7 +1,7 @@
 //! `rules`（按配置填数字、0 关掉一条）和 `install` / `uninstall`。
 
-mod common;
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 
 #[test]
 fn rules_default_text() {

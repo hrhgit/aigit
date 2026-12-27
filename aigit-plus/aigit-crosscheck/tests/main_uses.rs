@@ -1,7 +1,6 @@
 //! 名字交叉检查对称的一种：用名字的一方先落地，删名字的一方还在途。
 
-mod common;
-use common::{Lab, MAIN};
+use crate::common::{Lab, MAIN};
 use serde_json::Value;
 use std::path::Path;
 

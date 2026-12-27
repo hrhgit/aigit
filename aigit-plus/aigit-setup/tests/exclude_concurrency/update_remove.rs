@@ -1,10 +1,10 @@
 //! 更新/移除双向并发组合与同 `# aigit-setup` 块并发重算的真实进程屏障回归。
 
-use crate::common::{Env, MERGING_CLAUDE};
-use crate::harness::{
+use super::harness::{
     DEMO_BLOCK, USER_HEADER, demo_setup_payload, exclude_text, host_setup_payload, release_barrier,
     setup_dual_host_env, spawn_with_stdin,
 };
+use crate::common::{Env, MERGING_CLAUDE};
 use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_until};
 use std::fs;
 use std::time::Duration;

@@ -1,8 +1,7 @@
 //! 名字交叉检查改用依赖图（`docs/plus/crosscheck.md` 的“名字怎么切”、`graph.md` 要测的第 3 条）：
 //! 图知道的文件里注释、字符串里碰巧同名的不算；图说“不知道”的文件照旧按文本查。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 
 /// a 删掉 `old_helper`。
 fn deleter(lab: &Lab) -> String {

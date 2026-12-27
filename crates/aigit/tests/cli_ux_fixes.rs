@@ -3,9 +3,8 @@
 //! - Finding 4-6: `aigit revert <change-id>` falls back to trunk git history for remote landings
 //! - Finding 4-1: `aigit status` text reports uncommitted working-tree edits read-only
 //! - Finding 4-2: `aigit land` / `aigit revert` wait briefly for main checkout alignment
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{Lab, landed};
 use serde_json::json;
 use std::fs;
 use std::io::Write;

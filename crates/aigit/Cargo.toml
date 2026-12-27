@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "aigit"
 version.workspace = true
 edition.workspace = true
@@ -24,3 +25,64 @@ proptest = "1"
 # `cargo test --lib --bins` skips `tests/` and triggers Cargo's
 # `cargo::unused_dependencies` false positive on this bin-only package.
 unused_dependencies = "allow"
+
+[[test]]
+name = "cli_plugins"
+path = "tests/cli_plugins.rs"
+
+[[test]]
+name = "kernel_and_queue"
+path = "tests/kernel_and_queue.rs"
+
+[[test]]
+name = "main_recovery"
+path = "tests/main_recovery.rs"
+
+[[test]]
+name = "workdirs"
+path = "tests/workdirs.rs"
+
+# Checks the kernel interface against source and documentation.
+[[test]]
+name = "kernel_interface"
+path = "tests/kernel_interface.rs"
+
+# Scans the source for violations of the kernel boundary.
+[[test]]
+name = "kernel_line"
+path = "tests/kernel_line/main.rs"
+
+# Workspace-wide source and test registration checks.
+[[test]]
+name = "no_prose_match"
+path = "tests/no_prose_match.rs"
+
+# Measures plugin status overhead and parallel execution.
+[[test]]
+name = "plugin_iface"
+path = "tests/plugin_iface.rs"
+
+# Measures queue latency without other integration tests.
+[[test]]
+name = "queue_speed"
+path = "tests/queue_speed.rs"
+
+# Runs the standalone packaging and installation checks.
+[[test]]
+name = "release"
+path = "tests/release/main.rs"
+
+# Standalone fault simulation and seed replay.
+[[test]]
+name = "sim"
+path = "tests/sim/main.rs"
+
+# Preserves the scheduling boundary for the background-follow race scenarios.
+[[test]]
+name = "spread_follow"
+path = "tests/spread_follow.rs"
+
+# Measures publish cost without other integration tests.
+[[test]]
+name = "speed"
+path = "tests/speed.rs"

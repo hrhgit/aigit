@@ -6,9 +6,7 @@
 //! - broken or missing report falls back to exit code, reports reason, and preserves baseline;
 //! - blocks without `report` configured behave strictly by exit code, and unrun blocks are skipped.
 
-mod common;
-
-use common::{Lab, agent_bin};
+use crate::common::{Lab, agent_bin};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

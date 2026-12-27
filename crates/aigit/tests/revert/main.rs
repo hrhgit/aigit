@@ -1,11 +1,9 @@
 //! Taking one landing back out of main (docs/core/merge.md, "撤回一次落地";
 //! docs/core/acceptance/README.md #94-#100, #119-#121).
-#[path = "../common/mod.rs"]
-mod common;
 mod to;
 
+use crate::common::{self, Lab, MAIN};
 use aigit_store::{Database, Durability};
-use common::{Lab, MAIN};
 use serde_json::{Value, json};
 
 /// Change line `n` in a new directory and land it; returns the change.

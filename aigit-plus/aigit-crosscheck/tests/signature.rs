@@ -1,9 +1,8 @@
 //! 签名版交叉检查和先扩后收的发现（`docs/plus/graph.md` 要测的第 4 条）：一个改动改了签名，另一个
 //! 在途改动按旧签名新写了调用，两边各收到话、挂在对的文件上；改签名的一方先落地、后落地各一遍。
 
-mod common;
+use crate::common::Lab;
 use aigit_plugin_kit::aigit::MERGE_MAIN;
-use common::Lab;
 use std::path::{Path, PathBuf};
 
 const OLD_SIG: &str = "pub fn keep_me()";

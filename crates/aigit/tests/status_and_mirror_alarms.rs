@@ -2,9 +2,8 @@
 //! last-landed notice (#30), per-source lookback and older-commit wording for
 //! main notes (#40), and `branch_note` / status alarms when `main` checkout
 //! is blocked by uncommitted edits (#55).
-mod common;
 
-use common::{Lab, event_storage::EventStorage, landed};
+use crate::common::{self, Lab, event_storage::EventStorage, landed};
 use serde_json::json;
 
 fn note(lab: &Lab, commit: &str, text: &str) {

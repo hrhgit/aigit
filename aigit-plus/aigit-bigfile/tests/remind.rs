@@ -1,7 +1,6 @@
 //! 提醒 agent：撑过上限、本来就超又变长、只过提醒线、请求落地时插话、没装 aigit-agent。
 
-mod common;
-use common::{Lab, lines, text_of};
+use crate::common::{Lab, lines, text_of};
 use std::path::Path;
 
 const NOTICE_BIG: &str = "aigit-bigfile:notice:src/big.rs";

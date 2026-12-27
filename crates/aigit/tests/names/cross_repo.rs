@@ -1,7 +1,7 @@
 //! Cross-repo name propagation (#149) and optional `who` on revert/rollback.
 
+use super::trailer;
 use crate::common::{self, Lab, MAIN, landed};
-use crate::trailer;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

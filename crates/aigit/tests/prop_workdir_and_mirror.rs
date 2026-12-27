@@ -5,9 +5,7 @@
 //! 依据 docs/core/workdir.md、merge.md“断电之后”、main-branch.md、plugins.md 与
 //! docs/core/acceptance/README.md #52, #79, #81。
 
-mod common;
-
-use common::{Lab, WAIT_LIMIT};
+use crate::common::{self, Lab, WAIT_LIMIT};
 use proptest::prelude::*;
 use std::fs;
 use std::sync::mpsc;

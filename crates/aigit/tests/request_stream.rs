@@ -2,9 +2,9 @@
 //! stamped center/config reopening, no pre-request align/close_gone/notice,
 //! stdout flushed before `finish()`, `done()` after `finish()`, and unified
 //! event cursor registration (`docs/core/commands.md`).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};

@@ -3,9 +3,10 @@
 //! - `--path` pointing to an entire ignored directory is rejected without falling back to full scan;
 //! - non-directory intermediate segments, lexical `..` over missing segments, and `.git` traversal are rejected;
 //! - mid-snapshot worktree disappearance reports `worktree_missing` and leaves `aigit-index` untouched via atomic temp rename.
-mod common;
 
-use common::Lab;
+#[cfg(unix)]
+use crate::common;
+use crate::common::Lab;
 use std::fs;
 use std::path::{Path, PathBuf};
 

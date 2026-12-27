@@ -3,9 +3,8 @@
 //! (same-HEAD `abandon`, `already_there` staged `sync`, and file-only `WriteStep`
 //! rollback), while keeping unrelated dirty/untracked files and concurrent
 //! `git add` edits intact.
-mod common;
 
-use common::{LINES, Lab, landed, next_second};
+use crate::common::{LINES, Lab, landed, next_second};
 use std::fs;
 use std::path::Path;
 

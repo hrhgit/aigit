@@ -1,8 +1,7 @@
 //! Post-commit hook recovery, journal error handling, and commit encoding
 //! preservation (`crates/aigit/src/mainhook/`).
-mod common;
 
-use common::{Lab, MAIN, landed, parents};
+use crate::common::{self, Lab, MAIN, landed, parents};
 use std::fs;
 use std::path::Path;
 use std::process::Command;

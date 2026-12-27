@@ -1,9 +1,9 @@
 //! Remembered merges follow the merge rules: a merge driver put in or taken
 //! out takes effect at once, not when a side next records a version
 //! (docs/core/merge.md).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 
 fn mark_all_stale(lab: &Lab) {
     common::native_put_json(

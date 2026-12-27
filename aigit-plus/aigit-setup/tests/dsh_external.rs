@@ -1,8 +1,6 @@
 //! Black-box setup regressions for dsh as an external, global-only v1 host.
 
-mod common;
-
-use common::{Env, step};
+use crate::common::{Env, step};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

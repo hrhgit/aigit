@@ -1,10 +1,8 @@
 //! 集成测试：项目级 `agy` 安装保留额外用户文件且不误判升级，同时仍检测包内文件缺失、
 //! 手改和包内同名符号链接，不误删、不改变文件归属链。
 
-mod common;
-
+use crate::common::{self, Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path};
 use aigit_plugin_kit::testing::{build_bin, link_bin};
-use common::{Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -3,16 +3,17 @@
 //! `owned::refresh` 以及真实 `aigit setup` 与 `aigit setup --host claude` 安装同一工作目录时，
 //! 不得丢失任一宿主的归属条目，也不得破坏其他生成者（`other`）的条目。
 
-mod common;
-
+#[cfg(unix)]
+use crate::common::{Env, manifest_path};
 use aigit_plugin_kit::owned as kit_owned;
 use aigit_plugin_kit::testing::wait_for_ok;
 use aigit_setup::owned as setup_owned;
-use common::{Env, manifest_path};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const MODE_ENV: &str = "AIGIT_SETUP_OWNED_CONC_MODE";
@@ -176,7 +177,7 @@ fn cross_process_setup_owned_baseline_record_and_refresh_do_not_drop_claims() {
     )
     .unwrap();
 
-    let test_name = "cross_process_setup_owned_baseline_record_and_refresh_do_not_drop_claims";
+    let test_name = "owned_concurrency::cross_process_setup_owned_baseline_record_and_refresh_do_not_drop_claims";
     let modes = ["agy", "claude", "refresh"];
     let children: Vec<Child> = modes
         .iter()

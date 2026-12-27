@@ -1,8 +1,6 @@
-mod common;
-
+use crate::common::{BIN, find, list, repo};
 use aigit_plugin_kit::fileclass::{CACHE, PRIVATE};
 use aigit_plugin_kit::owned::{self, OwnedFile};
-use common::{BIN, find, list, repo};
 use serde_json::{Value, json};
 use std::fs;
 

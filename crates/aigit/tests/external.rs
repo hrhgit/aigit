@@ -1,8 +1,7 @@
 //! `aigit <name> …` runs the plugin `aigit-<name>`; the global `--json`
 //! goes to it wherever it is written.
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 
 // 146. `aigit --json <插件> …` 和 `aigit <插件> --json …`：插件收到的参数一样；
 // 两处都写了只给一个。

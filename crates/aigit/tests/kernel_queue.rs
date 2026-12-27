@@ -3,9 +3,8 @@
 //! ref refusal, and closed stdout on `--no-wait`
 //! (docs/core/acceptance/README.md #2, #3, #8, #15, #18, #24, #39, #128;
 //! docs/core/merge.md).
-mod common;
 
-use common::{Lab, MAIN, queued};
+use crate::common::{self, Lab, MAIN, queued};
 use serde_json::{Value, json};
 use std::process::Stdio;
 

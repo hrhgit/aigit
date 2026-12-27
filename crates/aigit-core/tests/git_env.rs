@@ -1,10 +1,9 @@
 //! Repository discovery, git configuration (global, included, per-worktree),
 //! and unusual repository formats left to git (docs/core/acceptance/README.md #25,
 //! docs/core/platforms.md).
-mod common;
 
+use crate::common::{How, MAIN, Repo, library_is_off, text};
 use aigit_core::Git;
-use common::{How, MAIN, Repo, library_is_off, text};
 use std::fs;
 #[cfg(windows)]
 use std::process::Command;

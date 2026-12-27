@@ -5,13 +5,11 @@
 //! 4. 损坏状态恢复走锁外 `agent status` 与按目录锁 `--clear`，`status` 只读行为不变。
 #![cfg(unix)]
 
-mod common;
-
-use aigit_plugin_kit::testing::wait_for;
-use common::Lab;
-use common::barrier::{
+use crate::common::Lab;
+use crate::common::barrier::{
     check_lock_busy, dir_lock_busy, dir_seq, finish, release, start, state, wait_at,
 };
+use aigit_plugin_kit::testing::wait_for;
 use serde_json::json;
 use std::fs;
 use std::path::Path;

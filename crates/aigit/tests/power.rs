@@ -1,8 +1,7 @@
 //! Recovery after a power cut that loses recent center writes or interrupts
 //! a work directory's state update.
-mod common;
 
-use common::{
+use crate::common::{
     Lab, helper_version, native_clear_durable_events as clear_durable,
     native_delete_change as delete_change, native_delete_versions as delete_versions,
     native_durable_events as durable, native_event_max as event_max,

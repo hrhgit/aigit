@@ -1,7 +1,7 @@
 //! Passive reads of the AIGITDB1 primary records. Check the facts independently
 //! of the kernel's secondary indexes, including immediately after a crash step.
-use crate::observe::DbRow;
-use crate::replay::CandSnapshot;
+use super::observe::DbRow;
+use super::replay::CandSnapshot;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;

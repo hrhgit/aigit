@@ -2,8 +2,8 @@
 //! `state.json` 丢了从远端现状单恢复 `synced_shared` 仍能认出改写；
 //! 以及第 5 节收版本关闭时的 `synced_shared` 与“撤回未进对端 `synced_shared`”两个等。
 
-mod common;
-use common::Cluster;
+use crate::common;
+use crate::common::Cluster;
 use serde_json::json;
 use std::fs;
 

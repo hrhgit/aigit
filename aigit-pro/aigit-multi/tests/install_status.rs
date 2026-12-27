@@ -1,7 +1,6 @@
 //! `install` / `uninstall`（场景 18、22 的一半）、只读 `status`、非法配置报错与 `--help` 一致性。
 
-mod common;
-use common::{Cluster, MULTI, TestRepo, WAIT_LIMIT, collect_git_trace};
+use crate::common::{self, Cluster, MULTI, TestRepo, WAIT_LIMIT, collect_git_trace};
 use std::collections::BTreeSet;
 use std::fs;
 use std::time::{Duration, Instant};

@@ -1,8 +1,7 @@
 //! Reading refs, objects, commits, missing names, resting the library, and
 //! tree additions (docs/core/acceptance/README.md #25, docs/core/platforms.md).
-mod common;
 
-use common::{BOTH, How, MAIN, Repo, answering, library_is_off};
+use crate::common::{BOTH, How, MAIN, Repo, answering, library_is_off};
 use std::fs;
 
 // 分支被别的进程移动、打包、删除之后，问到的都是当时的位置。

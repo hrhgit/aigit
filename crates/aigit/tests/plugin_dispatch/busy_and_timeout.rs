@@ -1,8 +1,8 @@
 //! Multi-subscriber busy-kick suppression and real `aigit.eventTimeout`
 //! isolation (`docs/plan-local/dispatch.md`, `docs/plugins/on-event.md`,
 //! #70, #71, #73, #170).
+use super::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use crate::common::Lab;
-use crate::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

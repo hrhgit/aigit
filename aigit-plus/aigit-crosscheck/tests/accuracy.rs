@@ -5,8 +5,7 @@
 //! 3. 只拿同语言文件配对（Markdown 删 `Protocol` 不撞 Rust，Rust 删函数不撞 Markdown）；
 //! 4. kmisc W09/W18 漏报复现（`aigit-core` 删 `pub(crate) fn snapshot`，他包同名 `snapshot` 方法/模块不遮蔽命中）。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use std::path::Path;
 
 fn write_and_publish(lab: &Lab, wt: &Path, path: &str, body: &str) -> String {

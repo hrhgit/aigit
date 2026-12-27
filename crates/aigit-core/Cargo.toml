@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "aigit-core"
 version.workspace = true
 edition.workspace = true
@@ -14,3 +15,22 @@ aigit-store = { path = "../aigit-store" }
 
 [dev-dependencies]
 proptest = "1"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+# Mutates the test process environment.
+[[test]]
+name = "git_config_count"
+path = "tests/git_config_count.rs"
+
+# Measures shared store latency and lock hold time.
+[[test]]
+name = "shared_perf"
+path = "tests/shared_perf.rs"
+
+# Measures shared store latency and lock hold time.
+[[test]]
+name = "shared_perf_r3"
+path = "tests/shared_perf_r3.rs"

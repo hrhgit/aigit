@@ -1,5 +1,4 @@
-mod common;
-use common::Lab;
+use crate::common::Lab;
 
 #[test]
 fn history_lists_only_the_twenty_newest_undo_commits() {

@@ -1,7 +1,6 @@
 //! 用真实 Git 接收钩子检查快进、拒收后往前修、SSH 登记身份和卸载。
-mod common;
+use crate::common::{Cluster, MULTI, Machine, has_alarm};
 use aigit_plugin_kit::testing::{RunOut, build_bin};
-use common::{Cluster, MULTI, Machine, has_alarm};
 use std::fs;
 use std::path::Path;
 

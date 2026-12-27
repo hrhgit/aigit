@@ -1,8 +1,6 @@
 //! Deterministic split-todo lifecycle regression for B22.
 
-mod common;
-
-use common::{Lab, lines};
+use crate::common::{Lab, lines};
 
 const SPLIT: &str = "aigit-bigfile:split:src/big.rs";
 

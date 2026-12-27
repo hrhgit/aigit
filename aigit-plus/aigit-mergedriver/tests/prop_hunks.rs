@@ -2,7 +2,7 @@
 //!
 //! 依赖的公开纯计算函数：`aigit_mergedriver::hunks::{Part, Style, parse, solve}`。
 
-mod common;
+use crate::common;
 
 use aigit_mergedriver::hunks::{ConflictStyle, Part, Style, parse, solve};
 use proptest::prelude::*;

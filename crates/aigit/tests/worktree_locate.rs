@@ -3,9 +3,8 @@
 //! validation, non-escaping git commands (including `AIGIT_NO_LIB=1`),
 //! `Unreachable` vs `Gone`, `has_markers` EACCES safety, and unified 7-item
 //! `git_busy` / `branch_in_use` (W02).
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{Lab, landed};
 #[cfg(unix)]
 use serde_json::json;
 use std::fs;

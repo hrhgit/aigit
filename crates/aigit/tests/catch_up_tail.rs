@@ -1,9 +1,8 @@
 //! Unified catch-up tail (`reached_main`), CLI `IN_LINE` vs active `queued` guard,
 //! `follow_by` guards and single-run deduplication, `abandon` close-before-reset
 //! order, `publish_only` empty-version guard, and reverted-change binding (W05).
-mod common;
 
-use common::{Lab, write_exec};
+use crate::common::{self, Lab, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

@@ -1,8 +1,7 @@
 //! 发话前与 `status` 列 `held` 前按文件此刻的内容复核：
 //! 先改超上限随后又 `git checkout` 回原样（或缩回）时不报、已挂着的警报撤掉；没改回的照报。
 
-mod common;
-use common::{Lab, lines, text_of};
+use crate::common::{Lab, lines, text_of};
 
 const NOTICE_BIG: &str = "aigit-bigfile:notice:src/big.rs";
 const NOTICE_STAY: &str = "aigit-bigfile:notice:src/stay.rs";

@@ -2,12 +2,11 @@
 //! `advance(shared: true)`, reachable step-batch landing recognition,
 //! pending landings promoted on `publish`, `q1` double-land revert rules,
 //! `verdict` targeting side-branch commits, and `effective_base` across merges.
-mod common;
 
+use crate::common::Repo;
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::Repo;
 use serde_json::{Value, json};
 use std::fs;
 

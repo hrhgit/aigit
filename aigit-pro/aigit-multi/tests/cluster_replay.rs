@@ -1,7 +1,6 @@
 //! 同一路径下重放小型多机测试。上一轮的磁盘改动不能带到下一轮。
-mod common;
 
-use common::Cluster;
+use crate::common::Cluster;
 use std::fs;
 
 #[test]

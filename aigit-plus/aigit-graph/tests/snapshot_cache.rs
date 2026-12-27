@@ -3,10 +3,9 @@
 //! - 坏基准快照与对象库缺失的旧树号不阻断增量/全量重建；
 //! - 多进程并发建同一棵树结果一致、无损坏、无残留 `.tmp.*`。
 
-mod common;
-
+use crate::common;
+use crate::common::Lab;
 use aigit_graph::{Graph, PARSER_VERSION, cache};
-use common::Lab;
 use std::fs;
 use std::path::Path;
 

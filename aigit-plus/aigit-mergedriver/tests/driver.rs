@@ -1,7 +1,6 @@
 //! 驱动边界行为：干净合并的退出码、遥测日志失败等。
 
-mod common;
-use common::{DRIVER, Lab};
+use crate::common::{DRIVER, Lab};
 use std::fs;
 use std::process::{Command, Stdio};
 

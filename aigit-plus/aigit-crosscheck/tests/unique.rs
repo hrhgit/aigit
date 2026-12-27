@@ -1,8 +1,8 @@
 //! 唯一编号：按文件名、按行；命中、不命中；先加的一方落地前、落地后。
 
-mod common;
+use crate::common;
+use crate::common::Lab;
 use aigit_plugin_kit::aigit::MERGE_MAIN;
-use common::Lab;
 
 fn migrations_rule(lab: &Lab) {
     let r = lab.repo();

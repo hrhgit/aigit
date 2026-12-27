@@ -1,13 +1,11 @@
 //! Conflict refresh correctness tests (#4) and full-pairwise oracle checks:
 //! cross-baseline renames, directory renames, `.gitattributes` rule changes,
 //! asymmetric landing order (both directions), and phantom rename/delete.
-mod common;
-mod merging;
-#[path = "conflict_oracle/native.rs"]
-mod storage;
+use crate::conflict_storage as storage;
 
-use common::Lab;
-use merging::{conflict_partners, make_commit, publish_raw};
+use crate::common;
+use crate::common::Lab;
+use crate::merging::{self, conflict_partners, make_commit, publish_raw};
 use std::collections::{BTreeMap, BTreeSet};
 
 // #4 (2a): 主干重命名 foo.txt -> bar.txt，落后于主干的 w1 改 foo.txt，新基线 w2 改 bar.txt。

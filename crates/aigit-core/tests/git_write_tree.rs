@@ -1,8 +1,7 @@
 //! Writing the tree of an index inside the process and with `git write-tree`
 //! (docs/core/acceptance/README.md #25, docs/core/performance/write-tree.md).
-mod common;
 
-use common::{How, Repo, library_is_off, said};
+use crate::common::{How, Repo, library_is_off, said};
 use std::fs;
 use std::path::{Path, PathBuf};
 

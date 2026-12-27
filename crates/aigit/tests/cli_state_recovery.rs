@@ -2,9 +2,8 @@
 //! missing-value semantics), crash-halfway safety for `branch_note` /
 //! `branch_seen` rewrite warnings ("多说不少说"), and `op: "events"` durability
 //! across a simulated power cut.
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{self, Lab, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

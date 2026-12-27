@@ -1,8 +1,8 @@
 //! 端到端场景 4：本机主干段含第三类提交冲突时停下报 `main_conflict` 且不退回、版本照推照收；
 //! 以及 `aigit-multi.alarmAfter` / `not_shared` 警报。
 
-mod common;
-use common::Cluster;
+use crate::common;
+use crate::common::Cluster;
 use serde_json::json;
 
 /// 场景 4：本机那一段里有人在 `main` 上用 git 做的提交和共有主干冲突：

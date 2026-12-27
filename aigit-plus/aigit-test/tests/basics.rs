@@ -1,9 +1,8 @@
 //! End-to-end tests for configuration, install/uninstall, full suite pass/fail,
 //! git notes (`main_note`), `part` mode selection, and content-addressed reuse.
 
-mod common;
-
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use std::fs;
 
 #[test]

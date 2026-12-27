@@ -1,9 +1,7 @@
 //! File declarations protect entire cache blocks and isolate declaration errors.
 
-mod common;
-
+use crate::common::{self, Lab, make_tagged_cache};
 use aigit_plugin_kit::platform;
-use common::{Lab, make_tagged_cache};
 use serde_json::json;
 use std::fs;
 

@@ -1,9 +1,8 @@
 //! 端到端场景 7：三台机器两两交错落地若干次（固定种子小规模随机测试），
 //! 验证最终三台主干完全一致、收敛、且每次落地要么仍在主干上生效、要么被带 `Aigit-Multi-Yield` 的退回撤下，没有第三种。
 
-mod common;
+use crate::common::Cluster;
 use aigit_plugin_kit::git::trailers;
-use common::Cluster;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

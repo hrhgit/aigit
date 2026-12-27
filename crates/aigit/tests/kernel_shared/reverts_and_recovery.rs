@@ -4,7 +4,7 @@
 //! - Remote revert & multi-line rollback via shared trunk (`reverted` event parity);
 //! - Crash recovery (`advance_ref`, `reconcile_mid_batch`, `after_main`);
 //! - Full rebuild parity after clearing landing/revert tables and `meta.last_main`.
-use crate::{
+use super::{
     Pair, advance_env, assert_rebuild_matches, fetch_main, fetch_version, land_line,
     land_lines_from_current_base, make_merge_commit,
 };

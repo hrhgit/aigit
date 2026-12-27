@@ -1,6 +1,5 @@
 //! Multi-step follow blocking notes, detached/virtual change closing, and per-path merges.
-mod common;
-use common::{Lab, write_exec};
+use crate::common::{self, Lab, write_exec};
 use serde_json::json;
 use std::fs;
 

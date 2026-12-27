@@ -2,7 +2,7 @@
 //! one-time stderr notices, and deferring rewrites in background runners
 //! (`queue run` / `plugin run`) so notices always reach a foreground command
 //! (docs/core/main-branch.md, "退回主干").
-use super::common::{Lab, landed, mirror, moves_of_main, parents, strings};
+use crate::common::{Lab, landed, mirror, moves_of_main, parents, strings};
 use std::fs;
 use std::path::Path;
 

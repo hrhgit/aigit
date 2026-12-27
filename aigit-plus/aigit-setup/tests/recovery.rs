@@ -1,9 +1,8 @@
 //! 集成测试：显式恢复路径（`--remove --purge` 清除不支持格式中心、`--repair` 补认领与清理失效本地 `.program`）。
 
-mod common;
-
-use common::{Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path, step};
+use crate::common::{Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path, step};
 use std::fs;
+#[cfg(unix)]
 use std::io::{Seek, SeekFrom, Write};
 use std::process::Command;
 

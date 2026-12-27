@@ -1,8 +1,7 @@
 //! 缓存使用信号、空间紧排序与停线、`low_space` / `clean_failed` 警报（方案第 4、5 条）。
 
-mod common;
+use crate::common::{self, Lab, make_tagged_cache, set_tree_age};
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
-use common::{Lab, make_tagged_cache, set_tree_age};
 use std::fs;
 use std::fs::File;
 use std::process::{Command, Stdio};

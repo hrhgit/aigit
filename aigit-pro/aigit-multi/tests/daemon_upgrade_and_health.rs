@@ -1,11 +1,10 @@
 //! 常驻同步程序升级自退出、旧版本 `status` 提示、连不上本机中心诊断与零僵尸子进程测试。
 
-mod common;
+use crate::common::{Cluster, WAIT_LIMIT, spawn_daemon, wait_until};
+#[cfg(unix)]
+use crate::common::{MULTI, ManagedChild, wait_for_ok};
 #[cfg(unix)]
 use aigit_plugin_kit::platform;
-use common::{Cluster, WAIT_LIMIT, spawn_daemon, wait_until};
-#[cfg(unix)]
-use common::{MULTI, ManagedChild, wait_for_ok};
 use serde_json::{Value, json};
 use std::fs;
 #[cfg(unix)]

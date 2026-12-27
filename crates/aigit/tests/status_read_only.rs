@@ -3,11 +3,10 @@
 //! snapshot per command, status/events consistency under concurrent writes,
 //! and own commits beneath catch-up merge reporting (W03 #6, W04 #2/#3,
 //! followups 81②; migrated from `workdir_status_consistency.rs`).
-mod common;
 
 #[cfg(unix)]
-use common::AIGIT;
-use common::{Lab, event_storage::EventStorage, landed};
+use crate::common::{self, AIGIT};
+use crate::common::{Lab, event_storage::EventStorage, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

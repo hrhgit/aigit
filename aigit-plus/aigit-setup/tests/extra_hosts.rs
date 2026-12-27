@@ -3,11 +3,10 @@
 //!
 //! 底座用假程序：只接 `host setup`（按标志文件模拟各种回答，状态记在临时目录），其余子命令转给真 `aigit-agent`。
 
-mod common;
 #[path = "extra_hosts/scope.rs"]
 mod scope;
 
-use common::{Env, step, wait_setup_events};
+use crate::common::{Env, step, wait_setup_events};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

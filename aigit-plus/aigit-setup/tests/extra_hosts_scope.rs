@@ -4,10 +4,8 @@
 //! 2. 不支持请求范围时按已有约定明确拒绝，绝不隐式切换 `global`；
 //! 3. `--global` 预演、安装、移除都给出影响范围提示，计划只读，且绝不凭空捏造路径。
 
-mod common;
-
+use crate::common::{Env, SETUP_BIN, step};
 use aigit_plugin_kit::testing::{build_bin, link_bin, write_exec};
-use common::{Env, SETUP_BIN, step};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

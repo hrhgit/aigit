@@ -1,8 +1,7 @@
 //! Newly ignored or `git rm --cached` files leave `aigit-index`, while files
 //! tracked in `HEAD` or force-added to the real index (`git add -f`) stay.
-mod common;
 
-use common::{Lab, MAIN};
+use crate::common::{Lab, MAIN};
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};

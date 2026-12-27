@@ -1,9 +1,9 @@
 //! Plugin event subscriptions (`aigit.<name>.events`), bare-repo
 //! `aigit status`, and `status.json` fast path (`docs/plugins/on-event.md`,
 //! `docs/plugins/status.md`, W18, followups #83).
-mod common;
 
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;

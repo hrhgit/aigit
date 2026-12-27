@@ -5,11 +5,11 @@
 //! 4) 部分清理后遇并发变化保留变化块 并准确落盘，跨文件系统与同文件系统缓存一同清理；
 //! 5) 复核后出现打开缓存文件的进程时保留缓存。常规手动清理可用，即时清理须能读取进程表。
 
-mod common;
-
+#[cfg(unix)]
+use crate::common::set_worktree_age;
+use crate::common::{self, DISK, Lab, Out, make_tagged_cache};
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
-use common::{DISK, Lab, Out, make_tagged_cache, set_worktree_age};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

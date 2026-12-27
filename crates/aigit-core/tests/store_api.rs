@@ -1,11 +1,10 @@
 //! Contract tests for encapsulated `Store` metadata/lock APIs.
-mod common;
 
+use crate::common::{Repo, durable_events, meta_value, set_meta};
 use aigit_core::git::MAIN;
 use aigit_core::platform::{lock_at, try_take};
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::{Repo, durable_events, meta_value, set_meta};
 use serde_json::json;
 use std::fs;
 

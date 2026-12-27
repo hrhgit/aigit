@@ -3,8 +3,7 @@
 //! 依赖图知道的文件（`.rs`、`.py`、`.ts`）只算代码里的名字，命中都是 `code`；注释、字符串的分类只在
 //! 图不知道的文件（这里用 `.c`、`.sh`）上按文本切时用到，所以这些例子放在那样的文件里。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use std::collections::HashMap;
 
 #[test]

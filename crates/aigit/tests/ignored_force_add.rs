@@ -2,9 +2,8 @@
 //! a private `aigit-index`: add direction follows the user's real index across
 //! full scans (`publish`/`sync`/`land`) and `publish --path`, with zero extra
 //! git processes in steady state when the real index has not changed.
-mod common;
 
-use common::{Lab, MAIN};
+use crate::common::{Lab, MAIN};
 use std::fs;
 use std::path::{Path, PathBuf};
 

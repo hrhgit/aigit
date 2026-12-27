@@ -3,9 +3,8 @@
 //! `merging`/`following` or renames corrupt `aigit-work.json`), X38 (`abandon`
 //! on main checkout with un-ingested commits), X43 (computed `caught_up_from`/
 //! `to`), and X33 (`dirs --status` criss-cross base).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -3,12 +3,11 @@
 //! version-level verdicts, late/obsolete candidate verdicts, out-of-order
 //! landing, zero-check immediate landing, verdict withdrawal, and the three
 //! `expect` write guards (`enqueue to`, `advance`, `cancel`).
-mod common;
 
 #[path = "kernel_verdicts/native.rs"]
 mod storage;
 
-use common::{Lab, MAIN, queued};
+use crate::common::{Lab, MAIN, queued};
 use serde_json::json;
 use std::fs;
 

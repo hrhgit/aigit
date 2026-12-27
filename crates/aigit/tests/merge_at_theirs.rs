@@ -1,8 +1,7 @@
 //! Kernel `op:"merge"` with `change` and `theirs`: the change's landings and
 //! reverts count as of `theirs`, so following trunk one step at a time across
 //! the change's own landings merges cleanly (docs/core/merge.md).
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 use std::path::Path;
 

@@ -1,8 +1,6 @@
 //! 网页总览：`docs/plus/web.md` 的“要测的”1–4（第 5 条是第二版的）。
 
-mod common;
-
-use common::{Lab, Sse, get, get_json};
+use crate::common::{self, Lab, Sse, get, get_json};
 use serde_json::{Value, json};
 use std::time::Duration;
 

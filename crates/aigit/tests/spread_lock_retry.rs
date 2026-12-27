@@ -1,9 +1,8 @@
 //! A transient worktree or Git lock delays only the affected directory. The
 //! next wakeup must suffice without advancing main, with no busy loop while
 //! the lock is held (docs/core/workdir.md).
-mod common;
 
-use common::{Lab, ReleaseGate, WAIT_LIMIT, landed, strings};
+use crate::common::{self, Lab, ReleaseGate, WAIT_LIMIT, landed, strings};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

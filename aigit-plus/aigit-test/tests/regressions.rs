@@ -8,11 +8,9 @@
 //! - never caching transient `report_error` for 30 days
 //! - accurate `untested` count during bisect
 
-mod common;
-
+use crate::common::{Lab, agent_bin};
 use aigit_test::config::Config;
 use aigit_test::git::Repo;
-use common::{Lab, agent_bin};
 use serde_json::Value;
 use std::fs;
 use std::process::Command;

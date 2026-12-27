@@ -5,12 +5,10 @@
 //! re-landing (R-04); an entry left without a candidate is settled by an
 //! external landing without breaking the center (R-11); the git program is
 //! found the same way inside and outside a git hook (R-06/R-25/R-26).
-#[path = "../common/mod.rs"]
-mod common;
 mod git_program;
 mod queue_settle;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::Value;
 
 /// The answer to a request that must succeed.

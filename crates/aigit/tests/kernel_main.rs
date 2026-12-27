@@ -2,9 +2,8 @@
 //! external commits and rewritten main history
 //! (docs/core/acceptance/README.md #9, #10, #11, #14, #26, #27, #33, #34, #123;
 //! docs/core/merge.md, docs/core/storage.md).
-mod common;
 
-use common::{Lab, MAIN, helper_version, queued};
+use crate::common::{self, Lab, MAIN, helper_version, queued};
 use serde_json::{Value, json};
 use std::time::Duration;
 

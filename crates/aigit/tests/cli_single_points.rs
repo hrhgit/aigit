@@ -4,9 +4,8 @@
 //! - `status --json` `queue_alarms` includes `enqueued`
 //! - `plugin remove` deletes `hook_health:<name>`; cleared marks delete rows instead of writing `""`
 //! - `aigit publish && aigit status` prints the auto-caught-up line only once
-mod common;
 
-use common::{Lab, next_second};
+use crate::common::{Lab, next_second};
 use rusqlite::Connection;
 use serde_json::json;
 use std::fs;

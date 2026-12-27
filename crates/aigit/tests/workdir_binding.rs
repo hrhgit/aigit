@@ -1,7 +1,6 @@
 //! Directory attachment, origin reporting, and cleanup.
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{self, Lab, landed};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};

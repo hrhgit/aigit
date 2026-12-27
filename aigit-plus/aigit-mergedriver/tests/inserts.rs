@@ -1,7 +1,6 @@
 //! 内置规则：两边在同一处各插了几行时两边都留，改同一行的照样冲突，插的一样只留一份。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 
 pub const REG: &str = "COMMANDS = {\n    \"add\": cmd_add,\n    \"list\": cmd_list,\n}\n\n\ndef cmd_add(args):\n    return 0\n\n\ndef cmd_list(args):\n    return 0\n";
 

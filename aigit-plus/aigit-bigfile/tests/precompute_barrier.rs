@@ -6,8 +6,7 @@
 //! 平台说明：依赖 POSIX `sh` 包装 `git` 拦截 `diff-tree`，按 `#[cfg(unix)]` 编入。
 #![cfg(unix)]
 
-mod common;
-use common::{BIGFILE, Lab, aigit_bin, lines};
+use crate::common::{BIGFILE, Lab, aigit_bin, lines};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;

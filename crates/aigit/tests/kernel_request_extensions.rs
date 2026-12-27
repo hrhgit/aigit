@@ -1,9 +1,8 @@
 //! Kernel request extensions: `changes` filters (`attached`, `dir_id`, `heads`,
 //! `dir.attached`), `merge` with `theirs`, `connect` (`dir_connected` + disk
 //! durability), and per-request advisory `warnings`.
-mod common;
 
-use common::{Lab, helper_version, landed, native_durable_events as read_events_durable};
+use crate::common::{Lab, helper_version, landed, native_durable_events as read_events_durable};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;

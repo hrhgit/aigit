@@ -1,9 +1,8 @@
 //! `aigit publish --catch-up` peer-only catch-up boundaries, own missed-landing
 //! preservation, `aigit.follow=false`, revert + staged-path handling,
 //! `aigit.followCommand`, main checkout, queued-entry guard, and git process cost.
-mod common;
 
-use common::{Lab, Run, landed, write_exec};
+use crate::common::{self, Lab, Run, landed, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::fs::OpenOptions;

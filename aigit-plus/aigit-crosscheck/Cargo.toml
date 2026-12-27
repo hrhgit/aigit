@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "aigit-crosscheck"
 version.workspace = true
 edition.workspace = true
@@ -20,3 +21,7 @@ aigit-graph = { path = "../aigit-graph" }
 
 [dev-dependencies]
 proptest = "1"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

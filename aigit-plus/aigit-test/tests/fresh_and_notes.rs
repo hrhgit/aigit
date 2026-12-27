@@ -2,9 +2,8 @@
 //! on main kept up to date when the result on the same commit changes: the
 //! last paragraph is always the newest result.
 
-mod common;
-
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use std::fs;
 
 /// A command whose verdict comes from a file outside the repository, so the

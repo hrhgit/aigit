@@ -2,9 +2,8 @@
 //! conflicts, uncommitted/ignored blockers, skip conditions, preserving
 //! existing hooks, `core.hooksPath`, repeated `init`, and branch-move races
 //! (docs/core/main-branch.md; docs/core/acceptance/README.md #131-#138).
-mod common;
 
-use common::{Lab, MAIN, landed, mirror, parents, strings};
+use crate::common::{self, Lab, MAIN, landed, mirror, parents, strings};
 use std::fs;
 use std::path::Path;
 use std::process::Command;

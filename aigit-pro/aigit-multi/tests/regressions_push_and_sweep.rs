@@ -1,7 +1,6 @@
 //! 三步推送步骤间/批次间中断恢复，以及每日孤儿清扫回归测试。
 
-mod common;
-use common::{Cluster, Machine};
+use crate::common::{Cluster, Machine};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;

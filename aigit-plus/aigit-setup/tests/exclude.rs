@@ -2,9 +2,7 @@
 //! `aigit publish` 看见；替换旧版整棵 `.claude/`、`.agents/` 规则前盘点所有工作树，保护会突然暴露的
 //! 已有私密文件；盘点有歧义就保持原规则并说明；`--dry-run` 列出同样的判断且不改文件。
 
-mod common;
-
-use common::{Env, MERGING_CLAUDE, is_ignored, step};
+use crate::common::{Env, MERGING_CLAUDE, is_ignored, step};
 use std::fs;
 
 const OLD_BLOCK: &str =

@@ -1,8 +1,7 @@
 //! Path resolution, outside-workdir rejection, symlinks, and non-UTF-8 paths
 //! for `publish --path` (docs/core/acceptance/README.md #79, #81).
-mod common;
 
-use common::{AIGIT, Lab};
+use crate::common::{AIGIT, Lab};
 use std::fs;
 use std::path::Path;
 

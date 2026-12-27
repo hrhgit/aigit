@@ -1,13 +1,11 @@
 //! The smallest cases of the conflict-check review (kfixcf2, S1–S9): each
 //! is checked against what `git merge-tree` itself says, in both modes
 //! (default and `AIGIT_NO_LIB=1`). See docs/core/merge-check.md.
-mod common;
-mod merging;
-#[path = "conflict_oracle/native.rs"]
-mod storage;
+use crate::conflict_storage as storage;
 
-use common::Lab;
-use merging::{
+use crate::common;
+use crate::common::Lab;
+use crate::merging::{
     blob, commit_index_info, conflict_partners, git_merge, make_commit, merge_trees_started,
     publish_raw,
 };

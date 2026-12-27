@@ -1,8 +1,7 @@
 //! Unified `expect` conditional writes, removed parameter/op rejections,
 //! `publish` post-refresh answer freshness, and `who` on revert/rollback entries.
-mod common;
 
-use common::{Lab, helper_version, queued};
+use crate::common::{Lab, helper_version, queued};
 use serde_json::json;
 use std::time::{Duration, Instant};
 

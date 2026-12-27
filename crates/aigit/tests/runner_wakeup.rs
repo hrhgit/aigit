@@ -1,8 +1,7 @@
-mod common;
 #[path = "runner_wakeup/slow_follow_events.rs"]
 mod slow_follow_events;
 
-use common::{Lab, ReleaseGate, write_exec};
+use crate::common::{Lab, ReleaseGate, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

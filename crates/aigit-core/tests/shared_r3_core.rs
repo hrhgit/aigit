@@ -1,11 +1,10 @@
 //! Round-3 kernel landing-record regression tests (`R-01`..`R-13`, `R-22`,
 //! `R-24`, `R-33`, `R-34`, `R-44`).
-mod common;
 
+use crate::common::{Repo, meta_value, min_trunk_step, set_meta};
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::{Repo, meta_value, min_trunk_step, set_meta};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

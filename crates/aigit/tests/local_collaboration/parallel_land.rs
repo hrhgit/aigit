@@ -1,7 +1,7 @@
 //! Two writers share a file. Two queue processes see the same work, and a
 //! third, idle checkout must advance even when one of the writers cannot.
+use super::{NR, assert_trunk_and_main_branch_level, head, staged};
 use crate::common::{LINES, Lab, ReleaseGate, WAIT_LIMIT};
-use crate::{NR, assert_trunk_and_main_branch_level, head, staged};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

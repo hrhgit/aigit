@@ -1,8 +1,6 @@
 //! 网页上动手：`docs/plus/web.md` 要测的第 5 条，口令和来源不对时拒绝，命令失败时页面拿到原因。
 
-mod common;
-
-use common::{Lab, Sse, get, get_json};
+use crate::common::{Lab, Sse, get, get_json};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::Path;

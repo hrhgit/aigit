@@ -1,6 +1,6 @@
 //! 按需建图、`Trees::get_from` 就近增量更新与 `PackageMap` 按 `Cargo.toml` 内容缓存的集成测试。
 
-mod common;
+use crate::common::{Lab, MAIN};
 use aigit_crosscheck::aigit::OpenChange;
 use aigit_crosscheck::check;
 use aigit_crosscheck::code::Trees;
@@ -9,7 +9,6 @@ use aigit_crosscheck::git::Repo;
 use aigit_crosscheck::pkgmap;
 use aigit_crosscheck::resolve::PackageMap;
 use aigit_graph::{Graph, diff_signatures};
-use common::{Lab, MAIN};
 use std::fs;
 
 fn setup_two_crates(lab: &Lab) {

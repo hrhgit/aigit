@@ -1,0 +1,36 @@
+//! Integration test entry.
+
+mod branch_and_yield_ux;
+mod cluster_replay;
+mod common;
+mod daemon_and_events;
+mod daemon_upgrade_and_health;
+mod exchange_model;
+mod facts;
+mod github;
+mod identity_and_faults;
+mod install_status;
+mod local_record;
+mod max;
+mod notify;
+mod regressions_daemon_and_state;
+mod regressions_f01_f05;
+mod regressions_f06_f09;
+mod regressions_f21_f25;
+mod regressions_push_and_sweep;
+mod remote_timeout;
+mod remote_unit;
+mod run_lock;
+mod server;
+mod service;
+mod shared_tests;
+mod sources;
+mod trunk_faults;
+mod trunk_follow_and_merge;
+mod trunk_main_conflict;
+mod trunk_rewritten;
+mod trunk_three_machines;
+mod trunk_yield;
+mod ux_lifecycle_and_messages;
+mod version;
+mod versions_sync;

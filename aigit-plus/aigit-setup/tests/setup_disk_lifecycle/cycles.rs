@@ -1,7 +1,7 @@
 //! 重复装卸联测，覆盖回收规则切换、预置用户配置与收窄忽略规则时的私密文件保护。
 
-use crate::lab::{CLAUDE_CFG, DEMO_CFG, LifecycleLab, assert_kept, find_dir, require_demo_tools};
-use crate::{USER_EXCLUDE_HEADER, assert_json_contains};
+use super::lab::{CLAUDE_CFG, DEMO_CFG, LifecycleLab, assert_kept, find_dir, require_demo_tools};
+use super::{USER_EXCLUDE_HEADER, assert_json_contains};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

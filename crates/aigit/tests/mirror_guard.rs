@@ -2,9 +2,8 @@
 //! unchecked-out branch, rebase/merge midway, unrelated history, rewound main,
 //! ignored files in the way, switching `aigit.main`, gone worktree, symbolic ref
 //! (docs/core/main-branch.md; docs/core/acceptance/README.md #42, #43, #45, #48, #50, #57, #59, #60, #61, #83, #113).
-mod common;
 
-use common::{Lab, MAIN, landed, mirror, strings};
+use crate::common::{self, Lab, MAIN, landed, mirror, strings};
 use serde_json::{Value, json};
 use std::fs;
 

@@ -1,11 +1,9 @@
-mod common;
-
+use crate::common::{self, Cluster, Machine};
 use aigit_plugin_kit::fsutil::probe_lock_busy;
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::testing::{
     WAIT_LIMIT, run_lock_owner, spawn_run_lock_owner, wait_for, wait_until, wait_until_ok,
 };
-use common::{Cluster, Machine};
 use serde_json::Value;
 use std::fs;
 use std::time::Duration;
@@ -111,7 +109,8 @@ fn kill_owner(offline: bool) {
         "run-lock-kill"
     });
     let machine = &cluster.machines[0];
-    let (mut owner, lock, started) = spawn_run_lock_owner(&machine.inner, "owner_process");
+    let (mut owner, lock, started) =
+        spawn_run_lock_owner(&machine.inner, "run_lock::owner_process");
     let daemon = pid(&started);
     assert!(probe_lock_busy(&lock).unwrap());
 

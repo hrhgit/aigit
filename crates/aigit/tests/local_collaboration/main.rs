@@ -4,13 +4,11 @@
 //! `pre-land`, per-subscriber `on-event`, mid-sync recovery, second-parent
 //! shared-trunk landings, and reverts during holds.
 mod abc_flow;
-#[path = "../common/mod.rs"]
-mod common;
 mod parallel_land;
 mod staged_and_recovery;
 mod trunk_and_revert;
 
-use common::{LINES, Lab, MAIN, landed};
+use crate::common::{LINES, Lab, MAIN, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1,9 +1,8 @@
 //! `aigit graph` 外部命令与库查询接口的默认级集成测试。
 
-mod common;
-
+use crate::common;
+use crate::common::Lab;
 use aigit_graph::{DefKind, Graph, RefKind};
-use common::Lab;
 use serde_json::Value;
 
 #[test]

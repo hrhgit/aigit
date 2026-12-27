@@ -3,7 +3,7 @@
 //! - Side-branch merge keeping 2nd-parent landings live + rollback across merge;
 //! - Landing arrives before version (`publish` promotes pending landing once) vs version-first;
 //! - Error & idempotency contracts for `advance(shared: true)`.
-use crate::{
+use super::{
     Pair, advance_env, assert_rebuild_matches, fetch_main, fetch_version, land_line,
     land_lines_from_current_base, make_merge_commit,
 };
@@ -343,8 +343,8 @@ fn scenario3_landing_before_version_matches_version_first() {
     );
 
     assert_eq!(
-        crate::capture_landing_snapshot(&p.a),
-        crate::capture_landing_snapshot(&c),
+        super::capture_landing_snapshot(&p.a),
+        super::capture_landing_snapshot(&c),
         "landing-first (out-of-order publish) must match version-first identically"
     );
     let view_a =

@@ -1,9 +1,8 @@
 //! Integration tests for `aigit status` unpublished commit hints,
 //! reverted-landing body/recovery display (single- and multi-paragraph),
 //! and `aigit show` reverted commit details.
-mod common;
 
-use common::{Lab, landed};
+use crate::common::{Lab, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;

@@ -1,7 +1,7 @@
 //! High-value concurrency, crash/restart recovery, reinstall stale-batch, and
 //! multi-hop nested lock-inheritance scenarios (`docs/plan-local/dispatch.md`).
+use super::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use crate::common::{AIGIT, Lab, landed};
-use crate::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

@@ -1,5 +1,4 @@
-mod common;
-use common::Lab;
+use crate::common::Lab;
 
 #[test]
 fn r05_sync_with_resolved_head_conflict_keeps_other_lines_out_of_head() {

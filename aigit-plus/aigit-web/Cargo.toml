@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "aigit-web"
 version.workspace = true
 edition.workspace = true
@@ -15,3 +16,7 @@ clap.workspace = true
 serde_json.workspace = true
 getrandom = "0.4"
 aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

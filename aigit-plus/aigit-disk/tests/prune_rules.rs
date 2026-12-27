@@ -2,11 +2,9 @@
 //! 跟过主干的“并入主干”合并提交、内容在主干但未合并/主干后改、保留分支、已关改动与其它目录不受影响、
 //! `git worktree remove` 不加 `--force` 拒绝报错、参数校验与锁忙。
 
-mod common;
-
+use crate::common::{self, Lab, make_plain_dir, make_tagged_cache, set_worktree_age};
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
-use common::{Lab, make_plain_dir, make_tagged_cache, set_worktree_age};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;

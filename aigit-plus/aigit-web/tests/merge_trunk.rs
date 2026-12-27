@@ -1,9 +1,7 @@
 //! 多机共有主干合并提交测试：`aigit-web` 的 `main.landings` 按第一父步序排先后，
 //! 同一步里合并提交第二父一侧带进来的落地跟在那一步下面。
 
-mod common;
-
-use common::{Lab, get_json};
+use crate::common::{Lab, get_json};
 use serde_json::json;
 
 fn make_tree(lab: &Lab, base: &str, files: &[(&str, &str)]) -> String {

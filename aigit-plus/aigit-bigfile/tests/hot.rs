@@ -1,7 +1,6 @@
 //! 热点榜：同时在改的改动数、撞上几次、撞在哪一类、现在适不适合拆，和 `aigit-bigfile.days`。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use serde_json::{Value, json};
 
 fn row<'a>(st: &'a Value, path: &str) -> &'a Value {

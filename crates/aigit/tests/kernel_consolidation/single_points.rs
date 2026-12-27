@@ -1,6 +1,6 @@
 //! Regression tests for kernel consolidation Sections 4–5 (unified entry endings,
 //! active-only landing settlement, and single-point fixes).
-use crate::commit_on;
+use super::commit_on;
 use crate::common::{Lab, MAIN, helper_version};
 use serde_json::json;
 

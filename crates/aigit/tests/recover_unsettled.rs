@@ -3,9 +3,8 @@
 //! evidence, otherwise the scene stays, `status` says why, and the only way
 //! out is the existing entry (put the exact commit back) or the explicit
 //! `aigit sync --recover` preview / confirm.
-mod common;
 
-use common::{LINES, Lab};
+use crate::common::{self, LINES, Lab};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

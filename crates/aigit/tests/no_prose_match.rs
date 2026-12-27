@@ -9,6 +9,8 @@
 
 #[path = "source_scan/mod.rs"]
 mod source_scan;
+#[path = "source_scan/test_targets.rs"]
+mod test_targets;
 
 use source_scan::{Tok, collect_rs_files, repo_root, tokenize_prod_with_lines};
 use std::collections::{BTreeMap, BTreeSet};
@@ -439,6 +441,16 @@ fn production_code_never_matches_human_prose() {
             scan_source(&rel, &src, &mut hits);
         }
     }
+
+    let unregistered_tests: Vec<_> = members
+        .iter()
+        .flat_map(|member| test_targets::check_test_targets(&root.join(member)))
+        .collect();
+    assert!(
+        unregistered_tests.is_empty(),
+        "unregistered integration tests:\n{}",
+        unregistered_tests.join("\n")
+    );
 
     assert!(
         scanned_files >= 100,

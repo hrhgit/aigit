@@ -1,6 +1,5 @@
 //! 页面总览从真实多机插件的只读状态列出空闲运行机和最后一次同步位置。
-mod common;
-use common::{Lab, get, get_json};
+use crate::common::{Lab, get, get_json};
 use std::path::Path;
 
 struct Synced<'a>(&'a Lab, Vec<&'a Path>);

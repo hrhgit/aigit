@@ -123,7 +123,7 @@ fn invoked_exe_preserves_symlink_path_and_sibling_aigit_lookup() {
 
     let out = Command::new(&via_cur_plugin)
         .args([
-            "invoked_exe_preserves_symlink_path_and_sibling_aigit_lookup",
+            "platform_exe::invoked_exe_preserves_symlink_path_and_sibling_aigit_lookup",
             "--exact",
             "--nocapture",
         ])
@@ -172,7 +172,7 @@ fn stderr_is_file_distinguishes_matching_and_other_targets() {
     let run = |mode: &str, stderr: Stdio| {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
-                "stderr_is_file_distinguishes_matching_and_other_targets",
+                "platform_exe::stderr_is_file_distinguishes_matching_and_other_targets",
                 "--exact",
                 "--nocapture",
             ])

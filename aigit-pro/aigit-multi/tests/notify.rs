@@ -1,6 +1,5 @@
 //! 验收 19：通知只唤醒同步程序，最终内容来自普通的 git 远端。
-mod common;
-use common::{Cluster, wait_for_ok};
+use crate::common::{Cluster, wait_for_ok};
 use std::time::Instant;
 
 #[test]

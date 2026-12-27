@@ -2,9 +2,8 @@
 //! measured from its base with the landed part on it, whatever main the
 //! directory caught up with in between (docs/core/acceptance/README.md #8, #147;
 //! docs/core/merge.md).
-mod common;
 
-use common::{Lab, MAIN};
+use crate::common::{Lab, MAIN};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 

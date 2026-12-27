@@ -1,8 +1,7 @@
 //! 端到端场景 6：推成合并提交后 `advance` 前被杀恢复无多余合并提交；
 //! 推成后本机又落新改动导致分叉的收敛；让路退回排着时不重复退且 `status` 展示排队条目。
 
-mod common;
-use common::Cluster;
+use crate::common::Cluster;
 use serde_json::json;
 
 /// 场景 6a：推成合并提交以后、`advance` 之前用现有故障注入 `push:1=kill_after` 杀掉，

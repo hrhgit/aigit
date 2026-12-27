@@ -1,11 +1,9 @@
 //! Claude 项目配置的接管、中断重跑与随包路径切换。原生 CLI 由隔离脚本模拟。
 #![cfg(unix)]
 
-mod common;
-
+use crate::common::upgrade::UpgradeEnv;
+use crate::common::{Env, is_ignored, manifest_path, step};
 use aigit_plugin_kit::testing::write_exec;
-use common::upgrade::UpgradeEnv;
-use common::{Env, is_ignored, manifest_path, step};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::symlink;

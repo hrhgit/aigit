@@ -3,9 +3,8 @@
 //! library does in the process instead of a git (the tree of the
 //! directory's own index, docs/core/performance/write-tree.md) changes nothing.
 //! docs/core/acceptance/README.md #25.
-mod common;
 
-use common::{Lab, MAIN, landed, strings};
+use crate::common::{Lab, MAIN, landed, strings};
 use std::fs;
 use std::path::Path;
 use std::process::Command;

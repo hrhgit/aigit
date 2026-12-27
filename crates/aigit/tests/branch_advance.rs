@@ -2,9 +2,8 @@
 //! recovery, leftover `following`/`merging` guards, lock contention under
 //! non-English locale, `AlreadyThere` convergence, unified `take_in` trailer
 //! rejection, and single-output mirror formatting (W01, W23, W25, kstream #13–#14).
-mod common;
 
-use common::{Lab, MAIN, landed, write_exec};
+use crate::common::{Lab, MAIN, landed, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

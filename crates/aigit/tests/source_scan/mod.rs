@@ -46,6 +46,10 @@ pub fn tokenize_prod(src: &str) -> Vec<Tok> {
 
 /// Like [`tokenize_prod`], keeping each token's 1-based starting line number.
 pub fn tokenize_prod_with_lines(src: &str) -> Vec<(usize, Tok)> {
+    strip_cfg_test_with_lines(tokenize_with_lines(src))
+}
+
+pub fn tokenize_with_lines(src: &str) -> Vec<(usize, Tok)> {
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut line = 1usize;
@@ -107,7 +111,7 @@ pub fn tokenize_prod_with_lines(src: &str) -> Vec<(usize, Tok)> {
             i += 1;
         }
     }
-    strip_cfg_test_with_lines(raw)
+    raw
 }
 
 fn read_raw_string(bytes: &[u8], i: usize) -> Option<(String, usize)> {

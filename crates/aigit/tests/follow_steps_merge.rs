@@ -1,8 +1,7 @@
 //! `FollowSteps` across shared-trunk merges whose second parent carries this
 //! worktree's own landing(s).
-mod common;
 
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 use std::path::Path;
 

@@ -1,10 +1,8 @@
 //! Kernel event stream filtering and snapshot consistency (`publish::events`).
-mod common;
 
-#[path = "kernel_events/native.rs"]
-mod storage;
+use crate::event_storage as storage;
 
-use common::{Lab, event_storage::EventStorage};
+use crate::common::{Lab, event_storage::EventStorage};
 use serde_json::json;
 
 // 大量全仓 main_advanced 事件不会挤掉工作目录 status/sync 的 200 条事件窗口。

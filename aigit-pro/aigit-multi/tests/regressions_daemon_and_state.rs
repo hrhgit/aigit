@@ -1,8 +1,7 @@
 //! 常驻守护进程、状态指纹、锁与 F-11…F-20 / F-26…F-33 回归测试。
 
-mod common;
-use common::{
-    Cluster, PausedRun, WAIT_LIMIT, collect_git_trace, has_alarm, spawn_daemon,
+use crate::common::{
+    self, Cluster, PausedRun, WAIT_LIMIT, collect_git_trace, has_alarm, spawn_daemon,
     spawn_daemon_with_log,
 };
 use serde_json::{Value, json};

@@ -1,8 +1,7 @@
 //! 标准输出接到已关掉的管道时安静退出（退出码 141，不 panic）。
 
-mod common;
-
-use common::Lab;
+use crate::common;
+use crate::common::Lab;
 use std::process::Stdio;
 
 #[test]

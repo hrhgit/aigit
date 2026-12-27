@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "aigit-mergedriver"
 version.workspace = true
 edition.workspace = true
@@ -17,3 +18,7 @@ aigit-plugin-kit = { path = "../aigit-plugin-kit" }
 
 [dev-dependencies]
 proptest = "1"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

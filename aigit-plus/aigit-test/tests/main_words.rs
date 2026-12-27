@@ -4,9 +4,7 @@
 //! the newer main passes it is taken back, and if it still fails it is
 //! confirmed and handed over as it was.
 
-mod common;
-
-use common::{Lab, agent_bin};
+use crate::common::{Lab, agent_bin};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

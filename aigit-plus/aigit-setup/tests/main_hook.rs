@@ -1,8 +1,8 @@
 //! Existing-center repair through `aigit setup`.
 
-mod common;
-
-use common::Env;
+#[cfg(unix)]
+use crate::common;
+use crate::common::Env;
 use std::fs;
 
 fn step_status<'a>(json: &'a serde_json::Value, id: &str) -> Option<&'a str> {

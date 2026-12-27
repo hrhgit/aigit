@@ -4,9 +4,8 @@
 //! - existing non-worktree path is rejected cleanly without conversion;
 //! - off-main baseline catches up cleanly on subsequent `aigit sync`;
 //! - full from-scratch end-to-end scenario verifying read-only `status`.
-mod common;
 
-use common::{Lab, event_storage::EventStorage, landed};
+use crate::common::{Lab, event_storage::EventStorage, landed};
 use std::fs;
 use std::path::{Path, PathBuf};
 

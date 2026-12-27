@@ -1,12 +1,11 @@
 //! `changes` `with: ["landings"]` on known versions, and the four interfaces
 //! removed with format 3 (`close` `expect.landed`, `changes` `all_landings`,
 //! `enqueue` `intent`, `publish` `reopen`) being refused.
-mod common;
 
+use crate::common::Repo;
 use aigit_core::git::MAIN;
 use aigit_core::request;
 use aigit_core::store::Store;
-use common::Repo;
 use serde_json::{Value, json};
 use std::fs;
 

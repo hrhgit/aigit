@@ -1,9 +1,7 @@
 //! 用临时仓库和模拟的平台助手核对权限请求，测试不会触发系统授权。
 #![cfg(all(debug_assertions, any(target_os = "macos", target_os = "linux")))]
 
-mod common;
-
-use common::{Lab, make_tagged_cache, process_snapshot, set_worktree_age};
+use crate::common::{Lab, make_tagged_cache, process_snapshot, set_worktree_age};
 use std::fs;
 
 #[test]

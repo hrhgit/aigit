@@ -1,6 +1,5 @@
 //! 首页的工作记录：真的服务和中心，请求记录由假的 `aigit-agent`、`aigit-message` 给。
-mod common;
-use common::{Lab, Sse, get, get_json};
+use crate::common::{Lab, Sse, get, get_json};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;

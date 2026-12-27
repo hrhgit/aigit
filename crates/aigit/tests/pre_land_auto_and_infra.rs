@@ -1,7 +1,6 @@
 //! Auto-waiting (`auto: true`) and `pre-land` infrastructure alarms (`hook_infra`)
 //! (`docs/plugins/pre-land.md`).
-mod common;
-use common::*;
+use crate::common::*;
 use serde_json::{Value, json};
 use std::fs;
 

@@ -1,11 +1,9 @@
 //! 集成测试：用户自定义的第三方命令、显式 `aigit.pluginPath`、独立目录/全局 git 配置覆盖
 //! 以及损坏/版本不匹配自定义覆盖的正反例（纯本地临时仓库与隔离家目录）。
 
-mod common;
-
+use crate::common::step;
+use crate::common::upgrade::{UpgradeEnv, bin_name};
 use aigit_plugin_kit::testing::write_exec;
-use common::step;
-use common::upgrade::{UpgradeEnv, bin_name};
 use std::fs;
 use std::path::Path;
 

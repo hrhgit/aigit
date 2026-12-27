@@ -1,9 +1,7 @@
 #![cfg(target_os = "linux")]
 
-mod common;
-
+use crate::common::{Lab, make_tagged_cache, process_snapshot};
 use aigit_plugin_kit::platform;
-use common::{Lab, make_tagged_cache, process_snapshot};
 use std::fs;
 use std::process::{Child, Command, Stdio};
 

@@ -1,11 +1,11 @@
 //! Same-path staged-only protection while held (still publishes, then sync
 //! carries disjoint lines and refuses same-line overlap) and mid-sync power-cut
 //! recovery with plain Git commits + unsettled isolation across three workdirs.
-use crate::common::{LINES, Lab, parents};
-use crate::{
+use super::{
     NR, assert_trunk_and_main_branch_level, diff_names, gitdir, head, hold, land_and_settle,
     line_of, show_line, stage_half, staged, staged_line,
 };
+use crate::common::{LINES, Lab, parents};
 use serde_json::json;
 use std::path::Path;
 

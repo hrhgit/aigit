@@ -1,8 +1,6 @@
 //! 集成测试：local 角色、多机角色/upstream 拒绝、重跑不变、缺一步补齐、遇错即停、`--dry-run`、`--check`、`--remove`/`--purge`。
 
-mod common;
-
-use common::Env;
+use crate::common::Env;
 use serde_json::Value;
 
 fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {

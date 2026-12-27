@@ -1,7 +1,6 @@
 //! 核对 `aigit crosscheck status` 对完整登记、缺单个插件点与未登记的统一报告。
 
-mod common;
-use common::Lab;
+use crate::common::Lab;
 use serde_json::json;
 
 #[test]

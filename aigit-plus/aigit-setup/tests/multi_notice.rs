@@ -1,7 +1,6 @@
 //! `setup --remote` prints the data-sharing notice before its first remote push.
-mod common;
 
-use common::Env;
+use crate::common::Env;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
