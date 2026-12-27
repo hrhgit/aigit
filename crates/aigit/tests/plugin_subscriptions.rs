@@ -363,7 +363,15 @@ fn filtered_subscriber_advances_independently_while_peer_is_paused() {
     );
 
     // Explicit `plugin run` while `slow` is paused advances `landonly` past unmatched events.
-    let ran = lab.quiet(&repo, &["plugin", "run"]);
+    // The runner that `publish` started may still have it: a busy subscriber is skipped.
+    let ran = lab.wait_until_ok("landonly is free to be advanced", || {
+        let ran = lab.quiet(&repo, &["plugin", "run"]);
+        if ran["told"].get("aigit-landonly").is_some() {
+            Ok(ran)
+        } else {
+            Err(ran)
+        }
+    });
     assert_eq!(ran["running"], true, "{ran}");
     assert_eq!(ran["told"]["aigit-landonly"], 0, "{ran}");
     assert!(!hit_file.exists());
