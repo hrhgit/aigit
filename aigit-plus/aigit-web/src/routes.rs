@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const WORK: &str = include_str!("page/work.html");
-const WORK_CSS: &str = include_str!("page/work.css");
+const WORK_CSS: &str = concat!(include_str!("page/base.css"), include_str!("page/work.css"));
 const WORK_JS: &str = include_str!("page/work.js");
 const INDEX: &str = include_str!("page/overview.html");
-const CSS: &str = include_str!("page/app.css");
+const CSS: &str = concat!(include_str!("page/base.css"), include_str!("page/app.css"));
 const JS: &str = include_str!("page/app.js");
 const ACT_JS: &str = include_str!("page/act.js");
 

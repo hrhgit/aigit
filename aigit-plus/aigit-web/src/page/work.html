@@ -9,23 +9,27 @@
 </head>
 <body>
 <header>
-  <h1>工作记录</h1>
-  <span class="soft"><span id="asof"></span> <span id="live">连接中…</span></span>
-  <button id="back" type="button" hidden>回到现在</button>
-  <input id="q" type="search" placeholder="找一句话或一个文件" aria-label="找一句话或一个文件">
+  <nav><b aria-current="page">工作记录</b><a href="/overview">仓库状况</a></nav>
+  <label id="find"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><input id="q" type="search" placeholder="找一句话或一个文件" aria-label="找一句话或一个文件"><kbd>/</kbd></label>
   <div class="seg" id="range" role="group" aria-label="时间范围"><button type="button" data-v="day">今天</button><button type="button" data-v="all">两周</button></div>
   <div class="seg" id="view" role="group" aria-label="显示方式"><button type="button" data-v="line">时间线</button><button type="button" data-v="list">清单</button></div>
-  <a href="/overview">仓库状况</a>
 </header>
 <div id="errors" hidden></div>
-<section id="wait" aria-live="polite"></section>
+<section id="top">
+  <div><h1 id="sum">&nbsp;</h1><p id="asof"><span id="when"></span><span id="live">连接中</span><button id="back" type="button" hidden>回到现在</button></p></div>
+  <div id="wait" aria-live="polite"></div>
+</section>
 <main>
   <div id="left">
-    <div class="row" id="axis"><label class="lab soft" for="cursor">拖动看那一刻的情况</label><div><div class="track" id="ticks"></div><input id="cursor" type="range" min="0" max="1000" value="1000"></div></div>
-    <div id="rows"></div>
+    <div id="board">
+      <div id="over" aria-hidden="true"></div>
+      <div class="row" id="axis"><div class="lab"></div><div id="scrub"><div id="ticks"></div><div id="wave" aria-hidden="true"></div><input id="cursor" type="range" min="0" max="1000" value="1000" aria-label="拖动看那一刻的情况"></div></div>
+      <div id="rows"></div>
+    </div>
   </div>
   <aside id="detail" aria-live="polite"></aside>
 </main>
+<div id="tip" role="tooltip" hidden></div>
 <script src="/work.js"></script>
 </body>
 </html>

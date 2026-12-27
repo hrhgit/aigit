@@ -56,51 +56,47 @@ function syncSummary() {
 function machineSummary(m) {
   const sync = m.sync;
   if (!sync) return "";
+  // 正常的不写，只写要注意的。
   const warning = sync.forgotten ? "已注销" : sync.missing ? "来源未见" : sync.stale ? "现状单已过期" : "";
-  const info = [short(m.machine), sync.main && "主干 " + short(sync.main),
-    sync.written && "更新于 " + ago(sync.written), sync.facts?.includes("test") && "发布测试结论"];
+  const info = [sync.main && sync.main !== state.sync?.shared && "主干 " + short(sync.main), sync.written && ago(sync.written) + "同步"];
   return `<span class="muted">${esc(info.filter(Boolean).join(" · "))}</span>
     ${warning ? `<span class="chip warn">${esc(warning)}</span>` : ""}`;
 }
+
+function dirRow(m, d, withAgent) {
+  const st = withAgent && d.state ? d.state : "";
+  const chips = [d.conflicts > 0 && `<span class="chip bad">撞 ${d.conflicts}</span>`, d.gone === true && '<span class="chip warn">目录没了</span>', d.agent?.held && `<span class="chip">${d.agent.held} 句话没送出</span>`];
+  const meta = [st && st !== "none" && `<span class="s-${st}">${STATE_TEXT[st] || esc(st)}</span>`, d.change && esc(d.who_text || ""), d.change && `${d.versions} 版`, d.landed > 0 && `落地 ${d.landed} 次`, d.change && ago(d.updated), d.agent?.blocked > 0 && `冲突挡过 ${d.agent.blocked} 次`];
+  const name = String(d.dir || "?"), title = d.change ? d.title || short(d.change) : "";
+  return `<div class="dir s-${st}"><span class="dot"></span><div><b>${esc(title || name.split("/").pop())}</b> ${chips.filter(Boolean).join("")}
+    <div class="meta muted">${[...meta.filter(Boolean), `<span class="mono">${esc(name)}</span>`].join(" · ")}</div>
+    ${d.files?.length ? `<div class="files">${files(d.files, d.files_total)}</div>` : ""}</div>${actButtons(m, d, withAgent)}</div>`;
+}
+
+// 没有会话、没有改动、也没有别的事的目录，收成一行。
+const quiet = (d) => !d.change && (!d.state || d.state === "none") && !d.conflicts && d.gone !== true && !d.agent?.held;
+const opened = new Set();
 
 function renderWho() {
   const machines = state.machines || [];
   const withAgent = installed("agent");
   if (!machines.length) return syncSummary() + NONE("没有工作目录");
-  let busy = 0;
   const parts = machines.map((m) => {
     const label = m.name || (m.machine ? `机器 ${short(m.machine)}` : "不知道在哪台机器");
-    const rows = m.dirs.map((d) => {
-      const st = d.state;
-      if (st === "busy") busy++;
-      const stCell = st ? `<span class="s-${st}"><span class="dot"></span>${STATE_TEXT[st] || esc(st)}</span>` : '<span class="s-nodata muted"><span class="dot"></span>没有数据</span>';
-      const ch = d.change
-        ? `${d.title ? `<b>${esc(d.title)}</b> ` : ""}<span class="muted mono">${esc(short(d.change))}</span>`
-        : '<span class="muted">没有进行中的改动</span>';
-      const conf = d.conflicts > 0 ? `<span class="chip bad">撞 ${d.conflicts}</span>` : "";
-      const gone = d.gone === true ? '<span class="chip warn">目录没了</span>' : "";
-      const held = d.agent && d.agent.held ? `<span class="chip warn">话 ${d.agent.held}</span>` : "";
-      const metaParts = [];
-      if (d.change) metaParts.push(`${d.versions} 版 · 落地 ${d.landed} 次 · ${ago(d.updated)}`);
-      if (d.agent && d.agent.blocked > 0) metaParts.push(`冲突挡过 ${d.agent.blocked} 次`);
-      const meta = metaParts.length ? `<span class="muted">${metaParts.join(" · ")}</span>` : "";
-      const acts = actButtons(m, d, withAgent);
-      return `<tr>
-        <td class="mono">${esc(d.dir || "?")}${d.branch ? `<div class="muted">${esc(d.branch)}</div>` : ""}</td>
-        <td>${esc(d.who_text || "")}</td>
-        ${withAgent ? `<td>${stCell}</td>` : ""}
-        <td>${ch} ${conf}${gone}${held}<div>${meta}</div>${acts}</td>
-        <td class="files">${files(d.files, d.files_total)}</td></tr>`;
-    }).join("");
-    const header = `<div class="machine">${esc(label)}${m.local ? ' <span class="muted">（本机）</span>' : ""}
-      <span class="muted">${m.dirs.length} 个目录</span> ${machineSummary(m)}</div>`;
-    if (!rows) return header;
-    return header + `<table><thead><tr><th>目录</th><th>谁</th>${withAgent ? "<th>状态</th>" : ""}<th>改动</th><th>在改的文件</th></tr></thead><tbody>${rows}</tbody></table>`;
+    const rows = (dirs) => dirs.map((d) => dirRow(m, d, withAgent)).join("");
+    const rest = m.dirs.filter(quiet), key = esc(m.machine || label);
+    return `<div class="machine">${esc(label)}${m.local ? '<span class="muted">本机</span>' : ""}${machineSummary(m)}</div>${rows(m.dirs.filter((d) => !quiet(d)))}` +
+      (rest.length ? `<details class="rest" data-key="${key}"${opened.has(m.machine || label) ? " open" : ""}><summary>${rest.length} 个目录空着</summary>${rows(rest)}</details>` : "");
   });
-  const counts = [state.sync && `${machines.length} 台机器`, withAgent && `${busy} 个忙着`];
-  setCount("who", counts.filter(Boolean).join(" · "));
+  const busy = machines.flatMap((m) => m.dirs).filter((d) => d.state === "busy").length;
+  setCount("who", withAgent && busy ? `${busy} 个忙着` : "");
   return syncSummary() + parts.join("");
 }
+
+document.addEventListener("toggle", (e) => {
+  const key = e.target.dataset?.key;
+  if (key) e.target.open ? opened.add(key) : opened.delete(key);
+}, true);
 
 // 这一行能做的事：落地页面上看到的这一版；本机装了 aigit-agent 的目录可以挂一句话。
 function actButtons(m, d, withAgent) {
@@ -126,16 +122,16 @@ function queueButtons(e) {
 
 function renderConflicts() {
   const list = state.conflicts || [];
+  // 没有就整块不显示。
+  $("sec-conflicts").hidden = !list.length && !state.crosscheck?.length;
   let html = list.length
     ? list.map((c) => `<div class="item">${who(c.a)} <span class="chip bad">撞</span> ${who(c.b)}
         <div class="files">${files(c.paths, (c.paths || []).length)} <span class="muted">${ago(c.since)}</span></div></div>`).join("")
-    : NONE("没有冲突");
-  if (state.crosscheck !== null && state.crosscheck !== undefined) {
+    : "";
+  if (state.crosscheck?.length) {
     const cc = state.crosscheck;
-    html += `<h3>交叉检查：会坏的调用（${cc.length}）</h3>`;
-    html += cc.length
-      ? cc.map((h) => `<div class="item">${who(h.a)} → ${who(h.b)}<div class="text">${esc(h.text)}</div></div>`).join("")
-      : NONE("没有");
+    html += "<h3>会坏的调用</h3>";
+    html += cc.map((h) => `<div class="item">${who(h.a)} → ${who(h.b)}<div class="text">${esc(h.text)}</div></div>`).join("");
   }
   setCount("conflicts", String(list.length + (state.crosscheck || []).length));
   return html;
@@ -171,51 +167,46 @@ function renderMain() {
         <span class="muted">连续 ${esc(f.subsequent_failures)} 次</span></div>`;
     }
   }
-  html += "<h3>排队</h3>";
-  if (m.queue === null || m.queue === undefined) html += NO_DATA;
-  else if (!m.queue.length) html += NONE("没有排队的请求");
-  else html += `<table>${m.queue.map((e) => `<tr><td class="mono">#${esc(e.entry)}</td>
-      <td><span class="chip ${e.state === "waiting" ? "warn" : ""}">${esc(e.state)}</span></td>
-      <td>${e.change ? who(e.change) : esc(e.message)}${e.detail ? `<div class="muted">${esc(typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail))}</div>` : ""}</td>
-      <td class="muted">${ago(e.enqueued)}</td><td><div class="acts">${queueButtons(e)}</div></td></tr>`).join("")}</table>`;
+  if (m.queue === null || m.queue === undefined) html += "<h3>排队</h3>" + NO_DATA;
+  else if (m.queue.length) html += "<h3>排队</h3>" + m.queue.map((e) => `<div class="wait"><span class="chip ${e.state === "waiting" ? "warn" : ""}">${esc({ waiting: "在等", queued: "排着", running: "在落" }[e.state] || e.state)}</span>
+      <div>${e.change ? who(e.change) : esc(e.message)}<div class="muted">#${esc(e.entry)} · ${ago(e.enqueued)}${e.detail ? " · " + esc(typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail)) : ""}</div></div><div class="acts">${queueButtons(e)}</div></div>`).join("");
   html += "<h3>最近的落地</h3>";
   if (m.landings === null || m.landings === undefined) html += NO_DATA;
   else if (!m.landings.length) html += NONE("主干上还没有提交");
-  else html += `<table>${m.landings.map((l) => {
-      const tests = l.tests === "pass" ? '<span class="chip ok">过</span>' : l.tests === "fail" ? '<span class="chip bad">坏</span>' : "";
-      const by = l.change ? esc(l.who_text || l.author) : `<span class="muted">${esc(l.author)}（不是落地）</span>`;
+  else html += m.landings.map((l) => {
+      const by = l.change ? esc(l.who_text || l.author) : `${esc(l.author)}，不是落地`;
       const undo = l.change ? `<button class="act" data-act="revert" data-landing="${esc(l.commit)}" data-subject="${esc(l.subject)}">撤回</button>` : "";
-      return `<tr><td class="mono">${esc(short(l.commit))}</td><td>${tests}</td><td>${esc(l.subject)}<div class="muted">${by}</div></td><td class="muted">${ago(l.time)}</td><td>${undo}</td></tr>`;
-    }).join("")}</table>`;
-  setCount("main", m.queue ? `排队 ${m.queue.length}` : "");
+      return `<div class="landed"><div><b>${esc(l.subject)}</b><div class="muted">${by} · ${ago(l.time)} · <span class="mono">${esc(short(l.commit))}</span></div></div><div class="acts">${undo}</div>${l.tests === "pass" ? '<span class="chip ok">过</span>' : l.tests === "fail" ? '<span class="chip bad">坏</span>' : "<span></span>"}</div>`;
+    }).join("");
+  setCount("main", "");
   return html;
 }
 
 function renderAlarms() {
   const alarms = state.alarms || [];
   const held = state.held || [];
-  let html = "<h3>报警</h3>";
-  html += alarms.length
-    ? alarms.map((a) => `<div class="item"><span class="chip bad">${esc(a.plugin)}</span><span class="chip">${esc(a.kind)}</span>
-        ${a.dir ? `<span class="mono muted">${esc(a.dir)}</span>` : ""} <span class="muted">${ago(a.since)}</span><div class="text">${esc(a.text)}</div></div>`).join("")
-    : NONE("没有报警");
-  html += "<h3>还挂在目录上、没交给 agent 的话</h3>";
-  html += held.length
+  $("sec-alarms").hidden = !alarms.length;
+  $("sec-held").hidden = !held.length;
+  const html = alarms.length
+    ? alarms.map((a) => `<div class="item"><div class="text">${esc(a.text)}</div><div class="muted">${[esc(a.plugin), a.dir && `<span class="mono">${esc(a.dir)}</span>`, ago(a.since)].filter(Boolean).join(" · ")}</div></div>`).join("")
+    : "";
+  $("held").innerHTML = held.length
     ? held.map((h) => `<div class="item"><span class="chip">${esc(h.plugin)}</span>${h.todo ? '<span class="chip warn">要办</span>' : '<span class="chip">附注</span>'}
         <span class="mono">${esc(h.dir)}</span> <span class="muted">${esc(h.key)} · ${esc(h.reason)} · ${ago(h.since)}</span>
         <div class="text">${esc(String(h.text || "").slice(0, 400))}</div></div>`).join("")
-    : NONE("没有");
-  setCount("alarms", `${alarms.length} / ${held.length}`);
+    : "";
+  setCount("alarms", String(alarms.length));
+  setCount("held", String(held.length));
   return html;
 }
 
 function renderDecisions() {
   const list = state.decisions || [];
   setCount("decisions", String(list.length));
-  if (!list.length) return NONE("没有要人决定的事");
+  $("sec-decisions").hidden = !list.length;
   return list.map((d) => `<div class="item"><b>${esc(d.title)}</b> <span class="muted">${ago(d.since)}</span>
     ${d.detail ? `<div class="text muted">${esc(typeof d.detail === "string" ? d.detail : JSON.stringify(d.detail))}</div>` : ""}
-    <ol class="opts">${d.options.map((o) => `<li>${esc(o.label)}：<span class="muted">${esc(o.effect)}</span></li>`).join("")}</ol></div>`).join("");
+    <ol class="opts">${d.options.map((o) => `<li>${esc(o.label)} <span class="muted">${esc(o.effect)}</span></li>`).join("")}</ol></div>`).join("");
 }
 
 const KIND = {
@@ -251,7 +242,7 @@ function renderEvents() {
   if (!events.length) { box.innerHTML = NONE("页面打开以后还没有新事件"); return; }
   box.innerHTML = events.slice().reverse().map((e) => {
     const t = new Date(e.time * 1000).toLocaleTimeString("zh-CN", { hour12: false });
-    return `<div class="ev${e.fresh ? " fresh" : ""}"><span class="mono muted">#${e.seq}</span><span class="muted">${t}</span>
+    return `<div class="ev${e.fresh ? " fresh" : ""}"><span class="muted">${t}</span>
       <span>${esc(KIND[e.kind] || e.kind)}</span><span>${esc(changeLabel(e.change))} <span class="muted">${esc(eventText(e))}</span></span></div>`;
   }).join("");
   for (const e of events) e.fresh = false;
@@ -264,9 +255,17 @@ function setCount(id, text) {
   n.textContent = text;
 }
 
+function headline() {
+  const m = state.main || {}, t = m.tests?.state, dirs = (state.machines || []).flatMap((x) => x.dirs), open = dirs.filter((d) => d.change).length;
+  const word = { pass: "主干正常", fail: "主干测试坏了", flaky: "主干测试时好时坏" }[t] || (open ? `${open} 个改动在做` : "没有进行中的改动");
+  const rest = [t && open && `${open} 个改动在做`, m.queue?.length && `${m.queue.length} 个在排队`].filter(Boolean).join("，");
+  $("sum").innerHTML = esc(word) + (rest ? `<span>，${esc(rest)}</span>` : "");
+}
+
 function render() {
   if (!state) return;
   $("repo").textContent = state.repo || "";
+  headline();
   $("who").innerHTML = renderWho();
   $("conflicts").innerHTML = renderConflicts();
   $("main").innerHTML = renderMain();
@@ -276,21 +275,20 @@ function render() {
   $("errors").hidden = !errs.length;
   $("errors").innerHTML = errs.map((e) => `<div><b>${esc(e.what)}</b>：${esc(e.message)}</div>`).join("");
   const missing = (state.plugins || []).filter((p) => p.state === "missing").map((p) => p.name);
-  $("footer").textContent = `第 ${state.seq} 个事件 · ${new Date(state.time * 1000).toLocaleTimeString("zh-CN", { hour12: false })} 整理` +
-    (missing.length ? ` · 没装：${missing.join("、")}` : "");
+  $("footer").textContent = new Date(state.time * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }) + (missing.length ? ` · 没装 ${missing.join("、")}` : "");
   renderEvents();
 }
 
 function live(on, text) {
   const el = $("live");
-  el.className = "live " + (on ? "on" : "off");
+  el.className = on ? "" : "off";
   el.textContent = text;
 }
 
 function connect() {
   const url = lastSeq === null ? "/api/stream" : `/api/stream?since=${lastSeq}`;
   source = new EventSource(url);
-  source.addEventListener("hello", (m) => { lastSeq = JSON.parse(m.data).seq; live(true, "实时"); });
+  source.addEventListener("hello", (m) => { lastSeq = JSON.parse(m.data).seq; live(true, ""); });
   source.addEventListener("aigit", (m) => {
     const e = JSON.parse(m.data);
     if (lastSeq !== null && e.seq <= lastSeq) return; // 已经有了
