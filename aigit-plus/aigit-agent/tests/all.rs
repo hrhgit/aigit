@@ -25,6 +25,8 @@ mod before_tool;
 mod caught_up_scope;
 mod claude_e2e;
 mod claude_wake;
+#[cfg(unix)]
+mod claude_wsl;
 mod codex_e2e;
 mod codex_events;
 mod codex_reply;

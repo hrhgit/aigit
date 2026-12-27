@@ -17,6 +17,7 @@ mod exe;
 mod procs;
 mod run;
 mod space;
+mod wsl;
 
 pub use dirfs::{
     DirFd, DirStat, EntryType, PinnedNode, is_symlink_or_not_dir_error, supports_pinned_dir_ops,
@@ -28,6 +29,7 @@ pub use procs::{
 };
 pub use run::{TimedOutput, run_with_timeout};
 pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};
+pub use wsl::{WslShare, path_in_wsl, wsl_command, wsl_share};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};

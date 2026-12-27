@@ -72,6 +72,18 @@ impl Host for Claude {
             .or_else(|| event.raw["error"].as_str())
     }
 
+    fn wsl_path_fields(&self) -> &'static [&'static str] {
+        &[
+            "cwd",
+            "transcript_path",
+            "agent_transcript_path",
+            "file_path",
+            "filePath",
+            "notebook_path",
+            "path",
+        ]
+    }
+
     fn before_tool_spec(&self) -> ToolHoldSpec {
         HOLD_SPEC
     }

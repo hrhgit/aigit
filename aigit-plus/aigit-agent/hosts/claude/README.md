@@ -40,6 +40,12 @@ claude plugin details aigit-agent@aigit
 
 如果检查报告市场来源不符、缓存过期或重复入口，先核对本地市场和客户端缓存，更新插件并重开会话，再复查。底座不转发已撤销的命令。
 
+## Windows 版 Claude 打开 WSL 里的仓库
+
+两边都装 aigit。WSL 里照常在仓库中运行 `aigit setup`。Windows 上在任意一个本地 git 仓库里运行一次 `aigit setup --host claude`，
+然后重开会话。这一步需要 `PATH` 上有 `claude` 命令，桌面版自带的那份不在 `PATH` 上。
+装好后用 Windows 版打开一次仓库，再在 WSL 的仓库里运行 `aigit setup --host claude --check`，它会说出有没有收到过 Windows 版转来的 hook。
+
 ## 卸载与禁用
 
 ```bash

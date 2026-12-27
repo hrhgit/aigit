@@ -97,7 +97,7 @@
 
 | 宿主 | 命令行与 TUI | 桌面端 | IDE、ACP 与其他前端 |
 |---|---|---|---|
-| Claude Code | CLI/TUI 生效；`claude -p` 生效，`--bare` 跳过 | 本地与 SSH 生效；Desktop WSL、云会话、Cowork 不加载 | VS Code 与 JetBrains CLI 生效；Web 云会话不生效，Remote Control 随本机 |
+| Claude Code | CLI/TUI 生效；`claude -p` 生效，`--bare` 跳过 | 本地与 SSH 生效；Windows 版打开 WSL 共享目录时[转进发行版处理](claude.md#4-windows-版打开-wsl-里的仓库)；Desktop WSL、云会话、Cowork 不加载 | VS Code 与 JetBrains CLI 生效；Web 云会话不生效，Remote Control 随本机 |
 | Codex | `codex exec` 与 TUI 生效（需已信任或绕过） | 文档支持本地插件与 hook（需信任，未本机实测） | VS Code 扩展视内嵌版本、信任与 `PATH`（未实测）；其余 IDE 未确认 |
 | agy | CLI 与 TUI 生效 | Antigravity App 生效（共用 `~/.gemini/config/plugins/`） | Antigravity IDE、VS Code/VS/Eclipse 扩展与本机 `agy acp` 生效；`--remote-agent` 不带本机插件 |
 | dsh | `headless` profile 生效；无内置 TUI | Desktop profile 生效（由桌面应用管理安装） | Web、ACP、SDK profile 分别装入即生效；无独立官方 IDE 插件包 |

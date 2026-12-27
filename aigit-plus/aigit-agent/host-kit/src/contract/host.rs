@@ -126,6 +126,13 @@ pub trait Host {
         &["hook_event_name"]
     }
 
+    /// Payload keys whose values are file paths. Declaring them lets the
+    /// Windows build hand events from a WSL share to the program registered
+    /// inside the distribution.
+    fn wsl_path_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether two hook names refer to the same hook for this host.
     fn same_hook_name(&self, cli: &str, payload: &str) -> bool {
         cli == payload

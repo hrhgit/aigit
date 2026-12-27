@@ -7,6 +7,7 @@ use crate::{
     launch::LaunchFrame,
     native, replay,
     wire::{SteerResponse, WakeRequest, WakeResponse},
+    wsl,
 };
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
@@ -46,6 +47,9 @@ fn hook(
             .map_err(|err| err.to_string())?;
         eprint!("{}", output.stderr);
         return Ok(output.code);
+    }
+    if let Some(code) = wsl::forward(host, raw_hook, &event, raw)? {
+        return Ok(code);
     }
     let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
     let root = event.cwd.as_deref().unwrap_or(&cwd);

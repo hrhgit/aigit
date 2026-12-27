@@ -87,14 +87,34 @@
 - 用户照常启动 `claude` 即可，不用配 `wake-token`。失败、非 Unix 平台、`--bare` 或
   `crossSessionInbound` 拒绝时自动退回下一轮送达。
 
-## 4. 已知局限
+## 4. Windows 版打开 WSL 里的仓库
+
+Windows 版 Claude 打开 `\\wsl.localhost\<发行版>\…`（或 `\\wsl$\…`）时，hook 由 Windows 版 `aigit-agent-claude` 接到，
+再转给这个发行版里登记的程序。共享目录不支持文件锁，Windows 程序直接操作它会报 `os error 1`，什么也记不下。
+
+- **怎么转**：看载荷里的 `cwd`。在 WSL 共享目录下就运行 `wsl.exe -d <发行版> --cd <Linux 目录> --exec /bin/sh`，
+  由它读仓库的 `aigit-agent.host.claude.path` 并执行 `<程序> hook <事件>`。回话和退出码原样返回，记录、落地都在 WSL 里完成。
+  其他目录走原来的路径。
+- **换路径**：只换 `Host::wsl_path_fields` 列出的字段（`cwd`、`transcript_path`、`file_path` 等），任意层级都换。
+  共享目录前缀去掉，`C:\…` 换成 `/mnt/c/…`。命令、请求原话和文件内容不动。
+- **不用转的先挡掉**：读文件等不需要回话的 `PreToolUse` 在 Windows 一侧直接结束。2026-12-27 实测约 17 毫秒，转进 WSL 的事件约 0.2 秒。
+- **没接入的仓库**：发行版里的目录没有 aigit 中心时不出声。有中心但没登记 Claude 时报错，并给出登记命令。
+- **两边都要装**：Windows 上装 aigit 和插件，WSL 里照常 `aigit setup`。
+- **接没接上**：在 WSL 里运行 `aigit setup --host claude --check`。WSL 可能关掉了 Windows 盘挂载和 interop，
+  Windows 程序又查不了共享目录里的仓库，所以只看有没有真的收到过。每次转接都在 `.git/aigit/agent/windows-claude` 留时间，
+  收到过就报 `windows_claude_connected` 和最近一次是多久前，没收到过报 `windows_claude_not_seen` 和装法（都在 `notices` 里）。
+  Windows 那边后来卸掉的，要从“多久前”看出来。WSL 里的 Claude 自己没接上时，汇总不带这条提示。
+- **子 agent 的上下级**：要读 Windows 盘上的对话记录。WSL 关掉了自动挂载时读不到，按血缘未知处理。
+- **核对过的**：2026-12-27 用桌面版（内置 `claude 2.1.358`）在临时仓库开真会话，`cwd` 是 `\\wsl.localhost\ubuntu-24.04\…`，
+  请求原话、起止、回复和 `Bash` 改的文件都有记录并落地。那次没用到 `Edit`，`file_path` 的转换由测试覆盖。
+- **还不支持**：闲着时叫醒（退回下一轮送达）、映射成盘符的共享目录、改过 `/mnt` 挂载位置的发行版，
+  以及会话开在 Windows 目录却去改 WSL 里的文件。
+
+## 5. 已知局限
 
 - 旧版 `Stop` 缺 `background_tasks` 时为 `Unverified`，记为未确认空闲且不主动释放已有后台占位；
   没有确认过的后台占位时回合结束照常落地，有就等它放掉（新回合结束报空清单或 `backgroundHold` 到期）。
 - 跨会话第二行消息格式未公开，且消息进入模型前会被宿主包上来源提示框。
 - 原生 Windows 命名管道暂未接入；Desktop WSL 与云会话不加载本机插件。
-- Windows 上的 Claude 打开 `\\wsl.localhost\…` 里的仓库时，Windows 版 `aigit-agent-claude` 用不了：
-  WSL 共享目录不支持文件锁，每个 hook 都报 `os error 1`，什么也记不下。2026-12-27 在临时仓库试过，
-  让 hook 经 `wsl.exe` 调用 WSL 里的同名程序，并把载荷里的 Windows 路径换成 Linux 路径，
-  记录、版本和落地都正常，每个 hook 约 0.3 秒。事件是按真实格式手工喂的，还没用真会话验证，也没做进宿主包。
-  完整前端支持见 [README.md](README.md)。
+
+完整前端支持见 [README.md](README.md)。

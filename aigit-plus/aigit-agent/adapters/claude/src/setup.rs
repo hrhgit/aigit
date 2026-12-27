@@ -1,6 +1,7 @@
 mod config;
 mod market;
 mod native;
+mod windows;
 
 use super::{Claude, ID};
 use aigit_host_kit::setup::{
@@ -184,7 +185,11 @@ fn execute(request: &Request) -> Result<Report, SetupError> {
         message,
         items: report_items(request, &after, &changed),
         affects,
-        notices: Vec::new(),
+        notices: if request.op == Op::Check {
+            windows::notice(&cwd).into_iter().collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 

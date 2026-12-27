@@ -15,6 +15,7 @@ pub mod native;
 pub mod replay;
 pub mod setup;
 pub mod wire;
+pub mod wsl;
 pub use bundled::Bundled;
 
 use aigit_plugin_kit::{Error, git, platform};

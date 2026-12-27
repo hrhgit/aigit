@@ -459,3 +459,27 @@ fn symlink_and_explicit_registration_are_never_replaced() {
     );
     assert!(actions(&env.repo.bin_dir).is_empty());
 }
+
+#[test]
+fn check_tells_whether_claude_for_windows_has_reached_the_repository() {
+    let env = fixture("claude-windows");
+    assert_eq!(env.setup(&["--host", "claude", "--global"]).code, 0);
+    let codes = || -> Vec<String> {
+        let report = env.setup(&["--host", "claude", "--check", "--global"]);
+        assert_eq!(report.code, 0, "{} {}", report.out, report.err);
+        let notices = report.json["host_summary"]["notices"].as_array().unwrap();
+        notices
+            .iter()
+            .map(|notice| notice["code"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let unseen: &[&str] = if aigit_plugin_kit::platform::is_wsl() {
+        &["windows_claude_not_seen"]
+    } else {
+        &[]
+    };
+    assert_eq!(codes(), unseen);
+    env.repo
+        .write(&env.repo.repo, ".git/aigit/agent/windows-claude", "\n");
+    assert_eq!(codes(), ["windows_claude_connected"]);
+}
