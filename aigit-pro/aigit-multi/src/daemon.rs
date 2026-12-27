@@ -88,10 +88,9 @@ fn can_keep_running(installed: bool, cfg: &Config) -> bool {
 }
 
 /// 执行常驻 `aigit multi run`：未安装或已停用不建锁直接退；已有常驻在跑时前台说明 PID 并退出 0；
-/// 前台跑时在标准错误先印一行启动信息；`on-event` 拉起遇 `daemon.lock` 忙等 1 秒再看一次。
+/// 前台跑时在标准错误先印一行启动信息；`daemon.lock` 忙时最多等 1 秒。
 pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()> {
     let is_foreground = background.is_none();
-    let from_event = background == Some(BackgroundMode::Event);
     let after_install = background == Some(BackgroundMode::Install);
 
     // 先检查是否已安装及是否停用，避免未安装/停用仓库空建 multi/ 和 daemon.lock。
@@ -109,7 +108,7 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
         return Ok(());
     }
 
-    let Some(daemon_lock) = acquire_daemon_lock(repo, from_event)? else {
+    let Some(daemon_lock) = acquire_daemon_lock(repo)? else {
         if is_foreground {
             eprintln!(
                 "{}",
@@ -287,16 +286,12 @@ fn exit_for_upgrade(repo: &Repo) -> Result<()> {
     Ok(())
 }
 
-fn acquire_daemon_lock(repo: &Repo, from_event: bool) -> Result<Option<FileLock>> {
-    let path = repo.daemon_lock_path();
-    if let Some(lock) = fsutil::try_lock_exclusive_checked(&path)? {
-        return Ok(Some(lock));
-    }
-    if from_event {
-        std::thread::sleep(Duration::from_secs(1));
-        return Ok(fsutil::try_lock_exclusive_checked(&path)?);
-    }
-    Ok(None)
+/// 锁忙时最多等 1 秒：可能只是别人在查“在不在跑”，或上一个常驻程序正在退出。
+fn acquire_daemon_lock(repo: &Repo) -> Result<Option<FileLock>> {
+    Ok(fsutil::try_lock_exclusive_checked_within(
+        &repo.daemon_lock_path(),
+        Duration::from_secs(1),
+    )?)
 }
 
 enum WaitEvent {
@@ -545,5 +540,33 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
             );
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 查“在不在跑”的办法是短暂拿一下 `daemon.lock`，正要启动的程序不能因此以为已有别人在跑。
+    #[test]
+    fn a_passing_probe_does_not_stop_the_daemon_from_starting() {
+        let dir = std::env::temp_dir().join(format!("aigit-multi-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = aigit_plugin_kit::git::output(
+            aigit_plugin_kit::git::command(&dir).args(["init", "-q"]),
+            None,
+        );
+        assert_eq!(init.unwrap().code, 0);
+        let repo = Repo::discover(&dir).unwrap();
+        std::fs::create_dir_all(&repo.state_dir).unwrap();
+        let path = repo.daemon_lock_path();
+        let probe = fsutil::try_lock_exclusive_checked(&path).unwrap().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(probe);
+        });
+        assert!(acquire_daemon_lock(&repo).unwrap().is_some());
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -243,8 +243,9 @@ fn remote_timeout_zero_allows_slow_remote_and_chunked_push_timeout_recovers() {
     ssh.clear_markers();
 
     // 2. 分批推（160 个改动 -> 第 1 批 150 条、第 2 批 10 条）在第 2 批超时 -> 下一轮幂等补齐。
+    // 时限要够前面几步和第 1 批在机器忙时跑完，否则还没到第 2 批就超时。
     a.batch_publish("dd00000000000001", 160);
-    a.config("aigit-multi.remoteTimeout", "1");
+    a.config("aigit-multi.remoteTimeout", "4");
     fs::write(&ssh.hang_push_nth, "2").unwrap();
     let mid = a.multi_env(&["run", "--once", "--json"], &[(ssh_k, ssh_v.as_str())]);
     assert_ne!(mid.code, 0, "2nd push chunk should time out: {}", mid.out);
