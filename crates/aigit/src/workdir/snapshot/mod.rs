@@ -23,7 +23,7 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
-pub(super) use index::{INDEX, StagedSnapshot};
+pub(super) use index::{INDEX, StagedSnapshot, TempIndex};
 pub(super) use walk::files_below;
 
 use super::WorkDir;

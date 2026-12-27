@@ -21,8 +21,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const SPREAD_WORKERS: usize = 4;
-
 #[derive(Debug, Default)]
 pub(super) struct SpreadOutcome {
     pub brought: Vec<String>,
@@ -465,7 +463,7 @@ pub(super) fn run_pass(center: &Center, skip: &[PathBuf], recheck: bool) -> Resu
         None
     };
     let pages = Pages::load(center, &target, Cursor::default())?;
-    let workers = pages.rows.len().min(SPREAD_WORKERS);
+    let workers = pages.rows.len().min(super::WORKERS);
     if workers > 0 {
         if center.attached_snap_for(&target.main).is_none() {
             let _ = center.fetch_attached();

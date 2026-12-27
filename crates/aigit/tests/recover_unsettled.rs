@@ -299,6 +299,10 @@ fn unknown_worktree_states_are_not_used_or_rewritten() {
         for args in [&["publish"][..], &["sync"], &["status", "--no-plugins"]] {
             let r = lab.run(&dir, args, &[NR], None);
             assert_eq!(r.json["error"], "unfinished_write", "{} {}", r.out, r.err);
+            if args[0] == "status" {
+                assert_eq!(r.json["record"]["state"], "unknown", "{}", r.out);
+                assert_eq!(r.json["record"]["reason"], "unfinished_write", "{}", r.out);
+            }
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert!(!gd.join("aigit-work.json.bad").exists());
             assert!(!journal(&lab, &dir).exists());

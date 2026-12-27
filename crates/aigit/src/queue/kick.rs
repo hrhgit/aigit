@@ -63,10 +63,14 @@ pub(crate) fn kick_with(center: &Center, info: &MainInfo, queue_work: bool) -> b
     } else {
         follow::walk_need(center, &info.main)
     };
-    if !queue_work && walk == WalkNeed::None {
+    let record = super::record_gap::pending(center).unwrap_or_else(|error| {
+        eprintln!("aigit: 无法查询核对进度：{}", error.message);
+        false
+    });
+    if !queue_work && walk == WalkNeed::None && !record {
         return false;
     }
-    let started = spawn_runner(&center.git.common, &center.dir, queue_work);
+    let started = spawn_runner(&center.git.common, &center.dir, queue_work && !record);
     started && info.wanted == 0 && walk == WalkNeed::Spread
 }
 

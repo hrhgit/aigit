@@ -100,10 +100,20 @@ fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
         "tool_input": {"command": "cargo test"},
     });
     let cold = gits_of_hook(&scene, "trace-pre-bash-cold", "PreToolUse", &pre_bash);
+    // First admission reads status. Its record check samples a temporary index.
+    let mut cold = cold.iter().map(String::as_str).collect::<Vec<_>>();
+    cold.sort_unstable();
     assert_eq!(
         cold,
-        vec!["config"],
-        "cold PreToolUse Bash must warm BOTH config and host registry in 1 single git config call, got {cold:?}"
+        [
+            "add",
+            "config",
+            "diff-index",
+            "ls-files",
+            "ls-files",
+            "ls-files"
+        ],
+        "cold PreToolUse Bash must warm both caches in one git config call and sample status once"
     );
     assert!(
         gits_of_hook(&scene, "trace-pre-bash-warm", "PreToolUse", &pre_bash).is_empty(),

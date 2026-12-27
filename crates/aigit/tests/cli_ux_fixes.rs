@@ -314,9 +314,8 @@ fn revert_by_change_id_falls_back_to_trunk_for_remote_landings() {
     );
 }
 
-// Finding 4-1: `aigit status` text reports uncommitted working-tree edits
-// read-only without false positives after `aigit land`, while `--json` stays
-// 0-git-process under gix.
+// Finding 4-1: aigit status reports unrecorded working-tree edits
+// read-only without false positives after aigit land.
 #[test]
 fn status_reports_uncommitted_edits_readonly_without_false_positives() {
     let lab = Lab::new("status-uncommitted");
@@ -330,15 +329,13 @@ fn status_reports_uncommitted_edits_readonly_without_false_positives() {
     assert!(clean.contains("这个目录没有进行中的改动。"), "{clean}");
     assert!(!clean.contains("没提交的修改"), "{clean}");
 
-    // 2. Uncommitted edit on 1 tracked file -> clear hint, strictly read-only.
+    // 2. An unrecorded edit on 1 tracked file -> clear record-gap line, strictly read-only.
     lab.set_line(&w, "f.txt", 2, "edited-uncommitted");
     let wf_before = fs::read(&wf).unwrap();
     let idx_before = fs::read(&idx).unwrap();
     let dirty1 = lab.text(&w, &["status", "--no-plugins"]);
     assert!(
-        dirty1.contains(
-            "这个目录有没提交的修改（1 个文件），提交后或运行 aigit publish 才算进改动。"
-        ),
+        dirty1.contains("有 1 个文件的改动还没记下：f.txt。"),
         "{dirty1}"
     );
     assert!(!dirty1.contains("没有进行中的改动"), "{dirty1}");
@@ -355,35 +352,19 @@ fn status_reports_uncommitted_edits_readonly_without_false_positives() {
     lab.git(&w, &["add", "staged.txt"]);
     let dirty3 = lab.text(&w, &["status", "--no-plugins"]);
     assert!(
-        dirty3.contains(
-            "这个目录有没提交的修改（3 个文件），提交后或运行 aigit publish 才算进改动。"
-        ),
+        dirty3.contains("有 3 个文件的改动还没记下：f.txt、staged.txt、untracked.txt。"),
         "{dirty3}"
     );
 
-    // 4. `--json` status starts 0 git processes under gix even when worktree is dirty.
-    if std::env::var_os("AIGIT_NO_LIB").is_none() {
-        let trace = lab.root.join("trace-json-dirty");
-        fs::create_dir_all(&trace).unwrap();
-        let r = lab.run(
-            &w,
-            &["status", "--no-plugins"],
-            &[
-                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
-                ("AIGIT_NO_RUNNER", "1"),
-            ],
-            None,
-        );
-        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-        let mut started = String::new();
-        for entry in fs::read_dir(&trace).unwrap() {
-            started += &fs::read_to_string(entry.unwrap().path()).unwrap();
-        }
-        assert!(
-            started.is_empty(),
-            "status --json must start 0 git processes under gix: {started}"
-        );
-    }
+    // 4. JSON carries the exact record-gap count and paths.
+    let json_dirty = lab.ok(&w, &["status", "--no-plugins"]);
+    assert_eq!(json_dirty["record"]["state"], "gap", "{json_dirty}");
+    assert_eq!(json_dirty["record"]["count"], 3, "{json_dirty}");
+    assert_eq!(
+        json_dirty["record"]["files"],
+        json!(["f.txt", "staged.txt", "untracked.txt"]),
+        "{json_dirty}"
+    );
 
     // 5. After `aigit land`, index entries written by `read-tree` have zero stat
     //    fields — `aigit status` must NOT false-positive as dirty.
@@ -397,6 +378,27 @@ fn status_reports_uncommitted_edits_readonly_without_false_positives() {
         !after_land.contains("没提交的修改"),
         "must not false-positive after land:\n{after_land}"
     );
+}
+
+#[test]
+fn status_reports_record_gap_inside_an_open_change() {
+    let lab = Lab::new("status-record-gap-open");
+    let work = lab.connect("w1");
+    lab.set_line(&work, "f.txt", 2, "published");
+    lab.quiet(&work, &["publish"]);
+    lab.set_line(&work, "f.txt", 2, "changed-again");
+
+    let text = lab.text(&work, &["status", "--no-plugins"]);
+    assert!(
+        text.contains("有 1 个文件的改动还没记下：f.txt。"),
+        "{text}"
+    );
+
+    let json = lab.ok(&work, &["status", "--no-plugins"]);
+    assert_eq!(json["status"]["change"]["state"], "open", "{json}");
+    assert_eq!(json["record"]["state"], "gap", "{json}");
+    assert_eq!(json["record"]["count"], 1, "{json}");
+    assert_eq!(json["record"]["files"], json!(["f.txt"]), "{json}");
 }
 
 // Finding 4-2: `aigit land` and `aigit revert` wait briefly for main checkout

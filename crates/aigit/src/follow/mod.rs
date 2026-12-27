@@ -8,3 +8,5 @@ mod walk;
 pub(crate) use progress::BusyLock;
 pub(crate) use scheduler::{WalkNeed, connected, walk_need};
 pub(crate) use walk::FollowRun;
+
+pub(crate) const WORKERS: usize = 4;

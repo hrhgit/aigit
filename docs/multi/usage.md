@@ -141,6 +141,8 @@ aigit setup --remote origin --machine-name desktop
  "held": []}
 ```
 
+支持本机核对的 CLI 会提供可选的 `local_record`。数据来自 `aigit status --json --record-only`。其中 `gap` 和 `unknown` 来自当前目录的 `record` 和其他目录的 `record_dirs`。有未记改动或未能核对时，文字另给本机目录数。同步状态与推拉数量仍描述已经记下的内容。
+
 一屏里的“上一轮 / 共有 / 上次合上”从同一份快照读：正在跑一轮时（`round.lock` 被拿着），`current_round` 为 `{"started_at": 0, "elapsed_secs": 0, "timeout_secs": 120, "stuck": false}`，文字输出标出“这一轮进行中”并展示上一轮写完时的主干快照；超过 `aigit-multi.remoteTimeout`（非 0）时 `stuck` 为 `true`，直接标出本轮已卡住。各处机器数统一为“共 N 台（含本机）”，已注销的不计入并另列“已注销 M 台”。本机有落地还没推上去且常驻在线运行时，文字输出说明“等下一轮推上去”。本机最近 24 小时内发生过抢输让路时，在主干行下给一行“近期让路”提示（列出最新被撤落地、所在目录与 `git show` 命令），无近期让路或超过 24 小时后不再出现。停用时首行简写“已停”、同步程序行写“已停（aigit multi start 恢复）”且不出未运行警报；未停用而常驻没在跑时同时提示并出 `not_running` 警报。常驻在跑且 `daemon_version` 与当前 `version` 不同时 `daemon_outdated` 为 `true`，文字输出提示“同步程序还在跑旧版本，下一轮会自己换”；`last_round.error_code` 为 `center` 时提示“同步程序连不上本机中心：<原因>”。
 
 ## 警报

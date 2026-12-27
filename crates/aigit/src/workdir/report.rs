@@ -6,13 +6,11 @@
 use super::caught_steps::CaughtStepView;
 use super::{Outcome, WorkDir, items, reverted_status, unpublished, view};
 use crate::center::Center;
-use crate::queue::alarms as queue_alarms;
-use crate::{mainhook, mirror, notes, plugin_status};
+use crate::mirror;
 use aigit_core::error::Result;
 use aigit_core::platform::test_pause;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::Path;
 
 /// How `report_with` reads events and updates local one-shot state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,73 +21,6 @@ pub(super) enum ReportMode {
     Publish,
     /// `aigit sync` / `aigit land`: advances cursor, clears `caught_up_from` & `catch_up_error`, consumes `last_landed`.
     Sync,
-}
-
-/// `aigit status [--no-plugins] [--all-reverted]`: gather workdir (or bare
-/// center), mirror, hook, notes, overdue queue alarms, and (after releasing
-/// the workdir lock) plugin status reports. In a bare repository, returns the
-/// center portion (main, queue, alarms, plugins) with workdir fields set to
-/// `null`. `all_reverted` lists every reverted landing, not just the newest.
-pub fn status_command(
-    center: &Center,
-    dir: &Path,
-    no_plugins: bool,
-    all_reverted: bool,
-) -> Result<Value> {
-    let (mut r, plugin_cwd) = match WorkDir::open_readonly(center, dir) {
-        Ok(mut wd) => {
-            let limit = (!all_reverted).then_some(reverted_status::SHOWN);
-            let out = Outcome::default();
-            let r = report_listing(center, &mut wd, out, ReportMode::Status, limit)?;
-            (r, wd.root)
-        }
-        Err(e) if e.code == "not_a_workdir" && center.git.config_bool("core.bare", false) => {
-            let info = center.main_info(true)?;
-            let mirror = mirror::state_at(center, Some(&info.main))?;
-            let queue = view::cli_queue(&center.ask(json!({"op": "queue", "all": false}))?);
-            let r = json!({
-                "workdir": Value::Null,
-                "dir_id": Value::Null,
-                "branch": Value::Null,
-                "main": info.main,
-                "machine": info.machine,
-                "merge_rules": info.merge_rules,
-                "base": Value::Null,
-                "head": Value::Null,
-                "behind": Value::Null,
-                "mirror": mirror,
-                "queue": queue["entries"],
-                "status": Value::Null,
-                "unpublished": Value::Null,
-                "unfinished_write": false,
-                "unfinished_write_detail": null,
-                "reverted": [], "reverted_total": 0, "reverted_superseded": 0, "reverted_skipped": 0, "missed_landing": null,
-                "events": [],
-            });
-            (r, center.git.common.clone())
-        }
-        Err(e) => return Err(e),
-    };
-    if let Some(hook) = mainhook::status(center, &plugin_cwd)? {
-        r["main_hook"] = hook;
-    }
-    let main = r["main"].as_str().map(str::to_string);
-    r["main_note"] =
-        notes::on_main(center, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
-    r["queue_alarms"] = json!(queue_alarms(center, center.last_wanted())?);
-    // Release the workdir lock before invoking plugins so any plugin
-    // inspecting this workdir cannot deadlock on it.
-    let (plugins, plugin_path_warnings) = if no_plugins || plugin_status::in_plugin_status() {
-        (json!([]), json!([]))
-    } else {
-        (
-            plugin_status::collect(center, &plugin_cwd)?,
-            plugin_status::path_warnings(center),
-        )
-    };
-    r["plugins"] = plugins;
-    r["plugin_path_warnings"] = plugin_path_warnings;
-    Ok(r)
 }
 
 struct ReportNotes {
@@ -406,7 +337,7 @@ pub(super) fn report_with(
 }
 
 /// `report_with`, listing at most `reverted_limit` reverted landings.
-fn report_listing(
+pub(super) fn report_listing(
     center: &Center,
     wd: &mut WorkDir,
     mut out: Outcome,
@@ -432,7 +363,9 @@ fn report_listing(
     let history = reverted_status::history(center, &wd.gitdir)?;
     // Freeze the checkout and mirror together. The catch-up walk also asks
     // which heads are live: a later `land` could change that answer.
+    let mut record = None;
     let snapshot = if mode == ReportMode::Status {
+        record = Some(wd.check_record(center, &main).report());
         let dir_id = super::origin::dir_id(&wd.gitdir);
         let position = wd.position()?;
         let under_catch_up = commits_under_catch_up(center, &position.0, &main)?;
@@ -509,6 +442,7 @@ fn report_listing(
         "events": events,
     });
     if let Some(mirror) = mirror {
+        report["record"] = json!(record);
         report["mirror"] = mirror;
         let unpub = unpublished::detect(
             center,

@@ -36,7 +36,7 @@ pub(in crate::workdir) struct RawDiffEntry {
     pub(in crate::workdir) path: Vec<u8>,
     pub(in crate::workdir) src: Option<IndexEntry>,
     pub(in crate::workdir) dst: Option<IndexEntry>,
-    pub(super) unmerged: bool,
+    pub(in crate::workdir) unmerged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +127,7 @@ pub(in crate::workdir) fn diff_tree_entries(
     parse_raw_diff(&out.stdout)
 }
 
-pub(super) fn path_to_utf8(path: Vec<u8>) -> Result<String> {
+pub(in crate::workdir) fn path_to_utf8(path: Vec<u8>) -> Result<String> {
     String::from_utf8(path).map_err(|_| {
         Error::new(
             "path",
@@ -156,25 +156,33 @@ impl IndexCopy {
     }
 
     pub(super) fn diff_index_against(&self, git: &Git, tree: &str) -> Result<Vec<RawDiffEntry>> {
-        let out = git.exec_bytes(
-            &[
-                "diff-index",
-                "--cached",
-                "--raw",
-                "-z",
-                "--no-renames",
-                "--no-abbrev",
-                "--ignore-submodules=none",
-                tree,
-            ],
-            &self.env()?,
-            None,
-        )?;
-        if out.code != 0 {
-            return err("git", format!("git diff-index 失败：{}", out.stderr.trim()));
-        }
-        parse_raw_diff(&out.stdout)
+        diff_cached_index(git, tree, &self.env()?)
     }
+}
+
+pub(in crate::workdir) fn diff_cached_index(
+    git: &Git,
+    tree: &str,
+    env: &[(&str, &str)],
+) -> Result<Vec<RawDiffEntry>> {
+    let out = git.exec_bytes(
+        &[
+            "diff-index",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--ignore-submodules=none",
+            tree,
+        ],
+        env,
+        None,
+    )?;
+    if out.code != 0 {
+        return err("git", format!("git diff-index 失败：{}", out.stderr.trim()));
+    }
+    parse_raw_diff(&out.stdout)
 }
 
 /// A file is a possible collision at any ancestor of `path`, or beneath

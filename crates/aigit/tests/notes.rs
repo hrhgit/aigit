@@ -146,7 +146,7 @@ fn status_shows_what_each_said_last() {
 
 // 存在 refs/notes/aigit 时，内置 git 库下 `status --no-plugins` 读说明也不启动任何 git 进程。
 #[test]
-fn with_notes_present_status_starts_no_git_with_library() {
+fn with_notes_present_status_uses_the_library_for_notes() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
         return;
     }
@@ -172,8 +172,17 @@ fn with_notes_present_status_starts_no_git_with_library() {
         started += &fs::read_to_string(file.unwrap().path()).unwrap();
     }
     assert!(
-        started.is_empty(),
-        "status with notes present must start 0 git processes under gix: {started}"
+        !started
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|event| {
+                event["event"] == "cmd_name"
+                    && matches!(
+                        event["name"].as_str(),
+                        Some("notes" | "log" | "rev-list" | "cat-file")
+                    )
+            }),
+        "status must read notes with the Git library: {started}"
     );
 }
 

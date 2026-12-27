@@ -62,9 +62,14 @@ fn publishing_one_file_starts_only_the_gits_that_read_it() {
     lab.set_line(&w, "f.txt", 3, "three");
     let gits = started(&lab, &w, "trace-publish", &["publish", "--path", "f.txt"]);
     assert!(gits.is_empty(), "{gits:?}");
-    // Looking starts none.
+    // Status samples the temporary index without constructing a tree.
     let gits = started(&lab, &w, "trace-status", &["status"]);
-    assert!(gits.is_empty(), "{gits:?}");
+    assert_eq!(
+        gits.iter().filter(|cmd| *cmd == "diff-index").count(),
+        1,
+        "{gits:?}"
+    );
+    assert!(!gits.iter().any(|cmd| cmd == "write-tree"), "{gits:?}");
 }
 
 // publish、status 的回答里带着 HEAD 在哪个提交：插件用不着再起一个 git 去问。

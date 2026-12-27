@@ -7,7 +7,8 @@
 mod identity;
 
 pub(crate) use identity::{
-    is_gitdir_gone, locate_ticket, unique_tracked, unique_tracked_status, verify_dir_identity,
+    is_gitdir_gone, locate_ticket, record_candidates, unique_tracked, unique_tracked_status,
+    verify_dir_identity,
 };
 
 use super::origin::{DIR_ID, read_dir_id};
@@ -275,7 +276,7 @@ fn locate_gitdir_detail(center: &Center, gitdir: &Path, id: Option<&str>) -> (Lo
     (verify_live(&root, gitdir, locked, explicit_wt), explicit_wt)
 }
 
-fn locate_gitdir_path(center: &Center, gitdir: &Path, id: Option<&str>) -> Location {
+pub(crate) fn locate_gitdir_path(center: &Center, gitdir: &Path, id: Option<&str>) -> Location {
     locate_gitdir_detail(center, gitdir, id).0
 }
 

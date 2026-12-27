@@ -20,6 +20,7 @@ mod paths;
 mod peer_conflicts;
 mod publish;
 mod real_index;
+mod record_check;
 mod report;
 pub(crate) mod resolution;
 mod reverted_status;
@@ -27,6 +28,7 @@ mod scan;
 mod snapshot;
 mod state;
 mod state_slots;
+mod status;
 mod sync;
 mod types;
 pub(crate) mod unpublished;
@@ -44,17 +46,17 @@ pub use origin::tell_gone;
 pub(crate) use origin::{DirIdentity, tracked_identity};
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
 pub use publish::publish_only;
+pub(crate) use record_check::Record;
 pub(crate) use report::show_rejection;
-pub use report::status_command;
 pub(crate) use reverted_status::split_reason_title_body;
 pub use scan::unresolved_on_disk;
 pub use state::State;
 pub(crate) use state::TreeMove;
+pub use status::{record_status_command, status_command};
 pub use sync::{abandon, close, new_change, sync};
 use types::text;
 pub use types::{Describe, IN_LINE, Outcome, clean, is_in_line};
 pub(crate) use types::{items, strings};
-pub use unpublished::{UncommittedHint, uncommitted_hint};
 pub(crate) use view::item_err;
 pub use view::{cli_entry, cli_ls, cli_queue, cli_show};
 pub(crate) use worktree::git_busy;
@@ -171,6 +173,22 @@ impl WorkDir {
         };
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
             center, root, gitdir, lock, true, true,
+        )?)))
+    }
+
+    /// Open a directory without waiting for its work lock or running recovery.
+    /// Used by read-only queue observers that must leave an interrupted write
+    /// untouched.
+    pub(crate) fn try_open_readonly_at(
+        center: &Center,
+        root: PathBuf,
+        gitdir: PathBuf,
+    ) -> Result<TryOpen> {
+        let Some(lock) = LockGuard::try_take(&gitdir.join(LOCK))? else {
+            return Ok(TryOpen::CommandBusy);
+        };
+        Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
+            center, root, gitdir, lock, true, false,
         )?)))
     }
 

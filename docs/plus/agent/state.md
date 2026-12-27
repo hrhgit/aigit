@@ -40,9 +40,11 @@
 这两个字段属于格式 12，缺省为空，空时省略。旧程序读取后再保存
 会丢掉它不认识的字段，退回前应先核实未决请求。
 
-## 恢复自动记录
+## 恢复会话处理
 
-`unsupported_format` 警报的 `dirs` 列出停止自动记录的目录。显式运行 `aigit setup --repair` 时，`aigit agent install --repair` 持各目录原有的锁复核格式，把主状态与配套文件移入 `agent/incompatible/`。下次事件会建立新状态。旧会话的提醒随原文件保留。
+`unsupported_format` 警报的 `dirs` 列出状态格式不受支持的目录。`AfterTool` 和 `TurnEnd` 打不开目录状态时，会先尝试记当前目录的一版。版本带本次事件能确认的身份。随后 hook 返回原来的状态错误，保留旧状态和配套文件。
+
+显式运行 `aigit setup --repair` 时，`aigit agent install --repair` 持各目录原有的锁复核格式，把主状态与配套文件移入 `agent/incompatible/`。下次事件会建立新状态。旧会话的提醒随原文件保留。
 
 ## 一条读路径、格式校验与损坏重建
 

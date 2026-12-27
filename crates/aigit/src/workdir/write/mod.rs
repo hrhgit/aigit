@@ -24,7 +24,9 @@ pub(crate) use recover_files::{MAIN_JOURNAL, WORK_JOURNAL, WriteStep, raced_past
 
 // Workdir-internal entry (invisible outside `crate::workdir`).
 pub(super) use finalize::FinalizeOutcome;
-pub(super) use index_undo::{IndexEntry, diff_tree_entries};
+pub(super) use index_undo::{
+    IndexEntry, RawDiffEntry, diff_cached_index, diff_tree_entries, path_to_utf8,
+};
 use recover_files::Action;
 pub(super) use recover_files::Taken;
 

@@ -58,6 +58,7 @@
 | `aigit.machineName` | 内核 | 这台机器给人看的名字（三段名字的机器段） | 本机主机名 |
 | `aigit.preLand` | 内核、命令行 | 落地前要看结论的检查程序名列表（多值） | 空 |
 | `aigit.hookTimeout` | 命令行 | 排队的后台程序运行 `pre-land` 程序单次超时秒数 | `3600` |
+| `aigit.recordAfter` | 命令行 | 工作目录核对间隔与补记等待秒数 | `600` |
 | `aigit.reaskAfter` | 命令行 | 排队的后台程序对 `pending` 结论过多少秒重问（`0` 不重问） | `600` |
 | `aigit.queueAlarm` | 命令行 | `aigit status` 现算报警：排上队超过多少秒列出（`0` 不报） | `1800` |
 | `aigit.onEvent` | 命令行 | 接收事件投递的插件名列表（多值） | 空 |

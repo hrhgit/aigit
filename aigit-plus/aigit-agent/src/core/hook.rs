@@ -75,7 +75,11 @@ pub(super) fn decide_with(
     let dir = call.place.root.to_string_lossy().into_owned();
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers`.
-    let mut locked = state::lock_light(&call.place.data(), &dir)?;
+    let mut locked = state::lock_light(&call.place.data(), &dir).inspect_err(|_| {
+        if matches!(event.moment, Moment::AfterTool | Moment::TurnEnd) {
+            record_without_state(&mut call);
+        }
+    })?;
     let at = now();
     if visitor {
         return Ok(decide_visitor(
@@ -99,6 +103,16 @@ pub(super) fn decide_with(
         session::prune_stale_dirs(&call.place, &dir);
     }
     Ok(reply)
+}
+
+fn record_without_state(call: &mut Call) {
+    let event = call.event;
+    // An explicit empty value clears attribution inherited from the caller.
+    let agent = session::agent_env(event, event.session.as_deref()).unwrap_or_default();
+    call.aigit.set_agent(Some(agent));
+    if let Err(error) = call.aigit.publish_snapshot(&[], false) {
+        eprintln!("aigit-agent: 目录状态打不开，记版本也失败：{error}");
+    }
 }
 
 fn decide_visitor(

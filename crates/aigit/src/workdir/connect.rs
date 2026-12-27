@@ -83,6 +83,7 @@ fn connect_existing(center: &Center, wt: Worktree) -> Result<(Value, String)> {
         format!("工作目录 {target} 已接上")
     } else {
         wd.enlist()?;
+        crate::queue::record_gap::connected(center, &wd)?;
         crate::follow::connected(center, &wd.gitdir, &head)?;
         let did = super::origin::dir_id(&wd.gitdir);
         center.ask(json!({
@@ -144,6 +145,7 @@ pub fn connect_command(
     let target = root.to_string_lossy().into_owned();
     let wd = WorkDir::open_at(center, root, gitdir)?;
     wd.enlist()?;
+    crate::queue::record_gap::connected(center, &wd)?;
     crate::follow::connected(center, &wd.gitdir, &main)?;
     let did = super::origin::dir_id(&wd.gitdir);
     ensure_maintenance_auto_off(&center.git)?;

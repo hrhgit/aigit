@@ -46,6 +46,8 @@
 | `TurnEnd` | 先放掉这一轮该放的占位，无开着的后台任务时用 `publish --catch-up` 发版并请求落地（见 [landing.md](landing.md)），并按边界结算退回、交出未说完的待办或冲突 |
 | 子 agent 结束 | 当前 `actor_role` 对每个调用方独立判定为 `Lead`（不按父子登记表转为 `Helper` 或改派）；显式 `--to` 地址不会因结束而移交给上级 |
 
+打开目录状态失败时，`AfterTool` 和 `TurnEnd` 先尝试发布本目录的完整取样，再返回原错误。回合结束可以请求落地已经由队列补记、仍由本目录携带的版本。补记自身没有会话身份，也不会把文件写入 `aigit who` 的会话记录。
+
 `BeforeTool` 中，占位所需清单由各随包适配器自己的 `ToolHoldSpec` 维护；宿主只报告操作路径和回复能力，来源查找及附注送达由公共底座统一处理。
 `aigit-agent hosts --emit-matchers` 经同目录随包适配程序（`aigit-agent-<id> metadata`）汇总输出，
 用于对齐 `agy` 的 `hooks.json` `matcher`（与 `aigit_host_agy::pre_tool_matcher()` 一致）以及

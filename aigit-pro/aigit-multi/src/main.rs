@@ -189,7 +189,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         Cmd::Wait { .. } => unreachable!(),
         Cmd::Status => {
-            let report = status::collect(&repo)?;
+            let report = status::collect(&repo, &start)?;
             let text = status::render(&report);
             cli.global.say(report, text);
         }

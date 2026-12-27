@@ -184,6 +184,9 @@ fn a_lost_version_is_recorded_again_with_nothing_changed() {
     let lab = Lab::new("lost-version-same");
     let (w, change, had) = two_versions(&lab);
     delete_versions(&lab, Some(&had[1]), None);
+    let status = lab.quiet(&w, &["status", "--no-plugins"]);
+    assert_eq!(status["record"]["state"], "unknown", "{status}");
+    assert_eq!(status["record"]["reason"], "version_missing", "{status}");
     let r = lab.ok(&w, &["publish"]);
     let now = versions(&lab, &change);
     assert_eq!(now.len(), 2, "{now:?} {r}");

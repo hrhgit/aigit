@@ -5,7 +5,7 @@ use crate::text::{
     conflict_lines, conflict_paths, entry_line, event_line, has_main_conflict, lines_or,
     main_checkout_has_conflict, mirror_line, paths, s, short,
 };
-use crate::workdir::{self, IN_LINE, PeerHint, UncommittedHint, items};
+use crate::workdir::{self, IN_LINE, PeerHint, items};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -94,23 +94,43 @@ fn unpublished_line(r: &Value, has_change: bool) -> Option<String> {
     }
 }
 
-fn work_header_lines(r: &Value, st: &Value, uncommitted: UncommittedHint) -> Vec<String> {
+fn record_line(record: &Value) -> Option<String> {
+    match record["state"].as_str() {
+        Some("gap") => {
+            let count = record["count"].as_u64().unwrap_or(0);
+            let files: Vec<&str> = items(&record["files"]).filter_map(Value::as_str).collect();
+            let listed = if files.is_empty() {
+                String::new()
+            } else {
+                format!("：{}", files.join("、"))
+            };
+            let tail = if record["truncated"] == true {
+                "，其余省略"
+            } else {
+                ""
+            };
+            Some(format!("有 {count} 个文件的改动还没记下{listed}{tail}。"))
+        }
+        Some("unknown") => Some(format!(
+            "没法核对这个目录有没有漏记：{}。",
+            s(&record["message"])
+        )),
+        _ => None,
+    }
+}
+
+fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
     let mut lines = vec![];
+    if let Some(line) = record_line(&r["record"]) {
+        lines.push(line);
+    }
     if st.is_null() {
         if let Some(line) = unpublished_line(r, false) {
             lines.push(line);
-        } else if paths(&r["unresolved"]).is_empty() {
-            match uncommitted {
-                UncommittedHint::Dirty(n) => lines.push(format!(
-                    "这个目录有没提交的修改（{n} 个文件），提交后或运行 aigit publish 才算进改动。"
-                )),
-                UncommittedHint::Failed => lines.push(
-                    "这个目录没有已发布或已提交的改动（未能检查未提交的工作区修改）。".to_string(),
-                ),
-                UncommittedHint::Skipped | UncommittedHint::Clean => {
-                    lines.push("这个目录没有进行中的改动。".to_string());
-                }
-            }
+        } else if paths(&r["unresolved"]).is_empty()
+            && (r["record"].is_null() || r["record"]["state"] == "clean")
+        {
+            lines.push("这个目录没有进行中的改动。".to_string());
         }
         if let Some(line) = idle_last_landed_line(r) {
             lines.push(line);
@@ -222,9 +242,34 @@ fn split_mirror_for_alarms(r: &Value) -> (bool, Option<String>, Option<String>) 
     }
 }
 
+fn record_dirs_line(report: &Value) -> Option<String> {
+    let count = report["record_dirs"].as_array()?.len();
+    if count == 0 {
+        return None;
+    }
+    let overdue = items(&report["record_dirs"])
+        .filter(|dir| dir["alarm"] == true)
+        .count();
+    let mut line = format!("其他 {count} 个工作目录上次核对时有未记改动或未能核对");
+    if overdue > 0 {
+        line.push_str(&format!("，其中 {overdue} 个已到期"));
+    }
+    line.push('。');
+    Some(line)
+}
+
+pub(crate) fn record_status_text(report: &Value) -> String {
+    record_line(&report["record"])
+        .into_iter()
+        .chain(record_dirs_line(report))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn bare_center_text(r: &Value) -> String {
     let mut lines = vec![format!("主干 {}（裸仓库中心）", short(&r["main"]))];
     let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
+    lines.extend(record_dirs_line(r));
     lines.extend(inline_mirror);
     lines.extend(main_note_lines(&r["main_note"], true));
     lines.extend(notified_dirs(r));
@@ -243,7 +288,6 @@ fn bare_center_text(r: &Value) -> String {
 
 pub(crate) struct StatusHints<'a> {
     pub peers: &'a HashMap<String, PeerHint>,
-    pub uncommitted: UncommittedHint,
     pub unresolved_on_disk: Option<&'a [String]>,
     pub all_reverted: bool,
     pub all: bool,
@@ -253,7 +297,6 @@ pub(crate) fn work_text(r: &Value) -> String {
     let empty = HashMap::new();
     let hints = StatusHints {
         peers: &empty,
-        uncommitted: UncommittedHint::Skipped,
         unresolved_on_disk: None,
         all_reverted: false,
         all: false,
@@ -262,7 +305,7 @@ pub(crate) fn work_text(r: &Value) -> String {
 }
 
 /// `aigit status`: the work report plus this directory's reverted landings,
-/// peer-conflict display hints, disk marker check, and uncommitted-edit hint.
+/// peer-conflict display hints and disk marker check.
 pub(crate) fn status_text_with_hints(r: &Value, hints: &StatusHints<'_>) -> String {
     text_of(r, true, hints)
 }
@@ -272,7 +315,8 @@ fn text_of(r: &Value, with_reverted: bool, hints: &StatusHints<'_>) -> String {
         return bare_center_text(r);
     }
     let st = &r["status"];
-    let mut lines = work_header_lines(r, st, hints.uncommitted);
+    let mut lines = work_header_lines(r, st);
+    lines.extend(record_dirs_line(r));
     if with_reverted {
         lines.extend(crate::reverted_text::status_lines(r, hints.all_reverted));
     }

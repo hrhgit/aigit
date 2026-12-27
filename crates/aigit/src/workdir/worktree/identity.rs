@@ -129,6 +129,36 @@ pub(crate) fn locate_ticket(center: &Center, gitdir: &Path, id: &str) -> Option<
     })
 }
 
+/// Discover existing identities for the CLI record schedule, including
+/// temporarily missing roots whose registered Git directories are reachable.
+pub(crate) fn record_candidates(center: &Center) -> Vec<(PathBuf, PathBuf, DirIdentity)> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for gitdir in registered_gitdirs(center) {
+        let Some(id) = crate::workdir::tracked_identity(&gitdir) else {
+            continue;
+        };
+        if !seen.insert(id.0.clone()) {
+            duplicates.insert(id.0.clone());
+        }
+        let is_main = gitdir == center.git.common;
+        let root = match derive_root_at(center, &gitdir, is_main) {
+            Ok(Some((root, _))) => root,
+            _ => gitdir.clone(),
+        };
+        candidates.push((root, gitdir, id));
+    }
+    candidates.retain(|(_, gitdir, id)| {
+        if duplicates.contains(&id.0) {
+            warn_unreachable_once(gitdir, &format!("{DIR_ID} 重复（{}），暂停自动核对", id.0));
+            return false;
+        }
+        true
+    });
+    candidates
+}
+
 /// Never choose a winner for an ambiguous identity. Both automatic follow and
 /// closing finished work must exclude every copy, including the first seen.
 pub(crate) fn unique_tracked(center: &Center) -> Result<Vec<(Worktree, DirIdentity)>> {

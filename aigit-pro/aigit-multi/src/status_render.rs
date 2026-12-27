@@ -17,7 +17,10 @@ pub(crate) fn format_machine_counts(active: usize, forgotten: usize) -> String {
 /// 把 `status::collect` 返回的 JSON 渲染成人可读文本。
 pub fn render(report: &Value) -> String {
     if report["installed"] != true {
-        return "aigit-multi：未接上远端（运行 aigit multi install <远端> 启用）".to_string();
+        let mut lines =
+            vec!["aigit-multi：未接上远端（运行 aigit multi install <远端> 启用）".into()];
+        lines.extend(local_record_line(report));
+        return lines.join("\n");
     }
     let now_secs = now();
     let mut lines = vec![render_headline(report, now_secs)];
@@ -47,10 +50,18 @@ pub fn render(report: &Value) -> String {
         ));
     }
     render_trunk_section(report, &mut lines);
+    lines.extend(local_record_line(report));
     render_recent_yields_line(report, now_secs, &mut lines);
     render_machines_section(report, now_secs, &mut lines);
     render_lists_and_alarms(report, &mut lines);
     lines.join("\n")
+}
+
+fn local_record_line(report: &Value) -> Option<String> {
+    let gap = report["local_record"]["gap"].as_u64()?;
+    let unknown = report["local_record"]["unknown"].as_u64()?;
+    (gap > 0 || unknown > 0)
+        .then(|| format!("本机有 {gap} 个目录有未记改动，{unknown} 个目录未能核对。"))
 }
 
 fn render_daemon_section(report: &Value, now_secs: i64, lines: &mut Vec<String>) {

@@ -34,7 +34,11 @@ fn config_cache_hits_warm_and_invalidates_on_config_include_and_global_edits() {
     // in a single `git config` spawn (0 extra `host-registry` call).
     let (cold_gits, _) = hook_git_trace(&scene, "tr-cold", "PreToolUse", &pre_bash);
     assert_eq!(
-        cold_gits,
+        cold_gits
+            .iter()
+            .map(String::as_str)
+            .filter(|g| matches!(*g, "config" | "host-registry"))
+            .collect::<Vec<_>>(),
         vec!["config"],
         "cold hook must warm both config and hosts in 1 single git config: {cold_gits:?}"
     );

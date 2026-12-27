@@ -6,6 +6,8 @@
 mod checks;
 mod kick;
 mod ops;
+mod record_db;
+pub(crate) mod record_gap;
 
 pub(crate) use checks::{RUNNER_LOCK, has_work};
 pub(crate) use kick::{kick, kick_with, probe_work};
@@ -112,6 +114,7 @@ fn run_inner(
             break;
         }
     }
+    record_gap::run(center)?;
     Ok(finish_run_reply(running, processed, walker.into_brought()))
 }
 

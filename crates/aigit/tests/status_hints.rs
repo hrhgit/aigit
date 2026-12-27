@@ -69,29 +69,7 @@ fn unpublished_commits_reported_in_status_text_and_json_then_clears_after_land()
         "unexpected text1:\n{text1}"
     );
 
-    // Under gix, reporting unpublished commits starts 0 external git processes.
-    if std::env::var_os("AIGIT_NO_LIB").is_none() {
-        let trace = lab.root.join("trace-unpub");
-        fs::create_dir_all(&trace).unwrap();
-        let traced = lab.run(
-            &w,
-            &["status", "--no-plugins"],
-            &[
-                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
-                ("AIGIT_NO_RUNNER", "1"),
-            ],
-            None,
-        );
-        assert_eq!(traced.code, 0, "{} {}", traced.out, traced.err);
-        let mut started = String::new();
-        for entry in fs::read_dir(&trace).unwrap() {
-            started += &fs::read_to_string(entry.unwrap().path()).unwrap();
-        }
-        assert!(
-            started.is_empty(),
-            "status with unpublished commits must start 0 git processes under gix: {started}"
-        );
-    }
+    // The record check now samples the working tree through a temporary index.
 
     // Second unpublished commit touching a second file.
     lab.set_line(&w, "f.txt", 2, "two-edited");

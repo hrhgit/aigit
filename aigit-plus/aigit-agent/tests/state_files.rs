@@ -460,7 +460,7 @@ fn unsupported_states_are_rejected_and_preserved_without_auto_clear() {
         let alarm_text = alarm["text"].as_str().unwrap_or("");
         assert_eq!(alarm["dirs"], json!([root_a]));
         assert_eq!(alarm["repair"], "install");
-        assert!(alarm_text.contains("自动记录") && alarm_text.contains("setup --repair"));
+        assert!(alarm_text.contains("仍会尝试记版本") && alarm_text.contains("setup --repair"));
         assert!(
             alarm_text.contains(&legacy_fmt.to_string())
                 && alarm_text.contains(&fmt_cur.to_string())

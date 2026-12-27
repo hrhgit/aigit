@@ -25,6 +25,8 @@ pub struct Describe {
     pub labels: BTreeMap<String, String>,
     /// Attribution policy, not a request to change metadata.
     pub agent_on_change: bool,
+    /// Backfill versions deliberately omit the current hook identity.
+    pub suppress_agent: bool,
 }
 
 impl Describe {
@@ -49,6 +51,14 @@ impl Describe {
 
     pub fn is_empty(&self) -> bool {
         self.title.is_none() && self.labels.is_empty()
+    }
+
+    pub(crate) fn backfill() -> Self {
+        Self {
+            labels: BTreeMap::from([("recorded-by".to_string(), "backfill".to_string())]),
+            suppress_agent: true,
+            ..Self::default()
+        }
     }
 
     pub(super) fn apply_to(

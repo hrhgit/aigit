@@ -17,18 +17,28 @@ use crate::{CenterConn, MainInfo, Repo, Result, now};
 use aigit_multi_kit::versions::find_closed_locally;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+mod local_record;
 
 /// 收集只读状态（JSON 格式；不含 `summary`，警报统一 `kind`/`text`/`since`）。
-pub fn collect(repo: &Repo) -> Result<Value> {
+pub fn collect(repo: &Repo, start: &Path) -> Result<Value> {
     let (cfg, installed) = Config::load_with_installed(repo)?;
     let now_secs = now();
     let running = repo.is_daemon_running()?;
-    if !installed {
+    let mut report = if !installed {
         let round_busy = repo.is_round_running()?;
         let state = State::read(&repo.state_path())?;
-        return collect_uninstalled(repo, &cfg, running, round_busy, state.as_ref(), now_secs);
+        collect_uninstalled(repo, &cfg, running, round_busy, state.as_ref(), now_secs)?
+    } else {
+        collect_installed(repo, &cfg, running, now_secs)?
+    };
+    if report["trunk"].is_object()
+        && let Some(record) = local_record::collect(start)
+    {
+        report["local_record"] = record;
     }
-    collect_installed(repo, &cfg, running, now_secs)
+    Ok(report)
 }
 
 fn collect_uninstalled(

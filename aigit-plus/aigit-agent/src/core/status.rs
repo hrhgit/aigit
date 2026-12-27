@@ -113,7 +113,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             "repair": "install",
             "dirs": scanned.unsupported_dirs,
             "text": format!(
-                "{} 个状态文件格式不受支持（文件格式 {}，当前只接受格式 {}）。已保留原文件。以下目录已停止自动记录：{}。运行 aigit setup --repair 移开旧状态后重新记录",
+                "{} 个状态文件格式不受支持（文件格式 {}，当前只接受格式 {}）。已保留原文件。受影响的目录：{}。运行 aigit setup --repair 移开旧状态并恢复会话处理，工具结束和回合结束仍会尝试记版本",
                 scanned.unsupported_count,
                 formats.join("、"),
                 state::FORMAT,

@@ -35,7 +35,17 @@ fn meta_from_change(cv: &ChangeVersions) -> (Option<String>, BTreeMap<String, St
             }
         }
     }
+    remove_backfill_label(&mut labels);
     (title, labels)
+}
+
+fn remove_backfill_label(labels: &mut BTreeMap<String, String>) {
+    if labels
+        .get("recorded-by")
+        .is_some_and(|value| value == "backfill")
+    {
+        labels.remove("recorded-by");
+    }
 }
 
 impl WorkDir {
@@ -54,7 +64,10 @@ impl WorkDir {
         index_head: Option<&str>,
         mut prefetched: Option<ChangeVersions>,
     ) -> Result<Option<(String, Value)>> {
-        let (configured_machine, agent) = names::validate_local(&self.git)?;
+        let (configured_machine, current_agent) = names::validate_local(&self.git)?;
+        let agent = (!describe.suppress_agent)
+            .then_some(current_agent)
+            .flatten();
         let head = self.head()?;
         // Only explicit re-attribution can require a new version by itself.
         // Use the same comparison on a racing publish and the ordinary fast path.
@@ -80,7 +93,9 @@ impl WorkDir {
                 continue; // closed mid-flight: retry as a new change
             }
             // Single empty-version guard shared by `sync` and `publish_only` (W05 #6).
-            if center.git.tree_of(base)? == tree {
+            if (!describe.suppress_agent || self.state.last_version.is_none())
+                && center.git.tree_of(base)? == tree
+            {
                 self.save_if_dirty()?;
                 return Ok(None);
             }
@@ -90,7 +105,11 @@ impl WorkDir {
             if is_new_change {
                 self.state.change = Some(names::new_id()?);
                 self.state.last_landed = None;
+                let connect = !self.is_enlisted();
                 self.save()?; // before publishing, so a retry uses the same id
+                if connect {
+                    crate::queue::record_gap::connected(center, self)?;
+                }
             }
             let change = self.state.change.clone().unwrap_or_default();
             let (commit, title) = self.build_version_commit(
@@ -117,6 +136,7 @@ impl WorkDir {
                     self.note_last_with_index(&commit, tree, base, Some(&head), index_head)?;
                     return Ok(Some((commit, fresh)));
                 }
+                Err(e) if describe.suppress_agent => return Err(e),
                 Err(e) if e.code == "closed" => {
                     self.forget();
                     self.save()?;
@@ -235,6 +255,7 @@ impl WorkDir {
                     labels.insert(k.to_string(), v.to_string());
                 }
             }
+            remove_backfill_label(&mut labels);
             return Ok((title, labels));
         }
         Ok((self.state.next_title.clone(), BTreeMap::new()))

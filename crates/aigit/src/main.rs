@@ -54,7 +54,13 @@ fn told(value: Value, words: impl Fn(&Value) -> String) -> Result<Out> {
     out(value, text)
 }
 
-fn emit_result(result: Result<Out>, is_external: bool, as_json: bool, requesting: bool) -> i32 {
+fn emit_result(
+    result: Result<Out>,
+    is_external: bool,
+    as_json: bool,
+    requesting: bool,
+    status: bool,
+) -> i32 {
     match result {
         Ok(o) => {
             if !is_external {
@@ -76,13 +82,21 @@ fn emit_result(result: Result<Out>, is_external: bool, as_json: bool, requesting
             if as_json {
                 // A refused request says too which way of writing them
                 // this center reads up to.
-                let said = match requesting {
+                let mut said = match requesting {
                     true => request_cmd::refused(&e),
                     false => e.to_json(),
                 };
+                if status {
+                    said["record"] = workdir::Record::failed(e).report();
+                    said["record_dirs"] = json!([]);
+                }
                 say(&said.to_string());
             } else {
-                eprintln!("aigit: {}", e.message);
+                if status {
+                    eprintln!("aigit: 没法核对这个目录有没有漏记：{}", e.message);
+                } else {
+                    eprintln!("aigit: {}", e.message);
+                }
                 for path in e.data["paths"].as_array().into_iter().flatten() {
                     eprintln!("  {}", path.as_str().unwrap_or(""));
                 }
@@ -99,7 +113,20 @@ fn main() {
     aigit_core::platform::keep_std_handles();
     version::handle();
     let cli = cli::parse_cli(say);
+    if matches!(cli.cmd, Cmd::Queue { cmd: QueueCmd::Run }) {
+        // SAFETY: The CLI has not started workers or invoked plugins yet.
+        // No thread can read the process environment concurrently here.
+        unsafe { std::env::remove_var("AIGIT_AGENT") };
+    }
     let requesting = matches!(cli.cmd, Cmd::Request { .. });
+    let status = matches!(cli.cmd, Cmd::Status { .. });
+    let record_only = matches!(
+        cli.cmd,
+        Cmd::Status {
+            record_only: true,
+            ..
+        }
+    );
     let streaming = matches!(cli.cmd, Cmd::Request { stream: true });
     // A stream says its answers itself, a line each.
     let is_external = matches!(cli.cmd, Cmd::External(_) | Cmd::Request { stream: true });
@@ -148,8 +175,8 @@ fn main() {
     );
     let mut session: Option<CenterSession> = None;
     let result = run(cli, &mut session);
-    let skip_finish = recovering || (is_abandon && result.is_err());
-    let code = emit_result(result, is_external, as_json, requesting);
+    let skip_finish = record_only || recovering || (is_abandon && result.is_err());
+    let code = emit_result(result, is_external, as_json, requesting, status);
     // A stream already runs `session.finish(...)` after every line; a refused
     // `abandon` skips `finish` so no background `queue run` ingests commits on `main` (X38).
     if !streaming
@@ -285,10 +312,18 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             Ok(Out { value, text, code })
         }
         Cmd::Status {
+            record_only,
             no_plugins,
             all_reverted,
             all,
         } => {
+            if record_only {
+                let center = session.open(PrepareMode::Request)?;
+                return told(
+                    workdir::record_status_command(center, &dir)?,
+                    work_text::record_status_text,
+                );
+            }
             let all_reverted = all || all_reverted;
             let center = session.open(PrepareMode::Readonly)?;
             let r = workdir::status_command(center, &dir, no_plugins, all_reverted)?;
@@ -296,11 +331,9 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 String::new()
             } else {
                 let peers = workdir::peer_conflict_hints(center, &r)?;
-                let uncommitted = workdir::uncommitted_hint(center, &r);
                 let unresolved_on_disk = workdir::unresolved_on_disk(center, &r);
                 let hints = work_text::StatusHints {
                     peers: &peers,
-                    uncommitted,
                     unresolved_on_disk: unresolved_on_disk.as_deref(),
                     all_reverted,
                     all,

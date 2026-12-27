@@ -496,7 +496,7 @@ impl WorkDir {
     }
 
     pub(in crate::workdir) fn has_pending_write(&self, center: &Center) -> Result<bool> {
-        if self.pending_write().exists() {
+        if self.pending_write().try_exists()? {
             return Ok(true);
         }
         self.main_journal_here(center)

@@ -91,6 +91,9 @@ pub(crate) enum Cmd {
     },
     /// 看这个目录和它的改动现在怎么样
     Status {
+        /// 只核对版本记录，跳过对齐、队列和插件处理
+        #[arg(long)]
+        record_only: bool,
         /// 不查各插件的状态（只看这个目录本身）
         #[arg(long)]
         no_plugins: bool,

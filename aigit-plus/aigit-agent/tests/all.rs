@@ -95,6 +95,7 @@ mod peer_notes;
 mod platform;
 mod prop_premise_and_place;
 mod prune_errors;
+mod record_backfill;
 mod repo_discover;
 mod rev5_fixes;
 mod reverted_hosts;

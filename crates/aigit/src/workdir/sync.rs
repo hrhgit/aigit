@@ -29,7 +29,10 @@ pub fn sync(
     }
     wd.settle_follow(center, Who::User)?;
     wd.check_resolved(center)?;
-    wd.enlist()?;
+    if !wd.is_enlisted() {
+        wd.enlist()?;
+        crate::queue::record_gap::connected(center, wd)?;
+    }
     wd.save_if_dirty()?;
     let mut out = Outcome::from_workdir(wd);
     let empty = Describe::default();
@@ -239,7 +242,11 @@ pub fn new_change(center: &Center, wd: &mut WorkDir, title: Option<&str>) -> Res
     wd.clear_steps();
     wd.state.last_landed = None;
     wd.state.next_title = title.map(clean).filter(|t| !t.is_empty());
+    let connect = !wd.is_enlisted();
     wd.save()?;
+    if connect {
+        crate::queue::record_gap::connected(center, wd)?;
+    }
     Ok(json!({"closed": old, "title": wd.state.next_title}))
 }
 
