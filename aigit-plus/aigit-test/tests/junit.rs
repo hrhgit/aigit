@@ -8,7 +8,6 @@
 
 use crate::common::{Lab, agent_bin};
 use serde_json::Value;
-use std::fs;
 use std::path::Path;
 
 fn norm(p: &Path) -> String {
@@ -20,13 +19,7 @@ fn norm_str(s: &str) -> String {
 }
 
 fn install_real_agent(lab: &Lab) {
-    let dst = lab
-        .root
-        .join("bin")
-        .join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
-    if fs::hard_link(agent_bin(), &dst).is_err() {
-        fs::copy(agent_bin(), &dst).unwrap();
-    }
+    aigit_plugin_kit::testing::link_bin(&lab.root.join("bin"), agent_bin(), "aigit-agent");
 }
 
 /// Shell script that copies `a/report.xml` to `reports/junit.xml` (if non-empty)

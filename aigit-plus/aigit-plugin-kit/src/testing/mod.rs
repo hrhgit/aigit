@@ -96,10 +96,32 @@ pub fn link_bin(bin_dir: &Path, src: impl AsRef<Path>, name: &str) -> PathBuf {
     let _ = fs::remove_file(&dst);
     let src = src.as_ref();
     if fs::hard_link(src, &dst).is_err() {
-        fs::copy(src, &dst)
-            .unwrap_or_else(|e| panic!("复制 {} 到 {} 失败：{e}", src.display(), dst.display()));
+        copy_bin(src, &dst);
     }
     dst
+}
+
+/// 复制一个随后要运行的程序。需要独立副本时用它，否则用 `link_bin`。
+///
+/// Unix 上由 `cp` 写文件。若由本进程写，别的测试线程恰好在这时启动子进程，
+/// 子进程会短暂继承写句柄，运行副本时系统就报“文件正忙”。
+pub fn copy_bin(src: impl AsRef<Path>, dst: impl AsRef<Path>) {
+    let (src, dst) = (src.as_ref(), dst.as_ref());
+    let done = if cfg!(unix) {
+        Command::new("cp")
+            .arg(src)
+            .arg(dst)
+            .status()
+            .map(|s| s.success())
+    } else {
+        fs::copy(src, dst).map(|_| true)
+    };
+    assert!(
+        matches!(done, Ok(true)),
+        "复制 {} 到 {} 失败：{done:?}",
+        src.display(),
+        dst.display()
+    );
 }
 
 /// 在隔离的测试 `PATH` 中放入一个可用的 Python 3.10+，供带 Python shebang 的测试宿主使用。

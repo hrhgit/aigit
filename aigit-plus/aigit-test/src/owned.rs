@@ -2,6 +2,7 @@
 //! Checkout files, shared build caches and unrelated processes are never swept.
 
 use crate::{Error, Result, platform};
+use aigit_plugin_kit::hash::sha256_hex;
 use aigit_plugin_kit::platform::ProcessGroupChild;
 use std::ffi::OsString;
 use std::io;
@@ -26,17 +27,6 @@ pub(crate) fn run(
     let scratch = scratch_dir(state_dir)?;
     for name in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(name, scratch.path());
-    }
-    // A worker's scratch space lives under the outer repository's git dir.
-    // Git must still find repositories created by tests, but stop above them.
-    if let Some(dir) = state_dir {
-        let boundary = aigit_plugin_kit::git::normalize_repo_path(dir.to_path_buf());
-        let inherited = std::env::var_os("GIT_CEILING_DIRECTORIES");
-        let ceilings =
-            std::iter::once(boundary).chain(inherited.iter().flat_map(std::env::split_paths));
-        let paths = std::env::join_paths(ceilings)
-            .map_err(|e| Error::new("exec", format!("无法设置测试目录的 Git 查找边界：{e}")))?;
-        cmd.env("GIT_CEILING_DIRECTORIES", paths);
     }
     let mut child = platform::spawn(&mut cmd)
         .map_err(|e| Error::new("exec", format!("无法启动测试命令：{e}")))?;
@@ -81,24 +71,34 @@ fn wait(
     }
 }
 
-// The worker lock and running record already identify a single owner. Local
-// commands can run concurrently, so each gets a fresh random system temp dir.
+/// The directory is outside every repository: inside one, the programs under
+/// test would take that repository for their own.
+///
+/// Local commands can run concurrently, so each gets a fresh random name. A
+/// worker is the only one of its repository, and its directory has to be found
+/// again after the worker was killed, so the name is made from the two.
 fn scratch_dir(state_dir: Option<&Path>) -> io::Result<TempDir> {
     match state_dir {
-        Some(dir) => Builder::new()
-            .prefix(&scratch_name(std::process::id()))
-            .rand_bytes(0)
-            .tempdir_in(dir),
+        Some(dir) => {
+            let pid = std::process::id();
+            recover(dir, pid)?;
+            Builder::new()
+                .prefix(&scratch_name(dir, pid))
+                .rand_bytes(0)
+                .tempdir()
+        }
         None => Builder::new().prefix("ait-").tempdir(),
     }
 }
 
-fn scratch_name(pid: u32) -> String {
-    format!("run-{pid}.tmp")
+fn scratch_name(state_dir: &Path, pid: u32) -> String {
+    let repo = sha256_hex(state_dir.as_os_str().as_encoded_bytes());
+    format!("ait-{}-{pid}", &repo[..12])
 }
 
-pub(crate) fn recover(dir: &Path, pid: u32) -> io::Result<()> {
-    match std::fs::remove_dir_all(dir.join(scratch_name(pid))) {
+/// Remove what a killed worker of this repository left behind.
+pub(crate) fn recover(state_dir: &Path, pid: u32) -> io::Result<()> {
+    match std::fs::remove_dir_all(std::env::temp_dir().join(scratch_name(state_dir, pid))) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }

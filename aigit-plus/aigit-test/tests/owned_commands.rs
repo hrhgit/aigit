@@ -97,6 +97,7 @@ fn local_exec_and_worker_remove_only_their_own_temp_files() {
         r#"set -eu
         test -d "$TMPDIR"
         test "$TEMP" = "$TMP" && test "$TEMP" = "$TMPDIR"
+        test -z "${{GIT_CEILING_DIRECTORIES:-}}"
         echo "$TMPDIR" > '{}'
         mkdir "$TMPDIR/nested"
         if git -C "$TMPDIR/nested" rev-parse --git-dir >/dev/null 2>&1; then exit 1; fi
@@ -115,6 +116,8 @@ fn local_exec_and_worker_remove_only_their_own_temp_files() {
     assert_eq!(report["passed"], true, "{report}");
     let worker_tmp = fs::read_to_string(&record).unwrap();
     assert_ne!(local_tmp, worker_tmp);
+    // 放在仓库里会让被测的程序把外层仓库当成自己的。
+    assert!(!std::path::Path::new(worker_tmp.trim()).starts_with(lab.repo()));
     assert!(!std::path::Path::new(worker_tmp.trim()).exists());
     assert_eq!(fs::read_to_string(keep).unwrap(), "preserve me");
 }
@@ -153,9 +156,11 @@ fn dead_worker_stale_child_group_is_cleaned_up_before_takeover() {
     let lab = Lab::new("dead-worker-stale-pgid");
     let started = lab.root.join("started");
     let child_pid_file = lab.root.join("orphan.pid");
+    let scratch_file = lab.root.join("orphan.tmp");
     let script = format!(
-        "if [ ! -f '{s}' ]; then sleep 60 & echo $! > '{p}'; touch '{s}'; wait; fi",
+        "if [ ! -f '{s}' ]; then echo \"$TMPDIR\" > '{t}'; sleep 60 & echo $! > '{p}'; touch '{s}'; wait; fi",
         s = started.display(),
+        t = scratch_file.display(),
         p = child_pid_file.display()
     );
     lab.git(&lab.repo(), &["config", "aigit-test.cmd", &script]);
@@ -183,7 +188,7 @@ fn dead_worker_stale_child_group_is_cleaned_up_before_takeover() {
         .unwrap();
     assert!(platform::is_process_alive(orphan_pid));
 
-    let scratch = lab.test_state_dir().join(format!("run-{worker_pid}.tmp"));
+    let scratch = std::path::PathBuf::from(fs::read_to_string(&scratch_file).unwrap().trim());
     assert!(scratch.is_dir());
 
     // Kill ONLY the worker abruptly; do NOT manually kill its test child process group.

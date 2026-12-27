@@ -166,9 +166,14 @@ fn spawn_detached_leaves_no_zombie() {
     }
     assert!(done(), "the three programs did not run");
     std::thread::sleep(Duration::from_millis(200));
-    while !zombie_children().is_empty() && start.elapsed() < Duration::from_secs(10) {
+    // Tests running beside this one have children of their own, which are zombies
+    // for a moment before they are waited for. One that is left stays.
+    let mut left = zombie_children();
+    while !left.is_empty() && start.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(50));
+        let now = zombie_children();
+        left.retain(|pid| now.contains(pid));
     }
-    assert_eq!(zombie_children(), Vec::<String>::new());
+    assert_eq!(left, Vec::<String>::new());
     let _ = fs::remove_dir_all(&dir);
 }

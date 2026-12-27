@@ -233,7 +233,7 @@ fn copy_install(dir: &Path, aigit: &Path, setup: &Path, agent: &Path) {
         ("aigit-setup", setup),
         ("aigit-agent", agent),
     ] {
-        fs::copy(src, dir.join(bin_name(name))).unwrap();
+        aigit_plugin_kit::testing::copy_bin(src, dir.join(bin_name(name)));
     }
 }
 

@@ -7,9 +7,10 @@
 mod common;
 
 use common::{
-    MountCleanup, PauseGuard, TEST_DEADLINE, WAIT_LIMIT, cow_unmount, fuse_or_skip, git_env as env,
-    init_cow_repo, mounted, parse_json as json, readfs, run_bounded_test, run_timeout, send_sig,
-    spawn_cow_mount, spawn_cow_mount_opts, wait_child_output, wait_dead_mount, wait_for_ok,
+    CLEAN_PREFIX_ENV, MountCleanup, PauseGuard, TEST_DEADLINE, WAIT_LIMIT, cow_unmount,
+    fuse_or_skip, git_env as env, init_cow_repo, mounted, parse_json as json, readfs,
+    run_bounded_test, run_timeout, send_sig, spawn_cow_mount, spawn_cow_mount_opts,
+    wait_child_output, wait_dead_mount, wait_for_ok,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -382,8 +383,11 @@ fn socket_fallback_cleanup_and_s18_private_dir_security() {
         scope.step("测试套接字 EOPNOTSUPP 回退与死 .ctl 清理");
         lab.write("lower/a.txt", "a\n");
         lab.write("l2/a.txt", "b\n");
-        let (lower, layer, mp) = (lab.path("lower"), lab.path("layer"), lab.path("mp"));
-        let custom_tmp = lab.path("sock-tmp");
+        // 路径放不下套接字时程序会另选目录，这里要测的是放得下的情形，所以不用 lab 里的长路径。
+        let short = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+        let short_root = short.path().canonicalize().unwrap();
+        let (lower, layer, mp) = (lab.path("lower"), lab.path("layer"), short_root.join("mp"));
+        let custom_tmp = short_root.join("tmp");
         std::fs::create_dir_all(&custom_tmp).unwrap();
 
         let (mut guard, ready) = spawn_cow_mount_opts(
@@ -410,7 +414,9 @@ fn socket_fallback_cleanup_and_s18_private_dir_security() {
         wait_dead_mount("dead mount", &mp_canon);
         assert!(sock_path.exists());
         let mut clean_sock = scope.clean_cmd();
-        clean_sock.env("TMPDIR", &custom_tmp);
+        clean_sock
+            .env("TMPDIR", &custom_tmp)
+            .env(CLEAN_PREFIX_ENV, &short_root);
         assert!(run_timeout("m17 clean", &mut clean_sock).status.success());
         assert!(!mounted(&mp_canon) && !sock_path.exists());
 

@@ -211,7 +211,7 @@ fn agent_package_keeps_adapter_registration_usable_across_version_switches() {
     fs::create_dir(&fake_host_dir).unwrap();
     let fake_claude = fake_host_dir.join(format!("claude{SUFFIX}"));
     // A program that exits on unknown arguments keeps Claude probing local to the fixture.
-    fs::copy(manager, &fake_claude).unwrap();
+    aigit_plugin_kit::testing::copy_bin(manager, &fake_claude);
     let path = std::env::join_paths(std::iter::once(fake_host_dir).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))

@@ -11,13 +11,7 @@ use std::fs;
 use std::path::Path;
 
 fn install_real_agent(lab: &Lab) {
-    let dst = lab
-        .root
-        .join("bin")
-        .join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
-    if fs::hard_link(agent_bin(), &dst).is_err() {
-        fs::copy(agent_bin(), &dst).unwrap();
-    }
+    aigit_plugin_kit::testing::link_bin(&lab.root.join("bin"), agent_bin(), "aigit-agent");
 }
 
 fn agent_words(lab: &Lab, dir: &Path, key: &str) -> Vec<Value> {

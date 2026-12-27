@@ -19,7 +19,7 @@ fn only_the_live_executable_keeps_its_cache() {
     let lab = Lab::new("deleted-executable");
     let cache = make_tagged_cache(&lab.repo(), "target", 100, 4096);
     let exe = cache.join("cat");
-    fs::copy("/bin/cat", &exe).unwrap();
+    aigit_plugin_kit::testing::copy_bin("/bin/cat", &exe);
     let cat = Cat(Command::new(&exe)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

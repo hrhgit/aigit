@@ -416,7 +416,7 @@ fn main() {
         .join("host bin")
         .join(format!("aigit-agent-{id}{EXE_SUFFIX}"));
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    fs::copy(&base, &bin).unwrap();
+    aigit_plugin_kit::testing::copy_bin(&base, &bin);
     bin
 }
 

@@ -26,7 +26,7 @@ pub fn adapter(root: &Path, id: &str) -> PathBuf {
         .join("host bin")
         .join(format!("aigit-agent-{id}{EXE_SUFFIX}"));
     fs::create_dir_all(program.parent().unwrap()).unwrap();
-    fs::copy(binary, &program).unwrap();
+    aigit_plugin_kit::testing::copy_bin(binary, &program);
     program
 }
 

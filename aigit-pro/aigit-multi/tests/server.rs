@@ -144,7 +144,7 @@ fn a_server_only_ssh_install_can_stream_notifications() {
     let server_path = c
         .root
         .join(format!("aigit-server{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(server(), &server_path).unwrap();
+    aigit_plugin_kit::testing::copy_bin(server(), &server_path);
     let out = m.inner.exec(
         &server_path,
         m.repo(),

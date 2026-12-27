@@ -24,8 +24,8 @@ fn install_plugin(
     let stable = package.join("current").join(&relative);
     fs::create_dir_all(version_dir.join("bin")).unwrap();
     fs::create_dir_all(stable.parent().unwrap()).unwrap();
-    fs::copy(bin, version_dir.join(&relative)).unwrap();
-    fs::copy(bin, &stable).unwrap();
+    aigit_plugin_kit::testing::copy_bin(bin, version_dir.join(&relative));
+    aigit_plugin_kit::testing::copy_bin(bin, &stable);
     fs::write(
         &manifest_path,
         json!({
