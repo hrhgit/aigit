@@ -21,7 +21,7 @@
 
 ## 页面文件
 
-都在 `aigit-plus/aigit-web/src/page/`。两页共用 `base.css`（颜色、顶栏、标题），编译时拼在 `work.css` 和 `app.css` 前面。
+工作记录的 `work.html`、`work.css`、`work.js` 和两页共用的 `base.css` 在 `aigit-plus/aigit-web-kit/src/page/`。库把 `base.css` 拼在 `work.css` 前面。仓库状况页在 `aigit-plus/aigit-web/src/page/`，首次请求 `/app.css` 时把库里的 `base.css` 拼在 `app.css` 前面。
 
 改动开着不等于有人在做：开了一小时以上的改动，波形和时间轴只算它头尾各一分钟。
 
@@ -60,4 +60,4 @@
 - 请求里读过、写过哪些文件。`aigit who` 按文件查得快，按会话查要翻全部记录。
 - 搜索只找得到原话和回复的前 400 个字符。
 
-测试在 `aigit-plus/aigit-web/tests/work.rs` 和 `src/work/` 里。
+`aigit-plus/aigit-web/src/work/` 负责取数、读事件和整理这一轮的输入。`aigit-plus/aigit-web-kit/src/work/` 负责读 git 和把请求、改动、落地对成一张表。单元测试跟着各自的代码，服务测试在 `aigit-plus/aigit-web/tests/work.rs`。

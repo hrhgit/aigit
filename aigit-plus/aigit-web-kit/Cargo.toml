@@ -1,0 +1,8 @@
+[package]
+name = "aigit-web-kit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }

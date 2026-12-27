@@ -3,17 +3,15 @@
 use crate::http::{self, Request};
 use crate::hub::Hub;
 use crate::{act, guard};
+use aigit_web_kit::{BASE_CSS, WORK_CSS, WORK_HTML, WORK_JS};
 use serde_json::json;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-const WORK: &str = include_str!("page/work.html");
-const WORK_CSS: &str = concat!(include_str!("page/base.css"), include_str!("page/work.css"));
-const WORK_JS: &str = include_str!("page/work.js");
 const INDEX: &str = include_str!("page/overview.html");
-const CSS: &str = concat!(include_str!("page/base.css"), include_str!("page/app.css"));
+static CSS: LazyLock<String> = LazyLock::new(|| [BASE_CSS, include_str!("page/app.css")].concat());
 const JS: &str = include_str!("page/app.js");
 const ACT_JS: &str = include_str!("page/act.js");
 
@@ -53,7 +51,7 @@ pub(crate) fn handle(
             &mut stream,
             200,
             "text/html; charset=utf-8",
-            WORK.as_bytes(),
+            WORK_HTML.as_bytes(),
         ),
         ("GET", "/work.css") => http::respond(
             &mut stream,

@@ -21,7 +21,9 @@
 
 ### 和 `aigit-web` 共用什么
 
-`aigit-web` 里把请求、改动和落地对成一张表的部分是纯计算，不管数据从哪来。把它和页面、HTTP、推送一起挪进共用库 `aigit-plus/aigit-web-kit`，两个程序各自只管取数：
+共用库 `aigit-plus/aigit-web-kit` 提供工作记录页、HTTP 请求和回答、用 git 读落地提交和计算主干差距的代码。把请求、改动和落地对成一张表的 `work::build` 只做计算。两个程序各自取数、安排刷新和推送。`aigit-web` 的 `hub` 仍在原程序里。
+
+`aigit-site` 可以把 `Input.local_machine` 设为 `None`，每台机器都按别的机器处理。
 
 | | `aigit-web` | `aigit-site` |
 |---|---|---|

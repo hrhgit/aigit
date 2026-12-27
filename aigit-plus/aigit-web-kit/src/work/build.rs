@@ -19,16 +19,19 @@ struct Lane {
 
 type Lanes = BTreeMap<(String, String), Lane>;
 
-pub(super) fn build(input: &Input) -> Value {
-    let local = input.raw.machine.clone().unwrap_or_default();
+pub fn build(input: &Input) -> Value {
+    let local = input.local_machine.unwrap_or_default();
     let mut lanes = Lanes::new();
     for t in list(&input.turns) {
-        add_turn(&mut lanes, &local, t);
+        add_turn(&mut lanes, local, t);
     }
     let mut reporting = BTreeSet::new();
     for m in list(&input.reported) {
         let id = text(&m["machine"]);
-        if m["local"] == true {
+        if input
+            .local_machine
+            .is_some_and(|local| m["local"].as_bool().unwrap_or(id == local))
+        {
             continue;
         }
         if !m["turns"].is_null() {
@@ -44,9 +47,9 @@ pub(super) fn build(input: &Input) -> Value {
         lane.turns.sort_by_key(|t| t["start"].as_i64());
     }
     for (id, c) in &input.changes.all {
-        add_change(&mut lanes, input, &local, id, c);
+        add_change(&mut lanes, input, local, id, c);
     }
-    name_lanes(&mut lanes, input, &local);
+    name_lanes(&mut lanes, input, local);
     let sessions: Vec<_> = lanes
         .into_iter()
         .map(|((machine, agent), lane)| {
@@ -57,20 +60,13 @@ pub(super) fn build(input: &Input) -> Value {
             })
         })
         .collect();
-    let mut errors = input.errors.clone();
-    errors.extend(
-        input.state["errors"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default(),
-    );
     json!({
-        "ok": true, "time": input.now, "since": input.since, "repo": input.state["repo"],
+        "ok": true, "time": input.now, "since": input.since, "repo": input.repo,
         "recording": input.turns.is_some(),
-        "machines": machines(input, &local, &reporting),
+        "machines": machines(input, local, &reporting),
         "sessions": sessions,
-        "decisions": input.state["decisions"],
-        "errors": errors,
+        "decisions": input.decisions,
+        "errors": input.errors,
     })
 }
 
@@ -171,32 +167,29 @@ fn name_lanes(lanes: &mut Lanes, input: &Input, local: &str) {
 }
 
 fn machines(input: &Input, local: &str, reporting: &BTreeSet<String>) -> Vec<Value> {
-    let known = input.state["machines"].as_array().into_iter().flatten();
-    let named: BTreeMap<_, _> = known.map(|m| (text(&m["machine"]), &m["name"])).collect();
-    let sync = match input.raw.plugins.get("multi") {
-        Some(crate::fetch::PluginState::Ok(v)) => v,
-        _ => &Value::Null,
-    };
-    let mut rows: Vec<Value> = sync["machines"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let named = &input.machine_names;
+    let mut rows: Vec<Value> = input
+        .machines
+        .iter()
         .filter(|m| m["forgotten"] != true)
         .map(|m| {
             let main = (
                 text(&m["main"]).to_owned(),
-                text(&sync["trunk"]["shared"]).to_owned(),
+                input.shared.unwrap_or_default().to_owned(),
             );
+            let here = input
+                .local_machine
+                .is_some_and(|id| m["self"].as_bool().unwrap_or(m["machine"] == id));
             let far = input.distance.get(&main).unwrap_or(&Value::Null);
             json!({
-                "machine": m["machine"], "name": m["name"], "local": m["self"] == true,
+                "machine": m["machine"], "name": m["name"], "local": here,
                 "site": m["site"], "written": m["written"], "main": m["main"],
                 "ahead": far["ahead"], "behind": far["behind"],
-                "turns": m["self"] == true || reporting.contains(text(&m["machine"])),
+                "turns": here || reporting.contains(text(&m["machine"])),
             })
         })
         .collect();
-    if !rows.iter().any(|m| m["local"] == true) {
+    if input.local_machine.is_some() && !rows.iter().any(|m| m["local"] == true) {
         rows.push(json!({
             "machine": local, "name": named.get(local), "local": true, "site": null,
             "written": null, "main": null, "ahead": null, "behind": null, "turns": true,

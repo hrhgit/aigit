@@ -392,8 +392,17 @@ name = "aigit-web"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-web-kit",
  "clap",
  "getrandom",
+ "serde_json",
+]
+
+[[package]]
+name = "aigit-web-kit"
+version = "0.4.0"
+dependencies = [
+ "aigit-plugin-kit",
  "serde_json",
 ]
 

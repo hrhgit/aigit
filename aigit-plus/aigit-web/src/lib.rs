@@ -9,7 +9,7 @@ mod cmd;
 pub mod config;
 pub mod fetch;
 pub mod guard;
-pub mod http;
+pub use aigit_web_kit::http;
 pub mod hub;
 mod routes;
 pub mod server;

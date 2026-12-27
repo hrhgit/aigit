@@ -1,42 +1,40 @@
 //! 请求、改动和落地怎么对到一起。
 
-use super::super::log::{Changes, Commits};
-use super::super::{Input, build};
-use crate::fetch::{PluginState, Raw};
+use super::super::{Change, Changes, Commits, Input, Landing, build};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 struct Case {
-    raw: Raw,
+    local_machine: Option<&'static str>,
     changes: Changes,
+    machines: Vec<Value>,
     turns: Option<Value>,
     reported: Option<Value>,
 }
 
 impl Case {
-    fn new(events: Value) -> Self {
-        let mut changes = Changes::default();
-        for e in events.as_array().unwrap() {
-            changes.apply(e);
-        }
-        let raw = Raw {
-            machine: Some("me".into()),
-            ..Raw::default()
-        };
+    fn new(changes: impl IntoIterator<Item = (String, Change)>) -> Self {
         Self {
-            raw,
-            changes,
+            local_machine: Some("me"),
+            changes: Changes {
+                all: changes.into_iter().collect(),
+            },
+            machines: vec![],
             turns: Some(json!([])),
             reported: None,
         }
     }
 
     fn view(&self) -> Value {
-        build::build(&Input {
+        build(&Input {
             now: 1000,
             since: 0,
-            raw: &self.raw,
-            state: &json!({"errors": [], "decisions": [], "machines": []}),
+            local_machine: self.local_machine,
+            repo: &Value::Null,
+            decisions: &json!([]),
+            machines: &self.machines,
+            machine_names: BTreeMap::new(),
+            shared: None,
             turns: self.turns.clone(),
             reported: self.reported.clone(),
             titles: json!([{"agent": "codex", "session": "s1", "title": "会话标题", "dir": "/w"}]),
@@ -54,24 +52,38 @@ fn turn(start: i64, end: Option<i64>) -> Value {
         "state": "done", "text": "字".repeat(500), "reply": null, "last_seen": end})
 }
 
-fn landed(change: &str, made: i64, time: i64, commit: &str, agent: Value) -> Vec<Value> {
-    let who = json!({"agent": agent, "machine_id": "me"});
-    let e = |kind: &str, time: i64, mut data: Value| {
-        data["who"] = who.clone();
-        json!({"change": change, "kind": kind, "time": time, "data": data})
-    };
-    vec![
-        e("opened", made, json!({"title": change})),
-        e("version", made, json!({"version": "v"})),
-        e("landed", time, json!({"version": "v", "main": commit})),
-        e("closed", time, json!({})),
-    ]
+fn landed(
+    change: &str,
+    made: i64,
+    time: i64,
+    commit: &str,
+    agent: Option<&str>,
+) -> (String, Change) {
+    let agent = agent.map(str::to_owned);
+    (
+        change.to_owned(),
+        Change {
+            title: change.to_owned(),
+            machine: Some("me".into()),
+            agent: agent.clone(),
+            start: made,
+            last: time,
+            versions: HashMap::from([("v".into(), made)]),
+            landings: vec![Landing {
+                commit: commit.to_owned(),
+                time,
+                made,
+                agent,
+            }],
+            ..Change::default()
+        },
+    )
 }
 
 /// 版本在第一次请求里记下，落地拖到了第二次请求开始以后：算第一次请求的。
 #[test]
 fn a_landing_belongs_to_the_request_that_made_the_version() {
-    let mut case = Case::new(json!(landed("c1", 150, 320, "m1", json!("codex/s1"))));
+    let mut case = Case::new([landed("c1", 150, 320, "m1", Some("codex/s1"))]);
     case.turns = Some(json!([turn(300, Some(400)), turn(100, Some(200))]));
     let v = case.view();
     let s = &v["sessions"][0];
@@ -88,9 +100,10 @@ fn a_landing_belongs_to_the_request_that_made_the_version() {
 /// 没有请求记录时的改动、不知道是谁的改动都还列得出来，不硬塞给某次请求。
 #[test]
 fn work_without_a_known_request_is_listed_on_its_own() {
-    let mut events = landed("c1", 50, 60, "m2", json!("codex/s1"));
-    events.extend(landed("c2", 500, 510, "m3", Value::Null));
-    let mut case = Case::new(json!(events));
+    let mut case = Case::new([
+        landed("c1", 50, 60, "m2", Some("codex/s1")),
+        landed("c2", 500, 510, "m3", None),
+    ]);
     case.turns = Some(json!([turn(100, Some(200))]));
     let v = case.view();
     let find = |session: &str| {
@@ -111,12 +124,21 @@ fn work_without_a_known_request_is_listed_on_its_own() {
 /// 还开着的冲突改动列出来，并说清出自哪次请求。
 #[test]
 fn an_open_conflict_points_back_at_its_request() {
-    let who = json!({"agent": "codex/s1", "machine_id": "me"});
-    let mut case = Case::new(json!([
-        {"change": "c", "kind": "opened", "time": 110, "data": {"title": "t", "who": who}},
-        {"change": "c", "kind": "version", "time": 120, "data": {"version": "v", "who": who}},
-        {"change": "c", "kind": "conflict_found", "time": 900, "data": {"with": null, "paths": ["a"]}},
-    ]));
+    let mut case = Case::new([(
+        "c".into(),
+        Change {
+            title: "t".into(),
+            machine: Some("me".into()),
+            agent: Some("codex/s1".into()),
+            start: 110,
+            last: 120,
+            open: true,
+            conflict: Some(vec!["a".into()]),
+            conflicts: 1,
+            versions: HashMap::from([("v".into(), 120)]),
+            ..Change::default()
+        },
+    )]);
     case.turns = Some(json!([turn(100, Some(200)), turn(300, None)]));
     let c = case.view()["sessions"][0]["changes"][0].clone();
     assert_eq!((&c["turn"], &c["end"]), (&json!(100), &json!(120)));
@@ -126,12 +148,14 @@ fn an_open_conflict_points_back_at_its_request() {
 /// 别的机器：没报过请求和报了但一次没有分得开，注销的不列，过了期的请求不列。
 #[test]
 fn other_machines_say_whether_they_report_requests() {
-    let mut case = Case::new(json!([]));
-    let row = |id: &str, own: bool, gone: bool| json!({"machine": id, "name": id, "self": own, "site": "x", "written": 9, "main": null, "forgotten": gone});
-    let multi = json!({"machines": [row("old", false, false), row("new", false, false), row("me", true, false), row("gone", false, true)]});
-    case.raw
-        .plugins
-        .insert("multi".into(), PluginState::Ok(multi));
+    let mut case = Case::new([]);
+    let row = |id: &str, gone: bool| json!({"machine": id, "name": id, "site": "x", "written": 9, "main": null, "forgotten": gone});
+    case.machines = vec![
+        row("old", false),
+        row("new", false),
+        row("me", false),
+        row("gone", true),
+    ];
     let reported_turn =
         json!({"agent": "codex", "session": "r", "start": 5, "end": 6, "state": "done"});
     case.reported = Some(json!([
@@ -158,9 +182,34 @@ fn other_machines_say_whether_they_report_requests() {
 
 #[test]
 fn without_the_agent_plugin_the_page_is_told_nothing_is_recorded() {
-    let mut case = Case::new(json!([]));
+    let mut case = Case::new([]);
     case.turns = None;
     let v = case.view();
     assert_eq!(v["recording"], false);
     assert_eq!(v["machines"][0]["local"], true);
+}
+
+#[test]
+fn without_a_local_machine_all_reports_are_remote() {
+    let mut case = Case::new([]);
+    case.local_machine = None;
+    case.turns = None;
+    case.machines = vec![
+        json!({"machine": "one", "self": true}),
+        json!({"machine": "two"}),
+    ];
+    case.reported = Some(json!([
+        {"machine": "one", "local": true, "turns": [turn(10, Some(20))]},
+        {"machine": "two", "turns": [turn(30, Some(40))]},
+    ]));
+    let v = case.view();
+    let machines = v["machines"].as_array().unwrap();
+    assert_eq!(machines.len(), 2);
+    assert!(
+        machines
+            .iter()
+            .all(|m| m["local"] == false && m["turns"] == true)
+    );
+    assert_eq!(v["sessions"][0]["machine"], "one");
+    assert_eq!(v["sessions"][1]["machine"], "two");
 }
