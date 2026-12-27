@@ -2,6 +2,7 @@
 
 mod diff;
 mod discover;
+mod ignored;
 mod ops;
 mod watch;
 
@@ -13,6 +14,7 @@ pub use discover::{
     GIT_BUSY_MARKERS, RepoDirs, command_at, command_for, discover_dirs, git_busy, is_reftable,
     lookup_packed_ref, normalize_repo_path, resolve_ref_fast,
 };
+pub use ignored::filter_leaf_entries;
 pub use ops::split_log_records;
 pub use watch::ConfigWatch;
 
@@ -446,6 +448,10 @@ pub struct WorktreeInfo {
 
 /// 解析 `git worktree list --porcelain -z` 输出，跳过 `bare` 与 `prunable` 工作树。
 pub fn parse_worktrees_porcelain_z(stdout: &[u8]) -> Vec<WorktreeInfo> {
+    parse_worktrees(stdout, false)
+}
+
+fn parse_worktrees(stdout: &[u8], include_prunable: bool) -> Vec<WorktreeInfo> {
     let mut out = Vec::new();
     let mut stanza_idx = 0usize;
     let mut cur_path: Option<PathBuf> = None;
@@ -466,7 +472,7 @@ pub fn parse_worktrees_porcelain_z(stdout: &[u8]) -> Vec<WorktreeInfo> {
             let reason = lock_reason.take();
             let is_main = *stanza_idx == 0;
             *stanza_idx += 1;
-            if !*bare && !*prunable {
+            if !*bare && (include_prunable || !*prunable) {
                 out.push(WorktreeInfo {
                     path: p,
                     branch: b,
@@ -529,6 +535,11 @@ pub fn parse_worktrees_porcelain_z(stdout: &[u8]) -> Vec<WorktreeInfo> {
 impl Git {
     /// 列出本仓库所有非裸、非 `prunable` 的工作树（经 `git worktree list --porcelain -z`）。
     pub fn worktrees(&self) -> Result<Vec<WorktreeInfo>> {
+        self.list_worktrees(false)
+    }
+
+    /// 列出非裸工作树。需要区分路径缺失和读不到时，保留 Git 标为 prunable 的条目。
+    pub fn list_worktrees(&self, include_prunable: bool) -> Result<Vec<WorktreeInfo>> {
         let out = self.run(&["worktree", "list", "--porcelain", "-z"])?;
         if out.code != 0 {
             return err(
@@ -539,7 +550,7 @@ impl Git {
                 ),
             );
         }
-        Ok(parse_worktrees_porcelain_z(&out.stdout))
+        Ok(parse_worktrees(&out.stdout, include_prunable))
     }
 
     /// 找出当前检出 `branch_ref`（如 `refs/heads/main`）的非裸、非 `prunable` 工作树路径。

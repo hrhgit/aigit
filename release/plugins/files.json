@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "files",
+  "entrypoints": ["aigit-files"],
+  "interfaces": {},
+  "capabilities": {"commands": ["files"], "points": ["status"]}
+}

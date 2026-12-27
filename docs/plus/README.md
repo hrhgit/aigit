@@ -41,6 +41,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-web` | 网页总览与操作入口 | 不装：包里带着，要用时 `aigit web install` | `web.md` |
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
+| `aigit-files` | 分类被忽略的文件，报告可能进版本的私密文件 | 不装：用 `aigit files install` 登记报警 | [files.md](files.md) |
 | `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收整目录（`du`/`clean`/`prune` 已做，`dedup` 未做） | 没定 | `disk/README.md` |
 
 ## 一圈怎么转

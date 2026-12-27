@@ -84,6 +84,7 @@
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
 | `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步；已冻结，默认不装） |
 | `cow/` | `aigit-readfs cow`：写时复制的工作目录（已冻结，默认不装）。`README.md` 讲分层、开目录与构建实测；`follow.md` 讲 `cow connect`/`unmount`/`prune`、下层锁协议与在线跟主干；`lifecycle.md` 讲统一收场、挂载点认领、层身份核对、配置读法与安全校验 |
+| [`files.md`](plus/files.md) | `aigit-files`：分类被忽略的文件，报告可能进版本的私密文件 |
 | `disk/` | `aigit-disk`：把工作目录里能还的空间还回去（已做 `du`、`clean`、`prune`、`status` 和警报，以及 `aigit.generated` 约定；总览在 `README.md`，规则、JSON 与性能各一篇） |
 | `setup.md` | `aigit-setup`：一键初始化中心、安装插件并接入各家宿主 hook |
 | `setup-extra-hosts.md` | `aigit setup --host <id>`：单独接入与管理额外或随包宿主 |
