@@ -93,4 +93,8 @@
   没有确认过的后台占位时回合结束照常落地，有就等它放掉（新回合结束报空清单或 `backgroundHold` 到期）。
 - 跨会话第二行消息格式未公开，且消息进入模型前会被宿主包上来源提示框。
 - 原生 Windows 命名管道暂未接入；Desktop WSL 与云会话不加载本机插件。
+- Windows 上的 Claude 打开 `\\wsl.localhost\…` 里的仓库时，Windows 版 `aigit-agent-claude` 用不了：
+  WSL 共享目录不支持文件锁，每个 hook 都报 `os error 1`，什么也记不下。2026-12-27 在临时仓库试过，
+  让 hook 经 `wsl.exe` 调用 WSL 里的同名程序，并把载荷里的 Windows 路径换成 Linux 路径，
+  记录、版本和落地都正常，每个 hook 约 0.3 秒。事件是按真实格式手工喂的，还没用真会话验证，也没做进宿主包。
   完整前端支持见 [README.md](README.md)。

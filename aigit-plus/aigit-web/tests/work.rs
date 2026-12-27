@@ -1,0 +1,121 @@
+//! 首页的工作记录：真的服务和中心，请求记录由假的 `aigit-agent`、`aigit-message` 给。
+mod common;
+use common::{Lab, Sse, get, get_json};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// 按子命令各答一个文件的假插件；改文件就是改它的回答。
+fn answers(lab: &Lab, name: &str, replies: &[(&str, Value)]) -> PathBuf {
+    let dir = lab.root.join(format!("{name}-replies"));
+    fs::create_dir_all(&dir).unwrap();
+    for (sub, reply) in replies {
+        fs::write(dir.join(sub), reply.to_string()).unwrap();
+    }
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --json ] && shift\ncat '{}'/\"$1\" 2>/dev/null || echo '{{\"ok\":true}}'\n",
+        dir.display()
+    );
+    lab.write_exec(lab.bin_dir.join(format!("aigit-{name}")), &script);
+    dir
+}
+
+fn turn(start: i64, end: Value, state: &str, text: &str) -> Value {
+    json!({"agent": "codex", "session": "s1", "dir": "/w", "start": start, "end": end,
+        "state": state, "text": text, "text_cut": false, "reply": "做好了", "reply_cut": false,
+        "last_seen": start})
+}
+
+#[test]
+fn a_request_its_landing_and_its_end_reach_the_page() {
+    let lab = Lab::new("work");
+    let now = aigit_web::now();
+    let long = "长".repeat(600);
+    let replies = answers(
+        &lab,
+        "agent",
+        &[
+            (
+                "status",
+                json!({"ok": true, "installed": true, "dirs": [], "alarms": []}),
+            ),
+            (
+                "sessions",
+                json!({"ok": true, "sessions": [{"agent": "codex", "session": "s1", "dir": "/w", "title": "修一处"}]}),
+            ),
+            (
+                "turns",
+                json!({"ok": true, "turns": [turn(now - 60, Value::Null, "running", &long)]}),
+            ),
+        ],
+    );
+    let dir = lab.connect("a");
+    lab.write(&dir, "f.txt", "two\n");
+    let landed = lab.aigit_raw(
+        &dir,
+        &["land", "-m", "改了 f"],
+        &[("AIGIT_AGENT", "codex/s1")],
+        None,
+    );
+    assert_eq!(landed.code, 0, "{}", landed.json);
+
+    let addr = lab.start();
+    let v = get_json(addr, "/api/work");
+    let s = &v["sessions"][0];
+    assert_eq!(
+        (&s["title"], &s["session"]),
+        (&json!("修一处"), &json!("s1")),
+        "{v}"
+    );
+    let l = &s["turns"][0]["landings"][0];
+    assert_eq!(
+        (&l["subject"], &l["files"]),
+        (&json!("改了 f"), &json!(["f.txt"])),
+        "{v}"
+    );
+    assert_eq!(l["commit"], lab.main_commit());
+    assert_eq!(v["errors"], json!([]), "{v}");
+
+    let path = format!("/api/turn?agent=codex&session=s1&start={}", now - 60);
+    assert_eq!(
+        get_json(addr, &path)["turn"]["text"],
+        json!(long),
+        "全文另取"
+    );
+    assert_eq!(get(addr, "/api/turn?agent=codex&session=s1&start=1").0, 404);
+
+    // 做完了：页面收到“变了”，再取就是新的；没变时不出声。
+    let mut sse = Sse::open(addr, None);
+    let within = Duration::from_secs(10);
+    let first = sse.until(within, |p| p.event == "work").1.unwrap();
+    let done = json!({"ok": true, "turns": [turn(now - 60, json!(now), "done", "短")]});
+    fs::write(replies.join("turns"), done.to_string()).unwrap();
+    let next = sse.until(within, |p| p.event == "work").1.unwrap();
+    assert!(next.data["rev"].as_i64() > first.data["rev"].as_i64());
+    let v = get_json(addr, "/api/work");
+    assert_eq!(v["sessions"][0]["turns"][0]["state"], "done");
+    let quiet = sse.until(Duration::from_secs(3), |p| p.event == "work").1;
+    assert!(quiet.is_none(), "没变化不推：{quiet:?}");
+}
+
+#[test]
+fn the_front_page_is_the_work_record_and_the_old_one_moves() {
+    let lab = Lab::new("work-pages");
+    let addr = lab.start();
+    let (code, html) = get(addr, "/");
+    assert_eq!(code, 200);
+    assert!(
+        html.contains("/work.js") && html.contains("/overview"),
+        "{html}"
+    );
+    assert_eq!(get(addr, "/work.js").0, 200);
+    assert_eq!(get(addr, "/work.css").0, 200);
+    assert!(get(addr, "/overview").1.contains("/app.js"));
+    let v = get_json(addr, "/api/work");
+    assert_eq!(
+        (&v["recording"], &v["sessions"]),
+        (&json!(false), &json!([])),
+        "{v}"
+    );
+}

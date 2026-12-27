@@ -73,6 +73,8 @@ pub struct Cache {
     culprits: HashMap<String, Value>,
     /// 上一次推送给页面的总览（去掉了 `time`），避免每次重解析 JSON。
     pub(crate) comparable: Option<Value>,
+    pub(crate) work: crate::work::Cache,
+    pub(crate) work_comparable: Option<Value>,
 }
 
 impl Cache {

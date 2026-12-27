@@ -7,6 +7,7 @@
 
 use crate::fetch::{Cache, Source, aigit_json};
 use crate::view;
+use crate::work::{self, Work};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -26,6 +27,8 @@ const SETTLE: Duration = Duration::from_millis(150);
 enum Msg {
     Event(i64, Arc<String>),
     State(Arc<String>),
+    /// 工作记录变了：只说第几版，内容由页面来取。
+    Work(u64),
 }
 
 struct Inner {
@@ -33,6 +36,10 @@ struct Inner {
     seq: i64,
     /// 现在的总览（JSON 文字）。
     state: Arc<String>,
+    /// 现在的工作记录（JSON 文字）、它是第几版、本机请求的全文。
+    work: Arc<String>,
+    work_rev: u64,
+    turns: Arc<Value>,
     clients: Vec<(u64, Sender<Msg>)>,
     next_client: u64,
     /// 有事件敲门（`poke`）还没被拿数据线程刷掉：有页面连着时叫醒它刷，0 个页面连着时留给
@@ -58,6 +65,9 @@ struct ClientGuard<'a> {
     id: u64,
 }
 
+/// 一个页面连上来时给它的：名额、推送的口子、现在的序号、总览、工作记录是第几版。
+type Joined<'a> = (ClientGuard<'a>, Receiver<Msg>, i64, Arc<String>, u64);
+
 impl Drop for ClientGuard<'_> {
     fn drop(&mut self) {
         let mut inner = self.hub.lock();
@@ -70,14 +80,18 @@ impl Hub {
     pub fn new(source: Source, refresh: u64) -> crate::Result<(Arc<Self>, Cache)> {
         let seq = aigit_plugin_kit::center::last_event(&source.cwd)?;
         let mut cache = Cache::default();
-        let state = Self::snapshot(&source, &mut cache, seq, vec![]);
+        let (state, work) = Self::snapshot(&source, &mut cache, seq, vec![]);
         cache.comparable = Some(strip_time(&state));
+        cache.work_comparable = Some(strip_time(&work.view));
         let hub = Arc::new(Self {
             source,
             refresh: (refresh > 0).then(|| Duration::from_secs(refresh)),
             inner: Mutex::new(Inner {
                 seq,
                 state: Arc::new(state.to_string()),
+                work: Arc::new(work.view.to_string()),
+                work_rev: 1,
+                turns: Arc::new(work.turns),
                 clients: vec![],
                 next_client: 1,
                 dirty: false,
@@ -96,15 +110,17 @@ impl Hub {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn snapshot(source: &Source, cache: &mut Cache, seq: i64, errors: Vec<Value>) -> Value {
+    fn snapshot(source: &Source, cache: &mut Cache, seq: i64, errors: Vec<Value>) -> (Value, Work) {
         let raw = source.fetch(cache);
-        let mut state = view::build(&raw, crate::now());
+        let now = crate::now();
+        let mut state = view::build(&raw, now);
         state["seq"] = json!(seq);
         state["repo"] = json!(source.cwd.to_string_lossy());
         if let Some(list) = state["errors"].as_array_mut() {
             list.extend(errors);
         }
-        state
+        let work = work::snapshot(source, &mut cache.work, &raw, &state, now);
+        (state, work)
     }
 
     /// 在哪里、怎么跑命令：动手的接口也用它。
@@ -152,6 +168,21 @@ impl Hub {
     pub fn state(&self) -> Arc<String> {
         self.ensure_fresh();
         self.lock().state.clone()
+    }
+
+    /// 现在的工作记录。
+    pub fn work(&self) -> Arc<String> {
+        self.ensure_fresh();
+        self.lock().work.clone()
+    }
+
+    /// 本机一次请求的全文。
+    pub fn turn(&self, agent: &str, session: &str, start: i64) -> Option<Value> {
+        let turns = self.lock().turns.clone();
+        let hit = |t: &&Value| {
+            t["start"].as_i64() == Some(start) && t["agent"] == agent && t["session"] == session
+        };
+        turns.as_array()?.iter().find(hit).cloned()
     }
 
     /// 推出去的最后一个事件的序号和连着的页面数。
@@ -275,7 +306,7 @@ impl Hub {
             .map(|e| json!({"what": "events", "message": e}))
             .into_iter()
             .collect();
-        let state = Self::snapshot(&self.source, cache, seq, errors);
+        let (state, work) = Self::snapshot(&self.source, cache, seq, errors);
         let next_cmp = strip_time(&state);
         let changed = cache.comparable.as_ref() != Some(&next_cmp);
         if changed {
@@ -283,6 +314,18 @@ impl Hub {
             let text = Arc::new(state.to_string());
             self.lock().state = text.clone();
             self.broadcast(Msg::State(text), None);
+        }
+        let next_work = strip_time(&work.view);
+        if cache.work_comparable.as_ref() != Some(&next_work) {
+            cache.work_comparable = Some(next_work);
+            let rev = {
+                let mut inner = self.lock();
+                inner.work = Arc::new(work.view.to_string());
+                inner.turns = Arc::new(work.turns);
+                inner.work_rev += 1;
+                inner.work_rev
+            };
+            self.broadcast(Msg::Work(rev), None);
         }
     }
 
@@ -294,9 +337,9 @@ impl Hub {
         inner.clients.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
     }
 
-    fn register_client(&self) -> Option<(ClientGuard<'_>, Receiver<Msg>, i64, Arc<String>)> {
+    fn register_client(&self) -> Option<Joined<'_>> {
         let (tx, rx) = channel();
-        let (id, seq, state) = {
+        let (id, seq, state, rev) = {
             let mut inner = self.lock();
             if inner.stopped {
                 return None;
@@ -308,15 +351,15 @@ impl Hub {
             if was_empty {
                 self.wake.notify_all();
             }
-            (id, inner.seq, inner.state.clone())
+            (id, inner.seq, inner.state.clone(), inner.work_rev)
         };
-        Some((ClientGuard { hub: self, id }, rx, seq, state))
+        Some((ClientGuard { hub: self, id }, rx, seq, state, rev))
     }
 
     /// 一个页面连上来推送：先补上 `since` 之后的事件，再给现在的总览，然后有什么推什么。
     pub fn stream(&self, stream: &mut TcpStream, since: Option<i64>) -> io::Result<()> {
         self.ensure_fresh();
-        let Some((_guard, rx, seq, state)) = self.register_client() else {
+        let Some((_guard, rx, seq, state, rev)) = self.register_client() else {
             return Ok(());
         };
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
@@ -341,6 +384,7 @@ impl Hub {
             "id: {sent}\nevent: hello\ndata: {{\"seq\":{sent}}}\n\n"
         )?;
         write!(stream, "event: state\ndata: {state}\n\n")?;
+        write_work(stream, rev)?;
         stream.flush()?;
         pump(stream, &rx, sent)
     }
@@ -361,6 +405,10 @@ fn peer_closed(stream: &TcpStream) -> bool {
     closed
 }
 
+fn write_work(stream: &mut TcpStream, rev: u64) -> io::Result<()> {
+    write!(stream, "event: work\ndata: {{\"rev\":{rev}}}\n\n")
+}
+
 /// 把通道里来的推给页面，直到连接断了。
 fn pump(stream: &mut TcpStream, rx: &Receiver<Msg>, mut sent: i64) -> io::Result<()> {
     let mut last_write = Instant::now();
@@ -374,6 +422,10 @@ fn pump(stream: &mut TcpStream, rx: &Receiver<Msg>, mut sent: i64) -> io::Result
             Ok(Msg::Event(..)) => continue,
             Ok(Msg::State(text)) => {
                 write!(stream, "event: state\ndata: {text}\n\n")?;
+                last_write = Instant::now();
+            }
+            Ok(Msg::Work(rev)) => {
+                write_work(stream, rev)?;
                 last_write = Instant::now();
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -456,97 +508,4 @@ fn strip_time(v: &Value) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use aigit_plugin_kit::git::Git;
-    use std::path::PathBuf;
-
-    fn test_hub(refresh: Option<Duration>) -> Arc<Hub> {
-        let source = Source {
-            cwd: PathBuf::new(),
-            git: Git {
-                common_dir: PathBuf::new(),
-                data_dir: PathBuf::new(),
-                config_error: None,
-            },
-            timeout: Duration::from_secs(1),
-            landings: 1,
-        };
-        Arc::new(Hub {
-            source,
-            refresh,
-            inner: Mutex::new(Inner {
-                seq: 0,
-                state: Arc::new("{}".to_string()),
-                clients: vec![],
-                next_client: 1,
-                dirty: false,
-                demand: false,
-                round_gen: 0,
-                refreshed_at: Instant::now(),
-                stopped: false,
-            }),
-            wake: Condvar::new(),
-            done: Condvar::new(),
-        })
-    }
-
-    /// 回归 #35：0 客户端时 `stream()` 刚过 `ensure_fresh()`、`poke()` 进来只记了脏，
-    /// 随后客户端注册进来并唤醒拿数据线程；即使 `refresh = 0`（无周期轮询）也不能永久卡住。
-    #[test]
-    fn poke_between_ensure_fresh_and_stream_register_wakes_runner() {
-        let hub = test_hub(None);
-        let (done_tx, done_rx) = channel();
-        let runner = {
-            let hub = hub.clone();
-            std::thread::spawn(move || {
-                let ran = hub.wait_for_round();
-                let _ = done_tx.send(ran);
-            })
-        };
-        // 让拿数据线程先睡在 wait 上，再复现 ensure_fresh 返回 -> poke -> register_client 的交错。
-        std::thread::sleep(Duration::from_millis(30));
-        hub.ensure_fresh();
-        hub.poke();
-        let _client = hub.register_client().expect("client registered");
-        let woke = done_rx.recv_timeout(Duration::from_secs(2));
-        hub.stop();
-        runner.join().unwrap();
-        assert_eq!(
-            woke,
-            Ok(true),
-            "poke 之后连上来的客户端应唤醒拿数据线程刷新"
-        );
-    }
-
-    /// 有客户端时来了 `poke()`、最后一个客户端在刷新开始前断开，之后的 `ensure_fresh()`
-    /// 仍须看到未刷的变化并按需刷新。
-    #[test]
-    fn poke_before_last_client_leaves_triggers_ensure_fresh() {
-        let hub = test_hub(None);
-        {
-            let _client = hub.register_client().expect("client registered");
-            hub.poke();
-        }
-        let (done_tx, done_rx) = channel();
-        let runner = {
-            let hub = hub.clone();
-            std::thread::spawn(move || {
-                let ran = hub.wait_for_round();
-                if ran {
-                    hub.finish_round();
-                }
-                let _ = done_tx.send(ran);
-            })
-        };
-        let fresh = {
-            let hub = hub.clone();
-            std::thread::spawn(move || hub.ensure_fresh())
-        };
-        let woke = done_rx.recv_timeout(Duration::from_secs(2));
-        hub.stop();
-        runner.join().unwrap();
-        fresh.join().unwrap();
-        assert_eq!(woke, Ok(true), "客户端断开后遗留的 poke 应触发按需刷新");
-    }
-}
+mod tests;

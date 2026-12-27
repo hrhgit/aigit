@@ -2,6 +2,8 @@
 
 第一版（只看不动手）和第二版（能动手）都已做，在 `aigit-plus/aigit-web`。
 
+2026-12-27 起首页是[工作记录](work.md)，这一篇讲的总览在 `/overview`，页面上叫“仓库状况”。
+
 多个工作目录、几十个 agent 同时干活时，在某一个目录里敲命令看不全，也不好盯。网页把整个仓库的情况摆在一页上，有变化马上刷新。
 
 ## 形状
@@ -84,9 +86,10 @@
 
 | 地址 | 给什么 |
 |---|---|
-| `GET /` | 页面（HTML、CSS、JS 手写，`include_str!` 编进程序） |
+| `GET /`、`/api/work`、`/api/turn` | 工作记录，见 [work.md](work.md) |
+| `GET /overview` | 总览页面（HTML、CSS、JS 手写，`include_str!` 编进程序） |
 | `GET /api/state` | 现在的总览，JSON |
-| `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`gap` |
+| `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`work`（工作记录变了）、`gap` |
 | `GET /api/health` | `pid`、`seq`、`clients` |
 | `POST /api/stop` | 优雅退出（停掉监听线程和拉取线程、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
 | `POST /api/do` | 动手，见“第二版怎么做的” |

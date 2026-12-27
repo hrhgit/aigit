@@ -96,6 +96,7 @@
 | `upstream/impl.md` | `aigit-upstream` 停用前的实现记录（不编、不测、不打包） |
 | `upstream/gaps.md` | Lean 模型找出的多机同步缺口记录（供重做参考） |
 | `web.md` | `aigit-web`：网页总览（第一版只看、第二版能动手，都已做） |
+| `work.md` | `aigit-web` 的首页：各会话的每次请求、改动和落地，按机器和时间看 |
 
 ## 多机（aigit-pro）：`multi/`
 

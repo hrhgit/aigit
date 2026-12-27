@@ -88,7 +88,7 @@ fn state_lists_each_dir_its_files_and_who_collides() {
     assert_eq!(state["errors"], json!([]), "{state}");
 
     // 页面和脚本都编在程序里。
-    let (code, html) = get(addr, "/");
+    let (code, html) = get(addr, "/overview");
     assert_eq!(code, 200);
     assert!(html.contains("谁在改什么") && html.contains("/app.js"));
     let (js_code, js) = get(addr, "/app.js");
@@ -274,7 +274,7 @@ fn only_local_names_and_addresses_are_served() {
 }
 
 fn page_token(addr: std::net::SocketAddr) -> String {
-    let (code, html) = get(addr, "/");
+    let (code, html) = get(addr, "/overview");
     assert_eq!(code, 200);
     let at = html
         .find("name=\"aigit-web-token\" content=\"")

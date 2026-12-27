@@ -38,7 +38,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-review` | 从本次改动找全仓相似的 Rust、Python、TypeScript 和 JavaScript 判断、语句及字段更新 | 无需登记，直接运行 `aigit review` | [review.md](review.md) |
 | `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 装 | `mergedriver.md` |
 | `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 包里带着，就是 `aigit setup` 这条命令 | `setup.md` |
-| `aigit-web` | 网页总览与操作入口 | 不装：包里带着，要用时 `aigit web install` | `web.md` |
+| `aigit-web` | 网页：工作记录、仓库状况与操作入口 | 不装：包里带着，要用时 `aigit web install` | `work.md`、`web.md` |
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
 | `aigit-files` | 分类被忽略的文件，报告可能进版本的私密文件 | 不装：用 `aigit files install` 登记报警 | [files.md](files.md) |

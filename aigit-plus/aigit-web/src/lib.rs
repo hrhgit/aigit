@@ -15,6 +15,7 @@ mod routes;
 pub mod server;
 pub mod view;
 mod watch;
+mod work;
 
 pub use aigit_plugin_kit::aigit::Point;
 pub use aigit_plugin_kit::{Error, Result, err, now, short_id};

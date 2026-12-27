@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-const INDEX: &str = include_str!("page/index.html");
+const WORK: &str = include_str!("page/work.html");
+const WORK_CSS: &str = include_str!("page/work.css");
+const WORK_JS: &str = include_str!("page/work.js");
+const INDEX: &str = include_str!("page/overview.html");
 const CSS: &str = include_str!("page/app.css");
 const JS: &str = include_str!("page/app.js");
 const ACT_JS: &str = include_str!("page/act.js");
@@ -47,6 +50,35 @@ pub(crate) fn handle(
     let json_type = "application/json; charset=utf-8";
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => http::respond(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            WORK.as_bytes(),
+        ),
+        ("GET", "/work.css") => http::respond(
+            &mut stream,
+            200,
+            "text/css; charset=utf-8",
+            WORK_CSS.as_bytes(),
+        ),
+        ("GET", "/work.js") => http::respond(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            WORK_JS.as_bytes(),
+        ),
+        ("GET", "/api/work") => http::respond(&mut stream, 200, json_type, hub.work().as_bytes()),
+        ("GET", "/api/turn") => {
+            let start = req.param("start").and_then(|v| v.parse().ok());
+            let found = req.param("agent").zip(req.param("session")).zip(start);
+            let (code, body) =
+                match found.and_then(|((agent, session), at)| hub.turn(agent, session, at)) {
+                    Some(turn) => (200, json!({"ok": true, "turn": turn})),
+                    None => (404, json!({"ok": false, "error": "not_found"})),
+                };
+            http::respond(&mut stream, code, json_type, body.to_string().as_bytes())
+        }
+        ("GET", "/overview") => http::respond(
             &mut stream,
             200,
             "text/html; charset=utf-8",
@@ -117,8 +149,8 @@ pub(crate) fn handle(
         },
         (
             _,
-            "/" | "/app.css" | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream"
-            | "/api/do",
+            "/" | "/work.css" | "/work.js" | "/api/work" | "/api/turn" | "/overview" | "/app.css"
+            | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream" | "/api/do",
         ) => http::respond(
             &mut stream,
             405,

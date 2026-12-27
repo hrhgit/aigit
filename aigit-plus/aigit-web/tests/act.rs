@@ -13,7 +13,7 @@ const LONG: Duration = Duration::from_secs(150);
 
 /// 页面拿口令的办法：从发给它的 HTML 里读。
 fn page_token(addr: SocketAddr) -> String {
-    let (code, html) = get(addr, "/");
+    let (code, html) = get(addr, "/overview");
     assert_eq!(code, 200);
     let at = html
         .find("name=\"aigit-web-token\" content=\"")
