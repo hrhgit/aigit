@@ -72,8 +72,9 @@ impl IgnoredInWay {
 
 impl WorkDir {
     /// Change the files from tree `from` (what `snapshot` just saw) to tree `to`.
-    /// If any file to be changed was touched in between, nothing is changed.
-    pub(crate) fn apply(&self, from: &str, to: &str) -> Result<()> {
+    /// Git can fail while converting a later file after writing earlier ones.
+    /// The caller must keep the journal until those writes are accounted for.
+    pub(super) fn apply(&self, from: &str, to: &str) -> Result<()> {
         self.ensure_worktree()?;
         if from == to {
             return Ok(());
@@ -87,7 +88,7 @@ impl WorkDir {
         let read = ["read-tree", "-m", "-u", from, to];
         let out = self.git.exec(&read, &env, None)?;
         if out.code != 0 {
-            let text = "没能把新内容并进文件：要改的文件在这期间被动过，或者有 git 不管的文件挡着。这次并入整体放弃，一个文件都没改";
+            let text = "Git 没能写完工作目录，请检查文件是否被占用、是否有本地改动挡住写入，以及文件转换程序能否正常运行";
             let data = json!({"detail": out.stderr.trim()});
             return Err(Error::new("changed", text).with(data));
         }

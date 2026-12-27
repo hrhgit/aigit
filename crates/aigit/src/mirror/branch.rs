@@ -378,7 +378,7 @@ fn worktree_step(
 fn apply_worktree_tree(
     center: &Center,
     req: &Advance<'_>,
-    wd: &WorkDir,
+    wd: &mut WorkDir,
     pending: &mut WriteStep,
     journal_path: &Path,
     record_dirty_note: bool,
@@ -408,9 +408,7 @@ fn apply_worktree_tree(
             return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
         }
     };
-    pending.save(journal_path)?;
-    failpoint("main_checkout_before_files");
-    let result = write.checkout(wd, journal_path, pending, || {
+    let result = write.checkout(center, wd, journal_path, pending, || {
         head_matches(wd, req.branch, req.from)
     });
     match result {
@@ -425,7 +423,7 @@ fn apply_worktree_tree(
             return Ok(Some(AdvanceOutcome::Busy { detail: e.message }));
         }
         Err(e) if e.code == "changed" => {
-            WriteStep::clear(journal_path)?;
+            WriteStep::finish_at(center, wd, journal_path)?;
             if !head_matches(wd, req.branch, req.from)? {
                 return Ok(Some(moved_now(center, req)?));
             }
@@ -457,7 +455,7 @@ fn rollback_pending(
     pending: &WriteStep,
     journal_path: &Path,
 ) -> Result<Option<AdvanceOutcome>> {
-    match pending.rollback_and_clear(center, wd, journal_path) {
+    match pending.finish(center, wd, journal_path) {
         Ok(()) => Ok(None),
         Err(e) if e.code == "busy" => Ok(Some(AdvanceOutcome::Busy { detail: e.message })),
         Err(e) => Err(e),

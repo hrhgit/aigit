@@ -159,6 +159,7 @@ fn concurrent_git_commit_during_spread_defers_cleanly_without_stderr_leak() {
     // `web` preserved its concurrent commit and has no spurious `catch_up_error`;
     // next `sync` joins `web_commit` and `main` cleanly.
     assert_eq!(head(&lab, &web), web_commit);
+    assert_eq!(lab.status(&web), "", "the commit took the staged peer edit");
     assert!(lab.quiet(&web, &["status"])["catch_up_error"].is_null());
     let synced = lab.quiet(&web, &["sync"]);
     assert_eq!(synced["behind"], false, "{synced}");

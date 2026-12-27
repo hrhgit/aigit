@@ -352,7 +352,7 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
             to: plan.main_tree.clone(),
         },
     );
-    wd.write_step(&step, "abandon_before_files")?;
+    wd.write_step(center, &step, "abandon_before_files")?;
     wd.reset_head_and_index(center, plan.branch.as_deref(), &plan.head, &plan.main)?;
     failpoint("abandon_after_ref");
     if let Some(id) = &change

@@ -1,7 +1,8 @@
 //! Durable intent for one checkout update (`aigit-apply.json` / `mainhook.json`).
 //!
 //! Recovery follows what the record can prove (`step_verdict`): a finished
-//! step only runs its idempotent `tail()`; a step that provably never moved
+//! step only runs its idempotent `tail()`. A commit that took the installed
+//! entries joins the exact target. Otherwise a step that provably never moved
 //! its ref rolls back only what it wrote and nobody modified since (worktree
 //! files `files.to -> files.from` at file level, plus recorded real index
 //! entries); anything else keeps the scene and the record. The record is
@@ -204,8 +205,7 @@ impl WriteStep {
         Ok(res)
     }
 
-    /// Recover an interrupted step by `verdict`: tail, rollback, or keep the
-    /// scene and refuse (`unsettled`), removing the record only after success.
+    /// Settle an interrupted step by `verdict`, removing the record only after success.
     pub(crate) fn finish(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
         let outer = wd.in_step.replace(true);
         let result = self.finish_inner(center, wd, path);
@@ -216,6 +216,10 @@ impl WriteStep {
     fn finish_inner(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
         match self.verdict(center, wd)? {
             Verdict::Done => self.tail(center, wd)?,
+            Verdict::Received { head } => {
+                wd.join_received(center, self, &head, path)?;
+                self.tail(center, wd)?;
+            }
             Verdict::NotStarted => self.rollback_inner(center, wd)?,
             Verdict::Undone => self.drop_stale_merging(wd)?,
             Verdict::Unknown { why, at } => {
@@ -225,32 +229,30 @@ impl WriteStep {
         Self::clear_for(center, wd, path)
     }
 
-    /// Roll back this step's worktree/index/state writes and clear `path` only
-    /// when rollback succeeds. Never swallows errors.
-    pub(crate) fn rollback_and_clear(
-        &self,
-        center: &Center,
-        wd: &mut WorkDir,
-        path: &Path,
-    ) -> Result<()> {
-        let outer = wd.in_step.replace(true);
-        let result = self.rollback_inner(center, wd);
-        wd.in_step.set(outer);
-        result?;
-        Self::clear_for(center, wd, path)
-    }
-
-    /// Reload the latest journal from `path` (including any `index` entries
-    /// recorded inside `advance_index_and_ref`), roll back, and clear `path`
-    /// only on success.
-    pub(crate) fn rollback_at(center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
+    /// A concurrent commit can have taken the installed index. Use the same
+    /// evidence as crash recovery, including the latest entries from disk.
+    pub(crate) fn finish_at(center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
         let step = WriteStep::parse(path, &bytes)?;
-        step.rollback_and_clear(center, wd, path)
+        step.finish(center, wd, path)
+    }
+
+    /// Only the ignored-file check happens before invoking Git. A failed
+    /// read-tree may have written a subset, so settle it just like a crash.
+    pub(crate) fn apply_files(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
+        if let Err(e) = wd.apply(&self.files.from, &self.files.to) {
+            if e.data["ignored"].is_array() {
+                Self::clear(path)?;
+            } else if e.code == "changed" {
+                self.finish(center, wd, path)?;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn rollback_inner(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
@@ -390,10 +392,10 @@ impl WorkDir {
     }
 
     /// Record `step`, write the files from `files.from` to `files.to`, and keep
-    /// the record until the caller removes it after settlement. A blocked write
-    /// (`changed`) removes the record again: nothing was written.
+    /// the record until the caller removes it after settlement.
     pub(in crate::workdir) fn write_step(
         &mut self,
+        center: &Center,
         step: &WriteStep,
         failpoint_name: &str,
     ) -> Result<()> {
@@ -402,12 +404,7 @@ impl WorkDir {
         super::super::origin::ensure_dir_id(&self.gitdir)?;
         step.save(&path)?;
         failpoint(failpoint_name);
-        if let Err(e) = self.apply(&step.files.from, &step.files.to) {
-            if e.code == "changed" {
-                WriteStep::clear(&path)?;
-            }
-            return Err(e);
-        }
+        step.apply_files(center, self, &path)?;
         if step.files.from != step.files.to {
             failpoint("merge_files");
             if matches!(step.action, Action::Adopt { .. }) {
@@ -436,7 +433,7 @@ impl WorkDir {
                 conflicts: conflicts.clone(),
             },
         );
-        self.write_step(&step, "merge_before_files")?;
+        self.write_step(center, &step, "merge_before_files")?;
         self.begin_merge(
             center,
             &step,

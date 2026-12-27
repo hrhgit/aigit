@@ -14,6 +14,7 @@ use super::index_undo::{IndexPathRecord, diff_tree_entries, overlaps, path_to_ut
 use super::recover_files::WriteStep;
 use crate::center::Center;
 use aigit_core::error::{Result, err};
+use aigit_core::platform::failpoint;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -40,6 +41,7 @@ pub(crate) fn staged_why(paths: &[String]) -> String {
 /// The original snapshot and the exact entries we intend to change on it.
 pub(crate) struct IndexWrite {
     pub(super) records: Vec<IndexPathRecord>,
+    already_staged: bool,
     copy: IndexCopy,
     from: String,
     to: String,
@@ -55,15 +57,37 @@ impl IndexWrite {
     /// recording the installed index entries on `pending` as well.
     pub(crate) fn checkout(
         self,
+        center: &Center,
         wd: &WorkDir,
         journal: &Path,
         pending: &mut WriteStep,
         head_matches: impl FnOnce() -> Result<bool>,
     ) -> Result<()> {
+        // The main checkout starts with HEAD, not a snapshot. Reject a dirty
+        // checkout before journaling, or even an identical untracked file
+        // could be mistaken for one we wrote and removed on rollback.
+        let env = self.copy.env()?;
+        let check = wd.git.exec(
+            &["read-tree", "-n", "-m", "-u", &self.from, &self.to],
+            &env,
+            None,
+        )?;
+        if check.code != 0 {
+            return err("changed", check.stderr.trim());
+        }
+        if self.already_staged {
+            // Paths already staged at their destination predate this step.
+            let staged = wd.git.run_env(&["write-tree"], &env, None)?;
+            pending.files.from = super::super::resolution::scoped_effective_base(
+                center, &self.from, &self.to, &staged,
+            )?;
+        }
+        pending.save(journal)?;
+        failpoint("main_checkout_before_files");
         self.copy.checkout(
             wd,
-            &pending.files.from,
-            &pending.files.to,
+            &self.from,
+            &self.to,
             journal,
             &self.records,
             head_matches,
@@ -190,6 +214,7 @@ impl WorkDir {
         mode: IndexMove,
     ) -> Result<std::result::Result<IndexWrite, Vec<String>>> {
         let changes = Changes::inspect(self, &copy, head, base, to)?;
+        let already_staged = !changes.already_there.is_empty();
         let records = if changes.risk.is_empty() {
             changes.records()
         } else if mode != IndexMove::Sync || !changes.can_carry {
@@ -207,6 +232,7 @@ impl WorkDir {
         }
         Ok(Ok(IndexWrite {
             records,
+            already_staged,
             copy,
             from: base.into(),
             to: to.into(),
@@ -270,6 +296,7 @@ impl WorkDir {
         self.checked_index.replace(Some(IndexWrite {
             copy,
             records,
+            already_staged: false,
             from: self.git.tree_of(&self.head()?)?,
             to: to.into(),
             mode: IndexMove::Abandon,

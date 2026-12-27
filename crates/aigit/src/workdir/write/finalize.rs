@@ -3,7 +3,7 @@
 use super::super::WorkDir;
 use super::super::state::Merging;
 use super::apply::IndexMove;
-use super::recover_files::{WriteStep, raced_past};
+use super::recover_files::{MAIN_JOURNAL, WriteStep, raced_past};
 use crate::center::Center;
 use crate::mirror::{self, Advance, AdvanceOutcome, Checkout, Who};
 use aigit_core::RefUpdate;
@@ -35,8 +35,8 @@ impl WorkDir {
     /// `mirror::branch::advance` under `branch.lock`) and any other branch /
     /// detached HEAD: verifies worktree liveness, checks `<gitdir>/HEAD` before
     /// and after moving the index, checks
-    /// `from == to` in one place, rolls back the index on race/busy, and always
-    /// clears `self`'s position cache.
+    /// `from == to` in one place. When a commit wins a race, the journal
+    /// determines whether the commit took the installed index.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_index_and_ref(
         &self,
@@ -78,7 +78,11 @@ impl WorkDir {
         }
         let (h2, b2) = self.git.head_position(&self.gitdir)?;
         if h2 != from || b2.as_deref() != branch {
-            self.rollback_index_entries(&records, from.len())?;
+            // A concurrent commit may already own these entries. Leave both
+            // index and files to the same journal verdict on the next open.
+            if journal.is_none() {
+                self.rollback_index_entries(&records, from.len())?;
+            }
             return Ok(AdvanceOutcome::Moved { now: Some(h2) });
         }
         if from == to {
@@ -93,7 +97,9 @@ impl WorkDir {
                 Ok(AdvanceOutcome::AlreadyThere)
             }
             RefUpdate::Raced { now } => {
-                self.rollback_index_entries(&records, from.len())?;
+                if journal.is_none() {
+                    self.rollback_index_entries(&records, from.len())?;
+                }
                 Ok(AdvanceOutcome::Moved { now })
             }
             RefUpdate::LockBusy { detail } => {
@@ -203,6 +209,16 @@ impl WorkDir {
         let committed = center.merge_trees(&base_tree, &ours, &main_tree)?;
         let joined =
             super::super::resolution::resolved_tree(center, committed, &ours, &main_tree, tree)?;
+        self.catch_up_commit(center, head, main, &joined)
+    }
+
+    fn catch_up_commit(
+        &self,
+        center: &Center,
+        head: &str,
+        main: &str,
+        tree: &str,
+    ) -> Result<String> {
         let message = format!(
             "aigit: 并入主干 {}\n\n{}: {main}\n",
             &main[..main.len().min(12)],
@@ -210,7 +226,37 @@ impl WorkDir {
         );
         center
             .git
-            .commit_tree(&joined, &[head, main], &message, &self.ident(), now())
+            .commit_tree(tree, &[head, main], &message, &self.ident(), now())
+    }
+
+    /// The successor already contains the incoming changes. Only join its
+    /// history to that exact main, never fold in later staged or disk edits.
+    pub(super) fn join_received(
+        &mut self,
+        center: &Center,
+        step: &WriteStep,
+        head: &str,
+        path: &Path,
+    ) -> Result<()> {
+        let joined = match &step.ref_to {
+            Some(commit) => commit.clone(),
+            None => self.catch_up_commit(center, head, &step.to, &center.git.tree_of(head)?)?,
+        };
+        let outcome = self.advance_finalize(
+            center,
+            step.branch.as_deref(),
+            head,
+            &joined,
+            Who::User,
+            Some(path),
+        )?;
+        self.clear_position();
+        match outcome {
+            AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere => Ok(()),
+            AdvanceOutcome::Blocked { why, .. } => err("blocked", why),
+            AdvanceOutcome::Busy { detail } => err("busy", detail),
+            AdvanceOutcome::Moved { .. } => err("busy", "恢复期间分支有变化，稍后再试"),
+        }
     }
 
     /// Finish a pending `merging` record: move index and HEAD onto `merging.main`
@@ -287,29 +333,27 @@ impl WorkDir {
             m.commit_base.as_deref(),
             tree,
         )?;
+        let path = self.pending_write();
         let outcome = self.advance_finalize(
             center,
-            on_main,
-            &main_ref,
             branch.as_deref(),
             &head,
             &new_head,
             effective_who,
+            path.is_file().then_some(path.as_path()),
         )?;
         self.clear_position();
         self.finish_finalize(center, &m, branch.as_deref(), on_main, who, outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn advance_finalize(
         &mut self,
         center: &Center,
-        on_main: bool,
-        main_ref: &str,
         branch: Option<&str>,
         head: &str,
         new_head: &str,
         effective_who: Who,
+        journal: Option<&Path>,
     ) -> Result<AdvanceOutcome> {
         let msg = if effective_who == Who::Follow {
             "aigit: follow main"
@@ -321,13 +365,12 @@ impl WorkDir {
         } else {
             IndexMove::Sync
         };
-        let jpath = self.pending_write();
-        let journal = jpath.is_file().then_some(jpath.as_path());
-        if on_main {
+        let main_ref = mirror::branch::branch_ref(center);
+        if branch == Some(main_ref.as_str()) {
             mirror::advance(
                 center,
                 Advance {
-                    branch: main_ref,
+                    branch: &main_ref,
                     from: head,
                     to: new_head,
                     checkout: Some(Checkout::IndexOnly {
@@ -338,7 +381,7 @@ impl WorkDir {
                     who: effective_who,
                     message: msg,
                     sync_seen: true,
-                    lock_held: false,
+                    lock_held: journal == Some(center.dir.join(MAIN_JOURNAL).as_path()),
                 },
             )
         } else {

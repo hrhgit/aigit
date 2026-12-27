@@ -1,6 +1,6 @@
 # 工作目录写入与恢复方案（研究草案）
 
-2026-12-26。在 `2db14fee` 的开发工作区复现。本文供评审，现行规则见[工作目录](../core/workdir.md)。
+2026-12-26 在 `2db14fee` 的开发工作区复现。2026-12-27 已用现有主干和写盘记录修复下列两个场景。完整的独立目录存储方案暂停，现行规则见[工作目录](../core/workdir.md)。
 
 ## 要守住什么
 
@@ -8,7 +8,7 @@
 
 普通 Git 提交应当看到同一次更新完成前或完成后的暂存内容。在同一个工作目录交错写入时，允许一方明确报告忙。恢复须保住已有提交、暂存差异和盘上编辑之间的区别。下一次发布只能带本目录的真实改动。同伴后来修改或撤回的内容要能沿真实历史继续合并。
 
-## 两个可复现的错误
+## 修复前的两个复现步骤
 
 1. 同伴新增 `prep.txt`。同步在 `merge_index` 中断。此时真实暂存区已换，分支尚未动，Git 写锁已经释放。再暂存自己的文件并普通提交，两个文件会一起提交。下次 `publish` 恢复时，[文件回退](../../crates/aigit/src/workdir/resolution.rs)与[暂存区回退](../../crates/aigit/src/workdir/write/index_undo.rs)各自按写后值撤回，凭空产生待删除。重放种子为 `3189458381537209737`。只提交指定的自有文件可区分两种情况。
 2. 在初始提交中跟踪 `remove` 和含 `z.txt filter=stop` 的 `.gitattributes`。关闭自动跟随，接入两个目录。同伴新增 `a.txt`、`z.txt` 并删除 `remove` 后落地。在测试仓库设置 `filter.stop.required=true`、`filter.stop.clean=cat`、`filter.stop.smudge=false`，模拟最后一个文件转换失败。另一目录执行 `sync` 后，`a.txt` 已写入，`remove` 已删除，`z.txt` 缺失。[写入入口](../../crates/aigit/src/workdir/write/apply.rs)把 Git 失败归为 `changed`，[调用方](../../crates/aigit/src/workdir/write/recover_files.rs)清掉日志。接着 `publish` 成功，版本相对基线为新增 `a.txt` 和删除 `remove`。默认与纯 Git 模式均复现。

@@ -11,6 +11,90 @@ fn gitdir(lab: &Lab, dir: &Path) -> PathBuf {
     PathBuf::from(lab.git(dir, &["rev-parse", "--absolute-git-dir"]))
 }
 
+// Git may remove tracked files and install earlier blobs before a required
+// smudge filter fails. This is a real checkout failure, not a failpoint.
+fn failing_checkout(name: &str) -> (Lab, PathBuf) {
+    let lab = Lab::new(name);
+    let repo = lab.repo();
+    lab.write(&repo, ".gitattributes", "z.txt filter=stop\n");
+    lab.write(&repo, "remove", "old\n");
+    lab.git(&repo, &["add", "-A"]);
+    lab.git(&repo, &["commit", "-qm", "initial filter and file"]);
+    lab.quiet(&repo, &["status", "--no-plugins"]);
+    lab.no_follow();
+    let (a, b) = (lab.connect("a"), lab.connect("b"));
+    lab.write(&b, "a.txt", "peer\n");
+    lab.write(&b, "z.txt", "last\n");
+    fs::remove_file(b.join("remove")).unwrap();
+    assert!(common::landed(&lab.quiet(&b, &["land"])));
+    lab.git(&repo, &["config", "filter.stop.clean", "cat"]);
+    lab.git(&repo, &["config", "filter.stop.smudge", "false"]);
+    lab.git(&repo, &["config", "filter.stop.required", "true"]);
+    (lab, a)
+}
+
+#[test]
+fn failed_checkout_never_publishes_half_of_a_peer_update() {
+    let (lab, a) = failing_checkout("partial-checkout");
+    let base = lab.git(&a, &["rev-parse", "HEAD"]);
+    let failure = lab.run(&a, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(
+        failure.json["error"], "changed",
+        "{} {}",
+        failure.out, failure.err
+    );
+    lab.write(&a, "mine.txt", "mine\n");
+    let published = lab.quiet(&a, &["publish"]);
+    let version = published["status"]["version"]["tree"].as_str().unwrap();
+    assert_eq!(
+        lab.git(&a, &["diff", "--name-only", &base, version]),
+        "mine.txt"
+    );
+    assert_eq!(lab.read(&a, "remove"), "old\n");
+    assert!(!a.join("a.txt").exists());
+    assert!(!a.join("z.txt").exists());
+    assert!(!gitdir(&lab, &a).join("aigit-apply.json").exists());
+    lab.git(&a, &["config", "filter.stop.smudge", "cat"]);
+    lab.quiet(&a, &["sync"]);
+    assert_eq!(lab.read(&a, "mine.txt"), "mine\n");
+    assert_eq!(lab.read(&a, "a.txt"), "peer\n");
+    assert_eq!(lab.read(&a, "z.txt"), "last\n");
+    assert!(!a.join("remove").exists());
+}
+
+#[test]
+fn failed_main_checkout_restores_only_its_own_changes() {
+    let (lab, _) = failing_checkout("partial-main-checkout");
+    let repo = lab.repo();
+    let before = lab.branch_main();
+    lab.write(&repo, "a.txt", "peer\n");
+    lab.git(&repo, &["add", "a.txt"]);
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    lab.quiet(&repo, &["status", "--no-plugins"]);
+    lab.no_follow();
+    lab.quiet(&repo, &["status", "--no-plugins"]);
+    assert_eq!(lab.branch_main(), before);
+    assert_eq!(lab.read(&repo, "remove"), "old\n");
+    assert_eq!(lab.read(&repo, "a.txt"), "peer\n");
+    assert_eq!(lab.git(&repo, &["show", ":a.txt"]), "peer");
+    assert_eq!(lab.status(&repo), "A  a.txt");
+    assert!(!lab.data().join("mainhook.json").exists());
+}
+
+#[test]
+fn rejected_main_checkout_preserves_an_identical_untracked_file() {
+    let (lab, _) = failing_checkout("rejected-main-checkout");
+    let repo = lab.repo();
+    lab.write(&repo, "a.txt", "peer\n");
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    lab.quiet(&repo, &["status", "--no-plugins"]);
+    lab.no_follow();
+    lab.quiet(&repo, &["status", "--no-plugins"]);
+    assert_eq!(lab.status(&repo), "?? a.txt");
+    assert_eq!(lab.read(&repo, "a.txt"), "peer\n");
+    assert_eq!(lab.read(&repo, "remove"), "old\n");
+}
+
 #[test]
 fn w02_same_head_abandon_written_phase_preserves_later_edits_and_staged_files() {
     for reapplied in [false, true] {

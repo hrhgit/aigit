@@ -97,6 +97,7 @@ impl WorkDir {
             Ok((Ok(Verdict::Unknown { why, at }), s)) => s.diagnosis(center, &why, at.as_deref()),
             Ok((Ok(v), _)) => json!({"verdict": match v {
                 Verdict::Done => "done",
+                Verdict::Received { .. } => "received",
                 Verdict::NotStarted => "not_started",
                 _ => "undone",
             }}),

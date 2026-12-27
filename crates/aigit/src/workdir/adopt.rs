@@ -423,7 +423,7 @@ impl WorkDir {
             },
             taken.clone(),
         );
-        self.write_step(&step, "adopt_before_files")?;
+        self.write_step(center, &step, "adopt_before_files")?;
         if let Some(main) = merging {
             self.merging_in(main, false)?;
         }

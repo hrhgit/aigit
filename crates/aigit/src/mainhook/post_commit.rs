@@ -327,8 +327,7 @@ fn replay_step_files(
     );
     let journal_path = center.dir.join(MAIN_JOURNAL);
     step.save(&journal_path)?;
-    if let Err(e) = wd.apply(cur_disk, disk_to) {
-        WriteStep::clear(&journal_path)?;
+    if let Err(e) = step.apply_files(center, wd, &journal_path) {
         if e.code == "changed" {
             eprintln!("aigit: {}", e.message);
             return Ok(Some(json!({"action": "blocked", "detail": e.message})));
@@ -361,12 +360,12 @@ fn replay_step_files(
             Ok(None)
         }
         AdvanceOutcome::Blocked { why, .. } => {
-            WriteStep::rollback_at(center, wd, &journal_path)?;
+            WriteStep::finish_at(center, wd, &journal_path)?;
             eprintln!("aigit: {why}");
             Ok(Some(json!({"action": "blocked", "detail": why})))
         }
         AdvanceOutcome::Moved { .. } => {
-            WriteStep::rollback_at(center, wd, &journal_path)?;
+            WriteStep::finish_at(center, wd, &journal_path)?;
             let name = &center.main_branch;
             eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
             Ok(Some(skip("branch_moved")))

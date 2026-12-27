@@ -8,6 +8,8 @@
 //! (or the detached `HEAD` the step moved), never on ancestry alone:
 //! - `Done`: the ref is at `ref_to`, or that commit lies on the ref's
 //!   first-parent line (ordinary commits on top). Only the idempotent tail runs.
+//! - `Received`: a local commit took the installed entries before the ref moved.
+//!   Join that history to the recorded target without changing its tree.
 //! - `NotStarted`: the record says the ref move never started and this step's
 //!   target is not in the history now. Unchanged step writes are rolled back.
 //! - `Undone`: the ref move had started, but HEAD is back on the recorded
@@ -31,6 +33,7 @@ pub(super) const STEP_FORMAT: u32 = 2;
 
 pub(in crate::workdir) enum Verdict {
     Done,
+    Received { head: String },
     NotStarted,
     Undone,
     Unknown { why: String, at: Option<String> },
@@ -85,7 +88,7 @@ impl WriteStep {
                 let why = "记录说还没动引用，可现在的历史里已经有这一步要并进来的提交";
                 return Ok(unknown(why, at));
             }
-            return Ok(Verdict::NotStarted);
+            return self.before_ref_move(center, wd, pos, at);
         };
         if let Some(now) = at.as_deref()
             && center.git.is_first_parent_ancestor(want, now)?
@@ -99,8 +102,113 @@ impl WriteStep {
             let why = "引用在原处，可这一步可能已经动过它，文件或暂存区也没回到写之前";
             return Ok(unknown(why, at));
         }
+        // Recovery itself may have stopped at ref_recorded. Only resume the
+        // exact, tree-preserving join prepared on this successor.
+        if pos.1 == self.branch && at.as_ref() == Some(&pos.0) && pos.0 != self.from {
+            let join = center.git.commit_info(want)?;
+            if join.parents == [pos.0.as_str(), self.to.as_str()]
+                && join.tree == center.git.tree_of(&pos.0)?
+                && join
+                    .trailers(aigit_core::trailers::CATCH_UP)
+                    .contains(&self.to)
+            {
+                return Ok(Verdict::Received {
+                    head: pos.0.clone(),
+                });
+            }
+        }
         let why = "引用既不在记下的提交上，也不是从它按第一父往前接着提交的";
         Ok(unknown(why, at))
+    }
+
+    /// A normal Git commit can consume the staged checkout while the branch
+    /// still points to the old base. A path-limited commit can skip it entirely.
+    /// Check the first commit touching the write, so later edits stay local.
+    fn before_ref_move(
+        &self,
+        center: &Center,
+        wd: &WorkDir,
+        pos: &Position,
+        at: Option<String>,
+    ) -> Result<Verdict> {
+        let git = &center.git;
+        if pos.0 == self.from || matches!(self.action, Action::Abandon) {
+            return Ok(Verdict::NotStarted);
+        }
+        let records = self.index.as_deref().unwrap_or_default();
+        let mut paths: BTreeSet<_> = diff_tree_entries(git, &self.files.from, &self.files.to)?
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        paths.extend(records.iter().map(|r| r.path.as_bytes().to_vec()));
+        if paths.is_empty() || !git.is_first_parent_ancestor(&self.from, &pos.0)? {
+            return Ok(Verdict::NotStarted);
+        }
+        for commit in git.log_first_parent(Some(&self.from), &pos.0)? {
+            let parent = commit.parent.as_deref().unwrap_or(&self.from);
+            let changed: BTreeMap<_, _> = diff_tree_entries(git, parent, &commit.id)?
+                .into_iter()
+                .filter(|e| paths.contains(&e.path))
+                .map(|e| (e.path, e.dst))
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            if pos.1 == self.branch
+                && at.as_ref() == Some(&pos.0)
+                && matches!(self.action, Action::Merge { .. } | Action::Follow)
+                && !records.is_empty()
+                && !wd.index_install_pending()?
+                && records
+                    .iter()
+                    .all(|r| changed.get(r.path.as_bytes()) == Some(&r.after))
+                && self.received_all(center, wd, &commit.id, records)?
+            {
+                return Ok(Verdict::Received {
+                    head: pos.0.clone(),
+                });
+            }
+            return Ok(unknown(
+                "后来的提交涉及这次写入，但无法确认它收下了整次同步",
+                at,
+            ));
+        }
+        Ok(Verdict::NotStarted)
+    }
+
+    /// The journal omits paths already staged at their destination. Those
+    /// paths must be present in the commit too, including modes and deletions.
+    fn received_all(
+        &self,
+        center: &Center,
+        wd: &WorkDir,
+        commit: &str,
+        records: &[IndexPathRecord],
+    ) -> Result<bool> {
+        let git = &center.git;
+        let base = match wd
+            .state
+            .merging
+            .as_ref()
+            .filter(|m| m.head == self.from && m.main == self.to)
+            .and_then(|m| m.commit_base.clone())
+        {
+            Some(tree) => tree,
+            None => match git.merge_base(&self.from, &self.to)? {
+                Some(base) => base,
+                None => return Ok(false),
+            },
+        };
+        let recorded: BTreeSet<_> = records.iter().map(|r| r.path.as_bytes()).collect();
+        let missing: BTreeSet<_> = diff_tree_entries(git, &base, &self.to)?
+            .into_iter()
+            .filter(|e| !recorded.contains(e.path.as_slice()))
+            .map(|e| e.path)
+            .collect();
+        Ok(missing.is_empty()
+            || !diff_tree_entries(git, &self.to, commit)?
+                .iter()
+                .any(|e| missing.contains(&e.path)))
     }
 
     /// `to` arrived in the history after the step began (someone merged it by hand).
