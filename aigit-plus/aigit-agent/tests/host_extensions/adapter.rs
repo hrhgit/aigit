@@ -68,6 +68,7 @@ fn main() {
             fs::write(file("pid"), std::process::id().to_string()).unwrap();
             std::thread::sleep(Duration::from_secs(30));
         }
+        "slow" => std::thread::sleep(Duration::from_secs(6)),
         "pause" => {
             fs::write(file("ready"), b"").unwrap();
             while !file("go").exists() {

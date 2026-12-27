@@ -12,7 +12,11 @@ use std::thread;
 use std::time::Duration;
 
 const PARENT: &str = "AIGIT_AGENT_HOST_CALL";
+/// Calls made while an agent or a page is waiting.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Setup runs the host's own installer: Claude Code for Windows needs about
+/// seven seconds to add or remove its plugin.
+pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 const DIAGNOSTIC_BYTES: u64 = 4096;
 
 struct Response {
@@ -31,7 +35,7 @@ pub(super) fn check_nested(op: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Error returned by [`invoke_with_reply`], preserving whether the adapter
+/// Error returned by [`invoke`], preserving whether the adapter
 /// process was started and any valid JSON error object emitted before exit.
 #[derive(Debug)]
 pub struct InvokeError {
@@ -40,27 +44,24 @@ pub struct InvokeError {
     pub reply: Option<Value>,
 }
 
-/// Invoke the selected absolute program outside directory locks. The caller
-/// validates the response according to the operation's protocol.
-pub fn invoke(program: &Path, op: &str, cwd: &Path, input: &Value) -> Result<Value, String> {
-    invoke_with_reply(program, op, cwd, input).map_err(|e| e.message)
-}
-
-/// Like [`invoke`], returning an [`InvokeError`] with `started` and any parsed
-/// JSON reply emitted before a non-zero exit so callers can inspect structured
-/// failure fields (such as `written`) without matching human text.
-pub fn invoke_with_reply(
+/// Invoke the selected absolute program outside directory locks, killing it
+/// after `limit`. The caller validates the response according to the
+/// operation's protocol. A failure carries `started` and any parsed JSON reply
+/// emitted before a non-zero exit so callers can inspect structured fields
+/// (such as `written`) without matching human text.
+pub fn invoke(
     program: &Path,
     op: &str,
     cwd: &Path,
     input: &Value,
+    limit: Duration,
 ) -> Result<Value, InvokeError> {
     let bytes = encode(input).map_err(|why| InvokeError {
         started: false,
         message: format!("{} {op} {why}", program.display()),
         reply: None,
     })?;
-    run_with_reply(program, op, cwd, bytes, false)
+    run_with_reply(program, op, cwd, bytes, false, limit)
 }
 
 /// A read-only adapter command with no request frame. Keep the same process
@@ -74,7 +75,7 @@ pub(crate) fn query<T: DeserializeOwned>(
 }
 
 pub(super) fn session_index(program: &Path, cwd: &Path) -> Result<Value, String> {
-    run_with_reply(program, "sessions", cwd, Vec::new(), true).map_err(|e| e.message)
+    run_with_reply(program, "sessions", cwd, Vec::new(), true, TIMEOUT).map_err(|e| e.message)
 }
 
 /// Until we start writing the request, a wake cannot have delivered its text.
@@ -109,7 +110,7 @@ fn run<T: DeserializeOwned>(
     cwd: &Path,
     bytes: Vec<u8>,
 ) -> Result<T, CallError> {
-    run_with_reply(program, op, cwd, bytes, false).map_err(|e| {
+    run_with_reply(program, op, cwd, bytes, false, TIMEOUT).map_err(|e| {
         if e.started {
             CallError::Started(e.message)
         } else {
@@ -124,6 +125,7 @@ fn run_with_reply<T: DeserializeOwned>(
     cwd: &Path,
     bytes: Vec<u8>,
     index_only: bool,
+    limit: Duration,
 ) -> Result<T, InvokeError> {
     let not_sent = |message: String| InvokeError {
         started: false,
@@ -149,7 +151,7 @@ fn run_with_reply<T: DeserializeOwned>(
         .stderr(Stdio::piped());
     let mut child = ProcessGroupChild::spawn(&mut cmd)
         .map_err(|e| not_sent(format!("{call} 启动失败：{e}")))?;
-    let out = communicate(&mut child, bytes).map_err(|e| {
+    let out = communicate(&mut child, bytes, limit).map_err(|e| {
         let _ = child.kill_tree();
         started(format!("{call}：{e}"), None)
     })?;
@@ -174,7 +176,11 @@ fn run_with_reply<T: DeserializeOwned>(
         .map_err(|why| started(format!("{call} 的标准输出无效：{why}"), None))
 }
 
-fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Response> {
+fn communicate(
+    child: &mut ProcessGroupChild,
+    data: Vec<u8>,
+    limit: Duration,
+) -> io::Result<Response> {
     let mut stdin = child.take_stdin().expect("piped stdin");
     let stdout = child.take_stdout().expect("piped stdout");
     let mut stderr = child.take_stderr().expect("piped stderr");
@@ -201,7 +207,7 @@ fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Respo
     // A descendant may inherit even just stdin. Joining the writer after the
     // direct child exits would then wait forever on a large request.
     let status = fsutil::wait_backoff(
-        TIMEOUT,
+        limit,
         Duration::from_millis(1),
         Duration::from_millis(25),
         || {
@@ -216,7 +222,7 @@ fn communicate(child: &mut ProcessGroupChild, data: Vec<u8>) -> io::Result<Respo
             io::ErrorKind::TimedOut,
             format!(
                 "调用超时（{} 秒），请检查宿主程序及其子进程",
-                TIMEOUT.as_secs()
+                limit.as_secs_f32()
             ),
         )
     })?;

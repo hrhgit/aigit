@@ -15,8 +15,10 @@ mod validation;
 use fixture::{recorded, script};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const AGENT: &str = env!("CARGO_BIN_EXE_aigit-agent");
+const LIMIT: Duration = Duration::from_secs(5);
 
 fn repository() -> TestRepo {
     let mut repo = TestRepo::new("aigit-agent", "extensions", AGENT);
@@ -318,5 +320,14 @@ fn selection_never_probes_or_falls_back_and_checks_both_id_boundaries() {
     assert!(!demo.with_extension("0.in").exists());
     fs::remove_file(&demo).unwrap();
     assert!(selected(&repo.repo, "x").is_err());
-    assert!(invoke(Path::new("relative"), "setup", &repo.repo, &json!({})).is_err());
+    assert!(
+        invoke(
+            Path::new("relative"),
+            "setup",
+            &repo.repo,
+            &json!({}),
+            LIMIT
+        )
+        .is_err()
+    );
 }

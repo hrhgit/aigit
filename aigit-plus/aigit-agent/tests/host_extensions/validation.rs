@@ -1,4 +1,4 @@
-use super::{adapter, failed_host, reply, repository, request, setup};
+use super::{LIMIT, adapter, failed_host, reply, repository, request, setup};
 use crate::fixture::{recorded, script};
 use aigit_agent::extension::invoke;
 use aigit_plugin_kit::platform;
@@ -306,10 +306,15 @@ fn invocation_drains_both_outputs_while_writing_and_requires_one_json_result() {
     let demo = adapter(&repo, "demo");
     let input = json!({"text":"x".repeat(1024*1024)});
     script(&demo, 0, "pipes", &input);
-    assert_eq!(invoke(&demo, "setup", &repo.repo, &input).unwrap(), input);
+    assert_eq!(
+        invoke(&demo, "setup", &repo.repo, &input, LIMIT).unwrap(),
+        input
+    );
     assert_eq!(recorded(&demo, 0), input);
     script(&demo, 1, "early", &Value::Null);
-    let error = invoke(&demo, "setup", &repo.repo, &input).unwrap_err();
+    let error = invoke(&demo, "setup", &repo.repo, &input, LIMIT)
+        .unwrap_err()
+        .message;
     assert!(
         error.contains("24") && error.contains("cannot read settings"),
         "{error}"
@@ -317,30 +322,26 @@ fn invocation_drains_both_outputs_while_writing_and_requires_one_json_result() {
     fs::remove_file(demo.with_extension("1.mode")).unwrap();
     fs::write(demo.with_extension("1.out"), "{} {}").unwrap();
     assert!(
-        invoke(&demo, "setup", &repo.repo, &json!({}))
+        invoke(&demo, "setup", &repo.repo, &json!({}), LIMIT)
             .unwrap_err()
+            .message
             .contains("JSON")
     );
 }
 
 #[test]
-fn timeout_covers_a_blocked_writer_and_kills_processes_without_losing_peer_results() {
+fn timeout_covers_a_blocked_writer_and_kills_the_process_tree() {
     let repo = repository();
-    let mut req = request(&repo, "install", &["blocked", "stall", "good"]);
-    req["dirs"] = json!([repo.repo.join("x".repeat(1024 * 1024))]);
-    let blocked = adapter(&repo, "blocked");
-    let stall = adapter(&repo, "stall");
-    let good = adapter(&repo, "good");
-    script(&blocked, 0, "hold-stdin", &Value::Null);
-    script(&stall, 0, "stall", &Value::Null);
-    script(&good, 0, "", &reply(&req, "good", true, true));
-    let start = Instant::now();
-    let out = setup(&repo, req);
-    assert!(start.elapsed() < Duration::from_secs(15));
-    for (i, (id, program)) in [("blocked", blocked), ("stall", stall)].iter().enumerate() {
-        let message = failed_host(&out, i, id);
-        assert_eq!(out.json["hosts"][i]["written"], true);
-        assert!(message.contains("超时"), "{message}");
+    let input = json!({"text":"x".repeat(1024*1024)});
+    for (id, mode) in [("blocked", "hold-stdin"), ("stall", "stall")] {
+        let program = adapter(&repo, id);
+        script(&program, 0, mode, &Value::Null);
+        let limit = Duration::from_secs(1);
+        let start = Instant::now();
+        let error = invoke(&program, "setup", &repo.repo, &input, limit).unwrap_err();
+        assert!((limit..LIMIT).contains(&start.elapsed()), "{id}");
+        assert!(error.started && error.reply.is_none(), "{error:?}");
+        assert!(error.message.contains("超时"), "{error:?}");
         let pid = fs::read_to_string(program.with_extension("0.pid"))
             .unwrap()
             .parse()
@@ -349,7 +350,16 @@ fn timeout_covers_a_blocked_writer_and_kills_processes_without_losing_peer_resul
             !platform::is_process_alive(pid)
         });
     }
-    assert_eq!(out.json["hosts"][2]["ok"], true);
-    assert_eq!(recorded(&good, 0)["op"], "install");
-    assert!(!good.with_extension("1.in").exists());
+}
+
+/// Claude Code for Windows takes about seven seconds to install its plugin.
+#[test]
+fn an_install_slower_than_other_host_calls_still_succeeds() {
+    let repo = repository();
+    let req = request(&repo, "install", &["demo"]);
+    let demo = adapter(&repo, "demo");
+    script(&demo, 0, "slow", &reply(&req, "demo", true, true));
+    let out = setup(&repo, req);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.json["hosts"][0]["items"][0]["installed"], true);
 }

@@ -201,8 +201,8 @@ impl Request {
                 "version":VERSION, "op":op, "scope":self.scope, "dirs":self.dirs,
                 "id":id, "program":program,
             });
-            let value =
-                process::invoke_with_reply(&program, "setup", cwd, &input).map_err(|e| {
+            let value = process::invoke(&program, "setup", cwd, &input, process::SETUP_TIMEOUT)
+                .map_err(|e| {
                     let written = writes
                         && e.started
                         && e.reply
