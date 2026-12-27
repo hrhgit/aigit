@@ -499,6 +499,7 @@ mod tests {
             managed: vec![
                 Plugin::Agent,
                 Plugin::Crosscheck,
+                Plugin::Card,
                 Plugin::Mergedriver,
                 Plugin::Test,
             ],
