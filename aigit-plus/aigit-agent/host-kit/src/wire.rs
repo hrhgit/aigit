@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub enum Lookup {
     Lineage,
     WakeAddress,
+    EndedTools,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

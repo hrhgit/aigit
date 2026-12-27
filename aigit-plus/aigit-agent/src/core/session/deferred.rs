@@ -1,8 +1,11 @@
 //! Lock-free deferred lookups for session admission (`resolve_lineage` and
-//! `resolve_wake_address`) with unified out-of-lock re-verification.
+//! `resolve_wake_address`) and for calls whose end was never reported
+//! (`ended_tools`), with unified out-of-lock re-verification.
 
 use super::{BindingKey, binding_key, intercept_late_after_end, same_binding};
-use crate::contract::{HookEvent, HookInput, HookResolvers, HostBinding, Lineage, WakeWitness};
+use crate::contract::{
+    HookEvent, HookInput, HookResolvers, HostBinding, Lineage, Moment, WakeWitness,
+};
 use crate::core::delivery::note::agent_of;
 use crate::core::hold;
 use crate::core::place::Place;
@@ -219,4 +222,46 @@ pub(super) fn apply_wake_witness(
             Ok(Some(locked))
         }
     }
+}
+
+/// Before deciding at a moment that may land or let main in, ask the host
+/// about calls still held without a report of their end, and release the ended
+/// ones. Returns whether that closed the directory's last open task.
+pub(in crate::core) fn settle_ended_tools(
+    locked: Locked,
+    place: &Place,
+    event: &HookEvent,
+    resolvers: &dyn HookResolvers,
+    at: u64,
+) -> Result<Option<(Locked, bool)>, String> {
+    if !matches!(
+        event.moment,
+        Moment::TurnStart | Moment::AfterTool | Moment::TurnEnd
+    ) || !resolvers.can_tell_ended_tools()
+    {
+        return Ok(Some((locked, false)));
+    }
+    let agent = agent_of(event);
+    let current = event.tool.as_ref().and_then(|tool| tool.id.as_deref());
+    let Some((ids, since)) = hold::unreported_calls(&locked.state, &agent, current, at) else {
+        return Ok(Some((locked, false)));
+    };
+    let Some((mut locked, ended)) = resolve_outside_lock(
+        locked,
+        place,
+        event,
+        resolvers.binding(),
+        OutsideLock {
+            at,
+            keep_seen_loaded: false,
+            save_before: true,
+            policy: RelockPolicy::Strict,
+        },
+        || resolvers.try_ended_tools(&ids, since),
+    )?
+    else {
+        return Ok(None);
+    };
+    let freed = hold::release_ended(&mut locked.state, place, &agent, &ended, at);
+    Ok(Some((locked, freed)))
 }

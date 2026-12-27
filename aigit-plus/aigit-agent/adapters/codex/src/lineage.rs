@@ -38,13 +38,8 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.trim() == id && !id.contains(['\r', '\n', '\0'])
 }
 
-pub(super) fn resolve(event: &HookEvent) -> Option<(Option<String>, bool)> {
-    let id = event
-        .subagent
-        .as_ref()?
-        .id
-        .as_deref()
-        .filter(|id| valid_id(id))?;
+/// The rollout file of the thread this hook is about.
+pub(super) fn own_transcript(event: &HookEvent) -> Option<&Path> {
     // SubagentStop is emitted by the parent. Its own transcript cannot prove
     // who spawned this child, even when the child's transcript is missing.
     let field = if event.hook_name == "SubagentStop" {
@@ -52,8 +47,17 @@ pub(super) fn resolve(event: &HookEvent) -> Option<(Option<String>, bool)> {
     } else {
         "transcript_path"
     };
-    let path = event.raw[field].as_str()?;
-    let header: SessionMeta = read_json(Path::new(path), true)?;
+    event.raw[field].as_str().map(Path::new)
+}
+
+pub(super) fn resolve(event: &HookEvent) -> Option<(Option<String>, bool)> {
+    let id = event
+        .subagent
+        .as_ref()?
+        .id
+        .as_deref()
+        .filter(|id| valid_id(id))?;
+    let header: SessionMeta = read_json(own_transcript(event)?, true)?;
     if header.kind != "session_meta" || header.payload.id != id {
         return None;
     }
@@ -164,7 +168,7 @@ mod tests {
         assert_eq!(request["event"]["subagent"]["id"], "child");
         assert!(request["event"]["raw"].is_null());
         assert_eq!(request["wake_witness"], json!({"kind":"keep"}));
-        assert_eq!(request["lookups"], json!(["lineage"]));
+        assert_eq!(request["lookups"], json!(["lineage", "ended_tools"]));
         let answer: Value = frame::read_line(&mut frames, "answer").unwrap();
         assert_eq!(answer["result"]["parent"], "parent");
         let ack: Value = frame::read_line(&mut frames, "ack").unwrap();

@@ -1,6 +1,7 @@
 //! Codex CLI host adapter (verified against `codex-cli 0.173.0`).
 
 mod app_server;
+mod ended;
 mod history;
 mod launch;
 mod lineage;
@@ -54,6 +55,16 @@ impl Host for Codex {
 
     fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
         lineage::resolve(event)
+    }
+
+    fn can_tell_ended_tools(&self) -> bool {
+        true
+    }
+
+    fn ended_tools(&self, event: &HookEvent, ids: &[String], since: u64) -> Vec<String> {
+        lineage::own_transcript(event)
+            .map(|path| ended::among(path, ids, since))
+            .unwrap_or_default()
     }
 
     fn compiler_output<'a>(&self, event: &'a HookEvent) -> Option<&'a str> {

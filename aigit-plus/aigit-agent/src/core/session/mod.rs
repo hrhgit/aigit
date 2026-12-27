@@ -4,6 +4,7 @@
 
 mod deferred;
 
+pub(super) use self::deferred::settle_ended_tools;
 use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
 use super::alarms;
 use super::config::Config;

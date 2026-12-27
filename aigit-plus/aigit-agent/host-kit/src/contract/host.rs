@@ -148,6 +148,19 @@ pub trait Host {
         None
     }
 
+    /// Whether this host's own records tell when a tool call ended, for calls
+    /// whose end it may never report with a hook.
+    fn can_tell_ended_tools(&self) -> bool {
+        false
+    }
+
+    /// Which of the calls `ids` have ended according to the host's structured
+    /// records. None of them started before `since` (Unix seconds). A call
+    /// without a record of its end is left out.
+    fn ended_tools(&self, _event: &HookEvent, _ids: &[String], _since: u64) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Explicit normalized session start source extracted from native payload.
     fn session_source(&self, event: &HookEvent) -> Option<String> {
         event.session_source().map(str::to_string)

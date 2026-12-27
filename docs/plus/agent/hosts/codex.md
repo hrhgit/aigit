@@ -135,12 +135,25 @@ hook 里看到的：
    所以 `Stop` 时没收尾的 `Bash`，单看 hook 分不清是后台还在跑还是被拒没跑。会话记录里能分开
    （`Process running with session ID N` 对 `rejected by user`），但那是给模型看的文字。
 
-当前处理在这些序列上的表现（回放核对）：
+### 没人轮询的命令怎么认结束
+
+2026-12-27 一个真实会话（`0.180.0`）把 7 条命令转入后台，之后只看日志文件、没有用 `write_stdin` 轮询。
+7 条都跑完了，却都没有 `PostToolUse`。占位各留 `foregroundHold` 那么久，两次提交和回合结束因此都没有落地。
+
+Codex 会把每条命令的结束即时写进会话记录（`transcript_path`，子 agent 结束时用 `agent_transcript_path`）：
+`payload.type` 为 `item_completed`、`payload.item.type` 为 `CommandExecution`，`item.id` 就是 `tool_use_id`。
+本机 `0.173.0` 和 `0.180.0` 跑过命令的 59 个会话都有这种记录（共 4398 条）。适配器据此回答 `ended_tools` 查询
+（见 [../host-wire.md](../host-wire.md)），从文件末尾往前找，遇到早于最早一条占位的记录就停。
+只认结构化字段，不读给模型看的文字，也不用它的退出码判检查结果。
+
+回放样例在 `tests/fixtures/codex_unpolled.jsonl`，由那次会话的 hook 和会话记录按原顺序脱敏得到。
+
+当前处理在第 5 节各序列上的表现（回放核对，样例不含会话记录，即无记录可查时的表现）：
 
 - **单轮与并行（`same_task`、`parallel`、`exit_unpolled`、`controls`）**：`PreToolUse`
   对未显式标明同步/后台的 Shell 调用记 `background = None` 并按 `tool_use_id` 独立占位；
   迟到的 `PostToolUse` 只按同号释放对应占位，并行任务各放各的、互不串号，回合结束正常落地。
-  `exit_unpolled` 中已退出但未轮询的任务仍要等轮询补发 `PostToolUse` 才放。
+  `exit_unpolled` 中已退出但未轮询的任务，要等轮询补发 `PostToolUse` 或查到会话记录才放。
 - **跨轮与交错（`cross_turn`）**：第一轮 `Stop` 无空闲清单，`call_f1` 保持自身独立占位并
   记为忙、第一轮不提前落地；第二轮 `UserPromptSubmit` 与 `PreToolUse(call_f2)` 期间两项
   并存；第 6 秒 `PostToolUse(call_f1)` 仅释放 `call_f1`，保留 `call_f2`（交错的无关
@@ -153,12 +166,12 @@ hook 里看到的：
   - **可查状态**：`aigit hold --list` 可见 `aigit-agent-tool-<hash>` 与到期时间；工作目录
     状态 `session.holds` 记录对应 `tool_id` 与 `until`；`aigit-agent status` 报 `idle: null`。
   - **可查退出方式**：任一满足即释放，且后续新开任务不会延长旧任务的 `until`：(1) 同
-    `tool_use_id` 的迟到 `PostToolUse`；(2) 带明确空闲清单的 `Stop`（如
+    `tool_use_id` 的迟到 `PostToolUse`，或会话记录里它的结束；(2) 带明确空闲清单的 `Stop`（如
     `background_tasks: []`）；(3) `SessionEnd` 或切换会话；(4) 自身
     `aigit-agent.foregroundHold`（默认 600 秒）到期后，下一轮 `Stop` 清理并正常落地；
     应急可手动 `aigit hold <key> --release`。
 - **M-06 收回范围**：无可靠身份（缺 `tool_use_id` 与 `task_id`）的前台占位不进入异步保留
   或升级目标，遇到未匹配的无关 `PostToolUse` 时仍由 M-06 收回。
 
-没实测的：TUI 界面本身（只测了它底下的 app-server）、桌面端、`Interrupt` 打断正在轮询的任务、
+没实测的：审批被拒的命令在会话记录里有没有结束记录、TUI 界面本身（只测了它底下的 app-server）、桌面端、`Interrupt` 打断正在轮询的任务、
 `codex exec` 退出时没轮询的后台进程是否被杀，以及 MCP 等其他工具的 PostToolUse 与后台任务交错。

@@ -104,7 +104,7 @@ pub(super) fn after_tool(
             at,
             call_seq,
         );
-    });
+    }) || call.freed;
 
     let (reads, read_ranges) = collect_reads(call, tool);
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);

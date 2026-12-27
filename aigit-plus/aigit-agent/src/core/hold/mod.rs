@@ -391,6 +391,47 @@ fn release_by_tool_or_task(
     matched_fg || matched_bg
 }
 
+/// Calls of `agent` still held because the host has not reported their end,
+/// with the earliest start among them. `current` is reported by this very hook.
+pub(super) fn unreported_calls(
+    state: &DirState,
+    agent: &str,
+    current: Option<&str>,
+    at: u64,
+) -> Option<(Vec<String>, u64)> {
+    let mut since = u64::MAX;
+    let mut ids = Vec::new();
+    for h in &state.session.holds {
+        if h.agent == agent
+            && h.is_live(at)
+            && is_promotable_async_fg(h)
+            && let HoldKind::ForegroundTool { tool_id, .. } = &h.kind
+            && let Some(id) = clean_opt(tool_id.as_deref())
+            && Some(id) != clean_opt(current)
+        {
+            since = since.min(h.since);
+            ids.push(id.to_string());
+        }
+    }
+    (!ids.is_empty()).then_some((ids, since))
+}
+
+/// Release the calls of `agent` that the host's records show as ended.
+/// Returns whether that closed the directory's last open task.
+pub(super) fn release_ended(
+    state: &mut DirState,
+    place: &Place,
+    agent: &str,
+    ended: &[String],
+    at: u64,
+) -> bool {
+    released_last_task(state, at, |state| {
+        for id in ended {
+            release_matching_fg(state, place, agent, Some(id), None, at);
+        }
+    })
+}
+
 pub fn release_agent_background(state: &mut DirState, place: &Place, agent: &str, at: u64) {
     release_matching(state, place, at, |h| {
         h.agent == agent && matches!(h.kind, HoldKind::Background { .. })

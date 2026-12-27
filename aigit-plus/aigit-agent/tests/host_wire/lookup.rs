@@ -1,4 +1,5 @@
-//! Real-process duplex lookup regressions for v1 `host hook` (`lineage` and `wake_address`).
+//! Real-process duplex lookup regressions for v1 `host hook` (`lineage`,
+//! `wake_address` and `ended_tools`).
 
 use super::{Host, Scene, recorded, wire::WirePipe};
 use serde_json::{Value, json};
@@ -234,4 +235,45 @@ fn lookup_rejects_wrong_kind_missing_result_and_bad_version() {
         Hook::wake(&alpha, &wake_q, Some("endpoint/alpha")).reject(bad);
     }
     assert_eq!(sess(&scene)["wake_to"], "endpoint/alpha");
+}
+
+#[test]
+fn ended_tools_lookup_releases_only_the_calls_the_host_says_ended() {
+    let scene = Scene::new("wire-lookup-ended", &["a"]);
+    let alpha = Host::new(&scene, "a", "alpha");
+    alpha.quiet("session_start");
+    let shell = |id: &str| json!({"name": "shell", "id": id, "command": "make"});
+    for id in ["c1", "c2"] {
+        let mut req = alpha.request("before_tool");
+        req["foreground_hold"] = json!(true);
+        req["event"]["tool"] = shell(id);
+        no_lookup(&alpha, &req);
+    }
+    let held = || -> Vec<Value> {
+        let holds = sess(&scene)["holds"].clone();
+        let holds = holds.as_array().cloned().unwrap_or_default();
+        holds.iter().map(|h| h["kind"]["tool_id"].clone()).collect()
+    };
+    assert_eq!(held(), ["c1", "c2"]);
+
+    let mut req = alpha.request("turn_start");
+    no_lookup(&alpha, &req);
+    req["lookups"] = json!(["ended_tools"]);
+    let mut hook = Hook(WirePipe::start(&alpha, &req), "ended_tools");
+    let query = hook.0.read();
+    assert_eq!(query["lookup"], "ended_tools", "{query}");
+    assert_eq!(query["tool_ids"], json!(["c1", "c2"]));
+    assert!(query["since"].is_u64());
+    hook.reply(json!(["c1", "unknown"]));
+    assert_eq!(held(), ["c2"]);
+
+    Hook::open(&alpha, &req, "ended_tools", None).reply(Value::Null);
+    assert_eq!(held(), ["c2"], "null leaves the call unknown");
+
+    // The call this hook reports itself is not asked about.
+    let mut done = alpha.request("after_tool");
+    done["event"]["tool"] = shell("c2");
+    done["lookups"] = json!(["ended_tools"]);
+    no_lookup(&alpha, &done);
+    assert!(held().is_empty());
 }

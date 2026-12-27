@@ -48,7 +48,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `session_source` | `string\|null` | `null` | `session_start` 来源（如 `"startup"`/`"resume"`/`"compact"`） |
 | `diagnostics` | array | `[]` | 失败命令的完整编译错误集合。每项含 `code`、`target`、`path`、`line`、`column` 和 `source`（位置列表的摘要），按这六项排序。见[诊断约定](../test-fast.md) |
 | `wake_witness` | object | `{"kind":"keep"}` | `{"kind":"keep"}` 或 `{"kind":"address","address":"..."}`（非空更新 `wake_to`，子 agent/`session_end` 忽略）；声明 `wake_address` 后可用 `{"kind":"deferred"}` |
-| `lookups` | array | `[]` | 本次适配器能回答的查询名，可选 `lineage` 和 `wake_address` |
+| `lookups` | array | `[]` | 本次适配器能回答的查询名，可选 `lineage`、`wake_address` 和 `ended_tools` |
 
 `event` 字段（缺省即 `null`/空）：
 
@@ -84,6 +84,16 @@ aigit-agent host hook <id> <已登记的绝对路径>
 ```jsonl
 {"version":1,"ok":true,"lookup":"wake_address","previous":null}
 {"version":1,"lookup":"wake_address","result":"endpoint/alpha"}
+```
+
+`turn_start`、`after_tool` 和 `turn_end` 到来时，若该 agent 名下还有带调用号、可能转入后台的占位没等到结束报告，
+底座用 `ended_tools` 问其中哪些已经结束，再按调用号放掉。`since` 是这些调用中最早的开始时间（Unix 秒），
+供适配器限定翻找范围。只回宿主的结构化记录能证明已结束的调用号，其余留空，`null` 等同空数组。本次 hook 自己报告的调用不会被问到。
+同一次 hook 每种查询至多问一次。
+
+```jsonl
+{"version":1,"ok":true,"lookup":"ended_tools","tool_ids":["c1","c2"],"since":1798385420}
+{"version":1,"lookup":"ended_tools","result":["c1"]}
 ```
 
 每次查询都在目录锁外完成，沿用每帧时限。重新拿锁后核对会话、宿主及代数，地址已变化时保留较新的地址。使用 `deferred` 必须声明 `wake_address` 查询能力。程序不支持请求的协议版本时明确报错，不改用旧协议重试。

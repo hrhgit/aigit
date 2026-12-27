@@ -53,6 +53,16 @@ pub trait HookResolvers {
         Ok(self.resolve_lineage())
     }
 
+    fn can_tell_ended_tools(&self) -> bool {
+        false
+    }
+
+    /// Which of the calls `ids`, none started before `since` (Unix seconds),
+    /// ended according to the host's own records.
+    fn try_ended_tools(&self, _ids: &[String], _since: u64) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
     fn needs_wake_resolve(&self, _prev: Option<&str>) -> bool {
         false
     }
@@ -116,6 +126,14 @@ impl HookResolvers for HostHookResolvers<'_> {
                     parent_is_root,
                 })
             })
+    }
+
+    fn can_tell_ended_tools(&self) -> bool {
+        self.host.can_tell_ended_tools()
+    }
+
+    fn try_ended_tools(&self, ids: &[String], since: u64) -> Result<Vec<String>, String> {
+        Ok(self.host.ended_tools(self.event, ids, since))
     }
 
     fn needs_wake_resolve(&self, prev: Option<&str>) -> bool {

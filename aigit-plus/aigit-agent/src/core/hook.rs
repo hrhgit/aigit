@@ -27,6 +27,8 @@ pub struct Call<'a> {
     /// Only a successful native write may settle the notes on this ticket.
     pub ticket: &'a Ticket,
     pub before_model: bool,
+    /// The host's records just closed the directory's last open task.
+    pub freed: bool,
     pub diagnostics: &'a [aigit_plugin_kit::diagnostics::Diagnostic],
     pub place: Place,
     pub aigit: Client,
@@ -63,6 +65,7 @@ pub(super) fn decide_with(
         replies: input.replies,
         ticket,
         before_model: input.before_model,
+        freed: false,
         diagnostics: &input.diagnostics,
         aigit: Client::new(&place.root),
         place,
@@ -123,6 +126,12 @@ fn decide_in_place(
     let Some(locked) = session::enter(locked, &call.place, input, resolvers, at, false)? else {
         return Ok(Reply::Nothing);
     };
+    let Some((locked, freed)) =
+        session::settle_ended_tools(locked, &call.place, event, resolvers, at)?
+    else {
+        return Ok(Reply::Nothing);
+    };
+    call.freed = freed;
     call.aigit
         .set_agent(session::agent_env_for(&locked.state, event));
     let reply = dispatch_moment(call, locked, at, main_warnings);

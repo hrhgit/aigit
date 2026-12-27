@@ -2,7 +2,8 @@
 //! payload and owns the final write. The base owns session and delivery state.
 
 use crate::contract::{
-    CONTRACT_VERSION, HookEvent, HookInput, Host, Lineage, Reply, WakeCapabilities, WakeWitness,
+    CONTRACT_VERSION, HookEvent, HookInput, Host, Lineage, Moment, Reply, WakeCapabilities,
+    WakeWitness,
 };
 use crate::frame;
 use crate::wire::{Ack, Lookup};
@@ -16,6 +17,10 @@ struct Response {
     ok: bool,
     lookup: Option<Lookup>,
     previous: Option<String>,
+    #[serde(default)]
+    tool_ids: Vec<String>,
+    #[serde(default)]
+    since: u64,
     reply: Option<Reply>,
     ack: Option<bool>,
     confirmed: Option<bool>,
@@ -23,11 +28,31 @@ struct Response {
 }
 
 #[derive(Serialize)]
-struct Request {
+struct Request<'a> {
     #[serde(flatten)]
     facts: HookInput,
     wake: WakeCapabilities,
-    lookups: &'static [Lookup],
+    lookups: &'a [Lookup],
+}
+
+/// A child can need its parent and a main session its address. Either can
+/// also have calls whose end the host never reported.
+fn offered(host: &dyn Host, facts: &HookInput) -> Vec<Lookup> {
+    let event = &facts.event;
+    let mut lookups = Vec::new();
+    if event.subagent.is_some() && host.can_resolve_lineage() {
+        lookups.push(Lookup::Lineage);
+    } else if matches!(facts.wake_witness, WakeWitness::Deferred { .. }) {
+        lookups.push(Lookup::WakeAddress);
+    }
+    if matches!(
+        event.moment,
+        Moment::TurnStart | Moment::AfterTool | Moment::TurnEnd
+    ) && host.can_tell_ended_tools()
+    {
+        lookups.push(Lookup::EndedTools);
+    }
+    lookups
 }
 
 fn receive(input: &mut impl BufRead) -> Result<Response, String> {
@@ -53,24 +78,19 @@ pub fn exchange(
 ) -> Result<i32, String> {
     let mut facts = host.normalize(event);
     facts.event.host = id.into();
-    let lookups: &[Lookup] = if event.subagent.is_some() && host.can_resolve_lineage() {
-        &[Lookup::Lineage]
-    } else if matches!(facts.wake_witness, WakeWitness::Deferred { .. }) {
-        &[Lookup::WakeAddress]
-    } else {
-        &[]
-    };
+    let lookups = offered(host, &facts);
+    let mut unasked = lookups.clone();
     let request = Request {
         facts,
         wake: host.wake_capabilities(),
-        lookups,
+        lookups: &lookups,
     };
     frame::send(output, &request)?;
     let mut message = receive(input)?;
-    // A child can need its parent, a main session its address. Neither
-    // needs both. A second query in place of the reply is a protocol error.
-    if let Some(lookup) = message.lookup {
-        if !lookups.contains(&lookup)
+    // Asking for the same thing twice in place of the reply is a protocol error.
+    while let Some(lookup) = message.lookup {
+        let asked = unasked.iter().position(|offer| *offer == lookup);
+        if asked.map(|i| unasked.remove(i)).is_none()
             || message.reply.is_some()
             || message.ack.is_some()
             || message.confirmed.is_some()
@@ -89,6 +109,7 @@ pub fn exchange(
             Lookup::WakeAddress => {
                 json!(host.wake_address_with_prev(event, message.previous.as_deref()))
             }
+            Lookup::EndedTools => json!(host.ended_tools(event, &message.tool_ids, message.since)),
         };
         frame::send(
             output,

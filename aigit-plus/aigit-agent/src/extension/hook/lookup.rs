@@ -36,11 +36,11 @@ impl<'a> Resolvers<'a> {
         self.output_failed.get()
     }
 
-    fn ask(&self, lookup: Lookup, previous: Option<&str>) -> Result<Value, String> {
-        let mut query = json!({"version":CONTRACT_VERSION, "ok":true, "lookup":lookup});
-        if lookup == Lookup::WakeAddress {
-            query["previous"] = json!(previous);
-        }
+    /// `query` carries the arguments of this kind of lookup, if any.
+    fn ask(&self, lookup: Lookup, mut query: Value) -> Result<Value, String> {
+        query["version"] = json!(CONTRACT_VERSION);
+        query["ok"] = json!(true);
+        query["lookup"] = json!(lookup);
         self.io.write(query).map_err(|e| match e {
             ExchangeError::Report(why) => why,
             ExchangeError::StdoutFailed => {
@@ -70,7 +70,7 @@ impl HookResolvers for Resolvers<'_> {
     }
 
     fn try_resolve_lineage(&self) -> Result<Option<Lineage>, String> {
-        let result = self.ask(Lookup::Lineage, None)?;
+        let result = self.ask(Lookup::Lineage, json!({}))?;
         if result.is_null() {
             return Ok(None);
         }
@@ -86,13 +86,24 @@ impl HookResolvers for Resolvers<'_> {
         }
     }
 
+    fn can_tell_ended_tools(&self) -> bool {
+        self.offered.contains(&Lookup::EndedTools)
+    }
+
+    fn try_ended_tools(&self, ids: &[String], since: u64) -> Result<Vec<String>, String> {
+        let result = self.ask(Lookup::EndedTools, json!({"tool_ids":ids, "since":since}))?;
+        serde_json::from_value::<Option<Vec<String>>>(result)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| format!("ended_tools 查询需要调用号数组或 null：{e}"))
+    }
+
     fn needs_wake_resolve(&self, _previous: Option<&str>) -> bool {
         // Deferred witnesses without this capability are rejected before admission.
         true
     }
 
     fn try_resolve_wake_address(&self, previous: Option<&str>) -> Result<Option<String>, String> {
-        match self.ask(Lookup::WakeAddress, previous)? {
+        match self.ask(Lookup::WakeAddress, json!({"previous":previous}))? {
             Value::Null => Ok(None),
             Value::String(addr) if valid_id(&addr) => Ok(Some(addr)),
             _ => Err("wake_address 查询需要非空地址或 null".into()),
