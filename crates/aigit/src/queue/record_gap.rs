@@ -7,6 +7,16 @@ use aigit_core::platform::{LockContext, now, os_str_from_bytes, path_bytes};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// Reason of a directory that another command is using.
+const BUSY: &str = "command_busy";
+/// How long a due backfill waits for the directory.
+const BUSY_WAIT: Duration = Duration::from_secs(2);
+
+fn is_due_gap(old: &Observation, cutoff: i64) -> bool {
+    matches!(old.record, Record::Gap { .. }) && old.since.is_some_and(|first| first <= cutoff)
+}
 
 fn interval(center: &Center) -> i64 {
     i64::try_from(center.git.config_secs("aigit.recordAfter", 600).as_secs()).unwrap_or(i64::MAX)
@@ -108,7 +118,13 @@ fn process(center: &Center, mut dir: Directory, cutoff: i64) -> Result<()> {
         }
     };
     dir.dir = root.to_string_lossy().into_owned();
-    let mut wd = match WorkDir::try_open_readonly_at(center, root, gitdir) {
+    // Another runner bringing the directory up to main holds it only briefly;
+    // giving up would put the backfill off by a whole interval.
+    let wait = match &old {
+        Some(obs) if is_due_gap(obs, cutoff) => BUSY_WAIT,
+        _ => Duration::ZERO,
+    };
+    let mut wd = match WorkDir::try_open_readonly_at(center, root, gitdir, wait) {
         Ok(TryOpen::Free(wd)) => wd,
         Err(error) => return save_unknown(center, &dir, old.as_ref(), Record::failed(error)),
         _ => {
@@ -116,7 +132,7 @@ fn process(center: &Center, mut dir: Directory, cutoff: i64) -> Result<()> {
                 center,
                 &dir,
                 old.as_ref(),
-                Record::unknown("command_busy", "有命令正在使用工作目录"),
+                Record::unknown(BUSY, "有命令正在使用工作目录"),
             );
         }
     };
@@ -127,7 +143,15 @@ fn process(center: &Center, mut dir: Directory, cutoff: i64) -> Result<()> {
     {
         return center.cli.remove_record_dir(&dir);
     }
-    let old = center.cli.record_observation(&dir.id)?;
+    // A runner that finds the directory busy while we hold it saw us: its note
+    // is no check, and what was known before we took the directory still stands.
+    let old = match center.cli.record_observation(&dir.id)? {
+        Some(Observation {
+            record: Record::Unknown { reason, .. },
+            ..
+        }) if reason == BUSY => old,
+        latest => latest,
+    };
     if old.as_ref().is_some_and(|obs| obs.checked > cutoff) {
         return Ok(());
     }
@@ -151,11 +175,9 @@ fn process(center: &Center, mut dir: Directory, cutoff: i64) -> Result<()> {
         revision: 0,
     };
     if matches!(check.record, Record::Gap { .. })
-        && old.as_ref().is_some_and(|old| {
-            matches!(old.record, Record::Gap { .. })
-                && old.version == check.last_version
-                && old.since.is_some_and(|first| first <= cutoff)
-        })
+        && old
+            .as_ref()
+            .is_some_and(|old| is_due_gap(old, cutoff) && old.version == check.last_version)
     {
         match check.backfill(center, &mut wd) {
             Ok(true) => {

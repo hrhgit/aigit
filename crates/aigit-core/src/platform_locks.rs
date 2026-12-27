@@ -245,7 +245,7 @@ impl LockGuard {
     }
 
     /// Acquire up to `timeout`; fails fast with `nested`, returns `Ok(None)` on timeout.
-    pub(crate) fn take_timeout(path: &Path, timeout: Duration) -> Result<Option<Self>> {
+    pub fn take_timeout(path: &Path, timeout: Duration) -> Result<Option<Self>> {
         check_not_held(path)?;
         let file = lock_at(path)?;
         let Some(file) = platform::lock_timeout(file, timeout)? else {

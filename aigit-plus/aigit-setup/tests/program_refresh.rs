@@ -62,7 +62,11 @@ fn cross_dir_upgrade_refreshes_programs_checks_truthfully_and_connects_new_dir()
     assert_eq!(chk_before.code, 1, "{}", chk_before.out);
     assert_eq!(chk_before.json["ok"], false);
     assert_eq!(chk_before.json["dir_hook_registered"], false);
-    assert_eq!(chk_before.json["versions"]["consistent"], false);
+    assert_eq!(
+        chk_before.json["versions"]["consistent"], false,
+        "{}",
+        chk_before.out
+    );
     let agent_chk = chk_before.json["plugins"]
         .as_array()
         .unwrap()

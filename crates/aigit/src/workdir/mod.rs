@@ -70,6 +70,7 @@ use aigit_core::platform::{self, FileStamp, LockGuard, test_pause, usable_dir};
 use serde_json::json;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const LOCK: &str = "aigit-work.lock";
 
@@ -184,8 +185,9 @@ impl WorkDir {
         center: &Center,
         root: PathBuf,
         gitdir: PathBuf,
+        wait: Duration,
     ) -> Result<TryOpen> {
-        let Some(lock) = LockGuard::try_take(&gitdir.join(LOCK))? else {
+        let Some(lock) = LockGuard::take_timeout(&gitdir.join(LOCK), wait)? else {
             return Ok(TryOpen::CommandBusy);
         };
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
