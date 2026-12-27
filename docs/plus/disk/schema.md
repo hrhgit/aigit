@@ -19,7 +19,7 @@
 }
 ```
 
-- `why`：`"tag"`（顶上有 `CACHEDIR.TAG`）或 `"config"`（匹配 `aigit-disk.cache`）。
+- `why`：`"tag"`（顶上有 `CACHEDIR.TAG`）、`"config"`（匹配 `aigit-disk.cache`）或 `"declared"`（匹配 `.aigit/files/cache`）。
 - `pattern`：只在 `why == "config"` 时出现，给命中的配置写法。
 - `owner`：只在中心数据目录里的缓存上出现，给数据目录下的第一层目录名。
 - `written`：块内所有文件与目录（含根）修改时间的最大值（Unix 秒）。
@@ -32,6 +32,10 @@
   - `"link"`：缓存根是软链接，不动；
   - `"mount"`：块内挂着别的文件系统，不动；
   - `"worktree"`：块内包含本仓库的工作目录（等于缓存根或在其下方），不动；
+  - `"locked"`：缓存所在工作目录被 Git 锁定；
+  - `"changed"`：块在量完后有变化或无法复核；
+  - `"private"`：块里有私密文件，`private_example` 给出一个相对工作目录的路径；
+  - `"declaration_error"`：该工作目录的文件分类声明无法核对；
   - `"no_procs"`：当前系统读不出进程表。
 
 ## `aigit disk du --json`
@@ -84,7 +88,7 @@
 }
 ```
 
-锁被另一圈拿着时（退出码 0）：
+声明错误以工作目录为路径列在 `failed` 中，缓存保留。配置或仓库身份在处理中变化时，已处理项随 `busy: true` 一起返回。锁被另一圈拿着时（退出码 0）：
 
 ```json
 {"ok": true, "busy": true}
@@ -119,7 +123,7 @@
 ```
 
 - `dirs[]` 每个工作目录一条：`verdict` 为 `"prune"` / `"keep"` / `"failed"`；`pruned` 仅在真实删除成功时为 `true`（`-n` 预演为 `false`）；`message` 为给人看的一句话说明；按需附带 `written`、`pids`、`ignored`、`unproven`、`change`；`unproven` 是 `ignored` 里缺少安全依据的生成物，每项 `{"path","why"}`，`why` 为 `"unrecorded"` / `"changed"` / `"not_file"`（见 `rules.md` 的“生成物的依据”）。
-- `dirs[].reason` 固定词表：`null`（已删或 `-n` 可删）、`"main"`、`"locked"`、`"worktree"`（含嵌套工作目录或 `.git` 指向不符）、`"open_change"`、`"held"`、`"open"`、`"cwd"`、`"dirty"`（含暂存未提交、进行中 git 操作及 `--skip-worktree`/`--assume-unchanged` 本地改写）、`"not_in_trunk"`、`"link"`（含工作目录根或缓存根为软链接）、`"mount"`、`"other_ignored"`、`"generated_unproven"`（挡住的全是缺依据的生成物，含 `-n` 遇上次中断未恢复暂存）、`"recent"`、`"remove_failed"`。`notes` 另在中断恢复有无法安全放回的暂存文件时给出 `disk/preserved/` 下的找回路径。
+- `dirs[].reason` 固定词表：`null`（已删或 `-n` 可删）、`"main"`、`"locked"`、`"worktree"`（含嵌套工作目录或 `.git` 指向不符）、`"open_change"`、`"held"`、`"open"`、`"cwd"`、`"dirty"`（含暂存未提交、进行中 git 操作及 `--skip-worktree`/`--assume-unchanged` 本地改写）、`"not_in_trunk"`、`"link"`（含工作目录根或缓存根为软链接）、`"mount"`、`"other_ignored"`、`"private"`（示例在 `ignored`）、`"changed"`（无法核对缓存内的文件）、`"declaration_error"`、`"generated_unproven"`（挡住的全是缺依据的生成物，含 `-n` 遇上次中断未恢复暂存）、`"recent"`、`"remove_failed"`。`notes` 另在中断恢复有无法安全放回的暂存文件时给出 `disk/preserved/` 下的找回路径。
 - 常见错误码：`usage`（`--expire` 非法）、`config`（配置非法）、`no_dir`（指定目录不是本仓库工作目录）、`unsupported`（问不出进程的系统运行 `--expire now`）。
 
 ## `aigit disk status --json`
@@ -134,7 +138,7 @@
   "caches": {"count": 2, "bytes": 32768},
   "free": [{"path": "/abs", "total": 0, "free": 0, "tight": false}],
   "alarms": [
-    {"kind": "low_space", "text": "…", "since": 1796915000},
+    {"kind": "low_space", "text": "…", "since": 1796915000, "triggers": ["max_size"]},
     {"kind": "clean_failed", "dir": "/abs/wt", "text": "…", "since": 1796914000}
   ],
   "held": []
@@ -143,6 +147,7 @@
 
 - 还没跑过一圈时 `last` 与 `caches` 为 `null`；`free` 退回查询仓库公共目录所在文件系统。
 - `alarms[].text` 不带插件名（`aigit status` 转述时自动冠上 `aigit-disk：`）。`clean_failed` 对应缓存位于工作目录时带 `dir`，位于中心数据目录或整圈失败的那条不带 `dir`。
+- `low_space.triggers` 列出仍触发警报的条件，`min_free` 表示磁盘可用空间低于线，`max_size` 表示缓存合计超额。正文按条件给出当前磁盘余量、缓存超额与上一圈占用观察的相对时间。
 - `held` 固定为空数组 `[]`。
 
 ## 状态文件 `<数据目录>/disk/state.json`
@@ -155,3 +160,9 @@
 - `filesystems`：缓存及仓库涉及的各文件系统代表路径列表（`[{"path": "…"}]`），供 `on-event` 与 `status` 现问剩余空间；
 - `failures`：按路径记录的连续删除失败计数（`count`、`error`、`since`、可选 `dir`），连着 3 圈失败出 `clean_failed`，删成或不再算缓存时清除；
 - `round_failure`（可选，正常跑完时不写出）：自动整圈连续失败记录（`count`、`error`、`since`、`time`），连着 3 圈失败出不带 `dir` 的 `clean_failed`，下一圈跑成后清除。
+
+## 清理日志与事件标记
+
+`disk/sweep.log` 每次实跑 `clean` 或 `sweep` 追加一行 JSON。字段有 `time`（Unix 秒）、`trigger`（`clean`、`clean_now`、`sweep`、`event` 或 `pending`）、`status`、`cleaned`、`freed`（字节）、`kept`（按原因计数）、`failed`、`errors`（最多五条样例）和 `elapsed_ms`。后台进程的诊断输出仍写在同一文件。沿用公共日志截断，超过 1 MiB 时按整行保留末尾至多 512 KiB。
+
+`disk/pending` 是合并后的待扫标记，在持锁的自动清理开始取样前删除。它不记录事件内容。

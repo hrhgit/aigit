@@ -49,6 +49,11 @@ fn assert_busy_without_failure(out: &Out, lab: &Lab) {
     }
 }
 
+fn assert_kept(out: &Out, reason: &str) {
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    assert_eq!(out.json["kept"][0]["reason"], reason, "{}", out.out);
+}
+
 #[test]
 fn competing_clean_wins_and_old_plan_cannot_overwrite_or_clean_again() {
     let lab = Lab::new("sweep-race");
@@ -112,7 +117,8 @@ fn shrink_in_another_worktree_does_not_override_idle() {
     let old = paused(&lab, &args, || {
         fs::write(large.join("debug/artifact.bin"), b"x").unwrap();
     });
-    assert_busy_without_failure(&old, &lab);
+    assert_eq!(old.json["tight"], false, "{}", old.out);
+    assert!(old.json["cleaned"].as_array().unwrap().is_empty());
     assert!(recent.exists());
     let retry = lab.disk(&args);
     assert_eq!(retry.json["tight"], false);
@@ -136,7 +142,7 @@ fn same_size_replacement_is_preserved() {
         fs::rename(new, &file).unwrap();
         parent.set_modified(before).unwrap();
     });
-    assert_busy_without_failure(&old, &lab);
+    assert_kept(&old, "changed");
     assert_eq!(fs::read(file).unwrap(), vec![b'p'; 4096]);
 }
 
@@ -151,7 +157,7 @@ fn same_cache_under_a_replaced_parent_is_preserved() {
         fs::create_dir(&owner).unwrap();
         fs::rename(moved.join("target"), &cache).unwrap();
     });
-    assert_busy_without_failure(&old, &lab);
+    assert_kept(&old, "changed");
     assert!(cache.join("debug/artifact.bin").is_file());
 }
 
@@ -162,7 +168,7 @@ fn tracked_file_in_old_cache_blocks_deletion() {
     let old = paused(&lab, &["clean", "--json"], || {
         lab.git(&lab.repo(), &["add", "-f", "target/debug/artifact.bin"]);
     });
-    assert_busy_without_failure(&old, &lab);
+    assert_kept(&old, "changed");
     assert!(cache.join("debug/artifact.bin").is_file());
 }
 
@@ -221,7 +227,7 @@ fn swapped_owner_cannot_move_cleanup_outside_center() {
         fs::rename(&owner, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &owner).unwrap();
     });
-    assert_busy_without_failure(&old, &lab);
+    assert_kept(&old, "changed");
     assert!(moved.join("target/debug/artifact.bin").is_file());
 }
 
@@ -241,10 +247,12 @@ fn lock_contention_returns_busy_without_state_or_deletion() {
 }
 
 #[test]
-fn changed_cache_at_locked_size_barrier_returns_busy() {
+fn shrink_at_locked_size_barrier_preserves_idle() {
     let lab = Lab::new("sweep-size-barrier");
-    // 让目标工作树缓存按 idle 规则可清，避免依赖进程表里的紧空间判断。
-    lab.config_set("aigit-disk.idle", "200");
+    if !platform::supports_process_table() {
+        return;
+    }
+    lab.config_set("aigit-disk.idle", "10800");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "128k");
     let wt = lab.connect("worker");
@@ -255,18 +263,127 @@ fn changed_cache_at_locked_size_barrier_returns_busy() {
         fs::write(large.join("debug/artifact.bin"), b"x").unwrap();
     })
     .0;
-    assert_busy_without_failure(&out, &lab);
+    assert_eq!(out.json["tight"], false, "{}", out.out);
+    assert!(out.json["cleaned"].as_array().unwrap().is_empty());
     assert!(recent.exists());
 }
 
 #[test]
-fn worktree_locked_after_scan_returns_busy() {
+fn worktree_locked_after_scan_is_kept() {
     let lab = Lab::new("sweep-worktree-locked");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
     let out = paused(&lab, &["clean", "--json"], || {
         lab.git(&lab.repo(), &["worktree", "lock", wt.to_str().unwrap()]);
     });
-    assert_busy_without_failure(&out, &lab);
+    assert_kept(&out, "locked");
     assert!(cache.join("debug/artifact.bin").is_file());
+}
+
+#[test]
+fn prelocked_worktree_does_not_block_other_caches_under_budget_pressure() {
+    if !platform::supports_process_table() {
+        return;
+    }
+    let lab = Lab::new("prelocked");
+    lab.config_set("aigit-disk.idle", "10800");
+    lab.config_set("aigit-disk.minFree", "0%");
+    lab.config_set("aigit-disk.maxSize", "1k");
+    let worker = lab.connect("locked");
+    let locked = make_tagged_cache(&worker, "target", 300, 4096);
+    lab.git(&lab.repo(), &["worktree", "lock", worker.to_str().unwrap()]);
+    let other = lab.connect("other");
+    for path in [&lab.repo(), &other] {
+        make_tagged_cache(path, "target", 0, 4096);
+    }
+    let out = lab.disk(&["clean", "--json"]);
+    assert_kept(&out, "locked");
+    assert_eq!(
+        out.json["cleaned"].as_array().unwrap().len(),
+        2,
+        "{}",
+        out.out
+    );
+    assert!(locked.exists());
+}
+
+#[test]
+fn one_changed_cache_does_not_interrupt_or_multiply_other_reviews() {
+    if !platform::supports_process_table() {
+        return;
+    }
+    for count in [4, 8] {
+        let lab = Lab::new("review-count");
+        lab.config_set("aigit-disk.idle", "10800");
+        lab.config_set("aigit-disk.minFree", "0%");
+        lab.config_set("aigit-disk.maxSize", "1k");
+        let owner = lab.data_dir().join("builds");
+        let changed = make_tagged_cache(&owner, "changing", 300, 8192);
+        for n in 1..count {
+            make_tagged_cache(&owner, &format!("cache-{n}"), 100, 4096);
+        }
+
+        let trace = lab.root.join("trace");
+        fs::create_dir(&trace).unwrap();
+        let gate = lab.root.join("gate");
+        let spec = format!("before_size_verify:{}", gate.display());
+        let out = std::thread::scope(|scope| {
+            let child = scope.spawn(|| {
+                lab.exec(
+                    DISK,
+                    &lab.repo(),
+                    &["clean", "--json"],
+                    &[
+                        ("AIGIT_EXE", lab.aigit.to_str().unwrap()),
+                        ("AIGIT_DISK_TEST_PAUSE", &spec),
+                        ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+                    ],
+                    None,
+                )
+            });
+            wait_for_ok("到达预算复核", || {
+                gate.join("reached").exists().then_some(()).ok_or("未到达")
+            });
+            let artifact = changed.join("debug/artifact.bin");
+            fs::write(&artifact, vec![b'x'; 16384]).unwrap();
+            fs::write(gate.join("go"), b"1").unwrap();
+            // Keep writing as the other candidates are reviewed; only this block may change.
+            while !child.is_finished() {
+                fs::write(&artifact, vec![b'y'; 16384]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            child.join().unwrap()
+        });
+        assert_kept(&out, "changed");
+        assert_eq!(
+            out.json["cleaned"].as_array().unwrap().len(),
+            count - 1,
+            "{}",
+            out.out
+        );
+        assert!(changed.exists());
+        let review_count = common::collect_git_trace(&trace)
+            .into_iter()
+            .filter(|command| command == "worktree")
+            .count();
+        // One discovery and at most one Git worktree listing per candidate.
+        assert!(
+            (count..=count + 1).contains(&review_count),
+            "{count} caches, {review_count} listings"
+        );
+    }
+}
+
+#[test]
+fn config_changed_during_review_stops_the_whole_round() {
+    let lab = Lab::new("config-changed");
+    let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
+    let other = make_tagged_cache(&lab.repo(), "build", 10_000, 4096);
+    let out = paused_with(&lab, &["clean", "--json"], "after_review_verify", || {
+        lab.config_set("aigit-disk.idle", "40000");
+    })
+    .0;
+    assert_busy_without_failure(&out, &lab);
+    assert!(cache.exists());
+    assert!(other.exists());
 }

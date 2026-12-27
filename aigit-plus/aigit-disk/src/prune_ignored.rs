@@ -2,9 +2,12 @@
 
 use crate::Result;
 use crate::config::Config;
+use crate::find::CacheProtection;
 use crate::find::{self, WorktreeScan};
 use crate::generated;
-use crate::inuse::{REASON_LINK, REASON_MOUNT, REASON_WORKTREE};
+use crate::inuse::{
+    REASON_CHANGED, REASON_DECLARATION, REASON_LINK, REASON_MOUNT, REASON_PRIVATE, REASON_WORKTREE,
+};
 use crate::measure;
 use crate::owned::{self, GeneratedJudgement};
 use crate::prune_report::{
@@ -36,8 +39,34 @@ pub fn check_ignored_and_caches(
             "工作目录已不存在",
         )));
     };
+    if let Some(error) = &scan.declaration_error {
+        return Ok(Err(PruneDirEntry::keep(
+            dir_str,
+            branch.clone(),
+            REASON_DECLARATION,
+            error,
+        )));
+    }
     for c in &mut scan.caches {
+        if let Some(CacheProtection::Private(path)) = &c.protection {
+            let mut entry = PruneDirEntry::keep(
+                dir_str,
+                branch.clone(),
+                REASON_PRIVATE,
+                format!("缓存含声明为私密的文件（例如 {path}）"),
+            );
+            entry.ignored.push(path.clone());
+            return Ok(Err(entry));
+        }
         c.has_worktree = find::cache_contains_worktree(&c.path, all_wt_norms);
+        if c.protection == Some(CacheProtection::Changed) {
+            return Ok(Err(PruneDirEntry::keep(
+                dir_str,
+                branch.clone(),
+                REASON_CHANGED,
+                format!("无法核对 {} 内的私密文件", c.path.display()),
+            )));
+        }
         if c.is_symlink {
             return Ok(Err(PruneDirEntry::keep(
                 dir_str,

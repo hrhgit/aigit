@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::space::{self, FsSnapshot};
-use crate::state::{self, CLEAN_FAILED_THRESHOLD, State};
+use crate::state::{self, CLEAN_FAILED_THRESHOLD, LastRun, State};
 use crate::{Repo, Result, format_age, format_bytes, now};
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
@@ -92,11 +92,25 @@ fn compute_alarms(cfg: &Config, st: Option<&State>, free: &[FsSnapshot]) -> Vec<
         let tight_fs = free.iter().find(|f| f.tight);
         let over_max = cfg.max_size.filter(|&limit| st.caches.bytes > limit);
         if tight_fs.is_some() || over_max.is_some() {
-            let text = format_low_space_text(cfg, st, tight_fs, over_max);
+            let mut triggers = Vec::new();
+            if tight_fs.is_some() {
+                triggers.push("min_free");
+            }
+            if over_max.is_some() {
+                triggers.push("max_size");
+            }
+            let text = format_low_space_text(
+                cfg,
+                st.caches.bytes,
+                last,
+                tight_fs.or_else(|| free.first()),
+                over_max,
+            );
             alarms.push(json!({
                 "kind": "low_space",
                 "text": text,
                 "since": last.time,
+                "triggers": triggers,
             }));
         }
     }
@@ -130,30 +144,35 @@ fn compute_alarms(cfg: &Config, st: Option<&State>, free: &[FsSnapshot]) -> Vec<
 
 fn format_low_space_text(
     cfg: &Config,
-    st: &State,
-    tight_fs: Option<&FsSnapshot>,
+    cache_bytes: u64,
+    last: &LastRun,
+    disk: Option<&FsSnapshot>,
     over_max: Option<u64>,
 ) -> String {
     let mut parts = Vec::new();
-    if let Some(fs) = tight_fs {
+    if let Some(limit) = over_max {
         parts.push(format!(
-            "磁盘剩余 {}，低于阈值 {}（{}）",
+            "缓存合计 {}，超过上限 {}（上限 {}）",
+            format_bytes(cache_bytes),
+            format_bytes(cache_bytes - limit),
+            format_bytes(limit),
+        ));
+    }
+    match disk {
+        Some(fs) if fs.tight => parts.push(format!(
+            "磁盘空间不足，剩余 {}，低于阈值 {}（{}）",
             format_bytes(fs.free),
             cfg.min_free.describe(fs.total),
             fs.path.display()
-        ));
+        )),
+        Some(fs) => parts.push(format!(
+            "磁盘剩余 {}（{}）",
+            format_bytes(fs.free),
+            fs.path.display()
+        )),
+        None => parts.push("磁盘剩余空间未知".into()),
     }
-    if let Some(limit) = over_max {
-        parts.push(format!(
-            "缓存合计 {}，超过上限 {}",
-            format_bytes(st.caches.bytes),
-            format_bytes(limit)
-        ));
-    }
-    let head = format!("空间不足且无可清理的缓存：{}", parts.join("；"));
-    let Some(last) = &st.last else {
-        return head;
-    };
+    let head = format!("{}；上一圈无可清理的缓存", parts.join("；"));
     if last.top_kept.is_empty() {
         return head;
     }
@@ -163,7 +182,11 @@ fn format_low_space_text(
         .take(3)
         .map(|k| format!("{}（{}，{}）", k.path, format_bytes(k.bytes), k.reason))
         .collect();
-    format!("{head}；最大几块：{}", top.join("；"))
+    format!(
+        "{head}；{}看到的最大几块：{}",
+        format_age(now(), last.time),
+        top.join("；")
+    )
 }
 
 /// 渲染给人看的 `status` 文字版。

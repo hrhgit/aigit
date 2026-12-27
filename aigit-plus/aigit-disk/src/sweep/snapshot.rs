@@ -118,11 +118,6 @@ impl WorktreeGuard {
             ) {
                 return None;
             }
-            if !fs::symlink_metadata(dirs.git_dir.join("locked"))
-                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-            {
-                return None;
-            }
             Some(platform::file_stamp(&dirs.git_dir.join("gitdir"))?)
         } else {
             None
@@ -135,6 +130,12 @@ impl WorktreeGuard {
             gitdir_stamp,
             check_unlocked: is_linked,
         })))
+    }
+
+    fn locked(&self) -> bool {
+        matches!(self, Self::GitFile(g) if g.check_unlocked
+            && !fs::symlink_metadata(g.admin_path.join("locked"))
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound))
     }
 
     fn matches_now(&self) -> bool {
@@ -265,6 +266,20 @@ impl Sample {
         candidate_scope_root(&self.measured.candidate, repo)
     }
 
+    pub fn remeasure_bytes(&self, repo: &Repo) -> u64 {
+        let c = &self.measured.candidate;
+        if !self
+            .scope_root(repo)
+            .is_some_and(|root| capture_path_chain(&c.path, root).is_some())
+        {
+            return 0;
+        }
+        let mut complete = true;
+        let bytes = measure::measure_observed(c.clone(), |_, meta| complete &= meta.is_some())
+            .map_or(0, |m| m.bytes);
+        if complete { bytes } else { 0 }
+    }
+
     pub fn worktree_guard_ok(&self, repo: &Repo) -> bool {
         match &self.measured.candidate.scope {
             CacheScope::Worktree(_) => self
@@ -276,6 +291,10 @@ impl Sample {
                     && fs::symlink_metadata(&repo.common_dir).is_ok_and(|m| m.file_type().is_dir())
             }
         }
+    }
+
+    pub fn locked_now(&self) -> bool {
+        self.wt_guard.as_ref().is_some_and(WorktreeGuard::locked)
     }
 
     pub fn same_root(&self, repo: &Repo) -> bool {
@@ -297,23 +316,31 @@ impl Sample {
 #[derive(Default)]
 pub(super) struct Review {
     config: Option<git::ConfigWatch<Config>>,
+    pub common_id: Option<FileIdentity>,
 }
 
 impl Review {
     pub fn check_config(&mut self, repo: &Repo, cfg: &Config) -> Result<()> {
+        if self.common_id.is_none() || platform::file_identity(&repo.common_dir) != self.common_id {
+            return round_changed(&repo.common_dir);
+        }
         let watch = self
             .config
             .get_or_insert_with(|| git::ConfigWatch::new(&repo.common_dir));
         let current_cfg = watch
             .get_or_load(|| Config::load(repo))
-            .map_err(|_| changed::<()>(&repo.common_dir).unwrap_err())?;
+            .map_err(|_| round_changed::<()>(&repo.common_dir).unwrap_err())?;
         if current_cfg != cfg {
-            return changed(&repo.common_dir);
+            return round_changed(&repo.common_dir);
         }
         Ok(())
     }
 
-    pub fn verify(&mut self, repo: &Repo, cfg: &Config, sample: &Sample) -> Result<()> {
+    pub fn verify(&mut self, repo: &Repo, cfg: &Config, sample: &mut Sample) -> Result<()> {
+        self.check_config(repo, cfg)?;
+        if sample.locked_now() {
+            return err(crate::inuse::REASON_LOCKED, "工作目录被 Git 锁定");
+        }
         let c = &sample.measured.candidate;
         if c.is_symlink {
             return Ok(()); // 永不删除，也不贡献字节数。
@@ -321,18 +348,20 @@ impl Review {
         if !sample.same_root(repo) || sample.tree.is_none() {
             return changed(&c.path);
         }
-        self.check_config(repo, cfg)?;
         let worktrees = repo
             .worktrees()
-            .map_err(|_| changed::<()>(&c.path).unwrap_err())?;
+            .map_err(|_| round_changed::<()>(&repo.common_dir).unwrap_err())?;
         let roots: Vec<_> = worktrees
             .iter()
             .map(|wt| fsutil::normalize_path(&wt.path))
             .collect();
         if let Some(path) = c.scope.worktree() {
-            let Some(wt) = worktrees.iter().find(|wt| wt.path == path && !wt.locked) else {
+            let Some(wt) = worktrees.iter().find(|wt| wt.path == path) else {
                 return changed(path);
             };
+            if wt.locked {
+                return err(crate::inuse::REASON_LOCKED, "工作目录被 Git 锁定");
+            }
             let dirs =
                 git::discover_dirs(path, false).map_err(|_| changed::<()>(path).unwrap_err())?;
             if dirs.common_dir != repo.common_dir
@@ -346,16 +375,26 @@ impl Review {
             {
                 return changed(path);
             }
-            let Some(scan) =
-                find::scan_worktree(wt, cfg).map_err(|_| changed::<()>(&c.path).unwrap_err())?
+            let Some(scan) = find::scan_worktree_for(wt, cfg, Some(&c.path))
+                .map_err(|_| changed::<()>(&c.path).unwrap_err())?
             else {
                 return changed(&c.path);
             };
-            if !scan
+            if let Some(error) = scan.declaration_error {
+                return err(crate::inuse::REASON_DECLARATION, error);
+            }
+            let Some(current) = scan
                 .caches
-                .iter()
-                .any(|item| item.path == c.path && item.why == c.why && !item.is_symlink)
-            {
+                .into_iter()
+                .find(|item| item.path == c.path && !item.is_symlink)
+            else {
+                return changed(&c.path);
+            };
+            if let Some(reason) = crate::inuse::protection_reason(&current) {
+                sample.measured.candidate.protection = current.protection;
+                return err(reason, crate::inuse::describe_reason(Some(reason), &[]));
+            }
+            if current.why != c.why {
                 return changed(&c.path);
             }
         }
@@ -372,5 +411,12 @@ pub(super) fn changed<T>(path: &Path) -> Result<T> {
     err(
         "changed",
         format!("{} 在扫描后有变化或无法核实，请重新清理", path.display()),
+    )
+}
+
+fn round_changed<T>(path: &Path) -> Result<T> {
+    err(
+        "round_changed",
+        format!("仓库配置或身份已变化：{}", path.display()),
     )
 }

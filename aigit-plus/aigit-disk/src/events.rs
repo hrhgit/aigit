@@ -91,20 +91,13 @@ pub fn handle(repo: &Repo, input: &[u8]) -> Result<()> {
         return Ok(());
     }
 
-    // 另一圈正拿着锁就不必多起一次子进程。
-    if fsutil::probe_lock_busy(&repo.lock_path()).unwrap_or(false) {
-        return Ok(());
+    if fsutil::probe_lock_busy(&repo.lock_path())? {
+        crate::pending::mark(repo)?;
+        if fsutil::probe_lock_busy(&repo.lock_path())? {
+            return Ok(());
+        }
     }
-
-    let exe = std::env::current_exe()?;
-    platform::spawn_detached(
-        &exe,
-        &["sweep"],
-        &repo.common_dir,
-        &repo.sweep_log_path(),
-        &[],
-    )?;
-    Ok(())
+    crate::pending::spawn(repo, "event")
 }
 
 #[cfg(test)]

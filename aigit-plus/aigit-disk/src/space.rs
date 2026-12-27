@@ -91,6 +91,10 @@ impl SpaceTracker {
         if cfg.max_size.is_some_and(|limit| total_cache_bytes > limit) {
             return true;
         }
+        self.is_filesystem_tight(cache_path, cfg)
+    }
+
+    pub fn is_filesystem_tight(&mut self, cache_path: &Path, cfg: &Config) -> bool {
         self.query_space(cache_path)
             .is_some_and(|sp| cfg.min_free.is_tight(sp.total, sp.free))
     }

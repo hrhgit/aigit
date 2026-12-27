@@ -1,6 +1,8 @@
 //! 一圈清理的核心循环：供 `sweep`（自动）、`clean`（手动）、`clean -n`（预演）和 `du` 共用。
 
 mod checks;
+mod item;
+mod log;
 mod snapshot;
 mod state_io;
 
@@ -8,9 +10,10 @@ use self::checks::LiveChecks;
 use self::snapshot::Sample;
 use self::state_io::{probe_state_stamp, save_state};
 use crate::config::Config;
-use crate::find::{CacheWhy, DiscoverResult, discover_all};
+use crate::find::{DiscoverResult, discover_all};
 use crate::inuse::{self, Verdict};
 use crate::measure::MeasuredCache;
+use crate::pending;
 use crate::remove::{self, DiskWorkspace};
 pub use crate::report::{CacheReport, CleanedItem, FailedItem, SweepOutcome, SweepReport};
 use crate::space::SpaceTracker;
@@ -20,6 +23,7 @@ use aigit_plugin_kit::fsutil::{self, DirMap};
 use aigit_plugin_kit::platform::{self, ProcessTable};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// 一圈清理的选项。
 #[derive(Debug, Clone, Default)]
@@ -96,6 +100,7 @@ fn validate_filter_dirs(discover: &DiscoverResult, raw_dirs: &[PathBuf]) -> Resu
 
 pub(super) struct SweepAcc {
     pub total_cache_bytes: u64,
+    refreshed_sizes: Option<std::collections::HashMap<PathBuf, u64>>,
     pub cleaned: Vec<CleanedItem>,
     pub cleaned_paths: HashSet<String>,
     pub kept: Vec<CacheReport>,
@@ -104,19 +109,28 @@ pub(super) struct SweepAcc {
     pub freed: u64,
 }
 
+impl SweepAcc {
+    fn record_declaration_error(&mut self, dir: &std::path::Path, error: &str) {
+        let path = dir.to_string_lossy();
+        if !self.failed.iter().any(|failure| failure.path == path) {
+            self.failed.push(FailedItem {
+                path: path.into_owned(),
+                error: error.into(),
+            });
+        }
+    }
+}
+
 struct Plan {
+    common_id: Option<platform::FileIdentity>,
     cfg: Config,
     discover: DiscoverResult,
     filter_dirs: Vec<PathBuf>,
     samples: Vec<Sample>,
 }
 
-enum ItemStep {
-    Continue,
-    Changed,
-}
-
 fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
+    let common_id = platform::file_identity(&repo.common_dir);
     let cfg = Config::load(repo)?;
     let discover = discover_all(repo, &cfg)?;
     let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
@@ -134,6 +148,7 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
             .then_with(|| a.measured.candidate.path.cmp(&b.measured.candidate.path))
     });
     Ok(Plan {
+        common_id,
         cfg,
         discover,
         filter_dirs,
@@ -161,232 +176,6 @@ fn register_all_filesystems(
     tracker
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_single(
-    repo: &Repo,
-    cfg: &Config,
-    opts: &SweepOptions,
-    m: &MeasuredCache,
-    total_cache_bytes: u64,
-    tracker: &mut SpaceTracker,
-    checks: &mut LiveChecks,
-    force_fresh: bool,
-    request_permission: bool,
-) -> Result<Verdict> {
-    let allow_no_procs = opts.manual && !opts.now_mode;
-    let held = match m.candidate.scope.worktree() {
-        Some(wt) => checks.held_for(wt, force_fresh)?,
-        None => false,
-    };
-    let tight_or_now =
-        opts.now_mode || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
-    if m.candidate.is_symlink || m.has_mount || m.candidate.has_worktree || held {
-        return Ok(inuse::decide(
-            m,
-            None,
-            &HashSet::new(),
-            held,
-            tight_or_now,
-            allow_no_procs,
-            cfg.idle,
-            now(),
-        ));
-    }
-    let now_secs = now();
-    let idle_i64 = i64::try_from(cfg.idle).unwrap_or(i64::MAX);
-    if !tight_or_now && now_secs.saturating_sub(m.written) < idle_i64 {
-        return Ok(Verdict::Keep {
-            reason: inuse::REASON_RECENT,
-            pids: Vec::new(),
-        });
-    }
-    if opts.now_mode && !force_fresh && !opts.dry_run {
-        // A real `--now` clean performs its process check immediately before
-        // removal. Deferring the query avoids asking for access when planning
-        // later rejects the candidate and avoids two prompts for one item.
-        return Ok(Verdict::Clean);
-    }
-    let (procs, ignored) =
-        checks.ensure_procs(repo, force_fresh, opts.now_mode && request_permission)?;
-    Ok(inuse::decide(
-        m,
-        procs,
-        ignored,
-        held,
-        tight_or_now,
-        allow_no_procs,
-        cfg.idle,
-        now_secs,
-    ))
-}
-
-fn map_verify_res(res: Result<()>) -> Result<ItemStep> {
-    match res {
-        Ok(()) => Ok(ItemStep::Continue),
-        Err(e) if e.is_code("changed") => Ok(ItemStep::Changed),
-        Err(e) => Err(e),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_before_delete(
-    repo: &Repo,
-    cfg: &Config,
-    sample: &Sample,
-    verified_total: bool,
-    all_samples: &[Sample],
-    checks: &mut LiveChecks,
-    acc: &SweepAcc,
-) -> Result<ItemStep> {
-    if verified_total {
-        crate::testhook::pause("before_size_verify");
-        for current in all_samples {
-            let cur_str = current.measured.candidate.path.to_string_lossy();
-            if !acc.cleaned_paths.contains(cur_str.as_ref())
-                && matches!(
-                    map_verify_res(checks.review.verify(repo, cfg, current))?,
-                    ItemStep::Changed
-                )
-            {
-                return Ok(ItemStep::Changed);
-            }
-        }
-    }
-    map_verify_res(checks.review.verify(repo, cfg, sample))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_one(
-    repo: &Repo,
-    cfg: &Config,
-    opts: &SweepOptions,
-    filter_dirs: &[PathBuf],
-    sample: Sample,
-    verified_total: bool,
-    all_samples: &[Sample],
-    disk: Option<&DiskWorkspace>,
-    tracker: &mut SpaceTracker,
-    checks: &mut LiveChecks,
-    acc: &mut SweepAcc,
-) -> Result<ItemStep> {
-    let m = &sample.measured;
-    let in_scope = filter_dirs.is_empty()
-        || m.candidate
-            .scope
-            .worktree()
-            .is_some_and(|wt| filter_dirs.iter().any(|f| fsutil::same_dir(wt, f)));
-    let verdict = evaluate_single(
-        repo,
-        cfg,
-        opts,
-        m,
-        acc.total_cache_bytes,
-        tracker,
-        checks,
-        false,
-        in_scope,
-    )?;
-    if !in_scope || !verdict.is_clean() {
-        acc.kept.push(CacheReport::from_measured(m, &verdict));
-        return Ok(ItemStep::Continue);
-    }
-
-    let path_str = m.candidate.path.to_string_lossy().into_owned();
-    if opts.dry_run {
-        acc.cleaned.push(CleanedItem {
-            path: path_str,
-            bytes: m.bytes,
-        });
-        acc.freed = acc.freed.saturating_add(m.bytes);
-        acc.total_cache_bytes = acc.total_cache_bytes.saturating_sub(m.bytes);
-        tracker.record_freed(&m.candidate.path, m.bytes);
-        return Ok(ItemStep::Continue);
-    }
-
-    let disk = disk.expect("non-dry-run sweep holds disk workspace");
-    if matches!(
-        verify_before_delete(repo, cfg, &sample, verified_total, all_samples, checks, acc)?,
-        ItemStep::Changed
-    ) {
-        return Ok(ItemStep::Changed);
-    }
-    crate::testhook::pause("after_review_verify");
-    if !sample.same_root(repo) {
-        return Ok(ItemStep::Changed);
-    }
-    checks.invalidate();
-    let fresh_verdict = evaluate_single(
-        repo,
-        cfg,
-        opts,
-        m,
-        acc.total_cache_bytes,
-        tracker,
-        checks,
-        true,
-        true,
-    )?;
-    if !fresh_verdict.is_clean() {
-        acc.kept.push(CacheReport::from_measured(m, &fresh_verdict));
-        return Ok(ItemStep::Continue);
-    }
-    if !sample.same_root(repo) {
-        return Ok(ItemStep::Changed);
-    }
-    let Some(scope_root) = sample.scope_root(repo) else {
-        return Ok(ItemStep::Changed);
-    };
-    let rm_res = remove::remove_cache_in_scope(
-        disk.state_dir(),
-        &m.candidate.path,
-        Some(scope_root),
-        m.candidate.why == CacheWhy::Tag,
-    );
-    apply_remove_result(rm_res, m, path_str, tracker, checks, acc)
-}
-
-fn apply_remove_result(
-    rm_res: std::result::Result<remove::RemoveMethod, remove::RemoveError>,
-    m: &MeasuredCache,
-    path_str: String,
-    tracker: &mut SpaceTracker,
-    checks: &mut LiveChecks,
-    acc: &mut SweepAcc,
-) -> Result<ItemStep> {
-    match rm_res {
-        Ok(remove::RemoveMethod::Changed) => return Ok(ItemStep::Changed),
-        Ok(_) => {
-            acc.cleaned_paths.insert(path_str.clone());
-            acc.cleaned.push(CleanedItem {
-                path: path_str,
-                bytes: m.bytes,
-            });
-            acc.freed = acc.freed.saturating_add(m.bytes);
-            acc.total_cache_bytes = acc.total_cache_bytes.saturating_sub(m.bytes);
-            tracker.record_freed(&m.candidate.path, m.bytes);
-            checks.invalidate();
-            if acc.cleaned.len() == 1 {
-                crate::testhook::pause("after_one_cleaned");
-            }
-        }
-        Err(e @ remove::RemoveError::UnsafePath(_)) => return Err(remove::map_error(e)),
-        Err(remove::RemoveError::Io(e)) => {
-            let err_msg = e.to_string();
-            let dir = m
-                .candidate
-                .scope
-                .worktree()
-                .map(|p| p.to_string_lossy().into_owned());
-            acc.failed.push(FailedItem {
-                path: path_str.clone(),
-                error: err_msg.clone(),
-            });
-            acc.failed_records.push((path_str, err_msg, dir, m.bytes));
-        }
-    }
-    Ok(ItemStep::Continue)
-}
-
 /// 执行一圈清理（自动 `sweep`、手动 `clean` 或 `clean -n`）。
 pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
     let process_probe = platform::probe_process_table();
@@ -403,29 +192,106 @@ pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         }
     }
 
-    let started_at = now();
     if opts.dry_run {
-        return execute(repo, opts, prepare(repo, opts)?, None, started_at);
+        return execute(repo, opts, prepare(repo, opts)?, None, now());
     }
+    if opts.manual {
+        return run_manual(repo, opts);
+    }
+    run_automatic(repo, opts)
+}
 
-    // 锁外扫盘、持锁复核并清理；同一时间窗内先落盘的另一圈优先，迟到失败不覆盖其状态。
+fn run_manual(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
+    let started_at = now();
+    let clock = Instant::now();
+    // 保留锁外计划。有另一圈先落盘时，旧计划直接作废。
     let before = probe_state_stamp(&repo.state_dir)?;
     let plan = prepare(repo, opts);
     crate::testhook::pause("before_sweep_lock");
     let disk = DiskWorkspace::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
-    let Some(_lock) = disk.try_lock().map_err(remove::map_error)? else {
+    let Some(lock) = disk.try_lock().map_err(remove::map_error)? else {
         return Ok(SweepOutcome::Busy);
     };
+    let _handoff = pending::Handoff::new(repo, lock);
     if before != probe_state_stamp(disk.state_dir())? {
         return Ok(SweepOutcome::Busy);
     }
+    let result = execute_locked(repo, opts, &disk, plan, started_at);
+    write_log(
+        repo,
+        started_at,
+        if opts.now_mode { "clean_now" } else { "clean" },
+        clock,
+        &result,
+    );
+    result
+}
+
+fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
+    let disk = DiskWorkspace::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
+    let mut previous = None;
+    loop {
+        crate::testhook::pause("before_sweep_lock");
+        let lock = match disk.try_lock().map_err(remove::map_error)? {
+            Some(lock) => lock,
+            None => {
+                pending::mark(repo)?;
+                let Some(lock) = disk.try_lock().map_err(remove::map_error)? else {
+                    return previous.unwrap_or(Ok(SweepOutcome::Busy));
+                };
+                lock
+            }
+        };
+        // Consume the marker before taking any measurements, so the resulting
+        // plan starts after every event covered by the marker.
+        let pending = pending::take(repo)?;
+        let started_at = now();
+        let clock = Instant::now();
+        let trigger = if pending || previous.is_some() {
+            "pending"
+        } else if std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() == Ok("event") {
+            "event"
+        } else {
+            "sweep"
+        };
+        let result = execute_locked(repo, opts, &disk, prepare(repo, opts), started_at);
+        write_log(repo, started_at, trigger, clock, &result);
+        crate::testhook::pause("before_sweep_unlock");
+        drop(lock);
+        crate::testhook::pause("after_sweep_unlock");
+        if !pending::exists(repo) {
+            return result;
+        }
+        previous = Some(result);
+    }
+}
+
+fn write_log(
+    repo: &Repo,
+    started_at: i64,
+    trigger: &str,
+    clock: Instant,
+    result: &Result<SweepOutcome>,
+) {
+    if let Err(e) = log::append(repo, started_at, trigger, clock.elapsed(), result) {
+        eprintln!("写清理日志失败：{}", e.message);
+    }
+}
+
+fn execute_locked(
+    repo: &Repo,
+    opts: &SweepOptions,
+    disk: &DiskWorkspace,
+    plan: Result<Plan>,
+    started_at: i64,
+) -> Result<SweepOutcome> {
     let result = disk
         .prepare_workspace()
         .map_err(remove::map_error)
         .and(plan)
-        .and_then(|plan| execute(repo, opts, plan, Some(&disk), started_at));
+        .and_then(|plan| execute(repo, opts, plan, Some(disk), started_at));
     match result {
-        Err(e) if e.is_code("changed") => Ok(SweepOutcome::Busy),
+        Err(e) if e.is_code("round_changed") => Ok(SweepOutcome::Busy),
         Err(e) => {
             if !opts.manual
                 && remove::check_optional_regular_file(&repo.state_path(), "disk/state.json")
@@ -447,6 +313,7 @@ fn execute(
     started_at: i64,
 ) -> Result<SweepOutcome> {
     let Plan {
+        common_id,
         cfg,
         discover,
         filter_dirs,
@@ -460,6 +327,7 @@ fn execute(
         .collect();
     let mut acc = SweepAcc {
         total_cache_bytes: samples.iter().map(|s| s.measured.bytes).sum(),
+        refreshed_sizes: None,
         cleaned: Vec::new(),
         cleaned_paths: HashSet::new(),
         kept: Vec::new(),
@@ -468,44 +336,38 @@ fn execute(
         freed: 0,
     };
 
-    let verified_total = !opts.dry_run
-        && cfg
-            .max_size
-            .is_some_and(|limit| acc.total_cache_bytes > limit);
+    for wt in &discover.worktrees {
+        if let Some(error) = &wt.declaration_error {
+            acc.record_declaration_error(&wt.path, error);
+        }
+    }
     let mut checks = LiveChecks::new();
-    checks.review.check_config(repo, cfg)?;
-    let mut interrupted_at: Option<usize> = None;
+    checks.review.common_id = common_id;
+    let mut interrupted_at = None;
     for (idx, sample) in samples.iter().enumerate() {
         checks.begin_item();
-        if matches!(
-            process_one(
-                repo,
-                cfg,
-                opts,
-                &filter_dirs,
-                sample.clone(),
-                verified_total,
-                &samples,
-                disk,
-                &mut tracker,
-                &mut checks,
-                &mut acc,
-            )?,
-            ItemStep::Changed
-        ) {
+        let result = item::process_one(
+            repo,
+            cfg,
+            opts,
+            &filter_dirs,
+            sample.clone(),
+            &samples,
+            disk,
+            &mut tracker,
+            &mut checks,
+            &mut acc,
+        );
+        if let Err(error) = result {
+            if !error.is_code("round_changed") {
+                return Err(error);
+            }
             interrupted_at = Some(idx);
             break;
         }
     }
-
-    if interrupted_at.is_none()
-        && let Err(e) = checks.review.check_config(repo, cfg)
-    {
-        if e.is_code("changed") {
-            interrupted_at = Some(samples.len());
-        } else {
-            return Err(e);
-        }
+    if interrupted_at.is_none() && checks.review.check_config(repo, cfg).is_err() {
+        interrupted_at = Some(samples.len());
     }
 
     finish_execute(
@@ -541,7 +403,7 @@ fn finish_execute(
         }
         let tight = tracker.is_any_tight(acc.total_cache_bytes, cfg);
         let remaining_count =
-            acc.kept.len() + acc.failed.len() + total_samples.saturating_sub(stop_idx);
+            acc.kept.len() + acc.failed_records.len() + total_samples.saturating_sub(stop_idx);
         if let Some(disk) = disk {
             save_state(
                 disk,
@@ -575,7 +437,7 @@ fn finish_execute(
             tracker,
             discovered_paths,
             &acc,
-            acc.kept.len() + acc.failed.len(),
+            acc.kept.len() + acc.failed_records.len(),
             started_at,
             exhausted,
         )?;

@@ -108,8 +108,9 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         let Some(lock) = disk.try_lock().map_err(remove::map_error)? else {
             return Ok(PruneOutcome::Busy);
         };
+        let handoff = crate::pending::Handoff::new(repo, lock);
         disk.prepare_workspace().map_err(remove::map_error)?;
-        (Some(disk), Some(lock))
+        (Some(disk), Some(handoff))
     };
 
     let notes = if opts.dry_run {

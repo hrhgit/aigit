@@ -5,11 +5,13 @@
 pub mod config;
 pub mod du;
 pub mod events;
+mod fileclass;
 pub mod find;
 pub mod generated;
 pub mod inuse;
 pub mod measure;
 pub mod owned;
+mod pending;
 mod process;
 pub mod prune;
 mod prune_exec;

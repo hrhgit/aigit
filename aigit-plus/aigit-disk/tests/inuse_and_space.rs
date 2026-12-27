@@ -3,6 +3,7 @@
 mod common;
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use common::{Lab, make_tagged_cache, set_tree_age};
+use std::fs;
 use std::fs::File;
 use std::process::{Command, Stdio};
 
@@ -276,4 +277,44 @@ fn clean_failed_alarm_after_three_consecutive_failures_and_clears_after_fix() {
             .any(|a| a["kind"] == "clean_failed"),
         "clean_failed should clear after deletion: {st4}"
     );
+}
+
+#[test]
+fn low_space_alarm_distinguishes_budget_pressure_from_free_space() {
+    let lab = Lab::new("alarm-triggers");
+    let wt = lab.connect("held");
+    make_tagged_cache(&wt, "target", 20_000, 8192);
+    lab.aigit(&wt, &["hold", "busy", "--for", "600"]);
+    lab.config_set("aigit-disk.minFree", "0%");
+    lab.config_set("aigit-disk.maxSize", "1k");
+    let clean = lab.disk(&["clean", "--json"]);
+    assert_eq!(clean.json["exhausted"], true, "{}", clean.out);
+    let log = fs::read_to_string(lab.data_dir().join("disk/sweep.log")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(record["kept"]["held"], 1);
+    assert_eq!(record["cleaned"], 0);
+    assert_eq!(record["freed"], 0);
+    assert!(record["elapsed_ms"].is_u64());
+
+    let state_path = lab.data_dir().join("disk/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["last"]["time"] = serde_json::json!(state["last"]["time"].as_i64().unwrap() - 3600);
+    fs::write(state_path, state.to_string()).unwrap();
+
+    for (min_free, max_size, triggers) in [
+        ("0%", "1k", serde_json::json!(["max_size"])),
+        ("100%", "1k", serde_json::json!(["min_free", "max_size"])),
+        ("100%", "1g", serde_json::json!(["min_free"])),
+    ] {
+        lab.config_set("aigit-disk.minFree", min_free);
+        lab.config_set("aigit-disk.maxSize", max_size);
+        let row = &lab.disk(&["status", "--json"]).json["alarms"][0];
+        assert_eq!(row["kind"], "low_space", "{row}");
+        assert_eq!(row["triggers"], triggers, "{row}");
+        let text = row["text"].as_str().unwrap();
+        assert_eq!(text.contains("磁盘空间不足"), min_free == "100%", "{text}");
+        assert_eq!(text.contains("缓存合计"), max_size == "1k", "{text}");
+        assert!(text.contains("剩余") && text.contains("前看到"), "{text}");
+    }
 }

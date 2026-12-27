@@ -1,5 +1,6 @@
 //! 一圈清理的报告结构、JSON 序列化与文字渲染（供 `sweep`、`clean`、`clean -n` 和 `du` 共用）。
 
+use crate::find::CacheProtection;
 use crate::inuse::{self, Verdict};
 use crate::measure::MeasuredCache;
 use crate::{format_age, format_bytes, now};
@@ -21,6 +22,8 @@ pub struct CacheReport {
     pub verdict: &'static str,
     pub reason: Option<&'static str>,
     pub pids: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_example: Option<String>,
 }
 
 impl CacheReport {
@@ -36,6 +39,10 @@ impl CacheReport {
             verdict: v.verdict_str(),
             reason: v.reason(),
             pids: v.pids().to_vec(),
+            private_example: match &m.candidate.protection {
+                Some(CacheProtection::Private(path)) => Some(path.clone()),
+                _ => None,
+            },
         }
     }
 }
@@ -144,7 +151,10 @@ pub fn render_report(r: &SweepReport) -> String {
         ));
     }
     for k in &r.kept {
-        let why = inuse::describe_reason(k.reason, &k.pids);
+        let mut why = inuse::describe_reason(k.reason, &k.pids);
+        if let Some(example) = &k.private_example {
+            why.push_str(&format!("（例如 {example}）"));
+        }
         lines.push(format!(
             "  [留] {}（{}，{}，原因：{}）",
             k.path,

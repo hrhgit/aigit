@@ -1,8 +1,8 @@
 //! 回归测试：覆盖跨平台不跟软链接删除路径的核心安全与竞态边界——
-//! 1) 工作目录、父目录或中心 owner 在复核后被替换成新目录或软链接时中止并返回 `busy`；
+//! 1) 工作目录、父目录或中心 owner 在复核后被替换成新目录或软链接时保留该缓存；
 //! 2) `disk/`、`disk/trash`、`disk/lock`、`disk/state.json` 为软链接时失败关闭且不触碰外部目标；
 //! 3) 缓存内部软链接仅解除链接本身，不触碰外部目标；
-//! 4) 部分清理后遇并发变化返回 `busy` 并准确落盘，跨文件系统与同文件系统缓存一同清理；
+//! 4) 部分清理后遇并发变化保留变化块 并准确落盘，跨文件系统与同文件系统缓存一同清理；
 //! 5) 复核后出现打开缓存文件的进程时保留缓存。常规手动清理可用，即时清理须能读取进程表。
 
 mod common;
@@ -61,9 +61,9 @@ fn paused_at<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -> 
     })
 }
 
-fn assert_busy_without_failure(out: &Out, lab: &Lab) {
+fn assert_changed_without_failure(out: &Out, lab: &Lab) {
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
-    assert_eq!(out.json["busy"], true, "{}", out.out);
+    assert_eq!(out.json["kept"][0]["reason"], "changed", "{}", out.out);
     if let Ok(state) = fs::read_to_string(lab.data_dir().join("disk/state.json")) {
         let json: serde_json::Value = serde_json::from_str(&state).unwrap();
         assert!(json.get("round_failure").is_none(), "{json}");
@@ -103,7 +103,7 @@ fn worktree_parent_replaced_with_new_dir_after_verify_is_preserved() {
         fs::rename(moved.join("worker"), &wt).unwrap();
     })
     .0;
-    assert_busy_without_failure(&out, &lab);
+    assert_changed_without_failure(&out, &lab);
     assert!(cache.join("debug/artifact.bin").is_file());
 }
 
@@ -119,7 +119,7 @@ fn worktree_parent_replaced_with_symlink_after_verify_is_preserved() {
         std::os::unix::fs::symlink(&moved, &wt_box).unwrap();
     })
     .0;
-    assert_busy_without_failure(&out, &lab);
+    assert_changed_without_failure(&out, &lab);
     assert!(moved.join("worker/target/debug/artifact.bin").is_file());
 }
 
@@ -135,7 +135,7 @@ fn worktree_replaced_with_symlink_after_verify_is_preserved() {
         std::os::unix::fs::symlink(&moved, &wt).unwrap();
     })
     .0;
-    assert_busy_without_failure(&out, &lab);
+    assert_changed_without_failure(&out, &lab);
     assert!(moved.join("target/debug/artifact.bin").is_file());
 }
 
@@ -151,7 +151,7 @@ fn center_owner_replaced_with_symlink_after_verify_is_preserved() {
         std::os::unix::fs::symlink(&moved, &owner).unwrap();
     })
     .0;
-    assert_busy_without_failure(&out, &lab);
+    assert_changed_without_failure(&out, &lab);
     assert!(moved.join("sub/target/debug/artifact.bin").is_file());
 }
 
@@ -306,7 +306,7 @@ fn symlink_inside_cache_is_unlinked_without_touching_external_target() {
 }
 
 #[test]
-fn partial_cleanup_before_busy_records_cleaned_item_and_state_json() {
+fn partial_cleanup_with_changed_cache_records_cleaned_item_and_state_json() {
     let lab = Lab::new("partial-busy-state");
     let wt1 = lab.connect("wt-old");
     let wt2 = lab.connect("wt-new");
@@ -318,7 +318,7 @@ fn partial_cleanup_before_busy_records_cleaned_item_and_state_json() {
     })
     .0;
 
-    assert_busy_without_failure(&out, &lab);
+    assert_changed_without_failure(&out, &lab);
     let cleaned = out.json["cleaned"].as_array().unwrap();
     assert_eq!(cleaned.len(), 1, "{}", out.out);
     assert!(

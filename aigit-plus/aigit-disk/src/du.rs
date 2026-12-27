@@ -120,7 +120,9 @@ fn measure_all_caches(
     let mut held_map: DirMap<bool> = DirMap::new();
     let mut all_measured: Vec<MeasuredCache> = Vec::new();
     for wt in &discover.worktrees {
-        held_map.insert(wt.path.clone(), inuse::is_worktree_held(&wt.path)?);
+        if !wt.locked && wt.declaration_error.is_none() {
+            held_map.insert(wt.path.clone(), inuse::is_worktree_held(&wt.path)?);
+        }
         for c in &wt.caches {
             if let Some(m) = measure::measure_cache(c.clone()) {
                 all_measured.push(m);
@@ -223,7 +225,13 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
         })
         .collect();
     let procs_skipped = procs.as_ref().map(|p| p.skipped);
-    let notes = build_notes(platform::is_wsl(), cfg.max_size.is_some(), procs_skipped);
+    let mut notes = build_notes(platform::is_wsl(), cfg.max_size.is_some(), procs_skipped);
+    notes.extend(discover.worktrees.iter().filter_map(|wt| {
+        wt.declaration_error.as_ref().map(|error| DuNote {
+            text: format!("{}：{error}", wt.path.display()),
+            verbose_only: false,
+        })
+    }));
     let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
 
     let json = json!({

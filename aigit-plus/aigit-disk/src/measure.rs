@@ -304,6 +304,8 @@ mod tests {
             scope: CacheScope::Worktree(root.clone()),
             is_symlink: false,
             has_worktree: false,
+            locked: false,
+            protection: None,
         };
         let m = measure_cache(cand).unwrap();
         assert!(!m.has_mount);

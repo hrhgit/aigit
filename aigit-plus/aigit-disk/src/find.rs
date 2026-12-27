@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::generated::{self, GeneratedEntry};
 use crate::{Repo, Result};
+use aigit_plugin_kit::fileclass::{CACHE, Declarations, Matcher, Rules};
 use aigit_plugin_kit::fsutil::normalize_path;
 use aigit_plugin_kit::git::{self, WorktreeInfo};
 use std::collections::HashSet;
@@ -17,6 +18,7 @@ pub const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheWhy {
     Tag,
+    Declared,
     Config(String),
 }
 
@@ -24,13 +26,14 @@ impl CacheWhy {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::Tag => "tag",
+            Self::Declared => "declared",
             Self::Config(_) => "config",
         }
     }
 
     pub fn pattern(&self) -> Option<&str> {
         match self {
-            Self::Tag => None,
+            Self::Tag | Self::Declared => None,
             Self::Config(p) => Some(p.as_str()),
         }
     }
@@ -67,6 +70,13 @@ impl CacheScope {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheProtection {
+    Private(String),
+    DeclarationError,
+    Changed,
+}
+
 /// 发现的一块缓存（尚未测量大小与写入时间）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheCandidate {
@@ -76,6 +86,8 @@ pub struct CacheCandidate {
     pub is_symlink: bool,
     /// 缓存根目录等于或包含本仓库的某个工作目录（结构不可清）。
     pub has_worktree: bool,
+    pub locked: bool,
+    pub protection: Option<CacheProtection>,
 }
 
 /// 工作目录里一条被 git 忽略的叶项（供 `du` 和 `prune` 分类统计）。
@@ -98,6 +110,7 @@ pub struct WorktreeScan {
     pub caches: Vec<CacheCandidate>,
     pub generated: Vec<GeneratedEntry>,
     pub ignored_entries: Vec<IgnoredEntry>,
+    pub declaration_error: Option<String>,
 }
 
 /// 全仓库发现的全部工作目录与缓存。
@@ -162,6 +175,15 @@ pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
 
 /// 扫描单个工作目录里的被忽略项、缓存与生成物（`discover_all` 和 `prune` 共用）。
 pub fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeScan>> {
+    scan_worktree_for(wt, cfg, None)
+}
+
+/// 删除前只检查目标块内的私密文件。
+pub(crate) fn scan_worktree_for(
+    wt: &WorktreeInfo,
+    cfg: &Config,
+    only_cache_at: Option<&Path>,
+) -> Result<Option<WorktreeScan>> {
     if !wt.path.is_dir() {
         return Ok(None);
     }
@@ -224,6 +246,8 @@ pub fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeS
                         scope: CacheScope::Worktree(wt.path.clone()),
                         is_symlink,
                         has_worktree: false,
+                        locked: false,
+                        protection: None,
                     },
                 ));
             }
@@ -234,8 +258,58 @@ pub fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeS
         find_config_caches(&wt.path, cfg, &candidate_dirs, &mut found, &mut found_rels)?;
     }
 
-    let caches = dedup_nested(found);
-    let generated = generated::find_generated(&wt.path, &cfg.generated, &ignored_entries, &caches)?;
+    let mut matcher = Matcher::default();
+    let (declarations, mut declaration_error) = match Declarations::read(&wt.path) {
+        Ok(declarations) => (declarations, None),
+        Err(e) => (
+            Declarations {
+                private: Rules::default(),
+                cache: Rules::read(&wt.path.join(CACHE)).unwrap_or_default(),
+            },
+            Some(e.message),
+        ),
+    };
+    match crate::fileclass::declared_caches(
+        &wt.path,
+        &candidate_dirs,
+        &declarations.cache,
+        &mut matcher,
+        only_cache_at,
+    ) {
+        Ok(mut declared) => {
+            // 声明优先于同一路径上的其它依据，外层仍覆盖内层。
+            declared.append(&mut found);
+            found = declared;
+        }
+        Err(e) => {
+            declaration_error.get_or_insert(e.message);
+        }
+    }
+    let mut caches = dedup_nested(found);
+    for cache in &mut caches {
+        cache.locked = wt.locked;
+        if declaration_error.is_none() && only_cache_at.is_none_or(|path| path == cache.path) {
+            match crate::fileclass::private_protection(
+                &wt.path,
+                cache,
+                &declarations.private,
+                &mut matcher,
+            ) {
+                Ok(protection) => cache.protection = protection,
+                Err(e) => declaration_error = Some(e.message),
+            }
+        }
+    }
+    if declaration_error.is_some() {
+        for cache in &mut caches {
+            cache.protection = Some(CacheProtection::DeclarationError);
+        }
+    }
+    let generated = if only_cache_at.is_some() {
+        Vec::new()
+    } else {
+        generated::find_generated(&wt.path, &cfg.generated, &ignored_entries, &caches)?
+    };
     Ok(Some(WorktreeScan {
         path: wt.path.clone(),
         branch,
@@ -245,6 +319,7 @@ pub fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeS
         caches,
         generated,
         ignored_entries,
+        declaration_error,
     }))
 }
 
@@ -291,6 +366,8 @@ fn find_config_caches(
                 scope: CacheScope::Worktree(wt.to_path_buf()),
                 is_symlink,
                 has_worktree: false,
+                locked: false,
+                protection: None,
             },
         ));
     }
@@ -308,17 +385,15 @@ fn is_within_any_candidate(rel: &str, candidates: &[String]) -> bool {
 
 fn dedup_nested(mut items: Vec<(String, CacheCandidate)>) -> Vec<CacheCandidate> {
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut kept_rels: Vec<String> = Vec::with_capacity(items.len());
+    let mut kept_rels = HashSet::with_capacity(items.len());
     let mut out = Vec::with_capacity(items.len());
     for (rel, cand) in items {
-        let nested = kept_rels.iter().any(|parent| {
-            rel == *parent
-                || (rel.len() > parent.len()
-                    && rel.starts_with(parent.as_str())
-                    && rel.as_bytes()[parent.len()] == b'/')
-        });
+        let nested = kept_rels.contains(&rel)
+            || rel
+                .match_indices('/')
+                .any(|(index, _)| kept_rels.contains(&rel[..index]));
         if !nested {
-            kept_rels.push(rel);
+            kept_rels.insert(rel);
             out.push(cand);
         }
     }
@@ -393,6 +468,8 @@ pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
                         },
                         is_symlink: true,
                         has_worktree: false,
+                        locked: false,
+                        protection: None,
                     });
                 }
                 continue;
@@ -410,6 +487,8 @@ pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
                     },
                     is_symlink: false,
                     has_worktree: false,
+                    locked: false,
+                    protection: None,
                 });
                 continue;
             }
@@ -427,97 +506,5 @@ pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filter_leaf_entries_drops_parent_collapse_dirs() {
-        let raw = vec![
-            "build/".into(),
-            "build/sub/".into(),
-            "build/sub/node_modules/".into(),
-            "logs/".into(),
-            "logs/a.log".into(),
-            "target/".into(),
-            "target-extra/".into(),
-        ];
-        assert_eq!(
-            filter_leaf_entries(raw),
-            vec![
-                "build/sub/node_modules/",
-                "logs/a.log",
-                "target-extra/",
-                "target/",
-            ]
-        );
-    }
-
-    #[test]
-    fn within_candidate_matches_exact_and_descendant_only() {
-        let cands = vec!["build".to_string(), "target".to_string()];
-        assert!(is_within_any_candidate("build", &cands));
-        assert!(is_within_any_candidate("build/sub/node_modules", &cands));
-        assert!(!is_within_any_candidate("build2", &cands));
-        assert!(!is_within_any_candidate("other/build", &cands));
-    }
-
-    #[test]
-    fn dedup_nested_keeps_outer_cache_only() {
-        let mk = |rel: &str| {
-            (
-                rel.to_string(),
-                CacheCandidate {
-                    path: PathBuf::from(format!("/wt/{rel}")),
-                    why: CacheWhy::Tag,
-                    scope: CacheScope::Worktree(PathBuf::from("/wt")),
-                    is_symlink: false,
-                    has_worktree: false,
-                },
-            )
-        };
-        let res = dedup_nested(vec![
-            mk("build/sub/node_modules"),
-            mk("build"),
-            mk("build2"),
-        ]);
-        let paths: Vec<PathBuf> = res.into_iter().map(|c| c.path).collect();
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("/wt/build"), PathBuf::from("/wt/build2")]
-        );
-    }
-
-    #[test]
-    fn cache_contains_worktree_matches_root_descendant_and_missing_paths() {
-        let base = std::env::temp_dir().join(format!("aigit-disk-wt-check-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let tmp_cache = base.join("tmp");
-        let nested_wt = tmp_cache.join("try");
-        let sibling_wt = base.join("tmp2").join("try");
-        fs::create_dir_all(&nested_wt).unwrap();
-        fs::create_dir_all(&sibling_wt).unwrap();
-
-        let missing_wt = tmp_cache.join("gone-wt");
-        let wts = vec![
-            normalize_path(&base),
-            normalize_path(&nested_wt),
-            normalize_path(&sibling_wt),
-            normalize_path(&missing_wt),
-        ];
-
-        assert!(cache_contains_worktree(&tmp_cache, &wts));
-        assert!(cache_contains_worktree(&nested_wt, &wts));
-        assert!(cache_contains_worktree(&missing_wt, &wts));
-        assert!(!cache_contains_worktree(&base.join("other"), &wts));
-
-        // 只含不存在的工作目录时也命中。
-        let only_missing = vec![normalize_path(&missing_wt)];
-        assert!(cache_contains_worktree(&tmp_cache, &only_missing));
-
-        // 名字前缀相似的兄弟目录不误判。
-        let only_sibling = vec![normalize_path(&sibling_wt)];
-        assert!(!cache_contains_worktree(&tmp_cache, &only_sibling));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-}
+#[path = "find_tests.rs"]
+mod tests;

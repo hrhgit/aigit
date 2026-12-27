@@ -211,6 +211,8 @@ fn on_event_gate_skips_within_interval_and_spawns_only_when_allowed() {
     let init_clean = lab.disk(&["clean", "--json"]);
     assert_eq!(init_clean.code, 0, "{} {}", init_clean.out, init_clean.err);
 
+    let log_path = lab.data_dir().join("disk/sweep.log");
+    let before_log = fs::read(&log_path).unwrap();
     // 放入一块旧缓存；在默认 interval(600s) 之内来事件且空间不紧，不应起 sweep、不应起 ls-files。
     let cache = make_tagged_cache(&wt, "target", 20_000, 8_192);
     let trace_dir = lab.root.join("trace-gate");
@@ -236,7 +238,7 @@ fn on_event_gate_skips_within_interval_and_spawns_only_when_allowed() {
         assert_eq!(st["auto"]["on"], false, "{st}");
         assert!(st["auto"]["why"].as_str().is_some(), "{st}");
         assert!(
-            !lab.data_dir().join("disk/sweep.log").exists(),
+            fs::read(&log_path).unwrap() == before_log,
             "unsupported platforms must not start an automatic sweep"
         );
         return;
@@ -390,6 +392,8 @@ fn round_failure_waits_interval_alarms_at_three_and_clears_on_recovery() {
     let first_since = sf1["round_failure"]["since"].as_i64().unwrap();
 
     // 失败一次后在 interval 内喂 on-event：不起新的一圈。
+    let log_path = lab.data_dir().join("disk/sweep.log");
+    let before_log = fs::read(&log_path).unwrap();
     let trace_dir = lab.root.join("trace-after-fail");
     fs::create_dir_all(&trace_dir).unwrap();
     let ev = [json!({"seq": 1, "kind": "version", "time": 1, "change": null, "data": {}})];
@@ -400,7 +404,7 @@ fn round_failure_waits_interval_alarms_at_three_and_clears_on_recovery() {
         !gits.iter().any(|c| c == "ls-files" || c == "worktree"),
         "失败后 interval 内不应重起 sweep：{gits:?}"
     );
-    assert!(!lab.data_dir().join("disk/sweep.log").exists());
+    assert_eq!(fs::read(&log_path).unwrap(), before_log);
 
     // 第 2 次失败：仍不出警报；第 3 次失败：出不带 dir 的 clean_failed，aigit status 可见。
     assert_ne!(lab.sweep().code, 0);
