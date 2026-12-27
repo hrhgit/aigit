@@ -1,4 +1,5 @@
 //! 共有主干只走第一父。版本的提交时间决定落地挂在哪次请求下。
+use crate::sheets::Machines;
 use aigit_multi_kit::{Repo, manifest::Manifest};
 use aigit_plugin_kit::{Result, git::trailers};
 use aigit_web_kit::work::{Change, Changes, Commits, Landing};
@@ -77,8 +78,7 @@ impl History {
         repo: &Repo,
         shared: Option<&str>,
         since: i64,
-        machines: &[&Manifest],
-        errors: &mut Vec<Value>,
+        machines: &mut Machines<'_>,
     ) -> Result<Changes> {
         if self.head.as_deref() != shared {
             self.line = match shared {
@@ -100,6 +100,7 @@ impl History {
         }
         self.line.retain(|id| self.metadata[id].time >= since);
         let open = machines
+            .active
             .iter()
             .flat_map(|m| m.changes.values().filter_map(|c| c.latest.as_deref()));
         let versions: Vec<_> = self
@@ -118,22 +119,22 @@ impl History {
         );
         let mut changes = Changes::default();
         for id in &self.line {
-            self.landing(&mut changes, id);
+            self.landing(&mut changes, id, &machines.forgotten);
         }
-        for machine in machines {
-            self.open(&mut changes, machine, errors);
+        for machine in &machines.active {
+            self.open(&mut changes, machine, &mut machines.errors);
         }
         Ok(changes)
     }
 
-    fn landing(&self, changes: &mut Changes, id: &str) {
+    fn landing(&self, changes: &mut Changes, id: &str, forgotten: &BTreeSet<String>) {
         let commit = &self.metadata[id];
         let version = commit
             .version
             .as_ref()
             .and_then(|oid| self.metadata.get(oid));
         let made = version.map_or(commit.time, |v| v.time);
-        let agent = commit
+        let mut agent = commit
             .agent
             .clone()
             .or_else(|| version.and_then(|v| v.agent.clone()));
@@ -141,6 +142,13 @@ impl History {
             .machine
             .clone()
             .or_else(|| version.and_then(|v| v.machine.clone()));
+        // 旧落地仍在主干，别让共用整理把注销的机器补回名单。
+        let machine = if machine.as_ref().is_some_and(|id| forgotten.contains(id)) {
+            agent = None;
+            None
+        } else {
+            machine
+        };
         let key = commit.change.clone().unwrap_or_else(|| id.to_owned());
         let change = changes.all.entry(key).or_insert_with(|| Change {
             start: made,

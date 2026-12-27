@@ -337,6 +337,35 @@ fn bad_sheets_and_facts_are_isolated_and_empty_reports_are_distinct() {
     assert_eq!(v["sessions"][0]["title"], "task-ok");
 }
 
+#[test]
+fn forgotten_machine_does_not_reappear_through_its_old_landings() {
+    let lab = Lab::new();
+    let head = lab.commit(
+        None,
+        lab.now,
+        "land\n\nAigit-Change: c1\nAigit-Machine: gone box",
+        &[],
+    );
+    lab.repo.update_ref("refs/heads/main", &head).unwrap();
+    let gone = ForgottenManifest::new("gone".into(), None, lab.now, lab.now);
+    let oid = manifest::write_forgotten_commit(&lab.repo, &gone).unwrap();
+    lab.repo
+        .update_ref(&refs::machine_ref("gone"), &oid)
+        .unwrap();
+    let view = lab.work();
+    assert!(
+        view["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["machine"] != "gone")
+    );
+    assert_eq!(
+        view["sessions"][0]["changes"][0]["landings"][0]["commit"],
+        head
+    );
+}
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -395,7 +424,13 @@ fn connected_page_receives_new_sheet() {
     let (_server, addr) = serve(&lab);
     let mut stream = connect(addr, "localhost", "/api/stream");
     let first = next_work(&mut stream);
-    lab.push(&lab.report("a", &[lab.now - 20]));
+    let writer = Lab::new();
+    writer.push(&writer.report("a", &[lab.now - 20]));
+    let destination = lab.repo.common_dir.to_str().unwrap();
+    writer
+        .repo
+        .checked(&["push", "--force", destination, &refs::machine_ref("a")])
+        .unwrap();
     let next = next_work(&mut stream);
     assert!(next["rev"].as_u64() > first["rev"].as_u64());
     let (status, body) = http::call(addr, "GET", "/api/work", &[], TIMEOUT).unwrap();

@@ -7,7 +7,7 @@ use aigit_multi_kit::{
 };
 use aigit_plugin_kit::{Result, git::cat_file_batch};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct Sheets {
@@ -23,6 +23,7 @@ struct Sheet {
 
 pub struct Machines<'a> {
     pub active: Vec<&'a Manifest>,
+    pub forgotten: BTreeSet<String>,
     pub rows: Vec<Value>,
     pub reported: Vec<Value>,
     pub errors: Vec<Value>,
@@ -63,9 +64,11 @@ impl Sheets {
         let mut errors = vec![];
         let mut reported = vec![];
         let mut active = vec![];
+        let mut forgotten = BTreeSet::new();
         for (id, oid) in machines {
             let sheet = &self.entries[oid];
             if sheet.forgotten {
+                forgotten.insert(id.to_owned());
                 continue;
             }
             let mut row = json!({"machine":id});
@@ -83,6 +86,7 @@ impl Sheets {
         }
         Ok(Machines {
             active,
+            forgotten,
             rows,
             reported,
             errors,

@@ -36,10 +36,9 @@ impl Site {
         {
             return err("repository", "请指定裸 Git 仓库的目录");
         }
-        let watch = RefWatch::new(&repo.common_dir, ROOTS);
         Ok(Self {
             repo,
-            watch,
+            watch: RefWatch::default(),
             refs: BTreeMap::new(),
             sheets: Sheets::default(),
             history: History::default(),
@@ -51,7 +50,10 @@ impl Site {
 
     /// 只有页面连接或有人取总表时才调用。文件戳变了才问 Git，引用值变了才整理。
     pub fn work(&mut self) -> Result<Arc<Value>> {
-        if self.watch.changed() || self.view.is_none() {
+        if self.view.is_none() {
+            self.watch = RefWatch::new(&self.repo.common_dir, ROOTS);
+        }
+        if self.view.is_none() || self.watch.changed() {
             let current = self.repo.list_refs_many(ROOTS)?;
             self.watch
                 .add_parents(&self.repo.common_dir, current.keys().cloned());
@@ -76,13 +78,9 @@ impl Site {
             .refs
             .get(&refs::remote_main_ref(branch))
             .map(String::as_str);
-        let changes = self.history.read(
-            &self.repo,
-            shared,
-            since,
-            &machines.active,
-            &mut machines.errors,
-        )?;
+        let changes = self
+            .history
+            .read(&self.repo, shared, since, &mut machines)?;
         work::measure(&self.repo, &machines.rows, shared, &mut self.distance);
         Ok(work::build(&Input {
             now,
