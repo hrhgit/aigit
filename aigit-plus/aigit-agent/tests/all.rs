@@ -50,6 +50,8 @@ mod core_status_speed;
 mod core_subagent;
 mod core_tell;
 mod core_turn;
+#[cfg(unix)]
+mod turn_start;
 mod core_turns;
 mod core_version;
 mod core_where;

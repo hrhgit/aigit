@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json,Value};
 use std::{fs,path::Path};
 
-const KEY:&str="aigit-agent.turnStart.card";
+const KEY:&str="aigit-agent.turnstart.card";
 
 #[derive(Parser)]
 #[command(name="aigit card",about="开任务卡、查相关改动、写结果")]
