@@ -2,8 +2,10 @@
 use super::{Git, NESTED};
 use crate::error::{Error, Result, err};
 use crate::platform;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 /// Environment variables that redirect git to another repository or object store.
@@ -49,6 +51,25 @@ pub(super) fn unreadable_name<T>() -> Result<T> {
     )
 }
 
+/// `PATH` for git: the caller's, with the directory of this program last, so
+/// the merge driver installed beside it is found however short the `PATH` a
+/// service was given. `None`: nothing to add.
+fn path_with_companions() -> Option<&'static OsStr> {
+    static PATH: OnceLock<Option<OsString>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        // An empty `PATH` names no directory, not the current one.
+        let path = std::env::var_os("PATH").filter(|p| !p.is_empty());
+        let mut dirs: Vec<_> = path.iter().flat_map(std::env::split_paths).collect();
+        if dirs.contains(&dir) {
+            return None;
+        }
+        dirs.push(dir);
+        std::env::join_paths(dirs).ok()
+    })
+    .as_deref()
+}
+
 impl Git {
     pub(crate) fn command(&self) -> Command {
         let mut c = Command::new(platform::git_program());
@@ -75,6 +96,9 @@ impl Git {
             (None, None) => {
                 c.arg("--git-dir").arg(&self.common);
             }
+        }
+        if let Some(path) = path_with_companions() {
+            c.env("PATH", path);
         }
         c.env("GIT_TERMINAL_PROMPT", "0");
         // What is recorded is what the objects say. A replacement set up in

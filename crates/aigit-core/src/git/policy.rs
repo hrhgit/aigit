@@ -299,7 +299,9 @@ fn read_policy(
     let clear = rules.clear && identity.is_some();
     let simulated = std::env::var("AIGIT_TEST_GIT_VERSION").unwrap_or_default();
     let identity = identity.unwrap_or_default();
-    let key_text = format!("{text}\0{identity}\0{simulated}\0{clear}");
+    // Merges remembered before drivers were checked (`merge_verify.rs`) may
+    // hold a file nobody merged: the mark in front leaves them behind.
+    let key_text = format!("drivers-checked\0{text}\0{identity}\0{simulated}\0{clear}");
     let key = format!("{:016x}", crate::store::fnv(key_text.as_bytes()));
     Ok(Some(MergePolicy {
         rules: text,

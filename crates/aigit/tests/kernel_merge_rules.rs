@@ -193,8 +193,11 @@ fn concurrent_rule_switch_cannot_poison_merges_cache() {
     let repo = lab.repo();
     let w1 = lab.connect("w1");
 
-    // R1: custom merge driver that always conflicts (`exit 1`).
-    lab.git(&repo, &["config", "merge.drv.driver", "exit 1"]);
+    // R1: custom merge driver that always conflicts, leaving its mark in the file.
+    lab.git(
+        &repo,
+        &["config", "merge.drv.driver", "echo undecided >> %A; exit 1"],
+    );
     lab.git(&repo, &["config", "merge.default", "drv"]);
 
     lab.set_line(&w1, "f.txt", 2, "from-w1");
@@ -491,5 +494,7 @@ fn installation_defaults_leave_the_machine_fingerprint_alone() {
     );
 }
 
+#[path = "kernel_merge_rules/idle_driver.rs"]
+mod idle_driver;
 #[path = "kernel_merge_rules/version_noop.rs"]
 mod version_noop;

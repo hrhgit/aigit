@@ -93,7 +93,11 @@ impl Git {
             }
         }
         out.into_iter()
-            .map(|r| r.unwrap_or_else(|| err("git", "合并没有结果")))
+            .zip(asks)
+            .map(|(r, ask)| {
+                r.unwrap_or_else(|| err("git", "合并没有结果"))
+                    .and_then(|merged| self.verify_drivers(ask, merged))
+            })
             .collect()
     }
 

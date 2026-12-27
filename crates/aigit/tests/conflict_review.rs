@@ -147,7 +147,11 @@ fn s3_asymmetric_custom_driver_is_checked_both_ways() {
             &[(".gitattributes", attrs), ("f.txt", "base\n")],
         );
         let script = lab.root.join("asym.sh");
-        std::fs::write(&script, "grep -q WIN \"$1\"\n").unwrap();
+        std::fs::write(
+            &script,
+            "grep -q WIN \"$1\" || { echo undecided >> \"$1\"; exit 1; }\n",
+        )
+        .unwrap();
         let driver = format!("sh {} %A", script.display());
         lab.git(&repo, &["config", "merge.asym.driver", &driver]);
         if behind {

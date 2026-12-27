@@ -343,6 +343,34 @@ fn covered_main_conflict_paths(r: &Value) -> HashSet<&str> {
     shown
 }
 
+/// What is left to resolve, told by what the files hold now: a binary file or
+/// one marked `-merge` conflicts with no markers in it.
+fn unresolved_lines(r: &Value, left: &[String], wrote: bool) -> Vec<String> {
+    let root = std::path::Path::new(s(&r["workdir"]));
+    let (marked, bare): (Vec<_>, Vec<_>) = left
+        .iter()
+        .map(String::as_str)
+        .partition(|p| crate::workdir::has_markers(&root.join(p)).unwrap_or(true));
+    let mut lines = Vec::new();
+    if !marked.is_empty() {
+        let what = match wrote {
+            true => "已把冲突标记写进文件",
+            false => "这些文件里有冲突标记要解",
+        };
+        lines.push(format!(
+            "{what}，解完运行 aigit sync：{}",
+            marked.join("、")
+        ));
+    }
+    if !bare.is_empty() {
+        lines.push(format!(
+            "这些文件两边都动过，但里面没有冲突标记，可能只有一边的内容。对照主干改成要留的样子，再运行 aigit sync：{}",
+            bare.join("、")
+        ));
+    }
+    lines
+}
+
 fn sync_state_lines(r: &Value, unresolved_on_disk: Option<&[String]>) -> Vec<String> {
     let mut lines = Vec::new();
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
@@ -359,16 +387,11 @@ fn sync_state_lines(r: &Value, unresolved_on_disk: Option<&[String]>) -> Vec<Str
     if !unresolved.is_empty() {
         match unresolved_on_disk {
             Some([]) => lines.push("冲突标记已去掉，运行 aigit sync 收尾。".to_string()),
-            Some(left) => lines.push(format!(
-                "这些文件里有冲突标记要解，解完运行 aigit sync：{}",
-                left.join("、")
-            )),
-            None if r["merged"] == true => lines.push(format!(
-                "已把冲突标记写进文件，解完运行 aigit sync：{unresolved}"
-            )),
-            None => lines.push(format!(
-                "这些文件里有冲突标记要解，解完运行 aigit sync：{unresolved}"
-            )),
+            Some(left) => lines.extend(unresolved_lines(r, left, false)),
+            None => {
+                let left = crate::workdir::strings(&r["unresolved"]);
+                lines.extend(unresolved_lines(r, &left, r["merged"] == true));
+            }
         }
     } else if r["merging"].is_string() {
         let to = short(&r["merging"]);

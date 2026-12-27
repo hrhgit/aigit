@@ -49,6 +49,7 @@ pub use publish::publish_only;
 pub(crate) use record_check::Record;
 pub(crate) use report::show_rejection;
 pub(crate) use reverted_status::split_reason_title_body;
+pub(crate) use scan::has_markers;
 pub use scan::unresolved_on_disk;
 pub use state::State;
 pub(crate) use state::TreeMove;

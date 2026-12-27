@@ -6,6 +6,7 @@ mod config;
 mod exec;
 pub(crate) mod history;
 mod merge;
+mod merge_verify;
 mod policy;
 mod read;
 mod tips;

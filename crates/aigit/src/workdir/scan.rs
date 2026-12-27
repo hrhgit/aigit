@@ -72,7 +72,7 @@ fn path_exists_on_disk(path: &Path) -> Result<bool> {
 /// - `NotFound` -> `Ok(false)` (the file was deleted)
 /// - any other I/O error (`EACCES`, `ENOTCONN`, etc.) -> `Err` so callers never
 ///   clear `unresolved` while a file is temporarily unreadable.
-fn has_markers(path: &Path) -> Result<bool> {
+pub(crate) fn has_markers(path: &Path) -> Result<bool> {
     if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
         return Ok(false);
     }

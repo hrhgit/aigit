@@ -84,3 +84,16 @@ fn conflict_markers_keep_the_solved_hunks() {
     assert!(text.contains("D from a"), "{text}");
     assert!(text.contains("D from b"), "{text}");
 }
+
+/// 后台服务给的 PATH 很短，里面没有 aigit 的目录：合并照样用得上装在 aigit 旁边的驱动。
+#[cfg(unix)]
+#[test]
+fn a_short_path_still_finds_the_driver_beside_aigit() {
+    let lab = Lab::new("short-path", "f.txt", BASE);
+    lab.install();
+    let b = setup(&lab);
+    let short = [("PATH", "/usr/local/bin:/usr/bin:/bin")];
+    let r = lab.aigit_plain(&b, &["--json", "sync"], &short, None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(lab.read(&b, "f.txt"), "a\nfrom a\nfrom b\nb\n");
+}
