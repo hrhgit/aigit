@@ -31,7 +31,7 @@ DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-
 OLD_VER = "0.2.9"
 CUR_VER = "0.3.0"
 BASE_BINS = (
-    "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile",
+    "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile", "aigit-card",
     "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
 )
 EXTRA_CUR_BINS = ("aigit-web", "aigit-who", "aigit-review")

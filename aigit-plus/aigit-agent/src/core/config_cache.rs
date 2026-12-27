@@ -33,7 +33,7 @@ struct FileStamp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredConfig {
-    turn_start: BTreeMap<String,String>,
+    turn_start: BTreeMap<String, String>,
     checks: Vec<String>,
     turn_end_wait_secs: u64,
     idle_steps: u32,

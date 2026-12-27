@@ -38,9 +38,10 @@ fn cache_or_load(key: PathBuf, load: impl FnOnce() -> Config) -> &'static Config
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    /// Registered request-start extensions and their protocol versions.
+    pub turn_start: std::collections::BTreeMap<String, String>,
     /// More verification commands, each a command-line prefix
     /// (`aigit-agent.check`, may be given several times or as multiple lines).
-    pub turn_start: std::collections::BTreeMap<String,String>,
     pub checks: Vec<String>,
     /// How long the end of a turn waits for its landing
     /// (`aigit-agent.turnEndWait`, integer seconds, default 4, max 600).
@@ -191,7 +192,8 @@ impl Config {
             let secs = value.parse::<u64>().ok();
             match key.to_ascii_lowercase().as_str() {
                 key if key.starts_with("aigit-agent.turnstart.") => {
-                    c.turn_start.insert(key["aigit-agent.turnstart.".len()..].into(),value.into());
+                    c.turn_start
+                        .insert(key["aigit-agent.turnstart.".len()..].into(), value.into());
                 }
                 "aigit-agent.check" => {
                     for line in raw_value.lines().map(str::trim).filter(|l| !l.is_empty()) {

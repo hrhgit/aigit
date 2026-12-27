@@ -1,210 +1,287 @@
-use aigit_plugin_kit::{testing::{TestRepo,build_bin,copy_bin,wait_for},now};
-use serde_json::{json,Value};
-use std::{path::{Path,PathBuf},fs};
+use aigit_plugin_kit::{
+    now,
+    testing::{TestRepo, build_bin, copy_bin, wait_for},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-const BIN:&str=env!("CARGO_BIN_EXE_aigit-card");
-struct Lab{
-    repo:TestRepo,
-    a:PathBuf,
-    b:PathBuf,
+const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
+struct Lab {
+    repo: TestRepo,
+    a: PathBuf,
+    b: PathBuf,
 }
 
-impl Lab{
-    fn new()->Self{
-        let mut repo=TestRepo::new("aigit-card","cards",BIN);
-        copy_bin(BIN,repo.bin_dir.join(format!("aigit-card{}",std::env::consts::EXE_SUFFIX)));
-        repo.set_env("AIGIT_NO_RUNNER","1");
-        repo.git(&repo.repo,&["commit","--allow-empty","-qm","init"]);
+impl Lab {
+    fn new() -> Self {
+        let mut repo = TestRepo::new("aigit-card", "cards", BIN);
+        copy_bin(
+            BIN,
+            repo.bin_dir
+                .join(format!("aigit-card{}", std::env::consts::EXE_SUFFIX)),
+        );
+        repo.set_env("AIGIT_NO_RUNNER", "1");
+        repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
         repo.init_aigit();
-        let a=repo.connect("a");
-        let b=repo.connect("b");
-        Self{repo,a,b}
+        let a = repo.connect("a");
+        let b = repo.connect("b");
+        Self { repo, a, b }
     }
-    fn agent(&self){
-        copy_bin(&self.repo.aigit,self.repo.bin_dir.join(self.repo.aigit.file_name().unwrap()));
-        for (package,name) in [("aigit-agent","aigit-agent"),("aigit-host-codex","aigit-agent-codex")]{
-            let bin=build_bin(Path::new(BIN),package,name);
-            copy_bin(&bin,self.repo.bin_dir.join(bin.file_name().unwrap()));
+    fn agent(&self) {
+        copy_bin(
+            &self.repo.aigit,
+            self.repo.bin_dir.join(self.repo.aigit.file_name().unwrap()),
+        );
+        for (package, name) in [
+            ("aigit-agent", "aigit-agent"),
+            ("aigit-host-codex", "aigit-agent-codex"),
+        ] {
+            let bin = build_bin(Path::new(BIN), package, name);
+            copy_bin(&bin, self.repo.bin_dir.join(bin.file_name().unwrap()));
         }
     }
-    fn hook(&self,event:&str)->Value{
-        let input=json!({"cwd":self.a,"hook_event_name":event,"session_id":"a","prompt":"用户原话","stop_hook_active":false,"last_assistant_message":"最后回复"});
-        let output=self.repo.exec(&self.repo.bin_dir.join(format!("aigit-agent-codex{}",std::env::consts::EXE_SUFFIX)),&self.a,&["hook",event],&[],Some(input.to_string().as_bytes()));
-        assert_eq!(output.code,0,"{output:?}");
+    fn hook(&self, event: &str) -> Value {
+        let input = json!({"cwd":self.a,"hook_event_name":event,"session_id":"a","prompt":"用户原话","stop_hook_active":false,"last_assistant_message":"最后回复"});
+        let output = self.repo.exec(
+            self.repo
+                .bin_dir
+                .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+            &self.a,
+            &["hook", event],
+            &[],
+            Some(input.to_string().as_bytes()),
+        );
+        assert_eq!(output.code, 0, "{output:?}");
         output.json
     }
-    fn card(&self,agent:&str,args:&[&str])->Value{
-        let dir=if agent=="codex/a"{&self.a}else{&self.b};
-        let mut command=vec!["card"];
+    fn card(&self, agent: &str, args: &[&str]) -> Value {
+        let dir = if agent == "codex/a" { &self.a } else { &self.b };
+        let mut command = vec!["card"];
         command.extend(args);
-        let result=self.repo.aigit_raw(dir,&command,&[("AIGIT_AGENT",agent)],None);
-        assert_eq!(result.code,0,"{result:?}");
+        let result = self
+            .repo
+            .aigit_raw(dir, &command, &[("AIGIT_AGENT", agent)], None);
+        assert_eq!(result.code, 0, "{result:?}");
         result.json
     }
-    fn show(&self,id:&Value)->Value{
-        self.repo.aigit(&self.b,&["card","show",id.as_str().unwrap()])["card"].clone()
+    fn show(&self, id: &Value) -> Value {
+        self.repo
+            .aigit(&self.b, &["card", "show", id.as_str().unwrap()])["card"]
+            .clone()
     }
-    fn change(&self,land:bool){
-        self.repo.write(&self.a,"src/a.rs","a");
-        if land{self.repo.write(&self.a,"src/b.rs","b")}
-        let cmd=if land{&["land","-m","both"][..]}else{&["publish"][..]};
-        let out=self.repo.aigit_raw(&self.a,cmd,&[("AIGIT_AGENT","codex/a")],None);
-        assert_eq!(out.code,0,"{out:?}");
+    fn change(&self, land: bool) {
+        self.repo.write(&self.a, "src/a.rs", "a");
+        if land {
+            self.repo.write(&self.a, "src/b.rs", "b")
+        }
+        let cmd = if land {
+            &["land", "-m", "both"][..]
+        } else {
+            &["publish"][..]
+        };
+        let out = self
+            .repo
+            .aigit_raw(&self.a, cmd, &[("AIGIT_AGENT", "codex/a")], None);
+        assert_eq!(out.code, 0, "{out:?}");
     }
 }
 
 #[test]
-fn write_edit_finish_and_read(){
-    let lab=Lab::new();
-    let card=lab.card("codex/a",&["new","--goal","目标"]);
-    assert_eq!(card["turns_available"],false);
-    let id=&card["card"]["id"];
-    lab.card("codex/a",&["edit","--file","src/a.rs","--minutes","10","--done-when","通过","--plan","改","--test","测试"]);
-    let done=lab.card("codex/a",&["done","--result","结果","--lesson","教训"]);
-    let show=lab.show(id);
-    assert_eq!(show["state"],"done");
-    assert_eq!(show["goal"],"目标");
-    assert_eq!(show["files"],json!(["src/a.rs"]));
-    assert_eq!(show["tests"],json!(["测试"]));
-    assert_eq!(show["minutes"],10);
-    assert_eq!(show["result"],"结果");
-    assert_eq!(show["lessons"],json!(["教训"]));
-    assert_eq!(show["id"],done["card"]["id"]);
-    let unknown=lab.repo.aigit(&lab.b,&["card","new","--goal","未知"]);
+fn write_edit_finish_and_read() {
+    let lab = Lab::new();
+    let card = lab.card("codex/a", &["new", "--goal", "目标"]);
+    assert_eq!(card["turns_available"], false);
+    let id = &card["card"]["id"];
+    lab.card(
+        "codex/a",
+        &[
+            "edit",
+            "--file",
+            "src/a.rs",
+            "--minutes",
+            "10",
+            "--done-when",
+            "通过",
+            "--plan",
+            "改",
+            "--test",
+            "测试",
+        ],
+    );
+    let done = lab.card("codex/a", &["done", "--result", "结果", "--lesson", "教训"]);
+    let show = lab.show(id);
+    assert_eq!(show["state"], "done");
+    assert_eq!(show["goal"], "目标");
+    assert_eq!(show["files"], json!(["src/a.rs"]));
+    assert_eq!(show["tests"], json!(["测试"]));
+    assert_eq!(show["minutes"], 10);
+    assert_eq!(show["result"], "结果");
+    assert_eq!(show["lessons"], json!(["教训"]));
+    assert_eq!(show["id"], done["card"]["id"]);
+    let unknown = lab.repo.aigit(&lab.b, &["card", "new", "--goal", "未知"]);
     assert!(unknown["card"]["agent"].is_null());
-    lab.repo.aigit(&lab.b,&["card","drop"]);
-    assert_eq!(lab.show(&unknown["card"]["id"])["state"],"dropped");
+    lab.repo.aigit(&lab.b, &["card", "drop"]);
+    assert_eq!(lab.show(&unknown["card"]["id"])["state"], "dropped");
 }
 
 #[test]
-fn directory_matches_file_only_for_later_writer(){
-    let lab=Lab::new();
-    let a=lab.card("codex/a",&["new","--goal","甲","--file","src/a.rs"]);
-    assert_eq!(a["related"],json!([]));
-    let b=lab.card("codex/b",&["new","--goal","乙","--file","src/"]);
-    assert_eq!(b["related"][0]["id"],a["card"]["id"]);
-    assert_eq!(b["related"][0]["why"],"files");
-    assert_eq!(b["related"][0]["file"],"src/a.rs");
-    assert_eq!(lab.show(&a["card"]["id"])["state"],"open");
+fn directory_matches_file_only_for_later_writer() {
+    let lab = Lab::new();
+    let a = lab.card("codex/a", &["new", "--goal", "甲", "--file", "src/a.rs"]);
+    assert_eq!(a["related"], json!([]));
+    let b = lab.card("codex/b", &["new", "--goal", "乙", "--file", "src/"]);
+    assert_eq!(b["related"][0]["id"], a["card"]["id"]);
+    assert_eq!(b["related"][0]["why"], "files");
+    assert_eq!(b["related"][0]["file"], "src/a.rs");
+    assert_eq!(lab.show(&a["card"]["id"])["state"], "open");
 }
 
 #[test]
-fn unclaimed_change_uses_original_request(){
-    let lab=Lab::new();
+fn unclaimed_change_uses_original_request() {
+    let lab = Lab::new();
     lab.agent();
     lab.hook("UserPromptSubmit");
     lab.change(false);
-    let b=lab.card("codex/b",&["new","--goal","乙","--file","src/"]);
-    let auto=&b["related"][0];
-    assert_eq!(auto["auto"],true,"{b}");
-    assert_eq!(auto["goal"],"用户原话");
-    let show=lab.show(&auto["id"]);
-    assert_eq!(show["actual"],json!(["src/a.rs"]));
-    assert_eq!(show["pending"].as_array().unwrap().len(),1);
-    assert!(!lab.repo.data_dir().join("card").join(format!("{}.json",auto["id"].as_str().unwrap())).exists());
+    let b = lab.card("codex/b", &["new", "--goal", "乙", "--file", "src/"]);
+    let auto = &b["related"][0];
+    assert_eq!(auto["auto"], true, "{b}");
+    assert_eq!(auto["goal"], "用户原话");
+    let show = lab.show(&auto["id"]);
+    assert_eq!(show["actual"], json!(["src/a.rs"]));
+    assert_eq!(show["pending"].as_array().unwrap().len(), 1);
+    assert!(
+        !lab.repo
+            .data_dir()
+            .join("card")
+            .join(format!("{}.json", auto["id"].as_str().unwrap()))
+            .exists()
+    );
 }
 
 #[test]
-fn three_rows_in_priority_order_and_full_query(){
-    let lab=Lab::new();
-    for (id,path,flag) in [("one","src/mod/a","--alters"),("two","src/mod/b","--test"),("three","src/mod/x","--alters"),("four","other/y","--alters"),("five","other/z","--test")]{
-        lab.card(&format!("codex/{id}"),&["new","--goal",id,"--file",path,flag,"变化"]);
+fn three_rows_in_priority_order_and_full_query() {
+    let lab = Lab::new();
+    for (id, path, flag) in [
+        ("one", "src/mod/a", "--alters"),
+        ("two", "src/mod/b", "--test"),
+        ("three", "src/mod/x", "--alters"),
+        ("four", "other/y", "--alters"),
+        ("five", "other/z", "--test"),
+    ] {
+        lab.card(
+            &format!("codex/{id}"),
+            &["new", "--goal", id, "--file", path, flag, "变化"],
+        );
     }
-    let b=lab.card("codex/b",&["new","--goal","乙","--file","src/mod/x"]);
-    assert_eq!(b["related"].as_array().unwrap().len(),3);
-    assert_eq!(b["related"][0]["why"],"files");
-    assert_eq!(b["related"][1]["why"],"alters");
-    assert_eq!(b["related"][2]["why"],"alters");
-    assert_eq!(b["more"],2);
-    let list=lab.repo.aigit(&lab.b,&["card","ls","--related",b["card"]["id"].as_str().unwrap()]);
-    assert_eq!(list["related"].as_array().unwrap().len(),5);
-    assert_eq!(list["more"],0);
+    let b = lab.card("codex/b", &["new", "--goal", "乙", "--file", "src/mod/x"]);
+    assert_eq!(b["related"].as_array().unwrap().len(), 3);
+    assert_eq!(b["related"][0]["why"], "files");
+    assert_eq!(b["related"][1]["why"], "alters");
+    assert_eq!(b["related"][2]["why"], "alters");
+    assert_eq!(b["more"], 2);
+    let list = lab.repo.aigit(
+        &lab.b,
+        &["card", "ls", "--related", b["card"]["id"].as_str().unwrap()],
+    );
+    assert_eq!(list["related"].as_array().unwrap().len(), 5);
+    assert_eq!(list["more"], 0);
 }
 
 #[test]
-fn actual_files_and_landing_and_lesson(){
-    let lab=Lab::new();
-    let a=lab.card("codex/a",&["new","--goal","甲","--file","src/a.rs"]);
+fn actual_files_and_landing_and_lesson() {
+    let lab = Lab::new();
+    let a = lab.card("codex/a", &["new", "--goal", "甲", "--file", "src/a.rs"]);
     lab.change(true);
-    let show=lab.show(&a["card"]["id"]);
-    assert_eq!(show["actual"],json!(["src/a.rs","src/b.rs"]));
-    assert_eq!(show["landed"],json!([lab.repo.main_commit()]));
-    assert_eq!(show["pending"],json!([]));
-    lab.card("codex/a",&["done","--result","完成","--lesson","别绕路"]);
-    let b=lab.card("codex/b",&["new","--goal","乙","--file","src/b.rs"]);
-    assert_eq!(b["related"][0]["why"],"lesson");
-    assert_eq!(b["related"][0]["text"],"别绕路");
+    let show = lab.show(&a["card"]["id"]);
+    assert_eq!(show["actual"], json!(["src/a.rs", "src/b.rs"]));
+    assert_eq!(show["landed"], json!([lab.repo.main_commit()]));
+    assert_eq!(show["pending"], json!([]));
+    lab.card(
+        "codex/a",
+        &["done", "--result", "完成", "--lesson", "别绕路"],
+    );
+    let b = lab.card("codex/b", &["new", "--goal", "乙", "--file", "src/b.rs"]);
+    assert_eq!(b["related"][0]["why"], "lesson");
+    assert_eq!(b["related"][0]["text"], "别绕路");
 }
 
 #[test]
-fn replaced_card_uses_last_reply(){
-    let lab=Lab::new();
+fn replaced_card_uses_last_reply() {
+    let lab = Lab::new();
     lab.agent();
     lab.hook("UserPromptSubmit");
-    let a=lab.repo.aigit(&lab.a,&["card","new","--goal","甲"]);
-    assert_eq!(a["card"]["agent"],"codex/a");
+    let a = lab.repo.aigit(&lab.a, &["card", "new", "--goal", "甲"]);
+    assert_eq!(a["card"]["agent"], "codex/a");
     lab.hook("Stop");
-    lab.card("codex/a",&["new","--goal","新任务"]);
-    let show=lab.show(&a["card"]["id"]);
-    assert_eq!(show["state"],"replaced");
-    assert_eq!(show["result_from"],"reply");
-    assert_eq!(show["result"],"最后回复");
-    assert_eq!(show["requests"][0]["text"],"用户原话");
+    lab.card("codex/a", &["new", "--goal", "新任务"]);
+    let show = lab.show(&a["card"]["id"]);
+    assert_eq!(show["state"], "replaced");
+    assert_eq!(show["result_from"], "reply");
+    assert_eq!(show["result"], "最后回复");
+    assert_eq!(show["requests"][0]["text"], "用户原话");
 }
 
 #[test]
-fn opening_has_one_new_overlap(){
-    let lab=Lab::new();
+fn opening_has_one_new_overlap() {
+    let lab = Lab::new();
     lab.agent();
-    lab.repo.aigit(&lab.a,&["card","install"]);
-    let first=lab.hook("UserPromptSubmit");
-    assert!(first.to_string().contains("aigit card new"),"{first}");
-    let a=lab.card("codex/a",&["new","--goal","甲","--file","src/"]);
-    let start=a["card"]["start"].as_i64().unwrap();
-    wait_for("下一秒的新卡",||now()>start);
-    for id in ["b","c"]{
-        lab.card(&format!("codex/{id}"),&["new","--goal",id,"--file","src/a.rs"]);
+    lab.repo.aigit(&lab.a, &["card", "install"]);
+    let first = lab.hook("UserPromptSubmit");
+    assert!(first.to_string().contains("aigit card new"), "{first}");
+    let a = lab.card("codex/a", &["new", "--goal", "甲", "--file", "src/"]);
+    let start = a["card"]["start"].as_i64().unwrap();
+    wait_for("下一秒的新卡", || now() > start);
+    for id in ["b", "c"] {
+        lab.card(
+            &format!("codex/{id}"),
+            &["new", "--goal", id, "--file", "src/a.rs"],
+        );
     }
-    lab.card("codex/d",&["new","--goal","约定","--alters","变化"]);
-    let second=lab.hook("UserPromptSubmit");
-    let text=second["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-    assert!(text.contains("aigit card done"),"{text}");
-    assert_eq!(text.matches("src/a.rs").count(),1);
+    lab.card("codex/d", &["new", "--goal", "约定", "--alters", "变化"]);
+    let second = lab.hook("UserPromptSubmit");
+    let text = second["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("aigit card done"), "{text}");
+    assert_eq!(text.matches("src/a.rs").count(), 1);
     assert!(!text.contains("约定"));
 }
 
 #[test]
-fn concurrent_writes_and_bad_files(){
-    let lab=Lab::new();
-    std::thread::scope(|s|{
-        s.spawn(||lab.card("codex/a",&["new","--goal","甲"]));
-        s.spawn(||lab.card("codex/b",&["new","--goal","乙"]));
+fn concurrent_writes_and_bad_files() {
+    let lab = Lab::new();
+    std::thread::scope(|s| {
+        s.spawn(|| lab.card("codex/a", &["new", "--goal", "甲"]));
+        s.spawn(|| lab.card("codex/b", &["new", "--goal", "乙"]));
     });
-    let root=lab.repo.data_dir().join("card");
-    fs::write(root.join("aaaaaaaa.json"),"{").unwrap();
-    fs::write(root.join("bbbbbbbb.json"),r#"{"format":2}"#).unwrap();
-    let list=lab.repo.aigit(&lab.a,&["card","ls"]);
-    assert_eq!(list["cards"].as_array().unwrap().len(),2);
-    assert_eq!(list["errors"].as_array().unwrap().len(),2);
+    let root = lab.repo.data_dir().join("card");
+    fs::write(root.join("aaaaaaaa.json"), "{").unwrap();
+    fs::write(root.join("bbbbbbbb.json"), r#"{"format":2}"#).unwrap();
+    let list = lab.repo.aigit(&lab.a, &["card", "ls"]);
+    assert_eq!(list["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(list["errors"].as_array().unwrap().len(), 2);
     assert!(list["errors"].to_string().contains("aaaaaaaa.json"));
     assert!(list["errors"].to_string().contains("bbbbbbbb.json"));
-    lab.card("codex/a",&["done","--result","完成"]);
-    assert_eq!(fs::read_to_string(root.join("aaaaaaaa.json")).unwrap(),"{");
+    lab.card("codex/a", &["done", "--result", "完成"]);
+    assert_eq!(fs::read_to_string(root.join("aaaaaaaa.json")).unwrap(), "{");
 }
 
 #[test]
-fn registration_is_repeatable_and_keeps_cards(){
-    let lab=Lab::new();
-    let a=lab.card("codex/a",&["new","--goal","甲"]);
-    for (cmd,on) in [("install",true),("uninstall",false)]{
-        for changed in [true,false]{
-            let output=lab.repo.aigit(&lab.a,&["card",cmd]);
-            assert_eq!(output["changed"],changed,"{output}");
-            let status=lab.repo.aigit(&lab.a,&["card","status"]);
-            assert_eq!(status["installed"],on,"{status}");
-            assert_eq!(status["open"],1);
-            assert_eq!(status["alarms"],json!([]));
+fn registration_is_repeatable_and_keeps_cards() {
+    let lab = Lab::new();
+    let a = lab.card("codex/a", &["new", "--goal", "甲"]);
+    for (cmd, on) in [("install", true), ("uninstall", false)] {
+        for changed in [true, false] {
+            let output = lab.repo.aigit(&lab.a, &["card", cmd]);
+            assert_eq!(output["changed"], changed, "{output}");
+            let status = lab.repo.aigit(&lab.a, &["card", "status"]);
+            assert_eq!(status["installed"], on, "{status}");
+            assert_eq!(status["open"], 1);
+            assert_eq!(status["alarms"], json!([]));
         }
     }
-    assert_eq!(lab.show(&a["card"]["id"])["goal"],"甲");
+    assert_eq!(lab.show(&a["card"]["id"])["goal"], "甲");
 }

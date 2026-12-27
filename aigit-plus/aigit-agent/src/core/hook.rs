@@ -92,9 +92,15 @@ pub(super) fn decide_with(
     }
     let reply = reply?;
     if let Some(at) = observed_at
-        && event.moment == Moment::TurnStart && input.replies.context {
-        let notes = super::turn_start::ask(&call.place,event,at);
-        return Ok(delivery::hook::inline_warnings(input.replies,reply,&notes));
+        && event.moment == Moment::TurnStart
+        && input.replies.context
+    {
+        let notes = super::turn_start::ask(&call.place, event, at);
+        return Ok(delivery::hook::inline_warnings(
+            input.replies,
+            reply,
+            &notes,
+        ));
     }
     Ok(reply)
 }

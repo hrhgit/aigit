@@ -20,6 +20,24 @@
 - 文件名是 `store::key("<宿主>/<会话号>")`。没有会话号就不记。
 - 写入中断留下的半行，照 [who.md](who.md) 的办法用换行隔开，读时跳过。
 
+## 请求开头的扩展
+
+用 Git 配置 `aigit-agent.turnStart.<名字> = v1` 登记。带会话号的顶层 `TurnStart` 在记下开头、完成本次处理并释放目录锁后，若宿主能带回 `Context`，并行调用各个 `aigit-<名字> agent-turn-start --json`。按[插件查找规则](../../plugins/README.md#怎么找到插件程序)找程序，在工作目录运行。子 agent 和补记开头的 `BeforeModel` 不调用。
+
+标准输入是一份 JSON，`start` 和请求记录的开始时间相同。
+
+```json
+{"protocol":1,"agent":"codex","session":"01a2…","dir":"/w/a","start":1798384000}
+```
+
+标准输出也只给一份 JSON。用 `null` 表示没有话。
+
+```json
+{"ok":true,"protocol":1,"text":"…"}
+```
+
+每个程序限时 1 秒，超过 1000 个字符的回复截断并标明。按名字顺序把话并入本次回复，沿用普通附注的长度限制。失败、超时或协议不符只写标准错误。登记随现有配置缓存读取，空名单直接返回，缓存命中时不启动额外进程。
+
 ## 适配器给什么
 
 `HookEvent` 加 `prompt`，`TurnEnd` 加 `reply`，都是可空字段，协议版本不变。

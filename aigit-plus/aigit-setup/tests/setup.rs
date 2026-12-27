@@ -22,7 +22,14 @@ fn local_role_setup_rerun_repair_and_check() {
     assert_eq!(r1.json["role"], "local");
     assert_eq!(r1.json["changed"], true);
     assert_eq!(step_status(&r1.json, "init"), Some("done"));
-    for p in ["agent", "crosscheck", "bigfile", "card", "mergedriver", "test"] {
+    for p in [
+        "agent",
+        "crosscheck",
+        "bigfile",
+        "card",
+        "mergedriver",
+        "test",
+    ] {
         assert_eq!(step_status(&r1.json, &format!("plugin:{p}")), Some("done"));
     }
 

@@ -1,113 +1,229 @@
-use crate::card::{Card,Cards,Plan};
-use aigit_plugin_kit::{aigit,center,git::Git,Result,Error,hash::sha256_hex};
+use crate::card::{Card, Cards, Plan};
+use aigit_plugin_kit::{Error, Result, aigit, center, git::Git, hash::sha256_hex};
 use serde::Deserialize;
-use serde_json::{Value,json};
-use std::{collections::HashMap,path::Path};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::Path};
 
 #[derive(Deserialize)]
 pub struct Turn {
-    pub agent:String,
-    pub session:String,
-    pub dir:String,
-    pub start:i64,
-    pub end:Option<i64>,
-    pub state:String,
-    pub text:Option<String>,
-    pub reply:Option<String>,
+    pub agent: String,
+    pub session: String,
+    pub dir: String,
+    pub start: i64,
+    pub end: Option<i64>,
+    pub state: String,
+    pub text: Option<String>,
+    pub reply: Option<String>,
 }
 
 impl Turn {
-    pub fn identity(&self)->String{format!("{}/{}",self.agent,self.session)}
-    fn open(&self)->bool{matches!(self.state.as_str(),"running"|"waiting")}
+    pub fn identity(&self) -> String {
+        format!("{}/{}", self.agent, self.session)
+    }
+    fn open(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "waiting")
+    }
 }
 
 #[derive(Default)]
-pub struct History{
-    pub turns:Vec<Turn>,
-    pub available:bool,
+pub struct History {
+    pub turns: Vec<Turn>,
+    pub available: bool,
 }
 
-impl History{
-    pub fn read(dir:&Path)->Self{
-        if let Some((true,answer))=aigit::json(dir,&["agent","turns","--json"])
-            && let Ok(turns)=serde_json::from_value(answer["turns"].clone()){
-            return Self{turns,available:true}
+impl History {
+    pub fn read(dir: &Path) -> Self {
+        if let Some((true, answer)) = aigit::json(dir, &["agent", "turns", "--json"])
+            && let Ok(turns) = serde_json::from_value(answer["turns"].clone())
+        {
+            return Self {
+                turns,
+                available: true,
+            };
         }
         eprintln!("请求记录不可用，无法补全原话和回复");
         Self::default()
     }
 
-    pub fn agent(&self,dir:&str)->Option<String>{
-        if let Ok(id)=std::env::var("AIGIT_AGENT") && !id.is_empty(){return Some(id)}
-        let mut running=self.turns.iter().filter(|t|t.dir==dir && t.state=="running");
-        let first=running.next()?;
-        running.next().is_none().then(||first.identity())
+    pub fn agent(&self, dir: &str) -> Option<String> {
+        if let Ok(id) = std::env::var("AIGIT_AGENT")
+            && !id.is_empty()
+        {
+            return Some(id);
+        }
+        let mut running = self
+            .turns
+            .iter()
+            .filter(|t| t.dir == dir && t.state == "running");
+        let first = running.next()?;
+        running.next().is_none().then(|| first.identity())
     }
 
-    pub fn collect(&self,git:&Git,dir:&Path,cards:&mut Cards)->Result<()>{
-        let answer=center::request(dir,&json!({"op":"changes","all":true,"with":["dir","versions","landings"]}))?;
-        let changes:Vec<Change>=serde_json::from_value(answer["changes"].clone())?;
-        let mut batches=HashMap::new();
-        let mut auto=HashMap::new();
-        for change in &changes{
-            for version in &change.versions{
-                let agent=version.who.agent.as_deref();
-                let path=change.dir.as_ref().map_or("",|d|d.path.as_str());
-                let at=version.created;
-                let index=cards.items.iter().position(|c| !c.auto && c.owns(agent,path) && c.start<=at && c.end.is_none_or(|end|at<=end))
-                    .or_else(||self.automatic(cards,&mut auto,agent,path,at,&version.base));
-                let Some(index)=index else{continue};
-                let card=&mut cards.items[index];
-                let mut landed=false;
-                for landing in change.landings.iter().filter(|l|l.version==version.commit){
-                    card.landed.push(landing.main_commit.clone());
-                    landed|=landing.live;
-                }
-                if !landed && change.state=="open" && change.versions.last().is_some_and(|v|v.commit==version.commit){
-                    card.pending.push(change.id.clone());
-                }
-                batches.insert(version.commit.as_str(),(index,version.base.as_str()));
-            }
-        }
-        diff(git,&batches,cards)?;
-        for card in &mut cards.items{
-            card.actual.sort();
-            card.actual.dedup();
-            if !card.auto{
-                card.turns=self.turns.iter().enumerate().filter(|(_,t)|card.owns(Some(&t.identity()),&t.dir)
-                    && t.end.is_none_or(|end|end>=card.start) && card.end.is_none_or(|end|t.start<=end)).map(|(i,_)|i).collect();
+    pub fn collect(&self, git: &Git, dir: &Path, cards: &mut Cards) -> Result<()> {
+        self.changes(git, dir, cards, None)?;
+        for card in &mut cards.items {
+            if !card.auto {
+                card.turns = self
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        card.owns(Some(&t.identity()), &t.dir)
+                            && t.end.is_none_or(|end| end >= card.start)
+                            && card.end.is_none_or(|end| t.start <= end)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
             }
         }
         Ok(())
     }
 
-    fn automatic(&self,cards:&mut Cards,auto:&mut HashMap<usize,usize>,agent:Option<&str>,dir:&str,at:i64,base:&str)->Option<usize>{
-        let (i,t)=self.turns.iter().enumerate().rev().find(|(_,t)|t.start<=at && t.end.is_none_or(|end|at<=end)
-            && agent.map_or(t.dir==dir,|id|t.identity()==id))?;
-        Some(*auto.entry(i).or_insert_with(||{
-            let id=sha256_hex(format!("{}/{}/{}",t.identity(),t.start,i).as_bytes());
-            let mut card=Card::new(id[..8].into(),Plan{goal:t.text.clone(),..Plan::default()},Some(t.identity()),t.dir.clone(),base.into(),t.start);
-            card.auto=true;
+    // 请求开头只对当前卡和新开的卡算文件，跳过自动卡、落地和老卡的差异。
+    pub fn changes(
+        &self,
+        git: &Git,
+        dir: &Path,
+        cards: &mut Cards,
+        opening: Option<(usize, i64)>,
+    ) -> Result<()> {
+        let fields = if opening.is_some() {
+            json!(["dir", "versions"])
+        } else {
+            json!(["dir", "versions", "landings"])
+        };
+        let answer = center::request(dir, &json!({"op":"changes","all":true,"with":fields}))?;
+        let changes: Vec<Change> = serde_json::from_value(answer["changes"].clone())?;
+        let mut batches = HashMap::new();
+        let mut auto = HashMap::new();
+        for change in &changes {
+            for version in &change.versions {
+                let agent = version.who.agent.as_deref();
+                let path = change.dir.as_ref().map_or("", |d| d.path.as_str());
+                let at = version.created;
+                if opening
+                    .is_some_and(|(current, since)| at < cards.items[current].start.min(since))
+                {
+                    continue;
+                }
+                let index = cards
+                    .items
+                    .iter()
+                    .position(|c| {
+                        !c.auto
+                            && c.owns(agent, path)
+                            && c.start <= at
+                            && c.end.is_none_or(|end| at <= end)
+                    })
+                    .or_else(|| {
+                        if opening.is_none() {
+                            self.automatic(cards, &mut auto, agent, path, at, &version.base)
+                        } else {
+                            None
+                        }
+                    });
+                let Some(index) = index else { continue };
+                if let Some((current, since)) = opening
+                    && current != index
+                    && (!cards.items[index].open() || cards.items[index].start <= since)
+                {
+                    continue;
+                }
+                let card = &mut cards.items[index];
+                let mut landed = false;
+                for landing in change
+                    .landings
+                    .iter()
+                    .filter(|l| l.version == version.commit)
+                {
+                    card.landed.push(landing.main_commit.clone());
+                    landed |= landing.live;
+                }
+                if !landed
+                    && change.state == "open"
+                    && change
+                        .versions
+                        .last()
+                        .is_some_and(|v| v.commit == version.commit)
+                {
+                    card.pending.push(change.id.clone());
+                }
+                batches.insert(version.commit.as_str(), (index, version.base.as_str()));
+            }
+        }
+        diff(git, &batches, cards)?;
+        for card in &mut cards.items {
+            card.actual.sort();
+            card.actual.dedup();
+        }
+        Ok(())
+    }
+
+    fn automatic(
+        &self,
+        cards: &mut Cards,
+        auto: &mut HashMap<usize, usize>,
+        agent: Option<&str>,
+        dir: &str,
+        at: i64,
+        base: &str,
+    ) -> Option<usize> {
+        let (i, t) = self.turns.iter().enumerate().rev().find(|(_, t)| {
+            t.start <= at
+                && t.end.is_none_or(|end| at <= end)
+                && agent.map_or(t.dir == dir, |id| t.identity() == id)
+        })?;
+        Some(*auto.entry(i).or_insert_with(|| {
+            let ordinal = self.turns[..i]
+                .iter()
+                .filter(|other| other.start == t.start && other.identity() == t.identity())
+                .count();
+            let id = sha256_hex(format!("{}/{}/{}", t.identity(), t.start, ordinal).as_bytes());
+            let mut card = Card::new(
+                id[..8].into(),
+                Plan {
+                    goal: t.text.clone(),
+                    ..Plan::default()
+                },
+                Some(t.identity()),
+                t.dir.clone(),
+                base.into(),
+                t.start,
+            );
+            card.auto = true;
             card.turns.push(i);
-            if !t.open(){card.state="done".into();card.end=t.end;}
+            if !t.open() {
+                card.state = "done".into();
+                card.end = t.end;
+            }
             cards.items.push(card);
-            cards.items.len()-1
+            cards.items.len() - 1
         }))
     }
 
-    pub fn detail(&self,card:&Card)->Value{
-        let mut value=json!(card);
-        let turns=card.turns.iter().map(|&i|&self.turns[i]).collect::<Vec<_>>();
-        let reply=turns.iter().rev().find_map(|t|t.reply.as_ref());
-        value["auto"]=json!(card.auto);
-        value["actual"]=json!(card.actual);
-        value["pending"]=json!(card.pending);
-        value["landed"]=json!(card.landed);
-        value["requests"]=json!(turns.iter().map(|t|json!({"start":t.start,"text":t.text,"reply":t.reply})).collect::<Vec<_>>());
-        value["reply"]=json!(reply);
-        if card.result.is_none() && reply.is_some(){
-            value["result"]=json!(reply);
-            value["result_from"]=json!("reply");
+    pub fn detail(&self, card: &Card) -> Value {
+        let mut value = json!(card);
+        let turns = card
+            .turns
+            .iter()
+            .map(|&i| &self.turns[i])
+            .collect::<Vec<_>>();
+        let reply = turns.iter().rev().find_map(|t| t.reply.as_ref());
+        value["auto"] = json!(card.auto);
+        value["actual"] = json!(card.actual);
+        value["pending"] = json!(card.pending);
+        value["landed"] = json!(card.landed);
+        value["requests"] = json!(
+            turns
+                .iter()
+                .map(|t| json!({"start":t.start,"text":t.text,"reply":t.reply}))
+                .collect::<Vec<_>>()
+        );
+        value["reply"] = json!(reply);
+        value["turns_available"] = json!(self.available);
+        if card.result.is_none() && reply.is_some() {
+            value["result"] = json!(reply);
+            value["result_from"] = json!("reply");
         }
         value
     }
@@ -115,36 +231,64 @@ impl History{
 
 #[derive(Deserialize)]
 struct Change {
-    id:String,
-    state:String,
-    dir:Option<Directory>,
-    versions:Vec<Version>,
-    landings:Vec<Landing>,
+    id: String,
+    state: String,
+    dir: Option<Directory>,
+    versions: Vec<Version>,
+    #[serde(default)]
+    landings: Vec<Landing>,
 }
 #[derive(Deserialize)]
-struct Directory{path:String}
+struct Directory {
+    path: String,
+}
 #[derive(Deserialize)]
-struct Version{commit:String,base:String,created:i64,who:Who}
+struct Version {
+    commit: String,
+    base: String,
+    created: i64,
+    who: Who,
+}
 #[derive(Deserialize)]
-struct Who{agent:Option<String>}
+struct Who {
+    agent: Option<String>,
+}
 #[derive(Deserialize)]
-struct Landing{version:String,main_commit:String,live:bool}
+struct Landing {
+    version: String,
+    main_commit: String,
+    live: bool,
+}
 
-fn diff(git:&Git,batches:&HashMap<&str,(usize,&str)>,cards:&mut Cards)->Result<()>{
-    if batches.is_empty(){return Ok(())}
+fn diff(git: &Git, batches: &HashMap<&str, (usize, &str)>, cards: &mut Cards) -> Result<()> {
+    if batches.is_empty() {
+        return Ok(());
+    }
     // diff-tree --stdin 把每个版本的提交号放在它的文件列表前。
-    let mut input=String::new();
-    for (commit,(_,base)) in batches{
+    let mut input = String::new();
+    for (commit, (_, base)) in batches {
         input.push_str(&format!("{commit} {base}\n"));
     }
-    let out=git.run_input(&["diff-tree","--stdin","--name-only","--no-renames","-r","-z"],Some(input.as_bytes()))?.checked(||"读取版本差异".into())?;
-    let mut current=None;
-    for part in out.stdout.split(|&b|b==0).filter(|s|!s.is_empty()){
-        let name=String::from_utf8_lossy(part);
-        if let Some(&(index,_))=batches.get(name.as_ref()){
-            current=Some(index);
-        }else{
-            let index=current.ok_or_else(||Error::new("git","版本差异缺少提交号"))?;
+    let out = git
+        .run_input(
+            &[
+                "diff-tree",
+                "--stdin",
+                "--name-only",
+                "--no-renames",
+                "-r",
+                "-z",
+            ],
+            Some(input.as_bytes()),
+        )?
+        .checked(|| "读取版本差异".into())?;
+    let mut current = None;
+    for part in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let name = String::from_utf8_lossy(part);
+        if let Some(&(index, _)) = batches.get(name.as_ref()) {
+            current = Some(index);
+        } else {
+            let index = current.ok_or_else(|| Error::new("git", "版本差异缺少提交号"))?;
             cards.items[index].actual.push(name.into_owned());
         }
     }
