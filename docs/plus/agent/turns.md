@@ -1,0 +1,78 @@
+# 请求记录（`aigit agent turns`）
+
+负责人 2026-12-27 定：前端按“我交代的一件事，现在走到哪了”来看。一次请求从用户发话开始，到 agent 停下结束。这一篇讲请求怎么记、怎么读、别的机器能看到什么。页面见 [web.md](../web.md)。
+
+## 记什么
+
+宿主 hook 已经送来开始和结束的时机，底座在中心的 `agent/turns/` 下记账，每个会话一个文件，只追加，一行一个 JSON：
+
+| 行 | 什么时候写 | 字段 |
+|---|---|---|
+| `start` | `TurnStart`；没有这个时机的宿主（`agy`），在没有进行中的请求时由第一次 `BeforeModel` 代替 | `at`、`agent`、`session`、`dir`、`text`、`text_cut` |
+| `end` | `TurnEnd`，且这次没有用 `Continue` 让它接着做 | `at`、`outcome`、`background`、`reply`、`reply_cut` |
+| `closed` | `SessionEnd` | `at` |
+
+- 时间是 Unix 秒，取 hook 进来的那一刻，等落地的时间不算在内。
+- `text` 是用户原话，`reply` 是 agent 停下时的最后一段话。宿主不给就是 `null`，不从别处猜。各留前 4000 个字符，截过的把 `text_cut` 或 `reply_cut` 记成 `true`。
+- 子 agent 的开始和结束不算请求，不记。
+- 记账不读目录状态，也不等目录锁。目录状态坏了照样记。记账失败只写标准错误，不影响记版本、送话和落地。
+- 文件名是 `store::key("<宿主>/<会话号>")`。没有会话号就不记。
+- 写入中断留下的半行，照 [who.md](who.md) 的办法用换行隔开，读时跳过。
+
+## 适配器给什么
+
+`HookEvent` 加 `prompt`，`TurnEnd` 加 `reply`，都是可空字段，协议版本不变。
+
+- Claude、Codex：`UserPromptSubmit` 的 `prompt`，`Stop` 的 `last_assistant_message`。
+- `agy`、`dsh`：现在的 hook 里没有，留空。
+
+## 怎么读
+
+`aigit agent turns [--since <Unix 秒>] [--json]`，按开始时间排序。`--since` 只给在那以后还没结束的请求，文件最后修改早于它的不打开。
+
+```json
+{"ok":true,"turns":[{
+  "agent":"codex","session":"01a2…","dir":"/w/a",
+  "start":1798384000,"end":1798384300,"state":"done",
+  "text":"…","text_cut":false,"reply":"…","reply_cut":false,
+  "last_seen":1798384300}]}
+```
+
+`state` 从账里算，不另存：
+
+| `state` | 意思 |
+|---|---|
+| `running` | 有开始，没有结束，也没有后来的请求 |
+| `waiting` | 停下了，宿主说后台还有活在跑，之后没有新的请求 |
+| `done` | 正常停下，或宿主没说有没有出错 |
+| `failed` | 宿主说这一轮出错、被打断或到了上限 |
+| `lost` | 没看到结束，就有了下一次请求或会话已经关了。`end` 是 `null` |
+
+`last_seen` 是最近一次看到这个会话动的时间：请求自己的开始和结束，加上目录状态里同一会话的 `last_hook`。`running` 只说明没看到结束，宿主被强行结束时也会停在这里，读的一方要把 `last_seen` 一起显示。
+
+一次请求里一个会话停下几次（被叫醒接着做），只要中间没有新的开始，取最后一次停下的结果。
+
+## 别的机器能看到什么
+
+`aigit-message` 刷新会话名单时一并上报请求，**只报 `agent`、`session`、`start`、`end`、`state`**。原话和回复留在本机。标题走已有的会话名单。
+
+- 放在消息状态的独立扩展 `turns` 里，规则和会话名单一样：没变化不改，旧程序看不懂也不影响。
+- 只报最近 7 天、最多 500 次，超出的先去掉旧的。
+- 读不到本机记录时留着上一次报的，不报成空。
+
+`aigit message turns --json` 只读已经收到的数据，不联网、不刷新：
+
+```json
+{"ok":true,"machines":[{
+  "machine":"3e02…","local":false,
+  "turns_at":1798384000,"turns":[{"agent":"codex","session":"…","start":1,"end":2,"state":"done"}],
+  "sessions_at":1798384000,"sessions":[{"agent":"codex","session":"…","dir":"…","title":"…","idle_since":null}]}]}
+```
+
+那台机器还没报过请求时，`turns` 和 `turns_at` 是 `null`，和“报了，一次都没有”分开。
+
+## 还没做
+
+- 一个会话派给另一个会话的活，现在没有可靠的来源，不按时间猜。
+- `agy`、`dsh` 的原话。
+- 旧记录的清理。每次请求最多几十 KB，先看实际增长。

@@ -74,6 +74,7 @@
 | `agent/host-wire.md` | 外部宿主子插件协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
 | `agent/host-setup.md` | 外部宿主批量装卸协议（`aigit-agent host setup`） |
 | [agent/who.md](plus/agent/who.md) | `aigit who` 查询文件写入历史 |
+| [agent/turns.md](plus/agent/turns.md) | `aigit agent turns` 请求记录：从用户发话到 agent 停下 |
 | [review.md](plus/review.md) | `aigit review` 检查相似代码 |
 | [test.md](plus/test.md) | `aigit-test` 主干测试、按块归因和投递 |
 | [test-local.md](plus/test-local.md) | `aigit test local` 选块与 `exec` 指定命令 |
