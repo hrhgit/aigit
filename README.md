@@ -2,6 +2,8 @@
 
 面向 agent 的版本管理：多个工作目录接到一个中心，改动的版本随时互相看得见，冲突早发现，做完的部分排队原子落到主干。
 
+> aigit 目前仍是实验版本，后续升级可能包含破坏性变更。
+
 ## 安装
 
 打包与安装流程见 [docs/release.md](docs/release.md)（直接跑 `release/package.sh` 就会自动编译，无需先跑 `cargo build --release`）：
