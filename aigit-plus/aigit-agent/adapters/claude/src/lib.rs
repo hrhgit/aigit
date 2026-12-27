@@ -183,6 +183,13 @@ fn parse_payload(
         "SessionEnd" => (Moment::SessionEnd, None),
         _ => return Ok(None),
     };
+    let prompt = (moment == Moment::TurnStart)
+        .then(|| fields::original_text(obj, "prompt"))
+        .flatten()
+        .filter(|text| {
+            let text = text.trim();
+            !(text.starts_with("<task-notification>") && text.ends_with("</task-notification>"))
+        });
     let turn_end = (moment == Moment::TurnEnd)
         .then(|| parse_turn_end(obj, event_name))
         .transpose()?;
@@ -196,6 +203,7 @@ fn parse_payload(
         subagent,
         cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
         tool: phase.map(|after| parse_tool(obj, after)).transpose()?,
+        prompt,
         turn_end,
         raw: Value::Null,
     }))
@@ -343,6 +351,7 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
         background,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
+        reply: fields::original_text(obj, "last_assistant_message"),
     }))
 }
 

@@ -142,6 +142,7 @@ fn assert_logged_codex_events(log_path: &Path) {
             outcome: TurnOutcome::Normal,
             background: None,
             can_continue: true,
+            reply: Some("All set.".into()),
             continued: false,
         })
     );

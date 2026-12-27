@@ -408,6 +408,7 @@ fn parse_turn_end_complete_and_waiting_background() {
             outcome: aigit_agent::contract::TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
+            reply: None,
             continued: false,
         }
     );

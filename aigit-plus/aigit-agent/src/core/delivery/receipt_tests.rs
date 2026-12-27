@@ -16,6 +16,7 @@ fn event() -> HookEvent {
         subagent: None,
         cwd: None,
         tool: None,
+        prompt: None,
         turn_end: None,
         raw: Value::Null,
     }
@@ -291,6 +292,7 @@ fn stale_session_gen_pending_does_not_block_current_session_delivery() {
         outcome: TurnOutcome::Normal,
         background: Some(false),
         can_continue: true,
+        reply: None,
         continued: false,
     });
     let mut s_turn = s.clone();

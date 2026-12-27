@@ -172,6 +172,7 @@ mod tests {
             subagent: None,
             cwd: None,
             tool: None,
+            prompt: None,
             turn_end: None,
             raw,
         }

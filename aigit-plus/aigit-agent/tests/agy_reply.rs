@@ -11,6 +11,7 @@ fn make_event(moment: Moment, background: bool) -> HookEvent {
         outcome: TurnOutcome::Normal,
         background: Some(background),
         can_continue: true,
+        reply: None,
         continued: false,
     });
     HookEvent {
@@ -21,6 +22,7 @@ fn make_event(moment: Moment, background: bool) -> HookEvent {
         subagent: None,
         cwd: Some(PathBuf::from("/workspace/project")),
         tool: None,
+        prompt: None,
         turn_end,
         raw: json!({}),
     }

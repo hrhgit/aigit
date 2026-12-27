@@ -60,6 +60,9 @@ pub struct HookEvent {
     pub cwd: Option<PathBuf>,
     /// For `BeforeTool` and `AfterTool`.
     pub tool: Option<Tool>,
+    /// The user's original prompt when this hook reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     /// For `TurnEnd`.
     pub turn_end: Option<TurnEnd>,
     /// The payload as the host sent it.
@@ -87,6 +90,7 @@ impl HookEvent {
             subagent: self.subagent.clone(),
             cwd: self.cwd.clone(),
             tool: self.tool.clone(),
+            prompt: self.prompt.clone(),
             turn_end: self.turn_end.clone(),
             raw: Value::Null,
         }
@@ -213,6 +217,9 @@ pub struct TurnEnd {
     /// Some hosts report failed or post-hoc endings at the same moment.
     #[serde(default)]
     pub can_continue: bool,
+    /// The assistant's last message when the host reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
     /// This turn was itself kept going by a `Reply::Continue` (Claude's
     /// `stop_hook_active`, agy's `continuationActive`).
     #[serde(default)]

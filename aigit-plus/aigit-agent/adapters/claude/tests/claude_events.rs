@@ -64,6 +64,10 @@ fn parse_user_prompt_submit() {
 
     assert_eq!(event.host, "claude");
     assert_eq!(event.moment, Moment::TurnStart);
+    assert_eq!(
+        event.prompt.as_deref(),
+        Some("Write a function to calculate the factorial of a number")
+    );
     assert_eq!(event.session.as_deref(), Some("abc123"));
     assert_eq!(event.cwd.as_deref(), Some(Path::new("/work/demo")));
     assert!(event.tool.is_none());
@@ -112,6 +116,7 @@ fn parse_stop_variants() {
             outcome: TurnOutcome::Normal,
             background: Some(true),
             can_continue: true,
+            reply: Some("I've completed the refactoring.".into()),
             continued: true,
         })
     );
@@ -145,6 +150,7 @@ fn parse_stop_variants() {
             outcome: TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
+            reply: Some("Done.".into()),
             continued: false,
         })
     );
@@ -167,6 +173,7 @@ fn parse_stop_variants() {
             outcome: TurnOutcome::Normal,
             background: None,
             can_continue: true,
+            reply: None,
             continued: false,
         })
     );
@@ -215,6 +222,7 @@ fn parse_unrelated_hooks_return_none() {
             outcome: TurnOutcome::Failed,
             background: None,
             can_continue: false,
+            reply: None,
             continued: false,
         })
     );

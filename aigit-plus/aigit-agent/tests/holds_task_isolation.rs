@@ -55,6 +55,7 @@ fn mock_input(
             subagent: None,
             cwd: Some(cwd),
             tool,
+            prompt: None,
             turn_end: None,
             raw: Value::Null,
         },
@@ -314,6 +315,7 @@ fn m06_identified_foreground_hold_survives_reads_and_drains_on_unverified_stop()
         outcome: TurnOutcome::Normal,
         background: None,
         can_continue: true,
+        reply: None,
         continued: false,
     });
     assert_eq!(

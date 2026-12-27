@@ -132,6 +132,7 @@ fn assert_logged_claude_events(log_path: &Path) {
             outcome: TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
+            reply: None,
             continued: false,
         })
     );

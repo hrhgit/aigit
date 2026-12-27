@@ -16,6 +16,7 @@ fn moment_event(moment: Moment) -> HookEvent {
         subagent: None,
         cwd: None,
         tool: None,
+        prompt: None,
         turn_end: None,
         raw: Value::Null,
     }
@@ -458,6 +459,7 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
         outcome: TurnOutcome::Normal,
         background: Some(false),
         can_continue: true,
+        reply: None,
         continued: false,
     });
     let tt = Ticket::new();

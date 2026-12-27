@@ -1,6 +1,6 @@
 //! Publish a repository's session directory and read live delivery targets.
 
-use crate::store;
+use crate::{store, turns};
 use aigit_max_kit::{AgentCapabilities, AgentSession, Directory};
 use aigit_plugin_kit::aigit::SessionDelivery;
 use aigit_plugin_kit::{Result, aigit, git::Git, now};
@@ -9,7 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
-    let history = aigit::json(start, &["agent", "sessions", "--json"]);
+    let started_at = now();
+    let (history, live, turns) = std::thread::scope(|scope| {
+        let history = scope.spawn(|| aigit::json(start, &["agent", "sessions", "--json"]));
+        let turns = scope.spawn(|| turns::recent(start, started_at));
+        let live = live(start);
+        (history.join().unwrap(), live, turns.join().unwrap())
+    });
     let (records, errors, unavailable) = match &history {
         Some((true, reply)) if reply["ok"] == true => (
             reply["sessions"]
@@ -34,9 +40,11 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         _ => BTreeMap::new(),
     };
     let failed_hosts: BTreeSet<_> = errors.iter().filter_map(|e| e["agent"].as_str()).collect();
-    let live = live(start);
     store::update(git, &mut |state| {
         let seen_at = now();
+        if let Some(turns) = &turns {
+            state.update_turns(machine, seen_at, turns.clone());
+        }
         state.update_capabilities(machine, seen_at, |previous| {
             if unavailable {
                 return previous.clone();

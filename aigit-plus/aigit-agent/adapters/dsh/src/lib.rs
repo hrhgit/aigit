@@ -195,6 +195,7 @@ fn parse_payload(
         subagent,
         cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
         tool: parsed_tool,
+        prompt: None,
         turn_end,
         raw: Value::Null,
     }))
@@ -305,6 +306,7 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
         background,
         can_continue,
         continued,
+        reply: None,
     }))
 }
 
@@ -358,6 +360,7 @@ mod tests {
             subagent: None,
             cwd: None,
             tool: None,
+            prompt: None,
             turn_end: None,
             raw: Value::Null,
         };

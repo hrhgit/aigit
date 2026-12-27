@@ -48,6 +48,7 @@ mod core_status_speed;
 mod core_subagent;
 mod core_tell;
 mod core_turn;
+mod core_turns;
 mod core_version;
 mod core_where;
 mod deliver_words;

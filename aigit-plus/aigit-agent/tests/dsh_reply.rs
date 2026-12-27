@@ -39,6 +39,7 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
             outcome: aigit_agent::contract::TurnOutcome::Normal,
             background: Some(true),
             can_continue: true,
+            reply: None,
             continued: false,
         });
         let event = HookEvent {
@@ -49,6 +50,7 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
             subagent: None,
             cwd: Some(PathBuf::from("/work")),
             tool: None,
+            prompt: None,
             turn_end,
             raw: json!({}),
         };

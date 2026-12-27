@@ -156,6 +156,7 @@ fn parse_stop_complete_waiting_and_continued() {
             outcome: TurnOutcome::Normal,
             background: Some(true),
             can_continue: true,
+            reply: None,
             continued: false,
         })
     );
@@ -179,6 +180,7 @@ fn parse_stop_complete_waiting_and_continued() {
             outcome: TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
+            reply: None,
             continued: false,
         })
     );
@@ -199,6 +201,7 @@ fn parse_stop_complete_waiting_and_continued() {
             outcome: TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
+            reply: None,
             continued: true,
         })
     );

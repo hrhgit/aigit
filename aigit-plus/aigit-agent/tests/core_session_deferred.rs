@@ -90,6 +90,7 @@ fn hook_input(
             }),
             cwd: Some(cwd),
             tool,
+            prompt: None,
             turn_end: None,
             raw: Value::Null,
         },

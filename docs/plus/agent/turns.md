@@ -8,12 +8,13 @@
 
 | 行 | 什么时候写 | 字段 |
 |---|---|---|
-| `start` | `TurnStart`；没有这个时机的宿主（`agy`），在没有进行中的请求时由第一次 `BeforeModel` 代替 | `at`、`agent`、`session`、`dir`、`text`、`text_cut` |
+| `start` | `TurnStart`；或者没有进行中的请求，却看到 `BeforeModel` | `at`、`agent`、`session`、`dir`、`text`、`text_cut` |
 | `end` | `TurnEnd`，且这次没有用 `Continue` 让它接着做 | `at`、`outcome`、`background`、`reply`、`reply_cut` |
 | `closed` | `SessionEnd` | `at` |
 
 - 时间是 Unix 秒，取 hook 进来的那一刻，等落地的时间不算在内。
 - `text` 是用户原话，`reply` 是 agent 停下时的最后一段话。宿主不给就是 `null`，不从别处猜。各留前 4000 个字符，截过的把 `text_cut` 或 `reply_cut` 记成 `true`。
+- 不分宿主，只有一条规则：没有进行中的请求却在问模型，就是有一次没看到开头的请求，从看到的这一刻记起，`text` 是 `null`。`agy` 一直这样，别家在中途装上 hook、或停下后自己被后台任务叫起来时也这样。会话已经 `closed` 的，只有 `TurnStart` 才重新开始记。
 - 子 agent 的开始和结束不算请求，不记。
 - 记账不读目录状态，也不等目录锁。目录状态坏了照样记。记账失败只写标准错误，不影响记版本、送话和落地。
 - 文件名是 `store::key("<宿主>/<会话号>")`。没有会话号就不记。

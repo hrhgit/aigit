@@ -15,6 +15,7 @@ fn event() -> HookEvent {
         subagent: None,
         cwd: None,
         tool: None,
+        prompt: None,
         turn_end: None,
         raw: Value::Null,
     }

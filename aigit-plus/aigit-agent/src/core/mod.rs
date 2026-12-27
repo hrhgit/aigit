@@ -26,6 +26,7 @@ mod hold;
 mod hook;
 mod hook_after;
 mod hook_before;
+mod json_log;
 mod landing;
 mod looklog;
 mod origin;
@@ -50,6 +51,7 @@ mod tell;
 mod texts;
 mod turn;
 mod turn_wait;
+mod turns;
 mod wake;
 mod where_dir;
 mod who;
@@ -58,6 +60,7 @@ use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
+pub const TURNS_USAGE: &str = turns::USAGE;
 pub const WHO_USAGE: &str = who::USAGE;
 pub const START_USAGE: &str = start::USAGE;
 
@@ -147,6 +150,11 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
             }))
         }
         "start" => Some(start::command(&cwd, rest, leading_json)),
+        "turns" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = turns::command(&cwd, rest);
+            Some(finish(&value, json, turns::text))
+        }
         "who" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = who::command(&cwd, rest);

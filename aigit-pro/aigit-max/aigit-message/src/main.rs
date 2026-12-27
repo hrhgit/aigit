@@ -4,6 +4,7 @@ mod provider;
 mod sessions;
 mod store;
 mod target;
+mod turns;
 
 use aigit_max_kit::{MessageState, split_address};
 use aigit_plugin_kit::{Global, Result, err, git::Git};
@@ -64,6 +65,8 @@ enum Command {
         #[arg(long)]
         search: Option<String>,
     },
+    /// 查看已保存在本机的各机器请求概况。
+    Turns,
     #[command(hide = true)]
     MultiFacts,
 }
@@ -115,6 +118,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             agent.as_deref(),
             search.as_deref(),
         ),
+        Command::Turns => turns::command(&cli.global, &git, &start),
         Command::MultiFacts => unreachable!(),
     }
 }
@@ -392,7 +396,7 @@ fn sessions(
     }
     if !state.errors.is_empty() {
         text.push_str(&format!(
-            "\n{} 项会话或模型信息无法读取，详见 --json 的 extension_errors",
+            "\n{} 份目录报告无法读取，详见 --json 的 extension_errors",
             state.errors.len()
         ));
     }

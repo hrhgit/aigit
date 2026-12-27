@@ -51,6 +51,7 @@ mod tests {
             subagent: None,
             cwd: None,
             tool: None,
+            prompt: None,
             turn_end: None,
             raw: json!({"tag": tag, "pad": "x".repeat(pad_len)}),
         }

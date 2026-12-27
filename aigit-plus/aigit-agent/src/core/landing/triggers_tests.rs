@@ -216,6 +216,7 @@ fn may_land_allows_independent_actor_roles_at_all_moments() {
             subagent: None,
             cwd: None,
             tool: None,
+            prompt: None,
             turn_end: None,
             raw: json!({}),
         };

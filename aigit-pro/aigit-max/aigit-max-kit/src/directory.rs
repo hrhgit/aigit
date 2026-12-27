@@ -1,4 +1,4 @@
-//! 按需解读会话和能力目录。原始快照始终保存在消息状态中。
+//! 按需解读会话、能力和请求目录。原始快照始终保存在消息状态中。
 use crate::MessageState;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -38,10 +38,37 @@ pub struct CapabilitySnapshot {
     pub agents: BTreeMap<String, AgentCapabilities>,
 }
 
+/// The five request fields the message plugin shares with other machines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTurn {
+    pub agent: String,
+    pub session: String,
+    pub start: u64,
+    pub end: Option<u64>,
+    pub state: TurnState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnState {
+    Running,
+    Waiting,
+    Done,
+    Failed,
+    Lost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSnapshot {
+    pub seen_at: i64,
+    pub turns: Vec<AgentTurn>,
+}
+
 #[derive(Debug, Default)]
 pub struct Directory {
     pub sessions: BTreeMap<String, SessionSnapshot>,
     pub capabilities: BTreeMap<String, CapabilitySnapshot>,
+    pub turns: BTreeMap<String, TurnSnapshot>,
     pub errors: Vec<DirectoryError>,
 }
 
@@ -53,6 +80,7 @@ pub struct DirectoryError {
 
 const SESSIONS: &str = "sessions";
 const CAPABILITIES: &str = "capabilities";
+const TURNS: &str = "turns";
 
 impl MessageState {
     pub fn directory(&self) -> Directory {
@@ -75,9 +103,17 @@ impl MessageState {
                     })
             },
         );
+        let turns = self.reports(TURNS, &mut errors, |snapshot: &TurnSnapshot| {
+            snapshot.seen_at > 0
+                && snapshot
+                    .turns
+                    .iter()
+                    .all(|entry| !entry.agent.is_empty() && !entry.session.is_empty())
+        });
         Directory {
             sessions,
             capabilities,
+            turns,
             errors,
         }
     }
@@ -122,6 +158,10 @@ impl MessageState {
         self.update_report::<Vec<AgentSession>>(SESSIONS, "sessions", machine, now, |previous| {
             update(previous)
         });
+    }
+
+    pub fn update_turns(&mut self, machine: &str, now: i64, turns: Vec<AgentTurn>) {
+        self.update_report(TURNS, "turns", machine, now, |_| turns);
     }
 
     pub fn update_capabilities(

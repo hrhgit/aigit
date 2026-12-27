@@ -156,6 +156,9 @@ fn parse_payload(
     let parsed_tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool)
         .then(|| parse_tool(&moment, obj))
         .transpose()?;
+    let prompt = (moment == Moment::TurnStart)
+        .then(|| fields::original_text(obj, "prompt"))
+        .flatten();
     let turn_end = (moment == Moment::TurnEnd)
         .then(|| parse_turn_end(obj, event_name))
         .transpose()?;
@@ -169,6 +172,7 @@ fn parse_payload(
         subagent,
         cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
         tool: parsed_tool,
+        prompt,
         turn_end,
         raw: Value::Null,
     }))
@@ -496,5 +500,6 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
         background,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
+        reply: fields::original_text(obj, "last_assistant_message"),
     }))
 }

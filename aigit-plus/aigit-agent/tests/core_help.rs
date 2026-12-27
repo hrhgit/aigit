@@ -29,6 +29,7 @@ fn help_prints_usage_and_runs_nothing() {
         "note",
         "context",
         "wake-token",
+        "turns",
         "on-event",
         "hook",
         "hosts",

@@ -87,6 +87,7 @@ fn make_input(
             subagent: None,
             cwd: Some(cwd),
             tool: None,
+            prompt: None,
             turn_end,
             raw: Value::Null,
         },
@@ -128,6 +129,7 @@ fn idle_turn(
             outcome: TurnOutcome::Normal,
             background: confirmed.then_some(false),
             can_continue: true,
+            reply: None,
             continued: false,
         }),
     );

@@ -25,6 +25,7 @@ fn event(host: &str, moment: Moment, session: Option<&str>, sub: Option<&str>) -
         }),
         cwd: None,
         tool: None,
+        prompt: None,
         turn_end: None,
         raw: Value::Null,
     }

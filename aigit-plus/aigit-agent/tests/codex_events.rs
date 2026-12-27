@@ -42,6 +42,7 @@ fn parse_session_start_and_turn_start_and_before_model() {
     });
     let ev = host.parse(None, &prompt_payload).unwrap().unwrap();
     assert_eq!(ev.moment, Moment::TurnStart);
+    assert_eq!(ev.prompt.as_deref(), Some("Fix the parser"));
     assert_eq!(ev.session.as_deref(), Some("thr_session_1"));
     assert_eq!(ev.cwd, Some(PathBuf::from("/work/repo")));
     assert_eq!(ev.tool, None);
@@ -131,6 +132,7 @@ fn parse_stop_dispositions_and_continued() {
             outcome: TurnOutcome::Normal,
             background: None,
             can_continue: true,
+            reply: Some("Done.".into()),
             continued: false,
         })
     );
@@ -150,6 +152,7 @@ fn parse_stop_dispositions_and_continued() {
             outcome: TurnOutcome::Normal,
             background: None,
             can_continue: true,
+            reply: Some("Resolved conflict.".into()),
             continued: true,
         })
     );
@@ -198,6 +201,7 @@ fn parse_stop_failed_and_waiting_background_variants() {
             outcome: TurnOutcome::Failed,
             background: None,
             can_continue: true,
+            reply: None,
             continued: false,
         })
     );

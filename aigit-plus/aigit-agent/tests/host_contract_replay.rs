@@ -93,6 +93,7 @@ fn tool_event(host: &str, moment: Moment, cwd: PathBuf, session: &str, tool: Too
         subagent: None,
         cwd: Some(cwd),
         tool: Some(tool),
+        prompt: None,
         turn_end: None,
         raw: Value::Null,
     }
@@ -132,6 +133,7 @@ fn fifth_input(
             subagent: None,
             cwd: Some(cwd),
             tool: None,
+            prompt: None,
             turn_end: None,
             raw: Value::Null,
         },
@@ -289,6 +291,7 @@ fn deferred_lineage_runs_outside_directory_lock_and_is_cached() {
             background: Some(false),
             task_id: None,
         }),
+        prompt: None,
         turn_end: None,
         raw: Value::Null,
     };
@@ -452,6 +455,7 @@ fn fictional_fifth_host_drives_session_holds_and_before_model_reclaim() {
         outcome: TurnOutcome::Normal,
         background: None,
         can_continue: true,
+        reply: None,
         continued: false,
     });
     assert_eq!(common::replay::input(&end, &NoResolvers), Reply::Nothing);
@@ -566,6 +570,7 @@ fn fictional_fifth_host_gates_turn_end_continue_by_capability() {
         outcome: TurnOutcome::Normal,
         background: Some(false),
         can_continue: false,
+        reply: None,
         continued: false,
     });
     assert_eq!(
@@ -587,6 +592,7 @@ fn fictional_fifth_host_gates_turn_end_continue_by_capability() {
         outcome: TurnOutcome::Normal,
         background: Some(false),
         can_continue: true,
+        reply: None,
         continued: false,
     });
     let cont_reply = common::replay::input(&stop_cont, &NoResolvers);

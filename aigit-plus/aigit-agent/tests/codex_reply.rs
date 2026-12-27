@@ -11,6 +11,7 @@ fn event_for(moment: Moment) -> HookEvent {
         outcome: TurnOutcome::Normal,
         background: Some(false),
         can_continue: true,
+        reply: None,
         continued: false,
     });
     HookEvent {
@@ -21,6 +22,7 @@ fn event_for(moment: Moment) -> HookEvent {
         subagent: None,
         cwd: Some(PathBuf::from("/work/repo")),
         tool: None,
+        prompt: None,
         turn_end,
         raw: json!({}),
     }

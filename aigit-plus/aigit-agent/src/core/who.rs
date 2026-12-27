@@ -2,15 +2,15 @@
 //! an aigit version. Each work directory shares its logs across sessions,
 //! split by repository-relative path so a lookup reads one shard per directory.
 
+use super::json_log;
 use super::place::Place;
 use super::record::Step;
 use super::store;
 use crate::contract::HookEvent;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 pub const USAGE: &str = "用法：aigit who <文件> [--json]：查看 hook 记录到的文件修改者和对应版本";
 
@@ -103,34 +103,10 @@ pub(super) fn record(place: &Place, step: &Step, event: &HookEvent) -> Result<()
     let log_dir = log_root(&place.data()).join(store::key(&dir));
     fs::create_dir_all(&log_dir).map_err(|e| format!("创建文件修改记录目录失败：{e}"))?;
     for (shard, batch) in batches {
-        append_batch(&log_dir.join(shard_name(shard)), &batch)
+        json_log::append(&log_dir.join(shard_name(shard)), &batch)
             .map_err(|e| format!("写入文件修改记录失败：{e}"))?;
     }
     Ok(())
-}
-
-/// Append one shard's rows together. The existing work-directory
-/// lock serializes writers for this log. If a prior process stopped mid-line,
-/// separate its incomplete row from the next complete one.
-fn append_batch(path: &Path, batch: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
-    let needs_separator = match file.metadata()?.len() {
-        0 => false,
-        _ => {
-            file.seek(SeekFrom::End(-1))?;
-            let mut last = [0u8; 1];
-            file.read_exact(&mut last)?;
-            last[0] != b'\n'
-        }
-    };
-    if needs_separator {
-        file.write_all(b"\n")?;
-    }
-    file.write_all(batch)
 }
 
 pub(super) fn file_objects(
@@ -213,7 +189,7 @@ pub(super) fn latest_in_dir(
     let paths: std::collections::BTreeSet<_> = files.iter().map(String::as_str).collect();
     let shards: std::collections::BTreeSet<_> = paths.iter().map(|path| path_shard(path)).collect();
     for shard in shards {
-        read_shard(&dir.join(shard_name(shard)), |row| {
+        json_log::read::<Value>(&dir.join(shard_name(shard)), |row| {
             if let Some(path) = row["path"].as_str()
                 && paths.contains(path)
             {
@@ -246,7 +222,7 @@ fn read_entries(root: &Path, wanted: &str) -> io::Result<Vec<Value>> {
             }
             continue;
         }
-        read_shard(&entry.path().join(&shard), |row| {
+        json_log::read::<Value>(&entry.path().join(&shard), |row| {
             if row["path"].as_str() == Some(wanted) {
                 entries.push(row);
             }
@@ -254,26 +230,6 @@ fn read_entries(root: &Path, wanted: &str) -> io::Result<Vec<Value>> {
     }
     entries.sort_by_key(|row| row["at"].as_u64().unwrap_or(0));
     Ok(entries)
-}
-
-fn read_shard(path: &Path, mut accept: impl FnMut(Value)) -> io::Result<()> {
-    let mut reader = match fs::File::open(path) {
-        Ok(file) => BufReader::new(file),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        reader.read_until(b'\n', &mut line)?;
-        // A concurrent append may have exposed only part of its last row.
-        if line.last() != Some(&b'\n') {
-            return Ok(());
-        }
-        if let Ok(row) = serde_json::from_slice(&line) {
-            accept(row);
-        }
-    }
 }
 
 fn failure(code: &str, message: impl Into<String>) -> Value {

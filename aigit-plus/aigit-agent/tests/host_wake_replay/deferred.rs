@@ -92,6 +92,7 @@ fn sub_read_input(cwd: PathBuf, session: &str, id: &str, parent: Option<&str>) -
                 background: Some(false),
                 task_id: None,
             }),
+            prompt: None,
             turn_end: None,
             raw: Value::Null,
         },
@@ -284,6 +285,7 @@ fn deferred_wake_address_rejects_stale_session_writeback() {
             outcome: TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
+            reply: None,
             continued: false,
         }),
     );

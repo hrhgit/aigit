@@ -97,3 +97,153 @@ fn incompatible_base_rejects_batch_without_replacing_local_or_published_state() 
         assert_eq!(saved(&repo), original);
     }
 }
+
+fn turn(start: u64, session: &str) -> Value {
+    json!({"agent":"codex","session":session,"start":start,"end":null,"state":"running"})
+}
+
+fn turn_view(repo: &TestRepo) -> Vec<Value> {
+    let output = repo.exec(PROGRAM, &repo.repo, &["turns", "--json"], &[], None);
+    assert_eq!(output.code, 0, "{output:?}");
+    assert_eq!(output.json["ok"], true);
+    output.json["machines"].as_array().unwrap().clone()
+}
+
+#[test]
+fn turn_view_reads_merged_machines_and_distinguishes_missing_from_empty() {
+    let repo = TestRepo::new("aigit-message", "remote-turns", PROGRAM);
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    repo.init_aigit();
+    let local_view = turn_view(&repo);
+    assert_eq!(local_view.len(), 1);
+    assert_eq!(local_view[0]["local"], true);
+    assert!(local_view[0]["turns"].is_null() && local_view[0]["turns_at"].is_null());
+    assert!(!repo.data_dir().join("message/state.json").exists());
+
+    let actual = turn(17, "remote-session");
+    let remote = json!({
+        "format":1, "clock":0, "messages":{},
+        "turns":{"other":{"seen_at":18,"turns":[actual]},"empty":{"seen_at":19,"turns":[]}},
+        "sessions":{"other":{"seen_at":16,"sessions":[{
+            "agent":"codex","session":"remote-session","dir":"/other","title":"Review","idle_since":null
+        }]},"legacy":{"seen_at":21,"sessions":[]}}
+    });
+    let received = receive(&repo, &[("other", remote)]);
+    assert_eq!(received.code, 0, "{received:?}");
+    let original = saved(&repo);
+    let machines = turn_view(&repo);
+    let machine = |id| machines.iter().find(|row| row["machine"] == id).unwrap();
+    assert_eq!(machine("other")["local"], false);
+    assert_eq!(machine("other")["turns_at"], 18);
+    assert_eq!(machine("other")["turns"], json!([actual]));
+    assert_eq!(machine("other")["sessions_at"], 16);
+    assert_eq!(machine("other")["sessions"][0]["title"], "Review");
+    assert_eq!(machine("empty")["turns"], json!([]));
+    assert_eq!(machine("empty")["turns_at"], 19);
+    assert!(machine("legacy")["turns"].is_null() && machine("legacy")["turns_at"].is_null());
+    assert_eq!(saved(&repo), original);
+    let text = repo.exec(PROGRAM, &repo.repo, &["turns"], &[], None);
+    assert_eq!(text.code, 0, "{text:?}");
+    assert_eq!(text.out.lines().count(), machines.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn turn_refresh_caps_and_projects_records_and_preserves_report_on_failure() {
+    use aigit_plugin_kit::now;
+
+    let mut repo = TestRepo::new("aigit-message", "refresh-turns", PROGRAM);
+    let script = repo.root.join("fake-aigit");
+    let start = now() as u64 - 600;
+    let mut records: Vec<_> = (0..501).rev().map(|i| turn(start + i, "s")).collect();
+    records[0]["text"] = json!("private original prompt");
+    records[0]["reply"] = json!("private assistant response");
+    records[0]["dir"] = json!("/private/path");
+    records[0]["last_seen"] = json!(start + 501);
+    let first_reply = json!({"ok":true,"turns":records});
+    repo.write(&repo.repo, "turn-reply.json", &first_reply.to_string());
+    repo.write_exec(
+        &script,
+        r#"#!/bin/sh
+touch "started-$2"
+for i in $(seq 1 150); do
+  if [ -f started-sessions ] && [ -f started-status ] && [ -f started-turns ]; then
+    break
+  fi
+  sleep 0.02
+done
+test -f started-sessions && test -f started-status && test -f started-turns || exit 3
+case "$*" in
+  "agent sessions --json") echo '{"ok":true,"sessions":[]}' ;;
+  "agent status --json") echo '{"ok":true,"dirs":[]}' ;;
+  "agent turns --since "*" --json")
+    echo "$4" > query-since
+    cat turn-reply.json
+    test ! -f broken
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    repo.set_env("AIGIT_EXE", script.to_string_lossy().into_owned());
+    let refresh = || {
+        let request = json!({"protocol":1,"op":"refresh","machine":"b"});
+        let response = repo.exec(
+            PROGRAM,
+            &repo.repo,
+            &["multi-facts", "--json"],
+            &[],
+            Some(&serde_json::to_vec(&request).unwrap()),
+        );
+        assert_eq!(response.code, 0, "{response:?}");
+        serde_json::from_slice::<Value>(&saved(&repo)).unwrap()
+    };
+
+    let before = now() - 7 * 86400;
+    repo.write(&repo.repo, "broken", "");
+    assert!(refresh().get("turns").is_none());
+    fs::remove_file(repo.repo.join("broken")).unwrap();
+    let mut state = refresh();
+    let since: i64 = fs::read_to_string(repo.repo.join("query-since"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((before..=now() - 7 * 86400).contains(&since));
+    let state_path = repo.data_dir().join("message/state.json");
+    // An earlier timestamp makes any accidental update observable in the same second.
+    state["turns"]["b"]["seen_at"] = json!(17);
+    fs::write(&state_path, state.to_string()).unwrap();
+    let report = &state["turns"]["b"];
+    let reported = report["turns"].as_array().unwrap();
+    assert_eq!(reported.len(), 500);
+    assert_eq!(reported[0], turn(start + 1, "s"));
+    assert_eq!(reported[499], turn(start + 500, "s"));
+    let bytes = fs::read_to_string(&state_path).unwrap();
+    for word in [
+        "private original prompt",
+        "private assistant response",
+        "/private/path",
+        "last_seen",
+    ] {
+        assert!(!bytes.contains(word), "leaked {word}");
+    }
+
+    // Changes to local-only wording leave the whole report, including seen_at, intact.
+    let mut changed_text = first_reply;
+    changed_text["turns"][0]["text"] = json!("different private wording");
+    repo.write(&repo.repo, "turn-reply.json", &changed_text.to_string());
+    assert_eq!(&refresh()["turns"]["b"], report);
+
+    repo.write(&repo.repo, "broken", "");
+    repo.write(&repo.repo, "turn-reply.json", r#"{"ok":true,"turns":[]}"#);
+    assert_eq!(&refresh()["turns"]["b"], report);
+
+    fs::remove_file(repo.repo.join("broken")).unwrap();
+    repo.write(&repo.repo, "turn-reply.json", r#"{"ok":true}"#);
+    assert_eq!(&refresh()["turns"]["b"], report);
+    repo.write(&repo.repo, "turn-reply.json", r#"{"ok":true,"turns":[]}"#);
+    let cleared = refresh();
+    assert_eq!(cleared["turns"]["b"]["turns"], json!([]));
+    assert!(cleared["turns"]["b"]["seen_at"].as_i64() > report["seen_at"].as_i64());
+}

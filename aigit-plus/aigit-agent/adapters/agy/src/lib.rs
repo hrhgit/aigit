@@ -216,6 +216,7 @@ fn parse_payload(
         subagent,
         cwd,
         tool: parsed_tool,
+        prompt: None,
         turn_end,
         raw: Value::Null,
     }))
@@ -473,5 +474,6 @@ fn parse_turn_end(obj: &Obj) -> Result<TurnEnd, String> {
         background: fully_idle.map(|idle| !idle),
         can_continue: true,
         continued,
+        reply: None,
     }))
 }

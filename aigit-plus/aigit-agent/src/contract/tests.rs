@@ -17,6 +17,7 @@ fn bare_event(host: &str, moment: Moment) -> HookEvent {
         subagent: None,
         cwd: None,
         tool: None,
+        prompt: None,
         turn_end: None,
         raw: Value::Null,
     }
@@ -159,6 +160,7 @@ fn disposition_is_derived_from_orthogonal_outcome_and_background() {
             outcome,
             background,
             can_continue: false,
+            reply: None,
             continued: false,
         };
         assert_eq!(te.disposition(), expected, "{outcome:?} / {background:?}");
@@ -495,6 +497,7 @@ fn default_host_parse_and_normalize_contract() {
         outcome: TurnOutcome::Normal,
         background: Some(false),
         can_continue: false,
+        reply: None,
         continued: false,
     });
     assert!(!host.normalize(&turn_end).replies.continue_turn);

@@ -51,6 +51,7 @@ aigit board delete task
 ```sh
 aigit multi status --json
 aigit message sessions
+aigit message turns [--json]
 aigit message sessions --machine <机器名或完整机器号> --agent codex --search review
 aigit message send <完整机器号> "请看一下共享板里的方案"
 aigit message send <完整机器号> "请继续检查" --to-agent codex --to-session session-id
@@ -73,6 +74,8 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 ```
 
 升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
+
+刷新会话名单时一并上报最近 7 天、最多 500 条[请求记录](../plus/agent/turns.md)，只含宿主、会话号、起止时间和状态。原话和回复留在本机，标题随已有的会话名单走。读取请求失败时沿用上次上报的数据，内容相同则保留原上报时间。`aigit message turns [--json]` 只读本机已保存的各机器概况，尚未上报的机器在 JSON 中以 `turns: null` 和 `turns_at: null` 表示。
 
 发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。无论使用机器名、标题还是机器号，消息事实内部都保存解析后的准确机器号和会话号。
 

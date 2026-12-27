@@ -33,6 +33,7 @@ fn input(moment: Moment, cwd: PathBuf, session: &str, replies: ReplyCapabilities
             subagent: None,
             cwd: Some(cwd),
             tool: None,
+            prompt: None,
             turn_end: None,
             raw: Value::Null,
         },
@@ -102,6 +103,7 @@ fn turn_end(scene: &Scene, session: &str) -> HookInput {
         outcome: TurnOutcome::Normal,
         background: Some(false),
         can_continue: true,
+        reply: None,
         continued: false,
     });
     stop

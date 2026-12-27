@@ -41,6 +41,14 @@ pub fn opt_str(obj: &Obj, key: &str) -> Result<Option<String>, String> {
     Ok(s.and_then(trim_non_empty))
 }
 
+/// Keep the host's exact wording, including any surrounding whitespace.
+pub fn original_text(obj: &Obj, key: &str) -> Option<String> {
+    obj.get(key)?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// Raw turn-end facts supplied by one host adapter.
 pub struct RawTurnEnd {
     pub failed: bool,
@@ -48,6 +56,7 @@ pub struct RawTurnEnd {
     pub background: Option<bool>,
     pub can_continue: bool,
     pub continued: bool,
+    pub reply: Option<String>,
 }
 
 /// Single turn-end rule for all four hosts.
@@ -63,6 +72,7 @@ pub fn build_turn_end(raw: RawTurnEnd) -> TurnEnd {
         outcome,
         background: raw.background,
         can_continue: raw.can_continue,
+        reply: raw.reply,
         continued: raw.continued,
     }
 }

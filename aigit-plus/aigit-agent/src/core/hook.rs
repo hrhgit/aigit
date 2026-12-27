@@ -15,8 +15,8 @@ use super::run::now;
 use super::session;
 use super::snapshot::Snapshot;
 use super::state::{self, DirState, Locked};
-use super::turn;
 use super::where_dir::{self, Target};
+use super::{turn, turns};
 use crate::contract::{HookEvent, HookInput, HookResolvers, Moment, Reply, ReplyCapabilities};
 use aigit_plugin_kit::center::Client;
 
@@ -39,6 +39,7 @@ pub(super) fn decide_with(
     ticket: &Ticket,
 ) -> Result<Reply, String> {
     let event = &input.event;
+    let observed_at = turns::records(event).then(now);
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(resolved) = where_dir::resolve(event, cwd) else {
         return Ok(Reply::Nothing);
@@ -72,33 +73,59 @@ pub(super) fn decide_with(
             None => Ok(Reply::Nothing),
         };
     }
+    if let Some(at) = observed_at {
+        turns::before_decision(&call.place, event, at);
+    }
+    let reply = decide_in_place(
+        &mut call,
+        input,
+        resolvers,
+        visitor,
+        resolved.cwd_place.as_ref(),
+        &resolved.main_warnings,
+    );
+    if let Some(at) = observed_at {
+        turns::after_decision(&call.place, event, at, reply.as_ref().ok());
+    }
+    reply
+}
+
+fn decide_in_place(
+    call: &mut Call,
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
+    visitor: bool,
+    cwd_place: Option<&Place>,
+    main_warnings: &[String],
+) -> Result<Reply, String> {
+    let event = call.event;
     let dir = call.place.root.to_string_lossy().into_owned();
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers`.
     let mut locked = state::lock_light(&call.place.data(), &dir).inspect_err(|_| {
         if matches!(event.moment, Moment::AfterTool | Moment::TurnEnd) {
-            record_without_state(&mut call);
+            record_without_state(call);
         }
     })?;
     let at = now();
     if visitor {
         return Ok(decide_visitor(
-            &mut call,
+            call,
             locked,
             at,
-            resolved.cwd_place.as_ref(),
+            cwd_place,
             resolvers.binding(),
-            &resolved.main_warnings,
+            main_warnings,
         ));
     }
-    ticket.bind(&call.place);
+    call.ticket.bind(&call.place);
     hold::expire_stale(&mut locked.state, at);
     let Some(locked) = session::enter(locked, &call.place, input, resolvers, at, false)? else {
         return Ok(Reply::Nothing);
     };
     call.aigit
         .set_agent(session::agent_env_for(&locked.state, event));
-    let reply = dispatch_moment(&call, locked, at, &resolved.main_warnings);
+    let reply = dispatch_moment(call, locked, at, main_warnings);
     if event.moment == Moment::SessionStart && event.subagent.is_none() {
         session::prune_stale_dirs(&call.place, &dir);
     }
