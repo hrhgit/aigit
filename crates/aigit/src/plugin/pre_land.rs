@@ -86,10 +86,7 @@ pub(crate) fn ask_and_submit(
     let input = build_input(center, entry)?;
     let stop = || -> Result<bool> {
         let resp = center.ask(json!({"op": "queue", "entry": entry_id}))?;
-        let cur = &resp["entries"][0];
-        let state = cur["state"].as_str().unwrap_or("");
-        let same_cand = cur["candidate"].as_str() == Some(candidate);
-        Ok(!is_in_line(state) || !same_cand)
+        Ok(check_obsolete(&resp["entries"][0], candidate))
     };
 
     center.done();
@@ -148,6 +145,28 @@ pub(crate) fn ask_and_submit(
             Ok(true)
         }
     }
+}
+
+fn check_obsolete(current: &Value, candidate: &str) -> bool {
+    if !current["state"].as_str().is_some_and(is_in_line) {
+        return true;
+    }
+    // An in-place replacement clears the candidate before building its successor.
+    // Stopping in that gap can leave the runner with no candidate to check.
+    current["candidate"]
+        .as_str()
+        .is_some_and(|next| !next.is_empty() && next != candidate)
+}
+
+#[test]
+fn replacing_a_candidate_stops_its_check_only_when_the_next_one_is_ready() {
+    let mut entry = json!({"state":"queued", "candidate":"old"});
+    assert!(!check_obsolete(&entry, "old"));
+    entry["candidate"] = Value::Null;
+    assert!(!check_obsolete(&entry, "old"));
+    entry["candidate"] = json!("new");
+    assert!(check_obsolete(&entry, "old"));
+    assert!(check_obsolete(&json!({"state":"canceled"}), "old"));
 }
 
 struct InputMeta {
