@@ -88,7 +88,7 @@ fn a_real_fast_compile_explains_a_peers_error_and_leaves_turn_end_free() {
     scene.write(
         "b",
         "Cargo.toml",
-        "[package]\nname='peer'\nversion='0.1.0'\nedition='2021'\n",
+        "[package]\nname='peer'\nversion='0.1.0'\nedition='2021'\n\n[workspace]\n",
     );
     scene.write("b", ".gitignore", "Cargo.lock\ntarget/\n");
     scene.aigit(&author, &["land"]);

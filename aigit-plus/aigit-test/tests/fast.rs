@@ -93,7 +93,7 @@ fn regular_suite_exports_only_confirmed_cargo_failures() {
     lab.write(
         &w,
         "Cargo.toml",
-        "[package]\nname='diagnostic'\nversion='0.1.0'\nedition='2021'\n",
+        "[package]\nname='diagnostic'\nversion='0.1.0'\nedition='2021'\n\n[workspace]\n",
     );
     lab.land_file(&w, "src/lib.rs", "pub fn f() -> u32 { 1 }\n");
     let command = "cargo check --offline --message-format=json";
