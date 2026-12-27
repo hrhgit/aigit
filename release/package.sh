@@ -42,7 +42,7 @@ die() {
     local step="$1"
     local reason="$2"
     local hint="${3:-}"
-    echo "打包失败（步骤：$step）：$reason" >&2
+    echo "打包失败（步骤：${step}）：${reason}" >&2
     if [ -n "$hint" ]; then
         echo "建议：$hint" >&2
     fi
@@ -143,7 +143,7 @@ for p in m["packages"]:
         VERSION="$WS_VERSION"
     elif [ "$VERSION" != "$WS_VERSION" ] && [ "$ALLOW_VERSION_MISMATCH" -eq 0 ]; then
         die "检查版本号" \
-            "指定版本 $VERSION 与 Cargo.toml 的 workspace.package.version（$WS_VERSION）不一致" \
+            "指定版本 ${VERSION} 与 Cargo.toml 的 workspace.package.version（${WS_VERSION}）不一致" \
             "发版前请先更新 Cargo.toml 的版本号，或省略 --version 直接使用 $WS_VERSION"
     fi
 fi
@@ -177,7 +177,7 @@ esac
 
 if [ "$WITH_READFS" -eq 1 ] && [ "$PLATFORM" != linux ]; then
     die "检查参数" \
-        "--with-readfs 仅支持 Linux 目标，不能用于 $TARGET（aigit-readfs 依赖 Linux FUSE）" \
+        "--with-readfs 仅支持 Linux 目标，不能用于 ${TARGET}（aigit-readfs 依赖 Linux FUSE）" \
         "请去掉 --with-readfs，或改用 Linux 目标（例如 --target x86_64-unknown-linux-gnu）"
 fi
 
@@ -213,7 +213,7 @@ ASSET_SOURCES=()
 if [ -n "$PLUGIN" ]; then
     PLUGIN_PLAN="$(printf '%s' "$METADATA_JSON" | python3 "$SCRIPT_DIR/plugin_package.py" \
         "$PLUGIN_MANIFEST" "$TARGET" "$PLATFORM" "$EXT" "$VERSION" "$COMMIT" "$DIRTY")" \
-        || die "规划插件包" "无法打包 $PLUGIN，请检查以上错误"
+        || die "规划插件包" "无法打包 ${PLUGIN}，请检查以上错误"
     while IFS=$'\t' read -r kind key value; do
         case "$kind" in
             version) VERSION="$key" ;;
@@ -267,9 +267,11 @@ fi
 
 if [ "$WITH_READFS" -eq 1 ]; then
     found_readfs=0
-    for pkg in "${INCLUDED_PKGS[@]}"; do
-        if [ "$pkg" = "aigit-readfs" ]; then found_readfs=1; break; fi
-    done
+    if [ "${#INCLUDED_PKGS[@]}" -gt 0 ]; then
+        for pkg in "${INCLUDED_PKGS[@]}"; do
+            if [ "$pkg" = "aigit-readfs" ]; then found_readfs=1; break; fi
+        done
+    fi
     [ "$found_readfs" -eq 1 ] || die "收集程序清单" \
         "已指定 --with-readfs，但未在 workspace 中找到 aigit-readfs 可执行目标" \
         "检查 Cargo.toml 的 workspace.members 是否包含 aigit-plus/aigit-readfs"
@@ -277,9 +279,11 @@ fi
 
 if [ "$WITH_MULTI" -eq 1 ]; then
     found_multi=0
-    for pkg in "${INCLUDED_PKGS[@]}"; do
-        if [ "$pkg" = "aigit-multi" ]; then found_multi=1; break; fi
-    done
+    if [ "${#INCLUDED_PKGS[@]}" -gt 0 ]; then
+        for pkg in "${INCLUDED_PKGS[@]}"; do
+            if [ "$pkg" = "aigit-multi" ]; then found_multi=1; break; fi
+        done
+    fi
     [ "$found_multi" -eq 1 ] || die "收集程序清单" \
         "已指定 --with-multi，但未在 workspace 中找到 aigit-multi 可执行目标" \
         "检查 Cargo.toml 的 workspace.members 是否包含 aigit-pro/aigit-multi"
@@ -313,13 +317,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
         echo "  插件：    $PLUGIN"
         echo "  清单：    $PLUGIN_MANIFEST"
     fi
-    echo "  版本：    $VERSION（commit: $COMMIT, dirty: $DIRTY）"
-    echo "  目标平台：$TARGET"
+    echo "  版本：    ${VERSION}（commit: ${COMMIT}, dirty: ${DIRTY}）"
+    echo "  目标平台：${TARGET}"
     if [ "$IS_LINUX_GNU" -eq 1 ]; then
         if [ "$USE_ZIGBUILD" -eq 1 ]; then
-            echo "  构建方式：cargo zigbuild --target $CARGO_BUILD_TARGET（Linux 需要 glibc $LINUX_GLIBC_VERSION 以上）"
+            echo "  构建方式：cargo zigbuild --target ${CARGO_BUILD_TARGET}（Linux 需要 glibc ${LINUX_GLIBC_VERSION} 以上）"
         else
-            echo "  构建方式：cargo build --target $TARGET（--native-glibc，按本机 glibc 构建）"
+            echo "  构建方式：cargo build --target ${TARGET}（--native-glibc，按本机 glibc 构建）"
         fi
     fi
     echo "  包含程序（${#INCLUDED_BINS[@]} 个）：${INCLUDED_BINS[*]}"
@@ -354,7 +358,7 @@ if [ "$PLATFORM" = macos ] && [ "$(uname -s)" != "Darwin" ]; then
     linker_var="CARGO_TARGET_$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')_LINKER"
     if [ -z "${!linker_var:-}" ]; then
         die "检查交叉工具链" \
-            "当前机器是 $(uname -s)，未配置 macOS 交叉链接器（$linker_var），无法编译 $TARGET" \
+            "当前机器是 $(uname -s)，未配置 macOS 交叉链接器（${linker_var}），无法编译 ${TARGET}" \
             "请在 macOS 机器上运行本脚本，或先配好 osxcross 并设置 $linker_var"
     fi
 fi
@@ -418,9 +422,9 @@ if [ -n "$PLUGIN" ]; then
     done
 fi
 
-echo "==> 编译 release（cmd=cargo $CARGO_SUBCMD，target=$CARGO_BUILD_TARGET，程序 ${#INCLUDED_BINS[@]} 个）..."
+echo "==> 编译 release（cmd=cargo ${CARGO_SUBCMD}，target=${CARGO_BUILD_TARGET}，程序 ${#INCLUDED_BINS[@]} 个）..."
 AIGIT_BUILD_COMMIT="$COMMIT" AIGIT_BUILD_DIRTY="$DIRTY" cargo "${BUILD_ARGS[@]}" \
-    || die "编译 release" "cargo $CARGO_SUBCMD 失败（target=$CARGO_BUILD_TARGET）" "检查上方编译错误与交叉工具链配置"
+    || die "编译 release" "cargo ${CARGO_SUBCMD} 失败（target=${CARGO_BUILD_TARGET}）" "检查上方编译错误与交叉工具链配置"
 
 TARGET_DIR="$(printf '%s' "$METADATA_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 BIN_OUT_DIR="$TARGET_DIR/$TARGET/release"
@@ -441,9 +445,11 @@ for bin in "${INCLUDED_BINS[@]}"; do
 done
 
 if [ -n "$PLUGIN" ]; then
-    for i in "${!ASSET_PATHS[@]}"; do
-        cp -a "$REPO_ROOT/${ASSET_SOURCES[i]}" "$PKG_DIR/${ASSET_PATHS[i]}"
-    done
+    if [ "${#ASSET_PATHS[@]}" -gt 0 ]; then
+        for i in "${!ASSET_PATHS[@]}"; do
+            cp -a "$REPO_ROOT/${ASSET_SOURCES[i]}" "$PKG_DIR/${ASSET_PATHS[i]}"
+        done
+    fi
     printf '%s\n' "$PACKAGE_MANIFEST" | python3 -m json.tool > "$PKG_DIR/plugin.json"
 else
     mkdir -p "$PKG_DIR/hosts"
@@ -462,9 +468,9 @@ fi
 GLIBC_NOTE=""
 if [ "$IS_LINUX_GNU" -eq 1 ]; then
     if [ "$USE_ZIGBUILD" -eq 1 ]; then
-        echo "==> 核对 Linux 程序所需 glibc 版本（工具：$ELF_TOOL，上限：GLIBC_${LINUX_GLIBC_VERSION}）..."
+        echo "==> 核对 Linux 程序所需 glibc 版本（工具：${ELF_TOOL}，上限：GLIBC_${LINUX_GLIBC_VERSION}）..."
     else
-        echo "==> 核对 Linux 程序所需 glibc 版本（工具：$ELF_TOOL，模式：--native-glibc）..."
+        echo "==> 核对 Linux 程序所需 glibc 版本（工具：${ELF_TOOL}，模式：--native-glibc）..."
     fi
     GLIBC_MAX_FILE="$STAGE_DIR/max-glibc.txt"
     GLIBC_LIMIT=""
@@ -622,7 +628,8 @@ TMP_ARCHIVE="$STAGE_DIR/$ARCHIVE_NAME"
 
 echo "==> 打包 $ARCHIVE_NAME..."
 if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
-    tar -C "$STAGE_DIR" -czf "$TMP_ARCHIVE" "$PKG_ROOT" \
+    # macOS tar can add a second top-level entry for the package directory's metadata.
+    COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$TMP_ARCHIVE" "$PKG_ROOT" \
         || die "生成压缩包" "tar 打包失败" "检查磁盘空间与目录权限"
 else
     python3 - "$STAGE_DIR" "$PKG_ROOT" "$TMP_ARCHIVE" <<'PY' \
@@ -655,5 +662,5 @@ printf '%s  %s\n' "$HASH" "$ARCHIVE_NAME" > "$SHA_PATH"
 
 SIZE="$(du -h "$ARCHIVE_PATH" | awk '{ print $1 }')"
 echo "完成："
-echo "  压缩包：$ARCHIVE_PATH（$SIZE）"
-echo "  SHA256：$SHA_PATH（$HASH）"
+echo "  压缩包：${ARCHIVE_PATH}（${SIZE}）"
+echo "  SHA256：${SHA_PATH}（${HASH}）"

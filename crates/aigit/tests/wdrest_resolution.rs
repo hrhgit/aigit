@@ -8,6 +8,7 @@ use serde_json::json;
 use std::fs;
 use std::path::Path;
 
+#[cfg(all(unix, not(target_os = "macos")))]
 fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
 }

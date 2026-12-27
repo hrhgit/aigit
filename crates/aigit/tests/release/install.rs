@@ -498,12 +498,8 @@ fn install_script_explicit_url_profile_and_no_hardcoded_urls() {
         }
     }
 
-    // 3. 脚本与文档不含具体网址
-    for rel_path in [
-        "release/install.sh",
-        "release/install.ps1",
-        "docs/release.md",
-    ] {
+    // 3. 安装脚本不含内置具体网址（默认从本机目录找包，在线地址由参数/环境变量传入）
+    for rel_path in ["release/install.sh", "release/install.ps1"] {
         let body = fs::read_to_string(repo_root().join(rel_path)).unwrap();
         for line in body.lines() {
             if line.contains("http://*") || line.contains("(https?|file)://") {

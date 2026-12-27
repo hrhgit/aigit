@@ -1,0 +1,417 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已推送到 GitHub 的版本标签（如 v0.4.1）；留空仅执行全平台编译打包自检，不发布 Release"
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "以草稿（Draft）形式创建 Release（仅指定 tag 且尚无 Release 时生效）"
+        required: false
+        default: true
+        type: boolean
+      with_multi:
+        description: "发行包包含多机插件（--with-multi）"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate version and release plan
+    runs-on: ubuntu-24.04
+    outputs:
+      checkout_ref: ${{ steps.plan.outputs.checkout_ref }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      draft: ${{ steps.plan.outputs.draft }}
+      with_multi: ${{ steps.plan.outputs.with_multi }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release metadata
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_WITH_MULTI: ${{ inputs.with_multi }}
+        run: |
+          set -euo pipefail
+
+          semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+
+          read_cargo_version() {
+            local rev="$1"
+            git show "${rev}:Cargo.toml" | python3 -c '
+          import sys, tomllib
+          data = tomllib.loads(sys.stdin.read())
+          print(data["workspace"]["package"]["version"])
+          '
+          }
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$GITHUB_REF_NAME"
+            checkout_ref="$GITHUB_REF"
+            draft="false"
+            with_multi="true"
+            publish="true"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            checkout_ref="refs/tags/${tag}"
+            draft="$INPUT_DRAFT"
+            with_multi="$INPUT_WITH_MULTI"
+            publish="true"
+          else
+            cargo_ver="$(read_cargo_version HEAD)"
+            tag="v${cargo_ver}"
+            checkout_ref="$GITHUB_SHA"
+            draft="true"
+            with_multi="$INPUT_WITH_MULTI"
+            publish="false"
+          fi
+
+          if [ "$publish" = "true" ]; then
+            if ! [[ "$tag" =~ $semver_re ]]; then
+              echo "::error::标签名不符合 SemVer 约定（期望 vX.Y.Z 或 vX.Y.Z-rc.1）：${tag}"
+              exit 1
+            fi
+            if ! git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+              echo "::error::仓库中找不到标签 ${tag}，请先打 tag 并推送到 GitHub"
+              exit 1
+            fi
+            version="${tag#v}"
+            cargo_ver="$(read_cargo_version "refs/tags/${tag}")"
+            if [ "$version" != "$cargo_ver" ]; then
+              echo "::error::标签版本 ${version} 与 Cargo.toml 的 [workspace.package].version（${cargo_ver}）不一致"
+              exit 1
+            fi
+          else
+            version="${tag#v}"
+            echo "未指定 tag，本次仅执行全平台编译与打包自检，不发布 GitHub Release。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          else
+            prerelease="false"
+          fi
+
+          {
+            echo "checkout_ref=${checkout_ref}"
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "prerelease=${prerelease}"
+            echo "draft=${draft}"
+            echo "with_multi=${with_multi}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release plan: tag=${tag} version=${version} checkout_ref=${checkout_ref} publish=${publish} draft=${draft} prerelease=${prerelease} with_multi=${with_multi}"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            use_zigbuild: true
+            use_mingw: false
+            native_smoke: true
+            archive_ext: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            use_zigbuild: true
+            use_mingw: false
+            native_smoke: true
+            archive_ext: tar.gz
+          - target: x86_64-pc-windows-gnu
+            os: ubuntu-24.04
+            use_zigbuild: false
+            use_mingw: true
+            native_smoke: false
+            archive_ext: zip
+          - target: aarch64-apple-darwin
+            os: macos-15
+            use_zigbuild: false
+            use_mingw: false
+            native_smoke: true
+            archive_ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15
+            use_zigbuild: false
+            use_mingw: false
+            native_smoke: false
+            archive_ext: tar.gz
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Zig
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: latest
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Install mingw-w64
+        if: matrix.use_mingw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Build and package
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          WITH_MULTI: ${{ needs.prepare.outputs.with_multi }}
+          OUT_DIR: ${{ runner.temp }}/release-out
+        run: |
+          set -euo pipefail
+          args=(--target "$TARGET" --version "$VERSION" --out "$OUT_DIR")
+          if [ "$WITH_MULTI" = "true" ]; then
+            args+=(--with-multi)
+          fi
+          bash release/package.sh "${args[@]}"
+
+      - name: Verify archive and smoke test
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          NATIVE_SMOKE: ${{ matrix.native_smoke }}
+          WITH_MULTI: ${{ needs.prepare.outputs.with_multi }}
+          OUT_DIR: ${{ runner.temp }}/release-out
+        run: |
+          set -euo pipefail
+          pkg_root="aigit-${VERSION}-${TARGET}"
+          archive="${pkg_root}.${ARCHIVE_EXT}"
+          (
+            cd "$OUT_DIR"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "${archive}.sha256"
+            else
+              shasum -a 256 -c "${archive}.sha256"
+            fi
+          )
+
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
+            tar -xzf "${OUT_DIR}/${archive}" -C "$smoke_dir"
+            if [ "$NATIVE_SMOKE" = "true" ]; then
+              bins=(aigit)
+              if [ "$WITH_MULTI" = "true" ]; then
+                bins+=(aigit-multi)
+              fi
+              for bin in "${bins[@]}"; do
+                "${smoke_dir}/${pkg_root}/bin/${bin}" --version --json | python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          expect_bin = sys.argv[1]
+          assert data["ok"] is True and data["name"] == expect_bin, data
+          assert data["version"] == os.environ["VERSION"], data
+          assert data["dirty"] is False, data
+          print("verified:", data)
+          ' "$bin"
+              done
+            elif [ "$TARGET" = "x86_64-apple-darwin" ]; then
+              info="$(file "${smoke_dir}/${pkg_root}/bin/aigit")"
+              echo "$info"
+              case "$info" in
+                *x86_64*) ;;
+                *) echo "expected x86_64 Mach-O binary, got: $info" >&2; exit 1 ;;
+              esac
+            fi
+          else
+            python3 - "${OUT_DIR}/${archive}" "${pkg_root}" "${WITH_MULTI}" <<'PY'
+          import sys, zipfile
+          archive, root, with_multi = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
+          with zipfile.ZipFile(archive) as zf:
+              bad = zf.testzip()
+              assert bad is None, f"corrupt zip entry: {bad}"
+              names = set(zf.namelist())
+              assert f"{root}/bin/aigit.exe" in names, "missing bin/aigit.exe"
+              assert f"{root}/RELEASE.txt" in names, "missing RELEASE.txt"
+              if with_multi:
+                  assert f"{root}/bin/aigit-multi.exe" in names, "missing bin/aigit-multi.exe"
+              print(f"verified zip ({len(names)} entries)")
+          PY
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ runner.temp }}/release-out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          fetch-depth: 0
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Assemble checksums and installer scripts
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "aigit-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "aigit-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "aigit-${VERSION}-x86_64-pc-windows-gnu.zip"
+            "aigit-${VERSION}-aarch64-apple-darwin.tar.gz"
+            "aigit-${VERSION}-x86_64-apple-darwin.tar.gz"
+          )
+          : > dist/SHA256SUMS.txt
+          for name in "${expected[@]}"; do
+            [ -f "dist/${name}" ] || { echo "missing dist/${name}" >&2; exit 1; }
+            [ -f "dist/${name}.sha256" ] || { echo "missing dist/${name}.sha256" >&2; exit 1; }
+            cat "dist/${name}.sha256" >> dist/SHA256SUMS.txt
+          done
+          LC_ALL=C sort -k2,2 -o dist/SHA256SUMS.txt dist/SHA256SUMS.txt
+          cp release/install.sh dist/install.sh
+          cp release/install.ps1 dist/install.ps1
+          ls -lh dist/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DRAFT: ${{ needs.prepare.outputs.draft }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          WITH_MULTI: ${{ needs.prepare.outputs.with_multi }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，覆盖上传构建产物（保留既有版本说明）。"
+            gh release upload "$TAG" dist/* --clobber
+            release_url="$(gh release view "$TAG" --json url --jq .url)"
+          else
+            tag_type="$(git cat-file -t "refs/tags/${TAG}")"
+            tag_notes=""
+            if [ "$tag_type" = "tag" ]; then
+              tag_notes="$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}" | python3 -c 'import sys; print(sys.stdin.read().strip())')"
+            fi
+
+            base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download"
+            multi_note="默认安装包（不含多机插件）"
+            if [ "$WITH_MULTI" = "true" ]; then
+              multi_note="所有平台均包含多机插件"
+            fi
+
+            {
+              echo "## aigit ${VERSION}"
+              echo ""
+              if [ -n "$tag_notes" ]; then
+                printf '%s\n\n' "$tag_notes"
+              else
+                auto_notes="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$TAG" --jq .body 2>/dev/null || true)"
+                if [ -n "$auto_notes" ]; then
+                  printf '%s\n\n' "$auto_notes"
+                fi
+              fi
+              cat <<EOF
+          ### 安装包
+
+          - Linux x86_64 / ARM64（要求 glibc 2.28 或更新版本）
+          - macOS Apple Silicon (aarch64) / Intel (x86_64)（要求 macOS 11 或更新版本）
+          - Windows x86_64
+          - ${multi_note}，安装包旁附 \`.sha256\` 与汇总文件 \`SHA256SUMS.txt\`
+
+          ### 在线安装
+
+          Linux / macOS：
+
+          \`\`\`sh
+          curl -fsSL ${base_url}/${TAG}/install.sh | sh -s -- --base-url ${base_url} --version ${VERSION}
+          \`\`\`
+
+          Windows PowerShell：
+
+          \`\`\`powershell
+          irm ${base_url}/${TAG}/install.ps1 -OutFile install.ps1
+          powershell -ExecutionPolicy Bypass -File .\install.ps1 -BaseUrl ${base_url} -Version ${VERSION}
+          \`\`\`
+
+          安装、升级与退回详情见 [docs/release.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/release.md)。
+          EOF
+            } > release-notes.md
+
+            create_args=("$TAG" dist/* --title "aigit ${VERSION}" --notes-file release-notes.md)
+            if [ "$DRAFT" = "true" ]; then
+              create_args+=(--draft)
+            fi
+            if [ "$PRERELEASE" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            release_url="$(gh release create "${create_args[@]}")"
+          fi
+
+          {
+            echo "### 已发布 ${TAG}"
+            echo ""
+            echo "- Release 页面：${release_url}"
+            echo "- 产物清单："
+            for f in dist/*; do
+              echo "  - \`$(basename "$f")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

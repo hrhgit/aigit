@@ -34,6 +34,8 @@ pub struct EvalCtx<'a> {
     pub fresh: bool,
     /// Periodic clean rebuild: pass `AIGIT_TEST_CLEAN=1` to commands.
     pub clean: bool,
+    pub(crate) fast: bool,
+    pub(crate) confirmed: Vec<aigit_plugin_kit::diagnostics::Check>,
     root_trees: HashMap<String, String>,
     ls_trees: HashMap<String, Vec<TreeEntry>>,
     /// Snapshot of stored `read_sets` per block key, stable for the whole round.
@@ -82,6 +84,8 @@ impl<'a> EvalCtx<'a> {
             target_commit: target_commit.to_string(),
             fresh: false,
             clean: false,
+            fast: false,
+            confirmed: Vec::new(),
             root_trees: HashMap::new(),
             ls_trees: HashMap::new(),
             reads_cache: HashMap::new(),
@@ -247,6 +251,8 @@ impl<'a> EvalCtx<'a> {
             jobs: self.config.jobs,
             timeout_secs: self.config.timeout_secs,
             clean: self.clean,
+            fast: self.fast,
+            diagnostics: false,
         };
         let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
         let outcome =
@@ -283,6 +289,8 @@ impl<'a> EvalCtx<'a> {
             jobs: self.config.jobs,
             timeout_secs: self.config.timeout_secs,
             clean: self.clean,
+            fast: self.fast,
+            diagnostics: self.fast || unit.cmd.contains("--message-format"),
         };
         let run = |cmd| {
             runner::execute_command(cmd, dir, state, &run_env, |pgid| {
@@ -632,6 +640,10 @@ fn confirm_boundary(
             return Ok(BisectResult::Flaky);
         }
         good_runs.push(outcome);
+    }
+    // Two failures at this boundary can still be different compiler errors.
+    if bad_runs[0].diagnostics != bad_runs[1].diagnostics || bad_runs[0].timed_out {
+        bad_runs[1].diagnostics.clear();
     }
     let _ = ctx.remember(&good_key, unit, &good_runs[1]);
     let _ = ctx.remember(&bad_key, unit, &bad_runs[1]);

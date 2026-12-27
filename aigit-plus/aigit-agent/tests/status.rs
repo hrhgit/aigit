@@ -67,17 +67,19 @@ fn status_top_level_alarms_keep_plain_text_and_prioritize_current_dir() {
         "dirs[i].alarms should stay clean without redundant prefix: {b_dir}"
     );
 
-    // Real `aigit status` text output in `a` adds the `目录 b：` prefix once.
+    // Other directories are folded unless the caller asks for all details.
     let mut aigit_st = Command::new(common::bin_dir().join("aigit"));
     aigit_st.arg("-C").arg(scene.dir("a")).arg("status");
     scene.env(&mut aigit_st);
     let st_out = aigit_st.output().unwrap();
     assert!(st_out.status.success(), "{st_out:?}");
     let st_text = String::from_utf8_lossy(&st_out.stdout);
-    assert!(
-        st_text.contains("目录 b："),
-        "`aigit status` in `a` must show `目录 b：` for `b`'s alarm:\n{st_text}"
-    );
+    assert!(st_text.contains("其他目录有 1 条警报"), "{st_text}");
+    assert!(!st_text.contains("目录 b："), "{st_text}");
+    let all = aigit_st.arg("--all").output().unwrap();
+    assert!(all.status.success(), "{all:?}");
+    let expanded = String::from_utf8_lossy(&all.stdout);
+    assert_eq!(expanded.matches("目录 b：").count(), 1, "{expanded}");
 
     // When `a` also has an alarm, querying from `a` puts `a`'s alarm first.
     scene.edit("a", "sa", "f.txt", "unlanded in a\n");

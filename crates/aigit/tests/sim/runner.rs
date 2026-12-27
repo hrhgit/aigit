@@ -1,5 +1,5 @@
 //! Scenario execution state, recovery passes, and top-level runner.
-use crate::common::Lab;
+use crate::common::{Lab, MAIN};
 use crate::faults::{inject_fault, install_hook, unblock_hook};
 use crate::invariants::{
     ObservedEvent, RecordedVersion, capture_recovery_snapshot, check_event_seqs_monotonic_unique,
@@ -411,6 +411,48 @@ impl SimState {
         Ok(())
     }
 
+    fn power_marker_removed_by_revert(&self, file: &str, marker: &str) -> bool {
+        let repo = self.lab.repo();
+        let last_touch = self.lab.git(
+            &repo,
+            &[
+                "log",
+                "-1",
+                "--first-parent",
+                "--format=%H",
+                MAIN,
+                "--",
+                file,
+            ],
+        );
+        if last_touch.is_empty() {
+            return false;
+        }
+        let deleted = self.lab.git(
+            &repo,
+            &[
+                "diff-tree",
+                "--name-only",
+                "-r",
+                "--diff-filter=D",
+                &format!("{last_touch}^1"),
+                &last_touch,
+                "--",
+                file,
+            ],
+        );
+        deleted == file
+            && storage::landings(&self.lab).iter().any(|landing| {
+                if landing.reverted_by.as_deref() != Some(last_touch.as_str()) {
+                    return false;
+                }
+                let (code, content) = self
+                    .lab
+                    .git_code(&repo, &["show", &format!("{}:{file}", landing.main_commit)]);
+                code == 0 && content.contains(marker)
+            })
+    }
+
     fn verify_power_cut_expectations(&self) -> Result<(), String> {
         for (wd, file, expected_marker) in &self.power_expected_files {
             if !self.workdirs[*wd].alive {
@@ -418,6 +460,10 @@ impl SimState {
             }
             let content = self.lab.read(&self.workdirs[*wd].path, file);
             if !content.contains(expected_marker) {
+                // A recovered file can be landed successfully and then removed by a revert.
+                if self.power_marker_removed_by_revert(file, expected_marker) {
+                    continue;
+                }
                 return Err(format!(
                     "after power-cut recovery, w{wd}:{file} lost marker {expected_marker:?}: content={content:?}"
                 ));

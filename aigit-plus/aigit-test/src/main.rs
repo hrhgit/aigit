@@ -82,6 +82,8 @@ enum Cmd {
     /// 内部命令：后台测试循环
     #[command(name = "_worker", hide = true)]
     Worker,
+    #[command(name = "_fast", hide = true)]
+    Fast,
 }
 
 fn main() {
@@ -190,6 +192,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             (serde_json::to_string(&report)?, text, code)
         }
         Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),
+        Cmd::Fast => return aigit_test::fast::run(&discover()?).map(|()| 0),
         Cmd::Worker => return worker::run_worker(&discover()?).map(|()| 0),
     };
     cli.global.say(said, text);

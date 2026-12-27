@@ -77,6 +77,7 @@ fn make_input(
     turn_end: Option<TurnEnd>,
 ) -> HookInput {
     HookInput {
+        diagnostics: Vec::new(),
         version: CONTRACT_VERSION,
         event: HookEvent {
             host: host.into(),

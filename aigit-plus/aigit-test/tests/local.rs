@@ -177,3 +177,43 @@ fn reruns_last_own_landing_after_sync_without_turning_a_local_failure_into_a_tru
     }
     assert!(lab.agent_log().is_empty());
 }
+
+#[test]
+fn automatic_blocks_consider_unpublished_graph_and_recorded_reads() {
+    use aigit_test::readset::Touched;
+    use aigit_test::state::StateDb;
+
+    let lab = Lab::new("local-deps");
+    let w = lab.connect("local");
+    lab.write(&w, "a/Cargo.toml", "[package]\nname = \"a\"\n");
+    lab.write(&w, "a/lib.rs", "pub fn api() -> i32 { from_local() }\n");
+    lab.land_file(&w, "b/lib.rs", "pub fn b() {}\n");
+    lab.config("aigit-test.autoBlocks", "true");
+    for name in ["a", "b"] {
+        lab.config(&format!("aigit-test.block.{name}.cmd"), "exit 0");
+        lab.config(
+            &format!("aigit-test.block.{name}.paths"),
+            &format!("{name}/lib.rs"),
+        );
+    }
+    assert_eq!(lab.test_run(false)["passed"], true);
+    let db = StateDb::open(&lab.test_state_dir()).unwrap();
+    for name in ["a", "b"] {
+        let reads = Touched {
+            seen: [format!("{name}/lib.rs")].into(),
+            missing: [format!("data/{name}.rs")].into(),
+        };
+        db.add_reads(&format!("block:{name}"), &reads).unwrap();
+    }
+    drop(db);
+    let index = lab.git(&w, &["ls-files", "-s"]);
+    lab.write(&w, "a/helper.rs", "pub fn from_local() -> i32 { 1 }\n");
+    let p = plan(&lab, &w);
+    assert_eq!(p["units"][0]["block"], "a", "{p}");
+    assert_eq!(index, lab.git(&w, &["ls-files", "-s"]));
+    fs::remove_file(w.join("a/helper.rs")).unwrap();
+    lab.write(&w, "data/b.rs", "pub fn extra() {}\n");
+    assert_eq!(plan(&lab, &w)["units"][0]["block"], "b");
+    lab.write(&w, "data/b.rs", "fn broken(\n");
+    assert_eq!(plan(&lab, &w)["reason"], "unknown_dependency");
+}

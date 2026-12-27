@@ -27,7 +27,7 @@ fn own_command_after_main_came_in_does_not_tell_mains_files() {
         &[
             "--key",
             "writer",
-            "--to-writers",
+            "--to-responsible",
             "--path",
             "src/lib.rs",
             "--text",

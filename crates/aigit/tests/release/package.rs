@@ -1,7 +1,7 @@
 //! `release/package.sh` 的默认排除 `aigit-readfs` / `aigit-multi`、`--with-readfs` /
 //! `--with-multi` 选项、非 Linux 拒绝与全量级真打包测试。
 use crate::common::{self, Lab};
-use crate::{assert_valid_version_output, repo_root, run_install};
+use crate::{assert_valid_version_output, native_target, repo_root, run_install};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -524,6 +524,7 @@ pub(super) fn assert_default_linux_archive(
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn package_script_real_linux_build_and_install() {
     if !common::expensive() {
         return;
@@ -532,17 +533,13 @@ fn package_script_real_linux_build_and_install() {
     let out_default = lab.root.join("out-default");
     let out_readfs = lab.root.join("out-readfs");
     let ver = env!("CARGO_PKG_VERSION");
-    let pkg_root = format!("aigit-{ver}-x86_64-unknown-linux-gnu");
+    let target = native_target();
+    let pkg_root = format!("aigit-{ver}-{target}");
     let archive_name = format!("{pkg_root}.tar.gz");
 
     // 1. 默认包：不含 aigit-readfs 和 aigit-multi，RELEASE.txt 写清未带原因及参数
     let (code, out, err) = run_package_sh(
-        &[
-            "--target",
-            "x86_64-unknown-linux-gnu",
-            "--out",
-            out_default.to_str().unwrap(),
-        ],
+        &["--target", target, "--out", out_default.to_str().unwrap()],
         &[],
     );
     assert_eq!(code, 0, "default package.sh failed:\n{out}\n{err}");
@@ -552,7 +549,7 @@ fn package_script_real_linux_build_and_install() {
     let (code, out, err) = run_package_sh(
         &[
             "--target",
-            "x86_64-unknown-linux-gnu",
+            target,
             "--with-readfs",
             "--out",
             out_readfs.to_str().unwrap(),
@@ -617,20 +614,21 @@ fn package_script_real_linux_build_and_install() {
 }
 
 #[test]
-fn package_script_real_linux_multi_build_and_install() {
+fn package_script_real_native_multi_build_and_install() {
     if !common::expensive() {
         return;
     }
     let lab = Lab::empty("package-long-multi");
     let out_multi = lab.root.join("out-multi");
     let ver = env!("CARGO_PKG_VERSION");
-    let pkg_root = format!("aigit-{ver}-x86_64-unknown-linux-gnu");
+    let target = native_target();
+    let pkg_root = format!("aigit-{ver}-{target}");
     let archive_name = format!("{pkg_root}.tar.gz");
 
     let (code, out, err) = run_package_sh(
         &[
             "--target",
-            "x86_64-unknown-linux-gnu",
+            target,
             "--with-multi",
             "--out",
             out_multi.to_str().unwrap(),

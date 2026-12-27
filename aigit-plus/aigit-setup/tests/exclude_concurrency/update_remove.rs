@@ -2,8 +2,8 @@
 
 use crate::common::{Env, MERGING_CLAUDE};
 use crate::harness::{
-    DEMO_BLOCK, USER_HEADER, demo_setup_payload, exclude_text, has_python310, host_setup_payload,
-    release_barrier, setup_dual_host_env, spawn_with_stdin,
+    DEMO_BLOCK, USER_HEADER, demo_setup_payload, exclude_text, host_setup_payload, release_barrier,
+    setup_dual_host_env, spawn_with_stdin,
 };
 use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_until};
 use std::fs;
@@ -12,10 +12,9 @@ use std::time::Duration;
 #[test]
 #[cfg_attr(not(unix), ignore = "需要 Unix 与 Python 3.10+ 运行更新/移除并发回归")]
 fn concurrent_update_and_remove_preserve_surviving_block_and_user_lines() {
-    if !has_python310() {
+    let Some((env, demo)) = setup_dual_host_env("excl-race-update-remove") else {
         return;
-    }
-    let (env, demo) = setup_dual_host_env("excl-race-update-remove");
+    };
     let claude_adapter = env.repo.bin_dir.join("aigit-agent-claude");
 
     // 先单独装好 demo，使 info/exclude 已有用户行 + demo 块。

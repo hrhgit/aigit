@@ -19,6 +19,7 @@ const TAIL_MAX_CHARS: usize = 4000;
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub passed: bool,
+    pub diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
     pub timed_out: bool,
     pub output_tail: String,
     /// Parsed JUnit XML test cases when report globs were configured and parsed cleanly.
@@ -41,6 +42,8 @@ pub struct RunEnv<'a> {
     pub timeout_secs: u64,
     /// Set `AIGIT_TEST_CLEAN=1` during periodic clean rebuilds.
     pub clean: bool,
+    pub diagnostics: bool,
+    pub fast: bool,
 }
 
 /// Run `cmd` (a test command: `sh -c <script>`, perhaps under
@@ -55,7 +58,7 @@ pub fn execute_command(
     on_pgid: impl FnMut(Option<u32>) -> Result<()>,
 ) -> Result<RunOutcome> {
     fs::create_dir_all(state_dir)?;
-    let output = tempfile::tempfile()?;
+    let mut output = tempfile::tempfile()?;
     let mut cmd = platform::prepare(cmd)?;
     cmd.current_dir(test_dir)
         .stdout(output.try_clone()?)
@@ -63,6 +66,9 @@ pub fn execute_command(
         .env("AIGIT_TEST_JOBS", env.jobs.to_string())
         .env("AIGIT_TEST_COMMIT", env.commit)
         .env("AIGIT_TEST_BLOCK", env.block_name);
+    if env.fast {
+        cmd.env("CARGO_TARGET_DIR", state_dir.join("target"));
+    }
     if env.clean {
         cmd.env("AIGIT_TEST_CLEAN", "1");
     } else {
@@ -87,6 +93,14 @@ pub fn execute_command(
             format!("测试收到中断信号 {signal}"),
         ));
     }
+    let diagnostics =
+        if env.diagnostics && matches!(&end, owned::End::Exited(status) if !status.success()) {
+            output.rewind()?;
+            aigit_plugin_kit::diagnostics::cargo_errors(std::io::BufReader::new(&output))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     let tail = read_tail(output);
     let owned::End::Exited(status) = end else {
         let note = format!("测试命令超时（超过 {} 秒），已终止子进程", env.timeout_secs);
@@ -97,6 +111,7 @@ pub fn execute_command(
         };
         return Ok(RunOutcome {
             passed: false,
+            diagnostics,
             timed_out: true,
             output_tail,
             test_cases: None,
@@ -108,6 +123,7 @@ pub fn execute_command(
     };
     Ok(RunOutcome {
         passed: status.success(),
+        diagnostics,
         timed_out: false,
         output_tail: tail,
         test_cases: None,

@@ -70,6 +70,7 @@ fn sub_read_input(cwd: PathBuf, session: &str, id: &str, parent: Option<&str>) -
         moment: None,
     };
     HookInput {
+        diagnostics: Vec::new(),
         version: CONTRACT_VERSION,
         event: HookEvent {
             host: "mock-fifth".into(),

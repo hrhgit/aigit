@@ -121,7 +121,18 @@ pub(in crate::core) fn after_tool<'a>(
         )
     };
     let allowed = may_land(actor, call.event);
-    let check = completed_check(call, state, tool, &tool_key, step, || &config().checks);
+    let mut check = completed_check(call, state, tool, &tool_key, step, || &config().checks);
+    if tool.ok == Some(false)
+        && let Some(run) = check.as_mut()
+        && run.failure_proven
+        && let Some(current) = step.snapshot.as_ref().or(snap.as_ref())
+        && current.version.as_deref() == start_ver.as_deref()
+        && start_ver.is_some()
+        && let Some(text) = super::inherited::background(call, tool, current, run)
+    {
+        run.failure_proven = false;
+        state.queue_unattached_note(crate::core::delivery::note::recipient_of(call.event), text);
+    }
     let failed_check = update_check_outcome(
         state,
         tool,

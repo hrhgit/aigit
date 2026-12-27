@@ -81,7 +81,7 @@ struct Ran {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_bisect_result(
-    ctx: &EvalCtx<'_>,
+    ctx: &mut EvalCtx<'_>,
     base: &RoundBase,
     unit: &TestUnit,
     rec: &mut BlockRecord,
@@ -95,6 +95,7 @@ fn apply_bisect_result(
         report_error,
         outcome,
     } = ran;
+    let observed = &outcome.diagnostics;
     match bisected {
         BisectResult::Flaky => {
             let since = prev_flaky_since.unwrap_or(&base.main);
@@ -129,22 +130,47 @@ fn apply_bisect_result(
                 };
                 return Ok(summary);
             }
+            let verified = !observed.is_empty() && *observed == outcome.diagnostics;
             let failed = (failed_tests, failed_files);
             start_failing(rec, "failing", &commit, Some(last_good), outcome, failed);
             rec.culprit_commit = Some(commit.clone());
             deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &commit);
+            if verified && rec.told_dir.is_some() {
+                ctx.confirmed.push(aigit_plugin_kit::diagnostics::Check {
+                    block: unit.key.clone(),
+                    command: unit.cmd.clone(),
+                    diagnostics: observed.clone(),
+                    culprit: Some(commit),
+                    dir: rec.told_dir.clone(),
+                    ..Default::default()
+                });
+            }
             Ok(summary_from(rec, cached, report_error))
         }
     }
 }
 
 fn continue_failing(
-    ctx: &EvalCtx<'_>,
+    ctx: &mut EvalCtx<'_>,
     base: &RoundBase,
     unit: &TestUnit,
     rec: &mut BlockRecord,
     outcome: RunOutcome,
 ) -> Result<()> {
+    // A new error on an already broken block does not inherit the old culprit.
+    if !outcome.diagnostics.is_empty()
+        && let Ok(previous) = crate::fast::previous(&ctx.repo.state_dir)
+        && previous.definition == ctx.config.fingerprint
+        && let Some(check) = previous.checks.into_iter().find(|c| {
+            c.block == unit.key
+                && c.diagnostics == outcome.diagnostics
+                && c.culprit == rec.culprit_commit
+                && c.dir == rec.culprit_dir
+        })
+        && ctx.repo.is_ancestor(&previous.main, &base.main)?
+    {
+        ctx.confirmed.push(check);
+    }
     let is_new = if base.suite_only {
         base.is_new_commit
     } else {

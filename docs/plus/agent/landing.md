@@ -1,5 +1,7 @@
 # 什么时候落地、落地结果与冲突
 
+检查结果来自宿主提供的命令、执行状态和开始版本。后台命令等完成报告。主干测试的留存提醒与本目录的 `landing.check_failed` 分开保存，主干警报本身不会写入该集合。
+
 ## 原则：落地宁多勿少，提醒要少
 
 能落就落，让主干尽早拿到改动。落错了靠落地前的检查（`pre-land`）、主干测试
@@ -35,7 +37,7 @@
    （内置列表与 `aigit-agent.check`）、执行成功（`ok == Some(true)`）且版本未变
    （纯主干自动并入导致的基线变化除外）时，记为 `checked_version` 并**当场请求落地**，
    不等回合结束；这时另有后台或并发任务还开着，就等最后一个结束的那次 hook 再落。
-   检查失败清掉 `checked_version` 并不落；仅能证实具体检查种类失败时才记入 `landing.check_failed`。
+   检查失败清掉 `checked_version` 并不落；能确定检查范围且没有确认继承时才记入 `landing.check_failed`。
 4. **转去写新的地方（信号 4）**：写入与当前批次无关的新目录或新类别（代码／文档；
    测试文件不单独算新地方，同一次 `BeforeModel` 批次内的并行多文件编辑不拆开）时，
    当场落改新地方之前的那一版（`step.before`），把新地方的改动留在后面。
@@ -50,15 +52,15 @@
   上述时机都不排队（提交被 `Landing::Held` 挡住时不算提交边界，不把未送待办翻到下一轮交），占位同时挡住主干并进工作目录（内核 `aigit hold` 让 `spread` 与
   `mirror::align` 跳过被占目录）；当前结束的工具或回合先放自身占位，再看是否仍有别的
   开着的任务。自动落地的标题沿用分支上未落地的本机提交标题，没有则写 `<目录名>：<文件清单>`。
-- **检查失败按种类记，未清前不自动落**：检查命令沿用内置列表与 `aigit-agent.check`，
+- **检查失败按范围记，未清前不自动落**：检查命令沿用内置列表与 `aigit-agent.check`，
   匹配到哪个前缀就是哪一种检查（如 `cargo test`、`cargo clippy`、`pytest`），剥离行内
   环境变量赋值、`env`/`timeout`/`nice`/`time`/`command`/`exec` 包装与重定向，跳过引号与 `#`
   注释。同一有效版本上，前台简单命令或 `&&` 链全部成功（`ok == Some(true)`）时，链中**每一个**
-  匹配到的检查种类（如 `cargo test && cargo clippy` 或互换顺序、`cd sub && cargo test && cargo clippy`）
-  都已证实通过，逐一从 `landing.check_failed` 清掉（重复种类去重）；前序 `;`/换行语句里的检查不计入通过。
+  匹配到的检查范围（如 `cargo test && cargo clippy` 或互换顺序、`cd sub && cargo test && cargo clippy`）
+  都已证实通过，逐一从 `landing.check_failed` 清掉（重复范围去重）；前序 `;`/换行语句里的检查不计入通过。
   整条命令失败（`ok == Some(false)`）时，只有最后一条语句的**全部段都归属同一种检查**
   （如单条 `cargo test`、`RUST_LOG=1 cargo test` 或 `cargo test -p a && cargo test -p b`，
-  且前序语句未开启 `set -e`/`errexit`）才把该种类记入 `landing.check_failed`
+  且前序语句未开启 `set -e`/`errexit`）才把该链的候选失败范围逐项记入 `landing.check_failed`
   （随目录状态持久保存，换会话不清零）；复合命令失败（如 `cargo test && cargo clippy`、
   `cargo fmt && cargo test`、`cd sub && cargo test`）仅知道整条失败、无法证实具体哪一段失败，
   此次清掉 `checked_version` 与空闲步数、不触发检查通过或空闲落地，但不把未经证实的种类写入
@@ -68,12 +70,18 @@
   既不清除也不新增 `check_failed`，保留回合结束与显式提交等其他时机。缺少 `BeforeTool` 版本快照或
   启动版本已被后续改动／切换改动覆盖的过期后台检查（不论成功或失败）均不改变新版的
   `check_failed` 与 `checked_version`。集合非空时，回合结束、信号 4（换地方）、信号 5（连续只读）
-  与信号 3（其他种类检查通过）等时机信号返回 `Landing::CheckFailed`、不排队，也不强行续行；
-  没跑过检查的版本照常在时机信号上落，agent 自己提交（信号 1）照常落。所有失败种类通过
+  与信号 3（其他范围检查通过）等时机信号返回 `Landing::CheckFailed`、不排队，也不强行续行；
+  没跑过检查的版本照常在时机信号上落，agent 自己提交（信号 1）照常落。所有失败范围通过
   （复合链一次通过或分开重跑均有效）、后续成功落地、改动关闭或回到与主干一致时清零。
   挡住自动落地时，在该版本改动的文件上挂一次性核心附注（`check-failed`，`once: true, keep: true`），
   在 agent 首次读到或改到其中任意文件时送出一句“最近一次检查失败，这一版先不自动落，提交或检查通过后落”，
   同一件事只说一次。
+
+## 哪次检查能消除失败
+
+- `cargo test -p a` 失败后，`cargo test -p b` 成功只证明 b 通过。简单的 `-p`、`--package` 和 `--package=` 按包分别记录。`cargo test --workspace` 可覆盖同种裸命令和简单包检查，`check`、`build`、`clippy` 同理。裸命令可能只覆盖默认成员。带筛选、特性、工作目录、环境赋值、包装命令等上下文时要求范围指纹一致。`pytest -q`、`pytest --quiet` 视为普通 `pytest`。
+- `aigit test exec -- …` 按里层能识别的检查判定。`aigit test local` 要核对[工作目录回执](../test-local.md)，逐块处理，同次运行中通过的块也能解除本块的失败。预览、未执行、结果重叠或过期均无法证明成功。
+- 对根目录下失败的检查，若开始和结束版本相同、基线和检查配置相同，且完整编译错误都能在其他目录已归因的[主干诊断](../test-fast.md)中核实，给调用者一句背景。本次仍然失败，清掉 `checked_version`，保留以前的失败，不增加新阻挡。输出缺证据、错误混杂或负责目录就是自己时，照常记录检查失败。
 
 ## 一次落地请求从发出到确认
 

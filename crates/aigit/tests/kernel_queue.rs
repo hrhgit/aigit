@@ -331,7 +331,13 @@ exit 0"#,
         "the same request, now for the newer version"
     );
     assert_ne!(newer["version"], entry["version"]);
-    assert_eq!(lab.main_line("f.txt", 2), "new");
+    let current = lab.entry(entry["entry"].as_i64().unwrap());
+    assert_eq!(
+        lab.main_line("f.txt", 2),
+        "new",
+        "newer={newer}, current={current}, events={:?}",
+        lab.events()
+    );
     assert_eq!(lab.commits_on_main(), 2);
     let done = lab.entry(entry["entry"].as_i64().unwrap());
     assert_eq!(done["state"], "landed", "{done}");

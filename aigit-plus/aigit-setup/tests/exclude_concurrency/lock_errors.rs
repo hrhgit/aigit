@@ -1,8 +1,8 @@
 //! 锁忙超时、符号链接锁拒绝与只读预演不建锁的边界回归。
 
 use crate::harness::{
-    USER_HEADER, demo_setup_payload, exclude_lock_path, exclude_text, has_python310,
-    parse_json_output, setup_dual_host_env, spawn_with_stdin,
+    USER_HEADER, demo_setup_payload, exclude_lock_path, exclude_text, parse_json_output,
+    setup_dual_host_env, spawn_with_stdin,
 };
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output};
@@ -14,10 +14,9 @@ use std::fs;
     ignore = "需要 Unix 与 Python 3.10+ 运行锁失败与只读边界回归"
 )]
 fn lock_failure_and_symlink_are_never_ignored_while_readonly_stays_unlocked() {
-    if !has_python310() {
+    let Some((env, demo)) = setup_dual_host_env("excl-race-errors") else {
         return;
-    }
-    let (env, demo) = setup_dual_host_env("excl-race-errors");
+    };
     let lock = exclude_lock_path(&env);
     assert!(!lock.exists());
 

@@ -158,6 +158,20 @@ pub fn test_commit(
     )?;
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
     commit_round(db, &round, main_commit, gone_cutoff)?;
+    let path = repo.state_dir.join("results.json");
+    if !ctx.confirmed.is_empty() || path.exists() {
+        let results = aigit_plugin_kit::diagnostics::Results {
+            main: main_commit.into(),
+            definition: config.fingerprint.clone(),
+            checks: std::mem::take(&mut ctx.confirmed),
+        };
+        aigit_plugin_kit::fsutil::write_private_atomic(
+            &path,
+            &serde_json::to_vec(&results)?,
+            false,
+            false,
+        )?;
+    }
     crate::shared::publish(repo, db, config, main_commit, &round)?;
     let note = flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;

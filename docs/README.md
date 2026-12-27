@@ -1,5 +1,9 @@
 # aigit 的文档
 
+[AIGit 自主版本管理设计讨论稿](plan-native/README.md)持续记录新系统的已定方向、待定问题和相关实验。
+
+2026-12-26 的[并行协作改进计划](plan-collaboration/README.md)列出检查失败归属、定向测试、状态展示、快速编译诊断和汇合验收。
+
 先读 `core/README.md`：目标、内核只做四件事、名词、本机和多机。再按要做的事读下面对应的篇。
 
 设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`，`aigit-pro/<插件>` 对 `multi/`（多机同步 `aigit-multi` 已可用，见 `multi/usage.md`）。独立外部服务插件放在 `aigit-integrations/`。怎么装、怎么卸的说明跟着插件包放，不在这里。
@@ -38,6 +42,7 @@
 | `README.md` | 插件是什么、来往总表、最小例子和各篇索引 |
 | `pre-land.md` | 落地前被问：`pre-land` |
 | `on-event.md` | 有事件时被告诉：`on-event`，订阅与投递规则 |
+| [packages.md](plugins/packages.md) | `aigit plugins` 管理本机独立发行包 |
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
@@ -67,7 +72,11 @@
 | `agent/hosts/` | 四家宿主唯一对照表（`README.md`）与各家适配细节 |
 | `agent/host-wire.md` | 外部宿主子插件协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
 | `agent/host-setup.md` | 外部宿主批量装卸协议（`aigit-agent host setup`） |
-| `test.md` | `aigit-test`：落地之后测试 |
+| [agent/who.md](plus/agent/who.md) | `aigit who` 查询文件写入历史 |
+| [review.md](plus/review.md) | `aigit review` 检查相似代码 |
+| [test.md](plus/test.md) | `aigit-test` 主干测试、按块归因和投递 |
+| [test-local.md](plus/test-local.md) | `aigit test local` 选块与 `exec` 指定命令 |
+| [test-fast.md](plus/test-fast.md) | 主干快速编译与本地检查对照 |
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
 | `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |
 | `graph.md` | `aigit-graph`：代码里谁引用谁，几个插件共用（库和命令已做，已接进 `aigit-crosscheck` 和 `aigit-test`） |
@@ -100,7 +109,7 @@
 | `github.md` | GitHub 私有仓库、规则集与候选检查 |
 | `ssh.md` | SSH 连接和各场景的远端命令次数 |
 | `plugins.md` | 这个系列（aigit-pro）拆成哪几个插件：多机推拉、数据模型、共享黑板、消息和独立外部集成 |
-| `max.md` | 共享黑板与智能体消息的命令、合并方式、可见范围和扩展边界 |
+| [max.md](multi/max.md) | `aigit-board` 共享黑板与 `aigit-message` 智能体消息的命令、合并方式、可见范围和扩展边界 |
 | `usage.md` | 上手、命令、配置、状态和警报 |
 | `testing.md` | 怎么证，怎么测：模型、模拟、要测的情况、要量的 |
 | `model-findings.md` | Lean 多机模型的历史复审、现行证明及其前提 |

@@ -45,6 +45,7 @@ fn mock_input(
     tool: Option<Tool>,
 ) -> HookInput {
     HookInput {
+        diagnostics: Vec::new(),
         version: CONTRACT_VERSION,
         event: HookEvent {
             host: "mock-fifth".into(),

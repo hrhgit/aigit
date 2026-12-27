@@ -74,6 +74,7 @@ fn hook_input(
 ) -> HookInput {
     let tool = matches!(moment, Moment::AfterTool).then(plain_read_tool);
     HookInput {
+        diagnostics: Vec::new(),
         version: CONTRACT_VERSION,
         event: HookEvent {
             host: host.into(),

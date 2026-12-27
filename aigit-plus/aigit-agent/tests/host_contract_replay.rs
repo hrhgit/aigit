@@ -122,6 +122,7 @@ fn fifth_input(
     before_model: bool,
 ) -> HookInput {
     HookInput {
+        diagnostics: Vec::new(),
         version: CONTRACT_VERSION,
         event: HookEvent {
             host: "mock-fifth".into(),

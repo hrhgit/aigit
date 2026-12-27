@@ -27,6 +27,7 @@ pub struct Call<'a> {
     /// Only a successful native write may settle the notes on this ticket.
     pub ticket: &'a Ticket,
     pub before_model: bool,
+    pub diagnostics: &'a [aigit_plugin_kit::diagnostics::Diagnostic],
     pub place: Place,
     pub aigit: Client,
 }
@@ -61,6 +62,7 @@ pub(super) fn decide_with(
         replies: input.replies,
         ticket,
         before_model: input.before_model,
+        diagnostics: &input.diagnostics,
         aigit: Client::new(&place.root),
         place,
     };

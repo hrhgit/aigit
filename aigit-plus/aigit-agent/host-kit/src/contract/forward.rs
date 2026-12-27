@@ -80,4 +80,6 @@ pub struct HookInput {
     pub foreground_hold: bool,
     #[serde(default)]
     pub wake_witness: WakeWitness,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
 }

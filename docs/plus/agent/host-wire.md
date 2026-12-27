@@ -46,6 +46,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `before_model` | `bool` | `false` | 宿主是否在工具批间发 `before_model`（影响占位回收/升格） |
 | `foreground_hold` | `bool` | `false` | `before_tool` 是否占前台 `hold`（shell/多文件工具置 `true`） |
 | `session_source` | `string\|null` | `null` | `session_start` 来源（如 `"startup"`/`"resume"`/`"compact"`） |
+| `diagnostics` | array | `[]` | 失败命令的完整编译错误集合。每项含 `code`、`target`、`path`、`line`、`column` 和 `source`（位置列表的摘要），按这六项排序。见[诊断约定](../test-fast.md) |
 | `wake_witness` | object | `{"kind":"keep"}` | `{"kind":"keep"}` 或 `{"kind":"address","address":"..."}`（非空更新 `wake_to`，子 agent/`session_end` 忽略）；声明 `wake_address` 后可用 `{"kind":"deferred"}` |
 | `lookups` | array | `[]` | 本次适配器能回答的查询名，可选 `lineage` 和 `wake_address` |
 

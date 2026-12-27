@@ -235,6 +235,11 @@ pub trait Host {
         false
     }
 
+    /// Complete compiler output when available. It stays inside the adapter.
+    fn compiler_output<'a>(&self, _event: &'a HookEvent) -> Option<&'a str> {
+        None
+    }
+
     /// Convert a parsed native [`HookEvent`] into normalized [`HookInput`] with
     /// explicit capabilities and without leaking `raw` into the core.
     fn normalize(&self, event: &HookEvent) -> HookInput {
@@ -254,6 +259,13 @@ pub trait Host {
                 .is_some_and(|tool| self.needs_foreground_hold(tool));
         HookInput {
             version: CONTRACT_VERSION,
+            diagnostics: event
+                .tool
+                .as_ref()
+                .filter(|t| t.ok == Some(false) && t.command.is_some())
+                .and_then(|_| self.compiler_output(event))
+                .and_then(|text| aigit_plugin_kit::diagnostics::cargo_errors(text.as_bytes()))
+                .unwrap_or_default(),
             event: clean,
             session_source: self.session_source(event),
             replies: self.reply_capabilities(event),

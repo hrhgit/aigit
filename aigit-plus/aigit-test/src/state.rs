@@ -334,6 +334,7 @@ impl StateDb {
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Vec<TestCase>>(s).ok());
             let outcome = RunOutcome {
+                diagnostics: vec![],
                 passed: r.get::<_, i64>(0)? != 0,
                 timed_out: r.get::<_, i64>(1)? != 0,
                 output_tail: r.get(2)?,

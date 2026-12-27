@@ -29,26 +29,32 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
     }
     match Config::load(repo) {
         Err(e) => eprintln!("aigit-test: {}", e.message),
-        Ok(config)
-            if config.is_active() && !config.receives() && !is_worker_locked(&repo.state_dir)? =>
-        {
-            spawn_worker(repo)?;
+        Ok(config) => {
+            if let Err(err) = crate::fast::wake(repo, &config) {
+                eprintln!("aigit-test：快速检查未启动：{err}");
+            }
+            if config.is_active() && !config.receives() && !is_worker_locked(&repo.state_dir)? {
+                spawn_worker(repo)?;
+            }
         }
-        Ok(_) => {}
     }
     Ok(())
 }
 
 /// Spawn `aigit-test -C <common_dir> _worker` detached in the background.
 pub fn spawn_worker(repo: &Repo) -> Result<()> {
-    std::fs::create_dir_all(&repo.state_dir)?;
+    spawn_background(repo, &repo.state_dir, "_worker")
+}
+
+pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     let common = repo.common_dir.to_string_lossy();
     let aigit_exe = aigit_plugin_kit::aigit::exe();
     platform::spawn_detached(
         &std::env::current_exe()?,
-        &["-C", &common, "_worker"],
+        &["-C", &common, entry],
         &repo.common_dir,
-        &repo.state_dir.join("worker.log"),
+        &dir.join("worker.log"),
         &[("AIGIT_EXE", &aigit_exe)],
     )?;
     Ok(())
@@ -95,7 +101,7 @@ fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
 
 /// If a previous worker crashed or was killed mid-command, terminate its
 /// orphaned test-command process group before touching the shared test dir.
-fn cleanup_stale_running(db: &StateDb, repo: &Repo) -> Result<()> {
+pub(crate) fn cleanup_stale_running(db: &StateDb, repo: &Repo) -> Result<()> {
     if let Some(prev) = db.get_running()? {
         if let Some(pgid) = prev.child_pgid {
             platform::terminate_stale_group(pgid, prev.started_at)?;

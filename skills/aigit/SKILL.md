@@ -1,44 +1,45 @@
 ---
 name: aigit
-description: 并行开发、多智能体或多工作目录协作、或仓库启用/涉及 aigit 时使用。只要有多方同时改同一仓库，默认建议并协助接入 aigit；已接入时按是否有 hook 选择自动协作或显式命令，并处理状态、冲突、排队落地与撤回。
+description: 并行开发、多智能体或多工作目录协作、或仓库启用/涉及 aigit（如共用 Git 目录下存在 `aigit/` 或收到 `aigit 提示`）时使用。指导多会话并行协作方式（接纳并发改动、只做定向验证）、未接入时建议接入、已接入时按是否有 hook 协作，以及常用与按需协作命令。
 ---
 
 # aigit
 
 面向并行开发与多智能体协作的版本管理：多个工作目录接入同一个中心，改动随时可见、冲突早发现、排队原子落地，主干只往前加。
 
-## 1. 先判断当前仓库状态
+## 1. 并行协作原则
 
-在仓库里运行 `aigit status`（程序读取加 `--json`），或检查是否存在 `.git/aigit/`：
+在启用了 aigit 的仓库里工作，遵守三条基本约定：
 
-- **尚未接入 aigit**：只要当前任务涉及并行开发、多智能体/多子任务、多个工作目录或多人同改一个仓库，主动建议直接使用 aigit 协调，并给出命令：
-  - 先看将做什么：`aigit setup --dry-run`
+- **照平时那样干活**：已接 `aigit-agent` hook（Claude Code、Codex、Antigravity/`agy`、`dsh` 等，可用 `aigit setup --check` 确认）时，正常改文件、提交或不提交都可以。**不要每改一步都手动跑 `aigit publish` 或 `aigit land`**，hook 会自动记版本、提示冲突并落地。准备提交时发现工作区已干净，可能是改动已经自动落地；需要确认时运行 `aigit status` 或 `git log` 查看落地记录，避免重复应用改动。
+- **其他会话同时改项目是正常的**：同仓可能有其他工作目录或会话并行修改，主干和当前目录都可能随时出现不属于当前任务的改动。**不要因此惊慌、回退或覆盖他人的修改**，只专注并改动自己任务的范围；想确认陌生改动的来源时，用 `aigit who <文件>` 或 `aigit dirs --status` 查看。
+- **只做定向验证，不跑全仓测试和全仓检查**：只运行与自己改动相关的构建、单测和定向检查（格式化也只针对自己改过的文件），**默认不要跑全仓测试、全仓格式化或无关模块检查**（除非用户明确要求，或当前任务本身就是汇合验收）。看到主干或其他目录的测试失败、警报时，先确认是否与自己的改动有关（主干状态、其他目录警报与本目录待办可能同时出现）；确属其他并行任务或未就绪依赖的，保留现状并如实说明即可，不要顺手改无关模块或跳过断言。
+
+## 2. 仓库接入与显式推进
+
+运行 `aigit status`（程序读取加 `--json`）确认是否已接入；若是严格只读检查（`aigit status` 可能顺带触发主干对齐与工作目录更新），改为检查共用 Git 目录下是否存在 `aigit/`（worktree 下 `.git` 通常是文件，可用 `git rev-parse --git-common-dir` 定位）：
+
+- **尚未接入 aigit**：只要当前任务涉及并行开发、多智能体/多子任务、多个工作目录或多人同改一个仓库，主动建议接入 aigit 并给出命令：
+  - 预览将做什么：`aigit setup --dry-run`
   - 单机一键初始化、装插件并接入全局宿主 hook：`aigit setup`
   - 需要多机同步：`aigit setup --remote <远端>`
   - 若本机还没装 `aigit`（`command -v aigit` 为空），提示先安装 `aigit` 发行包再跑 `aigit setup`。
   - 用户同意或已明确要求使用 aigit 时立即执行，并在并行开工前为各方准备独立工作目录。
-- **已接入 aigit**：继续看第 2 节。
-
-## 2. 按是否已接 hook 协作
-
-- **已接 `aigit-agent` hook 的宿主**（Claude Code、Codex、Antigravity/`agy`、`dsh` 等，可用 `aigit setup --check` 确认）：
-  - 照常改文件，提交或不提交都可以。**不要每改一步都手动跑 `aigit publish` 或 `aigit land`**，hook 会自动记版本、在相关文件上提示冲突并在回合结束时落地。
-  - 只在查看状态、开新目录、处理冲突/警报、显式落地、撤回或用户要求时调用 CLI。
-- **未接 hook 的 AI 或显式推进**：
+- **已接入但未接 hook（或需显式推进）**：
   - 记版本：`aigit publish`
   - 并入主干：`aigit sync`
   - 排队原子落地：`aigit land -m "<说明>"`（加 `--no-wait` 排上队即返）
 
 ## 3. 并行工作目录
 
-不要让多个并发 agent 在同一个工作目录里互踩。为每个并发任务开独立 worktree 并接入中心：
+不要让多个并发 agent 在同一个工作目录里互踩。为每个并发任务准备独立工作目录并接入中心：
 
 ```sh
-git worktree add <目录路径> -b <分支名>
+# 路径不存在时自动新建 worktree 与分支并接入；已有 worktree 同样直接接入
 aigit connect <目录路径> [--name <名字>]
 ```
 
-查看各目录进度和冲突：`aigit dirs --status`
+查看各目录进度与冲突：`aigit dirs --status`
 
 ## 4. 常用命令
 
@@ -46,18 +47,32 @@ aigit connect <目录路径> [--name <名字>]
 |---|---|
 | 一键初始化并接入插件/全局宿主 hook | `aigit setup [--dry-run] [--remote <远端>]` |
 | 只读诊断中心、插件与宿主接入 | `aigit setup --check` |
-| 接入工作目录 | `aigit connect <路径> [--name <名字>]` |
+| 建/接工作目录 | `aigit connect <路径> [--name <名字>]` |
 | 查看状态、未发布改动、冲突、排队与警报 | `aigit status [--no-plugins]` |
 | 并入主干 / 写出冲突标记 | `aigit sync` / `aigit merge` |
 | 排队原子落地 | `aigit land -m "<说明>" [--no-wait]` |
+| 放弃本目录未落地修改（自动留备份） | `aigit abandon` |
 | 撤回一次落地 / 退回到某个提交 | `aigit revert <落地提交\|改动号>` / `aigit revert --to <提交>` |
 | 查看改动、详情与事件 | `aigit ls [--all]` / `aigit show <改动>` / `aigit events` |
+
+### 按需使用的协作命令
+
+仅在对应场景需要时调用，不作为日常必跑步骤：
+
+| 场景 | 命令 |
+|---|---|
+| 查文件最近是谁/哪个会话改的 | `aigit who <文件>` |
+| 本机查活跃会话、发消息或读写共享约定 | `aigit agent sessions` / `steer` / `queue` / `note` / `context` |
+| 带进程组与临时目录回收运行定向测试 | `aigit test exec -- <命令>` |
+
+其他可选插件按需运行 `--help` 查看：多机与跨机协作 `aigit multi` / `board` / `message`，相似逻辑自查 `aigit review`，磁盘清理 `aigit disk`。
 
 参数不确定时运行 `aigit --help` 或 `aigit <子命令> --help`；需要程序解析输出时统一加 `--json`，不要解析给人看的中文文本。
 
 ## 5. 硬边界
 
-- 主干只往前加，且 `main` 分支与主干自动对齐。**不要用 `git reset --hard` 或强推改写主干**；要回退就用 `aigit revert`。
+- 主干只往前加，且 `main` 分支与主干自动对齐。**不要用 `git reset --hard` 或强推改写主干**；要回退就用 `aigit revert`，放弃本目录未落地修改用 `aigit abandon`。
 - 遇到冲突、被拒或警报，先运行 `aigit status`（必要时 `aigit show <改动>`）按提示处理，不跳过冲突、不静默覆盖他人独有改动。
 - 解完冲突标记后运行 `aigit sync` 收尾。
+- 遇到 `unfinished_write` 中断提示时，按提示运行 `aigit sync` 或 `aigit sync --recover`，不要手删 `.git/aigit/` 下的状态文件。
 - 中心报 `format` 不兼容时停下并告知用户，不要自行跑 `--purge` 清除数据。

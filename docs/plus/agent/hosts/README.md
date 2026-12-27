@@ -1,5 +1,7 @@
 # `aigit-agent` 四家宿主唯一对照表
 
+适配程序按本次事件声明 replies。四家都能在 BeforeTool 拒绝调用。Claude 和 Codex 输出 permissionDecision，agy 输出 decision，dsh 返回 action，由宿主包转为 deny 决策。拒绝整文件覆盖在为本次工具登记占位之前完成。
+
 本文是四家随包宿主（Claude Code、Codex、`agy`、dsh）唯一的支持对照表。
 四家均已迁出为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），经 [host-wire v1](../host-wire.md) 接入底座。各家原生包使用宿主自己的登记方式。
 各家协议细节见分篇：[claude.md](claude.md)、[codex.md](codex.md)、
@@ -68,6 +70,10 @@
 | `AfterTool` | N、C | N、C | N（留到下次 `BeforeModel`） | N、C |
 | `TaskUpdate` | 无 | 无 | N（`manage_task` 译入） | 无 |
 | `TurnEnd` | `Stop`/`SubagentStop` N、K；`StopFailure` N | `Stop`/`SubagentStop` N、K；`Interrupt` N | `Stop` N、K | `turn-stopping` N、K；事后 `turn/end`、`subagent/end` N |
+
+### 失败命令的编译诊断
+
+只有宿主提供完整 Cargo JSON 时才可能核实继承。Claude Code 从 `tool_response.stdout` 或 `error` 读，Codex 从 `tool_response` 的 `stdout`、`output` 或字符串结果读，agy 从 `result` 读。dsh 当前缺完整编译输出。适配器只转交[结构化特征](../../test-fast.md)。能否在当次回复里说明背景仍按上表判断。
 
 ## 空闲叫醒（`wake`）
 

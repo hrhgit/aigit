@@ -56,6 +56,14 @@ impl Host for Codex {
         lineage::resolve(event)
     }
 
+    fn compiler_output<'a>(&self, event: &'a HookEvent) -> Option<&'a str> {
+        let result = &event.raw["tool_response"];
+        result["stdout"]
+            .as_str()
+            .or_else(|| result["output"].as_str())
+            .or_else(|| result.as_str())
+    }
+
     fn before_tool_spec(&self) -> ToolHoldSpec {
         HOLD_SPEC
     }

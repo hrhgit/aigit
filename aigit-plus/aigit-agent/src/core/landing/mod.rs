@@ -5,6 +5,7 @@
 //! and read status projections without touching `LandingTrack` fields directly.
 
 mod decide;
+mod inherited;
 mod local;
 mod outcome;
 mod request;

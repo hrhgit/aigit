@@ -6,7 +6,9 @@ use crate::{Error, Result, err};
 use aigit_plugin_kit::{center, git};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 pub(super) struct Changes {
     pub root: PathBuf,
@@ -76,6 +78,13 @@ fn latest_own_landing(
     let Some(dir) = status["dir_id"].as_str() else {
         return Ok(None);
     };
+    let notice = &status["last_landed"];
+    if let Some(main) = notice["main"].as_str()
+        && notice["reverted"].is_null()
+        && repo.is_ancestor(main, base)?
+    {
+        return Ok(Some(main.to_owned()));
+    }
     let response = center::request(
         root,
         &json!({
@@ -96,9 +105,21 @@ fn latest_own_landing(
     if landings.contains(base) {
         return Ok(Some(base.to_owned()));
     }
-    let commits = repo.ok(&["rev-list", "--topo-order", base])?;
-    Ok(commits
+    // Stop reading as soon as we find the most recent reachable landing.
+    let mut child = repo
+        .command()
+        .args(["rev-list", "--topo-order", base])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = BufReader::new(child.stdout.take().unwrap())
         .lines()
-        .find(|id| landings.contains(*id))
-        .map(str::to_owned))
+        .find(|line| match line {
+            Ok(commit) => landings.contains(commit.as_str()),
+            Err(_) => true,
+        });
+    let status = child.wait()?;
+    if result.is_none() && !status.success() {
+        return err("git", "无法查找本目录最近一次落地");
+    }
+    Ok(result.transpose()?)
 }

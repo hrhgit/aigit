@@ -76,6 +76,7 @@ mod host_wake_external;
 mod host_wake_replay;
 mod host_wire;
 mod host_wire_io;
+mod inherited;
 mod kit_center;
 mod landing_check_failed;
 mod landing_check_kinds;

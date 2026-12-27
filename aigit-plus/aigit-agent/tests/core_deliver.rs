@@ -295,7 +295,7 @@ fn first_shell_edit_on_new_change_preserves_step_files() {
         &[
             "--key",
             "writer-g",
-            "--to-writers",
+            "--to-responsible",
             "--path",
             "g.txt",
             "--text",

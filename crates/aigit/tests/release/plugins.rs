@@ -2,7 +2,7 @@
 
 use crate::common::{self, Lab};
 use crate::package::{included_line, read_archive_file, run_package_sh, verify_archive_sha};
-use crate::repo_root;
+use crate::{native_target, repo_root};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -108,6 +108,66 @@ fn windows_manifest_uses_the_selected_cargo_version_and_executable_path() {
     assert_eq!(manifest["build"]["target"], WINDOWS);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_plugin_archive_keeps_one_root_when_staging_has_metadata() {
+    use crate::write_exec_script;
+    use std::env;
+
+    let lab = Lab::empty("package-plugin-macos-metadata");
+    let tools = lab.root.join("tools");
+    let target = native_target();
+    let target_dir = lab.root.join("target");
+    let output = lab.root.join("out");
+    write_exec_script(
+        &target_dir.join(target).join("release/aigit-disk"),
+        "exit 0",
+    );
+    write_exec_script(
+        &tools.join("cargo"),
+        "if [ \"$1\" = build ]; then exit 0; fi\nexec \"$AIGIT_TEST_REAL_CARGO\" \"$@\"",
+    );
+    write_exec_script(
+        &tools.join("tar"),
+        r#"set -e
+/usr/bin/xattr -w com.apple.quarantine '0081;00000000;ReleaseTest;' "$2/$5"
+exec /usr/bin/tar "$@""#,
+    );
+    let path = env::var_os("PATH").unwrap();
+    let path = env::join_paths(std::iter::once(tools).chain(env::split_paths(&path))).unwrap();
+    let result = Command::new("bash")
+        .arg(repo_root().join("release/package.sh"))
+        .args(["--plugin", "disk", "--target", target, "--out"])
+        .arg(&output)
+        .env("PATH", path)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env("AIGIT_TEST_REAL_CARGO", env!("CARGO"))
+        .env_remove("COPYFILE_DISABLE")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    let root = format!("aigit-disk-{version}-{target}");
+    let checked = Command::new("python3")
+        .args([
+            "-c",
+            "import sys, tarfile\nwith tarfile.open(sys.argv[1]) as archive:\n    names = archive.getnames()\nassert {name.split('/')[0] for name in names} == {sys.argv[2]}, names",
+        ])
+        .arg(output.join(format!("{root}.tar.gz")))
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+}
+
 #[test]
 fn plugin_archive_contains_its_executable_and_manifest() {
     if !common::expensive() {
@@ -116,20 +176,21 @@ fn plugin_archive_contains_its_executable_and_manifest() {
     let lab = Lab::empty("package-plugin-real");
     let output = lab.root.join("out");
     let version = env!("CARGO_PKG_VERSION");
-    let pkg_root = format!("aigit-disk-{version}-{LINUX}");
+    let target = native_target();
+    let pkg_root = format!("aigit-disk-{version}-{target}");
     let archive_name = format!("{pkg_root}.tar.gz");
-    let (code, out, err) = run_package_sh(
-        &[
-            "--plugin",
-            "disk",
-            "--target",
-            LINUX,
-            "--native-glibc",
-            "--out",
-            output.to_str().unwrap(),
-        ],
-        &[],
-    );
+    let mut args = vec![
+        "--plugin",
+        "disk",
+        "--target",
+        target,
+        "--out",
+        output.to_str().unwrap(),
+    ];
+    if cfg!(target_os = "linux") {
+        args.push("--native-glibc");
+    }
+    let (code, out, err) = run_package_sh(&args, &[]);
     assert_eq!(code, 0, "out={out} err={err}");
     let entries = verify_archive_sha(&output, &archive_name);
     let mut files: Vec<_> = entries
@@ -152,7 +213,7 @@ fn plugin_archive_contains_its_executable_and_manifest() {
     assert_eq!(manifest["schema"], 1);
     assert_eq!(manifest["id"], "disk");
     assert_eq!(manifest["version"], version);
-    assert_eq!(manifest["build"]["target"], LINUX);
+    assert_eq!(manifest["build"]["target"], target);
     assert_eq!(
         manifest["entrypoints"],
         json!([{"name": "aigit-disk", "path": "bin/aigit-disk"}])

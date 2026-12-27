@@ -2,11 +2,12 @@
 //! 启动带 stdin 与屏障环境变量的子进程，以及读取公共 `info/exclude` 与锁路径。
 
 use crate::common::{Env, MERGING_CLAUDE};
+use aigit_plugin_kit::testing::link_python3;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 
 pub const USER_HEADER: &str = "# user rules\n*.keep\n";
 pub const DEMO_BLOCK: &str =
@@ -22,20 +23,10 @@ fn demo_source() -> PathBuf {
         .join("aigit-agent-demo")
 }
 
-pub fn has_python310() -> bool {
-    let Ok(out) = Command::new("python3")
-        .args([
-            "-c",
-            "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)",
-        ])
-        .output()
-    else {
-        return false;
-    };
-    out.status.success()
-}
-
-pub fn prepare_demo_copy(env: &Env) -> PathBuf {
+pub fn prepare_demo_copy(env: &Env) -> Option<PathBuf> {
+    if !link_python3(&env.repo.bin_dir) {
+        return None;
+    }
     let dst_dir = env.repo.root.join("adapters");
     fs::create_dir_all(&dst_dir).unwrap();
     let src = demo_source();
@@ -56,7 +47,7 @@ pub fn prepare_demo_copy(env: &Env) -> PathBuf {
             fs::copy(&path, pkg_dst.join(entry.file_name())).unwrap();
         }
     }
-    dst
+    Some(dst)
 }
 
 pub fn register_host(env: &Env, id: &str, program: &Path) {
@@ -71,19 +62,19 @@ pub fn register_host(env: &Env, id: &str, program: &Path) {
     );
 }
 
-pub fn setup_dual_host_env(name: &str) -> (Env, PathBuf) {
+pub fn setup_dual_host_env(name: &str) -> Option<(Env, PathBuf)> {
     let env = Env::new(name);
+    let demo = prepare_demo_copy(&env)?;
     env.copy_host_package("claude");
     env.copy_host_package("agy");
     env.write_bin("claude", MERGING_CLAUDE);
     env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
-    let demo = prepare_demo_copy(&env);
     let claude_adapter = env.repo.bin_dir.join("aigit-agent-claude");
     register_host(&env, "claude", &claude_adapter);
     register_host(&env, "demo", &demo);
     let exclude = env.repo.repo.join(".git/info/exclude");
     fs::write(&exclude, USER_HEADER).unwrap();
-    (env, demo)
+    Some((env, demo))
 }
 
 pub fn spawn_with_stdin(

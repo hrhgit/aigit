@@ -97,6 +97,8 @@ pub struct UncoveredFile {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast: Option<aigit_plugin_kit::diagnostics::Results>,
     pub ok: bool,
     pub configured: bool,
     pub installed: bool,
@@ -176,7 +178,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
     let mut notifications = Vec::new();
     let (failures, held, alarms) = collect_state_items(db.as_ref(), &config, &mut notifications)?;
 
-    let notice = if !configured {
+    let notice = if !configured && config.fast_commands.is_empty() {
         Some("没有配测试命令".to_string())
     } else if main.is_none() {
         Some("主干 refs/aigit/main 尚未初始化".to_string())
@@ -186,7 +188,9 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
 
     let registration =
         repo.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit test install")?;
+    let fast = crate::fast::previous(&repo.state_dir.join("fast"))?;
     Ok(StatusReport {
+        fast: (fast.definition == config.fingerprint && !fast.checks.is_empty()).then_some(fast),
         ok: true,
         configured,
         installed: registration.complete,
@@ -431,6 +435,20 @@ pub fn render_text(s: &StatusReport) -> String {
         s.mode,
         s.registration.format_status()
     )];
+    if let Some(fast) = &s.fast {
+        for check in &fast.checks {
+            let result = if check.passed { "通过" } else { "失败" };
+            let mut line = format!(
+                "快速编译 {} {}：{result}",
+                short_id(&fast.main),
+                check.block
+            );
+            if let Some(dir) = &check.dir {
+                line.push_str(&format!("，负责目录 {dir}"));
+            }
+            lines.push(line);
+        }
+    }
     if let Some(shared) = &s.shared {
         let state = match shared.state.as_str() {
             "settled" => "已复用本次主干结论",

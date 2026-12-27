@@ -3,8 +3,8 @@
 use crate::common::Env;
 use crate::harness::{
     DEMO_BLOCK, USER_HEADER, agent_host_setup_payload, demo_setup_payload, exclude_lock_path,
-    exclude_text, has_python310, parse_json_output, prepare_demo_copy, release_barrier,
-    setup_dual_host_env, spawn_with_stdin,
+    exclude_text, parse_json_output, prepare_demo_copy, release_barrier, setup_dual_host_env,
+    spawn_with_stdin,
 };
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_until};
@@ -14,10 +14,9 @@ use std::time::Duration;
 #[test]
 #[cfg_attr(not(unix), ignore = "需要 Unix 与 Python 3.10+ 运行真实双宿主竞争回归")]
 fn parallel_hosts_via_agent_setup_preserve_both_blocks_and_user_lines() {
-    if !has_python310() {
+    let Some((env, _demo)) = setup_dual_host_env("excl-race-parallel") else {
         return;
-    }
-    let (env, _demo) = setup_dual_host_env("excl-race-parallel");
+    };
     let barrier_claude = env.repo.root.join("b-claude");
     let barrier_demo = env.repo.root.join("b-demo");
     let agent_bin = env.repo.bin_dir.join("aigit-agent");
@@ -107,10 +106,10 @@ fn parallel_hosts_via_agent_setup_preserve_both_blocks_and_user_lines() {
 #[test]
 #[cfg_attr(not(unix), ignore = "需要 Unix 与 Python 3.10+ 运行跨工作树竞争回归")]
 fn concurrent_demo_install_and_setup_apply_reverse_order_across_worktrees() {
-    if !has_python310() {
-        return;
-    }
     let env = Env::new("excl-race-worktrees");
+    let Some(demo) = prepare_demo_copy(&env) else {
+        return;
+    };
     env.copy_host_package("agy");
     env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
     env.repo.init_aigit();
@@ -122,7 +121,6 @@ fn concurrent_demo_install_and_setup_apply_reverse_order_across_worktrees() {
         None,
     );
     assert_eq!(conn.code, 0, "{} {}", conn.out, conn.err);
-    let demo = prepare_demo_copy(&env);
     fs::write(env.repo.repo.join(".git/info/exclude"), USER_HEADER).unwrap();
 
     let barrier_demo = env.repo.root.join("b-demo-wt");

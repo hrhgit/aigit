@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(target_os = "linux")]
 use crate::cow::changes;
 use crate::testutil::TempDir;
 use std::sync::atomic::{AtomicBool, Ordering};

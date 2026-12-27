@@ -19,7 +19,7 @@
 
 1. 在根 `Cargo.toml` 的 `[workspace.package].version` 填好目标版本号并提交到主干（若已是该版本则跳过）。
 2. 在那个主干提交上打带说明的 tag：`git tag -a vX.Y.Z -m "<版本说明>"`。
-3. 用 `release/package.sh` 打各平台压缩包和 `.sha256`（默认输出到 `~/aigit-releases/<版本>/`）。稳定版当前只放在本机，不发 GitHub Release，不公开下载地址。
+3. 推送主干与标签：`git push origin main && git push origin vX.Y.Z`。[`.github/workflows/release.yml`](../.github/workflows/release.yml) 会自动核对版本号、为 5 个平台编译并打包（含 `--with-multi`）后发布到 GitHub Releases；本机离线打包仍可直接运行 `release/package.sh`（默认输出到 `~/aigit-releases/<版本>/`）。
 
 ## 版本号与 `--version`
 
@@ -159,10 +159,26 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 - **只支持当前中心格式。** 遇到 `format` 错误时，`aigit init`、普通 `aigit setup`、预演、`--check` 与不带 `--purge` 的 `--remove` 均明确拒绝并保留原中心和用户文件。需要切到新版时，运行 `aigit setup --remove --purge` 直接删除旧中心、内部引用、钩子与插件登记，再运行新版 `aigit setup` 重建。该操作保留 Git 工作树和用户文件，旧中心里的队列、事件、冲突与插件状态不迁移。
 - **失败说清**：任一步失败立即中止，输出卡在哪一步以及处理建议，不悄悄降级。
 
-## 以后要放到网上时改哪几处
+## GitHub 自动发布与在线安装
 
-将来决定把稳定版放到内网文件服务器或 Release 托管时，只需要改三处：
+推送符合 SemVer 的 `v*` 标签（例如 `git tag -a v0.4.1 -m "<版本说明>" && git push origin v0.4.1`）后，[`.github/workflows/release.yml`](../.github/workflows/release.yml) 会自动执行：
 
-1. **上传产物**：按 `<下载基地址>/v<版本>/aigit-<版本>-<目标>.<后缀>` 与同名 `.sha256` 放好各平台包；此时用户已经可以用 `--base-url <下载基地址> --version <版本>`（或设 `AIGIT_RELEASE_URL`）安装，脚本不用改。
-2. **如需默认走网络**：在 `release/install.sh` 和 `release/install.ps1` 补上默认下载基地址，并为省略 `--version` 时增加最新版本号查询（例如发布一份记录最新版本号的小文本或读托管接口）。
-3. **更新文档**：在本篇补充推 tag、上传产物以及面向终端用户的在线安装命令。
+1. **版本校验**：核对标签号符合 SemVer 且与根 `Cargo.toml` 的 `[workspace.package].version` 一致；带 `-` 预发布后缀的标签自动标为 Pre-release。
+2. **五平台并行打包与自检**：依次构建 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（均经 `cargo zigbuild` 锁定 glibc 2.28 基线）、`x86_64-pc-windows-gnu`、`aarch64-apple-darwin` 与 `x86_64-apple-darwin`（默认带 `--with-multi`），核对 `.sha256` 并对原生平台运行 `--version --json` 自检。
+3. **发布产物**：创建或更新对应标签的 GitHub Release（已有 Release 时仅覆盖上传产物，不覆写手写说明），附带各平台压缩包、同名 `.sha256`、汇总 `SHA256SUMS.txt` 以及 `install.sh` / `install.ps1`。也可在 GitHub Actions 页面手动触发 `workflow_dispatch`：留空 `tag` 仅做全平台编译打包演练，填入已有 `tag` 可补发或重传产物。
+
+终端用户可直接从 GitHub Releases 在线安装（替换 `<版本>`，例如 `0.4.1`）：
+
+```sh
+# Linux / macOS
+curl -fsSL https://github.com/hrhgit/aigit/releases/download/v<版本>/install.sh | sh -s -- \
+  --base-url https://github.com/hrhgit/aigit/releases/download --version <版本>
+```
+
+```powershell
+# Windows PowerShell
+irm https://github.com/hrhgit/aigit/releases/download/v<版本>/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -BaseUrl https://github.com/hrhgit/aigit/releases/download -Version <版本>
+```
+
+若使用自有对象存储、国内 CDN 或内网镜像托管，按 `<下载基地址>/v<版本>/aigit-<版本>-<目标>.<后缀>` 与同名 `.sha256` 同步即可，只需把 `--base-url`（或 `AIGIT_RELEASE_URL`）换成镜像地址。

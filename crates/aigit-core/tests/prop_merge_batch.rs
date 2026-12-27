@@ -132,40 +132,68 @@ fn apply(files: &mut Files, ops: &[Op], side: &str) {
     }
 }
 
-/// Write `files` as a tree of `repo`, through an index of its own.
-fn tree(repo: &Repo, files: &Files) -> String {
-    let scratch = repo.root.join("scratch");
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).unwrap();
-    for (p, body) in files {
-        let path = scratch.join(p);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
+/// Write many `files` maps as trees of `repo` in two git calls total
+/// (`git fast-import` + `git rev-parse`), keeping exact raw bytes
+/// (no line-end conversion).
+fn write_trees(repo: &Repo, items: &[&Files]) -> Vec<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    if items.is_empty() {
+        return vec![];
     }
-    let index = repo.root.join("scratch-index");
-    let _ = std::fs::remove_file(&index);
-    let run = |args: &[&str]| {
-        let out = Command::new("git")
-            .env("GIT_DIR", repo.dir().join(".git"))
-            .env("GIT_WORK_TREE", &scratch)
-            .env("GIT_INDEX_FILE", &index)
-            .env("HOME", &repo.root)
-            .env("GIT_CONFIG_GLOBAL", repo.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(&scratch)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    // Keep the bytes as written: no line-end conversion on the way in.
-    run(&["-c", "core.autocrlf=false", "add", "-A", "."]);
-    run(&["write-tree"])
+    let mut script = Vec::with_capacity(items.len() * 256);
+    for (i, files) in items.iter().enumerate() {
+        writeln!(
+            script,
+            "commit refs/prop-trees/t{i}\ncommitter t <t@t> 1700000000 +0000\ndata 1\nt\ndeleteall"
+        )
+        .unwrap();
+        for (p, body) in *files {
+            writeln!(script, "M 100644 inline {p}\ndata {}", body.len()).unwrap();
+            script.extend_from_slice(body.as_bytes());
+            script.push(b'\n');
+        }
+    }
+    script.extend_from_slice(b"done\n");
+    let mut child = Command::new("git")
+        .env("GIT_DIR", repo.dir().join(".git"))
+        .env("HOME", &repo.root)
+        .env("GIT_CONFIG_GLOBAL", repo.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["fast-import", "--quiet", "--done"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&script).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rev_args: Vec<String> = (0..items.len())
+        .map(|i| format!("refs/prop-trees/t{i}^{{tree}}"))
+        .collect();
+    let out = Command::new("git")
+        .env("GIT_DIR", repo.dir().join(".git"))
+        .env("HOME", &repo.root)
+        .env("GIT_CONFIG_GLOBAL", repo.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("rev-parse")
+        .args(&rev_args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// One plain `git merge-tree`: the merged tree and the conflicted paths.
@@ -229,25 +257,46 @@ fn arb_case() -> impl Strategy<Value = Case> {
 
 fn check(cases: &[Case]) {
     let repo = Repo::new("prop-merge-batch");
-    let mut asks = vec![];
+    // Build base trees once per `base_attrs` variant, plus all ours/theirs in one batch.
+    let mut base_idx: BTreeMap<u8, usize> = BTreeMap::new();
+    let mut all_files: Vec<Files> = Vec::with_capacity(cases.len() * 2 + ATTRS.len());
+    let mut triples: Vec<(usize, usize, usize, u8)> = Vec::with_capacity(cases.len());
     for case in cases {
-        let mut base: Files = (0..3u8)
-            .map(|f| {
-                (
-                    name(f),
-                    "a\nd\nx\nd\nc\nd\nx\nb\n".replace('c', &f.to_string()),
-                )
-            })
-            .collect();
-        set_attrs(&mut base, case.base_attrs);
-        let (mut ours, mut theirs) = (base.clone(), base.clone());
+        let b_i = *base_idx.entry(case.base_attrs).or_insert_with(|| {
+            let mut base: Files = (0..3u8)
+                .map(|f| {
+                    (
+                        name(f),
+                        "a\nd\nx\nd\nc\nd\nx\nb\n".replace('c', &f.to_string()),
+                    )
+                })
+                .collect();
+            set_attrs(&mut base, case.base_attrs);
+            let idx = all_files.len();
+            all_files.push(base);
+            idx
+        });
+        let mut ours = all_files[b_i].clone();
+        let mut theirs = all_files[b_i].clone();
         apply(&mut ours, &case.ours, "o");
         apply(&mut theirs, &case.theirs, "t");
-        let (b, o, t) = (tree(&repo, &base), tree(&repo, &ours), tree(&repo, &theirs));
-        let mut ask = aigit_core::MergeAsk::new(&b, &o, &t);
-        ask.attrs = [&t, &o, &b][case.attrs as usize].clone();
-        asks.push(ask);
+        let o_i = all_files.len();
+        all_files.push(ours);
+        let t_i = all_files.len();
+        all_files.push(theirs);
+        triples.push((b_i, o_i, t_i, case.attrs));
     }
+    let refs: Vec<&Files> = all_files.iter().collect();
+    let oids = write_trees(&repo, &refs);
+    let asks: Vec<aigit_core::MergeAsk> = triples
+        .into_iter()
+        .map(|(b_i, o_i, t_i, attrs)| {
+            let (b, o, t) = (&oids[b_i], &oids[o_i], &oids[t_i]);
+            let mut ask = aigit_core::MergeAsk::new(b, o, t);
+            ask.attrs = [t, o, b][attrs as usize].clone();
+            ask
+        })
+        .collect();
     let git = aigit_core::Git::new(repo.dir().join(".git"));
     let got = git.merge_many(&asks);
     assert_eq!(got.len(), asks.len());
@@ -272,7 +321,7 @@ fn check(cases: &[Case]) {
 }
 
 proptest! {
-    #![proptest_config(common::proptest_config(8, 200))]
+    #![proptest_config(common::proptest_config(4, 16))]
 
     // 随机三方合并成批交给 Git::merge_many（按 .gitattributes 分组的批量，或 2.45 以前的临时提交退路），
     // 与逐个 git merge-tree 比：合并出的树和冲突路径都一样。

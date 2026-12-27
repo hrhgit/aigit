@@ -23,8 +23,10 @@ fn cannot_mount_is_its_own_exit_code() {
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(json["ok"], false);
     assert_eq!(json["error"], "unsupported");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("fusermount"), "{stderr}");
+    if cfg!(target_os = "linux") {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("fusermount"), "{stderr}");
+    }
 }
 
 #[test]

@@ -318,8 +318,14 @@ fn external_main_rewrite_during_auto_finalize_clears_merging_without_spin() {
 
     lab.quiet(&repo, &["hold", "h", "--for", "600"]);
     lab.set_line(&w1, "f.txt", 2, "two");
-    assert!(landed(&lab.ok(&w1, &["land"])));
+    // Finish the landing without a background runner competing for the follow lock.
+    let queued = lab.quiet(&w1, &["land", "--no-wait"]);
     lab.settle();
+    assert_eq!(
+        lab.entry(queued["entry"]["entry"].as_i64().unwrap())["state"],
+        "landed"
+    );
+    assert_eq!(lab.branch_main(), m0);
     lab.quiet(&repo, &["hold", "--release", "h"]);
 
     let gate = lab.root.join("gate-rewrite-fin");
@@ -340,7 +346,10 @@ fn external_main_rewrite_during_auto_finalize_clears_merging_without_spin() {
         lab.wait_until("auto finalize paused", || {
             gate.join("reached").exists() || runner.is_finished()
         });
-        assert!(gate.join("reached").exists());
+        if !gate.join("reached").exists() {
+            let result = runner.join().unwrap();
+            panic!("auto finalize did not pause: {} {}", result.out, result.err);
+        }
         lab.git(&repo, &["update-ref", MAIN, &m0]);
         let t0 = Instant::now();
         fs::write(gate.join("go"), "").unwrap();

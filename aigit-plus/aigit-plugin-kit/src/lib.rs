@@ -8,6 +8,7 @@ pub mod aigit;
 pub mod center;
 #[cfg(feature = "clap")]
 pub mod cli;
+pub mod diagnostics;
 pub mod fsutil;
 pub mod git;
 pub mod hash;

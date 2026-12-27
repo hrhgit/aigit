@@ -249,6 +249,19 @@ fn revert_block_to_held(
     rec.held_since = prev_held_since.or_else(|| Some(crate::now()));
 }
 
+pub(crate) fn narrow_to_block(config: &Config, block_key: &str, paths: &mut Vec<String>) {
+    // A single commit may contain edits by several actors. Prefer changed
+    // files explicitly associated with this block when they exist.
+    if let Some(name) = block_key.strip_prefix("block:")
+        && let Some(block) = config.blocks.get(name)
+    {
+        let belongs = |path: &String| crate::glob::matches_any(&block.paths, path);
+        if paths.iter().any(belongs) {
+            paths.retain(belongs);
+        }
+    }
+}
+
 fn failure_message(repo: &Repo, config: &Config, rec: &BlockRecord) -> (String, Vec<String>) {
     let culprit = rec.culprit_commit.as_deref().unwrap_or("");
     let mut paths = if culprit.is_empty() {
@@ -256,16 +269,7 @@ fn failure_message(repo: &Repo, config: &Config, rec: &BlockRecord) -> (String, 
     } else {
         repo.commit_paths(culprit).unwrap_or_default()
     };
-    // A single commit may contain edits by several actors. Prefer changed
-    // files explicitly associated with this block when they exist.
-    if rec.block_key != "@all"
-        && let Some(block) = config.blocks.get(&rec.display_name)
-    {
-        let belongs = |path: &String| crate::glob::matches_any(&block.paths, path);
-        if paths.iter().any(belongs) {
-            paths.retain(belongs);
-        }
-    }
+    narrow_to_block(config, &rec.block_key, &mut paths);
     paths.extend(rec.failed_files.iter().cloned());
     paths.sort();
     paths.dedup();

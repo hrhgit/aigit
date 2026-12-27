@@ -1,5 +1,7 @@
 # aigit-plus：内核外面的插件
 
+[aigit-plugins](../plugins/packages.md) 管理独立发行包。仓库登记通过各插件、`aigit setup` 或 `aigit plugin` 管理。`review` 等直接调用的程序无需登记插件点。
+
 内核只做四件事（见 `docs/core/README.md`）。让多个 agent 真正自动协作起来，还要有人把
 agent 的改动记成版本、把撞上的事告诉它、替它请求落地、落地之后检查主干。这些都做成插件，
 放在这一层。
@@ -28,7 +30,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | 插件 | 做什么 | `aigit setup` 装不装 | 文档 |
 |---|---|---|---|
 | `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 装 | `agent/README.md` |
-| `aigit-test` | 落地之后测主干，坏了二分归因并通知作者 | 装 | `test.md` |
+| `aigit-test` | 本地[定向选块](test-local.md)、主干[快速编译](test-fast.md)与测试，失败时二分归因 | 装 | `test.md` |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
 | `aigit-platform` | 查看本机能力、Git 文件设置与进程占用检查状态 | 不用装：发行包里带着，没有要登记的东西 | `platform.md` |
@@ -65,8 +67,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 
 `aigit status` 并行调用 `hooks/status` 和登记在 `aigit.status` 里的每个插件的
 `status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 10 秒；没配 `aigit.status` 且无 `hooks/status` 时不问谁）：`--json` 汇总在
-`plugins` 里，文字输出在末尾“警报：”下按目录分组列出每个插件最多 3 条警报首行，多的报
-剩余条数；插件找不到、超时或输出非 JSON 时显式报错。落地后测试结果写成主干上的 git notes，
+`plugins` 里，默认文字分别展示本目录、主干和中心消息，其他目录警报合计一行。`--all` 展开全部警报（见[状态与查看](../plugins/status.md)）。插件找不到、超时或输出非 JSON 时显式报错。落地后测试结果写成主干上的 git notes，
 在 `aigit status` 的 `main_note` 里看得到。
 
 ## 不做的

@@ -29,11 +29,14 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     std::fs::create_dir_all(&layer).unwrap();
     let layer_s = layer.to_str().unwrap();
 
-    // 不依赖 FUSE 的子命令先测。
-    for args in [
-        &["cow", "status", "--layer", layer_s][..],
-        &["--json", "cow", "status", "--layer", layer_s][..],
-    ] {
+    // 版本查询各平台都能用，cow status 只在 Linux 上返回成功结果。
+    let mut commands = vec![&["--version"][..], &["--json", "--version"][..]];
+    let cow_status = ["cow", "status", "--layer", layer_s];
+    let cow_status_json = ["--json", "cow", "status", "--layer", layer_s];
+    if cfg!(target_os = "linux") {
+        commands.extend([cow_status.as_slice(), cow_status_json.as_slice()]);
+    }
+    for args in commands {
         let out = run_closed_pipe(args, None);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("panicked"), "{args:?}: {err}");
@@ -132,13 +135,15 @@ fn accepts_global_json_and_dir_flags() {
         ],
     ] {
         let out = readfs().args(&args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(json["ok"], true);
+        if cfg!(target_os = "linux") {
+            assert!(out.status.success(), "{args:?}: {json}");
+            assert_eq!(json["ok"], true);
+        } else {
+            assert_eq!(out.status.code(), Some(125), "{args:?}: {json}");
+            assert_eq!(json["ok"], false);
+            assert_eq!(json["error"], "unsupported");
+        }
     }
 
     if !fuse_or_skip("accepts_global_json_and_dir_flags") {

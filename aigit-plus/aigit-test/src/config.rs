@@ -45,6 +45,8 @@ pub struct BlockConfig {
 /// Complete `aigit-test.*` configuration loaded from git config.
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub(crate) fast_commands: BTreeMap<String, String>,
+    pub(crate) fingerprint: String,
     pub mode: Mode,
     pub runner: Option<String>,
     pub environment: String,
@@ -132,7 +134,10 @@ impl Config {
 
     /// Load `aigit-test.*` configuration strictly from git config (never from checked-out files).
     pub fn load(repo: &Repo) -> Result<Self> {
+        let fields = repo.config_regexp(r"^aigit-test\.")?;
         let mut config = Config {
+            fast_commands: BTreeMap::new(),
+            fingerprint: aigit_plugin_kit::diagnostics::fingerprint(&fields)?,
             mode: Mode::Part,
             runner: None,
             environment: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -155,9 +160,15 @@ impl Config {
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_reports: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_merges: BTreeMap<String, String> = BTreeMap::new();
-        for (key, val) in repo.config_regexp(r"^aigit-test\.")? {
+        for (key, val) in fields {
             let val = val.trim();
             if let Some(rest) = key.strip_prefix("aigit-test.block.") {
+                if let Some(name) = rest.strip_suffix(".fastcmd") {
+                    config
+                        .fast_commands
+                        .insert(format!("block:{name}"), val.into());
+                    continue;
+                }
                 parse_block_entry(
                     rest,
                     val,
@@ -171,6 +182,9 @@ impl Config {
             let positive = |key: &str| parse_u64(key, val, true);
             let non_negative = |key: &str| parse_u64(key, val, false);
             match key.to_ascii_lowercase().as_str() {
+                "aigit-test.fastcmd" => {
+                    config.fast_commands.insert("@all".into(), val.into());
+                }
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
                 "aigit-test.runner" => config.runner = crate::shared::parse_runner(val)?,
                 "aigit-test.environment" if !val.is_empty() => config.environment = val.to_string(),

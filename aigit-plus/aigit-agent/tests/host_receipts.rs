@@ -23,6 +23,7 @@ const CTX: ReplyCapabilities = ReplyCapabilities {
 
 fn input(moment: Moment, cwd: PathBuf, session: &str, replies: ReplyCapabilities) -> HookInput {
     HookInput {
+        diagnostics: Vec::new(),
         version: CONTRACT_VERSION,
         event: HookEvent {
             host: "demo".into(),

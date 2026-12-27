@@ -352,6 +352,8 @@ mod tests {
             merge: None,
         };
         Config {
+            fast_commands: BTreeMap::new(),
+            fingerprint: String::new(),
             runner: None,
             environment: String::new(),
             mode: Mode::Part,

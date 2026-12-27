@@ -1,5 +1,7 @@
 # 状态文件、清理、锁与 `status`
 
+当前写入者保存在会话侧车中。跨会话文件写入历史独立存放在 [who 分片](who.md)，按需读取。文件来源随会话更新，明确指定收件人的待办继续按原地址结算。
+
 ## 每目录两类文件与 `looklog`
 
 状态存在仓库数据目录 `<data>/agent/` 下，文件名按规范工作目录路径散列（`<hash>`）：
@@ -18,8 +20,10 @@
 清空 `seen`/`writers`/`agents`/`last_files`/`holds`/`agent_heads` 并标记侧车与 `looklog`
 重置；`Session::clear_on_end` 同步清零 `wake_to`，`DirState::close_session` 与 `switch_session` 统一经 `landing::on_session_reset` 重置会话级落地跟踪；写主状态前先同步更新或删掉侧车与
 `looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。`landing.check_failed`
-（按检查种类记失败集合）与 `check_failed_landed` 属于目录当前未落地改动的持久状态，换会话不清零，
-在全部失败种类通过、后续落地、改动关闭或回到与主干一致时清零。按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
+（按检查范围记失败集合，复杂参数与执行环境只留指纹）与 `check_failed_landed` 属于目录当前未落地改动的持久状态，换会话不清零，
+在全部失败范围通过、后续落地、改动关闭或回到与主干一致时清零。按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
+
+`landing.local_starts` 按工具记本地检查开始时的回执编号，和 `check_starts` 一起在换会话、关闭改动或确认空闲时清除。工作目录的上次实际执行结果保存在 git 私有目录下的 `aigit-test-local.json`。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
 限 256 条（未说完和支撑警报的条目另外保留）；`agents` 限 512；`opened` 限 64。
@@ -109,8 +113,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     `dirs[].request_error` 给出 `{change, version, code, reason}`。没有对应问题时为 `null`。
     文字模式显示版本和原因。这两项复用 `dirs --status` 批量现状过滤已解决的记录，
     查询不会补发请求。传输故障不进入 `held`。
-  - 目录警报带 `dir`，插件**不再**给 `text` 拼 `目录 <名>：` 前缀（由内核 `aigit status`
-    统一按目录分组显示）；仓库级 `unsupported_format` 与 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
+  - 目录警报带 `dir`，插件只给 `text` 正文，`aigit status` 在本目录优先展示，其他目录警报收成一行，`--all` 展开；仓库级 `unsupported_format` 与 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
 - `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`

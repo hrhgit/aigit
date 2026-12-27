@@ -66,6 +66,12 @@ impl Host for Claude {
         lookup_parent(event.subagent.as_ref()?.id.as_deref()?, &event.raw)
     }
 
+    fn compiler_output<'a>(&self, event: &'a HookEvent) -> Option<&'a str> {
+        event.raw["tool_response"]["stdout"]
+            .as_str()
+            .or_else(|| event.raw["error"].as_str())
+    }
+
     fn before_tool_spec(&self) -> ToolHoldSpec {
         HOLD_SPEC
     }

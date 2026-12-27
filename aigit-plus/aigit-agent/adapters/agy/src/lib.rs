@@ -85,6 +85,10 @@ impl Host for Agy {
         Some((actor.parent, actor.parent_is_root))
     }
 
+    fn compiler_output<'a>(&self, event: &'a HookEvent) -> Option<&'a str> {
+        event.raw["result"].as_str()
+    }
+
     fn before_tool_spec(&self) -> ToolHoldSpec {
         HOLD_SPEC
     }
