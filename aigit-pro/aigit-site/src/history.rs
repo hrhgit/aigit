@@ -58,10 +58,12 @@ impl History {
                 "log",
                 "--no-walk=unsorted",
                 "--ignore-missing",
-                "--format=%H%x1f%ct%x1f%B%x1e",
+                "-z",
+                "--format=%H%x1f%ct%x1f%B",
             ];
             args.extend(batch.iter().map(String::as_str));
-            for record in repo.log_records(&args, "读取提交时间和尾注")? {
+            let out = repo.checked(&args)?;
+            for record in out.records() {
                 if let Some((id, commit)) = Commit::parse(&record) {
                     self.metadata.insert(id.into(), commit);
                 }

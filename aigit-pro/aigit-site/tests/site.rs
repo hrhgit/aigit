@@ -200,6 +200,10 @@ fn two_machines_read_only_and_no_message_bodies() {
     let result = lab.work();
     assert_eq!(lab.files(), before);
     assert_eq!(lab.repo.list_refs("refs/").unwrap(), refs);
+    assert_eq!(
+        result["repo"],
+        lab.repo.common_dir.to_string_lossy().as_ref()
+    );
     assert_eq!(result["errors"], json!([]));
     assert_eq!(result["has_overview"], false);
     assert_eq!(result["has_conflicts"], false);

@@ -87,7 +87,7 @@ impl Site {
         Ok(work::build(&Input {
             now,
             since,
-            repo: &json!({"name": self.repo.common_dir.file_name(), "branch": branch, "main": shared}),
+            repo: &json!(self.repo.common_dir.to_string_lossy()),
             decisions: &json!([]),
             errors: machines.errors,
             local_machine: None,

@@ -23,7 +23,7 @@ function load(data) {
   D = data; NOW = D.time; DAY = new Date(NOW * 1000).setHours(0, 0, 0, 0) / 1000; nodes = {};
   $("overview").hidden = D.has_overview === false;
   $("no-conflicts").hidden = D.has_conflicts !== false;
-  M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : m.machine || "不知道哪台机器" }));
+  M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : D.has_overview === false && m.machine || "不知道哪台机器" }));
   M.forEach((m) => { nodes[m.key] = { kind: "machine", m, words: m.name.toLowerCase() }; });
   S = D.sessions.map((s) => ({ ...s, m: M.find((m) => m.machine === s.machine) || M[0] }));
   S.forEach((s) => {
@@ -126,9 +126,9 @@ const trunk = (m) => [m.ahead && `${m.ahead} 次提交没共享`, m.behind && `�
 const synced = (m) => m.local ? [] : !m.seen ? ["没有同步信息"] : NOW - m.seen < STALE ? [] : ["最后同步 " + when(m.seen)];
 const machHead = (m) => `<div class="mach"><button type="button" class="fold" data-fold="${esc(m.key)}" aria-expanded="${!fold.has(m.key)}" aria-label="收起或展开 ${esc(m.name)}">${icon(CHEV)}</button><button type="button" data-id="${esc(m.key)}">${esc(m.name)}</button><span>${[m.local && "本机", ...synced(m), ...trunk(m)].filter(Boolean).join(" · ")}</span></div>`;
 function nothing(m) {
-  if (D.errors.some((e) => e.machine === m.machine)) return "读不懂这台机器的记录。";
+  if (D.has_overview === false && D.errors.some((e) => e.machine === m.machine)) return "读不懂这台机器的记录。";
   if (m.local && !D.recording) return "还没有请求记录。";
-  if (!m.local && !m.turns) return "没有上报过请求，那台机器要装新版。";
+  if (!m.local && !m.turns) return D.has_overview === false ? "没有上报过请求。" : "没有上报过请求，那台机器要装新版。";
   return T !== null ? "那时还没有记录。" : range === "day" ? "今天没有记录。" : "两周内没有记录。";
 }
 // 正在做的在前，其余按最后动静；早就停了的先收着。

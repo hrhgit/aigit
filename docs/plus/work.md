@@ -36,6 +36,7 @@
 `/api/work` 的字段，只加不改：
 
 - `time`、`since`、`repo`、`errors`、`decisions`。`recording`：装没装 `aigit-agent`。
+- `has_overview`、`has_conflicts` 表示有没有仓库状况页、是否计算冲突。`aigit-web` 两项都为真，[aigit-site](../multi/site.md) 两项都为假。
 - `machines`：`machine`、`name`、`local`、`site`、`written`（最后同步）、`main`、`ahead`、`behind`（和共有主干差几次，算不出是 `null`）、`turns`（报没报过请求）、`sessions`（`at`、`count`）。注销的不列。
 - `sessions`：`machine`、`agent`、`session`、`dir`、`title`、`turns`、`changes`。
 - `sessions[].turns`：`start`、`end`、`state`、`last_seen`、`text`、`reply`（含义见 [turns.md](agent/turns.md)）、`landings`。
