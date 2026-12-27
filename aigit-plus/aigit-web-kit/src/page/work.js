@@ -23,7 +23,7 @@ function load(data) {
   D = data; NOW = D.time; DAY = new Date(NOW * 1000).setHours(0, 0, 0, 0) / 1000; nodes = {};
   $("overview").hidden = D.has_overview === false;
   $("no-conflicts").hidden = D.has_conflicts !== false;
-  M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : D.has_overview === false && m.machine || "不知道哪台机器" }));
+  M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : D.has_overview === false && m.machine ? m.machine.slice(0, 8) : "不知道哪台机器" }));
   M.forEach((m) => { nodes[m.key] = { kind: "machine", m, words: m.name.toLowerCase() }; });
   S = D.sessions.map((s) => ({ ...s, m: M.find((m) => m.machine === s.machine) || M[0] }));
   S.forEach((s) => {
