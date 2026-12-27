@@ -342,7 +342,7 @@ fn inspect_unsupported_or_corrupt(path: &Path, bytes: &[u8], default_reason: Str
         return ReadResult::UnsupportedFormat {
             format: found,
             reason: format!(
-                "状态文件 {} 的格式是 {label}，当前只接受格式 {FORMAT}。已保留原文件，不能自动清空或覆盖",
+                "状态文件 {} 的格式是 {label}，当前只接受格式 {FORMAT}。已保留原文件。该目录已停止自动记录，请运行 aigit setup --repair",
                 path.display()
             ),
             dir,

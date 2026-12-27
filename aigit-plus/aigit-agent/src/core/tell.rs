@@ -457,11 +457,29 @@ pub const REGISTER_POINTS: &[aigit_plugin_kit::aigit::Point] = &[
 /// `uninstall`: remove them. Host hooks are installed via each host's own
 /// plugin commands, not here.
 pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
-    if args.iter().any(|a| a != "--json") {
-        let cmd = if on { "install" } else { "uninstall" };
+    if args
+        .iter()
+        .any(|a| a != "--json" && !(on && a == "--repair"))
+    {
+        let cmd = if on {
+            "install [--repair]"
+        } else {
+            "uninstall"
+        };
         return failure("usage", format!("用法：aigit agent {cmd} [--json]"));
     }
-    match aigit_plugin_kit::aigit::set_registered_points_with_events(
+    let preserved = if on {
+        let Some(place) = Place::locate_repo(dir) else {
+            return failure("not_aigit", "这里不是用着 aigit 的仓库");
+        };
+        match super::repair::prepare(&place.data(), args.iter().any(|a| a == "--repair")) {
+            Ok(paths) => paths,
+            Err(err) => return err.to_json(),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut result = match aigit_plugin_kit::aigit::set_registered_points_with_events(
         dir,
         NAME,
         REGISTER_POINTS,
@@ -469,8 +487,15 @@ pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
         on,
     ) {
         Ok(v) => v,
-        Err(e) => e.to_json(),
+        Err(e) => return e.to_json(),
+    };
+    if !preserved.is_empty() {
+        result["changed"] = json!(true);
     }
+    if on {
+        result["preserved"] = json!(preserved);
+    }
+    result
 }
 
 #[cfg(test)]

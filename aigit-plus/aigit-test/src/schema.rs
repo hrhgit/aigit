@@ -189,8 +189,7 @@ fn format_error(db_path: &Path, reason: &str) -> Result<()> {
         "format",
         format!(
             "aigit-test 状态库 {} 的{reason}。\
-             这个库可以重建：请先停掉正在跑的测试进程，再删掉 {}（以及同名的 -wal、-shm 文件），下次运行会自动重建。",
-            db_path.display(),
+             请在测试结束后运行 aigit setup --repair，移开旧库并重新建立测试状态。",
             db_path.display()
         ),
     )
@@ -403,7 +402,10 @@ mod tests {
                 err_ro.message.contains(&db_path.display().to_string()),
                 "{tag}: {err_ro:?}"
             );
-            assert!(err_ro.message.contains("删掉"), "{tag}: {err_ro:?}");
+            assert!(
+                err_ro.message.contains("setup --repair"),
+                "{tag}: {err_ro:?}"
+            );
 
             let err_rw = StateDb::open(&dir)
                 .err()

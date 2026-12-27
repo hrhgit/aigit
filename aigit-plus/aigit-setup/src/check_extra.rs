@@ -84,7 +84,17 @@ pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckRep
     )?;
     let dirs = repo::list_workdirs(&ctx);
     let mut notices = Vec::new();
-    let hosts = ext_hosts_steps::check(&ctx, &dirs, global, Some(id), &mut notices)?;
+    let mut hosts = ext_hosts_steps::check(&ctx, &dirs, global, Some(id), &mut notices)?;
+    // Hook registration can be intact while the agent refuses every event.
+    if let Some(status) = crate::plugins::query_plugin_status(&ctx, config::Plugin::Agent)
+        && let Some(reason) = crate::plugins::repair_notice(&status)
+    {
+        for host in hosts.iter_mut().filter(|h| h.ok) {
+            host.ok = false;
+            host.problem = Some(reason.to_owned());
+            host.hint = Some("运行 aigit setup --repair".into());
+        }
+    }
     let mut problems = Vec::new();
     note_problems(&hosts, &mut problems);
     let mut summary = HostSummary::default();

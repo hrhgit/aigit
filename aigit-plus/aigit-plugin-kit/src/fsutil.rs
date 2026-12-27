@@ -4,6 +4,10 @@
 #[path = "fsutil_lock.rs"]
 mod lock;
 
+#[path = "fsutil_repair.rs"]
+mod repair;
+pub use repair::preserve_incompatible;
+
 pub use lock::{
     FileLock, common_file_lock_path, lock_exclusive, lock_exclusive_checked, lock_shared_checked,
     probe_lock_busy, try_lock_common_file_within, try_lock_dir_within, try_lock_exclusive,

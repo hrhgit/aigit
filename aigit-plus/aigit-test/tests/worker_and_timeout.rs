@@ -290,13 +290,32 @@ fn mismatched_state_db_format_errors_without_overwriting() {
         assert_eq!(r.json["error"], "format", "{cmd:?}: {}", r.out);
         let msg = r.json["message"].as_str().unwrap_or("");
         assert!(msg.contains(&db_path.display().to_string()), "{msg}");
-        assert!(msg.contains("删掉"), "{msg}");
+        assert!(msg.contains("setup --repair"), "{msg}");
+        if cmd[1] == "status" {
+            assert_eq!(r.json["alarms"][0]["repair"], "install");
+        }
     }
     assert!(!state_dir.join("state.db.bad").exists());
     assert_eq!(fs::read(&db_path).unwrap(), before);
 
-    // Deleting state.db lets aigit-test rebuild cleanly at format 3.
-    fs::remove_file(&db_path).unwrap();
+    let repair = || {
+        lab.aigit_raw(
+            &lab.repo(),
+            &["test", "install", "--repair", "--json"],
+            &[],
+            None,
+        )
+    };
+    let lock = aigit_test::state::WorkerLock::acquire_blocking(&state_dir).unwrap();
+    let busy = repair();
+    assert_eq!(busy.json["error"], "busy", "{}", busy.out);
+    assert_eq!(fs::read(&db_path).unwrap(), before);
+    drop(lock);
+    let fixed = repair();
+    assert_eq!(fixed.code, 0, "{}", fixed.out);
+    let original = std::path::Path::new(fixed.json["preserved"][0].as_str().unwrap());
+    assert_eq!(fs::read(original.join("state.db")).unwrap(), before);
+    assert_eq!(repair().json["preserved"], serde_json::json!([]));
     let r = lab.test_run(false);
     assert_eq!(r["passed"], true, "{r}");
     assert_eq!(lab.test_status()["last_passed"], lab.main());

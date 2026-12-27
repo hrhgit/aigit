@@ -9,6 +9,83 @@ use std::process::Command;
 
 const PLUGIN_ONLY: &str = "{\"enabledPlugins\":{\"aigit-agent@aigit\":true}}\n";
 
+#[test]
+fn registered_agent_with_stale_directory_state_needs_explicit_repair() {
+    let env = Env::new("agent-format");
+    env.fake_codex();
+    assert_eq!(env.setup(&["--only", "agent", "--global"]).code, 0);
+    env.repo.settle();
+    let dir = env
+        .repo
+        .git(&env.repo.repo, &["rev-parse", "--show-toplevel"]);
+    let key = aigit_plugin_kit::util::fnv1a64(dir.trim().as_bytes());
+    let states = env.repo.data_dir().join("agent/dirs");
+    fs::create_dir_all(&states).unwrap();
+    let path = states.join(format!("{key:016x}.json"));
+    let bytes = serde_json::to_vec(&serde_json::json!({"format": 11, "dir": dir.trim()})).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    for args in [
+        &["--check", "--global"][..],
+        &["--check", "--global", "--host", "codex"],
+    ] {
+        let check = env.setup(args);
+        assert_eq!(check.code, 1, "{}", check.out);
+        assert!(
+            check.json["problems"].as_array().unwrap().iter().any(|p| {
+                p.as_str().is_some_and(|text| {
+                    text.contains("setup --repair") && text.contains(dir.trim())
+                })
+            }),
+            "{}",
+            check.out
+        );
+    }
+    let ordinary = env.setup(&[]);
+    assert_eq!(ordinary.code, 1, "{}", ordinary.out);
+    let dry = env.setup(&["--repair", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}", dry.out);
+    assert_eq!(step(&dry.json, "plugin:agent")["status"], "planned");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let fix = env.setup(&["--repair"]);
+    assert_eq!(fix.code, 0, "{}", fix.out);
+    assert_eq!(step(&fix.json, "plugin:agent")["status"], "done");
+    assert!(!path.exists());
+    assert_eq!(env.setup(&["--check"]).code, 0);
+    assert_eq!(
+        env.setup(&["--check", "--global", "--host", "codex"]).code,
+        0
+    );
+    assert_eq!(
+        step(&env.setup(&["--repair"]).json, "plugin:agent")["status"],
+        "skip"
+    );
+}
+
+#[test]
+fn setup_repairs_incompatible_test_db_when_status_cannot_open_it() {
+    let env = Env::new("test-format");
+    assert_eq!(env.setup(&["--only", "test"]).code, 0);
+    env.repo.settle();
+    let dir = env.repo.data_dir().join("test");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES('format','2');").unwrap();
+    drop(db);
+    let original = fs::read(&path).unwrap();
+    let failed = env.setup(&["--check"]);
+    assert_eq!(failed.code, 1, "{}", failed.out);
+    assert_eq!(failed.json["plugins"][0]["registered"], true);
+    let dry = env.setup(&["--repair", "--dry-run"]);
+    assert_eq!(step(&dry.json, "plugin:test")["status"], "planned");
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let fix = env.setup(&["--repair"]);
+    assert_eq!(fix.code, 0, "{}", fix.out);
+    assert_eq!(step(&fix.json, "plugin:test")["changed"], true);
+    assert_eq!(env.setup(&["--check"]).code, 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn remove_purge_clears_unsupported_format_center_while_normal_commands_refuse() {

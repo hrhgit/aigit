@@ -420,9 +420,9 @@ fn write_legacy_format_fixture(path: &std::path::Path, format: u32) -> Vec<u8> {
 }
 
 #[test]
-fn format9_format10_and_future_states_are_rejected_and_preserved_without_auto_clear() {
+fn unsupported_states_are_rejected_and_preserved_without_auto_clear() {
     let fmt_cur = aigit_agent::core::state::FORMAT;
-    for legacy_fmt in [9u32, 10, fmt_cur + 1] {
+    for legacy_fmt in [9u32, 10, fmt_cur - 1, fmt_cur + 1] {
         let scene = Scene::new(&format!("reject-fmt-{legacy_fmt}"), &["a", "b"]);
         let a = scene.dir("a");
         scene.session_start("a", "ag-old");
@@ -458,6 +458,9 @@ fn format9_format10_and_future_states_are_rejected_and_preserved_without_auto_cl
             .expect("unsupported format must raise unsupported_format alarm");
         assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
         let alarm_text = alarm["text"].as_str().unwrap_or("");
+        assert_eq!(alarm["dirs"], json!([root_a]));
+        assert_eq!(alarm["repair"], "install");
+        assert!(alarm_text.contains("自动记录") && alarm_text.contains("setup --repair"));
         assert!(
             alarm_text.contains(&legacy_fmt.to_string())
                 && alarm_text.contains(&fmt_cur.to_string())
@@ -546,5 +549,35 @@ fn format9_format10_and_future_states_are_rejected_and_preserved_without_auto_cl
                 .any(|al| al["kind"] == "unsupported_format"),
             "unsupported_format alarm must stay until resolved: {st_after}"
         );
+
+        // Only explicit repair can retire these files. Recheck all three and the next real write.
+        let sibling = fs::read(scene.state_file("b")).unwrap();
+        let repaired = scene.agent(&a, &["install", "--repair", "--json"]);
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        assert_eq!(repaired["changed"], true);
+        let preserved = std::path::Path::new(repaired["preserved"][0].as_str().unwrap());
+        for (path, original) in [
+            (&state_path, orig_state),
+            (&sidecar_path, orig_sidecar),
+            (&look_log, orig_log),
+        ] {
+            assert!(!path.exists());
+            assert_eq!(
+                fs::read(preserved.join(path.file_name().unwrap())).unwrap(),
+                original
+            );
+        }
+        assert_eq!(fs::read(scene.state_file("b")).unwrap(), sibling);
+        assert_eq!(
+            scene.agent(&a, &["install", "--repair", "--json"])["preserved"],
+            json!([])
+        );
+        scene.session_start("a", "new");
+        scene.edit("a", "new", "f.txt", "after repair\n");
+        assert_eq!(scene.state("a")["format"], fmt_cur);
+        scene.stop("a", "new", None, false);
+        wait_for("first landing after repair", || {
+            scene.on_main("f.txt").as_deref() == Some("after repair\n")
+        });
     }
 }

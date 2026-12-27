@@ -35,6 +35,7 @@ pub mod place;
 mod place_find;
 mod prune;
 mod record;
+mod repair;
 mod reverted;
 mod run;
 mod seen_store;
@@ -97,11 +98,20 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
         "install" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = tell::install(&cwd, rest, true);
-            Some(finish(&value, json, |_| {
-                format!(
+            Some(finish(&value, json, |value| {
+                let mut text = format!(
                     "aigit-agent：已登记到 {}",
                     format_point_keys(REGISTER_POINTS)
-                )
+                );
+                for path in value["preserved"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    text.push_str(&format!("\n旧状态已移到 {path}，下次使用该目录时重新记录"));
+                }
+                text
             }))
         }
         "uninstall" => {

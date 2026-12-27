@@ -37,6 +37,16 @@ pub struct PluginActionOutcome {
     pub note: Option<String>,
 }
 
+/// Only an explicit repair declaration affects setup. Ordinary runtime alarms
+/// (for example, undelivered notes) do not require reinstalling a plugin.
+pub(crate) fn repair_notice(status: &Value) -> Option<&str> {
+    let alarm = status["alarms"]
+        .as_array()?
+        .iter()
+        .find(|a| a["repair"] == "install")?;
+    Some(alarm["text"].as_str().unwrap_or("插件状态需要修复"))
+}
+
 /// 安装该插件时会调用的命令说明（给人看和 `--dry-run` 用）。
 pub fn install_command_label(plugin: Plugin) -> String {
     if plugin.command_only() {
@@ -149,6 +159,17 @@ pub fn inspect_plugin_for(
         }
     }
 
+    // The old installation cannot diagnose the incoming program's state format.
+    if res.needs_refresh() && on_path && !plugin.command_only() {
+        let out = res.run_plugin(ctx.aigit_cwd(), &["status", "--json"])?;
+        insp.status = serde_json::from_slice(&out.stdout).ok();
+    }
+    if let Some(notice) = insp.status.as_ref().and_then(repair_notice) {
+        insp.needs_reinstall = true;
+        insp.problem = Some(notice.to_owned());
+        insp.hint = Some("运行 aigit setup --repair".into());
+        insp.refresh_note = Some(notice.to_owned());
+    }
     if !insp.registered && insp.problem.is_none() {
         let partial = insp
             .status
@@ -224,21 +245,37 @@ pub fn install_plugin_for(
     plugin: Plugin,
     repair: bool,
 ) -> Result<PluginActionOutcome> {
+    let insp = inspect_plugin_for(ctx, plugin, repair)?;
+    install_inspected(ctx, &insp, repair)
+}
+
+pub(crate) fn install_inspected(
+    ctx: &RepoContext,
+    insp: &PluginInspection,
+    repair: bool,
+) -> Result<PluginActionOutcome> {
+    let plugin = insp.plugin;
     let mut cleared = false;
     if repair {
         let res = program::resolve_at(ctx.git.as_ref(), plugin.as_str(), Some(&ctx.start))?;
         cleared = res.clear_repairable_local(ctx.git.as_ref())?;
     }
-    let mut out = change_plugin(ctx, plugin, "install")?;
+    let repair_state = repair && insp.status.as_ref().and_then(repair_notice).is_some();
+    let mut out = change_plugin(ctx, plugin, "install", repair_state)?;
     out.changed |= cleared;
     Ok(out)
 }
 
 pub fn uninstall_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActionOutcome> {
-    change_plugin(ctx, plugin, "uninstall")
+    change_plugin(ctx, plugin, "uninstall", false)
 }
 
-fn change_plugin(ctx: &RepoContext, plugin: Plugin, action: &str) -> Result<PluginActionOutcome> {
+fn change_plugin(
+    ctx: &RepoContext,
+    plugin: Plugin,
+    action: &str,
+    repair_state: bool,
+) -> Result<PluginActionOutcome> {
     let res = program::resolve_at(ctx.git.as_ref(), plugin.as_str(), Some(&ctx.start))?;
     if plugin.command_only() {
         let changed = match (action, ctx.git.as_ref()) {
@@ -253,7 +290,11 @@ fn change_plugin(ctx: &RepoContext, plugin: Plugin, action: &str) -> Result<Plug
             note: None,
         });
     }
-    let out = res.run_plugin(ctx.aigit_cwd(), &[action, "--json"])?;
+    let mut args = vec![action, "--json"];
+    if repair_state {
+        args.push("--repair");
+    }
+    let out = res.run_plugin(ctx.aigit_cwd(), &args)?;
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     if !out.status.success() || val["ok"] != true {
         let code = map_error_code(val["error"].as_str());
@@ -266,7 +307,13 @@ fn change_plugin(ctx: &RepoContext, plugin: Plugin, action: &str) -> Result<Plug
     let refreshed = action == "install" && res.commit_install(ctx.git.as_ref())?;
     Ok(PluginActionOutcome {
         changed: refreshed || val["changed"] == true,
-        note: None,
+        note: val["preserved"]
+            .as_array()
+            .filter(|paths| !paths.is_empty())
+            .map(|paths| {
+                let locations = paths.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                format!("旧状态已移到 {}", locations.join("、"))
+            }),
     })
 }
 
@@ -292,7 +339,7 @@ fn query_status(ctx: &RepoContext, plugin: Plugin) -> StatusQuery {
         return StatusQuery::Failed("无法运行 aigit：请确认 aigit 在 PATH 中".into());
     };
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    if out.status.success() && val["ok"] == true {
+    if (out.status.success() && val["ok"] == true) || repair_notice(&val).is_some() {
         return StatusQuery::Ok(val);
     }
     if matches!(val["error"].as_str(), Some("not_aigit" | "not_initialized")) {

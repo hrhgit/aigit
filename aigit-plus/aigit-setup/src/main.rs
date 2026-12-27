@@ -63,7 +63,7 @@ struct Cli {
     #[arg(long, conflicts_with = "check")]
     dry_run: bool,
 
-    /// 修复中断或遗留状态（补认领纯插件宿主配置、清除失效的本地标准 `.program` 登记，不删改用户内容）
+    /// 修复中断或遗留状态（移开不兼容的插件状态、补认领纯插件宿主配置、清除失效的本地标准 `.program` 登记）
     #[arg(long, conflicts_with_all = ["check", "remove", "purge", "host"])]
     repair: bool,
 

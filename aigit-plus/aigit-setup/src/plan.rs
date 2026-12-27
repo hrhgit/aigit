@@ -258,7 +258,7 @@ fn build_setup_plan(
         if insp.plugin == Plugin::Test {
             test_status = insp.status.clone();
         }
-        steps.push(make_plugin_install_step(&insp));
+        steps.push(make_plugin_install_step(&insp, opts.repair));
     }
 
     if cfg.plugins.contains(&Plugin::Agent) {
@@ -456,7 +456,7 @@ fn abort_on_preflight_block(plan: &[PlannedStep], report: &mut RunReport) -> boo
     let Some(blocker_idx) = plan.iter().position(|p| {
         p.record.status == StepStatus::Blocked
             && (matches!(p.record.id.as_str(), "remote" | "multi")
-                || p.record.error.as_deref() == Some("config"))
+                || matches!(p.record.error.as_deref(), Some("config" | "format")))
     }) else {
         return false;
     };
@@ -564,7 +564,7 @@ fn run_one_action(
         Action::InstallPlugin(plugin) => {
             let insp =
                 plugins::inspect_plugin_for(ctx, plugin, opts.repair).map_err(|e| (e, None))?;
-            let out = plugins::install_plugin_for(ctx, plugin, opts.repair).map_err(|e| {
+            let out = plugins::install_inspected(ctx, &insp, opts.repair).map_err(|e| {
                 let hint =
                     hint_for_error(&e.code, Some(plugin), cfg.role).or_else(|| insp.hint.clone());
                 (e, hint)

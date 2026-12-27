@@ -150,6 +150,8 @@
 ## 状态与后台进程
 
 - **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"3"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
+- **显式修复。** `aigit setup --repair` 按警报调用 `aigit test install --repair`。插件取得现有测试锁后复核当前使用的库，将不兼容的库及其配套文件移到同目录的 `incompatible/`，建立新库。正在运行测试时返回 `busy`。
+
 - **测试记录。** `state.db` 存分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`）、每次执行与缓存命中的耗时/CPU/结果历史（`run_history`，保留 90 天；Unix 记录子进程 user/sys CPU 毫秒数）和每块测出结论时的定义指纹（`unit_defs`）。`meta` 另记整套配置的指纹 `config_def`、上一轮没确认的失败 `unverified` 和上一次 `part` 轮次测的主干 `part_tested`。每轮状态改动、定义指纹、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，重启后会继续补写主干说明并发完待同步的通知或撤话。
 - **结果缓存。** 整套、`mode=all`、历史改写和自动分块退回全跑时用整树 OID。手动分块用 `paths` 与全局文件的模式、对象号和路径。自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配。临时报告解析失败不进缓存。缓存键还含跑测试的方式号、aigit-test 版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v5/<版本>`）和块的定义指纹。跑法或键结构改了，新程序不用旧结果。
 - 每个仓库的普通测试同一时间只运行一轮，使用 `test/worker.lock`。快速编译另用 `test/fast/worker.lock`；前台 `aigit test run` 抢到 `worker.lock` 后会重新加载 git 配置再执行（避免排队等待期间配置变化时沿用旧配置、误删新块或覆写失败），释锁后若持锁期间有新落地或配置变化也会按需唤醒后台进程；进程异常退出时操作系统立即释放锁，新进程拿到锁后先按 `running` 里的记录完成上次收尾，再使用共享测试目录。

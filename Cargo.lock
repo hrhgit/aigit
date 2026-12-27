@@ -327,6 +327,7 @@ dependencies = [
  "aigit-host-kit",
  "aigit-plugin-kit",
  "clap",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

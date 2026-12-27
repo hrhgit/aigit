@@ -253,9 +253,9 @@ fn make_stale_uninstall_step(plugin: Plugin) -> PlannedStep {
     }
 }
 
-pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
+pub(crate) fn make_plugin_install_step(insp: &PluginInspection, repair: bool) -> PlannedStep {
     let name = insp.plugin.as_str();
-    let command = plugins::install_command_label(insp.plugin);
+    let mut command = plugins::install_command_label(insp.plugin);
     if insp.registered && insp.on_path && !insp.needs_reinstall && !insp.blocked_custom {
         let rec = StepRecord::simple(
             format!("plugin:{name}"),
@@ -271,14 +271,26 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
             disclose_global: false,
         };
     }
-    let blocked = !insp.on_path || insp.blocked_custom;
+    let needs_repair = insp
+        .status
+        .as_ref()
+        .and_then(plugins::repair_notice)
+        .is_some();
+    let mut affects = vec![".git/config".into()];
+    if needs_repair {
+        command.push_str(" --repair");
+        affects.push(format!("<数据目录>/{name}"));
+    }
     let err_code = if insp.blocked_custom {
         Some("config".into())
     } else if !insp.on_path {
         Some("plugin_not_found".into())
+    } else if needs_repair && !repair {
+        Some("format".into())
     } else {
         None
     };
+    let blocked = err_code.is_some();
     let rec = StepRecord::simple(
         format!("plugin:{name}"),
         "plugin_install",
@@ -290,7 +302,7 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
         },
         command,
     )
-    .with_affects(vec![".git/config".into()])
+    .with_affects(affects)
     .with_note((!blocked).then(|| insp.refresh_note.clone()).flatten())
     .with_error(
         err_code,

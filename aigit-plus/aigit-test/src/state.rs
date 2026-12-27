@@ -180,6 +180,35 @@ pub struct StateDb {
     conn: Connection,
 }
 
+/// Explicit repair and normal writes must agree on the lock and active database.
+pub fn repair_format(repo: &crate::git::Repo) -> Result<Vec<std::path::PathBuf>> {
+    let Some(_lock) = WorkerLock::try_acquire(&repo.state_dir)? else {
+        return crate::err(
+            "busy",
+            "测试正在运行，请待测试结束后重跑 aigit setup --repair",
+        );
+    };
+    let config = crate::config::Config::load(repo)?;
+    let dir = crate::shared::db_dir(repo, &config);
+    let path = dir.join(DB_FILE);
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    match open_readonly(&path) {
+        Ok(_) => return Ok(Vec::new()),
+        Err(SchemaError::Sql(e)) => return Err(e.into()),
+        Err(SchemaError::Format(_)) => {}
+    }
+    let sidecars = [
+        dir.join("state.db-shm"),
+        dir.join("state.db-wal"),
+        dir.join("state.db-journal"),
+    ];
+    let preserved = fsutil::preserve_incompatible(&dir, &path, &sidecars)?;
+    StateDb::open(&dir)?;
+    Ok(vec![preserved])
+}
+
 impl StateDb {
     /// Open or create `<state_dir>/state.db`. Format mismatches return an explicit
     /// `format` error without modifying the file; corrupted databases are moved aside

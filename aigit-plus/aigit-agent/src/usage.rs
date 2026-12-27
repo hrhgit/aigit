@@ -77,7 +77,7 @@ pub fn text(command: Option<&str>) -> String {
         Some("start") => crate::core::START_USAGE.into(),
         Some("who") => crate::core::WHO_USAGE.into(),
         Some("install") => format!(
-            "用法：aigit agent install [--json]：登记到 {}",
+            "用法：aigit agent install [--repair] [--json]：登记到 {}。--repair 将本仓库格式不兼容的目录状态移到 agent/incompatible，下次使用时重新记录",
             format_point_keys(crate::core::REGISTER_POINTS)
         ),
         Some("uninstall") => format!(

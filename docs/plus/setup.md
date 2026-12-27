@@ -47,6 +47,12 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 跨目录升级直接运行新目录里的 `aigit-setup`。`--check` 核对实际分派的程序与版本，`--dry-run` 只列计划。独立包按当前 `plugin.json` 的入口定位，其他安装目标先查 `aigit.pluginPath`，然后查本安装目录和 `PATH`。新版直接启动所选程序，把 `AIGIT_DEFER_PROGRAM` 设为这一个插件的名字，让它先登记插件点，成功后再写入自动路径。安装失败保留原路径，已经写入的插件点可重跑补齐。稳定软链仍指向目标时无需改写。外部宿主的 `aigit-agent.host.<id>.path` 由用户单独管理。
 
+### 升级后恢复自动记录
+
+`aigit setup --check` 会检查插件能否读取已有状态。单查 `aigit setup --check --host codex` 也会检查 Agent 的记录能力。出现格式警报时，先核对受影响目录里的改动。多机服务只能上传已经记录的版本，服务同步成功时，目录里仍可能有积压的文件。
+
+用 `aigit setup --repair --dry-run` 查看范围，再运行 `aigit setup --repair`。插件在自己的数据目录中把不兼容的原文件移进 `incompatible/`。Agent 在下一次收到事件时重新记录，测试插件在空闲时重建状态库。再次运行 `aigit setup --check` 核对结果。
+
 ### 仓库自己的检查
 
 `aigit setup` 从主干提交读取 `.aigit/setup.json`。初建中心时读取作为主干起点的提交。`pre_land` 按顺序列检查名，对应同一提交中 `.aigit/checks/<名字>.sh` 的脚本。`test_command` 在安装 `aigit-test` 时提供整套测试命令，本机显式设置的 `aigit-test.cmd` 优先。当前 aigit 仓库只在落地前登记 Rust 格式检查，完整编译和测试留给落地后的检查，并以 `cargo test` 作为落地后的测试命令。

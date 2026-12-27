@@ -108,13 +108,16 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .copied()
             .map(super::store::format_label)
             .collect();
-        all_alarms.push(json!({
+        all_alarms.insert(0, json!({
             "kind": "unsupported_format",
+            "repair": "install",
+            "dirs": scanned.unsupported_dirs,
             "text": format!(
-                "{} 个状态文件格式不受支持（文件格式 {}，当前只接受格式 {}），已保留原文件，不会自动清空或重建",
+                "{} 个状态文件格式不受支持（文件格式 {}，当前只接受格式 {}）。已保留原文件。以下目录已停止自动记录：{}。运行 aigit setup --repair 移开旧状态后重新记录",
                 scanned.unsupported_count,
                 formats.join("、"),
-                state::FORMAT
+                state::FORMAT,
+                scanned.unsupported_dirs.join("、")
             ),
             "since": scanned.unsupported_since.unwrap_or(read_at),
         }));
@@ -136,6 +139,7 @@ struct ScannedStates {
     corrupt_since: Option<u64>,
     unsupported_count: usize,
     unsupported_formats: BTreeSet<Option<u64>>,
+    unsupported_dirs: Vec<String>,
     unsupported_since: Option<u64>,
 }
 
@@ -152,6 +156,7 @@ fn scan_states(data: &Path) -> ScannedStates {
     let mut corrupt_since: Option<u64> = None;
     let mut unsupported_count = 0usize;
     let mut unsupported_formats = BTreeSet::new();
+    let mut unsupported_dirs = Vec::new();
     let mut unsupported_since: Option<u64> = None;
     for entry in state::scan_all(data) {
         match entry.result {
@@ -161,8 +166,11 @@ fn scan_states(data: &Path) -> ScannedStates {
                 }
             }
             Ok(ReadResult::Missing) => {}
-            Ok(ReadResult::UnsupportedFormat { format, mtime, .. }) => {
+            Ok(ReadResult::UnsupportedFormat {
+                format, mtime, dir, ..
+            }) => {
                 unsupported_count += 1;
+                unsupported_dirs.push(dir.unwrap_or_else(|| entry.path.display().to_string()));
                 unsupported_formats.insert(format);
                 if let Some(t) = mtime {
                     unsupported_since = Some(unsupported_since.map_or(t, |cur| cur.min(t)));
@@ -184,6 +192,7 @@ fn scan_states(data: &Path) -> ScannedStates {
         corrupt_since,
         unsupported_count,
         unsupported_formats,
+        unsupported_dirs,
         unsupported_since,
     }
 }

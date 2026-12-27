@@ -37,6 +37,9 @@ struct Cli {
 enum Cmd {
     #[command(about = install_about())]
     Install {
+        /// 在测试空闲时移开格式不兼容的状态库，建立当前格式的新库
+        #[arg(long, conflicts_with = "runner")]
+        repair: bool,
         /// 共享主干结论。self 在本机测，完整机器号指定运行机，local 恢复各自测
         #[arg(long)]
         runner: Option<String>,
@@ -142,10 +145,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Cmd::Install { .. } | Cmd::Uninstall => {
             let repo = discover()?;
             let install = matches!(cli.cmd, Cmd::Install { .. });
+            let preserved = if matches!(cli.cmd, Cmd::Install { repair: true, .. }) {
+                aigit_test::state::repair_format(&repo)?
+            } else {
+                Vec::new()
+            };
             let sharing = match &cli.cmd {
                 Cmd::Install {
                     runner: Some(runner),
                     environment,
+                    ..
                 } => Some((runner.as_str(), environment.as_deref())),
                 Cmd::Uninstall => Some(("local", None)),
                 _ => None,
@@ -158,12 +167,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 .unwrap_or(false);
             let mut said =
                 repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
+            if install {
+                said["preserved"] = serde_json::json!(preserved);
+                if !preserved.is_empty() {
+                    said["changed"] = serde_json::json!(true);
+                }
+            }
             if let Some((runner, _)) = sharing {
                 said["changed"] = serde_json::json!(changed || said["changed"] == true);
                 said["runner"] = serde_json::json!(runner);
             }
             let keys = format_point_keys(REGISTER_POINTS);
-            let text = match (install, said["changed"] == true) {
+            let mut text = match (install, said["changed"] == true) {
                 (true, _)
                     if let Some((runner, _)) = sharing
                         && runner != "local"
@@ -175,10 +190,28 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 (true, true) => format!("aigit-test：已登记到 {keys}，落地后会在后台自动测试主干"),
                 (false, _) => format!("aigit-test：已从 {keys} 撤掉登记"),
             };
+            for path in preserved {
+                text.push_str(&format!("\n旧测试状态已移到 {}", path.display()));
+            }
             (said.to_string(), text, 0)
         }
         Cmd::Status => {
-            let report = status::collect(&discover()?)?;
+            let repo = discover()?;
+            let report = match status::collect(&repo) {
+                Err(e) if e.is_code("format") && cli.global.json => {
+                    let reg =
+                        repo.check_points(aigit_test::NAME, REGISTER_POINTS, "aigit test install")?;
+                    let mut result = e.to_json();
+                    result["installed"] = serde_json::json!(reg.complete);
+                    result["registration"] = reg.to_json();
+                    result["alarms"] = serde_json::json!([{
+                        "kind": "unsupported_format", "repair": "install", "text": e.message
+                    }]);
+                    aigit_plugin_kit::out::line(result);
+                    return Ok(1);
+                }
+                result => result?,
+            };
             let text = status::render_text(&report);
             (serde_json::to_string(&report)?, text, 0)
         }
