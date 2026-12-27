@@ -73,7 +73,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
     );
 
     // Lead WaitingBackground: confirms bg holds, never continues, stays busy
-    // (`land_version` returns `Held` because the task is still open).
+    // (it lands although the task is still open).
     assert_eq!(
         decide_turn(TurnInput {
             is_lead: true,

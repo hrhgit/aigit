@@ -5,8 +5,8 @@
 //! All six landing triggers (commit, turn end, passing check, new area, idle
 //! steps, plus any unblocked retry when main moves) share `may_land` and
 //! `decide::land_version` -> `decide::land`. While a background task is open in
-//! the directory (`hold::has_open_task`) only commits land, and turn ends that may
-//! be the last one (only the ending agent's own tasks are open); a check that passed then lands when the last open task ends.
+//! the directory (`hold::has_open_task`) only commits land, and turn ends when the
+//! open tasks are the ending agent's own; a check that passed then lands when the last open task ends.
 
 use super::decide::{Ask, Landing, land_version, land_with_subject};
 use super::outcome;
@@ -57,11 +57,10 @@ pub(in crate::core) fn at_turn_end(
     can_continue: bool,
 ) -> TurnEndLanding {
     let allowed = may_land(actor, call.event);
-    let host_waits = call.event.turn_end.as_ref().and_then(|t| t.background) == Some(true);
     // Another agent's open task means its work here is half done, and its own
     // turn end follows.
     let (ActorRole::Lead { id, .. } | ActorRole::Helper(id)) = actor;
-    let ask = if host_waits || hold::has_open_task_outside(&locked.state, id, now()) {
+    let ask = if hold::has_open_task_outside(&locked.state, id, now()) {
         Ask::Timing
     } else {
         Ask::TurnEnd

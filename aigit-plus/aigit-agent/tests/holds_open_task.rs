@@ -1,7 +1,7 @@
 //! A background task is open from the host's report that it went to the
-//! background until its report that it ended: meanwhile the directory neither
-//! follows main nor lands, and the command's check result waits for the end
-//! report (agy: the late `PostToolUse` with `Command exited with code N`).
+//! background until its report that it ended: meanwhile the directory does not
+//! follow main, only commits and turn ends land, and the command's check result
+//! waits for the end report (agy: the late `PostToolUse` with `Command exited with code N`).
 //! Scenarios follow two real agy sessions: kmain (`task-353`, a check landed
 //! by Signal 5 while it still ran) and upreq2 (`task-346`, a 4m40s test run
 //! that ended with code 1).
@@ -120,7 +120,7 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
 }
 
 #[test]
-fn open_task_keeps_main_out_and_nothing_lands_until_it_ends_with_code_0() {
+fn open_task_keeps_main_out_and_its_check_lands_when_it_ends_with_code_0() {
     let scene = Scene::new("open-task-code0", &["a", "b"]);
     scene.config("aigit-agent.idleSteps", "3");
     write(&scene, 1, "src/lib.rs", "pub fn x() { 1; }\n");
@@ -131,11 +131,9 @@ fn open_task_keeps_main_out_and_nothing_lands_until_it_ends_with_code_0() {
     for step in 5..10 {
         read(&scene, step);
     }
-    // upreq2: the model ends its turn waiting for the task.
-    stop(&scene, false);
     assert!(
         scene.queue().is_empty(),
-        "nothing lands while the task is open"
+        "idle steps do not land while the task is open"
     );
     assert!(held(&scene, "a"));
 
@@ -161,15 +159,21 @@ fn end_report_with_code_1_is_a_failed_check_and_does_not_land() {
     let scene = Scene::new("open-task-code1", &["a"]);
     write(&scene, 1, "src/lib.rs", "pub fn x() { 2; }\n");
     start_background(&scene, 3, "cargo test -p aigit-core");
-    stop(&scene, false);
 
     end_background(&scene, 3, "cargo test -p aigit-core", 1);
     assert!(!held(&scene, "a"));
     assert!(scene.queue().is_empty(), "a failed check does not land");
     assert!(scene.state("a")["landing"]["checked_version"].is_null());
 
-    // No task is open any more, yet the latest check failed: turn end must not
-    // auto-land until a subsequent check passes or the agent commits.
+    // The latest check failed: turn end must not auto-land until a subsequent
+    // check passes or the agent commits, whether another task is open or not.
+    start_background(&scene, 4, "sleep 300");
+    stop(&scene, false);
+    assert!(held(&scene, "a"));
+    assert!(
+        scene.queue().is_empty(),
+        "turn end past an open task still honours the failed check"
+    );
     stop(&scene, true);
     assert!(
         scene.queue().is_empty(),
@@ -218,7 +222,6 @@ fn failed_check_after_idle_reads_and_truncated_output_does_not_land() {
     for step in 348..353 {
         read(&scene, step);
     }
-    stop(&scene, false);
     assert!(scene.queue().is_empty());
 
     // upreq2 L410: truncated PostToolUse preview carrying `Command exited with code 1.`
@@ -361,15 +364,14 @@ fn parallel_command_still_running_before_pre_invocation_holds_landing() {
     );
     assert!(scene.state("a")["landing"]["checked_version"].is_string());
 
-    // `PreInvocation` promotes 226 to background, and `Stop(fullyIdle: false)` waits.
+    // `PreInvocation` promotes 226 to background.
     let mut inv = base(&dir, "PreInvocation");
     inv["invocationNum"] = json!(35);
     inv["initialNumSteps"] = json!(227);
     agy(&scene, "PreInvocation", &inv);
-    stop(&scene, false);
     assert!(
         scene.queue().is_empty(),
-        "Stop while 226 runs in background must not land"
+        "the passed check must not land while 226 runs in background"
     );
     assert!(held(&scene, "a"));
 

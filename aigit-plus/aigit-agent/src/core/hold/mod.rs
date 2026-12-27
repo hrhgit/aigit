@@ -235,8 +235,8 @@ fn expire_stale_with_place(state: &mut DirState, place: &Place, at: u64) {
 /// release the finishing tool's or turn's own holds before landing, any live
 /// local hold still present belongs to another task still running here (such as
 /// a sibling parallel command before `BeforeModel` promotes it). While any task
-/// is open, only commits land, and turn ends that may be the last one when the
-/// open tasks are the ending agent's own (`has_open_task_outside`).
+/// is open, only commits land, and turn ends when the open tasks are the ending
+/// agent's own (`has_open_task_outside`).
 pub fn has_open_task(state: &DirState, at: u64) -> bool {
     state
         .session

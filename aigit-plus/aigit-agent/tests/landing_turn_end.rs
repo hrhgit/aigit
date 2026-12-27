@@ -43,22 +43,32 @@ fn turn_end_lands_when_complete() {
 }
 
 #[test]
-fn turn_end_lands_when_unknown_and_waits_while_bg_running() {
-    let scene = Scene::new("always-land-turn-end", &["a"]);
+fn turn_end_lands_when_unknown_and_every_time_while_bg_running() {
+    let scene = Scene::new("always-land-turn-end", &["a", "b"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
     // `background_tasks` missing, no background task open -> still lands current version.
     assert!(scene.stop("a", "s1", None, false).is_null());
     scene.settle();
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
-    // Background work still running -> the task is open: keeps hold, stays busy, no landing.
-    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 4; }\n");
-    assert!(scene.stop("a", "s1", Some(1), false).is_null());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
-    assert!(held(&scene, "a"));
-    assert!(scene.agent_status("a")["idle"].is_null());
-    // The host reports no background work: the turn end lands.
+    // A dev server keeps running over several turns: each turn end lands the
+    // uncommitted edits, keeps the hold and stays busy, also after others landed.
+    for n in 4..7 {
+        let text = format!("pub fn x() {{ {n}; }}\n");
+        scene.edit("a", "s1", "src/lib.rs", &text);
+        assert!(scene.stop("a", "s1", Some(1), false).is_null());
+        scene.settle();
+        assert_eq!(scene.on_main("src/lib.rs").unwrap(), text);
+        assert!(held(&scene, "a"));
+        assert!(scene.agent_status("a")["idle"].is_null());
+        if n == 5 {
+            scene.edit("b", "s2", "g.txt", "from b\n");
+            assert!(scene.stop("b", "s2", Some(0), false).is_null());
+            scene.settle();
+        }
+    }
+    assert_eq!(scene.on_main("g.txt").unwrap(), "from b\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 4; }\n");
+    assert!(!held(&scene, "a"));
 }
 
 #[test]

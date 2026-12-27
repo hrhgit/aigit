@@ -41,7 +41,7 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
 }
 
 #[test]
-fn agy_background_turn_end_keeps_hold_without_landing_and_lands_when_idle() {
+fn agy_background_turn_end_lands_and_keeps_hold_until_idle() {
     let scene = Scene::new("bg-agy", &["a"]);
     let dir = scene.dir("a");
     common::wake::agy_edit(&scene, "a", "conv-1", "src/lib.rs", "pub fn x() { 9; }\n");
@@ -64,8 +64,8 @@ fn agy_background_turn_end_keeps_hold_without_landing_and_lands_when_idle() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
     assert_eq!(
         scene.on_main("src/lib.rs").unwrap(),
-        "pub fn x() {}\n",
-        "a background task is open: the turn end does not land"
+        "pub fn x() { 9; }\n",
+        "the turn end lands although a background task is open"
     );
     assert!(held(&scene, "a"));
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -84,7 +84,6 @@ fn agy_background_turn_end_keeps_hold_without_landing_and_lands_when_idle() {
     assert!(out.status.success(), "{out:?}");
     assert!(!held(&scene, "a"));
     assert!(scene.agent_status("a")["idle"].is_u64());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 9; }\n");
 }
 
 #[test]

@@ -23,10 +23,10 @@ use std::time::Duration;
 /// Which moment asks to land, and so what it lands past.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ask {
-    /// A passing check, a new area, idle steps, or a turn end that another one
-    /// follows. There will be a later chance.
+    /// A passing check, a new area, idle steps, or a turn end while another
+    /// agent's task is open. There will be a later chance.
     Timing,
-    /// A turn end that may be the last one.
+    /// A turn end with at most the ending agent's own tasks open.
     TurnEnd,
     /// The agent committed.
     Commit,

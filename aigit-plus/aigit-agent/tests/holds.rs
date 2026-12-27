@@ -117,7 +117,7 @@ fn foreground_post_tool_without_pre_tool_leaves_no_hold() {
 }
 
 #[test]
-fn turn_end_with_running_background_keeps_hold_and_lands_when_it_ends() {
+fn turn_end_with_running_background_lands_and_keeps_hold_until_it_ends() {
     let scene = Scene::new("bg-land-keep-hold", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 1; }\n");
@@ -137,8 +137,8 @@ fn turn_end_with_running_background_keeps_hold_and_lands_when_it_ends() {
     );
     assert_eq!(
         scene.on_main("g.txt").unwrap(),
-        "g\n",
-        "nothing lands while the background task is open"
+        "wip during bench\n",
+        "the turn end lands although the background task is open"
     );
     assert!(held(&scene, "a"), "background hold must remain active");
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -149,7 +149,6 @@ fn turn_end_with_running_background_keeps_hold_and_lands_when_it_ends() {
     let out = scene.hook_raw(&stop_done);
     assert!(out.status.success(), "{out:?}");
     wait_released(&scene, "a", "let go after settled turn end");
-    assert_eq!(scene.on_main("g.txt").unwrap(), "wip during bench\n");
 }
 
 #[test]

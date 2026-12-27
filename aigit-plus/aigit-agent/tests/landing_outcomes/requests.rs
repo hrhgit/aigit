@@ -451,7 +451,14 @@ fn recovery_waits_for_open_tasks_across_hook_actors() {
         id: "helper",
         parent: None,
     };
-    assert!(scene.stop("a", "s", Some(1), false).is_null());
+    let mut bg = crate::common::post_tool(
+        &scene.dir("a"),
+        "s",
+        "Bash",
+        json!({"command": "sleep 60", "run_in_background": true}),
+    );
+    bg["tool_response"] = json!({"backgroundTaskId": "bg-1"});
+    hook(&scene, bg, "normal");
     hook(&scene, scene.sent_by(read(&scene), helper), "normal");
     hook(&scene, read(&scene), "normal");
     assert_eq!(calls(&scene).len(), 1);
