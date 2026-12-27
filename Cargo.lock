@@ -354,6 +354,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-site"
+version = "0.4.0"
+dependencies = [
+ "aigit-max-kit",
+ "aigit-multi-kit",
+ "aigit-plugin-kit",
+ "aigit-web-kit",
+ "clap",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "aigit-store"
 version = "0.4.0"
 dependencies = [

@@ -119,6 +119,7 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         "aigit-versions",
         "aigit-github",
         "aigit-server",
+        "aigit-site",
     ];
     let lab = Lab::empty("package-multi-opts");
     let dry_rel = lab.root.join("dry-rel");
@@ -644,6 +645,7 @@ fn package_script_real_native_multi_build_and_install() {
         "aigit-versions",
         "aigit-github",
         "aigit-server",
+        "aigit-site",
     ] {
         assert!(entries.contains(&format!("/bin/{name}\n")), "{entries}");
     }
@@ -682,6 +684,7 @@ fn package_script_real_native_multi_build_and_install() {
             "aigit-versions",
             "aigit-github",
             "aigit-server",
+            "aigit-site",
         ],
     );
 

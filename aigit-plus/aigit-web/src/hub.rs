@@ -5,6 +5,7 @@
 //! 的事件序号），断线重连时浏览器带上最后一个，服务从中心补上中间的事件，不丢不重；
 //! 服务重启过也一样，因为事件存在中心里，不在服务里。
 
+use aigit_web_kit::sse::{KEEPALIVE, peer_closed, start, write_work};
 use crate::fetch::{Cache, Source, aigit_json};
 use crate::view;
 use crate::work::{self, Work};
@@ -17,8 +18,6 @@ use std::time::{Duration, Instant};
 
 /// 一次读多少个事件。
 const PAGE: usize = 1000;
-/// 没有东西推时隔多久发一个空行，让断了的连接早点被发现。
-const KEEPALIVE: Duration = Duration::from_secs(15);
 /// 被叫醒后再等一会儿，把一阵连着来的事件合成一次。
 const SETTLE: Duration = Duration::from_millis(150);
 
@@ -362,10 +361,7 @@ impl Hub {
         let Some((_guard, rx, seq, state, rev)) = self.register_client() else {
             return Ok(());
         };
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
-                    Cache-Control: no-store\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(b"retry: 2000\n\n")?;
+        start(stream)?;
         // 浏览器记住的序号：没给就从现在起。比服务知道的还大（中心丢了还没交出去的最后
         // 几个事件，见 docs/plugins/on-event.md）就从服务知道的起。
         let mut sent = since.map_or(seq, |s| s.min(seq));
@@ -388,25 +384,6 @@ impl Hub {
         stream.flush()?;
         pump(stream, &rx, sent)
     }
-}
-
-/// 检测 SSE 对端是否已关闭连接（非阻塞 peek：EOF 或错误即已断开）。
-fn peer_closed(stream: &TcpStream) -> bool {
-    if stream.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let closed = match stream.peek(&mut [0u8; 1]) {
-        Ok(0) => true,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
-        Err(_) => true,
-        Ok(_) => false,
-    };
-    let _ = stream.set_nonblocking(false);
-    closed
-}
-
-fn write_work(stream: &mut TcpStream, rev: u64) -> io::Result<()> {
-    write!(stream, "event: work\ndata: {{\"rev\":{rev}}}\n\n")
 }
 
 /// 把通道里来的推给页面，直到连接断了。

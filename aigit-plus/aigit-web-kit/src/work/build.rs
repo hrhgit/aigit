@@ -63,6 +63,8 @@ pub fn build(input: &Input) -> Value {
     json!({
         "ok": true, "time": input.now, "since": input.since, "repo": input.repo,
         "recording": input.turns.is_some(),
+        "has_overview": input.local_machine.is_some(),
+        "has_conflicts": input.local_machine.is_some(),
         "machines": machines(input, local, &reporting),
         "sessions": sessions,
         "decisions": input.decisions,

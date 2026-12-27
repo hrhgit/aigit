@@ -112,6 +112,8 @@ fn the_front_page_is_the_work_record_and_the_old_one_moves() {
     assert_eq!(get(addr, "/work.css").0, 200);
     assert!(get(addr, "/overview").1.contains("/app.js"));
     let v = get_json(addr, "/api/work");
+    assert_eq!(v["has_overview"], true);
+    assert_eq!(v["has_conflicts"], true);
     assert_eq!(
         (&v["recording"], &v["sessions"]),
         (&json!(false), &json!([])),

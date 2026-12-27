@@ -1,6 +1,7 @@
 //! 工作记录页、HTTP 和整理工作记录所需的计算。
 
 pub mod http;
+pub mod sse;
 pub mod work;
 
 pub const WORK_HTML: &str = include_str!("page/work.html");

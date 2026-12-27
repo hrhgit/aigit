@@ -21,7 +21,9 @@ try { const s = JSON.parse(localStorage.getItem("aigit-work") || "{}"); range = 
 // 页面上每一段是一个节点：号不随刷新变，选中的那一段留得住。
 function load(data) {
   D = data; NOW = D.time; DAY = new Date(NOW * 1000).setHours(0, 0, 0, 0) / 1000; nodes = {};
-  M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : "不知道哪台机器" }));
+  $("overview").hidden = D.has_overview === false;
+  $("no-conflicts").hidden = D.has_conflicts !== false;
+  M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : m.machine || "不知道哪台机器" }));
   M.forEach((m) => { nodes[m.key] = { kind: "machine", m, words: m.name.toLowerCase() }; });
   S = D.sessions.map((s) => ({ ...s, m: M.find((m) => m.machine === s.machine) || M[0] }));
   S.forEach((s) => {
@@ -124,6 +126,7 @@ const trunk = (m) => [m.ahead && `${m.ahead} 次提交没共享`, m.behind && `�
 const synced = (m) => m.local ? [] : !m.seen ? ["没有同步信息"] : NOW - m.seen < STALE ? [] : ["最后同步 " + when(m.seen)];
 const machHead = (m) => `<div class="mach"><button type="button" class="fold" data-fold="${esc(m.key)}" aria-expanded="${!fold.has(m.key)}" aria-label="收起或展开 ${esc(m.name)}">${icon(CHEV)}</button><button type="button" data-id="${esc(m.key)}">${esc(m.name)}</button><span>${[m.local && "本机", ...synced(m), ...trunk(m)].filter(Boolean).join(" · ")}</span></div>`;
 function nothing(m) {
+  if (D.errors.some((e) => e.machine === m.machine)) return "读不懂这台机器的记录。";
   if (m.local && !D.recording) return "还没有请求记录。";
   if (!m.local && !m.turns) return "没有上报过请求，那台机器要装新版。";
   return T !== null ? "那时还没有记录。" : range === "day" ? "今天没有记录。" : "两周内没有记录。";
@@ -185,7 +188,7 @@ function drawTop() {
   $("sum").innerHTML = busy || D.recording ? `${busy ? `${busy} 个会话在做` : "没有会话在做"}<span>，${land}</span>` : land;
   $("when").textContent = T === null ? hm(t) : "正在看 " + when(t); $("back").hidden = T === null; $("live").hidden = T !== null;
   const h = [], row = (tag, title, note) => `<${tag}><i></i><b>${esc(title)}</b><span class="soft">${esc(note)}</span></${tag.split(" ")[0]}>`;
-  if (T === null) (D.decisions || []).forEach((d) => h.push(row('a href="/overview#sec-decisions"', d.title, d.since ? span(NOW - d.since) : "")));
+  if (T === null && D.has_overview !== false) (D.decisions || []).forEach((d) => h.push(row('a href="/overview#sec-decisions"', d.title, d.since ? span(NOW - d.since) : "")));
   const left = S.flatMap((s) => s.changes).filter((c) => c.open && c.conflict && c.start <= t && t - c.end > LEFT && !c.s.turns.some(doing));
   if (left.length) h.push(row(`button type="button" data-id="${esc(left[0].id)}"`, `${left.length} 个冲突的改动没人接手`, span(t - Math.max(...left.map((c) => c.end)))));
   $("wait").innerHTML = h.join("");

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "site",
+  "entrypoints": ["aigit-site"],
+  "interfaces": {"multi_facts": 1},
+  "capabilities": {"commands": ["site"], "points": []}
+}
