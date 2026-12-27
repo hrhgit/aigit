@@ -1,0 +1,193 @@
+mod card;
+mod history;
+mod related;
+use aigit_plugin_kit::{aigit::{Point,RegistrationItem,RegistrationSpec,check_registration},git::{self,Git},fsutil,Global,Result,Error,now,err};
+use card::{Card,Cards,Plan};
+use history::History;
+use clap::{Parser,Subcommand};
+use serde::Deserialize;
+use serde_json::{json,Value};
+use std::{fs,path::Path};
+
+const KEY:&str="aigit-agent.turnStart.card";
+
+#[derive(Parser)]
+#[command(name="aigit card",about="开任务卡、查相关改动、写结果")]
+struct Cli {
+    #[command(flatten)]
+    global:Global,
+    #[command(subcommand)]
+    action:Action,
+}
+
+#[derive(Subcommand)]
+enum Action{
+    New{#[command(flatten)] plan:Plan},
+    Edit{id:Option<String>,#[command(flatten)] plan:Plan},
+    Done{id:Option<String>,#[arg(long)] result:String,#[arg(long)] lesson:Vec<String>},
+    Drop{id:Option<String>,#[arg(long)] result:Option<String>},
+    Ls{#[arg(long)] all:bool,#[arg(long,conflicts_with="all")] related:Option<String>},
+    Show{id:String},
+    Install,
+    Uninstall,
+    Status,
+    #[command(hide=true)]
+    AgentTurnStart,
+}
+
+fn main(){
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"),env!("CARGO_PKG_VERSION"));
+    let cli:Cli=aigit_plugin_kit::cli::parse(&[]);
+    if let Err(e)=run(&cli.global,cli.action){cli.global.fail("aigit-card",&e,1)}
+}
+
+fn run(global:&Global,action:Action)->Result<()>{
+    let dirs=git::discover_dirs(&global.start()?,false)?;
+    let git=Git{data_dir:dirs.data_dir(),common_dir:dirs.common_dir,config_error:Some("config")};
+    let root=git.data_dir.join("card");
+    if matches!(action,Action::Install|Action::Uninstall){
+        return register(global,&git,matches!(action,Action::Install))
+    }
+    if matches!(action,Action::Status){return status(global,&git,&Cards::load(&root)?)}
+    let work=dirs.worktree.ok_or_else(||Error::new("not_a_worktree","请在工作目录中运行"))?;
+    let dir=work.to_string_lossy();
+    if matches!(action,Action::AgentTurnStart){return opening(&root,&work)}
+    let history=History::read(&work);
+    let agent=history.agent(&dir);
+    let writing=matches!(action,Action::New{..}|Action::Edit{..}|Action::Done{..}|Action::Drop{..});
+    let lock=if writing{
+        fs::create_dir_all(&root)?;
+        Some(fsutil::lock_exclusive(&root.join("write.lock"))?)
+    }else{None};
+    let mut cards=Cards::load(&root)?;
+    let mut answer=json!({"ok":true,"errors":cards.errors,"turns_available":history.available});
+    let mut lines=Vec::new();
+    let created=matches!(action,Action::New{..});
+    if writing{
+        let index=write(&git,&root,&mut cards,action,agent,&dir)?;
+        drop(lock);
+        let card=&cards.items[index];
+        lines.push(format!("{} {} {}",card.id,card.state,card.plan.goal.as_deref().unwrap_or_default()));
+        answer["card"]=json!(card);
+        if !created{
+            global.say(answer,lines.join("\n"));
+            return Ok(())
+        }
+        history.collect(&git,&work,&mut cards)?;
+        describe_related(&cards,index,false,&mut answer,&mut lines);
+    }else{
+        history.collect(&git,&work,&mut cards)?;
+        match action{
+            Action::Show{id}=>{
+                let card=&cards.items[cards.find(&id)?];
+                answer["card"]=history.detail(card);
+                lines.push(serde_json::to_string_pretty(&answer["card"])?);
+            }
+            Action::Ls{related:Some(id),..}=>describe_related(&cards,cards.find(&id)?,true,&mut answer,&mut lines),
+            Action::Ls{all,..}=>{
+                let mut list=Vec::new();
+                for card in cards.items.iter().filter(|c|all||c.open()){
+                    lines.push(format!("{} {} {} {}{}",card.id,card.state,card.agent.as_deref().unwrap_or("会话未知"),if card.auto{"自动 "}else{""},card.plan.goal.as_deref().unwrap_or("原话未知")));
+                    list.push(history.detail(card));
+                }
+                answer["cards"]=json!(list);
+            }
+            _=>unreachable!()
+        }
+    }
+    global.say(answer,lines.join("\n"));
+    Ok(())
+}
+
+fn describe_related(cards:&Cards,index:usize,all:bool,answer:&mut Value,lines:&mut Vec<String>){
+    let (rows,more)=related::related(cards,index,all);
+    answer["related"]=json!(rows);
+    answer["more"]=json!(more);
+    lines.extend(rows.iter().map(|r|r.display()));
+    if more>0{lines.push(format!("另有 {more} 张，查看用 aigit card ls --related {}",cards.items[index].id))}
+}
+
+fn write(git:&Git,root:&Path,cards:&mut Cards,action:Action,agent:Option<String>,dir:&str)->Result<usize>{
+    let current=cards.current(agent.as_deref(),dir);
+    let index=match action{
+        Action::New{mut plan}=>{
+            if plan.goal.is_none(){return err("usage","需要 --goal")}
+            references(cards,&mut plan)?;
+            let id=cards.id()?;
+            let main=git.ok(&["rev-parse",git::MAIN_REF])?;
+            let card=Card::new(id,plan,agent,dir.into(),main,now());
+            if let Some(old)=current{
+                cards.items[old].finish("replaced",None,vec![]);
+                cards.items[old].save(root)?;
+            }
+            cards.items.insert(0,card);
+            0
+        }
+        action=>{
+            let id=match &action{
+                Action::Edit{id,..}|Action::Done{id,..}|Action::Drop{id,..}=>id,
+                _=>unreachable!()
+            };
+            let index=match id{
+                Some(id)=>cards.find(id)?,
+                None=>current.ok_or_else(||Error::new("not_found","当前没有开着的任务卡"))?
+            };
+            if !cards.items[index].open(){return err("closed","任务卡已经结束")}
+            match action{
+                Action::Edit{mut plan,..}=>{references(cards,&mut plan)?;cards.items[index].plan.update(plan)}
+                Action::Done{result,lesson,..}=>cards.items[index].finish("done",Some(result),lesson),
+                Action::Drop{result,..}=>cards.items[index].finish("dropped",result,vec![]),
+                _=>unreachable!()
+            }
+            index
+        }
+    };
+    cards.items[index].save(root)?;
+    Ok(index)
+}
+
+fn references(cards:&Cards,plan:&mut Plan)->Result<()>{
+    for id in plan.after.iter_mut().chain(plan.follows.iter_mut()){
+        *id=cards.items[cards.find(id)?].id.clone();
+    }
+    Ok(())
+}
+
+fn register(global:&Global,git:&Git,on:bool)->Result<()>{
+    let result=git.set_registered_points("card",&[Point::Status],on)?;
+    let changed=if on{
+        let changed=git.config_local(KEY)?.as_deref()!=Some("v1");
+        if changed{git.set_local_config(KEY,"v1")?}
+        changed
+    }else{git.unset_local_config(KEY)?};
+    global.say(json!({"ok":true,"installed":on,"changed":changed||result["changed"]==true}),if on{"已登记任务卡"}else{"已撤掉任务卡登记"});
+    Ok(())
+}
+
+fn status(global:&Global,git:&Git,cards:&Cards)->Result<()>{
+    let reg=check_registration(git,&RegistrationSpec{plugin:"card",items:&[RegistrationItem::Point(Point::Status),RegistrationItem::ConfigEquals{key:KEY,value:"v1"}],fix:"aigit card install"})?;
+    let open=cards.items.iter().filter(|c|c.open()).collect::<Vec<_>>();
+    let at=now();
+    let overdue=open.iter().filter(|c|c.plan.minutes.is_some_and(|m|at-c.start>i64::from(m)*120)).map(|c|&c.id).collect::<Vec<_>>();
+    let mut text=format!("{}，开着 {} 张",reg.format_status(),open.len());
+    for id in &overdue{text.push_str(&format!("\n{id} 已超过预计用时两倍"))}
+    global.say(json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"open":open.len(),"overdue":overdue,"errors":cards.errors,"alarms":[],"held":[]}),text);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Start{protocol:u32,agent:String,session:String,dir:String,start:i64}
+
+fn opening(root:&Path,work:&Path)->Result<()>{
+    let start:Start=serde_json::from_reader(std::io::stdin().lock())?;
+    if start.protocol!=1{return err("protocol","不支持的请求开头协议")}
+    let cards=Cards::load(root)?;
+    let agent=format!("{}/{}",start.agent,start.session);
+    let text=if let Some(index)=cards.current(Some(&agent),&start.dir){
+        let history=History::read(work);
+        let since=history.turns.iter().rev().find(|t|t.start<start.start && t.identity()==agent).map_or(start.start,|t|t.start);
+        related::opening(&cards,index,since)
+    }else{"要改文件的话，动手前先写一张任务卡：`aigit card new --goal …`。只是问答不用写。".into()};
+    println!("{}",json!({"ok":true,"protocol":1,"text":text}));
+    Ok(())
+}

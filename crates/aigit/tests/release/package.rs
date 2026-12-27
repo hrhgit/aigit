@@ -470,6 +470,7 @@ pub(super) fn assert_default_linux_archive(
         "/bin/aigit-agent-claude\n",
         "/bin/aigit-agent-codex\n",
         "/bin/aigit-agent-dsh\n",
+        "/bin/aigit-card\n",
         "/bin/aigit-bigfile\n",
         "/bin/aigit-platform\n",
         "/bin/aigit-plugins\n",

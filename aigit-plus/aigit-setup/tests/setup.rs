@@ -22,7 +22,7 @@ fn local_role_setup_rerun_repair_and_check() {
     assert_eq!(r1.json["role"], "local");
     assert_eq!(r1.json["changed"], true);
     assert_eq!(step_status(&r1.json, "init"), Some("done"));
-    for p in ["agent", "crosscheck", "bigfile", "mergedriver", "test"] {
+    for p in ["agent", "crosscheck", "bigfile", "card", "mergedriver", "test"] {
         assert_eq!(step_status(&r1.json, &format!("plugin:{p}")), Some("done"));
     }
 
@@ -41,7 +41,7 @@ fn local_role_setup_rerun_repair_and_check() {
     assert_eq!(chk.json["ok"], true);
     assert_eq!(chk.json["center"]["ok"], true);
     assert_eq!(chk.json["versions"]["consistent"], true);
-    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 5);
+    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 6);
 
     // 4. 卸掉 bigfile，--check 必须认出少装的插件。
     env.repo.aigit(&env.repo.repo, &["bigfile", "uninstall"]);

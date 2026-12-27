@@ -97,7 +97,7 @@ while [ $# -gt 0 ]; do
 done
 out_dir="{target_dir}/$triple/release"
 mkdir -p "$out_dir"
-for b in aigit aigit-agent aigit-who aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-crosscheck aigit-disk aigit-files aigit-line aigit-graph aigit-mergedriver aigit-multi aigit-parallel aigit-platform aigit-plugins aigit-readfs aigit-review aigit-setup aigit-test aigit-web; do
+for b in aigit aigit-agent aigit-who aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-card aigit-crosscheck aigit-disk aigit-files aigit-line aigit-graph aigit-mergedriver aigit-multi aigit-parallel aigit-platform aigit-plugins aigit-readfs aigit-review aigit-setup aigit-test aigit-web; do
     if [ "$b" = "${{AIGIT_TEST_OMIT_BIN:-}}" ]; then continue; fi
     printf '#!/bin/sh\necho stub\n' > "$out_dir/$b"
     chmod +x "$out_dir/$b"
@@ -279,6 +279,7 @@ fn package_script_verifies_elf_glibc_bounds_and_writes_release_txt() {
     );
     assert!(out.contains("aigit: GLIBC_2.28"), "out={out}");
     assert!(out.contains("aigit-files: GLIBC_2.28"), "out={out}");
+    assert!(out.contains("aigit-card: GLIBC_2.28"), "out={out}");
     assert!(out.contains("aigit-line: GLIBC_2.28"), "out={out}");
     assert!(out.contains("aigit-agent-agy: GLIBC_2.28"), "out={out}");
     assert!(out.contains("aigit-agent-codex: GLIBC_2.28"), "out={out}");

@@ -22,6 +22,7 @@ const REAL_PLUGINS: [(&str, &str); 10] = [
     ("aigit-host-dsh", "aigit-agent-dsh"),
     ("aigit-agent", "aigit-agent"),
     ("aigit-crosscheck", "aigit-crosscheck"),
+    ("aigit-card", "aigit-card"),
     ("aigit-bigfile", "aigit-bigfile"),
     ("aigit-mergedriver", "aigit-mergedriver"),
     ("aigit-test", "aigit-test"),

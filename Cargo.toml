@@ -13,6 +13,7 @@ members = [
     "aigit-plus/aigit-crosscheck",
     "aigit-plus/aigit-disk",
     "aigit-plus/aigit-files",
+    "aigit-plus/aigit-card",
     "aigit-plus/aigit-line",
     "aigit-plus/aigit-graph",
     "aigit-plus/aigit-mergedriver",

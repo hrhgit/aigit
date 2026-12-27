@@ -90,7 +90,13 @@ pub(super) fn decide_with(
     if let Some(at) = observed_at {
         turns::after_decision(&call.place, event, at, reply.as_ref().ok());
     }
-    reply
+    let reply = reply?;
+    if let Some(at) = observed_at
+        && event.moment == Moment::TurnStart && input.replies.context {
+        let notes = super::turn_start::ask(&call.place,event,at);
+        return Ok(delivery::hook::inline_warnings(input.replies,reply,&notes));
+    }
+    Ok(reply)
 }
 
 fn decide_in_place(

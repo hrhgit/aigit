@@ -15,7 +15,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 | 角色 | 默认安装的插件 | 说明 |
 |---|---|---|
-| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test` | 一台机器上多个工作目录 |
+| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test` | 一台机器上多个工作目录 |
 
 旧的多机方案（`aigit-upstream`）已停用：`--role client`、`--role server` 以及 `--only`/`--skip upstream`
 仍明确拒绝（退出码非 0，错误码 `disabled`），并提示改用 `aigit setup --remote <远端>`；
@@ -34,7 +34,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit plugins remove disk` 单独卸载。没有独立清单的名字不会被 setup 解析为插件。
 
 **增删托管插件（`--skip` / `--only` 与 `--no-skip` / `--no-only`）**：
-- 去掉一个或多个内置插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选 `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test`、`web`）；已安装独立包的 ID 也可以传给 `--only <插件…>`（例如 `disk`）。两者互斥。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
+- 去掉一个或多个内置插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选 `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`web`）；已安装独立包的 ID 也可以传给 `--only <插件…>`（例如 `disk`）。两者互斥。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
 - 装回跳过的插件、恢复默认清单：照 git 列表选项的写法用 `aigit setup --no-skip` 清除记住的 `--skip`，用 `aigit setup --no-only` 清除记住的 `--only`。
 - 开头一行明示：`aigit setup` 与 `aigit setup --check` 开头一行会照实写出当前记住的 `--skip` / `--only` 清单（没有就不写）。
 - 与单独卸载的分工：各插件自己的 `aigit <插件> uninstall` 不改 `aigit-setup.*`；`aigit plugin remove <插件>` 只撤内核插件点而不卸插件自己的 git 配置。若单卸了清单里该有的插件，`aigit setup --check` 会报缺并同时给出两条路：运行 `aigit setup` 补齐，或不想要就运行 `aigit setup --skip <插件>`。

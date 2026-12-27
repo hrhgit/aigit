@@ -143,7 +143,7 @@ fn aggregate_default_plugin_selection_stays_static() {
     assert_eq!(setup.code, 0, "{} {}", setup.out, setup.err);
     assert_eq!(
         setup.json["plugins"],
-        json!(["agent", "crosscheck", "bigfile", "mergedriver", "test"])
+        json!(["agent", "crosscheck", "bigfile", "card", "mergedriver", "test"])
     );
 }
 
@@ -155,6 +155,7 @@ fn default_plugins_switch_to_independent_packages_and_honor_program_overrides() 
         ("agent", &["on-event", "status"][..]),
         ("crosscheck", &["on-event", "status"][..]),
         ("bigfile", &["on-event", "status"][..]),
+        ("card", &["status"][..]),
         ("mergedriver", &["status"][..]),
         ("test", &["on-event", "status"][..]),
     ];

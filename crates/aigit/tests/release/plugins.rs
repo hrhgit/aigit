@@ -11,6 +11,26 @@ const LINUX: &str = "x86_64-unknown-linux-gnu";
 const WINDOWS: &str = "x86_64-pc-windows-gnu";
 
 #[test]
+fn card_is_in_default_and_standalone_packages() {
+    for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
+        let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(
+            included_line(&out)
+                .split_whitespace()
+                .any(|bin| bin == "aigit-card"),
+            "{out}"
+        );
+
+        let (code, out, err) =
+            run_package_sh(&["--dry-run", "--plugin", "card", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(out.contains("release/plugins/card.json"), "{out}");
+        assert_eq!(included_line(&out).trim(), "aigit-card", "{out}");
+    }
+}
+
+#[test]
 fn line_is_in_default_and_standalone_packages() {
     for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
         let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);

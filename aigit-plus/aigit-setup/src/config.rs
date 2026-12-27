@@ -58,6 +58,7 @@ impl Role {
                 Plugin::Agent,
                 Plugin::Crosscheck,
                 Plugin::Bigfile,
+                Plugin::Card,
                 Plugin::Mergedriver,
                 Plugin::Test,
             ],
@@ -72,6 +73,7 @@ pub enum Plugin {
     Agent,
     Crosscheck,
     Bigfile,
+    Card,
     Mergedriver,
     Test,
     Web,
@@ -87,10 +89,11 @@ pub enum Plugin {
 }
 
 impl Plugin {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Agent,
         Self::Crosscheck,
         Self::Bigfile,
+        Self::Card,
         Self::Mergedriver,
         Self::Test,
         Self::Web,
@@ -101,6 +104,7 @@ impl Plugin {
             Self::Agent => "agent",
             Self::Crosscheck => "crosscheck",
             Self::Bigfile => "bigfile",
+            Self::Card => "card",
             Self::Mergedriver => "mergedriver",
             Self::Test => "test",
             Self::Web => "web",
@@ -113,6 +117,7 @@ impl Plugin {
             Self::Agent => "aigit-agent",
             Self::Crosscheck => "aigit-crosscheck",
             Self::Bigfile => "aigit-bigfile",
+            Self::Card => "aigit-card",
             Self::Mergedriver => "aigit-mergedriver",
             Self::Test => "aigit-test",
             Self::Web => "aigit-web",
@@ -133,6 +138,7 @@ impl Plugin {
             "agent" => Ok(Self::Agent),
             "crosscheck" => Ok(Self::Crosscheck),
             "bigfile" => Ok(Self::Bigfile),
+            "card" => Ok(Self::Card),
             "mergedriver" => Ok(Self::Mergedriver),
             "test" => Ok(Self::Test),
             "web" => Ok(Self::Web),
@@ -477,6 +483,7 @@ mod tests {
                 Plugin::Agent,
                 Plugin::Crosscheck,
                 Plugin::Bigfile,
+                Plugin::Card,
                 Plugin::Mergedriver,
                 Plugin::Test,
             ]
