@@ -22,6 +22,7 @@ use crate::{CenterConn, Error, Repo, Result, acquire_round_lock, err};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::ConfigWatch;
 use aigit_plugin_kit::platform::{self, ExeWatch};
+use aigit_plugin_kit::run_lock::RunLockWatch;
 use std::time::{Duration, Instant};
 
 const EXE_CHANGED_LOG: &str = "程序文件已更新，常驻同步程序退出（下一次事件将拉起新版本）";
@@ -49,6 +50,7 @@ pub fn run_once(repo: &Repo) -> Result<RoundOutcome> {
 }
 
 struct DaemonCtx {
+    run_lock: Option<RunLockWatch>,
     cfg_watch: ConfigWatch<std::result::Result<(Config, bool), Error>>,
     cfg: Config,
     config_error: Option<String>,
@@ -232,6 +234,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         };
 
     Some(DaemonCtx {
+        run_lock: RunLockWatch::from_env(),
         notifications: crate::notify::Notifications::open(repo, &cfg),
         cfg_watch,
         cfg,
@@ -385,7 +388,7 @@ fn check_config_reload(
     ctx: &mut DaemonCtx,
     save_error: impl FnOnce(Option<&str>, &str),
 ) -> ConfigCheck {
-    if !repo.common_dir.is_dir() {
+    if ctx.run_lock.as_mut().is_some_and(RunLockWatch::ended) || !repo.common_dir.is_dir() {
         return ConfigCheck::Stop;
     }
     let Ok((res, changed)) = ctx.cfg_watch.get_or_load_changed(|| {

@@ -44,9 +44,11 @@ AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 
 - 远端调用只在 `src/remote.rs` 一处（强制 `LC_ALL=C`），分问（`ls-remote`）、拉（`fetch`）、推（`push`）；故障注入与暂停协议在 `src/remote_fault.rs`（`AIGIT_TEST_ERRORPOINT`、`AIGIT_TEST_PAUSE`）。测试全部用本地临时裸仓库，不连任何真实远端。
 - 随机 3 机收敛见 `tests/trunk_three_machines.rs`。`crates/aigit/tests/sim/multi.rs` 用两台真中心演练中间一次落地冲突、后面还有独立改动的交错，逐步查内核六条不变量。
-- 小型手动同步场景可用 `Cluster::replay_cases`。停掉后台同步后，把各轮相同的准备步骤做一次，再逐轮从同一份状态开始。保存和还原前都检查进程和锁。远端、各台机器的仓库、中心、工作目录和配置一起在原路径还原，只有只读的程序目录留在原处。每一轮仍运行真实命令。设了 `AIGIT_TEST_KEEP` 时每轮都单独建仓，方便检查各轮现场。
+- 小型手动同步场景可用 `Cluster::replay_cases`。停掉后台同步后，把各轮相同的准备步骤做一次，再逐轮从同一份状态开始。保存和还原前都检查进程和锁。远端、各台机器的仓库、中心、工作目录和配置一起在原路径还原，只读的程序目录和夹具持有的运行锁留在原处。每一轮仍运行真实命令。设了 `AIGIT_TEST_KEEP` 时每轮都单独建仓，方便检查各轮现场。
 - 目前只有 12 个中断点和 5 条模型轨迹复用准备步骤。快照把普通文件内容留在内存里，重建时保留文件权限和修改时间。涉及大仓库、符号链接、程序升级、文件身份、计时或后台并发的测试各自新建试验场。
 - 对应的扩展包回归还有 `aigit-setup/tests/multi.rs`、`aigit-web/tests/multi.rs`、`aigit-{test,web,crosscheck}/tests/merge_trunk.rs`、`crates/aigit/tests/release/package.rs`，分别检查接入、总览、侧边归因和各发行包。
+
+每台克隆机器的 `TestRepo` 各自持有一把排他锁，子命令通过 `AIGIT_RUN_LOCK` 继承锁文件的绝对路径。常驻同步程序在等待下一轮时至多每秒只读探测一次，文件消失或锁已释放就正常退出，并回收本机中心的 `aigit request --stream`。远端离线时，只要启动该服务的运行仍在，就照常退避重试。未设置变量时遵循原有常驻规则。
 
 ## 当前测试套（`aigit-pro/aigit-multi/`）
 
@@ -72,6 +74,7 @@ AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 | `tests/trunk_rewritten.rs` | 远端强推改写 `status` 现算 `remote_rewritten`（含丢 `state.json` 后即刻从现状单识别）、收版本关闭等待 `synced_shared` 与未同步撤回（`model-findings.md` 第 3 处）、空转指纹含 `site` 与按远端 `offline_since` 跨切换保留 |
 | `tests/trunk_faults.rs` | 推合并提交后 `advance` 前强杀恢复无多余合并提交、并发新落地重并收敛、排着让路退回不重复排且 `status` 展示 |
 | `tests/trunk_three_machines.rs` | 3 台机器固定种子交错落地与同步随机场景：最终主干一致、收敛、每笔落地要么生效要么被本机 `Aigit-Multi-Yield` 退回 |
+| `tests/run_lock.rs` | 强杀启动者后的锁释放和常驻程序、中心流退出，含远端先离线、恢复后继续同步、锁文件删除及无变量运行 |
 | `tests/remote_timeout.rs` | 远端命令超时强杀进程树、记 `timeout` 与 `offline_since`（不另报警）、分批推中途超时恢复、`remoteTimeout=0`、`status` 报本轮卡住、常驻超时退避恢复与断言失败不留残留进程、每轮远端命令次数合并校验 |
 | `tests/daemon_upgrade_and_health.rs` | 升级切换 `current`/替换程序后常驻一轮内自退出并由事件拉起新程序、程序不可读时不退出、`status` 报旧版本常驻与丢 `state.json` 兜底、连不上本机中心记日志不刷屏与 `center` 警报、同目录/`AIGIT_EXE` 找 `aigit`、多轮后 `/proc` 零僵尸子进程 |
 | `tests/ux_lifecycle_and_messages.rs` | `install` 后后台常驻自启且不靠本机事件收对端落地、未运行报 `not_running`、`stop`/`start` 停用不被事件拉起与恢复补齐、`run` 两种情形输出、`merge_rules` 警报与改齐自动重发、`--dry-run` 顺序/机器计数不含已注销/进行中快照一致/“等下一轮推上去”、让路提交分段与只含让路的合并说明 |

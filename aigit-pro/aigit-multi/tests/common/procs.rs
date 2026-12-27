@@ -264,7 +264,7 @@ pub fn residual_cluster_processes(roots: &[PathBuf], multi_locks: &[PathBuf]) ->
 }
 
 fn matching_os_processes(roots: &[PathBuf]) -> Vec<(u32, String)> {
-    let Some(table) = platform::list_processes() else {
+    let Ok(table) = platform::read_process_table() else {
         return Vec::new();
     };
     let mut prefixes: Vec<PathBuf> = Vec::with_capacity(roots.len() * 2);

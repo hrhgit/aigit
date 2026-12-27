@@ -13,6 +13,7 @@ use crate::watch::Watcher;
 use crate::{Error, Result, err};
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::platform;
+use aigit_plugin_kit::run_lock::RunLockWatch;
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
 use std::io::Write;
@@ -441,7 +442,9 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
         "started": started,
     });
     Paths::write_json(&paths.info, &starting)?;
-    let booted = boot_server(git, cwd, nonce, started, paths);
+    let mut run_lock = RunLockWatch::from_env();
+    let managed = run_lock.is_some();
+    let booted = boot_server(git, cwd, nonce, started, paths, managed);
     let (listener, addr, hub, cache, token) = match booted {
         Ok(parts) => parts,
         Err(e) => {
@@ -463,11 +466,20 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     };
     let open = Arc::new(AtomicUsize::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
-    for stream in listener.incoming() {
-        if shutdown.load(Ordering::SeqCst) {
-            break;
+    while !shutdown.load(Ordering::SeqCst) && !run_lock.as_mut().is_some_and(RunLockWatch::ended) {
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                if managed && e.kind() == std::io::ErrorKind::WouldBlock {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                continue;
+            }
+        };
+        // 有些平台接受的连接会继承监听器的非阻塞模式。
+        if managed && stream.set_nonblocking(false).is_err() {
+            continue;
         }
-        let Ok(mut stream) = stream else { continue };
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
@@ -506,7 +518,14 @@ type Booted = (
     String,
 );
 
-fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) -> Result<Booted> {
+fn boot_server(
+    git: &Git,
+    cwd: &Path,
+    nonce: &str,
+    started: i64,
+    paths: &Paths,
+    managed: bool,
+) -> Result<Booted> {
     let config = Config::load(git)?;
     let listener = TcpListener::bind(config.listen).map_err(|e| {
         let text = format!(
@@ -515,6 +534,9 @@ fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) 
         );
         Error::new("listen", text)
     })?;
+    if managed {
+        listener.set_nonblocking(true)?;
+    }
     let addr = listener.local_addr()?;
     let stable_cwd = workdir(git, cwd);
     let source = Source {

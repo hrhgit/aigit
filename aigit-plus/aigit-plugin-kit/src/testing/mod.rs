@@ -10,11 +10,13 @@
 mod build;
 mod path;
 mod repo;
+mod run_lock_owner;
 mod wait;
 
 pub use build::{aigit_bin, build_bin, is_bin_fresh, use_built_aigit};
 pub use path::test_path;
 pub use repo::{MAIN_REF, RunOut, TestRepo};
+pub use run_lock_owner::{run_lock_owner, spawn_run_lock_owner};
 pub use wait::{
     WAIT_LIMIT, run_output_timeout, wait_center_idle, wait_centers_idle, wait_child_output,
     wait_for, wait_for_ok, wait_locks_free, wait_until, wait_until_ok,

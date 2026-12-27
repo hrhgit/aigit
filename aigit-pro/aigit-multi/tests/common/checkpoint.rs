@@ -44,11 +44,14 @@ impl Cluster {
         };
 
         assert_idle();
-        let mut roots = vec![SavedRoot::capture(&self.root, None)];
+        let mut roots = vec![SavedRoot::capture(&self.root, &[])];
         for machine in &self.machines {
             let repo = &machine.inner;
-            // bin 只含这次编译的程序，所有分支都只读，保留原链接。
-            roots.push(SavedRoot::capture(&repo.root, Some(&repo.bin_dir)));
+            // 程序链接和夹具持有的运行锁跨轮保留。
+            roots.push(SavedRoot::capture(
+                &repo.root,
+                &[&repo.bin_dir, repo.run_lock_path()],
+            ));
         }
         for (index, case) in cases.into_iter().enumerate() {
             if index != 0 {
@@ -64,16 +67,16 @@ impl Cluster {
 
 struct SavedRoot<'a> {
     root: &'a Path,
-    programs: Option<&'a Path>,
+    preserved: Vec<&'a Path>,
     directories: Vec<PathBuf>,
     files: Vec<(PathBuf, Metadata, Vec<u8>)>,
 }
 
 impl<'a> SavedRoot<'a> {
-    fn capture(root: &'a Path, programs: Option<&'a Path>) -> Self {
+    fn capture(root: &'a Path, preserved: &[&'a Path]) -> Self {
         let mut saved = Self {
             root,
-            programs,
+            preserved: preserved.to_vec(),
             directories: Vec::new(),
             files: Vec::new(),
         };
@@ -85,7 +88,7 @@ impl<'a> SavedRoot<'a> {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
-            if Some(path.as_path()) == self.programs {
+            if self.preserved.contains(&path.as_path()) {
                 continue;
             }
             let meta = entry.metadata().unwrap();
@@ -105,7 +108,7 @@ impl<'a> SavedRoot<'a> {
         for entry in fs::read_dir(self.root).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
-            if Some(path.as_path()) == self.programs {
+            if self.preserved.contains(&path.as_path()) {
                 continue;
             }
             if entry.file_type().unwrap().is_dir() {

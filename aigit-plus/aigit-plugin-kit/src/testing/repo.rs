@@ -1,5 +1,6 @@
 //! 插件集成测试共用的隔离临时仓库与命令执行器（`TestRepo` / `RunOut`）。
 
+use crate::run_lock::RunLock;
 use crate::testing::{aigit_bin, link_bin, test_path, wait_center_idle, write_exec, write_stdin};
 use serde_json::Value;
 use std::fs;
@@ -34,6 +35,7 @@ pub struct TestRepo {
     extra_env: Vec<(String, String)>,
     extra_locks: Vec<PathBuf>,
     wait_idle: bool,
+    run_lock: Option<RunLock>,
 }
 
 // Use the same root as Git even when the system temporary directory is an alias.
@@ -81,7 +83,7 @@ impl TestRepo {
         this
     }
 
-    /// 仅创建一个空的隔离临时目录（不建 git 仓库、不定位 `aigit`），适合非仓库测试（如 `aigit-readfs`）。
+    /// 创建隔离临时目录并持有运行锁（不建 git 仓库、不定位 `aigit`），适合非仓库测试（如 `aigit-readfs`）。
     pub fn scratch(prefix: &str, name: &str) -> Self {
         let root = test_root(prefix, name);
         let _ = fs::remove_dir_all(&root);
@@ -89,6 +91,7 @@ impl TestRepo {
         let repo = root.join("repo");
         let gitconfig = root.join("gitconfig");
         fs::create_dir_all(&root).unwrap();
+        let run_lock = RunLock::acquire(&root.join("run.lock")).unwrap();
         Self {
             root,
             repo,
@@ -98,7 +101,13 @@ impl TestRepo {
             extra_env: Vec::new(),
             extra_locks: Vec::new(),
             wait_idle: false,
+            run_lock: Some(run_lock),
         }
+    }
+
+    /// 本夹具的运行锁。重放临时目录时必须保留这个文件。
+    pub fn run_lock_path(&self) -> &Path {
+        self.run_lock.as_ref().unwrap().path()
     }
 
     /// 指向中心数据目录 `<repo>/.git/aigit`。
@@ -154,6 +163,7 @@ impl TestRepo {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("PATH", test_path([self.bin_dir.clone()]))
             .stdin(Stdio::null());
+        self.run_lock.as_ref().unwrap().pass_to(&mut cmd);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -318,6 +328,7 @@ impl TestRepo {
 
 impl Drop for TestRepo {
     fn drop(&mut self) {
+        drop(self.run_lock.take());
         if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
             return;
         }
