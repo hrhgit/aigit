@@ -410,7 +410,7 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
 }
 
 #[test]
-fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
+fn non_commit_landing_reuses_unlanded_subject_and_commit_during_bg_lands_with_its_own() {
     let scene = Scene::new("msg-reuse-97", &["a"]);
     let a = scene.dir("a");
 
@@ -436,8 +436,8 @@ fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
         scene.git(&a, &["status", "--porcelain"]).is_empty()
     });
 
-    // 3. Clean commit while a background command is open does not land yet;
-    //    the turn end that reports no background work lands it with its title.
+    // 3. Clean commit while a background command is open lands with its title
+    //    and leaves the command's hold in place.
     let mut bg = post_tool(
         &a,
         "s1",
@@ -453,18 +453,12 @@ fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
     scene.settle();
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn x() { 971; }\n"),
-        "an open background task keeps the commit from landing"
-    );
-    assert_eq!(scene.aigit(&a, &["hold", "--list"])["held"], true);
-
-    assert!(scene.stop("a", "s1", Some(0), false).is_null());
-    scene.settle();
-    assert_eq!(
-        scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn x() { 972; }\n")
     );
     assert_eq!(main_subject(&scene), "chore: 后台期间的提交");
+    assert_eq!(scene.aigit(&a, &["hold", "--list"])["held"], true);
+
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene.aigit(&a, &["hold", "--list"])["held"], false);
 }
 

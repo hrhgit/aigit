@@ -132,19 +132,43 @@ fn a_command_still_running_keeps_its_hold_until_the_rollout_records_its_end() {
     codex.tool("PreToolUse", "done", "cargo test");
     codex.tool("PreToolUse", "running", "cargo test");
     codex.ended("done");
-
-    codex.tool("PreToolUse", "c1", "git commit");
-    codex.commit("one\n");
-    codex.tool("PostToolUse", "c1", "git commit");
+    codex.simple("Stop");
     assert_eq!(hold_keys(&scene, "a").len(), 1, "only the running one");
-    assert!(!codex.landed("one\n"), "an open task still holds landing");
 
     // It ends after the turn did, so the next turn's start frees the directory.
-    codex.simple("Stop");
-    assert!(held(&scene, "a"));
     codex.ended("running");
     codex.simple("UserPromptSubmit");
     assert!(!held(&scene, "a"));
+}
+
+/// A dev server never ends: every commit and turn end still lands, including
+/// after others landed, and the server's hold stays in place.
+#[test]
+fn commits_and_turn_end_land_while_a_command_keeps_running() {
+    let scene = Scene::new("codex-dev-server", &["a", "b"]);
+    let codex = Codex::new(&scene);
+    codex.simple("SessionStart");
+    codex.simple("UserPromptSubmit");
+    codex.tool("PreToolUse", "server", "npm run dev");
+    let hold = hold_keys(&scene, "a");
+    assert_eq!(hold.len(), 1);
+
+    for (id, text) in [("c1", "one\n"), ("c2", "two\n"), ("c3", "three\n")] {
+        codex.tool("PreToolUse", id, "git commit");
+        codex.commit(text);
+        codex.tool("PostToolUse", id, "git commit");
+        assert!(codex.landed(text), "{id} must land");
+        assert_eq!(hold_keys(&scene, "a"), hold, "{id} keeps the hold");
+        if id == "c2" {
+            scene.edit("b", "sb", "g.txt", "from b\n");
+            assert!(scene.stop("b", "sb", Some(0), false).is_null());
+            scene.settle();
+            assert_eq!(scene.on_main("g.txt").as_deref(), Some("from b\n"));
+        }
+    }
+    scene.write("a", FILE, "left at turn end\n");
     codex.simple("Stop");
-    assert!(codex.landed("one\n"));
+    assert!(codex.landed("left at turn end\n"));
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("from b\n"));
+    assert_eq!(hold_keys(&scene, "a"), hold);
 }

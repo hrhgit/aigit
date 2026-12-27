@@ -135,8 +135,8 @@ fn codex_sample_cross_turn_keeps_call_f1_across_stop_and_protects_call_f2() {
                 assert!(scene.agent_status("a")["idle"].is_null());
                 assert_eq!(
                     scene.on_main("src/lib.rs").as_deref(),
-                    Some("pub fn x() {}\n"),
-                    "Turn 1 Stop must not land while call_f1 is still open"
+                    Some("pub fn cross_turn() {}\n"),
+                    "Turn 1 Stop lands although call_f1 is still open"
                 );
             }
             ("UserPromptSubmit", _, _) if stop_count == 1 => {

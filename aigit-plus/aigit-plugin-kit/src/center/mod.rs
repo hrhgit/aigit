@@ -303,11 +303,23 @@ impl Client {
 
     /// Publish an observed snapshot. A different observer alone does not create a version.
     pub fn publish_snapshot(&self, paths: &[PathBuf], catch_up: bool) -> Result<Value> {
-        let args: &[&str] = if catch_up {
-            &["publish", "--catch-up", "--agent-on-change"]
-        } else {
-            &["publish", "--agent-on-change"]
-        };
+        let mut args = vec!["publish", "--agent-on-change"];
+        if catch_up {
+            args.push("--catch-up");
+        }
+        self.publish_with(&args, paths)
+    }
+
+    /// 放掉占位 `keys` 并跟上主干，再记版本，都在同一把工作目录锁里。不管成没成，占位都已放掉。
+    pub fn publish_releasing(&self, keys: &[&str]) -> Result<Value> {
+        let mut args = vec!["publish", "--agent-on-change", "--catch-up"];
+        for key in keys {
+            args.extend(["--release-hold", key]);
+        }
+        self.publish_with(&args, &[])
+    }
+
+    fn publish_with(&self, args: &[&str], paths: &[PathBuf]) -> Result<Value> {
         let val = command_json_answer(&self.dir, self.agent.as_deref(), args, paths)?
             .map_err(Refused::into_error)?;
         // `status` describes the center. A no-op publish does not adopt a

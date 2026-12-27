@@ -29,6 +29,7 @@ mod events;
 use super::place::Place;
 use super::run::now;
 use super::state::{BgState, DirState, Hold, HoldKind};
+use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::util::{fnv1a64, fnv1a64_pair};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -105,6 +106,29 @@ fn kernel_acquire(dir: &Path, key: &str, secs: u64) -> Option<u64> {
             None
         }
     }
+}
+
+/// Follow main although tasks of this directory are still running: their holds
+/// step aside for this one publish and are taken again for the time they had
+/// left. Landing needs it when an earlier own landing is not followed yet.
+pub(super) fn publish_past_open_tasks(
+    state: &DirState,
+    place: &Place,
+    aigit: &Client,
+) -> aigit_plugin_kit::Result<serde_json::Value> {
+    let at = now();
+    let open: Vec<&Hold> = state
+        .session
+        .holds
+        .iter()
+        .filter(|h| !is_visitor_agent(&h.agent) && h.is_live(at))
+        .collect();
+    let keys: Vec<&str> = open.iter().map(|h| h.key.as_str()).collect();
+    let published = aigit.publish_releasing(&keys);
+    for h in open {
+        kernel_acquire(&place.root, &h.key, h.until.saturating_sub(now()));
+    }
+    published
 }
 
 fn kernel_release(dir: &Path, key: &str) -> bool {
@@ -211,13 +235,24 @@ fn expire_stale_with_place(state: &mut DirState, place: &Place, at: u64) {
 /// release the finishing tool's or turn's own holds before landing, any live
 /// local hold still present belongs to another task still running here (such as
 /// a sibling parallel command before `BeforeModel` promotes it). While any task
-/// is open, nothing lands from this directory.
+/// is open, only commits land, and turn ends that may be the last one when the
+/// open tasks are the ending agent's own (`has_open_task_outside`).
 pub fn has_open_task(state: &DirState, at: u64) -> bool {
     state
         .session
         .holds
         .iter()
         .any(|h| !is_visitor_agent(&h.agent) && h.is_open_task(at))
+}
+
+/// Whether an open task here belongs to an agent outside `actor`'s subtree:
+/// that agent is still in the middle of its own work in this directory.
+pub(super) fn has_open_task_outside(state: &DirState, actor: &str, at: u64) -> bool {
+    state.session.holds.iter().any(|h| {
+        !is_visitor_agent(&h.agent)
+            && h.is_open_task(at)
+            && !belongs_to_subtree(state, actor, &h.agent)
+    })
 }
 
 /// Compare the live holds at the same instant on both sides of a local event.

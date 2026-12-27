@@ -235,11 +235,11 @@ fn replay_webarch_schedule_and_async_run_command() {
 }
 
 /// Replay 4 (`kiface-b-hooks.jsonl` L386–387): a still-running backgrounded
-/// command does not trigger commit landing, and neither does a foreground
-/// clean `git commit` while that background task is open; once the turn end
-/// reports no background work, the commit lands with its subject.
+/// command does not trigger commit landing, but a foreground clean `git commit`
+/// while that background task is open lands at once with its subject and
+/// leaves the task's hold in place.
 #[test]
-fn replay_kiface_b_fg_commit_during_bg_waits_and_lands_with_its_subject() {
+fn replay_kiface_b_fg_commit_during_bg_lands_with_its_subject() {
     let scene = Scene::new("m09-kiface-b", &["a"]);
     let dir_a = scene.dir("a");
     let session = "f3f80789-8514-41ab-ab27-4252c8536932";
@@ -279,14 +279,7 @@ fn replay_kiface_b_fg_commit_during_bg_waits_and_lands_with_its_subject() {
         "git commit -m 'feat: preserve subject after bg'",
     );
     assert!(held(&scene, "a"), "bg hold must stay active");
-    assert!(
-        scene.queue().is_empty(),
-        "the commit does not land while the background task is open"
-    );
-
-    assert!(scene.stop("a", session, Some(0), false).is_null());
     scene.settle();
-    assert!(!held(&scene, "a"));
     assert_eq!(
         scene.on_main("g.txt").as_deref(),
         Some("fg commit during bg\n")
@@ -296,6 +289,9 @@ fn replay_kiface_b_fg_commit_during_bg_waits_and_lands_with_its_subject() {
         &["log", "-1", "--format=%s", "refs/aigit/main"],
     );
     assert_eq!(subj, "feat: preserve subject after bg");
+
+    assert!(scene.stop("a", session, Some(0), false).is_null());
+    assert!(!held(&scene, "a"));
 }
 
 #[test]

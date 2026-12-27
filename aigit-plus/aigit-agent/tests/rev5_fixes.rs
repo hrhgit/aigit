@@ -194,7 +194,7 @@ fn x28_publish_failed_clears_in_status_and_alarms_after_manual_sync() {
 }
 
 #[test]
-fn x31_commit_while_bg_open_does_not_flush_reverted_notice() {
+fn x31_only_a_commit_that_lands_flushes_reverted_notice_even_while_bg_open() {
     let scene = Scene::new("x31-bg-commit", &["a"]);
     scene.config("aigit-agent.wake", "false");
     scene.agent(&scene.repo, &["install", "--json"]);
@@ -233,9 +233,11 @@ fn x31_commit_while_bg_open_does_not_flush_reverted_notice() {
     );
     assert!(agy_said(&pre1).is_empty(), "{pre1}");
 
-    scene.write("a", "g.txt", "g-while-bg\n");
+    // Held back by an external hold: not a commit boundary.
+    scene.aigit(&a, &["hold", "outside", "--for", "600"]);
+    scene.write("a", "g.txt", "g-while-held\n");
     scene.git(&a, &["add", "g.txt"]);
-    scene.git(&a, &["commit", "-qm", "commit g while bg"]);
+    scene.git(&a, &["commit", "-qm", "commit g while held"]);
     agy_hook(
         &scene,
         "a",
@@ -255,7 +257,37 @@ fn x31_commit_while_bg_open_does_not_flush_reverted_notice() {
     );
     assert!(
         agy_said(&pre2).is_empty(),
-        "commit held by bg task must not flush reverted note: {pre2}"
+        "a commit that does not land must not flush reverted note: {pre2}"
+    );
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("g\n"));
+
+    // Only the background task is left open: the commit lands and is one.
+    scene.aigit(&a, &["hold", "--release", "outside"]);
+    scene.write("a", "g.txt", "g-while-bg\n");
+    scene.git(&a, &["add", "g.txt"]);
+    scene.git(&a, &["commit", "-qm", "commit g while bg"]);
+    agy_hook(
+        &scene,
+        "a",
+        "PostToolUse",
+        json!({
+            "hookEventName": "PostToolUse", "conversationId": "ag1", "rootConversationId": "ag1",
+            "cwd": a, "stepIdx": 12,
+            "toolCall": {"id": "c2", "name": "run_command", "args": {"CommandLine": "git commit -qm 'commit g'"}},
+            "result": "Command exited with status 0"
+        }),
+    );
+    scene.settle();
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("g-while-bg\n"));
+    let pre3 = agy_hook(
+        &scene,
+        "a",
+        "PreInvocation",
+        json!({"hookEventName": "PreInvocation", "conversationId": "ag1", "rootConversationId": "ag1", "cwd": a, "invocationNum": 4}),
+    );
+    assert!(
+        !agy_said(&pre3).is_empty(),
+        "a landed commit hands the reverted note over: {pre3}"
     );
 }
 

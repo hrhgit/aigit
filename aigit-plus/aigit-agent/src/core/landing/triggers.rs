@@ -5,10 +5,10 @@
 //! All six landing triggers (commit, turn end, passing check, new area, idle
 //! steps, plus any unblocked retry when main moves) share `may_land` and
 //! `decide::land_version` -> `decide::land`. While a background task is open in
-//! the directory (`hold::has_open_task`) nothing lands; a check that passed then
-//! lands when the last open task ends.
+//! the directory (`hold::has_open_task`) only commits land, and turn ends that may
+//! be the last one (only the ending agent's own tasks are open); a check that passed then lands when the last open task ends.
 
-use super::decide::{Landing, land_version, land_with_subject};
+use super::decide::{Ask, Landing, land_version, land_with_subject};
 use super::outcome;
 use super::request;
 use super::state as landing_state;
@@ -57,8 +57,17 @@ pub(in crate::core) fn at_turn_end(
     can_continue: bool,
 ) -> TurnEndLanding {
     let allowed = may_land(actor, call.event);
+    let host_waits = call.event.turn_end.as_ref().and_then(|t| t.background) == Some(true);
+    // Another agent's open task means its work here is half done, and its own
+    // turn end follows.
+    let (ActorRole::Lead { id, .. } | ActorRole::Helper(id)) = actor;
+    let ask = if host_waits || hold::has_open_task_outside(&locked.state, id, now()) {
+        Ask::Timing
+    } else {
+        Ask::TurnEnd
+    };
     let (wait_entry, skip_settle) = if should_land && allowed && snap.version.is_some() {
-        match land_with_subject(call, locked, snap, None, false) {
+        match land_with_subject(call, locked, snap, None, ask) {
             Landing::Asked(entry) => (Some(entry), false),
             Landing::Nothing | Landing::CheckFailed => (active_entry_for_current(snap), false),
             Landing::SameAsMain | Landing::Held | Landing::Unconfirmed => (None, true),
@@ -148,7 +157,8 @@ pub(in crate::core) fn after_tool<'a>(
     let area = allowed && should_land_new_area(state, agent, step);
     let mut blocked = false;
     if area && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_mut()) {
-        blocked = land_version(call, locked, cur_snap, before, None, false) == Landing::Blocked;
+        blocked =
+            land_version(call, locked, cur_snap, before, None, Ask::Timing) == Landing::Blocked;
     }
 
     let state = &mut locked.state;
@@ -180,7 +190,7 @@ pub(in crate::core) fn after_tool<'a>(
         head,
     ) && let Some(land_snap) = snap.as_mut()
     {
-        let landing = land_with_subject(call, locked, land_snap, Some(&subject), true);
+        let landing = land_with_subject(call, locked, land_snap, Some(&subject), Ask::Commit);
         let state = &mut locked.state;
         if !landing.waits()
             && let Some(h) = land_snap.head.as_deref().or(head)
@@ -276,7 +286,7 @@ fn land_checked_version(call: &Call, locked: &mut Locked, snap: &mut Option<Snap
         locked.state.landing.checked_version = None;
         return false;
     }
-    if !land_with_subject(call, locked, land_snap, None, false).waits() {
+    if !land_with_subject(call, locked, land_snap, None, Ask::Timing).waits() {
         locked.state.landing.checked_version = None;
     }
     true
@@ -359,7 +369,7 @@ fn maybe_land_idle<'a>(
     ensure_snapshot(call, state, snap);
     if let Some(cur_snap) = snap.as_mut() {
         if cur_snap.version.is_some() {
-            if land_with_subject(call, locked, cur_snap, None, false) == Landing::Held {
+            if land_with_subject(call, locked, cur_snap, None, Ask::Timing) == Landing::Held {
                 return;
             }
         } else {
@@ -372,7 +382,11 @@ fn maybe_land_idle<'a>(
 /// Only a lead hook without a newer signal may retry. Do not publish again or
 /// catch up to a different target on behalf of an interrupted request.
 fn resume_pending(call: &Call, locked: &mut Locked, snap: &mut Option<Snapshot>) {
-    if locked.state.landing.pending.is_none() || hold::has_open_task(&locked.state, now()) {
+    let Some(commit) = locked.state.landing.pending.as_ref().map(|p| p.commit) else {
+        return;
+    };
+    let ask = if commit { Ask::Commit } else { Ask::Timing };
+    if ask == Ask::Timing && hold::has_open_task(&locked.state, now()) {
         return;
     }
     ensure_snapshot(call, &mut locked.state, snap);
@@ -380,7 +394,7 @@ fn resume_pending(call: &Call, locked: &mut Locked, snap: &mut Option<Snapshot>)
         && snap.missed_landing.is_none()
         && let Some(pending) = locked.state.landing.pending.clone()
     {
-        land_version(call, locked, snap, &pending.version, None, pending.commit);
+        land_version(call, locked, snap, &pending.version, None, ask);
     }
 }
 

@@ -20,6 +20,28 @@ use crate::core::texts;
 use aigit_plugin_kit::center::Client;
 use std::time::Duration;
 
+/// Which moment asks to land, and so what it lands past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ask {
+    /// A passing check, a new area, idle steps, or a turn end that another one
+    /// follows. There will be a later chance.
+    Timing,
+    /// A turn end that may be the last one.
+    TurnEnd,
+    /// The agent committed.
+    Commit,
+}
+
+impl Ask {
+    fn past_open_task(self) -> bool {
+        self != Ask::Timing
+    }
+
+    fn past_failed_check(self) -> bool {
+        self == Ask::Commit
+    }
+}
+
 /// What asking to land came to.
 #[derive(Debug, PartialEq)]
 pub(super) enum Landing {
@@ -29,8 +51,8 @@ pub(super) enum Landing {
     Nothing,
     /// Version tree already matches main: nothing to land and prior failures cleared.
     SameAsMain,
-    /// A task or an external timed hold occupies the directory. Keep the
-    /// landing signal for the next opportunity.
+    /// A task (for `Ask::Timing`) or an external timed hold occupies the
+    /// directory. Keep the landing signal for the next opportunity.
     Held,
     /// A landing of this directory is not followed yet and following it did
     /// not get through: not asked, and the moment stays pending.
@@ -57,29 +79,21 @@ impl Landing {
     }
 }
 
-/// Ask to land the current version of `snap`, returning `Held` while an open
-/// task holds the directory.
+/// Ask to land the current version of `snap`.
 pub(super) fn land_with_subject(
     call: &Call,
     locked: &mut Locked,
     snap: &mut Snapshot,
     subject: Option<&str>,
-    allow_after_failed_check: bool,
+    ask: Ask,
 ) -> Landing {
-    if hold::has_open_task(&locked.state, now()) {
+    if !ask.past_open_task() && hold::has_open_task(&locked.state, now()) {
         return Landing::Held;
     }
     let Some(version) = snap.version.clone() else {
         return Landing::Nothing;
     };
-    land_version(
-        call,
-        locked,
-        snap,
-        &version,
-        subject,
-        allow_after_failed_check,
-    )
+    land_version(call, locked, snap, &version, subject, ask)
 }
 
 /// Ask to land `version`. A landing of this directory that it has not
@@ -94,10 +108,10 @@ pub(super) fn land_version(
     snap: &mut Snapshot,
     version: &str,
     subject: Option<&str>,
-    allow_after_failed_check: bool,
+    ask: Ask,
 ) -> Landing {
     let state = &mut locked.state;
-    if hold::has_open_task(state, now()) {
+    if !ask.past_open_task() && hold::has_open_task(state, now()) {
         return Landing::Held;
     }
     let mut version = version.to_string();
@@ -106,7 +120,7 @@ pub(super) fn land_version(
         // longer the directory's content, and landing it would bring back what
         // the followed landing removed.
         let earlier = snap.version.as_deref() != Some(version.as_str());
-        let Ok(value) = call.aigit.publish_snapshot(&[], true) else {
+        let Ok(value) = hold::publish_past_open_tasks(state, &call.place, &call.aigit) else {
             return Landing::Missed;
         };
         *snap = Snapshot::from(&value);
@@ -121,25 +135,17 @@ pub(super) fn land_version(
     }
     let version = version.as_str();
     let (place, aigit) = (&call.place, &call.aigit);
-    let landing = land(
-        locked,
-        place,
-        aigit,
-        snap,
-        version,
-        allow_after_failed_check,
-        |state, snap| {
-            let title = subject
-                .map(str::to_owned)
-                .or_else(|| record::unlanded_branch_subject(state, place, snap));
-            if let Some(title) = title {
-                return (title, None);
-            }
-            // Ask the center to append up to three changed file names.
-            let name = place.root.file_name().unwrap_or_default().to_string_lossy();
-            (name.into_owned(), Some(3))
-        },
-    );
+    let landing = land(locked, place, aigit, snap, version, ask, |state, snap| {
+        let title = subject
+            .map(str::to_owned)
+            .or_else(|| record::unlanded_branch_subject(state, place, snap));
+        if let Some(title) = title {
+            return (title, None);
+        }
+        // Ask the center to append up to three changed file names.
+        let name = place.root.file_name().unwrap_or_default().to_string_lossy();
+        (name.into_owned(), Some(3))
+    });
     if landing == Landing::CheckFailed {
         hang_check_failed_note(call, &mut locked.state, version);
     }
@@ -154,7 +160,7 @@ fn land(
     aigit: &Client,
     snap: &mut Snapshot,
     version: &str,
-    allow_after_failed_check: bool,
+    ask: Ask,
     describe: impl FnOnce(&DirState, &Snapshot) -> (String, Option<i64>),
 ) -> Landing {
     let state = &mut locked.state;
@@ -177,7 +183,7 @@ fn land(
         .pending
         .as_ref()
         .is_some_and(|p| p.change == change && p.version == version && p.commit);
-    if !allow_after_failed_check && !pending_commit && state.landing.has_failed_checks() {
+    if !ask.past_failed_check() && !pending_commit && state.landing.has_failed_checks() {
         return skip_if_unneeded(state, place, snap, version).unwrap_or(Landing::CheckFailed);
     }
     if conflict::blocked(state) {
@@ -197,7 +203,7 @@ fn land(
         request::Target {
             change: &change,
             version,
-            commit: allow_after_failed_check,
+            commit: ask == Ask::Commit,
         },
         describe,
     );

@@ -36,7 +36,7 @@
 | dsh | `stop_reason == "completed"`、`active_jobs == 0`、`active_subagents == 0` 且无 `error` | `has_background_work == true` 或任一活动计数 > 0 | 已知非完成原因、`aborted: true` 或非空 `error` | 原因或任一活动计数缺失且无未完成证据 |
 
 以上四档只决定三件事：保留还是释放占位、标不标闲着、能不能续行；`Lead` 回合结束
-都请求落当前版本，只有做完占位动作后仍有开着的后台任务时不落（见 [../holds.md](../holds.md)）。
+都请求落当前版本，只有后面还有一次回合结束时不落：宿主明说在等后台任务，或开着的是别的 agent 的任务（见 [../holds.md](../holds.md)）。
 
 ## 后台任务从开到关
 

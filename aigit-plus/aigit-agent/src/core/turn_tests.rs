@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn decision_table_lead_dispositions_and_local_bg() {
     // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, stay busy
-    // (`land_version` returns `Held` because the task is still open).
+    // (it lands although the task is still open: no later turn end is promised).
     let lead_bg = decide_turn(TurnInput {
         is_lead: true,
         disposition: TurnDisposition::Unverified,
