@@ -1,6 +1,10 @@
 //! 现状单按提交号缓存。消息只留单子所属机器的会话和请求。
 use aigit_max_kit::MessageState;
-use aigit_multi_kit::{Repo, manifest::{self, Manifest, ParsedManifest}, refs};
+use aigit_multi_kit::{
+    Repo,
+    manifest::{self, Manifest, ParsedManifest},
+    refs,
+};
 use aigit_plugin_kit::{Result, git::cat_file_batch};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,14 +30,32 @@ pub struct Machines<'a> {
 
 impl Sheets {
     pub fn read(&mut self, repo: &Repo, refs: &BTreeMap<String, String>) -> Result<Machines<'_>> {
-        let machines: Vec<_> = refs.iter().filter_map(|(name, oid)| Some((refs::parse_machine_ref(name)?, oid))).collect();
-        let missing: Vec<_> = machines.iter().filter(|(_, oid)| !self.entries.contains_key(*oid)).map(|(_, oid)| (*oid).clone()).collect();
+        let machines: Vec<_> = refs
+            .iter()
+            .filter_map(|(name, oid)| Some((refs::parse_machine_ref(name)?, oid)))
+            .collect();
+        let missing: Vec<_> = machines
+            .iter()
+            .filter(|(_, oid)| !self.entries.contains_key(*oid))
+            .map(|(_, oid)| (*oid).clone())
+            .collect();
         let fresh = manifest::read_commits_map(repo, &missing)?;
-        let specs: Vec<_> = fresh.iter().filter_map(|(oid, parsed)| {
-            let Ok(ParsedManifest::Active(m)) = parsed else { return None };
-            m.facts.contains_key("message").then(|| format!("{oid}:fact-message"))
-        }).collect();
-        let mut facts = cat_file_batch(&repo.common_dir, &specs.iter().map(String::as_str).collect::<Vec<_>>())?.into_iter();
+        let specs: Vec<_> = fresh
+            .iter()
+            .filter_map(|(oid, parsed)| {
+                let Ok(ParsedManifest::Active(m)) = parsed else {
+                    return None;
+                };
+                m.facts
+                    .contains_key("message")
+                    .then(|| format!("{oid}:fact-message"))
+            })
+            .collect();
+        let mut facts = cat_file_batch(
+            &repo.common_dir,
+            &specs.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?
+        .into_iter();
         for (oid, parsed) in fresh {
             self.entries.insert(oid, Sheet::read(parsed, &mut facts));
         }
@@ -43,7 +65,9 @@ impl Sheets {
         let mut active = vec![];
         for (id, oid) in machines {
             let sheet = &self.entries[oid];
-            if sheet.forgotten { continue; }
+            if sheet.forgotten {
+                continue;
+            }
             let mut row = json!({"machine":id});
             if let Some(m) = &sheet.manifest {
                 if m.machine == id {
@@ -57,7 +81,12 @@ impl Sheets {
             rows.push(row);
             errors.extend(sheet.errors.iter().map(|msg| error(id, msg)));
         }
-        Ok(Machines { active, rows, reported, errors })
+        Ok(Machines {
+            active,
+            rows,
+            reported,
+            errors,
+        })
     }
 }
 
@@ -66,11 +95,21 @@ fn error(id: &str, msg: &str) -> Value {
 }
 
 impl Sheet {
-    fn read(parsed: Result<ParsedManifest>, facts: &mut impl Iterator<Item=Option<Vec<u8>>>) -> Self {
-        let mut sheet = Self { manifest: None, forgotten: false, report: Value::Null, errors: vec![] };
+    fn read(
+        parsed: Result<ParsedManifest>,
+        facts: &mut impl Iterator<Item = Option<Vec<u8>>>,
+    ) -> Self {
+        let mut sheet = Self {
+            manifest: None,
+            forgotten: false,
+            report: Value::Null,
+            errors: vec![],
+        };
         match parsed {
             Ok(ParsedManifest::Forgotten(_)) => sheet.forgotten = true,
-            Ok(ParsedManifest::UnsupportedFormat { format, .. }) => sheet.errors.push(format!("现状单格式 {format} 不受支持")),
+            Ok(ParsedManifest::UnsupportedFormat { format, .. }) => {
+                sheet.errors.push(format!("现状单格式 {format} 不受支持"))
+            }
             Err(e) => sheet.errors.push(format!("读不懂现状单：{}", e.message)),
             Ok(ParsedManifest::Active(m)) => {
                 if m.facts.contains_key("message") {
@@ -96,7 +135,8 @@ impl Sheet {
         }
         let directory = state.directory();
         for e in directory.errors {
-            self.errors.push(format!("读不懂 fact-message 的 {} 目录", e.extension));
+            self.errors
+                .push(format!("读不懂 fact-message 的 {} 目录", e.extension));
         }
         let turns = directory.turns.get(id);
         let sessions = directory.sessions.get(id);

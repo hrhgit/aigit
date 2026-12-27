@@ -5,7 +5,11 @@ use serde_json::Value;
 use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Parser)]
-#[command(name="aigit-site", version, about="只读裸 Git 仓库，显示各台机器的工作记录")]
+#[command(
+    name = "aigit-site",
+    version,
+    about = "只读裸 Git 仓库，显示各台机器的工作记录"
+)]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -18,7 +22,7 @@ enum Cmd {
     /// 在本机前台提供工作记录页
     Serve {
         repository: PathBuf,
-        #[arg(long, default_value="127.0.0.1:7172")]
+        #[arg(long, default_value = "127.0.0.1:7172")]
         listen: SocketAddr,
     },
     /// 整理一次工作记录
@@ -36,7 +40,9 @@ fn main() {
 fn run(cli: &Cli) -> Result<()> {
     let start = cli.global.start()?;
     match &cli.command {
-        Cmd::Serve { repository, listen } => Site::open(&start.join(repository))?.serve(*listen, &cli.global),
+        Cmd::Serve { repository, listen } => {
+            Site::open(&start.join(repository))?.serve(*listen, &cli.global)
+        }
         Cmd::Work { repository } => {
             let view = Site::open(&start.join(repository))?.work()?;
             cli.global.say(&*view, summary(&view));
@@ -49,11 +55,19 @@ fn summary(view: &Value) -> String {
     let mut lines = vec![];
     for machine in view["machines"].as_array().into_iter().flatten() {
         let id = &machine["machine"];
-        let name = machine["name"].as_str().unwrap_or_else(|| id.as_str().unwrap_or_default());
-        let sessions = view["sessions"].as_array().into_iter().flatten().filter(|s| s["machine"] == *id);
+        let name = machine["name"]
+            .as_str()
+            .unwrap_or_else(|| id.as_str().unwrap_or_default());
+        let sessions = view["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["machine"] == *id);
         lines.push(name.to_owned());
         for session in sessions {
-            let title = session["title"].as_str().unwrap_or_else(|| session["session"].as_str().unwrap_or_default());
+            let title = session["title"]
+                .as_str()
+                .unwrap_or_else(|| session["session"].as_str().unwrap_or_default());
             let count = session["turns"].as_array().map_or(0, Vec::len);
             let changes = session["changes"].as_array().map_or(0, Vec::len);
             lines.push(format!("  {title}  {count} 次请求，{changes} 个改动"));
@@ -62,6 +76,8 @@ fn summary(view: &Value) -> String {
     for error in view["errors"].as_array().into_iter().flatten() {
         lines.push(format!("{}：{}", error["machine"], error["message"]));
     }
-    if lines.is_empty() { return "还没有工作记录".into(); }
+    if lines.is_empty() {
+        return "还没有工作记录".into();
+    }
     lines.join("\n")
 }

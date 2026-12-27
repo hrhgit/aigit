@@ -3,7 +3,12 @@ use crate::Site;
 use aigit_plugin_kit::{Global, Result, err};
 use aigit_web_kit::{WORK_CSS, WORK_HTML, WORK_JS, http, sse};
 use serde_json::json;
-use std::{io::{self, Write}, net::{SocketAddr, TcpListener, TcpStream}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{
+    io::{self, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 const POLL: Duration = Duration::from_millis(250);
 const JSON: &str = "application/json; charset=utf-8";
@@ -19,7 +24,10 @@ impl Site {
             return err("listen", "只允许监听本机回环地址");
         }
         let listener = TcpListener::bind(addr)?;
-        let pages = Arc::new(Mutex::new(Pages { site: self, last_poll: None }));
+        let pages = Arc::new(Mutex::new(Pages {
+            site: self,
+            last_poll: None,
+        }));
         let url = format!("http://{}/", listener.local_addr()?);
         global.say(json!({"ok":true,"url":url}), &url);
         for stream in listener.incoming() {
@@ -34,7 +42,9 @@ impl Site {
 }
 
 fn answer(stream: &mut TcpStream, pages: &Mutex<Pages>) -> io::Result<()> {
-    let Some(req) = http::read_request(stream)? else { return Ok(()) };
+    let Some(req) = http::read_request(stream)? else {
+        return Ok(());
+    };
     let (status, kind, body) = if !http::local_host(req.header("host")) {
         (403, JSON, "")
     } else if req.method != "GET" {
@@ -65,7 +75,9 @@ fn stream_work(stream: &mut TcpStream, pages: &Mutex<Pages>) -> io::Result<()> {
     let mut sent = 0;
     let mut last_write = Instant::now();
     loop {
-        if sse::peer_closed(stream) { return Ok(()); }
+        if sse::peer_closed(stream) {
+            return Ok(());
+        }
         let rev = {
             let mut pages = pages.lock().unwrap();
             if sent == 0 || pages.last_poll.is_none_or(|at| at.elapsed() >= POLL) {

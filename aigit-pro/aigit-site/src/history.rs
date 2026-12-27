@@ -28,13 +28,17 @@ impl Commit {
         let time = fields.next()?.parse().ok()?;
         let body = fields.next()?;
         let trailer = |key| trailers(body, key).pop().filter(|s| !s.is_empty());
-        Some((id, Self {
-            time,
-            machine: trailer("Aigit-Machine").and_then(|s| s.split_whitespace().next().map(str::to_owned)),
-            agent: trailer("Aigit-Agent"),
-            change: trailer("Aigit-Change"),
-            version: trailer("Aigit-Version").filter(|s| is_oid(s)),
-        }))
+        Some((
+            id,
+            Self {
+                time,
+                machine: trailer("Aigit-Machine")
+                    .and_then(|s| s.split_whitespace().next().map(str::to_owned)),
+                agent: trailer("Aigit-Agent"),
+                change: trailer("Aigit-Change"),
+                version: trailer("Aigit-Version").filter(|s| is_oid(s)),
+            },
+        ))
     }
 }
 
@@ -43,10 +47,19 @@ fn is_oid(s: &str) -> bool {
 }
 
 impl History {
-    fn load(&mut self, repo: &Repo, ids: impl Iterator<Item=String>) -> Result<()> {
-        let missing: Vec<_> = ids.filter(|id| !self.metadata.contains_key(id)).collect::<BTreeSet<_>>().into_iter().collect();
+    fn load(&mut self, repo: &Repo, ids: impl Iterator<Item = String>) -> Result<()> {
+        let missing: Vec<_> = ids
+            .filter(|id| !self.metadata.contains_key(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         for batch in missing.chunks(200) {
-            let mut args = vec!["log", "--no-walk=unsorted", "--ignore-missing", "--format=%H%x1f%ct%x1f%B%x1e"];
+            let mut args = vec![
+                "log",
+                "--no-walk=unsorted",
+                "--ignore-missing",
+                "--format=%H%x1f%ct%x1f%B%x1e",
+            ];
             args.extend(batch.iter().map(String::as_str));
             for record in repo.log_records(&args, "读取提交时间和尾注")? {
                 if let Some((id, commit)) = Commit::parse(&record) {
@@ -57,21 +70,50 @@ impl History {
         Ok(())
     }
 
-    pub fn read(&mut self, repo: &Repo, shared: Option<&str>, since: i64, machines: &[&Manifest], errors: &mut Vec<Value>) -> Result<Changes> {
+    pub fn read(
+        &mut self,
+        repo: &Repo,
+        shared: Option<&str>,
+        since: i64,
+        machines: &[&Manifest],
+        errors: &mut Vec<Value>,
+    ) -> Result<Changes> {
         if self.head.as_deref() != shared {
             self.line = match shared {
-                Some(head) => repo.ok(&["rev-list", "--first-parent", &format!("--since=@{since}"), head])?.lines().rev().map(str::to_owned).collect(),
+                Some(head) => repo
+                    .ok(&[
+                        "rev-list",
+                        "--first-parent",
+                        &format!("--since=@{since}"),
+                        head,
+                    ])?
+                    .lines()
+                    .rev()
+                    .map(str::to_owned)
+                    .collect(),
                 None => vec![],
             };
             self.load(repo, self.line.clone().into_iter())?;
             self.head = shared.map(str::to_owned);
         }
         self.line.retain(|id| self.metadata[id].time >= since);
-        let open = machines.iter().flat_map(|m| m.changes.values().filter_map(|c| c.latest.as_deref()));
-        let versions: Vec<_> = self.line.iter().filter_map(|id| self.metadata[id].version.clone())
-            .chain(open.clone().filter(|v| is_oid(v)).map(str::to_owned)).collect();
+        let open = machines
+            .iter()
+            .flat_map(|m| m.changes.values().filter_map(|c| c.latest.as_deref()));
+        let versions: Vec<_> = self
+            .line
+            .iter()
+            .filter_map(|id| self.metadata[id].version.clone())
+            .chain(open.clone().filter(|v| is_oid(v)).map(str::to_owned))
+            .collect();
         self.load(repo, versions.into_iter())?;
-        self.commits.load(repo, self.line.iter().map(String::as_str).chain(open.filter(|id| self.metadata.contains_key(*id))));
+        self.commits.load(
+            repo,
+            self.line
+                .iter()
+                .map(String::as_str)
+                .chain(open.filter(|id| self.metadata.contains_key(*id))),
+        );
         let mut changes = Changes::default();
         for id in &self.line {
             self.landing(&mut changes, id);
@@ -84,13 +126,26 @@ impl History {
 
     fn landing(&self, changes: &mut Changes, id: &str) {
         let commit = &self.metadata[id];
-        let version = commit.version.as_ref().and_then(|oid| self.metadata.get(oid));
+        let version = commit
+            .version
+            .as_ref()
+            .and_then(|oid| self.metadata.get(oid));
         let made = version.map_or(commit.time, |v| v.time);
-        let agent = commit.agent.clone().or_else(|| version.and_then(|v| v.agent.clone()));
-        let machine = commit.machine.clone().or_else(|| version.and_then(|v| v.machine.clone()));
+        let agent = commit
+            .agent
+            .clone()
+            .or_else(|| version.and_then(|v| v.agent.clone()));
+        let machine = commit
+            .machine
+            .clone()
+            .or_else(|| version.and_then(|v| v.machine.clone()));
         let key = commit.change.clone().unwrap_or_else(|| id.to_owned());
         let change = changes.all.entry(key).or_insert_with(|| Change {
-            start: made, title: self.commits.get(id)["subject"].as_str().unwrap_or_default().into(),
+            start: made,
+            title: self.commits.get(id)["subject"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
             ..Default::default()
         });
         change.machine = Some(machine.unwrap_or_default());
@@ -99,19 +154,29 @@ impl History {
         if let Some(oid) = &commit.version {
             change.versions.insert(oid.clone(), made);
         }
-        change.landings.push(Landing { commit: id.into(), time: commit.time, made, agent });
+        change.landings.push(Landing {
+            commit: id.into(),
+            time: commit.time,
+            made,
+            agent,
+        });
     }
 
     fn open(&self, changes: &mut Changes, machine: &Manifest, errors: &mut Vec<Value>) {
         for (id, entry) in &machine.changes {
-            let version = entry.latest.as_ref().and_then(|oid| self.metadata.get(oid).map(|v| (oid, v)));
+            let version = entry
+                .latest
+                .as_ref()
+                .and_then(|oid| self.metadata.get(oid).map(|v| (oid, v)));
             let change = changes.all.entry(id.clone()).or_default();
             change.open = true;
             change.machine = Some(machine.machine.clone());
             if let Some((oid, v)) = version {
                 change.title = title(self.commits.get(oid));
                 change.agent = v.agent.clone();
-                if change.landings.is_empty() { change.start = v.time; }
+                if change.landings.is_empty() {
+                    change.start = v.time;
+                }
                 change.last = v.time;
                 change.versions.insert(oid.clone(), v.time);
             } else {
@@ -122,7 +187,14 @@ impl History {
 }
 
 fn title(info: &Value) -> String {
-    let mut text = info["files"].as_array().into_iter().flatten().take(2).filter_map(Value::as_str).collect::<Vec<_>>().join("、");
+    let mut text = info["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(2)
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("、");
     if let Some(n) = info["files_total"].as_u64().filter(|&n| n > 2) {
         text.push_str(&format!(" 等 {n} 个文件"));
     }
