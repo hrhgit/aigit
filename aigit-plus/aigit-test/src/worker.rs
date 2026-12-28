@@ -78,24 +78,23 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
 /// Select a normal round for new work, or one automatic supplement for a
 /// completed but inconclusive round on the same main and definition.
 fn due_round(db: &StateDb, config: &Config, main: &str, retry: bool) -> Result<Option<RunOpts>> {
-    if db.get_meta("last_tested")?.as_deref() != Some(main) {
+    // Missing evidence for a required unit is normal work. For example, a
+    // foreground --all run cannot settle named blocks under part mode.
+    if evidence::round_due(db, config, main)? {
         return Ok(Some(RunOpts::default()));
-    }
-    let definition = evidence::config_def_for(config);
-    if db.get_meta(evidence::META_CONFIG_DEF)?.as_deref() != Some(&definition) {
-        return Ok(Some(RunOpts::default()));
-    }
-    let incomplete =
-        !evidence::unverified(db)?.is_empty() || db.list_blocks()?.iter().any(|b| b.timed_out);
-    if !incomplete {
-        return Ok(evidence::round_due(db, config, main)?.then(RunOpts::default));
     }
     if !retry {
         return Ok(None);
     }
+    let definition = evidence::config_def_for(config);
     let used = db.get_meta(evidence::META_AUTO_RETRY)?.as_deref()
         == Some(&evidence::retry_identity(main, &definition));
-    Ok((!used).then(|| RunOpts {
+    if used {
+        return Ok(None);
+    }
+    let incomplete =
+        !evidence::unverified(db)?.is_empty() || db.list_blocks()?.iter().any(|b| b.timed_out);
+    Ok(incomplete.then(|| RunOpts {
         automatic_retry: true,
         ..RunOpts::default()
     }))
