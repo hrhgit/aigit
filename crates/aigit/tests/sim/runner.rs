@@ -10,7 +10,7 @@ use crate::invariants::{
 use crate::rng::Scenario;
 use crate::storage;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct WdSlot {
     pub name: String,
@@ -390,9 +390,15 @@ impl SimState {
             .map(|(i, w)| (i, w.path.clone()))
             .collect();
         for (i, path) in live_paths {
-            let sr = self
+            let mut sr = self
                 .lab
                 .run(&path, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+            if pass == 1 && sr.json["data"]["next"] == "recover" {
+                self.recover_unsettled(i, &path)?;
+                sr = self
+                    .lab
+                    .run(&path, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+            }
             let sync_conflict = sr.code == 1
                 && sr.json["ok"] == true
                 && sr.json["pending"].as_array().is_some_and(|p| !p.is_empty());
@@ -408,6 +414,22 @@ impl SimState {
             self.sync_recorded_from_db();
         }
         self.log(format!("recovery pass {pass} completed"));
+        Ok(())
+    }
+
+    /// 写到一半被杀、又只提交了其中几个文件，程序按设计停下等人确认。照它的提示预演再确认。
+    fn recover_unsettled(&mut self, i: usize, path: &Path) -> Result<(), String> {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        let seen = self.lab.run(path, &["sync", "--recover"], &env, None);
+        let code = seen.json["recover"]["code"].as_str().unwrap_or_default();
+        let done = self.lab.run(path, &["sync", "--recover", code], &env, None);
+        if seen.code != 0 || code.is_empty() || done.code != 0 {
+            return Err(format!(
+                "recover w{i} failed: {} {} {} {}",
+                seen.out, seen.err, done.out, done.err
+            ));
+        }
+        self.log(format!("recover w{i} -> {code}"));
         Ok(())
     }
 
