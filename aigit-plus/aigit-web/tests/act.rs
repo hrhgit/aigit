@@ -348,7 +348,10 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
         extra_agent.join("aigit-agent"),
         "#!/bin/sh\ncase \"$1\" in\ntell) echo '{\"ok\":true,\"waiting\":true}' ;;\n*) echo '{\"ok\":true,\"installed\":false}' ;;\nesac\n",
     );
-    lab.aigit(&lab.repo(), &["plugin", "add", "gate", "--pre-land"]);
+    lab.aigit(
+        &lab.repo(),
+        &["plugin", "add", "gate", "--pre-land", "--status"],
+    );
 
     // 未配 `aigit.pluginPath`：找不到 `aigit-gate` 与 `aigit-agent`，报错指向 `aigit.pluginPath`，不再要求重启。
     let (code, out) = act(

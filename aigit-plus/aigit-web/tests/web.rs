@@ -142,6 +142,8 @@ fn missing_plugin_hides_its_block_and_plugin_changes_reach_the_page() {
         "running": null, "untested": {"count": 0}, "alarms": [{"kind": "failing", "text": "测试坏了", "since": 1}], "held": [],
         "failures": [{"block": "all", "state": "failing", "culprit": null, "subsequent_failures": 2, "updated_at": 1}]});
     let status = lab.fake_plugin("test", &failing.to_string());
+    lab.fake_plugin("check-only", "unexpected status call");
+    lab.aigit(&lab.repo(), &["plugin", "add", "check-only", "--pre-land"]);
     lab.fake_plugin(
         "crosscheck",
         "{\"ok\":false,\"error\":\"boom\",\"message\":\"坏了\"}",
@@ -161,6 +163,7 @@ fn missing_plugin_hides_its_block_and_plugin_changes_reach_the_page() {
             .cloned()
     };
     assert_eq!(plugin("agent").unwrap()["state"], "missing");
+    assert!(plugin("check-only").is_none(), "{state}");
     assert_eq!(plugin("test").unwrap()["state"], "ok");
     assert_eq!(plugin("crosscheck").unwrap()["state"], "failed");
     assert_eq!(state["crosscheck"], Value::Null, "没成的插件那一块也不显示");

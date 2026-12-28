@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub use crate::cmd::{Fetched, Ran, aigit_command, aigit_json, run_aigit, run_aigit_raw};
 
-/// 不登记在 `aigit.preLand`、`aigit.onEvent` 里也要问一问的插件（比如合并驱动只登记在
+/// 不登记在 `aigit.status` 里也要问一问的插件（比如合并驱动只登记在
 /// git 的配置里）。PATH 上没有这个程序就算没装。
 pub const KNOWN_PLUGINS: [&str; 5] = ["agent", "test", "crosscheck", "bigfile", "mergedriver"];
 
@@ -327,12 +327,14 @@ impl Source {
             .map(|(v, _)| v))
     }
 
-    /// 要问的插件：登记了的，加上 `KNOWN_PLUGINS` 里在 `aigit.pluginPath` 或 `PATH` 上有程序的。几个一起问。
+    /// 只问登记了 status 的插件和已知支持 status 的程序。落地检查和事件处理可以只读标准输入。
     fn plugins(&self) -> BTreeMap<String, PluginState> {
         let mut names: BTreeSet<String> = KNOWN_PLUGINS.iter().map(|s| s.to_string()).collect();
         if let Ok(listed) = self.json(&["plugin", "ls"]) {
             for p in listed["plugins"].as_array().into_iter().flatten() {
-                if let Some(name) = p["name"].as_str().filter(|n| !n.is_empty()) {
+                if p["point"] == "status"
+                    && let Some(name) = p["name"].as_str().filter(|n| !n.is_empty())
+                {
                     names.insert(name.to_string());
                 }
             }
