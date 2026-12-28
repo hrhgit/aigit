@@ -53,6 +53,9 @@ native)
   stubborn) begin "$3"; echo mine > left.txt; aigit card done --result 没管落地 ;;
   killed) begin "$3"
     if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; fi ;;
+  runsout) begin "$3"
+    [ -e "$0.go" ] || { echo 没有额度了; exit 1; }
+    aigit card done --result 有额度了 ;;
   breaks) echo 没有额度了; exit 3 ;;
   esac ;;
 esac
@@ -544,4 +547,75 @@ fn a_dispatched_sender_is_brought_back_when_its_own_card_ends() {
     let shown = lab.show(again[0]["id"].as_str().unwrap());
     assert_eq!(shown["result"], "第二轮", "{shown}");
     assert!(shown["goal"].as_str().unwrap().contains(&child), "{shown}");
+}
+
+/// 叫停的当场停下、不会被自动续上，叫继续时回到原来的会话，并听到补充的话。
+#[test]
+fn a_stopped_card_stays_stopped_until_it_is_continued() {
+    let lab = Lab::new("stop");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let up = format!("{}.up", lab.host.display());
+    let working = || {
+        let found = std::process::Command::new("pgrep")
+            .args(["-f", &format!("{} native", lab.host.display())])
+            .output()
+            .unwrap();
+        !found.stdout.is_empty()
+    };
+    let id = lab.send("killed", &[]);
+    wait_for("agent 开工", || Path::new(&up).exists());
+    assert!(working());
+    let after = lab.send("writes", &["--after", &id]);
+    let early = lab.card(&["continue", &id]);
+    assert_eq!(early.json["error"], "not_stopped", "{early:?}");
+    let out = lab.card(&["stop", &id]);
+    assert_eq!((out.code, &out.json["note"]), (0, &Value::Null), "{out:?}");
+    assert!(!working());
+    lab.card(&["_resume"]);
+    let status = lab.repo.aigit(&lab.repo.repo, &["dispatch", "status"]);
+    assert_eq!(status["stopped"][0]["id"], *id, "{status}");
+    assert_eq!(status["interrupted"], json!([]), "{status}");
+    assert_eq!(lab.show(&after)["state"], "queued");
+    assert_eq!(lab.requests().len(), 1);
+
+    let out = lab.card(&["continue", &id, "--say", "换个做法"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    lab.wait(&id, "done");
+    lab.wait(&after, "done");
+    let again = &lab.requests()[1];
+    assert!(again["session"].is_string(), "{again}");
+    assert!(again["prompt"].as_str().unwrap().contains("换个做法"));
+
+    // 派工的进程先没了也停得下，放弃的一起停。
+    fs::remove_file(&up).unwrap();
+    let id = lab.send("killed", &[]);
+    wait_for("第二个开工", || Path::new(&up).exists());
+    let pattern = format!("aigit-dispatch run {id}");
+    std::process::Command::new("pkill")
+        .args(["-9", "-f", &pattern])
+        .status()
+        .unwrap();
+    assert!(working());
+    let out = lab.card(&["drop", &id]);
+    assert_eq!((out.code, &out.json["note"]), (0, &Value::Null), "{out:?}");
+    assert!(!working());
+}
+
+/// 没做成的也能继续，比如额度回来了。
+#[test]
+fn a_failed_card_can_be_continued() {
+    let lab = Lab::new("again");
+    lab.repo.config("aigit-dispatch.retry", "0");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("runsout", &[]);
+    lab.wait(&id, "failed");
+    fs::write(format!("{}.go", lab.host.display()), "").unwrap();
+    let out = lab.card(&["continue", &id]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let card = lab.wait(&id, "done");
+    assert_eq!(card["result"], "有额度了");
+    let requests = lab.requests();
+    assert!(requests.last().unwrap()["session"].is_string());
+    let closed = lab.card(&["continue", &id]);
+    assert_eq!(closed.json["error"], "closed", "{closed:?}");
 }

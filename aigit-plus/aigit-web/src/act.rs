@@ -32,10 +32,13 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     if op == "tell" {
         return run_tell(source, &req);
     }
-    if !matches!(op.as_str(), "land" | "retry" | "cancel" | "revert" | "card") {
+    if !matches!(
+        op.as_str(),
+        "land" | "retry" | "cancel" | "revert" | "card" | "card-stop" | "card-continue"
+    ) {
         return usage(
             &op,
-            "op 要是 land、retry、cancel、revert、tell、card 中的一个",
+            "op 要是 land、retry、cancel、revert、tell、card、card-stop、card-continue 中的一个",
         );
     }
     let mut out = json!({
@@ -47,6 +50,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         "retry" | "cancel" => entry_op(&op, &req),
         "revert" => revert(&req),
         "card" => card(&req),
+        "card-stop" | "card-continue" => card_order(&op["card-".len()..], &req),
         _ => unreachable!(),
     };
     let plan = match planned {
@@ -206,6 +210,19 @@ fn card(req: &Value) -> Result<Plan, String> {
     }
     let files = parse_tell_paths(&req["files"]).map_err(|_| "files 要是文件路径的列表")?;
     args.extend(files.iter().map(|file| format!("--file={file}")));
+    Ok(Plan::new(args, false))
+}
+
+/// `aigit card stop|continue <卡号>`，继续时可以补充一句话。
+fn card_order(verb: &str, req: &Value) -> Result<Plan, String> {
+    let mut args = vec!["card".into(), verb.into(), hex(req, "card")?.into()];
+    let say = req["say"].as_str().unwrap_or("").trim();
+    if say.chars().count() > MAX_TEXT {
+        return Err(format!("say 最多 {MAX_TEXT} 个字"));
+    }
+    if verb == "continue" && !say.is_empty() {
+        args.push(format!("--say={say}"));
+    }
     Ok(Plan::new(args, false))
 }
 

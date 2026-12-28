@@ -254,9 +254,11 @@ function renderCards() {
   const cards = state.cards || [];
   const place = (id) => (state.machines || []).find((m) => m.machine === id)?.name || short(id);
   return cards.map((c) => {
-    const [text, kind] = CARD_STATE[c.state] || [c.state, ""];
+    const going = c.state === "queued" || c.state === "open", stopped = going && c.order?.stopped;
+    const [text, kind] = stopped ? ["停着", ""] : CARD_STATE[c.state] || [c.state, ""], goal = c.goal.trim().split("\n")[0];
+    const act = c.machine ? "" : stopped || c.state === "failed" ? ["card-continue", "继续"] : going ? ["card-stop", "停止"] : "";
     const meta = [`${c.to} ${c.model} ${c.effort}`, c.on && `在 ${place(c.on)}`, ago(c.end || c.start), short(c.id)].filter(Boolean).join(" · ");
-    return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(c.goal.trim().split("\n")[0])}</b>
+    return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(goal)}</b>${act && ` <button class="act" data-act="${act[0]}" data-card="${esc(c.id)}" data-goal="${esc(goal)}">${act[1]}</button>`}
       <div class="muted">${esc(meta)}</div>${c.result ? `<div class="text">${esc(c.result)}</div>` : ""}</div>`;
   }).join("") || NONE("这一天没有派出去的卡");
 }

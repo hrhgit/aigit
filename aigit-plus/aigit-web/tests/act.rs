@@ -513,4 +513,16 @@ fn a_card_from_the_page_goes_through_the_card_command() {
         "aigit card new --by=web --goal=--all --to=codex --model=m --effort=high --bound=不推送 --file=src/a.rs",
         "{out}"
     );
+    for (req, command) in [
+        (
+            json!({"op": "card-stop", "card": "c81f03aa"}),
+            "aigit card stop c81f03aa",
+        ),
+        (
+            json!({"op": "card-continue", "card": "c81f03aa", "say": "--换个做法"}),
+            "aigit card continue c81f03aa --say=--换个做法",
+        ),
+    ] {
+        assert_eq!(act(addr, &token, &req).1["command"], command);
+    }
 }

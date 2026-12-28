@@ -16,6 +16,7 @@ aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]…
 aigit card edit [<卡号>] …       # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
 aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]]
+aigit card stop <卡号> / continue <卡号> [--say <补充>]   # 派出去的卡，见 dispatch.md
 aigit card install / uninstall / status
 ```
 
@@ -35,7 +36,7 @@ aigit card install / uninstall / status
  "end":null,"state":"open","result":null,"lessons":[]}
 ```
 
-- 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`（谁发的）、`by_dir`（发卡的会话在哪个目录）、`published`（发出时间，`start` 是开工时间）和 `log`，状态多了 `queued`（排着）和 `failed`（没做成）。
+- 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`（谁发的）、`by_dir`（发卡的会话在哪个目录）、`published`（发出时间，`start` 是开工时间）和 `log`，状态多了 `queued`（排着）和 `failed`（没做成）。停过或继续过的有 `order`：`at`、`stopped`、`say`。
 - `state`：`open`、`done`、`dropped`，或 `replaced`（同一会话开了新卡，旧的没写结果）。一个会话同时只有一张开着的卡。
 - **会话由观察得到。** 先看 `AIGIT_AGENT`。没有时问 `aigit agent turns`，取这个目录里正在进行的请求，恰好一个才用，否则记 `null`。记 `null` 的卡按目录对。
 - 认不得的 `format` 不读也不改，照实报出是哪个文件。
@@ -114,7 +115,7 @@ aigit card install / uninstall / status
 |---|---|---|
 | `aigit-card.ready.<名字>` | `v1` | 写完卡、收到请求或多机刷新以后，有该做的就运行 `aigit-<名字> cards-ready --json` |
 
-标准输入是 `{"protocol":1,"cards":["c81f03aa"]}`，每次给出全部该做的卡，可能重复，在做的由插件跳过。插件起好后台进程就回答 `{"ok":true}`。没接下的写在标准错误和 `new` 回答的 `told` 里，卡继续排着，下次写卡时再告诉。
+标准输入是 `{"protocol":1,"cards":["c81f03aa"],"stop":[]}`，每次给出全部该做的卡，可能重复，在做的由插件跳过。`stop` 是停着的和刚放弃的，还在做的由插件停下，停住了再回答。插件起好后台进程就回答 `{"ok":true}`。没接下的写在标准错误和 `new` 回答的 `told` 里，卡继续排着，下次写卡时再告诉。
 
 | 命令 | 做什么 |
 |---|---|

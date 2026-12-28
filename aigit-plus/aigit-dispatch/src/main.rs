@@ -30,7 +30,7 @@ enum Action {
     /// 在这个仓库里启用。派出去的 agent 不询问权限
     Install,
     Uninstall,
-    /// 在跑的和中断的卡
+    /// 在跑的、停着的和中断的卡
     Status,
     /// `aigit-card` 告诉有哪些卡能开工
     #[command(hide = true)]
@@ -52,6 +52,14 @@ impl Files {
     }
     fn running(&self, id: &str) -> Result<bool> {
         Ok(fsutil::probe_lock_busy(&self.card(id))?)
+    }
+    /// 叫停时写下它，做这张卡的进程看到就停。
+    fn stop(&self, id: &str) -> PathBuf {
+        self.0.join(format!("{id}.stop"))
+    }
+    /// 正在干活的 agent 是哪一组进程，派工进程先没了时靠它停。
+    fn group(&self, id: &str) -> PathBuf {
+        self.0.join(format!("{id}.group"))
     }
     fn log(&self, id: &str) -> PathBuf {
         self.0.join(format!("{id}.log"))
@@ -114,6 +122,8 @@ fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
 struct Ready {
     protocol: u32,
     cards: Vec<String>,
+    #[serde(default)]
+    stop: Vec<String>,
 }
 
 /// 没有在做的，每张起一个后台进程就返回。两边同时起了也只有一个占得到这张卡。
@@ -128,6 +138,11 @@ fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
             continue;
         }
         platform::spawn_detached(&exe, &["run", id], cwd, &files.log(id), &[])?;
+    }
+    for id in &ready.stop {
+        if files.running(id)? {
+            run::stop(files, id)?;
+        }
     }
     global.say(
         json!({"ok":true,"protocol":1,"cards":ready.cards}),
@@ -152,7 +167,7 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
         },
     )?;
     let cards = center::command_json(cwd, &["card", "ls", "--json"])?;
-    let (mut running, mut interrupted) = (vec![], vec![]);
+    let (mut running, mut held, mut interrupted) = (vec![], vec![], vec![]);
     let mut text = reg.format_status();
     for card in cards["cards"].as_array().into_iter().flatten() {
         if !card["machine"].is_null()
@@ -164,10 +179,13 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
         }
         let id = card["id"].as_str().unwrap_or_default();
         let alive = files.running(id)?;
+        let stopped = card["order"]["stopped"] == true;
         text.push_str(&format!(
             "\n{id} {} {} {}",
             if alive {
                 "在跑"
+            } else if stopped {
+                "停着"
             } else {
                 "中断了，会自动续上"
             },
@@ -180,12 +198,14 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
         let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"]});
         if alive {
             running.push(row)
+        } else if stopped {
+            held.push(row)
         } else {
             interrupted.push(row)
         }
     }
     global.say(
-        json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"running":running,"interrupted":interrupted,"alarms":[],"held":[]}),
+        json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"running":running,"stopped":held,"interrupted":interrupted,"alarms":[],"held":[]}),
         text,
     );
     Ok(())

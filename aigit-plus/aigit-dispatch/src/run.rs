@@ -5,34 +5,123 @@ use aigit_plugin_kit::{
     Error, Result, aigit, center, err,
     fsutil::{self, FileLock},
     git::Git,
+    now,
+    platform::{self, ProcessGroupChild},
 };
 use serde_json::Value;
-use std::{env, ffi::OsString, fs, path::Path, process::Stdio, thread, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 /// 没正常退出时，隔这么多秒再接着做。没落地的马上接着做，也算一次。
 const RETRY: &str = "10,60,300";
+/// 叫停后给 agent 这么久自己退出，再强行结束。
+const GRACE: Duration = Duration::from_secs(3);
+const STOP_WAIT: Duration = Duration::from_secs(8);
+const POLL: Duration = Duration::from_millis(200);
 
 pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
     fs::create_dir_all(&files.0)?;
     let Some(running) = fsutil::try_lock_exclusive(&files.card(id))? else {
         return Ok(());
     };
-    let card = show(cwd, id)?;
-    if card["state"] != "queued" && card["state"] != "open" {
-        return Ok(());
+    // 先清掉上次叫停的标记再读卡：这之后叫停的，标记和卡上总能看到一个。
+    remove(&files.stop(id))?;
+    let mut card = show(cwd, id)?;
+    // 收场的同时可能有人叫继续，那时这边还占着锁，别人接不了，所以自己再看一眼。
+    while wanted(&card) {
+        let error = work(git, cwd, files, &running, &card).err();
+        if error
+            .as_ref()
+            .is_some_and(|e| e.is_code("busy") || e.is_code("stopped"))
+        {
+            // 另一张卡正在用原目录，保留就绪状态，等它收场或下次定时核对。叫停的也留着，等人叫继续。
+            return Ok(());
+        }
+        let mut args = vec!["card", "end", id, "--json"];
+        if let Some(error) = &error {
+            eprintln!("任务卡 {id}：{error}");
+            args.extend(["--error", &error.message]);
+        }
+        center::command_json(cwd, &args)?;
+        card = show(cwd, id)?;
     }
-    let error = work(git, cwd, files, &running, &card).err();
-    if error.as_ref().is_some_and(|e| e.is_code("busy")) {
-        // 另一张卡正在用原目录，保留就绪状态，等它收场或下次定时核对。
-        return Ok(());
-    }
-    let mut args = vec!["card", "end", id, "--json"];
-    if let Some(error) = &error {
-        eprintln!("任务卡 {id}：{error}");
-        args.extend(["--error", &error.message]);
-    }
-    center::command_json(cwd, &args)?;
     Ok(())
+}
+
+fn wanted(card: &Value) -> bool {
+    (card["state"] == "queued" || card["state"] == "open") && card["order"]["stopped"] != true
+}
+
+/// 停下正在做的一张卡，等它真的停了再返回。
+pub fn stop(files: &Files, id: &str) -> Result<()> {
+    fs::write(files.stop(id), "")?;
+    if gone(files, id)? {
+        return Ok(());
+    }
+    // 派工进程可能先没了，剩下 agent 自己在跑。
+    #[cfg(unix)]
+    if let Ok(text) = fs::read_to_string(files.group(id))
+        && let Some((group, started)) = text.split_once(' ')
+        && let (Ok(group), Ok(started)) = (group.parse(), started.parse())
+    {
+        platform::finish_orphan_group(group, started, GRACE)?;
+        if gone(files, id)? {
+            return Ok(());
+        }
+    }
+    err(
+        "still_running",
+        format!("任务卡 {id} 已经叫停，还没停下来，它做完手上这一步就停"),
+    )
+}
+
+fn gone(files: &Files, id: &str) -> Result<bool> {
+    let start = Instant::now();
+    while files.running(id)? {
+        if start.elapsed() > STOP_WAIT {
+            return Ok(false);
+        }
+        thread::sleep(POLL);
+    }
+    Ok(true)
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn check_stop(files: &Files, id: &str) -> Result<()> {
+    if files.stop(id).exists() {
+        return err("stopped", "被叫停了");
+    }
+    Ok(())
+}
+
+/// 等 agent 退出。叫停了就把它和它起的程序一起结束。
+fn wait(files: &Files, id: &str, mut agent: ProcessGroupChild) -> Result<ExitStatus> {
+    fs::write(files.group(id), format!("{} {}", agent.id(), now()))?;
+    loop {
+        if let Some(status) = agent.try_wait()? {
+            remove(&files.group(id))?;
+            return Ok(status);
+        }
+        if let Err(stopped) = check_stop(files, id) {
+            agent.finish(GRACE)?;
+            remove(&files.group(id))?;
+            return Err(stopped);
+        }
+        thread::sleep(POLL);
+    }
 }
 
 fn show(cwd: &Path, id: &str) -> Result<Value> {
@@ -47,7 +136,11 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
     let slot = if card["state"] == "open" {
         let slot = slot::hold(files, text(card, "dir"))?;
         why = if card["result"].is_null() {
-            Some("上一轮没做完就断了，可能是电脑重启或程序被关掉".into())
+            Some(match (&card["order"], card["order"]["say"].as_str()) {
+                (Value::Null, _) => "上一轮没做完就断了，可能是电脑重启或程序被关掉".into(),
+                (_, None) => "上一轮停下了，现在继续".into(),
+                (_, Some(say)) => format!("上一轮停下了，现在继续。发卡的补充：{say}"),
+            })
         } else {
             slot::unlanded(&slot.dir)?
         };
@@ -91,7 +184,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         if let Some(session) = &session {
             agent.args(["--resume", session]);
         }
-        let status = agent.status()?;
+        let status = wait(files, id, ProcessGroupChild::spawn(&mut agent)?)?;
         let reason = if status.success() {
             let Some(reason) = slot::unlanded(&slot.dir)? else {
                 return Ok(());
@@ -100,8 +193,8 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         } else {
             format!("{} {status}：{}", text(card, "to"), last_line(&log))
         };
-        if show(cwd, id)?["state"] != "open" {
-            return Ok(());
+        if !wanted(&show(cwd, id)?) {
+            return err("stopped", "被叫停了");
         }
         // 连会话都没有，多半是程序或模型写错了，再试也一样。
         let known = status.success() || self::session(cwd, id)?.is_some();
@@ -114,7 +207,11 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
                 .trim()
                 .parse()
                 .map_err(|_| Error::new("config", "aigit-dispatch.retry 要是逗号隔开的秒数"))?;
-            thread::sleep(Duration::from_secs(pause));
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(pause) {
+                check_stop(files, id)?;
+                thread::sleep(POLL);
+            }
         }
         why = Some(reason);
     }
@@ -208,6 +305,9 @@ fn prompt(card: &Value) -> String {
         if !items.is_empty() {
             text.push_str(&format!("{title}：\n- {}\n", items.join("\n- ")));
         }
+    }
+    if let Some(say) = card["order"]["say"].as_str() {
+        text.push_str(&format!("后来补充：{say}\n"));
     }
     if let Some(from) = card["follows"].as_str() {
         text.push_str(&format!(

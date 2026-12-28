@@ -33,6 +33,19 @@ const PLANS = {
       },
     };
   },
+  "card-stop": (ds) => ({
+    title: "停下这张卡",
+    body: `<p>停下「${esc(ds.goal)}」。正在做的 agent 会被结束，改动和会话都留着，之后可以继续（<code>aigit card stop ${esc(short(ds.card))}</code>）。</p>`,
+    ok: "停下",
+    req: () => ({ op: "card-stop", card: ds.card }),
+  }),
+  "card-continue": (ds) => ({
+    title: "继续这张卡",
+    body: `<p>「${esc(ds.goal)}」在原来的会话里接着做（<code>aigit card continue ${esc(short(ds.card))}</code>）。</p>
+      <p><label>补充告诉它的话（可不填）<textarea id="card-say" rows="3"></textarea></label></p>`,
+    ok: "继续",
+    req: () => ({ op: "card-continue", card: ds.card, say: $("card-say").value }),
+  }),
   land: (ds) => ({
     title: "落地这个改动",
     body: `<p>把改动 <b>${esc(ds.title || short(ds.change))}</b> <span class="mono muted">${esc(short(ds.change))}</span>

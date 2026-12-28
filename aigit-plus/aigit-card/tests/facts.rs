@@ -305,6 +305,30 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     sync(&b);
     sync(&a);
     assert_eq!(state()["state"], "open");
+    // 发卡的这边叫停、叫继续，那边照办。
+    let relay = |args: &[&str]| {
+        a.aigit(&a.repo, &[&["card"][..], args].concat());
+        sync(&a);
+        sync(&b);
+        sync(&b);
+        sync(&a);
+        (
+            state(),
+            b.aigit(&b.repo, &["card", "show", there])["card"].clone(),
+        )
+    };
+    let (here, over) = relay(&["stop", id]);
+    assert_eq!(here["order"], over["order"], "{over}");
+    assert_eq!(
+        (&over["state"], &over["order"]["stopped"]),
+        (&json!("open"), &json!(true))
+    );
+    let (here, over) = relay(&["continue", id, "--say", "换个做法"]);
+    assert_eq!(over["order"]["say"], "换个做法", "{over}");
+    assert_eq!(
+        (&here["state"], &here["order"]["stopped"]),
+        (&json!("open"), &json!(false))
+    );
     // 写了结果还不算完，派工插件看到改动落了地才收场。
     let wrote = b.aigit(&b.repo, &["card", "done", there, "--result", "那边做完"]);
     assert_eq!(wrote["card"]["state"], "open", "{wrote}");
@@ -314,4 +338,16 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     sync(&a);
     assert_eq!(state()["state"], "done");
     assert_eq!(state()["result"], "那边做完");
+
+    // 还排着就放弃的，那边也不再做。
+    let sent = send("beta");
+    let id = sent.json["card"]["id"].as_str().unwrap();
+    sync(&a);
+    sync(&b);
+    a.aigit(&a.repo, &["card", "drop", id]);
+    sync(&a);
+    sync(&b);
+    let rows = list(&b);
+    let taken = rows.as_array().unwrap().iter().find(|c| c["follows"] == id);
+    assert_eq!(taken.unwrap()["state"], "dropped", "{rows}");
 }

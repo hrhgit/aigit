@@ -33,7 +33,7 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             history.collect(git, work, &mut cards)?;
             let result = publish(git, &cards, &history)?;
             drop(lock);
-            assign::notify(git, work, &cards)?;
+            assign::notify(git, work, &cards, &[])?;
             result
         }
         "receive" => {
@@ -84,8 +84,8 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
                 .as_array_mut()
                 .unwrap()
                 .truncate(100);
-            // 要在别的机器上开工的卡，那边照它写提示，不能截断。
-            if !(card.queued() && card.plan.on.is_some()) {
+            // 要在别的机器上做的卡，那边照它写提示，不能截断。
+            if card.ended() || card.plan.on.is_none() {
                 limit(&mut row);
             }
             row

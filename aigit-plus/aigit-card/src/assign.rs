@@ -148,7 +148,7 @@ fn ready(cards: &Cards) -> Vec<&str> {
     cards
         .items
         .iter()
-        .filter(|c| c.machine.is_none() && c.plan.to.is_some() && c.plan.on.is_none())
+        .filter(|c| c.here() && !c.stopped())
         .filter(|c| c.open() || c.queued() && c.plan.after.iter().all(done))
         .map(|c| c.id.as_str())
         .collect()
@@ -200,12 +200,13 @@ pub fn follow_up(
         id
     };
     drop(lock);
-    notify_ready(git, work, &cards)?;
+    notify_ready(git, work, &cards, &[])?;
     Ok(json!({"ok":true,"card":id}))
 }
 
-/// 有该做的卡就告诉登记的插件。每次给出全部，重复的由对方去掉。
-pub fn notify(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
+/// 把该做的和该停的告诉登记的插件。每次给出全部，已经在做、已经停下的由对方跳过。
+/// `dropped` 是刚放弃的，还在做的话也要停。
+pub fn notify(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Result<Vec<Value>> {
     for card in cards
         .items
         .iter()
@@ -215,15 +216,17 @@ pub fn notify(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
             eprintln!("任务卡 {} 的结果待重试：{error}", card.id);
         }
     }
-    notify_ready(git, work, cards)
+    notify_ready(git, work, cards, dropped)
 }
 
-fn notify_ready(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
+fn notify_ready(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Result<Vec<Value>> {
     let ids = ready(cards);
-    if ids.is_empty() {
+    let stopped = cards.items.iter().filter(|c| c.here() && c.stopped());
+    let stop: Vec<_> = stopped.map(|c| &c.id).chain(dropped).collect();
+    if ids.is_empty() && stop.is_empty() {
         return Ok(vec![]);
     }
-    let input = json!({"protocol":1,"cards":ids}).to_string();
+    let input = json!({"protocol":1,"cards":ids,"stop":stop}).to_string();
     let mut told = vec![];
     for name in listeners(git)? {
         let out = aigit::run(
@@ -249,11 +252,44 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
     let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
+    let dropped = obey(root, &mut cards, me)?;
     adopt(git, root, &mut cards, me)?;
     follow(root, &mut cards)?;
     drop(lock);
-    notify(git, work, &cards)?;
+    notify(git, work, &cards, &dropped)?;
     Ok(())
+}
+
+/// 发卡的机器叫停、叫继续或放弃了，接手的这张照办。返回放弃的。
+fn obey(root: &Path, cards: &mut Cards, me: &str) -> Result<Vec<String>> {
+    let mut dropped = vec![];
+    for i in 0..cards.items.len() {
+        let card = &cards.items[i];
+        if card.machine.is_some() {
+            continue;
+        }
+        let Some(there) = cards.items.iter().find(|c| {
+            c.machine.is_some()
+                && c.plan.on.as_deref() == Some(me)
+                && card.plan.follows.as_ref() == Some(&c.id)
+        }) else {
+            continue;
+        };
+        let drop = there.state == "dropped" && !card.ended();
+        let newer = there.ordered_at() > card.ordered_at();
+        let (order, result) = (there.order.clone(), there.result.clone());
+        let card = &mut cards.items[i];
+        if drop {
+            card.finish("dropped", result, vec![]);
+            dropped.push(card.id.clone());
+        } else if let Some(order) = order.filter(|_| newer) {
+            card.obey(order);
+        } else {
+            continue;
+        }
+        card.save(root)?;
+    }
+    Ok(dropped)
 }
 
 /// 每张卡只由一台机器写，所以接手的一方开一张接着它的新卡。
@@ -263,18 +299,20 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
         let taken = |c: &Card| c.machine.is_none() && c.plan.follows.as_ref() == Some(&card.id);
         if card.machine.is_some()
             && card.queued()
+            && !card.stopped()
             && card.plan.on.as_deref() == Some(me)
             && !cards.items.iter().any(taken)
         {
             let mut plan = card.plan.clone();
             plan.on = None;
             plan.follows = Some(card.id.clone());
-            plans.push((plan, card.by.clone()));
+            plans.push((plan, card.by.clone(), card.order.clone()));
         }
     }
-    for (plan, by) in plans {
+    for (plan, by, order) in plans {
         let main = git.ok(&["rev-parse", git::MAIN_REF])?;
-        let card = Card::queue(cards.id()?, plan, by, main);
+        let mut card = Card::queue(cards.id()?, plan, by, main);
+        card.order = order;
         card.save(root)?;
         cards.items.push(card);
     }
@@ -284,7 +322,7 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
 fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
     for i in 0..cards.items.len() {
         let card = &cards.items[i];
-        if card.machine.is_some() || card.ended() || card.plan.on.is_none() {
+        if card.machine.is_some() || card.plan.on.is_none() {
             continue;
         }
         let Some(there) = cards.items.iter().find(|c| {
@@ -294,18 +332,26 @@ fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
         }) else {
             continue;
         };
-        if there.state == card.state {
+        // 那边还没看到这边最后说的，它的状态是旧的。那边自己叫停或叫继续的，这边跟上。
+        let newer = there.ordered_at() > card.ordered_at();
+        if there.ordered_at() < card.ordered_at()
+            || !newer && (card.ended() || there.state == card.state)
+        {
             continue;
         }
+        let order = there.order.clone();
         let (state, start, end) = (there.state.clone(), there.start, there.end);
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
         let card = &mut cards.items[i];
+        card.order = order;
         card.state = state;
         card.start = start;
         card.end = end;
         card.result = result;
         card.lessons = lessons;
         card.mark_report();
+        // 这边叫停的，那边照办了不用再说一遍。
+        card.report_pending &= newer || card.ended();
         card.save(root)?;
     }
     Ok(())
@@ -327,9 +373,13 @@ fn report(git: &Git, work: &Path, cards: &Cards, card: &Card) -> Result<()> {
 }
 
 fn send_result(work: &Path, cards: &Cards, card: &Card) -> Result<()> {
-    let outcome = match card.state.as_str() {
-        "done" => "做完了",
-        "failed" => "没做成",
+    let again = format!("。要接着做用 `aigit card continue {}`", card.id);
+    let follows = format!("。要接着改就发一张带 `--follows {}` 的新卡", card.id);
+    let (outcome, next) = match card.state.as_str() {
+        "done" => ("做完了", follows),
+        "failed" => ("没做成", again),
+        "dropped" => ("被放弃了", String::new()),
+        _ if card.stopped() => ("被停下了", again),
         _ => return Ok(()),
     };
     let (Some((_, session)), Some(dir)) = (
@@ -363,7 +413,7 @@ fn send_result(work: &Path, cards: &Cards, card: &Card) -> Result<()> {
         .take(1000)
         .collect();
     let text = format!(
-        "你派出去的任务卡 {id}（{goal}）{outcome}：{result}\n先核对再用：`aigit card show {id}` 看改动和落地提交，加 `--recent` 看它最后怎么做的。要接着改就发一张带 `--follows {id}` 的新卡。",
+        "你派出去的任务卡 {id}（{goal}）{outcome}：{result}\n先核对再用：`aigit card show {id}` 看改动和落地提交，加 `--recent` 看它最后怎么做的{next}。",
         id = card.id,
         goal = card.plan.headline().unwrap_or_default(),
     );

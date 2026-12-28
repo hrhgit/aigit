@@ -77,6 +77,15 @@ impl Plan {
     }
 }
 
+/// 叫停或叫继续。发卡和干活在两台机器上时各有一张卡，都照晚的那条来。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Order {
+    pub at: i64,
+    pub stopped: bool,
+    /// 继续时补充的话。
+    pub say: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Card {
     pub format: u32,
@@ -104,6 +113,8 @@ pub struct Card {
     /// 来自外部的后续消息，按消息号去重，沿用原会话和工作目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Order>,
     #[serde(skip)]
     pub auto: bool,
     #[serde(skip)]
@@ -151,6 +162,7 @@ impl Card {
             published: None,
             log: None,
             message: None,
+            order: None,
             auto: false,
             actual: vec![],
             pending: vec![],
@@ -177,9 +189,43 @@ impl Card {
     pub fn ended(&self) -> bool {
         !self.open() && !self.queued()
     }
+    /// 停着的卡还没做完，工作目录给它留着。
+    pub fn stopped(&self) -> bool {
+        !self.ended() && self.order.as_ref().is_some_and(|o| o.stopped)
+    }
+    pub fn ordered_at(&self) -> i64 {
+        self.order.as_ref().map_or(0, |o| o.at)
+    }
+    pub fn order(&mut self, stopped: bool, say: Option<String>) {
+        // 两台机器的钟不一样，后一条总要比看到的那条晚。
+        let at = now().max(self.ordered_at() + 1);
+        self.obey(Order { at, stopped, say });
+    }
+    pub fn obey(&mut self, order: Order) {
+        if !order.stopped {
+            if self.state == "failed" {
+                let state = if self.dir.is_empty() {
+                    "queued"
+                } else {
+                    "open"
+                };
+                self.state = state.into();
+                self.end = None;
+                self.result = None;
+            } else if order.say.is_some() {
+                self.result = None;
+            }
+        }
+        self.order = Some(order);
+        self.mark_report();
+    }
     /// 正在别的机器上做，那边另有一张接着它的卡。
     pub fn away(&self) -> bool {
         self.open() && self.plan.on.is_some()
+    }
+    /// 派给本机的 agent 做的。
+    pub fn here(&self) -> bool {
+        self.machine.is_none() && self.plan.to.is_some() && self.plan.on.is_none()
     }
     pub fn fresh(&self) -> bool {
         self.open() && self.last >= now() - 86400
@@ -202,7 +248,8 @@ impl Card {
         }
     }
     pub fn mark_report(&mut self) {
-        self.report_pending = matches!(self.state.as_str(), "done" | "failed")
+        self.report_pending = (self.stopped()
+            || matches!(self.state.as_str(), "done" | "failed" | "dropped"))
             && self.by_dir.is_some()
             && self.by.as_deref().is_some_and(|by| by.contains('/'));
     }

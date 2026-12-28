@@ -58,6 +58,17 @@ enum Action {
         #[arg(long)]
         result: Option<String>,
     },
+    /// 停下派出去的卡，在做的 agent 会被结束。改动和会话都留着
+    Stop {
+        id: String,
+    },
+    /// 让停着的或没做成的卡在原来的会话里接着做
+    Continue {
+        id: String,
+        /// 补充告诉它的话
+        #[arg(long)]
+        say: Option<String>,
+    },
     Ls {
         #[arg(long)]
         all: bool,
@@ -138,7 +149,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
     if matches!(action, Action::Resume) {
         let mut cards = Cards::load(&root)?;
         facts::load(&root, &mut cards)?;
-        let told = assign::notify(&git, &global.start()?, &cards)?;
+        let told = assign::notify(&git, &global.start()?, &cards, &[])?;
         if told.iter().any(|v| v["ok"] != true) {
             return err("dispatch", format!("派工失败：{}", json!(told)));
         }
@@ -164,6 +175,8 @@ fn run(global: &Global, action: Action) -> Result<()> {
             | Action::Edit { .. }
             | Action::Done { .. }
             | Action::Drop { .. }
+            | Action::Stop { .. }
+            | Action::Continue { .. }
             | Action::Start { .. }
             | Action::End { .. }
     );
@@ -192,6 +205,8 @@ fn run(global: &Global, action: Action) -> Result<()> {
     let created = matches!(action, Action::New { .. });
     if writing {
         let ending = matches!(action, Action::End { .. });
+        let stopping = matches!(action, Action::Stop { .. });
+        let dropping = matches!(action, Action::Drop { .. });
         let index = write(&git, &root, &mut cards, action, agent, &work)?;
         if ending {
             let card = &mut cards.items[index];
@@ -209,9 +224,9 @@ fn run(global: &Global, action: Action) -> Result<()> {
             eprintln!("更新任务卡事实失败：{error}");
         }
         drop(lock);
-        answer["told"] = json!(assign::notify(&git, &work, &cards)?);
+        let dropped = dropping.then(|| cards.items[index].id.clone());
+        let told = assign::notify(&git, &work, &cards, dropped.as_slice())?;
         let card = &cards.items[index];
-
         lines.push(format!(
             "{} {} {}",
             card.id,
@@ -219,6 +234,13 @@ fn run(global: &Global, action: Action) -> Result<()> {
             card.plan.headline().unwrap_or_default()
         ));
         answer["card"] = history.detail(card);
+        if (stopping || dropping)
+            && let Some(note) = told.iter().find_map(|t| t["message"].as_str())
+        {
+            answer["note"] = json!(note);
+            lines.push(note.into());
+        }
+        answer["told"] = json!(told);
         if let Some(note) = vetted {
             answer["note"] = json!(note);
             lines.push(note);
@@ -251,9 +273,10 @@ fn run(global: &Global, action: Action) -> Result<()> {
                 let mut list = Vec::new();
                 for card in cards.items.iter().filter(|c| all || !c.ended()) {
                     lines.push(format!(
-                        "{} {} {} {}{}{}",
+                        "{} {}{} {} {}{}{}",
                         card.id,
                         card.state,
+                        if card.stopped() { " 停着" } else { "" },
                         card.agent
                             .as_deref()
                             .or(card.plan.to.as_deref())
@@ -331,7 +354,10 @@ fn write(
                 Action::Edit { id, .. } | Action::Done { id, .. } | Action::Drop { id, .. } => {
                     id.as_ref()
                 }
-                Action::Start { id, .. } | Action::End { id, .. } => Some(id),
+                Action::Stop { id }
+                | Action::Continue { id, .. }
+                | Action::Start { id, .. }
+                | Action::End { id, .. } => Some(id),
                 _ => unreachable!(),
             };
             let index = match id {
@@ -347,7 +373,25 @@ fn write(
             let card = &cards.items[index];
             match &action {
                 Action::Start { .. } | Action::End { .. } => {}
+                Action::Stop { .. } | Action::Continue { .. } if card.plan.to.is_none() => {
+                    return err("not_dispatched", "这张卡不是派出去的，没有程序可停");
+                }
+                Action::Continue { .. } if card.state == "failed" => {}
+                Action::Continue { .. } if card.ended() => {
+                    return err(
+                        "closed",
+                        "任务卡已经结束，要接着改就发一张带 --follows 的新卡",
+                    );
+                }
+                Action::Continue { .. } if !card.stopped() => {
+                    return err(
+                        "not_stopped",
+                        "任务卡没有停着，要改方向先用 aigit card stop",
+                    );
+                }
+                Action::Continue { .. } => {}
                 _ if card.ended() => return err("closed", "任务卡已经结束"),
+                Action::Stop { .. } | Action::Drop { .. } => {}
                 _ if card.away() => {
                     return err("remote", "任务卡正在别的机器上做，只能在那边修改");
                 }
@@ -380,7 +424,20 @@ fn write(
                         card.finish("done", Some(result), lesson)
                     }
                 }
-                Action::Drop { result, .. } => cards.items[index].finish("dropped", result, vec![]),
+                Action::Drop { result, .. } => {
+                    let card = &mut cards.items[index];
+                    card.finish("dropped", result, vec![]);
+                    card.report_pending &= agent != card.by;
+                }
+                Action::Stop { .. } => {
+                    let card = &mut cards.items[index];
+                    if !card.stopped() {
+                        card.order(true, None);
+                        // 自己叫停的不用再告诉自己。
+                        card.report_pending &= agent != card.by;
+                    }
+                }
+                Action::Continue { say, .. } => cards.items[index].order(false, say),
                 Action::Start { at, log, .. } => {
                     assign::start(git, &mut cards.items[index], &at, log)?
                 }
@@ -532,6 +589,6 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
         "要改文件的话，动手前先写一张任务卡：`aigit card new --goal …`。只是问答不用写。".into()
     };
     println!("{}", json!({"ok":true,"protocol":1,"text":text}));
-    assign::notify(git, work, &cards)?;
+    assign::notify(git, work, &cards, &[])?;
     Ok(())
 }
