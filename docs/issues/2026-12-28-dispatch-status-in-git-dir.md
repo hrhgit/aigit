@@ -14,4 +14,6 @@ seen: 2026-12-28 windows-wsl 27e485a8
 
 **已知原因：** `status` 和 `slot.rs` 都调用 `aigit card ls`。后台在公共 Git 目录运行 `aigit card _tick`，派工进程沿用这个目录。`aigit-card` 原先要求 `ls`、`show`、`start`、`end` 都在工作目录里运行，派工进程读卡时就报 `not_a_worktree`。
 
-**处理：** aigit-card 只在新开卡、请求开头和省略卡号的修改时要求工作目录。公共 Git 目录中可以查卡和按卡号操作，不推断当前会话。已验证后台能开工、续跑和查询派工状态。
+**处理：** aigit-card 只在新开卡、请求开头和省略卡号的修改时要求工作目录。公共 Git 目录中可以查卡和按卡号操作，不推断当前会话。
+
+**验证：** 在临时仓库中杀掉派工进程，等 agent 退出后从公共 Git 目录运行 `aigit card _tick`。修复前卡一直开着，修复后原会话在原目录续跑到 `done`。同一入口也能启动排队的卡，`aigit dispatch status --json` 返回 `ok: true`。
