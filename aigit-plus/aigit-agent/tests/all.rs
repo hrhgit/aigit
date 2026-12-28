@@ -27,12 +27,12 @@ mod claude_e2e;
 mod claude_wake;
 #[cfg(unix)]
 mod claude_wsl;
-mod compiler_hint;
 mod codex_e2e;
 mod codex_events;
 mod codex_reply;
 mod codex_tools;
 mod codex_wake;
+mod compiler_hint;
 mod config_cache;
 mod core_anywhere;
 mod core_caught_lines;

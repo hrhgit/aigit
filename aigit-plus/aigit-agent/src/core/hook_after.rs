@@ -87,7 +87,7 @@ pub(super) fn after_tool(
     locked: &mut Locked,
     at: u64,
     main_warnings: &[String],
-) -> Result<delivery::access::Context, String> {
+) -> Result<(delivery::access::Context, Option<landing::CompilerHint>), String> {
     let Some(tool) = call.event.tool.as_ref() else {
         return Ok(Default::default());
     };
@@ -144,7 +144,7 @@ pub(super) fn after_tool(
     let observed_head = head
         .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
         .or_else(|| fast_head.clone());
-    let commit_boundary = landing::after_tool(
+    let (commit_boundary, compiler_hint) = landing::after_tool(
         call,
         locked,
         &actor,
@@ -192,7 +192,7 @@ pub(super) fn after_tool(
         &step.files,
     );
 
-    Ok(reply)
+    Ok((reply, compiler_hint))
 }
 
 /// Fetch `Snapshot` for a read-only tool when events marked the directory or HEAD

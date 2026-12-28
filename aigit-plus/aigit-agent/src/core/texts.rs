@@ -45,6 +45,8 @@ pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目�
 pub const CHECK_FAILED_NO_AUTO_LAND: &str =
     "最近一次检查失败，这一版先不自动落，提交或检查通过后落";
 
+pub const COMPILER_HINT: &str = "不是你改出来的，主干检查会处理。";
+
 pub const REVIEW_RELEASED_UNVERIFIED: &str =
     "这个错不是你的，不用处理。改动照常落地，主干修好后会补测。";
 

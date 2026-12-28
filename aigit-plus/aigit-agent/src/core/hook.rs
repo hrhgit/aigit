@@ -30,6 +30,7 @@ pub struct Call<'a> {
     /// The host's records just closed the directory's last open task.
     pub freed: bool,
     pub diagnostics: &'a [aigit_plugin_kit::diagnostics::Diagnostic],
+    pub failed_cargo_packages: &'a [String],
     pub place: Place,
     pub aigit: Client,
 }
@@ -67,6 +68,7 @@ pub(super) fn decide_with(
         before_model: input.before_model,
         freed: false,
         diagnostics: &input.diagnostics,
+        failed_cargo_packages: &input.failed_cargo_packages,
         aigit: Client::new(&place.root),
         place,
     };
@@ -189,6 +191,7 @@ fn decide_visitor(
 
 fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {
     let mut context = None;
+    let mut compiler_hint = None;
     let reply = match &call.event.moment {
         Moment::SessionStart => match session::on_start(call, &mut locked) {
             Ok(reply) => reply,
@@ -200,7 +203,10 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
         Moment::TurnStart | Moment::BeforeModel | Moment::AfterTool => {
             let result = if call.event.moment == Moment::AfterTool {
-                after_tool(call, &mut locked, at, main_warnings)
+                after_tool(call, &mut locked, at, main_warnings).map(|(context, hint)| {
+                    compiler_hint = hint;
+                    context
+                })
             } else {
                 due(call, &mut locked, at)
             };
@@ -235,7 +241,12 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         eprintln!("aigit-agent: {e}");
     }
     drop(locked);
-    context.map_or(reply, |context| context.reply(&call.place))
+    context.map_or(reply, |mut context| {
+        if let Some(hint) = compiler_hint.and_then(|hint| hint.note(call)) {
+            context.add_note(hint);
+        }
+        context.reply(&call.place)
+    })
 }
 
 /// Record the HEAD observed by `agent` at an admitted hook (read directly from

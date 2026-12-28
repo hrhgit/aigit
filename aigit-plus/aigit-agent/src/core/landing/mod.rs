@@ -4,6 +4,8 @@
 //! notes. External callers in `core/` report observed hook/session/change facts
 //! and read status projections without touching `LandingTrack` fields directly.
 
+mod cargo_graph;
+mod compiler_hint;
 mod decide;
 mod inherited;
 mod local;
@@ -17,6 +19,7 @@ use super::snapshot::LandingView;
 use super::state::DirState;
 use serde_json::Value;
 
+pub(in crate::core) use compiler_hint::CompilerHint;
 pub(in crate::core) use decide::wait;
 pub(in crate::core) use inherited::{review_pending, wake_review};
 pub(in crate::core) use outcome::{

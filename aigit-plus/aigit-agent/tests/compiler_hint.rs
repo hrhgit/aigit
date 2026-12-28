@@ -27,7 +27,11 @@ fn workspace() -> Scene {
     for (name, deps, code) in [
         ("app", "[dependencies]\nbridge.workspace = true\n", BROKEN),
         ("peer", "", BROKEN),
-        ("bridge", "[dependencies]\nleaf = { path = '../leaf' }\n", GOOD),
+        (
+            "bridge",
+            "[dependencies]\nleaf = { path = '../leaf' }\n",
+            GOOD,
+        ),
         ("leaf", "", GOOD),
         ("other", "", GOOD),
     ] {
@@ -61,7 +65,10 @@ fn fail(scene: &Scene, target: &[&str], expected_packages: &[&str]) -> String {
         .filter(|item| item["reason"] == "compiler-message" && item["message"]["level"] == "error")
         .map(|item| item["target"]["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(packages, expected_packages.iter().map(|p| (*p).into()).collect());
+    assert_eq!(
+        packages,
+        expected_packages.iter().map(|p| (*p).into()).collect()
+    );
     let mut post = base(&scene.dir("a"), "a", "PostToolUseFailure");
     post["tool_name"] = json!("Bash");
     post["tool_use_id"] = json!("check");
@@ -89,7 +96,12 @@ fn changed_build_configuration_prevents_hint() {
     scene.edit("a", "a", "other/src/lib.rs", "pub fn unrelated() {}\n");
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(reply.contains(HINT), "{reply}");
-    scene.edit("a", "a", ".cargo/config.toml", "[build]\nrustflags = ['-g']\n");
+    scene.edit(
+        "a",
+        "a",
+        ".cargo/config.toml",
+        "[build]\nrustflags = ['-g']\n",
+    );
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(!reply.contains(HINT), "{reply}");
     std::fs::remove_file(scene.dir("a").join(".cargo/config.toml")).unwrap();

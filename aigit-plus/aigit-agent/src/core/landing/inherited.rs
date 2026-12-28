@@ -89,7 +89,7 @@ pub(super) fn may_compare(command: &str) -> bool {
         || crate::core::check_cmd::is_local(command)
 }
 
-fn direct_command(command: &str) -> &str {
+pub(super) fn direct_command(command: &str) -> &str {
     let command = command.trim();
     command
         .strip_prefix("aigit test exec -- ")

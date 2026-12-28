@@ -218,6 +218,10 @@ pub(in crate::core) struct Context {
 }
 
 impl Context {
+    pub(in crate::core) fn add_note(&mut self, text: &str) {
+        self.message.add(false, false, text);
+    }
+
     pub(in crate::core) fn is_empty(&self) -> bool {
         self.message.is_empty()
     }

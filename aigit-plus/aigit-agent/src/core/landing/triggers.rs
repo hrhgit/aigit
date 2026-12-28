@@ -8,6 +8,7 @@
 //! the directory (`hold::has_open_task`) only commits land, and turn ends when the
 //! open tasks are the ending agent's own; a check that passed then lands when the last open task ends.
 
+use super::CompilerHint;
 use super::decide::{Ask, Landing, land_version, land_with_subject};
 use super::inherited::Failure;
 use super::outcome;
@@ -104,7 +105,8 @@ fn active_entry_for_current(snap: &Snapshot) -> Option<i64> {
 ///   last one (`freed`); a failing check clears `checked_version`;
 /// - Signal 5 (idle steps): lands current version once `idle_steps >= idleSteps`.
 ///
-/// Returns whether a clean commit boundary was handled on this tool call (W28).
+/// Returns whether a clean commit boundary was handled (W28) and any candidate
+/// for a same-tool compiler note.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::core) fn after_tool<'a>(
     call: &Call,
@@ -118,7 +120,7 @@ pub(in crate::core) fn after_tool<'a>(
     snap: &mut Option<Snapshot>,
     freed: bool,
     config: impl Fn() -> &'a Config,
-) -> bool {
+) -> (bool, Option<CompilerHint>) {
     let state = &mut locked.state;
     let tool_key = hold::tool_key(agent, tool.id.as_deref());
     let (start_ver, start_head) = if tool.background == Some(true) {
@@ -136,6 +138,19 @@ pub(in crate::core) fn after_tool<'a>(
             .is_some_and(check_cmd::is_public_check);
     let completed = completed_check(call, state, tool, &tool_key, step, || &config().checks);
     let check = completed.as_ref().map(|(run, _)| run);
+    let compiler_hint = completed.as_ref().and_then(|(run, unit)| {
+        if tool.ok != Some(false) || !run.failure_proven {
+            return None;
+        }
+        CompilerHint::capture(
+            call,
+            tool,
+            step,
+            unit.as_ref(),
+            start_ver.as_deref(),
+            start_head.as_deref(),
+        )
+    });
     let definition = state.landing.check_definitions.remove(&tool_key);
     let review = (|| {
         let (run, unit) = completed.as_ref()?;
@@ -184,7 +199,7 @@ pub(in crate::core) fn after_tool<'a>(
     check_due |= freed && state.landing.checked_version.is_some();
 
     if !allowed || blocked {
-        return false;
+        return (false, compiler_hint);
     }
 
     if let Some(subject) = commit_subject(
@@ -204,17 +219,20 @@ pub(in crate::core) fn after_tool<'a>(
         {
             state.landing.last_commit_head = Some(h.to_string());
         }
-        return settle_commit_boundary(call, state, land_snap, landing);
+        return (
+            settle_commit_boundary(call, state, land_snap, landing),
+            compiler_hint,
+        );
     }
 
     if check_due && land_checked_version(call, locked, snap) {
-        return false;
+        return (false, compiler_hint);
     }
 
     if !failed_check && !area {
         maybe_land_idle(call, locked, snap, config);
     }
-    false
+    (false, compiler_hint)
 }
 
 /// Update `check_failed` / `checked_version` / `idle_steps` from a completed
