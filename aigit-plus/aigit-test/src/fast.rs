@@ -8,9 +8,11 @@ use crate::{Result, notify, worker};
 use aigit_plugin_kit::diagnostics::{Check, Results, definition};
 use aigit_plugin_kit::fsutil::write_private_atomic;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod environment;
+mod review;
+pub use review::review;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
@@ -36,6 +38,8 @@ pub struct Observation {
     pub environment: String,
     pub timed_out: bool,
     pub check: Check,
+    #[serde(default)]
+    pub system: Option<aigit_plugin_kit::diagnostics::build::System>,
 }
 
 pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
@@ -147,6 +151,7 @@ fn observe(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<Obser
         definition: ctx.config.fingerprint.clone(),
         environment: ctx.fast_environment.clone().unwrap(),
         timed_out: outcome.timed_out,
+        system: outcome.system.map(|system| *system),
         check: Check {
             block: unit.key.clone(),
             command: unit.cmd.clone(),
@@ -158,6 +163,21 @@ fn observe(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<Obser
     fs::create_dir_all(dir)?;
     write_private_atomic(&path, &serde_json::to_vec(&result)?, false, false)?;
     Ok(result)
+}
+
+fn origin_path(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<PathBuf> {
+    let key = ctx.cache_key(unit, commit)?;
+    Ok(ctx
+        .repo
+        .state_dir
+        .join("origins")
+        .join(format!("{key}.json")))
+}
+
+fn save_origin(path: &Path, culprit: Option<&str>) -> Result<()> {
+    fs::create_dir_all(path.parent().expect("origin path has a directory"))?;
+    write_private_atomic(path, &serde_json::to_vec(&culprit)?, false, false)?;
+    Ok(())
 }
 
 pub fn run(repo: &Repo) -> Result<()> {
@@ -261,10 +281,13 @@ fn inspect(
                 }
             }
         }
-        if let Some(commit) = &check.culprit
-            && let Some(change) = trailers(&repo.commit_message(commit)?, "Aigit-Change").pop()
-        {
-            check.dir = notify::dir_of(repo, &change).ok();
+        if let Some(commit) = &check.culprit {
+            // Keep the proof for callers on this baseline even if main has
+            // already moved by the time publish_latest tries to publish.
+            save_origin(&origin_path(ctx, unit, main)?, Some(commit))?;
+            if let Some(change) = trailers(&repo.commit_message(commit)?, "Aigit-Change").pop() {
+                check.dir = notify::dir_of(repo, &change).ok();
+            }
         }
         next.checks.push(check);
     }

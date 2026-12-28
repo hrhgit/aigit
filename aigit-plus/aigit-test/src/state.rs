@@ -375,6 +375,7 @@ impl StateDb {
                     )
                 })?;
             let outcome = RunOutcome {
+                system: None,
                 attempt: cached.attempt.map(Arc::new),
                 diagnostics: cached.diagnostics,
                 passed: r.get::<_, i64>(0)? != 0,

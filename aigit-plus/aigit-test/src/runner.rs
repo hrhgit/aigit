@@ -21,6 +21,7 @@ const TAIL_MAX_CHARS: usize = 4000;
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub(crate) attempt: Option<Arc<Attempt>>,
+    pub(crate) system: Option<Box<aigit_plugin_kit::diagnostics::build::System>>,
     pub passed: bool,
     pub diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
     pub timed_out: bool,
@@ -39,6 +40,7 @@ pub struct RunOutcome {
 
 /// Per-invocation environment and timeout settings for `execute_command`.
 pub struct RunEnv<'a> {
+    pub(crate) command: Option<&'a str>,
     pub(crate) invocation: Option<Invocation<'a>>,
     pub commit: &'a str,
     pub block_name: &'a str,
@@ -70,6 +72,17 @@ pub fn execute_command(
             (Some(record), file)
         }
         None => (None, tempfile::tempfile()?),
+    };
+    let system = if env.fast {
+        env.command
+            .filter(|command| command.starts_with("cargo "))
+            .map(|command| {
+                Box::new(aigit_plugin_kit::diagnostics::build::system(
+                    test_dir, env.vars, command,
+                ))
+            })
+    } else {
+        None
     };
     let mut cmd = platform::prepare(cmd)?;
     cmd.current_dir(test_dir)
@@ -147,6 +160,7 @@ pub fn execute_command(
         };
         return Ok(RunOutcome {
             attempt: attempt.map(Arc::new),
+            system,
             passed: false,
             diagnostics,
             timed_out: true,
@@ -160,6 +174,7 @@ pub fn execute_command(
     };
     Ok(RunOutcome {
         attempt: attempt.map(Arc::new),
+        system,
         passed: status.success(),
         diagnostics,
         timed_out: false,

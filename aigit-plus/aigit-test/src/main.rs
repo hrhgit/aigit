@@ -100,6 +100,8 @@ enum Cmd {
         #[arg(long)]
         block: String,
     },
+    #[command(name = "_review", hide = true)]
+    Review,
     /// 列出可以设置的项（供 `aigit settings` 调用）
     Settings,
     /// 由 aigit 调用：收到事件后唤醒后台测试进程并马上退出
@@ -281,6 +283,11 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             };
             let text = format!("{} {} {state}", short_id(&result.main), result.check.block);
             (serde_json::to_string(&result)?, text, 0)
+        }
+        Cmd::Review => {
+            let request = serde_json::from_reader(std::io::stdin().lock())?;
+            let result = aigit_test::fast::review(&discover()?, &request)?;
+            (serde_json::to_string(&result)?, String::new(), 0)
         }
         Cmd::Tick => return worker::tick(&discover()?).map(|()| 0),
         Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),

@@ -183,11 +183,8 @@ fn land(
         .pending
         .as_ref()
         .is_some_and(|p| p.change == change && p.version == version && p.commit);
-    if !ask.past_failed_check() && !pending_commit {
-        super::inherited::recheck(state, place, snap);
-        if state.landing.has_failed_checks() {
-            return skip_if_unneeded(state, place, snap, version).unwrap_or(Landing::CheckFailed);
-        }
+    if !ask.past_failed_check() && !pending_commit && state.landing.has_failed_checks() {
+        return skip_if_unneeded(state, place, snap, version).unwrap_or(Landing::CheckFailed);
     }
     if conflict::blocked(state) {
         return Landing::Blocked;

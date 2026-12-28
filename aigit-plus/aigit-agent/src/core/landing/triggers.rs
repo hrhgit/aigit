@@ -129,32 +129,33 @@ pub(in crate::core) fn after_tool<'a>(
             state.landing.take_tool_head(&tool_key),
         )
     };
-    let allowed = may_land(actor, call.event);
-    let mut check = completed_check(call, state, tool, &tool_key, step, || &config().checks);
-    let mut review = None;
-    if tool.ok == Some(false)
-        && let Some(run) = check.as_mut()
-        && run.failure_proven
-        && let Some(current) = step.snapshot.as_ref().or(snap.as_ref())
-        && current.version.as_deref() == start_ver.as_deref()
-        && start_ver.is_some()
-        && let Some(failure) = Failure::capture(call, tool, current, run)
-    {
-        if let Some(text) = failure.explanation(&call.place) {
-            run.failure_proven = false;
-            state
-                .queue_unattached_note(crate::core::delivery::note::recipient_of(call.event), text);
-        } else {
-            review = Some(failure);
+    let allowed = may_land(actor, call.event)
+        && !tool
+            .command
+            .as_deref()
+            .is_some_and(check_cmd::is_public_check);
+    let completed = completed_check(call, state, tool, &tool_key, step, || &config().checks);
+    let check = completed.as_ref().map(|(run, _)| run);
+    let definition = state.landing.check_definitions.remove(&tool_key);
+    let review = (|| {
+        let (run, unit) = completed.as_ref()?;
+        let current = step.snapshot.as_ref().or(snap.as_ref())?;
+        if tool.ok != Some(false)
+            || !run.failure_proven
+            || start_ver.is_none()
+            || current.version != start_ver
+        {
+            return None;
         }
-    }
+        Failure::capture(call, tool, current, unit.as_ref(), definition?)
+    })();
     let failed_check = update_check_outcome(
         state,
         tool,
         step,
         snap.as_ref(),
         start_ver.as_deref(),
-        check.as_ref(),
+        check,
         review.as_ref(),
     );
 
@@ -173,8 +174,7 @@ pub(in crate::core) fn after_tool<'a>(
 
     let mut check_due = false;
     if !failed_check && let Some(cur_snap) = step.snapshot.as_ref().filter(|_| !blocked) {
-        if allowed && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), check.as_ref())
-        {
+        if allowed && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), check) {
             state.landing.checked_version = cur_snap.version.clone();
             check_due = cur_snap.version.is_some();
         } else if step.touched || !step.files.is_empty() {
@@ -252,6 +252,9 @@ fn update_check_outcome(
                     .map(|ll| ll.version.as_str());
                 for scope in &check.scopes {
                     state.landing.mark_check_failed(scope, last_landed, review);
+                    if !state.landing.review.contains_key(scope) {
+                        state.withdraw(CORE, &super::inherited::review_key(scope));
+                    }
                 }
             }
         }
@@ -447,7 +450,7 @@ fn completed_check<'a>(
     tool_key: &str,
     step: &Step,
     checks: impl FnOnce() -> &'a [String],
-) -> Option<CheckRun> {
+) -> Option<(CheckRun, Option<super::local::Unit>)> {
     if tool.command.as_deref().is_some_and(check_cmd::is_local) {
         return super::local::result(state, &call.place, tool, tool_key, step);
     }
@@ -459,7 +462,7 @@ fn completed_check<'a>(
             key.push_str(&format!(" @{hash:016x}"));
         }
     }
-    Some(run)
+    Some((run, None))
 }
 
 /// Parse `tool.command` once when `tool` completed in the foreground with a

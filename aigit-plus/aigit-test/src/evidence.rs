@@ -362,6 +362,7 @@ mod tests {
         Config {
             fast_commands: BTreeMap::new(),
             fingerprint: String::new(),
+            comparison_config: String::new(),
             runner: None,
             environment: String::new(),
             mode: Mode::Part,

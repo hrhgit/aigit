@@ -1,38 +1,55 @@
-//! The same evidence must prove a main failure whether it arrived before or
-//! after the local check. Never keep raw commands or compiler output in state.
-use super::state;
+//! Review the original compiler failure after the foreground command returns.
+//! Public observations annotate a failed check without granting active credit.
+use super::local;
 use crate::contract::Tool;
-use crate::core::check_cmd::{self, CheckRun};
+use crate::core::delivery::note::{CORE, Note, RecipientSpec, recipient_of};
 use crate::core::hook::Call;
 use crate::core::place::{Place, same_dir};
 use crate::core::snapshot::Snapshot;
-use crate::core::state::DirState;
+use crate::core::state::{self, DirState, ReadResult};
 use aigit_plugin_kit::center::Client;
-use aigit_plugin_kit::diagnostics::{Check, Diagnostic, Results, definition};
-use aigit_plugin_kit::hash::sha256_hex;
+use aigit_plugin_kit::diagnostics::{
+    build::system,
+    definition,
+    review::{Reply, Request},
+};
+use aigit_plugin_kit::{aigit, fsutil, platform, short_id};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Failure {
-    version: String,
-    base: String,
-    definition: String,
-    local_block: bool,
-    signature: String,
+    // Older entries have no build context. Their active failure still stands.
+    #[serde(default)]
+    request: Option<Request>,
+    #[serde(default)]
+    recipient: String,
+    #[serde(default)]
+    result: Reply,
 }
 
-fn signature(command: &str, diagnostics: &[Diagnostic]) -> String {
-    let bytes =
-        serde_json::to_vec(&(command, diagnostics)).expect("compiler diagnostics serialize");
-    sha256_hex(&bytes)
+pub(super) fn configured_definition(root: &Path) -> Option<String> {
+    let fields = aigit_plugin_kit::git::config_regexp_in(root, r"^aigit-test\.").ok()?;
+    fields
+        .iter()
+        .any(|(key, value)| {
+            (key.ends_with(".cmd") || key.ends_with(".fastcmd")) && !value.trim().is_empty()
+        })
+        .then(|| aigit_plugin_kit::diagnostics::fingerprint(&fields).ok())
+        .flatten()
 }
 
-fn reports(place: &Place) -> impl Iterator<Item = Results> {
-    let dir = place.data().join("test");
-    [dir.join("fast/results.json"), dir.join("results.json")]
-        .into_iter()
-        .filter_map(|file| serde_json::from_slice(&std::fs::read(file).ok()?).ok())
+pub(super) fn may_compare(command: &str) -> bool {
+    direct_command(command).starts_with("cargo ") && command.contains("--message-format")
+        || crate::core::check_cmd::is_local(command)
+}
+
+fn direct_command(command: &str) -> &str {
+    let command = command.trim();
+    command
+        .strip_prefix("aigit test exec -- ")
+        .unwrap_or(command)
 }
 
 impl Failure {
@@ -40,142 +57,251 @@ impl Failure {
         call: &Call,
         tool: &Tool,
         snap: &Snapshot,
-        run: &CheckRun,
+        local: Option<&local::Unit>,
+        before_definition: String,
     ) -> Option<Self> {
-        if call.diagnostics.is_empty() || !same_dir(&call.place.cwd, &call.place.root) {
+        if call.diagnostics.is_empty()
+            || !same_dir(&call.place.cwd, &call.place.root)
+            || definition(&call.place.root).ok()? != before_definition
+        {
             return None;
         }
-        let cmd = tool.command.as_deref()?.trim();
-        let cmd = cmd.strip_prefix("aigit test exec -- ").unwrap_or(cmd);
-        let local_block = check_cmd::is_local(cmd);
-        // A combined log cannot prove which block emitted each diagnostic.
-        let target = if local_block {
-            if !run.passed_scopes.is_empty() || run.scopes.len() != 1 {
-                return None;
-            }
-            &run.scopes[0]
+        let command = tool.command.as_deref()?;
+        let (block, command, build) = if crate::core::check_cmd::is_local(command) {
+            let unit = local?;
+            let block = format!("block:{}", unit.block);
+            (Some(block), unit.cmd.as_str(), unit.system.clone()?)
         } else {
-            cmd
+            let command = direct_command(command);
+            (None, command, system(&call.place.root, &[], command))
         };
+        if !build.is_known() {
+            return None;
+        }
         Some(Self {
-            version: snap.version.clone()?,
-            base: snap.version_base.as_ref().or(snap.base.as_ref())?.clone(),
-            definition: definition(&call.place.root).ok()?,
-            local_block,
-            signature: signature(target, call.diagnostics),
+            request: Some(Request {
+                version: snap.version.clone()?,
+                base: snap.version_base.clone()?,
+                definition: before_definition,
+                block,
+                command_hash: aigit_plugin_kit::hash::sha256_hex(command.as_bytes()),
+                system: build,
+                diagnostics: call.diagnostics.to_vec(),
+            }),
+            recipient: recipient_of(call.event).into(),
+            result: Reply::default(),
         })
     }
 
-    fn matches(&self, check: &Check) -> bool {
-        if check.passed || check.diagnostics.is_empty() {
-            return false;
-        }
-        let target = if self.local_block {
-            let Some(block) = check.block.strip_prefix("block:") else {
-                return false;
-            };
-            check_cmd::local_scope(block, &check.command)
-        } else {
-            check.command.clone()
-        };
-        self.signature == signature(&target, &check.diagnostics)
-    }
-
-    fn source<'a>(&self, place: &Place, results: &'a Results) -> Option<(&'a str, &'a str)> {
-        if results.main != self.base || results.definition != self.definition {
-            return None;
-        }
-        let known = results.checks.iter().find(|check| self.matches(check))?;
-        let dir = known.dir.as_deref()?;
-        let culprit = known.culprit.as_deref()?;
-        if !Path::new(dir).is_dir() || same_dir(Path::new(dir), &place.root) {
-            return None;
-        }
-        Some((culprit, dir))
-    }
-
-    pub(super) fn explanation(&self, place: &Place) -> Option<String> {
-        reports(place).find_map(|report| {
-            let (culprit, dir) = self.source(place, &report)?;
-            Some(format!(
-                "主干已有相同编译错误，源自 {}，负责目录 {dir}。",
-                aigit_plugin_kit::short_id(culprit)
-            ))
-        })
+    pub(super) fn same_check(&self, other: &Self) -> bool {
+        self.request == other.request
     }
 }
 
-/// Revoke only the exact block imposed by the original failed run. This is
-/// not a passing check and cannot clear other packages or trigger a landing.
-pub(super) fn recheck(state: &mut DirState, place: &Place, snap: &Snapshot) {
-    if state.landing.review.is_empty() || state.repo.change != snap.change {
-        return;
-    }
-    let base = snap.version_base.as_ref().or(snap.base.as_ref());
-    let current = std::cell::OnceCell::new();
-    for report in reports(place) {
-        if Some(&report.main) != base {
-            continue;
-        }
-        let track = &mut state.landing;
-        track.review.retain(|scope, failure| {
-            if Some(&failure.version) == snap.version.as_ref()
-                && failure.source(place, &report).is_some()
-                && current
-                    .get_or_init(|| definition(&place.root).ok())
-                    .as_ref()
-                    == Some(&failure.definition)
-            {
-                track.check_failed.remove(scope);
-                return false;
-            }
-            true
-        });
-        if !track.has_failed_checks() {
-            state::clear_check_failed(state);
-            return;
-        }
-    }
-}
-
-/// A diagnosis can arrive after the last turn. Query the live version before
-/// taking the state lock, then review the current failures under that lock.
-pub(in crate::core) fn review_idle(data: &Path, observed: &DirState) -> Result<(), String> {
-    let pending = &observed.landing.review;
-    if !pending
-        .values()
-        .any(|f| Some(&f.version) == observed.repo.version.as_ref())
-    {
+pub(in crate::core) fn wake_review(place: &Place, pending: bool) -> Result<(), String> {
+    if !pending {
         return Ok(());
     }
+    let dir = place.data().join("agent");
+    let Some(lock) =
+        fsutil::try_lock_exclusive(&dir.join("review.lock")).map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    drop(lock);
+    platform::spawn_detached(
+        &platform::invoked_exe().map_err(|e| e.to_string())?,
+        &["_review-checks"],
+        &place.common,
+        &dir.join("review.log"),
+        &[("AIGIT_EXE", &aigit::exe())],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(in crate::core) fn review_pending(cwd: &Path) -> Result<(), String> {
+    let place = Place::locate_repo(cwd).ok_or("找不到中心")?;
+    let data = place.data();
+    let Some(_lock) =
+        fsutil::try_lock_exclusive(&data.join("agent/review.lock")).map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    for entry in state::scan_all(&data) {
+        if let Ok(ReadResult::Ok(observed)) = entry.result
+            && observed.landing.has_compiler_review()
+            && let Err(e) = review_directory(&data, &observed)
+        {
+            eprintln!("aigit-agent: {}: {e}", observed.dir);
+        }
+    }
+    Ok(())
+}
+
+impl super::state::LandingTrack {
+    pub(in crate::core) fn has_compiler_review(&self) -> bool {
+        self.review
+            .values()
+            .any(|f| f.request.is_some() && f.result.retry.is_none())
+    }
+}
+
+fn current_version(
+    place: &Place,
+    client: &Client,
+    observed: &DirState,
+    request: &Request,
+) -> Option<Snapshot> {
+    let status = client.status().ok()?;
+    let snap = Snapshot::from(&status);
+    if status["record"]["state"] != "clean" || snap.change != observed.repo.change {
+        return None;
+    }
+    if snap.version.as_deref() == Some(&request.version) {
+        return Some(snap);
+    }
+    // Following main may create a new version without changing the pending
+    // edit. Compare the actual version tree to the same three-way merge.
+    let base = snap.version_base.as_deref()?;
+    if !place.is_ancestor(&request.base, base) {
+        return None;
+    }
+    let tree = place
+        .git(&["rev-parse", &format!("{}^{{tree}}", request.version)])
+        .ok()?;
+    let answer = client
+        .request(&json!({"op":"merge", "base":request.base,
+        "tree":tree, "theirs":base}))
+        .ok()?;
+    if !answer["conflicts"].as_array().is_some_and(Vec::is_empty)
+        || answer["tree"].as_str() != snap.version_tree.as_deref()
+    {
+        return None;
+    }
+    Some(snap)
+}
+
+fn review_directory(data: &Path, observed: &DirState) -> Result<(), String> {
     let Some(place) = Place::locate_at(Path::new(&observed.dir)) else {
         return Ok(());
     };
     if !same_dir(&place.data(), data) {
         return Ok(());
     }
-    // Most ticks have no new evidence. Only start the CLI for a likely match,
-    // then read the evidence again under the lock in case either side changed.
-    let candidate = reports(&place).any(|report| {
-        pending
-            .values()
-            .any(|failure| failure.source(&place, &report).is_some())
-    });
-    if !candidate {
-        return Ok(());
-    }
-    let status = Client::new(&place.root)
-        .status()
-        .map_err(|err| err.to_string())?;
-    let snap = Snapshot::from(&status);
-    let mut locked = crate::core::state::lock_light(data, &observed.dir)?;
-    if locked.state.repo.version != snap.version {
-        return Ok(());
-    }
-    let before = locked.state.landing.review.len();
-    recheck(&mut locked.state, &place, &snap);
-    if locked.state.landing.review.len() != before {
+    let client = Client::new(&place.root);
+    for (scope, failure) in &observed.landing.review {
+        let Some(request) = failure
+            .request
+            .as_ref()
+            .filter(|_| failure.result.retry.is_none())
+        else {
+            continue;
+        };
+        let Some(before) = current_version(&place, &client, observed, request) else {
+            continue;
+        };
+        let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+        let mut cmd = aigit::command(&place.root);
+        cmd.args(["test", "_review", "--json"]);
+        let output = aigit::output_result(&mut cmd, Some(&body)).map_err(|e| e.to_string())?;
+        if output.code != 0 {
+            return Err(output.stderr);
+        }
+        let reply: Reply = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+        if reply == failure.result || reply.origin.is_none() {
+            continue;
+        }
+        let Some(after) = current_version(&place, &client, observed, request) else {
+            continue;
+        };
+        if before.version != after.version
+            || definition(&place.root).ok().as_ref() != Some(&request.definition)
+            || reply
+                .retry
+                .as_ref()
+                .is_some_and(|r| Some(&r.main) != after.main.as_ref())
+        {
+            continue;
+        }
+        let mut locked = state::lock_light(data, &observed.dir)?;
+        if locked.state.repo.change != observed.repo.change
+            || (locked.state.repo.version != observed.repo.version
+                && locked.state.repo.version != after.version)
+            || locked.state.landing.review.get(scope) != Some(failure)
+            || reply
+                .retry
+                .as_ref()
+                .is_some_and(|r| place.main_fast().as_ref() != Some(&r.main))
+        {
+            continue;
+        }
+        let key = review_key(scope);
+        let text = render(scope, request, &reply);
+        let mut note = Note::new(
+            RecipientSpec::ids([&failure.recipient]),
+            CORE,
+            &key,
+            false,
+            Vec::new(),
+            text,
+        );
+        note.keep = true;
+        note.once = true;
+        note.premise_mut().version = after.version;
+        locked.state.put(note, false);
+        if let Some(entry) = locked.state.landing.review.get_mut(scope) {
+            entry.result = reply;
+        }
         locked.save(true)?;
     }
     Ok(())
+}
+
+pub(super) fn review_key(scope: &str) -> String {
+    format!(
+        "compiler-review:{}",
+        aigit_plugin_kit::hash::sha256_hex(scope.as_bytes())
+    )
+}
+
+fn render(scope: &str, request: &Request, reply: &Reply) -> String {
+    let origin = reply.origin.as_ref().expect("origin was checked");
+    let owner = origin
+        .dir
+        .as_deref()
+        .map(|dir| format!("，负责目录 {dir}"))
+        .unwrap_or_default();
+    let mut text = format!(
+        "版本 {} 的 {scope} 检查发现主干已有相同编译错误，最早确认于 {}{owner}。",
+        short_id(&request.version),
+        short_id(&origin.commit)
+    );
+    if !origin.all_errors {
+        text.push_str("还有错误未能归到这个主干故障，本次失败继续保留。");
+    }
+    if let Some(result) = &reply.retry {
+        let status = match result.state.as_str() {
+            "pass" => "通过",
+            "fail" => "失败",
+            "timeout" => "超时",
+            "conflict" => "合并冲突，未执行",
+            "different_environment" => "环境有变化，无法核实",
+            _ => "中断",
+        };
+        text.push_str(&format!(
+            "在主干 {} 上隔离补测{status}。",
+            short_id(&result.main)
+        ));
+        if let Some(code) = result.exit_code {
+            text.push_str(&format!("退出码 {code}。"));
+        }
+        if let Some(log) = &result.log {
+            text.push_str(&format!("输出见 {}。", log.display()));
+        }
+        text.push_str("主动检查仍待确认。");
+    } else {
+        text.push_str("编译提前停止，剩余范围还未验证，等待主干修复后补测。");
+    }
+    text
 }

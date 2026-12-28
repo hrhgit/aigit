@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+mod compiler_review;
+
 fn install_agent(author: &Machine) {
     static AGENT: OnceLock<PathBuf> = OnceLock::new();
     let agent = plugin_bin(&AGENT, "aigit-agent", "aigit-agent");

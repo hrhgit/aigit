@@ -86,10 +86,10 @@ aigit test run
 
 `aigit test history <完整提交号> --json` 默认查当前主干。运行机读 `test/state.db`，接收机读 `test/received/state.db`，两者都在中心数据目录下。按当前来源和提交查 `rounds[]`，从早到晚。接收机只保存收到的版本。运行机连续重测同一个提交时，最新事实的 `previous[]` 带上本提交前几轮，即使接收机中间没同步也能查。原始输出不随现状单传输。
 
-- 每轮有 `commit`、`sequence`、`definition`、`environment`、`settings`、`settled`、`items`、`attempts`、`problems` 和 `gone`。序号由运行机递增，允许跳号。接收机只按最新一轮结算，旧序号返回 `stale`，其它提交返回 `other_main`，可校验的记录归入对应提交的历史。缺字段、块或执行记录、校验失败、超时和中断都不能报绿。换标签或套件看 `shared.state`。历史记录里的 `settled` 只代表当时的结论。
+- 每轮有 `commit`、`sequence`、`definition`、`environment`、`settings`、`settled`、`items`、`attempts`、`problems` 和 `gone`。新记录还带 `comparison_config`，供接收机比对测试配置。运行机地址和检出位置允许两边各自设置。序号由运行机递增，允许跳号。接收机只按最新一轮结算，旧序号返回 `stale`，其它提交返回 `other_main`，可校验的记录归入对应提交的历史。缺字段、块或执行记录、校验失败、超时和中断都不能报绿。换标签或套件看 `shared.state`。历史记录里的 `settled` 只代表当时的结论。
 - `settings` 记录模式、并发数、超时、选块策略、全局及忽略路径、插件版本和额外环境变量名。每个 `items[]` 有块键 `key`、配置命令 `command`、路径、报告、定义指纹、是否必需 `required`、状态和是否完成 `complete`。用 `attempt` 对到 `attempts[].id`。缓存命中标 `cached`，沿用旧结果标 `carried`，未选中标 `not_selected`。没有执行时不造新日志。
 - `attempts[]` 包括整套、分块、合并执行、二分和复核。看 `main`（这轮目标）和 `commit`（实际检出）、`blocks`（参与的块键）、`phase`、实际命令、开始时间、退出码、是否干净重跑、输出长度及 SHA-256。正常结束为 `pass` 或 `fail`，超时、中断和未收尾分别为 `timeout`、`interrupted`、`unfinished`。运行机的 `local_attempts` 还列出尚未结算的执行。重测先撤下旧结论，进程被强杀后下次接手的 worker 收尾。
-- `system` 记录操作系统、架构、可查到的内核版本、Cargo 和 rustc 版本、编译器宿主及目标。目标取命令行、环境或可确认的默认宿主，来源见 `target_source`。有无法判定的 Cargo 配置、多个目标或脚本内部另选工具链时，未知值用 `null`。环境标签是使用者指定的约定，不能代替实际系统。
+- `system` 记录操作系统、架构、可查到的内核版本、Cargo 和 rustc 版本、编译器宿主及目标。目标取命令行、环境或可确认的默认宿主，来源见 `target_source`。有无法判定的 Cargo 配置、多个目标或脚本内部另选工具链时，未知值用 `null`。`system.inputs` 比对 PATH、编译相关环境变量、额外配置变量和 Cargo 配置内容。环境标签是使用者指定的约定，不能代替实际系统。
 - 运行机对简单的 `cargo test` 使用 `cargo test --message-format=json`。其他命令按配置运行。 `diagnostics.errors` 保留全部收到的 Cargo 编译错误、包、构建目标、错误码、错误说明和各处起止行列。缺少结束标记或只有部分消息时标 `incomplete`，无结构化输出标 `unknown`。 `failed_tests` 来自 JUnit 或观察到的测试输出，`tests_status` 区分 `junit`、`observed`、`not_run`、`incomplete` 和 `unknown`。命令跑完不代表诊断齐全。
 - 对照本地快检时，先核对来源、`commit`、块、定义、配置命令、实际命令、工具链和目标。 `attempts[].diagnostics.comparable` 是快检使用的同一套错误及位置指纹，不能完整转换时为 `null`。 `items[].first_bad` 是现有二分确认的出错提交，`change` 是可查到的改动号。 `confidence` 为 `diagnostics` 表示已有相同诊断和负责目录的确认记录，`block_only` 只确认块的失败边界，`unknown` 表示无法归因。只凭块级归因不能断言新增错误也属于同一人。
 

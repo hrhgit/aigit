@@ -2,15 +2,16 @@
 //! entire process group has finished. A cache hit points to the original run.
 mod diagnostics;
 mod logs;
+pub(crate) use logs::rounds;
 pub use logs::{history, log};
 
 use crate::{Result, runner::RunEnv};
+use aigit_plugin_kit::diagnostics::build::{System, system};
 use aigit_plugin_kit::hash::Sha256;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufReader, Seek};
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Attempt {
@@ -35,132 +36,12 @@ pub(crate) struct Attempt {
     pub report_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct System {
-    pub os: String,
-    pub arch: String,
-    kernel: Option<String>,
-    cargo: Option<String>,
-    rustc: Option<String>,
-    host: Option<String>,
-    target: Option<String>,
-    target_source: String,
-}
-
 pub(crate) struct Invocation<'a> {
     pub sequence: u64,
     pub main: &'a str,
     pub phase: &'a str,
     pub command: &'a str,
     pub blocks: &'a [&'a str],
-}
-
-fn probe(dir: &Path, env: &RunEnv<'_>, tool: &str, arg: &str) -> Option<String> {
-    let out = Command::new(tool)
-        .arg(arg)
-        .current_dir(dir)
-        .envs(env.vars.iter().map(|(k, v)| (k, v)))
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
-}
-
-fn system(dir: &Path, env: &RunEnv<'_>, command: &str) -> System {
-    let mut info = System {
-        os: std::env::consts::OS.into(),
-        arch: std::env::consts::ARCH.into(),
-        kernel: probe(dir, env, "uname", "-sr"),
-        cargo: None,
-        rustc: None,
-        host: None,
-        target: None,
-        target_source: "unknown".into(),
-    };
-    let mut words = command.split_whitespace();
-    if words.next() != Some("cargo")
-        || command.contains([';', '|', '&', '<', '>', '\n', '`', '$', '\'', '"', '\\'])
-    {
-        return info;
-    }
-    let toolchain = words.clone().next().filter(|s| s.starts_with('+'));
-    let rustc = env
-        .vars
-        .iter()
-        .rev()
-        .find(|(key, _)| key == "RUSTC")
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var("RUSTC").ok())
-        .unwrap_or_else(|| "rustc".into());
-    let version = |tool: &str, arg: &str| {
-        let out = Command::new(tool)
-            .args(toolchain)
-            .arg(arg)
-            .current_dir(dir)
-            .envs(env.vars.iter().map(|(k, v)| (k, v)))
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
-    };
-    info.cargo = version("cargo", "-V");
-    info.rustc = version(&rustc, "-vV");
-    info.host = info
-        .rustc
-        .as_ref()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("host: ")))
-        .map(str::to_owned);
-    let mut targets = Vec::new();
-    while let Some(word) = words.next() {
-        if word == "--" {
-            break;
-        }
-        if word == "--target" {
-            targets.extend(words.next());
-        } else if let Some(target) = word.strip_prefix("--target=") {
-            targets.push(target);
-        }
-    }
-    if let [target] = targets.as_slice() {
-        info.target = Some((*target).to_owned());
-        info.target_source = "command".into();
-    } else if targets.is_empty() {
-        info.target = env
-            .vars
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "CARGO_BUILD_TARGET")
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var("CARGO_BUILD_TARGET").ok());
-        if info.target.is_some() {
-            info.target_source = "environment".into();
-        } else if !command.contains("--config")
-            && !has_cargo_config(dir, env)
-            && info.host.is_some()
-        {
-            info.target = info.host.clone();
-            info.target_source = "default_host".into();
-        }
-    }
-    info
-}
-
-fn has_cargo_config(dir: &Path, env: &RunEnv<'_>) -> bool {
-    let has_config =
-        |path: &Path| path.join("config").exists() || path.join("config.toml").exists();
-    let home = env
-        .vars
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "CARGO_HOME")
-        .map(|(_, v)| dir.join(v))
-        .or_else(|| std::env::var_os("CARGO_HOME").map(|v| dir.join(v)))
-        .or_else(|| std::env::home_dir().map(|p| p.join(".cargo")));
-    home.is_none_or(|p| has_config(&p)) || dir.ancestors().any(|p| has_config(&p.join(".cargo")))
 }
 
 impl Attempt {
@@ -197,7 +78,7 @@ impl Attempt {
             complete: false,
             log_sha256: None,
             log_bytes: None,
-            system: system(dir, env, spec.command),
+            system: system(dir, env.vars, spec.command),
             clean: env.clean,
             diagnostics: Default::default(),
             failed_tests: Vec::new(),

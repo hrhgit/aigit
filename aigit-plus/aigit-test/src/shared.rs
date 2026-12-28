@@ -144,6 +144,8 @@ pub(crate) struct Conclusion {
     sequence: u64,
     commit: String,
     definition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comparison_config: Option<String>,
     environment: String,
     settings: detail::Settings,
     items: Vec<Item>,

@@ -67,7 +67,7 @@ pub(in crate::core) struct LandingTrack {
     pub(super) checked_version: Option<String>,
     /// Check scopes (e.g. `"cargo test"`, `"pytest"`) that failed and
     /// have not passed since. Persists across sessions (`reset_session` keeps
-    /// it) until each failure passes a rerun or is attributed to a peer, a
+    /// it) until each failure passes an active rerun, a
     /// newer landing succeeds, or the change closes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) check_failed: BTreeSet<String>,
@@ -83,6 +83,8 @@ pub(in crate::core) struct LandingTrack {
     /// `BeforeTool`, keyed by `hold::tool_key(agent, tool_id)`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) check_starts: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) check_definitions: BTreeMap<String, String>,
     /// Last local test run seen before the call. Overlapping runs in one
     /// directory have no unambiguous result and therefore cannot clear checks.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -120,7 +122,12 @@ impl LandingTrack {
             if let Some(failure) = failure {
                 self.review.insert(kind.to_owned(), failure.clone());
             }
-        } else if self.review.get(kind) != failure {
+        } else if !self
+            .review
+            .get(kind)
+            .zip(failure)
+            .is_some_and(|(a, b)| a.same_check(b))
+        {
             // A different or unobserved error in the same scope still needs a rerun.
             self.review.remove(kind);
         }
@@ -212,6 +219,7 @@ impl LandingTrack {
         self.batch_step = 0;
         self.batch_agent.clear();
         self.check_starts.clear();
+        self.check_definitions.clear();
         self.local_starts.clear();
         self.tool_heads.clear();
         self.last_commit_head = None;
@@ -223,6 +231,10 @@ impl LandingTrack {
     }
 
     /// Take and remove the starting version snapshot for foreground tool `key`.
+    pub(super) fn record_check_definition(&mut self, key: String, definition: String) {
+        insert_bounded(&mut self.check_definitions, key, definition);
+    }
+
     pub(super) fn take_check_start(&mut self, key: &str) -> Option<String> {
         self.check_starts.remove(key)
     }
@@ -241,6 +253,16 @@ impl LandingTrack {
 /// Clear one failed check kind, withdrawing the once-only notice once no
 /// failed checks remain.
 pub(super) fn clear_check_kind(dir: &mut DirState, kind: &str) {
+    let notes: Vec<_> = dir
+        .landing
+        .review
+        .keys()
+        .filter(|scope| crate::core::check_cmd::covers(kind, scope))
+        .map(|scope| super::inherited::review_key(scope))
+        .collect();
+    for key in notes {
+        dir.withdraw(CORE, &key);
+    }
     if dir.landing.clear_check_kind(kind) {
         dir.withdraw(CORE, CHECK_FAILED_NOTE);
     }
@@ -248,6 +270,15 @@ pub(super) fn clear_check_kind(dir: &mut DirState, kind: &str) {
 
 /// Clear the failed-check gate and withdraw its once-only notice.
 pub(super) fn clear_check_failed(dir: &mut DirState) {
+    let notes: Vec<_> = dir
+        .landing
+        .review
+        .keys()
+        .map(|scope| super::inherited::review_key(scope))
+        .collect();
+    for key in notes {
+        dir.withdraw(CORE, &key);
+    }
     dir.landing.clear_check_failed();
     dir.withdraw(CORE, CHECK_FAILED_NOTE);
 }

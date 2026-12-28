@@ -477,15 +477,14 @@ pub(super) fn tick(cwd: &Path) -> i32 {
         return 1;
     };
     let data = place.data();
+    let mut pending_review = false;
     let dirs: Vec<_> = state::scan_all(&data)
         .into_iter()
         .filter_map(|entry| {
             let Ok(state::ReadResult::Ok(st)) = entry.result else {
                 return None;
             };
-            if let Err(e) = landing::review_idle(&data, &st) {
-                eprintln!("aigit-agent: {}: {e}", st.dir);
-            }
+            pending_review |= st.landing.has_compiler_review();
             if st.session.ended.is_some()
                 && st.inbox.notes.iter().any(|n| n.is_active_todo(&st.repo))
                 && let Err(e) = wake::follow_up(&st)
@@ -495,6 +494,9 @@ pub(super) fn tick(cwd: &Path) -> i32 {
             needs_wake(&st).then_some(st.dir)
         })
         .collect();
+    if let Err(e) = landing::wake_review(&place, pending_review) {
+        eprintln!("aigit-agent: {e}");
+    }
     wake_all(&data, &dirs);
     0
 }

@@ -33,6 +33,8 @@ struct Unit {
     cmd: String,
     passed: Option<bool>,
     exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<aigit_plugin_kit::diagnostics::build::System>,
 }
 
 impl From<TestUnit> for Unit {
@@ -42,6 +44,7 @@ impl From<TestUnit> for Unit {
             cmd: value.cmd,
             passed: None,
             exit_code: None,
+            system: None,
         }
     }
 }
@@ -134,7 +137,15 @@ pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
     if plan || report.units.is_empty() {
         return Ok(report);
     }
+    let single = report.units.len() == 1;
     for unit in &mut report.units {
+        if single && unit.cmd.starts_with("cargo ") && unit.cmd.contains("--message-format") {
+            unit.system = Some(aigit_plugin_kit::diagnostics::build::system(
+                &report.workdir,
+                &config.env,
+                &unit.cmd,
+            ));
+        }
         let mut cmd = platform::prepare(platform::shell_command(&unit.cmd))?;
         cmd.current_dir(&report.workdir)
             .envs(config.env.iter().map(|(k, v)| (k, v)))

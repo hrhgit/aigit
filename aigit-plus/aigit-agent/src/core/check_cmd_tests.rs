@@ -319,3 +319,16 @@ fn lazy_extra_only_evaluated_when_builtin_misses() {
         run(&["cargo test", "./run-checks lint"], None)
     );
 }
+
+#[test]
+fn public_test_reports_cannot_be_configured_as_foreground_verification() {
+    let extra = ["aigit".into(), "aigit-test".into()];
+    for command in [
+        "aigit test fast --commit abc --block @all",
+        "aigit --json test run",
+        "aigit-test _review --json",
+    ] {
+        assert!(is_public_check(command));
+        assert!(analyze_lazy(command, || &extra).is_none());
+    }
+}

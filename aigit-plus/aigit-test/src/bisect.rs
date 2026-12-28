@@ -26,6 +26,14 @@ use std::sync::Arc;
 /// v6: cache entries identify the original execution and its diagnostics.
 pub const CACHE_VERSION: &str = concat!("v6/", env!("CARGO_PKG_VERSION"));
 
+pub(crate) fn compiler_command(command: &str, shared: bool) -> &str {
+    if shared && command == "cargo test" {
+        "cargo test --message-format=json"
+    } else {
+        command
+    }
+}
+
 pub struct EvalCtx<'a> {
     pub repo: &'a Repo,
     pub db: &'a StateDb,
@@ -38,6 +46,7 @@ pub struct EvalCtx<'a> {
     /// Periodic clean rebuild: pass `AIGIT_TEST_CLEAN=1` to commands.
     pub clean: bool,
     pub(crate) fast_environment: Option<String>,
+    pub(crate) review_retry: bool,
     pub(crate) confirmed: Vec<aigit_plugin_kit::diagnostics::Check>,
     pub(crate) attempts: Vec<Arc<Attempt>>,
     pub(crate) sequence: u64,
@@ -90,6 +99,7 @@ impl<'a> EvalCtx<'a> {
             fresh: false,
             clean: false,
             fast_environment: None,
+            review_retry: false,
             confirmed: Vec::new(),
             attempts: Vec::new(),
             sequence: 0,
@@ -268,6 +278,7 @@ impl<'a> EvalCtx<'a> {
         })?;
         self.repo.checkout_into(&self.config.dir, commit)?;
         let run_env = RunEnv {
+            command: Some(cmd),
             invocation: self.fast_environment.is_none().then_some(Invocation {
                 sequence: self.sequence,
                 main: &self.target_commit,
@@ -317,15 +328,14 @@ impl<'a> EvalCtx<'a> {
         let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
         let main = self.target_commit.clone();
         let fast = self.fast_environment.is_some();
-        let command =
-            if !fast && self.config.runner.as_deref() == Some("self") && unit.cmd == "cargo test" {
-                "cargo test --message-format=json"
-            } else {
-                &unit.cmd
-            };
+        let command = compiler_command(
+            &unit.cmd,
+            !fast && self.config.runner.as_deref() == Some("self"),
+        );
         let blocks = [unit.key.as_str()];
         let run_env = RunEnv {
-            invocation: (!fast).then_some(Invocation {
+            command: Some(command),
+            invocation: (!fast || self.review_retry).then_some(Invocation {
                 sequence: self.sequence,
                 main: &main,
                 phase,
@@ -576,7 +586,7 @@ pub fn bisect_unit(
             DrillStep::Culprit { good, bad, outcome } => {
                 cur_good = good;
                 cur_bad = bad;
-                cur_outcome = outcome;
+                cur_outcome = *outcome;
             }
             DrillStep::Flaky => return Ok(BisectResult::Flaky),
         }
@@ -591,7 +601,7 @@ enum DrillStep {
     Culprit {
         good: String,
         bad: String,
-        outcome: RunOutcome,
+        outcome: Box<RunOutcome>,
     },
     Flaky,
 }
@@ -658,7 +668,7 @@ fn drill_merge_culprit(
                 BisectResult::Culprit { commit, outcome } => DrillStep::Culprit {
                     good: sub_good,
                     bad: commit,
-                    outcome,
+                    outcome: Box::new(outcome),
                 },
                 BisectResult::Flaky => DrillStep::Flaky,
                 BisectResult::HistoryRewritten => unreachable!(),

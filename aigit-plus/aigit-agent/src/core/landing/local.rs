@@ -8,6 +8,7 @@ use crate::core::{
     record::Step,
     state::DirState,
 };
+use aigit_plugin_kit::diagnostics::build::System;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -23,9 +24,10 @@ struct Run {
 }
 
 #[derive(Deserialize)]
-struct Unit {
-    block: String,
-    cmd: String,
+pub(super) struct Unit {
+    pub(super) block: String,
+    pub(super) cmd: String,
+    pub(super) system: Option<System>,
     passed: bool,
 }
 
@@ -55,7 +57,7 @@ pub(super) fn result(
     tool: &Tool,
     key: &str,
     step: &Step,
-) -> Option<CheckRun> {
+) -> Option<(CheckRun, Option<Unit>)> {
     if tool.background == Some(true) {
         return None;
     }
@@ -79,7 +81,7 @@ pub(super) fn result(
     }
     let mut scopes = Vec::new();
     let mut passed_scopes = Vec::new();
-    for unit in run.units {
+    for unit in &run.units {
         let key = check_cmd::local_scope(&unit.block, &unit.cmd);
         if unit.passed == run.passed {
             scopes.push(key);
@@ -87,9 +89,15 @@ pub(super) fn result(
             passed_scopes.push(key);
         }
     }
-    (!scopes.is_empty()).then_some(CheckRun {
-        scopes,
-        passed_scopes,
-        failure_proven: true,
-    })
+    let comparison = (run.units.len() == 1)
+        .then(|| run.units.into_iter().next())
+        .flatten();
+    (!scopes.is_empty()).then_some((
+        CheckRun {
+            scopes,
+            passed_scopes,
+            failure_proven: true,
+        },
+        comparison,
+    ))
 }

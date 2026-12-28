@@ -141,6 +141,7 @@ impl Conclusion {
             sequence,
             commit: main.into(),
             definition: evidence::config_def_for(config),
+            comparison_config: Some(config.comparison_config.clone()),
             environment: config.environment.clone(),
             settled: false,
             problems: Vec::new(),
@@ -338,5 +339,75 @@ impl Conclusion {
                         && a.blocks.contains(&item.key)
                 })
             })
+    }
+}
+
+impl Conclusion {
+    /// Only an actual single-block run of this exact commit can stand in
+    /// for the local comparison. A settled round may still have skipped it.
+    pub(crate) fn comparison(
+        &self,
+        config: &Config,
+        unit: &TestUnit,
+        command: &str,
+        system: &aigit_plugin_kit::diagnostics::build::System,
+    ) -> Option<Check> {
+        if self.definition != evidence::config_def_for(config)
+            || self.comparison_config.as_ref() != Some(&config.comparison_config)
+            || self.environment != config.environment
+        {
+            return None;
+        }
+        let item = self.items.iter().find(|i| i.key == unit.key)?;
+        if !item.complete
+            || item.state == "carried"
+            || item.command != unit.cmd
+            || item.definition != evidence::unit_def(config, unit)
+        {
+            return None;
+        }
+        let attempt = self
+            .attempts
+            .iter()
+            .find(|a| Some(&a.id) == item.attempt.as_ref())?;
+        if attempt.commit != self.commit
+            || attempt.main != self.commit
+            || attempt.blocks != [unit.key.as_str()]
+            || attempt.command != command
+            || !attempt.complete
+            || attempt.log_sha256.is_none()
+            || attempt.log_bytes.is_none()
+            || attempt.diagnostics.status != "complete"
+            || attempt.report_error.is_some()
+            || !system.matches(&attempt.system)
+        {
+            return None;
+        }
+        let (passed, diagnostics, culprit) = match attempt.state.as_str() {
+            "pass" if item.state == "pass" && attempt.exit_code == Some(0) => {
+                (true, Vec::new(), None)
+            }
+            "fail"
+                if item.state == "failing"
+                    && item.confidence == "diagnostics"
+                    && attempt.exit_code.is_some_and(|c| c != 0)
+                    && attempt.tests_status == "not_run" =>
+            {
+                (
+                    false,
+                    attempt.diagnostics.comparable.clone()?,
+                    Some(item.first_bad.clone()?),
+                )
+            }
+            _ => return None,
+        };
+        Some(Check {
+            block: unit.key.clone(),
+            command: command.into(),
+            passed,
+            diagnostics,
+            culprit,
+            ..Check::default()
+        })
     }
 }

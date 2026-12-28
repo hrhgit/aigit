@@ -1,4 +1,7 @@
 //! Machine-readable compiler facts shared through the local test plugin's JSON.
+pub mod build;
+pub mod review;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::BufRead;
@@ -28,7 +31,9 @@ fn primary(item: &Value) -> Option<Diagnostic> {
         path: span["file_name"].as_str()?.to_owned(),
         line: span["line_start"].as_u64()?,
         column: span["column_start"].as_u64()?,
-        source: crate::hash::sha256_hex(&serde_json::to_vec(spans).ok()?),
+        source: crate::hash::sha256_hex(
+            &serde_json::to_vec(&(spans, &body["message"], &body["children"])).ok()?,
+        ),
     })
 }
 

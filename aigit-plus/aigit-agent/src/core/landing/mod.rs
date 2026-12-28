@@ -18,7 +18,7 @@ use super::state::DirState;
 use serde_json::Value;
 
 pub(in crate::core) use decide::wait;
-pub(in crate::core) use inherited::review_idle;
+pub(in crate::core) use inherited::{review_pending, wake_review};
 pub(in crate::core) use outcome::{
     MainGuard, SettleAt, active_env_fault, active_rejection, advance_main, is_stale_landing_note,
     is_suppressed_by_main_conflict, prefetch_failure_files, prefetch_queue_alarm_files,
@@ -42,6 +42,7 @@ pub(in crate::core) fn on_session_reset(dir: &mut DirState) {
 pub(in crate::core) fn on_change_closed(dir: &mut DirState) {
     state::clear_progress(dir);
     dir.landing.check_starts.clear();
+    dir.landing.check_definitions.clear();
     dir.landing.local_starts.clear();
     dir.landing.reported_env_entry = None;
     outcome::withdraw_queue_alarms(dir);
@@ -50,6 +51,7 @@ pub(in crate::core) fn on_change_closed(dir: &mut DirState) {
 /// Clear in-flight check-start snapshots once a lead turn ends confirmed idle.
 pub(in crate::core) fn on_confirmed_idle(dir: &mut DirState) {
     dir.landing.check_starts.clear();
+    dir.landing.check_definitions.clear();
     dir.landing.local_starts.clear();
 }
 
@@ -79,6 +81,13 @@ pub(in crate::core) fn on_check_start(
     let key = hold::tool_key(agent, tool.id.as_deref());
     local::start(&mut dir.landing, place, tool, &key);
     let ver = dir.repo.version.clone().unwrap_or_default();
+    if !ver.is_empty()
+        && tool.command.as_deref().is_some_and(inherited::may_compare)
+        && super::place::same_dir(&place.root, &place.cwd)
+        && let Some(definition) = inherited::configured_definition(&place.root)
+    {
+        dir.landing.record_check_definition(key.clone(), definition);
+    }
     dir.landing.record_check_start(key, ver);
 }
 

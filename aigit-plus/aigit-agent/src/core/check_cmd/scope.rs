@@ -44,6 +44,27 @@ pub(super) fn exec_command<'a>(words: &'a [&'a str]) -> (&'a [&'a str], Option<&
     }
 }
 
+pub(in crate::core) fn is_public_check(command: &str) -> bool {
+    let Some(words) = simple_words(command) else {
+        return false;
+    };
+    let args: Vec<_> = words.iter().map(String::as_str).collect();
+    public_check(&args)
+}
+
+pub(super) fn public_check(words: &[&str]) -> bool {
+    matches!(
+        test_command(words),
+        Some((
+            [
+                "fast" | "run" | "history" | "_review" | "_fast" | "_worker",
+                ..
+            ],
+            _
+        ))
+    )
+}
+
 pub(in crate::core) fn is_local(command: &str) -> bool {
     if !command.contains("local") {
         return false;

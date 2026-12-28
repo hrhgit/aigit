@@ -10,7 +10,11 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::process::Stdio;
 
-fn rounds(repo: &Repo, config: &Config, commit: Option<&str>) -> Result<Vec<Conclusion>> {
+pub(crate) fn rounds(
+    repo: &Repo,
+    config: &Config,
+    commit: Option<&str>,
+) -> Result<Vec<Conclusion>> {
     let Some(db) = StateDb::open_if_exists(&shared::db_dir(repo, config))? else {
         return Ok(Vec::new());
     };

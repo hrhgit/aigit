@@ -20,6 +20,7 @@ pub(super) fn fingerprint(config: &Config) -> String {
         }
     }
     let mut bytes = Vec::new();
+    push_field(&mut bytes, "build-context-v1");
     push_field(&mut bytes, &config.environment);
     push_field(&mut bytes, &config.jobs.to_string());
     for (name, value) in &env {

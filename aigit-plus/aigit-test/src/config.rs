@@ -47,6 +47,7 @@ pub struct BlockConfig {
 pub struct Config {
     pub(crate) fast_commands: BTreeMap<String, String>,
     pub(crate) fingerprint: String,
+    pub(crate) comparison_config: String,
     pub mode: Mode,
     pub runner: Option<String>,
     pub environment: String,
@@ -140,6 +141,15 @@ impl Config {
         let mut config = Config {
             fast_commands: BTreeMap::new(),
             fingerprint: aigit_plugin_kit::diagnostics::fingerprint(&fields)?,
+            comparison_config: aigit_plugin_kit::diagnostics::fingerprint(
+                &fields
+                    .iter()
+                    .filter(|(key, _)| {
+                        !matches!(key.as_str(), "aigit-test.runner" | "aigit-test.dir")
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )?,
             mode: Mode::Part,
             runner: None,
             environment: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),

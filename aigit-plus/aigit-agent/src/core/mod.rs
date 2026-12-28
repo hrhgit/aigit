@@ -95,6 +95,13 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
     match name {
         "on-event" => Some(events::on_event()),
         "_tick" => Some(events::tick(&cwd)),
+        "_review-checks" => Some(match landing::review_pending(&cwd) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("aigit-agent: {e}");
+                1
+            }
+        }),
         "queue" | "steer" => Some(direct::command(name, rest, leading_json)),
         "note" | "tell" => {
             let value = tell::tell(&cwd, rest).unwrap_or_else(|refused| refused);

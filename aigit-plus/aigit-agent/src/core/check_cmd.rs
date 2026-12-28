@@ -22,7 +22,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 mod scope;
-pub(super) use scope::{covers, is_local, local_scope};
+pub(super) use scope::{covers, is_local, is_public_check, local_scope};
 
 /// Target scopes proved by a passing check. If the whole command failed,
 /// require a successful recheck covering all possible failed targets only
@@ -96,7 +96,7 @@ fn match_segment<'a>(
     extra_fn: &mut Option<impl FnOnce() -> &'a [String]>,
     extra_slice: &mut Option<&'a [String]>,
 ) -> Option<&'a str> {
-    if words.is_empty() {
+    if words.is_empty() || scope::public_check(words) {
         return None;
     }
     if let Some(m) = match_prefix_list(words, CHECKS.split(',').map(str::trim)) {
