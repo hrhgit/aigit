@@ -264,7 +264,7 @@ fn send(
             &local_machine,
             from_agent.clone(),
             target.machine.clone(),
-            target.to_agent.clone(),
+            Some(target.to_agent.clone()),
             target.to_session.clone(),
             body.to_string(),
         ))

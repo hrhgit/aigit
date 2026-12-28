@@ -14,7 +14,7 @@ pub struct Machine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub machine: String,
-    pub to_agent: Option<String>,
+    pub to_agent: String,
     pub to_session: Option<String>,
 }
 
@@ -24,11 +24,10 @@ pub const NEW_SESSION: &str = "@new:v1";
 
 impl Resolved {
     pub fn with_session_default(mut self) -> Result<Self> {
-        let session = self.to_session.as_deref().or_else(|| {
-            self.to_agent
-                .as_deref()
-                .and_then(|address| split_address(address).1)
-        });
+        let session = self
+            .to_session
+            .as_deref()
+            .or_else(|| split_address(&self.to_agent).1);
         if session == Some(NEW_SESSION) {
             return err("argument", "@new:v1 是新会话的保留地址，请省略会话号");
         }
@@ -70,20 +69,17 @@ pub fn resolve(
     }
 
     if let Some(machine) = find_machine(start, destination)? {
-        let default_agent;
         let agent = match to_agent {
-            Some(agent) => agent,
-            None => {
-                default_agent = receiver_default(&machine)?;
-                &default_agent
-            }
+            Some(agent) => agent.to_owned(),
+            None => receiver_default(&machine)?,
         };
         return resolve_known_machine(
             state,
             machine,
             session_query,
-            Some(agent),
+            agent,
             is_machine_id(destination),
+            to_agent.is_none(),
         );
     }
     if session_query.is_some() {
@@ -91,11 +87,8 @@ pub fn resolve(
     }
 
     let target = resolve_global_title(state, destination, to_agent)?;
-    if to_agent.is_none() && target.to_agent.as_ref() != Some(&receiver_default(&target.machine)?) {
-        return err(
-            "to_agent_required",
-            "会话所属 Agent 与收件机默认值不同，请明确填写 --to-agent 类型",
-        );
+    if to_agent.is_none() && target.to_agent != receiver_default(&target.machine)? {
+        return Err(default_mismatch());
     }
     Ok(target)
 }
@@ -188,12 +181,20 @@ fn machine_list(start: &Path) -> Result<Vec<Machine>> {
     Ok(machines)
 }
 
+fn default_mismatch() -> Error {
+    Error::new(
+        "to_agent_required",
+        "会话所属 Agent 与收件机默认值不同，请明确填写 --to-agent 类型",
+    )
+}
+
 fn resolve_known_machine(
     state: &Directory,
     machine: String,
     session_query: Option<&str>,
-    to_agent: Option<&str>,
+    to_agent: String,
     allow_unknown_session: bool,
+    used_default: bool,
 ) -> Result<Resolved> {
     let Some(query) = session_query
         .map(str::trim)
@@ -201,74 +202,47 @@ fn resolve_known_machine(
     else {
         return Ok(Resolved {
             machine,
-            to_agent: to_agent.map(str::to_owned),
+            to_agent,
             to_session: None,
         });
     };
-
-    let address = to_agent.map(split_address);
-    let host = address.map(|(host, _)| host);
-    let exact_session = address.and_then(|(_, session)| session);
     let sessions = state
         .sessions
         .get(&machine)
         .map(|snapshot| snapshot.sessions.as_slice())
         .unwrap_or(&[]);
-    if let Some(session) = exact_session
-        && session != query
-    {
-        return Err(Error::new(
-            "argument",
-            "--to-agent 已包含会话号，不能再用不同的 --to-session",
-        ));
+    let mut title_matches = Vec::new();
+    let mut matches_other_agent = false;
+    for entry in sessions {
+        let by_id = entry.session == query;
+        let by_title = entry
+            .title
+            .as_deref()
+            .is_some_and(|title| title.eq_ignore_ascii_case(query));
+        if entry.agent != to_agent {
+            matches_other_agent |= by_id || by_title;
+        } else if by_id {
+            return Ok(Resolved {
+                machine,
+                to_agent,
+                to_session: Some(query.to_owned()),
+            });
+        } else if by_title {
+            title_matches.push(entry);
+        }
     }
-
-    let session_ids: Vec<_> = sessions
-        .iter()
-        .filter(|entry| host.is_none_or(|wanted| entry.agent == wanted))
-        .filter(|entry| exact_session.is_none_or(|wanted| entry.session == wanted))
-        .filter(|entry| entry.session == query)
-        .collect();
-    if !session_ids.is_empty() {
-        return Ok(Resolved {
-            machine,
-            to_agent: to_agent.map(str::to_owned),
-            to_session: Some(query.to_owned()),
-        });
-    }
-
-    let title_matches: Vec<_> = sessions
-        .iter()
-        .filter(|entry| host.is_none_or(|wanted| entry.agent == wanted))
-        .filter(|entry| exact_session.is_none_or(|wanted| entry.session == wanted))
-        .filter(|entry| {
-            entry
-                .title
-                .as_deref()
-                .is_some_and(|title| title.eq_ignore_ascii_case(query))
-        })
-        .collect();
     match title_matches.as_slice() {
         [entry] => Ok(Resolved {
             machine,
-            to_agent: Some(entry.agent.clone()),
+            to_agent,
             to_session: Some(entry.session.clone()),
         }),
-        [] if allow_unknown_session
-            && !sessions.iter().any(|entry| {
-                entry.session == query
-                    || entry
-                        .title
-                        .as_deref()
-                        .is_some_and(|title| title.eq_ignore_ascii_case(query))
-            }) =>
-        {
-            Ok(Resolved {
-                machine,
-                to_agent: to_agent.map(str::to_owned),
-                to_session: Some(query.to_owned()),
-            })
-        }
+        [] if used_default && matches_other_agent => Err(default_mismatch()),
+        [] if allow_unknown_session => Ok(Resolved {
+            machine,
+            to_agent,
+            to_session: Some(query.to_owned()),
+        }),
         [] => Err(Error::new(
             "target_not_found",
             format!(
@@ -305,7 +279,7 @@ fn resolve_global_title(
     match matches.as_slice() {
         [(machine, session)] => Ok(Resolved {
             machine: (*machine).clone(),
-            to_agent: Some(session.agent.clone()),
+            to_agent: session.agent.clone(),
             to_session: Some(session.session.clone()),
         }),
         [] => Err(Error::new(
@@ -375,12 +349,13 @@ mod tests {
             &state(),
             "machine-a".into(),
             Some("session-a"),
-            Some("codex"),
+            "codex".into(),
+            false,
             false,
         )
         .unwrap();
         assert_eq!(resolved.machine, "machine-a");
-        assert_eq!(resolved.to_agent.as_deref(), Some("codex"));
+        assert_eq!(resolved.to_agent, "codex");
         assert_eq!(resolved.to_session.as_deref(), Some("session-a"));
     }
 
@@ -397,7 +372,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.machine, machine);
-        assert_eq!(resolved.to_agent.as_deref(), Some("codex"));
+        assert_eq!(resolved.to_agent, "codex");
         assert_eq!(resolved.to_session.as_deref(), Some("session-a"));
     }
 
@@ -407,11 +382,12 @@ mod tests {
             &state(),
             "machine-a".into(),
             Some("remote test"),
-            None,
+            "codex".into(),
+            false,
             false,
         )
         .unwrap();
-        assert_eq!(resolved.to_agent.as_deref(), Some("codex"));
+        assert_eq!(resolved.to_agent, "codex");
         assert_eq!(resolved.to_session.as_deref(), Some("session-a"));
     }
 
@@ -450,7 +426,8 @@ mod tests {
             &state(),
             "machine-a".into(),
             Some("missing title"),
-            None,
+            "codex".into(),
+            false,
             false,
         )
         .unwrap_err();

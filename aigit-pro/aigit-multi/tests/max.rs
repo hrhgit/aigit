@@ -327,6 +327,27 @@ fn messages_resolve_machine_names_and_session_titles() {
     assert_ok(&run(receiver, "message", &["sessions"]));
     let mismatch = run(sender, "message", &["send", title, "wrong agent"]);
     assert_eq!(mismatch.json["error"], "to_agent_required", "{mismatch:?}");
+    let wrong_host = run(
+        sender,
+        "message",
+        &[
+            "send",
+            &receiver_id,
+            "wrong session",
+            "--to-session",
+            "session-named",
+        ],
+    );
+    assert_eq!(
+        wrong_host.json["error"], "to_agent_required",
+        "{wrong_host:?}"
+    );
+    let explicit = assert_ok(&run(
+        sender,
+        "message",
+        &["send", title, "override", "--to-agent", "codex"],
+    ));
+    assert_eq!(explicit["message"]["to_session"], "session-named");
     receiver.config("aigit-message.defaultAgent", "codex");
     assert_ok(&run(receiver, "message", &["sessions"]));
     let named = assert_ok(&run(
