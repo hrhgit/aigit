@@ -123,7 +123,10 @@ fn clearing_the_receivers_default_agent_survives_a_late_copy() {
     mail.update_default_agent("b", 20, None);
     mail.merge(previous).unwrap();
     let directory = mail.directory();
-    assert_eq!(directory.default_agents["a"].agent.as_deref(), Some("codex"));
+    assert_eq!(
+        directory.default_agents["a"].agent.as_deref(),
+        Some("codex")
+    );
     assert!(directory.default_agents["b"].agent.is_none());
     assert_eq!(directory.default_agents["b"].seen_at, 21);
 }

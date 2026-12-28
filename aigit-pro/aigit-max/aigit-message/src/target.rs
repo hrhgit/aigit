@@ -1,5 +1,6 @@
 //! Resolve human-facing machine and session names to exact message targets.
 
+use crate::store;
 use aigit_max_kit::{AgentSession, Directory, split_address};
 use aigit_plugin_kit::{Error, Result, aigit, err, git::Git};
 use std::path::Path;
@@ -22,8 +23,7 @@ pub struct Resolved {
 pub const NEW_SESSION: &str = "@new:v1";
 
 impl Resolved {
-    /// 先按标题和完整地址找已有会话。默认宿主只决定新开哪一种会话。
-    pub fn with_session_default(mut self, git: &Git) -> Result<Self> {
+    pub fn with_session_default(mut self) -> Result<Self> {
         let session = self.to_session.as_deref().or_else(|| {
             self.to_agent
                 .as_deref()
@@ -33,19 +33,27 @@ impl Resolved {
             return err("argument", "@new:v1 是新会话的保留地址，请省略会话号");
         }
         if session.is_none() {
-            if self.to_agent.is_none() {
-                let host = git
-                    .config("aigit-message.defaultAgent")?
-                    .unwrap_or_else(|| "codex".into());
-                if host.trim().is_empty() || host.contains('/') {
-                    return err("config", "aigit-message.defaultAgent 请只填 Agent 类型");
-                }
-                self.to_agent = Some(host);
-            }
             self.to_session = Some(NEW_SESSION.into());
         }
         Ok(self)
     }
+}
+
+/// 只用收件机自己公布的记录，其他机器留存的副本可能已经过期。
+pub fn receiver_default(git: &Git, start: &Path, machine: &str) -> Result<String> {
+    if let Some(oid) = message_oid(start, machine)?
+        && let Some(snapshot) = store::published(git, &oid)?
+            .directory()
+            .default_agents
+            .remove(machine)
+        && let Some(agent) = snapshot.agent
+    {
+        return Ok(agent);
+    }
+    err(
+        "to_agent_required",
+        format!("收件机器 {machine} 未公布默认 Agent，请填写 --to-agent 类型"),
+    )
 }
 
 pub fn resolve(
@@ -54,6 +62,7 @@ pub fn resolve(
     destination: &str,
     session_query: Option<&str>,
     to_agent: Option<&str>,
+    receiver_default: impl FnOnce(&str) -> Result<String>,
 ) -> Result<Resolved> {
     let destination = destination.trim();
     if destination.is_empty() {
@@ -61,11 +70,19 @@ pub fn resolve(
     }
 
     if let Some(machine) = find_machine(start, destination)? {
+        let default_agent;
+        let agent = match to_agent {
+            Some(agent) => agent,
+            None => {
+                default_agent = receiver_default(&machine)?;
+                &default_agent
+            }
+        };
         return resolve_known_machine(
             state,
             machine,
             session_query,
-            to_agent,
+            Some(agent),
             is_machine_id(destination),
         );
     }
@@ -73,7 +90,14 @@ pub fn resolve(
         return Err(unknown_machine(destination));
     }
 
-    resolve_global_title(state, destination, to_agent)
+    let target = resolve_global_title(state, destination, to_agent)?;
+    if to_agent.is_none() && target.to_agent.as_ref() != Some(&receiver_default(&target.machine)?) {
+        return err(
+            "to_agent_required",
+            "会话所属 Agent 与收件机默认值不同，请明确填写 --to-agent 类型",
+        );
+    }
+    Ok(target)
 }
 
 /// 查询和发送共用同一份机器目录。只有发送时可以把未命中的名称当作会话标题。
@@ -230,11 +254,21 @@ fn resolve_known_machine(
             to_agent: Some(entry.agent.clone()),
             to_session: Some(entry.session.clone()),
         }),
-        [] if allow_unknown_session => Ok(Resolved {
-            machine,
-            to_agent: to_agent.map(str::to_owned),
-            to_session: Some(query.to_owned()),
-        }),
+        [] if allow_unknown_session
+            && !sessions.iter().any(|entry| {
+                entry.session == query
+                    || entry
+                        .title
+                        .as_deref()
+                        .is_some_and(|title| title.eq_ignore_ascii_case(query))
+            }) =>
+        {
+            Ok(Resolved {
+                machine,
+                to_agent: to_agent.map(str::to_owned),
+                to_session: Some(query.to_owned()),
+            })
+        }
         [] => Err(Error::new(
             "target_not_found",
             format!(
@@ -359,6 +393,7 @@ mod tests {
             machine,
             Some("session-a"),
             Some("codex"),
+            |_| panic!("explicit addresses do not need a default"),
         )
         .unwrap();
         assert_eq!(resolved.machine, machine);

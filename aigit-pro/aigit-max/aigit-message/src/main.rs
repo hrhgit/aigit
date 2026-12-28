@@ -6,7 +6,7 @@ mod store;
 mod target;
 mod turns;
 
-use aigit_max_kit::{MessageState, split_address};
+use aigit_max_kit::{MessageState, split_address, valid_agent_type};
 use aigit_plugin_kit::{Global, Result, err, git::Git};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -40,10 +40,10 @@ enum Command {
         to_machine: String,
         /// 消息正文。
         body: String,
-        /// 新会话用的 Agent（默认读 aigit-message.defaultAgent，未设置用 codex），或 Agent/会话号。
+        /// 收件 Agent 类型或 类型/会话号。仅当收件机公布了默认类型时可省略。
         #[arg(long)]
         to_agent: Option<String>,
-        /// 投给已有会话，写会话号或标题。可用 --to-agent 限定类型。
+        /// 投给已有会话，写会话号或标题。省略时新开会话。
         #[arg(long)]
         to_session: Option<String>,
         /// 发件身份，默认取 AIGIT_AGENT，未设置时只标机器。
@@ -204,7 +204,7 @@ fn send(
         .or_else(|| std::env::var("AIGIT_AGENT").ok());
     if let Some(agent) = to_agent {
         let (host, id) = split_address(agent);
-        if host.is_empty() || id == Some("") || (id.is_some() && to_session.is_some()) {
+        if !valid_agent_type(host) || id == Some("") || (id.is_some() && to_session.is_some()) {
             return err(
                 "argument",
                 "请使用 --to-agent 类型 --to-session 会话号，或 --to-agent 类型/会话号",
@@ -214,12 +214,26 @@ fn send(
     if to_session.is_some_and(|query| query.trim().is_empty()) {
         return err("argument", "收件会话号不能为空");
     }
-    if !target::is_machine_id(to_machine) || to_session.is_some() {
+    if to_agent.is_none() {
+        if let Err(error) = sync_once(&start) {
+            return err(
+                "to_agent_required",
+                format!("无法同步收件机默认值，请填写 --to-agent 类型：{error}"),
+            );
+        }
+    } else if !target::is_machine_id(to_machine) || to_session.is_some() {
         let _ = sync_once(&start);
     }
     let state = sessions::directory(git)?;
-    let target = target::resolve(&start, &state, to_machine, to_session, to_agent)?
-        .with_session_default(git)?;
+    let target = target::resolve(
+        &start,
+        &state,
+        to_machine,
+        to_session,
+        to_agent,
+        |machine| target::receiver_default(git, &start, machine),
+    )?
+    .with_session_default()?;
     if !target::is_machine_id(&target.machine) {
         return err("target_lookup", "收件机器没有有效的 32 位机器号");
     }
@@ -357,6 +371,7 @@ fn sessions(
     let report = json!({
         "ok": true,
         "sessions": &entries,
+        "default_agents": &state.default_agents,
         "capabilities": &state.capabilities,
         "fresh": sync_error.is_none(),
         "sync_error": sync_error.clone(),

@@ -22,6 +22,17 @@ pub struct SessionSnapshot {
     pub sessions: Vec<AgentSession>,
 }
 
+/// 收件机主动公布的默认类型。清除配置也要上报，覆盖其他机器上的旧值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultAgentSnapshot {
+    pub seen_at: i64,
+    pub agent: Option<String>,
+}
+
+pub fn valid_agent_type(agent: &str) -> bool {
+    !agent.is_empty() && !agent.contains('/') && !agent.contains(char::is_whitespace)
+}
+
 /// Models and reasoning levels available from one host on a machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCapabilities {
@@ -67,6 +78,7 @@ pub struct TurnSnapshot {
 #[derive(Debug, Default)]
 pub struct Directory {
     pub sessions: BTreeMap<String, SessionSnapshot>,
+    pub default_agents: BTreeMap<String, DefaultAgentSnapshot>,
     pub capabilities: BTreeMap<String, CapabilitySnapshot>,
     pub turns: BTreeMap<String, TurnSnapshot>,
     pub errors: Vec<DirectoryError>,
@@ -79,6 +91,7 @@ pub struct DirectoryError {
 }
 
 const SESSIONS: &str = "sessions";
+const DEFAULT_AGENTS: &str = "default_agents";
 const CAPABILITIES: &str = "capabilities";
 const TURNS: &str = "turns";
 
@@ -91,6 +104,13 @@ impl MessageState {
                     !entry.agent.is_empty() && !entry.session.is_empty() && !entry.dir.is_empty()
                 })
         });
+        let default_agents = self.reports(
+            DEFAULT_AGENTS,
+            &mut errors,
+            |snapshot: &DefaultAgentSnapshot| {
+                snapshot.seen_at > 0 && snapshot.agent.as_deref().is_none_or(valid_agent_type)
+            },
+        );
         let capabilities = self.reports(
             CAPABILITIES,
             &mut errors,
@@ -112,6 +132,7 @@ impl MessageState {
         });
         Directory {
             sessions,
+            default_agents,
             capabilities,
             turns,
             errors,
@@ -158,6 +179,10 @@ impl MessageState {
         self.update_report::<Vec<AgentSession>>(SESSIONS, "sessions", machine, now, |previous| {
             update(previous)
         });
+    }
+
+    pub fn update_default_agent(&mut self, machine: &str, now: i64, agent: Option<String>) {
+        self.update_report(DEFAULT_AGENTS, "agent", machine, now, |_| agent);
     }
 
     pub fn update_turns(&mut self, machine: &str, now: i64, turns: Vec<AgentTurn>) {

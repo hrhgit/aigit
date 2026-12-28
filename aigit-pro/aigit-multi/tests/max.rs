@@ -198,7 +198,11 @@ fn machines_share_board_values_and_direct_messages() {
 
     let recipient = receiver.machine_id();
     sender.config("aigit-message.defaultAgent", "claude");
-    let refused = run(sender, "message", &["send", &recipient, "missing recipient"]);
+    let refused = run(
+        sender,
+        "message",
+        &["send", &recipient, "missing recipient"],
+    );
     assert_ne!(refused.code, 0, "{refused:?}");
     assert_eq!(refused.json["error"], "to_agent_required");
     receiver.config("aigit-message.defaultAgent", "codex");
@@ -217,12 +221,20 @@ fn machines_share_board_values_and_direct_messages() {
     assert_eq!(inbox["messages"][0]["body"], "Please review the plan");
     let attempt = &inbox["deliveries"][0]["attempts"][0];
     assert_eq!(attempt["outcome"]["code"], "no_dispatcher", "{attempt}");
-    let explicit = assert_ok(&run(sender, "message", &["send", "receiver", "check", "--to-agent", "demo"]));
+    let explicit = assert_ok(&run(
+        sender,
+        "message",
+        &["send", "receiver", "check", "--to-agent", "demo"],
+    ));
     assert_eq!(explicit["message"]["to_agent"], "demo");
     assert_eq!(explicit["message"]["to_session"], "@new:v1");
     receiver.config_unset("aigit-message.defaultAgent");
     assert_ok(&run(receiver, "message", &["sessions"]));
-    let removed = run(sender, "message", &["send", &recipient, "no longer configured"]);
+    let removed = run(
+        sender,
+        "message",
+        &["send", &recipient, "no longer configured"],
+    );
     assert_eq!(removed.json["error"], "to_agent_required", "{removed:?}");
     let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
     assert_eq!(inbox["messages"].as_array().unwrap().len(), 2);
@@ -300,7 +312,13 @@ fn messages_resolve_machine_names_and_session_titles() {
     for args in [
         &["send", title, "title only"][..],
         &["send", "receiver", "by title", "--to-session", title][..],
-        &["send", &receiver_id, "by id", "--to-session", "session-named"][..],
+        &[
+            "send",
+            &receiver_id,
+            "by id",
+            "--to-session",
+            "session-named",
+        ][..],
     ] {
         let missing = run(sender, "message", args);
         assert_eq!(missing.json["error"], "to_agent_required", "{missing:?}");
@@ -426,7 +444,15 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
     assert_ok(&run(
         sender,
         "message",
-        &["send", &dest, "下一轮", "--to-agent", "codex", "--to-session", session],
+        &[
+            "send",
+            &dest,
+            "下一轮",
+            "--to-agent",
+            "codex",
+            "--to-session",
+            session,
+        ],
     ));
 
     receiver.run_once_ok();

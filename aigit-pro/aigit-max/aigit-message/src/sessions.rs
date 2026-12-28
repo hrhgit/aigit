@@ -1,7 +1,7 @@
 //! Publish a repository's session directory and read live delivery targets.
 
 use crate::{store, turns};
-use aigit_max_kit::{AgentCapabilities, AgentSession, Directory};
+use aigit_max_kit::{AgentCapabilities, AgentSession, Directory, valid_agent_type};
 use aigit_plugin_kit::aigit::SessionDelivery;
 use aigit_plugin_kit::{Result, aigit, git::Git, now};
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         let live = live(start);
         (history.join().unwrap(), live, turns.join().unwrap())
     });
-    let (records, errors, unavailable) = match &history {
+    let (records, mut errors, unavailable) = match &history {
         Some((true, reply)) if reply["ok"] == true => (
             reply["sessions"]
                 .as_array()
@@ -39,9 +39,19 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         }
         _ => BTreeMap::new(),
     };
+    let default_agent = match git.config("aigit-message.defaultAgent")? {
+        Some(agent) if !valid_agent_type(&agent) => {
+            errors.push(
+                json!({"error":"config","message":"aigit-message.defaultAgent 请只填 Agent 类型"}),
+            );
+            None
+        }
+        agent => agent,
+    };
     let failed_hosts: BTreeSet<_> = errors.iter().filter_map(|e| e["agent"].as_str()).collect();
     store::update(git, &mut |state| {
         let seen_at = now();
+        state.update_default_agent(machine, seen_at, default_agent.clone());
         if let Some(turns) = &turns {
             state.update_turns(machine, seen_at, turns.clone());
         }
