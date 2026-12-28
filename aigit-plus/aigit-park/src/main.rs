@@ -48,8 +48,6 @@ enum Command {
     Check,
     /// 放弃放回，释放占位
     Drop { id: String },
-    #[command(hide = true)]
-    Tick,
     #[command(name = "_tick", hide = true)]
     DaemonTick,
     #[command(hide = true)]
@@ -103,7 +101,7 @@ fn run(cli: &Cli) -> Result<Value> {
             wake(&git, &store)?;
             Ok(json!({"ok":true}))
         }
-        Command::Tick | Command::Reconcile => worker(&git, &store, &client),
+        Command::Reconcile => worker(&git, &store, &client),
     }
 }
 

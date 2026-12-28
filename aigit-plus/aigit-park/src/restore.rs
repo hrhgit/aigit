@@ -45,6 +45,11 @@ pub fn reconcile(
         .iter()
         .find(|(dir, _)| journal.author.as_ref() == Some(dir))
         .map(|(_, version)| version);
+    if version.is_none() && main == &park.commit {
+        work::tell(git, id, &park.parked[0], &park.checks, &mut journal, None);
+        store.save(&name, &journal)?;
+        return Ok(Restore::Wait);
+    }
     let commit = version.map(|version| version.commit.as_str());
     let problem = if let Some(last) = &journal.attempt
         && last.main == *main

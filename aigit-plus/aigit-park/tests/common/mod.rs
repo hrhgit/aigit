@@ -1,0 +1,228 @@
+use aigit_plugin_kit::testing::{RunOut, TestRepo, WAIT_LIMIT, build_bin, wait_until};
+use serde_json::{Value, json};
+use std::fs;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub const PARK: &str = env!("CARGO_BIN_EXE_aigit-park");
+pub const OLD: &str = "value=old\n\napi=old\n\nbeta=initial\n";
+pub const BAD: &str = "value=broken\n\napi=new\n\nbeta=initial\n";
+pub const FIXED: &str = "value=fixed\n\napi=new\n\nbeta=initial\n";
+pub const AFTER_B: &str = "value=broken\n\napi=new\n\nbeta=landed\n";
+
+fn plugin(name: &str) -> &'static Path {
+    static TEST: OnceLock<PathBuf> = OnceLock::new();
+    static DAEMON: OnceLock<PathBuf> = OnceLock::new();
+    let bin = match name {
+        "aigit-test" => &TEST,
+        "aigit-daemon" => &DAEMON,
+        _ => panic!("unknown plugin {name}"),
+    };
+    bin.get_or_init(|| build_bin(Path::new(PARK), name, name))
+}
+
+pub struct Lab(TestRepo);
+
+impl Deref for Lab {
+    type Target = TestRepo;
+    fn deref(&self) -> &TestRepo {
+        &self.0
+    }
+}
+
+impl Lab {
+    pub fn new(name: &str) -> Self {
+        let mut lab = TestRepo::new("aigit-park-it", name, PARK);
+        lab.link_bin(PARK, "aigit-park");
+        lab.link_bin(plugin("aigit-test"), "aigit-test");
+        lab.add_extra_lock(lab.data_dir().join("park/worker.lock"));
+        lab.add_extra_lock(lab.data_dir().join("test/worker.lock"));
+        lab.add_extra_lock(lab.data_dir().join("test/fast/worker.lock"));
+        let repo = &lab.repo;
+        lab.write(repo, "api.txt", OLD);
+        lab.write(repo, "caller.txt", "call=none\n");
+        lab.write(repo, "progress.txt", "initial\n");
+        lab.git(repo, &["add", "-A"]);
+        lab.git(repo, &["commit", "-qm", "initial"]);
+        lab.init_aigit();
+        let compile = lab.root.join("compile");
+        lab.write_exec(
+            &compile,
+            r#"#!/bin/sh
+set -eu
+fail() {
+    printf '{"reason":"compiler-message","target":{"name":"app"},"message":{"level":"error","message":"%s","code":{"code":"E0308"},"spans":[{"is_primary":true,"file_name":"%s","line_start":1,"column_start":1}]}}\n' "$2" "$1"
+    echo '{"reason":"build-finished","success":false}'
+    exit 1
+}
+if grep -q value=broken api.txt; then fail api.txt 'broken API'; fi
+if grep -q call=new caller.txt && ! grep -q api=new api.txt; then fail caller.txt 'new API missing'; fi
+if test -f late.txt && grep -q call=old late.txt && grep -q api=new api.txt; then fail late.txt 'old API missing'; fi
+if test -f pending.txt && grep -q call=new pending.txt && ! grep -q api=new api.txt; then fail pending.txt 'draft needs new API'; fi
+"#,
+        );
+        lab.config("aigit-test.fastCmd", compile.to_str().unwrap());
+        lab.config("aigit-test.cmd", "true");
+        lab.write_exec(
+            lab.bin_dir.join("aigit-agent"),
+            &format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$PWD\" \"$*\" >> '{}'\necho '{{\"ok\":true}}'\n",
+                lab.root.join("tells").display()
+            ),
+        );
+        let lab = Self(lab);
+        lab.fast();
+        lab
+    }
+
+    pub fn park(&self, args: &[&str]) -> Value {
+        let mut full = vec!["park"];
+        full.extend_from_slice(args);
+        self.aigit(&self.repo, &full)
+    }
+
+    pub fn fast(&self) {
+        self.aigit(&self.repo, &["test", "_fast"]);
+    }
+
+    pub fn enable(&self) {
+        // Drive the real worker synchronously in cases that interleave steps.
+        self.config("aigit.daemon.park", "v1");
+    }
+
+    pub fn install(&self) {
+        self.link_bin(plugin("aigit-daemon"), "aigit-daemon");
+        let rejected = self.aigit_raw(&self.repo, &["park", "install"], &[], None);
+        assert_eq!(rejected.json["error"], "daemon_required", "{rejected:?}");
+        // The daemon stores its enrolled repos in the isolated global config.
+        // Tests drive its real run --once entrypoint without starting a login service.
+        self.git(
+            &self.repo,
+            &[
+                "config",
+                "--global",
+                "--add",
+                "aigit-daemon.repo",
+                self.repo.join(".git").to_str().unwrap(),
+            ],
+        );
+        assert_eq!(self.park(&["install"])["installed"], true);
+    }
+
+    pub fn land(&self, dir: &Path, paths: &[(&str, &str)]) -> String {
+        for (path, text) in paths {
+            self.write(dir, path, text);
+        }
+        let done = self.aigit(dir, &["land"]);
+        assert_eq!(done["entry"]["state"], "landed", "{done}");
+        self.settle();
+        done["entry"]["landed"]
+            .as_str()
+            .map_or_else(|| self.main_commit(), str::to_owned)
+    }
+
+    pub fn repair(&self, author: &Path) {
+        let before = self.read(author, "api.txt");
+        assert!(before.contains("value=broken"), "{before}");
+        self.write(
+            author,
+            "api.txt",
+            &before.replace("value=broken", "value=fixed"),
+        );
+        self.git(author, &["add", "api.txt"]);
+        self.git(author, &["commit", "-qm", "repair"]);
+        self.aigit(author, &["publish"]);
+    }
+
+    pub fn hold(&self, dir: &Path) -> bool {
+        self.aigit(dir, &["hold"])["holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hold| {
+                hold["key"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("park-"))
+            })
+    }
+
+    pub fn status(&self) -> Value {
+        self.park(&["status"])
+    }
+
+    pub fn reconcile(&self) -> Value {
+        self.park(&["_reconcile"])
+    }
+
+    pub fn id(&self) -> String {
+        self.status()["parks"][0]["id"].as_str().unwrap().to_owned()
+    }
+
+    pub fn message(&self, commit: &str) -> String {
+        self.git(&self.repo, &["show", "-s", "--format=%B", commit])
+    }
+
+    pub fn count(&self, trailer: &str) -> usize {
+        self.git(
+            &self.repo,
+            &[
+                "log",
+                "--first-parent",
+                "--format=%H",
+                &format!("--grep=^{trailer}:"),
+                "refs/aigit/main",
+            ],
+        )
+        .lines()
+        .count()
+    }
+
+    pub fn wait(&self, description: &str, condition: impl FnMut() -> bool) {
+        wait_until(description, WAIT_LIMIT, condition);
+    }
+
+    pub fn tells(&self) -> String {
+        fs::read_to_string(self.root.join("tells")).unwrap_or_default()
+    }
+
+    pub fn external(&self, dir: &Path, message: &str, paths: &[(&str, &str)]) -> String {
+        for (path, text) in paths {
+            self.write(dir, path, text);
+        }
+        self.git(dir, &["add", "-A"]);
+        self.git(dir, &["commit", "-qm", message]);
+        let head = self.git(dir, &["rev-parse", "HEAD"]);
+        let request = json!({"protocol":2,"op":"advance","commit":head});
+        let out = self.aigit_raw(
+            &self.repo,
+            &["request"],
+            &[],
+            Some(request.to_string().as_bytes()),
+        );
+        assert_eq!(out.json["ok"], true, "{out:?}");
+        self.settle();
+        head
+    }
+
+    pub fn wrapper(&self, content: &str) -> PathBuf {
+        let path = self.root.join("wrap-aigit");
+        let root = self.root.display();
+        let exe = self.aigit.display();
+        self.write_exec(
+            &path,
+            &format!("#!/bin/sh\nset -eu\nroot='{root}'\nreal='{exe}'\n{content}\n"),
+        );
+        path
+    }
+
+    pub fn through(&self, wrapper: &Path) -> RunOut {
+        self.exec(
+            PARK,
+            &self.repo,
+            &["_reconcile", "--json"],
+            &[("AIGIT_EXE", wrapper.to_str().unwrap())],
+            None,
+        )
+    }
+}
