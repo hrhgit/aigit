@@ -3,7 +3,7 @@ use crate::contract::CONTRACT_VERSION;
 use aigit_host_kit::{
     launch::{LaunchError, LaunchFrame, LaunchPlan, LaunchRequest},
     models::ModelList,
-    recent::{MarkerMatch, RecentFrame, Said},
+    recent::{MarkerMatch, MarkerWindow, RecentFrame, Said},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -65,7 +65,7 @@ pub(crate) fn recent(
     session: &str,
     last: usize,
 ) -> Result<Vec<Said>, LaunchError> {
-    recent_reply(cwd, id, session, last, None, "said")
+    recent_reply(cwd, id, session, last, None, None, "said")
 }
 
 pub(crate) fn recent_marker(
@@ -73,8 +73,9 @@ pub(crate) fn recent_marker(
     id: &str,
     session: &str,
     marker: &str,
+    window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
-    recent_reply(cwd, id, session, 1, Some(marker), "marker_match")
+    recent_reply(cwd, id, session, 1, Some(marker), window, "marker_match")
 }
 
 fn recent_reply<T: DeserializeOwned>(
@@ -83,6 +84,7 @@ fn recent_reply<T: DeserializeOwned>(
     session: &str,
     last: usize,
     marker: Option<&str>,
+    window: Option<MarkerWindow>,
     key: &str,
 ) -> Result<T, LaunchError> {
     let (program, metadata) = declared(cwd, id)?;
@@ -92,15 +94,20 @@ fn recent_reply<T: DeserializeOwned>(
             format!("宿主 {id} 不能读会话记录"),
         ));
     }
+    let window_supported = metadata["session_recent_window"] == true;
     let frame = RecentFrame {
         version: CONTRACT_VERSION,
         id: id.to_owned(),
         session: session.to_owned(),
         last,
         marker: marker.map(str::to_owned),
+        window: window.filter(|_| window_supported),
     };
-    let reply = process::invoke_typed(&program, "recent", cwd, &frame)
+    let mut reply: Value = process::invoke_typed(&program, "recent", cwd, &frame)
         .map_err(|error| LaunchError::new("recent_failed", error.message()))?;
+    if window.is_some() && !window_supported && reply["marker_match"] == "missing" {
+        reply["marker_match"] = Value::String("unknown".into());
+    }
     accepted(reply, id, key)
 }
 
