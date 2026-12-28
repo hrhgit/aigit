@@ -56,12 +56,12 @@ fn offered(host: &dyn Host, facts: &HookInput) -> Vec<Lookup> {
 }
 
 fn receive(input: &mut impl BufRead) -> Result<Response, String> {
-    let frame: Response = frame::read_line(input, "读取底座回复")?;
+    let frame: Response = frame::read_line(input, "读取 aigit-agent 回复")?;
     if frame.version != CONTRACT_VERSION {
-        return Err("底座协议版本不匹配".into());
+        return Err("aigit-agent 协议版本不匹配".into());
     }
     if !frame.ok {
-        return Err(frame.message.unwrap_or_else(|| "底座拒绝了请求".into()));
+        return Err(frame.message.unwrap_or_else(|| "aigit-agent 拒绝了请求".into()));
     }
     Ok(frame)
 }
@@ -95,7 +95,7 @@ pub fn exchange(
             || message.ack.is_some()
             || message.confirmed.is_some()
         {
-            return Err("底座请求了本次未提供的查询或混入回复".into());
+            return Err("aigit-agent 请求了本次未提供的查询或混入回复".into());
         }
         let result = match lookup {
             Lookup::Lineage => json!(host.resolve_lineage(event).and_then(
@@ -123,11 +123,11 @@ pub fn exchange(
         message.reply,
         message.ack,
     ) else {
-        return Err("底座没有返回完整的回复".into());
+        return Err("aigit-agent 没有返回完整的回复".into());
     };
     if !request.facts.replies.allows(&reply) || (ack && matches!(reply.non_empty(), Reply::Nothing))
     {
-        return Err("本次调用无法交付底座回复".into());
+        return Err("本次调用无法交付 aigit-agent 回复".into());
     }
     let (rendered, carries_reply) = host.render_for_delivery(event, &reply);
     let written = native_out

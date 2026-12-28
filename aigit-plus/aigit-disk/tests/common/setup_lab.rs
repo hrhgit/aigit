@@ -1,4 +1,4 @@
-//! `aigit setup` + `aigit disk` 联动测试使用隔离的 `HOME`/`PATH`、真实的安装程序、底座和 Claude、Codex 适配器、
+//! `aigit setup` + `aigit disk` 联动测试使用隔离的 `HOME`/`PATH`、真实的安装程序、`aigit-agent` 和 Claude、Codex 适配器、
 //! 假的 `claude`、`agy` 和可发现但项目操作不得调用的 `codex`，宿主插件包放在 `<root>/hosts/`。
 
 use super::DISK;

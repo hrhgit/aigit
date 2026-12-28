@@ -9,10 +9,10 @@
 | `aigit-agent-demo` | 独立可执行适配器入口（`chmod +x`），与同目录 `demo_host/` 最小运行时包一并复制到任意绝对路径使用 |
 | `demo_host/` | 适配器运行时模块（`common.py`、`exclude.py`、`setup.py`、`hooks.py`），仅用 Python 3 标准库 |
 | `smoke.py` | 指定 `--bin-dir` 运行隔离端到端 smoke 的脚本（临时仓库 + 隔离 HOME + 隔离 PATH） |
-| `demo_test_support.py` | 非运行时测试共用夹具（隔离环境、临时仓库/工作树、mock 底座脚本等，不供适配器运行时导入） |
+| `demo_test_support.py` | 非运行时测试共用夹具（隔离环境、临时仓库/工作树、mock `aigit-agent` 脚本等，不供适配器运行时导入） |
 | `mock_v1_bins.py` | 非运行时 mock v1 `aigit`/`aigit-setup`/`aigit-agent` 夹具，供 `test_smoke.py` 验证 `smoke.py` |
 | `test_demo_host.py` | 适配器及 `demo_host/` 复制部署与 `setup` / `hook` / `wake` 协议自测（含失败场景与对照） |
-| `test_demo_fastpath.py` | 普通 `before_tool` 零底座短路、异常事实、未知值与异常回复保全自测 |
+| `test_demo_fastpath.py` | 普通 `before_tool` 零 `aigit-agent` 短路、异常事实、未知值与异常回复保全自测 |
 | `test_demo_ownership.py` | 同路径重建工作树、git dir 独立归属证据、旧无证据修复提示与 `info/exclude` 保护回归 |
 | `test_exclude_scope.py` | 跨工作树 Git 可见性、已跟踪同名路径、否定规则、等价外部规则、未闭合块与安全移除回归 |
 | `test_smoke.py` | 用 `mock_v1_bins.py` 生成的临时 mock v1 二进制目录验证 `smoke.py` 自身逻辑与故障检测 |
@@ -76,9 +76,9 @@ printf '{"version":1,"id":"demo","op":"plan","scope":"project","dirs":["/tmp/wt1
 
 模拟宿主在工作目录触发原生 hook。适配器解析输入后：
 - 仅在明确无歧义的普通 `before_tool`（单一工具名为 `edit`/`read`/`search`，`tool_input`/`arguments` 缺省或为对象，无 `task_id`，且所有 `background`/`run_in_background` 严格为 `false`/`null`/缺省）时**直接快速短路退出 0**，额外 `aigit-agent`/`aigit`/`git` 进程数为 0；
-- 异常或信息不足的 `before_tool`（如非布尔 `background: 0`/`"true"`、相互冲突的 `background` 标志、非对象 `tool_input`/`arguments`、冲突或非法 `tool_name`/`name`、`task_id`、未知工具名）绝不短路且不盲猜 `background=false`；冲突或非法的 `hook`/`event` 字段直接报错退出；`write` 携带全部 `path`/`file_path` 交底座做整文件覆写保护（有效路径下不附带多余占位），`after_tool` 中缺失/非布尔/冲突的 `ok`/`background` 与不完整局部读范围保持未知，不盲猜成功或整文件已读；
-- 其余事件以 `cwd=工作目录` 启动 `aigit-agent host hook demo <适配器绝对路径>`，发送一行 `HookInput` JSON（`version: 1`、`event.host: "demo"`、`event.raw: null`、附 `wake` 与 `wake_witness.address`），按 `replies` 能力与底座返回的 `reply` 渲染原生输出；
-- 严格校验底座 `ack`（须为布尔值）与 `reply` 结构：当 `ack: true` 时先将原生回复写出并 `flush`，再在原连接发 `{"version":1,"written":true}\n` 并等待 `confirmed`；若回复未知/格式异常/空内容/不被本次 `replies` 允许或写出 `stdout` 失败，绝不虚报 `written: true`，而是回发 `{"version":1,"written":false}\n`（或断开）以保全待办并以非零码退出。
+- 异常或信息不足的 `before_tool`（如非布尔 `background: 0`/`"true"`、相互冲突的 `background` 标志、非对象 `tool_input`/`arguments`、冲突或非法 `tool_name`/`name`、`task_id`、未知工具名）绝不短路且不盲猜 `background=false`；冲突或非法的 `hook`/`event` 字段直接报错退出；`write` 携带全部 `path`/`file_path` 交 `aigit-agent` 做整文件覆写保护（有效路径下不附带多余占位），`after_tool` 中缺失/非布尔/冲突的 `ok`/`background` 与不完整局部读范围保持未知，不盲猜成功或整文件已读；
+- 其余事件以 `cwd=工作目录` 启动 `aigit-agent host hook demo <适配器绝对路径>`，发送一行 `HookInput` JSON（`version: 1`、`event.host: "demo"`、`event.raw: null`、附 `wake` 与 `wake_witness.address`），按 `replies` 能力与 `aigit-agent` 返回的 `reply` 渲染原生输出；
+- 严格校验 `aigit-agent` `ack`（须为布尔值）与 `reply` 结构：当 `ack: true` 时先将原生回复写出并 `flush`，再在原连接发 `{"version":1,"written":true}\n` 并等待 `confirmed`；若回复未知/格式异常/空内容/不被本次 `replies` 允许或写出 `stdout` 失败，绝不虚报 `written: true`，而是回发 `{"version":1,"written":false}\n`（或断开）以保全待办并以非零码退出。
 
 原生输出约定：`Nothing` 不输出（退出 0）；非空回复输出一行 JSON：
 `{"action":"context","text":"..."}` / `{"action":"deny","reason":"..."}` / `{"action":"continue","reason":"..."}`。
@@ -90,7 +90,7 @@ printf '{"version":1,"id":"demo","op":"plan","scope":"project","dirs":["/tmp/wt1
 printf '{"hook":"session_start","session":"demo-s1","cwd":"/tmp/wt1","source":"startup","wake_inbox":"/tmp/inbox/demo.jsonl"}\n' \
   | /abs/path/to/aigit-agent-demo hook session_start
 
-# 2) 普通 BeforeTool 快速短路（0 次底座进程；把 AIGIT_AGENT_BIN 指向不存在路径仍退出 0）
+# 2) 普通 BeforeTool 快速短路（0 次 aigit-agent 进程；把 AIGIT_AGENT_BIN 指向不存在路径仍退出 0）
 printf '{"hook":"before_tool","session":"demo-s1","cwd":"/tmp/wt1","tool_name":"edit","tool_input":{"path":"src/a.txt"}}\n' \
   | AIGIT_AGENT_BIN=/nonexistent /abs/path/to/aigit-agent-demo hook before_tool
 

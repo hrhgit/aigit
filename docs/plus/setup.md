@@ -73,7 +73,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 当生效插件包含 `agent` 时，`aigit setup` 探测 PATH 上已安装的宿主。发现 `claude` 后，
 若本仓库尚未登记 Claude Code，安装程序会选择同目录的 `aigit-agent-claude`，预演只读，
-实装登记 `aigit-agent.host.claude.path`。已安装底座的仓库可用 `aigit setup --host claude`
+实装登记 `aigit-agent.host.claude.path`。已安装 `aigit-agent` 的仓库可用 `aigit setup --host claude`
 单独接入，再用 `aigit setup --host claude --check` 核对。详见[Claude Code 安装说明](../../aigit-plus/aigit-agent/hosts/claude/README.md)。
 
 发现 `codex` 后，默认的 `aigit setup` 通过 `aigit-agent-codex` 安装用户级市场和插件。Codex 只支持用户全局安装。`aigit setup --project` 只核对现有安装，已装好时补上仓库登记。全局安装后须在 Codex 审阅和信任八个 hook。详见[Codex 安装说明](../../aigit-plus/aigit-agent/hosts/codex/README.md)。
@@ -82,7 +82,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 发现 `dsh` 后，默认的 `aigit setup`（只装这一家用 `aigit setup --host dsh`）选择同目录的 `aigit-agent-dsh`，登记 `aigit-agent.host.dsh.path` 并按 `aigit-setup.dshProfiles`（默认 `headless,web`）安装 profile bundle（按 `AIGIT_AGENT_DSH_PACKAGE`、程序同级 `../hosts/dsh`、源码 `hosts/dsh` 顺序找包）。dsh 只支持用户全局安装。`aigit setup --project` 只核对现有安装，已装好时补上仓库登记。详见[DSH 安装说明](../../aigit-plus/aigit-agent/hosts/dsh/README.md)与[dsh 适配器说明](agent/hosts/dsh/README.md)。
 
-四家随包宿主（Claude Code、Codex、Antigravity、`dsh`）与用户另行登记的额外宿主均不再走内置入口，统一由底座 `aigit-agent host setup` 批量接入（找不到同目录随包程序时报 `host_package_not_found`），见[额外宿主](setup-extra-hosts.md)。**默认启用用户全局范围**。需要只在本仓库启用时使用 `--project`。Claude Code 还可能在用户目录登记本地市场。
+四家随包宿主（Claude Code、Codex、Antigravity、`dsh`）与用户另行登记的额外宿主均不再走内置入口，统一由`aigit-agent host setup` 批量接入（找不到同目录随包程序时报 `host_package_not_found`），见[额外宿主](setup-extra-hosts.md)。**默认启用用户全局范围**。需要只在本仓库启用时使用 `--project`。Claude Code 还可能在用户目录登记本地市场。
 
 `--check --json` 的 `hosts[].scope` 沿用本次检查的判断。`active_scopes` 列出探测到的启用范围，可能包括 `project`、`local` 和 `global`。多目录检查时顶层取并集，各目录看 `dirs[].active_scopes`。没探测到启用范围时省略该字段。多个范围同时启用并不能证明客户端执行了几次 hook。
 

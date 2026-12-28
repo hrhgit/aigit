@@ -183,7 +183,7 @@ impl Request {
                     "{id} 已有登记，不能用候选路径覆盖，请重新预演"
                 )));
             }
-            let invalid = || format!("{id} 的预演路径必须是底座同目录的随包宿主");
+            let invalid = || format!("{id} 的预演路径必须是 aigit-agent 同目录的随包宿主");
             let bundled = Bundled::named(id)
                 .ok_or_else(invalid)
                 .and_then(|b| b.program())

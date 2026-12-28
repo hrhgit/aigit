@@ -1,4 +1,4 @@
-//! 版本提供方的两次交接。网络只在此端访问，子插件只查、写本机中心。
+//! 版本提供方的两次交接。网络只在此端访问，版本插件只查、写本机中心。
 use crate::{
     Repo, Result, refs,
     remote::{self, FetchSpec, SyncError},

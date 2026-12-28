@@ -3,7 +3,7 @@
 本目录是原生 Antigravity 插件包模板（`plugin.json` + `hooks.json`，包名与 `displayName`
 均为 `aigit-agent`），把 Antigravity 的会话生命周期事件（`SessionStart`、`PreInvocation`、
 `PreToolUse`、`PostToolUse`、`Stop`）交由独立宿主适配程序 `aigit-agent-agy` 处理，
-再按 `host-wire` v1 协议与 `aigit-agent` 底座通信。
+再按 `host-wire` v1 协议与 `aigit-agent` 通信。
 
 同一事件只能保留一个生效入口，不要同时保留旧版 `aigit-agent hook agy ...` 配置。
 

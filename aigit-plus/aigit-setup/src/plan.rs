@@ -68,7 +68,7 @@ pub(crate) enum Action {
         remote_name: String,
         args: Vec<String>,
     },
-    /// 一次批量调用底座处理额外宿主。
+    /// 一次批量调用 `aigit-agent` 处理额外宿主。
     ExtraHosts(crate::ext_hosts::Call),
 }
 

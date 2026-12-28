@@ -47,7 +47,7 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
                 return Err("事件的 cwd 必须与调用目录相同".into());
             }
             if !path.is_dir() {
-                return Err(format!("启动底座失败：工作目录不存在 {}", path.display()));
+                return Err(format!("启动 aigit-agent 失败：工作目录不存在 {}", path.display()));
             }
             path.clone()
         }
@@ -94,7 +94,7 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
         || (receipt.is_some() && matches!(reply.non_empty(), Reply::Nothing))
     {
         drop(receipt);
-        return Err("本次调用无法交付底座回复".into());
+        return Err("本次调用无法交付 aigit-agent 回复".into());
     }
     let (rendered, carries_reply) = host.render_for_delivery(event, &reply);
     let written = {

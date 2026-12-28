@@ -1,4 +1,4 @@
-//! 子插件交一份不可变的 blob，跟本机现状单同一次推送、同一个序号。
+//! 登记的插件交一份不可变的 blob，跟本机现状单同一次推送、同一个序号。
 //! 只调本机主动登记的程序。收到的单子既不能指定程序，也不能指定操作。
 use crate::config::Config;
 use crate::manifest::{self, ParsedManifest};
@@ -173,7 +173,7 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
     Ok(())
 }
 
-/// 登录服务的 PATH 往往不含用户的 bin 目录，仍能从本仓库登记的同步程序旁找到随包子插件。
+/// 登录服务的 PATH 往往不含用户的 bin 目录，仍能从本仓库登记的同步程序旁找到随包插件。
 pub(crate) fn locate(repo: &Repo, name: &str) -> Result<std::path::PathBuf> {
     let locator = aigit::PluginLocator::load(repo);
     let path = std::env::var_os("PATH").unwrap_or_default();

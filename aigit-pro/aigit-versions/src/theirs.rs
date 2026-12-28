@@ -51,7 +51,7 @@ pub struct TheirsInput<'a> {
     pub all_accepted: &'a BTreeMap<String, String>,
 }
 
-/// 按机器隔离处理本轮需要核对的对端机器：用底座已拉到本机的对象，逐台记入中心与关改动。
+/// 按机器隔离处理本轮需要核对的对端机器：用 `aigit-multi` 已拉到本机的对象，逐台记入中心与关改动。
 pub fn apply(
     repo: &Repo,
     center: &mut CenterConn,

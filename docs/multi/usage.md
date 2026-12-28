@@ -56,7 +56,7 @@ aigit setup --remote origin --machine-name desktop
 | 命令 | 做什么 | 状态 |
 |---|---|---|
 | `aigit multi install <远端> [--dry-run] [--moved] [--main-only]`（完整模式选项见上表） | 接上远端并写 `aigit-multi.remote`，登记 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.multi`，跑第一轮并拉起后台常驻 | 已做 |
-| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.multi` 登记，再持 `round.lock` 注销并清扫所管理的远端引用、清掉 `aigit-multi.remote` 等配置和 `multi/` 目录。独立的子插件登记由各家管理；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
+| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.multi` 登记，再持 `round.lock` 注销并清扫所管理的远端引用、清掉 `aigit-multi.remote` 等配置和 `multi/` 目录。其他插件的登记由各家管理；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
 | `aigit multi stop [--json]` | 写本机 `aigit-multi.paused=true`，等常驻正常放锁退出后返回（保留配置与远端身份，可重跑） | 已做 |
 | `aigit multi start [--json]` | 清掉 `aigit-multi.paused` 并启动后台常驻，下一轮照常补齐停着期间两边内容（可重跑） | 已做 |
 | `aigit multi run [--once [--json]]` | 同步程序。前台跑时在标准错误先印远端、问远端间隔和 Ctrl-C 退出提示；已有常驻在跑时说“同步程序已在运行（PID n）”并退出 0。`--once` 等 `round.lock`（最多 30 秒）自己跑一轮，不因常驻在跑就跳过；常驻模式不收 `--json` | 已做 |
@@ -154,7 +154,7 @@ aigit setup --remote origin --machine-name desktop
 | `auth` | 远端拒绝（无权限、只读、主机密钥不对、仓库不存在等） | 修好权限或认证 | 已做 |
 | `refs_refused` | 连接和其它引用正常，仅 `refs/aigit/*` 被拒 | 换远端或改用 `--main-only` | 已做 |
 | `gate` | 服务器接收检查拒绝或候选检查失败 | 按说明继续修正或撤回，再同步 | 已做 |
-| `fact_plugin` | 已登记的子插件无法给出结果 | 核对程序、登记和插件状态 | 已做 |
+| `fact_plugin` | 已登记的插件无法给出结果 | 核对程序、登记和插件状态 | 已做 |
 | `remote_error` | 其它未归类远端错误（原样带 git 报错） | 按报错排查远端 | 已做 |
 | `duplicate_machine` | 另一处用同一机器号 | 拷贝则重 `aigit init`；搬家则 `install --moved` | 已做 |
 | `forgotten` | 本机已被注销 | 重跑 `aigit multi install <远端>` 接回 | 已做 |

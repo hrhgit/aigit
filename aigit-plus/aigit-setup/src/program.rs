@@ -282,7 +282,7 @@ pub fn resolve_at(
     resolve_with_at(git, name, own_dir, own_exe.as_deref(), start)
 }
 
-/// 供 `ext_hosts` 定位底座 `aigit-agent`：保留合法自定义覆盖，否则优先显式 `pluginPath`、本安装目录、`PATH`。
+/// 供 `ext_hosts` 定位 `aigit-agent`：保留合法自定义覆盖，否则优先显式 `pluginPath`、本安装目录、`PATH`。
 pub fn resolve_agent_for_extra_hosts(git: Option<&Git>, cwd: &Path) -> Result<PathBuf> {
     Ok(resolve_at(git, Plugin::Agent.as_str(), Some(cwd))?
         .selected()?

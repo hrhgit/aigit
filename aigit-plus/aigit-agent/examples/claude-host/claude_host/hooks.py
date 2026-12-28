@@ -419,24 +419,24 @@ def build_hook_request(hook_name: str, payload: dict) -> tuple[dict | None, str 
 def render_claude_reply(hook_name: str, resp1: dict, allowed_replies: dict) -> tuple[bytes | None, bool, str | None]:
     ack = resp1.get("ack")
     if not isinstance(ack, bool):
-        return None, False, "底座响应缺少合法布尔 ack 字段"
+        return None, False, "aigit-agent 响应缺少合法布尔 ack 字段"
     reply = resp1.get("reply")
     if not isinstance(reply, dict):
-        return None, ack, "底座响应 reply 必须是 JSON 对象"
+        return None, ack, "aigit-agent 响应 reply 必须是 JSON 对象"
     kind = reply.get("kind")
     if kind == "nothing":
-        return (None, True, "底座对 nothing 回复要求 ack，拒绝确认") if ack else (b"", False, None)
+        return (None, True, "aigit-agent 对 nothing 回复要求 ack，拒绝确认") if ack else (b"", False, None)
     specs = {
         "context": ("text", "context", lambda v: {"hookSpecificOutput": {"hookEventName": hook_name, "additionalContext": v}}),
         "deny": ("reason", "deny", lambda v: {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": v}}),
         "continue": ("reason", "continue", lambda v: {"decision": "block", "reason": v}),
     }
     if kind not in specs:
-        return None, ack, f"底座返回未知回复类型：{kind!r}"
+        return None, ack, f"aigit-agent 返回未知回复类型：{kind!r}"
     field, cap_key, make_obj = specs[kind]
     val = reply.get(field)
     if not isinstance(val, str):
-        return None, ack, f"底座 {kind} 回复缺少字符串 {field}"
+        return None, ack, f"aigit-agent {kind} 回复缺少字符串 {field}"
     if allowed_replies.get(cap_key) is not True:
         return None, ack, f"hook {hook_name} 不支持 {kind} 回复"
     if not val.strip():

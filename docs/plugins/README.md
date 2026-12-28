@@ -21,7 +21,7 @@
 
 一个插件可以只用其中一种，也可以几种都用：aigit 叫它的时候第一个参数说明是哪一种，程序按第一个参数分开处理就行。
 
-插件也可以[声明自己的扩展接口](../plan-local/extensions.md)。例如接入新宿主时，按 [`aigit-agent` 的宿主协议](../plus/agent/host-wire.md)提供事件和执行结果即可。协作规则由 `aigit-agent` 统一维护，子插件无需加入内核或链接 Rust 库。
+插件也可以[声明自己的扩展接口](../plan-local/extensions.md)。例如接入新宿主时，按 [`aigit-agent` 的宿主协议](../plus/agent/host-wire.md)提供事件和执行结果即可。协作规则由 `aigit-agent` 统一维护，适配器无需加入内核或链接 Rust 库。
 
 最小的例子，接上了前三种（`aigit-log`）：
 
@@ -63,7 +63,7 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `packages.md` | 用 `aigit plugins` 安装、升级与退回独立插件包 |
 | `kernel-interface/README.md` | 内核接口清单：总览与配置（读请求、写请求、事件、错码在同目录下各一篇） |
 | `data-compatibility.md` | 跨版本数据兼容草案：共同规则与插件自定内容的边界 |
-| `multi-machine.md` | 多机使用的本机接口、侧边落地与本机目录归属。跨机交接见 [多机子插件接口](../multi/protocol.md) |
+| `multi-machine.md` | 多机使用的本机接口、侧边落地与本机目录归属。跨机交接见 [多机插件接口](../multi/protocol.md) |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |
 | `example-tell.md` | 一个完整的例子：`aigit-tell` |

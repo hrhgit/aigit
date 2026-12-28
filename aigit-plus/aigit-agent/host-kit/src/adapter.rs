@@ -69,7 +69,7 @@ fn hook(
         None => program
             .parent()
             .and_then(|p| platform::find_in_dir(p, "aigit-agent"))
-            .ok_or("请用 AIGIT_AGENT_BIN 指定配套的底座程序")?,
+            .ok_or("请用 AIGIT_AGENT_BIN 指定配套的 aigit-agent 程序")?,
     };
     if !base.is_absolute() {
         return Err("AIGIT_AGENT_BIN 需要绝对路径".into());
@@ -84,7 +84,7 @@ fn hook(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("启动底座失败：{e}"))?;
+        .map_err(|e| format!("启动 aigit-agent 失败：{e}"))?;
     let result = client::exchange(
         host,
         host.name(),
@@ -96,7 +96,7 @@ fn hook(
     let status = child.wait().map_err(|e| e.to_string())?;
     let code = result?;
     if !status.success() {
-        return Err(format!("底座异常退出：{status}"));
+        return Err(format!("aigit-agent 异常退出：{status}"));
     }
     Ok(code)
 }

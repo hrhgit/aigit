@@ -242,21 +242,21 @@ def send_and_recv(proc: subprocess.Popen, obj: dict, err_prefix: str) -> dict | 
 def parse_base_reply(resp1: dict, allowed_replies: dict) -> tuple[str | None, bool, str | None]:
     raw_ack, reply = resp1.get("ack"), resp1.get("reply")
     if not isinstance(raw_ack, bool):
-        return None, False, "底座响应缺少合法布尔 ack 字段"
+        return None, False, "aigit-agent 响应缺少合法布尔 ack 字段"
     if not isinstance(reply, dict):
-        return None, raw_ack, "底座响应 reply 必须是 JSON 对象"
+        return None, raw_ack, "aigit-agent 响应 reply 必须是 JSON 对象"
     kind = reply.get("kind")
     if kind == "nothing":
-        return (None, True, "底座对 nothing 回复要求 ack，拒绝虚报已写出") if raw_ack else ("", False, None)
+        return (None, True, "aigit-agent 对 nothing 回复要求 ack，拒绝虚报已写出") if raw_ack else ("", False, None)
     field_map = {"context": ("text", "context"), "deny": ("reason", "deny"), "continue": ("reason", "continue")}
     if kind not in field_map:
-        return None, raw_ack, f"底座返回未知回复类型：{kind!r}"
+        return None, raw_ack, f"aigit-agent 返回未知回复类型：{kind!r}"
     field, cap_key = field_map[kind]
     val = reply.get(field)
     if not isinstance(val, str):
-        return None, raw_ack, f"底座 {kind} 回复缺少字符串字段 {field}"
+        return None, raw_ack, f"aigit-agent {kind} 回复缺少字符串字段 {field}"
     if not val.strip() or allowed_replies.get(cap_key) is not True:
-        why = f"底座带 ack 的 {kind} 回复内容为空" if not val.strip() else f"当前 hook 不支持承接带 ack 的 {kind} 回复"
+        why = f"aigit-agent 带 ack 的 {kind} 回复内容为空" if not val.strip() else f"当前 hook 不支持承接带 ack 的 {kind} 回复"
         return (None, True, f"{why}，拒绝虚报已写出") if raw_ack else ("", False, None)
     return json.dumps({"action": kind, field: val}, ensure_ascii=False) + "\n", raw_ack, None
 
@@ -279,15 +279,15 @@ def exchange_with_base(agent_bin: str, host_id: str, program: str, workdir: str,
         )
     except OSError as err:
         return eprint(f"无法启动 {agent_bin}：{err}")
-    resp1 = send_and_recv(proc, hook_input, "与底座通信失败")
+    resp1 = send_and_recv(proc, hook_input, "与 aigit-agent 通信失败")
     if resp1 is None:
         return 1
     if resp1.get("ok") is not True:
         code, err_text = finish_proc(proc)
-        return eprint(resp1.get("message") or err_text.strip() or "底座返回失败或协议异常", code or 1)
+        return eprint(resp1.get("message") or err_text.strip() or "aigit-agent 返回失败或协议异常", code or 1)
     native_out, ack, parse_err = parse_base_reply(resp1, hook_input.get("replies") or {})
     if parse_err is not None or native_out is None:
-        return reject_ack(proc, ack, parse_err or "底座回复协议异常")
+        return reject_ack(proc, ack, parse_err or "aigit-agent 回复协议异常")
     if ack and drop_ack == "before_write":
         finish_proc(proc, "注入断开丢回执（写出前断开）")
         return 1
@@ -299,7 +299,7 @@ def exchange_with_base(agent_bin: str, host_id: str, program: str, workdir: str,
             return reject_ack(proc, ack, f"写出原生回复失败：{err}")
     if not ack:
         code, err_text = finish_proc(proc)
-        return eprint(f"底座退出非零（exit={code}）{err_text}", code) if code != 0 else 0
+        return eprint(f"aigit-agent 退出非零（exit={code}）{err_text}", code) if code != 0 else 0
     if drop_ack == "after_write":
         finish_proc(proc, "注入断开丢回执（写出后未发回执）")
         return 1
@@ -307,7 +307,7 @@ def exchange_with_base(agent_bin: str, host_id: str, program: str, workdir: str,
     if resp2 is None:
         return 1
     code, err_text = finish_proc(proc)
-    return eprint(f"底座确认回复异常 {err_text}", code or 1) if (resp2.get("ok") is not True or not isinstance(resp2.get("confirmed"), bool)) else code
+    return eprint(f"aigit-agent 确认回复异常 {err_text}", code or 1) if (resp2.get("ok") is not True or not isinstance(resp2.get("confirmed"), bool)) else code
 
 
 def cmd_hook(args: list[str], host_id: str) -> int:

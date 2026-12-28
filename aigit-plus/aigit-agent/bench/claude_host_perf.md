@@ -1,8 +1,8 @@
 # Claude Code 的 Python 样例（`claude-code`）与随包程序（`claude`）性能对照
 
-`hookbench.py` 按 `docs/plan-local/extensions.md` 的验收口径，在隔离临时仓库中对比 `examples/claude-host/aigit-agent-claude-code hook <事件>` 与 `aigit-agent-claude hook <事件>` 的延迟、进程计数与行为一致性。两者都通过外部宿主协议与底座通信。
+`hookbench.py` 按 `docs/plan-local/extensions.md` 的验收口径，在隔离临时仓库中对比 `examples/claude-host/aigit-agent-claude-code hook <事件>` 与 `aigit-agent-claude hook <事件>` 的延迟、进程计数与行为一致性。两者都通过外部宿主协议与 `aigit-agent` 通信。
 
-> **模拟边界声明**：本工具在隔离临时仓库中向被测进程喂入静态、合法的 Claude Code 原生 hook JSON 载荷，测量的是 **适配层 + `aigit-agent` 底座 + `aigit` / `git` 子进程** 的本地端到端开销，**不是真实 Claude Code 宿主客户端进程**（不含真实 TUI、模型推理、真实宿主 IPC 或人工等待）。
+> **模拟边界声明**：本工具在隔离临时仓库中向被测进程喂入静态、合法的 Claude Code 原生 hook JSON 载荷，测量的是 **适配层 + `aigit-agent` + `aigit` / `git` 子进程** 的本地端到端开销，**不是真实 Claude Code 宿主客户端进程**（不含真实 TUI、模型推理、真实宿主 IPC 或人工等待）。
 
 ## 测量方法与单位
 
@@ -17,10 +17,10 @@
 | 类别 | 指标名 | 发送的相同 Claude Code 事实 | 两条路径预期与差异关注点 |
 |---|---|---|---|
 | 普通短路 | `pre_tool` | 主会话 `PreToolUse`（`Edit`） | 两条路径均须满足 `aigit_agent == 0`、`extra_base == 0`、`aigit == 0`、`git == 0`，并经陷阱二进制独立验证 |
-| 普通短路（子任务） | `sub_pre_tool` | 带未登记 `agent_id` 与 `transcript_path` 的 `PreToolUse`（`Edit`） | 即使携带子任务标识也须零底座启动、零读盘短路 |
+| 普通短路（子任务） | `sub_pre_tool` | 带未登记 `agent_id` 与 `transcript_path` 的 `PreToolUse`（`Edit`） | 即使携带子任务标识也须零 `aigit-agent` 启动、零读盘短路 |
 | 常规工具 | `post_edit` | 主会话 `PostToolUse`（`Edit`，追加改动 `src/m0.txt`） | 触发 `aigit publish --path`，`words > 0` 时核验附注送达（双方都走 `ack: true` 双向确认） |
 | 常规工具 | `post_read` | 主会话 `PostToolUse`（`Read`，`src/m0.txt`） | 仅记录已读与检查待送附注，不触发多余 `aigit` 发布 |
-| 子任务（首次补查） | `sub_post_edit_first` | 每轮新 `agent_id` 的 `PostToolUse`（`Edit`），磁盘有 `agent-<id>.meta.json`（`parentAgentId: "sub-root", spawnDepth: 2`） | 底座经双向管道发出 `lookup: "lineage"`，双方均按需读取并返回父子关系，底座重查登记与 `file_stamp` |
+| 子任务（首次补查） | `sub_post_edit_first` | 每轮新 `agent_id` 的 `PostToolUse`（`Edit`），磁盘有 `agent-<id>.meta.json`（`parentAgentId: "sub-root", spawnDepth: 2`） | `aigit-agent` 经双向管道发出 `lookup: "lineage"`，双方均按需读取并返回父子关系，`aigit-agent` 重查登记与 `file_stamp` |
 | 子任务（命中缓存） | `sub_post_edit_cached` | 已登记 `agent_id`（`sub-hot`）的后续 `PostToolUse`（`Edit`） | 两条路径均命中 `session.agents` 缓存，跳过 `lineage` 补查与额外登记核对 |
 | 子任务收尾 | `sub_stop` | 对应 `agent_id` 的 `SubagentStop`（`stop_hook_active=false`, `background_tasks=[]`） | 结束该子任务，核对空输出与进程开销 |
 

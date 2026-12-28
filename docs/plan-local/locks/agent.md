@@ -2,11 +2,11 @@
 
 [锁总览](README.md) · [内核、CLI 与主干](kernel.md) · [插件与安装](plugins.md)
 
-## 底座的边界
+## `aigit-agent` 的边界
 
-`aigit-agent` 声明[宿主接口](../extensions.md)，底座决定占位、回合、发布、送话和失败恢复，宿主子插件提供事实和执行结果。底座的目录状态锁保护会话和待办。CLI 的 `aigit-work.lock` 保护真实工作目录。子插件不用取得其中任何一把锁，也不直接改底座状态。
+`aigit-agent` 声明[宿主接口](../extensions.md)，`aigit-agent` 决定占位、回合、发布、送话和失败恢复，宿主适配器提供事实和执行结果。`aigit-agent` 的目录状态锁保护会话和待办。CLI 的 `aigit-work.lock` 保护真实工作目录。适配器不用取得其中任何一把锁，也不直接改 `aigit-agent` 状态。
 
-当前[叫醒路径](../../../aigit-plus/aigit-agent/src/core/wake.rs)已把外部查询和宿主调用移出底座状态锁。其余 hook、送话和解析路径仍需逐项核对。下面的送话与会话规则是缩小临界区的目标。
+当前[叫醒路径](../../../aigit-plus/aigit-agent/src/core/wake.rs)已把外部查询和宿主调用移出 `aigit-agent` 状态锁。其余 hook、送话和解析路径仍需逐项核对。下面的送话与会话规则是缩小临界区的目标。
 
 目标是只在状态锁内合并内存状态、核对身份、更新会话、登记回执和原子替换。读取中心和 Git、解析宿主输入、计算差异、生成送话内容和等待外部响应放在锁外。重新取锁后核对该次操作所需的目录身份、会话代数、回合序号和消息摘要，条件变化就丢弃旧计算。
 
@@ -15,14 +15,14 @@
 当前的 `pause`、`receipt`、`deferred` 和 `wake` 已经包含正确方向，目标方案统一它们的使用方式。
 
 1. 锁内挑选待办并写入发送中的回执，回执包含会话代数、消息身份和内容摘要。
-2. 保存后释放底座状态锁。
+2. 保存后释放 `aigit-agent` 状态锁。
 3. 锁外执行宿主叫醒或读取宿主事实。
 4. 重新取锁，只在回执仍属同一会话且消息摘要未变时确认成功或登记失败。
 5. 失败、超时或进程退出保留待办，允许下一轮重复送达。
 
-回执不能证明外部副作用恰好发生一次。宿主适配器要按回执身份幂等，底座要把“已送出但未确认”和“明确拒绝”分开保存。迟到回执不能确认新会话，也不能清除新回合产生的待办。
+回执不能证明外部副作用恰好发生一次。宿主适配器要按回执身份幂等，`aigit-agent` 要把“已送出但未确认”和“明确拒绝”分开保存。迟到回执不能确认新会话，也不能清除新回合产生的待办。
 
-`turn_wait` 的[等待落地路径](../../../aigit-plus/aigit-agent/src/core/turn_wait.rs)在 `landing::wait` 期间、等待完成后的 `aigit status` 中心查询以及缺少 `detail.paths` 时的拒绝文件 `git diff` 期间都放开底座状态锁。放锁前捕获会话与快照字段（`session.id`、`hook_seq`、`repo.change`、`repo.version`、`repo.main`、`stir_seq`），重新取锁后经 `turn_is_fresh` / `can_settle_waited` 核对一致再纯内存应用 `settle_waited_precomputed`，仅归并本等待负责的字段，让并发 `tell` 附注与新 `on-event` 主干推进自然保留而不丢弃重试；若已被新会话或新版本取代则退出，其中新会话仍处同一 `(change, version)` 且未结束时按 S-12 保留 `land-env` 不打印旧回合告警。[并发回归](../../../aigit-plus/aigit-agent/tests/turn_wait_lock.rs)以确定性屏障覆盖锁外并发写入、迟到快照丢弃和 S-12 场景。
+`turn_wait` 的[等待落地路径](../../../aigit-plus/aigit-agent/src/core/turn_wait.rs)在 `landing::wait` 期间、等待完成后的 `aigit status` 中心查询以及缺少 `detail.paths` 时的拒绝文件 `git diff` 期间都放开 `aigit-agent` 状态锁。放锁前捕获会话与快照字段（`session.id`、`hook_seq`、`repo.change`、`repo.version`、`repo.main`、`stir_seq`），重新取锁后经 `turn_is_fresh` / `can_settle_waited` 核对一致再纯内存应用 `settle_waited_precomputed`，仅归并本等待负责的字段，让并发 `tell` 附注与新 `on-event` 主干推进自然保留而不丢弃重试；若已被新会话或新版本取代则退出，其中新会话仍处同一 `(change, version)` 且未结束时按 S-12 保留 `land-env` 不打印旧回合告警。[并发回归](../../../aigit-plus/aigit-agent/tests/turn_wait_lock.rs)以确定性屏障覆盖锁外并发写入、迟到快照丢弃和 S-12 场景。
 
 ## 会话与宿主解析
 
@@ -42,7 +42,7 @@
 | 目录路径重新接入 | 视为新目录身份，旧回执不适用 |
 | 解析失败 | 保存可重试的失败事实，不占写锁等待外部程序 |
 
-宿主子插件不需要知道目录锁。它只通过稳定命令和 JSON 返回事实、能力或执行结果。宿主适配器可以用 Rust、TypeScript、Python 或其他适合该宿主的语言。
+宿主适配器不需要知道目录锁。它只通过稳定命令和 JSON 返回事实、能力或执行结果。宿主适配器可以用 Rust、TypeScript、Python 或其他适合该宿主的语言。
 
 ## 清理目录状态
 
@@ -52,9 +52,9 @@
 
 ## 叫醒
 
-`wake_with` 已按下列顺序处理 `<key>.wake.lock` 和底座状态锁。
+`wake_with` 已按下列顺序处理 `<key>.wake.lock` 和 `aigit-agent` 状态锁。
 
-1. 持底座状态锁检查会话能否叫醒，非阻塞尝试叫醒锁。锁忙时写入 `wake_dirty` 并保存，交给当前叫醒者复查。
+1. 持 `aigit-agent` 状态锁检查会话能否叫醒，非阻塞尝试叫醒锁。锁忙时写入 `wake_dirty` 并保存，交给当前叫醒者复查。
 2. 取得叫醒锁后，在状态锁内清除本轮 `wake_dirty`、保存快照。放开状态锁去读配置和查询 Git、aigit。回来应用刷新时核对会话、空闲状态、`stir_seq` 和 `hook_seq`。
 3. 选中待办并登记本次发送，放开状态锁调用宿主。回来核对 `session_gen`、会话和本次待办标记。回合已经变化时不能把新空闲状态覆盖掉。
 4. 若有新工作且仍能叫醒，继续复查。最多 4 轮，仍未收敛则记 `wake_failed`。正常返回时在仍持状态锁的情况下释放叫醒锁，避免交接时漏掉新的 `wake_dirty`。
@@ -63,7 +63,7 @@
 
 ## 目录独立追平
 
-agent 在原本要发布的回合或任务边界调用 `publish --catch-up`，需要一起释放占位时用 `publish --release-hold <键> --catch-up`。CLI 核清自身落地、保护本地版本，再按条件跟随。独立 `hold --release` 只改变本地占位。子插件只需报告任务和回合事实。
+agent 在原本要发布的回合或任务边界调用 `publish --catch-up`，需要一起释放占位时用 `publish --release-hold <键> --catch-up`。CLI 核清自身落地、保护本地版本，再按条件跟随。独立 `hold --release` 只改变本地占位。适配器只需报告任务和回合事实。
 
 主干变化由 CLI 公布新目标，目录接入和瞬时锁释放按需写 `poke`。后台按[追平调度](../follow/scheduling.md)处理。占位期间仍可读取中心和处理宿主事实。改变工作树前必须经过 CLI 的目录写锁和文件保护。
 

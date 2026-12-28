@@ -32,11 +32,11 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 - **交什么（同回合结束）**：先在有事件记号时刷新一次；只挑主 agent 名下和无归属的、
   未说过的待办；前提未确认的话不交；附注不交；没话就不发请求也不改空闲状态。
 - **开关**：git 配置 `aigit-agent.wake`（默认 `true`），设 `false` 可关掉。
-- **宿主接口**：随包四家与用户另行登记的外部宿主统一走宿主子插件协议，底座不再内置叫醒实现
+- **宿主接口**：随包四家与用户另行登记的外部宿主统一走宿主适配器协议，`aigit-agent` 不再内置叫醒实现
   （明细见 [hosts/README.md](hosts/README.md) 与 [host-wire.md](host-wire.md)）。适配器在正向 hook 的
   会话绑定中声明 `wake` 能力并通过 `wake_witness` 上报地址（`claude`/`codex`/`dsh` 内联 `address`，
   `agy` 用 `deferred` 配合按需 `wake_address` 查询缓存端口，按目录保存在 `session.wake_to`，换会话或结束时清零）。
-  触发叫醒时，底座核对协议版本与缓存登记（随包宿主回退同目录程序）后调用 `<program> wake`（仅传
+  触发叫醒时，`aigit-agent` 核对协议版本与缓存登记（随包宿主回退同目录程序）后调用 `<program> wake`（仅传
   `version`/`id`/`session`/`dir`/`address`/`text`，不传内部口令或数据目录，也不改投其他宿主或查 `PATH`）。
 
 ## 叫醒成功与失败
@@ -50,7 +50,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   `woken = {at, ok: false, why}`（在 `aigit agent status` 可见）。外部宿主在调用前即被拒（未登记、协议版本不兼容、
   检测到 `AIGIT_AGENT_HOST_CALL` 同层递归、请求超过 4 MiB 上限），或进程启动失败，均归
   `Failed`；适配器正常退出（退出码 `0`）并返回合法 v1 JSON 对象 `outcome: "failed"` 时亦归 `Failed`
-  （`message` 为空时由底座补非空原因）。并发重标导致连续 4 轮（`MAX_WAKE_PASSES`）仍未收敛时，清掉
+  （`message` 为空时由 `aigit-agent` 补非空原因）。并发重标导致连续 4 轮（`MAX_WAKE_PASSES`）仍未收敛时，清掉
   `wake_dirty` 并挂 `wake_failed` 警报。叫醒失败不影响 `tell`/`on-event` 退出码。
 - **未确认（`Unconfirmed`）**：外部适配器启动后，只要返回 `"uncertain"`，或发生 5 秒超时（杀整个进程组）、
   非零/异常退出（即使标准输出已打印 JSON）、返回空输出/残缺 JSON/多值/非 JSON 对象（含位置数组）/缺少或重复必填字段/
@@ -59,11 +59,11 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   同时**保持会话空闲态**（不误翻 `Busy`，新到的无关待办仍可正常叫醒，而本次未确认待办绝不自动重叫），记 `woken.ok = false`（理由非空）。
   系统不会改投其他宿主或转给其他会话（在途换会话/结束时旧结果按 `session_gen` 丢弃）；该待办留待原会话下一次正常 hook
   （如 `TurnStart`/`BeforeModel` 带 `context`，或 `TurnEnd` 带 `continue`）送出并经回执确认。
-- **随包四家路径对照**（均经 `<program> wake` 返回 v1 回执，由底座按 5 秒时限监管进程组）：
-  - `aigit-agent-agy wake`（默认进程内只读仓库口令，覆写 `AIGIT_AGENT_BIN` 时经底座只读查询）与 `aigit-agent-dsh wake` 的本机 TCP 连接失败、写出失败或对端明确拒收时回报 `failed`（底座记 `Failed`）。
-    完整写出后，读回复超时（3 秒）、提前断开或回执解析失败均回报 `uncertain`（底座记 `Unconfirmed`），保留待办等正常 hook 再交，禁止自动重叫。
+- **随包四家路径对照**（均经 `<program> wake` 返回 v1 回执，由 `aigit-agent` 按 5 秒时限监管进程组）：
+  - `aigit-agent-agy wake`（默认进程内只读仓库口令，覆写 `AIGIT_AGENT_BIN` 时经 `aigit-agent` 只读查询）与 `aigit-agent-dsh wake` 的本机 TCP 连接失败、写出失败或对端明确拒收时回报 `failed`（`aigit-agent` 记 `Failed`）。
+    完整写出后，读回复超时（3 秒）、提前断开或回执解析失败均回报 `uncertain`（`aigit-agent` 记 `Unconfirmed`），保留待办等正常 hook 再交，禁止自动重叫。
   - `claude` 通过 `aigit-agent-claude wake` 核对空闲并写本机 Unix socket。核对失败或写入出错按 `Failed` 处理，写完即 `Delivered`。
-  - `aigit-agent-codex wake` 调用 `codex queue`。退出码 `0` 为 `Delivered`，锁校验失败、启动失败或正常返回非零退出码为 `Failed`。超时、信号中断或无法取得退出状态时记 `Unconfirmed`。底座按 5 秒时限清理整棵进程树。
+  - `aigit-agent-codex wake` 调用 `codex queue`。退出码 `0` 为 `Delivered`，锁校验失败、启动失败或正常返回非零退出码为 `Failed`。超时、信号中断或无法取得退出状态时记 `Unconfirmed`。`aigit-agent` 按 5 秒时限清理整棵进程树。
 
 ## 口令（`token`）与启动 `agy`
 
@@ -73,7 +73,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 每文件读头 128 KiB 找 HTTP 端口、大日志补读尾 1 MiB 找会话号，总预算 8 MiB，忽略 HTTPS），
 首次找到后缓存在 `session.wake_to`，连不上再重扫。发消息需带 CSRF 口令。
 
-底座按仓库保管口令（`.git/aigit/agent/wake-token`，32 字节随机十六进制，Unix 权限 `600`）。默认命令首次调用时创建口令，以后返回同一个值。
+`aigit-agent` 按仓库保管口令（`.git/aigit/agent/wake-token`，32 字节随机十六进制，Unix 权限 `600`）。默认命令首次调用时创建口令，以后返回同一个值。
 
 ```sh
 aigit agent wake-token         # 输出一行口令
@@ -84,7 +84,7 @@ ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token) agy
 `aigit-agent wake-token --if-exists [--json]` 只读已有口令，跳过创建锁。缺少口令时退出码为 `0`，
 文本模式输出空行，JSON 模式输出 `{"ok":true,"token":null}`。读取出错或找不到仓库时返回非零退出码。
 
-`aigit-agent-agy wake` 默认在进程内按请求目录只读已有口令（忽略调用环境中会改变仓库定位的 `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`，不额外拉起底座子进程）。仅当测试或环境显式设置 `AIGIT_AGENT_BIN`（须绝对路径）时，才在请求目录拉起该底座执行 `wake-token --if-exists --json`（查询限时 1 秒，计入整次叫醒的 5 秒时限）。缺少口令、查询失败或超时都在发送前返回 `failed`。查询结果仅用于本机 HTTP 请求头，回执和状态里只记录诊断信息。
+`aigit-agent-agy wake` 默认在进程内按请求目录只读已有口令（忽略调用环境中会改变仓库定位的 `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`，不额外拉起 `aigit-agent` 子进程）。仅当测试或环境显式设置 `AIGIT_AGENT_BIN`（须绝对路径）时，才在请求目录拉起该 `aigit-agent` 执行 `wake-token --if-exists --json`（查询限时 1 秒，计入整次叫醒的 5 秒时限）。缺少口令、查询失败或超时都在发送前返回 `failed`。查询结果仅用于本机 HTTP 请求头，回执和状态里只记录诊断信息。
 
 启动 `agy` 时省略 `ANTIGRAVITY_SERVER_CSRF_TOKEN` 也能正常用 hook，只是闲着时叫醒会被 `401` 拒绝（仓库尚未生成口令文件
 时直接记失败，不偷偷新建），话留到下一轮。同一 `agy` 进程跨多个独立仓库时，只有传入对应

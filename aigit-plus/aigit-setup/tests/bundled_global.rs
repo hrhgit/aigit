@@ -1,4 +1,4 @@
-//! 使用真实底座和随包适配器、隔离的原生 CLI，验证全局安装与仓库登记的边界。
+//! 使用真实 `aigit-agent` 和随包适配器、隔离的原生 CLI，验证全局安装与仓库登记的边界。
 
 use crate::common::{Env, step, wait_setup_events};
 use serde_json::{Value, json};

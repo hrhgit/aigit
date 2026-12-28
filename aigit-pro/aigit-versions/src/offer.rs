@@ -1,4 +1,4 @@
-//! 哪些本机版本需要共享。底座负责保留引用、排序和发送。
+//! 哪些本机版本需要共享。`aigit-multi` 负责保留引用、排序和发送。
 use aigit_multi_kit::{
     CenterConn, Repo, is_own_change,
     landed::{self, LandedQuery},

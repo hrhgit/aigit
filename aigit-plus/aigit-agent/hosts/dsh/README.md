@@ -26,8 +26,8 @@ Cordis 事件，按会话串行处理，需决策时启动独立适配器 `aigit
 
 原生回复为空表示无需动作。`context` 携带 `text`，`deny` 和 `continue` 携带 `reason`。
 普通调用默认超时 10 秒，三种轮末调用默认超时 630 秒，可用 `timeoutMs` 和
-`turnEndTimeoutMs` 调整。适配器通过 Rust `host-kit` 与 `aigit-agent` 底座交换 host-wire v1
-双向 NDJSON。底座要求回执时，`host-kit` 写出并刷新原生回复后才发送 `written: true`。
+`turnEndTimeoutMs` 调整。适配器通过 Rust `host-kit` 与 `aigit-agent` 交换 host-wire v1
+双向 NDJSON。`aigit-agent` 要求回执时，`host-kit` 写出并刷新原生回复后才发送 `written: true`。
 
 组合包在 `127.0.0.1` 的随机端口提供带随机口令的叫醒入口，供适配器在常驻会话空闲时开启新一轮。
 

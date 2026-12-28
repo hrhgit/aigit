@@ -5,7 +5,7 @@
 见 [README.md](README.md)。
 
 随包的 `aigit-agent-claude` 处理原生事件、装卸与叫醒。市场中的 hook 执行
-`<已登记的绝对路径> hook <事件>`，需要底座决策时使用 [v1 协议](../host-wire.md)。
+`<已登记的绝对路径> hook <事件>`，需要 `aigit-agent` 决策时使用 [v1 协议](../host-wire.md)。
 运行 `aigit setup --host claude --check` 核对登记与安装，详见[安装说明](../../../../aigit-plus/aigit-agent/hosts/claude/README.md)。
 
 ## 子 agent 实测事实
@@ -28,7 +28,7 @@
 - 登记 10 个 hook：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、
   `PostToolUseFailure`、`PostToolBatch`、`SubagentStop`、`Stop`、`StopFailure`、`SessionEnd`。
 - **`PostToolBatch` 归入 `Moment::BeforeModel`**：用于每批并行工具完成后立即回收权限被拒
-  残留的前台/试探占位并由底座直接从 `.git` 刷新 HEAD；核心靠
+  残留的前台/试探占位并由 `aigit-agent` 直接从 `.git` 刷新 HEAD；核心靠
   `can_reply` 区分能否回话（Claude 在 `BeforeModel` 对非 `Nothing` 一律返回 `false`）。
 - **未登记事件**：`SubagentStart`（按需读旁文件）、`PreCompact`/`PostCompact`（压缩后会
   发 `SessionStart(source: "compact")`）及其他无关事件均不登记。
@@ -46,7 +46,7 @@
   - 后台启动：`Monitor` 或 `tool_input.run_in_background == true`；
   - 前台占位：`Bash`、`PowerShell`、`MultiEdit`、`REPL`；
   - 整文件覆写检查：`Write`（不占 `hold`，仅在目标文件已存在且挂着未读 `caught-up` 时拦下）；
-  - `BeforeTool` 仍只给前台占位工具建立 `hold`；宿主报告的写入路径由公共底座统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
+  - `BeforeTool` 仍只给前台占位工具建立 `hold`；宿主报告的写入路径由公共 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
 - **`writes`**：
   - `Edit`、`Write`、`MultiEdit` 取 `tool_input.file_path`（`MultiEdit` 另扫 `edits`）；
     `NotebookEdit` 取 `notebook_path`（兜底 `file_path`）；抽不到路径返回 `None`。

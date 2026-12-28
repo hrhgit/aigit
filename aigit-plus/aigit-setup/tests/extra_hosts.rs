@@ -1,7 +1,7 @@
-//! 集成测试：额外宿主（`aigit-agent.host.<id>.path` 登记的子插件）经 `aigit-agent host setup`
-//! 一次批量接入、预演、检查与移除；`--host <id>` 只动这一家；部分失败、旧底座、不合协议的回答都不当成功。
+//! 集成测试：额外宿主（`aigit-agent.host.<id>.path` 登记的适配器）经 `aigit-agent host setup`
+//! 一次批量接入、预演、检查与移除；`--host <id>` 只动这一家；部分失败、旧 `aigit-agent`、不合协议的回答都不当成功。
 //!
-//! 底座用假程序：只接 `host setup`（按标志文件模拟各种回答，状态记在临时目录），其余子命令转给真 `aigit-agent`。
+//! `aigit-agent` 用假程序：只接 `host setup`（按标志文件模拟各种回答，状态记在临时目录），其余子命令转给真 `aigit-agent`。
 
 #[path = "extra_hosts/scope.rs"]
 mod scope;
@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 假底座：每次 `host setup` 把请求记一行到 `base.log`。`base-mode` 文件可选
+/// 假 `aigit-agent`：每次 `host setup` 把请求记一行到 `base.log`。`base-mode` 文件可选
 /// `old`（旧版不认子命令）、`garbage`（非协议输出）、`okbutfail`（ok 与退出码矛盾）、`wrongdirs`（目录对不上）；
 /// `fail-<id>` 文件让那一家失败，内容是原因。
 const FAKE_BASE: &str = r#"#!/bin/sh
@@ -73,7 +73,7 @@ printf '{"version":1,"ok":false,"message":"有宿主失败","hosts":[%s]}\n' "$o
 exit 1
 "#;
 
-/// 建好仓库并换上假底座（真 `aigit-agent` 挪到 `real/` 下供转发）。
+/// 建好仓库并换上假 `aigit-agent`（真 `aigit-agent` 挪到 `real/` 下供转发）。
 fn env_with_fake_base(name: &str) -> Env {
     let env = Env::new(name);
     let real_dir = env.repo.root.join("real");
@@ -175,7 +175,7 @@ fn no_registration_keeps_setup_unchanged_and_never_starts_base() {
         "base must not run without registration"
     );
 
-    // 没登记的、内置同名的、写法不合法的 --host 都明确拒绝，不起底座。
+    // 没登记的、内置同名的、写法不合法的 --host 都明确拒绝，不起 `aigit-agent`。
     let missing = env.setup(&["--host", "demo"]);
     assert_ne!(missing.code, 0);
     assert_eq!(

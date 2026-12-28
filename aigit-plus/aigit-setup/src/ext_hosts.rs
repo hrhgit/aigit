@@ -1,8 +1,8 @@
-//! 额外宿主（用户在 `aigit-agent.host.<id>.path` 登记的宿主子插件）：`setup` 只读登记看有没有，
-//! 再经 `aigit-agent host setup` 一次批量调用底座（协议 v1），并逐条核对底座的回答。
+//! 额外宿主（用户在 `aigit-agent.host.<id>.path` 登记的宿主适配器）：`setup` 只读登记看有没有，
+//! 再经 `aigit-agent host setup` 一次批量调用 `aigit-agent`（协议 v1），并逐条核对 `aigit-agent` 的回答。
 //!
-//! 选程序、调适配器、文件归属都归底座和子插件；这里只负责“传哪些目录、哪些宿主”和“回答可不可信”。
-//! 没有登记时不起底座进程，原有流程和开销不变。
+//! 选程序、调适配器、文件归属都归 `aigit-agent` 和适配器；这里只负责“传哪些目录、哪些宿主”和“回答可不可信”。
+//! 没有登记时不起 `aigit-agent` 进程，原有流程和开销不变。
 
 use crate::{Error, Result, err, program};
 pub use aigit_host_kit::setup::Notice as HostNotice;
@@ -68,7 +68,7 @@ impl Scope {
     }
 }
 
-/// 一次要发给底座的批量调用。`hosts` 为空表示所有额外登记；`expect` 是本次一定要有结果的宿主。
+/// 一次要发给 `aigit-agent` 的批量调用。`hosts` 为空表示所有额外登记；`expect` 是本次一定要有结果的宿主。
 #[derive(Debug, Clone)]
 pub struct Call {
     pub op: Op,
@@ -110,16 +110,16 @@ pub struct HostResult {
     pub message: String,
     #[serde(default)]
     pub items: Vec<HostItem>,
-    /// 适配器明确声明支持的安装范围（`project` / `global`）；旧底座未返回时为 `None`。
+    /// 适配器明确声明支持的安装范围（`project` / `global`）；旧 `aigit-agent` 未返回时为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
-    /// 适配器在本次范围下明确声明的受影响路径（可选）；旧包或旧底座未返回时为空。
+    /// 适配器在本次范围下明确声明的受影响路径（可选）；旧包或旧 `aigit-agent` 未返回时为空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub affects: Vec<String>,
     /// Host-provided actions or manual follow-up instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<HostNotice>,
-    /// 失败时由底座明确报告是否已开始写入（`Some(false)` 表示预检阶段即拒绝，未改动宿主状态）。
+    /// 失败时由 `aigit-agent` 明确报告是否已开始写入（`Some(false)` 表示预检阶段即拒绝，未改动宿主状态）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written: Option<bool>,
 }
@@ -138,13 +138,13 @@ impl HostResult {
         }
     }
 
-    /// 失败且底座明确确认尚未开始写入。
+    /// 失败且 `aigit-agent` 明确确认尚未开始写入。
     pub(crate) fn failed_before_write(&self) -> bool {
         !self.ok && self.written == Some(false)
     }
 
     /// 适配器是否支持项目级范围：优先看适配器明确返回的 `scopes`；
-    /// 旧底座未返回 `scopes` 时，仅当本次以 `project` 范围成功才视作支持。
+    /// 旧 `aigit-agent` 未返回 `scopes` 时，仅当本次以 `project` 范围成功才视作支持。
     pub fn supports_project(&self, requested: Scope) -> bool {
         match &self.scopes {
             Some(scopes) => scopes.iter().any(|s| s == Scope::Project.as_str()),
@@ -201,7 +201,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
     classify_id(id) == IdKind::Valid
 }
 
-/// 底座的整体回答：各家结果（含本程序补上的“底座没给结果”），以及整体是否成功。
+/// `aigit-agent` 的整体回答：各家结果（含本程序补上的“`aigit-agent` 没给结果”），以及整体是否成功。
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub hosts: Vec<HostResult>,
@@ -217,7 +217,7 @@ impl Batch {
     }
 }
 
-/// 调一次底座。底座整体出错（找不到、旧版不支持、回答不合协议）返回 `Err`；
+/// 调一次 `aigit-agent`。`aigit-agent` 整体出错（找不到、旧版不支持、回答不合协议）返回 `Err`；
 /// 某家失败只记在那家的结果里，其他家的结果照样返回。
 pub fn call(c: &Call) -> Result<Batch> {
     call_with_git(c, None)
@@ -258,7 +258,7 @@ fn run_base(program: &Path, cwd: &Path, input: &[u8]) -> Result<BaseOut> {
         .spawn()
         .map_err(|e| Error::new("host_exec", format!("无法运行 {}：{e}", program.display())))?;
     if let Some(mut stdin) = child.stdin.take() {
-        // 旧底座不读标准输入就退出时会断管，交给退出码和输出判断。
+        // 旧 `aigit-agent` 不读标准输入就退出时会断管，交给退出码和输出判断。
         let _ = stdin.write_all(input);
     }
     let out = child.wait_with_output().map_err(|e| {
@@ -277,7 +277,7 @@ fn run_base(program: &Path, cwd: &Path, input: &[u8]) -> Result<BaseOut> {
 const UPGRADE_HINT: &str =
     "升级到支持额外宿主（aigit-agent host setup 协议 v1）的 aigit-agent 后重跑";
 
-/// 只认协议 v1 的一行 JSON；认不出来就当底座不支持，绝不当成功。
+/// 只认协议 v1 的一行 JSON；认不出来就当 `aigit-agent` 不支持，绝不当成功。
 fn parse_answer(stdout: &[u8], stderr: &[u8], code: i32) -> Result<Value> {
     let text = String::from_utf8_lossy(stdout);
     let val = serde_json::from_str::<Value>(text.trim())
@@ -326,7 +326,7 @@ fn check_answer(val: &Value, code: i32, dirs: &[String], c: &Call) -> Result<Bat
     }
     if !top_ok && raw_hosts.is_empty() {
         let why = if message.is_empty() {
-            "底座没有说明原因".into()
+            "aigit-agent 没有说明原因".into()
         } else {
             message
         };
@@ -349,7 +349,7 @@ fn check_answer(val: &Value, code: i32, dirs: &[String], c: &Call) -> Result<Bat
     }
     for id in &c.expect {
         if !hosts.iter().any(|h| &h.id == id) {
-            hosts.push(HostResult::failed(id, "底座没有返回这家的结果，按失败处理"));
+            hosts.push(HostResult::failed(id, "aigit-agent 没有返回这家的结果，按失败处理"));
         }
     }
     let batch = Batch { hosts };
@@ -368,7 +368,7 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
         h.affects.clear();
         h.notices.clear();
         if h.message.trim().is_empty() {
-            h.message = "失败，底座没有说明原因".into();
+            h.message = "失败，aigit-agent 没有说明原因".into();
         }
         return h;
     }
@@ -380,7 +380,7 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
             return HostResult::failed(
                 &h.id,
                 format!(
-                    "底座返回的 scopes 与请求的 {} 范围不符，按失败处理",
+                    "aigit-agent 返回的 scopes 与请求的 {} 范围不符，按失败处理",
                     scope.as_str()
                 ),
             );
@@ -390,15 +390,15 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
         .iter()
         .any(|path| path.trim().is_empty() || path.contains('\0'))
     {
-        return HostResult::failed(&h.id, "底座返回的 affects 含有无效路径，按失败处理");
+        return HostResult::failed(&h.id, "aigit-agent 返回的 affects 含有无效路径，按失败处理");
     }
     if !h.notices.iter().all(HostNotice::is_valid) {
-        return HostResult::failed(&h.id, "底座返回的 notices 含有空字段，按失败处理");
+        return HostResult::failed(&h.id, "aigit-agent 返回的 notices 含有空字段，按失败处理");
     }
     let same = h.items.len() == dirs.len() && h.items.iter().zip(dirs).all(|(i, d)| &i.dir == d);
     if !same {
         let msg = format!(
-            "底座返回的目录结果与请求的 {} 个目录对不上，按失败处理",
+            "aigit-agent 返回的目录结果与请求的 {} 个目录对不上，按失败处理",
             dirs.len()
         );
         return HostResult::failed(&h.id, msg);

@@ -3,7 +3,7 @@
 `aigit-agent-dsh` 是 DSH 的 standalone Rust adapter，源码在
 `aigit-plus/aigit-agent/adapters/dsh/`。DSH Cordis bundle 位于
 `aigit-plus/aigit-agent/hosts/dsh/`，负责监听进程内事件并调用适配器。适配器再通过
-host-wire v1 与 `aigit-agent` 底座交换标准事件和回复；DSH 不需要编进底座的 builtin 列表。
+host-wire v1 与 `aigit-agent` 交换标准事件和回复；DSH 不需要编进 `aigit-agent` 的 builtin 列表。
 四家宿主的会话能力、前端与安装对照见 [../README.md](../README.md)，叫醒流程见 [wake.md](wake.md)。
 
 ## 子 agent 源码事实
@@ -12,7 +12,7 @@ host-wire v1 与 `aigit-agent` 底座交换标准事件和回复；DSH 不需要
    `session.header.origin === 'subagent'` 识别。`header.parentSession` 是直接上级，
    `delegationDepth === 1` 为主 agent 派发，桥接传 `parent_is_root: true` 并省略 `parent`。
    确认直属主会话编号后，桥接另传 `subagent.root_session`。`session_id` 仍记录子任务号；
-   适配器把主会话号交给底座核对归属。更深层级只传直接上级。缺少深度时可核实一层活动父会话，
+   适配器把主会话号交给 `aigit-agent` 核对归属。更深层级只传直接上级。缺少深度时可核实一层活动父会话，
    证据不足或冲突则保留未知。子任务的 `session/disposed` 不重新激活它或结束主会话。
 2. **结束与续行**：本地子 agent 的 `agent/turn-stopping` 在无活动后台任务时标为结束并登记
    去重，收到 `Continue` 对该子 agent 调 `steer`；异常 `turn/end` 与未去重的父侧
@@ -32,7 +32,7 @@ Bundle 转发的事件如下：
 - `agent/created` / 无错 `compaction/end` → `session-start`（`Context` 调 `agent.inject`）
 - `session/disposed` → `session-end`（仅观察）
 - `agent/pre-step`（`step == 1` → `turn-start`，`step >= 2` → `before-model`；`Context` 追加到 `messages`）
-- `tools/pre-execute` → `before-tool`（桥把可改文件的操作事实交给公共底座，由底座按路径决定是否送话；只读操作不转发。收到 `{"action":"deny","reason":"..."}` 时返回
+- `tools/pre-execute` → `before-tool`（桥把可改文件的操作事实交给公共 `aigit-agent`，由 `aigit-agent` 按路径决定是否送话；只读操作不转发。收到 `{"action":"deny","reason":"..."}` 时返回
   `{ kind: 'deny', reason }`，拦下未读整文件覆写，包括 `write` 与 `apply_patch` 的 `*** Add File:`）
 - `tools/post-execute` → `after-tool`（不绑 `exec.signal`；`Context` 追加到 `additionalContexts`）
 - `agent/turn-stopping` / 未经前者上报的 `turn/end` / 未去重的 `subagent/end` → `turn-end`
@@ -90,7 +90,7 @@ Bundle 默认从安装包里 `aigit-agent-dsh` 同级的 `hosts/dsh/` 找；源�
 ## 4. 叫醒与开发验证
 
 桥接会在 DSH 进程内启动仅监听 loopback 的 TCP 入口；adapter 的 `wake` 命令校验 DSH 回执，并将结果
-作为 host-wire v1 的 `delivered`、`failed` 或 `uncertain` 回执交还底座。完整地址与重试行为见
+作为 host-wire v1 的 `delivered`、`failed` 或 `uncertain` 回执交还 `aigit-agent`。完整地址与重试行为见
 [wake.md](wake.md)。
 
 Rust adapter 可定向验证：

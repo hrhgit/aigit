@@ -77,7 +77,7 @@ aigit test run
 
 - 每个接收机只认显式指定的运行机、当前主干完整提交号、套件定义指纹和环境标签全部匹配的已核实结论。默认环境标签是 `<操作系统>-<架构>`，显式标签表示使用者认可的测试环境，换标签会改变运行机的缓存键。
 - 运行机把一轮结算写入本机数据库，生成 `refs/aigit/facts/test` 指向的 v1 blob。内容含提交、定义指纹、环境、是否已核实、失败或不稳定的块及归因、仍活跃的 JUnit 用例消失和跳过记录。目录、日志、命令、提示文字和发送状态留在本机。
-- `aigit-test.runner` 为 `self` 时发布，为完整机器号时接收。对应的 `aigit-multi.fact.test` 分别为 `v1:publish` 和 `v1:receive`。`aigit-test.environment` 记录显式标签。底座收发单子的方法见 [接口](protocol.md)。
+- `aigit-test.runner` 为 `self` 时发布，为完整机器号时接收。对应的 `aigit-multi.fact.test` 分别为 `v1:publish` 和 `v1:receive`。`aigit-test.environment` 记录显式标签。`aigit-multi` 收发单子的方法见 [接口](protocol.md)。
 - 同一提交重测超时或仍有未核实的块时，运行机发布 `settled: false`，接收机等新结果。`status --json` 的 `shared.state` 可为 `publishing`、`settled`、`waiting`、`other_main`、`different_environment`、`different_suite` 或 `unverified`。其中 `settled` 表示已结算，是否通过看 `failures` 和 `last_passed`。
 - 接收端在 `test/received/state.db` 单独结算，沿用一次事务更新块、警报、待写的 Git notes 和待送的话。红灯只在作者本机投递待办，测试恢复后撤掉。JUnit 用例消失或跳过时测试可以通过，作者得到挂在文件上的普通提示，恢复后清除。其它机器显示事实，外机目录和没见过草稿的落地不会留下待送给外机的消息。
 - 测试归因会沿合并提交的侧边查找真正的落地。即使接收机从没见过该草稿，仍能查到主干上的落地提交。共享数据不会进入本机独立测试的命令缓存、选块和二分。

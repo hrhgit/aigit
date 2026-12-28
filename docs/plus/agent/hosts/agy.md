@@ -1,7 +1,7 @@
 # Antigravity（`agy`）适配记录
 
 本文记录 `aigit-agent` 对 Google Antigravity（实测基线 `agy 1.5.25`，兼容 `1.5.21`–`1.5.25`）
-的协议细节。`agy` 已迁出为独立宿主子插件程序 `aigit-agent-agy`（宿主名 `agy`，经 `host-wire` v1 与底座通信，见 [adapters/agy/README.md](../../../../aigit-plus/aigit-agent/adapters/agy/README.md) 与 [hosts/agy/README.md](../../../../aigit-plus/aigit-agent/hosts/agy/README.md)）。四家统一对照见 [README.md](README.md)。
+的协议细节。`agy` 已迁出为独立宿主适配器程序 `aigit-agent-agy`（宿主名 `agy`，经 `host-wire` v1 与 `aigit-agent` 通信，见 [adapters/agy/README.md](../../../../aigit-plus/aigit-agent/adapters/agy/README.md) 与 [hosts/agy/README.md](../../../../aigit-plus/aigit-agent/hosts/agy/README.md)）。四家统一对照见 [README.md](README.md)。
 
 ## 子 agent 实测事实
 
@@ -55,7 +55,7 @@
 
 ## 2. 字段解析规则
 
-- **`session` 与 `cwd`**：原生事件保留 `conversationId`。交给底座时，子任务用 `rootConversationId` 标识所属会话，自己的 `conversationId` 保留在 `subagent.id`。跨目录警告和锁外查询按所属会话核对，消息仍交给原子任务。`cwd` 优先取非空 `cwd`，
+- **`session` 与 `cwd`**：原生事件保留 `conversationId`。交给 `aigit-agent` 时，子任务用 `rootConversationId` 标识所属会话，自己的 `conversationId` 保留在 `subagent.id`。跨目录警告和锁外查询按所属会话核对，消息仍交给原子任务。`cwd` 优先取非空 `cwd`，
   缺省回退 `workspacePaths[0]`。
 - **`writes`**：
   - 写文件工具（`write_file`、`edit_file`、`write_to_file`、`multi_edit_file`、

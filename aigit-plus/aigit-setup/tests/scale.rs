@@ -49,7 +49,7 @@ fn check_claude_lists(log: &Path, expected: usize) {
     );
 }
 
-/// 在底座入口记下各批请求，保留适配器登记路径和实际执行程序的一致性校验。
+/// 在 `aigit-agent` 入口记下各批请求，保留适配器登记路径和实际执行程序的一致性校验。
 fn log_host_batches(env: &Env) -> PathBuf {
     env.repo.link_bin(env.real_bin("aigit-agent"), "real-agent");
     env.remove_bin("aigit-agent");

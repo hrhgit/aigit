@@ -1,4 +1,4 @@
-# `claude-host`：外部宿主协议 v1 的 Claude Code 子插件样例
+# `claude-host`：外部宿主协议 v1 的 Claude Code 适配器样例
 
 本目录提供仅依赖 Python 3 标准库的独立样例 `aigit-agent-claude-code`（宿主 id 为 `claude-code`），用于演示分发、只读核对、升级卸载与双向回执。正式接入 Claude Code 使用[随包程序 `aigit-agent-claude`](../../adapters/claude/README.md)（宿主 id 为 `claude`）。
 
@@ -16,7 +16,7 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
 |---|---|
 | `aigit-agent-claude-code` | 可执行入口（`chmod +x`），调度 `setup`、`hook`、`wake` |
 | `claude_host/strict_json.py` | 严格 JSON（拒重复键与 `NaN`/`Infinity`）、4 MiB 上限读取与普通文件安全读取（供快路径与各模块共用） |
-| `claude_host/json_wire.py` | 按需加载的底座管道双向查询循环、超时、进程组强杀与回执确认 |
+| `claude_host/json_wire.py` | 按需加载的 `aigit-agent` 管道双向查询循环、超时、进程组强杀与回执确认 |
 | `claude_host/lineage.py` | 按需读取同会话子任务 `agent-<id>.meta.json`（上限 64 KiB、拒软链与特殊文件、不上传原始元数据） |
 | `claude_host/hooks.py` | 9 个 Claude Code hook 译为 v1 请求（有子任务时声明 `lookups:["lineage"]`）、普通 `PreToolUse` 短路与原生回复渲染 |
 | `claude_host/setup_check.py` | 合并核对项目与本地设置，只读 `setup` 与 `wake=false` |
@@ -32,16 +32,16 @@ cp -R aigit-plus/aigit-agent/examples/claude-host/aigit-agent-claude-code \
   - 缺失或配置不完整（缺事件、旧路径、错 hook 参数或额外未支持事件）时：`plan`/`check` 如实报 `installed: false` 并给手动修复说明；`install` 明确返回 `ok: false`（绝不谎报 `installed: true`）。
   - 9 个事件仍存在或有残留条目时：`remove_plan` 报 `installed: true`，`remove` 返回 `ok: false`（绝不谎报已卸载），须先手动清理后再执行 `--remove`。
   - 符号链接、损坏 JSON、重复键、`NaN` 或畸形 `hooks` 结构时：所有 `setup` 操作均返回 `ok: false` 并给手动修复提示。
-- **严格 9 个 Hook**：仅覆盖 `SessionStart`、`SessionEnd`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`、`StopFailure`、`SubagentStop`；未知 hook（如 `PostToolBatch`、`Notification`、`SubagentStart`）或参数冲突明确报错退出，绝不静默当 `nothing`。普通非占位 `PreToolUse`（`Read`/`Edit`/`Grep`/`Glob` 等）在严格 JSON 与字段校验后零底座进程短路退出 `0`。
-- **按需子任务父子关系查询（`lookups: ["lineage"]`）**：仅在带 `agent_id` 的 hook 上声明 `lookups: ["lineage"]`，主会话和短路 `PreToolUse` 保持原状、不声明也不读盘。仅当底座在同一管道发起 `{"version":1,"ok":true,"lookup":"lineage"}` 时，才校验 `transcript_path` 与当前 `session_id` 一致并只读 `<session_id>/subagents/agent-<agent_id>.meta.json`（上限 64 KiB，拒绝软链、目录、FIFO 等非普通文件）；证据明确时仅回 `{"parent":"..."}` 或 `{"parent_is_root":true}`，其余缺失、跨会话、畸形或不明确情形一律回 `result: null`（不猜测、不上传原始元数据）。遇到未知/未声明查询、重复查询或查询版本不匹配时明确报错且不确认回执。
-- **帧安全与先写出后回执**：读写管道均限时且以独立进程组启动，写大帧底座不读或子进程后代继承管道超时时直接杀整组进程并快速退出；拒绝重复键、`NaN`/`Infinity`、超 4 MiB、错误类型及缺 `\n` 残缺帧；`ack: true` 时先完整写出 Claude Code 原生 JSON 并 `flush`，再发 `{"version":1,"written":true}\n`，未能写全或异常时绝不确认并返回非零。
+- **严格 9 个 Hook**：仅覆盖 `SessionStart`、`SessionEnd`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`、`StopFailure`、`SubagentStop`；未知 hook（如 `PostToolBatch`、`Notification`、`SubagentStart`）或参数冲突明确报错退出，绝不静默当 `nothing`。普通非占位 `PreToolUse`（`Read`/`Edit`/`Grep`/`Glob` 等）在严格 JSON 与字段校验后零 `aigit-agent` 进程短路退出 `0`。
+- **按需子任务父子关系查询（`lookups: ["lineage"]`）**：仅在带 `agent_id` 的 hook 上声明 `lookups: ["lineage"]`，主会话和短路 `PreToolUse` 保持原状、不声明也不读盘。仅当 `aigit-agent` 在同一管道发起 `{"version":1,"ok":true,"lookup":"lineage"}` 时，才校验 `transcript_path` 与当前 `session_id` 一致并只读 `<session_id>/subagents/agent-<agent_id>.meta.json`（上限 64 KiB，拒绝软链、目录、FIFO 等非普通文件）；证据明确时仅回 `{"parent":"..."}` 或 `{"parent_is_root":true}`，其余缺失、跨会话、畸形或不明确情形一律回 `result: null`（不猜测、不上传原始元数据）。遇到未知/未声明查询、重复查询或查询版本不匹配时明确报错且不确认回执。
+- **帧安全与先写出后回执**：读写管道均限时且以独立进程组启动，写大帧 `aigit-agent` 不读或子进程后代继承管道超时时直接杀整组进程并快速退出；拒绝重复键、`NaN`/`Infinity`、超 4 MiB、错误类型及缺 `\n` 残缺帧；`ack: true` 时先完整写出 Claude Code 原生 JSON 并 `flush`，再发 `{"version":1,"written":true}\n`，未能写全或异常时绝不确认并返回非零。
 
 ## 独立安装、升级与卸载（临时隔离仓库示例）
 
 以下仅在临时仓库与隔离 `HOME` 中操作（勿在源码仓库直接跑 `aigit init`/`setup`）：
 
 ```sh
-# 1) 登记已复制到 "$DEST" 的外部子插件
+# 1) 登记已复制到 "$DEST" 的外部适配器
 git -C "$REPO" config --local aigit-agent.host.claude-code.path "$DEST/aigit-agent-claude-code"
 
 # 2) 未手动配置前：dry-run / check 如实报告缺失，install 拒绝谎报
@@ -88,7 +88,7 @@ git -C "$REPO" config --local --unset-all aigit-agent.host.claude-code.path
 | `deny` | `PreToolUse` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}` |
 | `continue` | `Stop`、`SubagentStop` | `{"decision":"block","reason":"..."}` |
 
-调试/测试环境变量：`AIGIT_AGENT_BIN` 指定 `aigit-agent` 路径；`AIGIT_CLAUDE_HOST_TIMEOUT` 覆盖底座管道单帧超时秒数（正有限浮点数）。
+调试/测试环境变量：`AIGIT_AGENT_BIN` 指定 `aigit-agent` 路径；`AIGIT_CLAUDE_HOST_TIMEOUT` 覆盖 `aigit-agent` 管道单帧超时秒数（正有限浮点数）。
 
 ## 运行测试与双模式端到端烟测
 

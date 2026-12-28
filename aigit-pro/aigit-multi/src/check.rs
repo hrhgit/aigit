@@ -1,4 +1,4 @@
-//! 可选的共享主干检查。底座只向每台机器自己的候选分支发送待检查的确切提交。
+//! 可选的共享主干检查。`aigit-multi` 只向每台机器自己的候选分支发送待检查的确切提交。
 //! 检查程序只读外部结论，同一对父提交和同一棵树沿用已经送检的合并提交。
 use crate::remote::{self, PushItemStatus, PushOp};
 use crate::round::RoundCtx;

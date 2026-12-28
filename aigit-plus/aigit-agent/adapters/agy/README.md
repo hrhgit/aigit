@@ -1,11 +1,11 @@
 # Antigravity（`agy`）适配器
 
-`aigit-host-agy` 构建随包程序 `aigit-agent-agy`，宿主名为 `agy`。它通过 [v1 协议](../../../../docs/plus/agent/host-wire.md)向 `aigit-agent` 底座提供规范化事件、执行项目级与用户级装卸并处理空闲叫醒。底座继续负责发布、落地、待办、交话与叫醒时机。完整安装步骤见 [Antigravity 插件包说明](../../hosts/agy/README.md)。
+`aigit-host-agy` 构建随包程序 `aigit-agent-agy`，宿主名为 `agy`。它通过 [v1 协议](../../../../docs/plus/agent/host-wire.md)向 `aigit-agent` 提供规范化事件、执行项目级与用户级装卸并处理空闲叫醒。`aigit-agent` 继续负责发布、落地、待办、交话与叫醒时机。完整安装步骤见 [Antigravity 插件包说明](../../hosts/agy/README.md)。
 
 | 使用方式 | 启动入口 | 负责的范围 |
 |---|---|---|
 | 正向事件 | `aigit-agent-agy hook <Event>` | 解析 [hooks.json](../../hosts/agy/hooks.json) 登记的五个事件（`SessionStart`、`PreInvocation`、`PreToolUse`、`PostToolUse`、`Stop`），过滤普通 `PreToolUse`，按需调用 `aigit-agent host hook agy <绝对路径>`，响应 `wake_address`/`lineage` 查询，渲染回复并回报写出回执 |
-| 装卸 | `aigit-agent-agy setup` | 接收底座的批量 `host setup` 请求，校验模板与独立冲突 hook，安全安装、检查或卸载项目级（`.agents/plugins/aigit-agent/`）和用户级（`~/.gemini/config/plugins/aigit-agent/`）插件 |
+| 装卸 | `aigit-agent-agy setup` | 接收 `aigit-agent` 的批量 `host setup` 请求，校验模板与独立冲突 hook，安全安装、检查或卸载项目级（`.agents/plugins/aigit-agent/`）和用户级（`~/.gemini/config/plugins/aigit-agent/`）插件 |
 | 反向叫醒 | `aigit-agent-agy wake` | 通过配套 `aigit-agent wake-token --if-exists --json` 只读查询口令（缺少时不创建），按缓存端口或扫描日志定位本机 HTTP 端口，调用 `SendUserCascadeMessage` 并把不完整/超时/畸形回复报告为 `uncertain` 保留待办 |
 
 ## 在仓库根目录复测

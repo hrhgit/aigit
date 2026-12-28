@@ -10,7 +10,7 @@ const ADAPTER: &str = "aigit-agent-dsh";
 
 fn fixture(name: &str, profiles: &str) -> Env {
     let env = Env::new(name);
-    // 整仓 --check 要核对插件和新目录钩子。先装底座，再单独接入 DSH。
+    // 整仓 --check 要核对插件和新目录钩子。先装 `aigit-agent`，再单独接入 DSH。
     let setup = env.setup(&["--only", "agent"]);
     assert_eq!(setup.code, 0, "{} {}", setup.out, setup.err);
     env.copy_host_package("dsh");

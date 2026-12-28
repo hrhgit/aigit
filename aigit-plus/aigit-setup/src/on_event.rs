@@ -329,7 +329,7 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 额外宿主：一次批量交给底座，按家记警报（每个新目录一条），成功的清掉。
+/// 额外宿主：一次批量交给 `aigit-agent`，按家记警报（每个新目录一条），成功的清掉。
 fn connect_extra_hosts(git: &Git, dirs: &[PathBuf], failures: &mut Vec<String>) -> Result<()> {
     for (id, failed) in ext_hosts_steps::connect_dirs(git, dirs)? {
         let msg = failed.map(|why| format!("给新工作目录接额外宿主 {id} 失败：{why}"));

@@ -235,7 +235,7 @@ def step_before_tool_fastpath_and_delivery(
         check(r_pre.stdout == "" and r_pre.stderr == "", f"普通 BeforeTool({tool_name}) 快速短路应无输出：{r_pre.stdout!r} {r_pre.stderr!r}")
     if trap_log and trap_log.exists():
         trapped = [ln for ln in trap_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        check(not trapped, f"普通 BeforeTool 不应启动额外底座/aigit/git 进程：{trapped}")
+        check(not trapped, f"普通 BeforeTool 不应启动额外 aigit-agent/aigit/git 进程：{trapped}")
 
     # B. Background, anomalous (`run_in_background: 0`, conflicting names), and whole-file `write` MUST reach base.
     cenv, count_log = make_counting_agent_env(bin_dir, root, env)
@@ -245,7 +245,7 @@ def step_before_tool_fastpath_and_delivery(
         res = call_hook(adapter, "before_tool", payload, wt1, cenv)
         if count_log is not None:
             n = len([ln for ln in count_log.read_text(encoding="utf-8").splitlines() if ln.strip()]) if count_log.exists() else 0
-            check(n == 1, f"{label} 应送达底座一次，实际启动 {n} 次")
+            check(n == 1, f"{label} 应送达 aigit-agent 一次，实际启动 {n} 次")
         return res
 
     for label, cid, payload in (

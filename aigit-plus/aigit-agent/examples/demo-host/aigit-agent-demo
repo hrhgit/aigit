@@ -100,7 +100,7 @@ def main() -> int:
         sys.stdout.write(
             "用法：aigit-agent-demo <setup|hook|wake>\n"
             "  setup              项目级独占配置 plan/install/check/remove_plan/remove（stdin/stdout JSON）\n"
-            "  hook [<hook_name>] 模拟宿主原生 hook，经 `aigit-agent host hook` 与底座双向通信\n"
+            "  hook [<hook_name>] 模拟宿主原生 hook，经 `aigit-agent host hook` 与 aigit-agent 双向通信\n"
             "  wake               将反向唤醒文本写入 address 指定的临时收件箱\n"
         )
         return 0

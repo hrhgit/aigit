@@ -11,7 +11,7 @@ TCP 入口；独立 Rust adapter `aigit-agent-dsh` 负责通过该入口交付�
    `ctx.effect` 关闭监听；启动失败仅记警告，不影响正常 hook。
 2. **随 hook 上报地址**：bundle 调用 `aigit-agent-dsh hook <event>` 时，在 stdin JSON 里附带
    `aigit_wake: {"port": <端口>, "token": "<口令>"}`。adapter 将该地址作为 host-wire v1 的 wake
-   witness 交给底座；无需 `aigit agent wake-token`。
+   witness 交给 `aigit-agent`；无需 `aigit agent wake-token`。
 3. **Adapter 到 bundle 的协议**：
    - host-wire v1 `wake` 请求带有宿主名、session、directory、保存的地址与待交付文本。
    - adapter 连上 `127.0.0.1:<port>`（连接、读、写各 3 秒超时），发一行 JSON：
@@ -23,10 +23,10 @@ TCP 入口；独立 Rust adapter `aigit-agent-dsh` 负责通过该入口交付�
        `{"ok":true}\n` 并关闭连接。
 4. **回执映射**：
    - 没有地址、地址格式错、连接失败、写出失败或收到明确的 `ok:false`，adapter 返回 host-wire
-     `failed`。底座保留待办，允许之后重试，并在 `aigit agent status` 的 `woken.why` 记录原因。
+     `failed`。`aigit-agent` 保留待办，允许之后重试，并在 `aigit agent status` 的 `woken.why` 记录原因。
    - 收到完整换行结尾且字段有效的 `ok:true` 回复，adapter 返回 `delivered`。
    - 请求已写出但读回复超时、对端无回复、读错、回复缺少换行、超限、非对象 JSON、格式错误或字段重复，
-     adapter 返回 `uncertain`。底座保留待办并置 `wake_unconfirmed`、`due_next_turn`，翻回 `Busy`
+     adapter 返回 `uncertain`。`aigit-agent` 保留待办并置 `wake_unconfirmed`、`due_next_turn`，翻回 `Busy`
      （记 `woken.ok = false`）；同一待办不会自动重发，之后由正常 hook（如 `turn-start` 或 `turn-end`）送出。
 
 ## 用户要做什么

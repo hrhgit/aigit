@@ -71,7 +71,7 @@
 | `agent/premise.md` | 话看的是哪一版：`--version`、`--main` 和 `--checking`，前提变了先等说话的插件确认 |
 | `agent/wake.md` | 叫醒闲着的会话：规则、口令与局限 |
 | `agent/hosts/` | 四家宿主唯一对照表（`README.md`）与各家适配细节 |
-| `agent/host-wire.md` | 外部宿主子插件协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
+| `agent/host-wire.md` | 外部宿主适配器协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
 | `agent/host-setup.md` | 外部宿主批量装卸协议（`aigit-agent host setup`） |
 | [agent/who.md](plus/agent/who.md) | `aigit who` 查询文件写入历史 |
 | [agent/turns.md](plus/agent/turns.md) | `aigit agent turns` 查看本机请求记录，支持按时间筛选 |

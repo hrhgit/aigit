@@ -1,4 +1,4 @@
-//! 额外宿主在 `setup` 各流程里的落点：安装/预演/卸载各是一步（按支持的范围批量调用底座），
+//! 额外宿主在 `setup` 各流程里的落点：安装/预演/卸载各是一步（按支持的范围批量调用 `aigit-agent`），
 //! `--check` 把每家映射成 `hosts[]` 的一项，`dir_connected` 给新目录补装；
 //! `--host <id>` 只处理指定宿主。
 
@@ -19,13 +19,13 @@ const NO_WORKDIR: &str =
 const GLOBAL_PRE_RUN_AFFECTS: &str =
     "由外部宿主适配器自行管理（具体路径以适配器返回为准，可先用 --dry-run 预览）";
 
-/// 规划好的额外宿主一步：预演时已经问过底座（`call` 为空），实跑时留着这次调用。
+/// 规划好的额外宿主一步：预演时已经问过 `aigit-agent`（`call` 为空），实跑时留着这次调用。
 pub(crate) struct ExtStep {
     pub record: StepRecord,
     pub call: Option<Call>,
 }
 
-/// 安装（`remove` 为假）或卸载（为真）这一步。`dry_run` 时立刻问底座只读的计划。
+/// 安装（`remove` 为假）或卸载（为真）这一步。`dry_run` 时立刻问 `aigit-agent` 只读的计划。
 pub(crate) fn plan_step(
     ctx: &RepoContext,
     dirs: &[PathBuf],
@@ -208,7 +208,7 @@ fn fill_record(
 }
 
 /// 汇总步骤的影响范围：优先使用适配器明确声明的 `affects`；
-/// `--global` 下未返回路径的旧包/旧底座只如实说明范围，不凭空捏造路径。
+/// `--global` 下未返回路径的旧包/旧 `aigit-agent` 只如实说明范围，不凭空捏造路径。
 fn step_affects(batch: &Batch, scope: Scope) -> Vec<String> {
     let ok_hosts: Vec<&HostResult> = batch.hosts.iter().filter(|h| h.ok).collect();
     if ok_hosts.is_empty() {
@@ -391,7 +391,7 @@ fn finish_single(
     report.steps.push(rec);
 }
 
-/// `--check`：每家额外宿主一项（`external: true`），底座整体出错时每家都记失败。
+/// `--check`：每家额外宿主一项（`external: true`），`aigit-agent` 整体出错时每家都记失败。
 pub(crate) fn check(
     ctx: &RepoContext,
     dirs: &[PathBuf],
@@ -534,7 +534,7 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
 }
 
 /// `dir_connected`：给新目录一次批量补装所有额外宿主，返回每家的结果（成功为 `None`，失败为原因）。
-/// 没有登记时不起底座；底座整体出错时每家都记同一个原因。
+/// 没有登记时不起 `aigit-agent`；`aigit-agent` 整体出错时每家都记同一个原因。
 pub(crate) fn connect_dirs(git: &Git, dirs: &[PathBuf]) -> Result<Vec<(String, Option<String>)>> {
     let Some(call) = ext_targets::for_new_dirs(&Registry::read(git.command())?, dirs) else {
         return Ok(Vec::new());

@@ -78,15 +78,15 @@ aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
 
 ## 宿主适配协议
 
-底座沿用[宿主子插件协议 v1](host-wire.md)的登记和随包查找规则选择适配器。支持本操作的适配器在 `metadata` 响应里加 `"session_launch":true`。未声明时底座报告该宿主不支持会话启动。
+`aigit-agent` 沿用[宿主适配器协议 v1](host-wire.md)的登记和随包查找规则选择适配器。支持本操作的适配器在 `metadata` 响应里加 `"session_launch":true`。未声明时 `aigit-agent` 报告该宿主不支持会话启动。
 
-底座以目标工作目录为 `cwd` 运行 `<program> launch`。请求是 stdin 的一行 JSON，响应是 stdout 的一行 JSON。成功计划和结构化拒绝均在写出响应后以 `0` 退出。复用已有调用的 5 秒时限和 4 MiB 帧上限。适配器在这一步只生成启动计划。
+`aigit-agent` 以目标工作目录为 `cwd` 运行 `<program> launch`。请求是 stdin 的一行 JSON，响应是 stdout 的一行 JSON。成功计划和结构化拒绝均在写出响应后以 `0` 退出。复用已有调用的 5 秒时限和 4 MiB 帧上限。适配器在这一步只生成启动计划。
 
 ```json
 {"version":1,"id":"demo","session":null,"model":"demo-model","effort":"high","prompt":null}
 ```
 
-支持无人值守的适配器在 `metadata` 里另加 `"unattended_launch":true`，请求里这时多一个 `"unattended":true`。没声明的宿主，底座报 `unattended_unsupported`，不会改成打开终端界面。
+支持无人值守的适配器在 `metadata` 里另加 `"unattended_launch":true`，请求里这时多一个 `"unattended":true`。没声明的宿主，`aigit-agent` 报 `unattended_unsupported`，不会改成打开终端界面。
 
 `version` 和 `id` 必填。`session`、`model`、`effort`、`prompt` 四个字段为字符串或 `null`。`session:null` 表示新会话，非空字符串表示续开该会话。`model`、`effort` 或 `prompt` 为 `null` 时省略相应的原生参数。适配器负责把选项映射到本家宿主支持的形式。
 
@@ -94,9 +94,9 @@ aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
 {"version":1,"id":"demo","ok":true,"plan":{"program":"/usr/local/bin/demo","args":["--model","demo-model","--effort","high"]}}
 ```
 
-`plan.program` 是可执行文件的绝对路径。`plan.args` 是按传入顺序排列的参数数组。底座校验响应版本及宿主 ID，在同一工作目录直接执行计划并继承终端。计划中的每个参数都是直接传给宿主的原始值。适配器负责按宿主的参数语法传递首条消息和会话 ID。启动计划不会作为消息发给模型，生成计划也不修改配置。
+`plan.program` 是可执行文件的绝对路径。`plan.args` 是按传入顺序排列的参数数组。`aigit-agent` 校验响应版本及宿主 ID，在同一工作目录直接执行计划并继承终端。计划中的每个参数都是直接传给宿主的原始值。适配器负责按宿主的参数语法传递首条消息和会话 ID。启动计划不会作为消息发给模型，生成计划也不修改配置。
 
-遇到不支持的选项或无法找到宿主程序时，适配器返回结构化错误。底座向用户显示 `message`。
+遇到不支持的选项或无法找到宿主程序时，适配器返回结构化错误。`aigit-agent` 向用户显示 `message`。
 
 ```json
 {"version":1,"id":"demo","ok":false,"error":"unsupported","message":"该宿主不支持指定思考强度"}

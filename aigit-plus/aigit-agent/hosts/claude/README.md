@@ -26,7 +26,7 @@ aigit setup
 aigit setup --project
 ```
 
-仓库已经装好底座时，可用 `aigit setup --host claude` 单独接入 Claude。全局范围的原生插件由各仓库共用，每个仓库仍需单独登记宿主。请勿再手工添加第二套 hook。
+仓库已经装好 `aigit-agent` 时，可用 `aigit setup --host claude` 单独接入 Claude。全局范围的原生插件由各仓库共用，每个仓库仍需单独登记宿主。请勿再手工添加第二套 hook。
 
 ## 确认已安装
 
@@ -36,9 +36,9 @@ aigit setup --host claude --check --json
 claude plugin details aigit-agent@aigit
 ```
 
-默认就是用户全局范围，检查命令无需加 `--global`。只查本仓库时加 `--project`。在 Claude 的 `/hooks` 或插件详情中核对全部十个事件，每个事件应只有一条 aigit 命令，指向登记的 `aigit-agent-claude hook <事件>`。`aigit-agent hosts --json` 只列底座内置入口。
+默认就是用户全局范围，检查命令无需加 `--global`。只查本仓库时加 `--project`。在 Claude 的 `/hooks` 或插件详情中核对全部十个事件，每个事件应只有一条 aigit 命令，指向登记的 `aigit-agent-claude hook <事件>`。`aigit-agent hosts --json` 只列 `aigit-agent` 内置入口。
 
-如果检查报告市场来源不符、缓存过期或重复入口，先核对本地市场和客户端缓存，更新插件并重开会话，再复查。底座不转发已撤销的命令。
+如果检查报告市场来源不符、缓存过期或重复入口，先核对本地市场和客户端缓存，更新插件并重开会话，再复查。`aigit-agent` 不转发已撤销的命令。
 
 ## Windows 版 Claude 打开 WSL 里的仓库
 

@@ -57,7 +57,7 @@ pub(crate) fn add_to_summary(extra: &[HostCheck], summary: &mut HostSummary) {
     }
 }
 
-/// 同上，用实跑或预演时额外宿主那一步拿到的结果（不再问底座）。
+/// 同上，用实跑或预演时额外宿主那一步拿到的结果（不再问 `aigit-agent`）。
 pub(crate) fn add_steps_to_summary(steps: &[StepRecord], summary: &mut HostSummary, global: bool) {
     for h in steps.iter().flat_map(|s| &s.extra_hosts) {
         let optional = !global && ext_targets::global_only(&h.id) && h.none_installed();

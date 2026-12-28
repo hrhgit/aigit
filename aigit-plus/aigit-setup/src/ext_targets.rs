@@ -1,4 +1,4 @@
-//! 按随包宿主声明的安装范围选择底座请求。项目操作只读核对全局接入。
+//! 按随包宿主声明的安装范围选择 `aigit-agent` 请求。项目操作只读核对全局接入。
 
 use crate::ext_hosts::{self, Batch, Call, HostResult, Op, Scope};
 use crate::repo::RepoContext;
@@ -17,7 +17,7 @@ pub(crate) fn global_hint(id: &str) -> String {
     format!("仅支持用户全局安装，如需接入请运行 aigit setup --host {id}")
 }
 
-/// 已有登记（含坏登记）始终交给底座按原路径核对。预演和登记共用一次选定的候选路径。
+/// 已有登记（含坏登记）始终交给 `aigit-agent` 按原路径核对。预演和登记共用一次选定的候选路径。
 pub(crate) fn select(
     registry: &Registry,
     only: Option<&str>,

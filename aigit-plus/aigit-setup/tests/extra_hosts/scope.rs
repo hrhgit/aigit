@@ -47,7 +47,7 @@ fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
     assert_eq!(env.setup_in(&w2, &["--host", "demo"]).code, 0);
     assert_eq!(env.setup(&["--check", "--host", "demo"]).code, 0);
 
-    // 纯裸仓无工作目录：预演跳过且不调用底座。
+    // 纯裸仓无工作目录：预演跳过且不调用 `aigit-agent`。
     let bare = env.repo.root.join("bare.git");
     let (repo_s, bare_s) = (env.repo.repo.to_str().unwrap(), bare.to_str().unwrap());
     env.repo

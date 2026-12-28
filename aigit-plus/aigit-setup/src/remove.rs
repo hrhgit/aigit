@@ -40,7 +40,7 @@ pub(crate) enum RemoveAction {
     ClearConfig,
     ProjectPolicy,
     PurgeCenter,
-    /// 一次批量调用底座撤额外宿主。
+    /// 一次批量调用 `aigit-agent` 撤额外宿主。
     ExtraHosts(ext_hosts::Call),
 }
 

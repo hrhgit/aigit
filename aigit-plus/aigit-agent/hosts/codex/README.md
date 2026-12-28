@@ -1,6 +1,6 @@
 # `aigit-agent` 插件包（Codex）
 
-Codex 通过本地市场 `aigit` 安装 `aigit-agent@aigit`。插件把以下八个事件交给仓库登记的 `aigit-agent-codex hook <事件>`，由适配程序与 `aigit-agent` 底座通信。
+Codex 通过本地市场 `aigit` 安装 `aigit-agent@aigit`。插件把以下八个事件交给仓库登记的 `aigit-agent-codex hook <事件>`，由适配程序与 `aigit-agent` 通信。
 
 - `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`
 - `SubagentStop`、`Stop`、`Interrupt`、`SessionEnd`
@@ -16,7 +16,7 @@ aigit setup --only agent --dry-run
 aigit setup --only agent
 ```
 
-已有底座的仓库可用 `aigit setup --host codex` 单独安装这一家。Codex 只支持用户全局安装，也可显式加 `--global`。使用 `--project` 时，安装命令只核对已有全局插件并在已装好时补上仓库登记，卸载命令跳过全局插件。Codex 插件由同一 `$CODEX_HOME`（默认 `~/.codex`）下的仓库共用。
+已有 `aigit-agent` 的仓库可用 `aigit setup --host codex` 单独安装这一家。Codex 只支持用户全局安装，也可显式加 `--global`。使用 `--project` 时，安装命令只核对已有全局插件并在已装好时补上仓库登记，卸载命令跳过全局插件。Codex 插件由同一 `$CODEX_HOME`（默认 `~/.codex`）下的仓库共用。
 
 这里的 `hooks/hooks.json` 是打包模板。适配程序把 `program` 的绝对路径写入八条命令，在 `$CODEX_HOME/aigit-marketplace` 生成专用市场，再调用 `codex plugin marketplace add` 和 `codex plugin add`。直接把模板目录另装为市场会造成来源冲突。
 

@@ -94,7 +94,7 @@ pub struct Manifest {
     pub changes: BTreeMap<String, ChangeEntry>,
     #[serde(default)]
     pub landed: BTreeMap<String, LandedEntry>,
-    /// 子插件提交的 blob，和 manifest.json 一起装进现状单的树。
+    /// 登记的插件提交的 blob，和 manifest.json 一起装进现状单的树。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub facts: BTreeMap<String, String>,
     /// 暂停草稿时没有声明开关的变化，不能按空清单关掉所有改动。

@@ -4,7 +4,7 @@
 市场名 `aigit`）的协议细节。四家统一对照（回话能力、前端支持、安装与子 agent 汇总）
 见 [README.md](README.md)。
 
-`aigit-agent-codex` 负责原生 hook、反向叫醒与全局装卸。它和 Claude Code 共用 [Rust 命令入口](../../../../aigit-plus/aigit-agent/host-kit/src/adapter.rs)，经 [v1 协议](../host-wire.md)向底座提交事实。安装及信任步骤见[宿主包](../../../../aigit-plus/aigit-agent/hosts/codex/README.md)。
+`aigit-agent-codex` 负责原生 hook、反向叫醒与全局装卸。它和 Claude Code 共用 [Rust 命令入口](../../../../aigit-plus/aigit-agent/host-kit/src/adapter.rs)，经 [v1 协议](../host-wire.md)向 `aigit-agent` 提交事实。安装及信任步骤见[宿主包](../../../../aigit-plus/aigit-agent/hosts/codex/README.md)。
 
 ## 子 agent 实测事实
 
@@ -43,7 +43,7 @@
     `apply_patch`、`MultiEdit`；
   - 整文件覆写检查：`Write` 及 `apply_patch` 的 `*** Add File:`（`Add File` 会静默覆写已有文件，
     命中未读 `caught-up` 时在 `PreToolUse` 拦下且不占 `hold`；`Update File` 不拦）；
-  - `BeforeTool` 仍只给 shell / 多文件工具建立 `hold`；宿主报告的写入路径由公共底座统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
+  - `BeforeTool` 仍只给 shell / 多文件工具建立 `hold`；宿主报告的写入路径由公共 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
 - **`writes`**：
   - `apply_patch`：从 `tool_input.input`/`patch`/`command` 或纯字符串解析 `Add`/`Update`/
     `Delete`/`Move to`（移动两端都收）；解析不出路径返回 `None`。
@@ -84,7 +84,7 @@
 - 排队前用共享锁探测 `$CODEX_HOME/thread-writer-locks/<session_id>.lock`：仅 `WouldBlock`
   （活着的 TUI 持锁）才发 `codex queue --thread <id> --message <text>`；若有可连的
   `app-server-control.sock`，额外加 `--remote unix://`。
-- 底座调用 `aigit-agent-codex wake` 时，`codex queue` 留在同一个进程组，5 秒超时后由底座清理整棵进程树。
+- `aigit-agent` 调用 `aigit-agent-codex wake` 时，`codex queue` 留在同一个进程组，5 秒超时后由 `aigit-agent` 清理整棵进程树。
   直接运行独立程序时由适配器自行限时 4 秒。超时后保留待办，等原会话的正常 hook 交付。
 - 标准 `Stop` 为 `Unverified`，核心记为**未确认的闲着**（`IdleState::Idle { since, confirmed: false }`）；
   没有确认过的后台占位或保留中的异步占位时回合结束照常落当前版本，且因 Codex 标明

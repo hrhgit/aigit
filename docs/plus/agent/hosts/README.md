@@ -3,7 +3,7 @@
 适配程序按本次事件声明 replies。四家都能在 BeforeTool 拒绝调用。Claude 和 Codex 输出 permissionDecision，agy 输出 decision，dsh 返回 action，由宿主包转为 deny 决策。拒绝整文件覆盖在为本次工具登记占位之前完成。
 
 本文是四家随包宿主（Claude Code、Codex、`agy`、dsh）唯一的支持对照表。
-四家均已迁出为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），经 [host-wire v1](../host-wire.md) 接入底座。各家原生包使用宿主自己的登记方式。
+四家均已迁出为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），经 [host-wire v1](../host-wire.md) 接入 `aigit-agent`。各家原生包使用宿主自己的登记方式。
 各家协议细节见分篇：[claude.md](claude.md)、[codex.md](codex.md)、
 [agy.md](agy.md)、[dsh/README.md](dsh/README.md)、[dsh/wake.md](dsh/wake.md)。
 

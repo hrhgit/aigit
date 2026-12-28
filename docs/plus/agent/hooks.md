@@ -19,9 +19,9 @@
   均不依赖原生 `Host` 或四家名字。四家随包宿主均已迁出为独立适配程序，分别调用
   `aigit-agent-claude hook <事件>`、`aigit-agent-codex hook <事件>`、
   `aigit-agent-agy hook <事件>` 和 `aigit-agent-dsh hook <事件>`：
-  未覆写 `AIGIT_AGENT_BIN` 时在进程内经 `extension/inproc.rs` 直接调用同一套底座决策与回执，
+  未覆写 `AIGIT_AGENT_BIN` 时在进程内经 `extension/inproc.rs` 直接调用同一套 `aigit-agent` 决策与回执，
   外部宿主或覆写 `AIGIT_AGENT_BIN` 时经[双向管道](host-wire.md)（`aigit-agent host hook <id> <已登记的绝对路径>`）交付事实。
-  底座已移除原生 `aigit-agent hook` 命令，旧调用会向标准错误提示已迁入各宿主适配器并以退出码 `2` 退出。
+  `aigit-agent` 已移除原生 `aigit-agent hook` 命令，旧调用会向标准错误提示已迁入各宿主适配器并以退出码 `2` 退出。
   `aigit-agent hosts`（含 `--json`）列出四家随包宿主名（`claude`、`codex`、`agy`、`dsh`），
   `aigit-agent hosts --emit-matchers`（含 `--json`）从同目录随包适配程序的 `metadata` 子命令读取过滤规则（不查 `PATH`）。
   未知事实保留未知。会话开始/结束、
@@ -40,7 +40,7 @@
 | 时刻 | 做什么 |
 |---|---|
 | `SessionStart` | 用普通 git 说法提醒一次（每会话一次）：改动会自动落到主干，`git commit`、一轮结束、测试跑通、转去改别处等时候都会落（时机见 `landing.md`），不用另外操作；同一会话再次开始也刷新快照并交付未说的撤回和延期待办，清理已删目录状态 |
-| `BeforeTool` | 按 `ToolHoldSpec` 和后台标志记录占位；统一检查整文件覆写的未读 `caught-up`，命中且能阻止时回 `Reply::Deny`；宿主报告写入路径后，由底座按文件来源和回复能力决定是否送出附注；只有工具写入路径不明时才跳过来源查询 |
+| `BeforeTool` | 按 `ToolHoldSpec` 和后台标志记录占位；统一检查整文件覆写的未读 `caught-up`，命中且能阻止时回 `Reply::Deny`；宿主报告写入路径后，由 `aigit-agent` 按文件来源和回复能力决定是否送出附注；只有工具写入路径不明时才跳过来源查询 |
 | `AfterTool` | 知道改了哪些文件就 `publish --path`，命令类整目录 `publish`，只读不记；按时机请求落地（提交、检查通过、信号 4/5）；送出该说的话 |
 | `BeforeModel` | 清理未确认的试探占位并同步 HEAD；宿主工具后带不回话时（`agy`）在此送出 `inbox.notes` 里的话；是否能回话由本次 `replies.context` 决定 |
 | `TurnEnd` | 先放掉这一轮该放的占位，无开着的后台任务时用 `publish --catch-up` 发版并请求落地（见 [landing.md](landing.md)），并按边界结算退回、交出未说完的待办或冲突 |
@@ -48,7 +48,7 @@
 
 打开目录状态失败时，`AfterTool` 和 `TurnEnd` 先尝试发布本目录的完整取样，再返回原错误。回合结束可以请求落地已经由队列补记、仍由本目录携带的版本。补记自身没有会话身份，也不会把文件写入 `aigit who` 的会话记录。
 
-`BeforeTool` 中，占位所需清单由各随包适配器自己的 `ToolHoldSpec` 维护；宿主只报告操作路径和回复能力，来源查找及附注送达由公共底座统一处理。
+`BeforeTool` 中，占位所需清单由各随包适配器自己的 `ToolHoldSpec` 维护；宿主只报告操作路径和回复能力，来源查找及附注送达由公共 `aigit-agent` 统一处理。
 `aigit-agent hosts --emit-matchers` 经同目录随包适配程序（`aigit-agent-<id> metadata`）汇总输出，
 用于对齐 `agy` 的 `hooks.json` `matcher`（与 `aigit_host_agy::pre_tool_matcher()` 一致）以及
 `dsh` 的 `hosts/dsh/src/index.ts`（`FOREGROUND_HOLD_TOOLS`/`BACKGROUND_HOLD_TOOLS`/`BACKGROUND_BOOL_KEYS`/`WHOLE_FILE_WRITE_TOOLS`）。
@@ -57,9 +57,9 @@
 
 `aigit-plus/aigit-agent/bench/hookbench.py` 支持 `--host claude|codex|agy|dsh`、`--entry`、
 `--compare-bin-dir`、`--compare-entry` 切换与对照入口，并输出样本数、中位数、P90、P95、最大值及
-`aigit-agent`/`aigit`/`git` 进程数；普通 `BeforeTool` 短路时额外启动底座和 `aigit`/`git` 次数均为 0。
+`aigit-agent`/`aigit`/`git` 进程数；普通 `BeforeTool` 短路时额外启动 `aigit-agent` 和 `aigit`/`git` 次数均为 0。
 
-2026-12-14 WSL2 release 实测（10 文件、0 待办、内置 Git 库、每模式 2×20 样本，四家随包独立适配器进程内直连底座，详见 [progress.md](../../plan-local/progress.md)）：
+2026-12-14 WSL2 release 实测（10 文件、0 待办、内置 Git 库、每模式 2×20 样本，四家随包独立适配器进程内直连 `aigit-agent`，详见 [progress.md](../../plan-local/progress.md)）：
 - `pre_tool`：1 进程，中位 **1.3–1.9 ms**（P95 3.0–3.8 ms）；
 - `post_read`：1 进程（0 `aigit-agent`、0 `git`），中位 **2.3–4.6 ms**（P95 5.1–5.7 ms）；
 - `post_edit`：2 进程（0 `aigit-agent`、1 `aigit`、0 `git`），中位 **20.6–27.5 ms**（P95 32.5–44.7 ms）。

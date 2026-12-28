@@ -31,7 +31,7 @@ fn program_help() -> String {
   start       指定宿主启动新会话或续开已有会话
   who         查看文件记录到的修改者
   hosts       列出随包宿主或输出工具匹配表
-  host        独立宿主子插件的安装和事件入口
+  host        独立宿主适配器的安装和事件入口
   hook        旧入口已停用，请使用宿主包提供的 hook 命令
   on-event    由 aigit 调用：标准输入一行一个事件
   help        显示帮助信息或指定子命令的用法

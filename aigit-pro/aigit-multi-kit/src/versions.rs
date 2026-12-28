@@ -1,4 +1,4 @@
-//! 版本提供方和底座共用的交接格式以及查询、关闭操作。
+//! 版本提供方和 `aigit-multi` 共用的交接格式以及查询、关闭操作。
 use crate::manifest::{ChangeEntry, LandedEntry};
 use crate::{CenterConn, Repo, Result, refs, short_id};
 use serde::{Deserialize, Serialize};

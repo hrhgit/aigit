@@ -121,7 +121,7 @@
 
 请求带上最近所见的落地条目，见 [`expect.queue`](../../plugins/kernel-interface/writes.md)。
 若核实后有人先排上又取消，或在同一条目上换版，中心会在持锁时拒绝旧条件。
-插件重新查证当前结局。旧内核不认识此条件时会返回 `usage`，需要把命令行和底座一起升级。
+插件重新查证当前结局。旧内核不认识此条件时会返回 `usage`，需要把命令行和 `aigit-agent` 一起升级。
 `queue retry` 只重问已有的 `pending` 结论。
 
 ## 落地后说什么（`landing::settle`）

@@ -104,7 +104,7 @@ def write_frame_bounded(stream, data: bytes, timeout_secs: float) -> tuple[str |
     try:
         err = done.get(timeout=timeout_secs)
     except queue.Empty:
-        return f"向底座管道写帧超时（{timeout_secs:g} 秒）", True, th
+        return f"向 aigit-agent 管道写帧超时（{timeout_secs:g} 秒）", True, th
     return err, False, th
 
 
@@ -197,7 +197,7 @@ def _confirm_receipt(proc, reader, stderr_th, ack_timeout: float) -> int:
         finish_proc(proc, reader, stderr_th, w_th, kill_tree=True)
         sys.stderr.write(f"{HOST_ID}: 发送 written:true 回执失败：{w_err}\n")
         return 1
-    resp2, err2, kill2 = reader.read_v1_object(ack_timeout, "读取底座回执确认")
+    resp2, err2, kill2 = reader.read_v1_object(ack_timeout, "读取 aigit-agent 回执确认")
     if err2 or resp2 is None:
         finish_proc(proc, reader, stderr_th, w_th, kill_tree=kill2, wait_secs=1.0)
         sys.stderr.write(f"{HOST_ID}: {err2}\n")
@@ -205,11 +205,11 @@ def _confirm_receipt(proc, reader, stderr_th, ack_timeout: float) -> int:
     if resp2["ok"] is not True or not isinstance(resp2.get("confirmed"), bool):
         finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
         msg = resp2.get("message") if isinstance(resp2.get("message"), str) else str(resp2)
-        sys.stderr.write(f"{HOST_ID}: 底座回执确认字段异常：{msg}\n")
+        sys.stderr.write(f"{HOST_ID}: aigit-agent 回执确认字段异常：{msg}\n")
         return 1
     code = finish_proc(proc, reader, stderr_th, w_th)
     if code != 0:
-        sys.stderr.write(f"{HOST_ID}: 底座确认后退出非零（exit={code}）\n")
+        sys.stderr.write(f"{HOST_ID}: aigit-agent 确认后退出非零（exit={code}）\n")
     return code
 
 
@@ -226,7 +226,7 @@ def _read_final_reply(
 ) -> tuple[dict | None, threading.Thread | None, int]:
     seen_lookups: set[str] = set()
     while True:
-        resp, err, kill_flag = reader.read_v1_object(resp_timeout, "读取底座回复")
+        resp, err, kill_flag = reader.read_v1_object(resp_timeout, "读取 aigit-agent 回复")
         if err or resp is None:
             finish_proc(proc, reader, stderr_th, w_th, kill_tree=kill_flag, wait_secs=1.0)
             sys.stderr.write(f"{HOST_ID}: {err}\n")
@@ -234,7 +234,7 @@ def _read_final_reply(
         if resp["ok"] is not True:
             code = finish_proc(proc, reader, stderr_th, w_th, wait_secs=2.0)
             raw_msg = resp.get("message")
-            detail = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else (b"".join(stderr_box).decode("utf-8", errors="replace").strip() or "底座返回失败")
+            detail = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else (b"".join(stderr_box).decode("utf-8", errors="replace").strip() or "aigit-agent 返回失败")
             sys.stderr.write(f"{HOST_ID}: {detail}\n")
             return None, w_th, code if code != 0 else 1
         if "lookup" not in resp:
@@ -242,15 +242,15 @@ def _read_final_reply(
         kind = resp.get("lookup")
         if "reply" in resp or "ack" in resp or not isinstance(kind, str):
             finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
-            sys.stderr.write(f"{HOST_ID}: 底座查询帧格式异常：{resp}\n")
+            sys.stderr.write(f"{HOST_ID}: aigit-agent 查询帧格式异常：{resp}\n")
             return None, w_th, 1
         if kind not in declared_lookups or kind not in lookup_handlers:
             finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
-            sys.stderr.write(f"{HOST_ID}: 底座发起未声明或未知的查询：{kind!r}\n")
+            sys.stderr.write(f"{HOST_ID}: aigit-agent 发起未声明或未知的查询：{kind!r}\n")
             return None, w_th, 1
         if kind in seen_lookups:
             finish_proc(proc, reader, stderr_th, w_th, kill_tree=False, wait_secs=1.0)
-            sys.stderr.write(f"{HOST_ID}: 底座重复发起查询：{kind!r}\n")
+            sys.stderr.write(f"{HOST_ID}: aigit-agent 重复发起查询：{kind!r}\n")
             return None, w_th, 1
         seen_lookups.add(kind)
         try:
@@ -296,7 +296,7 @@ def exchange_with_base(
     w_err, w_to, w_th = write_frame_bounded(proc.stdin, req_bytes, resp1_timeout)
     if w_err or w_to:
         finish_proc(proc, reader, stderr_th, w_th, kill_tree=True)
-        sys.stderr.write(f"{HOST_ID}: 向底座发送事件失败：{w_err}\n")
+        sys.stderr.write(f"{HOST_ID}: 向 aigit-agent 发送事件失败：{w_err}\n")
         return 1
 
     resp1, w_th, err_code = _read_final_reply(
@@ -317,6 +317,6 @@ def exchange_with_base(
     if not ack:
         code = finish_proc(proc, reader, stderr_th, w_th)
         if code != 0:
-            sys.stderr.write(f"{HOST_ID}: 底座退出非零（exit={code}）{b''.join(stderr_box).decode('utf-8', errors='replace').strip()}\n")
+            sys.stderr.write(f"{HOST_ID}: aigit-agent 退出非零（exit={code}）{b''.join(stderr_box).decode('utf-8', errors='replace').strip()}\n")
         return code
     return _confirm_receipt(proc, reader, stderr_th, ack_timeout)

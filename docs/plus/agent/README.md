@@ -3,7 +3,7 @@
 面向各家 coding agent 的版本协作插件：多个工作目录接到同一个 aigit 中心，
 改完文件自动记版本，发现冲突及时告诉正在改的 agent，到落地时机就排队原子落地。
 
-底座 `aigit-agent` 配四家随包宿主：[Claude Code](../../../aigit-plus/aigit-agent/adapters/claude/README.md)、[Codex](hosts/codex.md)、[Antigravity（`agy`）](../../../aigit-plus/aigit-agent/adapters/agy/README.md) 和 [`dsh`](hosts/dsh/README.md)。四家均为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），统一经[宿主子插件协议 v1](host-wire.md) 接入，底座不再保留内置宿主入口或保留宿主名。
+`aigit-agent` 配四家随包宿主：[Claude Code](../../../aigit-plus/aigit-agent/adapters/claude/README.md)、[Codex](hosts/codex.md)、[Antigravity（`agy`）](../../../aigit-plus/aigit-agent/adapters/agy/README.md) 和 [`dsh`](hosts/dsh/README.md)。四家均为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），统一经[宿主适配器协议 v1](host-wire.md) 接入，`aigit-agent` 不再保留内置宿主入口或保留宿主名。
 核心只经命令和 JSON 与 `aigit` 来往，不依赖内核源码，也不起常驻服务。
 
 ## 给会话发消息
@@ -35,7 +35,7 @@ aigit agent note --key windows --path src/lib.rs --text "改到这个文件时�
 | [launch.md](launch.md) | 指定宿主启动或续开会话，选择模型与思考强度 |
 | [wake.md](wake.md) | 叫醒闲着的会话：触发、新鲜度、4 轮警报、口令与局限 |
 | [hosts/README.md](hosts/README.md) | 四家随包宿主对照表（回话能力、回合判定、叫醒、前端与子 agent） |
-| [host-wire.md](host-wire.md) | 外部宿主子插件协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
+| [host-wire.md](host-wire.md) | 外部宿主适配器协议 v1（登记、装卸、正向 hook、回执、换会话、反向叫醒与诊断） |
 | [host-setup.md](host-setup.md) | 外部宿主批量装卸协议（`aigit-agent host setup`） |
 
 ## 名词对照
