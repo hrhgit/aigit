@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> (--to <接收者>... | --to-writers | --to-responsible | --shared) [--todo] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
+pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> (--to <接收者>... | --to-writers | --to-responsible | --shared) [--todo [--next-tool <宿主>]] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
 
 /// A failure, as aigit reports one.
 pub fn failure(code: &'static str, message: impl Into<String>) -> Value {
@@ -33,6 +33,7 @@ struct TellArgs {
     key: String,
     form: Form,
     todo: bool,
+    next_tool: Option<String>,
     raw_paths: Vec<String>,
     paths_from: Vec<String>,
     to: Vec<String>,
@@ -87,6 +88,7 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
     let mut key = None;
     let mut text = None;
     let mut todo = false;
+    let mut next_tool = None;
     let mut clear = false;
     let mut checking = false;
     let mut raw_paths = Vec::new();
@@ -113,7 +115,8 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
             // `tell` always prints JSON.
             ("--json", None) => {}
             (
-                "--key" | "--text" | "--path" | "--paths-from" | "--to" | "--version" | "--main",
+                "--key" | "--text" | "--path" | "--paths-from" | "--to" | "--version" | "--main"
+                | "--next-tool",
                 _,
             ) => {
                 let value = match inline {
@@ -124,6 +127,7 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
                 };
                 match name {
                     "--key" => key = Some(value),
+                    "--next-tool" => next_tool = Some(value),
                     "--text" => text = Some(value),
                     "--path" => raw_paths.push(value),
                     "--paths-from" => paths_from.push(value),
@@ -156,6 +160,7 @@ fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
         key,
         form: Form::Clear,
         todo,
+        next_tool,
         raw_paths,
         paths_from,
         to,
@@ -308,6 +313,17 @@ fn main_commit(place: &Place, given: &str) -> Result<(String, String), Value> {
 pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let mut parsed = parse_tell_args(args)?;
     let paths = collect_paths(&parsed.raw_paths, &parsed.paths_from)?;
+    if parsed.next_tool.is_some()
+        && (!parsed.todo
+            || parsed.to.len() != 1
+            || !paths.is_empty()
+            || !matches!(parsed.form, Form::Say(_)))
+    {
+        return Err(failure(
+            "usage",
+            "--next-tool 需要 --todo、一个 --to 会话号和 --text，不能挂文件",
+        ));
+    }
     if matches!(parsed.form, Form::Say(_)) && !parsed.todo && paths.is_empty() {
         return Err(failure(
             "no_paths",
@@ -342,6 +358,17 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         locked.ensure_seen_loaded().map_err(state_error)?;
     }
     let state = &mut locked.state;
+    // Recheck the directory owner under the same lock that accepts the note.
+    if let Some(host) = parsed.next_tool.as_deref()
+        && (state.session.host.as_deref() != Some(host)
+            || state.active_owner() != Some(parsed.to[0].as_str())
+            || state.session.idle.is_idle())
+    {
+        return Err(failure(
+            "not_active",
+            "该目录当前没有指定宿主和会话正在工作",
+        ));
+    }
     // Main as it is now: the freshest this plugin can know.
     if let Some((_, now_main)) = &main {
         state.repo.main = Some(now_main.clone());
@@ -375,6 +402,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
                 RecipientSpec::ids(parsed.to.clone())
             };
             let mut note = Note::new(to, TELL, &key, todo, paths.clone(), text);
+            note.next_tool = parsed.next_tool.is_some();
             if let Some((commit, tree)) = &version {
                 let p = note.premise_mut();
                 p.version = Some(commit.clone());
@@ -438,6 +466,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         "dir": root,
         "key": key,
         "todo": todo,
+        "next_tool": parsed.next_tool.is_some(),
         "paths": paths,
         "to": parsed.to, "shared":parsed.shared,
         "version": version.as_ref().map(|(commit, _)| commit),

@@ -96,6 +96,8 @@
 
 适配器调用 `thread/turns/list` 仅读取最近一轮的状态和编号，确认正在运行后，以该编号作为 `expectedTurnId` 调用 `turn/steer`。回执须确认同一个回合号。仅能查到历史记录的会话需要先有可连接的宿主服务才能插话。
 
+在桌面端随附的 Codex `0.180.0-alpha.5.1` 上用本地测试模型验证，已有回合运行时，`thread/queue/start` 返回 `-32600`，排队项仍在。此时向管理这一轮的进程发 `turn/steer` 可得到同一回合号。[跨机消息](../../multi/max.md) 在控制连接不可用时可经工具回调转交。实测 `PostToolUse` 的 `additionalContext` 在下一次模型请求里是一条独立的 `developer` 消息，工具结果另列。原生插话用 `user` 身份。
+
 ## 4. 已知局限
 
 - 插件 hook 装后默认 `untrusted`，需人工 `/hooks` 信任或 `--dangerously-bypass-hook-trust`。

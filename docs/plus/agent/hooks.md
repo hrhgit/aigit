@@ -80,6 +80,7 @@
 ```sh
 aigit -C <工作目录> agent tell --key <键> (--to <接收者>... | --to-writers | --to-responsible | --shared) [--todo] [--path <文件>]... \
   [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话>
+aigit -C <工作目录> agent tell --key <键> --todo --to <会话号> --next-tool <宿主> --text <话>
 aigit -C <工作目录> agent tell --key <键> [--version <版本提交>] [--main <主干提交>]
 aigit -C <工作目录> agent tell --key <键> --checking
 aigit -C <工作目录> agent tell --key <键> --clear
@@ -93,7 +94,8 @@ aigit -C <工作目录> agent tell --key <键> --clear
   谁读到或改到关联文件谁看。四种方式必须选一种。指定多个地址时每个地址各收一次，全部读过才完成。
 - 指定地址的普通附注会在读到或改到关联文件时交付；若当前宿主不能回复，最迟在该地址回合结束时交付。
   共享附注只会在关联文件实际被读或改时出现。
-- 普通附注必须挂文件，否则报 `no_paths`；没有挂文件的待办必须明确指定接收地址，并在对应地址回合结束交。
+- 普通附注必须挂文件，否则报 `no_paths`。没有挂文件的待办必须明确指定接收地址，默认在对应地址回合结束时交。
+- `--next-tool <宿主>` 用于给正在工作的单个会话发无路径待办。写入时核对宿主和会话号，目标已空闲、已结束或已换会话时返回 `not_active`。接受后返回 `next_tool: true`。该会话下一次工具结束回调可带话时转交，已转交的待办在轮末跳过。其余待办沿用轮末规则。
 - 输出 JSON：`ok`、`dir`、`key`、`todo`、`paths`、`to`、`waiting`（是否仍未 `finished()`）、
   `cleared`、`version`、`main`、`confirmed`、`checking`。
 - 同目录同键原地替换（换了 `--to` 接收地址也会替换并按新地址送达）；已说完的同一句话重说返回 `waiting: false`；

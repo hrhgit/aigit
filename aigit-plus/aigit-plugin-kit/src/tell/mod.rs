@@ -25,6 +25,11 @@ pub enum TellTarget<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TellRecipient<'a> {
     Id(&'a str),
+    /// Only accept a todo while this session is busy in the addressed directory.
+    NextTool {
+        host: &'a str,
+        session: &'a str,
+    },
     Writers,
     Responsible,
     Shared,
@@ -180,6 +185,9 @@ fn build_tell_args<'a>(
             }
             match to {
                 TellRecipient::Id(id) => args.extend(["--to", id]),
+                TellRecipient::NextTool { host, session } => {
+                    args.extend(["--to", session, "--next-tool", host])
+                }
                 TellRecipient::Writers => args.push("--to-writers"),
                 TellRecipient::Responsible => args.push("--to-responsible"),
                 TellRecipient::Shared => args.push("--shared"),

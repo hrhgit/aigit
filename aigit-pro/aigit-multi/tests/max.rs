@@ -436,16 +436,7 @@ fn saved_thread(machine: &mut Machine, id: &str) {
     assert_ok(&run(machine, "message", &["setup"]));
 }
 
-#[test]
-fn saved_session_without_control_connection_queues_once_during_sync() {
-    let mut cluster = Cluster::new("max-saved-session", &["sender", "receiver"]);
-    let [sender, receiver] = cluster.machines.as_mut_slice() else {
-        unreachable!()
-    };
-    link_plugins(sender);
-    sender.install_origin();
-    assert_ok(&run(sender, "message", &["setup"]));
-    let session = "019f05d4-7bd4-7612-8e27-487bd87f0e43";
+fn install_queue_recorder(receiver: &Machine) {
     let executable = receiver
         .inner
         .bin_dir
@@ -462,6 +453,19 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn saved_session_without_control_connection_queues_once_during_sync() {
+    let mut cluster = Cluster::new("max-saved-session", &["sender", "receiver"]);
+    let [sender, receiver] = cluster.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    link_plugins(sender);
+    sender.install_origin();
+    assert_ok(&run(sender, "message", &["setup"]));
+    let session = "019f05d4-7bd4-7612-8e27-487bd87f0e43";
+    install_queue_recorder(receiver);
     saved_thread(receiver, session);
     let dest = receiver.machine_id();
     assert_ok(&run(
@@ -509,9 +513,15 @@ fn busy_session_without_control_gets_the_message_at_one_tool_only() {
     assert_ok(&run(sender, "message", &["setup"]));
     let session = "019f05d4-7bd4-7612-8e27-487bd87f0e44";
     saved_thread(receiver, session);
+    install_queue_recorder(receiver);
     let dir = receiver.connect("busy");
     receiver.inner.link_bin(&receiver.inner.aigit, "aigit");
-    let bin = |name: &str| receiver.inner.bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let bin = |name: &str| {
+        receiver
+            .inner
+            .bin_dir
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
     let adapter = bin("aigit-agent-codex");
     receiver.config("aigit-agent.host.codex.path", adapter.to_str().unwrap());
     let hook = |name: &str| {
@@ -520,32 +530,62 @@ fn busy_session_without_control_gets_the_message_at_one_tool_only() {
             "tool_name":"Bash", "tool_input":{"command":"pwd"}, "tool_response":"ok",
             "prompt":"start", "stop_hook_active":false
         });
-        let out = receiver.inner.exec(&adapter, &dir, &["hook", name],
-            &[("AIGIT_AGENT_BIN", bin("aigit-agent").to_str().unwrap()), ("AIGIT_NO_RUNNER", "1")],
-            Some(event.to_string().as_bytes()));
+        let out = receiver.inner.exec(
+            &adapter,
+            &dir,
+            &["hook", name],
+            &[
+                ("AIGIT_AGENT_BIN", bin("aigit-agent").to_str().unwrap()),
+                ("AIGIT_NO_RUNNER", "1"),
+            ],
+            Some(event.to_string().as_bytes()),
+        );
         assert_eq!(out.code, 0, "{out:?}");
-        if out.out.trim().is_empty() {Value::Null} else {serde_json::from_str(&out.out).unwrap()}
+        if out.out.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&out.out).unwrap()
+        }
     };
     hook("UserPromptSubmit");
     let dest = receiver.machine_id();
     let text = "同一轮里补充细节";
-    assert_ok(&run(sender, "message", &["send", &dest, text, "--to-agent", "codex", "--to-session", session]));
+    assert_ok(&run(
+        sender,
+        "message",
+        &[
+            "send",
+            &dest,
+            text,
+            "--to-agent",
+            "codex",
+            "--to-session",
+            session,
+        ],
+    ));
     receiver.run_once_ok();
     let check = || {
         let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
         let attempt = &inbox["deliveries"][0]["attempts"][0];
-        assert_eq!(attempt["outcome"]["status"], "hook_pending", "{attempt}");
+        assert_eq!(attempt["outcome"]["status"], "hook_accepted", "{attempt}");
         assert_eq!(attempt["steer_error"], "server_unavailable");
         assert_eq!(attempt["dir"], serde_json::json!(dir));
     };
     check();
     let first = hook("PostToolUse");
-    let expected = format!("aigit 转交：来自 {} 的跨机器消息：{text}", sender.machine_id());
-    assert_eq!(first["hookSpecificOutput"]["additionalContext"], expected, "{first}");
+    let expected = format!(
+        "aigit 转交：来自 {} 的跨机器消息：{text}",
+        sender.machine_id()
+    );
+    assert_eq!(
+        first["hookSpecificOutput"]["additionalContext"], expected,
+        "{first}"
+    );
     receiver.run_once_ok();
     check();
     assert!(hook("PostToolUse").is_null());
     assert!(hook("Stop").is_null());
+    assert!(!receiver.inner.root.join("saved-threads/queue.log").exists());
     cluster.stop_and_assert_clean();
 }
 

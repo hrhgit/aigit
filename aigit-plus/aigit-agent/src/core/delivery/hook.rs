@@ -152,14 +152,13 @@ fn compose(
             }
             continue;
         }
-        if w.todo
-            && (w.due_next_turn || at_boundary)
-            && (at_boundary
-                || matches!(
-                    event.moment,
-                    Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
-                ))
-        {
+        let at_tool = w.next_tool && self_session && event.moment == Moment::AfterTool;
+        let at_start = w.due_next_turn
+            && matches!(
+                event.moment,
+                Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
+            );
+        if w.todo && (at_tool || at_boundary || at_start) {
             if !in_flight {
                 deliver_boundary_todo(state, i, carry, settle_as, at, &mut wait, message);
             }

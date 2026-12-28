@@ -105,12 +105,20 @@ aigit message sessions
 **指定会话时，收件机在同步时自动投递。** 收件机根据本机记录核对仓库、宿主和会话号，已登记的旧目录也能匹配。插件共用 `SessionDelivery`，按宿主声明的能力选择方式，无需定位窗口。
 
 - 支持 `session_steer` 时先向当前回合插话。Codex 通过管理该会话的 [app-server](../plus/agent/hosts/codex.md) 确认回合号。
-- 仅支持 `session_queue` 时直接排入下一轮。两项都支持时，仅在明确没有活动回合、回合切换或控制服务不可用时改为排队。明确拒绝或插话结果未知时不转排队。
+- 两项都支持且插话报 `server_unavailable` 时，若本机的 [agent 回调](../plus/agent/hooks.md) 记录显示目标会话正在工作，就把消息交给这个会话的下一次工具回调。登记时再次核对工作目录、宿主和会话号。回调接下后，下一次能带话的工具调用结束时转交。若本轮没有这样的调用，沿用待办的轮末交付规则。
+- 仅支持 `session_queue` 时直接排队。两项都支持时，没有活动回合、回合切换，或控制服务不可用且找不到可接收的活动会话时排队。旧版 agent 不支持新选项时也会排队。原生插话被拒或投递结果未知时不再投第二次。
 - 其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
 
 双向通信时，两端都要更新消息、任务卡和派工插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。新开会话的收件地址由发件机写成 `to_agent` 宿主名和 `to_session: "@new:v1"`，参与收件确认。旧收件机只会按该地址寻找会话，升级后才会派工。旧消息里省略会话的记录仍由 `inbox` 交给匹配的活跃会话，升级不会把它们重新派工。
 
-收件机用 `aigit message inbox --json` 查看 `deliveries[].attempts[]`。`outcome.status` 为 `steered` 表示宿主确认收到插话，`answer.turn` 是接收消息的回合号。`queued` 表示宿主已接收下一轮的消息，何时处理由宿主决定。由插话转排队时 `steer_error` 保留原因。有已收场的派工卡时，`dispatched` 表示后续卡已接下，`outcome.card` 给出卡号。投递失败时可查看 `answer.error`。收件机按消息号和目标宿主保存本地回执。已插话、已排队、已交待办、已派工或结果未知（`uncertain`）时，重复同步和查看收件箱都会沿用已有回执。
+收件机用 `aigit message inbox --json` 查看 `deliveries[].attempts[]`。其中 `outcome.status` 记录这次投递的结果。
+
+- `steered` 表示宿主确认收到插话，`answer.turn` 是接收消息的回合号。
+- `hook_accepted` 表示本机 agent 已接下待转交的消息，实际交给模型的时间取决于回调。Codex 通过 `PostToolUse` 的 `additionalContext` 接收，详见 [Codex 实测](../plus/agent/hosts/codex.md)。
+- `queued` 表示宿主已接收排队消息，何时处理由宿主决定。转回调或排队时，`steer_error` 保留插话失败的原因。
+- `dispatched` 表示派工卡已接下，`outcome.card` 给出卡号。投递失败时可查看 `answer.error`。
+
+收件机按消息号和目标宿主保存本地回执。已插话、已交回调、已排队、已交待办、已派工或结果未知（`uncertain`）时，重复同步和查看收件箱都会沿用已有回执。
 
 消息通过现状单和 Git 对象传递。发送命令会在保存后尝试同步，收件箱也会先尝试同步。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
 

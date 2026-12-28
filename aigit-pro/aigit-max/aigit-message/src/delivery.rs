@@ -5,6 +5,7 @@ use aigit_max_kit::{AgentSession, Message, MessageState, split_address};
 use aigit_plugin_kit::aigit::{
     SessionDelivery, TellAction, TellOutcome, TellReq, TellTarget, send_tell,
 };
+use aigit_plugin_kit::tell::TellRecipient;
 use aigit_plugin_kit::{Error, Result, fsutil, git::Git};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -43,7 +44,7 @@ fn record(git: &Git, id: &str, agent: &str, attempt: &Value, claim: bool) -> Res
     }
     if matches!(
         attempt["outcome"]["status"].as_str(),
-        Some("steered" | "queued" | "delivered" | "uncertain" | "dispatched")
+        Some("steered" | "hook_accepted" | "queued" | "delivered" | "uncertain" | "dispatched")
     ) {
         recipients.insert(agent.to_owned(), attempt.clone());
     } else {
@@ -107,20 +108,24 @@ pub fn deliver(
         if attempts.is_empty() || message.to_agent.is_none() {
             let mut targets = BTreeMap::new();
             for recipient in live.get_or_insert_with(|| sessions::live(start)).iter() {
-                targets.insert((&recipient.agent, &recipient.session), (recipient, None));
+                targets.insert(
+                    (&recipient.agent, &recipient.session),
+                    (recipient, None, recipient.idle_since.is_none()),
+                );
             }
             if directed {
                 for (recipient, delivery) in history
                     .get_or_insert_with(|| sessions::direct(start))
                     .iter()
                 {
-                    targets.insert(
-                        (&recipient.agent, &recipient.session),
-                        (recipient, Some(*delivery)),
-                    );
+                    // History supplies capabilities. Only the live directory owns the hook.
+                    let target = targets
+                        .entry((&recipient.agent, &recipient.session))
+                        .or_insert((recipient, None, false));
+                    target.1 = Some(*delivery);
                 }
             }
-            for ((agent, session), (recipient, delivery)) in targets {
+            for ((agent, session), (recipient, delivery, busy)) in targets {
                 if !message.matches(agent, Some(session))
                     || filter.is_some_and(|(host, id)| {
                         host != agent || id.is_some_and(|id| id != session)
@@ -146,7 +151,7 @@ pub fn deliver(
                     attempts.push(attempt);
                     continue;
                 }
-                attempts.push(dispatch(git, start, message, recipient, delivery)?);
+                attempts.push(dispatch(git, start, message, recipient, delivery, busy)?);
             }
         }
         results.push(json!({"id": message.id, "attempts": attempts}));
@@ -203,6 +208,7 @@ fn dispatch(
     message: &Message,
     recipient: &AgentSession,
     delivery: Option<SessionDelivery>,
+    busy: bool,
 ) -> Result<Value> {
     let AgentSession {
         agent,
@@ -219,27 +225,34 @@ fn dispatch(
         return Ok(existing);
     }
     let text = format_message(message);
+    let key = format!("aigit-message:{}", message.id);
+    let request = |to| TellReq {
+        target: TellTarget::LocalDir(dir),
+        key: &key,
+        action: TellAction::Say {
+            to,
+            text: &text,
+            todo: true,
+            paths: &[],
+            version: None,
+            main: None,
+        },
+    };
     if let Some(delivery) = delivery {
-        let report = delivery.send(start, agent, session, &text);
+        let hook = busy.then(|| {
+            request(TellRecipient::NextTool {
+                host: agent,
+                session,
+            })
+        });
+        let report = delivery.send_with_hook(start, agent, session, &text, hook.as_ref());
         attempt["outcome"] = json!(report.outcome);
         attempt["answer"] = report.answer;
         if let Some(code) = report.steer_error {
             attempt["steer_error"] = Value::String(code);
         }
     } else {
-        let request = TellReq {
-            target: TellTarget::LocalDir(dir),
-            key: &format!("aigit-message:{}", message.id),
-            action: TellAction::Say {
-                to: aigit_plugin_kit::tell::TellRecipient::Id(session),
-                text: &text,
-                todo: true,
-                paths: &[],
-                version: None,
-                main: None,
-            },
-        };
-        let result = send_tell(start, &request);
+        let result = send_tell(start, &request(TellRecipient::Id(session)));
         attempt["outcome"] = tell_outcome(&result.outcome);
         attempt["answer"] = result.answer;
     }

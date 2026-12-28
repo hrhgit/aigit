@@ -128,6 +128,9 @@ pub struct Note {
     pub from: String,
     /// Something to act on, rather than a plain note to read.
     pub todo: bool,
+    /// Also offer this addressed todo at the next tool completion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_tool: bool,
     /// The files it hangs on (relative to the workdir, deduplicated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
@@ -229,6 +232,7 @@ impl Note {
             key: key.into(),
             from: from.into(),
             todo,
+            next_tool: false,
             paths: unique,
             text,
             keep: from == TELL,
@@ -642,6 +646,7 @@ impl DirState {
             return false;
         }
         // The same note for another version or main: it still holds.
+        o.next_tool = note.next_tool;
         let new_ver = note.version().map(str::to_string);
         let new_tree = note.version_tree().map(str::to_string);
         let new_main = note.main().map(str::to_string);
