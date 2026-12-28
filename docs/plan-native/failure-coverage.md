@@ -36,11 +36,11 @@
 | 宿主 | 核过的会话原文与补发依据 |
 | --- | --- |
 | Codex 0.180.0 | 原生插话和已消费的队列消息写成 `user` 输入，`PostToolUse` 写成 `developer` 输入。插话缺少回执时用原目标回合的结束记录核对。队列项在消费前没有对应会话记录，未查到编号时保留 `uncertain`。 |
-| Antigravity 1.6.4 | hook 交入的原文见 `SYSTEM_MESSAGE`，唤醒输入归入 `USER_INPUT`。用投递后的最终模型回复和已确认空闲核对缺失。 |
+| Antigravity 1.6.4 | 实测 hook 交入的原文见 `SYSTEM_MESSAGE`，适配器也查 `USER_INPUT`。用投递后的最终模型回复和已确认空闲核对缺失。 |
 | DSH 0.3.0-rc.4 | 已进入会话的 hook 原文是带 `source.kind: "aigit"` 的 `user/message`，用投递之后写入的 `turn/end` 核对缺失。 |
 | Claude Code | hook 原文见 `hook_additional_context` 或 `hook_blocking_error`。用投递之后的轮末记录核对缺失。 |
 
-会话已经收到 hook 正文、适配器却在待办结算前退出时，本地待办的恢复仍可能重复转交同一条消息。[回调回执约定](../plus/agent/host-wire.md#8-诊断边界与性能取舍)
+会话已经收到 hook 正文、适配器却在待办结算前退出时，本地待办的恢复仍可能重复转交同一条消息。[问题记录](../issues/2026-12-28-hook-receipt-redelivery.md)
 
 ## 其余几条
 
