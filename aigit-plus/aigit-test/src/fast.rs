@@ -59,7 +59,9 @@ pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
             return Ok(());
         }
     }
-    if !crate::state::is_worker_locked(&dir)? {
+    // Event wakeups also queue behind historical queries. Skipping a busy
+    // lock here can lose a landing if the holder only serves an old commit.
+    if !refresh || !crate::state::is_worker_locked(&dir)? {
         worker::spawn_background(repo, &dir, "_fast")?;
     }
     Ok(())

@@ -102,7 +102,8 @@ fn receiver_checks_latest_and_fills_skipped_baseline_without_touching_agents() {
 
 #[test]
 fn main_advance_during_baseline_lookup_wakes_latest_check() {
-    let lab = Lab::new("fast-advance");
+    let mut lab = Lab::new("fast-advance");
+    lab.env.push(("RUSTFLAGS".into(), "first".into()));
     let w = lab.connect("author");
     let base = lab.main();
     let gate = lab.root.join("release");
