@@ -151,6 +151,27 @@ fn only_the_addressee_can_collect_a_note_at_stop() {
 }
 
 #[test]
+fn next_tool_only_accepts_the_busy_owner_and_settles_once() {
+    let scene = Scene::new("next-tool", &["a"]);
+    scene.prompt("a", "s1");
+    let offer = |host: &str, id: &str, key: &str| {
+        scene.agent(&scene.dir("a"), &[
+            "tell", "--key", key, "--todo", "--to", id, "--next-tool", host, "--text", "补充要求",
+        ])
+    };
+    assert_eq!(offer("codex", "s1", "wrong-host")["error"], "not_active");
+    assert_eq!(offer("claude", "s2", "wrong-session")["error"], "not_active");
+    assert_eq!(offer("claude", "s1", "first")["waiting"], true);
+    assert_eq!(Scene::said(&scene.bash("a", "s1", "pwd")), "aigit 转交：补充要求");
+    assert_eq!(offer("claude", "s1", "first")["waiting"], false);
+    assert!(scene.bash("a", "s1", "pwd").is_null());
+    assert_eq!(offer("claude", "s1", "last")["waiting"], true);
+    assert_eq!(Scene::said(&scene.stop("a", "s1", None, false)), "aigit 转交：补充要求");
+    assert!(scene.stop("a", "s1", None, true).is_null());
+    assert_eq!(offer("claude", "s1", "idle")["error"], "not_active");
+}
+
+#[test]
 fn a_todo_said_at_its_file_is_not_handed_over_again() {
     let scene = Scene::new("said-todo", &["a"]);
     tell(&scene, TODO);
