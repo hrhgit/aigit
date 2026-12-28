@@ -177,10 +177,14 @@ pub(super) fn load(place: &Place, base: &str) -> Option<Graph> {
     if !inputs_in_tree.contains(workspace.join("Cargo.lock").as_path()) {
         return None;
     }
-    let tracked: BTreeSet<_> = files.split_terminator('\0').filter_map(|record| {
-        let (object, path) = record.split_once('\t')?;
-        (object.starts_with("100644 blob ") || object.starts_with("100755 blob ")).then_some(Path::new(path))
-    }).collect();
+    let tracked: BTreeSet<_> = files
+        .split_terminator('\0')
+        .filter_map(|record| {
+            let (object, path) = record.split_once('\t')?;
+            (object.starts_with("100644 blob ") || object.starts_with("100755 blob "))
+                .then_some(Path::new(path))
+        })
+        .collect();
     let mut sources = BTreeMap::new();
     let mut build_scripts = BTreeSet::new();
     for package in metadata.packages {
@@ -224,7 +228,11 @@ pub(super) fn load(place: &Place, base: &str) -> Option<Graph> {
             ))
         })
         .collect::<Option<_>>()?;
-    let graph = Graph { inputs, packages, build_scripts };
+    let graph = Graph {
+        inputs,
+        packages,
+        build_scripts,
+    };
     if let Ok(bytes) = serde_json::to_vec(&graph) {
         let _ = fsutil::write_atomic(&cache, &bytes, false, false);
     }

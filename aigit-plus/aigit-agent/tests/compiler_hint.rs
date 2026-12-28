@@ -36,11 +36,17 @@ fn workspace() -> Scene {
         ("leaf", "", GOOD),
         ("other", "", GOOD),
     ] {
-        let build = if name == "other" { "build = 'setup.rs'\n" } else { "" };
+        let build = if name == "other" {
+            "build = 'setup.rs'\n"
+        } else {
+            ""
+        };
         scene.write(
             "seed",
             &format!("{name}/Cargo.toml"),
-            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n{build}{deps}"),
+            &format!(
+                "[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n{build}{deps}"
+            ),
         );
         scene.write("seed", &format!("{name}/src/lib.rs"), code);
     }
@@ -100,10 +106,6 @@ fn uncommitted_transitive_dependency_prevents_hint() {
     // uncommitted. The dependency closure must itself suppress the hint.
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(!reply.contains(HINT), "{reply}");
-    std::fs::remove_file(scene.dir("a").join(".cargo/config")).unwrap();
-    scene.edit("a", "a", "other/setup.rs", "fn main() { println!(\"cargo:rerun-if-changed=setup.rs\"); }\n");
-    let reply = fail(&scene, &["-p", "app"], &["app"]);
-    assert!(!reply.contains(HINT), "{reply}");
 }
 
 #[test]
@@ -125,6 +127,15 @@ fn changed_build_configuration_prevents_hint() {
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(reply.contains(HINT), "{reply}");
     scene.write("a", ".cargo/config", "[build]\nrustflags = ['-g']\n");
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(!reply.contains(HINT), "{reply}");
+    std::fs::remove_file(scene.dir("a").join(".cargo/config")).unwrap();
+    scene.edit(
+        "a",
+        "a",
+        "other/setup.rs",
+        "fn main() { println!(\"cargo:rerun-if-changed=setup.rs\"); }\n",
+    );
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(!reply.contains(HINT), "{reply}");
 }
