@@ -2,7 +2,7 @@
 use crate::{Result, git::Git};
 use std::path::Path;
 
-/// 只有派工插件登记了，才把一条后续消息交给卡片的原会话。是否有可续的卡由卡片判断。
+/// 地址是宿主名时开新卡，宿主/会话号时由卡片判断是否有可续的卡。
 pub fn follow_up(cwd: &Path, address: &str, key: &str, text: &str) -> Result<Option<String>> {
     let answer = crate::center::command_json(
         cwd,

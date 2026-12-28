@@ -98,7 +98,7 @@ enum Action {
         #[arg(long)]
         error: Option<String>,
     },
-    /// 给派出去的会话追加一条有编号的消息。
+    /// 有编号的消息，给宿主时开新会话，给宿主/会话号时接着做。
     #[command(hide = true)]
     FollowUp {
         #[arg(long)]

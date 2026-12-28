@@ -149,7 +149,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         }
         slot
     } else {
-        let slot = if card["message"].is_string() {
+        let slot = if !text(card, "dir").is_empty() {
             slot::hold(files, text(card, "dir"))?
         } else {
             slot::take(git, cwd, files)?
@@ -164,7 +164,12 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
     let retry = git.config("aigit-dispatch.retry")?;
     let mut pauses = retry.as_deref().unwrap_or(RETRY).split(',');
     loop {
-        let session = session(cwd, id)?;
+        // 刚领到的新卡尚无会话，空闲目录里可能还留着上一张卡的同秒请求。
+        let session = if card["state"] == "queued" && card["agent"].is_null() && why.is_none() {
+            None
+        } else {
+            session(cwd, id)?
+        };
         let prompt = match (&session, &why) {
             (_, None) => prompt(card),
             (Some(_), Some(why)) => follow_up(id, why),
@@ -174,13 +179,17 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         let mut agent = aigit::command(&slot.dir);
         agent
             .args(["agent", "start", text(card, "to")])
-            .args(["--model", text(card, "model")])
-            .args(["--effort", text(card, "effort")])
             .args(["--unattended", "--prompt", &prompt])
             // 发卡的可能是另一个会话，它的身份不能带给干活的。
             .env_remove("AIGIT_AGENT")
             .env("PATH", search_path(git)?)
             .stdin(stdin(running)?);
+        if let Some(model) = card["model"].as_str() {
+            agent.args(["--model", model]);
+        }
+        if let Some(effort) = card["effort"].as_str() {
+            agent.args(["--effort", effort]);
+        }
         if let Some(session) = &session {
             agent.args(["--resume", session]);
         }
@@ -230,7 +239,7 @@ fn stdin(running: &FileLock) -> Result<Stdio> {
 /// 这张卡最近用的会话。从请求记录里按目录找，四家都有。
 fn session(cwd: &Path, id: &str) -> Result<Option<String>> {
     let card = show(cwd, id)?;
-    if card["message"].is_string() {
+    if card["message"].is_string() && card["agent"].is_string() {
         return Ok(text(&card, "agent")
             .split_once('/')
             .map(|(_, session)| session.to_owned()));

@@ -1,7 +1,7 @@
 //! Resolve human-facing machine and session names to exact message targets.
 
 use aigit_max_kit::{AgentSession, Directory, split_address};
-use aigit_plugin_kit::{Error, Result, aigit};
+use aigit_plugin_kit::{Error, Result, aigit, err, git::Git};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,37 @@ pub struct Resolved {
     pub machine: String,
     pub to_agent: Option<String>,
     pub to_session: Option<String>,
+}
+
+/// 版本化的收件地址，参与消息去重和收件确认。旧收件机也会按指定地址处理，
+/// 不会当成发给所有活跃会话的消息。
+pub const NEW_SESSION: &str = "@new:v1";
+
+impl Resolved {
+    /// 先按标题和完整地址找已有会话。默认宿主只决定新开哪一种会话。
+    pub fn with_session_default(mut self, git: &Git) -> Result<Self> {
+        let session = self.to_session.as_deref().or_else(|| {
+            self.to_agent
+                .as_deref()
+                .and_then(|address| split_address(address).1)
+        });
+        if session == Some(NEW_SESSION) {
+            return err("argument", "@new:v1 是新会话的保留地址，请省略会话号");
+        }
+        if session.is_none() {
+            if self.to_agent.is_none() {
+                let host = git
+                    .config("aigit-message.defaultAgent")?
+                    .unwrap_or_else(|| "codex".into());
+                if host.trim().is_empty() || host.contains('/') {
+                    return err("config", "aigit-message.defaultAgent 请只填 Agent 类型");
+                }
+                self.to_agent = Some(host);
+            }
+            self.to_session = Some(NEW_SESSION.into());
+        }
+        Ok(self)
+    }
 }
 
 pub fn resolve(

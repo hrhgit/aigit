@@ -1,6 +1,6 @@
 //! A directed message is delivered during sync. Manual inbox reads reuse the
 //! same local receipt, even when the session has since changed directories.
-use crate::{sessions, store};
+use crate::{sessions, store, target::NEW_SESSION};
 use aigit_max_kit::{AgentSession, Message, MessageState, split_address};
 use aigit_plugin_kit::aigit::{
     SessionDelivery, TellAction, TellOutcome, TellReq, TellTarget, send_tell,
@@ -71,6 +71,11 @@ pub fn deliver(
     let mut history = None;
     let mut results = Vec::new();
     for message in messages {
+        if message.to_session.as_deref() == Some(NEW_SESSION) {
+            let attempt = new_session(git, start, message, &saved, dispatch_enabled)?;
+            results.push(json!({"id": message.id, "attempts": [attempt]}));
+            continue;
+        }
         let mut attempts = Vec::new();
         let directed = message.target_session().is_some();
         if directed && let Some(previous) = saved.get(&message.id) {
@@ -147,6 +152,49 @@ pub fn deliver(
         results.push(json!({"id": message.id, "attempts": attempts}));
     }
     Ok(results)
+}
+
+fn new_session(
+    git: &Git,
+    start: &Path,
+    message: &Message,
+    saved: &Receipts,
+    dispatch_enabled: bool,
+) -> Result<Value> {
+    let Some(agent) = message
+        .to_agent
+        .as_deref()
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    else {
+        return Ok(json!({"outcome":{"status":"failed","code":"invalid_target"}}));
+    };
+    if let Some(previous) = saved
+        .get(&message.id)
+        .and_then(|by_host| by_host.get(agent))
+    {
+        return Ok(previous.clone());
+    }
+    if !dispatch_enabled {
+        return Ok(
+            json!({"agent":agent,"outcome":{"status":"failed","code":"no_dispatcher",
+            "message":"新会话需要在收件机运行 aigit dispatch install"}}),
+        );
+    }
+    // 任务卡在写锁内按消息号去重，即使派工后回执丢失，重收也只会得到同一张卡。
+    let result =
+        aigit_plugin_kit::card::follow_up(start, agent, &message.id, &format_message(message));
+    let outcome = match result {
+        Ok(Some(card)) => json!({"status":"dispatched", "card":card}),
+        Ok(None) => {
+            json!({"status":"failed", "code":"unsupported", "message":"请更新收件机的任务卡和派工插件"})
+        }
+        Err(error) => json!({"status":"failed", "code":error.code, "message":error.message}),
+    };
+    let attempt = json!({"agent":agent,"outcome":outcome});
+    if attempt["outcome"]["status"] == "dispatched" {
+        record(git, &message.id, agent, &attempt, false)?;
+    }
+    Ok(attempt)
 }
 
 fn dispatch(

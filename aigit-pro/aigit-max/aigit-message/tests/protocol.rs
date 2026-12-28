@@ -75,6 +75,37 @@ echo '{"ok":true,"card":"a1b2c3d4"}'
 }
 
 #[test]
+#[cfg(unix)]
+fn new_session_address_dispatches_once_and_never_replays_old_machine_mail() {
+    let repo = TestRepo::new("aigit-message", "new-session", PROGRAM);
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    repo.init_aigit();
+    repo.config("aigit-card.ready.dispatch", "v1");
+    repo.write_exec(
+        repo.bin_dir.join("aigit-card"),
+        r#"#!/bin/sh
+test "$1" = follow-up && test "$3" = demo && test "$5" = a:1 || exit 1
+echo "$7" >> calls
+echo '{"ok":true,"card":"a1b2c3d4"}'
+"#,
+    );
+    let mut state = mail("a");
+    state["messages"]["a:1"]["to_agent"] = json!("demo");
+    state["messages"]["a:1"]["to_session"] = json!("@new:v1");
+    for _ in 0..2 {
+        let result = receive(&repo, &[("a", state.clone()), ("old", mail("old"))]);
+        assert_eq!(result.code, 0, "{result:?}");
+        let deliveries = result.json["result"]["deliveries"].as_array().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        let attempt = &deliveries[0]["attempts"][0];
+        assert_eq!(attempt["outcome"]["status"], "dispatched", "{attempt}");
+        assert_eq!(attempt["outcome"]["card"], "a1b2c3d4");
+        assert!(attempt["session"].is_null());
+    }
+    assert_eq!(repo.read(&repo.repo, "calls"), "来自 a 的跨机器消息：hi\n");
+}
+
+#[test]
 fn mixed_optional_reports_and_minimal_mail_survive_repeated_receive_and_republish() {
     let repo = TestRepo::new("aigit-message", "mixed", PROGRAM);
     let mut extended = mail("c");

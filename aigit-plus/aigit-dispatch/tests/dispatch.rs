@@ -19,7 +19,7 @@ models) cat "$0.models" ;;
 launch)
   read -r line
   printf '%s\n' "$line" >> "$0.requests"
-  model=$(printf '%s' "$line" | sed 's/.*"model":"\([^"]*\)".*/\1/')
+  model=$(printf '%s' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
   session=$(printf '%s' "$line" | sed -n 's/.*"session":"\([^"]*\)".*/\1/p')
   printf '{"version":1,"id":"demo","ok":true,"plan":{"program":"%s","args":["native","%s","%s"]}}\n' "$0" "$model" "$session" ;;
 native)
@@ -40,7 +40,7 @@ native)
       aigit merge; echo both > a.txt; aigit land -m both; aigit card done --result 解好了
     fi ;;
   flaky) begin "$3"; [ -n "$3" ] || { echo 断网了; exit 1; } ;;
-  mail) begin "$3"; aigit card done --result 收到 ;;
+  mail|"") begin "$3"; aigit card done --result 收到 ;;
   late) begin "$3"
     aigit card done --result 收到
     printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
@@ -174,6 +174,43 @@ fn a_published_card_starts_the_named_agent_and_ends_with_its_result() {
     // 发卡会话的身份不能带给干活的。
     let log = fs::read_to_string(card["log"].as_str().unwrap()).unwrap();
     assert!(log.contains("agent=[]"), "{log}");
+}
+
+#[test]
+fn a_machine_message_starts_one_fresh_session_per_key_in_a_free_directory() {
+    let lab = Lab::new("new-message");
+    lab.repo.aigit(&lab.repo.repo, &["card", "install"]);
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let previous = lab.send("mail", &[]);
+    lab.wait(&previous, "done");
+    for key in ["machine:1", "machine:2"] {
+        let args = [
+            "follow-up",
+            "--agent",
+            "demo",
+            "--key",
+            key,
+            "--text",
+            "检查新消息",
+        ];
+        let sent = lab.card(&args);
+        let id = sent.json["card"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{sent:?}"));
+        assert_eq!(lab.card(&args).json["card"], id);
+        let card = lab.wait(id, "done");
+        assert_eq!(card["message"], key);
+        assert!(!card["dir"].as_str().unwrap().is_empty());
+        assert_eq!(lab.card(&args).json["card"], id);
+    }
+    let requests = lab.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    for request in &requests[1..] {
+        assert!(request["session"].is_null(), "{request}");
+        assert!(request["model"].is_null());
+        assert!(request["effort"].is_null());
+        assert!(request["prompt"].as_str().unwrap().contains("检查新消息"));
+    }
 }
 
 #[test]

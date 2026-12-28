@@ -203,9 +203,20 @@ fn machines_share_board_values_and_direct_messages() {
         &["send", &recipient, "Please review the plan"],
     ));
     assert_eq!(sent["message"]["to_machine"], recipient);
+    assert_eq!(sent["message"]["to_agent"], "codex");
+    assert_eq!(sent["message"]["to_session"], "@new:v1");
     let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
     assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
     assert_eq!(inbox["messages"][0]["body"], "Please review the plan");
+    let attempt = &inbox["deliveries"][0]["attempts"][0];
+    assert_eq!(attempt["outcome"]["code"], "no_dispatcher", "{attempt}");
+    sender.config("aigit-message.defaultAgent", "claude");
+    for (extra, expected) in [(&[][..], "claude"), (&["--to-agent", "demo"][..], "demo")] {
+        let args = [&["send", &recipient, "check"][..], extra].concat();
+        let sent = assert_ok(&run(sender, "message", &args));
+        assert_eq!(sent["message"]["to_agent"], expected);
+        assert_eq!(sent["message"]["to_session"], "@new:v1");
+    }
     cluster.stop_and_assert_clean();
 }
 

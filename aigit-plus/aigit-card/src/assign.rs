@@ -154,8 +154,8 @@ fn ready(cards: &Cards) -> Vec<&str> {
         .collect()
 }
 
-/// 对已经派出去的会话，后续消息就是一张接着做的卡。先写卡再通知，
-/// 回包丢失后用同一个消息号重试，仍只会开一张卡。
+/// 给宿主的消息开新卡，给已派出会话的消息沿用原目录和会话。
+/// 在写锁内按收件人和消息号去重，回包丢失后重试也只会开一张卡。
 pub fn follow_up(
     git: &Git,
     work: &Path,
@@ -167,33 +167,42 @@ pub fn follow_up(
     fs::create_dir_all(root)?;
     let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
-    let id = if let Some(card) = cards
-        .items
-        .iter()
-        .find(|c| c.message.as_deref() == Some(key) && c.agent.as_deref() == Some(agent))
-    {
+    let resume = agent.contains('/');
+    let id = if let Some(card) = cards.items.iter().find(|c| {
+        let recipient = if resume { &c.agent } else { &c.plan.to };
+        c.message.as_deref() == Some(key) && recipient.as_deref() == Some(agent)
+    }) {
         card.id.clone()
     } else {
-        let Some(previous) = cards.items.iter().find(|c| {
-            c.agent.as_deref() == Some(agent)
-                && c.plan.to.is_some()
-                && c.state == "done"
-                && c.plan.on.is_none()
-        }) else {
-            return Ok(json!({"ok":true,"card":null}));
-        };
         let id = cards.id()?;
         let plan = Plan {
             goal: Some(text.into()),
-            to: previous.plan.to.clone(),
-            model: previous.plan.model.clone(),
-            effort: previous.plan.effort.clone(),
-            bounds: previous.plan.bounds.clone(),
+            to: Some(agent.into()),
             ..Plan::default()
         };
-        let mut card = Card::queue(id.clone(), plan, None, previous.main.clone());
-        card.agent = previous.agent.clone();
-        card.dir = previous.dir.clone();
+        let mut card = if resume {
+            let Some(previous) = cards
+                .items
+                .iter()
+                .find(|c| c.agent.as_deref() == Some(agent) && c.here() && c.state == "done")
+            else {
+                return Ok(json!({"ok":true,"card":null}));
+            };
+            let plan = Plan {
+                to: previous.plan.to.clone(),
+                model: previous.plan.model.clone(),
+                effort: previous.plan.effort.clone(),
+                bounds: previous.plan.bounds.clone(),
+                ..plan
+            };
+            let mut follow = Card::queue(id.clone(), plan, None, previous.main.clone());
+            follow.agent = previous.agent.clone();
+            follow.dir = previous.dir.clone();
+            follow
+        } else {
+            let main = git.ok(&["rev-parse", git::MAIN_REF])?;
+            Card::queue(id.clone(), plan, None, main)
+        };
         card.message = Some(key.into());
         card.save(root)?;
         cards.items.push(card);

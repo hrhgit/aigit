@@ -34,20 +34,23 @@ enum Command {
         #[arg(long, conflicts_with = "dry_run")]
         remove: bool,
     },
-    /// 给机器、某类 Agent 或指定会话发送消息
+    /// 给机器发消息，默认新开会话。指定已有会话时优先插话。
     Send {
+        /// 机器名、完整机器号，或全局唯一的会话标题。
         to_machine: String,
+        /// 消息正文。
         body: String,
-        /// Agent 类型，或完整的 Agent/会话号。
+        /// 新会话用的 Agent（默认读 aigit-message.defaultAgent，未设置用 codex），或 Agent/会话号。
         #[arg(long)]
         to_agent: Option<String>,
-        /// 会话号或会话标题，可与 --to-agent 组合。
+        /// 投给已有会话，写会话号或标题。可用 --to-agent 限定类型。
         #[arg(long)]
         to_session: Option<String>,
+        /// 发件身份，默认取 AIGIT_AGENT，未设置时只标机器。
         #[arg(long)]
         from_agent: Option<String>,
     },
-    /// 查看消息与投递结果，收取未指定会话的消息
+    /// 查看消息与投递结果
     Inbox {
         #[arg(long)]
         agent: Option<String>,
@@ -208,14 +211,15 @@ fn send(
             );
         }
     }
-    if to_session == Some("") {
+    if to_session.is_some_and(|query| query.trim().is_empty()) {
         return err("argument", "收件会话号不能为空");
     }
     if !target::is_machine_id(to_machine) || to_session.is_some() {
         let _ = sync_once(&start);
     }
     let state = sessions::directory(git)?;
-    let target = target::resolve(&start, &state, to_machine, to_session, to_agent)?;
+    let target = target::resolve(&start, &state, to_machine, to_session, to_agent)?
+        .with_session_default(git)?;
     if !target::is_machine_id(&target.machine) {
         return err("target_lookup", "收件机器没有有效的 32 位机器号");
     }

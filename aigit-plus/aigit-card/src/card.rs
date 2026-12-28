@@ -110,7 +110,7 @@ pub struct Card {
     /// 派出去的卡什么时候发的。`start` 是开工时间。
     pub published: Option<i64>,
     pub log: Option<String>,
-    /// 来自外部的后续消息，按消息号去重，沿用原会话和工作目录。
+    /// 来自外部的消息号。只有发给已有会话时，排队前就有会话和工作目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
