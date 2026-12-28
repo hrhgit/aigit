@@ -8,10 +8,8 @@ use aigit_plugin_kit::{
     hash::sha256_hex,
     platform,
 };
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct Slot {
     pub dir: PathBuf,
@@ -38,12 +36,11 @@ fn root(git: &Git) -> Result<PathBuf> {
 pub fn hold(files: &Files, dir: &str) -> Result<Slot> {
     let dir = PathBuf::from(dir);
     let n = dir.file_name().and_then(|n| n.to_str()?.parse().ok());
-    let lock = match n.filter(|_| dir.is_dir()) {
-        Some(n) => fsutil::try_lock_exclusive_within(&files.slot(n), Duration::from_secs(30))?,
-        None => None,
-    };
-    let lock =
-        lock.ok_or_else(|| Error::new("dir", format!("回不到原来的工作目录 {}", dir.display())))?;
+    let n = n
+        .filter(|_| dir.is_dir())
+        .ok_or_else(|| Error::new("dir", format!("回不到原来的工作目录 {}", dir.display())))?;
+    let lock = fsutil::try_lock_exclusive(&files.slot(n))?
+        .ok_or_else(|| Error::new("busy", format!("工作目录 {} 正在使用", dir.display())))?;
     Ok(Slot { dir, _lock: lock })
 }
 

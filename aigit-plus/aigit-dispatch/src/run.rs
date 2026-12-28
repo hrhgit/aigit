@@ -22,6 +22,10 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
         return Ok(());
     }
     let error = work(git, cwd, files, &running, &card).err();
+    if error.as_ref().is_some_and(|e| e.is_code("busy")) {
+        // 另一张卡正在用原目录，保留就绪状态，等它收场或下次定时核对。
+        return Ok(());
+    }
     let mut args = vec!["card", "end", id, "--json"];
     if let Some(error) = &error {
         eprintln!("任务卡 {id}：{error}");

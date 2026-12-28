@@ -172,6 +172,9 @@ fn a_late_message_resumes_only_the_dispatched_session_once() {
     let first = lab.send("mail", &[]);
     let card = lab.wait(&first, "done");
     let agent = card["agent"].as_str().unwrap_or_else(|| panic!("{card}"));
+    let held =
+        aigit_plugin_kit::fsutil::lock_exclusive(&lab.repo.data_dir().join("dispatch/slot-1.lock"))
+            .unwrap();
     let args = [
         "follow-up",
         "--agent",
@@ -184,6 +187,14 @@ fn a_late_message_resumes_only_the_dispatched_session_once() {
     let next = lab.card(&args);
     assert_eq!(next.code, 0, "{next:?}");
     let id = next.json["card"].as_str().unwrap();
+    let log = lab.repo.data_dir().join(format!("dispatch/{id}.log"));
+    wait_for("第一次派工已返回", || {
+        log.with_extension("lock").exists()
+            && !aigit_plugin_kit::fsutil::probe_lock_busy(&log.with_extension("lock")).unwrap()
+    });
+    assert_eq!(lab.show(id)["state"], "queued");
+    drop(held);
+    lab.card(&["_resume"]);
     assert_eq!(lab.wait(id, "done")["dir"], card["dir"]);
     assert_eq!(lab.card(&args).json["card"], id);
     let none = lab.card(&[

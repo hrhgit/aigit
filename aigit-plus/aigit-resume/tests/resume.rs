@@ -1,6 +1,50 @@
 #![cfg(target_os = "linux")]
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_plugin_kit::testing::{TestRepo, wait_for};
 use std::fs;
+
+#[test]
+fn a_due_check_is_asked_again_without_a_new_landing_or_manual_retry() {
+    let repo = TestRepo::new("resume", "queue", env!("CARGO_BIN_EXE_aigit-resume"));
+    repo.link_bin(env!("CARGO_BIN_EXE_aigit-resume"), "aigit-resume");
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    repo.init_aigit();
+    let dir = repo.connect("work");
+    let gate = repo.root.join("allow");
+    repo.write_exec(
+        repo.bin_dir.join("aigit-check"),
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+if test -e '{}'; then
+    echo '{{"decision":"allow"}}'
+else
+    echo '{{"decision":"pending","reason":"later"}}'
+fi
+"#,
+            gate.display()
+        ),
+    );
+    repo.aigit(&repo.repo, &["plugin", "add", "check", "--pre-land"]);
+    repo.config("aigit.reaskAfter", "1");
+    repo.write(&dir, "new", "ready");
+    let main = repo.main_commit();
+    let entry = repo.aigit_raw(
+        &dir,
+        &["land", "--no-wait"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(entry.code, 0, "{entry:?}");
+    repo.aigit(&repo.repo, &["queue", "run"]);
+    assert_eq!(repo.main_commit(), main);
+    fs::write(gate, "").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    repo.aigit(&repo.repo, &["resume", "run"]);
+    wait_for("到期的检查重新询问并落地", || {
+        repo.main_commit() != main
+    });
+    assert_eq!(repo.on_main("new"), "ready");
+}
 
 #[test]
 fn timer_runs_all_registered_checks_even_if_one_fails() {
