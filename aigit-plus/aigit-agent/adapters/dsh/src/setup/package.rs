@@ -61,7 +61,6 @@ pub(super) struct PreparedBundle {
 /// Inspect (and optionally create/self-upgrade when `write == true`) the private DSH bundle.
 /// Strictly zero-write when `write == false` (`plan` / `check` / `remove_plan`).
 pub(super) fn prepare(
-    program: &str,
     adapter: &Path,
     dsh_home: &Path,
     write: bool,
@@ -69,7 +68,7 @@ pub(super) fn prepare(
 ) -> Result<PreparedBundle, String> {
     let source = match std::env::var_os("AIGIT_AGENT_DSH_PACKAGE").filter(|p| !p.is_empty()) {
         Some(path) => PathBuf::from(path),
-        None => bundled_path(program, Path::new(program))?,
+        None => bundled_path(adapter)?,
     };
     if !source.is_absolute()
         || source.to_str().is_none()
@@ -206,16 +205,18 @@ fn inspect_private(
     )))
 }
 
-fn bundled_path(program: &str, invoked: &Path) -> Result<PathBuf, String> {
-    if !invoked.is_absolute() || invoked.to_str().is_none() {
+fn bundled_path(adapter: &Path) -> Result<PathBuf, String> {
+    if !adapter.is_absolute() || adapter.to_str().is_none() {
         return Err("当前 aigit-agent-dsh 必须有 UTF-8 绝对路径".into());
     }
-    let actual =
-        fs::canonicalize(program).map_err(|e| format!("无法定位 DSH 适配器 {program}：{e}"))?;
+    // Independent launchers live under current/bin, while assets follow the running adapter.
+    let actual = platform::invoked_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("无法定位 DSH 适配器 {}：{e}", adapter.display()))?;
     let actual = platform::git_printed_path(&actual).ok_or("DSH 适配器路径应为 UTF-8")?;
     let bin = actual.parent().ok_or("无法定位 DSH 适配器目录")?;
     let root = bin.parent().ok_or("无法定位 DSH 安装根目录")?;
-    let root = invoked
+    let root = adapter
         .parent()
         .and_then(Path::parent)
         .filter(|invoked_root| fsutil::same_dir(invoked_root, root))

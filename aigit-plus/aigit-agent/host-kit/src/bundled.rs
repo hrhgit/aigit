@@ -37,11 +37,14 @@ macro_rules! bundled_hosts {
 include!(concat!(env!("OUT_DIR"), "/bundled.rs"));
 
 impl Bundled {
-    /// Find the adapter declared for a bundled host beside the running program.
+    /// Find the adapter next to the stable launcher or the running program.
     /// Setup candidates and matcher queries share this lookup.
     pub fn program(self) -> Result<PathBuf, String> {
         let name = self.adapter();
-        let executable = platform::invoked_exe().map_err(|error| error.to_string())?;
+        let executable = platform::plugin_launcher()
+            .map(Ok)
+            .unwrap_or_else(platform::invoked_exe)
+            .map_err(|error| error.to_string())?;
         let directory = executable
             .parent()
             .ok_or_else(|| "无法定位 aigit-agent 程序目录".to_string())?;

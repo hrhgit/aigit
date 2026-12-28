@@ -294,6 +294,89 @@ fn agent_package_keeps_adapter_registration_usable_across_version_switches() {
     assert!(!launcher.exists());
 }
 
+#[test]
+fn independent_dsh_setup_finds_assets_through_stable_entrypoints() {
+    let lab = Lab::new();
+    let manager = Path::new(env!("CARGO_BIN_EXE_aigit-plugins"));
+    let fake_host_dir = lab._temp.path().join("host-bin");
+    fs::create_dir(&fake_host_dir).unwrap();
+    // Planning checks that dsh is on PATH but does not run it.
+    aigit_plugin_kit::testing::copy_bin(manager, &fake_host_dir.join(format!("dsh{SUFFIX}")));
+    let path = std::env::join_paths(std::iter::once(fake_host_dir).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let entrypoints = [
+        ("aigit-agent", "aigit-agent"),
+        ("aigit-host-dsh", "aigit-agent-dsh"),
+    ];
+    let manifest = json!({
+        "schema": 1,
+        "id": "agent",
+        "version": "0.3.0",
+        "build": {"target": TARGET},
+        "entrypoints": entrypoints.map(|(_, name)| {
+            json!({"name": name, "path": format!("bin/{name}{SUFFIX}")})
+        }),
+        "assets": ["hosts"],
+    });
+    let mut files = vec![("plugin.json".into(), manifest.to_string().into_bytes())];
+    for (package, name) in entrypoints {
+        let bin = build_bin(manager, package, name);
+        files.push((format!("bin/{name}{SUFFIX}"), fs::read(bin).unwrap()));
+    }
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../aigit-agent/hosts/dsh");
+    for rel in [
+        "package.json",
+        "cordis.patch.yml",
+        "lib/index.js",
+        "lib/spawn.js",
+        "lib/payload.js",
+        "lib/subagents.js",
+        "lib/types.js",
+        "lib/wake.js",
+    ] {
+        files.push((
+            format!("hosts/dsh/{rel}"),
+            fs::read(resources.join(rel)).unwrap(),
+        ));
+    }
+    let archive = lab.archive_files("agent", "0.3.0", cfg!(windows), files);
+    let installed = lab.command(&["install", "agent", "--from", archive.to_str().unwrap()]);
+    assert_eq!(installed["ok"], true, "{installed}");
+
+    let current = lab.install.join("plugins/agent/current");
+    let agent = current.join(format!("bin/aigit-agent{SUFFIX}"));
+    let dsh = current.join(format!("bin/aigit-agent-dsh{SUFFIX}"));
+    let home = lab._temp.path().join("dsh-home");
+    let request = json!({
+        "version": 1,
+        "op": "plan",
+        "scope": "global",
+        "dirs": [],
+        "hosts": ["dsh"],
+        "candidates": {"dsh": dsh},
+    });
+    let mut child = Command::new(agent)
+        .args(["host", "setup"])
+        .current_dir(&lab.repo)
+        .env("PATH", path)
+        .env("DSH_HOME", &home)
+        .env_remove("AIGIT_AGENT_DSH_PACKAGE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{plan}");
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["hosts"][0]["id"], "dsh", "{plan}");
+    assert_eq!(plan["hosts"][0]["scopes"], json!(["global"]), "{plan}");
+    assert!(!home.exists(), "planning wrote to {}", home.display());
+}
+
 fn sha_file(path: &Path) -> PathBuf {
     path.with_file_name(format!(
         "{}.sha256",

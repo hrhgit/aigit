@@ -23,7 +23,7 @@ fn execute(request: &Request) -> Result<Report, SetupError> {
     let adapter = std::path::Path::new(&request.program);
     let removing = request.removing();
     // Inspect strictly read-only first (zero filesystem mutations on plan/check/remove_plan).
-    let pre = package::prepare(&request.program, adapter, &home, false, removing)?;
+    let pre = package::prepare(adapter, &home, false, removing)?;
     let target = if removing {
         State::Absent
     } else {
@@ -53,8 +53,8 @@ fn execute(request: &Request) -> Result<Report, SetupError> {
     let mut installed = before.iter().all(|state| *state == State::Installed);
     let mut changed = !pending.is_empty();
     if request.writes() && (changed || (!removing && pre.state != BundleState::Current)) {
-        let prepared = package::prepare(&request.program, adapter, &home, true, removing)
-            .map_err(SetupError::after_write)?;
+        let prepared =
+            package::prepare(adapter, &home, true, removing).map_err(SetupError::after_write)?;
         if !removing && pre.state != BundleState::Current {
             changed = true;
         }
