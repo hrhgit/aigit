@@ -130,18 +130,6 @@ fn main() {
 fn run(global: &Global, action: Action) -> Result<()> {
     let start = global.start()?;
     let dirs = git::discover_dirs(&start, false)?;
-    if dirs.worktree.is_none()
-        && matches!(
-            action,
-            Action::AgentTurnStart
-                | Action::New { .. }
-                | Action::Edit { id: None, .. }
-                | Action::Done { id: None, .. }
-                | Action::Drop { id: None, .. }
-        )
-    {
-        return err("not_a_worktree", "请在工作目录中运行");
-    }
     let git = Git {
         data_dir: dirs.data_dir(),
         common_dir: dirs.common_dir,
@@ -173,7 +161,18 @@ fn run(global: &Global, action: Action) -> Result<()> {
         global.say(&answer, &answer);
         return Ok(());
     }
-    let work = dirs.worktree.as_deref().unwrap_or(&start);
+    let work = match (dirs.worktree.as_deref(), &action) {
+        (Some(work), _) => work,
+        (
+            None,
+            Action::AgentTurnStart
+            | Action::New { .. }
+            | Action::Edit { id: None, .. }
+            | Action::Done { id: None, .. }
+            | Action::Drop { id: None, .. },
+        ) => return err("not_a_worktree", "请在工作目录中运行"),
+        (None, _) => &start,
+    };
     if matches!(action, Action::AgentTurnStart) {
         return opening(&git, &root, work);
     }
@@ -181,7 +180,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
     // 公共 git 目录只供查仓库，不能用继承的 AIGIT_AGENT 认领当前会话。
     let agent = dirs
         .worktree
-        .as_ref()
+        .as_deref()
         .and_then(|dir| history.agent(&dir.to_string_lossy()));
     let writing = matches!(
         action,
@@ -354,11 +353,12 @@ fn write(
                 cards.items.insert(0, card);
                 return Ok(0);
             }
-            if let Some(old) = cards.current(agent.as_deref(), dir) {
+            let current = cards.current(agent.as_deref(), dir);
+            let card = Card::new(id, plan, agent, dir.into(), main, now());
+            if let Some(old) = current {
                 cards.items[old].finish("replaced", None, vec![]);
                 cards.items[old].save(root)?;
             }
-            let card = Card::new(id, plan, agent, dir.into(), main, now());
             cards.items.insert(0, card);
             0
         }
