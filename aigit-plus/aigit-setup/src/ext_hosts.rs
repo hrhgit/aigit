@@ -217,7 +217,7 @@ impl Batch {
     }
 }
 
-/// 调一次 `aigit-agent`。`aigit-agent` 整体出错（找不到、旧版不支持、回答不合协议）返回 `Err`；
+/// 调一次 `aigit-agent`。整体出错（找不到、旧版不支持、回答不合协议）返回 `Err`；
 /// 某家失败只记在那家的结果里，其他家的结果照样返回。
 pub fn call(c: &Call) -> Result<Batch> {
     call_with_git(c, None)
@@ -349,7 +349,10 @@ fn check_answer(val: &Value, code: i32, dirs: &[String], c: &Call) -> Result<Bat
     }
     for id in &c.expect {
         if !hosts.iter().any(|h| &h.id == id) {
-            hosts.push(HostResult::failed(id, "aigit-agent 没有返回这家的结果，按失败处理"));
+            hosts.push(HostResult::failed(
+                id,
+                "aigit-agent 没有返回这家的结果，按失败处理",
+            ));
         }
     }
     let batch = Batch { hosts };

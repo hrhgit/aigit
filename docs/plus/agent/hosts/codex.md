@@ -43,7 +43,7 @@
     `apply_patch`、`MultiEdit`；
   - 整文件覆写检查：`Write` 及 `apply_patch` 的 `*** Add File:`（`Add File` 会静默覆写已有文件，
     命中未读 `caught-up` 时在 `PreToolUse` 拦下且不占 `hold`；`Update File` 不拦）；
-  - `BeforeTool` 仍只给 shell / 多文件工具建立 `hold`；宿主报告的写入路径由公共 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
+  - `BeforeTool` 仍只给 shell / 多文件工具建立 `hold`；宿主报告的写入路径由 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
 - **`writes`**：
   - `apply_patch`：从 `tool_input.input`/`patch`/`command` 或纯字符串解析 `Add`/`Update`/
     `Delete`/`Move to`（移动两端都收）；解析不出路径返回 `None`。

@@ -47,7 +47,10 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
                 return Err("事件的 cwd 必须与调用目录相同".into());
             }
             if !path.is_dir() {
-                return Err(format!("启动 aigit-agent 失败：工作目录不存在 {}", path.display()));
+                return Err(format!(
+                    "启动 aigit-agent 失败：工作目录不存在 {}",
+                    path.display()
+                ));
             }
             path.clone()
         }

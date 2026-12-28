@@ -61,7 +61,9 @@ fn receive(input: &mut impl BufRead) -> Result<Response, String> {
         return Err("aigit-agent 协议版本不匹配".into());
     }
     if !frame.ok {
-        return Err(frame.message.unwrap_or_else(|| "aigit-agent 拒绝了请求".into()));
+        return Err(frame
+            .message
+            .unwrap_or_else(|| "aigit-agent 拒绝了请求".into()));
     }
     Ok(frame)
 }

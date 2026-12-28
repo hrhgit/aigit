@@ -46,7 +46,7 @@
   - 后台启动：`Monitor` 或 `tool_input.run_in_background == true`；
   - 前台占位：`Bash`、`PowerShell`、`MultiEdit`、`REPL`；
   - 整文件覆写检查：`Write`（不占 `hold`，仅在目标文件已存在且挂着未读 `caught-up` 时拦下）；
-  - `BeforeTool` 仍只给前台占位工具建立 `hold`；宿主报告的写入路径由公共 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
+  - `BeforeTool` 仍只给前台占位工具建立 `hold`；宿主报告的写入路径由 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
 - **`writes`**：
   - `Edit`、`Write`、`MultiEdit` 取 `tool_input.file_path`（`MultiEdit` 另扫 `edits`）；
     `NotebookEdit` 取 `notebook_path`（兜底 `file_path`）；抽不到路径返回 `None`。
