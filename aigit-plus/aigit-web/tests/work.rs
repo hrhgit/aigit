@@ -2,7 +2,7 @@
 use crate::common::{Lab, Sse, get, get_json};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path,PathBuf};
 use std::time::Duration;
 
 /// 按子命令各答一个文件的假插件；改文件就是改它的回答。
@@ -67,6 +67,7 @@ fn a_request_its_landing_and_its_end_reach_the_page() {
         (&json!("修一处"), &json!("s1")),
         "{v}"
     );
+    assert_eq!(s["cards"],json!([]));
     let l = &s["turns"][0]["landings"][0];
     assert_eq!(
         (&l["subject"], &l["files"]),
@@ -119,4 +120,39 @@ fn the_front_page_is_the_work_record_and_the_old_one_moves() {
         (&json!(false), &json!([])),
         "{v}"
     );
+}
+
+#[test]
+fn same_cards_on_web_and_bare_site(){
+    use aigit_plugin_kit::testing::{build_bin,copy_bin};
+    let lab=Lab::new("work-cards");
+    let remote=lab.root.join("remote.git");
+    let path=remote.to_str().unwrap();
+    lab.git(&lab.repo(),&["init","--bare","-q","-b","main",path]);
+    lab.git(&lab.repo(),&["remote","add","origin",path]);
+    lab.git(&lab.repo(),&["push","-q","origin","main"]);
+    for name in ["aigit-card","aigit-multi","aigit-versions","aigit-message","aigit-site","aigit-agent"]{
+        let bin=build_bin(Path::new(crate::common::WEB),name,name);
+        copy_bin(&bin,lab.bin_dir.join(bin.file_name().unwrap()));
+    }
+    copy_bin(&lab.aigit,lab.bin_dir.join(lab.aigit.file_name().unwrap()));
+    for cmd in [&["agent","install"][..],&["card","install"],&["multi","install","origin"],&["multi","stop"]]{
+        lab.aigit(&lab.repo(),cmd);
+    }
+    let dir=lab.connect("work");
+    let bin=build_bin(Path::new(crate::common::WEB),"aigit-host-codex","aigit-agent-codex");
+    let program=lab.bin_dir.join(bin.file_name().unwrap());
+    copy_bin(&bin,&program);
+    let input=json!({"cwd":dir,"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"原话"});
+    let hook=lab.exec(program,&dir,&["hook","UserPromptSubmit"],&[],Some(input.to_string().as_bytes()));
+    assert_eq!(hook.code,0,"{hook:?}");
+    lab.aigit(&dir,&["card","new","--goal","扫描","--file","src/"]);
+    lab.aigit(&dir,&["message","setup"]);
+    lab.aigit(&dir,&["multi","run","--once"]);
+    let web=get_json(lab.start(),"/api/work");
+    let site=lab.exec(lab.bin_dir.join(format!("aigit-site{}",std::env::consts::EXE_SUFFIX)),&dir,&["work",path,"--json"],&[],None);
+    assert_eq!(site.code,0,"{site:?}");
+    let cards=|view:&Value|view["sessions"].as_array().unwrap().iter().find(|s|s["session"]=="s1").unwrap()["cards"].clone();
+    assert_eq!(cards(&web)[0]["goal"],"扫描","{web}");
+    assert_eq!(cards(&web),cards(&site.json));
 }
