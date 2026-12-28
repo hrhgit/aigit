@@ -15,7 +15,7 @@ aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
 aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]…
 aigit card edit [<卡号>] …       # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
-aigit card ls [--all | --related <卡号>] / show <卡号>
+aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]]
 aigit card install / uninstall / status
 ```
 
@@ -35,7 +35,7 @@ aigit card install / uninstall / status
  "end":null,"state":"open","result":null,"lessons":[]}
 ```
 
-- 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`（谁发的）、`published`（发出时间，`start` 是开工时间）和 `log`，状态多了 `queued`（排着）和 `failed`（没做成）。
+- 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`（谁发的）、`by_dir`（发卡的会话在哪个目录）、`published`（发出时间，`start` 是开工时间）和 `log`，状态多了 `queued`（排着）和 `failed`（没做成）。
 - `state`：`open`、`done`、`dropped`，或 `replaced`（同一会话开了新卡，旧的没写结果）。一个会话同时只有一张开着的卡。
 - **会话由观察得到。** 先看 `AIGIT_AGENT`。没有时问 `aigit agent turns`，取这个目录里正在进行的请求，恰好一个才用，否则记 `null`。记 `null` 的卡按目录对。
 - 认不得的 `format` 不读也不改，照实报出是哪个文件。

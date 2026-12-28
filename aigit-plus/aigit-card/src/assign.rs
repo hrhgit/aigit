@@ -3,6 +3,7 @@
 use crate::{
     card::{Card, Cards, Plan},
     facts,
+    history::History,
 };
 use aigit_plugin_kit::{
     Result, aigit, center, err, fsutil,
@@ -236,8 +237,11 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
     adopt(git, root, &mut cards, me)?;
-    follow(root, &mut cards)?;
+    let ended = follow(root, &mut cards)?;
     drop(lock);
+    for index in ended {
+        report(work, &cards.items[index]);
+    }
     notify(git, work, &cards)?;
     Ok(())
 }
@@ -267,7 +271,9 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
     Ok(())
 }
 
-fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
+/// 返回这次对上以后有了结果的卡。
+fn follow(root: &Path, cards: &mut Cards) -> Result<Vec<usize>> {
+    let mut ended = vec![];
     for i in 0..cards.items.len() {
         let card = &cards.items[i];
         if card.machine.is_some() || card.ended() || card.plan.on.is_none() {
@@ -292,8 +298,78 @@ fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
         card.result = result;
         card.lessons = lessons;
         card.save(root)?;
+        if card.ended() {
+            ended.push(i);
+        }
     }
-    Ok(())
+    Ok(ended)
+}
+
+/// 告诉发卡的会话这张卡有结果了。它在忙就等这一轮做完，闲着就叫醒它，都由 aigit-agent 决定。
+/// 人发的、会话已经结束的不说，结果在卡上。没说成也不影响收场。
+pub fn report(work: &Path, card: &Card) {
+    let outcome = match card.state.as_str() {
+        "done" => "做完了",
+        "failed" => "没做成",
+        _ => return,
+    };
+    let (Some((_, session)), Some(dir)) = (
+        card.by.as_deref().and_then(|by| by.split_once('/')),
+        card.by_dir.as_deref(),
+    ) else {
+        return;
+    };
+    let (_, status) = aigit::json(work, &["agent", "status", "--json"]).unwrap_or_default();
+    let gone = status["dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|d| d["dir"] == *dir && d["session"] == *session && !d["session_ended"].is_null());
+    if gone || !Path::new(dir).is_dir() {
+        return;
+    }
+    let result: String = card
+        .result
+        .as_deref()
+        .unwrap_or("没写结果")
+        .chars()
+        .take(1000)
+        .collect();
+    let text = format!(
+        "你派出去的任务卡 {id}（{goal}）{outcome}：{result}\n先核对再用：`aigit card show {id}` 看改动和落地提交，加 `--recent` 看它最后怎么做的。要接着改就发一张带 `--follows {id}` 的新卡。",
+        id = card.id,
+        goal = card.plan.headline().unwrap_or_default(),
+    );
+    let key = format!("card-{}", card.id);
+    let args = [
+        "agent", "tell", "--key", &key, "--to", session, "--todo", "--text", &text,
+    ];
+    let (told, answer) = aigit::json(Path::new(dir), &args).unwrap_or_default();
+    if !told {
+        eprintln!(
+            "没能告诉 {session} 任务卡 {} 的结果：{}",
+            card.id, answer["message"]
+        );
+    }
+}
+
+/// 做这张卡的会话最近的记录，由 aigit-agent 从宿主存的会话里读。
+pub fn recent(work: &Path, history: &History, card: &Card, last: usize) -> Result<Value> {
+    if card.machine.is_some() || card.away() {
+        return err("remote", "会话在别的机器上，这里读不到它的记录");
+    }
+    let worker = history.worker(card);
+    let Some((host, session)) = worker.as_deref().and_then(|a| a.split_once('/')) else {
+        return err("no_session", "还不知道是哪个会话在做这张卡");
+    };
+    let last = last.to_string();
+    let args = ["agent", "recent", host, session, "--last", &last, "--json"];
+    let (_, answer) = aigit::json(work, &args).unwrap_or_default();
+    if answer["ok"] != true {
+        let why = answer["message"].as_str().unwrap_or("aigit-agent 没有回答");
+        return err("recent", format!("读不到会话记录：{why}"));
+    }
+    Ok(answer["recent"].clone())
 }
 
 /// 派工插件认领一张排着的卡。只有一个能成，别的得到 `not_queued`。

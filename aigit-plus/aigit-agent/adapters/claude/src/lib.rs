@@ -7,6 +7,7 @@
 
 mod launch;
 mod models;
+mod recent;
 mod wake;
 pub use wake::wake;
 pub mod session_history;
@@ -19,11 +20,18 @@ use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, o
 use aigit_host_kit::files::read_json;
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
+use aigit_host_kit::recent::Said;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub struct Claude;
+
+fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| aigit_plugin_kit::platform::home_dir().map(|home| home.join(".claude")))
+}
 
 impl Host for Claude {
     fn can_launch(&self) -> bool {
@@ -38,6 +46,14 @@ impl Host for Claude {
         launch::launch(request)
     }
 
+    fn can_read_recent(&self) -> bool {
+        true
+    }
+
+    fn recent(&self, session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+        recent::read(session, last)
+    }
+
     fn can_list_models(&self) -> bool {
         true
     }
@@ -47,10 +63,7 @@ impl Host for Claude {
     }
 
     fn sessions(&self) -> Result<Value, String> {
-        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| aigit_plugin_kit::platform::home_dir().map(|home| home.join(".claude")))
-            .ok_or("找不到 Claude Code 配置目录")?;
+        let config_dir = config_dir().ok_or("找不到 Claude Code 配置目录")?;
         let mut scopes = Vec::new();
         if let Some(extra) = std::env::var_os("AIGIT_SESSION_ROOTS") {
             scopes.extend(std::env::split_paths(&extra));

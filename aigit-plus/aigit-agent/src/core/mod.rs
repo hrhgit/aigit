@@ -36,6 +36,7 @@ mod peer_texts;
 pub mod place;
 mod place_find;
 mod prune;
+mod recent;
 mod record;
 mod repair;
 mod reverted;
@@ -66,6 +67,7 @@ pub const TURNS_USAGE: &str = turns::USAGE;
 pub const WHO_USAGE: &str = who::USAGE;
 pub const START_USAGE: &str = start::USAGE;
 pub const MODELS_USAGE: &str = models::USAGE;
+pub const RECENT_USAGE: &str = recent::USAGE;
 
 pub use context::CONTEXT_USAGE;
 pub use events::SUBSCRIBED_EVENTS;
@@ -152,6 +154,11 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
                     v["sessions"].as_array().map_or(0, Vec::len)
                 )
             }))
+        }
+        "recent" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = recent::command(&cwd, rest);
+            Some(finish(&value, json, recent::text))
         }
         "models" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");

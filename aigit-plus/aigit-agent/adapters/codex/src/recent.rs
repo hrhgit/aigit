@@ -1,0 +1,88 @@
+//! Codex keeps `sessions/<date>/rollout-<time>-<session>.jsonl`, and moves
+//! archived ones to `archived_sessions`.
+
+use aigit_host_kit::{
+    launch::{LaunchError, is_session_uuid},
+    recent::{self, Said, Who, seconds, tail, unknown_session, unreadable},
+};
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+
+pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+    let home = super::history::resolve_home()
+        .map_err(|message| LaunchError::new("session_unreadable", message))?;
+    let name = format!("-{session}.jsonl");
+    let path = ["sessions", "archived_sessions"]
+        .into_iter()
+        .filter(|_| is_session_uuid(session))
+        .find_map(|dir| find(&home.join(dir), &name))
+        .ok_or_else(|| unknown_session(session))?;
+    let log = File::open(path).and_then(tail).map_err(unreadable)?;
+    Ok(recent::read(log, last, meaning))
+}
+
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
+    // Date directories: the newest first.
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
+    entries.into_iter().find_map(|entry| {
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
+            return find(&entry.path(), name);
+        }
+        let hit = entry.file_name().to_str()?.ends_with(name);
+        (hit && kind.is_file()).then(|| entry.path())
+    })
+}
+
+/// What the user typed comes from the `UserMessage` item; the raw message also
+/// carries instructions the host added.
+fn meaning(record: &Value) -> Vec<Said> {
+    let at = seconds(&record["timestamp"]);
+    let payload = &record["payload"];
+    let said = match payload["type"].as_str() {
+        Some("message") if payload["role"] == "assistant" => {
+            Said::text(at, Who::Agent, &joined(&payload["content"]))
+        }
+        Some("custom_tool_call") => tool(at, payload, "input"),
+        Some("function_call") => tool(at, payload, "arguments"),
+        Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
+            Said::text(at, Who::User, &joined(&payload["item"]["content"]))
+        }
+        _ => None,
+    };
+    said.into_iter().collect()
+}
+
+fn tool(at: Option<i64>, payload: &Value, args: &str) -> Option<Said> {
+    Said::tool(at, payload["name"].as_str()?, &payload[args])
+}
+
+fn joined(content: &Value) -> String {
+    let parts = content.as_array().into_iter().flatten();
+    let texts: Vec<_> = parts.filter_map(|part| part["text"].as_str()).collect();
+    texts.join("\n")
+}
+
+#[test]
+fn reads_what_the_user_typed_the_answer_and_tool_calls() {
+    let log = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"rules"}]}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"go"}]}}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"on it"}]}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"ls"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":"files"}}
+"#;
+    let said = recent::read(log.as_bytes(), 9, meaning);
+    let read: Vec<_> = said.iter().map(|s| (s.who, s.text.as_str())).collect();
+    assert_eq!(
+        read,
+        [
+            (Who::User, "go"),
+            (Who::Agent, "on it"),
+            (Who::Tool, "exec ls")
+        ]
+    );
+}

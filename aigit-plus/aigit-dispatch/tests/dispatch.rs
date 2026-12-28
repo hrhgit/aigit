@@ -13,7 +13,8 @@ const HOST: &str = r#"#!/bin/sh
 case "$1" in
 metadata)
   [ -e "$0.models" ] && list=true || list=false
-  printf '{"version":1,"id":"demo","session_launch":true,"unattended_launch":true,"model_list":%s}\n' $list ;;
+  printf '{"version":1,"id":"demo","session_launch":true,"unattended_launch":true,"session_recent":true,"model_list":%s}\n' $list ;;
+recent) echo '{"version":1,"id":"demo","ok":true,"said":[{"at":5,"who":"agent","text":"在看"}]}' ;;
 models) cat "$0.models" ;;
 launch)
   read -r line
@@ -399,4 +400,53 @@ fn a_card_with_a_model_the_host_does_not_have_is_not_sent() {
     let sent = send("demo", "newer", "high");
     assert_eq!(sent["ok"], true, "{sent}");
     assert!(sent["note"].is_string(), "{sent}");
+}
+
+/// 发卡的会话不用守着：能随时看做到哪了，有结果时会被告诉。人发的卡不告诉谁。
+#[test]
+fn the_sender_can_look_in_and_is_told_the_result() {
+    let lab = Lab::new("callback");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let told = || {
+        let status = lab
+            .repo
+            .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
+        let main = lab.repo.repo.to_str().unwrap();
+        let dirs = status["dirs"].as_array().unwrap().clone();
+        let held = dirs.into_iter().find(|d| d["dir"] == main);
+        held.map_or(vec![], |d| d["held"].as_array().unwrap().clone())
+    };
+    let id = lab.send("breaks", &["--by", "web"]);
+    lab.wait(&id, "failed");
+    let id = lab.send("breaks", &[]);
+    lab.wait(&id, "failed");
+    let watched = lab.send("killed", &[]);
+    wait_for("agent 在干活", || {
+        Path::new(&format!("{}.up", lab.host.display())).exists()
+    });
+    let shown = lab.card(&["show", &watched, "--recent", "3"]);
+    assert_eq!(shown.json["card"]["recent"][0]["text"], "在看", "{shown:?}");
+    wait_for("前一张的结果送到，没做完的不说", || {
+        told().len() == 1
+    });
+    fs::write(format!("{}.go", lab.host.display()), "").unwrap();
+    lab.wait(&watched, "done");
+    let mut notes = vec![];
+    wait_for("两张卡的结果都送到", || {
+        notes = told();
+        notes.len() >= 2
+    });
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    let note = notes
+        .iter()
+        .find(|n| n["key"] == format!("card-{id}"))
+        .unwrap();
+    assert_eq!(
+        (&note["to"]["ids"], &note["todo"]),
+        (&json!(["boss"]), &json!(true))
+    );
+    assert!(
+        note["text"].as_str().unwrap().contains("没有额度了"),
+        "{note}"
+    );
 }

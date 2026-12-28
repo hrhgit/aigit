@@ -1,0 +1,67 @@
+//! Claude Code keeps `<config>/projects/<project>/<session>.jsonl`.
+
+use aigit_host_kit::{
+    launch::{LaunchError, is_session_uuid},
+    recent::{self, Said, Who, seconds, tail, unknown_session, unreadable},
+};
+use serde_json::Value;
+use std::fs::{self, File};
+
+pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+    let path = super::config_dir()
+        .filter(|_| is_session_uuid(session))
+        .and_then(|dir| fs::read_dir(dir.join("projects")).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|project| project.path().join(format!("{session}.jsonl")))
+        .find(|path| path.is_file())
+        .ok_or_else(|| unknown_session(session))?;
+    let log = File::open(path).and_then(tail).map_err(unreadable)?;
+    Ok(recent::read(log, last, meaning))
+}
+
+/// Subagent records and text the host added on its own are left out.
+fn meaning(record: &Value) -> Vec<Said> {
+    let who = match record["type"].as_str() {
+        Some("user") => Who::User,
+        Some("assistant") => Who::Agent,
+        _ => return vec![],
+    };
+    if record["isSidechain"] == true || record["isMeta"] == true {
+        return vec![];
+    }
+    let at = seconds(&record["timestamp"]);
+    let content = &record["message"]["content"];
+    if let Some(text) = content.as_str() {
+        return Said::text(at, who, text).into_iter().collect();
+    }
+    let parts = content.as_array().into_iter().flatten();
+    parts
+        .filter_map(|part| match part["type"].as_str()? {
+            "text" => Said::text(at, who, part["text"].as_str()?),
+            "tool_use" => Said::tool(at, part["name"].as_str()?, &part["input"]),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn reads_text_and_tool_calls_but_not_results_or_subagents() {
+    let log = r#"{"type":"user","timestamp":"1970-01-01T00:00:05Z","message":{"content":"go"}}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"on it"},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"files"}]}}
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"child"}]}}
+"#;
+    let said = recent::read(log.as_bytes(), 9, meaning);
+    let read: Vec<_> = said.iter().map(|s| (s.who, s.text.as_str())).collect();
+    assert_eq!(
+        read,
+        [
+            (Who::User, "go"),
+            (Who::Agent, "on it"),
+            (Who::Tool, r#"Bash {"command":"ls"}"#)
+        ]
+    );
+    assert_eq!(said[0].at, Some(5));
+}

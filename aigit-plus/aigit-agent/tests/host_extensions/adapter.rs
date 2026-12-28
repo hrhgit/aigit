@@ -31,6 +31,7 @@ fn main() {
             || arg == "metadata"
             || arg == "launch"
             || arg == "models"
+            || arg == "recent"
             || arg == "steer"
     );
     let n = (0..)

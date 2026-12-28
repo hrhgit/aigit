@@ -164,6 +164,36 @@ fn models_come_from_the_adapter_and_one_failure_does_not_hide_the_rest() {
 }
 
 #[test]
+fn recent_asks_the_adapter_for_one_session() {
+    let repo = initialized();
+    let demo = adapter(&repo, "demo");
+    let metadata = json!({"version":1,"id":"demo","session_recent":true});
+    let said = json!([{"at":5,"who":"agent","text":"on it"}]);
+    script(&demo, 0, "", &metadata);
+    script(
+        &demo,
+        1,
+        "",
+        &json!({"version":1,"id":"demo","ok":true,"said":said}),
+    );
+    script(&demo, 2, "", &json!({"version":1,"id":"demo"}));
+    let recent = |args: &[&str]| {
+        let args = [&["agent", "recent"][..], args].concat();
+        repo.aigit_raw(&repo.repo, &args, &[], None).json
+    };
+    assert_eq!(recent(&["demo"])["error"], "usage");
+    assert_eq!(
+        recent(&["demo", "s1", "--last", "3"]),
+        json!({"ok":true,"agent":"demo","session":"s1","recent":said})
+    );
+    assert_eq!(
+        recorded(&demo, 1),
+        json!({"version":1,"id":"demo","session":"s1","last":3})
+    );
+    assert_eq!(recent(&["demo", "s1"])["error"], "recent_unsupported");
+}
+
+#[test]
 fn launch_stops_when_capability_is_absent_or_the_adapter_refuses() {
     let repo = initialized();
     let legacy = adapter(&repo, "legacy");

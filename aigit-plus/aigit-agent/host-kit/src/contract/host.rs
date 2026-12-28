@@ -388,6 +388,23 @@ pub trait Host {
         ))
     }
 
+    /// Whether `recent` can answer.
+    fn can_read_recent(&self) -> bool {
+        false
+    }
+
+    /// The last things said and done in a saved session, oldest first.
+    fn recent(
+        &self,
+        _session: &str,
+        _last: usize,
+    ) -> Result<Vec<crate::recent::Said>, crate::launch::LaunchError> {
+        Err(crate::launch::LaunchError::new(
+            "recent_unsupported",
+            "这个宿主不能读会话记录",
+        ))
+    }
+
     /// Whether `wake` itself makes sure the session is idle (or holds the notes
     /// until the running turn is over), so the core may wake after an unverified
     /// turn end. Hosts that would cut into a busy session say `false` and are

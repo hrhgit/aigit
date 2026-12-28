@@ -5,7 +5,9 @@ use crate::{
     contract::{CONTRACT_VERSION, HookEvent, Host, Output, WakeCall},
     frame,
     launch::{LaunchError, LaunchFrame},
-    native, replay,
+    native,
+    recent::RecentFrame,
+    replay,
     wire::{SteerResponse, WakeRequest, WakeResponse},
     wsl,
 };
@@ -155,6 +157,9 @@ fn metadata(host: &dyn Host) -> Value {
     if host.can_list_models() {
         metadata["model_list"] = json!(true);
     }
+    if host.can_read_recent() {
+        metadata["session_recent"] = json!(true);
+    }
     add_steer_capability(host, &mut metadata);
     metadata
 }
@@ -166,6 +171,15 @@ fn launch(host: &dyn Host) -> Result<i32, String> {
     }
     let plan = host.launch(&frame.request);
     answer(host, "plan", plan.map(|plan| json!(plan)))
+}
+
+fn recent(host: &dyn Host) -> Result<i32, String> {
+    let frame: RecentFrame = frame::read_line(&mut io::stdin().lock(), "读取会话记录请求")?;
+    if frame.version != CONTRACT_VERSION || frame.id != host.name() {
+        return Err("会话记录请求的宿主名或版本不匹配".into());
+    }
+    let said = host.recent(&frame.session, frame.last);
+    answer(host, "said", said.map(|said| json!(said)))
 }
 
 /// Success carries its value under `key`; a refusal carries a code and a message.
@@ -211,6 +225,7 @@ pub fn run_with_hook(
         }
         Some("setup") if args.len() == 1 => setup(),
         Some("launch") if args.len() == 1 => launch(host),
+        Some("recent") if args.len() == 1 => recent(host),
         Some("models") if args.len() == 1 => {
             answer(host, "list", host.models().map(|list| json!(list)))
         }
@@ -223,7 +238,7 @@ pub fn run_with_hook(
         }
         Some(op @ ("wake" | "queue" | "steer")) if args.len() == 1 => deliver(host, op),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | sessions | launch | models",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | sessions | launch | models | recent",
             host.name()
         )),
     }

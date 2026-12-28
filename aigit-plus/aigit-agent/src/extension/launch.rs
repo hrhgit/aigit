@@ -3,6 +3,7 @@ use crate::contract::CONTRACT_VERSION;
 use aigit_host_kit::{
     launch::{LaunchError, LaunchFrame, LaunchPlan, LaunchRequest},
     models::ModelList,
+    recent::{RecentFrame, Said},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -56,6 +57,30 @@ pub(crate) fn models(cwd: &Path, id: &str) -> Result<ModelList, LaunchError> {
     let reply = process::query_within(&program, "models", cwd, MODELS_TIMEOUT)
         .map_err(|message| LaunchError::new("models_failed", message))?;
     accepted(reply, id, "list")
+}
+
+pub(crate) fn recent(
+    cwd: &Path,
+    id: &str,
+    session: &str,
+    last: usize,
+) -> Result<Vec<Said>, LaunchError> {
+    let (program, metadata) = declared(cwd, id)?;
+    if metadata["session_recent"] != true {
+        return Err(LaunchError::new(
+            "recent_unsupported",
+            format!("宿主 {id} 不能读会话记录"),
+        ));
+    }
+    let frame = RecentFrame {
+        version: CONTRACT_VERSION,
+        id: id.to_owned(),
+        session: session.to_owned(),
+        last,
+    };
+    let reply = process::invoke_typed(&program, "recent", cwd, &frame)
+        .map_err(|error| LaunchError::new("recent_failed", error.message()))?;
+    accepted(reply, id, "said")
 }
 
 fn declared(cwd: &Path, id: &str) -> Result<(PathBuf, Value), LaunchError> {

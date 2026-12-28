@@ -248,6 +248,18 @@ impl History {
         }))
     }
 
+    /// 做这张派出去的卡的会话。刚开工、还没记过版本时，卡上还没写它。
+    pub fn worker(&self, card: &Card) -> Option<String> {
+        card.agent.clone().or_else(|| {
+            let to = card.plan.to.as_ref()?;
+            let turn = self
+                .turns
+                .iter()
+                .rfind(|t| t.dir == card.dir && t.agent == *to && t.start >= card.start)?;
+            Some(turn.identity())
+        })
+    }
+
     pub fn detail(&self, card: &Card) -> Value {
         let mut value = json!(card);
         let turns = card

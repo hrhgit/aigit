@@ -66,6 +66,9 @@ enum Action {
     },
     Show {
         id: String,
+        /// 带上做这张卡的会话最近的几句话和几次工具调用，不写条数是各 5 条
+        #[arg(long, num_args = 0..=1, default_missing_value = "5")]
+        recent: Option<usize>,
     },
     /// 派工插件认领一张排着的卡
     #[command(hide = true)]
@@ -193,14 +196,9 @@ fn run(global: &Global, action: Action) -> Result<()> {
         if ending {
             let card = &mut cards.items[index];
             if card.agent.is_none()
-                && card.plan.to.is_some()
-                && let Some(turn) = history.turns.iter().rfind(|t| {
-                    t.dir == card.dir
-                        && Some(&t.agent) == card.plan.to.as_ref()
-                        && t.start >= card.start
-                })
+                && let Some(agent) = history.worker(card)
             {
-                card.agent = Some(turn.identity());
+                card.agent = Some(agent);
                 card.save(&root)?;
             }
         }
@@ -213,6 +211,9 @@ fn run(global: &Global, action: Action) -> Result<()> {
         drop(lock);
         answer["told"] = json!(assign::notify(&git, &work, &cards)?);
         let card = &cards.items[index];
+        if ending {
+            assign::report(&work, card);
+        }
         lines.push(format!(
             "{} {} {}",
             card.id,
@@ -237,9 +238,12 @@ fn run(global: &Global, action: Action) -> Result<()> {
     } else {
         history.collect(&git, &work, &mut cards)?;
         match action {
-            Action::Show { id } => {
+            Action::Show { id, recent } => {
                 let card = &cards.items[cards.find(&id)?];
                 answer["card"] = history.detail(card);
+                if let Some(last) = recent {
+                    answer["card"]["recent"] = assign::recent(&work, &history, card, last)?;
+                }
                 lines.push(serde_json::to_string_pretty(&answer["card"])?);
             }
             Action::Ls {
@@ -310,7 +314,8 @@ fn write(
             let id = cards.id()?;
             let main = git.ok(&["rev-parse", git::MAIN_REF])?;
             if plan.to.is_some() {
-                let card = Card::queue(id, plan, by.or(agent), main);
+                let mut card = Card::queue(id, plan, by.or(agent), main);
+                card.by_dir = Some(dir.into());
                 card.save(root)?;
                 cards.items.insert(0, card);
                 return Ok(0);

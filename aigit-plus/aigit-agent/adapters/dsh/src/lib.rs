@@ -13,12 +13,14 @@ use aigit_host_kit::contract::{
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64};
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
+use aigit_host_kit::recent::Said;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub mod launch;
 mod metadata;
 mod models;
+mod recent;
 mod sessions;
 mod tools;
 mod wake;
@@ -37,6 +39,14 @@ impl Host for Dsh {
 
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::plan(request)
+    }
+
+    fn can_read_recent(&self) -> bool {
+        true
+    }
+
+    fn recent(&self, session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+        recent::read(session, last)
     }
 
     fn can_list_models(&self) -> bool {

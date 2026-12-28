@@ -62,6 +62,20 @@ aigit agent models [<宿主ID>] [--json]
 
 [派工](../dispatch.md)发卡时用它核对，网页表单用它列出选项。
 
+## 看一个会话最近做了什么
+
+```text
+aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
+```
+
+从宿主自己存的会话记录里读最近的几句话和几次工具调用，默认各 5 条，按先后排。不打扰会话，也不另存一份。
+
+```json
+{"ok":true,"agent":"codex","session":"01a2…","recent":[{"at":1798465039,"who":"agent","text":"我先看测试"},{"at":1798465041,"who":"tool","text":"exec ls"}]}
+```
+
+`who` 是 `user`、`agent` 或 `tool`。工具只给名字和参数的开头（300 字），别的每条最多 2000 字。工具的输出、思考过程和子 agent 的内容不给。
+
 ## 宿主适配协议
 
 底座沿用[宿主子插件协议 v1](host-wire.md)的登记和随包查找规则选择适配器。支持本操作的适配器在 `metadata` 响应里加 `"session_launch":true`。未声明时底座报告该宿主不支持会话启动。
@@ -92,4 +106,11 @@ aigit agent models [<宿主ID>] [--json]
 
 ```json
 {"version":1,"id":"demo","ok":true,"list":{"complete":true,"models":[{"model":"demo-model","efforts":["high"]}]}}
+```
+
+能读会话记录的适配器在 `metadata` 里加 `"session_recent":true`，并支持 `<program> recent`。
+
+```json
+{"version":1,"id":"demo","session":"s1","last":10}
+{"version":1,"id":"demo","ok":true,"said":[{"at":1798465039,"who":"agent","text":"…"}]}
 ```

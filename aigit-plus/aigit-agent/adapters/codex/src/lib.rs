@@ -6,6 +6,7 @@ mod history;
 mod launch;
 mod lineage;
 mod models;
+mod recent;
 mod wake;
 
 use aigit_host_kit::contract::{
@@ -17,6 +18,7 @@ use aigit_host_kit::fields::{
 };
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
+use aigit_host_kit::recent::Said;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -45,6 +47,14 @@ impl Host for Codex {
 
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::launch(request)
+    }
+
+    fn can_read_recent(&self) -> bool {
+        true
+    }
+
+    fn recent(&self, session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+        recent::read(session, last)
     }
 
     fn can_list_models(&self) -> bool {

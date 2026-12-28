@@ -93,6 +93,8 @@ pub struct Card {
     pub lessons: Vec<String>,
     /// 派出去的卡是谁发的，人发的或不知道是 `None`。
     pub by: Option<String>,
+    /// 发卡的会话在哪个目录，做完了到那里告诉它。只在发卡的那台机器上有。
+    pub by_dir: Option<String>,
     /// 派出去的卡什么时候发的。`start` 是开工时间。
     pub published: Option<i64>,
     pub log: Option<String>,
@@ -141,6 +143,7 @@ impl Card {
             result: None,
             lessons: vec![],
             by: None,
+            by_dir: None,
             published: None,
             log: None,
             message: None,

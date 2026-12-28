@@ -65,18 +65,22 @@ struct TitleRow {
 }
 
 pub(crate) fn response() -> Result<Value, String> {
-    let root = std::env::var_os("DSH_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| aigit_plugin_kit::platform::home_dir().map(|home| home.join(".dsh")))
-        .filter(|path| path.is_absolute())
-        .ok_or("DSH_HOME 需要是绝对路径")?;
+    let root = home()?;
     let sessions =
         list_sessions(&root).map_err(|error| format!("读取 DSH 会话目录失败：{error}"))?;
     Ok(json!({"version": CONTRACT_VERSION, "id": "dsh", "sessions": sessions}))
 }
 
-fn entries(path: &Path) -> io::Result<Option<ReadDir>> {
+pub(crate) fn home() -> Result<PathBuf, String> {
+    std::env::var_os("DSH_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| aigit_plugin_kit::platform::home_dir().map(|home| home.join(".dsh")))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "DSH_HOME 需要是绝对路径".into())
+}
+
+pub(crate) fn entries(path: &Path) -> io::Result<Option<ReadDir>> {
     match fs::read_dir(path) {
         Ok(entries) => Ok(Some(entries)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -111,7 +115,8 @@ fn list_sessions(root: &Path) -> io::Result<Vec<Session>> {
     Ok(sessions)
 }
 
-fn read_session(dir: &Path, titles: &Path) -> io::Result<Option<Session>> {
+/// The log to trust in a session directory, and whether it is compressed.
+pub(crate) fn latest_log(dir: &Path) -> io::Result<Option<(PathBuf, bool)>> {
     // DSH retains older format generations during migration. The highest
     // committed generation supplies the authoritative session identity.
     let mut latest = None;
@@ -131,7 +136,11 @@ fn read_session(dir: &Path, titles: &Path) -> io::Result<Option<Session>> {
             latest = Some((version, compressed, entry.path()));
         }
     }
-    let Some((_, compressed, log)) = latest else {
+    Ok(latest.map(|(_, compressed, log)| (log, compressed)))
+}
+
+fn read_session(dir: &Path, titles: &Path) -> io::Result<Option<Session>> {
+    let Some((log, compressed)) = latest_log(dir)? else {
         return Ok(None);
     };
     let file = File::open(log)?;
