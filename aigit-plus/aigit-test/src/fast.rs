@@ -1,9 +1,14 @@
 //! Compile on a separate checkout while the slow worker is busy. A result is
 //! usable only at the exact commit, definition and environment observed.
-use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
+use crate::bisect::{
+    BisectOpts, BisectResult, EvalCtx, ItemProbe, MAX_ITEMS_PER_ROUND, ProbeOutcome, bisect_item,
+};
 use crate::config::{Config, Mode, TestUnit};
 use crate::git::{Repo, short_id, trailers};
-use crate::state::StateDb;
+use crate::hash::{push_field, sha256_hex};
+use crate::item::{Item, extract_items};
+use crate::runner::RunOutcome;
+use crate::state::{StateDb, WorkerLock};
 use crate::{Result, notify, worker};
 use aigit_plugin_kit::diagnostics::{Check, Results, definition};
 use aigit_plugin_kit::fsutil::write_private_atomic;
@@ -30,7 +35,7 @@ impl std::ops::Deref for Snapshot {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Observation {
     pub ok: bool,
     pub main: String,
@@ -46,6 +51,26 @@ pub struct Observation {
     pub check: Check,
     #[serde(default)]
     pub system: Option<aigit_plugin_kit::diagnostics::build::System>,
+}
+
+impl Observation {
+    pub(crate) fn into_run_outcome(self) -> RunOutcome {
+        RunOutcome {
+            attempt: None,
+            system: self.system.map(Box::new),
+            passed: self.check.passed,
+            diagnostics: self.check.diagnostics,
+            built_targets: self.built_targets,
+            timed_out: self.timed_out,
+            not_run: self.not_run,
+            output_tail: self.output_tail,
+            test_cases: None,
+            report_error: None,
+            duration_ms: 0,
+            cpu_user_ms: None,
+            cpu_sys_ms: None,
+        }
+    }
 }
 
 pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
@@ -96,6 +121,7 @@ fn configured(repo: &Repo, mut config: Config) -> Result<(Config, Vec<TestUnit>)
                 };
                 block.cmd = cmd;
                 block.report.clear();
+                block.rerun = None;
                 block.merge = None;
                 blocks.insert(name.to_string(), block);
             } else {
@@ -141,12 +167,51 @@ pub fn lookup(repo: &Repo, commit: &str, block: &str) -> Result<Observation> {
     })
 }
 
+/// Observe `block_key`'s configured fast compile command on `commit` (including
+/// detached merge commits constructed during bisect), using the fast worker's
+/// isolated checkout, lock, and per-commit observation cache.
+pub(crate) fn observe_commit(
+    repo: &Repo,
+    block_key: &str,
+    commit: &str,
+) -> Result<Option<Observation>> {
+    let outer_cfg = Config::load(repo)?;
+    if outer_cfg.mode == Mode::Off || !outer_cfg.has_fast_command(block_key) {
+        return Ok(None);
+    }
+    let dir = repo.state_dir.join("fast");
+    fs::create_dir_all(&dir)?;
+    let _lock = WorkerLock::acquire_blocking(&dir)?;
+    let mut fast = repo.clone();
+    fast.state_dir = dir;
+    let db = StateDb::open(&fast.state_dir)?;
+    worker::cleanup_stale_running(&db, &fast)?;
+    let (fast_cfg, units) = configured(&fast, Config::load(&fast)?)?;
+    let Some(unit) = units.into_iter().find(|u| u.key == block_key) else {
+        db.clear_finished()?;
+        return Ok(None);
+    };
+    let mut ctx = EvalCtx::new(&fast, &db, &fast_cfg, commit);
+    ctx.fast_environment = Some(environment::fingerprint(&fast_cfg));
+    let res = observe(&mut ctx, &unit, commit);
+    db.clear_finished()?;
+    res.map(Some)
+}
+
 fn observe(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<Observation> {
+    Ok(observe_cached(ctx, unit, commit)?.0)
+}
+
+fn observe_cached(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    commit: &str,
+) -> Result<(Observation, bool)> {
     let key = ctx.cache_key(unit, commit)?;
     let dir = ctx.repo.state_dir.join("versions").join(commit);
     let path = dir.join(format!("{key}.json"));
     match fs::read(&path) {
-        Ok(bytes) => return Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => return Ok((serde_json::from_slice(&bytes)?, true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
@@ -169,20 +234,87 @@ fn observe(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<Obser
             ..Check::default()
         },
     };
-    if !result.not_run {
+    if !result.not_run && !result.timed_out {
         fs::create_dir_all(dir)?;
         write_private_atomic(&path, &serde_json::to_vec(&result)?, false, false)?;
     }
-    Ok(result)
+    Ok((result, false))
 }
 
-fn origin_path(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<PathBuf> {
+struct FastProbe<'a, 'b> {
+    ctx: &'a mut EvalCtx<'b>,
+    unit: &'a TestUnit,
+}
+
+impl ItemProbe for FastProbe<'_, '_> {
+    fn repo(&self) -> &Repo {
+        self.ctx.repo
+    }
+
+    fn eval(
+        &mut self,
+        item: &Item,
+        commit: &str,
+        phase: &str,
+        use_cache: bool,
+    ) -> Result<ProbeOutcome> {
+        let (outcome, cached) = if use_cache {
+            let (obs, cached) = observe_cached(self.ctx, self.unit, commit)?;
+            (obs.into_run_outcome(), cached)
+        } else {
+            let res = self.ctx.eval(self.unit, commit, phase, false)?;
+            (res.outcome, false)
+        };
+        let verdict = item.judge(&outcome);
+        Ok(ProbeOutcome {
+            verdict,
+            cached,
+            outcome: Some(outcome),
+        })
+    }
+
+    fn cache_id(&mut self, _item: &Item, commit: &str) -> Result<Option<String>> {
+        Ok(Some(self.ctx.cache_key(self.unit, commit)?))
+    }
+
+    fn purge_cache(&mut self, item: &Item, commit: &str, cache_id: &str) {
+        if !item.is_compile() {
+            let path = self
+                .ctx
+                .repo
+                .state_dir
+                .join("versions")
+                .join(commit)
+                .join(format!("{cache_id}.json"));
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn item_origin_path(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    commit: &str,
+    item_key: &str,
+) -> Result<PathBuf> {
     let key = ctx.cache_key(unit, commit)?;
+    let mut buf = Vec::new();
+    push_field(&mut buf, &key);
+    push_field(&mut buf, item_key);
+    let digest = sha256_hex(&buf);
     Ok(ctx
         .repo
         .state_dir
         .join("origins")
-        .join(format!("{key}.json")))
+        .join(format!("{digest}.json")))
+}
+
+fn load_origin(path: &Path) -> Result<Option<Option<String>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn save_origin(path: &Path, culprit: Option<&str>) -> Result<()> {
@@ -274,41 +406,79 @@ fn inspect(
             }
             continue;
         }
+        let outcome = observation.clone().into_run_outcome();
         let mut check = observation.check;
         if !check.passed && !observation.timed_out {
-            if let Some(prev) = before.filter(|c| !c.passed) {
-                if !check.diagnostics.is_empty()
-                    && prev.diagnostics == check.diagnostics
-                    && repo.is_ancestor(&old.main, main)?
+            let items = extract_items(&outcome);
+            let old_is_ancestor = !old.main.is_empty() && repo.is_ancestor(&old.main, main)?;
+            let mut found_culprit: Option<String> = None;
+            for item in items.iter().take(MAX_ITEMS_PER_ROUND) {
+                let mut item_culprit: Option<String> = None;
+                if let Some(prev) = before.filter(|c| !c.passed)
+                    && old_is_ancestor
+                    && prev_contains_item(prev, item)
                 {
-                    check.culprit = prev.culprit.clone();
+                    let old_path = item_origin_path(ctx, unit, &old.main, &item.key())?;
+                    if let Some(cached_origin) = load_origin(&old_path)? {
+                        item_culprit = cached_origin;
+                    } else if prev.culprit.is_some() {
+                        item_culprit = prev.culprit.clone();
+                    }
                 }
-            } else {
-                let good = match before {
-                    Some(_) => Some(old.main.clone()),
-                    None => repo.commit(&format!("{main}^1"))?,
-                };
-                if let Some(good) = good
-                    && let BisectResult::Culprit { commit, outcome } =
-                        bisect_unit(ctx, unit, &good, main)?
-                    && !outcome.timed_out
-                    && outcome.diagnostics == check.diagnostics
-                {
-                    check.culprit = Some(commit);
+                if item_culprit.is_none() {
+                    let hint = before
+                        .filter(|_| old_is_ancestor && old.main != main)
+                        .map(|_| old.main.as_str());
+                    let floor = before
+                        .filter(|b| b.passed && old_is_ancestor && old.main != main)
+                        .map(|_| old.main.as_str());
+                    let mut probe = FastProbe { ctx, unit };
+                    if let BisectResult::Culprit { commit, .. } = bisect_item(
+                        &mut probe,
+                        item,
+                        main,
+                        BisectOpts {
+                            hint_good: hint,
+                            hint_confirmed_good: floor.is_some(),
+                            floor_good: floor,
+                            require_baseline: false,
+                            check_latest_main: true,
+                            ..BisectOpts::default()
+                        },
+                    )? {
+                        item_culprit = Some(commit);
+                    }
+                }
+                if let Some(commit) = item_culprit {
+                    // Keep per-item proof for callers on this baseline even if main advances.
+                    let origin = item_origin_path(ctx, unit, main, &item.key())?;
+                    save_origin(&origin, Some(&commit))?;
+                    if found_culprit.is_none() {
+                        found_culprit = Some(commit);
+                    }
                 }
             }
+            check.culprit = found_culprit;
         }
-        if let Some(commit) = &check.culprit {
-            // Keep the proof for callers on this baseline even if main has
-            // already moved by the time publish_latest tries to publish.
-            save_origin(&origin_path(ctx, unit, main)?, Some(commit))?;
-            if let Some(change) = trailers(&repo.commit_message(commit)?, "Aigit-Change").pop() {
-                check.dir = notify::dir_of(repo, &change).ok();
-            }
+        if let Some(commit) = &check.culprit
+            && let Some(change) = trailers(&repo.commit_message(commit)?, "Aigit-Change").pop()
+        {
+            check.dir = notify::dir_of(repo, &change).ok();
         }
         next.checks.push(check);
     }
     Ok(next)
+}
+
+fn prev_contains_item(prev: &Check, item: &Item) -> bool {
+    match item {
+        Item::Compile { .. } => prev
+            .diagnostics
+            .iter()
+            .any(|d| Item::from_diagnostic(d) == *item),
+        Item::Block => prev.diagnostics.is_empty(),
+        Item::Test { .. } => false,
+    }
 }
 
 fn address(check: &Check) -> Option<(&str, String)> {

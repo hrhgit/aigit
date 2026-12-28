@@ -4,162 +4,22 @@
 //! and drills into merge side branches.
 
 mod eval;
+mod probe;
+mod rerun_eval;
 
-pub use eval::{CACHE_VERSION, EvalCtx, EvalResult, ReadsOutcome, merge_detached};
-pub(crate) use eval::compiler_command;
+pub use eval::{EvalCtx, EvalResult, ReadsOutcome};
+pub use probe::{
+    BisectOpts, BisectResult, DEFAULT_WALK_LIMIT, ItemProbe, MAX_ITEMS_PER_ROUND, ProbeOutcome,
+    UnitProbe,
+};
+pub(crate) use rerun_eval::compiler_command;
+pub use rerun_eval::{CACHE_VERSION, merge_detached};
 
 use crate::Result;
 use crate::config::TestUnit;
-use crate::git::Repo;
 use crate::item::{Item, Verdict};
 use crate::runner::RunOutcome;
 use std::collections::{HashMap, HashSet};
-
-/// Maximum number of failing items investigated per block in a single round.
-pub const MAX_ITEMS_PER_ROUND: usize = 10;
-/// Safety bound when walking backwards along first-parents for an unseeded good commit.
-pub const DEFAULT_WALK_LIMIT: usize = 64;
-
-/// Result of tracing one [`Item`] to its introducing landing.
-pub enum BisectResult {
-    Culprit {
-        commit: String,
-        last_good: String,
-        outcome: Option<Box<RunOutcome>>,
-    },
-    Candidates {
-        commits: Vec<String>,
-        last_good: String,
-    },
-    Flaky,
-    HistoryRewritten,
-    /// Trunk advanced before bisect started and this item is already `Good` on latest main.
-    FixedOnLatest,
-}
-
-/// Options controlling starting-point discovery and latest-main check.
-pub struct BisectOpts<'a> {
-    /// Starting commit expected to be `Good` (e.g. item's last good or block's last tested/passed).
-    pub hint_good: Option<&'a str>,
-    /// True when `hint_good` is already known to be `Good` for this item (no probe needed).
-    pub hint_confirmed_good: bool,
-    /// Fallback known-good floor commit (e.g. block's `last_passed_commit`) when `hint_good`
-    /// is newer (e.g. `last_tested_commit`) and turns out `Unknown` or `Bad`.
-    pub floor_good: Option<&'a str>,
-    /// If true and both `hint_good` and `floor_good` are `None`, return `HistoryRewritten`
-    /// instead of walking back arbitrarily (prevents blaming a landing for a brand-new block).
-    pub require_baseline: bool,
-    /// Step 1: check current `refs/aigit/main` before bisecting; stop if already `Good`.
-    pub check_latest_main: bool,
-    /// Maximum number of first-parent commits to walk back if searching for `Good`.
-    pub max_walk_back: usize,
-}
-
-impl Default for BisectOpts<'_> {
-    fn default() -> Self {
-        Self {
-            hint_good: None,
-            hint_confirmed_good: false,
-            floor_good: None,
-            require_baseline: false,
-            check_latest_main: true,
-            max_walk_back: DEFAULT_WALK_LIMIT,
-        }
-    }
-}
-
-pub struct ProbeOutcome {
-    pub verdict: Verdict,
-    pub cached: bool,
-    pub outcome: Option<RunOutcome>,
-}
-
-/// Evaluation backend shared by ordinary suite, fast compile, and `_review`.
-pub trait ItemProbe {
-    fn repo(&self) -> &Repo;
-    fn eval(
-        &mut self,
-        item: &Item,
-        commit: &str,
-        phase: &str,
-        use_cache: bool,
-    ) -> Result<ProbeOutcome>;
-    fn cache_id(&mut self, item: &Item, commit: &str) -> Result<Option<String>>;
-    fn purge_cache(&mut self, item: &Item, commit: &str, cache_id: &str);
-    fn remember_confirmed(&mut self, _cache_id: &str, _outcome: &RunOutcome) {}
-}
-
-/// Standard probe backed by [`EvalCtx`] and [`TestUnit`]:
-/// - `Item::Compile` uses `fast::observe_commit` when `fastCmd` is configured, else `ctx.eval`.
-/// - `Item::Test` uses `ctx.eval_rerun` when `unit.rerun` is configured, else `ctx.eval`.
-/// - `Item::Block` uses `ctx.eval`.
-pub struct UnitProbe<'a, 'b> {
-    pub ctx: &'a mut EvalCtx<'b>,
-    pub unit: &'a TestUnit,
-}
-
-impl ItemProbe for UnitProbe<'_, '_> {
-    fn repo(&self) -> &Repo {
-        self.ctx.repo
-    }
-
-    fn eval(
-        &mut self,
-        item: &Item,
-        commit: &str,
-        phase: &str,
-        use_cache: bool,
-    ) -> Result<ProbeOutcome> {
-        if item.is_compile()
-            && self.ctx.fast_environment.is_none()
-            && self.ctx.config.has_fast_command(&self.unit.key)
-            && let Some(obs) = crate::fast::observe_commit(self.ctx.repo, &self.unit.key, commit)?
-        {
-            let outcome = obs.into_run_outcome();
-            let verdict = item.judge(&outcome);
-            return Ok(ProbeOutcome {
-                verdict,
-                cached: true,
-                outcome: Some(outcome),
-            });
-        }
-        let res = if matches!(item, Item::Test { .. }) && self.unit.rerun.is_some() {
-            self.ctx.eval_rerun(self.unit, item, commit, phase, use_cache)?
-        } else {
-            self.ctx.eval(self.unit, commit, phase, use_cache)?
-        };
-        let verdict = item.judge(&res.outcome);
-        Ok(ProbeOutcome {
-            verdict,
-            cached: res.cached,
-            outcome: Some(res.outcome),
-        })
-    }
-
-    fn cache_id(&mut self, item: &Item, commit: &str) -> Result<Option<String>> {
-        if item.is_compile() && self.ctx.fast_environment.is_none() && self.ctx.config.has_fast_command(&self.unit.key) {
-            return Ok(None);
-        }
-        if matches!(item, Item::Test { .. }) && self.unit.rerun.is_some() {
-            return Ok(Some(format!("rerun:{commit}:{}", item.key())));
-        }
-        Ok(Some(self.ctx.cache_key(self.unit, commit)?))
-    }
-
-    fn purge_cache(&mut self, item: &Item, commit: &str, cache_id: &str) {
-        if matches!(item, Item::Test { .. }) && self.unit.rerun.is_some() {
-            self.ctx.purge_rerun_cache(commit, &item.key());
-        } else {
-            let _ = self.ctx.db.delete_cache(cache_id);
-        }
-    }
-
-    fn remember_confirmed(&mut self, cache_id: &str, outcome: &RunOutcome) {
-        if !cache_id.starts_with("rerun:") {
-            let _ = self.ctx.remember(cache_id, self.unit, outcome);
-        }
-    }
-}
 
 /// Trace `item` (known `Bad` on `bad_commit`) back to its introducing landing.
 pub fn bisect_item(
@@ -182,7 +42,8 @@ pub fn bisect_item(
     // 2. Locate a good starting commit and the earliest known bad commit.
     let mut known: HashMap<String, Verdict> = HashMap::new();
     known.insert(bad_commit.to_string(), Verdict::Bad);
-    let Some((good, earliest_bad)) = find_bounds(probe, item, bad_commit, &opts, &mut known)? else {
+    let Some((good, earliest_bad)) = find_bounds(probe, item, bad_commit, &opts, &mut known)?
+    else {
         return Ok(BisectResult::HistoryRewritten);
     };
 
@@ -249,7 +110,7 @@ pub fn bisect_item(
     })
 }
 
-/// Convenience wrapper for legacy whole-unit bisect callers (uses `Item::Block`).
+/// Convenience wrapper for whole-unit bisect callers (uses `Item::Block`).
 pub fn bisect_unit(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
@@ -305,14 +166,29 @@ fn find_bounds(
             Verdict::Bad => earliest_bad = hint.to_string(),
             Verdict::Unknown => {}
         }
-        // Walk back from `hint` toward `floor_good` (if ancestor), then further via `^1`.
-        return walk_back_to_good(probe, item, hint, earliest_bad, opts.floor_good, opts.max_walk_back, known);
+        return walk_back_to_good(
+            probe,
+            item,
+            hint,
+            earliest_bad,
+            opts.floor_good,
+            opts.max_walk_back,
+            known,
+        );
     }
 
     if opts.require_baseline {
         return Ok(None);
     }
-    walk_back_to_good(probe, item, bad_commit, earliest_bad, None, opts.max_walk_back, known)
+    walk_back_to_good(
+        probe,
+        item,
+        bad_commit,
+        earliest_bad,
+        None,
+        opts.max_walk_back,
+        known,
+    )
 }
 
 fn walk_back_to_good(
@@ -347,7 +223,6 @@ fn walk_back_to_good(
         }
         cur = parent;
     }
-    // If `floor_good` was reached via a merge parent rather than strict `^1`, use it as last resort.
     if let Some(floor) = floor_good
         && probe.repo().is_ancestor(floor, &earliest_bad)?
     {
@@ -380,10 +255,13 @@ fn narrow_chain(
     // 4. If `Unknown` commits sit between `lo` (Good) and `hi` (earliest Bad = F),
     // merge F's changes (using `F^1` as base) onto each unknown commit and keep bisecting.
     let mut probe_commits: HashMap<usize, String> = HashMap::new();
+    let mut fix_is_culprit = false;
     if hi - lo > 1 {
+        let orig_lo = lo;
+        let orig_hi = hi;
         let fix = chain[hi].clone();
         if let Some(fix_parent) = probe.repo().commit(&format!("{fix}^1"))? {
-            let (lo2, hi2) = skip_bisect(lo, hi, |idx| {
+            let mut eval_with_fix = |idx: usize| -> Result<Verdict> {
                 let commit = &chain[idx];
                 if commit == &fix_parent {
                     probe_commits.insert(idx, fix.clone());
@@ -402,13 +280,36 @@ fn narrow_chain(
                     return Ok(Verdict::Unknown);
                 };
                 probe_commits.insert(idx, detached.clone());
-                let res = probe.eval(item, &detached, "bisecting", true)?;
-                Ok(res.verdict)
-            })?;
-            lo = lo2;
-            hi = hi2;
+                Ok(probe.eval(item, &detached, "bisecting", true)?.verdict)
+            };
+            let (lo2, hi2) = skip_bisect(lo, hi, &mut eval_with_fix)?;
+            if lo2 == orig_lo {
+                // No intermediate commit tested Good with F applied: verify whether F's
+                // own diff introduces the failure on top of `chain[orig_lo]`.
+                match eval_with_fix(orig_lo)? {
+                    Verdict::Good => {
+                        lo = lo2;
+                        hi = hi2;
+                    }
+                    Verdict::Bad => {
+                        fix_is_culprit = true;
+                        lo = orig_lo;
+                        hi = orig_hi;
+                        probe_commits.clear();
+                    }
+                    Verdict::Unknown => {
+                        return Ok(BisectResult::Candidates {
+                            commits: chain[lo2 + 1..=orig_hi].to_vec(),
+                            last_good: chain[lo2].clone(),
+                        });
+                    }
+                }
+            } else {
+                lo = lo2;
+                hi = hi2;
+            }
         }
-        if hi - lo > 1 {
+        if !fix_is_culprit && hi - lo > 1 {
             return Ok(BisectResult::Candidates {
                 commits: chain[lo + 1..=hi].to_vec(),
                 last_good: chain[lo].clone(),
@@ -516,7 +417,14 @@ fn drill_merge_culprit(
         known.insert(branch_tip.clone(), Verdict::Bad);
         let chain: Vec<String> = std::iter::once(branch_good).chain(after).collect();
         return Ok(Some(
-            match narrow_chain(probe, item, &chain, &mut known, branch_tip_key.as_deref(), pre)? {
+            match narrow_chain(
+                probe,
+                item,
+                &chain,
+                &mut known,
+                branch_tip_key.as_deref(),
+                pre,
+            )? {
                 BisectResult::Culprit {
                     commit,
                     last_good,
@@ -562,7 +470,9 @@ fn confirm_boundary(
         match res.verdict {
             Verdict::Bad => bad_runs.push(res.outcome),
             Verdict::Good => {
-                purge_keys(probe, item, good_probe, bad_probe, &good_key, &bad_key, tip_key);
+                purge_keys(
+                    probe, item, good_probe, bad_probe, &good_key, &bad_key, tip_key,
+                );
                 return Ok(BisectResult::Flaky);
             }
             Verdict::Unknown => {
@@ -579,7 +489,9 @@ fn confirm_boundary(
         match res.verdict {
             Verdict::Good => good_runs.push(res.outcome),
             Verdict::Bad => {
-                purge_keys(probe, item, good_probe, bad_probe, &good_key, &bad_key, tip_key);
+                purge_keys(
+                    probe, item, good_probe, bad_probe, &good_key, &bad_key, tip_key,
+                );
                 return Ok(BisectResult::Flaky);
             }
             Verdict::Unknown => {

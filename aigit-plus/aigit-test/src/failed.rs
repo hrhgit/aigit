@@ -1,11 +1,14 @@
 //! A unit that failed this round: continue a known failure, or bisect a new
-//! (or previously `flaky`) one to its culprit and stage the delivery.
+//! (or previously `flaky`) one per item to its culprit and stage delivery.
 
 use crate::Result;
-use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
+use crate::bisect::{
+    BisectOpts, BisectResult, EvalCtx, MAX_ITEMS_PER_ROUND, UnitProbe, bisect_item,
+};
 use crate::config::TestUnit;
 use crate::deliver;
 use crate::engine::{RoundBase, UnitSummary};
+use crate::item::{Item, extract_items};
 use crate::regression;
 use crate::round_commit::maybe_set_alarm;
 use crate::runner::RunOutcome;
@@ -29,7 +32,7 @@ fn failed_from(
 }
 
 /// Evaluate a failed unit: continue an existing failure, or bisect a new
-/// (or previously `flaky`) failure to pinpoint its culprit and stage delivery.
+/// (or previously `flaky`) failure per item to pinpoint its culprit and stage delivery.
 pub(crate) fn eval_failed_unit(
     ctx: &mut EvalCtx<'_>,
     base: &RoundBase,
@@ -50,6 +53,22 @@ pub(crate) fn eval_failed_unit(
         return Ok(FailedEval { rec, summary });
     }
 
+    // Timeout has Verdict::Unknown: record as timed out without bisecting.
+    if outcome.timed_out {
+        let last_good = rec.last_passed_commit.clone();
+        start_failing(
+            &mut rec,
+            "failing",
+            &base.main,
+            last_good,
+            outcome,
+            (Vec::new(), Vec::new()),
+        );
+        rec.culprit_commit = None;
+        let summary = summary_from(&rec, cached, report_error);
+        return Ok(FailedEval { rec, summary });
+    }
+
     // Newly failing, or previously `flaky` (re-check so a later deterministic
     // failure promotes to `failing` instead of staying hidden behind `flaky`).
     let prev_flaky_since = (rec.state == "flaky")
@@ -61,14 +80,33 @@ pub(crate) fn eval_failed_unit(
         let summary = summary_from(&rec, cached, report_error);
         return Ok(FailedEval { rec, summary });
     };
-    let bisected = bisect_unit(ctx, unit, &last_good, &base.main)?;
+
+    let items = extract_items(&outcome);
+    let mut results = Vec::new();
+    for item in items.into_iter().take(MAX_ITEMS_PER_ROUND) {
+        let mut probe = UnitProbe { ctx, unit };
+        let res = bisect_item(
+            &mut probe,
+            &item,
+            &base.main,
+            BisectOpts {
+                hint_good: Some(&last_good),
+                hint_confirmed_good: true,
+                floor_good: Some(&last_good),
+                require_baseline: true,
+                check_latest_main: true,
+                ..BisectOpts::default()
+            },
+        )?;
+        results.push((item, res));
+    }
     let ran = Ran {
         cached,
         report_error,
         outcome,
     };
     let since = prev_flaky_since.as_deref();
-    let summary = apply_bisect_result(ctx, base, unit, &mut rec, last_good, since, ran, bisected)?;
+    let summary = apply_item_results(ctx, base, unit, &mut rec, last_good, since, ran, results)?;
     Ok(FailedEval { rec, summary })
 }
 
@@ -80,7 +118,7 @@ struct Ran {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_bisect_result(
+fn apply_item_results(
     ctx: &mut EvalCtx<'_>,
     base: &RoundBase,
     unit: &TestUnit,
@@ -88,67 +126,111 @@ fn apply_bisect_result(
     last_good: String,
     prev_flaky_since: Option<&str>,
     ran: Ran,
-    bisected: BisectResult,
+    results: Vec<(Item, BisectResult)>,
 ) -> Result<UnitSummary> {
     let Ran {
         cached,
         report_error,
         outcome,
     } = ran;
-    let observed = &outcome.diagnostics;
-    match bisected {
-        BisectResult::Flaky => {
-            let since = prev_flaky_since.unwrap_or(&base.main);
-            let none = (Vec::new(), Vec::new());
-            start_failing(rec, "flaky", since, Some(last_good), outcome, none);
-            (rec.culprit_commit, rec.culprit_change, rec.culprit_dir) = (None, None, None);
-            rec.culprit_external = false;
-            (rec.alarm_text, rec.alarm_since) = (None, None);
-            rec.clear_held();
-            Ok(summary_from(rec, cached, report_error))
-        }
-        BisectResult::HistoryRewritten => {
-            let failed = failed_from(ctx, unit, &outcome)?;
-            start_failing(rec, "failing", &base.main, Some(last_good), outcome, failed);
-            rec.culprit_commit = None;
-            Ok(summary_from(rec, cached, report_error))
-        }
-        BisectResult::Culprit { commit, outcome } => {
-            let (failed_tests, failed_files) = failed_from(ctx, unit, &outcome)?;
-            if unit.key == "@all" && tracked_by_named_block(base, &commit) {
-                // Keep `@all` out of `failing` in `block_state` so it will not
-                // linger in `part` mode, while still reporting `failing` for this run.
-                let summary = UnitSummary {
-                    block: unit.name.clone(),
-                    state: "failing".to_string(),
-                    cached,
-                    timed_out: outcome.timed_out,
-                    not_run: false,
-                    culprit: Some(commit),
-                    failed_tests,
-                    report_error,
-                    unverified: false,
-                };
-                return Ok(summary);
+    let mut culprits: Vec<(Item, String, String, Option<Box<RunOutcome>>)> = Vec::new();
+    let mut all_flaky = !results.is_empty();
+    let mut all_fixed_on_latest = !results.is_empty();
+
+    for (item, res) in results {
+        match res {
+            BisectResult::Culprit {
+                commit,
+                last_good: item_good,
+                outcome: item_out,
+            } => {
+                all_flaky = false;
+                all_fixed_on_latest = false;
+                culprits.push((item, commit, item_good, item_out));
             }
-            let verified = !observed.is_empty() && *observed == outcome.diagnostics;
-            let failed = (failed_tests, failed_files);
-            start_failing(rec, "failing", &commit, Some(last_good), *outcome, failed);
-            rec.culprit_commit = Some(commit.clone());
-            deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &commit);
-            if verified && rec.told_dir.is_some() {
-                ctx.confirmed.push(aigit_plugin_kit::diagnostics::Check {
-                    block: unit.key.clone(),
-                    command: unit.cmd.clone(),
-                    diagnostics: observed.clone(),
-                    culprit: Some(commit),
-                    dir: rec.told_dir.clone(),
-                    ..Default::default()
-                });
+            BisectResult::Flaky => {
+                all_fixed_on_latest = false;
             }
-            Ok(summary_from(rec, cached, report_error))
+            BisectResult::FixedOnLatest => {
+                all_flaky = false;
+            }
+            BisectResult::Candidates { .. } | BisectResult::HistoryRewritten => {
+                all_flaky = false;
+                all_fixed_on_latest = false;
+            }
         }
     }
+
+    if all_flaky {
+        let since = prev_flaky_since.unwrap_or(&base.main);
+        let none = (Vec::new(), Vec::new());
+        start_failing(rec, "flaky", since, Some(last_good), outcome, none);
+        (rec.culprit_commit, rec.culprit_change, rec.culprit_dir) = (None, None, None);
+        rec.culprit_external = false;
+        (rec.alarm_text, rec.alarm_since) = (None, None);
+        rec.clear_held();
+        return Ok(summary_from(rec, cached, report_error));
+    }
+
+    if culprits.is_empty() || all_fixed_on_latest {
+        let failed = failed_from(ctx, unit, &outcome)?;
+        start_failing(rec, "failing", &base.main, Some(last_good), outcome, failed);
+        rec.culprit_commit = None;
+        rec.clear_held();
+        return Ok(summary_from(rec, cached, report_error));
+    }
+
+    let (_, primary_commit, _, primary_outcome) = culprits[0].clone();
+    let effective = primary_outcome.map(|o| *o).unwrap_or_else(|| outcome.clone());
+    let (failed_tests, failed_files) = failed_from(ctx, unit, &effective)?;
+    if unit.key == "@all" && tracked_by_named_block(base, &primary_commit) {
+        // Keep `@all` out of `failing` in `block_state` so it will not
+        // linger in `part` mode, while still reporting `failing` for this run.
+        return Ok(UnitSummary {
+            block: unit.name.clone(),
+            state: "failing".to_string(),
+            cached,
+            timed_out: effective.timed_out,
+            not_run: false,
+            culprit: Some(primary_commit),
+            failed_tests,
+            report_error,
+            unverified: false,
+        });
+    }
+
+    let confirmed_diags: Vec<_> = outcome
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            culprits
+                .iter()
+                .any(|(it, c, _, _)| c == &primary_commit && *it == Item::from_diagnostic(d))
+        })
+        .cloned()
+        .collect();
+    let failed = (failed_tests, failed_files);
+    start_failing(
+        rec,
+        "failing",
+        &primary_commit,
+        Some(last_good),
+        effective,
+        failed,
+    );
+    rec.culprit_commit = Some(primary_commit.clone());
+    deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &primary_commit);
+    if !confirmed_diags.is_empty() && rec.told_dir.is_some() {
+        ctx.confirmed.push(aigit_plugin_kit::diagnostics::Check {
+            block: unit.key.clone(),
+            command: unit.cmd.clone(),
+            diagnostics: confirmed_diags,
+            culprit: Some(primary_commit),
+            dir: rec.told_dir.clone(),
+            ..Default::default()
+        });
+    }
+    Ok(summary_from(rec, cached, report_error))
 }
 
 fn continue_failing(
@@ -164,7 +246,7 @@ fn continue_failing(
         && previous.definition == ctx.config.fingerprint
         && let Some(check) = previous.checks.into_iter().find(|c| {
             c.block == unit.key
-                && c.diagnostics == outcome.diagnostics
+                && same_compile_items(&c.diagnostics, &outcome.diagnostics)
                 && c.culprit == rec.culprit_commit
                 && c.dir == rec.culprit_dir
         })
@@ -196,6 +278,15 @@ fn continue_failing(
         deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &culprit);
     }
     Ok(())
+}
+
+fn same_compile_items(
+    a: &[aigit_plugin_kit::diagnostics::Diagnostic],
+    b: &[aigit_plugin_kit::diagnostics::Diagnostic],
+) -> bool {
+    let set_a: std::collections::BTreeSet<_> = a.iter().map(Item::from_diagnostic).collect();
+    let set_b: std::collections::BTreeSet<_> = b.iter().map(Item::from_diagnostic).collect();
+    !set_a.is_empty() && set_a == set_b
 }
 
 fn tracked_by_named_block(base: &RoundBase, commit: &str) -> bool {

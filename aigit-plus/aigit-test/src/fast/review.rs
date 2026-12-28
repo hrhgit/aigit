@@ -1,16 +1,21 @@
 //! Resolve a foreground compiler failure without changing the foreground result.
-use super::{configured, environment, observe, origin_path, save_origin};
-use crate::bisect::{BisectResult, EvalCtx, bisect_unit, compiler_command};
+use super::{
+    configured, environment, item_origin_path, load_origin, observe, observe_cached, save_origin,
+};
+use crate::bisect::{
+    BisectOpts, BisectResult, EvalCtx, ItemProbe, ProbeOutcome, bisect_item, compiler_command,
+    merge_detached,
+};
 use crate::config::{Config, Mode, TestUnit};
 use crate::git::{Repo, trailers};
+use crate::item::{Item, Verdict};
 use crate::{Result, notify, records, worker};
 use aigit_plugin_kit::diagnostics::{
-    Check,
+    Check, Diagnostic,
     review::{Origin, Reply, Request, Retry},
 };
 use aigit_plugin_kit::fsutil::write_private_atomic;
 use aigit_plugin_kit::hash::sha256_hex;
-use serde_json::json;
 use std::fs;
 
 pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
@@ -77,6 +82,7 @@ pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
         let (local, _) = configured(fast, loaded)?;
         let mut unit = unit.clone();
         unit.report.clear();
+        unit.rerun = None;
         unit.whole_tree = true;
         let mut ctx = EvalCtx::new(fast, db, &local, main);
         ctx.fast_environment = Some(environment::fingerprint(&local));
@@ -89,10 +95,10 @@ pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
                 (check, "local")
             }
         };
-        let overlap = check
+        let overlap = request
             .diagnostics
             .iter()
-            .any(|d| request.diagnostics.contains(d));
+            .any(|d| check.diagnostics.contains(d));
         let Some(culprit) = check.culprit.as_deref().filter(|_| overlap) else {
             return Ok(Reply::default());
         };
@@ -102,7 +108,10 @@ pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
                 commit: culprit.into(),
                 dir,
                 source: source.into(),
-                all_errors: check.diagnostics == request.diagnostics,
+                all_errors: request
+                    .diagnostics
+                    .iter()
+                    .all(|d| check.diagnostics.contains(d)),
             }),
             retry: None,
         };
@@ -168,11 +177,54 @@ fn owner(repo: &Repo, commit: &str) -> Result<Option<String>> {
 
 fn compatible<'a>(seen: &'a super::Observation, request: &Request) -> Option<&'a Check> {
     (!seen.timed_out
+        && !seen.not_run
         && seen
             .system
             .as_ref()
             .is_some_and(|s| request.system.matches(s)))
     .then_some(&seen.check)
+}
+
+struct ReviewProbe<'a, 'b> {
+    ctx: &'a mut EvalCtx<'b>,
+    unit: &'a TestUnit,
+    request: &'a Request,
+}
+
+impl ItemProbe for ReviewProbe<'_, '_> {
+    fn repo(&self) -> &Repo {
+        self.ctx.repo
+    }
+
+    fn eval(
+        &mut self,
+        item: &Item,
+        commit: &str,
+        _phase: &str,
+        _use_cache: bool,
+    ) -> Result<ProbeOutcome> {
+        let (obs, cached) = observe_cached(self.ctx, self.unit, commit)?;
+        if compatible(&obs, self.request).is_none() {
+            return Ok(ProbeOutcome {
+                verdict: Verdict::Unknown,
+                cached,
+                outcome: None,
+            });
+        }
+        let outcome = obs.into_run_outcome();
+        let verdict = item.judge(&outcome);
+        Ok(ProbeOutcome {
+            verdict,
+            cached,
+            outcome: Some(outcome),
+        })
+    }
+
+    fn cache_id(&mut self, _item: &Item, _commit: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn purge_cache(&mut self, _item: &Item, _commit: &str, _cache_id: &str) {}
 }
 
 fn inspect_base(
@@ -185,22 +237,59 @@ fn inspect_base(
         return Ok(None);
     };
     let mut check = check.clone();
-    if check.passed
-        || !check
-            .diagnostics
-            .iter()
-            .any(|d| request.diagnostics.contains(d))
-    {
+    if check.passed {
         return Ok(None);
     }
-    let path = origin_path(ctx, unit, &request.base)?;
-    if let Ok(bytes) = fs::read(&path) {
-        check.culprit = serde_json::from_slice(&bytes)?;
-        return Ok(Some(check));
+    let matched: Vec<&Diagnostic> = request
+        .diagnostics
+        .iter()
+        .filter(|d| check.diagnostics.contains(d))
+        .collect();
+    if matched.is_empty() {
+        return Ok(None);
     }
-    check.culprit = locate_boundary(ctx, unit, request, &check)?;
-    save_origin(&path, check.culprit.as_deref())?;
+    check.culprit = locate_boundary(ctx, unit, request, &matched)?;
     Ok(Some(check))
+}
+
+fn locate_boundary(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    request: &Request,
+    matched: &[&Diagnostic],
+) -> Result<Option<String>> {
+    let mut first_culprit: Option<String> = None;
+    for diag in matched {
+        let item = Item::from_diagnostic(diag);
+        let path = item_origin_path(ctx, unit, &request.base, &item.key())?;
+        let origin = if let Some(cached) = load_origin(&path)? {
+            cached
+        } else {
+            let mut probe = ReviewProbe { ctx, unit, request };
+            let found = match bisect_item(
+                &mut probe,
+                &item,
+                &request.base,
+                BisectOpts {
+                    hint_good: None,
+                    hint_confirmed_good: false,
+                    floor_good: None,
+                    require_baseline: false,
+                    check_latest_main: false,
+                    ..BisectOpts::default()
+                },
+            )? {
+                BisectResult::Culprit { commit, .. } => Some(commit),
+                _ => None,
+            };
+            save_origin(&path, found.as_deref())?;
+            found
+        };
+        if first_culprit.is_none() && origin.is_some() {
+            first_culprit = origin;
+        }
+    }
+    Ok(first_culprit)
 }
 
 fn notify_owner(
@@ -233,52 +322,14 @@ fn notify_owner(
         .iter()
         .map(|d| format!("{} {}", d.path, d.code))
         .collect::<Vec<_>>()
-        .join(
-            "
-",
-        );
+        .join("\n");
     let message = format!(
-        "主干 {} 开始出现编译错误，请检查 {}。
-{errors}",
+        "主干 {} 开始出现编译错误，请检查 {}。\n{errors}",
         crate::git::short_id(culprit),
         unit.cmd
     );
     let _ = notify::send_tell(repo, dir, &key, &message, &paths, main);
     Ok(())
-}
-
-fn locate_boundary(
-    ctx: &mut EvalCtx<'_>,
-    unit: &TestUnit,
-    request: &Request,
-    check: &Check,
-) -> Result<Option<String>> {
-    let mut bad = request.base.clone();
-    while let Some(parent) = ctx.repo.commit(&format!("{bad}^1"))? {
-        let observation = observe(ctx, unit, &parent)?;
-        let Some(previous) = compatible(&observation, request) else {
-            break;
-        };
-        if previous.passed {
-            if let BisectResult::Culprit { commit, outcome } =
-                bisect_unit(ctx, unit, &parent, &bad)?
-                && !outcome.timed_out
-                && outcome.diagnostics == check.diagnostics
-                && outcome
-                    .system
-                    .as_ref()
-                    .is_some_and(|s| request.system.matches(s))
-            {
-                return Ok(Some(commit));
-            }
-            break;
-        }
-        if previous.diagnostics != check.diagnostics {
-            break;
-        }
-        bad = parent;
-    }
-    Ok(None)
 }
 
 fn retry(ctx: &mut EvalCtx<'_>, unit: &TestUnit, request: &Request, main: &str) -> Result<Retry> {
@@ -288,17 +339,6 @@ fn retry(ctx: &mut EvalCtx<'_>, unit: &TestUnit, request: &Request, main: &str) 
         state: "conflict".into(),
         exit_code: None,
         log: None,
-    };
-    let tree = ctx.repo.tree_of(&request.version)?;
-    let merged = aigit_plugin_kit::center::request(
-        &ctx.repo.common_dir,
-        &json!({"op":"merge", "base": request.base, "tree": tree, "theirs": main}),
-    )?;
-    if !merged["conflicts"].as_array().is_some_and(Vec::is_empty) {
-        return Ok(retry);
-    }
-    let Some(tree) = merged["tree"].as_str() else {
-        return crate::err("merge", "没有读到补测合并的树");
     };
     let key = sha256_hex(&serde_json::to_vec(&(
         request,
@@ -310,20 +350,20 @@ fn retry(ctx: &mut EvalCtx<'_>, unit: &TestUnit, request: &Request, main: &str) 
     if let Ok(bytes) = fs::read(&path) {
         return Ok(serde_json::from_slice(&bytes)?);
     }
+    let tree = ctx.repo.tree_of(&request.version)?;
     // A detached commit gives the test runner exactly the merged tree. No
     // worktree or branch points to it, and it never enters the landing queue.
-    let candidate = ctx.repo.ok(&[
-        "-c",
-        "user.name=aigit-test",
-        "-c",
-        "user.email=aigit-test@local",
-        "commit-tree",
-        tree,
-        "-p",
+    let Some(candidate) = merge_detached(
+        ctx.repo,
+        &request.base,
+        &tree,
         main,
-        "-m",
+        main,
         "aigit-test: isolated retry",
-    ])?;
+    )?
+    else {
+        return Ok(retry);
+    };
     ctx.review_retry = true;
     let result = ctx.eval(unit, &candidate, "retry", false)?.outcome;
     if let Some(attempt) = result.attempt {

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-28 windows-wsl 9ea21cc0
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-28 windows-wsl 9ea21cc0
 **影响：** 真的坏了却没人收到，还花了二十多分钟。作者这次自己发现并修了。
 
 **已知原因：** bisect.rs 复核边界时只看整块过没过，好的一侧失败就返回 Flaky，不看两边失败的是不是同一条错。
+
+**修复：** 改为按单条失败项（`Item::Compile` / `Item::Test` / `Item::Block`）分别判定与二分；编译条目跳过边界复核，测试条目复核只看本条是否通过，不受同一次运行里的其他失败影响。
