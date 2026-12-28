@@ -78,9 +78,14 @@ pub fn find_marker(
     let mut line = Vec::new();
     while input.read_until(b'\n', &mut line).map_err(unreadable)? != 0 {
         match serde_json::from_slice(&line) {
-            Ok(record) if contains(&record, marker) => return Ok(MarkerMatch::Found),
-            Ok(record) => covered |= covers_window(&record),
-            Err(_) => complete = false,
+            Ok(Value::Object(fields)) => {
+                let record = Value::Object(fields);
+                if contains(&record, marker) {
+                    return Ok(MarkerMatch::Found);
+                }
+                covered |= covers_window(&record);
+            }
+            _ => complete = false,
         }
         line.clear();
     }
@@ -235,13 +240,19 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(scan("{\"text\":\"something else\"}\n"), MarkerMatch::Unknown);
+        assert_eq!(
+            scan("{\"text\":\"something else\"}\n"),
+            MarkerMatch::Unknown
+        );
         assert_eq!(scan("{\"type\":\"end\"}\n"), MarkerMatch::Missing);
         assert_eq!(scan("{\"type\":\"end\"}\n{"), MarkerMatch::Unknown);
         let text = format!("{}\n{marker}\nrest", "x".repeat(3000));
         let full = format!("{{\n{}\n", json!({"text":text}));
         assert_eq!(scan(&full), MarkerMatch::Found);
-        let quoted = format!("{}\n", json!({"type":"end","text":format!("look at {marker}")}));
+        let quoted = format!(
+            "{}\n",
+            json!({"type":"end","text":format!("look at {marker}")})
+        );
         assert_eq!(scan(&quoted), MarkerMatch::Missing);
     }
 }

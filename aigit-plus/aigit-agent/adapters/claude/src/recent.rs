@@ -2,7 +2,10 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail, unknown_session, unreadable},
+    recent::{
+        self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail,
+        unknown_session, unreadable,
+    },
 };
 use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
@@ -19,13 +22,17 @@ pub(super) fn find_marker(
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
     recent::find_marker(open(session)?, marker, delivered, |record| {
-        window.as_ref().is_some_and(|window| covers_turn(record, window))
+        window
+            .as_ref()
+            .is_some_and(|window| covers_turn(record, window))
     })
 }
 
 fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
-    matches!(window.route, Some(SessionRoute::Tell | SessionRoute::NextTool))
-        && record["isSidechain"] != true
+    matches!(
+        window.route,
+        Some(SessionRoute::Tell | SessionRoute::NextTool)
+    ) && record["isSidechain"] != true
         && record["type"] == "system"
         && (record["subtype"] == "turn_duration"
             || record["subtype"] == "stop_hook_summary" && record["preventedContinuation"] == false)
@@ -50,20 +57,26 @@ fn delivered(record: &Value, marker: &str) -> bool {
         return false;
     }
     let matches = |text: &Value| has_marker(text, marker);
+    let input_matches = |content: &Value| {
+        matches(content)
+            || content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| part["type"] == "text" && matches(&part["text"]))
+    };
     match record["type"].as_str() {
-        Some("user") => {
-            let content = &record["message"]["content"];
-            matches(content) || content.as_array().into_iter().flatten().any(|part| {
-                part["type"] == "text" && matches(&part["text"])
-            })
-        }
+        Some("user") => input_matches(&record["message"]["content"]),
         Some("attachment") => {
             let attachment = &record["attachment"];
             match attachment["type"].as_str() {
                 Some("hook_additional_context") => attachment["content"]
-                    .as_array().into_iter().flatten().any(matches),
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(matches),
                 Some("hook_blocking_error") => matches(&attachment["blockingError"]),
-                Some("queued_command") => matches(&attachment["prompt"]),
+                Some("queued_command") => input_matches(&attachment["prompt"]),
                 _ => false,
             }
         }
@@ -129,7 +142,11 @@ fn hook_input_counts_and_a_continuing_stop_is_inconclusive() {
         "type":"system","subtype":"stop_hook_summary","timestamp":"1970-01-01T00:00:07Z",
         "preventedContinuation":true
     });
-    let window = MarkerWindow { after: 6500, route: Some(SessionRoute::Tell), turn: None };
+    let window = MarkerWindow {
+        after: 6500,
+        route: Some(SessionRoute::Tell),
+        turn: None,
+    };
     assert!(!covers_turn(&end, &window));
     end["preventedContinuation"] = serde_json::json!(false);
     assert!(covers_turn(&end, &window));

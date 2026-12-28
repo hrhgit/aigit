@@ -2,7 +2,10 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail, unknown_session, unreadable},
+    recent::{
+        self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail,
+        unknown_session, unreadable,
+    },
 };
 use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
@@ -19,13 +22,17 @@ pub(super) fn find_marker(
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
     recent::find_marker(open(session)?, marker, delivered, |record| {
-        window.as_ref().is_some_and(|window| covers_turn(record, window))
+        window
+            .as_ref()
+            .is_some_and(|window| covers_turn(record, window))
     })
 }
 
 fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
-    matches!(window.route, Some(SessionRoute::Tell | SessionRoute::NextTool))
-        && record["type"] == "PLANNER_RESPONSE"
+    matches!(
+        window.route,
+        Some(SessionRoute::Tell | SessionRoute::NextTool)
+    ) && record["type"] == "PLANNER_RESPONSE"
         && record["status"] == "DONE"
         && (record["tool_calls"].is_null()
             || record["tool_calls"].as_array().is_some_and(Vec::is_empty))
@@ -33,8 +40,10 @@ fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
 }
 
 fn delivered(record: &Value, marker: &str) -> bool {
-    matches!(record["type"].as_str(), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
-        && has_marker(&record["content"], marker)
+    matches!(
+        record["type"].as_str(),
+        Some("USER_INPUT" | "SYSTEM_MESSAGE")
+    ) && has_marker(&record["content"], marker)
 }
 
 fn open(session: &str) -> Result<File, LaunchError> {
@@ -93,7 +102,11 @@ fn input_and_hook_context_count_as_delivery_after_a_finished_response() {
     let response = serde_json::json!({
         "type":"PLANNER_RESPONSE","status":"DONE","created_at":"1970-01-01T00:00:07Z"
     });
-    let mut window = MarkerWindow { after: 6500, route: Some(SessionRoute::Tell), turn: None };
+    let mut window = MarkerWindow {
+        after: 6500,
+        route: Some(SessionRoute::Tell),
+        turn: None,
+    };
     assert!(covers_turn(&response, &window));
     window.after = 8000;
     assert!(!covers_turn(&response, &window));

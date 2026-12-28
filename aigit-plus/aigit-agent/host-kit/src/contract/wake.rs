@@ -46,8 +46,13 @@ pub enum WakeOutcome {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SteerOutcome {
-    Delivered { turn: String },
-    Failed { error: String, message: String },
+    Delivered {
+        turn: String,
+    },
+    Failed {
+        error: String,
+        message: String,
+    },
     Uncertain {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

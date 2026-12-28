@@ -36,12 +36,16 @@ pub(super) fn check(start: &Path, message: &Message, receipt: &Value) -> Recover
     };
     let mark = marker(message);
     let after = since.to_string();
-    let mut args = vec!["agent", "recent", agent, session, "--find", &mark, "--after", &after, "--json"];
+    let mut args = vec![
+        "agent", "recent", agent, session, "--find", &mark, "--after", &after, "--json",
+    ];
     if let Some(route) = route {
         args.extend(["--route", route]);
     }
     if route == Some(SessionRoute::Steer.as_str())
-        && let Some(turn) = receipt["answer"]["turn"].as_str().filter(|id| !id.trim().is_empty())
+        && let Some(turn) = receipt["answer"]["turn"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
     {
         args.extend(["--turn", turn]);
     }
@@ -53,7 +57,10 @@ pub(super) fn check(start: &Path, message: &Message, receipt: &Value) -> Recover
     }
     match reply["marker_match"].as_str() {
         Some("found") => Recovery::Delivered,
-        Some("missing") if let Some(target) = ready && idle().as_ref() == Some(&target) => {
+        Some("missing")
+            if let Some(target) = ready
+                && idle().as_ref() == Some(&target) =>
+        {
             Recovery::Retry(target)
         }
         _ => Recovery::Wait,

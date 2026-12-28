@@ -3,7 +3,9 @@
 use crate::sessions::{entries, home, latest_log};
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, tail, unknown_session, unreadable},
+    recent::{
+        self, MarkerMatch, MarkerWindow, Said, Who, has_marker, tail, unknown_session, unreadable,
+    },
 };
 use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
@@ -29,7 +31,11 @@ pub(super) fn find_marker(
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
     let (file, compressed) = open(session)?;
-    let covers = |record: &Value| window.as_ref().is_some_and(|window| covers_turn(record, window));
+    let covers = |record: &Value| {
+        window
+            .as_ref()
+            .is_some_and(|window| covers_turn(record, window))
+    };
     if compressed {
         let log = zstd::stream::read::Decoder::new(file).map_err(unreadable)?;
         recent::find_marker(log, marker, delivered, covers)
@@ -39,8 +45,10 @@ pub(super) fn find_marker(
 }
 
 fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
-    matches!(window.route, Some(SessionRoute::Tell | SessionRoute::NextTool))
-        && record["type"] == "turn/end"
+    matches!(
+        window.route,
+        Some(SessionRoute::Tell | SessionRoute::NextTool)
+    ) && record["type"] == "turn/end"
         && window.covers(record["time"].as_i64())
 }
 
@@ -48,9 +56,11 @@ fn delivered(record: &Value, marker: &str) -> bool {
     let data = &record["data"];
     record["type"] == "user/message"
         && data["source"]["kind"] == "aigit"
-        && data["content"].as_array().into_iter().flatten().any(|part| {
-            part["type"] == "text" && has_marker(&part["text"], marker)
-        })
+        && data["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|part| part["type"] == "text" && has_marker(&part["text"], marker))
 }
 
 fn open(session: &str) -> Result<(File, bool), LaunchError> {
@@ -126,7 +136,14 @@ fn injected_input_counts_and_absence_needs_a_persisted_turn_end() {
     assert!(!delivered(&record, marker));
     record["data"]["source"]["kind"] = serde_json::json!("aigit");
     assert!(delivered(&record, marker));
-    let window = MarkerWindow { after: 6500, route: Some(SessionRoute::Tell), turn: None };
+    let window = MarkerWindow {
+        after: 6500,
+        route: Some(SessionRoute::Tell),
+        turn: None,
+    };
     assert!(!covers_turn(&record, &window));
-    assert!(covers_turn(&serde_json::json!({"type":"turn/end","time":7000}), &window));
+    assert!(covers_turn(
+        &serde_json::json!({"type":"turn/end","time":7000}),
+        &window
+    ));
 }

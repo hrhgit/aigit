@@ -5,11 +5,18 @@ use aigit_host_kit::recent::MarkerWindow;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(super) const USAGE: &str = "用法：aigit agent recent <宿主名> <会话号> [--last <条数> | --find <标记> [--after <时间戳> [--route <投递方式>] [--turn <回合号>]]] [--json]";
+pub(super) const USAGE: &str = "用法：aigit agent recent <宿主名> <会话号> [--last <条数> | --find <标记> [--after <Unix 毫秒> [--route <投递方式>] [--turn <回合号>]]] [--json]";
 const LAST: usize = 5;
 
 pub(super) fn command(cwd: &Path, args: &[String]) -> Value {
-    let Some(Request { id, session, last, marker, window }) = parse(args) else {
+    let Some(Request {
+        id,
+        session,
+        last,
+        marker,
+        window,
+    }) = parse(args)
+    else {
         return json!({"ok":false,"error":"usage","message":USAGE});
     };
     if let Some(marker) = marker {
@@ -44,7 +51,12 @@ fn parse(args: &[String]) -> Option<Request<'_>> {
         match arg {
             "--json" => {}
             "--last" => last = Some(args.next()?.parse().ok().filter(|n| *n > 0)?),
-            "--find" => marker = Some(args.next().filter(|s| !s.trim().is_empty() && !s.contains(['\n', '\r']))?),
+            "--find" => {
+                marker = Some(
+                    args.next()
+                        .filter(|s| !s.trim().is_empty() && !s.contains(['\n', '\r']))?,
+                )
+            }
             "--after" => after = Some(args.next()?.parse().ok().filter(|t| *t >= 0)?),
             "--route" => route = Some(args.next()?.parse().ok()?),
             "--turn" => turn = Some(args.next().filter(|id| !id.trim().is_empty())?.to_owned()),

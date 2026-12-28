@@ -168,6 +168,7 @@ fn report(
             SessionRoute::NextTool | SessionRoute::Tell => SessionOutcome::HookAccepted,
             SessionRoute::Queue => SessionOutcome::Queued,
         },
+        (Some(false), Some("state")) if route == SessionRoute::NextTool => SessionOutcome::Uncertain,
         (Some(false), Some(code)) if !code.is_empty() && code != "uncertain" => {
             SessionOutcome::Failed
         }

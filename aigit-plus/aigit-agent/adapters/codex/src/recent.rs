@@ -3,7 +3,10 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail, unknown_session, unreadable},
+    recent::{
+        self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail,
+        unknown_session, unreadable,
+    },
 };
 use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
@@ -23,7 +26,9 @@ pub(super) fn find_marker(
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
     recent::find_marker(open(session)?, marker, delivered, |record| {
-        window.as_ref().is_some_and(|window| covers_turn(record, window))
+        window
+            .as_ref()
+            .is_some_and(|window| covers_turn(record, window))
     })
 }
 
@@ -31,15 +36,19 @@ fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
     // Native queue entries, including idle wakes through tell, may outlive
     // this turn and only enter the transcript when consumed.
     let for_turn = match window.route {
-        Some(SessionRoute::Steer) => window.turn.as_deref().is_some_and(|turn| {
-            record["payload"]["turn_id"].as_str() == Some(turn)
-        }),
+        Some(SessionRoute::Steer) => window
+            .turn
+            .as_deref()
+            .is_some_and(|turn| record["payload"]["turn_id"].as_str() == Some(turn)),
         Some(SessionRoute::NextTool) => true,
         _ => false,
     };
     for_turn
         && record["type"] == "event_msg"
-        && matches!(record["payload"]["type"].as_str(), Some("task_complete" | "turn_aborted"))
+        && matches!(
+            record["payload"]["type"].as_str(),
+            Some("task_complete" | "turn_aborted")
+        )
         && window.covers(millis(&record["timestamp"]))
 }
 
@@ -57,16 +66,22 @@ fn open(session: &str) -> Result<File, LaunchError> {
 
 fn delivered(record: &Value, marker: &str) -> bool {
     let payload = &record["payload"];
-    let content = match payload["type"].as_str() {
-        Some("message") if matches!(payload["role"].as_str(), Some("user" | "developer")) => {
+    let content = match (record["type"].as_str(), payload["type"].as_str()) {
+        (Some("response_item"), Some("message"))
+            if matches!(payload["role"].as_str(), Some("user" | "developer")) =>
+        {
             &payload["content"]
         }
-        Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
+        (Some("event_msg"), Some("item_completed")) if payload["item"]["type"] == "UserMessage" => {
             &payload["item"]["content"]
         }
         _ => return false,
     };
-    content.as_array().into_iter().flatten().any(|part| has_marker(&part["text"], marker))
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|part| has_marker(&part["text"], marker))
 }
 
 fn find(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -142,8 +157,10 @@ fn checks_the_pinned_steer_turn_and_keeps_queue_absence_unknown() {
         turn: Some("t1".into()),
     };
     let scan = |log: &str, window: &MarkerWindow| {
-        recent::find_marker(log.as_bytes(), marker, delivered, |row| covers_turn(row, window))
-            .unwrap()
+        recent::find_marker(log.as_bytes(), marker, delivered, |row| {
+            covers_turn(row, window)
+        })
+        .unwrap()
     };
     assert_eq!(scan(end_turn, &window), MarkerMatch::Missing);
     window.turn = Some("t2".into());
@@ -156,7 +173,11 @@ fn checks_the_pinned_steer_turn_and_keeps_queue_absence_unknown() {
         let line = serde_json::json!({
             "type":"response_item","payload":{"type":"message","role":role,"content":[{"text":marker}]}
         });
-        let expected = if role == "assistant" { MarkerMatch::Unknown } else { MarkerMatch::Found };
+        let expected = if role == "assistant" {
+            MarkerMatch::Unknown
+        } else {
+            MarkerMatch::Found
+        };
         assert_eq!(scan(&line.to_string(), &window), expected);
     }
 }

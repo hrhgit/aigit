@@ -129,10 +129,14 @@ esac
     }
 
     fn native(&self, steer: bool, queue: bool) {
-        self.write("sessions.json", &json!({"ok":true,"sessions":[{
-            "agent":"demo","session":"s1","dir":self.repo.repo,
-            "session_steer":steer,"session_queue":queue
-        }]}).to_string());
+        self.write(
+            "sessions.json",
+            &json!({"ok":true,"sessions":[{
+                "agent":"demo","session":"s1","dir":self.repo.repo,
+                "session_steer":steer,"session_queue":queue
+            }]})
+            .to_string(),
+        );
     }
 }
 
@@ -153,7 +157,13 @@ fn accepted_before_reply_was_lost_is_confirmed_from_history_without_sending_agai
         assert_eq!(outcome["confirmed"], true);
     }
     assert_eq!(host.calls(), 1);
-    assert_eq!(host.repo.read(&host.repo.repo, "transcript").matches(MARKER).count(), 1);
+    assert_eq!(
+        host.repo
+            .read(&host.repo.repo, "transcript")
+            .matches(MARKER)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -182,7 +192,13 @@ fn missed_delivery_waits_until_the_recipient_finishes_then_retries_once() {
         assert_eq!(attempt(&reply)["outcome"]["status"], "delivered", "{reply}");
         assert_eq!(host.calls(), 2);
     }
-    assert_eq!(host.repo.read(&host.repo.repo, "transcript").matches(MARKER).count(), 1);
+    assert_eq!(
+        host.repo
+            .read(&host.repo.repo, "transcript")
+            .matches(MARKER)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -226,7 +242,11 @@ fn only_one_refresh_can_retry_a_missing_handoff() {
         host.write("proceed", "");
         assert_eq!(attempt(&concurrent)["outcome"]["status"], "uncertain");
         let settled = retry.join().unwrap();
-        assert_eq!(attempt(&settled)["outcome"]["status"], "delivered", "{settled}");
+        assert_eq!(
+            attempt(&settled)["outcome"]["status"],
+            "delivered",
+            "{settled}"
+        );
     });
     assert_eq!(host.calls(), 2);
 }
@@ -239,7 +259,13 @@ fn native_routes_keep_the_queue_uncertain_and_scope_the_steer_lookup_to_its_turn
         let initial = host.start();
         let request: Value =
             serde_json::from_str(&host.repo.read(&host.repo.repo, "native-request.json")).unwrap();
-        assert!(request["text"].as_str().unwrap().lines().any(|line| line == MARKER));
+        assert!(
+            request["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line == MARKER)
+        );
         let route = if steer { "steer" } else { "queue" };
         assert_eq!(initial["route"], route);
         let active = host.refresh("b");

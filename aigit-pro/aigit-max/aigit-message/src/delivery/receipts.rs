@@ -60,7 +60,12 @@ impl Receipts {
                 self.by_message.remove(id);
             }
         }
-        fsutil::write_atomic(&self.path, &serde_json::to_vec(&self.by_message)?, true, true)
-            .map_err(|error| Error::new("io", error.to_string()))
+        fsutil::write_atomic(
+            &self.path,
+            &serde_json::to_vec(&self.by_message)?,
+            true,
+            true,
+        )
+        .map_err(|error| Error::new("io", error.to_string()))
     }
 }

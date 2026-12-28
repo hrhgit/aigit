@@ -125,7 +125,9 @@ pub fn deliver(
                     attempts.push(attempt);
                     continue;
                 }
-                attempts.push(dispatch(start, message, recipient, delivery, busy, &mut saved)?);
+                attempts.push(dispatch(
+                    start, message, recipient, delivery, busy, &mut saved,
+                )?);
             }
         }
         results.push(json!({"id": message.id, "attempts": attempts}));
@@ -133,7 +135,12 @@ pub fn deliver(
     Ok(results)
 }
 
-fn recover(start: &Path, message: &Message, saved: &mut Receipts, attempts: &mut [Value]) -> Result<()> {
+fn recover(
+    start: &Path,
+    message: &Message,
+    saved: &mut Receipts,
+    attempts: &mut [Value],
+) -> Result<()> {
     for receipt in attempts {
         if receipt["outcome"]["status"] != "uncertain" {
             continue;
@@ -141,7 +148,8 @@ fn recover(start: &Path, message: &Message, saved: &mut Receipts, attempts: &mut
         match recovery::check(start, message, receipt) {
             Recovery::Delivered => {
                 let agent = receipt["agent"].as_str().unwrap().to_owned();
-                receipt["outcome"] = json!({"status":"delivered","confirmed":true,"evidence":"session_record"});
+                receipt["outcome"] =
+                    json!({"status":"delivered","confirmed":true,"evidence":"session_record"});
                 saved.record(&message.id, &agent, receipt)?;
             }
             Recovery::Retry(recipient) => {
@@ -269,7 +277,11 @@ fn format_message(message: &Message) -> String {
         || message.from_machine.clone(),
         |agent| format!("{} / {agent}", message.from_machine),
     );
-    format!("来自 {sender} 的跨机器消息：\n{}\n{}", marker(message), message.body)
+    format!(
+        "来自 {sender} 的跨机器消息：\n{}\n{}",
+        marker(message),
+        message.body
+    )
 }
 
 fn tell_outcome(outcome: &TellOutcome, answer: &Value) -> Value {
