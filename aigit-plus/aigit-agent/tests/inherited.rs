@@ -309,6 +309,7 @@ fn mixed_errors_and_independent_scopes_remain_failed() {
     let result = s.result("a");
     assert_eq!(result["origin"]["commit"], s.broken, "{result}");
     assert_eq!(result["origin"]["all_errors"], false);
+    // Fast and full checks share the same repair note for a block and origin.
     let key = format!("aigit-test:@all:{}", s.broken);
     let responsible = s.scene.state("b");
     assert!(
