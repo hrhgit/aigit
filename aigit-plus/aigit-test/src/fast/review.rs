@@ -1,4 +1,6 @@
-//! Resolve a foreground compiler failure without changing the foreground result.
+//! Resolve a foreground check failure without changing the foreground result.
+mod junit;
+
 use super::{
     configured, environment, item_origin_path, load_origin, observe, observe_cached, save_origin,
 };
@@ -23,9 +25,23 @@ pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
     let config = Config::load(repo)?;
     if config.mode == Mode::Off
         || config.fingerprint != request.definition
-        || request.diagnostics.is_empty()
-        || !request.system.is_known()
+        || request.diagnostics.is_empty() == request.tests.is_empty()
     {
+        return Ok(Reply::default());
+    }
+    let Some(main) = repo.main_commit()? else {
+        return Ok(Reply::default());
+    };
+    if !exact_commit(repo, &request.base)?
+        || !exact_commit(repo, &request.version)?
+        || !repo.is_ancestor(&request.base, &main)?
+    {
+        return Ok(Reply::default());
+    }
+    if !request.tests.is_empty() {
+        return junit::review(repo, &config, request);
+    }
+    if !request.system.is_known() {
         return Ok(Reply::default());
     }
     let (_, fast_units) = configured(repo, config.clone())?;
@@ -46,16 +62,6 @@ pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
     let ordinary = ordinary
         .iter()
         .find(|u| u.key == unit.key && compiler_command(&u.cmd, shared) == unit.cmd);
-    let Some(main) = repo.main_commit()? else {
-        return Ok(Reply::default());
-    };
-    if !exact_commit(repo, &request.base)?
-        || !exact_commit(repo, &request.version)?
-        || !repo.is_ancestor(&request.base, &main)?
-    {
-        return Ok(Reply::default());
-    }
-
     let remote = |commit: &str| -> Result<Option<Check>> {
         let Some(configured) = ordinary else {
             return Ok(None);
@@ -114,7 +120,7 @@ pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
                     .iter()
                     .all(|d| check.diagnostics.contains(d)),
             }),
-            retry: None,
+            ..Reply::default()
         };
         let current = if main == request.base {
             Some(check.clone())

@@ -88,7 +88,10 @@ pub(in crate::core) fn on_check_start(
     let ver = dir.repo.version.clone().unwrap_or_default();
     if !ver.is_empty()
         && super::place::same_dir(&place.root, &place.cwd)
-        && let Some(start) = tool.command.as_deref().and_then(|c| report::start(&place.root, c, checks))
+        && let Some(start) = tool
+            .command
+            .as_deref()
+            .and_then(|c| report::start(&place.root, c, checks))
     {
         dir.landing.record_review_start(key.clone(), start);
     }

@@ -19,7 +19,20 @@ fn sample_request() -> Request {
         command_hash: "hash".into(),
         system,
         diagnostics: Vec::new(),
+        tests: Vec::new(),
     }
+}
+
+fn decide(
+    reply: &Reply,
+    dir: &Path,
+    current_change: Option<&str>,
+    origin_change: Option<&str>,
+) -> Decision {
+    super::decide(&sample_request(), reply, dir, current_change, |_| {
+        Ok(origin_change.map(str::to_owned))
+    })
+    .unwrap()
 }
 
 fn sample_origin(dir: Option<&str>, all_errors: bool) -> Origin {
@@ -55,6 +68,7 @@ fn decide_covers_all_release_and_block_rules() {
             &Reply {
                 origin: Some(sample_origin(Some("/tmp/wt-other"), false)),
                 retry: Some(sample_retry("pass")),
+                ..Reply::default()
             },
             self_dir,
             Some("c1"),
@@ -68,6 +82,7 @@ fn decide_covers_all_release_and_block_rules() {
             &Reply {
                 origin: Some(sample_origin(None, true)),
                 retry: None,
+                ..Reply::default()
             },
             self_dir,
             Some("c1"),
@@ -81,6 +96,7 @@ fn decide_covers_all_release_and_block_rules() {
             &Reply {
                 origin: Some(sample_origin(Some("/tmp/wt-self"), true)),
                 retry: Some(sample_retry("pass")),
+                ..Reply::default()
             },
             self_dir,
             Some("c1"),
@@ -94,6 +110,7 @@ fn decide_covers_all_release_and_block_rules() {
             &Reply {
                 origin: Some(sample_origin(None, true)),
                 retry: None,
+                ..Reply::default()
             },
             self_dir,
             Some("c1"),
@@ -106,6 +123,7 @@ fn decide_covers_all_release_and_block_rules() {
             &Reply {
                 origin: Some(sample_origin(None, true)),
                 retry: None,
+                ..Reply::default()
             },
             self_dir,
             Some("c1"),
@@ -119,6 +137,7 @@ fn decide_covers_all_release_and_block_rules() {
             &Reply {
                 origin: Some(sample_origin(Some("/tmp/wt-other"), true)),
                 retry: Some(sample_retry("pass")),
+                ..Reply::default()
             },
             self_dir,
             Some("c1"),
@@ -139,6 +158,7 @@ fn decide_covers_all_release_and_block_rules() {
                 &Reply {
                     origin: Some(sample_origin(Some("/tmp/wt-other"), true)),
                     retry: Some(sample_retry(state)),
+                    ..Reply::default()
                 },
                 self_dir,
                 Some("c1"),
@@ -159,6 +179,7 @@ fn render_gives_single_statement_per_decision() {
         &Reply {
             origin: Some(sample_origin(Some("/tmp/wt-other"), true)),
             retry: None,
+            ..Reply::default()
         },
         Decision::ReleaseUnverified,
     );
@@ -172,6 +193,7 @@ fn render_gives_single_statement_per_decision() {
         &Reply {
             origin: Some(sample_origin(Some("/tmp/wt-other"), true)),
             retry: Some(sample_retry("pass")),
+            ..Reply::default()
         },
         Decision::ReleaseVerified,
     );
@@ -184,6 +206,7 @@ fn render_gives_single_statement_per_decision() {
         &Reply {
             origin: Some(sample_origin(Some("/tmp/wt-other"), true)),
             retry: Some(sample_retry("fail")),
+            ..Reply::default()
         },
         Decision::KeepBlocked,
     );

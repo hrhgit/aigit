@@ -350,7 +350,7 @@ pub(super) fn clear_progress(dir: &mut DirState) {
     outcome::withdraw_landing_notes(dir);
 }
 
-fn insert_bounded(map: &mut BTreeMap<String, String>, key: String, val: String) {
+fn insert_bounded<T>(map: &mut BTreeMap<String, T>, key: String, val: T) {
     if !map.contains_key(&key)
         && map.len() >= MAX_CHECK_STARTS
         && let Some(first) = map.keys().next().cloned()

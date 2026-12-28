@@ -3,6 +3,7 @@
 use crate::core::check_cmd;
 use aigit_plugin_kit::diagnostics::{fingerprint, review::Test};
 use aigit_plugin_kit::git::config_regexp_in;
+use aigit_plugin_kit::glob;
 use aigit_plugin_kit::junit::{CaseStatus, find_reports, xml::parse_junit_xml};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,61 +30,92 @@ pub(super) fn start(root: &Path, command: &str, checks: &[String]) -> Option<Sta
         return None;
     }
     let fields = config_regexp_in(root, r"^aigit-test\.").ok()?;
-    let reports = if local {
-        fields.iter().any(|(key, value)| key.ends_with(".report") && !value.trim().is_empty())
-    } else {
-        simple_check && select(&fields, None, direct).is_some()
-    };
-    if !reports
-        && !(local || compiler)
-    {
+    let reports = (local || simple_check)
+        && fields
+            .iter()
+            .any(|(key, value)| key.ends_with(".report") && !value.trim().is_empty());
+    if !(reports || local || compiler) {
         return None;
     }
-    fields.iter().any(|(key, value)| {
-        (key.ends_with(".cmd") || key.ends_with(".fastcmd")) && !value.trim().is_empty()
-    }).then_some(())?;
+    fields
+        .iter()
+        .any(|(key, value)| {
+            (key.ends_with(".cmd") || key.ends_with(".fastcmd")) && !value.trim().is_empty()
+        })
+        .then_some(())?;
     Some(Start {
         definition: fingerprint(&fields).ok()?,
         report_since: reports.then(SystemTime::now),
     })
 }
 
-pub(super) fn select(
-    fields: &[(String, String)],
-    block: Option<&str>,
-    command: &str,
-) -> Option<(String, Vec<String>)> {
-    let commands: BTreeMap<_, _> = fields.iter().filter_map(|(key, value)| {
-        let stem = key.strip_suffix(".cmd")?;
-        (stem == "aigit-test" || stem.starts_with("aigit-test.block."))
-            .then_some((stem, value.trim()))
-    }).collect();
-    let mut eligible = commands.into_iter().filter_map(|(stem, cmd)| {
-        let key = stem.strip_prefix("aigit-test.block.")
-            .map_or_else(|| "@all".to_owned(), |name| format!("block:{name}"));
-        if command != cmd || block.is_some_and(|block| block != key) {
-            return None;
-        }
-        let report_key = format!("{stem}.report");
-        let reports: Vec<_> = fields.iter().filter(|(key, _)| key == &report_key)
-            .map(|(_, value)| value.trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .collect();
-        (!reports.is_empty()).then_some((key, reports))
-    });
-    let selected = eligible.next()?;
-    (selected.0 == "@all" || eligible.next().is_none()).then_some(selected)
+struct Unit<'a> {
+    key: String,
+    command: &'a str,
+    patterns: Vec<String>,
+}
+
+fn units<'a>(fields: &'a [(String, String)], block: Option<&str>) -> Vec<Unit<'a>> {
+    let commands: BTreeMap<_, _> = fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let stem = key.strip_suffix(".cmd")?;
+            (stem == "aigit-test" || stem.starts_with("aigit-test.block."))
+                .then_some((stem, value.trim()))
+        })
+        .collect();
+    commands
+        .into_iter()
+        .filter_map(|(stem, command)| {
+            let key = stem
+                .strip_prefix("aigit-test.block.")
+                .map_or_else(|| "@all".to_owned(), |name| format!("block:{name}"));
+            if block.is_some_and(|block| block != key) {
+                return None;
+            }
+            let report_key = format!("{stem}.report");
+            let patterns: Vec<_> = fields
+                .iter()
+                .filter(|(key, _)| key == &report_key)
+                .map(|(_, value)| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (!command.is_empty() && !patterns.is_empty()).then_some(Unit {
+                key,
+                command,
+                patterns,
+            })
+        })
+        .collect()
+}
+
+pub(super) struct Captured<'a> {
+    pub(super) block: String,
+    pub(super) configured_command: &'a str,
+    pub(super) tests: Vec<Test>,
 }
 
 /// Copy fresh XML into a bounded buffer. Only its failed cases need to be
 /// persisted for the worker, so replacing a report cannot change its input.
-pub(super) fn failures(root: &Path, patterns: &[String], since: SystemTime) -> Option<Vec<Test>> {
+pub(super) fn capture<'a>(
+    root: &Path,
+    fields: &'a [(String, String)],
+    block: Option<&str>,
+    command: &str,
+    since: SystemTime,
+) -> Option<Captured<'a>> {
     let root = root.canonicalize().ok()?;
+    let units = units(fields, block);
+    let patterns = units
+        .iter()
+        .flat_map(|unit| unit.patterns.iter().cloned())
+        .collect::<Vec<_>>();
+    let mut fresh = Vec::new();
     let mut tests = BTreeMap::new();
     let mut remaining = MAX_REPORT_BYTES;
-    for rel in find_reports(&root, patterns).ok()? {
-        let path = root.join(rel).canonicalize().ok()?;
+    for rel in find_reports(&root, &patterns).ok()? {
+        let path = root.join(&rel).canonicalize().ok()?;
         if !path.starts_with(&root) {
             return None;
         }
@@ -92,6 +124,7 @@ pub(super) fn failures(root: &Path, patterns: &[String], since: SystemTime) -> O
         if metadata.modified().ok()? <= since {
             continue;
         }
+        fresh.push(rel);
         if metadata.len() > remaining {
             return None;
         }
@@ -112,5 +145,32 @@ pub(super) fn failures(root: &Path, patterns: &[String], since: SystemTime) -> O
             }
         }
     }
-    (!tests.is_empty()).then(|| tests.into_values().collect())
+    if tests.is_empty() {
+        return None;
+    }
+    // A filtered foreground run can use the same report as the full command.
+    // Every report must belong to one unit before comparing any of its cases.
+    let precedence = |unit: &Unit<'_>| (unit.command != command, unit.key != "@all");
+    let covering: Vec<_> = units
+        .into_iter()
+        .filter(|unit| {
+            fresh
+                .iter()
+                .all(|path| glob::matches_any(&unit.patterns, path))
+        })
+        .collect();
+    let unit = covering.iter().min_by_key(|unit| precedence(unit))?;
+    if covering
+        .iter()
+        .filter(|other| precedence(other) == precedence(unit))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    Some(Captured {
+        block: unit.key.clone(),
+        configured_command: unit.command,
+        tests: tests.into_values().collect(),
+    })
 }

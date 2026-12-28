@@ -412,6 +412,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn equal_display_names_do_not_merge_distinct_identities() {
+        let cases = parse_junit_xml(
+            r#"<testsuite>
+            <testcase classname="a::b" name="c"><failure/></testcase>
+            <testcase classname="a" name="b::c"/>
+        </testsuite>"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cases,
+            vec![
+                TestCase::new("a", "b::c", CaseStatus::Pass, None),
+                TestCase::new("a::b", "c", CaseStatus::Fail, None),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_pass_fail_error_skipped_and_files() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <testsuites>

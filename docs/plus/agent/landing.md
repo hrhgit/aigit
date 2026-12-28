@@ -87,15 +87,17 @@
 
 - `cargo test -p a` 失败后，`cargo test -p b` 成功只证明 b 通过。简单的 `-p`、`--package` 和 `--package=` 按包分别记录。`cargo test --workspace` 可覆盖同种裸命令和简单包检查，`check`、`build`、`clippy` 同理。裸命令可能只覆盖默认成员。带筛选、特性、工作目录、环境赋值、包装命令等上下文时要求范围指纹一致。`pytest -q`、`pytest --quiet` 视为普通 `pytest`。
 - `aigit test exec -- …` 按里层能识别的检查判定。`aigit test local` 要核对[工作目录回执](../test-local.md)，逐块处理，同次运行中通过的块也能解除本块的失败。预览、未执行、结果重叠或过期均无法证明成功。
-- 主动编译失败后，后台按原基线和同一检查范围核对[本机与远程诊断](../test-fast.md)。版本、改动或配置已变时不改动状态；否则按单一判定决定是否放开该范围（放开只从 `check_failed` 和 `review` 移出该范围并撤掉对应提示，不设 `checked_version`，不影响其他范围）：
+- 主动检查失败后，后台按原基线和同一检查范围核对。编译错误用[本机与远程诊断](../test-fast.md)。测试失败用 `aigit-test.report` 或测试块的 `report`，支持从工作目录根目录直接运行检查、使用 `aigit test exec` 或只运行一个块的 `aigit test local`。hook 只取检查开始后新写的 JUnit 报告（合计最多 5 MB），把失败用例的 `class`、`name` 和可用的 `file` 保存给后台。报告缺失、无失败、无法归到一次检查和同一个测试块，或同时有多个检查可能写报告时，沿用原来的失败结论。
+- `aigit-test` 按 `class` 与 `name` 各自核对主干 `failures` 中状态为 `failing`、来源提交在原基线里的记录。缺少归因时，配置了 `rerun` 才在独立目录补跑并逐条找来源，每次最多补查 10 条，已查结果可复用。`flaky` 的用例继续挡住。见[逐条归因与重跑](../test-failures.md)。
+- 后台用同一规则决定是否放开该范围。版本、改动或配置变了就保留原状态，测试对照结果还要核对所用的主干。放开时从 `check_failed` 和 `review` 移出该范围并撤掉对应提示，`checked_version` 仍由主动检查写入，其他范围按各自的检查结果处理。
 
   | 对照结果 | 处理 |
   | --- | --- |
-  | `origin` 为空或 `origin.all_errors` 为假 | 继续挡住 |
-  | 来源是本目录（`origin.commit` 的 `Aigit-Change` 是当前改动，或 `origin.dir` 是本目录） | 继续挡住 |
-  | 有 `retry` 且 `state == "pass"` | 放开，算验证过 |
-  | 有 `retry` 且为其他状态（`fail`、`timeout`、`conflict` 等） | 继续挡住 |
-  | 无 `retry`（主干仍坏，来源为他人，含 `origin.dir` 为空） | 放开，记入 `landing.unverified` |
+  | 有错误对不上，或任一来源是当前改动或本目录 | 继续挡住 |
+  | 每项都来自他人，主干仍有这些失败 | 放开，仍坏的范围记入 `landing.unverified` |
+  | 主干已修复其中的失败 | 把原版本合到最新主干，编译重跑原命令，测试只重跑已修好的用例 |
+  | 补测全通过 | 放开，仍被其他主干失败挡住的范围继续标“没验证” |
+  | 需要的补测缺失或有一项未通过 | 继续挡住 |
 
 - 记入 `landing.unverified` 的范围再改出新版本后仍保留，直到该范围主动检查通过、改动落地成功或改动关闭时清掉。请求落地时标题不变，标题后空一行写 `没验证：<范围>（主干 <短号> 的错挡住）`（多项用顿号隔开）；`aigit agent status` 在目录状态里列出 `unverified`。
 - 放开最后一个失败范围且当前版本正是此前因 `CheckFailed` 跳过的 `skipped_version` 时，后台在同一把目录锁里按 `Ask::Timing` 补请求一次落地；遇到开着的任务或外部占位返回 `Held`，等下一次时机。

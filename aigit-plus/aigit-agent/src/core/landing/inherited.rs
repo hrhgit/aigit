@@ -41,10 +41,22 @@ fn decide(
         let Some(origin) = reply.origin.as_ref().filter(|origin| origin.all_errors) else {
             return Ok(Decision::KeepBlocked);
         };
-        (vec![(&origin.commit, &origin.dir)], reply.retry.is_some(), reply.retry.is_none())
+        (
+            vec![(&origin.commit, &origin.dir)],
+            reply.retry.is_some(),
+            reply.retry.is_none(),
+        )
     } else {
-        let expected: BTreeSet<_> = request.tests.iter().map(|test| (&test.class, &test.name)).collect();
-        let matched: BTreeSet<_> = reply.tests.iter().map(|m| (&m.test.class, &m.test.name)).collect();
+        let expected: BTreeSet<_> = request
+            .tests
+            .iter()
+            .map(|test| (&test.class, &test.name))
+            .collect();
+        let matched: BTreeSet<_> = reply
+            .tests
+            .iter()
+            .map(|m| (&m.test.class, &m.test.name))
+            .collect();
         if reply.main.is_none() || expected != matched || matched.len() != reply.tests.len() {
             return Ok(Decision::KeepBlocked);
         }
@@ -54,15 +66,21 @@ fn decide(
             reply.tests.iter().any(|m| !m.fixed),
         )
     };
-    if needs_retry && !reply.retry.as_ref().is_some_and(|retry| {
-        retry.state == "pass" && retry.version == request.version
-            && reply.main.as_ref().is_none_or(|main| *main == retry.main)
-    }) {
+    if needs_retry
+        && !reply.retry.as_ref().is_some_and(|retry| {
+            retry.state == "pass"
+                && retry.version == request.version
+                && reply.main.as_ref().is_none_or(|main| *main == retry.main)
+        })
+    {
         return Ok(Decision::KeepBlocked);
     }
     let mut checked = BTreeSet::new();
     for (commit, origin_dir) in sources {
-        if origin_dir.as_deref().is_some_and(|origin| same_dir(Path::new(origin), dir)) {
+        if origin_dir
+            .as_deref()
+            .is_some_and(|origin| same_dir(Path::new(origin), dir))
+        {
             return Ok(Decision::KeepBlocked);
         }
         if checked.insert(commit)
@@ -72,7 +90,11 @@ fn decide(
             return Ok(Decision::KeepBlocked);
         }
     }
-    Ok(if still_failing { Decision::ReleaseUnverified } else { Decision::ReleaseVerified })
+    Ok(if still_failing {
+        Decision::ReleaseUnverified
+    } else {
+        Decision::ReleaseVerified
+    })
 }
 
 fn origin_commit_change(place: &Place, commit: &str) -> Result<Option<String>, String> {
@@ -93,8 +115,16 @@ pub(super) struct Failure {
 
 pub(super) fn direct_command(command: &str) -> &str {
     let command = command.trim();
-    ["aigit test exec -- ", "aigit test exec --json -- ", "aigit-test exec -- ", "aigit-test exec --json -- "]
-        .iter().find_map(|prefix| command.strip_prefix(prefix)).unwrap_or(command).trim_start()
+    [
+        "aigit test exec -- ",
+        "aigit test exec --json -- ",
+        "aigit-test exec -- ",
+        "aigit-test exec --json -- ",
+    ]
+    .iter()
+    .find_map(|prefix| command.strip_prefix(prefix))
+    .unwrap_or(command)
+    .trim_start()
 }
 
 impl Failure {
@@ -108,28 +138,30 @@ impl Failure {
         if !same_dir(&call.place.cwd, &call.place.root) {
             return None;
         }
-        let fields = aigit_plugin_kit::git::config_regexp_in(&call.place.root, r"^aigit-test\.").ok()?;
+        let fields =
+            aigit_plugin_kit::git::config_regexp_in(&call.place.root, r"^aigit-test\.").ok()?;
         if aigit_plugin_kit::diagnostics::fingerprint(&fields).ok()? != start.definition {
             return None;
         }
         let command = tool.command.as_deref()?;
-        let (mut block, command, local_build) = if crate::core::check_cmd::is_local(command) {
+        let (block, command, local_build) = if crate::core::check_cmd::is_local(command) {
             let unit = local?;
             let block = format!("block:{}", unit.block);
             (Some(block), unit.cmd.as_str(), unit.system.clone())
         } else {
             (None, direct_command(command), None)
         };
-        let tests = if call.diagnostics.is_empty() {
+        let (block, configured_command, tests) = if call.diagnostics.is_empty() {
             let since = start.report_since?;
-            let (key, reports) = report::select(&fields, block.as_deref(), command)?;
-            block = Some(key);
-            report::failures(&call.place.root, &reports, since)?
+            crate::core::check_cmd::simple_words(command)?;
+            let report =
+                report::capture(&call.place.root, &fields, block.as_deref(), command, since)?;
+            (Some(report.block), report.configured_command, report.tests)
         } else {
             if block.is_some() && local_build.is_none() {
                 return None;
             }
-            Vec::new()
+            (block, command, Vec::new())
         };
         let build = local_build.unwrap_or_else(|| system(&call.place.root, &[], command));
         if tests.is_empty() && !build.is_known() {
@@ -141,7 +173,7 @@ impl Failure {
                 base: snap.version_base.clone()?,
                 definition: start.definition,
                 block,
-                command_hash: aigit_plugin_kit::hash::sha256_hex(command.as_bytes()),
+                command_hash: aigit_plugin_kit::hash::sha256_hex(configured_command.as_bytes()),
                 system: build,
                 diagnostics: call.diagnostics.to_vec(),
                 tests,
@@ -157,9 +189,10 @@ impl Failure {
 
     fn pending_request(&self, main: Option<&str>) -> Option<&Request> {
         self.request.as_ref().filter(|request| {
-            self.result.retry.as_ref().is_none_or(|retry| {
-                !request.tests.is_empty() && main != Some(&retry.main)
-            })
+            self.result
+                .retry
+                .as_ref()
+                .is_none_or(|retry| !request.tests.is_empty() && main != Some(&retry.main))
         })
     }
 }
@@ -286,7 +319,10 @@ fn review_directory(data: &Path, observed: &DirState) -> Result<(), String> {
         let Some(mut after) = current_version(&place, &client, observed, request) else {
             continue;
         };
-        let reviewed_main = reply.main.as_ref().or_else(|| reply.retry.as_ref().map(|r| &r.main));
+        let reviewed_main = reply
+            .main
+            .as_ref()
+            .or_else(|| reply.retry.as_ref().map(|r| &r.main));
         if before.version != after.version
             || definition(&place.root).ok().as_ref() != Some(&request.definition)
             || reviewed_main.is_some_and(|main| Some(main) != after.main.as_ref())
@@ -340,7 +376,9 @@ fn apply_review(
             super::state::release_check_scope(&mut locked.state, scope, None);
         }
         Decision::ReleaseUnverified => {
-            let commit = reply.main.as_ref()
+            let commit = reply
+                .main
+                .as_ref()
                 .or_else(|| reply.origin.as_ref().map(|origin| &origin.commit))
                 .expect("origin was checked")
                 .clone();
@@ -391,10 +429,21 @@ pub(super) fn review_key(scope: &str) -> String {
 fn render(scope: &str, request: &Request, reply: &Reply, decision: Decision) -> String {
     let version = short_id(&request.version);
     let mut text = if let Some(origin) = &reply.origin {
-        let owner = origin.dir.as_deref().map(|dir| format!("，负责目录 {dir}")).unwrap_or_default();
-        format!("版本 {version} 的 {scope} 检查发现主干已有相同编译错误，最早确认于 {}{owner}。", short_id(&origin.commit))
+        let owner = origin
+            .dir
+            .as_deref()
+            .map(|dir| format!("，负责目录 {dir}"))
+            .unwrap_or_default();
+        format!(
+            "版本 {version} 的 {scope} 检查发现主干已有相同编译错误，最早确认于 {}{owner}。",
+            short_id(&origin.commit)
+        )
     } else {
-        format!("版本 {version} 的 {scope} 检查有 {} 项测试失败与主干对上，共 {} 项。", reply.tests.len(), request.tests.len())
+        format!(
+            "版本 {version} 的 {scope} 检查有 {} 项测试失败与主干对上，共 {} 项。",
+            reply.tests.len(),
+            request.tests.len()
+        )
     };
     match decision {
         Decision::ReleaseUnverified => {
@@ -405,7 +454,11 @@ fn render(scope: &str, request: &Request, reply: &Reply, decision: Decision) -> 
             text.push_str(&texts::review_released_verified(short_id(&retry.main)));
         }
         Decision::KeepBlocked => {
-            if reply.origin.as_ref().is_some_and(|origin| !origin.all_errors) {
+            if reply
+                .origin
+                .as_ref()
+                .is_some_and(|origin| !origin.all_errors)
+            {
                 text.push_str("还有错误未能归到这个主干故障，本次失败继续保留。");
             }
             if let Some(result) = &reply.retry {

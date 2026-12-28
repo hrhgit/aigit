@@ -12,8 +12,8 @@ pub use probe::{
     BisectOpts, BisectResult, DEFAULT_WALK_LIMIT, ItemProbe, MAX_ITEMS_PER_ROUND, ProbeOutcome,
     UnitProbe,
 };
-pub(crate) use rerun_eval::compiler_command;
 pub use rerun_eval::{CACHE_VERSION, merge_detached};
+pub(crate) use rerun_eval::{compiler_command, outcome_label};
 
 use crate::Result;
 use crate::config::TestUnit;
