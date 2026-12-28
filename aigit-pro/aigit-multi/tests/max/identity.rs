@@ -31,7 +31,18 @@ fn native_sender_is_saved_and_received_with_a_reply_address() {
     let codex_home = sender.inner.root.join("codex");
     fs::create_dir(&codex_home).unwrap();
     let send = |extra: &[&str], env: &[(&str, &str)]| {
-        let args = [&["message", "send", &recipient, "check"][..], extra].concat();
+        let args = [
+            &[
+                "message",
+                "send",
+                &recipient,
+                "check",
+                "--to-agent",
+                "codex",
+            ][..],
+            extra,
+        ]
+        .concat();
         let env = [
             &[
                 ("AIGIT_NO_RUNNER", "1"),
@@ -47,6 +58,8 @@ fn native_sender_is_saved_and_received_with_a_reply_address() {
     let id = sent["id"].as_str().unwrap();
     assert_eq!(sent["from_agent"], native_address);
     assert_eq!(sent["from_machine"], sender_id);
+    assert_eq!(sent["to_agent"], "codex");
+    assert_eq!(sent["to_session"], "@new:v1");
     let saved: Value =
         serde_json::from_slice(&fs::read(sender.data_dir().join("message/state.json")).unwrap())
             .unwrap();

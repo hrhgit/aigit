@@ -78,7 +78,7 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 刷新会话名单时一并上报最近 7 天、最多 500 条[请求记录](../plus/agent/turns.md)，只含宿主、会话号、起止时间和状态。原话和回复留在本机，标题随已有的会话名单走。读取请求失败时沿用上次上报的数据，内容相同则保留原上报时间。`aigit message turns [--json]` 只读本机已保存的各机器概况，尚未上报的机器在 JSON 中以 `turns: null` 和 `turns_at: null` 表示。
 
-发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。发件身份依次取 `--from-agent`、非空的 `AIGIT_AGENT`、[当前会话](../plus/agent/identity.md)。Codex 会话里直接运行 `aigit message send <机器> <正文>` 就会附带当前会话号。普通终端、身份未能确定或显式传入 `--from-agent ""` 时只记录发件机器。收到的消息带有 `from_machine` 和可选的 `from_agent`，有会话地址时可用 `aigit message send <from_machine> <正文> --to-agent <from_agent>` 回复。
+发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。发件身份依次取 `--from-agent`、非空的 `AIGIT_AGENT`、[当前会话](../plus/agent/identity.md)。Codex 会话里直接运行 `aigit message send <机器> <正文> --to-agent codex` 就会附带当前会话号。普通终端、身份未能确定或显式传入 `--from-agent ""` 时只记录发件机器。收到的消息带有 `from_machine` 和可选的 `from_agent`，有会话地址时可用 `aigit message send <from_machine> <正文> --to-agent <from_agent>` 回复。
 
 | 给机器发消息时的收件参数 | 如何处理 |
 | --- | --- |
