@@ -4,6 +4,7 @@
 use crate::junit::TestCase;
 use crate::records::{Attempt, Invocation};
 use crate::{Error, Result, owned, platform};
+use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -228,11 +229,9 @@ pub fn execute_command(
 
 fn read_tail(mut file: File) -> String {
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(TAIL_READ_BYTES);
     // try_clone shares the writer's file offset even for a short test log.
-    if file
-        .seek(SeekFrom::Start(len.saturating_sub(TAIL_READ_BYTES)))
-        .is_err()
-    {
+    if file.seek(SeekFrom::Start(start)).is_err() {
         return String::new();
     }
     let mut buf = Vec::new();
@@ -240,8 +239,15 @@ fn read_tail(mut file: File) -> String {
         return String::new();
     }
     let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text.lines().collect();
-    let joined = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    let mut shown = Vec::new();
+    // Reading from the middle leaves half a line in front.
+    for line in text.lines().skip(usize::from(start > 0)) {
+        match cargo_message(line) {
+            Some(rendered) => shown.extend(rendered.lines().map(str::to_owned)),
+            None => shown.push(line.to_owned()),
+        }
+    }
+    let joined = shown[shown.len().saturating_sub(TAIL_LINES)..].join("\n");
     let skip = joined.chars().count().saturating_sub(TAIL_MAX_CHARS);
     joined
         .chars()
@@ -249,4 +255,57 @@ fn read_tail(mut file: File) -> String {
         .collect::<String>()
         .trim_end()
         .to_string()
+}
+
+/// People and agents read the tail, so a Cargo JSON line is replaced by the
+/// compiler's own text for an error and by nothing for any other record.
+/// `None` means the line is ordinary output.
+fn cargo_message(line: &str) -> Option<String> {
+    let item: Value = serde_json::from_str(line).ok()?;
+    item["reason"].as_str()?;
+    let body = &item["message"];
+    Some(match body["level"].as_str() {
+        Some("error") => body["rendered"].as_str().unwrap_or_default().to_owned(),
+        _ => String::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tail(text: &str) -> String {
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        read_tail(file)
+    }
+
+    #[test]
+    fn cargo_json_is_shown_as_the_compiler_text() {
+        let error = json!({"reason":"compiler-message","message":{
+            "level":"error","rendered":"error[E0425]: cannot find value\n --> a.rs:1\n",
+            "code":{"code":"E0425","explanation":"Erroneous code examples"}}});
+        let warning = json!({"reason":"compiler-message","message":{
+            "level":"warning","rendered":"warning: unused\n"}});
+        let log = format!(
+            "    Checking a\n{}\n{warning}\n{error}\nerror: could not compile `a`\n{}\n",
+            json!({"reason":"compiler-artifact","target":{"name":"c"}}),
+            json!({"reason":"build-finished","success":false}),
+        );
+        assert_eq!(
+            tail(&log),
+            "    Checking a\nerror[E0425]: cannot find value\n --> a.rs:1\nerror: could not compile `a`"
+        );
+    }
+
+    #[test]
+    fn other_output_is_kept_and_half_a_line_is_dropped() {
+        assert_eq!(
+            tail("{\"level\":\"error\"}\n{ x\n"),
+            "{\"level\":\"error\"}\n{ x"
+        );
+        let long = format!("{{\"reason\":\"{}\"}}\nlast\n", "x".repeat(70_000));
+        assert_eq!(tail(&long), "last");
+    }
 }

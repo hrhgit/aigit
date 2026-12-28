@@ -83,7 +83,7 @@ fn calls_v1_subscribers_on_changed_failure_facts() {
     lab.install_mock_agent();
     let runs = lab.root.join("subscriber.log");
     lab.write_exec(
-        &lab.root.join("bin").join("aigit-subscriber"),
+        lab.root.join("bin").join("aigit-subscriber"),
         &format!("#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = failures-changed ] || exit 1\necho changed >> '{}'\n", runs.display()),
     );
     lab.config("aigit-test.changed.subscriber", "v1");
