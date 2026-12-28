@@ -63,7 +63,7 @@ fn path_without_aigit(root: &Path) -> PathBuf {
 
 #[cfg(unix)]
 #[test]
-fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
+fn daemon_hands_off_to_new_binary_without_an_event() {
     let cluster = Cluster::new("upgrade-self-exit", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
@@ -102,8 +102,13 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
     // 模拟 install.sh 原子切换 current -> 0.2.0（保留 0.1.0 原封不动）。
     atomic_symlink("0.2.0", &cur_link);
 
-    wait_until("v1 daemon exits within one round", WAIT_LIMIT, || {
-        a.status_json()["running"] == false && !platform::is_process_alive(pid1)
+    wait_until("v2 daemon running without another event", WAIT_LIMIT, || {
+        a.status_json()["running"] == true
+            && a.daemon_pid() == Some(pid1)
+            && fs::read_to_string(a.data_dir().join("multi/daemon.log"))
+                .is_ok_and(|log| log.contains("程序文件已更新"))
+            && (!cfg!(target_os = "linux")
+                || fs::canonicalize(format!("/proc/{pid1}/exe")).ok() == fs::canonicalize(&v2_bin).ok())
     });
     let log = fs::read_to_string(a.data_dir().join("multi").join("daemon.log")).unwrap_or_default();
     assert!(
@@ -111,7 +116,7 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
         "daemon.log 应记录程序更新退出：{log}"
     );
 
-    // 下一次事件照现有规则重新拉起新程序（0.2.0）。
+    // 新程序也能处理随后的落地。
     a.write(&wa, "v2.txt", "after upgrade\n");
     let pub2 = a.publish_live(&wa);
     let cid = pub2["status"]["change"]["id"].as_str().unwrap().to_string();
@@ -124,13 +129,13 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
 
     wait_until("v2 daemon running and synced", WAIT_LIMIT, || {
         a.status_json()["running"] == true
-            && a.daemon_pid().is_some_and(|p| p != pid1)
+            && a.daemon_pid() == Some(pid1)
             && cluster
                 .remote_refs()
                 .contains_key(&format!("refs/aigit/v/{cid}/{ver}"))
     });
     let pid2 = a.daemon_pid().unwrap();
-    assert_ne!(pid2, pid1);
+    assert_eq!(pid2, pid1);
     #[cfg(target_os = "linux")]
     {
         let exe2 = fs::read_link(format!("/proc/{pid2}/exe")).unwrap();
@@ -145,7 +150,7 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
 
 #[cfg(unix)]
 #[test]
-fn daemon_does_not_exit_when_binary_is_unreadable_then_exits_when_replaced() {
+fn daemon_ignores_unreadable_binary_then_hands_off_when_replaced() {
     let cluster = Cluster::new("upgrade-unreadable", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
@@ -188,9 +193,15 @@ fn daemon_does_not_exit_when_binary_is_unreadable_then_exits_when_replaced() {
     assert_eq!(a.status_json()["running"], true);
     assert_eq!(a.daemon_pid(), Some(pid));
 
-    // 放回一份内容不同的新程序：常驻在一轮内正常退出。
+    // 放回一份内容不同的新程序：原进程交接后继续同步。
     copy_with_marker(Path::new(MULTI), &bin_path, Some("\n#replacement\n"));
-    let out = daemon.wait_output("daemon exits after replacement", WAIT_LIMIT);
+    wait_until("daemon hands off", WAIT_LIMIT, || {
+        fs::read_to_string(a.data_dir().join("multi/daemon.log"))
+            .is_ok_and(|log| log.contains("程序文件已更新"))
+            && a.daemon_pid() == Some(pid)
+    });
+    a.stop_sync();
+    let out = daemon.wait_output("daemon stops when paused", WAIT_LIMIT);
     assert!(
         out.status.success(),
         "daemon failed: {}",
