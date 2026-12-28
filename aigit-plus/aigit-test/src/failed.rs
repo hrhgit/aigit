@@ -51,7 +51,7 @@ pub(crate) fn eval_failed_unit(
         return eval_timeout(ctx, base, rec, prev_state, cached, report_error, outcome);
     }
 
-    let existing_rows = load_reusable_rows(ctx, &unit.key, &base.main, same_definition)?;
+    let existing_rows = load_reusable_rows(ctx, &unit.key, &base.main)?;
     let items = extract_items(&outcome);
     let block_tested = same_definition
         .then_some(prev_tested.as_deref())
@@ -85,7 +85,9 @@ pub(crate) fn eval_failed_unit(
             continue;
         }
 
-        let item_good = old.and_then(|r| r.last_good_commit.as_deref());
+        let item_good = same_definition
+            .then(|| old.and_then(|r| r.last_good_commit.as_deref()))
+            .flatten();
         let hint = item_good.or(block_tested).or(block_passed);
         let hint_confirmed_good = item_good.is_some() || (hint.is_some() && hint == block_passed);
 
@@ -398,12 +400,8 @@ fn load_reusable_rows(
     ctx: &EvalCtx<'_>,
     block_key: &str,
     main: &str,
-    same_definition: bool,
 ) -> Result<BTreeMap<String, FailureRow>> {
     let mut map: BTreeMap<String, FailureRow> = BTreeMap::new();
-    if !same_definition {
-        return Ok(map);
-    }
     for row in ctx.db.list_block_failures(block_key)? {
         let valid_ancestry = match row.culprit_commit.as_deref() {
             Some(c) => ctx.repo.is_ancestor(c, main).unwrap_or(false),
