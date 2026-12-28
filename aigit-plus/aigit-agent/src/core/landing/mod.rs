@@ -10,6 +10,7 @@ mod decide;
 mod inherited;
 mod local;
 mod outcome;
+mod report;
 mod request;
 mod state;
 mod triggers;
@@ -45,7 +46,7 @@ pub(in crate::core) fn on_session_reset(dir: &mut DirState) {
 pub(in crate::core) fn on_change_closed(dir: &mut DirState) {
     state::clear_progress(dir);
     dir.landing.check_starts.clear();
-    dir.landing.check_definitions.clear();
+    dir.landing.review_starts.clear();
     dir.landing.local_starts.clear();
     dir.landing.reported_env_entry = None;
     outcome::withdraw_queue_alarms(dir);
@@ -54,7 +55,7 @@ pub(in crate::core) fn on_change_closed(dir: &mut DirState) {
 /// Clear in-flight check-start snapshots once a lead turn ends confirmed idle.
 pub(in crate::core) fn on_confirmed_idle(dir: &mut DirState) {
     dir.landing.check_starts.clear();
-    dir.landing.check_definitions.clear();
+    dir.landing.review_starts.clear();
     dir.landing.local_starts.clear();
 }
 
@@ -80,16 +81,16 @@ pub(in crate::core) fn on_check_start(
     agent: &str,
     tool: &crate::contract::Tool,
     place: &super::place::Place,
+    checks: &[String],
 ) {
     let key = hold::tool_key(agent, tool.id.as_deref());
     local::start(&mut dir.landing, place, tool, &key);
     let ver = dir.repo.version.clone().unwrap_or_default();
     if !ver.is_empty()
-        && tool.command.as_deref().is_some_and(inherited::may_compare)
         && super::place::same_dir(&place.root, &place.cwd)
-        && let Some(definition) = inherited::configured_definition(&place.root)
+        && let Some(start) = tool.command.as_deref().and_then(|c| report::start(&place.root, c, checks))
     {
-        dir.landing.record_check_definition(key.clone(), definition);
+        dir.landing.record_review_start(key.clone(), start);
     }
     dir.landing.record_check_start(key, ver);
 }

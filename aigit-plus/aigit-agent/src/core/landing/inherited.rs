@@ -1,8 +1,9 @@
-//! Review the original compiler failure after the foreground command returns.
-//! Releases a failed check scope when every error is confirmed to come from
+//! Review the original check failure after the foreground command returns.
+//! Releases a failed check scope when every failure is confirmed to come from
 //! another directory's main failure, without granting active check credit.
 use super::decide::{self, Ask};
 use super::local;
+use super::report;
 use crate::contract::Tool;
 use crate::core::delivery::note::{CORE, Note, RecipientSpec, recipient_of};
 use crate::core::hook::Call;
@@ -19,6 +20,7 @@ use aigit_plugin_kit::diagnostics::{
 use aigit_plugin_kit::{aigit, fsutil, platform, short_id};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,32 +31,48 @@ enum Decision {
 }
 
 fn decide(
+    request: &Request,
     reply: &Reply,
     dir: &Path,
     current_change: Option<&str>,
-    origin_change: Option<&str>,
-) -> Decision {
-    let Some(origin) = reply.origin.as_ref() else {
-        return Decision::KeepBlocked;
+    mut origin_change: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Decision, String> {
+    let (sources, needs_retry, still_failing) = if request.tests.is_empty() {
+        let Some(origin) = reply.origin.as_ref().filter(|origin| origin.all_errors) else {
+            return Ok(Decision::KeepBlocked);
+        };
+        (vec![(&origin.commit, &origin.dir)], reply.retry.is_some(), reply.retry.is_none())
+    } else {
+        let expected: BTreeSet<_> = request.tests.iter().map(|test| (&test.class, &test.name)).collect();
+        let matched: BTreeSet<_> = reply.tests.iter().map(|m| (&m.test.class, &m.test.name)).collect();
+        if reply.main.is_none() || expected != matched || matched.len() != reply.tests.len() {
+            return Ok(Decision::KeepBlocked);
+        }
+        (
+            reply.tests.iter().map(|m| (&m.commit, &m.dir)).collect(),
+            reply.tests.iter().any(|m| m.fixed),
+            reply.tests.iter().any(|m| !m.fixed),
+        )
     };
-    if !origin.all_errors {
-        return Decision::KeepBlocked;
+    if needs_retry && !reply.retry.as_ref().is_some_and(|retry| {
+        retry.state == "pass" && retry.version == request.version
+            && reply.main.as_ref().is_none_or(|main| *main == retry.main)
+    }) {
+        return Ok(Decision::KeepBlocked);
     }
-    let own_change = current_change
-        .zip(origin_change)
-        .is_some_and(|(cur, orig)| cur == orig);
-    let own_dir = origin
-        .dir
-        .as_deref()
-        .is_some_and(|origin_dir| same_dir(Path::new(origin_dir), dir));
-    if own_change || own_dir {
-        return Decision::KeepBlocked;
+    let mut checked = BTreeSet::new();
+    for (commit, origin_dir) in sources {
+        if origin_dir.as_deref().is_some_and(|origin| same_dir(Path::new(origin), dir)) {
+            return Ok(Decision::KeepBlocked);
+        }
+        if checked.insert(commit)
+            && let Some(change) = origin_change(commit)?
+            && current_change == Some(&change)
+        {
+            return Ok(Decision::KeepBlocked);
+        }
     }
-    match reply.retry.as_ref() {
-        Some(retry) if retry.state == "pass" => Decision::ReleaseVerified,
-        Some(_) => Decision::KeepBlocked,
-        None => Decision::ReleaseUnverified,
-    }
+    Ok(if still_failing { Decision::ReleaseUnverified } else { Decision::ReleaseVerified })
 }
 
 fn origin_commit_change(place: &Place, commit: &str) -> Result<Option<String>, String> {
@@ -73,27 +91,10 @@ pub(super) struct Failure {
     result: Reply,
 }
 
-pub(super) fn configured_definition(root: &Path) -> Option<String> {
-    let fields = aigit_plugin_kit::git::config_regexp_in(root, r"^aigit-test\.").ok()?;
-    fields
-        .iter()
-        .any(|(key, value)| {
-            (key.ends_with(".cmd") || key.ends_with(".fastcmd")) && !value.trim().is_empty()
-        })
-        .then(|| aigit_plugin_kit::diagnostics::fingerprint(&fields).ok())
-        .flatten()
-}
-
-pub(super) fn may_compare(command: &str) -> bool {
-    direct_command(command).starts_with("cargo ") && command.contains("--message-format")
-        || crate::core::check_cmd::is_local(command)
-}
-
 pub(super) fn direct_command(command: &str) -> &str {
     let command = command.trim();
-    command
-        .strip_prefix("aigit test exec -- ")
-        .unwrap_or(command)
+    ["aigit test exec -- ", "aigit test exec --json -- ", "aigit-test exec -- ", "aigit-test exec --json -- "]
+        .iter().find_map(|prefix| command.strip_prefix(prefix)).unwrap_or(command).trim_start()
 }
 
 impl Failure {
@@ -102,35 +103,48 @@ impl Failure {
         tool: &Tool,
         snap: &Snapshot,
         local: Option<&local::Unit>,
-        before_definition: String,
+        start: report::Start,
     ) -> Option<Self> {
-        if call.diagnostics.is_empty()
-            || !same_dir(&call.place.cwd, &call.place.root)
-            || definition(&call.place.root).ok()? != before_definition
-        {
+        if !same_dir(&call.place.cwd, &call.place.root) {
+            return None;
+        }
+        let fields = aigit_plugin_kit::git::config_regexp_in(&call.place.root, r"^aigit-test\.").ok()?;
+        if aigit_plugin_kit::diagnostics::fingerprint(&fields).ok()? != start.definition {
             return None;
         }
         let command = tool.command.as_deref()?;
-        let (block, command, build) = if crate::core::check_cmd::is_local(command) {
+        let (mut block, command, local_build) = if crate::core::check_cmd::is_local(command) {
             let unit = local?;
             let block = format!("block:{}", unit.block);
-            (Some(block), unit.cmd.as_str(), unit.system.clone()?)
+            (Some(block), unit.cmd.as_str(), unit.system.clone())
         } else {
-            let command = direct_command(command);
-            (None, command, system(&call.place.root, &[], command))
+            (None, direct_command(command), None)
         };
-        if !build.is_known() {
+        let tests = if call.diagnostics.is_empty() {
+            let since = start.report_since?;
+            let (key, reports) = report::select(&fields, block.as_deref(), command)?;
+            block = Some(key);
+            report::failures(&call.place.root, &reports, since)?
+        } else {
+            if block.is_some() && local_build.is_none() {
+                return None;
+            }
+            Vec::new()
+        };
+        let build = local_build.unwrap_or_else(|| system(&call.place.root, &[], command));
+        if tests.is_empty() && !build.is_known() {
             return None;
         }
         Some(Self {
             request: Some(Request {
                 version: snap.version.clone()?,
                 base: snap.version_base.clone()?,
-                definition: before_definition,
+                definition: start.definition,
                 block,
                 command_hash: aigit_plugin_kit::hash::sha256_hex(command.as_bytes()),
                 system: build,
                 diagnostics: call.diagnostics.to_vec(),
+                tests,
             }),
             recipient: recipient_of(call.event).into(),
             result: Reply::default(),
@@ -139,6 +153,14 @@ impl Failure {
 
     pub(super) fn same_check(&self, other: &Self) -> bool {
         self.request == other.request
+    }
+
+    fn pending_request(&self, main: Option<&str>) -> Option<&Request> {
+        self.request.as_ref().filter(|request| {
+            self.result.retry.as_ref().is_none_or(|retry| {
+                !request.tests.is_empty() && main != Some(&retry.main)
+            })
+        })
     }
 }
 
@@ -172,9 +194,10 @@ pub(in crate::core) fn review_pending(cwd: &Path) -> Result<(), String> {
     else {
         return Ok(());
     };
+    let main = place.main_fast();
     for entry in state::scan_all(&data) {
         if let Ok(ReadResult::Ok(observed)) = entry.result
-            && observed.landing.has_compiler_review()
+            && observed.landing.has_check_review(main.as_deref())
             && let Err(e) = review_directory(&data, &observed)
         {
             eprintln!("aigit-agent: {}: {e}", observed.dir);
@@ -184,10 +207,10 @@ pub(in crate::core) fn review_pending(cwd: &Path) -> Result<(), String> {
 }
 
 impl super::state::LandingTrack {
-    pub(in crate::core) fn has_compiler_review(&self) -> bool {
+    pub(in crate::core) fn has_check_review(&self, main: Option<&str>) -> bool {
         self.review
             .values()
-            .any(|f| f.request.is_some() && f.result.retry.is_none())
+            .any(|f| f.pending_request(main).is_some())
     }
 }
 
@@ -234,12 +257,9 @@ fn review_directory(data: &Path, observed: &DirState) -> Result<(), String> {
         return Ok(());
     }
     let client = Client::new(&place.root);
+    let main = place.main_fast();
     for (scope, failure) in &observed.landing.review {
-        let Some(request) = failure
-            .request
-            .as_ref()
-            .filter(|_| failure.result.retry.is_none())
-        else {
+        let Some(request) = failure.pending_request(main.as_deref()) else {
             continue;
         };
         let Some(before) = current_version(&place, &client, observed, request) else {
@@ -253,31 +273,23 @@ fn review_directory(data: &Path, observed: &DirState) -> Result<(), String> {
             return Err(output.stderr);
         }
         let reply: Reply = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-        if reply == failure.result {
+        if reply == failure.result || (reply.origin.is_none() && reply.tests.is_empty()) {
             continue;
         }
-        let origin_change = match reply.origin.as_ref() {
-            Some(origin) => origin_commit_change(&place, &origin.commit)?,
-            None => None,
-        };
         let decision = decide(
+            request,
             &reply,
             &place.root,
             observed.repo.change.as_deref(),
-            origin_change.as_deref(),
-        );
-        if reply.origin.is_none() {
-            continue;
-        }
+            |commit| origin_commit_change(&place, commit),
+        )?;
         let Some(mut after) = current_version(&place, &client, observed, request) else {
             continue;
         };
+        let reviewed_main = reply.main.as_ref().or_else(|| reply.retry.as_ref().map(|r| &r.main));
         if before.version != after.version
             || definition(&place.root).ok().as_ref() != Some(&request.definition)
-            || reply
-                .retry
-                .as_ref()
-                .is_some_and(|r| Some(&r.main) != after.main.as_ref())
+            || reviewed_main.is_some_and(|main| Some(main) != after.main.as_ref())
         {
             continue;
         }
@@ -286,10 +298,7 @@ fn review_directory(data: &Path, observed: &DirState) -> Result<(), String> {
             || (locked.state.repo.version != observed.repo.version
                 && locked.state.repo.version != after.version)
             || locked.state.landing.review.get(scope) != Some(failure)
-            || reply
-                .retry
-                .as_ref()
-                .is_some_and(|r| place.main_fast().as_ref() != Some(&r.main))
+            || reviewed_main.is_some_and(|main| place.main_fast().as_ref() != Some(main))
         {
             continue;
         }
@@ -331,11 +340,9 @@ fn apply_review(
             super::state::release_check_scope(&mut locked.state, scope, None);
         }
         Decision::ReleaseUnverified => {
-            let commit = reply
-                .origin
-                .as_ref()
+            let commit = reply.main.as_ref()
+                .or_else(|| reply.origin.as_ref().map(|origin| &origin.commit))
                 .expect("origin was checked")
-                .commit
                 .clone();
             super::state::release_check_scope(&mut locked.state, scope, Some(commit));
         }
@@ -382,17 +389,13 @@ pub(super) fn review_key(scope: &str) -> String {
 }
 
 fn render(scope: &str, request: &Request, reply: &Reply, decision: Decision) -> String {
-    let origin = reply.origin.as_ref().expect("origin was checked");
-    let owner = origin
-        .dir
-        .as_deref()
-        .map(|dir| format!("，负责目录 {dir}"))
-        .unwrap_or_default();
-    let mut text = format!(
-        "版本 {} 的 {scope} 检查发现主干已有相同编译错误，最早确认于 {}{owner}。",
-        short_id(&request.version),
-        short_id(&origin.commit)
-    );
+    let version = short_id(&request.version);
+    let mut text = if let Some(origin) = &reply.origin {
+        let owner = origin.dir.as_deref().map(|dir| format!("，负责目录 {dir}")).unwrap_or_default();
+        format!("版本 {version} 的 {scope} 检查发现主干已有相同编译错误，最早确认于 {}{owner}。", short_id(&origin.commit))
+    } else {
+        format!("版本 {version} 的 {scope} 检查有 {} 项测试失败与主干对上，共 {} 项。", reply.tests.len(), request.tests.len())
+    };
     match decision {
         Decision::ReleaseUnverified => {
             text.push_str(texts::REVIEW_RELEASED_UNVERIFIED);
@@ -402,7 +405,7 @@ fn render(scope: &str, request: &Request, reply: &Reply, decision: Decision) -> 
             text.push_str(&texts::review_released_verified(short_id(&retry.main)));
         }
         Decision::KeepBlocked => {
-            if !origin.all_errors {
+            if reply.origin.as_ref().is_some_and(|origin| !origin.all_errors) {
                 text.push_str("还有错误未能归到这个主干故障，本次失败继续保留。");
             }
             if let Some(result) = &reply.retry {
@@ -425,8 +428,10 @@ fn render(scope: &str, request: &Request, reply: &Reply, decision: Decision) -> 
                     text.push_str(&format!("输出见 {}。", log.display()));
                 }
                 text.push_str("主动检查仍待确认。");
-            } else {
+            } else if reply.origin.is_some() {
                 text.push_str("编译提前停止，剩余范围还未验证，等待主干修复后补测。");
+            } else {
+                text.push_str("本次失败继续保留。");
             }
         }
     }

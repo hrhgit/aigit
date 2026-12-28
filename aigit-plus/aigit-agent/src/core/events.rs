@@ -477,6 +477,7 @@ pub(super) fn tick(cwd: &Path) -> i32 {
         return 1;
     };
     let data = place.data();
+    let main = place.main_fast();
     let mut pending_review = false;
     let dirs: Vec<_> = state::scan_all(&data)
         .into_iter()
@@ -484,7 +485,7 @@ pub(super) fn tick(cwd: &Path) -> i32 {
             let Ok(state::ReadResult::Ok(st)) = entry.result else {
                 return None;
             };
-            pending_review |= st.landing.has_compiler_review();
+            pending_review |= st.landing.has_check_review(main.as_deref());
             if st.session.ended.is_some()
                 && st.inbox.notes.iter().any(|n| n.is_active_todo(&st.repo))
                 && let Err(e) = wake::follow_up(&st)

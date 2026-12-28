@@ -8,6 +8,7 @@
 
 use super::inherited::Failure;
 use super::outcome;
+use super::report;
 use super::request::{Pending, RequestError};
 use crate::core::delivery::note::CORE;
 use crate::core::state::DirState;
@@ -91,7 +92,7 @@ pub(in crate::core) struct LandingTrack {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) check_starts: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) check_definitions: BTreeMap<String, String>,
+    pub(super) review_starts: BTreeMap<String, report::Start>,
     /// Last local test run seen before the call. Overlapping runs in one
     /// directory have no unambiguous result and therefore cannot clear checks.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -239,7 +240,7 @@ impl LandingTrack {
         self.batch_step = 0;
         self.batch_agent.clear();
         self.check_starts.clear();
-        self.check_definitions.clear();
+        self.review_starts.clear();
         self.local_starts.clear();
         self.tool_heads.clear();
         self.last_commit_head = None;
@@ -250,9 +251,15 @@ impl LandingTrack {
         insert_bounded(&mut self.check_starts, key, version);
     }
 
-    /// Take and remove the starting version snapshot for foreground tool `key`.
-    pub(super) fn record_check_definition(&mut self, key: String, definition: String) {
-        insert_bounded(&mut self.check_definitions, key, definition);
+    pub(super) fn record_review_start(&mut self, key: String, mut start: report::Start) {
+        if start.report_since.is_some() && !self.review_starts.is_empty() {
+            // Overlapping report writers cannot prove which one wrote a file.
+            for other in self.review_starts.values_mut() {
+                other.report_since = None;
+            }
+            start.report_since = None;
+        }
+        insert_bounded(&mut self.review_starts, key, start);
     }
 
     pub(super) fn take_check_start(&mut self, key: &str) -> Option<String> {

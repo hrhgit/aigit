@@ -123,12 +123,13 @@ pub(in crate::core) fn after_tool<'a>(
 ) -> (bool, Option<CompilerHint>) {
     let state = &mut locked.state;
     let tool_key = hold::tool_key(agent, tool.id.as_deref());
-    let (start_ver, start_head) = if tool.background == Some(true) {
-        (None, None)
+    let (start_ver, start_head, review_start) = if tool.background == Some(true) {
+        (None, None, None)
     } else {
         (
             state.landing.take_check_start(&tool_key),
             state.landing.take_tool_head(&tool_key),
+            state.landing.review_starts.remove(&tool_key),
         )
     };
     let allowed = may_land(actor, call.event)
@@ -151,7 +152,6 @@ pub(in crate::core) fn after_tool<'a>(
             start_head.as_deref(),
         )
     });
-    let definition = state.landing.check_definitions.remove(&tool_key);
     let review = (|| {
         let (run, unit) = completed.as_ref()?;
         let current = step.snapshot.as_ref().or(snap.as_ref())?;
@@ -162,7 +162,7 @@ pub(in crate::core) fn after_tool<'a>(
         {
             return None;
         }
-        Failure::capture(call, tool, current, unit.as_ref(), definition?)
+        Failure::capture(call, tool, current, unit.as_ref(), review_start?)
     })();
     let failed_check = update_check_outcome(
         state,
