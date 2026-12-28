@@ -240,7 +240,7 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
     let ended = follow(root, &mut cards)?;
     drop(lock);
     for index in ended {
-        report(work, &cards.items[index]);
+        report(work, &cards, &cards.items[index]);
     }
     notify(git, work, &cards)?;
     Ok(())
@@ -306,8 +306,8 @@ fn follow(root: &Path, cards: &mut Cards) -> Result<Vec<usize>> {
 }
 
 /// 告诉发卡的会话这张卡有结果了。它在忙就等这一轮做完，闲着就叫醒它，都由 aigit-agent 决定。
-/// 人发的、会话已经结束的不说，结果在卡上。没说成也不影响收场。
-pub fn report(work: &Path, card: &Card) {
+/// 会话已经结束的，是派出去干活的就由它接着做，别的不说，结果在卡上。没说成也不影响收场。
+pub fn report(work: &Path, cards: &Cards, card: &Card) {
     let outcome = match card.state.as_str() {
         "done" => "做完了",
         "failed" => "没做成",
@@ -325,7 +325,8 @@ pub fn report(work: &Path, card: &Card) {
         .into_iter()
         .flatten()
         .any(|d| d["dir"] == *dir && d["session"] == *session && !d["session_ended"].is_null());
-    if gone || !Path::new(dir).is_dir() {
+    let dispatched = |c: &Card| c.plan.to.is_some() && c.agent == card.by;
+    if gone && !cards.items.iter().any(dispatched) || !Path::new(dir).is_dir() {
         return;
     }
     let result: String = card

@@ -212,7 +212,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
         answer["told"] = json!(assign::notify(&git, &work, &cards)?);
         let card = &cards.items[index];
         if ending {
-            assign::report(&work, card);
+            assign::report(&work, &cards, card);
         }
         lines.push(format!(
             "{} {} {}",

@@ -45,6 +45,11 @@ native)
     aigit card done --result 收到
     printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
       aigit-agent host hook demo "$0" ;;
+  leads) begin "$3"
+    [ -n "$3" ] || aigit card new --goal 分出去的 --to demo --model waits --effort high --by "demo/s$$"
+    aigit card done --result "第${3:+二}轮"
+    printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
+      aigit-agent host hook demo "$0" ;;
   stubborn) begin "$3"; echo mine > left.txt; aigit card done --result 没管落地 ;;
   killed) begin "$3"
     if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; fi ;;
@@ -460,4 +465,38 @@ fn the_sender_can_look_in_and_is_told_the_result() {
         note["text"].as_str().unwrap().contains("没有额度了"),
         "{note}"
     );
+}
+
+/// 派出去的 agent 自己又发了卡就退出。那张卡有结果时，它的会话接着做，不用谁守着。
+#[test]
+fn a_dispatched_sender_is_brought_back_when_its_own_card_ends() {
+    let lab = Lab::new("leads");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let first = lab.send("leads", &[]);
+    let agent = lab.wait(&first, "done")["agent"].clone();
+    let cards = || {
+        lab.card(&["ls", "--all"]).json["cards"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let child = cards()
+        .into_iter()
+        .find(|c| c["goal"] == "分出去的")
+        .unwrap();
+    let child = child["id"].as_str().unwrap().to_owned();
+    fs::write(format!("{}.go", lab.host.display()), "").unwrap();
+    lab.wait(&child, "done");
+    let again = || {
+        let of = |c: &Value| c["agent"] == agent && c["id"] != first.as_str();
+        cards().into_iter().filter(of).collect::<Vec<_>>()
+    };
+    wait_for("发卡的会话接着做完", || {
+        again().first().is_some_and(|c| c["state"] == "done")
+    });
+    let again = again();
+    assert_eq!(again.len(), 1, "{again:?}");
+    let shown = lab.show(again[0]["id"].as_str().unwrap());
+    assert_eq!(shown["result"], "第二轮", "{shown}");
+    assert!(shown["goal"].as_str().unwrap().contains(&child), "{shown}");
 }
