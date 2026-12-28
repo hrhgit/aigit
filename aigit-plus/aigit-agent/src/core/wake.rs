@@ -178,7 +178,7 @@ pub(super) fn follow_up(state: &DirState) -> Result<(), String> {
         return Ok(());
     };
     let git = aigit_plugin_kit::git::Git::discover(dir, false).map_err(|e| e.message)?;
-    if !aigit_plugin_kit::resume::dispatch_enabled(&git).map_err(|e| e.message)? {
+    if !aigit_plugin_kit::card::dispatch_enabled(&git).map_err(|e| e.message)? {
         return Ok(());
     }
     let keys: Vec<_> = indices
@@ -190,7 +190,7 @@ pub(super) fn follow_up(state: &DirState) -> Result<(), String> {
         .collect();
     let key =
         aigit_plugin_kit::hash::sha256_hex(&serde_json::to_vec(&keys).map_err(|e| e.to_string())?);
-    aigit_plugin_kit::resume::follow_up(dir, &format!("{host}/{session}"), &key, &text)
+    aigit_plugin_kit::card::follow_up(dir, &format!("{host}/{session}"), &key, &text)
         .map(|_| ())
         .map_err(|e| e.message)
 }

@@ -6,7 +6,7 @@ use aigit_plugin_kit::aigit::format_point_keys;
 
 fn program_help() -> String {
     let keys = format!(
-        "{}、aigit.resume.agent",
+        "{}、aigit.daemon.agent",
         format_point_keys(crate::core::REGISTER_POINTS)
     );
     format!(
@@ -86,11 +86,11 @@ pub fn text(command: Option<&str>) -> String {
         Some("start") => crate::core::START_USAGE.into(),
         Some("who") => crate::core::WHO_USAGE.into(),
         Some("install") => format!(
-            "用法：aigit agent install [--repair] [--json]：登记到 {}、aigit.resume.agent。--repair 将本仓库格式不兼容的目录状态移到 agent/incompatible，下次使用时重新记录",
+            "用法：aigit agent install [--repair] [--json]：登记到 {}、aigit.daemon.agent。--repair 将本仓库格式不兼容的目录状态移到 agent/incompatible，下次使用时重新记录",
             format_point_keys(crate::core::REGISTER_POINTS)
         ),
         Some("uninstall") => format!(
-            "用法：aigit agent uninstall [--json]：从 {}、aigit.resume.agent 撤掉登记",
+            "用法：aigit agent uninstall [--json]：从 {}、aigit.daemon.agent 撤掉登记",
             format_point_keys(crate::core::REGISTER_POINTS)
         ),
         Some("on-event") => "aigit-agent on-event：由 aigit 调用，标准输入一行一个事件".into(),

@@ -107,7 +107,7 @@
 
 - 第 0 步补齐了 `advance(shared: true)`、按可达历史认落地、到任意后代的推进。新的 Lean 模型、变异检查、真程序重放与六条内核不变量各有验证范围，详见 [测试](testing.md) 和 [模型记录](model-findings.md)。
 - 第 1 步沿用一个主远端，三步推送，离线照常落地，联网后跟上、合并或让路。整段退回与单机撤回采用相同的跟主干、通知和取回办法。
-- 第 2 步支持 `--also` 只拉来源和 `--notify` 变化通知。登录启动由[后台底座](../plugins/resume.md)负责。主远端断开时，可以继续从可达的来源收版本。
+- 第 2 步支持 `--also` 只拉来源和 `--notify` 变化通知。登录启动由[后台底座](../plugins/daemon.md)负责。主远端断开时，可以继续从可达的来源收版本。
 - 第 3 步拆出 `aigit-versions`。`aigit-test` 可以指定运行机，按提交、套件定义和环境复用结论。`aigit-web` 列出没有工作目录的机器、主干位置与运行机。
 - 第 4 步在自建裸仓库用 `aigit-server` 做接收检查与传输身份核对。`aigit-github` 能建立私有仓库、登记规则集、读取候选检查。GitHub 验收使用模拟 API 和本地 Git 远端。
 - `aigit-board` 和 `aigit-message` 通过现状单里的独立不可变事实共享黑板和直接消息。GitHub 插件已移到 `aigit-integrations/` 独立目录，本轮不扩展 GitHub 专属能力。

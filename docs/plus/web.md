@@ -58,7 +58,7 @@
 |---|---|
 | `aigit web install` | 经 `aigit plugin add web --status` 把 `web` 登记到 `aigit.status`（不自动起服务；幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit web uninstall` | 服务在跑时先停掉，再从 `aigit.status` 撤掉登记（加 `--json` 输出 `ok`、`installed`、`changed`、`stopped`） |
-| `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。登记 `aigit.resume.web`，由[定时核对](../plugins/resume.md)在服务被杀后拉起 |
+| `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。登记 `aigit.daemon.web`，由[定时核对](../plugins/daemon.md)在服务被杀后拉起 |
 
 | `aigit web stop` | 撤掉启动登记，带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉 |
 | `aigit web status` | 是否已登记（`installed`）、在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |

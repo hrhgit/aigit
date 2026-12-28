@@ -3,7 +3,7 @@ use aigit_plugin_kit::{Result, err};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const KEY: &str = "aigit-resume.repo";
+const KEY: &str = "aigit-daemon.repo";
 
 /// 没有这一项时答 `None`。
 fn git(args: &[&str]) -> Result<Option<String>> {
@@ -48,11 +48,11 @@ pub fn set(dir: &Path, on: bool) -> Result<bool> {
 
 /// 隔多少秒核对一次。
 pub fn interval() -> Result<u64> {
-    let Some(text) = git(&["--get", "aigit-resume.interval"])? else {
+    let Some(text) = git(&["--get", "aigit-daemon.interval"])? else {
         return Ok(60);
     };
     match text.trim().parse() {
         Ok(n) if n > 0 => Ok(n),
-        _ => err("config", "aigit-resume.interval 要是大于 0 的秒数"),
+        _ => err("config", "aigit-daemon.interval 要是大于 0 的秒数"),
     }
 }

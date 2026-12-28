@@ -107,19 +107,19 @@ fn restart_window_with_stale_server_json_status_and_stop_do_not_use_dead_pid() {
 fn refresh_restarts_a_killed_server_but_respects_stop() {
     let lab = Lab::new("resume");
     lab.web(&["install"]);
-    lab.web(&["_resume"]);
+    lab.web(&["_tick"]);
     assert_eq!(lab.web(&["status"])["running"], false);
     let pid = lab.web(&["start"])["pid"].as_u64().unwrap() as u32;
     assert!(aigit_plugin_kit::platform::kill_pid(pid));
     aigit_plugin_kit::testing::wait_for("server lock released", || {
         !lock_held(&lab.data_dir().join("web/server.lock"))
     });
-    lab.web(&["_resume"]);
+    lab.web(&["_tick"]);
     let status = lab.web(&["status"]);
     assert_eq!(status["running"], true, "{status}");
     assert_ne!(status["pid"], pid);
     lab.web(&["stop"]);
-    lab.web(&["_resume"]);
+    lab.web(&["_tick"]);
     assert_eq!(lab.web(&["status"])["running"], false);
 }
 

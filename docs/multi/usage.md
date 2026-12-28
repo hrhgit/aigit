@@ -35,7 +35,7 @@ aigit setup --remote origin --machine-name desktop
 
 普通远端初次安装默认共享草稿，`setup --remote` 和 `multi install` 重跑时沿用原选择。切换模式请明确给出一个模式选项。`--main-only` 限制以后的收发，早先已推到远端的引用仍然存在。需要清掉原来的草稿与现状单时，在仍启用现状单时先 `multi uninstall`，再按所需模式接入。启用 `--also` 和推前候选检查需要现状单。
 
-`--also` 可重复指定，先用 `git remote add` 登记对应远端。通知失败时回到轮询。要让同步程序在登录后自动启动、被杀后再起来，再跑一次 `aigit resume install`，见[后台底座](../plugins/resume.md)。暂停期间不会自己起来。
+`--also` 可重复指定，先用 `git remote add` 登记对应远端。通知失败时回到轮询。要让同步程序在登录后自动启动、被杀后再起来，再跑一次 `aigit daemon install`，见[后台底座](../plugins/daemon.md)。暂停期间不会自己起来。
 
 `aigit multi install <远端>` 里的 `<远端>` 是 git 远端名（传 URL 且未配置该远端时报 `usage`）。按五步执行，报错均带步骤号并停在当步，不悄悄降级；重跑幂等补齐；`--dry-run` 不写任何引用或配置，JSON 带 `changed: false`：
 
@@ -55,8 +55,8 @@ aigit setup --remote origin --machine-name desktop
 
 | 命令 | 做什么 | 状态 |
 |---|---|---|
-| `aigit multi install <远端> [--dry-run] [--moved] [--main-only]`（完整模式选项见上表） | 接上远端并写 `aigit-multi.remote`，登记 `aigit.onEvent`、`aigit.status` 和 `aigit.resume.multi`，跑第一轮并拉起后台常驻 | 已做 |
-| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 和 `aigit.resume.multi` 登记，再持 `round.lock` 注销并清扫所管理的远端引用、清掉 `aigit-multi.remote` 等配置和 `multi/` 目录。独立的子插件登记由各家管理；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
+| `aigit multi install <远端> [--dry-run] [--moved] [--main-only]`（完整模式选项见上表） | 接上远端并写 `aigit-multi.remote`，登记 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.multi`，跑第一轮并拉起后台常驻 | 已做 |
+| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.multi` 登记，再持 `round.lock` 注销并清扫所管理的远端引用、清掉 `aigit-multi.remote` 等配置和 `multi/` 目录。独立的子插件登记由各家管理；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
 | `aigit multi stop [--json]` | 写本机 `aigit-multi.paused=true`，等常驻正常放锁退出后返回（保留配置与远端身份，可重跑） | 已做 |
 | `aigit multi start [--json]` | 清掉 `aigit-multi.paused` 并启动后台常驻，下一轮照常补齐停着期间两边内容（可重跑） | 已做 |
 | `aigit multi run [--once [--json]]` | 同步程序。前台跑时在标准错误先印远端、问远端间隔和 Ctrl-C 退出提示；已有常驻在跑时说“同步程序已在运行（PID n）”并退出 0。`--once` 等 `round.lock`（最多 30 秒）自己跑一轮，不因常驻在跑就跳过；常驻模式不收 `--json` | 已做 |

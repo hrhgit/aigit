@@ -47,8 +47,8 @@ enum Cmd {
     Stop,
     /// 服务在不在跑、地址、连着几个页面
     Status,
-    #[command(name = "_resume", hide = true)]
-    Resume,
+    #[command(name = "_tick", hide = true)]
+    Tick,
     /// 内部命令：服务本身
     #[command(name = "_serve", hide = true)]
     Serve {
@@ -113,7 +113,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let text = status_text(&r);
             (r, text)
         }
-        Cmd::Resume => return server::resume(&git, &start),
+        Cmd::Tick => return server::tick(&git, &start),
         Cmd::Serve { nonce } => return server::serve(&git, &start, nonce),
     };
     cli.global.say(said, text);

@@ -203,7 +203,7 @@ pub fn install(git: &Git) -> Result<Value> {
 /// `aigit web uninstall`：在跑就先停，再按 `REGISTER_POINTS` 撤掉登记。
 pub fn uninstall(git: &Git) -> Result<Value> {
     let mut stopped = false;
-    if Paths::new(git).running()? || git.config_local("aigit.resume.web")?.is_some() {
+    if Paths::new(git).running()? || git.config_local("aigit.daemon.web")?.is_some() {
         let s = stop(git)?;
         stopped = s["stopped"] == true;
     }
@@ -218,17 +218,17 @@ pub fn uninstall(git: &Git) -> Result<Value> {
 pub fn start(git: &Git, start: &Path) -> Result<Value> {
     let paths = Paths::new(git);
     Config::load(git)?;
-    let added = aigit_plugin_kit::resume::register(git, crate::NAME, true)?;
+    let added = aigit_plugin_kit::daemon::register(git, crate::NAME, true)?;
     let result = start_service(git, start, &paths);
     if added && result.is_err() {
-        aigit_plugin_kit::resume::register(git, crate::NAME, false)?;
+        aigit_plugin_kit::daemon::register(git, crate::NAME, false)?;
     }
     result
 }
 
-pub fn resume(git: &Git, start: &Path) -> Result<()> {
+pub fn tick(git: &Git, start: &Path) -> Result<()> {
     let paths = Paths::new(git);
-    if !paths.running()? && git.config_local("aigit.resume.web")?.as_deref() == Some("v1") {
+    if !paths.running()? && git.config_local("aigit.daemon.web")?.as_deref() == Some("v1") {
         start_service(git, start, &paths)?;
     }
     Ok(())
@@ -310,7 +310,7 @@ fn code(v: &Value) -> &'static str {
 
 /// `aigit web stop`：请服务自己退出，不理（或仍在启动窗口）就杀掉。
 pub fn stop(git: &Git) -> Result<Value> {
-    aigit_plugin_kit::resume::register(git, crate::NAME, false)?;
+    aigit_plugin_kit::daemon::register(git, crate::NAME, false)?;
     let paths = Paths::new(git);
     if !paths.running()? {
         let _ = paths.clean_stale_info();
@@ -537,7 +537,7 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
         && !run_lock.as_mut().is_some_and(RunLockWatch::ended)
         && let Some(watch) = watch.filter(platform::ExeWatch::has_changed)
     {
-        return aigit_plugin_kit::resume::handoff(&watch);
+        return aigit_plugin_kit::daemon::handoff(&watch);
     }
     Ok(())
 }

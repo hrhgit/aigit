@@ -16,14 +16,14 @@ use std::path::PathBuf;
 
 fn install_about() -> String {
     format!(
-        "登记到 {}、aigit.resume.disk，开启自动清缓存和状态汇报",
+        "登记到 {}、aigit.daemon.disk，开启自动清缓存和状态汇报",
         format_point_keys(REGISTER_POINTS)
     )
 }
 
 fn uninstall_about() -> String {
     format!(
-        "从 {}、aigit.resume.disk 撤掉登记",
+        "从 {}、aigit.daemon.disk 撤掉登记",
         format_point_keys(REGISTER_POINTS)
     )
 }
@@ -84,8 +84,8 @@ enum Cmd {
     /// 由 aigit 调用：标准输入一行一个事件
     #[command(name = "on-event")]
     OnEvent,
-    #[command(name = "_resume", hide = true)]
-    Resume,
+    #[command(name = "_tick", hide = true)]
+    Tick,
     /// 内部命令：由 on-event 脱开拉起执行一圈自动清理
     #[command(hide = true)]
     Sweep,
@@ -114,7 +114,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 SUBSCRIBED_EVENTS,
                 on,
             )?;
-            if aigit_plugin_kit::resume::register(&repo, NAME, on)? {
+            if aigit_plugin_kit::daemon::register(&repo, NAME, on)? {
                 res["changed"] = serde_json::json!(true);
             }
             let text = if on {
@@ -194,7 +194,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let text = status::render(&report);
             cli.global.say(report, text);
         }
-        Cmd::Resume => events::handle(&repo, &[])?,
+        Cmd::Tick => events::handle(&repo, &[])?,
         Cmd::OnEvent => {
             let mut input = Vec::new();
             let _ = std::io::stdin().read_to_end(&mut input);

@@ -30,7 +30,7 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
     wake(repo, false)
 }
 
-pub fn resume(repo: &Repo) -> Result<()> {
+pub fn tick(repo: &Repo) -> Result<()> {
     wake(repo, true)
 }
 

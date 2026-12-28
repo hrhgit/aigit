@@ -1,5 +1,5 @@
 [package]
-name = "aigit-resume"
+name = "aigit-daemon"
 version.workspace = true
 edition.workspace = true
 

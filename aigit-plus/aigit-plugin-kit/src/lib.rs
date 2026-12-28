@@ -5,9 +5,11 @@
 //! 跑 aigit、命令行的 `-C` 和 `--json`。不依赖内核的代码。
 
 pub mod aigit;
+pub mod card;
 pub mod center;
 #[cfg(feature = "clap")]
 pub mod cli;
+pub mod daemon;
 pub mod diagnostics;
 pub mod fileclass;
 pub mod fsutil;
@@ -19,7 +21,7 @@ pub mod owned;
 pub mod platform;
 pub mod plugin_path;
 pub mod registration;
-pub mod resume;
+
 pub mod run_lock;
 pub mod tell;
 pub mod testing;

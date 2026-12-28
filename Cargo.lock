@@ -102,6 +102,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-daemon"
+version = "0.4.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-disk"
 version = "0.4.0"
 dependencies = [
@@ -338,15 +347,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "aigit-resume"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "clap",
- "serde_json",
 ]
 
 [[package]]

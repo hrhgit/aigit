@@ -10,7 +10,7 @@ mod repos;
 mod service;
 
 #[derive(Parser)]
-#[command(name = "aigit resume", about = "后台底座：让中断的工作自动接着做")]
+#[command(name = "aigit daemon", about = "后台底座：让中断的工作自动接着做")]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -38,7 +38,7 @@ fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let cli: Cli = aigit_plugin_kit::cli::parse(&[]);
     if let Err(e) = run(&cli) {
-        cli.global.fail("aigit-resume", &e, 1);
+        cli.global.fail("aigit-daemon", &e, 1);
     }
 }
 
@@ -82,7 +82,7 @@ fn run(cli: &Cli) -> Result<()> {
             let mut lines = vec![if running {
                 format!("底座在跑，进程 {}", last["pid"])
             } else {
-                "底座没在跑，用 aigit resume install 启动".into()
+                "底座没在跑，用 aigit daemon install 启动".into()
             }];
             for dir in repos::list()? {
                 let dir = dir.to_string_lossy().into_owned();

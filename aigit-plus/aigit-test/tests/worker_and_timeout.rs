@@ -247,11 +247,11 @@ fn refresh_recovers_the_last_landing_without_another_event() {
     let lab = Lab::new("resume");
     lab.config("aigit-test.cmd", "true");
     assert_eq!(lab.test_cmd(&["install"]).code, 0);
-    let out = lab.test_cmd(&["_resume"]);
+    let out = lab.test_cmd(&["_tick"]);
     assert_eq!(out.code, 0, "{out:?}");
     lab.wait_tested(&lab.main());
     assert_eq!(lab.test_status()["last_passed"], lab.main());
-    let out = lab.test_cmd(&["_resume"]);
+    let out = lab.test_cmd(&["_tick"]);
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(lab.test_status()["running"], serde_json::Value::Null);
 }
@@ -274,7 +274,7 @@ fn a_timed_out_round_is_retried_on_refresh_without_a_new_commit() {
         timed_out.json["units"][0]["timed_out"], true,
         "{timed_out:?}"
     );
-    assert_eq!(lab.test_cmd(&["_resume"]).code, 0);
+    assert_eq!(lab.test_cmd(&["_tick"]).code, 0);
     lab.wait_until("timeout retried", || {
         lab.test_status()["last_passed"] == lab.main()
     });

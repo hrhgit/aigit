@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "daemon",
+  "entrypoints": ["aigit-daemon"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["daemon"], "points": []}
+}

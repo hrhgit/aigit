@@ -29,7 +29,7 @@ fn refresh_recovers_a_sweep_killed_after_consuming_the_event() {
     });
     child.kill().unwrap();
     child.wait().unwrap();
-    let out = lab.disk(&["_resume"]);
+    let out = lab.disk(&["_tick"]);
     assert_eq!(out.code, 0, "{out:?}");
     wait_for_ok("清理续上", || {
         (!cache.exists()).then_some(()).ok_or("还没清理")

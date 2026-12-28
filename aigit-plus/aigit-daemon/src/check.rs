@@ -1,5 +1,5 @@
 //! 核对一个仓库：叫每个登记过的插件看看有没有要接着做的。
-use aigit_plugin_kit::{Error, Result, aigit, fsutil, git::Git, platform, resume};
+use aigit_plugin_kit::{Error, Result, aigit, daemon, fsutil, git::Git, platform};
 use std::process::Command;
 use std::time::Duration;
 
@@ -7,7 +7,7 @@ use std::time::Duration;
 /// 一家出错或超时不影响其他家。没有任何插件登记时也要核对 CLI。
 pub fn tick(git: &Git) -> Result<bool> {
     // 常驻的在核对时，手动的那次不用再来一遍。
-    let Some(_lock) = fsutil::try_lock_exclusive(&git.data_dir.join("resume.lock"))? else {
+    let Some(_lock) = fsutil::try_lock_exclusive(&git.data_dir.join("daemon.lock"))? else {
         return Ok(false);
     };
     let mut failures = Vec::new();
@@ -36,8 +36,8 @@ pub fn tick(git: &Git) -> Result<bool> {
         Some(br#"{"protocol":2,"op":"main"}"#),
     );
     let locator = aigit::PluginLocator::load(git);
-    for (key, value) in git.config_local_regexp(r"^aigit\.resume\.")? {
-        let name = &key[resume::PREFIX.len()..];
+    for (key, value) in git.config_local_regexp(r"^aigit\.daemon\.")? {
+        let name = &key[daemon::PREFIX.len()..];
         if value != "v1"
             || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
             || !name
@@ -52,12 +52,12 @@ pub fn tick(git: &Git) -> Result<bool> {
             continue;
         };
         let mut command = aigit::command_with(&git.common_dir, Some(program.as_os_str()));
-        command.arg("_resume");
+        command.arg("_tick");
         check(&mut failures, name, command, None);
     }
     if failures.is_empty() {
         Ok(true)
     } else {
-        Err(Error::new("resume", failures.join("\n")))
+        Err(Error::new("daemon", failures.join("\n")))
     }
 }

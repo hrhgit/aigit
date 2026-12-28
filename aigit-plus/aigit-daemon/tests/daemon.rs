@@ -4,11 +4,11 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-resume");
+const BIN: &str = env!("CARGO_BIN_EXE_aigit-daemon");
 
 fn lab(name: &str) -> TestRepo {
-    let repo = TestRepo::new("resume", name, BIN);
-    repo.link_bin(BIN, "aigit-resume");
+    let repo = TestRepo::new("daemon", name, BIN);
+    repo.link_bin(BIN, "aigit-daemon");
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     repo
@@ -59,7 +59,7 @@ fi
     assert_eq!(repo.main_commit(), main);
     fs::write(gate, "").unwrap();
     std::thread::sleep(std::time::Duration::from_secs(1));
-    repo.aigit(&repo.repo, &["resume", "run", "--once"]);
+    repo.aigit(&repo.repo, &["daemon", "run", "--once"]);
     wait_for("到期的检查重新询问并落地", || {
         repo.main_commit() != main
     });
@@ -73,7 +73,7 @@ fn one_service_for_all_repositories() {
     let home = a.root.join("user");
     fs::create_dir_all(&home).unwrap();
     let run = |repo: &TestRepo, arg: &str| {
-        repo.aigit_raw(&repo.repo, &["resume", arg], &user(&home), None)
+        repo.aigit_raw(&repo.repo, &["daemon", arg], &user(&home), None)
     };
     for repo in [&a, &b] {
         repo.write_exec(
@@ -84,7 +84,7 @@ fn one_service_for_all_repositories() {
     let first = run(&a, "install");
     assert_eq!((first.code, &first.json["changed"]), (0, &json!(true)));
     let dir = home.join("systemd/user");
-    let file = dir.join("aigit-resume.service");
+    let file = dir.join("aigit-daemon.service");
     let text = fs::read_to_string(&file).unwrap();
     assert!(text.contains(" run\n") && text.contains("PATH="), "{text}");
     assert_eq!(run(&a, "install").json["changed"], false);
@@ -104,8 +104,8 @@ fn one_service_for_all_repositories() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     assert_eq!(run(&b, "uninstall").json["changed"], false);
     let calls = fs::read_to_string(home.join("operations")).unwrap();
-    assert!(calls.contains("--user enable aigit-resume\n"), "{calls}");
-    assert!(calls.contains("--user disable --now aigit-resume\n"));
+    assert!(calls.contains("--user enable aigit-daemon\n"), "{calls}");
+    assert!(calls.contains("--user disable --now aigit-daemon\n"));
 }
 
 /// 一个进程管几个仓库，慢的、坏的不耽误别的，换了程序就交接。
@@ -118,26 +118,26 @@ fn one_process_keeps_every_repository_going() {
     let work = |repo: &TestRepo, name: &str, body: &str| {
         repo.write_exec(
             repo.bin_dir.join(format!("aigit-{name}")),
-            &format!("#!/bin/sh\ntest \"$1\" = _resume || exit 1\n{body}\n"),
+            &format!("#!/bin/sh\ntest \"$1\" = _tick || exit 1\n{body}\n"),
         );
         let program = repo.bin_dir.join(format!("aigit-{name}"));
         repo.config(&format!("aigit.{name}.program"), program.to_str().unwrap());
-        repo.config(&format!("aigit.resume.{name}"), "v1");
+        repo.config(&format!("aigit.daemon.{name}"), "v1");
     };
     work(&a, "work", "echo x >> done");
     work(&b, "stuck", "sleep 20");
-    a.config("aigit.resume.missing", "v1");
+    a.config("aigit.daemon.missing", "v1");
     let global = |args: &[&str]| {
         let file = config.to_str().unwrap();
         a.git(&a.repo, &[&["config", "-f", file][..], args].concat())
     };
     for repo in [&a, &b] {
         let dir = repo.repo.join(".git");
-        global(&["--add", "aigit-resume.repo", dir.to_str().unwrap()]);
+        global(&["--add", "aigit-daemon.repo", dir.to_str().unwrap()]);
     }
-    global(&["aigit-resume.interval", "1"]);
+    global(&["aigit-daemon.interval", "1"]);
 
-    let exe = a.root.join("aigit-resume");
+    let exe = a.root.join("aigit-daemon");
     fs::copy(BIN, &exe).unwrap();
     let mut command = a.command(&exe, &a.repo);
     command.arg("run").envs(user(&home));
@@ -146,18 +146,18 @@ fn one_process_keeps_every_repository_going() {
     let done = || fs::read_to_string(a.repo.join(".git/done")).unwrap_or_default();
     wait_for("快的不等慢的", || done().len() >= 6);
     let status = || {
-        a.aigit_raw(&a.repo, &["resume", "status"], &user(&home), None)
+        a.aigit_raw(&a.repo, &["daemon", "status"], &user(&home), None)
             .json
     };
     let said = status();
     assert_eq!(said["pid"], daemon.id(), "{said}");
     let error = said["repos"][0]["last"]["error"].as_str().unwrap();
     assert!(error.contains("aigit-missing"), "{said}");
-    let other = a.aigit_raw(&a.repo, &["resume", "run"], &user(&home), None);
+    let other = a.aigit_raw(&a.repo, &["daemon", "run"], &user(&home), None);
     assert_eq!(other.code, 0, "已经有一个在跑：{other:?}");
 
     // 换版：慢的那个还没答完时先等它，之后同一个进程号换成新程序接着跑。
-    b.git(&b.repo, &["config", "--unset", "aigit.resume.stuck"]);
+    b.git(&b.repo, &["config", "--unset", "aigit.daemon.stuck"]);
     let started = status_started(&home);
     let mut bytes = fs::read(BIN).unwrap();
     bytes.push(0);
@@ -175,7 +175,7 @@ fn one_process_keeps_every_repository_going() {
 }
 
 fn status_started(home: &Path) -> i64 {
-    let text = fs::read(home.join("aigit/resume/state.json")).unwrap();
+    let text = fs::read(home.join("aigit/daemon/state.json")).unwrap();
     let state: Value = serde_json::from_slice(&text).unwrap();
     state["started"].as_i64().unwrap()
 }

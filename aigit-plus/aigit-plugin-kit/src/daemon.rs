@@ -1,10 +1,9 @@
-//! 插件登记后，由底座 `aigit-resume` 隔一阵叫一次 `aigit-<名字> _resume`。
+//! 插件登记后，由底座 `aigit-daemon` 隔一阵叫一次 `aigit-<名字> _tick`。
 //! 各插件用自己的锁和持久状态决定有没有事要做、要不要把常驻程序起起来。
 use crate::{Error, Result, git::Git, platform};
-use std::path::Path;
 use std::process::Command;
 
-pub const PREFIX: &str = "aigit.resume.";
+pub const PREFIX: &str = "aigit.daemon.";
 
 pub fn register(git: &Git, name: &str, enabled: bool) -> Result<bool> {
     let key = format!("{PREFIX}{name}");
@@ -26,27 +25,4 @@ pub fn handoff(watch: &platform::ExeWatch) -> Result<()> {
     command.args(std::env::args_os().skip(1));
     platform::replace_process(&mut command)
         .map_err(|e| Error::new("handoff", format!("交接给 {} 失败：{e}", path.display())))
-}
-
-/// 只有派工插件登记了，才把一条后续消息交给卡片的原会话。是否有可续的卡由卡片判断。
-pub fn follow_up(cwd: &Path, address: &str, key: &str, text: &str) -> Result<Option<String>> {
-    let answer = crate::center::command_json(
-        cwd,
-        &[
-            "card",
-            "follow-up",
-            "--agent",
-            address,
-            "--key",
-            key,
-            "--text",
-            text,
-            "--json",
-        ],
-    )?;
-    Ok(answer["card"].as_str().map(str::to_owned))
-}
-
-pub fn dispatch_enabled(git: &Git) -> Result<bool> {
-    Ok(git.config_local("aigit-card.ready.dispatch")?.as_deref() == Some("v1"))
 }

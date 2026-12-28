@@ -34,13 +34,13 @@ fn options_preview_install_repeat_and_a_killed_daemon_is_brought_back() {
     let old = a.daemon_pid().unwrap();
     assert!(aigit_plugin_kit::platform::kill_pid(old));
     wait_until("旧同步程序放锁", WAIT_LIMIT, || !running());
-    assert_eq!(a.multi(&["_resume"]).code, 0);
+    assert_eq!(a.multi(&["_tick"]).code, 0);
     wait_until("新的接手", WAIT_LIMIT, || {
         a.daemon_pid().is_some_and(|pid| pid != old)
     });
     // 人停下的不自己起来。
     a.stop_sync();
-    assert_eq!(a.multi(&["_resume"]).code, 0);
+    assert_eq!(a.multi(&["_tick"]).code, 0);
     assert!(!running());
     c.stop_and_assert_clean();
 }

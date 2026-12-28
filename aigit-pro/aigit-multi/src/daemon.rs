@@ -136,7 +136,7 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
         log_daemon(repo, EXE_CHANGED_LOG);
         let watch = ctx.exe_watch.take().expect("upgrade detected by watcher");
         drop(ctx);
-        return aigit_plugin_kit::resume::handoff(&watch);
+        return aigit_plugin_kit::daemon::handoff(&watch);
     }
     Ok(())
 }

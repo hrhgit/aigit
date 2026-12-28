@@ -115,8 +115,8 @@ enum Action {
     AgentTurnStart,
     #[command(hide = true)]
     MultiFacts,
-    #[command(name = "_resume", hide = true)]
-    Resume,
+    #[command(name = "_tick", hide = true)]
+    Tick,
 }
 
 fn main() {
@@ -146,7 +146,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
         global.say(&answer, &answer);
         return Ok(());
     }
-    if matches!(action, Action::Resume) {
+    if matches!(action, Action::Tick) {
         let mut cards = Cards::load(&root)?;
         facts::load(&root, &mut cards)?;
         let told = assign::notify(&git, &global.start()?, &cards, &[])?;

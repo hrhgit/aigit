@@ -496,7 +496,7 @@ pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
         Err(e) => return e.to_json(),
     };
     let registered = aigit_plugin_kit::git::Git::discover(dir, false)
-        .and_then(|git| aigit_plugin_kit::resume::register(&git, NAME, on));
+        .and_then(|git| aigit_plugin_kit::daemon::register(&git, NAME, on));
     match registered {
         Ok(true) => result["changed"] = json!(true),
         Ok(false) => (),

@@ -97,8 +97,8 @@
 |---|---|
 | `aigit test local [--plan] [--json]` | 按工作目录实际基线选块，范围无法缩小时报告原因并停下 |
 | `aigit test exec [--json] -- <命令及参数>` | 在当前目录运行指定命令并收回该次测试资源 |
-| `aigit test install`（运行机选项见上文） | 经 `aigit plugin add test --on-event --status` 把 `test` 登记到 `aigit.onEvent` 和 `aigit.status`、`aigit.resume.test`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
-| `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status`、`aigit.resume.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test install`（运行机选项见上文） | 经 `aigit plugin add test --on-event --status` 把 `test` 登记到 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
 | `aigit test run [--all] [--fresh] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑；`--fresh` 这一次不用缓存的结果，`part` 下连同所有命名块一起重跑、`all`/`--all` 下重跑整套，跑出来的照样存进缓存，块通过时同时重建该块的 `read_sets`）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
 | `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时按配置分别唤起普通测试和快速编译，然后退出 |

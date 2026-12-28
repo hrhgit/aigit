@@ -177,7 +177,7 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     let held = call(author, &["test", "status"], 0);
     assert_eq!(held["held"][0]["reason"], "no_agent", "{held}");
     std::fs::rename(saved, agent).unwrap();
-    call(author, &["test", "_resume"], 0);
+    call(author, &["test", "_tick"], 0);
     common::wait_for("the receiver retries the stored notification", || {
         notes(author).len() == 1
     });
@@ -383,7 +383,7 @@ fn failed_fact_publication_resumes_without_retesting_or_a_new_landing() {
     std::fs::write(&lock, "").unwrap();
     call(ci, &["test", "run"], 2);
     std::fs::remove_file(lock).unwrap();
-    call(ci, &["test", "_resume"], 0);
+    call(ci, &["test", "_tick"], 0);
     common::wait_for("补发测试结论", || {
         ci.local_refs("refs/aigit/facts/test").len() == 1
     });

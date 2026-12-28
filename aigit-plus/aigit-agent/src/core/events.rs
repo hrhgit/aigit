@@ -472,7 +472,7 @@ fn needs_wake(st: &DirState) -> bool {
 }
 
 /// 到期的等待和租约由原来的挑选规则重新判断。
-pub(super) fn resume(cwd: &Path) -> i32 {
+pub(super) fn tick(cwd: &Path) -> i32 {
     let Some(place) = Place::locate_repo(cwd) else {
         return 1;
     };

@@ -202,7 +202,7 @@ fn a_late_message_resumes_only_the_dispatched_session_once() {
     });
     assert_eq!(lab.show(id)["state"], "queued");
     drop(held);
-    lab.card(&["_resume"]);
+    lab.card(&["_tick"]);
     assert_eq!(lab.wait(id, "done")["dir"], card["dir"]);
     assert_eq!(lab.card(&args).json["card"], id);
     let none = lab.card(&[
@@ -247,7 +247,7 @@ fn a_todo_after_session_end_reaches_the_original_dispatched_agent() {
     let requests = lab.requests();
     assert_eq!(requests[1]["session"], session);
     assert!(requests[1]["prompt"].as_str().unwrap().contains("再查一遍"));
-    lab.card(&["_resume"]);
+    lab.card(&["_tick"]);
     assert_eq!(lab.requests().len(), 2);
 }
 
@@ -371,7 +371,7 @@ fn an_interrupted_card_is_picked_up_again() {
         .unwrap();
     assert!(killed.success());
     // 没有新卡也没有新请求，定时核对就能接手。
-    let poke = || lab.card(&["_resume"]);
+    let poke = || lab.card(&["_tick"]);
     poke();
     let status = lab.repo.aigit(&lab.repo.repo, &["dispatch", "status"]);
     assert_eq!(status["running"].as_array().unwrap().len(), 1, "{status}");
@@ -445,8 +445,8 @@ exec "$(dirname "$0")/real-agent" "$@"
         agent.with_extension("failed").is_file()
     });
     fs::rename(real, agent).unwrap();
-    lab.card(&["_resume"]);
-    lab.card(&["_resume"]);
+    lab.card(&["_tick"]);
+    lab.card(&["_tick"]);
     let status = lab
         .repo
         .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
@@ -531,9 +531,9 @@ fn a_dispatched_sender_is_brought_back_when_its_own_card_ends() {
         again().first().is_some_and(|c| c["state"] == "done")
     });
     for _ in 0..3 {
-        let resumed = lab.card(&["_resume"]);
+        let resumed = lab.card(&["_tick"]);
         assert_eq!(resumed.code, 0, "{resumed:?}");
-        lab.repo.aigit(&lab.repo.repo, &["agent", "_resume"]);
+        lab.repo.aigit(&lab.repo.repo, &["agent", "_tick"]);
         let recent = lab.card(&["show", &first, "--recent", "3"]);
         assert_eq!(
             recent.json["card"]["recent"][0]["text"], "在看",
@@ -571,7 +571,7 @@ fn a_stopped_card_stays_stopped_until_it_is_continued() {
     let out = lab.card(&["stop", &id]);
     assert_eq!((out.code, &out.json["note"]), (0, &Value::Null), "{out:?}");
     assert!(!working());
-    lab.card(&["_resume"]);
+    lab.card(&["_tick"]);
     let status = lab.repo.aigit(&lab.repo.repo, &["dispatch", "status"]);
     assert_eq!(status["stopped"][0]["id"], *id, "{status}");
     assert_eq!(status["interrupted"], json!([]), "{status}");

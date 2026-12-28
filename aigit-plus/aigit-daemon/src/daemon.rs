@@ -1,6 +1,6 @@
 //! 每个用户一个的常驻进程，隔一阵把登记过的仓库各核对一次。
 use crate::{check, repos};
-use aigit_plugin_kit::{Error, Result, fsutil, git::Git, now, platform, resume};
+use aigit_plugin_kit::{Error, Result, daemon, fsutil, git::Git, now, platform};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ pub fn home() -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| platform::home_dir().map(|h| h.join(".local/state")))
         .ok_or_else(|| Error::new("home", "找不到用户目录"))?;
-    Ok(base.join("aigit/resume"))
+    Ok(base.join("aigit/daemon"))
 }
 
 pub fn running(home: &Path) -> Result<bool> {
@@ -88,7 +88,7 @@ pub fn run(home: &Path) -> Result<bool> {
         }
         if let Some(watch) = leaving.filter(|_| busy.is_empty()) {
             drop(lock);
-            return resume::handoff(watch).map(|()| true);
+            return daemon::handoff(watch).map(|()| true);
         }
         thread::sleep(Duration::from_millis(500));
     }

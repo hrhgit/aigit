@@ -251,13 +251,14 @@ fn install_stops_at_each_error_step_with_exact_codes_and_step_numbers() {
         true,
         "已登记的同步由常驻程序继续重试"
     );
-    assert!(
+    // 后台的同步程序也在跑自己的一轮，等它把结果写下。
+    crate::common::wait_until("报出远端拒收", crate::common::WAIT_LIMIT, || {
         a.status_json()["alarms"]
             .as_array()
             .unwrap()
             .iter()
             .any(|x| x["kind"] == "refs_refused")
-    );
+    });
 }
 
 #[test]
@@ -498,7 +499,7 @@ fn assert_install_config_and_events(a: &common::Machine) -> (BTreeSet<String>, B
         .collect();
     assert_eq!(
         hook_added,
-        ["aigit.onevent", "aigit.status", "aigit.resume.multi"]
+        ["aigit.onevent", "aigit.status", "aigit.daemon.multi"]
             .into_iter()
             .map(str::to_string)
             .collect()

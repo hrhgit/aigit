@@ -19,7 +19,7 @@ mod merge_trunk;
 mod owned_commands;
 mod pipe;
 mod regressions;
-mod resume;
+mod tick;
 mod round_and_gone;
 mod run_history;
 mod suite_only_settlement;

@@ -66,7 +66,7 @@ pub fn deliver(
     }
     let saved = receipts(git)?;
     let filter = agent_filter.map(split_address);
-    let dispatch_enabled = aigit_plugin_kit::resume::dispatch_enabled(git)?;
+    let dispatch_enabled = aigit_plugin_kit::card::dispatch_enabled(git)?;
     let mut live = None;
     let mut history = None;
     let mut results = Vec::new();
@@ -88,7 +88,7 @@ pub fn deliver(
             && filter.is_none_or(|(host, id)| host == agent && id.is_none_or(|id| id == session))
         {
             let address = format!("{agent}/{session}");
-            if let Some(card) = aigit_plugin_kit::resume::follow_up(
+            if let Some(card) = aigit_plugin_kit::card::follow_up(
                 start,
                 &address,
                 &message.id,
@@ -129,7 +129,7 @@ pub fn deliver(
                 if directed
                     && dispatch_enabled
                     && message.to_agent.is_none()
-                    && let Some(card) = aigit_plugin_kit::resume::follow_up(
+                    && let Some(card) = aigit_plugin_kit::card::follow_up(
                         start,
                         &format!("{agent}/{session}"),
                         &message.id,

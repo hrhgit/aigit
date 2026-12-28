@@ -10,14 +10,14 @@ use aigit_plugin_kit::aigit::format_point_keys;
 
 fn install_about() -> String {
     format!(
-        "登记到 {}、aigit.resume.test，落地后自动在后台测主干",
+        "登记到 {}、aigit.daemon.test，落地后自动在后台测主干",
         format_point_keys(REGISTER_POINTS)
     )
 }
 
 fn uninstall_about() -> String {
     format!(
-        "从 {}、aigit.resume.test 撤掉登记",
+        "从 {}、aigit.daemon.test 撤掉登记",
         format_point_keys(REGISTER_POINTS)
     )
 }
@@ -85,8 +85,8 @@ enum Cmd {
     /// 由 aigit 调用：收到事件后唤醒后台测试进程并马上退出
     #[command(name = "on-event")]
     OnEvent,
-    #[command(name = "_resume", hide = true)]
-    Resume,
+    #[command(name = "_tick", hide = true)]
+    Tick,
     /// 内部命令：后台测试循环
     #[command(name = "_worker", hide = true)]
     Worker,
@@ -172,7 +172,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 .unwrap_or(false);
             let mut said =
                 repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
-            if aigit_plugin_kit::resume::register(&repo, aigit_test::NAME, install)? {
+            if aigit_plugin_kit::daemon::register(&repo, aigit_test::NAME, install)? {
                 said["changed"] = serde_json::json!(true);
             }
             if install {
@@ -233,7 +233,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let (text, code) = (render_run_text(&report), run_exit_code(&report));
             (serde_json::to_string(&report)?, text, code)
         }
-        Cmd::Resume => return worker::resume(&discover()?).map(|()| 0),
+        Cmd::Tick => return worker::tick(&discover()?).map(|()| 0),
         Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),
         Cmd::Fast => return aigit_test::fast::run(&discover()?).map(|()| 0),
         Cmd::Worker => return worker::run_worker(&discover()?).map(|()| 0),
