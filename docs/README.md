@@ -4,6 +4,8 @@
 
 2026-12-26 的[并行协作改进计划](plan-collaboration/README.md)列出检查失败归属、定向测试、状态展示、快速编译诊断和汇合验收。
 
+[统一设置设计稿](ideas/settings.md)讲哪些设置归仓库、哪些归机器，各机怎样自动采用，以及 `aigit-web` 里的设置页。
+
 先读 `core/README.md`：目标、内核只做四件事、名词、本机和多机。再按要做的事读下面对应的篇。
 
 设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`，`aigit-pro/<插件>` 对 `multi/`（多机同步 `aigit-multi` 已可用，见 `multi/usage.md`）。独立外部服务插件放在 `aigit-integrations/`。怎么装、怎么卸的说明跟着插件包放，不在这里。
