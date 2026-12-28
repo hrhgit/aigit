@@ -256,7 +256,7 @@ function renderCards() {
   return cards.map((c) => {
     const [text, kind] = CARD_STATE[c.state] || [c.state, ""];
     const meta = [`${c.to} ${c.model} ${c.effort}`, c.on && `在 ${place(c.on)}`, ago(c.end || c.start), short(c.id)].filter(Boolean).join(" · ");
-    return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(c.goal)}</b>
+    return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(c.goal.trim().split("\n")[0])}</b>
       <div class="muted">${esc(meta)}</div>${c.result ? `<div class="text">${esc(c.result)}</div>` : ""}</div>`;
   }).join("") || NONE("这一天没有派出去的卡");
 }

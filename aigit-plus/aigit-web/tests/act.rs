@@ -506,10 +506,11 @@ fn a_card_from_the_page_goes_through_the_card_command() {
     assert_eq!((code, &out["error"]), (400, &json!("usage")), "{out}");
     req["effort"] = json!("high");
     req["files"] = json!(["src/a.rs"]);
+    req["bounds"] = json!(["不推送"]);
     let (_, out) = act(addr, &token, &req);
     assert_eq!(
         out["command"],
-        "aigit card new --by=web --goal=--all --to=codex --model=m --effort=high --file=src/a.rs",
+        "aigit card new --by=web --goal=--all --to=codex --model=m --effort=high --bound=不推送 --file=src/a.rs",
         "{out}"
     );
 }

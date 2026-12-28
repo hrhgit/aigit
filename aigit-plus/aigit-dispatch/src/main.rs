@@ -172,7 +172,10 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
                 "中断了，会自动续上"
             },
             card["to"].as_str().unwrap_or_default(),
-            card["goal"].as_str().unwrap_or_default(),
+            card["goal"]
+                .as_str()
+                .and_then(|goal| goal.trim().lines().next())
+                .unwrap_or_default(),
         ));
         let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"]});
         if alive {

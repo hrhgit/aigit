@@ -194,6 +194,15 @@ fn card(req: &Value) -> Result<Plan, String> {
             return Err(format!("要写明 {key}"));
         }
     }
+    for bound in req["bounds"].as_array().into_iter().flatten() {
+        let bound = bound.as_str().ok_or("bounds 要是文字的列表")?.trim();
+        if bound.chars().count() > MAX_TEXT {
+            return Err(format!("每条边界最多 {MAX_TEXT} 个字"));
+        }
+        if !bound.is_empty() {
+            args.push(format!("--bound={bound}"));
+        }
+    }
     let files = parse_tell_paths(&req["files"]).map_err(|_| "files 要是文件路径的列表")?;
     args.extend(files.iter().map(|file| format!("--file={file}")));
     Ok(Plan::new(args, false))

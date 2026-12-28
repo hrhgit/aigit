@@ -14,6 +14,8 @@ pub struct Related<'a> {
     file: Option<&'a str>,
     text: Option<&'a str>,
     #[serde(skip)]
+    headline: Option<&'a str>,
+    #[serde(skip)]
     priority: u8,
 }
 
@@ -43,7 +45,7 @@ impl Related<'_> {
             self.id,
             author,
             if self.auto { "自动 " } else { "" },
-            self.goal.unwrap_or("原话未知"),
+            self.headline.unwrap_or("原话未知"),
             format_args!("{reason}{where_}")
         ))
     }
@@ -68,6 +70,7 @@ fn relation<'a>(current: &Card, other: &'a Card) -> Option<Related<'a>> {
         agent: other.agent.as_deref(),
         dir: &other.dir,
         goal: other.plan.goal.as_deref(),
+        headline: other.plan.headline(),
         auto: other.auto,
         machine: other.machine.as_deref(),
         last: other.last,

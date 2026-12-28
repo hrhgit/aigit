@@ -8,6 +8,7 @@ agent 只做两件事：一件事开头写卡，结尾写结果。中间不要�
 
 ```
 aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
+               [--bound <不能越过的边界>]…
                [--file <路径>]… [--alters <会改变的约定>]… [--test <已有测试：预期怎么变>]…
                [--minutes <预计分钟>] [--after <卡号>]… [--follows <卡号>]
                [--to <宿主> --model <模型> --effort <强度> [--on <机器>]]
@@ -18,7 +19,7 @@ aigit card ls [--all | --related <卡号>] / show <卡号>
 aigit card install / uninstall / status
 ```
 
-都有 `--json`。只有 `--goal` 和 `--result` 必填。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--after` 是要等的卡，`--follows` 是接着哪张卡做。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
+都有 `--json`。只有 `--goal` 和 `--result` 必填。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--bound` 写做的时候不能越过的，比如“不推送”“不改内核”，一条写一个。`--after` 是要等的卡，`--follows` 是接着哪张卡做。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
 
 写了 `--to` 就是派给别的 agent 做，见[派出去的卡](#派出去的卡)。
 
@@ -27,7 +28,7 @@ aigit card install / uninstall / status
 每张卡一个文件，`<公共 git 目录>/aigit/card/<卡号>.json`，整份原子替换。
 
 ```json
-{"format":1,"id":"c81f03aa","goal":"…","done_when":null,"plan":null,
+{"format":1,"id":"c81f03aa","goal":"…","done_when":null,"plan":null,"bounds":["不改内核"],
  "files":["src/scan.rs"],"alters":["Input 不再带 state 字段"],"tests":[],"minutes":30,
  "after":[],"follows":null,
  "agent":"codex/01a2…","dir":"/w/a","main":"<提交号>","start":1798384000,

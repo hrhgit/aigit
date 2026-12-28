@@ -185,6 +185,7 @@ fn prompt(card: &Value) -> String {
         }
     }
     for (key, title) in [
+        ("bounds", "边界，不能越过"),
         ("files", "预计改的文件"),
         ("alters", "会改变的约定"),
         ("tests", "预期会变的测试"),

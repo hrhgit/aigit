@@ -11,6 +11,10 @@ pub struct Plan {
     pub done_when: Option<String>,
     #[arg(long)]
     pub plan: Option<String>,
+    /// 做的时候不能越过的边界，一条写一个
+    #[arg(long = "bound")]
+    #[serde(default)]
+    pub bounds: Vec<String>,
     #[arg(long = "file")]
     pub files: Vec<String>,
     #[arg(long = "alters")]
@@ -48,6 +52,9 @@ impl Plan {
         self.model = patch.model.or(self.model.take());
         self.effort = patch.effort.or(self.effort.take());
         self.on = patch.on.or(self.on.take());
+        if !patch.bounds.is_empty() {
+            self.bounds = patch.bounds
+        }
         if !patch.files.is_empty() {
             self.files = patch.files
         }
@@ -60,6 +67,10 @@ impl Plan {
         if !patch.after.is_empty() {
             self.after = patch.after
         }
+    }
+    /// 目标的第一行，列表和提醒里用。
+    pub fn headline(&self) -> Option<&str> {
+        self.goal.as_deref()?.trim().lines().next()
     }
     pub fn assigns(&self) -> bool {
         self.to.is_some() || self.model.is_some() || self.effort.is_some() || self.on.is_some()

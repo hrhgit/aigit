@@ -164,7 +164,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             "{} {} {}",
             card.id,
             card.state,
-            card.plan.goal.as_deref().unwrap_or_default()
+            card.plan.headline().unwrap_or_default()
         ));
         answer["card"] = history.detail(card);
         if card.plan.to.is_some() && card.open() && card.result.is_some() {
@@ -200,7 +200,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
                             .or(card.plan.to.as_deref())
                             .unwrap_or("会话未知"),
                         if card.auto { "自动 " } else { "" },
-                        card.plan.goal.as_deref().unwrap_or("原话未知"),
+                        card.plan.headline().unwrap_or("原话未知"),
                         card.location()
                     ));
                     list.push(history.detail(card));

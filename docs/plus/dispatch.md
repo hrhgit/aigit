@@ -13,6 +13,8 @@ aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effo
 
 - `--to`、`--model`、`--effort` 三项都要写，缺了报 `usage`。`--to` 是[宿主 ID](agent/launch.md)，模型和强度的写法由各家决定。
 - `--on <机器>` 指定在哪台机器上做，写机器名或机器号的前几位，不写就是本机。那台机器也要启用派工。
+- `--goal` 可以写多行，第一行当标题，列表和提醒里只显示它。
+- `--bound <边界>` 写不能越过的，可以写多条，比如“不推送”。发出后立刻开工，所以要在发卡时写好，事后补的 agent 看不到。
 - `--after <卡号>` 等那张卡做完才开工。那张没做成或放弃了，就一直排着，不做了用 `aigit card drop`。
 - 网页在“仓库状况”的“派出去的任务卡”里发。
 - `aigit card show <卡号>` 看结果和日志在哪，`aigit dispatch status` 看在跑的和中断的。

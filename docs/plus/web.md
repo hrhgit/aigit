@@ -129,7 +129,7 @@
 | `retry`、`cancel` | `entry` | `aigit queue retry <号>`、`aigit queue cancel <号>` |
 | `revert` | `landing`（主干上的落地提交） | `aigit revert <提交> --no-wait` |
 | `tell` | `dir`、`text`，`todo`（默认 true）、`paths` | `aigit -C <目录> agent tell --key web-<毫秒> [--todo] [--path=…] --text=aigit-web：<话>` |
-| `card` | `goal`、`to`、`model`、`effort`，可选 `done_when`、`files`、`on` | `aigit card new --by=web --goal=… --to=…`，见[派工](dispatch.md) |
+| `card` | `goal`、`to`、`model`、`effort`，可选 `done_when`、`bounds`、`files`、`on` | `aigit card new --by=web --goal=… --to=…`，见[派工](dispatch.md) |
 
 - 落地不跑 `aigit land`：它先在那个目录里 `sync`，会动 agent 正在用的文件，也够不着别的机器上的目录。发的是 `aigit land` 发的同一个 `enqueue`，说明留空（用改动的标题），所以主干上的结果一样；落的是页面上看到的那一版，目录里还没记下的修改不算。那个目录之后照常跟主干。
 - 排进队的（落地、重试、撤回）照 `aigit land` 那样等结果：隔一会儿发一次 `{"protocol":2,"op":"queue","entry":<号>}`，2 秒没动就在后台拉一个 `aigit queue run`，最多等 120 秒。到时还在队里就说 `pending`，结果随事件推到页面。

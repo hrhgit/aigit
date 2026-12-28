@@ -123,7 +123,17 @@ fn a_published_card_starts_the_named_agent_and_ends_with_its_result() {
     assert_eq!(partial.json["error"], "usage", "{partial:?}");
 
     let mine = lab.card(&["new", "--goal", "我自己的"]).json["card"]["id"].clone();
-    let id = lab.send("writes", &["--file", "made.txt"]);
+    let id = lab.send(
+        "writes",
+        &[
+            "--file",
+            "made.txt",
+            "--bound",
+            "不推送",
+            "--bound",
+            "不改内核",
+        ],
+    );
     let card = lab.wait(&id, "done");
     assert_eq!(card["result"], "写好了");
     assert_eq!(card["by"], "codex/boss");
@@ -138,6 +148,8 @@ fn a_published_card_starts_the_named_agent_and_ends_with_its_result() {
     assert_eq!(request["unattended"], true);
     let prompt = request["prompt"].as_str().unwrap();
     assert!(prompt.contains(&id) && prompt.contains("made.txt"));
+    assert!(prompt.contains("- 不推送\n- 不改内核"), "{prompt}");
+    assert_eq!(card["bounds"], json!(["不推送", "不改内核"]));
     // 发卡会话的身份不能带给干活的。
     let log = fs::read_to_string(card["log"].as_str().unwrap()).unwrap();
     assert!(log.contains("agent=[]"), "{log}");
