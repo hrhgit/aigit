@@ -54,8 +54,13 @@ impl Host for Claude {
         recent::read(session, last)
     }
 
-    fn recent_marker(&self, session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
-        recent::find_marker(session, marker)
+    fn recent_marker(
+        &self,
+        session: &str,
+        marker: &str,
+        window: Option<aigit_host_kit::recent::MarkerWindow>,
+    ) -> Result<MarkerMatch, LaunchError> {
+        recent::find_marker(session, marker, window)
     }
 
     fn can_list_models(&self) -> bool {

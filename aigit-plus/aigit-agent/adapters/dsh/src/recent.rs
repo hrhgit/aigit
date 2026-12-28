@@ -3,8 +3,9 @@
 use crate::sessions::{entries, home, latest_log};
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, Said, Who, has_marker, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, tail, unknown_session, unreadable},
 };
+use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
 use std::{
     fs::File,
@@ -22,14 +23,25 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
     })
 }
 
-pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
+pub(super) fn find_marker(
+    session: &str,
+    marker: &str,
+    window: Option<MarkerWindow>,
+) -> Result<MarkerMatch, LaunchError> {
     let (file, compressed) = open(session)?;
+    let covers = |record: &Value| window.is_some_and(|window| covers_turn(record, window));
     if compressed {
         let log = zstd::stream::read::Decoder::new(file).map_err(unreadable)?;
-        recent::find_marker(log, marker, true, delivered)
+        recent::find_marker(log, marker, delivered, covers)
     } else {
-        recent::find_marker(file, marker, true, delivered)
+        recent::find_marker(file, marker, delivered, covers)
     }
+}
+
+fn covers_turn(record: &Value, window: MarkerWindow) -> bool {
+    matches!(window.route, Some(SessionRoute::Tell | SessionRoute::NextTool))
+        && record["type"] == "turn/end"
+        && window.covers(record["time"].as_i64().map(|ms| ms / 1000))
 }
 
 fn delivered(record: &Value, marker: &str) -> bool {

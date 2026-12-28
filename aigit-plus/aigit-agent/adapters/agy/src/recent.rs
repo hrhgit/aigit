@@ -2,8 +2,9 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
 };
+use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
 use std::fs::File;
 
@@ -12,8 +13,23 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
     Ok(recent::read(log, last, meaning))
 }
 
-pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
-    recent::find_marker(open(session)?, marker, true, delivered)
+pub(super) fn find_marker(
+    session: &str,
+    marker: &str,
+    window: Option<MarkerWindow>,
+) -> Result<MarkerMatch, LaunchError> {
+    recent::find_marker(open(session)?, marker, delivered, |record| {
+        window.is_some_and(|window| covers_turn(record, window))
+    })
+}
+
+fn covers_turn(record: &Value, window: MarkerWindow) -> bool {
+    matches!(window.route, Some(SessionRoute::Tell | SessionRoute::NextTool))
+        && record["type"] == "PLANNER_RESPONSE"
+        && record["status"] == "DONE"
+        && (record["tool_calls"].is_null()
+            || record["tool_calls"].as_array().is_some_and(Vec::is_empty))
+        && window.covers(seconds(&record["created_at"]))
 }
 
 fn delivered(record: &Value, marker: &str) -> bool {

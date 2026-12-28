@@ -3,8 +3,9 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
 };
+use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
 use std::{
     fs::{self, File},
@@ -16,10 +17,23 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
     Ok(recent::read(log, last, meaning))
 }
 
-pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
-    // Hook context is persisted, but a native queue entry can outlive the
-    // turn and is absent from the transcript until consumed.
-    recent::find_marker(open(session)?, marker, false, delivered)
+pub(super) fn find_marker(
+    session: &str,
+    marker: &str,
+    window: Option<MarkerWindow>,
+) -> Result<MarkerMatch, LaunchError> {
+    recent::find_marker(open(session)?, marker, delivered, |record| {
+        window.is_some_and(|window| covers_turn(record, window))
+    })
+}
+
+fn covers_turn(record: &Value, window: MarkerWindow) -> bool {
+    // Native queue entries, including idle wakes through tell, may outlive
+    // this turn and only enter the transcript when consumed.
+    matches!(window.route, Some(SessionRoute::Steer | SessionRoute::NextTool))
+        && record["type"] == "event_msg"
+        && matches!(record["payload"]["type"].as_str(), Some("task_complete" | "turn_aborted"))
+        && window.covers(seconds(&record["timestamp"]))
 }
 
 fn open(session: &str) -> Result<File, LaunchError> {
