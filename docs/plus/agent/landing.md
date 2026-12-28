@@ -87,8 +87,18 @@
 
 - `cargo test -p a` 失败后，`cargo test -p b` 成功只证明 b 通过。简单的 `-p`、`--package` 和 `--package=` 按包分别记录。`cargo test --workspace` 可覆盖同种裸命令和简单包检查，`check`、`build`、`clippy` 同理。裸命令可能只覆盖默认成员。带筛选、特性、工作目录、环境赋值、包装命令等上下文时要求范围指纹一致。`pytest -q`、`pytest --quiet` 视为普通 `pytest`。
 - `aigit test exec -- …` 按里层能识别的检查判定。`aigit test local` 要核对[工作目录回执](../test-local.md)，逐块处理，同次运行中通过的块也能解除本块的失败。预览、未执行、结果重叠或过期均无法证明成功。
-- 主动编译失败后，后台按原基线和同一检查范围核对[本机与远程诊断](../test-fast.md)。主干错误与独立错误分别报告，原编译尚未覆盖的范围会在主干修好后独立补测。
-- 晚到的归属和补测结果只更新提示。原失败继续挡住自动落地，直到对应范围主动复查通过。
+- 主动编译失败后，后台按原基线和同一检查范围核对[本机与远程诊断](../test-fast.md)。版本、改动或配置已变时不改动状态；否则按单一判定决定是否放开该范围（放开只从 `check_failed` 和 `review` 移出该范围并撤掉对应提示，不设 `checked_version`，不影响其他范围）：
+
+  | 对照结果 | 处理 |
+  | --- | --- |
+  | `origin` 为空或 `origin.all_errors` 为假 | 继续挡住 |
+  | 来源是本目录（`origin.commit` 的 `Aigit-Change` 是当前改动，或 `origin.dir` 是本目录） | 继续挡住 |
+  | 有 `retry` 且 `state == "pass"` | 放开，算验证过 |
+  | 有 `retry` 且为其他状态（`fail`、`timeout`、`conflict` 等） | 继续挡住 |
+  | 无 `retry`（主干仍坏，来源为他人，含 `origin.dir` 为空） | 放开，记入 `landing.unverified` |
+
+- 记入 `landing.unverified` 的范围再改出新版本后仍保留，直到该范围主动检查通过、改动落地成功或改动关闭时清掉。请求落地时标题不变，标题后空一行写 `没验证：<范围>（主干 <短号> 的错挡住）`（多项用顿号隔开）；`aigit agent status` 在目录状态里列出 `unverified`。
+- 放开最后一个失败范围且当前版本正是此前因 `CheckFailed` 跳过的 `skipped_version` 时，后台在同一把目录锁里按 `Ask::Timing` 补请求一次落地；遇到开着的任务或外部占位返回 `Held`，等下一次时机。
 
 ## 一次落地请求从发出到确认
 

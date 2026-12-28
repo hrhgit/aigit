@@ -45,6 +45,31 @@ pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目�
 pub const CHECK_FAILED_NO_AUTO_LAND: &str =
     "最近一次检查失败，这一版先不自动落，提交或检查通过后落";
 
+pub const REVIEW_RELEASED_UNVERIFIED: &str =
+    "这个错不是你的，不用处理。改动照常落地，主干修好后会补测。";
+
+pub fn review_released_verified(main_short: &str) -> String {
+    format!("已在主干 {main_short} 上补测通过，改动照常落地。")
+}
+
+/// Human-readable `没验证：...` line appended to landing descriptions and
+/// `aigit agent status` text output when scopes were released while main was broken.
+pub fn unverified_line(unverified: &BTreeMap<String, String>) -> Option<String> {
+    if unverified.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = unverified
+        .iter()
+        .map(|(scope, commit)| {
+            format!(
+                "{scope}（主干 {} 的错挡住）",
+                aigit_plugin_kit::short_id(commit)
+            )
+        })
+        .collect();
+    Some(format!("没验证：{}", items.join("、")))
+}
+
 pub fn main_conflict(paths: &[String]) -> String {
     format!("主干有新内容，和你改的 {} 冲突。{MERGE}", files(paths))
 }
@@ -421,5 +446,25 @@ mod tests {
         for forbidden in ["改动", "版本", "队列"] {
             assert!(!msg.contains(forbidden), "{forbidden} in {msg}");
         }
+    }
+
+    #[test]
+    fn unverified_line_formats_single_and_multiple_scopes() {
+        let mut map = BTreeMap::new();
+        assert_eq!(unverified_line(&map), None);
+
+        map.insert("cargo check #1".into(), "abcdef1234567890".into());
+        assert_eq!(
+            unverified_line(&map).as_deref(),
+            Some("没验证：cargo check #1（主干 abcdef12 的错挡住）")
+        );
+
+        map.insert("aigit test local #2".into(), "0123456789abcdef".into());
+        assert_eq!(
+            unverified_line(&map).as_deref(),
+            Some(
+                "没验证：aigit test local #2（主干 01234567 的错挡住）、cargo check #1（主干 abcdef12 的错挡住）"
+            )
+        );
     }
 }

@@ -74,6 +74,13 @@ pub(in crate::core) struct LandingTrack {
     /// Only scopes whose entire outstanding failure has comparable evidence.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) review: BTreeMap<String, Failure>,
+    /// Check scopes released after background review proved another directory's
+    /// main failure blocked them without a passing isolated retry (`scope -> main_commit`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) unverified: BTreeMap<String, String>,
+    /// Version whose landing attempt was skipped solely because of `check_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) skipped_version: Option<String>,
     /// `last_landed.version` observed when `check_failed` was marked (`None` if
     /// nothing had landed yet in this change), so a later successful landing
     /// clears `check_failed` even if the change stays open.
@@ -110,6 +117,11 @@ impl LandingTrack {
         !self.check_failed.is_empty()
     }
 
+    /// Whether any check scope was released as unverified on the current change.
+    pub(super) fn has_unverified(&self) -> bool {
+        !self.unverified.is_empty()
+    }
+
     /// Record that check kind `kind` failed while `last_landed` was the newest
     /// landed version of the current change.
     pub(super) fn mark_check_failed(
@@ -118,6 +130,7 @@ impl LandingTrack {
         last_landed: Option<&str>,
         failure: Option<&Failure>,
     ) {
+        self.unverified.remove(kind);
         if self.check_failed.insert(kind.to_owned()) {
             if let Some(failure) = failure {
                 self.review.insert(kind.to_owned(), failure.clone());
@@ -141,19 +154,26 @@ impl LandingTrack {
             .retain(|failed| !crate::core::check_cmd::covers(kind, failed));
         self.review
             .retain(|scope, _| self.check_failed.contains(scope));
+        self.unverified
+            .retain(|scope, _| !crate::core::check_cmd::covers(kind, scope));
         if self.check_failed.is_empty() {
-            self.check_failed_landed = None;
+            self.skipped_version = None;
+            if self.unverified.is_empty() {
+                self.check_failed_landed = None;
+            }
             true
         } else {
             false
         }
     }
 
-    /// Clear all failed checks and the baseline landed version.
+    /// Clear all failed checks, unverified scopes, skipped version, and baseline.
     pub(super) fn clear_check_failed(&mut self) {
         self.check_failed.clear();
         self.review.clear();
+        self.unverified.clear();
         self.check_failed_landed = None;
+        self.skipped_version = None;
     }
 
     /// Clear `checked_version` when it matches `version`.
@@ -257,6 +277,7 @@ pub(super) fn clear_check_kind(dir: &mut DirState, kind: &str) {
         .landing
         .review
         .keys()
+        .chain(dir.landing.unverified.keys())
         .filter(|scope| crate::core::check_cmd::covers(kind, scope))
         .map(|scope| super::inherited::review_key(scope))
         .collect();
@@ -265,6 +286,33 @@ pub(super) fn clear_check_kind(dir: &mut DirState, kind: &str) {
     }
     if dir.landing.clear_check_kind(kind) {
         dir.withdraw(CORE, CHECK_FAILED_NOTE);
+    }
+}
+
+/// Release one failed check scope after background review proves it came from
+/// another directory's main failure. Never grants `checked_version` credit and
+/// never clears sibling scopes.
+pub(super) fn release_check_scope(
+    dir: &mut DirState,
+    scope: &str,
+    unverified_commit: Option<String>,
+) {
+    dir.withdraw(CORE, &super::inherited::review_key(scope));
+    dir.landing.check_failed.remove(scope);
+    dir.landing.review.remove(scope);
+    match unverified_commit {
+        Some(commit) => {
+            dir.landing.unverified.insert(scope.to_owned(), commit);
+        }
+        None => {
+            dir.landing.unverified.remove(scope);
+        }
+    }
+    if dir.landing.check_failed.is_empty() {
+        dir.withdraw(CORE, CHECK_FAILED_NOTE);
+        if dir.landing.unverified.is_empty() {
+            dir.landing.check_failed_landed = None;
+        }
     }
 }
 
@@ -338,6 +386,10 @@ mod tests {
         st.landing.record_tool_head("main:t1".into(), "h1".into());
         st.landing.last_commit_head = Some("h1".into());
         st.landing.mark_check_failed("cargo test", Some("v0"), None);
+        st.landing
+            .unverified
+            .insert("cargo check".into(), "m1".into());
+        st.landing.skipped_version = Some("v1".into());
 
         // Positive control: switch_session clears session-scoped landing state and keeps check_failed.
         let mut switched = st.clone();
@@ -350,6 +402,11 @@ mod tests {
             sw_json["landing"]["check_failed"],
             serde_json::json!(["cargo test"])
         );
+        assert_eq!(
+            sw_json["landing"]["unverified"],
+            serde_json::json!({"cargo check": "m1"})
+        );
+        assert_eq!(sw_json["landing"]["skipped_version"], "v1");
 
         // close_session must go through the same single session-reset entry point.
         st.close_session();
@@ -375,6 +432,11 @@ mod tests {
             serde_json::json!(["cargo test"]),
             "change-scoped check_failed must survive close_session"
         );
+        assert_eq!(
+            closed_json["landing"]["unverified"],
+            serde_json::json!({"cargo check": "m1"})
+        );
+        assert_eq!(closed_json["landing"]["skipped_version"], "v1");
     }
 
     #[test]
@@ -390,6 +452,10 @@ mod tests {
             .check_starts
             .insert("main:t1".into(), "v1".into());
         st.landing.mark_check_failed("cargo test", Some("v0"), None);
+        st.landing
+            .unverified
+            .insert("cargo check".into(), "m1".into());
+        st.landing.skipped_version = Some("v1".into());
         st.landing.reported_env_entry = Some(9);
         st.put(
             Note::new(
@@ -432,6 +498,8 @@ mod tests {
             "idle_steps",
             "checked_version",
             "check_failed",
+            "unverified",
+            "skipped_version",
             "check_failed_landed",
             "check_starts",
             "reported_env_entry",

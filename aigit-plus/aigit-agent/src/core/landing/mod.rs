@@ -141,3 +141,29 @@ pub(in crate::core) fn request_error_status(
         .filter(|e| view.is_none_or(|v| e.current(v)))
         .map(|e| e.status())
 }
+
+/// Status projection for `dirs[].unverified`, filtered by the live kernel view.
+pub(in crate::core) fn unverified_status(dir: &DirState, view: Option<&LandingView>) -> Vec<Value> {
+    if dir.landing.unverified.is_empty() {
+        return Vec::new();
+    }
+    if let Some(view) = view
+        && (view.change.is_none()
+            || view.change != dir.repo.change
+            || view.last_landed.as_ref().is_some_and(|ll| {
+                dir.landing.check_failed_landed.as_deref() != Some(ll.version.as_str())
+            }))
+    {
+        return Vec::new();
+    }
+    dir.landing
+        .unverified
+        .iter()
+        .map(|(scope, main_commit)| {
+            serde_json::json!({
+                "scope": scope,
+                "main_commit": main_commit,
+            })
+        })
+        .collect()
+}

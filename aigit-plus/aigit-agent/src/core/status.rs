@@ -358,6 +358,7 @@ fn dir_json(
     });
     let unconfirmed = landing::unconfirmed_status(s, view);
     let request_error = landing::request_error_status(s, view);
+    let unverified = landing::unverified_status(s, view);
     let woken = s
         .session
         .woken
@@ -389,6 +390,7 @@ fn dir_json(
             "rejected": rejected,
             "unconfirmed": unconfirmed,
             "request_error": request_error,
+            "unverified": unverified,
             "recovered": s.recovered,
             "read": read,
             "read_error": read_error,
@@ -445,6 +447,20 @@ pub fn text(value: &Value) -> String {
             lines.push(format!(
                 "  版本 {version} 的落地请求被拒（{code}），{reason}"
             ));
+        }
+        if let Some(unverified) = dir["unverified"].as_array().filter(|list| !list.is_empty()) {
+            let map: std::collections::BTreeMap<String, String> = unverified
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        item["scope"].as_str()?.to_string(),
+                        item["main_commit"].as_str()?.to_string(),
+                    ))
+                })
+                .collect();
+            if let Some(line) = super::texts::unverified_line(&map) {
+                lines.push(format!("  {line}"));
+            }
         }
         if dir["woken"]["ok"] == false {
             let why = dir["woken"]["why"].as_str().unwrap_or("");

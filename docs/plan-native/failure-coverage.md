@@ -23,7 +23,7 @@
 
 代价是藏着的错会进主干一小段时间：编译错约几十秒到一两分钟，测试失败要等整套跑完，约 5 到 8 分钟。另一种做法是等主干好了先单独补测再放行，不会进坏的，但要等，agent 已结束时也没人接着落。
 
-2026-12-28 的 `da53d439b` 改成了必须等 agent 自己重新检查，要改回来，排在第一步里。
+已按此规则在 `aigit-agent` 实现：全部错误证实来自他人先弄坏的主干且无未通过补测时放开该范围（主干仍坏着则标成 `unverified` 并在落地说明正文注明，回合已结束时由后台补落一次；来源是自己、有对不上的错误或补测未通过继续挡住）。验收用例见 `aigit-plus/aigit-agent/tests/inherited.rs`：`other_dirs_main_failure_releases_as_unverified_and_lands_at_turn_end`、`review_after_turn_end_lands_skipped_version_once_in_background`、`own_broken_landing_remains_blocked`、`active_pass_after_release_clears_unverified_before_landing`、`external_hold_defers_background_landing_until_next_timing` 及 `skipped_b_is_shared_and_fixed_c_retries_both_exact_changes`。
 
 ## 最早碰到错误的 agent
 

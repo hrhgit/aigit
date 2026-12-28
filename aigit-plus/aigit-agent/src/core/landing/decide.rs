@@ -134,36 +134,59 @@ pub(super) fn land_version(
         }
     }
     let version = version.as_str();
-    let (place, aigit) = (&call.place, &call.aigit);
-    let landing = land(locked, place, aigit, snap, version, ask, |state, snap| {
-        let title = subject
-            .map(str::to_owned)
-            .or_else(|| record::unlanded_branch_subject(state, place, snap));
-        if let Some(title) = title {
-            return (title, None);
-        }
-        // Ask the center to append up to three changed file names.
-        let name = place.root.file_name().unwrap_or_default().to_string_lossy();
-        (name.into_owned(), Some(3))
-    });
+    let landing = land(
+        locked,
+        &call.place,
+        &call.aigit,
+        snap,
+        version,
+        subject,
+        ask,
+    );
     if landing == Landing::CheckFailed {
         hang_check_failed_note(call, &mut locked.state, version);
     }
     landing
 }
 
+fn describe(
+    state: &DirState,
+    place: &Place,
+    snap: &Snapshot,
+    subject: Option<&str>,
+) -> (String, Option<i64>) {
+    let (mut message, files) = match subject
+        .map(str::to_owned)
+        .or_else(|| record::unlanded_branch_subject(state, place, snap))
+    {
+        Some(title) => (title, None),
+        None => {
+            // Ask the center to append up to three changed file names.
+            let name = place.root.file_name().unwrap_or_default().to_string_lossy();
+            (name.into_owned(), Some(3))
+        }
+    };
+    if let Some(line) = texts::unverified_line(&state.landing.unverified) {
+        message.push_str("\n\n");
+        message.push_str(&line);
+    }
+    (message, files)
+}
+
 /// Ask to land `version` of the directory's change.
-/// `describe` supplies the message and optional file count for a new intent.
-fn land(
+pub(super) fn land(
     locked: &mut Locked,
     place: &Place,
     aigit: &Client,
     snap: &mut Snapshot,
     version: &str,
+    subject: Option<&str>,
     ask: Ask,
-    describe: impl FnOnce(&DirState, &Snapshot) -> (String, Option<i64>),
 ) -> Landing {
     let state = &mut locked.state;
+    if !ask.past_open_task() && hold::has_open_task(state, now()) {
+        return Landing::Held;
+    }
     let Some(change) = snap.change.clone() else {
         return Landing::Nothing;
     };
@@ -184,7 +207,10 @@ fn land(
         .as_ref()
         .is_some_and(|p| p.change == change && p.version == version && p.commit);
     if !ask.past_failed_check() && !pending_commit && state.landing.has_failed_checks() {
-        return skip_if_unneeded(state, place, snap, version).unwrap_or(Landing::CheckFailed);
+        return skip_if_unneeded(state, place, snap, version).unwrap_or_else(|| {
+            state.landing.skipped_version = Some(version.to_owned());
+            Landing::CheckFailed
+        });
     }
     if conflict::blocked(state) {
         return Landing::Blocked;
@@ -195,6 +221,7 @@ fn land(
     if externally_held(aigit) {
         return Landing::Held;
     }
+    state.landing.skipped_version = None;
     let result = request::submit(
         locked,
         place,
@@ -205,7 +232,7 @@ fn land(
             version,
             commit: ask == Ask::Commit,
         },
-        describe,
+        |state, snap| describe(state, place, snap, subject),
     );
     // `enqueue` or `probe` may have advanced `refs/aigit/main` synchronously
     // (inline landing or noop without entering `wait_for_landing`). Refresh
@@ -247,6 +274,9 @@ fn skip_if_unneeded(
     version: &str,
 ) -> Option<Landing> {
     if already_handled(snap, version) {
+        if state.landing.skipped_version.as_deref() == Some(version) {
+            state.landing.skipped_version = None;
+        }
         return Some(Landing::Nothing);
     }
     if same_as_main(state, place, snap, version) {

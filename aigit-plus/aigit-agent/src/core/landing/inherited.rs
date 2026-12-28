@@ -1,12 +1,15 @@
 //! Review the original compiler failure after the foreground command returns.
-//! Public observations annotate a failed check without granting active credit.
+//! Releases a failed check scope when every error is confirmed to come from
+//! another directory's main failure, without granting active check credit.
+use super::decide::{self, Ask};
 use super::local;
 use crate::contract::Tool;
 use crate::core::delivery::note::{CORE, Note, RecipientSpec, recipient_of};
 use crate::core::hook::Call;
 use crate::core::place::{Place, same_dir};
 use crate::core::snapshot::Snapshot;
-use crate::core::state::{self, DirState, ReadResult};
+use crate::core::state::{self, DirState, Locked, ReadResult};
+use crate::core::texts;
 use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::diagnostics::{
     build::system,
@@ -17,6 +20,47 @@ use aigit_plugin_kit::{aigit, fsutil, platform, short_id};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    KeepBlocked,
+    ReleaseVerified,
+    ReleaseUnverified,
+}
+
+fn decide(
+    reply: &Reply,
+    dir: &Path,
+    current_change: Option<&str>,
+    origin_change: Option<&str>,
+) -> Decision {
+    let Some(origin) = reply.origin.as_ref() else {
+        return Decision::KeepBlocked;
+    };
+    if !origin.all_errors {
+        return Decision::KeepBlocked;
+    }
+    let own_change = current_change
+        .zip(origin_change)
+        .is_some_and(|(cur, orig)| cur == orig);
+    let own_dir = origin
+        .dir
+        .as_deref()
+        .is_some_and(|origin_dir| same_dir(Path::new(origin_dir), dir));
+    if own_change || own_dir {
+        return Decision::KeepBlocked;
+    }
+    match reply.retry.as_ref() {
+        Some(retry) if retry.state == "pass" => Decision::ReleaseVerified,
+        Some(_) => Decision::KeepBlocked,
+        None => Decision::ReleaseUnverified,
+    }
+}
+
+fn origin_commit_change(place: &Place, commit: &str) -> Result<Option<String>, String> {
+    let msg = place.git(&["log", "-1", "--format=%B", commit])?;
+    Ok(aigit_plugin_kit::git::trailers(&msg, "Aigit-Change").pop())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Failure {
@@ -209,10 +253,23 @@ fn review_directory(data: &Path, observed: &DirState) -> Result<(), String> {
             return Err(output.stderr);
         }
         let reply: Reply = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-        if reply == failure.result || reply.origin.is_none() {
+        if reply == failure.result {
             continue;
         }
-        let Some(after) = current_version(&place, &client, observed, request) else {
+        let origin_change = match reply.origin.as_ref() {
+            Some(origin) => origin_commit_change(&place, &origin.commit)?,
+            None => None,
+        };
+        let decision = decide(
+            &reply,
+            &place.root,
+            observed.repo.change.as_deref(),
+            origin_change.as_deref(),
+        );
+        if reply.origin.is_none() {
+            continue;
+        }
+        let Some(mut after) = current_version(&place, &client, observed, request) else {
             continue;
         };
         if before.version != after.version
@@ -236,26 +293,85 @@ fn review_directory(data: &Path, observed: &DirState) -> Result<(), String> {
         {
             continue;
         }
-        let key = review_key(scope);
-        let text = render(scope, request, &reply);
-        let mut note = Note::new(
-            RecipientSpec::ids([&failure.recipient]),
-            CORE,
-            &key,
-            false,
-            Vec::new(),
-            text,
-        );
-        note.keep = true;
-        note.once = true;
-        note.premise_mut().version = after.version;
-        locked.state.put(note, false);
-        if let Some(entry) = locked.state.landing.review.get_mut(scope) {
-            entry.result = reply;
-        }
-        locked.save(true)?;
+        apply_review(
+            &mut locked,
+            &place,
+            &client,
+            &mut after,
+            scope,
+            failure,
+            request,
+            reply,
+            decision,
+        )?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_review(
+    locked: &mut Locked,
+    place: &Place,
+    client: &Client,
+    after: &mut Snapshot,
+    scope: &str,
+    failure: &Failure,
+    request: &Request,
+    reply: Reply,
+    decision: Decision,
+) -> Result<(), String> {
+    let text = render(scope, request, &reply, decision);
+    match decision {
+        Decision::KeepBlocked => {
+            if let Some(entry) = locked.state.landing.review.get_mut(scope) {
+                entry.result = reply;
+            }
+        }
+        Decision::ReleaseVerified => {
+            super::state::release_check_scope(&mut locked.state, scope, None);
+        }
+        Decision::ReleaseUnverified => {
+            let commit = reply
+                .origin
+                .as_ref()
+                .expect("origin was checked")
+                .commit
+                .clone();
+            super::state::release_check_scope(&mut locked.state, scope, Some(commit));
+        }
+    }
+    let key = review_key(scope);
+    let mut note = Note::new(
+        RecipientSpec::ids([&failure.recipient]),
+        CORE,
+        &key,
+        false,
+        Vec::new(),
+        text,
+    );
+    note.keep = true;
+    note.once = true;
+    note.premise_mut().version = after.version.clone();
+    locked.state.put(note, false);
+    if decision != Decision::KeepBlocked && !locked.state.landing.has_failed_checks() {
+        let should_land = after.version.is_some()
+            && locked
+                .state
+                .landing
+                .skipped_version
+                .as_deref()
+                .is_some_and(|skipped| {
+                    Some(skipped) == after.version.as_deref() || skipped == request.version
+                });
+        if should_land {
+            if let Some(version) = after.version.clone() {
+                let _ = decide::land(locked, place, client, after, &version, None, Ask::Timing);
+            }
+        } else {
+            locked.state.landing.skipped_version = None;
+        }
+    }
+    locked.save(true)
 }
 
 pub(super) fn review_key(scope: &str) -> String {
@@ -265,7 +381,7 @@ pub(super) fn review_key(scope: &str) -> String {
     )
 }
 
-fn render(scope: &str, request: &Request, reply: &Reply) -> String {
+fn render(scope: &str, request: &Request, reply: &Reply, decision: Decision) -> String {
     let origin = reply.origin.as_ref().expect("origin was checked");
     let owner = origin
         .dir
@@ -277,31 +393,46 @@ fn render(scope: &str, request: &Request, reply: &Reply) -> String {
         short_id(&request.version),
         short_id(&origin.commit)
     );
-    if !origin.all_errors {
-        text.push_str("还有错误未能归到这个主干故障，本次失败继续保留。");
-    }
-    if let Some(result) = &reply.retry {
-        let status = match result.state.as_str() {
-            "pass" => "通过",
-            "fail" => "失败",
-            "timeout" => "超时",
-            "conflict" => "合并冲突，未执行",
-            "different_environment" => "环境有变化，无法核实",
-            _ => "中断",
-        };
-        text.push_str(&format!(
-            "在主干 {} 上隔离补测{status}。",
-            short_id(&result.main)
-        ));
-        if let Some(code) = result.exit_code {
-            text.push_str(&format!("退出码 {code}。"));
+    match decision {
+        Decision::ReleaseUnverified => {
+            text.push_str(texts::REVIEW_RELEASED_UNVERIFIED);
         }
-        if let Some(log) = &result.log {
-            text.push_str(&format!("输出见 {}。", log.display()));
+        Decision::ReleaseVerified => {
+            let retry = reply.retry.as_ref().expect("verified release has retry");
+            text.push_str(&texts::review_released_verified(short_id(&retry.main)));
         }
-        text.push_str("主动检查仍待确认。");
-    } else {
-        text.push_str("编译提前停止，剩余范围还未验证，等待主干修复后补测。");
+        Decision::KeepBlocked => {
+            if !origin.all_errors {
+                text.push_str("还有错误未能归到这个主干故障，本次失败继续保留。");
+            }
+            if let Some(result) = &reply.retry {
+                let status = match result.state.as_str() {
+                    "pass" => "通过",
+                    "fail" => "失败",
+                    "timeout" => "超时",
+                    "conflict" => "合并冲突，未执行",
+                    "different_environment" => "环境有变化，无法核实",
+                    _ => "中断",
+                };
+                text.push_str(&format!(
+                    "在主干 {} 上隔离补测{status}。",
+                    short_id(&result.main)
+                ));
+                if let Some(code) = result.exit_code {
+                    text.push_str(&format!("退出码 {code}。"));
+                }
+                if let Some(log) = &result.log {
+                    text.push_str(&format!("输出见 {}。", log.display()));
+                }
+                text.push_str("主动检查仍待确认。");
+            } else {
+                text.push_str("编译提前停止，剩余范围还未验证，等待主干修复后补测。");
+            }
+        }
     }
     text
 }
+
+#[cfg(test)]
+#[path = "inherited_tests.rs"]
+mod tests;

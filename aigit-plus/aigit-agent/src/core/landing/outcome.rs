@@ -335,7 +335,7 @@ fn settle_rejection(
         withdraw_landing_notes(state);
         return Settled::default();
     }
-    if state.landing.has_failed_checks()
+    if (state.landing.has_failed_checks() || state.landing.has_unverified())
         && let Some(ll) = view.last_landed.as_ref()
         && state.landing.check_failed_landed.as_deref() != Some(ll.version.as_str())
     {
