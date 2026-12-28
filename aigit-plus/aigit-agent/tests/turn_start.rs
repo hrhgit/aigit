@@ -69,9 +69,10 @@ fn turn_start_failures_preserve_reply_and_recording() {
     }
     let input: Value = serde_json::from_slice(&fs::read(scene.root.join("good")).unwrap()).unwrap();
     let turns = scene.agent(&scene.repo, &["turns", "--json"]);
+    let dir = aigit_plugin_kit::git::normalize_repo_path(scene.dir("a"));
     assert_eq!(
         input,
-        json!({"protocol":1,"agent":"codex","session":"sa","dir":scene.dir("a"),"start":turns["turns"][0]["start"]})
+        json!({"protocol":1,"agent":"codex","session":"sa","dir":dir,"start":turns["turns"][0]["start"]})
     );
     let path = scene.write("a", "f.txt", "changed\n");
     scene.host_reply(
