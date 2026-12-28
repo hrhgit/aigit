@@ -241,12 +241,11 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         eprintln!("aigit-agent: {e}");
     }
     drop(locked);
-    context.map_or(reply, |mut context| {
-        if let Some(hint) = compiler_hint.and_then(|hint| hint.note(call)) {
-            context.add_note(hint);
-        }
-        context.reply(&call.place)
-    })
+    let reply = context.map_or(reply, |context| context.reply(&call.place));
+    match compiler_hint.and_then(|hint| hint.note(call)) {
+        Some(hint) => delivery::hook::inline_warnings(call.replies, reply, &[hint.to_owned()]),
+        None => reply,
+    }
 }
 
 /// Record the HEAD observed by `agent` at an admitted hook (read directly from

@@ -15,7 +15,7 @@ fn cargo(scene: &Scene, dir: &str, args: &[&str]) -> Output {
     cmd.current_dir(scene.dir(dir)).args(args).output().unwrap()
 }
 
-fn workspace() -> Scene {
+fn workspace(host: &str) -> Scene {
     let scene = Scene::new("compiler-hint", &["seed", "a"]);
     scene.config("aigit.follow", "false");
     scene.write("seed", ".gitignore", "target/\n.cargo/config\n");
@@ -56,15 +56,25 @@ fn workspace() -> Scene {
     scene.aigit(&scene.dir("seed"), &["land"]);
     scene.settle();
     scene.aigit(&scene.dir("a"), &["sync"]);
-    scene.session_start("a", "a");
+    let mut start = base(&scene.dir("a"), "a", "SessionStart");
+    start["source"] = json!("startup");
+    scene.host_reply(host, &start);
     scene
 }
 
 fn fail(scene: &Scene, target: &[&str], expected_packages: &[&str]) -> String {
+    fail_host(scene, "claude", target, expected_packages)
+}
+
+fn fail_host(scene: &Scene, host: &str, target: &[&str], expected_packages: &[&str]) -> String {
     let mut args = vec!["check", "--offline", "--locked", "--message-format=json"];
     args.extend(target);
     let command = format!("cargo {}", args.join(" "));
-    scene.pre_bash("a", "a", "check", &command);
+    let mut pre = base(&scene.dir("a"), "a", "PreToolUse");
+    pre["tool_name"] = json!("Bash");
+    pre["tool_use_id"] = json!("check");
+    pre["tool_input"] = json!({"command": command});
+    scene.host_reply(host, &pre);
     let output = cargo(scene, "a", &args);
     assert!(!output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -78,13 +88,15 @@ fn fail(scene: &Scene, target: &[&str], expected_packages: &[&str]) -> String {
         packages,
         expected_packages.iter().map(|p| (*p).into()).collect()
     );
-    let mut post = base(&scene.dir("a"), "a", "PostToolUseFailure");
-    post["tool_name"] = json!("Bash");
-    post["tool_use_id"] = json!("check");
-    post["tool_input"] = json!({"command": command});
-    post["tool_response"] = json!({"stdout": stdout});
+    let mut post = pre;
+    post["hook_event_name"] = json!(if host == "codex" {
+        "PostToolUse"
+    } else {
+        "PostToolUseFailure"
+    });
+    post["tool_response"] = json!({"stdout": stdout, "exit_code": output.status.code()});
     post["error"] = json!("command failed");
-    Scene::said(&scene.hook(&post))
+    Scene::said(&scene.host_reply(host, &post))
 }
 
 fn cache_file(scene: &Scene) -> PathBuf {
@@ -94,7 +106,7 @@ fn cache_file(scene: &Scene) -> PathBuf {
 
 #[test]
 fn uncommitted_transitive_dependency_prevents_hint() {
-    let scene = workspace();
+    let scene = workspace("claude");
     scene.edit("a", "a", "other/src/lib.rs", "pub fn unrelated() {}\n");
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(reply.contains(HINT), "{reply}");
@@ -110,7 +122,7 @@ fn uncommitted_transitive_dependency_prevents_hint() {
 
 #[test]
 fn changed_build_configuration_prevents_hint() {
-    let scene = workspace();
+    let scene = workspace("claude");
     scene.edit("a", "a", "other/src/lib.rs", "pub fn unrelated() {}\n");
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(reply.contains(HINT), "{reply}");
@@ -142,18 +154,32 @@ fn changed_build_configuration_prevents_hint() {
 
 #[test]
 fn every_failing_package_must_be_disjoint() {
-    let scene = workspace();
+    let scene = workspace("codex");
     let flags = ["--workspace", "--keep-going", "-j2"];
-    let reply = fail(&scene, &flags, &["app", "peer"]);
+    let reply = fail_host(&scene, "codex", &flags, &["app", "peer"]);
     assert_eq!(reply.matches(HINT).count(), 1, "{reply}");
-    scene.edit("a", "a", "peer/README", "changed here\n");
-    let reply = fail(&scene, &flags, &["app", "peer"]);
+    scene.write("a", "peer/README", "changed here\n");
+    let mut edit = base(&scene.dir("a"), "a", "PostToolUse");
+    edit["tool_name"] = json!("apply_patch");
+    edit["tool_input"] = json!({"input": "*** Begin Patch\n*** Add File: peer/README\n+changed here\n*** End Patch"});
+    scene.host_reply("codex", &edit);
+    let reply = fail_host(&scene, "codex", &flags, &["app", "peer"]);
     assert!(!reply.contains(HINT), "{reply}");
 }
 
 #[test]
 fn own_landed_dependency_change_prevents_hint() {
-    let scene = workspace();
+    let scene = workspace("claude");
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(reply.contains(HINT), "{reply}");
+    scene.write("a", "other/src/lib.rs", "pub fn unrelated() {}\n");
+    scene.aigit(&scene.dir("a"), &["land"]);
+    scene.settle();
+    scene.aigit(&scene.dir("a"), &["sync"]);
+    assert_eq!(
+        scene.on_main("other/src/lib.rs").as_deref(),
+        Some("pub fn unrelated() {}\n")
+    );
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(reply.contains(HINT), "{reply}");
     scene.write("a", "leaf/src/lib.rs", "pub fn value() -> u32 { 2 }\n");
@@ -170,11 +196,12 @@ fn own_landed_dependency_change_prevents_hint() {
 
 #[test]
 fn changed_cargo_files_on_main_replace_the_cached_graph() {
-    let scene = workspace();
+    let scene = workspace("claude");
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(reply.contains(HINT), "{reply}");
     let cache = cache_file(&scene);
-    let original = std::fs::read(&cache).unwrap();
+    let read_graph = || serde_json::from_slice::<Value>(&std::fs::read(&cache).unwrap()).unwrap();
+    let original = read_graph();
 
     scene.write("seed", "other/README", "unrelated landing\n");
     scene.aigit(&scene.dir("seed"), &["land"]);
@@ -182,7 +209,9 @@ fn changed_cargo_files_on_main_replace_the_cached_graph() {
     scene.aigit(&scene.dir("a"), &["sync"]);
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(reply.contains(HINT), "{reply}");
-    assert_eq!(std::fs::read(&cache).unwrap(), original);
+    let followed = read_graph();
+    assert_ne!(followed["base"], original["base"]);
+    assert_eq!(followed["graph"], original["graph"]);
 
     let manifest = scene.dir("seed").join("app/Cargo.toml");
     let contents = std::fs::read_to_string(&manifest).unwrap();
@@ -204,5 +233,5 @@ fn changed_cargo_files_on_main_replace_the_cached_graph() {
     );
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(!reply.contains(HINT), "{reply}");
-    assert_ne!(std::fs::read(&cache).unwrap(), original);
+    assert_ne!(read_graph()["graph"], original["graph"]);
 }
