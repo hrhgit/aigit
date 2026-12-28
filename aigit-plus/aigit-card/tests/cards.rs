@@ -284,7 +284,7 @@ fn registration_is_repeatable_and_keeps_cards() {
                 ("aigit-multi.factRefresh.card", "60"),
             ] {
                 let config = lab.repo.git_try(&lab.a, &["config", "--get", key]);
-                assert_eq!(config.code == 0, on);
+                assert_eq!(config.code == 0, on, "{key} {config:?}");
                 if on {
                     assert_eq!(config.out.trim(), value)
                 }

@@ -19,7 +19,7 @@ use std::{fs, path::Path};
 const KEYS: [(&str, &str); 3] = [
     ("aigit-agent.turnstart.card", "v1"),
     ("aigit-multi.fact.card", "v1:both"),
-    ("aigit-multi.factrefresh.card", "60"),
+    ("aigit-multi.factRefresh.card", "60"),
 ];
 
 #[derive(Parser)]
