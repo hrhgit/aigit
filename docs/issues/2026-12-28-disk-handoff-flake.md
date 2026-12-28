@@ -2,6 +2,7 @@
 status: open
 area: aigit-disk
 seen: 2026-12-28 windows-wsl f84b404ab
+seen: 2026-12-28 windows-wsl 87776cba
 ---
 
 # 清理交接的测试偶尔失败：多出一圈空跑
