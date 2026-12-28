@@ -1,4 +1,4 @@
-//! 按源码时间戳判断目标二进制是否已最新，最新时跳过 `cargo build`，
+//! 按构建输入的时间戳判断目标二进制是否已最新，最新时跳过 `cargo build`，
 //! 避免集成测试与并发的 `cargo clippy` 在 `target/.cargo-lock` 上互等（followups #84）。
 
 use std::collections::{BTreeSet, VecDeque};
@@ -27,8 +27,8 @@ pub fn use_built_aigit(plugin_bin: impl AsRef<Path>) -> &'static Path {
 
 /// 按源码变化构建工作区里的某个可执行程序，返回与 `plugin_bin` 同目录下的路径。
 ///
-/// 若目标二进制已存在且修改时间严格晚于工作区根清单、`Cargo.lock` 以及 `package` 及其全部
-/// 工作区内路径依赖的 `Cargo.toml`、`build.rs` 和 `src/`（含目录时间戳，能感知删除文件），
+/// 若目标二进制已存在且修改时间严格晚于工作区根清单、`Cargo.lock`、版本信息所用的 Git 文件，
+/// 以及 `package` 及其全部工作区内路径依赖的 `Cargo.toml`、`build.rs` 和 `src/`（含目录时间戳），
 /// 则直接复用，不再调用 `cargo build`（设 `AIGIT_TEST_REBUILD=1` 可强制重编）。
 pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
     let dir = plugin_bin.parent().expect("bin dir");
@@ -70,23 +70,41 @@ fn workspace_root() -> Option<PathBuf> {
         .then(|| root.to_path_buf())
 }
 
-/// 判断已编好的二进制 `exe` 是否严格新于 `workspace_root` 中 `package` 及其传递路径依赖的全部源码。
+/// 判断已编好的二进制 `exe` 是否严格新于 `package` 的构建输入。
 pub fn is_bin_fresh(exe: &Path, workspace_root: &Path, package: &str) -> bool {
     let Ok(exe_mtime) = fs::metadata(exe).and_then(|m| m.modified()) else {
         return false;
     };
-    let Some(newest) = newest_source_mtime(workspace_root, package) else {
+    let Some(newest) = newest_input_mtime(workspace_root, package) else {
         return false;
     };
     exe_mtime > newest
 }
 
-fn newest_source_mtime(workspace_root: &Path, package: &str) -> Option<SystemTime> {
+fn newest_input_mtime(workspace_root: &Path, package: &str) -> Option<SystemTime> {
     let pkg_dir = find_package_dir(workspace_root, package)?;
     let mut newest = mtime(&workspace_root.join("Cargo.toml"))?;
     let lock = workspace_root.join("Cargo.lock");
     if lock.exists() {
         newest = newest.max(mtime(&lock)?);
+    }
+    // build.rs embeds the revision and dirty flag even for a checkout that
+    // touches only unrelated files. Follow the same Git inputs as Cargo.
+    if let Ok(dirs) = crate::git::discover_dirs(workspace_root, false) {
+        let head = dirs.git_dir.join("HEAD");
+        newest = newest.max(mtime(&head)?);
+        let contents = fs::read_to_string(head).ok()?;
+        let branch = contents.trim().strip_prefix("ref:").map(str::trim);
+        let inputs = [
+            Some(dirs.git_dir.join("index")),
+            Some(dirs.common_dir.join("packed-refs")),
+            branch.map(|name| dirs.common_dir.join(name)),
+        ];
+        for path in inputs.into_iter().flatten() {
+            if path.exists() {
+                newest = newest.max(mtime(&path)?);
+            }
+        }
     }
 
     let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
@@ -353,22 +371,6 @@ mod tests {
         fs::write(&exe, "bin").unwrap();
         assert!(is_bin_fresh(&exe, &root, "app"));
 
-        // A checkout can change the embedded commit without changing any sources.
-        let git = root.join(".git");
-        fs::create_dir_all(git.join("objects")).unwrap();
-        fs::create_dir_all(git.join("refs/heads")).unwrap();
-        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(git.join("refs/heads/main"), "1".repeat(40)).unwrap();
-        assert!(!is_bin_fresh(&exe, &root, "app"));
-        std::thread::sleep(Duration::from_millis(25));
-        fs::write(&exe, "bin").unwrap();
-        assert!(is_bin_fresh(&exe, &root, "app"));
-        std::thread::sleep(Duration::from_millis(25));
-        fs::write(git.join("refs/heads/main"), "2".repeat(40)).unwrap();
-        assert!(!is_bin_fresh(&exe, &root, "app"));
-        std::thread::sleep(Duration::from_millis(25));
-        fs::write(&exe, "bin").unwrap();
-
         // Editing dev-dependency does NOT invalidate the bin.
         std::thread::sleep(Duration::from_millis(25));
         fs::write(
@@ -391,6 +393,19 @@ mod tests {
         // Deleting a file in transitive dep updates dir mtime -> stale.
         std::thread::sleep(Duration::from_millis(25));
         fs::remove_file(root.join("crates/core/src/extra.rs")).unwrap();
+        assert!(!is_bin_fresh(&exe, &root, "app"));
+
+        // A checkout can change the embedded commit without changing any sources.
+        let git = root.join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("refs/heads/main"), "1".repeat(40)).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(&exe, "bin").unwrap();
+        assert!(is_bin_fresh(&exe, &root, "app"));
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(git.join("refs/heads/main"), "2".repeat(40)).unwrap();
         assert!(!is_bin_fresh(&exe, &root, "app"));
 
         // Real workspace root resolves `aigit` and sees a newly written file as fresh.

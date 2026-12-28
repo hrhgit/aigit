@@ -1,6 +1,6 @@
 //! 插件集成测试共用的构建、隔离仓库、锁等待与辅助工具。
 //!
-//! - [`aigit_bin`] / [`build_bin`]：按源码时间戳决定是否调用 `cargo build`（避免与并发
+//! - [`aigit_bin`] / [`build_bin`]：按构建输入时间戳决定是否调用 `cargo build`（避免与并发
 //!   `cargo clippy` 在 `target/.cargo-lock` 上互等）。
 //! - [`test_path`]：构造剥离宿主机已装 `aigit`/`aigit-*` 目录的隔离 `PATH`。
 //! - [`TestRepo`] / [`RunOut`]：建临时隔离仓库、硬链接测试二进制、统一隔离调用者的仓库和会话、
