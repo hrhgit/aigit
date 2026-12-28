@@ -110,6 +110,86 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
     }
 }
 
+/// 自用版排在上个稳定版之后、下个稳定版之前，后来的提交总比先前的新。
+#[test]
+fn package_script_dev_version_counts_commits_since_the_last_stable_tag() {
+    let lab = Lab::empty("package-dev-version");
+    let src = lab.root.join("src");
+    fs::create_dir_all(src.join("release")).unwrap();
+    fs::create_dir_all(src.join("aigit/src")).unwrap();
+    fs::copy(
+        repo_root().join("release/package.sh"),
+        src.join("release/package.sh"),
+    )
+    .unwrap();
+    fs::write(src.join("aigit/src/main.rs"), "fn main() {}\n").unwrap();
+    let set_version = |version: &str| {
+        let manifest =
+            format!("[package]\nname = \"aigit\"\nversion = \"{version}\"\nedition = \"2024\"\n");
+        fs::write(src.join("aigit/Cargo.toml"), manifest).unwrap();
+    };
+    fs::write(
+        src.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"aigit\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let commit = || {
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "c"]);
+        git(&["rev-parse", "HEAD"])[..8].to_owned()
+    };
+    let package = |args: &[&str]| {
+        let out = Command::new("bash")
+            .arg(src.join("release/package.sh"))
+            .args(["--dry-run", "--target", "x86_64-unknown-linux-gnu"])
+            .args(args)
+            .env("AIGIT_RELEASE_DIR", lab.root.join("rel"))
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let expect = |version: String| {
+        let (ok, text) = package(&["--dev"]);
+        assert!(ok, "{text}");
+        let name = format!("/{version}/aigit-{version}-x86_64-unknown-linux-gnu.tar.gz");
+        assert!(text.contains(&name), "want {name}:\n{text}");
+    };
+
+    git(&["init", "-q", "-b", "main"]);
+    set_version("0.4.9");
+    commit();
+    let (ok, text) = package(&["--dev"]);
+    assert!(!ok && text.contains("git fetch --tags"), "{text}");
+
+    git(&["tag", "v0.4.9"]);
+    let one = commit();
+    expect(format!("0.4.10-dev.1+{one}"));
+    // 预发布标签不算稳定版；版本号已经先改好时，就是那一版的自用版。
+    git(&["tag", "v0.5.0-rc.1"]);
+    set_version("0.5.0");
+    let two = commit();
+    expect(format!("0.5.0-dev.2+{two}"));
+
+    for extra in [["--version", "0.5.0"], ["--plugin", "disk"]] {
+        let (ok, text) = package(&["--dev", extra[0], extra[1]]);
+        assert!(!ok && text.contains("--dev"), "{text}");
+    }
+}
+
 #[test]
 fn package_script_dry_run_multi_defaults_and_flag() {
     let pro = [
@@ -475,6 +555,8 @@ pub(super) fn assert_default_linux_archive(
         "/bin/aigit-platform\n",
         "/bin/aigit-plugins\n",
         "/bin/aigit-review\n",
+        "/bin/aigit-upgrade\n",
+        "/install.sh\n",
         "/hosts/agy/plugin.json\n",
         "/hosts/agy/hooks.json\n",
         "/hosts/claude/.claude-plugin/plugin.json\n",

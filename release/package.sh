@@ -16,6 +16,7 @@ WITH_MULTI=0
 NATIVE_GLIBC=0
 LINUX_GLIBC_VERSION="2.28"
 DRY_RUN=0
+DEV=0
 ALLOW_VERSION_MISMATCH=0
 
 usage() {
@@ -24,6 +25,8 @@ usage() {
 
 选项：
   --version <X.Y.Z>         发行版本号（默认取所打程序的 Cargo 版本）
+  --dev                     自用版：版本号按提交算成 X.Y.Z-dev.<上个稳定标签之后的提交数>+<提交号>，
+                            排在上个稳定版之后、下个稳定版之前，后来的提交总比先前的新
   --plugin <名字>            只打一个独立插件包（清单来自 release/plugins/<名字>.json）
   --target <triple>         目标平台 triple（默认当前 rustc host，如 x86_64-unknown-linux-gnu）
                             支持 Linux（.tar.gz）、Windows（x86_64-pc-windows-gnu，.zip）、
@@ -89,6 +92,10 @@ while [ $# -gt 0 ]; do
             DRY_RUN=1
             shift
             ;;
+        --dev)
+            DEV=1
+            shift
+            ;;
         --allow-version-mismatch)
             ALLOW_VERSION_MISMATCH=1
             shift
@@ -102,6 +109,10 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$DEV" -eq 1 ] && { [ -n "$VERSION" ] || [ -n "$PLUGIN" ]; }; then
+    die "检查参数" "--dev 自己算版本号，不能与 --version 或 --plugin 一起使用"
+fi
 
 if [ -n "$PLUGIN" ]; then
     if [ "$WITH_READFS" -eq 1 ] || [ "$WITH_MULTI" -eq 1 ] || [ "$ALLOW_VERSION_MISMATCH" -eq 1 ]; then
@@ -139,7 +150,18 @@ for p in m["packages"]:
         print(p["version"])
         sys.exit(0)
 ')"
-    if [ -z "$VERSION" ]; then
+    if [ "$DEV" -eq 1 ]; then
+        # 形如 v0.4.0-122-g46127e97
+        DESCRIBED="$(git -C "$REPO_ROOT" describe --tags --long --match 'v[0-9]*' --exclude 'v*-*' HEAD)" \
+            || die "计算自用版版本号" "当前提交往前找不到稳定版标签（vX.Y.Z）" "先取回标签：git fetch --tags"
+        LAST_STABLE="${DESCRIBED%-*-g*}"; LAST_STABLE="${LAST_STABLE#v}"
+        SINCE="${DESCRIBED%-g*}"; SINCE="${SINCE##*-}"
+        NEXT_STABLE="${WS_VERSION%%-*}"
+        if [ "$NEXT_STABLE" = "$LAST_STABLE" ]; then
+            NEXT_STABLE="${LAST_STABLE%.*}.$((${LAST_STABLE##*.} + 1))"
+        fi
+        VERSION="${NEXT_STABLE}-dev.${SINCE}+$(git -C "$REPO_ROOT" rev-parse HEAD | cut -c1-8)"
+    elif [ -z "$VERSION" ]; then
         VERSION="$WS_VERSION"
     elif [ "$VERSION" != "$WS_VERSION" ] && [ "$ALLOW_VERSION_MISMATCH" -eq 0 ]; then
         die "检查版本号" \
@@ -452,6 +474,12 @@ if [ -n "$PLUGIN" ]; then
     fi
     printf '%s\n' "$PACKAGE_MANIFEST" | python3 -m json.tool > "$PKG_DIR/plugin.json"
 else
+    # 安装脚本随包带上，装好以后 aigit upgrade 用它换版和退回。
+    if [ "$PLATFORM" = windows ]; then
+        cp "$SCRIPT_DIR/install.ps1" "$PKG_DIR/install.ps1"
+    else
+        cp "$SCRIPT_DIR/install.sh" "$PKG_DIR/install.sh"
+    fi
     mkdir -p "$PKG_DIR/hosts"
     if [ -d "$HOSTS_SRC" ]; then
         cp -a "$HOSTS_SRC/." "$PKG_DIR/hosts/"

@@ -28,6 +28,7 @@ members = [
     "aigit-plus/aigit-review",
     "aigit-plus/aigit-setup",
     "aigit-plus/aigit-test",
+    "aigit-plus/aigit-upgrade",
     "aigit-plus/aigit-web",
     "aigit-plus/aigit-web-kit",
     "aigit-integrations/aigit-github",

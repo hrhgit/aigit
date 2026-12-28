@@ -431,6 +431,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-upgrade"
+version = "0.4.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "semver",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-versions"
 version = "0.4.0"
 dependencies = [

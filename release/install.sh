@@ -142,6 +142,7 @@ find_local_version_archive() {
     return 1
 }
 
+# 已装的当前版本也参加比较，比发行包都新时答的路径是空的，免得重跑安装反而降级。
 find_latest_local_archive() {
     rel_dir="$1"; plat="$2"
     [ -d "$rel_dir" ] || return 1
@@ -161,6 +162,7 @@ find_latest_local_archive() {
             ver="${ver#v}"
             printf '%s\t0\t%s\n' "$ver" "$f"
         done
+        printf '%s\t-1\t\n' "$(current_version || true)"
     } | LC_ALL=C awk -F '\t' '
         function is_semver(v) {
             return (v ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/)
@@ -197,13 +199,14 @@ find_latest_local_archive() {
         {
             v = $1; prio = $2 + 0; path = $3
             if (!is_semver(v)) next
+            if (path != "") found = 1
             if (!have) { best_v = v; best_p = prio; best_path = path; have = 1 }
             else {
                 c = cmp_semver(v, best_v)
                 if (c > 0 || (c == 0 && prio > best_p)) { best_v = v; best_p = prio; best_path = path }
             }
         }
-        END { if (have) printf "%s\t%s\n", best_v, best_path }
+        END { if (found) printf "%s\t%s\n", best_v, best_path }
     '
 }
 
@@ -624,6 +627,12 @@ if [ -z "$FROM" ]; then
             "请先在仓库根目录运行 release/package.sh --target $TARGET 打包，或用 --from 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / --base-url 指定来源"
         REQ_VERSION="$(printf '%s' "$best_entry" | cut -f1)"
         FROM="$(printf '%s' "$best_entry" | cut -f2-)"
+        if [ -z "$FROM" ]; then
+            printf '已装的版本 %s 比 %s 里的发行包都新，无需改动。要换成其中某一版，请用 --version 指定。\n' "$REQ_VERSION" "$RELEASE_DIR"
+            ensure_path
+            if [ "$DRY_RUN" -eq 0 ]; then install_skills "$INSTALL_ROOT/current/skills"; fi
+            exit 0
+        fi
         if [ "$DRY_RUN" -eq 0 ]; then
             printf '在本机发行目录 %s 中找到最新版本 %s：%s\n' "$RELEASE_DIR" "$REQ_VERSION" "$FROM"
         fi

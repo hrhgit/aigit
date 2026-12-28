@@ -49,8 +49,21 @@ pub fn run(home: &Path) -> Result<bool> {
     };
     let watch = platform::ExeWatch::for_current_exe();
     let mut busy: HashMap<PathBuf, JoinHandle<Value>> = HashMap::new();
-    let mut done: BTreeMap<PathBuf, Value> = BTreeMap::new();
+    // 换版后先沿用上次的结果，等各仓库重新核对完再换掉。
+    let mut done: BTreeMap<PathBuf, Value> = last(home)["repos"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(dir, said)| (PathBuf::from(dir), said.clone()))
+        .collect();
     let (mut next, started) = (Instant::now(), now());
+    let save = |done: &BTreeMap<PathBuf, Value>| {
+        let state = json!({"pid":std::process::id(),"started":started,"repos":done});
+        let path = home.join("state.json");
+        fsutil::write_atomic(&path, state.to_string().as_bytes(), false, false)
+    };
+    // 一起来就写，外面才看得出现在跑的是新起的这一个。
+    save(&done)?;
     loop {
         let leaving = watch.as_ref().filter(|w| w.has_changed());
         if leaving.is_none() && Instant::now() >= next {
@@ -78,13 +91,7 @@ pub fn run(home: &Path) -> Result<bool> {
             done.insert(dir.clone(), said);
         }
         if !ready.is_empty() {
-            let state = json!({"pid":std::process::id(),"started":started,"repos":done});
-            fsutil::write_atomic(
-                &home.join("state.json"),
-                state.to_string().as_bytes(),
-                false,
-                false,
-            )?;
+            save(&done)?;
         }
         if let Some(watch) = leaving.filter(|_| busy.is_empty()) {
             drop(lock);

@@ -116,8 +116,9 @@ function Find-LocalVersionArchive {
     return ""
 }
 
+# 已装的当前版本也参加比较，比发行包都新时答的路径是空的，免得重跑安装反而降级。
 function Find-LatestLocalArchive {
-    param([string]$Dir, [string]$Plat)
+    param([string]$Dir, [string]$Plat, [string]$CurrentVer)
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $null }
     $best = $null
     $candidates = New-Object System.Collections.Generic.List[object]
@@ -133,6 +134,9 @@ function Find-LatestLocalArchive {
         $ver = Strip-LeadingV $f.Name.Substring(6, $f.Name.Length - 6 - $suffix.Length)
         $candidates.Add(@{ Ver = $ver; Prio = 0; Path = $f.FullName })
     }
+    $found = @($candidates | Where-Object { $null -ne (Parse-SemVer $_.Ver) }).Count -gt 0
+    if (-not $found) { return $null }
+    $candidates.Add(@{ Ver = $CurrentVer; Prio = -1; Path = "" })
     foreach ($c in $candidates) {
         $parsed = Parse-SemVer $c.Ver
         if ($null -eq $parsed) { continue }
@@ -600,12 +604,18 @@ if (-not $From) {
         if (-not (Test-Path -LiteralPath $ReleaseDir -PathType Container)) {
             Fail-Step "查找本机发行包" "本机发行目录不存在：$ReleaseDir（目标平台：$Target）" "请先运行 release/package.sh --target $Target 打包到 ~/aigit-releases/<版本>/，或用 -From 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / -BaseUrl 指定来源"
         }
-        $best = Find-LatestLocalArchive $ReleaseDir $Target
+        $best = Find-LatestLocalArchive $ReleaseDir $Target (Get-CurrentVersion $InstallDir)
         if ($null -eq $best) {
             Fail-Step "查找本机发行包" "在 $ReleaseDir 下未找到目标平台 $Target 的发行包（期望 <版本>\aigit-<版本>-$Target.zip）" "请先运行 release/package.sh --target $Target 打包，或用 -From 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / -BaseUrl 指定来源"
         }
         $ReqVersion = $best.Ver
         $From = $best.Path
+        if (-not $From) {
+            Write-Host "已装的版本 $ReqVersion 比 $ReleaseDir 里的发行包都新，无需改动。要换成其中某一版，请用 -Version 指定。"
+            Ensure-UserPath $InstallDir
+            if (-not $DryRun) { Install-Skills (Join-Path (Join-Path $InstallDir "current") "skills") }
+            exit 0
+        }
         if (-not $DryRun) { Write-Host "在本机发行目录 $ReleaseDir 中找到最新版本 ${ReqVersion}：$From" }
     }
 }

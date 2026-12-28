@@ -98,8 +98,9 @@ fn run(cli: &Cli) -> Result<()> {
                 rows.push(json!({"dir":dir,"last":said}));
             }
             let pid = running.then(|| last["pid"].clone());
+            let started = running.then(|| last["started"].clone());
             (
-                json!({"ok":true,"running":running,"pid":pid,"repos":rows}),
+                json!({"ok":true,"running":running,"pid":pid,"started":started,"repos":rows}),
                 lines.join("\n"),
             )
         }

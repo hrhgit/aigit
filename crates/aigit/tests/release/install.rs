@@ -456,6 +456,41 @@ fn install_script_local_releases_semver_and_missing_errors() {
     assert_eq!(installed_version_out(&home), "aigit 0.3.0-rc.10 (deadbeef)");
 }
 
+/// 装着自用版时重跑安装，不会被发行目录里旧的稳定版换下去。
+#[test]
+fn install_script_rerun_never_downgrades() {
+    let lab = Lab::empty("install-no-downgrade");
+    let home = lab.root.join("home");
+    let pkgs = lab.root.join("pkgs");
+    fs::create_dir_all(&pkgs).unwrap();
+    let release = |version: &str| {
+        let dir = home.join("aigit-releases").join(version);
+        fs::create_dir_all(&dir).unwrap();
+        make_fake_archive(&dir, version);
+    };
+    let rerun = |args: &[&str]| {
+        let (code, out, err) = run_install(&home, args);
+        assert_eq!(code, 0, "out={out} err={err}");
+        let current = fs::read_link(home.join(".local/aigit/current")).unwrap();
+        (current.to_string_lossy().into_owned(), out)
+    };
+    release("0.4.0");
+    let dev = "0.4.1-dev.9+0a1b2c3d";
+    let (archive, _) = make_fake_archive(&pkgs, dev);
+    rerun(&["--from", archive.to_str().unwrap()]);
+
+    let (current, out) = rerun(&["--dry-run"]);
+    assert!(current == dev && !out.contains("将原子切换"), "{out}");
+    assert_eq!(rerun(&[]).0, dev);
+    // 指明要旧版就照办；发行目录里有更新的就换过去。
+    assert_eq!(rerun(&["--version", "0.4.0"]).0, "0.4.0");
+    assert_eq!(rerun(&["--version", dev]).0, dev);
+    release("0.4.1-dev.10+4e5f6a7b");
+    assert_eq!(rerun(&[]).0, "0.4.1-dev.10+4e5f6a7b");
+    release("0.4.1");
+    assert_eq!(rerun(&[]).0, "0.4.1");
+}
+
 #[test]
 fn install_script_explicit_url_profile_and_no_hardcoded_urls() {
     let lab = Lab::empty("install-url-profile");

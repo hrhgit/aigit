@@ -1,0 +1,10 @@
+[package]
+name = "aigit-upgrade"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+clap.workspace = true
+semver = "1"
+serde_json.workspace = true
