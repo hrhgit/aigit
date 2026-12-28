@@ -86,6 +86,15 @@ impl Target {
         }
     }
 
+    fn up_to_date(&self, now: &Current) -> String {
+        match self {
+            Self::Stable { version, .. } if *version != now.version => {
+                format!("装着 {}，比最新稳定版 {version} 新，不用换", now.name())
+            }
+            _ => format!("装着 {}，已经是最新，不用换", now.name()),
+        }
+    }
+
     fn to_json(&self) -> Value {
         match self {
             Self::Stable { version, .. } => json!({"version":version,"commit":null}),
@@ -126,13 +135,13 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 target.name()
             )
         } else {
-            format!("装着 {}，{}不比它新", before.name(), target.name())
+            target.up_to_date(&before)
         };
         let answer = json!({"ok":true,"current":before.to_json(),"available":target.to_json(),"newer":newer});
         return Ok((answer, text));
     }
     if !newer {
-        let text = format!("装着 {}，{}不比它新，不用换", before.name(), target.name());
+        let text = target.up_to_date(&before);
         let current = before.to_json();
         let answer = json!({"ok":true,"changed":false,"from":current,"to":current,"daemon":null});
         return Ok((answer, text));
