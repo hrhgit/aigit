@@ -115,6 +115,20 @@ fn refresh_updates_only_the_changed_local_snapshot_and_empty_reports_clear_old_e
 }
 
 #[test]
+fn clearing_the_receivers_default_agent_survives_a_late_copy() {
+    let mut mail = state(json!({}));
+    mail.update_default_agent("a", 20, Some("codex".into()));
+    mail.update_default_agent("b", 20, Some("claude".into()));
+    let previous = mail.clone();
+    mail.update_default_agent("b", 20, None);
+    mail.merge(previous).unwrap();
+    let directory = mail.directory();
+    assert_eq!(directory.default_agents["a"].agent.as_deref(), Some("codex"));
+    assert!(directory.default_agents["b"].agent.is_none());
+    assert_eq!(directory.default_agents["b"].seen_at, 21);
+}
+
+#[test]
 fn base_or_destination_conflicts_are_still_errors() {
     let original = state(json!({}));
     for key in [

@@ -197,12 +197,19 @@ fn machines_share_board_values_and_direct_messages() {
     assert_eq!(full_history["changes"].as_array().unwrap().len(), 3);
 
     let recipient = receiver.machine_id();
+    sender.config("aigit-message.defaultAgent", "claude");
+    let refused = run(sender, "message", &["send", &recipient, "missing recipient"]);
+    assert_ne!(refused.code, 0, "{refused:?}");
+    assert_eq!(refused.json["error"], "to_agent_required");
+    receiver.config("aigit-message.defaultAgent", "codex");
+    assert_ok(&run(receiver, "message", &["sessions"]));
     let sent = assert_ok(&run(
         sender,
         "message",
         &["send", &recipient, "Please review the plan"],
     ));
     assert_eq!(sent["message"]["to_machine"], recipient);
+    assert_eq!(sent["message"]["clock"], 1);
     assert_eq!(sent["message"]["to_agent"], "codex");
     assert_eq!(sent["message"]["to_session"], "@new:v1");
     let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
@@ -210,13 +217,15 @@ fn machines_share_board_values_and_direct_messages() {
     assert_eq!(inbox["messages"][0]["body"], "Please review the plan");
     let attempt = &inbox["deliveries"][0]["attempts"][0];
     assert_eq!(attempt["outcome"]["code"], "no_dispatcher", "{attempt}");
-    sender.config("aigit-message.defaultAgent", "claude");
-    for (extra, expected) in [(&[][..], "claude"), (&["--to-agent", "demo"][..], "demo")] {
-        let args = [&["send", &recipient, "check"][..], extra].concat();
-        let sent = assert_ok(&run(sender, "message", &args));
-        assert_eq!(sent["message"]["to_agent"], expected);
-        assert_eq!(sent["message"]["to_session"], "@new:v1");
-    }
+    let explicit = assert_ok(&run(sender, "message", &["send", "receiver", "check", "--to-agent", "demo"]));
+    assert_eq!(explicit["message"]["to_agent"], "demo");
+    assert_eq!(explicit["message"]["to_session"], "@new:v1");
+    receiver.config_unset("aigit-message.defaultAgent");
+    assert_ok(&run(receiver, "message", &["sessions"]));
+    let removed = run(sender, "message", &["send", &recipient, "no longer configured"]);
+    assert_eq!(removed.json["error"], "to_agent_required", "{removed:?}");
+    let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 2);
     cluster.stop_and_assert_clean();
 }
 
@@ -287,6 +296,21 @@ fn messages_resolve_machine_names_and_session_titles() {
         assert_eq!(sessions[0]["title"], "Remote communication test");
     }
 
+    let title = "Remote communication test";
+    for args in [
+        &["send", title, "title only"][..],
+        &["send", "receiver", "by title", "--to-session", title][..],
+        &["send", &receiver_id, "by id", "--to-session", "session-named"][..],
+    ] {
+        let missing = run(sender, "message", args);
+        assert_eq!(missing.json["error"], "to_agent_required", "{missing:?}");
+    }
+    receiver.config("aigit-message.defaultAgent", "claude");
+    assert_ok(&run(receiver, "message", &["sessions"]));
+    let mismatch = run(sender, "message", &["send", title, "wrong agent"]);
+    assert_eq!(mismatch.json["error"], "to_agent_required", "{mismatch:?}");
+    receiver.config("aigit-message.defaultAgent", "codex");
+    assert_ok(&run(receiver, "message", &["sessions"]));
     let named = assert_ok(&run(
         sender,
         "message",
@@ -402,7 +426,7 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
     assert_ok(&run(
         sender,
         "message",
-        &["send", &dest, "下一轮", "--to-session", session],
+        &["send", &dest, "下一轮", "--to-agent", "codex", "--to-session", session],
     ));
 
     receiver.run_once_ok();
