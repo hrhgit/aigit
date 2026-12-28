@@ -2,7 +2,7 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail, unknown_session, unreadable},
 };
 use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
@@ -19,17 +19,17 @@ pub(super) fn find_marker(
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
     recent::find_marker(open(session)?, marker, delivered, |record| {
-        window.is_some_and(|window| covers_turn(record, window))
+        window.as_ref().is_some_and(|window| covers_turn(record, window))
     })
 }
 
-fn covers_turn(record: &Value, window: MarkerWindow) -> bool {
+fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
     matches!(window.route, Some(SessionRoute::Tell | SessionRoute::NextTool))
         && record["isSidechain"] != true
         && record["type"] == "system"
         && (record["subtype"] == "turn_duration"
             || record["subtype"] == "stop_hook_summary" && record["preventedContinuation"] == false)
-        && window.covers(seconds(&record["timestamp"]))
+        && window.covers(millis(&record["timestamp"]))
 }
 
 fn open(session: &str) -> Result<File, LaunchError> {
@@ -114,4 +114,23 @@ fn reads_text_and_tool_calls_but_not_results_or_subagents() {
         ]
     );
     assert_eq!(said[0].at, Some(5));
+}
+
+#[test]
+fn hook_input_counts_and_a_continuing_stop_is_inconclusive() {
+    let marker = "[aigit-message:a:1]";
+    let mut record = serde_json::json!({
+        "type":"attachment","attachment":{"type":"hook_additional_context","content":[marker]}
+    });
+    assert!(delivered(&record, marker));
+    record["isSidechain"] = serde_json::json!(true);
+    assert!(!delivered(&record, marker));
+    let mut end = serde_json::json!({
+        "type":"system","subtype":"stop_hook_summary","timestamp":"1970-01-01T00:00:07Z",
+        "preventedContinuation":true
+    });
+    let window = MarkerWindow { after: 6500, route: Some(SessionRoute::Tell), turn: None };
+    assert!(!covers_turn(&end, &window));
+    end["preventedContinuation"] = serde_json::json!(false);
+    assert!(covers_turn(&end, &window));
 }

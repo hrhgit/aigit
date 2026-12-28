@@ -48,7 +48,11 @@ pub enum WakeOutcome {
 pub enum SteerOutcome {
     Delivered { turn: String },
     Failed { error: String, message: String },
-    Uncertain { message: String },
+    Uncertain {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+    },
 }
 
 impl SteerOutcome {

@@ -3,7 +3,7 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, MarkerWindow, Said, Who, has_marker, millis, seconds, tail, unknown_session, unreadable},
 };
 use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
@@ -23,17 +23,24 @@ pub(super) fn find_marker(
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
     recent::find_marker(open(session)?, marker, delivered, |record| {
-        window.is_some_and(|window| covers_turn(record, window))
+        window.as_ref().is_some_and(|window| covers_turn(record, window))
     })
 }
 
-fn covers_turn(record: &Value, window: MarkerWindow) -> bool {
+fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
     // Native queue entries, including idle wakes through tell, may outlive
     // this turn and only enter the transcript when consumed.
-    matches!(window.route, Some(SessionRoute::Steer | SessionRoute::NextTool))
+    let for_turn = match window.route {
+        Some(SessionRoute::Steer) => window.turn.as_deref().is_some_and(|turn| {
+            record["payload"]["turn_id"].as_str() == Some(turn)
+        }),
+        Some(SessionRoute::NextTool) => true,
+        _ => false,
+    };
+    for_turn
         && record["type"] == "event_msg"
         && matches!(record["payload"]["type"].as_str(), Some("task_complete" | "turn_aborted"))
-        && window.covers(seconds(&record["timestamp"]))
+        && window.covers(millis(&record["timestamp"]))
 }
 
 fn open(session: &str) -> Result<File, LaunchError> {
@@ -123,4 +130,33 @@ fn reads_what_the_user_typed_the_answer_and_tool_calls() {
             (Who::Tool, "exec ls")
         ]
     );
+}
+
+#[test]
+fn checks_the_pinned_steer_turn_and_keeps_queue_absence_unknown() {
+    let marker = "[aigit-message:a:1]";
+    let end_turn = r#"{"timestamp":"1970-01-01T00:00:08Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}"#;
+    let mut window = MarkerWindow {
+        after: 7500,
+        route: Some(SessionRoute::Steer),
+        turn: Some("t1".into()),
+    };
+    let scan = |log: &str, window: &MarkerWindow| {
+        recent::find_marker(log.as_bytes(), marker, delivered, |row| covers_turn(row, window))
+            .unwrap()
+    };
+    assert_eq!(scan(end_turn, &window), MarkerMatch::Missing);
+    window.turn = Some("t2".into());
+    assert_eq!(scan(end_turn, &window), MarkerMatch::Unknown);
+    window.route = Some(SessionRoute::NextTool);
+    assert_eq!(scan(end_turn, &window), MarkerMatch::Missing);
+    window.route = Some(SessionRoute::Queue);
+    assert_eq!(scan(end_turn, &window), MarkerMatch::Unknown);
+    for role in ["user", "developer", "assistant"] {
+        let line = serde_json::json!({
+            "type":"response_item","payload":{"type":"message","role":role,"content":[{"text":marker}]}
+        });
+        let expected = if role == "assistant" { MarkerMatch::Unknown } else { MarkerMatch::Found };
+        assert_eq!(scan(&line.to_string(), &window), expected);
+    }
 }

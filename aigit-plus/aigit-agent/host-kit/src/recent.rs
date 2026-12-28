@@ -41,14 +41,17 @@ pub struct RecentFrame {
     pub window: Option<MarkerWindow>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MarkerWindow {
+    /// Unix milliseconds, on the machine holding the transcript.
     pub after: i64,
     pub route: Option<SessionRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 impl MarkerWindow {
-    pub fn covers(self, at: Option<i64>) -> bool {
+    pub fn covers(&self, at: Option<i64>) -> bool {
         at.is_some_and(|at| at > self.after)
     }
 }
@@ -173,6 +176,17 @@ pub fn seconds(value: &Value) -> Option<i64> {
     Some(days * 86_400 + part(11..13)? * 3600 + part(14..16)? * 60 + part(17..19)?)
 }
 
+pub fn millis(value: &Value) -> Option<i64> {
+    let fraction = value.as_str()?.strip_suffix('Z')?.get(19..)?;
+    let mut out = seconds(value)? * 1000;
+    if let Some(fraction) = fraction.strip_prefix('.') {
+        for (digit, place) in fraction.chars().zip([100, 10, 1]) {
+            out += i64::from(digit.to_digit(10)?) * place;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +215,29 @@ mod tests {
         assert_eq!(at("2026-12-28T13:37:15.766Z"), Some(1_798_465_035));
         assert_eq!(at("2024-02-29T00:00:00Z"), Some(1_709_164_800));
         assert_eq!(at("later"), None);
+        assert_eq!(millis(&json!("1970-01-01T00:00:05.78Z")), Some(5780));
+        assert_eq!(millis(&json!("1970-01-01T00:00:05.789321Z")), Some(5789));
+    }
+
+    #[test]
+    fn marker_search_requires_a_complete_window_for_absence() {
+        let marker = "[aigit-message:a:1]";
+        let scan = |log: &str| {
+            find_marker(
+                log.as_bytes(),
+                marker,
+                |record, marker| has_marker(&record["text"], marker),
+                |record| record["type"] == "end",
+            )
+            .unwrap()
+        };
+        assert_eq!(scan("{\"text\":\"something else\"}\n"), MarkerMatch::Unknown);
+        assert_eq!(scan("{\"type\":\"end\"}\n"), MarkerMatch::Missing);
+        assert_eq!(scan("{\"type\":\"end\"}\n{"), MarkerMatch::Unknown);
+        let text = format!("{}\n{marker}\nrest", "x".repeat(3000));
+        let full = format!("{{\n{}\n", json!({"text":text}));
+        assert_eq!(scan(&full), MarkerMatch::Found);
+        let quoted = format!("{}\n", json!({"type":"end","text":format!("look at {marker}")}));
+        assert_eq!(scan(&quoted), MarkerMatch::Missing);
     }
 }

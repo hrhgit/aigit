@@ -83,9 +83,13 @@ fn steer_over(
         Ok(result) if result["turnId"] == turn => SteerOutcome::Delivered { turn },
         Ok(_) => SteerOutcome::Uncertain {
             message: "Codex 没有确认目标回合".into(),
+            turn: Some(turn),
         },
         Err(RpcError::Rejected(why)) => SteerOutcome::failed("steer_rejected", why),
-        Err(RpcError::Transport(message)) => SteerOutcome::Uncertain { message },
+        Err(RpcError::Transport(message)) => SteerOutcome::Uncertain {
+            message,
+            turn: Some(turn),
+        },
     }
 }
 

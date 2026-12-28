@@ -5,7 +5,7 @@ use aigit_host_kit::recent::MarkerWindow;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(super) const USAGE: &str = "用法：aigit agent recent <宿主名> <会话号> [--last <条数> | --find <标记> [--after <时间戳> [--route <投递方式>]]] [--json]";
+pub(super) const USAGE: &str = "用法：aigit agent recent <宿主名> <会话号> [--last <条数> | --find <标记> [--after <时间戳> [--route <投递方式>] [--turn <回合号>]]] [--json]";
 const LAST: usize = 5;
 
 pub(super) fn command(cwd: &Path, args: &[String]) -> Value {
@@ -38,6 +38,7 @@ fn parse(args: &[String]) -> Option<Request<'_>> {
     let mut marker = None;
     let mut after = None;
     let mut route = None;
+    let mut turn = None;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
@@ -46,6 +47,7 @@ fn parse(args: &[String]) -> Option<Request<'_>> {
             "--find" => marker = Some(args.next().filter(|s| !s.trim().is_empty() && !s.contains(['\n', '\r']))?),
             "--after" => after = Some(args.next()?.parse().ok().filter(|t| *t >= 0)?),
             "--route" => route = Some(args.next()?.parse().ok()?),
+            "--turn" => turn = Some(args.next().filter(|id| !id.trim().is_empty())?.to_owned()),
             _ if arg.starts_with('-') => return None,
             _ => names.push(arg),
         }
@@ -55,7 +57,7 @@ fn parse(args: &[String]) -> Option<Request<'_>> {
     };
     if last.is_some() && marker.is_some()
         || after.is_some() && marker.is_none()
-        || route.is_some() && after.is_none()
+        || (route.is_some() || turn.is_some()) && after.is_none()
     {
         return None;
     }
@@ -64,7 +66,7 @@ fn parse(args: &[String]) -> Option<Request<'_>> {
         session,
         last: last.unwrap_or(LAST),
         marker,
-        window: after.map(|after| MarkerWindow { after, route }),
+        window: after.map(|after| MarkerWindow { after, route, turn }),
     })
 }
 

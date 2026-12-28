@@ -29,7 +29,7 @@ pub(super) fn find_marker(
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
     let (file, compressed) = open(session)?;
-    let covers = |record: &Value| window.is_some_and(|window| covers_turn(record, window));
+    let covers = |record: &Value| window.as_ref().is_some_and(|window| covers_turn(record, window));
     if compressed {
         let log = zstd::stream::read::Decoder::new(file).map_err(unreadable)?;
         recent::find_marker(log, marker, delivered, covers)
@@ -38,10 +38,10 @@ pub(super) fn find_marker(
     }
 }
 
-fn covers_turn(record: &Value, window: MarkerWindow) -> bool {
+fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
     matches!(window.route, Some(SessionRoute::Tell | SessionRoute::NextTool))
         && record["type"] == "turn/end"
-        && window.covers(record["time"].as_i64().map(|ms| ms / 1000))
+        && window.covers(record["time"].as_i64())
 }
 
 fn delivered(record: &Value, marker: &str) -> bool {
@@ -115,4 +115,18 @@ fn reads_messages_and_tool_calls() {
         ]
     );
     assert_eq!(said[0].at, Some(5));
+}
+
+#[test]
+fn injected_input_counts_and_absence_needs_a_persisted_turn_end() {
+    let marker = "[aigit-message:a:1]";
+    let mut record = serde_json::json!({
+        "type":"user/message","data":{"source":{"kind":"user"},"content":[{"type":"text","text":marker}]}
+    });
+    assert!(!delivered(&record, marker));
+    record["data"]["source"]["kind"] = serde_json::json!("aigit");
+    assert!(delivered(&record, marker));
+    let window = MarkerWindow { after: 6500, route: Some(SessionRoute::Tell), turn: None };
+    assert!(!covers_turn(&record, &window));
+    assert!(covers_turn(&serde_json::json!({"type":"turn/end","time":7000}), &window));
 }

@@ -101,7 +101,7 @@ fn recent_reply<T: DeserializeOwned>(
         session: session.to_owned(),
         last,
         marker: marker.map(str::to_owned),
-        window: window.filter(|_| window_supported),
+        window: window.clone().filter(|_| window_supported),
     };
     let mut reply: Value = process::invoke_typed(&program, "recent", cwd, &frame)
         .map_err(|error| LaunchError::new("recent_failed", error.message()))?;

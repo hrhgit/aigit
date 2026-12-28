@@ -80,8 +80,12 @@ impl SessionMessage {
                 SteerOutcome::Failed { error, message } => {
                     json!({"ok":false,"error":error,"message":message})
                 }
-                SteerOutcome::Uncertain { message } => {
-                    json!({"ok":false,"error":"uncertain","message":message})
+                SteerOutcome::Uncertain { message, turn } => {
+                    let mut answer = json!({"ok":false,"error":"uncertain","message":message});
+                    if let Some(turn) = turn {
+                        answer["turn"] = json!(turn);
+                    }
+                    answer
                 }
             },
         }
@@ -110,7 +114,10 @@ impl SessionMessage {
         match process::invoke_typed(&program, "steer", call.dir, &frame) {
             Ok(reply) => self.confirm(reply),
             Err(CallError::NotSent(why)) => SteerOutcome::failed("not_sent", why),
-            Err(CallError::Started(message)) => SteerOutcome::Uncertain { message },
+            Err(CallError::Started(message)) => SteerOutcome::Uncertain {
+                message,
+                turn: self.turn.clone(),
+            },
         }
     }
 
@@ -118,6 +125,7 @@ impl SessionMessage {
         if reply.version != CONTRACT_VERSION || reply.id != self.id {
             return SteerOutcome::Uncertain {
                 message: "插话回执的版本或宿主名不匹配".into(),
+                turn: None,
             };
         }
         if let SteerOutcome::Delivered { turn } = &reply.result
@@ -126,6 +134,7 @@ impl SessionMessage {
         {
             return SteerOutcome::Uncertain {
                 message: "宿主没有确认目标回合".into(),
+                turn: None,
             };
         }
         reply.result

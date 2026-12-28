@@ -3,7 +3,7 @@
 use super::marker;
 use crate::sessions;
 use aigit_max_kit::{AgentSession, Message};
-use aigit_plugin_kit::aigit;
+use aigit_plugin_kit::aigit::{self, SessionRoute};
 use serde_json::Value;
 use std::path::Path;
 
@@ -18,25 +18,34 @@ pub(super) fn check(start: &Path, message: &Message, receipt: &Value) -> Recover
         receipt["agent"].as_str(),
         receipt["session"].as_str(),
         receipt["dir"].as_str(),
-        receipt["started_at"].as_i64(),
+        receipt["started_ms"].as_i64(),
     ) else {
         // Receipts written before the message number was included in the text
         // cannot be checked by absence.
         return Recovery::Wait;
     };
     let key = format!("aigit-message:{}", message.id);
-    let idle = || sessions::retry_target(start, agent, session, dir, &key, since);
+    let idle = || sessions::retry_target(start, agent, session, dir, &key, since / 1000);
     // A native command could outlive a killed receiver. A tell can be repeated
     // in the original directory because its key identifies the same note.
-    let ready = if receipt["transport"] == "tell" || receipt["returned"] == true {
+    let route = receipt["route"].as_str();
+    let ready = if route == Some(SessionRoute::Tell.as_str()) || receipt["returned"] == true {
         idle()
     } else {
         None
     };
-    let Some((true, reply)) = aigit::json(
-        start,
-        &["agent", "recent", agent, session, "--find", &marker(message), "--json"],
-    ) else {
+    let mark = marker(message);
+    let after = since.to_string();
+    let mut args = vec!["agent", "recent", agent, session, "--find", &mark, "--after", &after, "--json"];
+    if let Some(route) = route {
+        args.extend(["--route", route]);
+    }
+    if route == Some(SessionRoute::Steer.as_str())
+        && let Some(turn) = receipt["answer"]["turn"].as_str().filter(|id| !id.trim().is_empty())
+    {
+        args.extend(["--turn", turn]);
+    }
+    let Some((true, reply)) = aigit::json(start, &args) else {
         return Recovery::Wait;
     };
     if reply["ok"] != true || reply["agent"] != agent || reply["session"] != session {

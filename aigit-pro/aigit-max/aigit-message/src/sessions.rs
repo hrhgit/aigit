@@ -138,7 +138,7 @@ pub fn retry_target(
     if matches.next().is_some()
         || row["dir"] != dir
         || row["idle_confirmed"] != true
-        || row["idle"].as_i64().is_none_or(|idle| idle <= attempted_at)
+        || row["idle"].as_i64().is_none_or(|idle| idle < attempted_at)
         || row["held"]
             .as_array()?
             .iter()

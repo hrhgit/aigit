@@ -202,6 +202,35 @@ fn recent_asks_the_adapter_for_one_session() {
 }
 
 #[test]
+fn recent_marker_checks_absence_only_with_a_window_aware_adapter() {
+    let repo = initialized();
+    let demo = adapter(&repo, "demo");
+    let metadata = json!({"version":1,"id":"demo","session_recent":true});
+    let covered = json!({"version":1,"id":"demo","session_recent":true,"session_recent_window":true});
+    let absent = json!({"version":1,"id":"demo","ok":true,"marker_match":"missing"});
+    script(&demo, 0, "", &metadata);
+    script(&demo, 1, "", &absent);
+    script(&demo, 2, "", &covered);
+    script(&demo, 3, "", &absent);
+    let recent = || {
+        repo.aigit_raw(
+            &repo.repo,
+            &["agent", "recent", "demo", "s1", "--find", "[aigit-message:a:1]",
+                "--after", "123", "--route", "steer", "--turn", "t2", "--json"],
+            &[],
+            None,
+        ).json
+    };
+    assert_eq!(recent()["marker_match"], "unknown");
+    assert!(recorded(&demo, 1).get("window").is_none());
+    assert_eq!(recent()["marker_match"], "missing");
+    assert_eq!(recorded(&demo, 3), json!({
+        "version":1,"id":"demo","session":"s1","last":1,"marker":"[aigit-message:a:1]",
+        "window":{"after":123,"route":"steer","turn":"t2"}
+    }));
+}
+
+#[test]
 fn launch_stops_when_capability_is_absent_or_the_adapter_refuses() {
     let repo = initialized();
     let legacy = adapter(&repo, "legacy");

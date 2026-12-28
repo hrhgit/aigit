@@ -81,7 +81,7 @@ fn targets_only_the_current_turn_and_checks_the_receipt() {
     for reply in [Value::Null, json!({"result":{"turnId":"other"}})] {
         assert!(matches!(
             exchange("inProgress", Some("current"), Some(reply)),
-            SteerOutcome::Uncertain { .. }
+            SteerOutcome::Uncertain { turn: Some(turn), .. } if turn == "current"
         ));
     }
     let rejected = json!({"error":{"code":-1,"message":"changed"}});

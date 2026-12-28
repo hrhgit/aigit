@@ -6,15 +6,16 @@ mod recovery;
 use crate::{sessions, target::NEW_SESSION};
 use aigit_max_kit::{AgentSession, Message, MessageState, split_address};
 use aigit_plugin_kit::aigit::{
-    SessionDelivery, TellAction, TellOutcome, TellReq, TellTarget, send_tell,
+    SessionDelivery, SessionRoute, TellAction, TellOutcome, TellReq, TellTarget, send_tell,
 };
 use aigit_plugin_kit::tell::TellRecipient;
-use aigit_plugin_kit::{Result, git::Git, now};
+use aigit_plugin_kit::{Result, git::Git};
 use receipts::Receipts;
 use recovery::Recovery;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn automatic(
     git: &Git,
@@ -208,9 +209,13 @@ fn dispatch(
         ..
     } = recipient;
     let directed = message.target_session().is_some();
+    let route = delivery.is_none().then_some(SessionRoute::Tell);
+    let started_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
     let mut attempt = json!({
         "dir":dir, "agent":agent, "session":session, "outcome":{"status":"uncertain"},
-        "started_at":now(), "transport":if delivery.is_some() {"session"} else {"tell"},
+        "started_ms":started_ms, "route":route,
     });
     if directed {
         saved.record(&message.id, agent, &attempt)?;
@@ -237,6 +242,7 @@ fn dispatch(
             })
         });
         let report = delivery.send_with_hook(start, agent, session, &text, hook.as_ref());
+        attempt["route"] = json!(report.route);
         attempt["outcome"] = json!(report.outcome);
         attempt["answer"] = report.answer;
         if let Some(code) = report.steer_error {

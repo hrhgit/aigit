@@ -25,8 +25,10 @@ case "$1 $2" in
         test "$3 $4 $5 $6" = "demo s1 --find [aigit-message:a:1]" || exit 2
         if grep -Fxq -- "$6" transcript; then
             match=found
-        elif [ -f incomplete ]; then
+        elif [ -f incomplete ] || [ "${11}" = queue ]; then
             match=unknown
+        elif [ "${11}" = steer ] && [ "${13}" != t1 ]; then
+            exit 4
         else
             match=missing
         fi
@@ -47,8 +49,11 @@ case "$1 $2" in
         echo '{"ok":true,"confirmed":true}'
         ;;
     "agent host")
-        cat > queue-request.json
+        cat > native-request.json
         printf '%s\n' send >> calls
+        if [ "$3" = steer ]; then
+            printf '{"ok":false,"error":"uncertain","turn":"t1"}\n'
+        fi
         exit 71
         ;;
     *) exit 3 ;;
@@ -114,6 +119,13 @@ esac
     fn calls(&self) -> usize {
         self.repo.read(&self.repo.repo, "calls").lines().count()
     }
+
+    fn native(&self, steer: bool, queue: bool) {
+        self.write("sessions.json", &json!({"ok":true,"sessions":[{
+            "agent":"demo","session":"s1","dir":self.repo.repo,
+            "session_steer":steer,"session_queue":queue
+        }]}).to_string());
+    }
 }
 
 fn attempt(reply: &Value) -> &Value {
@@ -150,6 +162,8 @@ fn missed_delivery_waits_until_the_recipient_finishes_then_retries_once() {
     assert_waiting();
     host.write("status.json", r#"{"ok":true,"dirs":[]}"#);
     assert_waiting();
+    host.live(Some(now() - 10), true, false);
+    assert_waiting();
     host.live(Some(later), false, false);
     assert_waiting();
     host.live(Some(later), true, true);
@@ -183,4 +197,31 @@ fn interrupted_receiver_keeps_the_claim_and_can_confirm_it_after_restart() {
     let reply = host.refresh("b");
     assert_eq!(attempt(&reply)["outcome"]["status"], "delivered", "{reply}");
     assert_eq!(host.calls(), 1);
+}
+
+#[test]
+fn native_routes_keep_the_queue_uncertain_and_scope_the_steer_lookup_to_its_turn() {
+    for (steer, queue) in [(false, true), (true, false)] {
+        let host = Host::new("native-drop");
+        host.native(steer, queue);
+        let initial = host.start();
+        let request: Value =
+            serde_json::from_str(&host.repo.read(&host.repo.repo, "native-request.json")).unwrap();
+        assert!(request["text"].as_str().unwrap().lines().any(|line| line == MARKER));
+        let route = if steer { "steer" } else { "queue" };
+        assert_eq!(initial["route"], route);
+        let active = host.refresh("b");
+        assert_eq!(attempt(&active)["outcome"]["status"], "uncertain");
+        assert_eq!(host.calls(), 1);
+        if steer {
+            fs::remove_file(host.repo.repo.join("interrupt")).unwrap();
+        }
+        host.live(Some(now() + 10), true, false);
+        for _ in 0..2 {
+            let reply = host.refresh("b");
+            let expected = if steer { "delivered" } else { "uncertain" };
+            assert_eq!(attempt(&reply)["outcome"]["status"], expected, "{reply}");
+            assert_eq!(host.calls(), if steer { 2 } else { 1 });
+        }
+    }
 }
