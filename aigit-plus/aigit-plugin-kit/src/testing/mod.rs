@@ -44,6 +44,7 @@ pub fn isolate_test_env(cmd: &mut Command) {
     for name in [
         "AIGIT_EXE",
         "AIGIT_AGENT",
+        "CODEX_THREAD_ID",
         "AIGIT_AGENT_LOG",
         "AIGIT_AGENT_REPLY",
         "CLAUDE_CODE_MESSAGING_SOCKET",

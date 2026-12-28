@@ -73,7 +73,15 @@ fn launch_dry_run_and_foreground_preserve_the_selected_host_and_arguments() {
     );
 
     let terminal_input = b"next turn input\n";
-    let out = repo.aigit_plain(&repo.root, &args, &[], Some(terminal_input));
+    let out = repo.aigit_plain(
+        &repo.root,
+        &args,
+        &[
+            ("AIGIT_AGENT", "claude/parent"),
+            ("CODEX_THREAD_ID", session),
+        ],
+        Some(terminal_input),
+    );
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(recorded(&demo, 3), request);
     assert_eq!(

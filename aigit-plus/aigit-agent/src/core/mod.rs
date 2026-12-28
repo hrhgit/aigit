@@ -58,6 +58,7 @@ mod turns;
 mod wake;
 mod where_dir;
 mod who;
+mod whoami;
 
 use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::out::line;
@@ -159,6 +160,11 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
             Some(finish(&value, json, |v| {
                 v["token"].as_str().unwrap_or("").to_string()
             }))
+        }
+        "whoami" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = whoami::command(&cwd, rest);
+            Some(finish(&value, json, whoami::text))
         }
         "sessions" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");

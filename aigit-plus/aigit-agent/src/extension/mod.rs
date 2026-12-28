@@ -37,6 +37,10 @@ pub(crate) fn selected_cached(cwd: &Path, id: &str) -> Result<PathBuf, String> {
         return Err(format!("宿主名 {id:?} 无效，请使用 [a-z][a-z0-9-]{{0,47}}"));
     }
     let registry = crate::core::config_cache::read_local_hosts(cwd)?;
+    registered_or_bundled(&registry, id)
+}
+
+fn registered_or_bundled(registry: &Registry, id: &str) -> Result<PathBuf, String> {
     match registry.entry(id) {
         Some(Ok(path)) => {
             check_program(path)?;
@@ -48,6 +52,26 @@ pub(crate) fn selected_cached(cwd: &Path, id: &str) -> Result<PathBuf, String> {
             None => registry.program(id),
         },
     }
+}
+
+/// Lightweight probes of the same registered/bundled programs used for hooks.
+pub(crate) fn current_sessions(cwd: &Path) -> Vec<(String, serde_json::Value)> {
+    let registry = crate::core::config_cache::read_local_hosts(cwd).unwrap_or_default();
+    let ids: std::collections::BTreeSet<_> = registry
+        .ids()
+        .iter()
+        .map(String::as_str)
+        .chain(crate::hosts::names())
+        .collect();
+    ids.into_iter()
+        .filter(|id| classify_id(id) != IdKind::Invalid)
+        .filter_map(|id| {
+            let program = registered_or_bundled(&registry, id).ok()?;
+            let reply: serde_json::Value = query(&program, "current-session", cwd).ok()?;
+            (reply["version"] == crate::contract::CONTRACT_VERSION && reply["id"] == id)
+                .then(|| (id.to_owned(), reply))
+        })
+        .collect()
 }
 
 /// Read one host's persisted session metadata through its adapter.

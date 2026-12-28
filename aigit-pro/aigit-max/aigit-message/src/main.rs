@@ -47,7 +47,7 @@ enum Command {
         /// 投给已有会话，写会话号或标题。省略时新开会话。
         #[arg(long)]
         to_session: Option<String>,
-        /// 发件身份，默认取 AIGIT_AGENT，未设置时只标机器。
+        /// 发件身份，默认识别当前会话，传空值时只标机器。
         #[arg(long)]
         from_agent: Option<String>,
     },
@@ -220,9 +220,7 @@ fn send(
     from_agent: Option<&str>,
 ) -> Result<()> {
     let start = cli.global.start()?;
-    let from_agent = from_agent
-        .map(str::to_string)
-        .or_else(|| std::env::var("AIGIT_AGENT").ok());
+    let from_agent = aigit_plugin_kit::aigit::identity::current_agent(&start, from_agent);
     if let Some(agent) = to_agent {
         let (host, id) = split_address(agent);
         if !valid_agent_type(host) || id == Some("") || (id.is_some() && to_session.is_some()) {

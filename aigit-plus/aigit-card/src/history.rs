@@ -63,20 +63,6 @@ impl History {
         Self::default()
     }
 
-    pub fn agent(&self, dir: &str) -> Option<String> {
-        if let Ok(id) = std::env::var("AIGIT_AGENT")
-            && !id.is_empty()
-        {
-            return Some(id);
-        }
-        let mut running = self
-            .turns
-            .iter()
-            .filter(|t| t.dir == dir && t.state == "running");
-        let first = running.next()?;
-        running.next().is_none().then(|| first.identity())
-    }
-
     pub fn collect(&self, git: &Git, dir: &Path, cards: &mut Cards) -> Result<()> {
         self.changes(git, dir, cards, None)?;
         for card in &mut cards.items {

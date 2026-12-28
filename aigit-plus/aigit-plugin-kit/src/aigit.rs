@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+pub mod identity;
 mod session;
 pub use session::{SessionDelivery, SessionOutcome, SessionReport};
 

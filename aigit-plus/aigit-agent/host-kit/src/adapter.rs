@@ -217,6 +217,16 @@ pub fn run_with_hook(
             frame::send(&mut io::stdout().lock(), &metadata(host))?;
             Ok(0)
         }
+        Some("current-session") if args.len() == 1 => {
+            let response = json!({
+                "version": CONTRACT_VERSION,
+                "id": host.name(),
+                "current_session": host.current_session(),
+                "in_agent": host.in_agent(),
+            });
+            frame::send(&mut io::stdout().lock(), &response)?;
+            Ok(0)
+        }
         Some("sessions") if args.len() == 1 => {
             let mut sessions = host.sessions()?;
             add_steer_capability(host, &mut sessions);
@@ -238,7 +248,7 @@ pub fn run_with_hook(
         }
         Some(op @ ("wake" | "queue" | "steer")) if args.len() == 1 => deliver(host, op),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | sessions | launch | models | recent",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | current-session | sessions | launch | models | recent",
             host.name()
         )),
     }

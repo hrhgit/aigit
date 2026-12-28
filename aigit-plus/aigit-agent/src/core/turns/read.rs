@@ -1,5 +1,6 @@
 use super::{Row, json_log, root, store};
 use crate::contract::TurnOutcome;
+use aigit_plugin_kit::aigit::identity::host_agent;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -203,4 +204,19 @@ pub(crate) fn text(value: &Value) -> String {
         lines.push("暂无请求记录".into());
     }
     lines.join("\n")
+}
+
+pub(super) fn unique_running_agent(
+    data: &Path,
+    dir: &str,
+    host: &str,
+) -> io::Result<Option<String>> {
+    let matches = collect(data, 0)?
+        .into_iter()
+        .filter(|turn| {
+            turn.dir == dir && turn.agent == host && matches!(turn.state, State::Running)
+        })
+        .filter_map(|turn| host_agent(host, &turn.session))
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok((matches.len() == 1).then(|| matches.into_iter().next().unwrap()))
 }

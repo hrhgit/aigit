@@ -89,6 +89,17 @@ pub trait Host {
     /// Host id used for repository registration.
     fn name(&self) -> &'static str;
 
+    /// Identify this invocation without loading history.
+    fn current_session(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether this invocation is known to originate from this host even
+    /// without a session ID. A directory or saved session alone is no proof.
+    fn in_agent(&self) -> bool {
+        false
+    }
+
     /// Read persisted session metadata without starting a model or returning
     /// transcript contents.
     fn sessions(&self) -> Result<Value, String> {

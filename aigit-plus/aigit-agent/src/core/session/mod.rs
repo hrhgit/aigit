@@ -44,19 +44,7 @@ pub(super) fn prune_stale_dirs(place: &Place, dir: &str) {
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions.
 pub(super) fn agent_env(event: &HookEvent, session: Option<&str>) -> Option<String> {
-    let vendor = event.host.as_str();
-    let plain = vendor.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && vendor
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !plain {
-        return None;
-    }
-    let session = session?.trim();
-    if session.is_empty() || session.contains(['\n', '\r', '\0']) {
-        return None;
-    }
-    Some(format!("{vendor}/{session}"))
+    aigit_plugin_kit::aigit::identity::host_agent(&event.host, session?)
 }
 
 /// Resolve `AIGIT_AGENT` for an admitted local hook using the owning session id

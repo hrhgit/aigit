@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const SESSION: &str = "019c0000-0000-7000-8000-000000000001";
 const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
 struct Lab {
     repo: TestRepo,
@@ -41,10 +42,23 @@ impl Lab {
         ] {
             let bin = build_bin(Path::new(BIN), package, name);
             copy_bin(&bin, self.repo.bin_dir.join(bin.file_name().unwrap()));
+            if name == "aigit-agent-codex" {
+                self.repo.config(
+                    "aigit-agent.host.codex.path",
+                    self.repo
+                        .bin_dir
+                        .join(bin.file_name().unwrap())
+                        .to_str()
+                        .unwrap(),
+                );
+            }
         }
     }
     fn hook(&self, event: &str) -> Value {
-        let input = json!({"cwd":self.a,"hook_event_name":event,"session_id":"a","prompt":"用户原话","stop_hook_active":false,"last_assistant_message":"最后回复"});
+        self.hook_for(event, "a")
+    }
+    fn hook_for(&self, event: &str, session: &str) -> Value {
+        let input = json!({"cwd":self.a,"hook_event_name":event,"session_id":session,"prompt":"用户原话","stop_hook_active":false,"last_assistant_message":"最后回复"});
         let output = self.repo.exec(
             self.repo
                 .bin_dir
@@ -251,7 +265,7 @@ fn replaced_card_uses_last_reply() {
     let lab = Lab::new();
     lab.agent();
     lab.hook("UserPromptSubmit");
-    let a = lab.repo.aigit(&lab.a, &["card", "new", "--goal", "甲"]);
+    let a = lab.card("codex/a", &["new", "--goal", "甲"]);
     assert_eq!(a["card"]["agent"], "codex/a");
     lab.hook("Stop");
     lab.card("codex/a", &["new", "--goal", "新任务"]);
@@ -267,10 +281,8 @@ fn landing_after_the_result_still_belongs_to_the_card() {
     let lab = Lab::new();
     lab.agent();
     lab.hook("UserPromptSubmit");
-    let a = lab.repo.aigit(&lab.a, &["card", "new", "--goal", "甲"]);
-    let done = lab
-        .repo
-        .aigit(&lab.a, &["card", "done", "--result", "好了"]);
+    let a = lab.card("codex/a", &["new", "--goal", "甲"]);
+    let done = lab.card("codex/a", &["done", "--result", "好了"]);
     let end = done["card"]["end"].as_i64().unwrap();
     lab.hook("Stop");
     wait_for("过了写结果的那一秒", || now() > end + 1);
@@ -382,4 +394,123 @@ fn lost_request_stops_when_the_next_one_starts() {
     let shown = lab.show(&card["card"]["id"]);
     assert_eq!(shown["requests"].as_array().unwrap().len(), 1);
     assert_eq!(shown["requests"][0]["text"], "当前请求");
+}
+
+#[test]
+fn native_identity_owns_card_and_matches_hook_recording() {
+    let lab = Lab::new();
+    lab.agent();
+    lab.hook_for("UserPromptSubmit", SESSION);
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let result = lab.repo.aigit_raw(&lab.a, args, env, None);
+        assert_eq!(result.code, 0, "{result:?}");
+        result.json
+    };
+    let whoami = &["agent", "whoami", "--json"];
+    let machine_only = run(whoami, &[]);
+    assert_eq!(machine_only["source"], "machine");
+    assert!(machine_only["agent"].is_null(), "{machine_only}");
+    let manual = run(&["card", "new", "--goal", "终端任务"], &[]);
+    assert!(manual["card"]["agent"].is_null(), "{manual}");
+    run(&["card", "done", "--result", "终端完成"], &[]);
+
+    let env = [("CODEX_THREAD_ID", SESSION), ("AIGIT_AGENT", "")];
+    let native = run(whoami, &env);
+    let agent = format!("codex/{SESSION}");
+    assert_eq!(native["agent"], agent);
+    assert_eq!(native["host"], "codex");
+    assert_eq!(native["session"], SESSION);
+    assert_eq!(native["source"], "host");
+    let provided = run(
+        whoami,
+        &[
+            ("CODEX_THREAD_ID", SESSION),
+            ("AIGIT_AGENT", "claude/given"),
+        ],
+    );
+    assert_eq!(provided["agent"], "claude/given");
+    assert_eq!(provided["source"], "env");
+    let card = run(&["card", "new", "--goal", "Codex 任务"], &env);
+    assert_eq!(card["card"]["agent"], agent);
+
+    lab.repo.write(&lab.a, "native.txt", "from Codex");
+    lab.hook_for("Stop", SESSION);
+    // Observe the actual version made by the hook, including versions already landed.
+    let changes = run(&["ls", "--all", "--json"], &[]);
+    let change = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["who"]["agent"] == agent)
+        .expect("hook recorded the version under the native identity");
+    let shown = run(&["show", change["id"].as_str().unwrap(), "--json"], &[]);
+    assert_eq!(shown["all_versions"][0]["who"]["agent"], agent);
+    assert_eq!(
+        lab.show(&card["card"]["id"])["actual"],
+        json!(["native.txt"])
+    );
+    let done = run(&["card", "done", "--result", "Codex 完成"], &env);
+    assert_eq!(done["card"]["id"], card["card"]["id"]);
+}
+
+#[cfg(unix)]
+fn path_text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_attribution_requires_host_evidence_and_one_running_session() {
+    let lab = Lab::new();
+    lab.agent();
+    lab.hook_for("UserPromptSubmit", SESSION);
+
+    let probe = lab.repo.bin_dir.join("current-session-probe");
+    lab.repo.write_exec(
+        &probe,
+        r#"#!/bin/sh
+test "$1" = current-session || exit 1
+if test "$TEST_IN_CODEX" = 1; then
+    echo '{"version":1,"id":"codex","current_session":null,"in_agent":true}'
+fi
+"#,
+    );
+    let key = "aigit-agent.host.codex.path";
+    let register = || lab.repo.config(key, probe.to_str().unwrap());
+    let whoami = |env: &[(&str, &str)]| {
+        let result = lab
+            .repo
+            .aigit_raw(&lab.a, &["agent", "whoami", "--json"], env, None);
+        assert_eq!(result.code, 0, "{result:?}");
+        result.json
+    };
+    register();
+    assert!(whoami(&[])["agent"].is_null());
+    let env = [("TEST_IN_CODEX", "1")];
+    let identified = whoami(&env);
+    assert_eq!(identified["source"], "directory", "{identified}");
+    assert_eq!(identified["session"], SESSION);
+
+    let turns = lab.repo.data_dir().join("agent").join("turns");
+    fs::create_dir_all(&turns).unwrap();
+    let second = json!({
+        "kind": "start",
+        "at": 1,
+        "agent": "codex",
+        "session": "019c0000-0000-7000-8000-000000000002",
+        "dir": path_text(&lab.a),
+        "text": null,
+        "text_cut": false,
+    });
+    fs::write(
+        turns.join("another-session.jsonl"),
+        format!("{second}{}", char::from(10)),
+    )
+    .unwrap();
+    let ambiguous = whoami(&env);
+    assert_eq!(ambiguous["source"], "machine");
+    assert!(ambiguous["agent"].is_null(), "{ambiguous}");
+    let ambiguous = whoami(&env);
+    assert_eq!(ambiguous["source"], "machine");
+    assert!(ambiguous["agent"].is_null(), "{ambiguous}");
 }

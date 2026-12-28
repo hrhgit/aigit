@@ -39,6 +39,12 @@ pub(super) struct SessionResponse {
     capabilities: Option<Value>,
 }
 
+pub(super) fn current_session() -> Option<String> {
+    std::env::var("CODEX_THREAD_ID")
+        .ok()
+        .filter(|id| aigit_host_kit::launch::is_session_uuid(id))
+}
+
 pub(super) fn response() -> Result<SessionResponse, String> {
     let home = resolve_home()?;
     let roots = scope_roots()?;
@@ -48,9 +54,7 @@ pub(super) fn response() -> Result<SessionResponse, String> {
         id: "codex",
         session_queue: true,
         session_steer: true,
-        current_session: std::env::var("CODEX_THREAD_ID")
-            .ok()
-            .filter(|id| aigit_host_kit::launch::is_session_uuid(id)),
+        current_session: current_session(),
         sessions: sessions.into_values().collect(),
         capabilities: read_capabilities(&home),
     })

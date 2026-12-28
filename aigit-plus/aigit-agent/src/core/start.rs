@@ -43,6 +43,9 @@ fn start(cwd: &Path, args: &[String], json_mode: &mut bool) -> Result<i32, Launc
 
     let status = aigit::command_with(cwd, Some(Path::new(&plan.program).as_os_str()))
         .args(&plan.args)
+        // A newly launched host provides its own tool-call identity.
+        .env_remove("AIGIT_AGENT")
+        .env_remove("CODEX_THREAD_ID")
         .status()
         .map_err(|error| {
             LaunchError::new("native_launch_failed", format!("无法启动 {id}：{error}"))

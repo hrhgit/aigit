@@ -13,6 +13,8 @@ fn main() {
     let program = PathBuf::from(args.next().unwrap());
     let arg = args.next().unwrap();
     if arg == "native" {
+        assert!(env::var_os("AIGIT_AGENT").is_none());
+        assert!(env::var_os("CODEX_THREAD_ID").is_none());
         let argv: Vec<_> = args.map(|arg| arg.into_string().unwrap()).collect();
         fs::write("native.argv", argv.join("\0")).unwrap();
         let mut input = Vec::new();

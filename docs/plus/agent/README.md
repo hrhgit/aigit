@@ -18,6 +18,8 @@ aigit agent note --key windows --path src/lib.rs --text "改到这个文件时�
 
 `steer` 把话送入当前回合，可加 `--turn <回合号>` 限定目标。会话空闲或已换轮时停止。`queue` 把消息排到下一轮。`note` 与 `tell` 共用挂话、替换、撤回规则。自动提醒仍按文件和轮末时机交付。
 
+用 [`aigit agent whoami`](identity.md) 查看本机、当前会话和识别来源。发消息和任务卡共用这套判断。
+
 ## 分篇地图
 
 | 篇 | 讲什么 |

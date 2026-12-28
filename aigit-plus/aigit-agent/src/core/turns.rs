@@ -135,3 +135,8 @@ fn write(
         eprintln!("aigit-agent: 写入请求记录 {} 失败：{error}", path.display());
     }
 }
+
+/// Resolve local recorded turns only after a host confirms this invocation is its own.
+pub(super) fn unique_running_agent(place: &Place, host: &str) -> std::io::Result<Option<String>> {
+    read::unique_running_agent(&place.data(), &place.root.to_string_lossy(), host)
+}

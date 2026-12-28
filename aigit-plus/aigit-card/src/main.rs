@@ -181,7 +181,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
     let agent = dirs
         .worktree
         .as_deref()
-        .and_then(|dir| history.agent(&dir.to_string_lossy()));
+        .and_then(|dir| aigit_plugin_kit::aigit::identity::current_agent(dir, None));
     let writing = matches!(
         action,
         Action::New { .. }

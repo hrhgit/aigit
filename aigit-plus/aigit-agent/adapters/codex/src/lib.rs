@@ -65,6 +65,10 @@ impl Host for Codex {
         models::list()
     }
 
+    fn current_session(&self) -> Option<String> {
+        history::current_session()
+    }
+
     fn sessions(&self) -> Result<Value, String> {
         serde_json::to_value(history::response()?).map_err(|error| error.to_string())
     }

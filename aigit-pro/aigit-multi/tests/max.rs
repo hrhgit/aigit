@@ -7,6 +7,8 @@ use std::path::Path;
 use std::thread::JoinHandle;
 use tungstenite::Message;
 
+mod identity;
+
 fn request(socket: &mut tungstenite::WebSocket<std::net::TcpStream>) -> Value {
     let frame = socket.read().unwrap();
     serde_json::from_str(frame.to_text().unwrap()).unwrap()
