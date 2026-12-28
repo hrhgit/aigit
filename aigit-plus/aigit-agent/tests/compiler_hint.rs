@@ -2,6 +2,7 @@
 use crate::common::{Scene, base};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const HINT: &str = "不是你改出来的，主干检查会处理";
@@ -78,6 +79,11 @@ fn fail(scene: &Scene, target: &[&str], expected_packages: &[&str]) -> String {
     Scene::said(&scene.hook(&post))
 }
 
+fn cache_file(scene: &Scene) -> PathBuf {
+    let git_dir = scene.git(&scene.dir("a"), &["rev-parse", "--absolute-git-dir"]);
+    PathBuf::from(git_dir).join("aigit-agent-cargo-graph.json")
+}
+
 #[test]
 fn uncommitted_transitive_dependency_prevents_hint() {
     let scene = workspace();
@@ -86,6 +92,10 @@ fn uncommitted_transitive_dependency_prevents_hint() {
     assert!(reply.contains(HINT), "{reply}");
     assert!(scene.state("a")["landing"]["check_failed"].is_array());
     scene.write("a", "leaf/src/lib.rs", "pub fn value() -> u32 { 2 }\n");
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(!reply.contains(HINT), "{reply}");
+    // The next command starts with that edit already recorded, but still
+    // uncommitted. The dependency closure must itself suppress the hint.
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(!reply.contains(HINT), "{reply}");
 }
@@ -105,7 +115,9 @@ fn changed_build_configuration_prevents_hint() {
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(!reply.contains(HINT), "{reply}");
     std::fs::remove_file(scene.dir("a").join(".cargo/config.toml")).unwrap();
-    scene.aigit(&scene.dir("a"), &["publish"]);
+    fail(&scene, &["-p", "app"], &["app"]);
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(reply.contains(HINT), "{reply}");
     scene.write("a", ".cargo/config", "[build]\nrustflags = ['-g']\n");
     let reply = fail(&scene, &["-p", "app"], &["app"]);
     assert!(!reply.contains(HINT), "{reply}");
@@ -120,4 +132,60 @@ fn every_failing_package_must_be_disjoint() {
     scene.edit("a", "a", "peer/README", "changed here\n");
     let reply = fail(&scene, &flags, &["app", "peer"]);
     assert!(!reply.contains(HINT), "{reply}");
+}
+
+#[test]
+fn own_landed_dependency_change_prevents_hint() {
+    let scene = workspace();
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(reply.contains(HINT), "{reply}");
+    scene.write("a", "leaf/src/lib.rs", "pub fn value() -> u32 { 2 }\n");
+    scene.aigit(&scene.dir("a"), &["land"]);
+    scene.settle();
+    scene.aigit(&scene.dir("a"), &["sync"]);
+    assert_eq!(
+        scene.on_main("leaf/src/lib.rs").as_deref(),
+        Some("pub fn value() -> u32 { 2 }\n")
+    );
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(!reply.contains(HINT), "{reply}");
+}
+
+#[test]
+fn changed_cargo_files_on_main_replace_the_cached_graph() {
+    let scene = workspace();
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(reply.contains(HINT), "{reply}");
+    let cache = cache_file(&scene);
+    let original = std::fs::read(&cache).unwrap();
+
+    scene.write("seed", "other/README", "unrelated landing\n");
+    scene.aigit(&scene.dir("seed"), &["land"]);
+    scene.settle();
+    scene.aigit(&scene.dir("a"), &["sync"]);
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(reply.contains(HINT), "{reply}");
+    assert_eq!(std::fs::read(&cache).unwrap(), original);
+
+    let manifest = scene.dir("seed").join("app/Cargo.toml");
+    let contents = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{contents}other = {{ path = '../other' }}\n"),
+    )
+    .unwrap();
+    let output = cargo(&scene, "seed", &["generate-lockfile", "--offline"]);
+    assert!(output.status.success(), "{output:?}");
+    scene.aigit(&scene.dir("seed"), &["land"]);
+    scene.settle();
+    scene.aigit(&scene.dir("a"), &["sync"]);
+    scene.edit(
+        "a",
+        "a",
+        "other/src/lib.rs",
+        "pub fn value() -> u32 { 3 }\n",
+    );
+    let reply = fail(&scene, &["-p", "app"], &["app"]);
+    assert!(!reply.contains(HINT), "{reply}");
+    assert_ne!(std::fs::read(&cache).unwrap(), original);
 }

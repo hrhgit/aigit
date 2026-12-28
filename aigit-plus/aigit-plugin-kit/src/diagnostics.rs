@@ -205,6 +205,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn failing_package_ids_require_a_complete_build_and_cover_codeless_errors() {
+        let first = json!({"reason": "compiler-message", "package_id": "first", "message": {"level": "error"}});
+        let second = json!({"reason": "compiler-message", "package_id": "second", "message": {"level": "error"}});
+        let unknown = json!({"reason": "compiler-message", "message": {"level": "error"}});
+        let end = json!({"reason": "build-finished", "success": false});
+        let parsed = cargo_output(format!("{second}\n{first}\n{second}\n{end}").as_bytes());
+        assert_eq!(parsed.failed_packages, ["first", "second"]);
+        assert!(parsed.diagnostics.is_none());
+        for input in [
+            format!("{first}\n{second}"),
+            format!("{first}\n{unknown}\n{end}"),
+            format!("{first}\n{end}\n{second}"),
+        ] {
+            assert!(cargo_output(input.as_bytes()).failed_packages.is_empty());
+        }
+    }
+
+    #[test]
     fn structural_features_ignore_rendered_output_but_not_positions_or_extra_errors() {
         let mut item = json!({"reason":"compiler-message","target":{"name":"cli"},
           "message":{"level":"error","code":{"code":"E0061"},"spans":[
