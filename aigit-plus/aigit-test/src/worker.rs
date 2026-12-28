@@ -27,13 +27,22 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
     if !moved {
         return Ok(());
     }
+    wake(repo, false)
+}
+
+pub fn resume(repo: &Repo) -> Result<()> {
+    wake(repo, true)
+}
+
+fn wake(repo: &Repo, refresh: bool) -> Result<()> {
     match Config::load(repo) {
         Err(e) => eprintln!("aigit-test: {}", e.message),
         Ok(config) => {
-            if let Err(err) = crate::fast::wake(repo, &config) {
+            if let Err(err) = crate::fast::wake(repo, &config, refresh) {
                 eprintln!("aigit-test：快速检查未启动：{err}");
             }
-            if config.is_active() && !config.receives() && !is_worker_locked(&repo.state_dir)? {
+            if config.is_active() && !config.receives() && !is_worker_locked(&repo.state_dir)?
+                && (!refresh || untested_commit_readonly(repo)?.is_some()) {
                 spawn_worker(repo)?;
             }
         }
@@ -51,7 +60,7 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
     let common = repo.common_dir.to_string_lossy();
     let aigit_exe = aigit_plugin_kit::aigit::exe();
     platform::spawn_detached(
-        &std::env::current_exe()?,
+        &aigit_plugin_kit::platform::invoked_exe()?,
         &["-C", &common, entry],
         &repo.common_dir,
         &dir.join("worker.log"),

@@ -323,15 +323,7 @@ fn update_one(
     // Only invoke `wake::wake_dir` when this directory is wake-eligible AND
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs.
-    let may_wake = wake::may_wake(&locked.state);
-    let has_todo = locked.state.inbox.wake_dirty
-        || locked
-            .state
-            .inbox
-            .notes
-            .iter()
-            .any(|w| w.is_active_todo(&locked.state.repo));
-    let should_wake = has_todo && may_wake;
+    let should_wake = needs_wake(&locked.state);
     if let Err(e) = locked.save_file_durable() {
         eprintln!("aigit-agent: {dir}: {e}");
         return Err(());
@@ -474,6 +466,11 @@ fn owns(
         || change_dirs.get(c).is_some_and(|dirs| dirs.contains(dir))
 }
 
+fn needs_wake(st: &DirState) -> bool {
+    wake::may_wake(st) && (st.inbox.wake_dirty
+        || st.inbox.notes.iter().any(|w| w.is_active_todo(&st.repo)))
+}
+
 /// 到期的等待和租约由原来的挑选规则重新判断。
 pub(super) fn resume(cwd: &Path) -> i32 {
     let Some(place) = Place::locate_repo(cwd) else {
@@ -486,8 +483,7 @@ pub(super) fn resume(cwd: &Path) -> i32 {
             let Ok(state::ReadResult::Ok(st)) = entry.result else {
                 return None;
             };
-            (wake::may_wake(&st) && (st.inbox.wake_dirty
-                || st.inbox.words.iter().any(|w| w.is_active_todo(&st.repo))))
+            needs_wake(&st)
                 .then_some(st.dir)
         })
         .collect();

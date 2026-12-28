@@ -203,7 +203,7 @@ pub fn install(git: &Git) -> Result<Value> {
 /// `aigit web uninstall`：在跑就先停，再按 `REGISTER_POINTS` 撤掉登记。
 pub fn uninstall(git: &Git) -> Result<Value> {
     let mut stopped = false;
-    if Paths::new(git).running()? {
+    if Paths::new(git).running()? || git.config_local("aigit.resume.web")?.is_some() {
         let s = stop(git)?;
         stopped = s["stopped"] == true;
     }
@@ -217,8 +217,22 @@ pub fn uninstall(git: &Git) -> Result<Value> {
 /// `aigit web start`：没在跑就在后台起一个，等它能回答了再返回。
 pub fn start(git: &Git, start: &Path) -> Result<Value> {
     let paths = Paths::new(git);
+    let result = start_service(git, start, &paths)?;
+    aigit_plugin_kit::resume::register(git, crate::NAME, true)?;
+    Ok(result)
+}
+
+pub fn resume(git: &Git, start: &Path) -> Result<()> {
+    let paths = Paths::new(git);
+    if !paths.running()? && git.config_local("aigit.resume.web")?.as_deref() == Some("v1") {
+        start_service(git, start, &paths)?;
+    }
+    Ok(())
+}
+
+fn start_service(git: &Git, start: &Path, paths: &Paths) -> Result<Value> {
     if paths.running()?
-        && let Some(info) = wait_ready(&paths, WAIT)?
+        && let Some(info) = wait_ready(paths, WAIT)?
     {
         return Ok(
             json!({"ok": true, "running": true, "started": false, "url": info["url"], "pid": info["pid"]}),
@@ -227,7 +241,7 @@ pub fn start(git: &Git, start: &Path) -> Result<Value> {
     Config::load(git)?; // 配置写错了当场说，不等后台的服务说
     std::fs::create_dir_all(&paths.dir)?;
     if !paths.clean_stale_info()?
-        && let Some(info) = wait_ready(&paths, WAIT)?
+        && let Some(info) = wait_ready(paths, WAIT)?
     {
         return Ok(
             json!({"ok": true, "running": true, "started": false, "url": info["url"], "pid": info["pid"]}),
@@ -239,7 +253,7 @@ pub fn start(git: &Git, start: &Path) -> Result<Value> {
     let cwd_text = cwd.to_string_lossy().into_owned();
     let aigit = aigit_plugin_kit::aigit::exe();
     let envs = [("AIGIT_EXE", aigit.as_os_str())];
-    let exe = std::env::current_exe()?;
+    let exe = platform::invoked_exe()?;
     let args = ["-C", &cwd_text, "_serve", "--nonce", &nonce];
     let pid = platform::spawn_detached(&exe, &args, &cwd, &paths.log, &envs)?;
     let deadline = Instant::now() + WAIT;
@@ -254,7 +268,7 @@ pub fn start(git: &Git, start: &Path) -> Result<Value> {
         }
         if let Some(f) = read(&paths.failed).filter(|f| f["nonce"] == nonce.as_str()) {
             if f["error"] == "already_running"
-                && let Some(info) = wait_ready(&paths, WAIT)?
+                && let Some(info) = wait_ready(paths, WAIT)?
             {
                 return Ok(
                     json!({"ok": true, "running": true, "started": false, "url": info["url"], "pid": info["pid"]}),
@@ -292,6 +306,7 @@ fn code(v: &Value) -> &'static str {
 
 /// `aigit web stop`：请服务自己退出，不理（或仍在启动窗口）就杀掉。
 pub fn stop(git: &Git) -> Result<Value> {
+    aigit_plugin_kit::resume::register(git, crate::NAME, false)?;
     let paths = Paths::new(git);
     if !paths.running()? {
         let _ = paths.clean_stale_info();
@@ -443,8 +458,9 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     });
     Paths::write_json(&paths.info, &starting)?;
     let mut run_lock = RunLockWatch::from_env();
-    let managed = run_lock.is_some();
-    let booted = boot_server(git, cwd, nonce, started, paths, managed);
+    let watch = platform::ExeWatch::for_current_exe();
+    let mut next_check = Instant::now();
+    let booted = boot_server(git, cwd, nonce, started, paths);
     let (listener, addr, hub, cache, token) = match booted {
         Ok(parts) => parts,
         Err(e) => {
@@ -467,17 +483,23 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     let open = Arc::new(AtomicUsize::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
     while !shutdown.load(Ordering::SeqCst) && !run_lock.as_mut().is_some_and(RunLockWatch::ended) {
+        if Instant::now() >= next_check {
+            next_check = Instant::now() + Duration::from_secs(1);
+            if watch.as_ref().is_some_and(platform::ExeWatch::has_changed) {
+                break;
+            }
+        }
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(e) => {
-                if managed && e.kind() == std::io::ErrorKind::WouldBlock {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 continue;
             }
         };
         // 有些平台接受的连接会继承监听器的非阻塞模式。
-        if managed && stream.set_nonblocking(false).is_err() {
+        if stream.set_nonblocking(false).is_err() {
             continue;
         }
         if shutdown.load(Ordering::SeqCst) {
@@ -507,6 +529,11 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     let _ = std::fs::remove_file(&paths.info);
     drop(listener);
     drop(lock);
+    if !shutdown.load(Ordering::SeqCst) && !run_lock.as_mut().is_some_and(RunLockWatch::ended)
+        && let Some(watch) = watch.filter(platform::ExeWatch::has_changed)
+    {
+        return aigit_plugin_kit::resume::handoff(&watch);
+    }
     Ok(())
 }
 
@@ -524,7 +551,6 @@ fn boot_server(
     nonce: &str,
     started: i64,
     paths: &Paths,
-    managed: bool,
 ) -> Result<Booted> {
     let config = Config::load(git)?;
     let listener = TcpListener::bind(config.listen).map_err(|e| {
@@ -534,9 +560,7 @@ fn boot_server(
         );
         Error::new("listen", text)
     })?;
-    if managed {
-        listener.set_nonblocking(true)?;
-    }
+    listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     let stable_cwd = workdir(git, cwd);
     let source = Source {

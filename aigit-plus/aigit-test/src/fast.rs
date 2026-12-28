@@ -9,12 +9,21 @@ use aigit_plugin_kit::diagnostics::{Check, Results, definition};
 use aigit_plugin_kit::fsutil::write_private_atomic;
 use std::fs;
 
-pub fn wake(repo: &Repo, config: &Config) -> Result<()> {
+pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
     let dir = repo.state_dir.join("fast");
     if !dir.join("results.json").exists()
         && (config.fast_commands.is_empty() || config.receives() || config.mode == Mode::Off)
     {
         return Ok(());
+    }
+    if refresh && dir.join("results.json").exists() {
+        let previous = previous(&dir)?;
+        if repo.main_commit()?.as_deref() == Some(&previous.main)
+            && previous.definition == config.fingerprint
+            && previous.checks.iter().all(|c| c.notified || address(c).is_none())
+        {
+            return Ok(());
+        }
     }
     if !crate::state::is_worker_locked(&dir)? {
         worker::spawn_background(repo, &dir, "_fast")?;

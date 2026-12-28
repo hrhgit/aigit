@@ -354,7 +354,7 @@ fn references(cards: &Cards, plan: &mut Plan) -> Result<()> {
 
 fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
     let result = git.set_registered_points("card", &[Point::Status], on)?;
-    let mut changed = aigit_plugin_kit::resume::register(git, "card", on)?;
+    let mut changed = false;
     for (key, value) in KEYS {
         if on {
             if git.config_local(key)?.as_deref() != Some(value) {

@@ -82,6 +82,8 @@ enum Cmd {
     /// 由 aigit 调用：收到事件后唤醒后台测试进程并马上退出
     #[command(name = "on-event")]
     OnEvent,
+    #[command(name = "_resume", hide = true)]
+    Resume,
     /// 内部命令：后台测试循环
     #[command(name = "_worker", hide = true)]
     Worker,
@@ -167,6 +169,9 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 .unwrap_or(false);
             let mut said =
                 repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
+            if aigit_plugin_kit::resume::register(&repo, aigit_test::NAME, install)? {
+                said["changed"] = serde_json::json!(true);
+            }
             if install {
                 said["preserved"] = serde_json::json!(preserved);
                 if !preserved.is_empty() {
@@ -224,6 +229,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let (text, code) = (render_run_text(&report), run_exit_code(&report));
             (serde_json::to_string(&report)?, text, code)
         }
+        Cmd::Resume => return worker::resume(&discover()?).map(|()| 0),
         Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),
         Cmd::Fast => return aigit_test::fast::run(&discover()?).map(|()| 0),
         Cmd::Worker => return worker::run_worker(&discover()?).map(|()| 0),
