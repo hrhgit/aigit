@@ -2,6 +2,8 @@
 //! process-tree termination, `AIGIT_TEST_JOBS`, and bounded tail capture.
 
 use crate::junit::TestCase;
+use crate::records::{Attempt, Invocation};
+use std::sync::Arc;
 use crate::{Error, Result, owned, platform};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -18,6 +20,7 @@ const TAIL_MAX_CHARS: usize = 4000;
 
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
+    pub(crate) attempt: Option<Arc<Attempt>>,
     pub passed: bool,
     pub diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
     pub timed_out: bool,
@@ -36,6 +39,7 @@ pub struct RunOutcome {
 
 /// Per-invocation environment and timeout settings for `execute_command`.
 pub struct RunEnv<'a> {
+    pub(crate) invocation: Option<Invocation<'a>>,
     pub commit: &'a str,
     pub block_name: &'a str,
     pub jobs: usize,
@@ -60,7 +64,13 @@ pub fn execute_command(
     on_pgid: impl FnMut(Option<u32>) -> Result<()>,
 ) -> Result<RunOutcome> {
     fs::create_dir_all(state_dir)?;
-    let mut output = tempfile::tempfile()?;
+    let (mut attempt, mut output) = match &env.invocation {
+        Some(spec) => {
+            let (record, file) = Attempt::begin(state_dir, test_dir, env, spec)?;
+            (Some(record), file)
+        }
+        None => (None, tempfile::tempfile()?),
+    };
     let mut cmd = platform::prepare(cmd)?;
     cmd.current_dir(test_dir)
         .stdout(output.try_clone()?)
@@ -87,7 +97,18 @@ pub fn execute_command(
         Some(state_dir),
         Some(Duration::from_secs(env.timeout_secs)),
         on_pgid,
-    )?;
+    );
+    if let Some(record) = &mut attempt {
+        let (state, code) = match &end {
+            Ok(owned::End::Exited(status)) if status.success() => ("pass", status.code()),
+            Ok(owned::End::Exited(status)) if status.code().is_some() => ("fail", status.code()),
+            Ok(owned::End::Exited(_) | owned::End::Interrupted(_)) => ("interrupted", None),
+            Ok(owned::End::Timeout) => ("timeout", None),
+            Err(_) => ("unfinished", None),
+        };
+        record.finish(state_dir, &mut output, state, code)?;
+    }
+    let end = end?;
     let duration_ms = started.elapsed().as_millis() as u64;
     let (cpu_user_ms, cpu_sys_ms) = platform::cpu_delta(cpu_before, platform::children_cpu());
     if let owned::End::Interrupted(signal) = end {
@@ -113,6 +134,7 @@ pub fn execute_command(
             format!("{tail}\n[{note}]")
         };
         return Ok(RunOutcome {
+            attempt: attempt.map(Arc::new),
             passed: false,
             diagnostics,
             timed_out: true,
@@ -125,6 +147,7 @@ pub fn execute_command(
         });
     };
     Ok(RunOutcome {
+        attempt: attempt.map(Arc::new),
         passed: status.success(),
         diagnostics,
         timed_out: false,

@@ -8,6 +8,8 @@ use crate::hash::{push_field, sha256_hex};
 use crate::junit::{self, CaseStatus};
 use crate::readset::{self, ReadFs, Recorded, Touched};
 use crate::runner::{self, RunEnv, RunOutcome};
+use crate::records::{Attempt, Invocation};
+use std::sync::Arc;
 use crate::state::{RunningInfo, StateDb};
 use crate::{Result, glob, platform};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -21,7 +23,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// `v4`: the unit's definition (`evidence::unit_def`) enters the key, so a
 /// result is reused only under the definition it was made with.
 /// `v5`: each command owns its temporary directory and background processes.
-pub const CACHE_VERSION: &str = concat!("v5/", env!("CARGO_PKG_VERSION"));
+/// v6: cache entries identify the original execution and its diagnostics.
+pub const CACHE_VERSION: &str = concat!("v6/", env!("CARGO_PKG_VERSION"));
 
 pub struct EvalCtx<'a> {
     pub repo: &'a Repo,
@@ -36,6 +39,7 @@ pub struct EvalCtx<'a> {
     pub clean: bool,
     pub(crate) fast: bool,
     pub(crate) confirmed: Vec<aigit_plugin_kit::diagnostics::Check>,
+    pub(crate) attempts: Vec<Arc<Attempt>>,
     root_trees: HashMap<String, String>,
     ls_trees: HashMap<String, Vec<TreeEntry>>,
     /// Snapshot of stored `read_sets` per block key, stable for the whole round.
@@ -86,6 +90,7 @@ impl<'a> EvalCtx<'a> {
             clean: false,
             fast: false,
             confirmed: Vec::new(),
+            attempts: Vec::new(),
             root_trees: HashMap::new(),
             ls_trees: HashMap::new(),
             reads_cache: HashMap::new(),
@@ -246,6 +251,9 @@ impl<'a> EvalCtx<'a> {
         })?;
         self.repo.checkout_into(&self.config.dir, commit)?;
         let run_env = RunEnv {
+            invocation: (!self.fast).then_some(Invocation {
+                main: &self.target_commit, phase: "testing", command: cmd, block: block_label,
+            }),
             commit,
             block_name: block_label,
             jobs: self.config.jobs,
@@ -260,6 +268,7 @@ impl<'a> EvalCtx<'a> {
             runner::execute_command(platform::shell_command(cmd), dir, state, &run_env, |pgid| {
                 db.set_running_child_pgid(pgid)
             })?;
+        self.attempts.extend(outcome.attempt.iter().cloned());
         let status = outcome_label(&outcome);
         self.db.record_run(
             &format!("merged:{block_label}"),
@@ -282,9 +291,18 @@ impl<'a> EvalCtx<'a> {
         &mut self,
         unit: &TestUnit,
         commit: &str,
+        phase: &str,
     ) -> Result<(RunOutcome, ReadsOutcome)> {
         let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
+        let command = if self.config.runner.as_deref() == Some("self") && unit.cmd == "cargo test" {
+            "cargo test --message-format=json"
+        } else {
+            &unit.cmd
+        };
         let run_env = RunEnv {
+            invocation: (!self.fast).then_some(Invocation {
+                main: &self.target_commit, phase, command, block: &unit.key,
+            }),
             commit,
             block_name: &unit.name,
             jobs: self.config.jobs,
@@ -292,14 +310,14 @@ impl<'a> EvalCtx<'a> {
             timeout_secs: self.config.timeout_secs,
             clean: self.clean,
             fast: self.fast,
-            diagnostics: self.fast || unit.cmd.contains("--message-format"),
+            diagnostics: self.fast || command.contains("--message-format"),
         };
         let run = |cmd| {
             runner::execute_command(cmd, dir, state, &run_env, |pgid| {
                 db.set_running_child_pgid(pgid)
             })
         };
-        let plain = || platform::shell_command(&unit.cmd);
+        let plain = || platform::shell_command(command);
         if !self.tracks_reads(unit) {
             return Ok((run(plain())?, ReadsOutcome::Disabled));
         }
@@ -313,7 +331,7 @@ impl<'a> EvalCtx<'a> {
         };
         let out = state.join(format!("readfs-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&out);
-        let outcome = run(readfs.wrap(&unit.cmd, dir, &out))?;
+        let outcome = run(readfs.wrap(command, dir, &out))?;
         let recorded = readset::read_out(&out);
         let _ = std::fs::remove_file(&out);
         match recorded {
@@ -325,6 +343,7 @@ impl<'a> EvalCtx<'a> {
                 ))
             }
             Recorded::NotRun(why) => {
+                self.attempts.extend(outcome.attempt.iter().cloned());
                 eprintln!("aigit-test：aigit-readfs 挂不上（{why}），这次不记读集");
                 self.readfs = Some(None);
                 self.readfs_transient_err = true;
@@ -338,6 +357,7 @@ impl<'a> EvalCtx<'a> {
                 let out = if outcome.passed || outcome.timed_out {
                     outcome
                 } else {
+                    self.attempts.extend(outcome.attempt.iter().cloned());
                     run(plain())?
                 };
                 Ok((out, ReadsOutcome::Unavailable))
@@ -406,6 +426,7 @@ impl<'a> EvalCtx<'a> {
     ) -> Result<EvalResult> {
         let (cache_key, hit) = self.cached_result(unit, commit, phase, use_cache, recheck)?;
         if let Some(outcome) = hit {
+            self.attempts.extend(outcome.attempt.iter().cloned());
             self.db
                 .record_run(&unit.key, commit, phase, false, "cached", 0, None, None)?;
             return Ok(EvalResult {
@@ -426,7 +447,7 @@ impl<'a> EvalCtx<'a> {
         })?;
         junit::clean_reports(&self.config.dir, &unit.report);
         self.repo.checkout_into(&self.config.dir, commit)?;
-        let (mut outcome, reads) = self.run_recording(unit, commit)?;
+        let (mut outcome, reads) = self.run_recording(unit, commit, phase)?;
         if !unit.report.is_empty() && !outcome.timed_out {
             match junit::read_reports(&self.config.dir, &unit.report) {
                 Ok(cases) => {
@@ -441,6 +462,14 @@ impl<'a> EvalCtx<'a> {
                     outcome.report_error = Some(reason);
                 }
             }
+        }
+        if let Some(attempt) = &mut outcome.attempt {
+            if !unit.report.is_empty() {
+                let record = Arc::make_mut(attempt);
+                record.report(outcome.test_cases.as_deref(), outcome.report_error.as_deref());
+                record.save(&self.repo.state_dir)?;
+            }
+            self.attempts.push(attempt.clone());
         }
         if use_cache && !(recheck && outcome.timed_out) {
             self.remember(&cache_key, unit, &outcome)?;

@@ -9,11 +9,18 @@ use aigit_plugin_kit::fsutil::{self, FileLock};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
+use std::sync::Arc;
 use std::fs;
 use std::path::Path;
 
 const DB_FILE: &str = "state.db";
+#[derive(Serialize, Deserialize)]
+struct CachedRun {
+    cases: Option<Vec<TestCase>>,
+    attempt: Option<crate::records::Attempt>,
+    diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
+}
 const LOCK_FILE: &str = "worker.lock";
 /// Prune cached test outcomes older than 30 days.
 const CACHE_TTL_SECS: i64 = 30 * 86400;
@@ -359,15 +366,15 @@ impl StateDb {
                    FROM cache WHERE cache_key=?1";
         let read = |r: &rusqlite::Row<'_>| {
             let cases_raw: Option<String> = r.get(5)?;
-            let test_cases = cases_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<TestCase>>(s).ok());
+            let cached: CachedRun = serde_json::from_str(cases_raw.as_deref().unwrap_or_default())
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e)))?;
             let outcome = RunOutcome {
-                diagnostics: vec![],
+                attempt: cached.attempt.map(Arc::new),
+                diagnostics: cached.diagnostics,
                 passed: r.get::<_, i64>(0)? != 0,
                 timed_out: r.get::<_, i64>(1)? != 0,
                 output_tail: r.get(2)?,
-                test_cases,
+                test_cases: cached.cases,
                 report_error: r.get(4)?,
                 duration_ms: 0,
                 cpu_user_ms: None,
@@ -387,11 +394,11 @@ impl StateDb {
         outcome: &RunOutcome,
         timeout_secs: u64,
     ) -> Result<()> {
-        let report_cases = outcome
-            .test_cases
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+        let report_cases = serde_json::to_string(&CachedRun {
+            cases: outcome.test_cases.clone(),
+            attempt: outcome.attempt.as_deref().cloned(),
+            diagnostics: outcome.diagnostics.clone(),
+        })?;
         self.conn.execute(
             "INSERT OR REPLACE INTO cache(
                 cache_key, block_key, passed, timed_out, timeout_secs,

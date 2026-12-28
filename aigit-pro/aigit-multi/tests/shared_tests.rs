@@ -117,6 +117,9 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     author.run_once_ok();
     assert_eq!(call(author, &["test", "run"], 0)["passed"], true);
     let first = call(author, &["test", "status"], 0);
+    let record = call(author, &["test", "history", &author.main_commit()], 0);
+    assert_eq!(record["rounds"][0]["items"][0]["state"], "pass", "{record}");
+    assert_eq!(record["rounds"][0]["attempts"][0]["command"], "test ! -f broken.txt");
     assert_eq!(first["last_passed"], author.main_commit(), "{first}");
     assert_eq!(first["shared"]["state"], "settled");
     assert!(!author.data_dir().join("test/work").exists());
@@ -189,6 +192,10 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
         "{status}"
     );
     assert_eq!(status["held"], json!([]), "{status}");
+    let record = call(author, &["test", "history", &culprit], 0);
+    assert_eq!(record["rounds"][0]["items"][0]["first_bad"], culprit);
+    assert_eq!(record["rounds"][0]["items"][0]["confidence"], "block_only");
+    assert!(record["rounds"][0]["attempts"].as_array().unwrap().len() >= 5);
     let words = notes(author);
     assert_eq!(words.len(), 1, "{words:?}");
     assert_eq!(words[0]["to"]["ids"], json!(["local-author"]));
@@ -432,6 +439,10 @@ fn changing_the_runner_environment_reexecutes_and_timeouts_stay_unverified() {
     client.run_once_ok();
     let report = call(client, &["test", "run"], 2);
     assert_eq!(report["shared"]["state"], "unverified", "{report}");
+    let record = call(client, &["test", "history", &client.main_commit()], 0);
+    let latest = record["rounds"].as_array().unwrap().last().unwrap();
+    assert_eq!(latest["attempts"][0]["state"], "timeout", "{record}");
+    assert_eq!(latest["items"][0]["complete"], false);
     assert!(call(client, &["test", "status"], 0)["last_passed"].is_null());
     assert!(!client.data_dir().join("test/work").exists());
     c.stop_and_assert_clean();

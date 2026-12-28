@@ -150,6 +150,7 @@ pub fn test_commit(
         }
     };
     finalize_round(repo, config, &ev, &base, &units, &mut round);
+    round.attempts = std::mem::take(&mut ctx.attempts);
     round.config_def = ev.config_def();
     round.automatic_retry = opts.automatic_retry;
     round.refresh_update = plan_refresh(
@@ -301,12 +302,14 @@ pub(crate) fn settle_eval(
         .cloned()
         .unwrap_or_else(|| BlockRecord::new_ok(unit.key.clone(), unit.name.clone()));
     let report_error = eval.outcome.report_error.clone();
+    let mut item = crate::shared::Item::evaluated(unit, &eval);
     if is_recheck && eval.outcome.timed_out {
         // A recheck that timed out concludes nothing: the record stays as it
         // was, and the time-out is not kept, so the next round runs it again.
         let _ = ctx.db.delete_cache(&ctx.cache_key(unit, &base.main)?);
         round.unverified.insert(unit.key.clone());
         let mut summary = failed::summary_from(&prev, eval.cached, report_error);
+        round.items.insert(unit.key.clone(), item);
         (summary.timed_out, summary.unverified) = (true, true);
         round.summaries.push(summary);
         return Ok(());
@@ -331,11 +334,14 @@ pub(crate) fn settle_eval(
     }
     if !passed {
         let failed = failed::eval_failed_unit(ctx, base, unit, prev, eval.cached, eval.outcome)?;
+        item.failure(&failed.summary, &ctx.confirmed);
+        round.items.insert(unit.key.clone(), item);
         round.upserts.insert(unit.key.clone(), failed.rec);
         round.summaries.push(failed.summary);
         return Ok(());
     }
     round.full_cmd_passed |= unit.key == "@all";
+    round.items.insert(unit.key.clone(), item);
     let prev_cases = prev
         .cases_commit
         .clone()

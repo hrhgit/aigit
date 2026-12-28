@@ -23,6 +23,7 @@ pub mod notify;
 pub mod owned;
 pub mod platform;
 pub mod readset;
+pub mod records;
 pub mod regression;
 pub mod round_commit;
 pub mod runner;

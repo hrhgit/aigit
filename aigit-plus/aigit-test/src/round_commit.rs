@@ -35,6 +35,8 @@ pub(crate) enum ReadUpdate {
 /// `BEGIN IMMEDIATE` SQLite transaction once `run_units` succeeds.
 #[derive(Default)]
 pub(crate) struct RoundPlan {
+    pub(crate) attempts: Vec<std::sync::Arc<crate::records::Attempt>>,
+    pub(crate) items: BTreeMap<String, crate::shared::Item>,
     pub summaries: Vec<UnitSummary>,
     pub pruned_keys: Vec<String>,
     pub upserts: BTreeMap<String, BlockRecord>,
