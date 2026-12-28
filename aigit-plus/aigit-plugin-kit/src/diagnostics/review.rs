@@ -13,6 +13,26 @@ pub struct Request {
     pub command_hash: String,
     pub system: System,
     pub diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<Test>,
+}
+
+/// JUnit identity. `file` is only an argument for the configured rerun.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Test {
+    pub class: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestOrigin {
+    pub test: Test,
+    pub commit: String,
+    pub dir: Option<String>,
+    /// Main passed this test. Releasing it requires a passing candidate retry.
+    pub fixed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,4 +56,8 @@ pub struct Retry {
 pub struct Reply {
     pub origin: Option<Origin>,
     pub retry: Option<Retry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<TestOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
 }
