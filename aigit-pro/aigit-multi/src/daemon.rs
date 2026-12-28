@@ -133,7 +133,6 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
     }
 
     let upgrade = run_daemon_loop(repo, daemon_lock, &mut ctx)?;
-    set_daemon_meta(repo, None, None);
     if upgrade {
         log_daemon(repo, EXE_CHANGED_LOG);
         let watch = ctx.exe_watch.take().expect("upgrade detected by watcher");
@@ -147,35 +146,38 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
 fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) -> Result<bool> {
     if !ctx.skip_initial_round {
         if !run_daemon_round(repo, ctx) {
+            set_daemon_meta(repo, None, None);
             return Ok(false);
         }
         if exe_changed(&ctx.exe_watch) {
-            return Ok(true);
+            return upgrade(repo);
         }
     }
 
     loop {
         match wait_for_next(repo, ctx) {
             WaitEvent::ConfigStop => {
-                return Ok(false);
+                set_daemon_meta(repo, None, None);
+            return Ok(false);
             }
             WaitEvent::Run { woke_by_local } => {
                 if exe_changed(&ctx.exe_watch) {
-                    return Ok(true);
+                    return upgrade(repo);
                 }
                 if woke_by_local {
                     ctx.last_local_activity = Instant::now();
                 }
                 if !run_daemon_round(repo, ctx) {
-                    return Ok(false);
+                    set_daemon_meta(repo, None, None);
+            return Ok(false);
                 }
                 if exe_changed(&ctx.exe_watch) {
-                    return Ok(true);
+                    return upgrade(repo);
                 }
             }
             WaitEvent::IdleExit => {
                 if exe_changed(&ctx.exe_watch) {
-                    return Ok(true);
+                    return upgrade(repo);
                 }
                 // 放 daemon.lock 后复查一次中心事件，堵住退锁与 on-event 间的极短窗口（F-16）。
                 drop(daemon_lock);
@@ -186,18 +188,25 @@ fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) 
                     daemon_lock = reacquired;
                     write_daemon_pid(&daemon_lock);
                     if exe_changed(&ctx.exe_watch) {
-                        return Ok(true);
+                        return upgrade(repo);
                     }
                     ctx.last_local_activity = Instant::now();
                     if !run_daemon_round(repo, ctx) {
-                        return Ok(false);
+                        set_daemon_meta(repo, None, None);
+            return Ok(false);
                     }
                     continue;
                 }
-                return Ok(false);
+                set_daemon_meta(repo, None, None);
+            return Ok(false);
             }
         }
     }
+}
+
+fn upgrade(repo: &Repo) -> Result<bool> {
+    set_daemon_meta(repo, None, None);
+    Ok(true)
 }
 
 fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Option<DaemonCtx> {
@@ -257,7 +266,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         awaiting_check: false,
         last_local_activity: now_inst,
         skip_initial_round,
-        next_resume: Instant::now(),
+        next_resume: Instant::now() + Duration::from_secs(60),
     })
 }
 

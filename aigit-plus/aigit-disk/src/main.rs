@@ -81,6 +81,8 @@ enum Cmd {
     /// 由 aigit 调用：标准输入一行一个事件
     #[command(name = "on-event")]
     OnEvent,
+    #[command(name = "_resume", hide = true)]
+    Resume,
     /// 内部命令：由 on-event 脱开拉起执行一圈自动清理
     #[command(hide = true)]
     Sweep,
@@ -102,13 +104,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
             let keys = format_point_keys(REGISTER_POINTS);
-            let res = set_registered_points_with_events(
+            let mut res = set_registered_points_with_events(
                 &repo.common_dir,
                 NAME,
                 REGISTER_POINTS,
                 SUBSCRIBED_EVENTS,
                 on,
             )?;
+            if aigit_plugin_kit::resume::register(&repo, NAME, on)? {
+                res["changed"] = serde_json::json!(true);
+            }
             let text = if on {
                 format!("aigit-disk：已登记到 {keys}，将在后台自动清理没人用的缓存")
             } else {
@@ -186,6 +191,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let text = status::render(&report);
             cli.global.say(report, text);
         }
+        Cmd::Resume => events::handle(&repo, &[])?,
         Cmd::OnEvent => {
             let mut input = Vec::new();
             let _ = std::io::stdin().read_to_end(&mut input);

@@ -90,7 +90,7 @@ fn act(global: &Global, action: Action) -> Result<()> {
 fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
     let result = git.set_registered_points("dispatch", &[Point::Status], on)?;
     let path = std::env::var("PATH").unwrap_or_default();
-    let mut changed = false;
+    let mut changed = aigit_plugin_kit::resume::register(git, "card", on)?;
     for (key, value) in [READY, (PATH, &path)] {
         if !on {
             changed |= git.unset_local_config(key)?;

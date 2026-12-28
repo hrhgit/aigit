@@ -91,6 +91,8 @@ enum Action {
     AgentTurnStart,
     #[command(hide = true)]
     MultiFacts,
+    #[command(name = "_resume", hide = true)]
+    Resume,
 }
 
 fn main() {
@@ -114,6 +116,15 @@ fn run(global: &Global, action: Action) -> Result<()> {
     }
     if matches!(action, Action::Status) {
         return status(global, &git, &Cards::load(&root)?);
+    }
+    if matches!(action, Action::Resume) {
+        let mut cards = Cards::load(&root)?;
+        facts::load(&root, &mut cards)?;
+        let told = assign::notify(&git, &global.start()?, &cards)?;
+        if told.iter().any(|v| v["ok"] != true) {
+            return err("dispatch", format!("派工失败：{}", json!(told)));
+        }
+        return Ok(());
     }
     if matches!(action, Action::MultiFacts) {
         let answer = facts::serve(&git, &global.start()?, &root)?;
@@ -343,7 +354,7 @@ fn references(cards: &Cards, plan: &mut Plan) -> Result<()> {
 
 fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
     let result = git.set_registered_points("card", &[Point::Status], on)?;
-    let mut changed = false;
+    let mut changed = aigit_plugin_kit::resume::register(git, "card", on)?;
     for (key, value) in KEYS {
         if on {
             if git.config_local(key)?.as_deref() != Some(value) {

@@ -474,6 +474,27 @@ fn owns(
         || change_dirs.get(c).is_some_and(|dirs| dirs.contains(dir))
 }
 
+/// 到期的等待和租约由原来的挑选规则重新判断。
+pub(super) fn resume(cwd: &Path) -> i32 {
+    let Some(place) = Place::locate_repo(cwd) else {
+        return 1;
+    };
+    let data = place.data();
+    let dirs: Vec<_> = state::scan_all(&data)
+        .into_iter()
+        .filter_map(|entry| {
+            let Ok(state::ReadResult::Ok(st)) = entry.result else {
+                return None;
+            };
+            (wake::may_wake(&st) && (st.inbox.wake_dirty
+                || st.inbox.words.iter().any(|w| w.is_active_todo(&st.repo))))
+                .then_some(st.dir)
+        })
+        .collect();
+    wake_all(&data, &dirs);
+    0
+}
+
 fn wake_all(data: &Path, dirs: &[String]) {
     let deadline = (dirs.len() > 1).then(|| Instant::now() + WAKE_BUDGET);
     for_each_parallel_until(dirs, deadline, |dir| {
