@@ -403,10 +403,7 @@ fn drill_merge_culprit(
             continue;
         }
         if branch_good != good
-            && probe
-                .eval(item, &branch_good, "bisecting", true)?
-                .verdict
-                != Verdict::Good
+            && probe.eval(item, &branch_good, "bisecting", true)?.verdict != Verdict::Good
         {
             continue;
         }

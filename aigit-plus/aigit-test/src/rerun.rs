@@ -107,7 +107,12 @@ mod tests {
             "cargo nextest run --no-tests=pass -E 'binary_id(=aigit-test::all) & test(=bisect_and_notify::middle)'"
         );
         assert_eq!(
-            expand("pytest {file} -k {name}", "mod", "test a", Some("a/my test.py")),
+            expand(
+                "pytest {file} -k {name}",
+                "mod",
+                "test a",
+                Some("a/my test.py")
+            ),
             "pytest 'a/my test.py' -k 'test a'"
         );
         assert_eq!(

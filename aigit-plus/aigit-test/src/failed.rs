@@ -181,7 +181,9 @@ fn apply_item_results(
     }
 
     let (_, primary_commit, _, primary_outcome) = culprits[0].clone();
-    let effective = primary_outcome.map(|o| *o).unwrap_or_else(|| outcome.clone());
+    let effective = primary_outcome
+        .map(|o| *o)
+        .unwrap_or_else(|| outcome.clone());
     let (failed_tests, failed_files) = failed_from(ctx, unit, &effective)?;
     if unit.key == "@all" && tracked_by_named_block(base, &primary_commit) {
         // Keep `@all` out of `failing` in `block_state` so it will not

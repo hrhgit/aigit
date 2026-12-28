@@ -42,7 +42,11 @@ pub fn all() -> Vec<Setting> {
         repo(Kind::List, "global", "改了就要全测的文件"),
         repo(Kind::List, "ignore", "改了不用测的文件"),
         repo(Kind::Text, "block.*.cmd", "这一块的测试命令"),
-        repo(Kind::Text, "block.*.rerun", "这一块只重跑单条测试的命令模板"),
+        repo(
+            Kind::Text,
+            "block.*.rerun",
+            "这一块只重跑单条测试的命令模板",
+        ),
         repo(Kind::Text, "block.*.fastCmd", "这一块的快速检查命令"),
         repo(Kind::Text, "block.*.merge", "几块合成一次跑时共用的开头"),
         repo(Kind::List, "block.*.paths", "这一块管哪些文件"),
