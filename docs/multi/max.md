@@ -53,11 +53,11 @@ aigit multi status --json
 aigit message sessions
 aigit message turns [--json]
 aigit message sessions --machine <机器名或完整机器号> --agent codex --search review
-aigit message send <完整机器号> "请看一下共享板里的方案"
+aigit message send <完整机器号> "请看一下共享板里的方案" --to-agent codex
 aigit message send <机器名> "请跑一遍安装测试" --to-agent claude
 aigit message send <完整机器号> "请继续检查" --to-agent codex --to-session session-id
-aigit message send <机器名> "请继续检查" --to-session "会话标题"
-aigit message send "会话标题" "请继续检查"
+aigit message send <机器名> "请继续检查" --to-agent codex --to-session "会话标题"
+aigit message send "会话标题" "请继续检查" --to-agent codex
 aigit message status <消息号>
 aigit message inbox
 ```
@@ -82,14 +82,23 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 | 给机器发消息时的收件参数 | 如何处理 |
 | --- | --- |
-| 省略 | 在收件机新开一个会话，默认用 Codex |
+| 省略 | 收件机已公布默认 Agent 时，用它新开一个会话。否则要求填写 `--to-agent` |
 | `--to-agent claude` | 在收件机新开一个 Claude Code 会话 |
-| `--to-session session-id` | 该机器上会话号相同的会话 |
+| `--to-session session-id` | 要求收件机已公布默认 Agent，投到该 Agent 的指定会话 |
 | `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
 
-**新开会话。** 发件机用 `git config --local aigit-message.defaultAgent claude` 设置当前仓库的默认宿主，改用 `--global` 可供本机所有仓库使用。单次指定的 `--to-agent` 优先。按标题或会话号投递时，查找范围只受显式指定的宿主限制。
+**默认收件人。** `--to-agent` 通常必填，显式填写的值优先。只有收件机设置并同步了默认 Agent 时才可以省略。这个规则也适用于唯一标题和会话号。省略时，发送命令先同步，读取收件机自己发布的默认值。同步失败或缺少默认值时，命令在保存消息前返回 `to_agent_required`。发件机上的设置只用于它自己收信。
 
-收件机需启用[派工](../plus/dispatch.md)（`aigit dispatch install`）。同步收到后，每条消息按编号建一张卡，找空闲工作目录启动独立的后台会话。模型和思考强度用收件机上该宿主的默认值。派工沿用无人值守权限。重复同步和重读收件箱沿用同一张卡。`aigit message inbox --json` 的 `outcome.card` 给出卡号，用 `aigit card show <卡号>` 查看进度和结果。未启用派工时，收件回执显示 `no_dispatcher`，启用后下次同步或刷新再投递。
+在**收件机**的仓库中执行以下命令，其他机器同步后就可以用 `aigit message send <机器名> "检查编译"` 新开 Codex 会话。
+
+```sh
+git config --local aigit-message.defaultAgent codex
+aigit message sessions
+```
+
+改用 `--global` 可为收件机上该用户的所有仓库设置默认值。用 `git config --local --unset aigit-message.defaultAgent` 清除仓库设置后，若还有全局设置则采用全局值。改动后运行 `aigit message sessions` 立即刷新并尝试同步，或等待后台刷新。`aigit message sessions --json` 的 `default_agents` 按机器号列出已知设置，`agent: null` 表示已清除。
+
+**新开会话。** 收件机需启用[派工](../plus/dispatch.md)（`aigit dispatch install`）。同步收到后，每条消息按编号建一张卡，找空闲工作目录启动独立的后台会话。模型和思考强度用收件机上该宿主的默认值。派工沿用无人值守权限。重复同步和重读收件箱沿用同一张卡。`aigit message inbox --json` 的 `outcome.card` 给出卡号，用 `aigit card show <卡号>` 查看进度和结果。未启用派工时，收件回执显示 `no_dispatcher`，启用后下次同步或刷新再投递。
 
 **发送方核对收件机器。** `send` 的 `ok` 表示本机已保存消息。`aigit message status <消息号> --json` 尝试同步一次，按收件机器号读取它自己上报的消息记录，核对编号、序号、收发双方、目标会话和正文。附加说明有差异不影响确认。其他机器转存的副本不算。结果 `machine_received` 表示已确认收件机有这条消息，`unconfirmed` 表示缺少确认。同步失败时 `fresh` 为假，结果来自此前的记录。这个命令不能证明目标会话已读。
 
