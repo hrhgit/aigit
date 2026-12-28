@@ -83,8 +83,7 @@ fn pre_land_infra_failure_raises_center_alarm_and_clears_on_normal_answer() {
     let (_, _, e1) = queued(&lab, "w1", 2, "v1");
     let id1 = e1["entry"].as_i64().unwrap();
     lab.quiet(&lab.repo(), &["queue", "run"]);
-    assert_eq!(lab.entry(id1)["state"], "rejected");
-    assert_eq!(lab.entry(id1)["detail"]["infra"], true);
+    assert_eq!(lab.entry(id1)["state"], "landed");
 
     let st1 = lab.quiet(&lab.repo(), &["status", "--no-plugins"]);
     let alarms1 = st1["queue_alarms"].as_array().unwrap();
@@ -94,6 +93,7 @@ fn pre_land_infra_failure_raises_center_alarm_and_clears_on_normal_answer() {
     assert_eq!(alarms1[0]["by"], "flaky");
     assert_eq!(alarms1[0]["infra"], true);
     assert_eq!(alarms1[0]["kind"], "bad_answer");
+    assert_eq!(alarms1[0]["passed"], true);
     assert_eq!(alarms1[0]["entry"], id1);
     let first_seen = alarms1[0]["first_seen"].as_i64().unwrap();
     assert!(first_seen > 0);
@@ -103,6 +103,7 @@ fn pre_land_infra_failure_raises_center_alarm_and_clears_on_normal_answer() {
     assert!(status_text.contains("aigit-flaky"), "{status_text}");
     assert!(status_text.contains("回答格式不对"), "{status_text}");
     assert!(status_text.contains("首次 "), "{status_text}");
+    assert!(status_text.contains("没经它检查就放行"), "{status_text}");
 
     // Second consecutive infra failure (different kind: bad paths) preserves `first_seen`
     // while updating `entry` and `last_seen`.
@@ -119,6 +120,8 @@ fn pre_land_infra_failure_raises_center_alarm_and_clears_on_normal_answer() {
     let alarms2 = st2["queue_alarms"].as_array().unwrap();
     assert_eq!(alarms2.len(), 1, "{st2}");
     assert_eq!(alarms2[0]["entry"], id2);
+    assert_eq!(lab.entry(id2)["state"], "rejected", "deny still blocks");
+    assert_eq!(alarms2[0]["passed"], false);
     assert_eq!(alarms2[0]["first_seen"], first_seen);
     assert!(alarms2[0]["last_seen"].as_i64().unwrap() >= first_seen);
 
@@ -142,7 +145,7 @@ fn pre_land_infra_failure_raises_center_alarm_and_clears_on_normal_answer() {
     let id4 = e4["entry"].as_i64().unwrap();
     set_reply(&lab, "flaky", json!({"decision": "allow"}));
     lab.quiet(&lab.repo(), &["queue", "run"]);
-    assert_eq!(lab.entry(id4)["detail"]["kind"], "not_found");
+    assert_eq!(lab.entry(id4)["state"], "landed");
     let st4 = lab.quiet(&lab.repo(), &["status", "--no-plugins"]);
     let alarms4 = st4["queue_alarms"].as_array().unwrap();
     assert_eq!(alarms4.len(), 1, "{st4}");

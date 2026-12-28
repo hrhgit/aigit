@@ -52,7 +52,7 @@ pub fn build(raw: &Raw, now: i64) -> Value {
     };
     let (machines, conflicts) = dirs::build(&ctx, dirs.as_ref());
     let main = main_line::build(&ctx, queue.as_ref(), landings.as_ref());
-    let alerts = alerts::build(&ctx, &main);
+    let alerts = alerts::build(&ctx, queue.as_ref(), &main);
     json!({
         "ok": true,
         "time": now,

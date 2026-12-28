@@ -95,13 +95,13 @@
 
 **排队的后台程序（`aigit queue run`）。** `runner.lock` 只序列化短暂的条目选择。每条记录另有一把锁覆盖刷新队列、询问检查和结论写回，因此慢检查期间另一个进程可以处理独立条目，同一条目仍只有一个检查者。进程退出会释放两种锁，下一次命令可接手。
 
-1. **问**：发 `queue` 读排着的条目；短暂选择后试取对应条目锁，在该锁下重读记录，再按配置顺序找第一个对候选和版本都没有结论的检查程序。照 `../plugins/pre-land.md` 启动它并把标准输出的**回答**（`allow`/`deny`/`pending` 加 `reason`）转成内核 `verdict` 的**结论**（`pass`/`fail`/`pending` 加 `message`；含 `"about":"version"` 写到版本提交；找不到程序、名字不合法、启动失败、超过 `aigit.hookTimeout`、输出超过 4 MB、回答不合协议写 `fail` 并带 `infra` 种类）。前一个放行才问下一个。每条条目在同一把锁下完成内部顺序，独立条目由不同进程处理。
+1. **问**：发 `queue` 读排着的条目；短暂选择后试取对应条目锁，在该锁下重读记录，再按配置顺序找第一个对候选和版本都没有结论的检查程序。照 `../plugins/pre-land.md` 启动它并把标准输出的**回答**（`allow`/`deny`/`pending` 加 `reason`）转成内核 `verdict` 的**结论**（`pass`/`fail`/`pending` 加 `message`；含 `"about":"version"` 写到版本提交；找不到程序、名字不合法、启动失败、超过 `aigit.hookTimeout`、输出超过 4 MB、回答不合协议写 `pass` 并带 `infra` 种类，同时报警）。前一个放行才问下一个。每条条目在同一把锁下完成内部顺序，独立条目由不同进程处理。
 2. **重问**：结论为 `pending` 且距写入时间已过 `aigit.reaskAfter` 秒（默认 600，0 不重问）的，只重问那个检查程序；别的检查程序对同一候选或版本说过的 `pass` 继续算数。
 3. **`aigit queue retry <号>`**：只把这条条目里每条 `pending` 结论各自所指对象（`about` 指定的候选或版本）上的 `pending` 结论撤掉（`decision: null`），不动同一检查程序在另一对象上或别的检查程序已有的 `pass`/`fail` 结论，再由命令退出时拉起排队的后台程序重问；已结束、不在等或没有 `pending` 结论时什么也不做，`retried` 为 `false`，退出码 0。
 4. 放开 `runner.lock` 以后，再让 `main` 分支跟上、把主干铺到空闲工作目录；仅当本轮确实提交过 `pre-land` 结论时跑 `git maintenance run --auto`。这一步可能叫很慢的 `followCommand`，这期间新排上队的请求由另一个后台程序去问检查；主检出对齐和其他工作目录跟随都在实际调用 `followCommand` 前启动待投递事件的处理。已有走访可能还停在上一次回调里，后来的落地命令会自行触发投递。
 
 **什么时候拉起与命令出口开销。** 打开中心的命令结束时发一次 `main` 请求。没有全量订阅的 `on-event` 插件时带 `on_disk: true`。`wanted == 0` 时跳过队列查询和重问配置读取，仍核对主干目标、待补查目录和 `main` 分支。`wanted > 0` 时再读 `queue`，检查有无缺失结论或已到重问时间的条目。需要后台处理时拉起 `aigit queue run`，设置 `AIGIT_NO_RUNNER=1` 只关闭自动拉起。准备阶段不持检查锁。调度按条目非阻塞试锁并询问检查，随后处理[目录跟随](workdir.md#工作目录跟上主干)。收尾时复查新检查和跟随机会。无需检查的 `enqueue` 可以直接回答 `landed`，不必等待目录跟随。
 
-**报警在读的时候现算。** `aigit status`（及 `--json` 的 `queue_alarms`）按当前时间与 `aigit.queueAlarm`（默认 1800 秒，0 不报）现算：排上队超时未结束的条目列出号、改动、已等秒数和卡在哪（有 `pending` 检查程序说等谁与原话第一行，否则说前面几条）；另有最近一次环境故障的检查程序警报（`hook_infra`，正常回答或移出配置即撤）。不再记录 `queue_alarm` 事件，命令出口也不补报。
+**报警在读的时候现算。** `aigit status`（及 `--json` 的 `queue_alarms`）按当前时间与 `aigit.queueAlarm`（默认 1800 秒，0 不报）现算：排上队超时未结束的条目列出号、改动、已等秒数和卡在哪（有 `pending` 检查程序说等谁与原话第一行，否则说前面几条）；另有最近一次环境故障的检查程序警报（`hook_infra`，正常回答或移出配置即撤，`aigit queue ls` 的 `alarms` 里也有）。不再记录 `queue_alarm` 事件，命令出口也不补报。
 
 **在检查程序里运行 aigit。** 排队的后台程序起检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`（详见 `main-branch.md` 的“锁顺序”）：检查程序里跑会等结果的 `land`/`revert`/`queue wait` 立刻报 `nested`，带 `--no-wait` 的和只读命令、`verdict` 照常运行。

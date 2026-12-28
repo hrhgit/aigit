@@ -34,6 +34,8 @@ fn install_pending_plugin(scene: &Scene, name: &str, reason: &str) -> std::path:
     perms.set_mode(0o755);
     fs::set_permissions(&script, perms).unwrap();
     scene.config("aigit.preLand", name);
+    // 每个进程都要找得到它：找不到的检查会被放行。
+    scene.config("aigit.pluginPath", bin_dir.to_str().unwrap());
     bin_dir
 }
 

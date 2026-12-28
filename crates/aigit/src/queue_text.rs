@@ -114,12 +114,13 @@ fn infra_kind_text(kind: &str) -> &str {
         "timeout" => "超时",
         "flood" => "输出超限",
         "bad_answer" => "回答格式不对",
+        "crash" => "没跑完",
         other => other,
     }
 }
 
 /// One queue or `pre-land` infrastructure alarm line for `aigit status`.
-fn queue_alarm_line(a: &Value) -> String {
+pub(crate) fn queue_alarm_line(a: &Value) -> String {
     if a["alarm"] == "hook_infra" {
         let prog = s(&a["program"]);
         let kind = infra_kind_text(s(&a["kind"]));
@@ -130,7 +131,11 @@ fn queue_alarm_line(a: &Value) -> String {
             true => String::new(),
             false => format!("：{why}"),
         };
-        return format!("  pre-land：{prog} 出故障（{kind}，首次 {first}）{tail}");
+        let passed = match a["passed"] == true {
+            true => "，改动没经它检查就放行",
+            false => "",
+        };
+        return format!("  pre-land：{prog} 出故障（{kind}，首次 {first}）{passed}{tail}");
     }
     let n = &a["entry"];
     let what = match a["change"].is_string() {

@@ -108,7 +108,7 @@
 - `cards`：本机发出和接手的派工卡，还没结束的和一天内结束的，取自 `aigit card status` 的 `sent`。没装 `aigit-card` 是 `null`。
 - `conflicts`：每对改动一项，`a`、`b`（和主干撞是 `null`）、`paths`、`since`。`crosscheck`：交叉检查还在的命中（`other` 为 `null` 时 `b` 是 `null`，已关闭改动优先从主干落地补全标题与三段名字），没装是 `null`。
 - `main`：`commit`、`queue`（排着的条目）、`landings`（主干最近几步的提交：按第一父提交线的步排先后，同一步里由合并提交带进来的侧边提交跟在那一步下面，带 `change`、从 `Aigit-Machine`/`Aigit-Agent` trailer 读出的三段 `who`、`note` 和从说明里认出的 `tests`，已关闭改动也保留三段名字）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`flaky`、`unknown`，`failures` 读 `culprit` 对象生成 `culprit_landing`（含 `external`）对上落地的改动，超出最近 `landings` 窗口时按提交号补查，改动还开着就是 `fixer`；仅 `flaky` 不触发 `tests_failing` 决策），没装退回主干提交上 `tests: pass|fail|flaky` 的说明，都没有是 `null`。
-- `alarms`、`held`：各插件的 `alarms`、`held` 合在一起，每项加 `plugin`；`aigit-agent` 等带 `dirs` 的插件收完每个目录下面的条目后，仍保留顶层不带 `dir` 的仓库级报警（如 `corrupt_state`），不重复收目录级汇总。
+- `alarms`、`held`：各插件的 `alarms`、`held` 合在一起，每项加 `plugin`；`aigit-agent` 等带 `dirs` 的插件收完每个目录下面的条目后，仍保留顶层不带 `dir` 的仓库级报警（如 `corrupt_state`），不重复收目录级汇总。坏了的落地前检查取自 `aigit queue ls` 的 `alarms`，`kind` 是 `hook_infra`，`plugin` 是检查程序名。
 - `decisions`：要人决定的事，每项 `kind`、`title`、`detail`、`since`、`options`（`label`、`effect`）。一条规则：挑出光靠 agent 办不了的。现在有四种：会话结束了还有没办完的事（`session_ended` 报警）、排着的条目在等检查程序回答（`waiting`）、主干测坏了却没人在修（`tests_failing`）、改动还开着目录却没了（`dir_gone`）。第一版只列出来。
 - `plugins`：问过的插件，`state` 是 `ok`、`missing`、`failed`。`errors`：没成的命令，`what` 和 `message`。
 

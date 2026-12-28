@@ -85,6 +85,6 @@
 
 **把别处的提交并进主干：`advance` 与写结论：`verdict`。** `{"op":"advance","commit":…}` 带可选的 `expect.main`、`merge`、`shared`、`message`、`who`，按主干只往前加的规则推进主干并看一遍队列（对不上 `expect.main` 报 `changed`；未带 `shared: true` 时带落地说明行报 `landing_outside`，见 `main-branch.md`；带 `shared: true` 时与 `merge` 互斥，动主干前校验 `main..commit` 对象齐全，只要 `commit` 是当前主干的后代就直接前进且认其中的落地，返回前因同锁跑 `pass`，回答里的 `main` 可能已越过 `commit`）。`{"op":"verdict","by":…,"commit":…,"decision":…}` 写下（`pass`/`fail`/`pending`）或撤掉（`null`）结论，回答 `used` 并看一遍队列。经 `aigit request` 发 `{"op":"main"}` 时，命令行包装层另在回答里补上 `mirror`（`main` 分支对齐状态、`at`、`reason` 等）。
 
-**被拒条目的 `detail.infra`。** 条目与 `rejected` 事件里的 `detail.infra: true` 表示“这个版本没有被判定为不行，是环境没办成”：包括检查程序环境/协议故障（找不到程序、配置不合法、启动失败、超时、输出超限、回答不合法或插件显式报 `infra: true`）、内核内部出错（`reason: "error"`），以及处理时需要的对象或记录缺了（`reason: "missing"`）。内容上的拒绝（检查程序正常判定不放行、冲突 `conflict` 等）不标 `infra`。
+**被拒条目的 `detail.infra`。** 条目与 `rejected` 事件里的 `detail.infra: true` 表示“这个版本没有被判定为不行，是环境没办成”：包括检查程序答了不放行并写明 `infra: true`（它自己坏了、没答成的放行并报警，见 `../plugins/pre-land.md`）、内核内部出错（`reason: "error"`），以及处理时需要的对象或记录缺了（`reason: "missing"`）。内容上的拒绝（检查程序正常判定不放行、冲突 `conflict` 等）不标 `infra`。
 
 **版本的 HEAD 与最近落成：`head` 和 `last_landing`。** `publish` 可以带可选字符串 `head`（工作目录当时的 `HEAD` 提交号），存在版本记录里（没传的旧版本为 `null`）；`op:"changes"` 里的每个版本和队列条目（`queue`、`changes[*].queue`）都带 `head`。`op:"changes"` 始终带 `last_landing`：`{"version","head","main_commit"}`（最近一次落成且未撤回的版本，没有是 `null`；命令行 `status`/`show`/`dirs --status` 的 `--json` 仍映射为 `last_landed: {"version","head","main"}`）。

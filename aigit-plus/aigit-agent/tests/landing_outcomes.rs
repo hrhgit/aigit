@@ -239,7 +239,7 @@ fn spoofed_chinese_error_prefix_without_detail_infra_is_land_failed() {
 }
 
 /// S-12: when `Stop` is waiting on a slow pre-land hook that triggers a real kernel
-/// infra fault (`detail.infra: true`, e.g. invalid JSON `BadAnswer`), and a new session
+/// infra fault (`detail.infra: true`), and a new session
 /// `s2` starts during the wait, stale `s1` `Stop` preserves `land-env:<entry>` for `s2`.
 #[cfg(unix)]
 #[test]
@@ -250,7 +250,7 @@ fn stale_stop_wait_preserves_land_env_for_new_session() {
     let started = scene.root.join("bad-hook-started");
     let release = scene.root.join("bad-hook-release");
     scene.pre_land(&format!(
-        "touch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\necho '{{\"decision\":\"bogus\",\"reason\":\"bad hook\"}}'",
+        "touch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\necho '{{\"decision\":\"deny\",\"infra\":true,\"reason\":\"bad hook\"}}'",
         started.display(),
         release.display()
     ));
@@ -489,17 +489,9 @@ fn turn_end_waits_for_externally_enqueued_landing() {
 #[cfg(unix)]
 #[test]
 fn repeated_env_fault_entries_print_stderr_once_per_entry_even_with_on_event() {
-    use std::os::unix::fs::PermissionsExt;
-
     let scene = Scene::new("c03-8-env-repeat", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
-    let hooks = scene.data().join("hooks");
-    fs::create_dir_all(&hooks).unwrap();
-    let hook_path = hooks.join("pre-land");
-    fs::write(&hook_path, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
-    perms.set_mode(0o644);
-    fs::set_permissions(&hook_path, perms).unwrap();
+    scene.pre_land(common::ENV_FAULT);
 
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn e1() {}\n");

@@ -40,6 +40,7 @@ pub(super) enum InfraKind {
     Timeout,
     Flood,
     BadAnswer,
+    Crash,
     Infra,
 }
 
@@ -52,6 +53,7 @@ impl InfraKind {
             InfraKind::Timeout => "timeout",
             InfraKind::Flood => "flood",
             InfraKind::BadAnswer => "bad_answer",
+            InfraKind::Crash => "crash",
             InfraKind::Infra => "infra",
         }
     }

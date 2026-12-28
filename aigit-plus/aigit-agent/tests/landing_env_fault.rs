@@ -14,39 +14,26 @@ fn run_plugins(scene: &Scene) {
     });
 }
 
-/// Missing `aigit.preLand` plugin is classified as `land_env` (not an
-/// actionable `land-failed` todo blocking `Stop`).
+/// A missing `aigit.preLand` plugin neither blocks the landing nor `Stop`.
 #[test]
-fn missing_pre_land_plugin_is_env_fault_not_blocking_stop() {
+fn missing_pre_land_plugin_does_not_block_landing_or_stop() {
     let scene = Scene::new("preland-env-fault", &["a"]);
     scene.git(&scene.repo, &["config", "--add", "aigit.preLand", "ghost"]);
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
 
-    let mut stop = base(&scene.dir("a"), "s1", "Stop");
-    stop["stop_hook_active"] = json!(false);
-    stop["background_tasks"] = json!([]);
-    let out = scene.hook_raw(&stop);
-    assert!(out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        "missing aigit.preLand plugin must not block Stop, got: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("环境故障") && !err.contains("ghost：aigit-ghost："),
-        "expected env fault notice without double prefix, got: {err}"
+    assert!(scene.stop("a", "s1", None, false).is_null());
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn x() { 2; }\n")
     );
     let st = scene.agent_status("a");
     assert!(
-        alarm_kinds_from(&st).iter().any(|k| k == "land_env"),
-        "expected land_env alarm: {st}"
+        alarm_kinds_from(&st).iter().all(|k| k != "land_env"),
+        "{st}"
     );
-    assert!(
-        undelivered_from(&st).is_empty(),
-        "must not leave blocking land-failed todo: {st}"
-    );
+    assert!(undelivered_from(&st).is_empty(), "{st}");
 }
 
 /// Even with `on-event` installed (which may race `Stop`'s wait and consume
@@ -54,17 +41,9 @@ fn missing_pre_land_plugin_is_env_fault_not_blocking_stop() {
 #[cfg(unix)]
 #[test]
 fn stop_still_prints_env_fault_notice_when_on_event_races() {
-    use std::os::unix::fs::PermissionsExt;
-
     let scene = Scene::new("env-fault-race", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
-    let hooks = scene.data().join("hooks");
-    fs::create_dir_all(&hooks).unwrap();
-    let hook_path = hooks.join("pre-land");
-    fs::write(&hook_path, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
-    perms.set_mode(0o644);
-    fs::set_permissions(&hook_path, perms).unwrap();
+    scene.pre_land(common::ENV_FAULT);
 
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 88; }\n");

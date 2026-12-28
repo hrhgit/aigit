@@ -45,17 +45,18 @@
 | 回答 | 怎么给 | 转成的结论（`verdict`） |
 |---|---|---|
 | **放行** | 退出码 0（非 JSON 或 `{"decision":"allow"}`） | `decision: "pass"`（不带 `message`） |
-| **不放行** | 退出码非 0（取标准错误与标准输出尾部最多 4000 字节作原因），或标准输出 `{"decision":"deny","reason":"…"}` | `decision: "fail"`、`message` 为原因（插件名自动冠在前面），带可选 `paths`、`infra` |
+| **不放行** | 退出码非 0（126、127 除外，取标准错误与标准输出尾部最多 4000 字节作原因），或标准输出 `{"decision":"deny","reason":"…"}` | `decision: "fail"`、`message` 为原因（插件名自动冠在前面），带可选 `paths`、`infra` |
+| **没检查成** | 找不到程序、配置名字不合法、启动失败、退出码 126 或 127、被信号打断、超时、输出超限、JSON 回答不合协议 | `decision: "pass"`，`message` 为原因，`infra` 为故障种类，并报 `hook_infra` 警报 |
 | **还要等** | 退出码 0 且标准输出 `{"decision":"pending","reason":"…"}` | `decision: "pending"`、`message` 为原因（插件名自动冠在前面），带可选 `paths`、`auto` |
 
 - 转述插件的拒绝或等待原因时，排队的后台程序自动冠上插件名（`aigit-<名字>：`）；插件交给 aigit 的 `reason` 或非零退出文字里不要再写自己的名字。`hooks/pre-land` 不再冠名。
 - 还在等时条目继续排着、不挡后面的；办完后运行 `aigit queue retry <号>` 或直接发 `verdict` 覆盖结论（不带 `auto: true` 时 `aigit land`/`revert` 退出码 2）。
 - 回答的 JSON 里还可以带：
   - `about`：`"candidate"`（默认）或 `"version"`。写 `"version"` 时，排队的后台程序把结论记在版本提交（`version`）上而非候选提交上：之后主干前进、候选重做时，这个检查程序的放行或拒绝仍然算数，不必重问（只看版本本身、不依赖主干合并结果的检查用它）。对 `revert`/`rollback` 忽略 `"version"`、仍记在候选上。
-  - `paths`：这个回答说的是哪几个文件（文件名的列表）。不放行、还要等时记在条目的 `detail.paths` 和 `rejected`、`waiting` 事件里，接 agent 的插件可以把话只挂在这几个文件上。不是文件名的列表时按环境故障（`bad_answer`）不放行。
-  - `infra: true`（只对 `deny` 有用）：表示检查程序自己遇到了环境或协议故障（不是内容审查拒绝），转成 `verdict.infra: "infra"`，记入 `detail.infra: true`、`detail.kind: "infra"` 与 `hook_infra` 中心级警报。
+  - `paths`：这个回答说的是哪几个文件（文件名的列表）。不放行、还要等时记在条目的 `detail.paths` 和 `rejected`、`waiting` 事件里，接 agent 的插件可以把话只挂在这几个文件上。不是文件名的列表时算没检查成（`bad_answer`），除非 `decision` 是 `deny`。
+  - `infra: true`（只对 `deny` 有用）：表示检查程序自己遇到了环境或协议故障（不是内容审查拒绝），但它仍要拦住这次落地。转成 `verdict.infra: "infra"`，记入 `detail.infra: true`、`detail.kind: "infra"` 与 `hook_infra` 中心级警报。
   - `auto: true`（只对 `pending` 有用）：表示检查程序会自己接着办、结果出来会收尾。记进条目的 `detail.auto` 和 `waiting` 事件。带 `auto: true` 时，`aigit land` / `aigit revert` 说“已交给 `<程序>`，会自动收尾”并返回退出码 0（不再提示 `aigit queue retry`）；`aigit queue wait` 遇到带 `auto: true` 的等待会接着等到终结或到时限。
-- 标准输出是带 `decision` 的 JSON 对象时，按 `decision` 算：只认 `allow`、`deny`、`pending` 三个值，别的值、非法 `about` 或答 `allow`/`pending` 却退出非 0，一律按环境故障（`bad_answer`）不放行。
+- 标准输出是带 `decision` 的 JSON 对象时，按 `decision` 算：只认 `allow`、`deny`、`pending` 三个值，别的值、非法 `about` 或答 `allow`/`pending` 却退出非 0，都算没检查成（`bad_answer`）。明确答了 `deny` 的，别的字段写错了也仍然不放行。
 
 ## 规则与故障
 
@@ -63,8 +64,11 @@
 
 - **检查程序标识（`by`）**：在所有 JSON（队列的 `checks`、`detail`、`waiting`/`rejected` 事件、`queue_alarms`、`hook_infra`）里，`hooks/pre-land` 的 `by` 都是 `"pre-land"`，登记的插件的 `by` 是插件名（如 `"bigfile"`）。
 - 登记了几个检查程序时按配置顺序一个一个问（`hooks/pre-land` 最先），前一个放行才问下一个。重问（`aigit.reaskAfter`）和 `aigit queue retry` 只撤/重问说了 `pending` 的检查程序（`queue retry` 只撤每条 `pending` 结论各自所指对象上的 `pending`，不动同一检查程序在另一对象上或别的检查程序已有的 `pass`/`fail`）。
-- 运行超过 `aigit.hookTimeout` 秒（默认 3600）算不放行。输出最多收 4 MB。
+- 运行超过 `aigit.hookTimeout` 秒（默认 3600）算没检查成。输出最多收 4 MB。
 - 排队的后台程序调检查程序时不拿内核锁。独立条目并发派发，同一条目从重读队列到写回结论由条目锁串行保护；经 `AIGIT_LOCKS` 导出该检查的重入标记，所以在回调里运行会等结果的 `land`/`revert`/`queue wait` 立即报 `nested`，带 `--no-wait` 的、只读命令与 `verdict` 照常运行（详见 `../core/main-branch.md` 的“锁顺序”）。
 - 运行的目录是数据目录；环境变量里有 `GIT_DIR`，所以 `git` 命令直接能用。
-- 登记了名字却找不到程序：一律不放行。拿掉插件时记得把配置也拿掉。
-- **区分环境/协议故障和正常拒绝，并报中心级警报。** 找不到程序、配置名字不合法、启动失败、超时、输出超限、JSON 回答不合协议，或检查程序在 `deny` 回答里带 `"infra": true` 导致的被拒，条目与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer`、`infra` 之一）。每个仍在配置里的检查程序若最近一次回答是环境故障，会现算为一条中心级警报进入 `aigit status`（`alarm: "hook_infra"`，写明 `program`、`by`、`kind`、`first_seen` 等）；下次正常回答或移出配置后警报立即撤掉。
+- **只有明确说了不放行才拦，检查程序自己坏了就放行并报警。** 不然检查坏着时谁也落不了地，连修它的那次改动也落不了。坏着的时候改动没经它检查就进了主干，靠主干测试和撤回兜底。
+- 126、127 是 shell 表示“不能执行”和“命令找不到”的退出码，脚本里缺了工具也是这样退出。`git bisect run` 同样把它们当成脚本坏了。
+- `aigit settings` 改归仓库的设置时，先对自己那一版写好 `pass`，不问检查程序。写错的检查因此总能关掉。见[统一设置](../plus/settings.md)。
+- **故障看得见。** 故障种类是 `not_found`、`bad_config`、`spawn`、`crash`（126、127 或被信号打断）、`timeout`、`flood`、`bad_answer`、`infra`（回答里自己写的）之一，记在条目的 `checks[].infra`。拦住了的（答 `deny`）另在 `detail` 和 `rejected` 事件里带 `"infra": true` 与 `"kind"`，`reason` 仍为 `"hook"`。
+- **警报一直挂到它好了为止。** 每个仍在配置里的检查程序，最近一次是故障就有一条中心级警报（`alarm: "hook_infra"`，写明 `program`、`by`、`kind`、`first_seen`，`passed` 表示那次放行了没有）。`aigit status` 的 `queue_alarms`、`aigit queue ls` 的 `alarms`（另带现成的一句 `text`）和网页的“报警”里都有，`aigit land` 当场也会说这次没检查。下次正常回答或移出配置后撤掉。

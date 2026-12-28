@@ -2,6 +2,7 @@
 //! `aigit queue retry` and on-read `queue_alarms` for `aigit status`.
 use crate::center::Center;
 use crate::plugin::pre_land;
+use crate::queue_text::queue_alarm_line;
 use crate::workdir::cli_entry;
 use aigit_core::error::Result;
 use aigit_core::platform::now;
@@ -108,4 +109,13 @@ pub(crate) fn alarms(center: &Center, known_wanted: Option<i64>) -> Result<Vec<V
     }
     out.extend(pre_land::infra_alarms(center)?);
     Ok(out)
+}
+
+/// Checks that are broken right now, for `aigit queue ls`, with a ready line of text.
+pub(crate) fn broken_checks(center: &Center) -> Result<Vec<Value>> {
+    let mut alarms = pre_land::infra_alarms(center)?;
+    for alarm in &mut alarms {
+        alarm["text"] = json!(queue_alarm_line(alarm).trim());
+    }
+    Ok(alarms)
 }

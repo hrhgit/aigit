@@ -53,7 +53,7 @@ exit 0"#,
     assert_eq!(lab.read(&w, "outside.txt"), "outside\n");
 }
 
-// 6. hook 超时或崩溃按不放行；没有 hook 不拦。
+// 6. hook 不放行就不落地；没有 hook 不拦。
 #[test]
 fn hook_decides() {
     let lab = Lab::new("hook");
@@ -72,25 +72,6 @@ fn hook_decides() {
             .unwrap()
             .contains("缺测试")
     );
-    assert_eq!(lab.main(), start);
-    lab.settle();
-
-    lab.hook("cat > /dev/null; kill -9 $$");
-    assert_eq!(lab.run(&w, &["land"], &[], None).json["error"], "rejected");
-    assert_eq!(lab.main(), start);
-    lab.settle();
-
-    lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "1"]);
-    lab.hook("cat > /dev/null; sleep 30");
-    let began = Instant::now();
-    let slow = lab.run(&w, &["land"], &[], None);
-    assert_eq!(slow.json["error"], "rejected");
-    assert!(
-        slow.json["message"].as_str().unwrap().contains("超时"),
-        "{}",
-        slow.out
-    );
-    assert!(began.elapsed() < Duration::from_secs(15));
     assert_eq!(lab.main(), start);
     lab.settle();
 
@@ -116,6 +97,38 @@ fn hook_decides() {
     lab.set_line(&w, "f.txt", 3, "three");
     assert_eq!(lab.ok(&w, &["land"])["entry"]["state"], "landed");
     assert_eq!(lab.main_line("f.txt", 3), "three");
+}
+
+// 6. hook 自己坏了（崩溃、命令找不到、超时）不算不放行：照样落地，警报写明是谁、为什么。
+#[test]
+fn a_broken_hook_does_not_stop_landings() {
+    let lab = Lab::new("broken-hook");
+    let w = lab.connect("w1");
+    lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "1"]);
+    for (line, body, kind) in [
+        (2, "cat > /dev/null; kill -9 $$", "crash"),
+        (3, "cat > /dev/null; no-such-command-here", "crash"),
+        (4, "cat > /dev/null; sleep 30", "timeout"),
+    ] {
+        lab.hook(body);
+        lab.set_line(&w, "f.txt", line, kind);
+        let began = Instant::now();
+        let text = lab.text(&w, &["land"]);
+        assert!(text.contains("这次没检查就放行"), "{text}");
+        assert!(began.elapsed() < Duration::from_secs(15));
+        assert_eq!(lab.main_line("f.txt", line), kind);
+        let alarms = lab.ok(&lab.repo(), &["queue", "ls"])["alarms"].clone();
+        assert_eq!(alarms[0]["kind"], kind, "{alarms}");
+        assert_eq!(alarms[0]["passed"], true, "{alarms}");
+        lab.settle();
+    }
+    lab.hook("cat > /dev/null; exit 0");
+    lab.set_line(&w, "f.txt", 5, "ok");
+    assert!(!lab.text(&w, &["land"]).contains("没检查就放行"));
+    assert_eq!(
+        lab.ok(&lab.repo(), &["queue", "ls"])["alarms"],
+        serde_json::json!([])
+    );
 }
 
 // hook 说“还要等”：这个请求停在一边，不挡后面的；重问后放行。
@@ -196,23 +209,20 @@ fn a_hook_whose_answer_is_no_longer_wanted_is_stopped() {
     assert_eq!(lab.count("canceled", Some(&change)), 1);
 }
 
-// hook 的输出没完没了：到上限就停掉它，按不放行算，不留文件。
+// hook 的输出没完没了：到上限就停掉它，按它坏了算，照样落地，不留文件。
 #[test]
 fn a_hook_that_floods_is_stopped() {
     let lab = Lab::new("flood");
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
-    // The hook stops by itself after 64 MB and then says yes. If nothing stops
+    // The hook stops by itself after 64 MB and then says no. If nothing stops
     // it earlier this test fails, but it can never fill a disk.
-    lab.hook("cat > /dev/null; yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 67108864; exit 0");
+    lab.hook("cat > /dev/null; yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 67108864; exit 1");
     let began = Instant::now();
     let r = lab.run(&w, &["land"], &[], None);
-    assert_eq!(r.json["error"], "rejected", "{}", r.out);
-    assert!(
-        r.json["message"].as_str().unwrap().contains("输出超过"),
-        "{}",
-        r.out
-    );
+    let entry = &r.json["entry"];
+    assert_eq!(entry["state"], "landed", "{}", r.out);
+    assert_eq!(entry["checks"][0]["infra"], "flood", "{entry}");
     assert!(began.elapsed() < Duration::from_secs(30));
     let left: Vec<String> = std::fs::read_dir(lab.data())
         .unwrap()
@@ -221,7 +231,7 @@ fn a_hook_that_floods_is_stopped() {
         .filter(|n| n.starts_with("hook-"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    assert_eq!(lab.commits_on_main(), 1);
+    assert_eq!(lab.commits_on_main(), 2);
 }
 
 // pre-land hook 里运行等落地的 aigit land：它等的是正在等这个 hook 的队列，等不到。直接拒绝，不等到 hook 超时。
@@ -372,10 +382,10 @@ fn orphaned_candidate_refs_are_cleaned_on_crash_recovery_and_cancel() {
     );
 }
 
-// pre-land 的 JSON 回答里 decision 不是 allow、deny、pending：不当成放行，按不放行
-// 并说明；答 pending 却退出非 0 也不当成还要等。
+// pre-land 的 JSON 回答里 decision 不是 allow、deny、pending，或者答 pending 却退出非 0：
+// 它没有说清楚，按它坏了算，照样落地并说明。
 #[test]
-fn a_decision_that_is_not_one_of_the_three_is_refused() {
+fn a_decision_that_is_not_one_of_the_three_counts_as_a_broken_hook() {
     for (tag, script, word) in [
         (
             "unknown",
@@ -399,11 +409,11 @@ fn a_decision_that_is_not_one_of_the_three_is_refused() {
         let id = entry["entry"].as_i64().unwrap();
         lab.ok(&lab.repo(), &["queue", "run"]);
         let e = lab.entry(id);
-        assert_eq!(e["state"], "rejected", "{tag}: {e}");
-        assert_eq!(e["reason"], "hook", "{tag}: {e}");
-        let said = e["detail"]["message"].as_str().unwrap_or("");
+        assert_eq!(e["state"], "landed", "{tag}: {e}");
+        let check = &e["checks"][0];
+        assert_eq!(check["infra"], "bad_answer", "{tag}: {e}");
+        let said = check["message"].as_str().unwrap_or("");
         assert!(said.contains(word), "{tag}: {e}");
-        assert_eq!(lab.main_line("f.txt", 2), "2", "{tag}: nothing landed");
     }
 }
 

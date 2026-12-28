@@ -14,8 +14,15 @@ pub struct Alerts {
     pub decisions: Value,
 }
 
-pub fn build(ctx: &Ctx, main: &Value) -> Alerts {
-    let mut alarms = vec![];
+pub fn build(ctx: &Ctx, queue: Option<&Value>, main: &Value) -> Alerts {
+    // 坏了的落地前检查不拦落地，靠这里让人看见。
+    let broken = queue.and_then(|q| q["alarms"].as_array());
+    let mut alarms: Vec<Value> = (broken.into_iter().flatten())
+        .map(|a| {
+            json!({"kind": a["alarm"], "plugin": a["by"], "text": a["text"],
+                   "since": a["first_seen"]})
+        })
+        .collect();
     let mut held = vec![];
     for (name, state) in &ctx.raw.plugins {
         let PluginState::Ok(v) = state else { continue };

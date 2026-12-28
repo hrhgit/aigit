@@ -57,6 +57,10 @@ impl Said {
 
 enum Decision {
     Allow(Option<TargetAbout>),
+    /// The check itself failed and never judged the candidate. It is let
+    /// through with a `hook_infra` alarm: a broken check would otherwise block
+    /// every landing, including the one that repairs it.
+    Broken(InfraKind, String),
     Deny(Said),
     Pending(Said),
     Stopped,
@@ -66,6 +70,10 @@ enum JsonReply {
     Decided(Decision),
     FailedAllowOrPending,
 }
+
+/// Shell convention for "found but not executable" and "command not found".
+/// `git bisect run` also reads them as a broken script, not as an answer.
+const CANNOT_RUN: [i32; 2] = [126, 127];
 
 /// Ask one check (`check_by`: `"pre-land"` for `hooks/pre-land`, or plugin name)
 /// about `entry`, record its health, and write back its `op: "verdict"`.
@@ -105,7 +113,7 @@ pub(crate) fn ask_and_submit(
     match decision {
         Decision::Stopped => Ok(false),
         Decision::Allow(about) => {
-            record_health(center, check_by, entry_id, None, "")?;
+            record_health(center, check_by, entry_id, None)?;
             let commit = target_commit(about);
             center.ask(json!({
                 "op": "verdict",
@@ -115,8 +123,20 @@ pub(crate) fn ask_and_submit(
             }))?;
             Ok(true)
         }
+        Decision::Broken(kind, why) => {
+            record_health(center, check_by, entry_id, Some((kind, &why, true)))?;
+            center.ask(json!({
+                "op": "verdict",
+                "by": check_by,
+                "commit": candidate,
+                "decision": "pass",
+                "message": why,
+                "infra": kind.as_str(),
+            }))?;
+            Ok(true)
+        }
         Decision::Pending(said) => {
-            record_health(center, check_by, entry_id, None, "")?;
+            record_health(center, check_by, entry_id, None)?;
             let commit = target_commit(said.about);
             center.ask(json!({
                 "op": "verdict",
@@ -130,7 +150,8 @@ pub(crate) fn ask_and_submit(
             Ok(true)
         }
         Decision::Deny(said) => {
-            record_health(center, check_by, entry_id, said.infra, &said.why)?;
+            let failure = said.infra.map(|kind| (kind, said.why.as_str(), false));
+            record_health(center, check_by, entry_id, failure)?;
             let commit = target_commit(said.about);
             let infra = said.infra.map(InfraKind::as_str);
             center.ask(json!({
@@ -315,17 +336,19 @@ fn ask_one(
     lock_env: Option<&str>,
     stop: &dyn Fn() -> Result<bool>,
 ) -> Result<Decision> {
-    let named = |mut said: Said| {
-        said.why = match (program.name.is_empty(), said.why.is_empty()) {
-            (true, _) => said.why,
-            (false, true) => program.shown(POINT),
-            (false, false) => format!("{}：{}", program.shown(POINT), said.why),
-        };
-        said
+    let named = |why: String| match (program.name.is_empty(), why.is_empty()) {
+        (true, _) => why,
+        (false, true) => program.shown(POINT),
+        (false, false) => format!("{}：{why}", program.shown(POINT)),
+    };
+    let named_said = |said: Said| Said {
+        why: named(said.why),
+        ..said
     };
     Ok(match answer(center, program, input, lock_env, stop)? {
-        Decision::Deny(said) => Decision::Deny(named(said)),
-        Decision::Pending(said) => Decision::Pending(named(said)),
+        Decision::Deny(said) => Decision::Deny(named_said(said)),
+        Decision::Pending(said) => Decision::Pending(named_said(said)),
+        Decision::Broken(kind, why) => Decision::Broken(kind, named(why)),
         other => other,
     })
 }
@@ -337,12 +360,11 @@ fn answer(
     lock_env: Option<&str>,
     stop: &dyn Fn() -> Result<bool>,
 ) -> Result<Decision> {
-    let deny = |why: String| Ok(Decision::Deny(Said::new(why)));
-    let infra_deny = |kind: InfraKind, why: String| Ok(Decision::Deny(Said::infra(kind, why)));
+    let broken = |kind: InfraKind, why: String| Ok(Decision::Broken(kind, why));
     let mut cmd =
         match program.command_with_locks(POINT, Called::PreLand, &Places::of(center), lock_env) {
             Ok(cmd) => cmd,
-            Err(why) => return infra_deny(why.kind, why.message),
+            Err(why) => return broken(why.kind, why.message),
         };
     cmd.current_dir(&center.dir);
     let limit = center.git.config_secs("aigit.hookTimeout", 3600);
@@ -354,12 +376,12 @@ fn answer(
             stderr,
         } => (status, stdout, stderr),
         Ran::NoStart(err) => {
-            return infra_deny(InfraKind::Spawn, format!("hook 无法启动：{err}"));
+            return broken(InfraKind::Spawn, format!("hook 无法启动：{err}"));
         }
-        Ran::Timeout => return infra_deny(InfraKind::Timeout, "hook 超时".to_string()),
+        Ran::Timeout => return broken(InfraKind::Timeout, "hook 超时".to_string()),
         Ran::Flood => {
             let max = exec::OUTPUT_MAX >> 20;
-            return infra_deny(
+            return broken(
                 InfraKind::Flood,
                 format!("hook 的输出超过 {max} MB，已终止"),
             );
@@ -383,10 +405,12 @@ fn answer(
         why = format!("hook 不放行（{status}）");
     }
     let why = exec::tail(&why, 4000);
-    if bad_answer {
-        infra_deny(InfraKind::BadAnswer, why)
-    } else {
-        deny(why)
+    match status.code() {
+        _ if bad_answer => broken(InfraKind::BadAnswer, why),
+        // No exit code: killed by a signal before it could answer.
+        None => broken(InfraKind::Crash, why),
+        Some(code) if CANNOT_RUN.contains(&code) => broken(InfraKind::Crash, why),
+        Some(_) => Ok(Decision::Deny(Said::new(why))),
     }
 }
 
@@ -395,17 +419,21 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
         return None;
     };
     let decision = reply.get("decision")?;
+    // A denial stays a denial even when the rest of the answer is malformed.
+    let malformed = |text: String| {
+        Some(JsonReply::Decided(match decision.as_str() {
+            Some("deny") => Decision::Deny(Said::infra(InfraKind::BadAnswer, text)),
+            _ => Decision::Broken(InfraKind::BadAnswer, text),
+        }))
+    };
     let about = match reply.get("about") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s == "candidate" => Some(TargetAbout::Candidate),
         Some(Value::String(s)) if s == "version" => Some(TargetAbout::Version),
         Some(other) => {
-            let text =
-                format!("hook 的回答里 about 是 {other}，只认 candidate 或 version，按不放行");
-            return Some(JsonReply::Decided(Decision::Deny(Said::infra(
-                InfraKind::BadAnswer,
-                text,
-            ))));
+            return malformed(format!(
+                "hook 的回答里 about 是 {other}，只认 candidate 或 version"
+            ));
         }
     };
     let paths = match reply.get("paths") {
@@ -417,11 +445,7 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
                 .collect(),
         ),
         Some(other) => {
-            let text = format!("hook 的回答里 paths 是 {other}，要是文件名的列表，按不放行");
-            return Some(JsonReply::Decided(Decision::Deny(Said::infra(
-                InfraKind::BadAnswer,
-                text,
-            ))));
+            return malformed(format!("hook 的回答里 paths 是 {other}，要是文件名的列表"));
         }
     };
     let infra = (reply["infra"] == true).then_some(InfraKind::Infra);
@@ -442,10 +466,9 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
         })),
         Some("allow" | "pending") => JsonReply::FailedAllowOrPending,
         _ => {
-            let text = format!(
-                "hook 的回答里 decision 是 {decision}，只认 allow、deny、pending，按不放行"
-            );
-            JsonReply::Decided(Decision::Deny(Said::infra(InfraKind::BadAnswer, text)))
+            return malformed(format!(
+                "hook 的回答里 decision 是 {decision}，只认 allow、deny、pending"
+            ));
         }
     })
 }
@@ -453,17 +476,17 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
 /// Record or clear one `pre-land` check's latest infrastructure failure in
 /// `cli/state.db` (`check_by` is `"pre-land"` for `hooks/pre-land`, or the
 /// plugin name). Clearing deletes the row rather than writing an empty string.
+/// `failure` is its kind, message, and whether the entry was let through.
 fn record_health(
     center: &Center,
     check_by: &str,
     entry: i64,
-    infra: Option<InfraKind>,
-    message: &str,
+    failure: Option<(InfraKind, &str, bool)>,
 ) -> Result<()> {
     let key = health_key(check_by);
     let prev = center.cli.get(&key)?;
-    match infra {
-        Some(kind) => {
+    match failure {
+        Some((kind, message, passed)) => {
             let ts = now();
             let first_seen = prev
                 .as_deref()
@@ -476,6 +499,7 @@ fn record_health(
                 "first_seen": first_seen,
                 "last_seen": ts,
                 "message": message,
+                "passed": passed,
             });
             center.cli.set(&key, &rec.to_string())?;
         }
@@ -531,6 +555,7 @@ pub(crate) fn infra_alarms(center: &Center) -> Result<Vec<Value>> {
             "first_seen": v["first_seen"],
             "last_seen": v["last_seen"],
             "message": v["message"],
+            "passed": v["passed"] == true,
         }));
     }
     Ok(alarms)

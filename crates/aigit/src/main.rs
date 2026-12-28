@@ -462,7 +462,8 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             match cmd {
                 QueueCmd::Ls { all } => {
                     let raw = center.ask(json!({"op": "queue", "all": all}))?;
-                    let r = workdir::cli_queue(&raw);
+                    let mut r = workdir::cli_queue(&raw);
+                    r["alarms"] = json!(queue::broken_checks(center)?);
                     let text = lines_or(&r["entries"], entry_line, "队列是空的");
                     out(r, text)
                 }

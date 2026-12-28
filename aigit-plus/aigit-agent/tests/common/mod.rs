@@ -464,6 +464,10 @@ impl Scene {
     }
 }
 
+/// 检查程序明确答了不放行，原因是它自己的环境坏了。
+pub const ENV_FAULT: &str =
+    r#"cat > /dev/null; echo '{"decision":"deny","infra":true,"reason":"环境坏了"}'"#;
+
 pub fn base(cwd: &Path, session: &str, event: &str) -> Value {
     json!({
         "session_id": session,

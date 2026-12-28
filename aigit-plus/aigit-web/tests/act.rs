@@ -325,7 +325,7 @@ fn fake_agent(lab: &Lab) -> std::path::PathBuf {
 }
 
 /// 回归 #33：`aigit web start` 之后，再把插件装进不在 `PATH` 里的目录：
-/// 未配 `aigit.pluginPath` 时网页落地和挂话都报“没有找到程序”并提示配 `aigit.pluginPath`（不再要求重启）；
+/// 未配 `aigit.pluginPath` 时落地照样成，网页的报警和挂话都说“没有找到程序”并提示配 `aigit.pluginPath`（不要求重启）；
 /// 配好 `git config --add aigit.pluginPath <目录>` 后无需重启服务，落地能成、`aigit-gate` 跑过，挂话与插件状态探测立即可用。
 #[test]
 fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
@@ -353,24 +353,31 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
         &["plugin", "add", "gate", "--pre-land", "--status"],
     );
 
-    // 未配 `aigit.pluginPath`：找不到 `aigit-gate` 与 `aigit-agent`，报错指向 `aigit.pluginPath`，不再要求重启。
+    // 未配 `aigit.pluginPath`：找不到 `aigit-gate` 就放行，报警里提示配 `aigit.pluginPath`，不要求重启。
+    // 挂话要用 `aigit-agent`，找不到就是没成。
     let (code, out) = act(
         addr,
         &token,
         &json!({"op": "land", "change": change, "version": version}),
     );
     assert_eq!(
-        (code, out["ok"].clone(), out["error"].clone()),
-        (200, json!(false), json!("rejected")),
+        (code, out["ok"].clone(), out["entry"]["state"].clone()),
+        (200, json!(true), json!("landed")),
         "{out}"
     );
-    let msg = out["message"].as_str().unwrap_or("");
+    let state = get_json(addr, "/api/state");
+    let alarms = state["alarms"].as_array().unwrap();
+    let alarm = alarms
+        .iter()
+        .find(|a| a["plugin"] == "gate")
+        .unwrap_or_else(|| panic!("网页应报 gate 坏了：{state}"));
+    let msg = alarm["text"].as_str().unwrap_or("");
     assert!(
         msg.contains("没有找到程序")
             && msg.contains("git config --add aigit.pluginPath")
             && !msg.contains("aigit-web.path")
             && !msg.contains("aigit web stop"),
-        "应保留原话并提示配 aigit.pluginPath 且不要求重启：{out}"
+        "应保留原话并提示配 aigit.pluginPath 且不要求重启：{alarm}"
     );
     assert!(!ran_flag.exists(), "没找到程序时插件不该跑过");
 
@@ -394,6 +401,10 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
             &["config", "--add", "aigit.pluginPath", dir.to_str().unwrap()],
         );
     }
+    lab.write(&a, "f.txt", "from a again\n");
+    let change = lab.publish(&a);
+    let shown = lab.aigit(&lab.repo(), &["show", &change]);
+    let version = shown["version"]["commit"].as_str().unwrap().to_string();
     let (code, out) = act(
         addr,
         &token,

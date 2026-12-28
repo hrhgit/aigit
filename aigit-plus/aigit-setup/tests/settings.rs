@@ -324,6 +324,29 @@ fn repository_settings_are_changed_on_main_only() {
     assert_eq!(repo.main_commit(), main);
 }
 
+/// 写错的检查挡住一切改动时，改设置仍能落地，把它关掉就恢复。
+#[test]
+fn a_wrong_check_can_be_turned_off_from_settings() {
+    let env = Env::empty("settings-check");
+    let (repo, dir) = (&env.repo, &env.repo.repo);
+    repo.link_bin(SETTINGS_BIN, "aigit-settings");
+    repo.write(dir, ".aigit/checks/wrong.sh", "#!/bin/sh\nexit 1\n");
+    repo.write(dir, FILE, "[aigit]\n\tpreLand = wrong\n");
+    repo.git(dir, &["add", ".aigit"]);
+    env.commit_init();
+    let setup = env.setup(&[]);
+    assert_eq!(setup.code, 0, "{} {}", setup.out, setup.err);
+
+    repo.write(dir, "README.md", "blocked\n");
+    let refused = repo.aigit_raw(dir, &["land"], &[], None);
+    assert_eq!(refused.json["error"], "rejected", "{}", refused.out);
+
+    let off = set(&env, &["unset", "aigit.preLand"]);
+    assert_eq!(off["entry"]["state"], "landed", "{off}");
+    assert_eq!(values(&env, "aigit.preLand"), json!([]));
+    assert_eq!(repo.aigit(dir, &["land"])["entry"]["state"], "landed");
+}
+
 /// 两边同时改不同的项，都要成功。
 #[test]
 fn different_settings_can_be_changed_at_the_same_time() {

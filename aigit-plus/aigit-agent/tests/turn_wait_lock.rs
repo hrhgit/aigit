@@ -215,7 +215,7 @@ fn stale_post_wait_status_does_not_overwrite_new_session_and_new_version() {
 #[test]
 fn stale_post_wait_status_preserves_land_env_when_new_session_starts_during_status() {
     let scene = Scene::new("wait-lock-s12-status", &["a"]);
-    scene.pre_land(r#"echo '{"decision":"bogus","reason":"broken hook"}'"#);
+    scene.pre_land(r#"echo '{"decision":"deny","infra":true,"reason":"broken hook"}'"#);
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn needs_land() {}\n");
     enqueue_pending_wait(&scene);

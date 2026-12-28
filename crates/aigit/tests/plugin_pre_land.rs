@@ -184,103 +184,102 @@ fn a_waiting_request_brought_into_main_by_someone_else_is_landed() {
     assert_eq!(landed[0]["data"]["main"], made.as_str());
 }
 
-// 66. 登记了名字却找不到程序、名字不是一个普通的词：不放行，说明原因。不会当成没人要问。
+// 66. 登记了名字却找不到程序、名字不是一个普通的词：照样落地，说明原因，不会当成没人要问。
 #[test]
-fn a_program_that_is_named_and_cannot_be_run_refuses() {
+fn a_program_that_is_named_and_cannot_be_run_is_reported_and_passed_over() {
     let lab = Lab::new("ghost");
     lab.name_plugin(ASK, "ghost");
     let dir = work(&lab, "a", 2);
-    let before = lab.main();
-    let refused = lab.run(&dir, &["land"], &[], None);
-    let entry = &refused.json["data"]["entry"];
-    assert_eq!(
-        entry["state"], "rejected",
-        "{} {}",
-        refused.out, refused.err
+    let landed = lab.ok(&dir, &["land"])["entry"].clone();
+    assert_eq!(landed["state"], "landed", "{landed}");
+    let check = &landed["checks"][0];
+    assert_eq!(check["by"], "ghost", "{landed}");
+    assert!(
+        check["message"].as_str().unwrap().contains("aigit-ghost"),
+        "{landed}"
     );
-    assert_eq!(entry["detail"]["by"], "ghost");
-    assert!(said(entry).contains("aigit-ghost"), "{entry}");
     lab.settle();
 
     // A name that is no plain word is not looked for as a program at all.
     lab.git(&lab.repo(), &["config", ASK, "../sneaky"]);
-    let refused = lab.run(&dir, &["land"], &[], None);
-    let entry = &refused.json["data"]["entry"];
-    assert_eq!(
-        entry["state"], "rejected",
-        "{} {}",
-        refused.out, refused.err
-    );
-    assert!(said(entry).contains("不能用"), "{entry}");
-    assert_eq!(lab.main(), before);
+    lab.set_line(&dir, "f.txt", 2, "again");
+    let landed = lab.ok(&dir, &["land"])["entry"].clone();
+    assert_eq!(landed["state"], "landed", "{landed}");
+    let why = landed["checks"][0]["message"].as_str().unwrap();
+    assert!(why.contains("不能用"), "{landed}");
 }
 
-// S-02: pre-land 环境/协议故障在 detail 中显式标记 infra: true 与 kind，与正常拒绝区分，
-// 保持 reason: "hook" 与既有字段不变。
+// S-02: 正常拒绝照旧拦住；检查程序自己坏了时放行，结论里的 `infra` 写明是哪种故障。
+// 明确答了 deny 的，别的字段写错了也仍然拦住。
 #[test]
 fn pre_land_infra_failures_are_marked_distinct_from_normal_denies() {
     let lab = quiet_lab("pre-land-infra");
     let repo = lab.repo();
     let dir = work(&lab, "a", 2);
 
-    let land_and_run = |line: &str| -> Value {
+    let run = |line: &str| -> Value {
         lab.set_line(&dir, "f.txt", 2, line);
         let id = lab.ok(&dir, &["land", "--no-wait"])["entry"]["entry"]
             .as_i64()
             .unwrap();
         lab.ok(&repo, &["queue", "run"]);
-        let entry = lab.entry(id);
+        lab.entry(id)
+    };
+    let denied = |line: &str| -> Value {
+        let entry = run(line);
         assert_eq!(entry["state"], "rejected", "{entry}");
         assert_eq!(entry["reason"], "hook", "{entry}");
         let ev = lab
             .events()
             .into_iter()
-            .rfind(|e| e["kind"] == "rejected" && e["data"]["entry"] == id)
+            .rfind(|e| e["kind"] == "rejected" && e["data"]["entry"] == entry["entry"])
             .expect("rejected event");
         assert_eq!(ev["data"]["reason"], "hook");
         assert_eq!(ev["data"]["detail"]["infra"], entry["detail"]["infra"]);
         assert_eq!(ev["data"]["detail"]["kind"], entry["detail"]["kind"]);
         entry
     };
+    let passed_over = |line: &str, kind: &str| {
+        let entry = run(line);
+        assert_eq!(entry["state"], "landed", "{line}: {entry}");
+        assert_eq!(entry["checks"][0]["decision"], "pass", "{line}: {entry}");
+        assert_eq!(entry["checks"][0]["infra"], kind, "{line}: {entry}");
+    };
 
     // 1. Normal denies (plain exit 1 and JSON deny): no `infra` or `kind`.
     lab.hook("echo 'tests failed' >&2; exit 1");
-    let e = land_and_run("normal-plain");
+    let e = denied("normal-plain");
     assert!(e["detail"]["infra"].is_null(), "{e}");
     assert!(e["detail"]["kind"].is_null(), "{e}");
 
     lab.hook(r#"echo '{"decision":"deny","reason":"review rejected"}'"#);
-    let e = land_and_run("normal-json");
+    let e = denied("normal-json");
     assert!(e["detail"]["infra"].is_null(), "{e}");
     assert!(e["detail"]["kind"].is_null(), "{e}");
 
-    // 2. bad_answer: unknown decision, invalid paths, and allow with non-zero exit.
+    // 2. bad_answer: a plain deny still blocks, anything unclear does not.
+    lab.hook(r#"echo '{"decision":"deny","paths":"f.txt"}'"#);
+    let e = denied("bad-paths");
+    assert_eq!(e["detail"]["kind"], "bad_answer", "{e}");
     for (label, body) in [
         ("bad-decision", r#"echo '{"decision":"maybe"}'"#),
-        ("bad-paths", r#"echo '{"decision":"deny","paths":"f.txt"}'"#),
         ("bad-allow-exit", r#"echo '{"decision":"allow"}'; exit 1"#),
     ] {
         lab.hook(body);
-        let e = land_and_run(label);
-        assert_eq!(e["detail"]["infra"], true, "{label}: {e}");
-        assert_eq!(e["detail"]["kind"], "bad_answer", "{label}: {e}");
+        passed_over(label, "bad_answer");
     }
 
     // 3. timeout
     lab.git(&repo, &["config", "aigit.hookTimeout", "1"]);
     lab.hook("sleep 5");
-    let e = land_and_run("timeout");
-    assert_eq!(e["detail"]["infra"], true, "{e}");
-    assert_eq!(e["detail"]["kind"], "timeout", "{e}");
+    passed_over("timeout", "timeout");
     lab.git(&repo, &["config", "aigit.hookTimeout", "120"]);
 
     // 4. flood (> 4 MB output)
     #[cfg(unix)]
     {
         lab.hook("dd if=/dev/zero bs=65536 count=70 2>/dev/null | tr '\\0' 'a'");
-        let e = land_and_run("flood");
-        assert_eq!(e["detail"]["infra"], true, "{e}");
-        assert_eq!(e["detail"]["kind"], "flood", "{e}");
+        passed_over("flood", "flood");
     }
 
     // 5. spawn failure (nonexistent interpreter in shebang)
@@ -288,9 +287,7 @@ fn pre_land_infra_failures_are_marked_distinct_from_normal_denies() {
     {
         let hook_path = lab.data().join("hooks").join("pre-land");
         std::fs::write(&hook_path, "#!/nonexistent/aigit-missing-interp\n").unwrap();
-        let e = land_and_run("spawn");
-        assert_eq!(e["detail"]["infra"], true, "{e}");
-        assert_eq!(e["detail"]["kind"], "spawn", "{e}");
+        passed_over("spawn", "spawn");
     }
 
     // Remove hooks/pre-land to test plugin config/locate infra kinds.
@@ -299,15 +296,11 @@ fn pre_land_infra_failures_are_marked_distinct_from_normal_denies() {
 
     // 6. not_found (missing plugin binary)
     lab.name_plugin(ASK, "ghost");
-    let e = land_and_run("not-found");
-    assert_eq!(e["detail"]["infra"], true, "{e}");
-    assert_eq!(e["detail"]["kind"], "not_found", "{e}");
+    passed_over("not-found", "not_found");
 
     // 7. bad_config (invalid plugin name)
     lab.git(&repo, &["config", ASK, "../sneaky"]);
-    let e = land_and_run("bad-config");
-    assert_eq!(e["detail"]["infra"], true, "{e}");
-    assert_eq!(e["detail"]["kind"], "bad_config", "{e}");
+    passed_over("bad-config", "bad_config");
 }
 
 #[test]

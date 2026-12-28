@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 
 const WAIT_SECS: u64 = 600;
 const ATTEMPTS: usize = 5;
+const PRE_LAND: &str = "aigit.preLand";
+/// 数据目录里 `hooks/pre-land` 这个检查程序的名字。
+const PRE_LAND_HOOK: &str = "pre-land";
 
 /// 可以改的全部设置。缺程序的插件也在，这样才能在这里替整个仓库关掉它。
 pub fn catalog(git: &Git, start: &Path) -> Result<Vec<Setting>> {
@@ -381,6 +384,17 @@ fn submit(git: &Git, commit: &Commit) -> Result<Value> {
     let publish = json!({"op": "publish", "change": commit.change, "commit": commit.id,
                          "expect": {"latest": null}});
     center::request(cwd, &publish)?;
+    // 改设置不过落地前检查，否则写错的检查会连关掉它的这次改动一起挡住。
+    // 结论写在版本上，主干前进后重做候选也算数。
+    let mut checks = git.config_all(PRE_LAND)?;
+    checks.push(PRE_LAND_HOOK.into());
+    for by in checks.iter().filter(|by| !by.trim().is_empty()) {
+        center::request(
+            cwd,
+            &json!({"op": "verdict", "by": by, "commit": commit.id, "decision": "pass",
+                    "message": "改设置不过落地前检查"}),
+        )?;
+    }
     let enqueue = json!({"op": "enqueue", "change": commit.change, "version": commit.id});
     let entry = match center::request(cwd, &enqueue) {
         Ok(entry) => entry,

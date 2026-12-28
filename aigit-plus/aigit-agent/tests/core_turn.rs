@@ -270,26 +270,16 @@ fn unverified_turn_end_still_waits_for_earlier_enqueued_landing() {
     );
 }
 
-/// Followups #78: when `pre-land` fails due to an environment / hook-launch
-/// fault (e.g. `Permission denied` on non-executable `hooks/pre-land`, as hit
-/// by `docfix`), `Stop` does NOT block in a loop: it emits a one-time notice,
+/// Followups #78: when `pre-land` denies because of a fault in its own
+/// environment (`"infra": true`), `Stop` does NOT block in a loop: it emits a one-time notice,
 /// raises a `land_env` alarm in `status`, lets the turn end, and does not
 /// re-enqueue the identical `(version, main)` on repeated Stops. Fixing the
 /// hook and landing a newer version clears the alarm.
 #[cfg(unix)]
 #[test]
 fn env_fault_pre_land_releases_stop_raises_alarm_and_does_not_re_enqueue() {
-    use std::os::unix::fs::PermissionsExt;
-
     let scene = Scene::new("turn-env-fault", &["a"]);
-    let hooks = scene.data().join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    let hook_path = hooks.join("pre-land");
-    std::fs::write(&hook_path, "#!/bin/sh\nexit 0\n").unwrap();
-    // Make pre-land non-executable (`0644`) -> kernel fails with `Permission denied`.
-    let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
-    perms.set_mode(0o644);
-    std::fs::set_permissions(&hook_path, perms).unwrap();
+    scene.pre_land(common::ENV_FAULT);
 
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 88; }\n");
@@ -333,10 +323,8 @@ fn env_fault_pre_land_releases_stop_raises_alarm_and_does_not_re_enqueue() {
         scene.queue()
     );
 
-    // Fix hook permissions and make a new edit: lands cleanly and clears `land_env`.
-    let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&hook_path, perms).unwrap();
+    // Fix the check and make a new edit: lands cleanly and clears `land_env`.
+    scene.pre_land("cat > /dev/null; exit 0");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 89; }\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 89; }\n");

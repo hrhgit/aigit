@@ -354,6 +354,10 @@ pub(crate) fn land_text(v: &Value, default_title: Option<&str>) -> String {
                     "\n提示：未写提交说明，主干提交用了改动标题“{title}”；下次可用 aigit land -m \"<说明>\" 或先 git commit。"
                 ));
             }
+            for line in unchecked_lines(e) {
+                text.push('\n');
+                text.push_str(&line);
+            }
             let conflict_here =
                 v["work"].is_object() && main_checkout_has_conflict(&v["work"], &v["mirror"]);
             if let Some(line) = landing_mirror_line(&v["mirror"], conflict_here) {
@@ -366,6 +370,17 @@ pub(crate) fn land_text(v: &Value, default_title: Option<&str>) -> String {
         "waiting" => waiting_text(e),
         _ => format!("已排队，第 {} 号。", e["entry"]),
     }
+}
+
+/// Checks that broke down, so this landing went in without them.
+fn unchecked_lines(entry: &Value) -> Vec<String> {
+    items(&entry["checks"])
+        .filter(|c| c["decision"] == "pass" && c["infra"].is_string())
+        .map(|c| {
+            let why = s(&c["message"]).lines().next().unwrap_or("");
+            format!("落地前检查出了故障，这次没检查就放行：{why}")
+        })
+        .collect()
 }
 
 fn waiting_who(by: &str) -> String {

@@ -11,7 +11,7 @@ pub(crate) mod record_gap;
 
 pub(crate) use checks::{RUNNER_LOCK, has_work};
 pub(crate) use kick::{kick, kick_with, probe_work};
-pub(crate) use ops::{alarms, retry_entry};
+pub(crate) use ops::{alarms, broken_checks, retry_entry};
 
 use crate::center::Center;
 use crate::follow::FollowRun;
