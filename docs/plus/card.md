@@ -40,7 +40,7 @@ aigit card install / uninstall / status
 
 - 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`（谁发的）、`by_dir`（发卡的会话在哪个目录）、`published`（发出时间，`start` 是开工时间）和 `log`，状态多了 `queued`（排着）和 `failed`（没做成）。停过或继续过的有 `order`：`at`、`stopped`、`say`。
 - `state`：`open`、`done`、`dropped`，或 `replaced`（同一会话开了新卡，旧的没写结果）。一个会话同时只有一张开着的卡。
-- **会话由观察得到。** 先看 `AIGIT_AGENT`。没有时问 `aigit agent turns`，取这个目录里正在进行的请求，恰好一个才用，否则记 `null`。记 `null` 的卡按目录对。
+- **会话由观察得到。** 先看 `AIGIT_AGENT`。没有时问 [`aigit agent whoami`](agent/identity.md)，由宿主报出会话号，报不出就记 `null`。记 `null` 的卡按目录对，同一处还有会话对得上的卡时先归那张。
 - 认不得的 `format` 不读也不改，照实报出是哪个文件。
 
 ## 算出来的，不另存

@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 #[path = "host_extensions/direct.rs"]
 mod direct;
 use crate::fixture;
+#[path = "host_extensions/identity.rs"]
+mod identity;
 #[path = "host_extensions/launch.rs"]
 mod launch;
 #[path = "host_extensions/validation.rs"]

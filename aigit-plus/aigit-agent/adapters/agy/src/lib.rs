@@ -51,6 +51,14 @@ pub fn pre_tool_matcher() -> String {
 }
 
 impl Host for Agy {
+    /// Hooks file a subagent's work under the root conversation.
+    fn session_env(&self) -> &'static [&'static str] {
+        &[
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        ]
+    }
+
     fn can_launch(&self) -> bool {
         true
     }

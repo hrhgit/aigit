@@ -118,13 +118,8 @@ impl History {
                     continue;
                 }
                 let index = cards
-                    .items
-                    .iter()
-                    .position(|c| {
-                        !c.auto
-                            && c.owns(agent, path)
-                            && c.start <= at
-                            && self.closes(c).is_none_or(|end| at <= end)
+                    .owned(agent, path, |c| {
+                        c.start <= at && self.closes(c).is_none_or(|end| at <= end)
                     })
                     .or_else(|| {
                         if opening.is_none() {

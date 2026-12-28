@@ -136,7 +136,8 @@ fn write(
     }
 }
 
-/// Resolve local recorded turns only after a host confirms this invocation is its own.
-pub(super) fn unique_running_agent(place: &Place, host: &str) -> std::io::Result<Option<String>> {
-    read::unique_running_agent(&place.data(), &place.root.to_string_lossy(), host)
+/// Sessions with a turn running in this directory. This alone does not say
+/// which of them issued the current command.
+pub(super) fn running_agents(place: &Place) -> std::io::Result<std::collections::BTreeSet<String>> {
+    read::running_agents(&place.data(), &place.root.to_string_lossy())
 }

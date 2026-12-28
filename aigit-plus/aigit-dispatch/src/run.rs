@@ -263,7 +263,7 @@ fn text<'a>(card: &'a Value, key: &str) -> &'a str {
 
 fn follow_up(id: &str, why: &str) -> String {
     format!(
-        "任务卡 {id} 还没完：{why}。\n接着做完，不要停下来提问。最后再运行一次 `aigit card done --result \"<一句结果>\"`。"
+        "任务卡 {id} 还没完：{why}。\n接着做完，不要停下来提问。最后再运行一次 `aigit card done {id} --result \"<一句结果>\"`。"
     )
 }
 
@@ -323,8 +323,10 @@ fn prompt(card: &Value) -> String {
             "接着任务卡 {from} 做，先用 `aigit card show {from}` 看它。\n"
         ));
     }
-    text.push_str(
-        "\n这张卡已经是你当前的任务卡，不用另写。做完后运行 `aigit card done --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上。",
-    );
+    // 写明卡号：宿主报不出会话号时，`done` 也认得是哪张。
+    text.push_str(&format!(
+        "\n这张卡已经是你当前的任务卡，不用另写。做完后运行 `aigit card done {} --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上。",
+        card["id"].as_str().unwrap_or_default(),
+    ));
     text
 }

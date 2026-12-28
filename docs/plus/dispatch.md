@@ -31,7 +31,7 @@ aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effo
 2. 每次写卡或收到别的机器的卡以后，`aigit-card` 把能开工的卡告诉登记了 `aigit-card.ready.<名字>` 的插件，见[任务卡](card.md#派出去的卡)。
 3. `aigit-dispatch` 为每张卡起一个后台进程，随即返回。没有常驻服务。
 4. 后台进程找一个空着的工作目录，认领这张卡（`open`），再运行 `aigit agent start <宿主> --unattended`。
-5. agent 照常记版本和落地，做完运行 `aigit card done` 写下结果。没写结果就退出的，用它最后一句话顶上。
+5. agent 照常记版本和落地，做完运行 `aigit card done <卡号>` 写下结果，卡号写在开工的提示里。没写结果就退出的，用它最后一句话顶上。
 6. agent 退出后，后台进程看它的工作目录。改动都落到主干了，卡才变成 `done`。没有就接着做，见下一节。
 
 同一张卡可能被告诉几次。每张卡有一把锁，认领也只有一次能成，所以只会有一个 agent 在做。

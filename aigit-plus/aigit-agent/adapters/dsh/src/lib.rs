@@ -29,6 +29,10 @@ use tools::{HOLD_SPEC, parse_tool};
 pub struct Dsh;
 
 impl Host for Dsh {
+    fn session_env(&self) -> &'static [&'static str] {
+        &["DSH_SESSION_ID"]
+    }
+
     fn can_launch(&self) -> bool {
         true
     }

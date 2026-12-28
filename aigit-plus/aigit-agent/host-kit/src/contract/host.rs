@@ -89,9 +89,19 @@ pub trait Host {
     /// Host id used for repository registration.
     fn name(&self) -> &'static str;
 
+    /// Environment variables in which this host tells the commands it runs
+    /// their session ID, most authoritative first. They are also cleared when
+    /// another host is started from inside this one.
+    fn session_env(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Identify this invocation without loading history.
     fn current_session(&self) -> Option<String> {
-        None
+        self.session_env()
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|id| !id.trim().is_empty())
     }
 
     /// Whether this invocation is known to originate from this host even

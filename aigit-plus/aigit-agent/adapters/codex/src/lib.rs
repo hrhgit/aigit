@@ -74,6 +74,10 @@ impl Host for Codex {
         models::list()
     }
 
+    fn session_env(&self) -> &'static [&'static str] {
+        &["CODEX_THREAD_ID"]
+    }
+
     fn current_session(&self) -> Option<String> {
         history::current_session()
     }

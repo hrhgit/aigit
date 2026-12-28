@@ -285,10 +285,10 @@ fn skipped_b_is_shared_and_fixed_c_retries_both_exact_changes() {
         fixed
     );
     let runs = fs::read_to_string(&s.runs).unwrap();
-    // One baseline observation plus two boundary confirmations, for both agents combined.
+    // Compiler errors are deterministic: one observation serves both agents.
     assert_eq!(
         runs.lines().filter(|r| r.starts_with(&s.broken)).count(),
-        3,
+        1,
         "{runs}"
     );
     assert_eq!(

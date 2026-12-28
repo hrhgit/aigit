@@ -34,6 +34,10 @@ fn config_dir() -> Option<PathBuf> {
 }
 
 impl Host for Claude {
+    fn session_env(&self) -> &'static [&'static str] {
+        &["CLAUDE_CODE_SESSION_ID"]
+    }
+
     fn can_launch(&self) -> bool {
         true
     }

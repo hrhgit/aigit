@@ -7,7 +7,8 @@ use std::{fs, path::Path};
 
 const BIN: &str = env!("CARGO_BIN_EXE_aigit-dispatch");
 
-/// 适配器把请求记下来，让 `native` 按模型名决定怎么干活。`$3` 是续开的会话，新开时是空的。
+/// 适配器把请求记下来，让 `native` 按模型名决定怎么干活。`$3` 是续开的会话，新开时是空的，
+/// `$4` 是提示里写的卡号。它不答 `current-session`，和只接了基本接口的外部宿主一样。
 /// `begin` 照真宿主的样子报告请求开头，会话号就从那里来。
 const HOST: &str = r#"#!/bin/sh
 case "$1" in
@@ -21,7 +22,8 @@ launch)
   printf '%s\n' "$line" >> "$0.requests"
   model=$(printf '%s' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
   session=$(printf '%s' "$line" | sed -n 's/.*"session":"\([^"]*\)".*/\1/p')
-  printf '{"version":1,"id":"demo","ok":true,"plan":{"program":"%s","args":["native","%s","%s"]}}\n' "$0" "$model" "$session" ;;
+  card=$(printf '%s' "$line" | sed -n 's/.*aigit card done \([0-9a-f]\{8\}\) .*/\1/p')
+  printf '{"version":1,"id":"demo","ok":true,"plan":{"program":"%s","args":["native","%s","%s","%s"]}}\n' "$0" "$model" "$session" "$card" ;;
 native)
   begin() {
     printf '{"version":1,"event":{"host":"demo","moment":"turn_start","session":"%s"},"replies":{"context":true}}\n' "${1:-s$$}" |
@@ -29,33 +31,33 @@ native)
   }
   echo "agent=[$AIGIT_AGENT]"
   case "$2" in
-  writes) echo done > made.txt; aigit land -m made; aigit card done --result 写好了 ;;
+  writes) echo done > made.txt; aigit land -m made; aigit card done "$4" --result 写好了 ;;
   finds) only-here ;;
   waits) while [ ! -e "$0.go" ]; do sleep 0.05; done ;;
   clashes) begin "$3"
     if [ -z "$3" ]; then
-      echo mine > a.txt; aigit publish; aigit card done --result 第一轮
+      echo mine > a.txt; aigit publish; aigit card done "$4" --result 第一轮
       (cd "$LAB_REPO" && echo theirs > a.txt && aigit land -m theirs)
     else
-      aigit merge; echo both > a.txt; aigit land -m both; aigit card done --result 解好了
+      aigit merge; echo both > a.txt; aigit land -m both; aigit card done "$4" --result 解好了
     fi ;;
   flaky) begin "$3"; [ -n "$3" ] || { echo 断网了; exit 1; } ;;
-  mail|"") begin "$3"; aigit card done --result 收到 ;;
+  mail|"") begin "$3"; aigit card done "$4" --result 收到 ;;
   late) begin "$3"
-    aigit card done --result 收到
+    aigit card done "$4" --result 收到
     printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
       aigit-agent host hook demo "$0" ;;
   leads) begin "$3"
     [ -n "$3" ] || aigit card new --goal 分出去的 --to demo --model waits --effort high --by "demo/s$$"
-    aigit card done --result "第${3:+二}轮"
+    aigit card done "$4" --result "第${3:+二}轮"
     printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
       aigit-agent host hook demo "$0" ;;
-  stubborn) begin "$3"; echo mine > left.txt; aigit card done --result 没管落地 ;;
+  stubborn) begin "$3"; echo mine > left.txt; aigit card done "$4" --result 没管落地 ;;
   killed) begin "$3"
     if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; fi ;;
   runsout) begin "$3"
     [ -e "$0.go" ] || { echo 没有额度了; exit 1; }
-    aigit card done --result 有额度了 ;;
+    aigit card done "$4" --result 有额度了 ;;
   breaks) echo 没有额度了; exit 3 ;;
   esac ;;
 esac

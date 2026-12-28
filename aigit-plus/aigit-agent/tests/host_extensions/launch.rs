@@ -78,7 +78,7 @@ fn launch_dry_run_and_foreground_preserve_the_selected_host_and_arguments() {
         &args,
         &[
             ("AIGIT_AGENT", "claude/parent"),
-            ("CODEX_THREAD_ID", session),
+            ("OUTER_SESSION_ID", session),
         ],
         Some(terminal_input),
     );

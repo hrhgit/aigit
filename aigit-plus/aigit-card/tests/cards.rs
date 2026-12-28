@@ -432,6 +432,8 @@ fn native_identity_owns_card_and_matches_hook_recording() {
     assert_eq!(provided["source"], "env");
     let card = run(&["card", "new", "--goal", "Codex 任务"], &env);
     assert_eq!(card["card"]["agent"], agent);
+    // 同一个目录里后来又从终端开了一张没主人的，会话的改动仍归它自己的卡。
+    let later = run(&["card", "new", "--goal", "终端又一件"], &[]);
 
     lab.repo.write(&lab.a, "native.txt", "from Codex");
     lab.hook_for("Stop", SESSION);
@@ -449,6 +451,7 @@ fn native_identity_owns_card_and_matches_hook_recording() {
         lab.show(&card["card"]["id"])["actual"],
         json!(["native.txt"])
     );
+    assert_eq!(lab.show(&later["card"]["id"])["actual"], json!([]));
     let done = run(&["card", "done", "--result", "Codex 完成"], &env);
     assert_eq!(done["card"]["id"], card["card"]["id"]);
 }

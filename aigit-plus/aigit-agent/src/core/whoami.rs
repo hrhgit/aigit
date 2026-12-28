@@ -38,12 +38,22 @@ fn identity(cwd: &Path) -> (Option<String>, &'static str) {
     }
 
     let probes = extension::current_sessions(cwd);
-    let direct = probes
+    let working = || {
+        super::place::Place::locate_at(cwd)
+            .and_then(|place| super::turns::running_agents(&place).ok())
+            .unwrap_or_default()
+    };
+    let mut direct = probes
         .iter()
         .filter_map(|(host, reply)| {
             host_agent(host, reply["current_session"].as_str()?).map(|agent| (host.as_str(), agent))
         })
         .collect::<Vec<_>>();
+    // A host started from inside another one inherits the outer session ID.
+    if direct.len() > 1 {
+        let working = working();
+        direct.retain(|(_, agent)| working.contains(agent));
+    }
     let origins = probes
         .iter()
         .filter(|(_, reply)| reply["in_agent"] == true)
@@ -57,10 +67,13 @@ fn identity(cwd: &Path) -> (Option<String>, &'static str) {
 
     if direct.is_empty()
         && let [host] = origins.as_slice()
-        && let Some(place) = super::place::Place::locate_at(cwd)
-        && let Ok(Some(agent)) = super::turns::unique_running_agent(&place, host)
     {
-        return (Some(agent), "directory");
+        let mut here = working()
+            .into_iter()
+            .filter(|agent| agent.split_once('/').is_some_and(|(id, _)| id == *host));
+        if let (Some(agent), None) = (here.next(), here.next()) {
+            return (Some(agent), "directory");
+        }
     }
     (None, "machine")
 }

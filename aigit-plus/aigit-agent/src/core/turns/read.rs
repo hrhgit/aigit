@@ -3,7 +3,7 @@ use crate::contract::TurnOutcome;
 use aigit_plugin_kit::aigit::identity::host_agent;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -206,17 +206,10 @@ pub(crate) fn text(value: &Value) -> String {
     lines.join("\n")
 }
 
-pub(super) fn unique_running_agent(
-    data: &Path,
-    dir: &str,
-    host: &str,
-) -> io::Result<Option<String>> {
-    let matches = collect(data, 0)?
+pub(super) fn running_agents(data: &Path, dir: &str) -> io::Result<BTreeSet<String>> {
+    Ok(collect(data, 0)?
         .into_iter()
-        .filter(|turn| {
-            turn.dir == dir && turn.agent == host && matches!(turn.state, State::Running)
-        })
-        .filter_map(|turn| host_agent(host, &turn.session))
-        .collect::<std::collections::BTreeSet<_>>();
-    Ok((matches.len() == 1).then(|| matches.into_iter().next().unwrap()))
+        .filter(|turn| turn.dir == dir && matches!(turn.state, State::Running))
+        .filter_map(|turn| host_agent(&turn.agent, &turn.session))
+        .collect())
 }

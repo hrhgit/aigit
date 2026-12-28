@@ -231,6 +231,7 @@ pub fn run_with_hook(
                 "id": host.name(),
                 "current_session": host.current_session(),
                 "in_agent": host.in_agent(),
+                "session_env": host.session_env(),
             });
             frame::send(&mut io::stdout().lock(), &response)?;
             Ok(0)

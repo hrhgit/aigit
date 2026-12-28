@@ -344,9 +344,20 @@ impl Cards {
         Ok(index)
     }
     pub fn current(&self, agent: Option<&str>, dir: &str) -> Option<usize> {
+        self.owned(agent, dir, Card::open)
+    }
+    /// 手写的卡里归这个会话的那张。同一个目录里还可能有没主人的卡，会话对得上的先认。
+    pub fn owned(
+        &self,
+        agent: Option<&str>,
+        dir: &str,
+        fits: impl Fn(&Card) -> bool,
+    ) -> Option<usize> {
+        let mine = |c: &Card| !c.auto && c.owns(agent, dir) && fits(c);
         self.items
             .iter()
-            .position(|c| c.open() && !c.auto && c.owns(agent, dir))
+            .position(|c| c.agent.is_some() && mine(c))
+            .or_else(|| self.items.iter().position(mine))
     }
     pub fn id(&self) -> Result<String> {
         loop {

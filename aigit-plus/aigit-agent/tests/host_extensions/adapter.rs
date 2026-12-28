@@ -14,7 +14,7 @@ fn main() {
     let arg = args.next().unwrap();
     if arg == "native" {
         assert!(env::var_os("AIGIT_AGENT").is_none());
-        assert!(env::var_os("CODEX_THREAD_ID").is_none());
+        assert!(env::var_os("OUTER_SESSION_ID").is_none());
         let argv: Vec<_> = args.map(|arg| arg.into_string().unwrap()).collect();
         fs::write("native.argv", argv.join("\0")).unwrap();
         let mut input = Vec::new();
@@ -23,6 +23,15 @@ fn main() {
         return;
     }
     assert!(args.next().is_none());
+    if arg == "current-session" {
+        // Asked of every registered host, so it stays out of the scripted exchange.
+        let name = program.file_stem().unwrap().to_str().unwrap();
+        let id = name.strip_prefix("aigit-agent-").unwrap();
+        println!(
+            r#"{{"version":1,"id":"{id}","current_session":null,"session_env":["OUTER_SESSION_ID"]}}"#
+        );
+        return;
+    }
     if arg == "sleep" {
         std::thread::sleep(Duration::from_secs(30));
         return;
