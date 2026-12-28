@@ -84,6 +84,7 @@
 | [test-failures.md](plus/test-failures.md) | 按失败条目归因、三种判定、`rerun`/Nextest 配法与统一待办对账 |
 | [test-local.md](plus/test-local.md) | `aigit test local` 选块与 `exec` 指定命令 |
 | [test-fast.md](plus/test-fast.md) | 主干快速编译与本地检查对照 |
+| [park.md](plus/park.md) | 主干编译失败时停下整次落地，修好后放回 |
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
 | `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |
 | `graph.md` | `aigit-graph`：代码里谁引用谁，几个插件共用（库和命令已做，已接进 `aigit-crosscheck` 和 `aigit-test`） |

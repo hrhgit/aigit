@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "aigit-park"
 version.workspace = true
 edition.workspace = true
@@ -9,3 +10,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

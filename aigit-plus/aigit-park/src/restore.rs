@@ -1,11 +1,10 @@
-use crate::checks::{self, Facts};
+use crate::checks::{Facts, Probes};
 use crate::history::Park;
-use crate::state::{Attempt, Problem, Store};
+use crate::state::{Attempt, Journal, Problem, Repair, Store};
 use crate::{Advance, advance, trees, work};
 use aigit_plugin_kit::center::Client;
-use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Result, now};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub enum Restore {
     Wait,
@@ -13,12 +12,13 @@ pub enum Restore {
 }
 
 pub fn reconcile(
-    git: &Git,
+    probes: &Probes<'_>,
     client: &Client,
     store: &Store,
     facts: &Facts,
     park: &Park,
 ) -> Result<Restore> {
+    let git = probes.git;
     let id = &park.id;
     let name = format!("{id}.json");
     let main = &facts.main;
@@ -28,12 +28,17 @@ pub fn reconcile(
             let mut journal = work::reconstruct(git, client, park)?;
             let versions = work::versions(client)?;
             work::touched(git, &versions, &mut journal)?;
-            work::dependents(git, main, &park.checks, &versions, &mut journal)?;
+            work::dependents(probes, main, &park.checks, &versions, &mut journal)?;
             journal
         }
     };
     if now() - journal.renewed >= 60 {
         work::occupy(store, id, &mut journal)?;
+    }
+    if let Some(repair) = &journal.repair
+        && git.commit(&format!("{}^1", repair.candidate))?.as_deref() == Some(main.as_str())
+    {
+        return land(probes, client, store, id, &journal);
     }
     let tests = facts.tests_caused_by(&park.commit);
     if tests != journal.tests && (facts.last_tested.as_deref() == Some(main) || !tests.is_empty()) {
@@ -57,15 +62,15 @@ pub fn reconcile(
     {
         last.problem.clone()
     } else {
-        match candidate(git, main, park, version)? {
-            Ok(candidate) => match advance(git, client, &candidate)? {
-                Advance::Landed => {
-                    work::release(git, id, &journal, true)?;
-                    store.forget(&name)?;
-                    return Ok(Restore::Advance(Advance::Landed));
-                }
-                Advance::Moved => return Ok(Restore::Advance(Advance::Moved)),
-            },
+        match candidate(probes, main, park, version)? {
+            Ok(candidate) => {
+                journal.repair = Some(Repair {
+                    candidate,
+                    version: commit.map(str::to_owned),
+                });
+                store.save(&name, &journal)?;
+                return land(probes, client, store, id, &journal);
+            }
             Err(problem) => {
                 journal.attempt = Some(Attempt {
                     main: main.clone(),
@@ -88,18 +93,37 @@ pub fn reconcile(
     Ok(Restore::Wait)
 }
 
+fn land(
+    probes: &Probes<'_>,
+    client: &Client,
+    store: &Store,
+    id: &str,
+    journal: &Journal,
+) -> Result<Restore> {
+    let repair = journal
+        .repair
+        .as_ref()
+        .expect("a restore candidate has been recorded");
+    let outcome = advance(probes.git, client, &repair.candidate)?;
+    if matches!(outcome, Advance::Landed) {
+        work::release(probes.git, id, journal, true)?;
+        store.forget(&format!("{id}.json"))?;
+    }
+    Ok(Restore::Advance(outcome))
+}
+
 fn candidate(
-    git: &Git,
+    probes: &Probes<'_>,
     main: &str,
     park: &Park,
     version: Option<&work::Version>,
 ) -> Result<std::result::Result<String, Problem>> {
+    let git = probes.git;
     let restored = trees::transfer(git, &park.commit, main, &park.parent, false)?;
     if !restored.conflicts.is_empty() {
-        return Ok(Err(Problem::new(
-            "conflict",
+        return Ok(Err(Problem::conflict(
             "停下的内容和现在的主干有冲突",
-            json!(restored.conflicts),
+            &restored.conflicts,
         )));
     }
     let mut tree = restored.tree;
@@ -109,23 +133,18 @@ fn candidate(
         // followed the other landings that made up the pre-park main.
         let merged = trees::transfer(git, &version.base, &restored, &version.commit, false)?;
         if !merged.conflicts.is_empty() {
-            return Ok(Err(Problem::new(
-                "conflict",
+            return Ok(Err(Problem::conflict(
                 "作者的新版本和放回内容有冲突",
-                json!(merged.conflicts),
+                &merged.conflicts,
             )));
         }
         tree = merged.tree;
     }
     let message = format!("放回已修好的落地\n\nAigit-Unpark: {}\n", park.id);
     let candidate = trees::commit(git, main, &tree, &message)?;
-    match checks::rejects(git, &candidate, &park.checks) {
+    match probes.rejects(&candidate, &park.checks) {
         Ok(None) => Ok(Ok(candidate)),
-        Ok(Some(judge)) => Ok(Err(Problem::new(
-            "judge",
-            "放回以后编译仍没有通过判定",
-            judge,
-        ))),
+        Ok(Some(judge)) => Ok(Err(Problem::judge("放回以后编译仍没有通过判定", judge))),
         Err(err) => Ok(Err(Problem::new(&err.code, err.message, Value::Null))),
     }
 }

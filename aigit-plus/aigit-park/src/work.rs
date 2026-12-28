@@ -1,4 +1,4 @@
-use crate::checks::{self, Check};
+use crate::checks::{Check, Probes};
 use crate::history::{Landing, Park};
 use crate::state::{Journal, Problem, Store};
 use crate::trees::{self, Scope};
@@ -10,6 +10,8 @@ use aigit_plugin_kit::{Result, now};
 use serde::Deserialize;
 use serde_json::json;
 use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 #[derive(Deserialize)]
 pub struct Version {
@@ -62,8 +64,31 @@ pub fn reconstruct(git: &Git, client: &Client, park: &Park) -> Result<Journal> {
         .iter()
         .map(|oid| Landing::from_commit(git, oid, &mut scope, machine))
         .collect::<Result<Vec<_>>>()?;
-    let mut journal = Journal::default();
+    let mut journal = Journal {
+        stop: Some(park.commit.clone()),
+        ..Journal::default()
+    };
     authors(client, &landings, &mut journal)?;
+    let dirs = client.json(&["dirs"])?;
+    for dir in dirs["dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir["dir"].as_str())
+    {
+        if journal.dirs.contains(dir) {
+            continue;
+        }
+        let holds = Client::new(dir).json(&["hold"])?;
+        if holds["holds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|hold| hold["key"] == format!("park-{}", park.id))
+        {
+            journal.dirs.insert(dir.to_owned());
+        }
+    }
     Ok(journal)
 }
 
@@ -81,12 +106,13 @@ pub fn touched(git: &Git, versions: &[(String, Version)], journal: &mut Journal)
 }
 
 pub fn dependents(
-    git: &Git,
+    probes: &Probes<'_>,
     candidate: &str,
     checks: &[Check],
     versions: &[(String, Version)],
     journal: &mut Journal,
 ) -> Result<()> {
+    let git = probes.git;
     for (dir, version) in versions {
         if journal.dirs.contains(dir) {
             continue;
@@ -94,7 +120,7 @@ pub fn dependents(
         let merged = trees::transfer(git, &version.base, candidate, &version.commit, false)?;
         let holds = if merged.conflicts.is_empty() {
             let trial = trees::commit(git, candidate, &merged.tree, "aigit-park: 核对目录版本")?;
-            checks::rejects(git, &trial, checks)?.is_some()
+            probes.needs_hold(&trial, checks)?
         } else {
             true
         };
@@ -109,10 +135,46 @@ pub fn occupy(store: &Store, id: &str, journal: &mut Journal) -> Result<()> {
     let name = format!("{id}.json");
     store.save(&name, journal)?;
     for dir in &journal.dirs {
-        Client::new(dir).json(&["hold", &format!("park-{id}"), "--for", "900"])?;
+        if Path::new(dir).is_dir() {
+            Client::new(dir).json(&["hold", &format!("park-{id}"), "--for", "900"])?;
+        }
     }
     journal.renewed = now();
     store.save(&name, journal)
+}
+
+/// A slow compile can outlive a lease. Renew on the same worker's behalf
+/// until this probe returns, then join before the worker can release a hold.
+pub fn while_judging<T>(store: &Store, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let names = store.journal_names()?;
+    if names.is_empty() {
+        return run();
+    }
+    let renew = || -> Result<()> {
+        for name in &names {
+            if let Some(mut journal) = store.read::<Journal>(name)?
+                && now() - journal.renewed >= 60
+            {
+                occupy(store, name.trim_end_matches(".json"), &mut journal)?;
+            }
+        }
+        Ok(())
+    };
+    renew()?;
+    std::thread::scope(|scope| {
+        let (end, wait) = mpsc::channel::<()>();
+        let renewer = scope.spawn(move || {
+            while wait.recv_timeout(Duration::from_secs(60)) == Err(RecvTimeoutError::Timeout) {
+                if let Err(error) = renew() {
+                    eprintln!("aigit-park：续占位失败：{error}");
+                }
+            }
+        });
+        let result = run();
+        drop(end);
+        let _ = renewer.join();
+        result
+    })
 }
 
 pub fn tell(
@@ -169,14 +231,38 @@ pub fn tell(
 }
 
 pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result<()> {
+    let incorporated = if catch_up
+        && let Some(repair) = &journal.repair
+        && let Some(main) = git.main_commit()?
+        && git.is_ancestor(&repair.candidate, &main)?
+    {
+        repair.version.as_deref()
+    } else {
+        None
+    };
     for dir in &journal.dirs {
         if !Path::new(dir).is_dir() {
             continue;
         }
         let client = Client::new(dir);
-        client.json(&["hold", "--release", &format!("park-{id}")])?;
+        let holds = client.json(&["hold", "--release", &format!("park-{id}")])?;
         if catch_up {
-            client.json(&["publish", "--catch-up"])?;
+            let follow = client.json(&["publish", "--catch-up"])?;
+            // Automatic follow protects edited files as a whole. Once main
+            // contains this exact repair, sync can bring in the other edits
+            // to its file without folding a newer local version into the fix.
+            if journal.author.as_ref() == Some(dir)
+                && let Some(version) = incorporated
+                && follow["carried_version"] == version
+                && follow["catch_up_blocked_conflict"] == false
+                && follow["catch_up_blocked_uncommitted"] == false
+                && follow["catch_up_blocked"]
+                    .as_array()
+                    .is_some_and(|paths| !paths.is_empty())
+                && holds["held"] == false
+            {
+                client.json(&["sync"])?;
+            }
         }
     }
     if let Some(dir) = &journal.author

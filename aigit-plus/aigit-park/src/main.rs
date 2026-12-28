@@ -12,13 +12,14 @@ use aigit_plugin_kit::aigit::{self, Point};
 use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::fsutil::{lock_exclusive, try_lock_exclusive};
 use aigit_plugin_kit::git::Git;
+use aigit_plugin_kit::registration::{RegistrationItem, RegistrationSpec, check_registration};
 use aigit_plugin_kit::{Global, Result, daemon, err, platform};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
 
-use checks::Facts;
+use checks::{Facts, Probes};
 use state::{Journal, Store};
 
 const NAME: &str = "park";
@@ -74,11 +75,43 @@ fn run(cli: &Cli) -> Result<Value> {
     match &cli.command {
         Command::Install => install(&git, &client, &store, true),
         Command::Uninstall => install(&git, &client, &store, false),
-        Command::Status => state::status(&git, &store, &client),
+        Command::Status => {
+            let mut answer = state::status(&git, &store, &client)?;
+            let registration = check_registration(
+                &git,
+                &RegistrationSpec {
+                    plugin: NAME,
+                    items: &[
+                        RegistrationItem::Point(Point::OnEvent),
+                        RegistrationItem::Point(Point::Status),
+                        RegistrationItem::ConfigEquals {
+                            key: "aigit.daemon.park",
+                            value: "v1",
+                        },
+                        RegistrationItem::ConfigEquals {
+                            key: CHANGED,
+                            value: "v1",
+                        },
+                    ],
+                    fix: "aigit park install",
+                },
+            )?;
+            answer["installed"] = json!(registration.complete);
+            answer["registration"] = registration.to_json();
+            Ok(answer)
+        }
         Command::Check => {
             let facts = Facts::read(&client)?;
             let history = store.history(&git, &facts.main, false)?;
-            Ok(stop::plan(&git, &client, &facts, &history)?.report(&facts.main))
+            let probes = Probes {
+                git: &git,
+                leases: None,
+            };
+            let mut answer = stop::plan(&probes, &client, &facts, &history)?.report(&facts.main);
+            if git.main_commit()?.as_deref() != Some(&facts.main) {
+                answer["stale"] = json!(true);
+            }
+            Ok(answer)
         }
         Command::Drop { id } => drop_park(&git, &store, &client, id),
         Command::OnEvent => {
@@ -106,7 +139,7 @@ fn run(cli: &Cli) -> Result<Value> {
 }
 
 fn install(git: &Git, client: &Client, store: &Store, enabled: bool) -> Result<Value> {
-    let _lock = lock_exclusive(&store.root.join("worker.lock"))?;
+    let lock = lock_exclusive(&store.root.join("worker.lock"))?;
     if enabled {
         let daemon = client.json(&["daemon", "status"]).map_err(|e| {
             aigit_plugin_kit::Error::new(
@@ -148,7 +181,7 @@ fn install(git: &Git, client: &Client, store: &Store, enabled: bool) -> Result<V
         }
     }
     report["changed"] = json!(changed || report["changed"] == true);
-    drop(_lock);
+    drop(lock);
     if enabled {
         wake(git, store)?;
     }
@@ -216,6 +249,10 @@ fn worker(git: &Git, store: &Store, client: &Client) -> Result<Value> {
 }
 
 fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
+    let probes = Probes {
+        git,
+        leases: Some(store),
+    };
     'retry: for retries in 0..RETRIES {
         let facts = Facts::read(client)?;
         let main = &facts.main;
@@ -232,13 +269,25 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
             {
                 continue;
             }
-            if let Some(journal) = store.read::<Journal>(&name)? {
-                let landed = journal
-                    .stop
-                    .as_ref()
-                    .map(|stop| git.is_ancestor(stop, main))
-                    .transpose()?
-                    .unwrap_or(false);
+            if let Some(mut journal) = store.read::<Journal>(&name)? {
+                let mut landed = false;
+                if let Some(stop) = journal.stop.clone() {
+                    landed = git.is_ancestor(&stop, main)?;
+                    if !landed
+                        && git.commit(&format!("{stop}^1"))?.as_deref() == Some(main.as_str())
+                    {
+                        // A child advance could finish after its worker was killed.
+                        // Replay that exact commit while the original holds still apply.
+                        work::occupy(store, id, &mut journal)?;
+                        match advance(git, client, &stop)? {
+                            Advance::Landed => {
+                                store.forget("decision.json")?;
+                                return Ok(json!({"ok":true,"stopped":id,"retries":retries}));
+                            }
+                            Advance::Moved => continue 'retry,
+                        }
+                    }
+                }
                 work::release(git, id, &journal, landed)?;
                 store.forget(&name)?;
             }
@@ -247,7 +296,7 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
             if dropped.contains_key(&format!("{}{id}", history::DROPPED)) {
                 continue;
             }
-            match restore::reconcile(git, client, store, &facts, park)? {
+            match restore::reconcile(&probes, client, store, &facts, park)? {
                 restore::Restore::Advance(Advance::Landed) => {
                     return Ok(json!({"ok":true,"unparked":id,"retries":retries}));
                 }
@@ -255,11 +304,11 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
                 restore::Restore::Wait => {}
             }
         }
-        let decision = stop::plan(git, client, &facts, &history)?;
+        let decision = stop::plan(&probes, client, &facts, &history)?;
         let mut report = decision.report(main);
         report["retries"] = json!(retries);
         match decision {
-            stop::Decision::Ready(plan) => match stop::apply(git, client, store, main, &plan) {
+            stop::Decision::Ready(plan) => match stop::apply(&probes, client, store, main, &plan) {
                 Ok(Advance::Landed) => {
                     report["stopped"] = json!(plan.id);
                     store.forget("decision.json")?;
@@ -272,7 +321,7 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
                 }
             },
             stop::Decision::Declined(_) => store.save("decision.json", &report)?,
-            stop::Decision::Idle => {}
+            stop::Decision::Idle => store.forget("decision.json")?,
         }
         return Ok(report);
     }
@@ -315,8 +364,19 @@ fn render(answer: &Value) -> String {
             lines.push("没有停着的落地".into());
         }
         for park in parks {
+            for (key, label) in [("parked", "落地"), ("paths", "文件"), ("dirs", "目录")] {
+                let entries: Vec<_> = park[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if !entries.is_empty() {
+                    lines.push(format!("  {label} {}", entries.join("、")));
+                }
+            }
             if let Some(text) = park["attempt"]["problem"]["text"].as_str() {
-                lines.push(text.to_owned());
+                lines.push(format!("  放回 {text}"));
             }
             for check in park["tests"].as_array().into_iter().flatten() {
                 if let Some(name) = check["name"].as_str() {
@@ -326,6 +386,13 @@ fn render(answer: &Value) -> String {
         }
         if let Some(text) = answer["decision"]["problem"]["text"].as_str() {
             lines.push(text.to_owned());
+        }
+        if answer["installed"] == false
+            && let Some(text) = aigit_plugin_kit::registration::format_registration_from_json(
+                &answer["registration"],
+            )
+        {
+            lines.push(text);
         }
         return lines.join("\n");
     }

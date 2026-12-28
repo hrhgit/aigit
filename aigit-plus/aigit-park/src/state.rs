@@ -99,6 +99,26 @@ impl Problem {
     pub fn from_error(err: aigit_plugin_kit::Error) -> Self {
         Self::new(&err.code, err.message, Value::Null)
     }
+
+    pub fn conflict(text: &str, paths: &Paths) -> Self {
+        let files = paths.iter().cloned().collect::<Vec<_>>().join("、");
+        Self::new("conflict", format!("{text}（{files}）"), json!(paths))
+    }
+
+    pub fn judge(text: &str, data: Value) -> Self {
+        let names: Vec<_> = data["judge"]["new"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        let text = if names.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text}，新失败 {}", names.join("、"))
+        };
+        Self::new("judge", text, data)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -106,6 +126,12 @@ pub struct Attempt {
     pub main: String,
     pub version: Option<String>,
     pub problem: Problem,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Repair {
+    pub candidate: String,
+    pub version: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -118,17 +144,19 @@ pub struct Journal {
     pub tell_reason: Option<String>,
     pub tests: BTreeSet<Check>,
     pub renewed: i64,
-    /// The candidate was submitted. After interruption check Git before cleaning up.
+    /// Holds and the notice are ready. An advance of this commit may still be in flight.
     pub stop: Option<String>,
+    pub repair: Option<Repair>,
 }
 
 pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
     let Some(main) = git.main_commit()? else {
-        return Ok(json!({"ok":true,"parks":[],"alarms":[]}));
+        return Ok(json!({"ok":true,"parks":[],"alarms":[],"held":[]}));
     };
     let history = store.history(git, &main, false)?;
     let mut parks = Vec::new();
     let mut alarms = Vec::new();
+    let mut held = Vec::new();
     for (id, park) in &history.parks {
         if git
             .read_ref(&format!("{}{id}", crate::history::DROPPED))?
@@ -146,6 +174,12 @@ pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
             alarms.push(json!({"kind":"park_overdue","since":park.since,
                 "text":format!("停下 {id} 已超过 24 小时")}));
         }
+        if data["tell_reason"].is_string() {
+            held.push(json!({
+                "key":format!("park:{id}"), "dir":data["author"], "todo":true, "paths":data["paths"],
+                "reason":data["tell_reason"], "text":"停放的修复待办未交付", "since":park.since,
+            }));
+        }
         parks.push(json!({
             "id":id, "commit":park.commit, "parked":park.parked, "paths":data["paths"],
             "dirs":data["dirs"], "author":data["author"], "attempt":data["attempt"],
@@ -155,5 +189,5 @@ pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
     let decision = store
         .read::<Value>("decision.json")?
         .filter(|last| last["main"] == main);
-    Ok(json!({"ok":true,"parks":parks,"alarms":alarms,"decision":decision}))
+    Ok(json!({"ok":true,"parks":parks,"alarms":alarms,"held":held,"decision":decision}))
 }

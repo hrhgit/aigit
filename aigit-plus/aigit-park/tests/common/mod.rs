@@ -47,10 +47,9 @@ impl Lab {
         lab.git(repo, &["commit", "-qm", "initial"]);
         lab.init_aigit();
         let compile = lab.root.join("compile");
-        lab.write_exec(
-            &compile,
-            r#"#!/bin/sh
+        let script = r#"#!/bin/sh
 set -eu
+printf '%s\n' "$AIGIT_TEST_COMMIT" >> '@COMPILES@'
 fail() {
     printf '{"reason":"compiler-message","target":{"name":"app"},"message":{"level":"error","message":"%s","code":{"code":"E0308"},"spans":[{"is_primary":true,"file_name":"%s","line_start":1,"column_start":1}]}}\n' "$2" "$1"
     echo '{"reason":"build-finished","success":false}'
@@ -60,8 +59,9 @@ if grep -q value=broken api.txt; then fail api.txt 'broken API'; fi
 if grep -q call=new caller.txt && ! grep -q api=new api.txt; then fail caller.txt 'new API missing'; fi
 if test -f late.txt && grep -q call=old late.txt && grep -q api=new api.txt; then fail late.txt 'old API missing'; fi
 if test -f pending.txt && grep -q call=new pending.txt && ! grep -q api=new api.txt; then fail pending.txt 'draft needs new API'; fi
-"#,
-        );
+"#;
+        let script = script.replace("@COMPILES@", lab.root.join("compiles").to_str().unwrap());
+        lab.write_exec(&compile, &script);
         lab.config("aigit-test.fastCmd", compile.to_str().unwrap());
         lab.config("aigit-test.cmd", "true");
         lab.write_exec(
@@ -159,10 +159,6 @@ if test -f pending.txt && grep -q call=new pending.txt && ! grep -q api=new api.
         self.status()["parks"][0]["id"].as_str().unwrap().to_owned()
     }
 
-    pub fn message(&self, commit: &str) -> String {
-        self.git(&self.repo, &["show", "-s", "--format=%B", commit])
-    }
-
     pub fn count(&self, trailer: &str) -> usize {
         self.git(
             &self.repo,
@@ -184,6 +180,12 @@ if test -f pending.txt && grep -q call=new pending.txt && ! grep -q api=new api.
 
     pub fn tells(&self) -> String {
         fs::read_to_string(self.root.join("tells")).unwrap_or_default()
+    }
+
+    pub fn compiled(&self, commit: &str) -> bool {
+        self.read(&self.root, "compiles")
+            .lines()
+            .any(|line| line == commit)
     }
 
     pub fn external(&self, dir: &Path, message: &str, paths: &[(&str, &str)]) -> String {

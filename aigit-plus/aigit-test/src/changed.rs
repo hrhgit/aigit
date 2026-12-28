@@ -5,6 +5,24 @@ use crate::git::Repo;
 use crate::state::{FailureRow, failure_rows};
 use aigit_plugin_kit::{aigit, platform};
 use rusqlite::Connection;
+use std::collections::BTreeMap;
+
+pub(crate) fn subscribers(repo: &Repo) -> Result<Vec<String>> {
+    let configured: BTreeMap<_, _> = repo
+        .config_regexp(r"^aigit-test\.changed\.[a-z0-9][a-z0-9_.-]*$")?
+        .into_iter()
+        .collect();
+    Ok(configured
+        .into_iter()
+        .filter_map(|(key, version)| {
+            if version == "v1" {
+                key.strip_prefix("aigit-test.changed.").map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
 
 pub(crate) struct Watch {
     plugins: Vec<String>,
@@ -12,13 +30,7 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    pub(crate) fn start(repo: &Repo, db: &Connection) -> Result<Self> {
-        let plugins: Vec<_> = repo
-            .config_regexp(r"^aigit-test\.changed\.[a-z0-9][a-z0-9_.-]*$")?
-            .into_iter()
-            .filter(|(_, version)| version == "v1")
-            .filter_map(|(key, _)| key.strip_prefix("aigit-test.changed.").map(str::to_owned))
-            .collect();
+    pub(crate) fn start(plugins: Vec<String>, db: &Connection) -> Result<Self> {
         let before = if plugins.is_empty() {
             Vec::new()
         } else {

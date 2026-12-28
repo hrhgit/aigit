@@ -80,6 +80,7 @@ fn stop_recomputes_the_whole_set_after_a_touching_landing() {
         "{parked}"
     );
     assert_eq!(lab.on_main("api.txt"), OLD.trim_end());
+    assert!(lab.compiled(&lab.main_commit()));
     assert!(lab.hold(&b));
     assert_eq!(lab.count("Aigit-Park"), 1);
 }
@@ -123,6 +124,7 @@ fn restore_recomputes_after_a_touching_landing() {
         lab.main_commit()
     });
     assert!(result["unparked"].is_string(), "{result}");
+    assert!(lab.compiled(&lab.main_commit()));
     assert_eq!(
         lab.on_main("api.txt"),
         FIXED.replace("beta=initial", "beta=late").trim_end()
@@ -157,6 +159,59 @@ fn restore_rejudges_after_a_new_caller_and_stays_parked() {
     );
     assert_eq!(lab.count("Aigit-Unpark"), 0);
     assert!(lab.hold(&a));
+}
+
+#[test]
+fn recovery_replays_the_same_stop_if_the_original_advance_can_still_finish() {
+    let lab = Lab::new("interrupted-advance");
+    let a = lab.connect("a");
+    lab.land(&a, &[("api.txt", BAD)]);
+    lab.fast();
+    lab.enable();
+    let wrapper = lab.wrapper(
+        r#"
+case " $* " in
+    *" request "*)
+        request=$(cat)
+        case "$request" in
+            *'"op":"advance"'*)
+                printf '%s' "$request" > "$root/request"
+                kill -KILL "$PPID"
+                remaining=2000
+                while [ ! -f "$root/go" ] && [ "$remaining" -gt 0 ]; do
+                    remaining=$((remaining - 1))
+                    sleep 0.01
+                done
+                [ -f "$root/go" ] || exit 1
+                printf '%s' "$request" | "$real" "$@" > "$root/response"
+                exit 0
+                ;;
+        esac
+        printf '%s' "$request" | "$real" "$@"
+        ;;
+    *) exec "$real" "$@" ;;
+esac
+"#,
+    );
+    let old = lab.through(&wrapper);
+    assert_eq!(old.code, -1, "{old:?}");
+    let request: Value =
+        serde_json::from_slice(&fs::read(lab.root.join("request")).unwrap()).unwrap();
+    let finished = lab.reconcile();
+    assert!(finished["stopped"].is_string(), "{finished}");
+    assert_eq!(lab.main_commit(), request["commit"]);
+    assert!(lab.hold(&a) && lab.compiled(&lab.main_commit()));
+    fs::write(lab.root.join("go"), []).unwrap();
+    lab.wait("late advance returns without a second stop", || {
+        fs::read(lab.root.join("response"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|response| response["advanced"] == false)
+    });
+    assert_eq!(lab.count("Aigit-Park"), 1);
+    lab.repair(&a);
+    lab.reconcile();
+    assert_eq!(lab.count("Aigit-Unpark"), 1);
 }
 
 #[test]

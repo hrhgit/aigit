@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::state::Store;
+
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Check {
     pub block: String,
@@ -68,7 +70,7 @@ impl Facts {
             .iter()
             .flat_map(|block| &block.items)
             .filter(|item| {
-                item.kind == "test"
+                matches!(item.kind.as_str(), "test" | "block")
                     && item.state == "failing"
                     && item.culprit.as_deref() == Some(commit)
             })
@@ -118,32 +120,71 @@ fn by_block(checks: &[Check]) -> BTreeMap<&str, Vec<&str>> {
     blocks
 }
 
-pub fn still_broken(git: &Git, main: &str, checks: &[Check]) -> Result<bool> {
-    for (block, keys) in by_block(checks) {
-        let result = judge(git, main, block, &keys)?;
-        if result.complete
-            && keys
-                .iter()
-                .all(|key| result.verdicts.get(*key) == Some(&Verdict::Bad))
-        {
-            continue;
-        }
-        return Ok(false);
-    }
-    Ok(true)
+pub struct Probes<'a> {
+    pub git: &'a Git,
+    pub leases: Option<&'a Store>,
 }
 
-pub fn rejects(git: &Git, candidate: &str, checks: &[Check]) -> Result<Option<Value>> {
-    for (block, keys) in by_block(checks) {
-        let result = judge(git, candidate, block, &keys)?;
-        if !result.complete
-            || !result.new.is_empty()
-            || !keys
-                .iter()
-                .all(|key| result.verdicts.get(*key) == Some(&Verdict::Good))
-        {
-            return Ok(Some(json!({"block":block, "judge":result})));
+impl Probes<'_> {
+    fn judge(&self, commit: &str, block: &str, keys: &[&str]) -> Result<Judge> {
+        let run = || judge(self.git, commit, block, keys);
+        match self.leases {
+            Some(store) => crate::work::while_judging(store, run),
+            None => run(),
         }
     }
-    Ok(None)
+
+    pub fn still_broken(&self, main: &str, checks: &[Check]) -> Result<bool> {
+        for (block, keys) in by_block(checks) {
+            let result = self.judge(main, block, &keys)?;
+            if !result.complete
+                || !keys
+                    .iter()
+                    .all(|key| result.verdicts.get(*key) == Some(&Verdict::Bad))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn rejects(&self, candidate: &str, checks: &[Check]) -> Result<Option<Value>> {
+        for (block, keys) in by_block(checks) {
+            let result = self.judge(candidate, block, &keys)?;
+            if !result.complete
+                || !result.new.is_empty()
+                || !keys
+                    .iter()
+                    .all(|key| result.verdicts.get(*key) == Some(&Verdict::Good))
+            {
+                return Ok(Some(json!({"block":block, "judge":result})));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn needs_hold(&self, candidate: &str, checks: &[Check]) -> Result<bool> {
+        for (block, keys) in by_block(checks) {
+            let result = self.judge(candidate, block, &keys)?;
+            if !result.complete {
+                return aigit_plugin_kit::err(
+                    "judge_incomplete",
+                    format!("{block} 没能编译核对工作目录版本"),
+                );
+            }
+            if !result.new.is_empty() || result.verdicts.values().any(|v| *v == Verdict::Bad) {
+                return Ok(true);
+            }
+            if !keys
+                .iter()
+                .all(|key| result.verdicts.get(*key) == Some(&Verdict::Good))
+            {
+                return aigit_plugin_kit::err(
+                    "judge_unknown",
+                    format!("{block} 无法确定该版本能否使用停下后的主干"),
+                );
+            }
+        }
+        Ok(false)
+    }
 }

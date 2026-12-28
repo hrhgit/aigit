@@ -269,8 +269,9 @@ pub(crate) fn commit_round(
     main_commit: &str,
     gone_cutoff: i64,
 ) -> Result<()> {
+    let subscribers = crate::changed::subscribers(repo)?;
     let tx = db.immediate_tx()?;
-    let watch = crate::changed::Watch::start(repo, &tx)?;
+    let watch = crate::changed::Watch::start(subscribers, &tx)?;
     let enqueue_gone_clear = |targets: Vec<GoneTarget>| -> Result<()> {
         for t in targets {
             deliver::upsert_pending_tell_tx(

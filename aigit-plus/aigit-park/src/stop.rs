@@ -1,10 +1,9 @@
-use crate::checks::{self, Check, Facts};
+use crate::checks::{Check, Facts, Probes};
 use crate::history::{self, History, Landing};
 use crate::state::{Journal, Problem, Store};
 use crate::{Advance, advance, trees, work};
 use aigit_plugin_kit::Result;
 use aigit_plugin_kit::center::Client;
-use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 
 pub struct Plan {
@@ -41,7 +40,13 @@ fn decline(reason: &str, message: &str, data: Value) -> Result<Decision> {
     Ok(Decision::Declined(Problem::new(reason, message, data)))
 }
 
-pub fn plan(git: &Git, client: &Client, facts: &Facts, history: &History) -> Result<Decision> {
+pub fn plan(
+    probes: &Probes<'_>,
+    client: &Client,
+    facts: &Facts,
+    history: &History,
+) -> Result<Decision> {
+    let git = probes.git;
     let mut origins = facts.compile_origins();
     origins.retain(|origin, _| {
         !history
@@ -108,7 +113,7 @@ pub fn plan(git: &Git, client: &Client, facts: &Facts, history: &History) -> Res
         };
         return decline(reason, text, json!(blocked.oid));
     }
-    match checks::still_broken(git, &facts.main, &checks) {
+    match probes.still_broken(&facts.main, &checks) {
         Ok(true) => {}
         Ok(false) => {
             return decline(
@@ -125,7 +130,10 @@ pub fn plan(git: &Git, client: &Client, facts: &Facts, history: &History) -> Res
     for landing in landings.iter().rev() {
         let merged = trees::transfer(git, &landing.oid, &current, &landing.parent, true)?;
         if !merged.conflicts.is_empty() {
-            return decline("conflict", "去掉落地时遇到冲突", json!(merged.conflicts));
+            return Ok(Decision::Declined(Problem::conflict(
+                "去掉落地时遇到冲突",
+                &merged.conflicts,
+            )));
         }
         tree = merged.tree;
         current = trees::commit(git, &facts.main, &tree, "aigit-park: 计算停下内容")?;
@@ -141,41 +149,48 @@ pub fn plan(git: &Git, client: &Client, facts: &Facts, history: &History) -> Res
         ));
     }
     let candidate = trees::commit(git, &facts.main, &tree, &message)?;
-    match checks::rejects(git, &candidate, &checks) {
+    match probes.rejects(&candidate, &checks) {
         Ok(None) => Ok(Decision::Ready(Plan {
             id,
             landings,
             checks,
             candidate,
         })),
-        Ok(Some(judge)) => decline("judge", "停下以后编译仍没有通过判定", judge),
+        Ok(Some(judge)) => Ok(Decision::Declined(Problem::judge(
+            "停下以后编译仍没有通过判定",
+            judge,
+        ))),
         Err(err) => Ok(Decision::Declined(Problem::from_error(err))),
     }
 }
 
 pub fn apply(
-    git: &Git,
+    probes: &Probes<'_>,
     client: &Client,
     store: &Store,
     main: &str,
     plan: &Plan,
 ) -> Result<Advance> {
+    let git = probes.git;
     if git.main_commit()?.as_deref() != Some(main) {
         return Ok(Advance::Moved);
     }
     let id = &plan.id;
     let name = format!("{id}.json");
-    let mut journal = Journal {
-        stop: Some(plan.candidate.clone()),
-        ..Journal::default()
-    };
+    let mut journal = Journal::default();
     work::authors(client, &plan.landings, &mut journal)?;
     let versions = work::versions(client)?;
     work::touched(git, &versions, &mut journal)?;
     let result = (|| {
         work::occupy(store, id, &mut journal)?;
         let before = journal.dirs.len();
-        work::dependents(git, &plan.candidate, &plan.checks, &versions, &mut journal)?;
+        work::dependents(
+            probes,
+            &plan.candidate,
+            &plan.checks,
+            &versions,
+            &mut journal,
+        )?;
         if journal.dirs.len() != before {
             work::occupy(store, id, &mut journal)?;
         }
@@ -187,6 +202,7 @@ pub fn apply(
             &mut journal,
             None,
         );
+        journal.stop = Some(plan.candidate.clone());
         store.save(&name, &journal)?;
         advance(git, client, &plan.candidate)
     })();

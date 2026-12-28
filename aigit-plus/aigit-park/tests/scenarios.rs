@@ -10,6 +10,7 @@ fn whole_landings_are_parked_and_restored_with_the_fix_and_the_draft() {
     let b = lab.connect("b");
     let c = lab.connect("c");
     let first = lab.land(&a, &[("api.txt", BAD), ("a-extra.txt", "from A\n")]);
+    lab.aigit(&a, &["hold", "author-still-on-own-landing", "--for", "900"]);
     let second = lab.land(&b, &[("api.txt", AFTER_B), ("b-extra.txt", "from B\n")]);
     lab.write(&b, "draft.txt", "unfinished B\n");
     let a_before = lab.read(&a, "api.txt");
@@ -26,13 +27,16 @@ fn whole_landings_are_parked_and_restored_with_the_fix_and_the_draft() {
         json!([first, second]),
         "{state}"
     );
+    assert!(lab.compiled(&lab.main_commit()));
     assert_eq!(lab.read(&a, "api.txt"), a_before);
+    assert_eq!(a_before, BAD);
     assert_eq!(lab.read(&b, "api.txt"), b_before);
     assert_eq!(lab.read(&c, "api.txt"), OLD);
     assert!(a.join("a-extra.txt").is_file() && b.join("b-extra.txt").is_file());
     assert!(!c.join("a-extra.txt").exists() && !c.join("b-extra.txt").exists());
     assert!(lab.hold(&a) && lab.hold(&b));
     assert!(!lab.hold(&c));
+    lab.aigit(&a, &["hold", "--release", "author-still-on-own-landing"]);
     let tells = lab.tells();
     assert!(
         tells
@@ -51,6 +55,7 @@ fn whole_landings_are_parked_and_restored_with_the_fix_and_the_draft() {
         lab.count("Aigit-Unpark") == 1
     });
     lab.settle();
+    assert!(lab.compiled(&lab.main_commit()));
     assert_eq!(lab.status()["parks"], json!([]));
     assert!(!lab.hold(&a) && !lab.hold(&b));
     for dir in [&a, &b, &c] {
@@ -109,19 +114,23 @@ echo '<testsuite><testcase classname="api" name="secondary"/></testsuite>' > rep
     lab.land(&a, &[("api.txt", BAD)]);
     lab.land(&c, &[("progress.txt", "requires new\n")]);
     lab.fast();
-    lab.enable();
-    let parked = lab.reconcile();
-    assert!(parked["stopped"].is_string(), "{parked}");
+    let initial_notices = lab
+        .tells()
+        .lines()
+        .filter(|line| line.contains("--todo"))
+        .count();
+    lab.aigit(&lab.repo, &["test", "install"]);
+    lab.install();
+    lab.wait("compile error is parked", || lab.count("Aigit-Park") == 1);
     let main = lab.main_commit();
-    let before = lab.tells();
-    let tested = lab.aigit_raw(&lab.repo, &["test", "run"], &[], None);
-    assert_eq!(tested.code, 1, "{tested:?}");
-    lab.reconcile();
-    let state = lab.status();
-    assert_eq!(
-        state["parks"][0]["tests"][0]["name"], "api::secondary",
-        "{state}"
+    lab.wait(
+        "suite runs on main advanced by park and its failure is listed",
+        || {
+            let state = lab.status();
+            state["parks"][0]["tests"][0]["name"] == "api::secondary"
+        },
     );
+    lab.settle();
     assert_eq!(lab.main_commit(), main);
     assert_eq!(lab.count("Aigit-Park"), 1);
     assert_eq!(
@@ -129,10 +138,7 @@ echo '<testsuite><testcase classname="api" name="secondary"/></testsuite>' > rep
             .lines()
             .filter(|line| line.contains("--todo"))
             .count(),
-        before
-            .lines()
-            .filter(|line| line.contains("--todo"))
-            .count()
+        initial_notices + 1
     );
 }
 
@@ -184,6 +190,75 @@ fn published_dependency_is_held_even_without_a_shared_path() {
     assert_eq!(lab.read(&d, "api.txt"), before);
     assert_eq!(lab.read(&d, "pending.txt"), "call=new\n");
     assert_eq!(lab.on_main("api.txt"), OLD.trim_end());
+}
+
+#[test]
+fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
+    let lab = Lab::new("lost-state");
+    let a = lab.connect("a");
+    let d = lab.connect("d");
+    lab.land(&a, &[("api.txt", BAD)]);
+    lab.write(&d, "pending.txt", "call=new\n");
+    lab.aigit(&d, &["publish"]);
+    lab.install();
+    lab.fast();
+    lab.wait("park commit", || lab.count("Aigit-Park") == 1);
+    lab.settle();
+    let main = lab.main_commit();
+    let id = lab.id();
+    let store = lab.data_dir().join("park");
+    let record = store.join(format!("{id}.json"));
+    fs::remove_file(&record).unwrap();
+    if store.join("history.json").is_file() {
+        fs::remove_file(store.join("history.json")).unwrap();
+    }
+    lab.aigit(&lab.repo, &["daemon", "run", "--once"]);
+    lab.wait("journal rebuilt through daemon", || record.is_file());
+    lab.settle();
+    assert_eq!(lab.id(), id);
+    assert!(lab.hold(&a) && lab.hold(&d));
+    let journal: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(journal["dirs"].as_array().unwrap().len(), 2);
+
+    assert_eq!(lab.park(&["drop", &id])["dropped"], id);
+    lab.settle();
+    assert_eq!(lab.status()["parks"], json!([]));
+    assert!(!lab.hold(&a) && !lab.hold(&d));
+    assert_eq!(lab.main_commit(), main);
+    assert!(
+        lab.tells()
+            .lines()
+            .any(|line| line.contains("park:") && line.contains("--clear"))
+    );
+    assert_eq!(lab.park(&["uninstall"])["installed"], false);
+    assert!(
+        lab.git_try(&lab.repo, &["config", "--get", "aigit-test.changed.park"])
+            .code
+            != 0
+    );
+}
+
+#[test]
+fn markdown_collision_keeps_current_document_and_does_not_extend_the_set() {
+    let lab = Lab::new("markdown");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    let first = lab.land(&a, &[("api.txt", BAD), ("manual.md", "A wrote this\n")]);
+    lab.land(
+        &b,
+        &[
+            ("manual.md", "B rewrote it\n"),
+            ("progress.txt", "B keeps going\n"),
+        ],
+    );
+    lab.fast();
+    lab.enable();
+    let stopped = lab.reconcile();
+    assert_eq!(stopped["parked"], json!([first]), "{stopped}");
+    assert_eq!(lab.on_main("api.txt"), OLD.trim_end());
+    assert_eq!(lab.on_main("manual.md"), "B rewrote it");
+    assert_eq!(lab.on_main("progress.txt"), "B keeps going");
+    assert!(!lab.hold(&b));
 }
 
 #[test]

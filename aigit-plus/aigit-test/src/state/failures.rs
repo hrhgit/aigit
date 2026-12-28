@@ -175,8 +175,9 @@ impl StateDb {
         block_key: &str,
         rows: &[FailureRow],
     ) -> Result<()> {
+        let subscribers = crate::changed::subscribers(repo)?;
         let tx = self.immediate_tx()?;
-        let watch = crate::changed::Watch::start(repo, &tx)?;
+        let watch = crate::changed::Watch::start(subscribers, &tx)?;
         replace_source_failures_tx(&tx, source, block_key, rows)?;
         let plugins = watch.finish(&tx)?;
         tx.commit()?;
