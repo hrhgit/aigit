@@ -22,6 +22,8 @@ aigit card install / uninstall / status
 
 都有 `--json`。只有 `--goal` 和 `--result` 必填。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--bound` 写做的时候不能越过的，比如“不推送”“不改内核”，一条写一个。`--after` 是要等的卡，`--follows` 是接着哪张卡做。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
 
+新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
+
 写了 `--to` 就是派给别的 agent 做，见[派出去的卡](#派出去的卡)。
 
 ## 存什么
