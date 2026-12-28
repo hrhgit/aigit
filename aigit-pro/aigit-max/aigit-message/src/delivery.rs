@@ -66,7 +66,7 @@ pub fn deliver(
     }
     let saved = receipts(git)?;
     let filter = agent_filter.map(split_address);
-    let dispatch_enabled = git.config_local("aigit-card.ready.dispatch")?.as_deref() == Some("v1");
+    let dispatch_enabled = aigit_plugin_kit::resume::dispatch_enabled(git)?;
     let mut live = None;
     let mut history = None;
     let mut results = Vec::new();
@@ -86,11 +86,7 @@ pub fn deliver(
             && filter.is_none_or(|(host, id)| host == agent && id.is_none_or(|id| id == session))
         {
             let address = format!("{agent}/{session}");
-            let response = aigit_plugin_kit::center::command_json(start, &[
-                "card", "follow-up", "--agent", &address, "--key", &message.id,
-                "--text", &format_message(message), "--json",
-            ])?;
-            if let Some(card) = response["card"].as_str() {
+            if let Some(card) = aigit_plugin_kit::resume::follow_up(start, &address, &message.id, &format_message(message))? {
                 let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
                 record(git, &message.id, agent, &attempt, false)?;
                 attempts.push(attempt);
@@ -121,6 +117,15 @@ pub fn deliver(
                         .iter()
                         .any(|a| a["agent"] == *agent && a["session"] == *session)
                 {
+                    continue;
+                }
+                if directed && dispatch_enabled && message.to_agent.is_none()
+                    && let Some(card) = aigit_plugin_kit::resume::follow_up(
+                        start, &format!("{agent}/{session}"), &message.id, &format_message(message))?
+                {
+                    let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
+                    record(git, &message.id, agent, &attempt, false)?;
+                    attempts.push(attempt);
                     continue;
                 }
                 attempts.push(dispatch(git, start, message, recipient, delivery)?);

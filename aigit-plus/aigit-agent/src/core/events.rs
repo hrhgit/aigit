@@ -483,8 +483,12 @@ pub(super) fn resume(cwd: &Path) -> i32 {
             let Ok(state::ReadResult::Ok(st)) = entry.result else {
                 return None;
             };
-            needs_wake(&st)
-                .then_some(st.dir)
+            if st.session.ended.is_some() && st.inbox.notes.iter().any(|n| n.is_active_todo(&st.repo))
+                && let Err(e) = wake::follow_up(&st)
+            {
+                eprintln!("aigit-agent: {e}");
+            }
+            needs_wake(&st).then_some(st.dir)
         })
         .collect();
     wake_all(&data, &dirs);

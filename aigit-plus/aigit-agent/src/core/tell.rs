@@ -412,7 +412,13 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     }
     // Told as done: on the disk first, before releasing the lock for wake I/O.
     locked.save(true).map_err(state_error)?;
-    if should_wake {
+    if waiting && todo && locked.state.session.ended.is_some() {
+        let state = locked.state.clone();
+        drop(locked);
+        if let Err(e) = wake::follow_up(&state) {
+            eprintln!("aigit-agent: {e}");
+        }
+    } else if should_wake {
         match wake::wake(&place.data(), locked) {
             Ok(relocked) => {
                 waiting = relocked

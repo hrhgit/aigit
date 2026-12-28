@@ -126,7 +126,7 @@ impl<'a> hook::Call<'a> {
 /// What a note says as handed out: its text, files, recipient, premise and
 /// creation time.
 /// Shared by external receipts ([`Pending`]) and wake leases (`delivery::wake::PickedNote`).
-pub(super) fn fingerprint(note: &Note) -> u64 {
+pub(in crate::core) fn fingerprint(note: &Note) -> u64 {
     let mut h = Fnv1a64::new();
     h.update(note.text.as_bytes())
         .update(&[u8::from(note.todo), u8::from(note.once)]);
