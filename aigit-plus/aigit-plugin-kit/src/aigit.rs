@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 pub mod identity;
 mod session;
-pub use session::{SessionDelivery, SessionOutcome, SessionReport};
+pub use session::{SessionDelivery, SessionOutcome, SessionReport, SessionRoute};
 
 pub use crate::plugin_path::{
     PLUGIN_PATH_KEY, PluginLocator, find_plugin, find_plugin_in_dirs, parse_plugin_paths,

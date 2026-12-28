@@ -159,6 +159,7 @@ fn metadata(host: &dyn Host) -> Value {
     }
     if host.can_read_recent() {
         metadata["session_recent"] = json!(true);
+        metadata["session_recent_window"] = json!(true);
     }
     add_steer_capability(host, &mut metadata);
     metadata
@@ -182,7 +183,7 @@ fn recent(host: &dyn Host) -> Result<i32, String> {
         if marker.trim().is_empty() || marker.contains(['\n', '\r']) {
             return Err("会话标记需要是一行非空文本".into());
         }
-        let found = host.recent_marker(&frame.session, &marker);
+        let found = host.recent_marker(&frame.session, &marker, frame.window);
         return answer(host, "marker_match", found.map(|found| json!(found)));
     }
     let said = host.recent(&frame.session, frame.last);

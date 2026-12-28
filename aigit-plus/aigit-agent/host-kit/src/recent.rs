@@ -2,6 +2,7 @@
 //! keeps one JSON record per line; an adapter only says what a record means.
 
 use crate::launch::LaunchError;
+use aigit_plugin_kit::aigit::SessionRoute;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -36,6 +37,20 @@ pub struct RecentFrame {
     pub last: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<MarkerWindow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct MarkerWindow {
+    pub after: i64,
+    pub route: Option<SessionRoute>,
+}
+
+impl MarkerWindow {
+    pub fn covers(self, at: Option<i64>) -> bool {
+        at.is_some_and(|at| at > self.after)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -47,26 +62,26 @@ pub enum MarkerMatch {
 }
 
 /// Scan the original records, without the limits applied to display text.
-/// A malformed record makes absence inconclusive, even if it is the last line.
+/// Absence requires a complete read and a record beyond the requested boundary.
 pub fn find_marker(
     input: impl Read,
     marker: &str,
-    covers_delivery: bool,
     contains: impl Fn(&Value, &str) -> bool,
+    covers_window: impl Fn(&Value) -> bool,
 ) -> Result<MarkerMatch, LaunchError> {
-    let mut complete = covers_delivery;
-    let mut read_record = false;
+    let mut complete = true;
+    let mut covered = false;
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
     while input.read_until(b'\n', &mut line).map_err(unreadable)? != 0 {
         match serde_json::from_slice(&line) {
             Ok(record) if contains(&record, marker) => return Ok(MarkerMatch::Found),
-            Ok(_) => read_record = true,
+            Ok(record) => covered |= covers_window(&record),
             Err(_) => complete = false,
         }
         line.clear();
     }
-    Ok(if complete && read_record {
+    Ok(if complete && covered {
         MarkerMatch::Missing
     } else {
         MarkerMatch::Unknown

@@ -422,6 +422,7 @@ pub trait Host {
         &self,
         _session: &str,
         _marker: &str,
+        _window: Option<crate::recent::MarkerWindow>,
     ) -> Result<crate::recent::MarkerMatch, crate::launch::LaunchError> {
         Ok(crate::recent::MarkerMatch::Unknown)
     }

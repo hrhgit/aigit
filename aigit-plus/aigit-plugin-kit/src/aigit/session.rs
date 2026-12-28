@@ -1,6 +1,6 @@
 //! Message a saved session using the capabilities in `aigit agent sessions`.
 //! Explicit `host steer` and `host queue` keep their single-operation semantics.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -21,9 +21,44 @@ pub enum SessionOutcome {
     Uncertain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRoute {
+    Steer,
+    Queue,
+    NextTool,
+    Tell,
+}
+
+impl SessionRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Queue => "queue",
+            Self::NextTool => "next_tool",
+            Self::Tell => "tell",
+        }
+    }
+}
+
+impl std::str::FromStr for SessionRoute {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "steer" => Ok(Self::Steer),
+            "queue" => Ok(Self::Queue),
+            "next_tool" => Ok(Self::NextTool),
+            "tell" => Ok(Self::Tell),
+            _ => Err(()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SessionReport {
     pub outcome: SessionOutcome,
+    pub route: SessionRoute,
     pub answer: Value,
     /// Why native steering could not be used before trying another route.
     pub steer_error: Option<String>,
@@ -96,7 +131,7 @@ impl SessionDelivery {
                         && answer["turn"]
                             .as_str()
                             .is_some_and(|turn| !turn.trim().is_empty());
-                    return report(answer, confirmed, SessionOutcome::Steered, None);
+                    return report(answer, confirmed, SessionRoute::Steer, None);
                 }
             }
         }
@@ -112,23 +147,27 @@ impl SessionDelivery {
                 );
             if !declined {
                 let accepted = answer["next_tool"] == true;
-                return report(answer, accepted, SessionOutcome::HookAccepted, steer_error);
+                return report(answer, accepted, SessionRoute::NextTool, steer_error);
             }
         }
         let answer = invoke("queue");
         let confirmed = answer["queued"] == true;
-        report(answer, confirmed, SessionOutcome::Queued, steer_error)
+        report(answer, confirmed, SessionRoute::Queue, steer_error)
     }
 }
 
 fn report(
     answer: Value,
     confirmed: bool,
-    success: SessionOutcome,
+    route: SessionRoute,
     steer_error: Option<String>,
 ) -> SessionReport {
     let outcome = match (answer["ok"].as_bool(), answer["error"].as_str()) {
-        (Some(true), _) if confirmed => success,
+        (Some(true), _) if confirmed => match route {
+            SessionRoute::Steer => SessionOutcome::Steered,
+            SessionRoute::NextTool | SessionRoute::Tell => SessionOutcome::HookAccepted,
+            SessionRoute::Queue => SessionOutcome::Queued,
+        },
         (Some(false), Some(code)) if !code.is_empty() && code != "uncertain" => {
             SessionOutcome::Failed
         }
@@ -136,6 +175,7 @@ fn report(
     };
     SessionReport {
         outcome,
+        route,
         answer,
         steer_error,
     }
