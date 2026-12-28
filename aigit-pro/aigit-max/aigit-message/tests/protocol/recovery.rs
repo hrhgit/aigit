@@ -45,6 +45,14 @@ case "$1 $2" in
             if [ -f crash ]; then kill -KILL "$PPID"; fi
             exit 71
         fi
+        if [ -f block ]; then
+            touch handing-off
+            for i in $(seq 1 250); do
+                if [ -f proceed ]; then break; fi
+                sleep 0.02
+            done
+            test -f proceed || exit 72
+        fi
         printf '%s\n' "${11}" >> transcript
         echo '{"ok":true,"confirmed":true}'
         ;;
@@ -197,6 +205,30 @@ fn interrupted_receiver_keeps_the_claim_and_can_confirm_it_after_restart() {
     let reply = host.refresh("b");
     assert_eq!(attempt(&reply)["outcome"]["status"], "delivered", "{reply}");
     assert_eq!(host.calls(), 1);
+}
+
+#[test]
+fn only_one_refresh_can_retry_a_missing_handoff() {
+    use std::time::{Duration, Instant};
+
+    let host = Host::new("concurrent-retry");
+    host.start();
+    host.live(Some(now() + 10), true, false);
+    host.write("block", "");
+    std::thread::scope(|threads| {
+        let retry = threads.spawn(|| host.refresh("b"));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !host.repo.repo.join("handing-off").exists() {
+            assert!(Instant::now() < deadline, "retry did not call tell");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let concurrent = host.refresh("b");
+        host.write("proceed", "");
+        assert_eq!(attempt(&concurrent)["outcome"]["status"], "uncertain");
+        let settled = retry.join().unwrap();
+        assert_eq!(attempt(&settled)["outcome"]["status"], "delivered", "{settled}");
+    });
+    assert_eq!(host.calls(), 2);
 }
 
 #[test]

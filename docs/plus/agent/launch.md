@@ -76,6 +76,8 @@ aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
 
 `who` 是 `user`、`agent` 或 `tool`。工具只给名字和参数的开头（300 字），别的每条最多 2000 字。工具的输出、思考过程和子 agent 的内容不给。
 
+`aigit agent recent <宿主ID> <会话ID> --find <标记> --json` 在原始记录中查找输入里单独成行的标记。`marker_match: "found"` 表示找到了。`--after <Unix 毫秒>` 要求核对投递之后的回合记录，可同时给 `--route <steer|queue|next_tool|tell>` 和 `--turn <回合号>`。`missing` 表示适配器有足够的记录确认该投递缺失，证据不足时返回 `unknown`。是否适合补发由调用方根据会话当前状态决定。
+
 ## 宿主适配协议
 
 `aigit-agent` 沿用[宿主适配器协议 v1](host-wire.md)的登记和随包查找规则选择适配器。支持本操作的适配器在 `metadata` 响应里加 `"session_launch":true`。未声明时 `aigit-agent` 报告该宿主不支持会话启动。
@@ -114,3 +116,5 @@ aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
 {"version":1,"id":"demo","session":"s1","last":10}
 {"version":1,"id":"demo","ok":true,"said":[{"at":1798465039,"who":"agent","text":"…"}]}
 ```
+
+查标记时请求带 `marker`，响应在 `marker_match` 中给结论。声明 `"session_recent_window":true` 的适配器也接收 `window`，其中 `after` 为必填的 Unix 毫秒，`route` 和 `turn` 为可选的投递方式和回合号。该窗口内有能覆盖原投递的回合记录时才报告 `missing`。旧适配器的 `found` 仍有效，其 `missing` 在带窗口的查询中按 `unknown` 处理。

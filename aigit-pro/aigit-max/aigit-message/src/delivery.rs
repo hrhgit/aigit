@@ -145,8 +145,8 @@ fn recover(start: &Path, message: &Message, saved: &mut Receipts, attempts: &mut
                 saved.record(&message.id, &agent, receipt)?;
             }
             Recovery::Retry(recipient) => {
-                // The retry goes through the addressed note slot in the live
-                // directory. It must not steer into a later turn.
+                // The addressed note waits for the next valid handoff, even
+                // if a new turn starts as the retry is submitted.
                 *receipt = dispatch(start, message, &recipient, None, false, saved)?;
             }
             Recovery::Wait => {}
@@ -281,7 +281,8 @@ fn tell_outcome(outcome: &TellOutcome, answer: &Value) -> Value {
         TellOutcome::DirRemote => json!({"status":"dir_remote"}),
         TellOutcome::DirUnknown => json!({"status":"dir_unknown"}),
         TellOutcome::Failed { .. }
-            if answer["ok"] != false || answer["error"] == "uncertain" =>
+            if answer["ok"] != false
+                || matches!(answer["error"].as_str(), Some("uncertain" | "state")) =>
         {
             json!({"status":"uncertain"})
         }

@@ -120,7 +120,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     文字模式显示版本和原因。这两项复用 `dirs --status` 批量现状过滤已解决的记录，
     查询不会补发请求。传输故障不进入 `held`。
   - 目录警报带 `dir`，插件只给 `text` 正文，`aigit status` 在本目录优先展示，其他目录警报收成一行，`--all` 展开；仓库级 `unsupported_format` 与 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
-  - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。
+  - 每目录 `idle` 输出空闲起始时间戳 `since`，`idle_confirmed` 表示宿主已确认该回合结束（`IdleState::Idle { since, confirmed }`）。
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
 - `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`
   （`Point::OnEvent`、`Point::Status`，对应 `aigit.onEvent` 和 `aigit.status`），经

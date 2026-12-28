@@ -194,7 +194,7 @@ PY
 
 - `{"outcome":"delivered","turn":"t1"}` 表示宿主已确认接收，`aigit-agent` 返回 `{"ok":true,"steered":true,"turn":"t1"}`。
 - `{"outcome":"failed","error":"no_active_turn","message":"..."}` 表示明确失败。回合不符用 `turn_changed`，适配器未声明能力时 `aigit-agent` 返回 `steer_unsupported`。
-- `{"outcome":"uncertain","message":"..."}` 表示投递后缺少可靠回执。上述失败和未确认均返回 `ok:false`、`error` 和 `message`，调用到此结束。
+- `{"outcome":"uncertain","message":"...","turn":"t1"}` 表示投递后缺少可靠回执。知道目标回合时可带 `turn`，供后续核对会话记录。失败和未确认均返回 `ok:false`、`error` 和 `message`，未确认时也会透传已有的 `turn`。
 
 ## 7. 前台启动与续开
 

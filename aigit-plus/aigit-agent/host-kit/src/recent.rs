@@ -179,7 +179,11 @@ pub fn seconds(value: &Value) -> Option<i64> {
 pub fn millis(value: &Value) -> Option<i64> {
     let fraction = value.as_str()?.strip_suffix('Z')?.get(19..)?;
     let mut out = seconds(value)? * 1000;
-    if let Some(fraction) = fraction.strip_prefix('.') {
+    if !fraction.is_empty() {
+        let fraction = fraction.strip_prefix('.')?;
+        if fraction.is_empty() || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
         for (digit, place) in fraction.chars().zip([100, 10, 1]) {
             out += i64::from(digit.to_digit(10)?) * place;
         }
