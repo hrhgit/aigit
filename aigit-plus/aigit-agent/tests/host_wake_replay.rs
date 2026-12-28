@@ -78,6 +78,7 @@ fn make_input(
 ) -> HookInput {
     HookInput {
         diagnostics: Vec::new(),
+        failed_cargo_packages: Vec::new(),
         version: CONTRACT_VERSION,
         event: HookEvent {
             host: host.into(),

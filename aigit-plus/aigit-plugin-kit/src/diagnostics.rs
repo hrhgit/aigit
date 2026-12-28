@@ -4,7 +4,7 @@ pub mod review;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::path::Path;
 
@@ -26,6 +26,9 @@ pub struct Diagnostic {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CargoOutput {
     pub diagnostics: Option<Vec<Diagnostic>>,
+    /// All error-producing Cargo package IDs, local to this invocation. A
+    /// package can be known even when rustc gave the error no code or span.
+    pub failed_packages: Vec<String>,
     pub built_targets: Vec<String>,
 }
 
@@ -101,47 +104,65 @@ fn record_artifact(artifacts: &mut BTreeMap<String, TargetArtifacts>, item: &Val
 /// other target kinds need only one artifact.
 pub fn cargo_output(input: impl BufRead) -> CargoOutput {
     let mut errors = Vec::new();
-    let mut complete = false;
+    let mut packages = BTreeSet::new();
+    let mut finished = None;
+    let mut valid_output = true;
     let mut valid_errors = true;
+    let mut valid_packages = true;
     let mut artifacts: BTreeMap<String, TargetArtifacts> = BTreeMap::new();
 
     for line in input.lines() {
         let Ok(line) = line else {
-            valid_errors = false;
+            valid_output = false;
             break;
         };
         if !line.trim_start().starts_with('{') {
             continue;
         }
         let Ok(item) = serde_json::from_str::<Value>(&line) else {
-            valid_errors = false;
+            valid_output = false;
             continue;
         };
         if item["reason"] == "compiler-artifact" {
             record_artifact(&mut artifacts, &item);
         }
-        if valid_errors {
-            if complete {
-                valid_errors = false;
-            } else {
-                complete = item["reason"] == "build-finished" && item["success"] == false;
-                if item["reason"] == "compiler-message" && item["message"]["level"] == "error" {
-                    match primary(&item) {
-                        Some(diag) => errors.push(diag),
-                        None => valid_errors = false,
-                    }
+        if !valid_output || finished.is_some() {
+            valid_output = false;
+            continue;
+        }
+        if item["reason"] == "build-finished" {
+            finished = item["success"].as_bool();
+            valid_output = finished.is_some();
+        }
+        if item["reason"] == "compiler-message" && item["message"]["level"] == "error" {
+            if valid_errors {
+                match primary(&item) {
+                    Some(diag) => errors.push(diag),
+                    None => valid_errors = false,
                 }
+            }
+            if let Some(id) = item["package_id"].as_str().filter(|s| !s.is_empty()) {
+                packages.insert(id.to_owned());
+            } else {
+                valid_packages = false;
             }
         }
     }
     errors.sort();
-    let diagnostics = (valid_errors && complete && !errors.is_empty()).then_some(errors);
+    let failed = valid_output && finished == Some(false);
+    let diagnostics = (failed && valid_errors && !errors.is_empty()).then_some(errors);
+    let failed_packages = if failed && valid_packages {
+        packages.into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let built_targets = artifacts
         .into_iter()
         .filter_map(|(name, state)| state.is_built().then_some(name))
         .collect();
     CargoOutput {
         diagnostics,
+        failed_packages,
         built_targets,
     }
 }

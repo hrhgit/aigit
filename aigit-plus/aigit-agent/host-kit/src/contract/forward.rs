@@ -82,4 +82,6 @@ pub struct HookInput {
     pub wake_witness: WakeWitness,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_cargo_packages: Vec<String>,
 }

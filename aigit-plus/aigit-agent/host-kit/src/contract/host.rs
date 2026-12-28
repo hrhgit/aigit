@@ -298,15 +298,17 @@ pub trait Host {
                 .tool
                 .as_ref()
                 .is_some_and(|tool| self.needs_foreground_hold(tool));
+        let compiler = event
+            .tool
+            .as_ref()
+            .filter(|t| t.ok == Some(false) && t.command.is_some())
+            .and_then(|_| self.compiler_output(event))
+            .map(|text| aigit_plugin_kit::diagnostics::cargo_output(text.as_bytes()))
+            .unwrap_or_default();
         HookInput {
             version: CONTRACT_VERSION,
-            diagnostics: event
-                .tool
-                .as_ref()
-                .filter(|t| t.ok == Some(false) && t.command.is_some())
-                .and_then(|_| self.compiler_output(event))
-                .and_then(|text| aigit_plugin_kit::diagnostics::cargo_errors(text.as_bytes()))
-                .unwrap_or_default(),
+            diagnostics: compiler.diagnostics.unwrap_or_default(),
+            failed_cargo_packages: compiler.failed_packages,
             event: clean,
             session_source: self.session_source(event),
             replies: self.reply_capabilities(event),

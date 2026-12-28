@@ -27,6 +27,7 @@ mod claude_e2e;
 mod claude_wake;
 #[cfg(unix)]
 mod claude_wsl;
+mod compiler_hint;
 mod codex_e2e;
 mod codex_events;
 mod codex_reply;
