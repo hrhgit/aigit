@@ -279,6 +279,50 @@ fn run_units(
     Ok(round)
 }
 
+/// Check the block's configured fast compile command on `base.main` before
+/// running the full suite command. Returns `Ok(Some(eval))` when compilation
+/// failed, timed out, or did not run so the caller skips the full suite.
+pub(crate) fn precheck_fast_compile(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    commit: &str,
+) -> Result<Option<EvalResult>> {
+    if !ctx.config.has_fast_command(&unit.key) {
+        return Ok(None);
+    }
+    let Some(obs) = crate::fast::observe_commit(ctx.repo, &unit.key, commit)? else {
+        return Ok(None);
+    };
+    if obs.check.passed && !obs.not_run && !obs.timed_out {
+        return Ok(None);
+    }
+    let outcome = obs.into_run_outcome();
+    if let Some(attempt) = &outcome.attempt {
+        let src_dir = ctx
+            .repo
+            .state_dir
+            .join("fast")
+            .join("attempts")
+            .join(&attempt.id);
+        let dst_dir = ctx.repo.state_dir.join("attempts").join(&attempt.id);
+        if src_dir.is_dir() && !dst_dir.exists() {
+            std::fs::create_dir_all(&dst_dir)?;
+            for name in ["output.log", "record.json"] {
+                let src = src_dir.join(name);
+                if src.is_file() {
+                    std::fs::copy(&src, dst_dir.join(name))?;
+                }
+            }
+        }
+        ctx.attempts.push(attempt.clone());
+    }
+    Ok(Some(EvalResult {
+        outcome,
+        cached: false,
+        reads: ReadsOutcome::Unavailable,
+    }))
+}
+
 /// Evaluate one unit and stage its record, reads, report and delivery.
 pub(crate) fn eval_unit(
     ctx: &mut EvalCtx<'_>,
@@ -288,6 +332,9 @@ pub(crate) fn eval_unit(
     round: &mut RoundPlan,
 ) -> Result<()> {
     let is_recheck = ev.rechecks.contains(&unit.key);
+    if let Some(fast_eval) = precheck_fast_compile(ctx, unit, &base.main)? {
+        return settle_eval(ctx, ev, base, unit, fast_eval, is_recheck, round);
+    }
     let eval = ctx.eval_checked(unit, &base.main, "testing", true, is_recheck)?;
     settle_eval(ctx, ev, base, unit, eval, is_recheck, round)
 }

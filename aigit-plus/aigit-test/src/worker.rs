@@ -86,7 +86,7 @@ pub(crate) fn fast_round<T>(
     if repo.main_commit()?.as_deref() != Some(&main)
         || aigit_plugin_kit::diagnostics::definition(&repo.common_dir)? != fingerprint
     {
-        crate::fast::wake(repo, &Config::load(repo)?, false)?;
+        crate::fast::wake(repo, &Config::load(repo)?, true)?;
     }
     result
 }

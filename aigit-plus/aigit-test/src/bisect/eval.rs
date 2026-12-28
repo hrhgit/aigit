@@ -309,7 +309,7 @@ impl<'a> EvalCtx<'a> {
         let blocks = [unit.key.as_str()];
         let run_env = RunEnv {
             command: Some(command),
-            invocation: (!fast || self.review_retry).then_some(Invocation {
+            invocation: Some(Invocation {
                 sequence: self.sequence,
                 main: &main,
                 phase,

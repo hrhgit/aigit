@@ -81,9 +81,12 @@ pub fn execute_command(
         env.command
             .filter(|command| command.starts_with("cargo "))
             .map(|command| {
-                Box::new(aigit_plugin_kit::diagnostics::build::system(
-                    test_dir, env.vars, command,
-                ))
+                Box::new(match &attempt {
+                    Some(record) => record.system.clone(),
+                    None => {
+                        aigit_plugin_kit::diagnostics::build::system(test_dir, env.vars, command)
+                    }
+                })
             })
     } else {
         None

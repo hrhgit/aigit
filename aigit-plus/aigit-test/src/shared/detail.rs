@@ -64,16 +64,25 @@ impl Item {
     }
 
     pub(crate) fn evaluated(config: &Config, unit: &TestUnit, eval: &EvalResult) -> Self {
-        let attempt = eval
-            .outcome
-            .attempt
-            .as_ref()
-            .expect("main commands record their attempt");
         let mut item = Self::new(config, unit, false);
-        item.state = attempt.state.clone();
-        item.complete = attempt.complete;
         item.cached = eval.cached;
-        item.attempt = Some(attempt.id.clone());
+        if let Some(attempt) = eval.outcome.attempt.as_ref() {
+            item.state = attempt.state.clone();
+            item.complete = attempt.complete;
+            item.attempt = Some(attempt.id.clone());
+        } else {
+            let state = if eval.outcome.not_run {
+                "not_run"
+            } else if eval.outcome.timed_out {
+                "timeout"
+            } else if eval.outcome.passed {
+                "pass"
+            } else {
+                "fail"
+            };
+            item.state = state.into();
+            item.complete = matches!(state, "pass" | "fail");
+        }
         item
     }
 
