@@ -39,6 +39,13 @@ struct CargoPackage {
     id: String,
     manifest_path: PathBuf,
     source: Option<String>,
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    src_path: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +76,7 @@ struct Package {
 pub(super) struct Graph {
     inputs: String,
     packages: BTreeMap<String, Package>,
+    build_scripts: BTreeSet<PathBuf>,
 }
 
 impl Graph {
@@ -106,10 +114,11 @@ impl Graph {
                 _ => None,
             })
             .collect();
-        for path in changed {
-            let dir = Path::new(path)
-                .ancestors()
-                .find(|dir| package_dirs.contains(dir))?;
+        for path in changed.iter().map(Path::new) {
+            if self.build_scripts.contains(path) {
+                return Some(false);
+            }
+            let dir = path.ancestors().find(|dir| package_dirs.contains(dir))?;
             if affected.contains(dir) {
                 return Some(false);
             }
@@ -126,17 +135,19 @@ pub(super) fn load(place: &Place, base: &str) -> Option<Graph> {
         return None;
     }
     let files = String::from_utf8(out.stdout).ok()?;
-    let mut tracked = BTreeSet::new();
+    let mut inputs_in_tree = BTreeSet::new();
     for record in files.split_terminator('\0') {
         let (object, path) = record.split_once('\t')?;
-        if build_input(Path::new(path)) {
-            if !object.starts_with("100644 blob ") && !object.starts_with("100755 blob ") {
+        let path = Path::new(path);
+        let regular = object.starts_with("100644 blob ") || object.starts_with("100755 blob ");
+        if build_input(path) {
+            if !regular {
                 return None;
             }
-            tracked.insert(Path::new(path));
+            inputs_in_tree.insert(path);
         }
     }
-    let inputs = fingerprint(place, &tracked)?;
+    let inputs = fingerprint(place, &inputs_in_tree)?;
     let cache = place.gitdir.join("aigit-agent-cargo-graph.json");
     if let Ok(bytes) = fs::read(&cache)
         && let Ok(graph) = serde_json::from_slice::<Graph>(&bytes)
@@ -156,25 +167,43 @@ pub(super) fn load(place: &Place, base: &str) -> Option<Graph> {
         .current_dir(&place.cwd)
         .output()
         .ok()?;
-    if !out.status.success() || fingerprint(place, &tracked)? != inputs {
+    if !out.status.success() || fingerprint(place, &inputs_in_tree)? != inputs {
         return None;
     }
     let metadata: Metadata = serde_json::from_slice(&out.stdout).ok()?;
     let workspace = metadata.workspace_root.strip_prefix(&place.root).ok()?;
     // An ignored lockfile or manifest could change resolution without showing
     // up in the version being compared with main.
-    if !tracked.contains(workspace.join("Cargo.lock").as_path()) {
+    if !inputs_in_tree.contains(workspace.join("Cargo.lock").as_path()) {
         return None;
     }
+    let tracked: BTreeSet<_> = files.split_terminator('\0').filter_map(|record| {
+        let (object, path) = record.split_once('\t')?;
+        (object.starts_with("100644 blob ") || object.starts_with("100755 blob ")).then_some(Path::new(path))
+    }).collect();
     let mut sources = BTreeMap::new();
+    let mut build_scripts = BTreeSet::new();
     for package in metadata.packages {
-        let source = if package.source.is_some() {
-            Source::Remote
-        } else if let Ok(manifest) = package.manifest_path.strip_prefix(&place.root) {
-            if !tracked.contains(manifest) {
+        let source = if let Ok(manifest) = package.manifest_path.strip_prefix(&place.root) {
+            if !inputs_in_tree.contains(manifest) {
                 return None;
             }
-            Source::InRepo(manifest.parent()?.to_path_buf())
+            let dir = manifest.parent()?;
+            for target in package.targets {
+                let source = git::normalize_repo_path(target.src_path);
+                let path = source.strip_prefix(&place.root).ok()?;
+                if target.kind.iter().any(|kind| kind == "custom-build") {
+                    if !tracked.contains(path) {
+                        return None;
+                    }
+                    build_scripts.insert(path.to_path_buf());
+                } else if !path.starts_with(dir) {
+                    return None;
+                }
+            }
+            Source::InRepo(dir.to_path_buf())
+        } else if package.source.is_some() {
+            Source::Remote
         } else {
             Source::ExternalPath
         };
@@ -195,7 +224,7 @@ pub(super) fn load(place: &Place, base: &str) -> Option<Graph> {
             ))
         })
         .collect::<Option<_>>()?;
-    let graph = Graph { inputs, packages };
+    let graph = Graph { inputs, packages, build_scripts };
     if let Ok(bytes) = serde_json::to_vec(&graph) {
         let _ = fsutil::write_atomic(&cache, &bytes, false, false);
     }

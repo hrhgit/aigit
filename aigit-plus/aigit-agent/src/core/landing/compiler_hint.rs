@@ -130,6 +130,7 @@ fn landed_paths(call: &Call) -> Option<Vec<String>> {
         "--diff-merges=first-parent",
         "--format=",
         "--name-only",
+        "--no-ext-diff",
         "--no-renames",
         "--no-relative",
         "-z",
