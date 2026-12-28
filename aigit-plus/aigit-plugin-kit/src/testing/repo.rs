@@ -156,6 +156,8 @@ impl TestRepo {
     pub fn command(&self, program: impl AsRef<Path>, dir: &Path) -> Command {
         let mut cmd = Command::new(program.as_ref());
         super::isolate_test_env(&mut cmd);
+        // 用例会编译同名的小项目，不能挤进外面指定的同一个构建目录。
+        cmd.env_remove("CARGO_TARGET_DIR");
         cmd.current_dir(dir)
             .env("HOME", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join(".config"))
