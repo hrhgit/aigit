@@ -95,6 +95,9 @@ pub struct Card {
     pub by: Option<String>,
     /// 发卡的会话在哪个目录，做完了到那里告诉它。只在发卡的那台机器上有。
     pub by_dir: Option<String>,
+    /// 和收场一起写。确认发卡人已收到待办后才清除。
+    #[serde(default)]
+    pub report_pending: bool,
     /// 派出去的卡什么时候发的。`start` 是开工时间。
     pub published: Option<i64>,
     pub log: Option<String>,
@@ -144,6 +147,7 @@ impl Card {
             lessons: vec![],
             by: None,
             by_dir: None,
+            report_pending: false,
             published: None,
             log: None,
             message: None,
@@ -197,11 +201,17 @@ impl Card {
             None => !self.dir.is_empty() && self.dir == dir,
         }
     }
+    pub fn mark_report(&mut self) {
+        self.report_pending = matches!(self.state.as_str(), "done" | "failed")
+            && self.by_dir.is_some()
+            && self.by.as_deref().is_some_and(|by| by.contains('/'));
+    }
     pub fn finish(&mut self, state: &str, result: Option<String>, lessons: Vec<String>) {
         self.end = Some(now());
         self.state = state.into();
         self.result = result;
         self.lessons = lessons;
+        self.mark_report();
     }
     pub fn save(&self, root: &Path) -> Result<()> {
         fsutil::write_atomic(

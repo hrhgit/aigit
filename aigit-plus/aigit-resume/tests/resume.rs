@@ -84,4 +84,5 @@ test "$1" = _resume && touch checked
     assert_eq!(run("run").code, 0);
     assert_eq!(run("uninstall").code, 0);
     assert_eq!(fs::read_dir(cfg.join("systemd/user")).unwrap().count(), 0);
+    assert_eq!(run("uninstall").json["changed"], false);
 }

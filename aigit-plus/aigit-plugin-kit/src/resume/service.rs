@@ -142,8 +142,14 @@ fn managed_file(service: &Service, remove: bool) -> Result<bool> {
     }
     let name = format!("{}.timer", service.label);
     if remove {
-        if linux {
+        if linux && path.with_extension("timer").exists() {
             run(Command::new("systemctl").args(["--user", "disable", "--now", &name]))?;
+        } else if linux && path.exists() && !saved.is_empty() && !saved.contains(':') {
+            run(Command::new("systemctl").args([
+                "--user",
+                "disable",
+                &format!("{}.service", service.label),
+            ]))?;
         }
         for (path, _) in files {
             if path.exists() {

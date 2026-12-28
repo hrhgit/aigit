@@ -200,12 +200,25 @@ pub fn follow_up(
         id
     };
     drop(lock);
-    notify(git, work, &cards)?;
+    notify_ready(git, work, &cards)?;
     Ok(json!({"ok":true,"card":id}))
 }
 
 /// 有该做的卡就告诉登记的插件。每次给出全部，重复的由对方去掉。
 pub fn notify(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
+    for card in cards
+        .items
+        .iter()
+        .filter(|c| c.report_pending && c.machine.is_none())
+    {
+        if let Err(error) = report(git, work, cards, card) {
+            eprintln!("任务卡 {} 的结果待重试：{error}", card.id);
+        }
+    }
+    notify_ready(git, work, cards)
+}
+
+fn notify_ready(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
     let ids = ready(cards);
     if ids.is_empty() {
         return Ok(vec![]);
@@ -237,11 +250,8 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
     adopt(git, root, &mut cards, me)?;
-    let ended = follow(root, &mut cards)?;
+    follow(root, &mut cards)?;
     drop(lock);
-    for index in ended {
-        report(work, &cards, &cards.items[index]);
-    }
     notify(git, work, &cards)?;
     Ok(())
 }
@@ -271,9 +281,7 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
     Ok(())
 }
 
-/// 返回这次对上以后有了结果的卡。
-fn follow(root: &Path, cards: &mut Cards) -> Result<Vec<usize>> {
-    let mut ended = vec![];
+fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
     for i in 0..cards.items.len() {
         let card = &cards.items[i];
         if card.machine.is_some() || card.ended() || card.plan.on.is_none() {
@@ -297,37 +305,55 @@ fn follow(root: &Path, cards: &mut Cards) -> Result<Vec<usize>> {
         card.end = end;
         card.result = result;
         card.lessons = lessons;
+        card.mark_report();
         card.save(root)?;
-        if card.ended() {
-            ended.push(i);
-        }
     }
-    Ok(ended)
+    Ok(())
 }
 
-/// 告诉发卡的会话这张卡有结果了。它在忙就等这一轮做完，闲着就叫醒它，都由 aigit-agent 决定。
-/// 会话已经结束的，是派出去干活的就由它接着做，别的不说，结果在卡上。没说成也不影响收场。
-pub fn report(work: &Path, cards: &Cards, card: &Card) {
+/// 送话期间不持写锁。发卡人若也是派出去的，程序已经退出时走同一条后续消息路径。
+fn report(git: &Git, work: &Path, cards: &Cards, card: &Card) -> Result<()> {
+    let root = git.data_dir.join("card");
+    send_result(work, cards, card)?;
+    let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+    let mut cards = Cards::load(&root)?;
+    let index = cards.find(&card.id)?;
+    let current = &mut cards.items[index];
+    if current.report_pending && current.state == card.state && current.result == card.result {
+        current.report_pending = false;
+        current.save(&root)?;
+    }
+    Ok(())
+}
+
+fn send_result(work: &Path, cards: &Cards, card: &Card) -> Result<()> {
     let outcome = match card.state.as_str() {
         "done" => "做完了",
         "failed" => "没做成",
-        _ => return,
+        _ => return Ok(()),
     };
     let (Some((_, session)), Some(dir)) = (
         card.by.as_deref().and_then(|by| by.split_once('/')),
         card.by_dir.as_deref(),
     ) else {
-        return;
+        return Ok(());
     };
-    let (_, status) = aigit::json(work, &["agent", "status", "--json"]).unwrap_or_default();
+    let status = center::command_json(work, &["agent", "status", "--json"])?;
     let gone = status["dirs"]
         .as_array()
         .into_iter()
         .flatten()
         .any(|d| d["dir"] == *dir && d["session"] == *session && !d["session_ended"].is_null());
-    let dispatched = |c: &Card| c.plan.to.is_some() && c.agent == card.by;
-    if gone && !cards.items.iter().any(dispatched) || !Path::new(dir).is_dir() {
-        return;
+    if gone
+        && !cards
+            .items
+            .iter()
+            .any(|c| c.plan.to.is_some() && c.agent == card.by)
+    {
+        return Ok(());
+    }
+    if !Path::new(dir).is_dir() {
+        return Ok(());
     }
     let result: String = card
         .result
@@ -345,13 +371,8 @@ pub fn report(work: &Path, cards: &Cards, card: &Card) {
     let args = [
         "agent", "tell", "--key", &key, "--to", session, "--todo", "--text", &text,
     ];
-    let (told, answer) = aigit::json(Path::new(dir), &args).unwrap_or_default();
-    if !told {
-        eprintln!(
-            "没能告诉 {session} 任务卡 {} 的结果：{}",
-            card.id, answer["message"]
-        );
-    }
+    center::command_json(Path::new(dir), &args)?;
+    Ok(())
 }
 
 /// 做这张卡的会话最近的记录，由 aigit-agent 从宿主存的会话里读。

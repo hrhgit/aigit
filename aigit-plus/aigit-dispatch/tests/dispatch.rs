@@ -420,6 +420,39 @@ fn a_card_with_a_model_the_host_does_not_have_is_not_sent() {
 
 /// 发卡的会话不用守着：能随时看做到哪了，有结果时会被告诉。人发的卡不告诉谁。
 #[test]
+fn a_failed_result_notification_is_retried_after_the_card_is_closed() {
+    let lab = Lab::new("result-retry");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let agent = lab.repo.bin_dir.join("aigit-agent");
+    let real = lab.repo.bin_dir.join("real-agent");
+    fs::rename(&agent, &real).unwrap();
+    lab.repo.write_exec(
+        &agent,
+        r#"#!/bin/sh
+if test "$1" = tell; then
+    touch "$0.failed"
+    exit 1
+fi
+exec "$(dirname "$0")/real-agent" "$@"
+"#,
+    );
+    let id = lab.send("breaks", &[]);
+    lab.wait(&id, "failed");
+    wait_for("首次投递失败", || {
+        agent.with_extension("failed").is_file()
+    });
+    fs::rename(real, agent).unwrap();
+    lab.card(&["_resume"]);
+    lab.card(&["_resume"]);
+    let status = lab
+        .repo
+        .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
+    let notes = status["held"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{status}");
+    assert_eq!(notes[0]["key"], format!("card-{id}"));
+}
+
+#[test]
 fn the_sender_can_look_in_and_is_told_the_result() {
     let lab = Lab::new("callback");
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);

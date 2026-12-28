@@ -436,8 +436,10 @@ fn timeout_under_readfs_unmounts_cleanly_via_sigterm_grace() {
     }
     let test_dir = lab.root.join("readfs-grace-dir");
     let pid_file = lab.root.join("grandchild.pid");
+    let mount_file = lab.root.join("mountpoint");
     let script = format!(
-        "cat a/file.txt > /dev/null; sleep 60 & echo $! > '{}'; wait",
+        "cat a/file.txt > /dev/null; printf '%s' \"$AIGIT_READFS_MOUNT\" > '{}'; sleep 60 & echo $! > '{}'; wait",
+        mount_file.display(),
         pid_file.display()
     );
     let repo = lab.repo();
@@ -470,8 +472,12 @@ fn timeout_under_readfs_unmounts_cleanly_via_sigterm_grace() {
     });
 
     if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+        let mountpoint = fs::read_to_string(mount_file).expect("mountpoint written");
+        assert!(!mountpoint.is_empty());
         assert!(
-            !mountinfo.contains(&format!("{}-", test_dir.display())),
+            !mountinfo
+                .lines()
+                .any(|line| line.split_whitespace().nth(4) == Some(&mountpoint)),
             "stale FUSE mount left behind after timeout:\n{mountinfo}"
         );
     }
