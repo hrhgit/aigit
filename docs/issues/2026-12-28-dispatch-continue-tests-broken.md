@@ -1,7 +1,7 @@
 ---
 status: open
-area: aigit-test
-seen: 2026-12-28 windows-wsl 9ea21cc0
+area: aigit-dispatch
+seen: 2026-12-28 windows-wsl 20073562
 ---
 
 # aigit-dispatch 续跑和叫回派活人的测试在主干上失败
