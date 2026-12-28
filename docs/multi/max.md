@@ -54,6 +54,7 @@ aigit message sessions
 aigit message turns [--json]
 aigit message sessions --machine <机器名或完整机器号> --agent codex --search review
 aigit message send <完整机器号> "请看一下共享板里的方案"
+aigit message send <机器名> "请跑一遍安装测试" --to-agent claude
 aigit message send <完整机器号> "请继续检查" --to-agent codex --to-session session-id
 aigit message send <机器名> "请继续检查" --to-session "会话标题"
 aigit message send "会话标题" "请继续检查"
@@ -79,12 +80,16 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。当前会话的 `AIGIT_AGENT` 会作为发送方身份，也可用 `--from-agent` 指定。无论使用机器名、标题还是机器号，消息事实内部都保存解析后的准确机器号和会话号。
 
-| 目标后的收件参数 | 收件范围 |
+| 给机器发消息时的收件参数 | 如何处理 |
 | --- | --- |
-| 省略 | 该机器上已登记、未结束的会话 |
-| `--to-agent codex` | 该机器上所有 Codex 会话 |
+| 省略 | 在收件机新开一个会话，默认用 Codex |
+| `--to-agent claude` | 在收件机新开一个 Claude Code 会话 |
 | `--to-session session-id` | 该机器上会话号相同的会话 |
 | `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
+
+**新开会话。** 发件机用 `git config --local aigit-message.defaultAgent claude` 设置当前仓库的默认宿主，改用 `--global` 可供本机所有仓库使用。单次指定的 `--to-agent` 优先。按标题或会话号投递时，查找范围只受显式指定的宿主限制。
+
+收件机需启用[派工](../plus/dispatch.md)（`aigit dispatch install`）。同步收到后，每条消息按编号建一张卡，找空闲工作目录启动独立的后台会话。模型和思考强度用收件机上该宿主的默认值。派工沿用无人值守权限。重复同步和重读收件箱沿用同一张卡。`aigit message inbox --json` 的 `outcome.card` 给出卡号，用 `aigit card show <卡号>` 查看进度和结果。未启用派工时，收件回执显示 `no_dispatcher`，启用后下次同步或刷新再投递。
 
 **发送方核对收件机器。** `send` 的 `ok` 表示本机已保存消息。`aigit message status <消息号> --json` 尝试同步一次，按收件机器号读取它自己上报的消息记录，核对编号、序号、收发双方、目标会话和正文。附加说明有差异不影响确认。其他机器转存的副本不算。结果 `machine_received` 表示已确认收件机有这条消息，`unconfirmed` 表示缺少确认。同步失败时 `fresh` 为假，结果来自此前的记录。这个命令不能证明目标会话已读。
 
@@ -94,7 +99,7 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 - 仅支持 `session_queue` 时直接排入下一轮。两项都支持时，仅在明确没有活动回合、回合切换或控制服务不可用时改为排队。明确拒绝或插话结果未知时不转排队。
 - 其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
 
-双向通信时，两端都要装支持自动投递的插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。未指定会话的消息仍在运行 `aigit message inbox` 时交给匹配的活跃会话。
+双向通信时，两端都要更新消息、任务卡和派工插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。新开会话的收件地址由发件机写成 `to_agent` 宿主名和 `to_session: "@new:v1"`，参与收件确认。旧收件机只会按该地址寻找会话，升级后才会派工。旧消息里省略会话的记录仍由 `inbox` 交给匹配的活跃会话，升级不会把它们重新派工。
 
 收件机用 `aigit message inbox --json` 查看 `deliveries[].attempts[]`。`outcome.status` 为 `steered` 表示宿主确认收到插话，`answer.turn` 是接收消息的回合号。`queued` 表示宿主已接收下一轮的消息，何时处理由宿主决定。由插话转排队时 `steer_error` 保留原因。有已收场的派工卡时，`dispatched` 表示后续卡已接下，`outcome.card` 给出卡号。投递失败时可查看 `answer.error`。收件机按消息号和目标宿主保存本地回执。已插话、已排队、已交待办、已派工或结果未知（`uncertain`）时，重复同步和查看收件箱都会沿用已有回执。
 
