@@ -114,6 +114,16 @@ enum Cmd {
     Worker,
     #[command(name = "_fast", hide = true)]
     Fast,
+    #[command(name = "_repair", hide = true)]
+    Repair,
+    /// 核对自动修复的原失败是否仍在主干
+    RepairCheck {
+        id: String,
+        #[arg(long, requires = "candidate", hide = true)]
+        main: Option<String>,
+        #[arg(long, requires = "main", hide = true)]
+        candidate: Option<String>,
+    },
 }
 
 fn main() {
@@ -167,6 +177,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             (json, aigit_plugin_kit::settings::text(&all), 0)
         }
         Cmd::Exec { command } => return aigit_test::owned::exec(&start, command, cli.global.json),
+        Cmd::Repair => {
+            aigit_test::repair::run(&discover()?)?;
+            return Ok(0);
+        }
+        Cmd::RepairCheck { id, main, candidate } => {
+            let result = aigit_test::repair::check(&discover()?, id, main.as_deref(), candidate.as_deref())?;
+            (result.to_string(), result.to_string(), 0)
+        }
         #[cfg(windows)]
         Cmd::Launch { command } => {
             use std::io::Read;

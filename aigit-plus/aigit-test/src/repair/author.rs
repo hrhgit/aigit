@@ -1,0 +1,125 @@
+//! Address a landing's original session. A queue acceptance alone does not
+//! show that the host received the work.
+
+use super::{Repair, author_address};
+use crate::config::Config;
+use crate::git::{Repo, trailers};
+use crate::{Result, notify, now};
+use aigit_plugin_kit::center;
+use serde_json::Value;
+use std::path::Path;
+
+pub(super) enum Route {
+    Wait,
+    Told(String),
+    Resume(String),
+    Unavailable,
+}
+
+pub(super) fn remote(repo: &Repo, config: &Config, commit: &str) -> bool {
+    change(repo, commit).is_some_and(|change| {
+        notify::dir_of(repo, &change).is_err_and(|miss| miss.belongs_elsewhere(config))
+    })
+}
+
+fn change(repo: &Repo, commit: &str) -> Option<String> {
+    trailers(&repo.commit_message(commit).ok()?, "Aigit-Change").pop()
+}
+
+pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str) -> Result<Route> {
+    let address = author_address(repo, &job.origin);
+    let Some((host, session)) = address.as_deref().and_then(|a| a.split_once('/')) else {
+        return Ok(Route::Unavailable);
+    };
+    let Some(dir) = change(repo, &job.origin).and_then(|ch| notify::dir_of(repo, &ch).ok()) else {
+        return Ok(Route::Unavailable);
+    };
+    let path = Path::new(&dir);
+    let status = center::command_json(path, &["agent", "status"])?;
+    let current = session_status(&status, &dir, host, session);
+    let turns = center::command_json(path, &["agent", "turns"])?;
+    let turn = turns["turns"].as_array().into_iter().flatten().rfind(|turn| {
+        turn["agent"] == host && turn["session"] == session && turn["dir"] == dir
+    });
+    if turn.is_some_and(|t| matches!(t["state"].as_str(), Some("running" | "waiting")))
+        && current.is_none_or(|s| s["session_ended"].is_null())
+    {
+        return Ok(Route::Wait);
+    }
+    let Some(current) = current.filter(|s| s["session_ended"].is_null()) else {
+        withdraw(repo, job, key)?;
+        return Ok(Route::Resume(address.unwrap()));
+    };
+    // When there is no turn evidence, an explicit idle observation also
+    // suffices. A newly started or unobserved active session gets no note.
+    if current["idle"].is_null() {
+        return Ok(Route::Wait);
+    }
+
+    if let Some(pending) = held(current, key)
+        && (pending["wake_unconfirmed"] == true || pending["sent"] == true)
+    {
+        // The host may already have accepted the note. Leave it with its
+        // original recipient until more evidence arrives.
+        return Ok(Route::Told(dir));
+    }
+
+    let before = now();
+    let response = if job.tell_dir.is_some() {
+        if held(current, key).is_none() {
+            return Ok(Route::Told(dir));
+        }
+        center::command_json(path, &["agent", "tell", "--key", key, "--main", main])?
+    } else {
+        center::command_json(
+            path,
+            &["agent", "tell", "--key", key, "--to", session, "--main", main, "--todo", "--text", text],
+        )?
+    };
+    if response["waiting"] == true {
+        let status = center::command_json(path, &["agent", "status"])?;
+        let failed = session_status(&status, &dir, host, session).is_some_and(|s| {
+            s["woken"]["ok"] == false
+                && s["woken"]["at"].as_i64().is_some_and(|time| time >= before)
+                && !s["idle"].is_null()
+                && held(s, key).is_some_and(|note| {
+                    note["main"] == main && note["sent"] == false && note["wake_unconfirmed"] == false
+                })
+        });
+        if failed {
+            clear(repo, &dir, key)?;
+            return Ok(Route::Unavailable);
+        }
+    }
+    Ok(Route::Told(dir))
+}
+
+fn session_status<'a>(status: &'a Value, dir: &str, host: &str, session: &str) -> Option<&'a Value> {
+    status["dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["dir"] == dir && s["agent"] == host && s["session"] == session)
+}
+
+fn held<'a>(status: &'a Value, key: &str) -> Option<&'a Value> {
+    status["held"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|note| note["key"] == key)
+}
+
+fn withdraw(repo: &Repo, job: &Repair, key: &str) -> Result<()> {
+    if let Some(dir) = &job.tell_dir {
+        clear(repo, dir, key)?;
+    }
+    Ok(())
+}
+
+fn clear(repo: &Repo, dir: &str, key: &str) -> Result<()> {
+    match notify::clear_key(repo, dir, key) {
+        Ok(()) | Err("dir_gone") => Ok(()),
+        Err(code) => crate::err(code, "撤回作者的修复待办失败"),
+    }
+}

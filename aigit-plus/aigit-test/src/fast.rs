@@ -122,7 +122,7 @@ pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
     Ok(())
 }
 
-fn configured(repo: &Repo, mut config: Config) -> Result<(Config, Vec<TestUnit>)> {
+pub(crate) fn configured(repo: &Repo, mut config: Config) -> Result<(Config, Vec<TestUnit>)> {
     config.dir = repo.state_dir.join("work");
     config.read_set = false;
     config.auto_blocks = false;

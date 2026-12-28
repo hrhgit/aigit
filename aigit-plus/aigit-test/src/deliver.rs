@@ -113,7 +113,13 @@ pub(crate) fn reconcile_tells(
     let failures = db.list_failures()?;
     let delivered = db.list_tells()?;
 
-    let desired = compute_desired_tells(repo, config, &blocks, &failures, main, unverified);
+    let repairs = crate::repair::enabled(repo, config)?;
+    let mut desired = compute_desired_tells(repo, config, &blocks, &failures, main, unverified);
+    if repairs {
+        // The repair worker waits for the exact author session. The old
+        // responsible-directory note could interrupt that turn or go to a successor.
+        desired.clear();
+    }
     let mut delivered_map: BTreeMap<(String, String), TellRow> = delivered
         .into_iter()
         .map(|t| ((t.target_dir.clone(), t.tell_key.clone()), t))
@@ -232,6 +238,10 @@ pub(crate) fn reconcile_tells(
     }
 
     db.replace_held_tells(&next_held)?;
+    drop(_lock);
+    if repairs {
+        crate::repair::wake(repo, config)?;
+    }
     Ok(())
 }
 

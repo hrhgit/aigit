@@ -38,6 +38,9 @@ fn wake(repo: &Repo, refresh: bool) -> Result<()> {
     match Config::load(repo) {
         Err(e) => eprintln!("aigit-test: {}", e.message),
         Ok(config) => {
+            if refresh {
+                crate::repair::wake(repo, &config)?;
+            }
             if let Err(err) = crate::fast::wake(repo, &config, refresh) {
                 eprintln!("aigit-test：快速检查未启动：{err}");
             }

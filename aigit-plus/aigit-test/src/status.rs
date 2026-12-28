@@ -165,6 +165,9 @@ fn collect_state_items(
         });
     }
     alarms.extend(uncovered_alarms(db, config)?);
+    if crate::repair::enabled(repo, config)? {
+        alarms.extend(crate::repair::alarms(repo)?);
+    }
     collect_gone_items(db, config, &mut held, &mut alarms)?;
     Ok((failures, held, alarms))
 }

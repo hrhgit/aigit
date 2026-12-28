@@ -36,7 +36,8 @@ pub enum Item {
 }
 
 /// Three-valued evaluation of an [`Item`] on a single commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Bad,
     Good,

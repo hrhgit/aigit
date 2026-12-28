@@ -52,6 +52,7 @@ pub fn all() -> Vec<Setting> {
         repo(Kind::List, "block.*.paths", "这一块管哪些文件"),
         repo(Kind::List, "block.*.report", "这一块的测试报告放在哪"),
         machine(Kind::Number, "jobs", "同时跑几个测试").min(1),
+        machine(Kind::Text, "fixer", "自动修复的宿主，可附模型和思考强度"),
         machine(Kind::Text, "dir", "在哪个目录里测"),
         machine(Kind::List, "env", "测试时带上的环境变量，写成 名字=值"),
         machine(Kind::Switch, "readSet", "记录测试读了哪些文件").default("true"),
