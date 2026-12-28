@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-28 windows-wsl 9ea21cc0
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-28 windows-wsl 9ea21cc0
 **影响：** 主干看上去长时间是红的，真的失败混在里面分不出来。
 
 **已知原因：** RunOutcome 只有通过和超时两个标记，没有“命令没跑起来”。为什么有的后台进程 PATH 里缺 cargo 没查。
+
+**修复：** `RunOutcome` 新增 `not_run` 标记（退出码 126/127 或启动失败），不进缓存、不算失败、保留原记录、提交附注写“没跑起来”，并在 `aigit test status` 报 `not_run` 警报提示用 `aigit-test.env` 补 `PATH`，走自动补测恢复。
