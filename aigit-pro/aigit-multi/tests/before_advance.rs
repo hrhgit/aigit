@@ -45,6 +45,53 @@ fn after_reconnecting_the_merge_calls_the_hook_before_updating_local_main() {
     check_parked_author(true);
 }
 
+#[test]
+fn after_reconnecting_the_hook_holds_the_author_before_an_automatic_yield() {
+    let cluster = Cluster::new("before-advance-yield", &["alpha", "beta"]);
+    let (alpha, beta) = (&cluster.machines[0], &cluster.machines[1]);
+    alpha.install_origin();
+    beta.install_origin();
+    let author = beta.connect("author");
+    beta.write(&author, "shared.txt", BROKEN);
+    beta.land(&author);
+    let bad = beta.main_commit();
+    beta.run_once_ok();
+    alpha.run_once_ok();
+    assert_eq!(alpha.main_commit(), bad);
+
+    // 乙还没收到甲的停下决定，在同一个文件上先落了修复。
+    beta.write(&author, "shared.txt", FIXED);
+    beta.land(&author);
+    let offline_fix = beta.main_commit();
+    let tester = alpha.connect("tester");
+    alpha.write(&tester, "shared.txt", BASE);
+    let parked = land_with_message(
+        alpha,
+        &tester,
+        &format!("park from alpha\n\nAigit-Park: cross-machine\nAigit-Parked: {bad}"),
+    );
+    alpha.run_once_ok();
+
+    let hook = install_author_hook(beta, &author);
+    let round = beta.run_once_ok();
+    assert_eq!(round["yielded"], true, "{round}");
+    beta.run_queue();
+    assert_ne!(beta.main_commit(), offline_fix);
+    assert_eq!(file_in_main(beta, "shared.txt"), BROKEN.trim_end());
+    assert_eq!(fs::read_to_string(author.join("shared.txt")).unwrap(), FIXED);
+    let input: Value =
+        serde_json::from_slice(&fs::read(hook.with_extension("input")).unwrap()).unwrap();
+    assert_eq!(input, json!({"version":1,"from":offline_fix,"to":parked}));
+    assert_eq!(
+        fs::read_to_string(hook.with_extension("main")).unwrap().trim(),
+        offline_fix
+    );
+
+    assert_eq!(beta.run_once_ok()["advanced_main"], true);
+    assert_eq!(file_in_main(beta, "shared.txt"), BASE.trim_end());
+    assert_eq!(fs::read_to_string(author.join("shared.txt")).unwrap(), FIXED);
+}
+
 fn check_parked_author(offline: bool) {
     let cluster = Cluster::new("before-advance", &["alpha", "beta"]);
     let (alpha, beta) = (&cluster.machines[0], &cluster.machines[1]);

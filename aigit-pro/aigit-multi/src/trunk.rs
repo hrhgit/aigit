@@ -268,9 +268,7 @@ pub(crate) fn advance_shared(
     });
     match center.answer(&req)? {
         Ok(ans) => {
-            if let Some(hooks) = &mut state.before_advance {
-                hooks.advanced(ctx.started_at);
-            }
+            crate::before_advance::proceeded(ctx, state);
             let new_main = ans["main"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -368,6 +366,7 @@ pub(crate) fn prepare_step(
         Relation::Diverged => step_diverged(
             ctx,
             center,
+            state,
             shared_main.expect("Diverged implies shared_main"),
             known_synced,
         ),
@@ -431,6 +430,7 @@ fn step_behind(
 fn step_diverged(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
+    state: &mut State,
     shared_main: &str,
     known_synced: Option<String>,
 ) -> Result<TrunkStep> {
@@ -482,7 +482,7 @@ fn step_diverged(
     }
 
     // 3. 有冲突：抢输让路（先看整段 -> 检查排队 -> 退回最早冲突落地或 merge-base）。
-    let res = trunk_segment::handle_conflict(repo, center, main_info, &base, &conflicts)?;
+    let res = trunk_segment::handle_conflict(ctx, center, state, &base, shared_main, &conflicts)?;
     Ok(conflict_resolution_to_step(
         res,
         &main_info.main,

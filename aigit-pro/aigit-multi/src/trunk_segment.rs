@@ -6,7 +6,9 @@
 pub use crate::yield_msg::{
     YIELD_TRAILER_KEY, format_file_list, format_yield_message, is_own_yield_message, yield_machine,
 };
-use crate::{CenterConn, Error, MainInfo, Repo, Result, err, short_id};
+use crate::round::RoundCtx;
+use crate::state::State;
+use crate::{CenterConn, Error, Repo, Result, err, short_id};
 use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -189,18 +191,21 @@ pub enum ConflictResolution {
     WaitingQueuedYield,
     /// 已排入本机让路退回，不等它落，下一轮接着看。
     YieldEnqueued,
-    /// 排入时本机主干并发变动，下一轮重来。
+    /// 推进前的插件尚未确认，或排入时本机主干并发变动，下一轮重来。
     RetryNextRound,
 }
 
 /// 处理分叉冲突（先看整段 -> 检查排着的让路退回 -> 选目标退回）。
-pub fn handle_conflict(
-    repo: &Repo,
+pub(crate) fn handle_conflict(
+    ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
-    main_info: &MainInfo,
+    state: &mut State,
     base: &str,
+    shared_main: &str,
     conflicts: &[String],
 ) -> Result<ConflictResolution> {
+    let repo = ctx.repo;
+    let main_info = ctx.main_info;
     let self_machine = main_info.machine.as_str();
     let branch = main_info.branch.as_str();
     let local_main = main_info.main.as_str();
@@ -239,6 +244,10 @@ pub fn handle_conflict(
         )));
     };
 
+    // 入队就可能改动主干，先交接触发让路的共有历史，目录才能来得及占住。
+    if !crate::before_advance::prepare(ctx, state, local_main, shared_main)? {
+        return Ok(ConflictResolution::RetryNextRound);
+    }
     let affected = segment
         .commits
         .iter()
@@ -254,7 +263,10 @@ pub fn handle_conflict(
         "message": msg,
     });
     match center.answer(&req)? {
-        Ok(_) => Ok(ConflictResolution::YieldEnqueued),
+        Ok(_) => {
+            crate::before_advance::proceeded(ctx, state);
+            Ok(ConflictResolution::YieldEnqueued)
+        }
         Err(r) if r.code == "changed" || r.code == "not_on_main" => {
             Ok(ConflictResolution::RetryNextRound)
         }

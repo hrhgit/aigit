@@ -92,21 +92,23 @@ fn invoke(repo: &Repo, name: &str, input: &[u8]) -> Result<()> {
     err("before_advance", format!("{detail}（{}）", output.status))
 }
 
-impl BeforeAdvance {
-    pub(crate) fn advanced(&mut self, at: i64) {
-        for failure in self.failures.values_mut() {
+pub(crate) fn proceeded(ctx: &RoundCtx<'_>, state: &mut State) {
+    if let Some(progress) = &mut state.before_advance {
+        for failure in progress.failures.values_mut() {
             failure.attempts = 0;
-            failure.skipped_since.get_or_insert(at);
+            failure.skipped_since.get_or_insert(ctx.started_at);
         }
     }
+}
 
+impl BeforeAdvance {
     pub(crate) fn alarms<'a>(&'a self, remote: &'a str) -> impl Iterator<Item = Alarm> + 'a {
         self.failures.iter().filter_map(move |(plugin, failure)| {
             let since = failure.skipped_since.filter(|_| self.remote == remote)?;
             Some(Alarm {
                 kind: "before_advance",
                 text: format!(
-                    "本机已推进到共有主干，aigit-{plugin} 连续三轮未确认推进前处理：{}",
+                    "多机同步已继续，aigit-{plugin} 连续三轮未确认本机主干更新前的处理。{}",
                     failure.detail
                 ),
                 since,
