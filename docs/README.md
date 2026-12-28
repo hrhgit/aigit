@@ -6,6 +6,8 @@
 
 [统一设置设计稿](ideas/settings.md)讲哪些设置归仓库、哪些归机器，以及还没做的插件清单、共享范围和 `aigit-web` 里的设置页。已经能用的部分见 [plus/settings.md](plus/settings.md)。
 
+[问题记录](issues/README.md)是发现了但还没解决的问题，一个问题一个文件，里面有写法。[收集问题的插件](ideas/issues.md)是把它做成插件的设计稿。
+
 先读 `core/README.md`：目标、内核只做四件事、名词、本机和多机。再按要做的事读下面对应的篇。
 
 设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`，`aigit-pro/<插件>` 对 `multi/`（多机同步 `aigit-multi` 已可用，见 `multi/usage.md`）。独立外部服务插件放在 `aigit-integrations/`。怎么装、怎么卸的说明跟着插件包放，不在这里。
