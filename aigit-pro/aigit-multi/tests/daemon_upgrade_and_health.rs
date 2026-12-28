@@ -102,14 +102,19 @@ fn daemon_hands_off_to_new_binary_without_an_event() {
     // 模拟 install.sh 原子切换 current -> 0.2.0（保留 0.1.0 原封不动）。
     atomic_symlink("0.2.0", &cur_link);
 
-    wait_until("v2 daemon running without another event", WAIT_LIMIT, || {
-        a.status_json()["running"] == true
-            && a.daemon_pid() == Some(pid1)
-            && fs::read_to_string(a.data_dir().join("multi/daemon.log"))
-                .is_ok_and(|log| log.contains("程序文件已更新"))
-            && (!cfg!(target_os = "linux")
-                || fs::canonicalize(format!("/proc/{pid1}/exe")).ok() == fs::canonicalize(&v2_bin).ok())
-    });
+    wait_until(
+        "v2 daemon running without another event",
+        WAIT_LIMIT,
+        || {
+            a.status_json()["running"] == true
+                && a.daemon_pid() == Some(pid1)
+                && fs::read_to_string(a.data_dir().join("multi/daemon.log"))
+                    .is_ok_and(|log| log.contains("程序文件已更新"))
+                && (!cfg!(target_os = "linux")
+                    || fs::canonicalize(format!("/proc/{pid1}/exe")).ok()
+                        == fs::canonicalize(&v2_bin).ok())
+        },
+    );
     let log = fs::read_to_string(a.data_dir().join("multi").join("daemon.log")).unwrap_or_default();
     assert!(
         log.contains("程序文件已更新"),

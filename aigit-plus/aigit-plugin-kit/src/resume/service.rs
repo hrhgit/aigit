@@ -1,5 +1,5 @@
 //! 由系统在登录时和退出后重新调用同一个入口。
-use crate::{Error, git::Git, Result, err, fsutil, platform, util::fnv1a64};
+use crate::{Error, Result, err, fsutil, git::Git, platform, util::fnv1a64};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -57,7 +57,10 @@ fn plist(label: &str, program: &str, dir: &str, args: &str) -> String {
     }
     let exe = xml(program);
     let cwd = xml(dir);
-    let args = args.split_whitespace().map(|s| format!("<string>{}</string>", xml(s))).collect::<String>();
+    let args = args
+        .split_whitespace()
+        .map(|s| format!("<string>{}</string>", xml(s)))
+        .collect::<String>();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -129,7 +132,10 @@ fn managed_file(service: &Service, remove: bool) -> Result<bool> {
             && bytes != new
             && saved.split(':').nth(index) != Some(&fingerprint(bytes))
         {
-            return err("service", format!("{} 已由用户编辑，保留原文件，请核对后重跑", path.display()));
+            return err(
+                "service",
+                format!("{} 已由用户编辑，保留原文件，请核对后重跑", path.display()),
+            );
         }
         changed |= bytes.as_deref() != Some(new);
         fingerprints.push(fingerprint(new));
@@ -155,7 +161,11 @@ fn managed_file(service: &Service, remove: bool) -> Result<bool> {
     }
     if linux {
         if !saved.is_empty() && !saved.contains(':') {
-            run(Command::new("systemctl").args(["--user", "disable", &format!("{}.service", service.label)]))?;
+            run(Command::new("systemctl").args([
+                "--user",
+                "disable",
+                &format!("{}.service", service.label),
+            ]))?;
         }
         run(Command::new("systemctl").args(["--user", "enable", "--now", &name]))?;
     }
@@ -170,7 +180,15 @@ fn windows_task(service: &Service, remove: bool) -> Result<bool> {
     let repo = service.repo;
     let exe = platform::plugin_launcher().unwrap_or(platform::invoked_exe()?);
     let previous = repo.config_local(&service.key)?;
-    let key = fingerprint(format!("{}\n{}\n{}\n60", exe.display(), repo.common_dir.display(), service.args).as_bytes());
+    let key = fingerprint(
+        format!(
+            "{}\n{}\n{}\n60",
+            exe.display(),
+            repo.common_dir.display(),
+            service.args
+        )
+        .as_bytes(),
+    );
     let script = r#"
 $ErrorActionPreference = 'Stop'
 $name = $env:AIGIT_TASK_NAME
@@ -201,7 +219,10 @@ if ($env:AIGIT_TASK_REMOVE -eq '1') {
         ])
         .env("AIGIT_TASK_NAME", &service.label)
         .env("AIGIT_TASK_ARGS", service.args)
-        .env("AIGIT_TASK_PLUGIN", service.label.rsplit_once('-').unwrap().0)
+        .env(
+            "AIGIT_TASK_PLUGIN",
+            service.label.rsplit_once('-').unwrap().0,
+        )
         .env("AIGIT_TASK_KEY", &key)
         .env("AIGIT_TASK_PREVIOUS", previous.as_deref().unwrap_or(""))
         .env("AIGIT_TASK_REMOVE", if remove { "1" } else { "0" })
@@ -217,7 +238,8 @@ if ($env:AIGIT_TASK_REMOVE -eq '1') {
 pub fn configure(repo: &Git, plugin: &str, args: &str, remove: bool) -> Result<bool> {
     let hash = fnv1a64(repo.common_dir.to_string_lossy().as_bytes());
     let service = Service {
-        repo, args,
+        repo,
+        args,
         key: format!("aigit-{plugin}.service"),
         label: format!("aigit-{plugin}-{hash:016x}"),
     };

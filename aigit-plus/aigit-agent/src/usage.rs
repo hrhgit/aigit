@@ -5,7 +5,10 @@
 use aigit_plugin_kit::aigit::format_point_keys;
 
 fn program_help() -> String {
-    let keys = format!("{}、aigit.resume.agent", format_point_keys(crate::core::REGISTER_POINTS));
+    let keys = format!(
+        "{}、aigit.resume.agent",
+        format_point_keys(crate::core::REGISTER_POINTS)
+    );
     format!(
         "\
 接各家 agent 宿主：按时机记版本、送话、落地与叫醒

@@ -217,9 +217,13 @@ pub fn uninstall(git: &Git) -> Result<Value> {
 /// `aigit web start`：没在跑就在后台起一个，等它能回答了再返回。
 pub fn start(git: &Git, start: &Path) -> Result<Value> {
     let paths = Paths::new(git);
-    let result = start_service(git, start, &paths)?;
-    aigit_plugin_kit::resume::register(git, crate::NAME, true)?;
-    Ok(result)
+    Config::load(git)?;
+    let added = aigit_plugin_kit::resume::register(git, crate::NAME, true)?;
+    let result = start_service(git, start, &paths);
+    if added && result.is_err() {
+        aigit_plugin_kit::resume::register(git, crate::NAME, false)?;
+    }
+    result
 }
 
 pub fn resume(git: &Git, start: &Path) -> Result<()> {
@@ -529,7 +533,8 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     let _ = std::fs::remove_file(&paths.info);
     drop(listener);
     drop(lock);
-    if !shutdown.load(Ordering::SeqCst) && !run_lock.as_mut().is_some_and(RunLockWatch::ended)
+    if !shutdown.load(Ordering::SeqCst)
+        && !run_lock.as_mut().is_some_and(RunLockWatch::ended)
         && let Some(watch) = watch.filter(platform::ExeWatch::has_changed)
     {
         return aigit_plugin_kit::resume::handoff(&watch);
@@ -545,13 +550,7 @@ type Booted = (
     String,
 );
 
-fn boot_server(
-    git: &Git,
-    cwd: &Path,
-    nonce: &str,
-    started: i64,
-    paths: &Paths,
-) -> Result<Booted> {
+fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) -> Result<Booted> {
     let config = Config::load(git)?;
     let listener = TcpListener::bind(config.listen).map_err(|e| {
         let text = format!(

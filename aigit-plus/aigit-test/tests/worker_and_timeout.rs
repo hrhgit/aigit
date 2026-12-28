@@ -261,14 +261,23 @@ fn a_timed_out_round_is_retried_on_refresh_without_a_new_commit() {
     let lab = Lab::new("retry-timeout");
     let marker = lab.root.join("ran");
     lab.config("aigit-test.timeout", "1");
-    lab.config("aigit-test.cmd", &format!(
-        "if [ ! -f '{0}' ]; then touch '{0}'; sleep 10; fi", marker.display()
-    ));
+    lab.config(
+        "aigit-test.cmd",
+        &format!(
+            "if [ ! -f '{0}' ]; then touch '{0}'; sleep 10; fi",
+            marker.display()
+        ),
+    );
     assert_eq!(lab.test_cmd(&["install"]).code, 0);
     let timed_out = lab.test_cmd(&["run", "--json"]);
-    assert_eq!(timed_out.json["units"][0]["timed_out"], true, "{timed_out:?}");
+    assert_eq!(
+        timed_out.json["units"][0]["timed_out"], true,
+        "{timed_out:?}"
+    );
     assert_eq!(lab.test_cmd(&["_resume"]).code, 0);
-    lab.wait_until("timeout retried", || lab.test_status()["last_passed"] == lab.main());
+    lab.wait_until("timeout retried", || {
+        lab.test_status()["last_passed"] == lab.main()
+    });
 }
 
 #[test]
@@ -462,7 +471,7 @@ fn timeout_under_readfs_unmounts_cleanly_via_sigterm_grace() {
 
     if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
         assert!(
-            !mountinfo.contains("readfs-grace-dir-"),
+            !mountinfo.contains(&format!("{}-", test_dir.display())),
             "stale FUSE mount left behind after timeout:\n{mountinfo}"
         );
     }

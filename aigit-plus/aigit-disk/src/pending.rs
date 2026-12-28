@@ -7,7 +7,8 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 
 pub(crate) fn mark(repo: &Repo) -> Result<()> {
-    crate::remove::DiskWorkspace::open_or_create(&repo.state_dir).map_err(crate::remove::map_error)?;
+    crate::remove::DiskWorkspace::open_or_create(&repo.state_dir)
+        .map_err(crate::remove::map_error)?;
     match File::create_new(repo.state_dir.join("pending")) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),

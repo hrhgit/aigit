@@ -247,7 +247,9 @@ fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         let pending = pending::begin(repo)?;
         let started_at = now();
         let clock = Instant::now();
-        let trigger = if previous.is_some() || pending && std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() != Ok("event") {
+        let trigger = if previous.is_some()
+            || pending && std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() != Ok("event")
+        {
             "pending"
         } else if std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() == Ok("event") {
             "event"

@@ -20,7 +20,10 @@ pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
         let previous = previous(&dir)?;
         if repo.main_commit()?.as_deref() == Some(&previous.main)
             && previous.definition == config.fingerprint
-            && previous.checks.iter().all(|c| c.notified || address(c).is_none())
+            && previous
+                .checks
+                .iter()
+                .all(|c| c.notified || address(c).is_none())
         {
             return Ok(());
         }

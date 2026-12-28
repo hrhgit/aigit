@@ -1,6 +1,6 @@
 //! 接入选项和安装重跑。用隔离的用户服务目录及管理器，不登记到运行测试的用户。
 #![cfg(target_os = "linux")]
-use crate::common::Cluster;
+use crate::common::{Cluster, MULTI, ManagedChild, WAIT_LIMIT, wait_until};
 use std::fs;
 
 #[test]
@@ -56,10 +56,31 @@ fn one_command_previews_installs_repeats_and_removes_the_login_service() {
     assert!(timer.contains("OnUnitInactiveSec=60s"));
     assert!(generated.contains(a.repo().to_str().unwrap()));
     assert_eq!(a.status_json()["service"], true);
+    // 模拟定时任务在原后台进程被杀后再次启动，不发本机事件。
+    let old = a.daemon_pid().unwrap();
+    assert!(aigit_plugin_kit::platform::kill_pid(old));
+    wait_until("旧同步程序放锁", WAIT_LIMIT, || {
+        !a.status_json()["running"].as_bool().unwrap()
+    });
+    let mut cmd = a.inner.command(MULTI, a.repo());
+    let login = ManagedChild::spawn(
+        cmd.args(["run", "--login"])
+            .env("AIGIT_EXE", &a.inner.aigit),
+    );
+    wait_until("登录任务接手", WAIT_LIMIT, || {
+        a.daemon_pid() == login.id()
+    });
+    assert_ne!(login.id(), Some(old));
     let again = a.multi_env(&args, &env);
     assert_eq!(again.code, 0, "{again:?}");
     assert_eq!(again.json["changed"], false);
     a.stop_sync();
+    assert!(
+        login
+            .wait_output("暂停后释放登录任务", WAIT_LIMIT)
+            .status
+            .success()
+    );
     assert_eq!(a.multi(&["run", "--login"]).code, 0);
     assert_eq!(a.status_json()["running"], false);
     a.start_sync();

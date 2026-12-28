@@ -14,16 +14,26 @@ fn refresh_recovers_a_sweep_killed_after_consuming_the_event() {
     lab.install();
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let gate = lab.root.join("pause");
-    let mut child = lab.command(DISK, &lab.repo())
+    let mut child = lab
+        .command(DISK, &lab.repo())
         .env("AIGIT_EXE", &lab.aigit)
-        .env("AIGIT_DISK_TEST_PAUSE", format!("after_review_verify:{}", gate.display()))
-        .arg("sweep").spawn().unwrap();
-    wait_for_ok("清理已经开始", || gate.join("reached").exists().then_some(()).ok_or("未到达"));
+        .env(
+            "AIGIT_DISK_TEST_PAUSE",
+            format!("after_review_verify:{}", gate.display()),
+        )
+        .arg("sweep")
+        .spawn()
+        .unwrap();
+    wait_for_ok("清理已经开始", || {
+        gate.join("reached").exists().then_some(()).ok_or("未到达")
+    });
     child.kill().unwrap();
     child.wait().unwrap();
     let out = lab.disk(&["_resume"]);
     assert_eq!(out.code, 0, "{out:?}");
-    wait_for_ok("清理续上", || (!cache.exists()).then_some(()).ok_or("还没清理"));
+    wait_for_ok("清理续上", || {
+        (!cache.exists()).then_some(()).ok_or("还没清理")
+    });
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! 按本仓库的登记核对未完成的工作。各插件用自己的锁和持久状态决定要不要启动。
 use crate::{Error, Result, aigit, git::Git, platform};
-use std::process::Command;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 pub mod service;
@@ -24,22 +24,39 @@ pub fn register(git: &Git, name: &str, enabled: bool) -> Result<bool> {
 /// 一家出错或超时不影响其他家。没有任何插件登记时也要核对 CLI。
 pub fn tick(git: &Git) -> Result<()> {
     let mut failures = Vec::new();
-    let check = |failures: &mut Vec<String>, name: &str, mut command: Command, input: Option<&[u8]>| {
-        command.env_remove("AIGIT_NO_RUNNER");
-        match platform::run_with_timeout(&mut command, input, Some(Duration::from_secs(30))) {
-            Ok(platform::TimedOutput::Completed(out)) if out.status.success() => (),
-            Ok(platform::TimedOutput::TimedOut { .. }) => failures.push(format!("{name}：核对超时")),
-            Ok(platform::TimedOutput::Completed(out)) => failures.push(format!("{name}：{} {}", out.status, String::from_utf8_lossy(&out.stderr))),
-            Err(e) => failures.push(format!("{name}：{e}")),
-        }
-    };
+    let check =
+        |failures: &mut Vec<String>, name: &str, mut command: Command, input: Option<&[u8]>| {
+            command.env_remove("AIGIT_NO_RUNNER");
+            match platform::run_with_timeout(&mut command, input, Some(Duration::from_secs(30))) {
+                Ok(platform::TimedOutput::Completed(out)) if out.status.success() => (),
+                Ok(platform::TimedOutput::TimedOut { .. }) => {
+                    failures.push(format!("{name}：核对超时"))
+                }
+                Ok(platform::TimedOutput::Completed(out)) => failures.push(format!(
+                    "{name}：{} {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                )),
+                Err(e) => failures.push(format!("{name}：{e}")),
+            }
+        };
     let mut cli = aigit::command(&git.common_dir);
     cli.arg("request");
-    check(&mut failures, "aigit", cli, Some(br#"{"protocol":2,"op":"main"}"#));
+    check(
+        &mut failures,
+        "aigit",
+        cli,
+        Some(br#"{"protocol":2,"op":"main"}"#),
+    );
     let locator = aigit::PluginLocator::load(git);
     for (key, value) in git.config_local_regexp(r"^aigit\.resume\.")? {
         let name = &key[PREFIX.len()..];
-        if value != "v1" || name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if value != "v1"
+            || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
             failures.push(format!("不支持的登记 {key}={value}"));
             continue;
         }
@@ -70,9 +87,20 @@ pub fn handoff(watch: &platform::ExeWatch) -> Result<()> {
 
 /// 只有派工插件登记了，才把一条后续消息交给卡片的原会话。是否有可续的卡由卡片判断。
 pub fn follow_up(cwd: &Path, address: &str, key: &str, text: &str) -> Result<Option<String>> {
-    let answer = crate::center::command_json(cwd, &[
-        "card", "follow-up", "--agent", address, "--key", key, "--text", text, "--json",
-    ])?;
+    let answer = crate::center::command_json(
+        cwd,
+        &[
+            "card",
+            "follow-up",
+            "--agent",
+            address,
+            "--key",
+            key,
+            "--text",
+            text,
+            "--json",
+        ],
+    )?;
     Ok(answer["card"].as_str().map(str::to_owned))
 }
 

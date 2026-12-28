@@ -150,7 +150,12 @@ fn wake_candidate(
 /// 已结束的会话只交给登记过的派工。沿用叫醒的收件人、前提和租约判断，
 /// 由任务卡核实会话归属。派工接下后仍由正常 hook 确认交付。
 pub(super) fn follow_up(state: &DirState) -> Result<(), String> {
-    let Some((host, session)) = state.session.host.as_deref().zip(state.session.id.as_deref()) else {
+    let Some((host, session)) = state
+        .session
+        .host
+        .as_deref()
+        .zip(state.session.id.as_deref())
+    else {
         return Ok(());
     };
     if state.session.ended.is_none() {
@@ -165,7 +170,10 @@ pub(super) fn follow_up(state: &DirState) -> Result<(), String> {
         return Ok(());
     }
     let Some((indices, text)) = delivery_wake::pick_todos(
-        state, |note| note.hears_actor(session, true), config.wait, now(),
+        state,
+        |note| note.hears_actor(session, true),
+        config.wait,
+        now(),
     ) else {
         return Ok(());
     };
@@ -173,13 +181,18 @@ pub(super) fn follow_up(state: &DirState) -> Result<(), String> {
     if !aigit_plugin_kit::resume::dispatch_enabled(&git).map_err(|e| e.message)? {
         return Ok(());
     }
-    let keys: Vec<_> = indices.iter().map(|&i| {
-        let note = &state.inbox.notes[i];
-        (&note.key, super::delivery::receipt::fingerprint(note))
-    }).collect();
-    let key = aigit_plugin_kit::hash::sha256_hex(&serde_json::to_vec(&keys).map_err(|e| e.to_string())?);
+    let keys: Vec<_> = indices
+        .iter()
+        .map(|&i| {
+            let note = &state.inbox.notes[i];
+            (&note.key, super::delivery::receipt::fingerprint(note))
+        })
+        .collect();
+    let key =
+        aigit_plugin_kit::hash::sha256_hex(&serde_json::to_vec(&keys).map_err(|e| e.to_string())?);
     aigit_plugin_kit::resume::follow_up(dir, &format!("{host}/{session}"), &key, &text)
-        .map(|_| ()).map_err(|e| e.message)
+        .map(|_| ())
+        .map_err(|e| e.message)
 }
 
 /// Upper bound on wake re-check passes when concurrent callers mark `wake_dirty`

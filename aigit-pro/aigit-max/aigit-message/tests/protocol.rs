@@ -47,6 +47,34 @@ fn saved(repo: &TestRepo) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_dispatched_session_gets_one_follow_up_even_after_repeated_sync() {
+    let repo = TestRepo::new("aigit-message", "follow-up", PROGRAM);
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    repo.init_aigit();
+    repo.config("aigit-card.ready.dispatch", "v1");
+    repo.write_exec(
+        repo.bin_dir.join("aigit-card"),
+        r#"#!/bin/sh
+test "$1" = follow-up && test "$3" = demo/s1 && test "$5" = a:1 || exit 1
+echo sent >> calls
+echo '{"ok":true,"card":"a1b2c3d4"}'
+"#,
+    );
+    let mut state = mail("a");
+    state["messages"]["a:1"]["to_agent"] = json!("demo");
+    state["messages"]["a:1"]["to_session"] = json!("s1");
+    for _ in 0..2 {
+        let result = receive(&repo, &[("a", state.clone())]);
+        assert_eq!(result.code, 0, "{result:?}");
+        let attempt = &result.json["result"]["deliveries"][0]["attempts"][0];
+        assert_eq!(attempt["outcome"]["status"], "dispatched", "{attempt}");
+        assert_eq!(attempt["outcome"]["card"], "a1b2c3d4");
+    }
+    assert_eq!(repo.read(&repo.repo, "calls"), "sent\n");
+}
+
+#[test]
 fn mixed_optional_reports_and_minimal_mail_survive_repeated_receive_and_republish() {
     let repo = TestRepo::new("aigit-message", "mixed", PROGRAM);
     let mut extended = mail("c");

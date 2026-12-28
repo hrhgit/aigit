@@ -155,16 +155,29 @@ fn ready(cards: &Cards) -> Vec<&str> {
 
 /// 对已经派出去的会话，后续消息就是一张接着做的卡。先写卡再通知，
 /// 回包丢失后用同一个消息号重试，仍只会开一张卡。
-pub fn follow_up(git: &Git, work: &Path, root: &Path, agent: &str, key: &str, text: &str) -> Result<Value> {
+pub fn follow_up(
+    git: &Git,
+    work: &Path,
+    root: &Path,
+    agent: &str,
+    key: &str,
+    text: &str,
+) -> Result<Value> {
     fs::create_dir_all(root)?;
     let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
-    let id = if let Some(card) = cards.items.iter().find(|c| c.message.as_deref() == Some(key) && c.agent.as_deref() == Some(agent)) {
+    let id = if let Some(card) = cards
+        .items
+        .iter()
+        .find(|c| c.message.as_deref() == Some(key) && c.agent.as_deref() == Some(agent))
+    {
         card.id.clone()
     } else {
         let Some(previous) = cards.items.iter().find(|c| {
-            c.agent.as_deref() == Some(agent) && c.plan.to.is_some()
-                && c.state == "done" && c.plan.on.is_none()
+            c.agent.as_deref() == Some(agent)
+                && c.plan.to.is_some()
+                && c.state == "done"
+                && c.plan.on.is_none()
         }) else {
             return Ok(json!({"ok":true,"card":null}));
         };

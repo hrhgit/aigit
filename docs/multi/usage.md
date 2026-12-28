@@ -35,7 +35,7 @@ aigit setup --remote origin --machine-name desktop
 
 普通远端初次安装默认共享草稿，`setup --remote` 和 `multi install` 重跑时沿用原选择。切换模式请明确给出一个模式选项。`--main-only` 限制以后的收发，早先已推到远端的引用仍然存在。需要清掉原来的草稿与现状单时，在仍启用现状单时先 `multi uninstall`，再按所需模式接入。启用 `--also` 和推前候选检查需要现状单。
 
-`--also` 可重复指定，先用 `git remote add` 登记对应远端。通知失败时回到轮询。`--service` 登记到当前用户的 Linux systemd、macOS LaunchAgents 或 Windows 登录计划任务，按仓库区分。暂停期间登录也保持暂停，卸载时一并撤掉。服务管理器报错时按提示修正后重跑。也可以只用默认的后台进程。
+`--also` 可重复指定，先用 `git remote add` 登记对应远端。通知失败时回到轮询。`--service` 登记到当前用户的 Linux systemd、macOS LaunchAgents 或 Windows 登录计划任务，按仓库区分。暂停期间登录也保持暂停，卸载时一并撤掉。服务管理器报错时按提示修正后重跑。也可以只用默认的后台进程。系统定时任务在进程退出后重新检查，见[自动接着做](../plugins/resume.md)。
 
 `aigit multi install <远端>` 里的 `<远端>` 是 git 远端名（传 URL 且未配置该远端时报 `usage`）。按五步执行，报错均带步骤号并停在当步，不悄悄降级；重跑幂等补齐；`--dry-run` 不写任何引用或配置，JSON 带 `changed: false`：
 
@@ -43,7 +43,7 @@ aigit setup --remote origin --machine-name desktop
 2. **核对远端**：远端名存在且连得上；连不上报 `offline`，无权限/认证失败报 `auth`。
 3. **核对历史**：先核对本机主分支名与远端已有活跃机器现状单及远端已有分支是否一致，不一致在动手前停下报 `branch_mismatch`（不改仓库、不劈成两条分支）；远端有 `main` 时核对共同提交，无共同提交报 `unrelated`。
 4. **写配置与登记**（持 `round.lock`）：用 `--replace-all` 写 `aigit-multi.remote`（`--main-only` 写 `versions = false`），清除本机旧的 `aigit-multi.paused`；`github.com` 仅在用户未自设 `pushInterval` 时写 `30` 并说明；登记 `aigit.onEvent`（6 种事件）和 `aigit.status`，再重读生效配置（全局 `versions = false` 时照实反映）。
-5. **第一轮同步与启动常驻**：走一轮写出第一份主干与现状单（远端拒收 `refs/aigit/*` 照常报 `refs_refused`；被注销接回与 `--moved` 搬家直接作为本轮参数），完成后释放 `round.lock` 并在后台拉起常驻同步程序。开始前明说未落地内容和主机名/路径会推上去（`versions = false` 时不说）。
+5. **第一轮同步与启动常驻**：走一轮写出第一份主干与现状单（远端拒收 `refs/aigit/*` 照常报 `refs_refused`；被注销接回与 `--moved` 搬家直接作为本轮参数），释放 `round.lock` 并在后台拉起常驻同步程序。首轮失败仍报错，由常驻继续重试。开始前明说未落地内容和主机名/路径会推上去（`versions = false` 时不说）。
 
 **等多久**：无推送通知时默认每 5 秒问一次远端：对面发布或落地后约 5 秒内看见；双机并发无冲突落地约 2 轮（实测约 10 秒）双向收敛；抢输让路需 2～3 轮（退回、合并推送、对端拉回，实测约 10～16 秒）两边才完全收敛。
 

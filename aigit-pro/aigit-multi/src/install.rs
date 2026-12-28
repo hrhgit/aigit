@@ -193,9 +193,10 @@ fn step5_finish_install(
         },
         Some(remote_refs),
     )
-    .map_err(|e| step_err(5, "第一轮同步", e))?;
+    .map_err(|e| step_err(5, "第一轮同步", e));
 
-    // 第一轮已写完并落盘，释放 round.lock 再后台拉起常驻，避免新常驻等待本进程放锁。
+    // 到这里登记已生效。即使首轮断网，也要把后续重试交给常驻程序。
+    // 先放锁，避免新常驻等待本进程放锁。
     drop(round_lock);
     let service = opts.service || cfg.service;
     let service_changed = service
@@ -208,6 +209,7 @@ fn step5_finish_install(
         true
     };
 
+    let outcome = outcome?;
     let site = repo.site();
     let final_rel = outcome.trunk_relation.unwrap_or(Relation::Same);
     let inherited_main_only = !opts.main_only && !cfg.versions;

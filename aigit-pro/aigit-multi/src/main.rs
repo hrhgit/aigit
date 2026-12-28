@@ -200,7 +200,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             cli.global.say(val, text);
         }
         Cmd::Resume => {
-            if !repo.is_daemon_running()? && aigit_multi::config::Config::load(&repo)?.idle_exit == 0 {
+            if !repo.is_daemon_running()?
+                && aigit_multi::config::Config::load(&repo)?.idle_exit == 0
+            {
                 events::handle(&repo)?;
             }
         }

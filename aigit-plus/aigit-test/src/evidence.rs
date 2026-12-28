@@ -177,7 +177,8 @@ impl Evidence {
                 continue;
             }
             if failing
-                && (rec.timed_out || self.prev_unverified.contains(&unit.key)
+                && (rec.timed_out
+                    || self.prev_unverified.contains(&unit.key)
                     || (unit.whole_tree && tree_changed(repo, rec, main)?))
             {
                 self.rechecks.insert(unit.key.clone());

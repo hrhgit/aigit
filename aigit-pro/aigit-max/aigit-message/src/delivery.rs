@@ -80,13 +80,20 @@ pub fn deliver(
                 }
             }
         }
-        if attempts.is_empty() && directed && dispatch_enabled
+        if attempts.is_empty()
+            && directed
+            && dispatch_enabled
             && let Some((agent, session)) = message.to_agent.as_deref().map(split_address)
             && let Some(session) = session.or_else(|| message.target_session())
             && filter.is_none_or(|(host, id)| host == agent && id.is_none_or(|id| id == session))
         {
             let address = format!("{agent}/{session}");
-            if let Some(card) = aigit_plugin_kit::resume::follow_up(start, &address, &message.id, &format_message(message))? {
+            if let Some(card) = aigit_plugin_kit::resume::follow_up(
+                start,
+                &address,
+                &message.id,
+                &format_message(message),
+            )? {
                 let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
                 record(git, &message.id, agent, &attempt, false)?;
                 attempts.push(attempt);
@@ -119,9 +126,15 @@ pub fn deliver(
                 {
                     continue;
                 }
-                if directed && dispatch_enabled && message.to_agent.is_none()
+                if directed
+                    && dispatch_enabled
+                    && message.to_agent.is_none()
                     && let Some(card) = aigit_plugin_kit::resume::follow_up(
-                        start, &format!("{agent}/{session}"), &message.id, &format_message(message))?
+                        start,
+                        &format!("{agent}/{session}"),
+                        &message.id,
+                        &format_message(message),
+                    )?
                 {
                     let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
                     record(git, &message.id, agent, &attempt, false)?;

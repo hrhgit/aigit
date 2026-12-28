@@ -467,8 +467,8 @@ fn owns(
 }
 
 fn needs_wake(st: &DirState) -> bool {
-    wake::may_wake(st) && (st.inbox.wake_dirty
-        || st.inbox.notes.iter().any(|w| w.is_active_todo(&st.repo)))
+    wake::may_wake(st)
+        && (st.inbox.wake_dirty || st.inbox.notes.iter().any(|w| w.is_active_todo(&st.repo)))
 }
 
 /// 到期的等待和租约由原来的挑选规则重新判断。
@@ -483,7 +483,8 @@ pub(super) fn resume(cwd: &Path) -> i32 {
             let Ok(state::ReadResult::Ok(st)) = entry.result else {
                 return None;
             };
-            if st.session.ended.is_some() && st.inbox.notes.iter().any(|n| n.is_active_todo(&st.repo))
+            if st.session.ended.is_some()
+                && st.inbox.notes.iter().any(|n| n.is_active_todo(&st.repo))
                 && let Err(e) = wake::follow_up(&st)
             {
                 eprintln!("aigit-agent: {e}");

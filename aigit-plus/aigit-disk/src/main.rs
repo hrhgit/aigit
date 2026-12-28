@@ -22,7 +22,10 @@ fn install_about() -> String {
 }
 
 fn uninstall_about() -> String {
-    format!("从 {}、aigit.resume.disk 撤掉登记", format_point_keys(REGISTER_POINTS))
+    format!(
+        "从 {}、aigit.resume.disk 撤掉登记",
+        format_point_keys(REGISTER_POINTS)
+    )
 }
 
 #[derive(Parser)]

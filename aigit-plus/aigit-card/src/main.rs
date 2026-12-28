@@ -192,9 +192,13 @@ fn run(global: &Global, action: Action) -> Result<()> {
         let index = write(&git, &root, &mut cards, action, agent, &work)?;
         if ending {
             let card = &mut cards.items[index];
-            if card.agent.is_none() && card.plan.to.is_some()
-                && let Some(turn) = history.turns.iter().rfind(|t|
-                    t.dir == card.dir && Some(&t.agent) == card.plan.to.as_ref() && t.start >= card.start)
+            if card.agent.is_none()
+                && card.plan.to.is_some()
+                && let Some(turn) = history.turns.iter().rfind(|t| {
+                    t.dir == card.dir
+                        && Some(&t.agent) == card.plan.to.as_ref()
+                        && t.start >= card.start
+                })
             {
                 card.agent = Some(turn.identity());
                 card.save(&root)?;

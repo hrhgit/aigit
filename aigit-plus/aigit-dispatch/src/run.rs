@@ -130,7 +130,9 @@ fn stdin(running: &FileLock) -> Result<Stdio> {
 fn session(cwd: &Path, id: &str) -> Result<Option<String>> {
     let card = show(cwd, id)?;
     if card["message"].is_string() {
-        return Ok(text(&card, "agent").split_once('/').map(|(_, session)| session.to_owned()));
+        return Ok(text(&card, "agent")
+            .split_once('/')
+            .map(|(_, session)| session.to_owned()));
     }
     let turns = center::command_json(cwd, &["agent", "turns", "--json"])?;
     Ok(turns["turns"]

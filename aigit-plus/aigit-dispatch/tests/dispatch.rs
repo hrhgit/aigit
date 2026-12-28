@@ -40,6 +40,10 @@ native)
     fi ;;
   flaky) begin "$3"; [ -n "$3" ] || { echo 断网了; exit 1; } ;;
   mail) begin "$3"; aigit card done --result 收到 ;;
+  late) begin "$3"
+    aigit card done --result 收到
+    printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
+      aigit-agent host hook demo "$0" ;;
   stubborn) begin "$3"; echo mine > left.txt; aigit card done --result 没管落地 ;;
   killed) begin "$3"
     if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; fi ;;
@@ -167,18 +171,64 @@ fn a_late_message_resumes_only_the_dispatched_session_once() {
     let first = lab.send("mail", &[]);
     let card = lab.wait(&first, "done");
     let agent = card["agent"].as_str().unwrap_or_else(|| panic!("{card}"));
-    let args = ["follow-up", "--agent", agent, "--key", "mail:1", "--text", "接着检查"];
+    let args = [
+        "follow-up",
+        "--agent",
+        agent,
+        "--key",
+        "mail:1",
+        "--text",
+        "接着检查",
+    ];
     let next = lab.card(&args);
     assert_eq!(next.code, 0, "{next:?}");
     let id = next.json["card"].as_str().unwrap();
     assert_eq!(lab.wait(id, "done")["dir"], card["dir"]);
     assert_eq!(lab.card(&args).json["card"], id);
-    let none = lab.card(&["follow-up", "--agent", "codex/boss", "--key", "mail:2", "--text", "hello"]);
+    let none = lab.card(&[
+        "follow-up",
+        "--agent",
+        "codex/boss",
+        "--key",
+        "mail:2",
+        "--text",
+        "hello",
+    ]);
     assert!(none.json["card"].is_null(), "{none:?}");
     let requests = lab.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[1]["session"], agent.split_once('/').unwrap().1);
     assert!(requests[1]["prompt"].as_str().unwrap().contains("接着检查"));
+}
+
+#[test]
+fn a_todo_after_session_end_reaches_the_original_dispatched_agent() {
+    let lab = Lab::new("late-tell");
+    lab.repo.aigit(&lab.repo.repo, &["card", "install"]);
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let first = lab.send("late", &[]);
+    let card = lab.wait(&first, "done");
+    let dir = Path::new(card["dir"].as_str().unwrap());
+    let session = card["agent"].as_str().unwrap().split_once('/').unwrap().1;
+    let args = [
+        "agent",
+        "tell",
+        "--to",
+        session,
+        "--key",
+        "late",
+        "--todo",
+        "--text",
+        "再查一遍",
+    ];
+    let told = lab.repo.aigit(dir, &args);
+    assert_eq!(told["ok"], true, "{told}");
+    wait_for("续开原会话", || lab.requests().len() == 2);
+    let requests = lab.requests();
+    assert_eq!(requests[1]["session"], session);
+    assert!(requests[1]["prompt"].as_str().unwrap().contains("再查一遍"));
+    lab.card(&["_resume"]);
+    assert_eq!(lab.requests().len(), 2);
 }
 
 #[test]

@@ -88,7 +88,8 @@ pub fn configure(repo: &Repo, runner: &str, environment: Option<&str>) -> Result
         changed = true;
     }
     if changed_source && let Some(db) = StateDb::open_if_exists(&repo.state_dir)? {
-        db.conn().execute("DELETE FROM meta WHERE key=?1", [PENDING_FACT])?;
+        db.conn()
+            .execute("DELETE FROM meta WHERE key=?1", [PENDING_FACT])?;
     }
     if (changed_source || runner != "self") && repo.read_ref(REF)?.is_some() {
         repo.delete_ref(REF)?;
@@ -212,7 +213,8 @@ pub(crate) fn publish(repo: &Repo, db: &StateDb) -> Result<()> {
         .checked(|| "写测试结论".into())?
         .text();
     repo.update_ref(REF, &oid)?;
-    db.conn().execute("DELETE FROM meta WHERE key=?1", [PENDING_FACT])?;
+    db.conn()
+        .execute("DELETE FROM meta WHERE key=?1", [PENDING_FACT])?;
     Ok(())
 }
 

@@ -76,14 +76,14 @@ AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 | `tests/trunk_three_machines.rs` | 3 台机器固定种子交错落地与同步随机场景：最终主干一致、收敛、每笔落地要么生效要么被本机 `Aigit-Multi-Yield` 退回 |
 | `tests/run_lock.rs` | 强杀启动者后的锁释放和常驻程序、中心流退出，含远端先离线、恢复后继续同步、锁文件删除及无变量运行 |
 | `tests/remote_timeout.rs` | 远端命令超时强杀进程树、记 `timeout` 与 `offline_since`（不另报警）、分批推中途超时恢复、`remoteTimeout=0`、`status` 报本轮卡住、常驻超时退避恢复与断言失败不留残留进程、每轮远端命令次数合并校验 |
-| `tests/daemon_upgrade_and_health.rs` | 升级切换 `current`/替换程序后常驻一轮内自退出并由事件拉起新程序、程序不可读时不退出、`status` 报旧版本常驻与丢 `state.json` 兜底、连不上本机中心记日志不刷屏与 `center` 警报、同目录/`AIGIT_EXE` 找 `aigit`、多轮后 `/proc` 零僵尸子进程 |
+| `tests/daemon_upgrade_and_health.rs` | 升级切换 `current`/替换程序后常驻一轮内交接给新程序，不等事件、程序不可读时不退出、`status` 报旧版本常驻与丢 `state.json` 兜底、连不上本机中心记日志不刷屏与 `center` 警报、同目录/`AIGIT_EXE` 找 `aigit`、多轮后 `/proc` 零僵尸子进程 |
 | `tests/ux_lifecycle_and_messages.rs` | `install` 后后台常驻自启且不靠本机事件收对端落地、未运行报 `not_running`、`stop`/`start` 停用不被事件拉起与恢复补齐、`run` 两种情形输出、`merge_rules` 警报与改齐自动重发、`--dry-run` 顺序/机器计数不含已注销/进行中快照一致/“等下一轮推上去”、让路提交分段与只含让路的合并说明 |
 | `tests/version.rs` | `version` 文本与 JSON 契约 |
 | `tests/bench_large.rs`（`AIGIT_TEST_LONG=1`） | 3 机 × 200 改动（600 改动）量空转耗时/进程数、1 版收发耗时/进程数与远端字节数（实测结果见 `versions.md`） |
 | `tests/exchange_model.rs` | 五种模型分叉，核对父提交、退回范围、工作树、落地记录、事件、队列、重跑 |
 | `tests/sources.rs` | 只拉来源与主远端同时提供同一张单，断网、恢复、晚到、关闭、仅主干隔离 |
 | `tests/notify.rs` | 19，通知早于下一次轮询、主远端断开后直连、通知中断回轮询和重连 |
-| `tests/service.rs` | 登录启动预演、登记、重跑、卸载与文件归属 |
+| `tests/service.rs` | 登录启动预演、登记、强杀后接手、重跑、卸载与文件归属 |
 | `tests/facts.rs` | 多家提供方、选择方向、独立失败、卸装与 v1 接口 |
 | `tests/shared_tests.rs` | 指定运行机、三机红绿、作者待办、JUnit 消失和恢复、过期、环境、超时、运行机切换、未见草稿的落地和自动测试 |
 | `tests/server.rs` | 裸仓库预演与创建，重复安装，快进、拒收、临时对象、最终提交、身份、通知 |

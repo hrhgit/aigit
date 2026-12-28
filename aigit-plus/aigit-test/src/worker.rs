@@ -41,8 +41,11 @@ fn wake(repo: &Repo, refresh: bool) -> Result<()> {
             if let Err(err) = crate::fast::wake(repo, &config, refresh) {
                 eprintln!("aigit-test：快速检查未启动：{err}");
             }
-            if config.is_active() && !config.receives() && !is_worker_locked(&repo.state_dir)?
-                && (!refresh || untested_commit_readonly(repo, true)?.is_some()) {
+            if config.is_active()
+                && !config.receives()
+                && !is_worker_locked(&repo.state_dir)?
+                && (!refresh || untested_commit_readonly(repo, true)?.is_some())
+            {
                 spawn_worker(repo)?;
             }
         }
@@ -75,7 +78,10 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
 /// 同一次触发不能因为超时或收件人仍不在而一直重跑。
 fn retry_due(db: &StateDb) -> Result<bool> {
     Ok(!evidence::unverified(db)?.is_empty()
-        || db.list_blocks()?.iter().any(|b| b.timed_out || deliver::is_retryable_held(b)))
+        || db
+            .list_blocks()?
+            .iter()
+            .any(|b| b.timed_out || deliver::is_retryable_held(b)))
 }
 
 fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb)>> {

@@ -356,7 +356,10 @@ fn failed_fact_publication_resumes_without_retesting_or_a_new_landing() {
     install(&c);
     let marker = c.root.join("runs");
     for m in [ci, client] {
-        m.config("aigit-test.cmd", &format!("echo tested >> '{}'", marker.display()));
+        m.config(
+            "aigit-test.cmd",
+            &format!("echo tested >> '{}'", marker.display()),
+        );
     }
     let lock = ci.repo().join(".git/refs/aigit/facts/test.lock");
     std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
@@ -364,7 +367,9 @@ fn failed_fact_publication_resumes_without_retesting_or_a_new_landing() {
     call(ci, &["test", "run"], 2);
     std::fs::remove_file(lock).unwrap();
     call(ci, &["test", "_resume"], 0);
-    common::wait_for("补发测试结论", || ci.local_refs("refs/aigit/facts/test").len() == 1);
+    common::wait_for("补发测试结论", || {
+        ci.local_refs("refs/aigit/facts/test").len() == 1
+    });
     ci.run_once_ok();
     client.run_once_ok();
     assert_eq!(call(client, &["test", "run"], 0)["passed"], true);

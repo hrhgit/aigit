@@ -246,6 +246,11 @@ fn install_stops_at_each_error_step_with_exact_codes_and_step_numbers() {
     assert_ne!(refused.code, 0);
     assert_eq!(refused.json["error"], "refs_refused");
     assert!(refused.json["message"].as_str().unwrap().contains("步骤 5"));
+    assert_eq!(
+        a.status_json()["running"],
+        true,
+        "已登记的同步由常驻程序继续重试"
+    );
     assert!(
         a.status_json()["alarms"]
             .as_array()

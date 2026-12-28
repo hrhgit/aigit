@@ -158,7 +158,7 @@ fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) 
         match wait_for_next(repo, ctx) {
             WaitEvent::ConfigStop => {
                 set_daemon_meta(repo, None, None);
-            return Ok(false);
+                return Ok(false);
             }
             WaitEvent::Run { woke_by_local } => {
                 if exe_changed(&ctx.exe_watch) {
@@ -169,7 +169,7 @@ fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) 
                 }
                 if !run_daemon_round(repo, ctx) {
                     set_daemon_meta(repo, None, None);
-            return Ok(false);
+                    return Ok(false);
                 }
                 if exe_changed(&ctx.exe_watch) {
                     return upgrade(repo);
@@ -193,12 +193,12 @@ fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) 
                     ctx.last_local_activity = Instant::now();
                     if !run_daemon_round(repo, ctx) {
                         set_daemon_meta(repo, None, None);
-            return Ok(false);
+                        return Ok(false);
                     }
                     continue;
                 }
                 set_daemon_meta(repo, None, None);
-            return Ok(false);
+                return Ok(false);
             }
         }
     }

@@ -10,22 +10,29 @@ fn timer_runs_all_registered_checks_even_if_one_fails() {
     repo.init_aigit();
     let cfg = repo.root.join("xdg");
     let env = [("XDG_CONFIG_HOME", cfg.to_str().unwrap())];
-    repo.write_exec(repo.bin_dir.join("systemctl"),
+    repo.write_exec(
+        repo.bin_dir.join("systemctl"),
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$XDG_CONFIG_HOME/operations"
-"#);
+"#,
+    );
     let run = |arg| repo.aigit_raw(&repo.repo, &["resume", arg], &env, None);
     let installed = run("install");
     assert_eq!(installed.code, 0, "{installed:?}");
     let log = fs::read_to_string(cfg.join("operations")).unwrap();
-    assert!(log.contains("enable --now aigit-resume-") && log.contains(".timer"), "{log}");
+    assert!(
+        log.contains("enable --now aigit-resume-") && log.contains(".timer"),
+        "{log}"
+    );
     assert_eq!(run("install").json["changed"], false);
     repo.config("aigit.resume.broken", "v1");
     repo.config("aigit.resume.work", "v1");
-    repo.write_exec(repo.bin_dir.join("aigit-work"),
+    repo.write_exec(
+        repo.bin_dir.join("aigit-work"),
         r#"#!/bin/sh
 test "$1" = _resume && touch checked
-"#);
+"#,
+    );
     let failed = run("run");
     assert_eq!(failed.json["error"], "resume", "{failed:?}");
     assert!(repo.repo.join(".git/checked").exists());
