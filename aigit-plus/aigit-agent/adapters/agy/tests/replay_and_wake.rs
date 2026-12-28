@@ -526,6 +526,14 @@ fn missing_sibling_never_uses_path_or_the_request_directory() {
     std::os::unix::fs::symlink(AGY_BIN, &adapter).unwrap();
     let dir = tmp.path().join("work");
     fs::create_dir(&dir).unwrap();
+    // A plain Git repository keeps discovery from reaching an enclosing AIGit
+    // repository when the test runner puts TMPDIR inside it.
+    let init = Command::new(platform::git_program())
+        .current_dir(&dir)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
     write_exec(
         dir.join("aigit-agent"),
         "#!/bin/sh\necho invoked > called\n",
