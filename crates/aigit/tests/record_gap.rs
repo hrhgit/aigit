@@ -299,7 +299,9 @@ fn ignored_files_are_omitted_and_gitlinks_are_detected() {
     assert_eq!(status(&lab, &work)["record"]["reason"], "unsupported_path");
 }
 
-#[cfg(unix)]
+// macOS 无法在本地文件系统上创建这个文件名。原始字节到状态的转换在
+// workdir::record_check 的单元测试中跨平台验证。
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_paths_are_reported() {
     use std::os::unix::ffi::OsStrExt;

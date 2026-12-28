@@ -353,6 +353,22 @@ mod tests {
         fs::write(&exe, "bin").unwrap();
         assert!(is_bin_fresh(&exe, &root, "app"));
 
+        // A checkout can change the embedded commit without changing any sources.
+        let git = root.join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("refs/heads/main"), "1".repeat(40)).unwrap();
+        assert!(!is_bin_fresh(&exe, &root, "app"));
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(&exe, "bin").unwrap();
+        assert!(is_bin_fresh(&exe, &root, "app"));
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(git.join("refs/heads/main"), "2".repeat(40)).unwrap();
+        assert!(!is_bin_fresh(&exe, &root, "app"));
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(&exe, "bin").unwrap();
+
         // Editing dev-dependency does NOT invalidate the bin.
         std::thread::sleep(Duration::from_millis(25));
         fs::write(

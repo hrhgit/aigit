@@ -56,6 +56,15 @@ impl Record {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn non_utf8_paths_are_reported_as_unsupported() {
+    let error = path_to_utf8(b"bad-\xff".to_vec()).unwrap_err();
+    let record = Record::failed(error).report();
+    assert_eq!(record["state"], "unknown");
+    assert_eq!(record["reason"], "unsupported_path");
+}
+
 pub(crate) struct RecordCheck {
     pub(crate) record: Record,
     pub(crate) last_version: Option<String>,
