@@ -62,7 +62,7 @@ impl Failure {
             base: snap.version_base.as_ref().or(snap.base.as_ref())?.clone(),
             definition: definition(&call.place.root).ok()?,
             local_block,
-            signature: signature(target, &call.diagnostics),
+            signature: signature(target, call.diagnostics),
         })
     }
 
@@ -141,13 +141,27 @@ pub(super) fn recheck(state: &mut DirState, place: &Place, snap: &Snapshot) {
 /// A diagnosis can arrive after the last turn. Query the live version before
 /// taking the state lock, then review the current failures under that lock.
 pub(in crate::core) fn review_idle(data: &Path, observed: &DirState) -> Result<(), String> {
-    if observed.landing.review.is_empty() {
+    let pending = &observed.landing.review;
+    if !pending
+        .values()
+        .any(|f| Some(&f.version) == observed.repo.version.as_ref())
+    {
         return Ok(());
     }
     let Some(place) = Place::locate_at(Path::new(&observed.dir)) else {
         return Ok(());
     };
     if !same_dir(&place.data(), data) {
+        return Ok(());
+    }
+    // Most ticks have no new evidence. Only start the CLI for a likely match,
+    // then read the evidence again under the lock in case either side changed.
+    let candidate = reports(&place).any(|report| {
+        pending
+            .values()
+            .any(|failure| failure.source(&place, &report).is_some())
+    });
+    if !candidate {
         return Ok(());
     }
     let status = Client::new(&place.root)

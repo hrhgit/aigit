@@ -67,8 +67,8 @@ pub(in crate::core) struct LandingTrack {
     pub(super) checked_version: Option<String>,
     /// Check scopes (e.g. `"cargo test"`, `"pytest"`) that failed and
     /// have not passed since. Persists across sessions (`reset_session` keeps
-    /// it) until every recorded check passes, a newer landing succeeds, or the
-    /// change closes.
+    /// it) until each failure passes a rerun or is attributed to a peer, a
+    /// newer landing succeeds, or the change closes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) check_failed: BTreeSet<String>,
     /// Only scopes whose entire outstanding failure has comparable evidence.
