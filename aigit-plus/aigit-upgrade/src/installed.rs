@@ -100,7 +100,13 @@ impl Installed {
         ]);
         let (mut command, script) = if cfg!(windows) {
             let mut command = Command::new("powershell");
-            command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+            // 从 PowerShell 7 里运行时会继承它的模块路径，自带的 5.1 就找不到 Get-FileHash。
+            command.env_remove("PSModulePath").args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]);
             for arg in &mut args {
                 if let Some(name) = arg.strip_prefix("--") {
                     *arg = format!("-{}", name.replace('-', ""));
