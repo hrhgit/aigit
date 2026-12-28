@@ -1,5 +1,5 @@
 //! 按本仓库的登记核对未完成的工作。各插件用自己的锁和持久状态决定要不要启动。
-use crate::{Error, Result, aigit, git::Git, platform};
+use crate::{Error, Result, aigit, fsutil, git::Git, platform};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -22,7 +22,12 @@ pub fn register(git: &Git, name: &str, enabled: bool) -> Result<bool> {
 
 /// 用一次普通请求带起 CLI 自己的队列、跟进和事件投递。各插件独立核对，
 /// 一家出错或超时不影响其他家。没有任何插件登记时也要核对 CLI。
-pub fn tick(git: &Git) -> Result<()> {
+pub fn tick(git: &Git) -> Result<bool> {
+    // A timer and a sync daemon can visit the same repository. Keep the lock
+    // in the short-lived checker so daemon handoff does not release it early.
+    let Some(_lock) = fsutil::try_lock_exclusive(&git.data_dir.join("resume.lock"))? else {
+        return Ok(false);
+    };
     let mut failures = Vec::new();
     let check =
         |failures: &mut Vec<String>, name: &str, mut command: Command, input: Option<&[u8]>| {
@@ -69,7 +74,7 @@ pub fn tick(git: &Git) -> Result<()> {
         check(&mut failures, name, command, None);
     }
     if failures.is_empty() {
-        Ok(())
+        Ok(true)
     } else {
         Err(Error::new("resume", failures.join("\n")))
     }

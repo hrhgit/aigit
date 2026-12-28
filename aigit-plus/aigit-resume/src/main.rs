@@ -34,8 +34,12 @@ fn run(cli: &Cli) -> Result<()> {
     let git = Git::discover(&cli.global.start()?, false)?;
     let (changed, text) = match cli.action {
         Action::Run => {
-            resume::tick(&git)?;
-            (false, "已核对后台工作")
+            let text = if resume::tick(&git)? {
+                "已核对后台工作"
+            } else {
+                "后台工作正在核对"
+            };
+            (false, text)
         }
         Action::Install => (
             resume::service::configure(&git, "resume", "run", false)?,

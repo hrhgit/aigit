@@ -51,6 +51,7 @@ pub(crate) struct RoundPlan {
     pub part_round: bool,
     /// The configuration this round ran under (`meta['config_def']`).
     pub config_def: String,
+    pub automatic_retry: bool,
     pub received: Option<crate::shared::Received>,
     pub passed: bool,
     /// Optional human-facing notice when a round ran but stayed inconclusive.
@@ -307,6 +308,13 @@ pub(crate) fn commit_round(
                 [main_commit],
             )?;
         }
+    }
+    if round.automatic_retry {
+        state::set_meta_tx(
+            &tx,
+            evidence::META_AUTO_RETRY,
+            &evidence::retry_identity(main_commit, &round.config_def),
+        )?;
     }
     state::set_meta_tx(&tx, "last_tested", main_commit)?;
     if round.passed {

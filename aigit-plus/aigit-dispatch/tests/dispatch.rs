@@ -14,7 +14,7 @@ case "$1" in
 metadata)
   [ -e "$0.models" ] && list=true || list=false
   printf '{"version":1,"id":"demo","session_launch":true,"unattended_launch":true,"session_recent":true,"model_list":%s}\n' $list ;;
-recent) echo '{"version":1,"id":"demo","ok":true,"said":[{"at":5,"who":"agent","text":"在看"}]}' ;;
+recent) cat >/dev/null; echo '{"version":1,"id":"demo","ok":true,"said":[{"at":5,"who":"agent","text":"在看"}]}' ;;
 models) cat "$0.models" ;;
 launch)
   read -r line
@@ -527,6 +527,18 @@ fn a_dispatched_sender_is_brought_back_when_its_own_card_ends() {
     wait_for("发卡的会话接着做完", || {
         again().first().is_some_and(|c| c["state"] == "done")
     });
+    for _ in 0..3 {
+        let resumed = lab.card(&["_resume"]);
+        assert_eq!(resumed.code, 0, "{resumed:?}");
+        lab.repo.aigit(&lab.repo.repo, &["agent", "_resume"]);
+        let recent = lab.card(&["show", &first, "--recent", "3"]);
+        assert_eq!(
+            recent.json["card"]["recent"][0]["text"], "在看",
+            "{recent:?}"
+        );
+    }
+    assert_eq!(cards().len(), 3, "{:?}", cards());
+    assert_eq!(lab.requests().len(), 3, "{:?}", lab.requests());
     let again = again();
     assert_eq!(again.len(), 1, "{again:?}");
     let shown = lab.show(again[0]["id"].as_str().unwrap());

@@ -239,6 +239,33 @@ pub(crate) fn matches(db: &StateDb, config: &Config) -> Result<bool> {
         || db.get_meta(evidence::META_CONFIG_DEF)?.as_deref() == Some(&binding(config)?))
 }
 
+/// An idle multi daemon can skip importing an unchanged fact. Check the
+/// receiver's saved delivery state independently of remote activity.
+pub(crate) fn delivery_due(repo: &Repo, config: &Config, main: &str) -> Result<bool> {
+    let Some(db) = StateDb::open_if_exists(&db_dir(repo, config))? else {
+        return Ok(false);
+    };
+    Ok(matches(&db, config)?
+        && db.get_meta("last_tested")?.as_deref() == Some(main)
+        && (round_commit::has_pending_note(&db)?
+            || deliver::has_pending_tells(&db)?
+            || db.list_blocks()?.iter().any(deliver::is_retryable_held)))
+}
+
+/// Called under the same worker lock as importing a new shared test fact.
+pub(crate) fn resume_delivery(repo: &Repo, config: &Config) -> Result<()> {
+    if config.is_active()
+        && let Some(main) = repo.main_commit()?
+        && delivery_due(repo, config, &main)?
+    {
+        let db = StateDb::open(&db_dir(repo, config))?;
+        round_commit::flush_pending_note(repo, &db)?;
+        deliver::flush_pending_tells(repo, &db, config)?;
+        deliver::retry_held(repo, &db, config, &main)?;
+    }
+    Ok(())
+}
+
 fn validate_id(value: &str) -> Result<()> {
     if !matches!(value.len(), 40 | 64) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return err("format", "测试事实里的对象号无效");
@@ -304,8 +331,8 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     let previous = db.get_meta("received_oid")?;
     if previous.as_deref() == Some(blob)
         && db.get_meta("received_status")?.as_deref() == Some("settled")
-        && !db.list_blocks()?.iter().any(deliver::is_retryable_held)
     {
+        deliver::retry_held(repo, &db, config, &main)?;
         return Ok("unchanged");
     }
     let plan = plan_result(repo, &db, config, result, blob)?;

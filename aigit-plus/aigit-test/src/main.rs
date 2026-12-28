@@ -227,6 +227,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let opts = RunOpts {
                 force_all: *all,
                 fresh: *fresh,
+                ..RunOpts::default()
             };
             let report = worker::run_foreground(&discover()?, opts)?;
             let (text, code) = (render_run_text(&report), run_exit_code(&report));

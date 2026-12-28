@@ -42,9 +42,12 @@ fn wake(repo: &Repo, refresh: bool) -> Result<()> {
                 eprintln!("aigit-test：快速检查未启动：{err}");
             }
             if config.is_active()
-                && !config.receives()
                 && !is_worker_locked(&repo.state_dir)?
-                && (!refresh || untested_commit_readonly(repo, true)?.is_some())
+                && if refresh {
+                    untested_commit_readonly(repo, true)?.is_some()
+                } else {
+                    !config.receives()
+                }
             {
                 spawn_worker(repo)?;
             }
@@ -72,19 +75,33 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
     Ok(())
 }
 
-/// What there is to test now: the configuration, main and the state, when
-/// testing is on and a round is due (main is new, or the configuration changed).
-/// 超时和可恢复的投递失败由下一次触发再试。放锁复查时只查新工作，
-/// 同一次触发不能因为超时或收件人仍不在而一直重跑。
-fn retry_due(db: &StateDb) -> Result<bool> {
-    Ok(!evidence::unverified(db)?.is_empty()
-        || db
-            .list_blocks()?
-            .iter()
-            .any(|b| b.timed_out || deliver::is_retryable_held(b)))
+/// Select a normal round for new work, or one automatic supplement for a
+/// completed but inconclusive round on the same main and definition.
+fn due_round(db: &StateDb, config: &Config, main: &str, retry: bool) -> Result<Option<RunOpts>> {
+    if db.get_meta("last_tested")?.as_deref() != Some(main) {
+        return Ok(Some(RunOpts::default()));
+    }
+    let definition = evidence::config_def_for(config);
+    if db.get_meta(evidence::META_CONFIG_DEF)?.as_deref() != Some(&definition) {
+        return Ok(Some(RunOpts::default()));
+    }
+    let incomplete =
+        !evidence::unverified(db)?.is_empty() || db.list_blocks()?.iter().any(|b| b.timed_out);
+    if !incomplete {
+        return Ok(evidence::round_due(db, config, main)?.then(RunOpts::default));
+    }
+    if !retry {
+        return Ok(None);
+    }
+    let used = db.get_meta(evidence::META_AUTO_RETRY)?.as_deref()
+        == Some(&evidence::retry_identity(main, &definition));
+    Ok((!used).then(|| RunOpts {
+        automatic_retry: true,
+        ..RunOpts::default()
+    }))
 }
 
-fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb)>> {
+fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb, RunOpts)>> {
     let config = Config::load(repo)?;
     if !config.is_active() || config.receives() {
         return Ok(None);
@@ -93,10 +110,10 @@ fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb)
         return Ok(None);
     };
     let db = StateDb::open(&repo.state_dir)?;
-    if !(evidence::round_due(&db, &config, &main)? || retry && retry_due(&db)?) {
+    let Some(opts) = due_round(&db, &config, &main, retry)? else {
         return Ok(None);
-    }
-    Ok(Some((config, main, db)))
+    };
+    Ok(Some((config, main, db, opts)))
 }
 
 /// Read-only post-drop check for whether main still needs testing or pending
@@ -104,20 +121,24 @@ fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb)
 /// or quarantining outside `worker.lock`.
 fn untested_commit_readonly(repo: &Repo, retry: bool) -> Result<Option<String>> {
     let config = Config::load(repo)?;
-    if !config.is_active() || config.receives() {
+    if !config.is_active() {
         return Ok(None);
     }
     let Some(main) = repo.main_commit()? else {
         return Ok(None);
     };
+    if config.receives() {
+        let due = retry && crate::shared::delivery_due(repo, &config, &main)?;
+        return Ok(due.then_some(main));
+    }
     let due = match StateDb::open_if_exists(&repo.state_dir)? {
         Some(db) => {
             db.get_meta(crate::shared::PENDING_FACT)?.is_some()
                 || db.get_running()?.is_some()
                 || deliver::has_pending_tells(&db)?
                 || round_commit::has_pending_note(&db)?
-                || evidence::round_due(&db, &config, &main)?
-                || retry && retry_due(&db)?
+                || due_round(&db, &config, &main, retry)?.is_some()
+                || retry && db.list_blocks()?.iter().any(deliver::is_retryable_held)
         }
         None => true,
     };
@@ -145,6 +166,10 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         let Some(lock) = WorkerLock::try_acquire(&repo.state_dir)? else {
             return Ok(());
         };
+        let config = Config::load(repo)?;
+        if config.receives() {
+            return crate::shared::resume_delivery(repo, &config);
+        }
         let tested = (|| -> Result<()> {
             if let Ok(db) = StateDb::open(&repo.state_dir) {
                 cleanup_stale_running(&db, repo)?;
@@ -154,9 +179,19 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
                     deliver::flush_pending_tells(repo, &db, &config)?;
                 }
             }
-            while let Some((config, main, db)) = untested(repo, retry)? {
+            while let Some((config, main, db, opts)) = untested(repo, retry)? {
                 retry = false;
-                engine::test_commit(repo, &db, &config, &main, RunOpts::default())?;
+                engine::test_commit(repo, &db, &config, &main, opts)?;
+            }
+            if retry {
+                retry = false;
+                let config = Config::load(repo)?;
+                if config.is_active() && !config.receives() {
+                    let db = StateDb::open(&repo.state_dir)?;
+                    if let Some(main) = db.get_meta("last_tested")? {
+                        deliver::retry_held(repo, &db, &config, &main)?;
+                    }
+                }
             }
             Ok(())
         })();

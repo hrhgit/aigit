@@ -153,6 +153,41 @@ pub fn stage_failure_delivery(repo: &Repo, config: &Config, rec: &mut BlockRecor
     }
 }
 
+/// Re-stage held failures using their existing test evidence. The address and
+/// outbox entry must be saved together before calling the agent.
+pub(crate) fn retry_held(repo: &Repo, db: &StateDb, config: &Config, main: &str) -> Result<()> {
+    let previous: Vec<_> = db
+        .list_blocks()?
+        .into_iter()
+        .filter(|b| is_retryable_held(b) && config.has_unit_key(&b.block_key))
+        .collect();
+    if previous.is_empty() {
+        return Ok(());
+    }
+    let mut current = previous.clone();
+    for rec in &mut current {
+        if let Some(culprit) = rec.culprit_commit.clone() {
+            stage_failure_delivery(repo, config, rec, &culprit);
+        }
+    }
+    let pending = plan_failures(
+        &previous,
+        &current,
+        main,
+        &crate::evidence::unverified(db)?,
+        |_| false,
+    );
+    let tx = db.immediate_tx()?;
+    for rec in &current {
+        upsert_block_tx(&tx, rec)?;
+    }
+    for item in &pending {
+        upsert_pending_tell_tx(&tx, item)?;
+    }
+    tx.commit()?;
+    flush_pending_tells(repo, db, config)
+}
+
 /// Drain every persisted `pending_tells` row against `aigit-agent`.
 pub fn flush_pending_tells(repo: &Repo, db: &StateDb, config: &Config) -> Result<()> {
     for p in list_pending_tells(db)? {

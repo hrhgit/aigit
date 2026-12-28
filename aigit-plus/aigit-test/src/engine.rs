@@ -57,6 +57,8 @@ pub struct RunOpts {
     pub force_all: bool,
     /// `--fresh`: every block, no outcome taken from cache, rebuilds read sets.
     pub fresh: bool,
+    /// One automatic supplement of an inconclusive round.
+    pub automatic_retry: bool,
 }
 
 /// What one round starts from: the records before it and the main it tests.
@@ -149,6 +151,7 @@ pub fn test_commit(
     };
     finalize_round(repo, config, &ev, &base, &units, &mut round);
     round.config_def = ev.config_def();
+    round.automatic_retry = opts.automatic_retry;
     round.refresh_update = plan_refresh(
         &mut ctx,
         &base,

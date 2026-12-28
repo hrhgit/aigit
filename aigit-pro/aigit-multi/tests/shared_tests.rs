@@ -164,7 +164,24 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     let mismatch = call(observer, &["test", "status"], 0);
     assert_eq!(mismatch["shared"]["state"], "different_suite", "{mismatch}");
     assert!(mismatch["last_tested"].is_null());
+
+    // The receiver has already imported this result when delivery fails.
+    // Restoring the plugin alone does not change any remote refs.
+    let agent = author
+        .inner
+        .bin_dir
+        .join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
+    let saved = agent.with_extension("saved");
+    std::fs::rename(&agent, &saved).unwrap();
     author.run_once_ok();
+    let held = call(author, &["test", "status"], 0);
+    assert_eq!(held["held"][0]["reason"], "no_agent", "{held}");
+    std::fs::rename(saved, agent).unwrap();
+    call(author, &["test", "_resume"], 0);
+    common::wait_for("the receiver retries the stored notification", || {
+        notes(author).len() == 1
+    });
+
     assert_eq!(call(author, &["test", "run"], 1)["passed"], false);
     let status = call(author, &["test", "status"], 0);
     assert_eq!(

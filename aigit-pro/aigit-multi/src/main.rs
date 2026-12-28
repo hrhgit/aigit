@@ -109,6 +109,8 @@ enum Cmd {
     OnEvent,
     #[command(name = "_resume", hide = true)]
     Resume,
+    #[command(name = "_resume-tick", hide = true)]
+    ResumeTick,
 }
 
 fn main() {
@@ -205,6 +207,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             {
                 events::handle(&repo)?;
             }
+        }
+        Cmd::ResumeTick => {
+            aigit_plugin_kit::resume::tick(&repo)?;
         }
         Cmd::OnEvent => {
             let mut sink = Vec::new();

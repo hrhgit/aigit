@@ -345,8 +345,16 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
 
         if Instant::now() >= ctx.next_resume {
             ctx.next_resume = Instant::now() + Duration::from_secs(60);
-            if let Err(error) = aigit_plugin_kit::resume::tick(repo) {
-                log_daemon(repo, &error.message);
+            if let Err(error) = platform::invoked_exe().and_then(|exe| {
+                platform::spawn_detached(
+                    &exe,
+                    &["_resume-tick"],
+                    &repo.common_dir,
+                    &repo.daemon_log_path(),
+                    &[("AIGIT_EXE", &aigit_plugin_kit::aigit::exe())],
+                )
+            }) {
+                log_daemon(repo, &format!("后台核对启动失败：{error}"));
             }
         }
         if ctx.notifications.changed() {

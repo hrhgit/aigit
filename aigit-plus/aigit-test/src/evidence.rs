@@ -38,6 +38,13 @@ const DEF_VERSION: &str = "def1";
 pub(crate) const META_CONFIG_DEF: &str = "config_def";
 /// JSON list of unit keys whose failure the last round did not confirm.
 pub(crate) const META_UNVERIFIED: &str = "unverified";
+/// The main and definition whose completed automatic supplement used the budget.
+pub(crate) const META_AUTO_RETRY: &str = "auto_retry";
+
+pub(crate) fn retry_identity(main: &str, definition: &str) -> String {
+    format!("{main}:{definition}")
+}
+
 /// The main of the last round that settled every named block (`part` mode).
 pub(crate) const META_PART_TESTED: &str = "part_tested";
 
