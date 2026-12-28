@@ -104,16 +104,49 @@ pub fn directory(git: &Git) -> Result<Directory> {
 }
 
 pub fn live(start: &Path) -> Vec<AgentSession> {
-    let Some((true, status)) = aigit::json(start, &["agent", "status", "--json"]) else {
-        return Vec::new();
-    };
-    status["dirs"]
-        .as_array()
+    live_rows(start)
         .into_iter()
-        .flatten()
-        .filter(|row| row["session_ended"].is_null())
-        .filter_map(entry)
+        .filter(|row| row.get("session_ended").is_none_or(Value::is_null))
+        .filter_map(|row| entry(&row))
         .collect()
+}
+
+fn live_rows(start: &Path) -> Vec<Value> {
+    match aigit::json(start, &["agent", "status", "--json"]) {
+        Some((true, status)) if status["ok"] == true => {
+            status["dirs"].as_array().cloned().unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// An old idle observation, a saved session index, or a pending local note
+/// cannot authorize a replay after a lost handoff.
+pub fn retry_target(
+    start: &Path,
+    agent: &str,
+    session: &str,
+    dir: &str,
+    key: &str,
+    attempted_at: i64,
+) -> Option<AgentSession> {
+    let rows = live_rows(start);
+    let mut matches = rows.iter().filter(|row| {
+        row["agent"] == agent && row["session"] == session && row["session_ended"].is_null()
+    });
+    let row = matches.next()?;
+    if matches.next().is_some()
+        || row["dir"] != dir
+        || row["idle_confirmed"] != true
+        || row["idle"].as_i64().is_none_or(|idle| idle <= attempted_at)
+        || row["held"]
+            .as_array()?
+            .iter()
+            .any(|note| note["from"] == "tell" && note["key"] == key)
+    {
+        return None;
+    }
+    entry(row)
 }
 
 /// Shared snapshots may be stale. Look up actual recipients locally.

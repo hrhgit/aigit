@@ -17,7 +17,8 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
 }
 
 pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
-    // A queue entry can outlive the turn, and a hook prompt may stay off disk.
+    // Hook context is persisted, but a native queue entry can outlive the
+    // turn and is absent from the transcript until consumed.
     recent::find_marker(open(session)?, marker, false, delivered)
 }
 

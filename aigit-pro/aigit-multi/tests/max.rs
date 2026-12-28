@@ -468,7 +468,7 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
     install_queue_recorder(receiver);
     saved_thread(receiver, session);
     let dest = receiver.machine_id();
-    assert_ok(&run(
+    let sent = assert_ok(&run(
         sender,
         "message",
         &[
@@ -493,11 +493,11 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
         assert_eq!(attempt["answer"]["queued"], true);
         assert_eq!(attempt["steer_error"], "server_unavailable");
     }
-    let body = format!("来自 {} 的跨机器消息：下一轮", sender.machine_id());
+    let body = message_text(sender, &sent, "下一轮");
     let args = std::fs::read_to_string(log).unwrap();
     assert_eq!(
-        args.lines().collect::<Vec<_>>(),
-        ["queue", "--thread", session, "--message", &body, "--resume"]
+        args,
+        format!("queue\n--thread\n{session}\n--message\n{body}\n--resume\n")
     );
     cluster.stop_and_assert_clean();
 }
@@ -550,7 +550,7 @@ fn busy_session_without_control_gets_the_message_at_one_tool_only() {
     hook("UserPromptSubmit");
     let dest = receiver.machine_id();
     let text = "同一轮里补充细节";
-    assert_ok(&run(
+    let sent = assert_ok(&run(
         sender,
         "message",
         &[
@@ -573,10 +573,7 @@ fn busy_session_without_control_gets_the_message_at_one_tool_only() {
     };
     check();
     let first = hook("PostToolUse");
-    let expected = format!(
-        "aigit 转交：来自 {} 的跨机器消息：{text}",
-        sender.machine_id()
-    );
+    let expected = format!("aigit 转交：{}", message_text(sender, &sent, text));
     assert_eq!(
         first["hookSpecificOutput"]["additionalContext"], expected,
         "{first}"
@@ -627,7 +624,7 @@ fn direct_messages_steer_the_current_turn_during_sync_once_each_way() {
         };
         let sent = assert_ok(&run(sender, "message", &args));
         assert_eq!(sent["sync_after"], Value::Null);
-        let body = format!("来自 {} 的跨机器消息：{text}", sender.machine_id());
+        let body = message_text(sender, &sent, text);
         let server = app_server(servers[1 - index].take().unwrap(), target, &body);
         receiver.run_once_ok();
         server.join().unwrap();
@@ -643,6 +640,14 @@ fn direct_messages_steer_the_current_turn_during_sync_once_each_way() {
         );
     }
     cluster.stop_and_assert_clean();
+}
+
+fn message_text(sender: &Machine, sent: &Value, text: &str) -> String {
+    let id = sent["message"]["id"].as_str().unwrap();
+    format!(
+        "来自 {} 的跨机器消息：\n[aigit-message:{id}]\n{text}",
+        sender.machine_id()
+    )
 }
 
 #[test]

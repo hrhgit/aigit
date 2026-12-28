@@ -1,12 +1,17 @@
 //! A directed message is delivered during sync. Manual inbox reads reuse the
 //! same local receipt, even when the session has since changed directories.
-use crate::{sessions, store, target::NEW_SESSION};
+mod receipts;
+mod recovery;
+
+use crate::{sessions, target::NEW_SESSION};
 use aigit_max_kit::{AgentSession, Message, MessageState, split_address};
 use aigit_plugin_kit::aigit::{
     SessionDelivery, TellAction, TellOutcome, TellReq, TellTarget, send_tell,
 };
 use aigit_plugin_kit::tell::TellRecipient;
-use aigit_plugin_kit::{Error, Result, fsutil, git::Git};
+use aigit_plugin_kit::{Result, git::Git, now};
+use receipts::Receipts;
+use recovery::Recovery;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,39 +28,6 @@ pub fn automatic(
     deliver(git, start, &messages, None)
 }
 
-// One local receipt per message and recipient. These never enter shared facts.
-type Receipts = BTreeMap<String, BTreeMap<String, Value>>;
-
-fn receipts(git: &Git) -> Result<Receipts> {
-    let path = git.data_dir.join("message/deliveries.json");
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Receipts::new()),
-        Err(e) => Err(Error::new("io", e.to_string())),
-    }
-}
-
-fn record(git: &Git, id: &str, agent: &str, attempt: &Value, claim: bool) -> Result<Option<Value>> {
-    let _lock = store::lock(git)?;
-    let mut all = receipts(git)?;
-    let recipients = all.entry(id.into()).or_default();
-    if claim && let Some(previous) = recipients.get(agent) {
-        return Ok(Some(previous.clone()));
-    }
-    if matches!(
-        attempt["outcome"]["status"].as_str(),
-        Some("steered" | "hook_accepted" | "queued" | "delivered" | "uncertain" | "dispatched")
-    ) {
-        recipients.insert(agent.to_owned(), attempt.clone());
-    } else {
-        recipients.remove(agent);
-    }
-    let path = git.data_dir.join("message/deliveries.json");
-    fsutil::write_atomic(&path, &serde_json::to_vec(&all)?, true, true)
-        .map_err(|e| Error::new("io", e.to_string()))?;
-    Ok(None)
-}
-
 pub fn deliver(
     git: &Git,
     start: &Path,
@@ -65,27 +37,28 @@ pub fn deliver(
     if messages.is_empty() {
         return Ok(Vec::new());
     }
-    let saved = receipts(git)?;
+    let guard = receipts::try_lock(git)?;
+    let mut saved = Receipts::read(git)?;
     let filter = agent_filter.map(split_address);
+    let Some(_guard) = guard else {
+        return Ok(messages
+            .iter()
+            .map(|message| json!({"id":message.id,"attempts":saved.attempts(&message.id, filter)}))
+            .collect());
+    };
     let dispatch_enabled = aigit_plugin_kit::card::dispatch_enabled(git)?;
     let mut live = None;
     let mut history = None;
     let mut results = Vec::new();
     for message in messages {
         if message.to_session.as_deref() == Some(NEW_SESSION) {
-            let attempt = new_session(git, start, message, &saved, dispatch_enabled)?;
+            let attempt = new_session(start, message, &mut saved, dispatch_enabled)?;
             results.push(json!({"id": message.id, "attempts": [attempt]}));
             continue;
         }
-        let mut attempts = Vec::new();
         let directed = message.target_session().is_some();
-        if directed && let Some(previous) = saved.get(&message.id) {
-            for (agent, receipt) in previous {
-                if filter.is_none_or(|(host, _)| host == agent) {
-                    attempts.push(receipt.clone());
-                }
-            }
-        }
+        let mut attempts = saved.attempts(&message.id, filter);
+        recover(start, message, &mut saved, &mut attempts)?;
         if attempts.is_empty()
             && directed
             && dispatch_enabled
@@ -101,7 +74,7 @@ pub fn deliver(
                 &format_message(message),
             )? {
                 let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
-                record(git, &message.id, agent, &attempt, false)?;
+                saved.record(&message.id, agent, &attempt)?;
                 attempts.push(attempt);
             }
         }
@@ -147,11 +120,11 @@ pub fn deliver(
                     )?
                 {
                     let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
-                    record(git, &message.id, agent, &attempt, false)?;
+                    saved.record(&message.id, agent, &attempt)?;
                     attempts.push(attempt);
                     continue;
                 }
-                attempts.push(dispatch(git, start, message, recipient, delivery, busy)?);
+                attempts.push(dispatch(start, message, recipient, delivery, busy, &mut saved)?);
             }
         }
         results.push(json!({"id": message.id, "attempts": attempts}));
@@ -159,11 +132,32 @@ pub fn deliver(
     Ok(results)
 }
 
+fn recover(start: &Path, message: &Message, saved: &mut Receipts, attempts: &mut [Value]) -> Result<()> {
+    for receipt in attempts {
+        if receipt["outcome"]["status"] != "uncertain" {
+            continue;
+        }
+        match recovery::check(start, message, receipt) {
+            Recovery::Delivered => {
+                let agent = receipt["agent"].as_str().unwrap().to_owned();
+                receipt["outcome"] = json!({"status":"delivered","confirmed":true,"evidence":"session_record"});
+                saved.record(&message.id, &agent, receipt)?;
+            }
+            Recovery::Retry(recipient) => {
+                // The retry goes through the addressed note slot in the live
+                // directory. It must not steer into a later turn.
+                *receipt = dispatch(start, message, &recipient, None, false, saved)?;
+            }
+            Recovery::Wait => {}
+        }
+    }
+    Ok(())
+}
+
 fn new_session(
-    git: &Git,
     start: &Path,
     message: &Message,
-    saved: &Receipts,
+    saved: &mut Receipts,
     dispatch_enabled: bool,
 ) -> Result<Value> {
     let Some(agent) = message
@@ -173,10 +167,7 @@ fn new_session(
     else {
         return Ok(json!({"outcome":{"status":"failed","code":"invalid_target"}}));
     };
-    if let Some(previous) = saved
-        .get(&message.id)
-        .and_then(|by_host| by_host.get(agent))
-    {
+    if let Some(previous) = saved.get(&message.id, agent) {
         return Ok(previous.clone());
     }
     if !dispatch_enabled {
@@ -197,18 +188,18 @@ fn new_session(
     };
     let attempt = json!({"agent":agent,"outcome":outcome});
     if attempt["outcome"]["status"] == "dispatched" {
-        record(git, &message.id, agent, &attempt, false)?;
+        saved.record(&message.id, agent, &attempt)?;
     }
     Ok(attempt)
 }
 
 fn dispatch(
-    git: &Git,
     start: &Path,
     message: &Message,
     recipient: &AgentSession,
     delivery: Option<SessionDelivery>,
     busy: bool,
+    saved: &mut Receipts,
 ) -> Result<Value> {
     let AgentSession {
         agent,
@@ -217,12 +208,12 @@ fn dispatch(
         ..
     } = recipient;
     let directed = message.target_session().is_some();
-    let mut attempt =
-        json!({"dir":dir, "agent":agent, "session":session, "outcome":{"status":"uncertain"}});
-    // Reserve before calling the host. A concurrent inbox read or a lost reply
-    // must not send the same message twice. Release the lock during host I/O.
-    if directed && let Some(existing) = record(git, &message.id, agent, &attempt, true)? {
-        return Ok(existing);
+    let mut attempt = json!({
+        "dir":dir, "agent":agent, "session":session, "outcome":{"status":"uncertain"},
+        "started_at":now(), "transport":if delivery.is_some() {"session"} else {"tell"},
+    });
+    if directed {
+        saved.record(&message.id, agent, &attempt)?;
     }
     let text = format_message(message);
     let key = format!("aigit-message:{}", message.id);
@@ -253,24 +244,29 @@ fn dispatch(
         }
     } else {
         let result = send_tell(start, &request(TellRecipient::Id(session)));
-        attempt["outcome"] = tell_outcome(&result.outcome);
+        attempt["outcome"] = tell_outcome(&result.outcome, &result.answer);
         attempt["answer"] = result.answer;
     }
     if directed {
-        record(git, &message.id, agent, &attempt, false)?;
+        attempt["returned"] = json!(true);
+        saved.record(&message.id, agent, &attempt)?;
     }
     Ok(attempt)
 }
 
-fn format_message(message: &aigit_max_kit::Message) -> String {
+fn marker(message: &Message) -> String {
+    format!("[aigit-message:{}]", message.id)
+}
+
+fn format_message(message: &Message) -> String {
     let sender = message.from_agent.as_deref().map_or_else(
         || message.from_machine.clone(),
         |agent| format!("{} / {agent}", message.from_machine),
     );
-    format!("来自 {sender} 的跨机器消息：{}", message.body)
+    format!("来自 {sender} 的跨机器消息：\n{}\n{}", marker(message), message.body)
 }
 
-fn tell_outcome(outcome: &TellOutcome) -> Value {
+fn tell_outcome(outcome: &TellOutcome, answer: &Value) -> Value {
     match outcome {
         TellOutcome::Delivered { confirmed } => json!({"status":"delivered","confirmed":confirmed}),
         TellOutcome::NoAgent => json!({"status":"no_agent"}),
@@ -278,6 +274,11 @@ fn tell_outcome(outcome: &TellOutcome) -> Value {
         TellOutcome::DirGone => json!({"status":"dir_gone"}),
         TellOutcome::DirRemote => json!({"status":"dir_remote"}),
         TellOutcome::DirUnknown => json!({"status":"dir_unknown"}),
+        TellOutcome::Failed { .. }
+            if answer["ok"] != false || answer["error"] == "uncertain" =>
+        {
+            json!({"status":"uncertain"})
+        }
         TellOutcome::Failed { code, message } => {
             json!({"status":"failed","code":code,"message":message})
         }

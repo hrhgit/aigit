@@ -381,6 +381,7 @@ fn dir_json(
             "session_ended": s.session.ended,
             "last_hook": s.session.last_hook,
             "idle": s.session.idle.since(),
+            "idle_confirmed": s.session.idle.is_idle() && !s.session.idle.is_unconfirmed(),
             "woken": woken,
             "held": undelivered_list.all,
             "alarms": alarms,

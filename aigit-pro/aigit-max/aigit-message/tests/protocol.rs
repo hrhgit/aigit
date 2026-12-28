@@ -9,6 +9,10 @@ use std::fs;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_aigit-message");
 const MESSAGE_REF: &str = "refs/aigit/facts/message";
 
+#[cfg(unix)]
+#[path = "protocol/recovery.rs"]
+mod recovery;
+
 fn mail(sender: &str) -> Value {
     let id = format!("{sender}:1");
     json!({"format":1,"clock":1,"messages":{
@@ -102,7 +106,10 @@ echo '{"ok":true,"card":"a1b2c3d4"}'
         assert_eq!(attempt["outcome"]["card"], "a1b2c3d4");
         assert!(attempt["session"].is_null());
     }
-    assert_eq!(repo.read(&repo.repo, "calls"), "来自 a 的跨机器消息：hi\n");
+    assert_eq!(
+        repo.read(&repo.repo, "calls"),
+        "来自 a 的跨机器消息：\n[aigit-message:a:1]\nhi\n"
+    );
 }
 
 #[test]

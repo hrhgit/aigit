@@ -13,10 +13,12 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
 }
 
 pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
-    recent::find_marker(open(session)?, marker, false, |record, marker| {
-        matches!(record["type"].as_str(), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
-            && has_marker(&record["content"], marker)
-    })
+    recent::find_marker(open(session)?, marker, true, delivered)
+}
+
+fn delivered(record: &Value, marker: &str) -> bool {
+    matches!(record["type"].as_str(), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
+        && has_marker(&record["content"], marker)
 }
 
 fn open(session: &str) -> Result<File, LaunchError> {
