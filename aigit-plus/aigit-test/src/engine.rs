@@ -177,7 +177,7 @@ pub fn test_commit(
         cold_start,
     )?;
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
-    commit_round(db, config, &round, main_commit, gone_cutoff)?;
+    commit_round(repo, db, config, &round, main_commit, gone_cutoff)?;
     let path = repo.state_dir.join("results.json");
     if !ctx.confirmed.is_empty() || path.exists() {
         let results = aigit_plugin_kit::diagnostics::Results {

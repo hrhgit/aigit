@@ -102,6 +102,8 @@ enum Cmd {
     },
     #[command(name = "_review", hide = true)]
     Review,
+    /// 判定指定提交的失败条目，读取版本化 JSON 请求
+    Judge,
     /// 列出可以设置的项（供 `aigit settings` 调用）
     Settings,
     /// 由 aigit 调用：收到事件后唤醒后台测试进程并马上退出
@@ -311,6 +313,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let request = serde_json::from_reader(std::io::stdin().lock())?;
             let result = aigit_test::fast::review(&discover()?, &request)?;
             (serde_json::to_string(&result)?, String::new(), 0)
+        }
+        Cmd::Judge => {
+            let request = serde_json::from_reader(std::io::stdin().lock())?;
+            let result = aigit_test::judge::run(&discover()?, request)?;
+            (
+                serde_json::to_string(&result)?,
+                serde_json::to_string_pretty(&result)?,
+                0,
+            )
         }
         Cmd::Tick => return worker::tick(&discover()?).map(|()| 0),
         Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),

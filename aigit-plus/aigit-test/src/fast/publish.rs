@@ -150,7 +150,7 @@ pub(super) fn publish_latest(
                 !rows.is_empty() || outer_repo.state_dir.join("state.db").is_file();
             if should_touch_main_db {
                 let main_db = StateDb::open(&outer_repo.state_dir)?;
-                main_db.replace_source_failures("fast", &unit.key, &rows)?;
+                main_db.replace_source_failures(&outer_repo, "fast", &unit.key, &rows)?;
                 let unverified = crate::evidence::unverified(&main_db)?;
                 deliver::reconcile_tells(
                     &outer_repo,
@@ -220,7 +220,7 @@ fn clear_removed_fast_failures(
         return Ok(());
     }
     for key in &stale_blocks {
-        main_db.clear_source_failures("fast", key)?;
+        main_db.replace_source_failures(outer_repo, "fast", key, &[])?;
     }
     let unverified = crate::evidence::unverified(&main_db)?;
     deliver::reconcile_tells(outer_repo, &main_db, config, main, &unverified)?;

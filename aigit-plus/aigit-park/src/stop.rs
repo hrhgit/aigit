@@ -1,0 +1,198 @@
+use crate::checks::{self, Check, Facts};
+use crate::history::{self, History, Landing};
+use crate::state::{Journal, Problem, Store};
+use crate::{Advance, advance, trees, work};
+use aigit_plugin_kit::Result;
+use aigit_plugin_kit::center::Client;
+use aigit_plugin_kit::git::Git;
+use serde_json::{Value, json};
+
+pub struct Plan {
+    pub id: String,
+    pub landings: Vec<Landing>,
+    pub checks: Vec<Check>,
+    pub candidate: String,
+}
+
+pub enum Decision {
+    Idle,
+    Declined(Problem),
+    Ready(Plan),
+}
+
+impl Decision {
+    pub fn report(&self, main: &str) -> Value {
+        match self {
+            Self::Idle => json!({"ok":true,"main":main,"will_park":false}),
+            Self::Declined(problem) => json!({
+                "ok":true, "main":main, "will_park":false, "problem":problem,
+            }),
+            Self::Ready(plan) => json!({
+                "ok":true, "main":main, "will_park":true, "id":plan.id, "candidate":plan.candidate,
+                "parked":plan.landings.iter().map(|landing| &landing.oid).collect::<Vec<_>>(),
+                "paths":plan.landings.iter().flat_map(|landing| &landing.paths)
+                    .collect::<std::collections::BTreeSet<_>>(),
+            }),
+        }
+    }
+}
+
+fn decline(reason: &str, message: &str, data: Value) -> Result<Decision> {
+    Ok(Decision::Declined(Problem::new(reason, message, data)))
+}
+
+pub fn plan(git: &Git, client: &Client, facts: &Facts, history: &History) -> Result<Decision> {
+    let mut origins = facts.compile_origins();
+    origins.retain(|origin, _| {
+        !history
+            .parks
+            .values()
+            .any(|park| park.parked.iter().any(|oid| oid == origin))
+    });
+    let Some(mut origin) = origins.keys().next().copied() else {
+        return Ok(Decision::Idle);
+    };
+    for &candidate in origins.keys() {
+        if candidate != origin
+            && (git.is_ancestor(candidate, origin)?
+                || !git.is_ancestor(origin, candidate)?
+                    && git.commit_time(candidate)? < git.commit_time(origin)?)
+        {
+            origin = candidate;
+        }
+    }
+    let checks: Vec<_> = origins
+        .remove(origin)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let center = client.request(&json!({"op":"main","on_disk":true}))?;
+    let machine = center["machine"].as_str().unwrap_or_default();
+    if facts
+        .shared
+        .as_ref()
+        .is_some_and(|runner| runner.state != "publishing")
+        || git.config("aigit-multi.remote")?.is_some()
+            && facts
+                .shared
+                .as_ref()
+                .is_none_or(|runner| runner.runner != machine)
+    {
+        return decline(
+            "remote_runner",
+            "多机仓库的主干测试需要明确由本机运行",
+            json!(origin),
+        );
+    }
+    let landings = history::affected(git, origin, &facts.main, machine)?;
+    let Some(first) = landings.first() else {
+        return decline(
+            "unknown_landing",
+            "主干上找不到可停的来源落地",
+            json!(origin),
+        );
+    };
+    let id: String = first.oid.chars().take(12).collect();
+    if git
+        .read_ref(&format!("{}{id}", history::DROPPED))?
+        .is_some()
+    {
+        return decline("dropped", "这次落地已明确放弃放回", json!(origin));
+    }
+    if let Some(blocked) = landings.iter().find(|landing| landing.refusal.is_some()) {
+        let reason = blocked.refusal.unwrap_or_default();
+        let text = match reason {
+            "remote_landing" => "集合里有别的机器的落地",
+            "merge_resolution" => "集合碰到了手工合并的文件",
+            _ => "集合里有撤回、停下或放回提交",
+        };
+        return decline(reason, text, json!(blocked.oid));
+    }
+    match checks::still_broken(git, &facts.main, &checks) {
+        Ok(true) => {}
+        Ok(false) => {
+            return decline(
+                "not_confirmed",
+                "最新主干上未确认原来的编译失败",
+                json!(origin),
+            );
+        }
+        Err(err) => return Ok(Decision::Declined(Problem::from_error(err))),
+    }
+
+    let mut current = facts.main.clone();
+    let mut tree = git.tree_of(&current)?;
+    for landing in landings.iter().rev() {
+        let merged = trees::transfer(git, &landing.oid, &current, &landing.parent, true)?;
+        if !merged.conflicts.is_empty() {
+            return decline("conflict", "去掉落地时遇到冲突", json!(merged.conflicts));
+        }
+        tree = merged.tree;
+        current = trees::commit(git, &facts.main, &tree, "aigit-park: 计算停下内容")?;
+    }
+    let mut message = format!("停下编译失败的落地\n\nAigit-Park: {id}\n");
+    for landing in &landings {
+        message.push_str(&format!("Aigit-Parked: {}\n", landing.oid));
+    }
+    for check in &checks {
+        message.push_str(&format!(
+            "Aigit-Park-Check: {}\n",
+            serde_json::to_string(check)?
+        ));
+    }
+    let candidate = trees::commit(git, &facts.main, &tree, &message)?;
+    match checks::rejects(git, &candidate, &checks) {
+        Ok(None) => Ok(Decision::Ready(Plan {
+            id,
+            landings,
+            checks,
+            candidate,
+        })),
+        Ok(Some(judge)) => decline("judge", "停下以后编译仍没有通过判定", judge),
+        Err(err) => Ok(Decision::Declined(Problem::from_error(err))),
+    }
+}
+
+pub fn apply(
+    git: &Git,
+    client: &Client,
+    store: &Store,
+    main: &str,
+    plan: &Plan,
+) -> Result<Advance> {
+    if git.main_commit()?.as_deref() != Some(main) {
+        return Ok(Advance::Moved);
+    }
+    let id = &plan.id;
+    let name = format!("{id}.json");
+    let mut journal = Journal {
+        stop: Some(plan.candidate.clone()),
+        ..Journal::default()
+    };
+    work::authors(client, &plan.landings, &mut journal)?;
+    let versions = work::versions(client)?;
+    work::touched(git, &versions, &mut journal)?;
+    let result = (|| {
+        work::occupy(store, id, &mut journal)?;
+        let before = journal.dirs.len();
+        work::dependents(git, &plan.candidate, &plan.checks, &versions, &mut journal)?;
+        if journal.dirs.len() != before {
+            work::occupy(store, id, &mut journal)?;
+        }
+        work::tell(
+            git,
+            id,
+            &plan.landings[0].oid,
+            &plan.checks,
+            &mut journal,
+            None,
+        );
+        store.save(&name, &journal)?;
+        advance(git, client, &plan.candidate)
+    })();
+    if !matches!(result, Ok(Advance::Landed)) {
+        work::release(git, id, &journal, false)?;
+        store.forget(&name)?;
+    }
+    result
+}

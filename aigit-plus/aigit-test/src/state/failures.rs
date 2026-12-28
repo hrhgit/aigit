@@ -6,7 +6,7 @@ use crate::git::Repo;
 use crate::item::Item;
 use crate::junit::full_case_name;
 use crate::state::StateDb;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -115,15 +115,18 @@ const FAILURE_COLUMNS: &str = "source, block_key, item_key, item_json, state, si
     last_good_commit, culprit_commit, culprit_change, culprit_dir, culprit_external, \
     candidates, searched, updated_at";
 
+pub(crate) fn failure_rows(db: &Connection) -> Result<Vec<FailureRow>> {
+    let sql =
+        format!("SELECT {FAILURE_COLUMNS} FROM failures ORDER BY block_key, source, item_key");
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map([], row_to_failure)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 impl StateDb {
     pub fn list_failures(&self) -> Result<Vec<FailureRow>> {
-        let sql =
-            format!("SELECT {FAILURE_COLUMNS} FROM failures ORDER BY block_key, source, item_key");
-        let mut stmt = self.conn().prepare(&sql)?;
-        let rows = stmt.query_map([], row_to_failure)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        failure_rows(self.conn())
     }
-
     pub fn list_block_failures(&self, block_key: &str) -> Result<Vec<FailureRow>> {
         let sql = format!(
             "SELECT {FAILURE_COLUMNS} FROM failures WHERE block_key=?1 ORDER BY source, item_key"
@@ -165,22 +168,19 @@ impl StateDb {
         Ok(keys.iter().any(|k| config.has_fast_command(k)))
     }
 
-    pub fn replace_source_failures(
+    pub(crate) fn replace_source_failures(
         &self,
+        repo: &Repo,
         source: &str,
         block_key: &str,
         rows: &[FailureRow],
     ) -> Result<()> {
         let tx = self.immediate_tx()?;
+        let watch = crate::changed::Watch::start(repo, &tx)?;
         replace_source_failures_tx(&tx, source, block_key, rows)?;
+        let plugins = watch.finish(&tx)?;
         tx.commit()?;
-        Ok(())
-    }
-
-    pub fn clear_source_failures(&self, source: &str, block_key: &str) -> Result<()> {
-        let tx = self.immediate_tx()?;
-        clear_source_failures_tx(&tx, source, block_key)?;
-        tx.commit()?;
+        crate::changed::notify(repo, plugins);
         Ok(())
     }
 }

@@ -90,6 +90,16 @@ pub struct UnitProbe<'a, 'b> {
     pub unit: &'a TestUnit,
 }
 
+impl UnitProbe<'_, '_> {
+    pub(crate) fn observe_compile(
+        repo: &Repo,
+        block: &str,
+        commit: &str,
+    ) -> Result<Option<RunOutcome>> {
+        Ok(crate::fast::observe_commit(repo, block, commit)?.map(|obs| obs.into_run_outcome()))
+    }
+}
+
 impl ItemProbe for UnitProbe<'_, '_> {
     fn repo(&self) -> &Repo {
         self.ctx.repo
@@ -105,9 +115,8 @@ impl ItemProbe for UnitProbe<'_, '_> {
         if item.is_compile()
             && self.ctx.fast_environment.is_none()
             && self.ctx.config.has_fast_command(&self.unit.key)
-            && let Some(obs) = crate::fast::observe_commit(self.ctx.repo, &self.unit.key, commit)?
+            && let Some(outcome) = Self::observe_compile(self.ctx.repo, &self.unit.key, commit)?
         {
-            let outcome = obs.into_run_outcome();
             let verdict = item.judge(&outcome);
             return Ok(ProbeOutcome {
                 verdict,

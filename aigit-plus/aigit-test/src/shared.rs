@@ -363,7 +363,7 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     if repo.main_commit()?.as_ref() != Some(&main) {
         return Ok("other_main");
     }
-    round_commit::commit_round(&db, config, &plan, &main, 0)?;
+    round_commit::commit_round(repo, &db, config, &plan, &main, 0)?;
     round_commit::flush_pending_note(repo, &db)?;
     deliver::flush_pending_tells(repo, &db, config)?;
     deliver::reconcile_tells(repo, &db, config, &main, &plan.unverified)?;

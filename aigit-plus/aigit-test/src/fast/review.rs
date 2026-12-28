@@ -340,7 +340,7 @@ fn record_and_reconcile_owner(
         });
     }
     if !rows.is_empty() {
-        main_db.replace_source_failures("fast", &unit.key, &rows)?;
+        main_db.replace_source_failures(repo, "fast", &unit.key, &rows)?;
     }
     let unverified = crate::evidence::unverified(&main_db)?;
     deliver::reconcile_tells(repo, &main_db, config, main, &unverified)?;

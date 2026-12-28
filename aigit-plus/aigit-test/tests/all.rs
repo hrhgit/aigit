@@ -12,6 +12,7 @@ mod find_dir;
 mod fixes;
 mod fresh_and_notes;
 mod ignore_and_merge;
+mod judge;
 mod junit;
 mod local;
 mod main_words;

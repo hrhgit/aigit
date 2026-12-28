@@ -262,6 +262,7 @@ fn update_unrun_failing_blocks(
 /// Persist all state changes and `tests_gone` pending tells for one completed
 /// round inside a single `BEGIN IMMEDIATE` transaction.
 pub(crate) fn commit_round(
+    repo: &Repo,
     db: &StateDb,
     config: &Config,
     round: &RoundPlan,
@@ -269,6 +270,7 @@ pub(crate) fn commit_round(
     gone_cutoff: i64,
 ) -> Result<()> {
     let tx = db.immediate_tx()?;
+    let watch = crate::changed::Watch::start(repo, &tx)?;
     let enqueue_gone_clear = |targets: Vec<GoneTarget>| -> Result<()> {
         for t in targets {
             deliver::upsert_pending_tell_tx(
@@ -395,7 +397,9 @@ pub(crate) fn commit_round(
         }
     }
     crate::shared::stage(&tx, db, config, main_commit, round)?;
+    let plugins = watch.finish(&tx)?;
     tx.commit()?;
+    crate::changed::notify(repo, plugins);
     Ok(())
 }
 

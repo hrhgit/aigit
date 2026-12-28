@@ -5,6 +5,7 @@
 pub mod auto;
 pub mod bisect;
 pub mod case_store;
+mod changed;
 pub mod config;
 pub mod coverage;
 pub mod deliver;
@@ -17,6 +18,7 @@ pub mod glob;
 pub mod gone_store;
 pub mod hash;
 pub mod item;
+pub mod judge;
 pub mod junit;
 pub mod local;
 pub mod merge;

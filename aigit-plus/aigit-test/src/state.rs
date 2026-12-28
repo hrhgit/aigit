@@ -8,7 +8,8 @@ pub use blocks::{BlockRecord, NotRunRecord};
 pub(crate) use blocks::{update_not_run_tx, upsert_block_tx};
 pub use failures::{DerivedFailureSummary, FailureRow};
 pub(crate) use failures::{
-    clear_source_failures_tx, derive_block_summary, earliest_culprit, replace_source_failures_tx,
+    clear_source_failures_tx, derive_block_summary, earliest_culprit, failure_rows,
+    replace_source_failures_tx,
 };
 pub use tells::{HeldTellRow, TellRow, TellsLock};
 

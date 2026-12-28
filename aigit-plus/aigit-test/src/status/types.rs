@@ -20,6 +20,8 @@ pub struct CulpritInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureItemInfo {
+    pub key: String,
+    pub block: String,
     pub kind: String,
     pub name: String,
     pub path: Option<String>,
@@ -34,6 +36,8 @@ pub struct FailureItemInfo {
 impl FailureItemInfo {
     pub(crate) fn from_row(row: &FailureRow, block_display_name: &str) -> Self {
         Self {
+            key: row.item_key.clone(),
+            block: row.block_key.clone(),
             kind: row.item.kind_str().to_string(),
             name: row.item.display_name(block_display_name),
             path: row.item.path().map(str::to_string),

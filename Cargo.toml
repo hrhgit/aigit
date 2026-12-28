@@ -20,6 +20,7 @@ members = [
     "aigit-plus/aigit-line",
     "aigit-plus/aigit-graph",
     "aigit-plus/aigit-mergedriver",
+    "aigit-plus/aigit-park",
     "aigit-plus/aigit-parallel",
     "aigit-plus/aigit-platform",
     "aigit-plus/aigit-plugin-kit",

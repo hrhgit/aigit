@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "park",
+  "entrypoints": ["aigit-park"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["park"], "points": ["on-event", "status"]}
+}

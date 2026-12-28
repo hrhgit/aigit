@@ -1,0 +1,64 @@
+//! Notify interested plugins after committing a change to failure facts.
+
+use crate::Result;
+use crate::git::Repo;
+use crate::state::{FailureRow, failure_rows};
+use aigit_plugin_kit::{aigit, platform};
+use rusqlite::Connection;
+
+pub(crate) struct Watch {
+    plugins: Vec<String>,
+    before: Vec<FailureRow>,
+}
+
+impl Watch {
+    pub(crate) fn start(repo: &Repo, db: &Connection) -> Result<Self> {
+        let plugins: Vec<_> = repo
+            .config_regexp(r"^aigit-test\.changed\.[a-z0-9][a-z0-9_.-]*$")?
+            .into_iter()
+            .filter(|(_, version)| version == "v1")
+            .filter_map(|(key, _)| key.strip_prefix("aigit-test.changed.").map(str::to_owned))
+            .collect();
+        let before = if plugins.is_empty() {
+            Vec::new()
+        } else {
+            facts(db)?
+        };
+        Ok(Self { plugins, before })
+    }
+
+    pub(crate) fn finish(self, db: &Connection) -> Result<Vec<String>> {
+        if self.plugins.is_empty() || self.before == facts(db)? {
+            return Ok(Vec::new());
+        }
+        Ok(self.plugins)
+    }
+}
+
+fn facts(db: &Connection) -> Result<Vec<FailureRow>> {
+    let mut rows = failure_rows(db)?;
+    for row in &mut rows {
+        row.updated_at = 0;
+    }
+    Ok(rows)
+}
+
+pub(crate) fn notify(repo: &Repo, plugins: Vec<String>) {
+    let exe = aigit::exe();
+    let log = repo.state_dir.join("changed.log");
+    for name in plugins {
+        let Some(program) = aigit::find_plugin(repo, &name) else {
+            eprintln!("aigit-test：找不到失败条目通知程序 aigit-{name}");
+            continue;
+        };
+        if let Err(err) = platform::spawn_detached(
+            &program,
+            &["failures-changed"],
+            &repo.common_dir,
+            &log,
+            &[("AIGIT_EXE", &exe)],
+        ) {
+            eprintln!("aigit-test：无法通知 aigit-{name}：{err}");
+        }
+    }
+}
