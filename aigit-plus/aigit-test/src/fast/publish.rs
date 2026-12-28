@@ -159,7 +159,8 @@ pub(super) fn publish_latest(
                     &current_main,
                     &unverified,
                 )?;
-                let notified = is_notified_for(&main_db, &unit.key, check.culprit.as_deref())?;
+                let notified = crate::repair::enabled(&outer_repo, &current_config)?
+                    || is_notified_for(&main_db, &unit.key, check.culprit.as_deref())?;
                 if check.notified != notified {
                     check.notified = notified;
                     upsert_check(&mut saved.results.checks, check);

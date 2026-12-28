@@ -181,8 +181,13 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             aigit_test::repair::run(&discover()?)?;
             return Ok(0);
         }
-        Cmd::RepairCheck { id, main, candidate } => {
-            let result = aigit_test::repair::check(&discover()?, id, main.as_deref(), candidate.as_deref())?;
+        Cmd::RepairCheck {
+            id,
+            main,
+            candidate,
+        } => {
+            let result =
+                aigit_test::repair::check(&discover()?, id, main.as_deref(), candidate.as_deref())?;
             (result.to_string(), result.to_string(), 0)
         }
         #[cfg(windows)]

@@ -1,6 +1,6 @@
 //! 做一张卡：认领、启动 agent、等它退出、收场。
 
-use crate::{Files, slot};
+use crate::{Files, repair, slot};
 use aigit_plugin_kit::{
     Error, Result, aigit, center, err,
     fsutil::{self, FileLock},
@@ -108,14 +108,20 @@ fn check_stop(files: &Files, id: &str) -> Result<()> {
 }
 
 /// 等 agent 退出。叫停了就把它和它起的程序一起结束。
-fn wait(files: &Files, id: &str, mut agent: ProcessGroupChild) -> Result<ExitStatus> {
+fn wait(
+    files: &Files,
+    id: &str,
+    mut agent: ProcessGroupChild,
+    deadline: Option<i64>,
+) -> Result<ExitStatus> {
     fs::write(files.group(id), format!("{} {}", agent.id(), now()))?;
     loop {
         if let Some(status) = agent.try_wait()? {
             remove(&files.group(id))?;
             return Ok(status);
         }
-        if let Err(stopped) = check_stop(files, id) {
+        if let Err(stopped) = check_stop(files, id).and_then(|()| repair::check_deadline(deadline))
+        {
             agent.finish(GRACE)?;
             remove(&files.group(id))?;
             return Err(stopped);
@@ -132,6 +138,14 @@ fn show(cwd: &Path, id: &str) -> Result<Value> {
 fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) -> Result<()> {
     let id = text(card, "id");
     let log = files.log(id);
+    let repair_id = repair::id(card);
+    let deadline = match repair_id {
+        Some(id) => match repair::start(git, id)? {
+            Some(start) => Some(start.deadline),
+            None => return Ok(()),
+        },
+        None => None,
+    };
     let mut why = None;
     let slot = if card["state"] == "open" {
         let slot = slot::hold(files, text(card, "dir"))?;
@@ -142,7 +156,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
                 (_, Some(say)) => format!("上一轮停下了，现在继续。发卡的补充：{say}"),
             })
         } else {
-            slot::unlanded(&slot.dir)?
+            slot::unlanded_until(&slot.dir, deadline)?
         };
         if why.is_none() {
             return Ok(());
@@ -152,7 +166,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         let slot = if !text(card, "dir").is_empty() {
             slot::hold(files, text(card, "dir"))?
         } else {
-            slot::take(git, cwd, files)?
+            slot::take(git, cwd, files, deadline)?
         };
         let (dir, log) = (slot.dir.to_string_lossy(), log.to_string_lossy());
         center::command_json(
@@ -163,39 +177,57 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
     };
     let retry = git.config("aigit-dispatch.retry")?;
     let mut pauses = retry.as_deref().unwrap_or(RETRY).split(',');
+    let mut fresh = false;
     loop {
+        let verified = if let Some(id) = repair_id {
+            let Some(verification) = repair::start(git, id)? else {
+                return Ok(());
+            };
+            repair::mark(files, &slot.dir, id)?;
+            Some(verification)
+        } else {
+            None
+        };
         // 刚领到的新卡尚无会话，空闲目录里可能还留着上一张卡的同秒请求。
-        let session = if card["state"] == "queued" && card["agent"].is_null() && why.is_none() {
+        let session = if fresh {
+            turn(cwd, &show(cwd, id)?)?
+        } else if card["state"] == "queued" && card["agent"].is_null() && why.is_none() {
             None
         } else {
             session(cwd, id)?
         };
-        let prompt = match (&session, &why) {
-            (_, None) => prompt(card),
-            (Some(_), Some(why)) => follow_up(id, why),
-            // 认不出会话就另开一个，把活和进展都交代清楚。
-            (None, Some(why)) => format!("{}\n\n{}", prompt(card), follow_up(id, why)),
-        };
-        let mut agent = aigit::command(&slot.dir);
-        agent
-            .args(["agent", "start", text(card, "to")])
-            .args(["--unattended", "--prompt", &prompt])
-            // 发卡的可能是另一个会话，它的身份不能带给干活的。
-            .env_remove("AIGIT_AGENT")
-            .env("PATH", search_path(git)?)
-            .stdin(stdin(running)?);
-        if let Some(model) = card["model"].as_str() {
-            agent.args(["--model", model]);
+        let status = launch(
+            git,
+            files,
+            running,
+            card,
+            &slot.dir,
+            why.as_deref(),
+            session.as_deref(),
+            verified.as_ref(),
+        )?;
+        // A rejected resume with no turn and no edits leaves the same repair
+        // card free to open a fresh session. A running author is never replaced here.
+        if verified.is_some()
+            && !fresh
+            && !status.success()
+            && card["agent"].is_string()
+            && session.is_some()
+            && turn(cwd, &show(cwd, id)?)?.is_none()
+            && slot::unlanded_until(&slot.dir, deadline)?.is_none()
+        {
+            fresh = true;
+            why = None;
+            continue;
         }
-        if let Some(effort) = card["effort"].as_str() {
-            agent.args(["--effort", effort]);
-        }
-        if let Some(session) = &session {
-            agent.args(["--resume", session]);
-        }
-        let status = wait(files, id, ProcessGroupChild::spawn(&mut agent)?)?;
         let reason = if status.success() {
-            let Some(reason) = slot::unlanded(&slot.dir)? else {
+            let Some(reason) = slot::unlanded_until(&slot.dir, deadline)? else {
+                if let Some(repair_id) = repair_id {
+                    if repair::start(git, repair_id)?.is_some() {
+                        return err("repair_unfinished", "复验发现主干仍有原来的失败");
+                    }
+                    repair::clear(files, &slot.dir)?;
+                }
                 return Ok(());
             };
             reason
@@ -206,7 +238,12 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
             return err("stopped", "被叫停了");
         }
         // 连会话都没有，多半是程序或模型写错了，再试也一样。
-        let known = status.success() || self::session(cwd, id)?.is_some();
+        let known = status.success()
+            || if fresh {
+                turn(cwd, &show(cwd, id)?)?.is_some()
+            } else {
+                self::session(cwd, id)?.is_some()
+            };
         let Some(pause) = pauses.next().filter(|_| known) else {
             return err("agent", format!("{reason}。完整输出在 {}", log.display()));
         };
@@ -219,11 +256,58 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(pause) {
                 check_stop(files, id)?;
+                repair::check_deadline(deadline)?;
                 thread::sleep(POLL);
             }
         }
         why = Some(reason);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    git: &Git,
+    files: &Files,
+    running: &FileLock,
+    card: &Value,
+    dir: &Path,
+    why: Option<&str>,
+    session: Option<&str>,
+    verified: Option<&repair::Start>,
+) -> Result<ExitStatus> {
+    let id = text(card, "id");
+    let prompt = match (session, why) {
+        (_, None) => prompt(card),
+        (Some(_), Some(why)) => follow_up(id, why),
+        // 认不出会话就另开一个，把活和进展都交代清楚。
+        (None, Some(why)) => format!("{}\n\n{}", prompt(card), follow_up(id, why)),
+    };
+    let deadline = verified.map(|start| start.deadline);
+    repair::check_deadline(deadline)?;
+    let mut agent = aigit::command(dir);
+    agent
+        .args(["agent", "start", text(card, "to")])
+        .args(["--unattended", "--prompt", &prompt])
+        // 发卡的可能是另一个会话，它的身份不能带给干活的。
+        .env_remove("AIGIT_AGENT")
+        .env("PATH", search_path(git)?)
+        .stdin(stdin(running)?);
+    if let Some(model) = card["model"]
+        .as_str()
+        .or(verified.and_then(|r| r.model.as_deref()))
+    {
+        agent.args(["--model", model]);
+    }
+    if let Some(effort) = card["effort"]
+        .as_str()
+        .or(verified.and_then(|r| r.effort.as_deref()))
+    {
+        agent.args(["--effort", effort]);
+    }
+    if let Some(session) = session {
+        agent.args(["--resume", session]);
+    }
+    wait(files, id, ProcessGroupChild::spawn(&mut agent)?, deadline)
 }
 
 /// 把这张卡的锁交给 agent 的进程一起拿着：派工进程先没了，锁也要等 agent 退出才放开，
@@ -244,6 +328,10 @@ fn session(cwd: &Path, id: &str) -> Result<Option<String>> {
             .split_once('/')
             .map(|(_, session)| session.to_owned()));
     }
+    turn(cwd, &card)
+}
+
+fn turn(cwd: &Path, card: &Value) -> Result<Option<String>> {
     let turns = center::command_json(cwd, &["agent", "turns", "--json"])?;
     Ok(turns["turns"]
         .as_array()

@@ -56,10 +56,11 @@ fn claimed(cwd: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// 找一个空着的，没有就新建。不设个数上限。
-pub fn take(git: &Git, cwd: &Path, files: &Files) -> Result<Slot> {
+pub fn take(git: &Git, cwd: &Path, files: &Files, deadline: Option<i64>) -> Result<Slot> {
     let root = root(git)?;
     let claimed = claimed(cwd)?;
     for n in 1.. {
+        crate::repair::check_deadline(deadline)?;
         let Some(lock) = fsutil::try_lock_exclusive(&files.slot(n))? else {
             continue;
         };
@@ -69,20 +70,22 @@ pub fn take(git: &Git, cwd: &Path, files: &Files) -> Result<Slot> {
             let name = format!("dispatch-{n}");
             center::command_json(cwd, &["connect", &path, "--name", &name, "--json"])?;
         } else if claimed.iter().any(|used| fsutil::same_dir(used, &dir))
-            || unlanded(&dir)?.is_some()
+            || unlanded_until(&dir, deadline)?.is_some()
         {
             continue;
         } else {
             center::command_json(&dir, &["sync", "--json"])?;
         }
+        crate::repair::clear(files, &dir)?;
         return Ok(Slot { dir, _lock: lock });
     }
     unreachable!()
 }
 
 /// 目录里还有没落地的改动时，说清是什么。排着队的等它出结果。
-pub fn unlanded(dir: &Path) -> Result<Option<String>> {
+pub fn unlanded_until(dir: &Path, deadline: Option<i64>) -> Result<Option<String>> {
     loop {
+        crate::repair::check_deadline(deadline)?;
         let status = center::command_json(dir, &["status", "--no-plugins", "--json"])?;
         let change = &status["status"];
         if !change["queue"].is_null() && change["queue"]["ended"].is_null() {

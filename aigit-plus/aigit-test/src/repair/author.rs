@@ -11,7 +11,7 @@ use std::path::Path;
 
 pub(super) enum Route {
     Wait,
-    Told(String),
+    Told { dir: String, pending: bool },
     Resume(String),
     Unavailable,
 }
@@ -38,21 +38,36 @@ pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str
     let status = center::command_json(path, &["agent", "status"])?;
     let current = session_status(&status, &dir, host, session);
     let turns = center::command_json(path, &["agent", "turns"])?;
-    let turn = turns["turns"].as_array().into_iter().flatten().rfind(|turn| {
-        turn["agent"] == host && turn["session"] == session && turn["dir"] == dir
-    });
+    let turn = turns["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rfind(|turn| turn["agent"] == host && turn["session"] == session && turn["dir"] == dir);
     if turn.is_some_and(|t| matches!(t["state"].as_str(), Some("running" | "waiting")))
         && current.is_none_or(|s| s["session_ended"].is_null())
     {
         return Ok(Route::Wait);
     }
     let Some(current) = current.filter(|s| s["session_ended"].is_null()) else {
+        if job.tell_pending
+            || status["held"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|note| note["key"] == key)
+        {
+            // An already queued todo may have caused agent tell to create a
+            // follow-up when the session ended. Keep that delivery in charge.
+            return Ok(Route::Told { dir, pending: true });
+        }
         withdraw(repo, job, key)?;
         return Ok(Route::Resume(address.unwrap()));
     };
     // When there is no turn evidence, an explicit idle observation also
     // suffices. A newly started or unobserved active session gets no note.
-    if current["idle"].is_null() {
+    if current["idle"].is_null()
+        && !turn.is_some_and(|t| matches!(t["state"].as_str(), Some("done" | "failed")))
+    {
         return Ok(Route::Wait);
     }
 
@@ -61,19 +76,28 @@ pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str
     {
         // The host may already have accepted the note. Leave it with its
         // original recipient until more evidence arrives.
-        return Ok(Route::Told(dir));
+        return Ok(Route::Told { dir, pending: true });
     }
 
+    if repo.main_commit()?.as_deref() != Some(main) {
+        return Ok(Route::Wait);
+    }
     let before = now();
     let response = if job.tell_dir.is_some() {
         if held(current, key).is_none() {
-            return Ok(Route::Told(dir));
+            return Ok(Route::Told {
+                dir,
+                pending: false,
+            });
         }
         center::command_json(path, &["agent", "tell", "--key", key, "--main", main])?
     } else {
         center::command_json(
             path,
-            &["agent", "tell", "--key", key, "--to", session, "--main", main, "--todo", "--text", text],
+            &[
+                "agent", "tell", "--key", key, "--to", session, "--main", main, "--todo", "--text",
+                text,
+            ],
         )?
     };
     if response["waiting"] == true {
@@ -83,7 +107,10 @@ pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str
                 && s["woken"]["at"].as_i64().is_some_and(|time| time >= before)
                 && !s["idle"].is_null()
                 && held(s, key).is_some_and(|note| {
-                    note["main"] == main && note["sent"] == false && note["wake_unconfirmed"] == false
+                    note["main"] == main
+                        && note["reason"] == "waiting"
+                        && note["sent"] == false
+                        && note["wake_unconfirmed"] == false
                 })
         });
         if failed {
@@ -91,10 +118,18 @@ pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str
             return Ok(Route::Unavailable);
         }
     }
-    Ok(Route::Told(dir))
+    Ok(Route::Told {
+        dir,
+        pending: response["waiting"] == true,
+    })
 }
 
-fn session_status<'a>(status: &'a Value, dir: &str, host: &str, session: &str) -> Option<&'a Value> {
+fn session_status<'a>(
+    status: &'a Value,
+    dir: &str,
+    host: &str,
+    session: &str,
+) -> Option<&'a Value> {
     status["dirs"]
         .as_array()
         .into_iter()

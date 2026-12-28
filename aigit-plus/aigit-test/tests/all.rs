@@ -23,6 +23,7 @@ mod per_item_flow;
 mod pipe;
 mod records;
 mod regressions;
+mod repair;
 mod round_and_gone;
 mod run_history;
 mod suite_only_settlement;

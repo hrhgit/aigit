@@ -29,11 +29,15 @@ struct Check {
 struct Repair {
     origin: String,
     flaky: bool,
+    #[serde(default)]
+    observed_at: i64,
     checks: BTreeSet<Check>,
     other_landing: Option<String>,
     interaction_checked: bool,
     checked: Option<Observation>,
     tell_dir: Option<String>,
+    #[serde(default)]
+    tell_pending: bool,
     address: Option<String>,
     card: Option<String>,
     deadline: Option<i64>,
@@ -80,7 +84,7 @@ fn group_id(origin: &str, check: &Check, flaky: bool) -> String {
     if flaky {
         let item = check.item.key();
         aigit_plugin_kit::hash::sha256_hex(
-            format!("flaky\n{}\n{item}", check.block).as_bytes(),
+            format!("flaky\n{origin}\n{}\n{item}", check.block).as_bytes(),
         )
     } else {
         origin.to_owned()
@@ -109,11 +113,13 @@ fn collect(repo: &Repo, db: &StateDb, config: &Config) -> Result<Repairs> {
             .or_insert_with(|| Repair {
                 origin,
                 flaky,
+                observed_at: row.updated_at,
                 checks: BTreeSet::new(),
                 other_landing: None,
                 interaction_checked: false,
                 checked: None,
                 tell_dir: None,
+                tell_pending: false,
                 address: None,
                 card: None,
                 deadline: None,
@@ -121,6 +127,7 @@ fn collect(repo: &Repo, db: &StateDb, config: &Config) -> Result<Repairs> {
                 no_host: false,
             });
         group.checks.insert(check);
+        group.observed_at = group.observed_at.max(row.updated_at);
     }
     if config.runner.is_some() {
         // The machine that owns the landing can reach its author. Its received
@@ -160,6 +167,15 @@ pub fn run(repo: &Repo) -> Result<()> {
     };
     let mut jobs = load(repo)?;
     for (id, new) in collect(repo, &db, &config)? {
+        // One passing suite can briefly remove a flaky row. Keep the open
+        // incident until the current main passes the targeted repetition.
+        let id = if new.flaky {
+            jobs.iter()
+                .find(|(_, old)| old.flaky && !old.resolved && old.checks == new.checks)
+                .map_or(id, |(id, _)| id.clone())
+        } else {
+            id
+        };
         match jobs.entry(id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(new);
@@ -169,6 +185,11 @@ pub fn run(repo: &Repo) -> Result<()> {
                 let job = entry.get_mut();
                 let count = job.checks.len();
                 job.checks.extend(new.checks);
+                if job.flaky && job.address.is_none() && new.observed_at > job.observed_at {
+                    job.observed_at = new.observed_at;
+                    job.checked = None;
+                    job.resolved = false;
+                }
                 if job.checks.len() != count {
                     job.checked = None;
                     job.interaction_checked = false;
@@ -195,11 +216,6 @@ fn reconcile(repo: &Repo, probes: &mut probe::Probes, jobs: &mut Repairs, id: &s
     let Some(main) = repo.main_commit()? else {
         return Ok(());
     };
-    if job.flaky && job.checked.as_ref().is_some_and(|c| c.main == main)
-        && job.address.is_none() && job.checked.as_ref().is_some_and(|c| c.verdict == probe::Verdict::Unknown)
-    {
-        return Ok(());
-    }
     let verdict = probes.observe(job, &main)?;
     if repo.main_commit()?.as_deref() != Some(&main) {
         return Ok(());
@@ -230,8 +246,10 @@ fn reconcile(repo: &Repo, probes: &mut probe::Probes, jobs: &mut Repairs, id: &s
         if !job.flaky && job.other_landing.is_none() {
             match author::route(repo, job, &key, &main, &instructions(job, id))? {
                 author::Route::Wait => return save(repo, jobs),
-                author::Route::Told(dir) => {
+                author::Route::Told { dir, pending } => {
                     job.tell_dir = Some(dir);
+                    job.tell_pending = pending;
+                    job.deadline.get_or_insert_with(|| now() + LIMIT);
                     return save(repo, jobs);
                 }
                 author::Route::Resume(address) => {
@@ -253,6 +271,9 @@ fn reconcile(repo: &Repo, probes: &mut probe::Probes, jobs: &mut Repairs, id: &s
     // Persist the selected address before invoking the idempotent card command.
     // If its reply is lost, the next worker uses the same address and key.
     save(repo, jobs)?;
+    if repo.main_commit()?.as_deref() != Some(&main) {
+        return Ok(());
+    }
     let job = jobs.get_mut(id).unwrap();
     let text = instructions(job, id);
     let address = job.address.as_deref().unwrap();
@@ -285,9 +306,15 @@ fn fixer_config(repo: &Repo) -> Result<Option<Vec<String>>> {
     let Some(raw) = repo.config("aigit-test.fixer")? else {
         return Ok(None);
     };
-    let fields = raw.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let fields = raw
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     if !matches!(fields.len(), 1 | 3) || fields[0].contains('/') {
-        return crate::err("config", "aigit-test.fixer 要写宿主，或写宿主、模型和思考强度");
+        return crate::err(
+            "config",
+            "aigit-test.fixer 要写宿主，或写宿主、模型和思考强度",
+        );
     }
     Ok(Some(fields))
 }
@@ -297,6 +324,7 @@ fn author_address(repo: &Repo, commit: &str) -> Option<String> {
 }
 
 fn instructions(job: &Repair, id: &str) -> String {
+    let origin = &job.origin;
     let reason = if job.flaky {
         "同一提交上的复跑有通过也有失败"
     } else if job.other_landing.is_some() {
@@ -307,17 +335,27 @@ fn instructions(job: &Repair, id: &str) -> String {
     let checks = job
         .checks
         .iter()
-        .map(|c| format!("{} · {} {}", c.block, c.item.display_name(&c.block), c.item.path().unwrap_or("")))
+        .map(|c| {
+            let check = c.item.display_name(&c.block);
+            match c.item.path() {
+                Some(path) => format!("{} · {check} · {path}", c.block),
+                None if c.item == Item::Block => c.block.clone(),
+                None => format!("{} · {check}", c.block),
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
-    let other = job.other_landing.as_ref().map_or_else(String::new, |other| {
-        format!("另一次落地 {other}。用任务卡和提交记录核对两边的意图，并复验两边相关测试。\n")
-    });
+    let other = job
+        .other_landing
+        .as_ref()
+        .map_or_else(String::new, |other| {
+            format!("另一次落地 {other}。用任务卡和提交记录核对两边的意图，并复验两边相关测试。\n")
+        });
     format!(
-        "{reason}，请修复。来源提交 {}。\n{other}{checks}\n\n\
+        "{reason}，请修复。来源提交 {origin}。\n{other}{checks}\n\n\
          动手前和落地前运行 `aigit test repair-check {id} --json`。若 state 为 fixed，结束任务。\n\
-         用 `aigit test status --json` 看失败和输出，用 `aigit test log` 看完整记录。复验原失败后照常落地。+         只修改修复所需的内容。文件停放由系统决定。所有提交留在本机。",
-        job.origin
+         用 `aigit test status --json` 查失败。用 `aigit test history {origin} --json` 查执行编号，再用 `aigit test log <执行编号>` 看完整输出。\n\
+         复验原失败后照常落地。只修改修复所需的内容。文件停放由系统决定。所有提交留在本机。"
     )
 }
 
@@ -338,7 +376,9 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
     let Some(main) = main.map(str::to_owned).or(repo.main_commit()?) else {
         return crate::err("no_main", "主干不存在");
     };
-    let state = if expired(job) {
+    let state = if job.resolved {
+        "fixed"
+    } else if expired(job) {
         "expired"
     } else {
         let verdict = probes.observe(job, &main)?;
@@ -355,7 +395,9 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
             (probe::Verdict::Unknown, _) => "unverified",
         }
     };
-    let state = if expired(job) {
+    let state = if job.resolved {
+        "fixed"
+    } else if expired(job) {
         "expired"
     } else if repo.main_commit()?.as_deref() == Some(&main) {
         state
@@ -367,7 +409,9 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
     let model = config.as_ref().and_then(|c| c.get(1));
     let effort = config.as_ref().and_then(|c| c.get(2));
     save(repo, &jobs)?;
-    Ok(json!({"ok":true,"state":state,"main":main,"deadline":deadline,"model":model,"effort":effort}))
+    Ok(
+        json!({"ok":true,"state":state,"main":main,"deadline":deadline,"model":model,"effort":effort}),
+    )
 }
 
 pub(crate) fn alarms(repo: &Repo) -> Result<Vec<AlarmInfo>> {
@@ -378,14 +422,22 @@ pub(crate) fn alarms(repo: &Repo) -> Result<Vec<AlarmInfo>> {
             let (kind, why) = if expired(&job) {
                 ("repair_timeout", "自动修复超过 10 分钟")
             } else {
-                ("repair_no_host", "自动修复找不到宿主，可设置 aigit-test.fixer")
+                (
+                    "repair_no_host",
+                    "自动修复找不到宿主，可设置 aigit-test.fixer",
+                )
             };
             AlarmInfo {
                 dir: None,
                 kind: kind.to_owned(),
                 text: format!("{why}（来源 {}）", short_id(&job.origin)),
-                since: job.deadline.unwrap_or_default(),
-                block: job.checks.iter().next().map(|c| c.block.clone()).unwrap_or_default(),
+                since: job.deadline.unwrap_or(job.observed_at),
+                block: job
+                    .checks
+                    .iter()
+                    .next()
+                    .map(|c| c.block.clone())
+                    .unwrap_or_default(),
                 subsequent_failures: 0,
                 culprit_commit: (!job.flaky).then_some(job.origin),
                 gone_tests: Vec::new(),

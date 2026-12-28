@@ -1,3 +1,4 @@
+mod repair;
 mod run;
 mod slot;
 use aigit_plugin_kit::{
@@ -38,6 +39,8 @@ enum Action {
     /// `aigit-card` 告诉有哪些卡能开工
     #[command(hide = true)]
     CardsReady,
+    #[command(hide = true)]
+    PreLand,
     /// 做一张卡，直到 agent 退出
     #[command(hide = true)]
     Run {
@@ -103,13 +106,23 @@ fn act(global: &Global, action: Action) -> Result<()> {
         Action::Uninstall => register(global, &git, false),
         Action::Status => status(global, &git, &cwd, &files),
         Action::CardsReady => cards_ready(global, &cwd, &files),
+        Action::PreLand => {
+            let entry = serde_json::from_reader(std::io::stdin().lock())?;
+            aigit_plugin_kit::out::line(repair::pre_land(&git, &files, &entry)?);
+            Ok(())
+        }
         Action::Settings => unreachable!("上面已经答完"),
         Action::Run { id } => run::card(&git, &cwd, &files, &id),
     }
 }
 
 fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
-    let result = git.set_registered_points("dispatch", &[Point::Status], on)?;
+    let points: &[Point] = if on {
+        &[Point::Status]
+    } else {
+        &[Point::Status, Point::PreLand]
+    };
+    let result = git.set_registered_points("dispatch", points, on)?;
     let path = std::env::var("PATH").unwrap_or_default();
     let mut changed = aigit_plugin_kit::daemon::register(git, "card", on)?;
     for (key, value) in [READY, (PATH, &path)] {

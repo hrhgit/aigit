@@ -69,8 +69,18 @@ git config aigit-test.rerun "cargo nextest run --profile ci --no-tests=pass -E '
 ## 状态、待办对账与多机接收
 
 - **`failures` 表**（`test/state.db`，格式 `"4"`）：快速编译（`source="fast"`）和整套测试（`source="full"`）都写进这张表，记录块、条目、状态（`failing`/`flaky`/`unresolved`/`pending`）、首次失败、最后好提交、来源提交、候选列表与是否已查。`block_state` 不再存单条归因与失败测试，需要单值时从 `failures` 推导并取最早的来源提交。
-- **待办按“应有 vs 已送达”对账**（`tells` 与 `held_tells` 表）：应有待办由 `failures` 里 `state="failing"` 且有来源提交的条目按 `(块, 来源提交)` 合并生成，快速编译和整套共用同一把键 `aigit-test:<块键>:<来源提交>`（不再分 `aigit-test-fast:`），用 `test/tells.lock` 串行化且不持数据库事务调外部命令。
+- **普通待办按“应有 vs 已送达”对账**（`tells` 与 `held_tells` 表）：未启用自动派修时，应有待办由 `failures` 里 `state="failing"` 且有来源提交的条目按 `(块, 来源提交)` 合并生成，快速编译和整套共用同一把键 `aigit-test:<块键>:<来源提交>`，用 `test/tells.lock` 串行化且不持数据库事务调外部命令。
   - 应有而未发或内容变化：发送；内容未变、主干前进：确认（`--main`）；已送达而不再应有：撤回（`--clear`）。
   - **撤回成功才删记录。** `clear_key` 和 `mark_checking` 返回结果，撤回失败时保留 `tells`（以及 `pending_tells` 里的 `gone_clear`）记录，由下一轮或 `_tick` 补撤。
   - `unresolved`（候选未定）、`flaky` 与 `pending` 不发待办，只在 `status` 中列出；作者目录缺失、无 agent 或发送失败记入 `held_tells` 并在后续轮次与 `_tick` 重试。
 - **对外输出与多机。** `aigit test status --json` 的 `failures[]` 保持每块一条并新增 `items[]`（字段 `kind`、`name`、`path`、`state`、`culprit`、`dir`、`candidates`、`since_commit`、`source`），文字输出按来源提交分组，提交附注保持简短并按来源提交列。多机共享结论的 `Problem` 带上同样的 `items`，接收机写入 `test/received/state.db` 的 `failures` 并调用同一个对账函数给本机目录发、撤待办。
+
+## 自动安排修复
+
+在本机运行主干检查时，`aigit dispatch install` 启用修复派工。拿到明确的来源后，`aigit-test` 等作者完成当前回合，仍有失败才用原地址交待办。已结束的派工会话可续开。无法续接时，按来源提交创建一张修复卡，后来发现的同源条目也纳入复验。首个派工修复启动时登记候选检查。
+
+两次落地分别重放都通过，组合后才失败时，修复卡带上两次落地。偶发失败用已配置的 `rerun` 在同一提交上只重跑这一条五次，观察到通过和失败才派修。整块作为最小失败条目时，重跑该块。停文件仍由独立规则决定。
+
+默认使用来源提交里 `Aigit-Agent` 的宿主及宿主默认模型。可以配 `git config aigit-test.fixer 'codex gpt-6.2-sol max'`，也可以只写宿主名。缺少可用地址时，`aigit status` 报 `repair_no_host`。派工从发卡起最多十分钟，仍未修好报 `repair_timeout`。
+
+启动前的 `aigit test repair-check <修复编号> --json` 在独立目录核对最新主干。落地检查绑定到队列的候选提交，要求原失败在候选基线上仍在且修复候选通过复验。

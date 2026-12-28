@@ -1,0 +1,430 @@
+//! Exercise the repair protocol with real test, dispatch and card programs.
+#![cfg(unix)]
+
+use crate::common::{AIGIT_TEST, Lab, aigit_bin};
+use aigit_plugin_kit::{now, testing::build_bin};
+use serde_json::{Value, json};
+use std::{fs, path::Path, sync::OnceLock};
+
+const AGENT: &str = r#"#!/bin/sh
+case "$1" in
+  turns) cat "$0.turns" ;;
+  status) cat "$0.status" ;;
+  tell)
+    printf '%s\n' "$*" >> "$0.tells"
+    printf '{"ok":true,"waiting":false}\n' ;;
+  start)
+    printf '%s\n' "$*" >> "$0.starts"
+    if [ -f "$0.fix" ]; then
+      printf 'fixed\n' > a/file.txt
+      aigit land --json > "$0.landed"
+    elif [ -f "$0.land" ]; then
+      while [ ! -f "$0.go" ]; do sleep 0.05; done
+      printf 'change from repair\n' > other.txt
+      aigit land --json > "$0.landed"
+    elif [ -f "$0.wait" ]; then
+      while :; do sleep 0.1; done
+    fi ;;
+  *) printf '{"ok":true}\n' ;;
+esac
+"#;
+
+fn program(package: &'static str) -> &'static Path {
+    static CARD: OnceLock<std::path::PathBuf> = OnceLock::new();
+    static DISPATCH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let bin = if package == "aigit-card" {
+        &CARD
+    } else {
+        &DISPATCH
+    };
+    bin.get_or_init(|| build_bin(Path::new(AIGIT_TEST), package, package))
+}
+
+struct RepairLab(Lab);
+
+impl RepairLab {
+    fn new(name: &str) -> Self {
+        let lab = Lab::new(name);
+        lab.link_bin(aigit_bin(), "aigit");
+        lab.link_bin(program("aigit-card"), "aigit-card");
+        lab.link_bin(program("aigit-dispatch"), "aigit-dispatch-real");
+        lab.write_exec(lab.bin_dir.join("aigit-agent"), AGENT);
+        lab.write_exec(
+            lab.bin_dir.join("aigit-dispatch"),
+            r#"#!/bin/sh
+if [ "$1" = cards-ready ] && [ -f "$0.pause" ]; then
+  cat >/dev/null
+  echo '{"ok":true}'
+else
+  exec "$0-real" "$@"
+fi
+"#,
+        );
+        lab.config(
+            "aigit-dispatch.root",
+            lab.root.join("cards").to_str().unwrap(),
+        );
+        lab.config("aigit-test.fixer", "demo");
+        lab.config("aigit-test.cmd", "! grep -qx bad a/file.txt");
+        lab.aigit_ok(&lab.repo(), &["dispatch", "install"]);
+        lab.aigit_ok(&lab.repo(), &["plugin", "add", "test", "--status"]);
+        let lab = Self(lab);
+        lab.turn(None, "lost");
+        lab
+    }
+
+    fn agent_file(&self, suffix: &str) -> std::path::PathBuf {
+        self.0.bin_dir.join(format!("aigit-agent.{suffix}"))
+    }
+
+    fn turn(&self, dir: Option<&Path>, state: &str) {
+        let turns =
+            dir.map(|dir| json!({"dir":dir,"agent":"demo","session":"author","state":state}));
+        let dirs = dir.map(|dir| {
+            json!({
+                "dir":dir,"agent":"demo","session":"author",
+                "idle":(state=="done").then(now),"session_ended":null,"held":[]
+            })
+        });
+        for (file, data) in [
+            (
+                "turns",
+                json!({"ok":true,"turns":turns.into_iter().collect::<Vec<_>>()}),
+            ),
+            (
+                "status",
+                json!({"ok":true,"dirs":dirs.into_iter().collect::<Vec<_>>(),"alarms":[],"held":[]}),
+            ),
+        ] {
+            fs::write(self.agent_file(file), data.to_string()).unwrap();
+        }
+    }
+
+    fn land(&self, dir: &Path, session: &str, edits: &[(&str, &str)]) -> String {
+        for (path, text) in edits {
+            self.0.write(dir, path, text);
+        }
+        let response = self
+            .0
+            .aigit_ok_env(dir, &["land"], &[("AIGIT_AGENT", session)]);
+        assert_eq!(response["entry"]["state"], "landed", "{response}");
+        self.0.main()
+    }
+
+    fn show_cards(&self) -> Vec<Value> {
+        self.0.aigit_ok(&self.0.repo(), &["card", "ls", "--all"])["cards"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn only_card(&self) -> Value {
+        self.0.wait_until_ok("repair card", || {
+            let cards = self.show_cards();
+            if cards.len() == 1 {
+                Ok(cards[0].clone())
+            } else {
+                Err(json!(cards))
+            }
+        })
+    }
+
+    fn jobs_file(&self) -> std::path::PathBuf {
+        self.0.test_state_dir().join("repair/repairs.json")
+    }
+
+    fn tick(&self) {
+        let out = self.0.test_cmd(&["_repair"]);
+        assert_eq!(out.code, 0, "{out:?}");
+    }
+
+    fn job(&self, id: &str) -> Value {
+        self.0.wait_until_ok("repair evidence", || {
+            self.tick();
+            let jobs: Value =
+                serde_json::from_slice(&fs::read(self.jobs_file()).unwrap_or_default())
+                    .unwrap_or_default();
+            if jobs[id].is_object() {
+                Ok(jobs[id].clone())
+            } else {
+                Err(jobs)
+            }
+        })
+    }
+
+    fn pause(&self, pause: bool) {
+        let path = self.0.bin_dir.join("aigit-dispatch.pause");
+        if pause {
+            fs::write(path, "").unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+            self.0.aigit_ok(&self.0.repo(), &["card", "_tick"]);
+        }
+    }
+}
+
+#[test]
+fn the_author_fixes_it_before_finishing_the_turn_without_receiving_a_note() {
+    let lab = RepairLab::new("repair-own-turn");
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    lab.turn(Some(&author), "running");
+    let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    assert_eq!(lab.job(&bad)["checked"]["verdict"], "bad");
+    assert!(lab.show_cards().is_empty());
+    assert!(!lab.agent_file("tells").exists());
+    lab.land(&author, "demo/author", &[("a/file.txt", "fixed\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    lab.turn(Some(&author), "done");
+    lab.0
+        .wait_until("repair closes", || lab.job(&bad)["resolved"] == true);
+    assert!(lab.show_cards().is_empty());
+    assert!(!lab.agent_file("tells").exists());
+}
+
+#[test]
+fn an_idle_authors_exact_session_gets_one_todo() {
+    let lab = RepairLab::new("repair-own-session");
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    lab.turn(Some(&author), "running");
+    let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    lab.job(&bad);
+    lab.turn(Some(&author), "done");
+    lab.0
+        .wait_until("handoff", || lab.job(&bad)["tell_dir"].is_string());
+    lab.tick();
+    let tells = fs::read_to_string(lab.agent_file("tells")).unwrap();
+    assert_eq!(tells.matches("--to author").count(), 1, "{tells}");
+    assert!(lab.show_cards().is_empty());
+}
+
+#[test]
+fn unavailable_author_dispatches_one_card_for_all_checks_from_the_same_landing() {
+    let lab = RepairLab::new("repair-one-card");
+    let author = lab.0.connect("author");
+    lab.pause(true);
+    for block in ["a", "b"] {
+        lab.0.config(
+            &format!("aigit-test.block.{block}.cmd"),
+            "! grep -qx bad a/file.txt",
+        );
+        lab.0
+            .config(&format!("aigit-test.block.{block}.paths"), "a/**");
+    }
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    let first = lab.only_card();
+    assert_eq!(first["to"], "demo");
+    assert_eq!(first["message"], format!("aigit-test:repair:{bad}"));
+    assert_eq!(lab.job(&bad)["checks"].as_array().unwrap().len(), 2);
+    let other = lab.0.connect("other");
+    lab.land(&other, "demo/other", &[("other.txt", "independent\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    lab.tick();
+    assert_eq!(lab.only_card()["id"], first["id"]);
+}
+
+#[test]
+fn two_individually_good_landings_go_to_a_fresh_session() {
+    let lab = RepairLab::new("repair-interaction");
+    lab.pause(true);
+    lab.0.config(
+        "aigit-test.cmd",
+        "! (grep -qx left a/file.txt && grep -qx right b/file.txt)",
+    );
+    let earlier = lab.0.connect("first");
+    let later = lab.0.connect("second");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    let left = lab.land(&earlier, "demo/first", &[("a/file.txt", "left\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    lab.turn(Some(&later), "running");
+    let right = lab.land(&later, "demo/author", &[("b/file.txt", "right\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    let card = lab.only_card();
+    assert!(card["agent"].is_null(), "{card}");
+    assert_eq!(lab.job(&right)["other_landing"], left);
+    assert!(!lab.agent_file("tells").exists());
+}
+
+#[test]
+fn flaky_case_is_repeated_five_times_in_isolation_on_one_commit() {
+    let lab = RepairLab::new("repair-flake");
+    lab.pause(true);
+    let script = lab.0.root.join("suite");
+    let runs = lab.0.root.join("reruns");
+    lab.0.write_exec(
+        &script,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+fail=0
+case "$PWD" in
+    */repair/work)
+        test "$#" = 1
+        printf '%s %s\n' "$AIGIT_TEST_COMMIT" "$1" >> '{runs}'
+        n=$(wc -l < '{runs}')
+        fail=$((n % 2)) ;;
+    *) if [ "$#" = 0 ] && grep -qx bad a/file.txt; then fail=1; fi ;;
+esac
+printf '<testsuite><testcase classname="suite" name="one">' > out.xml
+if [ "$fail" = 1 ]; then printf '<failure/>' >> out.xml; fi
+printf '</testcase></testsuite>' >> out.xml
+exit "$fail"
+"#,
+            runs = runs.display()
+        ),
+    );
+    lab.0.config("aigit-test.cmd", script.to_str().unwrap());
+    lab.0.config("aigit-test.report", "out.xml");
+    lab.0.config(
+        "aigit-test.rerun",
+        &format!("{} {{name}}", script.display()),
+    );
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    assert_eq!(
+        lab.0.test_status()["failures"][0]["items"][0]["state"],
+        "flaky"
+    );
+    let card = lab.only_card();
+    assert_eq!(card["to"], "demo");
+    let runs = fs::read_to_string(runs).unwrap();
+    assert_eq!(
+        runs.lines().collect::<Vec<_>>(),
+        vec![format!("{bad} one"); 5]
+    );
+    assert_eq!(lab.0.main(), bad);
+    assert!(!lab.agent_file("tells").exists());
+}
+
+#[test]
+fn a_repair_times_out_and_is_reported_by_status() {
+    let lab = RepairLab::new("repair-timeout");
+    lab.pause(true);
+    fs::write(lab.agent_file("wait"), "").unwrap();
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    let card = lab.only_card();
+    let job = lab.0.wait_until_ok("persisted repair card", || {
+        let job = lab.job(&bad);
+        if job["card"] == card["id"] {
+            Ok(job)
+        } else {
+            Err(job)
+        }
+    });
+    let end = job["deadline"].as_i64().unwrap();
+    assert!((0..=600).contains(&(end - now())), "{job}");
+    // Move the already persisted limit close enough to exercise timeout
+    // without making the test wait ten minutes.
+    let mut jobs: Value = serde_json::from_slice(&fs::read(lab.jobs_file()).unwrap()).unwrap();
+    jobs[&bad]["deadline"] = (now() + 5).into();
+    fs::write(lab.jobs_file(), jobs.to_string()).unwrap();
+    lab.pause(false);
+    lab.0
+        .wait_until("agent starts", || lab.agent_file("starts").exists());
+    lab.0.wait_until_ok("repair process ended", || {
+        let actual = lab.only_card();
+        if actual["state"] == "failed" && actual["id"] == card["id"] {
+            Ok(())
+        } else {
+            Err(actual)
+        }
+    });
+    assert!(
+        lab.0.test_status()["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|alarm| alarm["kind"] == "repair_timeout")
+    );
+    let status = lab.0.aigit_ok(&lab.0.repo(), &["status"]);
+    assert!(
+        serde_json::to_string(&status)
+            .unwrap()
+            .contains("repair_timeout"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_queued_repair_checks_latest_main_before_starting() {
+    let lab = RepairLab::new("repair-stale-start");
+    lab.pause(true);
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    lab.only_card();
+    let good = lab.land(&author, "demo/author", &[("a/file.txt", "fixed\n")]);
+    lab.pause(false);
+    lab.0
+        .wait_until("obsolete card ends", || lab.only_card()["state"] == "done");
+    assert!(!lab.agent_file("starts").exists());
+    assert_eq!(lab.0.main(), good);
+}
+
+#[test]
+fn pre_land_rejects_a_repair_candidate_after_someone_else_fixes_main() {
+    let lab = RepairLab::new("repair-stale-candidate");
+    fs::write(lab.agent_file("land"), "").unwrap();
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    let card = lab.only_card();
+    lab.0
+        .wait_until("agent starts", || lab.agent_file("starts").exists());
+    let good = lab.land(&author, "demo/author", &[("a/file.txt", "fixed\n")]);
+    fs::write(lab.agent_file("go"), "").unwrap();
+    let result = lab.0.wait_until_ok("attempted repair landing", || {
+        serde_json::from_slice::<Value>(&fs::read(lab.agent_file("landed")).unwrap_or_default())
+    });
+    assert_eq!(result["error"], "rejected", "{result}");
+    assert_eq!(result["data"]["entry"]["state"], "rejected", "{result}");
+    assert_eq!(
+        result["data"]["entry"]["detail"]["by"], "dispatch",
+        "{result}"
+    );
+    assert_eq!(lab.0.main(), good);
+    assert_eq!(lab.only_card()["id"], card["id"]);
+}
+
+#[test]
+fn dispatch_checks_and_lands_a_candidate_that_repairs_the_failure() {
+    let lab = RepairLab::new("repair-valid-candidate");
+    fs::write(lab.agent_file("fix"), "").unwrap();
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    lab.0
+        .wait_until("repair card ends", || lab.only_card()["state"] == "done");
+    let landed: Value =
+        serde_json::from_slice(&fs::read(lab.agent_file("landed")).unwrap()).unwrap();
+    let entry = &landed["entry"];
+    assert_eq!(entry["state"], "landed", "{landed}");
+    assert_eq!(entry["main"], bad);
+    let actual = lab.0.main();
+    assert_eq!(entry["candidate"], actual);
+    assert!(
+        entry["checks"].as_array().unwrap().iter().any(|check| {
+            check["by"] == "dispatch" && check["commit"] == actual && check["decision"] == "pass"
+        }),
+        "{landed}"
+    );
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    assert_eq!(
+        lab.0
+            .git(&lab.0.repo(), &["show", "refs/aigit/main:a/file.txt"]),
+        "fixed"
+    );
+}

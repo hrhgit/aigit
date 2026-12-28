@@ -40,14 +40,20 @@ impl Probes {
         config.read_set = false;
         let units = config.units();
         let (_, compile_units) = crate::fast::configured(&repo, config.clone())?;
-        Ok(Self { repo, db, config, units, compile_units })
+        Ok(Self {
+            repo,
+            db,
+            config,
+            units,
+            compile_units,
+        })
     }
 
     pub(super) fn observe(&mut self, job: &mut Repair, main: &str) -> Result<Verdict> {
         if let Some(obs) = &job.checked
             && obs.main == main
             && obs.definition == self.config.fingerprint
-            && obs.verdict != Verdict::Unknown
+            && (obs.verdict != Verdict::Unknown || job.flaky && job.address.is_none())
         {
             return Ok(obs.verdict);
         }
@@ -101,8 +107,13 @@ impl Probes {
             return Ok(Verdict::Unknown);
         }
         let unit = |units: &'_ [TestUnit]| units.iter().position(|u| u.key == check.block);
-        let compile = check.item.is_compile().then(|| unit(&self.compile_units)).flatten();
-        let unit = compile.map(|i| &self.compile_units[i])
+        let compile = check
+            .item
+            .is_compile()
+            .then(|| unit(&self.compile_units))
+            .flatten();
+        let unit = compile
+            .map(|i| &self.compile_units[i])
             .or_else(|| unit(&self.units).map(|i| &self.units[i]));
         let Some(unit) = unit else {
             return Ok(Verdict::Unknown);
@@ -113,7 +124,10 @@ impl Probes {
             // background fast worker's lock while preparing a landing verdict.
             ctx.fast_environment = Some(config.fingerprint.clone());
         }
-        let mut probe = UnitProbe { ctx: &mut ctx, unit };
+        let mut probe = UnitProbe {
+            ctx: &mut ctx,
+            unit,
+        };
         let out = probe.eval(&check.item, commit, "repairing", false);
         self.db.clear_finished()?;
         out.map(|out| out.verdict)
@@ -171,5 +185,12 @@ impl Probes {
 }
 
 fn transfer(repo: &Repo, from: &str, change: &str, onto: &str) -> Result<Option<String>> {
-    merge_detached(repo, from, &repo.tree_of(onto)?, change, onto, "aigit-test: repair attribution")
+    merge_detached(
+        repo,
+        from,
+        &repo.tree_of(onto)?,
+        change,
+        onto,
+        "aigit-test: repair attribution",
+    )
 }
