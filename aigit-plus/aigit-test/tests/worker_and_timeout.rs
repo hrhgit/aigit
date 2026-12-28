@@ -243,6 +243,20 @@ fn dead_worker_lock_is_detected_and_taken_over() {
 }
 
 #[test]
+fn refresh_recovers_the_last_landing_without_another_event() {
+    let lab = Lab::new("resume");
+    lab.config("aigit-test.cmd", "true");
+    assert_eq!(lab.test_cmd(&["install"]).code, 0);
+    let out = lab.test_cmd(&["_resume"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    lab.wait_tested(&lab.main());
+    assert_eq!(lab.test_status()["last_passed"], lab.main());
+    let out = lab.test_cmd(&["_resume"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(lab.test_status()["running"], serde_json::Value::Null);
+}
+
+#[test]
 fn corrupted_state_db_recovers_and_recomputes() {
     let lab = Lab::new("corrupt-db");
     lab.git(&lab.repo(), &["config", "aigit-test.cmd", "exit 0"]);

@@ -104,6 +104,26 @@ fn restart_window_with_stale_server_json_status_and_stop_do_not_use_dead_pid() {
 /// #24：崩溃遗留旧 `server.json` 后重启期间，并发的第二个 `aigit web start` 必须等新服务就绪并
 /// 返回真实的 url/pid，而不是旧 `server.json` 里的死地址。
 #[test]
+fn refresh_restarts_a_killed_server_but_respects_stop() {
+    let lab = Lab::new("resume");
+    lab.web(&["install"]);
+    lab.web(&["_resume"]);
+    assert_eq!(lab.web(&["status"])["running"], false);
+    let pid = lab.web(&["start"])["pid"].as_u64().unwrap() as u32;
+    assert!(aigit_plugin_kit::platform::kill_pid(pid));
+    aigit_plugin_kit::testing::wait_for("server lock released", || {
+        !lock_held(&lab.data_dir().join("web/server.lock"))
+    });
+    lab.web(&["_resume"]);
+    let status = lab.web(&["status"]);
+    assert_eq!(status["running"], true, "{status}");
+    assert_ne!(status["pid"], pid);
+    lab.web(&["stop"]);
+    lab.web(&["_resume"]);
+    assert_eq!(lab.web(&["status"])["running"], false);
+}
+
+#[test]
 fn concurrent_start_during_restart_window_returns_new_ready_url() {
     let lab = Lab::new("concurrent-start");
     slow_test_plugin(&lab, "1");

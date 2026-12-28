@@ -6,6 +6,27 @@ use serde_json::{Value, json};
 use std::fs;
 
 #[test]
+fn refresh_recovers_a_sweep_killed_after_consuming_the_event() {
+    if !platform::supports_process_table() {
+        return;
+    }
+    let lab = Lab::new("resume");
+    lab.install();
+    let gate = lab.root.join("pause");
+    let mut child = lab.command(DISK, &lab.repo())
+        .env("AIGIT_EXE", &lab.aigit)
+        .env("AIGIT_DISK_TEST_PAUSE", format!("after_review_verify:{}", gate.display()))
+        .arg("sweep").spawn().unwrap();
+    wait_for_ok("清理已经开始", || gate.join("reached").exists().then_some(()).ok_or("未到达"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let cache = make_tagged_cache(&lab.repo(), "build", 20_000, 4096);
+    let out = lab.disk(&["_resume"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    wait_for_ok("清理续上", || (!cache.exists()).then_some(()).ok_or("还没清理"));
+}
+
+#[test]
 fn last_event_starts_a_full_round_after_delivery() {
     if !platform::supports_process_table() {
         return;

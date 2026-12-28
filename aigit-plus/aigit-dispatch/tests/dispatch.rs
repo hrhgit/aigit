@@ -274,8 +274,8 @@ fn an_interrupted_card_is_picked_up_again() {
         .status()
         .unwrap();
     assert!(killed.success());
-    // 任何一次写卡都会再告诉一遍。
-    let poke = || lab.card(&["new", "--goal", "别的事"]);
+    // 没有新卡也没有新请求，定时核对就能接手。
+    let poke = || lab.card(&["_resume"]);
     poke();
     let status = lab.repo.aigit(&lab.repo.repo, &["dispatch", "status"]);
     assert_eq!(status["running"].as_array().unwrap().len(), 1, "{status}");
