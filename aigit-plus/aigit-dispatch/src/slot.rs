@@ -8,7 +8,10 @@ use aigit_plugin_kit::{
     hash::sha256_hex,
     platform,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub struct Slot {
     pub dir: PathBuf,
@@ -31,9 +34,34 @@ fn root(git: &Git) -> Result<PathBuf> {
     Ok(home.join("aigit-cards").join(format!("{name}-{hash}")))
 }
 
+/// 接着做的卡回到它原来的目录。
+pub fn hold(files: &Files, dir: &str) -> Result<Slot> {
+    let dir = PathBuf::from(dir);
+    let n = dir.file_name().and_then(|n| n.to_str()?.parse().ok());
+    let lock = match n.filter(|_| dir.is_dir()) {
+        Some(n) => fsutil::try_lock_exclusive_within(&files.slot(n), Duration::from_secs(30))?,
+        None => None,
+    };
+    let lock =
+        lock.ok_or_else(|| Error::new("dir", format!("回不到原来的工作目录 {}", dir.display())))?;
+    Ok(Slot { dir, _lock: lock })
+}
+
+/// 没收场的卡占着的目录。它的进程可能已经不在，锁看不出来。
+fn claimed(cwd: &Path) -> Result<Vec<PathBuf>> {
+    let cards = center::command_json(cwd, &["card", "ls", "--json"])?;
+    let cards = cards["cards"].as_array().into_iter().flatten();
+    Ok(cards
+        .filter(|card| card["machine"].is_null() && !card["to"].is_null())
+        .filter_map(|card| card["dir"].as_str().filter(|dir| !dir.is_empty()))
+        .map(PathBuf::from)
+        .collect())
+}
+
 /// 找一个空着的，没有就新建。不设个数上限。
 pub fn take(git: &Git, cwd: &Path, files: &Files) -> Result<Slot> {
     let root = root(git)?;
+    let claimed = claimed(cwd)?;
     for n in 1.. {
         let Some(lock) = fsutil::try_lock_exclusive(&files.slot(n))? else {
             continue;
@@ -43,7 +71,9 @@ pub fn take(git: &Git, cwd: &Path, files: &Files) -> Result<Slot> {
         if !dir.exists() {
             let name = format!("dispatch-{n}");
             center::command_json(cwd, &["connect", &path, "--name", &name, "--json"])?;
-        } else if !clean(&dir)? {
+        } else if claimed.iter().any(|used| fsutil::same_dir(used, &dir))
+            || unlanded(&dir)?.is_some()
+        {
             continue;
         } else {
             center::command_json(&dir, &["sync", "--json"])?;
@@ -53,13 +83,33 @@ pub fn take(git: &Git, cwd: &Path, files: &Files) -> Result<Slot> {
     unreachable!()
 }
 
-/// 上一张卡没落地的改动还在里面时不能用。
-fn clean(dir: &Path) -> Result<bool> {
-    let status = center::command_json(dir, &["status", "--json"])?;
-    if !status["change"].is_null() {
-        return Ok(false);
+/// 目录里还有没落地的改动时，说清是什么。排着队的等它出结果。
+pub fn unlanded(dir: &Path) -> Result<Option<String>> {
+    loop {
+        let status = center::command_json(dir, &["status", "--no-plugins", "--json"])?;
+        let change = &status["status"];
+        if !change["queue"].is_null() && change["queue"]["ended"].is_null() {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let paths = change["conflicts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["with"].is_null())
+            .flat_map(|c| c["paths"].as_array().into_iter().flatten())
+            .filter_map(|p| p.as_str())
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            return Ok(Some(format!(
+                "改动和主干冲突，没有落地：{}。运行 `aigit merge`，在文件里解掉冲突标记，再运行 `aigit land`",
+                paths.join("、")
+            )));
+        }
+        let out = git::output(git::command(dir).args(["status", "--porcelain"]), None)?
+            .checked(|| "git status".into())?;
+        return Ok((!change.is_null() || !out.stdout.is_empty()).then(|| {
+            "改动还没有落到主干。用 `aigit status` 看原因，处理好后运行 `aigit land`".into()
+        }));
     }
-    let out = git::output(git::command(dir).args(["status", "--porcelain"]), None)?
-        .checked(|| "git status".into())?;
-    Ok(out.stdout.is_empty())
 }

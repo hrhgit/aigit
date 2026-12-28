@@ -92,19 +92,20 @@ fn listeners(git: &Git) -> Result<Vec<String>> {
         .collect())
 }
 
-/// 该在本机开工的卡：排着、没指定别的机器、要等的都做完了。
+/// 该有 agent 在本机做的卡：要等的都做完了的，和已经开工还没收场的。后一种在跑不在跑这里不知道，
+/// 由派工插件核对，中断了就接着做。
 fn ready(cards: &Cards) -> Vec<&str> {
     let done = |id: &String| cards.items.iter().any(|c| c.id == *id && c.state == "done");
     cards
         .items
         .iter()
-        .filter(|c| c.machine.is_none() && c.queued() && c.plan.on.is_none())
-        .filter(|c| c.plan.after.iter().all(done))
+        .filter(|c| c.machine.is_none() && c.plan.to.is_some() && c.plan.on.is_none())
+        .filter(|c| c.open() || c.queued() && c.plan.after.iter().all(done))
         .map(|c| c.id.as_str())
         .collect()
 }
 
-/// 有能开工的卡就告诉登记的插件。每次给出全部，重复告诉由对方认领时去重。
+/// 有该做的卡就告诉登记的插件。每次给出全部，重复的由对方去掉。
 pub fn notify(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
     let ids = ready(cards);
     if ids.is_empty() {
@@ -212,13 +213,14 @@ pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Resu
     Ok(())
 }
 
-/// agent 退出了。它自己写过结果的不动，没写的按有没有出错收场。
+/// 派工插件收场。agent 自己写的结果留着，没做成的原因接在后面。
 pub fn end(card: &mut Card, error: Option<String>) {
     if card.ended() {
         return;
     }
-    match error {
-        Some(error) => card.finish("failed", Some(error), vec![]),
-        None => card.finish("done", None, vec![]),
-    }
+    let state = if error.is_some() { "failed" } else { "done" };
+    let parts = [card.result.take(), error];
+    let result = parts.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    let lessons = std::mem::take(&mut card.lessons);
+    card.finish(state, (!result.is_empty()).then_some(result), lessons);
 }

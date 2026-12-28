@@ -27,11 +27,14 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
     let result = match request.op.as_str() {
         "refresh" => {
             fs::create_dir_all(root)?;
-            let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+            let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
             let mut cards = Cards::load(root)?;
             let history = History::read(work);
             history.collect(git, work, &mut cards)?;
-            publish(git, &cards, &history)?
+            let result = publish(git, &cards, &history)?;
+            drop(lock);
+            assign::notify(git, work, &cards)?;
+            result
         }
         "receive" => {
             let received = receive(git, &root.join("received"), &request.sources);

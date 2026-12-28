@@ -167,6 +167,11 @@ fn run(global: &Global, action: Action) -> Result<()> {
             card.plan.goal.as_deref().unwrap_or_default()
         ));
         answer["card"] = history.detail(card);
+        if card.plan.to.is_some() && card.open() && card.result.is_some() {
+            let note = "结果已记下。改动落到主干后，这张卡自动结束，不用再处理";
+            answer["note"] = json!(note);
+            lines.push(note.into());
+        }
         if !created {
             global.say(answer, lines.join("\n"));
             return Ok(());
@@ -306,7 +311,14 @@ fn write(
                     cards.items[index].plan = merged
                 }
                 Action::Done { result, lesson, .. } => {
-                    cards.items[index].finish("done", Some(result), lesson)
+                    let card = &mut cards.items[index];
+                    if card.plan.to.is_some() {
+                        // 派出去的卡等改动落了地，由派工插件收场。
+                        card.result = Some(result);
+                        card.lessons = lesson;
+                    } else {
+                        card.finish("done", Some(result), lesson)
+                    }
                 }
                 Action::Drop { result, .. } => cards.items[index].finish("dropped", result, vec![]),
                 Action::Start { at, log, .. } => {
@@ -460,5 +472,6 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
         "要改文件的话，动手前先写一张任务卡：`aigit card new --goal …`。只是问答不用写。".into()
     };
     println!("{}", json!({"ok":true,"protocol":1,"text":text}));
+    assign::notify(git, work, &cards)?;
     Ok(())
 }

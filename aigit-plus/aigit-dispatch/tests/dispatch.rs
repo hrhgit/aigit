@@ -7,7 +7,8 @@ use std::{fs, path::Path};
 
 const BIN: &str = env!("CARGO_BIN_EXE_aigit-dispatch");
 
-/// 适配器把请求记下来，让 `native` 按模型名决定怎么干活。
+/// 适配器把请求记下来，让 `native` 按模型名决定怎么干活。`$3` 是续开的会话，新开时是空的。
+/// `begin` 照真宿主的样子报告请求开头，会话号就从那里来。
 const HOST: &str = r#"#!/bin/sh
 case "$1" in
 metadata) echo '{"version":1,"id":"demo","session_launch":true,"unattended_launch":true}' ;;
@@ -15,13 +16,29 @@ launch)
   read -r line
   printf '%s\n' "$line" >> "$0.requests"
   model=$(printf '%s' "$line" | sed 's/.*"model":"\([^"]*\)".*/\1/')
-  printf '{"version":1,"id":"demo","ok":true,"plan":{"program":"%s","args":["native","%s"]}}\n' "$0" "$model" ;;
+  session=$(printf '%s' "$line" | sed -n 's/.*"session":"\([^"]*\)".*/\1/p')
+  printf '{"version":1,"id":"demo","ok":true,"plan":{"program":"%s","args":["native","%s","%s"]}}\n' "$0" "$model" "$session" ;;
 native)
+  begin() {
+    printf '{"version":1,"event":{"host":"demo","moment":"turn_start","session":"%s"},"replies":{}}\n' "${1:-s$$}" |
+      aigit-agent host hook demo "$0"
+  }
   echo "agent=[$AIGIT_AGENT]"
   case "$2" in
   writes) echo done > made.txt; aigit land -m made; aigit card done --result 写好了 ;;
   finds) only-here ;;
   waits) while [ ! -e "$0.go" ]; do sleep 0.05; done ;;
+  clashes) begin "$3"
+    if [ -z "$3" ]; then
+      echo mine > a.txt; aigit publish; aigit card done --result 第一轮
+      (cd "$LAB_REPO" && echo theirs > a.txt && aigit land -m theirs)
+    else
+      aigit merge; echo both > a.txt; aigit land -m both; aigit card done --result 解好了
+    fi ;;
+  flaky) begin "$3"; [ -n "$3" ] || { echo 断网了; exit 1; } ;;
+  stubborn) begin "$3"; echo mine > left.txt; aigit card done --result 没管落地 ;;
+  killed) begin "$3"
+    if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; fi ;;
   breaks) echo 没有额度了; exit 3 ;;
   esac ;;
 esac
@@ -47,6 +64,8 @@ impl Lab {
         }
         copy_bin(BIN, repo.bin_dir.join("aigit-dispatch"));
         repo.set_env("AIGIT_NO_RUNNER", "0");
+        let main = repo.repo.to_string_lossy().into_owned();
+        repo.set_env("LAB_REPO", &main);
         repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
         repo.init_aigit();
         let host = repo.bin_dir.join("aigit-agent-demo");
@@ -187,4 +206,78 @@ fn a_broken_run_is_reported_and_holds_back_what_waits_for_it() {
         lab.card(&["drop", &waiting]).json["card"]["state"],
         "dropped"
     );
+}
+
+/// agent 已经退出，改动却和主干撞上了：给原来的会话发后续消息，落了地才算做完。
+#[test]
+fn a_conflict_after_the_agent_left_goes_back_to_the_same_session() {
+    let lab = Lab::new("clash");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("clashes", &[]);
+    let card = lab.wait(&id, "done");
+    assert_eq!(card["result"], "解好了", "{card}");
+    assert_eq!(lab.repo.on_main("a.txt"), "both");
+    let requests = lab.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[0]["session"].is_null() && requests[1]["session"].is_string());
+    let prompt = requests[1]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("a.txt") && prompt.contains(&id), "{prompt}");
+}
+
+#[test]
+fn a_crashed_agent_is_retried_and_unlanded_work_is_never_called_done() {
+    let lab = Lab::new("retry");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    lab.repo.config("aigit-dispatch.retry", "0,0");
+    let id = lab.send("flaky", &[]);
+    lab.wait(&id, "done");
+    let requests = lab.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[1]["prompt"].as_str().unwrap().contains("断网了"));
+
+    let id = lab.send("stubborn", &[]);
+    let card = lab.wait(&id, "failed");
+    let result = card["result"].as_str().unwrap();
+    assert!(
+        result.starts_with("没管落地") && result.contains("没有落到主干"),
+        "{card}"
+    );
+    assert_eq!(lab.requests().len(), 5);
+    // 留着没落地改动的目录不给别的卡用。
+    let next = lab.send("quiet", &[]);
+    assert_ne!(lab.wait(&next, "done")["dir"], card["dir"]);
+}
+
+/// 派工进程没了：agent 还在就等它，它也退出了才续上原来的会话。
+#[test]
+fn an_interrupted_card_is_picked_up_again() {
+    let lab = Lab::new("killed");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("killed", &[]);
+    let mark = |name: &str| format!("{}.{name}", lab.host.display());
+    wait_for("agent 开工", || Path::new(&mark("up")).exists());
+    let pattern = format!("aigit-dispatch run {id}");
+    let killed = std::process::Command::new("pkill")
+        .args(["-9", "-f", &pattern])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    // 任何一次写卡都会再告诉一遍。
+    let poke = || lab.card(&["new", "--goal", "别的事"]);
+    poke();
+    let status = lab.repo.aigit(&lab.repo.repo, &["dispatch", "status"]);
+    assert_eq!(status["running"].as_array().unwrap().len(), 1, "{status}");
+    assert_eq!(lab.requests().len(), 1);
+
+    fs::write(mark("go"), "").unwrap();
+    wait_for("续上", || {
+        poke();
+        lab.requests().len() == 2
+    });
+    let card = lab.wait(&id, "done");
+    let requests = lab.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[1]["session"].is_string(), "{requests:?}");
+    assert!(requests[1]["prompt"].as_str().unwrap().contains("断了"));
+    assert!(card["dir"].as_str().unwrap().ends_with("/1"), "{card}");
 }

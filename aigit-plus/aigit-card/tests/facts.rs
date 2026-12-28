@@ -305,7 +305,10 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     sync(&b);
     sync(&a);
     assert_eq!(state()["state"], "open");
-    b.aigit(&b.repo, &["card", "done", there, "--result", "那边做完"]);
+    // 写了结果还不算完，派工插件看到改动落了地才收场。
+    let wrote = b.aigit(&b.repo, &["card", "done", there, "--result", "那边做完"]);
+    assert_eq!(wrote["card"]["state"], "open", "{wrote}");
+    b.aigit(&b.repo, &["card", "end", there]);
     b.aigit(&b.repo, &["card", "end", there, "--error", "迟到"]);
     sync(&b);
     sync(&a);

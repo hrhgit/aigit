@@ -50,6 +50,9 @@ impl Files {
     fn card(&self, id: &str) -> PathBuf {
         self.0.join(format!("{id}.lock"))
     }
+    fn running(&self, id: &str) -> Result<bool> {
+        Ok(fsutil::probe_lock_busy(&self.card(id))?)
+    }
     fn log(&self, id: &str) -> PathBuf {
         self.0.join(format!("{id}.log"))
     }
@@ -113,7 +116,7 @@ struct Ready {
     cards: Vec<String>,
 }
 
-/// 每张卡起一个后台进程就返回。同一张卡重复告诉时，后起的进程认领不到，自己退出。
+/// 没有在做的，每张起一个后台进程就返回。两边同时起了也只有一个占得到这张卡。
 fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
     let ready: Ready = serde_json::from_reader(std::io::stdin().lock())?;
     if ready.protocol != 1 {
@@ -121,11 +124,14 @@ fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
     }
     let exe = platform::invoked_exe()?;
     for id in &ready.cards {
+        if files.running(id)? {
+            continue;
+        }
         platform::spawn_detached(&exe, &["run", id], cwd, &files.log(id), &[])?;
     }
     global.say(
         json!({"ok":true,"protocol":1,"cards":ready.cards}),
-        format!("开工 {} 张", ready.cards.len()),
+        format!("该做的 {} 张", ready.cards.len()),
     );
     Ok(())
 }
@@ -157,10 +163,14 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
             continue;
         }
         let id = card["id"].as_str().unwrap_or_default();
-        let alive = files.card(id).exists() && fsutil::probe_lock_busy(&files.card(id))?;
+        let alive = files.running(id)?;
         text.push_str(&format!(
             "\n{id} {} {} {}",
-            if alive { "在跑" } else { "中断了" },
+            if alive {
+                "在跑"
+            } else {
+                "中断了，会自动续上"
+            },
             card["to"].as_str().unwrap_or_default(),
             card["goal"].as_str().unwrap_or_default(),
         ));
