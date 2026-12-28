@@ -494,3 +494,22 @@ fn runner_kicked_by_ordinary_aigit_command_finds_plugin_via_plugin_path() {
     );
     assert!(ran_flag.exists(), "aigit-gate 应实际跑过");
 }
+
+/// 网页发的任务卡和命令行发的走同一条命令，缺了派给谁的几项不发。
+#[test]
+fn a_card_from_the_page_goes_through_the_card_command() {
+    let lab = Lab::new("card-web");
+    let addr = lab.start();
+    let token = page_token(addr);
+    let mut req = json!({"op": "card", "goal": "--all", "to": "codex", "model": "m"});
+    let (code, out) = act(addr, &token, &req);
+    assert_eq!((code, &out["error"]), (400, &json!("usage")), "{out}");
+    req["effort"] = json!("high");
+    req["files"] = json!(["src/a.rs"]);
+    let (_, out) = act(addr, &token, &req);
+    assert_eq!(
+        out["command"],
+        "aigit card new --by=web --goal=--all --to=codex --model=m --effort=high --file=src/a.rs",
+        "{out}"
+    );
+}

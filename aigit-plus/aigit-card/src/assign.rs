@@ -1,0 +1,224 @@
+//! 派出去的卡：交给谁、在哪台机器、什么时候能开工。启动 agent 由登记了 `ready` 的插件做。
+
+use crate::{
+    card::{Card, Cards, Plan},
+    facts,
+};
+use aigit_plugin_kit::{
+    Result, aigit, center, err, fsutil,
+    git::{self, Git},
+    now,
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+
+const READY: &str = r"^aigit-card\.ready\.";
+
+/// 核对派工的几项，把 `--on` 换成机器号。写的就是本机时清掉，按本机的卡处理。
+pub fn check(git: &Git, work: &Path, plan: &mut Plan) -> Result<()> {
+    if plan.to.is_none() {
+        if plan.model.is_some() || plan.effort.is_some() || plan.on.is_some() {
+            return err("usage", "--model、--effort、--on 要和 --to 一起用");
+        }
+        return Ok(());
+    }
+    if plan.model.is_none() || plan.effort.is_none() {
+        return err("usage", "派出去的卡要写明 --model 和 --effort");
+    }
+    if let Some(name) = plan.on.take() {
+        plan.on = machine(work, &name)?;
+    }
+    if plan.on.is_none() && listeners(git)?.is_empty() {
+        return err(
+            "no_dispatcher",
+            "本机没有登记派工插件，先运行 aigit dispatch install",
+        );
+    }
+    Ok(())
+}
+
+fn machine(work: &Path, name: &str) -> Result<Option<String>> {
+    let me = center::request(work, &json!({"op":"main"}))?["machine"].clone();
+    if me == name {
+        return Ok(None);
+    }
+    let Some((true, status)) = aigit::json(work, &["multi", "status", "--json"]) else {
+        return err("no_multi", "指定机器要先启用多机同步，见 aigit multi");
+    };
+    let all = status["machines"].as_array().cloned().unwrap_or_default();
+    let hits = all
+        .iter()
+        .filter(|m| {
+            m["name"] == name
+                || name.len() >= 4 && m["machine"].as_str().is_some_and(|id| id.starts_with(name))
+        })
+        .collect::<Vec<_>>();
+    let [hit] = hits[..] else {
+        let names = all
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect::<Vec<_>>();
+        return err(
+            "machine",
+            format!(
+                "{} {name}，现有：{}",
+                if hits.is_empty() {
+                    "找不到机器"
+                } else {
+                    "不止一台机器叫"
+                },
+                names.join("、")
+            ),
+        );
+    };
+    if hit["machine"] == me {
+        return Ok(None);
+    }
+    if !hit["facts"]
+        .as_array()
+        .is_some_and(|facts| facts.iter().any(|f| f == "card"))
+    {
+        return err("no_card", format!("机器 {name} 还没装任务卡，收不到这张卡"));
+    }
+    Ok(hit["machine"].as_str().map(str::to_owned))
+}
+
+fn listeners(git: &Git) -> Result<Vec<String>> {
+    Ok(git
+        .config_regexp(READY)?
+        .into_iter()
+        .filter(|(_, version)| version == "v1")
+        .filter_map(|(key, _)| key.rsplit('.').next().map(str::to_owned))
+        .collect())
+}
+
+/// 该在本机开工的卡：排着、没指定别的机器、要等的都做完了。
+fn ready(cards: &Cards) -> Vec<&str> {
+    let done = |id: &String| cards.items.iter().any(|c| c.id == *id && c.state == "done");
+    cards
+        .items
+        .iter()
+        .filter(|c| c.machine.is_none() && c.queued() && c.plan.on.is_none())
+        .filter(|c| c.plan.after.iter().all(done))
+        .map(|c| c.id.as_str())
+        .collect()
+}
+
+/// 有能开工的卡就告诉登记的插件。每次给出全部，重复告诉由对方认领时去重。
+pub fn notify(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
+    let ids = ready(cards);
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let input = json!({"protocol":1,"cards":ids}).to_string();
+    let mut told = vec![];
+    for name in listeners(git)? {
+        let out = aigit::run(
+            work,
+            &[&name, "cards-ready", "--json"],
+            Some(input.as_bytes()),
+        );
+        let answer = out
+            .as_ref()
+            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+            .unwrap_or_default();
+        let ok = out.is_some_and(|o| o.status.success()) && answer["ok"] == true;
+        if !ok {
+            eprintln!("派工插件 {name} 没有接下任务卡：{}", answer["message"]);
+        }
+        told.push(json!({"name":name,"ok":ok,"message":answer["message"]}));
+    }
+    Ok(told)
+}
+
+/// 收到别的机器的卡以后：指定给本机的接过来，派出去的对上那边的进展。
+pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
+    let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+    let mut cards = Cards::load(root)?;
+    facts::load(root, &mut cards)?;
+    adopt(git, root, &mut cards, me)?;
+    follow(root, &mut cards)?;
+    drop(lock);
+    notify(git, work, &cards)?;
+    Ok(())
+}
+
+/// 每张卡只由一台机器写，所以接手的一方开一张接着它的新卡。
+fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
+    let mut plans = vec![];
+    for card in &cards.items {
+        let taken = |c: &Card| c.machine.is_none() && c.plan.follows.as_ref() == Some(&card.id);
+        if card.machine.is_some()
+            && card.queued()
+            && card.plan.on.as_deref() == Some(me)
+            && !cards.items.iter().any(taken)
+        {
+            let mut plan = card.plan.clone();
+            plan.on = None;
+            plan.follows = Some(card.id.clone());
+            plans.push((plan, card.by.clone()));
+        }
+    }
+    for (plan, by) in plans {
+        let main = git.ok(&["rev-parse", git::MAIN_REF])?;
+        let card = Card::queue(cards.id()?, plan, by, main);
+        card.save(root)?;
+        cards.items.push(card);
+    }
+    Ok(())
+}
+
+fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
+    for i in 0..cards.items.len() {
+        let card = &cards.items[i];
+        if card.machine.is_some() || card.ended() || card.plan.on.is_none() {
+            continue;
+        }
+        let Some(there) = cards.items.iter().find(|c| {
+            c.machine.is_some()
+                && c.machine == card.plan.on
+                && c.plan.follows.as_ref() == Some(&card.id)
+        }) else {
+            continue;
+        };
+        if there.state == card.state {
+            continue;
+        }
+        let (state, start, end) = (there.state.clone(), there.start, there.end);
+        let (result, lessons) = (there.result.clone(), there.lessons.clone());
+        let card = &mut cards.items[i];
+        card.state = state;
+        card.start = start;
+        card.end = end;
+        card.result = result;
+        card.lessons = lessons;
+        card.save(root)?;
+    }
+    Ok(())
+}
+
+/// 派工插件认领一张排着的卡。只有一个能成，别的得到 `not_queued`。
+pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Result<()> {
+    if !card.queued() || card.plan.on.is_some() {
+        return err("not_queued", format!("任务卡 {} 不在本机排队", card.id));
+    }
+    // 目录按中心记的写法存，后面靠它对上会话和改动。
+    let dir = fs::canonicalize(dir)?;
+    card.dir = aigit_plugin_kit::platform::normalize_windows_verbatim(&dir.to_string_lossy());
+    card.main = git.ok(&["rev-parse", git::MAIN_REF])?;
+    card.start = now();
+    card.state = "open".into();
+    card.log = log;
+    Ok(())
+}
+
+/// agent 退出了。它自己写过结果的不动，没写的按有没有出错收场。
+pub fn end(card: &mut Card, error: Option<String>) {
+    if card.ended() {
+        return;
+    }
+    match error {
+        Some(error) => card.finish("failed", Some(error), vec![]),
+        None => card.finish("done", None, vec![]),
+    }
+}

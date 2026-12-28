@@ -248,6 +248,19 @@ function renderEvents() {
   for (const e of events) e.fresh = false;
 }
 
+const CARD_STATE = { queued: ["排着", ""], open: ["在做", "ok"], done: ["做完了", "ok"], failed: ["没做成", "bad"], dropped: ["不做了", ""], replaced: ["换了卡", ""] };
+
+function renderCards() {
+  const cards = state.cards || [];
+  const place = (id) => (state.machines || []).find((m) => m.machine === id)?.name || short(id);
+  return cards.map((c) => {
+    const [text, kind] = CARD_STATE[c.state] || [c.state, ""];
+    const meta = [`${c.to} ${c.model} ${c.effort}`, c.on && `在 ${place(c.on)}`, ago(c.end || c.start), short(c.id)].filter(Boolean).join(" · ");
+    return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(c.goal)}</b>
+      <div class="muted">${esc(meta)}</div>${c.result ? `<div class="text">${esc(c.result)}</div>` : ""}</div>`;
+  }).join("") || NONE("这一天没有派出去的卡");
+}
+
 function setCount(id, text) {
   const h = $("sec-" + id).querySelector("h2");
   let n = h.querySelector(".n");
@@ -266,6 +279,8 @@ function render() {
   if (!state) return;
   $("repo").textContent = state.repo || "";
   headline();
+  $("sec-cards").hidden = !installed("card");
+  $("cards").innerHTML = renderCards();
   $("who").innerHTML = renderWho();
   $("conflicts").innerHTML = renderConflicts();
   $("main").innerHTML = renderMain();

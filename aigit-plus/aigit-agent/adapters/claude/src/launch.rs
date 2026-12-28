@@ -12,6 +12,12 @@ pub(super) fn launch(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError>
 
 fn args(request: &LaunchRequest) -> Result<Vec<String>, LaunchError> {
     let mut args = Vec::new();
+    if request.unattended {
+        args.extend([
+            "--print".into(),
+            "--permission-mode=bypassPermissions".into(),
+        ]);
+    }
     if let Some(session) = &request.session {
         if !is_session_uuid(session) {
             return Err(LaunchError::new(
@@ -48,8 +54,27 @@ mod tests {
             model: Some("sonnet".into()),
             effort: Some("high".into()),
             prompt: None,
+            unattended: false,
         };
         assert_eq!(args(&request).unwrap(), ["--model=sonnet", "--effort=high"]);
+    }
+
+    #[test]
+    fn unattended_prints_and_bypasses_permissions() {
+        let request = LaunchRequest {
+            prompt: Some("work".into()),
+            unattended: true,
+            ..LaunchRequest::default()
+        };
+        assert_eq!(
+            args(&request).unwrap(),
+            [
+                "--print",
+                "--permission-mode=bypassPermissions",
+                "--",
+                "\nwork"
+            ]
+        );
     }
 
     #[test]
@@ -59,6 +84,7 @@ mod tests {
             model: Some("opus".into()),
             effort: Some("xhigh".into()),
             prompt: None,
+            unattended: false,
         };
         assert_eq!(
             args(&request).unwrap(),
@@ -78,6 +104,7 @@ mod tests {
                 model: None,
                 effort: None,
                 prompt: Some(prompt.into()),
+                unattended: false,
             };
             let args = args(&request).unwrap();
             assert_eq!(args[0], "--");
@@ -93,6 +120,7 @@ mod tests {
                 model: None,
                 effort: None,
                 prompt: None,
+                unattended: false,
             };
             assert!(args(&request).is_err());
         }

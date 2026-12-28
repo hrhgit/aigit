@@ -359,6 +359,11 @@ pub trait Host {
         false
     }
 
+    /// Whether `launch` honours `LaunchRequest::unattended`.
+    fn can_launch_unattended(&self) -> bool {
+        false
+    }
+
     /// Plan a new session or a resume without starting the host process.
     fn launch(
         &self,

@@ -3,7 +3,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
-#[derive(Args, Serialize, Deserialize, Default)]
+#[derive(Args, Clone, Serialize, Deserialize, Default)]
 pub struct Plan {
     #[arg(long)]
     pub goal: Option<String>,
@@ -23,6 +23,18 @@ pub struct Plan {
     pub after: Vec<String>,
     #[arg(long)]
     pub follows: Option<String>,
+    /// 派给哪家 agent，写了就自动开工
+    #[arg(long)]
+    pub to: Option<String>,
+    /// 用哪个模型
+    #[arg(long)]
+    pub model: Option<String>,
+    /// 思考强度
+    #[arg(long)]
+    pub effort: Option<String>,
+    /// 在哪台机器上做，默认本机
+    #[arg(long)]
+    pub on: Option<String>,
 }
 
 impl Plan {
@@ -32,6 +44,10 @@ impl Plan {
         self.plan = patch.plan.or(self.plan.take());
         self.minutes = patch.minutes.or(self.minutes);
         self.follows = patch.follows.or(self.follows.take());
+        self.to = patch.to.or(self.to.take());
+        self.model = patch.model.or(self.model.take());
+        self.effort = patch.effort.or(self.effort.take());
+        self.on = patch.on.or(self.on.take());
         if !patch.files.is_empty() {
             self.files = patch.files
         }
@@ -44,6 +60,9 @@ impl Plan {
         if !patch.after.is_empty() {
             self.after = patch.after
         }
+    }
+    pub fn assigns(&self) -> bool {
+        self.to.is_some() || self.model.is_some() || self.effort.is_some() || self.on.is_some()
     }
 }
 
@@ -61,6 +80,11 @@ pub struct Card {
     pub state: String,
     pub result: Option<String>,
     pub lessons: Vec<String>,
+    /// 派出去的卡是谁发的，人发的或不知道是 `None`。
+    pub by: Option<String>,
+    /// 派出去的卡什么时候发的。`start` 是开工时间。
+    pub published: Option<i64>,
+    pub log: Option<String>,
     #[serde(skip)]
     pub auto: bool,
     #[serde(skip)]
@@ -102,6 +126,9 @@ impl Card {
             state: "open".into(),
             result: None,
             lessons: vec![],
+            by: None,
+            published: None,
+            log: None,
             auto: false,
             actual: vec![],
             pending: vec![],
@@ -112,6 +139,25 @@ impl Card {
             actual_total: 0,
             from_reply: false,
         }
+    }
+    /// 派出去、还没开工的卡。目录和会话开工后才有。
+    pub fn queue(id: String, plan: Plan, by: Option<String>, main: String) -> Self {
+        let at = now();
+        let mut card = Self::new(id, plan, None, String::new(), main, at);
+        card.state = "queued".into();
+        card.by = by;
+        card.published = Some(at);
+        card
+    }
+    pub fn queued(&self) -> bool {
+        self.state == "queued"
+    }
+    pub fn ended(&self) -> bool {
+        !self.open() && !self.queued()
+    }
+    /// 正在别的机器上做，那边另有一张接着它的卡。
+    pub fn away(&self) -> bool {
+        self.open() && self.plan.on.is_some()
     }
     pub fn fresh(&self) -> bool {
         self.open() && self.last >= now() - 86400
@@ -130,7 +176,7 @@ impl Card {
         }
         match self.agent.as_deref() {
             Some(id) => Some(id) == agent,
-            None => self.dir == dir,
+            None => !self.dir.is_empty() && self.dir == dir,
         }
     }
     pub fn finish(&mut self, state: &str, result: Option<String>, lessons: Vec<String>) {

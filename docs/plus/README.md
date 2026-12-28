@@ -43,6 +43,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
 | `aigit-files` | 分类被忽略的文件，报告可能进版本的私密文件 | 不装：用 `aigit files install` 登记报警 | [files.md](files.md) |
 | `aigit-card` | 任务卡、相关改动和请求记录 | 装 | [card.md](card.md) |
+| `aigit-dispatch` | 任务卡写明派给谁，就自动启动那个 agent | 用 `aigit dispatch install` 启用 | [dispatch.md](dispatch.md) |
 | `aigit-line` | 目录线、按目录撤回和实验 | 用 `aigit line install` 登记实验状态 | [line.md](line.md) |
 | `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收整目录（`du`/`clean`/`prune` 已做，`dedup` 未做） | 没定 | `disk/README.md` |
 

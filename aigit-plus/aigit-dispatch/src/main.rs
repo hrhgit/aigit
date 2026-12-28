@@ -1,0 +1,179 @@
+mod run;
+mod slot;
+use aigit_plugin_kit::{
+    Global, Result,
+    aigit::{Point, RegistrationItem, RegistrationSpec, check_registration},
+    center, err, fsutil,
+    git::{self, Git},
+    platform,
+};
+use clap::{Parser, Subcommand};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+const READY: (&str, &str) = ("aigit-card.ready.dispatch", "v1");
+/// 启用时的 PATH，后台服务收到卡时靠它找到各家 agent。
+const PATH: &str = "aigit-dispatch.path";
+
+#[derive(Parser)]
+#[command(name = "aigit dispatch", about = "任务卡派给谁，就启动谁来做")]
+struct Cli {
+    #[command(flatten)]
+    global: Global,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// 在这个仓库里启用。派出去的 agent 不询问权限
+    Install,
+    Uninstall,
+    /// 在跑的和中断的卡
+    Status,
+    /// `aigit-card` 告诉有哪些卡能开工
+    #[command(hide = true)]
+    CardsReady,
+    /// 做一张卡，直到 agent 退出
+    #[command(hide = true)]
+    Run {
+        id: String,
+    },
+}
+
+/// 这个插件的文件都在 `<数据目录>/dispatch/`。
+struct Files(PathBuf);
+
+impl Files {
+    /// 一张卡在跑时一直占着。
+    fn card(&self, id: &str) -> PathBuf {
+        self.0.join(format!("{id}.lock"))
+    }
+    fn log(&self, id: &str) -> PathBuf {
+        self.0.join(format!("{id}.log"))
+    }
+    fn slot(&self, n: usize) -> PathBuf {
+        self.0.join(format!("slot-{n}.lock"))
+    }
+}
+
+fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let cli: Cli = aigit_plugin_kit::cli::parse(&[]);
+    if let Err(e) = act(&cli.global, cli.action) {
+        cli.global.fail("aigit-dispatch", &e, 1)
+    }
+}
+
+fn act(global: &Global, action: Action) -> Result<()> {
+    let cwd = global.start()?;
+    let dirs = git::discover_dirs(&cwd, false)?;
+    let git = Git {
+        data_dir: dirs.data_dir(),
+        common_dir: dirs.common_dir,
+        config_error: Some("config"),
+    };
+    let files = Files(git.data_dir.join("dispatch"));
+    match action {
+        Action::Install => register(global, &git, true),
+        Action::Uninstall => register(global, &git, false),
+        Action::Status => status(global, &git, &cwd, &files),
+        Action::CardsReady => cards_ready(global, &cwd, &files),
+        Action::Run { id } => run::card(&git, &cwd, &files, &id),
+    }
+}
+
+fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
+    let result = git.set_registered_points("dispatch", &[Point::Status], on)?;
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut changed = false;
+    for (key, value) in [READY, (PATH, &path)] {
+        if !on {
+            changed |= git.unset_local_config(key)?;
+        } else if git.config_local(key)?.as_deref() != Some(value) {
+            git.set_local_config(key, value)?;
+            changed = true;
+        }
+    }
+    global.say(
+        json!({"ok":true,"installed":on,"changed":changed || result["changed"] == true}),
+        if on {
+            "已启用派工：带 --to 的任务卡发出后自动开工，agent 不询问权限"
+        } else {
+            "已停用派工，在跑的会做完"
+        },
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Ready {
+    protocol: u32,
+    cards: Vec<String>,
+}
+
+/// 每张卡起一个后台进程就返回。同一张卡重复告诉时，后起的进程认领不到，自己退出。
+fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
+    let ready: Ready = serde_json::from_reader(std::io::stdin().lock())?;
+    if ready.protocol != 1 {
+        return err("protocol", "需要 cards-ready v1");
+    }
+    let exe = platform::invoked_exe()?;
+    for id in &ready.cards {
+        platform::spawn_detached(&exe, &["run", id], cwd, &files.log(id), &[])?;
+    }
+    global.say(
+        json!({"ok":true,"protocol":1,"cards":ready.cards}),
+        format!("开工 {} 张", ready.cards.len()),
+    );
+    Ok(())
+}
+
+fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
+    let reg = check_registration(
+        git,
+        &RegistrationSpec {
+            plugin: "dispatch",
+            items: &[
+                RegistrationItem::Point(Point::Status),
+                RegistrationItem::ConfigEquals {
+                    key: READY.0,
+                    value: READY.1,
+                },
+            ],
+            fix: "aigit dispatch install",
+        },
+    )?;
+    let cards = center::command_json(cwd, &["card", "ls", "--json"])?;
+    let (mut running, mut interrupted) = (vec![], vec![]);
+    let mut text = reg.format_status();
+    for card in cards["cards"].as_array().into_iter().flatten() {
+        if !card["machine"].is_null()
+            || card["state"] != "open"
+            || card["to"].is_null()
+            || !card["on"].is_null()
+        {
+            continue;
+        }
+        let id = card["id"].as_str().unwrap_or_default();
+        let alive = files.card(id).exists() && fsutil::probe_lock_busy(&files.card(id))?;
+        text.push_str(&format!(
+            "\n{id} {} {} {}",
+            if alive { "在跑" } else { "中断了" },
+            card["to"].as_str().unwrap_or_default(),
+            card["goal"].as_str().unwrap_or_default(),
+        ));
+        let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"]});
+        if alive {
+            running.push(row)
+        } else {
+            interrupted.push(row)
+        }
+    }
+    global.say(
+        json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"running":running,"interrupted":interrupted,"alarms":[],"held":[]}),
+        text,
+    );
+    Ok(())
+}

@@ -13,6 +13,9 @@ pub(super) fn launch(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError>
 fn args(request: &LaunchRequest) -> Result<Vec<String>, LaunchError> {
     let session = request.session.as_deref();
     let mut args = Vec::new();
+    if request.unattended {
+        args.push("exec".into());
+    }
     if let Some(session) = session {
         if !is_session_uuid(session) {
             return Err(LaunchError::new(
@@ -21,6 +24,9 @@ fn args(request: &LaunchRequest) -> Result<Vec<String>, LaunchError> {
             ));
         }
         args.push("resume".into());
+    }
+    if request.unattended {
+        args.push("--dangerously-bypass-approvals-and-sandbox".into());
     }
     if let Some(model) = &request.model {
         args.push(format!("--model={model}"));
@@ -52,6 +58,7 @@ mod tests {
             model: Some("example-model".into()),
             effort: Some("high".into()),
             prompt: Some("--help".into()),
+            unattended: false,
         };
         assert_eq!(
             args(&request).unwrap(),
@@ -66,12 +73,29 @@ mod tests {
     }
 
     #[test]
+    fn unattended_uses_exec_without_approvals_or_sandbox() {
+        let mut request = LaunchRequest {
+            prompt: Some("work".into()),
+            unattended: true,
+            ..LaunchRequest::default()
+        };
+        let bypass = "--dangerously-bypass-approvals-and-sandbox";
+        assert_eq!(args(&request).unwrap(), ["exec", bypass, "--", "work"]);
+        request.session = Some(SESSION.into());
+        assert_eq!(
+            args(&request).unwrap(),
+            ["exec", "resume", bypass, "--", SESSION, "work"]
+        );
+    }
+
+    #[test]
     fn resumes_exact_uuid_with_an_effort_override() {
         let request = LaunchRequest {
             session: Some(SESSION.into()),
             model: None,
             effort: Some("medium".into()),
             prompt: None,
+            unattended: false,
         };
         assert_eq!(
             args(&request).unwrap(),
@@ -93,6 +117,7 @@ mod tests {
                 model: None,
                 effort: None,
                 prompt: None,
+                unattended: false,
             };
             assert!(args(&request).is_err());
         }
@@ -106,6 +131,7 @@ mod tests {
             model: None,
             effort: Some(effort.into()),
             prompt: None,
+            unattended: false,
         };
         let args = args(&request).unwrap();
         let parsed = args[1].parse::<toml_edit::DocumentMut>().unwrap();

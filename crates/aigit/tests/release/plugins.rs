@@ -31,6 +31,28 @@ fn card_is_in_default_and_standalone_packages() {
 }
 
 #[test]
+fn dispatch_is_in_default_and_standalone_packages() {
+    for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
+        let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(
+            included_line(&out)
+                .split_whitespace()
+                .any(|bin| bin == "aigit-dispatch"),
+            "{out}"
+        );
+
+        let (code, out, err) = run_package_sh(
+            &["--dry-run", "--plugin", "dispatch", "--target", target],
+            &[],
+        );
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(out.contains("release/plugins/dispatch.json"), "{out}");
+        assert_eq!(included_line(&out).trim(), "aigit-dispatch", "{out}");
+    }
+}
+
+#[test]
 fn line_is_in_default_and_standalone_packages() {
     for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
         let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);

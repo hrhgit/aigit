@@ -225,6 +225,37 @@ fn replaced_card_uses_last_reply() {
 }
 
 #[test]
+fn landing_after_the_result_still_belongs_to_the_card() {
+    let lab = Lab::new();
+    lab.agent();
+    lab.hook("UserPromptSubmit");
+    let a = lab.repo.aigit(&lab.a, &["card", "new", "--goal", "甲"]);
+    let done = lab
+        .repo
+        .aigit(&lab.a, &["card", "done", "--result", "好了"]);
+    let end = done["card"]["end"].as_i64().unwrap();
+    lab.hook("Stop");
+    wait_for("过了写结果的那一秒", || now() > end + 1);
+    lab.change(true);
+    let show = lab.show(&a["card"]["id"]);
+    assert_eq!(show["landed"], json!([lab.repo.main_commit()]), "{show}");
+
+    // 下一次请求里的改动不算。
+    let landed = now();
+    wait_for("下一秒的请求", || now() > landed);
+    lab.hook("UserPromptSubmit");
+    lab.repo.write(&lab.a, "src/later.rs", "x");
+    let out = lab.repo.aigit_raw(
+        &lab.a,
+        &["land", "-m", "later"],
+        &[("AIGIT_AGENT", "codex/a")],
+        None,
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(lab.show(&a["card"]["id"])["actual_total"], 2);
+}
+
+#[test]
 fn opening_has_one_new_overlap() {
     let lab = Lab::new();
     lab.agent();

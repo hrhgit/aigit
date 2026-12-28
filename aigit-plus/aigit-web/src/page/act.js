@@ -8,6 +8,30 @@ let busy = false;
 
 // 每种动手：确认框的标题、说明、按钮字，和要发的请求。`ds` 是按钮上的 data-*。
 const PLANS = {
+  card: () => {
+    const last = JSON.parse(localStorage.getItem("aigit-card") || "{}");
+    const others = (state?.machines || []).filter((m) => !m.local && m.machine && m.name);
+    const field = (id, label, value = "") => `<p><label>${label}<input type="text" id="card-${id}" value="${esc(value)}"></label></p>`;
+    return {
+      title: "发任务卡",
+      body: `<p class="muted">发出后，指定的 agent 立刻在自己的工作目录里开工，不询问权限，做完自动落地。</p>
+        <p><label>目标<textarea id="card-goal" rows="4"></textarea></label></p>
+        ${field("done_when", "怎样算做完（可不填）")}
+        ${field("files", "预计改的文件，空格隔开（可不填）")}
+        ${field("to", "哪家 agent，如 codex、claude、agy、dsh", last.to)}
+        ${field("model", "模型", last.model)}
+        ${field("effort", "思考强度", last.effort)}
+        ${others.length ? `<p><label>在哪台机器上做 <select id="card-on"><option value="">本机</option>${others.map((m) => `<option value="${esc(m.machine)}">${esc(m.name)}</option>`).join("")}</select></label></p>` : ""}`,
+      ok: "发出",
+      req: () => {
+        const get = (id) => $("card-" + id)?.value.trim() || "";
+        const req = { op: "card", files: get("files").split(/\s+/).filter(Boolean) };
+        for (const id of ["goal", "done_when", "to", "model", "effort", "on"]) if (get(id)) req[id] = get(id);
+        localStorage.setItem("aigit-card", JSON.stringify({ to: req.to, model: req.model, effort: req.effort }));
+        return req;
+      },
+    };
+  },
   land: (ds) => ({
     title: "落地这个改动",
     body: `<p>把改动 <b>${esc(ds.title || short(ds.change))}</b> <span class="mono muted">${esc(short(ds.change))}</span>

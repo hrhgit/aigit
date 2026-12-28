@@ -12,6 +12,7 @@ members = [
     "aigit-plus/aigit-bigfile",
     "aigit-plus/aigit-crosscheck",
     "aigit-plus/aigit-disk",
+    "aigit-plus/aigit-dispatch",
     "aigit-plus/aigit-files",
     "aigit-plus/aigit-card",
     "aigit-plus/aigit-line",

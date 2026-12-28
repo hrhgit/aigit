@@ -3,7 +3,7 @@
 在接入 aigit 的工作目录中运行 `aigit agent start`，直接指定宿主 ID。默认新开会话。`--resume` 使用该宿主保存的原会话 ID，保留会话上下文。`--model` 和 `--effort` 为本次启动指定模型和思考强度，省略时由宿主决定。
 
 ```text
-aigit agent start <宿主ID> [--resume <原会话ID>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--dry-run [--json]]
+aigit agent start <宿主ID> [--resume <原会话ID>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--unattended] [--dry-run [--json]]
 ```
 
 在当前目录打开 Codex，或为 Claude Code 选择模型和思考强度。
@@ -24,6 +24,15 @@ aigit agent start codex --prompt "总结工作区最近的改动"
 
 命令使用 Windows 原生或 WSL 当前环境里的宿主程序，在当前终端前台运行。可以用 `aigit -C <工作目录> agent start` 选择另一个工作目录。每个工作目录的当前会话由收到的宿主 `session_start` 确定，需并行工作时可为新会话指定另一个已接入的工作目录。
 
+`--unattended` 不开终端界面，做完 `--prompt` 就退出，期间**不询问任何权限**，供[派工](../dispatch.md)这样的后台程序使用。必须同时给 `--prompt`。
+
+| 宿主 | 无人值守时用的参数 |
+|---|---|
+| `claude` | `--print --permission-mode=bypassPermissions` |
+| `codex` | `exec --dangerously-bypass-approvals-and-sandbox` |
+| `agy` | `--dangerously-skip-permissions --print` |
+| `dsh` | `--permission-mode danger-full-access`（本来就是单轮） |
+
 `--dry-run` 预览所选的可执行文件及参数。`--dry-run --json` 输出机器可读的启动计划，两种模式均不启动宿主。
 
 ```sh
@@ -40,7 +49,9 @@ aigit agent start claude --model sonnet --effort high --dry-run --json
 {"version":1,"id":"demo","session":null,"model":"demo-model","effort":"high","prompt":null}
 ```
 
-`version` 和 `id` 必填。其余四个字段为字符串或 `null`。`session:null` 表示新会话，非空字符串表示续开该会话。`model`、`effort` 或 `prompt` 为 `null` 时省略相应的原生参数。适配器负责把选项映射到本家宿主支持的形式。
+支持无人值守的适配器在 `metadata` 里另加 `"unattended_launch":true`，请求里这时多一个 `"unattended":true`。没声明的宿主，底座报 `unattended_unsupported`，不会改成打开终端界面。
+
+`version` 和 `id` 必填。`session`、`model`、`effort`、`prompt` 四个字段为字符串或 `null`。`session:null` 表示新会话，非空字符串表示续开该会话。`model`、`effort` 或 `prompt` 为 `null` 时省略相应的原生参数。适配器负责把选项映射到本家宿主支持的形式。
 
 ```json
 {"version":1,"id":"demo","ok":true,"plan":{"program":"/usr/local/bin/demo","args":["--model","demo-model","--effort","high"]}}

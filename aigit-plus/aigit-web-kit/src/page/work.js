@@ -232,10 +232,10 @@ const PILL = { running: ["进行中", "run"], waiting: ["后台还在跑", "run"
 const period = (a, b) => when(a) + (hm(a) === hm(b) ? "" : " – " + (new Date(a * 1000).getDate() === new Date(b * 1000).getDate() ? hm(b) : when(b)));
 
 function cardDetail(card) {
-  const state = { open: "进行中", done: "完成", dropped: "已放弃", replaced: "已换卡" }[card.state];
+  const state = { open: "进行中", done: "完成", dropped: "已放弃", replaced: "已换卡", queued: "排队中", failed: "没做成" }[card.state];
   const planned = (file) => card.files.some((f) => f === file || f.endsWith("/") && file.startsWith(f));
   const extra = card.files.length ? card.actual.filter((file) => !planned(file)) : [];
-  let h = h3("任务卡") + `<div class="stop"><b>${esc(card.goal)}</b><div class="meta">${[state, period(card.start, card.end ?? at()), card.minutes && `预计 ${card.minutes} 分钟`].filter(Boolean).join(" · ")}</div>`;
+  let h = h3("任务卡") + `<div class="stop"><b>${esc(card.goal)}</b><div class="meta">${[state, period(card.start, card.end ?? at()), card.to && `派给 ${card.to} ${card.model} ${card.effort}`, card.minutes && `预计 ${card.minutes} 分钟`].filter(Boolean).join(" · ")}</div>`;
   for (const [name, value] of [["怎样算做完", card.done_when], ["结果", card.result], ["走不通的路", card.lessons.join("\n")]]) {
     if (value) h += `<p class="text">${name}　${esc(value)}</p>`;
   }

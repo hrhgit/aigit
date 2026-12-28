@@ -89,6 +89,7 @@
 | [`files.md`](plus/files.md) | `aigit-files`：分类被忽略的文件，报告可能进版本的私密文件 |
 | [`line.md`](plus/line.md) | `aigit-line`：目录线、按目录撤回和实验 |
 | [`card.md`](plus/card.md) | `aigit-card`：任务卡，开头写打算、结尾写结果 |
+| [`dispatch.md`](plus/dispatch.md) | `aigit-dispatch`：发任务卡就自动启动指定的 agent |
 | `disk/` | `aigit-disk`：把工作目录里能还的空间还回去（已做 `du`、`clean`、`prune`、`status` 和警报，以及 `aigit.generated` 约定；总览在 `README.md`，规则、JSON 与性能各一篇） |
 | `setup.md` | `aigit-setup`：一键初始化中心、安装插件并接入各家宿主 hook |
 | `setup-extra-hosts.md` | `aigit setup --host <id>`：单独接入与管理额外或随包宿主 |

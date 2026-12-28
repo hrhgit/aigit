@@ -16,6 +16,7 @@ struct RunSession {
     native: LaunchPlan,
     session: Option<String>,
     prompt: String,
+    unattended: bool,
     selection: Option<Selection>,
 }
 
@@ -56,6 +57,7 @@ pub(super) fn plan(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         native,
         session: request.session.clone(),
         prompt: prompt.clone(),
+        unattended: request.unattended,
         selection,
     };
     let payload = serde_json::to_string(&run)
@@ -125,6 +127,9 @@ pub fn run(payload: &str) -> Result<i32, String> {
     }
     if let Some(session) = &run.session {
         command.arg("--session-id").arg(session);
+    }
+    if run.unattended {
+        command.args(["--permission-mode", "danger-full-access"]);
     }
     let mut child = command
         .arg("-")

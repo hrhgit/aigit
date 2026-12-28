@@ -1,4 +1,5 @@
 use crate::{
+    assign,
     card::{Card, Cards},
     history::History,
 };
@@ -13,6 +14,7 @@ const REF: &str = "refs/aigit/facts/card";
 struct Request {
     protocol: u32,
     op: String,
+    machine: Option<String>,
     #[serde(default)]
     sources: BTreeMap<String, String>,
 }
@@ -31,7 +33,13 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             history.collect(git, work, &mut cards)?;
             publish(git, &cards, &history)?
         }
-        "receive" => receive(git, &root.join("received"), &request.sources)?,
+        "receive" => {
+            let received = receive(git, &root.join("received"), &request.sources);
+            if let Some(me) = &request.machine {
+                assign::exchange(git, work, root, me)?;
+            }
+            received?
+        }
         _ => return err("protocol", "需要 refresh 或 receive"),
     };
     Ok(json!({"ok":true,"protocol":1,"op":request.op,"result":result}))
@@ -55,7 +63,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
     let mut local = cards
         .items
         .iter()
-        .filter(|c| c.machine.is_none() && (c.open() || !c.auto && c.last >= cutoff))
+        .filter(|c| c.machine.is_none() && (!c.ended() || !c.auto && c.last >= cutoff))
         .collect::<Vec<_>>();
     local.sort_by_key(|c| (std::cmp::Reverse(c.last), std::cmp::Reverse(c.start), &c.id));
     let rows = local
@@ -73,7 +81,10 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
                 .as_array_mut()
                 .unwrap()
                 .truncate(100);
-            limit(&mut row);
+            // 要在别的机器上开工的卡，那边照它写提示，不能截断。
+            if !(card.queued() && card.plan.on.is_some()) {
+                limit(&mut row);
+            }
             row
         })
         .collect::<Vec<_>>();

@@ -21,6 +21,13 @@ pub(crate) fn launch_plan(
         ));
     }
 
+    if request.unattended && metadata["unattended_launch"] != true {
+        return Err(LaunchError::new(
+            "unattended_unsupported",
+            format!("宿主 {id} 未声明无人值守启动能力"),
+        ));
+    }
+
     let frame = LaunchFrame {
         version: CONTRACT_VERSION,
         id: id.to_owned(),

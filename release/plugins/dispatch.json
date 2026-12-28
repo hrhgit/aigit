@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "dispatch",
+  "entrypoints": ["aigit-dispatch"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["dispatch"], "points": ["status"]}
+}

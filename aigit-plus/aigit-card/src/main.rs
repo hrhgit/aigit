@@ -1,3 +1,4 @@
+mod assign;
 mod card;
 mod facts;
 mod history;
@@ -36,6 +37,9 @@ enum Action {
     New {
         #[command(flatten)]
         plan: Plan,
+        /// 派出去的卡是谁发的，默认取当前会话
+        #[arg(long, hide = true)]
+        by: Option<String>,
     },
     Edit {
         id: Option<String>,
@@ -62,6 +66,23 @@ enum Action {
     },
     Show {
         id: String,
+    },
+    /// 派工插件认领一张排着的卡
+    #[command(hide = true)]
+    Start {
+        id: String,
+        // 不能叫 dir，和公共选项 -C 重名。
+        #[arg(long = "dir")]
+        at: String,
+        #[arg(long)]
+        log: Option<String>,
+    },
+    /// 派工插件报告 agent 已退出
+    #[command(hide = true)]
+    End {
+        id: String,
+        #[arg(long)]
+        error: Option<String>,
     },
     Install,
     Uninstall,
@@ -110,7 +131,12 @@ fn run(global: &Global, action: Action) -> Result<()> {
     let agent = history.agent(&dir);
     let writing = matches!(
         action,
-        Action::New { .. } | Action::Edit { .. } | Action::Done { .. } | Action::Drop { .. }
+        Action::New { .. }
+            | Action::Edit { .. }
+            | Action::Done { .. }
+            | Action::Drop { .. }
+            | Action::Start { .. }
+            | Action::End { .. }
     );
     let lock = if writing {
         fs::create_dir_all(&root)?;
@@ -124,7 +150,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
     let mut lines = Vec::new();
     let created = matches!(action, Action::New { .. });
     if writing {
-        let index = write(&git, &root, &mut cards, action, agent, &dir)?;
+        let index = write(&git, &root, &mut cards, action, agent, &work)?;
         if let Err(error) = history
             .collect(&git, &work, &mut cards)
             .and_then(|()| facts::publish(&git, &cards, &history))
@@ -132,6 +158,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             eprintln!("更新任务卡事实失败：{error}");
         }
         drop(lock);
+        answer["told"] = json!(assign::notify(&git, &work, &cards)?);
         let card = &cards.items[index];
         lines.push(format!(
             "{} {} {}",
@@ -158,12 +185,15 @@ fn run(global: &Global, action: Action) -> Result<()> {
             } => describe_related(&cards, cards.find(&id)?, true, &mut answer, &mut lines),
             Action::Ls { all, .. } => {
                 let mut list = Vec::new();
-                for card in cards.items.iter().filter(|c| all || c.open()) {
+                for card in cards.items.iter().filter(|c| all || !c.ended()) {
                     lines.push(format!(
                         "{} {} {} {}{}{}",
                         card.id,
                         card.state,
-                        card.agent.as_deref().unwrap_or("会话未知"),
+                        card.agent
+                            .as_deref()
+                            .or(card.plan.to.as_deref())
+                            .unwrap_or("会话未知"),
                         if card.auto { "自动 " } else { "" },
                         card.plan.goal.as_deref().unwrap_or("原话未知"),
                         card.location()
@@ -204,17 +234,25 @@ fn write(
     cards: &mut Cards,
     action: Action,
     agent: Option<String>,
-    dir: &str,
+    work: &Path,
 ) -> Result<usize> {
+    let dir = &*work.to_string_lossy();
     let current = cards.current(agent.as_deref(), dir);
     let index = match action {
-        Action::New { mut plan } => {
+        Action::New { mut plan, by } => {
             if plan.goal.is_none() {
                 return err("usage", "需要 --goal");
             }
             references(cards, &mut plan)?;
+            assign::check(git, work, &mut plan)?;
             let id = cards.id()?;
             let main = git.ok(&["rev-parse", git::MAIN_REF])?;
+            if plan.to.is_some() {
+                let card = Card::queue(id, plan, by.or(agent), main);
+                card.save(root)?;
+                cards.items.insert(0, card);
+                return Ok(0);
+            }
             let card = Card::new(id, plan, agent, dir.into(), main, now());
             if let Some(old) = current {
                 cards.items[old].finish("replaced", None, vec![]);
@@ -225,7 +263,10 @@ fn write(
         }
         action => {
             let id = match &action {
-                Action::Edit { id, .. } | Action::Done { id, .. } | Action::Drop { id, .. } => id,
+                Action::Edit { id, .. } | Action::Done { id, .. } | Action::Drop { id, .. } => {
+                    id.as_ref()
+                }
+                Action::Start { id, .. } | Action::End { id, .. } => Some(id),
                 _ => unreachable!(),
             };
             let index = match id {
@@ -238,18 +279,40 @@ fn write(
                     format!("任务卡在 {machine} 上，只能在来源机器修改"),
                 );
             }
-            if !cards.items[index].open() {
-                return err("closed", "任务卡已经结束");
+            let card = &cards.items[index];
+            match &action {
+                Action::Start { .. } | Action::End { .. } => {}
+                _ if card.ended() => return err("closed", "任务卡已经结束"),
+                _ if card.away() => {
+                    return err("remote", "任务卡正在别的机器上做，只能在那边修改");
+                }
+                Action::Done { .. } if card.queued() => {
+                    return err("queued", "任务卡还没开工，不做了用 aigit card drop");
+                }
+                Action::Edit { plan, .. } if plan.assigns() && !card.queued() => {
+                    return err("started", "已经开工，不能再改派给谁");
+                }
+                _ => {}
             }
             match action {
                 Action::Edit { mut plan, .. } => {
                     references(cards, &mut plan)?;
-                    cards.items[index].plan.update(plan)
+                    let assigns = plan.assigns();
+                    let mut merged = cards.items[index].plan.clone();
+                    merged.update(plan);
+                    if assigns {
+                        assign::check(git, work, &mut merged)?;
+                    }
+                    cards.items[index].plan = merged
                 }
                 Action::Done { result, lesson, .. } => {
                     cards.items[index].finish("done", Some(result), lesson)
                 }
                 Action::Drop { result, .. } => cards.items[index].finish("dropped", result, vec![]),
+                Action::Start { at, log, .. } => {
+                    assign::start(git, &mut cards.items[index], &at, log)?
+                }
+                Action::End { error, .. } => assign::end(&mut cards.items[index], error),
                 _ => unreachable!(),
             }
             index
@@ -324,11 +387,20 @@ fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
         })
         .map(|c| &c.id)
         .collect::<Vec<_>>();
+    let queued = cards.items.iter().filter(|c| c.queued()).count();
     let mut text = format!("{}，开着 {} 张", reg.format_status(), open.len());
+    if queued > 0 {
+        text.push_str(&format!("，排着 {queued} 张"))
+    }
     for id in &overdue {
         text.push_str(&format!("\n{id} 已超过预计用时两倍"))
     }
-    global.say(json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"open":open.len(),"overdue":overdue,"errors":cards.errors,"alarms":[],"held":[]}),text);
+    let sent = cards
+        .items
+        .iter()
+        .filter(|c| c.plan.to.is_some() && c.end.is_none_or(|end| end > at - 86400))
+        .collect::<Vec<_>>();
+    global.say(json!({"ok":true,"sent":sent,"installed":reg.complete,"registration":reg.to_json(),"open":open.len(),"queued":queued,"overdue":overdue,"errors":cards.errors,"alarms":[],"held":[]}),text);
     Ok(())
 }
 
@@ -348,7 +420,19 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
     }
     let mut cards = Cards::load(root)?;
     let agent = format!("{}/{}", start.agent, start.session);
-    let text = if let Some(index) = cards.current(Some(&agent), &start.dir) {
+    let text = if let Some(mut index) = cards.current(Some(&agent), &start.dir) {
+        // 派出去的卡开工时还不知道会话，由它的第一次请求认上。
+        if cards.items[index].agent.is_none() && cards.items[index].plan.to.is_some() {
+            let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+            let id = cards.items[index].id.clone();
+            cards = Cards::load(root)?;
+            index = cards.find(&id)?;
+            let card = &mut cards.items[index];
+            if card.open() {
+                card.agent = Some(agent.clone());
+                card.save(root)?;
+            }
+        }
         let history = History::read(work);
         let mut turns = history
             .turns

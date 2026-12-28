@@ -32,8 +32,11 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     if op == "tell" {
         return run_tell(source, &req);
     }
-    if !matches!(op.as_str(), "land" | "retry" | "cancel" | "revert") {
-        return usage(&op, "op 要是 land、retry、cancel、revert、tell 中的一个");
+    if !matches!(op.as_str(), "land" | "retry" | "cancel" | "revert" | "card") {
+        return usage(
+            &op,
+            "op 要是 land、retry、cancel、revert、tell、card 中的一个",
+        );
     }
     let mut out = json!({
         "ok": false, "op": op, "command": null, "answer": null, "entry": null,
@@ -43,6 +46,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         "land" => land(source, &req),
         "retry" | "cancel" => entry_op(&op, &req),
         "revert" => revert(&req),
+        "card" => card(&req),
         _ => unreachable!(),
     };
     let plan = match planned {
@@ -166,6 +170,33 @@ fn revert(req: &Value) -> Result<Plan, String> {
     let landing = hex(req, "landing")?;
     let args = vec!["revert".into(), landing.into(), "--no-wait".into()];
     Ok(Plan::new(args, true))
+}
+
+/// `aigit card new --to …`：发一张任务卡，由指定的 agent 自动开工。
+/// 值都写成 `--选项=值`，填什么都不会被当成别的选项。
+fn card(req: &Value) -> Result<Plan, String> {
+    let mut args = vec!["card".to_string(), "new".into(), "--by=web".into()];
+    for (key, option, required) in [
+        ("goal", "goal", true),
+        ("to", "to", true),
+        ("model", "model", true),
+        ("effort", "effort", true),
+        ("done_when", "done-when", false),
+        ("on", "on", false),
+    ] {
+        let value = req[key].as_str().unwrap_or("").trim();
+        if value.chars().count() > MAX_TEXT {
+            return Err(format!("{key} 最多 {MAX_TEXT} 个字"));
+        }
+        if !value.is_empty() {
+            args.push(format!("--{option}={value}"));
+        } else if required {
+            return Err(format!("要写明 {key}"));
+        }
+    }
+    let files = parse_tell_paths(&req["files"]).map_err(|_| "files 要是文件路径的列表")?;
+    args.extend(files.iter().map(|file| format!("--file={file}")));
+    Ok(Plan::new(args, false))
 }
 
 /// 经 `aigit_plugin_kit::aigit::send_tell_with` 给本机目录或改动挂一句话：

@@ -60,7 +60,7 @@ fn module(path: &str) -> (&str, Option<&str>) {
 }
 
 fn relation<'a>(current: &Card, other: &'a Card) -> Option<Related<'a>> {
-    if other.id == current.id && other.machine == current.machine {
+    if other.id == current.id && other.machine == current.machine || other.away() {
         return None;
     }
     let mut row = Related {

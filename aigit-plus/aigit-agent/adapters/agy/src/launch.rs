@@ -12,6 +12,9 @@ pub(super) fn plan(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
 
 fn args(request: &LaunchRequest) -> Result<Vec<String>, LaunchError> {
     let mut args = Vec::new();
+    if request.unattended {
+        args.push("--dangerously-skip-permissions".into());
+    }
     if let Some(session) = &request.session {
         if !is_session_uuid(session) {
             return Err(LaunchError::new(
@@ -37,7 +40,12 @@ fn args(request: &LaunchRequest) -> Result<Vec<String>, LaunchError> {
         args.push(format!("--effort={effort}"));
     }
     if let Some(prompt) = &request.prompt {
-        args.push(format!("--prompt-interactive={prompt}"));
+        let flag = if request.unattended {
+            "--print"
+        } else {
+            "--prompt-interactive"
+        };
+        args.push(format!("{flag}={prompt}"));
     }
     Ok(args)
 }
@@ -61,6 +69,19 @@ mod tests {
                 "--effort=high",
                 "--prompt-interactive=--help\n继续"
             ]
+        );
+    }
+
+    #[test]
+    fn unattended_prints_and_skips_permissions() {
+        let request = LaunchRequest {
+            prompt: Some("work".into()),
+            unattended: true,
+            ..LaunchRequest::default()
+        };
+        assert_eq!(
+            args(&request).unwrap(),
+            ["--dangerously-skip-permissions", "--print=work"]
         );
     }
 

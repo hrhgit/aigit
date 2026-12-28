@@ -254,3 +254,61 @@ fn refresh_bounds_actual_paths_and_text_without_losing_local_content() {
     assert!(card.get("requests").is_none());
     assert_eq!(list(&repo)[0]["goal"], goal);
 }
+
+#[test]
+fn a_card_for_another_machine_is_taken_there_and_followed_here() {
+    let seed = TestRepo::new("card", "seed-on", BIN);
+    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    let remote = seed.root.join("remote.git");
+    let path = remote.to_str().unwrap();
+    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
+    seed.git(&seed.repo, &["push", "-q", path, "main"]);
+    let a = machine(&seed, &remote, "alpha");
+    let b = machine(&seed, &remote, "beta");
+    sync(&b);
+    sync(&a);
+    let goal = "长".repeat(1500);
+    let send = |on: &str| {
+        let args = [
+            "card", "new", "--goal", &goal, "--to", "codex", "--model", "m", "--effort", "high",
+            "--on", on,
+        ];
+        a.aigit_raw(&a.repo, &args, &[], None)
+    };
+    assert_eq!(send("gamma").json["error"], "machine");
+    let sent = send("beta");
+    assert_eq!(sent.code, 0, "{sent:?}");
+    let id = sent.json["card"]["id"].as_str().unwrap();
+    sync(&a);
+    sync(&b);
+    sync(&b);
+    let taken = list(&b)
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["machine"].is_null())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    let there = &taken[0];
+    assert_eq!(there["follows"], id);
+    assert_eq!(there["state"], "queued");
+    assert_eq!(there["goal"], goal);
+    assert!(there["on"].is_null());
+
+    let there = there["id"].as_str().unwrap();
+    let dir = b.repo.to_str().unwrap();
+    b.aigit(&b.repo, &["card", "start", there, "--dir", dir]);
+    let again = b.aigit_raw(&b.repo, &["card", "start", there, "--dir", dir], &[], None);
+    assert_eq!(again.json["error"], "not_queued", "{again:?}");
+    let state = || a.aigit(&a.repo, &["card", "show", id])["card"].clone();
+    sync(&b);
+    sync(&a);
+    assert_eq!(state()["state"], "open");
+    b.aigit(&b.repo, &["card", "done", there, "--result", "那边做完"]);
+    b.aigit(&b.repo, &["card", "end", there, "--error", "迟到"]);
+    sync(&b);
+    sync(&a);
+    assert_eq!(state()["state"], "done");
+    assert_eq!(state()["result"], "那边做完");
+}

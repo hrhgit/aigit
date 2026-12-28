@@ -9,6 +9,9 @@ pub struct LaunchRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub prompt: Option<String>,
+    /// Run the prompt to completion without a terminal, with every permission granted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -5,7 +5,7 @@ use aigit_plugin_kit::{aigit, out::line};
 use serde_json::json;
 use std::path::Path;
 
-pub(super) const USAGE: &str = "用法：aigit agent start <宿主名> [--resume <会话号>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--dry-run [--json]]";
+pub(super) const USAGE: &str = "用法：aigit agent start <宿主名> [--resume <会话号>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--unattended] [--dry-run [--json]]";
 
 pub(super) fn command(cwd: &Path, args: &[String], leading_json: bool) -> i32 {
     let mut json_mode = leading_json;
@@ -68,6 +68,10 @@ fn parse<'a>(
                 dry_run = true;
                 continue;
             }
+            "--unattended" => {
+                request.unattended = true;
+                continue;
+            }
             "--resume" => &mut request.session,
             "--model" => &mut request.model,
             "--effort" => &mut request.effort,
@@ -89,6 +93,9 @@ fn parse<'a>(
     }
     if *json_mode && !dry_run {
         return Err(usage("--json 适用于 --dry-run，实际会话使用终端输入和输出"));
+    }
+    if request.unattended && request.prompt.is_none() {
+        return Err(usage("--unattended 需要 --prompt"));
     }
     let id = id.ok_or_else(|| usage("请指定宿主名"))?;
     Ok((id, request, dry_run))

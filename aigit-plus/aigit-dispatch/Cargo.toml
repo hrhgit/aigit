@@ -1,0 +1,10 @@
+[package]
+name = "aigit-dispatch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

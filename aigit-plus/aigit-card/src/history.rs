@@ -138,7 +138,7 @@ impl History {
                         !c.auto
                             && c.owns(agent, path)
                             && c.start <= at
-                            && c.end.is_none_or(|end| at <= end)
+                            && self.closes(c).is_none_or(|end| at <= end)
                     })
                     .or_else(|| {
                         if opening.is_none() {
@@ -186,6 +186,24 @@ impl History {
             }
         }
         Ok(())
+    }
+
+    /// 卡名下的改动算到什么时候。写完结果，这一轮收尾时才落地，落地的那一版比回合结束还晚，
+    /// 所以算到这个会话的下一次请求之前。同一轮里又开了新卡的，新卡排在前面，先归它。
+    fn closes(&self, card: &Card) -> Option<i64> {
+        let end = card.end?;
+        let mut later = self
+            .turns
+            .iter()
+            .rev()
+            .filter(|t| card.owns(Some(&t.identity()), &t.dir))
+            .peekable();
+        let mut next = None;
+        while let Some(t) = later.next_if(|t| t.start > end) {
+            next = Some(t.start - 1);
+        }
+        // 没有请求记录的会话，只能信卡上的时间。
+        later.peek().map_or(Some(end), |_| next)
     }
 
     fn automatic(

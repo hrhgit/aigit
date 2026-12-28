@@ -103,6 +103,7 @@
 - `machines`：每台机器 `machine`（机器号，本机直接从中心 `{"op":"main"}` 的 `machine` 拿，不知道在哪的是 `null`）、`name`（三段名字里的机器名，没有是 `null`）、`local`、`dirs`。每个目录 `dir`、`branch`、`change`、`title`、`who`、`who_text`（照 `../core/names.md` 的写法，没有 `who` 退回 `name`）、`files`、`files_total`、`conflicts`、`versions`、`landed`、`updated`、`gone`、`agent`、`state`。本机的目录来自 `aigit dirs`，闲着的也列；别的机器上的、目录已经没了的进行中的改动按 `show` 的 `dir.machine` 分，未知机器改动始终 `local: false`。
 - 每个目录还有 `version`、`version_seq`：改动最新的一版和它的序号（第二版加的，落地按钮用）。
 - `state`：`busy`、`idle`、`stuck`（按现状：有报警、和主干冲突或有未完成的要办话 `todo: true`；`agent.blocked` 只是历史累计次数，不把健康目录标成 `stuck`，页面上只作统计提示）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲直接看 `aigit agent status` 的 `idle`（有时间戳为 `idle`，否则为 `busy`）。
+- `cards`：本机发出和接手的派工卡，还没结束的和一天内结束的，取自 `aigit card status` 的 `sent`。没装 `aigit-card` 是 `null`。
 - `conflicts`：每对改动一项，`a`、`b`（和主干撞是 `null`）、`paths`、`since`。`crosscheck`：交叉检查还在的命中（`other` 为 `null` 时 `b` 是 `null`，已关闭改动优先从主干落地补全标题与三段名字），没装是 `null`。
 - `main`：`commit`、`queue`（排着的条目）、`landings`（主干最近几步的提交：按第一父提交线的步排先后，同一步里由合并提交带进来的侧边提交跟在那一步下面，带 `change`、从 `Aigit-Machine`/`Aigit-Agent` trailer 读出的三段 `who`、`note` 和从说明里认出的 `tests`，已关闭改动也保留三段名字）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`flaky`、`unknown`，`failures` 读 `culprit` 对象生成 `culprit_landing`（含 `external`）对上落地的改动，超出最近 `landings` 窗口时按提交号补查，改动还开着就是 `fixer`；仅 `flaky` 不触发 `tests_failing` 决策），没装退回主干提交上 `tests: pass|fail|flaky` 的说明，都没有是 `null`。
 - `alarms`、`held`：各插件的 `alarms`、`held` 合在一起，每项加 `plugin`；`aigit-agent` 等带 `dirs` 的插件收完每个目录下面的条目后，仍保留顶层不带 `dir` 的仓库级报警（如 `corrupt_state`），不重复收目录级汇总。
@@ -128,6 +129,7 @@
 | `retry`、`cancel` | `entry` | `aigit queue retry <号>`、`aigit queue cancel <号>` |
 | `revert` | `landing`（主干上的落地提交） | `aigit revert <提交> --no-wait` |
 | `tell` | `dir`、`text`，`todo`（默认 true）、`paths` | `aigit -C <目录> agent tell --key web-<毫秒> [--todo] [--path=…] --text=aigit-web：<话>` |
+| `card` | `goal`、`to`、`model`、`effort`，可选 `done_when`、`files`、`on` | `aigit card new --by=web --goal=… --to=…`，见[派工](dispatch.md) |
 
 - 落地不跑 `aigit land`：它先在那个目录里 `sync`，会动 agent 正在用的文件，也够不着别的机器上的目录。发的是 `aigit land` 发的同一个 `enqueue`，说明留空（用改动的标题），所以主干上的结果一样；落的是页面上看到的那一版，目录里还没记下的修改不算。那个目录之后照常跟主干。
 - 排进队的（落地、重试、撤回）照 `aigit land` 那样等结果：隔一会儿发一次 `{"protocol":2,"op":"queue","entry":<号>}`，2 秒没动就在后台拉一个 `aigit queue run`，最多等 120 秒。到时还在队里就说 `pending`，结果随事件推到页面。

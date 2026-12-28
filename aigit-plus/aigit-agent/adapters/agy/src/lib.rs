@@ -51,6 +51,10 @@ impl Host for Agy {
         true
     }
 
+    fn can_launch_unattended(&self) -> bool {
+        true
+    }
+
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::plan(request)
     }

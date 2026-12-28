@@ -112,6 +112,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-dispatch"
+version = "0.4.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-files"
 version = "0.4.0"
 dependencies = [

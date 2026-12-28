@@ -86,6 +86,40 @@ fn launch_dry_run_and_foreground_preserve_the_selected_host_and_arguments() {
 }
 
 #[test]
+fn unattended_launch_needs_a_prompt_and_a_declaring_adapter() {
+    let repo = initialized();
+    let demo = adapter(&repo, "demo");
+    let native = repo.link_bin(&demo, "native host");
+    let plain = json!({"version":1,"id":"demo","session_launch":true});
+    let mut able = plain.clone();
+    able["unattended_launch"] = json!(true);
+    script(&demo, 0, "", &plain);
+    script(&demo, 1, "", &able);
+    script(
+        &demo,
+        2,
+        "",
+        &json!({"version":1,"id":"demo","ok":true,"plan":{"program":native,"args":["native"]}}),
+    );
+    let start = |args: &[&str]| {
+        let args = [
+            &["agent", "start", "demo", "--dry-run", "--unattended"][..],
+            args,
+        ]
+        .concat();
+        repo.aigit_raw(&repo.repo, &args, &[], None)
+    };
+    assert_eq!(start(&[]).json["error"], "usage");
+    assert!(!demo.with_extension("0.in").exists());
+    assert_eq!(
+        start(&["--prompt", "work"]).json["error"],
+        "unattended_unsupported"
+    );
+    assert_eq!(start(&["--prompt", "work"]).code, 0);
+    assert_eq!(recorded(&demo, 2)["unattended"], true);
+}
+
+#[test]
 fn launch_stops_when_capability_is_absent_or_the_adapter_refuses() {
     let repo = initialized();
     let legacy = adapter(&repo, "legacy");

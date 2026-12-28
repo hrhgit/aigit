@@ -150,6 +150,7 @@ fn metadata(host: &dyn Host) -> Value {
     });
     if host.can_launch() {
         metadata["session_launch"] = json!(true);
+        metadata["unattended_launch"] = json!(host.can_launch_unattended());
     }
     add_steer_capability(host, &mut metadata);
     metadata
