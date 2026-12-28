@@ -1,10 +1,16 @@
-//! 单机也能用系统的定时任务。每次只核对一遍就退出。
-use aigit_plugin_kit::{Global, Result, git::Git, resume};
+//! 后台底座：开机启动，隔一阵叫登记过的插件看看有没有要接着做的。
+//! 它不认识具体插件，也不管它们的状态、锁和重试。
+use aigit_plugin_kit::{Error, Global, Result, git::Git};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
+mod check;
+mod daemon;
+mod repos;
+mod service;
+
 #[derive(Parser)]
-#[command(name = "aigit resume", about = "核对并接续本仓库的后台工作")]
+#[command(name = "aigit resume", about = "后台底座：让中断的工作自动接着做")]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -14,12 +20,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// 用系统的用户定时任务，每分钟核对一次
+    /// 把本仓库交给底座，底座没在跑就起来，并登记为登录时启动
     Install,
-    /// 撤掉定时任务
+    /// 本仓库不再由底座管，没有别的仓库时底座也撤掉
     Uninstall,
-    /// 核对一次
-    Run,
+    /// 底座在不在跑，各仓库上次核对得怎样
+    Status,
+    /// 常驻运行，由系统服务调用
+    Run {
+        /// 只核对本仓库一次就退出
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 fn main() {
@@ -31,25 +43,72 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<()> {
-    let git = Git::discover(&cli.global.start()?, false)?;
-    let (changed, text) = match cli.action {
-        Action::Run => {
-            let text = if resume::tick(&git)? {
+    let home = daemon::home()?;
+    let here = || Git::discover(&cli.global.start()?, false);
+    let (answer, text) = match cli.action {
+        Action::Run { once: true } => {
+            let text = if check::tick(&here()?)? {
                 "已核对后台工作"
             } else {
                 "后台工作正在核对"
             };
-            (false, text)
+            (json!({"ok":true}), text.to_owned())
         }
-        Action::Install => (
-            resume::service::configure(&git, "resume", "run", false)?,
-            "已登记每分钟核对后台工作的用户定时任务",
-        ),
-        Action::Uninstall => (
-            resume::service::configure(&git, "resume", "run", true)?,
-            "已撤掉用户定时任务",
-        ),
+        Action::Run { once: false } => {
+            daemon::run(&home)?;
+            (json!({"ok":true}), "底座已经在跑".into())
+        }
+        Action::Install => {
+            let added = repos::set(&here()?.common_dir, true)?;
+            let changed = service::install(&home)? || added;
+            let text = "本仓库已交给底座，登录后自动启动，中断的工作一分钟内接着做";
+            (json!({"ok":true,"changed":changed}), text.into())
+        }
+        Action::Uninstall => {
+            let removed = repos::set(&here()?.common_dir, false)?;
+            let alone = repos::list()?.is_empty();
+            let changed = alone && service::uninstall(&home)? || removed;
+            let text = if alone {
+                "底座已撤掉"
+            } else {
+                "本仓库不再由底座管，别的仓库照旧"
+            };
+            (json!({"ok":true,"changed":changed}), text.into())
+        }
+        Action::Status => {
+            let running = daemon::running(&home)?;
+            let last = daemon::last(&home);
+            let mut rows = vec![];
+            let mut lines = vec![if running {
+                format!("底座在跑，进程 {}", last["pid"])
+            } else {
+                "底座没在跑，用 aigit resume install 启动".into()
+            }];
+            for dir in repos::list()? {
+                let dir = dir.to_string_lossy().into_owned();
+                let said = &last["repos"][&dir];
+                lines.push(match (said["at"].as_i64(), said["error"].as_str()) {
+                    (None, _) => format!("{dir}：还没核对过"),
+                    (_, Some(error)) => format!("{dir}：{error}"),
+                    (Some(at), None) => {
+                        let ago = aigit_plugin_kit::now() - at;
+                        format!("{dir}：{ago} 秒前核对过，没有问题")
+                    }
+                });
+                rows.push(json!({"dir":dir,"last":said}));
+            }
+            let pid = running.then(|| last["pid"].clone());
+            (
+                json!({"ok":true,"running":running,"pid":pid,"repos":rows}),
+                lines.join("\n"),
+            )
+        }
     };
-    cli.global.say(json!({"ok":true,"changed":changed}), text);
+    cli.global.say(answer, text);
     Ok(())
+}
+
+/// 系统服务相关的出错。
+fn service_error(text: impl Into<String>) -> Error {
+    Error::new("service", text)
 }

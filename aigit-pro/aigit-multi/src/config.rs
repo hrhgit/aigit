@@ -35,7 +35,6 @@ pub struct Config {
     pub drafts: Option<String>,
     pub check: Option<String>,
     pub notify: bool,
-    pub service: bool,
     pub wait_command: Option<String>,
     pub paused: bool,
     pub versions: bool,
@@ -62,7 +61,6 @@ impl Default for Config {
             drafts: Some("versions".into()),
             check: None,
             notify: false,
-            service: false,
             wait_command: None,
             paused: false,
             versions: true,
@@ -165,7 +163,6 @@ impl Config {
             "aigit-multi.drafts" => {
                 self.drafts = crate::facts::provider("aigit-multi.drafts", val)?;
             }
-            "aigit-multi.service" => self.service = val.is_some_and(|v| !v.is_empty()),
             "aigit-multi.notify" => self.notify = parse_bool("aigit-multi.notify", val)?,
             "aigit-multi.waitcommand" => {
                 self.wait_command = Some(

@@ -546,7 +546,7 @@ fn assert_help_texts_match(a: &common::Machine, hook_added: &BTreeSet<String>) {
         .inner
         .exec(MULTI, a.repo(), &["uninstall", "--help"], &[], None);
     assert_eq!(install_help.code, 0);
-    for option in ["--service", "--also", "--notify", "--main-only"] {
+    for option in ["--also", "--notify", "--main-only"] {
         assert!(install_help.out.contains(option), "{}", install_help.out);
     }
     assert_eq!(uninstall_help.code, 0);

@@ -23,9 +23,6 @@ use std::time::Duration;
 pub fn uninstall(repo: &Repo) -> Result<(Value, String)> {
     // 严格读配置：配置写错直接报 config 错，不静默跳过清理（F-26）。
     let cfg = Config::load(repo)?;
-    if cfg.service {
-        crate::service::configure(repo, true)?;
-    }
 
     // 先撤登记（常驻程序看到不再登记后会自己退出，且新事件不再拉起它）。
     let reg = set_registered_points_with_events(

@@ -37,7 +37,6 @@ pub struct InstallOpts {
     pub drafts: bool,
     pub also: Vec<String>,
     pub notify: bool,
-    pub service: bool,
 }
 
 impl InstallOpts {
@@ -198,9 +197,6 @@ fn step5_finish_install(
     // 到这里登记已生效。即使首轮断网，也要把后续重试交给常驻程序。
     // 先放锁，避免新常驻等待本进程放锁。
     drop(round_lock);
-    let service = opts.service || cfg.service;
-    let service_changed = service
-        && crate::service::configure(repo, false).map_err(|e| step_err(5, "登记用户服务", e))?;
     let running = if cfg.paused {
         false
     } else {
@@ -217,8 +213,7 @@ fn step5_finish_install(
     let out = json!({
         "ok": true,
         "installed": true,
-        "changed": step4.changed || service_changed,
-        "service": service,
+        "changed": step4.changed,
         "also": cfg.also,
         "notify": cfg.notify,
         "dry_run": false,

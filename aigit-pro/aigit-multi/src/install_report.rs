@@ -71,7 +71,6 @@ pub(crate) fn dry_run_report(repo: &Repo, input: &DryRunInput<'_>) -> Result<(Va
         "site": repo.site(),
         "versions": input.effective_versions,
         "drafts": input.effective_versions && input.opts.provider(input.current).is_some(),
-        "service":input.opts.service || input.current.service,
         "notify": input.opts.notify || input.current.notify,
         "also":also,
         "github_push_interval": input.will_set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
@@ -149,9 +148,6 @@ fn build_dry_run_actions(repo: &Repo, input: &DryRunInput<'_>) -> Result<Vec<Str
         ),
         Some(_) => format!("执行第一轮同步（{mode_desc}），并在后台启动同步程序"),
     };
-    if input.opts.service || input.current.service {
-        actions.push("登记用户登录时启动的同步服务".into());
-    }
     actions.push(step5_desc);
     Ok(actions)
 }
@@ -176,9 +172,6 @@ fn render_dry_run_text(input: &DryRunInput<'_>, actions: &[String]) -> String {
 
 pub(crate) fn render_install_text(s: &InstallSummary<'_>) -> String {
     let mut lines = s.notices.to_vec();
-    if s.opts.service {
-        lines.push("已登记用户登录时启动的同步服务".into());
-    }
     if s.opts.notify {
         lines.push("已启用远端通知，可在 status 查看连接状态".into());
     }

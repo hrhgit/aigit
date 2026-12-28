@@ -67,9 +67,6 @@ enum Cmd {
         /// 启用主远端和各只拉来源的通知连接
         #[arg(long)]
         notify: bool,
-        /// 安装用户登录时启动的同步服务
-        #[arg(long)]
-        service: bool,
     },
     #[command(about = uninstall_about())]
     Uninstall,
@@ -82,9 +79,7 @@ enum Cmd {
         /// 只走一轮就退出
         #[arg(long)]
         once: bool,
-        #[arg(long, hide = true, conflicts_with = "once")]
-        login: bool,
-        #[arg(long, value_enum, hide = true, conflicts_with_all = ["once", "login"])]
+        #[arg(long, value_enum, hide = true, conflicts_with = "once")]
         background: Option<BackgroundMode>,
     },
     /// 监听仓库的引用变化，输出 v1 JSON 行，供通知连接使用
@@ -109,8 +104,6 @@ enum Cmd {
     OnEvent,
     #[command(name = "_resume", hide = true)]
     Resume,
-    #[command(name = "_resume-tick", hide = true)]
-    ResumeTick,
 }
 
 fn main() {
@@ -141,7 +134,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
             main_only,
             notify,
             also,
-            service,
             no_drafts,
             drafts,
         } => {
@@ -156,7 +148,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     drafts: *drafts,
                     also: also.clone(),
                     notify: *notify,
-                    service: *service,
                 },
             )?;
             cli.global.say(val, text);
@@ -173,11 +164,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let (val, text) = control::start(&repo)?;
             cli.global.say(val, text);
         }
-        Cmd::Run {
-            once,
-            login,
-            background,
-        } => {
+        Cmd::Run { once, background } => {
             if *once {
                 let outcome = daemon::run_once(&repo)?;
                 cli.global.say(outcome.to_json(), outcome.render_text());
@@ -188,7 +175,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                         "常驻模式的 aigit multi run 不支持 --json；单轮输出请加 --once",
                     );
                 }
-                daemon::run_daemon(&repo, background.or(login.then_some(BackgroundMode::Start)))?;
+                daemon::run_daemon(&repo, *background)?;
             }
         }
         Cmd::Wait { .. } => unreachable!(),
@@ -207,9 +194,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
             {
                 events::handle(&repo)?;
             }
-        }
-        Cmd::ResumeTick => {
-            aigit_plugin_kit::resume::tick(&repo)?;
         }
         Cmd::OnEvent => {
             let mut sink = Vec::new();

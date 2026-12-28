@@ -42,9 +42,6 @@ pub struct Options {
     /// 监听主远端和各只拉来源的变化通知
     #[arg(long, requires = "remote")]
     notify: bool,
-    /// 登录时启动同步服务
-    #[arg(long, requires = "remote")]
-    service: bool,
 }
 
 impl Options {
@@ -64,9 +61,6 @@ impl Options {
         }
         if self.notify {
             args.push("--notify".into());
-        }
-        if self.service {
-            args.push("--service".into());
         }
         args
     }
@@ -283,7 +277,6 @@ pub(crate) fn make_multi_install_step(
         && !options.drafts
         && !options.no_drafts
         && !options.notify
-        && !options.service
         && options.also.is_empty();
     if already_ready {
         let rec = StepRecord::simple(

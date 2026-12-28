@@ -26,7 +26,6 @@ pub mod round;
 mod round_fetch;
 mod round_outcome;
 pub mod round_push;
-mod service;
 mod sources;
 pub mod state;
 pub mod status;

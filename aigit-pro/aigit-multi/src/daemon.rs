@@ -69,7 +69,6 @@ struct DaemonCtx {
     awaiting_check: bool,
     last_local_activity: Instant,
     skip_initial_round: bool,
-    next_resume: Instant,
 }
 
 impl DaemonCtx {
@@ -266,7 +265,6 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         awaiting_check: false,
         last_local_activity: now_inst,
         skip_initial_round,
-        next_resume: Instant::now() + Duration::from_secs(60),
     })
 }
 
@@ -343,20 +341,6 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
             ConfigCheck::Unchanged => {}
         }
 
-        if Instant::now() >= ctx.next_resume {
-            ctx.next_resume = Instant::now() + Duration::from_secs(60);
-            if let Err(error) = platform::invoked_exe().and_then(|exe| {
-                platform::spawn_detached(
-                    &exe,
-                    &["_resume-tick"],
-                    &repo.common_dir,
-                    &repo.daemon_log_path(),
-                    &[("AIGIT_EXE", &aigit_plugin_kit::aigit::exe())],
-                )
-            }) {
-                log_daemon(repo, &format!("后台核对启动失败：{error}"));
-            }
-        }
         if ctx.notifications.changed() {
             return WaitEvent::Run {
                 woke_by_local: false,

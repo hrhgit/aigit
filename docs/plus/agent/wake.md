@@ -92,7 +92,7 @@ ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token) agy
 
 ## 局限
 
-- **定时核对**：多机常驻或 `aigit resume install` 登记的定时任务重查到期的前提和租约。没有定时入口时，话留到下一次 `tell` 或事件。已结束的派工会话由任务卡接续，见[自动接着做](../../plugins/resume.md)。
+- **定时核对**：装了[后台底座](../../plugins/resume.md)时每分钟重查到期的前提和租约。没装时，话留到下一次 `tell` 或事件。已结束的派工会话由任务卡接续。
 - **排队超时不叫醒闲着会话**：`queue_alarms` 改为在读时现算（无 `queue_alarm` 事件），`aigit-agent` 在 hook 刷新时读 `aigit status --json` 挂附注，不再单独叫醒空闲会话（会话下次动时看到，`aigit status` 与网页照常显示）。
 - **普通 `BeforeTool` 热路径短路**：为保 1–2 ms 零锁开销，普通非占位 `BeforeTool`
   （及 `foregroundHold = 0`）不进 `session::enter`、不翻 `Busy`，直到 `AfterTool` 才翻回；
