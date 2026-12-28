@@ -19,6 +19,7 @@ pub mod owned;
 pub mod platform;
 pub mod plugin_path;
 pub mod registration;
+pub mod resume;
 pub mod run_lock;
 pub mod tell;
 pub mod testing;

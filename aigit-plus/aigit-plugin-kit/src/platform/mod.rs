@@ -146,6 +146,20 @@ pub fn normalize_windows_verbatim(text: &str) -> String {
     stripped.replace('\\', "/")
 }
 
+/// 常驻程序交接。Unix 保留服务管理器跟踪的 PID。
+pub fn replace_process(cmd: &mut Command) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec())
+    }
+    #[cfg(windows)]
+    {
+        imp::detach(cmd);
+        cmd.spawn().map(|_| ())
+    }
+}
+
 /// 在后台起 `exe args…`：比叫它的程序活得久，不占调用者的标准输入输出（Windows 上会清掉
 /// 自身标准句柄的 `HANDLE_FLAG_INHERIT`，免得管道被子进程拉着不关）。启动前自动清掉指路的
 /// git 环境变量和 hook 上下文变量（`LOCATION_VARS` + `HOOK_ENV_VARS`），再应用调用方显式

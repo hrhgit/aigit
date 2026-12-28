@@ -3,7 +3,7 @@
 //! - `round.lock` 串行化每一轮、`forget`、`uninstall` 和 `install` 写操作（最多等 30 秒）；
 //! - `run --once` 拿 `round.lock` 自己做一轮，不因常驻在跑而跳过；
 //! - 只有一处算“下次何时醒”，等待外部检查时按正常轮询间隔再查；
-//! - 每轮醒来比较启动时的程序文件，发现已升级替换就记一行日志、正常放锁退出；
+//! - 每轮醒来比较启动时的程序文件，发现已升级替换就释放锁并交接给新版本；
 //! - 轮询本机事件用 `AIGIT_NO_RUNNER=1` 只读流，每轮用独立 `CenterConn` 跑完即关，不留 `[aigit] <defunct>` 僵尸；
 //! - 起中心流失败时同一原因只记一次日志、写入 `last_round`（错码 `center`）；
 //! - 配置写坏时保留旧配置、记一次日志和 `config` 警报，配置文件再变才重读。
@@ -25,7 +25,7 @@ use aigit_plugin_kit::platform::{self, ExeWatch};
 use aigit_plugin_kit::run_lock::RunLockWatch;
 use std::time::{Duration, Instant};
 
-const EXE_CHANGED_LOG: &str = "程序文件已更新，常驻同步程序退出（下一次事件将拉起新版本）";
+const EXE_CHANGED_LOG: &str = "程序文件已更新，放锁后交接给新版本";
 
 /// 执行 `aigit multi run --once`：拿 `round.lock` 自己走一轮并退出，不因为常驻在跑就跳过。
 pub fn run_once(repo: &Repo) -> Result<RoundOutcome> {
@@ -69,6 +69,7 @@ struct DaemonCtx {
     awaiting_check: bool,
     last_local_activity: Instant,
     skip_initial_round: bool,
+    next_resume: Instant,
 }
 
 impl DaemonCtx {
@@ -131,44 +132,50 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
         );
     }
 
+    let upgrade = run_daemon_loop(repo, daemon_lock, &mut ctx)?;
+    set_daemon_meta(repo, None, None);
+    if upgrade {
+        log_daemon(repo, EXE_CHANGED_LOG);
+        let watch = ctx.exe_watch.take().expect("upgrade detected by watcher");
+        drop(ctx);
+        return aigit_plugin_kit::resume::handoff(&watch);
+    }
+    Ok(())
+}
+
+/// 返回 true 时由调用方释放上下文后交接，普通退出仍遵守暂停和闲退。
+fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) -> Result<bool> {
     if !ctx.skip_initial_round {
-        if !run_daemon_round(repo, &mut ctx) {
-            set_daemon_meta(repo, None, None);
-            return Ok(());
+        if !run_daemon_round(repo, ctx) {
+            return Ok(false);
         }
         if exe_changed(&ctx.exe_watch) {
-            return exit_for_upgrade(repo);
+            return Ok(true);
         }
     }
 
-    run_daemon_loop(repo, daemon_lock, &mut ctx)
-}
-
-fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) -> Result<()> {
     loop {
         match wait_for_next(repo, ctx) {
             WaitEvent::ConfigStop => {
-                set_daemon_meta(repo, None, None);
-                return Ok(());
+                return Ok(false);
             }
             WaitEvent::Run { woke_by_local } => {
                 if exe_changed(&ctx.exe_watch) {
-                    return exit_for_upgrade(repo);
+                    return Ok(true);
                 }
                 if woke_by_local {
                     ctx.last_local_activity = Instant::now();
                 }
                 if !run_daemon_round(repo, ctx) {
-                    set_daemon_meta(repo, None, None);
-                    return Ok(());
+                    return Ok(false);
                 }
                 if exe_changed(&ctx.exe_watch) {
-                    return exit_for_upgrade(repo);
+                    return Ok(true);
                 }
             }
             WaitEvent::IdleExit => {
                 if exe_changed(&ctx.exe_watch) {
-                    return exit_for_upgrade(repo);
+                    return Ok(true);
                 }
                 // 放 daemon.lock 后复查一次中心事件，堵住退锁与 on-event 间的极短窗口（F-16）。
                 drop(daemon_lock);
@@ -179,17 +186,15 @@ fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) 
                     daemon_lock = reacquired;
                     write_daemon_pid(&daemon_lock);
                     if exe_changed(&ctx.exe_watch) {
-                        return exit_for_upgrade(repo);
+                        return Ok(true);
                     }
                     ctx.last_local_activity = Instant::now();
                     if !run_daemon_round(repo, ctx) {
-                        set_daemon_meta(repo, None, None);
-                        return Ok(());
+                        return Ok(false);
                     }
                     continue;
                 }
-                set_daemon_meta(repo, None, None);
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -252,6 +257,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         awaiting_check: false,
         last_local_activity: now_inst,
         skip_initial_round,
+        next_resume: Instant::now(),
     })
 }
 
@@ -278,12 +284,6 @@ fn check_after_install_skip(repo: &Repo, cfg: &Config, after_install: bool) -> (
 
 fn exe_changed(watch: &Option<ExeWatch>) -> bool {
     watch.as_ref().is_some_and(ExeWatch::has_changed)
-}
-
-fn exit_for_upgrade(repo: &Repo) -> Result<()> {
-    log_daemon(repo, EXE_CHANGED_LOG);
-    set_daemon_meta(repo, None, None);
-    Ok(())
 }
 
 /// 锁忙时最多等 1 秒：可能只是别人在查“在不在跑”，或上一个常驻程序正在退出。
@@ -334,6 +334,12 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
             ConfigCheck::Unchanged => {}
         }
 
+        if Instant::now() >= ctx.next_resume {
+            ctx.next_resume = Instant::now() + Duration::from_secs(60);
+            if let Err(error) = aigit_plugin_kit::resume::tick(repo) {
+                log_daemon(repo, &error.message);
+            }
+        }
         if ctx.notifications.changed() {
             return WaitEvent::Run {
                 woke_by_local: false,
