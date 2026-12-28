@@ -120,6 +120,57 @@ fn late_diagnosis_clears_only_the_matching_failure() {
 }
 
 #[test]
+fn idle_review_withdraws_the_notice_without_triggering_a_landing() {
+    let (scene, report, output) = failure_scene();
+    fail(&scene, "early", CHECK, &output);
+    scene.stop("a", "s1", Some(0), false);
+    let notice = || {
+        scene.state("a")["inbox"]["notes"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|n| n["key"] == "check-failed"))
+    };
+    assert!(notice());
+    fs::write(
+        scene.data().join("test/fast/results.json"),
+        report.to_string(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        scene.env(&mut cmd);
+        let result = cmd.current_dir(&scene.repo).arg("_tick").output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(scene.state("a")["landing"]["check_failed"].is_null());
+        assert!(!notice());
+        assert!(scene.queue().is_empty());
+    }
+}
+
+#[test]
+fn late_diagnosis_must_match_the_version_and_test_settings() {
+    for change_config in [true, false] {
+        let (scene, report, output) = failure_scene();
+        fail(&scene, "early", CHECK, &output);
+        if change_config {
+            scene.config(
+                "aigit-test.fastCmd",
+                "cargo check -p ui --message-format=json",
+            );
+        } else {
+            scene.edit("a", "s1", "f.txt", "later");
+        }
+        fs::write(
+            scene.data().join("test/fast/results.json"),
+            report.to_string(),
+        )
+        .unwrap();
+        scene.stop("a", "s1", Some(0), false);
+        assert!(scene.state("a")["landing"]["check_failed"].is_array());
+        assert!(scene.queue().is_empty());
+    }
+}
+
+#[test]
 fn late_diagnosis_cannot_erase_an_independent_failure_in_the_same_scope() {
     for plain_first in [true, false] {
         let (scene, report, output) = failure_scene();

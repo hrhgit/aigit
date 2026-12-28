@@ -7,6 +7,7 @@ use crate::core::hook::Call;
 use crate::core::place::{Place, same_dir};
 use crate::core::snapshot::Snapshot;
 use crate::core::state::DirState;
+use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::diagnostics::{Check, Diagnostic, Results, definition};
 use aigit_plugin_kit::hash::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -135,4 +136,32 @@ pub(super) fn recheck(state: &mut DirState, place: &Place, snap: &Snapshot) {
             return;
         }
     }
+}
+
+/// A diagnosis can arrive after the last turn. Query the live version before
+/// taking the state lock, then review the current failures under that lock.
+pub(in crate::core) fn review_idle(data: &Path, observed: &DirState) -> Result<(), String> {
+    if observed.landing.review.is_empty() {
+        return Ok(());
+    }
+    let Some(place) = Place::locate_at(Path::new(&observed.dir)) else {
+        return Ok(());
+    };
+    if !same_dir(&place.data(), data) {
+        return Ok(());
+    }
+    let status = Client::new(&place.root)
+        .status()
+        .map_err(|err| err.to_string())?;
+    let snap = Snapshot::from(&status);
+    let mut locked = crate::core::state::lock_light(data, &observed.dir)?;
+    if locked.state.repo.version != snap.version {
+        return Ok(());
+    }
+    let before = locked.state.landing.review.len();
+    recheck(&mut locked.state, &place, &snap);
+    if locked.state.landing.review.len() != before {
+        locked.save(true)?;
+    }
+    Ok(())
 }

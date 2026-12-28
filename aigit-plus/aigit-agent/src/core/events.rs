@@ -483,6 +483,9 @@ pub(super) fn tick(cwd: &Path) -> i32 {
             let Ok(state::ReadResult::Ok(st)) = entry.result else {
                 return None;
             };
+            if let Err(e) = landing::review_idle(&data, &st) {
+                eprintln!("aigit-agent: {}: {e}", st.dir);
+            }
             if st.session.ended.is_some()
                 && st.inbox.notes.iter().any(|n| n.is_active_todo(&st.repo))
                 && let Err(e) = wake::follow_up(&st)

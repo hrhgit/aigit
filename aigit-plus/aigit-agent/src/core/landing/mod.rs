@@ -18,6 +18,7 @@ use super::state::DirState;
 use serde_json::Value;
 
 pub(in crate::core) use decide::wait;
+pub(in crate::core) use inherited::review_idle;
 pub(in crate::core) use outcome::{
     MainGuard, SettleAt, active_env_fault, active_rejection, advance_main, is_stale_landing_note,
     is_suppressed_by_main_conflict, prefetch_failure_files, prefetch_queue_alarm_files,
