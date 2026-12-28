@@ -55,6 +55,8 @@ impl<'a> RegistrationItem<'a> {
                 out.insert(p.config_key().to_ascii_lowercase());
             }
             Self::ConfigNonEmpty(k) | Self::ConfigEquals { key: k, .. } => {
+                // Git 把节名和变量名转成小写，保留子节的大小写。
+                out.insert((*k).to_owned());
                 out.insert(k.to_ascii_lowercase());
             }
             Self::GitAttr(_) | Self::CommonFileContains { .. } => {}
