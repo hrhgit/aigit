@@ -35,6 +35,7 @@ pub(crate) enum ReadUpdate {
 /// `BEGIN IMMEDIATE` SQLite transaction once `run_units` succeeds.
 #[derive(Default)]
 pub(crate) struct RoundPlan {
+    pub(crate) sequence: u64,
     pub(crate) attempts: Vec<std::sync::Arc<crate::records::Attempt>>,
     pub(crate) items: BTreeMap<String, crate::shared::Item>,
     pub summaries: Vec<UnitSummary>,
@@ -55,6 +56,7 @@ pub(crate) struct RoundPlan {
     pub config_def: String,
     pub automatic_retry: bool,
     pub received: Option<crate::shared::Received>,
+    pub(crate) received_snapshot: Option<crate::shared::Snapshot>,
     pub passed: bool,
     /// Optional human-facing notice when a round ran but stayed inconclusive.
     pub notice: Option<String>,
@@ -301,6 +303,9 @@ pub(crate) fn commit_round(
         round.part_round.then_some(main_commit),
     )?;
     if let Some(result) = &round.received {
+        if let Some(snapshot) = &round.received_snapshot {
+            snapshot.store(&tx)?;
+        }
         state::set_meta_tx(&tx, "received_oid", &result.oid)?;
         state::set_meta_tx(&tx, "received_status", "settled")?;
         state::set_meta_tx(&tx, "received_for", main_commit)?;

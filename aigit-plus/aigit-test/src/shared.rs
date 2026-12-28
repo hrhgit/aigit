@@ -1,5 +1,6 @@
-//! 主干测试的 v1 事实。运行机只发布已经结算的结果。每个接收机自己解析归因、
+//! 主干测试的 v2 事实。每个接收机自己解析归因、
 //! 定位自己的目录、组织提示和 notes，收到的结论永不参加本机的选块、缓存和二分。
+mod detail;
 mod gone;
 use crate::config::Config;
 use crate::deliver;
@@ -8,6 +9,9 @@ use crate::git::Repo;
 use crate::round_commit::{self, RoundPlan};
 use crate::state::{BlockRecord, StateDb, WorkerLock};
 use crate::{Error, Result, err, evidence, notify};
+pub(crate) use detail::ACTIVE_ROUND;
+pub(crate) use detail::Item;
+pub(crate) use detail::Snapshot;
 pub(crate) use gone::Received;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -127,19 +131,26 @@ fn discard_received(repo: &Repo, db: &StateDb) -> Result<()> {
         "DELETE FROM block_state;
          DELETE FROM gone_alarms;
          DELETE FROM pending_tells;
-         DELETE FROM meta WHERE key <> 'format';",
+         DELETE FROM meta WHERE key <> 'format' AND key NOT LIKE 'history/%' AND key NOT LIKE 'sequence/%';",
     )?;
     tx.commit()?;
     Ok(())
 }
 
-/// 测试结果不含目录、送话状态、可执行命令或日志。
+/// 测试事实中的命令只用于查阅，日志另取。
 #[derive(Serialize, Deserialize)]
-struct Conclusion {
+pub(crate) struct Conclusion {
     format: u32,
+    sequence: u64,
     commit: String,
     definition: String,
     environment: String,
+    settings: detail::Settings,
+    items: Vec<Item>,
+    pub(crate) attempts: Vec<crate::records::Attempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<Conclusion>,
+    checksum: String,
     // 未结算的轮次也覆盖旧结果，同一个主干重测超时时不能继续报绿。
     settled: bool,
     problems: Vec<Problem>,
@@ -158,6 +169,63 @@ struct Problem {
     files: Vec<String>,
 }
 
+pub(crate) fn begin(repo: &Repo, db: &StateDb, config: &Config, main: &str) -> Result<u64> {
+    // A killed re-test must not leave an earlier green result authoritative.
+    if config.runner.as_deref() == Some("self") && repo.read_ref(REF)?.is_some() {
+        let mut fact = Conclusion::new(config, main, detail::next(db)?);
+        fact.checksum = fact.digest()?;
+        db.set_meta(PENDING_FACT, &serde_json::to_string(&fact)?)?;
+        publish(repo, db)?;
+    }
+    let seq = detail::next(db)?;
+    let mut fact = Conclusion::new(config, main, seq);
+    for item in &mut fact.items {
+        item.state = "unfinished".into();
+    }
+    db.set_meta(detail::ACTIVE_ROUND, &serde_json::to_string(&fact)?)?;
+    Ok(seq)
+}
+
+pub(crate) fn finish_interrupted(repo: &Repo, db: &StateDb, config: &Config) -> Result<()> {
+    let Some(data) = db.get_meta(detail::ACTIVE_ROUND)? else {
+        return Ok(());
+    };
+    let mut fact: Conclusion = serde_json::from_str(&data)?;
+    fact.attempts = crate::records::local_attempts(repo, Some(&fact.commit))?
+        .into_iter()
+        .filter(|a| a.sequence == fact.sequence)
+        .collect();
+    for attempt in &mut fact.attempts {
+        if attempt.log_sha256.is_none() {
+            let path = repo
+                .state_dir
+                .join("attempts")
+                .join(&attempt.id)
+                .join("output.log");
+            let mut file = std::fs::File::open(path)?;
+            attempt.finish(&repo.state_dir, &mut file, "interrupted", None)?;
+        }
+    }
+    for item in &mut fact.items {
+        if let Some(attempt) = fact
+            .attempts
+            .iter()
+            .rev()
+            .find(|a| a.blocks.contains(&item.key) && a.phase == "testing")
+        {
+            item.state = attempt.state.clone();
+            item.complete = attempt.complete;
+            item.attempt = Some(attempt.id.clone());
+        }
+    }
+    let tx = db.immediate_tx()?;
+    let publish = config.runner.as_deref() == Some("self")
+        && fact.definition == evidence::config_def_for(config);
+    fact.save(&tx, publish)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// 结论和本轮数据一起提交。写引用失败时保留原来的结论，重试不必重跑测试。
 pub(crate) fn stage(
     tx: &rusqlite::Transaction<'_>,
@@ -166,7 +234,7 @@ pub(crate) fn stage(
     main: &str,
     round: &RoundPlan,
 ) -> Result<()> {
-    if config.runner.as_deref() != Some("self") {
+    if config.receives() {
         return Ok(());
     }
     let mut settled = config.is_active()
@@ -192,16 +260,12 @@ pub(crate) fn stage(
             files: b.failed_files,
         });
     }
-    let fact = Conclusion {
-        format: 1,
-        commit: main.into(),
-        definition: round.config_def.clone(),
-        environment: config.environment.clone(),
-        settled: settled && round.passed == problems.is_empty(),
-        problems,
-        gone: gone::snapshot(db, config)?,
-    };
-    crate::state::set_meta_tx(tx, PENDING_FACT, &serde_json::to_string(&fact)?)
+    let mut fact = Conclusion::new(config, main, round.sequence);
+    fact.settled = settled && round.passed == problems.is_empty();
+    fact.problems = problems;
+    fact.gone = gone::snapshot(db, config)?;
+    fact.fill(db, round)?;
+    fact.save(tx, config.runner.as_deref() == Some("self"))
 }
 
 pub(crate) fn publish(repo: &Repo, db: &StateDb) -> Result<()> {
@@ -310,14 +374,55 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     let Some(blob) = request["sources"][runner].as_str() else {
         return waiting(repo, &db, &main, "waiting");
     };
-    validate_id(blob)?;
-    let data = repo.checked(&["cat-file", "blob", blob])?;
-    let result: Conclusion = serde_json::from_slice(&data.stdout)?;
-    if result.format != 1 {
+    if validate_id(blob).is_err() {
+        return waiting(repo, &db, &main, "unverified");
+    }
+    let data = repo.run(&["cat-file", "blob", blob])?;
+    let Ok(raw) = serde_json::from_slice::<Value>(&data.stdout) else {
+        return waiting(repo, &db, &main, "unverified");
+    };
+    if data.code != 0
+        || raw["commit"]
+            .as_str()
+            .is_none_or(|c| validate_id(c).is_err())
+    {
+        return waiting(repo, &db, &main, "unverified");
+    }
+    if raw["format"] != detail::FORMAT {
+        waiting(repo, &db, &main, "unverified")?;
         return err("format", "不支持的测试事实格式");
     }
-    if result.commit != main {
+    let previous = db.get_meta("received_oid")?;
+    if raw["commit"] != main {
+        archive_other_main(repo, &db, runner, raw)?;
+        if db.get_meta("received_for")?.as_deref() == Some(&main) && previous.is_some() {
+            return Ok("other_main");
+        }
         return waiting(repo, &db, &main, "other_main");
+    }
+    let seq_key = format!("sequence/{runner}");
+    let seq = raw["sequence"].as_u64().unwrap_or_default();
+    let seen = db
+        .get_meta(&seq_key)?
+        .map(|s| serde_json::from_str::<(u64, String)>(&s))
+        .transpose()?;
+    if seq == 0 {
+        return waiting(repo, &db, &main, "unverified");
+    }
+    if seen
+        .as_ref()
+        .is_some_and(|(last, oid)| seq < *last || seq == *last && blob != oid)
+    {
+        return Ok("stale");
+    }
+    if seen.is_none_or(|(last, _)| seq > last) {
+        db.set_meta(&seq_key, &serde_json::to_string(&(seq, blob))?)?;
+    }
+    let Ok(mut result) = serde_json::from_value::<Conclusion>(raw) else {
+        return waiting(repo, &db, &main, "unverified");
+    };
+    if result.digest()? != result.checksum {
+        return waiting(repo, &db, &main, "unverified");
     }
     if result.environment != config.environment {
         return waiting(repo, &db, &main, "different_environment");
@@ -325,17 +430,33 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     if result.definition != evidence::config_def_for(config) {
         return waiting(repo, &db, &main, "different_suite");
     }
-    if !result.settled {
+    if !result.valid(config) {
         return waiting(repo, &db, &main, "unverified");
     }
-    let previous = db.get_meta("received_oid")?;
     if previous.as_deref() == Some(blob)
         && db.get_meta("received_status")?.as_deref() == Some("settled")
     {
         deliver::retry_held(repo, &db, config, &main)?;
         return Ok("unchanged");
     }
-    let plan = plan_result(repo, &db, config, result, blob)?;
+    let entries = match result.snapshots(runner) {
+        Ok(entries) => entries,
+        Err(e) if e.code == "format" => return waiting(repo, &db, &main, "unverified"),
+        Err(e) => return Err(e),
+    };
+    let snapshot = Snapshot { entries };
+    if !result.settled {
+        let tx = db.immediate_tx()?;
+        snapshot.store(&tx)?;
+        crate::state::set_meta_tx(&tx, "received_oid", blob)?;
+        crate::state::set_meta_tx(&tx, "received_status", "unverified")?;
+        crate::state::set_meta_tx(&tx, "received_for", &main)?;
+        tx.commit()?;
+        deliver::mark_checking(repo, db.list_blocks()?.iter());
+        return Ok("unverified");
+    }
+    let mut plan = plan_result(repo, &db, config, result, blob)?;
+    plan.received_snapshot = Some(snapshot);
     if repo.main_commit()?.as_ref() != Some(&main) {
         return Ok("other_main");
     }
@@ -345,13 +466,36 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     Ok("settled")
 }
 
+fn archive_other_main(repo: &Repo, db: &StateDb, runner: &str, raw: Value) -> Result<()> {
+    let Ok(mut fact) = serde_json::from_value::<Conclusion>(raw) else {
+        return Ok(());
+    };
+    if fact.sequence == 0
+        || fact.digest()? != fact.checksum
+        || repo.commit(&fact.commit)?.as_ref() != Some(&fact.commit)
+    {
+        return Ok(());
+    }
+    let entries = match fact.snapshots(runner) {
+        Ok(entries) => entries,
+        Err(e) if e.code == "format" => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let tx = db.immediate_tx()?;
+    Snapshot { entries }.store(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn waiting(repo: &Repo, db: &StateDb, main: &str, why: &'static str) -> Result<&'static str> {
     if db.get_meta("received_status")?.as_deref() != Some(why)
         || db.get_meta("received_for")?.as_deref() != Some(main)
     {
         deliver::mark_checking(repo, db.list_blocks()?.iter());
-        db.set_meta("received_status", why)?;
-        db.set_meta("received_for", main)?;
+        let tx = db.immediate_tx()?;
+        crate::state::set_meta_tx(&tx, "received_status", why)?;
+        crate::state::set_meta_tx(&tx, "received_for", main)?;
+        tx.commit()?;
     }
     Ok(why)
 }

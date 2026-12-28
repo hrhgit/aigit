@@ -1,0 +1,342 @@
+use super::{Conclusion, PENDING_FACT};
+use crate::bisect::EvalResult;
+use crate::config::{Config, TestUnit};
+use crate::engine::UnitSummary;
+use crate::records::{Attempt, valid_id};
+use crate::round_commit::RoundPlan;
+use crate::state::{StateDb, set_meta_tx};
+use crate::{Result, err, evidence, hash::sha256_hex};
+use aigit_plugin_kit::diagnostics::Check;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const FORMAT: u32 = 2;
+pub(crate) const ACTIVE_ROUND: &str = "active_round";
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Settings {
+    mode: String,
+    jobs: usize,
+    timeout_secs: u64,
+    read_set: bool,
+    auto_blocks: bool,
+    graph_check: bool,
+    global: Vec<String>,
+    ignore: Vec<String>,
+    env_names: Vec<String>,
+    plugin_version: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Item {
+    pub(super) key: String,
+    command: String,
+    paths: Vec<String>,
+    report: Vec<String>,
+    definition: String,
+    required: bool,
+    pub(super) state: String,
+    pub(super) complete: bool,
+    cached: bool,
+    pub(super) attempt: Option<String>,
+    first_bad: Option<String>,
+    confidence: String,
+    change: Option<String>,
+}
+
+impl Item {
+    fn new(config: &Config, unit: &TestUnit, required: bool) -> Self {
+        Self {
+            key: unit.key.clone(),
+            command: unit.cmd.clone(),
+            paths: unit.paths.clone(),
+            report: unit.report.clone(),
+            definition: evidence::unit_def(config, unit),
+            required,
+            state: "not_selected".into(),
+            complete: false,
+            cached: false,
+            attempt: None,
+            first_bad: None,
+            confidence: "unknown".into(),
+            change: None,
+        }
+    }
+
+    pub(crate) fn evaluated(config: &Config, unit: &TestUnit, eval: &EvalResult) -> Self {
+        let attempt = eval
+            .outcome
+            .attempt
+            .as_ref()
+            .expect("main commands record their attempt");
+        let mut item = Self::new(config, unit, false);
+        item.state = attempt.state.clone();
+        item.complete = attempt.complete;
+        item.cached = eval.cached;
+        item.attempt = Some(attempt.id.clone());
+        item
+    }
+
+    pub(crate) fn failure(&mut self, summary: &UnitSummary, checks: &[Check]) {
+        if !self.complete {
+            return;
+        }
+        self.state = summary.state.clone();
+        if let Some(commit) = &summary.culprit {
+            self.first_bad = Some(commit.clone());
+            self.confidence = if checks
+                .iter()
+                .any(|c| c.block == self.key && c.culprit.as_ref() == Some(commit))
+            {
+                "diagnostics"
+            } else {
+                "block_only"
+            }
+            .into();
+        }
+    }
+}
+
+pub(super) fn next(db: &StateDb) -> Result<u64> {
+    let seq = db
+        .get_meta("round_sequence")?
+        .unwrap_or_default()
+        .parse::<u64>()
+        .unwrap_or(0)
+        + 1;
+    db.set_meta("round_sequence", &seq.to_string())?;
+    Ok(seq)
+}
+
+pub(super) fn key(source: &str, commit: &str, seq: u64) -> String {
+    format!("history/{source}/{commit}/{seq:020}")
+}
+
+pub(crate) struct Snapshot {
+    pub(super) entries: Vec<(String, String)>,
+}
+
+impl Snapshot {
+    pub(crate) fn store(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        for (key, value) in &self.entries {
+            tx.execute(
+                "INSERT OR IGNORE INTO meta(key,value) VALUES(?1,?2)",
+                [key, value],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Conclusion {
+    pub(super) fn new(config: &Config, main: &str, sequence: u64) -> Self {
+        let required: BTreeSet<_> = config.required(false).into_iter().map(|u| u.key).collect();
+        let items = config
+            .units()
+            .iter()
+            .map(|u| Item::new(config, u, required.contains(&u.key)))
+            .collect();
+        Self {
+            format: FORMAT,
+            sequence,
+            commit: main.into(),
+            definition: evidence::config_def_for(config),
+            environment: config.environment.clone(),
+            settled: false,
+            problems: Vec::new(),
+            gone: Vec::new(),
+            items,
+            attempts: Vec::new(),
+            previous: Vec::new(),
+            checksum: String::new(),
+            settings: Settings {
+                mode: config.mode.as_str().into(),
+                jobs: config.jobs,
+                timeout_secs: config.timeout_secs,
+                read_set: config.read_set,
+                auto_blocks: config.auto_blocks,
+                graph_check: config.graph_check,
+                global: config.globals.clone(),
+                ignore: config.ignores.clone(),
+                env_names: config.env.iter().map(|(k, _)| k.clone()).collect(),
+                plugin_version: env!("CARGO_PKG_VERSION").into(),
+            },
+        }
+    }
+
+    pub(super) fn digest(&mut self) -> Result<String> {
+        let checksum = std::mem::take(&mut self.checksum);
+        let data = serde_json::to_vec(self)?;
+        self.checksum = checksum;
+        Ok(sha256_hex(&data))
+    }
+
+    pub(super) fn save(&mut self, tx: &rusqlite::Transaction<'_>, publish: bool) -> Result<()> {
+        self.checksum = self.digest()?;
+        let data = serde_json::to_string(self)?;
+        set_meta_tx(tx, &key("self", &self.commit, self.sequence), &data)?;
+        tx.execute("DELETE FROM meta WHERE key=?1", [ACTIVE_ROUND])?;
+        if publish {
+            // A peer can miss any number of updates to the same ref. Keep only
+            // individual rounds on disk, and include earlier rounds on the wire.
+            let start = key("self", &self.commit, 0);
+            let end = key("self", &self.commit, self.sequence);
+            let mut stmt =
+                tx.prepare("SELECT value FROM meta WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
+            let mut rows = stmt.query([start, end])?;
+            while let Some(row) = rows.next()? {
+                self.previous
+                    .push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+            }
+            self.checksum = self.digest()?;
+            set_meta_tx(tx, PENDING_FACT, &serde_json::to_string(self)?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshots(&mut self, runner: &str) -> Result<Vec<(String, String)>> {
+        let mut entries = Vec::new();
+        let mut last = 0;
+        for mut old in std::mem::take(&mut self.previous) {
+            if old.sequence <= last
+                || old.sequence >= self.sequence
+                || old.commit != self.commit
+                || !old.previous.is_empty()
+                || old.format != FORMAT
+                || old.digest()? != old.checksum
+            {
+                return err("format", "测试历史记录不完整或顺序错误");
+            }
+            last = old.sequence;
+            entries.push((key(runner, &old.commit, last), serde_json::to_string(&old)?));
+        }
+        self.checksum = self.digest()?;
+        entries.push((
+            key(runner, &self.commit, self.sequence),
+            serde_json::to_string(self)?,
+        ));
+        Ok(entries)
+    }
+
+    pub(super) fn fill(&mut self, db: &StateDb, round: &RoundPlan) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for a in &round.attempts {
+            if seen.insert(a.id.clone()) {
+                self.attempts.push((**a).clone());
+            }
+        }
+        let blocks: BTreeMap<_, _> = db
+            .list_blocks()?
+            .into_iter()
+            .map(|b| (b.block_key.clone(), b))
+            .collect();
+        for item in &mut self.items {
+            let key = format!("last_attempt/{}", item.key);
+            if let Some(current) = round.items.get(&item.key) {
+                let required = item.required;
+                *item = current.clone();
+                item.required = required;
+                if let Some(a) = self
+                    .attempts
+                    .iter()
+                    .find(|a| Some(&a.id) == item.attempt.as_ref())
+                {
+                    db.set_meta(&key, &serde_json::to_string(&(item.clone(), a))?)?;
+                }
+            } else if let Some(previous) = db.get_meta(&key)? {
+                let (previous, a): (Item, Attempt) = serde_json::from_str(&previous)?;
+                if previous.definition == item.definition
+                    && previous.complete
+                    && blocks.contains_key(&item.key)
+                    && !round.unverified.contains(&item.key)
+                {
+                    item.state = "carried".into();
+                    item.complete = true;
+                    item.attempt = previous.attempt;
+                    item.first_bad = previous.first_bad;
+                    item.confidence = previous.confidence;
+                    if seen.insert(a.id.clone()) {
+                        self.attempts.push(a);
+                    }
+                }
+            }
+            if let Some(block) = blocks.get(&item.key)
+                && item.first_bad == block.culprit_commit
+            {
+                item.change = block.culprit_change.clone();
+            }
+            if round.unverified.contains(&item.key) {
+                item.complete = false;
+            }
+            if item.required
+                && (!item.complete
+                    || self.problems.is_empty()
+                        && item.attempt.as_ref().is_some_and(|id| {
+                            self.attempts
+                                .iter()
+                                .any(|a| a.id == *id && a.tests_status == "incomplete")
+                        }))
+            {
+                self.settled = false;
+            }
+        }
+        if self
+            .attempts
+            .iter()
+            .any(|a| !a.complete && a.phase != "testing")
+        {
+            self.settled = false;
+        }
+        Ok(())
+    }
+
+    pub(super) fn valid(&self, config: &Config) -> bool {
+        let expected = Self::new(config, &self.commit, self.sequence);
+        if self.items.len() != expected.items.len() || self.settings.mode != expected.settings.mode
+        {
+            return false;
+        }
+        let attempts: BTreeMap<_, _> = self.attempts.iter().map(|a| (&a.id, a)).collect();
+        if attempts.len() != self.attempts.len()
+            || self.attempts.iter().any(|a| {
+                !valid_id(&a.id)
+                    || super::validate_id(&a.commit).is_err()
+                    || super::validate_id(&a.main).is_err()
+                    || a.command.is_empty()
+                    || a.system.os.is_empty()
+                    || a.system.arch.is_empty()
+                    || a.log_sha256
+                        .as_ref()
+                        .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    || a.log_bytes.is_none()
+            })
+        {
+            return false;
+        }
+        self.items
+            .iter()
+            .zip(expected.items)
+            .all(|(item, expected)| {
+                if item.key != expected.key
+                    || item.command != expected.command
+                    || item.definition != expected.definition
+                    || item.paths != expected.paths
+                    || item.report != expected.report
+                    || item.required != expected.required
+                {
+                    return false;
+                }
+                if self.settled && item.required && !item.complete {
+                    return false;
+                }
+                let Some(id) = &item.attempt else {
+                    return !item.complete;
+                };
+                attempts.get(id).is_some_and(|a| {
+                    (!item.complete || a.complete)
+                        && (item.cached || item.state == "carried" || a.commit == self.commit)
+                        && a.blocks.contains(&item.key)
+                })
+            })
+    }
+}

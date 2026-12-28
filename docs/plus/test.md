@@ -100,6 +100,8 @@
 | `aigit test install`（运行机选项见上文） | 经 `aigit plugin add test --on-event --status` 把 `test` 登记到 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
+| `aigit test history [提交] [--json]` | 查主干完整测试的逐轮记录，默认当前主干。见[共享记录与按需取日志](../multi/facts.md#查同一提交的每次测试) |
+| `aigit test log <尝试号> [--publish] [--json]` | 核对并给出原始输出路径。运行机可显式向多机远端发布这一份日志 |
 | `aigit test run [--all] [--fresh] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑；`--fresh` 这一次不用缓存的结果，`part` 下连同所有命名块一起重跑、`all`/`--all` 下重跑整套，跑出来的照样存进缓存，块通过时同时重建该块的 `read_sets`）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
 | `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时按配置分别唤起普通测试和快速编译，然后退出 |
 
@@ -154,7 +156,7 @@
 - **显式修复。** `aigit setup --repair` 按警报调用 `aigit test install --repair`。插件取得现有测试锁后复核当前使用的库，将不兼容的库及其配套文件移到同目录的 `incompatible/`，建立新库。正在运行测试时返回 `busy`。
 
 - **测试记录。** `state.db` 存分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`）、每次执行与缓存命中的耗时/CPU/结果历史（`run_history`，保留 90 天；Unix 记录子进程 user/sys CPU 毫秒数）和每块测出结论时的定义指纹（`unit_defs`）。`meta` 另记整套配置的指纹 `config_def`、上一轮没确认的失败 `unverified` 和上一次 `part` 轮次测的主干 `part_tested`。每轮状态改动、定义指纹、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，重启后会继续补写主干说明并发完待同步的通知或撤话。
-- **结果缓存。** 整套、`mode=all`、历史改写和自动分块退回全跑时用整树 OID。手动分块用 `paths` 与全局文件的模式、对象号和路径。自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配。临时报告解析失败不进缓存。缓存键还含跑测试的方式号、aigit-test 版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v5/<版本>`）和块的定义指纹。跑法或键结构改了，新程序不用旧结果。
+- **结果缓存。** 整套、`mode=all`、历史改写和自动分块退回全跑时用整树 OID。手动分块用 `paths` 与全局文件的模式、对象号和路径。自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配。临时报告解析失败不进缓存。缓存键还含跑测试的方式号、aigit-test 版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v6/<版本>`）和块的定义指纹。跑法或键结构改了，新程序不用旧结果。
 - 每个仓库的普通测试同一时间只运行一轮，使用 `test/worker.lock`。快速编译另用 `test/fast/worker.lock`；前台 `aigit test run` 抢到 `worker.lock` 后会重新加载 git 配置再执行（避免排队等待期间配置变化时沿用旧配置、误删新块或覆写失败），释锁后若持锁期间有新落地或配置变化也会按需唤醒后台进程；进程异常退出时操作系统立即释放锁，新进程拿到锁后先按 `running` 里的记录完成上次收尾，再使用共享测试目录。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 

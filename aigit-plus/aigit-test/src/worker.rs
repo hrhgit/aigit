@@ -163,6 +163,7 @@ fn untested_commit_readonly(repo: &Repo, retry: bool) -> Result<Option<String>> 
     let due = match StateDb::open_if_exists(&repo.state_dir)? {
         Some(db) => {
             db.get_meta(crate::shared::PENDING_FACT)?.is_some()
+                || db.get_meta(crate::shared::ACTIVE_ROUND)?.is_some()
                 || db.get_running()?.is_some()
                 || deliver::has_pending_tells(&db)?
                 || round_commit::has_pending_note(&db)?
@@ -202,6 +203,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         let tested = (|| -> Result<()> {
             if let Ok(db) = StateDb::open(&repo.state_dir) {
                 cleanup_stale_running(&db, repo)?;
+                crate::shared::finish_interrupted(repo, &db, &config)?;
                 crate::shared::publish(repo, &db)?;
                 round_commit::flush_pending_note(repo, &db)?;
                 if let Ok(config) = Config::load(repo) {
@@ -310,6 +312,7 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
     }
     let db = StateDb::open(&repo.state_dir)?;
     cleanup_stale_running(&db, repo)?;
+    crate::shared::finish_interrupted(repo, &db, &config)?;
     let res = engine::test_commit(repo, &db, &config, &main, opts);
     db.clear_finished()?;
     drop(db);

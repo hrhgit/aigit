@@ -9,10 +9,10 @@ use aigit_plugin_kit::fsutil::{self, FileLock};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use serde::{Serialize, Deserialize};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 const DB_FILE: &str = "state.db";
 #[derive(Serialize, Deserialize)]
@@ -367,7 +367,13 @@ impl StateDb {
         let read = |r: &rusqlite::Row<'_>| {
             let cases_raw: Option<String> = r.get(5)?;
             let cached: CachedRun = serde_json::from_str(cases_raw.as_deref().unwrap_or_default())
-                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e)))?;
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
             let outcome = RunOutcome {
                 attempt: cached.attempt.map(Arc::new),
                 diagnostics: cached.diagnostics,

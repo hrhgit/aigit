@@ -137,6 +137,7 @@ pub fn test_commit(
         ctx.fresh = true;
         ctx.clean = true;
     }
+    ctx.sequence = crate::shared::begin(repo, db, config, main_commit)?;
     if base.is_new_commit {
         deliver::mark_checking(repo, base.existing.values());
     }
@@ -146,10 +147,13 @@ pub fn test_commit(
             if base.is_new_commit {
                 deliver::release_checking_on_error(repo, db, config, base.existing.values());
             }
+            crate::shared::finish_interrupted(repo, db, config)?;
+            crate::shared::publish(repo, db)?;
             return Err(e);
         }
     };
     finalize_round(repo, config, &ev, &base, &units, &mut round);
+    round.sequence = ctx.sequence;
     round.attempts = std::mem::take(&mut ctx.attempts);
     round.config_def = ev.config_def();
     round.automatic_retry = opts.automatic_retry;
@@ -302,7 +306,7 @@ pub(crate) fn settle_eval(
         .cloned()
         .unwrap_or_else(|| BlockRecord::new_ok(unit.key.clone(), unit.name.clone()));
     let report_error = eval.outcome.report_error.clone();
-    let mut item = crate::shared::Item::evaluated(unit, &eval);
+    let mut item = crate::shared::Item::evaluated(ctx.config, unit, &eval);
     if is_recheck && eval.outcome.timed_out {
         // A recheck that timed out concludes nothing: the record stays as it
         // was, and the time-out is not kept, so the next round runs it again.

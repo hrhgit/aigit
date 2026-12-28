@@ -3,12 +3,12 @@
 
 use crate::junit::TestCase;
 use crate::records::{Attempt, Invocation};
-use std::sync::Arc;
 use crate::{Error, Result, owned, platform};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Keep at most this many lines from the tail of test command output.
@@ -117,6 +117,11 @@ pub fn execute_command(
             format!("测试收到中断信号 {signal}"),
         ));
     }
+    if env.invocation.is_some()
+        && matches!(&end, owned::End::Exited(status) if status.code().is_none())
+    {
+        return Err(Error::new("interrupted", "测试命令被信号终止"));
+    }
     let diagnostics =
         if env.diagnostics && matches!(&end, owned::End::Exited(status) if !status.success()) {
             output.rewind()?;
@@ -125,6 +130,13 @@ pub fn execute_command(
         } else {
             Vec::new()
         };
+    if let Some(record) = &mut attempt
+        && !diagnostics.is_empty()
+        && record.diagnostics.status == "complete"
+    {
+        record.diagnostics.comparable = Some(diagnostics.clone());
+        record.save(state_dir)?;
+    }
     let tail = read_tail(output);
     let owned::End::Exited(status) = end else {
         let note = format!("测试命令超时（超过 {} 秒），已终止子进程", env.timeout_secs);

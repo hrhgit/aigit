@@ -158,7 +158,7 @@ fn dead_worker_stale_child_group_is_cleaned_up_before_takeover() {
     let child_pid_file = lab.root.join("orphan.pid");
     let scratch_file = lab.root.join("orphan.tmp");
     let script = format!(
-        "if [ ! -f '{s}' ]; then echo \"$TMPDIR\" > '{t}'; sleep 60 & echo $! > '{p}'; touch '{s}'; wait; fi",
+        "if [ ! -f '{s}' ]; then echo partial; echo \"$TMPDIR\" > '{t}'; sleep 60 & echo $! > '{p}'; touch '{s}'; wait; fi",
         s = started.display(),
         t = scratch_file.display(),
         p = child_pid_file.display()
@@ -210,6 +210,18 @@ fn dead_worker_stale_child_group_is_cleaned_up_before_takeover() {
     // Takeover by foreground run must terminate the stale child process group automatically.
     let r = lab.test_run(false);
     assert_eq!(r["passed"], true, "{r}");
+    let history = lab.test_cmd(&["history", "--json"]).json;
+    let interrupted = &history["rounds"][0];
+    assert_eq!(interrupted["settled"], false, "{history}");
+    assert_eq!(interrupted["items"][0]["state"], "interrupted");
+    let id = interrupted["attempts"][0]["id"].as_str().unwrap();
+    let log = lab.test_cmd(&["log", id, "--json"]).json;
+    assert_eq!(log["verified"], true);
+    assert_eq!(
+        fs::read(log["path"].as_str().unwrap()).unwrap(),
+        b"partial\n"
+    );
+    assert_eq!(history["rounds"][1]["items"][0]["state"], "pass");
     assert!(
         !scratch.exists(),
         "orphan command's scratch survived takeover"

@@ -56,6 +56,14 @@ enum Cmd {
     Uninstall,
     /// 查看测试状态、待测落地、已知失败和警报
     Status,
+    /// 查指定提交的完整测试记录，默认当前主干
+    History { commit: Option<String> },
+    /// 查看一次执行的原始输出，或在运行机显式发布该份日志
+    Log {
+        attempt: String,
+        #[arg(long)]
+        publish: bool,
+    },
     /// 按本工作目录的修改运行受影响的测试块，无法缩小时说明原因
     Local {
         /// 只列出改动路径和将运行的命令
@@ -131,6 +139,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
 
     // What to say: as JSON, as text, and the exit code.
     let (said, text, code) = match &cli.cmd {
+        Cmd::History { commit } => {
+            let data = aigit_test::records::history(&discover()?, commit.as_deref())?;
+            (data.to_string(), serde_json::to_string_pretty(&data)?, 0)
+        }
+        Cmd::Log { attempt, publish } => {
+            let data = aigit_test::records::log(&discover()?, attempt, *publish)?;
+            (
+                data.to_string(),
+                data["path"].as_str().unwrap_or_default().to_owned(),
+                0,
+            )
+        }
         Cmd::Local { plan } => {
             let report = aigit_test::local::run(&start, *plan, cli.global.json)?;
             (

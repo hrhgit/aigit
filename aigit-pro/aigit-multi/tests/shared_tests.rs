@@ -48,6 +48,18 @@ fn notes(m: &Machine) -> Vec<Value> {
     agent_notes(m, "aigit-test:")
 }
 
+fn receive(client: &Machine, ci: &Machine, blob: &str) -> Value {
+    let request = json!({"protocol":1,"op":"receive","main":client.main_commit(),"sources":{ci.machine_id():blob}});
+    let out = client.inner.aigit_plain(
+        client.repo(),
+        &["test", "multi-facts", "--json"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        Some(request.to_string().as_bytes()),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    out.json["result"].clone()
+}
+
 fn agent_notes(m: &Machine, key: &str) -> Vec<Value> {
     let status = call(m, &["agent", "status"], 0);
     status["dirs"]
@@ -103,6 +115,162 @@ fn install(c: &Cluster) {
 }
 
 #[test]
+fn same_commit_retests_keep_both_logs_and_reject_late_or_incomplete_facts() {
+    let c = Cluster::new("shared-records", &["ci", "client"]);
+    let (ci, client) = (&c.machines[0], &c.machines[1]);
+    install(&c);
+    let marker = c.root.join("marker");
+    for m in [ci, client] {
+        m.config(
+            "aigit-test.cmd",
+            &format!(
+                "if test -e '{}'; then echo second; exit 1; fi; echo first",
+                marker.display()
+            ),
+        );
+    }
+    call(ci, &["test", "run"], 0);
+    ci.run_once_ok();
+    let old = c.remote_manifest_json(&ci.machine_id())["facts"]["test"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(marker, "").unwrap();
+    call(ci, &["test", "run", "--fresh"], 1);
+    ci.run_once_ok();
+    client.run_once_ok();
+    client.inner.git(client.repo(), &["fetch", "origin", &old]);
+    let main = client.main_commit();
+    let data = call(client, &["test", "history", &main], 0);
+    let rounds = data["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 2, "{data}");
+    assert_eq!(rounds[0]["items"][0]["state"], "pass");
+    assert_eq!(rounds[1]["items"][0]["state"], "failing");
+    assert_ne!(
+        rounds[0]["items"][0]["attempt"],
+        rounds[1]["items"][0]["attempt"]
+    );
+    assert_eq!(
+        rounds[0]["attempts"][0]["system"]["os"],
+        std::env::consts::OS
+    );
+    assert_eq!(
+        rounds[0]["attempts"][0]["system"]["arch"],
+        std::env::consts::ARCH
+    );
+    assert!(rounds[0]["attempts"][0]["system"]["target"].is_null());
+    assert!(!c.remote_refs().keys().any(|r| r.contains("test-logs")));
+    for (round, bytes) in rounds.iter().zip([b"first\n".as_slice(), b"second\n"]) {
+        let id = round["attempts"][0]["id"].as_str().unwrap();
+        call(client, &["test", "log", id], 1);
+        call(ci, &["test", "log", id, "--publish"], 0);
+        let log = call(client, &["test", "log", id], 0);
+        assert_eq!(log["verified"], true);
+        assert_eq!(std::fs::read(log["path"].as_str().unwrap()).unwrap(), bytes);
+    }
+    assert_eq!(receive(client, ci, &old), "stale");
+    assert_eq!(call(client, &["test", "run"], 1)["passed"], false);
+    let mut missing = rounds[1].clone();
+    missing["sequence"] = json!(missing["sequence"].as_u64().unwrap() + 1);
+    missing["attempts"] = json!([]);
+    let path = client.repo().join("missing.json");
+    std::fs::write(&path, missing.to_string()).unwrap();
+    let oid = client
+        .inner
+        .git(client.repo(), &["hash-object", "-w", "missing.json"]);
+    assert_eq!(receive(client, ci, oid.trim()), "unverified");
+    let newest = c.remote_manifest_json(&ci.machine_id());
+    assert_eq!(
+        receive(client, ci, newest["facts"]["test"].as_str().unwrap()),
+        "stale"
+    );
+    assert_eq!(
+        call(client, &["test", "run"], 2)["shared"]["state"],
+        "unverified"
+    );
+    for m in [ci, client] {
+        m.config("aigit-test.cmd", "true");
+        m.config("aigit-test.report", "missing.xml");
+    }
+    call(ci, &["test", "run", "--fresh"], 0);
+    ci.run_once_ok();
+    client.run_once_ok();
+    let data = call(client, &["test", "history"], 0);
+    let latest = data["rounds"].as_array().unwrap().last().unwrap();
+    assert_eq!(latest["attempts"][0]["tests_status"], "incomplete");
+    assert_eq!(latest["settled"], false);
+    assert_eq!(
+        call(client, &["test", "run"], 2)["shared"]["state"],
+        "unverified"
+    );
+    c.stop_and_assert_clean();
+}
+
+#[test]
+fn cargo_diagnostics_and_the_confirmed_break_follow_the_commit() {
+    let c = Cluster::new("shared-cargo", &["ci", "client"]);
+    let (ci, client) = (&c.machines[0], &c.machines[1]);
+    install(&c);
+    for m in [ci, client] {
+        m.config("aigit-test.cmd", "cargo test");
+        m.config("aigit-test.env", "CARGO_NET_OFFLINE=true");
+    }
+    let w = ci.connect("cargo");
+    ci.write(
+        &w,
+        "Cargo.toml",
+        "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    );
+    ci.write(
+        &w,
+        "src/lib.rs",
+        "pub fn one() -> u32 { 1 }\npub fn two() -> u32 { 2 }\n",
+    );
+    ci.land(&w);
+    call(ci, &["test", "run"], 0);
+    ci.run_once_ok();
+    client.run_once_ok();
+    call(client, &["test", "run"], 0);
+
+    ci.write(
+        &w,
+        "src/lib.rs",
+        "pub fn one() -> u32 { false }\npub fn two() -> u32 { false }\n",
+    );
+    ci.land(&w);
+    let main = ci.main_commit();
+    call(ci, &["test", "run"], 1);
+    ci.run_once_ok();
+    client.run_once_ok();
+    call(client, &["test", "run"], 1);
+    let data = call(client, &["test", "history", &main], 0);
+    let round = data["rounds"].as_array().unwrap().last().unwrap();
+    let item = &round["items"][0];
+    assert_eq!(item["first_bad"], main, "{item}");
+    assert_eq!(item["confidence"], "diagnostics");
+    assert!(item["change"].is_string());
+    let attempt = round["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == item["attempt"])
+        .unwrap();
+    assert_eq!(attempt["diagnostics"]["status"], "complete");
+    assert!(attempt["diagnostics"]["comparable"].is_array());
+    assert!(attempt["system"]["rustc"].is_string());
+    for line in [1, 2] {
+        let errors = attempt["diagnostics"]["errors"].as_array().unwrap();
+        assert!(
+            errors.iter().any(|e| e["code"] == "E0308"
+                && e["spans"][0]["path"] == "src/lib.rs"
+                && e["spans"][0]["line"] == line),
+            "{errors:?}"
+        );
+    }
+    c.stop_and_assert_clean();
+}
+
+#[test]
 fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo() {
     let c = Cluster::new("shared-tests", &["ci", "author", "observer"]);
     let (ci, author, observer) = (&c.machines[0], &c.machines[1], &c.machines[2]);
@@ -119,7 +287,10 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     let first = call(author, &["test", "status"], 0);
     let record = call(author, &["test", "history", &author.main_commit()], 0);
     assert_eq!(record["rounds"][0]["items"][0]["state"], "pass", "{record}");
-    assert_eq!(record["rounds"][0]["attempts"][0]["command"], "test ! -f broken.txt");
+    assert_eq!(
+        record["rounds"][0]["attempts"][0]["command"],
+        "test ! -f broken.txt"
+    );
     assert_eq!(first["last_passed"], author.main_commit(), "{first}");
     assert_eq!(first["shared"]["state"], "settled");
     assert!(!author.data_dir().join("test/work").exists());
@@ -361,7 +532,24 @@ fn a_different_runner_and_an_old_manifest_cannot_confirm_a_new_main() {
     assert_eq!(call(client, &["test", "run"], 2)["skipped"], true);
     call(ci, &["test", "run"], 0);
     ci.run_once_ok();
+    let prior = ci.main_commit();
+    let manifest = c.remote_manifest_json(&ci.machine_id());
+    let late = manifest["facts"]["test"].as_str().unwrap();
+    client.inner.git(client.repo(), &["fetch", "origin", late]);
+    ci.write(&work, "other.txt", "newer\n");
+    ci.land(&work);
+    call(ci, &["test", "run"], 0);
+    ci.run_once_ok();
     client.run_once_ok();
+    assert_eq!(
+        call(client, &["test", "history", &prior], 0)["rounds"],
+        json!([])
+    );
+    assert_eq!(receive(client, ci, late), "other_main");
+    assert_eq!(
+        call(client, &["test", "history", &prior], 0)["rounds"][0]["commit"],
+        prior
+    );
     assert_eq!(call(client, &["test", "run"], 0)["passed"], true);
     c.set_remote_manifest_json(ci, &ci.machine_id(), &old);
     client.run_once_ok();
@@ -444,6 +632,23 @@ fn changing_the_runner_environment_reexecutes_and_timeouts_stay_unverified() {
     assert_eq!(latest["attempts"][0]["state"], "timeout", "{record}");
     assert_eq!(latest["items"][0]["complete"], false);
     assert!(call(client, &["test", "status"], 0)["last_passed"].is_null());
+    #[cfg(unix)]
+    {
+        for m in [ci, client] {
+            m.config("aigit-test.cmd", "echo partial; kill -TERM $$");
+        }
+        assert_eq!(
+            call(ci, &["test", "run", "--fresh"], 2)["error"],
+            "interrupted"
+        );
+        ci.run_once_ok();
+        client.run_once_ok();
+        let data = call(client, &["test", "history"], 0);
+        let latest = data["rounds"].as_array().unwrap().last().unwrap();
+        assert_eq!(latest["attempts"][0]["state"], "interrupted", "{data}");
+        assert_eq!(latest["items"][0]["complete"], false);
+        assert_eq!(data["shared"]["state"], "unverified");
+    }
     assert!(!client.data_dir().join("test/work").exists());
     c.stop_and_assert_clean();
 }

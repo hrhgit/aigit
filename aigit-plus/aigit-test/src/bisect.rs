@@ -40,6 +40,7 @@ pub struct EvalCtx<'a> {
     pub(crate) fast_environment: Option<String>,
     pub(crate) confirmed: Vec<aigit_plugin_kit::diagnostics::Check>,
     pub(crate) attempts: Vec<Arc<Attempt>>,
+    pub(crate) sequence: u64,
     root_trees: HashMap<String, String>,
     ls_trees: HashMap<String, Vec<TreeEntry>>,
     /// Snapshot of stored `read_sets` per block key, stable for the whole round.
@@ -91,6 +92,7 @@ impl<'a> EvalCtx<'a> {
             fast_environment: None,
             confirmed: Vec::new(),
             attempts: Vec::new(),
+            sequence: 0,
             root_trees: HashMap::new(),
             ls_trees: HashMap::new(),
             reads_cache: HashMap::new(),
@@ -251,6 +253,7 @@ impl<'a> EvalCtx<'a> {
     pub(crate) fn run_merged(
         &mut self,
         block_label: &str,
+        blocks: &[&str],
         cmd: &str,
         commit: &str,
     ) -> Result<RunOutcome> {
@@ -266,10 +269,11 @@ impl<'a> EvalCtx<'a> {
         self.repo.checkout_into(&self.config.dir, commit)?;
         let run_env = RunEnv {
             invocation: self.fast_environment.is_none().then_some(Invocation {
+                sequence: self.sequence,
                 main: &self.target_commit,
                 phase: "testing",
                 command: cmd,
-                block: block_label,
+                blocks,
             }),
             commit,
             block_name: block_label,
@@ -319,12 +323,14 @@ impl<'a> EvalCtx<'a> {
             } else {
                 &unit.cmd
             };
+        let blocks = [unit.key.as_str()];
         let run_env = RunEnv {
             invocation: (!fast).then_some(Invocation {
+                sequence: self.sequence,
                 main: &main,
                 phase,
                 command,
-                block: &unit.key,
+                blocks: &blocks,
             }),
             commit,
             block_name: &unit.name,

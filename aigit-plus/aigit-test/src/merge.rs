@@ -65,6 +65,7 @@ fn run_merge_group(
         let is_recheck = ev.rechecks.contains(&unit.key);
         let (key, hit) = ctx.cached_result(unit, &base.main, "testing", true, is_recheck)?;
         if let Some(outcome) = hit {
+            ctx.attempts.extend(outcome.attempt.iter().cloned());
             let eval = EvalResult {
                 outcome,
                 cached: true,
@@ -91,7 +92,11 @@ fn run_merge_group(
         names.push(unit.name.as_str());
     }
     let label = names.join(",");
-    let outcome = ctx.run_merged(&label, &cmd, &base.main)?;
+    let keys: Vec<_> = pending
+        .iter()
+        .map(|(unit, _, _)| unit.key.as_str())
+        .collect();
+    let outcome = ctx.run_merged(&label, &keys, &cmd, &base.main)?;
     if outcome.passed && !outcome.timed_out {
         for (unit, key, is_recheck) in pending {
             ctx.remember(&key, unit, &outcome)?;
