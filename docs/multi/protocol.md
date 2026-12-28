@@ -1,6 +1,6 @@
 # 多机插件接口 v1
 
-`aigit-multi` 负责向 Git 远端问、拉、推，维护现状单并推进主干。版本、通用事实与主干检查通过本机程序交接。接口只用命令和 JSON，Rust 实现可复用 `aigit-pro/aigit-multi-kit`。安装包从工作区选择可执行程序，新增提供方无须重编 `aigit-multi`。
+`aigit-multi` 负责向 Git 远端问、拉、推，维护现状单并推进主干。版本、通用事实、主干检查和本机推进前的准备通过本机程序交接。接口只用命令和 JSON，Rust 实现可复用 `aigit-pro/aigit-multi-kit`。安装包从工作区选择可执行程序，新增提供方无须重编 `aigit-multi`。
 
 ## 登记和调用
 
@@ -9,10 +9,11 @@
 | `aigit-multi.drafts` | `v1:<名字>`，默认 `v1:versions`，`off` 停用 | `offer` 和 `receive`，各一家 |
 | `aigit-multi.fact.<名字>` | `v1:publish`、`v1:receive` 或 `v1:both` | 发方写本机引用，收方处理 `receive`。多家可并存 |
 | `aigit-multi.check` | `v1:<名字>` 或 `off`，默认关闭 | `check`，一家汇总本机要求的全部检查 |
+| `aigit-multi.beforeAdvance.<名字>` | `v1` | `before-advance`，由本机插件登记，多家可并存 |
 
-这三项由仓库统一定，本机的登记只有 `aigit-multi.fact.test` 和 `aigit-multi.fact.settings`，见[统一设置](../plus/settings.md)。`fact.<名字>` 写 `off` 等于没登记。
+版本、事实和检查由仓库统一定。本机还登记 `aigit-multi.fact.test` 和 `aigit-multi.fact.settings`。`fact.<名字>` 写 `off` 等于没登记。[统一设置](../plus/settings.md)
 
-名字由小写字母、数字和连字符组成，首字符为字母或数字。按本机插件定位规则和安装目录找 `aigit-<名字>`。程序在仓库的公共 Git 目录里运行，命令为 `aigit-<名字> multi-facts --json`。可通过 `AIGIT_EXE` 调用本机中心。
+名字由小写字母、数字和连字符组成，首字符为字母或数字。按本机插件定位规则和安装目录找 `aigit-<名字>`。程序在仓库的公共 Git 目录里运行，可通过 `AIGIT_EXE` 调用本机中心。版本、事实和检查共用 `aigit-<名字> multi-facts --json`，推进前的命令见本页末节。
 
 每次调用从标准输入读一个 JSON 对象，标准输出写一个对象。成功须退出 0，回显 `protocol: 1` 和相同的 `op`。失败带 `ok: false`、`error` 和 `message`。未知协议、缺程序或答复不匹配会报错。`message`、`detail` 只给人看。
 
@@ -70,3 +71,13 @@
 - `published: true` 时接受 `pending`、`failed` 或 `passed`。答复必须对应同一个 `commit`。等待和失败仅拦主干，版本和现状单继续同步。
 - 候选合并的父提交和树一致时沿用已有提交号。别人先推进了主干，下一轮按新父提交重算、重新检查。
 - 这里的检查对象是要进入共有主干的实际提交。内核落地前临时构造的候选由本机检查。自建远端的接收钩子另有 [服务端接口](server.md)。
+
+## 本机主干推进前
+
+拉到对象后，在本机快进或采用已推成的分叉合并提交前，按登记逐个运行 `aigit-<名字> before-advance --json`。标准输入传一个 JSON 对象。
+
+```json
+{"version":1,"from":"本轮看到的本机主干完整提交号","to":"将交给本机中心的完整提交号"}
+```
+
+程序完成本机处理后退出 0，标准输出写 `{"ok":true}`。每家限时 10 秒。同步轮可能再次交接同一段提交历史，处理应当可重跑。任一家头两轮未确认时先等下一轮，版本与现状单照常同步。连续三轮未确认的插件允许跳过，主干推进后在 `aigit multi status` 报 `before_advance` 警报。后续确认成功或撤掉登记后清除该警报。

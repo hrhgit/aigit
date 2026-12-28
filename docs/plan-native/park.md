@@ -79,7 +79,9 @@ Aigit-Parked: <停下的主干提交>      每次落地一行
 
 ## 后面几张卡接着加的
 
-**跨机器（`8b8f639b`）。** 只有 `aigit-test.runner` 是本机的机器决定停。`aigit-multi` 声明一个接口：更新本机主干前，对登记了 `aigit-multi.beforeAdvance.<名字>=v1` 的插件运行 `aigit-<名字> before-advance --json`，标准输入 `{"version":1,"from":"…","to":"…"}`。`aigit-park` 看到新来的停，先占住本机的有关目录再回答 `{"ok":true}`。没答或超过 10 秒，这次先不更新，下一轮再问，连续三轮不行就照常更新并报警。停下的落地里 `Aigit-Machine` 是本机的，由本机负责放回。
+**跨机器（`8b8f639b`）。** 只有 `aigit-test.runner` 是本机的机器决定停。`aigit-park` 的接收方扫描新进主干的 `Aigit-Park` 和 `Aigit-Parked` 尾注，占住本机的有关目录后再确认推进。停下的落地里 `Aigit-Machine` 是本机的，由本机负责放回。[本机主干推进前的插件接口](../multi/protocol.md#本机主干推进前)
+
+2026-12-28 实现了 `aigit-multi` 的推进前接口。两个真实中心用测试插件验证了在线快进和离线重连后的合并，占位都先于本机主干推进。测试里由甲机造停下提交，乙机从作者记下的修复版本造放回提交。实际的 `aigit-park` 自动停放仍卡在第 5 步的候选约束。[双中心测试](../../aigit-pro/aigit-multi/tests/before_advance.rs)
 
 **自动安排人修（`f83a098f`）。** 用 `aigit agent turns` 看作者这一轮，还在跑就等。结束了就让待办叫醒它。作者的会话接不上，或它又做完两轮仍没修好，就用 `aigit card new --to` 派一个，`--follows` 作者的卡，`--minutes 10`。默认派给作者那家宿主（看 `Aigit-Agent`），用它的默认模型。`aigit-park.fixer` 可以改，写成 `codex gpt-6.2-sol max`。认不出宿主就只报警。同一个编号只派一次。偶发失败（`state="flaky"`）不停文件，按条目的键派一张，派之前同一版本重跑那一条 5 次，都过就先不派。
 
