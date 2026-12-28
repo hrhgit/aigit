@@ -10,6 +10,7 @@ struct Case {
     machines: Vec<Value>,
     turns: Option<Value>,
     reported: Option<Value>,
+    cards:Vec<Value>,
 }
 
 impl Case {
@@ -22,6 +23,7 @@ impl Case {
             machines: vec![],
             turns: Some(json!([])),
             reported: None,
+            cards:vec![],
         }
     }
 
@@ -37,6 +39,7 @@ impl Case {
             shared: None,
             turns: self.turns.clone(),
             reported: self.reported.clone(),
+            cards:self.cards.clone(),
             titles: json!([{"agent": "codex", "session": "s1", "title": "会话标题", "dir": "/w"}]),
             changes: &self.changes,
             commits: &Commits::default(),

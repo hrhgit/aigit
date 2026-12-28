@@ -11,6 +11,7 @@ pub struct Turn {
     pub dir: String,
     pub start: i64,
     pub end: Option<i64>,
+    pub last_seen: Option<i64>,
     pub state: String,
     pub text: Option<String>,
     pub reply: Option<String>,
@@ -19,6 +20,9 @@ pub struct Turn {
 impl Turn {
     pub fn identity(&self) -> String {
         format!("{}/{}", self.agent, self.session)
+    }
+    fn until(&self)->Option<i64>{
+        self.end.or_else(||(!self.open()).then_some(self.last_seen.unwrap_or(self.start)))
     }
     fn open(&self) -> bool {
         matches!(self.state.as_str(), "running" | "waiting")
@@ -62,6 +66,7 @@ impl History {
     pub fn collect(&self, git: &Git, dir: &Path, cards: &mut Cards) -> Result<()> {
         self.changes(git, dir, cards, None)?;
         for card in &mut cards.items {
+            if card.machine.is_some(){continue}
             if !card.auto {
                 card.turns = self
                     .turns
@@ -69,11 +74,15 @@ impl History {
                     .enumerate()
                     .filter(|(_, t)| {
                         card.owns(Some(&t.identity()), &t.dir)
-                            && t.end.is_none_or(|end| end >= card.start)
+                            && t.until().is_none_or(|end| end >= card.start)
                             && card.end.is_none_or(|end| t.start <= end)
                     })
                     .map(|(i, _)| i)
                     .collect();
+            }
+            for &i in &card.turns {
+                let t=&self.turns[i];
+                card.last=card.last.max(t.last_seen.unwrap_or(t.start)).max(t.end.unwrap_or(t.start));
             }
         }
         Ok(())
@@ -130,6 +139,7 @@ impl History {
                     continue;
                 }
                 let card = &mut cards.items[index];
+                card.last=card.last.max(at);
                 let mut landed = false;
                 for landing in change
                     .landings
@@ -155,6 +165,7 @@ impl History {
         for card in &mut cards.items {
             card.actual.sort();
             card.actual.dedup();
+            if card.machine.is_none(){card.actual_total=card.actual.len()}
         }
         Ok(())
     }
@@ -170,7 +181,7 @@ impl History {
     ) -> Option<usize> {
         let (i, t) = self.turns.iter().enumerate().rev().find(|(_, t)| {
             t.start <= at
-                && t.end.is_none_or(|end| at <= end)
+                && t.until().is_none_or(|end| at <= end)
                 && agent.map_or(t.dir == dir, |id| t.identity() == id)
         })?;
         Some(*auto.entry(i).or_insert_with(|| {
@@ -194,7 +205,7 @@ impl History {
             card.turns.push(i);
             if !t.open() {
                 card.state = "done".into();
-                card.end = t.end;
+                card.end = t.until();
             }
             cards.items.push(card);
             cards.items.len() - 1
@@ -210,6 +221,9 @@ impl History {
             .collect::<Vec<_>>();
         let reply = turns.iter().rev().find_map(|t| t.reply.as_ref());
         value["auto"] = json!(card.auto);
+        value["last"] = json!(card.last);
+        value["machine"] = json!(card.machine);
+        value["actual_total"] = json!(card.actual_total);
         value["actual"] = json!(card.actual);
         value["pending"] = json!(card.pending);
         value["landed"] = json!(card.landed);
@@ -220,7 +234,8 @@ impl History {
                 .collect::<Vec<_>>()
         );
         value["reply"] = json!(reply);
-        value["turns_available"] = json!(self.available);
+        value["turns_available"] = json!(self.available && card.machine.is_none());
+        if card.from_reply{value["result_from"]=json!("reply");}
         if card.result.is_none() && reply.is_some() {
             value["result"] = json!(reply);
             value["result_from"] = json!("reply");

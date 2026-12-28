@@ -21,6 +21,7 @@ pub struct Input<'a> {
     /// 本机请求，没有记录时为 None。
     pub turns: Option<Value>,
     pub titles: Value,
+    pub cards: Vec<Value>,
     /// 各台机器上报的请求和会话名单。
     pub reported: Option<Value>,
     pub machines: &'a [Value],

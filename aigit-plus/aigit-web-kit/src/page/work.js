@@ -33,19 +33,21 @@ function load(data) {
       q.on = q.state === "running" || q.state === "waiting";
       // 没看到结束的，画到最后一次看到它动为止。别的机器很久没同步，就只知道到最后一次同步。
       q.stop = q.state === "running" ? (NOW - s.m.seen < STALE ? NOW : s.m.seen) : q.end ?? Math.max(q.last_seen || q.start, q.start);
+      q.card = s.cards.findLast((c) => c.start <= q.stop && (c.end == null || c.end >= q.start));
       q.open = s.changes.filter((c) => c.open && c.turn === q.start);
       nodes[q.id] = { kind: "turn", q };
     });
     s.changes.forEach((c) => { c.id = `${s.key}/c/${c.change}`; c.s = s; nodes[c.id] = { kind: "change", c }; });
     s.loose = s.changes.filter((c) => c.turn == null || c.landings.length).sort((a, b) => a.start - b.start);
-    s.name = line(s.title)[0] || line(s.turns.find((q) => q.text)?.text)[0] || (s.session ? "没有标题" : "来源未知");
+    s.name = line(s.cards.at(-1)?.goal)[0] || line(s.title)[0] || line(s.turns.find((q) => q.text)?.text)[0] || (s.session ? "没有标题" : "来源未知");
     s.first = Math.min(...s.turns.map((q) => q.start), ...s.changes.map((c) => c.start));
     s.last = Math.max(0, ...s.turns.map((q) => q.stop), ...s.changes.map((c) => c.end));
   });
   Object.values(nodes).forEach((n) => {
     if (n.kind === "machine") return;
     const { q, c } = n, own = q || c;
-    n.words = [q?.text, q?.reply, c?.title, own.s.name, own.s.dir, ...(c?.conflict || []), ...own.landings.flatMap((l) => [l.subject, ...(l.files || [])])].join("\n").toLowerCase();
+    const cards = q ? [q.card].filter(Boolean) : own.s.cards.filter((card) => card.start <= c.end && (card.end == null || card.end >= c.start));
+    n.words = [...cards.flatMap((card) => [card.goal, card.result, ...card.files, ...card.actual]), q?.text, q?.reply, c?.title, own.s.name, own.s.dir, ...(c?.conflict || []), ...own.landings.flatMap((l) => [l.subject, ...(l.files || [])])].join("\n").toLowerCase();
   });
   if (!nodes[sel]) sel = S.flatMap((s) => s.turns).sort((a, b) => b.on - a.on || b.start - a.start)[0]?.id || S.flatMap((s) => s.changes).sort((a, b) => b.end - a.end)[0]?.id || M[0]?.key;
 }
@@ -82,7 +84,7 @@ const label = (s) => {
   const [st, c] = sessionState(s);
   return `<div class="lab"><span class="who${s.turns.some(doing) ? " live" : ""}" title="${esc(host(s.agent))}">${icon(HOSTS[s.agent] || HOSTS[""])}</span><b title="${esc(s.name)}">${esc(s.name)}</b><span class="${c || "soft"}">${st}</span></div>`;
 };
-const said = (q) => line(q.text).join(" ");
+const said = (q) => line(q.text || q.card?.goal).join(" ");
 
 function block(id, a, b, cls, text, row) {
   const hit = find && nodes[id].words.includes(find) ? " hit" : "";
@@ -228,15 +230,30 @@ const landed = (ls, title) => ls.length ? h3("落地", ls.length) + `<div class=
 const PILL = { running: ["进行中", "run"], waiting: ["后台还在跑", "run"], done: ["已停下", ""], failed: ["中断", "you"], lost: ["没看到结束", ""] };
 const period = (a, b) => when(a) + (hm(a) === hm(b) ? "" : " – " + (new Date(a * 1000).getDate() === new Date(b * 1000).getDate() ? hm(b) : when(b)));
 
+function cardDetail(card) {
+  const state = { open: "进行中", done: "完成", dropped: "已放弃", replaced: "已换卡" }[card.state];
+  const paths = (items, actual) => items.map((file) => {
+    const extra = actual && !card.files.some((f) => f === file || f.endsWith("/") && file.startsWith(f));
+    return `<div class="files"><button type="button" data-find="${esc(file)}">${esc(file)}${extra ? "（额外）" : ""}</button></div>`;
+  }).join("");
+  let h = h3("任务卡") + `<div class="stop"><b>${esc(card.goal)}</b><div class="meta">${esc(state)}</div>`;
+  for (const [name, value] of [["怎样算做完", card.done_when], ["结果", card.result], ["走不通的路", card.lessons.join("\n")]]) {
+    if (value) h += `<p class="text">${name}　${esc(value)}</p>`;
+  }
+  if (card.files.length) h += h3("预计文件") + paths(card.files, false);
+  if (card.actual.length) h += h3("实际文件", card.actual_total) + paths(card.actual, true);
+  return h + "</div>";
+}
 function turnDetail(q) {
   const s = q.s, f = s.m.local ? full.get(q.id) : null, t = f || q, [word, c] = PILL[q.state], i = s.turns.indexOf(q), text = (t.text || "").trim();
-  const head = plain(text).split("\n").find((l) => l.trim())?.trim() || s.name, rest = text.split("\n").slice(text.split("\n").findIndex((l) => l.trim()) + 1).join("\n").trim();
+  const head = plain(text).split("\n").find((l) => l.trim())?.trim() || q.card?.goal || s.name, rest = text.split("\n").slice(text.split("\n").findIndex((l) => l.trim()) + 1).join("\n").trim();
   const step = (d, n, name) => `<button type="button" data-id="${esc(n?.id)}" aria-label="${name}"${n ? "" : " disabled"}>${icon(d)}</button>`;
   let h = `<div class="bar"><span class="pill ${c}">${word}</span><span>${q.state === "lost" ? "" : span(q.stop - q.start)}</span><span class="step">${s.turns.length > 1 ? step("M10 3 5 8l5 5", s.turns[i - 1], "上一次请求") + `${i + 1} / ${s.turns.length}` + step(CHEV, q.next, "下一次请求") : ""}</span></div>`;
   h += `<h2>${esc(head)}</h2><p class="sub">${[head !== s.name && esc(s.name), M.length > 1 && esc(s.m.name), q.state === "running" ? when(q.start) + " 开始" : period(q.start, q.stop)].filter(Boolean).join(" · ")}</p>`;
   if (!q.text) h += `<p class="sub">${s.m.local ? "没有收到原话。" : "原话留在那台机器上。"}</p>`;
   if (rest) h += `<div class="say">${long("t/" + q.id, rest, f?.text_cut)}</div>`;
   if (q.reply) h += h3("回复") + long("r/" + q.id, t.reply, f?.reply_cut);
+  if (q.card) h += cardDetail(q.card);
   h += landed(q.landings);
   if (q.open.length) h += h3("还没落地", q.open.length) + `<div class="stops">${q.open.map((c) => `<div class="stop ${c.conflict ? "bad" : "own"}"><button type="button" data-id="${esc(c.id)}">${esc(c.title || "没有标题")}</button><div class="meta">${changeWord(c)}</div></div>`).join("")}</div>`;
   return h + (s.dir ? `<p class="foot">${esc(s.dir)}</p>` : "");

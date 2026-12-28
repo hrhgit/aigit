@@ -90,6 +90,7 @@ impl Site {
             errors: machines.errors,
             local_machine: None,
             turns: None,
+            cards: machines.cards,
             titles: Value::Null,
             reported: Some(Value::Array(machines.reported)),
             machines: &machines.rows,

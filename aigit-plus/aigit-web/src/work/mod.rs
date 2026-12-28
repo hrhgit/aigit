@@ -50,13 +50,16 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
         }
     };
     let has_agent = matches!(raw.plugins.get("agent"), Some(PluginState::Ok(_)));
-    let has_message = PluginLocator::load(&source.git).find("message").is_some();
+    let locator=PluginLocator::load(&source.git);
+    let has_message = locator.find("message").is_some();
+    let has_card=locator.find("card").is_some();
     let old_titles = cache.titles.take();
     let since_arg = since.to_string();
     let ask = |args: &[&str]| aigit_json(&source.cwd, args, source.timeout);
-    let (turns, reported, titles, read) = std::thread::scope(|s| {
+    let (turns, reported, cards, titles, read) = std::thread::scope(|s| {
         let turns = s.spawn(|| has_agent.then(|| ask(&["agent", "turns", "--since", &since_arg])));
         let reported = s.spawn(|| has_message.then(|| ask(&["message", "turns"])));
+        let cards=s.spawn(||has_card.then(||ask(&["card","ls","--all"])));
         let titles = s.spawn(|| match old_titles {
             Some((at, v)) if at.elapsed() < TITLES_TTL => Some((at, v)),
             old if has_agent => match ask(&["agent", "sessions"]) {
@@ -69,12 +72,14 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
         (
             turns.join().ok().flatten(),
             reported.join().ok().flatten(),
+            cards.join().ok().flatten(),
             titles.join().ok().flatten(),
             read,
         )
     });
     let turns = take("agent turns", turns);
     let reported = take("message turns", reported);
+    let cards=take("card ls",cards).and_then(|mut v|v["cards"].take().as_array().cloned()).unwrap_or_default();
     if let Err(e) = read {
         errors.push(json!({"what": "events", "message": e}));
     }
@@ -102,6 +107,7 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     errors.extend(state["errors"].as_array().into_iter().flatten().cloned());
     let input = Input {
         now,
+        cards,
         since,
         repo: &state["repo"],
         decisions: &state["decisions"],

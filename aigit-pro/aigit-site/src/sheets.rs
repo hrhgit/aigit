@@ -18,6 +18,7 @@ struct Sheet {
     manifest: Option<Manifest>,
     forgotten: bool,
     report: Value,
+    cards:Vec<Value>,
     errors: Vec<String>,
 }
 
@@ -26,6 +27,7 @@ pub struct Machines<'a> {
     pub forgotten: BTreeSet<String>,
     pub rows: Vec<Value>,
     pub reported: Vec<Value>,
+    pub cards:Vec<Value>,
     pub errors: Vec<Value>,
 }
 
@@ -43,13 +45,11 @@ impl Sheets {
         let fresh = manifest::read_commits_map(repo, &missing)?;
         let specs: Vec<_> = fresh
             .iter()
-            .filter_map(|(oid, parsed)| {
+            .flat_map(|(oid, parsed)| {
                 let Ok(ParsedManifest::Active(m)) = parsed else {
-                    return None;
+                    return vec![];
                 };
-                m.facts
-                    .contains_key("message")
-                    .then(|| format!("{oid}:fact-message"))
+                ["message","card"].into_iter().filter(|key|m.facts.contains_key(*key)).map(|key|format!("{oid}:fact-{key}")).collect::<Vec<_>>()
             })
             .collect();
         let mut facts = cat_file_batch(
@@ -63,6 +63,7 @@ impl Sheets {
         let mut rows = vec![];
         let mut errors = vec![];
         let mut reported = vec![];
+        let mut cards=vec![];
         let mut active = vec![];
         let mut forgotten = BTreeSet::new();
         for (id, oid) in machines {
@@ -77,6 +78,7 @@ impl Sheets {
                     row = json!({"machine":id,"name":m.name,"site":m.site,"written":m.written,"main":m.main});
                     active.push(m);
                     reported.push(sheet.report.clone());
+                    cards.extend(sheet.cards.iter().cloned());
                 } else {
                     errors.push(error(id, "现状单机器号与引用不一致"));
                 }
@@ -89,6 +91,7 @@ impl Sheets {
             forgotten,
             rows,
             reported,
+            cards,
             errors,
         })
     }
@@ -107,6 +110,7 @@ impl Sheet {
             manifest: None,
             forgotten: false,
             report: Value::Null,
+            cards:vec![],
             errors: vec![],
         };
         match parsed {
@@ -120,6 +124,13 @@ impl Sheet {
                     match facts.next().flatten() {
                         Some(bytes) => sheet.read_message(&m.machine, &bytes),
                         None => sheet.errors.push("缺少 fact-message".into()),
+                    }
+                }
+                if m.facts.contains_key("card"){
+                    let data=facts.next().flatten().and_then(|bytes|serde_json::from_slice::<Value>(&bytes).ok());
+                    match data.and_then(|mut v| (v["format"]==1).then(||v["cards"].take())).and_then(|v|v.as_array().cloned()){
+                        Some(rows)=>sheet.cards=rows.into_iter().map(|mut card|{if card.is_object(){card["machine"]=json!(m.machine)}card}).collect(),
+                        None=>sheet.errors.push("读不懂 fact-card".into())
                     }
                 }
                 sheet.manifest = Some(m);

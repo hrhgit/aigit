@@ -15,6 +15,7 @@ struct Lane {
     title: Value,
     turns: Vec<Value>,
     changes: Vec<Value>,
+    cards:Vec<Value>,
 }
 
 type Lanes = BTreeMap<(String, String), Lane>;
@@ -50,13 +51,14 @@ pub fn build(input: &Input) -> Value {
         add_change(&mut lanes, input, local, id, c);
     }
     name_lanes(&mut lanes, input, local);
+    add_cards(&mut lanes,input,local);
     let sessions: Vec<_> = lanes
         .into_iter()
         .map(|((machine, agent), lane)| {
             let (host, session) = agent.split_once('/').unwrap_or((&agent, ""));
             json!({
                 "machine": machine, "agent": host, "session": session, "dir": lane.dir,
-                "title": lane.title, "turns": lane.turns, "changes": lane.changes,
+                "title": lane.title, "turns": lane.turns, "changes": lane.changes, "cards": lane.cards,
             })
         })
         .collect();
@@ -70,6 +72,32 @@ pub fn build(input: &Input) -> Value {
         "decisions": input.decisions,
         "errors": input.errors,
     })
+}
+
+fn add_cards(lanes:&mut Lanes,input:&Input,local:&str){
+    for card in &input.cards{
+        if card["auto"]!=false || !card["start"].is_i64(){continue}
+        let machine=card["machine"].as_str().unwrap_or(local);
+        let key=(machine.to_owned(),text(&card["agent"]).to_owned());
+        let lane=if !key.1.is_empty() && lanes.contains_key(&key){
+            lanes.get_mut(&key)
+        }else{
+            let mut matches=lanes.iter_mut().filter(|((id,agent),lane)|id==machine && !agent.is_empty() && lane.dir.is_string() && lane.dir==card["dir"]);
+            let first=matches.next();
+            if matches.next().is_some(){continue}
+            first.map(|(_,lane)|lane)
+        };
+        if let Some(lane)=lane{
+            let mut row=card.clone();
+            if let Some(fields)=row.as_object_mut(){
+                for key in ["machine","requests","reply","turns_available"]{fields.remove(key);}
+            }
+            lane.cards.push(row);
+        }
+    }
+    for lane in lanes.values_mut(){
+        lane.cards.sort_by_key(|card|card["start"].as_i64());
+    }
 }
 
 fn list(v: &Option<Value>) -> impl Iterator<Item = &Value> {
