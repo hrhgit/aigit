@@ -4,7 +4,7 @@ use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, short_id};
 use aigit_plugin_kit::git::{drop_cleared, parse_bool};
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::settings::{Kind, Scope, Setting};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// 默认没有通知时隔几秒问一次远端。
@@ -35,6 +35,7 @@ pub struct Config {
     /// 具备 offer 和 receive 两种能力的版本提供方。off 时仍可收发其余事实。
     pub drafts: Option<String>,
     pub check: Option<String>,
+    pub before_advance: BTreeSet<String>,
     pub notify: bool,
     pub wait_command: Option<String>,
     pub paused: bool,
@@ -61,6 +62,7 @@ impl Default for Config {
             fact_refresh: BTreeMap::new(),
             drafts: Some("versions".into()),
             check: None,
+            before_advance: BTreeSet::new(),
             notify: false,
             wait_command: None,
             paused: false,
@@ -213,8 +215,16 @@ impl Config {
     }
 
     fn apply_pair(&mut self, key: &str, val: Option<&str>) -> Result<()> {
+        if let Some(name) = key.strip_prefix("aigit-multi.beforeadvance.") {
+            validate_plugin_name(name)?;
+            if val != Some("v1") {
+                return crate::err("protocol", format!("{key} 只支持 v1"));
+            }
+            self.before_advance.insert(name.to_string());
+            return Ok(());
+        }
         if let Some(name) = key.strip_prefix("aigit-multi.factrefresh.") {
-            crate::facts::validate_name(name)?;
+            validate_plugin_name(name)?;
             let seconds = parse_u64(key, val, "需要非负整数秒")?;
             if seconds != 0 {
                 self.fact_refresh.insert(name.into(), seconds);
@@ -222,7 +232,7 @@ impl Config {
             return Ok(());
         }
         if let Some(name) = key.strip_prefix("aigit-multi.fact.") {
-            crate::facts::validate_name(name)?;
+            validate_plugin_name(name)?;
             if val != Some("off") {
                 let capability = crate::facts::Capability::parse(name, val)?;
                 self.facts.insert(name.to_string(), capability);
@@ -323,6 +333,18 @@ impl Config {
             .or_else(platform::hostname)
             .unwrap_or_else(|| short_id(machine_id).to_string())
     }
+}
+
+pub(crate) fn validate_plugin_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || name.starts_with('-')
+    {
+        return crate::err("config", format!("无效的多机插件名称 {name}"));
+    }
+    Ok(())
 }
 
 fn bad_config(key: &str, raw: Option<&str>, expect: &str) -> Error {
@@ -428,6 +450,15 @@ mod tests {
         let cfg = Config::from_pairs(&kept).unwrap();
         assert_eq!(cfg.facts.keys().collect::<Vec<_>>(), ["board"]);
         assert!(cfg.check.is_none() && cfg.fact_refresh.is_empty());
+    }
+
+    #[test]
+    fn before_advance_registration_only_accepts_the_supported_protocol() {
+        let key = "aigit-multi.beforeAdvance.example";
+        let cfg = Config::from_pairs(&pairs(&[(key, Some("v1"))])).unwrap();
+        assert!(cfg.before_advance.contains("example"));
+        let error = Config::from_pairs(&pairs(&[(key, Some("v2"))])).unwrap_err();
+        assert_eq!(error.code, "protocol");
     }
 
     #[test]

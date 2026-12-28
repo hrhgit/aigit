@@ -3,6 +3,7 @@
 //! 只通过普通的 git 远端搬提交与引用，对本机中心只发内核请求，不依赖内核代码。
 
 pub mod alarms;
+mod before_advance;
 pub mod branch_check;
 pub mod check;
 pub mod config;
@@ -118,6 +119,23 @@ impl Repo {
 
     pub fn state_path(&self) -> PathBuf {
         self.state_dir.join("state.json")
+    }
+
+    /// 登录服务的 PATH 可能没有用户的 bin 目录，从登记的同步程序旁也找一遍。
+    pub(crate) fn locate_plugin(&self, name: &str) -> Result<PathBuf> {
+        let locator = aigit_plugin_kit::aigit::PluginLocator::load(self);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let sibling = locator
+            .find(NAME)
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let search =
+            std::env::join_paths(std::env::split_paths(&path).chain(sibling)).unwrap_or(path);
+        locator.find_with_path(name, Some(&search)).ok_or_else(|| {
+            Error::new(
+                "plugin_not_found",
+                format!("找不到已选用的提供方 aigit-{name}，请安装该程序或调整 aigit-multi 的登记"),
+            )
+        })
     }
 
     pub fn daemon_log_path(&self) -> PathBuf {

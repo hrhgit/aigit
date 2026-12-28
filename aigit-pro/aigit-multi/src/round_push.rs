@@ -224,7 +224,9 @@ fn check_main_push(
                 out.merged_main = true;
                 // 先推、后动本机：推成了才 advance 本机主干到这个合并提交。
                 match trunk::advance_shared(
+                    ctx,
                     center,
+                    st,
                     &trunk_push.commit,
                     &trunk_push.expect_local_main,
                 )? {
@@ -240,9 +242,13 @@ fn check_main_push(
                         }
                     }
                     AdvanceOutcome::Retry => {
-                        // 本机主干这期间又落了东西：下一轮又是分叉，再并一次即可收敛。
                         out.trunk_needs_retry = true;
-                        out.updated_relation = Some(Relation::Diverged);
+                        let current = center.main_info(false)?.main;
+                        out.updated_relation = Some(trunk::relation(
+                            ctx.repo,
+                            &current,
+                            Some(&trunk_push.commit),
+                        )?);
                     }
                 }
             } else {

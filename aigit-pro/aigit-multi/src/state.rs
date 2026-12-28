@@ -87,6 +87,8 @@ pub struct ConfigError {
 pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<crate::check::Check>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_advance: Option<crate::before_advance::BeforeAdvance>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, SourceStatus>,
     #[serde(default)]

@@ -17,7 +17,7 @@ use crate::round_push::{self, Step5Outcome};
 use crate::sources;
 use crate::state::{PeerError, RoundFingerprint, State};
 use crate::sweep;
-use crate::trunk::{self, Relation, TrunkInput, TrunkStep};
+use crate::trunk::{self, Relation, TrunkStep};
 use crate::{CenterConn, Error, Repo, Result, now};
 use aigit_multi_kit::versions::TheirsResult;
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,6 +160,7 @@ fn run_one_body(
         started_at: run.started_at,
         started: run.started,
     };
+    crate::before_advance::retain_registered(&ctx, st);
 
     if let Some(e) = found.primary_error {
         if cfg.versions {
@@ -368,32 +369,16 @@ fn step3_trunk(
     center: &mut CenterConn,
     shared_main: Option<&str>,
     self_sync: Option<&SelfSync>,
-    st: &State,
+    st: &mut State,
 ) -> Result<TrunkStep> {
     let self_manifest = self_sync.and_then(|s| match &s.state {
         SelfManifestState::Own(m) => Some(m.as_ref()),
         _ => None,
     });
-    let trunk_step = trunk::prepare_step(
-        ctx.repo,
-        center,
-        &TrunkInput {
-            remote_name: ctx.remote_name,
-            main_info: ctx.main_info,
-            machine_name: &ctx.machine_name,
-            shared_main,
-            state: st,
-            self_manifest,
-        },
-    )?;
-    Ok(trunk_step)
+    trunk::prepare_step(ctx, center, shared_main, st, self_manifest)
 }
 
-/// Apply the trunk stage's durable observations at one outer boundary.
-///
-/// Trunk planning is read-only. Keeping alarm and `synced_shared` updates here
-/// prevents the planner from partially mutating the round state before the
-/// later push and manifest stages have accepted its result.
+/// 记录主干步骤观察到的冲突和已合上的共有主干。
 fn apply_trunk_state(ctx: &RoundCtx<'_>, st: &mut State, trunk_step: &TrunkStep) {
     match &trunk_step.alarm {
         Some(("main_conflict", text)) => st.set_trunk_alarm(

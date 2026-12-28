@@ -1,5 +1,6 @@
 //! Integration test entry.
 
+mod before_advance;
 mod branch_and_yield_ux;
 mod cluster_replay;
 mod common;

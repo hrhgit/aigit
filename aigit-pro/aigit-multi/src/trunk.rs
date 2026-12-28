@@ -3,9 +3,10 @@
 use crate::manifest::Manifest;
 use crate::refs;
 use crate::remote::PushOp;
+use crate::round::RoundCtx;
 use crate::state::{LastRound, State};
 use crate::trunk_segment::{self, ConflictResolution};
-use crate::{CenterConn, Error, MainInfo, Repo, Result};
+use crate::{CenterConn, Error, Repo, Result};
 use serde_json::json;
 
 /// 本机主干与共有主干的关系。
@@ -128,7 +129,7 @@ pub struct TrunkSnapshotInput<'a> {
 pub enum AdvanceOutcome {
     /// 推进成功，返回推进后的本机主干提交号。
     Advanced(String),
-    /// 本机主干在这期间并发前进了（`changed`/`not_fast_forward`/`main_moved`），下一轮重来。
+    /// 推进前的插件尚未确认，或本机主干在这期间并发前进了，下一轮重来。
     Retry,
 }
 
@@ -248,12 +249,17 @@ fn no_common_history_msg(local_main: &str, shared_main: &str) -> String {
     )
 }
 
-/// 发送 `advance`（`shared: true`），把并发变动折成 `Retry` 交由下一轮重来。
-pub fn advance_shared(
+/// 快进与分叉合并共用的本机推进入口。留待下一轮的推进保留原主干。
+pub(crate) fn advance_shared(
+    ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
+    state: &mut State,
     commit: &str,
     expect_main: &str,
 ) -> Result<AdvanceOutcome> {
+    if !crate::before_advance::prepare(ctx, state, expect_main, commit)? {
+        return Ok(AdvanceOutcome::Retry);
+    }
     let req = json!({
         "op": "advance",
         "commit": commit,
@@ -262,6 +268,9 @@ pub fn advance_shared(
     });
     match center.answer(&req)? {
         Ok(ans) => {
+            if let Some(hooks) = &mut state.before_advance {
+                hooks.advanced(ctx.started_at);
+            }
             let new_main = ans["main"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -281,32 +290,24 @@ pub fn advance_shared(
     }
 }
 
-/// 执行一轮里的主干步骤所需的上下文信息。
-pub struct TrunkInput<'a> {
-    pub remote_name: &'a str,
-    pub main_info: &'a MainInfo,
-    pub machine_name: &'a str,
-    pub shared_main: Option<&'a str>,
-    pub state: &'a State,
-    pub self_manifest: Option<&'a Manifest>,
-}
-
 /// 执行一轮里的主干步骤：改写核对 -> 落后快进 / 领先规划推 / 分叉算合并或抢输让路。
-pub fn prepare_step(
-    repo: &Repo,
+pub(crate) fn prepare_step(
+    ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
-    input: &TrunkInput<'_>,
+    shared_main: Option<&str>,
+    state: &mut State,
+    self_manifest: Option<&Manifest>,
 ) -> Result<TrunkStep> {
-    let main_info = input.main_info;
-    let shared_main = input.shared_main;
+    let repo = ctx.repo;
+    let main_info = ctx.main_info;
     let snapshot = resolve_trunk_snapshot(
         repo,
         &TrunkSnapshotInput {
-            remote_name: input.remote_name,
+            remote_name: ctx.remote_name,
             local_main: &main_info.main,
             shared_main,
-            state: Some(input.state),
-            self_manifest: input.self_manifest,
+            state: Some(state),
+            self_manifest,
             last_round: None,
             round_busy: false,
         },
@@ -358,16 +359,15 @@ pub fn prepare_step(
             yielded: false,
         }),
         Relation::Behind => step_behind(
-            repo,
+            ctx,
             center,
-            &main_info.main,
+            state,
             shared_main.expect("Behind implies shared_main"),
             known_synced,
         ),
         Relation::Diverged => step_diverged(
-            repo,
+            ctx,
             center,
-            input,
             shared_main.expect("Diverged implies shared_main"),
             known_synced,
         ),
@@ -394,15 +394,16 @@ fn rewritten_step(
 }
 
 fn step_behind(
-    repo: &Repo,
+    ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
-    local_main: &str,
+    state: &mut State,
     shared_main: &str,
     known_synced: Option<String>,
 ) -> Result<TrunkStep> {
-    match advance_shared(center, shared_main, local_main)? {
+    let local_main = &ctx.main_info.main;
+    match advance_shared(ctx, center, state, shared_main, local_main)? {
         AdvanceOutcome::Advanced(new_main) => {
-            let new_rel = relation(repo, &new_main, Some(shared_main))?;
+            let new_rel = relation(ctx.repo, &new_main, Some(shared_main))?;
             Ok(TrunkStep {
                 local_main: new_main,
                 relation: new_rel,
@@ -428,13 +429,13 @@ fn step_behind(
 }
 
 fn step_diverged(
-    repo: &Repo,
+    ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
-    input: &TrunkInput<'_>,
     shared_main: &str,
     known_synced: Option<String>,
 ) -> Result<TrunkStep> {
-    let main_info = input.main_info;
+    let repo = ctx.repo;
+    let main_info = ctx.main_info;
     let Some(base) = repo.merge_base(&main_info.main, shared_main)? else {
         return rewritten_step(
             repo,
@@ -467,7 +468,7 @@ fn step_diverged(
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::new("aigit", "内核 merge 回答缺少 tree"))?;
-        let push = build_clean_merge_push(repo, center, input, shared_main, &base, tree)?;
+        let push = build_clean_merge_push(ctx, center, shared_main, &base, tree)?;
         return Ok(TrunkStep {
             local_main: main_info.main.clone(),
             relation: Relation::Diverged,
@@ -490,14 +491,14 @@ fn step_diverged(
 }
 
 fn build_clean_merge_push(
-    repo: &Repo,
+    ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
-    input: &TrunkInput<'_>,
     shared_main: &str,
     base: &str,
     tree: &str,
 ) -> Result<TrunkPush> {
-    let main_info = input.main_info;
+    let repo = ctx.repo;
+    let main_info = ctx.main_info;
     let segment = trunk_segment::classify_local_segment(
         repo,
         center,
@@ -511,7 +512,7 @@ fn build_clean_merge_push(
         tree,
         shared_main,
         &main_info.main,
-        input.machine_name,
+        &ctx.machine_name,
         segment.live_own_landings_count(),
         segment.has_own_yield(),
     )?;

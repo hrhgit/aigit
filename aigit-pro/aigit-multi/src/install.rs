@@ -109,10 +109,12 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     if let Some(name) = &existing_cfg.check {
         crate::check::require_sheets(effective_versions)
             .map_err(|e| step_err(1, "核对推前检查", e))?;
-        crate::facts::locate(repo, name).map_err(|e| step_err(1, "核对推前检查", e))?;
+        repo.locate_plugin(name)
+            .map_err(|e| step_err(1, "核对推前检查", e))?;
     }
     if effective_versions && let Some(name) = opts.provider(&existing_cfg) {
-        crate::facts::locate(repo, name).map_err(|e| step_err(1, "核对版本提供方", e))?;
+        repo.locate_plugin(name)
+            .map_err(|e| step_err(1, "核对版本提供方", e))?;
     }
 
     // 第 2 步：核对远端存在且可连。

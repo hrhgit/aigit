@@ -1,0 +1,116 @@
+//! 本机采用共有主干前的插件交接。
+
+use crate::alarms::Alarm;
+use crate::round::RoundCtx;
+use crate::state::State;
+use crate::{Error, Repo, Result, err};
+use aigit_plugin_kit::aigit;
+use aigit_plugin_kit::platform::{TimedOutput, run_with_timeout};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ATTEMPTS: u8 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeAdvance {
+    remote: String,
+    failures: BTreeMap<String, Failure>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Failure {
+    attempts: u8,
+    detail: String,
+    skipped_since: Option<i64>,
+}
+
+pub(crate) fn retain_registered(ctx: &RoundCtx<'_>, state: &mut State) {
+    if let Some(progress) = &mut state.before_advance {
+        progress
+            .failures
+            .retain(|name, _| ctx.cfg.before_advance.contains(name));
+        if progress.remote != ctx.remote_name || progress.failures.is_empty() {
+            state.before_advance = None;
+        }
+    }
+}
+
+pub(crate) fn prepare(ctx: &RoundCtx<'_>, state: &mut State, from: &str, to: &str) -> Result<bool> {
+    if ctx.cfg.before_advance.is_empty() {
+        return Ok(true);
+    }
+    let input = serde_json::to_vec(&json!({"version": 1, "from": from, "to": to}))?;
+    let progress = state.before_advance.get_or_insert_with(|| BeforeAdvance {
+        remote: ctx.remote_name.to_string(),
+        failures: BTreeMap::new(),
+    });
+    let mut ready = true;
+    for name in &ctx.cfg.before_advance {
+        match invoke(ctx.repo, name, &input) {
+            Ok(()) => {
+                progress.failures.remove(name);
+            }
+            Err(e) => {
+                let failure = progress.failures.entry(name.clone()).or_default();
+                failure.attempts = failure.attempts.saturating_add(1).min(MAX_ATTEMPTS);
+                if failure.skipped_since.is_none() && failure.attempts == MAX_ATTEMPTS {
+                    failure.detail = e.message;
+                }
+                ready &= failure.attempts >= MAX_ATTEMPTS;
+            }
+        }
+    }
+    if progress.failures.is_empty() {
+        state.before_advance = None;
+    }
+    Ok(ready)
+}
+
+fn invoke(repo: &Repo, name: &str, input: &[u8]) -> Result<()> {
+    let program = repo.locate_plugin(name)?;
+    let mut command = aigit::command_with(&repo.common_dir, Some(program.as_os_str()));
+    command
+        .env("AIGIT_EXE", aigit::exe())
+        .args(["before-advance", "--json"]);
+    let output = run_with_timeout(&mut command, Some(input), Some(TIMEOUT))
+        .map_err(|e| Error::new("before_advance", format!("无法运行：{e}")))?;
+    let TimedOutput::Completed(output) = output else {
+        return err("before_advance", "超过 10 秒未应答");
+    };
+    let reply = serde_json::from_slice::<Value>(&output.stdout);
+    if output.status.success() && reply.as_ref().is_ok_and(|r| r["ok"] == true) {
+        return Ok(());
+    }
+    let message = reply.as_ref().ok().and_then(|r| r["message"].as_str());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = message
+        .or_else(|| (!stderr.trim().is_empty()).then(|| stderr.trim()))
+        .unwrap_or("未收到 {\"ok\":true}");
+    err("before_advance", format!("{detail}（{}）", output.status))
+}
+
+impl BeforeAdvance {
+    pub(crate) fn advanced(&mut self, at: i64) {
+        for failure in self.failures.values_mut() {
+            failure.attempts = 0;
+            failure.skipped_since.get_or_insert(at);
+        }
+    }
+
+    pub(crate) fn alarms<'a>(&'a self, remote: &'a str) -> impl Iterator<Item = Alarm> + 'a {
+        self.failures.iter().filter_map(move |(plugin, failure)| {
+            let since = failure.skipped_since.filter(|_| self.remote == remote)?;
+            Some(Alarm {
+                kind: "before_advance",
+                text: format!(
+                    "本机已推进到共有主干，aigit-{plugin} 连续三轮未确认推进前处理：{}",
+                    failure.detail
+                ),
+                since,
+            })
+        })
+    }
+}

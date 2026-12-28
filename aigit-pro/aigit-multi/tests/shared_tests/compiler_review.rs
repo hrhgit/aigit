@@ -70,6 +70,7 @@ fn compiler_review_prefers_verified_remote_evidence_before_and_after_local_fallb
         command_hash: sha256_hex(CHECK.as_bytes()),
         system: serde_json::from_value(attempt["system"].clone()).unwrap(),
         diagnostics: serde_json::from_value(attempt["diagnostics"]["comparable"].clone()).unwrap(),
+        tests: Vec::new(),
     };
     let ask = |m: &Machine, request: &Request, flags: &str| {
         let body = serde_json::to_vec(request).unwrap();
@@ -200,6 +201,7 @@ fn remote_skips_b_and_the_passing_c_is_reused_to_retry_the_pending_version() {
         command_hash: sha256_hex(CHECK.as_bytes()),
         system: serde_json::from_value(attempt["system"].clone()).unwrap(),
         diagnostics,
+        tests: Vec::new(),
     };
     let body = serde_json::to_vec(&request).unwrap();
     let reply =

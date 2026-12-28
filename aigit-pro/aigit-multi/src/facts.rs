@@ -21,18 +21,6 @@ pub enum Capability {
     Both,
 }
 
-pub(crate) fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || name.starts_with('-')
-    {
-        return err("config", format!("无效的事实提供方名称 {name}"));
-    }
-    Ok(())
-}
-
 pub(crate) fn refresh(
     repo: &Repo,
     cfg: &Config,
@@ -71,7 +59,7 @@ pub(crate) fn provider(key: &str, value: Option<&str>) -> Result<Option<String>>
     match value {
         Some("off") => Ok(None),
         Some(value) if let Some(name) = value.strip_prefix("v1:") => {
-            validate_name(name)?;
+            crate::config::validate_plugin_name(name)?;
             Ok(Some(name.into()))
         }
         _ => err("protocol", format!("{key} 需要 v1:<插件名> 或 off")),
@@ -80,7 +68,7 @@ pub(crate) fn provider(key: &str, value: Option<&str>) -> Result<Option<String>>
 
 impl Capability {
     pub(crate) fn parse(name: &str, value: Option<&str>) -> Result<Self> {
-        validate_name(name)?;
+        crate::config::validate_plugin_name(name)?;
         match value {
             Some("v1:publish") => Ok(Self::Publish),
             Some("v1:receive") => Ok(Self::Receive),
@@ -173,22 +161,6 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
     Ok(())
 }
 
-/// 登录服务的 PATH 往往不含用户的 bin 目录，仍能从本仓库登记的同步程序旁找到随包插件。
-pub(crate) fn locate(repo: &Repo, name: &str) -> Result<std::path::PathBuf> {
-    let locator = aigit::PluginLocator::load(repo);
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let sibling = locator
-        .find(crate::NAME)
-        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-    let search = std::env::join_paths(std::env::split_paths(&path).chain(sibling)).unwrap_or(path);
-    locator.find_with_path(name, Some(&search)).ok_or_else(|| {
-        Error::new(
-            "plugin_not_found",
-            format!("找不到已选用的提供方 aigit-{name}，请安装该程序或调整 aigit-multi 的登记"),
-        )
-    })
-}
-
 pub(crate) fn invoke(ctx: &RoundCtx<'_>, name: &str, args: &Value) -> Result<Value> {
     invoke_provider(ctx.repo, name, args, ctx.timeout())
 }
@@ -200,7 +172,7 @@ fn invoke_provider(
     timeout: Option<std::time::Duration>,
 ) -> Result<Value> {
     let input = serde_json::to_vec(args)?;
-    let program = locate(repo, name)?;
+    let program = repo.locate_plugin(name)?;
     let mut command = aigit::command_with(&repo.common_dir, Some(program.as_os_str()));
     command
         .env("AIGIT_EXE", aigit::exe())

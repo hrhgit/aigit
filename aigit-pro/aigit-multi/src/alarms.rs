@@ -110,6 +110,9 @@ pub fn compute(input: &AlarmInput<'_>) -> Vec<Alarm> {
 
 fn push_state_alarms(input: &AlarmInput<'_>, alarms: &mut Vec<Alarm>) {
     let last = input.state.and_then(|s| s.last_round_for(input.remote));
+    if let Some(hooks) = input.state.and_then(|s| s.before_advance.as_ref()) {
+        alarms.extend(hooks.alarms(input.remote));
+    }
     if !input.running && !input.paused {
         let since = last.map_or(input.now_secs, |lr| lr.at);
         alarms.push(Alarm {
