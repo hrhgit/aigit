@@ -50,6 +50,11 @@ pub fn build(input: &Input) -> Value {
     for (id, c) in &input.changes.all {
         add_change(&mut lanes, input, local, id, c);
     }
+    for turn in lanes.values_mut().flat_map(|lane| &mut lane.turns) {
+        if let Some(landings) = turn["landings"].as_array_mut() {
+            landings.sort_by_key(|l| l["time"].as_i64());
+        }
+    }
     name_lanes(&mut lanes, input, local);
     add_cards(&mut lanes, input, local);
     let sessions: Vec<_> = lanes

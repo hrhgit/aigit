@@ -31,8 +31,8 @@ function load(data) {
     s.turns.forEach((q, i) => {
       q.id = `${s.key}/${q.start}/${i}`; q.s = s; q.next = s.turns[i + 1];
       q.on = q.state === "running" || q.state === "waiting";
-      // 没看到结束的，画到最后一次看到它动为止。别的机器很久没同步，就只知道到最后一次同步。
-      q.stop = q.state === "running" ? (NOW - s.m.seen < STALE ? NOW : s.m.seen) : q.end ?? Math.max(q.last_seen || q.start, q.start);
+      // 没看到结束的，画到下一次请求开始为止，没有下一次就画到最后一次看到会话动。别的机器很久没同步，就只知道到最后一次同步。
+      q.stop = q.state === "running" ? (NOW - s.m.seen < STALE ? NOW : s.m.seen) : q.end ?? Math.max(q.start, Math.min(q.last_seen || q.start, q.next?.start ?? Infinity));
       q.card = s.cards.findLast((c) => c.start <= q.stop && (c.end == null || c.end >= q.start));
       q.open = s.changes.filter((c) => c.open && c.turn === q.start);
       nodes[q.id] = { kind: "turn", q };
@@ -215,11 +215,12 @@ function long(key, s, cut) {
   const big = s.length > 320 || s.split("\n").length > 9, on = wide.has(key);
   return `<div class="text${big && !on ? " clip" : ""}">${rich(s)}${cut && (on || !big) ? '<p class="soft">后面的没有记下来。</p>' : ""}</div>${big ? `<button type="button" class="toggle" data-wide="${esc(key)}">${on ? "收起" : "展开全文"}</button>` : ""}`;
 }
+const fileList = (fs) => `<div class="files">${fs.map((f) => { const i = f.lastIndexOf("/", f.length - 2) + 1; return `<button type="button" data-find="${esc(f)}" title="${esc(f)}，点一下看谁动过它"><bdi>${esc(f.slice(0, i))}<b>${esc(f.slice(i))}</b></bdi></button>`; }).join("")}</div>`;
 const files = (key, fs, total) => {
   if (!fs?.length) return ["", ""];
   const on = wide.has(key);
   return [`<button type="button" class="${on ? "open" : ""}" data-wide="${esc(key)}" aria-expanded="${on}">${icon(CHEV, "chev")}${total || fs.length} 个文件</button>`,
-    on ? `<div class="files">${fs.map((f) => { const i = f.lastIndexOf("/") + 1; return `<button type="button" data-find="${esc(f)}" title="${esc(f)}，点一下看谁动过它"><bdi>${esc(f.slice(0, i))}<b>${esc(f.slice(i))}</b></bdi></button>`; }).join("")}</div>` : ""];
+    on ? fileList(fs) : ""];
 };
 const landing = (l, title) => {
   const [head, body] = files("f/" + l.commit, l.files, l.files_total);
@@ -232,17 +233,16 @@ const period = (a, b) => when(a) + (hm(a) === hm(b) ? "" : " – " + (new Date(a
 
 function cardDetail(card) {
   const state = { open: "进行中", done: "完成", dropped: "已放弃", replaced: "已换卡" }[card.state];
-  const paths = (items, actual) => items.map((file) => {
-    const extra = actual && !card.files.some((f) => f === file || f.endsWith("/") && file.startsWith(f));
-    return `<div class="files"><button type="button" data-find="${esc(file)}">${esc(file)}${extra ? "（额外）" : ""}</button></div>`;
-  }).join("");
-  let h = h3("任务卡") + `<div class="stop"><b>${esc(card.goal)}</b><div class="meta">${esc(state)}</div>`;
+  const planned = (file) => card.files.some((f) => f === file || f.endsWith("/") && file.startsWith(f));
+  const extra = card.files.length ? card.actual.filter((file) => !planned(file)) : [];
+  let h = h3("任务卡") + `<div class="stop"><b>${esc(card.goal)}</b><div class="meta">${[state, period(card.start, card.end ?? at()), card.minutes && `预计 ${card.minutes} 分钟`].filter(Boolean).join(" · ")}</div>`;
   for (const [name, value] of [["怎样算做完", card.done_when], ["结果", card.result], ["走不通的路", card.lessons.join("\n")]]) {
     if (value) h += `<p class="text">${name}　${esc(value)}</p>`;
   }
-  if (card.files.length) h += h3("预计文件") + paths(card.files, false);
-  if (card.actual.length) h += h3("实际文件", card.actual_total) + paths(card.actual, true);
-  return h + "</div>";
+  h += "</div>";
+  if (card.files.length) h += h3("预计要改", card.files.length) + fileList(card.files);
+  if (extra.length) h += h3("预计之外也改了", extra.length) + fileList(extra);
+  return h;
 }
 function turnDetail(q) {
   const s = q.s, f = s.m.local ? full.get(q.id) : null, t = f || q, [word, c] = PILL[q.state], i = s.turns.indexOf(q), text = (t.text || "").trim();

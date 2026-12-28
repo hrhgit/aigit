@@ -15,15 +15,14 @@ pub struct Turn {
     pub state: String,
     pub text: Option<String>,
     pub reply: Option<String>,
+    /// 到什么时候为止，还没结束的是 None。
+    #[serde(skip)]
+    until: Option<i64>,
 }
 
 impl Turn {
     pub fn identity(&self) -> String {
         format!("{}/{}", self.agent, self.session)
-    }
-    fn until(&self) -> Option<i64> {
-        self.end
-            .or_else(|| (!self.open()).then_some(self.last_seen.unwrap_or(self.start)))
     }
     fn open(&self) -> bool {
         matches!(self.state.as_str(), "running" | "waiting")
@@ -36,11 +35,25 @@ pub struct History {
     pub available: bool,
 }
 
+/// 没看到结束的请求，到同一会话的下一次请求开始为止。`last_seen` 是整个会话最近的动静，只能当上限。
+fn settle(turns: &mut [Turn]) {
+    let mut next = HashMap::new();
+    turns.sort_by_key(|t| t.start);
+    for t in turns.iter_mut().rev() {
+        let after = next.insert(t.identity(), t.start);
+        t.until = t.end.or_else(|| {
+            let seen = t.last_seen.unwrap_or(t.start).max(t.start);
+            (!t.open()).then(|| after.map_or(seen, |start| start.min(seen)))
+        });
+    }
+}
+
 impl History {
     pub fn read(dir: &Path) -> Self {
         if let Some((true, answer)) = aigit::json(dir, &["agent", "turns", "--json"])
-            && let Ok(turns) = serde_json::from_value(answer["turns"].clone())
+            && let Ok(mut turns) = serde_json::from_value::<Vec<Turn>>(answer["turns"].clone())
         {
+            settle(&mut turns);
             return Self {
                 turns,
                 available: true,
@@ -77,7 +90,7 @@ impl History {
                     .enumerate()
                     .filter(|(_, t)| {
                         card.owns(Some(&t.identity()), &t.dir)
-                            && t.until().is_none_or(|end| end >= card.start)
+                            && t.until.is_none_or(|end| end >= card.start)
                             && card.end.is_none_or(|end| t.start <= end)
                     })
                     .map(|(i, _)| i)
@@ -85,10 +98,7 @@ impl History {
             }
             for &i in &card.turns {
                 let t = &self.turns[i];
-                card.last = card
-                    .last
-                    .max(t.last_seen.unwrap_or(t.start))
-                    .max(t.end.unwrap_or(t.start));
+                card.last = card.last.max(t.until.or(t.last_seen).unwrap_or(t.start));
             }
         }
         Ok(())
@@ -189,7 +199,7 @@ impl History {
     ) -> Option<usize> {
         let (i, t) = self.turns.iter().enumerate().rev().find(|(_, t)| {
             t.start <= at
-                && t.until().is_none_or(|end| at <= end)
+                && t.until.is_none_or(|end| at <= end)
                 && agent.map_or(t.dir == dir, |id| t.identity() == id)
         })?;
         Some(*auto.entry(i).or_insert_with(|| {
@@ -213,7 +223,7 @@ impl History {
             card.turns.push(i);
             if !t.open() {
                 card.state = "done".into();
-                card.end = t.until();
+                card.end = t.until;
             }
             cards.items.push(card);
             cards.items.len() - 1

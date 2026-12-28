@@ -86,14 +86,19 @@ fn landed(
 /// 版本在第一次请求里记下，落地拖到了第二次请求开始以后：算第一次请求的。
 #[test]
 fn a_landing_belongs_to_the_request_that_made_the_version() {
-    let mut case = Case::new([landed("c1", 150, 320, "m1", Some("codex/s1"))]);
+    let mut case = Case::new([
+        landed("c1", 150, 320, "m1", Some("codex/s1")),
+        landed("c2", 160, 310, "m0", Some("codex/s1")),
+    ]);
     case.turns = Some(json!([turn(300, Some(400)), turn(100, Some(200))]));
     let v = case.view();
     let s = &v["sessions"][0];
     assert_eq!(s["title"], "会话标题");
     assert_eq!(s["turns"][0]["start"], 100);
-    assert_eq!(s["turns"][0]["landings"][0]["commit"], "m1");
-    assert_eq!(s["turns"][0]["landings"][0]["shared"], true);
+    let landings = &s["turns"][0]["landings"];
+    assert_eq!(landings[0]["commit"], "m0", "按落地时间排");
+    assert_eq!(landings[1]["commit"], "m1");
+    assert_eq!(landings[1]["shared"], true);
     assert_eq!(s["turns"][1]["landings"], json!([]));
     assert_eq!(s["changes"], json!([]), "已经对上的改动不再单列");
     let text = s["turns"][0]["text"].as_str().unwrap();

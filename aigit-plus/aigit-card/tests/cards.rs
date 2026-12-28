@@ -297,11 +297,11 @@ fn registration_is_repeatable_and_keeps_cards() {
 }
 
 #[test]
-fn lost_request_stops_at_last_seen_or_start() {
+fn lost_request_stops_when_the_next_one_starts() {
     let lab = Lab::new();
     let at = now();
     let turns = json!({"ok":true,"turns":[
-        {"agent":"codex","session":"a","dir":lab.a,"state":"lost","start":at-100,"last_seen":at-90,"end":null,"text":"旧请求"},
+        {"agent":"codex","session":"a","dir":lab.a,"state":"lost","start":at-100,"last_seen":at,"end":null,"text":"旧请求"},
         {"agent":"codex","session":"a","dir":lab.a,"state":"failed","start":at-80,"end":null,"text":"中断"},
         {"agent":"codex","session":"a","dir":lab.a,"state":"running","start":at-10,"end":null,"text":"当前请求"}
     ]});
