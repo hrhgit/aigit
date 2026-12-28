@@ -49,8 +49,8 @@ seen: 2026-12-28 windows-wsl f84b404ab
 ## 怎么看
 
 ```sh
-git grep -l '^status: open' docs/issues          # 还没解决的
-git grep -l '^area: aigit-disk' docs/issues      # 某一块的
+git grep -l '^status: open' -- 'docs/issues/2*'      # 还没解决的
+git grep -l '^area: aigit-disk' -- 'docs/issues/2*'  # 某一块的
 ```
 
 没有总表。总表要大家一起改，容易撞上，也容易和各文件对不上。
