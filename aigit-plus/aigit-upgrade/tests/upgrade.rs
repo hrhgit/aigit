@@ -94,8 +94,8 @@ impl Lab {
         let program = self.home.join(".local/aigit/current/bin/aigit-upgrade");
         let args = [args, &["--json"]].concat();
         let out = self.repo.exec(program, dir, &args, &[], None);
-        let answer = serde_json::from_str(&out.stdout)
-            .unwrap_or_else(|e| panic!("{e}: {} {}", out.stdout, out.stderr));
+        let answer = serde_json::from_str(&out.out)
+            .unwrap_or_else(|e| panic!("{e}: {} {}", out.out, out.err));
         (out.code, answer)
     }
 

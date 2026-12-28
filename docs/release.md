@@ -1,6 +1,6 @@
 # 稳定版：版本号、打包、安装与退回
 
-新机器上不用装 Rust，一条命令装好 `aigit` 和 `aigit-plus` 默认插件；升级和退回各一条命令，重启不丢，正在运行的旧进程不受影响。
+新机器上不用装 Rust，一条命令装好 `aigit` 和 `aigit-plus` 默认插件；升级和退回各一条命令，重启不丢，正在运行的旧进程不受影响。装好以后的升级和退回用 [`aigit upgrade`](plus/upgrade.md)。
 
 ## 什么主干能定为稳定版
 
@@ -36,6 +36,18 @@
 - JSON（`--version --json` 或 `--json --version`）：`{"name","version","commit","dirty"}`。
 
 提交号与脏状态在编译期取得（`crates/aigit/build.rs` 与 `aigit-plus/aigit-plugin-kit/build.rs`，只看已跟踪文件的未提交改动，口径同 `git describe --dirty`）。没有 git 的构建环境（如从源码压缩包编译）下提交号退回 `unknown`、`dirty` 为 `false`，不阻断编译。
+
+### 自用版
+
+`release/package.sh --dev` 给没发版的提交算一个版本号，如 `0.4.1-dev.122+46127e97`：
+
+- `0.4.1` 是上个稳定版 `0.4.0` 的下一个修订号。`Cargo.toml` 已改成更新的版本时用那一个。
+- `122` 是上个稳定版标签之后的提交数，后来的提交总比先前的大。
+- `46127e97` 是提交号，不参与比较。
+
+按 SemVer，它比 `0.4.0` 新，比 `0.4.1` 旧，所以升级时新旧排得对。程序自己的 `--version` 仍答 `Cargo.toml` 的版本和提交号。
+
+不要写成 `0.4.0-46127e97`，按 SemVer 那比 `0.4.0` 还旧，重跑安装会换回 `0.4.0`。
 
 ## 打包（`release/package.sh`）
 
@@ -85,6 +97,7 @@ release/package.sh --plugin agent --target x86_64-pc-windows-gnu
   - `bin/`：当前平台适用的全部可执行程序；
   - `hosts/`：照 `aigit-plus/aigit-agent/hosts/` 原样带上的各家宿主插件包（`agy/`、`claude/`、`codex/`、`dsh/`，含隐藏配置目录）；
   - `skills/`：照 `skills/` 带上的全局 AI 技能（`aigit/SKILL.md`）；
+  - `install.sh`（Windows 包是 `install.ps1`）：安装脚本，供 `aigit upgrade` 调用；
   - `RELEASE.txt`：版本号、提交号、目标平台、Linux 最低 glibc 要求、包含与排除的程序清单（含未带原因及 `--with-readfs` / `--with-multi` 说明）、安装命令（含指定安装目录参数）及装完后的下一步提示。
 
 各目标平台情况：
@@ -113,7 +126,7 @@ release/package.sh --plugin agent --target x86_64-pc-windows-gnu
 
 **默认从本机找包**：
 
-- 不给来源时，安装脚本在 `~/aigit-releases/`（可用 `AIGIT_RELEASE_DIR` 改）里按 SemVer 比较找出本机平台的最新版本（不看目录修改时间）；给 `--version <X.Y.Z>` 时，已装过则直接切换，没装过就从该目录找对应版本装。
+- 不给来源时，安装脚本在 `~/aigit-releases/`（可用 `AIGIT_RELEASE_DIR` 改）里按 SemVer 比较找出本机平台的最新版本（不看目录修改时间），已装的版本比它们都新时不动；给 `--version <X.Y.Z>` 时，已装过则直接切换，没装过就从该目录找对应版本装。
 - 找不到包时立即停下，说清查了哪个目录以及如何运行 `release/package.sh` 打包。
 - 没有内置默认网址；只有显式传入 `--base-url <下载基地址>` 或设置 `AIGIT_RELEASE_URL`（并配合 `--version`）时才走网络。
 
