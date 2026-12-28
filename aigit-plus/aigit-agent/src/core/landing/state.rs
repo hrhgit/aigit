@@ -6,6 +6,7 @@
 //! All fields and raw mutators are `pub(super)` so only `core/landing/` can
 //! modify landing state.
 
+use super::inherited::Failure;
 use super::outcome;
 use super::request::{Pending, RequestError};
 use crate::core::delivery::note::CORE;
@@ -70,6 +71,9 @@ pub(in crate::core) struct LandingTrack {
     /// change closes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) check_failed: BTreeSet<String>,
+    /// Only scopes whose entire outstanding failure has comparable evidence.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) review: BTreeMap<String, Failure>,
     /// `last_landed.version` observed when `check_failed` was marked (`None` if
     /// nothing had landed yet in this change), so a later successful landing
     /// clears `check_failed` even if the change stays open.
@@ -106,8 +110,20 @@ impl LandingTrack {
 
     /// Record that check kind `kind` failed while `last_landed` was the newest
     /// landed version of the current change.
-    pub(super) fn mark_check_failed(&mut self, kind: &str, last_landed: Option<&str>) {
-        self.check_failed.insert(kind.to_string());
+    pub(super) fn mark_check_failed(
+        &mut self,
+        kind: &str,
+        last_landed: Option<&str>,
+        failure: Option<&Failure>,
+    ) {
+        if self.check_failed.insert(kind.to_owned()) {
+            if let Some(failure) = failure {
+                self.review.insert(kind.to_owned(), failure.clone());
+            }
+        } else if self.review.get(kind) != failure {
+            // A different or unobserved error in the same scope still needs a rerun.
+            self.review.remove(kind);
+        }
         self.check_failed_landed = last_landed.map(str::to_string);
     }
 
@@ -116,6 +132,8 @@ impl LandingTrack {
     pub(super) fn clear_check_kind(&mut self, kind: &str) -> bool {
         self.check_failed
             .retain(|failed| !crate::core::check_cmd::covers(kind, failed));
+        self.review
+            .retain(|scope, _| self.check_failed.contains(scope));
         if self.check_failed.is_empty() {
             self.check_failed_landed = None;
             true
@@ -127,6 +145,7 @@ impl LandingTrack {
     /// Clear all failed checks and the baseline landed version.
     pub(super) fn clear_check_failed(&mut self) {
         self.check_failed.clear();
+        self.review.clear();
         self.check_failed_landed = None;
     }
 
@@ -266,8 +285,8 @@ mod tests {
         assert!(serde_json::from_str::<LandingTrack>(r#"{"check_failed":123}"#).is_err());
 
         let mut t = LandingTrack::default();
-        t.mark_check_failed("cargo clippy", Some("v0"));
-        t.mark_check_failed("cargo test", Some("v0"));
+        t.mark_check_failed("cargo clippy", Some("v0"), None);
+        t.mark_check_failed("cargo test", Some("v0"), None);
         assert!(!t.clear_check_kind("cargo clippy"));
         assert_eq!(t.check_failed, BTreeSet::from(["cargo test".to_string()]));
         assert_eq!(t.check_failed_landed.as_deref(), Some("v0"));
@@ -287,7 +306,7 @@ mod tests {
         st.landing.record_check_start("main:t1".into(), "v1".into());
         st.landing.record_tool_head("main:t1".into(), "h1".into());
         st.landing.last_commit_head = Some("h1".into());
-        st.landing.mark_check_failed("cargo test", Some("v0"));
+        st.landing.mark_check_failed("cargo test", Some("v0"), None);
 
         // Positive control: switch_session clears session-scoped landing state and keeps check_failed.
         let mut switched = st.clone();
@@ -339,7 +358,7 @@ mod tests {
         st.landing
             .check_starts
             .insert("main:t1".into(), "v1".into());
-        st.landing.mark_check_failed("cargo test", Some("v0"));
+        st.landing.mark_check_failed("cargo test", Some("v0"), None);
         st.landing.reported_env_entry = Some(9);
         st.put(
             Note::new(

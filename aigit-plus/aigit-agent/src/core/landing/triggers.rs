@@ -9,6 +9,7 @@
 //! open tasks are the ending agent's own; a check that passed then lands when the last open task ends.
 
 use super::decide::{Ask, Landing, land_version, land_with_subject};
+use super::inherited::Failure;
 use super::outcome;
 use super::request;
 use super::state as landing_state;
@@ -130,16 +131,22 @@ pub(in crate::core) fn after_tool<'a>(
     };
     let allowed = may_land(actor, call.event);
     let mut check = completed_check(call, state, tool, &tool_key, step, || &config().checks);
+    let mut review = None;
     if tool.ok == Some(false)
         && let Some(run) = check.as_mut()
         && run.failure_proven
         && let Some(current) = step.snapshot.as_ref().or(snap.as_ref())
         && current.version.as_deref() == start_ver.as_deref()
         && start_ver.is_some()
-        && let Some(text) = super::inherited::background(call, tool, current, run)
+        && let Some(failure) = Failure::capture(call, tool, current, run)
     {
-        run.failure_proven = false;
-        state.queue_unattached_note(crate::core::delivery::note::recipient_of(call.event), text);
+        if let Some(text) = failure.explanation(&call.place) {
+            run.failure_proven = false;
+            state
+                .queue_unattached_note(crate::core::delivery::note::recipient_of(call.event), text);
+        } else {
+            review = Some(failure);
+        }
     }
     let failed_check = update_check_outcome(
         state,
@@ -148,6 +155,7 @@ pub(in crate::core) fn after_tool<'a>(
         snap.as_ref(),
         start_ver.as_deref(),
         check.as_ref(),
+        review.as_ref(),
     );
 
     if snap.is_none() {
@@ -219,6 +227,7 @@ fn update_check_outcome(
     snap: Option<&Snapshot>,
     start_ver: Option<&str>,
     check: Option<&CheckRun>,
+    review: Option<&Failure>,
 ) -> bool {
     let Some(check) = check else {
         return false;
@@ -242,7 +251,7 @@ fn update_check_outcome(
                     .and_then(|s| s.last_landed.as_ref())
                     .map(|ll| ll.version.as_str());
                 for scope in &check.scopes {
-                    state.landing.mark_check_failed(scope, last_landed);
+                    state.landing.mark_check_failed(scope, last_landed, review);
                 }
             }
         }

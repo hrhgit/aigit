@@ -95,8 +95,8 @@ fn update_check_outcome_handles_compound_pass_ambiguous_fail_and_unknown() {
     let mut state = DirState::default();
     state.repo.change = Some("c1".into());
     state.repo.version = Some("v1".into());
-    state.landing.mark_check_failed("cargo test", None);
-    state.landing.mark_check_failed("cargo clippy", None);
+    state.landing.mark_check_failed("cargo test", None, None);
+    state.landing.mark_check_failed("cargo clippy", None, None);
 
     // Unknown exit status (`ok == None`) leaves check_failed untouched.
     let unk = cmd_tool("cargo test && cargo clippy", None, Some(false));
@@ -107,7 +107,8 @@ fn update_check_outcome_handles_compound_pass_ambiguous_fail_and_unknown() {
         &step_v1,
         None,
         Some("v1"),
-        unk_chk.as_ref()
+        unk_chk.as_ref(),
+        None
     ));
     assert_eq!(state.landing.check_failed.len(), 2);
 
@@ -120,7 +121,8 @@ fn update_check_outcome_handles_compound_pass_ambiguous_fail_and_unknown() {
         &step_v1,
         None,
         Some("v1"),
-        pass_chk.as_ref()
+        pass_chk.as_ref(),
+        None
     ));
     assert!(state.landing.check_failed.is_empty());
 
@@ -135,7 +137,8 @@ fn update_check_outcome_handles_compound_pass_ambiguous_fail_and_unknown() {
         &step_v1,
         None,
         Some("v1"),
-        fail_chk.as_ref()
+        fail_chk.as_ref(),
+        None
     ));
     assert!(state.landing.checked_version.is_none());
     assert_eq!(state.landing.idle_steps, 0);
@@ -179,12 +182,13 @@ fn update_check_outcome_ignores_stale_and_missing_start_checks() {
         &step_v3,
         None,
         Some("v1"),
-        fail_one_chk.as_ref()
+        fail_one_chk.as_ref(),
+        None
     ));
     assert!(state.landing.check_failed.is_empty());
 
     // Stale clean-start (`""`) or missing-start (`None`) check on v1 does not clear v1 failure.
-    state.landing.mark_check_failed("cargo test", None);
+    state.landing.mark_check_failed("cargo test", None, None);
     let pass_one = cmd_tool("cargo test", Some(true), Some(false));
     let pass_one_chk = analyze_tool_check(&pass_one, || &[]);
     for start in [Some(""), None] {
@@ -194,7 +198,8 @@ fn update_check_outcome_ignores_stale_and_missing_start_checks() {
             &step_v1,
             None,
             start,
-            pass_one_chk.as_ref()
+            pass_one_chk.as_ref(),
+            None
         ));
     }
     assert!(state.landing.check_failed.contains("cargo test"));

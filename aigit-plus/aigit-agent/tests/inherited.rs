@@ -1,13 +1,25 @@
 //! Verify the native hook -> normalized diagnostics -> landing decision path.
 use crate::common::{Scene, base};
 use aigit_plugin_kit::diagnostics::{cargo_errors, definition};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 
-#[test]
-fn only_an_exact_confirmed_upstream_failure_is_inherited() {
+const CHECK: &str = "cargo check --message-format=json";
+
+fn fail(scene: &Scene, id: &str, cmd: &str, output: &str) -> Value {
+    scene.pre_bash("a", "s1", id, cmd);
+    let mut post = base(&scene.dir("a"), "s1", "PostToolUseFailure");
+    post["tool_name"] = json!("Bash");
+    post["tool_use_id"] = json!(id);
+    post["tool_input"] = json!({"command":cmd});
+    post["tool_response"] = json!({"stdout":output});
+    post["error"] = json!("failure");
+    scene.hook(&post)
+}
+
+fn failure_scene() -> (Scene, Value, String) {
     let scene = Scene::new("inherited", &["a", "b"]);
-    let cmd = "cargo check --message-format=json";
+    let cmd = CHECK;
     let diagnostic = json!({"reason":"compiler-message","target":{"name":"api"},
       "message":{"level":"error","code":{"code":"E0061"},"spans":[
       {"is_primary":true,"file_name":"src/lib.rs","line_start":1,"column_start":3}]}});
@@ -17,21 +29,21 @@ fn only_an_exact_confirmed_upstream_failure_is_inherited() {
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "f.txt", "work\n");
     let upstream = scene.status("a")["base"].clone();
-    let mut result = json!({"definition":definition(&scene.dir("a")).unwrap(),"main":upstream,
+    let result = json!({"definition":definition(&scene.dir("a")).unwrap(),"main":upstream,
         "checks":[{"passed":false,"command":cmd,"block":"@all","dir":scene.dir("b"),"culprit":upstream,
         "notified":true,"diagnostics":cargo_errors(output.clone().as_bytes()).unwrap()}]});
+    fs::create_dir_all(scene.data().join("test/fast")).unwrap();
+    (scene, result, output)
+}
+
+#[test]
+fn only_an_exact_confirmed_upstream_failure_is_inherited() {
+    let (scene, mut result, output) = failure_scene();
+    let cmd = CHECK;
     let dir = scene.data().join("test/fast");
-    fs::create_dir_all(&dir).unwrap();
     let run = |id: &str, report: &serde_json::Value, output: String| {
         fs::write(dir.join("results.json"), report.to_string()).unwrap();
-        scene.pre_bash("a", "s1", id, cmd);
-        let mut post = base(&scene.dir("a"), "s1", "PostToolUseFailure");
-        post["tool_name"] = json!("Bash");
-        post["tool_use_id"] = json!(id);
-        post["tool_input"] = json!({"command":cmd});
-        post["tool_response"] = json!({"stdout":output});
-        post["error"] = json!("failure");
-        scene.hook(&post)
+        fail(&scene, id, cmd, &output)
     };
     let reply = run("same", &result, output.clone());
     assert!(
@@ -47,9 +59,10 @@ fn only_an_exact_confirmed_upstream_failure_is_inherited() {
     let reply = run("regular", &json!(null), output.clone());
     assert!(Scene::said(&reply).contains("主干"), "{reply}");
     fs::remove_file(dir.parent().unwrap().join("results.json")).unwrap();
-    let mut other = diagnostic.clone();
+    let (first, end) = output.split_once('\n').unwrap();
+    let mut other: Value = serde_json::from_str(first).unwrap();
     other["message"]["spans"][0]["line_start"] = json!(4);
-    run("mixed", &result, format!("{diagnostic}\n{other}\n{end}"));
+    run("mixed", &result, format!("{first}\n{other}\n{end}"));
     assert!(scene.state("a")["landing"]["check_failed"].is_array());
     run("again", &result, output.clone());
     assert!(scene.state("a")["landing"]["check_failed"].is_array());
@@ -59,6 +72,73 @@ fn only_an_exact_confirmed_upstream_failure_is_inherited() {
     result["main"] = json!("obsolete");
     run("stale", &result, output.clone());
     assert!(scene.state("a")["landing"]["check_failed"].is_array());
+}
+
+#[test]
+fn late_diagnosis_allows_the_next_turn_end_without_a_local_rerun() {
+    let (scene, report, output) = failure_scene();
+    fail(&scene, "early", CHECK, &output);
+    scene.stop("a", "s1", Some(0), false);
+    assert!(scene.queue().is_empty());
+    assert!(scene.state("a")["landing"]["check_failed"].is_array());
+    fs::write(
+        scene.data().join("test/fast/results.json"),
+        report.to_string(),
+    )
+    .unwrap();
+    scene.stop("a", "s1", Some(0), false);
+    scene.settle();
+    assert_eq!(scene.on_main("f.txt").as_deref(), Some("work\n"));
+    assert!(scene.state("a")["landing"]["check_failed"].is_null());
+}
+
+#[test]
+fn late_diagnosis_clears_only_the_matching_failure() {
+    let (scene, report, output) = failure_scene();
+    fail(&scene, "early", CHECK, &output);
+    fail(&scene, "again", CHECK, &output);
+    fail(&scene, "other", "cargo test", "");
+    let path = scene.data().join("test/results.json");
+    let mut stale = report.clone();
+    stale["main"] = json!("another-commit");
+    fs::write(&path, stale.to_string()).unwrap();
+    scene.stop("a", "s1", Some(0), false);
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::write(path, report.to_string()).unwrap();
+    scene.stop("a", "s1", Some(0), false);
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
+    assert!(scene.queue().is_empty());
+}
+
+#[test]
+fn late_diagnosis_cannot_erase_an_independent_failure_in_the_same_scope() {
+    for plain_first in [true, false] {
+        let (scene, report, output) = failure_scene();
+        let runs = if plain_first {
+            ["", output.as_str()]
+        } else {
+            [output.as_str(), ""]
+        };
+        fail(&scene, "first", CHECK, runs[0]);
+        fail(&scene, "second", CHECK, runs[1]);
+        fs::write(
+            scene.data().join("test/fast/results.json"),
+            report.to_string(),
+        )
+        .unwrap();
+        scene.stop("a", "s1", Some(0), false);
+        assert!(scene.state("a")["landing"]["check_failed"].is_array());
+        assert!(scene.queue().is_empty());
+    }
 }
 
 #[test]
