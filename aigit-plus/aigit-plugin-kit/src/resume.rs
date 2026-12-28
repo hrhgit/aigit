@@ -21,7 +21,7 @@ pub fn register(git: &Git, name: &str, enabled: bool) -> Result<bool> {
 /// 一家出错或超时不影响其他家。没有任何插件登记时也要核对 CLI。
 pub fn tick(git: &Git) -> Result<()> {
     let mut failures = Vec::new();
-    let mut check = |name: &str, mut command: Command, input: Option<&[u8]>| {
+    let check = |failures: &mut Vec<String>, name: &str, mut command: Command, input: Option<&[u8]>| {
         command.env_remove("AIGIT_NO_RUNNER");
         match platform::run_with_timeout(&mut command, input, Some(Duration::from_secs(30))) {
             Ok(platform::TimedOutput::Completed(out)) if out.status.success() => (),
@@ -32,7 +32,7 @@ pub fn tick(git: &Git) -> Result<()> {
     };
     let mut cli = aigit::command(&git.common_dir);
     cli.arg("request");
-    check("aigit", cli, Some(br#"{"protocol":2,"op":"main"}"#));
+    check(&mut failures, "aigit", cli, Some(br#"{"protocol":2,"op":"main"}"#));
     let locator = aigit::PluginLocator::load(git);
     for (key, value) in git.config_local_regexp(r"^aigit\.resume\.")? {
         let name = &key[PREFIX.len()..];
@@ -46,7 +46,7 @@ pub fn tick(git: &Git) -> Result<()> {
         };
         let mut command = aigit::command_with(&git.common_dir, Some(program.as_os_str()));
         command.arg("_resume");
-        check(name, command, None);
+        check(&mut failures, name, command, None);
     }
     if failures.is_empty() {
         Ok(())
