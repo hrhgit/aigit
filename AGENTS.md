@@ -8,7 +8,7 @@
 
 - `crates/aigit-core`：内核库。操作一个数据目录（`.git/aigit/`），不知道工作目录里的文件；库级集成测试在 `crates/aigit-core/tests`。
 - `crates/aigit`：命令行程序 `aigit`，以及工作目录这一边（记版本、并入主干），经固定边界和请求与内核来往（见 `docs/core/kernel-line.md`）。测试在 `crates/aigit/tests`，用真实的 `aigit` 程序在临时仓库里跑场景。
-- `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（工作区里现在有 `aigit-agent`、`aigit-bigfile`、`aigit-card`、`aigit-crosscheck`、`aigit-daemon`、`aigit-disk`、`aigit-dispatch`、`aigit-files`、`aigit-graph`、`aigit-line`、`aigit-mergedriver`、`aigit-parallel`、`aigit-readfs`、`aigit-setup`、`aigit-test`、`aigit-web`；另有 `aigit-upstream`，已停用，不在工作区里，代码和文档留作材料）。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`），各自测试在自己的 `tests/` 下；加一个插件就在这里加一个目录，并加进工作区成员。各家宿主的插件包和安装说明放在 `aigit-agent/hosts/<家>/` 下。`aigit-plus/aigit-plugin-kit` 是插件共用的库（找仓库、调 git 和 aigit、内核请求客户端与流式封装、登记各插件点、跨平台原语、公共选项和出错格式），省得每个插件各抄一份；它不依赖内核和任何插件，只编进各插件，插件仍各自运行。
+- `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（工作区里现在有 `aigit-agent`、`aigit-bigfile`、`aigit-card`、`aigit-crosscheck`、`aigit-daemon`、`aigit-disk`、`aigit-dispatch`、`aigit-files`、`aigit-graph`、`aigit-issue`、`aigit-line`、`aigit-mergedriver`、`aigit-parallel`、`aigit-readfs`、`aigit-setup`、`aigit-test`、`aigit-web`；另有 `aigit-upstream`，已停用，不在工作区里，代码和文档留作材料）。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`），各自测试在自己的 `tests/` 下；加一个插件就在这里加一个目录，并加进工作区成员。各家宿主的插件包和安装说明放在 `aigit-agent/hosts/<家>/` 下。`aigit-plus/aigit-plugin-kit` 是插件共用的库（找仓库、调 git 和 aigit、内核请求客户端与流式封装、登记各插件点、跨平台原语、公共选项和出错格式），省得每个插件各抄一份；它不依赖内核和任何插件，只编进各插件，插件仍各自运行。
 - `aigit-plus/aigit-web-kit`：网页共用库，提供 HTTP、工作记录页、请求与改动和落地的整理，以及从 git 读提交和计算主干差距的代码。
 - `aigit-pro/`：安装包 aigit-pro 的插件（多机），和 `aigit-plus/` 一样一个插件一个目录，用同一个共用库 `aigit-plugin-kit`。现有 `aigit-multi`（主干和推拉）、`aigit-versions`（草稿）、`aigit-server`（自建远端）、`aigit-site`（裸仓库工作记录页）、`aigit-max/`（整合包目录，内含可独立装卸的 `aigit-board`、`aigit-message` 和共用库 `aigit-max-kit`）以及共用库 `aigit-multi-kit`，见 `docs/multi/`。
 - `aigit-integrations/`：依赖外部服务的独立插件目录。`aigit-github` 放在这里，和 aigit-pro 的通用多机程序分开维护；当前 GitHub 能力保留，暂缓扩展。
@@ -75,7 +75,7 @@
 - 给程序用的命令输出固定的 JSON，字段只加不改；给人看的文字输出可以随时调整。
 - 程序逻辑禁止匹配给人看的报错或说明文字：命令、插件和模块之间的分支判断必须用结构化字段、错误码或枚举，不准对 `.message`/`.detail`/`.warning`/`.note`、`.to_string()` 或中文提示文本做字符串匹配（由 `cargo test --test no_prose_match` 全仓强制检查）。
 - 上手流程（安装、建中心、部署服务器、接入机器）各求一条命令跑通：能重跑补齐、可先看要做什么、失败停下说清卡在哪步，不悄悄降级成别的模式（比如漏配远端就变成只在本机落地）。
-- 开发和自用中发现、这次不修的问题，在任务结尾记进 `docs/issues/`，一个问题一个文件，随本次改动一起提交。先搜有没有记过，记过就补进原来那份。修好时在修复的同一个提交里把状态改成 `fixed`。写法见[问题记录](docs/issues/README.md)。
+- 开发和自用中发现、这次不修的问题，在任务结尾记进 `docs/issues/`，一个问题一个文件，随本次改动一起提交。用 `aigit issue` 写，没装就照[问题记录](docs/issues/README.md)手写。先搜有没有记过，记过就补进原来那份。修好时在修复的同一个提交里把状态改成 `fixed`。
 - 隔一段时间从新用户的角度实测一遍：从零安装、照文档走上手流程和日常命令，把漏一步就出错、提示误导（说要人处理其实会自动办）、正常状态也报警这类体验问题排成任务修。
 - 新实现覆盖原有用途并通过验收后，删除已被取代的旧入口、旧实现和兼容分支。不兼容旧数据，不保留旧格式的读取、迁移或双写路径。发现不支持的格式时明确拒绝，保留原数据和用户文件。当前格式的中断恢复仍需验证。
 - 效率和便捷性第一位，明确本机单用户信任边界：不把本机同用户进程、已登记宿主或本地回环当成恶意攻击者来防，不为防范同用户恶意篡改（如换文件、抢 inode、伪造本地回包）牺牲热路径延迟、跨平台可用性或升级便利。真正要守住的文件安全边界是：不删改用户手编或 git 跟踪的文件、不经符号链接越界删除、不静默覆盖独有改动；旧格式默认拒绝并保全原数据，但显式清理或修复入口（如 `--remove --purge`、`--repair`）要让用户能原地脱困。凡新增锁、重试循环、隔离层或拒绝条件，必须先说明防的是哪类真实故障，并权衡热路径开销与升级体验。

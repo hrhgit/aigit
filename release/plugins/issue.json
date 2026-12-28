@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "issue",
+  "entrypoints": ["aigit-issue"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["issue"], "points": ["on-event"]},
+  "assets": {"skill": "skills/aigit-issue"}
+}

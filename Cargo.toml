@@ -14,6 +14,7 @@ members = [
     "aigit-plus/aigit-disk",
     "aigit-plus/aigit-dispatch",
     "aigit-plus/aigit-files",
+    "aigit-plus/aigit-issue",
     "aigit-plus/aigit-card",
     "aigit-plus/aigit-daemon",
     "aigit-plus/aigit-line",

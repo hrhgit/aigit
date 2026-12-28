@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>aigit 问题记录</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header><nav><a href="/">工作记录</a><a href="/overview">仓库状况</a><b aria-current="page">问题记录</b></nav></header>
+<div id="errors" hidden></div>
+<section id="top"><div><h1 id="sum">&nbsp;</h1><p id="asof"><span id="note">主干上记着的，修复落地后自动变成已了结</span></p></div></section>
+<div id="pick">
+  <select id="status" aria-label="状态"><option value="open">没解决的</option><option value="closed">已了结的</option><option value="">全部</option></select>
+  <select id="area" aria-label="哪一块"><option value="">所有模块</option></select>
+  <input id="q" type="search" placeholder="找标题或正文" aria-label="找标题或正文">
+</div>
+<main id="issues">
+  <section id="sec-candidates" hidden><h2>反复出现、还没记的</h2><div id="candidates"></div></section>
+  <section id="sec-broken" hidden><h2>写法不对的文件</h2><div id="broken"></div></section>
+  <section><div id="list"></div></section>
+</main>
+<script src="/issues.js"></script>
+</body>
+</html>

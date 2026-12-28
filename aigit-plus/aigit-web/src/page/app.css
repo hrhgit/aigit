@@ -36,4 +36,6 @@ dialog select{max-width:100%}dialog textarea,dialog input[type=text]{width:100%;
 .buttons .primary{background:var(--run);color:var(--runink)}.buttons .danger{background:var(--you);color:var(--bg)}.buttons :disabled{opacity:.4;cursor:default}
 #acts pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-all;color:var(--soft)}
 @media(max-width:1000px){main{grid-template-columns:minmax(0,1fr)}.col{padding-block:0}.col+.col{border:0;border-top:1px solid var(--line)}}
-@media(max-width:620px){.col,footer{padding-inline:18px}.dir{grid-template-columns:9px minmax(0,1fr)}.dir .acts{grid-column:2}}
+#pick{display:flex;flex-wrap:wrap;gap:10px;padding:0 28px 18px}#pick select,#pick input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--rule);border-radius:6px;padding:5px 9px}#pick input{flex:1 1 200px;max-width:360px}
+#issues{display:block;padding:0 28px 48px}#issues section{max-width:844px}.issue{border-bottom:1px solid var(--line);padding:10px 0}.issue summary{cursor:pointer;overflow-wrap:anywhere}.issue p{margin:10px 0}.issue pre{overflow-x:auto;background:var(--wash);padding:10px 12px;border-radius:6px;font:12.5px/1.55 var(--mono)}
+@media(max-width:620px){.col,footer,#pick,#issues{padding-inline:18px}.dir{grid-template-columns:9px minmax(0,1fr)}.dir .acts{grid-column:2}}

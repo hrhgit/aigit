@@ -21,7 +21,7 @@ try { const s = JSON.parse(localStorage.getItem("aigit-work") || "{}"); range = 
 // 页面上每一段是一个节点：号不随刷新变，选中的那一段留得住。
 function load(data) {
   D = data; NOW = D.time; DAY = new Date(NOW * 1000).setHours(0, 0, 0, 0) / 1000; nodes = {};
-  $("overview").hidden = D.has_overview === false;
+  $("overview").hidden = $("issues").hidden = D.has_overview === false;
   $("no-conflicts").hidden = D.has_conflicts !== false;
   M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : D.has_overview === false && m.machine ? m.machine.slice(0, 8) : "不知道哪台机器" }));
   M.forEach((m) => { nodes[m.key] = { kind: "machine", m, words: m.name.toLowerCase() }; });

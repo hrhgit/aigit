@@ -6,7 +6,7 @@
 
 [统一设置设计稿](ideas/settings.md)讲哪些设置归仓库、哪些归机器，以及还没做的插件清单、共享范围和 `aigit-web` 里的设置页。已经能用的部分见 [plus/settings.md](plus/settings.md)。
 
-[问题记录](issues/README.md)是发现了但还没解决的问题，一个问题一个文件，里面有写法。[收集问题的插件](ideas/issues.md)是把它做成插件的设计稿。
+[问题记录](issues/README.md)是发现了但还没解决的问题，一个问题一个文件，里面有写法。用 [`aigit issue`](plus/issue.md) 来写和查，为什么这样做见[设计稿](ideas/issues.md)。
 
 先读 `core/README.md`：目标、内核只做四件事、名词、本机和多机。再按要做的事读下面对应的篇。
 
@@ -96,6 +96,7 @@
 | [`dispatch.md`](plus/dispatch.md) | `aigit-dispatch`：发任务卡就自动启动指定的 agent |
 | `disk/` | `aigit-disk`：把工作目录里能还的空间还回去（已做 `du`、`clean`、`prune`、`status` 和警报，以及 `aigit.generated` 约定；总览在 `README.md`，规则、JSON 与性能各一篇） |
 | `setup.md` | `aigit-setup`：一键初始化中心、安装插件并接入各家宿主 hook |
+| [issue.md](plus/issue.md) | `aigit-issue`：记下和了结问题，攒反复出现的候选，自带 skill |
 | [settings.md](plus/settings.md) | `aigit settings`：整个仓库共用的设置，各机自动采用；插件怎么报出自己的设置 |
 | `setup-extra-hosts.md` | `aigit setup --host <id>`：单独接入与管理额外或随包宿主 |
 | `performance/` | aigit-plus 插件实测（`aigit-graph`、`aigit-readfs`） |

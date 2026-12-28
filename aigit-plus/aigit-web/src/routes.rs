@@ -14,6 +14,8 @@ const INDEX: &str = include_str!("page/overview.html");
 static CSS: LazyLock<String> = LazyLock::new(|| [BASE_CSS, include_str!("page/app.css")].concat());
 const JS: &str = include_str!("page/app.js");
 const ACT_JS: &str = include_str!("page/act.js");
+const ISSUES: &str = include_str!("page/issues.html");
+const ISSUES_JS: &str = include_str!("page/issues.js");
 
 pub(crate) struct ConnGuard(pub(crate) Arc<AtomicUsize>);
 
@@ -82,6 +84,22 @@ pub(crate) fn handle(
             "text/html; charset=utf-8",
             INDEX.replace("{{TOKEN}}", token).as_bytes(),
         ),
+        ("GET", "/issues") => http::respond(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            ISSUES.as_bytes(),
+        ),
+        ("GET", "/issues.js") => http::respond(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            ISSUES_JS.as_bytes(),
+        ),
+        ("GET", "/api/issues") => {
+            let body = hub.source().issues().to_string();
+            http::respond(&mut stream, 200, json_type, body.as_bytes())
+        }
         ("GET", "/act.js") => http::respond(
             &mut stream,
             200,
@@ -153,7 +171,7 @@ pub(crate) fn handle(
             _,
             "/" | "/work.css" | "/work.js" | "/api/work" | "/api/turn" | "/overview" | "/app.css"
             | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream" | "/api/do"
-            | "/api/models",
+            | "/api/models" | "/issues" | "/issues.js" | "/api/issues",
         ) => http::respond(
             &mut stream,
             405,

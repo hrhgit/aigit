@@ -53,6 +53,7 @@ aigit connect <目录路径> [--name <名字>]
 | 一键初始化并接入插件/全局宿主 hook | `aigit setup [--dry-run] [--remote <远端>]` |
 | 只读诊断中心、插件与宿主接入 | `aigit setup --check` |
 | 派给别的 agent 做（要先 `aigit dispatch install`） | `aigit card new --goal … --to <宿主> --model <模型> --effort <强度> [--bound <边界>]… [--on <机器>]`（模型和强度用 `aigit agent models <宿主>` 查）。发完不用守着，有结果会告诉你；想看做到哪了用 `aigit card show <卡号> --recent`，要停用 `aigit card stop <卡号>`，接着做或补一句话用 `aigit card continue <卡号> [--say …]` |
+| 记下这次不修的问题（详见 `aigit-issue` skill） | `aigit issue list` / `aigit issue new <英文短名> --area … --title … --what …` |
 | 查任务卡 | `aigit card ls` / `aigit card ls --related <卡号>` / `aigit card show <卡号>` |
 | 建/接工作目录 | `aigit connect <路径> [--name <名字>]` |
 | 查看状态、未发布改动、冲突、排队与警报 | `aigit status [--no-plugins]` |

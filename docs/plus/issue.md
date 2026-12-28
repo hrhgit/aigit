@@ -1,0 +1,56 @@
+# 问题记录：`aigit issue`
+
+把发现但当次不修的问题按统一写法记进仓库，各台机器共用。问题就是主干上的普通文件，写法见[问题记录](../issues/README.md)，不装插件也能看、能改。
+
+## 命令
+
+```sh
+aigit issue list [--area <哪一块>] [--all] [--main]
+aigit issue new <英文短名> --area … --title … --what … [--repro …] [--impact …] [--cause …] [--from <候选号>]
+aigit issue seen <名字>                       # 又碰到了，补一行时间、机器和提交
+aigit issue close <名字> "<怎么修的>" [--as wontfix|duplicate]
+aigit issue skip <候选号>                     # 不值得记，不再提
+aigit issue report <名字> [--full]            # 整理给别的项目，只打印不发送
+```
+
+- **`new`、`seen`、`close` 都改当前工作目录里的文件，** 随这次改动一起提交和落地。所以修复被撤回时，状态也跟着退回。
+- **`new` 写完就列出相近的几条，** 按同一块没解决的，或用词差不多的找。是不是同一件由写的人判断。
+- **名字写其中一段就行，** 对得上几条时停下让人写全。
+- **`list` 顺带指出写法不对的文件，** 不动它们。`--main` 看主干上的，不看当前目录。
+- **`report` 默认略去代码块和看得出的绝对路径，** 加上 aigit、git 和系统的版本。认不全，发之前要人看一遍。
+
+以上命令装了程序就能用，不用登记。
+
+## 自动收集
+
+在仓库里运行 `aigit issue install` 启用，`uninstall` 停用，记下的问题都留着。
+
+后台底座叫它，每十分钟问一遍登记在 `aigit.status` 里的插件。三种情况会成为候选：
+
+| 收什么 | 什么时候算 |
+|---|---|
+| 时好时坏的测试 | `aigit-test` 判定后马上算 |
+| 警报 | 一周内出现三次，或者挂了一天以上。同一次警报只算一次 |
+| 插件答不上自己的情况 | 一周内坏三次，或者坏了一天以上 |
+
+- **只提候选，不自己建问题。** 候选列在 `aigit issue list` 和网页上。
+- **有改动落地时，把新候选交给做它的 agent，** 等它这一轮做完时看到。同一条只提一次，没送到的下次落地再试。
+- 三十天没再出现的候选自动去掉。候选只在本机，不同步。
+
+## 设置
+
+都归仓库，见[统一设置](settings.md)。
+
+| 配置键 | 默认值 | 说明 |
+|---|---|---|
+| `aigit-issue.dir` | `docs/issues` | 问题放在仓库的哪个目录 |
+| `aigit-issue.collect` | `true` | 自动攒候选 |
+| `aigit-issue.tell` | `true` | 落地后把新候选告诉 agent |
+
+## 网页
+
+`aigit web start` 后打开“问题记录”，看主干上的问题和本机的候选，可以按状态、模块和文字筛选。只看不改。网页经 `aigit issue list --all --main --json` 取数，没装这个插件时说明原因。
+
+## 自带的 skill
+
+[`skills/aigit-issue`](../../skills/aigit-issue/SKILL.md) 告诉 agent 什么时候记、怎么记、修好后怎么了结。安装包把它和 `aigit` 的 skill 一起装进各家 agent。只装单独的插件包时，skill 在包里的 `skill/` 目录，要自己复制。

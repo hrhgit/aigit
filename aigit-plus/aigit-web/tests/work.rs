@@ -194,3 +194,36 @@ fn same_cards_on_web_and_bare_site() {
     assert_eq!(cards(&web)[0]["goal"], "扫描", "{web}");
     assert_eq!(cards(&web), cards(&site.json));
 }
+
+/// 问题页读主干上的内容；没装插件时说清楚，页面照样打得开。
+#[test]
+fn the_issues_page_shows_what_main_has() {
+    let lab = Lab::new("issues");
+    let addr = lab.start();
+    assert!(get(addr, "/issues").1.contains("/issues.js"));
+    let missing = get_json(addr, "/api/issues");
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert!(!missing["message"].as_str().unwrap().is_empty());
+
+    lab.real_plugin("aigit-issue", "aigit-issue");
+    let repo = lab.repo();
+    lab.aigit(
+        &repo,
+        &[
+            "issue",
+            "new",
+            "slow",
+            "--area",
+            "web",
+            "--title",
+            "慢",
+            "--what",
+            "要一分钟",
+        ],
+    );
+    assert_eq!(get_json(addr, "/api/issues")["issues"], json!([]));
+    lab.aigit(&repo, &["land", "-m", "记下来"]);
+    let said = get_json(addr, "/api/issues");
+    assert_eq!(said["issues"][0]["title"], "慢", "{said}");
+    assert_eq!(said["issues"][0]["body"], "**现象：** 要一分钟");
+}
