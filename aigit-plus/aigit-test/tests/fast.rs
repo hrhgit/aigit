@@ -202,6 +202,37 @@ fn foreground_commands_run_even_with_a_cached_fast_pass_and_busy_worker() {
     );
     assert_eq!(exec.code, 7);
     assert_eq!(exec.out, "broken\n");
+    lab.write(&w, "broken.rs", "fn main() { let _: u32 = false; }\n");
+    let compiler = lab.run_program(
+        std::path::Path::new("rustc"),
+        &w,
+        &["--emit=metadata", "broken.rs"],
+        &[],
+        None,
+    );
+    assert_eq!(compiler.code, 1, "{compiler:?}");
+    assert!(compiler.err.contains("E0308"));
+    assert_eq!(lab.test_status()["fast"]["checks"][0]["passed"], true);
+}
+
+#[test]
+fn baseline_returns_real_cargo_errors_and_keeps_the_latest_report() {
+    let lab = Lab::new("fast-cargo");
+    let w = lab.connect("author");
+    lab.write(&w, "Cargo.toml", "[package]\nname='diagnostic'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+    let base = lab.land_file(&w, "src/lib.rs", "pub fn f() -> u32 { false }\n");
+    let latest = lab.land_file(&w, "src/lib.rs", "pub fn f() -> u32 { 1 }\n");
+    lab.config("aigit-test.fastCmd", "cargo check --offline --message-format=json");
+    let report = fast(&lab);
+    assert_eq!(report["main"], latest);
+    assert_eq!(report["checks"][0]["passed"], true);
+    let failure = lookup(&lab, &w, &base, "@all", "");
+    assert_eq!(failure["check"]["passed"], false);
+    assert_eq!(failure["check"]["diagnostics"][0]["code"], "E0308");
+    assert_eq!(failure["check"]["diagnostics"][0]["path"], "src/lib.rs");
+    assert_eq!(lookup(&lab, &w, &base, "@all", ""), failure);
+    assert_eq!(lab.test_status()["fast"], report);
+    assert!(!w.join("target").exists());
 }
 
 #[test]
