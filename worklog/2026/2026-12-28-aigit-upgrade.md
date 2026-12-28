@@ -24,7 +24,7 @@
 | Windows，临时目录，本机假发布地址 | `--check`、升级、`--rollback` | 都对。第一次失败：从 PowerShell 7 启动时继承了 `PSModulePath`，5.1 找不到 `Get-FileHash`，已修 |
 | Windows `install.ps1` | 装自用版后重跑，再出 0.4.1 | 不降级，有新版才换 |
 
-发布测试 28 个、升级测试 2 个、底座测试 3 个、`no_prose_match` 通过。全量级的 Linux 真打包测试 LONG_RESULT。没跑全仓测试，没在 macOS 上试，也没从真的 GitHub 地址完整下载安装过。
+发布测试 28 个、升级测试 2 个、底座测试 3 个、`no_prose_match` 通过。全量级的 Linux 真打包测试在 3c15b1407 之前的主干加本次改动上通过（335 秒）。当时主干上 aigit-test 缺 records/logs.rs 编不过，是 Mac 上任务卡 a1e722fa 还没落完。没跑全仓测试，没在 macOS 上试，也没从真的 GitHub 地址完整下载安装过。
 
 ## 还没做
 
