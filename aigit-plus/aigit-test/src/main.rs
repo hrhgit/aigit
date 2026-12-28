@@ -82,6 +82,16 @@ enum Cmd {
         #[arg(long)]
         fresh: bool,
     },
+    /// 查询指定主干提交的快检，缺少结果时在独立目录补测
+    #[command(name = "fast")]
+    FastCheck {
+        /// 完整的主干提交号
+        #[arg(long)]
+        commit: String,
+        /// 全局检查用 @all，命名块用 block:<名字>
+        #[arg(long)]
+        block: String,
+    },
     /// 列出可以设置的项（供 `aigit settings` 调用）
     Settings,
     /// 由 aigit 调用：收到事件后唤醒后台测试进程并马上退出
@@ -239,6 +249,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let report = worker::run_foreground(&discover()?, opts)?;
             let (text, code) = (render_run_text(&report), run_exit_code(&report));
             (serde_json::to_string(&report)?, text, code)
+        }
+        Cmd::FastCheck { commit, block } => {
+            let result = aigit_test::fast::lookup(&discover()?, commit, block)?;
+            let state = if result.timed_out {
+                "超时"
+            } else if result.check.passed {
+                "通过"
+            } else {
+                "失败"
+            };
+            let text = format!("{} {} {state}", short_id(&result.main), result.check.block);
+            (serde_json::to_string(&result)?, text, 0)
         }
         Cmd::Tick => return worker::tick(&discover()?).map(|()| 0),
         Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),

@@ -37,7 +37,7 @@ pub struct EvalCtx<'a> {
     pub fresh: bool,
     /// Periodic clean rebuild: pass `AIGIT_TEST_CLEAN=1` to commands.
     pub clean: bool,
-    pub(crate) fast: bool,
+    pub(crate) fast_environment: Option<String>,
     pub(crate) confirmed: Vec<aigit_plugin_kit::diagnostics::Check>,
     pub(crate) attempts: Vec<Arc<Attempt>>,
     root_trees: HashMap<String, String>,
@@ -88,7 +88,7 @@ impl<'a> EvalCtx<'a> {
             target_commit: target_commit.to_string(),
             fresh: false,
             clean: false,
-            fast: false,
+            fast_environment: None,
             confirmed: Vec::new(),
             attempts: Vec::new(),
             root_trees: HashMap::new(),
@@ -148,6 +148,20 @@ impl<'a> EvalCtx<'a> {
     pub fn cache_key(&mut self, unit: &TestUnit, commit: &str) -> Result<String> {
         let mut buf = Vec::new();
         let def = crate::evidence::unit_def(self.config, unit);
+        // Fast commands see AIGIT_TEST_COMMIT and can read outside block paths.
+        // Even a bisect probe must never borrow a different commit's outcome.
+        if let Some(environment) = &self.fast_environment {
+            for field in [
+                CACHE_VERSION,
+                &def,
+                &self.config.fingerprint,
+                environment,
+                commit,
+            ] {
+                push_field(&mut buf, field);
+            }
+            return Ok(sha256_hex(&buf));
+        }
         for field in [CACHE_VERSION, &def, &unit.key, &unit.cmd] {
             push_field(&mut buf, field);
         }
@@ -251,7 +265,7 @@ impl<'a> EvalCtx<'a> {
         })?;
         self.repo.checkout_into(&self.config.dir, commit)?;
         let run_env = RunEnv {
-            invocation: (!self.fast).then_some(Invocation {
+            invocation: self.fast_environment.is_none().then_some(Invocation {
                 main: &self.target_commit, phase: "testing", command: cmd, block: block_label,
             }),
             commit,
@@ -260,7 +274,7 @@ impl<'a> EvalCtx<'a> {
             vars: &self.config.env,
             timeout_secs: self.config.timeout_secs,
             clean: self.clean,
-            fast: self.fast,
+            fast: self.fast_environment.is_some(),
             diagnostics: false,
         };
         let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
@@ -300,7 +314,7 @@ impl<'a> EvalCtx<'a> {
             &unit.cmd
         };
         let run_env = RunEnv {
-            invocation: (!self.fast).then_some(Invocation {
+            invocation: self.fast_environment.is_none().then_some(Invocation {
                 main: &self.target_commit, phase, command, block: &unit.key,
             }),
             commit,
@@ -309,8 +323,8 @@ impl<'a> EvalCtx<'a> {
             vars: &self.config.env,
             timeout_secs: self.config.timeout_secs,
             clean: self.clean,
-            fast: self.fast,
-            diagnostics: self.fast || command.contains("--message-format"),
+            fast: self.fast_environment.is_some(),
+            diagnostics: self.fast_environment.is_some() || command.contains("--message-format"),
         };
         let run = |cmd| {
             runner::execute_command(cmd, dir, state, &run_env, |pgid| {

@@ -10,6 +10,200 @@ fn fast(lab: &Lab) -> Value {
         .unwrap()
 }
 
+fn lookup(lab: &Lab, dir: &std::path::Path, commit: &str, block: &str, flags: &str) -> Value {
+    let out = lab.aigit_raw(
+        dir,
+        &[
+            "test", "fast", "--commit", commit, "--block", block, "--json",
+        ],
+        &[
+            ("RUSTFLAGS", flags),
+            ("CODEX_THREAD_ID", dir.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.json["ok"], true);
+    assert_eq!(out.json["main"], commit);
+    assert_eq!(out.json["check"]["block"], block);
+    out.json
+}
+
+#[test]
+fn receiver_checks_latest_and_fills_skipped_baseline_without_touching_agents() {
+    let mut lab = Lab::new("fast-receiver");
+    lab.env.push(("RUSTFLAGS".into(), "receiver".into()));
+    let agent = lab.connect("agent");
+    lab.config("aigit.follow", "false");
+    let slow = lab.root.join("slow");
+    let runs = lab.root.join("runs");
+    lab.config("aigit-test.runner", "0123456789abcdef0123456789abcdef");
+    lab.config("aigit-test.cmd", &format!("touch '{}'", slow.display()));
+    lab.config(
+        "aigit-test.fastCmd",
+        &format!(
+            "echo \"$AIGIT_TEST_COMMIT\" >> '{}'; touch generated; ! grep -q broken a/file.txt",
+            runs.display()
+        ),
+    );
+    let repo = lab.repo();
+    lab.write(&repo, "a/file.txt", "broken\n");
+    lab.git(&repo, &["commit", "-qam", "B"]);
+    let b = lab.git(&repo, &["rev-parse", "HEAD"]);
+    lab.write(&repo, "a/file.txt", "fixed\n");
+    lab.git(&repo, &["commit", "-qam", "C"]);
+    let c = lab.git(&repo, &["rev-parse", "HEAD"]);
+    let advance = json!({"protocol":2,"op":"advance","commit":c,"shared":true});
+    let out = lab.aigit_raw(&repo, &["request"], &[], Some(&advance.to_string()));
+    assert_eq!(out.json["ok"], true, "{out:?}");
+    assert_eq!(lab.main(), c);
+    lab.write(&agent, "a/file.txt", "my work\n");
+    lab.git(&agent, &["add", "a/file.txt"]);
+    let index = lab.git(&agent, &["ls-files", "-s"]);
+    let event = "{\"kind\":\"main_advanced\"}\n";
+    assert_eq!(lab.call_on_event(event).0.code, 0);
+    let latest = lab.test_state_dir().join("fast/results.json");
+    lab.wait_until("receiver fast result", || latest.exists());
+    let before = fs::read(&latest).unwrap();
+    assert_eq!(lab.test_status()["fast"]["main"], c);
+    assert_eq!(lab.test_status()["fast"]["checks"][0]["passed"], true);
+    let flags = "receiver";
+    let earlier = lookup(&lab, &agent, &b, "@all", flags);
+    assert_eq!(earlier["check"]["passed"], false);
+    assert_eq!(lookup(&lab, &repo, &b, "@all", flags), earlier);
+    assert_eq!(
+        lookup(&lab, &agent, &c, "@all", flags)["check"]["passed"],
+        true
+    );
+    assert_eq!(fs::read_to_string(&runs).unwrap(), format!("{c}\n{b}\n"));
+    assert_eq!(fs::read(&latest).unwrap(), before);
+    assert!(!slow.exists());
+    assert_eq!(lab.test_run(false)["skipped"], true);
+    assert!(!slow.exists());
+    assert!(!lab.test_state_dir().join("state.db").exists());
+    assert!(!agent.join("generated").exists());
+    assert_eq!(lab.read(&agent, "a/file.txt"), "my work\n");
+    assert_eq!(lab.git(&agent, &["ls-files", "-s"]), index);
+    assert_eq!(lab.main(), c);
+}
+
+#[test]
+fn main_advance_during_baseline_lookup_wakes_latest_check() {
+    let lab = Lab::new("fast-advance");
+    let w = lab.connect("author");
+    let base = lab.main();
+    let gate = lab.root.join("release");
+    let started = lab.root.join("started");
+    let log = lab.root.join("runs");
+    lab.config("aigit-test.fastCmd", &format!(
+        "echo \"$AIGIT_TEST_COMMIT\" >> '{}'; touch '{}'; while [ ! -f '{}' ]; do sleep 0.05; done",
+        log.display(), started.display(), gate.display()
+    ));
+    let latest = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| lookup(&lab, &w, &base, "@all", "first"));
+        lab.wait_until("baseline command started", || started.exists());
+        let next = lab.land_file(&w, "b/file.txt", "new main\n");
+        let event = lab.call_on_event("{\"kind\":\"landed\"}\n").0;
+        fs::write(&gate, "go").unwrap();
+        assert_eq!(event.code, 0);
+        assert_eq!(pending.join().unwrap()["main"], base);
+        next
+    });
+    let path = lab.test_state_dir().join("fast/results.json");
+    lab.wait_until("latest fast result", || path.exists());
+    assert_eq!(lab.test_status()["fast"]["main"], latest);
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        format!("{base}\n{latest}\n")
+    );
+}
+
+#[test]
+fn concurrent_lookups_share_only_identical_checks() {
+    let lab = Lab::new("fast-share");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    let commit = lab.main();
+    let runs = lab.root.join("runs");
+    let cmd = format!(
+        "echo \"$AIGIT_TEST_BLOCK:$RUSTFLAGS\" >> '{}'",
+        runs.display()
+    );
+    lab.config("aigit-test.fastCmd", &cmd);
+    lab.config("aigit-test.block.api.cmd", "true");
+    lab.config("aigit-test.block.api.fastCmd", &cmd);
+    let barrier = std::sync::Barrier::new(2);
+    let request = |dir: &std::path::Path| {
+        barrier.wait();
+        lookup(&lab, dir, &commit, "@all", "one")
+    };
+    let first = std::thread::scope(|scope| {
+        let other = scope.spawn(|| request(&a));
+        let result = request(&b);
+        assert_eq!(other.join().unwrap(), result);
+        result
+    });
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "all:one\n");
+    let changed = lookup(&lab, &a, &commit, "@all", "two");
+    assert_ne!(first["environment"], changed["environment"]);
+    assert_eq!(lookup(&lab, &b, &commit, "@all", "one"), first);
+    lookup(&lab, &a, &commit, "block:api", "one");
+    lab.config("aigit-test.fastCmd", &format!("{cmd}; false"));
+    let changed = lookup(&lab, &b, &commit, "@all", "one");
+    assert_eq!(changed["check"]["passed"], false);
+    lab.config("aigit-test.jobs", "2");
+    assert_ne!(
+        lookup(&lab, &a, &commit, "@all", "one")["definition"],
+        changed["definition"]
+    );
+    assert_eq!(
+        fs::read_to_string(&runs).unwrap(),
+        "all:one\nall:two\napi:one\nall:one\nall:one\n"
+    );
+}
+
+#[test]
+fn disabled_or_missing_fast_check_never_runs_a_slow_command() {
+    let lab = Lab::new("fast-disabled");
+    lab.config("aigit-test.cmd", "false");
+    let commit = lab.main();
+    let request = || lab.test_cmd(&["fast", "--commit", &commit, "--block", "@all", "--json"]);
+    assert_ne!(request().code, 0);
+    lab.config("aigit-test.fastCmd", "true");
+    lab.config("aigit-test.mode", "off");
+    assert_ne!(request().code, 0);
+    assert_eq!(lab.call_on_event("{\"kind\":\"landed\"}\n").0.code, 0);
+    assert!(!lab.test_state_dir().join("fast/results.json").exists());
+    assert!(lab.test_status()["fast"].is_null());
+}
+
+#[test]
+fn foreground_commands_run_even_with_a_cached_fast_pass_and_busy_worker() {
+    let lab = Lab::new("fast-foreground");
+    let w = lab.connect("author");
+    let cmd = "cat a/file.txt; ! grep -q broken a/file.txt";
+    lab.config("aigit-test.block.api.paths", "a/**");
+    lab.config("aigit-test.block.api.cmd", cmd);
+    lab.config("aigit-test.block.other.paths", "b/**");
+    lab.config("aigit-test.block.other.cmd", "true");
+    lab.config("aigit-test.block.api.fastCmd", cmd);
+    assert_eq!(fast(&lab)["checks"][0]["passed"], true);
+    let _busy = aigit_test::state::WorkerLock::acquire_blocking(&lab.test_state_dir().join("fast"))
+        .unwrap();
+    lab.write(&w, "a/file.txt", "broken\n");
+    let local = lab.aigit_raw(&w, &["test", "local", "--json"], &[], None);
+    assert_eq!(local.code, 1, "{local:?}");
+    assert!(local.err.contains("broken"));
+    let exec = lab.aigit_raw(
+        &w,
+        &["test", "exec", "--", "sh", "-c", "cat a/file.txt; exit 7"],
+        &[],
+        None,
+    );
+    assert_eq!(exec.code, 7);
+    assert_eq!(exec.out, "broken\n");
+}
+
 #[test]
 fn compile_failure_is_confirmed_attributed_and_cleared_independently() {
     let lab = Lab::new("fast-compile");

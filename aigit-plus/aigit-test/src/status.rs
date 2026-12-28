@@ -98,7 +98,7 @@ pub struct UncoveredFile {
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fast: Option<aigit_plugin_kit::diagnostics::Results>,
+    pub fast: Option<crate::fast::Snapshot>,
     pub ok: bool,
     pub configured: bool,
     pub installed: bool,
@@ -188,7 +188,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
 
     let registration =
         repo.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit test install")?;
-    let fast = crate::fast::previous(&repo.state_dir.join("fast"))?;
+    let fast = crate::fast::snapshot(&repo.state_dir.join("fast"))?;
     Ok(StatusReport {
         fast: (fast.definition == config.fingerprint && !fast.checks.is_empty()).then_some(fast),
         ok: true,

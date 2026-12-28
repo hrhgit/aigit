@@ -61,6 +61,37 @@ pub fn spawn_worker(repo: &Repo) -> Result<()> {
     spawn_background(repo, &repo.state_dir, "_worker")
 }
 
+/// Both the event worker and a baseline query use the same isolated checkout.
+/// Wait before reading config or results, so a waiter sees the first run's
+/// evidence. Only a fast worker can recover a crashed fast command.
+pub(crate) fn fast_round<T>(
+    repo: &Repo,
+    run: impl FnOnce(&Repo, &StateDb, Config, &str) -> Result<T>,
+) -> Result<T> {
+    let mut fast = repo.clone();
+    fast.state_dir.push("fast");
+    std::fs::create_dir_all(&fast.state_dir)?;
+    let lock = WorkerLock::acquire_blocking(&fast.state_dir)?;
+    let config = Config::load(&fast)?;
+    let Some(main) = fast.main_commit()? else {
+        return err("no_main", "主干不存在");
+    };
+    let fingerprint = config.fingerprint.clone();
+    let db = StateDb::open(&fast.state_dir)?;
+    cleanup_stale_running(&db, &fast)?;
+    let result = run(&fast, &db, config, &main);
+    db.clear_finished()?;
+    drop(lock);
+    // An event can have coalesced with either kind of holder. Recheck after
+    // unlocking so the next worker can actually take the lock.
+    if repo.main_commit()?.as_deref() != Some(&main)
+        || aigit_plugin_kit::diagnostics::definition(&repo.common_dir)? != fingerprint
+    {
+        crate::fast::wake(repo, &Config::load(repo)?, false)?;
+    }
+    result
+}
+
 pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let common = repo.common_dir.to_string_lossy();
