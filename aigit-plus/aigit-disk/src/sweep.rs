@@ -244,19 +244,10 @@ fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         };
         // Consume the marker before taking any measurements, so the resulting
         // plan starts after every event covered by the marker.
-        let sweeping = repo.state_dir.join("sweeping");
-        let interrupted = sweeping.exists();
-        std::fs::File::create_new(&sweeping).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                std::fs::File::open(&sweeping)
-            } else {
-                Err(e)
-            }
-        })?;
-        let pending = pending::take(repo)?;
+        let pending = pending::begin(repo)?;
         let started_at = now();
         let clock = Instant::now();
-        let trigger = if interrupted || previous.is_some() || pending && std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() != Ok("event") {
+        let trigger = if previous.is_some() || pending && std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() != Ok("event") {
             "pending"
         } else if std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() == Ok("event") {
             "event"
@@ -265,7 +256,7 @@ fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         };
         let result = execute_locked(repo, opts, &disk, prepare(repo, opts), started_at);
         write_log(repo, started_at, trigger, clock, &result);
-        std::fs::remove_file(sweeping)?;
+        pending::finish(repo)?;
         crate::testhook::pause("before_sweep_unlock");
         drop(lock);
         crate::testhook::pause("after_sweep_unlock");

@@ -153,6 +153,43 @@ fn ready(cards: &Cards) -> Vec<&str> {
         .collect()
 }
 
+/// 对已经派出去的会话，后续消息就是一张接着做的卡。先写卡再通知，
+/// 回包丢失后用同一个消息号重试，仍只会开一张卡。
+pub fn follow_up(git: &Git, work: &Path, root: &Path, agent: &str, key: &str, text: &str) -> Result<Value> {
+    fs::create_dir_all(root)?;
+    let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+    let mut cards = Cards::load(root)?;
+    let id = if let Some(card) = cards.items.iter().find(|c| c.message.as_deref() == Some(key) && c.agent.as_deref() == Some(agent)) {
+        card.id.clone()
+    } else {
+        let Some(previous) = cards.items.iter().find(|c| {
+            c.agent.as_deref() == Some(agent) && c.plan.to.is_some()
+                && c.state == "done" && c.plan.on.is_none()
+        }) else {
+            return Ok(json!({"ok":true,"card":null}));
+        };
+        let id = cards.id()?;
+        let plan = Plan {
+            goal: Some(text.into()),
+            to: previous.plan.to.clone(),
+            model: previous.plan.model.clone(),
+            effort: previous.plan.effort.clone(),
+            bounds: previous.plan.bounds.clone(),
+            ..Plan::default()
+        };
+        let mut card = Card::queue(id.clone(), plan, None, previous.main.clone());
+        card.agent = previous.agent.clone();
+        card.dir = previous.dir.clone();
+        card.message = Some(key.into());
+        card.save(root)?;
+        cards.items.push(card);
+        id
+    };
+    drop(lock);
+    notify(git, work, &cards)?;
+    Ok(json!({"ok":true,"card":id}))
+}
+
 /// 有该做的卡就告诉登记的插件。每次给出全部，重复的由对方去掉。
 pub fn notify(git: &Git, work: &Path, cards: &Cards) -> Result<Vec<Value>> {
     let ids = ready(cards);

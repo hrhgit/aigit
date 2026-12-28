@@ -14,14 +14,14 @@ use std::io::Read;
 
 fn install_about() -> String {
     format!(
-        "接上远端：登记到 {}，写入 aigit-multi.remote 并开始多机同步",
+        "接上远端：登记到 {}、aigit.resume.multi，写入 aigit-multi.remote 并开始多机同步",
         format_point_keys(REGISTER_POINTS)
     )
 }
 
 fn uninstall_about() -> String {
     format!(
-        "退出多机同步：从 {} 撤掉登记，清除 aigit-multi.remote 等配置并注销远端现状单",
+        "退出多机同步：从 {}、aigit.resume.multi 撤掉登记，清除 aigit-multi.remote 等配置并注销远端现状单",
         format_point_keys(REGISTER_POINTS)
     )
 }
@@ -107,6 +107,8 @@ enum Cmd {
     /// 由 aigit 调用：标准输入一行一个事件，仅在需要时拉起同步程序
     #[command(name = "on-event")]
     OnEvent,
+    #[command(name = "_resume", hide = true)]
+    Resume,
 }
 
 fn main() {
@@ -196,6 +198,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Forget { machine } => {
             let (val, text) = forget::run(&repo, machine)?;
             cli.global.say(val, text);
+        }
+        Cmd::Resume => {
+            if !repo.is_daemon_running()? && aigit_multi::config::Config::load(&repo)?.idle_exit == 0 {
+                events::handle(&repo)?;
+            }
         }
         Cmd::OnEvent => {
             let mut sink = Vec::new();

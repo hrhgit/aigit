@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 
 pub(crate) fn mark(repo: &Repo) -> Result<()> {
+    crate::remove::DiskWorkspace::open_or_create(&repo.state_dir).map_err(crate::remove::map_error)?;
     match File::create_new(repo.state_dir.join("pending")) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
@@ -14,12 +15,27 @@ pub(crate) fn mark(repo: &Repo) -> Result<()> {
     }
 }
 
-pub(crate) fn take(repo: &Repo) -> Result<bool> {
+/// 持锁先记下正在做，再取走待办。新事件仍能在本轮结束前留下下一轮的标记。
+pub(crate) fn begin(repo: &Repo) -> Result<bool> {
+    let path = repo.state_dir.join("sweeping");
+    let interrupted = path.exists();
+    if !interrupted {
+        File::create_new(&path)?;
+    }
     match fs::remove_file(repo.state_dir.join("pending")) {
         Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(interrupted),
         Err(e) => Err(e.into()),
     }
+}
+
+pub(crate) fn finish(repo: &Repo) -> Result<()> {
+    fs::remove_file(repo.state_dir.join("sweeping"))?;
+    Ok(())
+}
+
+pub(crate) fn due(repo: &Repo) -> bool {
+    exists(repo) || repo.state_dir.join("sweeping").exists()
 }
 
 pub(crate) fn exists(repo: &Repo) -> bool {
@@ -30,7 +46,7 @@ pub(crate) fn spawn(repo: &Repo, trigger: &str) -> Result<()> {
     crate::remove::check_optional_regular_file(&repo.sweep_log_path(), "disk/sweep.log")
         .map_err(crate::remove::map_error)?;
     platform::spawn_detached(
-        &std::env::current_exe()?,
+        &platform::invoked_exe()?,
         &["sweep"],
         &repo.common_dir,
         &repo.sweep_log_path(),

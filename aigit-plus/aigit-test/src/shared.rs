@@ -18,6 +18,7 @@ const RUNNER: &str = "aigit-test.runner";
 const ENVIRONMENT: &str = "aigit-test.environment";
 const POINT: &str = "aigit-multi.fact.test";
 const REF: &str = "refs/aigit/facts/test";
+pub(crate) const PENDING_FACT: &str = "pending_fact";
 
 pub(crate) fn parse_runner(value: &str) -> Result<Option<String>> {
     match value {
@@ -86,6 +87,9 @@ pub fn configure(repo: &Repo, runner: &str, environment: Option<&str>) -> Result
         }
         changed = true;
     }
+    if changed_source && let Some(db) = StateDb::open_if_exists(&repo.state_dir)? {
+        db.conn().execute("DELETE FROM meta WHERE key=?1", [PENDING_FACT])?;
+    }
     if (changed_source || runner != "self") && repo.read_ref(REF)?.is_some() {
         repo.delete_ref(REF)?;
         changed = true;
@@ -153,8 +157,9 @@ struct Problem {
     files: Vec<String>,
 }
 
-pub(crate) fn publish(
-    repo: &Repo,
+/// 结论和本轮数据一起提交。写引用失败时保留原来的结论，重试不必重跑测试。
+pub(crate) fn stage(
+    tx: &rusqlite::Transaction<'_>,
     db: &StateDb,
     config: &Config,
     main: &str,
@@ -195,12 +200,20 @@ pub(crate) fn publish(
         problems,
         gone: gone::snapshot(db, config)?,
     };
-    let data = serde_json::to_vec(&fact)?;
+    crate::state::set_meta_tx(tx, PENDING_FACT, &serde_json::to_string(&fact)?)
+}
+
+pub(crate) fn publish(repo: &Repo, db: &StateDb) -> Result<()> {
+    let Some(data) = db.get_meta(PENDING_FACT)? else {
+        return Ok(());
+    };
     let oid = repo
-        .run_input(&["hash-object", "-w", "--stdin"], Some(&data))?
+        .run_input(&["hash-object", "-w", "--stdin"], Some(data.as_bytes()))?
         .checked(|| "写测试结论".into())?
         .text();
-    repo.update_ref(REF, &oid)
+    repo.update_ref(REF, &oid)?;
+    db.conn().execute("DELETE FROM meta WHERE key=?1", [PENDING_FACT])?;
+    Ok(())
 }
 
 pub(crate) fn db_dir(repo: &Repo, config: &Config) -> PathBuf {
@@ -297,7 +310,7 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     if repo.main_commit()?.as_ref() != Some(&main) {
         return Ok("other_main");
     }
-    round_commit::commit_round(&db, &plan, &main, 0)?;
+    round_commit::commit_round(&db, config, &plan, &main, 0)?;
     round_commit::flush_pending_note(repo, &db)?;
     deliver::flush_pending_tells(repo, &db, config)?;
     Ok("settled")

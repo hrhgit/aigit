@@ -341,6 +341,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-resume"
+version = "0.4.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-review"
 version = "0.4.0"
 dependencies = [

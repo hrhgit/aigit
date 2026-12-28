@@ -55,8 +55,8 @@ aigit setup --remote origin --machine-name desktop
 
 | 命令 | 做什么 | 状态 |
 |---|---|---|
-| `aigit multi install <远端> [--dry-run] [--moved] [--main-only]`（完整模式选项见上表） | 接上远端并写 `aigit-multi.remote`，登记 `aigit.onEvent` 和 `aigit.status`，跑第一轮并拉起后台常驻。需要服务时加 `--service` | 已做 |
-| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 登记，再持 `round.lock` 注销并清扫所管理的远端引用、清掉 `aigit-multi.remote` 等配置和 `multi/` 目录。独立的子插件登记由各家管理；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
+| `aigit multi install <远端> [--dry-run] [--moved] [--main-only]`（完整模式选项见上表） | 接上远端并写 `aigit-multi.remote`，登记 `aigit.onEvent`、`aigit.status` 和 `aigit.resume.multi`，跑第一轮并拉起后台常驻。需要服务时加 `--service` | 已做 |
+| `aigit multi uninstall [--json]` | 先撤掉 `aigit.onEvent`、`aigit.status` 和 `aigit.resume.multi` 登记，再持 `round.lock` 注销并清扫所管理的远端引用、清掉 `aigit-multi.remote` 等配置和 `multi/` 目录。独立的子插件登记由各家管理；远端清理失败时留着远端配置以便联网重跑补清；本机中心、主干、改动不动 | 已做 |
 | `aigit multi stop [--json]` | 写本机 `aigit-multi.paused=true`，等常驻正常放锁退出后返回（保留配置与远端身份，可重跑） | 已做 |
 | `aigit multi start [--json]` | 清掉 `aigit-multi.paused` 并启动后台常驻，下一轮照常补齐停着期间两边内容（可重跑） | 已做 |
 | `aigit multi run [--once [--json]]` | 同步程序。前台跑时在标准错误先印远端、问远端间隔和 Ctrl-C 退出提示；已有常驻在跑时说“同步程序已在运行（PID n）”并退出 0。`--once` 等 `round.lock`（最多 30 秒）自己跑一轮，不因常驻在跑就跳过；常驻模式不收 `--json` | 已做 |
@@ -68,7 +68,7 @@ aigit setup --remote origin --machine-name desktop
 
 - **两把锁**：`<数据目录>/multi/daemon.lock`（同时只跑一个常驻，活着就拿着）；`<数据目录>/multi/round.lock`（跑一轮、`forget`、`uninstall`、`install` 写阶段拿，最多等 30 秒，等不到报 `busy`）。
 - **拉起（`on-event`）**：读完标准输入，探测 `daemon.lock`；已在跑时立即退出（0 个 git 进程）；未停用（`aigit-multi.paused` 不为 `true`）且没人拿锁即脱开拉起后台 `aigit-multi run`。被事件拉起的 `run` 若见 `daemon.lock` 正被拿着，等 1 秒再看一次，仍被拿着才退出。
-- **常驻循环**：只有一处算“下次何时醒”，正常轮询按 `pollInterval`，本机事件与远端通知可以提前唤醒。连接正常每分钟核对一次，欠推时按节流间隔再试。出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；默认 `idleExit = 0` 不因闲着退出，设非 0 时有出错或欠推（`push_deferred`）也不退；每轮醒来比对启动时的程序文件（保留 `current` 软链/联接路径，先用文件身份+长度+修改时间快判，有变再算 FNV-1a-64 内容摘要），已换成新版本就记日志放锁退出、下一次事件拉起新程序（读不到文件时不退出）；找本机 `aigit` 优先用 `AIGIT_EXE`，其次同目录，最后查 `PATH`；起中心流失败时同一原因记一次日志、写入 `last_round`（错码 `center`）并出 `center` 警报；轮询中心用 `AIGIT_NO_RUNNER=1` 只读流，每轮独立开流、跑完即关，不留僵尸子进程；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；发现不再登记、`aigit-multi.remote` 没了或 `aigit-multi.paused=true` 即正常放锁退出。
+- **常驻循环**：只有一处算“下次何时醒”，正常轮询按 `pollInterval`，本机事件与远端通知可以提前唤醒。连接正常每分钟核对一次，欠推时按节流间隔再试。出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；默认 `idleExit = 0` 不因闲着退出，设非 0 时有出错或欠推（`push_deferred`）也不退；每轮醒来比对启动时的程序文件（保留 `current` 软链/联接路径，先用文件身份+长度+修改时间快判，有变再算 FNV-1a-64 内容摘要），已换成新版本就记日志、放锁并沿原启动路径交接（读不到文件时不退出）；找本机 `aigit` 优先用 `AIGIT_EXE`，其次同目录，最后查 `PATH`；起中心流失败时同一原因记一次日志、写入 `last_round`（错码 `center`）并出 `center` 警报；轮询中心用 `AIGIT_NO_RUNNER=1` 只读流，每轮独立开流、跑完即关，不留僵尸子进程；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；发现不再登记、`aigit-multi.remote` 没了或 `aigit-multi.paused=true` 即正常放锁退出。
 - **`<数据目录>/multi/` 目录**（`uninstall` 全删）：`daemon.lock`、`round.lock`、`state.json`、`daemon.log`（超过 1 MiB 原地截掉前半）。
 
 `state.json` 保存运行记录，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
@@ -112,7 +112,7 @@ aigit setup --remote origin --machine-name desktop
 | `aigit-multi.also` | 只拉的远端名，可多值 | 无 | 已做 |
 | `aigit-multi.notify` | 启用变化通知 | `false` | 已做 |
 | `aigit-multi.waitCommand` | 自定义等待命令，每条连接通过 `AIGIT_MULTI_REMOTE` 标明远端 | 无 | 已做 |
-| `aigit-multi.service` | 登录服务的登记标记，由安装和卸载命令维护 | 无 | 已做 |
+| `aigit-multi.service` | 登录和定时任务的登记标记，由安装和卸载命令维护 | 无 | 已做 |
 | `aigit-multi.drafts` | 版本提供方，`off` 停用 | `v1:versions` | 已做 |
 | `aigit-multi.fact.<名字>` | `v1:publish`、`v1:receive` 或 `v1:both` | 无 | 已做 |
 | `aigit-multi.factRefresh.<名字>` | 对已登记发布的事实提供方调用 `refresh` 的最短间隔，单位为秒 | `0` 表示不调用 | 已做 |

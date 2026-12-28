@@ -226,6 +226,7 @@ fn update_unrun_failing_blocks(
 /// a single `BEGIN IMMEDIATE` transaction.
 pub(crate) fn commit_round(
     db: &StateDb,
+    config: &Config,
     round: &RoundPlan,
     main_commit: &str,
     gone_cutoff: i64,
@@ -325,6 +326,7 @@ pub(crate) fn commit_round(
             state::set_meta_tx(&tx, META_RUNS_SINCE_REFRESH, &runs.to_string())?;
         }
     }
+    crate::shared::stage(&tx, db, config, main_commit, round)?;
     tx.commit()?;
     Ok(())
 }

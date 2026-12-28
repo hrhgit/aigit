@@ -10,13 +10,13 @@ use aigit_plugin_kit::aigit::format_point_keys;
 
 fn install_about() -> String {
     format!(
-        "登记到 {}，落地后自动在后台测主干",
+        "登记到 {}、aigit.resume.test，落地后自动在后台测主干",
         format_point_keys(REGISTER_POINTS)
     )
 }
 
 fn uninstall_about() -> String {
-    format!("从 {} 撤掉登记", format_point_keys(REGISTER_POINTS))
+    format!("从 {}、aigit.resume.test 撤掉登记", format_point_keys(REGISTER_POINTS))
 }
 
 #[derive(Parser)]

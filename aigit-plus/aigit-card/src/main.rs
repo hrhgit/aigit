@@ -84,6 +84,16 @@ enum Action {
         #[arg(long)]
         error: Option<String>,
     },
+    /// 给派出去的会话追加一条有编号的消息。
+    #[command(hide = true)]
+    FollowUp {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        text: String,
+    },
     Install,
     Uninstall,
     Status,
@@ -116,6 +126,11 @@ fn run(global: &Global, action: Action) -> Result<()> {
     }
     if matches!(action, Action::Status) {
         return status(global, &git, &Cards::load(&root)?);
+    }
+    if let Action::FollowUp { agent, key, text } = action {
+        let answer = assign::follow_up(&git, &global.start()?, &root, &agent, &key, &text)?;
+        global.say(&answer, &answer);
+        return Ok(());
     }
     if matches!(action, Action::Resume) {
         let mut cards = Cards::load(&root)?;
@@ -173,7 +188,18 @@ fn run(global: &Global, action: Action) -> Result<()> {
     let mut lines = Vec::new();
     let created = matches!(action, Action::New { .. });
     if writing {
+        let ending = matches!(action, Action::End { .. });
         let index = write(&git, &root, &mut cards, action, agent, &work)?;
+        if ending {
+            let card = &mut cards.items[index];
+            if card.agent.is_none() && card.plan.to.is_some()
+                && let Some(turn) = history.turns.iter().rfind(|t|
+                    t.dir == card.dir && Some(&t.agent) == card.plan.to.as_ref() && t.start >= card.start)
+            {
+                card.agent = Some(turn.identity());
+                card.save(&root)?;
+            }
+        }
         if let Err(error) = history
             .collect(&git, &work, &mut cards)
             .and_then(|()| facts::publish(&git, &cards, &history))

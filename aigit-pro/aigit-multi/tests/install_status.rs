@@ -493,7 +493,7 @@ fn assert_install_config_and_events(a: &common::Machine) -> (BTreeSet<String>, B
         .collect();
     assert_eq!(
         hook_added,
-        ["aigit.onevent", "aigit.status"]
+        ["aigit.onevent", "aigit.status", "aigit.resume.multi"]
             .into_iter()
             .map(str::to_string)
             .collect()

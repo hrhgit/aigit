@@ -84,6 +84,7 @@ pub fn test_commit(
     main_commit: &str,
     opts: RunOpts,
 ) -> Result<RunReport> {
+    crate::shared::publish(repo, db)?;
     flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
     let last_tested = db.get_meta("last_tested")?;
@@ -157,7 +158,7 @@ pub fn test_commit(
         cold_start,
     )?;
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
-    commit_round(db, &round, main_commit, gone_cutoff)?;
+    commit_round(db, config, &round, main_commit, gone_cutoff)?;
     let path = repo.state_dir.join("results.json");
     if !ctx.confirmed.is_empty() || path.exists() {
         let results = aigit_plugin_kit::diagnostics::Results {
@@ -172,7 +173,7 @@ pub fn test_commit(
             false,
         )?;
     }
-    crate::shared::publish(repo, db, config, main_commit, &round)?;
+    crate::shared::publish(repo, db)?;
     let note = flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
 

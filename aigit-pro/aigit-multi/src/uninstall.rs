@@ -36,7 +36,8 @@ pub fn uninstall(repo: &Repo) -> Result<(Value, String)> {
         false,
     )?;
     let reg_installed = reg["installed"].as_bool().unwrap_or(false);
-    let reg_changed = reg["changed"].as_bool().unwrap_or(false);
+    let reg_changed = reg["changed"].as_bool().unwrap_or(false)
+        | aigit_plugin_kit::resume::register(repo, NAME, false)?;
     let still: Vec<String> = reg["still"]
         .as_array()
         .map(|arr| {

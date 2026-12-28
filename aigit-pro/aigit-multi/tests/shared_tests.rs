@@ -350,6 +350,29 @@ fn a_different_runner_and_an_old_manifest_cannot_confirm_a_new_main() {
 }
 
 #[test]
+fn failed_fact_publication_resumes_without_retesting_or_a_new_landing() {
+    let c = Cluster::new("shared-resume", &["ci", "client"]);
+    let (ci, client) = (&c.machines[0], &c.machines[1]);
+    install(&c);
+    let marker = c.root.join("runs");
+    for m in [ci, client] {
+        m.config("aigit-test.cmd", &format!("echo tested >> '{}'", marker.display()));
+    }
+    let lock = ci.repo().join(".git/refs/aigit/facts/test.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    call(ci, &["test", "run"], 2);
+    std::fs::remove_file(lock).unwrap();
+    call(ci, &["test", "_resume"], 0);
+    common::wait_for("补发测试结论", || ci.local_refs("refs/aigit/facts/test").len() == 1);
+    ci.run_once_ok();
+    client.run_once_ok();
+    assert_eq!(call(client, &["test", "run"], 0)["passed"], true);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "tested\n");
+    c.stop_and_assert_clean();
+}
+
+#[test]
 fn changing_the_runner_environment_reexecutes_and_timeouts_stay_unverified() {
     let c = Cluster::new("shared-evidence", &["ci", "client"]);
     let (ci, client) = (&c.machines[0], &c.machines[1]);

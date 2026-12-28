@@ -16,13 +16,13 @@ use std::path::PathBuf;
 
 fn install_about() -> String {
     format!(
-        "登记到 {}，开启自动清缓存和状态汇报",
+        "登记到 {}、aigit.resume.disk，开启自动清缓存和状态汇报",
         format_point_keys(REGISTER_POINTS)
     )
 }
 
 fn uninstall_about() -> String {
-    format!("从 {} 撤掉登记", format_point_keys(REGISTER_POINTS))
+    format!("从 {}、aigit.resume.disk 撤掉登记", format_point_keys(REGISTER_POINTS))
 }
 
 #[derive(Parser)]

@@ -267,19 +267,10 @@ fn agy_connect_failure_keeps_idle_and_retries_after_fresh_log() {
 
     let live = FakeAgy::start(&token);
     write_agy_log(&scene, "cli-20261207_130000.log", "sess-conn", live.port);
-    let (c2, _) = tell_cmd(
-        &scene,
-        "a",
-        &[
-            "--key",
-            "k",
-            "--todo",
-            "--to-responsible",
-            "--text",
-            "aigit-test：连接失败对照",
-        ],
-    );
-    assert_eq!(c2, 0);
+    let mut cmd = std::process::Command::new(super::common::bin_dir().join("aigit-agent"));
+    scene.env(&mut cmd);
+    let output = cmd.current_dir(&scene.repo).arg("_resume").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(live.take().len(), 1);
     assert_eq!(scene.agent_status("a")["woken"]["ok"], true);
 }

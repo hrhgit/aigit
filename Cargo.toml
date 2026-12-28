@@ -24,6 +24,7 @@ members = [
     "aigit-plus/aigit-plugins",
     "aigit-plus/aigit-readfs",
     "aigit-plus/aigit-review",
+    "aigit-plus/aigit-resume",
     "aigit-plus/aigit-setup",
     "aigit-plus/aigit-test",
     "aigit-plus/aigit-web",

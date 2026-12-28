@@ -81,7 +81,7 @@ pub fn handle(repo: &Repo, input: &[u8]) -> Result<()> {
         .as_ref()
         .is_some_and(|st| is_state_tight_now(&cfg, st));
 
-    if !crate::pending::exists(repo) && !repo.state_dir.join("sweeping").exists() && !should_trigger(
+    if !crate::pending::due(repo) && !should_trigger(
         &cfg,
         state.as_ref(),
         now(),
@@ -91,11 +91,12 @@ pub fn handle(repo: &Repo, input: &[u8]) -> Result<()> {
         return Ok(());
     }
 
+    if input.is_empty() && fsutil::probe_lock_busy(&repo.lock_path())? {
+        return Ok(());
+    }
     crate::pending::mark(repo)?;
     if fsutil::probe_lock_busy(&repo.lock_path())? {
-        if fsutil::probe_lock_busy(&repo.lock_path())? {
-            return Ok(());
-        }
+        return Ok(());
     }
     crate::pending::spawn(repo, "event")
 }

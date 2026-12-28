@@ -52,7 +52,11 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         }
         slot
     } else {
-        let slot = slot::take(git, cwd, files)?;
+        let slot = if card["message"].is_string() {
+            slot::hold(files, text(card, "dir"))?
+        } else {
+            slot::take(git, cwd, files)?
+        };
         let (dir, log) = (slot.dir.to_string_lossy(), log.to_string_lossy());
         center::command_json(
             cwd,
@@ -125,6 +129,9 @@ fn stdin(running: &FileLock) -> Result<Stdio> {
 /// 这张卡最近用的会话。从请求记录里按目录找，四家都有。
 fn session(cwd: &Path, id: &str) -> Result<Option<String>> {
     let card = show(cwd, id)?;
+    if card["message"].is_string() {
+        return Ok(text(&card, "agent").split_once('/').map(|(_, session)| session.to_owned()));
+    }
     let turns = center::command_json(cwd, &["agent", "turns", "--json"])?;
     Ok(turns["turns"]
         .as_array()

@@ -257,6 +257,21 @@ fn refresh_recovers_the_last_landing_without_another_event() {
 }
 
 #[test]
+fn a_timed_out_round_is_retried_on_refresh_without_a_new_commit() {
+    let lab = Lab::new("retry-timeout");
+    let marker = lab.root.join("ran");
+    lab.config("aigit-test.timeout", "1");
+    lab.config("aigit-test.cmd", &format!(
+        "if [ ! -f '{0}' ]; then touch '{0}'; sleep 10; fi", marker.display()
+    ));
+    assert_eq!(lab.test_cmd(&["install"]).code, 0);
+    let timed_out = lab.test_cmd(&["run", "--json"]);
+    assert_eq!(timed_out.json["units"][0]["timed_out"], true, "{timed_out:?}");
+    assert_eq!(lab.test_cmd(&["_resume"]).code, 0);
+    lab.wait_until("timeout retried", || lab.test_status()["last_passed"] == lab.main());
+}
+
+#[test]
 fn corrupted_state_db_recovers_and_recomputes() {
     let lab = Lab::new("corrupt-db");
     lab.git(&lab.repo(), &["config", "aigit-test.cmd", "exit 0"]);

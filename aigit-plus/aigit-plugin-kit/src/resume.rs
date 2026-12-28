@@ -3,6 +3,8 @@ use crate::{Error, Result, aigit, git::Git, platform};
 use std::process::Command;
 use std::time::Duration;
 
+pub mod service;
+
 const PREFIX: &str = "aigit.resume.";
 
 pub fn register(git: &Git, name: &str, enabled: bool) -> Result<bool> {

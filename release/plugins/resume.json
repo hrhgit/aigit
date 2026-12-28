@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "resume",
+  "entrypoints": ["aigit-resume"],
+  "interfaces": {"kernel_request": 2},
+  "capabilities": {"commands": ["resume"], "points": []}
+}

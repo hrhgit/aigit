@@ -43,7 +43,7 @@ fn record(git: &Git, id: &str, agent: &str, attempt: &Value, claim: bool) -> Res
     }
     if matches!(
         attempt["outcome"]["status"].as_str(),
-        Some("steered" | "queued" | "delivered" | "uncertain")
+        Some("steered" | "queued" | "delivered" | "uncertain" | "dispatched")
     ) {
         recipients.insert(agent.to_owned(), attempt.clone());
     } else {
@@ -66,6 +66,7 @@ pub fn deliver(
     }
     let saved = receipts(git)?;
     let filter = agent_filter.map(split_address);
+    let dispatch_enabled = git.config_local("aigit-card.ready.dispatch")?.as_deref() == Some("v1");
     let mut live = None;
     let mut history = None;
     let mut results = Vec::new();
@@ -77,6 +78,22 @@ pub fn deliver(
                 if filter.is_none_or(|(host, _)| host == agent) {
                     attempts.push(receipt.clone());
                 }
+            }
+        }
+        if attempts.is_empty() && directed && dispatch_enabled
+            && let Some((agent, session)) = message.to_agent.as_deref().map(split_address)
+            && let Some(session) = session.or_else(|| message.target_session())
+            && filter.is_none_or(|(host, id)| host == agent && id.is_none_or(|id| id == session))
+        {
+            let address = format!("{agent}/{session}");
+            let response = aigit_plugin_kit::center::command_json(start, &[
+                "card", "follow-up", "--agent", &address, "--key", &message.id,
+                "--text", &format_message(message), "--json",
+            ])?;
+            if let Some(card) = response["card"].as_str() {
+                let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
+                record(git, &message.id, agent, &attempt, false)?;
+                attempts.push(attempt);
             }
         }
         if attempts.is_empty() || message.to_agent.is_none() {

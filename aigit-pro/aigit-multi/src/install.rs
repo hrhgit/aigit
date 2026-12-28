@@ -394,6 +394,8 @@ fn step4_configure_and_register(
     )
     .map_err(|e| step_err(4, "写配置与登记", e))?;
     changed |= reg["changed"].as_bool().unwrap_or(false);
+    changed |= aigit_plugin_kit::resume::register(repo, NAME, true)
+        .map_err(|e| step_err(4, "写配置与登记", e))?;
     changed |= ensure_program_config(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
 
     let cfg = Config::load(repo).map_err(|e| step_err(4, "写配置与登记", e))?;

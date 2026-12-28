@@ -42,7 +42,7 @@ fn wake(repo: &Repo, refresh: bool) -> Result<()> {
                 eprintln!("aigit-test：快速检查未启动：{err}");
             }
             if config.is_active() && !config.receives() && !is_worker_locked(&repo.state_dir)?
-                && (!refresh || untested_commit_readonly(repo)?.is_some()) {
+                && (!refresh || untested_commit_readonly(repo, true)?.is_some()) {
                 spawn_worker(repo)?;
             }
         }
@@ -71,7 +71,14 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
 
 /// What there is to test now: the configuration, main and the state, when
 /// testing is on and a round is due (main is new, or the configuration changed).
-fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
+/// 超时和可恢复的投递失败由下一次触发再试。放锁复查时只查新工作，
+/// 同一次触发不能因为超时或收件人仍不在而一直重跑。
+fn retry_due(db: &StateDb) -> Result<bool> {
+    Ok(!evidence::unverified(db)?.is_empty()
+        || db.list_blocks()?.iter().any(|b| b.timed_out || deliver::is_retryable_held(b)))
+}
+
+fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb)>> {
     let config = Config::load(repo)?;
     if !config.is_active() || config.receives() {
         return Ok(None);
@@ -80,7 +87,7 @@ fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
         return Ok(None);
     };
     let db = StateDb::open(&repo.state_dir)?;
-    if !evidence::round_due(&db, &config, &main)? {
+    if !(evidence::round_due(&db, &config, &main)? || retry && retry_due(&db)?) {
         return Ok(None);
     }
     Ok(Some((config, main, db)))
@@ -89,7 +96,7 @@ fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
 /// Read-only post-drop check for whether main still needs testing or pending
 /// notifications remain from a prior crash, without opening `state.db` writable
 /// or quarantining outside `worker.lock`.
-fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
+fn untested_commit_readonly(repo: &Repo, retry: bool) -> Result<Option<String>> {
     let config = Config::load(repo)?;
     if !config.is_active() || config.receives() {
         return Ok(None);
@@ -99,9 +106,12 @@ fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
     };
     let due = match StateDb::open_if_exists(&repo.state_dir)? {
         Some(db) => {
-            deliver::has_pending_tells(&db)?
+            db.get_meta(crate::shared::PENDING_FACT)?.is_some()
+                || db.get_running()?.is_some()
+                || deliver::has_pending_tells(&db)?
                 || round_commit::has_pending_note(&db)?
                 || evidence::round_due(&db, &config, &main)?
+                || retry && retry_due(&db)?
         }
         None => true,
     };
@@ -124,6 +134,7 @@ pub(crate) fn cleanup_stale_running(db: &StateDb, repo: &Repo) -> Result<()> {
 /// Background worker loop: holds `worker.lock`, tests latest `refs/aigit/main`
 /// repeatedly until no new landings remain, then rechecks after dropping the lock.
 pub fn run_worker(repo: &Repo) -> Result<()> {
+    let mut retry = true;
     loop {
         let Some(lock) = WorkerLock::try_acquire(&repo.state_dir)? else {
             return Ok(());
@@ -131,12 +142,14 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         let tested = (|| -> Result<()> {
             if let Ok(db) = StateDb::open(&repo.state_dir) {
                 cleanup_stale_running(&db, repo)?;
+                crate::shared::publish(repo, &db)?;
                 round_commit::flush_pending_note(repo, &db)?;
                 if let Ok(config) = Config::load(repo) {
                     deliver::flush_pending_tells(repo, &db, &config)?;
                 }
             }
-            while let Some((config, main, db)) = untested(repo)? {
+            while let Some((config, main, db)) = untested(repo, retry)? {
+                retry = false;
                 engine::test_commit(repo, &db, &config, &main, RunOpts::default())?;
             }
             Ok(())
@@ -147,7 +160,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         drop(lock);
         tested?;
         // Post-drop recheck: close the race where a landing arrived right before `drop(lock)`.
-        if untested_commit_readonly(repo)?.is_none() {
+        if untested_commit_readonly(repo, false)?.is_none() {
             return Ok(());
         }
     }
@@ -183,7 +196,7 @@ fn should_wake_worker(
     force_all: bool,
     run_ok: bool,
 ) -> bool {
-    let Ok(Some(latest)) = untested_commit_readonly(repo) else {
+    let Ok(Some(latest)) = untested_commit_readonly(repo, false) else {
         return false;
     };
     if latest != main {

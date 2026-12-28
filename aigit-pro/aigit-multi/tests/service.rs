@@ -46,12 +46,14 @@ fn one_command_previews_installs_repeats_and_removes_the_login_service() {
     assert_eq!(installed.json["also"], dry.json["also"]);
     let path = fs::read_dir(cfg.join("systemd/user"))
         .unwrap()
-        .next()
+        .find(|entry| entry.as_ref().unwrap().path().extension().unwrap() == "service")
         .unwrap()
         .unwrap()
         .path();
     let generated = fs::read_to_string(&path).unwrap();
     assert!(generated.contains("run --login"));
+    let timer = fs::read_to_string(path.with_extension("timer")).unwrap();
+    assert!(timer.contains("OnUnitInactiveSec=60s"));
     assert!(generated.contains(a.repo().to_str().unwrap()));
     assert_eq!(a.status_json()["service"], true);
     let again = a.multi_env(&args, &env);
@@ -69,8 +71,9 @@ fn one_command_previews_installs_repeats_and_removes_the_login_service() {
     let off = a.multi_env(&["uninstall", "--json"], &env);
     assert_eq!(off.code, 0, "{off:?}");
     assert!(!path.exists());
+    assert!(!path.with_extension("timer").exists());
     let calls = fs::read_to_string(cfg.join("operations")).unwrap();
-    assert!(calls.contains("--user enable aigit-multi-"));
-    assert!(calls.contains("--user disable aigit-multi-"));
+    assert!(calls.contains("--user enable --now aigit-multi-"));
+    assert!(calls.contains("--user disable --now aigit-multi-"));
     c.stop_and_assert_clean();
 }
