@@ -116,9 +116,8 @@ fn due_round(db: &StateDb, config: &Config, main: &str, retry: bool) -> Result<O
     if !retry {
         return Ok(None);
     }
-    let definition = evidence::config_def_for(config);
     let used = db.get_meta(evidence::META_AUTO_RETRY)?.as_deref()
-        == Some(&evidence::retry_identity(main, &definition));
+        == Some(&evidence::retry_identity(main, config));
     if used {
         return Ok(None);
     }

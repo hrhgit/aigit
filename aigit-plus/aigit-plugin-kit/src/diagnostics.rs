@@ -4,6 +4,7 @@ pub mod review;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::Path;
 
@@ -15,6 +16,35 @@ pub struct Diagnostic {
     line: u64,
     column: u64,
     source: String,
+    /// Digest of the compiler's headline message without line/column numbers.
+    #[serde(default)]
+    pub message_digest: String,
+}
+
+/// Parsed Cargo `--message-format=json` output: complete compiler errors (if the
+/// build failed cleanly) and targets that finished compiling (`compiler-artifact`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CargoOutput {
+    pub diagnostics: Option<Vec<Diagnostic>>,
+    pub built_targets: Vec<String>,
+}
+
+#[derive(Default)]
+struct TargetArtifacts {
+    has_dual: bool,
+    dual_normal: bool,
+    dual_test: bool,
+    other: bool,
+}
+
+impl TargetArtifacts {
+    fn is_built(&self) -> bool {
+        if self.has_dual {
+            self.dual_normal && self.dual_test
+        } else {
+            self.other
+        }
+    }
 }
 
 fn primary(item: &Value) -> Option<Diagnostic> {
@@ -25,6 +55,11 @@ fn primary(item: &Value) -> Option<Diagnostic> {
     if code.is_empty() {
         return None;
     }
+    let message_digest = body["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::hash::sha256_hex(s.as_bytes()))
+        .unwrap_or_default();
     Some(Diagnostic {
         code,
         target: item["target"]["name"].as_str()?.to_owned(),
@@ -34,29 +69,86 @@ fn primary(item: &Value) -> Option<Diagnostic> {
         source: crate::hash::sha256_hex(
             &serde_json::to_vec(&(spans, &body["message"], &body["children"])).ok()?,
         ),
+        message_digest,
     })
+}
+
+fn record_artifact(artifacts: &mut BTreeMap<String, TargetArtifacts>, item: &Value) {
+    let Some(name) = item["target"]["name"].as_str().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let is_dual = item["target"]["kind"].as_array().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .any(|k| matches!(k.as_str(), Some("lib" | "bin")))
+    });
+    let entry = artifacts.entry(name.to_owned()).or_default();
+    if is_dual {
+        entry.has_dual = true;
+        if item["profile"]["test"] == true {
+            entry.dual_test = true;
+        } else {
+            entry.dual_normal = true;
+        }
+    } else {
+        entry.other = true;
+    }
+}
+
+/// Parse Cargo JSON lines for both complete compiler errors and compiled targets.
+/// For `lib` and `bin`, both normal (`profile.test == false`) and test
+/// (`profile.test == true`) artifacts must be observed to count as built;
+/// other target kinds need only one artifact.
+pub fn cargo_output(input: impl BufRead) -> CargoOutput {
+    let mut errors = Vec::new();
+    let mut complete = false;
+    let mut valid_errors = true;
+    let mut artifacts: BTreeMap<String, TargetArtifacts> = BTreeMap::new();
+
+    for line in input.lines() {
+        let Ok(line) = line else {
+            valid_errors = false;
+            break;
+        };
+        if !line.trim_start().starts_with('{') {
+            continue;
+        }
+        let Ok(item) = serde_json::from_str::<Value>(&line) else {
+            valid_errors = false;
+            continue;
+        };
+        if item["reason"] == "compiler-artifact" {
+            record_artifact(&mut artifacts, &item);
+        }
+        if valid_errors {
+            if complete {
+                valid_errors = false;
+            } else {
+                complete = item["reason"] == "build-finished" && item["success"] == false;
+                if item["reason"] == "compiler-message" && item["message"]["level"] == "error" {
+                    match primary(&item) {
+                        Some(diag) => errors.push(diag),
+                        None => valid_errors = false,
+                    }
+                }
+            }
+        }
+    }
+    errors.sort();
+    let diagnostics = (valid_errors && complete && !errors.is_empty()).then_some(errors);
+    let built_targets = artifacts
+        .into_iter()
+        .filter_map(|(name, state)| state.is_built().then_some(name))
+        .collect();
+    CargoOutput {
+        diagnostics,
+        built_targets,
+    }
 }
 
 /// A partial set cannot prove that every local error was already present.
 pub fn cargo_errors(input: impl BufRead) -> Option<Vec<Diagnostic>> {
-    let mut errors = Vec::new();
-    let mut complete = false;
-    for line in input.lines() {
-        let line = line.ok()?;
-        if !line.trim_start().starts_with('{') {
-            continue;
-        }
-        let item: Value = serde_json::from_str(&line).ok()?;
-        if complete {
-            return None;
-        }
-        complete = item["reason"] == "build-finished" && item["success"] == false;
-        if item["reason"] == "compiler-message" && item["message"]["level"] == "error" {
-            errors.push(primary(&item)?);
-        }
-    }
-    errors.sort();
-    (complete && !errors.is_empty()).then_some(errors)
+    cargo_output(input).diagnostics
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -111,5 +203,70 @@ mod tests {
         assert_ne!(cargo_errors(complete(&item).as_bytes()).unwrap(), errors);
         item["message"]["code"] = Value::Null;
         assert!(cargo_errors(format!("{original}\n{item}").as_bytes()).is_none());
+    }
+
+    #[test]
+    fn message_digest_ignores_line_moves_and_defaults_empty_on_old_json() {
+        let make = |line: u64, msg: &str| {
+            format!(
+                "{}\n{}",
+                json!({
+                    "reason": "compiler-message",
+                    "target": {"name": "cli"},
+                    "message": {
+                        "level": "error",
+                        "message": msg,
+                        "code": {"code": "E0308"},
+                        "spans": [{"is_primary": true, "file_name": "src/lib.rs", "line_start": line, "column_start": 4}]
+                    }
+                }),
+                json!({"reason": "build-finished", "success": false})
+            )
+        };
+        let a = &cargo_errors(make(10, "mismatched types").as_bytes()).unwrap()[0];
+        let b = &cargo_errors(make(25, "mismatched types").as_bytes()).unwrap()[0];
+        let c = &cargo_errors(make(10, "cannot find value").as_bytes()).unwrap()[0];
+        assert_ne!(a, b, "exact Diagnostic equality still tracks line numbers");
+        assert!(!a.message_digest.is_empty());
+        assert_eq!(a.message_digest, b.message_digest);
+        assert_ne!(a.message_digest, c.message_digest);
+
+        let old_json = r#"{"code":"E0308","target":"cli","path":"src/lib.rs","line":1,"column":2,"source":"abc"}"#;
+        let old: Diagnostic = serde_json::from_str(old_json).unwrap();
+        assert_eq!(old.message_digest, "");
+    }
+
+    #[test]
+    fn cargo_output_tracks_built_targets_with_dual_profiles_for_lib_and_bin() {
+        let lines = [
+            // `lib_only_normal`: only profile.test=false -> NOT built
+            json!({"reason":"compiler-artifact","target":{"name":"lib_only_normal","kind":["lib"]},"profile":{"test":false}}),
+            // `lib_both`: both normal and test -> built
+            json!({"reason":"compiler-artifact","target":{"name":"lib_both","kind":["lib"]},"profile":{"test":false}}),
+            json!({"reason":"compiler-artifact","target":{"name":"lib_both","kind":["lib"]},"profile":{"test":true}}),
+            // `bin_only_test`: only profile.test=true -> NOT built
+            json!({"reason":"compiler-artifact","target":{"name":"bin_only_test","kind":["bin"]},"profile":{"test":true}}),
+            // `bin_both`: both normal and test -> built
+            json!({"reason":"compiler-artifact","target":{"name":"bin_both","kind":["bin"]},"profile":{"test":false}}),
+            json!({"reason":"compiler-artifact","target":{"name":"bin_both","kind":["bin"]},"profile":{"test":true}}),
+            // `it_test`: kind=["test"] -> single artifact is enough -> built
+            json!({"reason":"compiler-artifact","target":{"name":"it_test","kind":["test"]},"profile":{"test":true}}),
+            // `build_script`: kind=["custom-build"] -> single artifact -> built
+            json!({"reason":"compiler-artifact","target":{"name":"build_script","kind":["custom-build"]},"profile":{"test":false}}),
+            // Failing error in another target
+            json!({"reason":"compiler-message","target":{"name":"broken"},"message":{"level":"error","message":"boom","code":{"code":"E0308"},"spans":[{"is_primary":true,"file_name":"src/lib.rs","line_start":1,"column_start":1}]}}),
+            json!({"reason":"build-finished","success":false}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = cargo_output(lines.as_bytes());
+        assert_eq!(parsed.diagnostics.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            parsed.built_targets,
+            vec!["bin_both", "build_script", "it_test", "lib_both"]
+        );
     }
 }

@@ -24,7 +24,11 @@ pub struct RunOutcome {
     pub(crate) system: Option<Box<aigit_plugin_kit::diagnostics::build::System>>,
     pub passed: bool,
     pub diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
+    /// Targets that finished building (`compiler-artifact`) during this run.
+    pub built_targets: Vec<String>,
     pub timed_out: bool,
+    /// True when the command could not start (spawn failed, or exit code 126/127).
+    pub not_run: bool,
     pub output_tail: String,
     /// Parsed JUnit XML test cases when report globs were configured and parsed cleanly.
     pub test_cases: Option<Vec<TestCase>>,
@@ -111,19 +115,44 @@ pub fn execute_command(
         Some(Duration::from_secs(env.timeout_secs)),
         on_pgid,
     );
+    let is_not_run_code = |code: Option<i32>| matches!(code, Some(126 | 127));
     if let Some(record) = &mut attempt {
         let (state, code) = match &end {
             Ok(owned::End::Exited(status)) if status.success() => ("pass", status.code()),
+            Ok(owned::End::Exited(status)) if is_not_run_code(status.code()) => {
+                ("not_run", status.code())
+            }
             Ok(owned::End::Exited(status)) if status.code().is_some() => ("fail", status.code()),
             Ok(owned::End::Exited(_) | owned::End::Interrupted(_)) => ("interrupted", None),
             Ok(owned::End::Timeout) => ("timeout", None),
+            Err(e) if e.is_code("exec") => ("not_run", None),
             Err(_) => ("unfinished", None),
         };
         record.finish(state_dir, &mut output, state, code)?;
     }
-    let end = end?;
     let duration_ms = started.elapsed().as_millis() as u64;
     let (cpu_user_ms, cpu_sys_ms) = platform::cpu_delta(cpu_before, platform::children_cpu());
+    let end = match end {
+        Ok(end) => end,
+        Err(e) if e.is_code("exec") => {
+            return Ok(RunOutcome {
+                attempt: attempt.map(Arc::new),
+                system,
+                passed: false,
+                diagnostics: Vec::new(),
+                built_targets: Vec::new(),
+                timed_out: false,
+                not_run: true,
+                output_tail: e.message,
+                test_cases: None,
+                report_error: None,
+                duration_ms,
+                cpu_user_ms,
+                cpu_sys_ms,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     if let owned::End::Interrupted(signal) = end {
         return Err(Error::new(
             "interrupted",
@@ -135,14 +164,17 @@ pub fn execute_command(
     {
         return Err(Error::new("interrupted", "测试命令被信号终止"));
     }
-    let diagnostics =
-        if env.diagnostics && matches!(&end, owned::End::Exited(status) if !status.success()) {
-            output.rewind()?;
-            aigit_plugin_kit::diagnostics::cargo_errors(std::io::BufReader::new(&output))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let not_run = matches!(&end, owned::End::Exited(status) if is_not_run_code(status.code()));
+    let (diagnostics, built_targets) = if env.diagnostics
+        && !not_run
+        && matches!(&end, owned::End::Exited(status) if !status.success())
+    {
+        output.rewind()?;
+        let parsed = aigit_plugin_kit::diagnostics::cargo_output(std::io::BufReader::new(&output));
+        (parsed.diagnostics.unwrap_or_default(), parsed.built_targets)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     if let Some(record) = &mut attempt
         && !diagnostics.is_empty()
         && record.diagnostics.status == "complete"
@@ -163,7 +195,9 @@ pub fn execute_command(
             system,
             passed: false,
             diagnostics,
+            built_targets,
             timed_out: true,
+            not_run: false,
             output_tail,
             test_cases: None,
             report_error: None,
@@ -175,9 +209,11 @@ pub fn execute_command(
     Ok(RunOutcome {
         attempt: attempt.map(Arc::new),
         system,
-        passed: status.success(),
+        passed: !not_run && status.success(),
         diagnostics,
+        built_targets,
         timed_out: false,
+        not_run,
         output_tail: tail,
         test_cases: None,
         report_error: None,

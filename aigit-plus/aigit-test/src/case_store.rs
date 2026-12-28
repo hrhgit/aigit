@@ -196,10 +196,13 @@ mod tests {
     fn incremental_sync_handles_thousands_of_tests_without_rewriting_unchanged() {
         let (dir, db) = temp_db("bulk");
         let mut cases: Vec<TestCase> = (0..3000)
-            .map(|i| TestCase {
-                name: format!("suite::test_{i:04}"),
-                status: CaseStatus::Pass,
-                file: Some(format!("tests/t{}.rs", i % 50)),
+            .map(|i| {
+                TestCase::new(
+                    "suite",
+                    format!("test_{i:04}"),
+                    CaseStatus::Pass,
+                    Some(format!("tests/t{}.rs", i % 50)),
+                )
             })
             .collect();
 
@@ -226,11 +229,7 @@ mod tests {
         // Modify 1 test, delete 1 test, add 1 test -> only 3 SQLite row mutations!
         cases[10].status = CaseStatus::Skip;
         cases.remove(20);
-        cases.push(TestCase {
-            name: "suite::test_new".to_string(),
-            status: CaseStatus::Pass,
-            file: None,
-        });
+        cases.push(TestCase::new("suite", "test_new", CaseStatus::Pass, None));
         let changes_before = db.conn().total_changes();
         let st3 = db.sync_test_cases("block:big", &prev1, &cases).unwrap();
         assert_eq!(
@@ -274,11 +273,7 @@ mod tests {
         // Restoring `s::t1` as Pass clears the alarm.
         db.resolve_restored_gone_alarms(
             "block:a",
-            &[TestCase {
-                name: "s::t1".to_string(),
-                status: CaseStatus::Pass,
-                file: None,
-            }],
+            &[TestCase::new("s", "t1", CaseStatus::Pass, None)],
         )
         .unwrap();
         assert!(db.list_gone_alarms(0).unwrap().is_empty());

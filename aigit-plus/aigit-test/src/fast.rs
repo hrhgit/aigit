@@ -37,6 +37,12 @@ pub struct Observation {
     pub definition: String,
     pub environment: String,
     pub timed_out: bool,
+    #[serde(default)]
+    pub not_run: bool,
+    #[serde(default)]
+    pub built_targets: Vec<String>,
+    #[serde(default)]
+    pub output_tail: String,
     pub check: Check,
     #[serde(default)]
     pub system: Option<aigit_plugin_kit::diagnostics::build::System>,
@@ -151,6 +157,9 @@ fn observe(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<Obser
         definition: ctx.config.fingerprint.clone(),
         environment: ctx.fast_environment.clone().unwrap(),
         timed_out: outcome.timed_out,
+        not_run: outcome.not_run,
+        built_targets: outcome.built_targets,
+        output_tail: outcome.output_tail,
         system: outcome.system.map(|system| *system),
         check: Check {
             block: unit.key.clone(),
@@ -160,8 +169,10 @@ fn observe(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<Obser
             ..Check::default()
         },
     };
-    fs::create_dir_all(dir)?;
-    write_private_atomic(&path, &serde_json::to_vec(&result)?, false, false)?;
+    if !result.not_run {
+        fs::create_dir_all(dir)?;
+        write_private_atomic(&path, &serde_json::to_vec(&result)?, false, false)?;
+    }
     Ok(result)
 }
 
@@ -257,6 +268,12 @@ fn inspect(
             .iter()
             .find(|c| old.definition == fingerprint && c.block == unit.key);
         let observation = observe(ctx, unit, main)?;
+        if observation.not_run {
+            if let Some(prev) = before {
+                next.checks.push(prev.clone());
+            }
+            continue;
+        }
         let mut check = observation.check;
         if !check.passed && !observation.timed_out {
             if let Some(prev) = before.filter(|c| !c.passed) {

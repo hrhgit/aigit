@@ -22,7 +22,8 @@ pub fn parse_junit_xml(
 
 struct ActiveCase {
     depth: usize,
-    name: String,
+    classname: String,
+    case_name: String,
     status: CaseStatus,
     file: Option<String>,
 }
@@ -248,17 +249,13 @@ impl<'a> XmlParser<'a> {
                 if name_attr.is_empty() {
                     return Err("testcase 缺少 name 属性".to_string());
                 }
-                let full_name = if class_attr.is_empty() {
-                    name_attr.to_string()
-                } else {
-                    format!("{class_attr}::{name_attr}")
-                };
                 let file = find_attr(attrs, "file")
                     .and_then(|f| normalize_case_file(f, self.test_dir))
                     .or_else(|| self.suite_files.last().cloned().flatten());
                 self.current_case = Some(ActiveCase {
                     depth,
-                    name: full_name,
+                    classname: class_attr.to_string(),
+                    case_name: name_attr.to_string(),
                     status: CaseStatus::Pass,
                     file,
                 });
@@ -292,11 +289,12 @@ impl<'a> XmlParser<'a> {
         {
             merge_case(
                 &mut self.cases,
-                TestCase {
-                    name: active.name,
-                    status: active.status,
-                    file: active.file,
-                },
+                TestCase::new(
+                    active.classname,
+                    active.case_name,
+                    active.status,
+                    active.file,
+                ),
             );
         }
     }
@@ -439,31 +437,36 @@ mod tests {
         assert_eq!(
             cases,
             vec![
-                TestCase {
-                    name: "bare_test".to_string(),
-                    status: CaseStatus::Pass,
-                    file: Some("tests/math.py".to_string()),
-                },
-                TestCase {
-                    name: "tests.math::test_add".to_string(),
-                    status: CaseStatus::Pass,
-                    file: Some("tests/math.py".to_string()),
-                },
-                TestCase {
-                    name: "tests.math::test_err".to_string(),
-                    status: CaseStatus::Fail,
-                    file: Some("tests/math.py".to_string()),
-                },
-                TestCase {
-                    name: "tests.math::test_skip".to_string(),
-                    status: CaseStatus::Skip,
-                    file: Some("tests/math.py".to_string()),
-                },
-                TestCase {
-                    name: "tests.math::test_sub".to_string(),
-                    status: CaseStatus::Fail,
-                    file: Some("tests/sub.py".to_string()),
-                },
+                TestCase::new(
+                    "",
+                    "bare_test",
+                    CaseStatus::Pass,
+                    Some("tests/math.py".into())
+                ),
+                TestCase::new(
+                    "tests.math",
+                    "test_add",
+                    CaseStatus::Pass,
+                    Some("tests/math.py".into()),
+                ),
+                TestCase::new(
+                    "tests.math",
+                    "test_err",
+                    CaseStatus::Fail,
+                    Some("tests/math.py".into()),
+                ),
+                TestCase::new(
+                    "tests.math",
+                    "test_skip",
+                    CaseStatus::Skip,
+                    Some("tests/math.py".into()),
+                ),
+                TestCase::new(
+                    "tests.math",
+                    "test_sub",
+                    CaseStatus::Fail,
+                    Some("tests/sub.py".into()),
+                ),
             ]
         );
     }

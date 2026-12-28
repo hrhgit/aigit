@@ -48,8 +48,12 @@ pub(crate) struct RoundPlan {
     /// Definitions of the units concluded this round (`unit_defs`).
     pub defs: BTreeMap<String, String>,
     /// Failures this round did not confirm on main: rechecks that timed out,
-    /// and named failures left alone by a suite-only round.
+    /// `not_run` units, and named failures left alone by a suite-only round.
     pub unverified: BTreeSet<String>,
+    /// Units whose command could not start this round (exit 126/127 or spawn failure).
+    pub not_run: BTreeMap<String, crate::state::NotRunRecord>,
+    /// Units that ran (pass, fail, or timeout) this round and should clear any prior `not_run` alarm.
+    pub cleared_not_run: BTreeSet<String>,
     /// Whether this round settled every named block (it is not suite-only).
     pub part_round: bool,
     /// The configuration this round ran under (`meta['config_def']`).
@@ -161,9 +165,21 @@ pub(crate) fn finalize_round(
         .summaries
         .iter()
         .any(|s| s.block == "all" && s.state != "pass" && !s.unverified);
-    let write_note =
-        !inconclusive || (!problems.is_empty() && (!base.suite_only || confirmed_by_suite));
-    round.note_text = write_note.then(|| notify::build_note(&round.summaries, &problems));
+    let suite_not_run = round
+        .summaries
+        .iter()
+        .any(|s| s.block == "all" && s.not_run);
+    let has_not_run = !round.not_run.is_empty();
+    let write_note = !inconclusive
+        || (!problems.is_empty() && (!base.suite_only || confirmed_by_suite))
+        || (has_not_run && (!base.suite_only || suite_not_run));
+    round.note_text = write_note.then(|| {
+        if problems.is_empty() && has_not_run {
+            notify::build_not_run_note(&round.not_run)
+        } else {
+            notify::build_note_with_not_run(&round.summaries, &problems, &round.not_run)
+        }
+    });
     round.pending_tells = deliver::plan_failures(
         base.existing.values(),
         failing,
@@ -316,11 +332,17 @@ pub(crate) fn commit_round(
             )?;
         }
     }
+    state::update_not_run_tx(
+        &tx,
+        &round.not_run,
+        &round.cleared_not_run,
+        &round.pruned_keys,
+    )?;
     if round.automatic_retry {
         state::set_meta_tx(
             &tx,
             evidence::META_AUTO_RETRY,
-            &evidence::retry_identity(main_commit, &round.config_def),
+            &evidence::retry_identity(main_commit, config),
         )?;
     }
     state::set_meta_tx(&tx, "last_tested", main_commit)?;

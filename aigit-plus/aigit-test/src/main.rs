@@ -303,7 +303,7 @@ const EXIT_FAILED: i32 = 1;
 /// `aigit test run`：没测成（没配命令、`mode=off`、超时、命令起不来）时的退出码。
 const EXIT_NOT_TESTED: i32 = 2;
 
-/// 通过 0；有块真失败 1；没测成（跳过，或失败的块全是超时）2。
+/// 通过 0；有块真失败 1；没测成（跳过，或失败的块全是超时或没跑起来）2。
 fn run_exit_code(r: &RunReport) -> i32 {
     if r.skipped {
         return EXIT_NOT_TESTED;
@@ -312,7 +312,7 @@ fn run_exit_code(r: &RunReport) -> i32 {
         return 0;
     }
     let failed: Vec<_> = r.units.iter().filter(|u| u.state != "pass").collect();
-    if !failed.is_empty() && failed.iter().all(|u| u.timed_out) {
+    if !failed.is_empty() && failed.iter().all(|u| u.timed_out || u.not_run) {
         EXIT_NOT_TESTED
     } else {
         EXIT_FAILED
@@ -348,7 +348,9 @@ fn render_run_text(r: &RunReport) -> String {
         if u.cached {
             line.push_str("（复用结果）");
         }
-        if u.unverified {
+        if u.not_run {
+            line.push_str("（没跑起来）");
+        } else if u.unverified {
             line.push_str("（复核超时，待复核；旧失败仍记在原提交上）");
         } else if u.timed_out {
             line.push_str("（超时）");
@@ -393,6 +395,7 @@ mod tests {
                     state: (*state).into(),
                     cached: false,
                     timed_out: *timed_out,
+                    not_run: *state == "not_run",
                     culprit: None,
                     failed_tests: Vec::new(),
                     report_error: None,

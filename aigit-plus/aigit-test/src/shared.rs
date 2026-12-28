@@ -533,6 +533,7 @@ pub(crate) fn report(repo: &Repo, config: &Config, main: &str, opts: RunOpts) ->
             state: rec.state,
             cached: true,
             timed_out: false,
+            not_run: false,
             culprit: rec.culprit_commit,
             failed_tests: rec.failed_tests,
             report_error: None,

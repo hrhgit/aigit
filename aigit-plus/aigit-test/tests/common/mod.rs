@@ -453,7 +453,11 @@ pub fn expected_run_code(r: &Value) -> i32 {
     }
     let units = r["units"].as_array().cloned().unwrap_or_default();
     let failed: Vec<&Value> = units.iter().filter(|u| u["state"] != "pass").collect();
-    if !failed.is_empty() && failed.iter().all(|u| u["timed_out"] == true) {
+    if !failed.is_empty()
+        && failed
+            .iter()
+            .all(|u| u["timed_out"] == true || u["not_run"] == true)
+    {
         2
     } else {
         1

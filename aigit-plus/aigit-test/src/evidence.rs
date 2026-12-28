@@ -41,8 +41,15 @@ pub(crate) const META_UNVERIFIED: &str = "unverified";
 /// The main and definition whose completed automatic supplement used the budget.
 pub(crate) const META_AUTO_RETRY: &str = "auto_retry";
 
-pub(crate) fn retry_identity(main: &str, definition: &str) -> String {
-    format!("{main}:{definition}")
+pub(crate) fn retry_identity(main: &str, config: &Config) -> String {
+    let mut buf = Vec::new();
+    push_field(&mut buf, main);
+    push_field(&mut buf, &config_def_for(config));
+    for (k, v) in &config.env {
+        push_field(&mut buf, k);
+        push_field(&mut buf, v);
+    }
+    sha256_hex(&buf)
 }
 
 /// The main of the last round that settled every named block (`part` mode).
@@ -183,12 +190,13 @@ impl Evidence {
                 units.push(unit);
                 continue;
             }
-            if failing
-                && (rec.timed_out
-                    || self.prev_unverified.contains(&unit.key)
-                    || (unit.whole_tree && tree_changed(repo, rec, main)?))
+            if self.prev_unverified.contains(&unit.key)
+                || (failing
+                    && (rec.timed_out || (unit.whole_tree && tree_changed(repo, rec, main)?)))
             {
-                self.rechecks.insert(unit.key.clone());
+                if failing {
+                    self.rechecks.insert(unit.key.clone());
+                }
                 units.push(unit);
             }
         }

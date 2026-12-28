@@ -47,9 +47,53 @@ impl CaseStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestCase {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub classname: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub case_name: String,
     pub status: CaseStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+}
+
+impl TestCase {
+    pub fn new(
+        classname: impl Into<String>,
+        case_name: impl Into<String>,
+        status: CaseStatus,
+        file: Option<String>,
+    ) -> Self {
+        let classname = classname.into();
+        let case_name = case_name.into();
+        let name = full_case_name(&classname, &case_name);
+        Self {
+            name,
+            classname,
+            case_name,
+            status,
+            file,
+        }
+    }
+
+    pub fn class(&self) -> &str {
+        &self.classname
+    }
+
+    pub fn raw_name(&self) -> &str {
+        if self.case_name.is_empty() {
+            &self.name
+        } else {
+            &self.case_name
+        }
+    }
+}
+
+pub fn full_case_name(classname: &str, case_name: &str) -> String {
+    if classname.is_empty() {
+        case_name.to_string()
+    } else {
+        format!("{classname}::{case_name}")
+    }
 }
 
 /// Remove existing files matching `patterns` under `root` before running a test

@@ -123,6 +123,7 @@ fn apply_bisect_result(
                     state: "failing".to_string(),
                     cached,
                     timed_out: outcome.timed_out,
+                    not_run: false,
                     culprit: Some(commit),
                     failed_tests,
                     report_error,
@@ -132,7 +133,7 @@ fn apply_bisect_result(
             }
             let verified = !observed.is_empty() && *observed == outcome.diagnostics;
             let failed = (failed_tests, failed_files);
-            start_failing(rec, "failing", &commit, Some(last_good), outcome, failed);
+            start_failing(rec, "failing", &commit, Some(last_good), *outcome, failed);
             rec.culprit_commit = Some(commit.clone());
             deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &commit);
             if verified && rec.told_dir.is_some() {
@@ -216,6 +217,7 @@ pub(crate) fn summary_from(
         state: rec.state.clone(),
         cached,
         timed_out: rec.timed_out,
+        not_run: false,
         culprit: rec.culprit_commit.clone(),
         failed_tests: rec.failed_tests.clone(),
         report_error,

@@ -27,6 +27,8 @@ pub struct UnitSummary {
     pub state: String,
     pub cached: bool,
     pub timed_out: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_run: bool,
     pub culprit: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed_tests: Vec<String>,
@@ -307,6 +309,35 @@ pub(crate) fn settle_eval(
         .unwrap_or_else(|| BlockRecord::new_ok(unit.key.clone(), unit.name.clone()));
     let report_error = eval.outcome.report_error.clone();
     let mut item = crate::shared::Item::evaluated(ctx.config, unit, &eval);
+    if eval.outcome.not_run {
+        // Command failed to start (missing tool / exit 126/127): preserve existing
+        // block record untouched, do not bisect or notify, record `not_run` alarm.
+        round.unverified.insert(unit.key.clone());
+        round.not_run.insert(
+            unit.key.clone(),
+            crate::state::NotRunRecord {
+                block_key: unit.key.clone(),
+                block: unit.name.clone(),
+                command: unit.cmd.clone(),
+                reason: eval.outcome.output_tail.clone(),
+                since: crate::now(),
+            },
+        );
+        round.items.insert(unit.key.clone(), item);
+        round.summaries.push(UnitSummary {
+            block: unit.name.clone(),
+            state: "not_run".to_string(),
+            cached: false,
+            timed_out: false,
+            not_run: true,
+            culprit: None,
+            failed_tests: Vec::new(),
+            report_error: None,
+            unverified: true,
+        });
+        return Ok(());
+    }
+    round.cleared_not_run.insert(unit.key.clone());
     if is_recheck && eval.outcome.timed_out {
         // A recheck that timed out concludes nothing: the record stays as it
         // was, and the time-out is not kept, so the next round runs it again.
@@ -368,6 +399,7 @@ pub(crate) fn settle_eval(
         state: "pass".to_string(),
         cached: eval.cached,
         timed_out: false,
+        not_run: false,
         culprit: None,
         failed_tests: Vec::new(),
         report_error,

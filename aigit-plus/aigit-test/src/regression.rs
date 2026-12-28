@@ -448,11 +448,8 @@ mod tests {
     }
 
     fn tc(name: &str, status: CaseStatus, file: Option<&str>) -> TestCase {
-        TestCase {
-            name: name.to_string(),
-            status,
-            file: file.map(str::to_string),
-        }
+        let (class, case) = name.split_once("::").unwrap_or(("", name));
+        TestCase::new(class, case, status, file.map(str::to_string))
     }
 
     #[test]

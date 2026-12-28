@@ -84,7 +84,10 @@ pub struct EvalResult {
 }
 
 pub enum BisectResult {
-    Culprit { commit: String, outcome: RunOutcome },
+    Culprit {
+        commit: String,
+        outcome: Box<RunOutcome>,
+    },
     Flaky,
     HistoryRewritten,
 }
@@ -405,9 +408,9 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Remember `outcome` under `key`, with the timeout it ran under.
-    /// Transient JUnit report errors are never cached so they do not stick for 30 days.
+    /// Transient JUnit report errors and `not_run` outcomes are never cached.
     pub(crate) fn remember(&self, key: &str, unit: &TestUnit, outcome: &RunOutcome) -> Result<()> {
-        if outcome.report_error.is_some() {
+        if outcome.report_error.is_some() || outcome.not_run {
             return Ok(());
         }
         self.db
@@ -491,7 +494,7 @@ impl<'a> EvalCtx<'a> {
         }
         self.repo.checkout_into(&self.config.dir, commit)?;
         let (mut outcome, reads) = self.run_recording(unit, commit, phase)?;
-        if !unit.report.is_empty() && !outcome.timed_out {
+        if !unit.report.is_empty() && !outcome.timed_out && !outcome.not_run {
             match junit::read_reports(&self.config.dir, &unit.report) {
                 Ok(cases) => {
                     if cases.iter().any(|c| c.status == CaseStatus::Fail) {
@@ -586,7 +589,7 @@ pub fn bisect_unit(
             DrillStep::Culprit { good, bad, outcome } => {
                 cur_good = good;
                 cur_bad = bad;
-                cur_outcome = *outcome;
+                cur_outcome = outcome;
             }
             DrillStep::Flaky => return Ok(BisectResult::Flaky),
         }
@@ -607,7 +610,9 @@ enum DrillStep {
 }
 
 fn outcome_label(outcome: &RunOutcome) -> &'static str {
-    if outcome.timed_out {
+    if outcome.not_run {
+        "not_run"
+    } else if outcome.timed_out {
         "timeout"
     } else if outcome.passed {
         "pass"
@@ -668,7 +673,7 @@ fn drill_merge_culprit(
                 BisectResult::Culprit { commit, outcome } => DrillStep::Culprit {
                     good: sub_good,
                     bad: commit,
-                    outcome: Box::new(outcome),
+                    outcome,
                 },
                 BisectResult::Flaky => DrillStep::Flaky,
                 BisectResult::HistoryRewritten => unreachable!(),
@@ -726,6 +731,6 @@ fn confirm_boundary(
     let _ = ctx.remember(&bad_key, unit, &bad_runs[1]);
     Ok(BisectResult::Culprit {
         commit: bad.to_string(),
-        outcome: bad_runs.swap_remove(1),
+        outcome: Box::new(bad_runs.swap_remove(1)),
     })
 }

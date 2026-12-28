@@ -227,6 +227,28 @@ fn collect_state_items(
         &mut held,
         &mut alarms,
     )?;
+    for (key, rec) in db.list_not_run()? {
+        if !config.has_unit_key(&key) {
+            continue;
+        }
+        let reason = crate::notify::short_not_run_reason(&rec.reason);
+        alarms.push(AlarmInfo {
+            dir: None,
+            kind: "not_run".to_string(),
+            text: format!(
+                "块 {} 的测试命令没跑起来（{}）：{}。若缺少工具，请用 git config --add aigit-test.env PATH=<工具目录>:$PATH 补齐 PATH",
+                rec.block, rec.command, reason
+            ),
+            since: rec.since,
+            block: rec.block,
+            subsequent_failures: 0,
+            culprit_commit: None,
+            gone_tests: Vec::new(),
+            skipped_tests: Vec::new(),
+            added_tests: Vec::new(),
+            files: Vec::new(),
+        });
+    }
     alarms.extend(uncovered_alarms(db, config)?);
     collect_gone_items(db, config, &mut held, &mut alarms)?;
     Ok((failures, held, alarms))

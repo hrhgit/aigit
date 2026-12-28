@@ -17,6 +17,7 @@ mod local;
 mod main_words;
 mod merge_trunk;
 mod owned_commands;
+mod per_item;
 mod pipe;
 mod records;
 mod regressions;

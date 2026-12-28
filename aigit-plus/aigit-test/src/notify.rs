@@ -302,6 +302,28 @@ pub fn same_result(existing_note: Option<&str>, new: &str) -> bool {
 }
 
 pub fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> String {
+    build_note_with_not_run(summaries, problems, &std::collections::BTreeMap::new())
+}
+
+pub fn build_not_run_note(
+    not_run: &std::collections::BTreeMap<String, crate::state::NotRunRecord>,
+) -> String {
+    let mut lines = vec!["tests: 没跑起来".to_string()];
+    for rec in not_run.values() {
+        lines.push(format!(
+            "- {}：没跑起来（{}）",
+            rec.block,
+            short_not_run_reason(&rec.reason)
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn build_note_with_not_run(
+    summaries: &[UnitSummary],
+    problems: &[&BlockRecord],
+    not_run: &std::collections::BTreeMap<String, crate::state::NotRunRecord>,
+) -> String {
     if problems.is_empty() {
         let ran: Vec<&str> = summaries
             .iter()
@@ -327,8 +349,28 @@ pub fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> Strin
             culprits.push(c);
         }
     }
-    if problems.iter().all(|b| b.state == "flaky") {
+    for rec in not_run.values() {
+        details.push(format!(
+            "{}：没跑起来（{}）",
+            rec.block,
+            short_not_run_reason(&rec.reason)
+        ));
+    }
+    if problems.iter().all(|b| b.state == "flaky") && not_run.is_empty() {
         return notes::format_tests_flaky(&details);
     }
     notes::format_tests_fail(&details, &culprits)
+}
+
+pub fn short_not_run_reason(raw: &str) -> String {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("命令无法启动");
+    let mut out: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        out.push_str("...");
+    }
+    out
 }
