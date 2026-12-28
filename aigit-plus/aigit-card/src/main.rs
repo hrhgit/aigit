@@ -128,7 +128,20 @@ fn main() {
 }
 
 fn run(global: &Global, action: Action) -> Result<()> {
-    let dirs = git::discover_dirs(&global.start()?, false)?;
+    let start = global.start()?;
+    let dirs = git::discover_dirs(&start, false)?;
+    if dirs.worktree.is_none()
+        && matches!(
+            action,
+            Action::AgentTurnStart
+                | Action::New { .. }
+                | Action::Edit { id: None, .. }
+                | Action::Done { id: None, .. }
+                | Action::Drop { id: None, .. }
+        )
+    {
+        return err("not_a_worktree", "请在工作目录中运行");
+    }
     let git = Git {
         data_dir: dirs.data_dir(),
         common_dir: dirs.common_dir,
@@ -142,33 +155,34 @@ fn run(global: &Global, action: Action) -> Result<()> {
         return status(global, &git, &Cards::load(&root)?);
     }
     if let Action::FollowUp { agent, key, text } = action {
-        let answer = assign::follow_up(&git, &global.start()?, &root, &agent, &key, &text)?;
+        let answer = assign::follow_up(&git, &start, &root, &agent, &key, &text)?;
         global.say(&answer, &answer);
         return Ok(());
     }
     if matches!(action, Action::Tick) {
         let mut cards = Cards::load(&root)?;
         facts::load(&root, &mut cards)?;
-        let told = assign::notify(&git, &global.start()?, &cards, &[])?;
+        let told = assign::notify(&git, &start, &cards, &[])?;
         if told.iter().any(|v| v["ok"] != true) {
             return err("dispatch", format!("派工失败：{}", json!(told)));
         }
         return Ok(());
     }
     if matches!(action, Action::MultiFacts) {
-        let answer = facts::serve(&git, &global.start()?, &root)?;
+        let answer = facts::serve(&git, &start, &root)?;
         global.say(&answer, &answer);
         return Ok(());
     }
-    let work = dirs
-        .worktree
-        .ok_or_else(|| Error::new("not_a_worktree", "请在工作目录中运行"))?;
-    let dir = work.to_string_lossy();
+    let work = dirs.worktree.as_deref().unwrap_or(&start);
     if matches!(action, Action::AgentTurnStart) {
-        return opening(&git, &root, &work);
+        return opening(&git, &root, work);
     }
-    let history = History::read(&work);
-    let agent = history.agent(&dir);
+    let history = History::read(work);
+    // 公共 git 目录只供查仓库，不能用继承的 AIGIT_AGENT 认领当前会话。
+    let agent = dirs
+        .worktree
+        .as_ref()
+        .and_then(|dir| history.agent(&dir.to_string_lossy()));
     let writing = matches!(
         action,
         Action::New { .. }
@@ -190,7 +204,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             whole = cards.items[cards.find(id)?].plan.clone();
         }
         whole.update(plan.clone());
-        vetted = assign::vet(&work, &whole)?;
+        vetted = assign::vet(work, &whole)?;
     }
     let lock = if writing {
         fs::create_dir_all(&root)?;
@@ -207,7 +221,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
         let ending = matches!(action, Action::End { .. });
         let stopping = matches!(action, Action::Stop { .. });
         let dropping = matches!(action, Action::Drop { .. });
-        let index = write(&git, &root, &mut cards, action, agent, &work)?;
+        let index = write(&git, &root, &mut cards, action, agent, work)?;
         if ending {
             let card = &mut cards.items[index];
             if card.agent.is_none()
@@ -218,14 +232,14 @@ fn run(global: &Global, action: Action) -> Result<()> {
             }
         }
         if let Err(error) = history
-            .collect(&git, &work, &mut cards)
+            .collect(&git, work, &mut cards)
             .and_then(|()| facts::publish(&git, &cards, &history))
         {
             eprintln!("更新任务卡事实失败：{error}");
         }
         drop(lock);
         let dropped = dropping.then(|| cards.items[index].id.clone());
-        let told = assign::notify(&git, &work, &cards, dropped.as_slice())?;
+        let told = assign::notify(&git, work, &cards, dropped.as_slice())?;
         let card = &cards.items[index];
         lines.push(format!(
             "{} {} {}",
@@ -256,13 +270,13 @@ fn run(global: &Global, action: Action) -> Result<()> {
         }
         describe_related(&cards, index, false, &mut answer, &mut lines);
     } else {
-        history.collect(&git, &work, &mut cards)?;
+        history.collect(&git, work, &mut cards)?;
         match action {
             Action::Show { id, recent } => {
                 let card = &cards.items[cards.find(&id)?];
                 answer["card"] = history.detail(card);
                 if let Some(last) = recent {
-                    answer["card"]["recent"] = assign::recent(&work, &history, card, last)?;
+                    answer["card"]["recent"] = assign::recent(work, &history, card, last)?;
                 }
                 lines.push(serde_json::to_string_pretty(&answer["card"])?);
             }
@@ -324,7 +338,6 @@ fn write(
     work: &Path,
 ) -> Result<usize> {
     let dir = &*work.to_string_lossy();
-    let current = cards.current(agent.as_deref(), dir);
     let index = match action {
         Action::New { mut plan, by } => {
             if plan.goal.is_none() {
@@ -341,11 +354,11 @@ fn write(
                 cards.items.insert(0, card);
                 return Ok(0);
             }
-            let card = Card::new(id, plan, agent, dir.into(), main, now());
-            if let Some(old) = current {
+            if let Some(old) = cards.current(agent.as_deref(), dir) {
                 cards.items[old].finish("replaced", None, vec![]);
                 cards.items[old].save(root)?;
             }
+            let card = Card::new(id, plan, agent, dir.into(), main, now());
             cards.items.insert(0, card);
             0
         }
@@ -362,7 +375,9 @@ fn write(
             };
             let index = match id {
                 Some(id) => cards.find(id)?,
-                None => current.ok_or_else(|| Error::new("not_found", "当前没有开着的任务卡"))?,
+                None => cards
+                    .current(agent.as_deref(), dir)
+                    .ok_or_else(|| Error::new("not_found", "当前没有开着的任务卡"))?,
             };
             if let Some(machine) = &cards.items[index].machine {
                 return err(

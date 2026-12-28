@@ -128,6 +128,44 @@ fn write_edit_finish_and_read() {
 }
 
 #[test]
+fn git_dir_reads_and_writes_by_id_without_selecting_a_current_card() {
+    let lab = Lab::new();
+    let a = lab.card("codex/a", &["new", "--goal", "甲"]);
+    let b = lab.card("codex/b", &["new", "--goal", "乙"]);
+    let id = b["card"]["id"].as_str().unwrap();
+    let git = lab.repo.repo.join(".git");
+    let run = |args: &[&str]| {
+        lab.repo
+            .aigit_raw(&git, args, &[("AIGIT_AGENT", "codex/a")], None)
+    };
+    for args in [
+        &["card", "new", "--goal", "新卡"][..],
+        &["card", "edit", "--goal", "改名"],
+        &["card", "done", "--result", "完成"],
+        &["card", "drop"],
+        &["card", "agent-turn-start"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.json["error"], "not_a_worktree", "{out:?}");
+    }
+    let list = lab.repo.aigit(&git, &["card", "ls"]);
+    assert_eq!(list["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        lab.repo.aigit(&git, &["card", "show", id])["card"],
+        b["card"]
+    );
+    let edit = run(&["card", "edit", id, "--goal", "改名"]);
+    assert_eq!(edit.code, 0, "{edit:?}");
+    let done = run(&["card", "done", id, "--result", "完成"]);
+    assert_eq!(done.code, 0, "{done:?}");
+    let shown = lab.show(&b["card"]["id"]);
+    assert_eq!(shown["goal"], "改名");
+    assert_eq!(shown["agent"], "codex/b");
+    assert_eq!(shown["state"], "done");
+    assert_eq!(lab.show(&a["card"]["id"]), a["card"]);
+}
+
+#[test]
 fn directory_matches_file_only_for_later_writer() {
     let lab = Lab::new();
     let a = lab.card("codex/a", &["new", "--goal", "甲", "--file", "src/a.rs"]);
