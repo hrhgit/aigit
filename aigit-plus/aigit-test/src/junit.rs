@@ -109,23 +109,53 @@ pub fn clean_reports(root: &Path, patterns: &[String]) {
     }
 }
 
+/// Reason why reading JUnit XML reports failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportErr {
+    /// No files matched the configured report globs.
+    Missing(String),
+    /// Reading or parsing a matched report file failed.
+    Invalid(String),
+}
+
+impl ReportErr {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Missing(msg) | Self::Invalid(msg) => msg,
+        }
+    }
+}
+
 /// Locate all files matching `patterns` under `root` and parse them as JUnit XML.
 /// Returns `Err(reason)` if no files match or any matched file fails to read/parse.
 pub fn read_reports(
     root: &Path,
     patterns: &[String],
 ) -> std::result::Result<Vec<TestCase>, String> {
-    let files =
-        find_reports(root, patterns).map_err(|e| format!("查找测试报告失败：{}", e.message))?;
+    read_reports_detail(root, patterns).map_err(ReportErr::into_message)
+}
+
+/// Structured variant of [`read_reports`] distinguishing missing report files
+/// (valid when a single-test `rerun` command exited 0 with no matching tests)
+/// from unreadable or malformed XML.
+pub fn read_reports_detail(
+    root: &Path,
+    patterns: &[String],
+) -> std::result::Result<Vec<TestCase>, ReportErr> {
+    let files = find_reports(root, patterns)
+        .map_err(|e| ReportErr::Invalid(format!("查找测试报告失败：{}", e.message)))?;
     if files.is_empty() {
-        return Err(format!("找不到匹配的测试报告（{}）", patterns.join(", ")));
+        return Err(ReportErr::Missing(format!(
+            "找不到匹配的测试报告（{}）",
+            patterns.join(", ")
+        )));
     }
     let mut merged: BTreeMap<String, TestCase> = BTreeMap::new();
     for rel in files {
         let content = fs::read_to_string(root.join(&rel))
-            .map_err(|e| format!("读取测试报告 {rel} 失败：{e}"))?;
+            .map_err(|e| ReportErr::Invalid(format!("读取测试报告 {rel} 失败：{e}")))?;
         let cases = parse_junit_xml(&content, Some(root))
-            .map_err(|e| format!("解析测试报告 {rel} 失败：{e}"))?;
+            .map_err(|e| ReportErr::Invalid(format!("解析测试报告 {rel} 失败：{e}")))?;
         for case in cases {
             merge_case(&mut merged, case);
         }

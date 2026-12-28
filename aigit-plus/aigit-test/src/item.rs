@@ -163,7 +163,7 @@ impl Item {
                     } else {
                         Verdict::Unknown
                     }
-                } else if outcome.passed {
+                } else if outcome.passed && outcome.report_error.is_none() {
                     // Rerun command succeeded with no matching tests (test did not exist yet).
                     Verdict::Good
                 } else {

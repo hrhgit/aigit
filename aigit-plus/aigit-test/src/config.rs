@@ -1,8 +1,14 @@
 //! Configuration parsing (`aigit-test.*` in git config) and test-unit selection.
 
+mod parse;
+
 use crate::auto::AutoSelection;
 use crate::git::Repo;
 use crate::{Result, err, glob, platform};
+use parse::{
+    attach_block_lists, attach_block_merges, attach_block_reruns, parse_block_entry, parse_bool,
+    parse_mode, parse_u64,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -30,13 +36,14 @@ impl Mode {
     }
 }
 
-/// One configured test block (`aigit-test.block.<name>.cmd` / `.paths` / `.report`).
+/// One configured test block (`aigit-test.block.<name>.cmd` / `.paths` / `.report` / `.rerun`).
 #[derive(Debug, Clone)]
 pub struct BlockConfig {
     pub name: String,
     pub cmd: String,
     pub paths: Vec<String>,
     pub report: Vec<String>,
+    pub rerun: Option<String>,
     /// Optional command prefix (`aigit-test.block.<name>.merge`) shared across blocks
     /// to combine passing runs into a single command invocation.
     pub merge: Option<String>,
@@ -53,6 +60,7 @@ pub struct Config {
     pub environment: String,
     pub cmd: Option<String>,
     pub report: Vec<String>,
+    pub rerun: Option<String>,
     pub blocks: BTreeMap<String, BlockConfig>,
     pub globals: Vec<String>,
     /// `aigit-test.ignore`: path globs skipped when unmatched by globals and block paths.
@@ -91,6 +99,8 @@ pub struct TestUnit {
     pub paths: Vec<String>,
     /// JUnit XML report path globs relative to the test checkout directory (empty if unused).
     pub report: Vec<String>,
+    /// Optional single-test rerun template (`{class}`, `{name}`, `{file}`), valid only with `report`.
+    pub rerun: Option<String>,
     /// Optional `(prefix, args)` for combining compatible blocks into one invocation.
     pub merge: Option<(String, String)>,
 }
@@ -114,6 +124,7 @@ impl BlockConfig {
             whole_tree: whole_tree || (!auto_blocks && self.paths.is_empty()),
             paths: self.paths.clone(),
             report: self.report.clone(),
+            rerun: self.rerun.clone(),
             merge,
         }
     }
@@ -155,6 +166,7 @@ impl Config {
             environment: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             cmd: None,
             report: Vec::new(),
+            rerun: None,
             blocks: BTreeMap::new(),
             globals: Vec::new(),
             ignores: Vec::new(),
@@ -173,6 +185,7 @@ impl Config {
         let mut environment = None;
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_reports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut block_reruns: BTreeMap<String, String> = BTreeMap::new();
         let mut block_merges: BTreeMap<String, String> = BTreeMap::new();
         for (key, val) in fields {
             let val = val.trim();
@@ -189,6 +202,7 @@ impl Config {
                     &mut config.blocks,
                     &mut block_paths,
                     &mut block_reports,
+                    &mut block_reruns,
                     &mut block_merges,
                 )?;
                 continue;
@@ -204,6 +218,7 @@ impl Config {
                 "aigit-test.environment" if !val.is_empty() => environment = Some(val.to_string()),
                 "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
                 "aigit-test.report" if !val.is_empty() => config.report.push(val.to_string()),
+                "aigit-test.rerun" => config.rerun = (!val.is_empty()).then(|| val.to_string()),
                 "aigit-test.global" if !val.is_empty() => config.globals.push(val.to_string()),
                 "aigit-test.ignore" if !val.is_empty() => config.ignores.push(val.to_string()),
                 "aigit-test.timeout" => config.timeout_secs = positive("aigit-test.timeout")?,
@@ -256,8 +271,15 @@ impl Config {
         if let Some(environment) = environment {
             config.environment = environment;
         }
+        if config.rerun.is_some() && config.report.is_empty() {
+            return err(
+                "config",
+                "配置错误：配了 aigit-test.rerun，但没有配 aigit-test.report",
+            );
+        }
         attach_block_lists(&mut config.blocks, block_paths, "paths")?;
         attach_block_lists(&mut config.blocks, block_reports, "report")?;
+        attach_block_reruns(&mut config.blocks, block_reruns)?;
         attach_block_merges(&mut config.blocks, block_merges)?;
         Ok(config)
     }
@@ -302,6 +324,7 @@ impl Config {
             whole_tree: true,
             paths: vec![],
             report: self.report.clone(),
+            rerun: self.rerun.clone(),
             merge: None,
         })
     }
@@ -416,153 +439,22 @@ impl Config {
                 .values()
                 .any(|b| glob::matches_any(&b.paths, path))
     }
-}
 
-fn parse_block_entry(
-    rest: &str,
-    val: &str,
-    blocks: &mut BTreeMap<String, BlockConfig>,
-    block_paths: &mut BTreeMap<String, Vec<String>>,
-    block_reports: &mut BTreeMap<String, Vec<String>>,
-    block_merges: &mut BTreeMap<String, String>,
-) -> Result<()> {
-    let Some((name, raw_field)) = rest.rsplit_once('.') else {
-        return Ok(());
-    };
-    let field = raw_field.to_ascii_lowercase();
-    if !matches!(field.as_str(), "cmd" | "paths" | "report" | "merge") {
-        return Ok(());
+    /// True if `block_key` has a non-empty `fastCmd` configured (and mode is not `off`).
+    pub fn has_fast_command(&self, block_key: &str) -> bool {
+        self.mode != Mode::Off
+            && self
+                .fast_commands
+                .get(block_key)
+                .is_some_and(|v| !v.trim().is_empty())
     }
-    if name.is_empty() {
-        return err("config", "配置错误：块名不能为空");
-    }
-    if val.is_empty() {
-        return Ok(());
-    }
-    let (name, val) = (name.to_string(), val.to_string());
-    match field.as_str() {
-        "cmd" => {
-            blocks.insert(
-                name.clone(),
-                BlockConfig {
-                    name,
-                    cmd: val,
-                    paths: vec![],
-                    report: vec![],
-                    merge: None,
-                },
-            );
-        }
-        "paths" => block_paths.entry(name).or_default().push(val),
-        "merge" => {
-            block_merges.insert(name, val);
-        }
-        _ => block_reports.entry(name).or_default().push(val),
-    }
-    Ok(())
-}
 
-fn attach_block_merges(
-    blocks: &mut BTreeMap<String, BlockConfig>,
-    merges: BTreeMap<String, String>,
-) -> Result<()> {
-    for (name, prefix) in merges {
-        let Some(block) = blocks.get_mut(&name) else {
-            return err(
-                "config",
-                format!("配置错误：块 {name} 配了 merge，但没有配 aigit-test.block.{name}.cmd"),
-            );
-        };
-        let tail = block
-            .cmd
-            .strip_prefix(prefix.as_str())
-            .and_then(|s| s.strip_prefix(|c: char| c.is_ascii_whitespace()))
-            .map(str::trim)
-            .filter(|t| !t.is_empty());
-        let Some(tail) = tail else {
-            return err(
-                "config",
-                format!(
-                    "配置错误：块 {name} 的 cmd（{:?}）必须以 merge（{prefix:?}）开头并带参数",
-                    block.cmd
-                ),
-            );
-        };
-        if tail.contains([';', '|', '&', '>', '<', '`', '\n', '\r']) || tail.contains("$(") {
-            return err(
-                "config",
-                format!(
-                    "配置错误：块 {name} 的 cmd 参数含 shell 组合符号，不能用于 merge：{tail:?}"
-                ),
-            );
-        }
-        block.merge = Some(prefix);
-    }
-    Ok(())
-}
-
-fn attach_block_lists(
-    blocks: &mut BTreeMap<String, BlockConfig>,
-    lists: BTreeMap<String, Vec<String>>,
-    field: &str,
-) -> Result<()> {
-    for (name, items) in lists {
-        let Some(block) = blocks.get_mut(&name) else {
-            return err(
-                "config",
-                format!("配置错误：块 {name} 配了 {field}，但没有配 aigit-test.block.{name}.cmd"),
-            );
-        };
-        if field == "paths" {
-            block.paths = items;
-        } else {
-            block.report = items;
-        }
-    }
-    Ok(())
-}
-
-fn parse_u64(key: &str, val: &str, positive_only: bool) -> Result<u64> {
-    match val.parse::<u64>() {
-        Ok(v) if !positive_only || v > 0 => Ok(v),
-        _ => {
-            let kind = if positive_only {
-                "正整数"
-            } else {
-                "非负整数"
-            };
-            err(
-                "config",
-                format!("配置错误：{key} 必须是{kind}（当前：{val:?}）"),
-            )
-        }
+    /// True if `block_key` is configured for either ordinary tests or fast compile checks.
+    pub fn has_any_unit_key(&self, key: &str) -> bool {
+        self.has_unit_key(key) || self.has_fast_command(key)
     }
 }
 
 pub fn block_key(name: &str) -> String {
     format!("block:{name}")
-}
-
-/// A git config boolean (`git config --type=bool` reads the same words).
-fn parse_bool(key: &str, raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Ok(true),
-        "false" | "no" | "off" | "0" => Ok(false),
-        _ => err(
-            "config",
-            format!("配置错误：{key} 要写 true 或 false（当前：{raw:?}）"),
-        ),
-    }
-}
-
-fn parse_mode(raw: &str) -> Result<Mode> {
-    match raw.to_ascii_lowercase().as_str() {
-        "off" => Ok(Mode::Off),
-        "part" => Ok(Mode::Part),
-        "all" => Ok(Mode::All),
-        other => err(
-            "config",
-            format!("配置错误：aigit-test.mode 不能是 {other:?}（只支持 off、part、all）"),
-        ),
-    }
 }

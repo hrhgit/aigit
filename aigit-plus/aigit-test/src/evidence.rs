@@ -332,6 +332,10 @@ pub(crate) fn unit_def(config: &Config, unit: &TestUnit) -> String {
             push_field(&mut buf, item);
         }
     }
+    if let Some(rerun) = &unit.rerun {
+        push_field(&mut buf, "rerun");
+        push_field(&mut buf, rerun);
+    }
     if unit.key != "@all" {
         let strategy = match (config.auto_blocks, config.graph_check) {
             (false, _) => "paths",
@@ -365,6 +369,7 @@ mod tests {
             cmd: "true".to_string(),
             paths: vec!["a/**".to_string()],
             report: vec![],
+            rerun: None,
             merge: None,
         };
         Config {
@@ -376,6 +381,7 @@ mod tests {
             mode: Mode::Part,
             cmd: Some("make test".to_string()),
             report: vec![],
+            rerun: None,
             blocks: BTreeMap::from([("a".to_string(), block)]),
             globals: vec![],
             ignores: vec![],
@@ -410,10 +416,11 @@ mod tests {
             "how it runs is not a definition"
         );
 
-        let changed: [fn(&mut Config); 5] = [
+        let changed: [fn(&mut Config); 6] = [
             |c| c.blocks.get_mut("a").unwrap().cmd = "false".into(),
             |c| c.blocks.get_mut("a").unwrap().paths.push("b/**".into()),
             |c| c.blocks.get_mut("a").unwrap().report.push("r.xml".into()),
+            |c| c.blocks.get_mut("a").unwrap().rerun = Some("run {name}".into()),
             |c| c.globals.push("Cargo.lock".into()),
             |c| c.auto_blocks = true,
         ];

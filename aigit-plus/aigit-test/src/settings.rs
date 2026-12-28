@@ -22,6 +22,7 @@ pub fn all() -> Vec<Setting> {
             "共用的测试结论是在什么环境里得出的",
         ),
         repo(Kind::Text, "cmd", "测试整个仓库的命令"),
+        repo(Kind::Text, "rerun", "只重跑单条测试的命令模板"),
         repo(Kind::Text, "fastCmd", "快速检查的命令"),
         repo(Kind::Choice, "mode", "落地后测哪些")
             .choices(&["part", "all", "off"])
@@ -41,6 +42,7 @@ pub fn all() -> Vec<Setting> {
         repo(Kind::List, "global", "改了就要全测的文件"),
         repo(Kind::List, "ignore", "改了不用测的文件"),
         repo(Kind::Text, "block.*.cmd", "这一块的测试命令"),
+        repo(Kind::Text, "block.*.rerun", "这一块只重跑单条测试的命令模板"),
         repo(Kind::Text, "block.*.fastCmd", "这一块的快速检查命令"),
         repo(Kind::Text, "block.*.merge", "几块合成一次跑时共用的开头"),
         repo(Kind::List, "block.*.paths", "这一块管哪些文件"),
