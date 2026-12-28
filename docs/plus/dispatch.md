@@ -11,7 +11,7 @@ aigit dispatch install
 aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effort high
 ```
 
-- `--to`、`--model`、`--effort` 三项都要写，缺了报 `usage`。`--to` 是[宿主 ID](agent/launch.md)，模型和强度的写法由各家决定。
+- `--to`、`--model`、`--effort` 三项都要写，缺了报 `usage`。`--to` 是[宿主 ID](agent/launch.md)，可以写什么用 `aigit agent models <宿主>` 查。发卡时会核对，宿主、模型或强度不对就不发（`host`、`model`、`effort`）。宿主没列全或答不上时照发，回答里带 `note` 说明。派到别的机器的不核对。
 - `--on <机器>` 指定在哪台机器上做，写机器名或机器号的前几位，不写就是本机。那台机器也要启用派工。
 - `--goal` 可以写多行，第一行当标题，列表和提醒里只显示它。
 - `--bound <边界>` 写不能越过的，可以写多条，比如“不推送”。发出后立刻开工，所以要在发卡时写好，事后补的 agent 看不到。

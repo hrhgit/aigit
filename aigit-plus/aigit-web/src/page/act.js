@@ -19,15 +19,15 @@ const PLANS = {
         ${field("done_when", "怎样算做完（可不填）")}
         <p><label>边界，不能越过的，一行一条（可不填）<textarea id="card-bounds" rows="2"></textarea></label></p>
         ${field("files", "预计改的文件，空格隔开（可不填）")}
-        ${field("to", "哪家 agent，如 codex、claude、agy、dsh", last.to)}
-        ${field("model", "模型", last.model)}
-        ${field("effort", "思考强度", last.effort)}
+        ${pick("to", "哪家 agent")}${pick("model", "模型")}${pick("effort", "思考强度")}
+        <p class="muted" id="card-models">正在问各家有哪些模型…</p>
         ${others.length ? `<p><label>在哪台机器上做 <select id="card-on"><option value="">本机</option>${others.map((m) => `<option value="${esc(m.machine)}">${esc(m.name)}</option>`).join("")}</select></label></p>` : ""}`,
       ok: "发出",
+      ready: () => choices(last),
       req: () => {
         const get = (id) => $("card-" + id)?.value.trim() || "";
         const req = { op: "card", bounds: get("bounds").split("\n").filter((b) => b.trim()), files: get("files").split(/\s+/).filter(Boolean) };
-        for (const id of ["goal", "done_when", "to", "model", "effort", "on"]) if (get(id)) req[id] = get(id);
+        for (const id of ["goal", "done_when", "to", "model", "effort", "on"]) if (get(id)) req[id] = get(id) === OTHER ? get(id + "-own") : get(id);
         localStorage.setItem("aigit-card", JSON.stringify({ to: req.to, model: req.model, effort: req.effort }));
         return req;
       },
@@ -84,6 +84,44 @@ const PLANS = {
   }),
 };
 
+// 下拉里选“手填”时露出旁边的输入框：宿主没列全或答不上时用。
+const OTHER = "手填…";
+const pick = (id, label) => `<p><label>${label} <select id="card-${id}"></select></label>
+  <input type="text" id="card-${id}-own" aria-label="${label}，手填" hidden></p>`;
+
+function fill(id, values, own, want, change) {
+  const select = $("card-" + id), input = $("card-" + id + "-own");
+  const options = values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`);
+  if (own) options.push(`<option>${OTHER}</option>`);
+  select.innerHTML = options.join("");
+  if (values.includes(want)) select.value = want;
+  else if (own && (want || !values.length)) { select.value = OTHER; input.value = want || ""; }
+  select.onchange = () => { input.hidden = select.value !== OTHER; change?.(select.value); };
+  select.onchange();
+}
+
+async function choices(last) {
+  fill("to", [], true, last.to);
+  fill("model", [], true, last.model);
+  fill("effort", [], true, last.effort);
+  const got = await fetch("/api/models").then((r) => r.json()).catch((e) => ({ message: String(e) }));
+  const note = $("card-models");
+  if (!note) return;
+  const hosts = got.hosts || [];
+  note.textContent = hosts.length ? "" : `没能列出模型，请手填：${got.message || "原因未知"}`;
+  if (!hosts.length) return;
+  fill("to", hosts.map((h) => h.agent), true, last.to, (to) => {
+    const host = hosts.find((h) => h.agent === to);
+    const models = host?.models || [];
+    const keep = to === last.to ? last : {};
+    note.textContent = host && !host.ok ? `没能列出 ${to} 的模型，请手填：${host.message}` : "";
+    fill("model", models.map((m) => m.model), !host?.complete, keep.model, (name) => {
+      const efforts = models.find((m) => m.model === name)?.efforts || [];
+      fill("effort", efforts, !efforts.length, efforts.includes(last.effort) ? last.effort : keep.effort);
+    });
+  });
+}
+
 function ask(plan) {
   const dlg = $("confirm");
   $("confirm-title").textContent = plan.title;
@@ -98,6 +136,7 @@ function ask(plan) {
   return new Promise((resolve) => {
     dlg.onclose = () => resolve(dlg.returnValue === "ok" ? plan.req() : null);
     dlg.showModal();
+    plan.ready?.();
   });
 }
 

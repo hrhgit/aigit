@@ -12,7 +12,7 @@ pub(crate) use direct::{Delivery, SessionMessage};
 pub use direct::{queue, steer};
 pub use hook::serve;
 pub use inproc::run_bundled_hook;
-pub(crate) use launch::launch_plan;
+pub(crate) use launch::{launch_plan, models};
 pub(crate) use process::query;
 pub use process::{InvokeError, invoke};
 pub use setup::setup;

@@ -6,6 +6,7 @@
 //! unified `aigit-agent` contract (`aigit_host_kit::contract`).
 
 mod launch;
+mod models;
 mod wake;
 pub use wake::wake;
 pub mod session_history;
@@ -17,6 +18,7 @@ use aigit_host_kit::contract::{
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use aigit_host_kit::files::read_json;
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
+use aigit_host_kit::models::ModelList;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,14 @@ impl Host for Claude {
 
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::launch(request)
+    }
+
+    fn can_list_models(&self) -> bool {
+        true
+    }
+
+    fn models(&self) -> Result<ModelList, LaunchError> {
+        models::list()
     }
 
     fn sessions(&self) -> Result<Value, String> {

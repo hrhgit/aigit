@@ -4,6 +4,8 @@ use aigit_host_kit::launch::{
     LaunchError, LaunchPlan, LaunchRequest, is_session_uuid, native_program,
 };
 
+pub(super) const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
 pub(super) fn plan(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
     let args = args(request)?;
     let program = native_program("agy")?;
@@ -28,10 +30,7 @@ fn args(request: &LaunchRequest) -> Result<Vec<String>, LaunchError> {
         args.push(format!("--model={model}"));
     }
     if let Some(effort) = &request.effort {
-        if !matches!(
-            effort.as_str(),
-            "none" | "low" | "medium" | "high" | "xhigh" | "max"
-        ) {
+        if !EFFORTS.contains(&effort.as_str()) {
             return Err(LaunchError::new(
                 "invalid_effort",
                 "Antigravity 的思考强度可选 none、low、medium、high、xhigh、max",

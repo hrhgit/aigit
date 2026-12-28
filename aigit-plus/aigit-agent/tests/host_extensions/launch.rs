@@ -120,6 +120,50 @@ fn unattended_launch_needs_a_prompt_and_a_declaring_adapter() {
 }
 
 #[test]
+fn models_come_from_the_adapter_and_one_failure_does_not_hide_the_rest() {
+    let repo = initialized();
+    let demo = adapter(&repo, "demo");
+    let legacy = adapter(&repo, "legacy");
+    let list = json!({"complete":true,"models":[{"model":"m1","efforts":["low","high"]}]});
+    let metadata = json!({"version":1,"id":"demo","model_list":true});
+    let refused = json!({"version":1,"id":"demo","ok":false,"error":"signed_out","message":"x"});
+    for (n, reply) in [
+        json!({"version":1,"id":"demo","ok":true,"list":list}),
+        refused,
+        json!({"version":1,"id":"demo","ok":true,"list":list}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        script(&demo, n * 2, "", &metadata);
+        script(&demo, n * 2 + 1, "", reply);
+    }
+    script(&legacy, 0, "", &json!({"version":1,"id":"legacy"}));
+
+    let models = |args: &[&str]| {
+        let args = [&["agent", "models"][..], args].concat();
+        repo.aigit_raw(&repo.repo, &args, &[], None)
+    };
+    let one = models(&["demo"]);
+    assert_eq!(one.code, 0, "{one:?}");
+    assert_eq!(
+        one.json,
+        json!({"ok":true,"agent":"demo","complete":true,"models":list["models"]})
+    );
+    assert_eq!(models(&["demo"]).json["error"], "signed_out");
+    assert_eq!(models(&["nobody"]).json["error"], "host_unavailable");
+
+    let all = models(&[]);
+    assert_eq!(all.code, 0, "{all:?}");
+    let find = |id: &str| {
+        let hosts = all.json["hosts"].as_array().unwrap();
+        hosts.iter().find(|h| h["agent"] == id).unwrap().clone()
+    };
+    assert_eq!(find("demo")["models"], list["models"]);
+    assert_eq!(find("legacy")["error"], "models_unsupported");
+}
+
+#[test]
 fn launch_stops_when_capability_is_absent_or_the_adapter_refuses() {
     let repo = initialized();
     let legacy = adapter(&repo, "legacy");

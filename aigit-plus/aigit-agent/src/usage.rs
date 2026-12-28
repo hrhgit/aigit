@@ -23,6 +23,7 @@ fn program_help() -> String {
   wake-token  打印叫醒口令（默认缺少时新建，--if-exists 只读）
   sessions    读取各宿主保存的历史会话元数据
   turns       查看本机请求记录
+  models      列出宿主能用的模型和思考强度
   start       指定宿主启动新会话或续开已有会话
   who         查看文件记录到的修改者
   hosts       列出随包宿主或输出工具匹配表
@@ -76,6 +77,7 @@ pub fn text(command: Option<&str>) -> String {
         }
         Some("sessions") => "用法：aigit agent sessions [--json]：读取各宿主保存的历史会话元数据".into(),
         Some("turns") => crate::core::TURNS_USAGE.into(),
+        Some("models") => crate::core::MODELS_USAGE.into(),
         Some("start") => crate::core::START_USAGE.into(),
         Some("who") => crate::core::WHO_USAGE.into(),
         Some("install") => format!(

@@ -149,6 +149,18 @@ fn run(global: &Global, action: Action) -> Result<()> {
             | Action::Start { .. }
             | Action::End { .. }
     );
+    let mut vetted = None;
+    if let Action::New { plan, .. } | Action::Edit { plan, .. } = &action
+        && plan.assigns()
+    {
+        let mut whole = card::Plan::default();
+        if let Action::Edit { id: Some(id), .. } = &action {
+            let cards = Cards::load(&root)?;
+            whole = cards.items[cards.find(id)?].plan.clone();
+        }
+        whole.update(plan.clone());
+        vetted = assign::vet(&work, &whole)?;
+    }
     let lock = if writing {
         fs::create_dir_all(&root)?;
         Some(fsutil::lock_exclusive(&root.join("write.lock"))?)
@@ -178,6 +190,10 @@ fn run(global: &Global, action: Action) -> Result<()> {
             card.plan.headline().unwrap_or_default()
         ));
         answer["card"] = history.detail(card);
+        if let Some(note) = vetted {
+            answer["note"] = json!(note);
+            lines.push(note);
+        }
         if card.plan.to.is_some() && card.open() && card.result.is_some() {
             let note = "结果已记下。改动落到主干后，这张卡自动结束，不用再处理";
             answer["note"] = json!(note);

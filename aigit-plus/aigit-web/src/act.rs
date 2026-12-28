@@ -76,6 +76,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     }
     if !plan.queued {
         out["ok"] = json!(true);
+        out["message"] = ran.value["note"].clone();
         return (200, out);
     }
     let entry = entry_of(&ran.value);

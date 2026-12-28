@@ -56,43 +56,15 @@ pub(super) fn response() -> Result<SessionResponse, String> {
     })
 }
 
-fn model_catalog(home: &Path) -> Option<Value> {
-    let read = |path| serde_json::from_slice(&fs::read(path).ok()?).ok();
-    if let Ok(text) = fs::read_to_string(home.join("config.toml")) {
-        let config = toml_edit::Document::parse(text).ok()?;
-        if let Some(path) = config.get("model_catalog_json") {
-            return read(home.join(path.as_str()?));
-        }
-    }
-    ["magpie-desktop-models.json", "models_cache.json"]
-        .into_iter()
-        .find_map(|name| read(home.join(name)))
-}
-
 fn read_capabilities(home: &Path) -> Option<Value> {
-    let catalog = model_catalog(home)?;
+    let list = super::models::read(home)?;
     let mut models = Vec::new();
     let mut efforts = std::collections::BTreeSet::new();
-    for model in catalog["models"].as_array()? {
-        let Some(slug) = model["slug"].as_str().filter(|slug| !slug.is_empty()) else {
-            continue;
-        };
-        models.push(slug.to_owned());
-        if let Some(levels) = model["supported_reasoning_levels"].as_array() {
-            efforts.extend(
-                levels
-                    .iter()
-                    .filter_map(|level| level["effort"].as_str())
-                    .filter(|effort| !effort.is_empty())
-                    .map(str::to_owned),
-            );
-        }
-    }
-    if models.is_empty() && efforts.is_empty() {
-        return None;
+    for model in list.models {
+        models.push(model.model);
+        efforts.extend(model.efforts);
     }
     models.sort();
-    models.dedup();
     let mut reasoning_efforts = Vec::new();
     for effort in ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
         if efforts.remove(effort) {

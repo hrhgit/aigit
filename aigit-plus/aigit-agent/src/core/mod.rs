@@ -29,6 +29,7 @@ mod hook_before;
 mod json_log;
 mod landing;
 mod looklog;
+mod models;
 mod origin;
 pub mod peer;
 mod peer_texts;
@@ -64,6 +65,7 @@ use serde_json::Value;
 pub const TURNS_USAGE: &str = turns::USAGE;
 pub const WHO_USAGE: &str = who::USAGE;
 pub const START_USAGE: &str = start::USAGE;
+pub const MODELS_USAGE: &str = models::USAGE;
 
 pub use context::CONTEXT_USAGE;
 pub use events::SUBSCRIBED_EVENTS;
@@ -150,6 +152,11 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
                     v["sessions"].as_array().map_or(0, Vec::len)
                 )
             }))
+        }
+        "models" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = models::command(&cwd, rest);
+            Some(finish(&value, json, models::text))
         }
         "start" => Some(start::command(&cwd, rest, leading_json)),
         "turns" => {

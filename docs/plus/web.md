@@ -92,6 +92,7 @@
 | `GET /overview` | 总览页面（HTML、CSS、JS 手写，`include_str!` 编进程序） |
 | `GET /api/state` | 现在的总览，JSON |
 | `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`work`（工作记录变了）、`gap` |
+| `GET /api/models` | `aigit agent models` 的回答，发任务卡的表单打开时问 |
 | `GET /api/health` | `pid`、`seq`、`clients` |
 | `POST /api/stop` | 优雅退出（停掉监听线程和拉取线程、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
 | `POST /api/do` | 动手，见“第二版怎么做的” |

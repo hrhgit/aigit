@@ -94,6 +94,15 @@ impl Source {
         aigit_json(&self.cwd, args, self.timeout)
     }
 
+    /// 各宿主能用的模型和思考强度，发任务卡的表单打开时才问。
+    pub fn models(&self) -> Value {
+        match run_aigit(&self.cwd, &["agent", "models"], None, self.timeout) {
+            Ok(ran) if ran.value.is_object() => ran.value,
+            Ok(ran) => json!({"ok": false, "message": ran.message()}),
+            Err(message) => json!({"ok": false, "message": message}),
+        }
+    }
+
     /// 拿一遍。各条命令的错误留在各自的位置上，不让一条坏了全都没有。
     pub fn fetch(&self, cache: &mut Cache) -> Raw {
         if cache.machine.is_none()

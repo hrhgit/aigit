@@ -90,7 +90,7 @@ fn selection(request: &LaunchRequest) -> Result<Option<Selection>, LaunchError> 
     }))
 }
 
-fn dsh_program() -> Option<LaunchPlan> {
+pub(super) fn dsh_program() -> Option<LaunchPlan> {
     if let Ok(program) = native_program("dsh") {
         return Some(LaunchPlan {
             program,

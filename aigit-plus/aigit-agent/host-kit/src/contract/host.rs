@@ -375,6 +375,19 @@ pub trait Host {
         ))
     }
 
+    /// Whether `models` can answer.
+    fn can_list_models(&self) -> bool {
+        false
+    }
+
+    /// The models and efforts `launch` accepts, without starting a session.
+    fn models(&self) -> Result<crate::models::ModelList, crate::launch::LaunchError> {
+        Err(crate::launch::LaunchError::new(
+            "models_unsupported",
+            "这个宿主不能列出模型",
+        ))
+    }
+
     /// Whether `wake` itself makes sure the session is idle (or holds the notes
     /// until the running turn is over), so the core may wake after an unverified
     /// turn end. Hosts that would cut into a busy session say `false` and are

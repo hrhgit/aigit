@@ -121,6 +121,10 @@ pub(crate) fn handle(
             JS.as_bytes(),
         ),
         ("GET", "/api/state") => http::respond(&mut stream, 200, json_type, hub.state().as_bytes()),
+        ("GET", "/api/models") => {
+            let body = hub.source().models().to_string();
+            http::respond(&mut stream, 200, json_type, body.as_bytes())
+        }
         ("GET", "/api/health") => {
             let (seq, clients) = hub.health();
             let body =
@@ -148,7 +152,8 @@ pub(crate) fn handle(
         (
             _,
             "/" | "/work.css" | "/work.js" | "/api/work" | "/api/turn" | "/overview" | "/app.css"
-            | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream" | "/api/do",
+            | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream" | "/api/do"
+            | "/api/models",
         ) => http::respond(
             &mut stream,
             405,

@@ -25,7 +25,14 @@ fn main() {
         std::thread::sleep(Duration::from_secs(30));
         return;
     }
-    assert!(arg == "setup" || arg == "wake" || arg == "metadata" || arg == "launch" || arg == "steer");
+    assert!(
+        arg == "setup"
+            || arg == "wake"
+            || arg == "metadata"
+            || arg == "launch"
+            || arg == "models"
+            || arg == "steer"
+    );
     let n = (0..)
         .find(|n| !program.with_extension(format!("{n}.in")).exists())
         .unwrap();

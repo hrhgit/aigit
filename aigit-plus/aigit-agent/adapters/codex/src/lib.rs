@@ -5,6 +5,7 @@ mod ended;
 mod history;
 mod launch;
 mod lineage;
+mod models;
 mod wake;
 
 use aigit_host_kit::contract::{
@@ -15,6 +16,7 @@ use aigit_host_kit::fields::{
     self, Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty,
 };
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
+use aigit_host_kit::models::ModelList;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -43,6 +45,14 @@ impl Host for Codex {
 
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::launch(request)
+    }
+
+    fn can_list_models(&self) -> bool {
+        true
+    }
+
+    fn models(&self) -> Result<ModelList, LaunchError> {
+        models::list()
     }
 
     fn sessions(&self) -> Result<Value, String> {

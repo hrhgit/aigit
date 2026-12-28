@@ -37,6 +37,54 @@ pub fn check(git: &Git, work: &Path, plan: &mut Plan) -> Result<()> {
     Ok(())
 }
 
+/// 发卡前问宿主认不认这个模型和强度，明知不行的不发。要跑宿主程序，得几秒，所以不在锁里做。
+/// 宿主答不上，或者它也收没列出的模型，就照发，返回要告诉发卡人的话。
+/// 派到别的机器的不核对，那台机器上的宿主可能不一样。
+pub fn vet(work: &Path, plan: &Plan) -> Result<Option<String>> {
+    let (Some(to), Some(model), Some(effort), None) =
+        (&plan.to, &plan.model, &plan.effort, &plan.on)
+    else {
+        return Ok(None);
+    };
+    let (_, list) = aigit::json(work, &["agent", "models", to, "--json"]).unwrap_or_default();
+    if list["ok"] != true {
+        let why = list["message"].as_str().unwrap_or("aigit-agent 没有回答");
+        if list["error"] == "host_unavailable" {
+            return err("host", format!("不能派给 {to}：{why}"));
+        }
+        return Ok(Some(format!("没能核对模型和思考强度：{why}")));
+    }
+    let models = list["models"].as_array().cloned().unwrap_or_default();
+    let Some(found) = models.iter().find(|m| m["model"] == **model) else {
+        if list["complete"] != true {
+            return Ok(Some(format!(
+                "{to} 没有列出模型 {model}，写错的话开工时才会报错"
+            )));
+        }
+        let names: Vec<_> = models.iter().filter_map(|m| m["model"].as_str()).collect();
+        return err(
+            "model",
+            format!("{to} 没有模型 {model}，现有：{}", names.join("、")),
+        );
+    };
+    let efforts: Vec<_> = found["efforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !efforts.is_empty() && !efforts.contains(&effort.as_str()) {
+        return err(
+            "effort",
+            format!(
+                "{model} 没有思考强度 {effort}，可用：{}",
+                efforts.join("、")
+            ),
+        );
+    }
+    Ok(None)
+}
+
 fn machine(work: &Path, name: &str) -> Result<Option<String>> {
     let me = center::request(work, &json!({"op":"main"}))?["machine"].clone();
     if me == name {

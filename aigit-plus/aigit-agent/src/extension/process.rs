@@ -71,7 +71,16 @@ pub(crate) fn query<T: DeserializeOwned>(
     op: &str,
     cwd: &Path,
 ) -> Result<T, String> {
-    run(program, op, cwd, Vec::new()).map_err(CallError::message)
+    query_within(program, op, cwd, TIMEOUT)
+}
+
+pub(super) fn query_within<T: DeserializeOwned>(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+    limit: Duration,
+) -> Result<T, String> {
+    run_with_reply(program, op, cwd, Vec::new(), false, limit).map_err(|e| e.message)
 }
 
 pub(super) fn session_index(program: &Path, cwd: &Path) -> Result<Value, String> {

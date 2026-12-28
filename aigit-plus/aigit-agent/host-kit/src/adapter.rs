@@ -4,7 +4,7 @@ use crate::{
     client,
     contract::{CONTRACT_VERSION, HookEvent, Host, Output, WakeCall},
     frame,
-    launch::LaunchFrame,
+    launch::{LaunchError, LaunchFrame},
     native, replay,
     wire::{SteerResponse, WakeRequest, WakeResponse},
     wsl,
@@ -152,6 +152,9 @@ fn metadata(host: &dyn Host) -> Value {
         metadata["session_launch"] = json!(true);
         metadata["unattended_launch"] = json!(host.can_launch_unattended());
     }
+    if host.can_list_models() {
+        metadata["model_list"] = json!(true);
+    }
     add_steer_capability(host, &mut metadata);
     metadata
 }
@@ -161,11 +164,17 @@ fn launch(host: &dyn Host) -> Result<i32, String> {
     if frame.version != CONTRACT_VERSION || frame.id != host.name() {
         return Err("会话启动请求的宿主名或版本不匹配".into());
     }
+    let plan = host.launch(&frame.request);
+    answer(host, "plan", plan.map(|plan| json!(plan)))
+}
+
+/// Success carries its value under `key`; a refusal carries a code and a message.
+fn answer(host: &dyn Host, key: &str, result: Result<Value, LaunchError>) -> Result<i32, String> {
     let mut reply = json!({"version": CONTRACT_VERSION, "id": host.name()});
-    match host.launch(&frame.request) {
-        Ok(plan) => {
+    match result {
+        Ok(value) => {
             reply["ok"] = json!(true);
-            reply["plan"] = json!(plan);
+            reply[key] = value;
         }
         Err(error) => {
             reply["ok"] = json!(false);
@@ -202,6 +211,9 @@ pub fn run_with_hook(
         }
         Some("setup") if args.len() == 1 => setup(),
         Some("launch") if args.len() == 1 => launch(host),
+        Some("models") if args.len() == 1 => {
+            answer(host, "list", host.models().map(|list| json!(list)))
+        }
         Some("hook") if args.len() <= 2 => {
             let mut raw = Vec::new();
             io::stdin()
@@ -211,7 +223,7 @@ pub fn run_with_hook(
         }
         Some(op @ ("wake" | "queue" | "steer")) if args.len() == 1 => deliver(host, op),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | sessions | launch",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | sessions | launch | models",
             host.name()
         )),
     }

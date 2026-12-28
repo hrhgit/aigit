@@ -39,6 +39,29 @@ aigit agent start codex --prompt "总结工作区最近的改动"
 aigit agent start claude --model sonnet --effort high --dry-run --json
 ```
 
+## 有哪些模型和强度
+
+```text
+aigit agent models [<宿主ID>] [--json]
+```
+
+列出 `--model` 和 `--effort` 可以写什么，不写宿主 ID 就把随包的和本仓库登记的都列出来。只读，不发消息给模型，不花额度。Claude Code 和 agy 要启动自己的程序，约两三秒。
+
+```json
+{"ok":true,"agent":"codex","complete":true,"models":[{"model":"gpt-6.2-sol","efforts":["low","high"]}]}
+```
+
+`efforts` 为空表示宿主没说。`complete` 为 `false` 表示没列出的模型也可能能用。列全部时放在 `hosts` 里，哪家答不上就在那一家写 `ok:false`、`error` 和 `message`。
+
+| 宿主 | 从哪里来 | `complete` |
+|---|---|---|
+| `claude` | 启动握手里的模型列表。写完整模型名也行，所以不算列全 | `false` |
+| `codex` | Codex 主目录里的模型目录 | `true` |
+| `agy` | `agy models`，强度是命令行接受的那几个 | `true` |
+| `dsh` | `dsh --profile headless --dump-config` 里配置的提供方，运行时才取模型的提供方不在内 | `false` |
+
+[派工](../dispatch.md)发卡时用它核对，网页表单用它列出选项。
+
 ## 宿主适配协议
 
 底座沿用[宿主子插件协议 v1](host-wire.md)的登记和随包查找规则选择适配器。支持本操作的适配器在 `metadata` 响应里加 `"session_launch":true`。未声明时底座报告该宿主不支持会话启动。
@@ -63,4 +86,10 @@ aigit agent start claude --model sonnet --effort high --dry-run --json
 
 ```json
 {"version":1,"id":"demo","ok":false,"error":"unsupported","message":"该宿主不支持指定思考强度"}
+```
+
+能列出模型的适配器在 `metadata` 里加 `"model_list":true`，并支持 `<program> models`：没有请求，时限 20 秒，响应里 `list` 的字段同上。
+
+```json
+{"version":1,"id":"demo","ok":true,"list":{"complete":true,"models":[{"model":"demo-model","efforts":["high"]}]}}
 ```

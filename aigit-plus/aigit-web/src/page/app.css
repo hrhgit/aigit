@@ -31,7 +31,7 @@ details.rest summary{cursor:pointer;padding:8px 0;font-size:13px;color:var(--sof
 footer{padding:0 28px 28px;font-size:12px;color:var(--soft)}
 dialog{width:min(520px,calc(100% - 32px));padding:24px;border:0;border-radius:16px;background:var(--up);color:var(--ink);box-shadow:var(--lift),0 0 0 1px var(--line)}dialog::backdrop{background:#0006}
 dialog h2{font-size:18px}dialog p{margin:10px 0}dialog .warn{color:var(--you)}
-dialog textarea,dialog input[type=text]{width:100%;padding:8px 11px;border:1px solid var(--rule);border-radius:9px;background:var(--bg);color:inherit;font:inherit}
+dialog select{max-width:100%}dialog textarea,dialog input[type=text]{width:100%;padding:8px 11px;border:1px solid var(--rule);border-radius:9px;background:var(--bg);color:inherit;font:inherit}
 .buttons{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}.buttons button{padding:7px 18px;border-radius:9px;background:var(--wash)}
 .buttons .primary{background:var(--run);color:var(--runink)}.buttons .danger{background:var(--you);color:var(--bg)}.buttons :disabled{opacity:.4;cursor:default}
 #acts pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-all;color:var(--soft)}

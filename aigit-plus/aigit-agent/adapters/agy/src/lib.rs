@@ -8,6 +8,7 @@
 mod bg;
 mod launch;
 mod lineage;
+mod models;
 mod sessions;
 mod wake;
 
@@ -22,6 +23,7 @@ use aigit_host_kit::fields::{
     self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64, trim_non_empty,
 };
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
+use aigit_host_kit::models::ModelList;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -57,6 +59,14 @@ impl Host for Agy {
 
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::plan(request)
+    }
+
+    fn can_list_models(&self) -> bool {
+        true
+    }
+
+    fn models(&self) -> Result<ModelList, LaunchError> {
+        models::list()
     }
 
     fn sessions(&self) -> std::result::Result<Value, String> {
