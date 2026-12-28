@@ -1,25 +1,26 @@
 //! Per-block fast compile publication and trunk-advance loop.
 //!
-//! Each block is inspected, persisted, and notified independently so an error
-//! in one block never drops another block's result. When trunk advances during
-//! a round, findings and culprits are saved and anchored on the observed main
-//! before immediately starting the next pass on the newer main, reusing known
-//! item culprits without re-bisecting.
+//! Each block is inspected and saved independently (to `fast/results.json` and
+//! `test/state.db`'s `failures` table with `source = "fast"`), then reconciled
+//! through the unified `deliver::reconcile_tells` under `tells.lock`. When
+//! trunk advances during a round, findings and culprits are saved and anchored
+//! on the observed main before immediately looping onto the newer main.
 
 use super::{
-    FastProbe, Snapshot, configured, environment, item_origin_path, load_origin, observe,
-    save_origin, snapshot,
+    FastProbe, Snapshot, configured, environment, item_origin_path, load_origin, main_repo,
+    observe, save_origin, snapshot,
 };
 use crate::Result;
 use crate::bisect::{BisectOpts, BisectResult, EvalCtx, MAX_ITEMS_PER_ROUND, bisect_item};
 use crate::config::{Config, TestUnit};
-use crate::git::{Repo, short_id, trailers};
+use crate::deliver;
+use crate::git::Repo;
 use crate::item::{Item, extract_items};
 use crate::notify;
-use crate::state::StateDb;
+use crate::state::{FailureRow, StateDb, earliest_culprit};
 use aigit_plugin_kit::diagnostics::{Check, Results, definition};
 use aigit_plugin_kit::fsutil::write_private_atomic;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 pub(super) fn publish_latest(
@@ -28,6 +29,7 @@ pub(super) fn publish_latest(
     initial_config: Config,
     initial_main: &str,
 ) -> Result<()> {
+    let outer_repo = main_repo(repo);
     let mut current_main = initial_main.to_string();
     let mut current_config = initial_config;
     // Track each block's actual last-observed main across iterations in case
@@ -60,11 +62,12 @@ pub(super) fn publish_latest(
 
         let path = repo.state_dir.join("results.json");
         if units.is_empty() {
-            for check in &old.checks {
-                if let Some((dir, key)) = address(check) {
-                    notify::clear_key(repo, dir, &key);
-                }
-            }
+            clear_removed_fast_failures(
+                &outer_repo,
+                &current_config,
+                &BTreeSet::new(),
+                &current_main,
+            )?;
             if path.exists() {
                 fs::remove_file(&path)?;
             }
@@ -74,16 +77,8 @@ pub(super) fn publish_latest(
             continue;
         }
 
-        // Clear keys for blocks removed from fast config.
-        let active_keys: std::collections::BTreeSet<&str> =
-            units.iter().map(|u| u.key.as_str()).collect();
-        for check in &old.checks {
-            if !active_keys.contains(check.block.as_str())
-                && let Some((dir, key)) = address(check)
-            {
-                notify::clear_key(repo, dir, &key);
-            }
-        }
+        let active_keys: BTreeSet<String> = units.iter().map(|u| u.key.clone()).collect();
+        clear_removed_fast_failures(&outer_repo, &current_config, &active_keys, &current_main)?;
 
         let mut saved = Snapshot {
             results: Results {
@@ -92,7 +87,7 @@ pub(super) fn publish_latest(
                 checks: old
                     .checks
                     .iter()
-                    .filter(|c| same_env && same_def && active_keys.contains(c.block.as_str()))
+                    .filter(|c| same_env && same_def && active_keys.contains(&c.block))
                     .cloned()
                     .collect(),
             },
@@ -100,12 +95,9 @@ pub(super) fn publish_latest(
         };
 
         let main_changed = old.main != current_main || !same_def || !same_env;
-        if main_changed {
-            for check in &old.checks {
-                if let Some((dir, key)) = address(check) {
-                    notify::mark_checking(repo, dir, &key);
-                }
-            }
+        if main_changed && outer_repo.state_dir.join("state.db").is_file() {
+            let main_db = StateDb::open(&outer_repo.state_dir)?;
+            deliver::mark_checking(&outer_repo, &main_db)?;
         }
 
         let mut ctx = EvalCtx::new(repo, db, &fast_cfg, &current_main);
@@ -117,46 +109,62 @@ pub(super) fn publish_latest(
                 .get(&unit.key)
                 .cloned()
                 .unwrap_or_else(|| old.main.clone());
+            let has_pending = StateDb::open_if_exists(&outer_repo.state_dir)?
+                .map(|mdb| mdb.has_pending_failures(&unit.key))
+                .transpose()?
+                .unwrap_or(false);
             if !main_changed
-                && before.is_some_and(|c| c.notified || address(c).is_none())
+                && !has_pending
                 && before_main == current_main
+                && before.is_some_and(|c| c.notified || c.culprit.is_none())
             {
                 continue;
             }
-            let mut check =
-                match inspect_one_unit(&mut ctx, unit, before, &before_main, &current_main) {
-                    Ok(Some(check)) => check,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        eprintln!("aigit-test：快速检查块 {} 出错：{}", unit.name, err.message);
-                        continue;
-                    }
-                };
-            // Clear obsolete key for this block if its culprit/dir changed or passed.
-            if let Some(prev) = before
-                && let Some((dir, key)) = address(prev)
-                && address(&check) != address(prev)
-            {
-                notify::clear_key(repo, dir, &key);
-            }
-            // Persist this block's result immediately so another block's failure
-            // or a later trunk advance cannot drop it.
+            let existing_rows = load_existing_fast_rows(&outer_repo, &unit.key)?;
+            let inspected = match inspect_one_unit(
+                &mut ctx,
+                unit,
+                before,
+                &before_main,
+                &current_main,
+                &existing_rows,
+            ) {
+                Ok(Some(res)) => res,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!("aigit-test：快速检查块 {} 出错：{}", unit.name, err.message);
+                    continue;
+                }
+            };
+            let mut check = inspected.check;
+            let rows = inspected.rows;
+
+            // Persist `results.json` for this block immediately, then write `failures`
+            // and reconcile tells under `tells.lock` without holding any SQLite tx.
             upsert_check(&mut saved.results.checks, check.clone());
             saved.results.main = current_main.clone();
             write_private_atomic(&path, &serde_json::to_vec(&saved)?, false, false)?;
             block_mains.insert(unit.key.clone(), current_main.clone());
 
-            // Anchor notifications on the exact main just observed (`tell --main`).
-            if reconcile_check(
-                repo,
-                &fast_cfg,
-                before,
-                &before_main,
-                &current_main,
-                &mut check,
-            )? {
-                upsert_check(&mut saved.results.checks, check);
-                write_private_atomic(&path, &serde_json::to_vec(&saved)?, false, false)?;
+            let should_touch_main_db =
+                !rows.is_empty() || outer_repo.state_dir.join("state.db").is_file();
+            if should_touch_main_db {
+                let main_db = StateDb::open(&outer_repo.state_dir)?;
+                main_db.replace_source_failures("fast", &unit.key, &rows)?;
+                let unverified = crate::evidence::unverified(&main_db)?;
+                deliver::reconcile_tells(
+                    &outer_repo,
+                    &main_db,
+                    &current_config,
+                    &current_main,
+                    &unverified,
+                )?;
+                let notified = is_notified_for(&main_db, &unit.key, check.culprit.as_deref())?;
+                if check.notified != notified {
+                    check.notified = notified;
+                    upsert_check(&mut saved.results.checks, check);
+                    write_private_atomic(&path, &serde_json::to_vec(&saved)?, false, false)?;
+                }
             }
         }
 
@@ -164,6 +172,66 @@ pub(super) fn publish_latest(
             return Ok(());
         }
     }
+}
+
+fn load_existing_fast_rows(
+    outer_repo: &Repo,
+    block_key: &str,
+) -> Result<BTreeMap<String, FailureRow>> {
+    let mut map = BTreeMap::new();
+    let Some(main_db) = StateDb::open_if_exists(&outer_repo.state_dir)? else {
+        return Ok(map);
+    };
+    for row in main_db.list_block_failures(block_key)? {
+        let replace = match map.get(&row.item_key) {
+            None => true,
+            Some(cur) => {
+                (!cur.searched && row.searched)
+                    || (cur.culprit_commit.is_none() && row.culprit_commit.is_some())
+                    || (cur.source != "fast" && row.source == "fast" && row.searched)
+            }
+        };
+        if replace {
+            map.insert(row.item_key.clone(), row);
+        }
+    }
+    Ok(map)
+}
+
+fn clear_removed_fast_failures(
+    outer_repo: &Repo,
+    config: &Config,
+    active_keys: &BTreeSet<String>,
+    main: &str,
+) -> Result<()> {
+    if !outer_repo.state_dir.join("state.db").is_file() {
+        return Ok(());
+    }
+    let main_db = StateDb::open(&outer_repo.state_dir)?;
+    let stale_blocks: BTreeSet<String> = main_db
+        .list_failures()?
+        .into_iter()
+        .filter(|r| r.source == "fast" && !active_keys.contains(&r.block_key))
+        .map(|r| r.block_key)
+        .collect();
+    let stale_tells = deliver::has_tells_work(&main_db, config, main, false)?;
+    if stale_blocks.is_empty() && !stale_tells {
+        return Ok(());
+    }
+    for key in &stale_blocks {
+        main_db.clear_source_failures("fast", key)?;
+    }
+    let unverified = crate::evidence::unverified(&main_db)?;
+    deliver::reconcile_tells(outer_repo, &main_db, config, main, &unverified)?;
+    Ok(())
+}
+
+fn is_notified_for(db: &StateDb, block_key: &str, culprit: Option<&str>) -> Result<bool> {
+    let Some(culprit) = culprit else {
+        return Ok(false);
+    };
+    let key = notify::failure_key(block_key, culprit);
+    Ok(db.list_tells()?.iter().any(|t| t.tell_key == key))
 }
 
 fn advance_if_moved(
@@ -192,77 +260,243 @@ fn upsert_check(checks: &mut Vec<Check>, check: Check) {
     }
 }
 
+struct InspectedUnit {
+    check: Check,
+    rows: Vec<FailureRow>,
+}
+
 fn inspect_one_unit(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
     before: Option<&Check>,
     before_main: &str,
     main: &str,
-) -> Result<Option<Check>> {
+    existing_rows: &BTreeMap<String, FailureRow>,
+) -> Result<Option<InspectedUnit>> {
     let repo = ctx.repo;
     let observation = observe(ctx, unit, main)?;
     if observation.not_run {
-        return Ok(before.cloned());
+        return Ok(None);
     }
     let outcome = observation.clone().into_run_outcome();
     let mut check = observation.check;
-    if !check.passed && !observation.timed_out {
-        let items = extract_items(&outcome);
-        let old_is_ancestor = !before_main.is_empty() && repo.is_ancestor(before_main, main)?;
-        let mut found_culprit: Option<String> = None;
-        for item in items.iter().take(MAX_ITEMS_PER_ROUND) {
-            let mut item_culprit: Option<String> = None;
-            if let Some(prev) = before.filter(|c| !c.passed)
-                && old_is_ancestor
-                && prev_contains_item(prev, item)
-            {
-                let old_path = item_origin_path(ctx, unit, before_main, &item.key())?;
-                if let Some(cached_origin) = load_origin(&old_path)? {
-                    item_culprit = cached_origin;
-                } else if prev.culprit.is_some() {
-                    item_culprit = prev.culprit.clone();
-                }
+    if check.passed {
+        return Ok(Some(InspectedUnit {
+            check,
+            rows: Vec::new(),
+        }));
+    }
+    let now = crate::now();
+    if observation.timed_out {
+        return Ok(Some(InspectedUnit {
+            check,
+            rows: vec![FailureRow {
+                source: "fast".to_string(),
+                block_key: unit.key.clone(),
+                item_key: Item::Block.key(),
+                item: Item::Block,
+                state: "failing".to_string(),
+                since_commit: main.to_string(),
+                last_good_commit: None,
+                culprit_commit: None,
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
+                candidates: Vec::new(),
+                searched: true,
+                updated_at: now,
+            }],
+        }));
+    }
+
+    let items = extract_items(&outcome);
+    let old_is_ancestor = !before_main.is_empty() && repo.is_ancestor(before_main, main)?;
+    let mut rows = Vec::with_capacity(items.len());
+    let mut searched_this_round = 0usize;
+
+    for item in items {
+        let item_key = item.key();
+        if let Some(prev) = existing_rows.get(&item_key)
+            && prev.searched
+            && matches!(prev.state.as_str(), "failing" | "unresolved")
+            && prev
+                .culprit_commit
+                .as_deref()
+                .is_none_or(|c| repo.is_ancestor(c, main).unwrap_or(false))
+        {
+            let mut kept = prev.clone();
+            kept.source = "fast".to_string();
+            kept.item = item;
+            kept.updated_at = now;
+            if let Some(c) = kept.culprit_commit.as_deref() {
+                let owner = deliver::resolve_culprit_owner(repo, c);
+                kept.culprit_change = owner.change;
+                kept.culprit_dir = owner.dir;
+                kept.culprit_external = owner.external;
+                let origin = item_origin_path(ctx, unit, main, &item_key)?;
+                save_origin(&origin, Some(c))?;
             }
-            if item_culprit.is_none() {
-                let hint = before
-                    .filter(|_| old_is_ancestor && before_main != main)
-                    .map(|_| before_main);
-                let floor = before
-                    .filter(|b| b.passed && old_is_ancestor && before_main != main)
-                    .map(|_| before_main);
-                let mut probe = FastProbe { ctx, unit };
-                if let BisectResult::Culprit { commit, .. } = bisect_item(
-                    &mut probe,
-                    item,
-                    main,
-                    BisectOpts {
-                        hint_good: hint,
-                        hint_confirmed_good: floor.is_some(),
-                        floor_good: floor,
-                        require_baseline: false,
-                        check_latest_main: true,
-                        ..BisectOpts::default()
-                    },
-                )? {
-                    item_culprit = Some(commit);
-                }
-            }
-            if let Some(commit) = item_culprit {
-                let origin = item_origin_path(ctx, unit, main, &item.key())?;
-                save_origin(&origin, Some(&commit))?;
-                if found_culprit.is_none() {
-                    found_culprit = Some(commit);
-                }
+            rows.push(kept);
+            continue;
+        }
+
+        let mut cached_origin: Option<String> = None;
+        if let Some(prev) = before.filter(|c| !c.passed)
+            && old_is_ancestor
+            && prev_contains_item(prev, &item)
+        {
+            let old_path = item_origin_path(ctx, unit, before_main, &item_key)?;
+            if let Some(Some(c)) = load_origin(&old_path)? {
+                cached_origin = Some(c);
             }
         }
-        check.culprit = found_culprit;
+        if let Some(commit) = cached_origin {
+            let owner = deliver::resolve_culprit_owner(repo, &commit);
+            let origin = item_origin_path(ctx, unit, main, &item_key)?;
+            save_origin(&origin, Some(&commit))?;
+            rows.push(FailureRow {
+                source: "fast".to_string(),
+                block_key: unit.key.clone(),
+                item_key,
+                item,
+                state: "failing".to_string(),
+                since_commit: commit.clone(),
+                last_good_commit: None,
+                culprit_commit: Some(commit),
+                culprit_change: owner.change,
+                culprit_dir: owner.dir,
+                culprit_external: owner.external,
+                candidates: Vec::new(),
+                searched: true,
+                updated_at: now,
+            });
+            continue;
+        }
+
+        if searched_this_round >= MAX_ITEMS_PER_ROUND {
+            rows.push(FailureRow {
+                source: "fast".to_string(),
+                block_key: unit.key.clone(),
+                item_key,
+                item,
+                state: "pending".to_string(),
+                since_commit: main.to_string(),
+                last_good_commit: before
+                    .filter(|b| b.passed && old_is_ancestor)
+                    .map(|_| before_main.to_string()),
+                culprit_commit: None,
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
+                candidates: Vec::new(),
+                searched: false,
+                updated_at: now,
+            });
+            continue;
+        }
+
+        searched_this_round += 1;
+        let hint = before
+            .filter(|_| old_is_ancestor && before_main != main)
+            .map(|_| before_main);
+        let floor = before
+            .filter(|b| b.passed && old_is_ancestor && before_main != main)
+            .map(|_| before_main);
+        let mut probe = FastProbe { ctx, unit };
+        let res = bisect_item(
+            &mut probe,
+            &item,
+            main,
+            BisectOpts {
+                hint_good: hint,
+                hint_confirmed_good: floor.is_some(),
+                floor_good: floor,
+                require_baseline: false,
+                check_latest_main: true,
+                ..BisectOpts::default()
+            },
+        )?;
+        let row = match res {
+            BisectResult::Culprit {
+                commit, last_good, ..
+            } => {
+                let origin = item_origin_path(ctx, unit, main, &item_key)?;
+                save_origin(&origin, Some(&commit))?;
+                let owner = deliver::resolve_culprit_owner(repo, &commit);
+                FailureRow {
+                    source: "fast".to_string(),
+                    block_key: unit.key.clone(),
+                    item_key,
+                    item,
+                    state: "failing".to_string(),
+                    since_commit: commit.clone(),
+                    last_good_commit: Some(last_good),
+                    culprit_commit: Some(commit),
+                    culprit_change: owner.change,
+                    culprit_dir: owner.dir,
+                    culprit_external: owner.external,
+                    candidates: Vec::new(),
+                    searched: true,
+                    updated_at: now,
+                }
+            }
+            BisectResult::Candidates { commits, last_good } => FailureRow {
+                source: "fast".to_string(),
+                block_key: unit.key.clone(),
+                item_key,
+                item,
+                state: "unresolved".to_string(),
+                since_commit: main.to_string(),
+                last_good_commit: Some(last_good),
+                culprit_commit: None,
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
+                candidates: commits,
+                searched: true,
+                updated_at: now,
+            },
+            BisectResult::Flaky => FailureRow {
+                source: "fast".to_string(),
+                block_key: unit.key.clone(),
+                item_key,
+                item,
+                state: "flaky".to_string(),
+                since_commit: main.to_string(),
+                last_good_commit: floor.map(str::to_string),
+                culprit_commit: None,
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
+                candidates: Vec::new(),
+                searched: true,
+                updated_at: now,
+            },
+            BisectResult::HistoryRewritten | BisectResult::FixedOnLatest => FailureRow {
+                source: "fast".to_string(),
+                block_key: unit.key.clone(),
+                item_key,
+                item,
+                state: "failing".to_string(),
+                since_commit: main.to_string(),
+                last_good_commit: floor.map(str::to_string),
+                culprit_commit: None,
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
+                candidates: Vec::new(),
+                searched: true,
+                updated_at: now,
+            },
+        };
+        rows.push(row);
     }
-    if let Some(commit) = &check.culprit
-        && let Some(change) = trailers(&repo.commit_message(commit)?, "Aigit-Change").pop()
-    {
-        check.dir = notify::dir_of(repo, &change).ok();
+
+    if let Some(first) = earliest_culprit(Some(repo), &rows) {
+        check.culprit = first.culprit_commit.clone();
+        check.dir = first.culprit_dir.clone();
     }
-    Ok(Some(check))
+    Ok(Some(InspectedUnit { check, rows }))
 }
 
 fn prev_contains_item(prev: &Check, item: &Item) -> bool {
@@ -274,45 +508,4 @@ fn prev_contains_item(prev: &Check, item: &Item) -> bool {
         Item::Block => prev.diagnostics.is_empty(),
         Item::Test { .. } => false,
     }
-}
-
-pub(super) fn address(check: &Check) -> Option<(&str, String)> {
-    let dir = check.dir.as_deref()?;
-    let commit = check.culprit.as_ref()?;
-    Some((dir, format!("aigit-test-fast:{}:{commit}", check.block)))
-}
-
-fn reconcile_check(
-    repo: &Repo,
-    config: &Config,
-    before: Option<&Check>,
-    before_main: &str,
-    main: &str,
-    check: &mut Check,
-) -> Result<bool> {
-    let Some((dir, key)) = address(check) else {
-        return Ok(false);
-    };
-    if check.notified && before_main == main {
-        return Ok(false);
-    }
-    let commit = check.culprit.as_deref().unwrap();
-    if before.is_some_and(|c| c.notified && address(c) == address(check))
-        && notify::confirm_tell(repo, dir, &key, main)
-    {
-        check.notified = true;
-        return Ok(true);
-    }
-    let mut paths = repo.commit_paths(commit)?;
-    crate::deliver::narrow_to_block(config, &check.block, &mut paths);
-    let mut text = format!(
-        "落地 {} 后快速编译失败，请检查 {}。",
-        short_id(commit),
-        check.command
-    );
-    for error in &check.diagnostics {
-        text.push_str(&format!("\n{} {}", error.path, error.code));
-    }
-    check.notified = notify::send_tell(repo, dir, &key, &text, &paths, main).is_ok();
-    Ok(check.notified)
 }

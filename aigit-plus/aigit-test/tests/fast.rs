@@ -279,8 +279,12 @@ fn compile_failure_is_confirmed_attributed_and_cleared_independently() {
     assert_eq!(issue["culprit"], commit, "{result}");
     assert_eq!(issue["dir"], w.to_str().unwrap());
     assert_eq!(issue["diagnostics"][0]["code"], "E0061");
-    assert!(lab.agent_log().contains("aigit-test-fast:"));
-    assert!(!lab.test_state_dir().join("state.db").exists());
+    assert!(
+        lab.agent_log()
+            .contains(&format!("aigit-test:@all:{commit}"))
+    );
+    assert!(!lab.agent_log().contains("aigit-test-fast:"));
+    assert!(lab.test_state_dir().join("state.db").exists());
     assert!(lab.aigit_ok(&w, &["status"])["main_note"].is_null());
     lab.land_file(&w, "a/file.txt", "fixed\n");
     assert_eq!(fast(&lab)["checks"][0]["passed"], true);

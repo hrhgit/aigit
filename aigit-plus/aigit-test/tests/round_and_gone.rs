@@ -264,23 +264,19 @@ fn pending_clear_survives_crash_and_flushes_on_same_commit() {
     assert_eq!(agent_words(&lab, &w1, "aigit-test").len(), 1);
 
     // Simulate a crash right after `commit_round` committed `block:a = ok` and
-    // `pending_tells` for `w1`, before `flush_pending_tells` could send `--clear`.
-    let w1_top = lab.git(&w1, &["rev-parse", "--show-toplevel"]);
+    // cleared `failures`, before `reconcile_tells` could send `--clear` for `tells`.
     let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
     conn.execute(
-        "UPDATE block_state SET state='ok', told_dir=NULL WHERE block_key='block:a'",
+        "UPDATE block_state SET state='ok' WHERE block_key='block:a'",
         [],
     )
     .unwrap();
-    conn.execute(
-        "INSERT OR REPLACE INTO pending_tells(target_dir, tell_key, action, main_commit, new_blocks, payload)
-         VALUES(?1, ?3, 'clear', ?2, '[]', NULL)",
-        rusqlite::params![w1_top, m1, format!("aigit-test:block:a:{m1}")],
-    )
-    .unwrap();
+    conn.execute("DELETE FROM failures WHERE block_key='block:a'", [])
+        .unwrap();
     drop(conn);
+    let _ = m1;
 
-    // Running on the exact same commit immediately flushes the pending `--clear`!
+    // Running on the exact same commit reconciles `tells` vs `failures` and flushes `--clear`!
     assert_eq!(lab.test_run(false)["passed"], true);
     assert!(
         agent_words(&lab, &w1, "aigit-test").is_empty(),

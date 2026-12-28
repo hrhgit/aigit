@@ -9,7 +9,8 @@ use crate::bisect::{
 use crate::config::{Config, Mode, TestUnit};
 use crate::git::{Repo, trailers};
 use crate::item::{Item, Verdict};
-use crate::{Result, notify, records, worker};
+use crate::state::{FailureRow, StateDb};
+use crate::{Result, deliver, notify, records, worker};
 use aigit_plugin_kit::diagnostics::{
     Check, Diagnostic,
     review::{Origin, Reply, Request, Retry},
@@ -127,9 +128,13 @@ pub fn review(repo: &Repo, request: &Request) -> Result<Reply> {
                 reply.retry = Some(retry(&mut ctx, &unit, request, main)?);
             } else if source == "local"
                 && current.diagnostics == check.diagnostics
-                && let Some(dir) = reply.origin.as_ref().and_then(|o| o.dir.as_deref())
+                && reply
+                    .origin
+                    .as_ref()
+                    .and_then(|o| o.dir.as_deref())
+                    .is_some()
             {
-                notify_owner(repo, &config, &unit, &check, culprit, dir, main)?;
+                record_and_reconcile_owner(repo, &config, &unit, &check, culprit, main)?;
             }
         }
         Ok(reply)
@@ -292,13 +297,12 @@ fn locate_boundary(
     Ok(first_culprit)
 }
 
-fn notify_owner(
+fn record_and_reconcile_owner(
     repo: &Repo,
     config: &Config,
     unit: &TestUnit,
     check: &Check,
     culprit: &str,
-    dir: &str,
     main: &str,
 ) -> Result<()> {
     if repo.main_commit()?.as_deref() != Some(main)
@@ -306,29 +310,34 @@ fn notify_owner(
     {
         return Ok(());
     }
-    let namespace = if config.fast_commands.get(&unit.key) == Some(&unit.cmd) {
-        "aigit-test-fast"
-    } else {
-        "aigit-test"
-    };
-    let key = format!("{namespace}:{}:{culprit}", unit.key);
-    if notify::confirm_tell(repo, dir, &key, main) {
-        return Ok(());
+    let main_db = StateDb::open(&repo.state_dir)?;
+    let owner = deliver::resolve_culprit_owner(repo, culprit);
+    let now = crate::now();
+    let mut rows = Vec::new();
+    for diag in &check.diagnostics {
+        let item = Item::from_diagnostic(diag);
+        rows.push(FailureRow {
+            source: "fast".to_string(),
+            block_key: unit.key.clone(),
+            item_key: item.key(),
+            item,
+            state: "failing".to_string(),
+            since_commit: culprit.to_string(),
+            last_good_commit: None,
+            culprit_commit: Some(culprit.to_string()),
+            culprit_change: owner.change.clone(),
+            culprit_dir: owner.dir.clone(),
+            culprit_external: owner.external,
+            candidates: Vec::new(),
+            searched: true,
+            updated_at: now,
+        });
     }
-    let mut paths = repo.commit_paths(culprit)?;
-    crate::deliver::narrow_to_block(config, &unit.key, &mut paths);
-    let errors = check
-        .diagnostics
-        .iter()
-        .map(|d| format!("{} {}", d.path, d.code))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let message = format!(
-        "主干 {} 开始出现编译错误，请检查 {}。\n{errors}",
-        crate::git::short_id(culprit),
-        unit.cmd
-    );
-    let _ = notify::send_tell(repo, dir, &key, &message, &paths, main);
+    if !rows.is_empty() {
+        main_db.replace_source_failures("fast", &unit.key, &rows)?;
+    }
+    let unverified = crate::evidence::unverified(&main_db)?;
+    deliver::reconcile_tells(repo, &main_db, config, main, &unverified)?;
     Ok(())
 }
 

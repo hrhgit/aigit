@@ -2,14 +2,16 @@
 //! 定位自己的目录、组织提示和 notes，收到的结论永不参加本机的选块、缓存和二分。
 mod detail;
 mod gone;
+mod receive;
 mod source;
 use crate::config::Config;
 use crate::deliver;
 use crate::engine::{RunOpts, RunReport, UnitSummary};
 use crate::git::Repo;
 use crate::round_commit::{self, RoundPlan};
-use crate::state::{BlockRecord, StateDb, WorkerLock};
-use crate::{Error, Result, err, evidence, notify};
+use crate::state::{StateDb, WorkerLock, derive_block_summary};
+use crate::status::FailureItemInfo;
+use crate::{Error, Result, err, evidence};
 pub(crate) use detail::ACTIVE_ROUND;
 pub(crate) use detail::Item;
 pub(crate) use detail::Snapshot;
@@ -19,7 +21,6 @@ use serde_json::{Value, json};
 use source::discard_received;
 pub(crate) use source::{behind, follow, own_machine, parse_runner};
 pub use source::{configure, leave, refresh};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const REF: &str = "refs/aigit/facts/test";
@@ -57,6 +58,8 @@ struct Problem {
     count: u32,
     tests: Vec<String>,
     files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    items: Vec<FailureItemInfo>,
 }
 
 pub(crate) fn begin(repo: &Repo, db: &StateDb, config: &Config, main: &str) -> Result<u64> {
@@ -139,15 +142,22 @@ pub(crate) fn stage(
         if b.timed_out {
             settled = false;
         }
+        let rows = db.list_block_failures(&b.block_key)?;
+        let derived = derive_block_summary(None, &rows);
+        let items = rows
+            .iter()
+            .map(|r| FailureItemInfo::from_row(r, &b.display_name))
+            .collect();
         problems.push(Problem {
             key: b.block_key,
             state: b.state,
-            culprit: b.culprit_commit,
+            culprit: derived.culprit_commit,
             since: b.first_failed_commit,
             last_good: b.last_good_commit,
             count: b.subsequent_failures,
-            tests: b.failed_tests,
-            files: b.failed_files,
+            tests: derived.failed_tests,
+            files: derived.failed_files,
+            items,
         });
     }
     let mut fact = Conclusion::new(config, main, round.sequence);
@@ -203,7 +213,7 @@ pub(crate) fn delivery_due(repo: &Repo, config: &Config, main: &str) -> Result<b
         && db.get_meta("last_tested")?.as_deref() == Some(main)
         && (round_commit::has_pending_note(&db)?
             || deliver::has_pending_tells(&db)?
-            || db.list_blocks()?.iter().any(deliver::is_retryable_held)))
+            || deliver::has_tells_work(&db, config, main, true)?))
 }
 
 /// Called under the same worker lock as importing a new shared test fact.
@@ -215,7 +225,8 @@ pub(crate) fn resume_delivery(repo: &Repo, config: &Config) -> Result<()> {
         let db = StateDb::open(&db_dir(repo, config))?;
         round_commit::flush_pending_note(repo, &db)?;
         deliver::flush_pending_tells(repo, &db, config)?;
-        deliver::retry_held(repo, &db, config, &main)?;
+        let unverified = evidence::unverified(&db)?;
+        deliver::reconcile_tells(repo, &db, config, &main, &unverified)?;
     }
     Ok(())
 }
@@ -327,7 +338,8 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     if previous.as_deref() == Some(blob)
         && db.get_meta("received_status")?.as_deref() == Some("settled")
     {
-        deliver::retry_held(repo, &db, config, &main)?;
+        let unverified = evidence::unverified(&db)?;
+        deliver::reconcile_tells(repo, &db, config, &main, &unverified)?;
         return Ok("unchanged");
     }
     let entries = match result.snapshots(runner) {
@@ -343,10 +355,10 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
         crate::state::set_meta_tx(&tx, "received_status", "unverified")?;
         crate::state::set_meta_tx(&tx, "received_for", &main)?;
         tx.commit()?;
-        deliver::mark_checking(repo, db.list_blocks()?.iter());
+        deliver::mark_checking(repo, &db)?;
         return Ok("unverified");
     }
-    let mut plan = plan_result(repo, &db, config, result, blob)?;
+    let mut plan = receive::plan_result(repo, &db, config, result, blob)?;
     plan.received_snapshot = Some(snapshot);
     if repo.main_commit()?.as_ref() != Some(&main) {
         return Ok("other_main");
@@ -354,6 +366,7 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     round_commit::commit_round(&db, config, &plan, &main, 0)?;
     round_commit::flush_pending_note(repo, &db)?;
     deliver::flush_pending_tells(repo, &db, config)?;
+    deliver::reconcile_tells(repo, &db, config, &main, &plan.unverified)?;
     Ok("settled")
 }
 
@@ -382,84 +395,13 @@ fn waiting(repo: &Repo, db: &StateDb, main: &str, why: &'static str) -> Result<&
     if db.get_meta("received_status")?.as_deref() != Some(why)
         || db.get_meta("received_for")?.as_deref() != Some(main)
     {
-        deliver::mark_checking(repo, db.list_blocks()?.iter());
+        deliver::mark_checking(repo, db)?;
         let tx = db.immediate_tx()?;
         crate::state::set_meta_tx(&tx, "received_status", why)?;
         crate::state::set_meta_tx(&tx, "received_for", main)?;
         tx.commit()?;
     }
     Ok(why)
-}
-
-fn plan_result(
-    repo: &Repo,
-    db: &StateDb,
-    config: &Config,
-    result: Conclusion,
-    blob: &str,
-) -> Result<RoundPlan> {
-    let mut plan = RoundPlan {
-        config_def: binding(config)?,
-        received: Some(gone::changes(
-            repo,
-            db,
-            config,
-            &result.commit,
-            result.gone,
-            blob,
-        )?),
-        passed: result.problems.is_empty(),
-        ..RoundPlan::default()
-    };
-    let units: BTreeMap<_, _> = config
-        .units()
-        .into_iter()
-        .map(|u| (u.key, u.name))
-        .collect();
-    let old = db.list_blocks()?;
-    for p in result.problems {
-        let Some(name) = units.get(&p.key) else {
-            return err("format", "结论引用了未配置的测试块");
-        };
-        if !matches!(p.state.as_str(), "failing" | "flaky") || plan.upserts.contains_key(&p.key) {
-            return err("format", "测试块重复或结论无效");
-        }
-        let mut rec = BlockRecord::new_ok(p.key.clone(), name.clone());
-        rec.state = p.state;
-        rec.first_failed_commit = p.since;
-        rec.last_good_commit = p.last_good;
-        rec.last_tested_commit = Some(result.commit.clone());
-        rec.failed_tests = p.tests;
-        rec.failed_files = p.files;
-        rec.subsequent_failures = p.count;
-        rec.culprit_commit = p.culprit.clone();
-        if let Some(culprit) = p.culprit {
-            validate_id(&culprit)?;
-            if rec.state != "failing" || !repo.is_ancestor(&culprit, &result.commit)? {
-                return err("format", "归因提交不属于该主干");
-            }
-            deliver::stage_failure_delivery(repo, config, &mut rec, &culprit);
-        }
-        round_commit::maybe_set_alarm(&mut rec, config.alarm_after);
-        plan.upserts.insert(p.key, rec);
-    }
-    plan.pending_tells = deliver::plan_failures(
-        old.iter(),
-        plan.upserts.values(),
-        &result.commit,
-        &plan.unverified,
-        |_| true,
-    );
-    plan.pruned_keys = old
-        .into_iter()
-        .map(|b| b.block_key)
-        .filter(|k| !plan.upserts.contains_key(k))
-        .collect();
-    plan.note_text = Some(notify::build_note(
-        &[],
-        &plan.upserts.values().collect::<Vec<_>>(),
-    ));
-    Ok(plan)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -525,21 +467,22 @@ pub(crate) fn report(repo: &Repo, config: &Config, main: &str, opts: RunOpts) ->
             shared: Some(shared),
         });
     };
-    let units: Vec<_> = db
-        .list_blocks()?
-        .into_iter()
-        .map(|rec| UnitSummary {
+    let mut units = Vec::new();
+    for rec in db.list_blocks()? {
+        let rows = db.list_block_failures(&rec.block_key)?;
+        let derived = derive_block_summary(Some(repo), &rows);
+        units.push(UnitSummary {
             block: rec.display_name,
             state: rec.state,
             cached: true,
             timed_out: false,
             not_run: false,
-            culprit: rec.culprit_commit,
-            failed_tests: rec.failed_tests,
+            culprit: derived.culprit_commit,
+            failed_tests: derived.failed_tests,
             report_error: None,
             unverified: false,
-        })
-        .collect();
+        });
+    }
     Ok(RunReport {
         ok: true,
         skipped: false,

@@ -1,4 +1,7 @@
 //! Per-block state (`block_state` table) and `not_run` alarm metadata.
+//!
+//! Per-item failure fields (culprit commit/change/dir, failed tests/files) live
+//! exclusively in `failures` (`state/failures.rs`) and are never duplicated here.
 
 use crate::Result;
 use crate::state::StateDb;
@@ -10,10 +13,9 @@ pub(crate) const META_NOT_RUN: &str = "not_run";
 
 /// The columns of `block_state`, in the order `row_to_block` reads them.
 const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_tested_commit, \
-    state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
-    culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
-    alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
-    failed_tests, report_error, report_error_since, failed_files, cases_commit, read_set_at";
+    state, first_failed_commit, last_good_commit, subsequent_failures, timed_out, output_tail, \
+    alarm_text, alarm_since, updated_at, report_error, report_error_since, cases_commit, \
+    read_set_at";
 
 /// One block whose test command could not start (exit 126/127 or spawn failure).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +27,7 @@ pub struct NotRunRecord {
     pub since: i64,
 }
 
-/// What is known of one block, as `block_state` keeps it.
+/// Block-level state persisted in `block_state`.
 #[derive(Debug, Clone, Default)]
 pub struct BlockRecord {
     pub block_key: String,
@@ -36,27 +38,14 @@ pub struct BlockRecord {
     pub state: String,
     pub first_failed_commit: Option<String>,
     pub last_good_commit: Option<String>,
-    pub culprit_commit: Option<String>,
-    pub culprit_change: Option<String>,
-    pub culprit_dir: Option<String>,
-    pub culprit_external: bool,
-    /// Where the words went: the local working directory.
-    pub told_dir: Option<String>,
     pub subsequent_failures: u32,
     pub timed_out: bool,
     pub output_tail: String,
     pub alarm_text: Option<String>,
     pub alarm_since: Option<i64>,
-    pub held_text: Option<String>,
-    pub held_reason: Option<String>,
-    pub held_paths: Vec<String>,
-    pub held_since: Option<i64>,
     pub updated_at: i64,
-    pub failed_tests: Vec<String>,
     pub report_error: Option<String>,
     pub report_error_since: Option<i64>,
-    /// JUnit `file` paths from the failing test cases, preserved for resends.
-    pub failed_files: Vec<String>,
     /// Main commit whose JUnit report last synced `test_cases` for this block.
     pub cases_commit: Option<String>,
     /// Unix timestamp of the last recorded passing read set. If absent, check stored paths.
@@ -79,14 +68,6 @@ impl BlockRecord {
             updated_at,
             ..Self::default()
         }
-    }
-
-    /// Nothing is kept for `aigit test status` any more.
-    pub fn clear_held(&mut self) {
-        self.held_text = None;
-        self.held_reason = None;
-        self.held_paths.clear();
-        self.held_since = None;
     }
 
     /// The same block in `state`, with nothing kept of an earlier failure:
@@ -185,7 +166,7 @@ pub(crate) fn update_not_run_tx(
 }
 
 pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<()> {
-    let marks = (1..=28)
+    let marks = (1..=17)
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -200,25 +181,14 @@ pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<(
             b.state,
             b.first_failed_commit,
             b.last_good_commit,
-            b.culprit_commit,
-            b.culprit_change,
-            b.culprit_dir,
-            i64::from(b.culprit_external),
-            b.told_dir,
             b.subsequent_failures as i64,
             i64::from(b.timed_out),
             b.output_tail,
             b.alarm_text,
             b.alarm_since,
-            b.held_text,
-            b.held_reason,
-            serde_json::to_string(&b.held_paths)?,
-            b.held_since,
             b.updated_at,
-            serde_json::to_string(&b.failed_tests)?,
             b.report_error,
             b.report_error_since,
-            serde_json::to_string(&b.failed_files)?,
             b.cases_commit,
             b.read_set_at,
         ],
@@ -227,9 +197,6 @@ pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<(
 }
 
 fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
-    let raw_paths: String = r.get(19)?;
-    let raw_failed: String = r.get(22)?;
-    let raw_files: String = r.get(25)?;
     Ok(BlockRecord {
         block_key: r.get(0)?,
         display_name: r.get(1)?,
@@ -238,26 +205,15 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         state: r.get(4)?,
         first_failed_commit: r.get(5)?,
         last_good_commit: r.get(6)?,
-        culprit_commit: r.get(7)?,
-        culprit_change: r.get(8)?,
-        culprit_dir: r.get(9)?,
-        culprit_external: r.get::<_, i64>(10)? != 0,
-        told_dir: r.get(11)?,
-        subsequent_failures: r.get::<_, i64>(12)?.max(0) as u32,
-        timed_out: r.get::<_, i64>(13)? != 0,
-        output_tail: r.get(14)?,
-        alarm_text: r.get(15)?,
-        alarm_since: r.get(16)?,
-        held_text: r.get(17)?,
-        held_reason: r.get(18)?,
-        held_paths: serde_json::from_str(&raw_paths).unwrap_or_default(),
-        held_since: r.get(20)?,
-        updated_at: r.get(21)?,
-        failed_tests: serde_json::from_str(&raw_failed).unwrap_or_default(),
-        report_error: r.get(23)?,
-        report_error_since: r.get(24)?,
-        failed_files: serde_json::from_str(&raw_files).unwrap_or_default(),
-        cases_commit: r.get(26)?,
-        read_set_at: r.get(27)?,
+        subsequent_failures: r.get::<_, i64>(7)?.max(0) as u32,
+        timed_out: r.get::<_, i64>(8)? != 0,
+        output_tail: r.get(9)?,
+        alarm_text: r.get(10)?,
+        alarm_since: r.get(11)?,
+        updated_at: r.get(12)?,
+        report_error: r.get(13)?,
+        report_error_since: r.get(14)?,
+        cases_commit: r.get(15)?,
+        read_set_at: r.get(16)?,
     })
 }

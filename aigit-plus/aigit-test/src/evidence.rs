@@ -61,6 +61,7 @@ pub struct Evidence {
     defs: BTreeMap<String, String>,
     recorded: BTreeMap<String, String>,
     prev_unverified: BTreeSet<String>,
+    pending_blocks: BTreeSet<String>,
     part_tested: Option<String>,
     mode: Mode,
     /// Units run only to recheck a failure: a time-out there concludes nothing.
@@ -74,10 +75,17 @@ impl Evidence {
         let recorded = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let mut pstmt = db.conn().prepare(
+            "SELECT DISTINCT block_key FROM failures WHERE source='full' AND searched=0",
+        )?;
+        let pending_blocks: BTreeSet<String> = pstmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             defs,
             recorded,
             prev_unverified: unverified(db)?,
+            pending_blocks,
             part_tested: db.get_meta(META_PART_TESTED)?,
             mode: config.mode,
             rechecks: BTreeSet::new(),
@@ -191,6 +199,7 @@ impl Evidence {
                 continue;
             }
             if self.prev_unverified.contains(&unit.key)
+                || self.pending_blocks.contains(&unit.key)
                 || (failing
                     && (rec.timed_out || (unit.whole_tree && tree_changed(repo, rec, main)?)))
             {
@@ -257,6 +266,9 @@ fn no_failure(rec: Option<&BlockRecord>) -> bool {
 /// evidence, or the configuration changed since the last round.
 pub fn round_due(db: &StateDb, config: &Config, main: &str) -> Result<bool> {
     if db.get_meta("last_tested")?.as_deref() != Some(main) {
+        return Ok(true);
+    }
+    if db.any_pending_full_failures(config)? {
         return Ok(true);
     }
     let ev = Evidence::load(db, config)?;
@@ -504,6 +516,7 @@ mod tests {
             defs: defs.clone(),
             recorded: defs,
             prev_unverified: BTreeSet::new(),
+            pending_blocks: BTreeSet::new(),
             part_tested: Some("c2".into()),
             mode: Mode::Part,
             rechecks: BTreeSet::new(),

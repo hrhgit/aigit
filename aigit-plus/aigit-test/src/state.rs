@@ -2,8 +2,15 @@
 //! plus the exclusive worker file lock `<AIGIT_DIR>/test/worker.lock`.
 
 mod blocks;
+mod failures;
+mod tells;
 pub use blocks::{BlockRecord, NotRunRecord};
 pub(crate) use blocks::{update_not_run_tx, upsert_block_tx};
+pub use failures::{DerivedFailureSummary, FailureRow};
+pub(crate) use failures::{
+    clear_source_failures_tx, derive_block_summary, earliest_culprit, replace_source_failures_tx,
+};
+pub use tells::{HeldTellRow, TellRow, TellsLock};
 
 use crate::Result;
 use crate::junit::TestCase;
@@ -91,6 +98,7 @@ pub struct RunningInfo {
 
 pub struct StateDb {
     conn: Connection,
+    db_dir: std::path::PathBuf,
 }
 
 /// Explicit repair and normal writes must agree on the lock and active database.
@@ -138,7 +146,10 @@ impl StateDb {
             }
             Err(SchemaError::Sql(e)) => return Err(e.into()),
         };
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            db_dir: state_dir.to_path_buf(),
+        })
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -162,7 +173,10 @@ impl StateDb {
             return Ok(None);
         }
         match open_readonly(&db_path) {
-            Ok(Some(conn)) => Ok(Some(Self { conn })),
+            Ok(Some(conn)) => Ok(Some(Self {
+                conn,
+                db_dir: state_dir.to_path_buf(),
+            })),
             Ok(None) => recover_if_unlocked(state_dir, &db_path, None),
             Err(SchemaError::Format(e)) => Err(e),
             Err(SchemaError::Sql(e)) if is_corruption(&e) => {
@@ -389,7 +403,10 @@ fn recover_if_unlocked(
     // Re-verify inside `worker.lock`: a concurrent worker may have just
     // initialized or rebuilt a healthy `state.db` before releasing the lock.
     match open_readonly(db_path) {
-        Ok(Some(conn)) => Ok(Some(StateDb { conn })),
+        Ok(Some(conn)) => Ok(Some(StateDb {
+            conn,
+            db_dir: state_dir.to_path_buf(),
+        })),
         Ok(None) => Ok(Some(StateDb::open(state_dir)?)),
         Err(SchemaError::Format(e)) => Err(e),
         Err(SchemaError::Sql(e)) if is_corruption(&e) => {

@@ -270,10 +270,13 @@ impl Conclusion {
                     }
                 }
             }
-            if let Some(block) = blocks.get(&item.key)
-                && item.first_bad == block.culprit_commit
+            if let Some(first_bad) = item.first_bad.as_deref()
+                && let Ok(rows) = db.list_block_failures(&item.key)
+                && let Some(row) = rows
+                    .iter()
+                    .find(|r| r.culprit_commit.as_deref() == Some(first_bad))
             {
-                item.change = block.culprit_change.clone();
+                item.change = row.culprit_change.clone();
             }
             if round.unverified.contains(&item.key) {
                 item.complete = false;

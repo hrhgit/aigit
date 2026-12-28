@@ -10,7 +10,7 @@
 use crate::Result;
 use crate::bisect::{EvalCtx, EvalResult, ReadsOutcome};
 use crate::config::TestUnit;
-use crate::engine::{RoundBase, eval_unit, precheck_fast_compile, settle_eval};
+use crate::engine::{FastPrecheck, RoundBase, eval_unit, precheck_fast_compile, settle_eval};
 use crate::evidence::Evidence;
 use crate::round_commit::RoundPlan;
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,9 +63,15 @@ fn run_merge_group(
     let mut pending: Vec<(&TestUnit, String, bool)> = Vec::new();
     for &unit in batch {
         let is_recheck = ev.rechecks.contains(&unit.key);
-        if let Some(fast_eval) = precheck_fast_compile(ctx, unit, &base.main)? {
-            settle_eval(ctx, ev, base, unit, fast_eval, is_recheck, round)?;
-            continue;
+        match precheck_fast_compile(ctx, unit, &base.main)? {
+            FastPrecheck::Failed(fast_eval) => {
+                settle_eval(ctx, ev, base, unit, *fast_eval, is_recheck, round)?;
+                continue;
+            }
+            FastPrecheck::Passed => {
+                round.clear_fast_failures.insert(unit.key.clone());
+            }
+            FastPrecheck::NotConfigured => {}
         }
         let (key, hit) = ctx.cached_result(unit, &base.main, "testing", true, is_recheck)?;
         if let Some(outcome) = hit {

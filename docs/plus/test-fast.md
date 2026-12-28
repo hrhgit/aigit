@@ -12,9 +12,9 @@ aigit test status --json
 
 ## 何时运行
 
-- `landed`、`main_advanced`、`reverted` 事件唤起独立工作进程。它在 `.git/aigit/test/fast/` 下单独管理锁、检出、Cargo 构建目录、运行状态、缓存与 `results.json`。主干落地、自动跟随和慢测试都无需等待编译。前台 `test run` 仍负责普通测试。
-- 每轮按最新主干运行所有已配快速命令，沿用测试执行器与超时设置。块名及路径来自原块定义，快速轮次单独复核，跳过慢测试的合命令、读集采集和 JUnit。每次执行前清掉独立检出里上次留下的未跟踪文件，Cargo 构建目录单独保留。测试中主干或定义变化时重新取最新一版。后台日志在 `fast/worker.log`。
-- 失败后从已通过的提交开始二分。缺上轮结果时尝试用第一父提交作对照。复用分界两侧复核和归因目录查询。超时、无法确定来源、前后错误不同等情况保留未知。已有归因的同一组错误在后续主干上继续核实。确认失败时按 `aigit-test-fast:<块键>:<归因提交>` 发送修复待办，后续用 `--checking`、`--main` 和 `--clear` 暂停、确认和撤回。
+- `landed`、`main_advanced`、`reverted` 事件唤起独立工作进程。它在 `.git/aigit/test/fast/` 下单独管理锁、检出、Cargo 构建目录、运行状态、版本记录与 `results.json`。主干落地和自动跟随都无需等待编译；普通整套测试在跑配置了快速命令的块之前，也会先取同一提交的快速编译结果，编译不过直接按编译条目处理、不跑整套，编译通过再跑整套。
+- 每轮按当前主干逐块运行快速命令、逐块保存结果，一块出错不影响另一块。运行中主干或配置前进时，先保存当前已查出的判定与来源并按刚观察到的主干对账待办，再立刻对新主干继续下一轮；已有来源的条目在新主干上仍坏就直接沿用、不重新二分，好了就撤。每次执行前清掉独立检出里上次留下的未跟踪文件，Cargo 构建目录单独保留。后台日志在 `fast/worker.log`。
+- 失败按单条编译错误（不含行列号）走[逐条找来源](test-failures.md)流程，跳过边界复核、同一提交多条错共用一次编译。命令没跑起来（`not_run`）不计失败、保留原记录。结果写入 `test/state.db` 的 `failures`（`source="fast"`），由统一的待办对账（键 `aigit-test:<块键>:<归因提交>`，`test/tells.lock`）发送、确认和撤回，不再单独维护 `aigit-test-fast:` 前缀。
 
 ## 按实际基线补查
 
@@ -29,13 +29,13 @@ aigit test fast --commit "$base" --block block:api --json
 
 按需查询和后台共用 `test/fast/worker.lock` 与独立检出。先拿锁再查记录，缺失时执行一次，其余请求等待后读取同一份记录。版本记录在 `test/fast/versions/<完整提交号>/<摘要>.json`，内容与查询返回值相同。摘要包含提交、块定义、命令、配置和本机环境。快检使用配置覆盖后的环境变量，包括 `RUSTFLAGS`、`CARGO_BUILD_TARGET` 和 `PATH`，并核对可找到的 Cargo、Rust 和 C/C++ 编译工具的路径、大小与修改时间。环境只保存摘要，排除工作目录、会话编号和执行器重设的临时目录等值。脚本内部自行切换的工具和外部文件变化需要通过配置或环境变量体现。
 
-版本记录保存单次快检的结果、诊断和实际编译环境 `system`。二分与边界复核仍由最新主干的后台流程单独执行，所以失败时可能有额外执行。历史补查不发修复提醒，`check.culprit` 和 `check.dir` 留空。已确认的归因按原基线另存，即使主干在复核期间前进，也能供后续对照复用。最新主干的 `test/fast/results.json` 保存当下的归因和通知状态。补查 B 后，C 的最新报告与版本记录仍可读。补查占用检出目录时，主干事件唤起的快检排队等待，拿到锁后读取当时最新的主干。
+版本记录保存单次快检的结果、诊断、已编出的 target 列表（`built_targets`）、运行尝试（`attempt`）和实际编译环境 `system`（超时和 `not_run` 不写入缓存）。逐条二分由最新主干的后台流程单独执行，编译条目不做边界复核。历史补查不发修复提醒，`check.culprit` 和 `check.dir` 留空。已确认的逐条归因按 `(版本, 条目)` 另存，主干前进后仍可供后续对照复用。最新主干的 `test/fast/results.json` 保存快检视图，`test/state.db` 的 `failures` 与 `tells` 保存统一的失败条目与待办状态。补查 B 后，C 的最新报告与版本记录仍可读。补查占用检出目录时，主干事件唤起的快检排队等待，拿到锁后读取当时最新的主干。
 
 ## 对照证据
 
-`aigit test status --json` 的 `fast` 含 `main`、`definition`（测试配置指纹）、`environment` 和 `checks[]`。检查项为 `block`、`command`、`passed`、`diagnostics`、`culprit`、`dir`、`notified`。注意核对 `fast.main`，检查过程中它可能落后于主干。普通主干测试的 `last_tested`、`last_passed` 与 `tests:` 说明独立结算。带 `--message-format` 的普通测试若有经二分核实的 Cargo 错误，也在 `test/results.json` 提供本轮证据。缓存命中缺少完整诊断时不能推断。
+`aigit test status --json` 的 `fast` 含 `main`、`definition`（测试配置指纹）、`environment` 和 `checks[]`。检查项为 `block`、`command`、`passed`、`diagnostics`、`culprit`、`dir`、`notified`；同时 `failures[].items[]` 以 `source: "fast"` 列出每条失败的状态与归因。注意核对 `fast.main`，检查过程中它可能落后于主干。普通主干测试的 `last_tested`、`last_passed` 与 `tests:` 说明独立结算。带 `--message-format` 的普通测试若有经归因核实的 Cargo 错误，也在 `test/results.json` 提供本轮证据。缓存命中缺少完整诊断时不能推断。
 
-适配器从失败命令的 Cargo JSON 行里读取 `compiler-message` 中级别为 `error` 的记录，要求有错误码、目标名、主位置及末尾的 `build-finished` 失败标记。按错误码、目标、文件、行列和位置列表摘要排序比对。缺错误码、缺完成标记或解析失败时放弃推断。宿主的可用字段见[对照表](agent/hosts/README.md)。
+适配器从失败命令的 Cargo JSON 行里读取 `compiler-message` 中级别为 `error` 的记录，要求有错误码、目标名、主位置及末尾的 `build-finished` 失败标记；同时记录 `message_digest`（消息正文摘要，不含行列号，供跨提交匹配同一条编译错）和 `compiler-artifact` 已编出的 target（`lib` 与 `bin` 需普通与测试两份都编出）。`_review` 与前景对照仍按原逐项相等规则比对，多条错来源不同时取第一条的来源，`all_errors` 只在每条请求的错都能在基线上对上时为真。宿主的可用字段见[对照表](agent/hosts/README.md)。
 
 ## Agent 编译失败后的对照和补测
 

@@ -163,6 +163,7 @@ pub(crate) fn delete_block_tx(tx: &Transaction<'_>, block_key: &str) -> Result<V
     let targets = list_block_gone_targets_tx(tx, block_key)?;
     for table in [
         "block_state",
+        "failures",
         "test_cases",
         "gone_alarms",
         "read_sets",

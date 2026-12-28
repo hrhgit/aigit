@@ -170,10 +170,11 @@ fn untested_commit_readonly(repo: &Repo, retry: bool) -> Result<Option<String>> 
             db.get_meta(crate::shared::PENDING_FACT)?.is_some()
                 || db.get_meta(crate::shared::ACTIVE_ROUND)?.is_some()
                 || db.get_running()?.is_some()
-                || deliver::has_pending_tells(&db)?
                 || round_commit::has_pending_note(&db)?
                 || due_round(&db, &config, &main, retry)?.is_some()
-                || retry && db.list_blocks()?.iter().any(deliver::is_retryable_held)
+                || (retry
+                    && (deliver::has_pending_tells(&db)?
+                        || deliver::has_tells_work(&db, &config, &main, true)?))
         }
         None => true,
     };
@@ -225,8 +226,10 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
                 let config = Config::load(repo)?;
                 if config.is_active() && !config.receives() {
                     let db = StateDb::open(&repo.state_dir)?;
-                    if let Some(main) = db.get_meta("last_tested")? {
-                        deliver::retry_held(repo, &db, &config, &main)?;
+                    deliver::flush_pending_tells(repo, &db, &config)?;
+                    if let Some(main) = db.get_meta("last_tested")?.or(repo.main_commit()?) {
+                        let unverified = evidence::unverified(&db)?;
+                        deliver::reconcile_tells(repo, &db, &config, &main, &unverified)?;
                     }
                 }
             }

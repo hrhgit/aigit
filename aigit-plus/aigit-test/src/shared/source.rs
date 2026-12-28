@@ -189,10 +189,8 @@ fn switch(repo: &Repo, wanted: &Source) -> Result<bool> {
 
 fn clear_notifications(repo: &Repo, db: &StateDb) -> Result<()> {
     let mut keys = BTreeSet::new();
-    for b in db.list_blocks()? {
-        if let Some(target) = deliver::target(&b) {
-            keys.insert(target);
-        }
+    for tell in db.list_tells()? {
+        keys.insert((tell.target_dir, tell.tell_key));
     }
     for alarm in db.list_gone_alarms(0)? {
         if let Some(dir) = alarm.told_dir {
@@ -203,7 +201,7 @@ fn clear_notifications(repo: &Repo, db: &StateDb) -> Result<()> {
         keys.insert((pending.target_dir, pending.tell_key));
     }
     for (dir, key) in keys {
-        notify::clear_key(repo, &dir, &key);
+        let _ = notify::clear_key(repo, &dir, &key);
     }
     Ok(())
 }
@@ -214,6 +212,9 @@ pub(super) fn discard_received(repo: &Repo, db: &StateDb) -> Result<()> {
     let tx = db.immediate_tx()?;
     tx.execute_batch(
         "DELETE FROM block_state;
+         DELETE FROM failures;
+         DELETE FROM tells;
+         DELETE FROM held_tells;
          DELETE FROM gone_alarms;
          DELETE FROM pending_tells;
          DELETE FROM meta WHERE key <> 'format' AND key NOT LIKE 'history/%' AND key NOT LIKE 'sequence/%';",

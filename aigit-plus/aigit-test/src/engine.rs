@@ -17,7 +17,7 @@ use crate::regression;
 use crate::round_commit::{
     ReadUpdate, RoundPlan, commit_round, finalize_round, flush_pending_note, mark_passed_record,
 };
-use crate::state::{BlockRecord, StateDb};
+use crate::state::{BlockRecord, FailureRow, StateDb, derive_block_summary};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,6 +66,7 @@ pub struct RunOpts {
 /// What one round starts from: the records before it and the main it tests.
 pub(crate) struct RoundBase {
     pub existing: BTreeMap<String, BlockRecord>,
+    pub existing_failures: BTreeMap<String, Vec<FailureRow>>,
     /// Records of units no longer configured.
     pub pruned_keys: BTreeSet<String>,
     pub main: String,
@@ -97,6 +98,13 @@ pub fn test_commit(
         .into_iter()
         .map(|b| (b.block_key.clone(), b))
         .collect();
+    let mut existing_failures: BTreeMap<String, Vec<FailureRow>> = BTreeMap::new();
+    for row in db.list_failures()? {
+        existing_failures
+            .entry(row.block_key.clone())
+            .or_default()
+            .push(row);
+    }
     let pruned_keys = existing
         .keys()
         .filter(|k| !config.has_unit_key(k))
@@ -108,6 +116,7 @@ pub fn test_commit(
     let part_unsettled = ev.part_unsettled(config, main_commit, opts.force_all);
     let base = RoundBase {
         existing,
+        existing_failures,
         pruned_keys,
         main: main_commit.to_string(),
         is_new_commit: last_tested.as_deref() != Some(main_commit),
@@ -141,13 +150,13 @@ pub fn test_commit(
     }
     ctx.sequence = crate::shared::begin(repo, db, config, main_commit)?;
     if base.is_new_commit {
-        deliver::mark_checking(repo, base.existing.values());
+        deliver::mark_checking(repo, db)?;
     }
     let mut round = match run_units(&mut ctx, &mut ev, &base, &mut units, cold_start) {
         Ok(res) => res,
         Err(e) => {
             if base.is_new_commit {
-                deliver::release_checking_on_error(repo, db, config, base.existing.values());
+                let _ = deliver::release_checking_on_error(repo, db, config);
             }
             crate::shared::finish_interrupted(repo, db, config)?;
             crate::shared::publish(repo, db)?;
@@ -186,6 +195,7 @@ pub fn test_commit(
     crate::shared::publish(repo, db)?;
     let note = flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
+    deliver::reconcile_tells(repo, db, config, main_commit, &round.unverified)?;
 
     finish_report(
         &mut ctx,
@@ -279,22 +289,27 @@ fn run_units(
     Ok(round)
 }
 
-/// Check the block's configured fast compile command on `base.main` before
-/// running the full suite command. Returns `Ok(Some(eval))` when compilation
-/// failed, timed out, or did not run so the caller skips the full suite.
+pub(crate) enum FastPrecheck {
+    NotConfigured,
+    Passed,
+    Failed(Box<EvalResult>),
+}
+
+/// Check the block's configured fast compile command on `commit` before
+/// running the full suite command.
 pub(crate) fn precheck_fast_compile(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
     commit: &str,
-) -> Result<Option<EvalResult>> {
+) -> Result<FastPrecheck> {
     if !ctx.config.has_fast_command(&unit.key) {
-        return Ok(None);
+        return Ok(FastPrecheck::NotConfigured);
     }
     let Some(obs) = crate::fast::observe_commit(ctx.repo, &unit.key, commit)? else {
-        return Ok(None);
+        return Ok(FastPrecheck::NotConfigured);
     };
     if obs.check.passed && !obs.not_run && !obs.timed_out {
-        return Ok(None);
+        return Ok(FastPrecheck::Passed);
     }
     let outcome = obs.into_run_outcome();
     if let Some(attempt) = &outcome.attempt {
@@ -316,11 +331,11 @@ pub(crate) fn precheck_fast_compile(
         }
         ctx.attempts.push(attempt.clone());
     }
-    Ok(Some(EvalResult {
+    Ok(FastPrecheck::Failed(Box::new(EvalResult {
         outcome,
         cached: false,
         reads: ReadsOutcome::Unavailable,
-    }))
+    })))
 }
 
 /// Evaluate one unit and stage its record, reads, report and delivery.
@@ -332,8 +347,14 @@ pub(crate) fn eval_unit(
     round: &mut RoundPlan,
 ) -> Result<()> {
     let is_recheck = ev.rechecks.contains(&unit.key);
-    if let Some(fast_eval) = precheck_fast_compile(ctx, unit, &base.main)? {
-        return settle_eval(ctx, ev, base, unit, fast_eval, is_recheck, round);
+    match precheck_fast_compile(ctx, unit, &base.main)? {
+        FastPrecheck::Failed(fast_eval) => {
+            return settle_eval(ctx, ev, base, unit, *fast_eval, is_recheck, round);
+        }
+        FastPrecheck::Passed => {
+            round.clear_fast_failures.insert(unit.key.clone());
+        }
+        FastPrecheck::NotConfigured => {}
     }
     let eval = ctx.eval_checked(unit, &base.main, "testing", true, is_recheck)?;
     settle_eval(ctx, ev, base, unit, eval, is_recheck, round)
@@ -390,7 +411,13 @@ pub(crate) fn settle_eval(
         // was, and the time-out is not kept, so the next round runs it again.
         let _ = ctx.db.delete_cache(&ctx.cache_key(unit, &base.main)?);
         round.unverified.insert(unit.key.clone());
-        let mut summary = failed::summary_from(&prev, eval.cached, report_error);
+        let prev_rows = base
+            .existing_failures
+            .get(&unit.key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let derived = derive_block_summary(Some(ctx.repo), prev_rows);
+        let mut summary = failed::summary_from(&prev, &derived, eval.cached, report_error);
         round.items.insert(unit.key.clone(), item);
         (summary.timed_out, summary.unverified) = (true, true);
         round.summaries.push(summary);
@@ -415,10 +442,23 @@ pub(crate) fn settle_eval(
         (prev.last_passed_commit, prev.cases_commit) = (None, None);
     }
     if !passed {
-        let failed = failed::eval_failed_unit(ctx, base, unit, prev, eval.cached, eval.outcome)?;
+        let failed = failed::eval_failed_unit(
+            ctx,
+            base,
+            unit,
+            prev,
+            eval.cached,
+            same_definition,
+            eval.outcome,
+        )?;
         item.failure(&failed.summary, &ctx.confirmed);
         round.items.insert(unit.key.clone(), item);
-        round.upserts.insert(unit.key.clone(), failed.rec);
+        if !failed.skip_upsert {
+            round.upserts.insert(unit.key.clone(), failed.rec);
+            round
+                .failure_updates
+                .insert(unit.key.clone(), failed.failures);
+        }
         round.summaries.push(failed.summary);
         return Ok(());
     }
@@ -430,6 +470,7 @@ pub(crate) fn settle_eval(
         .or_else(|| prev.last_passed_commit.clone());
     let fresh_rec = mark_passed_record(prev, &base.main, Some(report_error.clone()));
     round.upserts.insert(unit.key.clone(), fresh_rec);
+    round.failure_updates.insert(unit.key.clone(), Vec::new());
     if let Some(cases) = eval.outcome.test_cases {
         let rp = regression::plan_passing_report(
             ctx,

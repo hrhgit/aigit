@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// `state.db` format version stored in `meta['format']`.
 /// Existing databases must also match the schema fingerprint exactly.
-pub const FORMAT: &str = "3";
+pub const FORMAT: &str = "4";
 
 /// Max time to retry `SQLITE_BUSY` / `SQLITE_LOCKED` during concurrent WAL switch or init.
 const INIT_BUSY_WAIT: Duration = Duration::from_secs(30);
@@ -56,28 +56,56 @@ CREATE TABLE IF NOT EXISTS block_state (
     state TEXT NOT NULL,
     first_failed_commit TEXT,
     last_good_commit TEXT,
-    culprit_commit TEXT,
-    culprit_change TEXT,
-    culprit_dir TEXT,
-    culprit_external INTEGER NOT NULL DEFAULT 0,
-    told_dir TEXT,
     subsequent_failures INTEGER NOT NULL DEFAULT 0,
     timed_out INTEGER NOT NULL DEFAULT 0,
     output_tail TEXT NOT NULL DEFAULT '',
     alarm_text TEXT,
     alarm_since INTEGER,
-    held_text TEXT,
-    held_reason TEXT,
-    held_paths TEXT NOT NULL DEFAULT '[]',
-    held_since INTEGER,
     updated_at INTEGER NOT NULL,
-    failed_tests TEXT NOT NULL DEFAULT '[]',
     report_error TEXT,
     report_error_since INTEGER,
-    failed_files TEXT NOT NULL DEFAULT '[]',
     cases_commit TEXT,
     read_set_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS failures (
+    source TEXT NOT NULL,
+    block_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    item_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    since_commit TEXT NOT NULL,
+    last_good_commit TEXT,
+    culprit_commit TEXT,
+    culprit_change TEXT,
+    culprit_dir TEXT,
+    culprit_external INTEGER NOT NULL DEFAULT 0,
+    candidates TEXT NOT NULL DEFAULT '[]',
+    searched INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source, block_key, item_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS failures_block ON failures(block_key);
+CREATE TABLE IF NOT EXISTS tells (
+    target_dir TEXT NOT NULL,
+    tell_key TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    confirmed_main TEXT NOT NULL,
+    block_key TEXT NOT NULL,
+    culprit_commit TEXT NOT NULL,
+    PRIMARY KEY (target_dir, tell_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS held_tells (
+    tell_key TEXT PRIMARY KEY,
+    block_key TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    culprit_commit TEXT NOT NULL,
+    culprit_change TEXT,
+    dir TEXT,
+    paths TEXT NOT NULL DEFAULT '[]',
+    text TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    since INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cache (
     cache_key TEXT PRIMARY KEY,
     block_key TEXT NOT NULL,

@@ -1,9 +1,9 @@
 //! Staging (`RoundPlan`) and atomic SQLite commit for a completed test round.
 //!
-//! All `block_state`, `read_sets`, `test_cases`, `gone_alarms`, `pending_tells`,
-//! `unit_defs` and `meta` (`last_tested`/`last_passed`, the pending note) changes
-//! for one round commit inside a single `BEGIN IMMEDIATE` transaction once
-//! `run_units` succeeds.
+//! All `block_state`, `failures`, `read_sets`, `test_cases`, `gone_alarms`,
+//! `pending_tells` (for `tests_gone`), `unit_defs` and `meta` changes for one
+//! round commit inside a single `BEGIN IMMEDIATE` transaction once `run_units`
+//! succeeds.
 
 use crate::Result;
 use crate::auto::{META_REFRESHED_AT, META_RUNS_SINCE_REFRESH, RefreshUpdate};
@@ -17,7 +17,7 @@ use crate::gone_store::{self, NewGoneAlarm};
 use crate::notify;
 use crate::readset::{self, Touched};
 use crate::regression::{self, GoneDelivery, PassingReportPlan};
-use crate::state::{self, BlockRecord, StateDb};
+use crate::state::{self, BlockRecord, FailureRow, NotRunRecord, StateDb};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,9 +41,14 @@ pub(crate) struct RoundPlan {
     pub summaries: Vec<UnitSummary>,
     pub pruned_keys: Vec<String>,
     pub upserts: BTreeMap<String, BlockRecord>,
+    /// Per-block replacement rows for `failures` (`source = "full"`); empty vec clears.
+    pub failure_updates: BTreeMap<String, Vec<FailureRow>>,
+    /// Blocks whose fast compile passed this round, clearing any stale `source = "fast"` rows.
+    pub clear_fast_failures: BTreeSet<String>,
+    /// Receiver-only full replacement of `failures` rows per block.
+    pub received_failures: BTreeMap<String, Vec<FailureRow>>,
     pub read_updates: Vec<ReadUpdate>,
     pub passing_reports: Vec<PassingReportPlan>,
-    pub pending_tells: Vec<PendingTell>,
     pub full_cmd_passed: bool,
     /// Definitions of the units concluded this round (`unit_defs`).
     pub defs: BTreeMap<String, String>,
@@ -51,7 +56,7 @@ pub(crate) struct RoundPlan {
     /// `not_run` units, and named failures left alone by a suite-only round.
     pub unverified: BTreeSet<String>,
     /// Units whose command could not start this round (exit 126/127 or spawn failure).
-    pub not_run: BTreeMap<String, crate::state::NotRunRecord>,
+    pub not_run: BTreeMap<String, NotRunRecord>,
     /// Units that ran (pass, fail, or timeout) this round and should clear any prior `not_run` alarm.
     pub cleared_not_run: BTreeSet<String>,
     /// Whether this round settled every named block (it is not suite-only).
@@ -84,14 +89,11 @@ pub(crate) fn mark_passed_record(
     fresh
 }
 
-pub(crate) fn maybe_set_alarm(rec: &mut BlockRecord, alarm_after: u32) {
+pub(crate) fn maybe_set_alarm(rec: &mut BlockRecord, culprit: Option<&str>, alarm_after: u32) {
     if rec.subsequent_failures < alarm_after {
         return;
     }
-    let culprit = rec
-        .culprit_commit
-        .as_deref()
-        .map_or(String::new(), |c| format!("（源自 {}）", short_id(c)));
+    let culprit = culprit.map_or(String::new(), |c| format!("（源自 {}）", short_id(c)));
     rec.alarm_since.get_or_insert_with(crate::now);
     rec.alarm_text = Some(format!(
         "块 {} 失败后又连续 {} 次主干测试仍未修好{culprit}",
@@ -100,8 +102,7 @@ pub(crate) fn maybe_set_alarm(rec: &mut BlockRecord, alarm_after: u32) {
 }
 
 /// Complete `round` after `run_units` succeeded: stage unrun failing blocks'
-/// alarm counts + held retries, pruned blocks, the note, and durable
-/// `pending_tells`.
+/// alarm counts, pruned blocks, and the commit note.
 pub(crate) fn finalize_round(
     repo: &Repo,
     config: &Config,
@@ -114,11 +115,9 @@ pub(crate) fn finalize_round(
     update_unrun_failing_blocks(repo, config, base, units, round);
 
     let final_blocks = collect_final_blocks(base, &round.upserts);
+    let final_failures = collect_final_failures(base, round);
     round.part_round = !base.suite_only;
     let ran = |key: &str| units.iter().any(|u| u.key == key);
-    // A suite-only round concludes on the suite: named failures it left alone
-    // stay outside its conclusion unless their evidence already stands on main
-    // or a failing suite was traced to them.
     let suite_blames: BTreeSet<&str> = round
         .summaries
         .iter()
@@ -126,10 +125,11 @@ pub(crate) fn finalize_round(
         .filter_map(|s| s.culprit.as_deref())
         .collect();
     let outside = |b: &BlockRecord| {
-        let blamed = b
-            .culprit_commit
-            .as_deref()
-            .is_some_and(|c| suite_blames.contains(c));
+        let blamed = final_failures.get(&b.block_key).is_some_and(|rows| {
+            rows.iter()
+                .filter_map(|r| r.culprit_commit.as_deref())
+                .any(|c| suite_blames.contains(c))
+        });
         base.suite_only
             && b.block_key != "@all"
             && !ran(&b.block_key)
@@ -150,10 +150,6 @@ pub(crate) fn finalize_round(
         .copied()
         .filter(|b| !round.unverified.contains(&b.block_key))
         .collect();
-    // Unverified failures (recheck timed out, or named failures skipped by a
-    // suite-only round) and `--all` over an unsettled `part` main never write
-    // `tests: pass` or advance `last_passed`; a passing/timed-out suite-only
-    // round also leaves any existing note untouched while inconclusive.
     let inconclusive = !round.unverified.is_empty() || base.part_unsettled;
     round.passed = problems.is_empty() && !inconclusive;
     round.notice = (problems.is_empty() && base.part_unsettled && round.unverified.is_empty())
@@ -177,19 +173,14 @@ pub(crate) fn finalize_round(
         if problems.is_empty() && has_not_run {
             notify::build_not_run_note(&round.not_run)
         } else {
-            notify::build_note_with_not_run(&round.summaries, &problems, &round.not_run)
+            notify::build_note_with_failures(
+                &round.summaries,
+                &problems,
+                &final_failures,
+                &round.not_run,
+            )
         }
     });
-    round.pending_tells = deliver::plan_failures(
-        base.existing.values(),
-        failing,
-        &base.main,
-        &round.unverified,
-        |b| {
-            base.is_new_commit
-                || (!round.unverified.contains(&b.block_key) && !ev.block_stands_on(b, &base.main))
-        },
-    );
 }
 
 fn collect_final_blocks<'a>(
@@ -208,6 +199,37 @@ fn collect_final_blocks<'a>(
     final_blocks
 }
 
+fn collect_final_failures(
+    base: &RoundBase,
+    round: &RoundPlan,
+) -> BTreeMap<String, Vec<FailureRow>> {
+    let mut map: BTreeMap<String, Vec<FailureRow>> = BTreeMap::new();
+    for (key, rows) in &base.existing_failures {
+        if base.pruned_keys.contains(key) {
+            continue;
+        }
+        let mut kept = Vec::new();
+        for row in rows {
+            if row.source == "fast" && round.clear_fast_failures.contains(key) {
+                continue;
+            }
+            if row.source == "full" && round.failure_updates.contains_key(key) {
+                continue;
+            }
+            kept.push(row.clone());
+        }
+        if !kept.is_empty() {
+            map.insert(key.clone(), kept);
+        }
+    }
+    for (key, rows) in &round.failure_updates {
+        if !rows.is_empty() {
+            map.entry(key.clone()).or_default().extend(rows.clone());
+        }
+    }
+    map
+}
+
 /// Failing blocks this round did not run: their inputs did not change, so
 /// the failure stands on this main too (counted toward the alarm).
 fn update_unrun_failing_blocks(
@@ -222,29 +244,23 @@ fn update_unrun_failing_blocks(
         if base.pruned_keys.contains(key) || b.state != "failing" || ran {
             continue;
         }
-        let mut rec = b.clone();
-        let mut dirty = false;
-        // A suite-only round says nothing about a named block it did not run.
         if base.is_new_part_commit && !base.suite_only {
+            let mut rec = b.clone();
             rec.subsequent_failures += 1;
             rec.updated_at = crate::now();
-            maybe_set_alarm(&mut rec, config.alarm_after);
-            dirty = true;
-        }
-        if deliver::is_retryable_held(&rec)
-            && let Some(culprit) = rec.culprit_commit.clone()
-        {
-            deliver::stage_failure_delivery(repo, config, &mut rec, &culprit);
-            dirty = true;
-        }
-        if dirty {
+            let culprit = base
+                .existing_failures
+                .get(key)
+                .and_then(|rows| state::earliest_culprit(Some(repo), rows))
+                .and_then(|r| r.culprit_commit.as_deref());
+            maybe_set_alarm(&mut rec, culprit, config.alarm_after);
             round.upserts.insert(key.clone(), rec);
         }
     }
 }
 
-/// Persist all state changes and pending tells for one completed round inside
-/// a single `BEGIN IMMEDIATE` transaction.
+/// Persist all state changes and `tests_gone` pending tells for one completed
+/// round inside a single `BEGIN IMMEDIATE` transaction.
 pub(crate) fn commit_round(
     db: &StateDb,
     config: &Config,
@@ -262,7 +278,6 @@ pub(crate) fn commit_round(
                     tell_key: notify::gone_key(&t.display_name),
                     action: "gone_clear".to_string(),
                     main_commit: String::new(),
-                    new_blocks: Vec::new(),
                     payload: None,
                 },
             )?;
@@ -271,10 +286,23 @@ pub(crate) fn commit_round(
     };
 
     if let Some(result) = &round.received {
-        // Remote block_state holds only failures. A passing block can still have
-        // active JUnit alarms, whose lifetime is set by the runner's snapshot.
         for key in &round.pruned_keys {
             tx.execute("DELETE FROM block_state WHERE block_key=?1", [key])?;
+            tx.execute("DELETE FROM failures WHERE block_key=?1", [key])?;
+        }
+        for (key, rows) in &round.received_failures {
+            tx.execute("DELETE FROM failures WHERE block_key=?1", [key])?;
+            // Group rows by source ("fast" / "full") so primary keys stay clean.
+            let mut by_src: BTreeMap<&str, Vec<FailureRow>> = BTreeMap::new();
+            for row in rows {
+                by_src
+                    .entry(row.source.as_str())
+                    .or_default()
+                    .push(row.clone());
+            }
+            for (src, src_rows) in by_src {
+                state::replace_source_failures_tx(&tx, src, key, &src_rows)?;
+            }
         }
         let cleared = gone_store::remove_gone_alarms_tx(&tx, &result.removed)?;
         enqueue_gone_clear(cleared)?;
@@ -284,6 +312,12 @@ pub(crate) fn commit_round(
     } else {
         for key in &round.pruned_keys {
             enqueue_gone_clear(case_store::delete_block_tx(&tx, key)?)?;
+        }
+        for key in &round.clear_fast_failures {
+            state::clear_source_failures_tx(&tx, "fast", key)?;
+        }
+        for (key, rows) in &round.failure_updates {
+            state::replace_source_failures_tx(&tx, "full", key, rows)?;
         }
     }
     for rec in round.upserts.values() {
@@ -307,9 +341,6 @@ pub(crate) fn commit_round(
     }
     let expired = gone_store::prune_expired_gone_alarms_tx(&tx, gone_cutoff)?;
     enqueue_gone_clear(expired)?;
-    for pt in &round.pending_tells {
-        deliver::upsert_pending_tell_tx(&tx, pt)?;
-    }
     evidence::commit_tx(
         &tx,
         &round.defs,
@@ -450,7 +481,6 @@ fn commit_gone_plan(
                 tell_key: notify::gone_key(&g.display_name),
                 action: "gone_send".to_string(),
                 main_commit: main_commit.to_string(),
-                new_blocks: Vec::new(),
                 payload: Some(payload),
             },
         )?;

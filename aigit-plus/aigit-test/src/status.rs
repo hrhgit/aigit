@@ -1,122 +1,24 @@
-//! Build and render `aigit test status [--json]`.
+//! Build `aigit test status [--json]` from `state.db` (`block_state`, `failures`,
+//! `tells`, `held_tells`, `gone_alarms`, `uncovered`).
+
+mod render;
+mod types;
+pub use render::render_text;
+pub use types::{
+    AlarmInfo, CulpritInfo, FailureInfo, FailureItemInfo, HeldInfo, Notification, StatusReport,
+    UncoveredFile, UntestedInfo,
+};
 
 use crate::Result;
 use crate::config::Config;
 use crate::coverage;
-use crate::engine::describe_problem;
-use crate::git::{Repo, short_id};
+use crate::git::Repo;
 use crate::notify::{GONE_TELL_PREFIX, failure_key};
-use crate::state::{RunningInfo, StateDb, is_worker_locked};
-use aigit_plugin_kit::aigit::RegistrationReport;
-use serde::Serialize;
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct UntestedInfo {
-    pub count: usize,
-    pub commits: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CulpritInfo {
-    pub commit: String,
-    pub change: Option<String>,
-    pub dir: Option<String>,
-    pub external: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FailureInfo {
-    pub block: String,
-    pub state: String,
-    pub since_commit: Option<String>,
-    pub last_good_commit: Option<String>,
-    pub culprit: Option<CulpritInfo>,
-    pub subsequent_failures: u32,
-    pub timed_out: bool,
-    pub output_tail: String,
-    pub updated_at: i64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub failed_tests: Vec<String>,
-    /// Not confirmed on the last tested main (its recheck timed out, or a
-    /// suite-only round left it alone): the next `part` round checks it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub unverified: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HeldInfo {
-    pub dir: Option<String>,
-    pub key: String,
-    pub todo: bool,
-    pub paths: Vec<String>,
-    pub text: String,
-    pub reason: String,
-    pub since: i64,
-    pub block: String,
-    pub commit: Option<String>,
-    pub change: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Notification {
-    pub dir: String,
-    pub main: String,
-    pub key: String,
-    pub block: String,
-    pub culprit_commit: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AlarmInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dir: Option<String>,
-    pub kind: String,
-    pub text: String,
-    pub since: i64,
-    pub block: String,
-    pub subsequent_failures: u32,
-    pub culprit_commit: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub gone_tests: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub skipped_tests: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub added_tests: Vec<String>,
-    /// `uncovered`: the files, each with where it was found
-    /// (`read`, `graph` or `read+graph`).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<UncoveredFile>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UncoveredFile {
-    pub path: String,
-    pub source: String,
-    pub since: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct StatusReport {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fast: Option<crate::fast::Snapshot>,
-    pub ok: bool,
-    pub configured: bool,
-    pub installed: bool,
-    pub registration: RegistrationReport,
-    pub mode: String,
-    pub main: Option<String>,
-    pub last_tested: Option<String>,
-    pub last_passed: Option<String>,
-    pub running: Option<RunningInfo>,
-    pub untested: UntestedInfo,
-    pub failures: Vec<FailureInfo>,
-    pub held: Vec<HeldInfo>,
-    pub alarms: Vec<AlarmInfo>,
-    pub notifications: Vec<Notification>,
-    pub notice: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shared: Option<crate::shared::SharedStatus>,
-}
+use crate::state::{
+    BlockRecord, FailureRow, HeldTellRow, RunningInfo, StateDb, TellRow, derive_block_summary,
+    is_worker_locked,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Collect live repository, config, lock, and state information into a `StatusReport`.
 pub fn collect(repo: &Repo) -> Result<StatusReport> {
@@ -134,7 +36,6 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         meta("last_passed")?.flatten(),
     );
 
-    // Locked before the worker has said what it runs: it is starting.
     let running = if is_worker_locked(&repo.state_dir)? {
         let said = db.as_ref().map(StateDb::get_running).transpose()?.flatten();
         said.or_else(|| {
@@ -152,9 +53,6 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         None
     };
 
-    // Not yet tested: what came after the main commit currently under test
-    // (NOT a historical bisect/confirm probe commit), or else the commit
-    // tested last (including while the worker is still starting up).
     let mut untested = UntestedInfo::default();
     if configured && let Some(main) = &main {
         let anchor = match running.as_ref() {
@@ -175,8 +73,20 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         untested.count = untested.commits.len();
     }
 
+    let fast_snap = crate::fast::snapshot(&repo.state_dir.join("fast"))?;
+    let fast = (fast_snap.definition == config.fingerprint && !fast_snap.checks.is_empty())
+        .then_some(fast_snap);
+    let fast_main = fast.as_ref().map(|f| f.main.as_str());
+
     let mut notifications = Vec::new();
-    let (failures, held, alarms) = collect_state_items(db.as_ref(), &config, &mut notifications)?;
+    let (failures, held, alarms) = collect_state_items(
+        repo,
+        db.as_ref(),
+        &config,
+        last_tested.as_deref(),
+        fast_main,
+        &mut notifications,
+    )?;
 
     let notice = if !configured && config.fast_commands.is_empty() {
         Some("没有配测试命令".to_string())
@@ -188,9 +98,8 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
 
     let registration =
         repo.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit test install")?;
-    let fast = crate::fast::snapshot(&repo.state_dir.join("fast"))?;
     Ok(StatusReport {
-        fast: (fast.definition == config.fingerprint && !fast.checks.is_empty()).then_some(fast),
+        fast,
         ok: true,
         configured,
         installed: registration.complete,
@@ -211,8 +120,11 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
 }
 
 fn collect_state_items(
+    repo: &Repo,
     db: Option<&StateDb>,
     config: &Config,
+    last_tested: Option<&str>,
+    fast_main: Option<&str>,
     notifications: &mut Vec<Notification>,
 ) -> Result<(Vec<FailureInfo>, Vec<HeldInfo>, Vec<AlarmInfo>)> {
     let (mut failures, mut held, mut alarms) = (Vec::new(), Vec::new(), Vec::new());
@@ -220,15 +132,18 @@ fn collect_state_items(
         return Ok((failures, held, alarms));
     };
     collect_block_items(
+        repo,
         db,
         config,
+        last_tested,
+        fast_main,
         notifications,
         &mut failures,
         &mut held,
         &mut alarms,
     )?;
     for (key, rec) in db.list_not_run()? {
-        if !config.has_unit_key(&key) {
+        if !config.has_any_unit_key(&key) {
             continue;
         }
         let reason = crate::notify::short_not_run_reason(&rec.reason);
@@ -254,109 +169,233 @@ fn collect_state_items(
     Ok((failures, held, alarms))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_block_items(
+    repo: &Repo,
     db: &StateDb,
     config: &Config,
+    last_tested: Option<&str>,
+    fast_main: Option<&str>,
     notifications: &mut Vec<Notification>,
     failures: &mut Vec<FailureInfo>,
     held: &mut Vec<HeldInfo>,
     alarms: &mut Vec<AlarmInfo>,
 ) -> Result<()> {
     let unverified = crate::evidence::unverified(db)?;
-    for b in db.list_blocks()? {
-        if !config.has_unit_key(&b.block_key) {
+    let blocks: BTreeMap<String, BlockRecord> = db
+        .list_blocks()?
+        .into_iter()
+        .map(|b| (b.block_key.clone(), b))
+        .collect();
+    let mut failures_by_block: BTreeMap<String, Vec<FailureRow>> = BTreeMap::new();
+    for row in db.list_failures()? {
+        failures_by_block
+            .entry(row.block_key.clone())
+            .or_default()
+            .push(row);
+    }
+    let tells = db.list_tells()?;
+    let held_tells = db.list_held_tells()?;
+
+    let tell_by_key: BTreeMap<String, &TellRow> =
+        tells.iter().map(|t| (t.tell_key.clone(), t)).collect();
+    let held_by_key: BTreeMap<String, &HeldTellRow> =
+        held_tells.iter().map(|h| (h.tell_key.clone(), h)).collect();
+
+    // Emit confirmed notifications from `tells`.
+    for tell in &tells {
+        if !config.has_any_unit_key(&tell.block_key)
+            || unverified.contains(&tell.block_key)
+            || !std::path::Path::new(&tell.target_dir).is_dir()
+        {
             continue;
         }
-        if !unverified.contains(&b.block_key)
-            && let Some(culprit_commit) = &b.culprit_commit
-            && let Some((dir, key)) = crate::deliver::target(&b)
-            && let Some(main) = db.get_meta(&key)?
-            && std::path::Path::new(&dir).is_dir()
-        {
-            notifications.push(Notification {
-                dir,
-                key,
-                main,
-                block: b.display_name.clone(),
-                culprit_commit: culprit_commit.clone(),
-            });
+        let has_fast = failures_by_block
+            .get(&tell.block_key)
+            .is_some_and(|rows| rows.iter().any(|r| r.source == "fast"));
+        let confirmed_current = match (last_tested, fast_main) {
+            (Some(lt), _) if tell.confirmed_main == lt => true,
+            (_, Some(fm)) if has_fast && tell.confirmed_main == fm => true,
+            (None, None) => true,
+            _ => false,
+        };
+        if !confirmed_current {
+            continue;
         }
-        if b.is_problem() {
-            let culprit = b.culprit_commit.as_ref().map(|c| CulpritInfo {
+        let block_name = blocks
+            .get(&tell.block_key)
+            .map(|b| b.display_name.clone())
+            .unwrap_or_else(|| display_name_for(&tell.block_key));
+        notifications.push(Notification {
+            dir: tell.target_dir.clone(),
+            key: tell.tell_key.clone(),
+            main: tell.confirmed_main.clone(),
+            block: block_name,
+            culprit_commit: tell.culprit_commit.clone(),
+        });
+    }
+
+    // Emit held failure todos from `held_tells`.
+    for h in &held_tells {
+        if !config.has_any_unit_key(&h.block_key) {
+            continue;
+        }
+        held.push(HeldInfo {
+            dir: h.dir.clone(),
+            key: h.tell_key.clone(),
+            todo: true,
+            paths: h.paths.clone(),
+            text: h.text.clone(),
+            reason: h.reason.clone(),
+            since: h.since,
+            block: h.display_name.clone(),
+            commit: Some(h.culprit_commit.clone()),
+            change: h.culprit_change.clone(),
+        });
+    }
+
+    // Union of configured block keys present in `block_state` or `failures`.
+    let mut all_keys: BTreeSet<String> = BTreeSet::new();
+    for k in blocks.keys() {
+        if config.has_any_unit_key(k) {
+            all_keys.insert(k.clone());
+        }
+    }
+    for k in failures_by_block.keys() {
+        if config.has_any_unit_key(k) {
+            all_keys.insert(k.clone());
+        }
+    }
+
+    let mut ordered_keys: Vec<(String, String)> = all_keys
+        .into_iter()
+        .map(|k| {
+            let name = blocks
+                .get(&k)
+                .map(|b| b.display_name.clone())
+                .unwrap_or_else(|| display_name_for(&k));
+            (name, k)
+        })
+        .collect();
+    ordered_keys.sort();
+
+    for (display_name, block_key) in ordered_keys {
+        let block = blocks.get(&block_key);
+        let rows = failures_by_block
+            .get(&block_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let derived = derive_block_summary(Some(repo), rows);
+        let is_problem = block.is_some_and(BlockRecord::is_problem) || !rows.is_empty();
+
+        if is_problem {
+            let culprit = derived.culprit_commit.as_ref().map(|c| CulpritInfo {
                 commit: c.clone(),
-                change: b.culprit_change.clone(),
-                dir: b.culprit_dir.clone(),
-                external: b.culprit_external,
+                change: derived.culprit_change.clone(),
+                dir: derived.culprit_dir.clone(),
+                external: derived.culprit_external,
             });
+            let state = match block {
+                Some(b) if b.is_problem() => b.state.clone(),
+                _ if !rows.is_empty() && rows.iter().all(|r| r.state == "flaky") => {
+                    "flaky".to_string()
+                }
+                _ => "failing".to_string(),
+            };
+            let since_commit = block
+                .and_then(|b| b.first_failed_commit.clone())
+                .or_else(|| derived.culprit_commit.clone())
+                .or_else(|| rows.first().map(|r| r.since_commit.clone()));
+            let last_good_commit = block
+                .and_then(|b| b.last_good_commit.clone())
+                .or_else(|| rows.iter().find_map(|r| r.last_good_commit.clone()));
+            let updated_at = block
+                .map(|b| b.updated_at)
+                .or_else(|| rows.iter().map(|r| r.updated_at).max())
+                .unwrap_or(0);
+            let items: Vec<FailureItemInfo> = rows
+                .iter()
+                .map(|r| FailureItemInfo::from_row(r, &display_name))
+                .collect();
             failures.push(FailureInfo {
-                block: b.display_name.clone(),
-                state: b.state.clone(),
-                since_commit: b.first_failed_commit.clone(),
-                last_good_commit: b.last_good_commit.clone(),
+                block: display_name.clone(),
+                state,
+                since_commit,
+                last_good_commit,
                 culprit,
-                subsequent_failures: b.subsequent_failures,
-                timed_out: b.timed_out,
-                output_tail: b.output_tail.clone(),
-                updated_at: b.updated_at,
-                failed_tests: b.failed_tests.clone(),
-                unverified: unverified.contains(&b.block_key),
+                subsequent_failures: block.map_or(0, |b| b.subsequent_failures),
+                timed_out: block.is_some_and(|b| b.timed_out),
+                output_tail: block.map(|b| b.output_tail.clone()).unwrap_or_default(),
+                updated_at,
+                failed_tests: derived.failed_tests.clone(),
+                items,
+                unverified: unverified.contains(&block_key),
             });
         }
-        if let Some(text) = b.held_text {
-            held.push(HeldInfo {
-                dir: b.culprit_dir.clone(),
-                key: failure_key(
-                    &b.block_key,
-                    b.culprit_commit.as_deref().unwrap_or_default(),
-                ),
-                todo: true,
-                paths: b.held_paths,
-                text,
-                reason: b
-                    .held_reason
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string()),
-                since: b.held_since.unwrap_or(b.updated_at),
-                block: b.display_name.clone(),
-                commit: b.culprit_commit.clone(),
-                change: b.culprit_change.clone(),
-            });
-        }
-        if let Some(text) = b.alarm_text {
-            alarms.push(AlarmInfo {
-                dir: alarm_dir(b.told_dir, b.culprit_dir, b.held_reason.as_deref()),
-                kind: "failing".to_string(),
-                text,
-                since: b.alarm_since.unwrap_or(b.updated_at),
-                block: b.display_name.clone(),
-                subsequent_failures: b.subsequent_failures,
-                culprit_commit: b.culprit_commit.clone(),
-                gone_tests: Vec::new(),
-                skipped_tests: Vec::new(),
-                added_tests: Vec::new(),
-                files: Vec::new(),
-            });
-        }
-        if let Some(err) = b.report_error {
-            alarms.push(AlarmInfo {
-                dir: None,
-                kind: "report_error".to_string(),
-                text: format!(
-                    "块 {} 的测试报告解析失败：{}（当前按退出码判断）",
-                    b.display_name, err
-                ),
-                since: b.report_error_since.unwrap_or(b.updated_at),
-                block: b.display_name,
-                subsequent_failures: 0,
-                culprit_commit: None,
-                gone_tests: Vec::new(),
-                skipped_tests: Vec::new(),
-                added_tests: Vec::new(),
-                files: Vec::new(),
-            });
+
+        if let Some(b) = block {
+            if let Some(text) = &b.alarm_text {
+                let primary_key = derived
+                    .culprit_commit
+                    .as_deref()
+                    .map(|c| failure_key(&b.block_key, c));
+                let told_dir = primary_key
+                    .as_deref()
+                    .and_then(|k| tell_by_key.get(k))
+                    .map(|t| t.target_dir.clone());
+                let held_entry = primary_key.as_deref().and_then(|k| held_by_key.get(k));
+                alarms.push(AlarmInfo {
+                    dir: alarm_dir(
+                        told_dir,
+                        held_entry
+                            .and_then(|h| h.dir.clone())
+                            .or_else(|| derived.culprit_dir.clone()),
+                        held_entry.map(|h| h.reason.as_str()),
+                    ),
+                    kind: "failing".to_string(),
+                    text: text.clone(),
+                    since: b.alarm_since.unwrap_or(b.updated_at),
+                    block: b.display_name.clone(),
+                    subsequent_failures: b.subsequent_failures,
+                    culprit_commit: derived.culprit_commit.clone(),
+                    gone_tests: Vec::new(),
+                    skipped_tests: Vec::new(),
+                    added_tests: Vec::new(),
+                    files: Vec::new(),
+                });
+            }
+            if let Some(err) = &b.report_error {
+                alarms.push(AlarmInfo {
+                    dir: None,
+                    kind: "report_error".to_string(),
+                    text: format!(
+                        "块 {} 的测试报告解析失败：{}（当前按退出码判断）",
+                        b.display_name, err
+                    ),
+                    since: b.report_error_since.unwrap_or(b.updated_at),
+                    block: b.display_name.clone(),
+                    subsequent_failures: 0,
+                    culprit_commit: None,
+                    gone_tests: Vec::new(),
+                    skipped_tests: Vec::new(),
+                    added_tests: Vec::new(),
+                    files: Vec::new(),
+                });
+            }
         }
     }
     Ok(())
+}
+
+fn display_name_for(block_key: &str) -> String {
+    block_key
+        .strip_prefix("block:")
+        .unwrap_or(if block_key == "@all" {
+            "all"
+        } else {
+            block_key
+        })
+        .to_string()
 }
 
 /// A remote path can coincide with a local directory. Only a resolved local
@@ -448,120 +487,4 @@ fn uncovered_alarms(db: &StateDb, config: &Config) -> Result<Vec<AlarmInfo>> {
         });
     }
     Ok(alarms)
-}
-
-/// Render human-readable Chinese status text.
-pub fn render_text(s: &StatusReport) -> String {
-    let mut lines = vec![format!(
-        "aigit-test（模式：{}，{}）",
-        s.mode,
-        s.registration.format_status()
-    )];
-    if let Some(fast) = &s.fast {
-        for check in &fast.checks {
-            let result = if check.passed { "通过" } else { "失败" };
-            let mut line = format!(
-                "快速编译 {} {}：{result}",
-                short_id(&fast.main),
-                check.block
-            );
-            if let Some(dir) = &check.dir {
-                line.push_str(&format!("，负责目录 {dir}"));
-            }
-            lines.push(line);
-        }
-    }
-    if let Some(shared) = &s.shared {
-        let state = match shared.state.as_str() {
-            "settled" => "已复用本次主干结论",
-            "publishing" => "本机运行并发布结论",
-            "different_suite" => "测试定义不同，等待匹配的结论",
-            "different_environment" => "测试环境不同，等待匹配的结论",
-            "unverified" => "运行机尚未测出结论",
-            _ => "等待当前主干的测试结论",
-        };
-        lines.push(format!(
-            "运行机 {}（{}）  {state}",
-            shared.runner, shared.environment
-        ));
-    }
-    if let Some(notice) = &s.notice {
-        lines.push(format!("提示：{notice}"));
-    }
-    let short = |v: &Option<String>| v.as_deref().map_or("无", short_id).to_string();
-    lines.push(format!(
-        "主干：{}  上次测过：{}  上次通过：{}",
-        short(&s.main),
-        short(&s.last_tested),
-        short(&s.last_passed)
-    ));
-    lines.push(match &s.running {
-        Some(r) => format!(
-            "正在运行：{} 块 {}（提交 {}，pid {}）",
-            r.phase,
-            r.block,
-            short_id(&r.commit),
-            r.pid
-        ),
-        None => "正在运行：无".to_string(),
-    });
-    let mut untested = format!("攒着没测的落地：{}", s.untested.count);
-    if s.untested.count > 0 {
-        let preview: Vec<&str> = s
-            .untested
-            .commits
-            .iter()
-            .take(5)
-            .map(|c| short_id(c))
-            .collect();
-        untested.push_str(&format!("（{}）", preview.join(", ")));
-    }
-    lines.push(untested);
-
-    if !s.failures.is_empty() {
-        lines.push("已知的失败：".to_string());
-    }
-    for f in &s.failures {
-        let culprit = f.culprit.as_ref();
-        let commit = culprit.map(|c| c.commit.as_str());
-        let mut row = format!(
-            "  - {}",
-            describe_problem(&f.block, &f.state, f.timed_out, commit)
-        );
-        if let Some(ch) = culprit.and_then(|c| c.change.as_deref()) {
-            row.push_str(&format!("，改动 {}", short_id(ch)));
-        }
-        if let Some(dir) = culprit.and_then(|c| c.dir.as_deref()) {
-            row.push_str(&format!("，目录 {dir}"));
-        }
-        if f.subsequent_failures > 0 {
-            row.push_str(&format!("，之后又测了 {} 次仍失败", f.subsequent_failures));
-        }
-        if f.unverified {
-            row.push_str("，待复核（没在最近测的主干上确认，下一轮 part 测试会再核实）");
-        }
-        if !f.failed_tests.is_empty() {
-            let preview: Vec<&str> = f.failed_tests.iter().take(5).map(String::as_str).collect();
-            let extra = if f.failed_tests.len() > 5 {
-                format!(" 等 {} 个", f.failed_tests.len())
-            } else {
-                String::new()
-            };
-            row.push_str(&format!("，失败测试：{}{extra}", preview.join(", ")));
-        }
-        lines.push(row);
-    }
-    if !s.held.is_empty() {
-        lines.push("还没交到 agent 手里的话：".to_string());
-    }
-    for m in &s.held {
-        lines.push(format!("  - [{} / {}] {}", m.block, m.reason, m.text));
-    }
-    if !s.alarms.is_empty() {
-        lines.push("警报：".to_string());
-    }
-    for a in &s.alarms {
-        lines.push(format!("  - {}", a.text));
-    }
-    lines.join("\n")
 }

@@ -76,6 +76,14 @@ impl Observation {
     }
 }
 
+pub(super) fn main_repo(fast_repo: &Repo) -> Repo {
+    let mut r = fast_repo.clone();
+    if let Some(parent) = fast_repo.state_dir.parent() {
+        r.state_dir = parent.to_path_buf();
+    }
+    r
+}
+
 pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
     let dir = repo.state_dir.join("fast");
     if !dir.join("results.json").exists()
@@ -86,13 +94,22 @@ pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
     if refresh && dir.join("results.json").exists() {
         let snapshot = snapshot(&dir)?;
         let previous = snapshot.results;
-        if repo.main_commit()?.as_deref() == Some(&previous.main)
+        let main = repo.main_commit()?;
+        let pending_fast = StateDb::open_if_exists(&repo.state_dir)?
+            .map(|db| {
+                Ok::<bool, crate::Error>(
+                    db.any_pending_fast_failures(config)?
+                        || main.as_deref().is_some_and(|m| {
+                            crate::deliver::has_tells_work(&db, config, m, true).unwrap_or(false)
+                        }),
+                )
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if main.as_deref() == Some(&previous.main)
             && previous.definition == config.fingerprint
             && snapshot.environment == environment::fingerprint(config)
-            && previous
-                .checks
-                .iter()
-                .all(|c| c.notified || publish::address(c).is_none())
+            && !pending_fast
         {
             return Ok(());
         }
@@ -143,10 +160,6 @@ pub(crate) fn snapshot(dir: &Path) -> Result<Snapshot> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Snapshot::default()),
         Err(e) => Err(e.into()),
     }
-}
-
-pub(crate) fn previous(dir: &Path) -> Result<Results> {
-    Ok(snapshot(dir)?.results)
 }
 
 /// Wait for the same checkout as the background worker. Resolve the request

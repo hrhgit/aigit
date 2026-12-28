@@ -320,6 +320,14 @@ exit 0
         r["units"][0]["culprit"].is_null(),
         "conflict must not guess a single culprit: {r}"
     );
+    let st = lab.test_status();
+    let item = &st["failures"][0]["items"][0];
+    assert_eq!(item["state"], "unresolved", "{st}");
+    let cands = item["candidates"].as_array().unwrap();
+    assert!(
+        cands.len() >= 2,
+        "conflict must list multiple candidates: {st}"
+    );
     assert!(
         lab.agent_log().trim().is_empty(),
         "candidates must not send a todo:\n{}",

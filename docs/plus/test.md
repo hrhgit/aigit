@@ -1,6 +1,6 @@
 # `aigit-test`：落地之后测试，主干坏了往前修
 
-在本目录可[按改动选块或指定测试命令](test-local.md)。落地后，测试插件用独立检出验证主干，失败按块查找来源。仓库也可以另配[快速编译](test-fast.md)，在慢测试完成前给出可核对的诊断。
+在本目录可[按改动选块或指定测试命令](test-local.md)。落地后，测试插件用独立检出验证主干，失败按条目分别查找来源并统一对账待办（详见[按失败条目归因与待办对账](test-failures.md)）。仓库也可以另配[快速编译](test-fast.md)，在慢测试完成前给出可核对的诊断。
 
 ## 工作目录里的单次测试
 
@@ -74,14 +74,10 @@
 
 ## 坏了怎么办
 
-- **只抓新坏的。** 这一版按块的成败比（上次通过、这次失败才算新坏；按测试名字细分见下面的“单个测试和只进不退”）。等修复的这段时间，已知的失败不会被算到后面的落地头上。
-- **找出是哪次落地。** 在上次通过之后、这次失败之间的主干第一父提交线的步上二分（只要新主干仍是上次通过的后代，就不算历史改写；找到的那一步是合并提交时，在它第二父一侧带进来的提交里沿其第一父提交线走到分叉点接着二分，包括 `main_advanced` 里的非落地提交），只跑坏掉的那一块。攒了多次落地时先对最新主干 fresh 重跑一次，通过就直接记为“时好时坏”，省去整轮二分；分界两边先测坏侧再测好侧、各 fresh 确认两遍（绕过缓存），结果不一致就记为“时好时坏”，不怪任何一次落地，在 `aigit test status` 里说明。记为“时好时坏”的块在后续主干上再次失败时仍会复核并二分，稳定复现后升为正常失败并归因通知，不会因为先前偶发抖动而吞掉之后的真实失败。
-- **一项失败一条待办。** 通过归因提交的 `Aigit-Change` 查负责目录。以 `aigit-test:<块键>:<归因提交>` 为键，块键是 `@all` 或 `block:<名字>`。每项从归因提交里优先选出匹配本块路径的改动文件，匹配不到时保留归因提交的全部改动路径，再附上本块失败测试的文件及对应输出，交给 `agent tell --to-responsible --todo --main <测试提交>`。两个块即使来自同目录、同一次落地，也独立寻址、复核和撤回。只有同一收件人的话才在交付时一起展示。修复照常排队。
-- **投递失败可以重试。** 后台轮次把新状态和待投递动作放在同一事务，提交后按键发送。成功记录回执并删除待投递动作。缺 agent、目录失效、没有可确认的收件人或归因到外部提交时，按原因在 `held` 留存。可恢复的本机投递由定时核对或后续轮次重试，定时核对使用已有结论，不重跑测试命令。远端负责的共享结论由相应机器投递。`held` 和归因记录都不能证明已通知。
-- **“请修”只对测过的主干成立。** 每个已发送的问题开始复核时用同一键 `--checking` 暂停交付。未变时只用 `--main <新主干>` 确认，确认失败再重发。问题消失、块被移除或归因改变，用旧键 `--clear`。复核超时、整套运行未核实的块不能冒充已复核。主干前提和等待时间见 [agent/premise.md](agent/premise.md)。
-- **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alarmAfter`，默认 3）仍然坏（修复迟迟不落地或修了还不行），记一条警报在 `aigit test status` 的 `alarms` 里（`kind` 是 `failing`）；修好后撤掉。别的不做：不撤回、不挡落地。
-- **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
-- **结果写在主干上。** 测完一个新的主干提交，结果先随本轮状态原子持久化到 `state.db`（`pending_note_*`），再经 `git notes --ref=aigit append` 幂等写到那个提交上（经 `aigit-plugin-kit::notes` 组装：全部通过写 `tests: pass`；全为时好时坏写 `tests: flaky（时好时坏，不怪任何落地）` 及块明细；有失败块写 `tests: fail`、问题块明细，以及有确定归因时的结构化 `culprit: <完整提交号>` 行；时好时坏不写 `culprit:`）；若写 note 前进程中断，下次启动时即使无新提交也会自动补刷，避免漏挂导致停留在更早失败上。`aigit status` 的 `--json` 在 `main_note.latest` 按 `tests` 来源给出最新测过提交的结论（`outcome`）及之后未测提交数；给人看的文字输出里当前主干上的说明照报，较早提交上只在最新测过结论为 `fail` 时显示（标明之后未测提交数），`pass` 和 `flaky` 不再在主干前进后常驻（最新测过为通过或时好时坏时也不再显示更早的失败）。同一个提交重测或重放时按 `tests` 来源取最后一段比较（不受其他插件追加的说明影响），结果变了才追加一段；结果相同不重复写。
+失败按条目（`compile`、`test`、`block`）分别判定、找来源和对账待办，命令没跑起来（`not_run`）单独报警不算失败，详见[按失败条目归因、重跑与待办对账](test-failures.md)。块级约定如下：
+
+- **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alarmAfter`，默认 3）仍然坏，记一条警报在 `aigit test status` 的 `alarms` 里（`kind` 是 `failing`）；修好后撤掉。不撤回、不挡落地，修复照常排队。
+- **结果写在主干上。** 测完新的主干提交，结果随本轮状态原子持久化到 `state.db`（`pending_note_*`），再经 `git notes --ref=aigit append` 幂等追加：通过写 `tests: pass`；全为时好时坏写 `tests: flaky`；没跑起来写 `tests: 没跑起来`；有失败写 `tests: fail`、按来源提交列简短明细及结构化 `culprit: <完整提交号>` 行。进程中断后重启会自动补刷；同一提交重测结果相同不重复写。
 
 ## 单个测试和只进不退
 
@@ -113,11 +109,11 @@
 - `notifications[]` 含 `dir`、`key`、`main`、`block`、`culprit_commit`。仅列已投递或确认、有本机目录且已核实的失败。`aigit status` 用当前主干和归因提交核对后才显示已通知。
 - `running`：后台在跑时为对象 `{"pid", "commit", "phase", "block", "started_at", "target_commit"?}`（`phase` 为 `starting`、`testing`、`bisecting` 等；`target_commit` 仅在二分/确认时给出），否则为 `null`。
 - `untested`：`{"count", "commits": [...]}`。
-- `failures[]`：每块一条，含 `block`、`state`（`"failing"` 或 `"flaky"`）、`since_commit`、`last_good_commit`、`culprit`、`subsequent_failures`、`timed_out`、`output_tail`、`updated_at`，按单个测试失败时附 `failed_tests`；失败没在最近测的主干上确认时（复核超时，或 `--all`、`mode=all` 轮次没跑它）附 `unverified: true`。
-- `aigit test run --json` 的 `units[]` 里，复核超时的那块同样附 `unverified: true`。
+- `failures[]`：每块一条，含 `block`、`state`（`"failing"` 或 `"flaky"`）、`since_commit`、`last_good_commit`、`culprit`（取最早来源）、`subsequent_failures`、`timed_out`、`output_tail`、`updated_at`、`items`（逐条失败明细，见[`test-failures.md`](test-failures.md)），按单个测试失败时附 `failed_tests`；未在最近测的主干上确认时附 `unverified: true`。
+- `aigit test run --json` 的 `units[]` 里，复核超时或没跑起来的那块附 `unverified: true`（没跑起来另附 `not_run: true`）。
   - `culprit`：找不到或时好时坏时为 `null`；找到时为**对象** `{"commit", "change", "dir", "external"}`（`commit` 是完整提交号，`change` 与 `dir` 找不到时为 `null`，`external` 为 `true` 表示非落地提交）。
 - `held[]`：`{"dir", "key", "todo", "paths", "text", "reason", "since", "block", "commit", "change"}`。
-- `alarms[]` 在能确定本机目录时附 `dir`，基础字段为 `{"kind", "text", "since", "block", "subsequent_failures", "culprit_commit"}`，按种类附 `gone_tests`/`skipped_tests`/`added_tests`（`tests_gone`）或 `files: [{"path", "source", "since"}]`（`uncovered`）。`kind` 取值：`failing`、`report_error`、`tests_gone`、`uncovered`。
+- `alarms[]` 在能确定本机目录时附 `dir`，基础字段为 `{"kind", "text", "since", "block", "subsequent_failures", "culprit_commit"}`，按种类附 `gone_tests`/`skipped_tests`/`added_tests`（`tests_gone`）或 `files: [{"path", "source", "since"}]`（`uncovered`）。`kind` 取值：`failing`、`not_run`、`report_error`、`tests_gone`、`uncovered`。
 
 ## 配置
 
@@ -130,9 +126,11 @@
 | `aigit-test.mode` | `part` | `off`（不测）/ `part`（只测受影响的块）/ `all`（每次整套跑） |
 | `aigit-test.cmd` | 无 | 整套测试命令（`sh -c`，Windows 用 git 自带 `sh.exe`） |
 | `aigit-test.report` | 无 | 整套测试的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
+| `aigit-test.rerun` | 无 | 整套的单条重跑命令（需配 `report`，占位符 `{class}`、`{name}`、`{file}`，见[`test-failures.md`](test-failures.md)） |
 | `aigit-test.block.<名字>.cmd` | 无 | 分块测试命令；只配块、不配 `aigit-test.cmd` 时，“整套跑”会依次跑全部块 |
 | `aigit-test.block.<名字>.paths` | 无 | 该块依赖的路径通配（可多值，支持 `*`、`?`、`**`、`[...]`、目录前缀） |
 | `aigit-test.block.<名字>.report` | 无 | 该块的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
+| `aigit-test.block.<名字>.rerun` | 无 | 该块的单条重跑命令（需配同块 `report`，见[`test-failures.md`](test-failures.md)） |
 | `aigit-test.block.<名字>.merge` | 无 | 可选命令前缀（如 `cargo test`、`pytest`）。同一轮选中多块共享相同前缀（无 JUnit 报告且不走 `aigit-readfs`）时合成一条命令跑；通过则全部记通过并各自缓存，失败或超时则逐块重跑以精确定位 |
 | `aigit-test.global` | 无 | 全局文件路径通配（可多值）；改动命中时触发整套跑，且纳入各块内容缓存键 |
 | `aigit-test.ignore` | 无 | 忽略文件路径通配（可多值）；优先级低于 `global` 和块 `paths`，仅在改到的未归类文件全部命中时跳过测试 |
@@ -152,10 +150,10 @@
 
 ## 状态与后台进程
 
-- **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"3"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
+- **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"4"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
 - **显式修复。** `aigit setup --repair` 按警报调用 `aigit test install --repair`。插件取得现有测试锁后复核当前使用的库，将不兼容的库及其配套文件移到同目录的 `incompatible/`，建立新库。正在运行测试时返回 `busy`。
 
-- **测试记录。** `state.db` 存分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`）、每次执行与缓存命中的耗时/CPU/结果历史（`run_history`，保留 90 天；Unix 记录子进程 user/sys CPU 毫秒数）和每块测出结论时的定义指纹（`unit_defs`）。`meta` 另记整套配置的指纹 `config_def`、上一轮没确认的失败 `unverified` 和上一次 `part` 轮次测的主干 `part_tested`。每轮状态改动、定义指纹、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，重启后会继续补写主干说明并发完待同步的通知或撤话。
+- **测试记录。** `state.db` 存块状态（`block_state`）、逐条失败（`failures`）、已送达与暂留待办（`tells`、`held_tells`）、单个测试基线（`test_cases`）、`tests_gone` 警报及待发队列（`gone_alarms`、`pending_tells`）、读集（`read_sets`）、未覆盖文件（`uncovered`）、运行历史（`run_history`，保留 90 天）与块定义指纹（`unit_defs`）。每轮状态改动、定义指纹、`tests_gone` 队列与待写主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘；失败待办对账在事务外持 `test/tells.lock` 进行。
 - **结果缓存。** 整套、`mode=all`、历史改写和自动分块退回全跑时用整树 OID。手动分块用 `paths` 与全局文件的模式、对象号和路径。自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配。临时报告解析失败不进缓存。缓存键还含跑测试的方式号、aigit-test 版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v6/<版本>`）和块的定义指纹。跑法或键结构改了，新程序不用旧结果。
 - 每个仓库的普通测试同一时间只运行一轮，使用 `test/worker.lock`。快速编译另用 `test/fast/worker.lock`；前台 `aigit test run` 抢到 `worker.lock` 后会重新加载 git 配置再执行（避免排队等待期间配置变化时沿用旧配置、误删新块或覆写失败），释锁后若持锁期间有新落地或配置变化也会按需唤醒后台进程；进程异常退出时操作系统立即释放锁，新进程拿到锁后先按 `running` 里的记录完成上次收尾，再使用共享测试目录。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
