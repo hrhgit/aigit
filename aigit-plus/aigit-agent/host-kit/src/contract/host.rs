@@ -416,6 +416,16 @@ pub trait Host {
         ))
     }
 
+    /// Find a literal marker in delivered input. A reader that cannot account
+    /// for every delivery path may confirm a hit and must leave a miss unknown.
+    fn recent_marker(
+        &self,
+        _session: &str,
+        _marker: &str,
+    ) -> Result<crate::recent::MarkerMatch, crate::launch::LaunchError> {
+        Ok(crate::recent::MarkerMatch::Unknown)
+    }
+
     /// Whether `wake` itself makes sure the session is idle (or holds the notes
     /// until the running turn is over), so the core may wake after an unverified
     /// turn end. Hosts that would cut into a busy session say `false` and are

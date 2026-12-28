@@ -3,7 +3,7 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, Said, Who, seconds, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
 };
 use serde_json::Value;
 use std::{
@@ -12,6 +12,16 @@ use std::{
 };
 
 pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+    let log = tail(open(session)?).map_err(unreadable)?;
+    Ok(recent::read(log, last, meaning))
+}
+
+pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
+    // A queue entry can outlive the turn, and a hook prompt may stay off disk.
+    recent::find_marker(open(session)?, marker, false, delivered)
+}
+
+fn open(session: &str) -> Result<File, LaunchError> {
     let home = super::history::resolve_home()
         .map_err(|message| LaunchError::new("session_unreadable", message))?;
     let name = format!("-{session}.jsonl");
@@ -20,8 +30,21 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
         .filter(|_| is_session_uuid(session))
         .find_map(|dir| find(&home.join(dir), &name))
         .ok_or_else(|| unknown_session(session))?;
-    let log = File::open(path).and_then(tail).map_err(unreadable)?;
-    Ok(recent::read(log, last, meaning))
+    File::open(path).map_err(unreadable)
+}
+
+fn delivered(record: &Value, marker: &str) -> bool {
+    let payload = &record["payload"];
+    let content = match payload["type"].as_str() {
+        Some("message") if matches!(payload["role"].as_str(), Some("user" | "developer")) => {
+            &payload["content"]
+        }
+        Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
+            &payload["item"]["content"]
+        }
+        _ => return false,
+    };
+    content.as_array().into_iter().flatten().any(|part| has_marker(&part["text"], marker))
 }
 
 fn find(dir: &Path, name: &str) -> Option<PathBuf> {

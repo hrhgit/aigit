@@ -2,12 +2,24 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, Said, Who, seconds, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
 };
 use serde_json::Value;
 use std::fs::File;
 
 pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+    let log = tail(open(session)?).map_err(unreadable)?;
+    Ok(recent::read(log, last, meaning))
+}
+
+pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
+    recent::find_marker(open(session)?, marker, false, |record, marker| {
+        matches!(record["type"].as_str(), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
+            && has_marker(&record["content"], marker)
+    })
+}
+
+fn open(session: &str) -> Result<File, LaunchError> {
     let gemini = aigit_plugin_kit::platform::home_dir().map(|home| home.join(".gemini"));
     let path = ["antigravity-cli", "antigravity"]
         .into_iter()
@@ -16,8 +28,7 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
         .map(|brain| brain.join(".system_generated/logs/transcript.jsonl"))
         .find(|path| path.is_file())
         .ok_or_else(|| unknown_session(session))?;
-    let log = File::open(path).and_then(tail).map_err(unreadable)?;
-    Ok(recent::read(log, last, meaning))
+    File::open(path).map_err(unreadable)
 }
 
 fn meaning(record: &Value) -> Vec<Said> {

@@ -34,6 +34,48 @@ pub struct RecentFrame {
     pub id: String,
     pub session: String,
     pub last: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerMatch {
+    Found,
+    Missing,
+    Unknown,
+}
+
+/// Scan the original records, without the limits applied to display text.
+/// A malformed record makes absence inconclusive, even if it is the last line.
+pub fn find_marker(
+    input: impl Read,
+    marker: &str,
+    covers_delivery: bool,
+    contains: impl Fn(&Value, &str) -> bool,
+) -> Result<MarkerMatch, LaunchError> {
+    let mut complete = covers_delivery;
+    let mut read_record = false;
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line).map_err(unreadable)? != 0 {
+        match serde_json::from_slice(&line) {
+            Ok(record) if contains(&record, marker) => return Ok(MarkerMatch::Found),
+            Ok(_) => read_record = true,
+            Err(_) => complete = false,
+        }
+        line.clear();
+    }
+    Ok(if complete && read_record {
+        MarkerMatch::Missing
+    } else {
+        MarkerMatch::Unknown
+    })
+}
+
+pub fn has_marker(text: &Value, marker: &str) -> bool {
+    text.as_str()
+        .is_some_and(|text| text.lines().any(|line| line.trim() == marker))
 }
 
 impl Said {

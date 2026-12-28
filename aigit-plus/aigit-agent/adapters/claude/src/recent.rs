@@ -2,12 +2,21 @@
 
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, Said, Who, seconds, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, Said, Who, has_marker, seconds, tail, unknown_session, unreadable},
 };
 use serde_json::Value;
 use std::fs::{self, File};
 
 pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+    let log = tail(open(session)?).map_err(unreadable)?;
+    Ok(recent::read(log, last, meaning))
+}
+
+pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
+    recent::find_marker(open(session)?, marker, true, delivered)
+}
+
+fn open(session: &str) -> Result<File, LaunchError> {
     let path = super::config_dir()
         .filter(|_| is_session_uuid(session))
         .and_then(|dir| fs::read_dir(dir.join("projects")).ok())
@@ -17,8 +26,33 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
         .map(|project| project.path().join(format!("{session}.jsonl")))
         .find(|path| path.is_file())
         .ok_or_else(|| unknown_session(session))?;
-    let log = File::open(path).and_then(tail).map_err(unreadable)?;
-    Ok(recent::read(log, last, meaning))
+    File::open(path).map_err(unreadable)
+}
+
+fn delivered(record: &Value, marker: &str) -> bool {
+    if record["isSidechain"] == true {
+        return false;
+    }
+    let matches = |text: &Value| has_marker(text, marker);
+    match record["type"].as_str() {
+        Some("user") => {
+            let content = &record["message"]["content"];
+            matches(content) || content.as_array().into_iter().flatten().any(|part| {
+                part["type"] == "text" && matches(&part["text"])
+            })
+        }
+        Some("attachment") => {
+            let attachment = &record["attachment"];
+            match attachment["type"].as_str() {
+                Some("hook_additional_context") => attachment["content"]
+                    .as_array().into_iter().flatten().any(matches),
+                Some("hook_blocking_error") => matches(&attachment["blockingError"]),
+                Some("queued_command") => matches(&attachment["prompt"]),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Subagent records and text the host added on its own are left out.

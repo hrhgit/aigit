@@ -3,7 +3,7 @@
 use crate::sessions::{entries, home, latest_log};
 use aigit_host_kit::{
     launch::{LaunchError, is_session_uuid},
-    recent::{self, Said, Who, tail, unknown_session, unreadable},
+    recent::{self, MarkerMatch, Said, Who, has_marker, tail, unknown_session, unreadable},
 };
 use serde_json::Value;
 use std::{
@@ -13,6 +13,35 @@ use std::{
 };
 
 pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
+    let (file, compressed) = open(session)?;
+    Ok(if compressed {
+        let log = zstd::stream::read::Decoder::new(file).map_err(unreadable)?;
+        recent::read(log, last, meaning)
+    } else {
+        recent::read(tail(file).map_err(unreadable)?, last, meaning)
+    })
+}
+
+pub(super) fn find_marker(session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
+    let (file, compressed) = open(session)?;
+    if compressed {
+        let log = zstd::stream::read::Decoder::new(file).map_err(unreadable)?;
+        recent::find_marker(log, marker, true, delivered)
+    } else {
+        recent::find_marker(file, marker, true, delivered)
+    }
+}
+
+fn delivered(record: &Value, marker: &str) -> bool {
+    let data = &record["data"];
+    record["type"] == "user/message"
+        && data["source"]["kind"] == "aigit"
+        && data["content"].as_array().into_iter().flatten().any(|part| {
+            part["type"] == "text" && has_marker(&part["text"], marker)
+        })
+}
+
+fn open(session: &str) -> Result<(File, bool), LaunchError> {
     if !session
         .strip_prefix("session-")
         .is_some_and(is_session_uuid)
@@ -23,13 +52,7 @@ pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError>
     let (log, compressed) = find(&root, session)
         .map_err(unreadable)?
         .ok_or_else(|| unknown_session(session))?;
-    let file = File::open(log).map_err(unreadable)?;
-    Ok(if compressed {
-        let log = zstd::stream::read::Decoder::new(file).map_err(unreadable)?;
-        recent::read(log, last, meaning)
-    } else {
-        recent::read(tail(file).map_err(unreadable)?, last, meaning)
-    })
+    Ok((File::open(log).map_err(unreadable)?, compressed))
 }
 
 fn find(root: &Path, session: &str) -> io::Result<Option<(PathBuf, bool)>> {

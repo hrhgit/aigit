@@ -178,6 +178,13 @@ fn recent(host: &dyn Host) -> Result<i32, String> {
     if frame.version != CONTRACT_VERSION || frame.id != host.name() {
         return Err("会话记录请求的宿主名或版本不匹配".into());
     }
+    if let Some(marker) = frame.marker {
+        if marker.trim().is_empty() || marker.contains(['\n', '\r']) {
+            return Err("会话标记需要是一行非空文本".into());
+        }
+        let found = host.recent_marker(&frame.session, &marker);
+        return answer(host, "marker_match", found.map(|found| json!(found)));
+    }
     let said = host.recent(&frame.session, frame.last);
     answer(host, "said", said.map(|said| json!(said)))
 }

@@ -3,7 +3,7 @@ use crate::contract::CONTRACT_VERSION;
 use aigit_host_kit::{
     launch::{LaunchError, LaunchFrame, LaunchPlan, LaunchRequest},
     models::ModelList,
-    recent::{RecentFrame, Said},
+    recent::{MarkerMatch, RecentFrame, Said},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -65,6 +65,26 @@ pub(crate) fn recent(
     session: &str,
     last: usize,
 ) -> Result<Vec<Said>, LaunchError> {
+    recent_reply(cwd, id, session, last, None, "said")
+}
+
+pub(crate) fn recent_marker(
+    cwd: &Path,
+    id: &str,
+    session: &str,
+    marker: &str,
+) -> Result<MarkerMatch, LaunchError> {
+    recent_reply(cwd, id, session, 1, Some(marker), "marker_match")
+}
+
+fn recent_reply<T: DeserializeOwned>(
+    cwd: &Path,
+    id: &str,
+    session: &str,
+    last: usize,
+    marker: Option<&str>,
+    key: &str,
+) -> Result<T, LaunchError> {
     let (program, metadata) = declared(cwd, id)?;
     if metadata["session_recent"] != true {
         return Err(LaunchError::new(
@@ -77,10 +97,11 @@ pub(crate) fn recent(
         id: id.to_owned(),
         session: session.to_owned(),
         last,
+        marker: marker.map(str::to_owned),
     };
     let reply = process::invoke_typed(&program, "recent", cwd, &frame)
         .map_err(|error| LaunchError::new("recent_failed", error.message()))?;
-    accepted(reply, id, "said")
+    accepted(reply, id, key)
 }
 
 fn declared(cwd: &Path, id: &str) -> Result<(PathBuf, Value), LaunchError> {

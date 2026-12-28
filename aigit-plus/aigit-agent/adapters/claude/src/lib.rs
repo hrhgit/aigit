@@ -20,7 +20,7 @@ use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, o
 use aigit_host_kit::files::read_json;
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
-use aigit_host_kit::recent::Said;
+use aigit_host_kit::recent::{MarkerMatch, Said};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,10 @@ impl Host for Claude {
 
     fn recent(&self, session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
         recent::read(session, last)
+    }
+
+    fn recent_marker(&self, session: &str, marker: &str) -> Result<MarkerMatch, LaunchError> {
+        recent::find_marker(session, marker)
     }
 
     fn can_list_models(&self) -> bool {
