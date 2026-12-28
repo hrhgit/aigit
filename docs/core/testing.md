@@ -15,6 +15,8 @@
 - 默认级（纯 git 进程）：`AIGIT_NO_LIB=1 cargo test`
 - 全量级（纯 git 进程）：`AIGIT_NO_LIB=1 AIGIT_TEST_LONG=1 cargo test`
 
+在落地前检查或 hook 里跑也安全：[`.cargo/config.toml`](../../.cargo/config.toml) 让 cargo 启动测试前清掉 `GIT_DIR` 等变量，测试不会写进真仓库。这只对 Linux 和 macOS 上经 cargo 启动的程序有效，直接运行编好的测试程序时要自己清。
+
 属性测试也照旧认 `PROPTEST_CASES=<N>` 环境变量；显式设了 `PROPTEST_CASES` 时以它为准，否则跟 `AIGIT_TEST_LONG` 走。
 
 ## 怎么标记级别

@@ -1,0 +1,10 @@
+# 落地前检查会带着指向真仓库的 GIT_DIR 跑检查程序。检查里再跑 cargo test 时，
+# 测试的临时仓库会被带偏，测试身份和提交就写进真仓库。cargo 启动程序前统一清掉。
+[target.'cfg(unix)']
+runner = [
+    "env",
+    "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR",
+    "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "-u", "GIT_PREFIX",
+    "-u", "AIGIT_DIR", "-u", "AIGIT_HOOK", "-u", "AIGIT_NESTED", "-u", "AIGIT_IN_PLUGIN_STATUS",
+    "-u", "AIGIT_LOCKS",
+]
