@@ -301,7 +301,7 @@ fn independent_dsh_setup_finds_assets_through_stable_entrypoints() {
     let fake_host_dir = lab._temp.path().join("host-bin");
     fs::create_dir(&fake_host_dir).unwrap();
     // Planning checks that dsh is on PATH but does not run it.
-    aigit_plugin_kit::testing::copy_bin(manager, &fake_host_dir.join(format!("dsh{SUFFIX}")));
+    aigit_plugin_kit::testing::copy_bin(manager, fake_host_dir.join(format!("dsh{SUFFIX}")));
     let path = std::env::join_paths(std::iter::once(fake_host_dir).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
