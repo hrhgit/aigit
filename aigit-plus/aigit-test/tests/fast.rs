@@ -42,7 +42,7 @@ fn receiver_checks_latest_and_fills_skipped_baseline_without_touching_agents() {
     lab.config(
         "aigit-test.fastCmd",
         &format!(
-            "echo \"$AIGIT_TEST_COMMIT\" >> '{}'; touch generated; ! grep -q broken a/file.txt",
+            "test ! -e generated || exit 5; echo \"$AIGIT_TEST_COMMIT\" >> '{}'; touch generated; ! grep -q broken a/file.txt",
             runs.display()
         ),
     );
@@ -77,11 +77,24 @@ fn receiver_checks_latest_and_fills_skipped_baseline_without_touching_agents() {
     );
     assert_eq!(fs::read_to_string(&runs).unwrap(), format!("{c}\n{b}\n"));
     assert_eq!(fs::read(&latest).unwrap(), before);
+    for commit in [&b, &c] {
+        let dir = lab.test_state_dir().join("fast/versions").join(commit);
+        let entries: Vec<_> = fs::read_dir(dir).unwrap().map(Result::unwrap).collect();
+        assert_eq!(entries.len(), 1);
+        let record: Value = serde_json::from_slice(&fs::read(entries[0].path()).unwrap()).unwrap();
+        assert_eq!(record["main"], commit.as_str());
+    }
     assert!(!slow.exists());
     assert_eq!(lab.test_run(false)["skipped"], true);
     assert!(!slow.exists());
     assert!(!lab.test_state_dir().join("state.db").exists());
     assert!(!agent.join("generated").exists());
+    let agent_git = lab.git(&agent, &["rev-parse", "--absolute-git-dir"]);
+    assert!(
+        !std::path::Path::new(&agent_git)
+            .join("aigit-test-local.json")
+            .exists()
+    );
     assert_eq!(lab.read(&agent, "a/file.txt"), "my work\n");
     assert_eq!(lab.git(&agent, &["ls-files", "-s"]), index);
     assert_eq!(lab.main(), c);

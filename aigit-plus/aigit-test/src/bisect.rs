@@ -7,12 +7,12 @@ use crate::git::{Repo, TreeEntry};
 use crate::hash::{push_field, sha256_hex};
 use crate::junit::{self, CaseStatus};
 use crate::readset::{self, ReadFs, Recorded, Touched};
-use crate::runner::{self, RunEnv, RunOutcome};
 use crate::records::{Attempt, Invocation};
-use std::sync::Arc;
+use crate::runner::{self, RunEnv, RunOutcome};
 use crate::state::{RunningInfo, StateDb};
 use crate::{Result, glob, platform};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// How results are made, in the cache key: a result cached by an
 /// aigit-test that ran tests differently is not reused. Add one to the
@@ -266,7 +266,10 @@ impl<'a> EvalCtx<'a> {
         self.repo.checkout_into(&self.config.dir, commit)?;
         let run_env = RunEnv {
             invocation: self.fast_environment.is_none().then_some(Invocation {
-                main: &self.target_commit, phase: "testing", command: cmd, block: block_label,
+                main: &self.target_commit,
+                phase: "testing",
+                command: cmd,
+                block: block_label,
             }),
             commit,
             block_name: block_label,
@@ -308,14 +311,20 @@ impl<'a> EvalCtx<'a> {
         phase: &str,
     ) -> Result<(RunOutcome, ReadsOutcome)> {
         let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
-        let command = if self.config.runner.as_deref() == Some("self") && unit.cmd == "cargo test" {
-            "cargo test --message-format=json"
-        } else {
-            &unit.cmd
-        };
+        let main = self.target_commit.clone();
+        let fast = self.fast_environment.is_some();
+        let command =
+            if !fast && self.config.runner.as_deref() == Some("self") && unit.cmd == "cargo test" {
+                "cargo test --message-format=json"
+            } else {
+                &unit.cmd
+            };
         let run_env = RunEnv {
-            invocation: self.fast_environment.is_none().then_some(Invocation {
-                main: &self.target_commit, phase, command, block: &unit.key,
+            invocation: (!fast).then_some(Invocation {
+                main: &main,
+                phase,
+                command,
+                block: &unit.key,
             }),
             commit,
             block_name: &unit.name,
@@ -323,8 +332,8 @@ impl<'a> EvalCtx<'a> {
             vars: &self.config.env,
             timeout_secs: self.config.timeout_secs,
             clean: self.clean,
-            fast: self.fast_environment.is_some(),
-            diagnostics: self.fast_environment.is_some() || command.contains("--message-format"),
+            fast,
+            diagnostics: fast || command.contains("--message-format"),
         };
         let run = |cmd| {
             runner::execute_command(cmd, dir, state, &run_env, |pgid| {
@@ -459,7 +468,11 @@ impl<'a> EvalCtx<'a> {
             target_commit: Some(self.target_commit.clone()),
             child_pgid: None,
         })?;
-        junit::clean_reports(&self.config.dir, &unit.report);
+        if self.fast_environment.is_some() {
+            self.repo.clean_test_dir(&self.config.dir)?;
+        } else {
+            junit::clean_reports(&self.config.dir, &unit.report);
+        }
         self.repo.checkout_into(&self.config.dir, commit)?;
         let (mut outcome, reads) = self.run_recording(unit, commit, phase)?;
         if !unit.report.is_empty() && !outcome.timed_out {
@@ -480,7 +493,10 @@ impl<'a> EvalCtx<'a> {
         if let Some(attempt) = &mut outcome.attempt {
             if !unit.report.is_empty() {
                 let record = Arc::make_mut(attempt);
-                record.report(outcome.test_cases.as_deref(), outcome.report_error.as_deref());
+                record.report(
+                    outcome.test_cases.as_deref(),
+                    outcome.report_error.as_deref(),
+                );
                 record.save(&self.repo.state_dir)?;
             }
             self.attempts.push(attempt.clone());

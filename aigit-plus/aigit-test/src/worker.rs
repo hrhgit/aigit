@@ -71,6 +71,8 @@ pub(crate) fn fast_round<T>(
     let mut fast = repo.clone();
     fast.state_dir.push("fast");
     std::fs::create_dir_all(&fast.state_dir)?;
+    // Include landings between taking the lock and reading the round's main.
+    let observed_main = fast.main_commit()?;
     let lock = WorkerLock::acquire_blocking(&fast.state_dir)?;
     let config = Config::load(&fast)?;
     let Some(main) = fast.main_commit()? else {
@@ -84,10 +86,10 @@ pub(crate) fn fast_round<T>(
     drop(lock);
     // An event can have coalesced with either kind of holder. Recheck after
     // unlocking so the next worker can actually take the lock.
-    if repo.main_commit()?.as_deref() != Some(&main)
+    if repo.main_commit()? != observed_main
         || aigit_plugin_kit::diagnostics::definition(&repo.common_dir)? != fingerprint
     {
-        crate::fast::wake(repo, &Config::load(repo)?, false)?;
+        crate::fast::wake(repo, &Config::load(repo)?, true)?;
     }
     result
 }

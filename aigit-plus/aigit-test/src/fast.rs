@@ -1,5 +1,5 @@
 //! Compile on a separate checkout while the slow worker is busy. A result is
-//! usable only at the exact main and configuration where it was observed.
+//! usable only at the exact commit, definition and environment observed.
 use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
 use crate::config::{Config, Mode, TestUnit};
 use crate::git::{Repo, short_id, trailers};
