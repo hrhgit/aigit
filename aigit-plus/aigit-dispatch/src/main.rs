@@ -6,6 +6,7 @@ use aigit_plugin_kit::{
     center, err, fsutil,
     git::{self, Git},
     platform,
+    settings::{self, Setting},
 };
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
@@ -30,6 +31,8 @@ enum Action {
     /// 在这个仓库里启用。派出去的 agent 不询问权限
     Install,
     Uninstall,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 在跑的、停着的和中断的卡
     Status,
     /// `aigit-card` 告诉有哪些卡能开工
@@ -78,6 +81,15 @@ fn main() {
 }
 
 fn act(global: &Global, action: Action) -> Result<()> {
+    if matches!(action, Action::Settings) {
+        let all = [Setting::enabled(
+            "dispatch",
+            false,
+            "任务卡派给谁，就启动谁来做",
+        )];
+        global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let cwd = global.start()?;
     let dirs = git::discover_dirs(&cwd, false)?;
     let git = Git {
@@ -91,6 +103,7 @@ fn act(global: &Global, action: Action) -> Result<()> {
         Action::Uninstall => register(global, &git, false),
         Action::Status => status(global, &git, &cwd, &files),
         Action::CardsReady => cards_ready(global, &cwd, &files),
+        Action::Settings => unreachable!("上面已经答完"),
         Action::Run { id } => run::card(&git, &cwd, &files, &id),
     }
 }

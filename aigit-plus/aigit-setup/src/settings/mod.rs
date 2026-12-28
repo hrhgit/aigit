@@ -5,17 +5,24 @@ pub mod adopt;
 pub mod edit;
 mod include;
 pub mod list;
+pub mod machines;
 mod manifest;
+pub mod plugins;
 
 use crate::parallel::map_parallel;
 use crate::{Result, config, program};
 use aigit_plugin_kit::git::Git;
+pub use aigit_plugin_kit::settings::MANIFEST;
 use aigit_plugin_kit::settings::{Kind, Scope, Setting, parse_answer};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// 主干上的仓库设置，git 配置格式。
-pub const MANIFEST: &str = ".aigit/config";
+/// 看和改设置的程序。
+pub const PROGRAM: &str = "aigit-settings";
+
+/// 不是 `aigit` 的键里只收这一个：它决定合并出来的内容，各机要一样。
+const MERGE_DEFAULT: &str = "merge.default";
 
 /// `aigit.*` 里不当成设置的：主干分支由 `aigit init` 定，其余是安装时记下的结果。
 pub const NOT_SETTINGS: [&str; 7] = [
@@ -62,13 +69,43 @@ pub fn builtin() -> Vec<Setting> {
 /// 内核的加上这台机器上各插件报出来的。没装、或没有 `settings` 命令的插件没有。
 pub fn declared(git: &Git, start: &Path) -> Result<Vec<Setting>> {
     let mut all = builtin();
-    for settings in map_parallel(&config::available_plugins_at(Some(start))?, |plugin| {
-        let found = program::resolve_at(Some(git), plugin.as_str(), Some(start)).ok()?;
-        ask(found.selected().ok()?, start)
+    let names: Vec<String> = programs(git, start)?.into_iter().collect();
+    for settings in map_parallel(&names, |name| {
+        let found = program::resolve_at(Some(git), name, Some(start)).ok()?;
+        let mut said = ask(found.selected().ok()?, start)?;
+        said.iter_mut().for_each(|s| s.plugin.clone_from(name));
+        Some(said)
     }) {
         all.extend(settings.into_iter().flatten());
     }
     Ok(all)
+}
+
+/// 可能有设置的插件：一起装的、单独装的，和这个仓库登记过的。
+fn programs(git: &Git, start: &Path) -> Result<BTreeSet<String>> {
+    let known = config::available_plugins_at(Some(start))?;
+    let mut names: BTreeSet<String> = known.iter().map(|p| p.as_str().into()).collect();
+    names.insert(crate::multi::MULTI_NAME.into());
+    for (key, _) in git.config_regexp(r"^aigit\..*\.registered$")? {
+        let name = key.strip_prefix("aigit.");
+        names.extend(
+            name.and_then(|n| n.strip_suffix(".registered"))
+                .map(str::to_string),
+        );
+    }
+    // 和 git 找 `git-*` 一样看同一个目录里有哪些。名字里还有 `-` 的是别的程序的部件。
+    let beside = program::self_bin_dir().and_then(|dir| std::fs::read_dir(dir).ok());
+    for entry in beside.into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let stem = file.strip_suffix(std::env::consts::EXE_SUFFIX);
+        let name = stem.and_then(|s| s.strip_prefix("aigit-"));
+        let plain = |n: &&str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric());
+        names.extend(name.filter(plain).map(str::to_string));
+    }
+    for own in [crate::NAME, "settings"] {
+        names.remove(own);
+    }
+    Ok(names)
 }
 
 fn ask(program: &Path, start: &Path) -> Option<Vec<Setting>> {

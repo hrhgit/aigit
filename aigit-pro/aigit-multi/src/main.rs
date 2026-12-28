@@ -9,6 +9,7 @@ use aigit_multi::{
 };
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::format_point_keys;
+use aigit_plugin_kit::settings;
 use clap::{Parser, Subcommand};
 use std::io::Read;
 
@@ -70,6 +71,8 @@ enum Cmd {
     },
     #[command(about = uninstall_about())]
     Uninstall,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 暂停多机同步并等常驻同步程序退出（保留配置与远端身份，运行 start 恢复）
     Stop,
     /// 恢复多机同步并启动后台常驻同步程序
@@ -115,6 +118,12 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<()> {
+    if let Cmd::Settings = cli.cmd {
+        let all = aigit_multi::config::settings();
+        let (json, text) = (settings::answer(&all), settings::text(&all));
+        cli.global.say(json, text);
+        return Ok(());
+    }
     let start = cli.global.start()?;
     if let Cmd::Wait {
         repository,
@@ -178,7 +187,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 daemon::run_daemon(&repo, *background)?;
             }
         }
-        Cmd::Wait { .. } => unreachable!(),
+        Cmd::Wait { .. } | Cmd::Settings => unreachable!(),
         Cmd::Status => {
             let report = status::collect(&repo, &start)?;
             let text = status::render(&report);

@@ -10,7 +10,8 @@
 aigit settings                                   # 全部设置：现在的值、归谁、本机写的有没有生效
 aigit settings set aigit-bigfile.maxLines 800
 aigit settings set aigit-bigfile.exclude a.lock b.lock   # 能写多条的，一次给全
-aigit settings off crosscheck                    # 开关的简写，相反是 on
+aigit settings off crosscheck                    # 各机都撤掉这个插件，相反是 on
+aigit settings set aigit-test.runner windows-wsl # 归哪台机器写机器名，存的是完整机器号
 aigit settings unset aigit-bigfile.maxLines      # 回到默认值
 ```
 
@@ -18,11 +19,12 @@ aigit settings unset aigit-bigfile.maxLines      # 回到默认值
 - **归仓库的**：在当前主干上做一个只改 `.aigit/config` 的版本，照常排队落地。不碰任何工作目录，没写完的文件不会被带进去，文件里的注释也保留。
 - **先校验再落地**：各机采用不了的值不会落地。
 - **两边同时改**：改的是不同的项，都会成功。改的是同一项，后到的停下并给出现在的值。
-- **插件只有一个开关时**，`on`、`off` 写插件名就行。有几个就要写全名字。
+- **`on`、`off` 写插件名**，是装上或撤掉这个插件。别的开关写全名字。
+- **值以 `-` 开头**，前面加 `--`。
 
 也可以像普通文件一样编辑 `.aigit/config` 再落地。
 
-**第一次改归仓库的设置时会建好这个文件。** 从那时起，仓库没写的项一律用默认值。为免一建就关掉正在用的检查和测试，这台机器上已经写着的归仓库的设置会一起放进去，并在输出里列出来。
+**第一次改归仓库的设置时会建好这个文件。** 从那时起，仓库没写的项一律用默认值。为免一建就关掉正在用的检查和测试，这台机器上已经写着的归仓库的设置、装着的插件会一起放进去，并在输出里列出来。
 
 ## 文件怎么写
 
@@ -36,6 +38,10 @@ git 配置格式，键名和本机配置一样。
 [aigit-bigfile]
 	maxLines = 1000
 	exclude = Cargo.lock
+[aigit-setup "dispatch"]
+	enabled = true
+[aigit-multi "fact"]
+	board = true
 ```
 
 - 只认主干提交里的内容，不看工作目录里还没落地的修改。
@@ -52,9 +58,13 @@ git 配置格式，键名和本机配置一样。
 | 内核 | `aigit.preLand`、`aigit.follow` | 机器名、作者、超时、插件目录等其余各项 |
 | `aigit-bigfile` | 全部 | |
 | `aigit-crosscheck` | 全部 | |
-| `aigit-test` | 命令、测试块、范围、模式、超时、报警次数 | `jobs`、`dir`、`env`、读集相关 |
+| `aigit-test` | 命令、测试块、范围、模式、超时、报警次数，由哪台机器跑（`runner`）和环境名（`environment`） | `jobs`、`dir`、`env`、读集相关 |
+| `aigit-agent` | 叫醒空闲的 agent（`wake`）、哪些命令算检查（`check`） | 各种等待时间 |
+| `aigit-mergedriver` | `merge.default` 用不用它。关着时是 git 平常的合并 | 驱动命令 |
+| 共享 | `aigit-multi.versions` 总开关，`drafts`、任务卡、黑板、消息，推前检查 | 接哪个远端、同步间隔、超时 |
+| 插件 | 装哪些：`aigit-setup.<插件>.enabled` | 磁盘清理和网页，用它们自己的 `install`、`uninstall` |
 
-`aigit-test.runner` 和 `aigit-test.environment` 还由 `aigit test install --runner` 管。它们要和各机收发测试结论的登记一起换，归仓库是第二步的事。插件清单、合并规则和共享范围也在第二步。
+默认开着的插件是 agent、crosscheck、bigfile、card、mergedriver、test。默认关着的是 dispatch、issue、line。共享里默认开着草稿和任务卡，黑板和消息默认关着。
 
 ## 各机怎么采用
 
@@ -68,7 +78,30 @@ git 配置格式，键名和本机配置一样。
 
 `git config --worktree` 和 `git -c` 排在更后面，盖不过。`aigit settings` 会在那一项标明。
 
+**再照插件清单装上或撤掉。** 步骤和 `aigit setup` 一样，只走有变化的几步。撤掉只去登记，数据留着。
+
+- 哪一步没做成，设置照用，原因进警报，下次再试。
+- 这台机器没有某个插件的程序时，只报缺这个程序。程序装上后，一分钟内自动登记。
+- 主干上有 `.aigit/config` 的仓库，`aigit setup` 不接受 `--only` 和 `--skip`。
+- 没运行过 `aigit setup` 的机器不会被装上任何东西。
+
+**谁跑测试也跟着换。** 每台机器看 `aigit-test.runner` 是不是自己，是就发布结论，不是就接收。没写 `environment` 时用运行机的机器号。
+
 **写坏了不换。** 解析不了或校验不过就继续用上一份，原因进 `aigit status` 的警报，主干上改好后自动恢复。删掉 `.aigit/config`，各机回到自己的配置。
+
+## 看各机用上了没有
+
+接了多机时，`aigit settings` 末尾写各机情况。都一致只有一行，否则每台一行：
+
+| 状态（`--json` 里的 `machines[].state`） | 含义 |
+|---|---|
+| `current` | 用上了主干现在的设置，插件也齐 |
+| `behind` | 还是别的版本，同步后会自动换 |
+| `refused` | 采用不了，`detail` 是原因 |
+| `incomplete` | 设置用上了，插件缺程序或没装好 |
+| `unknown` | 没报过，可能没装设置程序或版本太旧 |
+
+各机的情况经[多机的事实交换](../multi/protocol.md)互相报，名字是 `settings`。
 
 ## 插件怎么报出自己的设置
 
@@ -85,11 +118,16 @@ git 配置格式，键名和本机配置一样。
 |---|---|
 | `key` | 配置键。中间自起的名字写 `*`，如 `aigit-test.block.*.cmd` |
 | `scope` | `repo` 归仓库，`machine` 归机器 |
-| `type` | `switch`、`number`、`choice`、`text`、`list`（能写多条） |
+| `type` | `switch`、`number`、`choice`、`text`、`list`（能写多条）、`machine`（一台机器） |
 | `default` | 没设时用什么，没有就是 `null`。归仓库的开关必须写 |
+| `on`、`off` | 开关写进 git 配置的值，默认是 `true`、`false`。仓库文件里一律写 `true`、`false` |
 | `choices` | `choice` 可选的值 |
 | `min` | `number` 最小是多少 |
 | `group`、`title` | 给人看的分组和说明 |
+
+想让仓库统一装卸，就报一个键为 `aigit-setup.<自己的名字>.enabled` 的开关，并支持 `install`、`uninstall` 和 `status --json` 里的 `installed`。
+
+键不在自己的 `aigit-<名字>.` 下时，默认值也会写进各机的配置，插件关着时写关的值，因为读它的是别的程序。
 
 报出来就会出现在 `aigit settings` 里，设置程序不用改。没有这个命令或协议版本不认得的插件，设置照旧各机自己写。
 

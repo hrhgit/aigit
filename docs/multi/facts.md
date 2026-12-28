@@ -44,7 +44,9 @@
 
 默认各机独立测试。共享测试需要能交换现状单，`--no-drafts` 和 `--drafts` 都可以。运行机可以只有主检出和中心。先给参与者配置相同的套件、分块、报告与依赖定义。例如 Rust 项目可在各机执行 `git config aigit-test.cmd "cargo test"`。
 
-在准备承担测试的机器上运行以下命令。`aigit multi status --json` 里 `machines` 数组中 `self: true` 的 `machine` 是本机完整机器号。
+主干上有 `.aigit/config` 时，在任一台机器上运行一次 `aigit settings set aigit-test.runner <机器名>` 就行，各机自己换成发布或接收，见[统一设置](../plus/settings.md)。套件也由它统一。
+
+没有这个文件时各机分别登记。在准备承担测试的机器上运行以下命令。`aigit multi status --json` 里 `machines` 数组中 `self: true` 的 `machine` 是本机完整机器号。
 
 ```sh
 aigit test install --runner self --environment linux-ci
@@ -71,13 +73,13 @@ aigit test run
 3. **等不到就自己补。** 那台关了机，或过了一段时间还没有结果，需要的机器自己测。
 4. **别的系统隔一段时间补测一次，** 比如每天趁空闲跑一次。只在某个系统上出的问题，最晚可能一天后才发现。
 
-固定一台运行机也是仓库可选的做法。本仓库选 `windows-wsl`。负责人 2026-12-28 定，运行机和测试定义都以仓库的共同设置为准。运行机按这份设置执行，其余机器按这份设置接收结果。当前程序仍需按上一节在各机登记。见[共同设置优先](README.md#共同设置优先)。
+固定一台运行机也是仓库可选的做法。本仓库选 `windows-wsl`。负责人 2026-12-28 定，运行机和测试定义都以仓库的共同设置为准。运行机按这份设置执行，其余机器按这份设置接收结果。见[共同设置优先](README.md#共同设置优先)。
 
 ## 什么结论有效
 
-- 每个接收机只认显式指定的运行机、当前主干完整提交号、套件定义指纹和环境标签全部匹配的已核实结论。默认环境标签是 `<操作系统>-<架构>`，显式标签表示使用者认可的测试环境，换标签会改变运行机的缓存键。
+- 每个接收机只认显式指定的运行机、当前主干完整提交号、套件定义指纹和环境标签全部匹配的已核实结论。指定了运行机而没写环境标签时，用运行机的机器号。显式标签表示使用者认可的测试环境，换标签会改变运行机的缓存键。
 - 运行机把一轮结算写入本机数据库，生成 `refs/aigit/facts/test` 指向的测试事实（`format: 2`）。收发双方都要支持该格式，旧格式报 `format`。现状单与插件调用仍用 v1。命令仅供核对，接收机不执行。目录、原始日志、提示文字和发送状态留在本机。
-- `aigit-test.runner` 为 `self` 时发布，为完整机器号时接收。对应的 `aigit-multi.fact.test` 分别为 `v1:publish` 和 `v1:receive`。`aigit-test.environment` 记录显式标签。`aigit-multi` 收发单子的方法见 [接口](protocol.md)。
+- `aigit-test.runner` 为 `self` 或本机的机器号时发布，为别的机器号时接收。对应的 `aigit-multi.fact.test` 分别为 `v1:publish` 和 `v1:receive`。`aigit-test.environment` 记录显式标签。`aigit-multi` 收发单子的方法见 [接口](protocol.md)。
 - 同一提交重测超时或仍有未核实的块时，运行机发布 `settled: false`，接收机等新结果。命令通过但所需块缺少已配置的 JUnit 报告时，共享结论也待核实。`status --json` 的 `shared.state` 可为 `publishing`、`settled`、`waiting`、`other_main`、`different_environment`、`different_suite` 或 `unverified`。其中 `settled` 表示已结算，是否通过看 `failures` 和 `last_passed`。
 - 接收端在 `test/received/state.db` 单独结算，沿用一次事务更新块、警报、待写的 Git notes 和待送的话。红灯只在作者本机投递待办，测试恢复后撤掉。JUnit 用例消失或跳过时测试可以通过，作者得到挂在文件上的普通提示，恢复后清除。其它机器显示事实，外机目录和没见过草稿的落地不会留下待送给外机的消息。
 - 测试归因会沿合并提交的侧边查找真正的落地。即使接收机从没见过该草稿，仍能查到主干上的落地提交。共享数据不会进入本机独立测试的命令缓存、选块和二分。

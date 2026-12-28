@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-const SETTINGS_BIN: &str = env!("CARGO_BIN_EXE_aigit-settings");
+pub const SETTINGS_BIN: &str = env!("CARGO_BIN_EXE_aigit-settings");
 const FILE: &str = ".aigit/config";
 
-/// 主干上有 `config`，本机先写好 `local`，再装上。
-fn installed(name: &str, config: Option<&str>, local: &[(&str, &str)]) -> Env {
+/// 主干上有 `config`，本机先写好 `local`，再装上。主干上有设置时装哪些由它定，
+/// 没链接程序的那几个（agent、card、mergedriver）只报缺程序。
+pub fn installed(name: &str, config: Option<&str>, local: &[(&str, &str)]) -> Env {
     let env = Env::empty(name);
     let repo = &env.repo;
     repo.link_bin(SETTINGS_BIN, "aigit-settings");
@@ -25,40 +26,43 @@ fn installed(name: &str, config: Option<&str>, local: &[(&str, &str)]) -> Env {
     for (key, value) in local {
         repo.git(&repo.repo, &["config", "--add", key, value]);
     }
-    let setup = env.setup(&["--only", "test,bigfile,crosscheck"]);
+    let setup = match config {
+        Some(_) => env.setup(&[]),
+        None => env.setup(&["--only", "test,bigfile,crosscheck"]),
+    };
     assert_eq!(setup.code, 0, "{} {}", setup.out, setup.err);
     env
 }
 
-fn settings(env: &Env, args: &[&str]) -> RunOut {
+pub fn settings(env: &Env, args: &[&str]) -> RunOut {
     let full = [&["settings"], args].concat();
     env.repo.aigit_raw(&env.repo.repo, &full, &[], None)
 }
 
-fn set(env: &Env, args: &[&str]) -> Value {
+pub fn set(env: &Env, args: &[&str]) -> Value {
     let said = settings(env, args);
     assert_eq!(said.code, 0, "{args:?}: {} {}", said.out, said.err);
     said.json
 }
 
-fn row(env: &Env, key: &str) -> Value {
+pub fn row(env: &Env, key: &str) -> Value {
     let all = set(env, &[]);
     let rows = all["settings"].as_array().unwrap();
     let found = rows.iter().find(|row| row["key"] == key);
     found.unwrap_or_else(|| panic!("no {key} in {all}")).clone()
 }
 
-fn values(env: &Env, key: &str) -> Value {
+pub fn values(env: &Env, key: &str) -> Value {
     row(env, key)["values"].clone()
 }
 
-fn local(env: &Env, key: &str) -> String {
+pub fn local(env: &Env, key: &str) -> String {
     let args = ["config", "--local", "--no-includes", "--get-all", key];
     env.repo.git_try(&env.repo.repo, &args).out.trim().into()
 }
 
 /// 别的机器落地的改动同步过来时，中心就是这样前进的。
-fn arrives(env: &Env, config: Option<&str>) {
+pub fn arrives(env: &Env, config: Option<&str>) {
     let (repo, dir) = (&env.repo, &env.repo.repo);
     let work = repo.root.join("other-machine");
     let main = repo.main_commit();
@@ -107,11 +111,13 @@ fn committed_settings_are_reinstalled_after_purge_and_checks_landing() {
         build_bin(Path::new(SETUP_BIN), "aigit-test", "aigit-test"),
         "aigit-test",
     );
-    repo.write(
-        dir,
-        FILE,
-        "[aigit]\n\tpreLand = rustfmt\n\tpreLand = buildcheck\n[aigit-test]\n\tcmd = true\n",
-    );
+    // 这里只有 aigit-test 的程序，别的插件关着。
+    let off: String = ["agent", "crosscheck", "bigfile", "card", "mergedriver"]
+        .map(|p| format!("[aigit-setup \"{p}\"]\n\tenabled = false\n"))
+        .concat();
+    let checks = "[aigit]\n\tpreLand = rustfmt\n\tpreLand = buildcheck\n";
+    let config = format!("{checks}[aigit-test]\n\tcmd = true\n{off}");
+    repo.write(dir, FILE, &config);
     for name in ["rustfmt", "buildcheck"] {
         repo.write(
             dir,
@@ -123,11 +129,11 @@ fn committed_settings_are_reinstalled_after_purge_and_checks_landing() {
     env.commit_init();
     // Installing should read the committed settings even with uncommitted changes in the checkout.
     repo.write(dir, FILE, "uncommitted");
-    let preview = env.setup(&["--only", "test", "--dry-run"]);
+    let preview = env.setup(&["--dry-run"]);
     assert_eq!(preview.code, 0, "{} {}", preview.out, preview.err);
     assert_eq!(step(&preview.json, "settings")["status"], "planned");
     assert!(!repo.data_dir().exists());
-    let setup = env.setup(&["--only", "test"]);
+    let setup = env.setup(&[]);
     assert_eq!(setup.code, 0, "{} {}", setup.out, setup.err);
     assert_eq!(
         repo.git(dir, &["config", "--get-all", "aigit.preLand"])
@@ -135,14 +141,17 @@ fn committed_settings_are_reinstalled_after_purge_and_checks_landing() {
         "rustfmt\nbuildcheck"
     );
     assert_eq!(repo.git(dir, &["config", "aigit-test.cmd"]).trim(), "true");
-    let repeat = env.setup(&["--only", "test"]);
+    let repeat = env.setup(&[]);
     assert_eq!(
         repeat.json["changed"], false,
         "{} {}",
         repeat.out, repeat.err
     );
-    let checked = env.setup(&["--check", "--only", "test"]);
+    let checked = env.setup(&["--check"]);
     assert_eq!(checked.code, 0, "{} {}", checked.out, checked.err);
+    // 装哪些归仓库定，一台机器不能自己挑。
+    let picked = env.setup(&["--only", "test"]);
+    assert_eq!(picked.json["error"], "managed", "{}", picked.out);
 
     let removed = env.setup(&["--remove", "--purge"]);
     assert_eq!(removed.code, 0, "{} {}", removed.out, removed.err);
@@ -152,7 +161,7 @@ fn committed_settings_are_reinstalled_after_purge_and_checks_landing() {
             .code,
         0
     );
-    let rebuilt = env.setup(&["--only", "test"]);
+    let rebuilt = env.setup(&[]);
     assert_eq!(rebuilt.code, 0, "{} {}", rebuilt.out, rebuilt.err);
     assert_eq!(repo.git(dir, &["config", "aigit-test.cmd"]).trim(), "true");
     repo.git(dir, &["restore", FILE]);
@@ -286,7 +295,7 @@ fn repository_settings_are_changed_on_main_only() {
         values(&env, "aigit-bigfile.exclude"),
         json!(["a.lock", "b.lock"])
     );
-    set(&env, &["off", "crosscheck"]);
+    set(&env, &["off", "aigit-crosscheck.tell"]);
     assert_eq!(values(&env, "aigit-crosscheck.tell"), json!(["false"]));
     set(&env, &["unset", "aigit-bigfile.maxLines"]);
     assert_eq!(values(&env, "aigit-bigfile.maxLines"), json!([]));
@@ -302,7 +311,13 @@ fn repository_settings_are_changed_on_main_only() {
         assert_eq!(said.code, 1, "{args:?}");
         assert_eq!(said.json["error"], code, "{}", said.out);
     }
-    assert_eq!(settings(&env, &["on", "test"]).json["error"], "usage");
+    let jobs = settings(&env, &["on", "aigit-test.jobs"]);
+    assert_eq!(jobs.json["error"], "usage", "{}", jobs.out);
+    assert_eq!(repo.main_commit(), main);
+    // `--json` 写在最后也不会被当成一个值。
+    set(&env, &["set", "aigit-bigfile.exclude", "a.lock", "--json"]);
+    assert_eq!(values(&env, "aigit-bigfile.exclude"), json!(["a.lock"]));
+    let main = repo.main_commit();
     // 归机器的只写本机，不动主干。
     set(&env, &["set", "aigit-test.jobs", "2"]);
     assert_eq!(local(&env, "aigit-test.jobs"), "2");
@@ -371,7 +386,10 @@ fn the_first_change_takes_what_this_machine_already_uses() {
     let first = set(&env, &["set", "aigit-bigfile.maxLines", "900"]);
     assert_eq!(
         first["taken"],
-        json!({"aigit-bigfile.exclude": ["a.lock"], "aigit-test.cmd": ["true"]})
+        json!({"aigit-bigfile.exclude": ["a.lock"], "aigit-test.cmd": ["true"],
+               // 这台没装的照样不装。
+               "aigit-setup.agent.enabled": ["false"], "aigit-setup.card.enabled": ["false"],
+               "aigit-setup.mergedriver.enabled": ["false"]})
     );
     let main = env.repo.on_main(FILE);
     assert!(

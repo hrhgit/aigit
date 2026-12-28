@@ -1,3 +1,12 @@
 # 整个仓库共用的设置，落地后各机自动采用，见 docs/plus/settings.md。
 [aigit-test]
 	cmd = cargo test
+	# windows-wsl
+	runner = 762910304361ff1ffbff1b5eb1e432d4
+[aigit-setup "dispatch"]
+	enabled = true
+[aigit-setup "issue"]
+	enabled = true
+[aigit-multi "fact"]
+	board = true
+	message = true

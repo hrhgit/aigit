@@ -24,6 +24,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// `aigit setup` 的参数。
+#[derive(Default)]
 pub struct SetupOpts {
     pub start: PathBuf,
     pub role: Option<Role>,
@@ -87,7 +88,7 @@ struct SetupPlan {
 }
 
 #[derive(Default)]
-struct ExecutionEffects {
+pub(crate) struct ExecutionEffects {
     recheck_test: bool,
     multi_notices: Vec<String>,
 }
@@ -105,7 +106,7 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
         );
     }
     let mut ctx = RepoContext::inspect(&opts.start)?;
-    let saved = SavedConfig::load_at(ctx.git.as_ref(), Some(&ctx.start))?;
+    let saved = SavedConfig::load_repo(&ctx, opts.main_branch.as_deref())?;
     let resolved = config::resolve_at(
         &saved,
         opts.role,
@@ -125,6 +126,9 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
     report.only = resolved.only.clone();
     report.skip = resolved.skip.clone();
+    report
+        .notices
+        .extend(settings::plugins::missing_text(&resolved.missing));
     let built = build_setup_plan(&ctx, &resolved, opts)?;
     report.remote = built.remote_name.clone();
     if opts.remote.is_some() || opts.machine_name.is_some() {
@@ -240,7 +244,7 @@ fn build_setup_plan(
     // Keep the previous managed list until all removals succeed. On an
     // interruption the next invocation must be able to plan them again.
     steps.push(make_config_step(cfg));
-    if let Some(step) = settings::adopt::step(ctx, &center, opts.main_branch.as_deref())? {
+    if let Some(step) = settings::adopt::step(ctx, opts.main_branch.as_deref())? {
         steps.push(step);
     }
 
@@ -303,7 +307,7 @@ fn build_setup_plan(
 }
 
 /// 先核对既有路径、清理失效的归属记录，再按范围批量调用宿主适配器。
-fn add_agent_steps(
+pub(crate) fn add_agent_steps(
     ctx: &RepoContext,
     opts: &SetupOpts,
     steps: &mut Vec<PlannedStep>,
@@ -382,7 +386,7 @@ fn finish_dry_run(report: &mut RunReport, plan: Vec<PlannedStep>) {
     }
 }
 
-fn execute_setup_plan(
+pub(crate) fn execute_setup_plan(
     ctx: &mut RepoContext,
     cfg: &ResolvedConfig,
     opts: &SetupOpts,
@@ -535,7 +539,7 @@ fn run_one_action(
                 .git
                 .as_ref()
                 .expect("repository settings require a repository");
-            settings::adopt::refresh(git, ctx.aigit_cwd(), true)
+            settings::adopt::from_setup(git, ctx.aigit_cwd())
                 .map(|changed| (changed, None))
                 .map_err(|e| (e, None))
         }

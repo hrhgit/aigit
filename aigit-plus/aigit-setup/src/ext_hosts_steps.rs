@@ -324,14 +324,14 @@ pub fn run_single(
     emit: &mut dyn FnMut(&str),
 ) -> Result<RunReport> {
     let ctx = RepoContext::inspect(start)?;
-    let Some(git) = &ctx.git else {
+    if ctx.git.is_none() {
         return crate::err(
             "not_a_repo",
             format!("{} 不在 git 仓库里，没有额外宿主可处理", start.display()),
         );
     };
     repo::center_for_update(&ctx)?;
-    let saved = SavedConfig::load_at(Some(git), Some(&ctx.start))?;
+    let saved = SavedConfig::load_repo(&ctx, None)?;
     let resolved = config::resolve_at(
         &saved,
         None,

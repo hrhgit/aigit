@@ -2,6 +2,7 @@
 mod provider;
 mod store;
 
+use aigit_plugin_kit::settings::{self, shared};
 use aigit_plugin_kit::{Global, Result, err, git::Git};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -60,6 +61,8 @@ enum Command {
         #[arg(long)]
         note: Option<String>,
     },
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     #[command(hide = true)]
     MultiFacts,
 }
@@ -73,6 +76,11 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<()> {
+    if matches!(cli.command, Command::Settings) {
+        let all = [shared("board", false, "共享黑板")];
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let start = cli.global.start()?;
     if matches!(cli.command, Command::MultiFacts) {
         let request = serde_json::from_reader(std::io::stdin().lock())?;
@@ -83,7 +91,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let git = Git::discover(Path::new(&start), false)?;
     match &cli.command {
         Command::Setup { dry_run, remove } => setup(cli, &git, *dry_run, *remove),
-        Command::MultiFacts => unreachable!(),
+        Command::MultiFacts | Command::Settings => unreachable!(),
         command => board(cli, &git, command),
     }
 }
@@ -104,7 +112,7 @@ fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
     }
     let current = git.config(FACT_KEY)?;
     let changed = current.as_deref().unwrap_or("off") != wanted;
-    if changed && !dry_run {
+    if changed && !dry_run && !settings::turn(git, &cli.global.start()?, FACT_KEY, !remove)? {
         git.set_local_config(FACT_KEY, wanted)?;
     }
     if !remove && !dry_run {
@@ -296,7 +304,7 @@ fn board(cli: &Cli, git: &Git, command: &Command) -> Result<()> {
             );
             cli.global.say(report, text);
         }
-        Command::Setup { .. } | Command::MultiFacts => unreachable!(),
+        Command::Setup { .. } | Command::MultiFacts | Command::Settings => unreachable!(),
     }
     Ok(())
 }

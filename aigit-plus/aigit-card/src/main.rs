@@ -2,13 +2,12 @@ mod assign;
 mod card;
 mod facts;
 mod history;
+mod register;
 mod related;
 use aigit_plugin_kit::{
-    Error, Global, Result,
-    aigit::{Point, RegistrationItem, RegistrationSpec, check_registration},
-    err, fsutil,
+    Error, Global, Result, err, fsutil,
     git::{self, Git},
-    now,
+    now, settings,
 };
 use card::{Card, Cards, Plan};
 use clap::{Parser, Subcommand};
@@ -16,12 +15,6 @@ use history::History;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
-
-const KEYS: [(&str, &str); 3] = [
-    ("aigit-agent.turnstart.card", "v1"),
-    ("aigit-multi.fact.card", "v1:both"),
-    ("aigit-multi.factRefresh.card", "60"),
-];
 
 #[derive(Parser)]
 #[command(name = "aigit card", about = "开任务卡、查相关改动、写结果")]
@@ -109,6 +102,8 @@ enum Action {
         text: String,
     },
     Install,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     Uninstall,
     Status,
     #[command(hide = true)]
@@ -128,6 +123,11 @@ fn main() {
 }
 
 fn run(global: &Global, action: Action) -> Result<()> {
+    if matches!(action, Action::Settings) {
+        let all = register::declared();
+        global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let start = global.start()?;
     let dirs = git::discover_dirs(&start, false)?;
     let git = Git {
@@ -137,7 +137,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
     };
     let root = git.data_dir.join("card");
     if matches!(action, Action::Install | Action::Uninstall) {
-        return register(global, &git, matches!(action, Action::Install));
+        return register::register(global, &git, matches!(action, Action::Install));
     }
     if matches!(action, Action::Status) {
         return status(global, &git, &Cards::load(&root)?);
@@ -473,53 +473,8 @@ fn references(cards: &Cards, plan: &mut Plan) -> Result<()> {
     Ok(())
 }
 
-fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
-    let result = git.set_registered_points("card", &[Point::Status], on)?;
-    let mut changed = false;
-    for (key, value) in KEYS {
-        if on {
-            if git.config_local(key)?.as_deref() != Some(value) {
-                git.set_local_config(key, value)?;
-                changed = true;
-            }
-        } else {
-            changed |= git.unset_local_config(key)?;
-        }
-    }
-    global.say(
-        json!({"ok":true,"installed":on,"changed":changed||result["changed"]==true}),
-        if on {
-            "已登记任务卡"
-        } else {
-            "已撤掉任务卡登记"
-        },
-    );
-    Ok(())
-}
-
 fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
-    let reg = check_registration(
-        git,
-        &RegistrationSpec {
-            plugin: "card",
-            items: &[
-                RegistrationItem::Point(Point::Status),
-                RegistrationItem::ConfigEquals {
-                    key: KEYS[0].0,
-                    value: KEYS[0].1,
-                },
-                RegistrationItem::ConfigEquals {
-                    key: KEYS[1].0,
-                    value: KEYS[1].1,
-                },
-                RegistrationItem::ConfigEquals {
-                    key: KEYS[2].0,
-                    value: KEYS[2].1,
-                },
-            ],
-            fix: "aigit card install",
-        },
-    )?;
+    let reg = register::check(git)?;
     let open = cards.items.iter().filter(|c| c.open()).collect::<Vec<_>>();
     let at = now();
     let overdue = open

@@ -33,6 +33,8 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit setup --remove --only disk` 只撤销仓库里的插件登记和配置，独立包文件由
 `aigit plugins remove disk` 单独卸载。没有独立清单的名字不会被 setup 解析为插件。
 
+主干上有 `.aigit/config` 的仓库，装哪些插件由仓库定，用 `aigit settings on|off <插件>` 改，对所有机器生效，见[统一设置](settings.md)。`--only` 和 `--skip` 在这样的仓库里报 `managed`。磁盘清理和网页仍由各机自己装卸。下面讲没有这个文件的仓库。
+
 **增删托管插件（`--skip` / `--only` 与 `--no-skip` / `--no-only`）**：
 - 去掉一个或多个内置插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选 `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`web`）；已安装独立包的 ID 也可以传给 `--only <插件…>`（例如 `disk`）。两者互斥。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
 - 装回跳过的插件、恢复默认清单：照 git 列表选项的写法用 `aigit setup --no-skip` 清除记住的 `--skip`，用 `aigit setup --no-only` 清除记住的 `--only`。

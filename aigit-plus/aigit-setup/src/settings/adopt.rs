@@ -1,8 +1,9 @@
 //! 采用主干上的仓库设置：内容没变只查一次 git，变了就整份校验、写新文件、换引用。
 
-use super::{MANIFEST, declared, include, manifest};
+use super::{MANIFEST, declared, include, machines, manifest, plugins};
 use crate::plan::{Action, PlannedStep};
-use crate::repo::{self, CenterState, RepoContext};
+use crate::program;
+use crate::repo::{self, RepoContext};
 use crate::steps::{StepRecord, StepStatus};
 use crate::{Result, VERSION};
 use aigit_plugin_kit::git::{ConfigOriginEntry, Git, RepoDirs, config_list_with_origin_at};
@@ -22,6 +23,15 @@ struct State {
     /// 上次采用时看过的主干内容、本机配置键和程序版本。都没变就不用再算。
     stamp: String,
     problem: Option<Problem>,
+    /// 现在用的是主干上哪一份 `.aigit/config`（对象号），没有是 `None`。
+    #[serde(default)]
+    adopted: Option<String>,
+    /// 设置用上了，插件没照着装好。
+    #[serde(default)]
+    plugins: Option<Problem>,
+    /// 仓库要装、这台机器上没有程序的插件。
+    #[serde(default)]
+    missing: Vec<String>,
 }
 
 /// 主干上的设置没能采用，本机还在用上一份。
@@ -48,6 +58,32 @@ fn save_state(git: &Git, state: &State) -> Result<()> {
 
 pub fn problem(git: &Git) -> Option<Problem> {
     load_state(git).problem
+}
+
+/// 这台机器采用到哪、有什么没做成。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Standing {
+    pub adopted: Option<String>,
+    pub refused: Option<Problem>,
+    pub plugins: Option<Problem>,
+    pub missing: Vec<String>,
+}
+
+pub fn standing(git: &Git) -> Standing {
+    let state = load_state(git);
+    Standing {
+        adopted: state.adopted,
+        refused: state.problem,
+        plugins: state.plugins,
+        missing: state.missing,
+    }
+}
+
+/// 同一件事一直没好，记的是最早那次的时间。
+fn noted(text: String, before: Option<Problem>) -> Problem {
+    let same = before.filter(|p| p.text == text);
+    let since = same.map_or_else(aigit_plugin_kit::now, |p| p.since);
+    Problem { text, since }
 }
 
 /// 这个仓库此刻的全部配置，按 git 读的顺序，生成的和别处写的分得开。
@@ -104,54 +140,112 @@ impl Seen {
     }
 }
 
-/// 让本机用上主干现在的设置，返回有没有动本机的配置。`force`：不管上次算过没有都重算。
-/// 设置写坏了就保留上一份、记下原因并报错。
-pub fn refresh(git: &Git, start: &Path, force: bool) -> Result<bool> {
-    let Some(main) = git.main_commit()? else {
+/// 让本机用上主干现在的设置，再照插件清单装上或撤掉，返回有没有动本机。
+/// 设置写坏了就保留上一份、记下原因并报错。插件没装好只记下，设置照用，下次再试。
+pub fn refresh(git: &Git, start: &Path) -> Result<bool> {
+    let Some(sources) = to_follow(git)? else {
         return Ok(false);
     };
-    let registered = include::registered(git)?;
-    let sources = manifest::sources(git, &main)?;
-    if registered.is_empty() && !sources.contains_key(MANIFEST) {
-        let state = dir(git).join("state.json");
-        // 设置文件写坏后又删掉了，旧的警报跟着撤下。
-        return match fs::remove_file(state) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(false),
-        };
+    if is_done(git, start, &sources)? {
+        return Ok(false);
     }
+    let _lock = lock(git)?;
+    let before = load_state(git).plugins;
+    let (mut changed, sources) = follow(git, start)?;
+    let synced = plugins::sync(git, start);
+    let mut state = load_state(git);
+    match synced {
+        Ok((moved, missing)) => {
+            changed |= moved;
+            state.missing = missing;
+            state.plugins = None;
+        }
+        Err(e) => state.plugins = Some(noted(e.message, before)),
+    }
+    finish(git, state, &sources)?;
+    Ok(changed)
+}
+
+/// `aigit setup` 里的这一步：插件由它后面的步骤装。
+pub(crate) fn from_setup(git: &Git, start: &Path) -> Result<bool> {
+    if to_follow(git)?.is_none() {
+        return Ok(false);
+    }
+    let _lock = lock(git)?;
+    let (changed, sources) = follow(git, start)?;
+    finish(git, load_state(git), &sources)?;
+    Ok(changed)
+}
+
+fn lock(git: &Git) -> Result<fsutil::FileLock> {
+    fs::create_dir_all(dir(git))?;
+    Ok(fsutil::lock_exclusive(&dir(git).join("lock"))?)
+}
+
+/// 主干上现在的设置。主干上没有、本机也没登记过时是 `None`。
+fn to_follow(git: &Git) -> Result<Option<manifest::Sources>> {
+    let Some(main) = git.main_commit()? else {
+        return Ok(None);
+    };
+    let sources = manifest::sources(git, &main)?;
+    if !include::registered(git)?.is_empty() || sources.contains_key(MANIFEST) {
+        return Ok(Some(sources));
+    }
+    // 设置文件写坏后又删掉了，旧的警报跟着撤下。
+    match fs::remove_file(dir(git).join("state.json")) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(None),
+    }
+}
+
+/// 照这份做完过，没有要再试的。
+fn is_done(git: &Git, start: &Path, sources: &manifest::Sources) -> Result<bool> {
     let state = load_state(git);
     let seen = Seen::read(git)?;
-    if !force && state.problem.is_none() && state.stamp == seen.stamp(&sources) {
-        let name = current(&registered);
-        if name.is_some_and(|name| seen.uses(Some(name))) {
-            return Ok(false);
-        }
-    }
-    fs::create_dir_all(dir(git))?;
-    let _lock = fsutil::lock_exclusive(&dir(git).join("lock"))?;
+    // 缺的程序后来装上了，要补登记。
+    let arrived = |name: &String| {
+        let found = program::resolve_at(Some(git), name, Some(start));
+        found.is_ok_and(|p| p.can_run())
+    };
+    Ok(state.problem.is_none()
+        && state.plugins.is_none()
+        && state.stamp == seen.stamp(sources)
+        && current(&include::registered(git)?).is_some_and(|name| seen.uses(Some(name)))
+        && !state.missing.iter().any(arrived))
+}
+
+/// 换上设置，返回动没动本机和照的是哪几个文件。`stamp` 先空着，由 [`finish`] 写：
+/// 中途停了，或者同时有人来看，都算没做完。
+fn follow(git: &Git, start: &Path) -> Result<(bool, manifest::Sources)> {
     let result = adopt(git, start);
-    let state = match &result {
-        Ok((_, stamp)) => State {
-            stamp: stamp.clone(),
-            problem: None,
-        },
+    let mut state = load_state(git);
+    state.stamp.clear();
+    match &result {
+        Ok((_, sources)) => {
+            state.adopted = sources.get(MANIFEST).cloned();
+            state.problem = None;
+        }
         Err(e) => {
             let text = format!("没采用主干上的仓库设置，继续用上一份。{}", e.message);
-            let same = state.problem.filter(|p| p.text == text);
-            let since = same.map_or_else(aigit_plugin_kit::now, |p| p.since);
-            State {
-                stamp: String::new(),
-                problem: Some(Problem { text, since }),
-            }
+            state.problem = Some(noted(text, state.problem));
         }
-    };
+    }
     save_state(git, &state)?;
-    result.map(|(changed, _)| changed)
+    if result.is_err() {
+        machines::publish(git)?;
+    }
+    result
+}
+
+/// 装卸会改本机的键，所以最后才算。照刚采用的那份算：这期间主干又变了的话，下次会再做。
+fn finish(git: &Git, mut state: State, sources: &manifest::Sources) -> Result<()> {
+    state.stamp = Seen::read(git)?.stamp(sources);
+    save_state(git, &state)?;
+    machines::publish(git)
 }
 
 /// 拿到锁以后按那时的主干做，后来的不会被先来的旧内容盖掉。
-fn adopt(git: &Git, start: &Path) -> Result<(bool, String)> {
+fn adopt(git: &Git, start: &Path) -> Result<(bool, manifest::Sources)> {
     let main = git.main_commit()?.unwrap_or_default();
     let sources = manifest::sources(git, &main)?;
     let seen = Seen::read(git)?;
@@ -172,7 +266,7 @@ fn adopt(git: &Git, start: &Path) -> Result<(bool, String)> {
         changed = true;
     }
     prune(git, name);
-    Ok((changed, seen.stamp(&sources)))
+    Ok((changed, sources))
 }
 
 fn current(registered: &[String]) -> Option<&str> {
@@ -253,24 +347,11 @@ pub fn unregister(git: &Git) -> Result<bool> {
 }
 
 /// `aigit setup` 里的这一步。中心还没建时按将要用的分支看。
-pub(crate) fn step(
-    ctx: &RepoContext,
-    center: &CenterState,
-    main_branch: Option<&str>,
-) -> Result<Option<PlannedStep>> {
+pub(crate) fn step(ctx: &RepoContext, main_branch: Option<&str>) -> Result<Option<PlannedStep>> {
     let Some(git) = &ctx.git else {
         return Ok(None);
     };
-    let revision = match &center.main {
-        Some(main) => Some(main.clone()),
-        None => {
-            let precheck = repo::inspect_init_precheck(ctx, main_branch);
-            let reference = precheck
-                .target_branch
-                .map_or_else(|| "HEAD".into(), |branch| format!("refs/heads/{branch}"));
-            git.commit(&reference)?
-        }
-    };
+    let revision = repo::settings_revision(ctx, main_branch)?;
     let sources = match &revision {
         Some(revision) => manifest::sources(git, revision)?,
         None => manifest::Sources::new(),

@@ -1,6 +1,6 @@
 # 统一设置（设计稿）
 
-2026-12-28。第一步已做，用法和插件接口见[统一设置](../plus/settings.md)。第二、三步还没有写代码。
+2026-12-28。第一、二步已做，用法和插件接口见[统一设置](../plus/settings.md)。第三步（网页）还没有写代码。
 
 **负责人已定：** 本该整个仓库一致的设置由仓库统一管理。设置集中在一处管理，能做成开关的做成开关。设置页做进现有的 `aigit-web`，不另做网页。先出设计。
 
@@ -114,14 +114,14 @@ aigit settings unset aigit-bigfile.maxLines
   {"key": "aigit-crosscheck.tell", "scope": "repo", "type": "switch", "default": "true",
    "group": "提醒", "title": "会撞时提醒 agent"},
   {"key": "aigit-multi.fact.card", "scope": "repo", "type": "switch",
-   "on": "v1:both", "off": null, "group": "共享", "title": "任务卡"}
+   "default": "true", "on": "v1:both", "off": "off", "group": "共享", "title": "任务卡"}
 ]}
 ```
 
-- `type` 有 `switch`、`number`、`choice`、`text`、`list`。`on`、`off` 写开和关各对应什么值，`null` 表示不设，不写就是 `true`、`false`。原来的键不用为了做开关另起一个。
+- `type` 有 `switch`、`number`、`choice`、`text`、`list`、`machine`。`on`、`off` 写开和关各对应什么值，不写就是 `true`、`false`。原来的键不用为了做开关另起一个。
 - `block.<名字>.cmd` 这类成组的键，名字处写 `*`。
 - 新插件报出设置就会出现在命令和网页里，设置程序和网页都不用改。内核自己的几项由设置程序列出，测试核对它和[内核配置表](../plugins/kernel-interface/README.md)一致。
-- 没实现这个命令的插件，只显示启用开关。
+- 没实现这个命令的插件，不出现在设置里，照旧各机自己装卸。
 
 程序放在 `aigit-setup` 这个包里，多出一个入口 `aigit-settings`。读主干上的设置、装卸插件、听事件和报警，这个包已经都有。
 
@@ -155,10 +155,17 @@ aigit settings unset aigit-bigfile.maxLines
 
 做第一步时定下的几处细节：
 
-- `aigit-test.runner`、`environment` 挪到第二步。它们要和各机的 `aigit-multi.fact.test` 一起换，单独改会没人发布结果。
-- `aigit-agent.wake` 也在第二步，要先让 `aigit-agent` 报出自己的设置。`aigit.follow` 已经归仓库。
 - 第一次建 `.aigit/config` 时，带上那台机器已经写着的归仓库的设置，免得一建就关掉正在用的检查和测试。
 - 收事件的登记不再只跟着 agent 插件走，否则没装它的仓库不会自动采用。
+
+做第二步时定下的：
+
+- **插件清单每个插件一个开关**，键是 `aigit-setup.<插件>.enabled`。由各插件自己报出，设置程序里没有名单。磁盘清理和网页不报，留给各机。
+- **主干上有 `.aigit/config` 后，`aigit setup` 不再接受 `--only`、`--skip`。** 第一次建这个文件时带上那台机器装着的插件。
+- **收发测试结论不是设置，是登记。** 各机看运行机是不是自己，自己换成发或收，先撤掉旧来源送出的话。
+- **没写环境名时用运行机的机器号。** 各机算出来都一样，换了运行机就会重测一次。
+- **插件没装好不算设置没采用。** 设置照用，装卸下次再试，原因单独报。
+- **共享范围只有仓库能改。** `aigit card install`、`board setup`、`versions install`、`test install --runner` 改的就是仓库设置，`multi install` 带的共享选项和仓库不一样就拒绝。没有 `.aigit/config` 的仓库照旧写本机。
 
 本仓库的 `.aigit/config` 已经写好。新版只读它，旧版只读 `setup.json`，所以 `setup.json` 留到各机都升级后再删，早删会让旧版机器当成仓库撤销了设置。
 
@@ -179,3 +186,4 @@ aigit settings unset aigit-bigfile.maxLines
 - 仓库设置里有命令，落地后各机都会执行。这符合“协作的人和机器完全互信”，但克隆外来仓库后运行 `aigit setup`，等于同意执行它的命令。
 - 落地前检查配错了会挡住所有落地，包括修正它自己的那一次。
 - 新设置用到旧版插件不认识的值，旧版机器会停在上一份。
+- 打开派工会让每台机器都能自动启动 agent，且不询问权限。

@@ -99,6 +99,8 @@ enum Action {
     /// 在这个仓库里启用自动收集和提醒
     Install,
     Uninstall,
+    /// 有没有启用自动收集
+    Status,
     /// 列出可以设置的项（供 `aigit settings` 调用）
     Settings,
     #[command(name = "on-event", hide = true)]
@@ -226,6 +228,15 @@ fn act(global: &Global, action: Action) -> Result<()> {
             global.say(collect::register(&repo.git, on)?, text);
             Ok(())
         }
+        Action::Status => {
+            let said = collect::registration(&repo.git)?;
+            let text = match said["installed"] == true {
+                true => "已启用自动收集和提醒",
+                false => "没有启用自动收集和提醒，记和查照常能用",
+            };
+            global.say(said, text);
+            Ok(())
+        }
         Action::OnEvent => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
@@ -242,6 +253,7 @@ fn declared() -> Vec<Setting> {
         Setting::new(Scope::Repo, kind, &key, "问题记录", title).default(default)
     };
     vec![
+        Setting::enabled("issue", false, "攒反复出现的问题，落地后提醒记下"),
         of(Kind::Text, "dir", DEFAULT_DIR, "问题放在仓库的哪个目录"),
         of(Kind::Switch, "collect", "true", "自动攒反复出现的候选"),
         of(Kind::Switch, "tell", "true", "落地后把新候选告诉 agent"),

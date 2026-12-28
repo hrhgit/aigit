@@ -61,13 +61,15 @@ pub struct SelfRegistration {
     pub points: aigit::RegistrationReport,
     /// 后台底座会不会定时来核对仓库设置。
     pub daemon: bool,
+    /// 接了多机时，各机采用到哪一版互相看得到。
+    pub reports: bool,
     pub program: ProgramResolution,
 }
 
 impl SelfRegistration {
     /// 钩子点完整且分派路径指向有效目标（或合法自定义覆盖）。
     pub fn ok(&self) -> bool {
-        self.points.complete && self.daemon && self.program.is_healthy_binding()
+        self.points.complete && self.daemon && self.reports && self.program.is_healthy_binding()
     }
 
     /// 是否因用户自定义/仓库外 `aigit.setup.program` 指向不存在的文件而阻塞。
@@ -91,6 +93,12 @@ impl SelfRegistration {
                 "运行 aigit setup 自动登记".into(),
             ));
         }
+        if !self.reports {
+            return Some((
+                "aigit-setup 没有登记报出采用情况（别的机器看不到这台用的是哪一版设置）".into(),
+                "运行 aigit setup 自动登记".into(),
+            ));
+        }
         if !self.daemon {
             return Some((
                 "aigit-setup 没有登记定时核对（错过的仓库设置不会自动补上）".into(),
@@ -111,6 +119,7 @@ pub fn inspect_registration(git: &Git) -> Result<SelfRegistration> {
     Ok(SelfRegistration {
         points: check_registration(git)?,
         daemon: daemon::is_registered(git, NAME)?,
+        reports: settings::machines::is_settled(git)?,
         program: program::resolve(Some(git), NAME)?,
     })
 }
@@ -209,6 +218,7 @@ pub fn register_for(ctx: &RepoContext, repair: bool) -> Result<bool> {
     let mut changed = res.register(ctx.aigit_cwd(), REGISTER_POINTS)?;
     if let Some(git) = &ctx.git {
         changed |= daemon::register(git, NAME, true)?;
+        changed |= settings::machines::register(git, true)?;
     }
     Ok(changed || cleared)
 }
@@ -221,6 +231,7 @@ pub fn unregister(ctx: &RepoContext) -> Result<bool> {
     if let Some(git) = &ctx.git {
         clear_all_alarms(&git.data_dir);
         changed |= daemon::register(git, NAME, false)?;
+        changed |= settings::machines::register(git, false)?;
     }
     Ok(changed)
 }
@@ -229,8 +240,22 @@ pub fn unregister(ctx: &RepoContext) -> Result<bool> {
 pub fn run_status(start: &Path) -> Result<Value> {
     let git = Git::discover(start, false)?;
     let reg = check_registration(&git)?;
-    let refused = settings::adopt::problem(&git)
-        .map(|p| json!({"kind": "settings_refused", "dir": "", "text": p.text, "since": p.since}));
+    let now = settings::adopt::standing(&git);
+    let missing = settings::plugins::missing_text(&now.missing);
+    let repo_wide = [
+        (
+            "settings_refused",
+            now.refused.map(|p| (p.text, Some(p.since))),
+        ),
+        (
+            "plugins_failed",
+            now.plugins.map(|p| (p.text, Some(p.since))),
+        ),
+        ("program_missing", missing.map(|text| (text, None))),
+    ]
+    .into_iter()
+    .filter_map(|(kind, said)| said.map(|(text, since)| (kind, text, since)))
+    .map(|(kind, text, since)| json!({"kind": kind, "dir": "", "text": text, "since": since}));
     let alarms: Vec<Value> = load_alarms_readonly(&git.data_dir)
         .into_iter()
         .filter(|a| Path::new(&a.dir).is_dir())
@@ -243,7 +268,7 @@ pub fn run_status(start: &Path) -> Result<Value> {
                 "since": a.since,
             })
         })
-        .chain(refused)
+        .chain(repo_wide)
         .collect();
     Ok(json!({
         "ok": true,
@@ -286,7 +311,7 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     if raw_events.is_empty() {
         return Ok(());
     }
-    let saved = SavedConfig::load_at(Some(&git), Some(start))?;
+    let saved = SavedConfig::load_repo(&RepoContext::inspect(start)?, None)?;
     let resolved = config::resolve_at(&saved, None, config::FilterArgs::default(), Some(start))?;
     if !resolved.plugins.contains(&Plugin::Agent) {
         return Ok(());
@@ -367,7 +392,7 @@ fn connect_extra_hosts(git: &Git, dirs: &[PathBuf], failures: &mut Vec<String>) 
 
 /// 核对本机用的是不是主干现在的仓库设置。设置写坏了只记警报，等人改好，不重试这个事件。
 pub fn tick(git: &Git, start: &Path) -> Result<()> {
-    match settings::adopt::refresh(git, start, false) {
+    match settings::adopt::refresh(git, start) {
         Err(e) if settings::adopt::problem(git).is_none() => Err(e),
         _ => Ok(()),
     }

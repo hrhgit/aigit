@@ -4,6 +4,7 @@ use aigit_mergedriver::git::Repo;
 use aigit_mergedriver::{NAME, REGISTER_POINTS, Result, driver, install, status};
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::format_point_keys;
+use aigit_plugin_kit::settings;
 use clap::{Parser, Subcommand};
 
 fn install_about() -> String {
@@ -46,6 +47,8 @@ enum Cmd {
     },
     #[command(about = uninstall_about())]
     Uninstall,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 装没装上、解掉了几份冲突、在哪些文件
     Status,
     /// 由 git 叫：%O %A %B %L %P [%S %X %Y]，结果写进 %A
@@ -75,6 +78,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
         std::process::exit(driver::main(args));
     }
     let g = &cli.global;
+    if let Cmd::Settings = cli.cmd {
+        let all = install::settings();
+        g.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let repo = Repo::discover(&g.start()?, false)?;
     match &cli.cmd {
         Cmd::Install { no_default } => {
@@ -125,7 +133,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let report = status::collect(&repo)?;
             g.say(&report, status::render(&report));
         }
-        Cmd::Driver { .. } => unreachable!(),
+        Cmd::Driver { .. } | Cmd::Settings => unreachable!(),
     }
     Ok(())
 }

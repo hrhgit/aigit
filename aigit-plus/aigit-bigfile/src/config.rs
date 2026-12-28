@@ -40,6 +40,7 @@ pub fn settings() -> Vec<Setting> {
     };
     let lines = |key, default, title| of(Kind::Number, key, title).default(default);
     vec![
+        Setting::enabled("bigfile", true, "文件太大时提醒拆开"),
         lines("warnLines", "600", "代码过多少行列进状态"),
         lines("maxLines", "1000", "代码过多少行必须拆"),
         lines("docWarnLines", "200", "文档过多少行列进状态"),

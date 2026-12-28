@@ -22,6 +22,7 @@ mod program_overrides;
 mod program_refresh;
 mod recovery;
 mod settings;
+mod settings_plugins;
 mod setup;
 mod setup_disk_lifecycle;
 mod workdirs;

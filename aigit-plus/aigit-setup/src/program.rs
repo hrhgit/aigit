@@ -234,10 +234,17 @@ pub fn self_exe() -> Option<PathBuf> {
     Some(platform::strip_verbatim(exe))
 }
 
-/// 若当前可执行文件名本身就是 `aigit-setup`，返回其所在目录（“本安装目录”）。
+/// 这个包里的两个程序：`aigit-setup` 和 `aigit-settings`。
+fn is_ours(exe: &Path) -> bool {
+    [crate::PROGRAM, crate::settings::PROGRAM]
+        .iter()
+        .any(|name| is_standard_filename(exe, name))
+}
+
+/// 若当前可执行文件名本身就是这个包的程序，返回其所在目录（“本安装目录”）。
 pub fn self_bin_dir() -> Option<PathBuf> {
     let exe = self_exe()?;
-    is_standard_filename(&exe, crate::PROGRAM)
+    is_ours(&exe)
         .then(|| exe.parent().map(Path::to_path_buf))
         .flatten()
 }
@@ -277,7 +284,7 @@ pub fn resolve_at(
     let own_exe = self_exe();
     let own_dir = own_exe
         .as_deref()
-        .filter(|e| is_standard_filename(e, crate::PROGRAM))
+        .filter(|e| is_ours(e))
         .and_then(Path::parent);
     resolve_with_at(git, name, own_dir, own_exe.as_deref(), start)
 }
@@ -418,14 +425,14 @@ fn find_bundled_target(
     name: &str,
     program: &str,
 ) -> Option<PathBuf> {
-    if name == crate::NAME {
-        if let Some(exe) = own_exe
-            && is_standard_filename(exe, crate::PROGRAM)
-            && exe.is_file()
-        {
-            return Some(exe.to_path_buf());
-        }
-    } else if let Some(dir) = own_bin_dir
+    if name == crate::NAME
+        && let Some(exe) = own_exe
+        && is_standard_filename(exe, crate::PROGRAM)
+        && exe.is_file()
+    {
+        return Some(exe.to_path_buf());
+    }
+    if let Some(dir) = own_bin_dir
         && let Some(p) = aigit_plugin_kit::platform::find_in_dir(dir, program)
     {
         return Some(p);

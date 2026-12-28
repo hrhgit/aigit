@@ -319,6 +319,15 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
 
+pub fn registration(git: &Git) -> Result<Value> {
+    let found = git.check_points("issue", &[aigit::Point::OnEvent], "aigit issue install")?;
+    let installed = found.complete && aigit_plugin_kit::daemon::is_registered(git, "issue")?;
+    Ok(
+        json!({"ok": true, "installed": installed, "registration": found.to_json(),
+              "alarms": [], "held": []}),
+    )
+}
+
 pub fn register(git: &Git, on: bool) -> Result<Value> {
     let said = aigit::set_registered_points_with_events(
         &git.common_dir,

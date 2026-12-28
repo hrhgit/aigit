@@ -137,7 +137,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         return crate::check_extra::run_check_single(&opts.start, id, opts.global);
     }
     let ctx = RepoContext::inspect(&opts.start)?;
-    let saved = SavedConfig::load_at(ctx.git.as_ref(), Some(&ctx.start))?;
+    let saved = SavedConfig::load_repo(&ctx, None)?;
     let resolved = config::resolve_at(
         &saved,
         opts.role,
@@ -162,11 +162,13 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         );
     }
     if center.initialized
-        && let Some(step) = crate::settings::adopt::step(&ctx, &center, None)?
+        && let Some(step) = crate::settings::adopt::step(&ctx, None)?
         && step.record.status == crate::steps::StepStatus::Planned
     {
         problems.push("本机还没用上主干现在的仓库设置，请重跑 aigit setup".into());
     }
+
+    problems.extend(crate::settings::plugins::missing_text(&resolved.missing));
 
     let main_hook = if center.initialized {
         let check = main_hook::inspect(&ctx)?.into_check();
@@ -213,6 +215,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     }
 
     let ok = center.ok
+        && resolved.missing.is_empty()
         && main_hook.as_ref().is_none_or(|m| m.ok)
         && versions.aigit.on_path
         && versions.consistent

@@ -13,9 +13,9 @@ aigit board setup
 aigit message setup
 ```
 
-两个命令分别登记 `aigit-multi.fact.board=v1:both` 和 `aigit-multi.fact.message=v1:both`，并创建各自的本机状态。读黑板或收件箱前会尝试拉取最新内容，写入或发消息后会尝试推送。已有登录服务也会按自己的同步周期交换内容。若同步暂时失败，本机写入仍保留，JSON 结果会带同步错误，之后可以重试。
+两个命令分别打开 `aigit-multi.fact.board` 和 `aigit-multi.fact.message`，并创建各自的本机状态。主干上有 `.aigit/config` 时，打开的是整个仓库的开关，见[统一设置](../plus/settings.md)。读黑板或收件箱前会尝试拉取最新内容，写入或发消息后会尝试推送。已有登录服务也会按自己的同步周期交换内容。若同步暂时失败，本机写入仍保留，JSON 结果会带同步错误，之后可以重试。
 
-黑板读写和消息命令会调用 `aigit multi run --once`。即使已经用 `aigit multi stop` 暂停后台同步，单次同步仍会同时交换主干和已启用的草稿。两个插件的 `setup` 只做本机登记。
+黑板读写和消息命令会调用 `aigit multi run --once`。即使已经用 `aigit multi stop` 暂停后台同步，单次同步仍会同时交换主干和已启用的草稿。没有这个文件时，两个插件的 `setup` 只做本机登记。
 
 可分别停止交换。
 

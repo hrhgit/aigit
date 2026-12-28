@@ -132,6 +132,8 @@ fn due_round(db: &StateDb, config: &Config, main: &str, retry: bool) -> Result<O
 
 fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb, RunOpts)>> {
     let config = Config::load(repo)?;
+    // 等锁或测上一轮时运行机可能换了：先切换再测，否则刚发布的结论会被切换撤掉。
+    crate::shared::follow(repo, &config)?;
     if !config.is_active() || config.receives() {
         return Ok(None);
     }
@@ -150,12 +152,16 @@ fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb,
 /// or quarantining outside `worker.lock`.
 fn untested_commit_readonly(repo: &Repo, retry: bool) -> Result<Option<String>> {
     let config = Config::load(repo)?;
-    if !config.is_active() {
+    let behind = crate::shared::behind(repo, &config)?;
+    if !config.is_active() && !behind {
         return Ok(None);
     }
     let Some(main) = repo.main_commit()? else {
         return Ok(None);
     };
+    if behind {
+        return Ok(Some(main));
+    }
     if config.receives() {
         let due = retry && crate::shared::delivery_due(repo, &config, &main)?;
         return Ok(due.then_some(main));
@@ -197,6 +203,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
             return Ok(());
         };
         let config = Config::load(repo)?;
+        crate::shared::follow(repo, &config)?;
         if config.receives() {
             return crate::shared::resume_delivery(repo, &config);
         }
@@ -298,6 +305,7 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
     // Reload config inside `worker.lock` so a run that waited behind another
     // worker never executes stale pre-lock config or prunes newly added blocks.
     let config = Config::load(repo)?;
+    crate::shared::follow(repo, &config)?;
     if let Some(notice) = skip_notice(&config, force_all) {
         return skipped_report(repo, notice);
     }

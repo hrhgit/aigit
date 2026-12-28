@@ -8,6 +8,7 @@ mod trials;
 mod undo;
 
 use aigit_plugin_kit::aigit::Point;
+use aigit_plugin_kit::settings::{self, Setting};
 use aigit_plugin_kit::{Error, Global};
 use clap::{Parser, Subcommand};
 use repo::Repo;
@@ -82,6 +83,8 @@ enum Action {
     Install,
     /// 撤掉实验状态登记
     Uninstall,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 查看实验状态
     Status,
 }
@@ -95,6 +98,11 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<()> {
+    if let Some(Action::Settings) = cli.action {
+        let all = [Setting::enabled("line", false, "显示各目录线的实验状态")];
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let repo = Repo::open(&cli.global.start()?)?;
     match &cli.action {
         None => Ok(history::run(
@@ -127,6 +135,7 @@ fn run(cli: &Cli) -> Result<()> {
             );
             Ok(())
         }
+        Some(Action::Settings) => unreachable!("上面已经答完"),
         Some(Action::Status) => status::run(&repo, &cli.global),
     }
 }

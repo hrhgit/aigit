@@ -68,6 +68,24 @@ struct Step4Result {
     set_github_interval: bool,
 }
 
+/// 仓库统一管设置时，共享范围不能由一台机器在接入时改。返回仓库管没管。
+fn managed_scope(repo: &Repo, opts: &InstallOpts, now: &Config) -> Result<bool> {
+    let managed = aigit_plugin_kit::settings::managed(repo)?;
+    let sheets = opts.sheets().unwrap_or(now.versions);
+    let drafts = if opts.no_drafts || opts.drafts {
+        opts.drafts
+    } else {
+        now.drafts.is_some()
+    };
+    if managed && (sheets != now.versions || drafts != now.drafts.is_some()) {
+        return err(
+            "managed",
+            "共享哪些归整个仓库定，接入时不能单独改。用 aigit settings on|off aigit-multi.versions 或 aigit-multi.drafts，对所有机器生效",
+        );
+    }
+    Ok(managed)
+}
+
 fn step_err(step: u8, title: &str, e: Error) -> Error {
     Error::new(e.code, format!("步骤 {step}（{title}）失败：{}", e.message))
 }
@@ -77,6 +95,7 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     // 第 1 步：最先读配置（读不出来立即停，什么都没写），再核对 git、中心与程序路径。
     let (existing_cfg, already_installed) =
         Config::load_with_installed(repo).map_err(|e| step_err(1, "核对本机", e))?;
+    let managed = managed_scope(repo, opts, &existing_cfg)?;
     let mut center = CenterConn::new(&repo.common_dir);
     let main_info = step1_check_local(repo, &mut center, opts.dry_run)?;
 
@@ -141,7 +160,7 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     let round_lock = acquire_round_lock(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
 
     // 第 4 步：写配置与登记插件，重读生效配置（全局 versions=false 时照实反映）。
-    let step4 = step4_configure_and_register(repo, opts, will_set_github_interval)?;
+    let step4 = step4_configure_and_register(repo, opts, managed, will_set_github_interval)?;
 
     let notices = build_notices(
         step4.cfg.versions,
@@ -328,6 +347,7 @@ fn step2_check_remote(
 fn step4_configure_and_register(
     repo: &Repo,
     opts: &InstallOpts,
+    managed: bool,
     set_github_interval: bool,
 ) -> Result<Step4Result> {
     let mut changed = false;
@@ -340,7 +360,7 @@ fn step4_configure_and_register(
             .map_err(|e| step_err(4, "写配置与登记", e))?;
         changed = true;
     }
-    if let Some(enabled) = opts.sheets() {
+    if !managed && let Some(enabled) = opts.sheets() {
         let value = if enabled { "true" } else { "false" };
         if repo.config_local_all("aigit-multi.versions")? != [value] {
             repo.set_local_config("aigit-multi.versions", value)

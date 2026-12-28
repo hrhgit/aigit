@@ -136,7 +136,7 @@ aigit card install / uninstall / status
 
 ### 卡怎么过机器
 
-走现成的[事实同步](../multi/protocol.md)，需要多机启用现状单（`--drafts` 或 `--no-drafts`）。`install` 多登记两项，没装多机时它们不起作用：
+走现成的[事实同步](../multi/protocol.md)，需要多机启用现状单（`--drafts` 或 `--no-drafts`）。`install` 多登记两项，没装多机时它们不起作用。主干上有 `.aigit/config` 时由仓库定，`install` 不写它们，见[统一设置](settings.md)：
 
 | Git 配置 | 值 |
 |---|---|

@@ -1,9 +1,9 @@
 //! 读主干上的仓库设置，校验后算出本机该生效的那份 git 配置。
 
-use super::{MANIFEST, find, is_program_record};
+use super::{MANIFEST, MERGE_DEFAULT, find, is_program_record};
 use crate::{Error, Result, err, program};
 use aigit_plugin_kit::git::{ConfigOriginEntry, Git, drop_cleared};
-use aigit_plugin_kit::settings::{Kind, Scope, Setting, normalize_key};
+use aigit_plugin_kit::settings::{Kind, Scope, Setting, enabled_key, normalize_key};
 use aigit_plugin_kit::util::fnv1a64;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -68,7 +68,7 @@ pub fn read(git: &Git, blob: &str) -> Result<Values> {
 pub fn check(all: &[Setting], values: &Values) -> Result<()> {
     let mut wrong = Vec::new();
     for (key, values) in values {
-        if !key.starts_with("aigit.") && !key.starts_with("aigit-") {
+        if !key.starts_with("aigit.") && !key.starts_with("aigit-") && key != MERGE_DEFAULT {
             wrong.push(format!("{key} 和 aigit 无关"));
         } else if is_program_record(key) {
             wrong.push(format!("{key} 由程序写，不能放进仓库设置"));
@@ -155,7 +155,22 @@ fn effective(
     outside: &[ConfigOriginEntry],
 ) -> Vec<(String, String)> {
     let mut entries = Vec::new();
+    let last = |s: &Setting| values.get(&normalize_key(&s.key)).and_then(|v| v.last());
+    // 关掉的插件，写在别的程序那里的登记一起关掉。
+    let is_off = |plugin: &str| {
+        let switch = all.iter().find(|s| s.key == enabled_key(plugin));
+        let value = switch.and_then(|s| last(s).or(s.default.as_ref()).map(|v| (s, v)));
+        value.is_some_and(|(s, v)| s.is_on(v) == Some(false))
+    };
     for setting in all.iter().filter(|s| s.scope == Scope::Repo) {
+        let elsewhere = setting.read_by_others();
+        let closed = elsewhere && is_off(&setting.plugin);
+        let unset = match setting.kind {
+            Kind::Switch if closed => setting.raw("false"),
+            Kind::Switch => setting.raw(setting.default.as_deref().unwrap_or("false")),
+            _ if closed || !elsewhere => String::new(),
+            _ => setting.default.clone().unwrap_or_default(),
+        };
         let keys: BTreeSet<String> = if setting.grouped() {
             let used = values.keys().chain(outside.iter().map(|e| &e.key));
             used.filter(|k| setting.matches(k)).cloned().collect()
@@ -163,16 +178,18 @@ fn effective(
             [normalize_key(&setting.key)].into()
         };
         for key in keys {
-            let written = values.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let written = match closed {
+                true => &[],
+                false => values.get(&key).map(Vec::as_slice).unwrap_or_default(),
+            };
             let mut push = |value: &str| entries.push((key.clone(), value.to_string()));
             match (setting.kind, written.last()) {
                 (Kind::List, _) => {
                     push("");
                     written.iter().for_each(|v| push(v));
                 }
-                (_, Some(last)) => push(last),
-                (Kind::Switch, None) => push(setting.default.as_deref().unwrap_or("false")),
-                (_, None) => push(""),
+                (_, Some(last)) => push(&setting.raw(last)),
+                (_, None) => push(&unset),
             }
         }
     }
@@ -247,6 +264,38 @@ mod tests {
         assert!(render(&entries).contains("[aigit-x \"block.One\"]\n\tcmd = \"run \\\"it\\\"\""));
     }
 
+    /// 共享开关写在多机那边，插件自己的节里没有它。
+    #[test]
+    fn settings_read_by_others_carry_defaults_and_close_with_their_plugin() {
+        let mut all = vec![
+            Setting::enabled("card", true, ""),
+            Setting::new(Scope::Repo, Kind::Switch, "aigit-multi.fact.card", "", "")
+                .default("true")
+                .written("v1:both", "off"),
+            Setting::new(
+                Scope::Repo,
+                Kind::Number,
+                "aigit-multi.factRefresh.card",
+                "",
+                "",
+            )
+            .default("60"),
+            Setting::new(Scope::Repo, Kind::Number, "aigit-card.days", "", "").default("7"),
+        ];
+        all.iter_mut().for_each(|s| s.plugin = "card".into());
+        let got = |values: Values| {
+            let entries = effective(&all, &values, &[]);
+            entries.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+        };
+        assert_eq!(got(Values::new()), ["true", "v1:both", "60", ""]);
+        let one = |key: &str| Values::from([(key.to_string(), vec!["false".to_string()])]);
+        assert_eq!(got(one("aigit-multi.fact.card")), ["true", "off", "60", ""]);
+        assert_eq!(
+            got(one("aigit-setup.card.enabled")),
+            ["false", "off", "", ""]
+        );
+    }
+
     #[test]
     fn a_bad_file_is_refused_with_every_reason() {
         let all = super::super::builtin();
@@ -267,5 +316,6 @@ mod tests {
             assert!(said.contains(key), "{key}: {said}");
         }
         check(&all, &Values::from([one("aigit-notinstalled.x", "1")])).unwrap();
+        check(&all, &Values::from([one("merge.default", "true")])).unwrap();
     }
 }

@@ -69,13 +69,13 @@ pub(crate) fn add_steps_to_summary(steps: &[StepRecord], summary: &mut HostSumma
 /// 中心与版本照常报出供参考，`ok` 只看这一家。
 pub fn run_check_single(start: &Path, id: &str, global: bool) -> Result<CheckReport> {
     let ctx = RepoContext::inspect(start)?;
-    let Some(git) = &ctx.git else {
+    if ctx.git.is_none() {
         return crate::err(
             "not_a_repo",
             format!("{} 不在 git 仓库里，没有额外宿主可检查", start.display()),
         );
     };
-    let saved = SavedConfig::load_at(Some(git), Some(&ctx.start))?;
+    let saved = SavedConfig::load_repo(&ctx, None)?;
     let resolved = config::resolve_at(
         &saved,
         None,

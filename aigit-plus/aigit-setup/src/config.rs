@@ -1,5 +1,7 @@
 //! 角色、插件集合与 `aigit-setup.*` git 配置的读写和解析。
 
+use crate::repo::RepoContext;
+use crate::settings::plugins::{self, RepoPlugins};
 use crate::{Result, err};
 use aigit_plugin_kit::git::Git;
 use clap::ValueEnum;
@@ -201,9 +203,22 @@ pub struct SavedConfig {
     pub only: Option<Vec<Plugin>>,
     pub skip: Option<Vec<Plugin>>,
     pub managed: Vec<Plugin>,
+    /// 主干上有仓库设置时，装哪些插件听它的。
+    pub repo: Option<RepoPlugins>,
 }
 
 impl SavedConfig {
+    /// 同 [`Self::load_at`]，再读主干上的插件清单。中心还没建时按将要用的分支看。
+    pub fn load_repo(ctx: &RepoContext, main_branch: Option<&str>) -> Result<Self> {
+        let mut saved = Self::load_at(ctx.git.as_ref(), Some(&ctx.start))?;
+        if let Some(git) = &ctx.git
+            && let Some(revision) = crate::repo::settings_revision(ctx, main_branch)?
+        {
+            saved.repo = plugins::read(git, &ctx.start, &revision)?;
+        }
+        Ok(saved)
+    }
+
     /// 只读加载 `aigit-setup.*`；如果不在仓库里则返空默认值。
     pub fn load(git: Option<&Git>) -> Result<Self> {
         Self::load_at(git, None)
@@ -221,15 +236,34 @@ impl SavedConfig {
         };
         let only = parse_saved_plugins(git.config(KEY_ONLY)?, KEY_ONLY, &available)?;
         let skip = parse_saved_plugins(git.config(KEY_SKIP)?, KEY_SKIP, &available)?;
-        let managed = parse_saved_plugins(git.config(KEY_PLUGINS)?, KEY_PLUGINS, &available)?
-            .unwrap_or_default();
+        let mut managed = Vec::new();
+        // 装过的记录：程序后来拿掉了也留着，好撤它的登记。
+        for name in git.config(KEY_PLUGINS)?.iter().flat_map(|v| v.split(',')) {
+            let name = name.trim();
+            if !name.is_empty() {
+                managed.push(plugin_named(name, &available));
+            }
+        }
         Ok(Self {
             role,
             only,
             skip,
             managed,
+            repo: None,
         })
     }
+}
+
+/// 按名字取插件，这台机器上没有的也认。
+pub(crate) fn known_plugin(name: &str, start: Option<&Path>) -> Result<Plugin> {
+    Ok(plugin_named(name, &available_plugins_at(start)?))
+}
+
+fn plugin_named(name: &str, available: &[Plugin]) -> Plugin {
+    let found = available.iter().find(|p| p.as_str() == name);
+    found
+        .copied()
+        .unwrap_or_else(|| Plugin::dynamic(name, false))
 }
 
 pub(crate) fn available_plugins_at(start: Option<&Path>) -> Result<Vec<Plugin>> {
@@ -294,6 +328,8 @@ pub struct ResolvedConfig {
     pub plugins: Vec<Plugin>,
     /// 之前由 `aigit-setup` 管着、这次不再装的插件（重跑改配置时要卸掉）。
     pub stale_plugins: Vec<Plugin>,
+    /// 仓库要装、这台机器上没有程序的。
+    pub missing: Vec<String>,
     /// 本仓库的 `aigit-setup.*` 是否需要写入或更新。
     pub config_changed: bool,
 }
@@ -338,6 +374,15 @@ pub fn resolve_at(
             "disabled",
             format!("--role {}：{LEGACY_MULTI_DISABLED_MSG}", role.as_str()),
         );
+    }
+    if let Some(repo) = &saved.repo {
+        if filters.only.is_some() || filters.skip.is_some() {
+            return err(
+                "managed",
+                "装哪些插件归整个仓库定。开关一个插件：aigit settings on|off <插件>，对所有机器生效",
+            );
+        }
+        return Ok(follow_repo(saved, role, repo));
     }
     let role_switched = cli_role.is_some() && saved.role.is_some_and(|prev| prev != role);
 
@@ -386,8 +431,37 @@ pub fn resolve_at(
         skip,
         plugins,
         stale_plugins,
+        missing: Vec::new(),
         config_changed,
     })
+}
+
+/// 仓库定的照仓库，只影响本机的插件保持原样。
+fn follow_repo(saved: &SavedConfig, role: Role, repo: &RepoPlugins) -> ResolvedConfig {
+    let governed = |p: &Plugin| repo.governed.iter().any(|name| name == p.as_str());
+    let mut plugins = repo.wanted.clone();
+    plugins.extend(saved.managed.iter().filter(|p| !governed(p)));
+    let mut stale = repo.extra.clone();
+    for plugin in &saved.managed {
+        // 程序没了的不算关掉，装回来还要用。
+        let missing = repo.missing.iter().any(|name| name == plugin.as_str());
+        if !plugins.contains(plugin) && !stale.contains(plugin) && !missing {
+            stale.push(*plugin);
+        }
+    }
+    let config_changed = saved.role != Some(role)
+        || saved.only.is_some()
+        || saved.skip.is_some()
+        || saved.managed != plugins;
+    ResolvedConfig {
+        role,
+        only: None,
+        skip: None,
+        plugins,
+        stale_plugins: stale,
+        missing: repo.missing.clone(),
+        config_changed,
+    }
 }
 
 fn parse_cli_plugins(raw: &[String], available: &[Plugin]) -> Result<Option<Vec<Plugin>>> {
@@ -472,158 +546,5 @@ fn unset_local(git: &Git, key: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn role_defaults_match_design() {
-        assert_eq!(
-            Role::Local.default_plugins(),
-            vec![
-                Plugin::Agent,
-                Plugin::Crosscheck,
-                Plugin::Bigfile,
-                Plugin::Card,
-                Plugin::Mergedriver,
-                Plugin::Test,
-            ]
-        );
-    }
-
-    #[test]
-    fn resolve_preserves_saved_and_updates_filters() {
-        let saved = SavedConfig {
-            role: Some(Role::Local),
-            only: None,
-            skip: Some(vec![Plugin::Bigfile]),
-            managed: vec![
-                Plugin::Agent,
-                Plugin::Crosscheck,
-                Plugin::Card,
-                Plugin::Mergedriver,
-                Plugin::Test,
-            ],
-        };
-        let rerun = resolve(&saved, None, FilterArgs::default()).unwrap();
-        assert_eq!(rerun.role, Role::Local);
-        assert_eq!(rerun.skip, Some(vec![Plugin::Bigfile]));
-        assert!(!rerun.plugins.contains(&Plugin::Bigfile));
-        assert!(!rerun.config_changed);
-
-        let restored = resolve(
-            &saved,
-            None,
-            FilterArgs {
-                no_skip: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(restored.skip, None);
-        assert!(restored.plugins.contains(&Plugin::Bigfile));
-        assert!(restored.config_changed);
-
-        let only_args = ["agent".into(), "web".into()];
-        let narrowed = resolve(
-            &saved,
-            None,
-            FilterArgs {
-                only: Some(&only_args),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(narrowed.role, Role::Local);
-        assert_eq!(narrowed.skip, None);
-        assert_eq!(narrowed.plugins, vec![Plugin::Agent, Plugin::Web]);
-        assert!(narrowed.stale_plugins.contains(&Plugin::Test));
-        assert!(narrowed.config_changed);
-
-        let saved_only = SavedConfig {
-            role: Some(Role::Local),
-            only: Some(vec![Plugin::Agent]),
-            skip: None,
-            managed: vec![Plugin::Agent],
-        };
-        let cleared_only = resolve(
-            &saved_only,
-            None,
-            FilterArgs {
-                no_only: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(cleared_only.only, None);
-        assert_eq!(cleared_only.plugins, Role::Local.default_plugins());
-        assert!(cleared_only.config_changed);
-    }
-
-    #[test]
-    fn rejects_disabled_roles_upstream_and_unknown_plugin() {
-        let saved = SavedConfig::default();
-        for role in [Role::Client, Role::Server] {
-            let err_role = resolve(&saved, Some(role), FilterArgs::default()).unwrap_err();
-            assert_eq!(err_role.code, "disabled");
-            assert!(err_role.message.contains("--remote"));
-
-            let saved_role = SavedConfig {
-                role: Some(role),
-                ..Default::default()
-            };
-            let err_saved = resolve(&saved_role, None, FilterArgs::default()).unwrap_err();
-            assert_eq!(err_saved.code, "disabled");
-            assert!(err_saved.message.contains("--remote"));
-        }
-
-        let up = ["upstream".into()];
-        let err_only = resolve(
-            &saved,
-            None,
-            FilterArgs {
-                only: Some(&up),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err_only.code, "disabled");
-        assert!(err_only.message.contains("--remote"));
-
-        let err_skip = resolve(
-            &saved,
-            None,
-            FilterArgs {
-                skip: Some(&up),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err_skip.code, "disabled");
-        assert!(err_skip.message.contains("--remote"));
-
-        let multi = ["multi".into()];
-        let err_multi = resolve(
-            &saved,
-            None,
-            FilterArgs {
-                only: Some(&multi),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err_multi.code, "usage");
-        assert!(err_multi.message.contains("--remote"));
-
-        let bogus = ["bogus".into()];
-        let err_unknown = resolve(
-            &saved,
-            None,
-            FilterArgs {
-                only: Some(&bogus),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err_unknown.code, "usage");
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

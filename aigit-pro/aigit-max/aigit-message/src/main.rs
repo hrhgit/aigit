@@ -7,6 +7,7 @@ mod target;
 mod turns;
 
 use aigit_max_kit::{MessageState, split_address, valid_agent_type};
+use aigit_plugin_kit::settings::{self, Kind, Scope, Setting, shared, shared_refresh};
 use aigit_plugin_kit::{Global, Result, err, git::Git};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -70,6 +71,8 @@ enum Command {
     },
     /// 查看已保存在本机的各机器请求概况。
     Turns,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     #[command(hide = true)]
     MultiFacts,
 }
@@ -83,6 +86,21 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<()> {
+    if matches!(cli.command, Command::Settings) {
+        let all = [
+            shared("message", false, "跨机器消息"),
+            shared_refresh("message", REFRESH_SECONDS, "隔多少秒整理一次会话名单"),
+            Setting::new(
+                Scope::Machine,
+                Kind::Text,
+                "aigit-message.defaultAgent",
+                "消息",
+                "发来的消息没写收件 agent 时用哪家，如 codex",
+            ),
+        ];
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let start = cli.global.start()?;
     if matches!(cli.command, Command::MultiFacts) {
         let request = serde_json::from_reader(std::io::stdin().lock())?;
@@ -122,7 +140,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             search.as_deref(),
         ),
         Command::Turns => turns::command(&cli.global, &git, &start),
-        Command::MultiFacts => unreachable!(),
+        Command::MultiFacts | Command::Settings => unreachable!(),
     }
 }
 
@@ -143,8 +161,11 @@ fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
     let current = git.config(FACT_KEY)?;
     let fact_changed = current.as_deref().unwrap_or("off") != wanted;
     let interval = if remove { "0" } else { REFRESH_SECONDS };
-    let refresh_changed = git.config(REFRESH_KEY)?.as_deref().unwrap_or("0") != interval;
-    if fact_changed && !dry_run {
+    let managed = settings::managed(git)?;
+    // 仓库统一管设置时，间隔跟着仓库里的开关走。
+    let refresh_changed =
+        !managed && git.config(REFRESH_KEY)?.as_deref().unwrap_or("0") != interval;
+    if fact_changed && !dry_run && !settings::turn(git, &cli.global.start()?, FACT_KEY, !remove)? {
         git.set_local_config(FACT_KEY, wanted)?;
     }
     if !remove && !dry_run {

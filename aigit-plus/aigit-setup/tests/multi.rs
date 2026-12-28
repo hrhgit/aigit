@@ -19,16 +19,16 @@ fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
 }
 
 /// 守卫：无论断言成败，退出测试时都先 `aigit multi uninstall` 并确认不留任何 `aigit-multi` 常驻进程或锁。
-struct MultiGuard<'a> {
+pub struct MultiGuard<'a> {
     envs: Vec<(&'a Env, PathBuf)>,
 }
 
 impl<'a> MultiGuard<'a> {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { envs: Vec::new() }
     }
 
-    fn track(&mut self, env: &'a Env, repo_dir: PathBuf) {
+    pub fn track(&mut self, env: &'a Env, repo_dir: PathBuf) {
         self.envs.push((env, repo_dir));
     }
 
@@ -76,7 +76,7 @@ impl Drop for MultiGuard<'_> {
     }
 }
 
-fn init_bare_remote(env: &Env, name: &str) -> PathBuf {
+pub fn init_bare_remote(env: &Env, name: &str) -> PathBuf {
     let bare = env.repo.root.join(name);
     fs::create_dir_all(&bare).unwrap();
     env.repo

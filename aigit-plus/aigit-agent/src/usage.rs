@@ -19,6 +19,7 @@ fn program_help() -> String {
   install     登记到 {keys}
   uninstall   从 {keys} 撤掉登记
   status      查看各目录没送的话、警报、读过和改过的路径
+  settings    列出可以设置的项（供 aigit settings 调用）
   steer       给指定会话正在进行的这一轮插话
   queue       给指定会话排一条下一轮处理的消息
   note        给工作目录里的 agent 挂话、确认前提或撤回（也可用 tell）

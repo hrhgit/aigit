@@ -10,6 +10,7 @@
 use crate::git::Repo;
 use crate::{NAME, PLUGIN_NAME, REGISTER_POINTS, Result, err};
 use aigit_plugin_kit::aigit::{Point, RegistrationItem, RegistrationReport, RegistrationSpec};
+use aigit_plugin_kit::settings::{self, Kind, Scope, Setting};
 
 /// 默认合并驱动的那一项配置。
 pub const DEFAULT_KEY: &str = "merge.default";
@@ -22,6 +23,17 @@ pub const DRIVER_KEY: &str = "merge.aigit-mergedriver.driver";
 
 /// `install` 写入、`uninstall` 撤掉的全部 git 配置键（安装、卸载与 `--help` 共用）。
 pub const REGISTER_KEYS: &[&str] = &[NAME_KEY, DRIVER_KEY, DEFAULT_KEY];
+
+/// 归仓库的两项：装不装，和属性里没写 `merge` 的文件用不用它。后一项关着时是 git 平常的合并。
+pub fn settings() -> Vec<Setting> {
+    let title = "属性里没写 merge 的文件都用它";
+    vec![
+        Setting::enabled(PLUGIN_NAME, true, "两边在同一处各插几行时两边都留"),
+        Setting::new(Scope::Repo, Kind::Switch, DEFAULT_KEY, "合并", title)
+            .default("true")
+            .written(NAME, "text"),
+    ]
+}
 
 /// 驱动名字的那一项配置。
 pub fn name_key() -> String {
@@ -71,9 +83,14 @@ const REGISTRATION_ITEMS: &[RegistrationItem<'static>] = &[
 
 /// 按统一规则核对 `mergedriver` 的全部登记（插件点、驱动命令、默认驱动或属性文件）。
 pub fn registration(repo: &Repo) -> Result<RegistrationReport> {
+    // 默认用不用它由仓库定时，关着也算装好了。
+    let items = match settings::managed(repo)? {
+        true => &REGISTRATION_ITEMS[..2],
+        false => REGISTRATION_ITEMS,
+    };
     repo.check_registration(&RegistrationSpec {
         plugin: PLUGIN_NAME,
-        items: REGISTRATION_ITEMS,
+        items,
         fix: "aigit mergedriver install",
     })
 }
@@ -106,6 +123,7 @@ pub fn installed(repo: &Repo) -> Result<bool> {
 /// `no_default == true` 时只写驱动定义，不动 `merge.default`（用于 `.gitattributes` 局部启用）。
 /// 返回改没改配置。
 pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
+    let no_default = no_default || settings::managed(repo)?;
     let default = if no_default {
         None
     } else {

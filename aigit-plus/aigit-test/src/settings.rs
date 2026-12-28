@@ -1,5 +1,5 @@
 //! 可以设置的项，供 `aigit settings` 列出，默认值和 [`crate::config::Config`] 一致。
-//! `runner`、`environment` 要和各机收发测试结论的登记一起换，仍由 `aigit test install` 管。
+//! 换了 `runner`，各机收发测试结论的登记由 [`crate::shared::follow`] 跟着换。
 
 use aigit_plugin_kit::settings::{Kind, Scope, Setting};
 
@@ -10,6 +10,17 @@ pub fn all() -> Vec<Setting> {
     let repo = |kind, key, title| of(Scope::Repo, kind, key, title);
     let machine = |kind, key, title| of(Scope::Machine, kind, key, title);
     vec![
+        Setting::enabled("test", true, "落地后在主干上跑测试，坏了找出是哪次落地"),
+        repo(
+            Kind::Machine,
+            "runner",
+            "由哪台机器跑主干测试，没设就各测各的",
+        ),
+        repo(
+            Kind::Text,
+            "environment",
+            "共用的测试结论是在什么环境里得出的",
+        ),
         repo(Kind::Text, "cmd", "测试整个仓库的命令"),
         repo(Kind::Text, "fastCmd", "快速检查的命令"),
         repo(Kind::Choice, "mode", "落地后测哪些")

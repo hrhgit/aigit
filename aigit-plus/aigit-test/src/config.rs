@@ -170,6 +170,7 @@ impl Config {
             read_set_refresh_days: DEFAULT_READ_SET_REFRESH_DAYS,
             read_set_refresh_runs: DEFAULT_READ_SET_REFRESH_RUNS,
         };
+        let mut environment = None;
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_reports: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_merges: BTreeMap<String, String> = BTreeMap::new();
@@ -200,7 +201,7 @@ impl Config {
                 }
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
                 "aigit-test.runner" => config.runner = crate::shared::parse_runner(val)?,
-                "aigit-test.environment" if !val.is_empty() => config.environment = val.to_string(),
+                "aigit-test.environment" if !val.is_empty() => environment = Some(val.to_string()),
                 "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
                 "aigit-test.report" if !val.is_empty() => config.report.push(val.to_string()),
                 "aigit-test.global" if !val.is_empty() => config.globals.push(val.to_string()),
@@ -241,6 +242,19 @@ impl Config {
                 }
                 _ => {}
             }
+        }
+        if let Some(runner) = config.runner.take() {
+            let me = crate::shared::own_machine(repo)?;
+            // 没写环境时用运行机的机器号，各机算出来的都一样。
+            let (runner, id) = match runner == "self" || runner == me {
+                true => ("self".into(), me),
+                false => (runner.clone(), runner),
+            };
+            config.runner = Some(runner);
+            config.environment = id;
+        }
+        if let Some(environment) = environment {
+            config.environment = environment;
         }
         attach_block_lists(&mut config.blocks, block_paths, "paths")?;
         attach_block_lists(&mut config.blocks, block_reports, "report")?;

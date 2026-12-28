@@ -140,6 +140,14 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
                 )
             }))
         }
+        "settings" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let all = config::settings();
+            let value = aigit_plugin_kit::settings::answer(&all);
+            Some(finish(&value, json, |_| {
+                aigit_plugin_kit::settings::text(&all)
+            }))
+        }
         "status" => {
             let json = leading_json || has_status_json(rest);
             let value = status::status(&cwd, rest);

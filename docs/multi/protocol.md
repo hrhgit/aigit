@@ -10,6 +10,8 @@
 | `aigit-multi.fact.<名字>` | `v1:publish`、`v1:receive` 或 `v1:both` | 发方写本机引用，收方处理 `receive`。多家可并存 |
 | `aigit-multi.check` | `v1:<名字>` 或 `off`，默认关闭 | `check`，一家汇总本机要求的全部检查 |
 
+这三项由仓库统一定，本机的登记只有 `aigit-multi.fact.test` 和 `aigit-multi.fact.settings`，见[统一设置](../plus/settings.md)。`fact.<名字>` 写 `off` 等于没登记。
+
 名字由小写字母、数字和连字符组成，首字符为字母或数字。按本机插件定位规则和安装目录找 `aigit-<名字>`。程序在仓库的公共 Git 目录里运行，命令为 `aigit-<名字> multi-facts --json`。可通过 `AIGIT_EXE` 调用本机中心。
 
 每次调用从标准输入读一个 JSON 对象，标准输出写一个对象。成功须退出 0，回显 `protocol: 1` 和相同的 `op`。失败带 `ok: false`、`error` 和 `message`。未知协议、缺程序或答复不匹配会报错。`message`、`detail` 只给人看。

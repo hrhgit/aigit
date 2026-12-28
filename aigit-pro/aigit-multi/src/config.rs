@@ -1,8 +1,9 @@
 //! 配置：全部存在 git 配置里（`aigit-multi.*`），每项都有默认值；写错的值显式报 `config` 错。
 
 use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, short_id};
-use aigit_plugin_kit::git::parse_bool;
+use aigit_plugin_kit::git::{drop_cleared, parse_bool};
 use aigit_plugin_kit::platform;
+use aigit_plugin_kit::settings::{Kind, Scope, Setting};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -81,11 +82,83 @@ impl Default for Config {
 pub(crate) const NOT_INSTALLED_REMOTE_MSG: &str =
     "还没有配置远端（aigit-multi.remote）：先运行 aigit multi install <远端>";
 
+/// 空值表示同一个键前面写的都不算，仓库设置靠它盖过本机写的。
+/// 接哪个远端不归仓库定，写成空的照旧算写错，不当成没接多机。
+fn in_effect(pairs: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)> {
+    let is_remote = |(key, _): &(String, Option<String>)| key == "aigit-multi.remote";
+    let (mut kept, rest): (Vec<_>, Vec<_>) = pairs.into_iter().partition(is_remote);
+    kept.extend(drop_cleared(rest));
+    kept
+}
+
+/// 供 `aigit settings` 列出，默认值和 [`Config::default`] 一致。
+/// 接哪个远端由 `aigit multi install` 定，不当成设置。
+pub fn settings() -> Vec<Setting> {
+    let c = Config::default();
+    let machine = |key: &str, value: u64, title: &str| {
+        let key = format!("aigit-multi.{key}");
+        Setting::new(Scope::Machine, Kind::Number, &key, "多机同步", title)
+            .default(&value.to_string())
+    };
+    vec![
+        Setting::new(
+            Scope::Repo,
+            Kind::Switch,
+            "aigit-multi.versions",
+            "共享",
+            "主干以外的共享总开关，关掉就只同步主干",
+        )
+        .default("true"),
+        Setting::new(
+            Scope::Repo,
+            Kind::Text,
+            "aigit-multi.check",
+            "检查与自动化",
+            "推主干之前由哪个插件检查，写成 v1:<插件名>",
+        ),
+        Setting::new(
+            Scope::Machine,
+            Kind::Switch,
+            "aigit-multi.notify",
+            "多机同步",
+            "和远端保持连接，有变化马上知道",
+        )
+        .default("false"),
+        machine(
+            "pollInterval",
+            c.poll_interval,
+            "没有通知时隔几秒问一次远端",
+        ),
+        machine("pushInterval", c.push_interval, "两次推送至少隔几秒"),
+        machine(
+            "remoteTimeout",
+            c.remote_timeout,
+            "一条远端命令的超时秒数，0 是不限",
+        ),
+        machine(
+            "alarmAfter",
+            c.alarm_after,
+            "落地多久没进共有主干就报警，秒，0 是不报",
+        ),
+        machine("keepDays", c.keep_days, "进了共有主干的版本再留几天"),
+        machine(
+            "staleDays",
+            c.stale_days,
+            "一台机器几天没来算过期，0 是不标",
+        ),
+        machine(
+            "idleExit",
+            c.idle_exit,
+            "本机多久没事就退出同步程序，秒，0 是不退",
+        ),
+    ]
+}
+
 impl Config {
     /// 一次 `git config --get-regexp` 读完 `aigit-multi.*` 与 `aigit.machineName`。
     pub fn load(repo: &Repo) -> Result<Self> {
         let pairs = repo.config_regexp_opt(r"^(aigit-multi\.|aigit\.machinename$)")?;
-        Self::from_pairs(&pairs)
+        Self::from_pairs(&in_effect(pairs))
     }
 
     /// 一次 `git config --get-regexp` 同时读出配置与是否已登记到全部钩子点（给 `status` / `daemon` 用）。
@@ -95,7 +168,7 @@ impl Config {
         let mut multi_pairs = Vec::new();
         let mut on_event = false;
         let mut on_status = false;
-        for (k, v) in pairs {
+        for (k, v) in in_effect(pairs) {
             if k == "aigit.onevent" {
                 if v.as_deref().is_some_and(|s| s.trim() == NAME) {
                     on_event = true;
@@ -149,10 +222,11 @@ impl Config {
             return Ok(());
         }
         if let Some(name) = key.strip_prefix("aigit-multi.fact.") {
-            self.facts.insert(
-                name.to_string(),
-                crate::facts::Capability::parse(name, val)?,
-            );
+            crate::facts::validate_name(name)?;
+            if val != Some("off") {
+                let capability = crate::facts::Capability::parse(name, val)?;
+                self.facts.insert(name.to_string(), capability);
+            }
             return Ok(());
         }
         match key {
@@ -338,6 +412,22 @@ mod tests {
             Config::default().remote_timeout_duration(),
             Some(Duration::from_secs(DEFAULT_REMOTE_TIMEOUT))
         );
+    }
+
+    #[test]
+    fn switched_off_and_cleared_values_are_not_errors() {
+        let kept = drop_cleared(pairs(&[
+            ("aigit-multi.fact.card", Some("v1:both")),
+            ("aigit-multi.fact.board", Some("v1:both")),
+            ("aigit-multi.check", Some("v1:gate")),
+            ("aigit-multi.factrefresh.card", Some("60")),
+            ("aigit-multi.fact.card", Some("off")),
+            ("aigit-multi.check", Some("")),
+            ("aigit-multi.factrefresh.card", Some("")),
+        ]));
+        let cfg = Config::from_pairs(&kept).unwrap();
+        assert_eq!(cfg.facts.keys().collect::<Vec<_>>(), ["board"]);
+        assert!(cfg.check.is_none() && cfg.fact_refresh.is_empty());
     }
 
     #[test]

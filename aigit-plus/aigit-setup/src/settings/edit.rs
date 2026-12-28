@@ -2,11 +2,11 @@
 //! 后者直接在主干上做一版排队落地，不碰任何工作目录。
 
 use super::manifest::{self, Values};
-use super::{MANIFEST, adopt, declared, find};
+use super::{MANIFEST, MERGE_DEFAULT, adopt, declared, find, plugins};
 use crate::{Error, Result, err};
 use aigit_plugin_kit::git::{self, Git};
-use aigit_plugin_kit::settings::{Kind, Scope, Setting, normalize_key};
-use aigit_plugin_kit::{center, fsutil, hash, platform};
+use aigit_plugin_kit::settings::{Kind, Scope, Setting, enabled_key, is_machine, normalize_key};
+use aigit_plugin_kit::{aigit, center, fsutil, hash, platform};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,9 +14,21 @@ use std::path::{Path, PathBuf};
 const WAIT_SECS: u64 = 600;
 const ATTEMPTS: usize = 5;
 
+/// 可以改的全部设置。缺程序的插件也在，这样才能在这里替整个仓库关掉它。
+pub fn catalog(git: &Git, start: &Path) -> Result<Vec<Setting>> {
+    let mut all = declared(git, start)?;
+    let main = git.main_commit()?;
+    let sources = main.map(|main| manifest::sources(git, &main)).transpose()?;
+    let blob = sources.as_ref().and_then(|s| s.get(MANIFEST));
+    // 写坏的文件读不出来，改它正是为了修好。
+    let values = blob.and_then(|blob| manifest::read(git, blob).ok());
+    all.extend(plugins::undeclared(&all, &values.unwrap_or_default()));
+    Ok(all)
+}
+
 /// `values` 是空的表示去掉这一项，回到默认值。
 pub fn apply(git: &Git, start: &Path, key: &str, values: &[String]) -> Result<Value> {
-    let all = declared(git, start)?;
+    let all = catalog(git, start)?;
     let Some(setting) = find(&all, key) else {
         return err(
             "unknown_setting",
@@ -29,18 +41,25 @@ pub fn apply(git: &Git, start: &Path, key: &str, values: &[String]) -> Result<Va
     if values.len() > 1 && setting.kind != Kind::List {
         return err("usage", format!("{key} 只能写一个值"));
     }
+    let mut wanted = Vec::new();
     for value in values {
-        setting
-            .check(value)
-            .map_err(|why| Error::new("usage", why))?;
+        let value = match setting.kind {
+            Kind::Machine => machine(git, start, value)?,
+            _ => value.clone(),
+        };
+        let checked = setting.check(&value);
+        checked.map_err(|why| Error::new("usage", why))?;
+        wanted.push(setting.plain(&value));
     }
+    let values = &wanted[..];
     let key = if setting.grouped() { key } else { &setting.key };
     match setting.scope {
         Scope::Machine => {
             let before = git.config_local_all(key)?;
             let changed = before != values;
             if changed {
-                write(git, &["--local"], key, values)?;
+                let raw: Vec<_> = values.iter().map(|v| setting.raw(v)).collect();
+                write(git, &["--local"], key, &raw)?;
             }
             Ok(
                 json!({"ok": true, "key": key, "scope": "machine", "values": values,
@@ -51,17 +70,49 @@ pub fn apply(git: &Git, start: &Path, key: &str, values: &[String]) -> Result<Va
     }
 }
 
-/// 开关的简写：`crosscheck` 就是 `aigit-crosscheck` 仅有的那个开关。
+/// 机器名换成完整的机器号，`self` 是这一台。
+fn machine(git: &Git, start: &Path, name: &str) -> Result<String> {
+    if is_machine(name) {
+        return Ok(name.to_ascii_lowercase());
+    }
+    if name == "self" {
+        let said = center::request(&git.common_dir, &json!({"op": "main"}))?;
+        return Ok(said["machine"].as_str().unwrap_or_default().into());
+    }
+    let status = aigit::json(start, &["multi", "status", "--json"]);
+    let status = status.map(|(_, said)| said).unwrap_or_default();
+    let rows = status["machines"].as_array().cloned().unwrap_or_default();
+    let mut rows: Vec<_> = rows.iter().filter(|m| m["forgotten"] != true).collect();
+    let names: Vec<_> = rows.iter().filter_map(|m| m["name"].as_str()).collect();
+    let names = names.join("、");
+    rows.retain(|m| m["name"] == name);
+    match rows[..] {
+        [only] => Ok(only["machine"].as_str().unwrap_or_default().into()),
+        [] => err("usage", format!("找不到机器 {name}，现有：{names}")),
+        _ => err("usage", format!("不止一台机器叫 {name}，请写完整的机器号")),
+    }
+}
+
+/// 开关的简写：`crosscheck` 是装不装这个插件，不归仓库装卸的是它仅有的那个开关。
 pub fn switch_key(all: &[Setting], name: &str) -> Result<String> {
     if name.contains('.') {
         return Ok(name.into());
     }
-    let section = format!("aigit-{}.", name.trim_start_matches("aigit-"));
-    let mine = |s: &&Setting| s.kind == Kind::Switch && s.key.starts_with(&section);
+    let name = name.trim_start_matches("aigit-");
+    let whole = enabled_key(name);
+    if all.iter().any(|s| s.key == whole) {
+        return Ok(whole);
+    }
+    let mine = |s: &&Setting| s.kind == Kind::Switch && s.plugin == name;
     let keys: Vec<_> = all.iter().filter(mine).map(|s| s.key.as_str()).collect();
     match keys[..] {
         [only] => Ok(only.into()),
-        [] => err("unknown_setting", format!("{name} 没有可以开关的设置")),
+        [] => err(
+            "unknown_setting",
+            format!(
+                "{name} 没有可以开关的设置。只影响一台机器的插件用 aigit {name} install 或 uninstall"
+            ),
+        ),
         _ => err(
             "usage",
             format!("{name} 有几个开关，写全名字：{}", keys.join("、")),
@@ -99,7 +150,8 @@ fn land(git: &Git, start: &Path, all: &[Setting], key: &str, values: &[String]) 
             Some(blob) => manifest::read(git, blob)?,
             None => Values::new(),
         };
-        let current = now.get(&normal).cloned().unwrap_or_default();
+        let plain = |v: &String| find(all, key).map_or_else(|| v.clone(), |s| s.plain(v));
+        let current: Vec<_> = now.get(&normal).into_iter().flatten().map(plain).collect();
         if first_seen.get_or_insert_with(|| current.clone()) != &current {
             return Err(Error::new(
                 "changed",
@@ -107,10 +159,10 @@ fn land(git: &Git, start: &Path, all: &[Setting], key: &str, values: &[String]) 
             ));
         }
         if current == values {
-            adopt::refresh(git, start, false)?;
+            adopt::refresh(git, start)?;
             return Ok(
                 json!({"ok": true, "key": key, "scope": "repo", "values": values,
-                             "changed": false}),
+                             "changed": false, "here": here(git)}),
             );
         }
         // 第一次建仓库设置，本机已写的一起带上，免得一建就把正在用的检查和测试关掉。
@@ -133,10 +185,11 @@ fn land(git: &Git, start: &Path, all: &[Setting], key: &str, values: &[String]) 
         let entry = submit(git, &commit)?;
         match entry["state"].as_str().unwrap_or_default() {
             "landed" | "noop" => {
-                adopt::refresh(git, start, false)?;
+                adopt::refresh(git, start)?;
                 return Ok(
                     json!({"ok": true, "key": key, "scope": "repo", "values": values,
-                                 "changed": true, "entry": entry, "taken": taken}),
+                                 "changed": true, "entry": entry, "taken": taken,
+                                 "here": here(git)}),
                 );
             }
             // 同时有人改了挨着的内容：在新的主干上重做，同一项被改过就在上面停下。
@@ -161,6 +214,14 @@ fn land(git: &Git, start: &Path, all: &[Setting], key: &str, values: &[String]) 
     )
 }
 
+/// 改成了、这台机器上却没做齐的事，没有是 `None`。
+fn here(git: &Git) -> Option<String> {
+    let now = adopt::standing(git);
+    now.plugins
+        .map(|p| p.text)
+        .or_else(|| plugins::missing_text(&now.missing))
+}
+
 fn shown(values: &[String]) -> String {
     match values {
         [] => "默认值".into(),
@@ -168,15 +229,25 @@ fn shown(values: &[String]) -> String {
     }
 }
 
-/// 本机配置里写着、但归仓库的设置，不含正要改的 `except`。
+/// 本机配置里写着、但归仓库的设置，加上装着的插件，不含正要改的 `except`。
 fn local_repo_values(git: &Git, all: &[Setting], except: &str) -> Result<Values> {
-    let mut found = Values::new();
-    for (key, value) in git.config_local_regexp("^aigit[.-]")? {
-        let ours = find(all, &key).is_some_and(|s| s.scope == Scope::Repo);
-        if ours && key != except && !value.trim().is_empty() {
-            found.entry(key).or_default().push(value);
-        }
+    let mut found = plugins::used_here(git, all)?;
+    let pattern = format!("^(aigit[.-]|{MERGE_DEFAULT}$)");
+    for (key, value) in git.config_local_regexp(&pattern)? {
+        let Some(setting) = find(all, &key).filter(|s| s.scope == Scope::Repo) else {
+            continue;
+        };
+        let value = match setting.kind {
+            _ if value.trim().is_empty() => continue,
+            Kind::Machine if value == "self" => machine(git, &git.common_dir, "self")?,
+            // 本机写的不是这个开关认得的值，说明用的是别的东西，不能替它打开。
+            Kind::Switch if setting.is_on(&value).is_none() => "false".into(),
+            Kind::Machine if !is_machine(&value) => continue,
+            _ => setting.plain(&value),
+        };
+        found.entry(key).or_default().push(value);
     }
+    found.remove(except);
     Ok(found)
 }
 

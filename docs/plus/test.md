@@ -22,7 +22,7 @@
 
 ## 多机共用测试
 
-默认每台机器独立测。共用时，在运行机执行 `aigit test install --runner self --environment linux-ci`，在接收机执行 `aigit test install --runner <完整机器号> --environment linux-ci`。参与者都需交换现状单并使用相同的套件定义。只共享主干和测试时可以用 `aigit setup --remote origin --no-drafts`。
+默认每台机器独立测。共用时用 `aigit settings set aigit-test.runner <机器名>` 定一次，各机自动跟着换，见[统一设置](settings.md)。主干上没有 `.aigit/config` 的仓库，在运行机执行 `aigit test install --runner self --environment linux-ci`，在接收机执行 `aigit test install --runner <完整机器号> --environment linux-ci`。参与者都需交换现状单并使用相同的套件定义。只共享主干和测试时可以用 `aigit setup --remote origin --no-drafts`。
 
 运行机按下面的规则选块、二分和读 JUnit。接收机核对运行机、主干提交、定义指纹、环境与是否核实，单独在 `test/received/state.db` 结算，按本机目录投递或撤销提示。接收机的 `test run` 等待时返回 2，强制重测在运行机进行。`aigit test install --runner local` 切回独立测试。配置、失效和查状态见 [共用测试](../multi/facts.md)。
 

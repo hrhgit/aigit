@@ -4,6 +4,7 @@ mod theirs;
 mod theirs_receive;
 
 use aigit_multi_kit::{CenterConn, Repo, change_owner, landed::LandedQuery, manifest, refs};
+use aigit_plugin_kit::settings::{self, Kind, Scope, Setting};
 use aigit_plugin_kit::{Global, Result, err, now, short_id};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
@@ -35,6 +36,8 @@ enum Cmd {
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     #[command(hide = true)]
     MultiFacts,
 }
@@ -71,7 +74,19 @@ fn main() {
     }
 }
 
+const DRAFTS: &str = "aigit-multi.drafts";
+
 fn dispatch(cli: &Cli) -> Result<()> {
+    if matches!(cli.command, Cmd::Settings) {
+        let title = "还没落地的改动";
+        let all = [
+            Setting::new(Scope::Repo, Kind::Switch, DRAFTS, "共享", title)
+                .default("true")
+                .written("v1:versions", "off"),
+        ];
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let repo = Repo::discover(&cli.global.start()?, false)?;
     match cli.command {
         Cmd::MultiFacts => {
@@ -79,17 +94,18 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let reply = exchange(&repo, request)?;
             println!("{reply}");
         }
+        Cmd::Settings => unreachable!("上面已经答完"),
         Cmd::Install { dry_run } | Cmd::Uninstall { dry_run } => {
             let enable = matches!(cli.command, Cmd::Install { .. });
-            let key = "aigit-multi.drafts";
-            let current = repo.config(key)?;
+            let current = repo.config(DRAFTS)?;
             let wanted = if enable { "v1:versions" } else { "off" };
             if enable && !repo.config_bool("aigit-multi.versions", true)? {
                 return err("config", "当前仓库只共用主干，请先在专用远端启用现状单");
             }
             let changed = current.as_deref().unwrap_or("v1:versions") != wanted;
-            if changed && !dry_run {
-                repo.set_local_config(key, wanted)?;
+            if changed && !dry_run && !settings::turn(&repo, &cli.global.start()?, DRAFTS, enable)?
+            {
+                repo.set_local_config(DRAFTS, wanted)?;
             }
             let action = if enable { "启用" } else { "停用" };
             let when = if dry_run { "将" } else { "已" };

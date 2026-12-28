@@ -200,15 +200,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     environment,
                     ..
                 } => Some((runner.as_str(), environment.as_deref())),
-                Cmd::Uninstall => Some(("local", None)),
                 _ => None,
             };
-            let changed = sharing
-                .map(|(runner, environment)| {
-                    aigit_test::shared::configure(&repo, runner, environment)
-                })
-                .transpose()?
-                .unwrap_or(false);
+            let changed = match sharing {
+                Some((runner, environment)) => {
+                    aigit_test::shared::configure(&repo, runner, environment)?
+                }
+                None if install => aigit_test::shared::refresh(&repo)?,
+                None => aigit_test::shared::leave(&repo)?,
+            };
             let mut said =
                 repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
             if aigit_plugin_kit::daemon::register(&repo, aigit_test::NAME, install)? {
@@ -220,8 +220,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     said["changed"] = serde_json::json!(true);
                 }
             }
+            said["changed"] = serde_json::json!(changed || said["changed"] == true);
             if let Some((runner, _)) = sharing {
-                said["changed"] = serde_json::json!(changed || said["changed"] == true);
                 said["runner"] = serde_json::json!(runner);
             }
             let keys = format_point_keys(REGISTER_POINTS);

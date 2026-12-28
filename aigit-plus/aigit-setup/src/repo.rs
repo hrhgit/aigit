@@ -201,6 +201,19 @@ pub fn inspect_init_precheck(ctx: &RepoContext, main_branch: Option<&str>) -> In
     }
 }
 
+/// 该按哪个提交看仓库设置：有中心的看主干，还没建的看将要用的分支。
+pub fn settings_revision(ctx: &RepoContext, main_branch: Option<&str>) -> Result<Option<String>> {
+    let Some(git) = &ctx.git else {
+        return Ok(None);
+    };
+    if let Some(main) = git.main_commit()? {
+        return Ok(Some(main));
+    }
+    let branch = inspect_init_precheck(ctx, main_branch).target_branch;
+    let reference = branch.map_or_else(|| "HEAD".into(), |name| format!("refs/heads/{name}"));
+    git.commit(&reference)
+}
+
 /// 生成 `aigit init` 完成后的补充说明（新建了 git 仓库或补建了初始空提交时照实说清）。
 pub fn format_init_note(
     precheck: &InitPrecheck,

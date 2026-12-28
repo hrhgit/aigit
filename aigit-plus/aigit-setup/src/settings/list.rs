@@ -1,7 +1,8 @@
 //! `aigit settings`：列出全部设置，说清归谁、现在的值从哪来。
 
+use super::machines::{self, Machine};
 use super::manifest::{self, Values};
-use super::{MANIFEST, adopt, declared, find, include};
+use super::{MANIFEST, adopt, declared, find, include, plugins};
 use crate::Result;
 use aigit_plugin_kit::git::{self, ConfigOriginEntry, Git, drop_cleared};
 use aigit_plugin_kit::settings::{Kind, Scope, Setting, normalize_key};
@@ -18,6 +19,8 @@ pub struct Report {
     pub settings: Vec<Row>,
     /// 仓库设置里有、这台机器不认识的键。
     pub unknown: Vec<String>,
+    /// 各机采用到哪，没接多机时是空的。
+    pub machines: Vec<Machine>,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,7 +38,7 @@ pub struct Row {
 }
 
 pub fn collect(git: &Git, start: &Path) -> Result<Report> {
-    let all = declared(git, start)?;
+    let mut all = declared(git, start)?;
     let main = git.main_commit()?;
     let sources = main.map(|main| manifest::sources(git, &main)).transpose()?;
     let blob = sources.as_ref().and_then(|s| s.get(MANIFEST));
@@ -46,8 +49,10 @@ pub fn collect(git: &Git, start: &Path) -> Result<Report> {
         Some(blob) => manifest::read(git, blob)?,
         None => Values::new(),
     };
+    all.extend(plugins::undeclared(&all, &repo));
     let entries = git::config_list_with_origin_at(&git::discover_dirs(start, false)?)?;
     let managed = blob.is_some();
+    let machines = machines::collect(git, start, blob.map(String::as_str))?;
     let rows = rows(&all, &repo, &entries, managed);
     let unknown = repo.keys().filter(|key| find(&all, key).is_none());
     Ok(Report {
@@ -56,6 +61,7 @@ pub fn collect(git: &Git, start: &Path) -> Result<Report> {
         problem,
         unknown: unknown.cloned().collect(),
         settings: rows,
+        machines,
     })
 }
 
@@ -80,7 +86,11 @@ fn rows(all: &[Setting], repo: &Values, entries: &[ConfigOriginEntry], managed: 
             let normal = normalize_key(&key);
             let mut values = effective.get(&normal).cloned().unwrap_or_default();
             if setting.kind != Kind::List {
-                values = values.pop().into_iter().collect();
+                values = values
+                    .pop()
+                    .into_iter()
+                    .map(|v| setting.plain(&v))
+                    .collect();
             }
             let governed = managed && setting.scope == Scope::Repo;
             let written = |at: usize, e: &ConfigOriginEntry| {
@@ -119,7 +129,12 @@ pub fn render(report: &Report) -> String {
     ] {
         lines.push(head.to_string());
         let mut group = "";
-        for row in report.settings.iter().filter(|r| r.setting.scope == scope) {
+        let mine = report.settings.iter().filter(|r| r.setting.scope == scope);
+        let mut mine: Vec<_> = mine.collect();
+        // 几个插件的设置可以在同一组，归到这一组第一次出现的地方。
+        let groups: Vec<_> = mine.iter().map(|r| r.setting.group.clone()).collect();
+        mine.sort_by_key(|r| groups.iter().position(|g| *g == r.setting.group));
+        for row in mine {
             if row.setting.group != group {
                 group = &row.setting.group;
                 if scope == Scope::Repo || group != head {
@@ -141,13 +156,16 @@ pub fn render(report: &Report) -> String {
             "仓库里还有这台机器不认识的设置（插件没装或太旧）：{keys}"
         ));
     }
+    lines.extend(machines::render(&report.machines));
     lines.join("\n").trim_end().to_string()
 }
 
 impl Row {
     fn text(&self, managed: bool) -> String {
         let s = &self.setting;
-        let value = if self.values.is_empty() {
+        let by_default = managed && s.scope == Scope::Repo && self.repo.is_none();
+        let same = by_default && self.values.first() == s.default.as_ref();
+        let value = if same || self.values.is_empty() {
             match &s.default {
                 Some(default) => format!("{default}（默认）"),
                 None => "没设".into(),

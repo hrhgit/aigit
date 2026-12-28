@@ -11,6 +11,7 @@ use super::config_cache::{cache_slot_key, disk_cache_dir, read_disk_cache, write
 use super::delivery::premise::Wait;
 use super::place::Place;
 use aigit_plugin_kit::git::{self as kit_git, ConfigOriginEntry, RepoDirs};
+use aigit_plugin_kit::settings::{Kind, Scope, Setting};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -88,6 +89,57 @@ impl Default for Config {
             foreground_hold: 600,
         }
     }
+}
+
+/// 供 `aigit settings` 列出，默认值和 [`Config::default`] 一致。
+pub fn settings() -> Vec<Setting> {
+    let of = |scope, kind, key: &str, title: &str| {
+        Setting::new(scope, kind, &format!("aigit-agent.{key}"), "agent", title)
+    };
+    let c = Config::default();
+    let machine = |key, value: u64, title| {
+        of(Scope::Machine, Kind::Number, key, title).default(&value.to_string())
+    };
+    vec![
+        Setting::enabled("agent", true, "按时机记版本、送话、落地和叫醒"),
+        of(
+            Scope::Repo,
+            Kind::Switch,
+            "wake",
+            "有事要办时叫醒空闲的 agent",
+        )
+        .default("true"),
+        of(
+            Scope::Repo,
+            Kind::List,
+            "check",
+            "哪些命令也算检查，写命令的开头",
+        ),
+        machine(
+            "turnEndWait",
+            c.turn_end_wait.as_secs(),
+            "一轮结束时等落地多少秒",
+        ),
+        machine(
+            "idleSteps",
+            c.idle_steps.into(),
+            "连续几步没碰改过的文件就落地",
+        )
+        .min(1),
+        machine("alarmAfter", c.alarm_after, "话多久没送到算警报，秒"),
+        machine("confirmWait", c.wait.confirm, "等重新确认一句话多少秒"),
+        machine("checkWait", c.wait.check, "等重新核对一句话多少秒"),
+        machine(
+            "backgroundHold",
+            c.background_hold,
+            "后台命令在跑时最多等多少秒",
+        ),
+        machine(
+            "foregroundHold",
+            c.foreground_hold,
+            "前台命令在跑时最多等多少秒",
+        ),
+    ]
 }
 
 impl Config {
@@ -177,10 +229,12 @@ impl Config {
                 all_file_origins = false;
             }
             if entry.key.starts_with("aigit-agent.") {
-                pairs.push((entry.key.clone(), entry.value.clone()));
+                pairs.push((entry.key.clone(), Some(entry.value.clone())));
             }
         }
-        let config = Self::from_pairs(pairs)?;
+        // 空值表示同一个键前面写的都不算，仓库设置靠它盖过本机写的多条。
+        let kept = kit_git::drop_cleared(pairs).into_iter();
+        let config = Self::from_pairs(kept.filter_map(|(k, v)| Some((k, v?))).collect())?;
         Ok((config, all_file_origins))
     }
 

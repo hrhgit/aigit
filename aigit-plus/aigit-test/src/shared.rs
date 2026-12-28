@@ -2,6 +2,7 @@
 //! 定位自己的目录、组织提示和 notes，收到的结论永不参加本机的选块、缓存和二分。
 mod detail;
 mod gone;
+mod source;
 use crate::config::Config;
 use crate::deliver;
 use crate::engine::{RunOpts, RunReport, UnitSummary};
@@ -15,127 +16,14 @@ pub(crate) use detail::Snapshot;
 pub(crate) use gone::Received;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use source::discard_received;
+pub(crate) use source::{behind, follow, own_machine, parse_runner};
+pub use source::{configure, leave, refresh};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const RUNNER: &str = "aigit-test.runner";
-const ENVIRONMENT: &str = "aigit-test.environment";
-const POINT: &str = "aigit-multi.fact.test";
 const REF: &str = "refs/aigit/facts/test";
 pub(crate) const PENDING_FACT: &str = "pending_fact";
-
-pub(crate) fn parse_runner(value: &str) -> Result<Option<String>> {
-    match value {
-        "local" => Ok(None),
-        "self" => Ok(Some(value.into())),
-        id if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Ok(Some(id.to_ascii_lowercase()))
-        }
-        _ => err(
-            "config",
-            "aigit-test.runner 需要 self、local 或运行机的完整 32 位机器号",
-        ),
-    }
-}
-
-pub fn configure(repo: &Repo, runner: &str, environment: Option<&str>) -> Result<bool> {
-    let selected = parse_runner(runner)?;
-    if environment.is_some_and(|env| env.trim().is_empty() || selected.is_none()) {
-        return err("config", "--environment 需要非空标签，且只用于共享主干测试");
-    }
-    if selected.is_some() && !repo.config_bool("aigit-multi.versions", true)? {
-        return err(
-            "config",
-            "本仓库只共用主干。共享测试需要能收发现状单，请先核对 aigit multi status",
-        );
-    }
-    // 沿用前台结算锁。切换时先撤掉上一来源送出的话，避免旧轮次在切换后又投递。
-    let _lock = WorkerLock::acquire_blocking(&repo.state_dir)?;
-    let old = repo.config_local(RUNNER)?;
-    let changed_source =
-        old != selected || repo.config_local(ENVIRONMENT)?.as_deref() != environment;
-    let was_receiver = old.as_deref().is_some_and(|s| s != "self" && s != "local");
-    let receiving = selected.as_deref().is_some_and(|s| s != "self");
-    if changed_source && was_receiver {
-        let dir = repo.state_dir.join("received");
-        if dir.join("state.db").is_file() {
-            discard_received(repo, &StateDb::open(&dir)?)?;
-        }
-    } else if receiving
-        && !was_receiver
-        && let Some(db) = StateDb::open_if_exists(&repo.state_dir)?
-    {
-        clear_notifications(repo, &db)?;
-    }
-    let mut changed = false;
-    let capability = selected.as_deref().map(|id| {
-        if id == "self" {
-            "v1:publish"
-        } else {
-            "v1:receive"
-        }
-    });
-    let environment = selected.as_ref().and(environment);
-    for (key, wanted) in [
-        (RUNNER, selected.as_deref()),
-        (ENVIRONMENT, environment),
-        (POINT, capability),
-    ] {
-        if repo.config_local(key)?.as_deref() == wanted {
-            continue;
-        }
-        if let Some(value) = wanted {
-            repo.set_local_config(key, value)?;
-        } else {
-            repo.unset_local_config(key)?;
-        }
-        changed = true;
-    }
-    if changed_source && let Some(db) = StateDb::open_if_exists(&repo.state_dir)? {
-        db.conn()
-            .execute("DELETE FROM meta WHERE key=?1", [PENDING_FACT])?;
-    }
-    if (changed_source || runner != "self") && repo.read_ref(REF)?.is_some() {
-        repo.delete_ref(REF)?;
-        changed = true;
-    }
-    Ok(changed)
-}
-
-fn clear_notifications(repo: &Repo, db: &StateDb) -> Result<()> {
-    let mut keys = BTreeSet::new();
-    for b in db.list_blocks()? {
-        if let Some(target) = deliver::target(&b) {
-            keys.insert(target);
-        }
-    }
-    for alarm in db.list_gone_alarms(0)? {
-        if let Some(dir) = alarm.told_dir {
-            keys.insert((dir, notify::gone_key(&alarm.display_name)));
-        }
-    }
-    for pending in deliver::list_pending_tells(db)? {
-        keys.insert((pending.target_dir, pending.tell_key));
-    }
-    for (dir, key) in keys {
-        notify::clear_key(repo, &dir, &key);
-    }
-    Ok(())
-}
-
-/// 仅在接收库上撤下旧快照。下次接入即使还是同一提交，也由最新的归属机单子重新结算。
-fn discard_received(repo: &Repo, db: &StateDb) -> Result<()> {
-    clear_notifications(repo, db)?;
-    let tx = db.immediate_tx()?;
-    tx.execute_batch(
-        "DELETE FROM block_state;
-         DELETE FROM gone_alarms;
-         DELETE FROM pending_tells;
-         DELETE FROM meta WHERE key <> 'format' AND key NOT LIKE 'history/%' AND key NOT LIKE 'sequence/%';",
-    )?;
-    tx.commit()?;
-    Ok(())
-}
 
 /// 测试事实中的命令只用于查阅，日志另取。
 #[derive(Serialize, Deserialize)]
@@ -347,6 +235,7 @@ pub fn receive(repo: &Repo, request: Value) -> Result<Value> {
         return err("busy", "测试正在结算，下一轮同步再收");
     };
     let config = Config::load(repo)?;
+    follow(repo, &config)?;
     let result = apply(repo, &config, &request)?;
     Ok(json!({"ok":true,"protocol":1,"op":"receive","result":result}))
 }

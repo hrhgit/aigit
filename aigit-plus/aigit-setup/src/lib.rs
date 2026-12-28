@@ -11,6 +11,7 @@ mod exclude_protect;
 pub mod ext_hosts;
 pub mod ext_hosts_steps;
 mod ext_targets;
+mod follow;
 pub mod generated;
 pub mod hosts;
 pub mod installed;

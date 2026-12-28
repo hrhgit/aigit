@@ -52,6 +52,7 @@ impl ChangeKeys {
 pub fn settings() -> Vec<Setting> {
     let of = |kind, key, title| Setting::new(Scope::Repo, kind, key, "交叉检查", title);
     vec![
+        Setting::enabled("crosscheck", true, "提前发现不碰同一个文件的冲突"),
         of(Kind::Switch, "aigit-crosscheck.tell", "会撞时提醒 agent").default("true"),
         of(
             Kind::List,
