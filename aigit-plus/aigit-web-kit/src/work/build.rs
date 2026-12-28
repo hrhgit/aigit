@@ -15,7 +15,7 @@ struct Lane {
     title: Value,
     turns: Vec<Value>,
     changes: Vec<Value>,
-    cards:Vec<Value>,
+    cards: Vec<Value>,
 }
 
 type Lanes = BTreeMap<(String, String), Lane>;
@@ -51,7 +51,7 @@ pub fn build(input: &Input) -> Value {
         add_change(&mut lanes, input, local, id, c);
     }
     name_lanes(&mut lanes, input, local);
-    add_cards(&mut lanes,input,local);
+    add_cards(&mut lanes, input, local);
     let sessions: Vec<_> = lanes
         .into_iter()
         .map(|((machine, agent), lane)| {
@@ -74,29 +74,57 @@ pub fn build(input: &Input) -> Value {
     })
 }
 
-fn add_cards(lanes:&mut Lanes,input:&Input,local:&str){
-    for card in &input.cards{
-        if card["auto"]!=false || !card["start"].is_i64(){continue}
-        let machine=card["machine"].as_str().unwrap_or(local);
-        let key=(machine.to_owned(),text(&card["agent"]).to_owned());
-        let lane=if !key.1.is_empty() && lanes.contains_key(&key){
+fn add_cards(lanes: &mut Lanes, input: &Input, local: &str) {
+    for card in &input.cards {
+        if card["auto"] != false || !card["start"].is_i64() {
+            continue;
+        }
+        let machine = card["machine"].as_str().unwrap_or(local);
+        let key = (machine.to_owned(), text(&card["agent"]).to_owned());
+        let lane = if !key.1.is_empty() && lanes.contains_key(&key) {
             lanes.get_mut(&key)
-        }else{
-            let mut matches=lanes.iter_mut().filter(|((id,agent),lane)|id==machine && !agent.is_empty() && lane.dir.is_string() && lane.dir==card["dir"]);
-            let first=matches.next();
-            if matches.next().is_some(){continue}
-            first.map(|(_,lane)|lane)
-        };
-        if let Some(lane)=lane{
-            let mut row=card.clone();
-            if let Some(fields)=row.as_object_mut(){
-                for key in ["machine","requests","reply","turns_available"]{fields.remove(key);}
+        } else {
+            let mut matches = lanes.iter_mut().filter(|((id, agent), lane)| {
+                id == machine
+                    && !agent.is_empty()
+                    && lane.dir.is_string()
+                    && lane.dir == card["dir"]
+            });
+            let first = matches.next();
+            if matches.next().is_some() {
+                continue;
             }
+            first.map(|(_, lane)| lane)
+        };
+        if let Some(lane) = lane {
+            let mut row = card.clone();
+            if let Some(fields) = row.as_object_mut() {
+                for key in ["machine", "requests", "reply", "turns_available"] {
+                    fields.remove(key);
+                }
+            }
+            if let Some(files) = row["actual"].as_array_mut() {
+                files.truncate(100)
+            }
+            clip_card(&mut row);
             lane.cards.push(row);
         }
     }
-    for lane in lanes.values_mut(){
-        lane.cards.sort_by_key(|card|card["start"].as_i64());
+    for lane in lanes.values_mut() {
+        lane.cards.sort_by_key(|card| card["start"].as_i64());
+    }
+}
+
+fn clip_card(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if let Some((end, _)) = s.char_indices().nth(1000) {
+                s.truncate(end)
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(clip_card),
+        Value::Object(o) => o.values_mut().for_each(clip_card),
+        _ => {}
     }
 }
 

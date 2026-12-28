@@ -18,7 +18,7 @@ struct Sheet {
     manifest: Option<Manifest>,
     forgotten: bool,
     report: Value,
-    cards:Vec<Value>,
+    cards: Vec<Value>,
     errors: Vec<String>,
 }
 
@@ -27,7 +27,7 @@ pub struct Machines<'a> {
     pub forgotten: BTreeSet<String>,
     pub rows: Vec<Value>,
     pub reported: Vec<Value>,
-    pub cards:Vec<Value>,
+    pub cards: Vec<Value>,
     pub errors: Vec<Value>,
 }
 
@@ -49,7 +49,11 @@ impl Sheets {
                 let Ok(ParsedManifest::Active(m)) = parsed else {
                     return vec![];
                 };
-                ["message","card"].into_iter().filter(|key|m.facts.contains_key(*key)).map(|key|format!("{oid}:fact-{key}")).collect::<Vec<_>>()
+                ["message", "card"]
+                    .into_iter()
+                    .filter(|key| m.facts.contains_key(*key))
+                    .map(|key| format!("{oid}:fact-{key}"))
+                    .collect::<Vec<_>>()
             })
             .collect();
         let mut facts = cat_file_batch(
@@ -63,7 +67,7 @@ impl Sheets {
         let mut rows = vec![];
         let mut errors = vec![];
         let mut reported = vec![];
-        let mut cards=vec![];
+        let mut cards = vec![];
         let mut active = vec![];
         let mut forgotten = BTreeSet::new();
         for (id, oid) in machines {
@@ -110,7 +114,7 @@ impl Sheet {
             manifest: None,
             forgotten: false,
             report: Value::Null,
-            cards:vec![],
+            cards: vec![],
             errors: vec![],
         };
         match parsed {
@@ -126,11 +130,27 @@ impl Sheet {
                         None => sheet.errors.push("缺少 fact-message".into()),
                     }
                 }
-                if m.facts.contains_key("card"){
-                    let data=facts.next().flatten().and_then(|bytes|serde_json::from_slice::<Value>(&bytes).ok());
-                    match data.and_then(|mut v| (v["format"]==1).then(||v["cards"].take())).and_then(|v|v.as_array().cloned()){
-                        Some(rows)=>sheet.cards=rows.into_iter().map(|mut card|{if card.is_object(){card["machine"]=json!(m.machine)}card}).collect(),
-                        None=>sheet.errors.push("读不懂 fact-card".into())
+                if m.facts.contains_key("card") {
+                    let data = facts
+                        .next()
+                        .flatten()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                    match data
+                        .and_then(|mut v| (v["format"] == 1).then(|| v["cards"].take()))
+                        .and_then(|v| v.as_array().cloned())
+                    {
+                        Some(rows) => {
+                            sheet.cards = rows
+                                .into_iter()
+                                .map(|mut card| {
+                                    if card.is_object() {
+                                        card["machine"] = json!(m.machine)
+                                    }
+                                    card
+                                })
+                                .collect()
+                        }
+                        None => sheet.errors.push("读不懂 fact-card".into()),
                     }
                 }
                 sheet.manifest = Some(m);

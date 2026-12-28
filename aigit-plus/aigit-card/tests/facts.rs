@@ -1,146 +1,256 @@
-use aigit_plugin_kit::{now,testing::{TestRepo,build_bin,copy_bin,RunOut}};
-use serde_json::{Value,json};
-use std::{fs,path::Path};
+use aigit_plugin_kit::{
+    now,
+    testing::{RunOut, TestRepo, build_bin, copy_bin},
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
 
-const BIN:&str=env!("CARGO_BIN_EXE_aigit-card");
-const REF:&str="refs/aigit/facts/card";
+const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
+const REF: &str = "refs/aigit/facts/card";
 
-fn install(repo:&mut TestRepo){
-    repo.set_env("AIGIT_NO_RUNNER","1");
-    copy_bin(&repo.aigit,repo.bin_dir.join(repo.aigit.file_name().unwrap()));
-    copy_bin(BIN,repo.bin_dir.join(Path::new(BIN).file_name().unwrap()));
+fn install(repo: &mut TestRepo) {
+    repo.set_env("AIGIT_NO_RUNNER", "1");
+    copy_bin(
+        &repo.aigit,
+        repo.bin_dir.join(repo.aigit.file_name().unwrap()),
+    );
+    copy_bin(BIN, repo.bin_dir.join(Path::new(BIN).file_name().unwrap()));
     repo.init_aigit();
-    repo.aigit(&repo.repo,&["card","install"]);
+    repo.aigit(&repo.repo, &["card", "install"]);
 }
 
-fn machine(seed:&TestRepo,remote:&Path,name:&str)->TestRepo{
-    let mut repo=TestRepo::from_seed("card",name,BIN,&seed.repo);
-    repo.git(&repo.repo,&["remote","set-url","origin",remote.to_str().unwrap()]);
-    repo.config("aigit.machineName",name);
-    for bin in ["aigit-multi","aigit-versions"]{
-        let path=build_bin(Path::new(BIN),bin,bin);
-        copy_bin(&path,repo.bin_dir.join(path.file_name().unwrap()));
+fn machine(seed: &TestRepo, remote: &Path, name: &str) -> TestRepo {
+    let mut repo = TestRepo::from_seed("card", name, BIN, &seed.repo);
+    repo.git(
+        &repo.repo,
+        &["remote", "set-url", "origin", remote.to_str().unwrap()],
+    );
+    repo.config("aigit.machineName", name);
+    for bin in ["aigit-multi", "aigit-versions"] {
+        let path = build_bin(Path::new(BIN), bin, bin);
+        copy_bin(&path, repo.bin_dir.join(path.file_name().unwrap()));
     }
     install(&mut repo);
-    repo.aigit(&repo.repo,&["multi","install","origin"]);
-    repo.aigit(&repo.repo,&["multi","stop"]);
+    repo.aigit(&repo.repo, &["multi", "install", "origin"]);
+    repo.aigit(&repo.repo, &["multi", "stop"]);
     repo
 }
 
-fn new(repo:&TestRepo,goal:&str)->Value{
-    let out=repo.aigit_raw(&repo.repo,&["card","new","--goal",goal,"--file","src/a.rs"],&[("AIGIT_AGENT","codex/s")],None);
-    assert_eq!(out.code,0,"{out:?}");
+fn new(repo: &TestRepo, goal: &str) -> Value {
+    let out = repo.aigit_raw(
+        &repo.repo,
+        &["card", "new", "--goal", goal, "--file", "src/a.rs"],
+        &[("AIGIT_AGENT", "codex/s")],
+        None,
+    );
+    assert_eq!(out.code, 0, "{out:?}");
     out.json
 }
 
-fn sync(repo:&TestRepo){
-    repo.aigit(&repo.repo,&["multi","run","--once"]);
+fn sync(repo: &TestRepo) {
+    repo.aigit(&repo.repo, &["multi", "run", "--once"]);
 }
 
-fn list(repo:&TestRepo)->Value{
-    repo.aigit(&repo.repo,&["card","ls","--all"])["cards"].clone()
+fn list(repo: &TestRepo) -> Value {
+    repo.aigit(&repo.repo, &["card", "ls", "--all"])["cards"].clone()
 }
 
 #[test]
-fn two_machines_exchange_only_their_own_cards_and_forget(){
-    let seed=TestRepo::new("card","seed",BIN);
-    seed.git(&seed.repo,&["commit","--allow-empty","-qm","init"]);
-    let remote=seed.root.join("remote.git");
-    let path=remote.to_str().unwrap();
-    seed.git(&seed.repo,&["init","-q","--bare","-b","main",path]);
-    seed.git(&seed.repo,&["push","-q",path,"main"]);
-    let a=machine(&seed,&remote,"alpha");
-    let b=machine(&seed,&remote,"beta");
-    let aid=a.aigit(&a.repo,&["status"])["machine"].clone();
-    let bid=b.aigit(&b.repo,&["status"])["machine"].clone();
-    let card=new(&a,"甲");
-    let id=card["card"]["id"].as_str().unwrap();
+fn two_machines_exchange_only_their_own_cards_and_forget() {
+    let seed = TestRepo::new("card", "seed", BIN);
+    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    let remote = seed.root.join("remote.git");
+    let path = remote.to_str().unwrap();
+    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
+    seed.git(&seed.repo, &["push", "-q", path, "main"]);
+    let a = machine(&seed, &remote, "alpha");
+    let b = machine(&seed, &remote, "beta");
+    let aid = a.aigit(&a.repo, &["status"])["machine"].clone();
+    let bid = b.aigit(&b.repo, &["status"])["machine"].clone();
+    let card = new(&a, "甲");
+    let id = card["card"]["id"].as_str().unwrap();
     sync(&a);
     sync(&b);
-    assert_eq!(list(&b)[0]["machine"],aid);
-    let other=new(&b,"乙");
-    assert_eq!(other["related"][0]["machine"],aid);
+    assert_eq!(list(&b)[0]["machine"], aid);
+    let other = new(&b, "乙");
+    assert_eq!(other["related"][0]["machine"], aid);
     sync(&b);
     sync(&a);
-    assert!(list(&a).as_array().unwrap().iter().any(|c|c["machine"]==bid));
-    assert_eq!(list(&a).as_array().unwrap().len(),2);
-    let before=b.git(&b.repo,&["rev-parse",REF]);
-    let result=b.aigit_raw(&b.repo,&["card","done",id,"--result","错"],&[],None);
-    assert_eq!(result.json["error"],"remote","{result:?}");
-    assert_eq!(b.git(&b.repo,&["rev-parse",REF]),before);
-    a.aigit(&a.repo,&["card","done",id,"--result","完成"]);
+    assert!(
+        list(&a)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["machine"] == bid)
+    );
+    assert_eq!(list(&a).as_array().unwrap().len(), 2);
+    let before = b.git(&b.repo, &["rev-parse", REF]);
+    let result = b.aigit_raw(&b.repo, &["card", "done", id, "--result", "错"], &[], None);
+    assert_eq!(result.json["error"], "remote", "{result:?}");
+    assert_eq!(b.git(&b.repo, &["rev-parse", REF]), before);
+    a.aigit(&a.repo, &["card", "done", id, "--result", "完成"]);
     sync(&a);
     sync(&b);
-    assert_eq!(b.aigit(&b.repo,&["card","show",id])["card"]["result"],"完成");
-    b.aigit(&b.repo,&["multi","forget","alpha"]);
+    assert_eq!(
+        b.aigit(&b.repo, &["card", "show", id])["card"]["result"],
+        "完成"
+    );
+    b.aigit(&b.repo, &["multi", "forget", "alpha"]);
     sync(&b);
-    assert_eq!(list(&b).as_array().unwrap().len(),1);
+    assert_eq!(list(&b).as_array().unwrap().len(), 1);
     assert!(list(&b)[0]["machine"].is_null());
 }
 
-fn solo()->TestRepo{
-    let mut repo=TestRepo::new("card","facts",BIN);
-    repo.git(&repo.repo,&["commit","--allow-empty","-qm","init"]);
+fn solo() -> TestRepo {
+    let mut repo = TestRepo::new("card", "facts", BIN);
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     install(&mut repo);
     repo
 }
 
-fn call(repo:&TestRepo,command:&str,request:Value)->RunOut{
-    repo.aigit_raw(&repo.repo,&["card",command],&[],Some(request.to_string().as_bytes()))
+fn call(repo: &TestRepo, command: &str, request: Value) -> RunOut {
+    repo.aigit_raw(
+        &repo.repo,
+        &["card", command],
+        &[],
+        Some(request.to_string().as_bytes()),
+    )
 }
 
-fn blob(repo:&TestRepo,body:&str)->String{
-    repo.write(&repo.root,"blob",body);
-    repo.git(&repo.repo,&["hash-object","-w",repo.root.join("blob").to_str().unwrap()])
-}
-
-#[test]
-fn unchanged_refresh_and_bad_sources_keep_previous_snapshot(){
-    let repo=solo();
-    new(&repo,"甲");
-    let oid=repo.git(&repo.repo,&["rev-parse",REF]);
-    let refresh=call(&repo,"multi-facts",json!({"protocol":1,"op":"refresh","machine":"local"}));
-    assert_eq!(refresh.json["result"]["changed"],false,"{refresh:?}");
-    assert_eq!(repo.git(&repo.repo,&["rev-parse",REF]),oid);
-    let a="a".repeat(32);
-    let b="b".repeat(32);
-    let c="c".repeat(32);
-    let receive=|sources|call(&repo,"multi-facts",json!({"protocol":1,"op":"receive","sources":sources}));
-    assert_eq!(receive(json!({(&a):oid})).code,0);
-    let bad=receive(json!({(&a):blob(&repo,"{"),(&b):blob(&repo,r#"{"format":2,"cards":[]}"#),(&c):oid}));
-    assert_ne!(bad.code,0);
-    assert!(bad.out.contains(&a) && bad.out.contains(&b),"{bad:?}");
-    let rows=list(&repo);
-    assert_eq!(rows.as_array().unwrap().len(),3);
-    assert!(rows.as_array().unwrap().iter().any(|row|row["machine"]==a));
-    assert!(rows.as_array().unwrap().iter().any(|row|row["machine"]==c));
+fn blob(repo: &TestRepo, body: &str) -> String {
+    repo.write(&repo.root, "blob", body);
+    repo.git(
+        &repo.repo,
+        &[
+            "hash-object",
+            "-w",
+            repo.root.join("blob").to_str().unwrap(),
+        ],
+    )
 }
 
 #[test]
-fn opening_and_new_use_fresh_remote_cards_even_for_same_session(){
-    let repo=solo();
-    new(&repo,"本机");
-    let now=now();
-    let mut card=list(&repo)[0].clone();
-    let mut rows=vec![];
-    for i in 0..5{
-        card["id"]=json!(format!("{i:08x}"));
-        card["start"]=json!(now-10);
-        card["last"]=json!(if i==0{now-86401}else{now-10});
+fn unchanged_refresh_and_bad_sources_keep_previous_snapshot() {
+    let repo = solo();
+    new(&repo, "甲");
+    let oid = repo.git(&repo.repo, &["rev-parse", REF]);
+    let refresh = call(
+        &repo,
+        "multi-facts",
+        json!({"protocol":1,"op":"refresh","machine":"local"}),
+    );
+    assert_eq!(refresh.json["result"]["changed"], false, "{refresh:?}");
+    assert_eq!(repo.git(&repo.repo, &["rev-parse", REF]), oid);
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let c = "c".repeat(32);
+    let receive = |sources| {
+        call(
+            &repo,
+            "multi-facts",
+            json!({"protocol":1,"op":"receive","sources":sources}),
+        )
+    };
+    assert_eq!(receive(json!({(&a):oid})).code, 0);
+    let bad = receive(
+        json!({(&a):blob(&repo,"{"),(&b):blob(&repo,r#"{"format":2,"cards":[]}"#),(&c):oid}),
+    );
+    assert_ne!(bad.code, 0);
+    assert!(bad.out.contains(&a) && bad.out.contains(&b), "{bad:?}");
+    let rows = list(&repo);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["machine"] == a)
+    );
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["machine"] == c)
+    );
+}
+
+#[test]
+fn opening_and_new_use_fresh_remote_cards_even_for_same_session() {
+    let repo = solo();
+    new(&repo, "本机");
+    let now = now();
+    let mut card = list(&repo)[0].clone();
+    let mut rows = vec![];
+    for i in 0..5 {
+        card["id"] = json!(format!("{i:08x}"));
+        card["start"] = json!(now - 10);
+        card["last"] = json!(if i == 0 { now - 86401 } else { now - 10 });
         rows.push(card.clone());
     }
-    let machine="a".repeat(32);
-    let oid=blob(&repo,&json!({"format":1,"cards":rows}).to_string());
-    assert_eq!(call(&repo,"multi-facts",json!({"protocol":1,"op":"receive","sources":{(&machine):oid}})).code,0);
-    let reply=new(&repo,"新任务");
-    assert_eq!(reply["related"].as_array().unwrap().len(),3);
-    assert_eq!(reply["more"],1);
-    assert_eq!(list(&repo).as_array().unwrap().len(),7);
-    let turns=json!({"ok":true,"turns":[{"agent":"codex","session":"s","dir":repo.repo,"start":now-20,"end":now-15,"state":"done"}]});
-    repo.write_exec(repo.bin_dir.join("aigit-agent"),&format!("#!/bin/sh\necho '{turns}'\n"));
-    let out=call(&repo,"agent-turn-start",json!({"protocol":1,"agent":"codex","session":"s","dir":repo.repo,"start":now+1}));
-    let text=out.json["text"].as_str().unwrap();
-    assert_eq!(text.matches("aaaaaaaa").count(),1,"{out:?}");
+    let machine = "a".repeat(32);
+    let oid = blob(&repo, &json!({"format":1,"cards":rows}).to_string());
+    assert_eq!(
+        call(
+            &repo,
+            "multi-facts",
+            json!({"protocol":1,"op":"receive","sources":{(&machine):oid}})
+        )
+        .code,
+        0
+    );
+    let reply = new(&repo, "新任务");
+    assert_eq!(reply["related"].as_array().unwrap().len(), 3);
+    assert_eq!(reply["more"], 1);
+    assert_eq!(list(&repo).as_array().unwrap().len(), 7);
+    let turns = json!({"ok":true,"turns":[{"agent":"codex","session":"s","dir":repo.repo,"start":now-20,"end":now-15,"state":"done"}]});
+    repo.write_exec(
+        repo.bin_dir.join("aigit-agent"),
+        &format!("#!/bin/sh\necho '{turns}'\n"),
+    );
+    let out = call(
+        &repo,
+        "agent-turn-start",
+        json!({"protocol":1,"agent":"codex","session":"s","dir":repo.repo,"start":now+1}),
+    );
+    let text = out.json["text"].as_str().unwrap();
+    assert_eq!(text.matches("aaaaaaaa").count(), 1, "{out:?}");
     assert!(!text.contains("00000000"));
-    assert!(fs::read_dir(repo.data_dir().join("card/received")).unwrap().next().is_some());
+    assert!(
+        fs::read_dir(repo.data_dir().join("card/received"))
+            .unwrap()
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
+fn refresh_bounds_actual_paths_and_text_without_losing_local_content() {
+    let repo = solo();
+    let work = repo.connect("work");
+    let goal = "字".repeat(1001);
+    let result = repo.aigit_raw(
+        &work,
+        &["card", "new", "--goal", &goal],
+        &[("AIGIT_AGENT", "codex/s")],
+        None,
+    );
+    assert_eq!(result.code, 0, "{result:?}");
+    for i in 0..101 {
+        repo.write(&work, &format!("src/{i}"), "a");
+    }
+    let result = repo.aigit_raw(&work, &["publish"], &[("AIGIT_AGENT", "codex/s")], None);
+    assert_eq!(result.code, 0, "{result:?}");
+    let result = call(
+        &repo,
+        "multi-facts",
+        json!({"protocol":1,"op":"refresh","machine":"local"}),
+    );
+    assert_eq!(result.code, 0, "{result:?}");
+    let data: Value =
+        serde_json::from_str(&repo.git(&repo.repo, &["cat-file", "blob", REF])).unwrap();
+    let card = &data["cards"][0];
+    assert_eq!(card["actual_total"], 101);
+    assert_eq!(card["actual"].as_array().unwrap().len(), 100);
+    assert_eq!(card["goal"].as_str().unwrap().chars().count(), 1000);
+    assert!(card.get("requests").is_none());
+    assert_eq!(list(&repo)[0]["goal"], goal);
 }

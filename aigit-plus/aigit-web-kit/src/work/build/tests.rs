@@ -10,7 +10,7 @@ struct Case {
     machines: Vec<Value>,
     turns: Option<Value>,
     reported: Option<Value>,
-    cards:Vec<Value>,
+    cards: Vec<Value>,
 }
 
 impl Case {
@@ -23,7 +23,7 @@ impl Case {
             machines: vec![],
             turns: Some(json!([])),
             reported: None,
-            cards:vec![],
+            cards: vec![],
         }
     }
 
@@ -39,7 +39,7 @@ impl Case {
             shared: None,
             turns: self.turns.clone(),
             reported: self.reported.clone(),
-            cards:self.cards.clone(),
+            cards: self.cards.clone(),
             titles: json!([{"agent": "codex", "session": "s1", "title": "会话标题", "dir": "/w"}]),
             changes: &self.changes,
             commits: &Commits::default(),
@@ -218,22 +218,22 @@ fn without_a_local_machine_all_reports_are_remote() {
 }
 
 #[test]
-fn cards_follow_machine_session_or_unique_directory(){
-    let mut case=Case::new([]);
-    case.turns=Some(json!([turn(10,None)]));
-    case.reported=Some(json!([{"machine":"peer","turns":[turn(10,None)]}]));
-    case.cards=vec![
+fn cards_follow_machine_session_or_unique_directory() {
+    let mut case = Case::new([]);
+    case.turns = Some(json!([turn(10, None)]));
+    case.reported = Some(json!([{"machine":"peer","turns":[turn(10,None)]}]));
+    case.cards = vec![
         json!({"id":"later","agent":"codex/s1","start":20,"auto":false}),
         json!({"id":"earlier","agent":null,"dir":"/w/a","start":10,"auto":false}),
         json!({"id":"other","machine":"peer","agent":"codex/s1","start":11,"auto":false}),
         json!({"id":"auto","agent":"codex/s1","start":30,"auto":true}),
-        json!({"id":"missing","machine":"unknown","dir":"/w/a","start":1,"auto":false})
+        json!({"id":"missing","machine":"unknown","dir":"/w/a","start":1,"auto":false}),
     ];
-    let view=case.view();
-    let sessions=view["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(),2);
-    assert_eq!(sessions[0]["cards"][0]["id"],"earlier");
-    assert_eq!(sessions[0]["cards"][1]["id"],"later");
-    assert_eq!(sessions[0]["cards"].as_array().unwrap().len(),2);
-    assert_eq!(sessions[1]["cards"][0]["id"],"other");
+    let view = case.view();
+    let sessions = view["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["cards"][0]["id"], "earlier");
+    assert_eq!(sessions[0]["cards"][1]["id"], "later");
+    assert_eq!(sessions[0]["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(sessions[1]["cards"][0]["id"], "other");
 }

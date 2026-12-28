@@ -1,6 +1,6 @@
 mod card;
-mod history;
 mod facts;
+mod history;
 mod related;
 use aigit_plugin_kit::{
     Error, Global, Result,
@@ -16,7 +16,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-const KEYS:[(&str,&str);3]=[("aigit-agent.turnstart.card","v1"),("aigit-multi.fact.card","v1:both"),("aigit-multi.factrefresh.card","60")];
+const KEYS: [(&str, &str); 3] = [
+    ("aigit-agent.turnstart.card", "v1"),
+    ("aigit-multi.fact.card", "v1:both"),
+    ("aigit-multi.factrefresh.card", "60"),
+];
 
 #[derive(Parser)]
 #[command(name = "aigit card", about = "开任务卡、查相关改动、写结果")]
@@ -64,7 +68,7 @@ enum Action {
     Status,
     #[command(hide = true)]
     AgentTurnStart,
-    #[command(hide=true)]
+    #[command(hide = true)]
     MultiFacts,
 }
 
@@ -90,10 +94,10 @@ fn run(global: &Global, action: Action) -> Result<()> {
     if matches!(action, Action::Status) {
         return status(global, &git, &Cards::load(&root)?);
     }
-    if matches!(action,Action::MultiFacts){
-        let answer=facts::serve(&git,&global.start()?,&root)?;
-        global.say(&answer,&answer);
-        return Ok(())
+    if matches!(action, Action::MultiFacts) {
+        let answer = facts::serve(&git, &global.start()?, &root)?;
+        global.say(&answer, &answer);
+        return Ok(());
     }
     let work = dirs
         .worktree
@@ -115,14 +119,16 @@ fn run(global: &Global, action: Action) -> Result<()> {
         None
     };
     let mut cards = Cards::load(&root)?;
-    facts::load(&root,&mut cards)?;
+    facts::load(&root, &mut cards)?;
     let mut answer = json!({"ok":true,"errors":cards.errors,"turns_available":history.available});
     let mut lines = Vec::new();
     let created = matches!(action, Action::New { .. });
     if writing {
         let index = write(&git, &root, &mut cards, action, agent, &dir)?;
-        let collected=history.collect(&git,&work,&mut cards);
-        if let Err(error)=collected.as_ref().map_err(|e|e.to_string()).and_then(|_|facts::publish(&git,&cards,&history).map_err(|e|e.to_string())){
+        if let Err(error) = history
+            .collect(&git, &work, &mut cards)
+            .and_then(|()| facts::publish(&git, &cards, &history))
+        {
             eprintln!("更新任务卡事实失败：{error}");
         }
         drop(lock);
@@ -138,7 +144,6 @@ fn run(global: &Global, action: Action) -> Result<()> {
             global.say(answer, lines.join("\n"));
             return Ok(());
         }
-        collected?;
         describe_related(&cards, index, false, &mut answer, &mut lines);
     } else {
         history.collect(&git, &work, &mut cards)?;
@@ -227,8 +232,11 @@ fn write(
                 Some(id) => cards.find(id)?,
                 None => current.ok_or_else(|| Error::new("not_found", "当前没有开着的任务卡"))?,
             };
-            if let Some(machine)=&cards.items[index].machine{
-                return err("remote",format!("任务卡在 {machine} 上，只能在来源机器修改"));
+            if let Some(machine) = &cards.items[index].machine {
+                return err(
+                    "remote",
+                    format!("任务卡在 {machine} 上，只能在来源机器修改"),
+                );
             }
             if !cards.items[index].open() {
                 return err("closed", "任务卡已经结束");
@@ -260,14 +268,16 @@ fn references(cards: &Cards, plan: &mut Plan) -> Result<()> {
 
 fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
     let result = git.set_registered_points("card", &[Point::Status], on)?;
-    let mut changed=false;
-    for (key,value) in KEYS{
-        if on{
-            if git.config_local(key)?.as_deref()!=Some(value){
-                git.set_local_config(key,value)?;
-                changed=true;
+    let mut changed = false;
+    for (key, value) in KEYS {
+        if on {
+            if git.config_local(key)?.as_deref() != Some(value) {
+                git.set_local_config(key, value)?;
+                changed = true;
             }
-        }else{changed|=git.unset_local_config(key)?;}
+        } else {
+            changed |= git.unset_local_config(key)?;
+        }
     }
     global.say(
         json!({"ok":true,"installed":on,"changed":changed||result["changed"]==true}),
@@ -287,9 +297,18 @@ fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
             plugin: "card",
             items: &[
                 RegistrationItem::Point(Point::Status),
-                RegistrationItem::ConfigEquals{key:KEYS[0].0,value:KEYS[0].1},
-                RegistrationItem::ConfigEquals{key:KEYS[1].0,value:KEYS[1].1},
-                RegistrationItem::ConfigEquals{key:KEYS[2].0,value:KEYS[2].1},
+                RegistrationItem::ConfigEquals {
+                    key: KEYS[0].0,
+                    value: KEYS[0].1,
+                },
+                RegistrationItem::ConfigEquals {
+                    key: KEYS[1].0,
+                    value: KEYS[1].1,
+                },
+                RegistrationItem::ConfigEquals {
+                    key: KEYS[2].0,
+                    value: KEYS[2].1,
+                },
             ],
             fix: "aigit card install",
         },
@@ -329,31 +348,33 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
     }
     let mut cards = Cards::load(root)?;
     let agent = format!("{}/{}", start.agent, start.session);
-    let text =
-        if let Some(index) = cards.current(Some(&agent), &start.dir) {
-            let history = History::read(work);
-            let mut turns = history
-                .turns
-                .iter()
-                .rev()
-                .filter(|t| t.start <= start.start && t.identity() == agent);
-            let latest = turns.next();
-            let previous = if latest.is_some_and(|t| t.start == start.start) {
-                turns.next()
-            } else {
-                latest
-            };
-            let since = previous.map_or(start.start, |t| t.start);
-            facts::load(root,&mut cards)?;
-            if cards.items.iter().any(|card| {
-                card.machine.is_none() && card.fresh() && card.start > since && !card.owns(Some(&agent), &start.dir)
-            }) {
-                history.changes(git, work, &mut cards, Some((index, since)))?;
-            }
-            related::opening(&cards, index, since)
+    let text = if let Some(index) = cards.current(Some(&agent), &start.dir) {
+        let history = History::read(work);
+        let mut turns = history
+            .turns
+            .iter()
+            .rev()
+            .filter(|t| t.start <= start.start && t.identity() == agent);
+        let latest = turns.next();
+        let previous = if latest.is_some_and(|t| t.start == start.start) {
+            turns.next()
         } else {
-            "要改文件的话，动手前先写一张任务卡：`aigit card new --goal …`。只是问答不用写。".into()
+            latest
         };
+        let since = previous.map_or(start.start, |t| t.start);
+        facts::load(root, &mut cards)?;
+        if cards.items.iter().any(|card| {
+            card.machine.is_none()
+                && card.fresh()
+                && card.start > since
+                && !card.owns(Some(&agent), &start.dir)
+        }) {
+            history.changes(git, work, &mut cards, Some((index, since)))?;
+        }
+        related::opening(&cards, index, since)
+    } else {
+        "要改文件的话，动手前先写一张任务卡：`aigit card new --goal …`。只是问答不用写。".into()
+    };
     println!("{}", json!({"ok":true,"protocol":1,"text":text}));
     Ok(())
 }

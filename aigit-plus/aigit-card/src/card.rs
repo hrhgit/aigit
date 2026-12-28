@@ -117,13 +117,17 @@ impl Card {
         self.open() && self.last >= now() - 86400
     }
     pub fn location(&self) -> String {
-        self.machine.as_ref().map_or_else(String::new, |id|format!(" 在 {} 上",aigit_plugin_kit::short_id(id)))
+        self.machine.as_ref().map_or_else(String::new, |id| {
+            format!(" 在 {} 上", aigit_plugin_kit::short_id(id))
+        })
     }
     pub fn open(&self) -> bool {
         self.state == "open"
     }
     pub fn owns(&self, agent: Option<&str>, dir: &str) -> bool {
-        if self.machine.is_some(){return false}
+        if self.machine.is_some() {
+            return false;
+        }
         match self.agent.as_deref() {
             Some(id) => Some(id) == agent,
             None => self.dir == dir,
@@ -159,7 +163,7 @@ fn read(path: &Path) -> Result<Card> {
         return err("format", "不支持的任务卡格式");
     }
     let mut card: Card = serde_json::from_value(value)?;
-    card.last=card.start;
+    card.last = card.start;
     if path.file_stem().and_then(|s| s.to_str()) != Some(&card.id) || card.plan.goal.is_none() {
         return err("format", "任务卡号或目标有误");
     }

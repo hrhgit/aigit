@@ -1,6 +1,6 @@
 # 任务卡（`aigit-card`）
 
-**状态：第一步已实现并装上，第二步（跨机器、网页）设计已定、在做，2026-12-27。** 为什么做、哪些内容值得写、协作约定，见[任务卡设想](../ideas/task-card.md)。
+**状态：第一步已实现并装上，第二步（跨机器、网页）已实现，2026-12-27。** 为什么做、哪些内容值得写、协作约定，见[任务卡设想](../ideas/task-card.md)。
 
 agent 只做两件事：一件事开头写卡，结尾写结果。中间不要求它做任何协作的事，由程序从观察里补。
 
@@ -97,7 +97,7 @@ aigit card install / uninstall / status
 
 ## 登记
 
-`install` 登记 `aigit.status` 和 `aigit-agent.turnStart.card`，`uninstall` 撤掉，卡的文件留着。`status` 报开着几张，以及预计用时已经超过两倍的卡，只列出来，不算警报。
+`install` 登记 `aigit.status` 和 `aigit-agent.turnStart.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着几张，以及预计用时已经超过两倍的卡，只列出来，不算警报。
 
 不装 `aigit-agent` 时命令照常能用，只是没有开头那句话，会话要靠 `AIGIT_AGENT`。
 
@@ -105,7 +105,7 @@ aigit card install / uninstall / status
 
 ### 卡怎么过机器
 
-走现成的[事实同步](../multi/protocol.md)，不改 `aigit-multi`，也不改内核。`install` 多登记两项，没装多机时它们不起作用：
+走现成的[事实同步](../multi/protocol.md)，需要多机启用现状单（`--drafts` 或 `--no-drafts`）。`install` 多登记两项，没装多机时它们不起作用：
 
 | Git 配置 | 值 |
 |---|---|
@@ -120,7 +120,7 @@ aigit card install / uninstall / status
 {"format":1,"cards":[{"id":"c81f03aa","goal":"…","files":[],"actual":[],"landed":[],"last":1798384600,"…":"…"}]}
 ```
 
-**发哪些：** 14 天内动过的手写卡，和还开着的卡（含自动的）。已结束的自动卡只是把请求又说一遍，不发。最多 200 张，先留最近动过的。每张带卡上写的全部，加上算出来的 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`。单个文字字段最多 1000 个字符，`actual` 最多 100 个文件，另记 `actual_total`。不带请求原话的列表。
+**发哪些：** 14 天内动过的手写卡，和还开着的卡（含自动的）。已结束的自动卡只是把请求又说一遍，不发。最多 200 张，先留最近动过的。每张带卡上写的全部，加上算出来的 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`。单个文字字段最多 1000 个字符，`actual` 最多 100 个文件，另记 `actual_total`。不带请求原话的列表。远端 `show` 给出这份摘要，`requests` 为空，`turns_available` 为 `false`。
 
 ### 收到以后
 
@@ -132,7 +132,7 @@ aigit card install / uninstall / status
 
 ### 网页
 
-`aigit-web` 问 `aigit card ls --all --json`，没装 `aigit-card` 就没有卡，不算出错。`aigit-site` 从每张现状单的 `fact-card` 读，只取那台机器自己的。两边都交给 `aigit-web-kit` 整理，`/api/work` 的每个会话多一个 `cards`，只放手写的卡，按开始时间排。对不上会话的卡按机器和目录找会话，找不到就不显示。
+`aigit-web` 问 `aigit card ls --all --json`，没装 `aigit-card` 就没有卡，不算出错。`aigit-site` 从每张现状单的 `fact-card` 读，只取那台机器自己的。两边都交给 `aigit-web-kit` 整理，`/api/work` 的每个会话多一个 `cards`，只放手写的卡，按开始时间排。两边都按事实摘要的文字和文件上限展示。对不上会话的卡按机器和目录找会话，找不到就不显示。
 
 页面只加三处，不加新页：
 

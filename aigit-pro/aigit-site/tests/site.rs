@@ -218,6 +218,7 @@ fn two_machines_read_only_and_no_message_bodies() {
         let s = &result["sessions"][i];
         assert_eq!(s["machine"], *id);
         assert_eq!(s["title"], format!("task-{id}"));
+        assert_eq!(s["cards"], json!([]));
         assert_eq!(s["turns"][0]["start"], lab.now - 200 + i as i64 * 100);
         assert_eq!(s["turns"][0]["state"], "done");
         assert_eq!(s["turns"][0]["landings"], json!([]));

@@ -279,6 +279,16 @@ fn registration_is_repeatable_and_keeps_cards() {
             assert_eq!(output["changed"], changed, "{output}");
             let status = lab.repo.aigit(&lab.a, &["card", "status"]);
             assert_eq!(status["installed"], on, "{status}");
+            for (key, value) in [
+                ("aigit-multi.fact.card", "v1:both"),
+                ("aigit-multi.factRefresh.card", "60"),
+            ] {
+                let config = lab.repo.git_try(&lab.a, &["config", "--get", key]);
+                assert_eq!(config.code == 0, on);
+                if on {
+                    assert_eq!(config.out.trim(), value)
+                }
+            }
             assert_eq!(status["open"], 1);
             assert_eq!(status["alarms"], json!([]));
         }
@@ -287,17 +297,20 @@ fn registration_is_repeatable_and_keeps_cards() {
 }
 
 #[test]
-fn lost_request_stops_at_last_seen_or_start(){
-    let lab=Lab::new();
-    let at=now();
-    let turns=json!({"ok":true,"turns":[
+fn lost_request_stops_at_last_seen_or_start() {
+    let lab = Lab::new();
+    let at = now();
+    let turns = json!({"ok":true,"turns":[
         {"agent":"codex","session":"a","dir":lab.a,"state":"lost","start":at-100,"last_seen":at-90,"end":null,"text":"旧请求"},
         {"agent":"codex","session":"a","dir":lab.a,"state":"failed","start":at-80,"end":null,"text":"中断"},
         {"agent":"codex","session":"a","dir":lab.a,"state":"running","start":at-10,"end":null,"text":"当前请求"}
     ]});
-    lab.repo.write_exec(lab.repo.bin_dir.join("aigit-agent"),&format!("#!/bin/sh\necho '{turns}'\n"));
-    let card=lab.card("codex/a",&["new","--goal","新任务"]);
-    let shown=lab.show(&card["card"]["id"]);
-    assert_eq!(shown["requests"].as_array().unwrap().len(),1);
-    assert_eq!(shown["requests"][0]["text"],"当前请求");
+    lab.repo.write_exec(
+        lab.repo.bin_dir.join("aigit-agent"),
+        &format!("#!/bin/sh\necho '{turns}'\n"),
+    );
+    let card = lab.card("codex/a", &["new", "--goal", "新任务"]);
+    let shown = lab.show(&card["card"]["id"]);
+    assert_eq!(shown["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["requests"][0]["text"], "当前请求");
 }

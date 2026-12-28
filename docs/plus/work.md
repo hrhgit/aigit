@@ -38,7 +38,8 @@
 - `time`、`since`、`repo`、`errors`、`decisions`。`recording`：装没装 `aigit-agent`。
 - `has_overview`、`has_conflicts` 表示有没有仓库状况页、是否计算冲突。`aigit-web` 两项都为真，[aigit-site](../multi/site.md) 两项都为假。
 - `machines`：`machine`、`name`、`local`、`site`、`written`（最后同步）、`main`、`ahead`、`behind`（和共有主干差几次，算不出是 `null`）、`turns`（报没报过请求）、`sessions`（`at`、`count`）。注销的不列。
-- `sessions`：`machine`、`agent`、`session`、`dir`、`title`、`turns`、`changes`。
+- `sessions`：`machine`、`agent`、`session`、`dir`、`title`、`turns`、`changes`、`cards`。
+- `sessions[].cards` 是按开始时间排列的[手写任务卡](card.md)。先按机器和会话号匹配，找不到时用同一机器上唯一匹配的目录。没有卡时是空数组。会话名优先用最新的目标。点开请求看与它重合、开始最晚的卡，目标、结果、预计和实际文件都能搜。
 - `sessions[].turns`：`start`、`end`、`state`、`last_seen`、`text`、`reply`（含义见 [turns.md](agent/turns.md)）、`landings`。
 - `sessions[].changes`：没对上请求的，或还开着的改动。`change`、`title`、`start`、`end`、`open`、`conflict`（和主干撞的文件）、`landings`（没对上请求的）、`turn`（来自哪次请求的 `start`，不知道是 `null`）。
 - `landings`：`commit`、`time`、`subject`、`files`（最多 200 个）、`files_total`、`shared`（进没进共有主干，没接多机是 `null`）、`conflicts`、`rejected`。
@@ -47,6 +48,7 @@
 
 | 内容 | 来源 |
 |---|---|
+| 任务卡 | 每次整理并行问 `aigit card ls --all --json`，裸站点读每台机器的 `fact-card` |
 | 本机的请求 | `aigit agent turns` |
 | 别的机器的请求和会话标题 | `aigit message turns`，只有起止和状态 |
 | 本机的会话标题 | `aigit agent sessions`，60 秒问一次 |

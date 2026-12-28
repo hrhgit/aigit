@@ -9,7 +9,7 @@ pub struct Related<'a> {
     goal: Option<&'a str>,
     auto: bool,
     machine: Option<&'a str>,
-    last:i64,
+    last: i64,
     why: &'static str,
     file: Option<&'a str>,
     text: Option<&'a str>,
@@ -35,7 +35,9 @@ impl Related<'_> {
                 self.text.unwrap_or_default()
             ),
         };
-        let where_ = self.machine.map_or_else(String::new, |id|format!(" 在 {} 上",aigit_plugin_kit::short_id(id)));
+        let where_ = self.machine.map_or_else(String::new, |id| {
+            format!(" 在 {} 上", aigit_plugin_kit::short_id(id))
+        });
         line(&format!(
             "{} {} {}{} · {}",
             self.id,
@@ -58,7 +60,7 @@ fn module(path: &str) -> (&str, Option<&str>) {
 }
 
 fn relation<'a>(current: &Card, other: &'a Card) -> Option<Related<'a>> {
-    if other.id == current.id && other.machine==current.machine {
+    if other.id == current.id && other.machine == current.machine {
         return None;
     }
     let mut row = Related {
@@ -75,8 +77,11 @@ fn relation<'a>(current: &Card, other: &'a Card) -> Option<Related<'a>> {
         priority: 0,
     };
     if other.open() {
-        if !other.fresh() || (other.machine.is_none() && current.machine.is_none() && (other.owns(current.agent.as_deref(), &current.dir)
-            || current.owns(other.agent.as_deref(), &other.dir)))
+        if !other.fresh()
+            || (other.machine.is_none()
+                && current.machine.is_none()
+                && (other.owns(current.agent.as_deref(), &current.dir)
+                    || current.owns(other.agent.as_deref(), &other.dir)))
         {
             return None;
         }
